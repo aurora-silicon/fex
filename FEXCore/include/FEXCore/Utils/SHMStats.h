@@ -74,7 +74,9 @@ struct ThreadStats {
   uint64_t AccumulatedDiskCacheHitCount;
   uint64_t AccumulatedDiskCacheMissCount;
   uint64_t AccumulatedDiskCacheLookupTime;
-  uint64_t Padding;
+
+  // Host code bytes emitted by the JIT
+  uint64_t AccumulatedJITBytes;
 };
 
 // Ensure 16-byte alignment to take advantage of ARM single-copy atomicity.

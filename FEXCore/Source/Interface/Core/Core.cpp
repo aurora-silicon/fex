@@ -1020,6 +1020,7 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     // DebugData wasn't populated, indicating another thread raced us for compiling this block
     return reinterpret_cast<uintptr_t>(CodePtr);
   }
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITBytes, CompiledCode.Size);
 
   if (DiskCacheGuestCodeKey && Hit && DiskCache.IsValidating()) {
     DiskCache.Validate(*DiskCacheGuestCodeKey, *Hit, CompiledCode, Region);
