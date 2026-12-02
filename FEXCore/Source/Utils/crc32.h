@@ -7,9 +7,10 @@
 #endif
 
 namespace FEXCore::Utils {
+// The arm64 CRC32 instructions from an initial value of 0 and without a final xor, so the result is linear in the data.
 template<typename T>
-static inline uint32_t crc32(const T* Ptr, size_t Size) {
-  uint32_t Result {};
+static inline uint32_t crc32(const T* Ptr, size_t Size, uint32_t Initial = 0) {
+  uint32_t Result {Initial};
 #if defined(ARCHITECTURE_arm64)
 #define do_crc(type, suffix)                                               \
   while (Size >= sizeof(type)) {                                           \
@@ -55,5 +56,17 @@ static inline uint32_t crc32(const T* Ptr, size_t Size) {
   }
 #endif
   return Result;
+}
+
+// CRC of the bytes A followed by the bytes B, from the CRCs of A and B and the size of B.
+static inline uint32_t crc32_append(uint32_t CRCA, uint32_t CRCB, size_t SizeB) {
+  // With a zero initial value and no final xor, crc(A, B) == crc(A, zeroes the size of B) ^ crc(B).
+  constexpr static uint8_t Zeroes[64] {};
+  while (SizeB) {
+    const size_t Chunk = SizeB < sizeof(Zeroes) ? SizeB : sizeof(Zeroes);
+    CRCA = crc32(Zeroes, Chunk, CRCA);
+    SizeB -= Chunk;
+  }
+  return CRCA ^ CRCB;
 }
 } // namespace FEXCore::Utils

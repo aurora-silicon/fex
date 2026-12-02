@@ -658,6 +658,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         Thread->OpDispatcher->ExitFunction(Thread->OpDispatcher->_InlineEntrypointOffset(GPRSize, Block.Entry - GuestRIP));
       }
 
+      // Inline SMC checks: a page that keeps faulting on writes to its code stays writable and its code checks itself instead.
+      // Checking every instruction before it runs costs a CRC and an exit path per instruction, which made such code about 30
+      // times its normal size. Here one check covers a range of instructions: from the start of the block or the instruction
+      // after one that can change code, up to and including the next one that can. That is an instruction that can write guest
+      // memory, or a fence, which is how SERIALIZE makes other threads' changes visible. So this thread's own changes are seen
+      // before the next instruction runs, as before, and other threads' changes at the next range, which every serializing
+      // instruction starts.
+      // The range grows as instructions are dispatched, so its check is patched with the size and CRC as it goes.
+      IR::IROp_ValidateCode* InlineCheck {};
+      IR::IROp_Constant* InlineCheckCRC {};
+
       uint64_t BlockInstructionsLength {};
       for (size_t i = 0; i < InstsInBlock; ++i) {
         uint64_t InstAddress = Block.Entry + BlockInstructionsLength;
@@ -703,17 +714,32 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         }
 
         const uint8_t ValidateSize = DecodedInfo->ValidateSize;
-        if ((Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) && ValidateSize != 0) {
-          auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+        const bool CheckInstruction = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection;
+        auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+        if (CheckInstruction && ValidateSize != 0 && InlineCheck) {
+          // Covered by the open range
+          InlineCheckCRC->Constant = FEXCore::Utils::crc32_append(
+            InlineCheckCRC->Constant, FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr), ValidateSize);
+          InlineCheck->CodeLength += ValidateSize;
+        } else if (CheckInstruction && ValidateSize != 0) {
           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
 
-          auto Value = ValidateSize <= FEXCore::Frontend::Decoder::MAX_INST_SIZE ?
-                         DecodedInfo->InstCRC :
-                         FEXCore::Utils::crc32(ExistingCodePtr, ValidateSize);
-          auto CRC = (WantsDiskCachePatching && !Block.ForceFullSMCDetection) ?
-                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, ValidateSize) :
-                       Thread->OpDispatcher->Constant(Value);
+          auto Value = FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr);
+          IR::Ref CRC {};
+          if (Block.ForceFullSMCDetection) {
+            // Not pooled, as its value changes with the range.
+            auto Constant = Thread->OpDispatcher->_Constant(Value);
+            InlineCheckCRC = Constant.first;
+            CRC = Constant;
+          } else if (WantsDiskCachePatching) {
+            CRC = Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, ValidateSize);
+          } else {
+            CRC = Thread->OpDispatcher->Constant(Value);
+          }
           auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, ValidateSize);
+          if (Block.ForceFullSMCDetection) {
+            InlineCheck = CodeChanged.first;
+          }
 
           auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
 
@@ -741,6 +767,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
           Thread->OpDispatcher->ResetHandledLock();
           Thread->OpDispatcher->ResetDecodeFailure();
+          Thread->OpDispatcher->ResetCodeMayChange();
           IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
           if (BlockInForceTSOValidRange) {
             if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
@@ -764,6 +791,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             BlockInstructionsLength += DecodedInfo->InstSize;
             TotalInstructionsLength += DecodedInfo->InstSize;
             ++TotalInstructions;
+
+            // The instructions after one that can change code need a check of their own, as do the ones after bytes that were not
+            // all checked.
+            if (Thread->OpDispatcher->CodeMayHaveChanged() || ValidateSize != DecodedInfo->InstSize) {
+              InlineCheck = nullptr;
+              InlineCheckCRC = nullptr;
+            }
 
             // Walk InstForceTSOIt forward past the handled instruction
             InstForceTSOIt =

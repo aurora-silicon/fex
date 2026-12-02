@@ -328,6 +328,15 @@ public:
   void ResetHandledLock() {
     HandledLock = false;
   }
+
+  // Set when an instruction emits an op after which guest code may differ: it writes guest memory, or it is a fence that
+  // makes other threads' writes to code visible (SERIALIZE).
+  void ResetCodeMayChange() {
+    MayHaveChangedCode = false;
+  }
+  bool CodeMayHaveChanged() const {
+    return MayHaveChangedCode;
+  }
   bool HasHandledLock() const {
     return HandledLock;
   }
@@ -1314,6 +1323,10 @@ protected:
     CurrentHeader->HasX87 = true;
   }
 
+  void RecordCodeMayChange() override {
+    MayHaveChangedCode = true;
+  }
+
   void SaveNZCV(IROps Op = OP_DUMMY) override {
     /* Some opcodes are conservatively marked as clobbering flags, but in fact
      * do not clobber flags in certain conditions. Check for that here as an
@@ -1397,6 +1410,7 @@ private:
 
   fextl::map<uint64_t, JumpTargetInfo> JumpTargets;
   bool HandledLock {false};
+  bool MayHaveChangedCode {false};
   bool DecodeFailure {false};
   bool NeedsBlockEnd {false};
   ForceTSOMode ForceTSO {ForceTSOMode::NoOverride};

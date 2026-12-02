@@ -55,6 +55,7 @@ class OpDefinition:
     NonSSAArgNum: int
     DynamicDispatch: bool
     LoweredX87: bool
+    CodeMayChange: bool
     JITDispatch: bool
     JITDispatchOverride: str
     TiedSource: int
@@ -80,6 +81,7 @@ class OpDefinition:
         self.NonSSAArgNum = 0
         self.DynamicDispatch = False
         self.LoweredX87 = False
+        self.CodeMayChange = False
         self.JITDispatch = True
         self.JITDispatchOverride = None
         self.TiedSource = -1
@@ -271,6 +273,11 @@ def parse_ops(ops):
                 # X87 implies !JITDispatch
                 assert("JITDispatch" not in op_val)
                 OpDef.JITDispatch = False
+
+            if "CodeMayChange" in op_val:
+                OpDef.CodeMayChange = bool(op_val["CodeMayChange"])
+                if OpDef.CodeMayChange and not OpDef.HasSideEffects:
+                    ExitError(f"Op {OpDef.Name} can change guest code, so it must have side effects")
 
             if "TiedSource" in op_val:
                 OpDef.TiedSource = op_val["TiedSource"]
@@ -720,6 +727,10 @@ def print_ir_allocator_helpers():
                 output_file.write(
                     "\t\tif(MMXState == MMXState_MMX) ChgStateMMX_X87();\n"
                 )
+
+            # Lets the dispatcher see which guest instructions can be followed by changed code, for inline SMC checks.
+            if op.CodeMayChange:
+                output_file.write("\t\tRecordCodeMayChange();\n")
 
             output_file.write("\t\tauto _Op = AllocateOp<IROp_{}, IROps::OP_{}>();\n".format(op.Name, op.Name.upper()))
 
