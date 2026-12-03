@@ -440,6 +440,11 @@ public:
   // Must be called without the CodeInvalidationMutex held; takes it exclusively.
   void RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Thread);
 
+  // The newest retired generation, kept with its blocks so that ReuseRetiredBlock can copy the ones that still run into the
+  // current generation. Only RetireOldCodeBuffers changes it, holding CodeInvalidationMutex exclusively.
+  fextl::shared_ptr<CPU::CodeBuffer> ReuseSource;
+  uintptr_t ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+
   FEXCore::JITSymbols Symbols;
 
   FEXCore::Utils::PooledAllocatorVirtual OpDispatcherAllocator {"FEXMem_OpDispatcher"};

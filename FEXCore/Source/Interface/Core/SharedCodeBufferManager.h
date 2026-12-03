@@ -8,6 +8,7 @@ $end_info$
 #pragma once
 
 #include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/vector.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
@@ -132,6 +133,10 @@ public:
   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
 
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+
+  // Generations replaced since the last ContextImpl::RetireOldCodeBuffers, kept alive until it has taken their blocks.
+  // Written only while the replaced generation's lookup lock is held, read and cleared with CodeInvalidationMutex held exclusively.
+  fextl::vector<fextl::shared_ptr<CodeBuffer>> Replaced;
 
   // Set whenever a new generation replaces an existing one. Consumed by ContextImpl::RetireOldCodeBuffers,
   // which runs outside of the compile path's shared CodeInvalidationMutex section.

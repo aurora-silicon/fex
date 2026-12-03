@@ -1000,6 +1000,14 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     return HostCode;
   }
 
+  // Code that ran before the code buffer filled up is copied over instead of compiled again. Not while JIT symbols are registered:
+  // copies would have none.
+  if (MaxInst == 0 && !Config.BlockJITNaming() && !Config.LibraryJITNaming() && !Config.GDBSymbols()) {
+    if (auto HostCode = ReuseRetiredBlock(Thread, GuestRIP)) {
+      return HostCode;
+    }
+  }
+
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true);
 
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
@@ -1134,9 +1142,13 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   }
 
   // Insert to lookup cache
+  fextl::vector<uint64_t> EntryRIPs;
+  EntryRIPs.reserve(CompiledCode.EntryPoints.size());
   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin));
+    EntryRIPs.push_back(GuestAddr);
   }
+  Thread->LookupCache->AddBlockRecord(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, EntryRIPs);
 
   // Clear any relocations that might have been generated
   if (!CodeCache.IsGeneratingCache) {
@@ -1147,6 +1159,52 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   Thread->OpDispatcher->ValidateDisownedOrFree();
 
   return (uintptr_t)CodePtr;
+}
+
+uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
+  // The caller holds CodeInvalidationMutex shared, so ReuseSource and its blocks can't change or go away here, even if the copy
+  // below starts a new generation. A retired generation's blocks are delinked, and invalidation removes the ones whose guest code
+  // changed, so what is left can run from anywhere, as cached code from disk does.
+  if (!ReuseSource) {
+    return 0;
+  }
+  std::optional<GuestToHostMap::ReusableBlock> Block;
+  {
+    auto lk = ReuseSource->LookupCache->AcquireWriteLock();
+    Block = ReuseSource->LookupCache->TakeReusableBlock(GuestRIP, lk);
+  }
+  if (!Block) {
+    return 0;
+  }
+
+  // Allocations are 16-byte aligned, so the padding up to that is part of the block's allocation.
+  auto LoadedCode = Thread->CPUBackend->LoadCachedCode({reinterpret_cast<const uint8_t*>(Block->Begin), AlignUp(Block->Size, 16)});
+  const auto Begin = reinterpret_cast<uint64_t>(LoadedCode.BlockBegin);
+
+  fextl::vector<uint64_t> EntryRIPs;
+  EntryRIPs.reserve(Block->Entries.size());
+  for (auto [Entry, OldHost] : Block->Entries) {
+    EntryRIPs.push_back(Entry);
+  }
+  for (auto CodePage : Block->CodePages) {
+    // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
+    if (!Thread->LookupCache->HasCodePage(CodePage)) {
+      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+    }
+    Thread->LookupCache->AddBlockExecutableRange(Thread, EntryRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+  }
+
+  uintptr_t HostCode = 0;
+  for (auto [Entry, OldHost] : Block->Entries) {
+    auto NewHost = reinterpret_cast<void*>(Begin + (OldHost - Block->Begin));
+    Thread->LookupCache->AddBlockMapping(Thread, Entry, Block->CodePages, NewHost, Begin);
+    if (Entry == GuestRIP) {
+      HostCode = reinterpret_cast<uintptr_t>(NewHost);
+    }
+  }
+  Thread->LookupCache->AddBlockRecord(Begin, Block->Size, EntryRIPs);
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITReuseCount, 1);
+  return HostCode;
 }
 
 uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
@@ -1182,6 +1240,9 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
   // Collect every live generation other than the latest one. Strong references keep them alive for the
   // duration of this function only; the memory itself is released once the last thread leaves a generation.
   fextl::vector<fextl::shared_ptr<CPU::CodeBuffer>> Retired;
+  // Replaced generations that no thread runs anymore would otherwise be gone already, with the blocks to reuse.
+  auto KeepAlive = std::move(Replaced);
+  Replaced.clear();
   {
     std::scoped_lock lk2 {CodeBufferListLock};
     const auto* Latest = GetLatestIfAllocated();
@@ -1206,10 +1267,16 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
 
   // 1. Delink every block of the retired generations and drop their L3 lookup data. From now on, no block of
   //    a retired generation can reach another block without a cache lookup, and no lookup can find one.
+  //    The newest one keeps its blocks for ReuseRetiredBlock, in place of the one kept before.
   for (auto& Buffer : Retired) {
     auto WriteLock = Buffer->LookupCache->AcquireWriteLock();
-    Buffer->LookupCache->Retire(WriteLock);
+    Buffer->LookupCache->Retire(WriteLock, Buffer == Retired.back());
   }
+  if (ReuseSource) {
+    auto WriteLock = ReuseSource->LookupCache->AcquireWriteLock();
+    ReuseSource->LookupCache->DropReusableBlocks(WriteLock);
+  }
+  ReuseSource = Retired.back();
 
   // 2. Clear the L1/L2 caches and call-ret stacks of every thread still executing from a retired generation.
   //    Their next block exit misses everything, enters CompileBlock, and CheckCodeBufferUpdate migrates them.
@@ -1236,7 +1303,10 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
   //    (or when it returns from a blocking syscall / signal handler). Tell the kernel to reclaim these pages first
   //    under memory pressure. This is a hint only: no I/O happens unless the system is short on memory.
   for (auto& Buffer : Retired) {
-    ::madvise(Buffer->GetBufferBase(), Buffer->TotalAllocationSize(), MADV_COLD);
+    // Except the one whose blocks are copied out next.
+    if (Buffer != ReuseSource) {
+      ::madvise(Buffer->GetBufferBase(), Buffer->TotalAllocationSize(), MADV_COLD);
+    }
   }
 #endif
 }

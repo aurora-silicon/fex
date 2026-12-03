@@ -77,6 +77,10 @@ struct ThreadStats {
 
   // Host code bytes emitted by the JIT
   uint64_t AccumulatedJITBytes;
+
+  // Blocks copied from a retired code buffer instead of compiled again
+  uint64_t AccumulatedJITReuseCount;
+  uint64_t Padding;
 };
 
 // Ensure 16-byte alignment to take advantage of ARM single-copy atomicity.

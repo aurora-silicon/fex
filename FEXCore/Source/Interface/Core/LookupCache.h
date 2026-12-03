@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <utility>
 #include <mutex>
+#include <optional>
 
 namespace FEXCore {
 struct LookupCacheBaseLockToken {
@@ -87,23 +88,49 @@ struct GuestToHostMap {
   struct BlockEntry {
     uint64_t HostCode;
     fextl::vector<uint64_t> CodePages;
+    // Start of the compiled block this entry is in, 0 if that block can't be reused.
+    uint64_t BlockBegin {};
+  };
+
+  // A compiled block: its host code [Begin, Begin + Size) and every guest entry point into it.
+  struct BlockRecord {
+    uint64_t Size;
+    fextl::vector<uint64_t> Entries;
   };
 
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
 
   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
 
+  // Keyed by the block's host start
+  fextl::robin_map<uint64_t, BlockRecord> Blocks;
+
+  // The blocks of a retired generation that can be copied into the current one instead of being compiled again
+  // (see ContextImpl::ReuseRetiredBlock). Lookups never see them; invalidation removes them like live blocks.
+  fextl::robin_map<uint64_t, BlockEntry> ReuseBlockList;
+  fextl::map<uint64_t, fextl::vector<uint64_t>> ReuseCodePages;
+  fextl::robin_map<uint64_t, BlockRecord> ReuseBlocks;
+
+  struct ReusableBlock {
+    uint64_t Begin;
+    uint64_t Size;
+    // Guest entry point and its host code in the retired generation
+    fextl::vector<std::pair<uint64_t, uint64_t>> Entries;
+    fextl::vector<uint64_t> CodePages;
+  };
+
   GuestToHostMap();
 
   // Adds to Guest -> Host code mapping
-  const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken&) {
+  const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken&,
+                                    uint64_t BlockBegin = 0) {
     // This may replace an existing mapping
     // NOTE: Generally no previous entry should exist, however there is one exception:
     //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
     //       may already contain the block address. Since is comparatively rare, we'll just leak
     //       one of the two blocks in this case.
     return BlockList
-      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end())})
+      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end()), BlockBegin})
       .first->second;
   }
 
@@ -145,7 +172,51 @@ struct GuestToHostMap {
       }
     }
     CodePages.erase(lower, upper);
+
+    // Retired blocks of these pages must not be reused either.
+    lower = ReuseCodePages.lower_bound(Start >> 12);
+    upper = ReuseCodePages.upper_bound((Start + Length - 1) >> 12);
+    for (auto it = lower; it != upper; it++) {
+      for (const auto& Entry : it->second) {
+        ReuseBlockList.erase(Entry);
+      }
+    }
+    ReuseCodePages.erase(lower, upper);
     return HadEntries;
+  }
+
+  void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries, const LookupCacheWriteLockToken&) {
+    Blocks.insert_or_assign(Begin, BlockRecord {Size, fextl::vector<uint64_t>(Entries.begin(), Entries.end())});
+  }
+
+  // Removes the retired block containing the entry point Address from the reuse tables and returns it, if it is still valid.
+  std::optional<ReusableBlock> TakeReusableBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
+    auto It = ReuseBlockList.find(Address);
+    if (It == ReuseBlockList.end() || !It->second.BlockBegin) {
+      return std::nullopt;
+    }
+    auto Record = ReuseBlocks.find(It->second.BlockBegin);
+    if (Record == ReuseBlocks.end()) {
+      return std::nullopt;
+    }
+
+    ReusableBlock Block {It->second.BlockBegin, Record->second.Size, {}, It->second.CodePages};
+    // Invalidation removes every entry of a block at once, as each of its pages lists all of them.
+    for (auto Entry : Record->second.Entries) {
+      auto EntryIt = ReuseBlockList.find(Entry);
+      if (EntryIt != ReuseBlockList.end() && EntryIt->second.BlockBegin == Block.Begin) {
+        Block.Entries.emplace_back(Entry, EntryIt->second.HostCode);
+        ReuseBlockList.erase(EntryIt);
+      }
+    }
+    ReuseBlocks.erase(Record);
+    return Block;
+  }
+
+  void DropReusableBlocks(const LookupCacheWriteLockToken&) {
+    ReuseBlockList.clear();
+    ReuseCodePages.clear();
+    ReuseBlocks.clear();
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
@@ -170,7 +241,8 @@ struct GuestToHostMap {
   // Drops every block mapping, code-page record and block link of this (superseded) generation.
   // Every recorded link is severed first so that no block of this generation can reach another one
   // without going through the dispatcher. Requires the CodeInvalidationMutex to be held exclusively.
-  void Retire(const LookupCacheWriteLockToken&);
+  // KeepForReuse moves the generation's blocks to the reuse tables instead of dropping them.
+  void Retire(const LookupCacheWriteLockToken&, bool KeepForReuse);
 };
 
 class LookupCache {
@@ -349,17 +421,24 @@ public:
   }
 
   // Adds to Guest -> Host code mapping
-  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode) {
+  void AddBlockMapping(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode,
+                       uint64_t BlockBegin = 0) {
     std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
       Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheWriteLockTime : nullptr);
     auto lk = Shared->AcquireWriteLock();
     LockTime.reset();
 
-    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk);
+    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk, BlockBegin);
 
     // There is no need to update L1 or L2, they will get updated on first lookup
     // However, adding to L1 here increases performance
     CacheBlockMapping(Address, Entry, true, lk);
+  }
+
+  // Records a compiled block, so that it can be copied into the next generation instead of being compiled again
+  void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries) {
+    auto lk = Shared->AcquireWriteLock();
+    Shared->AddBlockRecord(Begin, Size, Entries, lk);
   }
 
   // Invalidates L1/L2 for a given guest block

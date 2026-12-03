@@ -83,6 +83,9 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 
   // Replacing an existing generation: ask for the older generations to be retired at the next safe point.
   const bool Replacing = !!Latest;
+  if (Replacing) {
+    Replaced.push_back(std::move(Latest));
+  }
 
   Latest = Buffer;
 

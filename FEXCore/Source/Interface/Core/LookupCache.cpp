@@ -108,14 +108,16 @@ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
   Shared->ClearCache(lk);
 }
 
-void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
+void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   // Allocate a new pointer from the BlockLinks pma again.
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   // All code is gone, clear the block list
   BlockList.clear();
+  Blocks.clear();
+  DropReusableBlocks(lk);
 }
 
-void GuestToHostMap::Retire(const LookupCacheWriteLockToken&) {
+void GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReuse) {
   // Sever every recorded link so that each block exit of this generation returns to the dispatcher.
   // This is the same patching that ::Erase performs on SMC invalidation, applied to all links at once.
   for (auto& [Tag, Delinker] : *BlockLinks) {
@@ -127,9 +129,17 @@ void GuestToHostMap::Retire(const LookupCacheWriteLockToken&) {
   BlockLinks_mbr.release();
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
 
-  // No block of this generation may be found through L3 anymore.
+  // No block of this generation may be found through L3 anymore. Delinked, its blocks can still be copied elsewhere.
+  if (KeepForReuse) {
+    ReuseBlockList = std::move(BlockList);
+    ReuseCodePages = std::move(CodePages);
+    ReuseBlocks = std::move(Blocks);
+  } else {
+    DropReusableBlocks(lk);
+  }
   BlockList.clear();
   CodePages.clear();
+  Blocks.clear();
 }
 
 } // namespace FEXCore
