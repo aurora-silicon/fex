@@ -830,7 +830,7 @@ void Arm64JITCore::EnsureAFPActive() {
   BindOrRestart(&Stub.ResumeLabel);
 }
 
-void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
+void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool EmitSuspendCheck) {
   // Get the address of the JITCodeHeader and store in to the core state.
   // Two instruction cost, each 1 cycle.
   adr_OrRestart(TMP1, &HeaderLabel);
@@ -851,7 +851,9 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
     }
   }
 
-  EmitSuspendInterruptCheck();
+  if (EmitSuspendCheck) {
+    EmitSuspendInterruptCheck();
+  }
 }
 
 
@@ -933,6 +935,33 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
   }
 
+#ifdef _WIN32
+  IsCallReturnBlock.assign(IR->GetHeader()->BlockCount, 0);
+  if (!CheckTF && !Context::BLOCK_DEBUGGING) {
+    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+      if (BlockIROp->Last == BlockIROp->Begin) {
+        continue;
+      }
+      auto CodeLast = IR->at(BlockIROp->Last);
+      auto [LastNode, LastOp] = CodeLast();
+      if (LastOp->Op == IR::OP_ENDBLOCK) {
+        --CodeLast;
+      }
+      auto [ExitNode, ExitOp] = CodeLast();
+      if (ExitOp->Op == IR::OP_EXITFUNCTION) {
+        auto ExitFnOp = ExitOp->C<IR::IROp_ExitFunction>();
+        if (ExitFnOp->Hint == IR::BranchHint::Call && !ExitFnOp->CallReturnBlock.IsInvalid()) {
+          auto ReturnBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(ExitFnOp->CallReturnBlock);
+          if (ReturnBlock->EntryPoint && ReturnBlock->GuestEntryOffset != 0) {
+            IsCallReturnBlock[ReturnBlock->ID] = 1;
+          }
+        }
+      }
+    }
+  }
+#endif
+
   // Prepare restart via long jump in case branch encoding fails.
   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
   switch (static_cast<RestartOptions::Control>(FEXCore::UncheckedLongJump::SetJump(ThreadState->RestartJump))) {
@@ -955,6 +984,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingAFPColdStubs.clear();
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
+#ifdef _WIN32
+  PendingExternalEntryStubs.clear();
+#endif
   BlockAFPEnsured = false;
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
@@ -1046,10 +1078,28 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         PendingCallReturnTargetLabel = nullptr;
 
         BindOrRestart(&IsReturnTarget->second);
-        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
 
+#ifdef _WIN32
+        if (!CheckTF && IsCallReturnBlock[BlockIROp->ID]) {
+          // Internal CallRetStack fast return path: update InlineJITBlockHeader (+ SpillSlots)
+          // and skip EmitSuspendInterruptCheck (callee already checked). External entries into
+          // this RIP route through a cold stub at the end of the multiblock that updates
+          // InlineJITBlockHeader, checks SuspendDoorbell, and branches back here.
+          EmitEntryPoint(JITCodeHeaderLabel, false, /*EmitSuspendCheck=*/false);
+          PendingExternalEntryStubs.push_back({
+            .GuestRIP = BlockStartRIP,
+            .GuestEntryOffset = BlockIROp->GuestEntryOffset,
+            .InternalTarget = (SpillSlots == 0) ? Target : &IsReturnTarget->second,
+          });
+        } else {
+          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+          EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
+        }
+#else
+        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
         EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
+#endif
       }
 
       if (PendingCallReturnTargetLabel) {
@@ -1177,6 +1227,17 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       br(TMP2);
     }
   }
+
+#ifdef _WIN32
+  for (auto& Stub : PendingExternalEntryStubs) {
+    CodeData.EntryPoints.emplace(Stub.GuestRIP, GetCursorAddress<uint8_t*>());
+    DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+    adr_OrRestart(TMP1, &JITCodeHeaderLabel);
+    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
+    EmitSuspendInterruptCheck();
+    b_OrRestart(Stub.InternalTarget);
+  }
+#endif
 
   ARMEmitter::ForwardLabel l_ExitLink;
   for (auto& PendingJumpThunk : PendingJumpThunks) {
