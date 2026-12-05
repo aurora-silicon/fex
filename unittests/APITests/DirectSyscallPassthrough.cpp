@@ -134,6 +134,8 @@ TEST_CASE("DirectSyscallPassthroughTable") {
   // Non-passthrough / emulated syscalls MUST stay on the slow path (-1).
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_setpgid] == -1);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_io_uring_setup] == -1);
+  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_perf_event_open] == -1);
+  CHECK(X64Handler->GetDefinition(FEX::HLE::x64::SYSCALL_x64_perf_event_open)->NumArgs == 5);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_openat] == -1);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_close] == -1);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_mmap] == -1);

@@ -23,6 +23,8 @@ namespace FEX::HLE::x32 {
   });
 #define REGISTER_SYSCALL_NO_PERM_X32(name) \
   REGISTER_SYSCALL_IMPL_X32(name, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t { return -EPERM; });
+#define REGISTER_SYSCALL_NO_ACCESS_X32(name) \
+  REGISTER_SYSCALL_IMPL_X32(name, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t { return -EACCES; });
 
 // these are removed/not implemented in the linux kernel we present
 void RegisterNotImplemented(FEX::HLE::SyscallHandler* Handler) {
@@ -40,5 +42,6 @@ void RegisterNotImplemented(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_NO_PERM_X32(stime);
   REGISTER_SYSCALL_NO_PERM_X32(bdflush);
   REGISTER_SYSCALL_NO_PERM_X32(bpf);
+  REGISTER_SYSCALL_NO_ACCESS_X32(perf_event_open);
 }
 } // namespace FEX::HLE::x32

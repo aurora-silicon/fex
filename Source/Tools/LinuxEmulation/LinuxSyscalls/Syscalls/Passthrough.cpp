@@ -13,8 +13,10 @@ $end_info$
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <errno.h>
 #include <linux/io_uring.h>
+#include <linux/perf_event.h>
 #include <linux/userfaultfd.h>
 #include <stdint.h>
 #include <sys/epoll.h>
@@ -280,6 +282,71 @@ static uint64_t IOUringSetupRestricted(FEXCore::Core::CpuStateFrame* Frame, uint
     return -EFAULT;
   }
   return fd;
+}
+
+// perf_event_open for x86-64 guests on arm64. struct perf_event_attr, perf_event_mmap_page, and
+// PERF_EVENT_IOC_* share identical layout across x86-64 and arm64, except register/stack sampling
+// modes (PERF_SAMPLE_REGS_USER, PERF_SAMPLE_REGS_INTR, PERF_SAMPLE_STACK_USER) whose register masks
+// and sampled register/stack payloads are architecture-specific. Copy attr into a private buffer
+// (avoiding TOCTOU), reject those modes with -EINVAL, and forward the validated copy to the kernel.
+static uint64_t PerfEventOpenFiltered(FEXCore::Core::CpuStateFrame* Frame, perf_event_attr* guest_attr, pid_t pid, int cpu,
+                                      int group_fd, unsigned long flags) {
+  if (!guest_attr) {
+    return -EFAULT;
+  }
+
+  uint32_t size {};
+  if (FaultSafeUserMemAccess::CopyFromUser(&size, &guest_attr->size, sizeof(size)) == EFAULT) {
+    return -EFAULT;
+  }
+
+  constexpr size_t X86PageSize = 4096;
+  static_assert(PERF_ATTR_SIZE_VER0 <= X86PageSize);
+
+  // Linux perf_copy_attr() rejects sizes outside [PERF_ATTR_SIZE_VER0, PAGE_SIZE] (except 0 -> VER0)
+  // with -E2BIG and writes back the kernel's expected struct size into attr->size.
+  if ((size != 0 && size < PERF_ATTR_SIZE_VER0) || size > X86PageSize) {
+    // Always probe with size=1 (< PERF_ATTR_SIZE_VER0) so the kernel rejects immediately without
+    // reading past probe (even on 16 KiB host kernels) and writes its expected struct size back.
+    perf_event_attr probe {};
+    probe.size = 1;
+    const long rc = ::syscall(SYSCALL_DEF(perf_event_open), &probe, pid, cpu, group_fd, flags);
+    if (rc < 0) {
+      const int err = errno;
+      if (err == E2BIG) {
+        (void)FaultSafeUserMemAccess::CopyToUser(&guest_attr->size, &probe.size, sizeof(probe.size));
+      }
+      return -err;
+    }
+    close(static_cast<int>(rc));
+    return -EINVAL;
+  }
+
+  const size_t copy_size = size == 0 ? PERF_ATTR_SIZE_VER0 : size;
+  alignas(perf_event_attr) std::array<uint8_t, X86PageSize> attr_buf {};
+  if (FaultSafeUserMemAccess::CopyFromUser(attr_buf.data(), guest_attr, copy_size) == EFAULT) {
+    return -EFAULT;
+  }
+  // Pin size in the private copy to the validated value to avoid TOCTOU against concurrent guest writes.
+  std::memcpy(attr_buf.data() + offsetof(perf_event_attr, size), &size, sizeof(size));
+
+  const auto* attr = reinterpret_cast<const perf_event_attr*>(attr_buf.data());
+  constexpr uint64_t UnsupportedSampleTypes = PERF_SAMPLE_REGS_USER | PERF_SAMPLE_REGS_INTR | PERF_SAMPLE_STACK_USER;
+  if (attr->sample_type & UnsupportedSampleTypes) {
+    return -EINVAL;
+  }
+
+  const long rc = ::syscall(SYSCALL_DEF(perf_event_open), attr_buf.data(), pid, cpu, group_fd, flags);
+  if (rc < 0) {
+    const int err = errno;
+    if (err == E2BIG) {
+      uint32_t kernel_size {};
+      std::memcpy(&kernel_size, attr_buf.data() + offsetof(perf_event_attr, size), sizeof(kernel_size));
+      (void)FaultSafeUserMemAccess::CopyToUser(&guest_attr->size, &kernel_size, sizeof(kernel_size));
+    }
+    return -err;
+  }
+  return static_cast<uint64_t>(rc);
 }
 #endif
 
@@ -634,6 +701,14 @@ namespace x64 {
     // Pass all 5 arguments so Linux 6.19+/7.x BPF_COMMON_ATTRS works on both direct and C++ fallback paths.
     // Access control delegates to the host kernel (CAP_BPF/CAP_SYS_ADMIN and kernel.unprivileged_bpf_disabled).
     REGISTER_PASSTHROUGH_X64(bpf, 5);
+    // struct perf_event_attr, perf_event_mmap_page, and PERF_EVENT_IOC_* share identical x86-64/arm64 layout.
+    // On arm64, filter out arch-specific register/stack sampling modes before forwarding to the host kernel.
+    // Access control delegates to the host kernel (kernel.perf_event_paranoid, CAP_PERFMON, CAP_SYS_ADMIN).
+#ifdef ARCHITECTURE_arm64
+    REGISTER_SYSCALL_IMPL_X64(perf_event_open, PerfEventOpenFiltered);
+#else
+    REGISTER_SYSCALL_IMPL_X64(perf_event_open, SyscallPassthrough5<SYSCALL_DEF(perf_event_open)>);
+#endif
     if (Handler->IsHostKernelVersionAtLeast(6, 5, 0)) {
       REGISTER_PASSTHROUGH_X64(cachestat, 4);
     } else {
