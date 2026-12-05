@@ -39,5 +39,6 @@ void RegisterNotImplemented(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_NO_PERM_X32(stime);
   REGISTER_SYSCALL_NO_PERM_X32(bdflush);
+  REGISTER_SYSCALL_NO_PERM_X32(bpf);
 }
 } // namespace FEX::HLE::x32

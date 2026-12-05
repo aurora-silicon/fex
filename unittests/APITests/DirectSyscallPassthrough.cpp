@@ -90,6 +90,8 @@ TEST_CASE("DirectSyscallPassthroughTable") {
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_pwrite_64] == FEX::HLE::Arm64::SYSCALL_Arm64_pwrite_64);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_io_uring_enter] == FEX::HLE::Arm64::SYSCALL_Arm64_io_uring_enter);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_io_uring_register] == FEX::HLE::Arm64::SYSCALL_Arm64_io_uring_register);
+  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_bpf] == FEX::HLE::Arm64::SYSCALL_Arm64_bpf);
+  CHECK(X64Handler->GetDefinition(FEX::HLE::x64::SYSCALL_x64_bpf)->NumArgs == 5);
 
   // Runtime kernel-version-gated syscalls inherit host kernel checks automatically.
   if (BaseHandler->IsHostKernelVersionAtLeast(5, 16, 0)) {

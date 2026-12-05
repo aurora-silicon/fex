@@ -47,7 +47,6 @@ void RegisterNotImplemented(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_NO_PERM(setdomainname);
   REGISTER_SYSCALL_NO_PERM(kexec_load);
   REGISTER_SYSCALL_NO_PERM(finit_module);
-  REGISTER_SYSCALL_NO_PERM(bpf);
   REGISTER_SYSCALL_NO_PERM(lookup_dcookie);
   REGISTER_SYSCALL_NO_PERM(init_module)
   REGISTER_SYSCALL_NO_PERM(delete_module);

@@ -630,6 +630,10 @@ namespace x64 {
     REGISTER_SYSCALL_IMPL_X64(pidfd_send_signal, SyscallPassthrough4<SYSCALL_DEF(pidfd_send_signal)>);
     REGISTER_PASSTHROUGH_X64(process_madvise, 5);
     REGISTER_PASSTHROUGH_X64(fadvise64, 4);
+    // union bpf_attr, struct bpf_common_attr, and bpf_*_info use fixed-width fields with identical x86-64/arm64 layout.
+    // Pass all 5 arguments so Linux 6.19+/7.x BPF_COMMON_ATTRS works on both direct and C++ fallback paths.
+    // Access control delegates to the host kernel (CAP_BPF/CAP_SYS_ADMIN and kernel.unprivileged_bpf_disabled).
+    REGISTER_PASSTHROUGH_X64(bpf, 5);
     if (Handler->IsHostKernelVersionAtLeast(6, 5, 0)) {
       REGISTER_PASSTHROUGH_X64(cachestat, 4);
     } else {
