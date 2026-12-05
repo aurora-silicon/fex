@@ -15,12 +15,14 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 
 namespace SquashFS {
 
 constexpr int USER_PERMS = S_IRWXU | S_IRWXG | S_IRWXO;
 static int ServerRootFSLockFD {-1};
 static int FuseMountPID {};
+static fextl::string MountParent {};
 static fextl::string MountFolder {};
 
 static void ShutdownImagePID() {
@@ -108,20 +110,43 @@ static bool DowngradeRootFSPipeToReadLock() {
 
 static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
   pid_t ParentTID = ::getpid();
-  MountFolder = fmt::format("{}/.FEXMount{}-XXXXXX", FEXServerClient::GetServerMountFolder(), ParentTID);
-  char* MountFolderStr = MountFolder.data();
+  const bool IsRoot = ::geteuid() == 0;
+  MountParent.clear();
 
-  // Make the temporary mount folder
-  if (mkdtemp(MountFolderStr) == nullptr) {
-    LogMan::Msg::EFmt("[FEXServer] Couldn't create temporary mount name: {}", MountFolder);
-    return false;
-  }
+  if (IsRoot) {
+    MountParent = fmt::format("{}/.FEXMount{}-XXXXXX", FEXServerClient::GetServerMountFolder(), ParentTID);
+    if (mkdtemp(MountParent.data()) == nullptr) {
+      LogMan::Msg::EFmt("[FEXServer] Couldn't create temporary mount parent: {}", MountParent);
+      MountParent.clear();
+      return false;
+    }
 
-  // Change the permissions
-  if (chmod(MountFolderStr, 0777) != 0) {
-    LogMan::Msg::EFmt("[FEXServer] Couldn't change permissions on temporary mount: {}", MountFolder);
-    rmdir(MountFolderStr);
-    return false;
+    // mkdtemp creates MountParent with 0700 owned by root. Keeping the parent
+    // owner-only preserves access isolation for private images (even under /tmp)
+    // when the child mount uses allow_other for dropped-euid RootFSFD lookups.
+    MountFolder = MountParent + "/rootfs";
+    if (mkdir(MountFolder.c_str(), 0700) != 0) {
+      LogMan::Msg::EFmt("[FEXServer] Couldn't create temporary mount name: {}", MountFolder);
+      rmdir(MountParent.c_str());
+      MountParent.clear();
+      return false;
+    }
+  } else {
+    MountFolder = fmt::format("{}/.FEXMount{}-XXXXXX", FEXServerClient::GetServerMountFolder(), ParentTID);
+    char* MountFolderStr = MountFolder.data();
+
+    // Make the temporary mount folder
+    if (mkdtemp(MountFolderStr) == nullptr) {
+      LogMan::Msg::EFmt("[FEXServer] Couldn't create temporary mount name: {}", MountFolder);
+      return false;
+    }
+
+    // Change the permissions
+    if (chmod(MountFolderStr, 0777) != 0) {
+      LogMan::Msg::EFmt("[FEXServer] Couldn't change permissions on temporary mount: {}", MountFolder);
+      rmdir(MountFolderStr);
+      return false;
+    }
   }
 
   // Create local FDs so our internal forks can communicate
@@ -132,11 +157,21 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
   if (pid == 0) {
     // Child
     close(fds[0]); // Close read side
-    const char* argv[4];
-    argv[0] = EroFS ? "erofsfuse" : "squashfuse";
-    argv[1] = SquashFS.c_str();
-    argv[2] = MountFolder.c_str();
-    argv[3] = nullptr;
+    const char* argv[6];
+    int argc = 0;
+    argv[argc++] = EroFS ? "erofsfuse" : "squashfuse";
+    if (IsRoot) {
+      // FUSE restricts root mounts to uid 0 unless allow_other is set, so a
+      // root guest that temporarily drops euid (e.g. via setresuid) gets
+      // EACCES on RootFSFD lookups and falls through to host ARM64 libraries.
+      // MountParent stays 0700 so unrelated UIDs cannot traverse the mount,
+      // while default_permissions enforces POSIX modes inside the image.
+      argv[argc++] = "-o";
+      argv[argc++] = "allow_other,default_permissions";
+    }
+    argv[argc++] = SquashFS.c_str();
+    argv[argc++] = MountFolder.c_str();
+    argv[argc] = nullptr;
 
     // Try and execute {erofsfuse, squashfuse} to mount our rootfs
     if (execvpe(argv[0], (char* const*)argv, environ) == -1) {
@@ -170,7 +205,11 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
     if (Result == 1 && PollFD.revents & POLLIN) {
       // Child couldn't execvpe for whatever reason
       // Remove the mount path and leave Just in case it was created
-      rmdir(MountFolderStr);
+      rmdir(MountFolder.c_str());
+      if (!MountParent.empty()) {
+        rmdir(MountParent.c_str());
+        MountParent.clear();
+      }
 
       // Close the pipe now
       close(fds[0]);
@@ -226,6 +265,10 @@ void UnmountRootFS() {
 
     // Remove the mount path
     rmdir(MountFolder.c_str());
+    if (!MountParent.empty()) {
+      rmdir(MountParent.c_str());
+      MountParent.clear();
+    }
 
     // Remove the rootfs lock file
     auto RootFSLockFile = FEXServerClient::GetServerRootFSLockFile();
