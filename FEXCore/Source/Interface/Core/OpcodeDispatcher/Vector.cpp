@@ -775,13 +775,19 @@ void OpDispatchBuilder::MOVMSKOp(OpcodeArgs, IR::OpSize ElementSize) {
     Ref Result {};
 
     if (ElementSize == OpSize::i32Bit) {
-      Ref Lower = F32Handler(Src, OpSize::i128Bit);
-      Ref Upper = F32Handler(UpperLane, OpSize::i128Bit);
-      Result = _Orlshl(OpSize::i64Bit, Lower, Upper, 4);
+      // UnZip2 all 8 upper 16-bit halves, then their 8 top bytes into the lower
+      // 64 bits so the 8 sign bits sit at positions 7, 15, ..., 63.
+      Ref Fused = _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src, UpperLane);
+      Fused = _VUnZip2(OpSize::i128Bit, OpSize::i8Bit, Fused, Fused);
+      Ref GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Fused, 0);
+      GPR = _And(OpSize::i64Bit, GPR, Constant(0x8080'8080'8080'8080ULL));
+      GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 7);
+      GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 14);
+      GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 28);
+      Result = _Bfe(OpSize::i64Bit, 8, 7, GPR);
     } else {
-      Ref Lower = F64Handler(Src, OpSize::i128Bit);
-      Ref Upper = F64Handler(UpperLane, OpSize::i128Bit);
-      Result = _Orlshl(OpSize::i64Bit, Lower, Upper, 2);
+      Ref Fused = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src, UpperLane);
+      Result = F32Handler(Fused, OpSize::i128Bit);
     }
     StoreResultGPR_WithOpSize(Op, Op->Dest, Result, GetGPROpSize());
   }
@@ -4574,15 +4580,36 @@ void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSiz
 }
 
 void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
+  if (Dest == Src) {
+    // Self-test fast path: Dest & Src == Dest, and Src & ~Dest == 0 unconditionally.
+    // Therefore ZF = (Dest == 0), CF = 1, SF = OF = AF = PF = 0.
+    // Using 16-bit VUMaxV + 16-bit extract into a 32-bit GPR guarantees bit 31 is 0,
+    // so SetNZ_ZeroCV(i32Bit) clears SF automatically with no rmif or mrs/msr.
+    Ref Test1 = _VUMaxV(Size, OpSize::i16Bit, Dest);
+    Test1 = _VExtractToGPR(Size, OpSize::i16Bit, Test1, 0);
+    SetNZ_ZeroCV(OpSize::i32Bit, Test1);
+    // SetNZ_ZeroCV sets hardware C = 1 with CFInverted = true (x86 CF = 0);
+    // flipping CFInverted makes x86 CF = 1 directly.
+    CarryInvert();
+    ZeroPF_AF();
+    return;
+  }
+
   Ref Test1 = _VAnd(Size, Dest, Src);
   Ref Test2 = _VAndn(Size, Src, Dest);
 
-  // Element size must be less than 32-bit for the sign bit tricks.
+  // Element size must be less than 32-bit for the sign bit tricks on Test1.
   Test1 = _VUMaxV(Size, OpSize::i16Bit, Test1);
-  Test2 = _VUMaxV(Size, OpSize::i16Bit, Test2);
+  if (Size == OpSize::i128Bit) {
+    // Test2 only feeds To01(i64Bit), so pairwise 32-bit umaxp + 64-bit extract
+    // avoids cross-lane umaxv without affecting SF.
+    Test2 = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Test2, Test2);
+  } else {
+    Test2 = _VUMaxV(Size, OpSize::i16Bit, Test2);
+  }
 
   Test1 = _VExtractToGPR(Size, OpSize::i16Bit, Test1, 0);
-  Test2 = _VExtractToGPR(Size, OpSize::i16Bit, Test2, 0);
+  Test2 = _VExtractToGPR(Size, Size == OpSize::i128Bit ? OpSize::i64Bit : OpSize::i16Bit, Test2, 0);
 
   Test2 = To01(OpSize::i64Bit, Test2);
 
@@ -4596,8 +4623,9 @@ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
 }
 
 void OpDispatchBuilder::PTestOp(OpcodeArgs) {
+  const bool SelfTest = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
-  Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  Ref Src = SelfTest ? Dest : LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
   PTestOpImpl(OpSizeFromSrc(Op), Dest, Src);
 }

@@ -1,0 +1,64 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "RPRES"
+    ],
+    "DisabledHostFeatures": [
+      "AFP",
+      "SVE128",
+      "SVE256"
+    ],
+    "BinaryCacheVersion": 49
+  },
+  "Instructions": {
+    "rsqrtss xmm0, xmm1": {
+      "ExpectedInstructionCount": 4,
+      "Comment": [
+        "RPRES requires AFP (FPCR.AH=1), so disabling AFP must fall back to non-RPRES lowering",
+        "0xf3 0x0f 0x52"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov s0, #0x70 (1.0000)",
+        "fsqrt s1, s17",
+        "fdiv s0, s0, s1",
+        "mov v16.s[0], v0.s[0]"
+      ]
+    },
+    "rcpss xmm0, xmm1": {
+      "ExpectedInstructionCount": 3,
+      "Comment": [
+        "RPRES requires AFP (FPCR.AH=1), so disabling AFP must fall back to non-RPRES lowering",
+        "0xf3 0x0f 0x53"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov s0, #0x70 (1.0000)",
+        "fdiv s0, s0, s17",
+        "mov v16.s[0], v0.s[0]"
+      ]
+    },
+    "rsqrtps xmm0, xmm1": {
+      "ExpectedInstructionCount": 3,
+      "Comment": [
+        "RPRES requires AFP (FPCR.AH=1), so disabling AFP must fall back to non-RPRES lowering",
+        "0x0f 0x52"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov v0.4s, #0x70 (1.0000)",
+        "fsqrt v1.4s, v17.4s",
+        "fdiv v16.4s, v0.4s, v1.4s"
+      ]
+    },
+    "rcpps xmm0, xmm1": {
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "RPRES requires AFP (FPCR.AH=1), so disabling AFP must fall back to non-RPRES lowering",
+        "0x0f 0x53"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov v0.4s, #0x70 (1.0000)",
+        "fdiv v16.4s, v0.4s, v17.4s"
+      ]
+    }
+  }
+}

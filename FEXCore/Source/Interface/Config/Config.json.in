@@ -114,7 +114,9 @@
           "ENABLETPIDRRO": "enabletpidrro",
           "DISABLETPIDRRO": "disabletpidrro",
           "ENABLEAPFLG": "enableapflg",
-          "DISABLEAPFLG": "disableapflg"
+          "DISABLEAPFLG": "disableapflg",
+          "ENABLESHA3": "enablesha3",
+          "DISABLESHA3": "disablesha3"
         },
         "Desc": [
           "Allows controlling of the CPU features in the JIT.",
@@ -144,7 +146,8 @@
           "\t{enable,disable}dotprod: Will force enable or disable dotprod even if the host doesn't support it",
           "\t{enable,disable}bf16: Will force enable or disable bf16 even if the host doesn't support it",
           "\t{enable,disable}tpidrro: Will force enable or disable tpidrro for CPU index even if the host doesn't support it",
-          "\t{enable,disable}apflg: Will force enable or disable Apple's x86 parity/adjust flag extension even if the host doesn't support it"
+          "\t{enable,disable}apflg: Will force enable or disable Apple's x86 parity/adjust flag extension even if the host doesn't support it",
+          "\t{enable,disable}sha3: Will force enable or disable FEAT_SHA3 (EOR3/BCAX) even if the host doesn't support it"
         ]
       },
       "SmallTSCScale": {

@@ -15,7 +15,7 @@
   "Instructions": {
     "Sonic Mania movie player": {
       "x86InstructionCount": 10,
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 14,
       "Comment": "Used to be hottest block in Sonic Mania",
       "x86Insts": [
         "movzx   edx, byte [esi+ecx]",
@@ -35,9 +35,8 @@
         "add w20, w10, w11",
         "ldrb w7, [x20]",
         "orr w5, w5, #0xffff0000",
-        "lsl w5, w5, #8",
         "add w10, w10, #0x1 (1)",
-        "orr w5, w5, w7",
+        "orr w5, w7, w5, lsl #8",
         "ldr w7, [x9, #12]",
         "ldr w20, [x4]",
         "orr w20, w20, w5",

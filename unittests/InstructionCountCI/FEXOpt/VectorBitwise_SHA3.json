@@ -1,0 +1,213 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "SHA3"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 49
+  },
+  "Comment": [
+    "Verify vector bitwise fusion in DeadFlagCalculationEliminination::FoldVectorBitwise:",
+    "- VBSL (bsl/bit/bif) for pand+pandn+por/pxor and pxor+pand/pandn+pxor",
+    "- FEAT_SHA3 eor3 for 3-way and chained pxor/vpxor (128-bit and 256-bit AVX2)",
+    "- FEAT_SHA3 bcax for pandn+pxor and vpandn+vpxor",
+    "- Non-folding when an intermediate has multiple uses or remains live-out."
+  ],
+  "Instructions": {
+    "sha3 eor3 (pxor + pxor)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "pxor xmm0, xmm1",
+        "pxor xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "eor3 v16.16b, v16.16b, v17.16b, v18.16b"
+      ]
+    },
+    "sha3 eor3 5-way chain (4x pxor -> 2x eor3)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pxor xmm0, xmm1",
+        "pxor xmm0, xmm2",
+        "pxor xmm0, xmm3",
+        "pxor xmm0, xmm4"
+      ],
+      "ExpectedArm64ASM": [
+        "eor3 v16.16b, v16.16b, v17.16b, v18.16b",
+        "eor3 v16.16b, v16.16b, v19.16b, v20.16b"
+      ]
+    },
+    "sha3 bcax (pandn + pxor)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "pandn xmm0, xmm1",
+        "pxor xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "bcax v16.16b, v18.16b, v17.16b, v16.16b"
+      ]
+    },
+    "sha3 avx eor3 (vpxor + vpxor)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "vpxor xmm0, xmm1, xmm2",
+        "vpxor xmm0, xmm0, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "eor3 v16.16b, v17.16b, v18.16b, v19.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "sha3 avx bcax (vpandn + vpxor)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "vpandn xmm0, xmm1, xmm2",
+        "vpxor xmm0, xmm3, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "bcax v16.16b, v19.16b, v18.16b, v17.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "sha3 avx2 256-bit eor3 (vpxor ymm + vpxor ymm)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vpxor ymm0, ymm1, ymm2",
+        "vpxor ymm0, ymm0, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "ldr q4, [x28, #240]",
+        "eor3 v16.16b, v17.16b, v18.16b, v19.16b",
+        "eor3 v2.16b, v2.16b, v3.16b, v4.16b",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "vbsl sse xor-and-xor (pxor + pand + pxor -> bif)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "pxor xmm0, xmm1",
+        "pand xmm0, xmm2",
+        "pxor xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "bif v16.16b, v17.16b, v18.16b"
+      ]
+    },
+    "vbsl avx xor-and-xor (vpxor + vpand + vpxor -> bsl/mov)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "vpxor xmm0, xmm1, xmm2",
+        "vpand xmm0, xmm0, xmm3",
+        "vpxor xmm0, xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v19.16b",
+        "bsl v16.16b, v17.16b, v18.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vbsl avx xor-andn-xor (vpxor + vpandn + vpxor -> bit/mov)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "vpxor xmm0, xmm1, xmm2",
+        "vpandn xmm0, xmm3, xmm0",
+        "vpxor xmm0, xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v19.16b",
+        "bsl v16.16b, v18.16b, v17.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vbsl sse pand + pandn + por (killed temp -> bif)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movdqa xmm3, xmm2",
+        "pand xmm0, xmm2",
+        "pandn xmm3, xmm1",
+        "por xmm0, xmm3",
+        "pxor xmm3, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "bif v16.16b, v17.16b, v18.16b",
+        "movi v19.2d, #0x0"
+      ]
+    },
+    "vbsl sse priority over bcax (pand + pandn + pxor -> bif)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movdqa xmm3, xmm2",
+        "pand xmm0, xmm2",
+        "pandn xmm3, xmm1",
+        "pxor xmm0, xmm3",
+        "pxor xmm3, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "bif v16.16b, v17.16b, v18.16b",
+        "movi v19.2d, #0x0"
+      ]
+    },
+    "multi-use intermediate pxor stays unfused": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "pxor xmm0, xmm1",
+        "pxor xmm3, xmm0",
+        "pxor xmm4, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "eor v16.16b, v16.16b, v17.16b",
+        "eor v19.16b, v19.16b, v16.16b",
+        "eor v20.16b, v20.16b, v16.16b"
+      ]
+    },
+    "live-out intermediate vpxor stays unfused": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vpxor xmm4, xmm1, xmm2",
+        "vpxor xmm0, xmm4, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "eor v20.16b, v17.16b, v18.16b",
+        "eor v16.16b, v20.16b, v19.16b",
+        "stp xzr, xzr, [x28, #256]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "faulting vbroadcastss barrier prevents cross-fault eor3 fold": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "pxor xmm0, xmm1",
+        "vbroadcastss xmm5, [rax]",
+        "pxor xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "eor v16.16b, v16.16b, v17.16b",
+        "ld1r {v21.4s}, [x4]",
+        "eor v16.16b, v16.16b, v18.16b",
+        "stp xzr, xzr, [x28, #272]"
+      ]
+    }
+  }
+}

@@ -40,14 +40,13 @@
       ]
     },
     "vaddsubpd ymm0, ymm1, ymm0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Aliasing source and destination",
         "Map 1 0b01 0xd0 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #208]",
-        "ldr q3, [x28, #192]",
+        "ldp q3, q2, [x28, #192]",
         "ext v4.16b, v16.16b, v16.16b, #8",
         "fcadd v16.2d, v17.2d, v4.2d, #90",
         "ext v3.16b, v3.16b, v3.16b, #8",
@@ -56,13 +55,12 @@
       ]
     },
     "vaddsubpd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Map 1 0b01 0xd0 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #208]",
-        "ldr q3, [x28, #224]",
+        "ldp q2, q3, [x28, #208]",
         "ext v4.16b, v18.16b, v18.16b, #8",
         "fcadd v16.2d, v17.2d, v4.2d, #90",
         "ext v3.16b, v3.16b, v3.16b, #8",
@@ -82,14 +80,13 @@
       ]
     },
     "vaddsubps ymm0, ymm1, ymm0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Aliasing source and destination",
         "Map 1 0b11 0xd0 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #208]",
-        "ldr q3, [x28, #192]",
+        "ldp q3, q2, [x28, #192]",
         "rev64 v4.4s, v16.4s",
         "fcadd v16.4s, v17.4s, v4.4s, #90",
         "rev64 v3.4s, v3.4s",
@@ -114,13 +111,12 @@
       ]
     },
     "vaddsubps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Map 1 0b11 0xd0 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #208]",
-        "ldr q3, [x28, #224]",
+        "ldp q2, q3, [x28, #208]",
         "rev64 v4.4s, v18.4s",
         "fcadd v16.4s, v17.4s, v4.4s, #90",
         "rev64 v3.4s, v3.4s",

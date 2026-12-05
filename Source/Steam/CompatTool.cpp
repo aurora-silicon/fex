@@ -14,6 +14,7 @@ $end_info$
 
 #include <optional>
 #include <stdlib.h>
+#include <string.h>
 #include <tiny-json.h>
 
 fextl::string GenerateSteamConfigTemplate(const FEX::Config::PortableInformation& PortableInfo) {
@@ -194,8 +195,47 @@ fextl::string GenerateSteamAppConfig(const FEX::Config::PortableInformation& Por
   return ConfigLocation;
 }
 
+// Steam starts a compatibility tool as `fex-compat-tool VERB -- COMMAND...` (toolmanifest.vdf);
+// its runtime then starts this tool again, inside the container, with only the command.
+static bool IsSteamLaunch(int argc, const char** argv) {
+  return argc >= 3 && strcmp(argv[2], "--") == 0 && (strcmp(argv[1], "run") == 0 || strcmp(argv[1], "waitforexitandrun") == 0);
+}
+
+// What Steam's runtime needs to run COMMAND through this tool's FEX.
+static void SetupSteamLaunch(const FEX::Config::PortableInformation& PortableInfo) {
+  // pressure-vessel runs for this machine and starts the game with emulator.json's FEX.
+  setenv("STEAM_COMPAT_MACHINE_ARCHITECTURE", "aarch64-linux-gnu", true);
+  setenv("STEAM_COMPAT_EMULATOR", (PortableInfo.InterpreterPath + "emulator.json").c_str(), true);
+
+  // The x86 graphics drivers and root, unless Steam names them: the system's guest image, with
+  // the system's own Mesa laid over it where it provides one.
+  if (!getenv("STEAM_COMPAT_GRAPHICS_PROVIDER")) {
+    for (const char* Provider : {"/usr/share/guestos/aurora-fex-mesa/graphics_provider.json",
+                                 "/usr/share/guestos/fex-mesa/graphics_provider.json"}) {
+      if (FHU::Filesystem::Exists(Provider)) {
+        setenv("STEAM_COMPAT_GRAPHICS_PROVIDER", Provider, true);
+        break;
+      }
+    }
+  }
+
+  // Steam's overlay is preloaded for the game's architecture, not for FEX's.
+  unsetenv("LD_PRELOAD");
+}
+
 int main(int argc, const char** argv) {
+  const bool SteamLaunch = IsSteamLaunch(argc, argv);
+  if (SteamLaunch) {
+    // This tool's own FEX, configuration and root, never the system's.
+    setenv("FEX_PORTABLE", "1", true);
+  }
+
   const auto PortableInfo = FEX::ReadPortabilityInformation();
+  if (SteamLaunch) {
+    SetupSteamLaunch(PortableInfo);
+    // The verb and "--" go; FEX runs the command.
+    argv += 2;
+  }
 
   const auto TemplateConfigPath = GenerateSteamConfigTemplate(PortableInfo);
   const auto AppConfigPath = GenerateSteamAppConfig(PortableInfo);

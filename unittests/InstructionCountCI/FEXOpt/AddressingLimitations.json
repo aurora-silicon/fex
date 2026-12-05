@@ -15,296 +15,261 @@
   ],
   "Instructions": {
     "movzx rax, byte [ecx - 257]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x101 (257)",
-        "mov w20, w20",
+        "sub w20, w7, #0x101 (257)",
         "ldrb w4, [x20]"
       ]
     },
     "movzx rax, byte [ecx - 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "sub w20, w7, #0x100 (256)",
         "ldrb w4, [x20]"
       ]
     },
     "movzx rax, byte [ecx + 255]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0xff (255)",
-        "mov w20, w20",
+        "add w20, w7, #0xff (255)",
         "ldrb w4, [x20]"
       ]
     },
     "movzx rax, byte [ecx + 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "add w20, w7, #0x100 (256)",
         "ldrb w4, [x20]"
       ]
     },
     "movzx rax, byte [ecx + 4095]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0xfff (4095)",
-        "mov w20, w20",
+        "add w20, w7, #0xfff (4095)",
         "ldrb w4, [x20]"
       ]
     },
     "movzx rax, byte [ecx + 4096]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x1000 (4096)",
-        "mov w20, w20",
+        "add w20, w7, #0x1000 (4096)",
         "ldrb w4, [x20]"
       ]
     },
     "movzx rax, word [ecx - 257]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x101 (257)",
-        "mov w20, w20",
+        "sub w20, w7, #0x101 (257)",
         "ldrh w4, [x20]"
       ]
     },
     "movzx rax, word [ecx - 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "sub w20, w7, #0x100 (256)",
         "ldrh w4, [x20]"
       ]
     },
     "movzx rax, word [ecx + 255]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0xff (255)",
-        "mov w20, w20",
+        "add w20, w7, #0xff (255)",
         "ldrh w4, [x20]"
       ]
     },
     "movzx rax, word [ecx + 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "add w20, w7, #0x100 (256)",
         "ldrh w4, [x20]"
       ]
     },
     "movzx rax, word [ecx + 8190]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x1ffe",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldrh w4, [x20]"
       ]
     },
     "movzx rax, word [ecx + 8191]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x1fff",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldrh w4, [x20]"
       ]
     },
     "movzx rax, word [ecx + 8192]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x2000 (8192)",
-        "mov w20, w20",
+        "add w20, w7, #0x2000 (8192)",
         "ldrh w4, [x20]"
       ]
     },
     "mov eax, dword [ecx - 257]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x101 (257)",
-        "mov w20, w20",
+        "sub w20, w7, #0x101 (257)",
         "ldr w4, [x20]"
       ]
     },
     "mov eax, dword [ecx - 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "sub w20, w7, #0x100 (256)",
         "ldr w4, [x20]"
       ]
     },
     "mov eax, dword [ecx + 255]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0xff (255)",
-        "mov w20, w20",
+        "add w20, w7, #0xff (255)",
         "ldr w4, [x20]"
       ]
     },
     "mov eax, dword [ecx + 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "add w20, w7, #0x100 (256)",
         "ldr w4, [x20]"
       ]
     },
     "mov eax, dword [ecx + 16380]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x3ffc",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr w4, [x20]"
       ]
     },
     "mov eax, dword [ecx + 16381]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x3ffd",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr w4, [x20]"
       ]
     },
     "mov eax, dword [ecx + 16382]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x3ffe",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr w4, [x20]"
       ]
     },
     "mov eax, dword [ecx + 16383]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x3fff",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr w4, [x20]"
       ]
     },
     "mov eax, dword [ecx + 16384]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x4000 (16384)",
-        "mov w20, w20",
+        "add w20, w7, #0x4000 (16384)",
         "ldr w4, [x20]"
       ]
     },
     "mov rax, qword [ecx - 257]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x101 (257)",
-        "mov w20, w20",
+        "sub w20, w7, #0x101 (257)",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx - 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "sub w20, w7, #0x100 (256)",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 255]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0xff (255)",
-        "mov w20, w20",
+        "add w20, w7, #0xff (255)",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "add w20, w7, #0x100 (256)",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 32760]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ff8",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 32761]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ff9",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 32762]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ffa",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 32763]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ffb",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 32764]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ffc",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 32765]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ffd",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 32766]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ffe",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 32767]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7fff",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr x4, [x20]"
       ]
     },
     "mov rax, qword [ecx + 32768]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x8000 (32768)",
-        "mov w20, w20",
+        "add w20, w7, #0x8000 (32768)",
         "ldr x4, [x20]"
       ]
     },
@@ -674,179 +639,158 @@
       ]
     },
     "movss xmm0, [ecx + 16379]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x3ffb",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr s16, [x20]"
       ]
     },
     "movss xmm0, [ecx + 16380]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x3ffc",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr s16, [x20]"
       ]
     },
     "movss xmm0, [ecx + 16381]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x3ffd",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr s16, [x20]"
       ]
     },
     "movss xmm0, [ecx - 257]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x101 (257)",
-        "mov w20, w20",
+        "sub w20, w7, #0x101 (257)",
         "ldr s16, [x20]"
       ]
     },
     "movss xmm0, [ecx - 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "sub w20, w7, #0x100 (256)",
         "ldr s16, [x20]"
       ]
     },
     "movss xmm0, [ecx + 255]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0xff (255)",
-        "mov w20, w20",
+        "add w20, w7, #0xff (255)",
         "ldr s16, [x20]"
       ]
     },
     "movss xmm0, [ecx + 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "add w20, w7, #0x100 (256)",
         "ldr s16, [x20]"
       ]
     },
     "movsd xmm0, [ecx + 32759]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ff7",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr d16, [x20]"
       ]
     },
     "movsd xmm0, [ecx + 32760]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ff8",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr d16, [x20]"
       ]
     },
     "movsd xmm0, [ecx + 32761]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0x7ff9",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr d16, [x20]"
       ]
     },
     "movsd xmm0, [ecx - 257]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x101 (257)",
-        "mov w20, w20",
+        "sub w20, w7, #0x101 (257)",
         "ldr d16, [x20]"
       ]
     },
     "movsd xmm0, [ecx - 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "sub w20, w7, #0x100 (256)",
         "ldr d16, [x20]"
       ]
     },
     "movsd xmm0, [ecx + 255]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0xff (255)",
-        "mov w20, w20",
+        "add w20, w7, #0xff (255)",
         "ldr d16, [x20]"
       ]
     },
     "movsd xmm0, [ecx + 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "add w20, w7, #0x100 (256)",
         "ldr d16, [x20]"
       ]
     },
     "movq xmm0, [ecx + 65519]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0xffef",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr d16, [x20]"
       ]
     },
     "movq xmm0, [ecx + 65520]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0xfff0",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr d16, [x20]"
       ]
     },
     "movq xmm0, [ecx + 65521]": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "mov w20, #0xfff1",
-        "add x20, x7, x20",
-        "mov w20, w20",
+        "add w20, w7, w20",
         "ldr d16, [x20]"
       ]
     },
     "movq xmm0, [ecx - 257]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x101 (257)",
-        "mov w20, w20",
+        "sub w20, w7, #0x101 (257)",
         "ldr d16, [x20]"
       ]
     },
     "movq xmm0, [ecx - 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "sub x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "sub w20, w7, #0x100 (256)",
         "ldr d16, [x20]"
       ]
     },
     "movq xmm0, [ecx + 255]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0xff (255)",
-        "mov w20, w20",
+        "add w20, w7, #0xff (255)",
         "ldr d16, [x20]"
       ]
     },
     "movq xmm0, [ecx + 256]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "add x20, x7, #0x100 (256)",
-        "mov w20, w20",
+        "add w20, w7, #0x100 (256)",
         "ldr d16, [x20]"
       ]
     },
@@ -1047,11 +991,10 @@
         "mov rbx, gs:0x14"
       ],
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "ExpectedArm64ASM": [
         "ldr x20, [x28, #992]",
         "ldr x4, [x20, #256]",
-        "ldr x20, [x28, #992]",
         "ldur x6, [x20, #20]"
       ]
     },
@@ -1133,6 +1076,92 @@
         "ldr q2, [x28, #208]",
         "add x20, x7, x10",
         "stp q17, q2, [x20, #-976]"
+      ]
+    },
+    "Multiple FS segment registers": {
+      "x86Insts": [
+        "mov rax, fs:0x100",
+        "mov rbx, fs:0x14"
+      ],
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr x20, [x28, #984]",
+        "ldr x4, [x20, #256]",
+        "ldur x6, [x20, #20]"
+      ]
+    },
+    "FS segment register invalidated by wrfsbase": {
+      "x86Insts": [
+        "mov rax, fs:0x10",
+        "wrfsbase rcx",
+        "mov rbx, fs:0x18"
+      ],
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "ExpectedArm64ASM": [
+        "ldr x20, [x28, #984]",
+        "ldr x4, [x20, #16]",
+        "str x7, [x28, #984]",
+        "ldr x20, [x28, #984]",
+        "ldr x6, [x20, #24]"
+      ]
+    },
+    "SIB base+index reuse across offsets": {
+      "x86Insts": [
+        "mov eax, [rbx+rcx*4+0x8]",
+        "mov edx, [rbx+rcx*4+0x10]",
+        "mov esi, [rbx+rcx*4+0x18]"
+      ],
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "add x20, x6, x7, lsl #2",
+        "ldr w4, [x20, #8]",
+        "ldr w5, [x20, #16]",
+        "ldr w10, [x20, #24]"
+      ]
+    },
+    "SIB base+index invalidated by partial clobber": {
+      "x86Insts": [
+        "mov eax, [rbx+rcx*4+0x8]",
+        "add cl, 1",
+        "mov edx, [rbx+rcx*4+0x10]"
+      ],
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 13,
+      "ExpectedArm64ASM": [
+        "add x20, x6, x7, lsl #2",
+        "ldr w4, [x20, #8]",
+        "mov w20, #0x1",
+        "lsl w0, w7, #24",
+        "cmn w0, w20, lsl #24",
+        "add w26, w7, #0x1 (1)",
+        "mov x20, x7",
+        "bfxil x20, x26, #0, #8",
+        "mov x27, x7",
+        "mov x7, x20",
+        "add x20, x6, x7, lsl #2",
+        "ldr w5, [x20, #16]",
+        "cfinv"
+      ]
+    },
+    "SIB 32-bit addr override not folded with offset": {
+      "x86Insts": [
+        "mov eax, [ebx+ecx*4+0x8]",
+        "mov edx, [ebx+ecx*4+0x10]"
+      ],
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 8,
+      "ExpectedArm64ASM": [
+        "add x20, x6, #0x8 (8)",
+        "add x20, x20, x7, lsl #2",
+        "mov w20, w20",
+        "ldr w4, [x20]",
+        "add x20, x6, #0x10 (16)",
+        "add x20, x20, x7, lsl #2",
+        "mov w20, w20",
+        "ldr w5, [x20]"
       ]
     }
   }

@@ -94,6 +94,10 @@ public:
   DEF_INLINE(AddSub, X, ARMEmitter::IsImmAddSub(X))
   DEF_INLINE(LargeAddSub, X, ARMEmitter::IsImmAddSub(X) && Size >= OpSize::i32Bit);
   DEF_INLINE(Logical, X, ARMEmitter::Emitter::IsImmLogical(X, std::max((int)IR::OpSizeAsBits(Size), 32)));
+  DEF_INLINE(SignedMinMax, X,
+             static_cast<int64_t>(Size == OpSize::i32Bit ? static_cast<int32_t>(X) : X) >= -128 &&
+               static_cast<int64_t>(Size == OpSize::i32Bit ? static_cast<int32_t>(X) : X) <= 127);
+  DEF_INLINE(UnsignedMinMax, X, (Size == OpSize::i32Bit ? static_cast<uint32_t>(X) : X) <= 255);
 
   Ref InlineSubtractZero(OpSize Size, Ref Src1, Ref Src2) {
     // Only inline a zero if we won't inline the other source.

@@ -1,0 +1,86 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 49
+  },
+  "Comment": [
+    "Verify post-RA LoadContext pairing into LoadContextPair (ldp) for ascending and",
+    "descending adjacent AVX128 ymm high-half loads, while keeping non-adjacent loads",
+    "separate and single-source same-register ops as one ldr."
+  ],
+  "Instructions": {
+    "ascending adjacent ymm load (vsubps ymm0, ymm1, ymm2)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vsubps ymm0, ymm1, ymm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "fsub v16.4s, v17.4s, v18.4s",
+        "fsub v2.4s, v2.4s, v3.4s",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "descending adjacent ymm load swaps ldp destinations (vsubps ymm0, ymm2, ymm1)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vsubps ymm0, ymm2, ymm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q3, q2, [x28, #208]",
+        "fsub v16.4s, v18.4s, v17.4s",
+        "fsub v2.4s, v2.4s, v3.4s",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "non-adjacent ymm loads stay separate (vsubps ymm0, ymm1, ymm3)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vsubps ymm0, ymm1, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #208]",
+        "ldr q3, [x28, #240]",
+        "fsub v16.4s, v17.4s, v19.4s",
+        "fsub v2.4s, v2.4s, v3.4s",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "high boundary descending ymm15/ymm14 load (vsubps ymm0, ymm15, ymm14)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vsubps ymm0, ymm15, ymm14"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q3, q2, [x28, #416]",
+        "fsub v16.4s, v31.4s, v30.4s",
+        "fsub v2.4s, v2.4s, v3.4s",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "same-register ymm operands emit single ldr (vaddps ymm0, ymm1, ymm1)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vaddps ymm0, ymm1, ymm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #208]",
+        "fadd v16.4s, v17.4s, v17.4s",
+        "fadd v2.4s, v2.4s, v2.4s",
+        "str q2, [x28, #192]"
+      ]
+    }
+  }
+}

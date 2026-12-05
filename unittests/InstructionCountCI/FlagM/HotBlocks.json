@@ -8,7 +8,8 @@
     "DisabledHostFeatures": [
       "SVE128",
       "SVE256",
-      "AFP"
+      "AFP",
+      "CSSC"
     ],
     "BinaryCacheVersion": 49
   },
@@ -252,7 +253,7 @@
     },
     "bytemark DivideInternalFPF": {
       "x86InstructionCount": 13,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "Saw this in bytemark"
       ],
@@ -278,8 +279,7 @@
         "sub x8, x8, #0x18 (24)",
         "str x5, [x8]",
         "ldrb w14, [x11]",
-        "add x20, x14, x14, lsl #2",
-        "mov w7, w20",
+        "add w7, w14, w14, lsl #2",
         "ldrb w4, [x10]",
         "add w4, w4, w7",
         "mvn w27, w4",
@@ -288,7 +288,7 @@
     },
     "bytemark huffman 1": {
       "x86InstructionCount": 18,
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 20,
       "x86Insts": [
         "mov    r9,rdx",
         "mov    r8,rcx",
@@ -321,8 +321,7 @@
         "add x20, x6, #0x10 (16)",
         "add x12, x20, x12, lsl #2",
         "csel x12, x13, x12, lo",
-        "ldr w20, [x12]",
-        "sxtw x12, w20",
+        "ldrsw x12, [x12]",
         "add x10, x10, #0x1 (1)",
         "add x14, x12, x12, lsl #2",
         "add x13, x6, x14, lsl #2",
@@ -335,7 +334,7 @@
     },
     "bytemark huffman 2": {
       "x86InstructionCount": 10,
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "x86Insts": [
         "movsxd r9,r8d",
         "lea    r9,[r9+r9*4]",
@@ -352,17 +351,16 @@
         "sxtw x13, w12",
         "add x13, x13, x13, lsl #2",
         "add x20, x6, x13, lsl #2",
-        "ldr w20, [x20, #12]",
-        "cmp w20, w7",
-        "cset x20, eq",
-        "bfxil x7, x20, #0, #8",
-        "mov w20, #0x31",
-        "eor x7, x7, x20",
-        "add x20, x8, x11",
-        "strb w7, [x20, #80]",
+        "ldr w21, [x20, #12]",
+        "cmp w21, w7",
+        "cset x21, eq",
+        "bfxil x7, x21, #0, #8",
+        "mov w21, #0x31",
+        "eor x7, x7, x21",
+        "add x21, x8, x11",
+        "strb w7, [x21, #80]",
         "add x11, x11, #0x1 (1)",
         "mov w7, w12",
-        "add x20, x6, x13, lsl #2",
         "ldr w12, [x20, #8]",
         "mvn w27, w12",
         "adds w26, w12, #0x2 (2)"
@@ -431,7 +429,7 @@
     },
     "bytemark nn": {
       "x86InstructionCount": 12,
-      "ExpectedInstructionCount": 24,
+      "ExpectedInstructionCount": 20,
       "x86Insts": [
         "mulpd  xmm3,xmm2",
         "movupd xmm4,oword [rax+rdx*8+0x216190]",
@@ -454,19 +452,15 @@
         "ldr q20, [x20, x21, sxtx]",
         "fmul v20.2d, v20.2d, v22.2d",
         "fadd v20.2d, v20.2d, v19.2d",
-        "add x20, x4, x5, lsl #3",
         "mov w21, #0x55d0",
         "movk w21, #0x21, lsl #16",
         "ldr q19, [x20, x21, sxtx]",
         "fadd v19.2d, v19.2d, v20.2d",
-        "add x20, x4, x5, lsl #3",
         "str q19, [x20, x21, sxtx]",
-        "add x20, x4, x5, lsl #3",
         "mov w21, #0x7c10",
         "movk w21, #0x21, lsl #16",
         "ldr q19, [x20, x21, sxtx]",
         "fadd v19.2d, v19.2d, v20.2d",
-        "add x20, x4, x5, lsl #3",
         "str q19, [x20, x21, sxtx]",
         "add x5, x5, #0x2 (2)",
         "subs x26, x5, #0x22 (34)",
@@ -475,7 +469,7 @@
     },
     "000000000020e9bd <DoNNetIteration+0x21d>:": {
       "x86InstructionCount": 35,
-      "ExpectedInstructionCount": 52,
+      "ExpectedInstructionCount": 51,
       "x86Insts": [
         "mov    rsi,0xfffffffffffffee8",
         "xchg   ax,ax",
@@ -530,8 +524,7 @@
         "lsr x5, x5, #32",
         "add w5, w5, w4",
         "lsr w11, w5, #31",
-        "asr w5, w5, #19",
-        "add w5, w5, w11",
+        "add w5, w11, w5, asr #19",
         "mov w20, #0x408b",
         "movk w20, #0xf, lsl #16",
         "mul w5, w5, w20",
@@ -624,7 +617,7 @@
     },
     "glibc AVX memcpy block 2": {
       "x86InstructionCount": 22,
-      "ExpectedInstructionCount": 31,
+      "ExpectedInstructionCount": 28,
       "x86Insts": [
         "vmovdqu ymm5,yword [rsi+rdx*1-0x20]",
         "vmovdqu ymm6,yword [rsi+rdx*1-0x40]",
@@ -652,13 +645,10 @@
       "ExpectedArm64ASM": [
         "add x20, x10, x5",
         "ldp q21, q2, [x20, #-32]",
-        "add x20, x10, x5",
         "ldp q22, q3, [x20, #-64]",
         "mov x7, x11",
         "orr x11, x11, #0x1f",
-        "add x20, x10, x5",
         "ldp q23, q4, [x20, #-96]",
-        "add x20, x10, x5",
         "ldp q24, q5, [x20, #-128]",
         "sub x10, x10, x7",
         "add x11, x11, #0x1 (1)",
@@ -685,7 +675,7 @@
     },
     "bytemark strsift": {
       "x86InstructionCount": 15,
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 16,
       "x86Insts": [
         "mov    rsi,rdx",
         "and    rsi,0xfffffffffffffffc",
@@ -712,13 +702,10 @@
         "mov w12, #0x0",
         "add x20, x11, x12, lsl #3",
         "ldur q17, [x20, #-16]",
-        "add x20, x11, x12, lsl #3",
         "ldr q18, [x20]",
         "add v17.2d, v17.2d, v16.2d",
         "add v18.2d, v18.2d, v16.2d",
-        "add x20, x11, x12, lsl #3",
         "stur q17, [x20, #-16]",
-        "add x20, x11, x12, lsl #3",
         "str q18, [x20]",
         "add x12, x12, #0x4 (4)",
         "eor x27, x10, x12",

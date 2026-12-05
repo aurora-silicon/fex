@@ -210,11 +210,10 @@
       ]
     },
     "or bl, bh": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "",
       "ExpectedArm64ASM": [
-        "lsr w20, w6, #8",
-        "orr w26, w6, w20",
+        "orr w26, w6, w6, lsr #8",
         "cmn wzr, w26, lsl #24",
         "bfxil x6, x26, #0, #8",
         "cfinv"

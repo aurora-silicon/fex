@@ -1,0 +1,186 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2",
+      "CSSC"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 49
+  },
+  "Comment": [
+    "Verify FEAT_CSSC lowering of CMP/TEST/NEG + CMOVcc patterns into smin/smax/umin/umax/abs",
+    "when flags are dead, while preserving CMP + CSEL when flags remain live."
+  ],
+  "Instructions": {
+    "cssc 64-bit smax (cmp + cmovl)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp rax, rbx",
+        "cmovl rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "smax x4, x4, x6",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 64-bit smin (cmp + cmovg)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp rax, rbx",
+        "cmovg rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "smin x4, x4, x6",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 64-bit umax (cmp + cmovb)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp rax, rbx",
+        "cmovb rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "umax x4, x4, x6",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 64-bit umin (cmp + cmova)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp rax, rbx",
+        "cmova rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "umin x4, x4, x6",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 32-bit smin (cmp + cmovg)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp eax, ebx",
+        "cmovg eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "smin w4, w4, w6",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 32-bit umax (cmp + cmovb)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp eax, ebx",
+        "cmovb eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "umax w4, w4, w6",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 32-bit smax immediate negative": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov edx, -10",
+        "cmp eax, -10",
+        "cmovl eax, edx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w5, #0xfffffff6",
+        "smax w4, w4, #-10",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 32-bit umin immediate": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov edx, 200",
+        "cmp eax, 200",
+        "cmova eax, edx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w5, #0xc8",
+        "umin w4, w4, #200",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 32-bit abs (mov + neg + cmovs)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov ecx, edx",
+        "neg ecx",
+        "cmovs ecx, edx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "abs w7, w5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 64-bit abs (mov + neg + cmovl)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rcx, rdx",
+        "neg rcx",
+        "cmovl rcx, rdx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "abs x7, x5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "cssc 64-bit cmp + cmov with live flags stays cmp + csel": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "Comment": [
+        "Flags are live at block exit, so cmp must not be fused away."
+      ],
+      "x86Insts": [
+        "cmp rax, rbx",
+        "cmovl rax, rbx"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x4, x6",
+        "subs x26, x4, x6",
+        "csel x4, x6, x4, lt"
+      ]
+    }
+  }
+}

@@ -22,15 +22,29 @@
         "and v2.16b, v16.16b, v17.16b",
         "bic v3.16b, v17.16b, v16.16b",
         "umaxv h2, v2.8h",
-        "umaxv h3, v3.8h",
+        "umaxp v3.4s, v3.4s, v3.4s",
         "umov w20, v2.h[0]",
-        "umov w21, v3.h[0]",
+        "mov x21, v3.d[0]",
         "mov w27, #0x0",
         "cmp x21, #0x0 (0)",
         "cset x21, ne",
         "cmp w20, #0x0 (0)",
         "rmif x21, #63, #nzCv",
         "mov w26, #0x1"
+      ]
+    },
+    "ptest xmm0, xmm0": {
+      "ExpectedInstructionCount": 6,
+      "Comment": [
+        "0x66 0x0f 0x38 0x17 (self-test fast path)"
+      ],
+      "ExpectedArm64ASM": [
+        "umaxv h2, v16.8h",
+        "umov w20, v2.h[0]",
+        "mov w27, #0x0",
+        "cmp w20, #0x0 (0)",
+        "mov w26, #0x1",
+        "cfinv"
       ]
     },
     "adcx eax, ebx": {

@@ -640,9 +640,10 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   , HostSupportsSVE128 {ctx->HostFeatures.SupportsSVE128()}
   , HostSupportsSVE256 {ctx->HostFeatures.SupportsSVE256()}
   , HostSupportsAVX256 {ctx->HostFeatures.SupportsAVX() && ctx->HostFeatures.SupportsSVE256()}
-  , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0}
+  , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0 && ctx->HostFeatures.SupportsAFP != 0}
   , HostSupportsAFP {ctx->HostFeatures.SupportsAFP != 0}
   , HostSupportsAPFLG {ctx->HostFeatures.SupportsAPFLG != 0}
+  , HostSupportsSHA3 {ctx->HostFeatures.SupportsSHA3 != 0}
   , CTX {ctx}
   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
 

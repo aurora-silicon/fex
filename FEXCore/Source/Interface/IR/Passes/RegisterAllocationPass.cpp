@@ -63,7 +63,7 @@ public:
     : CPUID {CPUID} {}
   void Run(IREmitter* IREmit) override;
   void AddRegisters(IR::RegClass Class, uint32_t RegisterCount) override;
-  bool TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp);
+  bool TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp, bool SameGuestOpcode);
 
 private:
   RegisterClassData Classes[IR::NumClasses];
@@ -470,7 +470,8 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
     } else if (IROp->Size == OpSize::i32Bit) {
       return Op == OP_ADD || Op == OP_ADDWITHFLAGS || Op == OP_SUB || Op == OP_SUBWITHFLAGS || Op == OP_OR || Op == OP_XOR ||
              Op == OP_AND || Op == OP_ANDWITHFLAGS || Op == OP_ANDN || Op == OP_MUL || Op == OP_UMUL || Op == OP_ADDSHIFT ||
-             Op == OP_SUBSHIFT || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR;
+             Op == OP_SUBSHIFT || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR || Op == OP_SMIN || Op == OP_SMAX ||
+             Op == OP_UMIN || Op == OP_UMAX || Op == OP_ABS;
     }
   }
 
@@ -490,7 +491,72 @@ static bool IsZero(const IROp_Header* IROp) {
   return IROp->Op == OP_CONSTANT && IROp->C<IROp_Constant>()->Constant == 0;
 }
 
-bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp) {
+static bool IsRegInClass(PhysicalRegister Reg, RegClass Class) {
+  if (Reg.IsInvalid()) {
+    return false;
+  }
+
+  const auto Assigned = Reg.AsRegClass();
+  if (Class == RegClass::GPR) {
+    return Assigned == RegClass::GPR || Assigned == RegClass::GPRFixed;
+  }
+  if (Class == RegClass::FPR) {
+    return Assigned == RegClass::FPR || Assigned == RegClass::FPRFixed;
+  }
+  return false;
+}
+
+static bool IsSupportedMemPairOp(RegClass Class, OpSize Size) {
+  if (Class == RegClass::GPR) {
+    return Size == OpSize::i32Bit || Size == OpSize::i64Bit;
+  }
+  if (Class == RegClass::FPR) {
+    return Size == OpSize::i32Bit || Size == OpSize::i64Bit || Size == OpSize::i128Bit;
+  }
+  return false;
+}
+
+static bool ExtractMemConstOffset(const IRListView* IR, OrderedNodeWrapper Offset, MemOffsetType OffsetType, uint8_t OffsetScale,
+                                  int64_t& OutOffset) {
+  if (Offset.IsInvalid()) {
+    OutOffset = 0;
+    return true;
+  }
+
+  if (Offset.IsImmediate() || OffsetType != MemOffsetType::SXTX || OffsetScale != 1) {
+    return false;
+  }
+
+  const auto* OffsetOp = IR->GetOp<IROp_Header>(Offset);
+  if (OffsetOp->Op != OP_INLINECONSTANT) {
+    return false;
+  }
+
+  OutOffset = static_cast<int64_t>(OffsetOp->C<IROp_InlineConstant>()->Constant);
+  return true;
+}
+
+static bool IsAdjacentMemPairOffset(OpSize Size, int64_t Offset1, int64_t Offset2) {
+  const int64_t SizeBytes = static_cast<int64_t>(IR::OpSizeToSize(Size));
+  const int64_t MinOffset = -64 * SizeBytes;
+  const int64_t MaxOffset = 63 * SizeBytes;
+  return Offset1 >= MinOffset && Offset1 <= MaxOffset && (Offset1 & (SizeBytes - 1)) == 0 && Offset2 == Offset1 + SizeBytes;
+}
+
+static bool IsValidStoreMemPairValue(const IRListView* IR, RegClass Class, OrderedNodeWrapper Value) {
+  if (Value.IsImmediate()) {
+    return IsRegInClass(PhysicalRegister(Value), Class);
+  }
+
+  if (Class != RegClass::GPR || Value.IsInvalid()) {
+    return false;
+  }
+
+  const auto* ValueOp = IR->GetOp<IROp_Header>(Value);
+  return ValueOp->Op == OP_INLINECONSTANT && ValueOp->C<IROp_InlineConstant>()->Constant == 0;
+}
+
+bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp, bool SameGuestOpcode) {
   auto LastOp = IR->GetOp<IROp_Header>(LastNode);
 
   if (IROp->Op == OP_PUSH && LastOp->Op == OP_PUSH) {
@@ -515,6 +581,91 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
       IREmit->_PopTwo(IROp->Size, IROp->Args[0], LastOp->Args[1], IROp->Args[1]);
       IREmit->RemovePostRA(CodeNode);
       return true;
+    }
+  } else if (SameGuestOpcode && IROp->Op == OP_LOADMEM && LastOp->Op == OP_LOADMEM) {
+    // Only merge memory accesses originating from the same guest instruction so a
+    // page-boundary fault on the second access cannot change observable x86
+    // retirement or faulting RIP state across guest instructions.
+    const auto* Load = IROp->C<IROp_LoadMem>();
+    const auto* LastLoad = LastOp->C<IROp_LoadMem>();
+
+    if (LastOp->Size == IROp->Size && LastLoad->Class == Load->Class && IsSupportedMemPairOp(Load->Class, IROp->Size) &&
+        LastLoad->Addr.IsImmediate() && Load->Addr.IsImmediate()) {
+      const auto Base = PhysicalRegister(Load->Addr);
+      const auto Dst1 = PhysicalRegister(LastNode);
+      const auto Dst2 = PhysicalRegister(CodeNode);
+
+      int64_t Offset1 {};
+      int64_t Offset2 {};
+      // Require distinct destinations (ldp with Rt1 == Rt2 is CONSTRAINED UNPREDICTABLE),
+      // neither destination aliasing Base (Dst1 == Base breaks RAW; Dst2 == Base risks base
+      // corruption on Data Abort restart), and ascending adjacency to preserve access order.
+      if (PhysicalRegister(LastLoad->Addr) == Base && IsRegInClass(Base, RegClass::GPR) && IsRegInClass(Dst1, Load->Class) &&
+          IsRegInClass(Dst2, Load->Class) && Dst1 != Dst2 && Dst1 != Base && Dst2 != Base &&
+          ExtractMemConstOffset(IR, LastLoad->Offset, LastLoad->OffsetType, LastLoad->OffsetScale, Offset1) &&
+          ExtractMemConstOffset(IR, Load->Offset, Load->OffsetType, Load->OffsetScale, Offset2) &&
+          IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
+        IREmit->SetWriteCursorBefore(LastNode);
+        IREmit->_LoadMemPair(Load->Class, IROp->Size, Load->Addr, static_cast<uint32_t>(static_cast<int32_t>(Offset1)),
+                             OrderedNodeWrapper::FromImmediate(Dst1.Raw), OrderedNodeWrapper::FromImmediate(Dst2.Raw));
+        IREmit->RemovePostRA(CodeNode);
+        return true;
+      }
+    }
+  } else if (SameGuestOpcode && IROp->Op == OP_STOREMEM && LastOp->Op == OP_STOREMEM) {
+    // Only merge stores originating from the same guest instruction to preserve
+    // exact per-instruction faulting RIP and retirement boundaries.
+    const auto* Store = IROp->C<IROp_StoreMem>();
+    const auto* LastStore = LastOp->C<IROp_StoreMem>();
+
+    if (LastOp->Size == IROp->Size && LastStore->Class == Store->Class && IsSupportedMemPairOp(Store->Class, IROp->Size) &&
+        LastStore->Addr.IsImmediate() && Store->Addr.IsImmediate()) {
+      const auto Base = PhysicalRegister(Store->Addr);
+
+      int64_t Offset1 {};
+      int64_t Offset2 {};
+      // Require ascending adjacency to preserve store order; non-writeback stp permits
+      // Value1 == Value2 (including xzr/wzr) and Value == Base.
+      if (PhysicalRegister(LastStore->Addr) == Base && IsRegInClass(Base, RegClass::GPR) &&
+          IsValidStoreMemPairValue(IR, Store->Class, LastStore->Value) && IsValidStoreMemPairValue(IR, Store->Class, Store->Value) &&
+          ExtractMemConstOffset(IR, LastStore->Offset, LastStore->OffsetType, LastStore->OffsetScale, Offset1) &&
+          ExtractMemConstOffset(IR, Store->Offset, Store->OffsetType, Store->OffsetScale, Offset2) &&
+          IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
+        IREmit->SetWriteCursorBefore(LastNode);
+        IREmit->_StoreMemPair(Store->Class, IROp->Size, LastStore->Value, Store->Value, Store->Addr,
+                              static_cast<uint32_t>(static_cast<int32_t>(Offset1)));
+        IREmit->RemovePostRA(CodeNode);
+        return true;
+      }
+    }
+  } else if (IROp->Op == OP_LOADCONTEXT && LastOp->Op == OP_LOADCONTEXT) {
+    // Thread-private CpuStateFrame accesses cannot fault; require SameGuestOpcode when either
+    // destination is a fixed SRA guest register so GuestOpcode boundaries stay exact.
+    const auto* Load = IROp->C<IROp_LoadContext>();
+    const auto* LastLoad = LastOp->C<IROp_LoadContext>();
+
+    if (LastOp->Size == IROp->Size && LastLoad->Class == Load->Class && IsSupportedMemPairOp(Load->Class, IROp->Size)) {
+      const auto Dst1 = PhysicalRegister(LastNode);
+      const auto Dst2 = PhysicalRegister(CodeNode);
+      const bool BothNonFixed = Dst1.AsRegClass() == Load->Class && Dst2.AsRegClass() == Load->Class;
+
+      if ((SameGuestOpcode || BothNonFixed) && IsRegInClass(Dst1, Load->Class) && IsRegInClass(Dst2, Load->Class) && Dst1 != Dst2) {
+        const int64_t Offset1 = static_cast<int64_t>(LastLoad->Offset);
+        const int64_t Offset2 = static_cast<int64_t>(Load->Offset);
+        if (IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
+          IREmit->SetWriteCursorBefore(LastNode);
+          IREmit->_LoadContextPair(IROp->Size, Load->Class, LastLoad->Offset, OrderedNodeWrapper::FromImmediate(Dst1.Raw),
+                                   OrderedNodeWrapper::FromImmediate(Dst2.Raw));
+          IREmit->RemovePostRA(CodeNode);
+          return true;
+        } else if (IsAdjacentMemPairOffset(IROp->Size, Offset2, Offset1)) {
+          IREmit->SetWriteCursorBefore(LastNode);
+          IREmit->_LoadContextPair(IROp->Size, Load->Class, Load->Offset, OrderedNodeWrapper::FromImmediate(Dst2.Raw),
+                                   OrderedNodeWrapper::FromImmediate(Dst1.Raw));
+          IREmit->RemovePostRA(CodeNode);
+          return true;
+        }
+      }
     }
   } else if ((IROp->Op == OP_DIV || IROp->Op == OP_UDIV) && IROp->Size >= OpSize::i32Bit) {
     // If Upper came from a sign/zero extension, we only need a 64-bit division.
@@ -647,6 +798,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
     // Last nontrivial instruction, for merging as we go.
     Ref LastNode = nullptr;
+    bool LastNodeSameGuestOpcode = false;
 
     // Forward pass: Assign registers, spilling & optimizing as we go.
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
@@ -655,7 +807,15 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       // These do not read or write registers, and must be skipped for merging.
       // Since we'd be doing this check anyway for merging, do the check now so
       // we can skip the rest of the logic too.
-      if (IROp->Op == OP_GUESTOPCODE || IROp->Op == OP_INLINECONSTANT) {
+      // GuestOpcode marks a guest instruction boundary: keep LastNode for
+      // cross-instruction merges (e.g. PushTwo/PopTwo/KillMove), but record
+      // that LastNode is no longer in the same guest instruction.
+      if (IROp->Op == OP_GUESTOPCODE) {
+        LastNodeSameGuestOpcode = false;
+        continue;
+      }
+
+      if (IROp->Op == OP_INLINECONSTANT) {
         continue;
       }
 
@@ -674,6 +834,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             // we can merge, and end up unsoundly merging a mov+xchg sequence.
             IREmit->SetWriteCursorBefore(CodeNode);
             LastNode = nullptr;
+            LastNodeSameGuestOpcode = false;
 
             Ref Copy;
 
@@ -717,6 +878,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           if (!IsInRegisterFile(Old)) {
             IREmit->SetWriteCursorBefore(CodeNode);
             LastNode = nullptr;
+            LastNodeSameGuestOpcode = false;
 
             Ref Fill = InsertFill(Old);
 
@@ -751,18 +913,21 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       if (GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid()) {
         if (AssignReg(IROp, BlockIROp, CodeNode, IROp)) {
           LastNode = nullptr;
+          LastNodeSameGuestOpcode = false;
         }
       }
 
       if (IsTrivial(CodeNode, IROp)) {
         // Delete instructions that only exist for RA
         IREmit->RemovePostRA(CodeNode);
-      } else if (LastNode && TryPostRAMerge(LastNode, CodeNode, IROp)) {
+      } else if (LastNode && TryPostRAMerge(LastNode, CodeNode, IROp, LastNodeSameGuestOpcode)) {
         // Merge adjacent instructions
         IREmit->RemovePostRA(LastNode);
         LastNode = nullptr;
+        LastNodeSameGuestOpcode = false;
       } else {
         LastNode = CodeNode;
+        LastNodeSameGuestOpcode = true;
       }
     }
 

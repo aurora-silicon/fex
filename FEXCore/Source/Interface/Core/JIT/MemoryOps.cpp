@@ -775,6 +775,39 @@ DEF_OP(LoadMem) {
   }
 }
 
+DEF_OP(LoadMemSigned) {
+  const auto Op = IROp->C<IR::IROp_LoadMemSigned>();
+  const auto LoadSize = Op->LoadSize;
+  const auto DestSize = IROp->Size;
+
+  const auto MemReg = GetReg(Op->Addr);
+  const auto MemSrc = GenerateMemOperand(LoadSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+  const auto Dst = GetReg(Node);
+  const bool Wide = DestSize == IR::OpSize::i64Bit;
+
+  switch (LoadSize) {
+  case IR::OpSize::i8Bit:
+    if (Wide) {
+      ldrsb(Dst.X(), MemSrc);
+    } else {
+      ldrsb(Dst.W(), MemSrc);
+    }
+    break;
+  case IR::OpSize::i16Bit:
+    if (Wide) {
+      ldrsh(Dst.X(), MemSrc);
+    } else {
+      ldrsh(Dst.W(), MemSrc);
+    }
+    break;
+  case IR::OpSize::i32Bit:
+    LOGMAN_THROW_A_FMT(Wide, "LoadMemSigned i32Bit requires 64-bit destination");
+    ldrsw(Dst.X(), MemSrc);
+    break;
+  default: LOGMAN_MSG_A_FMT("Unhandled LoadMemSigned size: {}", LoadSize); break;
+  }
+}
+
 DEF_OP(LoadMemPair) {
   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
   const auto Addr = GetReg(Op->Addr);

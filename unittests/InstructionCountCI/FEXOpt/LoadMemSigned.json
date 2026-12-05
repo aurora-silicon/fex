@@ -1,0 +1,196 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 49
+  },
+  "Comment": [
+    "Verify LoadMem + Sbfe folding into LoadMemSigned (ldrsb/ldrsh/ldrsw and",
+    "unscaled ldursb/ldursh/ldursw) across supported widths and addressing modes."
+  ],
+  "Instructions": {
+    "movsx ax, byte [rax]": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movsx ax, byte [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsb w20, [x4]",
+        "bfxil x4, x20, #0, #16"
+      ]
+    },
+    "movsx eax, byte [rax]": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsx eax, byte [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsb w4, [x4]"
+      ]
+    },
+    "movsx rax, byte [rax]": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsx rax, byte [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsb x4, [x4]"
+      ]
+    },
+    "movsx eax, word [rax]": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsx eax, word [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsh w4, [x4]"
+      ]
+    },
+    "movsx rax, word [rax]": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsx rax, word [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsh x4, [x4]"
+      ]
+    },
+    "movsxd rax, dword [rax]": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsxd rax, dword [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsw x4, [x4]"
+      ]
+    },
+    "movsx eax, byte [rax - 1] (negative disp)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsx eax, byte [rax - 1]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldursb w4, [x4, #-1]"
+      ]
+    },
+    "movsx rax, word [rax - 2] (negative disp)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsx rax, word [rax - 2]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldursh x4, [x4, #-2]"
+      ]
+    },
+    "movsxd rax, dword [rax - 4] (negative disp)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsxd rax, dword [rax - 4]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldursw x4, [x4, #-4]"
+      ]
+    },
+    "movsx rax, word [rax + 3] (unaligned disp)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsx rax, word [rax + 3]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldursh x4, [x4, #3]"
+      ]
+    },
+    "movsxd rax, dword [rax + 3] (unaligned disp)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsxd rax, dword [rax + 3]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldursw x4, [x4, #3]"
+      ]
+    },
+    "movsxd rax, dword [rax + 0x1000] (scaled disp)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsxd rax, dword [rax + 0x1000]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsw x4, [x4, #4096]"
+      ]
+    },
+    "movsx rax, word [rax + rcx*2] (scaled index)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsx rax, word [rax + rcx*2]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsh x4, [x4, x7, sxtx #1]"
+      ]
+    },
+    "movsxd rax, dword [rax + rcx*4] (scaled index)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsxd rax, dword [rax + rcx*4]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsw x4, [x4, x7, sxtx #2]"
+      ]
+    },
+    "movsx rax, word [rax + rcx] (unscaled index)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsx rax, word [rax + rcx]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsh x4, [x4, x7, sxtx]"
+      ]
+    },
+    "movsx ax, byte [rax - 1] (8->16 negative disp)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movsx ax, byte [rax - 1]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldursb w20, [x4, #-1]",
+        "bfxil x4, x20, #0, #16"
+      ]
+    },
+    "movsxd rax, dword [rax + 0x10000] (non-inlined disp)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movsxd rax, dword [rax + 0x10000]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x10000",
+        "ldrsw x4, [x4, x20, sxtx]"
+      ]
+    }
+  }
+}

@@ -171,15 +171,14 @@
     },
     "8-bit DEC dead": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "x86Insts": [
         "sub al, ah",
         "dec al",
         "test al, al"
       ],
       "ExpectedArm64ASM": [
-        "lsr w20, w4, #8",
-        "sub w20, w4, w20",
+        "sub w20, w4, w4, lsr #8",
         "bfxil x4, x20, #0, #8",
         "uxtb w20, w4",
         "sub w20, w20, #0x1 (1)",

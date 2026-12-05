@@ -39,13 +39,12 @@
       ]
     },
     "vtestps ymm0, ymm1": {
-      "ExpectedInstructionCount": 22,
+      "ExpectedInstructionCount": 21,
       "Comment": [
         "Map 2 0b01 0x0e 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "and v4.16b, v17.16b, v16.16b",
         "and v5.16b, v3.16b, v2.16b",
         "ushr v4.4s, v4.4s, #31",
@@ -93,13 +92,12 @@
       ]
     },
     "vtestpd ymm0, ymm1": {
-      "ExpectedInstructionCount": 22,
+      "ExpectedInstructionCount": 21,
       "Comment": [
         "Map 2 0b01 0x0f 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "and v4.16b, v17.16b, v16.16b",
         "and v5.16b, v3.16b, v2.16b",
         "ushr v4.2d, v4.2d, #63",
@@ -131,9 +129,9 @@
         "and v2.16b, v16.16b, v17.16b",
         "bic v3.16b, v17.16b, v16.16b",
         "umaxv h2, v2.8h",
-        "umaxv h3, v3.8h",
+        "umaxp v3.4s, v3.4s, v3.4s",
         "umov w20, v2.h[0]",
-        "umov w21, v3.h[0]",
+        "mov x21, v3.d[0]",
         "mov w27, #0x0",
         "cmp x21, #0x0 (0)",
         "cset x21, ne",
@@ -143,13 +141,12 @@
       ]
     },
     "vptest ymm0, ymm1": {
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 17,
       "Comment": [
         "Map 2 0b01 0x16 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "and v4.16b, v16.16b, v17.16b",
         "bic v5.16b, v17.16b, v16.16b",
         "and v6.16b, v2.16b, v3.16b",
@@ -157,15 +154,31 @@
         "umax v3.8h, v4.8h, v6.8h",
         "umax v2.8h, v5.8h, v2.8h",
         "umaxv h3, v3.8h",
-        "umaxv h2, v2.8h",
+        "umaxp v2.4s, v2.4s, v2.4s",
         "umov w20, v3.h[0]",
-        "umov w21, v2.h[0]",
+        "mov x21, v2.d[0]",
         "mov w27, #0x0",
         "cmp x21, #0x0 (0)",
         "cset x21, ne",
         "cmp w20, #0x0 (0)",
         "rmif x21, #63, #nzCv",
         "mov w26, #0x1"
+      ]
+    },
+    "vptest ymm0, ymm0": {
+      "ExpectedInstructionCount": 8,
+      "Comment": [
+        "Map 2 0b01 0x16 256-bit (self-test fast path)"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "orr v2.16b, v16.16b, v2.16b",
+        "umaxv h2, v2.8h",
+        "umov w20, v2.h[0]",
+        "mov w27, #0x0",
+        "cmp w20, #0x0 (0)",
+        "mov w26, #0x1",
+        "cfinv"
       ]
     },
     "vmaskmovps xmm0, xmm1, [rax]": {
@@ -310,13 +323,12 @@
       ]
     },
     "vmaskmovps [rax], ymm0, ymm1": {
-      "ExpectedInstructionCount": 33,
+      "ExpectedInstructionCount": 32,
       "Comment": [
         "Map 2 0b01 0x2e 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "mov w0, v16.s[0]",
         "tbz w0, #31, #+0x8",
         "st1 {v17.s}[0], [x4]",
@@ -366,13 +378,12 @@
       ]
     },
     "vmaskmovpd [rax], ymm0, ymm1": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x2f 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "mov x0, v16.d[0]",
         "tbz x0, #63, #+0x8",
         "st1 {v17.d}[0], [x4]",
@@ -532,13 +543,12 @@
       ]
     },
     "vpmaskmovd [rax], ymm0, ymm1": {
-      "ExpectedInstructionCount": 33,
+      "ExpectedInstructionCount": 32,
       "Comment": [
         "Map 2 0b01 0x8e 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "mov w0, v16.s[0]",
         "tbz w0, #31, #+0x8",
         "st1 {v17.s}[0], [x4]",
@@ -588,13 +598,12 @@
       ]
     },
     "vpmaskmovq [rax], ymm0, ymm1": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x8e 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "mov x0, v16.d[0]",
         "tbz x0, #63, #+0x8",
         "st1 {v17.d}[0], [x4]",

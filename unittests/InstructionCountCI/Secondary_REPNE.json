@@ -321,7 +321,7 @@
       ]
     },
     "insertq xmm0, xmm1, 0, 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "SSE4a",
         "0xf2 0x0f 0x78"
@@ -329,13 +329,11 @@
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "fmov d2, x20",
-        "and v3.8b, v17.8b, v2.8b",
-        "bic v2.8b, v16.8b, v2.8b",
-        "orr v16.8b, v2.8b, v3.8b"
+        "bit v16.8b, v17.8b, v2.8b"
       ]
     },
     "insertq xmm0, xmm1, 64, 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "SSE4a",
         "0xf2 0x0f 0x78"
@@ -343,9 +341,7 @@
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "fmov d2, x20",
-        "and v3.8b, v17.8b, v2.8b",
-        "bic v2.8b, v16.8b, v2.8b",
-        "orr v16.8b, v2.8b, v3.8b"
+        "bit v16.8b, v17.8b, v2.8b"
       ]
     },
     "insertq xmm0, xmm1, 32, 32": {

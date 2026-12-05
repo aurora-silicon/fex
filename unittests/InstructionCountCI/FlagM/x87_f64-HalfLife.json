@@ -516,7 +516,7 @@
     },
     "Block5": {
       "x86InstructionCount": 49,
-      "ExpectedInstructionCount": 88,
+      "ExpectedInstructionCount": 87,
       "x86Insts": [
         "fld dword [esp + 0x80]",
         "fsub dword [esp + 0x7c]",
@@ -641,8 +641,7 @@
         "strb w20, [x8, #48]",
         "ldrb w4, [x8, #48]",
         "add w20, w10, w4, lsl #1",
-        "ldrh w20, [x20, #4]",
-        "sxth w4, w20",
+        "ldrsh w4, [x20, #4]",
         "str w4, [x8, #8]",
         "str w6, [x8, #4]",
         "str w11, [x8]",

@@ -560,6 +560,7 @@ int main(int argc, char** argv, char** const envp) {
     FEATURE_BF16 = (1U << 20),
     FEATURE_TPIDRRO = (1U << 21),
     FEATURE_APFLG = (1U << 22),
+    FEATURE_SHA3 = (1U << 23),
   };
 
   uint64_t SVEWidth = 0;
@@ -627,6 +628,9 @@ int main(int argc, char** argv, char** const envp) {
   }
   if (TestHeaderData->EnabledHostFeatures & FEATURE_APFLG) {
     HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEAPFLG);
+  }
+  if (TestHeaderData->EnabledHostFeatures & FEATURE_SHA3) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLESHA3);
   }
 
   if (TestHeaderData->EnabledHostFeatures & FEATURE_TSO) {
@@ -700,6 +704,9 @@ int main(int argc, char** argv, char** const envp) {
   }
   if (TestHeaderData->DisabledHostFeatures & FEATURE_APFLG) {
     HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEAPFLG);
+  }
+  if (TestHeaderData->DisabledHostFeatures & FEATURE_SHA3) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLESHA3);
   }
 
   if (TestHeaderData->DisabledHostFeatures & FEATURE_TSO) {

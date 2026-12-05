@@ -5,6 +5,7 @@ set(TESTS
   fextl_function
   FileMappingBaseAddress
   Filesystem
+  HostFeatures
   InterruptableConditionVariable
   SecureExecution
   StringUtils

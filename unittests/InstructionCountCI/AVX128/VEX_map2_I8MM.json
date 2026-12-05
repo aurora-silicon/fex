@@ -32,7 +32,7 @@
     },
     "vpdpbusd ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0x50 256-bit",
         "vpdpbusd ymm0, ymm1, ymm2",
@@ -42,8 +42,7 @@
         "db 0xc4, 0xe2, 0x75, 0x50, 0xc2"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "usdot v16.4s, v17.16b, v18.16b",
         "usdot v2.4s, v3.16b, v4.16b",
@@ -70,7 +69,7 @@
     },
     "vpdpbusds ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 2 0b01 0x51 256-bit",
         "vpdpbusds ymm0, ymm1, ymm2",
@@ -80,8 +79,7 @@
         "db 0xc4, 0xe2, 0x75, 0x51, 0xc2"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "movi v5.2d, #0x0",
         "mov v6.16b, v5.16b",
@@ -113,7 +111,7 @@
     },
     "vpdpwssd ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "Map 2 0b01 0x52 256-bit",
         "vpdpwssd ymm0, ymm1, ymm2",
@@ -123,8 +121,7 @@
         "db 0xc4, 0xe2, 0x75, 0x52, 0xc2"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "smull v5.4s, v17.4h, v18.4h",
         "smull2 v6.4s, v17.8h, v18.8h",
@@ -159,7 +156,7 @@
     },
     "vpdpwssds ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 13,
       "Comment": [
         "Map 2 0b01 0x53 256-bit",
         "vpdpwssds ymm0, ymm1, ymm2",
@@ -169,8 +166,7 @@
         "db 0xc4, 0xe2, 0x75, 0x53, 0xc2"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "smull v5.4s, v17.4h, v18.4h",
         "smull2 v6.4s, v17.8h, v18.8h",

@@ -387,6 +387,7 @@ static void OverrideFeatures(FEXCore::HostFeatures* Features, uint64_t ForceSVEW
   ENABLE_DISABLE_OPTION(SupportsBF16, BF16, BF16);
   ENABLE_DISABLE_OPTION(SupportsCPUIndexInTPIDRRO, TPIDRRO, TPIDRRO);
   ENABLE_DISABLE_OPTION(SupportsAPFLG, APFLG, APFLG);
+  ENABLE_DISABLE_OPTION(SupportsSHA3, SHA3, SHA3);
   GET_SINGLE_OPTION(Crypto, CRYPTO);
 
 #undef ENABLE_DISABLE_OPTION
@@ -500,6 +501,7 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
   HostFeatures.SupportsAES = Features.Supports(CPUFeatures::Feature::AES);
   HostFeatures.SupportsCRC = Features.Supports(CPUFeatures::Feature::CRC32);
   HostFeatures.SupportsSHA = Features.Supports(CPUFeatures::Feature::SHA1) && Features.Supports(CPUFeatures::Feature::SHA2);
+  HostFeatures.SupportsSHA3 = Features.Supports(CPUFeatures::Feature::SHA3);
   HostFeatures.SupportsAtomics = Features.Supports(CPUFeatures::Feature::LSE);
   HostFeatures.SupportsRAND = Features.Supports(CPUFeatures::Feature::RNDR);
 
@@ -619,6 +621,14 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
 
   HandleErrata(&HostFeatures, MIDR);
   OverrideFeatures(&HostFeatures, ForceSVEWidth());
+
+  // ARMv8.7 FEAT_RPRES only increases FRECPE/FRSQRTE precision from 8-bit to 12-bit
+  // when FPCR.AH == 1 (FEAT_AFP). When SupportsAFP is false (either unsupported by the
+  // host or disabled via HostFeatures), FEX never sets FPCR.AH, so hardware FRECPE/FRSQRTE
+  // falls back to 8-bit precision which does not satisfy x86 RCP/RSQRT accuracy requirements.
+  if (!HostFeatures.SupportsAFP) {
+    HostFeatures.SupportsRPRES = false;
+  }
 
 #if defined(ARCHITECTURE_arm64) && !defined(_WIN32) && !defined(VIXL_SIMULATOR)
   if (HostFeatures.SupportsAPFLG && !HostFeatures.IsInstCountCI) {

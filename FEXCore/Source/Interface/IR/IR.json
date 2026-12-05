@@ -557,6 +557,16 @@
         "DestSize": "Size"
       },
 
+      "GPR = LoadMemSigned OpSize:#Size, OpSize:$LoadSize, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
+        "Desc": [
+          "Loads a value of width LoadSize from memory and sign-extends it into",
+          "a GPR destination. Matches Sbfe: i16/i32 destinations sign-extend to",
+          "32 bits (clearing bits 63..32) and i64 destinations sign-extend to 64 bits."
+        ],
+        "HasSideEffects": true,
+        "DestSize": "Size"
+      },
+
       "SSA:$Value1, SSA:$Value2 = LoadMemPair RegisterClass:$Class, OpSize:#Size, GPR:$Addr, u32:$Offset": {
         "Desc": ["Load a pair of values from memory."],
         "DestSize": "Size",
@@ -1614,6 +1624,45 @@
           "ResultSize == FEXCore::IR::OpSize::i32Bit || ResultSize == FEXCore::IR::OpSize::i64Bit"
         ]
       },
+      "GPR = SMin OpSize:#Size, GPR:$Src1, GPR:$Src2": {
+        "Desc": ["Signed integer minimum of two GPRs (requires FEAT_CSSC)"],
+        "Inline": ["", "SignedMinMax"],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ]
+      },
+      "GPR = SMax OpSize:#Size, GPR:$Src1, GPR:$Src2": {
+        "Desc": ["Signed integer maximum of two GPRs (requires FEAT_CSSC)"],
+        "Inline": ["", "SignedMinMax"],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ]
+      },
+      "GPR = UMin OpSize:#Size, GPR:$Src1, GPR:$Src2": {
+        "Desc": ["Unsigned integer minimum of two GPRs (requires FEAT_CSSC)"],
+        "Inline": ["", "UnsignedMinMax"],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ]
+      },
+      "GPR = UMax OpSize:#Size, GPR:$Src1, GPR:$Src2": {
+        "Desc": ["Unsigned integer maximum of two GPRs (requires FEAT_CSSC)"],
+        "Inline": ["", "UnsignedMinMax"],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ]
+      },
+      "GPR = Abs OpSize:#Size, GPR:$Src": {
+        "Desc": ["Signed integer absolute value of a GPR (requires FEAT_CSSC)"],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ]
+      },
       "GPR = MaskGenerateFromBitWidth GPR:$BitWidth": {
         "Desc": ["Generates a bit mask from with a value from [0, 63]",
                  "0 is special cased to full-mask",
@@ -2284,6 +2333,24 @@
         ]
       },
 
+      "FPR = VEor3 OpSize:#RegisterSize, FPR:$Vector1, FPR:$Vector2, FPR:$Vector3": {
+        "DestSize": "RegisterSize",
+        "ElementSize": "OpSize::i8Bit",
+        "Desc": ["Three-way bitwise XOR (Vector1 ^ Vector2 ^ Vector3; requires FEAT_SHA3)"],
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit"
+        ]
+      },
+
+      "FPR = VBcax OpSize:#RegisterSize, FPR:$Vector1, FPR:$Vector2, FPR:$Vector3": {
+        "DestSize": "RegisterSize",
+        "ElementSize": "OpSize::i8Bit",
+        "Desc": ["Bit clear and XOR (Vector1 ^ (Vector2 & ~Vector3); requires FEAT_SHA3)"],
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit"
+        ]
+      },
+
       "FPR = VXar OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$LHS, FPR:$RHS, u8:$Rotate": {
         "Desc": [
           "Performs an XOR of corresponding elements and then rotates them right by",
@@ -2320,6 +2387,16 @@
         "Desc": ["Does a horizontal pairwise add of elements across the two source vectors"],
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
+      },
+
+      "FPR = VUMaxP OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$VectorLower, FPR:$VectorUpper": {
+        "Desc": ["Does a horizontal pairwise unsigned maximum of elements across the two source vectors"],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize",
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i64Bit || RegisterSize == FEXCore::IR::OpSize::i128Bit",
+          "ElementSize == FEXCore::IR::OpSize::i8Bit || ElementSize == FEXCore::IR::OpSize::i16Bit || ElementSize == FEXCore::IR::OpSize::i32Bit"
+        ]
       },
 
       "FPR = VURAvg OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {

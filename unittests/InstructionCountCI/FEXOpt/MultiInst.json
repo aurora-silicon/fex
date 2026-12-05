@@ -1305,7 +1305,7 @@
     },
     "Sekiro spill block": {
       "x86InstructionCount": 119,
-      "ExpectedInstructionCount": 115,
+      "ExpectedInstructionCount": 105,
       "Comment": [
         "This block of code came from the settings screen when it loaded",
         "It was originally at RIP: 0x14232cca0 and has been deobfuscated"
@@ -1453,26 +1453,16 @@
         "str w7, [x8, #104]",
         "mov w21, #0x1000000",
         "add w4, w4, w21",
-        "lsr w4, w4, #25",
-        "add w4, w4, w10",
-        "asr w4, w4, #26",
-        "add w4, w4, w9",
-        "asr w4, w4, #25",
-        "add w4, w4, w19",
-        "asr w4, w4, #26",
-        "add w4, w4, w29",
-        "asr w4, w4, #25",
-        "add w4, w4, w16",
-        "asr w4, w4, #26",
-        "add w4, w4, w17",
-        "asr w4, w4, #25",
-        "add w4, w4, w15",
-        "asr w4, w4, #26",
-        "add w4, w4, w6",
-        "asr w4, w4, #25",
-        "add w4, w4, w11",
-        "asr w4, w4, #26",
-        "add w4, w4, w7",
+        "add w4, w10, w4, lsr #25",
+        "add w4, w9, w4, asr #26",
+        "add w4, w19, w4, asr #25",
+        "add w4, w29, w4, asr #26",
+        "add w4, w16, w4, asr #25",
+        "add w4, w17, w4, asr #26",
+        "add w4, w15, w4, asr #25",
+        "add w4, w6, w4, asr #26",
+        "add w4, w11, w4, asr #25",
+        "add w4, w7, w4, asr #26",
         "asr w4, w4, #25",
         "mul w4, w4, w20",
         "add w10, w10, w4",
@@ -1798,6 +1788,38 @@
         "adds x26, x27, #0x1 (1)",
         "str x26, [x10, #296]",
         "cfinv"
+      ]
+    },
+    "adjacent loads across guest instructions do not pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "Post-RA ldp pairing must stay within a single guest instruction so a",
+        "page-boundary fault on the second load preserves first-load retirement and faulting RIP."
+      ],
+      "x86Insts": [
+        "mov rcx, [rax]",
+        "mov rdx, [rax + 8]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr x7, [x4]",
+        "ldr x5, [x4, #8]"
+      ]
+    },
+    "adjacent stores across guest instructions do not pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "Post-RA stp pairing must stay within a single guest instruction to preserve",
+        "exact per-instruction faulting RIP boundaries."
+      ],
+      "x86Insts": [
+        "mov [rax], rcx",
+        "mov [rax + 8], rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x7, [x4]",
+        "str x5, [x4, #8]"
       ]
     }
   }

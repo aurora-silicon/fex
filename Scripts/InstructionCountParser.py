@@ -65,6 +65,7 @@ class HostFeatures(Flag) :
     FEATURE_BF16    = (1 << 20)
     FEATURE_TPIDRRO = (1 << 21)
     FEATURE_APFLG   = (1 << 22)
+    FEATURE_SHA3    = (1 << 23)
 
 HostFeaturesLookup = {
     "SVE128"  : HostFeatures.FEATURE_SVE128,
@@ -90,6 +91,7 @@ HostFeaturesLookup = {
     "BF16" : HostFeatures.FEATURE_BF16,
     "TPIDRRO" : HostFeatures.FEATURE_TPIDRRO,
     "APFLG" : HostFeatures.FEATURE_APFLG,
+    "SHA3" : HostFeatures.FEATURE_SHA3,
 }
 
 def GetHostFeatures(data):

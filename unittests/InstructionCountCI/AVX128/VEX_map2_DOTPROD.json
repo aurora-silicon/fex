@@ -40,7 +40,7 @@
     },
     "vpdpbusd ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 17,
       "Comment": [
         "Map 2 0b01 0x50 256-bit",
         "vpdpbusd ymm0, ymm1, ymm2",
@@ -50,8 +50,7 @@
         "db 0xc4, 0xe2, 0x75, 0x50, 0xc2"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "movi v5.16b, #0x80",
         "eor v5.16b, v17.16b, v5.16b",
@@ -95,7 +94,7 @@
     },
     "vpdpbusds ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 19,
       "Comment": [
         "Map 2 0b01 0x51 256-bit",
         "vpdpbusds ymm0, ymm1, ymm2",
@@ -105,8 +104,7 @@
         "db 0xc4, 0xe2, 0x75, 0x51, 0xc2"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "ldr q3, [x28, #208]",
+        "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
         "movi v5.16b, #0x80",
         "eor v5.16b, v17.16b, v5.16b",
