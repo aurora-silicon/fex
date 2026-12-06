@@ -409,7 +409,8 @@ TEST_CASE("ColdBranchStubs - Leaf-RET DAG, post-CALL return, and call-loop suspe
 
 TEST_CASE("ColdBranchStubs - RestoreRIPFromHostPC returns Frame->State.rip for Dispatcher addresses") {
   JITTestEnv Env;
-  // Compile a block and populate InlineJITBlockHeader so RestoreRIPFromHostPC has a valid active block.
+  // Compile a block; BlockStartBitmap automatically maps HostPC -> JITCodeHeader without
+  // needing any runtime InlineJITBlockHeader store.
   const auto Lines = Env.CompileBytes({0x89, 0xF8, 0xC3});
   REQUIRE(!Lines.empty());
 
@@ -418,11 +419,10 @@ TEST_CASE("ColdBranchStubs - RestoreRIPFromHostPC returns Frame->State.rip for D
   REQUIRE(HostEntry != 0);
 
   auto* Frame = Env.Thread->CurrentFrame;
-  Frame->State.InlineJITBlockHeader = HostEntry - sizeof(FEXCore::CPU::CPUBackend::JITCodeHeader);
   constexpr uint64_t ExpectedRetTarget = 0x00007FF712345678ULL;
   Frame->State.rip = ExpectedRetTarget;
 
-  // Inside the JIT block itself, RestoreRIPFromHostPC reconstructs GuestEntry.
+  // Inside the JIT block itself (even at instruction #0), RestoreRIPFromHostPC reconstructs GuestEntry.
   CHECK(Env.CTX->RestoreRIPFromHostPC(Env.Thread, HostEntry) == GuestEntry);
 
   // Inside the Dispatcher (outside the JIT block), RestoreRIPFromHostPC must return Frame->State.rip.

@@ -699,7 +699,7 @@ private:
 
   [[nodiscard]] bool HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const;
 
-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool EmitSuspendCheck = true);
+  void EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck = true);
 
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
 

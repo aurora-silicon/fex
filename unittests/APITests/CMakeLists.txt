@@ -1,6 +1,7 @@
 set(TESTS
   Allocator
   ArgumentParser
+  BlockStartBitmap
   ColdBranchStubs
   ExtendedVolatileMetadata
   fextl_function
@@ -29,6 +30,7 @@ target_link_libraries(DirectSyscallPassthrough PRIVATE ${LIBS} CommonTools Linux
 catch_discover_tests(DirectSyscallPassthrough
   TEST_SUFFIX ".DirectSyscallPassthrough.APITest")
 
+target_include_directories(BlockStartBitmap PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER)

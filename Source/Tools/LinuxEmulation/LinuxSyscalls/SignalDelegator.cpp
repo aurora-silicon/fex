@@ -428,15 +428,10 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
       ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER;
     }
   } else if (FprsUnspilled) {
-    // Interrupted inside a NoFP leaf thunk (e.g., host kernel vDSO): static GPRs are already in Frame->State,
-    // while static FPRs (v16..v31) remain live in ucontext. Spill FPRs into Frame->State and reconstruct guest RIP
-    // from the active thunk JIT block header (NoFP leaf thunks never make re-entrant guest callbacks).
+    // Interrupted inside a NoFP leaf thunk (e.g., host kernel vDSO): static GPRs and guest RIP are already
+    // in Frame->State (Op_Thunk stores Entry to Frame->State.rip before setting IN_THUNK_CALL |
+    // SRA_FPR_UNSPILLED), while static FPRs (v16..v31) remain live in ucontext.
     SpillSRAFPRs(Thread, ucontext);
-    if (InThunkCall) {
-      if (const uint64_t BlockEntry = CTX->GetGuestBlockEntry(Thread); BlockEntry != 0) {
-        Frame->State.rip = BlockEntry;
-      }
-    }
     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_FPR_IN_UCONTEXT;
   }
 

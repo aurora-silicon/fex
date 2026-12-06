@@ -13,7 +13,7 @@
       "FLAGM2",
       "CSSC"
     ],
-    "BinaryCacheVersion": 51
+    "BinaryCacheVersion": 52
   },
   "Comment": [
     "MMX instructions are defined as optimal without SRA being used for these instructions.",
