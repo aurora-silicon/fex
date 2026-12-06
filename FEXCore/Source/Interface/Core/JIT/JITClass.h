@@ -135,6 +135,20 @@ private:
   };
   fextl::vector<PendingAFPColdStub> PendingAFPColdStubs;
 
+  struct PendingRetMissStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::Register RipReg;
+  };
+  fextl::vector<PendingRetMissStub> PendingRetMissStubs;
+
+  struct PendingL1ColdStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel ResumeLabel;
+    ARMEmitter::Register RipReg;
+    bool IsCall {};
+  };
+  fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
+
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
