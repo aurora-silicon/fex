@@ -12,7 +12,7 @@
       "FLAGM2",
       "CSSC"
     ],
-    "BinaryCacheVersion": 50
+    "BinaryCacheVersion": 52
   },
   "Instructions": {
     "rep movsb": {

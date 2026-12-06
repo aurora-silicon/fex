@@ -9,7 +9,7 @@
       "FlagM",
       "FlagM2"
     ],
-    "BinaryCacheVersion": 50
+    "BinaryCacheVersion": 52
   },
   "Instructions": {
     "push es": {

@@ -94,7 +94,10 @@ struct alignas(64) CPUState {
   };
 
   // Cacheline: 0
-  uint64_t InlineJITBlockHeader {};
+  // Reserved slot preserving 16-byte alignment of gregs[0], 64-byte alignment of avx_high,
+  // and fixed ARM64EC Module.S offsets (SuspendDoorbell / AFPActive).
+  // JITCodeHeader* is recovered lock-free from HostPC via CodeBuffer::BlockStartBitmap.
+  uint64_t _Reserved0 {};
   // Reference counter for FEX's per-thread deferred signals.
   // Counts the nesting depth of program sections that cause signals to be deferred.
   NonAtomicRefCounter<uint64_t> DeferredSignalRefCount;
@@ -442,6 +445,13 @@ struct JITPointers {
 
   // Copy of process-wide named vector constants data.
   alignas(16) uint64_t NamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX][2];
+
+#ifdef _WIN32
+  // Dedicated 1-instruction `brk #0xCAFE` stub inside the Dispatcher for out-of-line
+  // RET CallRetStack-miss suspend traps (keeps IsDispatcherAddress(Pc) true so
+  // RestoreRIPFromHostPC returns Frame->State.rip = RipReg with post-RET RSP intact).
+  uint64_t SuspendTrapHandler {};
+#endif
 };
 
 // Each guest JIT frame has one of these

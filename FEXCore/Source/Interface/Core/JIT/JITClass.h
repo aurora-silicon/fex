@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/JIT/Relocations.h"
+#include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IntrusiveIRList.h"
 #include "Interface/IR/RegisterAllocationData.h"
@@ -134,6 +135,30 @@ private:
     ARMEmitter::BackwardLabel ResumeLabel;
   };
   fextl::vector<PendingAFPColdStub> PendingAFPColdStubs;
+
+  struct PendingRetMissStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::Register RipReg;
+  };
+  fextl::vector<PendingRetMissStub> PendingRetMissStubs;
+
+  struct PendingL1ColdStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel ResumeLabel;
+    ARMEmitter::Register RipReg;
+    bool IsCall {};
+  };
+  fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
+
+#ifdef _WIN32
+  struct PendingExternalEntryStub {
+    uint64_t GuestRIP;
+    uint32_t GuestEntryOffset;
+    ARMEmitter::BiDirectionalLabel* InternalTarget;
+  };
+  fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
+  MultiblockSuspendAnalysis SuspendAnalysis;
+#endif
 
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
@@ -674,7 +699,7 @@ private:
 
   [[nodiscard]] bool HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const;
 
-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+  void EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck = true);
 
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
 
