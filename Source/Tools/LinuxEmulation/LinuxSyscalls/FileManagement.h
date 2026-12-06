@@ -166,6 +166,8 @@ private:
   bool IsSelfNoFollow(const char* Pathname, int flags) const;
 
   bool RootFSPathExists(const char* Filepath) const;
+  bool RootFSPathIsRealDirectory(const char* Filepath) const;
+  bool RootFSPathIsSymlinkTo(const char* Filepath, std::string_view TargetA, std::string_view TargetB) const;
   size_t GetRootFSPrefixLen(const char* pathname, size_t len, bool AliasedOnly) const;
   ssize_t StripRootFSPrefix(char* pathname, ssize_t len, bool leaky) const;
 

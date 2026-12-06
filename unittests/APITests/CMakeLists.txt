@@ -28,6 +28,11 @@ target_link_libraries(DirectSyscallPassthrough PRIVATE ${LIBS} CommonTools Linux
 catch_discover_tests(DirectSyscallPassthrough
   TEST_SUFFIX ".DirectSyscallPassthrough.APITest")
 
+add_executable(ThunkDBPrefixes ThunkDBPrefixes.cpp)
+target_link_libraries(ThunkDBPrefixes PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(ThunkDBPrefixes
+  TEST_SUFFIX ".ThunkDBPrefixes.APITest")
+
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER)
   target_compile_definitions(PatchableDataMasks PRIVATE VIXL_DISASSEMBLER=1)
@@ -44,4 +49,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough)
+add_dependencies(api_tests DirectSyscallPassthrough ThunkDBPrefixes)

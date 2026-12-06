@@ -52,13 +52,45 @@ bool FileManager::RootFSPathExists(const char* Filepath) const {
   return FHU::Filesystem::ExistsAt(RootFSFD, RootFSFD == AT_FDCWD ? Filepath : Filepath + 1);
 }
 
+bool FileManager::RootFSPathIsRealDirectory(const char* Filepath) const {
+  LOGMAN_THROW_A_FMT(Filepath && Filepath[0] == '/', "Filepath needs to be absolute");
+  const char* Lookup = RootFSFD == AT_FDCWD ? Filepath : Filepath + 1;
+  struct stat Buffer {};
+  return ::fstatat(RootFSFD, Lookup, &Buffer, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(Buffer.st_mode);
+}
+
+bool FileManager::RootFSPathIsSymlinkTo(const char* Filepath, std::string_view TargetA, std::string_view TargetB) const {
+  LOGMAN_THROW_A_FMT(Filepath && Filepath[0] == '/', "Filepath needs to be absolute");
+  const char* Lookup = RootFSFD == AT_FDCWD ? Filepath : Filepath + 1;
+  char Buf[PATH_MAX];
+  const ssize_t Len = ::readlinkat(RootFSFD, Lookup, Buf, sizeof(Buf));
+  if (Len <= 0) {
+    return false;
+  }
+  std::string_view Target(Buf, static_cast<size_t>(Len));
+  while (Target.starts_with("./")) {
+    Target.remove_prefix(2);
+  }
+  while (Target.size() > 1 && Target.ends_with('/')) {
+    Target.remove_suffix(1);
+  }
+  return Target == TargetA || Target == TargetB;
+}
+
 void FileManager::LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBObject>& ThunkDB, bool Global) {
   auto ThunkDBPath = FEXCore::Config::GetConfigDirectory(Global) + "ThunksDB.json";
   fextl::vector<char> FileData;
   if (FEXCore::FileLoading::LoadFile(FileData, ThunkDBPath)) {
 
-    // If the thunksDB file exists then we need to check if the rootfs supports multi-arch or not.
+    // If the thunksDB file exists then we need to check the rootfs library layout:
+    // - Multiarch (Debian/Ubuntu/SteamRT): /usr/lib/{x86_64,i386}-linux-gnu
+    // - Traditional split (Fedora/openSUSE): distinct real /usr/lib64 (64-bit) and /usr/lib (32-bit)
+    // - Arch-style (Arch/Void/Alpine): /usr/lib for 64-bit (lib64 -> lib symlink or absent) and /usr/lib32 for 32-bit
     const bool RootFSIsMultiarch = RootFSPathExists("/usr/lib/x86_64-linux-gnu/") || RootFSPathExists("/usr/lib/i386-linux-gnu/");
+    const bool RootFSHasRealLib64Dir = RootFSPathIsRealDirectory("/usr/lib64");
+    const bool RootFSIsArchLayout = !RootFSIsMultiarch && !RootFSHasRealLib64Dir &&
+      (RootFSPathExists("/usr/lib32/") || RootFSPathIsSymlinkTo("/usr/lib64", "lib", "/usr/lib") ||
+       (Is64BitMode() && !RootFSPathExists("/usr/lib64/") && RootFSPathExists("/usr/lib/")));
 
     fextl::vector<fextl::string> PathPrefixes {};
     if (RootFSIsMultiarch) {
@@ -77,10 +109,30 @@ void FileManager::LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBO
       for (auto Prefix : LibPrefixes) {
         PathPrefixes.emplace_back(fextl::fmt::format("{}/{}", Prefix, ArchPrefix));
       }
+    } else if (RootFSIsArchLayout) {
+      // Distros like Arch Linux place 64-bit libraries in lib/ (often with a lib64 -> lib symlink)
+      // and 32-bit libraries in lib32/.
+      constexpr static std::array<std::string_view, 4> LibPrefixes = {
+        "/usr",
+        "/usr/local",
+        "", // root, the '/' will be appended in the next step.
+        "/usr/lib/pressure-vessel/overrides",
+      };
+
+      if (Is64BitMode()) {
+        for (auto Prefix : LibPrefixes) {
+          PathPrefixes.emplace_back(fextl::fmt::format("{}/lib", Prefix));
+          PathPrefixes.emplace_back(fextl::fmt::format("{}/lib64", Prefix));
+        }
+      } else {
+        for (auto Prefix : LibPrefixes) {
+          PathPrefixes.emplace_back(fextl::fmt::format("{}/lib32", Prefix));
+        }
+      }
     } else {
-      // Non multi-arch supporting distros like Fedora and Debian have a much more simple layout.
+      // Non multi-arch supporting distros like Fedora and openSUSE have a simple layout.
       // lib/ folders refer to 32-bit library folders.
-      // li64/ folders refer to 64-bit library folders.
+      // lib64/ folders refer to 64-bit library folders.
       constexpr static std::array<std::string_view, 4> LibPrefixes = {
         "/usr",
         "/usr/local",
