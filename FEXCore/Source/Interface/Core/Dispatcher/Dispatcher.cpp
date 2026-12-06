@@ -942,6 +942,18 @@ void Dispatcher::EmitDispatcher() {
     }
   }
 
+#ifdef _WIN32
+  {
+    // Dedicated 1-instruction `brk #0xCAFE` stub inside [DispatcherBegin, DispatcherEnd)
+    // for out-of-line RET CallRetStack-miss suspend traps. Because IsDispatcherAddress(Pc)
+    // is true here, RestoreRIPFromHostPC returns Frame->State.rip (set to RipReg before
+    // branching here) without re-executing RET or corrupting guest RSP.
+    static constexpr uint16_t SuspendMagic {0xCAFE};
+    SuspendTrapHandlerAddress = GetCursorAddress<uint64_t>();
+    brk(SuspendMagic);
+  }
+#endif
+
   (void)Bind(&l_CTX);
   dc64(reinterpret_cast<uintptr_t>(CTX));
   (void)Bind(&l_Sleep);
@@ -3013,6 +3025,9 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.F64FYL2XP1Handler = F64FYL2XP1HandlerAddress;
     Ptrs.F64FPREMHandler = F64FPREMHandlerAddress;
     Ptrs.F64FPREM1Handler = F64FPREM1HandlerAddress;
+#ifdef _WIN32
+    Ptrs.SuspendTrapHandler = SuspendTrapHandlerAddress;
+#endif
 
     // Fill in the fallback handlers
     InterpreterOps::FillFallbackIndexPointers(Ptrs.FallbackHandlerPointers, &ABIPointers[0]);
