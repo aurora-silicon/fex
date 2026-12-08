@@ -15,6 +15,7 @@ $end_info$
 #include "common/Guest.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <functional>
 #include <string_view>
@@ -58,7 +59,13 @@ static PFN_vkVoidFunction MakeGuestCallable(const char* origin, PFN_vkVoidFuncti
     }
     return nullptr;
   }
-  fprintf(stderr, "Linking address %p to host invoker %#zx\n", func, It->second);
+  static const bool LogLinks = []() {
+    const char* Env = std::getenv("FEX_VULKAN_THUNK_DEBUG");
+    return Env && Env[0] != '\0' && std::string_view {Env} != "0";
+  }();
+  if (LogLinks) {
+    fprintf(stderr, "Linking address %p to host invoker %#zx\n", func, It->second);
+  }
   LinkAddressToFunction((uintptr_t)func, It->second);
   return func;
 }

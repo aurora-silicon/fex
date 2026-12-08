@@ -14,6 +14,7 @@ $end_info$
 
 #include "common/Host.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <mutex>
@@ -124,10 +125,51 @@ static VkBool32 fexfn_impl_libvulkan_vkGetPhysicalDeviceXlibPresentationSupportK
 
 // Functions with callbacks are overridden to ignore the guest-side callbacks
 
+struct CachedDeviceProcs {
+  uint64_t gen {};
+  VkDevice dev {};
+  PFN_vkAllocateMemory alloc {};
+  PFN_vkFreeMemory free_fn {};
+  PFN_vkCreateShaderModule create_sm {};
+  PFN_vkDestroyDevice destroy_dev {};
+#ifdef IS_32BIT_THUNK
+  PFN_vkMapMemory map_mem {};
+  PFN_vkUpdateDescriptorSets update_desc {};
+  PFN_vkAllocateCommandBuffers alloc_cb {};
+  PFN_vkFreeCommandBuffers free_cb {};
+  PFN_vkGetDeviceQueue get_queue {};
+  PFN_vkGetPipelineCacheData get_pcache {};
+#endif
+};
+
+static std::atomic<uint64_t> VulkanDeviceGen {1};
+
+static const CachedDeviceProcs& GetDeviceProcs(VkDevice dev) {
+  thread_local CachedDeviceProcs cache {};
+  const uint64_t gen = VulkanDeviceGen.load(std::memory_order_acquire);
+  if (cache.gen != gen || cache.dev != dev) {
+    auto getp = LDR_PTR(vkGetDeviceProcAddr);
+    cache.alloc = reinterpret_cast<PFN_vkAllocateMemory>(getp(dev, "vkAllocateMemory"));
+    cache.free_fn = reinterpret_cast<PFN_vkFreeMemory>(getp(dev, "vkFreeMemory"));
+    cache.create_sm = reinterpret_cast<PFN_vkCreateShaderModule>(getp(dev, "vkCreateShaderModule"));
+    cache.destroy_dev = reinterpret_cast<PFN_vkDestroyDevice>(getp(dev, "vkDestroyDevice"));
+#ifdef IS_32BIT_THUNK
+    cache.map_mem = reinterpret_cast<PFN_vkMapMemory>(getp(dev, "vkMapMemory"));
+    cache.update_desc = reinterpret_cast<PFN_vkUpdateDescriptorSets>(getp(dev, "vkUpdateDescriptorSets"));
+    cache.alloc_cb = reinterpret_cast<PFN_vkAllocateCommandBuffers>(getp(dev, "vkAllocateCommandBuffers"));
+    cache.free_cb = reinterpret_cast<PFN_vkFreeCommandBuffers>(getp(dev, "vkFreeCommandBuffers"));
+    cache.get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(getp(dev, "vkGetDeviceQueue"));
+    cache.get_pcache = reinterpret_cast<PFN_vkGetPipelineCacheData>(getp(dev, "vkGetPipelineCacheData"));
+#endif
+    cache.dev = dev;
+    cache.gen = gen;
+  }
+  return cache;
+}
+
 static VkResult
 FEXFN_IMPL(vkCreateShaderModule)(VkDevice a_0, const VkShaderModuleCreateInfo* a_1, const VkAllocationCallbacks* a_2, VkShaderModule* a_3) {
-  (void*&)LDR_PTR(vkCreateShaderModule) = (void*)LDR_PTR(vkGetDeviceProcAddr)(a_0, "vkCreateShaderModule");
-  return LDR_PTR(vkCreateShaderModule)(a_0, a_1, nullptr, a_3);
+  return GetDeviceProcs(a_0).create_sm(a_0, a_1, nullptr, a_3);
 }
 
 static VkBool32
@@ -161,6 +203,9 @@ static VkResult FEXFN_IMPL(vkCreateDevice)(VkPhysicalDevice a_0, const VkDeviceC
                                            guest_layout<VkDevice*> a_3) {
   VkDevice out;
   auto ret = LDR_PTR(vkCreateDevice)(a_0, a_1, nullptr, &out);
+  if (ret == VK_SUCCESS) {
+    VulkanDeviceGen.fetch_add(1, std::memory_order_release);
+  }
   *a_3.get_pointer() = to_guest(to_host_layout(out));
 
   // Reload device-specific function pointers used in custom implementations.
@@ -170,9 +215,11 @@ static VkResult FEXFN_IMPL(vkCreateDevice)(VkPhysicalDevice a_0, const VkDeviceC
   // NOTE: Running KHR-GLES31.core.compute_shader.simple-compute-shared_context with zink may trigger related issues
   // TODO: Support multi-device scenarios everywhere
 #ifdef IS_32BIT_THUNK
-  fexldr_ptr_libvulkan_vkCmdSetVertexInputEXT = (PFN_vkCmdSetVertexInputEXT)fexldr_ptr_libvulkan_vkGetDeviceProcAddr(out, "vkCmdSetVertexIn"
-                                                                                                                          "putEXT");
-  fexldr_ptr_libvulkan_vkQueueSubmit = (PFN_vkQueueSubmit)fexldr_ptr_libvulkan_vkGetDeviceProcAddr(out, "vkQueueSubmit");
+  if (ret == VK_SUCCESS) {
+    fexldr_ptr_libvulkan_vkCmdSetVertexInputEXT =
+      reinterpret_cast<PFN_vkCmdSetVertexInputEXT>(fexldr_ptr_libvulkan_vkGetDeviceProcAddr(out, "vkCmdSetVertexInputEXT"));
+    fexldr_ptr_libvulkan_vkQueueSubmit = (PFN_vkQueueSubmit)fexldr_ptr_libvulkan_vkGetDeviceProcAddr(out, "vkQueueSubmit");
+  }
 #else
   // No functions affected on 64-bit
 #endif
@@ -180,14 +227,23 @@ static VkResult FEXFN_IMPL(vkCreateDevice)(VkPhysicalDevice a_0, const VkDeviceC
   return ret;
 }
 
+static void FEXFN_IMPL(vkDestroyDevice)(VkDevice a_0, const VkAllocationCallbacks* a_1) {
+  if (!a_0) {
+    return;
+  }
+  auto destroy = GetDeviceProcs(a_0).destroy_dev;
+  if (destroy) {
+    destroy(a_0, nullptr);
+  }
+  VulkanDeviceGen.fetch_add(1, std::memory_order_release);
+}
+
 static VkResult FEXFN_IMPL(vkAllocateMemory)(VkDevice a_0, const VkMemoryAllocateInfo* a_1, const VkAllocationCallbacks* a_2, VkDeviceMemory* a_3) {
-  (void*&)LDR_PTR(vkAllocateMemory) = (void*)LDR_PTR(vkGetDeviceProcAddr)(a_0, "vkAllocateMemory");
-  return LDR_PTR(vkAllocateMemory)(a_0, a_1, nullptr, a_3);
+  return GetDeviceProcs(a_0).alloc(a_0, a_1, nullptr, a_3);
 }
 
 static void FEXFN_IMPL(vkFreeMemory)(VkDevice a_0, VkDeviceMemory a_1, const VkAllocationCallbacks* a_2) {
-  (void*&)LDR_PTR(vkFreeMemory) = (void*)LDR_PTR(vkGetDeviceProcAddr)(a_0, "vkFreeMemory");
-  LDR_PTR(vkFreeMemory)(a_0, a_1, nullptr);
+  GetDeviceProcs(a_0).free_fn(a_0, a_1, nullptr);
 }
 
 static VkResult FEXFN_IMPL(vkCreateDebugReportCallbackEXT)(VkInstance a_0, guest_layout<const VkDebugReportCallbackCreateInfoEXT*> a_1,
@@ -233,16 +289,20 @@ VkResult fexfn_impl_libvulkan_vkEnumeratePhysicalDevices(VkInstance instance, ui
 
 void fexfn_impl_libvulkan_vkGetDeviceQueue(VkDevice device, uint32_t family_index, uint32_t queue_index, guest_layout<VkQueue*> queue) {
   VkQueue out;
-  (void*&)fexldr_ptr_libvulkan_vkGetDeviceQueue = (void*)LDR_PTR(vkGetDeviceProcAddr)(device, "vkGetDeviceQueue");
-  fexldr_ptr_libvulkan_vkGetDeviceQueue(device, family_index, queue_index, &out);
+  GetDeviceProcs(device).get_queue(device, family_index, queue_index, &out);
   *queue.get_pointer() = to_guest(to_host_layout(out));
 }
 
 VkResult fexfn_impl_libvulkan_vkAllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* info,
                                                        guest_layout<VkCommandBuffer*> buffers) {
-  std::vector<VkCommandBuffer> out(info->commandBufferCount);
-  (void*&)fexldr_ptr_libvulkan_vkAllocateCommandBuffers = (void*)LDR_PTR(vkGetDeviceProcAddr)(device, "vkAllocateCommandBuffers");
-  auto ret = fexldr_ptr_libvulkan_vkAllocateCommandBuffers(device, info, out.data());
+  VkCommandBuffer stack_out[16];
+  std::vector<VkCommandBuffer> heap_out;
+  VkCommandBuffer* out = stack_out;
+  if (info->commandBufferCount > 16) {
+    heap_out.resize(info->commandBufferCount);
+    out = heap_out.data();
+  }
+  auto ret = GetDeviceProcs(device).alloc_cb(device, info, out);
   if (ret == VK_SUCCESS) {
     for (size_t i = 0; i < info->commandBufferCount; ++i) {
       buffers.get_pointer()[i] = to_guest(to_host_layout(out[i]));
@@ -255,8 +315,7 @@ VkResult fexfn_impl_libvulkan_vkMapMemory(VkDevice device, VkDeviceMemory memory
                                           VkMemoryMapFlags flags, guest_layout<void**> data) {
   host_layout<void*> host_data {};
   void* mapped;
-  (void*&)fexldr_ptr_libvulkan_vkMapMemory = (void*)LDR_PTR(vkGetDeviceProcAddr)(device, "vkMapMemory");
-  auto ret = fexldr_ptr_libvulkan_vkMapMemory(device, memory, offset, size, flags, &mapped);
+  auto ret = GetDeviceProcs(device).map_mem(device, memory, offset, size, flags, &mapped);
   if (ret == VK_SUCCESS) {
     host_data.data = mapped;
     *data.get_pointer() = to_guest(host_data);
@@ -283,6 +342,45 @@ std::span<std::remove_cv_t<T>> RepackStructArray(uint32_t Count, const guest_lay
   return {HostData, Count};
 }
 
+// Stack-backed small-array repacker avoiding heap new[]/delete[] for Count <= InlineN.
+template<bool NeedsRepack, size_t InlineN, typename T>
+struct SmallRepackedArray {
+  using ValueT = std::remove_cv_t<T>;
+  ValueT InlineBuf[InlineN];
+  ValueT* Ptr = nullptr;
+  bool Heap = false;
+
+  SmallRepackedArray(uint32_t Count, const guest_layout<T*> GuestData) {
+    if (!GuestData.get_pointer() || Count == 0) {
+      return;
+    }
+    if (Count <= InlineN) {
+      Ptr = InlineBuf;
+    } else {
+      Ptr = new ValueT[Count];
+      Heap = true;
+    }
+    for (size_t i = 0; i < Count; ++i) {
+      auto& GuestElement = (const guest_layout<ValueT>&)GuestData.get_pointer()[i];
+      auto Element = host_layout<ValueT> {GuestElement};
+      if constexpr (NeedsRepack) {
+        fex_apply_custom_repacking_entry(Element, GuestElement);
+      }
+      Ptr[i] = Element.data;
+    }
+  }
+  SmallRepackedArray(const SmallRepackedArray&) = delete;
+  SmallRepackedArray& operator=(const SmallRepackedArray&) = delete;
+  ~SmallRepackedArray() {
+    if (Heap) {
+      delete[] Ptr;
+    }
+  }
+  ValueT* data() const {
+    return Ptr;
+  }
+};
+
 template<typename T>
 void DeleteRepackedStructArray(uint32_t Count, T* HostData, guest_layout<T*>& GuestData) {
   for (uint32_t i = 0; i < Count; ++i) {
@@ -298,51 +396,38 @@ void fexfn_impl_libvulkan_vkCmdSetVertexInputEXT(
   assert(GuestBindingDescs.get_pointer() && BindingDescCount > 0);
   assert(GuestAttributeDescs.get_pointer() && AttributeDescCount > 0);
 
-  auto BindingDescs = RepackStructArray(BindingDescCount, GuestBindingDescs);
-  auto AttributeDescs = RepackStructArray(AttributeDescCount, GuestAttributeDescs);
+  SmallRepackedArray<true, 16, const VkVertexInputBindingDescription2EXT> BindingDescs(BindingDescCount, GuestBindingDescs);
+  SmallRepackedArray<true, 32, const VkVertexInputAttributeDescription2EXT> AttributeDescs(AttributeDescCount, GuestAttributeDescs);
 
   fexldr_ptr_libvulkan_vkCmdSetVertexInputEXT(Buffer, BindingDescCount, BindingDescs.data(), AttributeDescCount, AttributeDescs.data());
-
-  delete[] AttributeDescs.data();
-  delete[] BindingDescs.data();
 }
 
 void fexfn_impl_libvulkan_vkUpdateDescriptorSets(VkDevice device, unsigned int descriptorWriteCount,
                                                  guest_layout<const VkWriteDescriptorSet*> pDescriptorWrites, unsigned int descriptorCopyCount,
                                                  guest_layout<const VkCopyDescriptorSet*> pDescriptorCopies) {
 
-  auto HostDescriptorWrites = RepackStructArray(descriptorWriteCount, pDescriptorWrites);
-  auto HostDescriptorCopies = RepackStructArray(descriptorCopyCount, pDescriptorCopies);
+  SmallRepackedArray<true, 16, const VkWriteDescriptorSet> HostDescriptorWrites(descriptorWriteCount, pDescriptorWrites);
+  SmallRepackedArray<true, 16, const VkCopyDescriptorSet> HostDescriptorCopies(descriptorCopyCount, pDescriptorCopies);
 
-  (void*&)fexldr_ptr_libvulkan_vkUpdateDescriptorSets = (void*)LDR_PTR(vkGetDeviceProcAddr)(device, "vkUpdateDescriptorSets");
-  fexldr_ptr_libvulkan_vkUpdateDescriptorSets(device, descriptorWriteCount, HostDescriptorWrites.data(), descriptorCopyCount,
-                                              HostDescriptorCopies.data());
-
-  delete[] HostDescriptorCopies.data();
-  delete[] HostDescriptorWrites.data();
+  GetDeviceProcs(device).update_desc(device, descriptorWriteCount, HostDescriptorWrites.data(), descriptorCopyCount, HostDescriptorCopies.data());
 }
 
 VkResult fexfn_impl_libvulkan_vkQueueSubmit(VkQueue queue, uint32_t submit_count, guest_layout<const VkSubmitInfo*> submit_infos, VkFence fence) {
 
-  auto HostSubmitInfos = RepackStructArray(submit_count, submit_infos);
-  auto ret = fexldr_ptr_libvulkan_vkQueueSubmit(queue, submit_count, HostSubmitInfos.data(), fence);
-  delete[] HostSubmitInfos.data();
-  return ret;
+  SmallRepackedArray<true, 8, const VkSubmitInfo> HostSubmitInfos(submit_count, submit_infos);
+  return fexldr_ptr_libvulkan_vkQueueSubmit(queue, submit_count, HostSubmitInfos.data(), fence);
 }
 
 void fexfn_impl_libvulkan_vkFreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t num_buffers,
                                                guest_layout<const VkCommandBuffer*> buffers) {
 
-  auto HostBuffers = RepackStructArray<false>(num_buffers, buffers);
-  (void*&)fexldr_ptr_libvulkan_vkFreeCommandBuffers = (void*)LDR_PTR(vkGetDeviceProcAddr)(device, "vkFreeCommandBuffers");
-  fexldr_ptr_libvulkan_vkFreeCommandBuffers(device, pool, num_buffers, HostBuffers.data());
-  delete[] HostBuffers.data();
+  SmallRepackedArray<false, 16, const VkCommandBuffer> HostBuffers(num_buffers, buffers);
+  GetDeviceProcs(device).free_cb(device, pool, num_buffers, HostBuffers.data());
 }
 
 VkResult fexfn_impl_libvulkan_vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, guest_layout<uint32_t*> guest_data_size, void* data) {
   size_t data_size = guest_data_size.get_pointer()->data;
-  (void*&)fexldr_ptr_libvulkan_vkGetPipelineCacheData = (void*)LDR_PTR(vkGetDeviceProcAddr)(device, "vkGetPipelineCacheData");
-  auto ret = fexldr_ptr_libvulkan_vkGetPipelineCacheData(device, cache, &data_size, data);
+  auto ret = GetDeviceProcs(device).get_pcache(device, cache, &data_size, data);
   *guest_data_size.get_pointer() = data_size;
   return ret;
 }
@@ -358,6 +443,8 @@ static PFN_vkVoidFunction LookupCustomVulkanFunction(const char* a_1) {
     return (PFN_vkVoidFunction)fexfn_impl_libvulkan_vkCreateInstance;
   } else if (a_1 == "vkCreateDevice"sv) {
     return (PFN_vkVoidFunction)fexfn_impl_libvulkan_vkCreateDevice;
+  } else if (a_1 == "vkDestroyDevice"sv) {
+    return (PFN_vkVoidFunction)fexfn_impl_libvulkan_vkDestroyDevice;
   } else if (a_1 == "vkAllocateMemory"sv) {
     return (PFN_vkVoidFunction)fexfn_impl_libvulkan_vkAllocateMemory;
   } else if (a_1 == "vkFreeMemory"sv) {
