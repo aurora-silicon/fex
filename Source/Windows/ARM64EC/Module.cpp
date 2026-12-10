@@ -32,6 +32,7 @@ $end_info$
 #include "Windows/Common/Arm64ECFPCRState.h"
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
+#include "Windows/Common/SuspendAllThreads.h"
 #include "Common/CallRetStack.h"
 #include "Common/JITGuardPage.h"
 #include "Common/Config.h"
@@ -1095,45 +1096,25 @@ NTSTATUS ProcessInit() {
 }
 
 static void SuspendAllThreads() {
-  // Pulse suspending with lock to ensure threads exit.
-  const auto CurrentThread = GetCurrentThreadId();
-  while (true) {
-    bool AllSuspended = true;
-    {
-      // Hold the thread creation mutex so none are created while we're suspending.
-      std::scoped_lock Lock(ThreadCreationMutex);
-      for (auto& Thread : Threads) {
-        bool Self = Thread.first == CurrentThread;
-        if (Self) {
-          // Don't suspend self.
-          continue;
-        }
-
-        auto FrontendData = GetFrontendThreadData(Thread.second);
-        ULONG SuspendCount {};
-        RtlWow64SuspendThread(*FrontendData->ThreadHandle, &SuspendCount);
-
-        if (SuspendCount != 0) {
-          // This will wait for the thread to be suspended. Only execute if we know the thread /should/ be suspended.
-          // SuspendCount may saturate to max, but we don't care here.
-          CONTEXT TmpContext;
-          TmpContext.ContextFlags = CONTEXT_CONTROL;
-          NtGetContextThread(*FrontendData->ThreadHandle, &TmpContext);
-        } else {
-          // Wasn't suspended.
-          AllSuspended = false;
-        }
+  FEX::Windows::SuspendAllThreads(
+    ThreadCreationMutex, Threads, GetCurrentThreadId(),
+    [](FEXCore::Core::InternalThreadState* Thread) -> std::optional<FEX::Windows::ScopedHandle> {
+      const auto& ThreadHandle = GetFrontendThreadData(Thread)->ThreadHandle;
+      ULONG SuspendCount {};
+      RtlWow64SuspendThread(*ThreadHandle, &SuspendCount);
+      if (SuspendCount == 0) {
+        // Wasn't suspended.
+        return std::nullopt;
       }
-    }
-
-    if (AllSuspended) {
-      // All threads suspended, free to continue.
-      break;
-    }
-
-    // Wait a second to let threads catch up.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+      // Waited on with the lock released, when the thread may already have freed its FrontendThreadData in ThreadTerm.
+      return FEX::Windows::DupHandle(*ThreadHandle, THREAD_GET_CONTEXT);
+    },
+    [](const FEX::Windows::ScopedHandle& ThreadHandle) {
+      // This will wait for the thread to be suspended. SuspendCount may saturate to max, but we don't care here.
+      CONTEXT TmpContext;
+      TmpContext.ContextFlags = CONTEXT_CONTROL;
+      NtGetContextThread(*ThreadHandle, &TmpContext);
+    });
 }
 
 void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
