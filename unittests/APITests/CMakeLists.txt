@@ -13,6 +13,7 @@ set(TESTS
   RIPAnchorAndCfinv
   SecureExecution
   StringUtils
+  SuspendAllThreads
   TinyLeafInline
   WildcardMatcher)
 
