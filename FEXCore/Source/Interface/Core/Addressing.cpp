@@ -23,12 +23,12 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
         .GPRSize = GPRSize,
         .AnchorOffset = A.RIPAnchorOffset,
       };
-      if (Ref Anchor = CacheCtx->Cache->LookupAnchor(Key, CacheCtx->InstIndex)) {
+      if (Ref Anchor = CacheCtx->Cache->LookupRIPAnchor(Key, CacheCtx->InstIndex)) {
         Base = Anchor;
       } else {
         Base = IREmit->_EntrypointOffset(GPRSize, A.RIPAnchorOffset + A.Offset);
         if (A.Offset == 0) {
-          CacheCtx->Cache->InsertAnchor(Key, Base, CacheCtx->InstIndex);
+          CacheCtx->Cache->InsertRIPAnchor(Key, Base, CacheCtx->InstIndex);
         }
         Residual = 0;
       }
@@ -195,7 +195,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     };
     const bool FitsMemImm = (A.Offset == 0) || (AtomicTSO && !Vector && HostSupportsTSOImm9 && OffsetIsSIMM9) ||
                             (!AtomicTSO && (OffsetIsSIMM9 || OffsetIsUnsignedScaled));
-    Ref Anchor = CacheCtx->Cache->LookupAnchor(Key, CacheCtx->InstIndex);
+    Ref Anchor = CacheCtx->Cache->LookupRIPAnchor(Key, CacheCtx->InstIndex);
     if (Anchor) {
       if (FitsMemImm) {
         return {
@@ -212,7 +212,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     }
     if (FitsMemImm) {
       Anchor = IREmit->_EntrypointOffset(GPRSize, A.RIPAnchorOffset);
-      CacheCtx->Cache->InsertAnchor(Key, Anchor, CacheCtx->InstIndex);
+      CacheCtx->Cache->InsertRIPAnchor(Key, Anchor, CacheCtx->InstIndex);
       return {
         .Base = Anchor,
         .Index = A.Offset != 0 ? IREmit->Constant(A.Offset) : IREmit->Invalid(),
@@ -237,6 +237,47 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
       .IndexType = MemOffsetType::SXTX,
       .IndexScale = 1,
     };
+  }
+
+  // Anchor caching for large/negative single-base offsets (e.g. negative stack frames `[rbp - 0x180]`
+  // or unaligned large XMM offsets `[rbx + 0x104]`): split into a 256-byte aligned anchor plus a
+  // residual in [0, 255] (guaranteed SIMM9 for all sizes/alignments <= 16B). Require the anchor
+  // immediate to fit ARM64's 1-instruction ADD/SUB immediate so single accesses never regress while
+  // nearby accesses in the same 256-byte window reuse the cached anchor in 1 instruction.
+  if (!AtomicTSO && !Is32Bit && GPRSizeMatchesAddrSize && !OffsetIsSIMM9 && !OffsetIsUnsignedScaled && A.Offset != 0 &&
+      A.HasBase() && !A.HasIndex() && !A.Segment && AccessSize <= OpSize::i128Bit &&
+      CacheCtx && CacheCtx->Cache && A.Cacheable && A.BaseGPR < CacheCtx->Cache->GPRVersion.size()) {
+    const int64_t AnchorOffset = A.Offset & ~0xFFLL;
+    const int64_t Residual = A.Offset - AnchorOffset; // Always in [0, 255]
+    const uint64_t AbsAnchor = AnchorOffset < 0 ? -static_cast<uint64_t>(AnchorOffset) : static_cast<uint64_t>(AnchorOffset);
+    const bool FitsImmAddSub = AbsAnchor <= 0xFFFULL || ((AbsAnchor & 0xFFFULL) == 0 && (AbsAnchor >> 12) <= 0xFFFULL);
+
+    if (AnchorOffset != 0 && FitsImmAddSub) {
+      const AddrBaseCache::AnchorKey Key {
+        .BaseVer = CacheCtx->Cache->GPRVersion[A.BaseGPR],
+        .BaseGPR = A.BaseGPR,
+        .GPRSize = GPRSize,
+        .AnchorOffset = AnchorOffset,
+      };
+
+      Ref Anchor = CacheCtx->Cache->LookupAnchor(Key, CacheCtx->InstIndex);
+      if (!Anchor) {
+        Ref Base = A.Base;
+        if (!Base) {
+          LOGMAN_THROW_A_FMT(CacheCtx->LoadGPR, "Deferred BaseGPR requires CacheCtx->LoadGPR");
+          Base = CacheCtx->LoadGPR(CacheCtx->Ctx, A.BaseGPR, GPRSize);
+        }
+        Anchor = IREmit->Add(GPRSize, Base, static_cast<uint64_t>(AnchorOffset));
+        CacheCtx->Cache->InsertAnchor(Key, Anchor, CacheCtx->InstIndex);
+      }
+
+      return {
+        .Base = Anchor,
+        .Index = Residual != 0 ? IREmit->Constant(Residual) : IREmit->Invalid(),
+        .IndexType = MemOffsetType::SXTX,
+        .IndexScale = 1,
+      };
+    }
   }
 
   if (AtomicTSO) {

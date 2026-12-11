@@ -4589,7 +4589,7 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
     }
     A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.GPR.GPR);
   } else if (Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation()) {
-    if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp && A.Segment && SegCacheable) {
+    if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp && (!A.Segment || SegCacheable)) {
       A.BaseGPR = Operand.Data.GPRIndirect.GPR;
       A.Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
       A.Cacheable = true;

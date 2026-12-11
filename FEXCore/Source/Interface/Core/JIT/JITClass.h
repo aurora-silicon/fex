@@ -648,6 +648,13 @@ private:
   /**  @} */
 
   uint32_t SpillSlots {};
+
+  [[nodiscard]]
+  uint32_t GetSpillSlotSize() const {
+    // 16-byte slots cover all GPR and 128-bit ASIMD/NEON spills on non-SVE256 hosts,
+    // halving spill-stack L1D footprint while preserving 16-byte SP alignment.
+    return HostSupportsSVE256 ? 32U : 16U;
+  }
   using OpType = void (Arm64JITCore::*)(const IR::IROp_Header* IROp, IR::Ref Node);
 
   using ScalarFMAOpCaller =

@@ -12,7 +12,7 @@
       "FLAGM2",
       "TPIDRRO"
     ],
-    "BinaryCacheVersion": 54
+    "BinaryCacheVersion": 55
   },
   "Instructions": {
     "sgdt [rax]": {
@@ -1927,7 +1927,7 @@
       "ExpectedInstructionCount": 174,
       "Comment": "GROUP15 0x0F 0xAE /5",
       "ExpectedArm64ASM": [
-        "sub sp, sp, #0x40 (64)",
+        "sub sp, sp, #0x20 (32)",
         "ldr x20, [x4, #512]",
         "ubfx x20, x20, #0, #1",
         "cbnz x20, #+0x8",
@@ -2062,7 +2062,7 @@
         "ldp q12, q13, [x4, #736]",
         "ldp q14, q15, [x4, #768]",
         "str q2, [sp]",
-        "str q3, [sp, #32]",
+        "str q3, [sp, #16]",
         "ldp q2, q3, [x4, #800]",
         "stp q2, q3, [x28, #416]",
         "stp q14, q15, [x28, #384]",
@@ -2072,7 +2072,7 @@
         "stp q6, q7, [x28, #256]",
         "stp q4, q5, [x28, #224]",
         "ldr q2, [sp]",
-        "ldr q3, [sp, #32]",
+        "ldr q3, [sp, #16]",
         "stp q2, q3, [x28, #192]",
         "b #+0x28",
         "movi v2.2d, #0x0",
@@ -2100,7 +2100,7 @@
         "bfi x0, x1, #24, #1",
         "msr fpcr, x0",
         "b #+0x4",
-        "add sp, sp, #0x40 (64)"
+        "add sp, sp, #0x20 (32)"
       ]
     },
     "mfence": {

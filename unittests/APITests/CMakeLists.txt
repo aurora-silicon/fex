@@ -1,4 +1,5 @@
 set(TESTS
+  AddrCacheAnchor
   Allocator
   ArgumentParser
   Arm64ECFastLeaves
@@ -10,6 +11,7 @@ set(TESTS
   InterruptableConditionVariable
   LazyAFP
   PatchableDataMasks
+  RegisterAllocationSpillSlots
   RIPAnchorAndCfinv
   SecureExecution
   StringUtils
@@ -37,6 +39,8 @@ target_link_libraries(ThunkDBPrefixes PRIVATE ${LIBS} CommonTools LinuxEmulation
 catch_discover_tests(ThunkDBPrefixes
   TEST_SUFFIX ".ThunkDBPrefixes.APITest")
 
+target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

@@ -390,13 +390,21 @@ void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {
 
 void VirtualNameNOP(const char*, const void*, size_t) {}
 void VirtualTHPNOP(const void* Ptr, size_t Size, THPControl Control) {}
+void VirtualAdviseColdNOP(const void* Ptr, size_t Size) {}
+bool VirtualMadviseDontNeedNOP(const void* Ptr, size_t Size) {
+  return false;
+}
 
 VirtualNamePtr VirtualName {VirtualNameNOP};
 VirtualTHPPtr VirtualTHPControl {VirtualTHPNOP};
+VirtualAdviseColdPtr VirtualAdviseCold {VirtualAdviseColdNOP};
+VirtualMadviseDontNeedPtr VirtualMadviseDontNeed {VirtualMadviseDontNeedNOP};
 
 void SetupHooks(size_t PageSize, HookPtrs Ptrs) {
-  VirtualName = Ptrs.VirtualName;
-  VirtualTHPControl = Ptrs.VirtualTHPControl;
+  VirtualName = Ptrs.VirtualName ? Ptrs.VirtualName : VirtualNameNOP;
+  VirtualTHPControl = Ptrs.VirtualTHPControl ? Ptrs.VirtualTHPControl : VirtualTHPNOP;
+  VirtualAdviseCold = Ptrs.VirtualAdviseCold ? Ptrs.VirtualAdviseCold : VirtualAdviseColdNOP;
+  VirtualMadviseDontNeed = Ptrs.VirtualMadviseDontNeed ? Ptrs.VirtualMadviseDontNeed : VirtualMadviseDontNeedNOP;
   SetupAllocatorHooks(VirtualName);
 }
 

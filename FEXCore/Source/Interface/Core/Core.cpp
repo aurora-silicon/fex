@@ -1389,17 +1389,15 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
     }
   }
 
-#if !defined(_WIN32) && defined(MADV_COLD)
   // 3. Nothing can look these generations up anymore. Any thread still inside one leaves at its next block exit
   //    (or when it returns from a blocking syscall / signal handler). Tell the kernel to reclaim these pages first
-  //    under memory pressure. This is a hint only: no I/O happens unless the system is short on memory.
+  //    under memory pressure (MADV_COLD on Linux and via FEXUnixLib::Madvise on Win32/ARM64EC).
   for (auto& Buffer : Retired) {
     // Except the one whose blocks are copied out next.
     if (Buffer != ReuseSource) {
-      ::madvise(Buffer->GetBufferBase(), Buffer->TotalAllocationSize(), MADV_COLD);
+      Allocator::VirtualAdviseCold(Buffer->GetBufferBase(), Buffer->TotalAllocationSize());
     }
   }
-#endif
 }
 
 bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {

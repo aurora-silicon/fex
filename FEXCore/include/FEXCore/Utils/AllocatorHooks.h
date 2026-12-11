@@ -37,9 +37,13 @@ FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize);
 #else
 using VirtualNamePtr = void (*)(const char*, const void*, size_t);
 using VirtualTHPPtr = void (*)(const void*, size_t, THPControl);
+using VirtualAdviseColdPtr = void (*)(const void*, size_t);
+using VirtualMadviseDontNeedPtr = bool (*)(const void*, size_t);
 struct HookPtrs {
   VirtualNamePtr VirtualName;
   VirtualTHPPtr VirtualTHPControl;
+  VirtualAdviseColdPtr VirtualAdviseCold;
+  VirtualMadviseDontNeedPtr VirtualMadviseDontNeed;
 };
 FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize, HookPtrs Ptrs);
 #endif
@@ -70,8 +74,19 @@ inline void VirtualFree(void* Ptr, size_t Size) {
   ::VirtualFree(Ptr, 0, MEM_RELEASE);
 }
 
+FEX_DEFAULT_VISIBILITY extern VirtualNamePtr VirtualName;
+FEX_DEFAULT_VISIBILITY extern VirtualTHPPtr VirtualTHPControl;
+FEX_DEFAULT_VISIBILITY extern VirtualAdviseColdPtr VirtualAdviseCold;
+FEX_DEFAULT_VISIBILITY extern VirtualMadviseDontNeedPtr VirtualMadviseDontNeed;
+
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
-  // Zero the page-aligned region, preserving permissions.
+  // When keeping the mapping committed (e.g. CallRetStack SMC reset), prefer atomic MADV_DONTNEED
+  // via FEXUnixLib to avoid Wine virtual_mutex contention, VMA churn, and transient PROT_NONE faults.
+  if (Recommit && VirtualMadviseDontNeed && VirtualMadviseDontNeed(Ptr, Size)) {
+    return;
+  }
+
+  // Fallback: zero the page-aligned region via decommit/recommit, preserving permissions.
   MEMORY_BASIC_INFORMATION Info;
   ::VirtualQuery(Ptr, &Info, sizeof(Info));
   ::VirtualFree(Ptr, Size, MEM_DECOMMIT);
@@ -100,9 +115,6 @@ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
   DWORD OldProt {};
   return ::VirtualProtect(Ptr, Size, prot, &OldProt) != 0;
 }
-
-FEX_DEFAULT_VISIBILITY extern VirtualNamePtr VirtualName;
-FEX_DEFAULT_VISIBILITY extern VirtualTHPPtr VirtualTHPControl;
 #else
 using MMAP_Hook = void* (*)(void*, size_t, int, int, int, off_t);
 using MUNMAP_Hook = int (*)(void*, size_t);
@@ -144,6 +156,12 @@ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
 
 inline void VirtualTHPControl(const void* Ptr, size_t Size, THPControl Control) {
   ::madvise(const_cast<void*>(Ptr), Size, Control == THPControl::Enable ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+}
+
+inline void VirtualAdviseCold(const void* Ptr, size_t Size) {
+#ifdef MADV_COLD
+  ::madvise(const_cast<void*>(Ptr), Size, MADV_COLD);
+#endif
 }
 
 #endif

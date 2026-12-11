@@ -8,7 +8,7 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 54
+    "BinaryCacheVersion": 55
   },
   "Comment": [
     "Instructions that explicitly push against the limits of ARM's loadstore instructions"
@@ -276,8 +276,8 @@
     "movzx rax, byte [rcx - 257]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov x20, #0xfffffffffffffeff",
-        "ldrb w4, [x7, x20, sxtx]"
+        "sub x20, x7, #0x200 (512)",
+        "ldrb w4, [x20, #255]"
       ]
     },
     "movzx rax, byte [rcx - 256]": {
@@ -307,15 +307,15 @@
     "movzx rax, byte [rcx + 4096]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov w20, #0x1000",
-        "ldrb w4, [x7, x20, sxtx]"
+        "add x20, x7, #0x1000 (4096)",
+        "ldrb w4, [x20]"
       ]
     },
     "movzx rax, word [rcx - 257]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov x20, #0xfffffffffffffeff",
-        "ldrh w4, [x7, x20, sxtx]"
+        "sub x20, x7, #0x200 (512)",
+        "ldurh w4, [x20, #255]"
       ]
     },
     "movzx rax, word [rcx - 256]": {
@@ -352,15 +352,15 @@
     "movzx rax, word [rcx + 8192]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov w20, #0x2000",
-        "ldrh w4, [x7, x20, sxtx]"
+        "add x20, x7, #0x2000 (8192)",
+        "ldrh w4, [x20]"
       ]
     },
     "mov eax, dword [rcx - 257]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov x20, #0xfffffffffffffeff",
-        "ldr w4, [x7, x20, sxtx]"
+        "sub x20, x7, #0x200 (512)",
+        "ldur w4, [x20, #255]"
       ]
     },
     "mov eax, dword [rcx - 256]": {
@@ -411,15 +411,15 @@
     "mov eax, dword [rcx + 16384]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov w20, #0x4000",
-        "ldr w4, [x7, x20, sxtx]"
+        "add x20, x7, #0x4000 (16384)",
+        "ldr w4, [x20]"
       ]
     },
     "mov rax, qword [rcx - 257]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov x20, #0xfffffffffffffeff",
-        "ldr x4, [x7, x20, sxtx]"
+        "sub x20, x7, #0x200 (512)",
+        "ldur x4, [x20, #255]"
       ]
     },
     "mov rax, qword [rcx - 256]": {
@@ -498,8 +498,8 @@
     "mov rax, qword [rcx + 32768]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov w20, #0x8000",
-        "ldr x4, [x7, x20, sxtx]"
+        "add x20, x7, #0x8000 (32768)",
+        "ldr x4, [x20]"
       ]
     },
     "movss xmm0, [rcx + 16379]": {
@@ -525,8 +525,8 @@
     "movss xmm0, [rcx - 257]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov x20, #0xfffffffffffffeff",
-        "ldr s16, [x7, x20, sxtx]"
+        "sub x20, x7, #0x200 (512)",
+        "ldur s16, [x20, #255]"
       ]
     },
     "movss xmm0, [rcx - 256]": {
@@ -570,8 +570,8 @@
     "movsd xmm0, [rcx - 257]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov x20, #0xfffffffffffffeff",
-        "ldr d16, [x7, x20, sxtx]"
+        "sub x20, x7, #0x200 (512)",
+        "ldur d16, [x20, #255]"
       ]
     },
     "movsd xmm0, [rcx - 256]": {
@@ -616,8 +616,8 @@
     "movq xmm0, [rcx - 257]": {
       "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "mov x20, #0xfffffffffffffeff",
-        "ldr d16, [x7, x20, sxtx]"
+        "sub x20, x7, #0x200 (512)",
+        "ldur d16, [x20, #255]"
       ]
     },
     "movq xmm0, [rcx - 256]": {

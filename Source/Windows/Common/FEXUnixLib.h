@@ -38,6 +38,8 @@ bool TryEnableHardwareTSO();
 bool SetKernelUnalignedAtomicControl(uint64_t Flags);
 
 void VirtualTHPControl(const void* Ptr, size_t Size, FEXCore::Allocator::THPControl Control);
+void VirtualAdviseCold(const void* Ptr, size_t Size);
+bool VirtualMadviseDontNeed(const void* Ptr, size_t Size);
 void VirtualName(const char* Name, const void* Ptr, size_t Size);
 
 struct SHMSlotResult {

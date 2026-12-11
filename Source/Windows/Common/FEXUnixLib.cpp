@@ -14,8 +14,10 @@
 #define PR_SET_VMA 0x53564d41
 #define PR_SET_VMA_ANON_NAME 0
 
+#define MADV_DONTNEED 4
 #define MADV_HUGEPAGE 14
 #define MADV_NOHUGEPAGE 15
+#define MADV_COLD 20
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -151,6 +153,34 @@ void VirtualTHPControl(const void* Ptr, size_t Size, FEXCore::Allocator::THPCont
   };
 
   Call(FEXUnixLibFunctions::Madvise, &Args);
+}
+
+void VirtualAdviseCold(const void* Ptr, size_t Size) {
+  if (!Available() || !Ptr || Size == 0) {
+    return;
+  }
+
+  FEXUnixLib_Madvise Args {
+    .Addr = Ptr,
+    .Size = Size,
+    .Advise = MADV_COLD,
+  };
+
+  Call(FEXUnixLibFunctions::Madvise, &Args);
+}
+
+bool VirtualMadviseDontNeed(const void* Ptr, size_t Size) {
+  if (!Available() || !Ptr || Size == 0) {
+    return false;
+  }
+
+  FEXUnixLib_Madvise Args {
+    .Addr = Ptr,
+    .Size = Size,
+    .Advise = MADV_DONTNEED,
+  };
+
+  return Call(FEXUnixLibFunctions::Madvise, &Args) == STATUS_SUCCESS;
 }
 
 void VirtualName(const char* Name, const void* Ptr, size_t Size) {

@@ -12,7 +12,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 54
+    "BinaryCacheVersion": 55
   },
   "Comment": [
     "Verify LoadMem + Sbfe folding into LoadMemSigned (ldrsb/ldrsh/ldrsw and",
@@ -188,8 +188,8 @@
         "movsxd rax, dword [rax + 0x10000]"
       ],
       "ExpectedArm64ASM": [
-        "mov w20, #0x10000",
-        "ldrsw x4, [x4, x20, sxtx]"
+        "add x20, x4, #0x10000 (65536)",
+        "ldrsw x4, [x20]"
       ]
     }
   }
