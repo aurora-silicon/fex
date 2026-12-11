@@ -271,8 +271,9 @@ DEF_OP(ExitFunction) {
 
       ARMEmitter::ForwardLabel l_BranchHost;
       ARMEmitter::ForwardLabel l_CallReturn;
+      const bool KnownCallReturn = Op->Hint == IR::BranchHint::Call && !Op->CallReturnBlock.IsInvalid();
       if (Op->Hint == IR::BranchHint::Call) {
-        if (!Op->CallReturnBlock.IsInvalid()) {
+        if (KnownCallReturn) {
           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
           (void)adr(TMP1, &l_CallReturn);
@@ -292,23 +293,34 @@ DEF_OP(ExitFunction) {
         (void)Bind(&TFUnset);
       }
 
-      EmitLinkedBranch(NewRIP, Op->Hint == IR::BranchHint::Call, Op->PatchSiteAddress, Op->PatchSiteSize);
-      (void)Bind(&l_CallReturn);
+      // Only emit `bl` when a valid `l_CallReturn` follows; truncated/Mono calls without a
+      // return block use `b` (matching ExitFunctionLink) so we never push a bogus address
+      // onto the CPU hardware return address stack.
+      EmitLinkedBranch(NewRIP, KnownCallReturn, Op->PatchSiteAddress, Op->PatchSiteSize);
+      if (KnownCallReturn) {
+        (void)Bind(&l_CallReturn);
+      }
 #ifdef ARCHITECTURE_arm64ec
     }
 #endif
   } else {
-    ARMEmitter::ForwardLabel SkipFullLookup;
     auto RipReg = GetReg(Op->NewRIP);
 
     if (Op->Hint == IR::BranchHint::Return) {
-      // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+      // Fast CallRetStack return path: 4 adjacent instructions with a NOT-TAKEN cbnz on hit,
+      // falling straight through into `ret TMP2` in the same fetch group. On miss, jump to an
+      // out-of-line L1 lookup + Dispatcher fallback stub that balances the CPU hardware RAS.
+      PendingRetMissStubs.emplace_back(PendingRetMissStub {.RipReg = RipReg});
+      auto& Stub = PendingRetMissStubs.back();
       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
       sub(TMP1, TMP1, RipReg.X());
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.ColdLabel);
+      ret(TMP2);
+      return;
     }
 
-    // L1 Cache
+    // L1 Cache: probe inline and fall straight through on hit.
+    // DispatcherLoopTop miss fallback lives out-of-line in PendingL1ColdStubs.
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
     // Calculate (tmp1 + ((HashL1Index(ripreg) & L1_ENTRIES_MASK) << 4)) for the address
@@ -321,25 +333,27 @@ DEF_OP(ExitFunction) {
 
     // Note: sub+cbnz used over cmp+br to preserve flags.
     sub(TMP1, TMP1, RipReg.X());
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
-    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
 
-    (void)Bind(&SkipFullLookup);
-    if (Op->Hint == IR::BranchHint::Call) {
-      ARMEmitter::ForwardLabel l_CallReturn;
+    const bool IsCall = Op->Hint == IR::BranchHint::Call;
+    PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});
+    auto& Stub = PendingL1ColdStubs.back();
+    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.ColdLabel);
+
+    if (IsCall) {
+      BindOrRestart(&Stub.ResumeLabel);
       if (!Op->CallReturnBlock.IsInvalid()) {
+        ARMEmitter::ForwardLabel l_CallReturn;
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
         (void)adr(TMP1, &l_CallReturn);
         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+        blr(TMP2);
+        (void)Bind(&l_CallReturn);
       } else {
         stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+        // No valid l_CallReturn follows; use br (not blr) so we never push a bogus address onto HW RAS.
+        br(TMP2);
       }
-      blr(TMP2);
-      (void)Bind(&l_CallReturn);
-    } else if (Op->Hint == IR::BranchHint::Return) {
-      ret(TMP2);
     } else {
       br(TMP2);
     }
@@ -495,6 +509,13 @@ DEF_OP(Thunk) {
   }
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
+    if (IsNoFPLeaf) {
+      // Store the thunk block's guest entry RIP before setting IN_THUNK_CALL | SRA_FPR_UNSPILLED
+      // so an async signal interrupting execution inside the host vDSO thunk finds the exact
+      // guest RIP in Frame->State.rip without needing InlineJITBlockHeader.
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Entry);
+      str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, rip));
+    }
     // Mark the thread as in a thunk call so SignalDelegator does not clobber spilled static GPRs
     // with host registers, and (for NoFP leaf thunks) knows static FPRs live in ucontext.
     // Non-leaf thunks may block, so flush pending deferred signals before the call.

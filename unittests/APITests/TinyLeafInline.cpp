@@ -286,7 +286,7 @@ TEST_CASE("TinyLeafInline - memory-reading getter preserves exact callee RIP and
   const auto LdrbIdx = Env.FindDisasmIndex("ldrb");
   REQUIRE(LdrbIdx.has_value());
   const uint64_t LdrbHostPC = HostCode + (*LdrbIdx) * 4ULL;
-  Env.Thread->CurrentFrame->State.InlineJITBlockHeader = HostCode - sizeof(FEXCore::CPU::CPUBackend::JITCodeHeader);
+  // The block is found from the host PC via the code buffer's block-start bitmap.
   const uint64_t RestoredRIP = Env.Impl()->RestoreRIPFromHostPC(Env.Thread, LdrbHostPC);
   CHECK(RestoredRIP == LeafPC);
 
