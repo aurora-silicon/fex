@@ -174,7 +174,7 @@ struct DiskCacheTestHarness {
   FEXCore::Core::InternalThreadState* Thread {};
   FEXCore::Core::CPUState::gdt_segment GDT[32] {};
 
-  DiskCacheTestHarness() {
+  explicit DiskCacheTestHarness(bool AnonCaching = true, bool EnableMonoHacks = false) {
     std::string Template = (std::filesystem::temp_directory_path() / "fex-patchable-test-XXXXXX").string();
     char* Made = mkdtemp(Template.data());
     REQUIRE(Made != nullptr);
@@ -198,6 +198,8 @@ struct DiskCacheTestHarness {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEANONCACHING, AnonCaching ? "1" : "0");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_MONOHACKS, EnableMonoHacks ? "1" : "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, TempDir.string() + "/");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPRUNESTALEENTRIES, "0");
 
@@ -208,6 +210,9 @@ struct DiskCacheTestHarness {
     CTX->SetSignalDelegator(SignalDelegator.get());
     CTX->SetSyscallHandler(SyscallHandler.get());
     REQUIRE(CTX->InitCore());
+    if (EnableMonoHacks) {
+      CTX->MarkMonoDetected();
+    }
 
     Thread = CTX->CreateThread();
     REQUIRE(Thread != nullptr);
@@ -443,131 +448,164 @@ TEST_CASE("Arm64Emitter::LoadPatchableConstant exact sizes and values") {
 }
 
 TEST_CASE("Frontend::Decoder::DetectDataMasks filtering heuristics") {
-  DiskCacheTestHarness Harness;
-  REQUIRE(Harness.Impl()->DiskCache.IsReadingDiskCache());
-  REQUIRE(Harness.Impl()->DiskCache.IsWritingDiskCache());
-
-  SECTION("cmp *, imm8 masked only for anonymous mappings") {
+  SECTION("cmp *, imm8 masked only for anonymous mappings when MonoHacks are active") {
     // cmp al, 0x42 (0x80 /7)
     const std::array<uint8_t, 3> CmpImm8_80 = {0x80, 0xF8, 0x42};
     // cmp rax, 0x42 (0x83 /7)
     const std::array<uint8_t, 4> CmpImm8_83 = {0x48, 0x83, 0xF8, 0x42};
 
-    auto Anon80 = Harness.DecodeSingleWithRet(CmpImm8_80, false);
-    CHECK(Anon80.Masks.size() == 1);
-    CHECK(Anon80.FirstInstLiteralPatchable);
+    // Without MonoHacks: neither anonymous nor file-backed masks cmp imm8.
+    {
+      DiskCacheTestHarness Harness(true, false);
+      REQUIRE(Harness.Impl()->DiskCache.IsReadingDiskCache());
+      REQUIRE(Harness.Impl()->DiskCache.IsWritingDiskCache());
+      CHECK(Harness.DecodeSingleWithRet(CmpImm8_80, false).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(CmpImm8_80, true).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(CmpImm8_83, false).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(CmpImm8_83, true).Masks.empty());
+    }
 
-    auto File80 = Harness.DecodeSingleWithRet(CmpImm8_80, true);
-    CHECK(File80.Masks.empty());
-    CHECK_FALSE(File80.FirstInstLiteralPatchable);
+    // With MonoHacks active: anonymous mappings mask cmp imm8, file-backed do not.
+    {
+      DiskCacheTestHarness Harness(true, true);
+      auto Anon80 = Harness.DecodeSingleWithRet(CmpImm8_80, false);
+      CHECK(Anon80.Masks.size() == 1);
+      CHECK(Anon80.FirstInstLiteralPatchable);
 
-    auto Anon83 = Harness.DecodeSingleWithRet(CmpImm8_83, false);
-    CHECK(Anon83.Masks.size() == 1);
-    CHECK(Anon83.FirstInstLiteralPatchable);
+      auto File80 = Harness.DecodeSingleWithRet(CmpImm8_80, true);
+      CHECK(File80.Masks.empty());
+      CHECK_FALSE(File80.FirstInstLiteralPatchable);
 
-    auto File83 = Harness.DecodeSingleWithRet(CmpImm8_83, true);
-    CHECK(File83.Masks.empty());
-    CHECK_FALSE(File83.FirstInstLiteralPatchable);
+      auto Anon83 = Harness.DecodeSingleWithRet(CmpImm8_83, false);
+      CHECK(Anon83.Masks.size() == 1);
+      CHECK(Anon83.FirstInstLiteralPatchable);
+
+      auto File83 = Harness.DecodeSingleWithRet(CmpImm8_83, true);
+      CHECK(File83.Masks.empty());
+      CHECK_FALSE(File83.FirstInstLiteralPatchable);
+    }
   }
 
-  SECTION("Small signed immediates in (-0x10000, +0x10000) exempted for all FLAGS_LITERAL_PATCHABLE ops") {
-    // sub rsp, 0x100
+  SECTION("64-bit mode exempts imm32 and GPR/SIB disp32 for both anonymous and file-backed while keeping imm64 and RIP-relative masked") {
+    DiskCacheTestHarness Harness(true, false);
+    REQUIRE(Harness.Impl()->DiskCache.IsReadingDiskCache());
+    REQUIRE(Harness.Impl()->DiskCache.IsWritingDiskCache());
+
+    // Small and large imm32 (including float 1.0f = 0x3f800000 and INT32_MIN) are exempted in 64-bit mode.
     const std::array<uint8_t, 7> SubRspSmall = {0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00};
-    // and eax, 0xfff (0x25)
-    const std::array<uint8_t, 5> AndEaxSmall = {0x25, 0xFF, 0x0F, 0x00, 0x00};
-    // cmp eax, -1 (0x81 /7, 32-bit dest)
-    const std::array<uint8_t, 6> CmpEaxNeg1 = {0x81, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF};
-    // cmp rax, -0xffff (0x81 /7, 64-bit dest)
-    const std::array<uint8_t, 7> CmpRaxNegFFFF = {0x48, 0x81, 0xF8, 0x01, 0x00, 0xFF, 0xFF};
-    // mov eax, -1 (0xB8)
-    const std::array<uint8_t, 5> MovEaxNeg1 = {0xB8, 0xFF, 0xFF, 0xFF, 0xFF};
-    // mov rax, -0x100 (imm64)
-    const std::array<uint8_t, 10> MovRaxNeg100 = {0x48, 0xB8, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-
-    CHECK(Harness.DecodeSingleWithRet(SubRspSmall, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(AndEaxSmall, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(CmpEaxNeg1, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(CmpRaxNegFFFF, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(MovEaxNeg1, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(MovRaxNeg100, false).Masks.empty());
-
-    // Boundary & large values MUST still be masked:
-    // sub rsp, 0x10000
-    const std::array<uint8_t, 7> SubRspBound = {0x48, 0x81, 0xEC, 0x00, 0x00, 0x01, 0x00};
-    // cmp eax, -0x10000
-    const std::array<uint8_t, 6> CmpEaxNegBound = {0x81, 0xF8, 0x00, 0x00, 0xFF, 0xFF};
-    // cmp eax, INT32_MIN (-0x80000000)
+    const std::array<uint8_t, 7> SubRspLarge = {0x48, 0x81, 0xEC, 0x00, 0x00, 0x01, 0x00};
     const std::array<uint8_t, 6> CmpEaxInt32Min = {0x81, 0xF8, 0x00, 0x00, 0x00, 0x80};
-    // mov rax, 0x00007fff12345678
-    const std::array<uint8_t, 10> MovRaxPtr = {0x48, 0xB8, 0x78, 0x56, 0x34, 0x12, 0xFF, 0x7F, 0x00, 0x00};
+    const std::array<uint8_t, 10> MovFloat1 = {0xC7, 0x87, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F};
+    // Small signed imm64 in (-0x10000, +0x10000) is exempted; large imm64 is masked.
+    const std::array<uint8_t, 10> MovRaxNeg100 = {0x48, 0xB8, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    const std::array<uint8_t, 10> MovImm64 = {0x48, 0xB8, 0x78, 0x56, 0x34, 0x12, 0xFF, 0x7F, 0x00, 0x00};
+    // GPRIndirect and SIB disp32 are exempted in 64-bit mode.
+    const std::array<uint8_t, 6> GPRLarge = {0x8B, 0x85, 0x00, 0x00, 0x02, 0x00};
+    const std::array<uint8_t, 7> SIBLarge = {0x8B, 0x84, 0xCC, 0x00, 0x00, 0x02, 0x00};
+    const std::array<uint8_t, 7> SIBNoBaseLarge = {0x8B, 0x04, 0xCD, 0x00, 0x00, 0x02, 0x00};
+    // RIP-relative MUST ALWAYS be masked even for tiny displacements (when caching is active).
+    const std::array<uint8_t, 6> RIPPosSmall = {0x8B, 0x05, 0x10, 0x00, 0x00, 0x00};
+    const std::array<uint8_t, 6> RIPNegSmall = {0x8B, 0x05, 0xF0, 0xFF, 0xFF, 0xFF};
 
-    CHECK(Harness.DecodeSingleWithRet(SubRspBound, false).FirstInstLiteralPatchable);
-    CHECK(Harness.DecodeSingleWithRet(CmpEaxNegBound, false).FirstInstLiteralPatchable);
-    CHECK(Harness.DecodeSingleWithRet(CmpEaxInt32Min, false).FirstInstLiteralPatchable);
-    CHECK(Harness.DecodeSingleWithRet(MovRaxPtr, false).FirstInstLiteralPatchable);
+    for (bool IsFileBacked : {false, true}) {
+      CHECK(Harness.DecodeSingleWithRet(SubRspSmall, IsFileBacked).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(SubRspLarge, IsFileBacked).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(CmpEaxInt32Min, IsFileBacked).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(MovFloat1, IsFileBacked).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(MovRaxNeg100, IsFileBacked).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(GPRLarge, IsFileBacked).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(SIBLarge, IsFileBacked).Masks.empty());
+      CHECK(Harness.DecodeSingleWithRet(SIBNoBaseLarge, IsFileBacked).Masks.empty());
+
+      auto Imm64Res = Harness.DecodeSingleWithRet(MovImm64, IsFileBacked);
+      CHECK(Imm64Res.Masks.size() == 1);
+      CHECK(Imm64Res.FirstInstLiteralPatchable);
+
+      auto RIPPosRes = Harness.DecodeSingleWithRet(RIPPosSmall, IsFileBacked);
+      CHECK(RIPPosRes.Masks.size() == 1);
+      CHECK(RIPPosRes.FirstInstRIPPatchable);
+
+      auto RIPNegRes = Harness.DecodeSingleWithRet(RIPNegSmall, IsFileBacked);
+      CHECK(RIPNegRes.Masks.size() == 1);
+      CHECK(RIPNegRes.FirstInstRIPPatchable);
+    }
   }
 
-  SECTION("Small signed disp32 exempted for GPRIndirect and SIB, never RIP-relative") {
-    // GPRIndirect: mov eax, [rbp + disp32]
-    const std::array<uint8_t, 6> GPRPosSmall = {0x8B, 0x85, 0x00, 0x01, 0x00, 0x00};    // +0x100
-    const std::array<uint8_t, 6> GPRNegSmall = {0x8B, 0x85, 0x00, 0xFF, 0xFF, 0xFF};    // -0x100
-    const std::array<uint8_t, 6> GPRPosMaxSmall = {0x8B, 0x85, 0xFF, 0xFF, 0x00, 0x00}; // +0xffff
-    const std::array<uint8_t, 6> GPRNegMinSmall = {0x8B, 0x85, 0x01, 0x00, 0xFF, 0xFF}; // -0xffff
-    const std::array<uint8_t, 6> GPRPosLarge = {0x8B, 0x85, 0x00, 0x00, 0x01, 0x00};    // +0x10000
-    const std::array<uint8_t, 6> GPRNegLarge = {0x8B, 0x85, 0x00, 0x00, 0xFF, 0xFF};    // -0x10000
-    const std::array<uint8_t, 6> GPRInt32Min = {0x8B, 0x85, 0x00, 0x00, 0x00, 0x80};    // INT32_MIN
+  SECTION("Anonymous 64-bit non-cached code (DiskCacheAnonCaching=0) skips DetectDataMasks completely") {
+    DiskCacheTestHarness Harness(/*AnonCaching=*/false, /*EnableMonoHacks=*/true);
+    REQUIRE(Harness.Impl()->DiskCache.IsReadingDiskCache());
+    REQUIRE(Harness.Impl()->DiskCache.IsWritingDiskCache());
+    REQUIRE_FALSE(Harness.Impl()->DiskCache.IsAnonCachingEnabled());
 
-    CHECK(Harness.DecodeSingleWithRet(GPRPosSmall, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(GPRNegSmall, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(GPRPosMaxSmall, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(GPRNegMinSmall, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(GPRPosLarge, false).FirstInstGPRIndirectPatchable);
-    CHECK(Harness.DecodeSingleWithRet(GPRNegLarge, false).FirstInstGPRIndirectPatchable);
-    CHECK(Harness.DecodeSingleWithRet(GPRInt32Min, false).FirstInstGPRIndirectPatchable);
+    const std::array<uint8_t, 10> MovImm64 = {0x48, 0xB8, 0x78, 0x56, 0x34, 0x12, 0xFF, 0x7F, 0x00, 0x00};
+    const std::array<uint8_t, 6> RIPPosSmall = {0x8B, 0x05, 0x10, 0x00, 0x00, 0x00};
+    const std::array<uint8_t, 3> CmpImm8_80 = {0x80, 0xF8, 0x42};
 
-    // SIB mod=10: mov eax, [rsp + rcx*8 + disp32]
-    const std::array<uint8_t, 7> SIBPosSmall = {0x8B, 0x84, 0xCC, 0x00, 0x01, 0x00, 0x00}; // +0x100
-    const std::array<uint8_t, 7> SIBNegSmall = {0x8B, 0x84, 0xCC, 0x00, 0xFF, 0xFF, 0xFF}; // -0x100
-    const std::array<uint8_t, 7> SIBPosLarge = {0x8B, 0x84, 0xCC, 0x00, 0x00, 0x01, 0x00}; // +0x10000
-    const std::array<uint8_t, 7> SIBNegLarge = {0x8B, 0x84, 0xCC, 0x00, 0x00, 0xFF, 0xFF}; // -0x10000
-    const std::array<uint8_t, 7> SIBInt32Min = {0x8B, 0x84, 0xCC, 0x00, 0x00, 0x00, 0x80}; // INT32_MIN
-    // SIB mod=0, base=5: mov rax, gs:[0x30] and mov eax, [rcx*8 + 0x20000]
-    const std::array<uint8_t, 9> SIBGS30 = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00};
-    const std::array<uint8_t, 7> SIBNoBaseLarge = {0x8B, 0x04, 0xCD, 0x00, 0x00, 0x02, 0x00};
+    // Anonymous non-cached code: ZERO masks for imm64, RIP-relative, and cmp imm8!
+    CHECK(Harness.DecodeSingleWithRet(MovImm64, false).Masks.empty());
+    CHECK(Harness.DecodeSingleWithRet(RIPPosSmall, false).Masks.empty());
+    CHECK(Harness.DecodeSingleWithRet(CmpImm8_80, false).Masks.empty());
 
-    CHECK(Harness.DecodeSingleWithRet(SIBPosSmall, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(SIBNegSmall, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(SIBGS30, false).Masks.empty());
-    CHECK(Harness.DecodeSingleWithRet(SIBPosLarge, false).FirstInstSIBPatchable);
-    CHECK(Harness.DecodeSingleWithRet(SIBNegLarge, false).FirstInstSIBPatchable);
-    CHECK(Harness.DecodeSingleWithRet(SIBInt32Min, false).FirstInstSIBPatchable);
-    CHECK(Harness.DecodeSingleWithRet(SIBNoBaseLarge, false).FirstInstSIBPatchable);
+    // File-backed code in the same process still gets masks as expected.
+    CHECK(Harness.DecodeSingleWithRet(MovImm64, true).FirstInstLiteralPatchable);
+    CHECK(Harness.DecodeSingleWithRet(RIPPosSmall, true).FirstInstRIPPatchable);
+  }
+}
 
-    // RIP-relative MUST ALWAYS be masked even for tiny displacements
-    const std::array<uint8_t, 6> RIPPosSmall = {0x8B, 0x05, 0x10, 0x00, 0x00, 0x00}; // [rip + 0x10]
-    const std::array<uint8_t, 6> RIPNegSmall = {0x8B, 0x05, 0xF0, 0xFF, 0xFF, 0xFF}; // [rip - 0x10]
+TEST_CASE("File-backed repeated imm32 stores emit zero nops and reuse constant") {
+  DiskCacheTestHarness Harness;
+  REQUIRE(Harness.Impl()->RequiresRelocatableConstants());
 
-    auto RIPPosRes = Harness.DecodeSingleWithRet(RIPPosSmall, true);
-    CHECK(RIPPosRes.Masks.size() == 1);
-    CHECK(RIPPosRes.FirstInstRIPPatchable);
+  SECTION("Back-to-back 64-bit 0x3f800000 stores emit zero nops and a single movz on HW-TSO (file-backed and anonymous)") {
+    Harness.CTX->SetHardwareTSOSupport(true);
+    // mov dword [rdi + 440], 0x3f800000; mov dword [rdi + 444], 0x3f800000; ret
+    std::array<uint8_t, 21> Code = {
+      0xC7, 0x87, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F,
+      0xC7, 0x87, 0xBC, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F,
+      0xC3,
+    };
+    const uint64_t PC = reinterpret_cast<uint64_t>(Code.data());
+    for (bool IsFileBacked : {false, true}) {
+      Harness.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Harness.Thread, PC, 64, false, IsFileBacked);
+      auto Live = Harness.Impl()->CompileCode(Harness.Thread, PC, 64);
+      REQUIRE(Live.CompiledCode.BlockBegin != nullptr);
+      REQUIRE(Live.CompiledCode.EntryPoints.contains(PC));
 
-    auto RIPNegRes = Harness.DecodeSingleWithRet(RIPNegSmall, true);
-    CHECK(RIPNegRes.Masks.size() == 1);
-    CHECK(RIPNegRes.FirstInstRIPPatchable);
+      const auto* Header = reinterpret_cast<const FEXCore::CPU::CPUBackend::JITCodeHeader*>(Live.CompiledCode.BlockBegin);
+      const uint8_t* EntryPtr = Live.CompiledCode.EntryPoints.at(PC);
+      const uint8_t* CodeEnd = Live.CompiledCode.BlockBegin + Header->OffsetToBlockTail;
+      REQUIRE(CodeEnd > EntryPtr);
+
+      const uint32_t* Insns = reinterpret_cast<const uint32_t*>(EntryPtr);
+      const size_t Count = static_cast<size_t>(CodeEnd - EntryPtr) / 4;
+      size_t NopCount = 0;
+      size_t FloatConstMovCount = 0;
+      for (size_t i = 0; i < Count; ++i) {
+        if (Insns[i] == 0xD503201FU) {
+          ++NopCount;
+        }
+        // movz w/x?, #0x3f80, lsl #16 -> bits [30:21] = 0b1010010101 (0x52A / 0xD2A), imm16 = 0x3f80
+        if ((Insns[i] & 0x7FF00000U) == 0x52A00000U && ((Insns[i] >> 5) & 0xFFFFU) == 0x3F80U) {
+          ++FloatConstMovCount;
+        }
+      }
+      CHECK(NopCount == 0);
+      CHECK(FloatConstMovCount == 1);
+    }
   }
 }
 
 TEST_CASE("DiskCache store, reload, and bit-identical patching with compact slots") {
-  DiskCacheTestHarness Harness;
+  DiskCacheTestHarness Harness(/*AnonCaching=*/true, /*EnableMonoHacks=*/true);
   REQUIRE(Harness.Impl()->DiskCache.IsReadingDiskCache());
   REQUIRE(Harness.Impl()->DiskCache.IsWritingDiskCache());
 
-  // Guest block exercising all compact patchable relocation sizes (all values live at ret):
-  //   [0..6]   sub rsp, 0x20000            (4B pos imm32 -> 2-insn DATA_MOVE)
-  //   [7..12]  mov eax, [rbp - 0x20000]    (4B neg disp32 -> 2-insn DATA_MOVE, sign-extended)
+  // Guest block exercising 64-bit anonymous patchable relocation sizes (all values live at ret):
+  //   [0..6]   sub rsp, 0x20000            (4B imm32 exempted in 64-bit mode)
+  //   [7..12]  mov eax, [rbp - 0x20000]    (4B disp32 exempted in 64-bit mode)
   //   [13..22] mov rdx, 0x00007fff12345678 (8B imm64 -> 4-insn DATA_MOVE)
   //   [23..28] mov ecx, [rip + 0x20]       (4B RIP disp32 -> 3-insn RIP_MOVE)
-  //   [29..31] cmp al, 0x42                (1B imm8, anon -> 1-insn DATA_MOVE; flags live at ret)
+  //   [29..31] cmp al, 0x42                (1B imm8, anon + MonoHacks -> 1-insn DATA_MOVE; flags live at ret)
   //   [32]     ret
   std::array<uint8_t, 34> Guest1 = {
     0x48, 0x81, 0xEC, 0x00, 0x00, 0x02, 0x00,                   // sub rsp, 0x20000
@@ -578,10 +616,10 @@ TEST_CASE("DiskCache store, reload, and bit-identical patching with compact slot
     0xC3, 0x90,
   };
 
-  // Same instruction skeleton at a different address with mutated masked constants (positive & negative).
+  // Same instruction skeleton at a different address with mutated masked constants (imm64, RIP disp32, Mono cmp imm8).
   std::array<uint8_t, 34> Guest2 = {
-    0x48, 0x81, 0xEC, 0x67, 0x45, 0x03, 0x00,                   // sub rsp, 0x34567
-    0x8B, 0x85, 0x88, 0xA9, 0xFB, 0xFF,                         // mov eax, [rbp - 0x45678]
+    0x48, 0x81, 0xEC, 0x00, 0x00, 0x02, 0x00,                   // sub rsp, 0x20000
+    0x8B, 0x85, 0x00, 0x00, 0xFE, 0xFF,                         // mov eax, [rbp - 0x20000]
     0x48, 0xBA, 0x21, 0x43, 0x65, 0x87, 0xFE, 0x7F, 0x00, 0x00, // mov rdx, 0x00007ffe87654321
     0x8B, 0x0D, 0xE0, 0xFF, 0xFF, 0xFF,                         // mov ecx, [rip - 0x20]
     0x80, 0xF8, 0x81,                                           // cmp al, -127 (0x81)
@@ -607,4 +645,39 @@ TEST_CASE("DiskCache store, reload, and bit-identical patching with compact slot
   REQUIRE(Live.CompiledCode.BlockBegin != nullptr);
   REQUIRE(Hit->HostCode.size() == Live.CompiledCode.Size);
   CHECK(std::memcmp(Hit->HostCode.data(), Live.CompiledCode.BlockBegin, Live.CompiledCode.Size) == 0);
+}
+
+TEST_CASE("Anonymous 64-bit non-cached code restores multiblock deduplication under DiskCache") {
+  DiskCacheTestHarness Harness(/*AnonCaching=*/false, /*EnableMonoHacks=*/false);
+  REQUIRE(Harness.Impl()->DiskCache.IsReadingDiskCache());
+  REQUIRE(Harness.Impl()->DiskCache.IsWritingDiskCache());
+  REQUIRE_FALSE(Harness.Impl()->DiskCache.IsAnonCachingEnabled());
+
+  // Layout:
+  //   [0..4]  jmp +5 (to offset 10)
+  //   [5..9]  nops
+  //   [10..13] add eax, 1; ret
+  std::array<uint8_t, 16> Guest = {
+    0xE9, 0x05, 0x00, 0x00, 0x00, // jmp +5 -> offset 10
+    0x90, 0x90, 0x90, 0x90, 0x90,
+    0x83, 0xC0, 0x01,             // add eax, 1
+    0xC3,                         // ret
+    0x90, 0x90,
+  };
+
+  const uint64_t EntryPC = reinterpret_cast<uint64_t>(Guest.data());
+  const uint64_t TailPC = EntryPC + 10;
+
+  // Compile TailPC first so it is registered in Thread->LookupCache.
+  REQUIRE(Harness.Impl()->CompileBlock(Harness.Thread->CurrentFrame, TailPC, 64) != 0);
+
+  // Now decode EntryPC as anonymous non-cached code: TailPC is already translated,
+  // so multiblock decoding must deduplicate and emit only the 1 entry block!
+  Harness.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Harness.Thread, EntryPC, 64, false, /*IsFileBacked=*/false);
+  Harness.Thread->FrontendDecoder->DecodeLoop(Guest.data());
+  const auto* Info = Harness.Thread->FrontendDecoder->GetDecodedBlockInfo();
+  REQUIRE(Info != nullptr);
+  CHECK(Info->Blocks.size() == 1);
+  CHECK(Info->Blocks[0].Entry == EntryPC);
+  Harness.Thread->FrontendDecoder->DelayedDisownBuffer();
 }

@@ -107,6 +107,7 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   }
 
   // Track atomic TSO emulation configuration.
+  SupportsHardwareTSO = HostFeatures.SupportsHardwareTSO;
   UpdateAtomicTSOEmulationConfig();
 
 #ifndef _WIN32
@@ -124,8 +125,6 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
     HostFeatures.ProcessFeatures.LazyAFP = false;
   }
 #endif
-
-  DiskCache.Init(this);
 }
 
 struct GetFrameBlockInfoResult {
@@ -401,6 +400,8 @@ uint64_t ContextImpl::FlipHostEFLAGS(uint32_t ChangedEFLAGS, uint64_t* HostGPRs,
 }
 
 bool ContextImpl::InitCore() {
+  DiskCache.Init(this);
+
   if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
     // Start with a larger code buffer to avoid resizes that would discard code
     StartMaximalCodeBuffer();
@@ -595,7 +596,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
   bool HasCustomIR {};
 
-  bool WantsDiskCachePatching = DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache();
+  const bool WantsDiskCachePatching = (DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache()) &&
+                                      (Thread->FrontendDecoder->IsCurrentBlockFileBacked() || DiskCache.IsAnonCachingEnabled());
 
   if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
     std::shared_lock lk(CustomIRMutex);
@@ -650,7 +652,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
       bool BlockInForceTSOValidRange = false;
       auto InstForceTSOIt = ForceTSOInstructions.end();
-      if (ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
+      if (!SupportsHardwareTSO && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
         if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
           InstForceTSOIt = It;
           BlockInForceTSOValidRange = true;
@@ -804,10 +806,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               Thread->OpDispatcher->ResetCodeMayChange();
 
               IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
-              if (ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
-                LeafForceTSO = ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
-              } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
-                LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
+              if (!SupportsHardwareTSO) {
+                if (ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
+                  LeafForceTSO = ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
+                } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+                  LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
+                }
               }
 
               Thread->OpDispatcher->SetForceTSO(LeafForceTSO);
@@ -843,14 +847,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             Thread->OpDispatcher->ResetDecodeFailure();
             Thread->OpDispatcher->ResetCodeMayChange();
             IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
-            if (BlockInForceTSOValidRange) {
-              if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+            if (!SupportsHardwareTSO) {
+              if (BlockInForceTSOValidRange) {
+                if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+                  ForceTSO = IR::ForceTSOMode::ForceEnabled;
+                } else {
+                  ForceTSO = IR::ForceTSOMode::ForceDisabled;
+                }
+              } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
                 ForceTSO = IR::ForceTSOMode::ForceEnabled;
-              } else {
-                ForceTSO = IR::ForceTSOMode::ForceDisabled;
               }
-            } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
-              ForceTSO = IR::ForceTSOMode::ForceEnabled;
             }
 
             Thread->OpDispatcher->SetForceTSO(ForceTSO);

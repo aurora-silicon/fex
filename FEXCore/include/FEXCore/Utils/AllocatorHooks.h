@@ -3,6 +3,7 @@
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/EnumOperators.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/TypeDefines.h>
 
 #ifndef _WIN32
 #include <stdlib.h>
@@ -44,6 +45,7 @@ struct HookPtrs {
 FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize, HookPtrs Ptrs);
 #endif
 FEX_DEFAULT_VISIBILITY void ClearHooks();
+FEX_DEFAULT_VISIBILITY size_t GetHostPageSize();
 
 #ifdef _WIN32
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
@@ -64,6 +66,35 @@ inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Co
 
 inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
   return VirtualAlloc(nullptr, Size, Execute, Commit);
+}
+
+inline void* VirtualAllocAligned(size_t Size, size_t Alignment, bool Execute = false, bool Commit = true) {
+  if (Alignment <= FEXCore::Utils::FEX_PAGE_SIZE || (Alignment & (Alignment - 1)) != 0) {
+    return VirtualAlloc(Size, Execute, Commit);
+  }
+
+  DWORD Flags = (Commit ? MEM_COMMIT : 0) | MEM_RESERVE | MEM_TOP_DOWN;
+  DWORD Protect = Execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+  MEM_ADDRESS_REQUIREMENTS AddrReq {};
+  AddrReq.Alignment = Alignment;
+
+  MEM_EXTENDED_PARAMETER Parameters[2] {};
+  ULONG ParamCount = 0;
+#ifdef ARCHITECTURE_arm64ec
+  if (Execute) {
+    Parameters[ParamCount].Type = MemExtendedParameterAttributeFlags;
+    Parameters[ParamCount].ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
+    ++ParamCount;
+  }
+#endif
+  Parameters[ParamCount].Type = MemExtendedParameterAddressRequirements;
+  Parameters[ParamCount].Pointer = &AddrReq;
+  ++ParamCount;
+
+  if (void* Ptr = ::VirtualAlloc2(nullptr, nullptr, Size, Flags, Protect, Parameters, ParamCount)) {
+    return Ptr;
+  }
+  return VirtualAlloc(Size, Execute, Commit);
 }
 
 inline void VirtualFree(void* Ptr, size_t Size) {
@@ -119,6 +150,31 @@ inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true)
 
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
   return FEXCore::Allocator::mmap(Base, Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
+inline void* VirtualAllocAligned(size_t Size, size_t Alignment, bool Execute = false, bool Commit = true) {
+  if (Alignment <= FEXCore::Utils::FEX_PAGE_SIZE || (Alignment & (Alignment - 1)) != 0) {
+    return VirtualAlloc(Size, Execute, Commit);
+  }
+
+  const size_t OverSize = Size + Alignment;
+  void* Raw = VirtualAlloc(OverSize, Execute, Commit);
+  if (!Raw || Raw == MAP_FAILED) {
+    return VirtualAlloc(Size, Execute, Commit);
+  }
+
+  const uintptr_t RawAddr = reinterpret_cast<uintptr_t>(Raw);
+  const uintptr_t AlignedAddr = (RawAddr + Alignment - 1) & ~(Alignment - 1);
+  const size_t Prefix = AlignedAddr - RawAddr;
+  const size_t Suffix = Alignment - Prefix;
+
+  if (Prefix > 0) {
+    FEXCore::Allocator::munmap(Raw, Prefix);
+  }
+  if (Suffix > 0) {
+    FEXCore::Allocator::munmap(reinterpret_cast<void*>(AlignedAddr + Size), Suffix);
+  }
+  return reinterpret_cast<void*>(AlignedAddr);
 }
 
 inline void VirtualFree(void* Ptr, size_t Size) {
