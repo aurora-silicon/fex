@@ -28,6 +28,8 @@ bool Available();
  */
 bool TryEnableHardwareTSO();
 
+bool ProbeHardwareTSO(FEXUnixLib_ProbeHardwareTSOArgs& Args);
+
 /**
  * @brief Tries to enable kernel unaligned atomic handling if supported.
  *

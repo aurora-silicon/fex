@@ -523,6 +523,7 @@ struct CpuStateFrame {
 #ifdef _WIN32
   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
   uint32_t SuspendDoorbell {};
+  uint32_t HardwareTSOState {};
   // Non-zero when ARM64EC lazy FEAT_AFP has enabled FPCR.NEP|AH in hardware.
   // Always 0 when FPCR.NEP|AH are clear (including when AFP is unsupported/disabled).
   uint8_t AFPActive {};

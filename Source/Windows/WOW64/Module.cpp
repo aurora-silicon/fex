@@ -37,6 +37,7 @@ $end_info$
 #include "Common/Config.h"
 #include "Common/Exception.h"
 #include "Common/TSOHandlerConfig.h"
+#include "Common/HardwareTSO.h"
 #include "Common/ImageTracker.h"
 #include "Common/InvalidationTracker.h"
 #include "Common/Threads.h"
@@ -418,6 +419,7 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
 
 void LockJITContext() {
   TLS TLS = GetTLS();
+  FEX::Windows::HardwareTSO::EnsureOn(TLS.ThreadState()->CurrentFrame);
   TLS.CpuArea()->InSimulation = -1;
   LoadStateFromWowContext(TLS.ThreadState());
 }
@@ -471,6 +473,10 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, v
 }
 
 // Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
+
+// Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
+
+// Calls a 2-argument function `Func` setting the parent unwind frame information to the given SP and PC
 __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline2Args(void* Arg0, void* Arg1, void* Func, uint64_t Sp, uint64_t Pc) {
   asm(".seh_proc SEHFrameTrampoline2Args;"
       "stp x3, x4, [sp, #-0x10]!;"
@@ -505,6 +511,7 @@ public:
 
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
+      FEX::Windows::HardwareTSO::EnsureOff(Frame);
       ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
@@ -517,6 +524,7 @@ public:
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
       Wow64ProcessPendingCrossProcessItems();
+      FEX::Windows::HardwareTSO::EnsureOff(Frame);
       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
@@ -563,6 +571,9 @@ public:
 
 FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "NtContinue")
 
+
+
+
 void BTCpuProcessInit() {
   FEX::Windows::InitCRTProcess();
   FEX::Windows::SetupThreadHandlers();
@@ -596,13 +607,14 @@ void BTCpuProcessInit() {
     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64,
                                                                      FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
     SupportsAPFLG = HostFeatures.SupportsAPFLG;
+    HostFeatures.SupportsHardwareTSO = FEX::Windows::HardwareTSO::Init();
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
 
   CTX->SetSignalDelegator(SignalDelegator.get());
   CTX->SetSyscallHandler(SyscallHandler.get());
   CTX->InitCore();
-  Context::HandlerConfig.emplace(*CTX);
+  Context::HandlerConfig.emplace();
   InvalidationTracker.emplace(*CTX, Threads);
   ImageTracker.emplace(*CTX, false);
 
@@ -730,6 +742,7 @@ void BTCpuThreadInit() {
   Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
 
   FEX::Windows::CallRetStack::InitializeThread(Thread);
+  FEX::Windows::HardwareTSO::InitThread(Thread->CurrentFrame);
 
   const auto TLS = GetTLS();
   TLS.ThreadState() = Thread;
@@ -942,6 +955,9 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
   }
 
   if (BTCpuResetToConsistentStateImpl(Ptrs)) {
+    if (auto Thread = GetTLS().ThreadState(); Thread && IsAddressInJit(Ptrs->ContextRecord->Pc)) {
+      FEX::Windows::HardwareTSO::EnsureOn(Thread->CurrentFrame);
+    }
     NtContinue(Ptrs->ContextRecord, FALSE);
   }
 

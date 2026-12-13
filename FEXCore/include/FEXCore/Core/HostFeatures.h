@@ -129,7 +129,8 @@ struct HostFeatures {
   // Flag if this is InstCountCI
   uint32_t IsInstCountCI : 1 {};  // [36]
   uint32_t SupportsSHA3  : 1 {};  // [37]
-  uint32_t pad           : 26 {}; // [63:38]
+  uint32_t SupportsHardwareTSO : 1 {}; // [38]
+  uint32_t pad           : 25 {}; // [63:39]
 
   // This affects codegen, but it isn't machine state
   ProcessFeaturesHash ProcessFeatures {};
