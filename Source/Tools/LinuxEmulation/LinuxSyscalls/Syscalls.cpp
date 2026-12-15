@@ -165,14 +165,20 @@ static fextl::string GetShebangInterpFile(std::span<char> Data) {
     fextl::string InterpreterLine {Data.begin() + 2, // strip off "#!" prefix
                                    std::find(Data.begin(), Data.end(), '\n')};
     fextl::vector<std::string_view> ShebangArguments = FHU::ParseArgumentsFromString(InterpreterLine);
+    if (ShebangArguments.empty()) {
+      return {};
+    }
 
     // Executable argument
     fextl::string ShebangProgram(ShebangArguments[0]);
 
-    // If the filename is absolute then prepend the rootfs
-    // If it is relative then don't append the rootfs
+    // An absolute interpreter is looked up in the rootfs first, then on the host, as the loader does
+    // (FEXInterpreter's InterpreterHandler) and as guest path lookups do. A relative one is used as is.
     if (ShebangProgram[0] == '/') {
-      ShebangProgram = FEX::HLE::_SyscallHandler->RootFSPath() + ShebangProgram;
+      auto RootFSProgram = FEX::HLE::_SyscallHandler->FM.GetEmulatedPath(ShebangProgram.c_str(), true);
+      if (!RootFSProgram.empty() && FHU::Filesystem::Exists(RootFSProgram)) {
+        return RootFSProgram;
+      }
     }
 
     if (FHU::Filesystem::Exists(ShebangProgram)) {
@@ -193,6 +199,9 @@ static fextl::string GetShebangInterpFD(int FD) {
   std::array<char, 257> Header;
   const auto ChunkSize = 257l;
   const auto ReadSize = pread(FD, Header.data(), ChunkSize, 0);
+  if (ReadSize <= 0) {
+    return {};
+  }
 
   return GetShebangInterpFile(std::span<char>(Header.data(), ReadSize));
 }
