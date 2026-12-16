@@ -93,6 +93,81 @@ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
   AllocateOffset = 0;
 }
 
+void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+  // If host pointer was found in L2 or L3, then add it to the counter.
+  // Keeping track not L1 misses, but specifically L2/L3 hits.
+  ++L2L3CacheHits;
+
+  // Only check the clock every SAMPLE_CHECK_STRIDE hits to keep L2/L3 lookups cheap.
+  if ((L2L3CacheHits & (SAMPLE_CHECK_STRIDE - 1)) != 0) {
+    return;
+  }
+
+  double AveragePerSecond {};
+#ifdef ARCHITECTURE_arm64
+  const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
+  if (Freq == 0) [[unlikely]] {
+    return;
+  }
+
+  const uint64_t CurrentTicks = ReadSampleCounter();
+  const uint64_t ElapsedTicks = CurrentTicks - LastPeriodTicks;
+  const uint64_t SamplePeriodTicks = Freq * SamplePeriodSeconds;
+  if (ElapsedTicks < SamplePeriodTicks) {
+    return;
+  }
+
+  // Scale in double to avoid 64-bit integer overflow in L2L3CacheHits * Freq.
+  // ElapsedTicks >= SamplePeriodTicks >= Freq > 0 guarantees a positive divisor.
+  AveragePerSecond = (static_cast<double>(L2L3CacheHits) * static_cast<double>(Freq)) / static_cast<double>(ElapsedTicks);
+  LastPeriodTicks = CurrentTicks;
+#else
+  const auto CurrentTime = std::chrono::steady_clock::now();
+  const auto Period = CurrentTime - LastPeriod;
+  if (Period < SamplePeriod) {
+    return;
+  }
+
+  const auto ElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Period).count();
+  AveragePerSecond = static_cast<double>(L2L3CacheHits) / static_cast<double>(ElapsedMs) * 1000.0;
+  LastPeriod = CurrentTime;
+#endif
+
+  // If larger than the sample period then check if we need to increase L1 cache size.
+  if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+    if (CurrentL1Entries < MAX_L1_ENTRIES) {
+      // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+      FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+
+      CurrentL1Entries <<= 1;
+      L1PointerMask = CurrentL1Entries - 1;
+
+      // Update the thread's L1 pointer mask to increase how much cache it uses.
+      // Since we're in C-code, this is safe to update here.
+      Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+
+      // If L1 was just grown and cleared, re-insert our cached entry.
+      AddL1Entry(GuestAddress, HostCode);
+    }
+  } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
+    if (CurrentL1Entries > MIN_L1_ENTRIES) {
+      CurrentL1Entries >>= 1;
+      L1PointerMask = CurrentL1Entries - 1;
+
+      // Madvise the entries that we are dropping. Gives the memory back to the OS.
+      LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
+      size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
+      FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
+
+      // Update the thread's L1 pointer mask to decrease how much cache it uses.
+      // Since we're in C-code, this is safe to update here.
+      Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+    }
+  }
+
+  L2L3CacheHits = 0;
+}
+
 void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Preserve code cache entries?
   // Clear L1 and L2 by clearing the full cache.
@@ -110,7 +185,10 @@ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
 
 void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   // Allocate a new pointer from the BlockLinks pma again.
-  BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+  {
+    std::lock_guard LinksLk(BlockLinksLock);
+    BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+  }
   // All code is gone, clear the block list
   BlockList.clear();
   Blocks.clear();
@@ -120,14 +198,17 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
 void GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReuse) {
   // Sever every recorded link so that each block exit of this generation returns to the dispatcher.
   // This is the same patching that ::Erase performs on SMC invalidation, applied to all links at once.
-  for (auto& [Tag, Delinker] : *BlockLinks) {
-    Delinker(Tag.HostLink);
-  }
+  {
+    std::lock_guard LinksLk(BlockLinksLock);
+    for (auto& [Tag, Delinker] : *BlockLinks) {
+      Delinker(Tag.HostLink);
+    }
 
-  // The map and all of its nodes live in the monotonic arena. Nothing references them anymore,
-  // so the arena can be handed back to the OS right away instead of waiting for the final owner.
-  BlockLinks_mbr.release();
-  BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+    // The map and all of its nodes live in the monotonic arena. Nothing references them anymore,
+    // so the arena can be handed back to the OS right away instead of waiting for the final owner.
+    BlockLinks_mbr.release();
+    BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+  }
 
   // No block of this generation may be found through L3 anymore. Delinked, its blocks can still be copied elsewhere.
   if (KeepForReuse) {

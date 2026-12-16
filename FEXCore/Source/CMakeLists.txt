@@ -76,6 +76,11 @@ set(SRCS
 
 if (ARCHITECTURE_arm64)
   list(APPEND SRCS Utils/ArchHelpers/Arm64.cpp)
+  if (((NOT WIN32 AND NOT MINGW) OR ARCHITECTURE_arm64ec) AND NOT ENABLE_VIXL_SIMULATOR)
+    list(APPEND SRCS Interface/Core/LookupBlockNoFP.cpp)
+    set_source_files_properties(Interface/Core/LookupBlockNoFP.cpp PROPERTIES
+      COMPILE_OPTIONS "-mgeneral-regs-only;-mno-outline-atomics;-mllvm;-inline-threshold=10000")
+  endif()
 else()
   list(APPEND SRCS Utils/ArchHelpers/Arm64_stubs.cpp)
 endif()
@@ -126,10 +131,7 @@ endif()
 if (NOT MINGW)
   list(APPEND LIBS dl)
 else()
-  list(APPEND LIBS synchronization)
-  if (ARCHITECTURE_arm64ec)
-    list(APPEND LIBS mincore)
-  endif()
+  list(APPEND LIBS synchronization mincore)
 endif()
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MIT
+#include "Common/HostFeatures.h"
+#include "Interface/Context/Context.h"
+#include "Interface/Core/DiskCache.h"
+#include "Interface/Core/Frontend.h"
+
+#include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/DiskCacheFileMapper.h>
+#include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/Threads.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <pthread.h>
+#include <set>
+#include <string>
+#include <sys/mman.h>
+
+namespace {
+class EmptyLayer final : public FEXCore::Config::Layer {
+public:
+  EmptyLayer()
+    : FEXCore::Config::Layer(FEXCore::Config::LayerType::LAYER_MAIN) {}
+  void Load() override {}
+};
+
+class DummySignalDelegator final : public FEXCore::SignalDelegator {};
+
+class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
+public:
+  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
+  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return std::nullopt;
+  }
+  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return {0, UINT64_MAX, false};
+  }
+};
+
+// Exercise the mapped read path too. Closing an fd alone leaves its mapped file alive.
+struct MapCacheFiles {
+  static inline unsigned Live {};
+  static inline unsigned Peak {};
+  MapCacheFiles() {
+    Peak = 0;
+    FEXCore::DiskCache::SetFileMapper(
+      [](int FD, uint64_t Size) -> void* {
+        auto* Base = mmap(nullptr, Size, PROT_READ, MAP_SHARED | MAP_NORESERVE, FD, 0);
+        if (Base == MAP_FAILED) {
+          return nullptr;
+        }
+        Peak = std::max(Peak, ++Live);
+        return Base;
+      },
+      [](void* Address, uint64_t Size) {
+        if (munmap(Address, Size) == 0) {
+          --Live;
+        }
+      });
+  }
+  ~MapCacheFiles() {
+    FEXCore::DiskCache::SetFileMapper(nullptr, nullptr);
+  }
+};
+
+// The disk cache's writer thread, as a frontend would create it.
+class PThread final : public FEXCore::Threads::Thread {
+public:
+  // Inspect the cache after the last queued write, before Shutdown clears the index.
+  static inline std::filesystem::path InspectBucket;
+  static inline std::optional<unsigned> DeletedHandles;
+
+  pthread_t Handle {};
+  bool Joinable = true;
+  bool joinable() override {
+    return Joinable;
+  }
+  bool join(void** Ret) override {
+    Joinable = false;
+    if (pthread_join(Handle, Ret) != 0) {
+      return false;
+    }
+    if (!InspectBucket.empty()) {
+      unsigned Count = 0;
+      for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
+        std::error_code Error;
+        const auto Target = std::filesystem::read_symlink(FD.path(), Error);
+        if (!Error && Target.parent_path() == InspectBucket && Target.string().ends_with(".foz (deleted)")) {
+          ++Count;
+        }
+      }
+      DeletedHandles = Count;
+      InspectBucket.clear();
+    }
+    return true;
+  }
+  bool detach() override {
+    Joinable = false;
+    return pthread_detach(Handle) == 0;
+  }
+  bool IsSelf() override {
+    return pthread_equal(Handle, pthread_self());
+  }
+};
+
+fextl::unique_ptr<FEXCore::Threads::Thread> CreatePThread(FEXCore::Threads::ThreadFunc Func, void* Arg, FEXCore::Threads::Flags, const char*) {
+  auto T = fextl::make_unique<PThread>();
+  REQUIRE(pthread_create(&T->Handle, nullptr, Func, Arg) == 0);
+  return T;
+}
+
+struct TempDir {
+  std::filesystem::path Path;
+  TempDir() {
+    std::string Template = (std::filesystem::temp_directory_path() / "fex-diskcache-XXXXXX").string();
+    REQUIRE(mkdtemp(Template.data()));
+    Path = Template;
+  }
+  ~TempDir() {
+    std::filesystem::remove_all(Path);
+  }
+};
+
+void SetupConfig(const TempDir& Dir, uint64_t MaxFileSize) {
+  FEXCore::Threads::Thread::SetInternalPointers({.CreateThread = CreatePThread, .CleanupAfterFork = [] {}});
+  FEXCore::Config::Shutdown();
+  FEXCore::Config::Initialize();
+  FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
+  FEXCore::Config::ReloadMetaLayer();
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEANONCACHING, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, (Dir.Path.string() + "/").c_str());
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMAXFILESIZE, std::to_string(MaxFileSize).c_str());
+}
+
+// A process with the disk cache enabled, and guest code made of `mov eax, Index; ret` blocks.
+struct Process {
+  static constexpr size_t CodeSize = 4 * 4096;
+  static constexpr size_t BlockStride = 8;
+
+  fextl::unique_ptr<FEXCore::Context::Context> CTX;
+  FEXCore::Context::ContextImpl* Impl {};
+  DummySignalDelegator SignalDelegation;
+  DummySyscallHandler SyscallHandler;
+  FEXCore::Core::InternalThreadState* Thread {};
+  FEXCore::Core::CPUState::gdt_segment GDT[32] {};
+  uint8_t* Code {};
+
+  Process() {
+    CTX = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures(true));
+    Impl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
+    CTX->SetSignalDelegator(&SignalDelegation);
+    CTX->SetSyscallHandler(&SyscallHandler);
+    REQUIRE(CTX->InitCore());
+    REQUIRE(Impl->DiskCache.IsWritingDiskCache());
+
+    Thread = CTX->CreateThread();
+    auto* Frame = Thread->CurrentFrame;
+    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &GDT[0];
+    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &GDT[0];
+    Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+    auto* CSGDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
+    FEXCore::Core::CPUState::SetGDTBase(CSGDT, 0);
+    FEXCore::Core::CPUState::SetGDTLimit(CSGDT, 0xF'FFFFU);
+    CSGDT->L = 1;
+    Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CSGDT);
+
+    Code = static_cast<uint8_t*>(mmap(nullptr, CodeSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(Code != MAP_FAILED);
+    memset(Code, 0xCC, CodeSize);
+    for (uint32_t Index = 0; Index < CodeSize / BlockStride; ++Index) {
+      Code[Index * BlockStride] = 0xB8;
+      memcpy(&Code[Index * BlockStride + 1], &Index, sizeof(Index));
+      Code[Index * BlockStride + 5] = 0xC3;
+    }
+  }
+
+  ~Process() {
+    munmap(Code, CodeSize);
+    CTX->DestroyThread(Thread);
+    CTX.reset();
+  }
+
+  uint64_t RIP(uint32_t Index) const {
+    return reinterpret_cast<uint64_t>(Code) + Index * BlockStride;
+  }
+
+  void Compile(uint32_t Index) {
+    REQUIRE(Impl->CompileBlock(Thread->CurrentFrame, RIP(Index)) != 0);
+  }
+
+  bool Hits(uint32_t Index) {
+    std::shared_lock Lock(CTX->GetCodeInvalidationMutex());
+    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, RIP(Index), 0, true, false);
+    std::optional<uint64_t> GuestCodeKey;
+    return Impl->DiskCache.Lookup(Thread, std::nullopt, RIP(Index), GuestCodeKey).has_value();
+  }
+
+  // Waits for pending stores and opens the cache again, as the next process would.
+  void Reopen() {
+    Impl->DiskCache.Reinit(Impl);
+  }
+};
+
+std::filesystem::path BucketDir(const TempDir& Dir) {
+  std::filesystem::path Bucket;
+  for (const auto& Entry : std::filesystem::directory_iterator(Dir.Path)) {
+    REQUIRE(Bucket.empty());
+    Bucket = Entry.path();
+  }
+  return Bucket;
+}
+
+// Cache file names in the bucket, without the index files.
+std::set<std::string> CacheFiles(const TempDir& Dir) {
+  std::set<std::string> Files;
+  for (const auto& Entry : std::filesystem::directory_iterator(BucketDir(Dir))) {
+    const auto Name = Entry.path().filename().string();
+    if (!Name.ends_with("_idx.foz")) {
+      Files.insert(Name);
+      CHECK(std::filesystem::exists(Entry.path().parent_path() / (Name.substr(0, Name.size() - 4) + "_idx.foz")));
+    }
+  }
+  return Files;
+}
+} // namespace
+
+TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest two") {
+  TempDir Dir;
+  SetupConfig(Dir, 32 * 1024);
+  MapCacheFiles Mappings;
+  {
+    Process P;
+    constexpr uint32_t Blocks = Process::CodeSize / Process::BlockStride;
+    for (uint32_t Index = 0; Index < Blocks; ++Index) {
+      P.Compile(Index);
+    }
+    PThread::DeletedHandles.reset();
+    PThread::InspectBucket = BucketDir(Dir);
+    P.Reopen();
+    REQUIRE(PThread::DeletedHandles.has_value());
+    CHECK(*PThread::DeletedHandles == 0);
+    CHECK(MapCacheFiles::Live == 2);
+    // The next generation must open successfully before the oldest retires.
+    CHECK(MapCacheFiles::Peak == 3);
+
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 2);
+    // RWCacheDB_<hash>.<N>.foz: the newest and the one before it.
+    const auto Generation = [](const std::string& Name) {
+      const auto Dot = Name.find('.');
+      return Name.substr(Dot) == ".foz" ? 0 : std::stoul(Name.substr(Dot + 1));
+    };
+    const auto Newest = std::max(Generation(*Files.begin()), Generation(*Files.rbegin()));
+    CHECK(Newest >= 2);
+    CHECK(Generation(*Files.begin()) + Generation(*Files.rbegin()) == 2 * Newest - 1);
+    for (const auto& Name : Files) {
+      CHECK(std::filesystem::file_size(BucketDir(Dir) / Name) <= 32 * 1024);
+    }
+
+    // Recent blocks still hit, the oldest ones went with their generation.
+    CHECK(P.Hits(Blocks - 1));
+    CHECK_FALSE(P.Hits(0));
+    uint32_t FirstHit = 0;
+    while (!P.Hits(FirstHit)) {
+      ++FirstHit;
+    }
+    for (uint32_t Index = FirstHit; Index < Blocks; ++Index) {
+      CHECK(P.Hits(Index));
+    }
+  }
+  CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - records after a partial index record still load") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    for (uint32_t Index = 0; Index < 10; ++Index) {
+      P.Compile(Index);
+    }
+    P.Reopen();
+
+    // The key and header of a record whose payload was never written, as a store killed half way left it.
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto IndexFile = BucketDir(Dir) / (Files.begin()->substr(0, Files.begin()->size() - 4) + "_idx.foz");
+    {
+      std::ofstream Out(IndexFile, std::ios::binary | std::ios::app);
+      const char Key[40] = "0123456789abcdef0123456789abcdef";
+      const uint32_t Header[4] = {116, 1, 0, 116};
+      Out.write(Key, sizeof(Key));
+      Out.write(reinterpret_cast<const char*>(Header), sizeof(Header));
+    }
+
+    for (uint32_t Index = 10; Index < 20; ++Index) {
+      P.Compile(Index);
+    }
+    P.Reopen();
+    for (uint32_t Index = 0; Index < 20; ++Index) {
+      CHECK(P.Hits(Index));
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - processes sharing a file stop at the size limit") {
+  TempDir Dir;
+  SetupConfig(Dir, 16 * 1024);
+  {
+    const fextl::string Path = (Dir.Path / "Shared").string().c_str();
+    FEXCore::DiskCache::IndexedDB A, B;
+    REQUIRE(A.Open(Path, false));
+    REQUIRE(B.Open(Path, false));
+
+    FEXCore::DiskCache::MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "0123456789abcdef0123456789abcdef", 32);
+    FEXCore::DiskCache::MesaFOZ::mesa_index_db_file_entry Entry;
+    const fextl::vector<uint8_t> IndexBlob(32);
+
+    // A blob too big for an empty file is refused without making the file full.
+    const fextl::vector<uint8_t> Huge(16 * 1024);
+    CHECK_FALSE(A.StoreCacheBlob(Key, 1, Huge, Entry, IndexBlob));
+    CHECK_FALSE(A.Full());
+
+    const fextl::vector<uint8_t> Blob(1000);
+    size_t Stored = 0;
+    for (int i = 0; i < 40; ++i) {
+      Stored += A.StoreCacheBlob(Key, 1, Blob, Entry, IndexBlob);
+      Stored += B.StoreCacheBlob(Key, 1, Blob, Entry, IndexBlob);
+    }
+    CHECK(Stored == (16 * 1024 - 16) / (1000 + 56));
+    CHECK(A.Full());
+    CHECK(B.Full());
+    CHECK(std::filesystem::file_size(std::string(Path.c_str()) + ".foz") <= 16 * 1024);
+  }
+  FEXCore::Config::Shutdown();
+}

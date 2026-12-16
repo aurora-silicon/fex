@@ -371,7 +371,7 @@ DEF_OP(FormContextAddress) {
 DEF_OP(SpillRegister) {
   const auto Op = IROp->C<IR::IROp_SpillRegister>();
   const auto OpSize = IROp->Size;
-  const uint32_t SlotOffset = Op->Slot * MaxSpillSlotSize;
+  const uint32_t SlotOffset = Op->Slot * GetSpillSlotSize();
 
   if (Op->Class == IR::RegClass::GPR) {
     const auto Src = GetReg(Op->Value);
@@ -446,6 +446,7 @@ DEF_OP(SpillRegister) {
       break;
     }
     case IR::OpSize::i256Bit: {
+      LOGMAN_THROW_A_FMT(HostSupportsSVE256, "256-bit spill slot requires SVE256");
       mov(TMP3, SlotOffset);
       st1b<ARMEmitter::SubRegSize::i8Bit>(Src.Z(), PRED_TMP_32B, ARMEmitter::Reg::rsp, TMP3);
       break;
@@ -460,7 +461,7 @@ DEF_OP(SpillRegister) {
 DEF_OP(FillRegister) {
   const auto Op = IROp->C<IR::IROp_FillRegister>();
   const auto OpSize = IROp->Size;
-  const uint32_t SlotOffset = Op->Slot * MaxSpillSlotSize;
+  const uint32_t SlotOffset = Op->Slot * GetSpillSlotSize();
 
   if (Op->Class == IR::RegClass::GPR) {
     const auto Dst = GetReg(Node);
@@ -535,6 +536,7 @@ DEF_OP(FillRegister) {
       break;
     }
     case IR::OpSize::i256Bit: {
+      LOGMAN_THROW_A_FMT(HostSupportsSVE256, "256-bit fill slot requires SVE256");
       mov(TMP3, SlotOffset);
       ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), ARMEmitter::Reg::rsp, TMP3);
       break;

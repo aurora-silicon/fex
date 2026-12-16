@@ -3,6 +3,7 @@
 
 #include <FEXCore/Utils/IntervalList.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include "HotSMCPageTracker.h"
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -30,6 +31,12 @@ public:
     uint64_t SectionStart;
     uint64_t SectionSize;
   };
+  struct ContainingSectionInfo {
+    uint64_t SectionStart;
+    uint64_t SectionSize;
+    bool HasExecutableOrImage;
+  };
+  ContainingSectionInfo QueryContainingSection(uint64_t Address);
   // With Free set, the section is being unmapped: call EndSectionUnmap once the unmap has returned.
   InvalidateContainingSectionResult InvalidateContainingSection(uint64_t Address, bool Free);
   void EndSectionUnmap();
@@ -43,7 +50,15 @@ public:
 
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
 
+  // Whether memory with protection Prot is executable to the decoder (any readable memory with DEP disabled).
+  bool IsExecutableProt(ULONG Prot);
+  // Whether any part of the range is executable to the decoder, and so may have translated code or a decoder cache entry.
+  bool IntersectsExecutable(uint64_t Address, uint64_t Size);
+
 private:
+  // NOTE: Must be called with IntervalsLock held.
+  bool IsExecutableProtLocked(ULONG Prot) const;
+
   // QueryExecutableRange with IntervalsLock held.
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeLocked(uint64_t Address);
 
@@ -55,7 +70,7 @@ private:
   void DisableSMCDetection();
   void InvalidateIntervalInternal(uint64_t Address, uint64_t Size);
   // NOTE: This assumed CodeInvalidationMutex is locked by the caller
-  void InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size);
+  bool InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size);
 
   // NOTE: If ForWriteLocked is true then this assumes CodeInvalidationMutex is locked by the caller,
   // and any code in the range will be invalidated before protection as RWX, otherwise protects as RX if false.
@@ -75,6 +90,7 @@ private:
   FEXCore::IntervalList<uint64_t> RWXIntervals;
   // Writable code ranges that are never trapped, code from them is validated inline instead.
   FEXCore::IntervalList<uint64_t> InlineSMCIntervals;
+  HotSMCPageTracker SMCFaultTracker;
   std::shared_mutex IntervalsLock;
   FEXCore::Context::Context& CTX;
   const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads;

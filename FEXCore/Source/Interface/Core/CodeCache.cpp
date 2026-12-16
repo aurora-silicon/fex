@@ -59,23 +59,37 @@ MappedCodeCacheFile::~MappedCodeCacheFile() {
 }
 
 void AbstractCodeCache::RegisterMappedCodeBuffer(MappedCodeCacheFile& Code) {
-  MappedCodeBuffers.push_back(Code.CodeBuffer);
+  MappedCodeBuffers.push_back(&Code);
   // Unregister on destruction of Code
   Code.CacheManager = this;
 }
 
 void AbstractCodeCache::UnregisterMappedCodeBuffer(MappedCodeCacheFile& Code) {
-  std::erase_if(MappedCodeBuffers, [&](const auto& Elem) { return Elem.data() == Code.CodeBuffer.data(); });
+  std::erase(MappedCodeBuffers, &Code);
 }
 
 bool AbstractCodeCache::IsAddressInMappedCodeBuffer(uintptr_t Address) const {
-  for (const auto& Range : MappedCodeBuffers) {
-    auto Start = reinterpret_cast<uintptr_t>(Range.data());
-    if (Address >= Start && Address < Start + Range.size_bytes()) {
-      return true;
+  return FindMappedCodeBufferBase(Address) != 0;
+}
+
+uintptr_t AbstractCodeCache::FindMappedCodeBufferBase(uintptr_t Address) const {
+  for (const auto* Entry : MappedCodeBuffers) {
+    const auto Start = reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data());
+    if (Address >= Start && Address < Start + Entry->CodeBuffer.size_bytes()) {
+      return Start;
     }
   }
-  return false;
+  return 0;
+}
+
+uintptr_t AbstractCodeCache::FindBlockHeaderInMappedCodeBuffer(uintptr_t Address) const {
+  for (const auto* Entry : MappedCodeBuffers) {
+    const auto Start = reinterpret_cast<uintptr_t>(Entry->CodeBuffer.data());
+    if (Address >= Start && Address < Start + Entry->CodeBuffer.size_bytes()) {
+      return Entry->FindBlockStart(Address);
+    }
+  }
+  return 0;
 }
 
 fextl::string CodeMap::GetBaseFilename(const ExecutableFileInfo& MainExecutable, bool AddNombSuffix) {
@@ -278,13 +292,16 @@ struct CodeCacheHeader {
   // Version history:
   // 1: Initial version
   // 2: Padding code buffer data to enable direct mapping
-  uint32_t FormatVersion = 2;
+  // 3: Store sorted block start offsets for JITCodeHeader recovery without InlineJITBlockHeader
+  // 4: Reserve ARM64EC fast-leaf trampoline island at start of CodeBuffer
+  static constexpr uint32_t CurrentFormatVersion = 4;
+  uint32_t FormatVersion = CurrentFormatVersion;
   uint8_t FEXVersion[20] = {};
   uint32_t NumBlocks;
   uint32_t NumCodePages;
   uint32_t CodeBufferSize;
   uint32_t NumRelocations;
-  uint32_t padding;
+  uint32_t NumBlockStarts;
   uint64_t SerializedBaseAddress;
   // TODO: Consider including information from LookupCache.BlockLinks
 
@@ -298,6 +315,8 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
   auto CodeBuffer = CTX.GetLatest();
   auto& LookupCache = *Thread.LookupCache->Shared;
   auto Relocations = Thread.CPUBackend->TakeRelocations(SourceBinary.FileStartVA);
+  fextl::vector<uint32_t> BlockStartOffsets;
+  CodeBuffer->CollectBlockStartOffsets(BlockStartOffsets);
 
   // Write file header
   CodeCacheHeader header {};
@@ -307,6 +326,7 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
   header.NumCodePages = LookupCache.CodePages.size();
   header.CodeBufferSize = FEXCore::AlignUp(CodeBuffer->AllocatedSpaceUsed(), Utils::FEX_PAGE_SIZE);
   header.NumRelocations = Relocations.size();
+  header.NumBlockStarts = BlockStartOffsets.size();
   header.SerializedBaseAddress = SerializedBaseAddress;
   ::write(fd, &header, sizeof(header));
 
@@ -343,6 +363,11 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
   // Dump relocations
   static_assert(sizeof(Relocations[0]) == 48, "Breaking change in code cache data layout");
   ::write(fd, Relocations.data(), Relocations.size() * sizeof(Relocations[0]));
+
+  // Dump sorted block start offsets for JITCodeHeader recovery
+  if (!BlockStartOffsets.empty()) {
+    ::write(fd, BlockStartOffsets.data(), BlockStartOffsets.size() * sizeof(BlockStartOffsets[0]));
+  }
 
   // Pad to next page in file so that the CodeBuffer can be mmap'ed into process on load
   {
@@ -383,10 +408,11 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
 }
 
 void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<uint64_t> GuestBlocks, const fextl::set<uint64_t>& HostBlocks,
-                         std::span<std::byte> CachedCode) {
+                         const MappedCodeCacheFile& Code) {
   LOGMAN_THROW_A_FMT(!HostBlocks.empty(), "Tried to validate without any host blocks");
   // Skip any cached data before the first host block
-  CachedCode = CachedCode.subspan(*HostBlocks.begin() - sizeof(CPU::CPUBackend::JITCodeHeader));
+  const uint64_t FirstBlockHeaderOffset = *HostBlocks.begin() - sizeof(CPU::CPUBackend::JITCodeHeader);
+  std::span<std::byte> CachedCode = Code.CodeBuffer.subspan(FirstBlockHeaderOffset);
 
   if (!ValidationCTX) {
     ValidationCTX.reset(static_cast<ContextImpl*>(FEXCore::Context::Context::CreateNewContext(CTX.HostFeatures).release()));
@@ -415,14 +441,15 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
   }
 
   auto NewCodeBuffer = ValidationCTX->GetLatest();
-  while (CachedCode.size_bytes() > NewCodeBuffer->UsableSize()) {
+  const size_t ReservedHeader = NewCodeBuffer->ReservedHeaderSize();
+  while (CachedCode.size_bytes() + ReservedHeader > NewCodeBuffer->UsableSize()) {
     ValidationCTX->ClearCodeCache(ValidationThread.get());
     NewCodeBuffer = ValidationCTX->GetLatest();
     LogMan::Msg::IFmt("Increased cache validation code buffer size to {} MiB", NewCodeBuffer->TotalAllocationSize() / 1024 / 1024);
   }
 
   std::span<std::byte> CodeBufferRangeRef =
-    std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase(), NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()})
+    std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase() + ReservedHeader, NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()})
       .subspan(0, CachedCode.size_bytes());
 
   while (!GuestBlocks.empty()) {
@@ -437,12 +464,15 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
   NewRelocations.erase(std::remove_if(NewRelocations.begin(), NewRelocations.end(), [](const CPU::Relocation& Reloc) {
     return Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL && Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_THUNK_MOVE;
   }));
-  (void)ApplyCodeRelocations(Section.FileStartVA, CodeBufferRangeRef, NewRelocations, false);
+  (void)ApplyCodeRelocations(Section.FileStartVA,
+                             std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase(), NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()}),
+                             NewRelocations, false);
 
-  if (NewCodeBuffer->AllocatedSpaceUsed() <= CodeBufferRangeRef.size()) {
+  const size_t EmittedBlockBytes = NewCodeBuffer->AllocatedSpaceUsed() - ReservedHeader;
+  if (EmittedBlockBytes <= CodeBufferRangeRef.size()) {
     // Reference compilation produced fewer bytes than our cache, so validation is going to fail.
     // Make sure we don't output any garbage bytes though.
-    CodeBufferRangeRef = CodeBufferRangeRef.subspan(0, NewCodeBuffer->AllocatedSpaceUsed());
+    CodeBufferRangeRef = CodeBufferRangeRef.subspan(0, EmittedBlockBytes);
   }
 
   auto [Mismatch, _] = std::mismatch(CodeBufferRangeRef.begin(), CodeBufferRangeRef.end(), CachedCode.begin());
@@ -455,13 +485,17 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
     std::optional<uint64_t> GuestBlockAddrRef;
     if (BlockIt != HostBlocks.end()) {
       for (int i : {0, 1}) {
-        std::span Buffer = (i == 0 ? CachedCode : CodeBufferRangeRef);
-
-        // Second instruction is always a constant load for relative offset to the (multi)block start
-        int32_t addr = (*reinterpret_cast<uint32_t*>(&Buffer[*BlockIt - *HostBlocks.begin() + 4]) & 0x3ff'ffe0) << 11;
-        addr >>= 14;
-        auto header = reinterpret_cast<CPU::CPUBackend::JITCodeHeader*>(&Buffer[*BlockIt - *HostBlocks.begin() + 4 + addr]);
-        auto tail = reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(reinterpret_cast<uintptr_t>(header) + header->OffsetToBlockTail);
+        const uintptr_t HeaderAddr =
+          (i == 0) ?
+            Code.FindBlockStart(reinterpret_cast<uintptr_t>(Code.CodeBuffer.data()) + *BlockIt) :
+            NewCodeBuffer->FindBlockStart(reinterpret_cast<uintptr_t>(NewCodeBuffer->GetBufferBase()) + ReservedHeader +
+                                          (*BlockIt - FirstBlockHeaderOffset));
+        if (HeaderAddr == 0) {
+          LogMan::Msg::EFmt("Failed to locate JITCodeHeader for mismatch block {}", i);
+          continue;
+        }
+        auto header = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(HeaderAddr);
+        auto tail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(HeaderAddr + header->OffsetToBlockTail);
         (i == 0 ? GuestBlockAddr : GuestBlockAddrRef) = tail->RIP - Section.FileStartVA;
         LogMan::Msg::EFmt("Recorded rip {}: {:#x} (offset {:#x})", i, tail->RIP, tail->RIP - Section.FileStartVA);
 
@@ -676,6 +710,11 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
     return nullptr;
   }
 
+  if (header.FormatVersion != CodeCacheHeader::CurrentFormatVersion) {
+    LogMan::Msg::IFmt("Cache format version {} does not match expected {}; skipping", header.FormatVersion, CodeCacheHeader::CurrentFormatVersion);
+    return nullptr;
+  }
+
   if (!std::ranges::equal(header.FEXVersion, GIT_HASH)) {
     LogMan::Msg::IFmt("Cache generated from old FEX version {:02x}, current is {:02x}; skipping", fmt::join(header.FEXVersion, ""),
                       fmt::join(GIT_HASH, ""));
@@ -704,6 +743,28 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
   auto Relocations = std::span {reinterpret_cast<const FEXCore::CPU::Relocation*>(Cursor), header.NumRelocations};
   Cursor += Relocations.size_bytes();
 
+  const size_t RemainingBytes = static_cast<size_t>((CacheFile.data() + CacheFile.size()) - Cursor);
+  const size_t BlockStartsBytes = static_cast<size_t>(header.NumBlockStarts) * sizeof(uint32_t);
+  if ((header.NumBlocks != 0 && header.NumBlockStarts == 0) || BlockStartsBytes > RemainingBytes) {
+    LogMan::Msg::EFmt("Invalid BlockStartOffsets metadata in code cache");
+    return nullptr;
+  }
+
+  fextl::vector<uint32_t> BlockStartOffsets(header.NumBlockStarts);
+  if (header.NumBlockStarts != 0) {
+    ::memcpy(BlockStartOffsets.data(), Cursor, BlockStartsBytes);
+    Cursor += BlockStartsBytes;
+    uint32_t Prev = 0;
+    for (size_t i = 0; i < BlockStartOffsets.size(); ++i) {
+      const uint32_t Off = BlockStartOffsets[i];
+      if ((Off & 15u) != 0 || Off >= header.CodeBufferSize || (i > 0 && Off < Prev)) {
+        LogMan::Msg::EFmt("Corrupt BlockStartOffsets entry {} in code cache", Off);
+        return nullptr;
+      }
+      Prev = Off;
+    }
+  }
+
   // Pad to next page to get the code buffer data
   Cursor = reinterpret_cast<std::byte*>(AlignUp(reinterpret_cast<uintptr_t>(Cursor), Utils::FEX_PAGE_SIZE));
   auto CodeDataInFile = std::span {Cursor, header.CodeBufferSize};
@@ -721,11 +782,16 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
 #elif defined(_M_ARM64EC)
   // TODO: Implement lazy mapping on Windows
   // NOTE: The executed code must have MEM_EXTENDED_PARAMETER_EC_CODE set, so we can't operate on the mapped cache file directly
-  void* CodeBufferAllocation = Allocator::VirtualAlloc(header.CodeBufferSize, true);
+  constexpr size_t PMDSize16K = 32ULL * 1024 * 1024;
+  constexpr size_t PMDSize4K = 2ULL * 1024 * 1024;
+  const size_t Align =
+    header.CodeBufferSize >= PMDSize16K ? PMDSize16K : (header.CodeBufferSize >= PMDSize4K ? PMDSize4K : Utils::FEX_PAGE_SIZE);
+  void* CodeBufferAllocation = Allocator::VirtualAllocAligned(header.CodeBufferSize, Align, true);
   if (!CodeBufferAllocation) {
     LogMan::Msg::EFmt("Failed to allocate code cache memory");
     return nullptr;
   }
+  Allocator::VirtualTHPControl(CodeBufferAllocation, header.CodeBufferSize, Allocator::THPControl::Enable);
   auto CodeBuffer = std::span {reinterpret_cast<std::byte*>(CodeBufferAllocation), header.CodeBufferSize};
 #else // WoW64
   // TODO: Implement lazy mapping on Windows
@@ -748,7 +814,7 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
   auto Storage = FEXCore::Allocator::aligned_alloc(alignof(MappedCodeCacheFile), sizeof(MappedCodeCacheFile));
   return fextl::unique_ptr<MappedCodeCacheFile>(
     new (Storage) MappedCodeCacheFile {this, CacheFile, CodeDataInFile, CodeBuffer, BlockListStart, header.NumBlocks, header.NumCodePages,
-                                       std::move(PageRelocationRanges), fextl::vector<bool>(NumPages), FileStartVA});
+                                       std::move(PageRelocationRanges), fextl::vector<bool>(NumPages), std::move(BlockStartOffsets), FileStartVA});
 }
 
 bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCodeCacheFile& Code, const ExecutableFileSectionInfo& BinarySection) {
@@ -863,7 +929,7 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
       HostBlocks.insert(Host.HostCode);
     }
 
-    Validate(BinarySection, std::move(GuestBlocks), HostBlocks, Code.CodeBuffer);
+    Validate(BinarySection, std::move(GuestBlocks), HostBlocks, Code);
   }
 
   return true;

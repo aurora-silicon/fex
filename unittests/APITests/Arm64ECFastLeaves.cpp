@@ -1127,4 +1127,276 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
 
   munmap(CodeBuf, InlineBufSize);
 }
+
+TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunctionEC and fast leaves") {
+  static constexpr size_t BufSize = 4096;
+  static constexpr uint64_t GuestTargetEC = 0x0000'7FF8'1122'3340ULL;
+
+  struct TrampMockFrame {
+    uint64_t CallRetSP {};
+    uint64_t ExitFunctionEC {};
+    uint64_t DirectCallECLeaf0Arg {};
+    uint64_t DirectCallECLeaf1Arg {};
+    uint64_t FastLeafQPC {};
+    uint64_t FastLeafEnterCS {};
+    uint64_t FastLeafLeaveCS {};
+    uint64_t FastLeafAcquireSRWEx {};
+    uint64_t FastLeafAcquireSRWSh {};
+    uint64_t FastLeafReleaseSRWSh {};
+  };
+
+  uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, BufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(CodeBuf != MAP_FAILED);
+
+  ARMEmitter::Emitter Emit(CodeBuf, BufSize);
+  const FEXCore::CPU::Arm64ECTrampolineIslandOffsets Offsets {
+    .CallRetSP = offsetof(TrampMockFrame, CallRetSP),
+    .ExitFunctionEC = offsetof(TrampMockFrame, ExitFunctionEC),
+    .DirectCallECLeaf0Arg = offsetof(TrampMockFrame, DirectCallECLeaf0Arg),
+    .DirectCallECLeaf1Arg = offsetof(TrampMockFrame, DirectCallECLeaf1Arg),
+    .FastLeafQPC = offsetof(TrampMockFrame, FastLeafQPC),
+    .FastLeafEnterCS = offsetof(TrampMockFrame, FastLeafEnterCS),
+    .FastLeafLeaveCS = offsetof(TrampMockFrame, FastLeafLeaveCS),
+    .FastLeafAcquireSRWEx = offsetof(TrampMockFrame, FastLeafAcquireSRWEx),
+    .FastLeafAcquireSRWSh = offsetof(TrampMockFrame, FastLeafAcquireSRWSh),
+    .FastLeafReleaseSRWSh = offsetof(TrampMockFrame, FastLeafReleaseSRWSh),
+  };
+  const size_t IslandSize = FEXCore::CPU::EmitArm64ECTrampolineIsland(Emit, Offsets);
+  REQUIRE(IslandSize == FEXCore::CPU::Arm64ECTrampolineLayout::TotalAlignedSize);
+  REQUIRE((IslandSize & 15U) == 0);
+
+  auto EmitSentinel = [&](uint32_t Tag) -> uint64_t {
+    const uint64_t Addr = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(ARMEmitter::XReg::x20, Tag);
+    Emit.br(ARMEmitter::XReg::x21);
+    return Addr;
+  };
+
+  TrampMockFrame Frame {};
+  Frame.ExitFunctionEC = EmitSentinel(1);
+  Frame.DirectCallECLeaf0Arg = EmitSentinel(2);
+  Frame.DirectCallECLeaf1Arg = EmitSentinel(3);
+  Frame.FastLeafQPC = EmitSentinel(4);
+  Frame.FastLeafEnterCS = EmitSentinel(5);
+  Frame.FastLeafLeaveCS = EmitSentinel(6);
+  Frame.FastLeafAcquireSRWEx = EmitSentinel(7);
+  Frame.FastLeafAcquireSRWSh = EmitSentinel(8);
+  Frame.FastLeafReleaseSRWSh = EmitSentinel(9);
+
+  using Kind = FEXCore::HLE::Arm64ECFastLeafKind;
+  struct Case {
+    Kind LeafKind;
+    uint32_t ExpectedTag;
+    bool SwitchesSP;
+  };
+  const Case Cases[] = {
+    {Kind::None, 1, true},
+    {Kind::NoneUncacheable, 1, true},
+    {Kind::Direct0Arg, 2, false},
+    {Kind::Direct1Arg, 3, false},
+    {Kind::FastQPC, 4, false},
+    {Kind::FastEnterCS, 5, false},
+    {Kind::FastLeaveCS, 6, false},
+    {Kind::FastAcquireSRWEx, 7, false},
+    {Kind::FastAcquireSRWSh, 8, false},
+    {Kind::FastReleaseSRWSh, 9, false},
+  };
+
+  const uint64_t GuestSP = 0x0000'0000'5555'1000ULL;
+  const uint64_t CallRetSP = 0x0000'0000'6666'2000ULL;
+
+  for (const auto& C : Cases) {
+    Frame.CallRetSP = 0;
+    vixl::aarch64::Decoder Decoder;
+    FastLeafSimulator Sim(&Decoder);
+    const uint64_t InitialSP = static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer));
+    const uint64_t EndSimAddr = reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress);
+    Sim.WriteXRegister(0, 0xABCD1234ULL);
+    Sim.WriteXRegister(10, GuestTargetEC); // TMP1 = ic_guest_rip
+    Sim.WriteXRegister(17, CallRetSP);
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, EndSimAddr);
+    Sim.WriteXRegister(23, GuestSP);
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+    const uintptr_t Entry = reinterpret_cast<uintptr_t>(CodeBuf) + FEXCore::CPU::Arm64ECTrampolineLayout::OffsetOf(C.LeafKind);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(Entry));
+
+    CHECK(static_cast<uint32_t>(Sim.ReadXRegister(20)) == C.ExpectedTag);
+    CHECK(static_cast<uint64_t>(Sim.ReadXRegister(0)) == 0xABCD1234ULL);
+    CHECK(static_cast<uint64_t>(Sim.ReadXRegister(9)) == GuestTargetEC);
+    CHECK(static_cast<uint64_t>(Sim.ReadXRegister(17)) == CallRetSP);
+    if (C.SwitchesSP) {
+      CHECK(static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)) == GuestSP);
+      CHECK(Frame.CallRetSP == CallRetSP);
+    } else {
+      CHECK(static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)) == InitialSP);
+      CHECK(Frame.CallRetSP == 0);
+    }
+  }
+
+  munmap(CodeBuf, BufSize);
+}
+
+TEST_CASE("Arm64ECFastLeaves - Wine SRWLock fast leaves uncontended, contended, race, boundary, and fault replay") {
+  FastLeafSimHarness Env(/*SupportsAtomics=*/true);
+
+  SECTION("Uncontended AcquireSRWEx transitions 0x00000000 -> 0x00010001; contended falls back") {
+    alignas(8) uint32_t Lock = 0x00000000U;
+    auto Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
+    CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+    CHECK(Res.X23 == Res.InitialX23 + 8);
+    CHECK(Res.X17 == Res.InitialX17 + 16);
+    CHECK(Lock == 0x00010001U);
+
+    // Already exclusive-held -> fallback without mutating Lock
+    Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
+    CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0x00010001U);
+    CHECK(Res.SP == Res.InitialX23);
+
+    // Shared-held (owners=1) or waiter present (exclusive_waiters=2) -> fallback
+    Lock = 0x00010000U;
+    Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
+    CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0x00010000U);
+
+    Lock = 0x00000002U;
+    Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
+    CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0x00000002U);
+  }
+
+  SECTION("Uncontended AcquireSRWSh / ReleaseSRWSh multi-reader round-trip") {
+    alignas(8) uint32_t Lock = 0x00000000U;
+    for (uint32_t N = 1; N <= 3; ++N) {
+      const auto Res = Env.Run(Env.Addrs.FastLeafAcquireSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X23 == Res.InitialX23 + 8);
+      CHECK(Res.X17 == Res.InitialX17 + 16);
+      CHECK(Lock == (N << 16));
+    }
+    for (uint32_t N = 2; ; --N) {
+      const auto Res = Env.Run(Env.Addrs.FastLeafReleaseSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X23 == Res.InitialX23 + 8);
+      CHECK(Res.X17 == Res.InitialX17 + 16);
+      CHECK(Lock == (N << 16));
+      if (N == 0) {
+        break;
+      }
+    }
+  }
+
+  SECTION("SRWLock shared guards: exclusive lock/waiter, 16-bit owners overflow, underflow, unaligned, SuspendDoorbell") {
+    alignas(8) uint32_t Lock = 0;
+
+    // Exclusive held -> AcquireSh and ReleaseSh both fall back
+    Lock = 0x00010001U;
+    CHECK(Env.Run(Env.Addrs.FastLeafAcquireSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.Run(Env.Addrs.FastLeafReleaseSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0x00010001U);
+
+    // Exclusive waiter present with 1 shared owner -> AcquireSh and ReleaseSh fall back (so Wine wakes waiter)
+    Lock = 0x00010002U;
+    CHECK(Env.Run(Env.Addrs.FastLeafAcquireSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.Run(Env.Addrs.FastLeafReleaseSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0x00010002U);
+
+    // owners == 0xfffe -> succeeds to 0xffff; owners == 0xffff -> overflow fallback!
+    Lock = 0xFFFE0000U;
+    CHECK(Env.Run(Env.Addrs.FastLeafAcquireSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::HostReturn);
+    CHECK(Lock == 0xFFFF0000U);
+    CHECK(Env.Run(Env.Addrs.FastLeafAcquireSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0xFFFF0000U);
+
+    // owners == 0 -> ReleaseSh underflow fallback!
+    Lock = 0x00000000U;
+    CHECK(Env.Run(Env.Addrs.FastLeafReleaseSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0x00000000U);
+
+    // Unaligned pointer (covers both natural alignment and page straddle at 0xffd..0xfff) -> fallback
+    alignas(8) uint8_t UnalignedBuf[16] {};
+    const uint64_t UnalignedAddr = reinterpret_cast<uint64_t>(UnalignedBuf) + 2;
+    CHECK(Env.Run(Env.Addrs.FastLeafAcquireSRWEx, UnalignedAddr, Env.TargetECAddr).Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.Run(Env.Addrs.FastLeafAcquireSRWSh, UnalignedAddr, Env.TargetECAddr).Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.Run(Env.Addrs.FastLeafReleaseSRWSh, UnalignedAddr, Env.TargetECAddr).Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+
+    // SuspendDoorbell != 0 -> fallback
+    Lock = 0x00000000U;
+    Env.Frame.SuspendDoorbell = 1;
+    CHECK(Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Env.Run(Env.Addrs.FastLeafAcquireSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    Lock = 0x00010000U;
+    CHECK(Env.Run(Env.Addrs.FastLeafReleaseSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr).Kind ==
+          FastLeafSimHarness::Outcome::ExitFunctionEC);
+    Env.Frame.SuspendDoorbell = 0;
+    CHECK(Lock == 0x00010000U);
+  }
+
+  SECTION("Concurrent CAS race on AcquireSRWSh and ReleaseSRWSh falls back cleanly") {
+    alignas(8) uint32_t Lock = 0x00010000U;
+    bool Injected = false;
+    auto Res = Env.Run(Env.Addrs.FastLeafAcquireSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr, true, 0,
+                       [&](FastLeafSimulator&, uint64_t Pc, uint32_t) -> bool {
+                         if (!Injected && Pc == Env.Addrs.FastLeafAcquireSRWShCasFaultPC) {
+                           Injected = true;
+                           Lock = 0x00010002U; // Exclusive waiter arrived before our casal
+                         }
+                         return false;
+                       });
+    CHECK(Injected);
+    CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0x00010002U);
+
+    Lock = 0x00010000U;
+    Injected = false;
+    Res = Env.Run(Env.Addrs.FastLeafReleaseSRWSh, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr, true, 0,
+                  [&](FastLeafSimulator&, uint64_t Pc, uint32_t) -> bool {
+                    if (!Injected && Pc == Env.Addrs.FastLeafReleaseSRWShCasFaultPC) {
+                      Injected = true;
+                      Lock = 0x00010002U;
+                    }
+                    return false;
+                  });
+    CHECK(Injected);
+    CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0x00010002U);
+  }
+
+  SECTION("SEH fault replay on all 5 SRWLock fault PCs redirects cleanly to LeafFallbackEC") {
+    const uint64_t FaultPCs[] = {
+      Env.Addrs.FastLeafAcquireSRWExFaultPC,
+      Env.Addrs.FastLeafAcquireSRWShFaultPC,
+      Env.Addrs.FastLeafAcquireSRWShCasFaultPC,
+      Env.Addrs.FastLeafReleaseSRWShFaultPC,
+      Env.Addrs.FastLeafReleaseSRWShCasFaultPC,
+    };
+    for (uint64_t FaultPC : FaultPCs) {
+      REQUIRE(FaultPC != 0);
+      uint64_t Pc = FaultPC;
+      uint64_t X0 = 0;
+      uint64_t X9 = Env.TargetECAddr;
+      uint64_t X17 = 0x1000;
+      CHECK(FEXCore::TryReplayArm64ECFastLeafFault(Env.Addrs, Pc, 0, X0, X9, X17, 0, 0, 0, true,
+                                                   [](uint64_t, uint64_t) { return false; }));
+      CHECK(Pc == Env.Addrs.LeafFallbackEC);
+    }
+  }
+
+  SECTION("Without FEAT_LSE atomics, SRWLock fast leaves point directly at LeafFallbackEC") {
+    FastLeafSimHarness NoLSE(/*SupportsAtomics=*/false);
+    CHECK(NoLSE.Addrs.FastLeafAcquireSRWEx == NoLSE.Addrs.LeafFallbackEC);
+    CHECK(NoLSE.Addrs.FastLeafAcquireSRWSh == NoLSE.Addrs.LeafFallbackEC);
+    CHECK(NoLSE.Addrs.FastLeafReleaseSRWSh == NoLSE.Addrs.LeafFallbackEC);
+  }
+}
 #endif

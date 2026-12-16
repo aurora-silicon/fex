@@ -8,8 +8,11 @@
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 
+#include <atomic>
 #include <cerrno>
 #include <sys/mman.h>
+#include <thread>
+#include <vector>
 
 namespace {
 class OvercommitHandler final : public FEXCore::HLE::SyscallHandler {
@@ -50,4 +53,69 @@ TEST_CASE("LookupCache - overcommit range is unmarked before it is released") {
   CHECK(Handler.ReservedAtUnmark);
   CTX.reset();
   FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with concurrent readers and delinks cleanly") {
+  FEXCore::GuestToHostMap Map;
+  std::array<uint64_t, 1> Pages {0x1000};
+  {
+    auto WLk = Map.AcquireWriteLock();
+    for (uint64_t i = 0; i < 64; ++i) {
+      Map.AddBlockMapping(0x1000 + i * 16, Pages, reinterpret_cast<void*>(0x20000 + i * 16), WLk);
+    }
+  }
+
+  static std::atomic<uint64_t> DelinkCount {0};
+  DelinkCount.store(0, std::memory_order_relaxed);
+  std::atomic<bool> Stop {false};
+  std::atomic<uint64_t> ReadHits {0};
+
+  // Concurrent L3 lookup readers
+  std::vector<std::thread> Threads;
+  for (int r = 0; r < 2; ++r) {
+    Threads.emplace_back([&]() {
+      while (!Stop.load(std::memory_order_relaxed)) {
+        auto RLk = Map.AcquireReadLock();
+        for (uint64_t i = 0; i < 64; ++i) {
+          const auto* Entry = Map.FindBlock(0x1000 + i * 16, RLk);
+          if (Entry && Entry->HostCode == 0x20000 + i * 16) {
+            ReadHits.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      }
+    });
+  }
+
+  // Concurrent linkers taking ONLY AcquireReadLock() + BlockLinksLock
+  for (int l = 0; l < 2; ++l) {
+    Threads.emplace_back([&, l]() {
+      for (uint64_t i = 0; i < 64; ++i) {
+        auto RLk = Map.AcquireReadLock();
+        auto* LinkPtr = reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(0x40000 + (static_cast<uint64_t>(l) << 12) + i * 16);
+        Map.AddBlockLink(
+          0x1000 + i * 16, LinkPtr,
+          [](FEXCore::Context::ExitFunctionLinkData*) { DelinkCount.fetch_add(1, std::memory_order_relaxed); }, RLk);
+      }
+    });
+  }
+
+  // Wait for linkers to finish
+  Threads[2].join();
+  Threads[3].join();
+  Stop.store(true, std::memory_order_relaxed);
+  Threads[0].join();
+  Threads[1].join();
+
+  CHECK(ReadHits.load() > 0);
+
+  // Erase first half, Retire second half: every recorded link (64 * 2 = 128) must be delinked once.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    for (uint64_t i = 0; i < 32; ++i) {
+      CHECK(Map.Erase(0x1000 + i * 16, WLk));
+    }
+    CHECK(DelinkCount.load() == 64);
+    Map.Retire(WLk, false);
+  }
+  CHECK(DelinkCount.load() == 128);
 }

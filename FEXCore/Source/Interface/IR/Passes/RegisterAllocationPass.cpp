@@ -11,11 +11,13 @@ $end_info$
 #include "Interface/IR/RegisterAllocationData.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/Core/CPUID.h"
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/fextl/vector.h>
+#include <array>
 #include <bit>
 #include <cstdint>
 
@@ -50,6 +52,68 @@ namespace {
     default: return IR::RegClass::Invalid;
     }
   }
+
+  constexpr size_t NumSpillSizeBuckets = 6; // i8, i16, i32, i64, i128, i256
+  constexpr size_t NumSpillPools = 2 * NumSpillSizeBuckets;
+  // Keep small spill frames (<= 256 bytes) zero-aliasing; above that, require
+  // >= 2 queued slots so back-to-back spills do not immediately reuse a slot,
+  // until approaching ARM64 immediate offset limits (64 * 32 = 2048 bytes).
+  constexpr uint32_t MinSpillSlotsBeforeReuse = 8;
+  constexpr uint32_t AggressiveSpillReuseThreshold = 64;
+
+  int GetSpillPool(IR::RegClass Class, IR::OpSize Size) {
+    int ClassIdx = -1;
+    if (Class == IR::RegClass::GPR) {
+      ClassIdx = 0;
+    } else if (Class == IR::RegClass::FPR) {
+      ClassIdx = 1;
+    } else {
+      return -1;
+    }
+
+    int SizeIdx = -1;
+    switch (Size) {
+    case IR::OpSize::i8Bit: SizeIdx = 0; break;
+    case IR::OpSize::i16Bit: SizeIdx = 1; break;
+    case IR::OpSize::i32Bit: SizeIdx = 2; break;
+    case IR::OpSize::i64Bit: SizeIdx = 3; break;
+    case IR::OpSize::i128Bit: SizeIdx = 4; break;
+    case IR::OpSize::i256Bit: SizeIdx = 5; break;
+    default: return -1;
+    }
+    return ClassIdx * NumSpillSizeBuckets + SizeIdx;
+  }
+
+  struct SpillSlotQueue {
+    fextl::vector<uint32_t> Slots;
+    size_t Head {};
+
+    bool Empty() const {
+      return Head >= Slots.size();
+    }
+    size_t Size() const {
+      return Slots.size() - Head;
+    }
+    uint32_t PopFront() {
+      uint32_t Slot = Slots[Head++];
+      if (Head == Slots.size()) {
+        Slots.clear();
+        Head = 0;
+      }
+      return Slot;
+    }
+    void PushBack(uint32_t Slot) {
+      if (Head >= 32 && Head * 2 >= Slots.size()) {
+        Slots.erase(Slots.begin(), Slots.begin() + Head);
+        Head = 0;
+      }
+      Slots.push_back(Slot);
+    }
+    void Clear() {
+      Slots.clear();
+      Head = 0;
+    }
+  };
 } // Anonymous namespace
 
 void RegisterAllocationPass::SetNumPairRegs(uint32_t NumRegs) {
@@ -80,6 +144,14 @@ private:
 
   // Maps defs to their assigned spill slot + 1, or 0 if not spilled.
   fextl::vector<unsigned> SpillSlots;
+  // Per-(RegClass, OpSize) FIFO freelists of reusable spill slots.
+  std::array<SpillSlotQueue, NumSpillPools> FreeSpillSlots;
+  // Immutable pool index per allocated spill slot, or -1 if unpooled.
+  fextl::vector<int8_t> SpillSlotPool;
+  // Whether each spill slot is currently live in the active block.
+  fextl::vector<bool> SpillSlotInUse;
+  // Spill slots acquired during the current block, for end-of-block release.
+  fextl::vector<uint32_t> ActiveSpillSlots;
 
   // Next-use distance relative to the block end of each source, last first.
   fextl::vector<uint32_t> SourcesNextUses;
@@ -91,7 +163,15 @@ private:
   int64_t SourceIndex {};
 
   static bool Rematerializable(const IROp_Header* IROp) {
-    return IROp->Op == OP_CONSTANT;
+    if (IROp->Op == OP_CONSTANT) {
+      return true;
+    }
+    if (IROp->Op == OP_LOADNAMEDVECTORCONSTANT) {
+      // Only rematerialize single-instruction immediate constants (movi #0),
+      // never memory-loaded literal pool tables.
+      return IROp->C<IR::IROp_LoadNamedVectorConstant>()->Constant == IR::NamedVectorConstant::NAMED_VECTOR_ZERO;
+    }
+    return false;
   }
 
   Ref InsertFill(Ref Node) {
@@ -99,9 +179,17 @@ private:
 
     // Remat if we can
     if (Rematerializable(IROp)) {
-      const auto* Op = IROp->C<IR::IROp_Constant>();
-      const uint64_t Const = Op->Constant;
-      return IREmit->_Constant(Const, Op->Pad, Op->MaxBytes);
+      if (IROp->Op == OP_CONSTANT) {
+        const auto* Op = IROp->C<IR::IROp_Constant>();
+        const uint64_t Const = Op->Constant;
+        return IREmit->_Constant(Const, Op->Pad, Op->MaxBytes);
+      }
+      if (IROp->Op == OP_LOADNAMEDVECTORCONSTANT) {
+        const auto* Op = IROp->C<IR::IROp_LoadNamedVectorConstant>();
+        auto Remat = IREmit->_LoadNamedVectorConstant(IROp->Size, Op->Constant);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
     }
 
     // Otherwise fill from stack
@@ -331,7 +419,7 @@ private:
 
     // If we already spilled the Candidate, we don't need to spill again.
     // Similarly, if we can rematerialize the instruction, we don't spill it.
-    if (!Spilled && Header->Op != OP_CONSTANT) {
+    if (!Spilled && !Rematerializable(Header)) {
       LOGMAN_THROW_A_FMT(Reg.AsRegClass() == GetRegClassFromNode(Header), "Consistent");
 
       // SpillSlots allocation is deferred.
@@ -339,11 +427,27 @@ private:
         SpillSlots.resize(IR->GetSSACount(), 0);
       }
 
-      // TODO: we should colour spill slots
-      uint32_t Slot = IR->GetHeader()->SpillSlots++;
+      const auto RegClass = Reg.AsRegClass();
+      const int Pool = GetSpillPool(RegClass, Header->Size);
+      const uint32_t TotalSlots = IR->GetHeader()->SpillSlots;
+      uint32_t Slot;
+      if (Pool >= 0 && ((TotalSlots >= AggressiveSpillReuseThreshold && !FreeSpillSlots[Pool].Empty()) ||
+                        (TotalSlots >= MinSpillSlotsBeforeReuse && FreeSpillSlots[Pool].Size() >= 2))) {
+        Slot = FreeSpillSlots[Pool].PopFront();
+        LOGMAN_THROW_A_FMT(!SpillSlotInUse[Slot], "Reused spill slot still in use");
+        SpillSlotInUse[Slot] = true;
+      } else {
+        Slot = IR->GetHeader()->SpillSlots++;
+        SpillSlotPool.push_back(static_cast<int8_t>(Pool));
+        SpillSlotInUse.push_back(true);
+      }
+
+      if (Pool >= 0) {
+        ActiveSpillSlots.push_back(Slot);
+      }
 
       // We must map here in case we're spilling something we shuffled.
-      auto SpillOp = IREmit->_SpillRegister(OrderedNodeWrapper::FromImmediate(Reg.Raw), Slot, Reg.AsRegClass());
+      auto SpillOp = IREmit->_SpillRegister(OrderedNodeWrapper::FromImmediate(Reg.Raw), Slot, RegClass);
       SpillOp.first->Header.Size = Header->Size;
       SpillOp.first->Header.ElementSize = Header->ElementSize;
       SpillSlots[Value] = Slot + 1;
@@ -506,6 +610,10 @@ static bool IsRegInClass(PhysicalRegister Reg, RegClass Class) {
   return false;
 }
 
+static bool IsStackBaseReg(PhysicalRegister Reg) {
+  return !Reg.IsInvalid() && Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg == X86State::REG_RSP;
+}
+
 static bool IsSupportedMemPairOp(RegClass Class, OpSize Size) {
   if (Class == RegClass::GPR) {
     return Size == OpSize::i32Bit || Size == OpSize::i64Bit;
@@ -582,60 +690,83 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
       IREmit->RemovePostRA(CodeNode);
       return true;
     }
-  } else if (SameGuestOpcode && IROp->Op == OP_LOADMEM && LastOp->Op == OP_LOADMEM) {
-    // Only merge memory accesses originating from the same guest instruction so a
-    // page-boundary fault on the second access cannot change observable x86
-    // retirement or faulting RIP state across guest instructions.
+  } else if (IROp->Op == OP_LOADMEM && LastOp->Op == OP_LOADMEM) {
+    // Allow intra-instruction pairing for all supported sizes, and ascending-only
+    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 128-bit
+    // vector and 64-bit GPR loads using the RSP stack base (e.g. Windows x64
+    // xmm6-xmm15 and callee-saved GPR epilogues / stack reloads). Keeping pairing
+    // strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
+    // and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
+    // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
+    // Restricting cross-instruction pairing to RSP (never RBP) also avoids non-stack
+    // SEH fault attribution issues. LoadMemTSO is never paired.
     const auto* Load = IROp->C<IROp_LoadMem>();
     const auto* LastLoad = LastOp->C<IROp_LoadMem>();
+    const bool IsStackPairable = (Load->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
+                                 (Load->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
 
     if (LastOp->Size == IROp->Size && LastLoad->Class == Load->Class && IsSupportedMemPairOp(Load->Class, IROp->Size) &&
         LastLoad->Addr.IsImmediate() && Load->Addr.IsImmediate()) {
       const auto Base = PhysicalRegister(Load->Addr);
-      const auto Dst1 = PhysicalRegister(LastNode);
-      const auto Dst2 = PhysicalRegister(CodeNode);
+      const bool AllowCrossInst = IsStackPairable && IsStackBaseReg(Base);
+      if (SameGuestOpcode || AllowCrossInst) {
+        const auto Dst1 = PhysicalRegister(LastNode);
+        const auto Dst2 = PhysicalRegister(CodeNode);
 
-      int64_t Offset1 {};
-      int64_t Offset2 {};
-      // Require distinct destinations (ldp with Rt1 == Rt2 is CONSTRAINED UNPREDICTABLE),
-      // neither destination aliasing Base (Dst1 == Base breaks RAW; Dst2 == Base risks base
-      // corruption on Data Abort restart), and ascending adjacency to preserve access order.
-      if (PhysicalRegister(LastLoad->Addr) == Base && IsRegInClass(Base, RegClass::GPR) && IsRegInClass(Dst1, Load->Class) &&
-          IsRegInClass(Dst2, Load->Class) && Dst1 != Dst2 && Dst1 != Base && Dst2 != Base &&
-          ExtractMemConstOffset(IR, LastLoad->Offset, LastLoad->OffsetType, LastLoad->OffsetScale, Offset1) &&
-          ExtractMemConstOffset(IR, Load->Offset, Load->OffsetType, Load->OffsetScale, Offset2) &&
-          IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
-        IREmit->SetWriteCursorBefore(LastNode);
-        IREmit->_LoadMemPair(Load->Class, IROp->Size, Load->Addr, static_cast<uint32_t>(static_cast<int32_t>(Offset1)),
-                             OrderedNodeWrapper::FromImmediate(Dst1.Raw), OrderedNodeWrapper::FromImmediate(Dst2.Raw));
-        IREmit->RemovePostRA(CodeNode);
-        return true;
+        int64_t Offset1 {};
+        int64_t Offset2 {};
+        // Require distinct destinations (ldp with Rt1 == Rt2 is CONSTRAINED UNPREDICTABLE),
+        // neither destination aliasing Base (Dst1 == Base breaks RAW; Dst2 == Base risks base
+        // corruption on Data Abort restart), and contiguous aligned 7-bit scaled offsets.
+        if (PhysicalRegister(LastLoad->Addr) == Base && IsRegInClass(Base, RegClass::GPR) && IsRegInClass(Dst1, Load->Class) &&
+            IsRegInClass(Dst2, Load->Class) && Dst1 != Dst2 && Dst1 != Base && Dst2 != Base &&
+            ExtractMemConstOffset(IR, LastLoad->Offset, LastLoad->OffsetType, LastLoad->OffsetScale, Offset1) &&
+            ExtractMemConstOffset(IR, Load->Offset, Load->OffsetType, Load->OffsetScale, Offset2)) {
+          if (IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
+            IREmit->SetWriteCursorBefore(LastNode);
+            IREmit->_LoadMemPair(Load->Class, IROp->Size, Load->Addr, static_cast<uint32_t>(static_cast<int32_t>(Offset1)),
+                                 OrderedNodeWrapper::FromImmediate(Dst1.Raw), OrderedNodeWrapper::FromImmediate(Dst2.Raw));
+            IREmit->RemovePostRA(CodeNode);
+            return true;
+          }
+        }
       }
     }
-  } else if (SameGuestOpcode && IROp->Op == OP_STOREMEM && LastOp->Op == OP_STOREMEM) {
-    // Only merge stores originating from the same guest instruction to preserve
-    // exact per-instruction faulting RIP and retirement boundaries.
+  } else if (IROp->Op == OP_STOREMEM && LastOp->Op == OP_STOREMEM) {
+    // Allow intra-instruction pairing for all supported sizes, and ascending-only
+    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 128-bit
+    // vector and 64-bit GPR stores using the RSP stack base (e.g. Windows x64
+    // xmm6-xmm15 and callee-saved GPR prologues / stack spills). Keeping pairing
+    // strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
+    // and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
+    // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
+    // Restricting cross-instruction pairing to RSP (never RBP) also avoids non-stack
+    // SEH fault attribution issues. StoreMemTSO is never paired.
     const auto* Store = IROp->C<IROp_StoreMem>();
     const auto* LastStore = LastOp->C<IROp_StoreMem>();
+    const bool IsStackPairable = (Store->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
+                                 (Store->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
 
     if (LastOp->Size == IROp->Size && LastStore->Class == Store->Class && IsSupportedMemPairOp(Store->Class, IROp->Size) &&
         LastStore->Addr.IsImmediate() && Store->Addr.IsImmediate()) {
       const auto Base = PhysicalRegister(Store->Addr);
-
-      int64_t Offset1 {};
-      int64_t Offset2 {};
-      // Require ascending adjacency to preserve store order; non-writeback stp permits
-      // Value1 == Value2 (including xzr/wzr) and Value == Base.
-      if (PhysicalRegister(LastStore->Addr) == Base && IsRegInClass(Base, RegClass::GPR) &&
-          IsValidStoreMemPairValue(IR, Store->Class, LastStore->Value) && IsValidStoreMemPairValue(IR, Store->Class, Store->Value) &&
-          ExtractMemConstOffset(IR, LastStore->Offset, LastStore->OffsetType, LastStore->OffsetScale, Offset1) &&
-          ExtractMemConstOffset(IR, Store->Offset, Store->OffsetType, Store->OffsetScale, Offset2) &&
-          IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
-        IREmit->SetWriteCursorBefore(LastNode);
-        IREmit->_StoreMemPair(Store->Class, IROp->Size, LastStore->Value, Store->Value, Store->Addr,
-                              static_cast<uint32_t>(static_cast<int32_t>(Offset1)));
-        IREmit->RemovePostRA(CodeNode);
-        return true;
+      const bool AllowCrossInst = IsStackPairable && IsStackBaseReg(Base);
+      if (SameGuestOpcode || AllowCrossInst) {
+        int64_t Offset1 {};
+        int64_t Offset2 {};
+        // Non-writeback stp permits Value1 == Value2 (including xzr/wzr) and Value == Base.
+        if (PhysicalRegister(LastStore->Addr) == Base && IsRegInClass(Base, RegClass::GPR) &&
+            IsValidStoreMemPairValue(IR, Store->Class, LastStore->Value) && IsValidStoreMemPairValue(IR, Store->Class, Store->Value) &&
+            ExtractMemConstOffset(IR, LastStore->Offset, LastStore->OffsetType, LastStore->OffsetScale, Offset1) &&
+            ExtractMemConstOffset(IR, Store->Offset, Store->OffsetType, Store->OffsetScale, Offset2)) {
+          if (IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
+            IREmit->SetWriteCursorBefore(LastNode);
+            IREmit->_StoreMemPair(Store->Class, IROp->Size, LastStore->Value, Store->Value, Store->Addr,
+                                  static_cast<uint32_t>(static_cast<int32_t>(Offset1)));
+            IREmit->RemovePostRA(CodeNode);
+            return true;
+          }
+        }
       }
     }
   } else if (IROp->Op == OP_LOADCONTEXT && LastOp->Op == OP_LOADCONTEXT) {
@@ -903,6 +1034,15 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           if (Kill) {
             LOGMAN_THROW_A_FMT(IsInRegisterFile(Node), "sources in file");
             FreeReg(Reg);
+            if (!SpillSlots.empty() && SpillSlots[ID] != 0) {
+              const uint32_t Slot = SpillSlots[ID] - 1;
+              SpillSlots[ID] = 0;
+              const int Pool = SpillSlotPool[Slot];
+              if (Pool >= 0 && SpillSlotInUse[Slot]) {
+                SpillSlotInUse[Slot] = false;
+                FreeSpillSlots[Pool].PushBack(Slot);
+              }
+            }
           }
 
           IROp->Args[s].SetImmediate(Reg.Raw);
@@ -933,12 +1073,25 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
     if (AnySpilled) {
       LOGMAN_THROW_A_FMT(SourceIndex == 0, "Consistent source count in block");
+      for (uint32_t Slot : ActiveSpillSlots) {
+        if (SpillSlotInUse[Slot]) {
+          SpillSlotInUse[Slot] = false;
+          FreeSpillSlots[SpillSlotPool[Slot]].PushBack(Slot);
+        }
+      }
+      ActiveSpillSlots.clear();
     }
   }
 
   PreferredReg.clear();
   SSAToReg.clear();
   SpillSlots.clear();
+  SpillSlotPool.clear();
+  SpillSlotInUse.clear();
+  ActiveSpillSlots.clear();
+  for (auto& Queue : FreeSpillSlots) {
+    Queue.Clear();
+  }
   NextUses.clear();
   Seen.clear();
 

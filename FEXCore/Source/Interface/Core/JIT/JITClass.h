@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/JIT/Relocations.h"
+#include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IntrusiveIRList.h"
 #include "Interface/IR/RegisterAllocationData.h"
@@ -130,6 +131,7 @@ private:
   bool BlockAFPEnsured {};
   // Set if any exit in the current multiblock targets an ARM64EC fast leaf; prevents DiskCache persistence.
   bool BlockHasArm64ECFastLeaf {};
+  bool BlockSkipDiskCache {};
 
   struct PendingAFPColdStub {
     ARMEmitter::ForwardLabel ColdLabel;
@@ -147,6 +149,30 @@ private:
   };
   fextl::vector<PendingQPCFallbackStub> PendingQPCFallbackStubs;
 #endif
+  struct PendingRetMissStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::Register RipReg;
+  };
+  fextl::vector<PendingRetMissStub> PendingRetMissStubs;
+
+  struct PendingL1ColdStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel ResumeLabel;
+    ARMEmitter::Register RipReg;
+    bool IsCall {};
+  };
+  fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
+
+#ifdef _WIN32
+  struct PendingExternalEntryStub {
+    uint64_t GuestRIP;
+    uint32_t GuestEntryOffset;
+    ARMEmitter::BiDirectionalLabel* InternalTarget;
+  };
+  fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
+  MultiblockSuspendAnalysis SuspendAnalysis;
+#endif
+
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
@@ -648,6 +674,13 @@ private:
   /**  @} */
 
   uint32_t SpillSlots {};
+
+  [[nodiscard]]
+  uint32_t GetSpillSlotSize() const {
+    // 16-byte slots cover all GPR and 128-bit ASIMD/NEON spills on non-SVE256 hosts,
+    // halving spill-stack L1D footprint while preserving 16-byte SP alignment.
+    return HostSupportsSVE256 ? 32U : 16U;
+  }
   using OpType = void (Arm64JITCore::*)(const IR::IROp_Header* IROp, IR::Ref Node);
 
   using ScalarFMAOpCaller =
@@ -686,7 +719,7 @@ private:
 
   [[nodiscard]] bool HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const;
 
-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+  void EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck = true);
 
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
 

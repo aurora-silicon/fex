@@ -183,7 +183,7 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
   }
 
 
-  if (FEXCore::Config::Get_VOLATILEMETADATA()) {
+  if (!CTX.IsHardwareTSOSupported() && FEXCore::Config::Get_VOLATILEMETADATA()) {
     uint64_t EndAddress = Address + Nt->OptionalHeader.SizeOfImage;
     fextl::set<uint64_t> VolatileInstructions {};
     FEXCore::IntervalList<uint64_t> VolatileValidRanges {};
@@ -205,6 +205,12 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
 }
 
 void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
+  {
+    std::shared_lock Lk {ImagesLock};
+    if (!MappedImages.contains(Address) && CTX.IsHardwareTSOSupported()) {
+      return;
+    }
+  }
   std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
   CTX.RemoveForceTSOInformation(Address, Size);
 

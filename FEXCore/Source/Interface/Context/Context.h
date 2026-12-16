@@ -103,7 +103,7 @@ public:
    * - incorrect instruction padding
    */
   void Validate(const ExecutableFileSectionInfo&, fextl::set<uint64_t> GuestBlocks, const fextl::set<uint64_t>& HostBlocks,
-                std::span<std::byte> CachedCode);
+                const MappedCodeCacheFile& Code);
 
   void InitiateCacheGeneration() override {
     IsGeneratingCache = true;
@@ -148,9 +148,16 @@ public:
 
   void HandleCallback(FEXCore::Core::InternalThreadState* Thread, uint64_t RIP) override;
 
-  bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) override;
-  bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) override;
-  uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
+  struct JITBlockInfo {
+    CPU::CPUBackend::JITCodeHeader* InlineHeader {};
+    CPU::CPUBackend::JITCodeTail* InlineTail {};
+  };
+  [[nodiscard]]
+  JITBlockInfo GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const;
+
+  bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) override;
+  bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+  uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
@@ -381,9 +388,11 @@ public:
   }
   bool HostRNGAvailable {};
 
-  FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
+  // Isolate on its own 128-byte cache line (Apple Silicon / ARM64) to avoid
+  // false sharing with adjacent fields and EntryCompileLocks[0..30].
+  alignas(128) FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
   // Taken while compiling a guest entry, by hash of its RIP. See CompileBlockLocked.
-  std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryCompileLocks {};
+  alignas(128) std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryCompileLocks {};
 
   uint32_t StrictSplitLockMutex {};
 
@@ -432,6 +441,15 @@ public:
   [[nodiscard]]
   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
   uintptr_t CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst = 0);
+#if (!defined(_WIN32) || defined(ARCHITECTURE_arm64ec)) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
+  static constexpr uintptr_t NOFP_WAKE_CODE_MUTEX = 1ULL << 0;
+  static constexpr uintptr_t NOFP_WAKE_SHARED_LOCK = 1ULL << 1;
+  static constexpr uintptr_t NOFP_WAKE_MASK = NOFP_WAKE_CODE_MUTEX | NOFP_WAKE_SHARED_LOCK;
+  uintptr_t LookupBlockNoFP(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+#ifdef ARCHITECTURE_arm64ec
+  uintptr_t CompleteNoFPDeferredWakes(FEXCore::Core::CpuStateFrame* Frame, uintptr_t TaggedResult);
+#endif
+#endif
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
   // Drops lookup data and block links of every CodeBuffer generation older than the latest one and
@@ -467,8 +485,17 @@ public:
   }
 
   void SetHardwareTSOSupport(bool HardwareTSOSupported) override {
+    const bool Changed = SupportsHardwareTSO != HardwareTSOSupported;
     SupportsHardwareTSO = HardwareTSOSupported;
+    HostFeatures.SupportsHardwareTSO = HardwareTSOSupported;
     UpdateAtomicTSOEmulationConfig();
+    if (Changed && DiskCache.IsInitialized()) {
+      DiskCache.Reinit(this);
+    }
+  }
+
+  bool IsHardwareTSOSupported() const override {
+    return SupportsHardwareTSO;
   }
 
   void EnableExitOnHLT() override {

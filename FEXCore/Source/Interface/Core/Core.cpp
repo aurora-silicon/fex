@@ -107,6 +107,7 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   }
 
   // Track atomic TSO emulation configuration.
+  SupportsHardwareTSO = HostFeatures.SupportsHardwareTSO;
   UpdateAtomicTSOEmulationConfig();
 
 #ifndef _WIN32
@@ -124,73 +125,69 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
     HostFeatures.ProcessFeatures.LazyAFP = false;
   }
 #endif
-
-  DiskCache.Init(this);
 }
 
-struct GetFrameBlockInfoResult {
-  const CPU::CPUBackend::JITCodeHeader* InlineHeader;
-  const CPU::CPUBackend::JITCodeTail* InlineTail;
-};
-static GetFrameBlockInfoResult GetFrameBlockInfo(FEXCore::Core::CpuStateFrame* Frame) {
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
-
-  if (InlineHeader) {
-    auto InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
-    return {InlineHeader, InlineTail};
+ContextImpl::JITBlockInfo ContextImpl::GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
+  uintptr_t BlockBegin = 0;
+  if (Thread && Thread->CPUBackend) {
+    BlockBegin = Thread->CPUBackend->FindBlockHeader(HostPC);
+  }
+  if (!BlockBegin) {
+    BlockBegin = CodeCache.FindBlockHeaderInMappedCodeBuffer(HostPC);
+  }
+  if (!BlockBegin) {
+    return {};
   }
 
-  return {InlineHeader, nullptr};
+  auto* InlineHeader = reinterpret_cast<CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
+  auto* InlineTail = reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(BlockBegin + InlineHeader->OffsetToBlockTail);
+  if (HostPC < BlockBegin || HostPC >= BlockBegin + InlineTail->Size) {
+    return {};
+  }
+
+  return {InlineHeader, InlineTail};
 }
 
-bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) {
-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) {
+  auto [_, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
   return InlineTail && (Address + Size > InlineTail->RIP && Address < InlineTail->RIP + InlineTail->GuestSize);
 }
 
-bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) {
-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  auto [_, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
   return InlineTail && InlineTail->SingleInst;
 }
 
-uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) {
-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  auto [_, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
   return InlineTail ? InlineTail->RIP : 0;
 }
 
 uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
   const auto Frame = Thread->CurrentFrame;
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+  auto [InlineHeader, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
 
-  if (InlineHeader) {
-    // Check if the host PC is currently within a code block.
-    // If it is then RIP can be reconstructed from the beginning of the code block.
-    // This is currently as close as FEX can get RIP reconstructions.
-    if (HostPC >= reinterpret_cast<uint64_t>(BlockBegin) && HostPC < reinterpret_cast<uint64_t>(BlockBegin + InlineTail->Size)) {
+  if (InlineHeader && InlineTail) {
+    const uint64_t BlockBegin = reinterpret_cast<uint64_t>(InlineHeader);
+    // Reconstruct RIP from JIT entries for this block.
+    auto RIPEntry = reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
 
-      auto RIPEntry =
-        reinterpret_cast<const uint8_t*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
+    uint64_t StartingHostPC = BlockBegin;
+    uint64_t StartingGuestRIP = InlineTail->RIP;
 
-      // Reconstruct RIP from JIT entries for this block.
-      uint64_t StartingHostPC = BlockBegin;
-      uint64_t StartingGuestRIP = InlineTail->RIP;
-
-      for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
-        auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
-        RIPEntry += Offset.Size;
-        if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
-          // We are beyond this entry, keep going forward.
-          StartingHostPC += Offset.IntegerARMPC;
-          StartingGuestRIP += Offset.IntegerX86RIP;
-        } else {
-          // Passed where the Host PC is at. Break now.
-          break;
-        }
+    for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
+      auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
+      RIPEntry += Offset.Size;
+      if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
+        // We are beyond this entry, keep going forward.
+        StartingHostPC += Offset.IntegerARMPC;
+        StartingGuestRIP += Offset.IntegerX86RIP;
+      } else {
+        // Passed where the Host PC is at. Break now.
+        break;
       }
-      return StartingGuestRIP;
     }
+    return StartingGuestRIP;
   }
 
   // Fallback to what is stored in the RIP currently.
@@ -401,6 +398,8 @@ uint64_t ContextImpl::FlipHostEFLAGS(uint32_t ChangedEFLAGS, uint64_t* HostGPRs,
 }
 
 bool ContextImpl::InitCore() {
+  DiskCache.Init(this);
+
   if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
     // Start with a larger code buffer to avoid resizes that would discard code
     StartMaximalCodeBuffer();
@@ -595,7 +594,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
   bool HasCustomIR {};
 
-  bool WantsDiskCachePatching = DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache();
+  const bool WantsDiskCachePatching = (DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache()) &&
+                                      (Thread->FrontendDecoder->IsCurrentBlockFileBacked() || DiskCache.IsAnonCachingEnabled());
 
   if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
     std::shared_lock lk(CustomIRMutex);
@@ -650,7 +650,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
       bool BlockInForceTSOValidRange = false;
       auto InstForceTSOIt = ForceTSOInstructions.end();
-      if (ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
+      if (!SupportsHardwareTSO && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
         if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
           InstForceTSOIt = It;
           BlockInForceTSOValidRange = true;
@@ -804,10 +804,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               Thread->OpDispatcher->ResetCodeMayChange();
 
               IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
-              if (ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
-                LeafForceTSO = ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
-              } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
-                LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
+              if (!SupportsHardwareTSO) {
+                if (ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
+                  LeafForceTSO = ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
+                } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+                  LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
+                }
               }
 
               Thread->OpDispatcher->SetForceTSO(LeafForceTSO);
@@ -843,14 +845,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             Thread->OpDispatcher->ResetDecodeFailure();
             Thread->OpDispatcher->ResetCodeMayChange();
             IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
-            if (BlockInForceTSOValidRange) {
-              if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+            if (!SupportsHardwareTSO) {
+              if (BlockInForceTSOValidRange) {
+                if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+                  ForceTSO = IR::ForceTSOMode::ForceEnabled;
+                } else {
+                  ForceTSO = IR::ForceTSOMode::ForceDisabled;
+                }
+              } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
                 ForceTSO = IR::ForceTSOMode::ForceEnabled;
-              } else {
-                ForceTSO = IR::ForceTSOMode::ForceDisabled;
               }
-            } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
-              ForceTSO = IR::ForceTSOMode::ForceEnabled;
             }
 
             Thread->OpDispatcher->SetForceTSO(ForceTSO);
@@ -1044,6 +1048,20 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+#if defined(ARCHITECTURE_arm64ec) && !defined(VIXL_SIMULATOR) && defined(ARCHITECTURE_arm64)
+uintptr_t ContextImpl::CompleteNoFPDeferredWakes(FEXCore::Core::CpuStateFrame* Frame, uintptr_t TaggedResult) {
+  if (TaggedResult & NOFP_WAKE_SHARED_LOCK) {
+    if (auto* Shared = Frame->Thread->LookupCache->Shared) {
+      Shared->Lock.WakeWriterAfterNoFP();
+    }
+  }
+  if (TaggedResult & NOFP_WAKE_CODE_MUTEX) {
+    CodeInvalidationMutex.WakeWriterAfterNoFP();
+  }
+  return TaggedResult & ~NOFP_WAKE_MASK;
+}
+#endif
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   const auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst);
 
@@ -1111,22 +1129,34 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     if (Hit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
-        for (auto& CodePage : Hit->GuestPages) {
-          // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
-          if (!Thread->LookupCache->HasCodePage(CodePage)) {
-            SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+        fextl::vector<uint64_t> UnprotectedPages;
+        {
+          auto ReadLock = Thread->LookupCache->Shared->AcquireReadLock();
+          for (auto& CodePage : Hit->GuestPages) {
+            if (!Thread->LookupCache->Shared->HasCodePage(CodePage, ReadLock)) {
+              UnprotectedPages.push_back(CodePage);
+            }
           }
-          Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+        }
+        for (auto CodePage : UnprotectedPages) {
+          // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
+          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
         }
 
         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
         uintptr_t CachedHostCode = 0;
-        for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
-          void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
-          Thread->LookupCache->AddBlockMapping(Thread, Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr);
-          if (Hit->EntryPointRIPs[i] == GuestRIP) {
-            CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
+        {
+          auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
+          for (auto& CodePage : Hit->GuestPages) {
+            Thread->LookupCache->AddBlockExecutableRange(Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
+          }
+          for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
+            void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
+            Thread->LookupCache->AddBlockMapping(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, WriteLock);
+            if (Hit->EntryPointRIPs[i] == GuestRIP) {
+              CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
+            }
           }
         }
 
@@ -1203,16 +1233,12 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   }
 
   fextl::vector<uint64_t> CodePages;
+  const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
+    NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
 
-  if (NeedsAddGuestCodeRanges) {
-    // Track in the guest to host map all entrypoints for all pages the compiled block touches. The decoder already set up SMC
-    // detection for the pages that had no code.
-    auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+  if (BlockInfo) {
     CodePages.reserve(BlockInfo->CodePages.size());
     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
-    for (auto CodePage : BlockInfo->CodePages) {
-      Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-    }
   }
 
   // Disk Cache
@@ -1223,8 +1249,6 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
         Relocations = *DebugData->Relocations;
       }
       std::span<const uint8_t> GuestCode = {reinterpret_cast<const uint8_t*>(StartAddr), Length};
-      const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
-        NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
       DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
     }
 
@@ -1233,14 +1257,27 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     }
   }
 
-  // Insert to lookup cache
+  // Insert to lookup cache under a single exclusive GuestToHostMap::Lock acquisition to minimize
+  // writer transitions and concurrent reader stalls.
   fextl::vector<uint64_t> EntryRIPs;
   EntryRIPs.reserve(CompiledCode.EntryPoints.size());
   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-    Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin));
     EntryRIPs.push_back(GuestAddr);
   }
-  Thread->LookupCache->AddBlockRecord(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, EntryRIPs);
+  {
+    auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
+    if (BlockInfo) {
+      // Track in the guest to host map all entrypoints for all pages the compiled block touches. The decoder already set up SMC
+      // detection for the pages that had no code.
+      for (auto CodePage : BlockInfo->CodePages) {
+        Thread->LookupCache->AddBlockExecutableRange(BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
+      }
+    }
+    for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+      Thread->LookupCache->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin));
+    }
+    Thread->LookupCache->AddBlockRecord(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, std::move(EntryRIPs), WriteLock);
+  }
 
   // Clear any relocations that might have been generated
   if (!CodeCache.IsGeneratingCache) {
@@ -1278,23 +1315,35 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
   for (auto [Entry, OldHost] : Block->Entries) {
     EntryRIPs.push_back(Entry);
   }
-  for (auto CodePage : Block->CodePages) {
-    // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
-    if (!Thread->LookupCache->HasCodePage(CodePage)) {
-      SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+  fextl::vector<uint64_t> UnprotectedPages;
+  {
+    auto ReadLock = Thread->LookupCache->Shared->AcquireReadLock();
+    for (auto CodePage : Block->CodePages) {
+      if (!Thread->LookupCache->Shared->HasCodePage(CodePage, ReadLock)) {
+        UnprotectedPages.push_back(CodePage);
+      }
     }
-    Thread->LookupCache->AddBlockExecutableRange(Thread, EntryRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+  }
+  for (auto CodePage : UnprotectedPages) {
+    // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
+    SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
   }
 
   uintptr_t HostCode = 0;
-  for (auto [Entry, OldHost] : Block->Entries) {
-    auto NewHost = reinterpret_cast<void*>(Begin + (OldHost - Block->Begin));
-    Thread->LookupCache->AddBlockMapping(Thread, Entry, Block->CodePages, NewHost, Begin);
-    if (Entry == GuestRIP) {
-      HostCode = reinterpret_cast<uintptr_t>(NewHost);
+  {
+    auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
+    for (auto CodePage : Block->CodePages) {
+      Thread->LookupCache->AddBlockExecutableRange(EntryRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
     }
+    for (auto [Entry, OldHost] : Block->Entries) {
+      auto NewHost = reinterpret_cast<void*>(Begin + (OldHost - Block->Begin));
+      Thread->LookupCache->AddBlockMapping(Entry, Block->CodePages, NewHost, WriteLock, Begin);
+      if (Entry == GuestRIP) {
+        HostCode = reinterpret_cast<uintptr_t>(NewHost);
+      }
+    }
+    Thread->LookupCache->AddBlockRecord(Begin, Block->Size, std::move(EntryRIPs), WriteLock);
   }
-  Thread->LookupCache->AddBlockRecord(Begin, Block->Size, EntryRIPs);
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITReuseCount, 1);
   return HostCode;
 }
@@ -1389,17 +1438,15 @@ void ContextImpl::RetireOldCodeBuffers(FEXCore::Core::InternalThreadState* Threa
     }
   }
 
-#if !defined(_WIN32) && defined(MADV_COLD)
   // 3. Nothing can look these generations up anymore. Any thread still inside one leaves at its next block exit
   //    (or when it returns from a blocking syscall / signal handler). Tell the kernel to reclaim these pages first
-  //    under memory pressure. This is a hint only: no I/O happens unless the system is short on memory.
+  //    under memory pressure (MADV_COLD on Linux and via FEXUnixLib::Madvise on Win32/ARM64EC).
   for (auto& Buffer : Retired) {
     // Except the one whose blocks are copied out next.
     if (Buffer != ReuseSource) {
-      ::madvise(Buffer->GetBufferBase(), Buffer->TotalAllocationSize(), MADV_COLD);
+      Allocator::VirtualAdviseCold(Buffer->GetBufferBase(), Buffer->TotalAllocationSize());
     }
   }
-#endif
 }
 
 bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {

@@ -40,6 +40,8 @@ bool ProbeHardwareTSO(FEXUnixLib_ProbeHardwareTSOArgs& Args);
 bool SetKernelUnalignedAtomicControl(uint64_t Flags);
 
 void VirtualTHPControl(const void* Ptr, size_t Size, FEXCore::Allocator::THPControl Control);
+void VirtualAdviseCold(const void* Ptr, size_t Size);
+bool VirtualMadviseDontNeed(const void* Ptr, size_t Size);
 void VirtualName(const char* Name, const void* Ptr, size_t Size);
 
 struct SHMSlotResult {
@@ -50,6 +52,7 @@ SHMSlotResult AllocateSHMSlots(void* SHMBase, uint32_t MapSize, uint32_t MaxSize
 void DeleteSHMStatsFile();
 
 void* MapFile(HANDLE FileHandle, uint64_t MapSize);
+void UnmapFile(void* Address, uint64_t MapSize);
 
 // Returns the process pid when unixlib is available.
 // Or returns the process ID otherwise.

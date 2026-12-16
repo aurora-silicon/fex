@@ -168,3 +168,25 @@ TEST_CASE_METHOD(Fixture, "RealWorld") {
 
   CHECK_THAT(Mappings, Catch::Matchers::Equals(ref));
 }
+
+TEST_CASE("MadviseDontNeedAlignment") {
+  using FEXCore::Allocator::IsMadviseDontNeedRangeAligned;
+  constexpr uintptr_t Aligned64K = 0x100000;
+
+  // Reject null/zero ranges.
+  CHECK_FALSE(IsMadviseDontNeedRangeAligned(nullptr, 0x10000));
+  CHECK_FALSE(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K), 0));
+
+  // Reject 4 KiB and 16 KiB sub-64 KiB ranges so MADV_DONTNEED cannot zero trailing bytes
+  // in a 16 KiB or 64 KiB host page under Wine's 4 KiB page view.
+  CHECK_FALSE(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K), 0x1000));
+  CHECK_FALSE(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K), 0x4000));
+  CHECK_FALSE(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K), 0x11000));
+  CHECK_FALSE(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K + 0x1000), 0x1000));
+  CHECK_FALSE(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K + 0x1000), 0x10000));
+  CHECK_FALSE(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K + 0x4000), 0x10000));
+
+  // Accept 64 KiB-aligned ranges (including the 4 MiB CallRetStack).
+  CHECK(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K), 0x10000));
+  CHECK(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K), 4ULL * 1024 * 1024));
+}

@@ -248,17 +248,79 @@ public:
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
 
-    // Exclusively owned or has a list of waiting owners. Can't pass.
-    if ((Expected & WRITE_OWNED_BIT) || (Expected & WRITE_WAITER_COUNT_MASK)) {
-      return false;
+    // Retry boundedly when only the reader count changed so concurrent readers
+    // succeed in L1 instead of entering Attempt_WFE_ReadLock (isb; mrs CNTVCT_EL0; wfe).
+    for (uint32_t Attempt = 0; Attempt < MAX_READER_CAS_RETRIES; ++Attempt) {
+      // Exclusively owned or has a list of waiting owners. Can't pass.
+      if ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
+        return false;
+      }
+
+      // Try to add reader.
+      uint32_t Desired = Expected + READ_OWNER_INCREMENT;
+      LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
+
+      if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return true;
+      }
     }
 
-    // Try to add reader.
-    uint32_t Desired = Expected + READ_OWNER_INCREMENT;
-    LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
+    return false;
+  }
 
-    // Uncontended mutex check
-    return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
+  // Non-blocking shared lock without assertions or logging, safe to call from NoFP/NoSIMD code.
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  bool TryLockSharedNoFP() {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
+
+    for (uint32_t Attempt = 0; Attempt < MAX_NOFP_READER_CAS_RETRIES; ++Attempt) {
+      if ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
+        return false;
+      }
+
+      uint32_t Desired = Expected + READ_OWNER_INCREMENT;
+      if ((Desired & READ_OWNER_COUNT_MASK) == 0) {
+        return false;
+      }
+
+      if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // Shared unlock without assertions, logging, or external calls, safe to call from NoFP/NoSIMD code.
+  // Returns true if a waiting writer must be woken via WakeWriterAfterNoFP() outside the NoFP section.
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  bool UnlockSharedNoFPNeedsWake() {
+#if defined(__clang__) || defined(__GNUC__)
+    const uint32_t Desired = __atomic_sub_fetch(&Futex, READ_OWNER_INCREMENT, __ATOMIC_SEQ_CST);
+#else
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+    const uint32_t Desired = AtomicFutex.fetch_sub(READ_OWNER_INCREMENT) - READ_OWNER_INCREMENT;
+#endif
+    return (Desired & WRITE_WAITER_COUNT_MASK) && (Desired & READ_OWNER_COUNT_MASK) == 0;
+  }
+
+  void WakeWriterAfterNoFP() {
+    FutexWakeWriter();
+  }
+
+  // Shared unlock without assertions, logging, or libc/PLT calls, safe to call from NoFP/NoSIMD code.
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  void UnlockSharedNoFP() {
+    if (UnlockSharedNoFPNeedsWake()) {
+      FutexWakeWriterNoFP();
+    }
   }
 
 #if !defined(_WIN32)
@@ -293,6 +355,24 @@ private:
     // Wake all readers.
     ::syscall(SYS_futex, &Futex, FUTEX_PRIVATE_FLAG | FUTEX_WAKE_BITSET, INT_MAX, nullptr, nullptr, FUTEX_BITSET_WAIT_READERS);
   }
+
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  void FutexWakeWriterNoFP() {
+#if defined(ARCHITECTURE_arm64)
+    register uint64_t x0 __asm__("x0") = reinterpret_cast<uint64_t>(&Futex);
+    register uint64_t x1 __asm__("x1") = FUTEX_PRIVATE_FLAG | FUTEX_WAKE_BITSET;
+    register uint64_t x2 __asm__("x2") = 1;
+    register uint64_t x3 __asm__("x3") = 0;
+    register uint64_t x4 __asm__("x4") = 0;
+    register uint64_t x5 __asm__("x5") = FUTEX_BITSET_WAIT_WRITERS;
+    register uint64_t x8 __asm__("x8") = SYS_futex;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+#else
+    FutexWakeWriter();
+#endif
+  }
 #else
   // Writers wait for the full 32-bit futex.
   void FutexWaitForWriteAvailable(uint32_t Expected) {
@@ -310,6 +390,13 @@ private:
     WakeByAddressSingle(&Futex);
   }
 
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  void FutexWakeWriterNoFP() {
+    FutexWakeWriter();
+  }
+
   void FutexWakeReaders() {
     auto ReadWaiterAddress = reinterpret_cast<uint8_t*>(&Futex) + 2;
     WakeByAddressAll(ReadWaiterAddress);
@@ -321,28 +408,38 @@ private:
   // WFE-write-lock is less likely to occur the more read-lock threads are participating. Can still occur so good to try.
   // WFE-read-lock is actually quite likely to succeed.
   // Return: true if the lock was acquired.
+#ifdef ARCHITECTURE_arm64
+  static uint64_t GetWFESpinDuration() {
+    static const uint64_t Duration = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency / CYCLECOUNT_DIVISOR;
+    return Duration;
+  }
+#endif
+
   bool Attempt_WFE_WriteLock() {
 #ifdef ARCHITECTURE_arm64
-    const auto Begin = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
-    auto Now = Begin;
-    const auto Duration = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency / CYCLECOUNT_DIVISOR;
-
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
+    const auto Begin = FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed();
+    const auto Duration = GetWFESpinDuration();
 
-    while ((Now - Begin) < Duration) {
+    // Cap WFE wakeups so sustained reader traffic (which mutates Futex before WRITE_WAITER_INCREMENT
+    // is published) exits promptly to set WRITE_WAITER_INCREMENT instead of bouncing ldaxr+wfe for 10 us.
+    for (uint32_t Iter = 0; Iter < MAX_WRITE_WFE_ITERS; ++Iter) {
+      // One-shot attempt to wait for mask to be zero.
+      uint32_t Expected = FEXCore::Utils::SpinWaitLock::OneShotWFEBitComparison(&Futex, ~0U, 0U);
       if (Expected == 0) {
         // Try and grab the owned bit.
         uint32_t Desired = WRITE_OWNED_BIT;
-
         if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
           return true;
         }
+      } else if ((Expected & WRITE_WAITER_COUNT_MASK) != 0) {
+        // Another writer is already queued on the futex; join the queue instead of churning WFE.
+        break;
       }
 
-      // One-shot attempt to wait for mask to be zero.
-      Expected = FEXCore::Utils::SpinWaitLock::OneShotWFEBitComparison(&Futex, ~0U, 0U);
-      Now = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
+      if ((Iter & 3U) == 3U && (FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed() - Begin) >= Duration) {
+        break;
+      }
     }
 #endif
 
@@ -355,28 +452,33 @@ private:
     // Spin on a WFE for a short-amount of time, waiting for write-owned and writer-count to be zero.
     //  - Attempt to acquire read-lock at that point.
     //  - Don't add read-waiters bit on failure, return false.
-    const auto Begin = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
-    auto Now = Begin;
-    const auto Duration = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency / CYCLECOUNT_DIVISOR;
-
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
-    uint32_t Desired {};
+    const auto Begin = FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed();
+    const auto Duration = GetWFESpinDuration();
 
-    while ((Now - Begin) < Duration) {
-      if ((Expected & WRITE_OWNED_BIT) == 0 && (Expected & WRITE_WAITER_COUNT_MASK) == 0) {
-        // If no write-owner and no write-waiting, try and acquire.
+    for (uint32_t Iter = 0; Iter < MAX_READ_WFE_ITERS; ++Iter) {
+      // One-shot attempt to wait for mask to be zero.
+      uint32_t Expected = FEXCore::Utils::SpinWaitLock::OneShotWFEBitComparison(&Futex, WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK, 0U);
 
-        Desired = Expected + READ_OWNER_INCREMENT;
+      // Retry reader-vs-reader CAS races immediately after a writer releases the lock
+      // before re-entering OneShotWFEBitComparison + GetCycleCounterRelaxed().
+      for (uint32_t Attempt = 0; Attempt < MAX_READER_CAS_RETRIES && (Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0;
+           ++Attempt) {
+        uint32_t Desired = Expected + READ_OWNER_INCREMENT;
         LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
         if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
           return true;
         }
       }
 
-      // One-shot attempt to wait for mask to be zero.
-      Expected = FEXCore::Utils::SpinWaitLock::OneShotWFEBitComparison(&Futex, WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK, 0U);
-      Now = FEXCore::Utils::SpinWaitLock::GetCycleCounter();
+      if ((Expected & READ_WAITER_BIT) != 0 && (Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
+        // Readers are already queued waiting for a writer; sleep on futex instead of spinning WFE.
+        break;
+      }
+
+      if ((Iter & 3U) == 3U && (FEXCore::Utils::SpinWaitLock::GetCycleCounterRelaxed() - Begin) >= Duration) {
+        break;
+      }
     }
 #endif
 
@@ -398,6 +500,14 @@ private:
   constexpr static uint32_t FUTEX_BITSET_WAIT_READERS = 1U << 0;
   // Wait for writers to drain.
   constexpr static uint32_t FUTEX_BITSET_WAIT_WRITERS = 1U << 1;
+
+  // Bounded CAS retry counts for reader-vs-reader contention (writer priority is checked each attempt).
+  constexpr static uint32_t MAX_READER_CAS_RETRIES = 16;
+  constexpr static uint32_t MAX_NOFP_READER_CAS_RETRIES = 8;
+
+  // Bounded WFE spin iteration caps to avoid cache-line thrashing under sustained concurrent traffic.
+  constexpr static uint32_t MAX_WRITE_WFE_ITERS = 16;
+  constexpr static uint32_t MAX_READ_WFE_ITERS = 64;
 
   // Only spin on WFE for 0.01ms (10k ns).
   constexpr static uint64_t CYCLECOUNT_DIVISOR = 1'000'000'000ULL / 10'000U;

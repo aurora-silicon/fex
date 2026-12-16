@@ -15,6 +15,7 @@ enum class FEXUnixLibFunctions : uint32_t {
   CheckSupportsTPIDRRO_CPU,
   EnableAPFLG,
   SetAPFLGControl,
+  UnmapFile,
   ProbeHardwareTSO,
   MAX,
 };
@@ -62,6 +63,12 @@ struct FEXUnixLib_GetSHMStatsVMA {
   uint32_t MaxSize;
 };
 static_assert(sizeof(FEXUnixLib_GetSHMStatsVMA) == 16);
+
+struct FEXUnixLib_UnmapFile {
+  void* Address;
+  uint64_t MapSize;
+};
+static_assert(sizeof(FEXUnixLib_UnmapFile) == 16);
 
 struct FEXUnixLib_MapFile {
   int32_t FD;

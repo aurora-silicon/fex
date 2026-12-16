@@ -20,6 +20,8 @@ void SetupHooks(HMODULE ntdll) {
   Ptrs = {
     .VirtualName = UnixLib::VirtualName,
     .VirtualTHPControl = UnixLib::VirtualTHPControl,
+    .VirtualAdviseCold = UnixLib::VirtualAdviseCold,
+    .VirtualMadviseDontNeed = UnixLib::VirtualMadviseDontNeed,
   };
 
   SYSTEM_INFO system_info {};

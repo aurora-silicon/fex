@@ -3,6 +3,7 @@
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/EnumOperators.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/TypeDefines.h>
 
 #ifndef _WIN32
 #include <stdlib.h>
@@ -37,13 +38,32 @@ FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize);
 #else
 using VirtualNamePtr = void (*)(const char*, const void*, size_t);
 using VirtualTHPPtr = void (*)(const void*, size_t, THPControl);
+using VirtualAdviseColdPtr = void (*)(const void*, size_t);
+using VirtualMadviseDontNeedPtr = bool (*)(const void*, size_t);
 struct HookPtrs {
   VirtualNamePtr VirtualName;
   VirtualTHPPtr VirtualTHPControl;
+  VirtualAdviseColdPtr VirtualAdviseCold;
+  VirtualMadviseDontNeedPtr VirtualMadviseDontNeed;
 };
 FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize, HookPtrs Ptrs);
 #endif
 FEX_DEFAULT_VISIBILITY void ClearHooks();
+FEX_DEFAULT_VISIBILITY size_t GetHostPageSize();
+
+// Largest arm64 host page size (64 KiB). Linux rounds MADV_DONTNEED length up to the host page
+// size, so under Wine's 4 KiB view a sub-host-page region would zero trailing bytes of the last
+// host page. Require both ends to sit on a 64 KiB boundary before taking the MADV_DONTNEED fast
+// path; unaligned ranges fall back to exact decommit/recommit.
+inline constexpr size_t MadviseDontNeedAlignment = 0x10000;
+
+inline bool IsMadviseDontNeedRangeAligned(const void* Ptr, size_t Size) {
+  if (!Ptr || Size == 0) {
+    return false;
+  }
+  constexpr uintptr_t Mask = MadviseDontNeedAlignment - 1;
+  return (reinterpret_cast<uintptr_t>(Ptr) & Mask) == 0 && (Size & Mask) == 0;
+}
 
 #ifdef _WIN32
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
@@ -66,12 +86,52 @@ inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true)
   return VirtualAlloc(nullptr, Size, Execute, Commit);
 }
 
+inline void* VirtualAllocAligned(size_t Size, size_t Alignment, bool Execute = false, bool Commit = true) {
+  if (Alignment <= FEXCore::Utils::FEX_PAGE_SIZE || (Alignment & (Alignment - 1)) != 0) {
+    return VirtualAlloc(Size, Execute, Commit);
+  }
+
+  DWORD Flags = (Commit ? MEM_COMMIT : 0) | MEM_RESERVE | MEM_TOP_DOWN;
+  DWORD Protect = Execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+  MEM_ADDRESS_REQUIREMENTS AddrReq {};
+  AddrReq.Alignment = Alignment;
+
+  MEM_EXTENDED_PARAMETER Parameters[2] {};
+  ULONG ParamCount = 0;
+#ifdef ARCHITECTURE_arm64ec
+  if (Execute) {
+    Parameters[ParamCount].Type = MemExtendedParameterAttributeFlags;
+    Parameters[ParamCount].ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
+    ++ParamCount;
+  }
+#endif
+  Parameters[ParamCount].Type = MemExtendedParameterAddressRequirements;
+  Parameters[ParamCount].Pointer = &AddrReq;
+  ++ParamCount;
+
+  if (void* Ptr = ::VirtualAlloc2(nullptr, nullptr, Size, Flags, Protect, Parameters, ParamCount)) {
+    return Ptr;
+  }
+  return VirtualAlloc(Size, Execute, Commit);
+}
+
 inline void VirtualFree(void* Ptr, size_t Size) {
   ::VirtualFree(Ptr, 0, MEM_RELEASE);
 }
 
+FEX_DEFAULT_VISIBILITY extern VirtualNamePtr VirtualName;
+FEX_DEFAULT_VISIBILITY extern VirtualTHPPtr VirtualTHPControl;
+FEX_DEFAULT_VISIBILITY extern VirtualAdviseColdPtr VirtualAdviseCold;
+FEX_DEFAULT_VISIBILITY extern VirtualMadviseDontNeedPtr VirtualMadviseDontNeed;
+
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
-  // Zero the page-aligned region, preserving permissions.
+  // When keeping the mapping committed (e.g. CallRetStack SMC reset), prefer atomic MADV_DONTNEED
+  // via FEXUnixLib to avoid Wine virtual_mutex contention, VMA churn, and transient PROT_NONE faults.
+  if (Recommit && VirtualMadviseDontNeed && IsMadviseDontNeedRangeAligned(Ptr, Size) && VirtualMadviseDontNeed(Ptr, Size)) {
+    return;
+  }
+
+  // Fallback: zero the page-aligned region via decommit/recommit, preserving permissions.
   MEMORY_BASIC_INFORMATION Info;
   ::VirtualQuery(Ptr, &Info, sizeof(Info));
   ::VirtualFree(Ptr, Size, MEM_DECOMMIT);
@@ -100,9 +160,6 @@ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
   DWORD OldProt {};
   return ::VirtualProtect(Ptr, Size, prot, &OldProt) != 0;
 }
-
-FEX_DEFAULT_VISIBILITY extern VirtualNamePtr VirtualName;
-FEX_DEFAULT_VISIBILITY extern VirtualTHPPtr VirtualTHPControl;
 #else
 using MMAP_Hook = void* (*)(void*, size_t, int, int, int, off_t);
 using MUNMAP_Hook = int (*)(void*, size_t);
@@ -119,6 +176,31 @@ inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true)
 
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
   return FEXCore::Allocator::mmap(Base, Size, PROT_READ | PROT_WRITE | (Execute ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
+inline void* VirtualAllocAligned(size_t Size, size_t Alignment, bool Execute = false, bool Commit = true) {
+  if (Alignment <= FEXCore::Utils::FEX_PAGE_SIZE || (Alignment & (Alignment - 1)) != 0) {
+    return VirtualAlloc(Size, Execute, Commit);
+  }
+
+  const size_t OverSize = Size + Alignment;
+  void* Raw = VirtualAlloc(OverSize, Execute, Commit);
+  if (!Raw || Raw == MAP_FAILED) {
+    return VirtualAlloc(Size, Execute, Commit);
+  }
+
+  const uintptr_t RawAddr = reinterpret_cast<uintptr_t>(Raw);
+  const uintptr_t AlignedAddr = (RawAddr + Alignment - 1) & ~(Alignment - 1);
+  const size_t Prefix = AlignedAddr - RawAddr;
+  const size_t Suffix = Alignment - Prefix;
+
+  if (Prefix > 0) {
+    FEXCore::Allocator::munmap(Raw, Prefix);
+  }
+  if (Suffix > 0) {
+    FEXCore::Allocator::munmap(reinterpret_cast<void*>(AlignedAddr + Size), Suffix);
+  }
+  return reinterpret_cast<void*>(AlignedAddr);
 }
 
 inline void VirtualFree(void* Ptr, size_t Size) {
@@ -144,6 +226,12 @@ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
 
 inline void VirtualTHPControl(const void* Ptr, size_t Size, THPControl Control) {
   ::madvise(const_cast<void*>(Ptr), Size, Control == THPControl::Enable ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+}
+
+inline void VirtualAdviseCold(const void* Ptr, size_t Size) {
+#ifdef MADV_COLD
+  ::madvise(const_cast<void*>(Ptr), Size, MADV_COLD);
+#endif
 }
 
 #endif

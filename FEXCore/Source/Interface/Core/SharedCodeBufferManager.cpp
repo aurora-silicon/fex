@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "Interface/Core/LookupCache.h"
 #include "Interface/Core/SharedCodeBufferManager.h"
+#ifdef ARCHITECTURE_arm64ec
+#include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
+#include <CodeEmitter/Emitter.h>
+#include <FEXCore/Core/CoreState.h>
+#endif
 
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
@@ -12,33 +17,136 @@
 #endif
 
 namespace FEXCore::CPU {
-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+static constexpr size_t PMD_SIZE_4K = 1024ULL * 1024 * 2;
+static constexpr size_t PMD_SIZE_16K = 1024ULL * 1024 * 32;
+#ifndef _WIN32
+static constexpr size_t INITIAL_CODE_SIZE_4K = 1024ULL * 1024 * 16;
+#endif
+static constexpr size_t INITIAL_CODE_SIZE_16K = 1024ULL * 1024 * 32;
 // We don't want to move above 128MB atm because that means we will have to encode longer jumps
-static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+static constexpr size_t MAX_CODE_SIZE = 1024ULL * 1024 * 128;
 
-CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
-  : AllocatedSize(Size) {
-  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
+static size_t GetCodeBufferPMDSize() {
+#ifdef _WIN32
+  // Windows/Wine GetSystemInfo() always reports 4 KB pages even on 16 KB ARM64 Linux hosts.
+  // Aligning to 32 MB satisfies both 16 KB ARM64 HPAGE_PMD_SIZE (32 MB) and 4 KB PMD (2 MB).
+  return PMD_SIZE_16K;
+#else
+  return FEXCore::Allocator::GetHostPageSize() >= 16384 ? PMD_SIZE_16K : PMD_SIZE_4K;
+#endif
+}
+
+static size_t GetInitialCodeBufferSize() {
+#ifdef _WIN32
+  return INITIAL_CODE_SIZE_16K;
+#else
+  return FEXCore::Allocator::GetHostPageSize() >= 16384 ? INITIAL_CODE_SIZE_16K : INITIAL_CODE_SIZE_4K;
+#endif
+}
+
+static size_t GetCodeBufferGuardSize() {
+#ifdef _WIN32
+  // 64 KB matches Windows allocation granularity and is a multiple of 4 KB, 16 KB, and 64 KB host pages,
+  // ensuring the trailing PROT_NONE guard never splits the preceding PMD-aligned RWX VMA.
+  return 64ULL * 1024;
+#else
+  return std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+#endif
+}
+
+CodeBuffer::BlockStartBitmap::~BlockStartBitmap() {
+  Destroy();
+}
+
+void CodeBuffer::BlockStartBitmap::Init(uintptr_t BaseAddr, size_t UsableSizeBytes) {
+  Destroy();
+  Base = BaseAddr;
+  UsableSize = UsableSizeBytes;
+  const size_t NumSlots = (UsableSize + Granularity - 1) >> GranularityShift;
+  WordCount = (NumSlots + 63) >> 6;
+  if (WordCount == 0) {
+    return;
+  }
+  AllocSize = FEXCore::AlignUp(WordCount * sizeof(uint64_t), FEXCore::Utils::FEX_PAGE_SIZE);
+  Words = static_cast<uint64_t*>(FEXCore::Allocator::VirtualAlloc(AllocSize, false));
+  LOGMAN_THROW_A_FMT(!!Words, "Couldn't allocate BlockStartBitmap");
+}
+
+void CodeBuffer::BlockStartBitmap::Destroy() {
+  if (Words) {
+    FEXCore::Allocator::VirtualFree(Words, AllocSize);
+    Words = nullptr;
+    AllocSize = 0;
+    WordCount = 0;
+    Base = 0;
+    UsableSize = 0;
+  }
+}
+
+void CodeBuffer::BlockStartBitmap::Reset(size_t UsedBytes) {
+  if (!Words || UsedBytes == 0) {
+    return;
+  }
+  const size_t ClampedUsed = std::min(UsedBytes, UsableSize);
+  const size_t MaxSlots = (ClampedUsed + Granularity - 1) >> GranularityShift;
+  const size_t MaxWords = std::min(WordCount, (MaxSlots + 63) >> 6);
+  for (size_t i = 0; i < MaxWords; ++i) {
+    std::atomic_ref<uint64_t>(Words[i]).store(0, std::memory_order_relaxed);
+  }
+}
+
+CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
+  const size_t GuardSize = GetCodeBufferGuardSize();
+  const size_t PMDSize = GetCodeBufferPMDSize();
+
+  UsableBytes = FEXCore::AlignUp(Size, GuardSize);
+  AllocatedSize = UsableBytes + GuardSize;
+
+  const size_t Alignment = UsableBytes >= PMDSize ? PMDSize : (UsableBytes >= PMD_SIZE_4K ? PMD_SIZE_4K : FEXCore::Utils::FEX_PAGE_SIZE);
+  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocAligned(AllocatedSize, Alignment, true));
   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
 
-  // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
-  uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
-  if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
-                                          FEXCore::Allocator::ProtectOptions::None)) {
-    LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
+  // Protect the trailing guard region after the PMD-aligned RWX body to trigger SIGSEGV on overflow
+  // without shrinking or splitting the executable huge-page VMA.
+  void* GuardAddr = Ptr + UsableBytes;
+  if (!FEXCore::Allocator::VirtualProtect(GuardAddr, GuardSize, FEXCore::Allocator::ProtectOptions::None)) {
+    LogMan::Msg::EFmt("Failed to mprotect guard page of code buffer.");
   }
 
   if (ShouldBeNamed) {
-    FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, Size);
+    FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, UsableBytes);
   }
 
   // Huge-pages reduce the amount of iTLB misses dramatically when it works.
-  FEXCore::Allocator::VirtualTHPControl(Ptr, Size, FEXCore::Allocator::THPControl::Enable);
+  FEXCore::Allocator::VirtualTHPControl(Ptr, UsableBytes, FEXCore::Allocator::THPControl::Enable);
 
   LookupCache = fextl::make_unique<GuestToHostMap>();
 
   CodeBufferEnd = Ptr + UsableSize();
-  CodeBufferOffset = Ptr;
+  BlockStarts.Init(reinterpret_cast<uintptr_t>(Ptr), UsableSize());
+
+#ifdef ARCHITECTURE_arm64ec
+  {
+    const Arm64ECTrampolineIslandOffsets Offsets {
+      .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+      .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+      .DirectCallECLeaf0Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf0Arg),
+      .DirectCallECLeaf1Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg),
+      .FastLeafQPC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC),
+      .FastLeafEnterCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafEnterCS),
+      .FastLeafLeaveCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS),
+      .FastLeafAcquireSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWEx),
+      .FastLeafAcquireSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh),
+      .FastLeafReleaseSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh),
+    };
+    ARMEmitter::Emitter Emit(Ptr, Arm64ECTrampolineLayout::TotalAlignedSize);
+    ReservedHeaderBytes = EmitArm64ECTrampolineIsland(Emit, Offsets);
+    LOGMAN_THROW_A_FMT(ReservedHeaderBytes == Arm64ECTrampolineLayout::TotalAlignedSize,
+                       "ARM64EC trampoline island size mismatch");
+    ARMEmitter::Emitter::ClearICache(Ptr, ReservedHeaderBytes);
+  }
+#endif
+  CodeBufferOffset = Ptr + ReservedHeaderBytes;
 }
 
 CodeBuffer::~CodeBuffer() {
@@ -102,7 +210,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
   std::unique_lock lk {LatestMutex};
   if (!Latest) {
-    return AllocateNewLocked(INITIAL_CODE_SIZE, lk);
+    return AllocateNewLocked(GetInitialCodeBufferSize(), lk);
   }
   return Latest;
 }
@@ -110,13 +218,13 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const fextl::shared_ptr<CodeBuffer>& ExpectedCurrent) {
   std::unique_lock lk {LatestMutex};
   if (!Latest) {
-    return AllocateNewLocked(INITIAL_CODE_SIZE, lk);
+    return AllocateNewLocked(GetInitialCodeBufferSize(), lk);
   }
   if (Latest != ExpectedCurrent) {
     return Latest;
   }
 
-  auto NewCodeBufferSize = Latest->TotalAllocationSize();
+  auto NewCodeBufferSize = Latest->UsableSize();
   NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
   return AllocateNewLocked(NewCodeBufferSize, lk);
 }

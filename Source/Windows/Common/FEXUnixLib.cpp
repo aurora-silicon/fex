@@ -14,8 +14,10 @@
 #define PR_SET_VMA 0x53564d41
 #define PR_SET_VMA_ANON_NAME 0
 
+#define MADV_DONTNEED 4
 #define MADV_HUGEPAGE 14
 #define MADV_NOHUGEPAGE 15
+#define MADV_COLD 20
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -157,6 +159,34 @@ void VirtualTHPControl(const void* Ptr, size_t Size, FEXCore::Allocator::THPCont
   Call(FEXUnixLibFunctions::Madvise, &Args);
 }
 
+void VirtualAdviseCold(const void* Ptr, size_t Size) {
+  if (!Available() || !Ptr || Size == 0) {
+    return;
+  }
+
+  FEXUnixLib_Madvise Args {
+    .Addr = Ptr,
+    .Size = Size,
+    .Advise = MADV_COLD,
+  };
+
+  Call(FEXUnixLibFunctions::Madvise, &Args);
+}
+
+bool VirtualMadviseDontNeed(const void* Ptr, size_t Size) {
+  if (!Available() || !FEXCore::Allocator::IsMadviseDontNeedRangeAligned(Ptr, Size)) {
+    return false;
+  }
+
+  FEXUnixLib_Madvise Args {
+    .Addr = Ptr,
+    .Size = Size,
+    .Advise = MADV_DONTNEED,
+  };
+
+  return Call(FEXUnixLibFunctions::Madvise, &Args) == STATUS_SUCCESS;
+}
+
 void VirtualName(const char* Name, const void* Ptr, size_t Size) {
   if (!SupportsVirtualName || !Available()) {
     return;
@@ -203,7 +233,8 @@ void DeleteSHMStatsFile() {
 }
 
 void* MapFile(HANDLE FileHandle, uint64_t MapSize) {
-  if (Available() && WineServerHandleToFd) {
+  // An older companion cannot release a retired generation. Use file reads there.
+  if (SupportsFunction(FEXUnixLibFunctions::UnmapFile) && WineServerHandleToFd) {
     FEXUnixLib_MapFile Args {
       .FD = -1,
       .MapSize = MapSize,
@@ -221,6 +252,11 @@ void* MapFile(HANDLE FileHandle, uint64_t MapSize) {
   }
 
   return nullptr;
+}
+
+void UnmapFile(void* Address, uint64_t MapSize) {
+  FEXUnixLib_UnmapFile Args {Address, MapSize};
+  Call(FEXUnixLibFunctions::UnmapFile, &Args);
 }
 
 uint32_t GetPID() {

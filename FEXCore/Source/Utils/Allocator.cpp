@@ -36,6 +36,22 @@ std::pmr::memory_resource* get_default_resource() {
 } // namespace fextl::pmr
 
 namespace FEXCore::Allocator {
+static size_t HostPageSizeBytes {};
+
+size_t GetHostPageSize() {
+  if (HostPageSizeBytes != 0) {
+    return HostPageSizeBytes;
+  }
+#ifndef _WIN32
+  const long PageSize = ::sysconf(_SC_PAGESIZE);
+  if (PageSize > 0) {
+    HostPageSizeBytes = static_cast<size_t>(PageSize);
+    return HostPageSizeBytes;
+  }
+#endif
+  return FEXCore::Utils::FEX_PAGE_SIZE;
+}
+
 #ifndef _WIN32
 MMAP_Hook mmap {::mmap};
 MUNMAP_Hook munmap {::munmap};
@@ -91,6 +107,7 @@ static void AssignHookOverrides(size_t PageSize) {
 }
 
 void SetupHooks(size_t PageSize) {
+  HostPageSizeBytes = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
   Alloc64 = Alloc::OSAllocator::Create64BitAllocator();
   AssignHookOverrides(PageSize);
 }
@@ -390,13 +407,22 @@ void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {
 
 void VirtualNameNOP(const char*, const void*, size_t) {}
 void VirtualTHPNOP(const void* Ptr, size_t Size, THPControl Control) {}
+void VirtualAdviseColdNOP(const void* Ptr, size_t Size) {}
+bool VirtualMadviseDontNeedNOP(const void* Ptr, size_t Size) {
+  return false;
+}
 
 VirtualNamePtr VirtualName {VirtualNameNOP};
 VirtualTHPPtr VirtualTHPControl {VirtualTHPNOP};
+VirtualAdviseColdPtr VirtualAdviseCold {VirtualAdviseColdNOP};
+VirtualMadviseDontNeedPtr VirtualMadviseDontNeed {VirtualMadviseDontNeedNOP};
 
 void SetupHooks(size_t PageSize, HookPtrs Ptrs) {
-  VirtualName = Ptrs.VirtualName;
-  VirtualTHPControl = Ptrs.VirtualTHPControl;
+  HostPageSizeBytes = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
+  VirtualName = Ptrs.VirtualName ? Ptrs.VirtualName : VirtualNameNOP;
+  VirtualTHPControl = Ptrs.VirtualTHPControl ? Ptrs.VirtualTHPControl : VirtualTHPNOP;
+  VirtualAdviseCold = Ptrs.VirtualAdviseCold ? Ptrs.VirtualAdviseCold : VirtualAdviseColdNOP;
+  VirtualMadviseDontNeed = Ptrs.VirtualMadviseDontNeed ? Ptrs.VirtualMadviseDontNeed : VirtualMadviseDontNeedNOP;
   SetupAllocatorHooks(VirtualName);
 }
 

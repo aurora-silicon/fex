@@ -17,11 +17,8 @@ namespace FEXCore::SHMStats {
  */
 static inline uint64_t GetCycleCounter() {
   uint64_t Result {};
-  __asm volatile(R"(
-      isb;
-      mrs %[Res], CNTVCT_EL0;
-    )"
-                 : [Res] "=r"(Result));
+  // Unsynchronized CNTVCT_EL0 read avoids an ISB pipeline flush on hot lock/JIT stat scopes.
+  __asm volatile("mrs %[Res], CNTVCT_EL0;" : [Res] "=r"(Result));
   return Result;
 }
 #else

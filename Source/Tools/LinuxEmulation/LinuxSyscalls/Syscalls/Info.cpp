@@ -104,16 +104,33 @@ void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
       uint64_t Result {};
 
       switch (request) {
+      case PTRACE_TRACEME:
       case PTRACE_PEEKTEXT:
       case PTRACE_PEEKDATA:
       case PTRACE_POKETEXT:
       case PTRACE_POKEDATA:
+      case PTRACE_CONT:
       case PTRACE_ATTACH:
       case PTRACE_DETACH:
-        // Passthrough these requests. Allows Wine to run the Ubisoft launcher.
+      case PTRACE_SETOPTIONS:
+        // Passthrough arch-independent ptrace requests.
         Result = ::syscall(SYSCALL_DEF(ptrace), request, pid, addr, data);
         SYSCALL_ERRNO();
-      default: break;
+      case PTRACE_GETEVENTMSG:
+      case PTRACE_GETSIGINFO:
+      case PTRACE_SETSIGINFO:
+        if (FEX::HLE::_SyscallHandler->Is64BitMode()) {
+          // On LP64 x86-64 and AArch64, unsigned long (8 bytes) and siginfo_t
+          // (128 bytes, asm-generic/siginfo.h) share identical ABI layouts.
+          Result = ::syscall(SYSCALL_DEF(ptrace), request, pid, addr, data);
+          SYSCALL_ERRNO();
+        }
+        break;
+      default:
+        // Intentionally unsupported: PTRACE_SYSCALL, PTRACE_GETREGSET, and
+        // PTRACE_SETREGSET expose host AArch64 syscalls and user_pt_regs (272 B)
+        // instead of guest x86-64 syscalls and user_regs_struct (216 B).
+        break;
       }
       // We don't support this
       return -EPERM;

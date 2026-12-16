@@ -20,11 +20,17 @@ struct CpuStateFrame;
 namespace FEXCore::HLE {
 enum class Arm64ECFastLeafKind : uint8_t {
   None = 0,
-  Direct0Arg,  // 0-arg or non-pointer 1-arg zero-SP pure-integer native EC leaf
-  Direct1Arg,  // 1-arg pointer deref (<= 32B span) zero-SP pure-integer native EC leaf
-  FastQPC,     // RtlQueryPerformanceCounter (inline via __wine_qpc_arm64_info)
-  FastEnterCS, // RtlEnterCriticalSection (uncontended inline acquire)
-  FastLeaveCS, // RtlLeaveCriticalSection (uncontended inline release)
+  Direct0Arg,       // 0-arg or non-pointer 1-arg zero-SP pure-integer native EC leaf
+  Direct1Arg,       // 1-arg pointer deref (<= 32B span) zero-SP pure-integer native EC leaf
+  FastQPC,          // RtlQueryPerformanceCounter (inline via __wine_qpc_arm64_info)
+  FastEnterCS,      // RtlEnterCriticalSection (uncontended inline acquire)
+  FastLeaveCS,      // RtlLeaveCriticalSection (uncontended inline release)
+  FastAcquireSRWEx, // RtlAcquireSRWLockExclusive (Wine uncontended inline acquire)
+  FastAcquireSRWSh, // RtlAcquireSRWLockShared (Wine uncontended inline acquire)
+  FastReleaseSRWSh, // RtlReleaseSRWLockShared (Wine uncontended inline release)
+  // Not a fast leaf yet, but it may become one later in this process (registration was deferred):
+  // compile the normal ExitFunctionEC path and keep the block out of the DiskCache.
+  NoneUncacheable,
 };
 
 struct ExecutableRangeInfo {

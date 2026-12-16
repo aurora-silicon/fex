@@ -66,6 +66,14 @@ static inline uint64_t GetCycleCounter() {
   return Result;
 }
 
+///< Unsynchronized cycle counter read for coarse spin-wait timeouts and sampling windows.
+/// Avoids an ISB pipeline flush on every spin iteration.
+static inline uint64_t GetCycleCounterRelaxed() {
+  uint64_t Result {};
+  __asm volatile("mrs %[Res], CNTVCT_EL0;" : [Res] "=r"(Result));
+  return Result;
+}
+
 ///< Converts nanoseconds to number of cycles.
 /// If the cycle counter is 1Ghz then this is a direct 1:1 map.
 static inline uint64_t ConvertNanosecondsToCycles(const std::chrono::nanoseconds& Nanoseconds) {
@@ -171,7 +179,7 @@ static inline bool Wait(T* Futex, TT ExpectedValue, const std::chrono::nanosecon
   }
 
   const auto TimeoutCycles = ConvertNanosecondsToCycles(Timeout);
-  const auto Begin = GetCycleCounter();
+  const auto Begin = GetCycleCounterRelaxed();
 
   do {
     Result = LoadExclusive(Futex);
@@ -180,7 +188,7 @@ static inline bool Wait(T* Futex, TT ExpectedValue, const std::chrono::nanosecon
     }
     Result = WFELoadAtomic(Futex);
 
-    const auto CurrentCycleCounter = GetCycleCounter();
+    const auto CurrentCycleCounter = GetCycleCounterRelaxed();
     if ((CurrentCycleCounter - Begin) >= TimeoutCycles) {
       // Couldn't get value before timeout.
       return false;

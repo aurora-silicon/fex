@@ -7,6 +7,11 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 
 namespace FEX::Windows::CallRetStack {
+// 64 KB guard pages match Windows allocation granularity and are a multiple of 4 KB, 16 KB,
+// and 64 KB host page sizes so CallRetStackBase is always host-page-aligned for MADV_DONTNEED
+// and guard pages are never merged into the committed RW stack mapping on 16 KB/64 KB hosts.
+static constexpr size_t CALLRET_STACK_GUARD_SIZE = 64ULL * 1024;
+
 struct CallRetStackInfo {
   uint64_t AllocationBase;
   uint64_t AllocationEnd;
@@ -16,21 +21,19 @@ struct CallRetStackInfo {
 CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
   uint64_t Base = reinterpret_cast<uint64_t>(Thread->CallRetStackBase);
   // Leave some room from the base for the default location to allow for underflows without constant exceptions
-  return {Base - FEXCore::Utils::FEX_PAGE_SIZE, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Utils::FEX_PAGE_SIZE,
+  return {Base - CALLRET_STACK_GUARD_SIZE, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + CALLRET_STACK_GUARD_SIZE,
           Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4};
 }
 
 void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
-  // Allocate the call-ret stack with guard pages on both sides
-  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
-                                                 MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+  // Allocate the call-ret stack with 64 KB guard pages on both sides
+  const size_t TotalAllocSize = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * CALLRET_STACK_GUARD_SIZE;
+  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, TotalAllocSize, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
 
-  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc,
-                                  FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE);
-  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
-                                        FEXCore::Allocator::THPControl::Disable);
+  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc, TotalAllocSize);
+  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, TotalAllocSize, FEXCore::Allocator::THPControl::Disable);
 
-  Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE);
+  Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + CALLRET_STACK_GUARD_SIZE);
   ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
 
   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;

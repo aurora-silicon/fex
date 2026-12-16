@@ -392,6 +392,33 @@ TEST_CASE("LazyAFP - Per-block amortization and multi-block shared cold stub") {
     CHECK(CountContaining(Lines, "msr fpcr, x0") == 1);
     CHECK(CountContaining(Lines, "br x1") == 1);
   }
+
+  SECTION("Forward-CFG propagation elides redundant AFP guards in dominated FP blocks") {
+    // Entry block ensures AFP, then branches into two FP arms that merge into a fourth FP block:
+    //   addss xmm0, xmm1 (4B)
+    //   test eax, eax    (2B)
+    //   jz +6            (2B -> L1)
+    //   mulss xmm0, xmm2 (4B)
+    //   jmp +4           (2B -> L2)
+    // L1:
+    //   subss xmm0, xmm3 (4B)
+    // L2:
+    //   divss xmm0, xmm4 (4B)
+    //   ud2              (2B)
+    const auto Lines = Env.CompileBytes({
+      0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
+      0x85, 0xc0,             // test eax, eax
+      0x74, 0x06,             // jz +6 (L1)
+      0xf3, 0x0f, 0x59, 0xc2, // mulss xmm0, xmm2
+      0xeb, 0x04,             // jmp +4 (L2)
+      0xf3, 0x0f, 0x5c, 0xc3, // L1: subss xmm0, xmm3
+      0xf3, 0x0f, 0x5e, 0xc4, // L2: divss xmm0, xmm4
+      0x0f, 0x0b,             // ud2
+    });
+    const auto OffsetTok = AFPActiveOffsetToken();
+    CHECK(CountContaining(Lines, std::string("ldrb w0, ") + OffsetTok) == 1);
+    CHECK(CountContaining(Lines, "msr fpcr, x0") == 1);
+  }
 }
 
 TEST_CASE("LazyAFP - ARM64EC native exception pass-through preserves FPCR and AFPActive") {

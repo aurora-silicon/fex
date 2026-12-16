@@ -309,6 +309,14 @@ struct Arm64ECFastLeafAddresses {
   uint64_t FastLeafLeaveCS {};
   uint64_t FastLeafLeaveCSFaultPC {};
   uint64_t FastLeafLeaveCSWriteFaultPC {};
+  uint64_t FastLeafAcquireSRWEx {};
+  uint64_t FastLeafAcquireSRWExFaultPC {};
+  uint64_t FastLeafAcquireSRWSh {};
+  uint64_t FastLeafAcquireSRWShFaultPC {};
+  uint64_t FastLeafAcquireSRWShCasFaultPC {};
+  uint64_t FastLeafReleaseSRWSh {};
+  uint64_t FastLeafReleaseSRWShFaultPC {};
+  uint64_t FastLeafReleaseSRWShCasFaultPC {};
   uint64_t LeafFallbackEC {};
 };
 
@@ -321,7 +329,8 @@ inline bool TryReplayArm64ECFastLeafFault(const Arm64ECFastLeafAddresses& Addrs,
   }
 
   if (Pc == Addrs.FastLeafQPCFaultPC || Pc == Addrs.FastLeafEnterCSFaultPC || Pc == Addrs.FastLeafLeaveCSFaultPC ||
-      Pc == Addrs.FastLeafLeaveCSWriteFaultPC) {
+      Pc == Addrs.FastLeafLeaveCSWriteFaultPC || Pc == Addrs.FastLeafAcquireSRWExFaultPC || Pc == Addrs.FastLeafAcquireSRWShFaultPC ||
+      Pc == Addrs.FastLeafAcquireSRWShCasFaultPC || Pc == Addrs.FastLeafReleaseSRWShFaultPC || Pc == Addrs.FastLeafReleaseSRWShCasFaultPC) {
     Pc = Addrs.LeafFallbackEC;
     return true;
   }

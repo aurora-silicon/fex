@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <fcntl.h>
@@ -13,9 +14,9 @@ static inline int prctl(int, ...) {
 }
 #else
 #ifdef __aarch64__
-#include "sys/auxv.h"
+#include <sys/auxv.h>
 #endif
-#include "sys/prctl.h"
+#include <sys/prctl.h>
 #endif
 #include <unistd.h>
 
@@ -189,6 +190,11 @@ static NTSTATUS FEXUnixLib_DeleteSHMStatsFileHandler(void* _Args) {
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS FEXUnixLib_UnmapFileHandler(void* _Args) {
+  auto Args = reinterpret_cast<const FEXUnixLib_UnmapFile*>(_Args);
+  return munmap(Args->Address, Args->MapSize) == 0 ? STATUS_SUCCESS : STATUS_INTERNAL_ERROR;
+}
+
 static NTSTATUS FEXUnixLib_MapFileHandler(void* _Args) {
   auto Args = reinterpret_cast<FEXUnixLib_MapFile*>(_Args);
   // could find a way to dedupe with DiskCacheFilemapper in FEXInterpreter but it's barely any code
@@ -271,13 +277,12 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler,
   FEXUnixLib_EnableAPFLGHandler,
   FEXUnixLib_SetAPFLGControlHandler,
+  FEXUnixLib_UnmapFileHandler,
   FEXUnixLib_ProbeHardwareTSOHandler,
 };
 
-
-#ifdef __APPLE__
-#include "mach/kern_return.h"
-#include "cstdlib"
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <mach/kern_return.h>
 // Apple silicon provides x86 memory ordering (TSO) per thread through the x86_64 compat mode,
 // which requires the cross-architecture entitlement. The trap only switches the calling thread,
 // so the PE side switches every thread itself around JIT code and issues the trap directly
@@ -324,6 +329,7 @@ static NTSTATUS FEXUnixLib_ProbeHardwareTSOHandler(void* _Args) {
 }
 #else
 static NTSTATUS FEXUnixLib_ProbeHardwareTSOHandler(void* _Args) {
+  (void)_Args;
   return STATUS_NOT_SUPPORTED;
 }
 #endif

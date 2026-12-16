@@ -2599,7 +2599,7 @@ struct fex_gen_config<vkCreateDevice> : fexgen::custom_host_impl {};
 template<>
 struct fex_gen_param<vkCreateDevice, 3, VkDevice*> : fexgen::ptr_passthrough {};
 template<>
-struct fex_gen_config<vkDestroyDevice> {};
+struct fex_gen_config<vkDestroyDevice> : fexgen::custom_host_impl {};
 template<>
 struct fex_gen_config<vkEnumerateInstanceExtensionProperties> {};
 template<>

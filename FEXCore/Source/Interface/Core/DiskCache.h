@@ -44,7 +44,12 @@ namespace DiskCache {
       uint32_t uncompressed_size;
     };
 
-    struct mesa_index_db_file_entry;
+    struct __attribute__((packed)) mesa_index_db_file_entry {
+      uint64_t hash;
+      uint32_t size;
+      uint64_t last_access_time;
+      uint64_t cache_db_file_offset;
+    };
 
   } // namespace MesaFOZ
 
@@ -163,6 +168,7 @@ namespace DiskCache {
 
   class IndexedDB {
   public:
+    ~IndexedDB();
     bool Open(const fextl::string& CacheDBName, bool ReadOnly);
     void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
@@ -179,6 +185,8 @@ namespace DiskCache {
 
     FOZFile CacheFOZ;
     uint8_t* CacheFileMapping = nullptr;
+    uint64_t MappingSize {};
+    void (*Unmap)(void*, uint64_t) {};
     std::atomic<uint64_t> CacheFileSize;
     FOZFile IndexFOZ;
     bool ReadOnly = false;
@@ -190,7 +198,10 @@ namespace DiskCache {
   class DiskCache {
   public:
     void Init(FEXCore::Context::ContextImpl* CTX);
+    void Shutdown();
+    void Reinit(FEXCore::Context::ContextImpl* CTX);
 
+    // Callers hold the code invalidation mutex shared until the last use of the cached entry.
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                                       std::optional<uint64_t>& GuestCodeKey);
     void Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
@@ -199,6 +210,12 @@ namespace DiskCache {
                std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
                std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
 
+    bool IsInitialized() const {
+      return Initialized;
+    }
+    XXH128_hash_t GetBucketHash() const {
+      return BucketHash;
+    }
     bool IsWritingDiskCache() const {
       return WritingDiskCache;
     }
@@ -208,21 +225,35 @@ namespace DiskCache {
     bool IsValidating() const {
       return Validation;
     }
+    bool IsAnonCachingEnabled() const {
+      return AnonCaching;
+    }
 
   private:
-    bool OpenCacheDB(const fextl::string& CacheDBName, bool ReadOnly);
+    bool OpenCacheDB(const fextl::string& CacheDBName, bool PreviousGeneration = false);
+    void RetireGeneration(IndexedDB* Expired);
+    // Makes Generation of the read-write cache the one stores go to.
+    bool OpenRWGeneration(uint32_t Generation);
+    // Runs on the Writer. Returns the DB the blob was stored in, or nullptr.
+    IndexedDB* StoreToRWCacheDB(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
+                                MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
+    bool Initialized {};
     bool ReadingDiskCache {};
     bool WritingDiskCache {};
     FEXCore::Context::ContextImpl* CTX;
     XXH128_hash_t BucketHash;
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;
+    // After Init, RWCacheDB and RWGeneration are only used by the Writer.
     fextl::unique_ptr<IndexedDB> RWCacheDB;
+    fextl::unique_ptr<IndexedDB> PreviousRWCacheDB;
+    uint32_t RWGeneration {};
+    fextl::string RWDBBasePath;
+    fextl::vector<uint8_t> MetadataBlob;
     Index Index;
     std::mutex IndexLock;
-    bool FoundMetadata = false;
     struct CacheStoreWorkItem;
 
     struct PruneMemoryLRUWorkItem;
@@ -249,7 +280,7 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 54;
+  static constexpr uint16_t FormatVersion = 61;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 
