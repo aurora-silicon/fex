@@ -397,8 +397,8 @@
         "AffectsCodeGen": "false",
         "Desc": [
           "Maximum size in bytes of a JIT shared code buffer generation.",
-          "0 uses the platform default (512 MiB on non-ARM64EC, 128 MiB on ARM64EC).",
-          "Clamped to [16 MiB, 2 GiB] (hard-capped at 128 MiB on ARM64EC due to the +-128 MiB trampoline island)."
+          "0 uses the default (512 MiB).",
+          "Clamped to [16 MiB, 2 GiB] and aligned up to the code buffer guard size."
         ]
       },
       "UndefinedFlagAcidTest": {

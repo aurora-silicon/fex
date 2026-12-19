@@ -242,8 +242,7 @@ public:
     size_t MaxSize;
   };
 
-  static CodeBufferSizeLimits ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial,
-                                                     size_t GuardSize, bool IsArm64EC);
+  static CodeBufferSizeLimits ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial, size_t GuardSize);
 
   SharedCodeBufferManager();
   virtual ~SharedCodeBufferManager() = default;

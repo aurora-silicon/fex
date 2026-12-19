@@ -56,54 +56,49 @@ TEST_CASE("CodeBuffer - PMD alignment and trailing guard page") {
   }
 }
 
-TEST_CASE("SharedCodeBufferManager - size resolution and ARM64EC ceiling") {
+TEST_CASE("SharedCodeBufferManager - size resolution and guard alignment") {
   constexpr size_t MiB = 1024ULL * 1024;
   constexpr size_t Guard4K = 4096;
   constexpr size_t Guard16K = 16384;
   constexpr size_t Guard64K = 65536;
 
-  SECTION("Defaults keep initial allocation lean while scaling non-ARM64EC to 512 MiB") {
-    const auto Linux4K = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0, 16 * MiB, Guard4K, false);
+  SECTION("Defaults keep initial allocation lean while scaling to 512 MiB") {
+    const auto Linux4K = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0, 16 * MiB, Guard4K);
     CHECK(Linux4K.InitialSize == 16 * MiB);
     CHECK(Linux4K.MaxSize == 512 * MiB);
 
-    const auto Linux16K = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0, 32 * MiB, Guard16K, false);
+    const auto Linux16K = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0, 32 * MiB, Guard16K);
     CHECK(Linux16K.InitialSize == 32 * MiB);
     CHECK(Linux16K.MaxSize == 512 * MiB);
-  }
 
-  SECTION("ARM64EC stays hard-capped at 128 MiB for +-128 MiB trampoline island reach") {
-    const auto DefaultEC = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0, 32 * MiB, Guard64K, true);
-    CHECK(DefaultEC.InitialSize == 32 * MiB);
-    CHECK(DefaultEC.MaxSize == 128 * MiB);
-
-    const auto OverriddenEC =
-      FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(256 * MiB, 1024 * MiB, 32 * MiB, Guard64K, true);
-    CHECK(OverriddenEC.InitialSize == 128 * MiB);
-    CHECK(OverriddenEC.MaxSize == 128 * MiB);
+    const auto Win64K = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(0, 0, 32 * MiB, Guard64K);
+    CHECK(Win64K.InitialSize == 32 * MiB);
+    CHECK(Win64K.MaxSize == 512 * MiB);
   }
 
   SECTION("Configurable overrides are clamped and guard-aligned safely") {
-    const auto Custom = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(64 * MiB, 1024 * MiB, 32 * MiB, Guard16K, false);
+    const auto Custom = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(64 * MiB, 1024 * MiB, 32 * MiB, Guard16K);
     CHECK(Custom.InitialSize == 64 * MiB);
     CHECK(Custom.MaxSize == 1024 * MiB);
 
-    const auto InitialClampedToMax =
-      FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(256 * MiB, 64 * MiB, 32 * MiB, Guard16K, false);
+    const auto WinCustom = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(256 * MiB, 1024 * MiB, 32 * MiB, Guard64K);
+    CHECK(WinCustom.InitialSize == 256 * MiB);
+    CHECK(WinCustom.MaxSize == 1024 * MiB);
+
+    const auto InitialClampedToMax = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(256 * MiB, 64 * MiB, 32 * MiB, Guard16K);
     CHECK(InitialClampedToMax.InitialSize == 64 * MiB);
     CHECK(InitialClampedToMax.MaxSize == 64 * MiB);
 
-    const auto BelowMin = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(1, 1, 32 * MiB, Guard16K, false);
+    const auto BelowMin = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(1, 1, 32 * MiB, Guard16K);
     CHECK(BelowMin.InitialSize == 16 * MiB);
     CHECK(BelowMin.MaxSize == 16 * MiB);
 
     const auto AboveHardMax = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(
-      std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max(), 32 * MiB, Guard16K, false);
+      std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max(), 32 * MiB, Guard16K);
     CHECK(AboveHardMax.InitialSize == 2048 * MiB);
     CHECK(AboveHardMax.MaxSize == 2048 * MiB);
 
-    const auto Unaligned =
-      FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(16 * MiB + 1, 48 * MiB + 1, 32 * MiB, Guard16K, false);
+    const auto Unaligned = FEXCore::CPU::SharedCodeBufferManager::ResolveCodeBufferSizes(16 * MiB + 1, 48 * MiB + 1, 32 * MiB, Guard16K);
     CHECK(Unaligned.InitialSize == 16 * MiB + Guard16K);
     CHECK(Unaligned.MaxSize == 48 * MiB + Guard16K);
   }
@@ -120,11 +115,7 @@ TEST_CASE("SharedCodeBufferManager - geometric growth, config overrides, and >12
 #else
     const size_t ExpectedInitial = FEXCore::Allocator::GetHostPageSize() >= 16384 ? 32 * MiB : 16 * MiB;
 #endif
-#ifdef ARCHITECTURE_arm64ec
-    constexpr size_t ExpectedMax = 128 * MiB;
-#else
     constexpr size_t ExpectedMax = 512 * MiB;
-#endif
     CHECK(Mgr.GetInitialCodeBufferSize() == ExpectedInitial);
     CHECK(Mgr.GetMaxCodeBufferSize() == ExpectedMax);
 
@@ -148,7 +139,6 @@ TEST_CASE("SharedCodeBufferManager - geometric growth, config overrides, and >12
     CHECK(Next != Cur);
     CHECK(Next->UsableSize() == ExpectedMax);
 
-#ifndef ARCHITECTURE_arm64ec
     // Verify BlockStartBitmap and CollectOffsets handle offsets above 128 MiB cleanly.
     const auto Base = reinterpret_cast<uintptr_t>(Next->GetBufferBase());
     const size_t Off1 = 0x1000;
@@ -168,18 +158,13 @@ TEST_CASE("SharedCodeBufferManager - geometric growth, config overrides, and >12
     CHECK(Offsets[0] == Off1);
     CHECK(Offsets[1] == Off2);
     CHECK(Offsets[2] == Off3);
-#endif
   }
 
   SECTION("Config options override initial and maximal code buffer sizes") {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_INITIALCODEBUFFERSIZE, std::to_string(64 * MiB));
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXCODEBUFFERSIZE, std::to_string(256 * MiB));
 
-#ifdef ARCHITECTURE_arm64ec
-    constexpr size_t ExpectedMax = 128 * MiB;
-#else
     constexpr size_t ExpectedMax = 256 * MiB;
-#endif
 
     FEXCore::CPU::SharedCodeBufferManager Mgr;
     CHECK(Mgr.GetInitialCodeBufferSize() == 64 * MiB);

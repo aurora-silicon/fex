@@ -98,9 +98,9 @@ struct Arm64ECTrampolineLayout {
 };
 
 // Emit the position-independent per-CodeBuffer ARM64EC indirect-call trampoline island at offset 0.
-// Every PIC PatchSite in the CodeBuffer is within +-128 MiB of offset 0 and enters via `bl` (CALL)
-// or `b` (JMP) with TMP1 (x10) = GuestRip, InSimulation == 1, sp == EmulatorStackBase,
-// REG_CALLRET_SP (x17) live, and guest RSP in x23.
+// Sites within +-128 MiB of offset 0 (IsInt26) can enter via `bl` (CALL) or `b` (JMP) with
+// TMP1 (x10) = GuestRip, InSimulation == 1, sp == EmulatorStackBase, REG_CALLRET_SP (x17) live,
+// and guest RSP in x23; sites beyond +-128 MiB must use an indirect dispatch via STATE.
 inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64ECTrampolineIslandOffsets& Offsets) {
   using namespace ARMEmitter;
 

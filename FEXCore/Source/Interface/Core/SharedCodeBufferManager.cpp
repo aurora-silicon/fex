@@ -24,11 +24,10 @@ static constexpr size_t MIN_CODE_SIZE = 1024ULL * 1024 * 16;
 static constexpr size_t INITIAL_CODE_SIZE_4K = 1024ULL * 1024 * 16;
 #endif
 static constexpr size_t INITIAL_CODE_SIZE_16K = 1024ULL * 1024 * 32;
-// ARM64EC reserves an offset-0 trampoline island reached via 26-bit PC-relative B/BL (+-128 MiB),
-// so an ARM64EC CodeBuffer must never exceed 128 MiB.
-static constexpr size_t ARM64EC_MAX_CODE_SIZE = 1024ULL * 1024 * 128;
-// On non-ARM64EC platforms, ExitFunctionLink checks IsInt26(BranchOffset) and falls back to the
-// indirect jump thunk + IndirectBlockDelinker for inter-block links beyond +-128 MiB. Scaling up
+// ExitFunctionLink checks IsInt26(BranchOffset) and falls back to the indirect jump thunk +
+// IndirectBlockDelinker for inter-block links beyond +-128 MiB on all platforms (including
+// ARM64EC, where direct EC calls load targets from CpuStateFrame::Pointers and any future
+// PC-relative caller of the offset-0 trampoline island must likewise check IsInt26). Scaling up
 // to 512 MiB avoids repeated full-generation retirements in large workloads while keeping initial
 // allocations lean (16/32 MiB) for small processes.
 static constexpr size_t DEFAULT_MAX_CODE_SIZE = 1024ULL * 1024 * 512;
@@ -164,10 +163,9 @@ CodeBuffer::~CodeBuffer() {
 }
 
 SharedCodeBufferManager::CodeBufferSizeLimits
-SharedCodeBufferManager::ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial,
-                                                size_t GuardSize, bool IsArm64EC) {
-  const size_t DefaultMax = IsArm64EC ? ARM64EC_MAX_CODE_SIZE : DEFAULT_MAX_CODE_SIZE;
-  const size_t HardMax = IsArm64EC ? ARM64EC_MAX_CODE_SIZE : HARD_MAX_CODE_SIZE;
+SharedCodeBufferManager::ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial, size_t GuardSize) {
+  const size_t DefaultMax = DEFAULT_MAX_CODE_SIZE;
+  const size_t HardMax = HARD_MAX_CODE_SIZE;
   const size_t Align = std::max<size_t>(GuardSize, FEXCore::Utils::FEX_PAGE_SIZE);
 
   const size_t RawMax = ConfiguredMax != 0 ? static_cast<size_t>(std::min<uint64_t>(ConfiguredMax, HardMax)) : DefaultMax;
@@ -195,13 +193,8 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   // Breaks memory tracking when naming is enabled, but it's a debug feature so it isn't expected to be enabled by default.
   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
 
-#ifdef ARCHITECTURE_arm64ec
-  constexpr bool IsArm64EC = true;
-#else
-  constexpr bool IsArm64EC = false;
-#endif
   const auto Limits = ResolveCodeBufferSizes(ConfiguredInitialCodeBufferSize(), ConfiguredMaxCodeBufferSize(),
-                                             GetDefaultInitialCodeBufferSize(), GetCodeBufferGuardSize(), IsArm64EC);
+                                             GetDefaultInitialCodeBufferSize(), GetCodeBufferGuardSize());
   InitialCodeSize = Limits.InitialSize;
   MaxCodeSize = Limits.MaxSize;
 }
