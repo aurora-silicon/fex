@@ -1,4 +1,4 @@
-// FEX offers userfaultfd only with asynchronous write protection, the mode the kernel resolves without a handler thread.
+// FEX offers userfaultfd only with write protection that no handler thread resolves: asynchronous, or a SIGBUS at the writer.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <linux/userfaultfd.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -34,7 +35,7 @@ TEST_CASE("userfaultfd: modes that wait for a handler are refused") {
     SKIP("no userfaultfd");
   }
   CHECK((Features & (UFFD_FEATURE_EVENT_FORK | UFFD_FEATURE_EVENT_REMAP | UFFD_FEATURE_EVENT_REMOVE | UFFD_FEATURE_EVENT_UNMAP |
-                     UFFD_FEATURE_SIGBUS | UFFD_FEATURE_MINOR_SHMEM)) == 0);
+                     UFFD_FEATURE_MINOR_SHMEM)) == 0);
 
   int fd = OpenUserfaultfd();
   REQUIRE(fd >= 0);
@@ -43,7 +44,7 @@ TEST_CASE("userfaultfd: modes that wait for a handler are refused") {
   CHECK(errno == EINVAL);
   close(fd);
 
-  // Without asynchronous write protection, write-protect faults would wait for a handler too.
+  // Without asynchronous or SIGBUS write protection, write-protect faults would wait for a handler too.
   fd = OpenUserfaultfd();
   REQUIRE(fd >= 0);
   API = {.api = UFFD_API, .features = 0};
@@ -138,4 +139,72 @@ TEST_CASE("userfaultfd: asynchronous write protection with PAGEMAP_SCAN") {
 #else
   SKIP("headers without UFFD_FEATURE_WP_ASYNC or PAGEMAP_SCAN");
 #endif
+}
+
+static int SigbusUserfaultfd;
+static volatile uintptr_t SigbusAddress;
+static volatile int SigbusCode;
+static volatile int SigbusCount;
+
+// Gives the faulting page back, as a guest write watch does.
+static void GiveBack(int, siginfo_t* Info, void*) {
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  SigbusAddress = reinterpret_cast<uintptr_t>(Info->si_addr);
+  SigbusCode = Info->si_code;
+  SigbusCount = SigbusCount + 1;
+  uffdio_writeprotect Give {.range = {.start = SigbusAddress & ~(PageSize - 1), .len = PageSize}, .mode = 0};
+  if (ioctl(SigbusUserfaultfd, UFFDIO_WRITEPROTECT, &Give) != 0) {
+    _exit(3);
+  }
+}
+
+TEST_CASE("userfaultfd: write protection that raises SIGBUS") {
+  const auto Features = ProbeFeatures();
+  if (Features < 0 || !(Features & UFFD_FEATURE_SIGBUS)) {
+    SKIP("no SIGBUS write protection");
+  }
+  SigbusUserfaultfd = OpenUserfaultfd();
+  REQUIRE(SigbusUserfaultfd >= 0);
+  uffdio_api API {.api = UFFD_API, .features = UFFD_FEATURE_SIGBUS};
+  REQUIRE(ioctl(SigbusUserfaultfd, UFFDIO_API, &API) == 0);
+
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  auto* Pages = static_cast<uint8_t*>(mmap(nullptr, 4 * PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Pages != MAP_FAILED);
+  const auto Start = reinterpret_cast<uintptr_t>(Pages);
+  for (size_t i = 0; i < 4; i++) {
+    Pages[i * PageSize] = 1;
+  }
+  // Missing faults would still wait for a handler.
+  uffdio_register Missing {.range = {.start = Start, .len = 4 * PageSize}, .mode = UFFDIO_REGISTER_MODE_MISSING};
+  CHECK(ioctl(SigbusUserfaultfd, UFFDIO_REGISTER, &Missing) == -1);
+  CHECK(errno == EINVAL);
+  uffdio_register Register {.range = {.start = Start, .len = 4 * PageSize}, .mode = UFFDIO_REGISTER_MODE_WP};
+  REQUIRE(ioctl(SigbusUserfaultfd, UFFDIO_REGISTER, &Register) == 0);
+  uffdio_writeprotect Protect {.range = {.start = Start, .len = 4 * PageSize}, .mode = UFFDIO_WRITEPROTECT_MODE_WP};
+  REQUIRE(ioctl(SigbusUserfaultfd, UFFDIO_WRITEPROTECT, &Protect) == 0);
+
+  struct sigaction Action {}, Old {};
+  Action.sa_sigaction = GiveBack;
+  Action.sa_flags = SA_SIGINFO;
+  REQUIRE(sigaction(SIGBUS, &Action, &Old) == 0);
+
+  // The first write to a protected page is a SIGBUS at its address, the retried write lands.
+  Pages[2 * PageSize + 5] = 2;
+  CHECK(SigbusCount == 1);
+  CHECK(SigbusCode == BUS_ADRERR);
+  CHECK(SigbusAddress == Start + 2 * PageSize + 5);
+  CHECK(Pages[2 * PageSize + 5] == 2);
+  // The page was given back, so a second write doesn't fault; reads never do.
+  Pages[2 * PageSize + 6] = 3;
+  CHECK(Pages[1 * PageSize] == 1);
+  CHECK(SigbusCount == 1);
+  Pages[3 * PageSize] = 4;
+  CHECK(SigbusCount == 2);
+  CHECK(SigbusAddress == Start + 3 * PageSize);
+  CHECK(Pages[3 * PageSize] == 4);
+
+  sigaction(SIGBUS, &Old, nullptr);
+  munmap(Pages, 4 * PageSize);
+  close(SigbusUserfaultfd);
 }

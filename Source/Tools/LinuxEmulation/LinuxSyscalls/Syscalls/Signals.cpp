@@ -41,11 +41,12 @@ namespace FEX::HLE {
 
 // FEX holds its own locks while it reads guest memory to translate it, across munmap and mremap (VMATracking.Mutex) and
 // across fork (CodeInvalidationMutex). A fault that waits for a guest handler thread, or an event that waits until the
-// guest reads it, can deadlock against those. So only asynchronous write protection is offered: the kernel resolves those
-// faults itself, and the guest collects the written pages with PAGEMAP_SCAN. PAGEFAULT_FLAG_WP and THREAD_ID only change
-// fault messages, which that mode never produces.
-static constexpr uint64_t UserfaultfdFeatures = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED | UFFD_FEATURE_WP_HUGETLBFS_SHMEM |
-                                                UFFD_FEATURE_PAGEFAULT_FLAG_WP | UFFD_FEATURE_THREAD_ID;
+// guest reads it, can deadlock against those. So only write protection that never waits is offered: asynchronous, where the
+// kernel resolves the fault itself and the guest collects the written pages with PAGEMAP_SCAN, and SIGBUS, where the kernel
+// raises a SIGBUS (BUS_ADRERR) at the writing thread instead of queueing a message. PAGEFAULT_FLAG_WP and THREAD_ID only
+// change fault messages, which neither mode produces.
+static constexpr uint64_t UserfaultfdFeatures = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_SIGBUS | UFFD_FEATURE_WP_UNPOPULATED |
+                                                UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_PAGEFAULT_FLAG_WP | UFFD_FEATURE_THREAD_ID;
 
 // The features enabled on a userfaultfd, from the "API:\t<api>:<features>:<ioctls>" line of its fdinfo.
 static uint64_t UserfaultfdEnabledFeatures(int fd) {
@@ -98,7 +99,7 @@ uint64_t UserfaultfdIoctl(int fd, uint32_t cmd, uint64_t arg) {
     uint64_t Result = 0;
     if (FaultSafeUserMemAccess::CopyFromUser(&Register, reinterpret_cast<void*>(arg), sizeof(Register)) == EFAULT) {
       Result = -EFAULT;
-    } else if (Register.mode != UFFDIO_REGISTER_MODE_WP || !(UserfaultfdEnabledFeatures(Dup) & UFFD_FEATURE_WP_ASYNC)) {
+    } else if (Register.mode != UFFDIO_REGISTER_MODE_WP || !(UserfaultfdEnabledFeatures(Dup) & (UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_SIGBUS))) {
       Result = -EINVAL;
     } else if (::ioctl(Dup, cmd, &Register) == -1) {
       Result = -errno;
