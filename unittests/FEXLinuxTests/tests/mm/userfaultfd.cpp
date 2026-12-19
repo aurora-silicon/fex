@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 static int OpenUserfaultfd() {
@@ -145,12 +146,23 @@ static int SigbusUserfaultfd;
 static volatile uintptr_t SigbusAddress;
 static volatile int SigbusCode;
 static volatile int SigbusCount;
+static volatile uint64_t SigbusTrapNo;
+static volatile uint64_t SigbusError;
+#ifdef __x86_64__
+static volatile uint64_t SigbusCR2;
+#endif
 
 // Gives the faulting page back, as a guest write watch does.
-static void GiveBack(int, siginfo_t* Info, void*) {
+static void GiveBack(int, siginfo_t* Info, void* Context) {
   const size_t PageSize = sysconf(_SC_PAGESIZE);
   SigbusAddress = reinterpret_cast<uintptr_t>(Info->si_addr);
   SigbusCode = Info->si_code;
+  // A watch tells a write from a read by the page fault's error code, as for a SIGSEGV.
+  SigbusTrapNo = static_cast<ucontext_t*>(Context)->uc_mcontext.gregs[REG_TRAPNO];
+  SigbusError = static_cast<ucontext_t*>(Context)->uc_mcontext.gregs[REG_ERR];
+#ifdef __x86_64__
+  SigbusCR2 = static_cast<ucontext_t*>(Context)->uc_mcontext.gregs[REG_CR2];
+#endif
   SigbusCount = SigbusCount + 1;
   uffdio_writeprotect Give {.range = {.start = SigbusAddress & ~(PageSize - 1), .len = PageSize}, .mode = 0};
   if (ioctl(SigbusUserfaultfd, UFFDIO_WRITEPROTECT, &Give) != 0) {
@@ -194,6 +206,11 @@ TEST_CASE("userfaultfd: write protection that raises SIGBUS") {
   CHECK(SigbusCount == 1);
   CHECK(SigbusCode == BUS_ADRERR);
   CHECK(SigbusAddress == Start + 2 * PageSize + 5);
+  CHECK(SigbusTrapNo == 14);
+  CHECK((SigbusError & 2) != 0);
+#ifdef __x86_64__
+  CHECK(SigbusCR2 == Start + 2 * PageSize + 5);
+#endif
   CHECK(Pages[2 * PageSize + 5] == 2);
   // The page was given back, so a second write doesn't fault; reads never do.
   Pages[2 * PageSize + 6] = 3;

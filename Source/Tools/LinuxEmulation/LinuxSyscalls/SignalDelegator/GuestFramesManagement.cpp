@@ -81,6 +81,13 @@ static uint32_t ConvertSignalToTrapNo(int Signal, siginfo_t* HostSigInfo) {
       return FEXCore::X86State::X86_TRAPNO_PF;
     }
     break;
+  case SIGBUS:
+    if (HostSigInfo->si_code == BUS_ADRERR) {
+      // A page fault the kernel could not resolve (a truncated file, userfaultfd write protection that raises SIGBUS). x86
+      // reports it as a #PF with its error code, the same as a SIGSEGV.
+      return FEXCore::X86State::X86_TRAPNO_PF;
+    }
+    break;
   }
 
   // Unknown mapping, fall back to old behaviour and just pass signal
@@ -93,6 +100,11 @@ static uint32_t ConvertSignalToError(void* ucontext, int Signal, siginfo_t* Host
     if (HostSigInfo->si_code == SEGV_MAPERR || HostSigInfo->si_code == SEGV_ACCERR) {
       // Protection fault
       // Always a user fault for us
+      return ArchHelpers::Context::GetProtectFlags(ucontext);
+    }
+    break;
+  case SIGBUS:
+    if (HostSigInfo->si_code == BUS_ADRERR) {
       return ArchHelpers::Context::GetProtectFlags(ucontext);
     }
     break;
@@ -418,7 +430,7 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
   }
   guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_OLDMASK] = ContextBackup->GuestSigMask;
   guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_CR2] =
-    (Signal == SIGSEGV && guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_TRAPNO] == FEXCore::X86State::X86_TRAPNO_PF) ?
+    ((Signal == SIGSEGV || Signal == SIGBUS) && guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_TRAPNO] == FEXCore::X86State::X86_TRAPNO_PF) ?
       reinterpret_cast<uint64_t>(guest_siginfo->si_addr) :
       0;
 
