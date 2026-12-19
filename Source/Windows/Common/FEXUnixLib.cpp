@@ -129,6 +129,10 @@ bool TryEnableHardwareTSO() {
   return Call(FEXUnixLibFunctions::SetHardwareTSOControl, &Args) == STATUS_SUCCESS;
 }
 
+bool ProbeHardwareTSO(FEXUnixLib_ProbeHardwareTSOArgs& Args) {
+  return SupportsFunction(FEXUnixLibFunctions::ProbeHardwareTSO) && Call(FEXUnixLibFunctions::ProbeHardwareTSO, &Args) == STATUS_SUCCESS;
+}
+
 bool SetKernelUnalignedAtomicControl(uint64_t Flags) {
   if (!Available()) {
     return false;

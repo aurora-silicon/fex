@@ -1,6 +1,45 @@
 .text
 .balign 16
 
+  // Hardware TSO (see Windows/Common/HardwareTSO.h). The state of a thread is CpuStateFrame::HardwareTSOState, which
+  // directly follows the suspend doorbell that ChpeV2CpuAreaInfo->SuspendDoorbell points to: Off (0), On (1) or
+  // NotUsed (2). The Mach trap thread_set_x86_64_compat(Enable), whose number is in HardwareTSOTrap, is issued with
+  // svc #0x80 and returns 0 in x0 on success. It was seen to keep every other register, but being undocumented, the
+  // registers that hold x64 state, x30 and NZCV are saved around it anyway.
+
+  // Saves x0-x12, x15, x30 and NZCV below a 16-byte aligned stack pointer, as the x64 stack may be only 8-byte aligned.
+  // x13 and x14 are not part of the ARM64EC register state.
+.macro TSO_SAVE_X64_STATE
+  mov x16, sp
+  sub x17, x16, #0x90
+  and x17, x17, #~0xf
+  mov sp, x17
+  stp x0, x1, [sp, #0x00]
+  stp x2, x3, [sp, #0x10]
+  stp x4, x5, [sp, #0x20]
+  stp x6, x7, [sp, #0x30]
+  stp x8, x9, [sp, #0x40]
+  stp x10, x11, [sp, #0x50]
+  stp x12, x15, [sp, #0x60]
+  mrs x0, nzcv
+  stp x30, x0, [sp, #0x70]
+  str x16, [sp, #0x80] // Original stack pointer
+.endm
+
+.macro TSO_RESTORE_X64_STATE
+  ldp x30, x0, [sp, #0x70]
+  msr nzcv, x0
+  ldp x0, x1, [sp, #0x00]
+  ldp x2, x3, [sp, #0x10]
+  ldp x4, x5, [sp, #0x20]
+  ldp x6, x7, [sp, #0x30]
+  ldp x8, x9, [sp, #0x40]
+  ldp x10, x11, [sp, #0x50]
+  ldp x12, x15, [sp, #0x60]
+  ldr x16, [sp, #0x80]
+  mov sp, x16
+.endm
+
   // __os_arm64x_x64_jump in ARM64EC docs
   // Expects target code address in x9
 .globl DispatchJump
@@ -63,8 +102,31 @@ enter_jit:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   mov w16, #1
   strb w16, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+  ldr x16, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell, null before ThreadInit and after ThreadTerm
+  cbz x16, enter_jit_dispatch
+  ldr w16, [x16, #0x4] // CpuStateFrame::HardwareTSOState
+  cbz w16, enter_jit_tso_on // Off: switch the thread to hardware TSO before running JIT code
+
+enter_jit_dispatch:
   ldr x16, [x17, #0x40] // ChpeV2CpuAreaInfo->EmulatorData[2] - DispatcherLoopTopEnterEC
   br x16 // DispatcherLoopTopEnterEC(RIP:x9, CPUArea:x17)
+
+enter_jit_tso_on:
+  TSO_SAVE_X64_STATE
+  mov w0, #1
+  adrp x16, HardwareTSOTrap
+  ldr x16, [x16, #:lo12:HardwareTSOTrap]
+  svc #0x80 // thread_set_x86_64_compat(1)
+  cbnz w0, tso_enable_failed
+  ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  ldr x16, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
+  mov w0, #1
+  str w0, [x16, #0x4] // CpuStateFrame::HardwareTSOState = On
+  TSO_RESTORE_X64_STATE
+  b enter_jit_dispatch
+
+tso_enable_failed:
+  bl "#HardwareTSOEnableFailed" // Does not return
 
   // Invoked by KiUserEmulationDispatcher after e.g. an NtContinue to x86 code
 .global BeginSimulation
@@ -88,13 +150,13 @@ ExitFunctionEC:
   // to hide load-use latency while preserving strict exception/suspend ordering:
   //   1. Clear FPCR.NEP|AH and AFPActive BEFORE clearing InSimulation = 0.
   //   2. Check SuspendDoorbell AFTER clearing InSimulation = 0.
-  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
+  ldrb w17, [x28, #0x538] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
   ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo (hoisted to hide load latency)
   cbz w17, 1f
   mrs x17, fpcr
   and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
   msr fpcr, x17
-  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  strb wzr, [x28, #0x538] // CpuStateFrame::AFPActive = 0
 1:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
@@ -140,6 +202,57 @@ ret_sp_misaligned:
 ExitFunctionSuspendPoint:
   brk #0xCAFE
   // Resume will jump back to `ExitFunctionSuspendResumePoint`
+
+  // Wrappers around ntdll's __wine_syscall_dispatcher and __wine_unix_call_dispatcher_arm64ec, installed by
+  // InstallHardwareTSOHooks. They switch the calling thread off before native code handles the call if it is On and
+  // InSimulation is clear. InSimulation is set while FEX itself runs inside JIT execution (compiling, handling a
+  // fault) and returns straight into JIT code without passing an entry point; all of FEX's syscalls other than the
+  // *Native ones go through these wrappers and stay on only because of that check, which code that calls ntdll and
+  // then resumes JIT code must keep. Everything the original dispatchers read (x0-x9, x30, sp) is passed on unchanged,
+  // and x10-x17 are free as the originals overwrite them. The stack pointer is 16-byte aligned as these are called
+  // from ARM64EC code. There is no unwind information: nothing can raise an exception here, and only a stack walk of
+  // a thread suspended at the trap would see the caller's stack pointer 0x70 off, as with ExitFunctionEC.
+.macro TSO_DISPATCHER_WRAPPER Name, Orig
+.global \Name
+\Name:
+  hint 34 // bti c
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  cbz x16, 2f
+  ldrb w17, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+  cbnz w17, 2f
+  ldr x16, [x16, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell, null before ThreadInit and after ThreadTerm
+  cbz x16, 2f
+  ldr w17, [x16, #0x4] // CpuStateFrame::HardwareTSOState
+  tbz w17, #0, 2f // Only On (1) has bit 0 set
+  str wzr, [x16, #0x4] // CpuStateFrame::HardwareTSOState = Off, before the trap (see HardwareTSO.h)
+  stp x29, x30, [sp, #-0x70]!
+  stp x0, x1, [sp, #0x10]
+  stp x2, x3, [sp, #0x20]
+  stp x4, x5, [sp, #0x30]
+  stp x6, x7, [sp, #0x40]
+  stp x8, x9, [sp, #0x50]
+  mrs x0, nzcv
+  str x0, [sp, #0x60]
+  mov w0, #0
+  adrp x16, HardwareTSOTrap
+  ldr x16, [x16, #:lo12:HardwareTSOTrap]
+  svc #0x80 // thread_set_x86_64_compat(0), a failure leaves the thread on, which is harmless
+  ldr x17, [sp, #0x60]
+  msr nzcv, x17
+  ldp x0, x1, [sp, #0x10]
+  ldp x2, x3, [sp, #0x20]
+  ldp x4, x5, [sp, #0x30]
+  ldp x6, x7, [sp, #0x40]
+  ldp x8, x9, [sp, #0x50]
+  ldp x29, x30, [sp], #0x70
+2:
+  adrp x16, \Orig
+  ldr x16, [x16, #:lo12:\Orig]
+  br x16
+.endm
+
+TSO_DISPATCHER_WRAPPER TSOSyscallDispatcher, TSOOrigSyscallDispatcher
+TSO_DISPATCHER_WRAPPER TSOUnixCallDispatcher, TSOOrigUnixCallDispatcher
 
   // This table will contain all of the possible SVC #x instructions that we might need.
   // We index into this table in DIRECT_SYSCALL_WRAPPER based on the syscall number we find

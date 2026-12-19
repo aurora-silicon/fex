@@ -37,6 +37,7 @@ $end_info$
 #include "Common/Config.h"
 #include "Common/Exception.h"
 #include "Common/TSOHandlerConfig.h"
+#include "Common/HardwareTSO.h"
 #include "Common/ImageTracker.h"
 #include "Common/InvalidationTracker.h"
 #include "Common/Threads.h"
@@ -418,6 +419,7 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
 
 void LockJITContext() {
   TLS TLS = GetTLS();
+  FEX::Windows::HardwareTSO::EnsureOn(TLS.ThreadState()->CurrentFrame);
   TLS.CpuArea()->InSimulation = -1;
   LoadStateFromWowContext(TLS.ThreadState());
 }
@@ -505,6 +507,7 @@ public:
 
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
+      FEX::Windows::HardwareTSO::EnsureOff(Frame);
       ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
@@ -517,6 +520,7 @@ public:
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
       Wow64ProcessPendingCrossProcessItems();
+      FEX::Windows::HardwareTSO::EnsureOff(Frame);
       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
@@ -596,10 +600,7 @@ void BTCpuProcessInit() {
     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64,
                                                                      FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
     SupportsAPFLG = HostFeatures.SupportsAPFLG;
-    FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
-    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
-      HostFeatures.SupportsHardwareTSO = true;
-    }
+    HostFeatures.SupportsHardwareTSO |= FEX::Windows::HardwareTSO::Init();
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
 
@@ -614,7 +615,6 @@ void BTCpuProcessInit() {
   HandleImageMap(reinterpret_cast<uint64_t>(MainModule), true);
 
   auto NtDllX86 = reinterpret_cast<SYSTEM_DLL_INIT_BLOCK*>(GetProcAddress(NtDll, "LdrSystemDllInitBlock"))->ntdll_handle;
-  HandleImageMap(NtDllX86);
 
   CPUFeatures.emplace(*CTX, SupportsAPFLG);
 
@@ -734,6 +734,7 @@ void BTCpuThreadInit() {
   Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
 
   FEX::Windows::CallRetStack::InitializeThread(Thread);
+  FEX::Windows::HardwareTSO::InitThread(Thread->CurrentFrame);
 
   const auto TLS = GetTLS();
   TLS.ThreadState() = Thread;
@@ -946,6 +947,9 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
   }
 
   if (BTCpuResetToConsistentStateImpl(Ptrs)) {
+    if (auto Thread = GetTLS().ThreadState(); Thread && IsAddressInJit(Ptrs->ContextRecord->Pc)) {
+      FEX::Windows::HardwareTSO::EnsureOn(Thread->CurrentFrame);
+    }
     NtContinue(Ptrs->ContextRecord, FALSE);
   }
 
