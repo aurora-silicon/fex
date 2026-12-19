@@ -63,10 +63,10 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 
   if (DynamicL1Cache()) {
     // Start at minimum size when dynamic.
-    L1PointerMask = MIN_L1_ENTRIES - 1;
+    L1PointerMask = MIN_L1_SETS - 1;
   } else {
     // Start at maximum instead.
-    L1PointerMask = MAX_L1_ENTRIES - 1;
+    L1PointerMask = MAX_L1_SETS - 1;
   }
 
 #ifdef ARCHITECTURE_arm64
@@ -140,7 +140,7 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
       FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
 
       CurrentL1Entries <<= 1;
-      L1PointerMask = CurrentL1Entries - 1;
+      L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
 
       // Update the thread's L1 pointer mask to increase how much cache it uses.
       // Since we're in C-code, this is safe to update here.
@@ -152,7 +152,7 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
   } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
     if (CurrentL1Entries > MIN_L1_ENTRIES) {
       CurrentL1Entries >>= 1;
-      L1PointerMask = CurrentL1Entries - 1;
+      L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
 
       // Madvise the entries that we are dropping. Gives the memory back to the OS.
       LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];

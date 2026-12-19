@@ -250,17 +250,20 @@ TEST_CASE("ColdBranchStubs - Indirect JMP and CALL invert L1 hit to fall-through
     const auto Lines = Env.CompileBytes({0xFF, 0xE0});
     REQUIRE(!Lines.empty());
 
-    const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x0, [x0]");
+    const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0]");
     REQUIRE(L1Idx.has_value());
-    REQUIRE(*L1Idx + 3 < Lines.size());
-    CHECK(Lines[*L1Idx + 1].find("sub x0, x0,") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 2].find("cbnz x0, #+") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 3] == "br x1");
+    REQUIRE(*L1Idx + 6 < Lines.size());
+    CHECK(Lines[*L1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 2].find("cbz x2, #+") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 3] == "ldp x1, x2, [x0, #16]");
+    CHECK(Lines[*L1Idx + 4].find("sub x2, x2,") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 5].find("cbnz x2, #+") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 6] == "br x1");
 
     // Out-of-line miss stub after hot `br x1` loads DispatcherLoopTop and ends in `br x1`.
-    const auto ColdBrIdx = FindFirstContaining(Lines, "br x1", *L1Idx + 4);
+    const auto ColdBrIdx = FindFirstContaining(Lines, "br x1", *L1Idx + 7);
     REQUIRE(ColdBrIdx.has_value());
-    CHECK(*ColdBrIdx > *L1Idx + 4);
+    CHECK(*ColdBrIdx > *L1Idx + 7);
   }
 
   SECTION("Indirect CALL with known return block falls through into adr+stp+blr x1") {
@@ -268,17 +271,20 @@ TEST_CASE("ColdBranchStubs - Indirect JMP and CALL invert L1 hit to fall-through
     const auto Lines = Env.CompileBytes({0xFF, 0xD0, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x0B});
     REQUIRE(!Lines.empty());
 
-    const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x0, [x0]");
+    const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0]");
     REQUIRE(L1Idx.has_value());
-    REQUIRE(*L1Idx + 5 < Lines.size());
-    CHECK(Lines[*L1Idx + 1].find("sub x0, x0,") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 2].find("cbnz x0, #+") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 3].find("adr x0, #+0xc") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 4].find("stp ") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 5] == "blr x1");
+    REQUIRE(*L1Idx + 8 < Lines.size());
+    CHECK(Lines[*L1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 2].find("cbz x2, #+") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 3] == "ldp x1, x2, [x0, #16]");
+    CHECK(Lines[*L1Idx + 4].find("sub x2, x2,") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 5].find("cbnz x2, #+") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 6].find("adr x0, #+0xc") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 7].find("stp ") != fextl::string::npos);
+    CHECK(Lines[*L1Idx + 8] == "blr x1");
 
     // Out-of-line miss stub after hot `blr x1` branches back to `adr x0, #+0xc`.
-    const auto BackBranchIdx = FindFirstContaining(Lines, "b #-", *L1Idx + 6);
+    const auto BackBranchIdx = FindFirstContaining(Lines, "b #-", *L1Idx + 9);
     REQUIRE(BackBranchIdx.has_value());
   }
 }
