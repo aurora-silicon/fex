@@ -68,7 +68,14 @@ TEST_CASE("WritePriorityMutex - try_lock_shared succeeds under reader-reader con
       }
       uint64_t Failures = 0;
       for (uint64_t i = 0; i < Iterations; ++i) {
-        if (Mutex.try_lock_shared()) {
+        // Alternate both shared try-lock paths.
+        if (i & 1) {
+          if (Mutex.TryLockSharedNoFP()) {
+            Mutex.UnlockSharedNoFP();
+          } else {
+            ++Failures;
+          }
+        } else if (Mutex.try_lock_shared()) {
           Mutex.unlock_shared();
         } else {
           ++Failures;
@@ -84,9 +91,9 @@ TEST_CASE("WritePriorityMutex - try_lock_shared succeeds under reader-reader con
     Thread.join();
   }
 
-  // With bounded CAS retries, concurrent reader-vs-reader races should almost never fail.
+  // Without a writer, losing a CAS to another reader must never fail a shared try-lock.
   CHECK(TotalAttempts.load() == NumThreads * Iterations);
-  CHECK(TotalFailures.load() < (TotalAttempts.load() / 100));
+  CHECK(TotalFailures.load() == 0);
 }
 
 TEST_CASE("WritePriorityMutex - writer priority blocks try_lock_shared and TryLockSharedNoFP") {

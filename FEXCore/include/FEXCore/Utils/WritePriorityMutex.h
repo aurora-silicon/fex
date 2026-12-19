@@ -243,19 +243,14 @@ public:
     return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
   }
 
-  // Can race with other threads trying to lock shared!
+  // Fails only if a writer owns the lock or is waiting for it.
   bool try_lock_shared() {
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
 
-    // Retry boundedly when only the reader count changed so concurrent readers
-    // succeed in L1 instead of entering Attempt_WFE_ReadLock (isb; mrs CNTVCT_EL0; wfe).
-    for (uint32_t Attempt = 0; Attempt < MAX_READER_CAS_RETRIES; ++Attempt) {
-      // Exclusively owned or has a list of waiting owners. Can't pass.
-      if ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
-        return false;
-      }
-
+    // A failed CAS reloads Expected. Retry until a writer shows up: a CAS that lost only to another reader
+    // must not fail the lock. Lock-free, since every failed CAS means another thread's update succeeded.
+    while ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0) {
       // Try to add reader.
       uint32_t Desired = Expected + READ_OWNER_INCREMENT;
       LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
@@ -265,6 +260,7 @@ public:
       }
     }
 
+    // Exclusively owned or has a list of waiting owners. Can't pass.
     return false;
   }
 
@@ -276,11 +272,8 @@ public:
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
 
-    for (uint32_t Attempt = 0; Attempt < MAX_NOFP_READER_CAS_RETRIES; ++Attempt) {
-      if ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
-        return false;
-      }
-
+    // Same retry rule as try_lock_shared.
+    while ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0) {
       uint32_t Desired = Expected + READ_OWNER_INCREMENT;
       if ((Desired & READ_OWNER_COUNT_MASK) == 0) {
         return false;
@@ -460,10 +453,8 @@ private:
       // One-shot attempt to wait for mask to be zero.
       uint32_t Expected = FEXCore::Utils::SpinWaitLock::OneShotWFEBitComparison(&Futex, WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK, 0U);
 
-      // Retry reader-vs-reader CAS races immediately after a writer releases the lock
-      // before re-entering OneShotWFEBitComparison + GetCycleCounterRelaxed().
-      for (uint32_t Attempt = 0; Attempt < MAX_READER_CAS_RETRIES && (Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0;
-           ++Attempt) {
+      // Retry reader-vs-reader CAS races until acquired or a writer shows up, same as try_lock_shared.
+      while ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0) {
         uint32_t Desired = Expected + READ_OWNER_INCREMENT;
         LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
         if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
@@ -500,10 +491,6 @@ private:
   constexpr static uint32_t FUTEX_BITSET_WAIT_READERS = 1U << 0;
   // Wait for writers to drain.
   constexpr static uint32_t FUTEX_BITSET_WAIT_WRITERS = 1U << 1;
-
-  // Bounded CAS retry counts for reader-vs-reader contention (writer priority is checked each attempt).
-  constexpr static uint32_t MAX_READER_CAS_RETRIES = 16;
-  constexpr static uint32_t MAX_NOFP_READER_CAS_RETRIES = 8;
 
   // Bounded WFE spin iteration caps to avoid cache-line thrashing under sustained concurrent traffic.
   constexpr static uint32_t MAX_WRITE_WFE_ITERS = 16;
