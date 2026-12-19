@@ -12,13 +12,50 @@ $end_info$
 #include "Common/FEXServerClient.h"
 #include "Common/FileMappingBaseAddress.h"
 
+#include <atomic>
+#include <charconv>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
+#include <linux/fs.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/shm.h>
 #include <time.h>
+#include <unistd.h>
 #include <xxhash.h>
+
+#ifndef PROCMAP_QUERY
+#ifndef PROCFS_IOCTL_MAGIC
+#define PROCFS_IOCTL_MAGIC 'f'
+#endif
+enum {
+  PROCMAP_QUERY_VMA_READABLE = 0x01,
+  PROCMAP_QUERY_VMA_WRITABLE = 0x02,
+  PROCMAP_QUERY_VMA_EXECUTABLE = 0x04,
+  PROCMAP_QUERY_VMA_SHARED = 0x08,
+};
+struct procmap_query {
+  uint64_t size;
+  uint64_t query_flags;
+  uint64_t query_addr;
+  uint64_t vma_start;
+  uint64_t vma_end;
+  uint64_t vma_flags;
+  uint64_t vma_page_size;
+  uint64_t vma_offset;
+  uint64_t inode;
+  uint32_t dev_major;
+  uint32_t dev_minor;
+  uint32_t vma_name_size;
+  uint32_t build_id_size;
+  uint64_t vma_name_addr;
+  uint64_t build_id_addr;
+};
+#define PROCMAP_QUERY _IOWR(PROCFS_IOCTL_MAGIC, 17, struct procmap_query)
+#endif
 
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/SignalDelegator.h"
@@ -764,8 +801,268 @@ int SyscallHandler::OpenCodeMapFile() {
   return CodeMapFD;
 }
 
+struct KernelQueryResult {
+  bool Ok;
+  uint64_t ChangedEnd;
+  bool StoppedAtHole;
+};
+
+static bool HostProtMatchesKernel(int HostProt, bool ThreadReadImpliesExec, bool R, bool W, bool X) {
+  const bool NeedR = (HostProt & PROT_READ) != 0;
+  const bool NeedW = (HostProt & PROT_WRITE) != 0;
+  const bool NeedX = (HostProt & PROT_EXEC) != 0;
+  if (R != NeedR || W != NeedW) {
+    return false;
+  }
+  if (ThreadReadImpliesExec && NeedR && !NeedX) {
+    // Under READ_IMPLIES_EXEC, the kernel adds VM_EXEC to VMAs with VM_MAYEXEC when PROT_READ is requested.
+    return true;
+  }
+  return X == NeedX;
+}
+
+static bool OldVMACouldMatchHostProt(const VMATracking::VMAEntry& Entry, int HostProt, bool ThreadReadImpliesExec, bool AnyReadImpliesExec) {
+  const auto OldProt = Entry.Prot;
+  const bool OldR = OldProt.Readable || OldProt.Executable;
+  const bool OldW = OldProt.Writable;
+  const bool OldX = OldProt.Executable;
+  if (HostProtMatchesKernel(HostProt, ThreadReadImpliesExec, OldR, OldW, OldX)) {
+    return true;
+  }
+  if (ThreadReadImpliesExec && OldProt.Readable && HostProtMatchesKernel(HostProt, ThreadReadImpliesExec, true, OldW, true)) {
+    return true;
+  }
+  // SMC tracking (MarkGuestExecutableRange / ProtectNewWritableAliases) only write-protects
+  // decodable writable VMAs or shared writable VMAs (which may alias a decodable mirror).
+  const bool CouldBeSMCProtected = OldProt.Writable && (OldProt.Executable || (AnyReadImpliesExec && OldProt.Readable) || Entry.Flags.Shared);
+  if (CouldBeSMCProtected && HostProtMatchesKernel(HostProt, ThreadReadImpliesExec, true, false, false)) {
+    return true;
+  }
+  return false;
+}
+
+static uint64_t ContiguousTrackedPrefixEnd(const VMATracking::VMATracking& Tracking, uint64_t Base, uint64_t End) {
+  auto It = Tracking.FindVMAEntry(Base);
+  if (It == Tracking.VMAs.end()) {
+    return Base;
+  }
+  uint64_t Cur = std::min(It->first + It->second.Length, End);
+  while (Cur < End) {
+    ++It;
+    if (It == Tracking.VMAs.end() || It->first != Cur) {
+      break;
+    }
+    Cur = std::min(It->first + It->second.Length, End);
+  }
+  return Cur;
+}
+
+static uint64_t WalkBackAmbiguousPrefix(const VMATracking::VMATracking& Tracking, uint64_t Base, uint64_t Limit, int HostProt,
+                                        bool ThreadReadImpliesExec, bool AnyReadImpliesExec) {
+  uint64_t Cur = Limit;
+  auto It = Tracking.VMAs.lower_bound(Cur);
+  while (Cur > Base && It != Tracking.VMAs.begin()) {
+    --It;
+    const uint64_t VMABase = It->first;
+    const uint64_t VMAEnd = VMABase + It->second.Length;
+    if (VMAEnd <= Base) {
+      break;
+    }
+    if (!OldVMACouldMatchHostProt(It->second, HostProt, ThreadReadImpliesExec, AnyReadImpliesExec)) {
+      break;
+    }
+    Cur = std::max(Base, VMABase);
+  }
+  return Cur;
+}
+
+static KernelQueryResult
+QueryChangedPrefixWithProcmapIoctl(int MapsFD, uint64_t Start, uint64_t End, int HostProt, bool ThreadReadImpliesExec, bool& Unsupported) {
+  Unsupported = false;
+  uint64_t Cur = Start;
+  while (Cur < End) {
+    procmap_query Query {};
+    Query.size = sizeof(Query);
+    Query.query_flags = 0; // Exact covering VMA only; ENOENT on holes.
+    Query.query_addr = Cur;
+
+    int Ret;
+    do {
+      Ret = ::ioctl(MapsFD, PROCMAP_QUERY, &Query);
+    } while (Ret == -1 && errno == EINTR);
+
+    if (Ret == -1) {
+      if (errno == ENOENT) {
+        return {true, Cur, true};
+      }
+      if (errno == ENOTTY || errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP) {
+        Unsupported = true;
+      }
+      return {false, Start, false};
+    }
+
+    const bool R = (Query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
+    const bool W = (Query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
+    const bool X = (Query.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE) != 0;
+    if (!HostProtMatchesKernel(HostProt, ThreadReadImpliesExec, R, W, X)) {
+      return {true, Cur, false};
+    }
+
+    if (Query.vma_end <= Cur) {
+      return {false, Start, false};
+    }
+    Cur = std::min<uint64_t>(Query.vma_end, End);
+  }
+  return {true, Cur, false};
+}
+
+static KernelQueryResult QueryChangedPrefixFromProcMaps(int MapsFD, uint64_t Start, uint64_t End, int HostProt, bool ThreadReadImpliesExec) {
+  uint64_t Cur = Start;
+  bool StoppedAtHole = false;
+  char Buf[4096];
+  char LinePrefix[128];
+  size_t PrefixLen = 0;
+  bool SkippingToNewline = false;
+
+  auto ProcessLine = [&](std::string_view Line) -> bool {
+    uint64_t VMAStart = 0;
+    uint64_t VMAEnd = 0;
+    const char* Ptr = Line.data();
+    const char* LineEnd = Line.data() + Line.size();
+    auto [DashPtr, EC1] = std::from_chars(Ptr, LineEnd, VMAStart, 16);
+    if (EC1 != std::errc {} || DashPtr == Ptr || DashPtr >= LineEnd || *DashPtr != '-') {
+      return true;
+    }
+    auto [SpacePtr, EC2] = std::from_chars(DashPtr + 1, LineEnd, VMAEnd, 16);
+    if (EC2 != std::errc {} || SpacePtr == DashPtr + 1 || SpacePtr + 4 > LineEnd || *SpacePtr != ' ') {
+      return true;
+    }
+
+    if (VMAEnd <= Cur) {
+      return true;
+    }
+    if (VMAStart > Cur) {
+      StoppedAtHole = true;
+      return false;
+    }
+
+    const bool R = SpacePtr[1] == 'r';
+    const bool W = SpacePtr[2] == 'w';
+    const bool X = SpacePtr[3] == 'x';
+    if (!HostProtMatchesKernel(HostProt, ThreadReadImpliesExec, R, W, X)) {
+      return false;
+    }
+
+    Cur = std::min<uint64_t>(VMAEnd, End);
+    return Cur < End;
+  };
+
+  for (;;) {
+    ssize_t N;
+    do {
+      N = ::read(MapsFD, Buf, sizeof(Buf));
+    } while (N == -1 && errno == EINTR);
+
+    if (N < 0) {
+      return {false, Start, false};
+    }
+    if (N == 0) {
+      if (!SkippingToNewline && PrefixLen > 0) {
+        if (!ProcessLine(std::string_view(LinePrefix, PrefixLen))) {
+          return {true, Cur, StoppedAtHole};
+        }
+      }
+      break;
+    }
+
+    size_t Pos = 0;
+    const size_t Count = static_cast<size_t>(N);
+    while (Pos < Count) {
+      if (SkippingToNewline) {
+        const char* NL = static_cast<const char*>(std::memchr(Buf + Pos, '\n', Count - Pos));
+        if (!NL) {
+          Pos = Count;
+          break;
+        }
+        Pos = static_cast<size_t>(NL - Buf) + 1;
+        SkippingToNewline = false;
+        PrefixLen = 0;
+        continue;
+      }
+
+      const char* NL = static_cast<const char*>(std::memchr(Buf + Pos, '\n', Count - Pos));
+      const size_t ChunkEnd = NL ? static_cast<size_t>(NL - Buf) : Count;
+      const size_t ChunkLen = ChunkEnd - Pos;
+      const size_t CopyLen = std::min(ChunkLen, sizeof(LinePrefix) - PrefixLen);
+      std::memcpy(LinePrefix + PrefixLen, Buf + Pos, CopyLen);
+      PrefixLen += CopyLen;
+
+      if (NL) {
+        if (!ProcessLine(std::string_view(LinePrefix, PrefixLen))) {
+          return {true, Cur, StoppedAtHole};
+        }
+        PrefixLen = 0;
+        Pos = ChunkEnd + 1;
+      } else {
+        if (PrefixLen == sizeof(LinePrefix)) {
+          if (!ProcessLine(std::string_view(LinePrefix, PrefixLen))) {
+            return {true, Cur, StoppedAtHole};
+          }
+          PrefixLen = 0;
+          SkippingToNewline = true;
+        }
+        Pos = Count;
+      }
+    }
+  }
+
+  return {true, Cur, Cur < End};
+}
+
+// Linux mprotect applies changes VMA by VMA and stops on the first failing VMA or hole,
+// leaving earlier VMAs in [Base, End) already changed. Determine the tracked prefix that
+// actually changed after a failed host mprotect.
+static uint64_t FindPartialMprotectChangedEnd(const VMATracking::VMATracking& Tracking, uint64_t Base, uint64_t End, uint64_t TrackedEnd,
+                                              int HostProt, int Err, bool ThreadReadImpliesExec, bool AnyReadImpliesExec) {
+  static std::atomic<bool> ProcmapQueryUnsupported {false};
+
+  KernelQueryResult Res {false, Base, false};
+  int MapsFD = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (MapsFD >= 0) {
+    if (!ProcmapQueryUnsupported.load(std::memory_order_relaxed)) {
+      bool Unsupported = false;
+      Res = QueryChangedPrefixWithProcmapIoctl(MapsFD, Base, End, HostProt, ThreadReadImpliesExec, Unsupported);
+      if (Unsupported) {
+        ProcmapQueryUnsupported.store(true, std::memory_order_relaxed);
+        Res = QueryChangedPrefixFromProcMaps(MapsFD, Base, End, HostProt, ThreadReadImpliesExec);
+      }
+    } else {
+      Res = QueryChangedPrefixFromProcMaps(MapsFD, Base, End, HostProt, ThreadReadImpliesExec);
+    }
+    ::close(MapsFD);
+  }
+
+  if (!Res.Ok) {
+    // Fallback if /proc/self/maps could not be opened or read (e.g. EMFILE or no /proc):
+    // for ENOMEM with a known tracked hole, assume the contiguous tracked prefix changed.
+    return (Err == ENOMEM && TrackedEnd < End) ? TrackedEnd : Base;
+  }
+
+  const uint64_t ClampedEnd = std::min(Res.ChangedEnd, TrackedEnd);
+  // Because mprotect failed, the entire range cannot have succeeded, and a hole only explains ENOMEM.
+  // Also, EPERM (e.g. mseal) can reject a VMA whose host permissions already matched HostProt before
+  // reaching any later mismatched VMA. Walk back over tracked VMAs whose pre-call host permissions
+  // could already have matched HostProt.
+  const bool Ambiguous = (Res.ChangedEnd == End && TrackedEnd == End) || (Res.StoppedAtHole && Err != ENOMEM) || Err == EPERM;
+  if (Ambiguous) {
+    return WalkBackAmbiguousPrefix(Tracking, Base, ClampedEnd, HostProt, ThreadReadImpliesExec, AnyReadImpliesExec);
+  }
+  return ClampedEnd;
+}
+
 uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot) {
-  uint64_t Result {};
+  const auto Base = reinterpret_cast<uint64_t>(addr);
+  const int HostProt = HostProtection(prot);
 
   // The decoder reads guest code only from pages QueryGuestExecutableRange allows. A block covering any other page depends on
   // that page only being unable to run: an entry there raises SIGSEGV, and an instruction stops before it. So invalidation
@@ -777,16 +1074,38 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
   };
   bool Invalidate = EnableCodeCaching || Decodable(VMATracking::VMAProt::fromProt(prot));
 
+  int Err = 0;
+  uint64_t ChangedLen = 0;
+
   {
     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
-    Result = ::mprotect(addr, len, HostProtection(prot));
+    const int Result = ::mprotect(addr, len, HostProt);
     if (Result == -1) {
-      return -errno;
+      Err = errno;
     }
 
-    const auto Base = reinterpret_cast<uint64_t>(addr);
-    for (auto It = VMATracking.VMAs.lower_bound(Base + FEXCore::AlignUp(len, FEXCore::Utils::FEX_PAGE_SIZE));
-         !Invalidate && It != VMATracking.VMAs.begin();) {
+    const uint64_t AlignedLen = FEXCore::AlignUp(len, FEXCore::Utils::FEX_PAGE_SIZE);
+    if (Err == 0) {
+      ChangedLen = AlignedLen;
+    } else if (len != 0 && (Base & (FEXCore::Utils::FEX_PAGE_SIZE - 1)) == 0 && AlignedLen != 0 && Base + AlignedLen > Base &&
+               Err != EINTR && (prot & (PROT_GROWSDOWN | PROT_GROWSUP)) != (PROT_GROWSDOWN | PROT_GROWSUP) &&
+               !(Err == EINVAL && (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)))) {
+      const uint64_t End = Base + AlignedLen;
+      const uint64_t TrackedEnd = ContiguousTrackedPrefixEnd(VMATracking, Base, End);
+      if (TrackedEnd > Base) {
+        const bool ThreadReadImpliesExec =
+          Thread && (FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->persona & READ_IMPLIES_EXEC);
+        const uint64_t ChangedEnd =
+          FindPartialMprotectChangedEnd(VMATracking, Base, End, TrackedEnd, HostProt, Err, ThreadReadImpliesExec, ReadImpliesExec);
+        ChangedLen = ChangedEnd - Base;
+      }
+    }
+
+    if (ChangedLen == 0) {
+      return Err ? -Err : 0;
+    }
+
+    for (auto It = VMATracking.VMAs.lower_bound(Base + ChangedLen); !Invalidate && It != VMATracking.VMAs.begin();) {
       --It;
       if (It->first + It->second.Length <= Base) {
         break;
@@ -794,14 +1113,14 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
       Invalidate = Decodable(It->second.Prot);
     }
 
-    TrackMprotect(Thread, addr, len, prot);
+    TrackMprotect(Thread, addr, ChangedLen, prot);
     if (prot & PROT_WRITE) {
-      ProtectNewWritableAliases(Thread, reinterpret_cast<uint64_t>(addr), len);
+      ProtectNewWritableAliases(Thread, Base, ChangedLen);
     }
   }
 
   if (Invalidate) {
-    InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), FEXCore::AlignUp(len, FEXCore::Utils::FEX_PAGE_SIZE), false);
+    InvalidateCodeRangeIfNecessary(Thread, Base, ChangedLen, false);
   }
 
   // Prepare for delayed code cache load after ld/Wine is done applying relocations.
@@ -812,7 +1131,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
   if (EnableCodeCaching && (prot & PROT_EXEC) && (prot & PROT_WRITE) == 0) {
     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
 
-    auto VMAEntry = VMATracking.FindVMAEntry(reinterpret_cast<uint64_t>(addr));
+    auto VMAEntry = VMATracking.FindVMAEntry(Base);
     auto Resource = VMAEntry != VMATracking.VMAs.end() ? VMAEntry->second.Resource : nullptr;
     if (Resource && Resource->MappedFile && Resource->RequiresDelayedCacheLoad) {
       Resource->RequiresDelayedCacheLoad = false;
@@ -834,7 +1153,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
     }
   }
 
-  return Result;
+  return Err ? -Err : 0;
 }
 
 uint64_t SyscallHandler::GuestShmat(bool Is64Bit, FEXCore::Core::InternalThreadState* Thread, int shmid, const void* shmaddr, int shmflg) {
