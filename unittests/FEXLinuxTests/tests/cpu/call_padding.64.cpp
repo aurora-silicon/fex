@@ -24,9 +24,10 @@ call_padding_callee:
 )");
 
 // With 0 this takes the path around the call and returns 0. With 1 it makes the call and returns 1 from what follows it.
+// Aligned so the call ends at offset 10: a single NOP there doesn't pad to a 16-byte boundary.
 #define CALL_THEN(Name, Bytes)                      \
   extern "C" uint64_t Name(uint64_t);               \
-  __asm__(".text\n" #Name ":\n"                     \
+  __asm__(".text\n.balign 16\n" #Name ":\n"         \
           "  test rdi, rdi\n"                       \
           "  jz 1f\n"                               \
           "  call call_padding_callee\n" Bytes "\n" \
@@ -37,7 +38,9 @@ call_padding_callee:
           "  ret\n")
 
 CALL_THEN(call_then_code, "  mov ecx, 1\n");
-CALL_THEN(call_then_nop, ".byte 0x90\n");
+// .NET emits a lone NOP after calls that return, so FEX treats one that pads nothing as code.
+CALL_THEN(call_then_lone_nop, ".byte 0x90\n");
+CALL_THEN(call_then_nops, ".byte 0x90, 0x90\n");
 CALL_THEN(call_then_long_nop, ".byte 0x0F, 0x1F, 0x00\n");
 CALL_THEN(call_then_prefixed_nop, ".byte 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00\n");
 CALL_THEN(call_then_segment_nop, ".byte 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00\n");
@@ -103,17 +106,20 @@ TEST_CASE("What follows padding is translated when a call returns to it") {
   // Translate everything Measure runs other than what follows the calls.
   (void)Measure(Stats, call_padding_callee);
   (void)Measure(Stats, call_padding_callee);
-  for (auto Function : {call_then_code, call_then_nop, call_then_long_nop, call_then_prefixed_nop, call_then_segment_nop, call_then_int3}) {
+  for (auto Function : {call_then_code, call_then_lone_nop, call_then_nops, call_then_long_nop, call_then_prefixed_nop,
+                        call_then_segment_nop, call_then_int3}) {
     REQUIRE(Function(0) == 0);
   }
 
-  const auto Code = Measure(Stats, call_then_code);
-  CHECK(Code.Returned == 1);
-  if (Stats) {
-    CHECK(Code.Compiles == 0);
+  for (auto Function : {call_then_code, call_then_lone_nop}) {
+    const auto Code = Measure(Stats, Function);
+    CHECK(Code.Returned == 1);
+    if (Stats) {
+      CHECK(Code.Compiles == 0);
+    }
   }
 
-  for (auto Function : {call_then_nop, call_then_long_nop, call_then_prefixed_nop, call_then_segment_nop}) {
+  for (auto Function : {call_then_nops, call_then_long_nop, call_then_prefixed_nop, call_then_segment_nop}) {
     const auto Padded = Measure(Stats, Function);
     CHECK(Padded.Returned == 1);
     if (Stats) {
