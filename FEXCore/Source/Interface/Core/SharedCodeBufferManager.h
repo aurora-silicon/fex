@@ -273,8 +273,8 @@ public:
   // Take ownership of all generations replaced since the last RetireOldCodeBuffers call.
   fextl::vector<fextl::shared_ptr<CodeBuffer>> TakeReplaced();
 
-  // Set whenever a new generation replaces an existing one. Consumed by ContextImpl::RetireOldCodeBuffers,
-  // which runs outside of the compile path's shared CodeInvalidationMutex section.
+  // Set whenever a new generation replaces an existing one. Consumed by ContextImpl::CompileBlock, which has
+  // ContextImpl::RetireOldCodeBuffers run on an internal thread.
   std::atomic<bool> RetirePending {false};
 
   // Returns the latest CodeBuffer without allocating one. May be nullptr before the first allocation.

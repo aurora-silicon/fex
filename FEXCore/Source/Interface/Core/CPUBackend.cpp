@@ -345,6 +345,13 @@ namespace CPU {
     return (Address >= BufferPtr && Address < LastPageAddr);
   }
 
+  void CPUBackend::UpdateCodeBuffer() {
+    if (CheckCodeBufferUpdate()) {
+      Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+      ThreadState->LookupCache->MoveToGuestToHostMap(*CurrentCodeBuffer->LookupCache);
+    }
+  }
+
   bool CPUBackend::IsAddressInCurrentCodeBuffer(uintptr_t Address) const {
     return CurrentCodeBuffer && CheckCodeBuffer(*CurrentCodeBuffer, Address);
   }

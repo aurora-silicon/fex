@@ -7,6 +7,8 @@ set(TESTS
   CallReturnNopPadding
   CodeBufferAlignment
   ColdBranchStubs
+  CodeBufferCarry
+  CodeBufferMove
   CompactedEFLAGS
   DiskCache
   ExtendedVolatileMetadata
@@ -19,6 +21,7 @@ set(TESTS
   HotSMCPageTracker
   InterruptableConditionVariable
   LazyAFP
+  LookupCacheL1
   MemoryNotifyLock
   PatchableDataMasks
   RegisterAllocationSpillSlots
@@ -67,9 +70,12 @@ target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCor
 target_include_directories(BlockStartBitmap PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CallReturnNopPadding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(CodeBufferCarry PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(CodeBufferMove PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

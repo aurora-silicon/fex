@@ -93,7 +93,24 @@ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
   AllocateOffset = 0;
 }
 
-void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddress, uint64_t HostCode) {
+void LookupCache::GrowL1Table(LookupCacheEntry* Entries, size_t Size) {
+  for (size_t i = 0; i < Size; ++i) {
+    if (HashL1Index(Entries[i].GuestCode) & Size) {
+      Entries[i + Size] = Entries[i];
+      Entries[i] = {};
+    }
+  }
+}
+
+void LookupCache::ShrinkL1Table(LookupCacheEntry* Entries, size_t Size) {
+  for (size_t i = 0; i < Size; ++i) {
+    if (Entries[i + Size].GuestCode && !Entries[i].GuestCode) {
+      Entries[i] = Entries[i + Size];
+    }
+  }
+}
+
+void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread) {
   // If host pointer was found in L2 or L3, then add it to the counter.
   // Keeping track not L1 misses, but specifically L2/L3 hits.
   ++L2L3CacheHits;
@@ -136,8 +153,9 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
   // If larger than the sample period then check if we need to increase L1 cache size.
   if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
     if (CurrentL1Entries < MAX_L1_ENTRIES) {
-      // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
-      FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
+      // Dropping the entries instead would send this thread back for its whole working set, through the lookup locks that every
+      // other thread takes too. The upper half is empty: shrinking clears it.
+      GrowL1Table(reinterpret_cast<LookupCacheEntry*>(L1Pointer), CurrentL1Entries);
 
       CurrentL1Entries <<= 1;
       L1PointerMask = CurrentL1Entries - 1;
@@ -145,14 +163,13 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
       // Update the thread's L1 pointer mask to increase how much cache it uses.
       // Since we're in C-code, this is safe to update here.
       Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
-
-      // If L1 was just grown and cleared, re-insert our cached entry.
-      AddL1Entry(GuestAddress, HostCode);
     }
   } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
     if (CurrentL1Entries > MIN_L1_ENTRIES) {
       CurrentL1Entries >>= 1;
       L1PointerMask = CurrentL1Entries - 1;
+
+      ShrinkL1Table(reinterpret_cast<LookupCacheEntry*>(L1Pointer), CurrentL1Entries);
 
       // Madvise the entries that we are dropping. Gives the memory back to the OS.
       LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
@@ -195,13 +212,13 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   DropReusableBlocks(lk);
 }
 
-void GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReuse) {
-  // Sever every recorded link so that each block exit of this generation returns to the dispatcher.
-  // This is the same patching that ::Erase performs on SMC invalidation, applied to all links at once.
+fextl::vector<GuestToHostMap::RecordedLink> GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReuse) {
+  fextl::vector<RecordedLink> Links;
   {
     std::lock_guard LinksLk(BlockLinksLock);
+    Links.reserve(BlockLinks->size());
     for (auto& [Tag, Delinker] : *BlockLinks) {
-      Delinker(Tag.HostLink);
+      Links.emplace_back(Tag.HostLink, Delinker);
     }
 
     // The map and all of its nodes live in the monotonic arena. Nothing references them anymore,
@@ -210,17 +227,19 @@ void GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk, bool KeepForReu
     BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
   }
 
-  // No block of this generation may be found through L3 anymore. Delinked, its blocks can still be copied elsewhere.
+  // No block of this generation may be found through L3 anymore. Once delinked, its blocks can still be copied elsewhere.
   if (KeepForReuse) {
     ReuseBlockList = std::move(BlockList);
     ReuseCodePages = std::move(CodePages);
     ReuseBlocks = std::move(Blocks);
+    ReuseBlocksLinked = !Links.empty();
   } else {
     DropReusableBlocks(lk);
   }
   BlockList.clear();
   CodePages.clear();
   Blocks.clear();
+  return Links;
 }
 
 } // namespace FEXCore

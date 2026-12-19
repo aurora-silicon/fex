@@ -19,7 +19,7 @@ uintptr_t ContextImpl::LookupBlockNoFP(FEXCore::Core::CpuStateFrame* Frame, uint
   }
 
   // If a CodeBuffer generation switch is pending retirement, fall back to CompileBlock
-  // so RetireOldCodeBuffers runs at the safe point without locks held.
+  // so that it queues RetireOldCodeBuffers.
   if (RetirePending.load(std::memory_order_acquire)) [[unlikely]] {
     return 0;
   }

@@ -40,6 +40,7 @@ struct InternalThreadState;
 }
 namespace FEXCore::Context {
 struct ExitFunctionLinkData;
+using BlockDelinkerFunc = void (*)(ExitFunctionLinkData* Record);
 }
 namespace FEXCore::IR {
 class RegisterAllocationPass;
@@ -57,6 +58,9 @@ public:
 
   [[nodiscard]]
   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
+  // Patches the exit of Record, in a copy of its block that hasn't run yet, to branch to HostCode, as linking it on its first run
+  // would, and returns its delinker. The caller clears the instruction cache of the patched code and records the link.
+  static FEXCore::Context::BlockDelinkerFunc LinkBlockExit(FEXCore::Context::ExitFunctionLinkData* Record, uintptr_t HostCode);
 
   void ClearCache() override;
 

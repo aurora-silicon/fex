@@ -167,7 +167,7 @@ TEST_CASE("Running code survives a full code buffer") {
 
   // Code that changes after the buffer its translation is in was replaced must not come back. Translate the working set in this
   // buffer, fill it without running that code, then change every function before it runs again. A canary that runs after each
-  // batch shows when the buffer was replaced: it is copied over then.
+  // batch shows when the buffer was replaced: it is copied over then, when it runs or ahead of that.
   auto Canary = MapCode(4096);
   WriteFunction(Canary, 12345, HotLength);
   RunHot();
@@ -176,8 +176,8 @@ TEST_CASE("Running code survives a full code buffer") {
   const auto BytesBeforeFill = SumStat(JITBytesOffset);
   bool CanaryCopied = false;
   while (!CanaryCopied && SumStat(JITBytesOffset) - BytesBeforeFill < 128 * 1024 * 1024) {
-    RunColdBatch();
     const auto Before = SumStat(JITReuseCountOffset);
+    RunColdBatch();
     WrongResults += Call(Canary) != Expected(12345, HotLength);
     CanaryCopied = SumStat(JITReuseCountOffset) != Before;
   }

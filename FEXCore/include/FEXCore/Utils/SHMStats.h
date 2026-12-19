@@ -75,7 +75,7 @@ struct ThreadStats {
   // Host code bytes emitted by the JIT
   uint64_t AccumulatedJITBytes;
 
-  // Blocks copied from a retired code buffer instead of compiled again
+  // Blocks copied from a retired code buffer instead of compiled again, on demand or carried over ahead of time
   uint64_t AccumulatedJITReuseCount;
   uint64_t Padding;
 };

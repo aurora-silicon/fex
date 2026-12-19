@@ -153,6 +153,19 @@ namespace CPU {
     [[nodiscard]]
     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
 
+    // Moves this thread to the newest generation and its lookup data, if there is a newer one, keeping what its caches hold there.
+    // Requires CodeInvalidationMutex to be held.
+    void UpdateCodeBuffer();
+
+    // Moves this thread to the newest generation if its current one was retired, so that it looks code up where the newest one has
+    // it (including what RetireOldCodeBuffers carried over) instead of copying or compiling it again. Requires CodeInvalidationMutex
+    // to be held.
+    void LeaveRetiredCodeBuffer() {
+      if (CurrentCodeBuffer->Retired) {
+        UpdateCodeBuffer();
+      }
+    }
+
   protected:
     // Max spill slot size in bytes. We need at most 32 bytes
     // to be able to handle a 256-bit vector store to a slot.

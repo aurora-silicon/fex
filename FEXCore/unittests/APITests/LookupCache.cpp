@@ -115,7 +115,10 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
       CHECK(Map.Erase(0x1000 + i * 16, WLk));
     }
     CHECK(DelinkCount.load() == 64);
-    Map.Retire(WLk, false);
+    // Retire hands the links back for the caller to sever
+    for (auto [Record, Delinker] : Map.Retire(WLk, false)) {
+      Delinker(Record);
+    }
   }
   CHECK(DelinkCount.load() == 128);
 }
