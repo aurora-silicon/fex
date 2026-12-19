@@ -142,6 +142,8 @@ public:
   // NtUnmapViewOfSection before-hook. Non-executable, non-image views that do not intersect tracked
   // executable memory stay on the shared OrderMutex fast path (blocking concurrent Protect/MapView/DEP
   // changes until EndUnmap) without acquiring ThreadMutex or CodeInvalidationMutex exclusively.
+  // shortcut: a NoExec block that another thread compiles inside the view while it is unmapped on this path survives
+  // the unmap; recheck the section in EndUnmap if a guest is ever seen executing a view another thread unmaps.
   template<typename TrackerT, typename OnExclusiveLockedFn>
   Mode BeginUnmap(TrackerT& Tracker, uint64_t Address, OnExclusiveLockedFn&& OnExclusiveLocked) {
     OrderMutex.lock_shared();

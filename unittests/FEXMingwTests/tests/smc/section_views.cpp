@@ -102,6 +102,30 @@ TEST_CASE("An unmapped executable view leaves nothing behind at its address") {
   RemoveVectoredExceptionHandler(Handler);
 }
 
+TEST_CASE("An executable view runs where freed memory faulted") {
+  auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
+  HANDLE Section = NewSection();
+  REQUIRE(Section);
+  auto* RW = MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, 0);
+  REQUIRE(RW);
+
+  auto* X = VirtualAlloc(nullptr, ViewSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  REQUIRE(X);
+  FaultAddress = X;
+  WriteReturn(X, 1);
+  CHECK(reinterpret_cast<Fn>(X)() == Faulted);
+  REQUIRE(VirtualFree(X, 0, MEM_RELEASE));
+
+  WriteReturn(RW, 2);
+  REQUIRE(MapViewOfFileEx(Section, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, X) == X);
+  CHECK(reinterpret_cast<Fn>(X)() == 2);
+  UnmapViewOfFile(X);
+
+  UnmapViewOfFile(RW);
+  CloseHandle(Section);
+  RemoveVectoredExceptionHandler(Handler);
+}
+
 TEST_CASE("Unmapping an executable view while another thread runs it") {
   auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
   HANDLE Section = NewSection();

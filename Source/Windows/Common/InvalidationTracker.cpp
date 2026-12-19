@@ -92,7 +92,7 @@ bool InvalidationTracker::IntersectsExecutable(uint64_t Address, uint64_t Size) 
   const auto AlignedSize = std::max(Size, (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK);
 
   std::shared_lock Lock(IntervalsLock);
-  return XIntervals.Intersect({AlignedBase, AlignedBase + AlignedSize});
+  return XIntervals.Intersect({AlignedBase, AlignedBase + AlignedSize}) || RefusedIntervals.Intersect({AlignedBase, AlignedBase + AlignedSize});
 }
 
 bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot) {
@@ -187,6 +187,9 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
   }
 
   DEPDisabled = DisableDEP;
+
+  // All code is invalidated below.
+  RefusedIntervals.Clear();
 
   if (DisableDEP) {
     DEPPromotedIntervals.Clear();
@@ -327,6 +330,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     InlineSMCIntervals.Remove({SectionBase, SectionBase + SectionSize});
     SMCFaultTracker.ClearRange(SectionBase, SectionBase + SectionSize);
     DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+    RefusedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     UnmappingSection = {SectionBase, SectionBase + SectionSize};
   }
   InvalidateIntervalInternalLocked(SectionBase, SectionSize);
@@ -366,6 +370,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     InlineSMCIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     SMCFaultTracker.ClearRange(AlignedBase, AlignedBase + AlignedSize);
     DEPPromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+    RefusedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
   }
   InvalidateIntervalInternalLocked(AlignedBase, AlignedSize);
 }
@@ -437,15 +442,22 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
   if (Address >= UnmappingSection.Offset && Address < UnmappingSection.End) {
     return {};
   }
+  // The decoder caches a NoExec block for a refused address. Mapping a view raises no notification to drop it,
+  // so it must be dropped when the memory is freed or unmapped, even on the fast paths for non-executable memory.
+  const auto Refuse = [&]() -> FEXCore::HLE::ExecutableRangeInfo {
+    const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+    RefusedIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
+    return {};
+  };
   MEMORY_BASIC_INFORMATION Info;
   if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info)) || Info.State != MEM_COMMIT || Info.Type != MEM_MAPPED ||
       (Info.Protect & PAGE_GUARD)) {
-    return {};
+    return Refuse();
   }
 
   const auto Base = reinterpret_cast<uint64_t>(Info.BaseAddress);
   if (!InsertIfExecutableLocked({Base, Base + Info.RegionSize}, Info.Protect)) {
-    return {};
+    return Refuse();
   }
   return QueryExecutableRangeLocked(Address);
 }
