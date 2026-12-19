@@ -52,7 +52,8 @@ public:
 
   // Whether memory with protection Prot is executable to the decoder (any readable memory with DEP disabled).
   bool IsExecutableProt(ULONG Prot);
-  // Whether any part of the range is executable to the decoder, and so may have translated code or a decoder cache entry.
+  // Whether any part of the range is executable to the decoder or was refused to it, and so may have translated code,
+  // a NoExec block or a decoder cache entry.
   bool IntersectsExecutable(uint64_t Address, uint64_t Size);
 
 private:
@@ -97,6 +98,8 @@ private:
   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
   bool DEPDisabled {false};                             // Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
+  // Pages QueryExecutableRange refused, which may hold NoExec blocks until freed. Protected by IntervalsLock
+  FEXCore::IntervalList<uint64_t> RefusedIntervals;
   // The section an in-flight NtUnmapViewOfSection removes; callers serialise unmaps. Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t>::Interval UnmappingSection {};
 
