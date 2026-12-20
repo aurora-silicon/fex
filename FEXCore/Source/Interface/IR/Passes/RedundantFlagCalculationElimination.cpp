@@ -1752,10 +1752,11 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     }
     const uint32_t Gen = VecScratch.Gen;
 
-    // Step 1: Backward scan to check if this block has any VOr/VXor candidates
+    // Step 1: Backward scan to check if this block has any vector candidates
     // and to mark FPR StoreRegister nodes that are overwritten before any fault
     // or block exit along with their exact intra-block LoadRegister read count.
     bool HasCandidate = false;
+    bool HasMultiply = false;
     uint32_t KilledMask = 0;
     std::array<OpSize, 32> KilledSize {};
     std::array<uint32_t, 32> ReadsAfter {};
@@ -1766,9 +1767,10 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       const IROps OpCode = IROp->Op;
       const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
 
-      if (OpCode == OP_VOR || OpCode == OP_VXOR) {
+      if (OpCode == OP_VOR || OpCode == OP_VXOR || (HasMultiply && OpCode == OP_VDUPELEMENT)) {
         HasCandidate = true;
       }
+      HasMultiply |= OpCode == OP_VFMUL || OpCode == OP_VFMLA || OpCode == OP_VMUL;
 
       if (OpCode == OP_STOREREGISTER) {
         const auto Phys = PhysicalRegister(CodeNode);
@@ -1803,7 +1805,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     }
 
     // Step 2: Forward scan tracking local FPR values and canonical equivalences,
-    // folding both direct-SSA and killed-FPR-register bitwise chains.
+    // folding both direct-SSA and killed-FPR-register chains.
     struct FPRSlot {
       Ref Val = nullptr;
       Ref Store = nullptr;
@@ -1936,12 +1938,50 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         continue;
       }
 
-      if (OpCode == OP_VAND || OpCode == OP_VANDN) {
+      if (OpCode == OP_VAND || OpCode == OP_VANDN || OpCode == OP_VDUPELEMENT) {
         if (ID < OrigSSACount) {
           VecScratch.Stamp[ID] = Gen;
           VecScratch.CanonOf[ID] = CodeNode;
           VecScratch.LoadVal[ID] = nullptr;
           VecScratch.LoadStore[ID] = nullptr;
+        }
+        It = Next;
+        continue;
+      }
+
+      // AArch64 can read one element of the second multiplicand directly. Keep FP operand
+      // order (NaN selection) and never contract separate guest multiply/add instructions.
+      if ((OpCode == OP_VFMUL || OpCode == OP_VFMLA || OpCode == OP_VMUL) && IROp->Size == OpSize::i128Bit &&
+          (IROp->ElementSize == OpSize::i32Bit || (OpCode != OP_VMUL && IROp->ElementSize == OpSize::i64Bit))) {
+        auto TryFoldElement = [&](unsigned LaneArg) {
+          MatchedInner Dup {};
+          if (!MatchLocalSingleUse(IROp->Args[LaneArg], OP_VDUPELEMENT, OpSize::i128Bit, Dup) || Dup.Op->ElementSize != IROp->ElementSize) {
+            return false;
+          }
+          const auto* Broadcast = Dup.Op->C<IROp_VDupElement>();
+          const auto Index = Broadcast->Index;
+          if (Index >= 16 / OpSizeToSize(IROp->ElementSize)) {
+            return false;
+          }
+
+          Ref Vector = CurrentIR.GetNode(IROp->Args[1 - LaneArg]);
+          Ref Source = CurrentIR.GetNode(Broadcast->Vector);
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref Result;
+          if (OpCode == OP_VFMLA) {
+            Result = IREmit->_VFMLAElement(IROp->ElementSize, Vector, Source, CurrentIR.GetNode(IROp->Args[2]), Index);
+          } else if (OpCode == OP_VFMUL) {
+            Result = IREmit->_VFMulElement(IROp->ElementSize, Vector, Source, Index);
+          } else {
+            Result = IREmit->_VMulElement(Vector, Source, Index);
+          }
+          IREmit->ReplaceUsesWithAfter(CodeNode, Result, CurrentIR.at(CodeNode));
+          IREmit->Remove(CodeNode);
+          RemoveInner(Dup);
+          return true;
+        };
+        if (!TryFoldElement(1) && OpCode == OP_VMUL) {
+          TryFoldElement(0);
         }
         It = Next;
         continue;

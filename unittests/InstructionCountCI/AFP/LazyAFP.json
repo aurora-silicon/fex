@@ -118,6 +118,46 @@
         "fmul s16, s16, s18",
         "fmin s16, s16, s19"
       ]
+    },
+    "Indexed FMUL activates AFP": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "pshufd xmm0, xmm1, 0x55",
+        "vmulps xmm0, xmm2, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w0, [x28, #3616]",
+        "cbz w0, #+0x14",
+        "fmul v16.4s, v18.4s, v17.s[1]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "Indexed FMLA activates AFP": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vshufps xmm2, xmm1, xmm1, 0xff",
+        "vfmadd213ps xmm2, xmm5, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w0, [x28, #3616]",
+        "cbz w0, #+0x18",
+        "mov v18.16b, v19.16b",
+        "fmla v18.4s, v21.4s, v17.s[3]",
+        "stp xzr, xzr, [x28, #224]"
+      ]
+    },
+    "Indexed integer multiply leaves AFP alone": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "pshufd xmm0, xmm1, 0xaa",
+        "pmulld xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "mul v16.4s, v18.4s, v17.s[2]"
+      ]
     }
   }
 }

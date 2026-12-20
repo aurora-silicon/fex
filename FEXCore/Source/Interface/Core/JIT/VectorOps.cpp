@@ -4616,6 +4616,36 @@ DEF_OP(VFCADD) {
   }
 }
 
+DEF_OP(VMulElement) {
+  const auto Op = IROp->C<IR::IROp_VMulElement>();
+  mul(ARMEmitter::SubRegSize::i32Bit, GetVReg(Node).Q(), GetVReg(Op->Vector1).Q(), GetVReg(Op->Vector2).Q(), Op->Index);
+}
+
+DEF_OP(VFMulElement) {
+  EnsureAFPActive();
+  const auto Op = IROp->C<IR::IROp_VFMulElement>();
+  fmul(ConvertSubRegSize248(IROp), GetVReg(Node).Q(), GetVReg(Op->Vector1).Q(), GetVReg(Op->Vector2).Q(), Op->Index);
+}
+
+DEF_OP(VFMLAElement) {
+  EnsureAFPActive();
+  const auto Op = IROp->C<IR::IROp_VFMLAElement>();
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  // FMLA reads its destination. Don't overwrite either multiplicand when seeding the accumulator.
+  const auto Acc = Dst != Addend && (Dst == Vector1 || Dst == Vector2) ? VTMP1 : Dst;
+  if (Acc != Addend) {
+    mov(Acc.Q(), Addend.Q());
+  }
+  fmla(ConvertSubRegSize248(IROp), Acc.Q(), Vector1.Q(), Vector2.Q(), Op->Index);
+  if (Dst != Acc) {
+    mov(Dst.Q(), Acc.Q());
+  }
+}
+
 DEF_OP(VFMLA) {
   ///< Dest = (Vector1 * Vector2) + Addend
   // Matches:

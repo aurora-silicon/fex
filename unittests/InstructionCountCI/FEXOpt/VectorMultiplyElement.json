@@ -1,0 +1,236 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 62
+  },
+  "Instructions": {
+    "SSE matrix times vector, all four lanes": {
+      "x86InstructionCount": 12,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "pshufd xmm0, xmm4, 0",
+        "mulps xmm5, xmm0",
+        "pshufd xmm0, xmm4, 0x55",
+        "mulps xmm6, xmm0",
+        "addps xmm5, xmm6",
+        "pshufd xmm0, xmm4, 0xaa",
+        "mulps xmm7, xmm0",
+        "addps xmm5, xmm7",
+        "pshufd xmm0, xmm4, 0xff",
+        "mulps xmm8, xmm0",
+        "addps xmm5, xmm8",
+        "movaps xmm0, xmm5"
+      ],
+      "ExpectedArm64ASM": [
+        "fmul v21.4s, v21.4s, v20.s[0]",
+        "fmul v22.4s, v22.4s, v20.s[1]",
+        "fadd v21.4s, v21.4s, v22.4s",
+        "fmul v23.4s, v23.4s, v20.s[2]",
+        "fadd v21.4s, v21.4s, v23.4s",
+        "fmul v24.4s, v24.4s, v20.s[3]",
+        "fadd v21.4s, v21.4s, v24.4s",
+        "mov v16.16b, v21.16b"
+      ]
+    },
+    "AVX matrix times vector with fused accumulation": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "vpshufd xmm0,xmm4,0",
+        "vmulps xmm0,xmm5,xmm0",
+        "vpshufd xmm1,xmm4,0x55",
+        "vfmadd231ps xmm0,xmm6,xmm1",
+        "vpshufd xmm1,xmm4,0xaa",
+        "vfmadd231ps xmm0,xmm7,xmm1",
+        "vpshufd xmm1,xmm4,0xff",
+        "vfmadd231ps xmm0,xmm8,xmm1",
+        "vxorps xmm1,xmm1,xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v17.2d, #0x0",
+        "fmul v16.4s, v21.4s, v20.s[0]",
+        "fmla v16.4s, v22.4s, v20.s[1]",
+        "fmla v16.4s, v23.4s, v20.s[2]",
+        "fmla v16.4s, v24.4s, v20.s[3]",
+        "stp q17, q17, [x28, #192]"
+      ]
+    },
+    "AVX2 each half selects its own lane": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vpshufd ymm0, ymm1, 0xff",
+        "vmulps ymm0, ymm2, ymm0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "fmul v16.4s, v18.4s, v17.s[3]",
+        "fmul v2.4s, v3.4s, v2.s[3]",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "PMULLD can commute the broadcast": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "pshufd xmm0, xmm1, 0xaa",
+        "pmulld xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "mul v16.4s, v18.4s, v17.s[2]"
+      ]
+    },
+    "MULPD high element": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "vpermilpd xmm3, xmm4, 3",
+        "vmulpd xmm3, xmm5, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "fmul v19.2d, v21.2d, v20.d[1]",
+        "stp xzr, xzr, [x28, #240]"
+      ]
+    },
+    "FMA destination aliases lane source": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vpshufd xmm0, xmm0, 0xaa",
+        "vfmadd213ps xmm0, xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v0.16b, v18.16b",
+        "fmla v0.4s, v17.4s, v16.s[2]",
+        "mov v16.16b, v0.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "FMA destination aliases vector": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "vpshufd xmm3, xmm4, 0x55",
+        "vfmadd132ps xmm0, xmm1, xmm3",
+        "vxorps xmm3, xmm3, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v19.2d, #0x0",
+        "mov v0.16b, v17.16b",
+        "fmla v0.4s, v16.4s, v20.s[1]",
+        "mov v16.16b, v0.16b",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "FMA double, addend already in destination": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vpermilpd xmm2, xmm3, 3",
+        "vfmadd231pd xmm0, xmm1, xmm2",
+        "vxorpd xmm2, xmm2, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v18.2d, #0x0",
+        "fmla v16.2d, v17.2d, v19.d[1]",
+        "stp xzr, xzr, [x28, #224]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "Keep FP order when broadcast is first": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pshufd xmm0, xmm1, 0xff",
+        "mulps xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "dup v16.4s, v17.s[3]",
+        "fmul v16.4s, v16.4s, v18.4s"
+      ]
+    },
+    "Keep a live broadcast": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pshufd xmm0, xmm1, 0x55",
+        "mulps xmm2, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "dup v16.4s, v17.s[1]",
+        "fmul v18.4s, v18.4s, v16.4s"
+      ]
+    },
+    "Keep a broadcast read twice": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "pshufd xmm0, xmm1, 0x55",
+        "mulps xmm2, xmm0",
+        "addps xmm3, xmm0",
+        "xorps xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "dup v16.4s, v17.s[1]",
+        "fmul v18.4s, v18.4s, v16.4s",
+        "fadd v19.4s, v19.4s, v16.4s",
+        "movi v16.2d, #0x0"
+      ]
+    },
+    "Keep a 64-bit broadcast used as 32-bit elements": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "pshufd xmm0, xmm1, 0x44",
+        "vmulps xmm0, xmm2, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "dup v16.2d, v17.d[0]",
+        "fmul v16.4s, v18.4s, v16.4s",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "Keep the broadcast visible across a faulting load": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "pshufd xmm0, xmm1, 0xaa",
+        "mov eax, [rdi]",
+        "vmulps xmm0, xmm2, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "dup v16.4s, v17.s[2]",
+        "ldr w4, [x11]",
+        "fmul v16.4s, v18.4s, v16.4s",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "Keep the original source when overwritten": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "pshufd xmm0, xmm1, 0xff",
+        "movaps xmm1, xmm3",
+        "vmulps xmm0, xmm2, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v2.16b, v17.16b",
+        "mov v17.16b, v19.16b",
+        "fmul v16.4s, v18.4s, v2.s[3]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    }
+  },
+  "Comment": [
+    "Select indexed ASIMD multiplies only for dead, single-use broadcasts of the matching element width."
+  ]
+}

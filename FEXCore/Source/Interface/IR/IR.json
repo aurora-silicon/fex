@@ -2470,6 +2470,31 @@
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },
+      "FPR = VFMulElement OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, u8:$Index": {
+        "Desc": ["Multiply Vector1 by Vector2[Index] without a separate broadcast."],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize",
+        "EmitValidation": [
+          "ElementSize == OpSize::i32Bit || ElementSize == OpSize::i64Bit",
+          "Index < 16 / OpSizeToSize(ElementSize)"
+        ]
+      },
+      "FPR = VFMLAElement OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, FPR:$Addend, u8:$Index": {
+        "Desc": ["Fused Vector1 * Vector2[Index] + Addend."],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize",
+        "TiedSource": 2,
+        "EmitValidation": [
+          "ElementSize == OpSize::i32Bit || ElementSize == OpSize::i64Bit",
+          "Index < 16 / OpSizeToSize(ElementSize)"
+        ]
+      },
+      "FPR = VMulElement FPR:$Vector1, FPR:$Vector2, u8:$Index": {
+        "Desc": ["Multiply four 32-bit integers by Vector2[Index], keeping each low 32 bits."],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "OpSize::i32Bit",
+        "EmitValidation": ["Index < 4"]
+      },
       "FPR = VFDiv OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
