@@ -724,9 +724,9 @@ ARMEmitter::SVEMemOperand Arm64JITCore::GenerateSVEMemOperand(IR::OpSize AccessS
       return ARMEmitter::SVEMemOperand(Base.X(), static_cast<uint64_t>(Index));
     }
 
-    // If we can't do that for whatever reason, then unfortunately, we need
-    // to move it over to a temporary to use as an offset.
-    mov(TMP1, Const);
+    // Register offsets are byte displacements. A single MOVZ cannot encode
+    // negative offsets such as [base - 17], or values exceeding 16 bits.
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Const);
     return ARMEmitter::SVEMemOperand(Base.X(), TMP1);
   }
 
