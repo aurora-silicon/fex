@@ -62,6 +62,12 @@ foreach(ASM_SRC ${ASM_SOURCES})
 
   if (ENABLE_VIXL_SIMULATOR)
     set(CPU_CLASS Simulator)
+    if (REL_TEST_ASM STREQUAL "FEX_bugs/sve_wide_displacement.asm")
+      # Exercise both full YMM and split XMM accesses with a wider architectural VL.
+      list(APPEND TEST_ARGS
+        "FEX_FORCESVEWIDTH=512 FEX_TSOENABLED=0 FEX_DUMPGPRS=1 FEX_SILENTLOG=0" "jit_sve512" "jit"
+        "FEX_HOSTFEATURES=enablesve FEX_FORCESVEWIDTH=0 FEX_TSOENABLED=0 FEX_DUMPGPRS=1 FEX_SILENTLOG=0" "jit_sve_split" "jit")
+    endif()
   elseif (ARCHITECTURE_x86_64)
     list(APPEND TEST_ARGS "FEX_SILENTLOG=0 FEX_DUMPGPRS=1" "host" "host")
   endif()

@@ -111,3 +111,26 @@ TEST_CASE("HostFeatures - RPRES requires AFP") {
   }
 #endif
 }
+
+TEST_CASE("HostFeatures - MUL VL depends on the full vector length") {
+  ConfigScope Scope;
+  TestCPUFeatures CPUFeats;
+  CPUFeats.Enable(FEX::CPUFeatures::Feature::SVE2);
+
+  const auto Fetch = [&](uint32_t Bits) {
+    CPUFeats.SVEVL.SetReg(Bits);
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_FORCESVEWIDTH, fextl::fmt::format("{}", Bits));
+    FEXCore::HostFeatures Features {};
+    FEX::FetchHostFeatures(CPUFeats, Features, true, 0, 0);
+    return Features;
+  };
+
+  const auto Narrow = Fetch(256);
+  const auto Wide = Fetch(512);
+  CHECK(Narrow.SupportsSVE256());
+  CHECK(Wide.SupportsSVE256());
+  CHECK(Narrow.SVEVectorLengthInBytes == 32);
+  CHECK(Wide.SVEVectorLengthInBytes == 64);
+  CHECK(Narrow.HashForCaching().HostFeaturesHash != Wide.HashForCaching().HostFeaturesHash);
+  CHECK(Fetch(2048).SVEVectorLengthInBytes == 256);
+}

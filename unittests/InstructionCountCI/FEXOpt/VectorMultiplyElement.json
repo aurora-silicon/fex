@@ -9,7 +9,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 65
   },
   "Instructions": {
     "SSE matrix times vector, all four lanes": {

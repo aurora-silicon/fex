@@ -689,55 +689,44 @@ ARMEmitter::Register Arm64JITCore::ApplyMemOperand(IR::OpSize AccessSize, ARMEmi
   return Tmp;
 }
 
-ARMEmitter::SVEMemOperand Arm64JITCore::GenerateSVEMemOperand(IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
-                                                              IR::MemOffsetType OffsetType, [[maybe_unused]] uint8_t OffsetScale) {
+ARMEmitter::SVEMemOperand Arm64JITCore::GenerateSVEMemOperand(
+  IR::OpSize ElementSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
   if (Offset.IsInvalid()) {
     return ARMEmitter::SVEMemOperand(Base.X(), 0);
   }
 
   uint64_t Const {};
-  if (IsInlineConstant(Offset, &Const)) {
+  const bool IsConstant = IsInlineConstant(Offset, &Const);
+  if (IsConstant) {
     if (Const == 0) {
       return ARMEmitter::SVEMemOperand(Base.X(), 0);
     }
 
+    // MUL VL uses the full architectural VL even when the predicate limits
+    // the transfer to 16 or 32 bytes. Only fold exact signed imm4 multiples.
+    const int64_t VL = CTX->HostFeatures.SVEVectorLengthInBytes;
     const auto SignedConst = static_cast<int64_t>(Const);
-    const auto SignedSVESize = static_cast<int64_t>(HostSupportsSVE256 ? Core::CPUState::XMM_AVX_REG_SIZE : Core::CPUState::XMM_SSE_REG_SIZE);
-
-    const auto IsCleanlyDivisible = (SignedConst % SignedSVESize) == 0;
-    const auto Index = SignedConst / SignedSVESize;
-
-    // SVE's immediate variants of load stores are quite limited in terms
-    // of immediate range. They also operate on a by-vector-length basis.
-    //
-    // e.g. On a 256-bit SVE capable system:
-    //
-    //      LD1B Dst.B, Predicate/Z, [Reg, #1, MUL VL]
-    //
-    //      Will add 32 to the base register as the offset
-    //
-    // So if we have a constant that cleanly lies along a 256-bit offset
-    // and is also within the limitations of the immediate of -8 to 7
-    // then we can encode it as an immediate offset.
-    //
-    if (IsCleanlyDivisible && Index >= -8 && Index <= 7) {
-      return ARMEmitter::SVEMemOperand(Base.X(), static_cast<uint64_t>(Index));
+    if (VL && SignedConst % VL == 0) {
+      const auto Index = SignedConst / VL;
+      if (Index >= -8 && Index <= 7) {
+        return ARMEmitter::SVEMemOperand(Base.X(), static_cast<uint64_t>(Index));
+      }
     }
+  }
 
-    // Register offsets are byte displacements. A single MOVZ cannot encode
-    // negative offsets such as [base - 17], or values exceeding 16 bits.
+  // Register offsets on LD1H/W/D and ST1H/W/D are scaled by the element
+  // size. Form the byte address first for these masked accesses.
+  if (ElementSize != IR::OpSize::i8Bit) {
+    return ARMEmitter::SVEMemOperand(ApplyMemOperand(ElementSize, Base, TMP1, Offset, OffsetType, OffsetScale).X(), 0);
+  }
+
+  if (IsConstant) {
     LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Const);
     return ARMEmitter::SVEMemOperand(Base.X(), TMP1);
   }
 
-  // Otherwise handle it like normal.
-  // Note that we do nothing with the offset type and offset scale,
-  // since SVE loads and stores don't have the ability to perform an
-  // optional extension or shift as part of their behavior.
   LOGMAN_THROW_A_FMT(OffsetType == IR::MemOffsetType::SXTX, "Currently only the default offset type (SXTX) is supported.");
-
-  const auto RegOffset = GetReg(Offset);
-  return ARMEmitter::SVEMemOperand(Base.X(), RegOffset.X());
+  return ARMEmitter::SVEMemOperand(Base.X(), GetReg(Offset).X());
 }
 
 DEF_OP(LoadMem) {
@@ -768,7 +757,7 @@ DEF_OP(LoadMem) {
     case IR::OpSize::i128Bit: ldr(Dst.Q(), MemSrc); break;
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-      const auto Operand = GenerateSVEMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+      const auto Operand = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
       ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), Operand);
       break;
     }
@@ -911,7 +900,7 @@ DEF_OP(LoadMemTSO) {
     case IR::OpSize::i128Bit: ldr(Dst.Q(), MemSrc); break;
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-      const auto MemSrc = GenerateSVEMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+      const auto MemSrc = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
       ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), MemSrc);
       break;
     }
@@ -941,7 +930,7 @@ DEF_OP(VLoadVectorMasked) {
   const auto MemReg = GetReg(Op->Addr);
 
   if (HostSupportsSVE128 || HostSupportsSVE256) {
-    const auto MemSrc = GenerateSVEMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+    const auto MemSrc = GenerateSVEMemOperand(IROp->ElementSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
 
     // Check if the sign bit is set for the given element size.
     cmplt(SubRegSize, CMPPredicate, GoverningPredicate.Zeroing(), MaskReg.Z(), 0);
@@ -1043,7 +1032,7 @@ DEF_OP(VStoreVectorMasked) {
   const auto MaskReg = GetVReg(Op->Mask);
   const auto MemReg = GetReg(Op->Addr);
   if (HostSupportsSVE128 || HostSupportsSVE256) {
-    const auto MemDst = GenerateSVEMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+    const auto MemDst = GenerateSVEMemOperand(IROp->ElementSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
 
     // Check if the sign bit is set for the given element size.
     cmplt(SubRegSize, CMPPredicate, GoverningPredicate.Zeroing(), MaskReg.Z(), 0);
@@ -1763,7 +1752,7 @@ DEF_OP(StoreMem) {
     }
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-      const auto MemSrc = GenerateSVEMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+      const auto MemSrc = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
       st1b<ARMEmitter::SubRegSize::i8Bit>(Src.Z(), PRED_TMP_32B, MemSrc);
       break;
     }
@@ -1924,7 +1913,7 @@ DEF_OP(StoreMemTSO) {
     case IR::OpSize::i128Bit: str(Src.Q(), MemSrc); break;
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-      const auto Operand = GenerateSVEMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+      const auto Operand = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
       st1b<ARMEmitter::SubRegSize::i8Bit>(Src.Z(), PRED_TMP_32B, Operand);
       break;
     }

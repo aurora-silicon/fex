@@ -130,7 +130,9 @@ struct HostFeatures {
   uint32_t IsInstCountCI : 1 {};  // [36]
   uint32_t SupportsSHA3        : 1 {};  // [37]
   uint32_t SupportsHardwareTSO : 1 {};  // [38]
-  uint32_t pad                 : 25 {}; // [63:39]
+  // MUL VL scales addresses by the full host vector length, even with a narrower predicate.
+  uint32_t SVEVectorLengthInBytes : 9 {};  // [47:39] 16..256 bytes, or zero if unknown
+  uint32_t pad                    : 16 {}; // [63:48]
 
   // This affects codegen, but it isn't machine state
   ProcessFeaturesHash ProcessFeatures {};

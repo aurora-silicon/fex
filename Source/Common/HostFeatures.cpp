@@ -524,9 +524,10 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
   HostFeatures.SupportsBF16 = Features.Supports(CPUFeatures::Feature::BF16);
 
 #ifdef VIXL_SIMULATOR
-  // Hardcode enable SVE with 256-bit wide registers.
-  HostFeatures.ProcessFeatures.SupportsSVE128 = ForceSVEWidth() ? ForceSVEWidth() >= 128 : true;
-  HostFeatures.ProcessFeatures.SupportsSVE256 = ForceSVEWidth() ? ForceSVEWidth() >= 256 : true;
+  // Match the vector length configured in Arm64Emitter.
+  const auto SVEWidth = ForceSVEWidth() ? ForceSVEWidth() : 256;
+  HostFeatures.ProcessFeatures.SupportsSVE128 = SVEWidth >= 128;
+  HostFeatures.ProcessFeatures.SupportsSVE256 = SVEWidth >= 256;
   HostFeatures.SupportsMOPS = true;
 
   // Simulator has a hardcoded ZVA size of 64-bytes.
@@ -542,8 +543,9 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
   HostFeatures.SupportsRPRES = false;
   HostFeatures.SupportsAFP = false;
 #else
+  const auto SVEWidth = Features.GetSVEVectorLengthInBits();
   HostFeatures.ProcessFeatures.SupportsSVE128 = Features.Supports(CPUFeatures::Feature::SVE2);
-  HostFeatures.ProcessFeatures.SupportsSVE256 = Features.Supports(CPUFeatures::Feature::SVE2) && Features.GetSVEVectorLengthInBits() >= 256;
+  HostFeatures.ProcessFeatures.SupportsSVE256 = HostFeatures.SupportsSVE128() && SVEWidth >= 256;
   HostFeatures.SupportsMOPS = Features.Supports(CPUFeatures::Feature::MOPS);
 
   // Check if we can support cacheline clears
@@ -621,6 +623,7 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
 
   HandleErrata(&HostFeatures, MIDR);
   OverrideFeatures(&HostFeatures, ForceSVEWidth());
+  HostFeatures.SVEVectorLengthInBytes = HostFeatures.SupportsSVE() ? SVEWidth / 8 : 0;
 
   // ARMv8.7 FEAT_RPRES only increases FRECPE/FRSQRTE precision from 8-bit to 12-bit
   // when FPCR.AH == 1 (FEAT_AFP). When SupportsAFP is false (either unsupported by the

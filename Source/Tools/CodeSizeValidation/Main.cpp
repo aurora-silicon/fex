@@ -727,6 +727,8 @@ int main(int argc, char** argv, char** const envp) {
   {
     auto HostFeatures = FEX::FetchHostFeatures(TestHeaderData->Bitness == 64);
     HostFeatures.IsInstCountCI = true;
+    // Instruction fixtures target a specific VL independently of the machine running them.
+    HostFeatures.SVEVectorLengthInBytes = SVEWidth / 8;
     if (TestHeaderData->EnabledHostFeatures & FEATURE_LAZYAFP) {
       HostFeatures.ProcessFeatures.LazyAFP = HostFeatures.SupportsAFP;
     }
