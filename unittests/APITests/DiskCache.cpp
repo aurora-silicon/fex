@@ -494,3 +494,55 @@ TEST_CASE("DiskCache - replay tracks exactly the guest pages and bytes covered b
   }
   FEXCore::Config::Shutdown();
 }
+
+TEST_CASE("DiskCache - alternating writers append small and large records at the current file end") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 20);
+  {
+    using namespace FEXCore::DiskCache;
+    const fextl::string Path = (Dir.Path / "Shared").string().c_str();
+    IndexedDB A, B;
+    REQUIRE(A.Open(Path, false));
+    REQUIRE(B.Open(Path, false));
+
+    MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "0123456789abcdef0123456789abcdef", 32);
+    constexpr size_t HeaderSize = sizeof(Key) + sizeof(MesaFOZ::foz_payload_header);
+    const auto File = Dir.Path / "Shared.foz";
+    const auto IndexFile = Dir.Path / "Shared_idx.foz";
+    auto NextOffset = std::filesystem::file_size(File);
+    auto NextIndex = std::filesystem::file_size(IndexFile);
+    const auto Append = [&](IndexedDB& Writer, size_t Size, size_t IndexSize, uint8_t Tag) {
+      const fextl::vector<uint8_t> Blob(Size, Tag);
+      const fextl::vector<uint8_t> IndexBlob(IndexSize, Tag + 1);
+      MesaFOZ::mesa_index_db_file_entry Entry {};
+      REQUIRE(Writer.StoreCacheBlob(Key, Tag, Blob, Entry, IndexBlob));
+      CHECK(Entry.cache_db_file_offset == NextOffset + HeaderSize);
+      CHECK(Entry.size == Size);
+
+      fextl::vector<uint8_t> Copy(Size);
+      REQUIRE(Writer.ReadCacheBlob(Entry.cache_db_file_offset, Copy));
+      CHECK(Copy == Blob);
+
+      std::ifstream In(IndexFile, std::ios::binary);
+      In.seekg(NextIndex + HeaderSize);
+      MesaFOZ::mesa_index_db_file_entry Stored {};
+      REQUIRE(In.read(reinterpret_cast<char*>(&Stored), sizeof(Stored)));
+      CHECK(memcmp(&Stored, &Entry, sizeof(Entry)) == 0);
+      Copy.resize(IndexSize);
+      REQUIRE(In.read(reinterpret_cast<char*>(Copy.data()), Copy.size()));
+      CHECK(Copy == IndexBlob);
+
+      NextOffset += HeaderSize + Size;
+      NextIndex += HeaderSize + sizeof(Entry) + IndexSize;
+      CHECK(std::filesystem::file_size(File) == NextOffset);
+      CHECK(std::filesystem::file_size(IndexFile) == NextIndex);
+    };
+
+    Append(A, 256, 40, 1);
+    Append(B, 8192, 40, 2);
+    Append(A, 1024 - HeaderSize, 2048, 3);
+    Append(B, 1025 - HeaderSize, 40, 4);
+  }
+  FEXCore::Config::Shutdown();
+}

@@ -129,8 +129,8 @@ namespace DiskCache {
     return true;
   }
 
-  bool FOZFile::WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset) {
-    ssize_t FileSize = FD->Size();
+  bool FOZFile::WriteBlob(ssize_t FileSize, const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks,
+                          uint64_t& OutBlobOffset) {
     if (FileSize < 0) {
       return false;
     }
@@ -147,7 +147,9 @@ namespace DiskCache {
 
     // One write per record: a process killed between separate writes left a partial record, and the next store was
     // appended right after it.
-    fextl::vector<uint8_t> Record(sizeof(Key.bytes) + sizeof(ScratchHeader) + TotalBlobSize);
+    // Stage short blocks and index records inline. Larger records still use a single positioned write.
+    fextl::fmt::basic_memory_buffer<uint8_t, 1024> Record;
+    Record.resize(sizeof(Key.bytes) + sizeof(ScratchHeader) + TotalBlobSize);
     uint8_t* Cursor = Record.data();
     memcpy(Cursor, Key.bytes, sizeof(Key.bytes));
     Cursor += sizeof(Key.bytes);
@@ -331,10 +333,10 @@ namespace DiskCache {
       return false;
     }
 
-    // write cache side first so we get offset for index
+    // Both files stay locked, so the size checked above is also the append offset.
     std::span<const uint8_t> BlobChunks[] = {Blob};
     uint64_t BlobOffset = 0;
-    if (!CacheFOZ.WriteBlob(UniqueKey, BlobChunks, BlobOffset)) {
+    if (!CacheFOZ.WriteBlob(FileSize, UniqueKey, BlobChunks, BlobOffset)) {
       CacheFOZ.Unlock();
       IndexFOZ.Unlock();
       return false;
@@ -350,7 +352,7 @@ namespace DiskCache {
       IndexBlob,
     };
     uint64_t UnusedIndexBlobOffset = 0;
-    if (!IndexFOZ.WriteBlob(UniqueKey, IndexBlobChunks, UnusedIndexBlobOffset)) {
+    if (!IndexFOZ.WriteBlob(IndexFOZ.Size(), UniqueKey, IndexBlobChunks, UnusedIndexBlobOffset)) {
       CacheFOZ.Unlock();
       IndexFOZ.Unlock();
       return false;
@@ -1544,8 +1546,7 @@ namespace DiskCache {
       XXH3_128bits_update(&HashState, &Header.GuestHash, sizeof(Header.GuestHash));
       XXH3_128bits_update(&HashState, &LookupKey, sizeof(LookupKey));
       XXH128_hash_t UniqueKey = XXH3_128bits_digest(&HashState);
-      fextl::string BlobName = fextl::fmt::format("{:016x}{:016x}", UniqueKey.high64, UniqueKey.low64);
-      memcpy(Key.bytes, BlobName.data(), BlobName.size());
+      fextl::fmt::format_to(reinterpret_cast<char*>(Key.bytes), "{:016x}{:016x}", UniqueKey.high64, UniqueKey.low64);
     }
 
     fextl::vector<uint8_t> IndexBlob;
