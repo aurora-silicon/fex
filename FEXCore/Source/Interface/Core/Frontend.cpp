@@ -1876,6 +1876,10 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
   constexpr uint64_t VSyscall_Base = 0xFFFF'FFFF'FF60'0000ULL;
   constexpr uint64_t VSyscall_End = VSyscall_Base + 0x1000;
 
+  // Guest addresses may be below the entry point. Rebase in integer space so an
+  // identity mapping never forms an intermediate pointer before the stream.
+  const auto* Stream = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(_InstStream) - EntryPoint + RIP);
+
   if (BlockInfo.Is64BitMode && CTX->HostFeatures.ProcessFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Linux &&
       RIP >= VSyscall_Base && RIP < VSyscall_End) {
     // VSyscall
@@ -1885,14 +1889,14 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
     // Offset 0x800: vgetcpu
     uint64_t Offset = RIP - VSyscall_Base;
     return DecodeStream {
-      .InstStream = _InstStream - EntryPoint + RIP,
+      .InstStream = Stream,
       .AdjustedInstStream = VSyscallData + Offset,
     };
   }
 
   return DecodeStream {
-    .InstStream = _InstStream - EntryPoint + RIP,
-    .AdjustedInstStream = _InstStream - EntryPoint + RIP,
+    .InstStream = Stream,
+    .AdjustedInstStream = Stream,
   };
 }
 
