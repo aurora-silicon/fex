@@ -81,7 +81,7 @@ private:
   uint8_t* Buf {};
 };
 
-std::optional<size_t> FindFirst(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
+[[maybe_unused]] std::optional<size_t> FindFirst(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
   for (size_t i = 0; i < Lines.size(); ++i) {
     if (Lines[i].find(Needle) != fextl::string::npos) {
       return i;
@@ -119,6 +119,15 @@ struct EmitterScope {
 } // namespace
 
 TEST_CASE("Arm64Emitter - LazyAFP FillSpecialRegs and SpillStaticRegs") {
+#ifdef VIXL_SIMULATOR
+  // FillSpecialRegs and SpillStaticRegs omit native FPCR management in the simulator.
+  for (bool Lazy : {false, true}) {
+    EmitterScope Scope(/*SupportsAFP=*/true, Lazy);
+    CHECK(Scope.Emitter->EmitFillSpecialRegs(/*SetFIZ=*/false).empty());
+    CHECK(Scope.Emitter->EmitFillSpecialRegs(/*SetFIZ=*/true).empty());
+    CHECK(Scope.Emitter->EmitSpillFPCR().empty());
+  }
+#else
   const auto ClearAFPActive = fextl::fmt::format("strb wzr, [x28, #{}]", offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
 
   SECTION("LazyAFP=true, SetFIZ=false (DispatcherLoopTopEnterEC) skips FPCR completely") {
@@ -167,4 +176,5 @@ TEST_CASE("Arm64Emitter - LazyAFP FillSpecialRegs and SpillStaticRegs") {
     CHECK(FindFirst(SpillLines, "msr fpcr, x0").has_value());
     CHECK_FALSE(FindFirst(SpillLines, ClearAFPActive).has_value());
   }
+#endif
 }
