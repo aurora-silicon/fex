@@ -695,7 +695,7 @@ fextl::string GetHomeDirectory() {
 fextl::string GetDataDirectory(bool Global, const PortableInformation& PortableInfo) {
 #ifdef FEX_STEAM_SUPPORT
   const char* SteamDataPath = getenv("STEAM_COMPAT_DATA_PATH");
-  if (SteamDataPath) {
+  if (SteamDataPath && SteamDataPath[0] != '\0') {
     return fextl::fmt::format("{}/fex-emu/", SteamDataPath);
   }
 #endif
@@ -736,7 +736,7 @@ fextl::string GetConfigDirectory(bool Global, const PortableInformation& Portabl
   const char* ConfigOverride = getenv("FEX_APP_CONFIG_LOCATION");
   if (PortableInfo.IsPortable && Global) {
     return fextl::fmt::format("{}/../share/fex-emu/", PortableInfo.InterpreterPath);
-  } else if (ConfigOverride && !Global) {
+  } else if (ConfigOverride && ConfigOverride[0] != '\0' && !Global) {
     fextl::string AppConfigStr = ConfigOverride;
     if (FHU::Filesystem::IsRelative(AppConfigStr)) {
       AppConfigStr = PortableInfo.InterpreterPath + AppConfigStr;
@@ -747,7 +747,7 @@ fextl::string GetConfigDirectory(bool Global, const PortableInformation& Portabl
 
 #ifdef FEX_STEAM_SUPPORT
   const char* SteamDataPath = getenv("STEAM_COMPAT_DATA_PATH");
-  if (SteamDataPath) {
+  if (SteamDataPath && SteamDataPath[0] != '\0') {
     return fextl::fmt::format("{}/fex-emu/", SteamDataPath);
   }
 #endif
@@ -767,15 +767,9 @@ fextl::string GetConfigDirectory(bool Global, const PortableInformation& Portabl
     return LegacyDir;
   }
 
-  if (ConfigOverride) {
-    // Config override will override the complete directory
-    ConfigDir = ConfigOverride;
-  } else {
-    // use ~/.config if XDG_CONFIG_HOME is unset
-    ConfigDir = ConfigXDG ? ConfigXDG : fmt::format("{}/.config", HomeDir);
-    ConfigDir += "/fex-emu/";
-  }
-
+  // use ~/.config if XDG_CONFIG_HOME is unset
+  ConfigDir = (ConfigXDG && ConfigXDG[0] != '\0') ? ConfigXDG : fmt::format("{}/.config", HomeDir);
+  ConfigDir += "/fex-emu/";
 
   return ConfigDir;
 }
