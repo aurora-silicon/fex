@@ -169,13 +169,21 @@ namespace DiskCache {
     return true;
   }
 
-  // Keys of entries are 32 lowercase hex digits padded with zeroes, the metadata key is all 0xFF.
+  // Entry keys contain 32 lowercase hex digits and zero padding. Only the all-0xFF metadata key has nonzero padding.
   static bool IsIndexRecordKey(const MesaFOZ::foz_payload_key& Key) {
-    if (std::all_of(std::begin(Key.bytes), std::end(Key.bytes), [](uint8_t Byte) { return Byte == 0xFF; })) {
-      return true;
+    constexpr size_t HexDigits = 32;
+    static constexpr uint8_t Padding[sizeof(Key.bytes) - HexDigits] {};
+    if (memcmp(Key.bytes + HexDigits, Padding, sizeof(Padding)) != 0) {
+      return std::all_of(std::begin(Key.bytes), std::end(Key.bytes), [](uint8_t Byte) { return Byte == 0xFF; });
     }
-    return std::all_of(Key.bytes, Key.bytes + 32, [](uint8_t Byte) { return (Byte >= '0' && Byte <= '9') || (Byte >= 'a' && Byte <= 'f'); }) &&
-           std::all_of(Key.bytes + 32, std::end(Key.bytes), [](uint8_t Byte) { return Byte == 0; });
+
+    // Check the whole field without early exits so the compiler can validate multiple digits at once.
+    bool Valid = true;
+    for (size_t i = 0; i < HexDigits; ++i) {
+      const uint8_t Byte = Key.bytes[i];
+      Valid &= (Byte >= '0' && Byte <= '9') || (Byte >= 'a' && Byte <= 'f');
+    }
+    return Valid;
   }
 
   bool IndexedDB::Open(const fextl::string& CacheDBName, bool ReadOnly) {

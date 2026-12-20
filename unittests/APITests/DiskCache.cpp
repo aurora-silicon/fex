@@ -401,6 +401,51 @@ TEST_CASE("DiskCache - records after a partial index record still load") {
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - index key validation skips malformed records and keeps the next block") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto File = BucketDir(Dir) / *Files.begin();
+    const fextl::string Path = File.replace_extension().c_str();
+    const auto IndexFile = Path + "_idx.foz";
+
+    // Leave a partial write so the following records are unaligned.
+    REQUIRE(std::ofstream(IndexFile.c_str(), std::ios::binary | std::ios::app).put('x'));
+    const auto Offset = std::filesystem::file_size(IndexFile.c_str());
+    P.Compile(0);
+    P.Compile(1);
+    P.Reopen();
+
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(Path, true));
+    std::fstream Out(IndexFile.c_str(), std::ios::binary | std::ios::in | std::ios::out);
+    FEXCore::DiskCache::MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "0123456789abcdef0123456789abcdef", 32);
+    const auto Check = [&](size_t Expected) {
+      Out.seekp(Offset);
+      REQUIRE(Out.write(reinterpret_cast<const char*>(Key.bytes), sizeof(Key.bytes)).flush());
+      FEXCore::DiskCache::Index Index;
+      bool FoundMetadata {};
+      Reader.PopulateIndex(Index, FoundMetadata);
+      CHECK(FoundMetadata);
+      CHECK(Index.size() == Expected);
+    };
+
+    Check(2);
+    for (size_t i = 0; i < sizeof(Key.bytes); ++i) {
+      INFO("Key byte " << i);
+      const auto Saved = Key.bytes[i];
+      Key.bytes[i] = i < 32 ? 'A' : '0';
+      Check(1);
+      Key.bytes[i] = Saved;
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - processes sharing a file stop at the size limit") {
   TempDir Dir;
   SetupConfig(Dir, 16 * 1024);
