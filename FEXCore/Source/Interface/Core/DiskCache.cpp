@@ -1013,23 +1013,23 @@ namespace DiskCache {
       }
     }
 
-    // this seems to be a full hit, pull from disk and check the entry is big enough to have everything (except GuestCode)
+    // The page list belongs to this lookup. The reusable record starts at the fixed header and excludes the guest bytes.
     CodeHitData HitData;
-    uint32_t EntrySizeWithoutGuestCode = Entry.Size - Entry.GuestSize;
-    HitData.Blob.resize(GuestPages.size() * sizeof(uint64_t) + EntrySizeWithoutGuestCode);
-    memcpy(HitData.Blob.data(), GuestPages.data(), GuestPages.size() * sizeof(uint64_t));
-    uint32_t BlobOffset = GuestPages.size() * sizeof(uint64_t);
-    bool FoundInLRU = false;
-    if (BlobRef && BlobRef->size() >= EntrySizeWithoutGuestCode) {
-      FoundInLRU = true;
-      memcpy(HitData.Blob.data() + BlobOffset, BlobRef->data(), EntrySizeWithoutGuestCode);
+    const uint32_t EntrySizeWithoutGuestCode = Entry.Size - Entry.GuestSize;
+    const size_t PageBytes = GuestPages.size() * sizeof(uint64_t);
+    HitData.Blob.resize(PageBytes + EntrySizeWithoutGuestCode);
+    memcpy(HitData.Blob.data(), GuestPages.data(), PageBytes);
+    const auto Record = std::span {HitData.Blob}.subspan(PageBytes);
+    const bool FoundInLRU = BlobRef && BlobRef->size() >= Record.size();
+    if (FoundInLRU) {
+      memcpy(Record.data(), BlobRef->data(), Record.size());
       if (LRUIter) {
         std::lock_guard Guard(MemoryLRULock);
         // avoided disk by nabbing from lru, bump to front
         // LogMan::Msg::IFmt("lru hit! {}", MemoryLRUCurrentSize);
         MemoryLRU.splice(MemoryLRU.begin(), MemoryLRU, *LRUIter);
       }
-    } else if (!Entry.DB->ReadCacheBlob(Entry.Offset, {HitData.Blob.data() + BlobOffset, EntrySizeWithoutGuestCode})) {
+    } else if (!Entry.DB->ReadCacheBlob(Entry.Offset, Record)) {
       return std::nullopt;
     }
 
@@ -1037,8 +1037,7 @@ namespace DiskCache {
       return std::nullopt;
     }
     BlobFixedHeader Header;
-    memcpy(&Header, HitData.Blob.data() + BlobOffset, sizeof(Header));
-    BlobOffset += sizeof(Header);
+    memcpy(&Header, Record.data(), sizeof(Header));
 
     uint32_t SizeNeeded = sizeof(Header) + Header.HostSize + Header.EntryPointCount * (sizeof(uint64_t) + sizeof(uint32_t));
     SizeNeeded += Header.SmallRelocCount * sizeof(BlobSmallRelocation) + Header.ThunkRelocCount * sizeof(BlobThunkRelocation);
@@ -1050,29 +1049,31 @@ namespace DiskCache {
       return std::nullopt;
     }
 
-    bool StoreInMemory = !FoundInLRU;
-    if (EntrySizeWithoutGuestCode > MemoryLRUMaxSize) {
-      StoreInMemory = false;
-    }
-
+    const bool StoreInMemory = !FoundInLRU && EntrySizeWithoutGuestCode <= MemoryLRUMaxSize;
     if (StoreInMemory) {
-      auto NewBlobRef = fextl::make_shared<fextl::vector<uint8_t>>(EntrySizeWithoutGuestCode);
-      memcpy(NewBlobRef->data(), HitData.Blob.data() + BlobOffset, EntrySizeWithoutGuestCode);
+      // Save relative entry points and unpatched code. Each caller relocates its own copy below.
+      auto NewBlobRef = fextl::make_shared<fextl::vector<uint8_t>>(Record.begin(), Record.end());
       std::lock_guard Guard(IndexLock);
       auto CurrentIndexEntry = LookupLocked(LookupKey, Header.GuestHash, LastFootprintHashed);
       if (CurrentIndexEntry && !CurrentIndexEntry->MemoryBlob) {
         std::lock_guard LRUGuard(MemoryLRULock);
         MemoryLRU.push_front({LookupKey, Header.GuestHash, LastFootprintHashed, EntrySizeWithoutGuestCode});
         CurrentIndexEntry->LRUEntry = MemoryLRU.begin();
-        CurrentIndexEntry->MemoryBlob = NewBlobRef;
+        CurrentIndexEntry->MemoryBlob = std::move(NewBlobRef);
         MemoryLRUCurrentSize += EntrySizeWithoutGuestCode;
       }
     }
 
     if (StoreInMemory && MemoryLRUCurrentSize > MemoryLRUMaxSize + MemoryLRUEvictThreshold) {
-      Writer->QueueWork(fextl::make_unique<PruneMemoryLRUWorkItem>(this));
+      if (Writer) {
+        Writer->QueueWork(fextl::make_unique<PruneMemoryLRUWorkItem>(this));
+      } else {
+        // A cache with only read-only databases has no writer thread.
+        PruneMemoryLRUWorkItem {this}.Run();
+      }
     }
 
+    size_t BlobOffset = PageBytes + sizeof(Header);
     HitData.HostCode = {HitData.Blob.data() + BlobOffset, Header.HostSize};
     BlobOffset += Header.HostSize;
     HitData.EntryPointRIPs = {reinterpret_cast<uint64_t*>(HitData.Blob.data() + BlobOffset), Header.EntryPointCount};
@@ -1206,8 +1207,9 @@ namespace DiskCache {
         }
       }
 
-      if (KeepEntryInMemory && Self->MemoryLRUCurrentSize > Self->MemoryLRUMaxSize + Self->MemoryLRUEvictThreshold) {
-        Self->Writer->QueueWork(fextl::make_unique<PruneMemoryLRUWorkItem>(Self));
+      if (KeepEntryInMemory) {
+        // Already on the writer. Shutdown may have reset Self->Writer while draining these stores.
+        PruneMemoryLRUWorkItem {Self}.Run();
       }
     }
   };

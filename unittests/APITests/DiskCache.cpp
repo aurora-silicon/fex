@@ -203,11 +203,15 @@ struct Process {
     REQUIRE(Impl->CompileBlock(Thread->CurrentFrame, RIP(Index)) != 0);
   }
 
-  bool Hits(uint32_t Index) {
-    std::shared_lock Lock(CTX->GetCodeInvalidationMutex());
+  std::optional<FEXCore::DiskCache::CodeHitData> LookupLocked(uint32_t Index) {
     Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, RIP(Index), 0, true, false);
     std::optional<uint64_t> GuestCodeKey;
-    return Impl->DiskCache.Lookup(Thread, std::nullopt, RIP(Index), GuestCodeKey).has_value();
+    return Impl->DiskCache.Lookup(Thread, std::nullopt, RIP(Index), GuestCodeKey);
+  }
+
+  bool Hits(uint32_t Index) {
+    std::shared_lock Lock(CTX->GetCodeInvalidationMutex());
+    return LookupLocked(Index).has_value();
   }
 
   // Waits for pending stores and opens the cache again, as the next process would.
@@ -238,6 +242,82 @@ std::set<std::string> CacheFiles(const TempDir& Dir) {
   return Files;
 }
 } // namespace
+
+TEST_CASE("DiskCache - replaying a disk hit from memory relocates each copy independently") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "65536");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    constexpr uint32_t Other = 4096 / Process::BlockStride;
+    memcpy(P.Code + Other * Process::BlockStride, P.Code, Process::BlockStride);
+    P.Compile(0);
+    P.Reopen();
+
+    std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+    const auto First = P.LookupLocked(0);
+    REQUIRE(First);
+    REQUIRE_FALSE(First->HostCode.empty());
+    REQUIRE(First->EntryPointRIPs.size() == 1);
+    REQUIRE(First->EntryPointRIPs.front() == P.RIP(0));
+    REQUIRE(First->EntryPointHostOffsets.size() == 1);
+    REQUIRE(First->EntryPointHostOffsets.front() < First->HostCode.size());
+
+    // With mapping disabled, dropping the file contents makes any fallback to disk a miss.
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    std::filesystem::resize_file(BucketDir(Dir) / *Files.begin(), 0);
+    for (const auto Index : {Other, 0U, Other, 0U}) {
+      const auto Hit = P.LookupLocked(Index);
+      REQUIRE(Hit);
+      REQUIRE(Hit->GuestPages.size() == 1);
+      CHECK(Hit->GuestPages.front() == P.RIP(Index));
+      REQUIRE(Hit->EntryPointRIPs.size() == 1);
+      CHECK(Hit->EntryPointRIPs.front() == P.RIP(Index));
+      CHECK(std::ranges::equal(Hit->EntryPointHostOffsets, First->EntryPointHostOffsets));
+      if (Index == 0) {
+        CHECK(std::ranges::equal(Hit->HostCode, First->HostCode));
+      }
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a read-only cache evicts old memory hits without a writer") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "4096");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHERODBNAMES, "Seed");
+  {
+    Process P;
+    constexpr uint32_t Blocks = 128;
+    for (uint32_t Index = 0; Index < Blocks; ++Index) {
+      P.Compile(Index);
+    }
+    P.Reopen();
+
+    // Publish the completed generation as a read-only database and prevent reopening it for writing.
+    const auto Bucket = BucketDir(Dir);
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto File = Bucket / *Files.begin();
+    std::filesystem::rename(File, Bucket / "Seed.foz");
+    std::filesystem::rename(Bucket / (File.stem().string() + "_idx.foz"), Bucket / "Seed_idx.foz");
+    std::filesystem::create_directory(File);
+    P.Reopen();
+    REQUIRE_FALSE(P.Impl->DiskCache.IsWritingDiskCache());
+    REQUIRE(P.Impl->DiskCache.IsReadingDiskCache());
+    for (uint32_t Index = 0; Index < Blocks; ++Index) {
+      REQUIRE(P.Hits(Index));
+    }
+    std::filesystem::resize_file(Bucket / "Seed.foz", 0);
+    CHECK(P.Hits(Blocks - 1));
+    CHECK_FALSE(P.Hits(0));
+  }
+  FEXCore::Config::Shutdown();
+}
 
 TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest two") {
   TempDir Dir;
