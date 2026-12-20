@@ -293,16 +293,16 @@ namespace DiskCache {
   }
 
   bool IndexedDB::ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob) {
-    if (CacheFileMapping && (ReadOnly || Offset + OutBlob.size() <= BIG_MAPPING_SIZE)) {
-      if (Offset + OutBlob.size() > CacheFileSize) {
-        return false;
+    if (CacheFileMapping) {
+      const uint64_t MappedBytes = std::min(MappingSize, CacheFileSize.load());
+      if (Offset <= MappedBytes && OutBlob.size() <= MappedBytes - Offset) {
+        memcpy(OutBlob.data(), CacheFileMapping + Offset, OutBlob.size());
+        return true;
       }
-      // todo could reduce copies by having a private mapping for relocs, etc
-      memcpy(OutBlob.data(), CacheFileMapping + Offset, OutBlob.size());
-      return true;
-    } else {
-      return CacheFOZ.ReadBlob(Offset, OutBlob);
     }
+    // Another process can append a complete record between Open and PopulateIndex.
+    // Use a positioned read when the index covers more data than this mapping.
+    return CacheFOZ.ReadBlob(Offset, OutBlob);
   }
 
   bool IndexedDB::StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,

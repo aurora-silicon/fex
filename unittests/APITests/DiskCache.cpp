@@ -546,3 +546,44 @@ TEST_CASE("DiskCache - alternating writers append small and large records at the
   }
   FEXCore::Config::Shutdown();
 }
+
+TEST_CASE("DiskCache - a mapped reader can load a block appended before it reads the index") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  MapCacheFiles Mappings;
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto File = BucketDir(Dir) / *Files.begin();
+    const fextl::string Path = File.replace_extension().c_str();
+
+    // Both readers map the initial file. A different handle then appends a block and its index record.
+    FEXCore::DiskCache::IndexedDB ReadOnly, Writable;
+    REQUIRE(ReadOnly.Open(Path, true));
+    REQUIRE(Writable.Open(Path, false));
+    REQUIRE(MapCacheFiles::Live == 3);
+    P.Compile(0);
+    P.Reopen();
+    REQUIRE(P.Hits(0));
+
+    for (auto* Reader : {&ReadOnly, &Writable}) {
+      INFO("Read-only mapping = " << (Reader == &ReadOnly));
+      FEXCore::DiskCache::Index Index;
+      bool FoundMetadata {};
+      Reader->PopulateIndex(Index, FoundMetadata);
+      REQUIRE(FoundMetadata);
+      REQUIRE(Index.size() == 1);
+      const auto& Entry = Index.begin()->second.MainEntry;
+      REQUIRE(Entry.GuestSize == 6);
+      REQUIRE(Entry.Size >= Entry.GuestSize);
+      fextl::vector<uint8_t> Blob(Entry.Size);
+      REQUIRE(Reader->ReadCacheBlob(Entry.Offset, Blob));
+      CHECK(memcmp(Blob.data() + Blob.size() - Entry.GuestSize, P.Code, Entry.GuestSize) == 0);
+      CHECK_FALSE(Reader->ReadCacheBlob(Entry.Offset + 1, Blob));
+      CHECK_FALSE(Reader->ReadCacheBlob(Entry.Offset + Entry.Size, Blob));
+    }
+  }
+  CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
