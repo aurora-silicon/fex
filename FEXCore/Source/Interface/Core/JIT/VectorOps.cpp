@@ -4346,29 +4346,30 @@ DEF_OP(VUABDL) {
   }
 }
 
-DEF_OP(VUABDL2) {
-  const auto Op = IROp->C<IR::IROp_VUABDL2>();
-  const auto OpSize = IROp->Size;
-
-  const auto SubRegSize = ConvertSubRegSize248(IROp);
-  const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
-  LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-
+DEF_OP(VUSAD8) {
+  using ARMEmitter::SubRegSize;
+  const auto Op = IROp->C<IR::IROp_VUSAD8>();
   const auto Dst = GetVReg(Node);
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
-  if (HostSupportsSVE256 && Is256Bit) {
-    // To mimic the behavior of AdvSIMD UABDL, we need to get the
-    // absolute difference of the even elements (UADBLB), get the
-    // absolute difference of the odd elemenets (UABDLT), then
-    // interleave the results in both vectors together.
-
-    uabdlb(SubRegSize, VTMP1.Z(), Vector1.Z(), Vector2.Z());
-    uabdlt(SubRegSize, VTMP2.Z(), Vector1.Z(), Vector2.Z());
-    zip2(SubRegSize, Dst.Z(), VTMP1.Z(), VTMP2.Z());
+  if (IROp->Size == IR::OpSize::i256Bit) {
+    LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
+    // Sum even and odd byte differences into adjacent pairs before reducing.
+    // Keep both sources intact until UABALT, even when Dst aliases an input.
+    uabdlb(SubRegSize::i16Bit, VTMP1.Z(), Vector1.Z(), Vector2.Z());
+    uabalt(SubRegSize::i16Bit, VTMP1.Z(), Vector1.Z(), Vector2.Z());
+    dup_imm(SubRegSize::i32Bit, VTMP2.Z(), 0);
+    uadalp(SubRegSize::i32Bit, VTMP2.Z(), PRED_TMP_32B.Merging(), VTMP1.Z());
+    dup_imm(SubRegSize::i64Bit, Dst.Z(), 0);
+    uadalp(SubRegSize::i64Bit, Dst.Z(), PRED_TMP_32B.Merging(), VTMP2.Z());
   } else {
-    uabdl2(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+    // |a - b| fits in a byte. Widen at each pairwise sum, keeping the two
+    // groups of eight bytes independent and zero-extending each sum to 64 bits.
+    uabd(SubRegSize::i8Bit, Dst.Q(), Vector1.Q(), Vector2.Q());
+    uaddlp(SubRegSize::i16Bit, Dst.Q(), Dst.Q());
+    uaddlp(SubRegSize::i32Bit, Dst.Q(), Dst.Q());
+    uaddlp(SubRegSize::i64Bit, Dst.Q(), Dst.Q());
   }
 }
 

@@ -13,7 +13,7 @@
       "SVE256",
       "SVE128"
     ],
-    "BinaryCacheVersion": 62
+    "BinaryCacheVersion": 64
   },
   "Instructions": {
     "vmovups xmm0, xmm0": {
@@ -5083,36 +5083,33 @@
       ]
     },
     "vpsadbw xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 1 0b01 0xf6 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "uabdl v2.8h, v17.8b, v18.8b",
-        "uabdl2 v3.8h, v17.16b, v18.16b",
-        "addv h2, v2.8h",
-        "addv h3, v3.8h",
-        "zip1 v16.2d, v2.2d, v3.2d",
+        "uabd v16.16b, v17.16b, v18.16b",
+        "uaddlp v16.8h, v16.16b",
+        "uaddlp v16.4s, v16.8h",
+        "uaddlp v16.2d, v16.4s",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vpsadbw ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 1 0b01 0xf6 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #208]",
-        "uabdl v4.8h, v17.8b, v18.8b",
-        "uabdl2 v5.8h, v17.16b, v18.16b",
-        "addv h4, v4.8h",
-        "addv h5, v5.8h",
-        "zip1 v16.2d, v4.2d, v5.2d",
-        "uabdl v4.8h, v2.8b, v3.8b",
-        "uabdl2 v2.8h, v2.16b, v3.16b",
-        "addv h3, v4.8h",
-        "addv h2, v2.8h",
-        "zip1 v2.2d, v3.2d, v2.2d",
+        "uabd v16.16b, v17.16b, v18.16b",
+        "uaddlp v16.8h, v16.16b",
+        "uaddlp v16.4s, v16.8h",
+        "uaddlp v16.2d, v16.4s",
+        "uabd v2.16b, v2.16b, v3.16b",
+        "uaddlp v2.8h, v2.16b",
+        "uaddlp v2.4s, v2.8h",
+        "uaddlp v2.2d, v2.4s",
         "str q2, [x28, #192]"
       ]
     },

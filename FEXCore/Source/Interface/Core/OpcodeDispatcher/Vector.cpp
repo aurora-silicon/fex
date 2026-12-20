@@ -4170,42 +4170,12 @@ void OpDispatchBuilder::VPHSUBSWOp(OpcodeArgs) {
 }
 
 Ref OpDispatchBuilder::PSADBWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
-  // The documentation is actually incorrect in how this instruction operates
-  // It strongly implies that the `abs(dest[i] - src[i])` operates in 8bit space
-  // but it actually operates in more than 8bit space
-  // This can be seen with `abs(0 - 0xFF)` returning a different result depending
-  // on bit length
-  const auto Is128Bit = Size == OpSize::i128Bit;
-
   if (Size == OpSize::i64Bit) {
-    auto AbsResult = _VUABDL(Size << 1, OpSize::i8Bit, Src1, Src2);
-
-    // Now vector-wide add the results for each
-    return _VAddV(Size << 1, OpSize::i16Bit, AbsResult);
+    auto Diff = _VUABDL(OpSize::i128Bit, OpSize::i8Bit, Src1, Src2);
+    return _VAddV(OpSize::i128Bit, OpSize::i16Bit, Diff);
   }
 
-  auto AbsResult_Low = _VUABDL(Size, OpSize::i8Bit, Src1, Src2);
-  auto AbsResult_High = _VUABDL2(Size, OpSize::i8Bit, Src1, Src2);
-
-  Ref Result_Low = _VAddV(OpSize::i128Bit, OpSize::i16Bit, AbsResult_Low);
-  Ref Result_High = _VAddV(OpSize::i128Bit, OpSize::i16Bit, AbsResult_High);
-  auto Low = _VZip(OpSize::i128Bit, OpSize::i64Bit, Result_Low, Result_High);
-
-  if (Is128Bit) {
-    return Low;
-  }
-
-  Ref HighSrc1 = _VDupElement(Size, OpSize::i128Bit, AbsResult_Low, 1);
-  Ref HighSrc2 = _VDupElement(Size, OpSize::i128Bit, AbsResult_High, 1);
-
-  Ref HighResult_Low = _VAddV(OpSize::i128Bit, OpSize::i16Bit, HighSrc1);
-  Ref HighResult_High = _VAddV(OpSize::i128Bit, OpSize::i16Bit, HighSrc2);
-  Ref High = _VZip(OpSize::i128Bit, OpSize::i64Bit, HighResult_Low, HighResult_High);
-
-  Ref AmendedHigh = _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 0, 1, High, Low);
-  Ref AmendedLow = _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 0, Low, High);
-
-  return _VInsElement(Size, OpSize::i128Bit, 1, 0, AmendedLow, AmendedHigh);
+  return _VUSAD8(Size, Src1, Src2);
 }
 
 void OpDispatchBuilder::PSADBW(OpcodeArgs) {

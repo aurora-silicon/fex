@@ -2587,12 +2587,13 @@
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize << 1"
       },
-      "FPR = VUABDL2 OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2": {
-        "Desc": ["Unsigned Absolute Difference Long",
-                 "Using the high elements of the source vectors"
-                ],
+      "FPR = VUSAD8 OpSize:#RegisterSize, FPR:$Vector1, FPR:$Vector2": {
+        "Desc": ["Sum the absolute differences of unsigned bytes independently in each 64-bit lane."],
         "DestSize": "RegisterSize",
-        "ElementSize": "ElementSize << 1"
+        "ElementSize": "OpSize::i64Bit",
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit || RegisterSize == FEXCore::IR::OpSize::i256Bit"
+        ]
       },
       "FPR = VUShl OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector, FPR:$ShiftVector, i1:$RangeCheck": {
         "TiedSource": 0,

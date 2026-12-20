@@ -12,7 +12,7 @@
       "FLAGM",
       "FLAGM2"
     ],
-    "BinaryCacheVersion": 62
+    "BinaryCacheVersion": 64
   },
   "Instructions": {
     "movupd xmm0, xmm0": {
@@ -1563,14 +1563,13 @@
       ]
     },
     "psadbw xmm0, xmm1": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x66 0x0f 0xf6",
       "ExpectedArm64ASM": [
-        "uabdl v2.8h, v16.8b, v17.8b",
-        "uabdl2 v3.8h, v16.16b, v17.16b",
-        "addv h2, v2.8h",
-        "addv h3, v3.8h",
-        "zip1 v16.2d, v2.2d, v3.2d"
+        "uabd v16.16b, v16.16b, v17.16b",
+        "uaddlp v16.8h, v16.16b",
+        "uaddlp v16.4s, v16.8h",
+        "uaddlp v16.2d, v16.4s"
       ]
     },
     "maskmovdqu xmm0, xmm1": {
