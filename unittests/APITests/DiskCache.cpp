@@ -10,6 +10,7 @@
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Threads.h>
 
@@ -429,6 +430,67 @@ TEST_CASE("DiskCache - processes sharing a file stop at the size limit") {
     CHECK(A.Full());
     CHECK(B.Full());
     CHECK(std::filesystem::file_size(std::string(Path.c_str()) + ".foz") <= 16 * 1024);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - replay tracks exactly the guest pages and bytes covered by each block") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    using Decoder = FEXCore::Frontend::Decoder;
+    constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+    const auto Base = P.RIP(0);
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Base, Base, Base + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    // Use a stable file key so a miss after editing live bytes comes from extent validation.
+    const auto Check = [&](uint32_t Start, uint32_t Size, uint32_t GapEnd, std::span<const uint64_t> Pages) {
+      const auto RIP = Base + Start;
+      std::optional<uint64_t> Key;
+      const auto Lookup = [&] {
+        return Cache.Lookup(P.Thread, Region, RIP, Key);
+      };
+      {
+        std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+        REQUIRE_FALSE(Lookup());
+        REQUIRE(Key);
+        Decoder::DecodedBlockInformation Info {};
+        if (GapEnd) {
+          Info.Blocks.push_back({.Entry = RIP, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+          Info.Blocks.push_back({.Entry = RIP + GapEnd, .Size = Size - GapEnd, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+        } else {
+          Info.Blocks.push_back({.Entry = RIP, .Size = Size, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+        }
+        uint8_t HostCode[12] {};
+        FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{RIP, HostCode}}, .Size = sizeof(HostCode)};
+        REQUIRE(Cache.Store(P.Thread, Region, RIP, *Key, {P.Code + Start, Size}, Compiled, {}, &Info));
+      }
+      for (bool Reopen : {false, true}) {
+        if (Reopen) {
+          P.Reopen();
+        }
+        std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+        if (GapEnd) {
+          P.Code[Start + GapEnd / 2] ^= 1;
+        }
+        const auto Hit = Lookup();
+        REQUIRE(Hit);
+        CHECK(std::ranges::equal(Hit->GuestPages, Pages));
+        P.Code[Start + Size - 1] ^= 1;
+        CHECK_FALSE(Lookup());
+        P.Code[Start + Size - 1] ^= 1;
+      }
+    };
+
+    const uint64_t OnePage[] {Base};
+    const uint64_t BothPages[] {Base, Base + PageSize};
+    const uint64_t SparsePages[] {Base, Base + 2 * PageSize};
+    Check(PageSize - 6, 6, 0, OnePage);
+    Check(PageSize - 3, 6, 0, BothPages);
+    Check(0, 2 * PageSize + 6, 2 * PageSize, SparsePages);
   }
   FEXCore::Config::Shutdown();
 }

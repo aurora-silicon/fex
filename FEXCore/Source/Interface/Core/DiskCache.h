@@ -69,7 +69,8 @@ namespace DiskCache {
     uint32_t GuestSize;
     XXH128_hash_t GuestHash;
     fextl::shared_ptr<fextl::vector<uint8_t>> MemoryBlob;
-    fextl::vector<uint32_t> GuestExtents;
+    // Empty when the entire guest block is one extent, [0, GuestSize).
+    fextl::vector<uint32_t> SparseGuestExtents;
     std::optional<fextl::list<MemoryLRUKey>::iterator> LRUEntry;
   };
 
