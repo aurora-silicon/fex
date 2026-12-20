@@ -326,6 +326,12 @@ public:
   void DisableXIDCheck() {
     NeedToCheckXID = false;
   }
+  bool HasInjectedXkbShim() const {
+    return InjectedXkbShim;
+  }
+  void SetInjectedXkbShim(bool Enabled) {
+    InjectedXkbShim = Enabled;
+  }
 
   constexpr static uint64_t TASK_MAX_64BIT = (1ULL << 48);
   constexpr static size_t MAX_LDT_ENTRIES = 8192;
@@ -403,6 +409,7 @@ private:
 
   FEX::CodeLoader* LocalLoader {};
   bool NeedToCheckXID {true};
+  bool InjectedXkbShim {false};
 
 #ifdef DEBUG_STRACE
   void Strace(FEXCore::Core::CpuStateFrame* Frame, uint64_t Ret);

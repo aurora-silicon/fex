@@ -582,6 +582,10 @@ int main(int argc, char** argv, char** const envp) {
                           FEX::HLE::x64::CreateHandler(CTX.get(), SignalDelegation.get(), ThunkHandler.get()) :
                           FEX::HLE::x32::CreateHandler(CTX.get(), SignalDelegation.get(), ThunkHandler.get(), std::move(Allocator));
   SyscallHandler->SetCodeLoader(&Loader);
+  if (const auto& XkbShim = Loader.GetInjectedXkbShim()) {
+    SyscallHandler->FM.AddCompatOverlay(XkbShim->GuestPath, XkbShim->HostPath);
+    SyscallHandler->SetInjectedXkbShim(true);
+  }
   CTX->SetSignalDelegator(SignalDelegation.get());
   CTX->SetSyscallHandler(SyscallHandler.get());
   CTX->SetThunkHandler(ThunkHandler.get());

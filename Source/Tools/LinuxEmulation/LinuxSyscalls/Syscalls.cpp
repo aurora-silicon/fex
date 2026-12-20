@@ -12,6 +12,7 @@ $end_info$
 #include "FEXHeaderUtils/StringArgumentParser.h"
 #include "Linux/Utils/ELFContainer.h"
 #include "Linux/Utils/ELFParser.h"
+#include "Linux/Utils/XkbCompat.h"
 
 #include "LinuxSyscalls/LinuxAllocator.h"
 #include "LinuxSyscalls/SignalDelegator.h"
@@ -31,10 +32,12 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/CompilerDefs.h>
+#include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/fextl/fmt.h>
+#include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/sstream.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
@@ -354,23 +357,52 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   // - seccomp inheritance
   // - FEXServer FD inheritance (unshare(CLONE_NEWNET))
   // - FD_CLOEXEC set on FD on anonymous file FD.
-  const bool NeedsEnvpCopy = (IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || HasSeccomp || NeedsFDCopy || NeedsLoaderFD;
+  const bool NeedsFEXEnv = (IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || HasSeccomp || NeedsFDCopy || NeedsLoaderFD;
+  const bool ShouldStripXkbShim = SyscallHandler->HasInjectedXkbShim() && envp != nullptr;
+  const bool NeedsEnvpCopy = NeedsFEXEnv || ShouldStripXkbShim;
 
   // We are trying to execute a shebang handled by a different architecture interpreter (e.g. /usr/bin/python from the host FS).
   // In this case we just defer to the kernel.
   const bool IsForeignShebang = (IsShebang && InterpreterType == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF);
 
+  fextl::list<fextl::string> SanitizedEnvStrings;
   if (NeedsEnvpCopy) {
     if (envp) {
-      auto OldEnvp = envp;
-      while (*OldEnvp) {
-        ///< Copy the pointers to our own vector of environment variables.
-        EnvpArgs.emplace_back(*OldEnvp);
-        ++OldEnvp;
+      if (ShouldStripXkbShim) {
+        const long PageSize = ::sysconf(_SC_PAGESIZE);
+        const size_t MaxPreloadValueBytes = std::max<size_t>(131072, PageSize > 0 ? static_cast<size_t>(PageSize) * 32 : 131072);
+        fextl::string PreloadValue;
+        fextl::string Stripped;
+        for (auto OldEnvp = envp; *OldEnvp; ++OldEnvp) {
+          const auto Status =
+            FEX::XkbCompat::ReadGuestPreloadEntry(*OldEnvp, MaxPreloadValueBytes, PreloadValue, FEXCore::FaultSafeGuestRead::ReadGuestByte);
+          if (Status == FEX::XkbCompat::GuestEnvReadStatus::Fault) {
+            CloseSeccompFD();
+            CloseFDExecFD();
+            return -EFAULT;
+          }
+          if (Status == FEX::XkbCompat::GuestEnvReadStatus::PreloadRead) {
+            const bool Removed = FEX::XkbCompat::StripShimFromPreloadValue(PreloadValue, Stripped);
+            const auto& Kept = Removed ? Stripped : PreloadValue;
+            if (!Removed || !Kept.empty()) {
+              SanitizedEnvStrings.emplace_back(fextl::fmt::format("LD_PRELOAD={}", Kept));
+              EnvpArgs.emplace_back(SanitizedEnvStrings.back().c_str());
+            }
+            continue;
+          }
+          EnvpArgs.emplace_back(*OldEnvp);
+        }
+      } else {
+        auto OldEnvp = envp;
+        while (*OldEnvp) {
+          ///< Copy the pointers to our own vector of environment variables.
+          EnvpArgs.emplace_back(*OldEnvp);
+          ++OldEnvp;
+        }
       }
     }
 
-    if (!IsBinfmtCompatible || NeedsFDCopy) {
+    if (NeedsFEXEnv && (!IsBinfmtCompatible || NeedsFDCopy)) {
       if (NeedsFDCopy) {
         // FEX needs the FD to live past execve when binfmt_misc isn't used,
         // so duplicate the FD if FD_CLOEXEC is set, which removes the FD_CLOEXEC flag.

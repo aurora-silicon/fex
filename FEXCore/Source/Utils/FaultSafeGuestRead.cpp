@@ -14,7 +14,7 @@ extern uint8_t FEX_CopyGuestBytes_Fault1;
 extern uint8_t FEX_CopyGuestBytes_Done;
 }
 
-__attribute__((naked)) FEX_DEFAULT_VISIBILITY int32_t ReadGuestByte(const uint8_t* Src) {
+__attribute__((naked, used)) FEX_DEFAULT_VISIBILITY int32_t ReadGuestByte(const uint8_t* Src) {
   __asm volatile(R"(
     hint #34
   .globl FEX_ReadGuestByte_FaultInst
@@ -26,7 +26,7 @@ __attribute__((naked)) FEX_DEFAULT_VISIBILITY int32_t ReadGuestByte(const uint8_
                    : "memory");
 }
 
-__attribute__((naked)) FEX_DEFAULT_VISIBILITY size_t CopyGuestBytes(void* Dst, const void* Src, size_t Size) {
+__attribute__((naked, used)) FEX_DEFAULT_VISIBILITY size_t CopyGuestBytes(void* Dst, const void* Src, size_t Size) {
   __asm volatile(R"(
     hint #34
     mov x4, #0

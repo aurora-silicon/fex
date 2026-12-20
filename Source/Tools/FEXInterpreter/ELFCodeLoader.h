@@ -9,6 +9,8 @@
 #include "LinuxSyscalls/Syscalls.h"
 #include "VDSO_Emulation.h"
 #include "Linux/Utils/ELFParser.h"
+#include "Linux/Utils/XkbCompat.h"
+#include "PortabilityInfo.h"
 
 #include <cstring>
 
@@ -339,8 +341,37 @@ public:
       EnvironmentVariables.insert(EnvironmentVariables.end(), EnvpList.begin(), EnvpList.end());
     }
 
-    if (InjectLibSegFault()) {
-      EnvironmentVariables.emplace_back("LD_PRELOAD=libSegFault.so");
+    std::optional<fextl::string> HostXkbShimPath {};
+    if (!FEXCore::Config::GetSecureExecution() && XwaylandXkbCompat() && !MainElf.InterpreterElf.empty() &&
+        FEX::XkbCompat::IsXwaylandSession(EnvironmentVariables)) {
+      bool NeedsX11OrGlfw = false;
+      bool UsesSanitizer = false;
+      MainElf.ForEachNeededLibrary([&](std::string_view LibName) {
+        if (FEX::XkbCompat::IsSanitizerLibrary(LibName)) {
+          UsesSanitizer = true;
+          return true;
+        }
+        if (FEX::XkbCompat::IsX11OrGlfwLibrary(LibName)) {
+          NeedsX11OrGlfw = true;
+        }
+        return false;
+      });
+      if (NeedsX11OrGlfw && !UsesSanitizer) {
+        const auto PortableInfo = FEX::ReadPortabilityInformation();
+        const auto SelfDir = FEX::GetSelfPath();
+        const std::optional<std::string_view> SelfDirView = SelfDir ? std::optional<std::string_view> {*SelfDir} : std::nullopt;
+        const auto ContainerPrefix = FEXCore::Config::FindContainerPrefix();
+        HostXkbShimPath =
+          FEX::XkbCompat::FindHostShimPath(Is64BitMode(), GLOBAL_DATA_DIRECTORY, ContainerPrefix, SelfDirView, PortableInfo.IsPortable);
+      }
+    }
+    const std::optional<std::string_view> CandidateGuestPath =
+      HostXkbShimPath ? std::optional<std::string_view> {FEX::XkbCompat::GuestShimPath(Is64BitMode())} : std::nullopt;
+    if (FEX::XkbCompat::UpdateGuestPreloadEnv(EnvironmentVariables, CandidateGuestPath, InjectLibSegFault())) {
+      InjectedXkbShim = FEX::XkbCompat::ShimMount {
+        .GuestPath = *CandidateGuestPath,
+        .HostPath = std::move(*HostXkbShimPath),
+      };
     }
 
     // Calculate argument and envp backing sizes
@@ -382,6 +413,10 @@ public:
 
   int GetMainElfFD() const {
     return MainElf.fd;
+  }
+
+  const std::optional<FEX::XkbCompat::ShimMount>& GetInjectedXkbShim() const {
+    return InjectedXkbShim;
   }
 
   std::optional<uintptr_t> LoadMainElfFile(uintptr_t* BrkBase, FEX::HLE::SyscallMmapInterface* const Handler,
@@ -1051,6 +1086,7 @@ public:
 
   fextl::vector<fextl::string> EnvironmentVariables;
   fextl::vector<const char*> LoaderArgs;
+  std::optional<FEX::XkbCompat::ShimMount> InjectedXkbShim;
 
   fextl::list<auxv_t> AuxVariables;
   uint64_t AuxTabBase {}, AuxTabSize {};
@@ -1074,4 +1110,5 @@ public:
 
   FEX_CONFIG_OPT(AdditionalArguments, ADDITIONALARGUMENTS);
   FEX_CONFIG_OPT(InjectLibSegFault, INJECTLIBSEGFAULT);
+  FEX_CONFIG_OPT(XwaylandXkbCompat, XWAYLANDXKBCOMPAT);
 };

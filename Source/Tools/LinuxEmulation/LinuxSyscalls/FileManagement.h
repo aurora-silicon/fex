@@ -101,6 +101,9 @@ public:
 
   fextl::string GetEmulatedPath(const char* pathname, bool FollowSymlink = false) const;
   fextl::string GetHostPath(fextl::string& Path, bool AliasedOnly) const;
+  void AddCompatOverlay(std::string_view GuestPath, std::string_view HostPath) {
+    ThunkOverlays.emplace(fextl::string {GuestPath}, fextl::string {HostPath});
+  }
 
   bool ReplaceEmuFd(int fd, int flags, uint32_t mode);
 
