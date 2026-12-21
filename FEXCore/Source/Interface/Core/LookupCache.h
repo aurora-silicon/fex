@@ -688,21 +688,23 @@ public:
 #define FEX_UNLOCK_SHARED_NOFP()                                        do {                                                                    if (OutWakeSharedLock) {                                                *OutWakeSharedLock = Shared->Lock.UnlockSharedNoFPNeedsWake();      } else {                                                                Shared->Lock.UnlockSharedNoFP();                                    }                                                                   } while (0)
 
     uintptr_t HostPtr {};
-    bool FromL3 = false;
-    const bool L2Enabled = !DisableL2Cache();
-    LookupCacheEntry* L2Slot = nullptr;
-
-    if (L2Enabled) [[unlikely]] {
+    LookupCacheEntry* L2Fill = nullptr;
+    if (!DisableL2Cache()) [[unlikely]] {
       const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
-      const auto PageOffset = Address & 0x0FFFU;
       const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
       const auto LocalPagePointer = Pointers[PageIndex];
-      if (LocalPagePointer) {
-        auto* BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
-        L2Slot = &BlockPointers[PageOffset];
-        if (L2Slot->GuestCode == Address) {
-          HostPtr = L2Slot->HostCode;
-        }
+      if (!LocalPagePointer) {
+        // Only the slow path can allocate an L2 page, even if L3 has the block.
+        FEX_UNLOCK_SHARED_NOFP();
+        return 0;
+      }
+
+      auto& Slot = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer)[Address & 0x0FFFU];
+      if (Slot.GuestCode == Address && Slot.HostCode) [[likely]] {
+        HostPtr = Slot.HostCode;
+      } else {
+        // Defer the fill until L3 validation and the dynamic L1 resize check both succeed.
+        L2Fill = &Slot;
       }
     }
 
@@ -715,9 +717,7 @@ public:
       }
 
       const auto& Entry = It->second;
-      // Require an existing L2 page backing when L2 is enabled; otherwise fall back once
-      // so CacheBlockMapping can allocate or clear L2 cleanly.
-      if (!Entry.HostCode || (L2Enabled && !L2Slot)) {
+      if (!Entry.HostCode) {
         FEX_UNLOCK_SHARED_NOFP();
         return 0;
       }
@@ -735,7 +735,6 @@ public:
 
       Entry.MarkUsed();
       HostPtr = Entry.HostCode;
-      FromL3 = true;
     }
 
     // Check the 1-second DynamicL1Cache resize tick BEFORE mutating L1/L2/L2L3CacheHits so
@@ -758,9 +757,9 @@ public:
       }
     }
 
-    if (FromL3 && L2Slot) {
-      L2Slot->GuestCode = Address;
-      L2Slot->HostCode = HostPtr;
+    if (L2Fill) {
+      L2Fill->GuestCode = Address;
+      L2Fill->HostCode = HostPtr;
     }
 
     AddL1Entry(Address, HostPtr);

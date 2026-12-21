@@ -54,13 +54,16 @@ struct MoveEnv {
   static constexpr uint64_t Page = 0x10000;
   static constexpr uint64_t A = Page, B = Page + 0x10;
 
-  MoveEnv() {
+  explicit MoveEnv(bool EnableL2 = false) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
     FEXCore::Config::ReloadMetaLayer();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+    if (EnableL2) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, "0");
+    }
     CTX = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures(true));
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
@@ -170,6 +173,43 @@ TEST_CASE("CodeBufferMove - a lookup tracks every page before a fast hit") {
     }
     CHECK(Env.Cached(MoveEnv::A) == 0);
   }
+}
+
+TEST_CASE("CodeBufferMove - a fast lookup needs L2 backing and refills L1 on a hit") {
+  MoveEnv Env {true};
+  GuestToHostMap Map;
+  auto& Cache = *Env.Thread->LookupCache;
+  Cache.Shared = &Map;
+  auto Guard = Env.SharedLock();
+  constexpr std::array Pages {MoveEnv::Page};
+  constexpr auto Guest = MoveEnv::A;
+  {
+    auto Lock = Map.AcquireWriteLock();
+    Cache.AddBlockMapping(Guest, Pages, reinterpret_cast<void*>(0x1000), Lock);
+    Cache.InvalidateCache(Guest, Lock);
+  }
+
+  // The page is tracked in L3, but only a slow lookup can allocate the L2 page.
+  REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0);
+  REQUIRE(Cache.FindBlock(Env.Thread, Guest) == 0x1000);
+  Cache.InvalidateCache(Guest, Map.AcquireWriteLock());
+  REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0x1000);
+
+  // Evict just L1. The next hit must come from the L2 slot refilled above.
+  auto* L1 = reinterpret_cast<FEXCore::LookupCache::LookupCacheEntry*>(Cache.GetL1Pointer());
+  const auto Mask = Cache.GetScaledL1PointerMask() / sizeof(*L1);
+  auto& Slot = L1[FEXCore::LookupCache::HashL1Index(Guest) & Mask];
+  REQUIRE(Slot.GuestCode == Guest);
+  {
+    auto Lock = Map.AcquireWriteLock();
+    Slot = {};
+    Map.BlockList.clear();
+  }
+  CHECK(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0x1000);
+  CHECK(Slot.GuestCode == Guest);
+  CHECK(Slot.HostCode == 0x1000);
+  Cache.InvalidateCache(Guest, Map.AcquireWriteLock());
+  CHECK(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0);
 }
 
 TEST_CASE("CodeBufferMove - moving keeps the entries the new generation has, pointed at its code") {
