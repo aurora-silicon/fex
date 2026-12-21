@@ -259,10 +259,12 @@ public:
 
   fextl::vector<LoadedSection> Sections;
 
+  enum class InterpreterMode { Load, Skip };
+
   ELFCodeLoader(const fextl::string& Filename, int ProgramFDFromEnv, const fextl::string& RootFS, const fextl::vector<fextl::string>& args,
                 const fextl::vector<fextl::string>& ParsedArgs, char** const envp = nullptr,
-                FEXCore::Config::Value<FEXCore::Config::StringArrayType>* AdditionalEnvp = nullptr, bool SkipInterpreter = false,
-                const FEX::XkbCompat::HostShimLocation& HostShim = {}) {
+                FEXCore::Config::Value<FEXCore::Config::StringArrayType>* AdditionalEnvp = nullptr,
+                InterpreterMode Mode = InterpreterMode::Load, const FEX::XkbCompat::HostShimLocation& HostShim = {}) {
     ApplicationArgs = args;
 
     bool LoadedWithFD = false;
@@ -310,7 +312,7 @@ public:
     const auto& AdditionalArgs = AdditionalArguments.All();
     ApplicationArgs.insert(ApplicationArgs.end(), AdditionalArgs.begin(), AdditionalArgs.end());
 
-    if (!MainElf.InterpreterElf.empty() && !SkipInterpreter) {
+    if (!MainElf.InterpreterElf.empty() && Mode == InterpreterMode::Load) {
       if (!InterpElf.ReadElf(ResolveRootfsFile(MainElf.InterpreterElf, RootFS)) && !InterpElf.ReadElf(MainElf.InterpreterElf)) {
         return;
       }

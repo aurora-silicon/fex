@@ -509,7 +509,8 @@ int main(int argc, char** argv, char** const envp) {
     .ExecutableDir = SelfPath ? std::string_view {*SelfPath} : std::string_view {},
     .IsPortable = PortableInfo.IsPortable,
   };
-  ELFCodeLoader Loader {Program.ProgramPath, FEXFD, LDPath(), Args, ParsedArgs, envp, &Environment, /*SkipInterpreter=*/false, HostShim};
+  ELFCodeLoader Loader {
+    Program.ProgramPath, FEXFD, LDPath(), Args, ParsedArgs, envp, &Environment, ELFCodeLoader::InterpreterMode::Load, HostShim};
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Loader.Is64BitMode() ? "1" : "0");
 
   if (!Loader.ELFWasLoaded()) {

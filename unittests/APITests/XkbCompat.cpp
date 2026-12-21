@@ -504,7 +504,9 @@ TEST_CASE("ReadGuestPreloadEntry handles normal entries, faults, page boundaries
       if (FEXCore::FaultSafeGuestRead::TryHandleFault(PC, X0, LR)) {
         Uctx->uc_mcontext.pc = PC;
         Uctx->uc_mcontext.regs[0] = X0;
+        return;
       }
+      _exit(99);
     };
     REQUIRE(::sigaction(SIGSEGV, &Sa, &OldSegv) == 0);
 

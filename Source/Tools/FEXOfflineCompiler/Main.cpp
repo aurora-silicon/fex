@@ -397,7 +397,7 @@ static std::optional<std::string> GenerateSingleCache(FEXCore::ExecutableFileInf
                                                       fextl::set<uintptr_t> BlockList, std::string_view OutDir) {
 #ifndef _WIN32
   ELFCodeLoader Loader(Binary.Filename.c_str(), -1, "", fextl::vector<fextl::string> {Binary.Filename.c_str()},
-                       fextl::vector<fextl::string> {}, nullptr, nullptr, true /* skip interpreter */);
+                       fextl::vector<fextl::string> {}, nullptr, nullptr, ELFCodeLoader::InterpreterMode::Skip);
   if (!Loader.ELFWasLoaded()) {
     fmt::print("Invalid or unsupported ELF file.\n");
     return std::nullopt;
