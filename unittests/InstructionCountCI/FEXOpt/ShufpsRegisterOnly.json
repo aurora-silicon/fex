@@ -9,7 +9,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 63
+    "BinaryCacheVersion": 64
   },
   "Instructions": {
     "shufps xmm0, xmm1, 0x4b": {

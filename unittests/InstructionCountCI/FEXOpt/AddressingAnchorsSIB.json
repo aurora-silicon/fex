@@ -12,7 +12,7 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 63
+    "BinaryCacheVersion": 64
   },
   "Comment": [
     "Verify SIB anchor caching, access-size scaled-window anchors (up to 64 KiB for 128-bit",
