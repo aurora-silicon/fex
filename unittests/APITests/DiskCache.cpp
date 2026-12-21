@@ -285,6 +285,53 @@ TEST_CASE("DiskCache - replaying a disk hit from memory relocates each copy inde
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - duplicate writes to one file replay from memory") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "65536");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    // Both contexts open the empty index before either one publishes its block.
+    Process A;
+    {
+      Process B;
+      A.Compile(0);
+      A.Reopen(); // Drain the first write while B still has the empty index.
+      B.Compile(0);
+    }
+    A.Reopen();
+
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto File = BucketDir(Dir) / *Files.begin();
+    auto Path = File;
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(Path.replace_extension().c_str(), true));
+    FEXCore::DiskCache::Index Index;
+    bool FoundMetadata {};
+    Reader.PopulateIndex(Index, FoundMetadata);
+    REQUIRE(FoundMetadata);
+    REQUIRE(Index.size() == 1);
+    CHECK_FALSE(Index.begin()->second.MoreEntries);
+    const auto& Main = Index.begin()->second.MainEntry;
+    CHECK(Main.Offset + Main.Size == std::filesystem::file_size(File));
+
+    // A separate database with matching records still needs its own entries.
+    FEXCore::DiskCache::IndexedDB Other;
+    REQUIRE(Other.Open(Path.c_str(), true));
+    Other.PopulateIndex(Index, FoundMetadata);
+    REQUIRE(Index.begin()->second.MoreEntries);
+    REQUIRE(Index.begin()->second.MoreEntries->size() == 2);
+    CHECK(Index.begin()->second.MoreEntries->begin()->second.DB == &Other);
+
+    REQUIRE(A.Hits(0));
+    // With mapping disabled the second lookup must use the copy saved by the first.
+    std::filesystem::resize_file(File, 0);
+    CHECK(A.Hits(0));
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - a read-only cache evicts old memory hits without a writer") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);

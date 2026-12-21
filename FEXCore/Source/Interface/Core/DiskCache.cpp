@@ -289,6 +289,16 @@ namespace DiskCache {
         if (It == CacheIndex.end()) {
           CacheIndex.emplace(IndexBlobCommon->hash, IndexCacheHead {std::move(NewEntry), IndexBlobExtra->GuestFootprint, nullptr});
         } else {
+          // Processes can compile the same block before either sees the other's write. Lookup tries a secondary
+          // entry first, but promotes a matching hash to the main entry. Keep one copy so the next hit can use it.
+          // Entries in different databases must still retire independently.
+          auto& Main = It->second.MainEntry;
+          if (!It->second.MoreEntries && Main.DB == this && Main.Size == NewEntry.Size && Main.GuestSize == NewEntry.GuestSize &&
+              It->second.MainEntryFootprint == IndexBlobExtra->GuestFootprint && XXH128_isEqual(Main.GuestHash, NewEntry.GuestHash) &&
+              Main.SparseGuestExtents == NewEntry.SparseGuestExtents) {
+            Main.Offset = NewEntry.Offset;
+            continue;
+          }
           if (!It->second.MoreEntries.get()) {
             It->second.MoreEntries = fextl::make_unique<fextl::multimap<uint64_t, IndexEntry>>();
           }
