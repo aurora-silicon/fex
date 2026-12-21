@@ -681,11 +681,18 @@ public:
       return L1Entry.HostCode;
     }
 
-    if (!Shared->Lock.TryLockSharedNoFP()) [[unlikely]] {
+    auto& Map = *Shared;
+    if (!Map.Lock.TryLockSharedNoFP()) [[unlikely]] {
       return 0;
     }
 
-#define FEX_UNLOCK_SHARED_NOFP()                                        do {                                                                    if (OutWakeSharedLock) {                                                *OutWakeSharedLock = Shared->Lock.UnlockSharedNoFPNeedsWake();      } else {                                                                Shared->Lock.UnlockSharedNoFP();                                    }                                                                   } while (0)
+    auto Unlock = [&]() {
+      if (OutWakeSharedLock) {
+        *OutWakeSharedLock = Map.Lock.UnlockSharedNoFPNeedsWake();
+      } else {
+        Map.Lock.UnlockSharedNoFP();
+      }
+    };
 
     uintptr_t HostPtr {};
     LookupCacheEntry* L2Fill = nullptr;
@@ -695,7 +702,7 @@ public:
       const auto LocalPagePointer = Pointers[PageIndex];
       if (!LocalPagePointer) {
         // Only the slow path can allocate an L2 page, even if L3 has the block.
-        FEX_UNLOCK_SHARED_NOFP();
+        Unlock();
         return 0;
       }
 
@@ -710,15 +717,15 @@ public:
 
     if (!HostPtr) [[likely]] {
       // Try L3 (shared GuestToHostMap::BlockList)
-      auto It = Shared->BlockList.find(Address);
-      if (It == Shared->BlockList.end()) {
-        FEX_UNLOCK_SHARED_NOFP();
+      auto It = Map.BlockList.find(Address);
+      if (It == Map.BlockList.end()) {
+        Unlock();
         return 0;
       }
 
       const auto& Entry = It->second;
       if (!Entry.HostCode) {
-        FEX_UNLOCK_SHARED_NOFP();
+        Unlock();
         return 0;
       }
 
@@ -728,7 +735,7 @@ public:
       for (const auto CodePage : Entry.CodePages()) {
         auto PageIt = CachedCodePages.find(CodePage >> 12);
         if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) {
-          FEX_UNLOCK_SHARED_NOFP();
+          Unlock();
           return 0;
         }
       }
@@ -747,11 +754,11 @@ public:
 #ifdef ARCHITECTURE_arm64
         const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
         if (Freq != 0 && (ReadSampleCounter() - LastPeriodTicks) >= (Freq * SamplePeriodSeconds)) {
-          FEX_UNLOCK_SHARED_NOFP();
+          Unlock();
           return 0;
         }
 #else
-        FEX_UNLOCK_SHARED_NOFP();
+        Unlock();
         return 0;
 #endif
       }
@@ -762,12 +769,13 @@ public:
       L2Fill->HostCode = HostPtr;
     }
 
-    AddL1Entry(Address, HostPtr);
+    // Only this thread can resize L1, and a pending resize returned above.
+    L1Entry.GuestCode = Address;
+    L1Entry.HostCode = HostPtr;
     if (TrackDynamicL1) {
       L2L3CacheHits = NextHits;
     }
-    FEX_UNLOCK_SHARED_NOFP();
-#undef FEX_UNLOCK_SHARED_NOFP
+    Unlock();
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
     return HostPtr;

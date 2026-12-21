@@ -190,7 +190,9 @@ TEST_CASE("CodeBufferMove - a fast lookup needs L2 backing and refills L1 on a h
   }
 
   // The page is tracked in L3, but only a slow lookup can allocate the L2 page.
-  REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0);
+  bool WakeShared = true;
+  REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, Guest, &WakeShared) == 0);
+  CHECK_FALSE(WakeShared);
   REQUIRE(Cache.FindBlock(Env.Thread, Guest) == 0x1000);
   Cache.InvalidateCache(Guest, Map.AcquireWriteLock());
   REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0x1000);
@@ -205,7 +207,9 @@ TEST_CASE("CodeBufferMove - a fast lookup needs L2 backing and refills L1 on a h
     Slot = {};
     Map.BlockList.clear();
   }
-  CHECK(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0x1000);
+  WakeShared = true;
+  CHECK(Cache.TryFindBlockNoFP(Env.Thread, Guest, &WakeShared) == 0x1000);
+  CHECK_FALSE(WakeShared);
   CHECK(Slot.GuestCode == Guest);
   CHECK(Slot.HostCode == 0x1000);
   Cache.InvalidateCache(Guest, Map.AcquireWriteLock());
