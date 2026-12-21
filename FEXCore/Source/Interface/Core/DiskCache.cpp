@@ -54,18 +54,6 @@ namespace DiskCache {
 
   static FileMapperFunc FileMapper = nullptr;
   static FileUnmapperFunc FileUnmapper = nullptr;
-  static thread_local bool SuppressFileMapper = false;
-
-  struct ScopedFileMapperControl {
-    bool Previous;
-    explicit ScopedFileMapperControl(bool Suppress)
-      : Previous(SuppressFileMapper) {
-      SuppressFileMapper = Suppress;
-    }
-    ~ScopedFileMapperControl() {
-      SuppressFileMapper = Previous;
-    }
-  };
 
   IndexedDB::~IndexedDB() {
     if (CacheFileMapping) {
@@ -190,7 +178,7 @@ namespace DiskCache {
     return Valid;
   }
 
-  bool IndexedDB::Open(const fextl::string& CacheDBName, bool ReadOnly) {
+  bool IndexedDB::Open(const fextl::string& CacheDBName, bool ReadOnly, bool AllowMapping) {
     if (!CacheFOZ.Open(CacheDBName + ".foz", ReadOnly)) {
       return false;
     }
@@ -199,7 +187,7 @@ namespace DiskCache {
     }
 
     File::File::FileHandleType CacheFileHandle = CacheFOZ.GetHandle();
-    if (!SuppressFileMapper && FileMapper && FileUnmapper && CacheFileHandle != (File::File::FileHandleType)-1) {
+    if (AllowMapping && FileMapper && FileUnmapper && CacheFileHandle != (File::File::FileHandleType)-1) {
       const auto Size = CacheFOZ.Size();
       if (Size > 0) {
         MappingSize = ReadOnly ? static_cast<uint64_t>(Size) : BIG_MAPPING_SIZE;
@@ -422,9 +410,8 @@ namespace DiskCache {
   }
 
   bool DiskCache::OpenCacheDB(const fextl::string& CacheDBName, bool PreviousGeneration) {
-    ScopedFileMapperControl FileMapperGuard(!MapDiskCacheFiles);
     auto CurDB = fextl::make_unique<IndexedDB>();
-    if (!CurDB->Open(CacheDBName, true)) {
+    if (!CurDB->Open(CacheDBName, true, !!MapDiskCacheFiles)) {
       return false;
     }
 
@@ -565,9 +552,8 @@ namespace DiskCache {
   }
 
   bool DiskCache::OpenRWGeneration(uint32_t Generation) {
-    ScopedFileMapperControl FileMapperGuard(!MapDiskCacheFiles);
     auto DB = fextl::make_unique<IndexedDB>();
-    if (!DB->Open(RWGenerationPath(RWDBBasePath, Generation), false)) {
+    if (!DB->Open(RWGenerationPath(RWDBBasePath, Generation), false, !!MapDiskCacheFiles)) {
       return false;
     }
 

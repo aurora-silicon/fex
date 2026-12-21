@@ -170,7 +170,7 @@ namespace DiskCache {
   class IndexedDB {
   public:
     ~IndexedDB();
-    bool Open(const fextl::string& CacheDBName, bool ReadOnly);
+    bool Open(const fextl::string& CacheDBName, bool ReadOnly, bool AllowMapping = true);
     void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
