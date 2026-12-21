@@ -398,9 +398,12 @@ TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment
 #ifdef VIXL_DISASSEMBLER
     const auto PushZeroIdx = Env.FindDisasm("stp xzr, xzr, [x25, #-16]!");
     REQUIRE(PushZeroIdx.has_value());
-    REQUIRE(*PushZeroIdx + 1 < Env.Capture.Lines.size());
-    CHECK(Env.Capture.Lines[*PushZeroIdx + 1].find("b #+") == 0);
-    CHECK_FALSE(Env.HasDisasm("bl "));
+    const auto& Lines = Env.Capture.Lines;
+    const size_t BranchIdx = *PushZeroIdx + 1;
+    REQUIRE(BranchIdx < Lines.size());
+    CHECK(Lines[BranchIdx].find("b #+") == 0);
+    // VIXL also decodes the address literals after the branch. A literal can look like a linked call.
+    CHECK(std::none_of(Lines.begin(), Lines.begin() + BranchIdx, [](const auto& Line) { return Line.starts_with("bl "); }));
 #endif
     CHECK(Env.CountCallReturnBlocks(0x00A) == 0);
   }
