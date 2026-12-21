@@ -12,6 +12,7 @@ set(TESTS
   CompactedEFLAGS
   CompatTool
   DiskCache
+  ELFLoadLayout
   ExtendedVolatileMetadata
   FaultSafeGuestRead
   fextl_function
@@ -83,6 +84,7 @@ catch_discover_tests(FDSelectSyscallFaults
 target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(ELFLoadLayout PRIVATE "${CMAKE_SOURCE_DIR}/Source/Tools/FEXInterpreter")
 target_include_directories(BlockStartBitmap PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CallReturnNopPadding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

@@ -5,6 +5,7 @@
 #include "ArchHelpers/UContext.h"
 #include "CodeLoader.h"
 #include "Common/FDUtils.h"
+#include "ELFLoadLayout.h"
 #include "FEXCore/Utils/Allocator.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "VDSO_Emulation.h"
@@ -34,11 +35,8 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 
-#define PAGE_START(x) ((x) & ~(uintptr_t)(4095))
-#define PAGE_OFFSET(x) ((x) & 4095)
-#define PAGE_ALIGN(x) (((x) + 4095) & ~(uintptr_t)(4095))
-
 class ELFCodeLoader final : public FEX::CodeLoader {
+  FEX::Loader::ELFLoadLayout Layout {};
   ELFParser MainElf {};
   ELFParser InterpElf {};
 
@@ -55,7 +53,7 @@ class ELFCodeLoader final : public FEX::CodeLoader {
 
   // This calculates the map size for ET_DYN type ELF files.
   // Can't be used for ET_EXEC ELF files because they can have large virtual mapping holes.
-  static size_t CalculateDYNELFSize(const fextl::vector<Elf64_Phdr>& headers) {
+  size_t CalculateDYNELFSize(const fextl::vector<Elf64_Phdr>& headers) const {
     bool had_pt_load = false;
     size_t min_map_address = ~0ULL;
     size_t max_map_address = 0;
@@ -66,7 +64,7 @@ class ELFCodeLoader final : public FEX::CodeLoader {
       }
 
       had_pt_load = true;
-      min_map_address = std::min(min_map_address, PAGE_START(it.p_vaddr));
+      min_map_address = std::min(min_map_address, Layout.Start(it.p_vaddr));
       max_map_address = std::max(max_map_address, it.p_vaddr + it.p_memsz);
     }
 
@@ -75,17 +73,17 @@ class ELFCodeLoader final : public FEX::CodeLoader {
       return 0;
     }
 
-    return FEXCore::AlignUp(max_map_address - min_map_address, FEXCore::Utils::FEX_PAGE_SIZE);
+    return Layout.End(max_map_address - min_map_address);
   }
 
   bool MapFile(const ELFParser& file, uintptr_t Base, const Elf64_Phdr& Header, int prot, int flags,
                FEX::HLE::SyscallMmapInterface* const Handler, FEXCore::Core::InternalThreadState* Thread) {
 
-    auto addr = Base + PAGE_START(Header.p_vaddr);
-    auto size = Header.p_filesz + PAGE_OFFSET(Header.p_vaddr);
-    auto off = Header.p_offset - PAGE_OFFSET(Header.p_vaddr);
+    auto addr = Base + Layout.Start(Header.p_vaddr);
+    auto size = Header.p_filesz + Layout.Offset(Header.p_vaddr);
+    auto off = Header.p_offset - Layout.Offset(Header.p_vaddr);
 
-    size = PAGE_ALIGN(size);
+    size = Layout.End(size);
     if (size == 0) {
       // PT_LOAD section without a file size
       // Will need to have a memory size that is not zero instead
@@ -165,8 +163,8 @@ class ELFCodeLoader final : public FEX::CodeLoader {
       if (Header.p_memsz > Header.p_filesz) {
         // clear bss
         auto BSSStart = LoadBase + Header.p_vaddr + Header.p_filesz;
-        auto BSSPageStart = PAGE_ALIGN(BSSStart);
-        auto BSSPageEnd = PAGE_ALIGN(LoadBase + Header.p_vaddr + Header.p_memsz);
+        auto BSSPageStart = Layout.End(BSSStart);
+        auto BSSPageEnd = Layout.End(LoadBase + Header.p_vaddr + Header.p_memsz);
 
         // Only clear padding bytes if the section is writable
         if (Header.p_flags & PF_W) {
@@ -188,7 +186,7 @@ class ELFCodeLoader final : public FEX::CodeLoader {
 
         // track elf_brk
         if (memend > BrkLoadBase) {
-          BrkLoadBase = FEXCore::AlignUp(memend, FEXCore::Utils::FEX_PAGE_SIZE);
+          BrkLoadBase = Layout.End(memend);
         }
       }
     }
@@ -326,6 +324,9 @@ public:
       }
     }
 
+    // libc uses AT_PAGESZ to apply RELRO after relocation. It must agree with
+    // the page geometry used for the file mapping and anonymous BSS.
+    Layout = FEX::Loader::ELFLoadLayout::ForImage(MainElf.phdrs, FEXCore::Allocator::GetHostPageSize());
     ElfValid = true;
 
     if (envp) {
@@ -649,7 +650,7 @@ public:
     AuxVariables.emplace_back(auxv_t {13, getauxval(AT_GID)});            // AT_GID
     AuxVariables.emplace_back(auxv_t {14, getauxval(AT_EGID)});           // AT_EGID
     AuxVariables.emplace_back(auxv_t {17, getauxval(AT_CLKTCK)});         // AT_CLKTIK
-    AuxVariables.emplace_back(auxv_t {6, FEXCore::Utils::FEX_PAGE_SIZE}); // AT_PAGESIZE
+    AuxVariables.emplace_back(auxv_t {AT_PAGESZ, Layout.PageSize});
     AuxRandom = &AuxVariables.emplace_back(auxv_t {25, ~0ULL});           // AT_RANDOM
     AuxVariables.emplace_back(auxv_t {23, getauxval(AT_SECURE)});         // AT_SECURE
     AuxVariables.emplace_back(auxv_t {8, 0});                             // AT_FLAGS
