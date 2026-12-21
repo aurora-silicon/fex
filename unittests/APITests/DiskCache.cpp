@@ -415,6 +415,99 @@ TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - a small current generation loads alongside a larger previous one") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  MapCacheFiles Mappings;
+  {
+    Process P;
+    constexpr uint32_t OlderBlocks = 128;
+    for (uint32_t i = 0; i < OlderBlocks; ++i) {
+      P.Compile(i);
+    }
+    P.Reopen();
+
+    // Start the next generation without depending on the host code size or the file size limit.
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto File = BucketDir(Dir) / *Files.begin();
+    {
+      FEXCore::DiskCache::IndexedDB Next;
+      REQUIRE(Next.Open((File.parent_path() / (File.stem().string() + ".1")).c_str(), false));
+    }
+    P.Reopen();
+    P.Compile(OlderBlocks);
+    P.Reopen();
+
+    // The newest file is read first. Growing the index for the older file must preserve that first hit.
+    REQUIRE(MapCacheFiles::Live == 2);
+    CHECK(P.Hits(OlderBlocks));
+    for (uint32_t i = 0; i < OlderBlocks; ++i) {
+      REQUIRE(P.Hits(i));
+    }
+    CHECK_FALSE(P.Hits(OlderBlocks + 1));
+  }
+  CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - index reads can split a record or span a large extent list") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    using namespace FEXCore::DiskCache;
+    const auto Path = Dir.Path / "Split";
+    const auto IndexFile = Path.string() + "_idx.foz";
+    IndexedDB DB;
+    REQUIRE(DB.Open(Path.c_str(), false));
+    MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "0123456789abcdef0123456789abcdef", 32);
+    MesaFOZ::mesa_index_db_file_entry Entry {};
+    constexpr size_t WindowSize = 256 * 1024;
+    constexpr uint32_t Count = WindowSize / sizeof(uint32_t);
+    struct IndexData {
+      XXH128_hash_t GuestHash;
+      uint64_t GuestFootprint;
+      uint32_t GuestSize;
+      uint32_t GuestExtentsCount;
+      uint32_t Extents[Count];
+    };
+    const auto Extra = fextl::make_unique<IndexData>();
+    Extra->GuestSize = Count;
+    const fextl::vector<uint8_t> Blob(sizeof(BlobFixedHeader) + Count);
+    for (uint32_t i = 0; i < Count; i += 2) {
+      Extra->Extents[i] = i;
+      Extra->Extents[i + 1] = 1;
+    }
+    const auto Store = [&](uint64_t Hash, uint32_t Words) {
+      Extra->GuestExtentsCount = Words;
+      const auto Size = sizeof(IndexData) - sizeof(Extra->Extents) + Words * sizeof(uint32_t);
+      REQUIRE(DB.StoreCacheBlob(Key, Hash, Blob, Entry, {reinterpret_cast<const uint8_t*>(Extra.get()), Size}));
+    };
+
+    // Leave 119 bytes for the first record, enough for the header but only part of its extent list.
+    std::filesystem::resize_file(IndexFile, std::filesystem::file_size(IndexFile) + WindowSize - 119);
+    Store(1, 2);
+    Store(2, Count);
+    Store(3, 2);
+    Store(4, 2);
+    std::filesystem::resize_file(IndexFile, std::filesystem::file_size(IndexFile) - 1);
+
+    Index Entries;
+    bool FoundMetadata {};
+    DB.PopulateIndex(Entries, FoundMetadata);
+    REQUIRE(Entries.size() == 3);
+    CHECK(Entries.at(1).MainEntry.SparseGuestExtents.size() == 2);
+    const auto& Large = Entries.at(2).MainEntry.SparseGuestExtents;
+    REQUIRE(Large.size() == Count);
+    CHECK(memcmp(Large.data(), Extra->Extents, sizeof(Extra->Extents)) == 0);
+    CHECK(Entries.at(3).MainEntry.Offset > Entries.at(2).MainEntry.Offset);
+    CHECK_FALSE(Entries.contains(4));
+    CHECK_FALSE(FoundMetadata);
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - records after a partial index record still load") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);

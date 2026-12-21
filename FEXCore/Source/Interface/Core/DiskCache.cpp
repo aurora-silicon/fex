@@ -113,15 +113,6 @@ namespace DiskCache {
     return FD ? FD->Size() : -1;
   }
 
-  bool FOZFile::ReadAll(fextl::vector<uint8_t>& Out) {
-    ssize_t FileSize = Size();
-    if (FileSize < FOZ_REF_MAGIC_SIZE) {
-      return false;
-    }
-    Out.resize((size_t)FileSize - FOZ_REF_MAGIC_SIZE);
-    return FD->PRead(Out.data(), Out.size(), FOZ_REF_MAGIC_SIZE) == (ssize_t)Out.size();
-  }
-
   bool FOZFile::ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob) {
     if (FD->PRead(OutBlob.data(), OutBlob.size(), Offset) != (ssize_t)OutBlob.size()) {
       return false;
@@ -233,30 +224,48 @@ namespace DiskCache {
   }
 
   void IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
-    fextl::vector<uint8_t> Data;
-    if (!IndexFOZ.ReadAll(Data)) {
+    const ssize_t IndexFileSize = IndexFOZ.Size();
+    if (IndexFileSize <= FOZ_REF_MAGIC_SIZE) {
       return;
     }
-
-    ssize_t CacheFOZSize = CacheFOZ.Size();
+    const ssize_t CacheFOZSize = CacheFOZ.Size();
     if (CacheFOZSize < 0) {
       return;
     }
 
-    const uint8_t* IndexDataStart = Data.data();
-    const size_t IndexDataSize = Data.size();
+    const size_t IndexDataSize = IndexFileSize - FOZ_REF_MAGIC_SIZE;
     constexpr size_t RecordHeaderSize = sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header);
     constexpr size_t IndexBlobMinSize = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);
-    // Estimate the initial capacity from the common one-extent record. Avoid growing the map repeatedly on startup.
-    if (CacheIndex.empty()) {
-      CacheIndex.reserve(IndexDataSize / (RecordHeaderSize + IndexBlobMinSize + 2 * sizeof(uint32_t)));
+    constexpr size_t MinRecordSize = RecordHeaderSize + IndexBlobMinSize;
+
+    // The newest generation loads first and may have only a few blocks. Estimate one extent per block
+    // and reserve when the next index could double the map. Let smaller additions use normal growth.
+    const size_t EstimatedRecords = IndexDataSize / (MinRecordSize + 2 * sizeof(uint32_t));
+    if (EstimatedRecords >= CacheIndex.size()) {
+      CacheIndex.reserve(CacheIndex.size() + EstimatedRecords);
     }
+
+    // Avoid keeping a copy of the entire index alongside the map. Only read up to the original file size
+    // even if another process appends more records. On a short read keep only records already parsed.
+    fextl::vector<uint8_t> Data;
+    size_t WindowStart = 0;
+    const auto ReadWindow = [&](size_t Offset, size_t Required) {
+      constexpr size_t WindowSize = 256 * 1024;
+      WindowStart = Offset;
+      Data.resize(std::min(IndexDataSize - Offset, std::max(WindowSize, Required)));
+      return IndexFOZ.ReadBlob(FOZ_REF_MAGIC_SIZE + Offset, Data);
+    };
+
     size_t ReadOffset = 0;
-    while (ReadOffset + RecordHeaderSize + IndexBlobMinSize <= IndexDataSize) {
+    while (ReadOffset + MinRecordSize <= IndexDataSize) {
+      if (ReadOffset + MinRecordSize > WindowStart + Data.size() && !ReadWindow(ReadOffset, MinRecordSize)) {
+        return;
+      }
       const size_t RecordOffset = ReadOffset;
-      const auto* FOZKey = reinterpret_cast<const MesaFOZ::foz_payload_key*>(IndexDataStart + RecordOffset);
-      const auto* FOZHeader = reinterpret_cast<const MesaFOZ::foz_payload_header*>(IndexDataStart + RecordOffset + sizeof(*FOZKey));
-      const auto* IndexBlobCommon = reinterpret_cast<const MesaFOZ::mesa_index_db_file_entry*>(IndexDataStart + RecordOffset + RecordHeaderSize);
+      const auto* Record = Data.data() + (RecordOffset - WindowStart);
+      const auto* FOZKey = reinterpret_cast<const MesaFOZ::foz_payload_key*>(Record);
+      const auto* FOZHeader = reinterpret_cast<const MesaFOZ::foz_payload_header*>(Record + sizeof(*FOZKey));
+      const auto* IndexBlobCommon = reinterpret_cast<const MesaFOZ::mesa_index_db_file_entry*>(Record + RecordHeaderSize);
       const auto* IndexBlobExtra = reinterpret_cast<const IndexExtraBlobHeader*>(IndexBlobCommon + 1);
       const auto* GuestExtents = IndexBlobExtra + 1;
 
@@ -269,7 +278,15 @@ namespace DiskCache {
         ++ReadOffset;
         continue;
       }
-      ReadOffset = RecordOffset + RecordHeaderSize + FOZHeader->payload_size;
+      const size_t RecordSize = RecordHeaderSize + FOZHeader->payload_size;
+      if (RecordOffset + RecordSize > WindowStart + Data.size()) {
+        // A split record can itself be larger than a window. Recheck its header after refilling.
+        if (!ReadWindow(RecordOffset, RecordSize)) {
+          return;
+        }
+        continue;
+      }
+      ReadOffset += RecordSize;
 
       // skip corrupt (carefully) so we don't have to figure that out in the hot path later
       if (IndexBlobCommon->cache_db_file_offset > (uint64_t)CacheFOZSize ||
