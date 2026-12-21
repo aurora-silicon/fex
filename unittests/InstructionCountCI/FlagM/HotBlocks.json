@@ -11,7 +11,7 @@
       "AFP",
       "CSSC"
     ],
-    "BinaryCacheVersion": 62
+    "BinaryCacheVersion": 63
   },
   "Instructions": {
     "The Witcher 3": {
@@ -542,8 +542,8 @@
         "mov v16.d[0], v0.d[0]",
         "fmul d0, d16, d19",
         "mov v16.d[0], v0.d[0]",
-        "add x20, x10, #0x216000 (2187264)",
-        "str d16, [x20, #1064]",
+        "add x20, x10, #0x210000 (2162688)",
+        "str d16, [x20, #25640]",
         "mov w5, w7",
         "adds x26, x10, #0x8 (8)",
         "cfinv",

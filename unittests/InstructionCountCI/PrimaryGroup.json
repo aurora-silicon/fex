@@ -9,7 +9,7 @@
       "FLAGM",
       "FLAGM2"
     ],
-    "BinaryCacheVersion": 62
+    "BinaryCacheVersion": 63
   },
   "Comment": [
     "Instructions in this table that are marked optimal don't have their flag calculation part of this assumption",
@@ -1218,13 +1218,13 @@
       "Comment": "GROUP2 0xC1 /3",
       "ExpectedArm64ASM": [
         "cset x20, lo",
-        "uxth w21, w4",
-        "bfi x21, x20, #16, #1",
-        "bfi x21, x21, #17, #17",
-        "bfi x21, x21, #34, #17",
-        "lsr x20, x21, #2",
-        "bfxil x4, x20, #0, #16",
-        "eor x20, x21, #0x2",
+        "mov x0, x4",
+        "bfi x0, x20, #16, #1",
+        "mov x20, x0",
+        "bfi x20, x20, #17, #17",
+        "lsr x21, x20, #2",
+        "bfxil x4, x21, #0, #16",
+        "eor x20, x20, #0x2",
         "ubfx x20, x20, #1, #1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
@@ -1611,17 +1611,17 @@
       "ExpectedInstructionCount": 11,
       "Comment": "GROUP2 0xd1 /2",
       "ExpectedArm64ASM": [
-        "mov w20, w4",
-        "cset x21, lo",
-        "orr w4, w21, w20, lsl #1",
-        "eor x21, x20, #0x80000000",
+        "cset x20, lo",
+        "orr w20, w20, w4, lsl #1",
+        "eor x21, x4, #0x80000000",
         "ubfx x21, x21, #31, #1",
         "mrs x22, nzcv",
         "bfi w22, w21, #29, #1",
-        "eor w20, w4, w20",
-        "ubfx x20, x20, #31, #1",
-        "bfi w22, w20, #28, #1",
-        "msr nzcv, x22"
+        "eor w21, w20, w4",
+        "ubfx x21, x21, #31, #1",
+        "bfi w22, w21, #28, #1",
+        "msr nzcv, x22",
+        "mov x4, x20"
       ]
     },
     "rcl rax, 1": {

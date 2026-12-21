@@ -13,7 +13,7 @@
       "DOTPROD",
       "RPRES"
     ],
-    "BinaryCacheVersion": 62
+    "BinaryCacheVersion": 63
   },
   "Comment": [
     "Verifies optimal ARM64 constant materialization in Arm64Emitter::LoadConstant:",
@@ -110,8 +110,8 @@
         "mov rax, 0x7fffffffffff1234"
       ],
       "ExpectedArm64ASM": [
-        "mov x4, #0x7fffffffffff0000",
-        "movk x4, #0x1234"
+        "mov x4, #0xffffffffffff1234",
+        "movk x4, #0x7fff, lsl #48"
       ]
     },
     "64-bit orr + movk SWAR repeated byte mask plus 1 chunk": {
@@ -155,9 +155,9 @@
         "mov rax, 0x7fffffff12345678"
       ],
       "ExpectedArm64ASM": [
-        "mov x4, #0x7fffffff00000000",
-        "movk x4, #0x5678",
-        "movk x4, #0x1234, lsl #16"
+        "mov x4, #0xffffffffffff5678",
+        "movk x4, #0x1234, lsl #16",
+        "movk x4, #0x7fff, lsl #48"
       ]
     },
     "64-bit orr + 2*movk wrapped bitmask plus 2 chunks": {
