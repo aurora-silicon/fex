@@ -344,16 +344,17 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
 
     for (auto [Guest, Host] : BlockList) {
       static_assert(sizeof(Host->HostCode) == 8, "Breaking change in code cache data layout");
-      static_assert(sizeof(Host->CodePages[0]) == 8, "Breaking change in code cache data layout");
+      const auto Pages = Host->CodePages();
+      static_assert(sizeof(Pages[0]) == 8, "Breaking change in code cache data layout");
 
       Guest -= SourceBinary.FileStartVA;
       ::write(fd, &Guest, sizeof(Guest));
       uint64_t HostCode = Host->HostCode - reinterpret_cast<uintptr_t>(CodeBuffer->GetBufferBase());
       ::write(fd, &HostCode, sizeof(HostCode));
-      uint64_t NumCodePages = Host->CodePages.size();
+      uint64_t NumCodePages = Pages.size();
       ::write(fd, &NumCodePages, sizeof(NumCodePages));
-      LOGMAN_THROW_A_FMT(std::ranges::is_sorted(Host->CodePages), "Code pages aren't sorted");
-      for (auto CodePage : Host->CodePages) {
+      LOGMAN_THROW_A_FMT(std::ranges::is_sorted(Pages), "Code pages aren't sorted");
+      for (auto CodePage : Pages) {
         CodePage -= SourceBinary.FileStartVA;
         ::write(fd, &CodePage, sizeof(CodePage));
       }
@@ -828,7 +829,12 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
 
   // Read block list from cache file
   // TODO: Store section-ized BlockLists in cache file
-  using BlockListEntry = decltype(GuestToHostMap::BlockList)::value_type;
+  // These file-relative pages are adjusted in place before publishing the mapping.
+  struct LoadedBlock {
+    uint64_t HostCode;
+    fextl::vector<uint64_t> CodePages;
+  };
+  using BlockListEntry = std::pair<uint64_t, LoadedBlock>;
   fextl::vector<BlockListEntry> BlockList(Code.NumBlocks);
   {
     auto* Cursor = Code.BlockListInFile;
@@ -883,7 +889,7 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
       LOGMAN_THROW_A_FMT(Block.HostCode < Code.CodeBuffer.size_bytes(), "Host offset {:#x} out of range ({:#x})", Block.HostCode,
                          Code.CodeBuffer.size_bytes());
       auto HostCode = &Code.CodeBuffer[Block.HostCode];
-      LookupCache.AddBlockMapping(Guest + BinarySection.FileStartVA, std::move(Block.CodePages), HostCode, WriteLock);
+      LookupCache.AddBlockMapping(Guest + BinarySection.FileStartVA, Block.CodePages, HostCode, WriteLock);
     }
 
     // Guest code pages

@@ -1249,14 +1249,8 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     }
   }
 
-  fextl::vector<uint64_t> CodePages;
   const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
     NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
-
-  if (BlockInfo) {
-    CodePages.reserve(BlockInfo->CodePages.size());
-    CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
-  }
 
   // Disk Cache
   if (!CodeCache.IsGeneratingCache) {
@@ -1272,6 +1266,12 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     if (CodeMapWriter && Region && Region->FileStartVA != 0) {
       CodeMapWriter->AppendBlock(*Region, GuestRIP);
     }
+  }
+
+  std::span<const uint64_t> CodePages;
+  if (BlockInfo) {
+    // The decoder owns this contiguous list through publication. Each mapping keeps its own copy.
+    CodePages = BlockInfo->CodePages;
   }
 
   // Insert to lookup cache under a single exclusive GuestToHostMap::Lock acquisition to minimize
