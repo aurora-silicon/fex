@@ -131,9 +131,9 @@ TEST_CASE("Allocator - Managed page bitmap does not leak pages or corrupt FreeSp
   auto FirstPage = Allocator->Mmap(nullptr, HostPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   REQUIRE(!HasSyscallError(FirstPage));
 
-  // For a 128 MiB slab, tracking metadata is 4 KiB header + 4 KiB bitset = 8 KiB (aligned up to HostPageSize).
+  // The bitmap holds one bit per host page in this 128 MiB slab.
   // Previously UsedPages.MemSet(NumManagedPages) rounded up to 64 bits and leaked pages 2..63.
-  const size_t ExpectedManagedBytes = FEXCore::AlignUp(8192ULL, HostPageSize);
+  const size_t ExpectedManagedBytes = FEXCore::AlignUp(FEXCore::Utils::FEX_PAGE_SIZE + SlabSize / HostPageSize / 8, HostPageSize);
   CHECK(reinterpret_cast<uintptr_t>(FirstPage) == reinterpret_cast<uintptr_t>(SlabPtr) + ExpectedManagedBytes);
 
   // Calling Munmap on unallocated pages immediately following managed metadata must not corrupt FreeSpace.
@@ -223,6 +223,48 @@ TEST_CASE("Allocator - MAP_FIXED_NOREPLACE failure does not map unrelated hole")
   CHECK(errno == EFAULT);
   close(PipeFds[0]);
   close(PipeFds[1]);
+
+  Alloc::OSAllocator::ReleaseAllocatorWorkaround(std::move(Allocator));
+}
+
+TEST_CASE("Allocator - small requests reserve and release complete host pages") {
+  const size_t HostPageSize = std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+  const size_t MetaSize = (64 * 1024 * 1024) + HostPageSize;
+  constexpr size_t SlabSize = 128 * 1024 * 1024;
+  constexpr int Flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  constexpr int Prot = PROT_READ | PROT_WRITE;
+  auto* Meta = mmap(nullptr, MetaSize, PROT_NONE, Flags, -1, 0);
+  REQUIRE(Meta != MAP_FAILED);
+  auto* Slab = mmap(nullptr, SlabSize, PROT_NONE, Flags, -1, 0);
+  REQUIRE(Slab != MAP_FAILED);
+  fextl::vector<FEXCore::Allocator::MemoryRegion> Regions {
+    {.Ptr = Meta, .Size = MetaSize},
+    {.Ptr = Slab, .Size = SlabSize},
+  };
+  auto Allocator = Alloc::OSAllocator::Create64BitAllocatorWithRegions(Regions);
+
+  // The 32-bit frontend makes a one-guest-page request before a larger host allocation.
+  constexpr size_t GuestPageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  auto* First = static_cast<uint8_t*>(Allocator->Mmap(nullptr, GuestPageSize, Prot, Flags, -1, 0));
+  REQUIRE(!HasSyscallError(First));
+  REQUIRE(reinterpret_cast<uintptr_t>(First) % HostPageSize == 0);
+  auto* Next = static_cast<uint8_t*>(Allocator->Mmap(nullptr, HostPageSize + 1, Prot, Flags, -1, 0));
+  REQUIRE(!HasSyscallError(Next));
+  REQUIRE(Next == First + HostPageSize);
+  if (GuestPageSize < HostPageSize) {
+    CHECK(Allocator->Munmap(First + GuestPageSize, GuestPageSize) == -EINVAL);
+    CHECK(Allocator->Mmap(First + GuestPageSize, GuestPageSize, Prot, Flags | MAP_FIXED, -1, 0) == reinterpret_cast<void*>(-EINVAL));
+  }
+  Next[0] = 17;
+  Next[HostPageSize] = 31;
+
+  REQUIRE(Allocator->Munmap(First, GuestPageSize) == 0);
+  CHECK(Allocator->Mmap(nullptr, GuestPageSize, Prot, Flags, -1, 0) == First);
+  CHECK(Allocator->Mmap(Next + HostPageSize, GuestPageSize, Prot, Flags | MAP_FIXED_NOREPLACE, -1, 0) == reinterpret_cast<void*>(-EEXIST));
+  CHECK(Next[0] == 17);
+  CHECK(Next[HostPageSize] == 31);
+  REQUIRE(Allocator->Munmap(Next, HostPageSize + 1) == 0);
+  CHECK(Allocator->Mmap(Next, 2 * HostPageSize, Prot, Flags | MAP_FIXED_NOREPLACE, -1, 0) == Next);
 
   Alloc::OSAllocator::ReleaseAllocatorWorkaround(std::move(Allocator));
 }
