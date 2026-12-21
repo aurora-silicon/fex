@@ -8,7 +8,6 @@ $end_info$
 
 #include "CompatToolHelpers.h"
 #include "PortabilityInfo.h"
-#include "Common/Config.h"
 #include "FEXCore/Utils/FileLoading.h"
 #include "FEXCore/Utils/StringUtils.h"
 #include "FEXHeaderUtils/Filesystem.h"
@@ -65,8 +64,7 @@ fextl::string GenerateSteamConfigTemplate(const fextl::string& ToolRoot, const f
 }
 
 fextl::string GenerateSteamAppConfig(const fextl::string& SteamConfigDir) {
-  const auto user_config = getenv("FEX_APP_CONFIG");
-  if (user_config && user_config[0] != '\0') {
+  if (FEX::Steam::IsNonEmpty(getenv("FEX_APP_CONFIG"))) {
     // If user supplied config then don't use Steam config.
     return {};
   }
@@ -199,47 +197,41 @@ static void SetupSteamLaunch(const fextl::string& ToolRoot) {
 }
 
 int main(int argc, const char** argv) {
-  const char* ExistingEmulator = getenv("STEAM_COMPAT_EMULATOR");
-  const bool InSteamContainer = ExistingEmulator && ExistingEmulator[0] != '\0';
+  const bool InSteamContainer = FEX::Steam::IsNonEmpty(getenv("STEAM_COMPAT_EMULATOR"));
   const auto Invocation = FEX::Steam::ParseCompatToolArgs(argc, argv, InSteamContainer);
 
-  if (Invocation.Action == FEX::Steam::CompatToolAction::PrintPath) {
-    fextl::fmt::print("{}\n", Invocation.PathArg);
+  if (const auto* Path = std::get_if<FEX::Steam::PrintPath>(&Invocation)) {
+    fextl::fmt::print("{}\n", Path->PathArg);
     return 0;
   }
 
-  if (Invocation.Action == FEX::Steam::CompatToolAction::Error) {
-    fextl::fmt::print(stderr, "FEXCompatTool: {}\n", Invocation.ErrorMessage);
+  if (const auto* Error = std::get_if<FEX::Steam::ParseError>(&Invocation)) {
+    fextl::fmt::print(stderr, "FEXCompatTool: {}\n", Error->Message);
     return 1;
   }
 
-  if (Invocation.IsOuterSteamLaunch) {
-    // This tool's own FEX, configuration and root, never the system's.
-    setenv("FEX_PORTABLE", "1", true);
-  }
-
-  const auto PortableInfo = FEX::ReadPortabilityInformation();
-  const auto ToolRoot = FEX::Steam::ResolveToolRoot(PortableInfo, FEX::GetSelfPath());
-  if (ToolRoot.empty()) {
+  const auto& Run = std::get<FEX::Steam::RunCommand>(Invocation);
+  const auto ToolRoot = FEX::GetSelfPath();
+  if (!ToolRoot || ToolRoot->empty()) {
     fextl::fmt::print(stderr, "FEXCompatTool: unable to resolve compatibility tool directory\n");
     return 1;
   }
 
   const auto SteamConfigDir = FEX::Steam::ResolveSteamConfigDir(getenv("STEAM_COMPAT_DATA_PATH"));
-  if (Invocation.IsOuterSteamLaunch && !SteamConfigDir) {
-    fextl::fmt::print(stderr, "FEXCompatTool: STEAM_COMPAT_DATA_PATH is not set\n");
-    return 1;
-  }
-
-  if (Invocation.IsOuterSteamLaunch) {
-    SetupSteamLaunch(ToolRoot);
+  if (Run.IsOuterSteamLaunch) {
+    if (!SteamConfigDir) {
+      fextl::fmt::print(stderr, "FEXCompatTool: STEAM_COMPAT_DATA_PATH is not set\n");
+      return 1;
+    }
+    setenv("FEX_PORTABLE", "1", true);
+    SetupSteamLaunch(*ToolRoot);
   }
 
   if (SteamConfigDir) {
-    const auto TemplateConfigPath = GenerateSteamConfigTemplate(ToolRoot, *SteamConfigDir);
+    const auto TemplateConfigPath = GenerateSteamConfigTemplate(*ToolRoot, *SteamConfigDir);
     const auto AppConfigPath = GenerateSteamAppConfig(*SteamConfigDir);
 
-    if (!TemplateConfigPath.empty() && FEX::Steam::ShouldSetAppConfigLocation(getenv("FEX_APP_CONFIG_LOCATION"))) {
+    if (!TemplateConfigPath.empty() && !FEX::Steam::IsNonEmpty(getenv("FEX_APP_CONFIG_LOCATION"))) {
       setenv("FEX_APP_CONFIG_LOCATION", TemplateConfigPath.c_str(), true);
     }
 
@@ -248,9 +240,9 @@ int main(int argc, const char** argv) {
     }
   }
 
-  const auto FEXInterpreterPath = ToolRoot + "usr/bin/FEX";
+  const auto FEXInterpreterPath = *ToolRoot + "usr/bin/FEX";
 
-  argv += (Invocation.CommandArgIndex - 1);
+  argv += Run.IsOuterSteamLaunch ? 2 : 0;
   argv[0] = FEXInterpreterPath.c_str();
   execv(FEXInterpreterPath.c_str(), const_cast<char* const*>(argv));
 

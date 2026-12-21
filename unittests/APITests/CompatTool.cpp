@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "CompatToolHelpers.h"
+#include "Common/Config.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -10,98 +11,152 @@
 #include <string_view>
 #include <unistd.h>
 
+namespace {
+struct TempDir {
+  std::filesystem::path Path;
+
+  explicit TempDir(const char* Prefix) {
+    auto Pattern = (std::filesystem::temp_directory_path() / (std::string {Prefix} + "XXXXXX")).string();
+    char* Created = ::mkdtemp(Pattern.data());
+    REQUIRE(Created != nullptr);
+    Path = Created;
+  }
+
+  ~TempDir() {
+    std::error_code EC;
+    for (const auto& Entry : std::filesystem::recursive_directory_iterator(Path, EC)) {
+      if (Entry.is_regular_file(EC) && !Entry.is_symlink(EC)) {
+        ::chmod(Entry.path().c_str(), 0644);
+      }
+    }
+    std::filesystem::remove_all(Path, EC);
+  }
+};
+} // namespace
+
 TEST_CASE("ParseCompatToolArgs handles Steam launch verbs, path verbs, inner calls, and errors", "[CompatTool]") {
   SECTION("run -- launches command as outer Steam call") {
     const char* argv[] = {"/tool/fex-compat-tool", "run", "--", "/bin/true", "--flag"};
     const auto Res = FEX::Steam::ParseCompatToolArgs(5, argv);
-    CHECK(Res.Action == FEX::Steam::CompatToolAction::RunCommand);
-    CHECK(Res.IsOuterSteamLaunch);
-    CHECK(Res.CommandArgIndex == 3);
+    const auto* Run = std::get_if<FEX::Steam::RunCommand>(&Res);
+    REQUIRE(Run != nullptr);
+    CHECK(Run->IsOuterSteamLaunch);
   }
 
   SECTION("waitforexitandrun -- launches command as outer Steam call") {
     const char* argv[] = {"/tool/fex-compat-tool", "waitforexitandrun", "--", "/usr/bin/game"};
     const auto Res = FEX::Steam::ParseCompatToolArgs(4, argv);
-    CHECK(Res.Action == FEX::Steam::CompatToolAction::RunCommand);
-    CHECK(Res.IsOuterSteamLaunch);
-    CHECK(Res.CommandArgIndex == 3);
+    const auto* Run = std::get_if<FEX::Steam::RunCommand>(&Res);
+    REQUIRE(Run != nullptr);
+    CHECK(Run->IsOuterSteamLaunch);
   }
 
   SECTION("getcompatpath and getnativepath succeed with or without separator") {
     {
       const char* argv[] = {"/tool/fex-compat-tool", "getcompatpath", "--", "/home/user/save"};
       const auto Res = FEX::Steam::ParseCompatToolArgs(4, argv);
-      CHECK(Res.Action == FEX::Steam::CompatToolAction::PrintPath);
-      CHECK(Res.PathArg == "/home/user/save");
+      const auto* Path = std::get_if<FEX::Steam::PrintPath>(&Res);
+      REQUIRE(Path != nullptr);
+      CHECK(Path->PathArg == "/home/user/save");
     }
     {
       const char* argv[] = {"/tool/fex-compat-tool", "getnativepath", "/home/user/save"};
       const auto Res = FEX::Steam::ParseCompatToolArgs(3, argv);
-      CHECK(Res.Action == FEX::Steam::CompatToolAction::PrintPath);
-      CHECK(Res.PathArg == "/home/user/save");
+      const auto* Path = std::get_if<FEX::Steam::PrintPath>(&Res);
+      REQUIRE(Path != nullptr);
+      CHECK(Path->PathArg == "/home/user/save");
     }
   }
 
-  SECTION("inner emulator.json main_argv passes command directly even when command has -- argument") {
+  SECTION("inner emulator.json main_argv passes command directly even when command matches a Steam verb") {
+    auto CheckInner = [](int argc, const char* const* argv, bool InContainer) {
+      const auto Res = FEX::Steam::ParseCompatToolArgs(argc, argv, InContainer);
+      const auto* Run = std::get_if<FEX::Steam::RunCommand>(&Res);
+      REQUIRE(Run != nullptr);
+      CHECK_FALSE(Run->IsOuterSteamLaunch);
+    };
+
     {
       const char* argv[] = {"/tool/FEXCompatTool", "/usr/bin/game", "--arg"};
-      const auto Res = FEX::Steam::ParseCompatToolArgs(3, argv);
-      CHECK(Res.Action == FEX::Steam::CompatToolAction::RunCommand);
-      CHECK_FALSE(Res.IsOuterSteamLaunch);
-      CHECK(Res.CommandArgIndex == 1);
+      CheckInner(3, argv, false);
     }
     {
       const char* argv[] = {"/tool/FEXCompatTool", "/usr/bin/game", "--", "--flag"};
-      const auto Res = FEX::Steam::ParseCompatToolArgs(4, argv);
-      CHECK(Res.Action == FEX::Steam::CompatToolAction::RunCommand);
-      CHECK_FALSE(Res.IsOuterSteamLaunch);
-      CHECK(Res.CommandArgIndex == 1);
+      CheckInner(4, argv, false);
     }
     {
       const char* argv[] = {"/tool/FEXCompatTool", "env", "--", "/usr/bin/game"};
-      const auto Res = FEX::Steam::ParseCompatToolArgs(4, argv, true);
-      CHECK(Res.Action == FEX::Steam::CompatToolAction::RunCommand);
-      CHECK_FALSE(Res.IsOuterSteamLaunch);
-      CHECK(Res.CommandArgIndex == 1);
+      CheckInner(4, argv, true);
+    }
+    {
+      const char* argv[] = {"/tool/FEXCompatTool", "run", "arg"};
+      CheckInner(3, argv, true);
+    }
+    {
+      const char* argv[] = {"/tool/FEXCompatTool", "waitforexitandrun", "arg"};
+      CheckInner(3, argv, true);
+    }
+    {
+      const char* argv[] = {"/tool/FEXCompatTool", "run", "--", "arg"};
+      CheckInner(4, argv, true);
+    }
+    {
+      const char* argv[] = {"/tool/FEXCompatTool", "getnativepath", "arg"};
+      CheckInner(3, argv, true);
+    }
+    {
+      const char* argv[] = {"/tool/FEXCompatTool", "getcompatpath", "--", "arg"};
+      CheckInner(4, argv, true);
+    }
+    {
+      const char* argv[] = {"/tool/fex-compat-tool", "getnativepath", "/home/user/save"};
+      const auto Res = FEX::Steam::ParseCompatToolArgs(3, argv, true);
+      const auto* Path = std::get_if<FEX::Steam::PrintPath>(&Res);
+      REQUIRE(Path != nullptr);
+      CHECK(Path->PathArg == "/home/user/save");
+    }
+    {
+      const char* argv[] = {"/tool/fex-compat-tool", "run", "arg"};
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(3, argv, true)));
     }
   }
 
   SECTION("rejects missing arguments and unsupported Steam verbs") {
     {
       const char* argv[] = {"/tool/fex-compat-tool"};
-      CHECK(FEX::Steam::ParseCompatToolArgs(1, argv).Action == FEX::Steam::CompatToolAction::Error);
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(1, argv)));
     }
     {
       const char* argv[] = {"/tool/fex-compat-tool", "run", "--"};
-      CHECK(FEX::Steam::ParseCompatToolArgs(3, argv).Action == FEX::Steam::CompatToolAction::Error);
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(3, argv)));
     }
     {
       const char* argv[] = {"/tool/fex-compat-tool", "waitforexitandrun", "/bin/true"};
-      CHECK(FEX::Steam::ParseCompatToolArgs(3, argv).Action == FEX::Steam::CompatToolAction::Error);
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(3, argv)));
     }
     {
       const char* argv[] = {"/tool/fex-compat-tool", "getcompatpath", "--"};
-      CHECK(FEX::Steam::ParseCompatToolArgs(3, argv).Action == FEX::Steam::CompatToolAction::Error);
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(3, argv)));
     }
     {
       const char* argv[] = {"/tool/fex-compat-tool", "getnativepath"};
-      CHECK(FEX::Steam::ParseCompatToolArgs(2, argv).Action == FEX::Steam::CompatToolAction::Error);
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(2, argv)));
     }
     {
       const char* argv[] = {"/tool/fex-compat-tool", "unsupportedverb", "--", "/bin/true"};
-      CHECK(FEX::Steam::ParseCompatToolArgs(4, argv).Action == FEX::Steam::CompatToolAction::Error);
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(4, argv)));
     }
     {
       const char* argv[] = {"/tool/fex-compat-tool", "unsupportedverb"};
-      CHECK(FEX::Steam::ParseCompatToolArgs(2, argv).Action == FEX::Steam::CompatToolAction::Error);
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(2, argv)));
     }
     {
       const char* argv[] = {"/tool/fex-compat-tool", "unsupportedverb", "/example"};
-      CHECK(FEX::Steam::ParseCompatToolArgs(3, argv).Action == FEX::Steam::CompatToolAction::Error);
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(3, argv)));
     }
     {
       const char* argv[] = {"/tool/fex-compat-tool", "/bin/true"};
-      CHECK(FEX::Steam::ParseCompatToolArgs(2, argv).Action == FEX::Steam::CompatToolAction::Error);
+      CHECK(std::holds_alternative<FEX::Steam::ParseError>(FEX::Steam::ParseCompatToolArgs(2, argv)));
     }
   }
 }
@@ -123,19 +178,10 @@ TEST_CASE("ResolveSteamConfigDir requires non-empty STEAM_COMPAT_DATA_PATH", "[C
   CHECK(std::string_view {*Root} == "/fex-emu/");
 }
 
-TEST_CASE("ShouldSetAppConfigLocation preserves non-empty user overrides", "[CompatTool]") {
-  CHECK(FEX::Steam::ShouldSetAppConfigLocation(nullptr));
-  CHECK(FEX::Steam::ShouldSetAppConfigLocation(""));
-  CHECK_FALSE(FEX::Steam::ShouldSetAppConfigLocation("/home/user/custom-fex/"));
-}
-
-TEST_CASE("ResolveToolRoot never produces a working-directory-relative fallback", "[CompatTool]") {
-  const FEX::Config::PortableInformation Portable {true, "/opt/fex-aurora/"};
-  CHECK(std::string_view {FEX::Steam::ResolveToolRoot(Portable, "/other/")} == "/opt/fex-aurora/");
-
-  const FEX::Config::PortableInformation NonPortable {false, {}};
-  CHECK(std::string_view {FEX::Steam::ResolveToolRoot(NonPortable, "/opt/fex-aurora/")} == "/opt/fex-aurora/");
-  CHECK(FEX::Steam::ResolveToolRoot(NonPortable, std::nullopt).empty());
+TEST_CASE("IsNonEmpty distinguishes unset, empty, and non-empty environment values", "[CompatTool]") {
+  CHECK_FALSE(FEX::Steam::IsNonEmpty(nullptr));
+  CHECK_FALSE(FEX::Steam::IsNonEmpty(""));
+  CHECK(FEX::Steam::IsNonEmpty("/home/user/custom-fex/"));
 }
 
 TEST_CASE("GetConfigDirectory ignores empty FEX_APP_CONFIG_LOCATION and STEAM_COMPAT_DATA_PATH", "[CompatTool]") {
@@ -164,38 +210,27 @@ TEST_CASE("GetConfigDirectory ignores empty FEX_APP_CONFIG_LOCATION and STEAM_CO
     }
   };
 
-  auto Pattern = (std::filesystem::temp_directory_path() / "fex_cfg_dir_test_XXXXXX").string();
-  char* Created = ::mkdtemp(Pattern.data());
-  REQUIRE(Created != nullptr);
-  const std::filesystem::path TempRoot {Created};
-  const std::filesystem::path FakeHomePath = TempRoot / "home";
-  const std::filesystem::path FakeXdgPath = TempRoot / "xdg";
+  TempDir Root {"fex_cfg_dir_test_"};
+  const std::filesystem::path FakeHomePath = Root.Path / "home";
+  const std::filesystem::path FakeXdgPath = Root.Path / "xdg";
   std::filesystem::create_directories(FakeHomePath);
   const std::string FakeHome = FakeHomePath.string();
   const std::string FakeXdg = FakeXdgPath.string();
 
-  {
-    ScopedEnv HomeEnv {"HOME", FakeHome.c_str()};
-    ScopedEnv XdgEnv {"XDG_CONFIG_HOME", FakeXdg.c_str()};
-    ScopedEnv OverrideEnv {"FEX_APP_CONFIG_LOCATION", ""};
-    ScopedEnv SteamEnv {"STEAM_COMPAT_DATA_PATH", ""};
+  ScopedEnv HomeEnv {"HOME", FakeHome.c_str()};
+  ScopedEnv XdgEnv {"XDG_CONFIG_HOME", FakeXdg.c_str()};
+  ScopedEnv OverrideEnv {"FEX_APP_CONFIG_LOCATION", ""};
+  ScopedEnv SteamEnv {"STEAM_COMPAT_DATA_PATH", ""};
 
-    const FEX::Config::PortableInformation NonPortable {false, {}};
-    const auto Dir = FEX::Config::GetConfigDirectory(false, NonPortable);
-    CHECK(std::string_view {Dir} == FakeXdg + "/fex-emu/");
-  }
-
-  std::error_code EC;
-  std::filesystem::remove_all(TempRoot, EC);
+  const FEX::Config::PortableInformation NonPortable {false, {}};
+  const auto Dir = FEX::Config::GetConfigDirectory(false, NonPortable);
+  CHECK(std::string_view {Dir} == FakeXdg + "/fex-emu/");
 }
 
 TEST_CASE("WriteFileAtomically replaces symlinks without modifying their targets", "[CompatTool]") {
-  auto Pattern = (std::filesystem::temp_directory_path() / "fex_atomic_write_test_XXXXXX").string();
-  char* Created = ::mkdtemp(Pattern.data());
-  REQUIRE(Created != nullptr);
-  const std::filesystem::path TempRoot {Created};
-  const std::filesystem::path Target = TempRoot / "sentinel.json";
-  const std::filesystem::path OutDir = TempRoot / "compat/fex-emu";
+  TempDir Root {"fex_atomic_write_test_"};
+  const std::filesystem::path Target = Root.Path / "sentinel.json";
+  const std::filesystem::path OutDir = Root.Path / "compat/fex-emu";
   std::filesystem::create_directories(OutDir);
 
   {
@@ -233,19 +268,17 @@ TEST_CASE("WriteFileAtomically replaces symlinks without modifying their targets
     struct stat St {};
     REQUIRE(::lstat(ReadOnlyPath.c_str(), &St) == 0);
     CHECK((St.st_mode & 0777) == 0444);
-
-    ::chmod(ReadOnlyPath.c_str(), 0644);
   }
 
   SECTION("Rejects symlinked output directories (live and dangling)") {
-    const std::filesystem::path RealTargetDir = TempRoot / "user-config";
+    const std::filesystem::path RealTargetDir = Root.Path / "user-config";
     std::filesystem::create_directories(RealTargetDir);
     const std::filesystem::path Protected = RealTargetDir / "Config.json";
     {
       std::ofstream Out(Protected);
       Out << "{\"personal\":true}\n";
     }
-    const std::filesystem::path DirLink = TempRoot / "compat-link/fex-emu";
+    const std::filesystem::path DirLink = Root.Path / "compat-link/fex-emu";
     std::filesystem::create_directories(DirLink.parent_path());
     std::filesystem::create_symlink(RealTargetDir, DirLink);
 
@@ -255,15 +288,12 @@ TEST_CASE("WriteFileAtomically replaces symlinks without modifying their targets
     std::string Content((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
     CHECK(Content == "{\"personal\":true}\n");
 
-    const std::filesystem::path DanglingTarget = TempRoot / "nonexistent-target";
-    const std::filesystem::path DanglingLink = TempRoot / "compat-dangling/fex-emu";
+    const std::filesystem::path DanglingTarget = Root.Path / "nonexistent-target";
+    const std::filesystem::path DanglingLink = Root.Path / "compat-dangling/fex-emu";
     std::filesystem::create_directories(DanglingLink.parent_path());
     std::filesystem::create_symlink(DanglingTarget, DanglingLink);
 
     CHECK_FALSE(FEX::Steam::WriteFileAtomically(fextl::string {DanglingLink.string() + "/"}, "Config.json", "{\"clobber\":1}\n"));
     CHECK_FALSE(std::filesystem::exists(DanglingTarget));
   }
-
-  std::error_code EC;
-  std::filesystem::remove_all(TempRoot, EC);
 }
