@@ -305,6 +305,7 @@ struct ELFParser {
    */
   template<typename CallbackT>
   bool ForEachNeededLibrary(CallbackT&& Callback) const {
+    constexpr size_t MaxLibNameLen = 256;
     if (fd == -1) {
       return false;
     }
@@ -314,97 +315,33 @@ struct ELFParser {
       return false;
     }
 
-    if (type == ::ELFLoader::ELFContainer::TYPE_X86_32) {
-      return ForEachNeededLibrary<Elf32_Dyn>(*phdr_it, std::forward<CallbackT>(Callback));
-    } else if (type == ::ELFLoader::ELFContainer::TYPE_X86_64) {
-      return ForEachNeededLibrary<Elf64_Dyn>(*phdr_it, std::forward<CallbackT>(Callback));
-    }
-    return false;
-  }
-
-  template<typename Elf_Dyn, typename CallbackT>
-  bool ForEachNeededLibrary(const Elf64_Phdr& phdr, CallbackT&& Callback) const {
-    constexpr size_t MaxDynamicEntries = 16384;
-    constexpr size_t MaxNeededEntries = 4096;
-    constexpr uint64_t MaxStrTabBytes = 16ULL * 1024 * 1024;
-    constexpr size_t MaxLibNameLen = 256;
-
     struct stat St {};
     if (fstat(fd, &St) != 0 || St.st_size <= 0) {
       return false;
     }
     const uint64_t FileSize = static_cast<uint64_t>(St.st_size);
 
-    if (phdr.p_filesz < sizeof(Elf_Dyn) || phdr.p_offset > FileSize) {
+    std::optional<DynamicNeededTable> Table;
+    if (type == ::ELFLoader::ELFContainer::TYPE_X86_32) {
+      Table = ReadDynamicNeededTable<Elf32_Dyn>(*phdr_it, FileSize);
+    } else if (type == ::ELFLoader::ELFContainer::TYPE_X86_64) {
+      Table = ReadDynamicNeededTable<Elf64_Dyn>(*phdr_it, FileSize);
+    }
+    if (!Table) {
       return false;
     }
 
-    const uint64_t AvailDynBytes = std::min<uint64_t>(phdr.p_filesz, FileSize - phdr.p_offset);
-    const size_t EntryCount = std::min<size_t>(static_cast<size_t>(AvailDynBytes / sizeof(Elf_Dyn)), MaxDynamicEntries);
-    if (EntryCount == 0) {
-      return false;
-    }
-
-    const size_t ReadBytes = EntryCount * sizeof(Elf_Dyn);
-    if (phdr.p_offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
-      return false;
-    }
-    fextl::vector<Elf_Dyn> Entries(EntryCount);
-    if (pread(fd, Entries.data(), ReadBytes, static_cast<off_t>(phdr.p_offset)) != static_cast<ssize_t>(ReadBytes)) {
-      return false;
-    }
-
-    uint64_t StrTabVA = 0;
-    uint64_t StrTabSize = 0;
-    bool HasStrTab = false;
-    bool HasStrSz = false;
-    fextl::vector<uint64_t> NeededOffsets;
-
-    for (const auto& Entry : Entries) {
-      if (Entry.d_tag == DT_NULL) {
-        break;
-      }
-      if (Entry.d_tag == DT_STRTAB) {
-        StrTabVA = static_cast<uint64_t>(Entry.d_un.d_ptr);
-        HasStrTab = true;
-      } else if (Entry.d_tag == DT_STRSZ) {
-        StrTabSize = static_cast<uint64_t>(Entry.d_un.d_val);
-        HasStrSz = true;
-      } else if (Entry.d_tag == DT_NEEDED && NeededOffsets.size() < MaxNeededEntries) {
-        NeededOffsets.push_back(static_cast<uint64_t>(Entry.d_un.d_val));
-      }
-    }
-
-    if (!HasStrTab || !HasStrSz || StrTabSize == 0 || StrTabSize > MaxStrTabBytes || NeededOffsets.empty()) {
-      return false;
-    }
-
-    std::optional<uint64_t> StrTabFileOff;
-    for (const auto& LoadPhdr : phdrs) {
-      if (LoadPhdr.p_type != PT_LOAD || LoadPhdr.p_filesz == 0) {
-        continue;
-      }
-      if (StrTabVA >= LoadPhdr.p_vaddr && (StrTabVA - LoadPhdr.p_vaddr) < LoadPhdr.p_filesz) {
-        const uint64_t Delta = StrTabVA - LoadPhdr.p_vaddr;
-        uint64_t FileOff = 0;
-        if (StrTabSize <= LoadPhdr.p_filesz - Delta && !__builtin_add_overflow(LoadPhdr.p_offset, Delta, &FileOff) && FileOff <= FileSize &&
-            StrTabSize <= FileSize - FileOff && FileOff <= static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
-          StrTabFileOff = FileOff;
-          break;
-        }
-      }
-    }
-
+    const auto StrTabFileOff = ResolveVARangeToFileOffset(Table->StrTabVA, Table->StrTabSize, FileSize);
     if (!StrTabFileOff) {
       return false;
     }
 
-    fextl::string StrTab(static_cast<size_t>(StrTabSize), '\0');
+    fextl::string StrTab(static_cast<size_t>(Table->StrTabSize), '\0');
     if (pread(fd, StrTab.data(), StrTab.size(), static_cast<off_t>(*StrTabFileOff)) != static_cast<ssize_t>(StrTab.size())) {
       return false;
     }
 
-    for (uint64_t Offset : NeededOffsets) {
+    for (uint64_t Offset : Table->NeededOffsets) {
       if (Offset >= StrTab.size()) {
         continue;
       }
@@ -415,10 +352,7 @@ struct ELFParser {
         continue;
       }
       const size_t NameLen = static_cast<const char*>(Nul) - (StrTab.data() + Start);
-      if (NameLen == 0) {
-        continue;
-      }
-      if (Callback(std::string_view {StrTab.data() + Start, NameLen})) {
+      if (NameLen != 0 && Callback(std::string_view {StrTab.data() + Start, NameLen})) {
         return true;
       }
     }
@@ -646,6 +580,75 @@ struct ELFParser {
   }
 
 private:
+  struct DynamicNeededTable {
+    uint64_t StrTabVA {};
+    uint64_t StrTabSize {};
+    fextl::vector<uint64_t> NeededOffsets {};
+  };
+
+  template<typename Elf_Dyn>
+  std::optional<DynamicNeededTable> ReadDynamicNeededTable(const Elf64_Phdr& phdr, uint64_t FileSize) const {
+    constexpr size_t MaxDynamicEntries = 16384;
+    constexpr size_t MaxNeededEntries = 4096;
+    constexpr uint64_t MaxStrTabBytes = 16ULL * 1024 * 1024;
+
+    if (phdr.p_filesz < sizeof(Elf_Dyn) || phdr.p_offset > FileSize || phdr.p_offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      return std::nullopt;
+    }
+
+    const uint64_t AvailDynBytes = std::min<uint64_t>(phdr.p_filesz, FileSize - phdr.p_offset);
+    const size_t EntryCount = std::min<size_t>(static_cast<size_t>(AvailDynBytes / sizeof(Elf_Dyn)), MaxDynamicEntries);
+    if (EntryCount == 0) {
+      return std::nullopt;
+    }
+
+    const size_t ReadBytes = EntryCount * sizeof(Elf_Dyn);
+    fextl::vector<Elf_Dyn> Entries(EntryCount);
+    if (pread(fd, Entries.data(), ReadBytes, static_cast<off_t>(phdr.p_offset)) != static_cast<ssize_t>(ReadBytes)) {
+      return std::nullopt;
+    }
+
+    DynamicNeededTable Table {};
+    bool HasStrTab = false;
+    bool HasStrSz = false;
+    for (const auto& Entry : Entries) {
+      if (Entry.d_tag == DT_NULL) {
+        break;
+      }
+      if (Entry.d_tag == DT_STRTAB) {
+        Table.StrTabVA = static_cast<uint64_t>(Entry.d_un.d_ptr);
+        HasStrTab = true;
+      } else if (Entry.d_tag == DT_STRSZ) {
+        Table.StrTabSize = static_cast<uint64_t>(Entry.d_un.d_val);
+        HasStrSz = true;
+      } else if (Entry.d_tag == DT_NEEDED && Table.NeededOffsets.size() < MaxNeededEntries) {
+        Table.NeededOffsets.push_back(static_cast<uint64_t>(Entry.d_un.d_val));
+      }
+    }
+
+    if (!HasStrTab || !HasStrSz || Table.StrTabSize == 0 || Table.StrTabSize > MaxStrTabBytes || Table.NeededOffsets.empty()) {
+      return std::nullopt;
+    }
+    return Table;
+  }
+
+  std::optional<uint64_t> ResolveVARangeToFileOffset(uint64_t VA, uint64_t Size, uint64_t FileSize) const {
+    for (const auto& LoadPhdr : phdrs) {
+      if (LoadPhdr.p_type != PT_LOAD || LoadPhdr.p_filesz == 0) {
+        continue;
+      }
+      if (VA >= LoadPhdr.p_vaddr && (VA - LoadPhdr.p_vaddr) < LoadPhdr.p_filesz) {
+        const uint64_t Delta = VA - LoadPhdr.p_vaddr;
+        uint64_t FileOff = 0;
+        if (Size <= LoadPhdr.p_filesz - Delta && !__builtin_add_overflow(LoadPhdr.p_offset, Delta, &FileOff) && FileOff <= FileSize &&
+            Size <= FileSize - FileOff && FileOff <= static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+          return FileOff;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
   /// Returns true if loading section headers succeeded
   bool EnsureSectionHeadersLoaded() {
     if (shdrs.has_value()) {

@@ -2,9 +2,12 @@
 #pragma once
 
 #include <FEXCore/fextl/fmt.h>
+#include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
+#include <FEXHeaderUtils/Filesystem.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -48,8 +51,7 @@ inline bool IsX11OrGlfwLibrary(std::string_view LibName) {
 }
 
 inline bool IsSanitizerLibrary(std::string_view Entry) {
-  const size_t Slash = Entry.find_last_of('/');
-  const std::string_view Base = (Slash == std::string_view::npos) ? Entry : Entry.substr(Slash + 1);
+  const std::string_view Base = FHU::Filesystem::GetFilename(Entry);
 
   for (const std::string_view Sanitizer : {"libasan.so", "libtsan.so", "libmsan.so", "liblsan.so", "libubsan.so", "libhwasan.so"}) {
     if (MatchesVersionedSoname(Base, Sanitizer)) {
@@ -65,6 +67,23 @@ inline bool IsSanitizerLibrary(std::string_view Entry) {
   }
 
   return false;
+}
+
+template<typename ElfParserT>
+inline bool ShouldInjectForElf(const ElfParserT& MainElf) {
+  bool NeedsX11OrGlfw = false;
+  bool UsesSanitizer = false;
+  MainElf.ForEachNeededLibrary([&](std::string_view LibName) {
+    if (IsSanitizerLibrary(LibName)) {
+      UsesSanitizer = true;
+      return true;
+    }
+    if (IsX11OrGlfwLibrary(LibName)) {
+      NeedsX11OrGlfw = true;
+    }
+    return false;
+  });
+  return NeedsX11OrGlfw && !UsesSanitizer;
 }
 
 inline std::optional<std::string_view> FindEnvValue(const fextl::vector<fextl::string>& Envp, std::string_view Key) {
@@ -112,26 +131,41 @@ inline fextl::string JoinPaths(std::string_view Prefix, std::string_view Suffix)
   return fextl::fmt::format("{}/{}", Prefix, Suffix);
 }
 
-inline std::optional<fextl::string> FindHostShimPath(bool Is64Bit, std::string_view GlobalDataDir, std::string_view ContainerPrefix = {},
-                                                     std::optional<std::string_view> ExecutableDir = std::nullopt, bool IsPortable = false) {
+struct HostShimLocation {
+  std::string_view GlobalDataDir {};
+  std::string_view ContainerPrefix {};
+  std::string_view ExecutableDir {};
+  bool IsPortable {false};
+};
+
+struct PrepareOptions {
+  bool Enabled {false};
+  bool IsSecureExecution {false};
+  bool Is64Bit {false};
+  bool HasInterpreter {false};
+  bool AppendLibSegFault {false};
+  HostShimLocation Host {};
+};
+
+inline std::optional<fextl::string> FindHostShimPath(bool Is64Bit, const HostShimLocation& Location) {
   const std::string_view RelPath = Is64Bit ? ShimRelPath64 : ShimRelPath32;
 
-  if (ExecutableDir && !ExecutableDir->empty()) {
-    const fextl::string Relocated = JoinPaths(JoinPaths(*ExecutableDir, "../share/fex-emu"), RelPath);
+  if (!Location.ExecutableDir.empty()) {
+    const fextl::string Relocated = JoinPaths(JoinPaths(Location.ExecutableDir, "../share/fex-emu"), RelPath);
     if (IsReadableRegularFile(Relocated)) {
       return Relocated;
     }
 
-    const fextl::string BuildTree = JoinPaths(*ExecutableDir, RelPath);
+    const fextl::string BuildTree = JoinPaths(Location.ExecutableDir, RelPath);
     if (IsReadableRegularFile(BuildTree)) {
       return BuildTree;
     }
   }
 
-  if (!IsPortable && !GlobalDataDir.empty()) {
-    const fextl::string GlobalPath = JoinPaths(GlobalDataDir, RelPath);
-    if (!ContainerPrefix.empty()) {
-      const fextl::string ContainerGlobalPath = JoinPaths(ContainerPrefix, GlobalPath);
+  if (!Location.IsPortable && !Location.GlobalDataDir.empty()) {
+    const fextl::string GlobalPath = JoinPaths(Location.GlobalDataDir, RelPath);
+    if (!Location.ContainerPrefix.empty()) {
+      const fextl::string ContainerGlobalPath = JoinPaths(Location.ContainerPrefix, GlobalPath);
       if (IsReadableRegularFile(ContainerGlobalPath)) {
         return ContainerGlobalPath;
       }
@@ -146,9 +180,8 @@ inline std::optional<fextl::string> FindHostShimPath(bool Is64Bit, std::string_v
 }
 
 // glibc rtld.c splits LD_PRELOAD strictly on ':' and ' ' (not '\t').
-inline bool StripShimFromPreloadValue(std::string_view Value, fextl::string& Out) {
-  Out.clear();
-  bool Removed = false;
+template<typename CallbackT>
+inline void ForEachPreloadToken(std::string_view Value, CallbackT&& Callback) {
   size_t Pos = 0;
   while (Pos < Value.size()) {
     while (Pos < Value.size() && (Value[Pos] == ':' || Value[Pos] == ' ')) {
@@ -161,7 +194,25 @@ inline bool StripShimFromPreloadValue(std::string_view Value, fextl::string& Out
     while (End < Value.size() && Value[End] != ':' && Value[End] != ' ') {
       ++End;
     }
-    const std::string_view Token = Value.substr(Pos, End - Pos);
+    Callback(Value.substr(Pos, End - Pos));
+    Pos = End;
+  }
+}
+
+inline bool HasShimToken(std::string_view Value) {
+  bool Found = false;
+  ForEachPreloadToken(Value, [&](std::string_view Token) {
+    if (IsShimEntry(Token)) {
+      Found = true;
+    }
+  });
+  return Found;
+}
+
+inline bool StripShimFromPreloadValue(std::string_view Value, fextl::string& Out) {
+  Out.clear();
+  bool Removed = false;
+  ForEachPreloadToken(Value, [&](std::string_view Token) {
     if (IsShimEntry(Token)) {
       Removed = true;
     } else {
@@ -170,8 +221,7 @@ inline bool StripShimFromPreloadValue(std::string_view Value, fextl::string& Out
       }
       Out.append(Token.data(), Token.size());
     }
-    Pos = End;
-  }
+  });
   return Removed;
 }
 
@@ -180,8 +230,7 @@ inline bool StripShimFromPreloadValue(std::string_view Value, fextl::string& Out
 // Appends the compatibility shim last so user/Steam/diagnostic preloads keep first priority,
 // and skips injection if the effective preload list contains a dynamic sanitizer runtime.
 // Returns true iff ShimPath was injected into the guest environment.
-inline bool UpdateGuestPreloadEnv(fextl::vector<fextl::string>& EnvironmentVariables, std::optional<std::string_view> ShimPath,
-                                  bool AppendLibSegFault = false) {
+inline bool UpdateGuestPreloadEnv(fextl::vector<fextl::string>& EnvironmentVariables, std::string_view ShimPath, bool AppendLibSegFault = false) {
   constexpr std::string_view Prefix = "LD_PRELOAD=";
   constexpr std::string_view LibSegFault = "libSegFault.so";
 
@@ -194,78 +243,89 @@ inline bool UpdateGuestPreloadEnv(fextl::vector<fextl::string>& EnvironmentVaria
       continue;
     }
     LastPreloadIdx = i;
-    fextl::string Unused;
-    if (StripShimFromPreloadValue(Entry.substr(Prefix.size()), Unused)) {
+    if (!AnyPreloadEntryHasShim && HasShimToken(Entry.substr(Prefix.size()))) {
       AnyPreloadEntryHasShim = true;
     }
   }
 
-  fextl::vector<fextl::string> Tokens;
+  if (!AnyPreloadEntryHasShim && ShimPath.empty() && !AppendLibSegFault) {
+    return false;
+  }
+
   bool HasSanitizerPreload = false;
   bool HasLibSegFault = false;
 
   if (LastPreloadIdx) {
     const std::string_view Value = std::string_view {EnvironmentVariables[*LastPreloadIdx]}.substr(Prefix.size());
-    size_t Pos = 0;
-    while (Pos < Value.size()) {
-      while (Pos < Value.size() && (Value[Pos] == ':' || Value[Pos] == ' ')) {
-        ++Pos;
+    ForEachPreloadToken(Value, [&](std::string_view Token) {
+      if (IsShimEntry(Token)) {
+        return;
       }
-      if (Pos >= Value.size()) {
-        break;
+      if (IsSanitizerLibrary(Token)) {
+        HasSanitizerPreload = true;
       }
-      size_t End = Pos;
-      while (End < Value.size() && Value[End] != ':' && Value[End] != ' ') {
-        ++End;
+      if (Token == LibSegFault) {
+        HasLibSegFault = true;
       }
-      const std::string_view Token = Value.substr(Pos, End - Pos);
-      if (!IsShimEntry(Token)) {
-        if (IsSanitizerLibrary(Token)) {
-          HasSanitizerPreload = true;
-        }
-        if (Token == LibSegFault) {
-          HasLibSegFault = true;
-        }
-        Tokens.emplace_back(Token);
-      }
-      Pos = End;
-    }
+    });
   }
 
-  const bool InjectShim = ShimPath && !ShimPath->empty() && !HasSanitizerPreload;
+  const bool InjectShim = !ShimPath.empty() && !HasSanitizerPreload;
   const bool InjectSegFault = AppendLibSegFault && !HasLibSegFault;
 
   if (!AnyPreloadEntryHasShim && !InjectShim && !InjectSegFault) {
     return false;
   }
 
-  for (auto It = EnvironmentVariables.begin(); It != EnvironmentVariables.end();) {
-    if (std::string_view {*It}.starts_with(Prefix)) {
-      It = EnvironmentVariables.erase(It);
-    } else {
-      ++It;
-    }
+  fextl::string Kept;
+  if (LastPreloadIdx) {
+    StripShimFromPreloadValue(std::string_view {EnvironmentVariables[*LastPreloadIdx]}.substr(Prefix.size()), Kept);
   }
-
+  auto AppendToken = [&](std::string_view Token) {
+    if (!Kept.empty()) {
+      Kept.push_back(':');
+    }
+    Kept.append(Token.data(), Token.size());
+  };
   if (InjectSegFault) {
-    Tokens.emplace_back(LibSegFault);
+    AppendToken(LibSegFault);
   }
   if (InjectShim) {
-    Tokens.emplace_back(*ShimPath);
+    AppendToken(ShimPath);
   }
 
-  if (!Tokens.empty()) {
-    fextl::string Consolidated {Prefix};
-    for (size_t i = 0; i < Tokens.size(); ++i) {
-      if (i != 0) {
-        Consolidated.push_back(':');
-      }
-      Consolidated.append(Tokens[i].data(), Tokens[i].size());
-    }
-    EnvironmentVariables.emplace_back(std::move(Consolidated));
+  std::erase_if(EnvironmentVariables, [&](const fextl::string& Entry) { return std::string_view {Entry}.starts_with(Prefix); });
+
+  if (!Kept.empty()) {
+    EnvironmentVariables.emplace_back(fextl::fmt::format("{}{}", Prefix, Kept));
   }
 
   return InjectShim;
+}
+
+template<typename ElfParserT>
+inline std::optional<ShimMount>
+PrepareGuestXkbShim(const ElfParserT& MainElf, fextl::vector<fextl::string>& EnvironmentVariables, const PrepareOptions& Options) {
+  std::optional<fextl::string> HostShimPath {};
+  if (!Options.IsSecureExecution && Options.Enabled && Options.HasInterpreter && IsXwaylandSession(EnvironmentVariables) &&
+      ShouldInjectForElf(MainElf)) {
+    HostShimPath = FindHostShimPath(Options.Is64Bit, Options.Host);
+  }
+
+  const std::string_view CandidateGuestPath = HostShimPath ? GuestShimPath(Options.Is64Bit) : std::string_view {};
+  if (UpdateGuestPreloadEnv(EnvironmentVariables, CandidateGuestPath, Options.AppendLibSegFault)) {
+    return ShimMount {
+      .GuestPath = CandidateGuestPath,
+      .HostPath = std::move(*HostShimPath),
+    };
+  }
+  return std::nullopt;
+}
+
+inline size_t DefaultMaxPreloadValueBytes() {
+  constexpr size_t LinuxMaxArgStrlenFloor = 131072;
+  const long PageSize = ::sysconf(_SC_PAGESIZE);
+  return std::max<size_t>(LinuxMaxArgStrlenFloor, PageSize > 0 ? static_cast<size_t>(PageSize) * 32 : LinuxMaxArgStrlenFloor);
 }
 
 enum class GuestEnvReadStatus {
@@ -307,5 +367,34 @@ inline GuestEnvReadStatus ReadGuestPreloadEntry(const char* GuestStr, size_t Max
 
   OutValue.clear();
   return GuestEnvReadStatus::TooLong;
+}
+
+template<typename ReadByteFn>
+inline bool SanitizeGuestExecveEnvp(const char* const* Envp, size_t MaxPreloadValueBytes, fextl::vector<const char*>& EnvpArgs,
+                                    fextl::list<fextl::string>& SanitizedEnvStrings, ReadByteFn&& ReadByte) {
+  bool SawEmittedPreload = false;
+  fextl::string PreloadValue;
+  fextl::string Stripped;
+  for (auto OldEnvp = Envp; *OldEnvp; ++OldEnvp) {
+    const auto Status = ReadGuestPreloadEntry(*OldEnvp, MaxPreloadValueBytes, PreloadValue, ReadByte);
+    if (Status == GuestEnvReadStatus::Fault) {
+      return false;
+    }
+    if (Status == GuestEnvReadStatus::PreloadRead) {
+      const bool Removed = StripShimFromPreloadValue(PreloadValue, Stripped);
+      const auto& Kept = Removed ? Stripped : PreloadValue;
+      if (!Removed || !Kept.empty() || SawEmittedPreload) {
+        SanitizedEnvStrings.emplace_back(fextl::fmt::format("LD_PRELOAD={}", Kept));
+        EnvpArgs.emplace_back(SanitizedEnvStrings.back().c_str());
+        SawEmittedPreload = true;
+      }
+      continue;
+    }
+    if (Status == GuestEnvReadStatus::TooLong) {
+      SawEmittedPreload = true;
+    }
+    EnvpArgs.emplace_back(*OldEnvp);
+  }
+  return true;
 }
 } // namespace FEX::XkbCompat

@@ -10,7 +10,6 @@
 #include "VDSO_Emulation.h"
 #include "Linux/Utils/ELFParser.h"
 #include "Linux/Utils/XkbCompat.h"
-#include "PortabilityInfo.h"
 
 #include <cstring>
 
@@ -262,7 +261,8 @@ public:
 
   ELFCodeLoader(const fextl::string& Filename, int ProgramFDFromEnv, const fextl::string& RootFS, const fextl::vector<fextl::string>& args,
                 const fextl::vector<fextl::string>& ParsedArgs, char** const envp = nullptr,
-                FEXCore::Config::Value<FEXCore::Config::StringArrayType>* AdditionalEnvp = nullptr, bool SkipInterpreter = false) {
+                FEXCore::Config::Value<FEXCore::Config::StringArrayType>* AdditionalEnvp = nullptr, bool SkipInterpreter = false,
+                const FEX::XkbCompat::HostShimLocation& HostShim = {}) {
     ApplicationArgs = args;
 
     bool LoadedWithFD = false;
@@ -341,38 +341,15 @@ public:
       EnvironmentVariables.insert(EnvironmentVariables.end(), EnvpList.begin(), EnvpList.end());
     }
 
-    std::optional<fextl::string> HostXkbShimPath {};
-    if (!FEXCore::Config::GetSecureExecution() && XwaylandXkbCompat() && !MainElf.InterpreterElf.empty() &&
-        FEX::XkbCompat::IsXwaylandSession(EnvironmentVariables)) {
-      bool NeedsX11OrGlfw = false;
-      bool UsesSanitizer = false;
-      MainElf.ForEachNeededLibrary([&](std::string_view LibName) {
-        if (FEX::XkbCompat::IsSanitizerLibrary(LibName)) {
-          UsesSanitizer = true;
-          return true;
-        }
-        if (FEX::XkbCompat::IsX11OrGlfwLibrary(LibName)) {
-          NeedsX11OrGlfw = true;
-        }
-        return false;
-      });
-      if (NeedsX11OrGlfw && !UsesSanitizer) {
-        const auto PortableInfo = FEX::ReadPortabilityInformation();
-        const auto SelfDir = FEX::GetSelfPath();
-        const std::optional<std::string_view> SelfDirView = SelfDir ? std::optional<std::string_view> {*SelfDir} : std::nullopt;
-        const auto ContainerPrefix = FEXCore::Config::FindContainerPrefix();
-        HostXkbShimPath =
-          FEX::XkbCompat::FindHostShimPath(Is64BitMode(), GLOBAL_DATA_DIRECTORY, ContainerPrefix, SelfDirView, PortableInfo.IsPortable);
-      }
-    }
-    const std::optional<std::string_view> CandidateGuestPath =
-      HostXkbShimPath ? std::optional<std::string_view> {FEX::XkbCompat::GuestShimPath(Is64BitMode())} : std::nullopt;
-    if (FEX::XkbCompat::UpdateGuestPreloadEnv(EnvironmentVariables, CandidateGuestPath, InjectLibSegFault())) {
-      InjectedXkbShim = FEX::XkbCompat::ShimMount {
-        .GuestPath = *CandidateGuestPath,
-        .HostPath = std::move(*HostXkbShimPath),
-      };
-    }
+    InjectedXkbShim = FEX::XkbCompat::PrepareGuestXkbShim(MainElf, EnvironmentVariables,
+                                                          {
+                                                            .Enabled = XwaylandXkbCompat(),
+                                                            .IsSecureExecution = FEXCore::Config::GetSecureExecution(),
+                                                            .Is64Bit = Is64BitMode(),
+                                                            .HasInterpreter = !MainElf.InterpreterElf.empty(),
+                                                            .AppendLibSegFault = InjectLibSegFault(),
+                                                            .Host = HostShim,
+                                                          });
 
     // Calculate argument and envp backing sizes
     for (const auto& Arg : ApplicationArgs) {

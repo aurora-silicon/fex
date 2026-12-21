@@ -369,28 +369,10 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   if (NeedsEnvpCopy) {
     if (envp) {
       if (ShouldStripXkbShim) {
-        const long PageSize = ::sysconf(_SC_PAGESIZE);
-        const size_t MaxPreloadValueBytes = std::max<size_t>(131072, PageSize > 0 ? static_cast<size_t>(PageSize) * 32 : 131072);
-        fextl::string PreloadValue;
-        fextl::string Stripped;
-        for (auto OldEnvp = envp; *OldEnvp; ++OldEnvp) {
-          const auto Status =
-            FEX::XkbCompat::ReadGuestPreloadEntry(*OldEnvp, MaxPreloadValueBytes, PreloadValue, FEXCore::FaultSafeGuestRead::ReadGuestByte);
-          if (Status == FEX::XkbCompat::GuestEnvReadStatus::Fault) {
-            CloseSeccompFD();
-            CloseFDExecFD();
-            return -EFAULT;
-          }
-          if (Status == FEX::XkbCompat::GuestEnvReadStatus::PreloadRead) {
-            const bool Removed = FEX::XkbCompat::StripShimFromPreloadValue(PreloadValue, Stripped);
-            const auto& Kept = Removed ? Stripped : PreloadValue;
-            if (!Removed || !Kept.empty()) {
-              SanitizedEnvStrings.emplace_back(fextl::fmt::format("LD_PRELOAD={}", Kept));
-              EnvpArgs.emplace_back(SanitizedEnvStrings.back().c_str());
-            }
-            continue;
-          }
-          EnvpArgs.emplace_back(*OldEnvp);
+        if (!FEX::XkbCompat::SanitizeGuestExecveEnvp(envp, FEX::XkbCompat::DefaultMaxPreloadValueBytes(), EnvpArgs, SanitizedEnvStrings,
+                                                     FEXCore::FaultSafeGuestRead::ReadGuestByte)) {
+          CloseSeccompFD();
+          return -EFAULT;
         }
       } else {
         auto OldEnvp = envp;

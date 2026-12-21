@@ -3,6 +3,7 @@
 #include "Linux/Utils/XkbCompat.h"
 
 #include <FEXCore/Utils/FaultSafeGuestRead.h>
+#include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
 
@@ -147,21 +148,6 @@ std::filesystem::path WriteSyntheticDynamicElf(const std::filesystem::path& OutP
   return OutPath;
 }
 
-bool HasX11WithoutSanitizer(const ELFParser& Parser) {
-  bool HasX11 = false;
-  bool HasSanitizer = false;
-  Parser.ForEachNeededLibrary([&](std::string_view LibName) {
-    if (FEX::XkbCompat::IsSanitizerLibrary(LibName)) {
-      HasSanitizer = true;
-      return true;
-    }
-    if (FEX::XkbCompat::IsX11OrGlfwLibrary(LibName)) {
-      HasX11 = true;
-    }
-    return false;
-  });
-  return HasX11 && !HasSanitizer;
-}
 } // namespace
 
 TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offset, sanitizers, and malformed inputs", "[XkbCompat]") {
@@ -172,7 +158,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
       Dir.Path / "x64_et_exec.elf", ELFCLASS64, EM_X86_64, {"libc.so.6", "libX11.so.6", "libdl.so.2"}, {.ElfType = ET_EXEC, .BaseVA = 0x400000});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK(HasX11WithoutSanitizer(Parser));
+    CHECK(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -180,7 +166,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
       Dir.Path / "x32_zero_pie.elf", ELFCLASS32, EM_386, {"libX11.so.6", "libc.so.6"}, {.ElfType = ET_DYN, .BaseVA = 0});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK(HasX11WithoutSanitizer(Parser));
+    CHECK(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -189,7 +175,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
                                                                                   {.ElfType = ET_DYN, .BaseVA = 0x1000, .LoadOffset = 0x400});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK(HasX11WithoutSanitizer(Parser));
+    CHECK(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -197,7 +183,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
                                                                                   EM_X86_64, {"libglfw.sofoo", "libglfw.so.", "libc.so.6"});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK_FALSE(HasX11WithoutSanitizer(Parser));
+    CHECK_FALSE(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -205,7 +191,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
                                                                                   {"libasan.so.8", "libX11.so.6", "libc.so.6"});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK_FALSE(HasX11WithoutSanitizer(Parser));
+    CHECK_FALSE(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -213,7 +199,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
                                                                                   {"libclang_rt.tsan-x86_64.so", "libX11.so.6"});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK_FALSE(HasX11WithoutSanitizer(Parser));
+    CHECK_FALSE(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -221,7 +207,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
                                                                                   {.IncludeDynamic = false});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK_FALSE(HasX11WithoutSanitizer(Parser));
+    CHECK_FALSE(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -229,7 +215,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
                                                                                   {"libX11.so.6"}, {.CorruptStrTab = true});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK_FALSE(HasX11WithoutSanitizer(Parser));
+    CHECK_FALSE(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -237,7 +223,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
                                                                                   {"libX11.so.6"}, {.UnterminatedStrings = true});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK_FALSE(HasX11WithoutSanitizer(Parser));
+    CHECK_FALSE(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -245,7 +231,7 @@ TEST_CASE("ELFParser::ForEachNeededLibrary handles ET_EXEC, PIE, non-zero p_offs
                                                                                   {"libX11.so.6"}, {.OverflowLoadOffset = true});
     ELFParser Parser;
     REQUIRE(Parser.ReadElf(fextl::string {Path.string()}));
-    CHECK_FALSE(HasX11WithoutSanitizer(Parser));
+    CHECK_FALSE(FEX::XkbCompat::ShouldInjectForElf(Parser));
   }
 
   {
@@ -333,14 +319,14 @@ TEST_CASE("XkbCompat preload environment honors glibc last-wins, ordering, sanit
 
   SECTION("Never strips unrelated user libraries with similar suffixes") {
     fextl::vector<fextl::string> Envp {"LD_PRELOAD=/home/user/GuestCompat/x86_64/libfex_xkb_compat.so"};
-    CHECK_FALSE(FEX::XkbCompat::UpdateGuestPreloadEnv(Envp, std::nullopt));
+    CHECK_FALSE(FEX::XkbCompat::UpdateGuestPreloadEnv(Envp, {}));
     REQUIRE(Envp.size() == 1);
     CHECK(Envp[0] == "LD_PRELOAD=/home/user/GuestCompat/x86_64/libfex_xkb_compat.so");
   }
 
   SECTION("Removes LD_PRELOAD when shim is stripped and no user preload remains") {
     fextl::vector<fextl::string> Envp {"DISPLAY=:0", fextl::string {"LD_PRELOAD="} + fextl::string {Shim64}};
-    CHECK_FALSE(FEX::XkbCompat::UpdateGuestPreloadEnv(Envp, std::nullopt));
+    CHECK_FALSE(FEX::XkbCompat::UpdateGuestPreloadEnv(Envp, {}));
     REQUIRE(Envp.size() == 1);
     CHECK(Envp[0] == "DISPLAY=:0");
   }
@@ -356,7 +342,9 @@ TEST_CASE("XkbCompat::FindHostShimPath resolves portable, global, container-pref
     std::filesystem::create_directories(Shim64.parent_path());
     std::ofstream(Shim64) << "stub64";
 
-    const auto Found = FEX::XkbCompat::FindHostShimPath(true, (Dir.Path / "missing-global").string(), {}, BinDir.string());
+    const std::string MissingGlobal = (Dir.Path / "missing-global").string();
+    const std::string BinDirStr = BinDir.string();
+    const auto Found = FEX::XkbCompat::FindHostShimPath(true, {.GlobalDataDir = MissingGlobal, .ExecutableDir = BinDirStr});
     REQUIRE(Found.has_value());
     CHECK(std::filesystem::equivalent(std::filesystem::path {std::string {*Found}}, Shim64));
   }
@@ -367,7 +355,9 @@ TEST_CASE("XkbCompat::FindHostShimPath resolves portable, global, container-pref
     std::filesystem::create_directories(Shim32.parent_path());
     std::ofstream(Shim32) << "stub32";
 
-    const auto Found = FEX::XkbCompat::FindHostShimPath(false, "/opt/fex-test/share/fex-emu/", ContainerRoot.string(), std::nullopt);
+    const std::string ContainerRootStr = ContainerRoot.string();
+    const auto Found =
+      FEX::XkbCompat::FindHostShimPath(false, {.GlobalDataDir = "/opt/fex-test/share/fex-emu/", .ContainerPrefix = ContainerRootStr});
     REQUIRE(Found.has_value());
     CHECK(std::filesystem::equivalent(std::filesystem::path {std::string {*Found}}, Shim32));
   }
@@ -378,7 +368,9 @@ TEST_CASE("XkbCompat::FindHostShimPath resolves portable, global, container-pref
     std::filesystem::create_directories(Shim64.parent_path());
     std::ofstream(Shim64) << "build64";
 
-    const auto Found = FEX::XkbCompat::FindHostShimPath(true, (Dir.Path / "missing-global").string(), {}, BuildBin.string());
+    const std::string MissingGlobal = (Dir.Path / "missing-global").string();
+    const std::string BuildBinStr = BuildBin.string();
+    const auto Found = FEX::XkbCompat::FindHostShimPath(true, {.GlobalDataDir = MissingGlobal, .ExecutableDir = BuildBinStr});
     REQUIRE(Found.has_value());
     CHECK(std::filesystem::equivalent(std::filesystem::path {std::string {*Found}}, Shim64));
   }
@@ -391,8 +383,12 @@ TEST_CASE("XkbCompat::FindHostShimPath resolves portable, global, container-pref
 
     const auto PortableBin = Dir.Path / "empty-portable/usr/bin";
     std::filesystem::create_directories(PortableBin);
-    CHECK_FALSE(FEX::XkbCompat::FindHostShimPath(true, GlobalDir.string(), {}, PortableBin.string(), true).has_value());
-    REQUIRE(FEX::XkbCompat::FindHostShimPath(true, GlobalDir.string(), {}, PortableBin.string(), false).has_value());
+    const std::string GlobalDirStr = GlobalDir.string();
+    const std::string PortableBinStr = PortableBin.string();
+    CHECK_FALSE(
+      FEX::XkbCompat::FindHostShimPath(true, {.GlobalDataDir = GlobalDirStr, .ExecutableDir = PortableBinStr, .IsPortable = true}).has_value());
+    REQUIRE(
+      FEX::XkbCompat::FindHostShimPath(true, {.GlobalDataDir = GlobalDirStr, .ExecutableDir = PortableBinStr, .IsPortable = false}).has_value());
   }
 
   SECTION("Ignores zero-byte files and missing paths") {
@@ -401,8 +397,55 @@ TEST_CASE("XkbCompat::FindHostShimPath resolves portable, global, container-pref
     std::ofstream Out(EmptyShim);
     Out.close();
 
-    CHECK_FALSE(FEX::XkbCompat::FindHostShimPath(true, (Dir.Path / "empty").string()).has_value());
-    CHECK_FALSE(FEX::XkbCompat::FindHostShimPath(true, (Dir.Path / "missing").string()).has_value());
+    const std::string EmptyDir = (Dir.Path / "empty").string();
+    const std::string MissingDir = (Dir.Path / "missing").string();
+    CHECK_FALSE(FEX::XkbCompat::FindHostShimPath(true, {.GlobalDataDir = EmptyDir}).has_value());
+    CHECK_FALSE(FEX::XkbCompat::FindHostShimPath(true, {.GlobalDataDir = MissingDir}).has_value());
+  }
+}
+
+TEST_CASE("XkbCompat::PrepareGuestXkbShim enforces secure-exec, enabled, interpreter, and segfault gates", "[XkbCompat]") {
+  TempDir Dir;
+  const auto ElfPath =
+    WriteSyntheticDynamicElf<Elf64_Ehdr, Elf64_Phdr, Elf64_Dyn>(Dir.Path / "x11_app.elf", ELFCLASS64, EM_X86_64, {"libX11.so.6", "libc.so.6"});
+  ELFParser Parser;
+  REQUIRE(Parser.ReadElf(fextl::string {ElfPath.string()}));
+
+  const auto GlobalDir = Dir.Path / "global";
+  const auto Shim64 = GlobalDir / "GuestCompat/x86_64/libfex_xkb_compat.so";
+  std::filesystem::create_directories(Shim64.parent_path());
+  std::ofstream(Shim64) << "stub64";
+  const std::string GlobalDirStr = GlobalDir.string();
+  const FEX::XkbCompat::HostShimLocation Host {.GlobalDataDir = GlobalDirStr};
+
+  SECTION("Injects shim and consolidates libSegFault when all gates pass") {
+    fextl::vector<fextl::string> Envp {"DISPLAY=:0", "WAYLAND_DISPLAY=wayland-1", "LD_PRELOAD=/steam/overlay.so"};
+    const auto Mount = FEX::XkbCompat::PrepareGuestXkbShim(Parser, Envp,
+                                                           {
+                                                             .Enabled = true,
+                                                             .IsSecureExecution = false,
+                                                             .Is64Bit = true,
+                                                             .HasInterpreter = true,
+                                                             .AppendLibSegFault = true,
+                                                             .Host = Host,
+                                                           });
+    REQUIRE(Mount.has_value());
+    CHECK(Mount->GuestPath == FEX::XkbCompat::GuestShimPath64);
+    CHECK(std::filesystem::equivalent(std::filesystem::path {std::string {Mount->HostPath}}, Shim64));
+    CHECK(Envp.back() == fextl::string {"LD_PRELOAD=/steam/overlay.so:libSegFault.so:"} + fextl::string {FEX::XkbCompat::GuestShimPath64});
+  }
+
+  SECTION("Skips injection under secure execution, when disabled, or for static ELFs, while stripping stale shims") {
+    auto CheckSkipped = [&](FEX::XkbCompat::PrepareOptions Opts) {
+      fextl::vector<fextl::string> Envp {"DISPLAY=:0", "WAYLAND_DISPLAY=wayland-1",
+                                         fextl::string {"LD_PRELOAD="} + fextl::string {FEX::XkbCompat::GuestShimPath64}};
+      CHECK_FALSE(FEX::XkbCompat::PrepareGuestXkbShim(Parser, Envp, Opts).has_value());
+      CHECK(Envp.size() == 2);
+    };
+
+    CheckSkipped({.Enabled = true, .IsSecureExecution = true, .Is64Bit = true, .HasInterpreter = true, .Host = Host});
+    CheckSkipped({.Enabled = false, .IsSecureExecution = false, .Is64Bit = true, .HasInterpreter = true, .Host = Host});
+    CheckSkipped({.Enabled = true, .IsSecureExecution = false, .Is64Bit = true, .HasInterpreter = false, .Host = Host});
   }
 }
 
@@ -481,4 +524,69 @@ TEST_CASE("ReadGuestPreloadEntry handles normal entries, faults, page boundaries
     REQUIRE(::munmap(Mem, PageSize * 2) == 0);
   }
 #endif
+}
+
+TEST_CASE("SanitizeGuestExecveEnvp preserves glibc last-entry LD_PRELOAD semantics on execve", "[XkbCompat]") {
+  const auto ReadHostByte = [](const uint8_t* P) -> int32_t {
+    return *P;
+  };
+  const std::string Shim64 = "LD_PRELOAD=" + std::string {FEX::XkbCompat::GuestShimPath64};
+  const std::string UserAndShim = "LD_PRELOAD=/earlier.so:" + std::string {FEX::XkbCompat::GuestShimPath64};
+
+  SECTION("Omits a single shim-only LD_PRELOAD entry") {
+    const char* Envp[] = {"FOO=1", Shim64.c_str(), nullptr};
+    fextl::vector<const char*> OutArgs;
+    fextl::list<fextl::string> Storage;
+    REQUIRE(FEX::XkbCompat::SanitizeGuestExecveEnvp(Envp, 4096, OutArgs, Storage, ReadHostByte));
+    REQUIRE(OutArgs.size() == 1);
+    CHECK(std::string_view {OutArgs[0]} == "FOO=1");
+  }
+
+  SECTION("Preserves trailing empty LD_PRELOAD when stripping a final shim-only entry after an earlier LD_PRELOAD") {
+    const char* Envp[] = {"LD_PRELOAD=/earlier.so", Shim64.c_str(), nullptr};
+    fextl::vector<const char*> OutArgs;
+    fextl::list<fextl::string> Storage;
+    REQUIRE(FEX::XkbCompat::SanitizeGuestExecveEnvp(Envp, 4096, OutArgs, Storage, ReadHostByte));
+    REQUIRE(OutArgs.size() == 2);
+    CHECK(std::string_view {OutArgs[0]} == "LD_PRELOAD=/earlier.so");
+    CHECK(std::string_view {OutArgs[1]} == "LD_PRELOAD=");
+  }
+
+  SECTION("Preserves trailing empty LD_PRELOAD after earlier user+shim or oversized LD_PRELOAD") {
+    {
+      const char* Envp[] = {UserAndShim.c_str(), Shim64.c_str(), nullptr};
+      fextl::vector<const char*> OutArgs;
+      fextl::list<fextl::string> Storage;
+      REQUIRE(FEX::XkbCompat::SanitizeGuestExecveEnvp(Envp, 4096, OutArgs, Storage, ReadHostByte));
+      REQUIRE(OutArgs.size() == 2);
+      CHECK(std::string_view {OutArgs[0]} == "LD_PRELOAD=/earlier.so");
+      CHECK(std::string_view {OutArgs[1]} == "LD_PRELOAD=");
+    }
+    {
+      const std::string Oversized = "LD_PRELOAD=/" + std::string(160, 'a') + ".so";
+      const char* Envp[] = {Oversized.c_str(), Shim64.c_str(), nullptr};
+      fextl::vector<const char*> OutArgs;
+      fextl::list<fextl::string> Storage;
+      REQUIRE(FEX::XkbCompat::SanitizeGuestExecveEnvp(Envp, 128, OutArgs, Storage, ReadHostByte));
+      REQUIRE(OutArgs.size() == 2);
+      CHECK(std::string_view {OutArgs[0]} == Oversized);
+      CHECK(std::string_view {OutArgs[1]} == "LD_PRELOAD=");
+    }
+  }
+
+  SECTION("Omits leading shim-only entries while preserving later non-shim LD_PRELOAD") {
+    const char* Envp[] = {Shim64.c_str(), "LD_PRELOAD=/later.so", nullptr};
+    fextl::vector<const char*> OutArgs;
+    fextl::list<fextl::string> Storage;
+    REQUIRE(FEX::XkbCompat::SanitizeGuestExecveEnvp(Envp, 4096, OutArgs, Storage, ReadHostByte));
+    REQUIRE(OutArgs.size() == 1);
+    CHECK(std::string_view {OutArgs[0]} == "LD_PRELOAD=/later.so");
+  }
+
+  SECTION("Returns false on guest memory fault") {
+    const char* Envp[] = {"LD_PRELOAD=/earlier.so", nullptr};
+    fextl::vector<const char*> OutArgs;
+    fextl::list<fextl::string> Storage;
+    CHECK_FALSE(FEX::XkbCompat::SanitizeGuestExecveEnvp(Envp, 4096, OutArgs, Storage, [](const uint8_t*) -> int32_t { return -1; }));
+  }
 }

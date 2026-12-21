@@ -329,8 +329,9 @@ public:
   bool HasInjectedXkbShim() const {
     return InjectedXkbShim;
   }
-  void SetInjectedXkbShim(bool Enabled) {
-    InjectedXkbShim = Enabled;
+  void RegisterXkbCompatShim(std::string_view GuestPath, std::string_view HostPath) {
+    FM.AddCompatOverlay(GuestPath, HostPath);
+    InjectedXkbShim = true;
   }
 
   constexpr static uint64_t TASK_MAX_64BIT = (1ULL << 48);
