@@ -332,6 +332,43 @@ TEST_CASE("DiskCache - duplicate writes to one file replay from memory") {
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - matching blocks across generations replay from memory") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "65536");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    P.Compile(0);
+    P.Compile(1);
+    P.Reopen();
+
+    // Two generations can contain the same block. Keep both backing files independently removable.
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto Bucket = BucketDir(Dir);
+    const auto Base = std::filesystem::path(*Files.begin()).stem().string();
+    for (const auto* Suffix : {".foz", "_idx.foz"}) {
+      REQUIRE(std::filesystem::copy_file(Bucket / (Base + Suffix), Bucket / (Base + ".1" + Suffix)));
+    }
+    P.Reopen();
+
+    std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+    const auto First = P.LookupLocked(0);
+    REQUIRE(First);
+    // Only the warmed entry should survive when neither file can serve a read.
+    std::filesystem::resize_file(Bucket / (Base + ".foz"), 0);
+    std::filesystem::resize_file(Bucket / (Base + ".1.foz"), 0);
+    CHECK_FALSE(P.LookupLocked(1));
+    const auto Again = P.LookupLocked(0);
+    REQUIRE(Again);
+    CHECK(std::ranges::equal(Again->HostCode, First->HostCode));
+    CHECK(std::ranges::equal(Again->EntryPointRIPs, First->EntryPointRIPs));
+    CHECK(std::ranges::equal(Again->GuestPages, First->GuestPages));
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - a read-only cache evicts old memory hits without a writer") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);

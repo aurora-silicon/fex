@@ -223,6 +223,11 @@ namespace DiskCache {
     return true;
   }
 
+  // Callers have already matched the lookup key and guest footprint.
+  static bool SameBlock(const IndexEntry& A, const IndexEntry& B) {
+    return A.Size == B.Size && A.GuestSize == B.GuestSize && XXH128_isEqual(A.GuestHash, B.GuestHash) && A.SparseGuestExtents == B.SparseGuestExtents;
+  }
+
   void IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
     const ssize_t IndexFileSize = IndexFOZ.Size();
     if (IndexFileSize <= FOZ_REF_MAGIC_SIZE) {
@@ -310,9 +315,8 @@ namespace DiskCache {
           // entry first, but promotes a matching hash to the main entry. Keep one copy so the next hit can use it.
           // Entries in different databases must still retire independently.
           auto& Main = It->second.MainEntry;
-          if (!It->second.MoreEntries && Main.DB == this && Main.Size == NewEntry.Size && Main.GuestSize == NewEntry.GuestSize &&
-              It->second.MainEntryFootprint == IndexBlobExtra->GuestFootprint && XXH128_isEqual(Main.GuestHash, NewEntry.GuestHash) &&
-              Main.SparseGuestExtents == NewEntry.SparseGuestExtents) {
+          if (!It->second.MoreEntries && Main.DB == this && It->second.MainEntryFootprint == IndexBlobExtra->GuestFootprint &&
+              SameBlock(Main, NewEntry)) {
             Main.Offset = NewEntry.Offset;
             continue;
           }
@@ -1083,6 +1087,12 @@ namespace DiskCache {
     HitData.Blob.resize(PageBytes + EntrySizeWithoutGuestCode);
     memcpy(HitData.Blob.data(), GuestPages.data(), PageBytes);
     const auto Record = std::span {HitData.Blob}.subspan(PageBytes);
+    // Separate generations can contain the same block. Lookup tries the secondary entry first,
+    // but LookupLocked promotes the matching block to the main entry. Reuse its cached copy.
+    if (!BlobRef && MainEntry.MemoryBlob && MainEntry.LRUEntry && MainEntryFootprint == CurrentFootprint && SameBlock(MainEntry, Entry)) {
+      BlobRef = std::move(MainEntry.MemoryBlob);
+      LRUIter = MainEntry.LRUEntry;
+    }
     const bool FoundInLRU = BlobRef && BlobRef->size() >= Record.size();
     if (FoundInLRU) {
       memcpy(Record.data(), BlobRef->data(), Record.size());
