@@ -5,6 +5,7 @@
 #include <FEXCore/fextl/fmt.h>
 
 #include <cstdio>
+#include <sys/socket.h>
 #include <errno.h>
 #include <unistd.h>
 #include <poll.h>
@@ -98,6 +99,11 @@ int main(int argc, const char** argv, char** const envp) {
   // Terminate the write pipe to say we're shutting down.
   close(pipes.write_pipe);
   pipes.write_pipe = -1;
+
+  // FEXServer counts this connection as a client and only exits once every
+  // client has gone. Stop sending first, so it can drop us and shut down,
+  // then wait for it to close the connection.
+  shutdown(ServerFD, SHUT_WR);
 
   // Wait for the server to clean-up.
   FEXCore::Utils::WaitForFDEnd(ServerFD);
