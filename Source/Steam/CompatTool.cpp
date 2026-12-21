@@ -17,6 +17,7 @@ $end_info$
 #include <stdlib.h>
 #include <string.h>
 #include <tiny-json.h>
+#include <unistd.h>
 
 fextl::string GenerateSteamConfigTemplate(const fextl::string& ToolRoot, const fextl::string& SteamConfigDir) {
   const auto ConfigTemplatePath = ToolRoot + "ConfigTemplate.json";
@@ -37,7 +38,7 @@ fextl::string GenerateSteamConfigTemplate(const fextl::string& ToolRoot, const f
   const char* RuntimeDir = getenv("XDG_RUNTIME_DIR");
   const char* CacheDir = getenv("XDG_CACHE_HOME");
   const auto UserDirectory = fextl::fmt::format("/run/user/{}", geteuid());
-  if (GraphicsProvider) {
+  if (FEX::Steam::IsNonEmpty(GraphicsProvider)) {
     MountPoint = FHU::Filesystem::ParentPath(GraphicsProvider);
   } else if (RuntimeDir) {
     MountPoint = fextl::fmt::format("{}/fexrootfs/", RuntimeDir);
@@ -180,12 +181,11 @@ static void SetupSteamLaunch(const fextl::string& ToolRoot) {
   setenv("STEAM_COMPAT_MACHINE_ARCHITECTURE", "aarch64-linux-gnu", true);
   setenv("STEAM_COMPAT_EMULATOR", (ToolRoot + "emulator.json").c_str(), true);
 
-  // The x86 graphics drivers and root, unless Steam names them: the system's guest image, with
-  // the system's own Mesa laid over it where it provides one.
-  if (!getenv("STEAM_COMPAT_GRAPHICS_PROVIDER")) {
-    for (const char* Provider : {"/usr/share/guestos/aurora-fex-mesa/graphics_provider.json",
-                                 "/usr/share/guestos/fex-mesa/graphics_provider.json"}) {
-      if (FHU::Filesystem::Exists(Provider)) {
+  if (!FEX::Steam::IsNonEmpty(getenv("STEAM_COMPAT_GRAPHICS_PROVIDER"))) {
+    const char* AuroraProvider = getenv("AURORA_FEX_GRAPHICS_PROVIDER");
+    for (const char* Provider :
+         {AuroraProvider, "/usr/share/guestos/aurora-fex-mesa/graphics_provider.json", "/usr/share/guestos/fex-mesa/graphics_provider.json"}) {
+      if (FEX::Steam::IsNonEmpty(Provider) && ::access(Provider, R_OK) == 0) {
         setenv("STEAM_COMPAT_GRAPHICS_PROVIDER", Provider, true);
         break;
       }
