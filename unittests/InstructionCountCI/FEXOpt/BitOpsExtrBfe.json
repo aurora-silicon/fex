@@ -13,7 +13,7 @@
       "CSSC",
       "MOPS"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 69
   },
   "Comment": [
     "Verify DeadFlagCalculationElimination folds inverted bitwise ops (bic/orn/eon",

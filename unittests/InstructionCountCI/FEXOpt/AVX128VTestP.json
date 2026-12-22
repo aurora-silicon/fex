@@ -12,7 +12,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 69
   },
   "Comment": [
     "Verify AVX128 VTESTPS/VTESTPD single-fmov umaxp/uzp2 lowering and self-test fast paths."
