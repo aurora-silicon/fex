@@ -772,7 +772,7 @@
         "Desc": ["Duplicates behaviour of x86 STOS repeat",
                  "Returns the final address that gets generated without the prefix appended."
                 ],
-        "Inline": ["", "", "Zero", "", "Any"],
+        "Inline": ["", "", "Zero", "Any", "Any"],
         "HasSideEffects": true,
         "CodeMayChange": true,
         "DestSize": "OpSize::i64Bit"
@@ -782,7 +782,7 @@
         "Desc": ["Duplicates behaviour of x86 MOVS repeat",
                  "Returns the final addresses after they have been incremented or decremented"
                 ],
-        "Inline": ["", "", "", "Any"],
+        "Inline": ["", "", "Any", "Any"],
         "HasSideEffects": true,
         "CodeMayChange": true,
         "DestSize": "OpSize::i64Bit"
