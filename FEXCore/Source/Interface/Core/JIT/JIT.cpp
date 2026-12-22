@@ -1455,6 +1455,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     .RIP = Entry,
     .GuestSize = Size,
     .SpinLockFutex = 0,
+    .StackSize = SpillSlots * GetSpillSlotSize(),
     .SingleInst = SingleInst,
   };
 

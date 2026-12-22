@@ -53,6 +53,9 @@ struct X86ContextBackup {
   uint32_t Flags;
   uint64_t OriginalRIP;
   uint32_t OriginalEFLAGS;
+
+  // How far the interrupted JIT code had lowered the stack pointer.
+  uint32_t BlockStackSize;
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;
@@ -82,6 +85,9 @@ struct ArmContextBackup {
   uint32_t Flags;
   uint64_t OriginalRIP;
   uint32_t OriginalEFLAGS;
+
+  // How far the interrupted JIT code had lowered the stack pointer.
+  uint32_t BlockStackSize;
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;

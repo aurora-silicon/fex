@@ -83,6 +83,8 @@ public:
   IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) = 0;
   FEX_DEFAULT_VISIBILITY virtual bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+  ///< How far the stack pointer is lowered inside of the block. To leave it other than through its exits, add this again.
+  FEX_DEFAULT_VISIBILITY virtual uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
 
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.

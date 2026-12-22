@@ -244,6 +244,7 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
   Context->FPStateLocation = 0;
   Context->UContextLocation = 0;
   Context->SigInfoLocation = 0;
+  Context->BlockStackSize = 0;
   Context->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
 
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
@@ -397,6 +398,8 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
       // Go back to the top of the dispatcher to run from the frame's RIP.
       // The dispatcher will run a different guest instruction, so the interrupted syscall won't clear its spill mask.
       Frame->InSyscallInfo = 0;
+      // The interrupted block doesn't reach its exit, which would release its spill slots.
+      ArchHelpers::Context::SetSp(ucontext, ArchHelpers::Context::GetSp(ucontext) + Context->BlockStackSize);
       ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
       ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
       // Set our state register to point to our guest thread data
@@ -470,6 +473,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     SpillSRA(Thread, ucontext, IgnoreMask);
 
     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT;
+    ContextBackup->BlockStackSize = CTX->GetBlockStackSize(Thread, OldPC);
     if (IgnoreMask == 0 && IsAsyncSignal(static_cast<const siginfo_t*>(info), Signal)) {
       ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE;
     }

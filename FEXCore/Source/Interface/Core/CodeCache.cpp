@@ -324,7 +324,8 @@ struct CodeCacheHeader {
   // 2: Padding code buffer data to enable direct mapping
   // 3: Store sorted block start offsets for JITCodeHeader recovery without InlineJITBlockHeader
   // 4: Reserve ARM64EC fast-leaf trampoline island at start of CodeBuffer
-  static constexpr uint32_t CurrentFormatVersion = 4;
+  // 5: Add the stack size to JITCodeTail
+  static constexpr uint32_t CurrentFormatVersion = 5;
   uint32_t FormatVersion = CurrentFormatVersion;
   uint8_t FEXVersion[20] = {};
   uint32_t NumBlocks;

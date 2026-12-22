@@ -163,6 +163,11 @@ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thr
   return InlineTail ? InlineTail->RIP : 0;
 }
 
+uint32_t ContextImpl::GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  auto [_, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
+  return InlineTail ? InlineTail->StackSize : 0;
+}
+
 uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
   const auto Frame = Thread->CurrentFrame;
   auto [InlineHeader, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);

@@ -94,10 +94,13 @@ namespace CPU {
       // Shared-code modification spin-loop futex.
       uint32_t SpinLockFutex;
 
+      // How far the block lowers the stack pointer for its spill slots.
+      uint32_t StackSize;
+
       // If this block represents a single guest instruction.
       bool SingleInst;
 
-      uint8_t _Pad[3];
+      uint8_t _Pad[7];
     };
 
     /**
