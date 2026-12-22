@@ -11,6 +11,9 @@ add_executable(FEX
   AOT/AOTGenerator.cpp)
 
 target_compile_definitions(FEX PRIVATE ${DEFINES})
+if (ENABLE_JEMALLOC_GLIBC_ALLOC)
+  target_compile_definitions(FEX PRIVATE ENABLE_JEMALLOC_GLIBC=1)
+endif()
 
 # Enable FEX APIs to be used by targets that use target_link_libraries on FEX
 set_target_properties(FEX PROPERTIES

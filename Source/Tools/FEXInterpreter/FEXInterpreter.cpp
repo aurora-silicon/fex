@@ -188,8 +188,10 @@ fextl::unique_ptr<FEX::HLE::MemAllocator> InitAllocator(bool Is64Bit) {
   FEXCore::Allocator::SetupHooks(PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE);
   auto Allocator = FEX::HLE::CreatePassthroughAllocator();
 
+#ifdef ENABLE_JEMALLOC_GLIBC
   // Now that the upper 32-bit address space is blocked for future allocations,
   // exhaust all of jemalloc's remaining internal allocations that it reserved before.
+  // Only jemalloc allocates through FEX's hooks. glibc's own malloc never returns a 32-bit address, so this loop wouldn't end.
   // TODO: It's unclear how reliably this exhausts those reserves
   // TODO: This will likely consume one arena inside the 32-bit VA space.
   //   - (HdkR): I've noticed jemalloc consuming an 8MB arena commonly.
@@ -199,6 +201,7 @@ fextl::unique_ptr<FEX::HLE::MemAllocator> InitAllocator(bool Is64Bit) {
     data = malloc(0x1);
   } while (reinterpret_cast<uintptr_t>(data) >> 32 != 0);
   free(data);
+#endif
 
   return Allocator;
 }
