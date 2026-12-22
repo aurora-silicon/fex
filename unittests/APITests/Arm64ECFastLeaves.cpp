@@ -6,6 +6,7 @@
 #include <FEXCore/Core/SignalDelegator.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #ifdef VIXL_SIMULATOR
 #include <aarch64/decoder-aarch64.h>
@@ -1796,14 +1797,15 @@ TEST_CASE("Arm64ECFastLeaves - Guest entry from native code keeps the CallRetSta
   Top[0] = OuterReturn;
   Top[1] = OuterHost;
 
-  using Entry = FEXCore::LookupCache::LookupCacheEntry;
-  constexpr size_t Entries = 64;
-  alignas(16) std::array<Entry, Entries> L1 {};
-  const auto Slot = [&](uint64_t RIP) -> Entry& {
-    return L1[FEXCore::LookupCache::HashL1Index(RIP) & (Entries - 1)];
+  using L1Set = FEXCore::LookupCache::L1Set;
+  constexpr size_t Sets = 64;
+  alignas(64) std::array<L1Set, Sets> L1 {};
+  const auto Slot = [&](uint64_t RIP, size_t Way) -> FEXCore::LookupCache::LookupCacheEntry& {
+    return L1[FEXCore::LookupCache::HashL1Index(RIP) & (Sets - 1)].Ways[Way];
   };
   Frame->State.L1Pointer = reinterpret_cast<uint64_t>(L1.data());
-  Frame->State.L1Mask = (Entries - 1) * sizeof(Entry);
+  // Scaled as in LookupCache::GetScaledL1PointerMask
+  Frame->State.L1Mask = (Sets - 1) * sizeof(L1Set);
 
   struct Result {
     uint64_t Kind, X9, CallRetSP;
@@ -1851,10 +1853,14 @@ TEST_CASE("Arm64ECFastLeaves - Guest entry from native code keeps the CallRetSta
 
   SECTION("A call uses the L1 cache, except when single-stepping, for address zero, and for another address") {
     auto& TF = Frame->State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC];
+    const size_t Way = GENERATE(0, 1);
 
     for (uint64_t RIP : {Target, Target + 1, uint64_t {0x401230}, uint64_t {0xFFFF}}) {
-      Slot(RIP).GuestCode = RIP;
-      Slot(RIP).HostCode = TranslatedPC;
+      // The other way of the set has another address. Its host code must not be used.
+      Slot(RIP, Way ^ 1).GuestCode = RIP + 0x2000000;
+      Slot(RIP, Way ^ 1).HostCode = ReturnedPC;
+      Slot(RIP, Way).GuestCode = RIP;
+      Slot(RIP, Way).HostCode = TranslatedPC;
       const auto Hit = Run(true, RIP);
       CHECK(Hit.Kind == Translated);
       CHECK(Hit.CallRetSP == reinterpret_cast<uint64_t>(Top - 2));
@@ -1863,17 +1869,18 @@ TEST_CASE("Arm64ECFastLeaves - Guest entry from native code keeps the CallRetSta
       CHECK(Run(true, RIP).Kind == Fallthrough);
       TF = 0;
 
-      Slot(RIP).GuestCode = RIP + 0x1000000;
+      Slot(RIP, Way).GuestCode = RIP + 0x1000000;
       const auto Miss = Run(true, RIP);
       CHECK(Miss.Kind == Fallthrough);
       CHECK(Miss.X9 == RIP);
       CHECK(Miss.CallRetSP == reinterpret_cast<uint64_t>(Top - 2));
-      Slot(RIP) = {};
+      Slot(RIP, 0) = {};
+      Slot(RIP, 1) = {};
     }
 
     // What erasing an entry leaves behind
-    Slot(0).GuestCode = 0;
-    Slot(0).HostCode = TranslatedPC;
+    Slot(0, Way).GuestCode = 0;
+    Slot(0, Way).HostCode = TranslatedPC;
     CHECK(Run(true, 0).Kind == Fallthrough);
   }
 }

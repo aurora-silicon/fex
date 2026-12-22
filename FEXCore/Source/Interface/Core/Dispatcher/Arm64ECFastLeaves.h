@@ -160,6 +160,7 @@ inline void EmitArm64ECGuestEntry(ARMEmitter::Emitter& Emit) {
   constexpr auto CallRetSP = XReg::x17;
   constexpr auto StateReg = XReg::x28;
   ForwardLabel l_Return;
+  ForwardLabel l_Hit;
   ForwardLabel l_Miss;
 
   (void)Emit.cbz(Size::i32Bit, IsCall, &l_Return);
@@ -178,11 +179,16 @@ inline void EmitArm64ECGuestEntry(ARMEmitter::Emitter& Emit) {
   (void)Emit.cbz(Size::i64Bit, Target.R(), &l_Miss);
   Emit.ldp<IndexType::OFFSET>(XReg::x10, XReg::x11, StateReg, offsetof(Core::CpuStateFrame, State.L1Pointer));
   Emit.eor(Size::i64Bit, Reg::r13, Target.R(), Target.R(), ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
-  Emit.and_(Size::i64Bit, Reg::r11, Reg::r11, Reg::r13, ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+  Emit.and_(Size::i64Bit, Reg::r11, Reg::r11, Reg::r13, ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
   Emit.add(Size::i64Bit, Reg::r10, Reg::r10, Reg::r11);
-  Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x10, XReg::x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r10, Target.R());
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_Miss);
+  static_assert(LookupCache::L1_WAYS == 2);
+  Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x13, XReg::x10);
+  Emit.sub(Size::i64Bit, Reg::r13, Reg::r13, Target.R());
+  (void)Emit.cbz(Size::i64Bit, Reg::r13, &l_Hit);
+  Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x13, XReg::x10, sizeof(LookupCache::LookupCacheEntry));
+  Emit.sub(Size::i64Bit, Reg::r13, Reg::r13, Target.R());
+  (void)Emit.cbnz(Size::i64Bit, Reg::r13, &l_Miss);
+  (void)Emit.Bind(&l_Hit);
   Emit.br(XReg::x11);
 
   // Try to return with the call-ret stack, which also keeps it balanced.
