@@ -466,13 +466,17 @@ private:
   struct NarrowScratch {
     // Per LoadRegister: known width in bits, 0 if unknown, or AtBlockEntry | register.
     static constexpr uint8_t AtBlockEntry = 0x80;
-    // The widths that are tracked. 7 bits is a byte without its sign bit.
-    static constexpr std::array<uint8_t, 3> Widths {7, 8, 16};
-    using Masks = std::array<uint16_t, Widths.size()>; // registers per width
+    // The tracked widths are 7, 8 and 16 bits. 7 bits is a byte without its sign bit.
+    // One bit per register for each of them, from the lowest one up.
+    using Masks = uint64_t;
+    static constexpr Masks AllWidths = 0x0001'0001'0001; // multiplied by a mask of registers
+    static constexpr uint32_t Shift(uint32_t Bits) {
+      return Bits >= 16 ? 32 : Bits >= 8 ? 16 : 0;
+    }
     struct BlockState {
-      Masks In;      // registers that are narrow on entry
-      Masks Gen;     // registers that the block leaves narrow
-      uint16_t Keep; // registers that the block doesn't write
+      Masks In;   // registers that are narrow on entry
+      Masks Gen;  // registers that the block leaves narrow
+      Masks Keep; // registers that the block doesn't write
     };
     fextl::vector<uint8_t> Loads;
     fextl::vector<uint32_t> LoadsBeforeFault; // IDs with an entry in Loads since the last op that can fault
@@ -484,6 +488,7 @@ private:
   void FindNarrowRegisters(IRListView& CurrentIR, ControlFlowGraph& CFG);
   void EnterNarrowBlock(uint32_t ID);
   bool IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) const;
+  static uint32_t GetZeroExtendedWidth(const IRListView& CurrentIR, const IROp_Header* Header);
   [[gnu::always_inline]] void Touch(uint32_t ID, Ref Node);
   template<bool kDryRun>
   [[gnu::always_inline]] uint32_t Uses(IRListView& CurrentIR, Ref Node);
@@ -690,7 +695,51 @@ enum OpTrait : uint8_t {
   TRAIT_ZERO_ABOVE = 1U << 1,
   // RemoveKnownZeroHighStores: may change the upper half of a YMM register.
   TRAIT_YMM_HIGH = 1U << 2,
+  // Can't fault, so that a register store that nothing reads can be eliminated across it.
+  TRAIT_NON_FAULTING = 1U << 3,
+  // FindNarrowRegisters: loads or stores a register, or can fault while more of the block follows.
+  TRAIT_NARROW_REGISTERS = 1U << 4,
 };
+
+// Strict non-faulting ops across which a register store that nothing reads can be eliminated.
+static constexpr bool ClassifyNonFaultingForDeadStore(IROps Op) {
+  if (Op == OP_GUESTOPCODE || Op == OP_VBROADCASTFROMMEM || Op == OP_LOADMEMX87SVEOPTPREDICATE) {
+    return false;
+  }
+  if (!IR::HasSideEffects_[Op]) {
+    return true;
+  }
+  switch (Op) {
+  case OP_BEGINBLOCK:
+  case OP_INLINECONSTANT:
+  case OP_INLINEENTRYPOINTOFFSET:
+  case OP_LOADREGISTER:
+  case OP_STOREREGISTER:
+  case OP_LOADCONTEXT:
+  case OP_STOREPF:
+  case OP_STOREAF:
+  case OP_STORENZCV:
+  case OP_STOREAPFLG:
+  case OP_APFLGFROMCOMPARE:
+  case OP_INVALIDATEFLAGS:
+  case OP_ADDWITHFLAGS:
+  case OP_SUBWITHFLAGS:
+  case OP_ANDWITHFLAGS:
+  case OP_ADDNZCV:
+  case OP_SUBNZCV:
+  case OP_ADCNZCV:
+  case OP_SBBNZCV:
+  case OP_SETSMALLNZV:
+  case OP_AXFLAG:
+  case OP_CMPPAIRZ:
+  case OP_TESTNZ:
+  case OP_TESTZ:
+  case OP_CARRYINVERT:
+  case OP_RMIFNZCV:
+  case OP_FCMP: return true;
+  default: return false;
+  }
+}
 
 // Safe ops that do not implicitly clobber guest FPRs outside explicit StoreRegister.
 static constexpr bool PreservesFPRRegs(IROps Op) {
@@ -772,6 +821,15 @@ constexpr auto OpTraits = [] {
     if (!PreservesFPRRegs(IROps(Op))) {
       Ret[Op] |= TRAIT_ZERO_ABOVE | TRAIT_YMM_HIGH;
     }
+    Ret[Op] |= ClassifyNonFaultingForDeadStore(IROps(Op)) ? TRAIT_NON_FAULTING : TRAIT_NARROW_REGISTERS;
+  }
+  // Nothing in the block runs after the first four, and the others can't fault.
+  for (auto Op : {OP_JUMP, OP_CONDJUMP, OP_EXITFUNCTION, OP_ENDBLOCK, OP_GUESTOPCODE, OP_LOADCONTEXTPAIR, OP_STORECONTEXT, OP_STORECONTEXTPAIR,
+                  OP_CONDADDNZCV, OP_CONDSUBNZCV, OP_ADCWITHFLAGS, OP_ADCZEROWITHFLAGS, OP_SBBWITHFLAGS, OP_SHIFTFLAGS, OP_ROTATEFLAGS}) {
+    Ret[Op] &= ~TRAIT_NARROW_REGISTERS;
+  }
+  for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER}) {
+    Ret[Op] |= TRAIT_NARROW_REGISTERS;
   }
   for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER, OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_LOADMEM, OP_LOADMEMTSO, OP_VCASTFROMGPR,
                   OP_VMOV, OP_VAND, OP_VANDN, OP_VOR, OP_VXOR, OP_VINSELEMENT}) {
@@ -788,6 +846,10 @@ constexpr auto OpTraits = [] {
   }
   return Ret;
 }();
+
+static bool IsNonFaultingForDeadStore(IROps Op) {
+  return OpTraits[Op] & TRAIT_NON_FAULTING;
+}
 
 FlagInfo DeadFlagCalculationEliminination::ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info) {
   unsigned Read = Info.Read();
@@ -1063,61 +1125,51 @@ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
   }
 }
 
-bool DeadFlagCalculationEliminination::IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) const {
-  const uint64_t Mask = (1ULL << Bits) - 1;
-  const auto* Header = CurrentIR.GetOp<IROp_Header>(Arg);
+// The number of low bits that can be set in a value that isn't a LoadRegister, or 64 if that isn't known.
+uint32_t DeadFlagCalculationEliminination::GetZeroExtendedWidth(const IRListView& CurrentIR, const IROp_Header* Header) {
+  constexpr uint32_t Unknown = 64;
+  auto GetWidth = [](uint64_t Constant) -> uint32_t {
+    return std::bit_width(Constant);
+  };
+  auto GetConstantWidth = [&](OrderedNodeWrapper Arg, bool OnlyInline) -> uint32_t {
+    const auto* Src = CurrentIR.GetOp<IROp_Header>(Arg);
+    if (Src->Op == OP_INLINECONSTANT) {
+      return GetWidth(Src->C<IR::IROp_InlineConstant>()->Constant);
+    }
+    return Src->Op == OP_CONSTANT && !OnlyInline ? GetWidth(Src->C<IR::IROp_Constant>()->Constant) : Unknown;
+  };
 
   switch (Header->Op) {
-  case OP_LOADREGISTER: {
-    const uint32_t ID = Arg.ID().Value;
-    if (ID >= Narrow.Count) {
-      return false;
-    }
-    const uint8_t Known = Narrow.Loads[ID];
-    if (Known & NarrowScratch::AtBlockEntry) {
-      return (Narrow.In[Bits >= 16 ? 2 : Bits >= 8 ? 1 : 0] >> (Known & 0xF)) & 1;
-    }
-    return Known != 0 && Known <= Bits;
-  }
-  case OP_NZCVSELECT: {
+  case OP_NZCVSELECT:
     // SETcc
-    for (unsigned i = 0; i < 2; ++i) {
-      const auto* Src = CurrentIR.GetOp<IROp_Header>(Header->Args[i]);
-      if (Src->Op != OP_INLINECONSTANT || Src->C<IR::IROp_InlineConstant>()->Constant > Mask) {
-        return false;
-      }
-    }
-    return true;
-  }
-  case OP_LOADMEM: {
-    const auto* Op = Header->C<IR::IROp_LoadMem>();
-    return Op->Class == RegClass::GPR && IR::OpSizeAsBits(Header->Size) <= Bits;
-  }
-  case OP_LOADMEMTSO: {
-    const auto* Op = Header->C<IR::IROp_LoadMemTSO>();
-    return Op->Class == RegClass::GPR && IR::OpSizeAsBits(Header->Size) <= Bits;
-  }
-  case OP_CONSTANT: return Header->C<IR::IROp_Constant>()->Constant <= Mask;
-  case OP_INLINECONSTANT: return Header->C<IR::IROp_InlineConstant>()->Constant <= Mask;
-  case OP_BFE: return Header->C<IR::IROp_Bfe>()->Width <= Bits;
+    return std::max(GetConstantWidth(Header->Args[0], true), GetConstantWidth(Header->Args[1], true));
+  case OP_LOADMEM: return Header->C<IR::IROp_LoadMem>()->Class == RegClass::GPR ? IR::OpSizeAsBits(Header->Size) : Unknown;
+  case OP_LOADMEMTSO: return Header->C<IR::IROp_LoadMemTSO>()->Class == RegClass::GPR ? IR::OpSizeAsBits(Header->Size) : Unknown;
+  case OP_CONSTANT: return GetWidth(Header->C<IR::IROp_Constant>()->Constant);
+  case OP_INLINECONSTANT: return GetWidth(Header->C<IR::IROp_InlineConstant>()->Constant);
+  case OP_BFE: return Header->C<IR::IROp_Bfe>()->Width;
   case OP_AND:
-  case OP_ANDWITHFLAGS: {
-    if (Header->Size < OpSize::i32Bit) {
-      return false;
-    }
-    for (unsigned i = 0; i < 2; ++i) {
-      const auto* Src = CurrentIR.GetOp<IROp_Header>(Header->Args[i]);
-      if (Src->Op == OP_INLINECONSTANT && Src->C<IR::IROp_InlineConstant>()->Constant <= Mask) {
-        return true;
-      }
-      if (Src->Op == OP_CONSTANT && Src->C<IR::IROp_Constant>()->Constant <= Mask) {
-        return true;
-      }
-    }
+  case OP_ANDWITHFLAGS:
+    return Header->Size < OpSize::i32Bit ? Unknown : std::min(GetConstantWidth(Header->Args[0], false), GetConstantWidth(Header->Args[1], false));
+  default: return Unknown;
+  }
+}
+
+bool DeadFlagCalculationEliminination::IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) const {
+  const auto* Header = CurrentIR.GetOp<IROp_Header>(Arg);
+  if (Header->Op != OP_LOADREGISTER) {
+    return GetZeroExtendedWidth(CurrentIR, Header) <= Bits;
+  }
+
+  const uint32_t ID = Arg.ID().Value;
+  if (ID >= Narrow.Count) {
     return false;
   }
-  default: return false;
+  const uint8_t Known = Narrow.Loads[ID];
+  if (Known & NarrowScratch::AtBlockEntry) {
+    return (Narrow.In >> (NarrowScratch::Shift(Bits) + (Known & 0xF))) & 1;
   }
+  return Known != 0 && Known <= Bits;
 }
 
 // Finds the guest registers that hold a zero-extended 8-bit or 16-bit value,
@@ -1127,99 +1179,91 @@ bool DeadFlagCalculationEliminination::IsZeroExtendedTo(IRListView& CurrentIR, O
 // A unit can only be entered at its entry points, where nothing is known. Within
 // it, guest registers change by StoreRegister, and by a signal handler that
 // returns to an op that faulted. Handlers of other signals enter the unit again.
-static bool IsNonFaultingForDeadStore(IROps Op);
-
 void DeadFlagCalculationEliminination::FindNarrowRegisters(IRListView& CurrentIR, ControlFlowGraph& CFG) {
-  const uint32_t Count = CurrentIR.GetSSACount();
+  // This goes through all ops of the function, so keep everything it needs in locals.
+  const IRListView View = CurrentIR;
+  const uint32_t Count = View.GetSSACount();
   if (Narrow.Loads.size() < Count) {
     Narrow.Loads.resize(Count);
+    Narrow.LoadsBeforeFault.resize(Count);
   }
   Narrow.Count = Count;
   Narrow.Blocks.resize(CFG.BlockMap.size());
   // Nothing is known at a block's entry until the end of this function.
-  Narrow.In = {};
+  Narrow.In = 0;
 
-  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
-    const auto* CodeBlock = BlockHeader->C<IROp_CodeBlock>();
-    std::array<uint8_t, NumNarrowRegs> Regs;
+  uint8_t* const Loads = Narrow.Loads.data();
+  uint32_t* const LoadsBeforeFault = Narrow.LoadsBeforeFault.data();
+
+  static constexpr auto EntryRegs = [] {
+    std::array<uint8_t, NumNarrowRegs> Regs {};
     for (uint32_t i = 0; i < NumNarrowRegs; ++i) {
       Regs[i] = NarrowScratch::AtBlockEntry | i;
     }
+    return Regs;
+  }();
 
-    for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
-      switch (IROp->Op) {
-      case OP_LOADREGISTER: {
+  for (auto [Block, BlockHeader] : View.GetBlocks()) {
+    const auto* CodeBlock = BlockHeader->C<IROp_CodeBlock>();
+    auto Regs = EntryRegs;
+    uint32_t NumLoads = 0;
+    uint32_t Written = 0; // since the last op that can fault
+    uint32_t Unknown = 0; // the registers that aren't in Written
+    for (auto [CodeNode, IROp] : View.GetCode(Block)) {
+      if (!(OpTraits[IROp->Op] & TRAIT_NARROW_REGISTERS)) [[likely]] {
+        continue;
+      }
+
+      if (IROp->Op == OP_LOADREGISTER) {
         const auto* Op = IROp->C<IROp_LoadRegister>();
         const bool IsGPR = Op->Class == RegClass::GPR || Op->Class == RegClass::GPRFixed;
-        const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
-        Narrow.Loads[ID] = IsGPR && Op->Reg < NumNarrowRegs ? Regs[Op->Reg] : 0;
-        if (Narrow.Loads[ID]) {
-          Narrow.LoadsBeforeFault.push_back(ID);
-        }
-        break;
-      }
-      case OP_STOREREGISTER: {
+        const uint32_t ID = View.GetID(CodeNode).Value;
+        const uint8_t Known = IsGPR && Op->Reg < NumNarrowRegs ? Regs[Op->Reg] : 0;
+        Loads[ID] = Known;
+        LoadsBeforeFault[NumLoads] = ID;
+        NumLoads += Known != 0;
+      } else if (IROp->Op == OP_STOREREGISTER) {
         const auto Phys = PhysicalRegister(CodeNode);
         if ((Phys.AsRegClass() == RegClass::GPR || Phys.AsRegClass() == RegClass::GPRFixed) && Phys.Reg < NumNarrowRegs) {
           const auto Value = IROp->Args[0];
-          if (CurrentIR.GetOp<IROp_Header>(Value)->Op == OP_LOADREGISTER) {
-            Regs[Phys.Reg] = Narrow.Loads[Value.ID().Value];
+          const auto* ValueOp = View.GetOp<IROp_Header>(Value);
+          if (ValueOp->Op == OP_LOADREGISTER) {
+            Regs[Phys.Reg] = Loads[Value.ID().Value];
           } else {
-            Regs[Phys.Reg] = 0;
-            for (const uint8_t Width : NarrowScratch::Widths) {
-              if (IsZeroExtendedTo(CurrentIR, Value, Width)) {
-                Regs[Phys.Reg] = Width;
-                break;
-              }
-            }
+            const uint32_t Width = GetZeroExtendedWidth(View, ValueOp);
+            Regs[Phys.Reg] = Width <= 7 ? 7 : Width <= 8 ? 8 : Width <= 16 ? 16 : 0;
           }
+          Written |= 1U << Phys.Reg;
         }
-        break;
-      }
-      // Nothing in the block runs after these.
-      case OP_JUMP:
-      case OP_CONDJUMP:
-      case OP_EXITFUNCTION:
-      case OP_ENDBLOCK:
-      // These can't fault.
-      case OP_GUESTOPCODE:
-      case OP_LOADCONTEXTPAIR:
-      case OP_STORECONTEXT:
-      case OP_STORECONTEXTPAIR:
-      case OP_CONDADDNZCV:
-      case OP_CONDSUBNZCV:
-      case OP_ADCWITHFLAGS:
-      case OP_ADCZEROWITHFLAGS:
-      case OP_SBBWITHFLAGS:
-      case OP_SHIFTFLAGS:
-      case OP_ROTATEFLAGS: break;
-      default:
-        if (!IsNonFaultingForDeadStore(IROp->Op)) {
-          // The value of an earlier load can be in the guest register itself, so if it's used after this op, it changes as well.
-          Regs.fill(0);
-          for (const uint32_t ID : Narrow.LoadsBeforeFault) {
-            Narrow.Loads[ID] = 0;
-          }
-          Narrow.LoadsBeforeFault.clear();
+      } else {
+        // The value of an earlier load can be in the guest register itself, so if it's used after this op, it changes as well.
+        Regs.fill(0);
+        Written = 0;
+        Unknown = ~0U;
+        for (uint32_t i = 0; i < NumLoads; ++i) {
+          Loads[LoadsBeforeFault[i]] = 0;
         }
-        break;
+        NumLoads = 0;
       }
     }
-    Narrow.LoadsBeforeFault.clear();
 
     // A copy of a register that was not written in this block counts as unknown.
-    auto& State = Narrow.Blocks[CodeBlock->ID];
-    State = {};
-    for (uint32_t i = 0; i < NumNarrowRegs; ++i) {
-      const uint16_t Bit = 1U << i;
-      State.Keep |= Regs[i] == (NarrowScratch::AtBlockEntry | i) ? Bit : 0;
-      for (size_t w = 0; w < State.Gen.size(); ++w) {
-        State.Gen[w] |= Regs[i] != 0 && Regs[i] <= NarrowScratch::Widths[w] ? Bit : 0;
+    NarrowScratch::Masks Gen = 0;
+    uint64_t Keep = ~(Written | Unknown) & 0xFFFF;
+    for (uint32_t Left = Written; Left != 0; Left &= Left - 1) {
+      const uint32_t i = std::countr_zero(Left);
+      const uint8_t Known = Regs[i];
+      if (Known == EntryRegs[i]) {
+        Keep |= 1ULL << i;
+      } else if (Known != 0 && Known <= 16) {
+        // A register that is narrow for one width is narrow for the wider ones.
+        Gen |= (NarrowScratch::AllWidths << NarrowScratch::Shift(Known) & NarrowScratch::AllWidths) << i;
       }
     }
-    if (!CodeBlock->EntryPoint && CFG.Get(CodeBlock->ID)->PredCount != 0) {
-      State.In.fill(0xFFFF);
-    }
+    auto& State = Narrow.Blocks[CodeBlock->ID];
+    State.In = !CodeBlock->EntryPoint && CFG.Get(CodeBlock->ID)->PredCount != 0 ? NarrowScratch::AllWidths * 0xFFFF : 0;
+    State.Gen = Gen;
+    State.Keep = Keep * NarrowScratch::AllWidths;
   }
 
   // Start from "everything is narrow" and remove what a predecessor does not
@@ -1229,20 +1273,17 @@ void DeadFlagCalculationEliminination::FindNarrowRegisters(IRListView& CurrentIR
     Changed = false;
     for (uint32_t ID = 0; ID < Narrow.Blocks.size(); ++ID) {
       auto& State = Narrow.Blocks[ID];
-      // A register that is narrow for one width is narrow for the wider ones.
-      if (!State.In.back()) {
+      auto In = State.In;
+      if (!In) {
         continue;
       }
-      auto In = State.In;
       if (Round < 16) {
         CFG.ForEachPredecessor(CFG.Get(ID), [&](uint32_t Pred) {
           const auto& From = Narrow.Blocks[Pred];
-          for (size_t w = 0; w < In.size(); ++w) {
-            In[w] &= From.Gen[w] | (From.In[w] & From.Keep);
-          }
+          In &= From.Gen | (From.In & From.Keep);
         });
       } else {
-        In = {};
+        In = 0;
       }
       Changed |= In != State.In;
       State.In = In;
@@ -1737,46 +1778,6 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
     IREmit->Remove(CarryInvNode);
     IREmit->SetWriteCursor(CurrentIR.GetNode(LiveTargetBlock->Begin));
     IREmit->_CarryInvert();
-  }
-}
-
-// Strict non-faulting ops across which a register store that nothing reads can be eliminated.
-static bool IsNonFaultingForDeadStore(IROps Op) {
-  if (Op == OP_GUESTOPCODE || Op == OP_VBROADCASTFROMMEM || Op == OP_LOADMEMX87SVEOPTPREDICATE) {
-    return false;
-  }
-  if (!IR::HasSideEffects(Op)) {
-    return true;
-  }
-  switch (Op) {
-  case OP_BEGINBLOCK:
-  case OP_INLINECONSTANT:
-  case OP_INLINEENTRYPOINTOFFSET:
-  case OP_LOADREGISTER:
-  case OP_STOREREGISTER:
-  case OP_LOADCONTEXT:
-  case OP_STOREPF:
-  case OP_STOREAF:
-  case OP_STORENZCV:
-  case OP_STOREAPFLG:
-  case OP_APFLGFROMCOMPARE:
-  case OP_INVALIDATEFLAGS:
-  case OP_ADDWITHFLAGS:
-  case OP_SUBWITHFLAGS:
-  case OP_ANDWITHFLAGS:
-  case OP_ADDNZCV:
-  case OP_SUBNZCV:
-  case OP_ADCNZCV:
-  case OP_SBBNZCV:
-  case OP_SETSMALLNZV:
-  case OP_AXFLAG:
-  case OP_CMPPAIRZ:
-  case OP_TESTNZ:
-  case OP_TESTZ:
-  case OP_CARRYINVERT:
-  case OP_RMIFNZCV:
-  case OP_FCMP: return true;
-  default: return false;
   }
 }
 
