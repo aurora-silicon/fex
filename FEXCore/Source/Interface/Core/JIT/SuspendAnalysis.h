@@ -24,7 +24,8 @@ struct MultiblockSuspendAnalysis {
   fextl::vector<uint8_t> IsBackEdgeTarget;
   fextl::vector<uint8_t> IsCallReturnBlock;
   // Back-edge targets that lie on an intra-multiblock cycle containing a CALL, so loops
-  // calling pure leaf-RET DAGs still check SuspendDoorbell once per iteration.
+  // calling pure leaf-RET DAGs still check SuspendDoorbell once per iteration, or a PAUSE,
+  // so a thread that spins until another thread changes memory can be suspended.
   fextl::vector<uint8_t> IsCallLoopBackEdgeTarget;
 
 private:
@@ -239,6 +240,21 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
   }
 
   Out.IsPureLeafRetDAG = AllBlocksLeafEligible && !HasAnyBackEdge && HasIndirectReturn;
+
+  if (HasAnyBackEdge) {
+    // Nothing else stops a thread in a loop without a CALL. A compute loop ends by itself, but a loop with a PAUSE waits for
+    // another thread. If that thread wants to suspend this one first, as a garbage collector does, both would wait forever.
+    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+      const uint32_t ID = BlockHeader->C<IR::IROp_CodeBlock>()->ID;
+      for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+        if (IROp->Op == IR::OP_YIELD) {
+          Out.IsCallBlock[ID] = 1;
+          HasAnyCall = true;
+          break;
+        }
+      }
+    }
+  }
 
   if (!CheckTF && !BlockDebugging && HasAnyBackEdge && HasAnyCall) {
     Out.PredHead.assign(BlockCount, ~0U);

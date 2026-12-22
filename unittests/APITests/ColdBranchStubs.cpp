@@ -357,6 +357,19 @@ TEST_CASE("ColdBranchStubs - Leaf-RET DAG, post-CALL return, and call-loop suspe
     CHECK(CountNonZero(Res.IsCallLoopBackEdgeTarget) == 1);
   }
 
+  SECTION("Spin loop containing PAUSE marks loop header in IsCallLoopBackEdgeTarget") {
+    // L0: pause; cmp dword [rdi], 0; jz L0; ret
+    const auto Res = Env.AnalyzeBytes({
+      0xF3, 0x90,       // pause
+      0x83, 0x3F, 0x00, // cmp dword [rdi], 0
+      0x74, 0xF9,       // jz -7 -> L0
+      0xC3,             // ret
+    });
+    CHECK_FALSE(Res.IsPureLeafRetDAG);
+    CHECK(CountNonZero(Res.IsBackEdgeTarget) == 1);
+    CHECK(CountNonZero(Res.IsCallLoopBackEdgeTarget) == 1);
+  }
+
   SECTION("Compute loop beside an out-of-loop CALL does NOT mark compute loop in IsCallLoopBackEdgeTarget") {
     // L0: dec ecx; jnz L0; call +0x1000; mov eax, 1; ret
     const auto Res = Env.AnalyzeBytes({
