@@ -4647,6 +4647,167 @@ DEF_OP(VFMLAElement) {
   }
 }
 
+DEF_OP(VFNMLAElement) {
+  EnsureAFPActive();
+  const auto Op = IROp->C<IR::IROp_VFNMLAElement>();
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  // FMLS reads its destination. Don't overwrite either multiplicand when seeding the accumulator.
+  const auto Acc = Dst != Addend && (Dst == Vector1 || Dst == Vector2) ? VTMP1 : Dst;
+  if (Acc != Addend) {
+    mov(Acc.Q(), Addend.Q());
+  }
+  fmls(ConvertSubRegSize248(IROp), Acc.Q(), Vector1.Q(), Vector2.Q(), Op->Index);
+  if (Dst != Acc) {
+    mov(Dst.Q(), Acc.Q());
+  }
+}
+
+DEF_OP(VFMLSElement) {
+  EnsureAFPActive();
+  const auto Op = IROp->C<IR::IROp_VFMLSElement>();
+  const auto SubRegSize = ConvertSubRegSize248(IROp);
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  if (HostSupportsSVE128) {
+    const auto Mask = PRED_TMP_16B.Merging();
+    const auto Acc = Dst != Addend && Dst == Vector1 ? VTMP1 : Dst;
+    dup(SubRegSize, VTMP2.Q(), Vector2.Q(), Op->Index);
+    if (Acc != Addend) {
+      mov(Acc.Z(), Addend.Z());
+    }
+    fnmls(SubRegSize, Acc.Z(), Mask, Vector1.Z(), VTMP2.Z());
+    if (Dst != Acc) {
+      mov(Dst.Z(), Acc.Z());
+    }
+    return;
+  }
+
+  // ASIMD negates Addend into Acc before FMLA, so Acc cannot alias either multiplicand.
+  const auto Acc = (Dst == Vector1 || Dst == Vector2) ? VTMP1 : Dst;
+  fneg(SubRegSize, Acc.Q(), Addend.Q());
+  fmla(SubRegSize, Acc.Q(), Vector1.Q(), Vector2.Q(), Op->Index);
+  if (Dst != Acc) {
+    mov(Dst.Q(), Acc.Q());
+  }
+}
+
+DEF_OP(VFNMLSElement) {
+  EnsureAFPActive();
+  const auto Op = IROp->C<IR::IROp_VFNMLSElement>();
+  const auto SubRegSize = ConvertSubRegSize248(IROp);
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  if (HostSupportsSVE128) {
+    const auto Mask = PRED_TMP_16B.Merging();
+    const auto Acc = Dst != Addend && Dst == Vector1 ? VTMP1 : Dst;
+    dup(SubRegSize, VTMP2.Q(), Vector2.Q(), Op->Index);
+    if (Acc != Addend) {
+      mov(Acc.Z(), Addend.Z());
+    }
+    fnmla(SubRegSize, Acc.Z(), Mask, Vector1.Z(), VTMP2.Z());
+    if (Dst != Acc) {
+      mov(Dst.Z(), Acc.Z());
+    }
+    return;
+  }
+
+  // ASIMD negates Addend into Acc before FMLS, so Acc cannot alias either multiplicand.
+  const auto Acc = (Dst == Vector1 || Dst == Vector2) ? VTMP1 : Dst;
+  fneg(SubRegSize, Acc.Q(), Addend.Q());
+  fmls(SubRegSize, Acc.Q(), Vector1.Q(), Vector2.Q(), Op->Index);
+  if (Dst != Acc) {
+    mov(Dst.Q(), Acc.Q());
+  }
+}
+
+DEF_OP(VMLA) {
+  const auto Op = IROp->C<IR::IROp_VMLA>();
+  const auto SubRegSize = ConvertSubRegSize4(IROp);
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  if (Dst != Addend && (Dst == Vector1 || Dst == Vector2)) {
+    mul(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+    add(SubRegSize, Dst.Q(), Dst.Q(), Addend.Q());
+    return;
+  }
+
+  if (Dst != Addend) {
+    mov(Dst.Q(), Addend.Q());
+  }
+  mla(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+}
+
+DEF_OP(VMLS) {
+  const auto Op = IROp->C<IR::IROp_VMLS>();
+  const auto SubRegSize = ConvertSubRegSize4(IROp);
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  if (Dst != Addend && (Dst == Vector1 || Dst == Vector2)) {
+    mul(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+    sub(SubRegSize, Dst.Q(), Addend.Q(), Dst.Q());
+    return;
+  }
+
+  if (Dst != Addend) {
+    mov(Dst.Q(), Addend.Q());
+  }
+  mls(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+}
+
+DEF_OP(VMLAElement) {
+  const auto Op = IROp->C<IR::IROp_VMLAElement>();
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  if (Dst != Addend && (Dst == Vector1 || Dst == Vector2)) {
+    mul(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), Vector1.Q(), Vector2.Q(), Op->Index);
+    add(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), Dst.Q(), Addend.Q());
+    return;
+  }
+
+  if (Dst != Addend) {
+    mov(Dst.Q(), Addend.Q());
+  }
+  mla(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), Vector1.Q(), Vector2.Q(), Op->Index);
+}
+
+DEF_OP(VMLSElement) {
+  const auto Op = IROp->C<IR::IROp_VMLSElement>();
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  if (Dst != Addend && (Dst == Vector1 || Dst == Vector2)) {
+    mul(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), Vector1.Q(), Vector2.Q(), Op->Index);
+    sub(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), Addend.Q(), Dst.Q());
+    return;
+  }
+
+  if (Dst != Addend) {
+    mov(Dst.Q(), Addend.Q());
+  }
+  mls(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), Vector1.Q(), Vector2.Q(), Op->Index);
+}
+
 DEF_OP(VFMLA) {
   ///< Dest = (Vector1 * Vector2) + Addend
   // Matches:

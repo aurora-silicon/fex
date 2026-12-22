@@ -16,9 +16,11 @@ $end_info$
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/fextl/vector.h>
+#include <FEXCore/Utils/CallRetStackLayout.h>
 #include <FEXCore/Utils/InterruptableConditionVariable.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/ThreadManagerHelpers.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
@@ -129,11 +131,13 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     uint64_t DefaultLocation;
   };
 
-  CallRetStackInfo GetCallRetStackInfo() {
-    uint64_t Base = reinterpret_cast<uint64_t>(Thread->CallRetStackBase);
+  size_t CallRetStackGuardSize {FEXCore::Utils::FEX_PAGE_SIZE};
+
+  CallRetStackInfo GetCallRetStackInfo() const {
+    const auto Layout = FEXCore::Utils::ComputeCallRetStackLayoutFromBase(
+      reinterpret_cast<uint64_t>(Thread->CallRetStackBase), CallRetStackGuardSize);
     // Leave some room from the base for the default location to allow for underflows without constant exceptions
-    return {Base - FEXCore::Utils::FEX_PAGE_SIZE, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Utils::FEX_PAGE_SIZE,
-            Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4};
+    return {Layout.AllocationBase, Layout.AllocationEnd, Layout.DefaultLocation};
   }
 
   // GDT and LDT tracking
@@ -227,8 +231,8 @@ public:
   void LockBeforeFork();
   void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child);
 
-  void IncrementIdleRefCount() {
-    ++IdleWaitRefCount;
+  [[nodiscard]] auto LockLDT() {
+    return FEXCore::MaskSignalsAndLockMutex(LDTMutex);
   }
 
   // Runs Fn with no code being compiled, passing it a function that invalidates the code of one guest range. Ranges invalidated
@@ -271,13 +275,12 @@ private:
   FEX::HLE::SignalDelegator* SignalDelegation;
 
   FEXCore::ForkableUniqueMutex ThreadCreationMutex;
+  FEXCore::ForkableUniqueMutex LDTMutex;
   fextl::vector<FEX::HLE::ThreadStateObject*> Threads;
 
   // Thread idling support.
   bool Running {};
-  std::mutex IdleWaitMutex;
-  std::condition_variable IdleWaitCV;
-  std::atomic<uint32_t> IdleWaitRefCount {};
+  FEXCore::Utils::ThreadManager::IdleWaitTracker IdleWait;
 
   void HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false);
   void NotifyPause();

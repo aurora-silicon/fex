@@ -62,6 +62,9 @@ int RequestPIDFDPacket(int ServerSocket, PacketType Type) {
   ResBuffer.FD = &NewFD;
   auto BytesRead = Socket.read_some(ResBuffer, ec);
   if (ec != fasio::error::success || BytesRead != sizeof(Res) || Res.Header.Type != PacketType::TYPE_SUCCESS) {
+    if (NewFD != -1) {
+      close(NewFD);
+    }
     return -1;
   }
 
@@ -195,12 +198,13 @@ int ConnectToServer(ConnectionOption ConnectionOption) {
   // AF_UNIX has a special feature for named socket paths.
   // If the name of the socket begins with `\0` then it is an "abstract" socket address.
   // The entirety of the name is used as a path to a socket that doesn't have any filesystem backing.
+  addr = {};
   addr.sun_family = AF_UNIX;
-  SizeOfSocketString = std::min(ServerSocketName.size() + 1, sizeof(addr.sun_path) - 1);
+  SizeOfSocketString = std::min(ServerSocketName.size(), sizeof(addr.sun_path) - 1);
   addr.sun_path[0] = 0; // Abstract AF_UNIX sockets start with \0
-  strncpy(addr.sun_path + 1, ServerSocketName.data(), SizeOfSocketString);
-  // Include final null character.
-  SizeOfAddr = sizeof(addr.sun_family) + SizeOfSocketString;
+  memcpy(addr.sun_path + 1, ServerSocketName.data(), SizeOfSocketString);
+  // Match tcp_acceptor::create abstract socket length (leading \0 + name, no trailing NUL).
+  SizeOfAddr = sizeof(addr.sun_family) + 1 + SizeOfSocketString;
 
   if (connect(SocketFD, reinterpret_cast<struct sockaddr*>(&addr), SizeOfAddr) == -1) {
     if (ConnectionOption == ConnectionOption::Default || errno != ECONNREFUSED) {
@@ -219,10 +223,12 @@ int ConnectToServer(ConnectionOption ConnectionOption) {
     ServerSocketPath = FEXServerClient::GetServerSocketPath(true);
   }
 
+  addr = {};
   addr.sun_family = AF_UNIX;
   SizeOfSocketString = std::min(ServerSocketPath.size(), sizeof(addr.sun_path) - 1);
-  strncpy(addr.sun_path, ServerSocketPath.data(), SizeOfSocketString);
-  SizeOfAddr = sizeof(addr.sun_family) + SizeOfSocketString;
+  memcpy(addr.sun_path, ServerSocketPath.data(), SizeOfSocketString);
+  addr.sun_path[SizeOfSocketString] = '\0';
+  SizeOfAddr = sizeof(addr.sun_family) + SizeOfSocketString + 1;
   if (connect(SocketFD, reinterpret_cast<struct sockaddr*>(&addr), SizeOfAddr) == -1) {
     if (ConnectionOption == ConnectionOption::Default || (errno != ECONNREFUSED && errno != ENOENT)) {
       LogMan::Msg::EFmt("Couldn't connect to FEXServer socket {} {}", ServerSocketPath, errno);
@@ -274,6 +280,7 @@ int StartServer(std::string_view InterpreterPath, int watch_fd) {
     LogMan::Msg::EFmt("Couldn't open pipe");
     return -1;
   }
+  (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
 
   // Extract directory from InterpreterPath
   fextl::string InterpreterDir {InterpreterPath};
@@ -334,8 +341,8 @@ int StartServer(std::string_view InterpreterPath, int watch_fd) {
       LogMan::Msg::EFmt("Couldn't execute: {}", argv[0]);
       LogMan::Msg::EFmt("This means the squashFS rootfs won't be mounted.");
       LogMan::Msg::EFmt("Expect errors!");
-      // Destroy this fork
-      exit(1);
+      // Destroy this fork without running parent atexit/stdio handlers.
+      _exit(1);
     }
 
     FEX_UNREACHABLE;
@@ -345,9 +352,9 @@ int StartServer(std::string_view InterpreterPath, int watch_fd) {
     close(fds[1]); // Close write end of the pipe
 
     // Wait for a message from FEXServer
-    pollfd PollFD;
+    pollfd PollFD {};
     PollFD.fd = fds[0];
-    PollFD.events = POLLIN | POLLOUT | POLLRDHUP | POLLERR | POLLHUP | POLLNVAL;
+    PollFD.events = POLLIN | POLLRDHUP;
 
     // Wait for a result on the pipe that isn't EINTR
     while (poll(&PollFD, 1, -1) == -1 && errno == EINTR)
@@ -355,21 +362,27 @@ int StartServer(std::string_view InterpreterPath, int watch_fd) {
 
     // Check if child signaled an error
     uint64_t error = 0;
-    ssize_t bytes_read = read(fds[0], &error, sizeof(error));
+    ssize_t bytes_read {};
+    do {
+      bytes_read = read(fds[0], &error, sizeof(error));
+    } while (bytes_read == -1 && errno == EINTR);
     close(fds[0]);
     if (bytes_read > 0 && error != 0) {
       sigaction(SIGCHLD, &action, nullptr);
       return -1;
     }
 
-    for (size_t i = 0; i < 5; ++i) {
+    constexpr size_t MaxConnectAttempts = 5;
+    for (size_t i = 0; i < MaxConnectAttempts; ++i) {
       LocalServerFD = ConnectToServer(ConnectionOption::Default);
 
       if (LocalServerFD != -1) {
         break;
       }
 
-      std::this_thread::sleep_for(std::chrono::seconds(1));
+      if (i + 1 < MaxConnectAttempts) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+      }
     }
 
     if (LocalServerFD == -1) {
@@ -416,16 +429,26 @@ fextl::string RequestRootFSPath(int ServerSocket) {
     },
   };
 
-  int Result = write(ServerSocket, &Req, sizeof(Req.BasicRequest));
-  if (Result != -1) {
+  ssize_t Result {};
+  do {
+    Result = write(ServerSocket, &Req, sizeof(Req.BasicRequest));
+  } while (Result == -1 && errno == EINTR);
+  if (Result == static_cast<ssize_t>(sizeof(Req.BasicRequest))) {
     // Wait for success response with data
     fextl::vector<char> Data(PATH_MAX + sizeof(FEXServerResultPacket));
 
-    ssize_t DataResult = recv(ServerSocket, Data.data(), Data.size(), 0);
-    if (DataResult >= sizeof(FEXServerResultPacket)) {
+    ssize_t DataResult {};
+    do {
+      DataResult = recv(ServerSocket, Data.data(), Data.size(), 0);
+    } while (DataResult == -1 && errno == EINTR);
+    if (DataResult > 0 && static_cast<size_t>(DataResult) >= sizeof(FEXServerResultPacket)) {
+      const size_t BytesReceived = static_cast<size_t>(DataResult);
       FEXServerResultPacket* ResultPacket = reinterpret_cast<FEXServerResultPacket*>(Data.data());
       if (ResultPacket->Header.Type == PacketType::TYPE_GET_ROOTFS_PATH && ResultPacket->MountPath.Length > 0) {
-        return fextl::string(ResultPacket->MountPath.Mount);
+        const size_t MaxPayload = BytesReceived - sizeof(FEXServerResultPacket);
+        const size_t BoundedLen = std::min(ResultPacket->MountPath.Length, MaxPayload);
+        const size_t StrLen = strnlen(ResultPacket->MountPath.Mount, BoundedLen);
+        return fextl::string(ResultPacket->MountPath.Mount, StrLen);
       }
     }
   }
@@ -486,6 +509,9 @@ int RequestCodeMapFD(int ServerSocket, int ProgramFD, bool HasMultiblock) {
   ResBuffer.FD = &NewFD;
   read(Socket, ResBuffer, ec);
   if (ec != fasio::error::success || Res.Header.Type != PacketType::TYPE_SUCCESS) {
+    if (NewFD != -1) {
+      close(NewFD);
+    }
     return -1;
   }
 

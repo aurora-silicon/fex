@@ -16,6 +16,7 @@ $end_info$
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CPUID.h>
+#include <FEXCore/Utils/EmulatedFilesHelpers.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
@@ -74,6 +75,10 @@ static void SealTmpFD(int fd) {
     // This shouldn't ever happen, but also isn't fatal.
     LogMan::Msg::EFmt("Couldn't seal tmpfd! {}", errno);
   }
+}
+
+static int CreateSealedTmpFD(const char* pathname, int flags, const void* data, size_t size) {
+  return FEXCore::Utils::EmulatedFiles::PopulateAndSealTmpFD(GenTmpFD(pathname, flags), data, size, SealTmpFD);
 }
 
 static fextl::string GenerateCPUInfo(FEXCore::Context::Context* ctx, uint32_t CPUCores) {
@@ -466,7 +471,7 @@ static fextl::string GenerateCPUInfo(FEXCore::Context::Context* ctx, uint32_t CP
   constexpr double BogomipsJiffyPrecision = 1'000.0;
   constexpr double BogoMipsDivisor = 500'000.0 / BogomipsJiffyPrecision;
 
-  const double Frequency = 1.0 / (static_cast<double>(res_15.eax) / (static_cast<double>(res_15.ebx) * static_cast<double>(res_15.ecx)));
+  const double Frequency = FEXCore::Utils::EmulatedFiles::CalculateCPUIDFrequencyHz(res_15.eax, res_15.ebx, res_15.ecx);
   const double FrequencyMhz = Frequency / HzInMhz;
   const double FrequencyKhz = Frequency / HzInKhz;
   const double Bogomips = FrequencyKhz / BogoMipsDivisor;
@@ -536,29 +541,20 @@ EmulatedFDManager::EmulatedFDManager(FEXCore::Context::Context* ctx)
     // Check if deferred cpuinfo initialization has occured.
     std::call_once(cpu_info_initialized, [&]() { cpu_info = GenerateCPUInfo(ctx, ThreadsConfig); });
 
-    int FD = GenTmpFD(pathname, flags);
-    write(FD, cpu_info.data(), cpu_info.size());
-    lseek(FD, 0, SEEK_SET);
-    SealTmpFD(FD);
-    return FD;
+    return CreateSealedTmpFD(pathname, flags, cpu_info.data(), cpu_info.size());
   };
 
   FDReadCreators["/proc/sys/kernel/osrelease"] = [&](FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags,
                                                      mode_t mode) -> int32_t {
-    int FD = GenTmpFD(pathname, flags);
     uint32_t GuestVersion = FEX::HLE::_SyscallHandler->GetGuestKernelVersion();
     char Tmp[64] {};
     snprintf(Tmp, sizeof(Tmp), "%d.%d.%d\n", FEX::LinuxVersion::KernelMajor(GuestVersion), FEX::LinuxVersion::KernelMinor(GuestVersion),
              FEX::LinuxVersion::KernelPatch(GuestVersion));
     // + 1 to ensure null at the end
-    write(FD, Tmp, strlen(Tmp) + 1);
-    lseek(FD, 0, SEEK_SET);
-    SealTmpFD(FD);
-    return FD;
+    return CreateSealedTmpFD(pathname, flags, Tmp, strlen(Tmp) + 1);
   };
 
   FDReadCreators["/proc/version"] = [&](FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags, mode_t mode) -> int32_t {
-    int FD = GenTmpFD(pathname, flags);
     // UTS version NEEDS to be in a format that can pass to `date -d`
     // Format of this is Linux version <Release> (<Compile By>@<Compile Host>) (<Linux Compiler>) #<version> {SMP, PREEMPT, PREEMPT_RT} <UTS version>\n"
     const char kernel_version[] = "Linux version %d.%d.%d (FEX@FEX) (clang) #" GIT_DESCRIBE_STRING " SMP " __DATE__ " " __TIME__ "\n";
@@ -567,40 +563,24 @@ EmulatedFDManager::EmulatedFDManager(FEXCore::Context::Context* ctx)
     snprintf(Tmp, sizeof(Tmp), kernel_version, FEX::LinuxVersion::KernelMajor(GuestVersion), FEX::LinuxVersion::KernelMinor(GuestVersion),
              FEX::LinuxVersion::KernelPatch(GuestVersion));
     // + 1 to ensure null at the end
-    write(FD, Tmp, strlen(Tmp) + 1);
-    lseek(FD, 0, SEEK_SET);
-    SealTmpFD(FD);
-    return FD;
+    return CreateSealedTmpFD(pathname, flags, Tmp, strlen(Tmp) + 1);
   };
 
   // Wine reads this to ensure TSC is trusted by the kernel. Otherwise it falls back to maximum clock speed of the CPU cores.
   // Without this, games like Horizon Zero Dawn would run their physics in slow-motion.
   FDReadCreators["/sys/devices/system/clocksource/clocksource0/current_clocksource"] =
     [&](FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags, mode_t mode) -> int32_t {
-    int FD = GenTmpFD(pathname, flags);
     const char source[] = "tsc\n";
     // + 1 to ensure null at the end
-    write(FD, source, strlen(source) + 1);
-    lseek(FD, 0, SEEK_SET);
-    SealTmpFD(FD);
-    return FD;
+    return CreateSealedTmpFD(pathname, flags, source, strlen(source) + 1);
   };
 
   auto NumCPUCores = [&](FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags, mode_t mode) -> int32_t {
-    int FD = GenTmpFD(pathname, flags);
-    write(FD, cpus_online.data(), cpus_online.size());
-    lseek(FD, 0, SEEK_SET);
-    SealTmpFD(FD);
-    return FD;
+    return CreateSealedTmpFD(pathname, flags, cpus_online.data(), cpus_online.size());
   };
 
   FDReadCreators["/sys/devices/system/cpu/online"] = NumCPUCores;
   FDReadCreators["/sys/devices/system/cpu/present"] = NumCPUCores;
-
-  fextl::string procAuxv = fextl::fmt::format("/proc/{}/auxv", getpid());
-
-  FDReadCreators[procAuxv] = &EmulatedFDManager::ProcAuxv;
-  FDReadCreators["/proc/self/auxv"] = &EmulatedFDManager::ProcAuxv;
 
   if (ThreadsConfig > 1) {
     cpus_online = fextl::fmt::format("0-{}", ThreadsConfig - 1);
@@ -610,60 +590,6 @@ EmulatedFDManager::EmulatedFDManager(FEXCore::Context::Context* ctx)
 }
 
 EmulatedFDManager::~EmulatedFDManager() {}
-
-struct ProcMapsPathInfo {
-  bool IsMaps {};
-  bool IsSmaps {};
-  pid_t TargetPid {};
-};
-
-static ProcMapsPathInfo ParseProcMapsPath(std::string_view Path) {
-  constexpr std::string_view Prefix = "/proc/";
-  if (!Path.starts_with(Prefix)) {
-    return {};
-  }
-
-  std::string_view Rest = Path.substr(Prefix.size());
-  const size_t FirstSlash = Rest.find('/');
-  if (FirstSlash == std::string_view::npos || FirstSlash == 0) {
-    return {};
-  }
-
-  const std::string_view PidPart = Rest.substr(0, FirstSlash);
-  pid_t TargetPid = 0;
-  if (PidPart == "self" || PidPart == "thread-self") {
-    TargetPid = ::getpid();
-  } else {
-    auto [Ptr, EC] = std::from_chars(PidPart.data(), PidPart.data() + PidPart.size(), TargetPid);
-    if (EC != std::errc {} || Ptr != PidPart.data() + PidPart.size() || TargetPid <= 0) {
-      return {};
-    }
-  }
-
-  std::string_view Suffix = Rest.substr(FirstSlash + 1);
-  if (Suffix.starts_with("task/")) {
-    Suffix.remove_prefix(5);
-    const size_t TaskSlash = Suffix.find('/');
-    if (TaskSlash == std::string_view::npos || TaskSlash == 0) {
-      return {};
-    }
-    const std::string_view TidPart = Suffix.substr(0, TaskSlash);
-    pid_t ParsedTid = 0;
-    auto [Ptr, EC] = std::from_chars(TidPart.data(), TidPart.data() + TidPart.size(), ParsedTid);
-    if (EC != std::errc {} || Ptr != TidPart.data() + TidPart.size() || ParsedTid <= 0) {
-      return {};
-    }
-    Suffix = Suffix.substr(TaskSlash + 1);
-  }
-
-  if (Suffix == "maps") {
-    return {.IsMaps = true, .IsSmaps = false, .TargetPid = TargetPid};
-  }
-  if (Suffix == "smaps") {
-    return {.IsMaps = true, .IsSmaps = true, .TargetPid = TargetPid};
-  }
-  return {};
-}
 
 static fextl::string FilterProcMaps(std::string_view Raw, uint64_t MaxGuestAddr, bool IsSmaps,
                                     const FEX::HLE::VMATracking::VMATracking* VMATracking) {
@@ -709,11 +635,15 @@ static fextl::string FilterProcMaps(std::string_view Raw, uint64_t MaxGuestAddr,
 }
 
 int32_t EmulatedFDManager::Open(const char* pathname, int flags, uint32_t mode) {
-  auto Creator = FDReadCreators.end();
-  if (pathname) {
-    Creator = FDReadCreators.find(pathname);
+  if (!pathname) {
+    return -1;
   }
 
+  if (FEXCore::Utils::EmulatedFiles::IsSelfProcAuxvPath(pathname, ::getpid())) {
+    return ProcAuxv(CTX, AT_FDCWD, pathname, flags, mode);
+  }
+
+  auto Creator = FDReadCreators.find(pathname);
   if (Creator == FDReadCreators.end()) {
     return -1;
   }
@@ -726,15 +656,15 @@ bool EmulatedFDManager::ReplaceProcMapsFD(int fd, const char* pathname, int flag
     return false;
   }
 
-  const auto MapsInfo = ParseProcMapsPath(pathname);
+  const auto MapsInfo = FEXCore::Utils::EmulatedFiles::ParseProcMapsPath(pathname, ::getpid());
   if (!MapsInfo.IsMaps) {
     return false;
   }
 
   // Create an unsealed memfd so rewind/pread at offset 0 can refresh contents in-place
   // while preserving shared open-file-description semantics across dup/dup2/dup3/fcntl.
-  uint32_t MemfdFlags = (flags & O_CLOEXEC) ? MFD_CLOEXEC : 0;
-  int OutFD = ::memfd_create(pathname, MemfdFlags);
+  // Always set MFD_CLOEXEC on the transient FD; dup3 applies the guest's O_CLOEXEC flag to fd.
+  int OutFD = ::memfd_create(pathname, MFD_CLOEXEC);
   if (OutFD < 0) {
     return false;
   }
@@ -756,6 +686,7 @@ bool EmulatedFDManager::ReplaceProcMapsFD(int fd, const char* pathname, int flag
   State->Dev = St.st_dev;
   State->Ino = St.st_ino;
   State->TargetPid = MapsInfo.TargetPid;
+  State->IsSelfPath = MapsInfo.IsSelfPath;
   State->IsSmaps = MapsInfo.IsSmaps;
   State->NeedsRefresh = true;
 
@@ -894,7 +825,7 @@ std::pair<EmulatedFDManager::RefreshResult, int64_t> EmulatedFDManager::RefreshP
   constexpr uint64_t TASK_SIZE_32 = 1ULL << 32;
   const bool Is64Bit = FEX::HLE::_SyscallHandler->Is64BitMode();
   const uint64_t MaxGuestAddr = Is64Bit ? TASK_SIZE_64 : TASK_SIZE_32;
-  const bool IsSelf = (State.TargetPid == ::getpid());
+  const bool IsSelf = FEXCore::Utils::EmulatedFiles::IsProcMapsTargetSelf(State.IsSelfPath, State.TargetPid, ::getpid());
 
   fextl::string Filtered;
   if (IsSelf) {
@@ -1153,10 +1084,6 @@ int32_t EmulatedFDManager::ProcAuxv(FEXCore::Context::Context* ctx, int32_t fd, 
     return -1;
   }
 
-  int FD = GenTmpFD(pathname, flags);
-  write(FD, (void*)auxvBase, auxvSize);
-  lseek(FD, 0, SEEK_SET);
-  SealTmpFD(FD);
-  return FD;
+  return CreateSealedTmpFD(pathname, flags, reinterpret_cast<const void*>(auxvBase), auxvSize);
 }
 } // namespace FEX::EmulatedFile

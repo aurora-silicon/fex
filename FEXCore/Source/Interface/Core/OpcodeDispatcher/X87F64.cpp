@@ -31,8 +31,8 @@ void OpDispatchBuilder::X87LDENVF64(OpcodeArgs) {
 
   auto NewFCW = _LoadMemGPR(OpSize::i16Bit, Mem, OpSize::i16Bit);
   // ignore the rounding precision, we're always 64-bit in F64.
-  // extract rounding mode
-  Ref roundingMode = _Bfe(OpSize::i32Bit, 3, 10, NewFCW);
+  // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
+  Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
   _SetRoundingMode(roundingMode, false, roundingMode);
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
 
@@ -50,8 +50,8 @@ void OpDispatchBuilder::X87FLDCWF64(OpcodeArgs) {
 
   Ref NewFCW = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
   // ignore the rounding precision, we're always 64-bit in F64.
-  // extract rounding mode
-  Ref roundingMode = _Bfe(OpSize::i32Bit, 3, 10, NewFCW);
+  // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
+  Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
   _SetRoundingMode(roundingMode, false, roundingMode);
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
 }
@@ -89,7 +89,8 @@ void OpDispatchBuilder::FBSTPF64(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::FLDF64_Const(OpcodeArgs, uint64_t Num) {
-  auto Data = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(Num));
+  Ref Data = (Num == 0) ? _LoadNamedVectorConstant(OpSize::i64Bit, NamedVectorConstant::NAMED_VECTOR_ZERO) :
+                          _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(Num));
   _PushStack(Data, Data, OpSize::i64Bit);
   StoreX87FIP(Op);
 }
@@ -406,18 +407,16 @@ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
 
   Ref Gpr = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Node, 0);
 
-  // zero case
-  Ref ExpZV = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(0xfff0'0000'0000'0000UL));
-  Ref SigZV = Node;
-
-  // Inf/NaN case
+  // Inf/NaN and zero cases: derive -Inf from +Inf via scalar fneg.
   Ref ExpInfOnlyV = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(0x7ff0'0000'0000'0000UL));
+  Ref ExpZV = _VFNeg(OpSize::i64Bit, OpSize::i64Bit, ExpInfOnlyV);
+  Ref SigZV = Node;
   Ref ExpNanV = Node;
   Ref SigInfV = Node;
 
   // non zero case
-  Ref ExpNZ = _Bfe(OpSize::i64Bit, 11, 52, Gpr);
-  ExpNZ = Sub(OpSize::i64Bit, ExpNZ, Constant(1023));
+  Ref BiasedExp = _Bfe(OpSize::i64Bit, 11, 52, Gpr);
+  Ref ExpNZ = Sub(OpSize::i64Bit, BiasedExp, Constant(1023));
   Ref ExpNZV = _Float_FromGPR_S(OpSize::i64Bit, OpSize::i64Bit, ExpNZ);
 
   Ref SigNZ = _And(OpSize::i64Bit, Gpr, Constant(0x800f'ffff'ffff'ffffLL));
@@ -427,12 +426,10 @@ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
   SaveNZCV();
 
   // Mantissa non-zero => NaN (exp result = input); else Inf (exp result = +Inf)
-  Ref Mantissa = _And(OpSize::i64Bit, Gpr, Constant(0x000f'ffff'ffff'ffffULL));
-  _TestNZ(OpSize::i64Bit, Mantissa, Constant(~0ULL));
+  _TestNZ(OpSize::i64Bit, Gpr, Constant(0x000f'ffff'ffff'ffffULL));
   Ref ExpInfV = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, ExpInfOnlyV, ExpNanV);
 
   // Biased exponent == 0x7ff => Inf/NaN path, else non-zero-case.
-  Ref BiasedExp = _Bfe(OpSize::i64Bit, 11, 52, Gpr);
   SubWithFlags(OpSize::i64Bit, BiasedExp, 0x7ff);
   Ref ExpNZOrInf = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, ExpInfV, ExpNZV);
   Ref SigNZOrInf = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, SigInfV, SigNZV);

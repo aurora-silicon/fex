@@ -13,6 +13,7 @@ $end_info$
 
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Utils/SignalDelegatorHelpers.h>
 
 #include <signal.h>
 #include <sys/syscall.h>
@@ -34,6 +35,9 @@ void RegisterSignals(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X64(
     rt_sigtimedwait,
     [](FEXCore::Core::CpuStateFrame* Frame, uint64_t* set, siginfo_t* info, const struct timespec* timeout, size_t sigsetsize) -> uint64_t {
+      if (!FEXCore::Utils::SignalDelegatorHelpers::IsValidGuestSigSetSize(sigsetsize)) {
+        return -EINVAL;
+      }
       FaultSafeUserMemAccess::VerifyIsReadable(set, sigsetsize);
       FaultSafeUserMemAccess::VerifyIsWritableOrNull(info, sizeof(siginfo_t));
       FaultSafeUserMemAccess::VerifyIsReadableOrNull(timeout, sizeof(timespec));

@@ -10,7 +10,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "Sonic Mania movie player": {
@@ -134,7 +134,7 @@
     },
     "Psychonauts matrix swizzle": {
       "x86InstructionCount": 103,
-      "ExpectedInstructionCount": 113,
+      "ExpectedInstructionCount": 111,
       "Comment": [
         "Hottest block in Windows Psychonauts",
         "Doing a 4x4 32-bit float matrix swizzle",
@@ -353,11 +353,9 @@
         "ldr w9, [x8], #4",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     }

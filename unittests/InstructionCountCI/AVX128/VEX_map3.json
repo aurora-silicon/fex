@@ -7,7 +7,7 @@
       "SVE256",
       "SVE128"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "vpermq ymm0, ymm1, 1": {
@@ -68,13 +68,12 @@
       ]
     },
     "vpermq ymm0, ymm1, 6": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x00 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #208]",
-        "mov v16.16b, v2.16b",
+        "ldr q16, [x28, #208]",
         "mov v16.d[1], v17.d[1]",
         "dup v2.2d, v17.d[0]",
         "str q2, [x28, #192]"
@@ -344,13 +343,14 @@
       ]
     },
     "vpblendd xmm0, xmm1, 0111b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x02 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3168]",
-        "tbx v16.16b, {v17.16b}, v2.16b",
+        "mov v0.16b, v17.16b",
+        "mov v0.s[3], v16.s[3]",
+        "mov v16.16b, v0.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -387,13 +387,14 @@
       ]
     },
     "vpblendd xmm0, xmm1, 1011b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x02 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3200]",
-        "tbx v16.16b, {v17.16b}, v2.16b",
+        "mov v0.16b, v17.16b",
+        "mov v0.s[2], v16.s[2]",
+        "mov v16.16b, v0.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -408,24 +409,26 @@
       ]
     },
     "vpblendd xmm0, xmm1, 1101b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x02 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3216]",
-        "tbx v16.16b, {v17.16b}, v2.16b",
+        "mov v0.16b, v17.16b",
+        "mov v0.s[1], v16.s[1]",
+        "mov v16.16b, v0.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vpblendd xmm0, xmm1, 1110b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x02 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3232]",
-        "tbx v16.16b, {v17.16b}, v2.16b",
+        "mov v0.16b, v17.16b",
+        "mov v0.s[0], v16.s[0]",
+        "mov v16.16b, v0.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -2137,7 +2140,7 @@
       ]
     },
     "vcvtps2ph xmm0, ymm1, 00000000b": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "nearest rounding",
         "Map 3 0b01 0x1D 256-bit"
@@ -2147,16 +2150,14 @@
         "mrs x20, fpcr",
         "and x0, x20, #0xffffffffff3fffff",
         "msr fpcr, x0",
-        "fcvtn v3.4h, v17.4s",
-        "mov v0.16b, v3.16b",
-        "fcvtn2 v0.8h, v2.4s",
-        "mov v16.16b, v0.16b",
+        "fcvtn v16.4h, v17.4s",
+        "fcvtn2 v16.8h, v2.4s",
         "msr fpcr, x20",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vcvtps2ph xmm0, ymm1, 00000001b": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "-inf rounding",
         "Map 3 0b01 0x1D 256-bit"
@@ -2167,16 +2168,14 @@
         "and x0, x20, #0xffffffffff3fffff",
         "orr x0, x0, #0x800000",
         "msr fpcr, x0",
-        "fcvtn v3.4h, v17.4s",
-        "mov v0.16b, v3.16b",
-        "fcvtn2 v0.8h, v2.4s",
-        "mov v16.16b, v0.16b",
+        "fcvtn v16.4h, v17.4s",
+        "fcvtn2 v16.8h, v2.4s",
         "msr fpcr, x20",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vcvtps2ph xmm0, ymm1, 00000010b": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "+inf rounding",
         "Map 3 0b01 0x1D 256-bit"
@@ -2187,16 +2186,14 @@
         "and x0, x20, #0xffffffffff3fffff",
         "orr x0, x0, #0x400000",
         "msr fpcr, x0",
-        "fcvtn v3.4h, v17.4s",
-        "mov v0.16b, v3.16b",
-        "fcvtn2 v0.8h, v2.4s",
-        "mov v16.16b, v0.16b",
+        "fcvtn v16.4h, v17.4s",
+        "fcvtn2 v16.8h, v2.4s",
         "msr fpcr, x20",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vcvtps2ph xmm0, ymm1, 00000011b": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "truncate rounding",
         "Map 3 0b01 0x1D 256-bit"
@@ -2206,26 +2203,22 @@
         "mrs x20, fpcr",
         "orr x0, x20, #0xc00000",
         "msr fpcr, x0",
-        "fcvtn v3.4h, v17.4s",
-        "mov v0.16b, v3.16b",
-        "fcvtn2 v0.8h, v2.4s",
-        "mov v16.16b, v0.16b",
+        "fcvtn v16.4h, v17.4s",
+        "fcvtn2 v16.8h, v2.4s",
         "msr fpcr, x20",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vcvtps2ph xmm0, ymm1, 00000100b": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "host mode rounding",
         "Map 3 0b01 0x1D 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "fcvtn v3.4h, v17.4s",
-        "mov v0.16b, v3.16b",
-        "fcvtn2 v0.8h, v2.4s",
-        "mov v16.16b, v0.16b",
+        "fcvtn v16.4h, v17.4s",
+        "fcvtn2 v16.8h, v2.4s",
         "stp xzr, xzr, [x28, #192]"
       ]
     },

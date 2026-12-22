@@ -10,7 +10,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "lock add byte [rax], cl": {
@@ -915,127 +915,114 @@
       ]
     },
     "lock and byte [rax], 1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": "GROUP1 0x80 /4",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "mvn w1, w20",
-        "ldclralb w1, w20, [x4]",
+        "mov w20, #0xfe",
+        "ldclralb w20, w20, [x4]",
         "and w26, w20, #0x1",
         "cmn wzr, w26, lsl #24",
         "cfinv"
       ]
     },
     "lock and byte [rax], 0xFF": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP1 0x80 /4",
       "ExpectedArm64ASM": [
-        "mov w20, #0xff",
-        "mvn w1, w20",
-        "ldclralb w1, w20, [x4]",
+        "ldclralb wzr, w20, [x4]",
         "and w26, w20, #0xff",
         "cmn wzr, w26, lsl #24",
         "cfinv"
       ]
     },
     "lock and word [rax], 0x100": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": "GROUP1 0x81 /4",
       "ExpectedArm64ASM": [
-        "mov w20, #0x100",
-        "mvn w1, w20",
-        "ldclralh w1, w20, [x4]",
+        "mov w20, #0xfeff",
+        "ldclralh w20, w20, [x4]",
         "and w26, w20, #0x100",
         "cmn wzr, w26, lsl #16",
         "cfinv"
       ]
     },
     "lock and word [rax], 0xFFFF": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP1 0x81 /4",
       "ExpectedArm64ASM": [
-        "mov w20, #0xffff",
-        "mvn w1, w20",
-        "ldclralh w1, w20, [x4]",
+        "ldclralh wzr, w20, [x4]",
         "and w26, w20, #0xffff",
         "cmn wzr, w26, lsl #16",
         "cfinv"
       ]
     },
     "lock and dword [rax], 0x100": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP1 0x81 /4",
       "ExpectedArm64ASM": [
-        "mov w20, #0x100",
-        "mvn w1, w20",
-        "ldclral w1, w20, [x4]",
+        "mov x20, #0xfffffffffffffeff",
+        "ldclral w20, w20, [x4]",
         "ands w26, w20, #0x100",
         "cfinv"
       ]
     },
     "lock and dword [rax], 0xFFFFFFFF": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP1 0x81 /4",
       "ExpectedArm64ASM": [
         "mov w20, #0xffffffff",
-        "mvn w1, w20",
-        "ldclral w1, w21, [x4]",
+        "ldclral wzr, w21, [x4]",
         "ands w26, w21, w20",
         "cfinv"
       ]
     },
     "lock and qword [rax], 0x100": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP1 0x81 /4",
       "ExpectedArm64ASM": [
-        "mov w20, #0x100",
-        "mvn x1, x20",
-        "ldclral x1, x20, [x4]",
+        "mov x20, #0xfffffffffffffeff",
+        "ldclral x20, x20, [x4]",
         "ands x26, x20, #0x100",
         "cfinv"
       ]
     },
     "lock and qword [rax], -2147483647": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP1 0x81 /4",
       "ExpectedArm64ASM": [
-        "mov x20, #0xffffffff80000001",
-        "mvn x1, x20",
-        "ldclral x1, x20, [x4]",
+        "mov w20, #0x7ffffffe",
+        "ldclral x20, x20, [x4]",
         "ands x26, x20, #0xffffffff80000001",
         "cfinv"
       ]
     },
     "lock and word [rax], 1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": "GROUP1 0x83 /4",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "mvn w1, w20",
-        "ldclralh w1, w20, [x4]",
+        "mov w20, #0xfffe",
+        "ldclralh w20, w20, [x4]",
         "and w26, w20, #0x1",
         "cmn wzr, w26, lsl #16",
         "cfinv"
       ]
     },
     "lock and dword [rax], 1": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP1 0x83 /4",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "mvn w1, w20",
-        "ldclral w1, w20, [x4]",
+        "mov w20, #0xfffffffe",
+        "ldclral w20, w20, [x4]",
         "ands w26, w20, #0x1",
         "cfinv"
       ]
     },
     "lock and qword [rax], 1": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP1 0x83 /4",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "mvn x1, x20",
-        "ldclral x1, x20, [x4]",
+        "mov x20, #0xfffffffffffffffe",
+        "ldclral x20, x20, [x4]",
         "ands x26, x20, #0x1",
         "cfinv"
       ]
@@ -1091,33 +1078,30 @@
       ]
     },
     "lock sub dword [rax], 0x100": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "GROUP1 0x81 /5",
       "ExpectedArm64ASM": [
-        "mov w20, #0x100",
-        "neg w1, w20",
-        "ldaddal w1, w27, [x4]",
+        "mov w20, #0xffffff00",
+        "ldaddal w20, w27, [x4]",
         "subs w26, w27, #0x100 (256)"
       ]
     },
     "lock sub dword [rax], 0xFFFFFFFF": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP1 0x81 /5",
       "ExpectedArm64ASM": [
-        "mov w20, #0xffffffff",
-        "neg w1, w20",
-        "ldaddal w1, w20, [x4]",
+        "mov w20, #0x1",
+        "ldaddal w20, w20, [x4]",
         "mvn w27, w20",
         "adds w26, w20, #0x1 (1)"
       ]
     },
     "lock sub qword [rax], 0x100": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "GROUP1 0x81 /5",
       "ExpectedArm64ASM": [
-        "mov w20, #0x100",
-        "neg x1, x20",
-        "ldaddal x1, x27, [x4]",
+        "mov x20, #0xffffffffffffff00",
+        "ldaddal x20, x27, [x4]",
         "subs x26, x27, #0x100 (256)"
       ]
     },
@@ -1144,22 +1128,20 @@
       ]
     },
     "lock sub dword [rax], 1": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "GROUP1 0x83 /5",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "neg w1, w20",
-        "ldaddal w1, w27, [x4]",
+        "mov w20, #0xffffffff",
+        "ldaddal w20, w27, [x4]",
         "subs w26, w27, #0x1 (1)"
       ]
     },
     "lock sub qword [rax], 1": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "GROUP1 0x83 /5",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "neg x1, x20",
-        "ldaddal x1, x27, [x4]",
+        "mov x20, #0xffffffffffffffff",
+        "ldaddal x20, x27, [x4]",
         "subs x26, x27, #0x1 (1)"
       ]
     },
@@ -1323,60 +1305,56 @@
       ]
     },
     "lock neg byte [rax]": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": "GROUP2 0xf6 /3",
       "ExpectedArm64ASM": [
-        "ldrb w1, [x4]",
-        "mov w3, w1",
-        "neg w2, w1",
-        "casalb w1, w2, [x4]",
-        "sub w2, w1, w3",
+        "ldrb w27, [x4]",
+        "mov w3, w27",
+        "neg w2, w27",
+        "casalb w27, w2, [x4]",
+        "sub w2, w27, w3",
         "cbnz w2, #-0x10",
-        "mov w27, w1",
         "cmp wzr, w27, lsl #24",
         "neg w26, w27"
       ]
     },
     "lock neg word [rax]": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": "GROUP2 0xf7 /3",
       "ExpectedArm64ASM": [
-        "ldrh w1, [x4]",
-        "mov w3, w1",
-        "neg w2, w1",
-        "casalh w1, w2, [x4]",
-        "sub w2, w1, w3",
+        "ldrh w27, [x4]",
+        "mov w3, w27",
+        "neg w2, w27",
+        "casalh w27, w2, [x4]",
+        "sub w2, w27, w3",
         "cbnz w2, #-0x10",
-        "mov w27, w1",
         "cmp wzr, w27, lsl #16",
         "neg w26, w27"
       ]
     },
     "lock neg dword [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "GROUP2 0xf7 /3",
       "ExpectedArm64ASM": [
-        "ldr w1, [x4]",
-        "mov w3, w1",
-        "neg w2, w1",
-        "casal w1, w2, [x4]",
-        "sub w2, w1, w3",
+        "ldr w27, [x4]",
+        "mov w3, w27",
+        "neg w2, w27",
+        "casal w27, w2, [x4]",
+        "sub w2, w27, w3",
         "cbnz w2, #-0x10",
-        "mov w27, w1",
         "negs w26, w27"
       ]
     },
     "lock neg qword [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "GROUP2 0xf7 /3",
       "ExpectedArm64ASM": [
-        "ldr x1, [x4]",
-        "mov x3, x1",
-        "neg x2, x1",
-        "casal x1, x2, [x4]",
-        "sub x2, x1, x3",
+        "ldr x27, [x4]",
+        "mov x3, x27",
+        "neg x2, x27",
+        "casal x27, x2, [x4]",
+        "sub x2, x27, x3",
         "cbnz x2, #-0x10",
-        "mov x27, x1",
         "negs x26, x27"
       ]
     },

@@ -14,7 +14,7 @@
       "AFP",
       "CSSC"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Comment": [
     "These are instruction combinations that could be more optimal if FEX optimized for them"
@@ -1475,18 +1475,18 @@
         "asr w7, w7, #25",
         "add w19, w19, w7",
         "lsl w7, w7, #25",
-        "mov w5, w19",
+        "mov x5, x19",
         "sub w9, w9, w7",
         "asr w5, w5, #26",
         "add w29, w29, w5",
         "str w10, [x4]",
-        "mov w12, w29",
+        "mov x12, x29",
         "lsl w5, w5, #26",
         "asr w12, w12, #25",
         "sub w19, w19, w5",
         "add w16, w16, w12",
         "str w9, [x4, #4]",
-        "mov w13, w16",
+        "mov x13, x16",
         "lsl w12, w12, #25",
         "asr w13, w13, #26",
         "sub w29, w29, w12",

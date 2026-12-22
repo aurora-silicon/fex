@@ -1,0 +1,105 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "TSO"
+    ],
+    "BinaryCacheVersion": 67
+  },
+  "Comment": [
+    "Verify 4 KiB page-aligned anchors and 4 KiB page-boundary SIMM9 anchors",
+    "for large single-base offsets outside the 256-byte 1-insn ADD/SUB range."
+  ],
+  "Instructions": {
+    "Large negative stack frame shares 4 KiB anchor": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov rax, [rbp - 0x2500]",
+        "mov rcx, [rbp - 0x2508]",
+        "mov rdx, [rbp - 0x2510]",
+        "mov rbx, [rbp - 0x2800]"
+      ],
+      "ExpectedArm64ASM": [
+        "sub x20, x9, #0x8000 (32768)",
+        "ldr x4, [x20, #23296]",
+        "ldr x7, [x20, #23288]",
+        "ldr x5, [x20, #23280]",
+        "ldr x6, [x20, #22528]"
+      ]
+    },
+    "Single positive offset over 64 KiB uses add lsl 12": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, [rbx + 0x12340]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x6, #0x10000 (65536)",
+        "ldr x4, [x20, #9024]"
+      ]
+    },
+    "Multiple positive offsets over 64 KiB share 4 KiB anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov rax, [rbx + 0x12340]",
+        "mov rcx, [rbx + 0x12348]",
+        "mov rdx, [rbx + 0x12800]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x6, #0x10000 (65536)",
+        "ldr x4, [x20, #9024]",
+        "ldr x7, [x20, #9032]",
+        "ldr x5, [x20, #10240]"
+      ]
+    },
+    "Tier 1 and Tier 2 share same 4 KiB anchor": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rax, [rbx + 0x14008]",
+        "mov rcx, [rbx + 0x14400]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x6, #0x14000 (81920)",
+        "ldr x4, [x20, #8]",
+        "ldr x7, [x20, #1024]"
+      ]
+    },
+    "Unaligned 4 KiB boundary straddle shares anchor": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rax, [rbx + 0x1ff4]",
+        "mov rcx, [rbx + 0x2004]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x6, #0x2000 (8192)",
+        "ldur x4, [x20, #-12]",
+        "ldur x7, [x20, #4]"
+      ]
+    },
+    "Aligned 128-bit XMM loads over 64 KiB share 4 KiB anchor": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movdqa xmm0, [rbx + 0x12340]",
+        "movdqa xmm1, [rbx + 0x12ff0]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x6, #0x10000 (65536)",
+        "ldr q16, [x20, #9024]",
+        "ldr q17, [x20, #12272]"
+      ]
+    }
+  }
+}

@@ -59,6 +59,7 @@ private:
     dev_t Dev {};
     ino_t Ino {};
     pid_t TargetPid {};
+    bool IsSelfPath {};
     bool IsSmaps {};
     bool NeedsRefresh {true};
   };

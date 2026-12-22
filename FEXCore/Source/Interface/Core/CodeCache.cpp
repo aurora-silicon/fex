@@ -23,7 +23,9 @@
 #include <FEXHeaderUtils/Filesystem.h>
 
 #include <algorithm>
+#include <bit>
 #include <git_version.h>
+#include <limits>
 
 #include <span>
 #include <xxhash.h>
@@ -42,6 +44,33 @@ ExecutableFileInfo::ExecutableFileInfo(fextl::unique_ptr<HLE::SourcecodeMap> Map
 #endif
 ExecutableFileInfo::~ExecutableFileInfo() = default;
 
+namespace {
+size_t GetEffectiveCodeCacheHostPageSize(size_t OverrideHostPageSize = 0) {
+  size_t PageSize = OverrideHostPageSize;
+  if (PageSize == 0) {
+#ifndef _WIN32
+    PageSize = FEXCore::Allocator::GetHostPageSize();
+#else
+    PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+#endif
+  }
+  if (PageSize < FEXCore::Utils::FEX_PAGE_SIZE || !std::has_single_bit(PageSize)) {
+    return FEXCore::Utils::FEX_PAGE_SIZE;
+  }
+  return PageSize;
+}
+
+size_t GetCodeRelocationWriteSize(FEXCore::CPU::RelocationTypes Type) {
+  switch (Type) {
+  case FEXCore::CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL:
+  case FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_LITERAL: return sizeof(uint64_t);
+  case FEXCore::CPU::RelocationTypes::RELOC_NAMED_THUNK_MOVE:
+  case FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE: return 16;
+  default: return 0;
+  }
+}
+} // namespace
+
 MappedCodeCacheFile::~MappedCodeCacheFile() {
   if (CacheManager) {
     CacheManager->UnregisterMappedCodeBuffer(*this);
@@ -49,7 +78,8 @@ MappedCodeCacheFile::~MappedCodeCacheFile() {
 
 #ifndef _WIN32
   if (!CodeBuffer.empty()) {
-    FEXCore::Allocator::munmap(CodeBuffer.data(), CodeBuffer.size_bytes());
+    const size_t HostPageSize = GetEffectiveCodeCacheHostPageSize();
+    FEXCore::Allocator::munmap(CodeBuffer.data(), AlignUp(CodeBuffer.size_bytes(), HostPageSize));
   }
 #elif defined(_M_ARM64EC)
   if (!CodeBuffer.empty()) {
@@ -344,16 +374,17 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
 
     for (auto [Guest, Host] : BlockList) {
       static_assert(sizeof(Host->HostCode) == 8, "Breaking change in code cache data layout");
-      static_assert(sizeof(Host->CodePages[0]) == 8, "Breaking change in code cache data layout");
+      const auto Pages = Host->CodePages();
+      static_assert(sizeof(Pages[0]) == 8, "Breaking change in code cache data layout");
 
       Guest -= SourceBinary.FileStartVA;
       ::write(fd, &Guest, sizeof(Guest));
       uint64_t HostCode = Host->HostCode - reinterpret_cast<uintptr_t>(CodeBuffer->GetBufferBase());
       ::write(fd, &HostCode, sizeof(HostCode));
-      uint64_t NumCodePages = Host->CodePages.size();
+      uint64_t NumCodePages = Pages.size();
       ::write(fd, &NumCodePages, sizeof(NumCodePages));
-      LOGMAN_THROW_A_FMT(std::ranges::is_sorted(Host->CodePages), "Code pages aren't sorted");
-      for (auto CodePage : Host->CodePages) {
+      LOGMAN_THROW_A_FMT(std::ranges::is_sorted(Pages), "Code pages aren't sorted");
+      for (auto CodePage : Pages) {
         CodePage -= SourceBinary.FileStartVA;
         ::write(fd, &CodePage, sizeof(CodePage));
       }
@@ -659,12 +690,25 @@ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::b
 }
 
 bool CodeCache::ApplyCodeRelocations(uint64_t GuestEntry, std::span<std::byte> Code,
-                                     std::span<const FEXCore::CPU::Relocation> EntryRelocations, bool ForStorage) {
+                                     std::span<const FEXCore::CPU::Relocation> EntryRelocations, bool ForStorage, size_t CodeBaseOffset) {
   CPU::Arm64Emitter Emitter(&CTX, Code.data(), Code.size_bytes());
   for (size_t j = 0; j < EntryRelocations.size(); ++j) {
     const FEXCore::CPU::Relocation& Reloc = EntryRelocations[j];
-    LOGMAN_THROW_A_FMT(Reloc.Header.Offset < Code.size_bytes(), "Invalid relocation offset");
-    Emitter.SetCursorOffset(Reloc.Header.Offset);
+    const size_t WriteSize = GetCodeRelocationWriteSize(Reloc.Header.Type);
+    if (WriteSize == 0) {
+      ERROR_AND_DIE_FMT("Unknown relocation type {}", ToUnderlying(Reloc.Header.Type));
+    }
+    if (Reloc.Header.Offset < CodeBaseOffset) {
+      LogMan::Msg::EFmt("Relocation offset {:#x} precedes code range base {:#x}", Reloc.Header.Offset, CodeBaseOffset);
+      return false;
+    }
+    const uint64_t RelativeOffset = Reloc.Header.Offset - CodeBaseOffset;
+    if (RelativeOffset > Code.size_bytes() || WriteSize > Code.size_bytes() - RelativeOffset) {
+      LogMan::Msg::EFmt("Relocation offset {:#x} (+{}) out of bounds for code range size {:#x} (base {:#x})", Reloc.Header.Offset, WriteSize,
+                        Code.size_bytes(), CodeBaseOffset);
+      return false;
+    }
+    Emitter.SetCursorOffset(RelativeOffset);
 
     switch (Reloc.Header.Type) {
     case FEXCore::CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL: {
@@ -701,6 +745,11 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
 
   FEXCORE_PROFILE_SCOPED("LoadCache");
 
+  if (CacheFile.size() < sizeof(CodeCacheHeader)) {
+    LogMan::Msg::EFmt("Truncated code cache header ({} bytes)", CacheFile.size());
+    return nullptr;
+  }
+
   // Read file header
   CodeCacheHeader header {};
   ::memcpy(&header, CacheFile.data(), sizeof(header));
@@ -727,28 +776,82 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
     return nullptr;
   }
 
+  if (header.CodeBufferSize == 0 || (header.CodeBufferSize % Utils::FEX_PAGE_SIZE) != 0) {
+    LogMan::Msg::EFmt("Invalid CodeBufferSize {:#x} in code cache", header.CodeBufferSize);
+    return nullptr;
+  }
+
+  const auto* const FileEnd = CacheFile.data() + CacheFile.size();
+
   // Skip over BlockEntry data since it won't be used until EnableLoadedSection
   // TODO: Store direct offset to relocations in the header
   auto* BlockListStart = CacheFile.data() + sizeof(header);
   auto* Cursor = BlockListStart;
   for (uint32_t i = 0; i < header.NumBlocks; ++i) {
-    Cursor += sizeof(uint64_t); // guest address
-    Cursor += sizeof(uint64_t); // host code address
-    uint64_t NumGuestCodePages;
-    ::memcpy(&NumGuestCodePages, Cursor, sizeof(NumGuestCodePages));
-    Cursor += sizeof(NumGuestCodePages);
-    Cursor += NumGuestCodePages * sizeof(uint64_t);
+    const size_t Remaining = static_cast<size_t>(FileEnd - Cursor);
+    if (Remaining < 3 * sizeof(uint64_t)) {
+      LogMan::Msg::EFmt("Truncated BlockList entry {} in code cache", i);
+      return nullptr;
+    }
+    uint64_t HostCode {};
+    ::memcpy(&HostCode, Cursor + sizeof(uint64_t), sizeof(HostCode));
+    if (HostCode >= header.CodeBufferSize) {
+      LogMan::Msg::EFmt("Out-of-range HostCode {:#x} (CodeBufferSize {:#x}) in code cache", HostCode, header.CodeBufferSize);
+      return nullptr;
+    }
+    uint64_t NumGuestCodePages {};
+    ::memcpy(&NumGuestCodePages, Cursor + 2 * sizeof(uint64_t), sizeof(NumGuestCodePages));
+    Cursor += 3 * sizeof(uint64_t);
+
+    const size_t RemainingPagesBytes = static_cast<size_t>(FileEnd - Cursor);
+    if (NumGuestCodePages > RemainingPagesBytes / sizeof(uint64_t)) {
+      LogMan::Msg::EFmt("Truncated BlockList guest code pages in code cache");
+      return nullptr;
+    }
+    Cursor += static_cast<size_t>(NumGuestCodePages) * sizeof(uint64_t);
+  }
+
+  const size_t RemainingAfterBlocks = static_cast<size_t>(FileEnd - Cursor);
+  if (header.NumRelocations > RemainingAfterBlocks / sizeof(FEXCore::CPU::Relocation)) {
+    LogMan::Msg::EFmt("Truncated relocation table ({} entries) in code cache", header.NumRelocations);
+    return nullptr;
+  }
+  const size_t RelocBaseOffset = static_cast<size_t>(Cursor - CacheFile.data());
+  const size_t RelocationsBytes = static_cast<size_t>(header.NumRelocations) * sizeof(FEXCore::CPU::Relocation);
+  if (RelocBaseOffset > std::numeric_limits<uint32_t>::max() ||
+      RelocationsBytes > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - RelocBaseOffset) {
+    LogMan::Msg::EFmt("Relocation table offset exceeds 32-bit PageRelocationRange representation");
+    return nullptr;
   }
 
   auto Relocations = std::span {reinterpret_cast<const FEXCore::CPU::Relocation*>(Cursor), header.NumRelocations};
-  Cursor += Relocations.size_bytes();
+  uint64_t PrevRelocOffset = 0;
+  for (size_t i = 0; i < Relocations.size(); ++i) {
+    const auto& Reloc = Relocations[i];
+    const size_t WriteSize = GetCodeRelocationWriteSize(Reloc.Header.Type);
+    if (WriteSize == 0) {
+      LogMan::Msg::EFmt("Unknown relocation type {} in code cache", ToUnderlying(Reloc.Header.Type));
+      return nullptr;
+    }
+    if (i > 0 && Reloc.Header.Offset < PrevRelocOffset) {
+      LogMan::Msg::EFmt("Unsorted relocation offsets in code cache ({:#x} < {:#x})", Reloc.Header.Offset, PrevRelocOffset);
+      return nullptr;
+    }
+    if (Reloc.Header.Offset > header.CodeBufferSize || WriteSize > header.CodeBufferSize - Reloc.Header.Offset) {
+      LogMan::Msg::EFmt("Out-of-bounds relocation offset {:#x} (+{}) for CodeBufferSize {:#x}", Reloc.Header.Offset, WriteSize,
+                        header.CodeBufferSize);
+      return nullptr;
+    }
+    PrevRelocOffset = Reloc.Header.Offset;
+  }
+  Cursor += RelocationsBytes;
 
-  const size_t RemainingBytes = static_cast<size_t>((CacheFile.data() + CacheFile.size()) - Cursor);
-  const size_t BlockStartsBytes = static_cast<size_t>(header.NumBlockStarts) * sizeof(uint32_t);
-  if ((header.NumBlocks != 0 && header.NumBlockStarts == 0) || BlockStartsBytes > RemainingBytes) {
+  const size_t RemainingBytes = static_cast<size_t>(FileEnd - Cursor);
+  if ((header.NumBlocks != 0 && header.NumBlockStarts == 0) || header.NumBlockStarts > RemainingBytes / sizeof(uint32_t)) {
     LogMan::Msg::EFmt("Invalid BlockStartOffsets metadata in code cache");
     return nullptr;
   }
+  const size_t BlockStartsBytes = static_cast<size_t>(header.NumBlockStarts) * sizeof(uint32_t);
 
   fextl::vector<uint32_t> BlockStartOffsets(header.NumBlockStarts);
   if (header.NumBlockStarts != 0) {
@@ -765,15 +868,51 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
     }
   }
 
-  // Pad to next page to get the code buffer data
-  Cursor = reinterpret_cast<std::byte*>(AlignUp(reinterpret_cast<uintptr_t>(Cursor), Utils::FEX_PAGE_SIZE));
+  // Pad file offset to next FEX page to locate the code buffer data (independent of buffer base alignment).
+  const size_t PreCodeOffset = static_cast<size_t>(Cursor - CacheFile.data());
+  if (PreCodeOffset > std::numeric_limits<size_t>::max() - (Utils::FEX_PAGE_SIZE - 1)) {
+    LogMan::Msg::EFmt("Code buffer offset overflow in code cache");
+    return nullptr;
+  }
+  const size_t CodeOffset = AlignUp(PreCodeOffset, Utils::FEX_PAGE_SIZE);
+  if (CodeOffset > CacheFile.size() || header.CodeBufferSize > CacheFile.size() - CodeOffset) {
+    LogMan::Msg::EFmt("Truncated code buffer in code cache (offset {:#x}, size {:#x}, file {:#x})", CodeOffset, header.CodeBufferSize,
+                      CacheFile.size());
+    return nullptr;
+  }
+  Cursor = CacheFile.data() + CodeOffset;
   auto CodeDataInFile = std::span {Cursor, header.CodeBufferSize};
+
+  // Validate trailing guest code page table bounds before publishing the cache.
+  {
+    auto* CodePagesCursor = CodeDataInFile.data() + CodeDataInFile.size_bytes();
+    for (uint32_t i = 0; i < header.NumCodePages; ++i) {
+      const size_t RemainingTail = static_cast<size_t>(FileEnd - CodePagesCursor);
+      if (RemainingTail < 2 * sizeof(uint64_t)) {
+        LogMan::Msg::EFmt("Truncated guest code page header {} in code cache", i);
+        return nullptr;
+      }
+      uint64_t NumEntrypoints {};
+      ::memcpy(&NumEntrypoints, CodePagesCursor + sizeof(uint64_t), sizeof(NumEntrypoints));
+      CodePagesCursor += 2 * sizeof(uint64_t);
+      const size_t RemainingEntries = static_cast<size_t>(FileEnd - CodePagesCursor);
+      if (NumEntrypoints > RemainingEntries / sizeof(uint64_t)) {
+        LogMan::Msg::EFmt("Truncated guest code page entrypoints {} in code cache", i);
+        return nullptr;
+      }
+      CodePagesCursor += static_cast<size_t>(NumEntrypoints) * sizeof(uint64_t);
+    }
+  }
 
 #ifndef _WIN32
   // Allocate target memory for post-relocation code. This is PROT_NONE until
   // the first execution, so that contents can be lazily populated in a
-  // frontend-provided segfault handler.
-  void* CodeBufferAllocation = Allocator::mmap(nullptr, header.CodeBufferSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  // frontend-provided segfault handler. Round the reservation to host page
+  // granularity so FinalizeCodePages can safely mremap tail host pages on
+  // 16 KiB / 64 KiB kernels.
+  const size_t HostPageSize = GetEffectiveCodeCacheHostPageSize();
+  const size_t ReservedSize = AlignUp(static_cast<size_t>(header.CodeBufferSize), HostPageSize);
+  void* CodeBufferAllocation = Allocator::mmap(nullptr, ReservedSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (CodeBufferAllocation == MAP_FAILED) {
     LogMan::Msg::EFmt("Failed to reserve target memory for code cache");
     return nullptr;
@@ -801,7 +940,6 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
   // Group relocations by page
   size_t NumPages = header.CodeBufferSize / Utils::FEX_PAGE_SIZE;
   fextl::vector<MappedCodeCacheFile::PageRelocationRange> PageRelocationRanges(NumPages, {0, 0});
-  auto RelocBaseOffset = std::as_bytes(Relocations).data() - CacheFile.data();
   auto RelocIt = Relocations.begin();
   for (size_t Page = 0; Page < NumPages; ++Page) {
     auto EndRelocIt = std::upper_bound(RelocIt, Relocations.end(), Page,
@@ -828,7 +966,12 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
 
   // Read block list from cache file
   // TODO: Store section-ized BlockLists in cache file
-  using BlockListEntry = decltype(GuestToHostMap::BlockList)::value_type;
+  // These file-relative pages are adjusted in place before publishing the mapping.
+  struct LoadedBlock {
+    uint64_t HostCode;
+    fextl::vector<uint64_t> CodePages;
+  };
+  using BlockListEntry = std::pair<uint64_t, LoadedBlock>;
   fextl::vector<BlockListEntry> BlockList(Code.NumBlocks);
   {
     auto* Cursor = Code.BlockListInFile;
@@ -883,7 +1026,7 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
       LOGMAN_THROW_A_FMT(Block.HostCode < Code.CodeBuffer.size_bytes(), "Host offset {:#x} out of range ({:#x})", Block.HostCode,
                          Code.CodeBuffer.size_bytes());
       auto HostCode = &Code.CodeBuffer[Block.HostCode];
-      LookupCache.AddBlockMapping(Guest + BinarySection.FileStartVA, std::move(Block.CodePages), HostCode, WriteLock);
+      LookupCache.AddBlockMapping(Guest + BinarySection.FileStartVA, Block.CodePages, HostCode, WriteLock);
     }
 
     // Guest code pages
@@ -944,61 +1087,83 @@ static std::span<CPU::Relocation> SpanPageRelocations(const MappedCodeCacheFile&
   return std::span {reinterpret_cast<FEXCore::CPU::Relocation*>(Code.MappedFile.data() + Offset), Count};
 }
 
-std::span<std::byte> AbstractCodeCache::SelectCodeRangeToFinalize(MappedCodeCacheFile& Code, size_t StartPage, size_t EndPage) {
-  // First, check if we were racing another thread in loading this range
-  if (std::find(Code.LoadedPages.begin() + StartPage, Code.LoadedPages.begin() + EndPage, false) == Code.LoadedPages.begin() + EndPage) {
-    return {};
-  }
-
+std::span<std::byte> AbstractCodeCache::SelectCodeRangeToFinalize(MappedCodeCacheFile& Code, size_t StartPage, size_t EndPage,
+                                                                  size_t HostPageSize) {
   LOGMAN_THROW_A_FMT(StartPage < EndPage, "Invalid page range [{}, {})", StartPage, EndPage);
   LOGMAN_THROW_A_FMT(EndPage <= Code.NumPages(), "End page {} out of range ({})", EndPage, Code.NumPages());
 
+  const size_t EffectiveHostPageSize = GetEffectiveCodeCacheHostPageSize(HostPageSize);
+  const size_t PagesPerHostPage = std::max<size_t>(1, EffectiveHostPageSize / Utils::FEX_PAGE_SIZE);
+
+  auto AlignToHostPages = [&]() {
+    StartPage = AlignDown(StartPage, PagesPerHostPage);
+    EndPage = std::min(Code.NumPages(), AlignUp(EndPage, PagesPerHostPage));
+  };
+  AlignToHostPages();
+
   // Include any pages that have relocations or block link records crossing
-  // into the current page range. This ensures we don't attempt to finalize
-  // any page twice, partially apply FEX relocations, or trigger page loads
-  // during block linking.
-  while (EndPage < Code.NumPages()) {
-    auto PageRelocs = SpanPageRelocations(Code, EndPage - 1);
-    if (!PageRelocs.empty()) {
-      auto It = std::prev(PageRelocs.end());
-      size_t RelocEnd = It->Header.Offset + 16 /* Upper bound for relocation size */;
-      if (RelocEnd > EndPage * Utils::FEX_PAGE_SIZE) {
-        ++EndPage;
-        continue;
+  // into the current page range, re-aligning to host-page boundaries so
+  // FinalizeCodePages always operates on host-page-aligned windows that form
+  // disjoint equivalence classes across concurrent faults.
+  while (true) {
+    const size_t PrevStart = StartPage;
+    const size_t PrevEnd = EndPage;
+
+    if (EndPage < Code.NumPages()) {
+      auto PageRelocs = SpanPageRelocations(Code, EndPage - 1);
+      if (!PageRelocs.empty()) {
+        auto It = std::prev(PageRelocs.end());
+        size_t RelocEnd = It->Header.Offset + 16 /* Upper bound for relocation size */;
+        if (RelocEnd > EndPage * Utils::FEX_PAGE_SIZE) {
+          ++EndPage;
+          AlignToHostPages();
+          continue;
+        }
+      }
+
+      // Check for trailing block link
+      {
+        auto PageRelocs = SpanPageRelocations(Code, EndPage);
+        if (!PageRelocs.empty() && PageRelocs.begin()->Header.Offset < EndPage * Utils::FEX_PAGE_SIZE + 0x18) {
+          ++EndPage;
+          AlignToHostPages();
+          continue;
+        }
       }
     }
 
-    // Check for trailing block link
-    {
-      auto PageRelocs = SpanPageRelocations(Code, EndPage);
-      if (!PageRelocs.empty() && PageRelocs.begin()->Header.Offset < EndPage * Utils::FEX_PAGE_SIZE + 0x18) {
-        ++EndPage;
-        continue;
+    if (StartPage != 0) {
+      auto PageRelocs = SpanPageRelocations(Code, StartPage - 1);
+      if (!PageRelocs.empty()) {
+        auto It = std::prev(PageRelocs.end());
+        size_t RelocEnd = It->Header.Offset + 16 /* Upper bound for relocation size */;
+        if (RelocEnd > StartPage * Utils::FEX_PAGE_SIZE) {
+          --StartPage;
+          AlignToHostPages();
+          continue;
+        }
       }
-    }
-    break;
-  };
-  while (StartPage != 0) {
-    auto PageRelocs = SpanPageRelocations(Code, StartPage - 1);
-    if (!PageRelocs.empty()) {
-      auto It = std::prev(PageRelocs.end());
-      size_t RelocEnd = It->Header.Offset + 16 /* Upper bound for relocation size */;
-      if (RelocEnd > StartPage * Utils::FEX_PAGE_SIZE) {
-        --StartPage;
-        continue;
+
+      // Check for trailing block link
+      {
+        auto PageRelocs = SpanPageRelocations(Code, StartPage);
+        if (!PageRelocs.empty() && PageRelocs.begin()->Header.Offset < StartPage * Utils::FEX_PAGE_SIZE + 0x18) {
+          --StartPage;
+          AlignToHostPages();
+          continue;
+        }
       }
     }
 
-    // Check for trailing block link
-    {
-      auto PageRelocs = SpanPageRelocations(Code, StartPage);
-      if (!PageRelocs.empty() && PageRelocs.begin()->Header.Offset < StartPage * Utils::FEX_PAGE_SIZE + 0x18) {
-        --StartPage;
-        continue;
-      }
+    if (StartPage == PrevStart && EndPage == PrevEnd) {
+      break;
     }
-    break;
-  };
+  }
+
+  // Check if another thread already finalized this equivalence class.
+  if (std::find(Code.LoadedPages.begin() + StartPage, Code.LoadedPages.begin() + EndPage, false) == Code.LoadedPages.begin() + EndPage) {
+    return {};
+  }
 
   return Code.CodeBuffer.subspan(StartPage * Utils::FEX_PAGE_SIZE, (EndPage - StartPage) * Utils::FEX_PAGE_SIZE);
 }
@@ -1033,19 +1198,28 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
   // Due to (2), a third buffer is temporarily allocated here and freed on
   // completion. The final code data is computed here and then the memory
   // is remapped onto CodeBuffer.
-  auto* Staging = reinterpret_cast<std::byte*>(Allocator::VirtualAlloc(nullptr, Size, true));
+  const size_t HostPageSize = GetEffectiveCodeCacheHostPageSize();
+  const size_t MapSize = AlignUp(Size, HostPageSize);
+  LOGMAN_THROW_A_FMT((StartOffset % HostPageSize) == 0, "CodeRange start offset {:#x} is not aligned to host page size {:#x}", StartOffset,
+                     HostPageSize);
+
+  auto* Staging = reinterpret_cast<std::byte*>(Allocator::VirtualAlloc(nullptr, MapSize, true));
   if (!Staging) {
-    ERROR_AND_DIE_FMT("Failed to allocate {} bytes of staging memory for code-cache finalization", Size);
+    ERROR_AND_DIE_FMT("Failed to allocate {} bytes of staging memory for code-cache finalization", MapSize);
   }
 
   // Copy code from the cache file to the staging buffer
   memcpy(Staging, Code.CodeBufferInFile.data() + StartOffset, Size);
 
-  // Apply relocations
+  // Apply relocations using StartOffset as the CodeBuffer base offset so
+  // absolute relocation offsets map to [0, Size) within Staging.
   auto StagingSpan = std::span {Staging, Size};
   for (size_t i = StartPage; i < EndPage; ++i) {
     auto PageRelocations = SpanPageRelocations(Code, i);
-    (void)ApplyCodeRelocations(Code.GuestBase, StagingSpan, PageRelocations, false);
+    if (!ApplyCodeRelocations(Code.GuestBase, StagingSpan, PageRelocations, false, StartOffset)) {
+      Allocator::VirtualFree(Staging, MapSize);
+      ERROR_AND_DIE_FMT("Failed to apply code-cache relocations for page {}", i);
+    }
     Code.LoadedPages[i] = true;
   }
 
@@ -1053,14 +1227,21 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
   // buffer onto the requested CodeBuffer window. MREMAP_DONTUNMAP is used to
   // leave the old VA range reserved so that we can cleanly deallocate it
   // through Allocator.
-  void* RemapResult = ::mremap(Staging, Size, Size, MREMAP_FIXED | MREMAP_MAYMOVE | MREMAP_DONTUNMAP, CodeRange.data());
+  void* RemapResult = ::mremap(Staging, MapSize, MapSize, MREMAP_FIXED | MREMAP_MAYMOVE | MREMAP_DONTUNMAP, CodeRange.data());
   if (RemapResult == MAP_FAILED) {
+    Allocator::VirtualFree(Staging, MapSize);
     ERROR_AND_DIE_FMT("{}: mremap failed: {}", __FUNCTION__, errno);
   }
-  Allocator::VirtualFree(Staging, Size);
+  Allocator::VirtualFree(Staging, MapSize);
 
-  // Release resident file pages that will no longer be needed. The VA range is left allocated to allow cleanup with a single VirtualFree.
-  Allocator::VirtualDontNeed(Code.CodeBufferInFile.data() + StartOffset, Size);
+  // Release resident file pages fully contained within this finalized range,
+  // aligned inward to host page boundaries so adjacent metadata is untouched.
+  const uintptr_t FileRangeStart = reinterpret_cast<uintptr_t>(Code.CodeBufferInFile.data() + StartOffset);
+  const uintptr_t DontNeedStart = AlignUp(FileRangeStart, HostPageSize);
+  const uintptr_t DontNeedEnd = AlignDown(FileRangeStart + Size, HostPageSize);
+  if (DontNeedEnd > DontNeedStart) {
+    Allocator::VirtualDontNeed(reinterpret_cast<void*>(DontNeedStart), DontNeedEnd - DontNeedStart);
+  }
 #else
   // TODO: Implement lazy mapping on Windows
 #ifdef _M_ARM64EC
@@ -1068,7 +1249,9 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
 #endif
   for (size_t i = StartPage; i < EndPage; ++i) {
     auto PageRelocations = SpanPageRelocations(Code, i);
-    (void)ApplyCodeRelocations(Code.GuestBase, Code.CodeBuffer, PageRelocations, false);
+    if (!ApplyCodeRelocations(Code.GuestBase, Code.CodeBuffer, PageRelocations, false, 0)) {
+      ERROR_AND_DIE_FMT("Failed to apply code-cache relocations for page {}", i);
+    }
     Code.LoadedPages[i] = true;
   }
 #endif

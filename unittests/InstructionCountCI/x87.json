@@ -10,7 +10,7 @@
       "FLAGM",
       "FLAGM2"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "fadd dword [rax]": {
@@ -2362,7 +2362,7 @@
       ]
     },
     "fxch st0, st1": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xc9 /1"
       ],
@@ -2378,16 +2378,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x303",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xca /1"
       ],
@@ -2403,16 +2401,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x505",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st3": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xcb /1"
       ],
@@ -2428,16 +2424,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x909",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st4": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xcc /1"
       ],
@@ -2453,16 +2447,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x1111",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st5": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xcd /1"
       ],
@@ -2478,16 +2470,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x2121",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st6": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xce /1"
       ],
@@ -2503,16 +2493,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x4141",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st7": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xcf /1"
       ],
@@ -2528,11 +2516,9 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x8181",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -2572,7 +2558,7 @@
       ]
     },
     "ftst": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 24,
       "Comment": [
         "0xd9 11b 0xe4 /4"
       ],
@@ -2580,8 +2566,7 @@
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
         "ldr q2, [x20, #1056]",
-        "mov w20, #0x0",
-        "fmov d3, x20",
+        "movi v3.2d, #0x0",
         "str x30, [sp, #-16]!",
         "mov v0.16b, v2.16b",
         "mov v1.16b, v3.16b",
@@ -2923,7 +2908,7 @@
       ]
     },
     "fxtract": {
-      "ExpectedInstructionCount": 30,
+      "ExpectedInstructionCount": 28,
       "Comment": [
         "0xd9 11b 0xf4 /6"
       ],
@@ -2952,11 +2937,9 @@
         "str q2, [x22, #1056]",
         "str q3, [x21, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x303",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -4070,7 +4053,7 @@
       ]
     },
     "fucompp": {
-      "ExpectedInstructionCount": 37,
+      "ExpectedInstructionCount": 35,
       "Comment": [
         "0xda 11b 0xe9 /5"
       ],
@@ -4106,40 +4089,32 @@
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
-        "mov w22, #0xc0c0",
-        "lsr w20, w22, w20",
-        "bic w20, w21, w20",
+        "mov w22, #0x3f3f",
+        "lsl w20, w22, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fild dword [rax]": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 26,
       "Comment": [
         "0xdf !11b /5"
       ],
       "ExpectedArm64ASM": [
         "ldrsw x20, [x4]",
         "mrs x21, nzcv",
-        "mov w22, #0x0",
         "cmp x20, #0x0 (0)",
-        "mov w23, #0x8000",
-        "csel x23, x23, x22, lt",
+        "mov w22, #0x8000",
+        "csel x22, x22, xzr, lt",
         "cneg x20, x20, mi",
-        "mov w24, #0x3f",
-        "mov x0, #0x3f",
-        "clz x30, x20",
-        "sub x30, x0, x30",
-        "sub x24, x24, x30",
-        "lsl x30, x20, x24",
-        "mov w18, #0x403e",
-        "sub x24, x18, x24",
-        "cmp x20, #0x0 (0)",
-        "csel x20, x22, x24, eq",
-        "orr x20, x23, x20",
-        "fmov d2, x30",
-        "fmov v2.D[1], x20",
+        "clz x23, x20",
+        "lsl x20, x20, x23",
+        "mov w24, #0x403e",
+        "sub x23, x24, x23",
+        "csel x23, x23, xzr, ne",
+        "orr x22, x22, x23",
+        "fmov d2, x20",
+        "fmov v2.D[1], x22",
         "msr nzcv, x21",
         "ldrb w20, [x28, #1051]",
         "add w20, w20, #0x7 (7)",
@@ -4915,7 +4890,7 @@
       ]
     },
     "fucomi st0, st0": {
-      "ExpectedInstructionCount": 28,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "0xdb 11b 0xe8 /5"
       ],
@@ -4932,26 +4907,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fucomi st0, st1": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xe9 /5"
       ],
@@ -4972,26 +4946,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fucomi st0, st2": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xea /5"
       ],
@@ -5012,26 +4985,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fucomi st0, st3": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xeb /5"
       ],
@@ -5052,26 +5024,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fucomi st0, st4": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xec /5"
       ],
@@ -5092,26 +5063,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fucomi st0, st5": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xed /5"
       ],
@@ -5132,26 +5102,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fucomi st0, st6": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xee /5"
       ],
@@ -5172,26 +5141,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fucomi st0, st7": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xef /5"
       ],
@@ -5212,26 +5180,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fcomi st0, st0": {
-      "ExpectedInstructionCount": 28,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "0xdb 11b 0xf0 /6"
       ],
@@ -5248,26 +5215,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fcomi st0, st1": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xf1 /6"
       ],
@@ -5288,26 +5254,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fcomi st0, st2": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xf2 /6"
       ],
@@ -5328,26 +5293,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fcomi st0, st3": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xf3 /6"
       ],
@@ -5368,26 +5332,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fcomi st0, st4": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xf4 /6"
       ],
@@ -5408,26 +5371,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fcomi st0, st5": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xf5 /6"
       ],
@@ -5448,26 +5410,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fcomi st0, st6": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xf6 /6"
       ],
@@ -5488,26 +5449,25 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
     },
     "fcomi st0, st7": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 31,
       "Comment": [
         "0xdb 11b 0xf7 /6"
       ],
@@ -5528,20 +5488,19 @@
         "ldr x30, [sp], #16",
         "mov x20, x0",
         "ubfx x21, x20, #1, #1",
-        "ubfx x22, x20, #0, #1",
-        "ubfx x20, x20, #2, #1",
-        "orr w21, w21, w20",
-        "orr w22, w22, w20",
+        "ubfx x22, x20, #2, #1",
+        "orr w21, w21, w22",
+        "orr w20, w20, w22",
         "eor x21, x21, #0x1",
         "mrs x23, nzcv",
         "bfi w23, w21, #29, #1",
-        "bfi w23, w22, #30, #1",
+        "bfi w23, w20, #30, #1",
         "mov w27, #0x0",
         "bfi w23, w27, #28, #1",
         "bfi w23, w27, #31, #1",
-        "eor w26, w20, #0x1",
-        "ldrb w21, [x28, #1040]",
-        "orr w20, w21, w20",
+        "eor w26, w22, #0x1",
+        "ldrb w20, [x28, #1040]",
+        "orr w20, w20, w22",
         "strb w20, [x28, #1040]",
         "msr nzcv, x23"
       ]
@@ -7249,114 +7208,100 @@
       ]
     },
     "ffree st1": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc1 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x1 (1)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xfdfd",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st2": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc2 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x2 (2)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xfbfb",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc3 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x3 (3)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xf7f7",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st4": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc4 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x4 (4)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xefef",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st5": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc5 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x5 (5)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xdfdf",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st6": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc6 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x6 (6)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xbfbf",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st7": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc7 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -9079,7 +9024,7 @@
       ]
     },
     "fcompp": {
-      "ExpectedInstructionCount": 37,
+      "ExpectedInstructionCount": 35,
       "Comment": [
         "0xde 11b 0xd9 /3"
       ],
@@ -9115,11 +9060,9 @@
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
-        "mov w22, #0xc0c0",
-        "lsr w20, w22, w20",
-        "bic w20, w21, w20",
+        "mov w22, #0x3f3f",
+        "lsl w20, w22, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -10132,31 +10075,25 @@
       ]
     },
     "fild word [rax]": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 26,
       "Comment": [
         "0xdf !11b /0"
       ],
       "ExpectedArm64ASM": [
         "ldrsh x20, [x4]",
         "mrs x21, nzcv",
-        "mov w22, #0x0",
         "cmp x20, #0x0 (0)",
-        "mov w23, #0x8000",
-        "csel x23, x23, x22, lt",
+        "mov w22, #0x8000",
+        "csel x22, x22, xzr, lt",
         "cneg x20, x20, mi",
-        "mov w24, #0x3f",
-        "mov x0, #0x3f",
-        "clz x30, x20",
-        "sub x30, x0, x30",
-        "sub x24, x24, x30",
-        "lsl x30, x20, x24",
-        "mov w18, #0x403e",
-        "sub x24, x18, x24",
-        "cmp x20, #0x0 (0)",
-        "csel x20, x22, x24, eq",
-        "orr x20, x23, x20",
-        "fmov d2, x30",
-        "fmov v2.D[1], x20",
+        "clz x23, x20",
+        "lsl x20, x20, x23",
+        "mov w24, #0x403e",
+        "sub x23, x24, x23",
+        "csel x23, x23, xzr, ne",
+        "orr x22, x22, x23",
+        "fmov d2, x20",
+        "fmov v2.D[1], x22",
         "msr nzcv, x21",
         "ldrb w20, [x28, #1051]",
         "add w20, w20, #0x7 (7)",
@@ -10470,7 +10407,7 @@
       ]
     },
     "fucomip st0": {
-      "ExpectedInstructionCount": 36,
+      "ExpectedInstructionCount": 35,
       "Comment": [
         "0xdf 11b 0xe8 /5"
       ],
@@ -10487,20 +10424,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -10514,7 +10450,7 @@
       ]
     },
     "fucomip st1": {
-      "ExpectedInstructionCount": 38,
+      "ExpectedInstructionCount": 37,
       "Comment": [
         "0xdf 11b 0xe9 /5"
       ],
@@ -10535,20 +10471,19 @@
         "ldr x30, [sp], #16",
         "mov x22, x0",
         "ubfx x23, x22, #1, #1",
-        "ubfx x24, x22, #0, #1",
-        "ubfx x22, x22, #2, #1",
-        "orr w23, w23, w22",
-        "orr w24, w24, w22",
+        "ubfx x24, x22, #2, #1",
+        "orr w23, w23, w24",
+        "orr w22, w22, w24",
         "eor x23, x23, #0x1",
         "mrs x30, nzcv",
         "bfi w30, w23, #29, #1",
-        "bfi w30, w24, #30, #1",
+        "bfi w30, w22, #30, #1",
         "mov w27, #0x0",
         "bfi w30, w27, #28, #1",
         "bfi w30, w27, #31, #1",
-        "eor w26, w22, #0x1",
-        "ldrb w23, [x28, #1040]",
-        "orr w22, w23, w22",
+        "eor w26, w24, #0x1",
+        "ldrb w22, [x28, #1040]",
+        "orr w22, w22, w24",
         "strb w22, [x28, #1040]",
         "msr nzcv, x30",
         "strb w21, [x28, #1051]",
@@ -10560,7 +10495,7 @@
       ]
     },
     "fucomip st2": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xea /5"
       ],
@@ -10581,20 +10516,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -10608,7 +10542,7 @@
       ]
     },
     "fucomip st3": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xeb /5"
       ],
@@ -10629,20 +10563,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -10656,7 +10589,7 @@
       ]
     },
     "fucomip st4": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xec /5"
       ],
@@ -10677,20 +10610,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -10704,7 +10636,7 @@
       ]
     },
     "fucomip st5": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xed /5"
       ],
@@ -10725,20 +10657,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -10752,7 +10683,7 @@
       ]
     },
     "fucomip st6": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xee /5"
       ],
@@ -10773,20 +10704,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -10800,7 +10730,7 @@
       ]
     },
     "fucomip st7": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xef /5"
       ],
@@ -10821,20 +10751,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -10848,7 +10777,7 @@
       ]
     },
     "fcomip st0": {
-      "ExpectedInstructionCount": 36,
+      "ExpectedInstructionCount": 35,
       "Comment": [
         "0xdf 11b 0xf0 /6"
       ],
@@ -10865,20 +10794,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -10892,7 +10820,7 @@
       ]
     },
     "fcomip st1": {
-      "ExpectedInstructionCount": 38,
+      "ExpectedInstructionCount": 37,
       "Comment": [
         "0xdf 11b 0xf1 /6"
       ],
@@ -10913,20 +10841,19 @@
         "ldr x30, [sp], #16",
         "mov x22, x0",
         "ubfx x23, x22, #1, #1",
-        "ubfx x24, x22, #0, #1",
-        "ubfx x22, x22, #2, #1",
-        "orr w23, w23, w22",
-        "orr w24, w24, w22",
+        "ubfx x24, x22, #2, #1",
+        "orr w23, w23, w24",
+        "orr w22, w22, w24",
         "eor x23, x23, #0x1",
         "mrs x30, nzcv",
         "bfi w30, w23, #29, #1",
-        "bfi w30, w24, #30, #1",
+        "bfi w30, w22, #30, #1",
         "mov w27, #0x0",
         "bfi w30, w27, #28, #1",
         "bfi w30, w27, #31, #1",
-        "eor w26, w22, #0x1",
-        "ldrb w23, [x28, #1040]",
-        "orr w22, w23, w22",
+        "eor w26, w24, #0x1",
+        "ldrb w22, [x28, #1040]",
+        "orr w22, w22, w24",
         "strb w22, [x28, #1040]",
         "msr nzcv, x30",
         "strb w21, [x28, #1051]",
@@ -10938,7 +10865,7 @@
       ]
     },
     "fcomip st2": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xf2 /6"
       ],
@@ -10959,20 +10886,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -10986,7 +10912,7 @@
       ]
     },
     "fcomip st3": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xf3 /6"
       ],
@@ -11007,20 +10933,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -11034,7 +10959,7 @@
       ]
     },
     "fcomip st4": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xf4 /6"
       ],
@@ -11055,20 +10980,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -11082,7 +11006,7 @@
       ]
     },
     "fcomip st5": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xf5 /6"
       ],
@@ -11103,20 +11027,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -11130,7 +11053,7 @@
       ]
     },
     "fcomip st6": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xf6 /6"
       ],
@@ -11151,20 +11074,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -11178,7 +11100,7 @@
       ]
     },
     "fcomip st7": {
-      "ExpectedInstructionCount": 40,
+      "ExpectedInstructionCount": 39,
       "Comment": [
         "0xdf 11b 0xf7 /6"
       ],
@@ -11199,20 +11121,19 @@
         "ldr x30, [sp], #16",
         "mov x21, x0",
         "ubfx x22, x21, #1, #1",
-        "ubfx x23, x21, #0, #1",
-        "ubfx x21, x21, #2, #1",
-        "orr w22, w22, w21",
-        "orr w23, w23, w21",
+        "ubfx x23, x21, #2, #1",
+        "orr w22, w22, w23",
+        "orr w21, w21, w23",
         "eor x22, x22, #0x1",
         "mrs x24, nzcv",
         "bfi w24, w22, #29, #1",
-        "bfi w24, w23, #30, #1",
+        "bfi w24, w21, #30, #1",
         "mov w27, #0x0",
         "bfi w24, w27, #28, #1",
         "bfi w24, w27, #31, #1",
-        "eor w26, w21, #0x1",
-        "ldrb w22, [x28, #1040]",
-        "orr w21, w22, w21",
+        "eor w26, w23, #0x1",
+        "ldrb w21, [x28, #1040]",
+        "orr w21, w21, w23",
         "strb w21, [x28, #1040]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -11227,7 +11148,7 @@
     },
     "memcpy4_32": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 14,
       "x86Insts": [
         "fld dword [rax]",
         "fstp dword [rdx]",
@@ -11249,17 +11170,15 @@
         "str s2, [x5, #12]",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "memcpy4_64": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 14,
       "x86Insts": [
         "fld qword [rax]",
         "fstp qword [rdx]",
@@ -11281,17 +11200,15 @@
         "str d2, [x5, #32]",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "Multiple fld/fst": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 16,
       "x86Insts": [
         "fld     qword [ebp+16380]",
         "fstp    qword [eax-0x4]",
@@ -11311,17 +11228,15 @@
         "str d2, [x20]",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "memcpy4_80": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 38,
+      "ExpectedInstructionCount": 36,
       "x86Insts": [
         "fld tword [rax]",
         "fstp tword [rdx]",
@@ -11365,11 +11280,9 @@
         "strh w20, [x21, #8]",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     }

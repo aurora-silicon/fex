@@ -13,10 +13,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <utility>
 
 using FEXCore::GuestToHostMap;
@@ -52,13 +54,16 @@ struct MoveEnv {
   static constexpr uint64_t Page = 0x10000;
   static constexpr uint64_t A = Page, B = Page + 0x10;
 
-  MoveEnv() {
+  explicit MoveEnv(bool EnableL2 = false) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
     FEXCore::Config::ReloadMetaLayer();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+    if (EnableL2) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, "0");
+    }
     CTX = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures(true));
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
@@ -113,6 +118,103 @@ struct MoveEnv {
   }
 };
 } // namespace
+
+TEST_CASE("CodeBufferMove - mappings own their pages across growth, replacement and retirement") {
+  GuestToHostMap Map;
+  constexpr std::array<uint64_t, 5> Pages {0, 0x2000, 0x5000, 0x9000, 0x1'0000'0000};
+  constexpr uint64_t Guest = 0x20;
+  auto Lock = Map.AcquireWriteLock();
+  const std::array Entries {Guest};
+  Map.AddBlockRecord(0x1000, 64, Entries, Lock);
+
+  size_t Capacity = 16;
+  for (auto Count : {0U, 1U, 5U, 1U, 2U}) {
+    auto Input = Pages;
+    Map.AddBlockMapping(Guest, std::span {Input}.first(Count), reinterpret_cast<void*>(0x1000), Lock, 0x1000);
+    Input.fill(0xDEAD);
+    // Reallocation can move the entry. Read it back after dropping the input.
+    Map.BlockList.reserve(Capacity);
+    Capacity *= 2;
+    const auto& Entry = Map.BlockList.at(Guest);
+    CHECK(std::ranges::equal(Entry.CodePages(), std::span {Pages}.first(Count)));
+  }
+
+  REQUIRE(Map.Retire(Lock, true).empty());
+  const auto Block = Map.TakeReusableBlock(Guest, Lock);
+  REQUIRE(Block);
+  CHECK(std::ranges::equal(Block->CodePages, std::span {Pages}.first(2)));
+}
+
+TEST_CASE("CodeBufferMove - a lookup tracks every page before a fast hit") {
+  MoveEnv Env;
+  GuestToHostMap Map;
+  constexpr std::array<uint64_t, 5> Pages {MoveEnv::Page, 0x20000, 0x30000, 0x40000, 0x50000};
+  auto& Cache = *Env.Thread->LookupCache;
+  Cache.Shared = &Map;
+  for (auto Count : {1U, 5U}) {
+    {
+      auto Guard = Env.SharedLock();
+      auto Lock = Map.AcquireWriteLock();
+      Map.AddBlockMapping(MoveEnv::A, std::span {Pages}.first(Count), reinterpret_cast<void*>(0x1000), Lock);
+    }
+    Env.Run(Map, MoveEnv::A);
+    {
+      auto Guard = Env.SharedLock();
+      Cache.InvalidateCache(MoveEnv::A, Map.AcquireWriteLock());
+      REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, MoveEnv::A) == 0x1000);
+    }
+    {
+      auto Guard = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      REQUIRE(Cache.InvalidateCacheRange(Pages[Count - 1], 4096));
+    }
+    {
+      auto Guard = Env.SharedLock();
+      CHECK(Cache.TryFindBlockNoFP(Env.Thread, MoveEnv::A) == 0);
+    }
+    CHECK(Env.Cached(MoveEnv::A) == 0);
+  }
+}
+
+TEST_CASE("CodeBufferMove - a fast lookup needs L2 backing and refills L1 on a hit") {
+  MoveEnv Env {true};
+  GuestToHostMap Map;
+  auto& Cache = *Env.Thread->LookupCache;
+  Cache.Shared = &Map;
+  auto Guard = Env.SharedLock();
+  constexpr std::array Pages {MoveEnv::Page};
+  constexpr auto Guest = MoveEnv::A;
+  {
+    auto Lock = Map.AcquireWriteLock();
+    Cache.AddBlockMapping(Guest, Pages, reinterpret_cast<void*>(0x1000), Lock);
+    Cache.InvalidateCache(Guest, Lock);
+  }
+
+  // The page is tracked in L3, but only a slow lookup can allocate the L2 page.
+  bool WakeShared = true;
+  REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, Guest, &WakeShared) == 0);
+  CHECK_FALSE(WakeShared);
+  REQUIRE(Cache.FindBlock(Env.Thread, Guest) == 0x1000);
+  Cache.InvalidateCache(Guest, Map.AcquireWriteLock());
+  REQUIRE(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0x1000);
+
+  // Evict just L1. The next hit must come from the L2 slot refilled above.
+  auto* L1 = reinterpret_cast<FEXCore::LookupCache::LookupCacheEntry*>(Cache.GetL1Pointer());
+  const auto Mask = Cache.GetScaledL1PointerMask() / sizeof(*L1);
+  auto& Slot = L1[FEXCore::LookupCache::HashL1Index(Guest) & Mask];
+  REQUIRE(Slot.GuestCode == Guest);
+  {
+    auto Lock = Map.AcquireWriteLock();
+    Slot = {};
+    Map.BlockList.clear();
+  }
+  WakeShared = true;
+  CHECK(Cache.TryFindBlockNoFP(Env.Thread, Guest, &WakeShared) == 0x1000);
+  CHECK_FALSE(WakeShared);
+  CHECK(Slot.GuestCode == Guest);
+  CHECK(Slot.HostCode == 0x1000);
+  Cache.InvalidateCache(Guest, Map.AcquireWriteLock());
+  CHECK(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0);
+}
 
 TEST_CASE("CodeBufferMove - moving keeps the entries the new generation has, pointed at its code") {
   MoveEnv Env;

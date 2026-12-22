@@ -9,12 +9,12 @@
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/ConfigHelpers.h>
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/Utils/WildcardMatcher.h>
 #include <FEXHeaderUtils/Filesystem.h>
 #include <FEXHeaderUtils/SymlinkChecks.h>
 
-#include <charconv>
 #include <cstring>
 #include <fmt/format.h>
 #include <functional>
@@ -27,9 +27,6 @@
 #include <optional>
 #include <utility>
 #include <tiny-json.h>
-
-#include <range/v3/view/split.hpp>
-#include <range/v3/view/transform.hpp>
 
 namespace FEX::Config {
 namespace JSON {
@@ -49,7 +46,7 @@ namespace JSON {
 
     const json_t* ConfigList = json_getProperty(json, "Config");
 
-    if (!ConfigList) {
+    if (!ConfigList || json_getType(ConfigList) != JSON_OBJ) {
       // This is a non-error if the configuration file exists but no Config section
       return;
     }
@@ -59,9 +56,15 @@ namespace JSON {
 
     if (AppName) {
       const json_t* OverrideList = json_getProperty(json, "AppOverrides");
-      if (OverrideList) {
+      if (OverrideList && json_getType(OverrideList) == JSON_OBJ) {
         for (const json_t* Item = json_getChild(OverrideList); Item != nullptr; Item = json_getSibling(Item)) {
+          if (json_getType(Item) != JSON_OBJ) {
+            continue;
+          }
           const char* AppPattern = json_getName(Item);
+          if (!AppPattern) {
+            continue;
+          }
 
           // Find the first match, then break
           if (FEXCore::Utils::Wildcard::Matches(AppPattern, *AppName)) {
@@ -77,8 +80,8 @@ namespace JSON {
         const char* ConfigName = json_getName(ConfigItem);
         const char* ConfigString = json_getValue(ConfigItem);
 
-        if (!ConfigString) {
-          LogMan::Msg::EFmt("JSON file '{}': Couldn't get value for config item '{}'", Config, ConfigName);
+        if (!ConfigName || !ConfigString) {
+          LogMan::Msg::EFmt("JSON file '{}': Couldn't get value for config item '{}'", Config, ConfigName ? ConfigName : "<null>");
           return;
         }
         Func(ConfigName, ConfigString);
@@ -92,6 +95,34 @@ static constexpr std::pair<std::string_view, FEXCore::Config::ConfigOption> Conf
 #include <FEXCore/Config/ConfigValues.inl>
 };
 
+static size_t ComputeLayerJsonCapacity(const FEXCore::Config::Layer* Layer, const fextl::unordered_map<fextl::string, bool>& HostLibs) {
+  size_t Capacity = FEXCore::Utils::ConfigHelpers::SavedConfigJsonWrapperBytes;
+  for (const auto& it : Layer->GetOptionMap()) {
+    std::string_view Name {};
+    for (const auto& name_it : ConfigLookup) {
+      if (name_it.second == it.first) {
+        Name = name_it.first;
+        break;
+      }
+    }
+    if (Name.empty()) {
+      continue;
+    }
+    if (std::holds_alternative<fextl::string>(it.second)) {
+      Capacity += FEXCore::Utils::ConfigHelpers::MaxJsonStringPropertyBytes(Name, std::get<fextl::string>(it.second));
+    } else if (std::holds_alternative<FEXCore::Config::StringArrayType>(it.second)) {
+      for (const auto& var : std::get<FEXCore::Config::StringArrayType>(it.second)) {
+        Capacity += FEXCore::Utils::ConfigHelpers::MaxJsonStringPropertyBytes(Name, var);
+      }
+    }
+  }
+  for (const auto& [Name, Enabled] : HostLibs) {
+    (void)Enabled;
+    Capacity += FEXCore::Utils::ConfigHelpers::MaxJsonIntPropertyBytes(Name);
+  }
+  return Capacity;
+}
+
 static char* SaveLayerToJSON(char* JsonBuffer, const FEXCore::Config::Layer* Layer) {
   JsonBuffer = json_objOpen(JsonBuffer, "Config");
   for (auto& it : Layer->GetOptionMap()) {
@@ -101,6 +132,9 @@ static char* SaveLayerToJSON(char* JsonBuffer, const FEXCore::Config::Layer* Lay
         Name = name_it.first;
         break;
       }
+    }
+    if (Name.empty()) {
+      continue;
     }
     if (std::holds_alternative<fextl::string>(it.second)) {
       JsonBuffer = json_str(JsonBuffer, Name.data(), std::get<fextl::string>(it.second).c_str());
@@ -116,9 +150,10 @@ static char* SaveLayerToJSON(char* JsonBuffer, const FEXCore::Config::Layer* Lay
 }
 
 void SaveLayerToJSON(const fextl::string& Filename, const FEXCore::Config::Layer* Layer, const fextl::unordered_map<fextl::string, bool>& HostLibs) {
-  char Buffer[4096];
+  const size_t BufferSize = ComputeLayerJsonCapacity(Layer, HostLibs);
+  fextl::vector<char> Buffer(BufferSize);
   char* Dest {};
-  Dest = json_objOpen(Buffer, nullptr);
+  Dest = json_objOpen(Buffer.data(), nullptr);
 
   Dest = SaveLayerToJSON(Dest, Layer);
 
@@ -129,15 +164,15 @@ void SaveLayerToJSON(const fextl::string& Filename, const FEXCore::Config::Layer
   Dest = json_objClose(Dest);
 
   Dest = json_objClose(Dest);
-  json_end(Dest);
+  Dest = json_end(Dest);
 
-  LogMan::Throw::AFmt(Dest <= std::end(Buffer), "Exceeded JSON buffer size");
+  LogMan::Throw::AFmt(Dest < Buffer.data() + Buffer.size(), "Exceeded JSON buffer size");
 
   auto File = FEXCore::File::File(Filename.c_str(),
                                   FEXCore::File::FileModes::WRITE | FEXCore::File::FileModes::CREATE | FEXCore::File::FileModes::TRUNCATE);
 
   if (File.IsValid()) {
-    File.Write(Buffer, strlen(Buffer));
+    File.Write(Buffer.data(), static_cast<size_t>(Dest - Buffer.data()));
   }
 }
 
@@ -159,12 +194,15 @@ void SaveLayerToJSON(const fextl::string& Filename, const FEXCore::Config::Layer
     }
 
     const json_t* ThunksDB = json_getProperty(json, "ThunksDB");
-    if (!ThunksDB) {
+    if (!ThunksDB || json_getType(ThunksDB) != JSON_OBJ) {
       goto WriteConfig;
     }
 
     for (const json_t* Item = json_getChild(ThunksDB); Item != nullptr; Item = json_getSibling(Item)) {
-      HostLibsDB.emplace(json_getName(Item), (json_getInteger(Item) != 0));
+      const char* ItemName = json_getName(Item);
+      if (ItemName) {
+        HostLibsDB.emplace(ItemName, (json_getInteger(Item) != 0));
+      }
     }
   }
 
@@ -293,20 +331,13 @@ void EnvLoader::Load() {
   EnvMapType EnvMap;
 
   for (const char* const* pvar = envp; pvar && *pvar; pvar++) {
-    std::string_view Var(*pvar);
-
-    ///< All FEX environment variables start with `FEX_`
-    if (!Var.starts_with("FEX_")) {
+    const auto Split = FEXCore::Utils::ConfigHelpers::SplitFEXEnvEntry(*pvar);
+    if (!Split) {
       continue;
     }
 
-    size_t pos = Var.rfind('=');
-    if (fextl::string::npos == pos) {
-      continue;
-    }
-
-    std::string_view Key = Var.substr(0, pos);
-    std::string_view Value_View {Var.substr(pos + 1)};
+    std::string_view Key = Split->first;
+    std::string_view Value_View = Split->second;
     std::optional<fextl::string> Value;
 
 #define ENVLOADER
@@ -421,16 +452,19 @@ static fextl::string RecoverGuestProgramFilename(fextl::string Program, bool Exe
     // This symlink will be in the style of `/dev/fd/<FD>`.
     //
     // If the argument /is/ a symlink then resolve its path continuously until the original application name.
-    while (FHU::Symlinks::IsSymlink(Program)) {
+    for (size_t Hops = 0; Hops < FEXCore::Utils::ConfigHelpers::MaxSymlinkResolutionHops && FHU::Symlinks::IsSymlink(Program); ++Hops) {
       char Filename[PATH_MAX];
       auto SymlinkPath = FHU::Symlinks::ResolveSymlink(Program, Filename);
       if (!SymlinkPath.starts_with('/')) {
         break;
       }
       // This file was executed through an FD.
-      // Remove the ` (deleted)` text if the file was deleted after the fact.
-      // Otherwise just get the symlink without the deleted text.
-      Program = fextl::string {SymlinkPath.substr(0, SymlinkPath.rfind(" (deleted)"))};
+      // Remove the trailing ` (deleted)` text if the file was deleted after the fact.
+      const auto CleanPath = FEXCore::Utils::ConfigHelpers::StripDeletedSuffix(SymlinkPath);
+      if (CleanPath == Program) {
+        break;
+      }
+      Program = fextl::string {CleanPath};
     }
   }
 #endif
@@ -607,46 +641,8 @@ static fextl::string FindUserHomeThroughUID() {
     return {};
   }
 
-  auto to_string_view = [](auto rng) {
-    return std::string_view(&*rng.begin(), ranges::distance(rng));
-  };
-
-  const auto uid = geteuid();
-
-  for (const auto entry : ranges::views::split(Data, '\n') | ranges::views::transform(to_string_view)) {
-    const auto elements = ranges::views::split(entry, ':') | ranges::views::transform(to_string_view);
-    // Reject bad entries.
-    if (std::distance(elements.begin(), elements.end()) != 7) {
-      continue;
-    }
-
-    auto iter = elements.begin();
-    ++iter; // name
-    ++iter; // password hash
-    ++iter; // comment
-    // uid
-    const auto uid_s = *iter;
-    ++iter;
-    ++iter; // gid
-    // home
-    const auto home_s = *iter;
-    ++iter;
-    ++iter; // shell
-
-    uint64_t element_uid;
-    auto Results = std::from_chars(uid_s.begin(), uid_s.end(), element_uid, 10);
-
-    // Error parsing.
-    if (Results.ptr == uid_s.begin()) {
-      continue;
-    }
-
-    if (element_uid == uid) {
-      return fextl::string(home_s);
-    }
-  }
-
-  return {};
+  const auto Home = FEXCore::Utils::ConfigHelpers::ParsePasswdHomeForUID(std::string_view {Data.data(), Data.size()}, geteuid());
+  return Home ? fextl::string {*Home} : fextl::string {};
 }
 
 fextl::string GetHomeDirectory() {
@@ -676,13 +672,11 @@ fextl::string GetHomeDirectory() {
 fextl::string GetHomeDirectory() {
   const char* HomeDir = getenv("WINEHOMEDIR");
   if (HomeDir) {
-    // Skip over the \??\ prefix in the NT path since we want a DOS path
-    HomeDir += 4;
-  };
-
-  if (!HomeDir) {
-    HomeDir = getenv("LOCALAPPDATA");
+    // Skip over the \??\ prefix in the NT path when present since we want a DOS path.
+    return fextl::string {FEXCore::Utils::ConfigHelpers::StripWindowsNTPathPrefix(HomeDir)};
   }
+
+  HomeDir = getenv("LOCALAPPDATA");
 
   if (!HomeDir) {
     HomeDir = ".";
@@ -695,7 +689,7 @@ fextl::string GetHomeDirectory() {
 fextl::string GetDataDirectory(bool Global, const PortableInformation& PortableInfo) {
 #ifdef FEX_STEAM_SUPPORT
   const char* SteamDataPath = getenv("STEAM_COMPAT_DATA_PATH");
-  if (SteamDataPath) {
+  if (SteamDataPath && SteamDataPath[0] != '\0') {
     return fextl::fmt::format("{}/fex-emu/", SteamDataPath);
   }
 #endif
@@ -736,7 +730,7 @@ fextl::string GetConfigDirectory(bool Global, const PortableInformation& Portabl
   const char* ConfigOverride = getenv("FEX_APP_CONFIG_LOCATION");
   if (PortableInfo.IsPortable && Global) {
     return fextl::fmt::format("{}/../share/fex-emu/", PortableInfo.InterpreterPath);
-  } else if (ConfigOverride && !Global) {
+  } else if (ConfigOverride && ConfigOverride[0] != '\0' && !Global) {
     fextl::string AppConfigStr = ConfigOverride;
     if (FHU::Filesystem::IsRelative(AppConfigStr)) {
       AppConfigStr = PortableInfo.InterpreterPath + AppConfigStr;
@@ -747,7 +741,7 @@ fextl::string GetConfigDirectory(bool Global, const PortableInformation& Portabl
 
 #ifdef FEX_STEAM_SUPPORT
   const char* SteamDataPath = getenv("STEAM_COMPAT_DATA_PATH");
-  if (SteamDataPath) {
+  if (SteamDataPath && SteamDataPath[0] != '\0') {
     return fextl::fmt::format("{}/fex-emu/", SteamDataPath);
   }
 #endif
@@ -767,15 +761,9 @@ fextl::string GetConfigDirectory(bool Global, const PortableInformation& Portabl
     return LegacyDir;
   }
 
-  if (ConfigOverride) {
-    // Config override will override the complete directory
-    ConfigDir = ConfigOverride;
-  } else {
-    // use ~/.config if XDG_CONFIG_HOME is unset
-    ConfigDir = ConfigXDG ? ConfigXDG : fmt::format("{}/.config", HomeDir);
-    ConfigDir += "/fex-emu/";
-  }
-
+  // use ~/.config if XDG_CONFIG_HOME is unset
+  ConfigDir = (ConfigXDG && ConfigXDG[0] != '\0') ? ConfigXDG : fmt::format("{}/.config", HomeDir);
+  ConfigDir += "/fex-emu/";
 
   return ConfigDir;
 }

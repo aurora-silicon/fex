@@ -57,7 +57,25 @@ void OpDispatchBuilder::SetPackedRFLAG(bool Lower8, Ref Src) {
       continue;
     }
 
-    if (FlagOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC) {
+    if (FlagOffset == FEXCore::X86State::RFLAG_SF_RAW_LOC) {
+      // Inserted together with ZF below.
+      continue;
+    } else if (FlagOffset == FEXCore::X86State::RFLAG_ZF_RAW_LOC) {
+      // ZF (bit 6) and SF (bit 7) are adjacent in the same order as ARM64 NZCV Z (bit 30) and N (bit 31).
+      static_assert(FEXCore::X86State::RFLAG_ZF_RAW_LOC == 6);
+      static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == 7);
+      if (CTX->HostFeatures.SupportsFlagM) {
+        if (NZCVDirty && CachedNZCV) {
+          _StoreNZCV(CachedNZCV);
+        }
+        CachedNZCV = nullptr;
+        NZCVDirty = false;
+        _RmifNZCV(Src, 4, 0b1100 /* NZcv */);
+      } else {
+        Ref NZ = _Bfe(OpSize::i64Bit, 2, FEXCore::X86State::RFLAG_ZF_RAW_LOC, Src);
+        SetNZCV(_Bfi(OpSize::i32Bit, 2, 30, GetNZCV(), NZ));
+      }
+    } else if (FlagOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC) {
       // AF is in bit 4 architecturally, and we need to store it to bit 4 of our
       // AF register, with garbage in the other bits. The extract is deferred.
       // We also defer a XOR with the result bit, which is implemented as XOR
@@ -647,15 +665,20 @@ void OpDispatchBuilder::CalculateFlags_ShiftRightDoubleImmediate(IR::OpSize SrcS
 }
 
 void OpDispatchBuilder::CalculateFlags_ZCNT(IR::OpSize SrcSize, Ref Result) {
-  // OF, SF, AF, PF all undefined
-  // Test ZF of result, SF is undefined so this is ok.
-  SetNZ_ZeroCV(SrcSize, Result);
-
-  // Now set CF if the Result = SrcSize * 8. Since SrcSize is a power-of-two and
-  // Result is <= SrcSize * 8, we equivalently check if the log2(SrcSize * 8)
-  // bit is set. No masking is needed because no higher bits could be set.
-  unsigned CarryBit = FEXCore::ilog2(IR::OpSizeAsBits(SrcSize));
-  SetCFDirect(Result, CarryBit);
+  // OF, SF, AF, PF are undefined; ZF = (Result == 0), CF = (Result == Bits).
+  // Result is in [0, Bits] where Bits is 16, 32, or 64.
+  // SubNZCV(Result, Bits) sets Z=1 iff Result == Bits.
+  // CondSubNZCV(Result, 0, NEQ, 0) then sets:
+  //   Result == Bits:    NZCV = 0b0000 (N=0, Z=0, C=0 -> x86 CF=1, V=0)
+  //   Result == 0:       NZCV = 0b0110 (N=0, Z=1, C=1 -> x86 CF=0, V=0)
+  //   0 < Result < Bits: NZCV = 0b0010 (N=0, Z=0, C=1 -> x86 CF=0, V=0)
+  HandleNZCVWrite();
+  const auto OpSize = SrcSize == OpSize::i64Bit ? OpSize::i64Bit : OpSize::i32Bit;
+  const uint64_t Bits = IR::OpSizeAsBits(SrcSize);
+  _SubNZCV(OpSize, Result, _InlineConstant(Bits));
+  _CondSubNZCV(OpSize, Result, _InlineConstant(0), CondClass::NEQ, 0);
+  InvalidatePF_AF();
+  CFInverted = true;
 }
 
 } // namespace FEXCore::IR

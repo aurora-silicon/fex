@@ -166,8 +166,6 @@ private:
   FEX_CONFIG_OPT(DisableVixlIndirectCalls, DISABLE_VIXL_INDIRECT_RUNTIME_CALLS);
 
   // Helpers
-  Ref RotateRight8(uint32_t V, Ref Amount);
-
   void F80SplitStore_Helper(const IROp_StoreStackMem* Op, Ref StackNode, Ref AddrNode, Ref Offset, OpSize Align, MemOffsetType OffsetType,
                             uint8_t OffsetScale) {
     IREmit->_StoreMemFPR(OpSize::i64Bit, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
@@ -462,7 +460,7 @@ inline void X87StackOptimization::SetX87ValidTag(uint8_t Offset, bool Valid) {
 inline Ref X87StackOptimization::GetX87ValidTag_Slow(uint8_t Offset) {
   switch (TopValidCache[Offset]) {
   case StackSlot::UNUSED:
-    return IREmit->_And(OpSize::i32Bit, IREmit->_Lshr(OpSize::i32Bit, GetFTW(), GetOffsetTopWithCache_Slow(Offset)), GetConstant(1));
+    return IREmit->_And(OpSize::i32Bit, IREmit->_Lshr(OpSize::i32Bit, GetFTW(), GetOffsetTopWithCache_Slow(Offset)), IREmit->_InlineConstant(1));
   case StackSlot::INVALID: return GetConstant(0);
   case StackSlot::VALID: return GetConstant(1);
   }
@@ -485,10 +483,6 @@ inline void X87StackOptimization::StoreStackValueAtOffset_Slow(Ref Value, uint8_
   if (SetValid) {
     SetX87ValidTag(Offset, true);
   }
-}
-
-inline Ref X87StackOptimization::RotateRight8(uint32_t V, Ref Amount) {
-  return IREmit->_Lshr(OpSize::i32Bit, GetConstant(V | (V << 8)), Amount);
 }
 
 inline std::optional<X87StackOptimization::StackMemberInfo> X87StackOptimization::MigrateToSlowPath_IfInvalid(uint8_t Offset) {
@@ -645,26 +639,29 @@ void X87StackOptimization::FlushCachedRegs() {
           return GetConstant(ValidMask);
         } else {
           Ref NewFTW = GetFTW();
-          Ref RotAmount {};
-          if (std::popcount(ValidMask) == 1) {
-            uint8_t BitIdx = std::countr_zero(ValidMask);
+          if (std::popcount(ValidMask) == 1 && (std::countr_zero(ValidMask) == 0 || TopOffsetCache[std::countr_zero(ValidMask)] != nullptr)) {
+            const uint8_t BitIdx = std::countr_zero(ValidMask);
             Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetOffsetTopWithCache_Slow(BitIdx));
             NewFTW = IREmit->_Or(OpSize::i32Bit, NewFTW, RegMask);
           } else if (ValidMask) {
-            RotAmount = IREmit->_Sub(OpSize::i32Bit, GetConstant(8), GetTopWithCache_Slow());
-            // perform a rotate right on mask by top
-            NewFTW = IREmit->_Or(OpSize::i32Bit, NewFTW, RotateRight8(ValidMask, RotAmount));
+            // Duplicate the 8-bit mask across bits [15:0]; shifting left by Top (in [0, 7])
+            // places RotateLeft8(ValidMask, Top) in bits [15:8], folded into ORR via LSR #8.
+            const uint32_t DupMask = static_cast<uint32_t>(ValidMask) | (static_cast<uint32_t>(ValidMask) << 8);
+            Ref Shifted = IREmit->_Lshl(OpSize::i32Bit, GetConstant(DupMask), GetTopWithCache_Slow());
+            NewFTW = IREmit->_Orlshr(OpSize::i32Bit, NewFTW, Shifted, 8);
           }
 
-          if (std::popcount(InvalidMask) == 1) {
-            uint8_t BitIdx = std::countr_zero(InvalidMask);
+          if (std::popcount(InvalidMask) == 1 && (std::countr_zero(InvalidMask) == 0 || TopOffsetCache[std::countr_zero(InvalidMask)] != nullptr)) {
+            const uint8_t BitIdx = std::countr_zero(InvalidMask);
             Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetOffsetTopWithCache_Slow(BitIdx));
             NewFTW = IREmit->_Andn(OpSize::i32Bit, NewFTW, RegMask);
           } else if (InvalidMask) {
-            if (!RotAmount) {
-              RotAmount = IREmit->_Sub(OpSize::i32Bit, GetConstant(8), GetTopWithCache_Slow());
-            }
-            NewFTW = IREmit->_Andn(OpSize::i32Bit, NewFTW, RotateRight8(InvalidMask, RotAmount));
+            // Duplicate ~InvalidMask across bits [15:0]; shifting left by Top (in [0, 7])
+            // places RotateLeft8(~InvalidMask, Top) in bits [15:8], folded into AND via LSR #8.
+            const uint32_t Keep8 = static_cast<uint32_t>(static_cast<uint8_t>(~InvalidMask));
+            const uint32_t DupKeep = Keep8 | (Keep8 << 8);
+            Ref Shifted = IREmit->_Lshl(OpSize::i32Bit, GetConstant(DupKeep), GetTopWithCache_Slow());
+            NewFTW = IREmit->_AndShift(OpSize::i32Bit, NewFTW, Shifted, ShiftType::LSR, 8);
           }
           return NewFTW;
         }
@@ -1133,7 +1130,8 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         const auto* Op = IROp->C<IROp_F80StackTest>();
         auto Offset = Op->SrcStack;
         auto StackNode = LoadStackValue(Offset);
-        Ref ZeroConst = IREmit->_VCastFromGPR(ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit, OpSize::i64Bit, GetConstant(0));
+        Ref ZeroConst =
+          IREmit->_LoadNamedVectorConstant(ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
 
         Ref CmpNode {};
         if (ReducedPrecisionMode) {
@@ -1214,8 +1212,64 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         Ref Value1 = LoadStackValue(StackOffset1);
         Ref Value2 = LoadStackValue(StackOffset2);
 
-        Ref StackNode = IREmit->_VBSL(OpSize::i128Bit, CurrentIR.GetNode(Op->VectorMask), Value1, Value2);
+        // In F64 mode, fold VDupFromGPR(NZCVSelect(Cond, ~0, 0)) + VBSL into a
+        // single scalar FCSEL (NZCVSelectV) when NZCV is untouched between the
+        // select and this op.
+        Ref DeadVecMask = nullptr;
+        Ref DeadSelect = nullptr;
+        Ref StackNode = nullptr;
+        if (ReducedPrecisionMode) {
+          Ref VecMaskNode = CurrentIR.GetNode(Op->VectorMask);
+          const auto* VecMaskHeader = CurrentIR.GetOp<IROp_Header>(Op->VectorMask);
+          if (VecMaskNode->GetUses() == 1 && VecMaskHeader->Op == OP_VDUPFROMGPR && VecMaskHeader->Size == OpSize::i128Bit &&
+              VecMaskHeader->ElementSize == OpSize::i64Bit) {
+            const auto* DupOp = VecMaskHeader->C<IROp_VDupFromGPR>();
+            Ref SelectNode = CurrentIR.GetNode(DupOp->Src);
+            const auto* SelectHeader = CurrentIR.GetOp<IROp_Header>(DupOp->Src);
+            if (SelectNode->GetUses() == 1 && SelectHeader->Op == OP_NZCVSELECT) {
+              const auto* SelectOp = SelectHeader->C<IROp_NZCVSelect>();
+              const auto* TrueHeader = CurrentIR.GetOp<IROp_Header>(SelectOp->TrueVal);
+              const auto* FalseHeader = CurrentIR.GetOp<IROp_Header>(SelectOp->FalseVal);
+              const uint64_t AllOnes = SelectHeader->Size == OpSize::i64Bit ? ~0ULL : 0xFFFF'FFFFULL;
+              if (TrueHeader->Op == OP_INLINECONSTANT && FalseHeader->Op == OP_INLINECONSTANT &&
+                  TrueHeader->C<IROp_InlineConstant>()->Constant == AllOnes && FalseHeader->C<IROp_InlineConstant>()->Constant == 0) {
+                // Confirm only VecMaskNode and inline constants lie between SelectNode and CodeNode,
+                // guaranteeing NZCV is unmodified at CodeNode (LoadStackValue only emits non-flag ops).
+                bool SafeNZCV = false;
+                auto It = CurrentIR.at(CodeNode);
+                auto Begin = CurrentIR.at(BlockIROp->Begin);
+                while (It != Begin) {
+                  --It;
+                  auto [PrevNode, PrevOp] = It();
+                  if (PrevNode == SelectNode) {
+                    SafeNZCV = true;
+                    break;
+                  }
+                  if (PrevNode != VecMaskNode && PrevOp->Op != OP_INLINECONSTANT) {
+                    break;
+                  }
+                }
+                if (SafeNZCV) {
+                  StackNode = IREmit->_NZCVSelectV(OpSize::i64Bit, SelectOp->Cond, Value1, Value2);
+                  DeadVecMask = VecMaskNode;
+                  DeadSelect = SelectNode;
+                }
+              }
+            }
+          }
+        }
+
+        if (!StackNode) {
+          StackNode = IREmit->_VBSL(OpSize::i128Bit, CurrentIR.GetNode(Op->VectorMask), Value1, Value2);
+        }
         StoreStackValue(StackNode, 0, StackOffset1 && StackOffset2);
+        if (DeadVecMask) {
+          // Remove CodeNode before removing its single-use mask producers so use counts stay valid.
+          IREmit->Remove(CodeNode);
+          IREmit->Remove(DeadVecMask);
+          IREmit->Remove(DeadSelect);
+          continue;
+        }
         break;
       }
 

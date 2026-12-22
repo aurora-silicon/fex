@@ -21,7 +21,9 @@ $end_info$
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/FPState.h>
 #include <FEXCore/Utils/Profiler.h>
+#include <FEXCore/Utils/SignalDelegatorHelpers.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/ThreadPoolAllocator.h>
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
@@ -326,11 +328,31 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     // so changes the handler made to it take effect.
     if (Is64BitMode) {
       RestoredGuestMask = RestoreFrame_x64(Thread, Context, Frame);
+      auto* guest_uctx = reinterpret_cast<FEXCore::x86_64::ucontext_t*>(Context->UContextLocation);
+      if ((guest_uctx->uc_stack.ss_flags & SS_AUTODISARM) && !(guest_uctx->uc_stack.ss_flags & SS_DISABLE)) {
+        auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+        stack_t RestoreSS {};
+        RestoreSS.ss_sp = guest_uctx->uc_stack.ss_sp;
+        RestoreSS.ss_size = guest_uctx->uc_stack.ss_size;
+        RestoreSS.ss_flags = guest_uctx->uc_stack.ss_flags;
+        (void)FEXCore::Utils::SignalDelegatorHelpers::UpdateGuestSigAltStack(
+          ThreadObject->SignalInfo.GuestAltStack, Frame->State.gregs[FEXCore::X86State::REG_RSP], &RestoreSS, nullptr, X86_MINSIGSTKSZ);
+      }
     } else {
       if (Type == RestoreType::TYPE_NONREALTIME) {
         RestoredGuestMask = RestoreFrame_ia32(Thread, Context, Frame);
       } else {
         RestoredGuestMask = RestoreRTFrame_ia32(Thread, Context, Frame);
+        auto* guest_uctx = reinterpret_cast<RTSigFrame_i32*>(Context->UContextLocation);
+        if ((guest_uctx->uc.uc_stack.ss_flags & SS_AUTODISARM) && !(guest_uctx->uc.uc_stack.ss_flags & SS_DISABLE)) {
+          auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+          stack_t RestoreSS {};
+          RestoreSS.ss_sp = reinterpret_cast<void*>(static_cast<uintptr_t>(guest_uctx->uc.uc_stack.ss_sp));
+          RestoreSS.ss_size = guest_uctx->uc.uc_stack.ss_size;
+          RestoreSS.ss_flags = guest_uctx->uc.uc_stack.ss_flags;
+          (void)FEXCore::Utils::SignalDelegatorHelpers::UpdateGuestSigAltStack(
+            ThreadObject->SignalInfo.GuestAltStack, Frame->State.gregs[FEXCore::X86State::REG_RSP], &RestoreSS, nullptr, X86_MINSIGSTKSZ);
+        }
       }
     }
 
@@ -449,19 +471,22 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
 
   uint64_t OldGuestSP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
   uint64_t NewGuestSP = OldGuestSP;
+  stack_t FrameAltStack = FEXCore::Utils::SignalDelegatorHelpers::FormatGuestAltStackStatus(*GuestStack, OldGuestSP);
 
   // altstack is only used if the signal handler was setup with SA_ONSTACK
   if (GuestAction->sa_flags & SA_ONSTACK) {
-    // Additionally the altstack is only used if the enabled (SS_DISABLE flag is not set)
-    if (!(GuestStack->ss_flags & SS_DISABLE)) {
+    // Additionally the altstack is only used if enabled (SS_DISABLE flag is not set)
+    if (!(GuestStack->ss_flags & SS_DISABLE) && GuestStack->ss_size != 0) {
       // If our guest is already inside of the alternative stack
       // Then that means we are hitting recursive signals and we need to walk back the stack correctly
-      uint64_t AltStackBase = reinterpret_cast<uint64_t>(GuestStack->ss_sp);
-      uint64_t AltStackEnd = AltStackBase + GuestStack->ss_size;
-      if (OldGuestSP >= AltStackBase && OldGuestSP <= AltStackEnd) {
+      if (FEXCore::Utils::SignalDelegatorHelpers::IsOnGuestAltStack(OldGuestSP, *GuestStack)) {
         // We are already in the alt stack, the rest of the code will handle adjusting this
       } else {
-        NewGuestSP = AltStackEnd;
+        NewGuestSP = reinterpret_cast<uint64_t>(GuestStack->ss_sp) + GuestStack->ss_size;
+      }
+
+      if (GuestStack->ss_flags & SS_AUTODISARM) {
+        FEXCore::Utils::SignalDelegatorHelpers::DisarmGuestAltStack(*GuestStack);
       }
     }
   }
@@ -474,13 +499,13 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   ContextBackup->OriginalEFLAGS = eflags;
 
   if (Is64BitMode) {
-    NewGuestSP = SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, GuestStack, NewGuestSP, eflags);
+    NewGuestSP = SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
   } else {
     const bool SigInfoFrame = (GuestAction->sa_flags & SA_SIGINFO) == SA_SIGINFO;
     if (SigInfoFrame) {
-      NewGuestSP = SetupRTFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, GuestStack, NewGuestSP, eflags);
+      NewGuestSP = SetupRTFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
     } else {
-      NewGuestSP = SetupFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, GuestStack, NewGuestSP, eflags);
+      NewGuestSP = SetupFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
     }
   }
 
@@ -640,15 +665,9 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
       ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddress);
     }
 
-    // We need to be a little bit careful here
-    // If we were already paused (due to GDB) and we are immediately stopping (due to gdb kill)
-    // Then we need to ensure we don't double decrement our idle thread counter
-    if (ThreadObject->ThreadSleeping) {
-      // If the thread was sleeping then its idle counter was decremented
-      // Reincrement it here to not break logic
-      FEX::HLE::_SyscallHandler->TM.IncrementIdleRefCount();
-    }
-
+    // If this thread was already sleeping (ThreadSleeping == true), SleepThread()
+    // already decremented the idle counter; HandleThreadDeletion() skips
+    // decrementing again so we never touch IdleWait's mutex from signal context.
     ThreadObject->SignalReason.store(SignalEvent::Nothing);
     return true;
   }
@@ -764,18 +783,35 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
   }
 #endif
 
-  if (FaultSafeUserMemAccess::TryHandleSafeFault(Signal, SigInfo, UContext)) {
-    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
-    if (ThreadObject->SyscallUserDispatch.ReadingSelector) {
-      return true;
+  if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR)) {
+    const auto Kind = FaultSafeUserMemAccess::ClassifyFaultLocation(ArchHelpers::Context::GetPc(UContext));
+    if (Kind != FaultSafeUserMemAccess::FaultKind::None) {
+      const auto FaultAddr = reinterpret_cast<uintptr_t>(SigInfo.si_addr);
+      if (SigInfo.si_code == SEGV_ACCERR) {
+        if (FEXCore::Allocator::TryGrowMainThreadStack(FaultAddr)) {
+          return true;
+        }
+        // Let SMC write-tracking unprotect writable guest pages holding translated code and
+        // retry the store before treating the fault as EFAULT or a verification failure.
+        if ((Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser || Kind == FaultSafeUserMemAccess::FaultKind::VerifyWrite) &&
+            FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->TryHandleSMCWriteFault(Thread, FaultAddr)) {
+          return true;
+        }
+      }
+
+      if (Kind == FaultSafeUserMemAccess::FaultKind::CopyFromUser || Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser) {
+        return FaultSafeUserMemAccess::RedirectFaultToEFAULT(UContext, Kind);
+      }
+
+      ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
     }
-    ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
   }
 
 #ifdef ARCHITECTURE_arm64
-  if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && Thread->JITGuardPage &&
-      SigInfo.si_addr >= reinterpret_cast<void*>(Thread->JITGuardPage) &&
-      SigInfo.si_addr < reinterpret_cast<void*>(Thread->JITGuardPage + FEXCore::Utils::FEX_PAGE_SIZE)) {
+  const auto FaultAddr = reinterpret_cast<uintptr_t>(SigInfo.si_addr);
+  const auto GuardSize = FEXCore::Utils::PooledAllocatorVirtualWithGuard::GetGuardPageSize();
+  if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && Thread->JITGuardPage && FaultAddr >= Thread->JITGuardPage &&
+      (FaultAddr - Thread->JITGuardPage) < GuardSize) {
     FEXCore::UncheckedLongJump::ManuallyLoadJumpBuf(Thread->RestartJump, Thread->JITGuardOverflowArgument,
                                                     ArchHelpers::Context::GetArmGPRs(UContext), ArchHelpers::Context::GetArmFPRs(UContext),
                                                     ArchHelpers::Context::GetArmPc(UContext));
@@ -1290,19 +1326,23 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
 
   // Set up our signal alternative stack
   // This is per thread rather than per signal
-  Thread->SignalInfo.AltStackPtr = FEXCore::Allocator::mmap(nullptr, SIGSTKSZ * 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(Thread->SignalInfo.AltStackPtr), SIGSTKSZ * 16);
+  const auto AltStackLayout =
+    FEXCore::Utils::SignalDelegatorHelpers::ComputeHostAltStackLayout(SIGSTKSZ, FEXCore::Allocator::GetHostPageSize());
+  Thread->SignalInfo.AltStackPtr =
+    FEXCore::Allocator::mmap(nullptr, AltStackLayout.TotalSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  LOGMAN_THROW_A_FMT(FEXCore::Utils::SignalDelegatorHelpers::IsValidMmapPtr(Thread->SignalInfo.AltStackPtr),
+                     "Couldn't allocate stack pointer");
+  FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(Thread->SignalInfo.AltStackPtr), AltStackLayout.TotalSize);
   stack_t altstack {};
   altstack.ss_sp = reinterpret_cast<void*>(reinterpret_cast<uint64_t>(Thread->SignalInfo.AltStackPtr) + 8);
-  altstack.ss_size = SIGSTKSZ * 16 - 8;
+  altstack.ss_size = AltStackLayout.TotalSize - 8;
   altstack.ss_flags = 0;
-  LOGMAN_THROW_A_FMT(!!altstack.ss_sp, "Couldn't allocate stack pointer");
 
   // Copy the thread object to the start of the alt-stack
   memcpy(Thread->SignalInfo.AltStackPtr, &Thread, sizeof(void*));
 
-  // Protect the first page of the alt-stack for overflow protection.
-  mprotect(Thread->SignalInfo.AltStackPtr, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ);
+  // Protect the first host page of the alt-stack for overflow protection.
+  mprotect(Thread->SignalInfo.AltStackPtr, AltStackLayout.GuardSize, PROT_READ);
 
   // Register the alt stack
   const int Result = sigaltstack(&altstack, nullptr);
@@ -1328,7 +1368,11 @@ void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
   // cannot touch InterruptFaultPage while SIGSEGV is raw-masked on thread exit.
   FEXCore::Allocator::UninstallTLSData(Thread->Thread);
 
-  FEXCore::Allocator::munmap(Thread->SignalInfo.AltStackPtr, SIGSTKSZ * 16);
+  if (FEXCore::Utils::SignalDelegatorHelpers::IsValidMmapPtr(Thread->SignalInfo.AltStackPtr)) {
+    const auto AltStackLayout =
+      FEXCore::Utils::SignalDelegatorHelpers::ComputeHostAltStackLayout(SIGSTKSZ, FEXCore::Allocator::GetHostPageSize());
+    FEXCore::Allocator::munmap(Thread->SignalInfo.AltStackPtr, AltStackLayout.TotalSize);
+  }
 
   Thread->SignalInfo.AltStackPtr = nullptr;
 }
@@ -1378,8 +1422,8 @@ void SignalDelegator::RegisterFrontendHostSignalHandler(int Signal, HostSignalDe
 }
 
 uint64_t SignalDelegator::RegisterGuestSignalHandler(int Signal, const GuestSigAction* Action, GuestSigAction* OldAction) {
-  // Invalid signal specified
-  if (Signal > MAX_SIGNALS) {
+  // Invalid signal specified (signal numbers are 1..MAX_SIGNALS)
+  if (!FEXCore::Utils::SignalDelegatorHelpers::IsValidGuestSignal(Signal, MAX_SIGNALS)) {
     return -EINVAL;
   }
 
@@ -1449,58 +1493,9 @@ void SignalDelegator::CheckXIDHandler() {
 }
 
 uint64_t SignalDelegator::RegisterGuestSigAltStack(FEX::HLE::ThreadStateObject* Thread, const stack_t* ss, stack_t* old_ss) {
-  bool UsingAltStack {};
-  uint64_t AltStackBase = reinterpret_cast<uint64_t>(Thread->SignalInfo.GuestAltStack.ss_sp);
-  uint64_t AltStackEnd = AltStackBase + Thread->SignalInfo.GuestAltStack.ss_size;
-  uint64_t GuestSP = Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP];
-
-  if (!(Thread->SignalInfo.GuestAltStack.ss_flags & SS_DISABLE) && GuestSP >= AltStackBase && GuestSP <= AltStackEnd) {
-    UsingAltStack = true;
-  }
-
-  // If we have an old signal set then give it back
-  if (old_ss) {
-    *old_ss = Thread->SignalInfo.GuestAltStack;
-
-    if (UsingAltStack) {
-      // We are currently operating on the alt stack
-      // Let the guest know
-      old_ss->ss_flags |= SS_ONSTACK;
-    } else {
-      old_ss->ss_flags |= SS_DISABLE;
-    }
-  }
-
-  // Now assign the new action
-  if (ss) {
-    // If we tried setting the alt stack while we are using it then throw an error
-    if (UsingAltStack) {
-      return -EPERM;
-    }
-
-    // We need to check for invalid flags
-    // The only flag that can be passed is SS_AUTODISARM and SS_DISABLE
-    if ((ss->ss_flags & ~SS_ONSTACK) & // SS_ONSTACK is ignored
-        ~(SS_AUTODISARM | SS_DISABLE)) {
-      // A flag remained that isn't one of the supported ones?
-      return -EINVAL;
-    }
-
-    if (ss->ss_flags & SS_DISABLE) {
-      // If SS_DISABLE Is specified then the rest of the details are ignored
-      Thread->SignalInfo.GuestAltStack = *ss;
-      return 0;
-    }
-
-    // stack size needs to be at least X86_MINSIGSTKSZ
-    if (ss->ss_size < X86_MINSIGSTKSZ) {
-      return -ENOMEM;
-    }
-
-    Thread->SignalInfo.GuestAltStack = *ss;
-  }
-
-  return 0;
+  const uint64_t GuestSP = Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP];
+  return static_cast<uint64_t>(FEXCore::Utils::SignalDelegatorHelpers::UpdateGuestSigAltStack(
+    Thread->SignalInfo.GuestAltStack, GuestSP, ss, old_ss, X86_MINSIGSTKSZ));
 }
 
 static void CheckForPendingSignals(const FEX::HLE::ThreadStateObject* Thread) {
@@ -1587,7 +1582,7 @@ uint64_t SignalDelegator::GuestSigPending(FEX::HLE::ThreadStateObject* Thread, u
   for (size_t i = 0; i < Thread->SignalInfo.DeferredSignalFrameCount; ++i) {
     DeferredSignals |= 1ULL << (Thread->SignalInfo.DeferredSignalFrames[i].Signal - 1);
   }
-  *set = (Thread->SignalInfo.PendingSignals | DeferredSignals) & Thread->SignalInfo.CurrentSignalMask.Val;
+  uint64_t Pending = (Thread->SignalInfo.PendingSignals | DeferredSignals) & Thread->SignalInfo.CurrentSignalMask.Val;
 
   sigset_t HostSet {};
   if (sigpending(&HostSet) == 0) {
@@ -1599,13 +1594,16 @@ uint64_t SignalDelegator::GuestSigPending(FEX::HLE::ThreadStateObject* Thread, u
     }
 
     // Merge the real pending signal mask as well
-    *set |= HostSignals;
+    Pending |= HostSignals;
+  }
+  if (sigsetsize > 0) {
+    memcpy(set, &Pending, sigsetsize);
   }
   return 0;
 }
 
 uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize) {
-  if (sigsetsize > sizeof(uint64_t)) {
+  if (!FEXCore::Utils::SignalDelegatorHelpers::IsValidGuestSigSetSize(sigsetsize)) {
     return -EINVAL;
   }
 
@@ -1695,7 +1693,7 @@ uint64_t SignalDelegator::GuestSigTimedWait(uint64_t* set, siginfo_t* info, cons
 }
 
 uint64_t SignalDelegator::GuestSignalFD(int fd, const uint64_t* set, size_t sigsetsize, int flags) {
-  if (sigsetsize > sizeof(uint64_t)) {
+  if (!FEXCore::Utils::SignalDelegatorHelpers::IsValidGuestSigSetSize(sigsetsize)) {
     return -EINVAL;
   }
 

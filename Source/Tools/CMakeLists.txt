@@ -24,6 +24,7 @@ if (NOT MINGW)
   add_subdirectory(FEXOfflineCompiler/)
   add_subdirectory(CodeSizeValidation/)
   add_subdirectory(LinuxEmulation/)
+  add_subdirectory(GuestCompat/)
 
   add_subdirectory(FEXInterpreter/)
   add_subdirectory(pidof/)

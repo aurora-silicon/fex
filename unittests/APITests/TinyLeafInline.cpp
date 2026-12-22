@@ -178,7 +178,21 @@ struct TinyLeafTestEnv {
     } else {
       CTX->CompileRIP(Thread, GuestRIP);
     }
-    return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+    const auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP);
+
+    // The disassembly includes the trailing exit linker pointer. Its low word
+    // can decode as BL or STP depending on ASLR. Verify the literal before
+    // dropping its two words so a layout change cannot hide real instructions.
+    if (HostCode && !Capture.Lines.empty()) {
+      const auto Linker = Thread->CurrentFrame->Pointers.ExitFunctionLinker;
+      constexpr size_t LiteralWords = sizeof(Linker) / sizeof(uint32_t);
+      REQUIRE(Capture.Lines.size() >= LiteralWords);
+      const auto CodeWords = Capture.Lines.size() - LiteralWords;
+      const auto* Literal = reinterpret_cast<const void*>(HostCode + CodeWords * sizeof(uint32_t));
+      REQUIRE(std::memcmp(Literal, &Linker, sizeof(Linker)) == 0);
+      Capture.Lines.resize(CodeWords);
+    }
+    return HostCode;
   }
 
   bool HasDisasm(std::string_view Needle) const {

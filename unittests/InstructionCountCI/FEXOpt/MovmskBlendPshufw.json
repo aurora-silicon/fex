@@ -1,0 +1,192 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 67
+  },
+  "Comment": [
+    "Verify register-only NEON codegen for 3-op/aliasing VBLENDPS 3-bit masks,",
+    "alternating 16-bit PBLENDW masks, and expanded PShufWLane fast paths."
+  ],
+  "Instructions": {
+    "vblendps xmm0, xmm1, xmm2, 0111b": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v18.16b",
+        "mov v16.s[3], v17.s[3]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vblendps xmm0, xmm1, xmm0, 0111b": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "mov v16.s[3], v17.s[3]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vblendps xmm0, xmm1, xmm2, 1011b": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v18.16b",
+        "mov v16.s[2], v17.s[2]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vblendps xmm0, xmm1, xmm2, 1101b": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v18.16b",
+        "mov v16.s[1], v17.s[1]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vblendps xmm0, xmm1, xmm2, 1110b": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v18.16b",
+        "mov v16.s[0], v17.s[0]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "pblendw xmm0, xmm1, 01010101b": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "rev32 v2.8h, v17.8h",
+        "trn2 v16.8h, v2.8h, v16.8h"
+      ]
+    },
+    "pblendw xmm0, xmm1, 10101010b": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "rev32 v2.8h, v16.8h",
+        "trn2 v16.8h, v2.8h, v17.8h"
+      ]
+    },
+    "pblendw xmm0, xmm1, 00110011b": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "rev64 v2.4s, v17.4s",
+        "trn2 v16.4s, v2.4s, v16.4s"
+      ]
+    },
+    "pblendw xmm0, xmm1, 11001100b": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "rev64 v2.4s, v16.4s",
+        "trn2 v16.4s, v2.4s, v17.4s"
+      ]
+    },
+    "pshuflw xmm0, xmm1, 0x44": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "dup v2.4s, v17.s[0]",
+        "trn2 v16.2d, v2.2d, v17.2d"
+      ]
+    },
+    "pshufhw xmm0, xmm1, 0xEE": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "dup v2.4s, v17.s[3]",
+        "trn1 v16.2d, v17.2d, v2.2d"
+      ]
+    },
+    "pshuflw xmm0, xmm0, 0xB1": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "rev32 v2.8h, v16.8h",
+        "mov v16.d[0], v2.d[0]"
+      ]
+    },
+    "pshufhw xmm0, xmm0, 0xB1": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "rev32 v2.8h, v16.8h",
+        "mov v16.d[1], v2.d[1]"
+      ]
+    },
+    "pshuflw xmm0, xmm0, 0x1B": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "rev64 v2.8h, v16.8h",
+        "mov v16.d[0], v2.d[0]"
+      ]
+    },
+    "pshufhw xmm0, xmm0, 0x4E": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "rev64 v2.4s, v16.4s",
+        "mov v16.d[1], v2.d[1]"
+      ]
+    },
+    "pshuflw xmm0, xmm1, 0xFA": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "zip1 v2.8h, v17.8h, v17.8h",
+        "trn2 v16.2d, v2.2d, v17.2d"
+      ]
+    },
+    "pshuflw xmm0, xmm0, 0xA0": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "trn1 v2.8h, v16.8h, v16.8h",
+        "mov v16.d[0], v2.d[0]"
+      ]
+    },
+    "pshufhw xmm0, xmm0, 0xF5": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "trn2 v2.8h, v16.8h, v16.8h",
+        "mov v16.d[1], v2.d[1]"
+      ]
+    },
+    "pshuflw xmm0, xmm0, 0xE5": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "mov v16.h[0], v16.h[1]"
+      ]
+    },
+    "pshufhw xmm0, xmm0, 0x24": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "mov v16.h[7], v16.h[4]"
+      ]
+    },
+    "vpshuflw xmm0, xmm1, 0xE5": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v17.16b",
+        "mov v16.h[0], v17.h[1]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vpshufhw ymm0, ymm1, 0xB1": {
+      "ExpectedInstructionCount": 7,
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #208]",
+        "rev32 v3.8h, v17.8h",
+        "mov v16.16b, v17.16b",
+        "mov v16.d[1], v3.d[1]",
+        "rev32 v3.8h, v2.8h",
+        "mov v2.d[1], v3.d[1]",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "vpshuflw ymm0, ymm1, 0x44": {
+      "ExpectedInstructionCount": 6,
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #208]",
+        "dup v3.4s, v17.s[0]",
+        "trn2 v16.2d, v3.2d, v17.2d",
+        "dup v3.4s, v2.s[0]",
+        "trn2 v2.2d, v3.2d, v2.2d",
+        "str q2, [x28, #192]"
+      ]
+    }
+  }
+}

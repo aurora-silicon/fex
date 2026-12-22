@@ -35,19 +35,23 @@ struct buffer {
 
   uint8_t* ptr_base;
   size_t size;
+  size_t usable_size;
 };
 
 buffer AllocateProtectedBuffer(size_t size) {
+  const size_t page_size = std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+  const size_t usable_size = FEXCore::AlignUp(size, page_size);
   buffer buf {
-    .size = size + 4096 * 2,
+    .size = usable_size + page_size * 2,
+    .usable_size = usable_size,
   };
   buf.ptr_base = reinterpret_cast<uint8_t*>(mmap(nullptr, buf.size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  REQUIRE(buf.ptr_base != nullptr);
+  REQUIRE(buf.ptr_base != MAP_FAILED);
 
-  buf.ptr = buf.ptr_base + 4096;
+  buf.ptr = buf.ptr_base + page_size;
 
   // RW only the pages requested.
-  mprotect(buf.ptr, size, PROT_READ | PROT_WRITE);
+  REQUIRE(mprotect(buf.ptr, usable_size, PROT_READ | PROT_WRITE) == 0);
 
   return buf;
 }
@@ -493,7 +497,7 @@ TEST_CASE("Larger than Word - 128-bits") {
   FEXCore::Utils::atomic_bitset<false, false> set {};
 
   // Move the set up to the edge of the page to detect overruns.
-  set.init(reinterpret_cast<uint8_t*>(buf.ptr) + (4096 - 16), 128);
+  set.init(reinterpret_cast<uint8_t*>(buf.ptr) + (buf.usable_size - 16), 128);
 
   REQUIRE(set.size_in_bits() == 128);
 
@@ -515,7 +519,7 @@ TEST_CASE("Race acquire - Single") {
   FEXCore::Utils::atomic_bitset<false, false> set {};
 
   // Move the set up to the edge of the page to detect overruns.
-  set.init(reinterpret_cast<uint8_t*>(buf.ptr) + (4096 - 32), 256);
+  set.init(reinterpret_cast<uint8_t*>(buf.ptr) + (buf.usable_size - 32), 256);
 
   REQUIRE(set.size_in_bits() == 256);
 
@@ -590,7 +594,7 @@ TEST_CASE("Larger than word - rewind") {
   FEXCore::Utils::atomic_bitset<false, false> set {};
 
   // Move the set up to the edge of the page to detect overruns.
-  set.init(reinterpret_cast<uint8_t*>(buf.ptr) + (4096 - 32), 256);
+  set.init(reinterpret_cast<uint8_t*>(buf.ptr) + (buf.usable_size - 32), 256);
 
   REQUIRE(set.size_in_bits() == 256);
 
@@ -652,6 +656,110 @@ TEST_CASE("Larger than word - rewind") {
   }
   Stop = true;
   t.join();
+
+  FreeProtectedBuffer(buf);
+}
+
+TEST_CASE("Larger than word - tail bounds and full-set edge cases") {
+  constexpr size_t size = 4096;
+  auto buf = AllocateProtectedBuffer(size);
+
+  FEXCore::Utils::atomic_bitset<false, false> set {};
+
+  // 128-bit (2-word) set placed directly before the trailing PROT_NONE guard page.
+  set.init(reinterpret_cast<uint8_t*>(buf.ptr) + (buf.usable_size - 16), 128);
+  REQUIRE(set.size_in_bits() == 128);
+
+  // With 1 bit allocated (bit 0), 127 contiguous bits remain: 128 must fail without reading past word 1,
+  // while 127 (bits 1..127) must succeed cleanly.
+  const auto first = set.allocate(1);
+  REQUIRE(first == 0);
+  CHECK(set.allocate(128) == set.invalid());
+  const auto slot127 = set.allocate(127);
+  REQUIRE(slot127 == 1);
+  CHECK(set.popcount() == 128);
+  set.free(slot127, 127);
+  set.free(first, 1);
+
+  // Full-set allocation and free must succeed.
+  const auto full = set.allocate(128);
+  REQUIRE(full == 0);
+  CHECK(set.allocate(1) == set.invalid());
+  set.free(full, 128);
+  CHECK(set.popcount() == 0);
+
+  // 256-bit (4-word) set directly before the guard page.
+  set.init(reinterpret_cast<uint8_t*>(buf.ptr) + (buf.usable_size - 32), 256);
+  REQUIRE(set.size_in_bits() == 256);
+
+  // Requesting 192 bits in an empty 256-bit set must succeed.
+  const auto slot192 = set.allocate(192);
+  REQUIRE(slot192 == 0);
+  set.free(slot192, 192);
+
+  // Fill word 0 completely; words 1..3 (192 contiguous bits) are free and must satisfy 65..192-bit requests.
+  REQUIRE(set.allocate(64) == 0);
+  const auto tail192 = set.allocate(192);
+  REQUIRE(tail192 == 64);
+  set.free(tail192, 192);
+
+  // Fill word 1 too; words 2..3 (128 bits) are free, word 2 has 1 bit set -> 128 bits must fail without OOB read.
+  REQUIRE(set.allocate(64) == 64);
+  REQUIRE(set.allocate(1) == 128);
+  CHECK(set.allocate(128) == set.invalid());
+  // 127 bits starting at bit 129 (63 bits of word 2 + 64 bits of word 3) must succeed cleanly.
+  const auto tail127 = set.allocate(127);
+  REQUIRE(tail127 == 129);
+  CHECK(set.popcount() == 256);
+  set.free(tail127, 127);
+  set.free(128, 1);
+  set.free(64, 64);
+  set.free(0, 64);
+  CHECK(set.popcount() == 0);
+
+  FreeProtectedBuffer(buf);
+}
+
+TEST_CASE("Page-sized clear respects host page alignment") {
+  using Bitset = FEXCore::Utils::atomic_bitset<false, true>;
+
+  // 4 KiB bitset on 4 KiB host can use VirtualDontNeed; on 16 KiB / 64 KiB hosts it must fall back to memset.
+  CHECK(Bitset::CanUseVirtualDontNeed(0x10000, 4096, 4096));
+  CHECK_FALSE(Bitset::CanUseVirtualDontNeed(0x11000, 4096, 16384));
+  CHECK_FALSE(Bitset::CanUseVirtualDontNeed(0x10000, 4096, 16384));
+  CHECK(Bitset::CanUseVirtualDontNeed(0x10000, 16384, 16384));
+  CHECK(Bitset::CanUseVirtualDontNeed(0x14000, 16384, 16384));
+  CHECK_FALSE(Bitset::CanUseVirtualDontNeed(0x12000, 16384, 16384));
+  CHECK_FALSE(Bitset::CanUseVirtualDontNeed(0x10000, 16384, 65536));
+  CHECK(Bitset::CanUseVirtualDontNeed(0x10000, 65536, 65536));
+  CHECK_FALSE(Bitset::CanUseVirtualDontNeed(0x10000, 4096, 0));
+
+  // Unaligned 4 KiB-sized bitset placed inside a larger buffer must clear without clobbering adjacent bytes.
+  constexpr size_t guard_span = 65536;
+  auto buf = AllocateProtectedBuffer(guard_span);
+  memset(buf.ptr, 0xA5, guard_span);
+
+  // Offset by 64 bytes (not page-aligned) to force the non-MADV_DONTNEED fallback path even on 4 KiB hosts.
+  uint8_t* unaligned_base = buf.ptr + 64;
+  constexpr size_t bitset_bytes = 4096;
+  memset(unaligned_base, 0, bitset_bytes);
+
+  Bitset set {};
+  set.init(unaligned_base, bitset_bytes * 8);
+  REQUIRE(set.allocate(64) == 0);
+  REQUIRE(set.popcount() == 64);
+
+  set.clear();
+  CHECK(set.popcount() == 0);
+  CHECK(CheckMemoryIsZero(unaligned_base, bitset_bytes));
+
+  // Sentinel bytes immediately before and after the bitset must be untouched.
+  for (size_t i = 0; i < 64; ++i) {
+    REQUIRE(buf.ptr[i] == 0xA5);
+  }
+  for (size_t i = 64 + bitset_bytes; i < 64 + bitset_bytes + 64; ++i) {
+    REQUIRE(buf.ptr[i] == 0xA5);
+  }
 
   FreeProtectedBuffer(buf);
 }

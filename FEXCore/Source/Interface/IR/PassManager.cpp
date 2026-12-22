@@ -75,7 +75,12 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
   if (!DisablePasses()) {
     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
     InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HostFeatures.SupportsCSSC,
-                                                      ctx->HostFeatures.SupportsSHA3));
+                                                      ctx->HostFeatures.SupportsSHA3, ctx->HostFeatures.SupportsAFP,
+                                                      ctx->HostFeatures.SupportsSVE256()));
+    InsertPass(CreatePartialRegisterBfiEliminationPass());
+    if (ctx->HostFeatures.SupportsAtomics) {
+      InsertPass(CreateAtomicConstantFoldPass());
+    }
   }
 
   InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");

@@ -92,3 +92,27 @@ TEST_CASE("Single - tiny - free") {
     alloc.free(values[i], 16);
   }
 }
+
+TEST_CASE("Oversize and zero allocations fail over or return nullptr cleanly") {
+  FEXCore::Utils::atomic_segmented_bitmap_allocator alloc {};
+  // 164 KiB arena -> bucket[0]=100 KiB (16B granule), bucket[1]=64 KiB (512B granule), bucket[2]=0.
+  alloc.init(164 * 1024);
+
+  CHECK(alloc.allocate(0) == nullptr);
+  alloc.free(nullptr, 0);
+
+  // Larger than entire arena must return nullptr instead of aborting.
+  CHECK(alloc.allocate(256 * 1024) == nullptr);
+
+  // 80 KiB exceeds bucket[1] (64 KiB) but fits in bucket[0] (100 KiB); must fall over cleanly.
+  void* large_ptr = alloc.allocate(80 * 1024);
+  REQUIRE(large_ptr != nullptr);
+  CHECK(alloc.find_bucket_index(large_ptr) == 0);
+  alloc.free(large_ptr, 80 * 1024);
+
+  // Freeing with size 0 must be a safe no-op.
+  void* small_ptr = alloc.allocate(16);
+  REQUIRE(small_ptr != nullptr);
+  alloc.free(small_ptr, 0);
+  alloc.free(small_ptr, 16);
+}

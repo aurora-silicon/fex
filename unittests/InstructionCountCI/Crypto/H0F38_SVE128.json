@@ -9,19 +9,18 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "sha1nexte xmm0, xmm1": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "0x66 0x0f 0x38 0xc8"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "mov v3.16b, v2.16b",
-        "mov v3.s[3], v16.s[3]",
-        "xar z2.s, z2.s, z3.s, #2",
+        "dup v2.4s, v16.s[3]",
+        "sha1h s2, s2",
+        "ext v2.16b, v2.16b, v2.16b, #4",
         "add v16.4s, v17.4s, v2.4s"
       ]
     }

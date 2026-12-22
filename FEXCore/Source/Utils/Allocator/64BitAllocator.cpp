@@ -3,6 +3,8 @@
 #include "Utils/Allocator/HostAllocator.h"
 #include "Utils/Allocator/IntrusiveArenaAllocator.h"
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/Allocator64Helpers.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
@@ -18,6 +20,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -31,6 +34,10 @@
 namespace Alloc::OSAllocator {
 
 thread_local FEXCore::Core::InternalThreadState* TLSThread {};
+
+static size_t GetHostPageGranularity() {
+  return std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+}
 
 class OSAllocator_64Bit final : public Alloc::HostAllocator {
 public:
@@ -90,7 +97,7 @@ private:
     ReservedVMARegion* SlabInfo;
     uint64_t FreeSpace {};
     uint64_t NumManagedPages {};
-    uint32_t LastPageAllocation {};
+    uint64_t LastPageAllocation {};
     bool HadMunmap {};
 
     // Align UsedPages so it pads to the next page.
@@ -98,38 +105,33 @@ private:
     using FlexBitElementType = uint64_t;
     alignas(FEXCore::Utils::FEX_PAGE_SIZE) FEXCore::FlexBitSet<FlexBitElementType> UsedPages;
 
-    // This returns the size of the LiveVMARegion in addition to the flex set that tracks the used data
-    // The LiveVMARegion lives at the start of the VMA region which means on initialization we need to set that
-    // tracked ranged as used immediately
-    static size_t GetFEXManagedVMARegionSize(size_t Size) {
-      // One element per page
-
-      // 0x10'0000'0000 bytes
-      // 0x100'0000 Pages
-      // 1 bit per page for tracking means 0x20'0000 (Pages / 8) bytes of flex space
-      // Which is 2MB of tracking
-      const uint64_t NumElements = Size >> FEXCore::Utils::FEX_PAGE_SHIFT;
-      return sizeof(LiveVMARegion) + FEXCore::FlexBitSet<FlexBitElementType>::SizeInBytes(NumElements);
+    // One bit per host page. The kernel rounds even a single guest page up to a
+    // full host page, so the next free bit must also name a valid mmap address.
+    static size_t GetAlignedManagedVMARegionSize(size_t Size) {
+      const size_t HostPageSize = GetHostPageGranularity();
+      const size_t BitmapSize = FEXCore::FlexBitSet<FlexBitElementType>::SizeInBytes(Size / HostPageSize);
+      return FEXCore::AlignUp(sizeof(LiveVMARegion) + BitmapSize, HostPageSize);
     }
 
     static void InitializeVMARegionUsed(LiveVMARegion* Region) {
-      const size_t SizeOfLiveRegion =
-        FEXCore::AlignUp(LiveVMARegion::GetFEXManagedVMARegionSize(Region->SlabInfo->RegionSize), FEXCore::Utils::FEX_PAGE_SIZE);
+      const size_t HostPageSize = GetHostPageGranularity();
+      const size_t SizeOfLiveRegion = GetAlignedManagedVMARegionSize(Region->SlabInfo->RegionSize);
 
       Region->FreeSpace = Region->SlabInfo->RegionSize - SizeOfLiveRegion;
 
-      size_t NumManagedPages = SizeOfLiveRegion >> FEXCore::Utils::FEX_PAGE_SHIFT;
-      size_t ManagedSize = NumManagedPages << FEXCore::Utils::FEX_PAGE_SHIFT;
+      const size_t NumManagedPages = SizeOfLiveRegion / HostPageSize;
 
-      // Use madvise to set the full tracking region to zero.
-      // This ensures unused pages are zero, while not having the backing pages consuming memory.
+      // Zero only the tracking bitmap inside [Region + sizeof(LiveVMARegion), Region + SizeOfLiveRegion),
+      // keeping madvise strictly within the slab and aligned to HostPageSize on 16 KiB / 64 KiB hosts.
+      auto* RegionBase = reinterpret_cast<uint8_t*>(Region);
       auto* MemoryAsBytes = reinterpret_cast<uint8_t*>(Region->UsedPages.Memory);
-      const auto TrackingRegionSize = Region->SlabInfo->RegionSize - ManagedSize;
-      ::madvise(MemoryAsBytes + ManagedSize, TrackingRegionSize, MADV_DONTNEED);
-
-      // Use madvise to claim WILLNEED on the beginning pages for initial state tracking.
-      // Improves performance of the following MemClear by not doing a page level fault dance for data necessary to track >170TB of used pages.
-      ::madvise(MemoryAsBytes, ManagedSize, MADV_WILLNEED);
+      if (HostPageSize > sizeof(LiveVMARegion)) {
+        const size_t HeadBytes = std::min(HostPageSize, SizeOfLiveRegion) - sizeof(LiveVMARegion);
+        memset(MemoryAsBytes, 0, HeadBytes);
+      }
+      if (SizeOfLiveRegion > HostPageSize) {
+        ::madvise(RegionBase + HostPageSize, SizeOfLiveRegion - HostPageSize, MADV_DONTNEED);
+      }
 
       // Set our reserved pages
       Region->UsedPages.MemSet(NumManagedPages);
@@ -158,8 +160,7 @@ private:
     ReservedRegions->erase(ReservedIterator);
 
     // mprotect the new region we've allocated
-    const size_t SizeOfLiveRegion =
-      FEXCore::AlignUp(LiveVMARegion::GetFEXManagedVMARegionSize(ReservedRegion->RegionSize), FEXCore::Utils::FEX_PAGE_SIZE);
+    const size_t SizeOfLiveRegion = LiveVMARegion::GetAlignedManagedVMARegionSize(ReservedRegion->RegionSize);
 
     auto Res = mprotect(reinterpret_cast<void*>(ReservedRegion->Base), SizeOfLiveRegion, PROT_READ | PROT_WRITE);
     LOGMAN_THROW_A_FMT(Res != -1, "Couldn't mprotect region: {} '{}' Likely occurs when running out of memory or Maximum VMAs", errno,
@@ -204,7 +205,7 @@ OSAllocator_64Bit::LiveVMARegion* OSAllocator_64Bit::FindLiveRegionForAddress(ui
     uintptr_t RegionBegin = (*it)->SlabInfo->Base;
     uintptr_t RegionEnd = RegionBegin + (*it)->SlabInfo->RegionSize;
 
-    if (Addr >= RegionBegin && AddrEnd < RegionEnd) {
+    if (Addr >= RegionBegin && AddrEnd <= RegionEnd) {
       LiveRegion = *it;
       // Leave our loop
       break;
@@ -219,7 +220,7 @@ OSAllocator_64Bit::LiveVMARegion* OSAllocator_64Bit::FindLiveRegionForAddress(ui
     for (auto it = ReservedRegions->begin(); it != ReservedRegions->end(); ++it) {
       ReservedVMARegion* ReservedRegion = *it;
       uintptr_t RegionEnd = ReservedRegion->Base + ReservedRegion->RegionSize;
-      if (Addr >= ReservedRegion->Base && AddrEnd < RegionEnd) {
+      if (Addr >= ReservedRegion->Base && AddrEnd <= RegionEnd) {
         // Found one, let's make it active
         LiveRegion = MakeRegionActive(it);
         break;
@@ -231,33 +232,40 @@ OSAllocator_64Bit::LiveVMARegion* OSAllocator_64Bit::FindLiveRegionForAddress(ui
 }
 
 void* OSAllocator_64Bit::Mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
+  const size_t HostPageSize = GetHostPageGranularity();
+  const uint64_t Addr = reinterpret_cast<uint64_t>(addr);
+  const bool Fixed = (flags & MAP_FIXED) || (flags & MAP_FIXED_NOREPLACE);
+
   if (addr != 0 && addr < reinterpret_cast<void*>(LOWER_BOUND)) {
+    // Reject fixed mappings that overflow or straddle into the >= 4 GiB 64-bit allocator range.
+    if (Fixed) {
+      if (!length || (Addr & (HostPageSize - 1))) {
+        return reinterpret_cast<void*>(-EINVAL);
+      }
+      const size_t AlignedLen = FEXCore::AlignUpPowerOf2(length, HostPageSize);
+      if (!AlignedLen || Addr + AlignedLen < Addr) {
+        return reinterpret_cast<void*>(-EOVERFLOW);
+      }
+      if (Addr + AlignedLen > LOWER_BOUND) {
+        return reinterpret_cast<void*>(-ENOMEM);
+      }
+    }
     // If we are asked to allocate something outside of the 64-bit space
     // Then we need to just hand this to the OS
     return ::mmap(addr, length, prot, flags, fd, offset);
   }
 
-  uint64_t Addr = reinterpret_cast<uint64_t>(addr);
-  // Addr must be page aligned
-  if (Addr & ~FEXCore::Utils::FEX_PAGE_MASK) {
+  if (!length || (Addr & (HostPageSize - 1)) || (fd != -1 && (offset & (HostPageSize - 1)))) {
     return reinterpret_cast<void*>(-EINVAL);
   }
 
-  // If FD is provided then offset must also be page aligned
-  if (fd != -1 && offset & ~FEXCore::Utils::FEX_PAGE_MASK) {
-    return reinterpret_cast<void*>(-EINVAL);
-  }
-
-  // 64bit address overflow
-  if (Addr + length < Addr) {
+  length = FEXCore::AlignUpPowerOf2(length, HostPageSize);
+  if (!length || Addr + length < Addr) {
     return reinterpret_cast<void*>(-EOVERFLOW);
   }
 
-  bool Fixed = (flags & MAP_FIXED) || (flags & MAP_FIXED_NOREPLACE);
-  length = FEXCore::AlignUp(length, FEXCore::Utils::FEX_PAGE_SIZE);
-
-  uint64_t AddrEnd = Addr + length;
-  size_t NumberOfPages = length / FEXCore::Utils::FEX_PAGE_SIZE;
+  const uint64_t AddrEnd = Addr + length;
+  const size_t NumberOfPages = length / HostPageSize;
 
   // This needs a mutex to be thread safe
   auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(AllocationMutex, TLSThread);
@@ -276,46 +284,63 @@ again:
     void* Ptr;
   };
 
-  auto CheckIfRangeFits = [&AllocatedOffset](LiveVMARegion* Region, uint64_t length, int prot, int flags, int fd, off_t offset,
-                                             uint64_t StartingPosition = 0) -> RangeResult {
+  auto CheckIfRangeFits = [&](LiveVMARegion* Region, uint64_t StartingPosition = 0) -> RangeResult {
     uint64_t AllocatedPage {~0ULL};
-    uint64_t NumberOfPages = length >> FEXCore::Utils::FEX_PAGE_SHIFT;
 
     if (Region->FreeSpace >= length) {
-      uint64_t LastAllocation =
-        StartingPosition ? (StartingPosition - Region->SlabInfo->Base) >> FEXCore::Utils::FEX_PAGE_SHIFT : Region->LastPageAllocation;
-      size_t RegionNumberOfPages = Region->SlabInfo->RegionSize >> FEXCore::Utils::FEX_PAGE_SHIFT;
+      const size_t RegionNumberOfPages = Region->SlabInfo->RegionSize / HostPageSize;
 
+      if (StartingPosition) {
+        // Exact-address check for MAP_FIXED_NOREPLACE and non-fixed address hints:
+        // do not scan to or mmap an unrelated address if the requested range is occupied.
+        const uint64_t StartPage = (StartingPosition - Region->SlabInfo->Base) / HostPageSize;
+        if (StartPage >= Region->NumManagedPages && StartPage <= RegionNumberOfPages &&
+            NumberOfPages <= RegionNumberOfPages - StartPage) {
+          bool AllFree = true;
+          for (size_t i = 0; i < NumberOfPages; ++i) {
+            if (Region->UsedPages.Get(StartPage + i)) {
+              AllFree = false;
+              break;
+            }
+          }
+          if (AllFree) {
+            AllocatedPage = StartPage;
+          }
+        }
+      } else {
+        const uint64_t LastAllocation = Region->LastPageAllocation;
 
-      if (Region->HadMunmap) {
-        // Backward scan
-        // We need to do a backward scan first to fill any holes
-        // Otherwise we will very quickly run out of VMA regions (65k maximum)
-        auto SearchResult = Region->UsedPages.BackwardScanForRange<true>(LastAllocation, NumberOfPages, Region->NumManagedPages);
+        if (Region->HadMunmap && RegionNumberOfPages > 0) {
+          // Backward scan
+          // We need to do a backward scan first to fill any holes
+          // Otherwise we will very quickly run out of VMA regions (65k maximum)
+          const size_t BackwardStart = std::min<size_t>(LastAllocation, RegionNumberOfPages - 1);
+          auto SearchResult = Region->UsedPages.BackwardScanForRange<true>(BackwardStart, NumberOfPages, Region->NumManagedPages);
 
-        AllocatedPage = SearchResult.FoundElement;
+          AllocatedPage = SearchResult.FoundElement;
 
-        // If we didn't even have a one page free in the backward search, then unclaim HadMunmap.
-        // Switching over to default forward search.
-        if (SearchResult.FoundElement == ~0ULL && !SearchResult.FoundHole) {
-          Region->HadMunmap = false;
+          // If we didn't even have a one page free in the backward search, then unclaim HadMunmap.
+          // Switching over to default forward search.
+          if (SearchResult.FoundElement == ~0ULL && !SearchResult.FoundHole) {
+            Region->HadMunmap = false;
+          }
+        }
+
+        // Forward Scan
+        if (AllocatedPage == ~0ULL) {
+          auto SearchResult = Region->UsedPages.ForwardScanForRange<true>(LastAllocation, NumberOfPages, RegionNumberOfPages);
+          AllocatedPage = SearchResult.FoundElement;
         }
       }
 
-      // Foward Scan
-      if (AllocatedPage == ~0ULL) {
-        auto SearchResult = Region->UsedPages.ForwardScanForRange<true>(LastAllocation, NumberOfPages, RegionNumberOfPages);
-        AllocatedPage = SearchResult.FoundElement;
-      }
-
       if (AllocatedPage != ~0ULL) {
-        AllocatedOffset = Region->SlabInfo->Base + AllocatedPage * FEXCore::Utils::FEX_PAGE_SIZE;
+        AllocatedOffset = Region->SlabInfo->Base + AllocatedPage * HostPageSize;
 
         // We need to setup protections for this
         void* MMapResult = ::mmap(reinterpret_cast<void*>(AllocatedOffset), length, prot, (flags & ~MAP_FIXED_NOREPLACE) | MAP_FIXED, fd, offset);
 
         if (MMapResult == MAP_FAILED) {
-          return RangeResult {Region, reinterpret_cast<void*>(-errno)};
+          return RangeResult {nullptr, reinterpret_cast<void*>(-errno)};
         }
         return RangeResult {Region, MMapResult};
       }
@@ -327,12 +352,21 @@ again:
   if (Fixed) {
     // Found a region let's allocate to it
     if (LiveRegion) {
+      // Never allow MAP_FIXED / MAP_FIXED_NOREPLACE to overwrite LiveVMARegion metadata pages.
+      if (!FEXCore::Utils::Allocator64::IsRangeWithinUsableSlab(LiveRegion->SlabInfo->Base, LiveRegion->SlabInfo->RegionSize,
+                                                                LiveRegion->NumManagedPages, HostPageSize, Addr, AddrEnd)) {
+        return reinterpret_cast<void*>((flags & MAP_FIXED_NOREPLACE) ? -EEXIST : -ENOMEM);
+      }
+
       // Found a slab that fits this
       if (flags & MAP_FIXED_NOREPLACE) {
-        auto Fits = CheckIfRangeFits(LiveRegion, length, prot, flags, fd, offset, Addr);
+        auto Fits = CheckIfRangeFits(LiveRegion, Addr);
         if (Fits.RegionInsertedInto && Fits.Ptr == reinterpret_cast<void*>(Addr)) {
           // We fit correctly
           AllocatedOffset = Addr;
+        } else if (!Fits.RegionInsertedInto && Fits.Ptr) {
+          // Preserve real mmap failure errno (e.g. -EACCES, -EBADF, -ENOMEM).
+          return Fits.Ptr;
         } else {
           // Intersected with something that already existed
           return reinterpret_cast<void*>(-EEXIST);
@@ -355,7 +389,7 @@ again:
     if (LiveRegion && Addr != 0) {
       // We found a LiveRegion that could hold this address. Let's try to place it
       // Check if this area is free
-      auto Fits = CheckIfRangeFits(LiveRegion, length, prot, flags, fd, offset, Addr);
+      auto Fits = CheckIfRangeFits(LiveRegion, Addr);
       if (Fits.RegionInsertedInto && Fits.Ptr == reinterpret_cast<void*>(Addr)) {
         // We fit correctly
         AllocatedOffset = Addr;
@@ -368,7 +402,7 @@ again:
 
     if (!LiveRegion) {
       for (auto it = LiveRegions->begin(); it != LiveRegions->end(); ++it) {
-        auto Fits = CheckIfRangeFits(*it, length, prot, flags, fd, offset);
+        auto Fits = CheckIfRangeFits(*it);
         if (Fits.RegionInsertedInto && Fits.Ptr == reinterpret_cast<void*>(AllocatedOffset)) {
           // We fit correctly
           LiveRegion = Fits.RegionInsertedInto;
@@ -387,10 +421,9 @@ again:
     if (!LiveRegion) {
       // Couldn't find a fit in the live regions
       // Allocate a new reserved region
-      size_t lengthOfLiveRegion = FEXCore::AlignUp(LiveVMARegion::GetFEXManagedVMARegionSize(length), FEXCore::Utils::FEX_PAGE_SIZE);
-      size_t lengthPlusManagedData = length + lengthOfLiveRegion;
       for (auto it = ReservedRegions->begin(); it != ReservedRegions->end(); ++it) {
-        if ((*it)->RegionSize >= lengthPlusManagedData) {
+        const size_t ManagedSize = LiveVMARegion::GetAlignedManagedVMARegionSize((*it)->RegionSize);
+        if ((*it)->RegionSize >= ManagedSize && ((*it)->RegionSize - ManagedSize) >= length) {
           MakeRegionActive(it);
           goto again;
         }
@@ -401,7 +434,7 @@ again:
   if (LiveRegion) {
     // Mark the pages as used
     uintptr_t RegionBegin = LiveRegion->SlabInfo->Base;
-    uintptr_t MappedBegin = (AllocatedOffset - RegionBegin) >> FEXCore::Utils::FEX_PAGE_SHIFT;
+    uintptr_t MappedBegin = (AllocatedOffset - RegionBegin) / HostPageSize;
     size_t PagesSet {};
 
     for (size_t i = 0; i < NumberOfPages; ++i) {
@@ -410,7 +443,7 @@ again:
 
     // Change our last allocation region
     LiveRegion->LastPageAllocation = MappedBegin + NumberOfPages;
-    LiveRegion->FreeSpace -= PagesSet * FEXCore::Utils::FEX_PAGE_SIZE;
+    LiveRegion->FreeSpace -= PagesSet * HostPageSize;
     LOGMAN_THROW_A_FMT(LiveRegion->FreeSpace <= LiveRegion->SlabInfo->RegionSize,
                        "Corrupt LiveRegion free space! 0x{:x} > 0x{:x}. After allocating 0x{:x} (0x{:x} overlapped)", LiveRegion->FreeSpace,
                        LiveRegion->SlabInfo->RegionSize, length, PagesSet);
@@ -423,72 +456,66 @@ again:
 }
 
 int OSAllocator_64Bit::Munmap(void* addr, size_t length) {
-  if (addr < reinterpret_cast<void*>(LOWER_BOUND)) {
-    // If we are asked to allocate something outside of the 64-bit space
-    // Then we need to just hand this to the OS
-    return ::munmap(addr, length);
-  }
-
-  uint64_t Addr = reinterpret_cast<uint64_t>(addr);
-
-  if (Addr & ~FEXCore::Utils::FEX_PAGE_MASK) {
+  const size_t HostPageSize = GetHostPageGranularity();
+  uintptr_t PtrBegin = reinterpret_cast<uintptr_t>(addr);
+  if (!length || (PtrBegin & (HostPageSize - 1))) {
     return -EINVAL;
   }
 
-  if (length & ~FEXCore::Utils::FEX_PAGE_MASK) {
-    return -EINVAL;
-  }
-
-  if (Addr + length < Addr) {
+  length = FEXCore::AlignUpPowerOf2(length, HostPageSize);
+  const uintptr_t PtrEnd = PtrBegin + length;
+  if (!length || PtrEnd < PtrBegin) {
     return -EOVERFLOW;
   }
 
-  // This needs a mutex to be thread safe
+  if (PtrBegin < LOWER_BOUND) {
+    if (PtrEnd <= LOWER_BOUND) {
+      // Completely outside the 64-bit allocator space: hand directly to the OS.
+      return ::munmap(addr, length);
+    }
+    // Range straddles LOWER_BOUND: unmap only the < 4 GiB portion via the OS and
+    // continue below to release any overlapping tracked 64-bit allocator pages.
+    const int LowRes = ::munmap(addr, LOWER_BOUND - PtrBegin);
+    if (LowRes != 0) {
+      return LowRes;
+    }
+    PtrBegin = LOWER_BOUND;
+  }
+
   auto lk = FEXCore::GuardSignalDeferringSectionWithFallback(AllocationMutex, TLSThread);
 
-  length = FEXCore::AlignUp(length, FEXCore::Utils::FEX_PAGE_SIZE);
-
-  uintptr_t PtrBegin = reinterpret_cast<uintptr_t>(addr);
-  uintptr_t PtrEnd = PtrBegin + length;
-  // Walk all of the live ranges and find this slab then delete it
+  // Walk all live ranges and free any usable pages intersecting [PtrBegin, PtrEnd).
+  // Clamping to [RegionBegin + NumManagedPages * HostPageSize, RegionEnd) ensures we
+  // never unmap LiveVMARegion headers/bitmaps and also handles cross-region munmap ranges.
   for (auto it = LiveRegions->begin(); it != LiveRegions->end(); ++it) {
-    uintptr_t RegionBegin = (*it)->SlabInfo->Base;
-    uintptr_t RegionEnd = RegionBegin + (*it)->SlabInfo->RegionSize;
+    auto* Region = *it;
+    const auto Overlap = FEXCore::Utils::Allocator64::ClampMunmapToUsableSlab(
+      Region->SlabInfo->Base, Region->SlabInfo->RegionSize, Region->NumManagedPages, HostPageSize, PtrBegin, PtrEnd);
+    if (!Overlap) {
+      continue;
+    }
 
-    if (RegionBegin <= PtrBegin && RegionEnd > PtrEnd) {
-      // Live region fully encompasses slab range
+    uint64_t FreedPages {};
+    for (uint64_t i = 0; i < Overlap->PageCount; ++i) {
+      FreedPages += Region->UsedPages.TestAndClear(Overlap->FirstPage + i) ? 1 : 0;
+    }
 
-      uint64_t FreedPages {};
-      uint32_t SlabPageBegin = (PtrBegin - RegionBegin) >> FEXCore::Utils::FEX_PAGE_SHIFT;
-      uint64_t PagesToFree = length >> FEXCore::Utils::FEX_PAGE_SHIFT;
+    if (FreedPages != 0) {
+      // Give back physical backing and re-reserve with PROT_NONE only for the usable overlap.
+      void* OverlapAddr = reinterpret_cast<void*>(Overlap->Begin);
+      const size_t OverlapLen = static_cast<size_t>(Overlap->End - Overlap->Begin);
+      ::madvise(OverlapAddr, OverlapLen, MADV_DONTNEED);
+      ::mmap(OverlapAddr, OverlapLen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 
-      for (size_t i = 0; i < PagesToFree; ++i) {
-        FreedPages += (*it)->UsedPages.TestAndClear(SlabPageBegin + i) ? 1 : 0;
-      }
-
-      if (FreedPages != 0) {
-        // If we were contiuous freeing then make sure to give back the physical address space
-        // If the region was locked then madvise won't remove the physical backing
-        // This woul be a bug in the frontend application
-        // So be careful with mlock/munlock
-        ::madvise(addr, length, MADV_DONTNEED);
-        ::mmap(addr, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-      }
-
-      (*it)->FreeSpace += FreedPages * FEXCore::Utils::FEX_PAGE_SIZE;
+      Region->FreeSpace += FreedPages * HostPageSize;
 
       // Set the last allocated page to the minimum of last page allocation or this slab
       // This will let us more quickly fill holes
-      (*it)->LastPageAllocation = std::min((*it)->LastPageAllocation, SlabPageBegin);
-
-      (*it)->HadMunmap = true;
-
-      // XXX: Move region back to reserved list
-      return 0;
+      Region->LastPageAllocation = std::min(Region->LastPageAllocation, Overlap->FirstPage);
+      Region->HadMunmap = true;
     }
   }
 
-  // If it didn't match at all then no error
   return 0;
 }
 
@@ -527,9 +554,9 @@ void OSAllocator_64Bit::AllocateMemoryRegions(fextl::vector<FEXCore::Allocator::
   }
 
   for (auto [Ptr, AllocationSize] : Ranges) {
-    // Skip using any regions that are <= two pages. FEX's VMA allocator requires two pages
-    // for tracking data. So three pages are minimum for a single page VMA allocation.
-    if (AllocationSize <= (FEXCore::Utils::FEX_PAGE_SIZE * 2)) {
+    // Skip using any regions that cannot fit tracking metadata plus at least one usable page.
+    const size_t ManagedSize = LiveVMARegion::GetAlignedManagedVMARegionSize(AllocationSize);
+    if (AllocationSize <= ManagedSize) {
       continue;
     }
 
@@ -578,7 +605,7 @@ struct alloc_delete : public std::default_delete<T> {
   void operator()(T* ptr) const {
     if (ptr) {
       const auto size = sizeof(T);
-      const auto MinPage = FEXCore::AlignUp(size, FEXCore::Utils::FEX_PAGE_SIZE);
+      const auto MinPage = FEXCore::AlignUp(size, GetHostPageGranularity());
 
       std::destroy_at(ptr);
       ::munmap(ptr, MinPage);
@@ -595,9 +622,10 @@ struct alloc_delete : public std::default_delete<T> {
 template<class T, class... Args>
 requires (!std::is_array_v<T>)
 fextl::unique_ptr<T> make_alloc_unique(FEXCore::Allocator::MemoryRegion& Base, Args&&... args) {
+  const auto HostPageSize = GetHostPageGranularity();
   const auto size = sizeof(T);
-  const auto MinPage = FEXCore::AlignUp(size, FEXCore::Utils::FEX_PAGE_SIZE);
-  if (Base.Size < size || MinPage != FEXCore::Utils::FEX_PAGE_SIZE) {
+  const auto MinPage = FEXCore::AlignUp(size, HostPageSize);
+  if (Base.Size < MinPage || MinPage != HostPageSize) {
     ERROR_AND_DIE_FMT("Couldn't fit allocator in to page!");
   }
 
@@ -619,15 +647,17 @@ fextl::unique_ptr<T> make_alloc_unique(FEXCore::Allocator::MemoryRegion& Base, A
 
 fextl::unique_ptr<Alloc::HostAllocator> Create64BitAllocatorWithRegions(fextl::vector<FEXCore::Allocator::MemoryRegion>& Regions) {
   // This is a bit tricky as we can't allocate memory safely except from the Regions provided. Otherwise we might overwrite memory pages we
-  // don't own. Scan the memory regions and find the smallest one.
-  FEXCore::Allocator::MemoryRegion* Smallest = &Regions[0];
-  for (auto& Region : Regions) {
-    if (Region.Size <= Smallest->Size) {
-      Smallest = &Region;
-    }
+  // don't own. Scan the memory regions and find the smallest one that can fit the allocator's host page.
+  const size_t HostPageSize = GetHostPageGranularity();
+  const size_t MinPage = FEXCore::AlignUp(sizeof(OSAllocator_64Bit), HostPageSize);
+
+  const auto BestIndex = FEXCore::Utils::Allocator64::FindSmallestFittingRegionIndex<FEXCore::Allocator::MemoryRegion>(
+    Regions, MinPage, [](const FEXCore::Allocator::MemoryRegion& Region) { return Region.Size; });
+  if (!BestIndex) {
+    ERROR_AND_DIE_FMT("Couldn't find memory region large enough for 64-bit allocator!");
   }
 
-  return make_alloc_unique<OSAllocator_64Bit>(*Smallest, Regions);
+  return make_alloc_unique<OSAllocator_64Bit>(Regions[*BestIndex], Regions);
 }
 
 } // namespace Alloc::OSAllocator

@@ -1,0 +1,392 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 67
+  },
+  "Comment": [
+    "Verify scalar 32/64-bit FPR RSP stack ldp/stp pairing (movss, movsd, vmovss, vmovsd, movq)",
+    "and ascending/descending StoreContextPair (stp) coalescing, plus negative guards for",
+    "non-adjacent/unaligned/out-of-range offsets, descending stack ops, aliasing destinations,",
+    "non-RSP bases, and upper-lane zero-extension."
+  ],
+  "Instructions": {
+    "movss rsp ascending load pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movss xmm0, dword [rsp + 16]",
+        "movss xmm1, dword [rsp + 20]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp s16, s17, [x8, #16]"
+      ]
+    },
+    "movss rsp ascending store pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movss dword [rsp + 16], xmm0",
+        "movss dword [rsp + 20], xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "stp s16, s17, [x8, #16]"
+      ]
+    },
+    "movsd rsp ascending load pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsd xmm0, qword [rsp + 16]",
+        "movsd xmm1, qword [rsp + 24]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp d16, d17, [x8, #16]"
+      ]
+    },
+    "movsd rsp ascending store pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsd qword [rsp + 16], xmm0",
+        "movsd qword [rsp + 24], xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "stp d16, d17, [x8, #16]"
+      ]
+    },
+    "vmovss rsp ascending store pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "vmovss dword [rsp + 16], xmm0",
+        "vmovss dword [rsp + 20], xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "stp s16, s17, [x8, #16]"
+      ]
+    },
+    "vmovsd rsp ascending store pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "vmovsd qword [rsp + 16], xmm0",
+        "vmovsd qword [rsp + 24], xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "stp d16, d17, [x8, #16]"
+      ]
+    },
+    "vmovss 3x rsp ascending loads pairs 2nd and 3rd": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vmovss xmm0, dword [rsp + 16]",
+        "vmovss xmm1, dword [rsp + 20]",
+        "vmovss xmm2, dword [rsp + 24]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x8, #16]",
+        "movi v2.2d, #0x0",
+        "ldp s17, s18, [x8, #20]",
+        "stp q2, q2, [x28, #208]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vmovsd 3x rsp ascending loads pairs 2nd and 3rd": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vmovsd xmm0, qword [rsp + 16]",
+        "vmovsd xmm1, qword [rsp + 24]",
+        "vmovsd xmm2, qword [rsp + 32]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr d16, [x8, #16]",
+        "movi v2.2d, #0x0",
+        "ldp d17, d18, [x8, #24]",
+        "stp q2, q2, [x28, #208]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "movq rsp ascending store pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movq qword [rsp + 32], xmm2",
+        "movq qword [rsp + 40], xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "stp d18, d19, [x8, #32]"
+      ]
+    },
+    "movss 4x rsp ascending load chain": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movss xmm0, dword [rsp + 0]",
+        "movss xmm1, dword [rsp + 4]",
+        "movss xmm2, dword [rsp + 8]",
+        "movss xmm3, dword [rsp + 12]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp s16, s17, [x8]",
+        "ldp s18, s19, [x8, #8]"
+      ]
+    },
+    "movsd 4x rsp ascending store chain": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movsd qword [rsp + 0], xmm0",
+        "movsd qword [rsp + 8], xmm1",
+        "movsd qword [rsp + 16], xmm2",
+        "movsd qword [rsp + 24], xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "stp d16, d17, [x8]",
+        "stp d18, d19, [x8, #16]"
+      ]
+    },
+    "movss same source rsp store pairs": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movss dword [rsp + 16], xmm0",
+        "movss dword [rsp + 20], xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "stp s16, s16, [x8, #16]"
+      ]
+    },
+    "movss rsp negative offset pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movss xmm0, dword [rsp - 8]",
+        "movss xmm1, dword [rsp - 4]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp s16, s17, [x8, #-8]"
+      ]
+    },
+    "movss rsp max offset 252 pairs": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movss xmm0, dword [rsp + 252]",
+        "movss xmm1, dword [rsp + 256]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp s16, s17, [x8, #252]"
+      ]
+    },
+    "movss rsp over max offset 256 no pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movss xmm0, dword [rsp + 256]",
+        "movss xmm1, dword [rsp + 260]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x8, #256]",
+        "ldr s17, [x8, #260]"
+      ]
+    },
+    "movsd rsp max offset 504 pairs": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movsd xmm0, qword [rsp + 504]",
+        "movsd xmm1, qword [rsp + 512]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp d16, d17, [x8, #504]"
+      ]
+    },
+    "movsd rsp over max offset 512 no pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movsd xmm0, qword [rsp + 512]",
+        "movsd xmm1, qword [rsp + 520]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr d16, [x8, #512]",
+        "ldr d17, [x8, #520]"
+      ]
+    },
+    "movss rsp pair zero-extends upper lanes into 128-bit store": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movss xmm0, dword [rsp + 16]",
+        "movss xmm1, dword [rsp + 20]",
+        "movaps oword [rdi], xmm0",
+        "movaps oword [rdi + 16], xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp s16, s17, [x8, #16]",
+        "str q16, [x11]",
+        "str q17, [x11, #16]"
+      ]
+    },
+    "movsd rsp pair zero-extends upper lanes into 128-bit store": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movsd xmm0, qword [rsp + 16]",
+        "movsd xmm1, qword [rsp + 24]",
+        "movaps oword [rdi], xmm0",
+        "movaps oword [rdi + 16], xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp d16, d17, [x8, #16]",
+        "str q16, [x11]",
+        "str q17, [x11, #16]"
+      ]
+    },
+    "movss rsp descending load no pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movss xmm0, dword [rsp + 20]",
+        "movss xmm1, dword [rsp + 16]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x8, #20]",
+        "ldr s17, [x8, #16]"
+      ]
+    },
+    "movsd rsp descending store no pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movsd qword [rsp + 24], xmm0",
+        "movsd qword [rsp + 16], xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "str d16, [x8, #24]",
+        "str d17, [x8, #16]"
+      ]
+    },
+    "movss rsp aliasing destination no pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movss xmm0, dword [rsp + 16]",
+        "movss xmm0, dword [rsp + 20]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x8, #16]",
+        "ldr s16, [x8, #20]"
+      ]
+    },
+    "movss rbp non-rsp load no pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movss xmm0, dword [rbp + 16]",
+        "movss xmm1, dword [rbp + 20]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x9, #16]",
+        "ldr s17, [x9, #20]"
+      ]
+    },
+    "movsd rdi non-rsp store no pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movsd qword [rdi + 16], xmm0",
+        "movsd qword [rdi + 24], xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "str d16, [x11, #16]",
+        "str d17, [x11, #24]"
+      ]
+    },
+    "movss rsp non-adjacent offsets no pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movss xmm0, dword [rsp + 16]",
+        "movss xmm1, dword [rsp + 24]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x8, #16]",
+        "ldr s17, [x8, #24]"
+      ]
+    },
+    "movss rsp unaligned offsets no pair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movss xmm0, dword [rsp + 2]",
+        "movss xmm1, dword [rsp + 6]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldur s16, [x8, #2]",
+        "ldur s17, [x8, #6]"
+      ]
+    },
+    "avx128 ascending adjacent StoreContextPair": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "vaddps ymm0, ymm4, ymm5",
+        "vaddps ymm1, ymm6, ymm7"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #256]",
+        "fadd v16.4s, v20.4s, v21.4s",
+        "fadd v2.4s, v2.4s, v3.4s",
+        "ldp q3, q4, [x28, #288]",
+        "fadd v17.4s, v22.4s, v23.4s",
+        "fadd v3.4s, v3.4s, v4.4s",
+        "stp q2, q3, [x28, #192]"
+      ]
+    },
+    "avx128 descending adjacent StoreContextPair swaps order": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "vaddps ymm1, ymm4, ymm5",
+        "vaddps ymm0, ymm6, ymm7"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #256]",
+        "fadd v17.4s, v20.4s, v21.4s",
+        "fadd v2.4s, v2.4s, v3.4s",
+        "ldp q3, q4, [x28, #288]",
+        "fadd v16.4s, v22.4s, v23.4s",
+        "fadd v3.4s, v3.4s, v4.4s",
+        "stp q3, q2, [x28, #192]"
+      ]
+    },
+    "avx128 non-adjacent context stores stay separate": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "vaddps ymm0, ymm4, ymm5",
+        "vaddps ymm2, ymm6, ymm7"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #256]",
+        "fadd v16.4s, v20.4s, v21.4s",
+        "fadd v2.4s, v2.4s, v3.4s",
+        "ldp q3, q4, [x28, #288]",
+        "fadd v18.4s, v22.4s, v23.4s",
+        "fadd v3.4s, v3.4s, v4.4s",
+        "str q3, [x28, #224]",
+        "str q2, [x28, #192]"
+      ]
+    }
+  }
+}

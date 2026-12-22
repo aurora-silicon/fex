@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "Common/Config.h"
+#include <FEXCore/Utils/WinSyncAndSHMHelpers.h>
 
 namespace FEX {
 static inline FEX::Config::PortableInformation ReadPortabilityInformation() {
-  const FEX::Config::PortableInformation BadResult {false, {}};
-  const char* PortableConfig = getenv("FEX_PORTABLE");
-  if (!PortableConfig || strtol(PortableConfig, nullptr, 0) == 0) {
-    return BadResult;
+  const auto Parsed = FEXCore::Utils::WinSyncSHM::ParseWinPortabilityEnv(getenv("FEX_PORTABLE"), getenv("LOCALAPPDATA"));
+  if (!Parsed.IsPortable) {
+    return {false, {}};
   }
 
-  return {true, getenv("LOCALAPPDATA")};
+  return {true, fextl::string(Parsed.InterpreterPath)};
 }
 } // namespace FEX

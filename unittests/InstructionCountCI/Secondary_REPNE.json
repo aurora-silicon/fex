@@ -10,7 +10,7 @@
       "FCMA",
       "AFP"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "movsd xmm0, xmm1": {
@@ -291,9 +291,9 @@
         "0xf2 0x0f 0x70"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2536]",
-        "ldr q2, [x0, #1280]",
-        "tbl v16.16b, {v17.16b}, v2.16b"
+        "zip1 v2.8h, v17.8h, v17.8h",
+        "mov v16.16b, v17.16b",
+        "mov v16.d[0], v2.d[0]"
       ]
     },
     "pshuflw xmm0, xmm1, 1": {
@@ -361,7 +361,7 @@
       ]
     },
     "insertq xmm0, xmm1": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 18,
       "Comment": [
         "SSE4a",
         "0xf2 0x0f 0x79"
@@ -376,9 +376,8 @@
         "mov x20, v4.d[0]",
         "mrs x21, nzcv",
         "mov x0, #0xffffffffffffffff",
-        "cmp x20, #0x0 (0)",
-        "lsl x1, x0, x20",
-        "csinv x20, x0, x1, eq",
+        "neg x1, x20",
+        "lsr x20, x0, x1",
         "fmov d3, x20",
         "and v4.16b, v17.16b, v3.16b",
         "ushl v4.2d, v4.2d, v2.2d",

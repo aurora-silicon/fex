@@ -8,7 +8,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "dpps xmm0, xmm1, 00000000b": {
@@ -109,7 +109,7 @@
       ]
     },
     "dpps xmm0, xmm1, 11110111b": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
@@ -117,8 +117,7 @@
         "movi v2.2d, #0x0",
         "fmul v3.4s, v16.4s, v17.4s",
         "faddv s3, p6, z3.s",
-        "dup v3.4s, v3.s[0]",
-        "mov v16.16b, v3.16b",
+        "dup v16.4s, v3.s[0]",
         "mov v16.s[3], v2.s[0]"
       ]
     },
@@ -162,7 +161,7 @@
       ]
     },
     "dpps xmm0, xmm1, 11111011b": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
@@ -170,8 +169,7 @@
         "movi v2.2d, #0x0",
         "fmul v3.4s, v16.4s, v17.4s",
         "faddv s3, p6, z3.s",
-        "dup v3.4s, v3.s[0]",
-        "mov v16.16b, v3.16b",
+        "dup v16.4s, v3.s[0]",
         "mov v16.s[2], v2.s[0]"
       ]
     },
@@ -189,7 +187,7 @@
       ]
     },
     "dpps xmm0, xmm1, 11111101b": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
@@ -197,13 +195,12 @@
         "movi v2.2d, #0x0",
         "fmul v3.4s, v16.4s, v17.4s",
         "faddv s3, p6, z3.s",
-        "dup v3.4s, v3.s[0]",
-        "mov v16.16b, v3.16b",
+        "dup v16.4s, v3.s[0]",
         "mov v16.s[1], v2.s[0]"
       ]
     },
     "dpps xmm0, xmm1, 11111110b": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
@@ -211,8 +208,7 @@
         "movi v2.2d, #0x0",
         "fmul v3.4s, v16.4s, v17.4s",
         "faddv s3, p6, z3.s",
-        "dup v3.4s, v3.s[0]",
-        "mov v16.16b, v3.16b",
+        "dup v16.4s, v3.s[0]",
         "mov v16.s[0], v2.s[0]"
       ]
     },

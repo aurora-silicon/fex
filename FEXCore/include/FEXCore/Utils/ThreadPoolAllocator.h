@@ -2,11 +2,13 @@
 #pragma once
 
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/fextl/list.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -210,6 +212,7 @@ protected:
   IntrusivePooledAllocator() = default;
 
   ContainerType::iterator ClaimBufferImpl(size_t Size) {
+    Size = NormalizeAllocationSize(Size);
     auto BuffersEnd = UnclaimedBuffers.end();
     ContainerType::iterator BestFit = BuffersEnd;
     ContainerType::iterator UnsizedFit = BuffersEnd;
@@ -335,6 +338,9 @@ protected:
   std::mutex AllocationMutex;
 
 private:
+  virtual size_t NormalizeAllocationSize(size_t Size) const {
+    return Size;
+  }
   /**
    * @brief Allocates the buffer
    *
@@ -409,6 +415,39 @@ private:
  */
 class PooledAllocatorVirtualWithGuard final : public IntrusivePooledAllocator {
 public:
+  struct GuardLayout {
+    size_t UsableSize;
+    size_t GuardSize;
+    size_t AllocSize;
+    size_t ReportedSize;
+  };
+
+  static size_t GetGuardPageSize() {
+#ifdef _WIN32
+    // 64 KiB matches Windows allocation granularity and is a multiple of 4 KiB, 16 KiB, and 64 KiB host pages,
+    // ensuring VirtualProtect(PAGE_NOACCESS) never rounds down into the usable buffer under Wine on 16/64 KiB hosts.
+    return 64ULL * 1024;
+#else
+    return std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+#endif
+  }
+
+  // Align the usable body and trailing guard region to GuardSize so the guard region always starts on a host-page
+  // boundary (never failing mprotect with EINVAL or rounding down into usable memory on 16/64 KiB hosts).
+  // ReportedSize is UsableSize + FEX_PAGE_SIZE so callers deriving UsableSize as Size - FEX_PAGE_SIZE locate the
+  // exact guard-page base at Ptr + UsableSize.
+  static constexpr GuardLayout ComputeGuardLayout(size_t RequestedSize, size_t GuardSize) {
+    const size_t EffectiveGuard = GuardSize > FEXCore::Utils::FEX_PAGE_SIZE ? GuardSize : FEXCore::Utils::FEX_PAGE_SIZE;
+    const size_t RequestedUsable = RequestedSize > FEXCore::Utils::FEX_PAGE_SIZE ? (RequestedSize - FEXCore::Utils::FEX_PAGE_SIZE) : 1;
+    const size_t UsableSize = AlignUp(RequestedUsable, EffectiveGuard);
+    return {
+      .UsableSize = UsableSize,
+      .GuardSize = EffectiveGuard,
+      .AllocSize = UsableSize + EffectiveGuard,
+      .ReportedSize = UsableSize + FEXCore::Utils::FEX_PAGE_SIZE,
+    };
+  }
+
   PooledAllocatorVirtualWithGuard() = default;
   PooledAllocatorVirtualWithGuard(const char* Name)
     : Name {Name} {}
@@ -418,21 +457,29 @@ public:
   }
 
 private:
+  size_t NormalizeAllocationSize(size_t Size) const override {
+    return ComputeGuardLayout(Size, GetGuardPageSize()).ReportedSize;
+  }
+
   void* Alloc(size_t Size) override {
-    auto Ptr = FEXCore::Allocator::VirtualAlloc(Size);
-    uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
-    if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
-                                            FEXCore::Allocator::ProtectOptions::None)) {
+    const auto Layout = ComputeGuardLayout(Size, GetGuardPageSize());
+    auto Ptr = FEXCore::Allocator::VirtualAlloc(Layout.AllocSize);
+    if (!Ptr) {
+      return nullptr;
+    }
+    uintptr_t GuardAddr = reinterpret_cast<uintptr_t>(Ptr) + Layout.UsableSize;
+    if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(GuardAddr), Layout.GuardSize, FEXCore::Allocator::ProtectOptions::None)) {
       LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
     }
     if (Name) {
-      FEXCore::Allocator::VirtualName(Name, Ptr, Size);
+      FEXCore::Allocator::VirtualName(Name, Ptr, Layout.AllocSize);
     }
     return Ptr;
   }
 
   void Free(void* Ptr, size_t Size) override {
-    FEXCore::Allocator::VirtualFree(Ptr, Size);
+    const auto Layout = ComputeGuardLayout(Size, GetGuardPageSize());
+    FEXCore::Allocator::VirtualFree(Ptr, Layout.AllocSize);
   }
 
   const char* Name {};

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "PortabilityInfo.h"
 #include "Common/FEXServerClient.h"
+#include <FEXCore/Utils/FDWaitHelpers.h>
 #include <FEXCore/fextl/fmt.h>
 
 #include <cstdio>
+#include <sys/socket.h>
 #include <errno.h>
 #include <unistd.h>
 #include <poll.h>
@@ -35,28 +37,11 @@ struct PipesType {
 };
 
 PipesType get_pipe() {
-  PipesType pipes {};
-  pipe(&pipes.read_pipe);
-  return pipes;
-}
-
-void WaitForFDEnd(int fd) {
-  while (true) {
-    char buf[4096];
-    auto read_len = ::read(STDIN_FILENO, buf, sizeof(buf));
-    if (read_len < 0) {
-      if (errno == EINTR || errno == EAGAIN) {
-        // Interrupted, try again.
-        continue;
-      } else {
-        // Error on read.
-        break;
-      }
-    } else if (read_len == 0) {
-      // EOF
-      break;
-    }
+  int fds[2] {-1, -1};
+  if (::pipe(fds) != 0) {
+    return {};
   }
+  return PipesType {.read_pipe = fds[0], .write_pipe = fds[1]};
 }
 
 int main(int argc, const char** argv, char** const envp) {
@@ -85,6 +70,10 @@ int main(int argc, const char** argv, char** const envp) {
   }
 
   auto pipes = get_pipe();
+  if (pipes.read_pipe < 0 || pipes.write_pipe < 0) {
+    perror("pipe");
+    return 126;
+  }
 
   // Set the write side to close on exec.
   fcntl(pipes.write_pipe, F_SETFD, FD_CLOEXEC);
@@ -105,14 +94,19 @@ int main(int argc, const char** argv, char** const envp) {
   pipes.read_pipe = -1;
 
   // Do a blocking read, discarding any written data and wait for EOF.
-  WaitForFDEnd(STDIN_FILENO);
+  FEXCore::Utils::WaitForFDEnd(STDIN_FILENO);
 
   // Terminate the write pipe to say we're shutting down.
   close(pipes.write_pipe);
   pipes.write_pipe = -1;
 
+  // FEXServer counts this connection as a client and only exits once every
+  // client has gone. Stop sending first, so it can drop us and shut down,
+  // then wait for it to close the connection.
+  shutdown(ServerFD, SHUT_WR);
+
   // Wait for the server to clean-up.
-  WaitForFDEnd(ServerFD);
+  FEXCore::Utils::WaitForFDEnd(ServerFD);
   close(ServerFD);
   ServerFD = -1;
 

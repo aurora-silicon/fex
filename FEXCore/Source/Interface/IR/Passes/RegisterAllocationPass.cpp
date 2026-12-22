@@ -522,6 +522,31 @@ private:
     Node->Reg = Reg.Raw;
   }
 
+  static int GetTiedSourceForCoalesce(const IROp_Header* IROp) {
+    if (int TiedIdx = IR::TiedSource(IROp->Op); TiedIdx >= 0) {
+      return TiedIdx;
+    }
+    switch (IROp->Op) {
+    case OP_VAESENC:
+    case OP_VAESENCLAST:
+    case OP_VAESDEC:
+    case OP_VAESDECLAST:
+    case OP_VAESKEYGENASSIST:
+    case OP_VSHA256U1: return 0;
+    default: return -1;
+    }
+  }
+
+  // Returns the tied source index for destructive <=128-bit read-modify-write ops
+  // where propagating an SRA preference backward within the same guest instruction
+  // eliminates a register-to-register move before the destructive ARM64 instruction.
+  static int GetPropagatableTiedSource(const IROp_Header* IROp) {
+    if (IROp->Size == OpSize::i256Bit || IROp->Op == OP_VBSL) {
+      return -1;
+    }
+    return GetTiedSourceForCoalesce(IROp);
+  }
+
   // Assign a register for a given Node, spilling if necessary.
   // Returns true if a spill instruction was inserted before CodeNode.
   bool AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
@@ -541,7 +566,7 @@ private:
     }
 
     // Try to handle tied registers. This can fail, the JIT will insert moves.
-    if (int TiedIdx = IR::TiedSource(IROp->Op); TiedIdx >= 0) {
+    if (int TiedIdx = GetTiedSourceForCoalesce(IROp); TiedIdx >= 0) {
       auto Reg = PhysicalRegister(IROp->Args[TiedIdx]);
       RegisterClassData* Class = GetClass(Reg);
       uint32_t RegBits = GetRegBits(Reg);
@@ -614,9 +639,13 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
       return true;
     } else if (IROp->Size == OpSize::i32Bit) {
       return Op == OP_ADD || Op == OP_ADDWITHFLAGS || Op == OP_SUB || Op == OP_SUBWITHFLAGS || Op == OP_OR || Op == OP_XOR ||
-             Op == OP_AND || Op == OP_ANDWITHFLAGS || Op == OP_ANDN || Op == OP_MUL || Op == OP_UMUL || Op == OP_ADDSHIFT ||
-             Op == OP_SUBSHIFT || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR || Op == OP_SMIN || Op == OP_SMAX ||
-             Op == OP_UMIN || Op == OP_UMAX || Op == OP_ABS;
+             Op == OP_AND || Op == OP_ANDWITHFLAGS || Op == OP_ANDN || Op == OP_MUL || Op == OP_UMUL || Op == OP_NEG || Op == OP_NOT ||
+             Op == OP_ADDSHIFT || Op == OP_SUBSHIFT || Op == OP_ANDSHIFT || Op == OP_XORSHIFT || Op == OP_XORNSHIFT ||
+             Op == OP_ORLSHL || Op == OP_ORLSHR || Op == OP_ORNROR || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR ||
+             Op == OP_EXTR || Op == OP_REV || Op == OP_RBIT || Op == OP_COUNTLEADINGZEROES || Op == OP_FINDTRAILINGZEROES ||
+             Op == OP_FINDLSB || Op == OP_POPCOUNT || Op == OP_SMIN || Op == OP_SMAX || Op == OP_UMIN || Op == OP_UMAX || Op == OP_ABS ||
+             Op == OP_ADC || Op == OP_ADCWITHFLAGS || Op == OP_ADCZERO || Op == OP_ADCZEROWITHFLAGS || Op == OP_SBB ||
+             Op == OP_SBBWITHFLAGS || Op == OP_NZCVSELECT || Op == OP_NZCVSELECTINCREMENT;
     }
   }
 
@@ -733,18 +762,18 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
     }
   } else if (IROp->Op == OP_LOADMEM && LastOp->Op == OP_LOADMEM) {
     // Allow intra-instruction pairing for all supported sizes, and ascending-only
-    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 128-bit
-    // vector and 64-bit GPR loads using the RSP stack base (e.g. Windows x64
-    // xmm6-xmm15 and callee-saved GPR epilogues / stack reloads). Keeping pairing
-    // strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
-    // and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
+    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 32/64/128-bit
+    // FPR and 64-bit GPR loads using the RSP stack base (e.g. Windows x64 xmm6-xmm15,
+    // scalar float/double spills, and callee-saved GPR epilogues / stack reloads).
+    // ARM64 ldp s/d zero-extends upper vector lanes identically to ldr s/d. Keeping
+    // pairing strictly ascending guarantees Rt1 always corresponds to the earlier x86
+    // access and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
     // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
     // Restricting cross-instruction pairing to RSP (never RBP) also avoids non-stack
     // SEH fault attribution issues. LoadMemTSO is never paired.
     const auto* Load = IROp->C<IROp_LoadMem>();
     const auto* LastLoad = LastOp->C<IROp_LoadMem>();
-    const bool IsStackPairable = (Load->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
-                                 (Load->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
+    const bool IsStackPairable = Load->Class == RegClass::FPR || (Load->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
 
     if (LastOp->Size == IROp->Size && LastLoad->Class == Load->Class && IsSupportedMemPairOp(Load->Class, IROp->Size) &&
         LastLoad->Addr.IsImmediate() && Load->Addr.IsImmediate()) {
@@ -775,18 +804,17 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
     }
   } else if (IROp->Op == OP_STOREMEM && LastOp->Op == OP_STOREMEM) {
     // Allow intra-instruction pairing for all supported sizes, and ascending-only
-    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 128-bit
-    // vector and 64-bit GPR stores using the RSP stack base (e.g. Windows x64
-    // xmm6-xmm15 and callee-saved GPR prologues / stack spills). Keeping pairing
-    // strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
+    // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 32/64/128-bit
+    // FPR and 64-bit GPR stores using the RSP stack base (e.g. Windows x64 xmm6-xmm15,
+    // scalar float/double spills, and callee-saved GPR prologues / stack spills). Keeping
+    // pairing strictly ascending guarantees Rt1 always corresponds to the earlier x86 access
     // and Rt2 to the later one, preserving x86-TSO / C++11 release-acquire order on
     // Apple Silicon Hardware TSO hosts even for escaped stack synchronization structs.
     // Restricting cross-instruction pairing to RSP (never RBP) also avoids non-stack
     // SEH fault attribution issues. StoreMemTSO is never paired.
     const auto* Store = IROp->C<IROp_StoreMem>();
     const auto* LastStore = LastOp->C<IROp_StoreMem>();
-    const bool IsStackPairable = (Store->Class == RegClass::FPR && IROp->Size == OpSize::i128Bit) ||
-                                 (Store->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
+    const bool IsStackPairable = Store->Class == RegClass::FPR || (Store->Class == RegClass::GPR && IROp->Size == OpSize::i64Bit);
 
     if (LastOp->Size == IROp->Size && LastStore->Class == Store->Class && IsSupportedMemPairOp(Store->Class, IROp->Size) &&
         LastStore->Addr.IsImmediate() && Store->Addr.IsImmediate()) {
@@ -837,6 +865,29 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
           IREmit->RemovePostRA(CodeNode);
           return true;
         }
+      }
+    }
+  } else if (IROp->Op == OP_STORECONTEXT && LastOp->Op == OP_STORECONTEXT) {
+    // Thread-private CpuStateFrame stores cannot fault and have no destination registers;
+    // pair consecutive adjacent stores into StoreContextPair (stp) for both ascending and
+    // descending offsets within ARM64's scaled 7-bit signed immediate range.
+    const auto* Store = IROp->C<IROp_StoreContext>();
+    const auto* LastStore = LastOp->C<IROp_StoreContext>();
+
+    if (LastOp->Size == IROp->Size && LastStore->Class == Store->Class && IsSupportedMemPairOp(Store->Class, IROp->Size) &&
+        IsValidStoreMemPairValue(IR, Store->Class, LastStore->Value) && IsValidStoreMemPairValue(IR, Store->Class, Store->Value)) {
+      const int64_t Offset1 = static_cast<int64_t>(LastStore->Offset);
+      const int64_t Offset2 = static_cast<int64_t>(Store->Offset);
+      if (IsAdjacentMemPairOffset(IROp->Size, Offset1, Offset2)) {
+        IREmit->SetWriteCursorBefore(LastNode);
+        IREmit->_StoreContextPair(IROp->Size, Store->Class, LastStore->Value, Store->Value, LastStore->Offset);
+        IREmit->RemovePostRA(CodeNode);
+        return true;
+      } else if (IsAdjacentMemPairOffset(IROp->Size, Offset2, Offset1)) {
+        IREmit->SetWriteCursorBefore(LastNode);
+        IREmit->_StoreContextPair(IROp->Size, Store->Class, Store->Value, LastStore->Value, Store->Offset);
+        IREmit->RemovePostRA(CodeNode);
+        return true;
       }
     }
   } else if ((IROp->Op == OP_DIV || IROp->Op == OP_UDIV) && IROp->Size >= OpSize::i32Bit) {
@@ -922,35 +973,55 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       auto CodeBegin = IR->at(BlockIROp->Begin);
       auto CodeLast = IR->at(BlockIROp->Last);
 
+      // Track chained TiedSource-propagated SRA preferences separately so they are
+      // never hoisted across GuestOpcode or potentially faulting / side-effecting ops.
+      std::array<uint32_t, IR::NumClasses> ChainedPreferredMask {};
+      auto ClearChainedPreferences = [&]() {
+        for (size_t c = 0; c < ChainedPreferredMask.size(); ++c) {
+          uint32_t Mask = ChainedPreferredMask[c];
+          if (!Mask) {
+            continue;
+          }
+          foreach_bit(r, Mask) {
+            Classes[c].RegToSSA[r] = nullptr;
+          }
+          ChainedPreferredMask[c] = 0;
+        }
+      };
+
       while (1) {
         auto [CodeNode, IROp] = CodeLast();
         // End of iteration gunk
 
-        // Record preferred registers for SRA. We also record the Node accessing
-        // each register, used below. Since we initialized Class->Available,
+        // Record preferred registers for SRA. We also record the expected SSA Node
+        // owning each register, used below. Since we initialized Class->Available,
         // RegToSSA is otherwise undefined so we can stash our temps there.
-        if (auto Node = DecodeSRANode(IROp, CodeNode); Node != nullptr) {
+        const Ref SRANode = DecodeSRANode(IROp, CodeNode);
+        if (SRANode != nullptr) {
           auto Reg = DecodeSRAReg(IROp, CodeNode);
 
-          PreferredReg[IR->GetID(Node).Value] = Reg;
-          GetClass(Reg)->RegToSSA[Reg.Reg] = CodeNode;
+          PreferredReg[IR->GetID(SRANode).Value] = Reg;
+          GetClass(Reg)->RegToSSA[Reg.Reg] = SRANode;
+          ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
+        } else if (IROp->Op == OP_GUESTOPCODE || IROp->Op == OP_LOADMEM || IROp->Op == OP_LOADMEMTSO || IROp->Op == OP_STOREMEM ||
+                   IROp->Op == OP_STOREMEMTSO || IROp->Op == OP_VBROADCASTFROMMEM || IROp->Op == OP_LOADMEMX87SVEOPTPREDICATE ||
+                   IR::HasSideEffects(IROp->Op)) {
+          ClearChainedPreferences();
         }
 
         // Coalescing an SRA store is equivalent to hoisting the store,
         // implying write-after-write and read-after-write hazards. We can only
-        // coalesce if there is no intervening load/store.
-        //
-        // Since we're walking backwards, RegToSSA tracks
-        // the first load/store after CodeNode. That first instruction is the
-        // store in question iff there is no intervening load/store.
+        // coalesce if there is no intervening load/store (and for chained
+        // TiedSource preferences, no intervening GuestOpcode or faulting op).
         //
         // Reset PreferredReg if that is not the case, ensuring SRA correctness.
+        PhysicalRegister ValidPref = PhysicalRegister::Invalid();
         if (auto Reg = PreferredReg[IR->GetID(CodeNode).Value]; !Reg.IsInvalid()) {
-          auto Node = GetClass(Reg)->RegToSSA[Reg.Reg];
-          IROp_Header* Header = IR->GetOp<IROp_Header>(Node);
-
-          if (CodeNode != DecodeSRANode(Header, Node)) {
+          if (GetClass(Reg)->RegToSSA[Reg.Reg] != CodeNode) {
             PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
+          } else {
+            ValidPref = Reg;
+            ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
           }
         }
 
@@ -962,6 +1033,49 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             if (SeenGen[Index] != CurrentSeenGen) {
               SeenGen[Index] = CurrentSeenGen;
               IROp->Args[i].SetKill();
+            }
+          }
+        }
+
+        // Propagate a valid SRA preference backward through a killed TiedSource
+        // operand within the same guest instruction so destructive ARM64 ops
+        // (e.g. VFCVTN2, VBFCVTN2, VInsElement, VAES*, VSha*) execute in place
+        // without an extra register-to-register move.
+        if (!ValidPref.IsInvalid() && !IR::HasSideEffects(IROp->Op)) {
+          if (const int TiedIdx = GetPropagatableTiedSource(IROp); TiedIdx >= 0 && TiedIdx < NumArgs) {
+            const auto TiedArg = IROp->Args[TiedIdx];
+            if (!TiedArg.IsInvalid() && !TiedArg.IsImmediate() && TiedArg.HasKill()) {
+              auto TiedArgUnmarked = TiedArg;
+              TiedArgUnmarked.ClearKill();
+              if (IsValidArg(TiedArgUnmarked)) {
+                const uint32_t TiedID = TiedArgUnmarked.ID().Value;
+                bool AliasesOtherArg = false;
+                for (int i = 0; i < NumArgs; ++i) {
+                  if (i == TiedIdx || IROp->Args[i].IsInvalid() || IROp->Args[i].IsImmediate()) {
+                    continue;
+                  }
+                  if (IROp->Args[i].ID().Value == TiedID) {
+                    AliasesOtherArg = true;
+                    break;
+                  }
+                }
+                if (!AliasesOtherArg && PreferredReg[TiedID].IsInvalid()) {
+                  Ref TiedNode = IR->GetNode(TiedArgUnmarked);
+                  const IROp_Header* TiedOp = IR->GetOp<IROp_Header>(TiedNode);
+                  const auto TiedClass = GetRegClassFromNode(TiedOp);
+                  const bool ClassMatches =
+                    (ValidPref.AsRegClass() == RegClass::GPRFixed && TiedClass == RegClass::GPR) ||
+                    (ValidPref.AsRegClass() == RegClass::FPRFixed && TiedClass == RegClass::FPR);
+                  const bool IsSRAOp = TiedOp->Op == OP_LOADREGISTER || TiedOp->Op == OP_LOADPF || TiedOp->Op == OP_LOADAF ||
+                                       TiedOp->Op == OP_ALLOCATEGPR || TiedOp->Op == OP_ALLOCATEGPRAFTER ||
+                                       TiedOp->Op == OP_ALLOCATEFPR;
+                  if (ClassMatches && !IsSRAOp) {
+                    PreferredReg[TiedID] = ValidPref;
+                    GetClass(ValidPref)->RegToSSA[ValidPref.Reg] = TiedNode;
+                    ChainedPreferredMask[ValidPref.Class] |= (1u << ValidPref.Reg);
+                  }
+                }
+              }
             }
           }
         }

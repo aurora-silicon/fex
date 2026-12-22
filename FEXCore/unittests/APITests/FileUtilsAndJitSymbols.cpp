@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT
+#include "Common/JitSymbols.h"
+
+#include <FEXCore/Utils/FileLoading.h>
+#include <FEXCore/Utils/FileUtils.h>
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+struct ScopedTempDir {
+  std::filesystem::path Path;
+  explicit ScopedTempDir(const char* Tag) {
+    Path = std::filesystem::temp_directory_path() / ("fex-fileutils-" + std::string(Tag) + "-" + std::to_string(getpid()));
+    std::error_code EC;
+    std::filesystem::remove_all(Path, EC);
+    std::filesystem::create_directories(Path);
+  }
+  ~ScopedTempDir() {
+    std::error_code EC;
+    std::filesystem::remove_all(Path, EC);
+  }
+};
+} // namespace
+
+TEST_CASE("FileUtils - WalkDirectory and RecursiveRemoveDirectory handle errors and symlinks safely") {
+  ScopedTempDir Root("tree");
+  const auto SubDir = Root.Path / "sub";
+  const auto ExternalDir = Root.Path / "external";
+  std::filesystem::create_directories(SubDir / "nested");
+  std::filesystem::create_directories(ExternalDir);
+  {
+    std::ofstream(SubDir / "file.txt") << "hello";
+    std::ofstream(SubDir / "nested" / "deep.txt") << "deep";
+    std::ofstream(ExternalDir / "keep.txt") << "must-survive";
+  }
+  std::filesystem::create_directory_symlink(ExternalDir, SubDir / "link_to_external");
+
+  std::vector<std::pair<std::string, bool>> Entries;
+  FEXCore::FileUtils::WalkDirectory(
+    SubDir.string(),
+    [](std::string_view Name, bool IsDir, const void* UserData) {
+      auto* Out = const_cast<std::vector<std::pair<std::string, bool>>*>(
+        static_cast<const std::vector<std::pair<std::string, bool>>*>(UserData));
+      Out->emplace_back(std::string(Name), IsDir);
+    },
+    &Entries);
+  std::sort(Entries.begin(), Entries.end());
+
+  REQUIRE(Entries.size() == 3);
+  CHECK(Entries[0] == std::pair<std::string, bool> {"file.txt", false});
+  CHECK(Entries[1] == std::pair<std::string, bool> {"link_to_external", false});
+  CHECK(Entries[2] == std::pair<std::string, bool> {"nested", true});
+
+  // Walking a regular file (ENOTDIR) or missing directory (ENOENT) must not invoke the callback or crash.
+  bool Invoked = false;
+  FEXCore::FileUtils::WalkDirectory(
+    (SubDir / "file.txt").string(),
+    [](std::string_view, bool, const void* UserData) { *const_cast<bool*>(static_cast<const bool*>(UserData)) = true; }, &Invoked);
+  CHECK_FALSE(Invoked);
+
+  // RecursiveRemoveDirectory must return false for a non-directory path (ENOTDIR) rather than continuing on fd == -1.
+  CHECK_FALSE(FEXCore::FileUtils::RecursiveRemoveDirectory(fextl::string((SubDir / "file.txt").string())));
+  CHECK(std::filesystem::exists(SubDir / "file.txt"));
+
+  // Removing SubDir removes the symlink itself without descending into ExternalDir.
+  CHECK(FEXCore::FileUtils::RecursiveRemoveDirectory(fextl::string(SubDir.string())));
+  CHECK_FALSE(std::filesystem::exists(SubDir));
+  CHECK(std::filesystem::exists(ExternalDir / "keep.txt"));
+
+  // Removing a non-existent directory succeeds cleanly.
+  CHECK(FEXCore::FileUtils::RecursiveRemoveDirectory(fextl::string(SubDir.string())));
+}
+
+TEST_CASE("JITSymbols - oversized entries, exact-fit entries, and time-threshold flushing") {
+  const uint32_t FakePID = static_cast<uint32_t>(getpid()) + 500000U;
+  const std::string MapPath = "/tmp/perf-" + std::to_string(FakePID) + ".map";
+  std::error_code EC;
+  std::filesystem::remove(MapPath, EC);
+
+  {
+    FEXCore::JITSymbols Syms;
+    Syms.InitFile(FakePID);
+    auto Buffer = FEXCore::JITSymbols::AllocateBuffer();
+    REQUIRE(Buffer != nullptr);
+
+    // 1. Oversized entry (> BUFFER_SIZE) must flush directly without recursing infinitely.
+    const std::string OversizedName(FEXCore::JITSymbolBuffer::BUFFER_SIZE + 128, 'A');
+    Syms.RegisterNamedRegion(Buffer.get(), reinterpret_cast<const void*>(0x1000), 0x40, OversizedName);
+
+    // 2. Entry whose formatted size equals BUFFER_SIZE exactly must not trigger infinite recursion.
+    const std::string Prefix = "0x2000 80 ";
+    const size_t ExactNameLen = FEXCore::JITSymbolBuffer::BUFFER_SIZE - Prefix.size() - 1;
+    const std::string ExactFitName(ExactNameLen, 'B');
+    Syms.RegisterNamedRegion(Buffer.get(), reinterpret_cast<const void*>(0x2000), 0x80, ExactFitName);
+    CHECK(Buffer->Offset == 0);
+
+    // 3. Time-based flush: with LastWrite older than MAXIMUM_THRESHOLD, a small entry must flush immediately.
+    Buffer->LastWrite = std::chrono::steady_clock::now() - std::chrono::milliseconds(500);
+    Syms.RegisterNamedRegion(Buffer.get(), reinterpret_cast<const void*>(0x3000), 0x20, "timed_flush_entry");
+    CHECK(Buffer->Offset == 0);
+
+    // 4. Oversized entry with Name + Offset overload when buffer already has pending data.
+    Buffer->LastWrite = std::chrono::steady_clock::now();
+    Syms.RegisterNamedRegion(Buffer.get(), reinterpret_cast<const void*>(0x4000), 0x10, "buffered_prefix");
+    CHECK(Buffer->Offset > 0);
+    const std::string OversizedSym(FEXCore::JITSymbolBuffer::BUFFER_SIZE + 64, 'C');
+    Syms.Register(Buffer.get(), reinterpret_cast<const void*>(0x5000), 0x30, OversizedSym, 0x10);
+    CHECK(Buffer->Offset == 0);
+  }
+
+  fextl::string Contents;
+  REQUIRE(FEXCore::FileLoading::LoadFile(Contents, fextl::string(MapPath)));
+  CHECK(Contents.find(fextl::string(64, 'A')) != fextl::string::npos);
+  CHECK(Contents.find(fextl::string(64, 'B')) != fextl::string::npos);
+  CHECK(Contents.find("timed_flush_entry") != fextl::string::npos);
+  CHECK(Contents.find("buffered_prefix") != fextl::string::npos);
+  CHECK(Contents.find(fextl::string(64, 'C')) != fextl::string::npos);
+
+  std::filesystem::remove(MapPath, EC);
+}

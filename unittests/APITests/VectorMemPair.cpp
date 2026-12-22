@@ -253,6 +253,10 @@ struct VectorMemPairEnv {
     HostFeatures.ProcessFeatures.SupportsSVE128 = false;
     HostFeatures.ProcessFeatures.SupportsSVE256 = false;
     HostFeatures.ProcessFeatures.SupportsAVX = true;
+    if (EnableVectorTSO) {
+      // Count immediate-offset LDR/STR Q encodings in the software TSO case.
+      HostFeatures.SupportsTSOImm9 = true;
+    }
 
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);

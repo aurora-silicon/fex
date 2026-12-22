@@ -13,10 +13,13 @@ foreach(TEST ${TESTS})
   catch_discover_tests(FEXCore_Tests_${TEST_NAME} TEST_SUFFIX ".${TEST_NAME}.FEXCore_Tests")
 endforeach()
 
-# LazyAFPEmitter derives from Arm64Emitter, whose layout includes disassembler state in this configuration.
+# LazyAFPEmitter and LoadConstant derive from Arm64Emitter, whose layout includes disassembler state in this configuration.
 if (ENABLE_VIXL_DISASSEMBLER)
   target_compile_definitions(FEXCore_Tests_LazyAFPEmitter PRIVATE VIXL_DISASSEMBLER=1)
+  target_compile_definitions(FEXCore_Tests_LoadConstant PRIVATE VIXL_DISASSEMBLER=1)
 endif()
+
+target_link_libraries(FEXCore_Tests_ConfigHelpers PRIVATE tiny-json::tiny-json)
 
 add_custom_target(fexcore_apitests
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/"

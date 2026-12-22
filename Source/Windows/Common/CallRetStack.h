@@ -4,6 +4,7 @@
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/WinSyncAndSHMHelpers.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 
 namespace FEX::Windows::CallRetStack {
@@ -19,36 +20,53 @@ struct CallRetStackInfo {
 };
 
 CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
-  uint64_t Base = reinterpret_cast<uint64_t>(Thread->CallRetStackBase);
-  // Leave some room from the base for the default location to allow for underflows without constant exceptions
-  return {Base - CALLRET_STACK_GUARD_SIZE, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + CALLRET_STACK_GUARD_SIZE,
-          Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4};
+  const auto Bounds = FEXCore::Utils::WinSyncSHM::ComputeCallRetStackBounds(
+    reinterpret_cast<uint64_t>(Thread->CallRetStackBase), FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, CALLRET_STACK_GUARD_SIZE);
+  return {Bounds.AllocationBase, Bounds.AllocationEnd, Bounds.DefaultLocation};
 }
 
 void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
   // Allocate the call-ret stack with 64 KB guard pages on both sides
   const size_t TotalAllocSize = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * CALLRET_STACK_GUARD_SIZE;
-  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, TotalAllocSize, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+  void* CallRetStackAlloc = ::VirtualAlloc(nullptr, TotalAllocSize, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+  if (!CallRetStackAlloc) {
+    ERROR_AND_DIE_FMT("Failed to reserve call-ret stack ({} bytes)", TotalAllocSize);
+  }
 
   FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc, TotalAllocSize);
   FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, TotalAllocSize, FEXCore::Allocator::THPControl::Disable);
 
-  Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + CALLRET_STACK_GUARD_SIZE);
-  ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
+  void* StackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + CALLRET_STACK_GUARD_SIZE);
+  if (!::VirtualAlloc(StackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE)) {
+    ::VirtualFree(CallRetStackAlloc, 0, MEM_RELEASE);
+    ERROR_AND_DIE_FMT("Failed to commit call-ret stack ({} bytes)", FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+  }
 
+  Thread->CallRetStackBase = StackBase;
   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
 }
 
 void DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
-  auto CallRetStackInfo = GetInfoThread(Thread);
-  ::VirtualFree(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase), 0, MEM_RELEASE);
+  if (!Thread->CallRetStackBase) {
+    return;
+  }
+  const auto Bounds = FEXCore::Utils::WinSyncSHM::ComputeCallRetStackBounds(
+    reinterpret_cast<uint64_t>(Thread->CallRetStackBase), FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, CALLRET_STACK_GUARD_SIZE);
+  Thread->CallRetStackBase = nullptr;
+  if (Bounds.Valid) {
+    ::VirtualFree(reinterpret_cast<void*>(Bounds.AllocationBase), 0, MEM_RELEASE);
+  }
 }
 
 bool HandleAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t& CallRetSPReg) {
-  auto CallRetStackInfo = GetInfoThread(Thread);
-  if (Address >= CallRetStackInfo.AllocationBase && Address < CallRetStackInfo.AllocationEnd) {
+  if (!Thread->CallRetStackBase) {
+    return false;
+  }
+  const auto Bounds = FEXCore::Utils::WinSyncSHM::ComputeCallRetStackBounds(
+    reinterpret_cast<uint64_t>(Thread->CallRetStackBase), FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, CALLRET_STACK_GUARD_SIZE);
+  if (Bounds.Valid && Address >= Bounds.AllocationBase && Address < Bounds.AllocationEnd) {
     LogMan::Msg::DFmt("Call-ret stack inbalance: {:X}", Address);
-    CallRetSPReg = CallRetStackInfo.DefaultLocation;
+    CallRetSPReg = Bounds.DefaultLocation;
     return true;
   }
   return false;

@@ -14,11 +14,14 @@ $end_info$
 #include "LinuxSyscalls/x64/Syscalls.h"
 
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/FDSelectCompat.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/X32FDIOFSHelpers.h>
 #include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <fcntl.h>
 #include <limits>
@@ -46,11 +49,29 @@ struct CpuStateFrame;
 }
 
 namespace FEX::HLE::x32 {
-// Used to ensure no bogus values are passed into readv/writev family syscalls.
-// This is mainly to sanitize vector sizing. It's fine for the bogus value
-// itself to pass into the syscall, since the kernel will handle it.
-static constexpr int SanitizeIOCount(int count) {
-  return std::max(0, count);
+// Validates an x86-32 iovec array count against Linux UIO_MAXIOV and safely copies
+// and converts the 32-bit iovec entries into host 64-bit iovec structs.
+static int32_t CopyGuestIovec32(const struct iovec32* GuestIov, uint64_t Count, fextl::vector<iovec>& HostOut) {
+  if (const int32_t Err = FEXCore::Utils::X32FDIOFS::ValidateIovCount(Count); Err != 0) {
+    return Err;
+  }
+  const size_t NumEntries = static_cast<size_t>(Count);
+  HostOut.clear();
+  if (NumEntries == 0) {
+    return 0;
+  }
+
+  static_assert(sizeof(FEXCore::Utils::X32FDIOFS::RawIovec32) == sizeof(struct iovec32));
+  fextl::vector<FEXCore::Utils::X32FDIOFS::RawIovec32> RawEntries(NumEntries);
+  if (!FaultSafeUserMemAccess::TryCopyFromUser(RawEntries.data(), GuestIov, NumEntries * sizeof(RawEntries[0]))) {
+    return -EFAULT;
+  }
+
+  HostOut.reserve(NumEntries);
+  for (const auto& Entry : RawEntries) {
+    HostOut.push_back(FEXCore::Utils::X32FDIOFS::ConvertRawIovec32(Entry));
+  }
+  return 0;
 }
 
 #ifdef ARCHITECTURE_x86_64
@@ -166,77 +187,155 @@ auto fcntl32Handler = [](FEXCore::Core::CpuStateFrame* Frame, int fd, int cmd, u
   return fcntlHandler(Frame, fd, cmd, arg);
 };
 
-// Helper for select implementations
-static void SetHostFDSet(uint32_t nfds, uint32_t NumWords, const fd_set32* Guest, fd_set* Host) {
-  FaultSafeUserMemAccess::VerifyIsReadable(Guest, sizeof(fd_set32) * NumWords);
+static inline bool FaultSafeCopyFromUser(void* Dest, const void* Src, size_t Size) {
+  return FaultSafeUserMemAccess::TryCopyFromUser(Dest, Src, Size);
+}
 
-  for (uint32_t i = 0; i < NumWords; ++i) {
-    const uint32_t FD = Guest[i];
-    const uint32_t Rem = nfds - (i * 32);
-    for (uint32_t j = 0; j < 32 && j < Rem; ++j) {
-      if ((FD >> j) & 1) {
-        FD_SET(i * 32 + j, Host);
+static inline bool FaultSafeCopyToUser(void* Dest, const void* Src, size_t Size) {
+  return FaultSafeUserMemAccess::TryCopyToUser(Dest, Src, Size);
+}
+
+struct GuestFDSet32Buffer {
+  static constexpr size_t StackWords = 32; // 1024 bits (FD_SETSIZE)
+  std::array<uint32_t, StackWords> StackStorage {};
+  fextl::vector<uint32_t> HeapStorage;
+  uint32_t* DataPtr {};
+
+  uint32_t* Allocate(size_t GuestWords) {
+    if (GuestWords == 0) {
+      DataPtr = nullptr;
+    } else if (GuestWords <= StackWords) {
+      DataPtr = StackStorage.data();
+    } else {
+      HeapStorage.resize(GuestWords);
+      DataPtr = HeapStorage.data();
+    }
+    return DataPtr;
+  }
+};
+
+// Shared helper for 32-bit select, _newselect, pselect6, and pselect6_time64.
+static int64_t RunPSelect32(int nfds, fd_set32* readfds, fd_set32* writefds, fd_set32* exceptfds, struct timespec* timeout,
+                            const sigset_argpack32* sigmaskpack) {
+  if (nfds < 0) {
+    return -EINVAL;
+  }
+
+  const int ClampedNFDs = FEXCore::Utils::FDSelect::ClampSelectNFDs(nfds);
+  const size_t GuestWords = FEXCore::Utils::FDSelect::ComputeFDSet32Words(ClampedNFDs);
+  const size_t GuestBytes = GuestWords * sizeof(fd_set32);
+
+  GuestFDSet32Buffer GuestReadCopy {};
+  GuestFDSet32Buffer GuestWriteCopy {};
+  GuestFDSet32Buffer GuestExceptCopy {};
+  FEXCore::Utils::FDSelect::HostFDSetBuffer HostRead {};
+  FEXCore::Utils::FDSelect::HostFDSetBuffer HostWrite {};
+  FEXCore::Utils::FDSelect::HostFDSetBuffer HostExcept {};
+
+  if (readfds && GuestBytes > 0) {
+    uint32_t* Copy = GuestReadCopy.Allocate(GuestWords);
+    if (!FaultSafeCopyFromUser(Copy, readfds, GuestBytes)) {
+      return -EFAULT;
+    }
+    FEXCore::Utils::FDSelect::ConvertGuest32FDSetToHost(ClampedNFDs, Copy, HostRead);
+  }
+  if (writefds && GuestBytes > 0) {
+    uint32_t* Copy = GuestWriteCopy.Allocate(GuestWords);
+    if (!FaultSafeCopyFromUser(Copy, writefds, GuestBytes)) {
+      return -EFAULT;
+    }
+    FEXCore::Utils::FDSelect::ConvertGuest32FDSetToHost(ClampedNFDs, Copy, HostWrite);
+  }
+  if (exceptfds && GuestBytes > 0) {
+    uint32_t* Copy = GuestExceptCopy.Allocate(GuestWords);
+    if (!FaultSafeCopyFromUser(Copy, exceptfds, GuestBytes)) {
+      return -EFAULT;
+    }
+    FEXCore::Utils::FDSelect::ConvertGuest32FDSetToHost(ClampedNFDs, Copy, HostExcept);
+  }
+
+  uint64_t GuestMask {};
+  const uint64_t* SigmaskPtr = nullptr;
+  size_t SigsetSize = 0;
+
+  if (sigmaskpack) {
+    struct SigsetArgpack32Snapshot {
+      uint32_t sigset;
+      compat_size_t size;
+    };
+    static_assert(sizeof(SigsetArgpack32Snapshot) == sizeof(sigset_argpack32));
+    SigsetArgpack32Snapshot Pack {};
+    if (!FaultSafeCopyFromUser(&Pack, sigmaskpack, sizeof(Pack))) {
+      return -EFAULT;
+    }
+    if (Pack.sigset) {
+      if (Pack.size != sizeof(uint64_t)) {
+        return -EINVAL;
+      }
+      if (!FaultSafeCopyFromUser(&GuestMask, reinterpret_cast<const void*>(static_cast<uintptr_t>(Pack.sigset)), sizeof(GuestMask))) {
+        return -EFAULT;
+      }
+      SigmaskPtr = &GuestMask;
+      SigsetSize = Pack.size;
+    }
+  }
+
+  const int64_t Result = FEXCore::Utils::FDSelect::InvokeHostPSelect6(
+    SYSCALL_DEF(pselect6), ClampedNFDs, (readfds && GuestBytes > 0) ? &HostRead : nullptr,
+    (writefds && GuestBytes > 0) ? &HostWrite : nullptr, (exceptfds && GuestBytes > 0) ? &HostExcept : nullptr, timeout, SigmaskPtr,
+    SigsetSize);
+
+  if (Result >= 0 && GuestBytes > 0) {
+    if (readfds) {
+      FEXCore::Utils::FDSelect::ConvertHostFDSetToGuest32(ClampedNFDs, HostRead, GuestReadCopy.DataPtr);
+      if (!FaultSafeCopyToUser(readfds, GuestReadCopy.DataPtr, GuestBytes)) {
+        return -EFAULT;
+      }
+    }
+    if (writefds) {
+      FEXCore::Utils::FDSelect::ConvertHostFDSetToGuest32(ClampedNFDs, HostWrite, GuestWriteCopy.DataPtr);
+      if (!FaultSafeCopyToUser(writefds, GuestWriteCopy.DataPtr, GuestBytes)) {
+        return -EFAULT;
+      }
+    }
+    if (exceptfds) {
+      FEXCore::Utils::FDSelect::ConvertHostFDSetToGuest32(ClampedNFDs, HostExcept, GuestExceptCopy.DataPtr);
+      if (!FaultSafeCopyToUser(exceptfds, GuestExceptCopy.DataPtr, GuestBytes)) {
+        return -EFAULT;
       }
     }
   }
-}
-static void SetGuestFDSet(uint32_t nfds, uint32_t NumWords, const fd_set& Host, fd_set32* Guest) {
-  FaultSafeUserMemAccess::VerifyIsWritable(Guest, sizeof(fd_set32) * NumWords);
 
-  for (uint32_t i = 0; i < nfds; ++i) {
-    if (FD_ISSET(i, &Host)) {
-      Guest[i / 32] |= 1 << (i & 31);
-    } else {
-      Guest[i / 32] &= ~(1 << (i & 31));
-    }
-  }
+  return Result;
 }
 
 auto selectHandler = [](FEXCore::Core::CpuStateFrame* Frame, int nfds, fd_set32* readfds, fd_set32* writefds, fd_set32* exceptfds,
                         struct timeval32* timeout) -> uint64_t {
-  struct timeval tp64 {};
+  struct timespec ts64 {};
+  struct timespec* ts_ptr = nullptr;
   if (timeout) {
-    FaultSafeUserMemAccess::VerifyIsReadable(timeout, sizeof(*timeout));
-    tp64 = *timeout;
+    struct timeval tv_zero {};
+    struct timeval32 tv32 {tv_zero};
+    if (!FaultSafeCopyFromUser(&tv32, timeout, sizeof(tv32))) {
+      return -EFAULT;
+    }
+    struct timeval tv64 = tv32;
+    if (!FEXCore::Utils::FDSelect::TimevalToTimespec(tv64, ts64)) {
+      return -EINVAL;
+    }
+    ts_ptr = &ts64;
   }
 
-  fd_set Host_readfds;
-  fd_set Host_writefds;
-  fd_set Host_exceptfds;
-  FD_ZERO(&Host_readfds);
-  FD_ZERO(&Host_writefds);
-  FD_ZERO(&Host_exceptfds);
-
-  // Round up to the full 32bit word
-  const uint32_t NumWords = FEXCore::AlignUp(nfds, 32) / 32;
-
-  if (readfds) {
-    SetHostFDSet(nfds, NumWords, readfds, &Host_readfds);
+  const int64_t Result = RunPSelect32(nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
+  if (timeout && (Result >= 0 || Result == -EINTR)) {
+    struct timeval RemTV {};
+    RemTV.tv_sec = ts64.tv_sec;
+    RemTV.tv_usec = ts64.tv_nsec / 1'000;
+    struct timeval32 RemTV32 {RemTV};
+    // Write to user memory can fail if timeout is read-only; kernel ignores this.
+    (void)FaultSafeCopyToUser(timeout, &RemTV32, sizeof(RemTV32));
   }
-  if (writefds) {
-    SetHostFDSet(nfds, NumWords, writefds, &Host_writefds);
-  }
-  if (exceptfds) {
-    SetHostFDSet(nfds, NumWords, exceptfds, &Host_exceptfds);
-  }
-
-  uint64_t Result = ::select(nfds, readfds ? &Host_readfds : nullptr, writefds ? &Host_writefds : nullptr,
-                             exceptfds ? &Host_exceptfds : nullptr, timeout ? &tp64 : nullptr);
-  if (readfds) {
-    SetGuestFDSet(nfds, NumWords, Host_readfds, readfds);
-  }
-  if (writefds) {
-    SetGuestFDSet(nfds, NumWords, Host_writefds, writefds);
-  }
-  if (exceptfds) {
-    SetGuestFDSet(nfds, NumWords, Host_exceptfds, exceptfds);
-  }
-
-  if (timeout) {
-    FaultSafeUserMemAccess::VerifyIsWritable(timeout, sizeof(*timeout));
-    *timeout = tp64;
-  }
-  SYSCALL_ERRNO();
+  return static_cast<uint64_t>(Result);
 };
 
 void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
@@ -248,7 +347,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                               struct timespec* timed_ptr {};
                               if (timeout_ts) {
                                 struct timespec32 timeout {};
-                                if (FaultSafeUserMemAccess::CopyFromUser(&timeout, timeout_ts, sizeof(timeout)) == EFAULT) {
+                                if (!FaultSafeCopyFromUser(&timeout, timeout_ts, sizeof(timeout))) {
                                   return -EFAULT;
                                 }
 
@@ -262,10 +361,9 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                 struct timespec32 timeout {};
                                 timeout = tp64;
 
-                                if (FaultSafeUserMemAccess::CopyToUser(timeout_ts, &timeout, sizeof(timeout)) == EFAULT) {
-                                  // Write to user memory failed, this can occur if the timeout is defined in read-only memory.
-                                  // This is okay to happen, kernel continues happily.
-                                }
+                                // Write to user memory failed, this can occur if the timeout is defined in read-only memory.
+                                // This is okay to happen, kernel continues happily.
+                                (void)FaultSafeCopyToUser(timeout_ts, &timeout, sizeof(timeout));
                               }
 
                               SYSCALL_ERRNO();
@@ -292,9 +390,11 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       SYSCALL_ERRNO();
     });
 
-  REGISTER_SYSCALL_IMPL_X32(readv, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, int iovcnt) -> uint64_t {
-    FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-    fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+  REGISTER_SYSCALL_IMPL_X32(readv, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, int32_t iovcnt) -> uint64_t {
+    fextl::vector<iovec> Host_iovec;
+    if (const int32_t Err = CopyGuestIovec32(iov, static_cast<uint32_t>(iovcnt), Host_iovec); Err != 0) {
+      return static_cast<uint64_t>(Err);
+    }
     if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsReadv(fd, Host_iovec.data(), iovcnt)) {
       return static_cast<uint64_t>(*Res);
     }
@@ -302,9 +402,11 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
     SYSCALL_ERRNO();
   });
 
-  REGISTER_SYSCALL_IMPL_X32(writev, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, int iovcnt) -> uint64_t {
-    FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-    fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+  REGISTER_SYSCALL_IMPL_X32(writev, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, int32_t iovcnt) -> uint64_t {
+    fextl::vector<iovec> Host_iovec;
+    if (const int32_t Err = CopyGuestIovec32(iov, static_cast<uint32_t>(iovcnt), Host_iovec); Err != 0) {
+      return static_cast<uint64_t>(Err);
+    }
     uint64_t Result = ::writev(fd, Host_iovec.data(), iovcnt);
     SYSCALL_ERRNO();
   });
@@ -463,7 +565,9 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X32(fstatfs64, [](FEXCore::Core::CpuStateFrame* Frame, int fd, size_t sz, struct statfs64_32* buf) -> uint64_t {
-    LOGMAN_THROW_A_FMT(sz == sizeof(struct statfs64_32), "This needs to match");
+    if (sz != sizeof(struct statfs64_32)) {
+      return -EINVAL;
+    }
 
     struct statfs64 host_stat;
     uint64_t Result = ::fstatfs64(fd, &host_stat);
@@ -476,7 +580,9 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X32(statfs64, [](FEXCore::Core::CpuStateFrame* Frame, const char* path, size_t sz, struct statfs64_32* buf) -> uint64_t {
-    LOGMAN_THROW_A_FMT(sz == sizeof(struct statfs64_32), "This needs to match");
+    if (sz != sizeof(struct statfs64_32)) {
+      return -EINVAL;
+    }
 
     struct statfs host_stat;
     uint64_t Result = FEX::HLE::_SyscallHandler->FM.Statfs(path, &host_stat);
@@ -525,34 +631,43 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(
     preadv, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, uint32_t iovcnt, uint32_t pos_low, uint32_t pos_high) -> uint64_t {
-      FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-      fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
-      const off_t Offset = static_cast<off_t>((uint64_t(pos_high) << 32) | pos_low);
+      fextl::vector<iovec> Host_iovec;
+      if (const int32_t Err = CopyGuestIovec32(iov, iovcnt, Host_iovec); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
+      const unsigned long HostOffset = FEXCore::Utils::FDSelect::Pack64BitSyscallOffset(pos_low, pos_high);
+      const off_t Offset = static_cast<off_t>(HostOffset);
       if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv(fd, Host_iovec.data(), iovcnt, Offset)) {
         return static_cast<uint64_t>(*Res);
       }
 
-      uint64_t Result = ::syscall(SYSCALL_DEF(preadv), fd, Host_iovec.data(), iovcnt, pos_low, pos_high);
+      uint64_t Result = ::syscall(SYSCALL_DEF(preadv), fd, Host_iovec.data(), iovcnt, HostOffset, 0UL);
       SYSCALL_ERRNO();
     });
 
   REGISTER_SYSCALL_IMPL_X32(
     pwritev, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, uint32_t iovcnt, uint32_t pos_low, uint32_t pos_high) -> uint64_t {
-      FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-      fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+      fextl::vector<iovec> Host_iovec;
+      if (const int32_t Err = CopyGuestIovec32(iov, iovcnt, Host_iovec); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
+      const unsigned long HostOffset = FEXCore::Utils::FDSelect::Pack64BitSyscallOffset(pos_low, pos_high);
 
-      uint64_t Result = ::syscall(SYSCALL_DEF(pwritev), fd, Host_iovec.data(), iovcnt, pos_low, pos_high);
+      uint64_t Result = ::syscall(SYSCALL_DEF(pwritev), fd, Host_iovec.data(), iovcnt, HostOffset, 0UL);
       SYSCALL_ERRNO();
     });
 
   REGISTER_SYSCALL_IMPL_X32(process_vm_readv,
                             [](FEXCore::Core::CpuStateFrame* Frame, pid_t pid, const struct iovec32* local_iov, unsigned long liovcnt,
                                const struct iovec32* remote_iov, unsigned long riovcnt, unsigned long flags) -> uint64_t {
-                              FaultSafeUserMemAccess::VerifyIsReadable(local_iov, sizeof(struct iovec32) * SanitizeIOCount(liovcnt));
-                              FaultSafeUserMemAccess::VerifyIsReadable(remote_iov, sizeof(struct iovec32) * SanitizeIOCount(riovcnt));
-
-                              fextl::vector<iovec> Host_local_iovec(local_iov, local_iov + SanitizeIOCount(liovcnt));
-                              fextl::vector<iovec> Host_remote_iovec(remote_iov, remote_iov + SanitizeIOCount(riovcnt));
+                              fextl::vector<iovec> Host_local_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(local_iov, liovcnt, Host_local_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
+                              fextl::vector<iovec> Host_remote_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(remote_iov, riovcnt, Host_remote_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
 
                               uint64_t Result =
                                 ::process_vm_readv(pid, Host_local_iovec.data(), liovcnt, Host_remote_iovec.data(), riovcnt, flags);
@@ -562,11 +677,14 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(process_vm_writev,
                             [](FEXCore::Core::CpuStateFrame* Frame, pid_t pid, const struct iovec32* local_iov, unsigned long liovcnt,
                                const struct iovec32* remote_iov, unsigned long riovcnt, unsigned long flags) -> uint64_t {
-                              FaultSafeUserMemAccess::VerifyIsReadable(local_iov, sizeof(struct iovec32) * SanitizeIOCount(liovcnt));
-                              FaultSafeUserMemAccess::VerifyIsReadable(remote_iov, sizeof(struct iovec32) * SanitizeIOCount(riovcnt));
-
-                              fextl::vector<iovec> Host_local_iovec(local_iov, local_iov + SanitizeIOCount(liovcnt));
-                              fextl::vector<iovec> Host_remote_iovec(remote_iov, remote_iov + SanitizeIOCount(riovcnt));
+                              fextl::vector<iovec> Host_local_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(local_iov, liovcnt, Host_local_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
+                              fextl::vector<iovec> Host_remote_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(remote_iov, riovcnt, Host_remote_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
 
                               uint64_t Result =
                                 ::process_vm_writev(pid, Host_local_iovec.data(), liovcnt, Host_remote_iovec.data(), riovcnt, flags);
@@ -576,25 +694,31 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(preadv2,
                             [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, uint32_t iovcnt, uint32_t pos_low,
                                uint32_t pos_high, int flags) -> uint64_t {
-                              FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-                              fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
-                              const off_t Offset = static_cast<off_t>((uint64_t(pos_high) << 32) | pos_low);
+                              fextl::vector<iovec> Host_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(iov, iovcnt, Host_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
+                              const unsigned long HostOffset = FEXCore::Utils::FDSelect::Pack64BitSyscallOffset(pos_low, pos_high);
+                              const off_t Offset = static_cast<off_t>(HostOffset);
                               if (auto Res = FEX::HLE::_SyscallHandler->FM.GetEmulatedFDManager().ProcMapsPreadv2(
                                     fd, Host_iovec.data(), iovcnt, Offset, flags)) {
                                 return static_cast<uint64_t>(*Res);
                               }
 
-                              uint64_t Result = ::syscall(SYSCALL_DEF(preadv2), fd, Host_iovec.data(), iovcnt, pos_low, pos_high, flags);
+                              uint64_t Result = ::syscall(SYSCALL_DEF(preadv2), fd, Host_iovec.data(), iovcnt, HostOffset, 0UL, flags);
                               SYSCALL_ERRNO();
                             });
 
   REGISTER_SYSCALL_IMPL_X32(pwritev2,
                             [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, uint32_t iovcnt, uint32_t pos_low,
                                uint32_t pos_high, int flags) -> uint64_t {
-                              FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(iovcnt));
-                              fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(iovcnt));
+                              fextl::vector<iovec> Host_iovec;
+                              if (const int32_t Err = CopyGuestIovec32(iov, iovcnt, Host_iovec); Err != 0) {
+                                return static_cast<uint64_t>(Err);
+                              }
+                              const unsigned long HostOffset = FEXCore::Utils::FDSelect::Pack64BitSyscallOffset(pos_low, pos_high);
 
-                              uint64_t Result = ::syscall(SYSCALL_DEF(pwritev2), fd, Host_iovec.data(), iovcnt, pos_low, pos_high, flags);
+                              uint64_t Result = ::syscall(SYSCALL_DEF(pwritev2), fd, Host_iovec.data(), iovcnt, HostOffset, 0UL, flags);
                               SYSCALL_ERRNO();
                             });
 
@@ -635,7 +759,22 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X32(select, [](FEXCore::Core::CpuStateFrame* Frame, compat_select_args* arg) -> uint64_t {
-    return selectHandler(Frame, arg->nfds, arg->readfds, arg->writefds, arg->exceptfds, arg->timeout);
+    struct SelectArgsSnapshot {
+      int nfds;
+      uint32_t readfds;
+      uint32_t writefds;
+      uint32_t exceptfds;
+      uint32_t timeout;
+    };
+    static_assert(sizeof(SelectArgsSnapshot) == sizeof(compat_select_args));
+    SelectArgsSnapshot Args {};
+    if (!FaultSafeCopyFromUser(&Args, arg, sizeof(Args))) {
+      return -EFAULT;
+    }
+    return selectHandler(Frame, Args.nfds, reinterpret_cast<fd_set32*>(static_cast<uintptr_t>(Args.readfds)),
+                         reinterpret_cast<fd_set32*>(static_cast<uintptr_t>(Args.writefds)),
+                         reinterpret_cast<fd_set32*>(static_cast<uintptr_t>(Args.exceptfds)),
+                         reinterpret_cast<struct timeval32*>(static_cast<uintptr_t>(Args.timeout)));
   });
 
   REGISTER_SYSCALL_IMPL_X32(_newselect, selectHandler);
@@ -644,64 +783,24 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                             [](FEXCore::Core::CpuStateFrame* Frame, int nfds, fd_set32* readfds, fd_set32* writefds, fd_set32* exceptfds,
                                timespec32* timeout, compat_ptr<sigset_argpack32> sigmaskpack) -> uint64_t {
                               struct timespec tp64 {};
+                              struct timespec* tp_ptr = nullptr;
                               if (timeout) {
-                                FaultSafeUserMemAccess::VerifyIsReadable(timeout, sizeof(*timeout));
-                                tp64 = *timeout;
-                              }
-
-                              fd_set Host_readfds;
-                              fd_set Host_writefds;
-                              fd_set Host_exceptfds;
-                              sigset_t HostSet {};
-
-                              FD_ZERO(&Host_readfds);
-                              FD_ZERO(&Host_writefds);
-                              FD_ZERO(&Host_exceptfds);
-                              sigemptyset(&HostSet);
-
-                              // Round up to the full 32bit word
-                              const uint32_t NumWords = FEXCore::AlignUp(nfds, 32) / 32;
-
-                              if (readfds) {
-                                SetHostFDSet(nfds, NumWords, readfds, &Host_readfds);
-                              }
-                              if (writefds) {
-                                SetHostFDSet(nfds, NumWords, writefds, &Host_writefds);
-                              }
-                              if (exceptfds) {
-                                SetHostFDSet(nfds, NumWords, exceptfds, &Host_exceptfds);
-                              }
-
-                              FaultSafeUserMemAccess::VerifyIsReadableOrNull(sigmaskpack, sizeof(*sigmaskpack));
-                              if (sigmaskpack && sigmaskpack->sigset) {
-                                FaultSafeUserMemAccess::VerifyIsReadable(sigmaskpack->sigset, sizeof(*sigmaskpack->sigset));
-                                uint64_t* sigmask = sigmaskpack->sigset;
-                                size_t sigsetsize = sigmaskpack->size;
-                                for (int32_t i = 0; i < (sigsetsize * 8); ++i) {
-                                  if (*sigmask & (1ULL << i)) {
-                                    sigaddset(&HostSet, i + 1);
-                                  }
+                                struct timespec32 ts32 {};
+                                if (!FaultSafeCopyFromUser(&ts32, timeout, sizeof(ts32))) {
+                                  return -EFAULT;
                                 }
+                                tp64 = ts32;
+                                tp_ptr = &tp64;
                               }
 
-                              uint64_t Result = ::pselect(nfds, readfds ? &Host_readfds : nullptr, writefds ? &Host_writefds : nullptr,
-                                                          exceptfds ? &Host_exceptfds : nullptr, timeout ? &tp64 : nullptr, &HostSet);
-
-                              if (readfds) {
-                                SetGuestFDSet(nfds, NumWords, Host_readfds, readfds);
+                              const int64_t Result = RunPSelect32(nfds, readfds, writefds, exceptfds, tp_ptr, sigmaskpack);
+                              if (timeout && (Result >= 0 || Result == -EINTR)) {
+                                struct timespec32 RemTS32 {};
+                                RemTS32 = tp64;
+                                // Write to user memory can fail if timeout is read-only; kernel ignores this.
+                                (void)FaultSafeCopyToUser(timeout, &RemTS32, sizeof(RemTS32));
                               }
-                              if (writefds) {
-                                SetGuestFDSet(nfds, NumWords, Host_writefds, writefds);
-                              }
-                              if (exceptfds) {
-                                SetGuestFDSet(nfds, NumWords, Host_exceptfds, exceptfds);
-                              }
-
-                              if (timeout) {
-                                FaultSafeUserMemAccess::VerifyIsWritable(timeout, sizeof(*timeout));
-                                *timeout = tp64;
-                              }
-                              SYSCALL_ERRNO();
+                              return static_cast<uint64_t>(Result);
                             });
 
   REGISTER_SYSCALL_IMPL_X32(
@@ -723,13 +822,15 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(timerfd_settime,
                             [](FEXCore::Core::CpuStateFrame* Frame, int fd, int flags, const FEX::HLE::x32::old_itimerspec32* new_value,
                                FEX::HLE::x32::old_itimerspec32* old_value) -> uint64_t {
+                              SYSCALL_EFAULT_IF_NULL(new_value);
+                              FaultSafeUserMemAccess::VerifyIsReadable(new_value, sizeof(*new_value));
+
                               struct itimerspec new_value_host {};
                               struct itimerspec old_value_host {};
                               struct itimerspec* old_value_host_p {};
 
                               new_value_host = *new_value;
                               if (old_value) {
-                                FaultSafeUserMemAccess::VerifyIsReadable(old_value, sizeof(*old_value));
                                 old_value_host_p = &old_value_host;
                               }
 
@@ -759,67 +860,48 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X32(pselect6_time64,
                             [](FEXCore::Core::CpuStateFrame* Frame, int nfds, fd_set32* readfds, fd_set32* writefds, fd_set32* exceptfds,
                                struct timespec* timeout, compat_ptr<sigset_argpack32> sigmaskpack) -> uint64_t {
-                              fd_set Host_readfds;
-                              fd_set Host_writefds;
-                              fd_set Host_exceptfds;
-                              sigset_t HostSet {};
-
-                              FD_ZERO(&Host_readfds);
-                              FD_ZERO(&Host_writefds);
-                              FD_ZERO(&Host_exceptfds);
-                              sigemptyset(&HostSet);
-
-                              // Round up to the full 32bit word
-                              const uint32_t NumWords = FEXCore::AlignUp(nfds, 32) / 32;
-
-                              if (readfds) {
-                                SetHostFDSet(nfds, NumWords, readfds, &Host_readfds);
-                              }
-                              if (writefds) {
-                                SetHostFDSet(nfds, NumWords, writefds, &Host_writefds);
-                              }
-                              if (exceptfds) {
-                                SetHostFDSet(nfds, NumWords, exceptfds, &Host_exceptfds);
-                              }
-
-                              FaultSafeUserMemAccess::VerifyIsReadableOrNull(sigmaskpack, sizeof(*sigmaskpack));
-                              if (sigmaskpack && sigmaskpack->sigset) {
-                                FaultSafeUserMemAccess::VerifyIsReadable(sigmaskpack->sigset, sizeof(*sigmaskpack->sigset));
-                                uint64_t* sigmask = sigmaskpack->sigset;
-                                size_t sigsetsize = sigmaskpack->size;
-                                for (int32_t i = 0; i < (sigsetsize * 8); ++i) {
-                                  if (*sigmask & (1ULL << i)) {
-                                    sigaddset(&HostSet, i + 1);
-                                  }
+                              struct timespec tp64 {};
+                              struct timespec* tp_ptr = nullptr;
+                              if (timeout) {
+                                if (!FaultSafeCopyFromUser(&tp64, timeout, sizeof(tp64))) {
+                                  return -EFAULT;
                                 }
+                                tp_ptr = &tp64;
                               }
 
-                              uint64_t Result = ::pselect(nfds, readfds ? &Host_readfds : nullptr, writefds ? &Host_writefds : nullptr,
-                                                          exceptfds ? &Host_exceptfds : nullptr, timeout, &HostSet);
-
-                              if (readfds) {
-                                SetGuestFDSet(nfds, NumWords, Host_readfds, readfds);
+                              const int64_t Result = RunPSelect32(nfds, readfds, writefds, exceptfds, tp_ptr, sigmaskpack);
+                              if (timeout && (Result >= 0 || Result == -EINTR)) {
+                                // Write to user memory can fail if timeout is read-only; kernel ignores this.
+                                (void)FaultSafeCopyToUser(timeout, &tp64, sizeof(tp64));
                               }
-                              if (writefds) {
-                                SetGuestFDSet(nfds, NumWords, Host_writefds, writefds);
-                              }
-                              if (exceptfds) {
-                                SetGuestFDSet(nfds, NumWords, Host_exceptfds, exceptfds);
-                              }
-
-                              SYSCALL_ERRNO();
+                              return static_cast<uint64_t>(Result);
                             });
 
   REGISTER_SYSCALL_IMPL_X32(sendfile, [](FEXCore::Core::CpuStateFrame* Frame, int out_fd, int in_fd, compat_off_t* offset, size_t count) -> uint64_t {
+    static_assert(sizeof(compat_off_t) == sizeof(int32_t));
     off_t Local {};
     off_t* Local_p {};
+    size_t EffectiveCount = count;
     if (offset) {
+      int32_t GuestOffset {};
+      if (!FaultSafeCopyFromUser(&GuestOffset, offset, sizeof(GuestOffset))) {
+        return -EFAULT;
+      }
+      if (const int32_t Err = FEXCore::Utils::X32FDIOFS::ClampSendfile32Count(GuestOffset, count, EffectiveCount); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
+      Local = GuestOffset;
       Local_p = &Local;
-      Local = *offset;
     }
-    uint64_t Result = ::sendfile(out_fd, in_fd, Local_p, count);
+    uint64_t Result = ::sendfile(out_fd, in_fd, Local_p, EffectiveCount);
     if (Result != -1 && offset) {
-      *offset = static_cast<compat_off_t>(Local);
+      int32_t UpdatedGuestOffset {};
+      if (const int32_t Err = FEXCore::Utils::X32FDIOFS::CheckSendfile32ResultOffset(Local, UpdatedGuestOffset); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
+      if (!FaultSafeCopyToUser(offset, &UpdatedGuestOffset, sizeof(UpdatedGuestOffset))) {
+        return -EFAULT;
+      }
     }
     SYSCALL_ERRNO();
   });
@@ -871,14 +953,16 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(
     vmsplice, [](FEXCore::Core::CpuStateFrame* Frame, int fd, const struct iovec32* iov, unsigned long nr_segs, unsigned int flags) -> uint64_t {
-      FaultSafeUserMemAccess::VerifyIsReadable(iov, sizeof(struct iovec32) * SanitizeIOCount(nr_segs));
-      fextl::vector<iovec> Host_iovec(iov, iov + SanitizeIOCount(nr_segs));
+      fextl::vector<iovec> Host_iovec;
+      if (const int32_t Err = CopyGuestIovec32(iov, nr_segs, Host_iovec); Err != 0) {
+        return static_cast<uint64_t>(Err);
+      }
       uint64_t Result = ::vmsplice(fd, Host_iovec.data(), nr_segs, flags);
       SYSCALL_ERRNO();
     });
 
   REGISTER_SYSCALL_IMPL_X32(ftruncate, [](FEXCore::Core::CpuStateFrame* Frame, int fd, compat_off_t length) -> uint64_t {
-    uint64_t Result = ::syscall(SYSCALL_DEF(ftruncate), fd, static_cast<int64_t>(length));
+    uint64_t Result = ::syscall(SYSCALL_DEF(ftruncate), fd, static_cast<int64_t>(static_cast<int32_t>(length)));
     SYSCALL_ERRNO();
   });
 }

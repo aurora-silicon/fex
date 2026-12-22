@@ -7,11 +7,13 @@
 #include <cstdio>
 #include <cstdint>
 #include <cerrno>
+#include <ntstatus.h>
 #include <winternl.h>
 #include <windows.h>
 #include <processenv.h>
 #include <wine/debug.h>
 #include "../Priv.h"
+#include <FEXCore/Utils/WinCRTIOHelpers.h>
 
 namespace {
 ULONG CreateDispositionToNT(DWORD Disposition) {
@@ -23,17 +25,6 @@ ULONG CreateDispositionToNT(DWORD Disposition) {
   case OPEN_EXISTING: return FILE_OPEN;
   default: UNIMPLEMENTED();
   }
-}
-
-ULONG OpenFlagsToNT(DWORD Flags) {
-  ULONG NTFlags = 0;
-  NTFlags |= (Flags & FILE_FLAG_BACKUP_SEMANTICS) ? FILE_OPEN_FOR_BACKUP_INTENT : 0;
-  NTFlags |= (Flags & FILE_FLAG_DELETE_ON_CLOSE) ? FILE_DELETE_ON_CLOSE : 0;
-  NTFlags |= (Flags & FILE_FLAG_NO_BUFFERING) ? FILE_NO_INTERMEDIATE_BUFFERING : 0;
-  NTFlags |= (Flags & FILE_FLAG_RANDOM_ACCESS) ? FILE_RANDOM_ACCESS : 0;
-  NTFlags |= (Flags & FILE_FLAG_SEQUENTIAL_SCAN) ? FILE_SEQUENTIAL_ONLY : 0;
-  NTFlags |= (Flags & FILE_FLAG_WRITE_THROUGH) ? FILE_WRITE_THROUGH : 0;
-  return NTFlags;
 }
 
 FILE_INFORMATION_CLASS FileInfoClassToNT(FILE_INFO_BY_HANDLE_CLASS InformationClass) {
@@ -131,17 +122,35 @@ DLLEXPORT_FUNC(HANDLE, CreateFileW,
   OBJECT_ATTRIBUTES ObjAttributes;
   InitializeObjectAttributes(&ObjAttributes, &*NTPath, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 
-  HANDLE Handle;
-  IO_STATUS_BLOCK IOSB;
-  NTSTATUS Status =
-    NtCreateFile(&Handle, dwDesiredAccess | GENERIC_READ | SYNCHRONIZE, &ObjAttributes, &IOSB, nullptr, OpenFlagsToNT(dwFlagsAndAttributes),
-                 dwShareMode, CreateDispositionToNT(dwCreationDisposition), FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+  static_assert(FEXCore::WinCRTIO::WIN_FILE_READ_ATTRIBUTES == static_cast<uint32_t>(FILE_READ_ATTRIBUTES));
+  static_assert(FEXCore::WinCRTIO::WIN_DELETE == static_cast<uint32_t>(DELETE));
+  static_assert(FEXCore::WinCRTIO::WIN_SYNCHRONIZE == static_cast<uint32_t>(SYNCHRONIZE));
+  static_assert(FEXCore::WinCRTIO::WIN_FILE_ATTRIBUTE_NORMAL == static_cast<uint32_t>(FILE_ATTRIBUTE_NORMAL));
+  static_assert(FEXCore::WinCRTIO::WIN_FILE_FLAG_BACKUP_SEMANTICS == static_cast<uint32_t>(FILE_FLAG_BACKUP_SEMANTICS));
+  static_assert(FEXCore::WinCRTIO::WIN_FILE_FLAG_DELETE_ON_CLOSE == static_cast<uint32_t>(FILE_FLAG_DELETE_ON_CLOSE));
+  static_assert(FEXCore::WinCRTIO::WIN_FILE_FLAG_NO_BUFFERING == static_cast<uint32_t>(FILE_FLAG_NO_BUFFERING));
+  static_assert(FEXCore::WinCRTIO::WIN_FILE_FLAG_RANDOM_ACCESS == static_cast<uint32_t>(FILE_FLAG_RANDOM_ACCESS));
+  static_assert(FEXCore::WinCRTIO::WIN_FILE_FLAG_SEQUENTIAL_SCAN == static_cast<uint32_t>(FILE_FLAG_SEQUENTIAL_SCAN));
+  static_assert(FEXCore::WinCRTIO::WIN_FILE_FLAG_WRITE_THROUGH == static_cast<uint32_t>(FILE_FLAG_WRITE_THROUGH));
+  static_assert(FEXCore::WinCRTIO::NT_FILE_WRITE_THROUGH == static_cast<uint32_t>(FILE_WRITE_THROUGH));
+  static_assert(FEXCore::WinCRTIO::NT_FILE_SEQUENTIAL_ONLY == static_cast<uint32_t>(FILE_SEQUENTIAL_ONLY));
+  static_assert(FEXCore::WinCRTIO::NT_FILE_NO_INTERMEDIATE_BUFFERING == static_cast<uint32_t>(FILE_NO_INTERMEDIATE_BUFFERING));
+  static_assert(FEXCore::WinCRTIO::NT_FILE_SYNCHRONOUS_IO_NONALERT == static_cast<uint32_t>(FILE_SYNCHRONOUS_IO_NONALERT));
+  static_assert(FEXCore::WinCRTIO::NT_FILE_RANDOM_ACCESS == static_cast<uint32_t>(FILE_RANDOM_ACCESS));
+  static_assert(FEXCore::WinCRTIO::NT_FILE_DELETE_ON_CLOSE == static_cast<uint32_t>(FILE_DELETE_ON_CLOSE));
+  static_assert(FEXCore::WinCRTIO::NT_FILE_OPEN_FOR_BACKUP_INTENT == static_cast<uint32_t>(FILE_OPEN_FOR_BACKUP_INTENT));
+
+  const auto Params = FEXCore::WinCRTIO::TranslateCreateFileParams(dwDesiredAccess, dwFlagsAndAttributes);
+  HANDLE Handle = INVALID_HANDLE_VALUE;
+  IO_STATUS_BLOCK IOSB {};
+  NTSTATUS Status = NtCreateFile(&Handle, Params.DesiredAccess, &ObjAttributes, &IOSB, nullptr, Params.FileAttributes, dwShareMode,
+                                 CreateDispositionToNT(dwCreationDisposition), Params.CreateOptions, nullptr, 0);
   return WinAPIReturn(Status) ? Handle : INVALID_HANDLE_VALUE;
 }
 
 DLLEXPORT_FUNC(WINBOOL, WriteFile,
                (HANDLE hFile, const void* lpBuffer, DWORD nNumberOfBytesToWrite, LPDWORD lpNumberOfBytesWritten, LPOVERLAPPED lpOverlapped)) {
-  IO_STATUS_BLOCK IOSB;
+  IO_STATUS_BLOCK IOSB {};
   LARGE_INTEGER ByteOffset;
   PLARGE_INTEGER ByteOffsetPtr = nullptr;
   if (lpOverlapped) {
@@ -152,10 +161,11 @@ DLLEXPORT_FUNC(WINBOOL, WriteFile,
     ByteOffsetPtr = &ByteOffset;
   }
   NTSTATUS Status = NtWriteFile(hFile, nullptr, nullptr, nullptr, &IOSB, lpBuffer, nNumberOfBytesToWrite, ByteOffsetPtr, nullptr);
+  const auto Result = FEXCore::WinCRTIO::TranslateNTWriteResult(Status, IOSB.Information);
   if (lpNumberOfBytesWritten) {
-    *lpNumberOfBytesWritten = static_cast<DWORD>(IOSB.Information);
+    *lpNumberOfBytesWritten = Result.BytesTransferred;
   }
-  return WinAPIReturn(Status);
+  return Result.Success ? true : WinAPIReturn(Status);
 }
 
 DLLEXPORT_FUNC(HANDLE, GetStdHandle, (DWORD nStdHandle)) {
@@ -185,31 +195,38 @@ DLLEXPORT_FUNC(WINBOOL, GetFileSizeEx, (HANDLE hFile, PLARGE_INTEGER lpFileSize)
 }
 
 DLLEXPORT_FUNC(WINBOOL, SetFilePointerEx, (HANDLE hFile, LARGE_INTEGER liDistanceToMove, PLARGE_INTEGER lpNewFilePointer, DWORD dwMoveMethod)) {
-  IO_STATUS_BLOCK IOSB;
-  FILE_POSITION_INFORMATION PositionInfo;
-  if (NTSTATUS Status = NtQueryInformationFile(hFile, &IOSB, &PositionInfo, sizeof(PositionInfo), FilePositionInformation); Status) {
-    return WinAPIReturn(Status);
-  }
-  FILE_STANDARD_INFORMATION StandardInfo;
-  if (NTSTATUS Status = NtQueryInformationFile(hFile, &IOSB, &StandardInfo, sizeof(StandardInfo), FileStandardInformation); Status) {
-    return WinAPIReturn(Status);
-  }
+  IO_STATUS_BLOCK IOSB {};
+  int64_t BasePos = 0;
 
   switch (dwMoveMethod) {
-  case FILE_BEGIN: {
-    PositionInfo.CurrentByteOffset = liDistanceToMove;
-    break;
-  }
+  case FILE_BEGIN: BasePos = 0; break;
   case FILE_CURRENT: {
-    PositionInfo.CurrentByteOffset.QuadPart += liDistanceToMove.QuadPart;
+    FILE_POSITION_INFORMATION PositionInfo {};
+    if (NTSTATUS Status = NtQueryInformationFile(hFile, &IOSB, &PositionInfo, sizeof(PositionInfo), FilePositionInformation); Status) {
+      return WinAPIReturn(Status);
+    }
+    BasePos = PositionInfo.CurrentByteOffset.QuadPart;
     break;
   }
   case FILE_END: {
-    PositionInfo.CurrentByteOffset.QuadPart = StandardInfo.EndOfFile.QuadPart + liDistanceToMove.QuadPart;
+    FILE_STANDARD_INFORMATION StandardInfo {};
+    if (NTSTATUS Status = NtQueryInformationFile(hFile, &IOSB, &StandardInfo, sizeof(StandardInfo), FileStandardInformation); Status) {
+      return WinAPIReturn(Status);
+    }
+    BasePos = StandardInfo.EndOfFile.QuadPart;
     break;
   }
   default: UNIMPLEMENTED();
   }
+
+  const auto TargetPos = FEXCore::WinCRTIO::ComputeSeekTarget(BasePos, liDistanceToMove.QuadPart);
+  if (!TargetPos) {
+    SetLastError(ERROR_NEGATIVE_SEEK);
+    return false;
+  }
+
+  FILE_POSITION_INFORMATION PositionInfo {};
+  PositionInfo.CurrentByteOffset.QuadPart = *TargetPos;
   if (NTSTATUS Status = NtSetInformationFile(hFile, &IOSB, &PositionInfo, sizeof(PositionInfo), FilePositionInformation); Status) {
     return WinAPIReturn(Status);
   }
@@ -221,7 +238,8 @@ DLLEXPORT_FUNC(WINBOOL, SetFilePointerEx, (HANDLE hFile, LARGE_INTEGER liDistanc
 
 DLLEXPORT_FUNC(WINBOOL, ReadFile,
                (HANDLE hFile, void* lpBuffer, DWORD nNumberOfBytesToRead, LPDWORD lpNumberOfBytesRead, LPOVERLAPPED lpOverlapped)) {
-  IO_STATUS_BLOCK IOSB;
+  static_assert(FEXCore::WinCRTIO::NTSTATUS_END_OF_FILE == static_cast<int32_t>(STATUS_END_OF_FILE));
+  IO_STATUS_BLOCK IOSB {};
   LARGE_INTEGER ByteOffset;
   PLARGE_INTEGER ByteOffsetPtr = nullptr;
   if (lpOverlapped) {
@@ -233,10 +251,11 @@ DLLEXPORT_FUNC(WINBOOL, ReadFile,
     ByteOffsetPtr = &ByteOffset;
   }
   NTSTATUS Status = NtReadFile(hFile, nullptr, nullptr, nullptr, &IOSB, lpBuffer, nNumberOfBytesToRead, ByteOffsetPtr, nullptr);
+  const auto Result = FEXCore::WinCRTIO::TranslateNTReadResult(Status, IOSB.Information);
   if (lpNumberOfBytesRead) {
-    *lpNumberOfBytesRead = static_cast<DWORD>(IOSB.Information);
+    *lpNumberOfBytesRead = Result.BytesTransferred;
   }
-  return WinAPIReturn(Status);
+  return Result.Success ? true : WinAPIReturn(Status);
 }
 
 DLLEXPORT_FUNC(WINBOOL, FlushFileBuffers, (HANDLE hFile)) {
@@ -307,11 +326,15 @@ DLLEXPORT_FUNC(WINBOOL, CreateDirectoryW, (LPCWSTR lpPathName, LPSECURITY_ATTRIB
   OBJECT_ATTRIBUTES ObjAttributes;
   InitializeObjectAttributes(&ObjAttributes, &*NTPath, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
 
-  HANDLE Handle;
-  IO_STATUS_BLOCK IOSB;
+  HANDLE Handle = nullptr;
+  IO_STATUS_BLOCK IOSB {};
   NTSTATUS Status = NtCreateFile(&Handle, GENERIC_READ | SYNCHRONIZE, &ObjAttributes, &IOSB, nullptr, FILE_ATTRIBUTE_NORMAL,
                                  FILE_SHARE_READ, FILE_CREATE, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
-  return WinAPIReturn(Status);
+  if (WinAPIReturn(Status)) {
+    NtClose(Handle);
+    return true;
+  }
+  return false;
 }
 
 DLLEXPORT_FUNC(WINBOOL, GetFileInformationByHandle, (HANDLE hFile, LPBY_HANDLE_FILE_INFORMATION lpFileInformation)) {

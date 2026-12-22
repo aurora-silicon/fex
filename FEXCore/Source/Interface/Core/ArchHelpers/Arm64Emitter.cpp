@@ -441,6 +441,118 @@ FEXCore::X86State::X86Reg Arm64Emitter::GetX86RegRelationToARMReg(ARMEmitter::Re
   return FEXCore::X86State::X86Reg::REG_INVALID;
 }
 
+namespace {
+  std::pair<uint8_t, uint8_t> CountConstantChunks(uint64_t Value, int Chunks = 4) {
+    uint8_t NonZero = 0;
+    uint8_t NonOnes = 0;
+    for (int i = 0; i < Chunks; ++i) {
+      const uint16_t Part = static_cast<uint16_t>(Value >> (i * 16));
+      if (Part != 0) {
+        ++NonZero;
+      }
+      if (Part != 0xFFFF) {
+        ++NonOnes;
+      }
+    }
+    return {NonZero, NonOnes};
+  }
+
+  // Finds a 2-instruction `orr + movk` materialization for a 64-bit constant by testing
+  // whether replacing one 16-bit chunk with 0x0000, 0xFFFF, or its opposite 32-bit lane
+  // chunk produces a valid 64-bit ARM64 logical bitmask immediate.
+  bool FindLogicalImmPlus1Movk(uint64_t Value, uint64_t& BaseImm, int& PatchChunk) {
+    for (int i = 0; i < 4; ++i) {
+      const uint64_t Mask = 0xFFFFULL << (i * 16);
+      const uint16_t OppPart = static_cast<uint16_t>(Value >> ((i ^ 2) * 16));
+      const uint16_t Candidates[3] = {0x0000, 0xFFFF, OppPart};
+      for (uint16_t Cand : Candidates) {
+        const uint64_t Candidate = (Value & ~Mask) | (static_cast<uint64_t>(Cand) << (i * 16));
+        if (ARMEmitter::Emitter::IsImmLogical(Candidate, 64)) {
+          BaseImm = Candidate;
+          PatchChunk = i;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Finds a 3-instruction `orr + movk + movk` materialization for a 64-bit constant whose
+  // four 16-bit chunks are all neither 0x0000 nor 0xFFFF.
+  bool FindLogicalImmPlus2Movk(uint64_t Value, uint64_t& BaseImm, int& PatchChunk0, int& PatchChunk1) {
+    // 1) Try clearing or filling any pair of chunks to 0x0000 / 0xFFFF.
+    for (int i = 0; i < 4; ++i) {
+      const uint64_t MaskI = 0xFFFFULL << (i * 16);
+      for (int j = i + 1; j < 4; ++j) {
+        const uint64_t MaskJ = 0xFFFFULL << (j * 16);
+        const uint64_t Cleared = Value & ~(MaskI | MaskJ);
+        const uint64_t Candidates[4] = {
+          Cleared,
+          Cleared | MaskI | MaskJ,
+          Cleared | MaskI,
+          Cleared | MaskJ,
+        };
+        for (uint64_t Candidate : Candidates) {
+          if (ARMEmitter::Emitter::IsImmLogical(Candidate, 64)) {
+            BaseImm = Candidate;
+            PatchChunk0 = i;
+            PatchChunk1 = j;
+            return true;
+          }
+        }
+      }
+    }
+
+    // 2) Try duplicating either 32-bit half across both halves (covers E <= 32 repeated bitmasks).
+    const uint64_t LoHalf = Value & 0xFFFF'FFFFULL;
+    const uint64_t LoRep = LoHalf | (LoHalf << 32);
+    if (ARMEmitter::Emitter::IsImmLogical(LoRep, 64)) {
+      BaseImm = LoRep;
+      PatchChunk0 = 2;
+      PatchChunk1 = 3;
+      return true;
+    }
+    const uint64_t HiHalf = Value >> 32;
+    const uint64_t HiRep = HiHalf | (HiHalf << 32);
+    if (ARMEmitter::Emitter::IsImmLogical(HiRep, 64)) {
+      BaseImm = HiRep;
+      PatchChunk0 = 0;
+      PatchChunk1 = 1;
+      return true;
+    }
+
+    // 3) If two chunks already match a repeatable 16-bit logical pattern, replicate it and patch the other two.
+    for (int a = 0; a < 4; ++a) {
+      const uint16_t PartA = static_cast<uint16_t>(Value >> (a * 16));
+      for (int b = a + 1; b < 4; ++b) {
+        const uint16_t PartB = static_cast<uint16_t>(Value >> (b * 16));
+        if (PartA != PartB) {
+          continue;
+        }
+        const uint64_t Rep = static_cast<uint64_t>(PartA) * 0x0001'0001'0001'0001ULL;
+        if (ARMEmitter::Emitter::IsImmLogical(Rep, 64)) {
+          int p0 = -1, p1 = -1;
+          for (int k = 0; k < 4; ++k) {
+            if (k != a && k != b) {
+              if (p0 == -1) {
+                p0 = k;
+              } else {
+                p1 = k;
+              }
+            }
+          }
+          BaseImm = Rep;
+          PatchChunk0 = p0;
+          PatchChunk1 = p1;
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+} // namespace
+
 void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, PadType Pad, int MaxBytes) {
   bool NOPPad = false;
   if (Pad == PadType::DOPAD) {
@@ -453,141 +565,102 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
   }
 
   bool Is64Bit = s == ARMEmitter::Size::i64Bit;
-  const auto UpperBound = Is64Bit ? 4 : 2;
+  int UpperBound = Is64Bit ? 4 : 2;
   int Segments = MaxBytes ? (MaxBytes / 2) : UpperBound;
 
   LOGMAN_THROW_A_FMT(MaxBytes >= 0 && MaxBytes <= (UpperBound * 2) && (MaxBytes & 1) == 0,
                      "MaxBytes must be bounded in the range of [0, {}] and 16-bit aligned", UpperBound);
   // If MaxBytes specified then make sure to sanity check incoming data.
-  LOGMAN_THROW_A_FMT(MaxBytes == 0 || (Constant >> (MaxBytes * 8)) == 0, "MaxBytes provided but data can't fit within provided range.");
+  LOGMAN_THROW_A_FMT(MaxBytes == 0 || MaxBytes == 8 || (Constant >> (MaxBytes * 8)) == 0,
+                     "MaxBytes provided but data can't fit within provided range.");
 
-  if (Is64Bit && ((~Constant) >> 16) == 0) {
-    if (NOPPad) {
-      nop();
-      nop();
-      nop();
-    }
-
-    movn(s, Reg, (~Constant) & 0xFFFF);
-    return;
-  }
-
-  if ((Constant >> 32) == 0 && !NOPPad) {
-    // If the upper 32-bits is all zero, we can now switch to a 32-bit move.
-    // NOTE: The NOP padding code does not appropriately adjust to this yet,
-    //       so we skip this optimization in that case
+  if (Is64Bit && (Constant >> 32) == 0 && !NOPPad) {
+    // If the upper 32-bits are all zero, we can now switch to a 32-bit move.
+    // NOTE: Keep the original width when NOP padding is requested so emitted size matches Segments.
     s = ARMEmitter::Size::i32Bit;
     Is64Bit = false;
+    UpperBound = 2;
     Segments = std::min(Segments, 2);
   }
 
-  if (!Is64Bit && ((~Constant) & 0xFFFF0000) == 0) {
-    if (NOPPad) {
-      nop();
-      nop();
-      nop();
-    }
-
-    movn(s, Reg.W(), (~Constant) & 0xFFFF);
-    return;
-  }
-
-  int RequiredMoveSegments {};
-
-  // Count the number of move segments
-  // We only want to use ADRP+ADD if we have more than 1 segment
-  for (size_t i = 0; i < Segments; ++i) {
-    uint16_t Part = (Constant >> (i * 16)) & 0xFFFF;
-    if (Part != 0) {
-      ++RequiredMoveSegments;
-    }
-  }
-
-  // If this can be loaded with a mov bitmask.
-  if (RequiredMoveSegments > 1) {
-    // Only try to use this path if the number of segments is > 1.
-    // `movz` is better than `orr` since hardware will rename or merge if possible when `movz` is used.
-    const auto IsImm = ARMEmitter::Emitter::IsImmLogical(Constant, RegSizeInBits(s));
-    if (IsImm) {
-      if (NOPPad) {
-        nop();
-        nop();
-        nop();
-      }
-      orr(s, Reg, ARMEmitter::Reg::zr, Constant);
-      return;
-    }
-  }
-
-  // If we can't handle negatives with the orr, try with movn+movk
-  if (Is64Bit && ((~Constant) >> 32) == 0) {
-    if (NOPPad) {
-      nop();
-      nop();
-    }
-    movn(s, Reg, (~Constant) & 0xFFFF);
-    movk(s, Reg, (Constant >> 16) & 0xFFFF, 16);
-    return;
-  }
-
-  // ADRP+ADD is specifically optimized in hardware
-  // Check if we can use this
-  auto PC = GetCursorAddress<uint64_t>();
-
-  // PC aligned to page
-  uint64_t AlignedPC = PC & ~0xFFFULL;
-
-  // Offset from aligned PC
-  auto AlignedOffset = std::bit_cast<int64_t>(Constant - AlignedPC);
-
+  const uint64_t EffConstant = Is64Bit ? Constant : (Constant & 0xFFFF'FFFFULL);
+  const auto [NonZero, NonOnes] = CountConstantChunks(EffConstant, UpperBound);
   int NumMoves = 0;
 
-  // If the aligned offset is within the 4GB window then we can use ADRP+ADD
-  // and the number of move segments more than 1
-  // NOTE: JIT output is moved to a different buffer after compilation, so the
-  //       current cursor address doesn't match the runtime instruction address.
-  //       Hence this optimization is disabled until we enable code relocation patches.
-  if (RequiredMoveSegments > 1 && ARMEmitter::Emitter::IsInt32(AlignedOffset) && false) {
-    // If this is 4k page aligned then we only need ADRP
-    if ((AlignedOffset & 0xFFF) == 0) {
-      adrp(Reg, AlignedOffset >> 12);
-    } else {
-      // If the constant is within 1MB of PC then we can still use ADR to load in a single instruction
-      // 21-bit signed integer here
-      auto SmallOffset = std::bit_cast<int64_t>(Constant - PC);
-      if (ARMEmitter::Emitter::IsInt21(SmallOffset)) {
-        adr(Reg, SmallOffset);
-      } else {
-        // Need to use ADRP + ADD
-        adrp(Reg, AlignedOffset >> 12);
-        add(s, Reg, Reg, Constant & 0xFFF);
-        NumMoves = 2;
-      }
-    }
-  } else {
-    int CurrentSegment = 0;
-    for (; CurrentSegment < Segments; ++CurrentSegment) {
-      uint16_t Part = (Constant >> (CurrentSegment * 16)) & 0xFFFF;
-      if (Part) {
-        movz(s, Reg, Part, CurrentSegment * 16);
-        ++CurrentSegment;
-        ++NumMoves;
-        break;
-      }
-    }
-
-    for (; CurrentSegment < Segments; ++CurrentSegment) {
-      uint16_t Part = (Constant >> (CurrentSegment * 16)) & 0xFFFF;
-      if (Part) {
-        movk(s, Reg, Part, CurrentSegment * 16);
+  auto EmitMovZ = [&]() {
+    bool First = true;
+    for (int i = 0; i < UpperBound; ++i) {
+      const uint16_t Part = static_cast<uint16_t>(EffConstant >> (i * 16));
+      if (Part != 0) {
+        if (First) {
+          movz(s, Reg, Part, i * 16);
+          First = false;
+        } else {
+          movk(s, Reg, Part, i * 16);
+        }
         ++NumMoves;
       }
     }
-
-    if (NumMoves == 0) {
-      // If we didn't move anything that means this is a zero move. Special case this.
+    if (First) {
       movz(s, Reg, 0);
       ++NumMoves;
+    }
+  };
+
+  auto EmitMovN = [&]() {
+    bool First = true;
+    for (int i = 0; i < UpperBound; ++i) {
+      const uint16_t Part = static_cast<uint16_t>(EffConstant >> (i * 16));
+      if (Part != 0xFFFF) {
+        if (First) {
+          movn(s, Reg, static_cast<uint16_t>(~Part), i * 16);
+          First = false;
+        } else {
+          movk(s, Reg, Part, i * 16);
+        }
+        ++NumMoves;
+      }
+    }
+    if (First) {
+      movn(s, Reg, 0);
+      ++NumMoves;
+    }
+  };
+
+  // Tier 1 (1 instruction): prefer movz/movn over orr so hardware can rename or merge.
+  if (NonZero <= 1) {
+    EmitMovZ();
+  } else if (NonOnes <= 1) {
+    EmitMovN();
+  } else if (ARMEmitter::Emitter::IsImmLogical(EffConstant, RegSizeInBits(s))) {
+    orr(s, Reg, ARMEmitter::Reg::zr, EffConstant);
+    NumMoves = 1;
+  } else if (NonZero == 2) {
+    // Tier 2 (2 instructions): prefer movz/movn + movk over orr + movk for macro-fusion.
+    EmitMovZ();
+  } else if (NonOnes == 2) {
+    EmitMovN();
+  } else {
+    uint64_t BaseImm {};
+    int Patch0 {};
+    int Patch1 {};
+    if (Is64Bit && FindLogicalImmPlus1Movk(EffConstant, BaseImm, Patch0)) {
+      orr(s, Reg, ARMEmitter::Reg::zr, BaseImm);
+      movk(s, Reg, static_cast<uint16_t>(EffConstant >> (Patch0 * 16)), Patch0 * 16);
+      NumMoves = 2;
+    } else if (NonZero == 3) {
+      // Tier 3 (3 instructions)
+      EmitMovZ();
+    } else if (NonOnes == 3) {
+      EmitMovN();
+    } else if (Is64Bit && FindLogicalImmPlus2Movk(EffConstant, BaseImm, Patch0, Patch1)) {
+      orr(s, Reg, ARMEmitter::Reg::zr, BaseImm);
+      movk(s, Reg, static_cast<uint16_t>(EffConstant >> (Patch0 * 16)), Patch0 * 16);
+      movk(s, Reg, static_cast<uint16_t>(EffConstant >> (Patch1 * 16)), Patch1 * 16);
+      NumMoves = 3;
+    } else {
+      // Tier 4 (4 instructions)
+      EmitMovZ();
     }
   }
 
@@ -597,23 +670,6 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
     }
   }
 }
-
-namespace {
-  std::pair<uint8_t, uint8_t> CountConstantChunks(uint64_t Value) {
-    uint8_t NonZero = 0;
-    uint8_t NonOnes = 0;
-    for (int i = 0; i < 4; ++i) {
-      const uint16_t Part = static_cast<uint16_t>(Value >> (i * 16));
-      if (Part != 0) {
-        ++NonZero;
-      }
-      if (Part != 0xFFFF) {
-        ++NonOnes;
-      }
-    }
-    return {NonZero, NonOnes};
-  }
-} // namespace
 
 bool Arm64Emitter::CanLoadPatchableConstant(uint64_t Value, uint8_t MaxInsns) {
   if (MaxInsns < 1 || MaxInsns > 4) {

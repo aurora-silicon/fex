@@ -25,7 +25,6 @@
 #include <fmt/format.h>
 #include <stddef.h>
 #include <utility>
-#include <xxhash.h>
 
 namespace FEXCore::IR {
 enum class VectorCompareType {
@@ -122,6 +121,8 @@ struct DispatchTableEntry {
 };
 
 class OpDispatchBuilder final : public IREmitter {
+  friend struct OpDispatchCacheTestAccess;
+
 public:
   Ref GetNewJumpBlock(uint64_t RIP) {
     auto it = JumpTargets.find(RIP);
@@ -306,16 +307,23 @@ public:
 
   template<typename F>
   void ForeachDirection(F&& Routine) {
-    // Otherwise, prepare to branch.
-    auto Zero = Constant(0);
+    // Load raw signed DF (+1 for forward, -1 for backward).
+    // When DF is already a known constant in this block (e.g. after CLD/STD),
+    // emit only the active direction and skip the branch + duplicate loop.
+    Ref RawDF = LoadDF();
+    uint64_t ConstDF {};
+    if (IsValueConstant(WrapNode(RawDF), &ConstDF)) {
+      Routine(static_cast<int64_t>(ConstDF) < 0 ? -1 : 1);
+      return;
+    }
 
-    // If the shift is zero, do not touch the flags.
+    // Prepare to branch. Forward (DF=0 -> RawDF=+1, bit 63 == 0) is the hot
+    // fallthrough path; only backward (DF=1 -> RawDF=-1, bit 63 == 1) branches.
     auto ForwardBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
     auto BackwardBlock = CreateNewCodeBlockAfter(ForwardBlock);
     auto ExitBlock = CreateNewCodeBlockAfter(BackwardBlock);
 
-    auto DF = GetRFLAG(X86State::RFLAG_DF_RAW_LOC);
-    CondJump(DF, Zero, ForwardBlock, BackwardBlock, CondClass::EQ);
+    CondJump(RawDF, _InlineConstant(63), BackwardBlock, ForwardBlock, CondClass::TSTNZ);
 
     for (auto D = 0; D < 2; ++D) {
       SetCurrentCodeBlock(D ? BackwardBlock : ForwardBlock);
@@ -629,6 +637,9 @@ public:
   void AVXVFCMPOp(OpcodeArgs, IR::OpSize ElementSize);
 
   void VADDSUBPOp(OpcodeArgs, IR::OpSize ElementSize);
+
+  void ClearRegCacheDefReferences(Ref Node);
+  Ref EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int DestXMM, bool IsVEX);
 
   void VAESDecOp(OpcodeArgs);
   void VAESDecLastOp(OpcodeArgs);
@@ -1236,19 +1247,8 @@ public:
     if (!SRAOnly) {
       RectifyCarryInvert(CFInvertedABI);
 
-      // Also we can't trust the LastDef or PrevDef arrays accross block boundaries, so clear them as well.
-      for (auto& Def : RegCache.LastDef) {
-        Def = nullptr;
-      }
-      for (auto& Def : RegCache.PrevDef) {
-        Def = nullptr;
-      }
-      for (auto& DefIndex : RegCache.LastDefIndex) {
-        DefIndex = 0;
-      }
-      for (auto& DefIndex : RegCache.PrevDefIndex) {
-        DefIndex = 0;
-      }
+      // Also we can't trust the LastDef or PrevDef arrays across block boundaries, so clear them as well.
+      ClearLastDefCache();
       RegCache.Index = 0;
       AddrCache.Reset();
     }
@@ -2258,6 +2258,10 @@ private:
     // register. Used for MMX/x87 optimization.
     uint64_t Partial;
 
+    // Bitmask of register indices whose LastDef/PrevDef/LastDefIndex/PrevDefIndex
+    // entries were written in the current block and must be cleared on flush.
+    uint64_t LastDefValid;
+
     Ref Value[64];
 
     // Keep track of where each register was last written to within the current block,
@@ -2272,6 +2276,19 @@ private:
     // The index of the current instruction in the current block.
     uint32_t Index;
   } RegCache {};
+
+  void ClearLastDefCache() {
+    uint64_t Mask = RegCache.LastDefValid;
+    while (Mask != 0) {
+      const uint32_t Index = std::countr_zero(Mask);
+      RegCache.LastDef[Index] = nullptr;
+      RegCache.PrevDef[Index] = nullptr;
+      RegCache.LastDefIndex[Index] = 0;
+      RegCache.PrevDefIndex[Index] = 0;
+      Mask &= Mask - 1;
+    }
+    RegCache.LastDefValid = 0;
+  }
 
   AddrBaseCache AddrCache {};
 
@@ -2424,6 +2441,7 @@ private:
     RegCache.Value[Index] = Value;
     RegCache.Cached |= Bit;
     RegCache.Written |= Bit;
+    RegCache.LastDefValid |= Bit;
     RegCache.PrevDef[Index] = RegCache.LastDef[Index];
     RegCache.PrevDefIndex[Index] = RegCache.LastDefIndex[Index];
     RegCache.LastDef[Index] = Value;
@@ -2628,47 +2646,50 @@ private:
 
   // Named constant cache for the current block.
   // Different arrays for sizes 1,2,4,8,16,32.
-  Ref CachedNamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_MAX][6] {};
-  struct IndexNamedVectorMapKey {
-    uint32_t Index {};
-    FEXCore::IR::IndexNamedVectorConstant NamedIndexedConstant;
-    uint8_t log2_size_in_bytes {};
-    uint16_t _pad {};
+  static constexpr size_t NamedVectorConstantSizeSlots = 6;
+  static constexpr size_t MaxTrackedDirtyNamedVectorSlots = 32;
+  Ref CachedNamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_MAX][NamedVectorConstantSizeSlots] {};
+  uint16_t DirtyNamedVectorSlots[MaxTrackedDirtyNamedVectorSlots] {};
+  uint8_t NumDirtyNamedVectorSlots {0};
 
-    bool operator==(const IndexNamedVectorMapKey&) const = default;
-  };
-  struct IndexNamedVectorMapKeyHasher {
-    std::size_t operator()(const IndexNamedVectorMapKey& k) const noexcept {
-      return XXH3_64bits(&k, sizeof(k));
-    }
-  };
-  fextl::unordered_map<IndexNamedVectorMapKey, Ref, IndexNamedVectorMapKeyHasher> CachedIndexedNamedVectorConstants;
+  static constexpr uint64_t PackIndexedNamedVectorKey(FEXCore::IR::IndexNamedVectorConstant NamedIndexedConstant, uint32_t Index,
+                                                      uint8_t log2_size_in_bytes) {
+    static_assert(sizeof(FEXCore::IR::IndexNamedVectorConstant) == sizeof(uint8_t));
+    return (static_cast<uint64_t>(Index) << 16) | (static_cast<uint64_t>(NamedIndexedConstant) << 8) | log2_size_in_bytes;
+  }
+
+  fextl::vector<std::pair<uint64_t, Ref>> CachedIndexedNamedVectorConstants;
 
   // Load and cache a named vector constant.
   Ref LoadAndCacheNamedVectorConstant(IR::OpSize Size, FEXCore::IR::NamedVectorConstant NamedConstant) {
-    auto log2_size_bytes = FEXCore::ilog2(IR::OpSizeToSize(Size));
+    const auto log2_size_bytes = FEXCore::ilog2(IR::OpSizeToSize(Size));
+    LOGMAN_THROW_A_FMT(log2_size_bytes < NamedVectorConstantSizeSlots, "Invalid named vector constant size");
     if (CachedNamedVectorConstants[NamedConstant][log2_size_bytes]) {
       return CachedNamedVectorConstants[NamedConstant][log2_size_bytes];
     }
 
     auto K = _LoadNamedVectorConstant(Size, NamedConstant);
     CachedNamedVectorConstants[NamedConstant][log2_size_bytes] = K;
+    if (NumDirtyNamedVectorSlots < MaxTrackedDirtyNamedVectorSlots) {
+      static_assert(NamedVectorConstantSizeSlots <= 8);
+      static_assert(FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_MAX <= (UINT16_MAX >> 3));
+      DirtyNamedVectorSlots[NumDirtyNamedVectorSlots++] =
+        static_cast<uint16_t>((static_cast<uint16_t>(NamedConstant) << 3) | log2_size_bytes);
+    } else {
+      NumDirtyNamedVectorSlots = MaxTrackedDirtyNamedVectorSlots + 1;
+    }
     return K;
   }
   Ref LoadAndCacheIndexedNamedVectorConstant(IR::OpSize Size, FEXCore::IR::IndexNamedVectorConstant NamedIndexedConstant, uint32_t Index) {
-    IndexNamedVectorMapKey Key {
-      .Index = Index,
-      .NamedIndexedConstant = NamedIndexedConstant,
-      .log2_size_in_bytes = FEXCore::ilog2(IR::OpSizeToSize(Size)),
-    };
-    auto it = CachedIndexedNamedVectorConstants.find(Key);
-
-    if (it != CachedIndexedNamedVectorConstants.end()) {
-      return it->second;
+    const uint64_t Key = PackIndexedNamedVectorKey(NamedIndexedConstant, Index, FEXCore::ilog2(IR::OpSizeToSize(Size)));
+    for (const auto& [EntryKey, EntryRef] : CachedIndexedNamedVectorConstants) {
+      if (EntryKey == Key) {
+        return EntryRef;
+      }
     }
 
     auto K = _LoadNamedVectorIndexedConstant(Size, NamedIndexedConstant, Index);
-    CachedIndexedNamedVectorConstants.insert_or_assign(Key, K);
+    CachedIndexedNamedVectorConstants.emplace_back(Key, K);
     return K;
   }
 
@@ -2683,7 +2704,15 @@ private:
   // Reset the named vector constants cache array.
   // These are only cached per block.
   void ClearCachedNamedConstants() {
-    memset(CachedNamedVectorConstants, 0, sizeof(CachedNamedVectorConstants));
+    if (NumDirtyNamedVectorSlots > MaxTrackedDirtyNamedVectorSlots) [[unlikely]] {
+      memset(CachedNamedVectorConstants, 0, sizeof(CachedNamedVectorConstants));
+    } else {
+      for (uint8_t i = 0; i < NumDirtyNamedVectorSlots; ++i) {
+        const uint16_t Slot = DirtyNamedVectorSlots[i];
+        CachedNamedVectorConstants[Slot >> 3][Slot & 7] = nullptr;
+      }
+    }
+    NumDirtyNamedVectorSlots = 0;
     CachedIndexedNamedVectorConstants.clear();
   }
 

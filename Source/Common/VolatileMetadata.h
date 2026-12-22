@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <FEXCore/Utils/CommonParsingHelpers.h>
 #include <FEXCore/Utils/IntervalList.h>
 #include <FEXCore/fextl/unordered_map.h>
 #include <FEXCore/fextl/set.h>
@@ -23,21 +24,23 @@ inline void ApplyFEXExtendedVolatileMetadata(FEX::VolatileMetadata::ExtendedVola
   // Load FEX extended volatile metadata.
   // Walk the volatile instructions first if they exist.
   for (const auto it_inst : ExtendedMetaData.VolatileInstructions) {
-    const auto inst_address = it_inst + Address;
-    if (inst_address < EndAddress) {
-      VolatileInstructions.emplace(Address + it_inst);
+    uint64_t inst_address {};
+    if (FEXCore::Utils::CommonParsing::ComputeVolatileInstAddress(Address, EndAddress, it_inst, inst_address)) {
+      VolatileInstructions.emplace(inst_address);
     } else {
-      LogMan::Msg::DFmt("Volatile instruction 0x{:x} couldn't fit in to module range [0x{:x}, 0x{:x}). Not adding anymore volatile "
+      LogMan::Msg::DFmt("Volatile instruction offset 0x{:x} couldn't fit in to module range [0x{:x}, 0x{:x}). Not adding anymore volatile "
                         "instructions. Inspect your config!",
-                        inst_address, Address, EndAddress);
-      return;
+                        it_inst, Address, EndAddress);
+      break;
     }
   }
 
   // Walk the volatile list
   for (const auto it_ranges : ExtendedMetaData.VolatileValidRanges) {
-    if (it_ranges.Offset >= FileOffset && it_ranges.End < FileOffsetEnd) {
-      VolatileValidRanges.Insert({Address + it_ranges.Offset - FileOffset, Address + it_ranges.End - FileOffset});
+    uint64_t OutBegin {}, OutEnd {};
+    if (FEXCore::Utils::CommonParsing::TranslateVolatileRange(Address, EndAddress, FileOffset, FileOffsetEnd, it_ranges.Offset,
+                                                              it_ranges.End, OutBegin, OutEnd)) {
+      VolatileValidRanges.Insert({OutBegin, OutEnd});
     }
   }
 

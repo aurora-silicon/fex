@@ -7,6 +7,7 @@ $end_info$
 */
 
 #include "Linux/Utils/ELFContainer.h"
+#include <FEXCore/Utils/ELFContainerHelpers.h>
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
@@ -18,6 +19,7 @@ $end_info$
 #include <cstring>
 #include <elf.h>
 #include <fcntl.h>
+#include <limits>
 #include <memory>
 #include <linux/limits.h>
 #include <system_error>
@@ -98,34 +100,33 @@ ELFContainer::ELFContainer(const fextl::string& Filename, const fextl::string& R
     return;
   }
 
-  if (InterpreterHeader._64 && !CustomInterpreter) {
-    // If we we are dynamic application then we have an interpreter program header
-    // We need to load that ELF instead if it exists
-    // We are no longer dynamic since we are executing the interpreter
-    const char* RawString {};
-    if (Mode == MODE_32BIT) {
-      RawString = &RawFile.at(InterpreterHeader._32->p_offset);
-    } else {
-      RawString = &RawFile.at(InterpreterHeader._64->p_offset);
-    }
-    fextl::string RootFSLink = RootFS + RawString;
-    char Filename[PATH_MAX];
-    while (FHU::Symlinks::IsSymlink(RootFSLink)) {
+  if (InterpreterHeader._64 && !DynamicLinker.empty() && !CustomInterpreter) {
+    // If we are a dynamic application then we have an interpreter program header.
+    // Copy the interpreter path before LoadELF(RootFSLink) overwrites RawFile.
+    const fextl::string InterpPath {DynamicLinker};
+    fextl::string RootFSLink = RootFS + InterpPath;
+    char FilenameBuf[PATH_MAX];
+    uint32_t SymlinkDepth = 0;
+    while (SymlinkDepth < FEXCore::Utils::ELFContainer::MaxSymlinkDepth && FHU::Symlinks::IsSymlink(RootFSLink)) {
       // Do some special handling if the RootFS's linker is a symlink
       // Ubuntu's rootFS by default provides an absolute location symlink to the linker
       // Resolve this around back to the rootfs
-      const auto SymlinkTarget = FHU::Symlinks::ResolveSymlink(RootFSLink, Filename);
+      const auto SymlinkTarget = FHU::Symlinks::ResolveSymlink(RootFSLink, FilenameBuf);
+      if (SymlinkTarget.empty()) {
+        break;
+      }
       if (FHU::Filesystem::IsAbsolute(SymlinkTarget)) {
         RootFSLink = RootFS;
         RootFSLink += SymlinkTarget;
       } else {
         break;
       }
+      ++SymlinkDepth;
     }
     if (LoadELF(RootFSLink)) {
       // Found the interpreter in the rootfs
-    } else if (!LoadELF(RawString)) {
-      LogMan::Msg::EFmt("Failed to find guest ELF's interpter '{}'", RawString);
+    } else if (!LoadELF(InterpPath)) {
+      LogMan::Msg::EFmt("Failed to find guest ELF's interpter '{}'", InterpPath);
       LogMan::Msg::EFmt("Did you forget to set an x86 rootfs? Currently '{}'", RootFS);
       Loaded = false;
       return;
@@ -155,9 +156,16 @@ bool ELFContainer::LoadELF(const fextl::string& Filename) {
   }
 
   InterpreterHeader._64 = nullptr;
+  TLSHeader._64 = nullptr;
+  DynamicLinker.clear();
 
   SectionHeaders.clear();
   ProgramHeaders.clear();
+
+  if (RawFile.size() < EI_NIDENT) {
+    LogMan::Msg::EFmt("ELF file too small for ident header");
+    return false;
+  }
 
   uint8_t* Ident = reinterpret_cast<uint8_t*>(RawFile.data());
 
@@ -179,30 +187,55 @@ bool ELFContainer::LoadELF(const fextl::string& Filename) {
 bool ELFContainer::LoadELF_32() {
   Mode = MODE_32BIT;
 
-  memcpy(&Header, reinterpret_cast<Elf32_Ehdr*>(RawFile.data()), sizeof(Elf32_Ehdr));
-  LOGMAN_THROW_A_FMT(Header._32.e_phentsize == sizeof(Elf32_Phdr), "PH Entry size wasn't correct size");
-  LOGMAN_THROW_A_FMT(Header._32.e_shentsize == sizeof(Elf32_Shdr), "PH Entry size wasn't correct size");
+  if (RawFile.size() < sizeof(Elf32_Ehdr)) {
+    LogMan::Msg::EFmt("32bit ELF file too small for ELF header");
+    return false;
+  }
+
+  memcpy(&Header, RawFile.data(), sizeof(Elf32_Ehdr));
 
   if (Header._32.e_machine != EM_386) {
     LogMan::Msg::DFmt("32bit ELF wasn't x86 based");
     return false;
   }
 
+  if (!FEXCore::Utils::ELFContainer::ValidateTableRange(RawFile.size(), Header._32.e_phoff, Header._32.e_phnum, Header._32.e_phentsize,
+                                                        sizeof(Elf32_Phdr))) {
+    LogMan::Msg::EFmt("32bit ELF has invalid program header table bounds");
+    return false;
+  }
+
+  if (!FEXCore::Utils::ELFContainer::ValidateTableRange(RawFile.size(), Header._32.e_shoff, Header._32.e_shnum, Header._32.e_shentsize,
+                                                        sizeof(Elf32_Shdr))) {
+    LogMan::Msg::EFmt("32bit ELF has invalid section header table bounds");
+    return false;
+  }
+
   SectionHeaders.resize(Header._32.e_shnum);
   ProgramHeaders.resize(Header._32.e_phnum);
 
-  Elf32_Shdr* RawShdrs = reinterpret_cast<Elf32_Shdr*>(&RawFile.at(Header._32.e_shoff));
-  Elf32_Phdr* RawPhdrs = reinterpret_cast<Elf32_Phdr*>(&RawFile.at(Header._32.e_phoff));
-
-  for (uint32_t i = 0; i < Header._32.e_shnum; ++i) {
-    SectionHeaders[i]._32 = &RawShdrs[i];
+  if (Header._32.e_shnum > 0) {
+    Elf32_Shdr* RawShdrs = reinterpret_cast<Elf32_Shdr*>(RawFile.data() + Header._32.e_shoff);
+    for (uint32_t i = 0; i < Header._32.e_shnum; ++i) {
+      SectionHeaders[i]._32 = &RawShdrs[i];
+    }
   }
 
-  for (uint32_t i = 0; i < Header._32.e_phnum; ++i) {
-    ProgramHeaders[i]._32 = &RawPhdrs[i];
-    if (ProgramHeaders[i]._32->p_type == PT_INTERP) {
-      InterpreterHeader = ProgramHeaders[i];
-      DynamicLinker = reinterpret_cast<const char*>(&RawFile.at(InterpreterHeader._32->p_offset));
+  if (Header._32.e_phnum > 0) {
+    Elf32_Phdr* RawPhdrs = reinterpret_cast<Elf32_Phdr*>(RawFile.data() + Header._32.e_phoff);
+    for (uint32_t i = 0; i < Header._32.e_phnum; ++i) {
+      ProgramHeaders[i]._32 = &RawPhdrs[i];
+      if (ProgramHeaders[i]._32->p_type == PT_INTERP) {
+        const char* Interp = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(),
+                                                                              ProgramHeaders[i]._32->p_offset,
+                                                                              ProgramHeaders[i]._32->p_filesz, 0);
+        if (!Interp) {
+          LogMan::Msg::EFmt("32bit ELF has invalid PT_INTERP segment");
+          return false;
+        }
+        InterpreterHeader = ProgramHeaders[i];
+        DynamicLinker = Interp;
+      }
     }
   }
 
@@ -217,30 +250,55 @@ bool ELFContainer::LoadELF_32() {
 bool ELFContainer::LoadELF_64() {
   Mode = MODE_64BIT;
 
-  memcpy(&Header, reinterpret_cast<Elf64_Ehdr*>(RawFile.data()), sizeof(Elf64_Ehdr));
-  LOGMAN_THROW_A_FMT(Header._64.e_phentsize == 56, "PH Entry size wasn't 56");
-  LOGMAN_THROW_A_FMT(Header._64.e_shentsize == 64, "PH Entry size wasn't 64");
+  if (RawFile.size() < sizeof(Elf64_Ehdr)) {
+    LogMan::Msg::EFmt("64bit ELF file too small for ELF header");
+    return false;
+  }
+
+  memcpy(&Header, RawFile.data(), sizeof(Elf64_Ehdr));
 
   if (Header._64.e_machine != EM_X86_64) {
     LogMan::Msg::DFmt("64bit ELF wasn't x86-64 based");
     return false;
   }
 
+  if (!FEXCore::Utils::ELFContainer::ValidateTableRange(RawFile.size(), Header._64.e_phoff, Header._64.e_phnum, Header._64.e_phentsize,
+                                                        sizeof(Elf64_Phdr))) {
+    LogMan::Msg::EFmt("64bit ELF has invalid program header table bounds");
+    return false;
+  }
+
+  if (!FEXCore::Utils::ELFContainer::ValidateTableRange(RawFile.size(), Header._64.e_shoff, Header._64.e_shnum, Header._64.e_shentsize,
+                                                        sizeof(Elf64_Shdr))) {
+    LogMan::Msg::EFmt("64bit ELF has invalid section header table bounds");
+    return false;
+  }
+
   SectionHeaders.resize(Header._64.e_shnum);
   ProgramHeaders.resize(Header._64.e_phnum);
 
-  Elf64_Shdr* RawShdrs = reinterpret_cast<Elf64_Shdr*>(&RawFile.at(Header._64.e_shoff));
-  Elf64_Phdr* RawPhdrs = reinterpret_cast<Elf64_Phdr*>(&RawFile.at(Header._64.e_phoff));
-
-  for (uint32_t i = 0; i < Header._64.e_shnum; ++i) {
-    SectionHeaders[i]._64 = &RawShdrs[i];
+  if (Header._64.e_shnum > 0) {
+    Elf64_Shdr* RawShdrs = reinterpret_cast<Elf64_Shdr*>(RawFile.data() + Header._64.e_shoff);
+    for (uint32_t i = 0; i < Header._64.e_shnum; ++i) {
+      SectionHeaders[i]._64 = &RawShdrs[i];
+    }
   }
 
-  for (uint32_t i = 0; i < Header._64.e_phnum; ++i) {
-    ProgramHeaders[i]._64 = &RawPhdrs[i];
-    if (ProgramHeaders[i]._64->p_type == PT_INTERP) {
-      InterpreterHeader = ProgramHeaders[i];
-      DynamicLinker = reinterpret_cast<const char*>(&RawFile.at(InterpreterHeader._64->p_offset));
+  if (Header._64.e_phnum > 0) {
+    Elf64_Phdr* RawPhdrs = reinterpret_cast<Elf64_Phdr*>(RawFile.data() + Header._64.e_phoff);
+    for (uint32_t i = 0; i < Header._64.e_phnum; ++i) {
+      ProgramHeaders[i]._64 = &RawPhdrs[i];
+      if (ProgramHeaders[i]._64->p_type == PT_INTERP) {
+        const char* Interp = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(),
+                                                                              ProgramHeaders[i]._64->p_offset,
+                                                                              ProgramHeaders[i]._64->p_filesz, 0);
+        if (!Interp) {
+          LogMan::Msg::EFmt("64bit ELF has invalid PT_INTERP segment");
+          return false;
+        }
+        InterpreterHeader = ProgramHeaders[i];
+        DynamicLinker = Interp;
+      }
     }
   }
 
@@ -256,24 +314,17 @@ void ELFContainer::WriteLoadableSections(MemoryWriter Writer, uint64_t Offset) {
   if (Mode == MODE_32BIT) {
     for (uint32_t i = 0; i < ProgramHeaders.size(); ++i) {
       const Elf32_Phdr* hdr = ProgramHeaders.at(i)._32;
-      if (hdr->p_type == PT_LOAD) {
-        // LogMan::Msg::DFmt("PT_LOAD: Base: {} Offset: [0x{:x}, 0x{:x})", Offset, hdr->p_paddr, hdr->p_filesz);
-        Writer(&RawFile.at(hdr->p_offset), Offset + hdr->p_paddr, hdr->p_filesz);
-      }
-
-      if (hdr->p_type == PT_TLS) {
-        Writer(&RawFile.at(hdr->p_offset), Offset + hdr->p_paddr, hdr->p_filesz);
+      if ((hdr->p_type == PT_LOAD || hdr->p_type == PT_TLS) && hdr->p_filesz > 0 &&
+          FEXCore::Utils::ELFContainer::CheckRange(RawFile.size(), hdr->p_offset, hdr->p_filesz)) {
+        Writer(RawFile.data() + hdr->p_offset, Offset + hdr->p_paddr, hdr->p_filesz);
       }
     }
   } else {
     for (uint32_t i = 0; i < ProgramHeaders.size(); ++i) {
       const Elf64_Phdr* hdr = ProgramHeaders.at(i)._64;
-      if (hdr->p_type == PT_LOAD) {
-        Writer(&RawFile.at(hdr->p_offset), Offset + hdr->p_paddr, hdr->p_filesz);
-      }
-
-      if (hdr->p_type == PT_TLS) {
-        Writer(&RawFile.at(hdr->p_offset), Offset + hdr->p_paddr, hdr->p_filesz);
+      if ((hdr->p_type == PT_LOAD || hdr->p_type == PT_TLS) && hdr->p_filesz > 0 &&
+          FEXCore::Utils::ELFContainer::CheckRange(RawFile.size(), hdr->p_offset, hdr->p_filesz)) {
+        Writer(RawFile.data() + hdr->p_offset, Offset + hdr->p_paddr, hdr->p_filesz);
       }
     }
   }
@@ -295,14 +346,12 @@ const ELFSymbol* ELFContainer::GetSymbol(uint64_t Address) {
 }
 const ELFSymbol* ELFContainer::GetSymbolInRange(RangeType Address) {
   auto Sym = SymbolMapByAddress.upper_bound(Address.first);
-  if (Sym != SymbolMapByAddress.begin()) {
-    --Sym;
-  }
-  if (Sym == SymbolMapByAddress.end()) {
+  if (Sym == SymbolMapByAddress.begin()) {
     return nullptr;
   }
+  --Sym;
 
-  if ((Sym->second->Address + Sym->second->Size) < Address.first) {
+  if (!FEXCore::Utils::ELFContainer::SymbolContainsAddress(Sym->second->Address, Sym->second->Size, Address.first)) {
     return nullptr;
   }
 
@@ -312,7 +361,6 @@ const ELFSymbol* ELFContainer::GetSymbolInRange(RangeType Address) {
 void ELFContainer::CalculateMemoryLayouts() {
   uint64_t MinPhysAddr = ~0ULL;
   uint64_t MaxPhysAddr = 0;
-  uint64_t PhysMemSize = 0;
 
   if (Mode == MODE_32BIT) {
     for (uint32_t i = 0; i < ProgramHeaders.size(); ++i) {
@@ -334,8 +382,10 @@ void ELFContainer::CalculateMemoryLayouts() {
       //
       // We need to ignore such empty sections, or we will mistakenly assume the elf starts at zero.
       if (hdr->p_memsz > 0) {
+        const uint64_t SegEnd =
+          hdr->p_memsz <= (std::numeric_limits<uint64_t>::max() - hdr->p_paddr) ? (hdr->p_paddr + hdr->p_memsz) : std::numeric_limits<uint64_t>::max();
         MinPhysAddr = std::min(MinPhysAddr, static_cast<uint64_t>(hdr->p_paddr));
-        MaxPhysAddr = std::max(MaxPhysAddr, static_cast<uint64_t>(hdr->p_paddr + hdr->p_memsz));
+        MaxPhysAddr = std::max(MaxPhysAddr, SegEnd);
       }
       if (hdr->p_type == PT_TLS) {
         TLSHeader._64 = hdr;
@@ -343,16 +393,8 @@ void ELFContainer::CalculateMemoryLayouts() {
     }
   }
 
-  // Calculate BRK
-  MaxPhysAddr = FEXCore::AlignUp(MaxPhysAddr, FEXCore::Utils::FEX_PAGE_SIZE);
-  BRKBase = MaxPhysAddr;
-  MaxPhysAddr += BRKSize;
-
-  PhysMemSize = MaxPhysAddr - MinPhysAddr;
-
-  MinPhysicalMemoryLocation = MinPhysAddr;
-  MaxPhysicalMemoryLocation = MaxPhysAddr;
-  PhysicalMemorySize = PhysMemSize;
+  FEXCore::Utils::ELFContainer::CalculatePhysMemorySpan(MinPhysAddr, MaxPhysAddr, FEXCore::Utils::FEX_PAGE_SIZE, BRKSize,
+                                                        MinPhysicalMemoryLocation, BRKBase, MaxPhysicalMemoryLocation, PhysicalMemorySize);
 }
 
 void ELFContainer::CalculateSymbols() {
@@ -360,11 +402,9 @@ void ELFContainer::CalculateSymbols() {
   if (Mode == MODE_32BIT) {
     const Elf32_Shdr* SymTabHeader {nullptr};
     const Elf32_Shdr* StringTableHeader {nullptr};
-    const char* StrTab {nullptr};
 
     const Elf32_Shdr* DynSymTabHeader {nullptr};
     const Elf32_Shdr* DynStringTableHeader {nullptr};
-    const char* DynStrTab {nullptr};
 
     for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
       const Elf32_Shdr* hdr = SectionHeaders.at(i)._32;
@@ -390,21 +430,25 @@ void ELFContainer::CalculateSymbols() {
     uint64_t NumSymTabSymbols = 0;
     uint64_t NumDynSymSymbols = 0;
     if (SymTabHeader) {
-      LOGMAN_THROW_A_FMT(SymTabHeader->sh_link < SectionHeaders.size(), "Symbol table string table section is wrong");
-      LOGMAN_THROW_A_FMT(SymTabHeader->sh_entsize == sizeof(Elf32_Sym), "Entry size doesn't match symbol entry");
-
-      StringTableHeader = SectionHeaders.at(SymTabHeader->sh_link)._32;
-      StrTab = &RawFile.at(StringTableHeader->sh_offset);
-      NumSymTabSymbols = SymTabHeader->sh_size / SymTabHeader->sh_entsize;
+      if (SymTabHeader->sh_link < SectionHeaders.size()) {
+        StringTableHeader = SectionHeaders.at(SymTabHeader->sh_link)._32;
+        if (FEXCore::Utils::ELFContainer::CheckRange(RawFile.size(), StringTableHeader->sh_offset, StringTableHeader->sh_size)) {
+          NumSymTabSymbols = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), SymTabHeader->sh_offset,
+                                                                                    SymTabHeader->sh_size, SymTabHeader->sh_entsize,
+                                                                                    sizeof(Elf32_Sym));
+        }
+      }
     }
 
     if (DynSymTabHeader) {
-      LOGMAN_THROW_A_FMT(DynSymTabHeader->sh_link < SectionHeaders.size(), "Symbol table string table section is wrong");
-      LOGMAN_THROW_A_FMT(DynSymTabHeader->sh_entsize == sizeof(Elf32_Sym), "Entry size doesn't match symbol entry");
-
-      DynStringTableHeader = SectionHeaders.at(DynSymTabHeader->sh_link)._32;
-      DynStrTab = &RawFile.at(DynStringTableHeader->sh_offset);
-      NumDynSymSymbols = DynSymTabHeader->sh_size / DynSymTabHeader->sh_entsize;
+      if (DynSymTabHeader->sh_link < SectionHeaders.size()) {
+        DynStringTableHeader = SectionHeaders.at(DynSymTabHeader->sh_link)._32;
+        if (FEXCore::Utils::ELFContainer::CheckRange(RawFile.size(), DynStringTableHeader->sh_offset, DynStringTableHeader->sh_size)) {
+          NumDynSymSymbols = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), DynSymTabHeader->sh_offset,
+                                                                                    DynSymTabHeader->sh_size, DynSymTabHeader->sh_entsize,
+                                                                                    sizeof(Elf32_Sym));
+        }
+      }
     }
 
     uint64_t NumSymbols = NumSymTabSymbols + NumDynSymSymbols;
@@ -412,10 +456,11 @@ void ELFContainer::CalculateSymbols() {
     Symbols.resize(NumSymbols);
     for (uint64_t i = 0; i < NumSymTabSymbols; ++i) {
       uint64_t offset = SymTabHeader->sh_offset + i * SymTabHeader->sh_entsize;
-      const Elf32_Sym* Symbol = reinterpret_cast<const Elf32_Sym*>(&RawFile.at(offset));
+      const Elf32_Sym* Symbol = reinterpret_cast<const Elf32_Sym*>(RawFile.data() + offset);
       if (ELF32_ST_VISIBILITY(Symbol->st_other) != STV_HIDDEN && Symbol->st_value != 0) {
-        const char* Name = &StrTab[Symbol->st_name];
-        if (Name[0] != '\0') {
+        const char* Name = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(), StringTableHeader->sh_offset,
+                                                                            StringTableHeader->sh_size, Symbol->st_name);
+        if (Name && Name[0] != '\0') {
           ELFSymbol* DefinedSymbol = &Symbols.at(i);
           DefinedSymbol->FileOffset = offset;
           DefinedSymbol->Address = Symbol->st_value;
@@ -433,10 +478,11 @@ void ELFContainer::CalculateSymbols() {
 
     for (uint64_t i = 0; i < NumDynSymSymbols; ++i) {
       uint64_t offset = DynSymTabHeader->sh_offset + i * DynSymTabHeader->sh_entsize;
-      const Elf32_Sym* Symbol = reinterpret_cast<const Elf32_Sym*>(&RawFile.at(offset));
+      const Elf32_Sym* Symbol = reinterpret_cast<const Elf32_Sym*>(RawFile.data() + offset);
       if (ELF32_ST_VISIBILITY(Symbol->st_other) != STV_HIDDEN && Symbol->st_value != 0) {
-        const char* Name = &DynStrTab[Symbol->st_name];
-        if (Name[0] != '\0') {
+        const char* Name = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(), DynStringTableHeader->sh_offset,
+                                                                            DynStringTableHeader->sh_size, Symbol->st_name);
+        if (Name && Name[0] != '\0') {
           ELFSymbol* DefinedSymbol = &Symbols.at(NumSymTabSymbols + i);
           DefinedSymbol->FileOffset = offset;
           DefinedSymbol->Address = Symbol->st_value;
@@ -452,43 +498,41 @@ void ELFContainer::CalculateSymbols() {
       }
     }
 
-    const Elf32_Shdr* StrHeader = SectionHeaders.at(Header._32.e_shstrndx)._32;
-    const char* SHStrings = &RawFile.at(StrHeader->sh_offset);
-    for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
-      const Elf32_Shdr* hdr = SectionHeaders.at(i)._32;
-      if (strcmp(&SHStrings[hdr->sh_name], ".eh_frame_hdr") == 0) {
-        auto eh_frame_hdr = &RawFile.at(hdr->sh_offset);
-        // we only handle this specific unwind table encoding
-        if (eh_frame_hdr[0] == 1 && eh_frame_hdr[1] == 0x1B && eh_frame_hdr[2] == 0x3 && eh_frame_hdr[3] == 0x3b) {
-          // ptr enc : 4 bytes, signed, pcrel
-          // fde count : 4 bytes udata
-          // table enc : 4 bytes, signed, datarel
-          int fde_count = *(int*)(eh_frame_hdr + 8);
-          UnwindEntries.clear();
-          UnwindEntries.reserve(fde_count);
+    if (Header._32.e_shstrndx < SectionHeaders.size()) {
+      const Elf32_Shdr* StrHeader = SectionHeaders.at(Header._32.e_shstrndx)._32;
+      for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
+        const Elf32_Shdr* hdr = SectionHeaders.at(i)._32;
+        const char* SecName = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(), StrHeader->sh_offset,
+                                                                               StrHeader->sh_size, hdr->sh_name);
+        if (SecName && strcmp(SecName, ".eh_frame_hdr") == 0) {
+          uint32_t FdeCount = 0;
+          if (FEXCore::Utils::ELFContainer::ParseEhFrameHdrFdeCount(RawFile.data(), RawFile.size(), hdr->sh_offset, hdr->sh_size, FdeCount)) {
+            const char* eh_frame_hdr = RawFile.data() + hdr->sh_offset;
+            UnwindEntries.clear();
+            UnwindEntries.reserve(FdeCount);
 
-          struct entry {
-            int32_t pc;
-            int32_t fde;
-          };
+            struct entry {
+              int32_t pc;
+              int32_t fde;
+            };
 
-          entry* Table = (entry*)(eh_frame_hdr + 12);
-          for (int f = 0; f < fde_count; f++) {
-            uintptr_t Entry = (uintptr_t)(Table[f].pc + hdr->sh_offset);
-            UnwindEntries.push_back(Entry);
+            for (uint32_t f = 0; f < FdeCount; ++f) {
+              entry TableEntry {};
+              memcpy(&TableEntry, eh_frame_hdr + 12 + static_cast<size_t>(f) * sizeof(entry), sizeof(entry));
+              uintptr_t Entry = static_cast<uintptr_t>(static_cast<int64_t>(TableEntry.pc) + static_cast<int64_t>(hdr->sh_offset));
+              UnwindEntries.push_back(Entry);
+            }
           }
+          break;
         }
-        break;
       }
     }
   } else {
     const Elf64_Shdr* SymTabHeader {nullptr};
     const Elf64_Shdr* StringTableHeader {nullptr};
-    const char* StrTab {nullptr};
 
     const Elf64_Shdr* DynSymTabHeader {nullptr};
     const Elf64_Shdr* DynStringTableHeader {nullptr};
-    const char* DynStrTab {nullptr};
 
     for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
       const Elf64_Shdr* hdr = SectionHeaders.at(i)._64;
@@ -514,21 +558,25 @@ void ELFContainer::CalculateSymbols() {
     uint64_t NumSymTabSymbols = 0;
     uint64_t NumDynSymSymbols = 0;
     if (SymTabHeader) {
-      LOGMAN_THROW_A_FMT(SymTabHeader->sh_link < SectionHeaders.size(), "Symbol table string table section is wrong");
-      LOGMAN_THROW_A_FMT(SymTabHeader->sh_entsize == sizeof(Elf64_Sym), "Entry size doesn't match symbol entry");
-
-      StringTableHeader = SectionHeaders.at(SymTabHeader->sh_link)._64;
-      StrTab = &RawFile.at(StringTableHeader->sh_offset);
-      NumSymTabSymbols = SymTabHeader->sh_size / SymTabHeader->sh_entsize;
+      if (SymTabHeader->sh_link < SectionHeaders.size()) {
+        StringTableHeader = SectionHeaders.at(SymTabHeader->sh_link)._64;
+        if (FEXCore::Utils::ELFContainer::CheckRange(RawFile.size(), StringTableHeader->sh_offset, StringTableHeader->sh_size)) {
+          NumSymTabSymbols = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), SymTabHeader->sh_offset,
+                                                                                    SymTabHeader->sh_size, SymTabHeader->sh_entsize,
+                                                                                    sizeof(Elf64_Sym));
+        }
+      }
     }
 
     if (DynSymTabHeader) {
-      LOGMAN_THROW_A_FMT(DynSymTabHeader->sh_link < SectionHeaders.size(), "Symbol table string table section is wrong");
-      LOGMAN_THROW_A_FMT(DynSymTabHeader->sh_entsize == sizeof(Elf64_Sym), "Entry size doesn't match symbol entry");
-
-      DynStringTableHeader = SectionHeaders.at(DynSymTabHeader->sh_link)._64;
-      DynStrTab = &RawFile.at(DynStringTableHeader->sh_offset);
-      NumDynSymSymbols = DynSymTabHeader->sh_size / DynSymTabHeader->sh_entsize;
+      if (DynSymTabHeader->sh_link < SectionHeaders.size()) {
+        DynStringTableHeader = SectionHeaders.at(DynSymTabHeader->sh_link)._64;
+        if (FEXCore::Utils::ELFContainer::CheckRange(RawFile.size(), DynStringTableHeader->sh_offset, DynStringTableHeader->sh_size)) {
+          NumDynSymSymbols = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), DynSymTabHeader->sh_offset,
+                                                                                    DynSymTabHeader->sh_size, DynSymTabHeader->sh_entsize,
+                                                                                    sizeof(Elf64_Sym));
+        }
+      }
     }
 
     uint64_t NumSymbols = NumSymTabSymbols + NumDynSymSymbols;
@@ -536,10 +584,11 @@ void ELFContainer::CalculateSymbols() {
     Symbols.resize(NumSymbols);
     for (uint64_t i = 0; i < NumSymTabSymbols; ++i) {
       uint64_t offset = SymTabHeader->sh_offset + i * SymTabHeader->sh_entsize;
-      const Elf64_Sym* Symbol = reinterpret_cast<const Elf64_Sym*>(&RawFile.at(offset));
+      const Elf64_Sym* Symbol = reinterpret_cast<const Elf64_Sym*>(RawFile.data() + offset);
       if (ELF64_ST_VISIBILITY(Symbol->st_other) != STV_HIDDEN && Symbol->st_value != 0) {
-        const char* Name = &StrTab[Symbol->st_name];
-        if (Name[0] != '\0') {
+        const char* Name = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(), StringTableHeader->sh_offset,
+                                                                            StringTableHeader->sh_size, Symbol->st_name);
+        if (Name && Name[0] != '\0') {
           ELFSymbol* DefinedSymbol = &Symbols.at(i);
           DefinedSymbol->FileOffset = offset;
           DefinedSymbol->Address = Symbol->st_value;
@@ -557,10 +606,11 @@ void ELFContainer::CalculateSymbols() {
 
     for (uint64_t i = 0; i < NumDynSymSymbols; ++i) {
       uint64_t offset = DynSymTabHeader->sh_offset + i * DynSymTabHeader->sh_entsize;
-      const Elf64_Sym* Symbol = reinterpret_cast<const Elf64_Sym*>(&RawFile.at(offset));
+      const Elf64_Sym* Symbol = reinterpret_cast<const Elf64_Sym*>(RawFile.data() + offset);
       if (ELF64_ST_VISIBILITY(Symbol->st_other) != STV_HIDDEN && Symbol->st_value != 0) {
-        const char* Name = &DynStrTab[Symbol->st_name];
-        if (Name[0] != '\0') {
+        const char* Name = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(), DynStringTableHeader->sh_offset,
+                                                                            DynStringTableHeader->sh_size, Symbol->st_name);
+        if (Name && Name[0] != '\0') {
           ELFSymbol* DefinedSymbol = &Symbols.at(NumSymTabSymbols + i);
           DefinedSymbol->FileOffset = offset;
           DefinedSymbol->Address = Symbol->st_value;
@@ -576,33 +626,33 @@ void ELFContainer::CalculateSymbols() {
       }
     }
 
-    const Elf64_Shdr* StrHeader = SectionHeaders.at(Header._64.e_shstrndx)._64;
-    const char* SHStrings = &RawFile.at(StrHeader->sh_offset);
-    for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
-      const Elf64_Shdr* hdr = SectionHeaders.at(i)._64;
-      if (strcmp(&SHStrings[hdr->sh_name], ".eh_frame_hdr") == 0) {
-        auto eh_frame_hdr = &RawFile.at(hdr->sh_offset);
-        // we only handle this specific unwind table encoding
-        if (eh_frame_hdr[0] == 1 && eh_frame_hdr[1] == 0x1B && eh_frame_hdr[2] == 0x3 && eh_frame_hdr[3] == 0x3b) {
-          // ptr enc : 4 bytes, signed, pcrel
-          // fde count : 4 bytes udata
-          // table enc : 4 bytes, signed, datarel
-          int fde_count = *(int*)(eh_frame_hdr + 8);
-          UnwindEntries.clear();
-          UnwindEntries.reserve(fde_count);
+    if (Header._64.e_shstrndx < SectionHeaders.size()) {
+      const Elf64_Shdr* StrHeader = SectionHeaders.at(Header._64.e_shstrndx)._64;
+      for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
+        const Elf64_Shdr* hdr = SectionHeaders.at(i)._64;
+        const char* SecName = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(), StrHeader->sh_offset,
+                                                                               StrHeader->sh_size, hdr->sh_name);
+        if (SecName && strcmp(SecName, ".eh_frame_hdr") == 0) {
+          uint32_t FdeCount = 0;
+          if (FEXCore::Utils::ELFContainer::ParseEhFrameHdrFdeCount(RawFile.data(), RawFile.size(), hdr->sh_offset, hdr->sh_size, FdeCount)) {
+            const char* eh_frame_hdr = RawFile.data() + hdr->sh_offset;
+            UnwindEntries.clear();
+            UnwindEntries.reserve(FdeCount);
 
-          struct entry {
-            int32_t pc;
-            int32_t fde;
-          };
+            struct entry {
+              int32_t pc;
+              int32_t fde;
+            };
 
-          entry* Table = (entry*)(eh_frame_hdr + 12);
-          for (int f = 0; f < fde_count; f++) {
-            uintptr_t Entry = (uintptr_t)(Table[f].pc + hdr->sh_offset);
-            UnwindEntries.push_back(Entry);
+            for (uint32_t f = 0; f < FdeCount; ++f) {
+              entry TableEntry {};
+              memcpy(&TableEntry, eh_frame_hdr + 12 + static_cast<size_t>(f) * sizeof(entry), sizeof(entry));
+              uintptr_t Entry = static_cast<uintptr_t>(static_cast<int64_t>(TableEntry.pc) + static_cast<int64_t>(hdr->sh_offset));
+              UnwindEntries.push_back(Entry);
+            }
           }
+          break;
         }
-        break;
       }
     }
   }
@@ -613,17 +663,23 @@ void ELFContainer::GetDynamicLibs() {
     for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
       const Elf32_Shdr* hdr = SectionHeaders[i]._32;
       if (hdr->sh_type == SHT_DYNAMIC) {
+        if (hdr->sh_link >= SectionHeaders.size()) {
+          continue;
+        }
         const Elf32_Shdr* StrHeader = SectionHeaders.at(hdr->sh_link)._32;
-        const char* SHStrings = &RawFile.at(StrHeader->sh_offset);
-
-        size_t Entries = hdr->sh_size / hdr->sh_entsize;
+        const size_t Entries = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), hdr->sh_offset, hdr->sh_size,
+                                                                                      hdr->sh_entsize, sizeof(Elf32_Dyn));
         for (size_t j = 0; j < Entries; ++j) {
-          const Elf32_Dyn* Dynamic = reinterpret_cast<const Elf32_Dyn*>(&RawFile.at(hdr->sh_offset + j * hdr->sh_entsize));
+          const Elf32_Dyn* Dynamic = reinterpret_cast<const Elf32_Dyn*>(RawFile.data() + hdr->sh_offset + j * hdr->sh_entsize);
           if (Dynamic->d_tag == DT_NULL) {
             break;
           }
           if (Dynamic->d_tag == DT_NEEDED) {
-            NecessaryLibs.emplace_back(&SHStrings[Dynamic->d_un.d_val]);
+            const char* Needed = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(), StrHeader->sh_offset,
+                                                                                  StrHeader->sh_size, Dynamic->d_un.d_val);
+            if (Needed) {
+              NecessaryLibs.emplace_back(Needed);
+            }
           }
         }
       }
@@ -632,17 +688,23 @@ void ELFContainer::GetDynamicLibs() {
     for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
       const Elf64_Shdr* hdr = SectionHeaders[i]._64;
       if (hdr->sh_type == SHT_DYNAMIC) {
+        if (hdr->sh_link >= SectionHeaders.size()) {
+          continue;
+        }
         const Elf64_Shdr* StrHeader = SectionHeaders.at(hdr->sh_link)._64;
-        const char* SHStrings = &RawFile.at(StrHeader->sh_offset);
-
-        size_t Entries = hdr->sh_size / hdr->sh_entsize;
+        const size_t Entries = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), hdr->sh_offset, hdr->sh_size,
+                                                                                      hdr->sh_entsize, sizeof(Elf64_Dyn));
         for (size_t j = 0; j < Entries; ++j) {
-          const Elf64_Dyn* Dynamic = reinterpret_cast<const Elf64_Dyn*>(&RawFile.at(hdr->sh_offset + j * hdr->sh_entsize));
+          const Elf64_Dyn* Dynamic = reinterpret_cast<const Elf64_Dyn*>(RawFile.data() + hdr->sh_offset + j * hdr->sh_entsize);
           if (Dynamic->d_tag == DT_NULL) {
             break;
           }
           if (Dynamic->d_tag == DT_NEEDED) {
-            NecessaryLibs.emplace_back(&SHStrings[Dynamic->d_un.d_val]);
+            const char* Needed = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(), StrHeader->sh_offset,
+                                                                                  StrHeader->sh_size, Dynamic->d_un.d_val);
+            if (Needed) {
+              NecessaryLibs.emplace_back(Needed);
+            }
           }
         }
       }
@@ -666,46 +728,45 @@ void ELFContainer::AddUnwindEntries(UnwindAdder Adder) {
 void ELFContainer::FixupRelocations(void* ELFBase, uint64_t GuestELFBase, SymbolGetter Getter) {
   if (Mode == MODE_32BIT) {
   } else {
-    const Elf64_Shdr* RelaHeader {nullptr};
-    const Elf64_Shdr* DynSymHeader {nullptr};
-
-    const Elf64_Shdr* StringTableHeader {nullptr};
-    const char* StrTab {nullptr};
-
     for (size_t i = 0; i < SectionHeaders.size(); ++i) {
       const auto* hdr = SectionHeaders[i]._64;
       if (hdr->sh_type == SHT_REL) {
         LogMan::Msg::DFmt("Unhandled REL section");
       } else if (hdr->sh_type == SHT_RELA) {
-        RelaHeader = hdr;
+        const Elf64_Shdr* RelaHeader = hdr;
+        const Elf64_Shdr* DynSymHeader {nullptr};
+        const Elf64_Shdr* StringTableHeader {nullptr};
+        uint64_t DynSymCount = 0;
 
-        if (RelaHeader->sh_info != 0) {
-          LOGMAN_THROW_A_FMT(RelaHeader->sh_info < SectionHeaders.size(), "Rela header pointers to invalid GOT header");
-        }
-
-        if (RelaHeader->sh_link != 0) {
-          LOGMAN_THROW_A_FMT(RelaHeader->sh_link < SectionHeaders.size(), "Rela header pointers to invalid dyndym header");
+        if (RelaHeader->sh_link != 0 && RelaHeader->sh_link < SectionHeaders.size()) {
           DynSymHeader = SectionHeaders.at(RelaHeader->sh_link)._64;
-
-          StringTableHeader = SectionHeaders.at(DynSymHeader->sh_link)._64;
-          StrTab = &RawFile.at(StringTableHeader->sh_offset);
+          if (DynSymHeader->sh_link < SectionHeaders.size()) {
+            StringTableHeader = SectionHeaders.at(DynSymHeader->sh_link)._64;
+            DynSymCount = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), DynSymHeader->sh_offset,
+                                                                                 DynSymHeader->sh_size, DynSymHeader->sh_entsize,
+                                                                                 sizeof(Elf64_Sym));
+          }
         }
 
-        const size_t EntryCount = RelaHeader->sh_size / RelaHeader->sh_entsize;
-        const auto* Entries = reinterpret_cast<const Elf64_Rela*>(&RawFile.at(RelaHeader->sh_offset));
-
+        const size_t EntryCount = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), RelaHeader->sh_offset,
+                                                                                         RelaHeader->sh_size, RelaHeader->sh_entsize,
+                                                                                         sizeof(Elf64_Rela));
         for (size_t j = 0; j < EntryCount; ++j) {
-          const auto* Entry = &Entries[j];
+          const auto* Entry = reinterpret_cast<const Elf64_Rela*>(RawFile.data() + RelaHeader->sh_offset + j * RelaHeader->sh_entsize);
           const uint32_t Sym = Entry->r_info >> 32;
           const uint32_t Type = Entry->r_info & ~0U;
           const Elf64_Sym* EntrySymbol {nullptr};
           const char* EntrySymbolName {nullptr};
-          if (DynSymHeader && Sym != 0) {
-            LOGMAN_THROW_A_FMT(DynSymHeader->sh_entsize == sizeof(Elf64_Sym), "Oops, entry size doesn't match");
-
-            const uint64_t offset = DynSymHeader->sh_offset + Sym * DynSymHeader->sh_entsize;
-            EntrySymbol = reinterpret_cast<const Elf64_Sym*>(&RawFile.at(offset));
-            EntrySymbolName = &StrTab[EntrySymbol->st_name];
+          if (DynSymHeader && StringTableHeader && Sym != 0 && Sym < DynSymCount) {
+            const uint64_t offset = DynSymHeader->sh_offset + static_cast<uint64_t>(Sym) * DynSymHeader->sh_entsize;
+            const auto* Candidate = reinterpret_cast<const Elf64_Sym*>(RawFile.data() + offset);
+            const char* SymName = FEXCore::Utils::ELFContainer::ReadBoundedCString(RawFile.data(), RawFile.size(),
+                                                                                   StringTableHeader->sh_offset, StringTableHeader->sh_size,
+                                                                                   Candidate->st_name);
+            if (SymName) {
+              EntrySymbol = Candidate;
+              EntrySymbolName = SymName;
+            }
           }
 
           if (Type == R_X86_64_IRELATIVE) { // 37/0x25
@@ -788,17 +849,11 @@ void ELFContainer::FixupRelocations(void* ELFBase, uint64_t GuestELFBase, Symbol
             if (EntrySymbol != nullptr) {
               // XXX: This is supposed to be a symbol with a TLS offset?
               *Location = EntrySymbol->st_value + Entry->r_addend;
-            } else {
+            } else if (TLSHeader._64) {
               // If we set Location to a value then apps crash
               // *Location = 0xDEADBEEFBAD0DAD3ULL;
               LogMan::Msg::DFmt("TPOFF without Entry? {:x} + {:x} + {:x}", GuestELFBase, TLSHeader._64->p_paddr, Entry->r_addend);
-              if (1) {
-                *Location = TLSHeader._64->p_paddr + Entry->r_addend;
-              } else if (Entry->r_offset == 0x1e3dc8) {
-                *Location = 0xDEADBEEFBAD0DAD8ULL;
-              } else {
-                *Location = Entry->r_addend - 0xb00'0;
-              }
+              *Location = TLSHeader._64->p_paddr + Entry->r_addend;
             }
           } else {
             LogMan::Msg::DFmt("Unknown relocation type: {}(0x{:x})", Type, Type);
@@ -815,9 +870,10 @@ void ELFContainer::GetInitLocations(uint64_t GuestELFBase, fextl::vector<uint64_
     for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
       const Elf32_Shdr* hdr = SectionHeaders[i]._32;
       if (hdr->sh_type == SHT_DYNAMIC) {
-        size_t Entries = hdr->sh_size / hdr->sh_entsize;
+        const size_t Entries = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), hdr->sh_offset, hdr->sh_size,
+                                                                                      hdr->sh_entsize, sizeof(Elf32_Dyn));
         for (size_t j = 0; j < Entries; ++j) {
-          const Elf32_Dyn* Dynamic = reinterpret_cast<const Elf32_Dyn*>(&RawFile.at(hdr->sh_offset + j * hdr->sh_entsize));
+          const Elf32_Dyn* Dynamic = reinterpret_cast<const Elf32_Dyn*>(RawFile.data() + hdr->sh_offset + j * hdr->sh_entsize);
           if (Dynamic->d_tag == DT_NULL) {
             break;
           }
@@ -828,13 +884,16 @@ void ELFContainer::GetInitLocations(uint64_t GuestELFBase, fextl::vector<uint64_
       }
     }
 
-    // Fill init_array
+    // Fill init_array (32-bit ELF entries are 32-bit addresses).
     for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
       const Elf32_Shdr* hdr = SectionHeaders[i]._32;
       if (hdr->sh_type == SHT_INIT_ARRAY) {
-        size_t Entries = hdr->sh_size / hdr->sh_entsize;
+        const size_t Entries = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), hdr->sh_offset, hdr->sh_size,
+                                                                                      hdr->sh_entsize, sizeof(uint32_t));
         for (size_t j = 0; j < Entries; ++j) {
-          Locations->emplace_back(GuestELFBase + *reinterpret_cast<const uint64_t*>(&RawFile.at(hdr->sh_offset + j * hdr->sh_entsize)));
+          uint32_t InitAddr = 0;
+          memcpy(&InitAddr, RawFile.data() + hdr->sh_offset + j * hdr->sh_entsize, sizeof(InitAddr));
+          Locations->emplace_back(GuestELFBase + InitAddr);
         }
       }
     }
@@ -843,9 +902,10 @@ void ELFContainer::GetInitLocations(uint64_t GuestELFBase, fextl::vector<uint64_
     for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
       const Elf64_Shdr* hdr = SectionHeaders[i]._64;
       if (hdr->sh_type == SHT_DYNAMIC) {
-        size_t Entries = hdr->sh_size / hdr->sh_entsize;
+        const size_t Entries = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), hdr->sh_offset, hdr->sh_size,
+                                                                                      hdr->sh_entsize, sizeof(Elf64_Dyn));
         for (size_t j = 0; j < Entries; ++j) {
-          const Elf64_Dyn* Dynamic = reinterpret_cast<const Elf64_Dyn*>(&RawFile.at(hdr->sh_offset + j * hdr->sh_entsize));
+          const Elf64_Dyn* Dynamic = reinterpret_cast<const Elf64_Dyn*>(RawFile.data() + hdr->sh_offset + j * hdr->sh_entsize);
           if (Dynamic->d_tag == DT_NULL) {
             break;
           }
@@ -860,9 +920,12 @@ void ELFContainer::GetInitLocations(uint64_t GuestELFBase, fextl::vector<uint64_
     for (uint32_t i = 0; i < SectionHeaders.size(); ++i) {
       const Elf64_Shdr* hdr = SectionHeaders[i]._64;
       if (hdr->sh_type == SHT_INIT_ARRAY) {
-        size_t Entries = hdr->sh_size / hdr->sh_entsize;
+        const size_t Entries = FEXCore::Utils::ELFContainer::ComputeSectionEntryCount(RawFile.size(), hdr->sh_offset, hdr->sh_size,
+                                                                                      hdr->sh_entsize, sizeof(uint64_t));
         for (size_t j = 0; j < Entries; ++j) {
-          Locations->emplace_back(GuestELFBase + *reinterpret_cast<const uint64_t*>(&RawFile.at(hdr->sh_offset + j * hdr->sh_entsize)));
+          uint64_t InitAddr = 0;
+          memcpy(&InitAddr, RawFile.data() + hdr->sh_offset + j * hdr->sh_entsize, sizeof(InitAddr));
+          Locations->emplace_back(GuestELFBase + InitAddr);
         }
       }
     }

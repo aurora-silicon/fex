@@ -1,0 +1,188 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 67
+  },
+  "Comment": [
+    "Verify PartialRegisterBfiElimination eliminates redundant partial-register",
+    "Bfi/Bfe chains while preserving disjoint subregisters and narrowing writes."
+  ],
+  "Instructions": {
+    "8-bit ALU chain (live-out)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov r8b, 1",
+        "shl r8b, cl",
+        "add r8b, r9b",
+        "xor r8b, r10b"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "lsl w20, w20, w7",
+        "add w20, w20, w13",
+        "eor w26, w20, w14",
+        "cmn wzr, w26, lsl #24",
+        "bfxil x12, x26, #0, #8",
+        "cfinv"
+      ]
+    },
+    "8-bit ALU chain (dead upper, full overwrite)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov r8b, 1",
+        "shl r8b, cl",
+        "or r8b, r10b",
+        "movzx ecx, r8b",
+        "mov r8d, r11d"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "lsl w20, w20, w7",
+        "orr w26, w20, w14",
+        "cmn wzr, w26, lsl #24",
+        "uxtb w7, w26",
+        "mov w12, w15",
+        "cfinv"
+      ]
+    },
+    "16-bit ALU chain (live-out)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "mov ax, 0x1234",
+        "add ax, bx",
+        "xor ax, cx",
+        "shl ax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1234",
+        "add w20, w20, w6",
+        "eor w20, w20, w7",
+        "lsl w0, w20, #16",
+        "cmn w0, w20, lsl #16",
+        "add w26, w20, w20",
+        "bfxil x4, x26, #0, #16",
+        "cfinv"
+      ]
+    },
+    "high-byte AH chain (live-out)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov ah, 1",
+        "add ah, bl",
+        "xor ah, cl"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "add w20, w6, w20",
+        "eor w26, w7, w20",
+        "cmn wzr, w26, lsl #24",
+        "bfi x4, x26, #8, #8",
+        "cfinv"
+      ]
+    },
+    "high-byte AH to movzx + full overwrite": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov ah, bl",
+        "movzx ecx, ah",
+        "mov eax, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "uxtb w7, w6",
+        "mov w4, w5"
+      ]
+    },
+    "disjoint AL and AH writes (preserve both)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov al, bl",
+        "mov ah, cl"
+      ],
+      "ExpectedArm64ASM": [
+        "bfxil x4, x6, #0, #8",
+        "bfi x4, x7, #8, #8"
+      ]
+    },
+    "widening AL to AX write (eliminate dead AL)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov al, bl",
+        "mov ax, cx"
+      ],
+      "ExpectedArm64ASM": [
+        "bfxil x4, x7, #0, #16"
+      ]
+    },
+    "narrowing AX to AL write (preserve AH)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov ax, bx",
+        "mov al, cl"
+      ],
+      "ExpectedArm64ASM": [
+        "bfxil x4, x6, #0, #16",
+        "bfxil x4, x7, #0, #8"
+      ]
+    },
+    "8-bit ALU chain before cmp (dead upper + dead flags)": {
+      "x86InstructionCount": 7,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "mov r8b, 1",
+        "shl r8b, cl",
+        "add r8b, r9b",
+        "xor r8b, r10b",
+        "movzx ecx, r8b",
+        "mov r8d, r11d",
+        "cmp rax, rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "lsl w20, w20, w7",
+        "add w20, w20, w13",
+        "eor w20, w20, w14",
+        "uxtb w7, w20",
+        "mov w12, w15",
+        "eor x27, x4, x5",
+        "subs x26, x4, x5"
+      ]
+    },
+    "high-byte AH chain before cmp (dead flags)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov ah, 1",
+        "add ah, bl",
+        "xor ah, cl",
+        "cmp rdx, rsi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "add w20, w6, w20",
+        "eor w20, w7, w20",
+        "bfi x4, x20, #8, #8",
+        "eor x27, x5, x10",
+        "subs x26, x5, x10"
+      ]
+    }
+  }
+}

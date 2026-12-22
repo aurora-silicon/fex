@@ -1,0 +1,149 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "CRYPTO",
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "AFP",
+      "SVE128",
+      "SVE256",
+      "I8MM",
+      "DOTPROD"
+    ],
+    "BinaryCacheVersion": 67
+  },
+  "Comment": [
+    "Tracks ARM64 instruction counts for SHA256/SHA1 crypto lowering, chained SHA256RNDS2 involution bypass, bit-test branch folding, and 32-bit KillMove."
+  ],
+  "Instructions": {
+    "sha256msg2 self-alias": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "sha256msg2 xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v0.2d, #0x0",
+        "zip2 v1.2d, v0.2d, v16.2d",
+        "sha256su1 v16.4s, v0.4s, v1.4s"
+      ]
+    },
+    "sha1nexte self-alias": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "sha1nexte xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "dup v2.4s, v16.s[3]",
+        "sha1h s2, s2",
+        "ext v2.16b, v2.16b, v2.16b, #4",
+        "add v16.4s, v16.4s, v2.4s"
+      ]
+    },
+    "chained 2-quad sha256rnds2": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 22,
+      "x86Insts": [
+        "sha256rnds2 xmm2, xmm1",
+        "pshufd xmm0, xmm0, 0xe",
+        "sha256rnds2 xmm1, xmm2",
+        "sha256rnds2 xmm2, xmm1",
+        "pshufd xmm0, xmm0, 0xe",
+        "sha256rnds2 xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "zip2 v2.2d, v17.2d, v18.2d",
+        "rev64 v2.4s, v2.4s",
+        "zip1 v3.2d, v17.2d, v18.2d",
+        "rev64 v3.4s, v3.4s",
+        "mov v4.16b, v2.16b",
+        "sha256h q4, q3, v16.4s",
+        "sha256h2 q3, q2, v16.4s",
+        "zip2 v2.2d, v3.2d, v4.2d",
+        "rev64 v18.4s, v2.4s",
+        "dup v2.4s, v16.s[0]",
+        "ext v16.16b, v16.16b, v2.16b, #8",
+        "zip1 v2.2d, v3.2d, v4.2d",
+        "rev64 v17.4s, v2.4s",
+        "mov v2.16b, v4.16b",
+        "sha256h q2, q3, v16.4s",
+        "sha256h2 q3, q4, v16.4s",
+        "zip2 v4.2d, v3.2d, v2.2d",
+        "rev64 v18.4s, v4.4s",
+        "dup v4.4s, v16.s[0]",
+        "ext v16.16b, v16.16b, v4.16b, #8",
+        "zip1 v2.2d, v3.2d, v2.2d",
+        "rev64 v17.4s, v2.4s"
+      ]
+    },
+    "killmove 32-bit neg": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov eax, ebx",
+        "neg eax",
+        "add ecx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "neg w4, w6",
+        "eor x27, x7, x5",
+        "adds w26, w7, w5",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "killmove 32-bit not": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov eax, ebx",
+        "not eax"
+      ],
+      "ExpectedArm64ASM": [
+        "mvn w4, w6"
+      ]
+    },
+    "killmove 32-bit bswap": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov eax, ebx",
+        "bswap eax"
+      ],
+      "ExpectedArm64ASM": [
+        "rev w4, w6"
+      ]
+    },
+    "killmove 32-bit sbb": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov eax, ebx",
+        "sbb eax, edx",
+        "add ecx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "sbc w4, w6, w5",
+        "eor x27, x7, x5",
+        "adds w26, w7, w5",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "killmove 32-bit cmovz": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov eax, ebx",
+        "cmovz eax, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "csel w4, w5, w6, eq"
+      ]
+    }
+  }
+}

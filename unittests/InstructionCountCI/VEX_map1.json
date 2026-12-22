@@ -13,7 +13,7 @@
       "FLAGM2",
       "FRINTTS"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "vmovups xmm0, xmm0": {
@@ -467,16 +467,17 @@
       ]
     },
     "vmovmskps rax, xmm0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Map 1 0b00 0x50 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ushr v2.4s, v16.4s, #31",
-        "index z3.s, #0, #1",
-        "ushl v2.4s, v2.4s, v3.4s",
-        "addv s2, v2.4s",
-        "mov w4, v2.s[0]"
+        "uzp2 v2.8h, v16.8h, v16.8h",
+        "mov x20, v2.d[0]",
+        "and x20, x20, #0x8000800080008000",
+        "orr x20, x20, x20, lsr #15",
+        "orr x20, x20, x20, lsr #30",
+        "ubfx x4, x20, #15, #4"
       ]
     },
     "vmovmskps rax, ymm0": {
@@ -509,18 +510,19 @@
       ]
     },
     "vmovmskpd rax, ymm0": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 1 0b01 0x50 256-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.q, z16.q[1]",
         "uzp2 v2.4s, v16.4s, v2.4s",
-        "ushr v2.4s, v2.4s, #31",
-        "index z3.s, #0, #1",
-        "ushl v2.4s, v2.4s, v3.4s",
-        "addv s2, v2.4s",
-        "mov w4, v2.s[0]"
+        "uzp2 v2.8h, v2.8h, v2.8h",
+        "mov x20, v2.d[0]",
+        "and x20, x20, #0x8000800080008000",
+        "orr x20, x20, x20, lsr #15",
+        "orr x20, x20, x20, lsr #30",
+        "ubfx x4, x20, #15, #4"
       ]
     },
     "vsqrtps xmm0, xmm1": {

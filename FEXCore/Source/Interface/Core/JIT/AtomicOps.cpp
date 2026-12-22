@@ -150,7 +150,7 @@ DEF_OP(AtomicSwap) {
                                                                                                                                  "size");
 
   auto MemSrc = GetReg(Op->Addr);
-  auto Src = GetReg(Op->Value);
+  auto Src = GetZeroableReg(Op->Value);
 
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = OpSize == IR::OpSize::i64Bit ? ARMEmitter::SubRegSize::i64Bit :
@@ -176,7 +176,7 @@ DEF_OP(AtomicFetchAdd) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
-  auto Src = GetReg(Op->Value);
+  auto Src = GetZeroableReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
     ldaddal(SubEmitSize, Src, GetReg(Node), MemSrc);
@@ -241,7 +241,7 @@ DEF_OP(AtomicFetchCLR) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
-  auto Src = GetReg(Op->Value);
+  auto Src = GetZeroableReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
     ldclral(SubEmitSize, Src, GetReg(Node), MemSrc);
@@ -262,7 +262,7 @@ DEF_OP(AtomicFetchOr) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
-  auto Src = GetReg(Op->Value);
+  auto Src = GetZeroableReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
     ldsetal(SubEmitSize, Src, GetReg(Node), MemSrc);
@@ -283,7 +283,7 @@ DEF_OP(AtomicFetchXor) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
-  auto Src = GetReg(Op->Value);
+  auto Src = GetZeroableReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
     ldeoral(SubEmitSize, Src, GetReg(Node), MemSrc);
@@ -304,18 +304,23 @@ DEF_OP(AtomicFetchNeg) {
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
   auto MemSrc = GetReg(Op->Addr);
+  auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics
-    ldr(SubEmitSize, TMP2, MemSrc);
+    // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics.
+    // Accumulate directly into Dst when it does not alias MemSrc to save a trailing move.
+    auto Cur = (Dst != MemSrc) ? Dst : TMP2.R();
+    ldr(SubEmitSize, Cur, MemSrc);
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    mov(EmitSize, TMP4, TMP2);
-    neg(EmitSize, TMP3, TMP2);
-    casal(SubEmitSize, TMP2, TMP3, MemSrc);
-    sub(EmitSize, TMP3, TMP2, TMP4);
+    mov(EmitSize, TMP4, Cur);
+    neg(EmitSize, TMP3, Cur);
+    casal(SubEmitSize, Cur, TMP3, MemSrc);
+    sub(EmitSize, TMP3, Cur, TMP4);
     (void)cbnz(EmitSize, TMP3, &LoopTop);
-    mov(EmitSize, GetReg(Node), TMP2.R());
+    if (Cur != Dst) {
+      mov(EmitSize, Dst, Cur);
+    }
   } else {
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);

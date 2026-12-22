@@ -11,137 +11,112 @@
       "SVE256",
       "SVEBITPERM"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "vtestps xmm0, xmm1": {
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x0e 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov w20, #0x80000000",
-        "dup v2.4s, w20",
-        "and v3.16b, v17.16b, v16.16b",
-        "bic v4.16b, v17.16b, v16.16b",
-        "and v3.16b, v3.16b, v2.16b",
-        "and v2.16b, v4.16b, v2.16b",
-        "umaxv h3, v3.8h",
-        "umaxv h2, v2.8h",
-        "umov w20, v3.h[0]",
-        "umov w21, v2.h[0]",
+        "and v2.16b, v17.16b, v16.16b",
+        "bic v3.16b, v17.16b, v16.16b",
+        "umaxp v2.4s, v2.4s, v3.4s",
+        "umaxp v2.4s, v2.4s, v2.4s",
+        "mov x20, v2.d[0]",
+        "lsr w21, w20, #31",
         "mov w27, #0x0",
-        "cmp x21, #0x0 (0)",
-        "cset x21, ne",
-        "cmp w20, #0x0 (0)",
-        "rmif x21, #63, #nzCv",
+        "cmp w21, #0x0 (0)",
+        "rmif x20, #62, #nzCv",
         "mov w26, #0x1"
       ]
     },
     "vtestps ymm0, ymm1": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x0e 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "and v4.16b, v17.16b, v16.16b",
-        "and v5.16b, v3.16b, v2.16b",
-        "ushr v4.4s, v4.4s, #31",
-        "ushr v5.4s, v5.4s, #31",
-        "add v4.4s, v5.4s, v4.4s",
-        "addv s4, v4.4s",
-        "mov w20, v4.s[0]",
-        "bic v4.16b, v17.16b, v16.16b",
+        "bic v5.16b, v17.16b, v16.16b",
+        "and v6.16b, v3.16b, v2.16b",
+        "orr v4.16b, v4.16b, v6.16b",
         "bic v2.16b, v3.16b, v2.16b",
-        "ushr v4.4s, v4.4s, #31",
-        "ushr v2.4s, v2.4s, #31",
-        "add v2.4s, v2.4s, v4.4s",
-        "addv s2, v2.4s",
-        "mov w21, v2.s[0]",
+        "orr v2.16b, v5.16b, v2.16b",
+        "umaxp v2.4s, v4.4s, v2.4s",
+        "umaxp v2.4s, v2.4s, v2.4s",
+        "mov x20, v2.d[0]",
+        "lsr w21, w20, #31",
         "mov w27, #0x0",
-        "cmp x21, #0x0 (0)",
-        "cset x21, ne",
-        "cmp w20, #0x0 (0)",
-        "rmif x21, #63, #nzCv",
+        "cmp w21, #0x0 (0)",
+        "rmif x20, #62, #nzCv",
         "mov w26, #0x1"
       ]
     },
     "vtestpd xmm0, xmm1": {
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x0f 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov x20, #0x8000000000000000",
-        "dup v2.2d, x20",
-        "and v3.16b, v17.16b, v16.16b",
-        "bic v4.16b, v17.16b, v16.16b",
-        "and v3.16b, v3.16b, v2.16b",
-        "and v2.16b, v4.16b, v2.16b",
-        "umaxv h3, v3.8h",
-        "umaxv h2, v2.8h",
-        "umov w20, v3.h[0]",
-        "umov w21, v2.h[0]",
+        "and v2.16b, v17.16b, v16.16b",
+        "bic v3.16b, v17.16b, v16.16b",
+        "uzp2 v2.4s, v2.4s, v3.4s",
+        "umaxp v2.4s, v2.4s, v2.4s",
+        "mov x20, v2.d[0]",
+        "lsr w21, w20, #31",
         "mov w27, #0x0",
-        "cmp x21, #0x0 (0)",
-        "cset x21, ne",
-        "cmp w20, #0x0 (0)",
-        "rmif x21, #63, #nzCv",
+        "cmp w21, #0x0 (0)",
+        "rmif x20, #62, #nzCv",
         "mov w26, #0x1"
       ]
     },
     "vtestpd ymm0, ymm1": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x0f 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "and v4.16b, v17.16b, v16.16b",
-        "and v5.16b, v3.16b, v2.16b",
-        "ushr v4.2d, v4.2d, #63",
-        "ushr v5.2d, v5.2d, #63",
-        "add v4.2d, v5.2d, v4.2d",
-        "addp v4.2d, v4.2d, v4.2d",
-        "mov x20, v4.d[0]",
-        "bic v4.16b, v17.16b, v16.16b",
+        "bic v5.16b, v17.16b, v16.16b",
+        "and v6.16b, v3.16b, v2.16b",
+        "orr v4.16b, v4.16b, v6.16b",
         "bic v2.16b, v3.16b, v2.16b",
-        "ushr v4.2d, v4.2d, #63",
-        "ushr v2.2d, v2.2d, #63",
-        "add v2.2d, v2.2d, v4.2d",
-        "addp v2.2d, v2.2d, v2.2d",
-        "mov x21, v2.d[0]",
+        "orr v2.16b, v5.16b, v2.16b",
+        "uzp2 v2.4s, v4.4s, v2.4s",
+        "umaxp v2.4s, v2.4s, v2.4s",
+        "mov x20, v2.d[0]",
+        "lsr w21, w20, #31",
         "mov w27, #0x0",
-        "cmp x21, #0x0 (0)",
-        "cset x21, ne",
-        "cmp w20, #0x0 (0)",
-        "rmif x21, #63, #nzCv",
+        "cmp w21, #0x0 (0)",
+        "rmif x20, #62, #nzCv",
         "mov w26, #0x1"
       ]
     },
     "vptest xmm0, xmm1": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "Map 2 0b01 0x16 128-bit"
       ],
       "ExpectedArm64ASM": [
         "and v2.16b, v16.16b, v17.16b",
         "bic v3.16b, v17.16b, v16.16b",
-        "umaxv h2, v2.8h",
-        "umaxp v3.4s, v3.4s, v3.4s",
-        "umov w20, v2.h[0]",
-        "mov x21, v3.d[0]",
+        "umaxp v2.4s, v2.4s, v3.4s",
+        "umaxp v2.4s, v2.4s, v2.4s",
+        "cmeq v2.4s, v2.4s, #0",
+        "mov x20, v2.d[0]",
+        "mov w26, #0x1",
+        "cmn w20, #0x1 (1)",
+        "rmif x20, #62, #nzCv",
         "mov w27, #0x0",
-        "cmp x21, #0x0 (0)",
-        "cset x21, ne",
-        "cmp w20, #0x0 (0)",
-        "rmif x21, #63, #nzCv",
-        "mov w26, #0x1"
+        "cfinv"
       ]
     },
     "vptest ymm0, ymm1": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x16 256-bit"
       ],
@@ -150,19 +125,18 @@
         "and v4.16b, v16.16b, v17.16b",
         "bic v5.16b, v17.16b, v16.16b",
         "and v6.16b, v2.16b, v3.16b",
+        "orr v4.16b, v4.16b, v6.16b",
         "bic v2.16b, v3.16b, v2.16b",
-        "umax v3.8h, v4.8h, v6.8h",
-        "umax v2.8h, v5.8h, v2.8h",
-        "umaxv h3, v3.8h",
+        "orr v2.16b, v5.16b, v2.16b",
+        "umaxp v2.4s, v4.4s, v2.4s",
         "umaxp v2.4s, v2.4s, v2.4s",
-        "umov w20, v3.h[0]",
-        "mov x21, v2.d[0]",
+        "cmeq v2.4s, v2.4s, #0",
+        "mov x20, v2.d[0]",
+        "mov w26, #0x1",
+        "cmn w20, #0x1 (1)",
+        "rmif x20, #62, #nzCv",
         "mov w27, #0x0",
-        "cmp x21, #0x0 (0)",
-        "cset x21, ne",
-        "cmp w20, #0x0 (0)",
-        "rmif x21, #63, #nzCv",
-        "mov w26, #0x1"
+        "cfinv"
       ]
     },
     "vptest ymm0, ymm0": {
@@ -718,42 +692,38 @@
       ]
     },
     "bextr eax, ebx, ecx": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b00 0xf7 32-bit"
       ],
       "ExpectedArm64ASM": [
-        "uxtb w20, w7",
-        "lsr w21, w6, w20",
-        "mov w22, #0x0",
-        "cmp w20, #0x1f (31)",
-        "csel w20, w21, w22, ls",
+        "lsr w20, w6, w7",
+        "tst x7, #0xe0",
+        "csel w20, w20, wzr, eq",
         "ubfx w21, w7, #8, #8",
         "mov x22, #0xffffffffffffffff",
-        "lsl w22, w22, w21",
-        "bic w22, w20, w22",
-        "cmp w21, #0x1f (31)",
-        "csel w4, w22, w20, ls",
+        "lsl w21, w22, w21",
+        "bic w21, w20, w21",
+        "tst x7, #0xe000",
+        "csel w4, w21, w20, eq",
         "cmp w4, #0x0 (0)"
       ]
     },
     "bextr rax, rbx, rcx": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b00 0xf7 64-bit"
       ],
       "ExpectedArm64ASM": [
-        "uxtb x20, w7",
-        "lsr x21, x6, x20",
-        "mov w22, #0x0",
-        "cmp x20, #0x3f (63)",
-        "csel x20, x21, x22, ls",
+        "lsr x20, x6, x7",
+        "tst x7, #0xc0",
+        "csel x20, x20, xzr, eq",
         "ubfx x21, x7, #8, #8",
         "mov x22, #0xffffffffffffffff",
-        "lsl x22, x22, x21",
-        "bic x22, x20, x22",
-        "cmp x21, #0x3f (63)",
-        "csel x4, x22, x20, ls",
+        "lsl x21, x22, x21",
+        "bic x21, x20, x21",
+        "tst x7, #0xc000",
+        "csel x4, x21, x20, eq",
         "cmp x4, #0x0 (0)"
       ]
     }

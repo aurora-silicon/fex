@@ -9,6 +9,7 @@ $end_info$
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Utils/Event.h>
+#include <FEXCore/Utils/GdbServerHelpers.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
@@ -40,8 +41,9 @@ private:
 
   void OpenListenSocket();
   void CloseListenSocket();
+  void CloseCommsSocketLocked();
   void StartThread();
-  fextl::string ReadPacket(const std::span<std::byte>& stream);
+  std::optional<fextl::string> ReadPacket(const std::span<std::byte>& stream);
   void SendPacket(fasio::tcp_socket&, const fextl::string& packet);
 
   void SendACK(fasio::tcp_socket&, bool NACK);
@@ -71,16 +73,7 @@ private:
   // Binary data transfer handlers
   // XFer function to correctly encode any reply
   static fextl::string EncodeXferString(const fextl::string& data, int offset, int length) {
-    if (offset == data.size()) {
-      return "l";
-    }
-    if (offset >= data.size()) {
-      return "E34"; // ERANGE
-    }
-    if ((data.size() - offset) > length) {
-      return "m" + data.substr(offset, length);
-    }
-    return "l" + data.substr(offset);
+    return FEXCore::Utils::GdbServer::EncodeXferReply(data, offset, length);
   };
 
   HandledPacketType XferCommandExecFile(const fextl::string& annex, int offset, int length);
@@ -144,12 +137,14 @@ private:
   fasio::poll_reactor Reactor;
   std::optional<fasio::tcp_acceptor> Acceptor;
   std::optional<fasio::tcp_socket> CommsSocket;
+  uint64_t CommsGeneration {0};
   fextl::vector<std::byte> CommsBuffer;
 
   std::pair<fextl::vector<std::byte>::iterator, bool> MatchPacket(fextl::vector<std::byte>::iterator begin, fextl::vector<std::byte>::iterator end);
-  void HandlePacket(fasio::error ec, size_t BytesInMessage);
+  void HandlePacket(uint64_t Generation, fasio::error ec, size_t BytesInMessage);
 
   std::mutex sendMutex;
+  std::atomic<bool> ShuttingDown {false};
   bool SettingNoAckMode {false};
   bool NoAckMode {false};
   bool NonStopMode {false};

@@ -14,12 +14,15 @@
 
 namespace FEX::Windows {
 uint32_t StatAlloc::FrontendAllocateSlots(uint32_t NewSize) {
-  if (CurrentSize == MAX_STATS_SIZE) {
+  if (!Base || CurrentSize >= MAX_STATS_SIZE) {
     LogMan::Msg::DFmt("Ran out of slots. Can't allocate more");
     return CurrentSize;
   }
 
   auto Result = UnixLib::AllocateSHMSlots(Base, std::min(NewSize, MAX_STATS_SIZE), MAX_STATS_SIZE);
+  if (!Result.SHMBase || Result.MappedSize <= CurrentSize) {
+    return CurrentSize;
+  }
 
   // Return the new size allocated, if it happened to change.
   return Result.MappedSize;

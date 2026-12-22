@@ -112,17 +112,18 @@ void OpDispatchBuilder::FILD(OpcodeArgs) {
   SaveNZCV();
 
   // Extract sign and make integer absolute
-  auto zero = Constant(0);
+  auto zero = _InlineConstant(0);
   _SubNZCV(OpSize::i64Bit, Data, zero);
   auto sign = _NZCVSelect(OpSize::i64Bit, CondClass::SLT, Constant(0x8000), zero);
   auto absolute = _Neg(OpSize::i64Bit, Data, CondClass::MI);
 
   // left justify the absolute integer
-  auto shift = Sub(OpSize::i64Bit, Constant(63), _FindMSB(IR::OpSize::i64Bit, absolute));
+  auto shift = _CountLeadingZeroes(OpSize::i64Bit, absolute);
   auto shifted = _Lshl(OpSize::i64Bit, absolute, shift);
 
   auto adjusted_exponent = Sub(OpSize::i64Bit, Constant(0x3fff + 63), shift);
-  auto zeroed_exponent = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, absolute, zero, zero, adjusted_exponent);
+  // Data == 0 iff absolute == 0, so reuse the NZCV flags already set by _SubNZCV above.
+  auto zeroed_exponent = _NZCVSelect(OpSize::i64Bit, CondClass::NEQ, adjusted_exponent, zero);
   auto upper = _Or(OpSize::i64Bit, sign, zeroed_exponent);
 
   Ref ConvertedData = _VLoadTwoGPRs(shifted, upper);
@@ -569,12 +570,8 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
   if (ReducedPrecisionMode) {
     // ignore the rounding precision, we're always 64-bit in F64.
-    // extract rounding mode
-    Ref roundingMode = NewFCW;
-    auto roundShift = Constant(10);
-    auto roundMask = Constant(3);
-    roundingMode = _Lshr(OpSize::i32Bit, roundingMode, roundShift);
-    roundingMode = _And(OpSize::i32Bit, roundingMode, roundMask);
+    // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
+    Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
     _SetRoundingMode(roundingMode, false, roundingMode);
   }
 
@@ -861,8 +858,6 @@ void OpDispatchBuilder::X87EMMS(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
-  CalculateDeferredFlags();
-
   uint16_t Opcode = Op->OP & 0b1111'1111'1000;
   uint8_t CC = 0;
 
@@ -893,6 +888,9 @@ void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
     break;
   default: LOGMAN_MSG_A_FMT("Unhandled FCMOV op: 0x{:x}", Opcode); break;
   }
+
+  // Only JP/JNP inspect PF; the other FCMOV conditions only read CF/ZF.
+  CalculateDeferredFlags(CC != 0xA && CC != 0xB);
 
   Ref VecCond = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, SelectCC0All1(CC));
   _F80VBSLStack(OpSize::i128Bit, VecCond, Op->OP & 7, 0);

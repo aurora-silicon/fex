@@ -70,9 +70,20 @@ struct AddrBaseCache {
 
   struct AnchorKey {
     uint32_t BaseVer {};
+    uint32_t IndexVer {};
+    uint32_t SegVer {};
     uint8_t BaseGPR {AddressMode::InvalidGPR};
+    uint8_t IndexGPR {AddressMode::InvalidGPR};
+    uint8_t IndexScale {1};
+    uint8_t SegmentPrefix {0};
     IR::OpSize GPRSize {};
     int64_t AnchorOffset {};
+
+    [[nodiscard]] bool SameBase(const AnchorKey& Other) const {
+      return BaseVer == Other.BaseVer && IndexVer == Other.IndexVer && SegVer == Other.SegVer &&
+             BaseGPR == Other.BaseGPR && IndexGPR == Other.IndexGPR && IndexScale == Other.IndexScale &&
+             SegmentPrefix == Other.SegmentPrefix && GPRSize == Other.GPRSize;
+    }
 
     bool operator==(const AnchorKey&) const = default;
   };
@@ -186,6 +197,38 @@ struct AddrBaseCache {
     return nullptr;
   }
 
+  template<typename FitsPred>
+  [[nodiscard]] Ref LookupRIPAnchorInRange(const AnchorKey& BaseKey, int64_t TargetOffset, uint32_t CurInstIndex,
+                                           FitsPred&& FitsResidual, int64_t& OutResidual) {
+    if (BaseKey.BaseGPR != AddressMode::RIPAnchorGPR) {
+      return nullptr;
+    }
+    for (size_t i = 0; i < RIPAnchorCount; ++i) {
+      if (!RIPAnchorEntries[i].Key.SameBase(BaseKey)) {
+        continue;
+      }
+      if ((CurInstIndex - RIPAnchorEntries[i].LastUseInstIndex) > MaxWindow) {
+        continue;
+      }
+      int64_t Residual = 0;
+      if (__builtin_sub_overflow(TargetOffset, RIPAnchorEntries[i].Key.AnchorOffset, &Residual)) {
+        continue;
+      }
+      if (!FitsResidual(Residual)) {
+        continue;
+      }
+      AnchorEntry Hit = RIPAnchorEntries[i];
+      Hit.LastUseInstIndex = CurInstIndex;
+      for (size_t j = i; j > 0; --j) {
+        RIPAnchorEntries[j] = RIPAnchorEntries[j - 1];
+      }
+      RIPAnchorEntries[0] = Hit;
+      OutResidual = Residual;
+      return Hit.Value;
+    }
+    return nullptr;
+  }
+
   void InsertRIPAnchor(const AnchorKey& Key, Ref Value, uint32_t CurInstIndex) {
     if (Key.BaseGPR != AddressMode::RIPAnchorGPR) {
       return;
@@ -214,7 +257,13 @@ struct AddrBaseCache {
     if ((CurInstIndex - E.LastUseInstIndex) > MaxWindow) {
       return false;
     }
-    if (E.Key.BaseGPR >= GPRVersion.size() || E.Key.BaseVer != GPRVersion[E.Key.BaseGPR]) {
+    if (E.Key.BaseGPR < GPRVersion.size() && E.Key.BaseVer != GPRVersion[E.Key.BaseGPR]) {
+      return false;
+    }
+    if (E.Key.IndexGPR < GPRVersion.size() && E.Key.IndexVer != GPRVersion[E.Key.IndexGPR]) {
+      return false;
+    }
+    if (E.Key.SegmentPrefix != 0 && E.Key.SegVer != SegVersion) {
       return false;
     }
     return true;
@@ -224,7 +273,7 @@ struct AddrBaseCache {
   Ref LookupAnchor(const AnchorKey& Key, uint32_t CurInstIndex) {
     for (size_t i = 0; i < AnchorCount; ++i) {
       if (AnchorEntries[i].Key == Key) {
-        if ((CurInstIndex - AnchorEntries[i].LastUseInstIndex) > MaxWindow) {
+        if (!IsAnchorLive(AnchorEntries[i], CurInstIndex)) {
           return nullptr;
         }
         AnchorEntry Hit = AnchorEntries[i];
@@ -235,6 +284,35 @@ struct AddrBaseCache {
         AnchorEntries[0] = Hit;
         return Hit.Value;
       }
+    }
+    return nullptr;
+  }
+
+  template<typename FitsPred>
+  [[nodiscard]] Ref LookupAnchorInRange(const AnchorKey& BaseKey, int64_t TargetOffset, uint32_t CurInstIndex,
+                                        FitsPred&& FitsResidual, int64_t& OutResidual) {
+    for (size_t i = 0; i < AnchorCount; ++i) {
+      if (!AnchorEntries[i].Key.SameBase(BaseKey)) {
+        continue;
+      }
+      if (!IsAnchorLive(AnchorEntries[i], CurInstIndex)) {
+        continue;
+      }
+      int64_t Residual = 0;
+      if (__builtin_sub_overflow(TargetOffset, AnchorEntries[i].Key.AnchorOffset, &Residual)) {
+        continue;
+      }
+      if (!FitsResidual(Residual)) {
+        continue;
+      }
+      AnchorEntry Hit = AnchorEntries[i];
+      Hit.LastUseInstIndex = CurInstIndex;
+      for (size_t j = i; j > 0; --j) {
+        AnchorEntries[j] = AnchorEntries[j - 1];
+      }
+      AnchorEntries[0] = Hit;
+      OutResidual = Residual;
+      return Hit.Value;
     }
     return nullptr;
   }

@@ -502,7 +502,15 @@ int main(int argc, char** argv, char** const envp) {
     putenv(HostEnv.data());
   }
 
-  ELFCodeLoader Loader {Program.ProgramPath, FEXFD, LDPath(), Args, ParsedArgs, envp, &Environment};
+  const auto ContainerPrefix = FEXCore::Config::FindContainerPrefix();
+  const FEX::XkbCompat::HostShimLocation HostShim {
+    .GlobalDataDir = GLOBAL_DATA_DIRECTORY,
+    .ContainerPrefix = ContainerPrefix,
+    .ExecutableDir = SelfPath ? std::string_view {*SelfPath} : std::string_view {},
+    .IsPortable = PortableInfo.IsPortable,
+  };
+  ELFCodeLoader Loader {
+    Program.ProgramPath, FEXFD, LDPath(), Args, ParsedArgs, envp, &Environment, ELFCodeLoader::InterpreterMode::Load, HostShim};
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Loader.Is64BitMode() ? "1" : "0");
 
   if (!Loader.ELFWasLoaded()) {
@@ -582,6 +590,9 @@ int main(int argc, char** argv, char** const envp) {
                           FEX::HLE::x64::CreateHandler(CTX.get(), SignalDelegation.get(), ThunkHandler.get()) :
                           FEX::HLE::x32::CreateHandler(CTX.get(), SignalDelegation.get(), ThunkHandler.get(), std::move(Allocator));
   SyscallHandler->SetCodeLoader(&Loader);
+  if (const auto& XkbShim = Loader.GetInjectedXkbShim()) {
+    SyscallHandler->RegisterXkbCompatShim(XkbShim->GuestPath, XkbShim->HostPath);
+  }
   CTX->SetSignalDelegator(SignalDelegation.get());
   CTX->SetSyscallHandler(SyscallHandler.get());
   CTX->SetThunkHandler(ThunkHandler.get());

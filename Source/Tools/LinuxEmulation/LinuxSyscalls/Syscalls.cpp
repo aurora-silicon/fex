@@ -12,6 +12,7 @@ $end_info$
 #include "FEXHeaderUtils/StringArgumentParser.h"
 #include "Linux/Utils/ELFContainer.h"
 #include "Linux/Utils/ELFParser.h"
+#include "Linux/Utils/XkbCompat.h"
 
 #include "LinuxSyscalls/LinuxAllocator.h"
 #include "LinuxSyscalls/SignalDelegator.h"
@@ -31,10 +32,12 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/CompilerDefs.h>
+#include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/fextl/fmt.h>
+#include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/sstream.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
@@ -354,23 +357,34 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   // - seccomp inheritance
   // - FEXServer FD inheritance (unshare(CLONE_NEWNET))
   // - FD_CLOEXEC set on FD on anonymous file FD.
-  const bool NeedsEnvpCopy = (IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || HasSeccomp || NeedsFDCopy || NeedsLoaderFD;
+  const bool NeedsFEXEnv = (IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || HasSeccomp || NeedsFDCopy || NeedsLoaderFD;
+  const bool ShouldStripXkbShim = SyscallHandler->HasInjectedXkbShim() && envp != nullptr;
+  const bool NeedsEnvpCopy = NeedsFEXEnv || ShouldStripXkbShim;
 
   // We are trying to execute a shebang handled by a different architecture interpreter (e.g. /usr/bin/python from the host FS).
   // In this case we just defer to the kernel.
   const bool IsForeignShebang = (IsShebang && InterpreterType == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF);
 
+  fextl::list<fextl::string> SanitizedEnvStrings;
   if (NeedsEnvpCopy) {
     if (envp) {
-      auto OldEnvp = envp;
-      while (*OldEnvp) {
-        ///< Copy the pointers to our own vector of environment variables.
-        EnvpArgs.emplace_back(*OldEnvp);
-        ++OldEnvp;
+      if (ShouldStripXkbShim) {
+        if (!FEX::XkbCompat::SanitizeGuestExecveEnvp(envp, FEX::XkbCompat::DefaultMaxPreloadValueBytes(), EnvpArgs, SanitizedEnvStrings,
+                                                     FEXCore::FaultSafeGuestRead::ReadGuestByte)) {
+          CloseSeccompFD();
+          return -EFAULT;
+        }
+      } else {
+        auto OldEnvp = envp;
+        while (*OldEnvp) {
+          ///< Copy the pointers to our own vector of environment variables.
+          EnvpArgs.emplace_back(*OldEnvp);
+          ++OldEnvp;
+        }
       }
     }
 
-    if (!IsBinfmtCompatible || NeedsFDCopy) {
+    if (NeedsFEXEnv && (!IsBinfmtCompatible || NeedsFDCopy)) {
       if (NeedsFDCopy) {
         // FEX needs the FD to live past execve when binfmt_misc isn't used,
         // so duplicate the FD if FD_CLOEXEC is set, which removes the FD_CLOEXEC flag.
@@ -938,6 +952,10 @@ bool SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
     };
     const auto SeccompResult = SeccompEmulator.ExecuteFilter(Frame, JITPC, &Args);
 
+    if (SeccompResult.Trapped) {
+      return true;
+    }
+
     if (SeccompResult.EarlyReturn) {
       SetResult(Frame, SeccompResult.Result);
       return false;
@@ -1041,7 +1059,10 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
     Thread->CTX->LockBeforeFork(Thread);
     if (std::try_lock(CodeCachePatchingMutex, VMATracking.Mutex, InlineSMCMutex) == -1) {
       if (FM.TryLockBeforeFork()) {
-        break;
+        if (SeccompEmulator.TryLockBeforeFork()) {
+          break;
+        }
+        FM.UnlockAfterFork(false);
       }
       InlineSMCMutex.unlock();
       VMATracking.Mutex.unlock();
@@ -1057,6 +1078,8 @@ void SyscallHandler::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) 
 }
 
 void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
+  // Release SeccompEmulator before TM.UnlockAfterFork() so child cleanup can safely call FreeSeccompFilters().
+  SeccompEmulator.UnlockAfterFork(Child);
   FM.UnlockAfterFork(Child);
   if (Child) {
     // Code maps are closed upon fork in the child

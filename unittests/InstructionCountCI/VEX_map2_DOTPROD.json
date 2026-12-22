@@ -13,12 +13,12 @@
       "SVEBITPERM",
       "I8MM"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "vpdpbusd xmm0, xmm1, xmm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Map 2 0b01 0x50 128-bit",
         "vpdpbusd xmm0, xmm1, xmm2",
@@ -31,10 +31,8 @@
         "movi v2.16b, #0x80",
         "eor v2.16b, v17.16b, v2.16b",
         "movi v3.16b, #0x40",
-        "mov v4.16b, v16.16b",
-        "sdot v4.4s, v18.16b, v3.16b",
-        "sdot v4.4s, v18.16b, v3.16b",
-        "mov v16.16b, v4.16b",
+        "sdot v16.4s, v18.16b, v3.16b",
+        "sdot v16.4s, v18.16b, v3.16b",
         "sdot v16.4s, v2.16b, v18.16b"
       ]
     },

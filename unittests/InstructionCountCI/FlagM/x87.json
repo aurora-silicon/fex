@@ -11,7 +11,7 @@
       "CSSC",
       "AFP"
     ],
-    "BinaryCacheVersion": 64
+    "BinaryCacheVersion": 67
   },
   "Instructions": {
     "fadd dword [rax]": {
@@ -2363,7 +2363,7 @@
       ]
     },
     "fxch st0, st1": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xc9 /1"
       ],
@@ -2379,16 +2379,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x303",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xca /1"
       ],
@@ -2404,16 +2402,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x505",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st3": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xcb /1"
       ],
@@ -2429,16 +2425,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x909",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st4": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xcc /1"
       ],
@@ -2454,16 +2448,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x1111",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st5": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xcd /1"
       ],
@@ -2479,16 +2471,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x2121",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st6": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xce /1"
       ],
@@ -2504,16 +2494,14 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x4141",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fxch st0, st7": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "0xd9 11b 0xcf /1"
       ],
@@ -2529,11 +2517,9 @@
         "str q3, [x21, #1056]",
         "str q2, [x22, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x8181",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -2573,7 +2559,7 @@
       ]
     },
     "ftst": {
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 24,
       "Comment": [
         "0xd9 11b 0xe4 /4"
       ],
@@ -2581,8 +2567,7 @@
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
         "ldr q2, [x20, #1056]",
-        "mov w20, #0x0",
-        "fmov d3, x20",
+        "movi v3.2d, #0x0",
         "str x30, [sp, #-16]!",
         "mov v0.16b, v2.16b",
         "mov v1.16b, v3.16b",
@@ -2924,7 +2909,7 @@
       ]
     },
     "fxtract": {
-      "ExpectedInstructionCount": 30,
+      "ExpectedInstructionCount": 28,
       "Comment": [
         "0xd9 11b 0xf4 /6"
       ],
@@ -2953,11 +2938,9 @@
         "str q2, [x22, #1056]",
         "str q3, [x21, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x303",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -4071,7 +4054,7 @@
       ]
     },
     "fucompp": {
-      "ExpectedInstructionCount": 37,
+      "ExpectedInstructionCount": 35,
       "Comment": [
         "0xda 11b 0xe9 /5"
       ],
@@ -4107,40 +4090,32 @@
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
-        "mov w22, #0xc0c0",
-        "lsr w20, w22, w20",
-        "bic w20, w21, w20",
+        "mov w22, #0x3f3f",
+        "lsl w20, w22, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "fild dword [rax]": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 26,
       "Comment": [
         "0xdf !11b /5"
       ],
       "ExpectedArm64ASM": [
         "ldrsw x20, [x4]",
         "mrs x21, nzcv",
-        "mov w22, #0x0",
         "cmp x20, #0x0 (0)",
-        "mov w23, #0x8000",
-        "csel x23, x23, x22, lt",
+        "mov w22, #0x8000",
+        "csel x22, x22, xzr, lt",
         "cneg x20, x20, mi",
-        "mov w24, #0x3f",
-        "mov x0, #0x3f",
-        "clz x30, x20",
-        "sub x30, x0, x30",
-        "sub x24, x24, x30",
-        "lsl x30, x20, x24",
-        "mov w18, #0x403e",
-        "sub x24, x18, x24",
-        "cmp x20, #0x0 (0)",
-        "csel x20, x22, x24, eq",
-        "orr x20, x23, x20",
-        "fmov d2, x30",
-        "fmov v2.D[1], x20",
+        "clz x23, x20",
+        "lsl x20, x20, x23",
+        "mov w24, #0x403e",
+        "sub x23, x24, x23",
+        "csel x23, x23, xzr, ne",
+        "orr x22, x22, x23",
+        "fmov d2, x20",
+        "fmov v2.D[1], x22",
         "msr nzcv, x21",
         "ldrb w20, [x28, #1051]",
         "add w20, w20, #0x7 (7)",
@@ -7205,7 +7180,7 @@
     },
     "fld and fnstsw": {
       "x86InstructionCount": 5,
-      "ExpectedInstructionCount": 83,
+      "ExpectedInstructionCount": 79,
       "x86Insts": [
         "fld dword [rax]",
         "fld dword [rax + 4]",
@@ -7266,16 +7241,14 @@
         "add x24, x28, x24, lsl #4",
         "str q2, [x24, #1056]",
         "ldrb w30, [x28, #1202]",
-        "mov w18, #0x8",
-        "sub w18, w18, w20",
-        "str x24, [sp]",
-        "mov w24, #0xf0f",
-        "lsr w24, w24, w18",
-        "orr w24, w30, w24",
-        "strb w24, [x28, #1202]",
-        "lsl x30, x20, #11",
-        "ldrb w18, [x28, #1048]",
-        "orr x30, x30, x18, lsl #8",
+        "mov w18, #0xf0f",
+        "lsl w18, w18, w20",
+        "orr w30, w30, w18, lsr #8",
+        "strb w30, [x28, #1202]",
+        "lsl x18, x20, #11",
+        "str w30, [sp]",
+        "ldrb w30, [x28, #1048]",
+        "orr x30, x18, x30, lsl #8",
         "ldrb w18, [x28, #1049]",
         "orr x30, x30, x18, lsl #9",
         "ldrb w18, [x28, #1050]",
@@ -7288,13 +7261,11 @@
         "str q5, [x21, #1056]",
         "str q4, [x22, #1056]",
         "str q3, [x23, #1056]",
-        "ldr x21, [sp]",
-        "str q2, [x21, #1056]",
-        "mov w21, #0x8",
-        "sub w20, w21, w20",
+        "str q2, [x24, #1056]",
         "mov w21, #0xf0f",
-        "lsr w20, w21, w20",
-        "orr w20, w24, w20",
+        "lsl w20, w21, w20",
+        "ldr w21, [sp]",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]",
         "add sp, sp, #0x10 (16)"
       ]
@@ -7314,114 +7285,100 @@
       ]
     },
     "ffree st1": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc1 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x1 (1)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xfdfd",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st2": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc2 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x2 (2)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xfbfb",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc3 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x3 (3)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xf7f7",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st4": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc4 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x4 (4)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xefef",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st5": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc5 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x5 (5)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xdfdf",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st6": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc6 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x6 (6)",
-        "and w20, w20, #0x7",
+        "mov w22, #0xbfbf",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "ffree st7": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0xdd 11b 0xc7 /0"
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -9144,7 +9101,7 @@
       ]
     },
     "fcompp": {
-      "ExpectedInstructionCount": 37,
+      "ExpectedInstructionCount": 35,
       "Comment": [
         "0xde 11b 0xd9 /3"
       ],
@@ -9180,11 +9137,9 @@
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
-        "mov w22, #0xc0c0",
-        "lsr w20, w22, w20",
-        "bic w20, w21, w20",
+        "mov w22, #0x3f3f",
+        "lsl w20, w22, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -10197,31 +10152,25 @@
       ]
     },
     "fild word [rax]": {
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 26,
       "Comment": [
         "0xdf !11b /0"
       ],
       "ExpectedArm64ASM": [
         "ldrsh x20, [x4]",
         "mrs x21, nzcv",
-        "mov w22, #0x0",
         "cmp x20, #0x0 (0)",
-        "mov w23, #0x8000",
-        "csel x23, x23, x22, lt",
+        "mov w22, #0x8000",
+        "csel x22, x22, xzr, lt",
         "cneg x20, x20, mi",
-        "mov w24, #0x3f",
-        "mov x0, #0x3f",
-        "clz x30, x20",
-        "sub x30, x0, x30",
-        "sub x24, x24, x30",
-        "lsl x30, x20, x24",
-        "mov w18, #0x403e",
-        "sub x24, x18, x24",
-        "cmp x20, #0x0 (0)",
-        "csel x20, x22, x24, eq",
-        "orr x20, x23, x20",
-        "fmov d2, x30",
-        "fmov v2.D[1], x20",
+        "clz x23, x20",
+        "lsl x20, x20, x23",
+        "mov w24, #0x403e",
+        "sub x23, x24, x23",
+        "csel x23, x23, xzr, ne",
+        "orr x22, x22, x23",
+        "fmov d2, x20",
+        "fmov v2.D[1], x22",
         "msr nzcv, x21",
         "ldrb w20, [x28, #1051]",
         "add w20, w20, #0x7 (7)",
@@ -11260,7 +11209,7 @@
     },
     "memcpy4_32": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 14,
       "x86Insts": [
         "fld dword [rax]",
         "fstp dword [rdx]",
@@ -11282,17 +11231,15 @@
         "str s2, [x5, #12]",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "memcpy4_64": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 14,
       "x86Insts": [
         "fld qword [rax]",
         "fstp qword [rdx]",
@@ -11314,17 +11261,15 @@
         "str d2, [x5, #32]",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
     "memcpy4_80": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 38,
+      "ExpectedInstructionCount": 36,
       "x86Insts": [
         "fld tword [rax]",
         "fstp tword [rdx]",
@@ -11368,11 +11313,9 @@
         "strh w20, [x21, #8]",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x1",
-        "add w20, w20, #0x7 (7)",
-        "and w20, w20, #0x7",
+        "mov w22, #0x7f7f",
         "lsl w20, w22, w20",
-        "bic w20, w21, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     }

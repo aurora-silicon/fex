@@ -7,8 +7,10 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
+#include <fcntl.h>
 #include <optional>
 #include <poll.h>
 #include <span>
@@ -55,9 +57,13 @@ struct poll_reactor {
 private:
   std::vector<pollfd> PollFDs;
   std::optional<int> CurrentFD; // FD that is currently being processed
+  bool Dispatching = false;
+  bool CurrentFDCanceled = false;
 
   bool is_stopped = false;
-  int AsyncStopRequest[2] = {-1, -1};
+  int AsyncStopReadFD = -1;
+  std::atomic<int> AsyncStopWriteFD {-1};
+  static_assert(std::atomic<int>::is_always_lock_free, "AsyncStopWriteFD must be lock-free for async-signal-safe stop_async()");
 
   // Maps FD to callback
   fextl::map<int, fextl::move_only_function<post_callback(error)>> callbacks;
@@ -71,30 +77,41 @@ private:
 
 public:
   ~poll_reactor() {
-    if (AsyncStopRequest[0] != -1) {
-      ::close(AsyncStopRequest[0]);
+    if (AsyncStopReadFD != -1) {
+      ::close(AsyncStopReadFD);
+      AsyncStopReadFD = -1;
     }
-    if (AsyncStopRequest[1] != -1) {
-      ::close(AsyncStopRequest[1]);
+    const int WriteFD = AsyncStopWriteFD.exchange(-1, std::memory_order_acq_rel);
+    if (WriteFD != -1) {
+      ::close(WriteFD);
     }
   }
 
-  // Adds an internal FD to wake up and exit the reactor when stop_async() is called from any thread.
-  void enable_async_stop() {
-    ::pipe(AsyncStopRequest);
-    PollFDs.push_back(pollfd {.fd = AsyncStopRequest[0], .events = POLLHUP, .revents = 0});
-    callbacks[AsyncStopRequest[0]] = [](error) {
+  // Adds an internal FD to wake up and exit the reactor when stop_async() is called from any thread or signal handler.
+  bool enable_async_stop() {
+    if (AsyncStopReadFD != -1) {
+      return true;
+    }
+    int PipeFDs[2] = {-1, -1};
+    if (::pipe2(PipeFDs, O_CLOEXEC) != 0) {
+      return false;
+    }
+    AsyncStopReadFD = PipeFDs[0];
+    PollFDs.push_back(pollfd {.fd = AsyncStopReadFD, .events = POLLHUP, .revents = 0});
+    callbacks[AsyncStopReadFD] = [](error) {
       return post_callback::stop_reactor;
     };
+    AsyncStopWriteFD.store(PipeFDs[1], std::memory_order_release);
+    return true;
   }
 
+  // Async-signal-safe, lock-free, and idempotent: safe to call repeatedly, concurrently, or before enable_async_stop().
   void stop_async() {
-    if (AsyncStopRequest[1] == -1) {
-      ERROR_AND_DIE_FMT("Tried to use stop_async without calling enable_async_stop during setup");
+    const int WriteFD = AsyncStopWriteFD.exchange(-1, std::memory_order_acq_rel);
+    if (WriteFD != -1) {
+      // Wake up run() thread by closing this pipe endpoint
+      ::close(WriteFD);
     }
-    // Wake up run() thread by closing this pipe endpoint
-    ::close(AsyncStopRequest[1]);
-    AsyncStopRequest[1] = -1;
   }
 
   void cleanup() {
@@ -110,14 +127,29 @@ public:
     // Process events queued before entering wait loop
     update_fd_list();
 
-    timespec ts = to_timespec(Timeout.value_or(std::chrono::nanoseconds {0}));
+    const bool HasTimeout = Timeout.has_value();
+    const auto ClampedTimeout = HasTimeout ? std::max(*Timeout, std::chrono::nanoseconds {0}) : std::chrono::nanoseconds {0};
+    const auto Deadline = HasTimeout ? (std::chrono::steady_clock::now() + ClampedTimeout) : std::chrono::steady_clock::time_point {};
 
-    // ppoll may return EINTR/EAGAIN, so a loop is used here. Normally, we return in the first iteration.
+    // ppoll may return EINTR, so recompute remaining monotonic timeout instead of resetting it.
     while (true) {
-      int Result = ::ppoll(PollFDs.data(), PollFDs.size(), Timeout ? &ts : nullptr, nullptr);
+      timespec ts {};
+      if (HasTimeout) {
+        const auto Remaining = Deadline - std::chrono::steady_clock::now();
+        if (Remaining <= std::chrono::nanoseconds {0}) {
+          ts = timespec {0, 0};
+        } else {
+          ts = to_timespec(std::chrono::duration_cast<std::chrono::nanoseconds>(Remaining));
+        }
+      }
+
+      int Result = ::ppoll(PollFDs.data(), PollFDs.size(), HasTimeout ? &ts : nullptr, nullptr);
 
       if (Result < 0) {
-        if (errno == EINTR || errno == EAGAIN) {
+        if (errno == EINTR) {
+          if (HasTimeout && std::chrono::steady_clock::now() >= Deadline) {
+            return error::timeout;
+          }
           continue;
         }
         return error::generic_errno;
@@ -125,6 +157,7 @@ public:
         return error::timeout;
       } else {
         // Walk the FDs and see if we got any results
+        Dispatching = true;
         for (auto& ActiveFD : PollFDs) {
           if (ActiveFD.revents == 0) {
             continue;
@@ -136,14 +169,21 @@ public:
           if (ActiveFD.revents & POLLIN) {
             // NOTE: For sockets, this is triggered on close, too. Pipes only report POLLHUP, however.
             CurrentFD = ActiveFD.fd;
+            CurrentFDCanceled = false;
 
-            auto Callback = std::move(callbacks[ActiveFD.fd]);
-            if (!Callback) {
+            auto It = callbacks.find(ActiveFD.fd);
+            if (It == callbacks.end() || !It->second) {
               ERROR_AND_DIE_FMT("Data available for reading on FD {} but no read callback registered", ActiveFD.fd);
             }
+            auto Callback = std::move(It->second);
+            callbacks.erase(It);
             auto Ret = Callback(error::success);
-            if (Ret == post_callback::repeat) {
-              callbacks[ActiveFD.fd] = std::move(Callback);
+            if (CurrentFDCanceled) {
+              ActiveFD.revents = 0;
+            } else if (Ret == post_callback::repeat) {
+              if (!callbacks.contains(ActiveFD.fd)) {
+                callbacks[ActiveFD.fd] = std::move(Callback);
+              }
             } else if (Ret == post_callback::drop) {
               // If no new callback was registered, drop the FD from the list and skip any remaining events
               if (!callbacks.contains(ActiveFD.fd)) {
@@ -156,16 +196,26 @@ public:
             CurrentFD.reset();
           }
           if (ActiveFD.revents & (POLLHUP | POLLERR | POLLNVAL | POLLRDHUP)) {
-            auto Callback = std::move(callbacks[ActiveFD.fd]);
-            if (Callback) {
-              is_stopped |= (Callback(error::eof) == post_callback::stop_reactor);
+            CurrentFD = ActiveFD.fd;
+            CurrentFDCanceled = false;
+            auto It = callbacks.find(ActiveFD.fd);
+            if (It != callbacks.end()) {
+              auto Callback = std::move(It->second);
+              callbacks.erase(It);
+              if (Callback) {
+                is_stopped |= (Callback(error::eof) == post_callback::stop_reactor);
+              }
             }
-            // Error or hangup, erase the socket from our list
-            QueuedEvents.push_back(Event {.FD = {.fd = ActiveFD.fd}, .Erase = true});
+            // Error or hangup, erase the socket from our list unless a new handler was bound for this FD.
+            if (!callbacks.contains(ActiveFD.fd)) {
+              QueuedEvents.push_back(Event {.FD = {.fd = ActiveFD.fd}, .Erase = true});
+            }
+            CurrentFD.reset();
           }
 
           ActiveFD.revents = 0;
         }
+        Dispatching = false;
 
         if (is_stopped) {
           cleanup();
@@ -192,9 +242,58 @@ public:
     [[maybe_unused]] auto Previous = std::exchange(callbacks[FD.fd], std::move(Callback));
     assert(!Previous && "May not queue multiple async operations");
 
-    // Add the FD to the poll list if it's not already contained
-    if (CurrentFD != FD.fd && PollFDs.end() == std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& Prev) { return FD.fd == Prev.fd; })) {
+    if (CurrentFD == FD.fd) {
+      CurrentFDCanceled = false;
+    }
+
+    // Drop any pending queued events for this FD (e.g. a deferred erase from cancel() earlier
+    // in the same dispatch cycle) so update_fd_list() does not erase the newly bound handler.
+    bool HadQueuedErase = false;
+    std::erase_if(QueuedEvents, [&](const Event& E) {
+      if (E.FD.fd == FD.fd) {
+        HadQueuedErase |= E.Erase;
+        return true;
+      }
+      return false;
+    });
+
+    // Update events if the FD is already tracked (or refresh the slot in-place if it was
+    // pending erase in this dispatch cycle); otherwise queue insertion.
+    if (auto It = std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& Prev) { return FD.fd == Prev.fd; }); It != PollFDs.end()) {
+      if (HadQueuedErase) {
+        *It = FD;
+      } else {
+        It->events = FD.events;
+      }
+    } else if (CurrentFD != FD.fd) {
       QueuedEvents.push_back(Event {.FD = FD, .Insert = true});
+    }
+  }
+
+  // Unregisters an FD and its callback from the reactor before closing the FD.
+  // Safe to call both from inside a reactor callback and on the reactor thread between runs.
+  void cancel(int FD) {
+    if (FD < 0) {
+      return;
+    }
+
+    callbacks.erase(FD);
+    if (CurrentFD == FD) {
+      CurrentFDCanceled = true;
+    }
+
+    std::erase_if(QueuedEvents, [FD](const Event& E) { return E.FD.fd == FD; });
+
+    if (auto It = std::find_if(PollFDs.begin(), PollFDs.end(), [FD](const pollfd& P) { return P.fd == FD; }); It != PollFDs.end()) {
+      if (Dispatching) {
+        // Cannot mutate PollFDs while run_one() is iterating it; suppress any remaining
+        // revents in the current ppoll() batch and defer removal to update_fd_list().
+        It->revents = 0;
+        QueuedEvents.push_back(Event {.FD = {.fd = FD}, .Erase = true});
+      } else {
+        std::iter_swap(It, std::prev(PollFDs.end()));
+        PollFDs.pop_back();
+      }
     }
   }
 
@@ -210,13 +309,19 @@ private:
   void update_fd_list() {
     for (auto& Event : QueuedEvents) {
       if (Event.Erase) {
-        std::iter_swap(std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& FD) { return FD.fd == Event.FD.fd; }), std::prev(PollFDs.end()));
-        PollFDs.pop_back();
+        if (auto It = std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& FD) { return FD.fd == Event.FD.fd; }); It != PollFDs.end()) {
+          std::iter_swap(It, std::prev(PollFDs.end()));
+          PollFDs.pop_back();
+        }
         callbacks.erase(Event.FD.fd);
       }
 
       if (Event.Insert) {
-        PollFDs.push_back(Event.FD);
+        if (auto It = std::find_if(PollFDs.begin(), PollFDs.end(), [&](auto& FD) { return FD.fd == Event.FD.fd; }); It != PollFDs.end()) {
+          *It = Event.FD;
+        } else {
+          PollFDs.push_back(Event.FD);
+        }
       }
     }
     QueuedEvents.clear();
@@ -256,15 +361,15 @@ struct mutable_buffer {
   mutable_buffer& operator+=(size_t NumBytes) {
     mutable_buffer* Current = this;
     while (Current->Next && NumBytes >= Current->Data.size_bytes()) {
-      NumBytes -= Data.size_bytes();
+      NumBytes -= Current->Data.size_bytes();
       Current = Current->Next;
       assert(Current->FD == std::nullopt);
     }
-    auto FD = std::exchange(this->FD, std::nullopt);
+    auto SavedFD = std::exchange(this->FD, std::nullopt);
     *this = *Current;
     Data = Data.subspan(std::min(Data.size_bytes(), NumBytes));
-    this->FD = FD;
-    return *Current;
+    this->FD = SavedFD;
+    return *this;
   }
 
   size_t count_chunks() const {
@@ -339,17 +444,21 @@ void async_read_until(AsyncReadStream& Stream, dynamic_vector_buffer Buffers, Ma
         }
       }
 
-      // Fill the entire remaining capacity, or resize for a minimum of 512 bytes
-      auto BytesToRead = std::max<size_t>(std::min(Buffers.Data.capacity(), Buffers.max_size) - EndPos, 512);
-      if (Buffers.Data.size() + BytesToRead > Buffers.max_size) {
-        ERROR_AND_DIE_FMT("Out of buffer space");
+      if (EndPos >= Buffers.max_size) {
+        UserCallback(error::invalid, 0);
+        return;
       }
+
+      // Fill the remaining capacity (or at least 512 bytes), clamped to max_size.
+      const size_t RemainingMax = Buffers.max_size - EndPos;
+      const size_t RemainingCap = Buffers.Data.capacity() > EndPos ? (Buffers.Data.capacity() - EndPos) : 0;
+      const size_t BytesToRead = std::min(RemainingMax, std::max<size_t>(RemainingCap, 512));
 
       Buffers.Data.resize(EndPos + BytesToRead);
 
-      // Queue data read.
+      // Queue data read into the newly reserved tail rather than overwriting [0, EndPos).
       // On completion, Reader will check if enough data was received and will queue more reads if needed.
-      Stream.async_read_some(mutable_buffer {std::span {Buffers.Data}}, *this);
+      Stream.async_read_some(mutable_buffer {std::span {Buffers.Data}.subspan(EndPos, BytesToRead)}, *this);
     }
   };
 
@@ -372,14 +481,17 @@ std::size_t read(AsyncReadStream& Stream, mutable_buffer Buffers, error& ec) {
   while (Buffers.size() != 0 || Buffers.FD) {
     auto BytesRead = Stream.read_some(Buffers, ec);
     TotalBytesRead += BytesRead;
-    if (Buffers.FD) {
-      LOGMAN_THROW_A_FMT(**Buffers.FD != -1, "Receiver requested a file descriptor but none was sent");
-      (void)Buffers.consume_fd();
-    }
-    Buffers += BytesRead;
     if (ec != error::success) {
       return TotalBytesRead;
     }
+    if (Buffers.FD) {
+      if (**Buffers.FD == -1) {
+        ec = error::invalid;
+        return TotalBytesRead;
+      }
+      (void)Buffers.consume_fd();
+    }
+    Buffers += BytesRead;
   }
   ec = error::success;
   return TotalBytesRead;
@@ -398,13 +510,13 @@ std::size_t write(AsyncReadStream& Stream, mutable_buffer Buffers, error& ec) {
   while (Buffers.size() != 0 || Buffers.FD) {
     auto BytesWritten = Stream.write_some(Buffers, ec);
     TotalBytesWritten += BytesWritten;
+    if (ec != error::success) {
+      return TotalBytesWritten;
+    }
     if (Buffers.FD) {
       (void)Buffers.consume_fd();
     }
     Buffers += BytesWritten;
-    if (ec != error::success) {
-      return TotalBytesWritten;
-    }
   }
   ec = error::success;
   return TotalBytesWritten;
@@ -431,7 +543,9 @@ struct posix_descriptor {
     if (&Other == this) {
       return *this;
     }
-    posix_descriptor::~posix_descriptor();
+    if (FD != -1) {
+      ::close(FD);
+    }
     Reactor = Other.Reactor;
     FD = std::exchange(Other.FD, -1);
     return *this;
