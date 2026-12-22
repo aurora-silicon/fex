@@ -1384,13 +1384,13 @@
       "ExpectedInstructionCount": 7,
       "Comment": "GROUP2 0xd1 /2",
       "ExpectedArm64ASM": [
-        "mov w20, w4",
-        "cset x21, lo",
-        "orr w4, w21, w20, lsl #1",
-        "eor x21, x20, #0x80000000",
+        "cset x20, lo",
+        "orr w20, w20, w4, lsl #1",
+        "eor x21, x4, #0x80000000",
         "rmif x21, #30, #nzCv",
-        "eor w20, w4, w20",
-        "rmif x20, #31, #nzcV"
+        "eor w21, w20, w4",
+        "rmif x21, #31, #nzcV",
+        "mov x4, x20"
       ]
     },
     "rcl rax, 1": {

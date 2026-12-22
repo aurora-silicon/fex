@@ -39,8 +39,8 @@
         "Map 3 0b01 0x00 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #208]",
-        "ext v16.16b, v2.16b, v17.16b, #8",
+        "ldr q16, [x28, #208]",
+        "ext v16.16b, v16.16b, v17.16b, #8",
         "dup v2.2d, v17.d[0]",
         "str q2, [x28, #192]"
       ]

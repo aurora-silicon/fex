@@ -5970,8 +5970,8 @@
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x4]",
-        "ushr v2.4s, v2.4s, #16",
-        "shl v16.4s, v2.4s, #16",
+        "ushr v16.4s, v2.4s, #16",
+        "shl v16.4s, v16.4s, #16",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -5982,8 +5982,8 @@
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x4]",
-        "ushr v2.4s, v2.4s, #16",
-        "shl v16.4s, v2.4s, #16",
+        "ushr v16.4s, v2.4s, #16",
+        "shl v16.4s, v16.4s, #16",
         "ushr v3.4s, v3.4s, #16",
         "shl v3.4s, v3.4s, #16",
         "str q3, [x28, #192]"
@@ -6476,10 +6476,10 @@
         "aese v0.16b, v2.16b",
         "aesmc v0.16b, v0.16b",
         "eor v16.16b, v0.16b, v18.16b",
-        "aese v2.16b, v3.16b",
-        "aesmc v2.16b, v2.16b",
-        "eor v2.16b, v2.16b, v4.16b",
-        "str q2, [x28, #192]"
+        "aese v3.16b, v2.16b",
+        "aesmc v3.16b, v3.16b",
+        "eor v3.16b, v3.16b, v4.16b",
+        "str q3, [x28, #192]"
       ]
     },
     "vaesenclast xmm0, xmm1, xmm2": {
@@ -6506,9 +6506,9 @@
         "mov v0.16b, v17.16b",
         "aese v0.16b, v2.16b",
         "eor v16.16b, v0.16b, v18.16b",
-        "aese v2.16b, v3.16b",
-        "eor v2.16b, v2.16b, v4.16b",
-        "str q2, [x28, #192]"
+        "aese v3.16b, v2.16b",
+        "eor v3.16b, v3.16b, v4.16b",
+        "str q3, [x28, #192]"
       ]
     },
     "vaesdec xmm0, xmm1, xmm2": {
@@ -6537,10 +6537,10 @@
         "aesd v0.16b, v2.16b",
         "aesimc v0.16b, v0.16b",
         "eor v16.16b, v0.16b, v18.16b",
-        "aesd v2.16b, v3.16b",
-        "aesimc v2.16b, v2.16b",
-        "eor v2.16b, v2.16b, v4.16b",
-        "str q2, [x28, #192]"
+        "aesd v3.16b, v2.16b",
+        "aesimc v3.16b, v3.16b",
+        "eor v3.16b, v3.16b, v4.16b",
+        "str q3, [x28, #192]"
       ]
     },
     "vaesdeclast xmm0, xmm1, xmm2": {
@@ -6567,9 +6567,9 @@
         "mov v0.16b, v17.16b",
         "aesd v0.16b, v2.16b",
         "eor v16.16b, v0.16b, v18.16b",
-        "aesd v2.16b, v3.16b",
-        "eor v2.16b, v2.16b, v4.16b",
-        "str q2, [x28, #192]"
+        "aesd v3.16b, v2.16b",
+        "eor v3.16b, v3.16b, v4.16b",
+        "str q3, [x28, #192]"
       ]
     }
   }

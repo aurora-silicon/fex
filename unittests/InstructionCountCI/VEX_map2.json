@@ -5085,8 +5085,8 @@
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x4]",
-        "ushr v2.4s, v2.4s, #16",
-        "shl v16.4s, v2.4s, #16"
+        "ushr v16.4s, v2.4s, #16",
+        "shl v16.4s, v16.4s, #16"
       ]
     },
     "db 0xc4, 0xe2, 0x7f, 0xb0, 0x00 ; vcvtneobf162ps ymm0, [rax]": {
@@ -5567,10 +5567,10 @@
         "aese v0.16b, v2.16b",
         "aesmc v0.16b, v0.16b",
         "eor v5.16b, v0.16b, v18.16b",
-        "aese v2.16b, v3.16b",
-        "aesmc v2.16b, v2.16b",
-        "eor v2.16b, v2.16b, v4.16b",
-        "mov z1.q, q2",
+        "aese v3.16b, v2.16b",
+        "aesmc v3.16b, v3.16b",
+        "eor v3.16b, v3.16b, v4.16b",
+        "mov z1.q, q3",
         "mov z16.d, z5.d",
         "not p0.b, p7/z, p6.b",
         "mov z16.b, p0/m, z1.b"
@@ -5600,9 +5600,9 @@
         "mov v0.16b, v17.16b",
         "aese v0.16b, v2.16b",
         "eor v5.16b, v0.16b, v18.16b",
-        "aese v2.16b, v3.16b",
-        "eor v2.16b, v2.16b, v4.16b",
-        "mov z1.q, q2",
+        "aese v3.16b, v2.16b",
+        "eor v3.16b, v3.16b, v4.16b",
+        "mov z1.q, q3",
         "mov z16.d, z5.d",
         "not p0.b, p7/z, p6.b",
         "mov z16.b, p0/m, z1.b"
@@ -5634,10 +5634,10 @@
         "aesd v0.16b, v2.16b",
         "aesimc v0.16b, v0.16b",
         "eor v5.16b, v0.16b, v18.16b",
-        "aesd v2.16b, v3.16b",
-        "aesimc v2.16b, v2.16b",
-        "eor v2.16b, v2.16b, v4.16b",
-        "mov z1.q, q2",
+        "aesd v3.16b, v2.16b",
+        "aesimc v3.16b, v3.16b",
+        "eor v3.16b, v3.16b, v4.16b",
+        "mov z1.q, q3",
         "mov z16.d, z5.d",
         "not p0.b, p7/z, p6.b",
         "mov z16.b, p0/m, z1.b"
@@ -5667,9 +5667,9 @@
         "mov v0.16b, v17.16b",
         "aesd v0.16b, v2.16b",
         "eor v5.16b, v0.16b, v18.16b",
-        "aesd v2.16b, v3.16b",
-        "eor v2.16b, v2.16b, v4.16b",
-        "mov z1.q, q2",
+        "aesd v3.16b, v2.16b",
+        "eor v3.16b, v3.16b, v4.16b",
+        "mov z1.q, q3",
         "mov z16.d, z5.d",
         "not p0.b, p7/z, p6.b",
         "mov z16.b, p0/m, z1.b"

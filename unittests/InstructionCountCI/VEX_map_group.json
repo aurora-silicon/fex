@@ -522,8 +522,8 @@
         "Map group 14 0b111 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "ext v16.16b, v2.16b, v17.16b, #1"
+        "movi v16.2d, #0x0",
+        "ext v16.16b, v16.16b, v17.16b, #1"
       ]
     },
     "vpslldq xmm0, xmm1, 16": {

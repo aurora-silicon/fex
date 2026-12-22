@@ -1439,8 +1439,8 @@
       "Comment": "0x66 0x0f 0xe6",
       "ExpectedArm64ASM": [
         "frint32z v2.2d, v17.2d",
-        "fcvtzs v2.2d, v2.2d",
-        "xtn v16.2s, v2.2d"
+        "fcvtzs v16.2d, v2.2d",
+        "xtn v16.2s, v16.2d"
       ]
     },
     "movntdq [rax], xmm0": {

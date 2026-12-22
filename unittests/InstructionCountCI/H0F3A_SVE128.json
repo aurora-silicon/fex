@@ -103,8 +103,8 @@
         "movi v2.2d, #0x0",
         "fmul v3.4s, v16.4s, v17.4s",
         "faddv s3, p6, z3.s",
-        "mov v2.s[1], v3.s[0]",
         "mov v16.16b, v2.16b",
+        "mov v16.s[1], v3.s[0]",
         "mov v16.s[2], v3.s[0]"
       ]
     },
@@ -142,8 +142,8 @@
         "movi v2.2d, #0x0",
         "fmul v3.4s, v16.4s, v17.4s",
         "faddv s3, p6, z3.s",
-        "mov v2.s[0], v3.s[0]",
         "mov v16.16b, v2.16b",
+        "mov v16.s[0], v3.s[0]",
         "mov v16.s[3], v3.s[0]"
       ]
     },
