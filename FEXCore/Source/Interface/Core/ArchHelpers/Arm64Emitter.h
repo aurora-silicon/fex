@@ -321,12 +321,6 @@ protected:
   }
 #endif
 
-#ifdef VIXL_SIMULATOR
-  vixl::aarch64::Decoder SimDecoder;
-  vixl::aarch64::Simulator Simulator;
-  constexpr static size_t SimulatorStackSize = 8 * 1024 * 1024;
-#endif
-
 #ifdef VIXL_DISASSEMBLER
   fextl::vector<char> DisasmBuffer;
   constexpr static int DISASM_BUFFER_SIZE {256};

@@ -63,6 +63,14 @@ public:
   SignalDelegatorConfig MakeSignalDelegatorConfig() const;
 
 protected:
+#ifdef VIXL_SIMULATOR
+  // Only the dispatcher runs code in the simulator. Setting one up maps a stack and fills large tables,
+  // so the other emitters (one for each JIT thread and for each block loaded from a cache) don't have one.
+  constexpr static size_t SimulatorStackSize = 8 * 1024 * 1024;
+  vixl::aarch64::Decoder SimDecoder;
+  vixl::aarch64::Simulator Simulator;
+#endif
+
   FEXCore::Context::ContextImpl* CTX;
 
   using AsmDispatch = void (*)(FEXCore::Core::CpuStateFrame* Frame, bool SingleInst);
