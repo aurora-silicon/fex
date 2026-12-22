@@ -441,3 +441,25 @@ TEST_CASE("CallReturnNopPadding - page boundary and unreadable memory after CALL
     CHECK(Env.CountCallReturnBlocks(0x104) == 0);
   }
 }
+
+TEST_CASE("CallReturnNopPadding - the cases of a switch join the multiblock") {
+  CallReturnNopTestEnv Env;
+  Env.ResetCodeBuffer();
+  // cmp eax, 2; ja +0x3b (0x040); lea rcx, [rip + 0x54] (0x060); movsxd rax, dword [rcx + rax*4]; add rax, rcx; jmp rax
+  Env.WriteBytes(
+    0x000, {0x83, 0xF8, 0x02, 0x77, 0x3B, 0x48, 0x8D, 0x0D, 0x54, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xC8, 0xFF, 0xE0});
+  Env.WriteBytes(0x020, {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}); // case 0
+  Env.WriteBytes(0x030, {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3}); // case 2
+  Env.WriteBytes(0x040, {0xC3});                               // default
+  Env.WriteBytes(0x050, {0xC3});                               // Belongs to the entry behind the end of the table
+  Env.WriteBytes(0x060, {0xC0, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x80, 0xD0, 0xFF, 0xFF, 0xFF, 0xF0, 0xFF, 0xFF, 0xFF});
+  REQUIRE(Env.CompileAt(0x000) != 0);
+
+  const uint64_t Base = reinterpret_cast<uint64_t>(Env.CodeBuf);
+  for (const uint64_t Case : {0x020, 0x030}) {
+    CHECK(Env.HasEntryPointAt(Base + Case));
+    CHECK(Env.HasBlockAt(Base + Case));
+  }
+  CHECK(Env.HasBlockAt(Base + 0x040));
+  CHECK_FALSE(Env.HasBlockAt(Base + 0x050));
+}
