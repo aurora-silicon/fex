@@ -2793,6 +2793,8 @@ enum FoldCandidate : uint8_t {
   HAS_SCALAR_INSERT = 1U << 5,
   // RemoveKnownZeroHighStores: a store that may set the upper half of a YMM register. Again for the whole function.
   HAS_CONTEXT_STORE = 1U << 6,
+  // AtomicConstantFoldPass: an atomic operation. This is for the whole function too.
+  HAS_ATOMIC_FETCH = 1U << 7,
 };
 
 constexpr auto FoldCandidates = [] {
@@ -2811,6 +2813,9 @@ constexpr auto FoldCandidates = [] {
   }
   for (auto Op : {OP_CONTEXTCLEAR, OP_STORECONTEXT, OP_STORECONTEXTPAIR}) {
     Ret[Op] |= HAS_CONTEXT_STORE;
+  }
+  for (auto Op : {OP_ATOMICFETCHADD, OP_ATOMICFETCHSUB, OP_ATOMICFETCHAND, OP_ATOMICFETCHCLR, OP_ATOMICFETCHOR, OP_ATOMICFETCHXOR, OP_ATOMICSWAP}) {
+    Ret[Op] |= HAS_ATOMIC_FETCH;
   }
   for (auto Op : {OP_LSHL, OP_LSHR, OP_NOT}) {
     // FoldBitwiseExtrAndBitfield makes bitfield extracts, which FoldSignExtendAndNarrowBfe then looks at.
@@ -2850,6 +2855,7 @@ void DeadFlagCalculationEliminination::FindFoldCandidates(IRListView& CurrentIR)
 
   HasScalarInsert = FoundAnywhere & HAS_SCALAR_INSERT;
   HasContextStore = FoundAnywhere & HAS_CONTEXT_STORE;
+  CurrentIR.GetHeader()->HasAtomicFetch = (FoundAnywhere & HAS_ATOMIC_FETCH) != 0;
 }
 
 void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR) {

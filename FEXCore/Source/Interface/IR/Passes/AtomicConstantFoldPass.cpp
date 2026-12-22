@@ -81,6 +81,10 @@ public:
     FEXCORE_PROFILE_SCOPED("PassManager::AtomicConstantFold");
 
     auto CurrentIR = IREmit->ViewIR();
+    if (!CurrentIR.GetHeader()->HasAtomicFetch) {
+      return;
+    }
+
     for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
       IREmit->SetCurrentCodeBlock(BlockNode);
 
