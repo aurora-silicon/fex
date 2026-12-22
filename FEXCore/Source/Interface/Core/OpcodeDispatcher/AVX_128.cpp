@@ -991,7 +991,8 @@ void OpDispatchBuilder::AVX128_VPINSRDQ(OpcodeArgs) {
 
 void OpDispatchBuilder::AVX128_VariableShiftImpl(OpcodeArgs, IROps IROp) {
   const auto DstSize = OpSizeFromDst(Op);
-  const auto ElementSize = OpSizeFromSrc(Op);
+  // VEX.W selects the element size, also in 32-bit mode where the decoded source size ignores it.
+  const auto ElementSize = Op->Flags & X86Tables::DecodeFlags::FLAG_OPTION_AVX_W ? OpSize::i64Bit : OpSize::i32Bit;
   if (DstSize == OpSize::i128Bit) {
     AVX128_VectorBinaryImpl(Op, DstSize, ElementSize, [this, IROp](IR::OpSize ElemSize, Ref Src1, Ref Src2) {
       DeriveOp(Shift, IROp, _VUShr(OpSize::i128Bit, ElemSize, Src1, Src2, true));
@@ -1740,7 +1741,9 @@ void OpDispatchBuilder::AVX128_VMASKMOVImpl(OpcodeArgs, IR::OpSize ElementSize, 
 }
 
 void OpDispatchBuilder::AVX128_VPMASKMOV(OpcodeArgs, bool IsStore) {
-  AVX128_VMASKMOVImpl(Op, OpSizeFromSrc(Op), OpSizeFromDst(Op), IsStore, Op->Src[0], Op->Src[1]);
+  // VEX.W selects the element size, also in 32-bit mode where the decoded source size ignores it.
+  const auto ElementSize = Op->Flags & X86Tables::DecodeFlags::FLAG_OPTION_AVX_W ? OpSize::i64Bit : OpSize::i32Bit;
+  AVX128_VMASKMOVImpl(Op, ElementSize, OpSizeFromDst(Op), IsStore, Op->Src[0], Op->Src[1]);
 }
 
 void OpDispatchBuilder::AVX128_VMASKMOV(OpcodeArgs, IR::OpSize ElementSize, bool IsStore) {
