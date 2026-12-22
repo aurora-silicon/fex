@@ -474,9 +474,10 @@ private:
       return Bits >= 16 ? 32 : Bits >= 8 ? 16 : 0;
     }
     struct BlockState {
-      Masks In;   // registers that are narrow on entry
-      Masks Gen;  // registers that the block leaves narrow
-      Masks Keep; // registers that the block doesn't write
+      Masks In;        // registers that are narrow on entry
+      Masks Gen;       // registers that the block leaves narrow
+      Masks Keep;      // registers that the block doesn't write
+      bool HasCompare; // a compare or add of a byte or word is left
     };
     fextl::vector<uint8_t> Loads;
     fextl::vector<uint32_t> LoadsBeforeFault; // IDs with an entry in Loads since the last op that can fault
@@ -1264,6 +1265,7 @@ void DeadFlagCalculationEliminination::FindNarrowRegisters(IRListView& CurrentIR
     State.In = !CodeBlock->EntryPoint && CFG.Get(CodeBlock->ID)->PredCount != 0 ? NarrowScratch::AllWidths * 0xFFFF : 0;
     State.Gen = Gen;
     State.Keep = Keep * NarrowScratch::AllWidths;
+    State.HasCompare = false;
   }
 
   // Start from "everything is narrow" and remove what a predecessor does not
@@ -1329,7 +1331,10 @@ static Ref FindPairedAPFLGFromCompare(IRListView& CurrentIR, Ref CodeNode, IROp_
 // Compares and adds of a byte or word that are still narrow by now need the
 // constant in the top bits. The JIT makes it there, so don't keep it in a register.
 void DeadFlagCalculationEliminination::InlineNarrowConstants(IREmitter* IREmit, IRListView& CurrentIR) {
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!Narrow.Blocks[BlockHeader->C<IROp_CodeBlock>()->ID].HasCompare) {
+      continue;
+    }
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
       if ((IROp->Op != OP_SUBNZCV && IROp->Op != OP_ADDNZCV) || (IROp->Size != OpSize::i8Bit && IROp->Size != OpSize::i16Bit)) {
         continue;
@@ -4152,6 +4157,9 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
                 LastKeptAPFLGLivePA = 0;
               }
             }
+          }
+          if (!Eliminated && (IROp->Op == OP_SUBNZCV || IROp->Op == OP_ADDNZCV) && IROp->Size < OpSize::i32Bit && Narrow.Count) {
+            Narrow.Blocks[BlockIROp->ID].HasCompare = true;
           }
         }
 
