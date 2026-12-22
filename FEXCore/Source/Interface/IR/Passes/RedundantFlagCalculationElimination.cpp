@@ -474,21 +474,30 @@ private:
       return Bits >= 16 ? 32 : Bits >= 8 ? 16 : 0;
     }
     struct BlockState {
-      Masks In;        // registers that are narrow on entry
       Masks Gen;       // registers that the block leaves narrow
       Masks Keep;      // registers that the block doesn't write
+      Masks Narrow;    // registers that are known to be narrow on entry
+      Masks NotNarrow; // registers that are known not to be
+      bool Scanned;    // Gen, Keep and the entries of the block in Loads are valid
       bool HasCompare; // a compare or add of a byte or word is left
+    };
+    struct SearchStep {
+      uint32_t Block;
+      uint32_t Successor; // index of the step that led here
     };
     fextl::vector<uint8_t> Loads;
     fextl::vector<uint32_t> LoadsBeforeFault; // IDs with an entry in Loads since the last op that can fault
     fextl::vector<BlockState> Blocks;
+    fextl::vector<SearchStep> Search;
     uint32_t Count = 0;
-    Masks In {}; // of the current block
+    uint32_t CurrentBlock = 0;
   };
   NarrowScratch Narrow;
-  void FindNarrowRegisters(IRListView& CurrentIR, ControlFlowGraph& CFG);
+  void InitNarrowRegisters(const IRListView& CurrentIR);
+  void ScanNarrowBlock(const IRListView& CurrentIR, uint32_t BlockID);
+  bool IsNarrowAtEntry(const IRListView& CurrentIR, uint32_t ID, NarrowScratch::Masks Reg);
   void EnterNarrowBlock(uint32_t ID);
-  bool IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) const;
+  bool IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits);
   static uint32_t GetZeroExtendedWidth(const IRListView& CurrentIR, const IROp_Header* Header);
   [[gnu::always_inline]] void Touch(uint32_t ID, Ref Node);
   template<bool kDryRun>
@@ -698,7 +707,7 @@ enum OpTrait : uint8_t {
   TRAIT_YMM_HIGH = 1U << 2,
   // Can't fault, so that a register store that nothing reads can be eliminated across it.
   TRAIT_NON_FAULTING = 1U << 3,
-  // FindNarrowRegisters: loads or stores a register, or can fault while more of the block follows.
+  // ScanNarrowBlock: loads or stores a register, or can fault while more of the block follows.
   TRAIT_NARROW_REGISTERS = 1U << 4,
 };
 
@@ -1156,7 +1165,7 @@ uint32_t DeadFlagCalculationEliminination::GetZeroExtendedWidth(const IRListView
   }
 }
 
-bool DeadFlagCalculationEliminination::IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) const {
+bool DeadFlagCalculationEliminination::IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) {
   const auto* Header = CurrentIR.GetOp<IROp_Header>(Arg);
   if (Header->Op != OP_LOADREGISTER) {
     return GetZeroExtendedWidth(CurrentIR, Header) <= Bits;
@@ -1166,32 +1175,47 @@ bool DeadFlagCalculationEliminination::IsZeroExtendedTo(IRListView& CurrentIR, O
   if (ID >= Narrow.Count) {
     return false;
   }
+  ScanNarrowBlock(CurrentIR, Narrow.CurrentBlock);
   const uint8_t Known = Narrow.Loads[ID];
   if (Known & NarrowScratch::AtBlockEntry) {
-    return (Narrow.In >> (NarrowScratch::Shift(Bits) + (Known & 0xF))) & 1;
+    return IsNarrowAtEntry(CurrentIR, Narrow.CurrentBlock, 1ULL << (NarrowScratch::Shift(Bits) + (Known & 0xF)));
   }
   return Known != 0 && Known <= Bits;
 }
 
-// Finds the guest registers that hold a zero-extended 8-bit or 16-bit value,
-// so that compares and tests of the low part can use the whole register.
+// The functions below find the guest registers that hold a zero-extended 8-bit or
+// 16-bit value, so that compares and tests of the low part can use the whole register.
 // Compilers load bytes with MOVZX and then compare AL, often a few blocks later.
 //
 // A unit can only be entered at its entry points, where nothing is known. Within
 // it, guest registers change by StoreRegister, and by a signal handler that
 // returns to an op that faulted. Handlers of other signals enter the unit again.
-void DeadFlagCalculationEliminination::FindNarrowRegisters(IRListView& CurrentIR, ControlFlowGraph& CFG) {
-  // This goes through all ops of the function, so keep everything it needs in locals.
-  const IRListView View = CurrentIR;
-  const uint32_t Count = View.GetSSACount();
+//
+// Few compares ask for this, and what they ask for is mostly decided in the same
+// block or the one before. So nothing looks at a block until its answer is needed.
+// That can be after parts of this pass have changed the block, but they don't add,
+// remove or move what counts here: stores of guest registers, the known width of
+// the stored values, and ops that can fault. The exception is a broadcast from
+// memory that nothing uses. It can be gone by then, and then it doesn't fault.
+void DeadFlagCalculationEliminination::InitNarrowRegisters(const IRListView& CurrentIR) {
+  const uint32_t Count = CurrentIR.GetSSACount();
   if (Narrow.Loads.size() < Count) {
     Narrow.Loads.resize(Count);
     Narrow.LoadsBeforeFault.resize(Count);
   }
   Narrow.Count = Count;
-  Narrow.Blocks.resize(CFG.BlockMap.size());
-  // Nothing is known at a block's entry until the end of this function.
-  Narrow.In = 0;
+  Narrow.Blocks.assign(CFG.BlockMap.size(), {});
+}
+
+void DeadFlagCalculationEliminination::ScanNarrowBlock(const IRListView& CurrentIR, uint32_t BlockID) {
+  auto& State = Narrow.Blocks[BlockID];
+  if (State.Scanned) {
+    return;
+  }
+  State.Scanned = true;
+
+  // Loads is an array of bytes, so writing to it could change anything that isn't in a local.
+  const IRListView View = CurrentIR;
 
   uint8_t* const Loads = Narrow.Loads.data();
   uint32_t* const LoadsBeforeFault = Narrow.LoadsBeforeFault.data();
@@ -1204,99 +1228,133 @@ void DeadFlagCalculationEliminination::FindNarrowRegisters(IRListView& CurrentIR
     return Regs;
   }();
 
-  for (auto [Block, BlockHeader] : View.GetBlocks()) {
-    const auto* CodeBlock = BlockHeader->C<IROp_CodeBlock>();
-    auto Regs = EntryRegs;
-    uint32_t NumLoads = 0;
-    uint32_t Written = 0; // since the last op that can fault
-    uint32_t Unknown = 0; // the registers that aren't in Written
-    for (auto [CodeNode, IROp] : View.GetCode(Block)) {
-      if (!(OpTraits[IROp->Op] & TRAIT_NARROW_REGISTERS)) [[likely]] {
+  auto Regs = EntryRegs;
+  uint32_t NumLoads = 0;
+  uint32_t Written = 0; // since the last op that can fault
+  uint32_t Unknown = 0; // the registers that aren't in Written
+  for (auto [CodeNode, IROp] : View.GetCode(CFG.Get(BlockID)->Node)) {
+    if (!(OpTraits[IROp->Op] & TRAIT_NARROW_REGISTERS)) [[likely]] {
+      continue;
+    }
+
+    if (IROp->Op == OP_LOADREGISTER) {
+      const uint32_t ID = View.GetID(CodeNode).Value;
+      if (ID >= Narrow.Count) {
+        // Added by this pass, see IsZeroExtendedTo.
         continue;
       }
-
-      if (IROp->Op == OP_LOADREGISTER) {
-        const auto* Op = IROp->C<IROp_LoadRegister>();
-        const bool IsGPR = Op->Class == RegClass::GPR || Op->Class == RegClass::GPRFixed;
-        const uint32_t ID = View.GetID(CodeNode).Value;
-        const uint8_t Known = IsGPR && Op->Reg < NumNarrowRegs ? Regs[Op->Reg] : 0;
-        Loads[ID] = Known;
-        LoadsBeforeFault[NumLoads] = ID;
-        NumLoads += Known != 0;
-      } else if (IROp->Op == OP_STOREREGISTER) {
-        const auto Phys = PhysicalRegister(CodeNode);
-        if ((Phys.AsRegClass() == RegClass::GPR || Phys.AsRegClass() == RegClass::GPRFixed) && Phys.Reg < NumNarrowRegs) {
-          const auto Value = IROp->Args[0];
-          const auto* ValueOp = View.GetOp<IROp_Header>(Value);
-          if (ValueOp->Op == OP_LOADREGISTER) {
-            Regs[Phys.Reg] = Loads[Value.ID().Value];
-          } else {
-            const uint32_t Width = GetZeroExtendedWidth(View, ValueOp);
-            Regs[Phys.Reg] = Width <= 7 ? 7 : Width <= 8 ? 8 : Width <= 16 ? 16 : 0;
-          }
-          Written |= 1U << Phys.Reg;
+      const auto* Op = IROp->C<IROp_LoadRegister>();
+      const bool IsGPR = Op->Class == RegClass::GPR || Op->Class == RegClass::GPRFixed;
+      const uint8_t Known = IsGPR && Op->Reg < NumNarrowRegs ? Regs[Op->Reg] : 0;
+      Loads[ID] = Known;
+      LoadsBeforeFault[NumLoads] = ID;
+      NumLoads += Known != 0;
+    } else if (IROp->Op == OP_STOREREGISTER) {
+      const auto Phys = PhysicalRegister(CodeNode);
+      if ((Phys.AsRegClass() == RegClass::GPR || Phys.AsRegClass() == RegClass::GPRFixed) && Phys.Reg < NumNarrowRegs) {
+        const auto Value = IROp->Args[0];
+        const auto* ValueOp = View.GetOp<IROp_Header>(Value);
+        if (ValueOp->Op == OP_LOADREGISTER) {
+          const uint32_t ID = Value.ID().Value;
+          Regs[Phys.Reg] = ID < Narrow.Count ? Loads[ID] : 0;
+        } else {
+          const uint32_t Width = GetZeroExtendedWidth(View, ValueOp);
+          Regs[Phys.Reg] = Width <= 7 ? 7 : Width <= 8 ? 8 : Width <= 16 ? 16 : 0;
         }
-      } else {
-        // The value of an earlier load can be in the guest register itself, so if it's used after this op, it changes as well.
-        Regs.fill(0);
-        Written = 0;
-        Unknown = ~0U;
-        for (uint32_t i = 0; i < NumLoads; ++i) {
-          Loads[LoadsBeforeFault[i]] = 0;
-        }
-        NumLoads = 0;
+        Written |= 1U << Phys.Reg;
       }
-    }
-
-    // A copy of a register that was not written in this block counts as unknown.
-    NarrowScratch::Masks Gen = 0;
-    uint64_t Keep = ~(Written | Unknown) & 0xFFFF;
-    for (uint32_t Left = Written; Left != 0; Left &= Left - 1) {
-      const uint32_t i = std::countr_zero(Left);
-      const uint8_t Known = Regs[i];
-      if (Known == EntryRegs[i]) {
-        Keep |= 1ULL << i;
-      } else if (Known != 0 && Known <= 16) {
-        // A register that is narrow for one width is narrow for the wider ones.
-        Gen |= (NarrowScratch::AllWidths << NarrowScratch::Shift(Known) & NarrowScratch::AllWidths) << i;
+    } else {
+      // The value of an earlier load can be in the guest register itself, so if it's used after this op, it changes as well.
+      Regs.fill(0);
+      Written = 0;
+      Unknown = ~0U;
+      for (uint32_t i = 0; i < NumLoads; ++i) {
+        Loads[LoadsBeforeFault[i]] = 0;
       }
+      NumLoads = 0;
     }
-    auto& State = Narrow.Blocks[CodeBlock->ID];
-    State.In = !CodeBlock->EntryPoint && CFG.Get(CodeBlock->ID)->PredCount != 0 ? NarrowScratch::AllWidths * 0xFFFF : 0;
-    State.Gen = Gen;
-    State.Keep = Keep * NarrowScratch::AllWidths;
-    State.HasCompare = false;
   }
 
-  // Start from "everything is narrow" and remove what a predecessor does not
-  // guarantee. Stopping early would be wrong, so give up instead.
-  bool Changed = true;
-  for (uint32_t Round = 0; Changed; ++Round) {
-    Changed = false;
-    for (uint32_t ID = 0; ID < Narrow.Blocks.size(); ++ID) {
-      auto& State = Narrow.Blocks[ID];
-      auto In = State.In;
-      if (!In) {
+  // A copy of a register that was not written in this block counts as unknown.
+  NarrowScratch::Masks Gen = 0;
+  uint64_t Keep = ~(Written | Unknown) & 0xFFFF;
+  for (uint32_t Left = Written; Left != 0; Left &= Left - 1) {
+    const uint32_t i = std::countr_zero(Left);
+    const uint8_t Known = Regs[i];
+    if (Known == EntryRegs[i]) {
+      Keep |= 1ULL << i;
+    } else if (Known != 0 && Known <= 16) {
+      // A register that is narrow for one width is narrow for the wider ones.
+      Gen |= (NarrowScratch::AllWidths << NarrowScratch::Shift(Known) & NarrowScratch::AllWidths) << i;
+    }
+  }
+  State.Gen = Gen;
+  State.Keep = Keep * NarrowScratch::AllWidths;
+}
+
+// Whether a register is narrow at the start of a block, on every path from an entry
+// point. Reg is one bit of the masks. This goes back until each path has reached a
+// block that leaves the register narrow, or one that doesn't. Paths that only go
+// around in a loop don't change anything, so blocks that were reached before are
+// taken as narrow until something says otherwise.
+bool DeadFlagCalculationEliminination::IsNarrowAtEntry(const IRListView& CurrentIR, uint32_t ID, NarrowScratch::Masks Reg) {
+  auto& Blocks = Narrow.Blocks;
+  auto& Search = Narrow.Search;
+  if ((Blocks[ID].Narrow | Blocks[ID].NotNarrow) & Reg) {
+    return Blocks[ID].Narrow & Reg;
+  }
+
+  Search.clear();
+  Search.push_back({.Block = ID, .Successor = 0});
+  Blocks[ID].Narrow |= Reg;
+
+  const auto CheckPredecessors = [&](uint32_t Step) {
+    const auto* Info = CFG.Get(Search[Step].Block);
+    if (Info->PredCount == 0 || CurrentIR.GetOp<IROp_CodeBlock>(Info->Node)->EntryPoint) {
+      return false;
+    }
+    for (uint32_t Edge = Info->PredHead; Edge != ControlFlowGraph::InvalidEdge; Edge = CFG.PredEdges[Edge].Next) {
+      const uint32_t PredID = CFG.PredEdges[Edge].Pred;
+      ScanNarrowBlock(CurrentIR, PredID);
+      auto& Pred = Blocks[PredID];
+      if (Pred.Gen & Reg) {
         continue;
       }
-      if (Round < 16) {
-        CFG.ForEachPredecessor(CFG.Get(ID), [&](uint32_t Pred) {
-          const auto& From = Narrow.Blocks[Pred];
-          In &= From.Gen | (From.In & From.Keep);
-        });
-      } else {
-        In = 0;
+      if (!(Pred.Keep & Reg) || (Pred.NotNarrow & Reg)) {
+        return false;
       }
-      Changed |= In != State.In;
-      State.In = In;
+      if (!(Pred.Narrow & Reg)) {
+        Pred.Narrow |= Reg;
+        Search.push_back({.Block = PredID, .Successor = Step});
+      }
     }
+    return true;
+  };
+
+  uint32_t Step = 0;
+  while (Step < Search.size() && CheckPredecessors(Step)) {
+    ++Step;
+  }
+  if (Step == Search.size()) {
+    return true;
+  }
+
+  for (const auto& Visited : Search) {
+    Blocks[Visited.Block].Narrow &= ~Reg;
+  }
+  // It isn't narrow in any block on the way from there to here either. Remember that, so that a long chain of compares with
+  // the same register, like a switch statement, doesn't go all the way back for each of them.
+  while (true) {
+    Blocks[Search[Step].Block].NotNarrow |= Reg;
+    if (Step == 0) {
+      return false;
+    }
+    Step = Search[Step].Successor;
   }
 }
 
 void DeadFlagCalculationEliminination::EnterNarrowBlock(uint32_t ID) {
-  if (Narrow.Count) {
-    Narrow.In = Narrow.Blocks[ID].In;
-  }
+  Narrow.CurrentBlock = ID;
 }
 
 static bool SameCompareOperand(IRListView& CurrentIR, OrderedNodeWrapper OpArg, OrderedNodeWrapper FixArg) {
@@ -6434,7 +6492,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
         SingleBlockNoSelfEdge = true;
         CFG.InitSingleBlock(BlockNode);
         if (CurrentIR.GetHeader()->NarrowFlags) {
-          FindNarrowRegisters(CurrentIR, CFG);
+          InitNarrowRegisters(CurrentIR);
         }
         if (APFLG) {
           ProcessBlock<true, false, false>(IREmit, CurrentIR, BlockNode, CFG);
@@ -6468,7 +6526,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     }
 
     if (CurrentIR.GetHeader()->NarrowFlags) {
-      FindNarrowRegisters(CurrentIR, CFG);
+      InitNarrowRegisters(CurrentIR);
     }
 
     // After processing a block, if we made progress, we must process its
