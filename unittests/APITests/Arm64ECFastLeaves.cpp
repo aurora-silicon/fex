@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <sys/mman.h>
 
 namespace {
@@ -1765,6 +1766,75 @@ TEST_CASE("Arm64ECFastLeaves - VerifyWineReleaseSRWExBody accepts 64-bit shared_
     std::memcpy(IndirectBr, SharedWaitersLLSC, sizeof(IndirectBr));
     IndirectBr[0] = 0xD61F0200U; // br x16 hook
     CHECK(FEXCore::VerifyWineReleaseSRWExBody(IndirectBr, std::size(IndirectBr), 0x1800D1720ULL, 0x1800D0C08ULL, 0x1800D1818ULL) == 0);
+  }
+}
+#endif
+
+#ifdef VIXL_SIMULATOR
+TEST_CASE("Arm64ECFastLeaves - Guest entry from native code keeps the CallRetStack balanced") {
+  using namespace ARMEmitter;
+  constexpr uint64_t Target = 0x0000'7FF6'1234'5678ULL;
+  constexpr uint64_t OuterReturn = 0x0000'7FF6'8765'4321ULL;
+  constexpr uint64_t OuterHost = 0x4242;
+  enum : uint64_t { Fallthrough = 1, Returned = 2 };
+
+  alignas(64) std::array<uint32_t, 256> Code {};
+  Emitter Emit(reinterpret_cast<uint8_t*>(Code.data()), sizeof(Code));
+  FEXCore::CPU::EmitArm64ECGuestEntry(Emit);
+  Emit.movz(XReg::x20, Fallthrough);
+  Emit.br(XReg::x21);
+  const auto ReturnedPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(XReg::x20, Returned);
+  Emit.br(XReg::x21);
+
+  auto Frame = std::make_unique<FEXCore::Core::CpuStateFrame>();
+  std::array<uint64_t, 32> CallRet {};
+  auto* const Top = &CallRet[16];
+  Top[0] = OuterReturn;
+  Top[1] = OuterHost;
+
+  struct Result {
+    uint64_t Kind, X9, CallRetSP;
+  };
+  const auto Run = [&](bool IsCall, uint64_t RIP) -> Result {
+    vixl::aarch64::Decoder Decoder;
+    FastLeafSimulator Sim(&Decoder);
+    Sim.WriteXRegister(9, RIP);
+    Sim.WriteXRegister(12, IsCall ? 1 : 0);
+    Sim.WriteXRegister(17, reinterpret_cast<uint64_t>(Top));
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(Frame.get()));
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(Code.data()));
+    return {static_cast<uint64_t>(Sim.ReadXRegister(20)), static_cast<uint64_t>(Sim.ReadXRegister(9)),
+            static_cast<uint64_t>(Sim.ReadXRegister(17))};
+  };
+
+  SECTION("A call adds an empty entry above that of the guest code that called the native code") {
+    CallRet[14] = CallRet[15] = 0x5555;
+    // Also when the target is the address the outer entry is for: a call must not take the entry of a return.
+    for (uint64_t RIP : {Target, OuterReturn}) {
+      const auto Res = Run(true, RIP);
+      CHECK(Res.Kind == Fallthrough);
+      CHECK(Res.X9 == RIP);
+      CHECK(Res.CallRetSP == reinterpret_cast<uint64_t>(Top - 2));
+      CHECK(CallRet[14] == 0);
+      CHECK(CallRet[15] == 0);
+      CHECK(Top[0] == OuterReturn);
+      CHECK(Top[1] == OuterHost);
+    }
+  }
+
+  SECTION("A return takes the matching entry, and leaves another one in place") {
+    Top[1] = ReturnedPC;
+    const auto Hit = Run(false, OuterReturn);
+    CHECK(Hit.Kind == Returned);
+    CHECK(Hit.CallRetSP == reinterpret_cast<uint64_t>(Top + 2));
+
+    const auto Miss = Run(false, Target);
+    CHECK(Miss.Kind == Fallthrough);
+    CHECK(Miss.X9 == Target);
+    CHECK(Miss.CallRetSP == reinterpret_cast<uint64_t>(Top));
   }
 }
 #endif

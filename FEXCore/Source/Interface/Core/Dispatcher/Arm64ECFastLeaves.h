@@ -143,6 +143,41 @@ inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64
   return Emit.GetCursorAddress<uintptr_t>() - Base;
 }
 
+// Emit the part of DispatcherLoopTopEnterEC that tells a native call to guest code from a native return to it.
+//   x9  = guest target (EC_CALL_CHECKER_PC_REG)
+//   x12 = nonzero for a call, zero for a return (EC_ENTRY_IS_CALL_REG)
+//   x17 = REG_CALLRET_SP
+//   x28 = STATE (CpuStateFrame*)
+// Leaves to translated code if it can, and falls through with x9, x17 and x28 live otherwise. Clobbers x10, x11 and x13.
+inline void EmitArm64ECGuestEntry(ARMEmitter::Emitter& Emit) {
+  using namespace ARMEmitter;
+
+  constexpr auto Target = XReg::x9;
+  constexpr auto IsCall = Reg::r12;
+  constexpr auto CallRetSP = XReg::x17;
+  ForwardLabel l_Return;
+  ForwardLabel l_Miss;
+
+  (void)Emit.cbz(Size::i32Bit, IsCall, &l_Return);
+
+  // The guest function's RET pops one call-ret stack entry. Without an entry of its own it would pop the one of the guest code
+  // that called the native code. That would make the return to that code miss, and as that entry holds a host address, RET
+  // would leave through the CPU's return predictor to the wrong address, which also spoils the prediction of all outer returns.
+  // An empty entry never matches, and RET then leaves with BR, so the CPU's entry for the native call stays for the native return.
+  Emit.stp<IndexType::PRE>(XReg::zr, XReg::zr, CallRetSP, -0x10);
+  (void)Emit.b(&l_Miss);
+
+  // Try to return with the call-ret stack, which also keeps it balanced.
+  (void)Emit.Bind(&l_Return);
+  Emit.ldp<IndexType::OFFSET>(XReg::x10, XReg::x11, CallRetSP);
+  Emit.sub(Size::i64Bit, Reg::r10, Target.R(), Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_Miss);
+  Emit.add(Size::i64Bit, CallRetSP.R(), CallRetSP.R(), 0x10);
+  Emit.ret(XReg::x11);
+
+  (void)Emit.Bind(&l_Miss);
+}
+
 // Emit the ARM64EC direct-JIT fast-leaf stubs (DirectCallECLeaf0Arg/1Arg, FastLeaf_QPC,
 // FastLeaf_EnterCS, FastLeaf_LeaveCS) using the exact ARM64EC register ABI:
 //   x0  = guest RCX (arg0)

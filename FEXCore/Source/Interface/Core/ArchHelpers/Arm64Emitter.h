@@ -75,6 +75,8 @@ constexpr auto VTMP2 = ARMEmitter::VReg::v17;
 // Entry/Exit ABI
 constexpr auto EC_CALL_CHECKER_PC_REG = ARMEmitter::XReg::x9;
 constexpr auto EC_ENTRY_CPUAREA_REG = ARMEmitter::XReg::x17;
+// Nonzero if native code calls guest code, zero if it returns to it.
+constexpr auto EC_ENTRY_IS_CALL_REG = ARMEmitter::XReg::x12;
 
 // Predicate register for X87 SVE Optimization
 constexpr auto SVE_OPT_PRED = ARMEmitter::PReg::p2;

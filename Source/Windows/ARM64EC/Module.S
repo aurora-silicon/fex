@@ -6,6 +6,7 @@
 .globl DispatchJump
 DispatchJump:
   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
+  mov w12, #1 // This is a call, see enter_jit.
   b check_target_ec
 
   // __os_arm64x_dispatch_ret in ARM64EC docs
@@ -19,17 +20,17 @@ RetToEntryThunk:
   // x17 so CallRetStack::HandleAccessViolation resets the exact base register on guard fault.
   adrp x10, RetToEntryFastReturnEnabled
   ldr w10, [x10, #:lo12:RetToEntryFastReturnEnabled]
-  cbz w10, check_target_ec
+  cbz w10, ret_slow
 
   ldr x10, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
-  cbz x10, check_target_ec
+  cbz x10, ret_slow
   ldr x16, [x10, #0x30] // EmulatorData[0] = CpuStateFrame* (STATE)
-  cbz x16, check_target_ec
+  cbz x16, ret_slow
   ldr x17, [x16, #0xb0] // CpuStateFrame::State.callret_sp (verified by static_assert)
   ldp x11, x12, [x17] // x11 = CallRetStack[0].GuestRIP, x12 = HostRetPC
   sub x11, x11, x9
-  cbnz x11, check_target_ec
-  cbz x12, check_target_ec
+  cbnz x11, ret_slow
+  cbz x12, ret_slow
 
   // HIT: CallRetStack holds only compiled JIT x86-64 return blocks.
   // Load EmulatorStackBase before setting InSimulation = 1 so no memory access follows it.
@@ -42,6 +43,9 @@ RetToEntryThunk:
   add x17, x17, #0x10 // Pop REG_CALLRET_SP
   ret x12 // HW-RAS-matched return to l_CallReturn
 
+ret_slow:
+  mov w12, #0 // This is a return, see enter_jit.
+
 check_target_ec:
   // Check if target is in fact x86 code
   ldr x16, [x18, #0x60] // TEB->PEB
@@ -50,21 +54,39 @@ check_target_ec:
   ldr x16, [x16, x17, lsl #3]
   lsr x17, x9, #12
   lsr x16, x16, x17
-  tbnz x16, #0, ExitFunctionSuspendResumePoint
+  tbnz x16, #0, target_is_ec
   b enter_jit
+
+target_is_ec:
+  cbnz w12, ExitFunctionSuspendResumePoint
+  // Native code returns to native code through an entry thunk only when x86 code that native code called ended in a jump to
+  // this function. No x86 RET removes the empty CallRetStack entry of that call, so remove it here.
+  ldr x10, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  cbz x10, ExitFunctionSuspendResumePoint
+  ldr x10, [x10, #0x30] // EmulatorData[0] = CpuStateFrame*
+  cbz x10, ExitFunctionSuspendResumePoint
+  ldr x17, [x10, #0xb0] // CpuStateFrame::State.callret_sp, in x17 for CallRetStack::HandleAccessViolation
+  ldp x11, x12, [x17]
+  orr x11, x11, x12
+  cbnz x11, ExitFunctionSuspendResumePoint
+  add x17, x17, #0x10
+  str x17, [x10, #0xb0]
+  b ExitFunctionSuspendResumePoint
 
   // __os_arm64x_dispatch_call_no_redirect in ARM64EC docs
   // Expects target code address in x9, and to be called using a 'blr x16' instruction.
 .globl ExitToX64
 ExitToX64:
   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
+  mov w12, #1 // This is a call, see enter_jit.
 
+  // Expects w12 to be nonzero for a call to x86 code and zero for a return to it. Only a call adds a CallRetStack entry.
 enter_jit:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   mov w16, #1
   strb w16, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr x16, [x17, #0x40] // ChpeV2CpuAreaInfo->EmulatorData[2] - DispatcherLoopTopEnterEC
-  br x16 // DispatcherLoopTopEnterEC(RIP:x9, CPUArea:x17)
+  br x16 // DispatcherLoopTopEnterEC(RIP:x9, IsCall:w12, CPUArea:x17)
 
   // Invoked by KiUserEmulationDispatcher after e.g. an NtContinue to x86 code
 .global BeginSimulation
