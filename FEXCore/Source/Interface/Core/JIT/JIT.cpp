@@ -1336,13 +1336,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     // State.rip and branch to the Dispatcher's 1-instruction `brk #0xCAFE` stub (where
     // IsDispatcherAddress(Pc) is true, so RestoreRIPFromHostPC returns Frame->State.rip =
     // RipReg without re-executing RET or corrupting guest RSP).
-    ARMEmitter::ForwardLabel l_NoSuspend;
+    ARMEmitter::ForwardLabel l_Suspend;
     ldr(TMP1.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
-    (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &l_NoSuspend);
-    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SuspendTrapHandler));
-    br(TMP2);
-    (void)Bind(&l_NoSuspend);
+    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &l_Suspend);
 #endif
 
     // 2-way set-associative L1 Cache
@@ -1370,6 +1366,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     ret(TMP2);
     (void)Bind(&l_UseBr);
     br(TMP2);
+
+#ifdef _WIN32
+    (void)Bind(&l_Suspend);
+    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SuspendTrapHandler));
+    br(TMP2);
+#endif
   }
 
   for (auto& Stub : PendingL1ColdStubs) {
