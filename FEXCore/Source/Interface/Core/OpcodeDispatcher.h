@@ -287,6 +287,11 @@ public:
         // Cooperative suspend interrupts can be triggered at any back-edge, the RIP must be reconstructed correctly in such cases
         return true;
       }
+
+      if (TableInfo->OpcodeDispatcher.OpDispatch == &OpDispatchBuilder::LEAOp) {
+        // Has a memory operand but only computes its address.
+        return false;
+      }
     }
 
     auto CanHaveSideEffects = false;

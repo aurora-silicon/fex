@@ -1,0 +1,146 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 77
+  },
+  "Comment": [
+    "Copies between registers whose use isn't the next instruction, and 32-bit copies of values without an upper half."
+  ],
+  "Instructions": {
+    "Copy, unrelated instruction, use": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rcx, rax",
+        "lea rbx, [rbx + 4]",
+        "xor rcx, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "add x6, x6, #0x4 (4)",
+        "eor x7, x4, x11",
+        "subs x26, x7, #0x0 (0)"
+      ]
+    },
+    "Two 32-bit copies of one register, rotated": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov ecx, eax",
+        "mov edx, eax",
+        "ror ecx, 11",
+        "ror edx, 25",
+        "xor ecx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "ror w7, w4, #11",
+        "ror w5, w4, #25",
+        "eor w7, w7, w5",
+        "subs w26, w7, #0x0 (0)"
+      ]
+    },
+    "The copied register is overwritten first": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov rcx, rax",
+        "lea rax, [rax + 8]",
+        "ror rcx, 3"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x7, x4",
+        "add x4, x4, #0x8 (8)",
+        "ror x7, x7, #3",
+        "eor x20, x7, #0x8000000000000000",
+        "rmif x20, #62, #nzCv"
+      ]
+    },
+    "A load can fault while the copy is live": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov rcx, rax",
+        "mov rbx, [rdx]",
+        "ror rcx, 3"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x7, x4",
+        "ldr x6, [x5]",
+        "ror x7, x7, #3",
+        "eor x20, x7, #0x8000000000000000",
+        "rmif x20, #62, #nzCv"
+      ]
+    },
+    "64-bit use of a 32-bit copy": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov ecx, eax",
+        "lea rbx, [rbx + 4]",
+        "ror rcx, 3"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, w4",
+        "add x6, x6, #0x4 (4)",
+        "ror x7, x7, #3",
+        "eor x20, x7, #0x8000000000000000",
+        "rmif x20, #62, #nzCv"
+      ]
+    },
+    "Vector copies": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movdqa xmm2, xmm0",
+        "movdqa xmm3, xmm0",
+        "paddd xmm1, xmm4",
+        "psrlw xmm2, 3",
+        "pxor xmm3, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "add v17.4s, v17.4s, v20.4s",
+        "ushr v18.8h, v16.8h, #3",
+        "eor v19.16b, v16.16b, v17.16b"
+      ]
+    },
+    "32-bit copy of a 32-bit result": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "add eax, ebx",
+        "mov ecx, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x4, x6",
+        "adds w26, w4, w6",
+        "mov x4, x26",
+        "cfinv",
+        "mov x7, x4"
+      ]
+    },
+    "Zero that only breaks a dependency": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "xor eax, eax",
+        "tzcnt rax, rbx",
+        "mov eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "ctz x4, x6",
+        "cmp x4, #0x40 (64)",
+        "ccmp x4, #0, #nzcv, ne"
+      ]
+    }
+  }
+}
