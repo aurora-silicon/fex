@@ -22,11 +22,6 @@ $end_info$
 
 namespace FEXCore::IR {
 #define IROP_GETNAME_IMPL
-#define IROP_GETRAARGS_IMPL
-#define IROP_REG_CLASSES_IMPL
-#define IROP_HASSIDEEFFECTS_IMPL
-#define IROP_SIZES_IMPL
-#define IROP_GETHASDEST_IMPL
 
 #include <FEXCore/IR/IRDefines.inc>
 

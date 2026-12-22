@@ -601,6 +601,9 @@ static inline uint8_t NumElements(IR::OpSize RegisterSize, IR::OpSize ElementSiz
 #define IROP_STRUCTS
 #define IROP_SIZES
 #define IROP_REG_CLASSES
+#define IROP_GETRAARGS
+#define IROP_HASSIDEEFFECTS
+#define IROP_GETHASDEST
 #include <FEXCore/IR/IRDefines.inc>
 
 /* This iterator can be used to step though every single node in a multi-block in SSA order.
