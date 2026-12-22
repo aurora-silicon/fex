@@ -51,6 +51,7 @@ $end_info$
 #include "BTInterface.h"
 #include "Windows/Common/SHMStats.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 #include <atomic>
@@ -434,6 +435,16 @@ void UnlockJITContext() {
   }
 }
 
+// Makes the thread go on in the dispatcher, which reloads the guest registers from the thread state.
+void ReturnToDispatcher(CONTEXT* Context, bool SingleInst) {
+  Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+  Context->X1 = SingleInst; // ENTRY_FILL_SRA_SINGLE_INST_REG
+
+  // Code with spill slots has moved SP down and doesn't get to its end. Otherwise the slots would stay allocated each time. The stored
+  // location can be one of a nested call that has returned, which is further down.
+  Context->Sp = std::max<uint64_t>(Context->Sp, GetTLS().ThreadState()->CurrentFrame->ReturningStackLocation);
+}
+
 bool HandleSuspendInterrupt(CONTEXT* Context) {
   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
   if (*reinterpret_cast<uint32_t*>(Context->Pc) != SuspendTrapMagic) {
@@ -448,10 +459,7 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
   UnlockJITContext();
   LockJITContext();
 
-  // Adjust context to return to the dispatcher, reloading SRA from thread state
-  const auto& Config = SignalDelegator->GetConfig();
-  Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
-  Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
+  ReturnToDispatcher(Context, false);
   return true;
 }
 } // namespace Context
@@ -887,10 +895,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                             Thread->CurrentFrame->State.rip, FaultAddress);
 
-          // Adjust context to return to the dispatcher, reloading SRA from thread state
-          const auto& Config = SignalDelegator->GetConfig();
-          Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
-          Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+          Context::ReturnToDispatcher(Context, true);
         } else {
           LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
         }
