@@ -540,7 +540,8 @@
       "StoreAPFLG GPR:$PF, GPR:$AF, u8:$Mask": {
         "HasSideEffects": true,
         "Desc": ["Apple APFLG: inserts 0/1 values into NZCV bit 26 (PF, Mask bit 0) and bit 27 (AF, Mask bit 1)",
-                 "and keeps the other bits. A source whose Mask bit is clear is ignored and may be Invalid."],
+                 "and keeps the other bits. A source whose Mask bit is clear is ignored and may be Invalid.",
+                 "With both bits set AF may be an inline 0, and then Mask bit 2 says that PF holds !PF."],
         "DestSize": "OpSize::i32Bit"
       },
 

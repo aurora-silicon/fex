@@ -6,6 +6,7 @@
 #include <FEXHeaderUtils/Filesystem.h>
 
 #include <atomic>
+#include <cstdio>
 #include <errno.h>
 #include <fcntl.h>
 #include <optional>
@@ -95,6 +96,43 @@ inline std::optional<fextl::string> ResolveSteamConfigDir(const char* SteamCompa
     return fextl::string {"/fex-emu/"};
   }
   return fextl::fmt::format("{}/fex-emu/", Base);
+}
+
+// Current supported Steam options. Unset options aren't emitted.
+struct SteamOptions {
+  std::optional<bool> TSO {};
+  std::optional<bool> Multiblock {};
+  std::optional<bool> Thunks_GL {};
+  std::optional<bool> Thunks_Vulkan {};
+  std::optional<bool> EnableLogging {};
+};
+
+// Applies STEAM_COMPAT_FEX_CONFIG, such as "TSOEnabled:0,Multiblock:1".
+// Options without a valid value keep the game's defaults.
+inline void ApplyUIOverrides(SteamOptions& Options, std::string_view Overrides) {
+  auto ApplyBoolFlag = [Overrides](std::string_view Key, std::optional<bool>& Option) {
+    const auto Pos = Overrides.find(Key);
+    const auto ValuePos = Pos + Key.size();
+
+    // If the key isn't found, or the value position would be beyond the end of the view, then it's not set.
+    if (Pos == Overrides.npos || ValuePos >= Overrides.size()) {
+      return;
+    }
+
+    const auto Value = Overrides[ValuePos];
+    if (Value == '1') {
+      Option = true;
+    } else if (Value == '0') {
+      Option = false;
+    } else {
+      fextl::fmt::print(stderr, "Invalid option for bool config {}. Got {}\n", Key, Value);
+    }
+  };
+
+  ApplyBoolFlag("TSOEnabled:", Options.TSO);
+  ApplyBoolFlag("Multiblock:", Options.Multiblock);
+  ApplyBoolFlag("ThunksDB_GL:", Options.Thunks_GL);
+  ApplyBoolFlag("ThunksDB_Vulkan:", Options.Thunks_Vulkan);
 }
 
 inline bool WriteFileAtomically(const fextl::string& Dir, std::string_view Filename, std::string_view Content) {

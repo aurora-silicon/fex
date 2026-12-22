@@ -1092,6 +1092,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   PendingTargetLabel = nullptr;
   PendingCallReturnTargetLabel = nullptr;
+  ZeroWrittenBySub = nullptr;
 
   // Forward-CFG LazyAFP propagation: a non-EntryPoint block whose predecessors have all already
   // been compiled and exited with AFP ensured (without any intervening invalidating op or call)

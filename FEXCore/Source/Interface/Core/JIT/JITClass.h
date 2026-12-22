@@ -104,6 +104,10 @@ private:
 
   ARMEmitter::BiDirectionalLabel* PendingTargetLabel {};
   ARMEmitter::BiDirectionalLabel* PendingCallReturnTargetLabel {};
+
+  // Constant 0 whose register the SubNZCV right before it already wrote.
+  IR::Ref ZeroWrittenBySub {};
+
   FEXCore::Context::ContextImpl* CTX {};
   const FEXCore::IR::IRListView* IR {};
   uint64_t Entry {};

@@ -16,7 +16,7 @@
   "Instructions": {
     "APFLG cmp8 reg reg (signed jl, PF/AF dead)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "cmp al, bl",
         "jl .t",
@@ -27,13 +27,12 @@
         "lsl w0, w4, #24",
         "cmp w0, w6, lsl #24",
         "b.lt #+0x4",
-        "cmp wzr, wzr",
-        "mov w7, #0x0"
+        "negs w7, wzr"
       ]
     },
     "APFLG sub8 reg reg (signed jl, PF/AF dead)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "x86Insts": [
         "sub al, bl",
         "jl .t",
@@ -46,13 +45,12 @@
         "sub w20, w4, w6",
         "bfxil x4, x20, #0, #8",
         "b.lt #+0x4",
-        "cmp wzr, wzr",
-        "mov w7, #0x0"
+        "negs w7, wzr"
       ]
     },
     "APFLG add8 reg reg (signed jl, PF/AF dead)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "x86Insts": [
         "add al, bl",
         "jl .t",
@@ -65,8 +63,7 @@
         "add w20, w4, w6",
         "bfxil x4, x20, #0, #8",
         "b.lt #+0x4",
-        "cmp wzr, wzr",
-        "mov w7, #0x0"
+        "negs w7, wzr"
       ]
     },
     "APFLG cmp8 reg reg + lahf (PF/AF live)": {
@@ -263,7 +260,7 @@
     },
     "APFLG cmp8 byte mem 0 (unsigned je)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "cmp byte [rdi], 0",
         "je .t",
@@ -274,13 +271,12 @@
         "ldrb w20, [x11]",
         "cmp w20, #0x0 (0)",
         "b.eq #+0x4",
-        "cmp wzr, wzr",
-        "mov w7, #0x0"
+        "negs w7, wzr"
       ]
     },
     "APFLG cmp8 reg 0 (unsigned je)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "cmp cl, 0",
         "je .t",
@@ -291,13 +287,12 @@
         "uxtb w20, w7",
         "cmp w20, #0x0 (0)",
         "b.eq #+0x4",
-        "cmp wzr, wzr",
-        "mov w4, #0x0"
+        "negs w4, wzr"
       ]
     },
     "APFLG cmp8 byte mem 0x80 (unsigned jb)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "cmp byte [rdi], 0x80",
         "jb .t",
@@ -308,13 +303,12 @@
         "ldrb w20, [x11]",
         "cmp w20, #0x80 (128)",
         "b.lo #+0x4",
-        "cmp wzr, wzr",
-        "mov w4, #0x0"
+        "negs w4, wzr"
       ]
     },
     "APFLG cmp8 byte mem 0x7f (signed jl - must not promote)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "x86Insts": [
         "cmp byte [rdi], 0x7f",
         "jl .t",
@@ -327,8 +321,7 @@
         "lsl w0, w21, #24",
         "cmp w0, w20, lsl #24",
         "b.lt #+0x4",
-        "cmp wzr, wzr",
-        "mov w4, #0x0"
+        "negs w4, wzr"
       ]
     },
     "APFLG cmp8 byte mem 0x7f + lahf (must not promote)": {
@@ -362,7 +355,7 @@
     },
     "APFLG cmp16 word mem 0x8000 (unsigned jb)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "cmp word [rdi], 0x8000",
         "jb .t",
@@ -373,8 +366,59 @@
         "ldrh w20, [x11]",
         "cmp w20, #0x8000 (32768)",
         "b.lo #+0x4",
-        "cmp wzr, wzr",
-        "mov w4, #0x0"
+        "negs w4, wzr"
+      ]
+    },
+    "APFLG cmp8 byte mem 0 (all flags live)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp byte [rdi], 0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w20, [x11]",
+        "cmp w20, #0x0 (0)",
+        "rmif x20, #4, #Nzcv"
+      ]
+    },
+    "APFLG cmp16 word mem 0 (all flags live)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp word [rdi], 0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrh w20, [x11]",
+        "cmp w20, #0x0 (0)",
+        "rmif x20, #12, #Nzcv"
+      ]
+    },
+    "APFLG cmp8 reg 0 (all flags live)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp cl, 0"
+      ],
+      "ExpectedArm64ASM": [
+        "uxtb w20, w7",
+        "cmp w20, #0x0 (0)",
+        "rmif x20, #4, #Nzcv"
+      ]
+    },
+    "APFLG cmp8 reg 0 (signed setl, PF/AF dead)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "cmp cl, 0",
+        "setl al",
+        "test eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl w0, w7, #24",
+        "cmp w0, #0x0 (0)",
+        "cset x20, lt",
+        "bfxil x4, x20, #0, #8",
+        "cmp w4, #0x0 (0)"
       ]
     }
   }

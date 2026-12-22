@@ -757,3 +757,84 @@ TEST_CASE("RFCE - FoldScalarZeroInsert respects FEAT_AFP (FPCR.NEP) for 1-input 
     CHECK_FALSE(HasVInsElement);
   }
 }
+
+TEST_CASE("RFCE - narrow compare with zero keeps all live flags") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+
+  struct Result {
+    OpSize CmpSize = OpSize::iInvalid;
+    bool InlineZero = false;
+    bool HasAPFLGFromCompare = false;
+    bool HasBfe = false;
+    uint32_t NumRmif = 0;
+    uint8_t Rotate = 0;
+    uint8_t Mask = 0;
+  };
+
+  auto Run = [&](bool APFLG, OpSize Size, bool FromMemory, uint64_t Imm) {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x70000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref Src = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    if (FromMemory) {
+      Src = IREmit._LoadMem(RegClass::GPR, Size, Src, OpSize::i8Bit);
+    }
+    Ref Const = IREmit._Constant(Imm);
+    IREmit._SubNZCV(Size, Src, Const);
+    if (APFLG) {
+      IREmit._APFLGFromCompare(Src, Const, false);
+    }
+    // Every flag is live out of the block.
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(APFLG)->Run(&IREmit);
+
+    Result Out {};
+    auto IR = IREmit.ViewIR();
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      if (IROp->Op == OP_SUBNZCV) {
+        const auto* Src2 = IR.GetOp<IROp_Header>(IROp->Args[1]);
+        Out.CmpSize = IROp->Size;
+        Out.InlineZero = Src2->Op == OP_INLINECONSTANT && Src2->C<IROp_InlineConstant>()->Constant == 0;
+      } else if (IROp->Op == OP_RMIFNZCV) {
+        const auto* Rmif = IROp->C<IROp_RmifNZCV>();
+        ++Out.NumRmif;
+        Out.Rotate = Rmif->Rotate;
+        Out.Mask = Rmif->Mask;
+      }
+      Out.HasAPFLGFromCompare |= IROp->Op == OP_APFLGFROMCOMPARE;
+      Out.HasBfe |= IROp->Op == OP_BFE;
+    }
+    return Out;
+  };
+
+  for (OpSize Size : {OpSize::i8Bit, OpSize::i16Bit}) {
+    for (bool FromMemory : {false, true}) {
+      // One 32-bit compare for Z, C, V, PF and AF, and N from the top bit of the narrow value.
+      const auto Host = Run(true, Size, FromMemory, 0);
+      CHECK(Host.CmpSize == OpSize::i32Bit);
+      CHECK(Host.InlineZero);
+      CHECK_FALSE(Host.HasAPFLGFromCompare);
+      CHECK(Host.HasBfe == !FromMemory);
+      CHECK(Host.NumRmif == 1);
+      CHECK(Host.Rotate == OpSizeAsBits(Size) - 4);
+      CHECK(Host.Mask == 0x8);
+
+      // Without PF/AF in NZCV the shifted compare has every flag.
+      const auto NoAPFLG = Run(false, Size, FromMemory, 0);
+      CHECK(NoAPFLG.CmpSize == Size);
+      CHECK(NoAPFLG.InlineZero);
+      CHECK(NoAPFLG.NumRmif == 0);
+
+      // N and V of a compare with anything else need the narrow compare.
+      const auto NonZero = Run(true, Size, FromMemory, 1);
+      CHECK(NonZero.CmpSize == Size);
+      CHECK(NonZero.HasAPFLGFromCompare);
+      CHECK(NonZero.NumRmif == 0);
+    }
+  }
+}

@@ -662,6 +662,35 @@
         "bfxil x4, x20, #0, #8",
         "subs w26, w4, #0x0 (0)"
       ]
+    },
+    "Narrow cmp byte mem zero (all flags live)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "cmp byte [rdi], 0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w27, [x11]",
+        "lsl w0, w27, #24",
+        "cmp w0, #0x0 (0)",
+        "sub w26, w27, #0x0 (0)"
+      ]
+    },
+    "Narrow cmp reg zero (signed setl)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "cmp cl, 0",
+        "setl al",
+        "test eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl w0, w7, #24",
+        "cmp w0, #0x0 (0)",
+        "cset x20, lt",
+        "bfxil x4, x20, #0, #8",
+        "subs w26, w4, #0x0 (0)"
+      ]
     }
   }
 }

@@ -1516,9 +1516,10 @@ void OpDispatchBuilder::SHRImmediateOp(OpcodeArgs, bool SHR1Bit) {
   auto Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= 32});
 
   uint64_t Shift = GetConstantShift(Op, SHR1Bit);
+  Ref InvertedCF = InvertedCFForShiftRight(OpSizeFromSrc(Op), Dest, Shift);
   auto ALUOp = _Lshr(Size == 64 ? OpSize::i64Bit : OpSize::i32Bit, Dest, Constant(Shift));
 
-  CalculateFlags_ShiftRightImmediate(OpSizeFromSrc(Op), ALUOp, Dest, Shift);
+  CalculateFlags_ShiftRightImmediate(OpSizeFromSrc(Op), ALUOp, Dest, Shift, InvertedCF);
   CalculateDeferredFlags();
   StoreResultGPR(Op, ALUOp);
 
@@ -1691,9 +1692,10 @@ void OpDispatchBuilder::ASHROp(OpcodeArgs, bool Immediate, bool SHR1Bit) {
 
   if (Immediate) {
     uint64_t Shift = GetConstantShift(Op, SHR1Bit);
+    Ref InvertedCF = InvertedCFForShiftRight(Size, Dest, Shift);
     Ref Result = _Ashr(OpSize, Dest, Constant(Shift));
 
-    CalculateFlags_SignShiftRightImmediate(OpSizeFromSrc(Op), Result, Dest, Shift);
+    CalculateFlags_SignShiftRightImmediate(Size, Result, Dest, Shift, InvertedCF);
     CalculateDeferredFlags();
     StoreResultGPR(Op, Result);
   } else {

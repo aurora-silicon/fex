@@ -184,6 +184,40 @@ TEST_CASE("IsNonEmpty distinguishes unset, empty, and non-empty environment valu
   CHECK(FEX::Steam::IsNonEmpty("/home/user/custom-fex/"));
 }
 
+TEST_CASE("ApplyUIOverrides changes only the options that the user set", "[CompatTool]") {
+  FEX::Steam::SteamOptions Options {.TSO = false, .Multiblock = true, .EnableLogging = true};
+
+  SECTION("Steam sets an empty string when the user has no overrides") {
+    FEX::Steam::ApplyUIOverrides(Options, "");
+    CHECK(Options.TSO == false);
+    CHECK(Options.Multiblock == true);
+    CHECK_FALSE(Options.Thunks_GL.has_value());
+    CHECK_FALSE(Options.Thunks_Vulkan.has_value());
+  }
+
+  SECTION("Unnamed options keep the game's defaults") {
+    FEX::Steam::ApplyUIOverrides(Options, "ThunksDB_GL:0,ThunksDB_Vulkan:1,Multiblock:0");
+    CHECK(Options.TSO == false);
+    CHECK(Options.Multiblock == false);
+    CHECK(Options.Thunks_GL == false);
+    CHECK(Options.Thunks_Vulkan == true);
+  }
+
+  SECTION("Named options replace the game's defaults") {
+    FEX::Steam::ApplyUIOverrides(Options, "TSOEnabled:1,Multiblock:0");
+    CHECK(Options.TSO == true);
+    CHECK(Options.Multiblock == false);
+  }
+
+  SECTION("Missing or invalid values keep the game's defaults") {
+    FEX::Steam::ApplyUIOverrides(Options, "Multiblock:x,TSOEnabled:");
+    CHECK(Options.TSO == false);
+    CHECK(Options.Multiblock == true);
+  }
+
+  CHECK(Options.EnableLogging == true);
+}
+
 TEST_CASE("GetConfigDirectory ignores empty FEX_APP_CONFIG_LOCATION and STEAM_COMPAT_DATA_PATH", "[CompatTool]") {
   struct ScopedEnv {
     const char* Name;
