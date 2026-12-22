@@ -7,7 +7,7 @@
       "AFP"
     ],
     "DisabledHostFeatures": [],
-    "BinaryCacheVersion": 69
+    "BinaryCacheVersion": 71
   },
   "Instructions": {
     "pmulhuw xmm0, xmm1": {

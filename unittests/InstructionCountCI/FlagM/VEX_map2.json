@@ -10,7 +10,7 @@
       "AFP",
       "SVEBITPERM"
     ],
-    "BinaryCacheVersion": 69
+    "BinaryCacheVersion": 71
   },
   "Instructions": {
     "vtestps xmm0, xmm1": {

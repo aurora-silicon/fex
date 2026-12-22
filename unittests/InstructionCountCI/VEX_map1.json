@@ -13,7 +13,7 @@
       "FLAGM2",
       "FRINTTS"
     ],
-    "BinaryCacheVersion": 69
+    "BinaryCacheVersion": 71
   },
   "Instructions": {
     "vmovups xmm0, xmm0": {
