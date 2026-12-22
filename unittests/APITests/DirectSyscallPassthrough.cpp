@@ -91,7 +91,6 @@ TEST_CASE("DirectSyscallPassthroughTable") {
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_sched_yield] == FEX::HLE::Arm64::SYSCALL_Arm64_sched_yield);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_recvmsg] == FEX::HLE::Arm64::SYSCALL_Arm64_recvmsg);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_sendmsg] == FEX::HLE::Arm64::SYSCALL_Arm64_sendmsg);
-  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_ppoll] == FEX::HLE::Arm64::SYSCALL_Arm64_ppoll);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_clock_gettime] == FEX::HLE::Arm64::SYSCALL_Arm64_clock_gettime);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_pread_64] == FEX::HLE::Arm64::SYSCALL_Arm64_pread_64);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_pwrite_64] == FEX::HLE::Arm64::SYSCALL_Arm64_pwrite_64);
@@ -137,6 +136,12 @@ TEST_CASE("DirectSyscallPassthroughTable") {
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_rt_sigqueueinfo] == -1);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_rt_tgsigqueueinfo] == -1);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_pidfd_send_signal] == -1);
+
+  // These can wait with a signal mask of their own, which SignalDelegator has to know.
+  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_ppoll] == -1);
+  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_pselect6] == -1);
+  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_epoll_pwait] == -1);
+  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_epoll_pwait2] == -1);
 
   // Non-passthrough / emulated syscalls MUST stay on the slow path (-1).
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_setpgid] == -1);

@@ -1708,15 +1708,9 @@ uint64_t SignalDelegator::GuestSigPending(FEX::HLE::ThreadStateObject* Thread, u
   return 0;
 }
 
-uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize) {
-  if (!FEXCore::Utils::SignalDelegatorHelpers::IsValidGuestSigSetSize(sigsetsize)) {
-    return -EINVAL;
-  }
-
+bool SignalDelegator::BeginTemporarySigMask(FEX::HLE::ThreadStateObject* Thread, uint64_t GuestMask, TemporarySigMask* Mask) {
   constexpr uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-  // Read *set from guest memory before masking signals so bad pointers or MTRACK faults
-  // still fault cleanly with SIGSEGV unmasked.
-  const uint64_t SuspendMask = *set & IgnoredSignalsMask;
+  const uint64_t SuspendMask = GuestMask & IgnoredSignalsMask;
 
   // Mask all signals (including Required) before snapshotting CurrentSignalMask and
   // transitioning PreviousSuspendMask, CurrentSignalMask, and InSigSuspend together, so
@@ -1727,17 +1721,17 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
   ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
   std::atomic_signal_fence(std::memory_order_seq_cst);
 
-  const uint64_t SavedPreSuspendMask = Thread->SignalInfo.CurrentSignalMask.Val;
-  Thread->SignalInfo.PreviousSuspendMask.Val = SavedPreSuspendMask;
+  Mask->SavedMask = Thread->SignalInfo.CurrentSignalMask.Val;
+  Thread->SignalInfo.PreviousSuspendMask.Val = Mask->SavedMask;
   Thread->SignalInfo.CurrentSignalMask.Val = SuspendMask;
   Thread->SignalInfo.InSigSuspend = true;
   std::atomic_signal_fence(std::memory_order_seq_cst);
 
-  // Deliver any FEX-queued deferred signals unblocked by SuspendMask before sleeping in host
-  // rt_sigsuspend (the kernel does not know about FEX's per-thread deferred queue).
+  // Deliver any FEX-queued deferred signals unblocked by SuspendMask before sleeping in the
+  // host system call (the kernel does not know about FEX's per-thread deferred queue).
   // Triggering InterruptFaultPage while InSigSuspend is active lets HandleGuestSignal dispatch
-  // an unblocked deferred frame (saving SavedPreSuspendMask for rt_sigreturn and clearing
-  // InSigSuspend), or drain ignored frames and continue to host rt_sigsuspend.
+  // an unblocked deferred frame (saving the previous mask for rt_sigreturn and clearing
+  // InSigSuspend), or drain ignored frames and continue to the host system call.
   while (Thread->SignalInfo.InSigSuspend && Thread->Thread && HasDeliverableDeferredSignal(Thread)) {
     mprotect(reinterpret_cast<void*>(&Thread->Thread->InterruptFaultPage), sizeof(Thread->Thread->InterruptFaultPage), PROT_NONE);
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &BlockAsyncMask, nullptr, 8);
@@ -1749,45 +1743,66 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
     std::atomic_signal_fence(std::memory_order_seq_cst);
   }
 
-  uint64_t Result = static_cast<uint64_t>(-EINTR);
-  if (Thread->SignalInfo.InSigSuspend) {
-    // Move any overflow PendingSignals unblocked by SuspendMask into the kernel pending set
-    // while AllSignals stays masked, so host rt_sigsuspend atomically unmasks HostSuspendMask
-    // and wakes immediately without a lost-wakeup window for cross-thread Required signals.
-    const uint64_t DeliverablePending = ~SuspendMask & Thread->SignalInfo.PendingSignals;
-    if (DeliverablePending != 0) {
-      Thread->SignalInfo.PendingSignals &= ~DeliverablePending;
-      for (size_t i = 0; i < MAX_SIGNALS; ++i) {
-        if (DeliverablePending & (1ULL << i)) {
-          FHU::Syscalls::tgkill(Thread->ThreadInfo.PID, Thread->ThreadInfo.TID, static_cast<int>(i + 1));
-        }
-      }
-      std::atomic_signal_fence(std::memory_order_seq_cst);
-    }
-
-    const uint64_t HostSuspendMask = MaskToHostSigMask(SuspendMask | GetDeferredSignalsMask(Thread));
-    const long SyscallRet = ::syscall(SYS_rt_sigsuspend, &HostSuspendMask, 8);
-    Result = SyscallRet == -1 ? static_cast<uint64_t>(-errno) : static_cast<uint64_t>(SyscallRet);
+  if (!Thread->SignalInfo.InSigSuspend) {
+    return false;
   }
 
+  // Move any overflow PendingSignals unblocked by SuspendMask into the kernel pending set
+  // while AllSignals stays masked, so the host system call atomically unmasks HostMask
+  // and wakes immediately without a lost-wakeup window for cross-thread Required signals.
+  const uint64_t DeliverablePending = ~SuspendMask & Thread->SignalInfo.PendingSignals;
+  if (DeliverablePending != 0) {
+    Thread->SignalInfo.PendingSignals &= ~DeliverablePending;
+    for (size_t i = 0; i < MAX_SIGNALS; ++i) {
+      if (DeliverablePending & (1ULL << i)) {
+        FHU::Syscalls::tgkill(Thread->ThreadInfo.PID, Thread->ThreadInfo.TID, static_cast<int>(i + 1));
+      }
+    }
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+  }
+
+  Mask->HostMask = MaskToHostSigMask(SuspendMask | GetDeferredSignalsMask(Thread));
+  return true;
+}
+
+void SignalDelegator::EndTemporarySigMask(FEX::HLE::ThreadStateObject* Thread, const TemporarySigMask& Mask) {
   // Re-mask AllSignals in case a guest signal handler ran and rt_sigreturn changed the host
-  // signal mask, then restore the pre-suspend logical mask only if no guest signal handler
-  // interrupted sigsuspend (which clears InSigSuspend and lets rt_sigreturn install the guest
+  // signal mask, then restore the previous logical mask only if no guest signal handler
+  // interrupted the system call (which clears InSigSuspend and lets rt_sigreturn install the guest
   // frame's uc_sigmask, including any edits made by the handler).
+  constexpr uint64_t AllSignals = ~0ULL;
   ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
   std::atomic_signal_fence(std::memory_order_seq_cst);
   if (Thread->SignalInfo.InSigSuspend) {
     Thread->SignalInfo.InSigSuspend = false;
-    Thread->SignalInfo.CurrentSignalMask.Val = SavedPreSuspendMask;
+    Thread->SignalInfo.CurrentSignalMask.Val = Mask.SavedMask;
   }
   const uint64_t RestoredHostMask = MaskToHostSigMask(Thread->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(Thread));
-  if (Thread->Thread) {
+  if (Thread->Thread && Thread->SignalInfo.DeferredSignalFrameCount != 0) {
     mprotect(reinterpret_cast<void*>(&Thread->Thread->InterruptFaultPage), sizeof(Thread->Thread->InterruptFaultPage),
              HasDeliverableDeferredSignal(Thread) ? PROT_NONE : (PROT_READ | PROT_WRITE));
   }
   ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &RestoredHostMask, nullptr, 8);
 
   CheckForPendingSignals(Thread);
+}
+
+uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize) {
+  if (!FEXCore::Utils::SignalDelegatorHelpers::IsValidGuestSigSetSize(sigsetsize)) {
+    return -EINVAL;
+  }
+
+  // Read *set from guest memory before masking signals so bad pointers or MTRACK faults
+  // still fault cleanly with SIGSEGV unmasked.
+  const uint64_t SuspendMask = *set;
+
+  TemporarySigMask Mask;
+  uint64_t Result = static_cast<uint64_t>(-EINTR);
+  if (BeginTemporarySigMask(Thread, SuspendMask, &Mask)) {
+    const long SyscallRet = ::syscall(SYS_rt_sigsuspend, &Mask.HostMask, 8);
+    Result = SyscallRet == -1 ? static_cast<uint64_t>(-errno) : static_cast<uint64_t>(SyscallRet);
+  }
+  EndTemporarySigMask(Thread, Mask);
 
   return Result;
 }
