@@ -1141,7 +1141,7 @@ private:
   fextl::vector<PlannedBypass> ScratchPlan;
   std::array<RegisterCopy, MaxSRARegs> Copies;
   // Instructions that the phases about whole registers look at: accesses to static registers, the ends of regions and
-  // zero extensions.
+  // zero extensions. If nothing else is between the ends of several regions, then only one of them is here.
   fextl::vector<int32_t> RegisterEvents;
   uint32_t NumRegisterEvents {};
   // For a load of a static register, the index of the value that the same region stored there, or -1.
@@ -1240,6 +1240,10 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       const uint32_t Base = IndexBase;
       int32_t Capacity = Insts.size();
       uint32_t EntryCount = 0, EventCount = 0;
+      // The number of events up to the last end of a region.
+      uint32_t BarrierEventCount = 0;
+      // An entry of ActiveStore only counts if it is behind the last end of a region.
+      int32_t LastBarrier = -1;
       int32_t i = 0;
 
       const auto Code = View.GetCode(BlockNode);
@@ -1289,26 +1293,33 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           HasZeroExtend |= IROp->Op == OP_BFE && IROp->C<IROp_Bfe>()->lsb == 0;
         }
 
-        if (Traits & TRAIT_REGISTER_EVENT) {
+        if (Traits & TRAIT_BARRIER) {
+          // Break all StoreRegister chains so guest GPR state stays exact
+          // at every faulting op, GuestOpcode, or control-flow transfer.
+          LastBarrier = i;
+          if (EventCount != BarrierEventCount) {
+            Events[EventCount++] = i;
+            // The phases below can remove an op without side effects, and it doesn't end a region then.
+            if (Traits & TRAIT_SIDE_EFFECTS) {
+              BarrierEventCount = EventCount;
+            }
+          }
+        } else if (Traits & TRAIT_REGISTER_EVENT) {
           Events[EventCount++] = i;
 
           uint32_t Reg = 0;
           if (IsSRAGPRLoad(IROp, Reg)) {
-            if (ActiveStore[Reg] >= 0) {
+            if (ActiveStore[Reg] > LastBarrier) {
               auto& Store = Inst[ActiveStore[Reg]];
               Entries[EntryCount] = {.Idx = i, .Next = Store.FirstReader, .ArgIdx = 0};
               Store.FirstReader = static_cast<int32_t>(EntryCount++);
             }
           } else if (IsSRAGPRStore(CodeNode, IROp, Reg)) {
-            if (ActiveStore[Reg] >= 0) {
+            if (ActiveStore[Reg] > LastBarrier) {
               Inst[ActiveStore[Reg]].OverwrittenByStoreIdx = i;
               Inst[i].PrevStoreIdx = ActiveStore[Reg];
             }
             ActiveStore[Reg] = i;
-          } else if (Traits & TRAIT_BARRIER) {
-            // Barrier: break all StoreRegister chains so guest GPR state stays exact
-            // at every faulting op, GuestOpcode, or control-flow transfer.
-            ActiveStore.fill(-1);
           }
         }
         ++i;
@@ -1323,7 +1334,8 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     // Phase 2: Backward demanded-bits propagation, up to the first op that can profit from it. A block that only copies
     // registers doesn't need it.
     std::array<uint64_t, MaxSRAGPRs> DemandedReg {};
-    DemandedReg.fill(~0ULL);
+    // One bit per element of DemandedReg that counts. All bits of the other registers are needed.
+    uint32_t DemandedRegValid = 0;
 
     for (int32_t i = M - 1; FirstCandidate >= 0 && i > FirstCandidate; --i) {
       const auto& Inst = Insts[i];
@@ -1333,16 +1345,18 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       if (Traits & TRAIT_SRA) {
         uint32_t Reg = 0;
         if (IsSRAGPRStore(Inst.Node, Op, Reg)) {
-          const uint64_t Need = DemandedReg[Reg];
+          const uint64_t Need = (DemandedRegValid >> Reg) & 1 ? DemandedReg[Reg] : ~0ULL;
           Insts[i].Demanded = Need;
           if (const int32_t ValIdx = LookupWrapIdx(Op->Args[0]); ValIdx >= 0) {
             Insts[ValIdx].Demanded |= Need;
           }
           DemandedReg[Reg] = 0ULL;
+          DemandedRegValid |= 1U << Reg;
           continue;
         }
 
         if (IsSRAGPRLoad(Op, Reg)) {
+          // If the element doesn't count then this makes no difference.
           DemandedReg[Reg] |= Inst.Demanded;
           continue;
         }
@@ -1358,7 +1372,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       }
 
       if (Traits & TRAIT_BARRIER) {
-        DemandedReg.fill(~0ULL);
+        DemandedRegValid = 0;
       }
     }
 
@@ -1472,9 +1486,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     // original register, as long as that wasn't written, and the copy goes away.
     if (HasCopy) {
       std::array<int32_t, MaxSRARegs> LastStore {};
-      std::array<int32_t, MaxSRARegs> RegionStore {};
       LastStore.fill(-1);
-      RegionStore.fill(-1);
       uint32_t ActiveCopies = 0;
       int32_t LastBarrier = -1;
 
@@ -1576,7 +1588,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         if (!IsSRAStore(Insts[i].Node, Op, Reg)) {
           if (IsRegionBarrier(Op->Op)) {
             ActiveCopies = 0;
-            RegionStore.fill(-1);
             LastBarrier = i;
           }
           continue;
@@ -1631,7 +1642,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
             Copies[Reg] = RegisterCopy {
               .StoreIdx = i,
               .SrcOverwrittenIdx = -1,
-              .SrcStoreIdx = RegionStore[Src],
+              .SrcStoreIdx = LastStore[Src] > LastBarrier ? LastStore[Src] : -1,
               .Src = static_cast<uint8_t>(Src),
               .Low32 = Low32,
             };
@@ -1639,7 +1650,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           }
         }
         LastStore[Reg] = i;
-        RegionStore[Reg] = i;
       }
     }
 
