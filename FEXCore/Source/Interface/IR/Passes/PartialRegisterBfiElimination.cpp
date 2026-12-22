@@ -504,8 +504,9 @@ bool TryGetInlineConst(const IRListView& CurrentIR, OrderedNodeWrapper Arg, uint
 }
 
 // The number of low bits that can be set in the result of the host instruction for a GPR op. 64 if nothing is known.
-// Src1Bits is the same for the first operand.
-uint8_t MaxResultBits(const IRListView& CurrentIR, const IROp_Header* Op, uint8_t Src1Bits) {
+// GetSrc1Bits returns the same for the first operand.
+template<typename F>
+uint8_t MaxResultBits(const IRListView& CurrentIR, const IROp_Header* Op, F&& GetSrc1Bits) {
   const auto BitsOf = [](uint64_t Value) { return static_cast<uint8_t>(std::bit_width(Value)); };
   uint64_t Const {}, Const2 {};
 
@@ -525,17 +526,18 @@ uint8_t MaxResultBits(const IRListView& CurrentIR, const IROp_Header* Op, uint8_
     if (Op->Size != OpSize::i32Bit && Op->Size != OpSize::i64Bit) {
       return 64;
     }
-    return std::min({Src1Bits, static_cast<uint8_t>(IR::OpSizeAsBits(Op->Size)),
+    return std::min({GetSrc1Bits(), static_cast<uint8_t>(IR::OpSizeAsBits(Op->Size)),
                      TryGetConstValue(CurrentIR, Op->Args[1], Const) ? BitsOf(Const) : uint8_t {64}});
-  case OP_LSHR:
+  case OP_LSHR: {
     if (Op->Size != OpSize::i32Bit && Op->Size != OpSize::i64Bit) {
       return 64;
     }
-    Src1Bits = std::min(Src1Bits, static_cast<uint8_t>(IR::OpSizeAsBits(Op->Size)));
+    const uint8_t Src1Bits = std::min(GetSrc1Bits(), static_cast<uint8_t>(IR::OpSizeAsBits(Op->Size)));
     if (TryGetInlineConst(CurrentIR, Op->Args[1], Const) && Const < IR::OpSizeAsBits(Op->Size)) {
       return Src1Bits > Const ? Src1Bits - Const : 0;
     }
     return Src1Bits;
+  }
   case OP_ADD:
   case OP_ADDSHIFT:
   case OP_ADDWITHFLAGS:
@@ -1038,7 +1040,24 @@ private:
   fextl::vector<fextl::vector<UseEntry>> UsesOf;
   fextl::vector<PlannedBypass> ScratchPlan;
   std::array<RegisterCopy, MaxSRARegs> Copies;
-  fextl::vector<uint8_t> MaxBits;
+  // Instructions that the phases about whole registers look at: accesses to static registers, the ends of regions and
+  // zero extensions.
+  fextl::vector<int32_t> RegisterEvents;
+  // For a load of a static register, the index of the value that the same region stored there, or -1.
+  fextl::vector<int32_t> LoadedValue;
+
+  uint8_t KnownBits(const IRListView& CurrentIR, int32_t Idx, uint32_t Depth = 0) const {
+    // Both the operand and the stored value come before Idx, so this ends without the limit too. That is for translation time.
+    if (Idx < 0 || Depth == 8) {
+      return 64;
+    }
+    const IROp_Header* Op = Insts[Idx].Op;
+    uint32_t Reg = 0;
+    if (IsSRAGPRLoad(Op, Reg)) {
+      return KnownBits(CurrentIR, LoadedValue[Idx], Depth + 1);
+    }
+    return MaxResultBits(CurrentIR, Op, [&] { return KnownBits(CurrentIR, LookupWrapIdx(Op->Args[0]), Depth + 1); });
+  }
 
   int32_t LookupIdx(uint32_t ID) const {
     if (ID < NodeToIdxGen.size() && NodeToIdxGen[ID] == CurrentGen) {
@@ -1073,6 +1092,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     Insts.clear();
     bool HasCandidate = false;
     bool HasZeroExtend = false;
+    bool HasCopy = false;
 
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
       switch (IROp->Op) {
@@ -1089,9 +1109,14 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           HasCandidate = true;
         }
         break;
-      case OP_STOREREGISTER:
-        HasCandidate |= !IROp->Args[0].IsInvalid() && CurrentIR.GetOp<IROp_Header>(IROp->Args[0])->Op == OP_LOADREGISTER;
+      case OP_STOREREGISTER: {
+        const auto* Value = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
+        if (IsZeroExtend32(Value)) {
+          Value = CurrentIR.GetOp<IROp_Header>(Value->Args[0]);
+        }
+        HasCopy |= Value->Op == OP_LOADREGISTER;
         break;
+      }
       default: break;
       }
       HasZeroExtend |= IROp->Op == OP_BFE && IROp->C<IROp_Bfe>()->lsb == 0;
@@ -1103,7 +1128,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       });
     }
 
-    if (!HasCandidate) {
+    if (!HasCandidate && !HasCopy) {
       continue;
     }
 
@@ -1136,6 +1161,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     // def-use chains and per-node SSA use lists.
     std::array<int32_t, MaxSRAGPRs> ActiveStore {};
     ActiveStore.fill(-1);
+    RegisterEvents.clear();
 
     for (int32_t i = 0; i < M; ++i) {
       const auto& Inst = Insts[i];
@@ -1159,13 +1185,18 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         if (ActiveStore[Reg] >= 0) {
           StoreReaders[ActiveStore[Reg]].push_back(i);
         }
+        RegisterEvents.push_back(i);
       } else if (IsSRAGPRStore(Inst.Node, Op, Reg)) {
         if (ActiveStore[Reg] >= 0) {
           OverwrittenByStoreIdx[ActiveStore[Reg]] = i;
           PrevStoreIdx[i] = ActiveStore[Reg];
         }
         ActiveStore[Reg] = i;
+        RegisterEvents.push_back(i);
+      } else if (Op->Op == OP_LOADREGISTER || Op->Op == OP_STOREREGISTER || Op->Op == OP_BFE) {
+        RegisterEvents.push_back(i);
       } else if (IsRegionBarrier(Op->Op)) {
+        RegisterEvents.push_back(i);
         // Barrier: break all StoreRegister chains so guest GPR state stays exact
         // at every faulting op, GuestOpcode, or control-flow transfer.
         ActiveStore.fill(-1);
@@ -1334,7 +1365,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     // If the copy is overwritten in the same region then nothing can observe it: no op in a region faults or leaves the
     // block, and the RIP that an asynchronous signal sees is the one in front of the region. So its readers can read the
     // original register, as long as that wasn't written, and the copy goes away.
-    {
+    if (HasCopy) {
       std::array<int32_t, MaxSRARegs> LastStore {};
       std::array<int32_t, MaxSRARegs> RegionStore {};
       LastStore.fill(-1);
@@ -1417,7 +1448,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         }
       };
 
-      for (int32_t i = 0; i < M; ++i) {
+      for (const int32_t i : RegisterEvents) {
         const IROp_Header* Op = Insts[i].Op;
         if (Insts[i].Removed) {
           continue;
@@ -1833,31 +1864,32 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     // result of SETcc. What is left of a 32-bit register copy is a 64-bit move. Apple cores rename that, while a 32-bit move
     // takes an ALU and a cycle. This has to be last, as the phases above drop truncations that the demanded bits don't need.
     if (HasZeroExtend) {
-      std::array<uint8_t, MaxSRAGPRs> RegBits {};
-      RegBits.fill(64);
-      MaxBits.assign(M, 64);
-      for (int32_t i = 0; i < M; ++i) {
+      std::array<int32_t, MaxSRAGPRs> StoredValue {};
+      StoredValue.fill(-1);
+      if (LoadedValue.size() < static_cast<size_t>(M)) {
+        LoadedValue.resize(M);
+      }
+      for (const int32_t i : RegisterEvents) {
         if (Insts[i].Removed) {
           continue;
         }
         const IROp_Header* Op = Insts[i].Op;
-        const int32_t SrcIdx = IR::GetRAArgs(Op->Op) != 0 ? LookupWrapIdx(Op->Args[0]) : -1;
-        const uint8_t SrcBits = SrcIdx >= 0 ? MaxBits[SrcIdx] : 64;
         uint32_t Reg = 0;
         if (IsSRAGPRLoad(Op, Reg)) {
-          MaxBits[i] = RegBits[Reg];
+          LoadedValue[i] = StoredValue[Reg];
         } else if (IsSRAGPRStore(Insts[i].Node, Op, Reg)) {
-          RegBits[Reg] = SrcBits;
+          StoredValue[Reg] = LookupWrapIdx(Op->Args[0]);
+        } else if (Op->Op == OP_BFE) {
+          const auto* Bfe = Op->C<IROp_Bfe>();
+          const int32_t SrcIdx = LookupWrapIdx(Bfe->Src);
+          if (Bfe->lsb == 0 && KnownBits(CurrentIR, SrcIdx) <= Bfe->Width && CollectLiveUses(i, LiveUses) &&
+              !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
+            ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
+            RemoveInst(i);
+          }
         } else if (IsRegionBarrier(Op->Op)) {
           // The handler of a fault can put anything in the registers. Values that aren't in one stay as they are.
-          RegBits.fill(64);
-          MaxBits[i] = MaxResultBits(CurrentIR, Op, SrcBits);
-        } else if (Op->Op == OP_BFE && Op->C<IROp_Bfe>()->lsb == 0 && SrcBits <= Op->C<IROp_Bfe>()->Width &&
-                   CollectLiveUses(i, LiveUses) && !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
-          ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
-          RemoveInst(i);
-        } else {
-          MaxBits[i] = MaxResultBits(CurrentIR, Op, SrcBits);
+          StoredValue.fill(-1);
         }
       }
     }
