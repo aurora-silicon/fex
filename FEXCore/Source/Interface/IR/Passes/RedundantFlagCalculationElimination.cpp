@@ -299,6 +299,7 @@ private:
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
+  void FindFoldCandidates(IRListView& CurrentIR);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldScalarZeroInsert(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldBitwiseExtrAndBitfield(IREmitter* IREmit, IRListView& CurrentIR);
@@ -325,6 +326,8 @@ private:
 
   ControlFlowGraph CFG;
   WorklistRing Worklist;
+  // FoldCandidate bits per block ID, see FindFoldCandidates
+  fextl::vector<uint8_t> BlockCandidates;
   APFLGScratch Scratch;
   struct CSSCScratchData {
     fextl::vector<uint32_t> DeadStamp;
@@ -1994,6 +1997,67 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
   }
 }
 
+// The folds below each walk all IR, but most blocks have nothing for them to change. One walk finds the blocks that do.
+// Each bit stands for ops that its fold can't do anything without. All values are local to a block, so an op in another block
+// never counts. A fold that learns a new pattern has to add the ops that the pattern needs here.
+enum FoldCandidate : uint8_t {
+  // FoldVectorBitwise: an or/xor, a broadcast element to multiply by, a multiply to accumulate, an inversion, or a compare that
+  // may be with zero.
+  FOLD_VECTOR_BITWISE = 1U << 0,
+  // FoldScalarZeroInsert: an insert into a vector, or a zero vector whose store can die.
+  FOLD_SCALAR_ZERO_INSERT = 1U << 1,
+  // FoldBitwiseExtrAndBitfield: a left or logical right shift, or an inversion, that feeds another op.
+  FOLD_BITFIELD = 1U << 2,
+  // FoldShiftedALU: a shift, or an addition of a value to itself, that feeds another op.
+  FOLD_SHIFTED_ALU = 1U << 3,
+  // FoldSignExtendAndNarrowBfe: a bitfield extract.
+  FOLD_BFE = 1U << 4,
+};
+
+constexpr auto FoldCandidates = [] {
+  std::array<uint8_t, OP_LAST + 1> Ret {};
+  for (auto Op : {OP_VOR, OP_VXOR, OP_VDUPELEMENT, OP_VMUL, OP_VMULELEMENT, OP_VNOT, OP_VCMPEQ, OP_VCMPGT}) {
+    Ret[Op] |= FOLD_VECTOR_BITWISE;
+  }
+  for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT, OP_VFADDSCALARINSERT,
+                  OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT, OP_VFDIVSCALARINSERT, OP_VFSQRTSCALARINSERT, OP_VFTOFSCALARINSERT}) {
+    Ret[Op] |= FOLD_SCALAR_ZERO_INSERT;
+  }
+  for (auto Op : {OP_LSHL, OP_LSHR, OP_NOT}) {
+    // FoldBitwiseExtrAndBitfield makes bitfield extracts, which FoldSignExtendAndNarrowBfe then looks at.
+    Ret[Op] |= FOLD_BITFIELD | FOLD_BFE;
+  }
+  for (auto Op : {OP_LSHL, OP_LSHR, OP_ASHR, OP_ROR}) {
+    Ret[Op] |= FOLD_SHIFTED_ALU;
+  }
+  for (auto Op : {OP_BFE, OP_SBFE}) {
+    Ret[Op] |= FOLD_BFE;
+  }
+  return Ret;
+}();
+
+void DeadFlagCalculationEliminination::FindFoldCandidates(IRListView& CurrentIR) {
+  BlockCandidates.assign(CurrentIR.GetHeader()->BlockCount, 0);
+
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    uint8_t Found = 0;
+    for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
+      Found |= FoldCandidates[IROp->Op];
+
+      if (IROp->Op == OP_ADD && !(Found & FOLD_SHIFTED_ALU)) {
+        // x + x is x << 1. MatchShiftOp takes the same value twice, or two loads of one register.
+        const auto Src1 = IROp->Args[0];
+        const auto Src2 = IROp->Args[1];
+        if (Src1 == Src2 ||
+            (CurrentIR.GetOp<IROp_Header>(Src2)->Op == OP_LOADREGISTER && CurrentIR.GetOp<IROp_Header>(Src1)->Op == OP_LOADREGISTER)) {
+          Found |= FOLD_SHIFTED_ALU;
+        }
+      }
+    }
+    BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] = Found;
+  }
+}
+
 void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR) {
   const uint32_t OrigSSACount = CurrentIR.GetSSACount();
   if (VecScratch.Stamp.size() < OrigSSACount) {
@@ -2064,6 +2128,10 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
 
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    if (!(BlockCandidates[BlockIROp->ID] & FOLD_VECTOR_BITWISE)) {
+      continue;
+    }
+
     auto CodeBegin = CurrentIR.at(BlockIROp->Begin);
     auto CodeLast = CurrentIR.at(BlockIROp->Last);
     --CodeLast;
@@ -3286,6 +3354,10 @@ void DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
   };
 
   for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & FOLD_BITFIELD)) {
+      continue;
+    }
+
     const OrderedNodeWrapper BlockLast = BlockHeader->C<IROp_CodeBlock>()->Last;
     // Bit R is set while RegStore[R] is a candidate. The arrays below are only valid for those registers, which makes dropping
     // all of them cheap: that happens at every instruction that can fault.
@@ -3764,7 +3836,11 @@ void DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
     }
   };
 
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & FOLD_SCALAR_ZERO_INSERT)) {
+      continue;
+    }
+
     if (++ScalarZeroScratch.Gen == 0) {
       std::fill(ScalarZeroScratch.Stamp.begin(), ScalarZeroScratch.Stamp.end(), 0);
       ScalarZeroScratch.Gen = 1;
@@ -4215,7 +4291,11 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
     return true;
   };
 
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & FOLD_SHIFTED_ALU)) {
+      continue;
+    }
+
     if (++ShiftLoadScratch.Gen == 0) {
       std::fill(ShiftLoadScratch.Stamp.begin(), ShiftLoadScratch.Stamp.end(), 0);
       ShiftLoadScratch.Gen = 1;
@@ -4584,7 +4664,11 @@ void DeadFlagCalculationEliminination::FoldSignExtendAndNarrowBfe(IREmitter* IRE
     }
   };
 
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & FOLD_BFE)) {
+      continue;
+    }
+
     auto Code = CurrentIR.GetCode(Block);
     for (auto It = Code.begin(); It != Code.end();) {
       auto [CodeNode, IROp] = It();
@@ -4765,6 +4849,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     FoldCSSC(IREmit, CurrentIR, CFG);
   }
 
+  FindFoldCandidates(CurrentIR);
   FoldVectorBitwise(IREmit, CurrentIR);
   if (!SVE256) {
     FoldScalarZeroInsert(IREmit, CurrentIR);
