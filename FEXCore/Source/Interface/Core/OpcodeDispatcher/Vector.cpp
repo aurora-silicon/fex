@@ -3772,7 +3772,8 @@ void OpDispatchBuilder::MOVQ2DQ(OpcodeArgs, bool ToXMM) {
 
   // This instruction is a bit special in that if the source is MMX then it zexts to 128bit
   if (ToXMM) {
-    Src = VZeroExtendOperand(OpSize::i128Bit, Op->Src[0], Src);
+    // The value of an MMX register written earlier in the block can have anything in its upper 64 bits, so clear them here.
+    Src = _VMov(OpSize::i64Bit, Src);
     StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
   } else {
     // This is simple, just store the result
