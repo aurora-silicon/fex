@@ -2354,7 +2354,8 @@ DEF_OP(MemCpy) {
         ARMEmitter::ForwardLabel OverlapCase;
         mrs(TMP4, ARMEmitter::SystemRegister::NZCV);
         sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP3);
-        cmp(ARMEmitter::Size::i64Bit, TMP1, Length.X());
+        // Length counts elements, while the distance is in bytes.
+        cmp(ARMEmitter::Size::i64Bit, TMP1, Length.X(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(Size));
         mov(TMP1, Length.X());
         (void)bc(ARMEmitter::Condition::CC_LT, &OverlapCase);
 
