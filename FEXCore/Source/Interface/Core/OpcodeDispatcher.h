@@ -1275,6 +1275,11 @@ public:
 
       Mask &= (GPRMask | FPRMask);
       Bits &= Mask;
+
+      // A signal frame gets DF from the context, and if the handler changes RIP, the code after it runs with DF from the frame. Writes of DF are
+      // rare, so store them at once, but keep the cached value.
+      Bits |= RegCache.Written & (1ull << DFIndex);
+      RegCache.Written &= ~(1ull << DFIndex);
     }
 
     if (MMXOnly) {
