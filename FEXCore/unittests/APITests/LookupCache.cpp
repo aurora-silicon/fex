@@ -165,7 +165,52 @@ TEST_CASE("LookupCache - 2-way L1 retains colliding pair and invalidates matchin
     // InvalidateCache clears Way 1 (GuestA) while leaving Way 0 (GuestB) intact.
     Cache->InvalidateCache(GuestA, WLk);
     CHECK(Set->Ways[0].GuestCode == GuestB);
-    CHECK(Set->Ways[1].GuestCode == 0);
+    CHECK(Set->Ways[1].GuestCode != GuestA);
+  }
+
+  Cache.reset();
+  CTX.reset();
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("LookupCache - Address 0 doesn't find an entry that was invalidated") {
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
+  auto CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+  OvercommitHandler Handler;
+  CTX->SetSyscallHandler(&Handler);
+
+  FEXCore::GuestToHostMap Map;
+  auto Cache = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+  Cache->Shared = &Map;
+
+  // Two addresses that belong in the same set as 0.
+  const uint64_t SetMask = Cache->GetScaledL1PointerMask() >> FEXCore::ilog2(sizeof(FEXCore::LookupCache::L1Set));
+  const uint64_t GuestA = (SetMask + 1) << FEXCore::LookupCache::L1_HASH_SHIFT;
+  const uint64_t GuestB = GuestA * 2;
+  REQUIRE((FEXCore::LookupCache::HashL1Index(GuestA) & SetMask) == 0);
+  REQUIRE((FEXCore::LookupCache::HashL1Index(GuestB) & SetMask) == 0);
+  REQUIRE((FEXCore::LookupCache::HashL1Index(1) & SetMask) != 0);
+  auto* Set = reinterpret_cast<FEXCore::LookupCache::L1Set*>(Cache->GetL1Pointer());
+
+  {
+    auto WLk = Cache->AcquireWriteLock();
+    const std::array<uint64_t, 1> PageA {GuestA};
+    const std::array<uint64_t, 1> PageB {GuestB};
+    Cache->AddBlockMapping(GuestA, PageA, reinterpret_cast<void*>(0x1111'0000ULL), WLk);
+    Cache->AddBlockMapping(GuestB, PageB, reinterpret_cast<void*>(0x2222'0000ULL), WLk);
+    Cache->InvalidateCache(GuestA, WLk);
+    Cache->InvalidateCache(GuestB, WLk);
+    for (const auto& Way : Set->Ways) {
+      CHECK((Way.GuestCode != 0 || Way.HostCode == 0));
+      CHECK(Way.GuestCode != GuestA);
+      CHECK(Way.GuestCode != GuestB);
+    }
+
+    // The set still works.
+    Cache->AddBlockMapping(GuestA, PageA, reinterpret_cast<void*>(0x3333'0000ULL), WLk);
+    CHECK(Set->Ways[0].GuestCode == GuestA);
+    CHECK(Set->Ways[0].HostCode == 0x3333'0000ULL);
   }
 
   Cache.reset();

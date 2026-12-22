@@ -111,3 +111,35 @@ TEST_CASE("Signals: call, jump and return to address 0") {
   }
   CHECK(Faults == 3);
 }
+
+TEST_CASE("Signals: a call to address 0 doesn't run code that is gone") {
+  InstallHandler();
+
+  // These addresses and 0 belong in the same slot of FEX's lookup cache.
+  constexpr size_t Size = 4096;
+  void* Code = MAP_FAILED;
+  for (uintptr_t Address = 0x3000'0000; Address < 0x5000'0000 && Code == MAP_FAILED; Address += 0x100'0000) {
+    void* Result = mmap(reinterpret_cast<void*>(Address), Size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (Result == reinterpret_cast<void*>(Address)) {
+      Code = Result;
+    } else if (Result != MAP_FAILED) {
+      munmap(Result, Size);
+    }
+  }
+  REQUIRE(Code != MAP_FAILED);
+
+  // mov eax, 42; ret
+  const uint8_t Function[] = {0xb8, 42, 0, 0, 0, 0xc3};
+  memcpy(Code, Function, sizeof(Function));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(Call(reinterpret_cast<uintptr_t>(Code)) == 42);
+  }
+  REQUIRE(munmap(Code, Size) == 0);
+
+  Faults = 0;
+  ReturnToCaller = true;
+  CHECK(Call(0) == 0);
+  CHECK(Faults == 1);
+  CHECK(FaultIP == 0);
+}
