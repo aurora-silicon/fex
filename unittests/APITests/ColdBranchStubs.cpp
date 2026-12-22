@@ -370,6 +370,25 @@ TEST_CASE("ColdBranchStubs - Leaf-RET DAG, post-CALL return, and call-loop suspe
     CHECK(CountNonZero(Res.IsCallLoopBackEdgeTarget) == 1);
   }
 
+  SECTION("Loop containing PAUSE or CALL is marked if it also contains an instruction with loops of its own") {
+    const auto MarkedLoops = [&](std::initializer_list<uint8_t> Bytes) {
+      const auto Res = Env.AnalyzeBytes(Bytes);
+      // The loops inside the string instruction are back-edge targets too, but not at a guest instruction.
+      CHECK(CountNonZero(Res.IsBackEdgeTarget) > 1);
+      return CountNonZero(Res.IsCallLoopBackEdgeTarget);
+    };
+    // L0: pause; mov ecx, 16; <string instruction>; cmp dword [rdi], 0; jz L0; ret
+    CHECK(MarkedLoops({0xF3, 0x90, 0xB9, 0x10, 0, 0, 0, 0xF3, 0xA6, 0x83, 0x3F, 0x00, 0x74, 0xF2, 0xC3}) == 1); // repe cmpsb
+    CHECK(MarkedLoops({0xF3, 0x90, 0xB9, 0x10, 0, 0, 0, 0xF2, 0xAE, 0x83, 0x3F, 0x00, 0x74, 0xF2, 0xC3}) == 1); // repne scasb
+    CHECK(MarkedLoops({0xF3, 0x90, 0xB9, 0x10, 0, 0, 0, 0xF3, 0xAC, 0x83, 0x3F, 0x00, 0x74, 0xF2, 0xC3}) == 1); // rep lodsb
+    // L0: mov ecx, 16; repe cmpsb; pause; cmp dword [rdi], 0; jz L0; ret
+    CHECK(MarkedLoops({0xB9, 0x10, 0, 0, 0, 0xF3, 0xA6, 0xF3, 0x90, 0x83, 0x3F, 0x00, 0x74, 0xF2, 0xC3}) == 1);
+    // xor eax, eax; L0: pause; mov ecx, 16; repe cmpsb; cmp dword [rdi], 0; jz L0; ret
+    CHECK(MarkedLoops({0x31, 0xC0, 0xF3, 0x90, 0xB9, 0x10, 0, 0, 0, 0xF3, 0xA6, 0x83, 0x3F, 0x00, 0x74, 0xF2, 0xC3}) == 1);
+    // L0: call +0xFFB; mov ecx, 16; repe cmpsb; cmp dword [rdi], 0; jz L0; ret
+    CHECK(MarkedLoops({0xE8, 0xFB, 0x0F, 0, 0, 0xB9, 0x10, 0, 0, 0, 0xF3, 0xA6, 0x83, 0x3F, 0x00, 0x74, 0xEF, 0xC3}) == 1);
+  }
+
   SECTION("Compute loop beside an out-of-loop CALL does NOT mark compute loop in IsCallLoopBackEdgeTarget") {
     // L0: dec ecx; jnz L0; call +0x1000; mov eax, 1; ret
     const auto Res = Env.AnalyzeBytes({

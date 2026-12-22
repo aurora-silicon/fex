@@ -326,10 +326,10 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
         if (Out.HasGuestOffsetOrEntry[DstID]) {
           Out.IsCallLoopBackEdgeTarget[DstID] = 1;
         } else {
-          // Defensive fallback: if a cycle back-edge target has no guest instruction offset,
-          // keep inline suspend checks on post-CALL returns in this multiblock.
+          // The target is a loop inside one guest instruction, such as REPE CMPS, where the guest can't be stopped.
+          // Defensive fallback: keep inline suspend checks on post-CALL returns in this multiblock.
+          // Go on with the other back-edges: the guest loop around the instruction has its own, to a guest instruction.
           Out.IsCallReturnBlock.assign(BlockCount, 0);
-          break;
         }
       }
     }
