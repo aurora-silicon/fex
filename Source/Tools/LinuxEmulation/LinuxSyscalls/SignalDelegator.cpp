@@ -1404,6 +1404,11 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
 
   // Get the current host signal mask
   ::syscall(SYS_rt_sigprocmask, 0, nullptr, &Thread->SignalInfo.CurrentSignalMask.Val, 8);
+
+  // A new thread starts with all signals blocked, and a process inherits what its parent blocked. From here on the host never blocks the
+  // signals that FEX needs. GuestSigProcMask relies on that: it only adds to the host mask if the guest doesn't unblock anything.
+  const uint64_t HostMask = MaskToHostSigMask(Thread->SignalInfo.CurrentSignalMask.Val);
+  ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
 }
 
 void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {

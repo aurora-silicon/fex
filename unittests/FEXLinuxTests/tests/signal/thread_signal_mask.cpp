@@ -5,8 +5,10 @@
 #include <atomic>
 #include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -35,6 +37,9 @@ struct ThreadData {
   uint64_t WaitFor {};
   uint64_t Mask {};
   long Received {};
+  // Memory for a function that the thread changes
+  uint8_t* Code {};
+  uint32_t Returned[2] {};
   std::atomic<bool> Go {};
   std::atomic<bool> Done {};
 };
@@ -48,6 +53,14 @@ int Child(void* Arg) {
       ::sched_yield();
     }
     Data->Received = ::syscall(SYS_rt_sigtimedwait, &Data->WaitFor, nullptr, &Data->TimeOut, sizeof(uint64_t));
+  }
+  if (Data->Code) {
+    for (uint32_t i = 0; i < 2; ++i) {
+      // mov eax, i + 1; ret
+      const uint8_t Code[] = {0xB8, static_cast<uint8_t>(i + 1), 0, 0, 0, 0xC3};
+      ::memcpy(Data->Code, Code, sizeof(Code));
+      Data->Returned[i] = reinterpret_cast<uint32_t (*)()>(Data->Code)();
+    }
   }
   Data->Done = true;
   return 0;
@@ -78,6 +91,25 @@ TEST_CASE("A new thread inherits the signal mask") {
     CHECK(Expected == (Mask & ~(Bit(SIGKILL) | Bit(SIGSTOP))));
     CHECK(Data.Mask == Expected);
   }
+}
+
+TEST_CASE("A new thread that blocks all signals can change its code") {
+  constexpr size_t PAGE_SIZE = 4096;
+  void* Code = ::mmap(nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(Code != MAP_FAILED);
+
+  ThreadData Data {.Code = static_cast<uint8_t*>(Code)};
+  const uint64_t Old = SetMask(~0ULL);
+  const pid_t TID = Start(&Data);
+  while (TID > 0 && !Data.Done) {
+    ::usleep(100);
+  }
+  SetMask(Old);
+
+  REQUIRE(TID > 0);
+  CHECK(Data.Returned[0] == 1);
+  CHECK(Data.Returned[1] == 2);
+  ::munmap(Code, PAGE_SIZE);
 }
 
 TEST_CASE("A signal that a new thread blocks waits for sigtimedwait") {
