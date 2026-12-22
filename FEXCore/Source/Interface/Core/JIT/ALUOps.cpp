@@ -184,7 +184,7 @@ DEF_OP(AddNZCV) {
 DEF_OP(AdcNZCV) {
   auto Op = IROp->C<IR::IROp_AdcNZCV>();
 
-  adcs(ConvertSize48(IROp), ARMEmitter::Reg::zr, GetReg(Op->Src1), GetReg(Op->Src2));
+  adcs(ConvertSize48(IROp), ARMEmitter::Reg::zr, GetZeroableReg(Op->Src1), GetReg(Op->Src2));
 }
 
 DEF_OP(AdcWithFlags) {
@@ -217,19 +217,19 @@ DEF_OP(Adc) {
 DEF_OP(SbbWithFlags) {
   auto Op = IROp->C<IR::IROp_SbbWithFlags>();
 
-  sbcs(ConvertSize48(IROp), GetReg(Node), GetReg(Op->Src1), GetReg(Op->Src2));
+  sbcs(ConvertSize48(IROp), GetReg(Node), GetReg(Op->Src1), GetZeroableReg(Op->Src2));
 }
 
 DEF_OP(SbbNZCV) {
   auto Op = IROp->C<IR::IROp_SbbNZCV>();
 
-  sbcs(ConvertSize48(IROp), ARMEmitter::Reg::zr, GetReg(Op->Src1), GetReg(Op->Src2));
+  sbcs(ConvertSize48(IROp), ARMEmitter::Reg::zr, GetReg(Op->Src1), GetZeroableReg(Op->Src2));
 }
 
 DEF_OP(Sbb) {
   auto Op = IROp->C<IR::IROp_Sbb>();
 
-  sbc(ConvertSize48(IROp), GetReg(Node), GetZeroableReg(Op->Src1), GetReg(Op->Src2));
+  sbc(ConvertSize48(IROp), GetReg(Node), GetZeroableReg(Op->Src1), GetZeroableReg(Op->Src2));
 }
 
 DEF_OP(TestNZ) {

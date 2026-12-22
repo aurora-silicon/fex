@@ -691,6 +691,35 @@
         "bfxil x4, x20, #0, #8",
         "subs w26, w4, #0x0 (0)"
       ]
+    },
+    "ADC with zero after an add": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "add rax, rbx",
+        "adc rcx, 0"
+      ],
+      "ExpectedArm64ASM": [
+        "adds x4, x4, x6",
+        "adcs x26, xzr, x7",
+        "cfinv",
+        "mov x27, x7",
+        "mov x7, x26"
+      ]
+    },
+    "SBB with zero after a sub": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "sub rax, rbx",
+        "sbb rcx, 0"
+      ],
+      "ExpectedArm64ASM": [
+        "subs x4, x4, x6",
+        "sbcs x26, x7, xzr",
+        "mov x27, x7",
+        "mov x7, x26"
+      ]
     }
   }
 }

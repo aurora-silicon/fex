@@ -253,8 +253,12 @@ void OpDispatchBuilder::ADCOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
   Ref Result;
   if (!DestIsLockedMem(Op) && Op->Src[SrcIndex].IsLiteral() && Op->Src[SrcIndex].Literal() == 0 && Size >= OpSize::i32Bit) {
     HandleNZCV_RMW();
-    RectifyCarryInvert(true);
-    Result = _AdcZeroWithFlags(OpSize, Before);
+    if (CFInverted) {
+      Result = _AdcZeroWithFlags(OpSize, Before);
+    } else {
+      // The host carry is x86's, as it is after an add: ADCS adds it without inverting it first.
+      Result = _AdcWithFlags(OpSize, _InlineConstant(0), Before);
+    }
     if (APFLG()) {
       CalculatePFAFFromHost(Result);
     } else {
