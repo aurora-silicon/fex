@@ -461,7 +461,15 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   const bool InThunkCall = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0;
   const bool FprsUnspilled = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::SRA_FPR_UNSPILLED) != 0;
 
-  if (WasInJIT && !InThunkCall) {
+  // Unused entries of the L1 cache and of the call-return stack have 0 as their guest and their host address. A block that goes to
+  // guest address 0 finds one, and goes to 0 on the host as well. It has left its state where every exit of a block leaves it.
+  const bool JumpedToNull =
+    OldPC == 0 && Frame->InSyscallInfo == 0 && ArchHelpers::Context::GetState(ucontext) == reinterpret_cast<uint64_t>(Frame);
+  if (JumpedToNull) {
+    Frame->State.rip = 0;
+  }
+
+  if ((WasInJIT || JumpedToNull) && !InThunkCall) {
     uint32_t IgnoreMask {};
 #ifdef ARCHITECTURE_arm64
     if (Frame->InSyscallInfo != 0) {

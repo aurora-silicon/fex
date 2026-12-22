@@ -245,6 +245,7 @@ static inline uint64_t GetArmESR(void* ucontext) {
 }
 
 constexpr static uint64_t ESR1_EC = 0b111111U << 26;
+constexpr static uint64_t ESR1_EC_InstructionAbort = 0b100000U << 26;
 constexpr static uint64_t ESR1_EC_DataAbort = 0b100100U << 26;
 
 // Write-Not-Read flag
@@ -267,6 +268,11 @@ std::string_view GetESRName(uint64_t ESR);
 
 static inline uint32_t GetProtectFlags(void* ucontext) {
   uint64_t ESR = GetArmESR(ucontext);
+  if ((ESR & ESR1_EC) == ESR1_EC_InstructionAbort) {
+    // A jump of the guest to address 0.
+    return FEXCore::X86State::X86_PF_USER | FEXCore::X86State::X86_PF_INSTR;
+  }
+
   LOGMAN_THROW_A_FMT((ESR & ESR1_EC) == ESR1_EC_DataAbort, "Unknown ESR1 EC type: 0x{:x} != 0x{:x}. Received '{}'", ESR & ESR1_EC,
                      ESR1_EC_DataAbort, GetESRName(ESR));
 
