@@ -2,7 +2,7 @@
 /*
 $info$
 tags: ir|opts
-desc: Eliminates redundant partial-register Bfi/Bfe chains using demanded-bits analysis
+desc: Eliminates redundant partial-register Bfi/Bfe chains and register copies using demanded-bits analysis
 $end_info$
 */
 
@@ -239,6 +239,168 @@ bool IsNonBarrierOp(IROps Op) {
   case OP_APFLGFROMCOMPARE: return true;
   default: return false;
   }
+}
+
+// Vector ops that only compute, and accesses to the thread's own CPU state: they can't fault
+// and don't read or write static registers behind the allocator's back.
+bool IsNonBarrierVectorOp(IROps Op) {
+  switch (Op) {
+  case OP_VEXTRACTTOGPR:
+  case OP_FLOAT_TOGPR_S:
+  case OP_FLOAT_TOGPR_ZS:
+  case OP_VFADDSCALARINSERT:
+  case OP_VFSUBSCALARINSERT:
+  case OP_VFMULSCALARINSERT:
+  case OP_VFDIVSCALARINSERT:
+  case OP_VFMINSCALARINSERT:
+  case OP_VFMAXSCALARINSERT:
+  case OP_VFSQRTSCALARINSERT:
+  case OP_VFTOFSCALARINSERT:
+  case OP_VSTOFVECTORINSERT:
+  case OP_VSTOFGPRINSERT:
+  case OP_VFTOISCALARINSERT:
+  case OP_VFCMPSCALARINSERT:
+  case OP_VFMLASCALARINSERT:
+  case OP_VFMLSSCALARINSERT:
+  case OP_VFNMLASCALARINSERT:
+  case OP_VFNMLSSCALARINSERT:
+  case OP_VMOV:
+  case OP_VECTORIMM:
+  case OP_LOADNAMEDVECTORCONSTANT:
+  case OP_VNEG:
+  case OP_VNOT:
+  case OP_VABS:
+  case OP_VPOPCOUNT:
+  case OP_VADDV:
+  case OP_VFABS:
+  case OP_VFNEG:
+  case OP_VFSQRT:
+  case OP_VCMPEQZ:
+  case OP_VCMPGTZ:
+  case OP_VCMPLTZ:
+  case OP_VDUPELEMENT:
+  case OP_VSHLI:
+  case OP_VUSHRI:
+  case OP_VSSHRI:
+  case OP_VUSHRNI:
+  case OP_VUSHRNI2:
+  case OP_VSXTL:
+  case OP_VSXTL2:
+  case OP_VSSHLL:
+  case OP_VSSHLL2:
+  case OP_VUXTL:
+  case OP_VUXTL2:
+  case OP_VSQXTN:
+  case OP_VSQXTN2:
+  case OP_VSQXTNPAIR:
+  case OP_VSQXTUN:
+  case OP_VSQXTUN2:
+  case OP_VSQXTUNPAIR:
+  case OP_VREV32:
+  case OP_VREV64:
+  case OP_VADD:
+  case OP_VSUB:
+  case OP_VAND:
+  case OP_VANDN:
+  case OP_VORN:
+  case OP_VOR:
+  case OP_VXOR:
+  case OP_VUQADD:
+  case OP_VUQSUB:
+  case OP_VSQADD:
+  case OP_VSQSUB:
+  case OP_VADDP:
+  case OP_VURAVG:
+  case OP_VUMIN:
+  case OP_VUMAX:
+  case OP_VSMIN:
+  case OP_VSMAX:
+  case OP_VZIP:
+  case OP_VZIP2:
+  case OP_VUNZIP:
+  case OP_VUNZIP2:
+  case OP_VTRN:
+  case OP_VTRN2:
+  case OP_VFADD:
+  case OP_VFADDP:
+  case OP_VFSUB:
+  case OP_VFMUL:
+  case OP_VFDIV:
+  case OP_VFMIN:
+  case OP_VFMAX:
+  case OP_VMUL:
+  case OP_VUMULL:
+  case OP_VSMULL:
+  case OP_VUMULL2:
+  case OP_VSMULL2:
+  case OP_VSADDLP:
+  case OP_VSADALP:
+  case OP_VUMULH:
+  case OP_VSMULH:
+  case OP_VUABDL:
+  case OP_VINSELEMENT:
+  case OP_VINSGPR:
+  case OP_VEXTR:
+  case OP_VCMPEQ:
+  case OP_VCMPGT:
+  case OP_VFCMPEQ:
+  case OP_VFCMPNEQ:
+  case OP_VFCMPLT:
+  case OP_VFCMPGT:
+  case OP_VFCMPLE:
+  case OP_VFCMPORD:
+  case OP_VFCMPUNO:
+  case OP_VTBL1:
+  case OP_VBSL:
+  case OP_VFMLA:
+  case OP_VFMLS:
+  case OP_VFNMLA:
+  case OP_VFNMLS:
+  case OP_VCASTFROMGPR:
+  case OP_VDUPFROMGPR:
+  case OP_FLOAT_FROMGPR_S:
+  case OP_FLOAT_FTOF:
+  case OP_VECTOR_STOF:
+  case OP_VECTOR_FTOS:
+  case OP_VECTOR_FTOZS:
+  case OP_VECTOR_FTOF:
+  case OP_VECTOR_FTOI:
+  case OP_LOADCONTEXT:
+  case OP_STORECONTEXT: return true;
+  default: return false;
+  }
+}
+
+bool IsRegionBarrier(IROps Op) {
+  return !IsNonBarrierOp(Op) && !IsNonBarrierVectorOp(Op);
+}
+
+// Static registers of both classes in one index space: GPRs first, then FPRs.
+constexpr uint32_t MaxSRARegs = 2 * MaxSRAGPRs;
+
+bool IsSRALoad(const IROp_Header* Op, uint32_t& OutReg) {
+  if (Op->Op != OP_LOADREGISTER) {
+    return false;
+  }
+  const auto* LoadOp = Op->C<IROp_LoadRegister>();
+  if (LoadOp->Reg >= MaxSRAGPRs) {
+    return false;
+  }
+  OutReg = LoadOp->Reg + (LoadOp->Class == RegClass::FPR ? MaxSRAGPRs : 0);
+  return true;
+}
+
+bool IsSRAStore(Ref Node, const IROp_Header* Op, uint32_t& OutReg) {
+  if (Op->Op != OP_STOREREGISTER) {
+    return false;
+  }
+  const auto Phys = PhysicalRegister(Node);
+  OutReg = Phys.Reg + (Phys.AsRegClass() == RegClass::FPRFixed ? MaxSRAGPRs : 0);
+  return Phys.Reg < MaxSRAGPRs;
+}
+
+bool IsZeroExtend32(const IROp_Header* Op) {
+  return Op->Op == OP_BFE && Op->C<IROp_Bfe>()->lsb == 0 && Op->C<IROp_Bfe>()->Width == 32;
 }
 
 bool GetShiftOpInfo(const IROp_Header* Op, ShiftType& OutShift, uint8_t& OutAmt) {
@@ -781,6 +943,22 @@ struct PlannedBypass {
   uint8_t NewAmount {0};
 };
 
+// A static register that holds the same value as another one since StoreIdx.
+struct RegisterCopy {
+  static constexpr uint32_t MaxReaders = 8;
+
+  int32_t StoreIdx {};
+  // Store that ends Src's copy of the value, or -1.
+  int32_t SrcOverwrittenIdx {};
+  // Last store to Src in the region before the copy, or -1.
+  int32_t SrcStoreIdx {};
+  uint8_t Src {};
+  // Only bits [31:0] are the same, the copy's others are zero.
+  bool Low32 {};
+  uint8_t NumReaders {};
+  std::array<int32_t, MaxReaders> Readers {};
+};
+
 class PartialRegisterBfiElimination final : public Pass {
 public:
   void Run(IREmitter* IREmit) override;
@@ -798,6 +976,7 @@ private:
   fextl::vector<fextl::vector<int32_t>> StoreReaders;
   fextl::vector<fextl::vector<UseEntry>> UsesOf;
   fextl::vector<PlannedBypass> ScratchPlan;
+  std::array<RegisterCopy, MaxSRARegs> Copies;
 
   int32_t LookupIdx(uint32_t ID) const {
     if (ID < NodeToIdxGen.size() && NodeToIdxGen[ID] == CurrentGen) {
@@ -846,6 +1025,9 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         if (IROp->C<IROp_Sbfe>()->lsb == 0) {
           HasCandidate = true;
         }
+        break;
+      case OP_STOREREGISTER:
+        HasCandidate |= !IROp->Args[0].IsInvalid() && CurrentIR.GetOp<IROp_Header>(IROp->Args[0])->Op == OP_LOADREGISTER;
         break;
       default: break;
       }
@@ -919,7 +1101,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           PrevStoreIdx[i] = ActiveStore[Reg];
         }
         ActiveStore[Reg] = i;
-      } else if (!IsNonBarrierOp(Op->Op)) {
+      } else if (IsRegionBarrier(Op->Op)) {
         // Barrier: break all StoreRegister chains so guest GPR state stays exact
         // at every faulting op, GuestOpcode, or control-flow transfer.
         ActiveStore.fill(-1);
@@ -954,7 +1136,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         continue;
       }
 
-      const bool NonBarrier = IsNonBarrierOp(Op->Op);
+      const bool NonBarrier = !IsRegionBarrier(Op->Op);
       const bool SideEffects = IR::HasSideEffects(Op->Op);
       const uint8_t NumArgs = IR::GetRAArgs(Op->Op);
 
@@ -1083,6 +1265,183 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     fextl::vector<UseEntry> LiveUses;
     bool ChangedAny = false;
 
+    // Phase 2b: copies between static registers. x86 code copies a register before a two-operand instruction overwrites it.
+    // The allocator merges a copy only with the instruction directly behind it, but compilers schedule others in between.
+    // If the copy is overwritten in the same region then nothing can observe it: no op in a region faults or leaves the
+    // block, and the RIP that an asynchronous signal sees is the one in front of the region. So its readers can read the
+    // original register, as long as that wasn't written, and the copy goes away.
+    {
+      std::array<int32_t, MaxSRARegs> LastStore {};
+      std::array<int32_t, MaxSRARegs> RegionStore {};
+      LastStore.fill(-1);
+      RegionStore.fill(-1);
+      uint32_t ActiveCopies = 0;
+      int32_t LastBarrier = -1;
+
+      const auto LastLiveUse = [&](int32_t Idx) -> int32_t {
+        int32_t Last = -1;
+        if (!CollectLiveUses(Idx, LiveUses)) {
+          return M;
+        }
+        for (const UseEntry& U : LiveUses) {
+          Last = std::max(Last, U.UserIdx);
+        }
+        return Last;
+      };
+
+      const auto CanDropCopy = [&](const RegisterCopy& Copy, int32_t Overwrite) -> bool {
+        for (uint32_t r = 0; r < Copy.NumReaders; ++r) {
+          if (Insts[Copy.Readers[r]].Removed) {
+            continue;
+          }
+          if (!CollectLiveUses(Copy.Readers[r], LiveUses)) {
+            return false;
+          }
+          for (const UseEntry& U : LiveUses) {
+            if (U.UserIdx >= Overwrite || (Copy.SrcOverwrittenIdx >= 0 && U.UserIdx > Copy.SrcOverwrittenIdx)) {
+              return false;
+            }
+            if (Copy.Low32) {
+              const IROp_Header* UserOp = Insts[U.UserIdx].Op;
+              const uint64_t Need = UserOp->Op == OP_STOREREGISTER ? Demanded[U.UserIdx] :
+                                                                    ComputeArgDemand(CurrentIR, UserOp, U.ArgIdx, Demanded[U.UserIdx]);
+              if ((Need >> 32) != 0) {
+                return false;
+              }
+            }
+          }
+        }
+        return true;
+      };
+
+      // Makes a load of the copy a load of the original. Two loads of a static register that are live at the same time cost
+      // a move in the allocator, so this shares one where they would overlap.
+      const auto RetargetLoad = [&](const RegisterCopy& Copy, int32_t LoadIdx) {
+        uint32_t Reg = 0;
+        for (int32_t k = LoadIdx - 1; k > Copy.StoreIdx; --k) {
+          if (!Insts[k].Removed && IsSRALoad(Insts[k].Op, Reg) && Reg == Copy.Src && LastLiveUse(k) > LoadIdx) {
+            if (CollectLiveUses(LoadIdx, LiveUses)) {
+              Demanded[k] |= Demanded[LoadIdx];
+              ReplaceAllTrackedUses(LoadIdx, k, LiveUses);
+              RemoveInst(LoadIdx);
+              return;
+            }
+            break;
+          }
+        }
+
+        const int32_t Last = LastLiveUse(LoadIdx);
+        Insts[LoadIdx].Op->CW<IROp_LoadRegister>()->Reg = Copy.Src % MaxSRAGPRs;
+        if (Copy.SrcStoreIdx >= 0) {
+          StoreReaders[Copy.SrcStoreIdx].push_back(LoadIdx);
+          // The original can be a copy itself, and can still go away.
+          auto& SrcCopy = Copies[Copy.Src];
+          if (((ActiveCopies >> Copy.Src) & 1) && SrcCopy.StoreIdx == Copy.SrcStoreIdx) {
+            if (SrcCopy.NumReaders == RegisterCopy::MaxReaders) {
+              ActiveCopies &= ~(1U << Copy.Src);
+            } else {
+              SrcCopy.Readers[SrcCopy.NumReaders++] = LoadIdx;
+            }
+          }
+        }
+        for (int32_t k = LoadIdx + 1; k < Last; ++k) {
+          if (!Insts[k].Removed && IsSRALoad(Insts[k].Op, Reg) && Reg == Copy.Src && CollectLiveUses(k, LiveUses)) {
+            Demanded[LoadIdx] |= Demanded[k];
+            ReplaceAllTrackedUses(k, LoadIdx, LiveUses);
+            RemoveInst(k);
+          }
+        }
+      };
+
+      for (int32_t i = 0; i < M; ++i) {
+        const IROp_Header* Op = Insts[i].Op;
+        if (Insts[i].Removed) {
+          continue;
+        }
+
+        uint32_t Reg = 0;
+        if (IsSRALoad(Op, Reg)) {
+          if ((ActiveCopies >> Reg) & 1) {
+            auto& Copy = Copies[Reg];
+            if (Copy.NumReaders == RegisterCopy::MaxReaders) {
+              ActiveCopies &= ~(1U << Reg);
+            } else {
+              Copy.Readers[Copy.NumReaders++] = i;
+            }
+          }
+          continue;
+        }
+
+        if (!IsSRAStore(Insts[i].Node, Op, Reg)) {
+          if (IsRegionBarrier(Op->Op)) {
+            ActiveCopies = 0;
+            RegionStore.fill(-1);
+            LastBarrier = i;
+          }
+          continue;
+        }
+
+        const uint32_t RegBit = 1U << Reg;
+        if (ActiveCopies & RegBit) {
+          const RegisterCopy& Copy = Copies[Reg];
+          if (CanDropCopy(Copy, i)) {
+            for (uint32_t r = 0; r < Copy.NumReaders; ++r) {
+              if (!Insts[Copy.Readers[r]].Removed) {
+                RetargetLoad(Copy, Copy.Readers[r]);
+              }
+            }
+            if (Reg < MaxSRAGPRs) {
+              const int32_t Prev = PrevStoreIdx[Copy.StoreIdx];
+              if (Prev >= 0) {
+                OverwrittenByStoreIdx[Prev] = i;
+              }
+              PrevStoreIdx[i] = Prev;
+            }
+            // A copy of this copy is now one of the original.
+            for (uint32_t Bits = ActiveCopies & ~RegBit; Bits != 0; Bits &= Bits - 1) {
+              auto& Other = Copies[std::countr_zero(Bits)];
+              if (Other.Src == Reg && Other.SrcOverwrittenIdx < 0) {
+                Other.Src = Copy.Src;
+                Other.SrcOverwrittenIdx = Copy.SrcOverwrittenIdx;
+                Other.SrcStoreIdx = Copy.SrcStoreIdx;
+                Other.Low32 |= Copy.Low32;
+              }
+            }
+            RemoveInst(Copy.StoreIdx);
+            ChangedAny = true;
+          }
+        }
+
+        for (uint32_t Bits = ActiveCopies; Bits != 0; Bits &= Bits - 1) {
+          auto& Copy = Copies[std::countr_zero(Bits)];
+          if (Copy.Src == Reg && Copy.SrcOverwrittenIdx < 0) {
+            Copy.SrcOverwrittenIdx = i;
+          }
+        }
+        ActiveCopies &= ~RegBit;
+
+        const int32_t ValueIdx = LookupWrapIdx(Op->Args[0]);
+        if (ValueIdx >= 0) {
+          const IROp_Header* Value = Insts[ValueIdx].Op;
+          const bool Low32 = IsZeroExtend32(Value) && Insts[ValueIdx].Node->GetUses() == 1;
+          const int32_t LoadIdx = Low32 ? LookupWrapIdx(Value->C<IROp_Bfe>()->Src) : ValueIdx;
+          uint32_t Src = 0;
+          if (LoadIdx > LastBarrier && IsSRALoad(Insts[LoadIdx].Op, Src) && Src != Reg && LastStore[Src] < LoadIdx) {
+            Copies[Reg] = RegisterCopy {
+              .StoreIdx = i,
+              .SrcOverwrittenIdx = -1,
+              .SrcStoreIdx = RegionStore[Src],
+              .Src = static_cast<uint8_t>(Src),
+              .Low32 = Low32,
+            };
+            ActiveCopies |= RegBit;
+          }
+        }
+        LastStore[Reg] = i;
+        RegionStore[Reg] = i;
+      }
+    }
+
     // Phase 3: Backward rewrite pass collapsing redundant Bfi StoreRegister chains
     // and direct SSA Bfi/Bfe nodes.
     for (int32_t i = M - 1; i >= 0; --i) {
@@ -1095,6 +1454,21 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
 
       // Pattern 1: Overwritten StoreRegister(r, Bfi) within a barrier-free region.
       if (IsSRAGPRStore(Insts[i].Node, Op, Reg) && OverwrittenByStoreIdx[i] >= 0) {
+        // Nothing reads the value from the register, like a zero that only breaks the dependency of the next write.
+        const bool HasReader = std::any_of(StoreReaders[i].begin(), StoreReaders[i].end(), [&](int32_t LoadIdx) {
+          return !Insts[LoadIdx].Removed && Insts[LoadIdx].Node->GetUses() != 0;
+        });
+        if (!HasReader) {
+          const int32_t NextStore = OverwrittenByStoreIdx[i];
+          if (PrevStoreIdx[i] >= 0) {
+            OverwrittenByStoreIdx[PrevStoreIdx[i]] = NextStore;
+          }
+          PrevStoreIdx[NextStore] = PrevStoreIdx[i];
+          RemoveInst(i);
+          ChangedAny = true;
+          continue;
+        }
+
         const int32_t BfiIdx = LookupWrapIdx(Op->Args[0]);
         if (BfiIdx >= 0 && !Insts[BfiIdx].Removed && IsValidBfi(Insts[BfiIdx].Op) && Insts[BfiIdx].Node->GetUses() == 1) {
           const auto* Bfi = Insts[BfiIdx].Op->C<IROp_Bfi>();

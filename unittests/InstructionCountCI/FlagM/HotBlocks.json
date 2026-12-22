@@ -156,7 +156,7 @@
     },
     "bytemark data xor loop": {
       "x86InstructionCount": 9,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "Saw this in bytemark"
       ],
@@ -174,11 +174,10 @@
       "ExpectedArm64ASM": [
         "mov x5, x4",
         "mov x7, x4",
-        "mov x19, x10",
         "add x4, x4, #0x1 (1)",
         "lsr x5, x5, #6",
         "and w7, w7, #0x3f",
-        "lsl x19, x19, x7",
+        "lsl x19, x10, x7",
         "ldr x20, [x6, x5, sxtx #3]",
         "eor x20, x20, x19",
         "str x20, [x6, x5, sxtx #3]",
