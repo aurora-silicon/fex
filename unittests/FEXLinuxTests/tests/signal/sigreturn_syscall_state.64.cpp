@@ -102,13 +102,16 @@ TEST_CASE("Signals: a handler entered from a blocking syscall isn't in that sysc
   for (int i = 0; i < Iterations; i++) {
     REQUIRE(mprotect((void*)Page2, PageSize, PROT_READ) == 0);
     AlarmSeed = i;
-    itimerval Timer {.it_interval = {}, .it_value = {.tv_sec = 0, .tv_usec = 1000}};
+    // Repeats, because the first alarm can come before read() starts
+    itimerval Timer {.it_interval = {.tv_sec = 0, .tv_usec = 20000}, .it_value = {.tv_sec = 0, .tv_usec = 1000}};
     REQUIRE(setitimer(ITIMER_REAL, &Timer, nullptr) == 0);
     char Byte;
     // Blocks until SIGALRM arrives in the syscall; the handler takes a fault in Inner()
     REQUIRE(read(Pipe[0], &Byte, 1) == -1);
     REQUIRE(errno == EINTR);
   }
+  itimerval Stop {};
+  REQUIRE(setitimer(ITIMER_REAL, &Stop, nullptr) == 0);
 
   CHECK(AlarmBad == 0);
   CHECK(Faults == Iterations);
