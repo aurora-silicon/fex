@@ -1,7 +1,7 @@
 %ifdef CONFIG
 {
   "RegData": {
-    "RAX": "0x00006786cfd7ce59",
+    "RAX": "0x0000000f5657ae20",
     "RDX": "0x0"
   }
 }
@@ -9,7 +9,7 @@
 
 ; Calls that are followed by alignment padding, although they return. The decoder may stop there, because most such calls don't return.
 
-mov rsp, 0xe008_0000
+mov rsp, 0xe000_8000
 mov rdx, rsp
 xor eax, eax
 mov ebp, 3
@@ -23,6 +23,7 @@ call recursive
 dec ebp
 jnz again
 
+%ifdef WRITE_CODE
 ; Change the code after the padding, once from here and once from the function that returns to it.
 mov byte [rel padded_direct.after + 3], 0x31
 call padded_direct
@@ -33,6 +34,7 @@ call padded_indirect.with_rbx
 mov r8b, 0x17
 call padded_indirect.with_rbx
 call padded_indirect
+%endif
 sub rdx, rsp
 hlt
 

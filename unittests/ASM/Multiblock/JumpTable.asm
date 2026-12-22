@@ -1,7 +1,7 @@
 %ifdef CONFIG
 {
   "RegData": {
-    "R15": "0x43a14e81d9a6f4c0"
+    "R15": "0xac4d615575955dd8"
   }
 }
 %endif
@@ -11,7 +11,7 @@
 
 %define ABS(x) ((x) - $$ + 0x10000)
 
-mov rsp, 0xe008_0000
+mov rsp, 0xe000_8000
 mov r15, 0x1234567
 call run_all
 
@@ -23,12 +23,14 @@ mov dword [rel table_rva + 2 * 4], run_rva.op0 - $$
 mov qword [rel table_threaded + 1 * 8], ABS(run_threaded.op2)
 call run_all
 
+%ifdef WRITE_CODE
 ; Change the code of cases, which became part of the loop's translation through the table alone.
 mov byte [rel run_abs.op1 + 3], 0x55
 mov byte [rel run_rel.op0 + 3], 0x66
 mov byte [rel run_rva.op1 + 3], 0x11
 mov byte [rel run_threaded.op0 + 3], 0x22
 call run_all
+%endif
 hlt
 
 run_all:
