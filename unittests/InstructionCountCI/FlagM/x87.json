@@ -11,7 +11,7 @@
       "CSSC",
       "AFP"
     ],
-    "BinaryCacheVersion": 75
+    "BinaryCacheVersion": 76
   },
   "Instructions": {
     "fadd dword [rax]": {
