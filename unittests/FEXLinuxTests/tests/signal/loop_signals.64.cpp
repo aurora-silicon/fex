@@ -15,168 +15,168 @@
   asm(".text\n.p2align 4\n.globl " #Name "\n" #Name ":\n" __VA_ARGS__ "\n.globl " #Name "_end\n" #Name "_end:\n");
 
 LOOP(SelfLoop, R"(
-1:
-  cmpl $0, (%rdi)
-  je 1b
+2:
+  cmp dword ptr [rdi], 0
+  je 2b
   ret
 )")
 
 // The path that isn't taken often is out of line, and jumps back into the middle of the loop.
 LOOP(OutOfLinePath, R"(
-  xor %ecx, %ecx
-1:
-  inc %ecx
-  test $7, %ecx
-  je 3f
+  xor ecx, ecx
 2:
-  cmpl $0, (%rdi)
-  je 1b
-  ret
+  inc ecx
+  test ecx, 7
+  je 4f
 3:
-  incq (%rsi)
-  jmp 2b
+  cmp dword ptr [rdi], 0
+  je 2b
+  ret
+4:
+  inc qword ptr [rsi]
+  jmp 3b
 )")
 
 // Entered at both blocks, so neither is a loop header.
 LOOP(TwoEntries, R"(
-  xor %ecx, %ecx
-  cmpq $0, (%rsi)
-  je 2f
-1:
-  inc %ecx
-  cmpl $0, (%rdi)
-  jne 3f
+  xor ecx, ecx
+  cmp qword ptr [rsi], 0
+  je 3f
 2:
-  dec %ecx
-  cmpl $0, (%rdi)
-  je 1b
+  inc ecx
+  cmp dword ptr [rdi], 0
+  jne 4f
 3:
+  dec ecx
+  cmp dword ptr [rdi], 0
+  je 2b
+4:
   ret
 )")
 
 LOOP(NestedLoops, R"(
-1:
-  mov $3, %ecx
 2:
-  mov $2, %edx
+  mov ecx, 3
 3:
-  dec %edx
+  mov edx, 2
+4:
+  dec edx
+  jne 4b
+  dec ecx
   jne 3b
-  dec %ecx
-  jne 2b
-  cmpl $0, (%rdi)
-  je 1b
+  cmp dword ptr [rdi], 0
+  je 2b
   ret
 )")
 
 // The loop goes through a return, and nothing jumps back to the block after the call.
 LOOP(LoopWithCall, R"(
-1:
-  call 2f
-  cmpl $0, (%rdi)
-  je 1b
-  ret
 2:
-  incq (%rsi)
+  call 3f
+  cmp dword ptr [rdi], 0
+  je 2b
+  ret
+3:
+  inc qword ptr [rsi]
   ret
 )")
 
 // The block after the call is the loop header as well.
 LOOP(LoopAtCallReturn, R"(
-  call 2f
-1:
-  incq (%rsi)
-  cmpl $0, (%rdi)
-  je 1b
+  call 3f
 2:
+  inc qword ptr [rsi]
+  cmp dword ptr [rdi], 0
+  je 2b
+3:
   ret
 )")
 
 // The call happens once. After that the block after it is entered by returns that don't belong to a call...
 LOOP(ReturnsWithoutCall, R"(
-  call 2f
-1:
-  cmpl $0, (%rdi)
-  jne 2f
-  lea 1b(%rip), %rax
-  push %rax
+  call 3f
 2:
+  cmp dword ptr [rdi], 0
+  jne 3f
+  lea rax, [rip + 2b]
+  push rax
+3:
   ret
 )")
 
 // ...and by jumps from another function.
 LOOP(JumpsToCallReturn, R"(
-  lea 1f(%rip), %r10
-  call 2f
-1:
-  cmpl $0, (%rdi)
-  jne 2f
-  lea 3f(%rip), %rax
-  jmp *%rax
+  lea r10, [rip + 2f]
+  call 3f
 2:
+  cmp dword ptr [rdi], 0
+  jne 3f
+  lea rax, [rip + 4f]
+  jmp rax
+3:
   ret
   .p2align 6
-3:
-  incq (%rsi)
-  jmp *%r10
+4:
+  inc qword ptr [rsi]
+  jmp r10
 )")
 
 // Calls and returns only, with several calls between two passes of the loop.
 LOOP(Recursion, R"(
-1:
-  mov $5, %ecx
-  call 2f
-  cmpl $0, (%rdi)
-  je 1b
-  ret
 2:
-  dec %ecx
-  je 3f
-  push %rcx
-  call 2b
-  pop %rcx
-  call 2b
+  mov ecx, 5
+  call 3f
+  cmp dword ptr [rdi], 0
+  je 2b
+  ret
 3:
+  dec ecx
+  je 4f
+  push rcx
+  call 3b
+  pop rcx
+  call 3b
+4:
   ret
 )")
 
 // A loop inside an instruction isn't interrupted, but the loop around it is.
 LOOP(RepeatedString, R"(
-  mov %rdi, %rdx
-1:
-  lea 8(%rsi), %rdi
-  mov $16, %ecx
-  xor %eax, %eax
+  mov rdx, rdi
+2:
+  lea rdi, [rsi + 8]
+  mov ecx, 16
+  xor eax, eax
   cld
   rep stosb
-  cmpl $0, (%rdx)
-  je 1b
+  cmp dword ptr [rdx], 0
+  je 2b
   ret
 )")
 
 LOOP(JumpTable, R"(
-  xor %ecx, %ecx
-  lea 5f(%rip), %r10
-1:
-  inc %ecx
-  mov %ecx, %eax
-  and $3, %eax
-  cmp $3, %eax
-  ja 4f
-  movslq (%r10, %rax, 4), %rax
-  add %r10, %rax
-  jmp *%rax
+  xor ecx, ecx
+  lea r10, [rip + 6f]
 2:
-  incq (%rsi)
-  jmp 1b
+  inc ecx
+  mov eax, ecx
+  and eax, 3
+  cmp eax, 3
+  ja 5f
+  movsxd rax, dword ptr [r10 + rax*4]
+  add rax, r10
+  jmp rax
 3:
-  cmpl $0, (%rdi)
-  je 1b
+  inc qword ptr [rsi]
+  jmp 2b
 4:
+  cmp dword ptr [rdi], 0
+  je 2b
+5:
   ret
   .p2align 2
-5:
-  .long 2b - 5b, 3b - 5b, 1b - 5b, 3b - 5b
+6:
+  .long 3b - 6b, 4b - 6b, 2b - 6b, 4b - 6b
 )")
 
 static volatile int Flag;

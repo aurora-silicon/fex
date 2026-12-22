@@ -30,11 +30,11 @@ call_padding_callee:
 #define CALL_THEN(Name, Bytes)                      \
   extern "C" uint64_t Name(uint64_t);               \
   __asm__(".text\n"                                 \
-          "1:\n"                                    \
+          "2:\n"                                    \
           "  xor eax, eax\n"                        \
           "  ret\n.balign 16\n" #Name ":\n"         \
           "  test rdi, rdi\n"                       \
-          "  jz 1b\n"                               \
+          "  jz 2b\n"                               \
           "  call call_padding_callee\n" Bytes "\n" \
           "  mov eax, 1\n"                          \
           "  ret\n")
@@ -55,12 +55,12 @@ __asm__(R"(
 .balign 16
 call_then_nops_inside:
   test rdi, rdi
-  jz 1f
+  jz 2f
   call call_padding_callee
   .byte 0x90, 0x90
   mov eax, 1
   ret
-1:
+2:
   xor eax, eax
   ret
 )");
