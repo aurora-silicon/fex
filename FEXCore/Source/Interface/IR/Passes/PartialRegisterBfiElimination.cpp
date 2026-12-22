@@ -96,6 +96,24 @@ bool IsGPRNode(const IROp_Header* Op) {
   return false;
 }
 
+// Whether the bits of a value from Width up are known to be zero.
+bool IsZeroAbove(const IRListView& CurrentIR, const IROp_Header* Op, uint8_t Width) {
+  switch (Op->Op) {
+  case OP_NZCVSELECT:
+    // SETcc
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto* Src = CurrentIR.GetOp<IROp_Header>(Op->Args[i]);
+      if (Src->Op != OP_INLINECONSTANT || (Src->C<IROp_InlineConstant>()->Constant & ~FieldMask(Width, 0)) != 0) {
+        return false;
+      }
+    }
+    return true;
+  case OP_LOADMEM: return Op->C<IROp_LoadMem>()->Class == RegClass::GPR && IR::OpSizeAsBits(Op->Size) <= Width;
+  case OP_BFE: return Op->C<IROp_Bfe>()->Width <= Width;
+  default: return false;
+  }
+}
+
 bool IsSRAGPRLoad(const IROp_Header* Op, uint32_t& OutReg) {
   if (Op->Op != OP_LOADREGISTER) {
     return false;
@@ -1299,10 +1317,14 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         const uint8_t Lsb = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->lsb : Op->C<IROp_Sbfe>()->lsb;
         const uint8_t Width = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->Width : Op->C<IROp_Sbfe>()->Width;
         const OrderedNodeWrapper SrcWrap = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->Src : Op->C<IROp_Sbfe>()->Src;
-        if (Lsb == 0 && Width > 0 && Width <= 64 && (Demanded[i] & ~FieldMask(Width, 0)) == 0ULL) {
+        if (Lsb == 0 && Width > 0 && Width <= 64 &&
+            ((Demanded[i] & ~FieldMask(Width, 0)) == 0ULL ||
+             (Op->Op == OP_BFE && !SrcWrap.IsInvalid() && IsZeroAbove(CurrentIR, CurrentIR.GetOp<IROp_Header>(SrcWrap), Width)))) {
           const int32_t SrcIdx = LookupWrapIdx(SrcWrap);
           if (SrcIdx >= 0 && !Insts[SrcIdx].Removed && IsGPRNode(Insts[SrcIdx].Op) && CollectLiveUses(i, LiveUses) &&
               !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
+            // The users now rely on the zero bits of the source.
+            Demanded[SrcIdx] |= Demanded[i];
             ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
             RemoveInst(i);
             ChangedAny = true;
@@ -1350,10 +1372,13 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           const uint8_t Lsb = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->lsb : Op->C<IROp_Sbfe>()->lsb;
           const uint8_t Width = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->Width : Op->C<IROp_Sbfe>()->Width;
           const OrderedNodeWrapper SrcWrap = (Op->Op == OP_BFE) ? Op->C<IROp_Bfe>()->Src : Op->C<IROp_Sbfe>()->Src;
-          if (Lsb == 0 && Width > 0 && Width <= 64 && (Demanded[i] & ~FieldMask(Width, 0)) == 0ULL) {
+          if (Lsb == 0 && Width > 0 && Width <= 64 &&
+            ((Demanded[i] & ~FieldMask(Width, 0)) == 0ULL ||
+             (Op->Op == OP_BFE && !SrcWrap.IsInvalid() && IsZeroAbove(CurrentIR, CurrentIR.GetOp<IROp_Header>(SrcWrap), Width)))) {
             const int32_t SrcIdx = LookupWrapIdx(SrcWrap);
             if (SrcIdx >= 0 && !Insts[SrcIdx].Removed && IsGPRNode(Insts[SrcIdx].Op) && CollectLiveUses(i, LiveUses) &&
                 !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
+              Demanded[SrcIdx] |= Demanded[i];
               ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
               RemoveInst(i);
               continue;

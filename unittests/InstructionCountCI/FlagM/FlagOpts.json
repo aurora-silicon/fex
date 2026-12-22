@@ -720,6 +720,20 @@
         "mov x27, x7",
         "mov x7, x26"
       ]
+    },
+    "SETcc and MOVZX": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp eax, ebx",
+        "sete al",
+        "movzx eax, al"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x4, x6",
+        "subs w26, w4, w6",
+        "cset x4, eq"
+      ]
     }
   }
 }
