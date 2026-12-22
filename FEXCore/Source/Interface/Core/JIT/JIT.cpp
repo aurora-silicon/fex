@@ -869,15 +869,15 @@ void Arm64JITCore::EmitPendingInterruptFaultCheck() {
   }
 }
 
-void Arm64JITCore::EmitSuspendInterruptCheck() {
+void Arm64JITCore::EmitSuspendInterruptCheck([[maybe_unused]] uint32_t GuestEntryOffset) {
 #ifdef _WIN32
-  static constexpr uint16_t SuspendMagic {0xCAFE};
-
+  // The trap lives out of line, so a check that finds no suspend request falls straight through. Skipping over an inline trap
+  // would add a taken branch to every function entry and every iteration of a loop with a call.
+  // The trap never resumes: the exception handlers rebuild the guest state from its RIP entry and re-enter through the dispatcher.
+  // No register changes between the check and the trap apart from TMP2, so the state they read is the same as at the check.
+  PendingSuspendStubs.emplace_back(PendingSuspendStub {.GuestEntryOffset = GuestEntryOffset});
   ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
-  ARMEmitter::ForwardLabel l_NoSuspend;
-  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
-  brk(SuspendMagic);
-  (void)Bind(&l_NoSuspend);
+  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, &PendingSuspendStubs.back().ColdLabel);
 #endif
 }
 
@@ -901,7 +901,7 @@ void Arm64JITCore::EnsureAFPForTarget(IR::OrderedNodeWrapper TargetBlock) {
   }
 }
 
-void Arm64JITCore::EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck) {
+void Arm64JITCore::EmitEntryPoint(uint32_t GuestEntryOffset, bool CheckTF, bool EmitSuspendCheck) {
   if (CheckTF) {
     EmitTFCheck();
   }
@@ -918,7 +918,7 @@ void Arm64JITCore::EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck) {
   }
 
   if (EmitSuspendCheck) {
-    EmitSuspendInterruptCheck();
+    EmitSuspendInterruptCheck(GuestEntryOffset);
   }
 }
 
@@ -1039,6 +1039,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingL1ColdStubs.clear();
 #ifdef _WIN32
   PendingExternalEntryStubs.clear();
+  PendingSuspendStubs.clear();
 #endif
   BlockAFPEnsured = false;
   BlockHasArm64ECFastLeaf = false;
@@ -1170,19 +1171,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
           // initial entry and back-edges of loops calling pure leaf-RET DAGs execute a
           // single suspend check without duplicating it.
           CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
-          EmitEntryPoint(false, /*EmitSuspendCheck=*/false);
+          EmitEntryPoint(BlockIROp->GuestEntryOffset, false, /*EmitSuspendCheck=*/false);
         } else if (IsLeafDAG) {
           // Pure leaf-RET DAG multiblock: bounded straight-line/forward-only execution
           // ending in RET (or native EC exit / syscall / break). Skip SuspendDoorbell at
           // entry; forged push+ret loops are guarded in PendingRetMissStubs.
           CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
-          EmitEntryPoint(false, /*EmitSuspendCheck=*/false);
+          EmitEntryPoint(BlockIROp->GuestEntryOffset, false, /*EmitSuspendCheck=*/false);
         } else if (IsCallReturn) {
           // Internal CallRetStack fast return path: skip EmitSuspendInterruptCheck (callee
           // already checked) and emit 0 instructions when SpillSlots == 0. External entries
           // into this RIP route through a cold stub at the end of the multiblock that checks
           // SuspendDoorbell and branches back here.
-          EmitEntryPoint(false, /*EmitSuspendCheck=*/false);
+          EmitEntryPoint(BlockIROp->GuestEntryOffset, false, /*EmitSuspendCheck=*/false);
           PendingExternalEntryStubs.push_back({
             .GuestRIP = BlockStartRIP,
             .GuestEntryOffset = BlockIROp->GuestEntryOffset,
@@ -1190,11 +1191,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
           });
         } else {
           CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
-          EmitEntryPoint(CheckTF);
+          EmitEntryPoint(BlockIROp->GuestEntryOffset, CheckTF);
         }
 #else
         CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
-        EmitEntryPoint(CheckTF);
+        EmitEntryPoint(BlockIROp->GuestEntryOffset, CheckTF);
 #endif
       }
 
@@ -1212,7 +1213,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         if (!BlockIROp->EntryPoint) {
           DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
         }
-        EmitSuspendInterruptCheck();
+        EmitSuspendInterruptCheck(BlockIROp->GuestEntryOffset);
       }
 #endif
 
@@ -1397,11 +1398,21 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
 
 #ifdef _WIN32
+  // The exception handlers recognize a suspend request by this instruction.
+  static constexpr uint16_t SuspendMagic {0xCAFE};
   for (auto& Stub : PendingExternalEntryStubs) {
     CodeData.EntryPoints.emplace(Stub.GuestRIP, GetCursorAddress<uint8_t*>());
     DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
-    EmitSuspendInterruptCheck();
-    b_OrRestart(Stub.InternalTarget);
+    ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+    cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, Stub.InternalTarget);
+    brk(SuspendMagic);
+  }
+
+  for (auto& Stub : PendingSuspendStubs) {
+    BindOrRestart(&Stub.ColdLabel);
+    // Each check needs its own trap: the RIP entry is what tells the exception handlers where the guest stopped.
+    DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+    brk(SuspendMagic);
   }
 #endif
 

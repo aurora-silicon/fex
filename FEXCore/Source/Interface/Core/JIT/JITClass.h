@@ -180,6 +180,11 @@ private:
     ARMEmitter::BiDirectionalLabel* InternalTarget;
   };
   fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
+  struct PendingSuspendStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    uint32_t GuestEntryOffset;
+  };
+  fextl::vector<PendingSuspendStub> PendingSuspendStubs;
   MultiblockSuspendAnalysis SuspendAnalysis;
 #endif
 
@@ -719,7 +724,7 @@ private:
                   ARMEmitter::Register Divisor);
 
   void EmitPendingInterruptFaultCheck();
-  void EmitSuspendInterruptCheck();
+  void EmitSuspendInterruptCheck(uint32_t GuestEntryOffset);
 
   // ARM64EC lazy FEAT_AFP: emit a 2-instruction (3 under far jumps) fast-path guard (ldrb + cbz to cold stub)
   // before the first AFP-dependent op in a basic block so FPCR.NEP|AH are only enabled on demand.
@@ -735,7 +740,7 @@ private:
 
   [[nodiscard]] bool HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const;
 
-  void EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck = true);
+  void EmitEntryPoint(uint32_t GuestEntryOffset, bool CheckTF, bool EmitSuspendCheck = true);
 
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
 
