@@ -310,6 +310,9 @@ private:
   uint64_t MaskToHostSigMask(uint64_t GuestMask) const;
   uint64_t GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject) const;
   bool HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateObject* ThreadObject) const;
+
+  // Runs the guest handlers of queued signals that the guest does not block. Not in a signal-deferring section or with SIGSEGV masked.
+  void DeliverDeferredSignals(FEX::HLE::ThreadStateObject* Thread) const;
 };
 
 fextl::unique_ptr<FEX::HLE::SignalDelegator>

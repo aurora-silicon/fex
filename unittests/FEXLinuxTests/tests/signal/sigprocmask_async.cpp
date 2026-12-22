@@ -3,8 +3,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <csignal>
+#include <ctime>
+#include <poll.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <thread>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -88,4 +93,52 @@ TEST_CASE("sigprocmask: changes under asynchronous mask edits") {
   setitimer(ITIMER_REAL, &Stop, nullptr);
   CHECK(Alarms > 0);
   CHECK(Wrong == 0);
+}
+
+// Another thread sends SIGUSR1 while this one blocks it. If the handler didn't run before that, the signal has to be pending, where
+// the calls that wait for signals see it.
+static int LostSignals(bool Poll) {
+  struct sigaction Act {};
+  Act.sa_handler = CountHandler;
+  sigaction(SIGUSR1, &Act, nullptr);
+
+  constexpr int Rounds = 3000;
+  const auto Usr1Set = SetOf(SIGUSR1);
+  sigset_t Empty;
+  sigemptyset(&Empty);
+  const auto TID = ::syscall(SYS_gettid);
+  std::atomic<int> Go {}, Sent {};
+  std::thread Sender([&] {
+    uint32_t Random = 1;
+    for (int i = 1; i <= Rounds; ++i) {
+      while (Go.load() != i) {}
+      Random = Random * 1103515245 + 12345;
+      for (volatile uint32_t n = (Random >> 16) % 600; n; n = n - 1) {}
+      ::syscall(SYS_tgkill, ::getpid(), TID, SIGUSR1);
+      Sent = i;
+    }
+  });
+
+  int Lost = 0;
+  for (int i = 1; i <= Rounds; ++i) {
+    Usr1 = 0;
+    Go = i;
+    sigprocmask(SIG_BLOCK, &Usr1Set, nullptr);
+    while (Sent.load() != i) {}
+    if (!Usr1) {
+      const struct timespec Timeout {0, 20'000'000};
+      Lost += Poll ? ppoll(nullptr, 0, &Timeout, &Empty) != -1 : sigtimedwait(&Usr1Set, nullptr, &Timeout) != SIGUSR1;
+    }
+    sigprocmask(SIG_UNBLOCK, &Usr1Set, nullptr);
+  }
+  Sender.join();
+  return Lost;
+}
+
+TEST_CASE("sigprocmask: a signal that arrives while it gets blocked wakes sigtimedwait") {
+  CHECK(LostSignals(false) == 0);
+}
+
+TEST_CASE("sigprocmask: a signal that arrives while it gets blocked wakes ppoll") {
+  CHECK(LostSignals(true) == 0);
 }
