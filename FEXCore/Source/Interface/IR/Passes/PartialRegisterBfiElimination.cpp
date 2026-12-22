@@ -419,6 +419,20 @@ constexpr auto OpTraits = [] {
   return Ret;
 }();
 
+// The traits together with the number of operands, for the loops that need both for every op.
+struct OpInfo {
+  uint8_t Traits;
+  uint8_t NumArgs;
+};
+
+constexpr auto OpInfos = [] {
+  std::array<OpInfo, OP_LAST + 1> Ret {};
+  for (size_t Op = 0; Op < OP_LAST; ++Op) {
+    Ret[Op] = {.Traits = OpTraits[Op], .NumArgs = IR::IRRAArgs[Op]};
+  }
+  return Ret;
+}();
+
 bool IsRegionBarrier(IROps Op) {
   return OpTraits[Op] & TRAIT_BARRIER;
 }
@@ -1228,7 +1242,9 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       uint32_t EntryCount = 0, EventCount = 0;
       int32_t i = 0;
 
-      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+      const auto Code = View.GetCode(BlockNode);
+      for (auto It = Code.begin(), End = Code.end(); It != End; ++It) {
+        const auto [CodeNode, IROp] = *It;
         if (i == Capacity) [[unlikely]] {
           GrowForBlock();
           Inst = Insts.data();
@@ -1237,8 +1253,8 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           Capacity = Insts.size();
         }
 
-        const uint8_t Traits = OpTraits[IROp->Op];
-        const uint32_t ID = View.GetID(CodeNode).Value;
+        const auto [Traits, NumArgs] = OpInfos[IROp->Op];
+        const uint32_t ID = It.ID().Value;
         Inst[i] = {
           .Node = CodeNode,
           .Op = IROp,
@@ -1253,7 +1269,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         ToIdx[ID] = Base + i;
 
         // Record explicit SSA uses for every op in the block.
-        const uint8_t NumArgs = IR::GetRAArgs(IROp->Op);
         for (uint8_t a = 0; a < NumArgs; ++a) {
           const OrderedNodeWrapper Arg = IROp->Args[a];
           if (Arg.IsInvalid() || Arg.IsImmediate()) {
@@ -1313,7 +1328,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     for (int32_t i = M - 1; FirstCandidate >= 0 && i > FirstCandidate; --i) {
       const auto& Inst = Insts[i];
       const IROp_Header* Op = Inst.Op;
-      const uint8_t Traits = OpTraits[Op->Op];
+      const auto [Traits, NumArgs] = OpInfos[Op->Op];
 
       if (Traits & TRAIT_SRA) {
         uint32_t Reg = 0;
@@ -1334,7 +1349,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       }
 
       if ((Traits & TRAIT_SIDE_EFFECTS) || Inst.Demanded != 0ULL) {
-        const uint8_t NumArgs = IR::GetRAArgs(Op->Op);
         for (uint8_t a = 0; a < NumArgs; ++a) {
           const int32_t ArgIdx = LookupWrapIdx(Op->Args[a]);
           if (ArgIdx >= 0) {
