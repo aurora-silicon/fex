@@ -9,7 +9,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 79
+    "BinaryCacheVersion": 80
   },
   "Instructions": {
     "Chained add": {
