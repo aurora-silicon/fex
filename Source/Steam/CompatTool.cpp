@@ -70,15 +70,7 @@ fextl::string GenerateSteamAppConfig(const fextl::string& SteamConfigDir) {
     return {};
   }
 
-  // Current supported Steam options.
-  struct SteamOptions {
-    std::optional<bool> TSO {};
-    std::optional<bool> Multiblock {};
-    std::optional<bool> Thunks_GL {};
-    std::optional<bool> Thunks_Vulkan {};
-    std::optional<bool> EnableLogging {};
-  };
-  SteamOptions Options {};
+  FEX::Steam::SteamOptions Options {};
 
   // Game overrides.
   const auto steam_fex_tso = getenv("STEAM_FEX_TSOENABLED");
@@ -99,36 +91,7 @@ fextl::string GenerateSteamAppConfig(const fextl::string& SteamConfigDir) {
   // UI overrides.
   const auto steam_fex_compat = getenv("STEAM_COMPAT_FEX_CONFIG");
   if (steam_fex_compat) {
-    const auto steam_fex_compat_view = std::string_view(steam_fex_compat);
-
-    // Return a tristate for Steam options.
-    // - Exists: Value must be 1 or 0 to set the boolean.
-    // - Doesn't exist: std::optional is unset and config option isn't emitted.
-    auto get_bool_flag = [steam_fex_compat_view](std::string_view option) -> std::optional<bool> {
-      const auto pos = steam_fex_compat_view.find(option);
-      const auto value_pos = pos + option.size();
-
-      // If the key isn't found, or the value position would be beyond the end of the view, then it's not set.
-      if (pos == steam_fex_compat_view.npos || value_pos >= steam_fex_compat_view.size()) {
-        return std::nullopt;
-      }
-
-      const auto value = steam_fex_compat_view[value_pos];
-      if (value == '1') {
-        return true;
-      } else if (value == '0') {
-        return false;
-      }
-
-      // Give an error on invalid boolean key.
-      fextl::fmt::print(stderr, "Invalid option for bool config {}. Got {}\n", option, value);
-      return std::nullopt;
-    };
-
-    Options.TSO = get_bool_flag("TSOEnabled:");
-    Options.Multiblock = get_bool_flag("Multiblock:");
-    Options.Thunks_GL = get_bool_flag("ThunksDB_GL:");
-    Options.Thunks_Vulkan = get_bool_flag("ThunksDB_Vulkan:");
+    FEX::Steam::ApplyUIOverrides(Options, steam_fex_compat);
   }
 
   // Create the json.
