@@ -493,6 +493,45 @@
         "cbz w7, #+0x4",
         "negs w7, wzr"
       ]
+    },
+    "APFLG cmp8 zero-extended reg 0x31 (je, flags live if not taken)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "movzx ecx, byte [rdi]",
+        "cmp cl, 0x31",
+        "je .t",
+        "ret",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w7, [x11]",
+        "cmp w7, #0x31 (49)",
+        "b.eq #+0x2c",
+        "subs w20, w7, #0x31 (49)",
+        "rmif x20, #4, #Nzcv",
+        "bic w20, w7, w20",
+        "rmif x20, #7, #nzcV",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "APFLG cmp8 zero-extended reg 0x31 (je, flags live if taken)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "movzx ecx, byte [rdi]",
+        "cmp cl, 0x31",
+        "jne .t",
+        "ret",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w7, [x11]",
+        "cmp w7, #0x31 (49)",
+        "b.ne #+0x20",
+        "cmp wzr, wzr",
+        "ldr x20, [x8], #8"
+      ]
     }
   }
 }

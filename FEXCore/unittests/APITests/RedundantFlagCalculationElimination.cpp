@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <catch2/catch_test_macros.hpp>
 
+#include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/IR/IREmitter.h"
 #include "Interface/IR/PassManager.h"
 #include "Interface/IR/Passes.h"
@@ -1127,4 +1128,106 @@ TEST_CASE("RFCE FoldVectorBitwise - a deferred dead load that is also a dead sel
     return Op == OP_BEGINBLOCK || Op == OP_ENDBLOCK;
   });
   CHECK(Forward == Backward);
+}
+
+TEST_CASE("RFCE - flags don't move into a block that a later one jumps back to") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+
+  enum class Producer { Compare, NarrowCompare, CarryInvert };
+
+  struct Result {
+    // Operations in the block that needs the flags, and in the one that sets them.
+    bool Moved = false;
+    bool Kept = false;
+    // A suspend check on Windows, or a check for signals on Linux without the analysis of loops.
+    bool Checked = false;
+  };
+
+  // The loop tests its condition in Tail. Head needs the flags of the last test, Exit doesn't.
+  auto Run = [&](Producer Kind, bool HeadFirst, bool APFLG) {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 8, 0, 0);
+    auto Entry = IREmit.CreateCodeNode(true, 0);
+    auto Second = IREmit.CreateCodeNode(false, 0x10);
+    auto Third = IREmit.CreateCodeNode(false, 0x20);
+    auto Exit = IREmit.CreateCodeNode(false, 0x30);
+    Header.first->Blocks = IREmit.WrapNode(Entry);
+    IREmit.LinkCodeBlocks(Entry, Second);
+    IREmit.LinkCodeBlocks(Second, Third);
+    IREmit.LinkCodeBlocks(Third, Exit);
+    const Ref Head = HeadFirst ? Second : Third;
+    const Ref Tail = HeadFirst ? Third : Second;
+
+    IREmit.SetCurrentCodeBlock(Entry);
+    IREmit._Jump(Tail);
+
+    IREmit.SetCurrentCodeBlock(Head);
+    // The PAUSE makes a suspend request wait for this loop.
+    IREmit._Yield();
+    Ref Store = IREmit._StoreRegister(IREmit._LoadNZCV(), OpSize::i32Bit);
+    Store->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._Jump(Tail);
+
+    IREmit.SetCurrentCodeBlock(Tail);
+    Ref Src = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i32Bit);
+    CondClass Cond = CondClass::EQ;
+    if (Kind == Producer::Compare) {
+      IREmit._SubNZCV(OpSize::i32Bit, Src, IREmit._InlineConstant(0));
+    } else if (Kind == Producer::NarrowCompare) {
+      // A byte in a register, compared with a constant. The flags are needed if it isn't equal.
+      Ref Imm = IREmit._InlineConstant(5);
+      Ref Sub = IREmit._SubWithFlags(OpSize::i32Bit, Src, Imm);
+      IREmit._RmifNZCV(Sub, 4, 0x8);
+      IREmit._RmifNZCV(IREmit._Andn(OpSize::i32Bit, Src, Sub), 7, 0x1);
+      Cond = CondClass::NEQ;
+    } else {
+      IREmit._AddNZCV(OpSize::i32Bit, Src, IREmit._InlineConstant(1));
+      IREmit._CarryInvert();
+    }
+    IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Head, Exit, Cond, OpSize::i32Bit, true);
+
+    IREmit.SetCurrentCodeBlock(Exit);
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(APFLG)->Run(&IREmit);
+
+    const IROps Op = Kind == Producer::Compare ? OP_SUBNZCV : Kind == Producer::NarrowCompare ? OP_RMIFNZCV : OP_CARRYINVERT;
+    auto IR = IREmit.ViewIR();
+    auto Has = [&](Ref Block) {
+      bool Found = false;
+      for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+        Found |= IROp->Op == Op;
+      }
+      return Found;
+    };
+
+    FEXCore::CPU::MultiblockSuspendAnalysis Suspend;
+    fextl::vector<uint32_t> BlockOrder;
+    FEXCore::CPU::AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, [](uint64_t) { return false; }, BlockOrder, Suspend);
+
+    const Result Out {
+      .Moved = Has(Head),
+      .Kept = Has(Tail),
+      .Checked = Suspend.IsCallLoopBackEdgeTarget[IR.GetOp<IROp_CodeBlock>(Head)->ID] != 0,
+    };
+    IREmit.DelayedDisownBuffer();
+    return Out;
+  };
+
+  for (auto Kind : {Producer::Compare, Producer::NarrowCompare, Producer::CarryInvert}) {
+    CAPTURE(static_cast<int>(Kind));
+    const auto Back = Run(Kind, true, false);
+    CHECK(Back.Checked);
+    CHECK_FALSE(Back.Moved);
+    CHECK(Back.Kept);
+
+    // Nothing stops at the start of the block if it comes after the other one.
+    const auto Forward = Run(Kind, false, false);
+    CHECK_FALSE(Forward.Checked);
+    CHECK(Forward.Moved);
+    CHECK_FALSE(Forward.Kept);
+  }
 }

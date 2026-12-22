@@ -188,7 +188,9 @@ struct BlockInfo {
   uint32_t PredCount;
   uint8_t Flags;
   bool InWorklist;
-  bool Seen; ///< SinkCarryInvert has reached this block
+  // This block or a later one jumps here. The JIT looks for pending signals before the first operation of such a block. The signal handler
+  // sees the flags there, and the block can be entered again with what the handler left. So nothing that sets the flags may move into it.
+  bool JumpedBackTo;
 };
 
 struct ControlFlowGraph {
@@ -211,7 +213,7 @@ struct ControlFlowGraph {
         .PredCount = 0,
         .Flags = FLAG_ALL,
         .InWorklist = true,
-        .Seen = false,
+        .JumpedBackTo = false,
       };
       Worklist.PushBack(ID);
     }
@@ -226,7 +228,7 @@ struct ControlFlowGraph {
       .PredCount = 0,
       .Flags = FLAG_ALL,
       .InWorklist = false,
-      .Seen = false,
+      .JumpedBackTo = false,
     };
   }
 
@@ -242,12 +244,14 @@ struct ControlFlowGraph {
     return Get(IR.GetOp<IR::IROp_CodeBlock>(Block));
   }
 
+  // The nodes of all blocks up to From must be set, and no others.
   void RecordEdge(const IRListView& IR, uint32_t From, OrderedNodeWrapper To) {
     auto* Info = Get(IR, To);
     const uint32_t EdgeIdx = static_cast<uint32_t>(PredEdges.size());
     PredEdges.push_back({.Pred = From, .Next = Info->PredHead});
     Info->PredHead = EdgeIdx;
     ++Info->PredCount;
+    Info->JumpedBackTo |= Info->Node != nullptr;
   }
 
   template<typename Fn>
@@ -305,6 +309,7 @@ private:
   template<bool kAPFLG>
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
+  bool SinkCompareFlags(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FindFoldCandidates(IRListView& CurrentIR);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
@@ -1473,6 +1478,200 @@ Ref DeadFlagCalculationEliminination::PromoteNarrowSubNZCV(IREmitter* IREmit, IR
   return nullptr;
 }
 
+// Often only one edge of a compare and branch needs all flags, usually because
+// it leaves the unit. Set them there. The other edge, such as the next round of a
+// search loop, needs only a compare and branch then, or a CBZ.
+//
+// If that edge is for equal operands, or for a zero result of a test, then all
+// flags are known: they are those of 0 - 0. For other edges, a byte or word that
+// is still in its guest register is compared again.
+//
+// Returns true if there are blocks to process again.
+bool DeadFlagCalculationEliminination::SinkCompareFlags(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG) {
+  const uint32_t HostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
+  bool Changed = false;
+
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    const auto* CodeBlock = BlockHeader->C<IROp_CodeBlock>();
+    auto CodeLast = CurrentIR.at(CodeBlock->Last);
+    --CodeLast;
+    auto [ExitNode, ExitOp] = CodeLast();
+    if (ExitOp->Op != IR::OP_CONDJUMP) {
+      continue;
+    }
+    const auto* Jump = ExitOp->C<IR::IROp_CondJump>();
+    if (!Jump->FromNZCV || (FlagsForCondClassType(Jump->Cond) & (FLAG_N | FLAG_V))) {
+      continue;
+    }
+
+    const bool OnTrue = (CFG.Get(CurrentIR, Jump->TrueBlock)->Flags & HostFlags) != 0;
+    if (OnTrue == ((CFG.Get(CurrentIR, Jump->FalseBlock)->Flags & HostFlags) != 0)) {
+      continue;
+    }
+
+    const auto LiveWrap = OnTrue ? Jump->TrueBlock : Jump->FalseBlock;
+    auto* Live = CFG.Get(CurrentIR, LiveWrap);
+    const auto* LiveBlock = CurrentIR.GetOp<IR::IROp_CodeBlock>(LiveWrap);
+    if (Live->JumpedBackTo || LiveBlock->EntryPoint || Live->PredCount != 1) {
+      continue;
+    }
+
+    const bool TestsZ = Jump->Cond == CondClass::EQ || Jump->Cond == CondClass::NEQ;
+    const bool IfEqual = Jump->Cond == (OnTrue ? CondClass::EQ : CondClass::NEQ);
+
+    // Find the compare, past what doesn't touch flags and what is part of it.
+    bool Inverted = false, PairedAPFLG = false, Known = true, Adjacent = true;
+    std::array<const IROp_RmifNZCV*, 4> Rmifs {};
+    uint32_t NumRmifs = 0;
+    IROp_Header* Cmp {};
+    OrderedNodeWrapper CmpWrap = ExitNode->Header.Previous;
+    for (; Known; CmpWrap = CurrentIR.GetNode(CmpWrap)->Header.Previous) {
+      Cmp = CurrentIR.GetOp<IROp_Header>(CmpWrap);
+      if (Cmp->Op == OP_CARRYINVERT) {
+        Inverted ^= true;
+      } else if (Cmp->Op == OP_APFLGFROMCOMPARE) {
+        PairedAPFLG = true;
+      } else if (Cmp->Op == OP_RMIFNZCV && NumRmifs < Rmifs.size()) {
+        Rmifs[NumRmifs++] = Cmp->C<IR::IROp_RmifNZCV>();
+      } else if (Cmp->Op == OP_BEGINBLOCK || !(APFLG ? Classify<true>(Cmp) : Classify<false>(Cmp)).Trivial()) {
+        break;
+      } else if (Cmp->Op != OP_GUESTOPCODE && !IsNonFaultingForDeadStore(Cmp->Op)) {
+        // A signal handler needs all flags here.
+        Known = false;
+      } else {
+        Adjacent &= Cmp->Op == OP_STOREREGISTER || Cmp->Op == OP_STOREPF || Cmp->Op == OP_STOREAF || Cmp->Op == OP_GUESTOPCODE ||
+                    Cmp->Op == OP_INVALIDATEFLAGS;
+      }
+    }
+
+    const bool IsSub = Cmp->Op == OP_SUBNZCV || Cmp->Op == OP_SUBWITHFLAGS;
+    const bool IsTest = Cmp->Op == OP_TESTNZ || Cmp->Op == OP_ANDWITHFLAGS;
+    // A subtraction without borrow sets the carry, as the inverted x86 carry
+    // of a test needs it at the end of a block.
+    if ((!IsSub && !IsTest) || ((Live->Flags & FLAG_C) && Inverted != IsTest)) {
+      continue;
+    }
+
+    uint64_t Src2 {};
+    const auto* Src2Header = CurrentIR.GetOp<IROp_Header>(Cmp->Args[1]);
+    const bool Src2Const = Src2Header->Op == OP_INLINECONSTANT;
+    if (Src2Const) {
+      Src2 = Src2Header->C<IR::IROp_InlineConstant>()->Constant;
+    }
+
+    if (!IfEqual) {
+      // Only for a compare with a constant that needs RMIF for N and V. A
+      // compare with zero gets shorter if CBZ can replace it.
+      if (!IsSub || !Src2Const || Cmp->Size != OpSize::i32Bit || !NumRmifs || Inverted || PairedAPFLG || (Src2 == 0 && !(TestsZ && Adjacent))) {
+        continue;
+      }
+      const auto Src1Wrap = Cmp->Args[0];
+      auto IsOperand = [&](OrderedNodeWrapper Wrap) {
+        return Wrap == CmpWrap || Wrap == Src1Wrap;
+      };
+      for (uint32_t i = 0; i < NumRmifs; ++i) {
+        const auto* Src = CurrentIR.GetOp<IROp_Header>(Rmifs[i]->Src);
+        Known &= !(Rmifs[i]->Mask & (FLAG_Z | FLAG_C)) &&
+                 (IsOperand(Rmifs[i]->Src) || (Src->Op == OP_ANDN && IsOperand(Src->Args[0]) && IsOperand(Src->Args[1])));
+      }
+
+      // Find a guest register that has the value at the end of the block.
+      uint32_t Reg = NumNarrowRegs, Written = 0;
+      OpSize RegSize {};
+      for (auto Wrap = ExitNode->Header.Previous; Known && Reg == NumNarrowRegs; Wrap = CurrentIR.GetNode(Wrap)->Header.Previous) {
+        const auto* Header = CurrentIR.GetOp<IROp_Header>(Wrap);
+        uint32_t Candidate = NumNarrowRegs;
+        if (Header->Op == OP_STOREREGISTER) {
+          const auto Phys = PhysicalRegister(CurrentIR.GetNode(Wrap));
+          const auto Class = Phys.AsRegClass();
+          if ((Class == RegClass::GPR || Class == RegClass::GPRFixed) && Phys.Reg < NumNarrowRegs) {
+            Candidate = Header->Args[0] == Src1Wrap && !((Written >> Phys.Reg) & 1) ? uint32_t(Phys.Reg) : NumNarrowRegs;
+            Written |= 1U << Phys.Reg;
+          }
+        } else if (Wrap == Src1Wrap && Header->Op == OP_LOADREGISTER) {
+          const auto* Load = Header->C<IR::IROp_LoadRegister>();
+          if ((Load->Class == RegClass::GPR || Load->Class == RegClass::GPRFixed) && Load->Reg < NumNarrowRegs && !((Written >> Load->Reg) & 1)) {
+            Candidate = Load->Reg;
+          }
+        }
+        if (Candidate != NumNarrowRegs) {
+          Reg = Candidate;
+          RegSize = Header->Size;
+        }
+        if (Wrap == Src1Wrap || Header->Op == OP_BEGINBLOCK || Header->Op == OP_SYSCALL || Header->Op == OP_THUNK) {
+          break;
+        }
+      }
+      if (Reg == NumNarrowRegs) {
+        continue;
+      }
+
+      IREmit->SetWriteCursor(CurrentIR.GetNode(LiveBlock->Begin));
+      Ref Src1 = IREmit->_LoadRegister(Reg, RegClass::GPR, RegSize);
+      Ref Sub = IREmit->_SubWithFlags(OpSize::i32Bit, Src1, IREmit->_InlineConstant(Src2));
+      auto Copy = [&](OrderedNodeWrapper Wrap) {
+        return Wrap == CmpWrap ? Sub : Src1;
+      };
+      for (uint32_t i = NumRmifs; i-- > 0;) {
+        const auto* Rmif = Rmifs[i];
+        const auto* Src = CurrentIR.GetOp<IROp_Header>(Rmif->Src);
+        Ref Value = IsOperand(Rmif->Src) ? Copy(Rmif->Src) : IREmit->_Andn(OpSize::i32Bit, Copy(Src->Args[0]), Copy(Src->Args[1]));
+        IREmit->_RmifNZCV(Value, Rmif->Rotate, Rmif->Mask);
+      }
+      Live->Flags &= ~HostFlags;
+      CFG.AddWorklist(Worklist, CodeBlock->ID);
+      Changed = true;
+      continue;
+    }
+
+    // N and V of a byte or word compare can come from RMIF. They must be zero for equal operands.
+    auto ValueIfEqual = [&](OrderedNodeWrapper Wrap, uint64_t& Value) {
+      if (Wrap == CmpWrap) {
+        Value = 0;
+        return true;
+      }
+      Value = Src2;
+      return IsSub && Src2Const && Wrap == Cmp->Args[0];
+    };
+    for (uint32_t i = 0; i < NumRmifs && Known; ++i) {
+      const auto* Rmif = Rmifs[i];
+      const auto* Src = CurrentIR.GetOp<IROp_Header>(Rmif->Src);
+      uint64_t Value {}, Clear {};
+      if (Src->Op == OP_ANDN) {
+        Known = ValueIfEqual(Src->Args[0], Value) && ValueIfEqual(Src->Args[1], Clear);
+        Value &= ~Clear;
+      } else {
+        Known = ValueIfEqual(Rmif->Src, Value);
+      }
+      // Only the low 32 bits of the operands are compared.
+      Known &= Cmp->Size == OpSize::i32Bit && Rmif->Rotate + 3U < 32 && !(Rmif->Mask & (FLAG_Z | FLAG_C)) &&
+               !((Value >> Rmif->Rotate) & Rmif->Mask);
+    }
+
+    // Compares of a byte or word get shorter without N and V.
+    bool Longer = NumRmifs != 0 || PairedAPFLG;
+    if (Cmp->Size < OpSize::i32Bit) {
+      EnterNarrowBlock(CodeBlock->ID);
+      Longer |= IsTest ? APFLG : IsZeroExtendedTo(CurrentIR, Cmp->Args[0], IR::OpSizeAsBits(Cmp->Size));
+    }
+
+    // Without other work to save, this must leave a compare that a CBZ can replace.
+    const bool WithZero = IsSub ? (Cmp->Op == OP_SUBNZCV && Src2Const && Src2 == 0) : (Cmp->Op == OP_TESTNZ && Cmp->Args[0] == Cmp->Args[1]);
+    if (!Known || (!Longer && !Inverted && !(WithZero && Adjacent))) {
+      continue;
+    }
+
+    IREmit->SetWriteCursor(CurrentIR.GetNode(LiveBlock->Begin));
+    Ref Zero = IREmit->_InlineConstant(0);
+    IREmit->_SubNZCV(OpSize::i32Bit, Zero, Zero);
+    Live->Flags &= ~HostFlags;
+    CFG.AddWorklist(Worklist, CodeBlock->ID);
+    Changed = true;
+  }
+
+  return Changed;
+}
+
 void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG) {
   // When an uninverted flag producer (e.g. ADD, TEST, 8/16-bit logical) feeds a CondJump
   // where FLAG_C is live on ONLY ONE successor edge (commonly the cold exit of a loop or
@@ -1481,7 +1680,6 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
   // successor block that actually needs FLAG_C so the hot path executes zero `cfinv` ops.
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
-    CFG.Get(BlockIROp)->Seen = true;
     auto CodeLast = CurrentIR.at(BlockIROp->Last);
     --CodeLast;
 
@@ -1508,7 +1706,7 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
     const OrderedNodeWrapper LiveTargetWrap = TrueLiveC ? CondOp->TrueBlock : CondOp->FalseBlock;
     auto* LiveTargetInfo = CFG.Get(CurrentIR, LiveTargetWrap);
     const auto* LiveTargetBlock = CurrentIR.GetOp<IR::IROp_CodeBlock>(LiveTargetWrap);
-    if (LiveTargetBlock->ID == BlockIROp->ID || LiveTargetBlock->EntryPoint || LiveTargetInfo->PredCount != 1) {
+    if (LiveTargetInfo->JumpedBackTo || LiveTargetBlock->EntryPoint || LiveTargetInfo->PredCount != 1) {
       continue;
     }
 
@@ -1530,12 +1728,6 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
     }
 
     if (!CarryInvNode) {
-      continue;
-    }
-
-    // The JIT looks for pending signals before the first operation of a block that a later one jumps back to. The signal handler sees the
-    // carry there, and the block can be entered again with what the handler left.
-    if (LiveTargetInfo->Seen) {
       continue;
     }
 
@@ -6249,6 +6441,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       auto CodeLast = CurrentIR.at(Block->Last);
       --CodeLast;
       auto [ExitNode, ExitOp] = CodeLast();
+      CFG.Get(Block->ID)->Node = BlockNode;
       if (ExitOp->Op == IR::OP_CONDJUMP) {
         auto Op = ExitOp->C<IR::IROp_CondJump>();
 
@@ -6257,8 +6450,6 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       } else if (ExitOp->Op == IR::OP_JUMP) {
         CFG.RecordEdge(CurrentIR, Block->ID, ExitOp->Args[0]);
       }
-
-      CFG.Get(Block->ID)->Node = BlockNode;
     }
 
     if (CurrentIR.GetHeader()->NarrowFlags) {
@@ -6268,20 +6459,26 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     // After processing a block, if we made progress, we must process its
     // predecessors to propagate globally. A block will be reprocessed only if
     // there is a loop backedge.
-    while (!Worklist.Empty()) {
-      const uint32_t Block = Worklist.PopBack();
-      auto* Info = CFG.Get(Block);
-      Info->InWorklist = false;
+    auto ProcessWorklist = [&] {
+      while (!Worklist.Empty()) {
+        const uint32_t Block = Worklist.PopBack();
+        auto* Info = CFG.Get(Block);
+        Info->InWorklist = false;
 
-      if (APFLG ? ProcessBlock<true, false, false>(IREmit, CurrentIR, Info->Node, CFG) :
-                  ProcessBlock<false, false, false>(IREmit, CurrentIR, Info->Node, CFG)) {
-        CFG.ForEachPredecessor(Info, [&](uint32_t Pred) { CFG.AddWorklist(Worklist, Pred); });
+        if (APFLG ? ProcessBlock<true, false, false>(IREmit, CurrentIR, Info->Node, CFG) :
+                    ProcessBlock<false, false, false>(IREmit, CurrentIR, Info->Node, CFG)) {
+          CFG.ForEachPredecessor(Info, [&](uint32_t Pred) { CFG.AddWorklist(Worklist, Pred); });
+        }
       }
-    }
+    };
+    ProcessWorklist();
 
+    CurrentIR = IREmit->ViewIR();
     if (APFLG && Scratch.WriteBack && CFG.BlockMap.size() > 1) {
-      CurrentIR = IREmit->ViewIR();
       SolveFromNothingLive(IREmit, CurrentIR, CFG);
+    } else if (SinkCompareFlags(IREmit, CurrentIR, CFG)) {
+      CurrentIR = IREmit->ViewIR();
+      ProcessWorklist();
     }
   }
 
