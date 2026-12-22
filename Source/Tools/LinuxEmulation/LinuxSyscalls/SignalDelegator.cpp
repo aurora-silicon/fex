@@ -447,6 +447,14 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // We use this to track if it is safe to clear cache
   ++Thread->CurrentFrame->SignalHandlerRefCounter;
 
+  auto& Fault = Frame->SynchronousFaultData;
+  if (ContextBackup->FaultToTopAndGeneratedException && Fault.TrapNo == FEXCore::X86State::X86_TRAPNO_PF &&
+      (Fault.err_code & FEXCore::X86State::X86_PF_INSTR) && !FEX::HLE::_SyscallHandler->IsGuestAddressMapped(Fault.FaultAddress)) {
+    // The JIT raises the same fault for all memory that it can't get code from.
+    Fault.si_code = SEGV_MAPERR;
+    Fault.err_code &= ~FEXCore::X86State::X86_PF_PROT;
+  }
+
   uint64_t OldPC = ArchHelpers::Context::GetPc(ucontext);
   const bool WasInJIT = CTX->IsAddressInCodeBuffer(Thread, OldPC);
 

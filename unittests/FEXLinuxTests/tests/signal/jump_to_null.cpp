@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <ucontext.h>
+#include <unistd.h>
 
 // A call, jump or return to address 0 has to fault there, with the registers that the code before it left.
 
@@ -82,7 +83,9 @@ static void InstallHandler() {
     CHECK(FaultDI == Marker);                                                                                         \
     CHECK(FaultCarry == 1);                                                                                           \
     CHECK(FaultAddress == 0);                                                                                         \
+    CHECK(FaultCode == SEGV_MAPERR);                                                                                  \
     CHECK(FaultTrap == 14);                                                                                           \
+    CHECK(FaultError == 0x14);                                                                                        \
   } while (0)
 
 // Calls Address, and gives what it returns in EAX.
@@ -142,4 +145,41 @@ TEST_CASE("Signals: a call to address 0 doesn't run code that is gone") {
   CHECK(Call(0) == 0);
   CHECK(Faults == 1);
   CHECK(FaultIP == 0);
+}
+
+TEST_CASE("Signals: call to memory without code") {
+  InstallHandler();
+  ReturnToCaller = true;
+
+  constexpr size_t Size = 4096;
+  void* Memory = mmap(nullptr, Size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(Memory != MAP_FAILED);
+
+  const auto Check = [](const void* Pointer, int Code) {
+    const auto Address = reinterpret_cast<uintptr_t>(Pointer);
+    for (int i = 0; i < 2; ++i) {
+      Faults = 0;
+      CHECK(Call(Address) == static_cast<uint32_t>(Address));
+      CHECK(Faults == 1);
+      CHECK(FaultIP == Address);
+      CHECK(FaultAddress == Address);
+      CHECK(FaultCode == Code);
+      CHECK(FaultTrap == 14);
+    }
+  };
+
+  static uint8_t Data[16] = {0xc3};
+  uint8_t Stack[16] = {0xc3};
+  uint8_t* Heap = static_cast<uint8_t*>(sbrk(Size));
+  REQUIRE(Heap != reinterpret_cast<uint8_t*>(-1));
+  *static_cast<volatile uint8_t*>(Memory) = *static_cast<volatile uint8_t*>(Heap) = 0xc3;
+
+  Check(Memory, SEGV_ACCERR);
+  Check(Data, SEGV_ACCERR);
+  Check(Stack, SEGV_ACCERR);
+  Check(Heap, SEGV_ACCERR);
+
+  REQUIRE(munmap(Memory, Size) == 0);
+  Check(Memory, SEGV_MAPERR);
+  CHECK(FaultError == 0x14);
 }
