@@ -790,15 +790,8 @@ uint64_t SignalDelegator::GetGuestSignalHandlerMask(int Signal, uint64_t Existin
 }
 
 uint64_t SignalDelegator::MaskToHostSigMask(uint64_t GuestMask) const {
-  // Walk our required signals and stop masking them if requested
-  for (size_t i = 0; i < MAX_SIGNALS; ++i) {
-    if (HostHandlers[i + 1].Required.load(std::memory_order_relaxed)) {
-      // Never mask our required signals
-      GuestMask &= ~(1ULL << i);
-    }
-  }
-
-  return GuestMask;
+  // Never mask our required signals
+  return GuestMask & ~RequiredSignals.load(std::memory_order_relaxed);
 }
 
 uint64_t SignalDelegator::GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject) const {
@@ -1436,7 +1429,15 @@ void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
 
 void SignalDelegator::InstallOrUpdateRequiredHostThunk(int Signal, bool Required) {
   HostHandlers[Signal].Required = Required;
-  if (Signal == 0 || Signal == SIGKILL || Signal == SIGSTOP) {
+  if (Signal == 0) {
+    return;
+  }
+  if (Required) {
+    RequiredSignals.fetch_or(1ULL << (Signal - 1), std::memory_order_relaxed);
+  } else {
+    RequiredSignals.fetch_and(~(1ULL << (Signal - 1)), std::memory_order_relaxed);
+  }
+  if (Signal == SIGKILL || Signal == SIGSTOP) {
     return;
   }
   if (!InstallHostThunk(Signal) && Required) {
@@ -1588,35 +1589,52 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
     constexpr uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
     const uint64_t MaskedSet = *set & IgnoredSignalsMask;
 
-    // Unconditionally mask all signals while reading/updating CurrentSignalMask, inspecting
-    // DeferredSignalFrames, syncing InterruptFaultPage, and installing HostMask so an async
-    // signal cannot race in between and leave HostMask or DeferredSignalFrames inconsistent.
     constexpr uint64_t AllSignals = ~0ULL;
-    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
-
-    OldSet = Thread->SignalInfo.CurrentSignalMask.Val;
-    uint64_t NewMask = OldSet;
-    if (how == SIG_BLOCK) {
-      NewMask |= MaskedSet;
-    } else if (how == SIG_UNBLOCK) {
-      NewMask &= ~MaskedSet;
-    } else {
-      NewMask = MaskedSet;
+    // Signals that FEX queued must stay blocked on the host until they are delivered, so with any queued, keep all signals out
+    // while changing the mask, the queue's host mask and InterruptFaultPage together.
+    bool AllMasked = Thread->SignalInfo.DeferredSignalFrameCount != 0;
+    if (AllMasked) {
+      ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
     }
 
-    Thread->SignalInfo.CurrentSignalMask.Val = NewMask;
+    // Otherwise a signal can arrive at any point, run a guest handler, and return with a mask that the handler edited. The guest
+    // must see that before or after this change but never lost, so read and replace the mask in one step.
+    std::atomic_ref<uint64_t> CurrentMask {Thread->SignalInfo.CurrentSignalMask.Val};
+    uint64_t NewMask {};
+    OldSet = CurrentMask.load(std::memory_order_relaxed);
+    do {
+      NewMask = how == SIG_BLOCK ? (OldSet | MaskedSet) : how == SIG_UNBLOCK ? (OldSet & ~MaskedSet) : MaskedSet;
+    } while (!CurrentMask.compare_exchange_weak(OldSet, NewMask, std::memory_order_relaxed));
     std::atomic_signal_fence(std::memory_order_seq_cst);
 
-    // Now actually set the host mask, keeping any still-deferred signals' masks applied while hiding
-    // that required host signals cannot be masked.
-    uint64_t HostMask = MaskToHostSigMask(NewMask | GetDeferredSignalsMask(Thread));
+    if (!AllMasked) {
+      // Until the host has the new mask, a signal it lets through but NewMask blocks is queued, and one that NewMask no longer
+      // blocks waits in the kernel.
+      const uint64_t HostMask = MaskToHostSigMask(NewMask);
+      ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
+      std::atomic_signal_fence(std::memory_order_seq_cst);
 
-    if (Thread->Thread && Thread->SignalInfo.DeferredSignalFrameCount != 0) {
-      mprotect(reinterpret_cast<void*>(&Thread->Thread->InterruptFaultPage), sizeof(Thread->Thread->InterruptFaultPage),
-               HasDeliverableDeferredSignal(Thread) ? PROT_NONE : (PROT_READ | PROT_WRITE));
+      // This overwrote the host mask that a signal in between left behind if that one was queued or its handler edited the mask.
+      // Without such a signal one host call is enough. That matters as Wine changes the mask twice for every server call.
+      if (Thread->SignalInfo.DeferredSignalFrameCount != 0 || CurrentMask.load(std::memory_order_relaxed) != NewMask) {
+        ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        AllMasked = true;
+      }
     }
 
-    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
+    if (AllMasked) {
+      // Now actually set the host mask, keeping any still-deferred signals' masks applied while hiding
+      // that required host signals cannot be masked.
+      const uint64_t HostMask = MaskToHostSigMask(CurrentMask.load(std::memory_order_relaxed) | GetDeferredSignalsMask(Thread));
+
+      if (Thread->Thread && Thread->SignalInfo.DeferredSignalFrameCount != 0) {
+        mprotect(reinterpret_cast<void*>(&Thread->Thread->InterruptFaultPage), sizeof(Thread->Thread->InterruptFaultPage),
+                 HasDeliverableDeferredSignal(Thread) ? PROT_NONE : (PROT_READ | PROT_WRITE));
+      }
+
+      ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
+    }
   } else {
     OldSet = Thread->SignalInfo.CurrentSignalMask.Val;
   }

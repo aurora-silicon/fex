@@ -204,6 +204,7 @@ private:
   FEXCore::ArchHelpers::Arm64::UnalignedHandlerType UnalignedHandlerType {FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier};
 
   std::array<SignalHandler, MAX_SIGNALS + 1> HostHandlers {};
+  std::atomic<uint64_t> RequiredSignals {}; // The Required flag of each signal, where bit 0 is signal 1
 
   FEX::VDSO::VDSOEntrypoints VDSOPointers {};
 
