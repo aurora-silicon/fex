@@ -952,19 +952,31 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
   return STATUS_SUCCESS;
 }
 
-void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
+// Invalidates translated code after memory was written behind the JIT's back.
+static void NotifyWritten(const void* Address, SIZE_T Size) {
+  const auto Start = reinterpret_cast<uint64_t>(Address);
+  const auto Length = static_cast<uint64_t>(Size);
+  // Invalidation takes CodeInvalidationMutex exclusively, so it waits for every block that is being compiled and stops all other
+  // threads from compiling. Only memory that is executable to the decoder, or was refused to it, can have translated code. This needs
+  // no ordering against the check: code decoded from the range once it is tracked as executable sees the data written before it.
+  if (!InvalidationTracker->IntersectsExecutable(Start, Length)) {
+    return;
+  }
+
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+}
+
+void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
+  NotifyWritten(Address, Size);
 }
 
 void BTCpuFlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
-  std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  NotifyWritten(Address, Size);
 }
 
 void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
-  std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  NotifyWritten(Address, Size);
 }
 
 void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
@@ -994,7 +1006,9 @@ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL Afte
   if (!After) {
     ThreadCreationMutex.lock();
   } else {
-    if (!Status) {
+    // ThreadCreationMutex was held across the free, so memory that isn't tracked as executable now wasn't before the free either and
+    // has no translated code.
+    if (!Status && InvalidationTracker->IntersectsExecutable(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
     }
     ThreadCreationMutex.unlock();
@@ -1028,8 +1042,7 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, 
 
   // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
   if (After && Status == STATUS_SUCCESS) {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+    NotifyWritten(Address, Size);
   }
 }
 
