@@ -252,6 +252,63 @@ TEST_CASE("RFCE - single-block fast path eliminates dead flags and fuses Bfe + S
   CHECK(LoadSignedAddr == AddNode);
 }
 
+TEST_CASE("RFCE - marks of guest instructions only keep the form of a carry that is still written") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+
+  // The carry is read, behind a mark and in front of another one.
+  IREmit._AddNZCV(OpSize::i64Bit, R0, R1);
+  IREmit._GuestOpcode(1, false);
+  Ref Carry = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::UGE, IREmit._InlineConstant(1), IREmit._InlineConstant(0));
+  Ref StoreCarry = IREmit._StoreRegister(Carry, OpSize::i64Bit);
+  StoreCarry->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+  IREmit._GuestOpcode(2, false);
+
+  // Only the flags are dead.
+  Ref Sum = IREmit._AddWithFlags(OpSize::i64Bit, R0, R1);
+  Ref StoreSum = IREmit._StoreRegister(Sum, OpSize::i64Bit);
+  StoreSum->Reg = PhysicalRegister(RegClass::GPRFixed, 3).Raw;
+  IREmit._GuestOpcode(3, false);
+
+  // The whole operation is dead. Undefined flags leave the carry as it is.
+  IREmit._AddNZCV(OpSize::i64Bit, R1, R1);
+  IREmit._GuestOpcode(4, false);
+  IREmit._InvalidateFlags(1U << FEXCore::X86State::RFLAG_CF_RAW_LOC);
+  IREmit._GuestOpcode(5, false);
+
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false);
+  Pass->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  uint32_t Marks = 0;
+  uint32_t FlagWrites = 0;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    if (IROp->Op == OP_GUESTOPCODE) {
+      auto Op = IROp->C<IROp_GuestOpcode>();
+      ++Marks;
+      CHECK(Op->GuestEntryOffset == Marks);
+      CHECK(Op->CarryInverted == (Marks > 2));
+    } else if (IROp->Op == OP_ADDNZCV || IROp->Op == OP_ADDWITHFLAGS) {
+      ++FlagWrites;
+    }
+  }
+  CHECK(Marks == 5);
+  CHECK(FlagWrites == 1);
+}
+
 TEST_CASE("RFCE - single-block self-loop preserves loop-carried flags and eliminates dead writes") {
   for (bool UseCondJump : {false, true}) {
     FEXCore::Utils::PooledAllocatorMalloc Allocator;

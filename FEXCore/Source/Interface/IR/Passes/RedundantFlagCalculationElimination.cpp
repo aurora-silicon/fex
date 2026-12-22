@@ -490,6 +490,12 @@ private:
   void EnterNarrowBlock(uint32_t ID);
   bool IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) const;
   static uint32_t GetZeroExtendedWidth(const IRListView& CurrentIR, const IROp_Header* Header);
+
+  // ProcessBlock: the marks of guest instructions, up to the next write of the carry, which say that the host carry is CF.
+  fextl::vector<IROp_GuestOpcode*> CarryMarks;
+  // Not inlined, because the loop in ProcessBlock is short of registers.
+  [[gnu::noinline]] void AddCarryMark(IROp_GuestOpcode* Mark);
+  [[gnu::noinline]] void UpdateCarryMarks(const IROp_Header* IROp, FlagInfo Info, bool Eliminated);
   [[gnu::always_inline]] void Touch(uint32_t ID, Ref Node);
   template<bool kDryRun>
   [[gnu::always_inline]] uint32_t Uses(IRListView& CurrentIR, Ref Node);
@@ -1007,6 +1013,26 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
   }
 
   FEX_UNREACHABLE;
+}
+
+void DeadFlagCalculationEliminination::AddCarryMark(IROp_GuestOpcode* Mark) {
+  CarryMarks.push_back(Mark);
+}
+
+// Called for a write of the carry in front of the CarryMarks, after its unread flags are removed. If it doesn't write the carry anymore,
+// the host carry at the marks is an older one, which usually is the inverse of CF. Nothing reads CF there, but a signal handler can see it.
+void DeadFlagCalculationEliminination::UpdateCarryMarks(const IROp_Header* IROp, FlagInfo Info, bool Eliminated) {
+  // Undefined flags leave the host carry as it is.
+  if (IROp->Op == OP_INVALIDATEFLAGS) {
+    return;
+  }
+
+  if (Eliminated || IROp->Op == Info.Replacement()) {
+    for (auto Mark : CarryMarks) {
+      Mark->CarryInverted = true;
+    }
+  }
+  CarryMarks.clear();
 }
 
 // General purpose dead code elimination. Returns whether flag handling should
@@ -4006,6 +4032,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   Ref LastKeptAPFLG = nullptr;
   uint32_t LastKeptAPFLGLivePA = 0;
 
+  CarryMarks.clear();
+
   // Iterate the block in reverse
   while (true) {
     auto [CodeNode, IROp] = CodeLast();
@@ -4013,7 +4041,13 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
     // Optimizing flags can cause earlier flag reads to become dead but dead
     // flag reads should not impede optimiation of earlier dead flag writes.
     // We must DCE as we go to ensure we converge in a single iteration.
-    if (!EliminateDeadCode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp)) {
+    if (IROp->Op == OP_GUESTOPCODE) {
+      // Doesn't use flags, but says in which form the carry is.
+      auto Mark = IROp->CW<IR::IROp_GuestOpcode>();
+      if (!kDryRun && !Mark->CarryInverted) [[unlikely]] {
+        AddCarryMark(Mark);
+      }
+    } else if (!EliminateDeadCode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp)) {
       // Optimiation algorithm: For each flag written...
       //
       //  If the flag has a later read (per FlagsRead), remove the flag from
@@ -4167,6 +4201,12 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           if (!Eliminated && IROp->Op == OP_APFLGFROMCOMPARE) {
             LastKeptAPFLG = CodeNode;
             LastKeptAPFLGLivePA = PreFlagsRead & (FLAG_P | FLAG_A);
+          }
+        }
+
+        if constexpr (!kDryRun) {
+          if ((Info.Write() & FLAG_C) && !CarryMarks.empty()) [[unlikely]] {
+            UpdateCarryMarks(IROp, Info, Eliminated);
           }
         }
 
