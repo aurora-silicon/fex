@@ -1057,6 +1057,21 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
       continue;
     }
 
+    // The JIT looks for pending signals before the first operation of a block that a later one jumps back to. The signal handler sees the
+    // carry there, and the block can be entered again with what the handler left.
+    const bool JumpsBack = [&]() {
+      const Ref LiveTarget = CurrentIR.GetNode(LiveTargetWrap);
+      for (auto [Other, _] : CurrentIR.GetBlocks()) {
+        if (Other == LiveTarget || Other == Block) {
+          return Other == LiveTarget;
+        }
+      }
+      return true;
+    }();
+    if (JumpsBack) {
+      continue;
+    }
+
     if (FlipCarryCond) {
       CondOp->Cond = (CondOp->Cond == CondClass::ULT) ? CondClass::UGE : CondClass::ULT;
     }
