@@ -1776,12 +1776,15 @@ TEST_CASE("Arm64ECFastLeaves - Guest entry from native code keeps the CallRetSta
   constexpr uint64_t Target = 0x0000'7FF6'1234'5678ULL;
   constexpr uint64_t OuterReturn = 0x0000'7FF6'8765'4321ULL;
   constexpr uint64_t OuterHost = 0x4242;
-  enum : uint64_t { Fallthrough = 1, Returned = 2 };
+  enum : uint64_t { Fallthrough = 1, Translated = 2, Returned = 3 };
 
   alignas(64) std::array<uint32_t, 256> Code {};
   Emitter Emit(reinterpret_cast<uint8_t*>(Code.data()), sizeof(Code));
   FEXCore::CPU::EmitArm64ECGuestEntry(Emit);
   Emit.movz(XReg::x20, Fallthrough);
+  Emit.br(XReg::x21);
+  const auto TranslatedPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(XReg::x20, Translated);
   Emit.br(XReg::x21);
   const auto ReturnedPC = Emit.GetCursorAddress<uint64_t>();
   Emit.movz(XReg::x20, Returned);
@@ -1792,6 +1795,15 @@ TEST_CASE("Arm64ECFastLeaves - Guest entry from native code keeps the CallRetSta
   auto* const Top = &CallRet[16];
   Top[0] = OuterReturn;
   Top[1] = OuterHost;
+
+  using Entry = FEXCore::LookupCache::LookupCacheEntry;
+  constexpr size_t Entries = 64;
+  alignas(16) std::array<Entry, Entries> L1 {};
+  const auto Slot = [&](uint64_t RIP) -> Entry& {
+    return L1[FEXCore::LookupCache::HashL1Index(RIP) & (Entries - 1)];
+  };
+  Frame->State.L1Pointer = reinterpret_cast<uint64_t>(L1.data());
+  Frame->State.L1Mask = (Entries - 1) * sizeof(Entry);
 
   struct Result {
     uint64_t Kind, X9, CallRetSP;
@@ -1835,6 +1847,34 @@ TEST_CASE("Arm64ECFastLeaves - Guest entry from native code keeps the CallRetSta
     CHECK(Miss.Kind == Fallthrough);
     CHECK(Miss.X9 == Target);
     CHECK(Miss.CallRetSP == reinterpret_cast<uint64_t>(Top));
+  }
+
+  SECTION("A call uses the L1 cache, except when single-stepping, for address zero, and for another address") {
+    auto& TF = Frame->State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC];
+
+    for (uint64_t RIP : {Target, Target + 1, uint64_t {0x401230}, uint64_t {0xFFFF}}) {
+      Slot(RIP).GuestCode = RIP;
+      Slot(RIP).HostCode = TranslatedPC;
+      const auto Hit = Run(true, RIP);
+      CHECK(Hit.Kind == Translated);
+      CHECK(Hit.CallRetSP == reinterpret_cast<uint64_t>(Top - 2));
+
+      TF = 1;
+      CHECK(Run(true, RIP).Kind == Fallthrough);
+      TF = 0;
+
+      Slot(RIP).GuestCode = RIP + 0x1000000;
+      const auto Miss = Run(true, RIP);
+      CHECK(Miss.Kind == Fallthrough);
+      CHECK(Miss.X9 == RIP);
+      CHECK(Miss.CallRetSP == reinterpret_cast<uint64_t>(Top - 2));
+      Slot(RIP) = {};
+    }
+
+    // What erasing an entry leaves behind
+    Slot(0).GuestCode = 0;
+    Slot(0).HostCode = TranslatedPC;
+    CHECK(Run(true, 0).Kind == Fallthrough);
   }
 }
 #endif

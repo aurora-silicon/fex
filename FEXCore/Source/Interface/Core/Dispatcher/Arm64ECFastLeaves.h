@@ -4,7 +4,10 @@
 #include <CodeEmitter/Emitter.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/MathUtils.h>
+#include "Interface/Core/LookupCache.h"
 #include "Interface/IR/IR.h"
 
 #include <cstddef>
@@ -155,6 +158,7 @@ inline void EmitArm64ECGuestEntry(ARMEmitter::Emitter& Emit) {
   constexpr auto Target = XReg::x9;
   constexpr auto IsCall = Reg::r12;
   constexpr auto CallRetSP = XReg::x17;
+  constexpr auto StateReg = XReg::x28;
   ForwardLabel l_Return;
   ForwardLabel l_Miss;
 
@@ -165,7 +169,21 @@ inline void EmitArm64ECGuestEntry(ARMEmitter::Emitter& Emit) {
   // would leave through the CPU's return predictor to the wrong address, which also spoils the prediction of all outer returns.
   // An empty entry never matches, and RET then leaves with BR, so the CPU's entry for the native call stays for the native return.
   Emit.stp<IndexType::PRE>(XReg::zr, XReg::zr, CallRetSP, -0x10);
-  (void)Emit.b(&l_Miss);
+
+  // Look in the L1 cache first, as calls in translated code do. It only holds translated guest code, so a hit needs neither the
+  // EC bitmap nor the L2 cache. Single-stepping has to take the slow path, which checks TF as well.
+  // Unused and erased entries have a guest address of zero, so a call to address zero must not use the L1 cache.
+  Emit.ldrb(WReg::w10, StateReg, offsetof(Core::CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_Miss);
+  (void)Emit.cbz(Size::i64Bit, Target.R(), &l_Miss);
+  Emit.ldp<IndexType::OFFSET>(XReg::x10, XReg::x11, StateReg, offsetof(Core::CpuStateFrame, State.L1Pointer));
+  Emit.eor(Size::i64Bit, Reg::r13, Target.R(), Target.R(), ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
+  Emit.and_(Size::i64Bit, Reg::r11, Reg::r11, Reg::r13, ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+  Emit.add(Size::i64Bit, Reg::r10, Reg::r10, Reg::r11);
+  Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x10, XReg::x10);
+  Emit.sub(Size::i64Bit, Reg::r10, Reg::r10, Target.R());
+  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_Miss);
+  Emit.br(XReg::x11);
 
   // Try to return with the call-ret stack, which also keeps it balanced.
   (void)Emit.Bind(&l_Return);
