@@ -293,7 +293,7 @@ private:
   template<bool kDryRun>
   [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
   template<bool kAPFLG>
-  Ref PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
+  Ref PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
   template<bool kAPFLG>
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
@@ -895,7 +895,8 @@ static Ref FindPairedAPFLGFromCompare(IRListView& CurrentIR, Ref CodeNode, IROp_
 }
 
 template<bool kAPFLG>
-Ref DeadFlagCalculationEliminination::PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp) {
+Ref DeadFlagCalculationEliminination::PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp,
+                                                           uint32_t LiveFlags) {
   if (IROp->Size != OpSize::i8Bit && IROp->Size != OpSize::i16Bit) {
     return nullptr;
   }
@@ -912,9 +913,46 @@ Ref DeadFlagCalculationEliminination::PromoteNarrowSubNZCV(IREmitter* IREmit, IR
 
   bool CanInlineSrc2Imm = false;
   uint64_t MaskedSrc2Imm = 0;
-  if (Src1IsRealGPR && Src2Header->Op == OP_CONSTANT) {
-    MaskedSrc2Imm = Src2Header->C<IR::IROp_Constant>()->Constant & Mask;
+  if (Src1IsRealGPR && (Src2Header->Op == OP_CONSTANT || Src2Header->Op == OP_INLINECONSTANT)) {
+    MaskedSrc2Imm =
+      (Src2Header->Op == OP_CONSTANT ? Src2Header->C<IR::IROp_Constant>()->Constant : Src2Header->C<IR::IROp_InlineConstant>()->Constant) & Mask;
     CanInlineSrc2Imm = ARMEmitter::IsImmAddSub(MaskedSrc2Imm);
+  }
+
+  if (LiveFlags & (FLAG_N | FLAG_V)) {
+    // A 32-bit compare of zero-extended values gets N and V wrong, except V of
+    // a compare with zero, which never overflows.
+    if (!CanInlineSrc2Imm || MaskedSrc2Imm != 0) {
+      return nullptr;
+    }
+
+    if (LiveFlags & FLAG_N) {
+      IREmit->SetWriteCursorBefore(CodeNode);
+
+      if (!PairedAPFLG) {
+        // Shift the sign bit in place and compare that with zero.
+        if (Src2Header->Op != OP_INLINECONSTANT) {
+          Ref Zero = IREmit->_InlineConstant(0);
+          IREmit->ReplaceNodeArgument(CodeNode, 1, Zero);
+        }
+        return nullptr;
+      }
+
+      // PF/AF are live too, and need the unshifted value. That compare has
+      // everything but N, which is the top bit of the narrow value.
+      Ref Src1Node = CurrentIR.GetNode(IROp->Args[0]);
+      if (!Src1Zext) {
+        Src1Node = IREmit->_Bfe(OpSize::i32Bit, Bits, 0, Src1Node);
+      }
+      Ref Zero = IREmit->_InlineConstant(0);
+      IROp->Size = OpSize::i32Bit;
+      IREmit->ReplaceNodeArgument(CodeNode, 0, Src1Node);
+      IREmit->ReplaceNodeArgument(CodeNode, 1, Zero);
+      IREmit->SetWriteCursor(CodeNode);
+      IREmit->_RmifNZCV(Src1Node, Bits - 4, FLAG_N);
+      IREmit->Remove(PairedAPFLG);
+      return PairedAPFLG;
+    }
   }
 
   // Case 1: Src1 is already zero-extended and Src2 is either zero-extended or
@@ -2704,8 +2742,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         }
 
         if constexpr (!kDryRun) {
-          if (!Eliminated && IROp->Op == OP_SUBNZCV && IROp->Size < OpSize::i32Bit && !(PreFlagsRead & (FLAG_N | FLAG_V))) {
-            if (Ref RemovedAPFLG = PromoteNarrowSubNZCV<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp)) {
+          if (!Eliminated && IROp->Op == OP_SUBNZCV && IROp->Size < OpSize::i32Bit) {
+            if (Ref RemovedAPFLG = PromoteNarrowSubNZCV<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp, PreFlagsRead)) {
               LiveFlags |= (RemovedAPFLG == LastKeptAPFLG) ? LastKeptAPFLGLivePA : (FLAG_P | FLAG_A);
               if (RemovedAPFLG == LastKeptAPFLG) {
                 LastKeptAPFLG = nullptr;

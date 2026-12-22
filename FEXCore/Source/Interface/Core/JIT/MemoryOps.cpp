@@ -578,6 +578,19 @@ DEF_OP(StoreAPFLG) {
   // in the low bits, the sum has bit 4 = AF (the carry out of bit 3), and a
   // low byte of even parity exactly when PF is set.
   mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
+
+  if ((Op->Mask & 2) && IsInlineConstant(Op->AF)) {
+    // AF = 0: a compare of !PF with zero borrows nothing, and 0/1 has even/odd parity.
+    auto PFInv = GetReg(Op->PF);
+    if (!(Op->Mask & 4)) {
+      eor(ARMEmitter::Size::i32Bit, TMP2, PFInv, 1);
+      PFInv = TMP2;
+    }
+    cmp(ARMEmitter::Size::i32Bit, PFInv, 0);
+    rmif(TMP1, 28, 0xf);
+    return;
+  }
+
   ARMEmitter::Register PF = TMP2;
   ARMEmitter::Register AF = TMP3;
   if (Op->Mask & 1) {

@@ -67,6 +67,10 @@ DEF_BINOP_WITH_CONSTANT(Lshr, lsrv, lsr)
 DEF_BINOP_WITH_CONSTANT(Ror, rorv, ror)
 
 DEF_OP(Constant) {
+  if (std::exchange(ZeroWrittenBySub, nullptr) == Node) {
+    return;
+  }
+
   auto Op = IROp->C<IR::IROp_Constant>();
   auto Dst = GetReg(Node);
 
@@ -305,10 +309,26 @@ DEF_OP(SubNZCV) {
 
   uint64_t Const;
   if (IsInlineConstant(Op->Src2, &Const)) {
-    LOGMAN_THROW_A_FMT(OpSize >= IR::OpSize::i32Bit, "Constant not allowed here");
     if (IsInlineConstant(Op->Src1)) {
+      LOGMAN_THROW_A_FMT(OpSize >= IR::OpSize::i32Bit, "Constant not allowed here");
       LOGMAN_THROW_A_FMT(Const == 0, "Only zero inline constant supported when both SubNZCV sources are inline constants");
-      cmp(EmitSize, GetZeroableReg(Op->Src1), ARMEmitter::Reg::zr);
+
+      // `xor reg, reg` with live flags: the zero for reg follows, so write it here too.
+      const auto NextNode = IR->GetNode(Node->Header.Next);
+      const auto NextOp = IR->GetOp<IR::IROp_Header>(NextNode);
+      auto Dst = ARMEmitter::Reg::zr;
+      if (NextOp->Op == IR::OP_CONSTANT) {
+        const auto Zero = NextOp->C<IR::IROp_Constant>();
+        if (Zero->Constant == 0 && Zero->Pad == IR::ConstPad::NoPad) {
+          ZeroWrittenBySub = NextNode;
+          Dst = GetReg(NextNode);
+        }
+      }
+      subs(EmitSize, Dst, GetZeroableReg(Op->Src1), ARMEmitter::Reg::zr);
+    } else if (OpSize < IR::OpSize::i32Bit) {
+      LOGMAN_THROW_A_FMT(Const == 0, "Only zero inline constant supported for narrow SubNZCV");
+      lsl(ARMEmitter::Size::i32Bit, TMP1, GetReg(Op->Src1), 32 - IR::OpSizeAsBits(OpSize));
+      cmp(EmitSize, TMP1, 0);
     } else {
       cmp(EmitSize, GetReg(Op->Src1), Const);
     }

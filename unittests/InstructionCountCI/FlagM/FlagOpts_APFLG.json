@@ -16,7 +16,7 @@
   "Instructions": {
     "APFLG cmp -1; je": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "x86Insts": [
         "cmp eax, -1",
         "je .t",
@@ -26,13 +26,12 @@
       "ExpectedArm64ASM": [
         "cmn w4, #0x1 (1)",
         "b.eq #+0x4",
-        "cmp wzr, wzr",
-        "mov w7, #0x0"
+        "negs w7, wzr"
       ]
     },
     "APFLG add -1; jnz": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "x86Insts": [
         "add eax, -1",
         "jnz .t",
@@ -42,8 +41,7 @@
       "ExpectedArm64ASM": [
         "subs w4, w4, #0x1 (1)",
         "b.ne #+0x4",
-        "cmp wzr, wzr",
-        "mov w7, #0x0"
+        "negs w7, wzr"
       ]
     },
     "APFLG add rsp, -0x20": {
@@ -69,15 +67,14 @@
     },
     "APFLG add eax, -1 (flags dead)": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "x86Insts": [
         "add eax, -1",
         "xor ecx, ecx"
       ],
       "ExpectedArm64ASM": [
         "sub w4, w4, #0x1 (1)",
-        "cmp wzr, wzr",
-        "mov w7, #0x0"
+        "negs w7, wzr"
       ]
     },
     "APFLG add eax, -1; lahf (must not fold)": {
@@ -150,7 +147,7 @@
     },
     "APFLG add eax, INT32_MIN (must not fold)": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "x86Insts": [
         "add eax, -2147483648",
         "xor ecx, ecx"
@@ -158,8 +155,114 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80000000",
         "add w4, w4, w20",
-        "cmp wzr, wzr",
-        "mov w7, #0x0"
+        "negs w7, wzr"
+      ]
+    },
+    "APFLG xor reg, reg (all flags live)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "xor eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "negs w4, wzr"
+      ]
+    },
+    "APFLG xor edx, edx; div (upper half stays folded)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "xor edx, edx",
+        "div ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "negs w5, wzr",
+        "udiv w20, w4, w7",
+        "msub w5, w20, w7, w4",
+        "mov x4, x20"
+      ]
+    },
+    "APFLG shr 3 (all flags live)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "shr eax, 3"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x20, x4, #0x4",
+        "lsr w4, w4, #3",
+        "cmp w4, #0x0 (0)",
+        "rmif x20, #1, #nzCv"
+      ]
+    },
+    "APFLG shr 1 (all flags live)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "shr eax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x20, x4, #0x1",
+        "lsr w4, w4, #1",
+        "cmp w4, #0x0 (0)",
+        "rmif x20, #63, #nzCv",
+        "rmif x20, #31, #nzcV"
+      ]
+    },
+    "APFLG sar 3 (all flags live)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "sar rax, 3"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x20, x4, #0x4",
+        "asr x4, x4, #3",
+        "cmp x4, #0x0 (0)",
+        "rmif x20, #1, #nzCv"
+      ]
+    },
+    "APFLG shr 3 (flags dead)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "shr eax, 3",
+        "test eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "lsr w4, w4, #3",
+        "cmp w4, #0x0 (0)"
+      ]
+    },
+    "APFLG ucomiss (all flags live)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "cset x20, vc",
+        "axflag",
+        "mrs x0, nzcv",
+        "cmp w20, #0x0 (0)",
+        "rmif x0, #28, #NZCV"
+      ]
+    },
+    "APFLG ucomiss; jp": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "jp .t",
+        "nop",
+        ".t: test eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "cset x20, vc",
+        "tbz w20, #0, #+0x4",
+        "cmp w4, #0x0 (0)"
       ]
     }
   }

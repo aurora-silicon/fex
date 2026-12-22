@@ -1931,7 +1931,13 @@ private:
   // Put dirty PF/AF into host NZCV; the host copy of NZCV is current.
   void StoreLazyPFAF() {
     if (LazyPFDirty || LazyAFDirty) {
-      _StoreAPFLG(LazyPFDirty ? LazyPF : Invalid(), LazyAFDirty ? LazyAF : Invalid(), (LazyPFDirty ? 1 : 0) | (LazyAFDirty ? 2 : 0));
+      uint64_t AF {};
+      if (LazyPFDirty && LazyAFDirty && IsValueConstant(WrapNode(LazyAF), &AF) && AF == 0) {
+        // COMISS and friends: with AF = 0 the host needs !PF, which the producer often has.
+        _StoreAPFLG(LazyPFInv ? LazyPFInv : LazyPF, _InlineConstant(0), LazyPFInv ? 7 : 3);
+      } else {
+        _StoreAPFLG(LazyPFDirty ? LazyPF : Invalid(), LazyAFDirty ? LazyAF : Invalid(), (LazyPFDirty ? 1 : 0) | (LazyAFDirty ? 2 : 0));
+      }
       LazyPFDirty = false;
       LazyAFDirty = false;
     }
@@ -2815,10 +2821,15 @@ private:
   void CalculateFlags_UMUL(Ref High);
   void CalculateFlags_Logical(IR::OpSize SrcSize, Ref Res);
   void CalculateFlags_ShiftLeftImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift, bool DoubleWide = false);
-  void CalculateFlags_ShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift);
+  // Src with the last bit an immediate right shift moves out inverted, or nullptr if there is
+  // no use for it. Emitted ahead of the shift, it is the last use of Src besides the shift, so
+  // the result can go straight to the destination register.
+  Ref InvertedCFForShiftRight(IR::OpSize SrcSize, Ref Src, uint64_t Shift);
+  void SetCFForShiftRight(Ref Src1, uint64_t Shift, Ref InvertedCF);
+  void CalculateFlags_ShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift, Ref InvertedCF = nullptr);
   void CalculateFlags_ShiftRightDoubleImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift);
-  void CalculateFlags_ShiftRightImmediateCommon(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift);
-  void CalculateFlags_SignShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift);
+  void CalculateFlags_ShiftRightImmediateCommon(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift, Ref InvertedCF = nullptr);
+  void CalculateFlags_SignShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift, Ref InvertedCF = nullptr);
   void CalculateFlags_ZCNT(IR::OpSize SrcSize, Ref Result);
   /**  @} */
 

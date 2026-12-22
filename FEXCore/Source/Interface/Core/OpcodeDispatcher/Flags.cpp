@@ -593,16 +593,33 @@ void OpDispatchBuilder::CalculateFlags_ShiftLeftImmediate(IR::OpSize SrcSize, Re
   }
 }
 
-void OpDispatchBuilder::CalculateFlags_SignShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift) {
+Ref OpDispatchBuilder::InvertedCFForShiftRight(IR::OpSize SrcSize, Ref Src, uint64_t Shift) {
+  // 8/16-bit results are inserted into the destination, and without APFLG the
+  // PF copy needs a register for the result anyway: nothing to save there.
+  if (!APFLG() || Shift == 0 || SrcSize < OpSize::i32Bit) {
+    return nullptr;
+  }
+
+  return _Xor(OpSize::i64Bit, Src, _InlineConstant(1ull << (Shift - 1)));
+}
+
+void OpDispatchBuilder::SetCFForShiftRight(Ref Src1, uint64_t Shift, Ref InvertedCF) {
+  // Extract the last bit shifted out in to CF
+  if (InvertedCF) {
+    SetCFInverted(InvertedCF, Shift - 1, true);
+  } else {
+    SetCFDirect(Src1, Shift - 1, true);
+  }
+}
+
+void OpDispatchBuilder::CalculateFlags_SignShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift, Ref InvertedCF) {
   // No flags changed if shift is zero
   if (Shift == 0) {
     return;
   }
 
   SetNZ_ZeroCV(SrcSize, Res);
-
-  // Extract the last bit shifted in to CF
-  SetCFDirect(Src1, Shift - 1, true);
+  SetCFForShiftRight(Src1, Shift, InvertedCF);
 
   CalculatePFAFFromHost(Res);
   InvalidateAF();
@@ -613,32 +630,30 @@ void OpDispatchBuilder::CalculateFlags_SignShiftRightImmediate(IR::OpSize SrcSiz
   // already zeroed there's nothing to do here.
 }
 
-void OpDispatchBuilder::CalculateFlags_ShiftRightImmediateCommon(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift) {
+void OpDispatchBuilder::CalculateFlags_ShiftRightImmediateCommon(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift, Ref InvertedCF) {
   // Set SF and PF. Clobbers OF, but OF only defined for Shift = 1 where it is
   // set below.
   SetNZ_ZeroCV(SrcSize, Res);
-
-  // Extract the last bit shifted in to CF
-  SetCFDirect(Src1, Shift - 1, true);
+  SetCFForShiftRight(Src1, Shift, InvertedCF);
 
   CalculatePFAFFromHost(Res);
   InvalidateAF();
 }
 
-void OpDispatchBuilder::CalculateFlags_ShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift) {
+void OpDispatchBuilder::CalculateFlags_ShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift, Ref InvertedCF) {
   // No flags changed if shift is zero
   if (Shift == 0) {
     return;
   }
 
-  CalculateFlags_ShiftRightImmediateCommon(SrcSize, Res, Src1, Shift);
+  CalculateFlags_ShiftRightImmediateCommon(SrcSize, Res, Src1, Shift, InvertedCF);
 
   // OF
   {
     // Only defined when Shift is 1 else undefined
-    // Is set to the MSB of the original value
+    // Is set to the MSB of the original value, which InvertedCF keeps (it flips bit 0).
     if (Shift == 1) {
-      SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(Src1, IR::OpSizeAsBits(SrcSize) - 1, true);
+      SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(InvertedCF ? InvertedCF : Src1, IR::OpSizeAsBits(SrcSize) - 1, true);
     }
   }
 }
