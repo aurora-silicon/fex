@@ -22,11 +22,13 @@ class LoopHeaderAnalysis final {
 public:
   void Reset(uint32_t BlockCount) {
     Blocks.assign(BlockCount, Block {});
+    HasBackwardEdge = false;
   }
 
   void AddEdge(uint32_t From, uint32_t To) {
     auto& Source = Blocks[From];
     Source.Successors[Source.NumSuccessors++] = To;
+    HasBackwardEdge |= To <= From;
   }
 
   void SetAlwaysChecked(uint32_t ID, bool AlwaysChecked) {
@@ -41,7 +43,8 @@ public:
   // Needs a call for each block that can be entered from outside, after all edges are known.
   // Start with the one that is entered first, otherwise a loop may be entered in its middle and the check ends up there.
   void Walk(uint32_t Start) {
-    if (Blocks[Start].State != WalkState::New) {
+    // Every cycle has an edge to a block with the same or a lower ID. Without one there is nothing to find.
+    if (!HasBackwardEdge || Blocks[Start].State != WalkState::New) {
       return;
     }
 
@@ -95,6 +98,7 @@ private:
 
   fextl::vector<Block> Blocks;
   fextl::vector<uint32_t> Path;
+  bool HasBackwardEdge {};
 };
 
 } // namespace FEXCore::CPU
