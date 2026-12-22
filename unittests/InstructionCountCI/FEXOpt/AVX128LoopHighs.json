@@ -1,0 +1,179 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 69
+  },
+  "Comment": [
+    "Without 256-bit SVE the upper halves of YMM registers live in the context. A loop has to keep them in host registers: no",
+    "[x28] accesses between the target of the backwards branch and the branch, loads in front of it, and stores only after it."
+  ],
+  "Instructions": {
+    "Accumulate": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 18,
+      "x86Insts": [
+        "vxorps xmm0, xmm0, xmm0",
+        "again:",
+        "vmovaps ymm1, [rcx + rdx]",
+        "vfmadd231ps ymm0, ymm1, [rcx + rsi]",
+        "add rcx, 32",
+        "cmp rcx, rdi",
+        "jb again",
+        "vextractf128 xmm1, ymm0, 1",
+        "vaddps xmm0, xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v16.2d, #0x0",
+        "stp xzr, xzr, [x28, #192]",
+        "ldr q15, [x28, #192]",
+        "add x20, x7, x5",
+        "ldp q17, q2, [x20]",
+        "add x20, x7, x10",
+        "ldp q3, q4, [x20]",
+        "fmla v16.4s, v17.4s, v3.4s",
+        "fmla v15.4s, v2.4s, v4.4s",
+        "add x7, x7, #0x20 (32)",
+        "eor x27, x7, x11",
+        "subs x26, x7, x11",
+        "b.lo #-0x24",
+        "str q15, [x28, #192]",
+        "ldr q17, [x28, #192]",
+        "movi v2.2d, #0x0",
+        "fadd v16.4s, v16.4s, v17.4s",
+        "stp q2, q2, [x28, #192]"
+      ]
+    },
+    "Copy": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "again:",
+        "vmovups ymm0, [rsi + rax]",
+        "vmovups ymm1, [rsi + rax + 32]",
+        "vmovups [rdi + rax], ymm0",
+        "vmovups [rdi + rax + 32], ymm1",
+        "add rax, 64",
+        "cmp rax, rdx",
+        "jb again"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q15, q14, [x28, #192]",
+        "add x20, x10, x4",
+        "ldp q16, q15, [x20]",
+        "ldp q17, q14, [x20, #32]",
+        "add x20, x11, x4",
+        "stp q16, q15, [x20]",
+        "stp q17, q14, [x20, #32]",
+        "add x4, x4, #0x40 (64)",
+        "eor x27, x4, x5",
+        "subs x26, x4, x5",
+        "b.lo #-0x24",
+        "stp q15, q14, [x28, #192]"
+      ]
+    },
+    "Scalar instructions clear the upper halves once": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "again:",
+        "vmovss xmm3, [rsi + rax * 4]",
+        "vsubss xmm3, xmm3, xmm4",
+        "vmulss xmm5, xmm3, xmm3",
+        "vaddss xmm0, xmm0, xmm5",
+        "inc rax",
+        "cmp rax, rdx",
+        "jb again"
+      ],
+      "ExpectedArm64ASM": [
+        "stp xzr, xzr, [x28, #192]",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #272]",
+        "ldr s19, [x10, x4, sxtx #2]",
+        "fsub s19, s19, s20",
+        "fmul s21, s19, s19",
+        "fadd s0, s16, s21",
+        "mov v16.s[0], v0.s[0]",
+        "add x4, x4, #0x1 (1)",
+        "eor x27, x4, x5",
+        "subs x26, x4, x5",
+        "b.lo #-0x20"
+      ]
+    },
+    "Nested loops": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 19,
+      "x86Insts": [
+        "outer:",
+        "mov ecx, 4",
+        "inner:",
+        "vpaddd ymm0, ymm0, [rsi + rcx * 8]",
+        "dec ecx",
+        "jnz inner",
+        "vpslld ymm0, ymm0, 1",
+        "dec edx",
+        "jnz outer"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q15, [x28, #192]",
+        "mov w7, #0x4",
+        "add x20, x10, x7, lsl #3",
+        "ldp q2, q3, [x20]",
+        "add v16.4s, v16.4s, v2.4s",
+        "add v15.4s, v15.4s, v3.4s",
+        "cset x20, hs",
+        "subs w7, w7, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "b.ne #-0x1c",
+        "shl v16.4s, v16.4s, #1",
+        "shl v15.4s, v15.4s, #1",
+        "cset x20, hs",
+        "subs w26, w5, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "mov x27, x5",
+        "mov x5, x26",
+        "b.ne #-0x40",
+        "str q15, [x28, #192]"
+      ]
+    },
+    "No store after the loop for what gets overwritten": {
+      "x86InstructionCount": 7,
+      "ExpectedInstructionCount": 18,
+      "x86Insts": [
+        "again:",
+        "vpaddd ymm0, ymm0, ymm1",
+        "vpxor ymm2, ymm2, ymm0",
+        "dec ecx",
+        "jnz again",
+        "vmovdqa ymm0, ymm2",
+        "vpxor xmm2, xmm2, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q15, q14, [x28, #192]",
+        "ldr q13, [x28, #224]",
+        "add v16.4s, v16.4s, v17.4s",
+        "add v15.4s, v15.4s, v14.4s",
+        "eor v18.16b, v18.16b, v16.16b",
+        "eor v13.16b, v13.16b, v15.16b",
+        "cset x20, hs",
+        "subs w26, w7, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "mov x27, x7",
+        "mov x7, x26",
+        "b.ne #-0x24",
+        "str q13, [x28, #224]",
+        "ldr q2, [x28, #224]",
+        "mov v16.16b, v18.16b",
+        "movi v18.2d, #0x0",
+        "stp xzr, xzr, [x28, #224]",
+        "str q2, [x28, #192]"
+      ]
+    }
+  }
+}
