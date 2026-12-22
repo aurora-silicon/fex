@@ -11,7 +11,10 @@ struct HostFeatures;
 namespace FEXCore::IR {
 class Pass;
 
-fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG, bool CSSC = false, bool SHA3 = false);
+fextl::unique_ptr<Pass> CreateAtomicConstantFoldPass();
+fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG, bool CSSC = false, bool SHA3 = false, bool AFP = false,
+                                                               bool SVE256 = false);
+fextl::unique_ptr<Pass> CreatePartialRegisterBfiEliminationPass();
 fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID);
 fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize);
 

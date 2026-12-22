@@ -505,3 +505,255 @@ TEST_CASE("RFCE - OptimizeParity handles single-block fast path and multi-block 
     CHECK(HasParity);
   }
 }
+
+TEST_CASE("RFCE - FoldScalarZeroInsert does not delete live VZero store when earlier non-zero load is elided") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x60000, 0, 0, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  // Build the 6-step sequence on FPR 0:
+  //   S1(non-zero zero-upper scalar) -> L1 -> S2(VZero) -> L2 -> VInsElement(L1, src) -> S3
+  // Eliding L1 in VInsElement(L1, src) must NOT decrement S2's read count, so S2
+  // (still read by L2) must remain in the IR after S3 overwrites FPR 0.
+  Ref GPR0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i32Bit);
+  Ref NonZeroScalar = IREmit._Float_FromGPR_S(OpSize::i32Bit, OpSize::i32Bit, GPR0);
+  Ref S1 = IREmit._StoreRegister(NonZeroScalar, OpSize::i128Bit);
+  S1->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+
+  Ref L1 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+
+  Ref VZero = IREmit._LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+  Ref S2 = IREmit._StoreRegister(VZero, OpSize::i128Bit);
+  S2->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+
+  Ref L2 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+
+  Ref GPR1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i32Bit);
+  Ref SrcScalar = IREmit._Float_FromGPR_S(OpSize::i32Bit, OpSize::i32Bit, GPR1);
+  Ref Ins = IREmit._VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 0, L1, SrcScalar);
+
+  // S3 overwrites FPR 0 with Ins; L2 is kept live by storing it to FPR 1.
+  Ref S3 = IREmit._StoreRegister(Ins, OpSize::i128Bit);
+  S3->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+
+  Ref KeepL2 = IREmit._StoreRegister(L2, OpSize::i128Bit);
+  KeepL2->Reg = PhysicalRegister(RegClass::FPRFixed, 1).Raw;
+
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, /*AFP=*/false, /*SVE256=*/false);
+  Pass->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool FoundS2 = false;
+  bool FoundVInsElement = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    if (CodeNode == S2) {
+      FoundS2 = true;
+    }
+    if (IROp->Op == OP_VINSELEMENT) {
+      FoundVInsElement = true;
+    }
+  }
+
+  // VInsElement(L1, SrcScalar) was elided, and S2 (live via L2) MUST NOT be deleted.
+  CHECK_FALSE(FoundVInsElement);
+  CHECK(FoundS2);
+}
+
+TEST_CASE("RFCE - FoldShiftedALU does not fold Add(L1, L2) across intervening StoreRegister to same GPR") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x61000, 0, 0, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  // L1 reads GPR 0, then GPR 0 is overwritten with GPR 1, then L2 reads GPR 0 again.
+  // Add(L1, L2) is NOT 2 * L1 and must NOT be folded into AddShift(..., LSL #1).
+  Ref L1 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+  Ref OverwriteR0 = IREmit._StoreRegister(R1, OpSize::i64Bit);
+  OverwriteR0->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+  Ref L2 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+
+  Ref Sum = IREmit._Add(OpSize::i64Bit, L1, L2);
+  Ref R2 = IREmit._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
+  Ref Final = IREmit._Add(OpSize::i64Bit, R2, Sum);
+  Ref Out = IREmit._StoreRegister(Final, OpSize::i64Bit);
+  Out->Reg = PhysicalRegister(RegClass::GPRFixed, 3).Raw;
+
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, /*AFP=*/false, /*SVE256=*/false);
+  Pass->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool FoundAddShift = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    if (IROp->Op == OP_ADDSHIFT) {
+      FoundAddShift = true;
+    }
+  }
+  CHECK_FALSE(FoundAddShift);
+}
+
+TEST_CASE("RFCE - FoldScalarZeroInsert respects FEAT_AFP (FPCR.NEP) for 1-input scalar ops") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  auto PassAFP = CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, /*AFP=*/true, /*SVE256=*/false);
+
+  // 1. OP_VSTOFGPRINSERT must NOT be rewritten to OP_FLOAT_FROMGPR_S under AFP, and VZero store must stay.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x62000, 0, 0, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref VZero = IREmit._LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+    Ref S0 = IREmit._StoreRegister(VZero, OpSize::i128Bit);
+    S0->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    Ref L0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+    Ref G0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref Cvt = IREmit._VSToFGPRInsert(OpSize::i128Bit, OpSize::i64Bit, OpSize::i64Bit, L0, G0, false);
+    Ref S1 = IREmit._StoreRegister(Cvt, OpSize::i128Bit);
+    S1->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    PassAFP->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasInsert = false;
+    bool HasBareFromGPR = false;
+    bool HasZeroStore = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      HasInsert |= (IROp->Op == OP_VSTOFGPRINSERT);
+      HasBareFromGPR |= (IROp->Op == OP_FLOAT_FROMGPR_S);
+      HasZeroStore |= (CodeNode == S0);
+    }
+    CHECK(HasInsert);
+    CHECK_FALSE(HasBareFromGPR);
+    CHECK(HasZeroStore);
+  }
+
+  // 2. OP_VSTOFVECTORINSERT must NOT be rewritten to OP_VECTOR_STOF under AFP even if Vector2 is zero-upper.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x62100, 0, 0, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref VZero = IREmit._LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+    Ref S0 = IREmit._StoreRegister(VZero, OpSize::i128Bit);
+    S0->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    Ref L0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+    Ref G0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i32Bit);
+    Ref ZeroUpperSrc = IREmit._VCastFromGPR(OpSize::i32Bit, OpSize::i32Bit, G0);
+    Ref Cvt = IREmit._VSToFVectorInsert(OpSize::i128Bit, OpSize::i32Bit, OpSize::i32Bit, L0, ZeroUpperSrc, false, false);
+    Ref S1 = IREmit._StoreRegister(Cvt, OpSize::i128Bit);
+    S1->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    PassAFP->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasInsert = false;
+    bool HasBareSToF = false;
+    bool HasZeroStore = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      HasInsert |= (IROp->Op == OP_VSTOFVECTORINSERT);
+      HasBareSToF |= (IROp->Op == OP_VECTOR_STOF);
+      HasZeroStore |= (CodeNode == S0);
+    }
+    CHECK(HasInsert);
+    CHECK_FALSE(HasBareSToF);
+    CHECK(HasZeroStore);
+  }
+
+  // 3. OP_FLOAT_FROMGPR_S, scalar OP_VECTOR_STOF, OP_FLOAT_FTOF, and scalar OP_VFSQRT must NOT
+  //    be marked zero-upper under AFP (so VInsElement(VZero, op) must NOT be elided).
+  for (int Kind = 0; Kind < 4; ++Kind) {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x62200 + Kind * 0x100, 0, 0, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref VZero = IREmit._LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+    Ref G0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i32Bit);
+    Ref ZeroUpperVec = IREmit._VCastFromGPR(OpSize::i32Bit, OpSize::i32Bit, G0);
+    Ref Producer = nullptr;
+    if (Kind == 0) {
+      Producer = IREmit._Float_FromGPR_S(OpSize::i32Bit, OpSize::i32Bit, G0);
+    } else if (Kind == 1) {
+      Producer = IREmit._Vector_SToF(OpSize::i32Bit, OpSize::i32Bit, ZeroUpperVec);
+    } else if (Kind == 2) {
+      Producer = IREmit._Float_FToF(OpSize::i32Bit, OpSize::i64Bit, ZeroUpperVec);
+    } else {
+      Producer = IREmit._VFSqrt(OpSize::i32Bit, OpSize::i32Bit, ZeroUpperVec);
+    }
+    Ref Ins = IREmit._VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 0, VZero, Producer);
+    Ref S1 = IREmit._StoreRegister(Ins, OpSize::i128Bit);
+    S1->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    PassAFP->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasVInsElement = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      HasVInsElement |= (IROp->Op == OP_VINSELEMENT);
+    }
+    CHECK(HasVInsElement);
+  }
+
+  // 4. Positive control under AFP: OP_VCASTFROMGPR and scalar FPR OP_LOADMEM always zero [127:esize],
+  //    so VInsElement(VZero, ...) still folds cleanly.
+  for (int Kind = 0; Kind < 2; ++Kind) {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x62800 + Kind * 0x100, 0, 0, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref VZero = IREmit._LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+    Ref G0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref Producer = Kind == 0
+                     ? Ref(IREmit._VCastFromGPR(OpSize::i32Bit, OpSize::i32Bit, G0))
+                     : Ref(IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, G0, OpSize::i32Bit));
+    Ref Ins = IREmit._VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 0, VZero, Producer);
+    Ref S1 = IREmit._StoreRegister(Ins, OpSize::i128Bit);
+    S1->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    PassAFP->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasVInsElement = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      HasVInsElement |= (IROp->Op == OP_VINSELEMENT);
+    }
+    CHECK_FALSE(HasVInsElement);
+  }
+}

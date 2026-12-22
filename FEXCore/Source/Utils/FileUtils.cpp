@@ -8,6 +8,7 @@
 #ifndef _WIN32
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #else
 #include <windows.h>
@@ -32,6 +33,17 @@ static inline bool unlinkat(int fd, const char* path, bool dir) {
   return true;
 }
 
+static bool ResolveIsDir(int dir_fd, const struct dirent* path_dirent) {
+  if (path_dirent->d_type == DT_DIR) {
+    return true;
+  }
+  if (path_dirent->d_type != DT_UNKNOWN) {
+    return false;
+  }
+  struct stat st {};
+  return ::fstatat(dir_fd, path_dirent->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
+}
+
 static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
   // Don't follow symlinks and ensure it closes on exec.
   constexpr int DIR_FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
@@ -42,12 +54,14 @@ static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
       // Probably raced something. Non-error.
       return true;
     }
+    return false;
   }
 
   // Walk the directory listing.
   bool Result = true;
   // Four pages arbitrary chosen to be a balance between NFS wanting to return data in page-size granules and
   // local filesystems returning arbitrary sizes.
+  constexpr size_t MAX_DIRENT_SIZE = 16ULL * 1024 * 1024;
   size_t dirent_size = 4096 * 4;
   uint8_t* dirent_buffer = reinterpret_cast<uint8_t*>(FEXCore::Allocator::malloc(dirent_size));
 
@@ -61,7 +75,10 @@ static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
     ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
 
     if (read == -1) {
-      if (errno == EINVAL) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EINVAL && dirent_size < MAX_DIRENT_SIZE) {
         // Buffer too small? Scale and try again.
         dirent_size *= 2;
         FEXCore::Allocator::free(dirent_buffer);
@@ -85,8 +102,12 @@ static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
       break;
     }
 
-    for (size_t dirent_offset = 0; dirent_offset < read;) {
+    for (size_t dirent_offset = 0; dirent_offset < static_cast<size_t>(read);) {
       auto path_dirent = reinterpret_cast<const struct dirent*>(dirent_buffer + dirent_offset);
+      if (path_dirent->d_reclen == 0) {
+        Result = false;
+        goto end;
+      }
       std::string_view path_name_view = path_dirent->d_name;
 
       if (path_name_view == "." || path_name_view == "..") {
@@ -95,7 +116,8 @@ static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
         continue;
       }
 
-      if (path_dirent->d_type == DT_DIR) {
+      const bool is_dir = ResolveIsDir(dir_fd, path_dirent);
+      if (is_dir) {
         // Recurse directories as we find them and remove them.
         if (!RecursiveRemoveDirectory(dir_fd, path_dirent->d_name)) {
           Result = false;
@@ -104,7 +126,7 @@ static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
       }
 
       // Remove anything possible.
-      if (!unlinkat(dir_fd, path_dirent->d_name, path_dirent->d_type == DT_DIR)) {
+      if (!unlinkat(dir_fd, path_dirent->d_name, is_dir)) {
         // Couldn't unlink the file for some reason.
         LogMan::Msg::IFmt("Failed to remove file: {}", path_name_view);
         Result = false;
@@ -135,13 +157,11 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
   constexpr int DIR_FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
   int dir_fd = ::openat(AT_FDCWD, fextl::string(Directory).c_str(), DIR_FLAGS);
   if (dir_fd == -1) {
-    if (errno == ENOENT) {
-      // Probably raced something. Non-error.
-      return;
-    }
+    return;
   }
   // Four pages arbitrary chosen to be a balance between NFS wanting to return data in page-size granules and
   // local filesystems returning arbitrary sizes.
+  constexpr size_t MAX_DIRENT_SIZE = 16ULL * 1024 * 1024;
   size_t dirent_size = 4096 * 4;
   uint8_t* dirent_buffer = reinterpret_cast<uint8_t*>(FEXCore::Allocator::malloc(dirent_size));
 
@@ -154,7 +174,10 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
     ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
 
     if (read == -1) {
-      if (errno == EINVAL) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EINVAL && dirent_size < MAX_DIRENT_SIZE) {
         // Buffer too small? Scale and try again.
         dirent_size *= 2;
         FEXCore::Allocator::free(dirent_buffer);
@@ -176,8 +199,11 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
       break;
     }
 
-    for (size_t dirent_offset = 0; dirent_offset < read;) {
+    for (size_t dirent_offset = 0; dirent_offset < static_cast<size_t>(read);) {
       auto path_dirent = reinterpret_cast<const struct dirent*>(dirent_buffer + dirent_offset);
+      if (path_dirent->d_reclen == 0) {
+        goto end;
+      }
       std::string_view path_name_view = path_dirent->d_name;
 
       if (path_name_view == "." || path_name_view == "..") {
@@ -186,7 +212,7 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
         continue;
       }
 
-      Callback(path_name_view, path_dirent->d_type == DT_DIR, user_data);
+      Callback(path_name_view, ResolveIsDir(dir_fd, path_dirent), user_data);
 
       // dirent is a VLA so we need to increment by reported size.
       dirent_offset += path_dirent->d_reclen;
@@ -246,6 +272,7 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
   }
 
   BOOLEAN FirstQuery = TRUE;
+  constexpr size_t MAX_DIRENT_SIZE = 16ULL * 1024 * 1024;
   size_t dirent_size = 4096 * 4;
   uint8_t* dirent_buffer = reinterpret_cast<uint8_t*>(FEXCore::Allocator::malloc(dirent_size));
 
@@ -259,11 +286,10 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
                                   nullptr, // Event
                                   nullptr, // ApcRoutine
                                   nullptr, // ApcContext
-                                  &io, dirent_buffer, dirent_size, FileDirectoryInformation,
+                                  &io, dirent_buffer, static_cast<ULONG>(dirent_size), FileDirectoryInformation,
                                   FALSE,   // ReturnSingleEntry
                                   nullptr, // FileName
                                   FirstQuery);
-    FirstQuery = FALSE;
 
     if (Status == STATUS_NO_MORE_FILES) {
       // No more files
@@ -271,11 +297,11 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
     }
 
     if (!NT_SUCCESS(Status)) {
-      if (Status == STATUS_BUFFER_TOO_SMALL || Status == STATUS_INFO_LENGTH_MISMATCH) {
+      if ((Status == STATUS_BUFFER_TOO_SMALL || Status == STATUS_INFO_LENGTH_MISMATCH) && dirent_size < MAX_DIRENT_SIZE) {
         // Buffer too small? Scale and try again.
         dirent_size *= 2;
         FEXCore::Allocator::free(dirent_buffer);
-        uint8_t* dirent_buffer = reinterpret_cast<uint8_t*>(FEXCore::Allocator::malloc(dirent_size));
+        dirent_buffer = reinterpret_cast<uint8_t*>(FEXCore::Allocator::malloc(dirent_size));
 
         if (!dirent_buffer) {
           // Ran out of memory?
@@ -289,6 +315,8 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
       break;
     }
 
+    FirstQuery = FALSE;
+
     // Iterate the entries returned.
     for (size_t dirent_offset = 0;;) {
       auto Info = reinterpret_cast<FILE_DIRECTORY_INFORMATION*>(dirent_buffer + dirent_offset);
@@ -301,10 +329,13 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
         RtlUnicodeToUTF8N(nullptr, 0, &utf8_bytes_needed, Info->FileName, Info->FileNameLength);
         char* dynamic_buf = reinterpret_cast<char*>(FEXCore::Allocator::malloc(utf8_bytes_needed + 1));
         if (dynamic_buf) {
-          RtlUnicodeToUTF8N(dynamic_buf, utf8_bytes_needed + 1, &actual_utf8_bytes, Info->FileName, Info->FileNameLength);
-          std::string_view name_view(dynamic_buf, actual_utf8_bytes);
-          bool is_dir = (Info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-          Callback(name_view, is_dir, user_data);
+          if (NT_SUCCESS(RtlUnicodeToUTF8N(dynamic_buf, utf8_bytes_needed + 1, &actual_utf8_bytes, Info->FileName, Info->FileNameLength))) {
+            std::string_view name_view(dynamic_buf, actual_utf8_bytes);
+            // Do not treat directory reparse points (junctions/symlinks) as traversable directories.
+            bool is_dir = (Info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                          (Info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+            Callback(name_view, is_dir, user_data);
+          }
           FEXCore::Allocator::free(dynamic_buf);
         }
       }

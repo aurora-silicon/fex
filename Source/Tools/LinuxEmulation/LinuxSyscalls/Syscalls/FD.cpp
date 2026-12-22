@@ -9,6 +9,7 @@ $end_info$
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x32/Syscalls.h"
 
+#include <FEXCore/Utils/FileManagementHelpers.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
 #include <fcntl.h>
@@ -30,6 +31,9 @@ namespace FEX::HLE {
 void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL(poll, [](FEXCore::Core::CpuStateFrame* Frame, struct pollfd* fds, nfds_t nfds, int timeout) -> uint64_t {
     if (nfds) {
+      if (FEXCore::Utils::FileManagement::PollFdsByteSizeOverflows(nfds, sizeof(struct pollfd))) {
+        return -EINVAL;
+      }
       // fds is allowed to be garbage if nfds is zero.
       FaultSafeUserMemAccess::VerifyIsWritable(fds, sizeof(struct pollfd) * nfds);
     }
@@ -105,12 +109,39 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL(
     openat2, [](FEXCore::Core::CpuStateFrame* Frame, int dirfs, const char* pathname, struct open_how* how, size_t usize) -> uint64_t {
+      const int SizeCheck = FEXCore::Utils::FileManagement::ValidateOpenAt2Size(usize, sizeof(open_how));
+      if (SizeCheck != 0) {
+        return static_cast<uint64_t>(static_cast<int64_t>(SizeCheck));
+      }
+      if (!how) {
+        return -EFAULT;
+      }
+
       open_how HostHow {};
-      size_t HostSize = std::min(sizeof(open_how), usize);
-      memcpy(&HostHow, how, HostSize);
+      if (FaultSafeUserMemAccess::CopyFromUser(&HostHow, how, sizeof(open_how)) == EFAULT) {
+        return -EFAULT;
+      }
+
+      // Per Linux copy_struct_from_user() semantics, trailing bytes beyond sizeof(open_how) must be zero.
+      if (usize > sizeof(open_how)) {
+        const auto* Tail = reinterpret_cast<const uint8_t*>(how) + sizeof(open_how);
+        size_t Remaining = usize - sizeof(open_how);
+        uint8_t Chunk[64];
+        while (Remaining > 0) {
+          const size_t Step = std::min(Remaining, sizeof(Chunk));
+          if (FaultSafeUserMemAccess::CopyFromUser(Chunk, Tail, Step) == EFAULT) {
+            return -EFAULT;
+          }
+          if (FEXCore::Utils::FileManagement::HasNonZeroTrailingBytes(Chunk, Step)) {
+            return -E2BIG;
+          }
+          Tail += Step;
+          Remaining -= Step;
+        }
+      }
 
       HostHow.flags = FEX::HLE::RemapFromX86Flags(HostHow.flags);
-      uint64_t Result = FEX::HLE::_SyscallHandler->FM.Openat2(dirfs, pathname, &HostHow, HostSize);
+      uint64_t Result = FEX::HLE::_SyscallHandler->FM.Openat2(dirfs, pathname, &HostHow, sizeof(HostHow));
       SYSCALL_ERRNO();
     });
 

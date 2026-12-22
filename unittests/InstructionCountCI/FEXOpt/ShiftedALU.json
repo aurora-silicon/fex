@@ -13,7 +13,7 @@
       "CSSC",
       "MOPS"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 68
   },
   "Comment": [
     "Verify DeadFlagCalculationElimination::FoldShiftedALU folds single-use constant",
@@ -314,7 +314,7 @@
         "test rsi, rdi"
       ],
       "ExpectedArm64ASM": [
-        "mov w4, w6",
+        "mov x4, x6",
         "add w6, w6, #0x1 (1)",
         "add w4, w7, w4, lsl #3",
         "ands x26, x10, x11",

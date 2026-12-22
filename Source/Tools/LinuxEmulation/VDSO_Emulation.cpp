@@ -12,6 +12,7 @@
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
+#include <FEXCore/Utils/VDSOLayout.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/map.h>
 #include <FEXHeaderUtils/Syscalls.h>
@@ -275,11 +276,16 @@ namespace x32 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
+      if (!args->tp) {
+        args->rv = -EFAULT;
+        return;
+      }
+
       struct timespec tp64 {};
       int Result = ::clock_gettime(args->clk_id, &tp64);
       args->rv = SyscallRet(Result);
 
-      if (Result != -1 && args->tp) {
+      if (Result != -1) {
         *args->tp = tp64;
       }
     }
@@ -375,11 +381,16 @@ namespace x32 {
         int rv;
       }* args = reinterpret_cast<ArgsRV_t*>(ArgsRV);
 
+      if (!args->tp) {
+        args->rv = -EFAULT;
+        return;
+      }
+
       struct timespec tp64 {};
       uint64_t Result = VDSOHandlers::ClockGetTimePtr(args->clk_id, &tp64);
       args->rv = Result;
 
-      if (!SyscallErr(Result) && args->tp) {
+      if (!SyscallErr(Result)) {
         auto* GuestTP = reinterpret_cast<HLE::x32::timespec32*>(static_cast<uintptr_t>(args->tp));
         GuestTP->tv_sec = tp64.tv_sec;
         GuestTP->tv_nsec = tp64.tv_nsec;
@@ -452,27 +463,27 @@ private:
 VDSOParser::VDSOParser(const uint8_t* HeaderBase) {
   // Minimal ELF parser that only knows how to scan for dynamic symbols from VDSO.
   auto Header = reinterpret_cast<const Elf64_Ehdr*>(HeaderBase);
+  if (Header->e_ident[EI_MAG0] != ELFMAG0 || Header->e_ident[EI_MAG1] != ELFMAG1 || Header->e_ident[EI_MAG2] != ELFMAG2 ||
+      Header->e_ident[EI_MAG3] != ELFMAG3 || Header->e_ident[EI_CLASS] != ELFCLASS64 || Header->e_shoff == 0 || Header->e_shnum == 0 ||
+      Header->e_shentsize < sizeof(Elf64_Shdr)) {
+    LogMan::Msg::DFmt("Couldn't parse host VDSO header. Falling back to glibc implementations.");
+    return;
+  }
+
   auto SectionHeaderOffset = Header->e_shoff;
   auto SectionHeaderCount = Header->e_shnum;
   auto SectionHeaders = reinterpret_cast<const Elf64_Shdr*>(&HeaderBase[SectionHeaderOffset]);
 
-  // Scan for the symbol and string headers.
+  // Scan for the dynamic symbol table and resolve its linked string table via sh_link.
   const Elf64_Shdr* DynamicSymbolHeader {};
   const Elf64_Shdr* DynamicStringHeader {};
   for (size_t i = 0; i < SectionHeaderCount; ++i) {
-    if (DynamicSymbolHeader && DynamicStringHeader) {
-      // Found both headers.
-      break;
-    }
-
     if (SectionHeaders[i].sh_type == SHT_DYNSYM) {
-      // Dynamic symbol header found.
       DynamicSymbolHeader = &SectionHeaders[i];
-    }
-
-    if (SectionHeaders[i].sh_type == SHT_STRTAB && SectionHeaders[i].sh_addr) {
-      // Dynamic string header found.
-      DynamicStringHeader = &SectionHeaders[i];
+      if (DynamicSymbolHeader->sh_link < SectionHeaderCount && SectionHeaders[DynamicSymbolHeader->sh_link].sh_type == SHT_STRTAB) {
+        DynamicStringHeader = &SectionHeaders[DynamicSymbolHeader->sh_link];
+      }
+      break;
     }
   }
 
@@ -481,19 +492,22 @@ VDSOParser::VDSOParser(const uint8_t* HeaderBase) {
     return;
   }
 
-  auto NumberOfDynamicSymbols = DynamicSymbolHeader->sh_size / DynamicSymbolHeader->sh_entsize;
+  const size_t NumberOfDynamicSymbols =
+    FEXCore::Utils::ComputeVDSOSymbolCount(DynamicSymbolHeader->sh_size, DynamicSymbolHeader->sh_entsize, sizeof(Elf64_Sym));
   const char* DynamicStringTable = reinterpret_cast<const char*>(&HeaderBase[DynamicStringHeader->sh_offset]);
+  const size_t DynamicStringSize = static_cast<size_t>(DynamicStringHeader->sh_size);
 
   // Scan all the symbols and populate the look-up table.
   for (size_t i = 0; i < NumberOfDynamicSymbols; ++i) {
     auto Offset = DynamicSymbolHeader->sh_offset + (i * DynamicSymbolHeader->sh_entsize);
     auto Symbol = reinterpret_cast<const Elf64_Sym*>(&HeaderBase[Offset]);
 
-    if (Symbol->st_info != 0) {
-      // Save the symbol.
-      const char* Name = &DynamicStringTable[Symbol->st_name];
-      auto SymbolPtr = HeaderBase + Symbol->st_value;
-      Symbols[Name] = const_cast<void*>(static_cast<const void*>(SymbolPtr));
+    if (Symbol->st_info != 0 && Symbol->st_shndx != SHN_UNDEF) {
+      const auto Name = FEXCore::Utils::ReadVDSOBoundedString(DynamicStringTable, DynamicStringSize, Symbol->st_name);
+      if (Name && !Name->empty()) {
+        auto SymbolPtr = HeaderBase + Symbol->st_value;
+        Symbols[*Name] = const_cast<void*>(static_cast<const void*>(SymbolPtr));
+      }
     }
   }
 }
@@ -625,12 +639,16 @@ static std::array<FEXCore::IR::ThunkDefinition, 7> VDSODefinitions = {{
 }};
 
 template<bool Is64Bit>
-static void LoadGuestVDSOSymbols(char* VDSOBase) {
+static void LoadGuestVDSOSymbols(char* VDSOBase, size_t VDSOSize) {
   using ELFHeaderType = std::conditional_t<Is64Bit, Elf64_Ehdr, Elf32_Ehdr>;
   using ELFSHeaderType = std::conditional_t<Is64Bit, Elf64_Shdr, Elf32_Shdr>;
   using ELFSymbolType = std::conditional_t<Is64Bit, Elf64_Sym, Elf32_Sym>;
   constexpr auto ELFClass = Is64Bit ? ELFCLASS64 : ELFCLASS32;
   constexpr auto ELFMachine = Is64Bit ? EM_X86_64 : EM_386;
+
+  if (VDSOSize < sizeof(ELFHeaderType)) {
+    return;
+  }
 
   // We need to load symbols we care about.
   auto Header = reinterpret_cast<const ELFHeaderType*>(VDSOBase);
@@ -646,15 +664,28 @@ static void LoadGuestVDSOSymbols(char* VDSOBase) {
     return;
   }
 
+  if (Header->e_shnum == 0 || Header->e_shentsize != sizeof(ELFSHeaderType) || Header->e_shstrndx >= Header->e_shnum) {
+    return;
+  }
+
+  const uint64_t ShdrTableBytes = static_cast<uint64_t>(Header->e_shnum) * sizeof(ELFSHeaderType);
+  if (!FEXCore::Utils::ValidateVDSOByteRange(VDSOSize, Header->e_shoff, ShdrTableBytes)) {
+    return;
+  }
+
   // First walk the section headers to find the symbol table.
   auto RawShdrs = reinterpret_cast<const ELFSHeaderType*>(VDSOBase + Header->e_shoff);
 
   const auto StrHeader = &RawShdrs[Header->e_shstrndx];
+  if (!FEXCore::Utils::ValidateVDSOByteRange(VDSOSize, StrHeader->sh_offset, StrHeader->sh_size)) {
+    return;
+  }
   const char* SHStrings = VDSOBase + StrHeader->sh_offset;
+  const size_t SHStringsSize = static_cast<size_t>(StrHeader->sh_size);
 
   struct SymbolTypes {
-    const char* name;
-    int sh_type;
+    std::string_view name;
+    uint32_t sh_type;
   };
 
   constexpr std::array<SymbolTypes, 2> symbol_table_names = {{{".dynsym", SHT_DYNSYM}, {".symtab", SHT_SYMTAB}}};
@@ -664,33 +695,43 @@ static void LoadGuestVDSOSymbols(char* VDSOBase) {
     const ELFSHeaderType* StringTableHeader {};
 
     for (size_t i = 0; i < Header->e_shnum; ++i) {
-      const auto& Header = RawShdrs[i];
-      if (Header.sh_type == sym_table.sh_type && strcmp(&SHStrings[Header.sh_name], sym_table.name) == 0) {
-        SymTableHeader = &Header;
-        StringTableHeader = &RawShdrs[SymTableHeader->sh_link];
-        break;
+      const auto& Shdr = RawShdrs[i];
+      if (Shdr.sh_type == sym_table.sh_type) {
+        const auto SecName = FEXCore::Utils::ReadVDSOBoundedString(SHStrings, SHStringsSize, Shdr.sh_name);
+        if (SecName && *SecName == sym_table.name && Shdr.sh_link < Header->e_shnum) {
+          SymTableHeader = &Shdr;
+          StringTableHeader = &RawShdrs[SymTableHeader->sh_link];
+          break;
+        }
       }
     }
 
-    if (!SymTableHeader) {
+    if (!SymTableHeader || !StringTableHeader) {
       // Couldn't find symbol table
       continue;
     }
 
+    if (!FEXCore::Utils::ValidateVDSOByteRange(VDSOSize, SymTableHeader->sh_offset, SymTableHeader->sh_size) ||
+        !FEXCore::Utils::ValidateVDSOByteRange(VDSOSize, StringTableHeader->sh_offset, StringTableHeader->sh_size)) {
+      continue;
+    }
+
     const char* StrTab = VDSOBase + StringTableHeader->sh_offset;
-    size_t NumSymbols = SymTableHeader->sh_size / SymTableHeader->sh_entsize;
+    const size_t StrTabSize = static_cast<size_t>(StringTableHeader->sh_size);
+    const size_t NumSymbols = FEXCore::Utils::ComputeVDSOSymbolCount(SymTableHeader->sh_size, SymTableHeader->sh_entsize, sizeof(ELFSymbolType));
 
     for (size_t i = 0; i < NumSymbols; ++i) {
-      uint64_t offset = SymTableHeader->sh_offset + i * SymTableHeader->sh_entsize;
+      const uint64_t offset = SymTableHeader->sh_offset + i * SymTableHeader->sh_entsize;
       auto Symbol = reinterpret_cast<const ELFSymbolType*>(VDSOBase + offset);
-      if (ELF32_ST_VISIBILITY(Symbol->st_other) != STV_HIDDEN && Symbol->st_value != 0) {
-        const char* Name = &StrTab[Symbol->st_name];
-        if (Name[0] != '\0') {
-          if (strcmp(Name, "__kernel_sigreturn") == 0) {
+      if (ELF32_ST_VISIBILITY(Symbol->st_other) != STV_HIDDEN && Symbol->st_shndx != SHN_UNDEF && Symbol->st_value != 0 &&
+          Symbol->st_value < VDSOSize) {
+        const auto Name = FEXCore::Utils::ReadVDSOBoundedString(StrTab, StrTabSize, Symbol->st_name);
+        if (Name && !Name->empty()) {
+          if (*Name == "__kernel_sigreturn") {
             VDSOPointers.VDSO_kernel_sigreturn = VDSOBase + Symbol->st_value;
-          } else if (strcmp(Name, "__kernel_rt_sigreturn") == 0) {
+          } else if (*Name == "__kernel_rt_sigreturn") {
             VDSOPointers.VDSO_kernel_rt_sigreturn = VDSOBase + Symbol->st_value;
-          } else if (strcmp(Name, "__fex_callback_ret") == 0) {
+          } else if (*Name == "__fex_callback_ret") {
             VDSOPointers.VDSO_FEX_CallbackRET = VDSOBase + Symbol->st_value;
           }
         }
@@ -701,14 +742,15 @@ static void LoadGuestVDSOSymbols(char* VDSOBase) {
 
 static void LoadFEXGeneratedCode(FEXCore::Core::InternalThreadState* Thread, bool Is64Bit, VDSOMapping* Mapping,
                                  FEX::HLE::SyscallHandler* const Handler) {
-  if (VDSOPointers.VDSO_FEX_CallbackRET && (!Is64Bit || (VDSOPointers.VDSO_kernel_sigreturn && VDSOPointers.VDSO_kernel_rt_sigreturn))) {
-    // Unnecessary if all VDSO paths have already been loaded.
+  if (!FEXCore::Utils::NeedsVDSOGeneratedCodePage(Is64Bit, VDSOPointers.VDSO_FEX_CallbackRET != nullptr,
+                                                  VDSOPointers.VDSO_kernel_sigreturn != nullptr,
+                                                  VDSOPointers.VDSO_kernel_rt_sigreturn != nullptr)) {
+    // Unnecessary if all required VDSO paths have already been loaded.
     return;
   }
 
-  // Hardcoded to one page for now
-  auto PageSize = sysconf(_SC_PAGESIZE);
-  PageSize = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
+  // Hardcoded to one host page for now
+  const size_t PageSize = FEXCore::Utils::NormalizeVDSOHostPageSize(sysconf(_SC_PAGESIZE));
   Mapping->X86GeneratedCodeSize = PageSize;
 
   if (Is64Bit) {
@@ -721,16 +763,13 @@ static void LoadFEXGeneratedCode(FEXCore::Core::InternalThreadState* Thread, boo
     }
   } else {
     // We need to have the sigret handler in the lower 32bits of memory space
-    // Scan top down and try to allocate a location
-    for (size_t Location = 0xFFFF'E000; Location != 0x0; Location -= PageSize) {
-      auto Ptr = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(Location), PageSize, PROT_READ | PROT_WRITE,
+    // Scan top down and try to allocate a host-page-aligned location
+    const auto ScanPlan = FEXCore::Utils::ComputeVDSOGeneratedCode32BitScanPlan(PageSize);
+    Mapping->X86GeneratedCodePtr = FEXCore::Utils::ScanVDSOTopDown(ScanPlan, [&](uint64_t Location, uint64_t MapSize) -> void* {
+      auto Ptr = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(Location), MapSize, PROT_READ | PROT_WRITE,
                                     MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-      if (!FEX::HLE::HasSyscallError(Ptr)) {
-        Mapping->X86GeneratedCodePtr = Ptr;
-        break;
-      }
-    }
+      return FEX::HLE::HasSyscallError(Ptr) ? nullptr : Ptr;
+    });
   }
 
   // Can't do anything about this
@@ -809,64 +848,44 @@ VDSOMapping LoadVDSOThunks(FEXCore::Core::InternalThreadState* Thread, bool Is64
   }
   ThunkGuestPath = fextl::fmt::format("{}{}/libVDSO-guest.so", ThunkGuestPath, Is64Bit ? "" : "_32");
   // Load VDSO if we can
-  int VDSOFD = ::open(ThunkGuestPath.c_str(), O_RDONLY);
+  int VDSOFD = ::open(ThunkGuestPath.c_str(), O_RDONLY | O_CLOEXEC);
 
   if (VDSOFD != -1) {
     // Get file size
-    Mapping.VDSOSize = lseek(VDSOFD, 0, SEEK_END);
+    const off_t FileSize = lseek(VDSOFD, 0, SEEK_END);
+    const size_t PageSize = FEXCore::Utils::NormalizeVDSOHostPageSize(sysconf(_SC_PAGESIZE));
+    const auto ScanPlan = FEXCore::Utils::ComputeVDSOThunkScanPlan(Is64Bit, FEXCore::Allocator::GetHostVABits(), FileSize,
+                                                                    std::min(sizeof(Elf32_Ehdr), sizeof(Elf64_Ehdr)), PageSize);
 
-    if (Mapping.VDSOSize >= std::min(sizeof(Elf32_Ehdr), sizeof(Elf64_Ehdr))) {
+    if (ScanPlan.Valid()) {
       // Reset to beginning
       lseek(VDSOFD, 0, SEEK_SET);
-      Mapping.VDSOSize = FEXCore::AlignUp(Mapping.VDSOSize, FEXCore::Utils::FEX_PAGE_SIZE);
 
-      auto VABits = FEXCore::Allocator::GetHostVABits();
-      uint64_t VDSOHint {};
-      if (Is64Bit) {
-        if (VABits > 47) {
-          // If VA size is at least as large as minimum x86 specification, then set to max.
-          VABits = 47;
-        }
+      // Scan top down and try to allocate a host-page-aligned location
+      void* VDSOPointerBase = FEXCore::Utils::ScanVDSOTopDown(ScanPlan, [&](uint64_t Hint, uint64_t MapSize) -> void* {
+        auto Ptr = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(Hint), MapSize, PROT_READ | PROT_EXEC,
+                                      MAP_FIXED_NOREPLACE | MAP_SHARED, VDSOFD, 0);
+        return FEX::HLE::HasSyscallError(Ptr) ? nullptr : Ptr;
+      });
 
-        // Calculate the highest point the vdso could go.
-        VDSOHint = (1ULL << VABits) - Mapping.VDSOSize;
-      } else {
-        VDSOHint = 0x1'0000'0000ULL - Mapping.VDSOSize;
-      }
-
-      auto PageSize = sysconf(_SC_PAGESIZE);
-      PageSize = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
-
-      // Scan top down and try to allocate a location
-      void* VDSOPointerBase {};
-      do {
-        VDSOPointerBase = Handler->GuestMmap(Is64Bit, Thread, reinterpret_cast<void*>(VDSOHint), Mapping.VDSOSize, PROT_READ | PROT_EXEC,
-                                             MAP_FIXED_NOREPLACE | MAP_SHARED, VDSOFD, 0);
-        // Scan-downward until we fit.
-        VDSOHint -= PageSize;
-      } while (FEX::HLE::HasSyscallError(VDSOPointerBase) && static_cast<int64_t>(VDSOHint) > 0);
-
-      if (FEX::HLE::HasSyscallError(VDSOPointerBase)) {
+      if (!VDSOPointerBase) {
         LogMan::Msg::EFmt("Couldn't Map VDSO");
-        close(VDSOFD);
-        return {};
+      } else {
+        Mapping.VDSOBase = VDSOPointerBase;
+        Mapping.VDSOSize = ScanPlan.MapSize;
+
+        // Since we found our VDSO thunk library, find our host VDSO function implementations.
+        LoadHostVDSO();
       }
-
-      Mapping.VDSOBase = VDSOPointerBase;
-
-      // Since we found our VDSO thunk library, find our host VDSO function implementations.
-      LoadHostVDSO();
     }
     close(VDSOFD);
 
-    if (!Mapping.VDSOBase) {
-      return {};
-    }
-
-    if (Is64Bit) {
-      LoadGuestVDSOSymbols<true>(reinterpret_cast<char*>(Mapping.VDSOBase));
-    } else {
-      LoadGuestVDSOSymbols<false>(reinterpret_cast<char*>(Mapping.VDSOBase));
+    if (Mapping.VDSOBase) {
+      if (Is64Bit) {
+        LoadGuestVDSOSymbols<true>(reinterpret_cast<char*>(Mapping.VDSOBase), static_cast<size_t>(FileSize));
+      } else {
+        LoadGuestVDSOSymbols<false>(reinterpret_cast<char*>(Mapping.VDSOBase), static_cast<size_t>(FileSize));
+      }
     }
   }
 

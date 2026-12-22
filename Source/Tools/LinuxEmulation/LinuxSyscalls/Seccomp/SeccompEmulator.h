@@ -7,7 +7,9 @@ $end_info$
 #pragma once
 
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/CoreState.h>
 #include <FEXCore/fextl/list.h>
+#include <FEXCore/Utils/SeccompPolicyHelpers.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include "LinuxSyscalls/ThreadManager.h"
 
@@ -54,20 +56,22 @@ public:
 
   void InheritSeccompFilters(FEX::HLE::ThreadStateObject* Parent, FEX::HLE::ThreadStateObject* Child);
   void FreeSeccompFilters(FEX::HLE::ThreadStateObject* Thread);
+  bool TryLockBeforeFork();
+  void UnlockAfterFork(bool Child);
 
   struct ExecuteFilterResult {
     bool EarlyReturn {};
-    uint64_t Result;
+    bool Trapped {};
+    uint64_t Result {};
   };
   ExecuteFilterResult ExecuteFilter(FEXCore::Core::CpuStateFrame* Frame, uint64_t JITPC, FEX::HLE::SyscallArguments* Args);
 
   bool HasFilter(FEXCore::Core::CpuStateFrame* Frame) const {
-    auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-    return !Thread->Filters.empty();
+    return std::atomic_ref<uint32_t>(Frame->HasSeccompFilter).load(std::memory_order_acquire) != 0;
   }
 
-  int GetKillSignal() const {
-    return CurrentKillSignal;
+  static int GetKillSignal(uint32_t SeccompMode) {
+    return FEXCore::Utils::SeccompPolicy::GetKillSignalForSeccompMode(SeccompMode);
   }
 
   std::optional<int> SerializeFilters(FEXCore::Core::CpuStateFrame* Frame);
@@ -80,12 +84,11 @@ private:
   FEX::HLE::SyscallHandler* SyscallHandler;
   FEX::HLE::SignalDelegator* SignalDelegation;
 
-  int CurrentKillSignal {SIGSYS};
-
   // Equivalent to seccomp(SECCOMP_SET_MODE_STRICT, ...);
   uint64_t SetModeStrict(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const void* arg);
   // Equivalent to seccomp(SECCOMP_SET_MODE_FILTER, ...);
-  uint64_t SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const sock_fprog* prog);
+  uint64_t SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const sock_fprog* prog, bool RequireNoNewPrivs = true,
+                         uint32_t TargetMode = 2 /* SECCOMP_MODE_FILTER */);
   // Equivalent to seccomp(SECCOMP_GET_ACTION_AVAIL, ...);
   uint64_t GetActionAvail(uint32_t flags, const uint32_t* action);
   // Equivalent to seccomp(SECCOMP_GET_NOTIF_SIZES, ...);
@@ -100,10 +103,9 @@ private:
 
   // Multiple filter instruction count penalty.
   // When multiple filters are installed there is a penalty per filter counted towards the maximum number of instructions.
-  constexpr static size_t BPF_MULTIFILTERPENALTY = 4;
+  constexpr static size_t BPF_MULTIFILTERPENALTY = FEXCore::Utils::SeccompPolicy::BPF_MULTIFILTER_PENALTY;
   // Maximum number of BPF instructions.
-  constexpr static size_t BPF_MAX_INSNS_PER_PATH = 32768;
-  uint64_t TotalFilterInstructions {};
+  constexpr static size_t BPF_MAX_INSNS_PER_PATH = FEXCore::Utils::SeccompPolicy::BPF_MAX_INSNS_PER_PATH;
 
   FEXCore::ForkableUniqueMutex FilterMutex;
   fextl::list<SeccompFilterInfo> Filters {};

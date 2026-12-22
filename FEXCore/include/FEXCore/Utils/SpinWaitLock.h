@@ -5,6 +5,7 @@
 #include <chrono>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 
 #include <FEXCore/fextl/functional.h>
 #include <FEXCore/Utils/EnumUtils.h>
@@ -257,12 +258,12 @@ static inline bool Wait(T* Futex, TT ExpectedValue, const std::chrono::nanosecon
     return true;
   }
 
-  const auto Begin = std::chrono::high_resolution_clock::now();
+  const auto Begin = std::chrono::steady_clock::now();
 
   do {
     Result = AtomicFutex.load();
 
-    const auto CurrentCycleCounter = std::chrono::high_resolution_clock::now();
+    const auto CurrentCycleCounter = std::chrono::steady_clock::now();
     if ((CurrentCycleCounter - Begin) >= Timeout) {
       // Couldn't get value before timeout.
       return false;
@@ -332,18 +333,34 @@ public:
   // Move-only type
   UniqueSpinMutex(const UniqueSpinMutex&) = delete;
   UniqueSpinMutex& operator=(const UniqueSpinMutex&) = delete;
-  UniqueSpinMutex(UniqueSpinMutex&& rhs) = default;
-  UniqueSpinMutex& operator=(UniqueSpinMutex&&) = default;
+
+  UniqueSpinMutex(UniqueSpinMutex&& rhs) noexcept
+    : Futex {std::exchange(rhs.Futex, nullptr)} {}
+
+  UniqueSpinMutex& operator=(UniqueSpinMutex&& rhs) noexcept {
+    if (this != &rhs) {
+      if (Futex) {
+        FEXCore::Utils::SpinWaitLock::unlock(Futex);
+      }
+      Futex = std::exchange(rhs.Futex, nullptr);
+    }
+    return *this;
+  }
 
   UniqueSpinMutex(T* Futex)
     : Futex {Futex} {
-    FEXCore::Utils::SpinWaitLock::lock(Futex);
+    if (Futex) {
+      FEXCore::Utils::SpinWaitLock::lock(Futex);
+    }
   }
 
   ~UniqueSpinMutex() {
-    FEXCore::Utils::SpinWaitLock::unlock(Futex);
+    if (Futex) {
+      FEXCore::Utils::SpinWaitLock::unlock(Futex);
+    }
   }
+
 private:
-  T* Futex;
+  T* Futex {};
 };
 } // namespace FEXCore::Utils::SpinWaitLock

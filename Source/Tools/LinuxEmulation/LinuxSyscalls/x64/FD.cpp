@@ -11,6 +11,7 @@ $end_info$
 #include "LinuxSyscalls/x64/Types.h"
 
 #include <FEXCore/Utils/CompilerDefs.h>
+#include <FEXCore/Utils/FDSelectCompat.h>
 #include <FEXCore/Utils/MathUtils.h>
 
 #include <fcntl.h>
@@ -31,15 +32,43 @@ namespace FEX::HLE::x64 {
 void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X64(
     select, [](FEXCore::Core::CpuStateFrame* Frame, int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struct timeval* timeout) -> uint64_t {
-      ///< All FD arrays need to be writable
-      FaultSafeUserMemAccess::VerifyIsWritableOrNull(readfds, sizeof(uint64_t) * nfds);
-      FaultSafeUserMemAccess::VerifyIsWritableOrNull(writefds, sizeof(uint64_t) * nfds);
-      FaultSafeUserMemAccess::VerifyIsWritableOrNull(exceptfds, sizeof(uint64_t) * nfds);
-      FaultSafeUserMemAccess::VerifyIsReadableOrNull(timeout, sizeof(*timeout));
-      ///< timeout doesn't actually need to be writable, this is a quirk of glibc. Kernel just doesn't update timeout if not possible.
-      FaultSafeUserMemAccess::VerifyIsWritableOrNull(timeout, sizeof(*timeout));
-      uint64_t Result = ::select(nfds, readfds, writefds, exceptfds, timeout);
-      SYSCALL_ERRNO();
+      if (nfds < 0) {
+        return -EINVAL;
+      }
+      struct timespec ts64 {};
+      struct timespec* ts_ptr = nullptr;
+      if (timeout) {
+        struct timeval tv64 {};
+        if (!FaultSafeUserMemAccess::TryCopyFromUser(&tv64, timeout, sizeof(tv64))) {
+          return -EFAULT;
+        }
+        if (!FEXCore::Utils::FDSelect::TimevalToTimespec(tv64, ts64)) {
+          return -EINVAL;
+        }
+        ts_ptr = &ts64;
+      }
+      // Pass nfds and user fd_set pointers directly to raw SYS_pselect6 so the kernel
+      // clamps nfds against fdt->max_fds and returns -EFAULT safely without over-probing
+      // up to 256 MiB for callers like select(INT_MAX, &small_fd_set, ...).
+      const long Result = ::syscall(SYSCALL_DEF(pselect6), nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
+      if (Result == -1) {
+        const int SavedErrno = errno;
+        if (timeout && SavedErrno == EINTR) {
+          struct timeval RemTV {};
+          RemTV.tv_sec = ts64.tv_sec;
+          RemTV.tv_usec = ts64.tv_nsec / 1'000;
+          // Write to user memory can fail if timeout is read-only; kernel ignores this.
+          (void)FaultSafeUserMemAccess::TryCopyToUser(timeout, &RemTV, sizeof(RemTV));
+        }
+        return -SavedErrno;
+      }
+      if (timeout) {
+        struct timeval RemTV {};
+        RemTV.tv_sec = ts64.tv_sec;
+        RemTV.tv_usec = ts64.tv_nsec / 1'000;
+        (void)FaultSafeUserMemAccess::TryCopyToUser(timeout, &RemTV, sizeof(RemTV));
+      }
+      return static_cast<uint64_t>(Result);
     });
 
   REGISTER_SYSCALL_IMPL_X64(fcntl, [](FEXCore::Core::CpuStateFrame* Frame, int fd, int cmd, uint64_t arg) -> uint64_t {

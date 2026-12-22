@@ -140,19 +140,26 @@ DEF_OP(SetRoundingMode) {
 
   mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
 
-  // vixl simulator doesn't support anything beyond ties-to-even rounding
-  if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
+  if (Op->SetDAZ) {
+    // Only MXCSR updates carry FTZ (FPCR.FZ) and DAZ (FPCR.FIZ); x87 control word
+    // updates must only change FPCR.RMode and preserve existing FTZ/DAZ state.
+    if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
+      // Insert {FTZ, R1, R0} into FPCR[24:22], then overwrite [23:22] with bit-reversed {R0, R1}.
+      bfi(ARMEmitter::Size::i64Bit, TMP1, Src, 22, 3);
+      bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 22, 2);
+    } else {
+      lsr(ARMEmitter::Size::i64Bit, TMP2, Src, 2);
+      bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 24, 1);
+    }
+
+    if (HostSupportsAFP) {
+      // Extract DAZ from MXCSR and insert into FPCR.FIZ
+      bfxil(ARMEmitter::Size::i64Bit, TMP1, MXCSR, 6, 1);
+    }
+  } else if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
+    // vixl simulator doesn't support anything beyond ties-to-even rounding
     // Insert the rounding flags
     bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 22, 2);
-  }
-
-  // Insert the FTZ flag
-  lsr(ARMEmitter::Size::i64Bit, TMP2, Src, 2);
-  bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 24, 1);
-
-  if (Op->SetDAZ && HostSupportsAFP) {
-    // Extract DAZ from MXCSR and insert to in FPCR.FIZ
-    bfxil(ARMEmitter::Size::i64Bit, TMP1, MXCSR, 6, 1);
   }
 
   // Now save the new FPCR

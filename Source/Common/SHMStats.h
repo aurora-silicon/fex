@@ -7,6 +7,7 @@ $end_info$
 */
 #pragma once
 #include <FEXCore/Utils/SHMStats.h>
+#include <FEXCore/Utils/WinSyncAndSHMHelpers.h>
 
 namespace FEXCore::Core {
 struct InternalThreadState;
@@ -37,10 +38,11 @@ protected:
     return reinterpret_cast<uint64_t>(Stat) - reinterpret_cast<uint64_t>(Base);
   }
   uint32_t TotalSlotsFromSize() const {
-    return (CurrentSize - sizeof(FEXCore::SHMStats::ThreadStatsHeader)) / sizeof(FEXCore::SHMStats::ThreadStats) - 1;
+    return TotalSlotsFromSize(CurrentSize);
   }
   static uint32_t TotalSlotsFromSize(uint32_t Size) {
-    return (Size - sizeof(FEXCore::SHMStats::ThreadStatsHeader)) / sizeof(FEXCore::SHMStats::ThreadStats) - 1;
+    return FEXCore::Utils::WinSyncSHM::SafeTotalSlotsFromSize(Size, sizeof(FEXCore::SHMStats::ThreadStatsHeader),
+                                                              sizeof(FEXCore::SHMStats::ThreadStats));
   }
 
   static uint32_t SlotIndexFromOffset(uint32_t Offset) {

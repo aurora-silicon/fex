@@ -12,11 +12,14 @@ $end_info$
 
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/X64SyscallHelpers.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <array>
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
+#include <sys/mman.h>
 #include <syscall.h>
 #include <stdint.h>
 #include <unistd.h>
@@ -40,11 +43,15 @@ uint64_t SyscallHandler::read_ldt(FEXCore::Core::CpuStateFrame* Frame, void* ptr
   // This means the guest can't ever know the actual size of the LDT.
   size_t RemainingSize = bytecount - EntriesToCopySize;
   if (RemainingSize) {
-    auto* Remaining = alloca(RemainingSize);
+    static constexpr std::array<uint8_t, 4096> ZeroPage {};
     auto* RemainDst = reinterpret_cast<uint8_t*>(ptr) + EntriesToCopySize;
-    memset(Remaining, 0, RemainingSize);
-    if (FaultSafeUserMemAccess::CopyToUser(RemainDst, Remaining, RemainingSize) != 0) {
-      return -EFAULT;
+    while (RemainingSize > 0) {
+      const size_t Step = std::min(RemainingSize, ZeroPage.size());
+      if (FaultSafeUserMemAccess::CopyToUser(RemainDst, ZeroPage.data(), Step) != 0) {
+        return -EFAULT;
+      }
+      RemainDst += Step;
+      RemainingSize -= Step;
     }
   }
 
@@ -98,7 +105,7 @@ uint64_t SyscallHandler::write_ldt(FEXCore::Core::CpuStateFrame* Frame, void* pt
     return -EFAULT;
   }
 
-  if (ldt_info.entry_number > MAX_LDT_ENTRIES) {
+  if (!FEXCore::Utils::X64Syscall::IsValidLdtEntryNumber(ldt_info.entry_number, MAX_LDT_ENTRIES)) {
     return -EINVAL;
   }
 
@@ -185,10 +192,13 @@ uint64_t SyscallHandler::write_ldt(FEXCore::Core::CpuStateFrame* Frame, void* pt
   auto old_ldt_entries = Thread->ldt_entry_count;
 
   const auto new_ldt_count = std::max<size_t>(old_ldt_entries, ldt_info.entry_number + 1);
-  const auto new_ldt_size = new_ldt_count * LDT_ENTRY_SIZE;
+  const auto new_ldt_size = FEXCore::Utils::X64Syscall::ComputeLdtTableBytes(old_ldt_entries, ldt_info.entry_number, LDT_ENTRY_SIZE, MAX_LDT_ENTRIES);
 
-  const auto new_ldt_entries = reinterpret_cast<FEXCore::Core::CPUState::gdt_segment*>(
-    FEXCore::Allocator::mmap(nullptr, new_ldt_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  void* MappedLDT = FEXCore::Allocator::mmap(nullptr, new_ldt_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (MappedLDT == MAP_FAILED) {
+    return -ENOMEM;
+  }
+  const auto new_ldt_entries = reinterpret_cast<FEXCore::Core::CPUState::gdt_segment*>(MappedLDT);
 
   FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(new_ldt_entries), new_ldt_size);
 
@@ -200,15 +210,20 @@ uint64_t SyscallHandler::write_ldt(FEXCore::Core::CpuStateFrame* Frame, void* pt
   // Set new LDT.
   new_ldt_entries[ldt_info.entry_number] = ldt;
 
-  // Set new LDT pointer.
-  Thread->ldt_entries = new_ldt_entries;
-  Thread->ldt_entry_count = new_ldt_count;
+  // Serialize LDT table replacement against fork() so a child process never
+  // observes a torn (old_ldt, new_ldt_count) pair during dead-thread cleanup.
+  {
+    auto LDTLock = TM.LockLDT();
+    // Set new LDT pointer.
+    Thread->ldt_entries = new_ldt_entries;
+    Thread->ldt_entry_count = new_ldt_count;
 
-  // Give the new LDT to CPUState.
-  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = new_ldt_entries;
+    // Give the new LDT to CPUState.
+    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = new_ldt_entries;
 
-  if (old_ldt) {
-    FEXCore::Allocator::munmap(old_ldt, old_ldt_entries * LDT_ENTRY_SIZE);
+    if (old_ldt) {
+      FEXCore::Allocator::munmap(old_ldt, old_ldt_entries * LDT_ENTRY_SIZE);
+    }
   }
 
   return 0;
@@ -232,6 +247,23 @@ enum Modify_ldt_func : int32_t {
   LDT_READ_DEFAULT = 2,
   LDT_WRITE = 0x11,
 };
+
+static int32_t CopyGuestStringArray(char* const* GuestArray, fextl::vector<const char*>& Out) {
+  if (!GuestArray) {
+    return 0;
+  }
+  for (size_t i = 0; i < FEXCore::Utils::X64Syscall::MaxExecveArgEntries; ++i) {
+    const char* Entry = nullptr;
+    if (!FaultSafeUserMemAccess::TryCopyFromUser(&Entry, GuestArray + i, sizeof(Entry))) {
+      return -EFAULT;
+    }
+    Out.push_back(Entry);
+    if (Entry == nullptr) {
+      return 0;
+    }
+  }
+  return -E2BIG;
+}
 
 void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X64(modify_ldt, [](FEXCore::Core::CpuStateFrame* Frame, int func, void* ptr, unsigned long bytecount) -> uint64_t {
@@ -290,20 +322,11 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     fextl::vector<const char*> Args;
     fextl::vector<const char*> Envp;
 
-    if (argv) {
-      for (int i = 0; argv[i]; i++) {
-        Args.push_back(argv[i]);
-      }
-
-      Args.push_back(nullptr);
+    if (const int32_t Err = CopyGuestStringArray(argv, Args); Err != 0) {
+      return static_cast<uint64_t>(static_cast<int64_t>(Err));
     }
-
-    if (envp) {
-      for (int i = 0; envp[i]; i++) {
-        Envp.push_back(envp[i]);
-      }
-
-      Envp.push_back(nullptr);
+    if (const int32_t Err = CopyGuestStringArray(envp, Envp); Err != 0) {
+      return static_cast<uint64_t>(static_cast<int64_t>(Err));
     }
 
     auto* const* ArgsPtr = argv ? const_cast<char* const*>(Args.data()) : nullptr;
@@ -319,20 +342,11 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                               fextl::vector<const char*> Args;
                               fextl::vector<const char*> Envp;
 
-                              if (argv) {
-                                for (int i = 0; argv[i]; i++) {
-                                  Args.push_back(argv[i]);
-                                }
-
-                                Args.push_back(nullptr);
+                              if (const int32_t Err = CopyGuestStringArray(argv, Args); Err != 0) {
+                                return static_cast<uint64_t>(static_cast<int64_t>(Err));
                               }
-
-                              if (envp) {
-                                for (int i = 0; envp[i]; i++) {
-                                  Envp.push_back(envp[i]);
-                                }
-
-                                Envp.push_back(nullptr);
+                              if (const int32_t Err = CopyGuestStringArray(envp, Envp); Err != 0) {
+                                return static_cast<uint64_t>(static_cast<int64_t>(Err));
                               }
 
                               FEX::HLE::ExecveAtArgs AtArgs {

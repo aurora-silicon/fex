@@ -2,13 +2,17 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <ctime>
+#include <limits>
 #ifndef _WIN32
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #else
+#include <algorithm>
 #include <errhandlingapi.h>
 #include <synchapi.h>
 #include <winerror.h>
@@ -16,6 +20,48 @@
 #include <unistd.h>
 
 namespace FEXCore {
+namespace detail {
+template<class Rep, class Period>
+inline struct timespec DurationToTimespec(const std::chrono::duration<Rep, Period>& Time) {
+  struct timespec Timeout {};
+  if (Time <= std::chrono::duration<Rep, Period>::zero()) {
+    return Timeout;
+  }
+
+  const auto SecondsDuration = std::chrono::duration_cast<std::chrono::seconds>(Time);
+  constexpr auto MaxSec = std::numeric_limits<time_t>::max();
+  if (SecondsDuration.count() >= MaxSec) {
+    Timeout.tv_sec = MaxSec;
+    Timeout.tv_nsec = 0;
+  } else {
+    Timeout.tv_sec = static_cast<time_t>(SecondsDuration.count());
+    auto RemainderNS = std::chrono::duration_cast<std::chrono::nanoseconds>(Time - SecondsDuration).count();
+    if (RemainderNS < 0) {
+      RemainderNS = 0;
+    } else if (RemainderNS >= 1'000'000'000L) {
+      RemainderNS = 999'999'999L;
+    }
+    Timeout.tv_nsec = static_cast<long>(RemainderNS);
+  }
+  return Timeout;
+}
+
+inline std::chrono::steady_clock::time_point
+ComputeSaturatedSteadyDeadline(std::chrono::steady_clock::time_point Now, const struct timespec& Timeout) {
+  const auto RemainingMax = std::chrono::steady_clock::time_point::max() - Now;
+  const auto RemainingMaxSec = std::chrono::duration_cast<std::chrono::seconds>(RemainingMax);
+  const auto RemainingMaxNsec = std::chrono::duration_cast<std::chrono::nanoseconds>(RemainingMax - RemainingMaxSec);
+
+  if (static_cast<int64_t>(Timeout.tv_sec) > RemainingMaxSec.count() ||
+      (static_cast<int64_t>(Timeout.tv_sec) == RemainingMaxSec.count() &&
+       static_cast<int64_t>(Timeout.tv_nsec) >= RemainingMaxNsec.count())) {
+    return std::chrono::steady_clock::time_point::max();
+  }
+
+  return Now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                 std::chrono::seconds(Timeout.tv_sec) + std::chrono::nanoseconds(Timeout.tv_nsec));
+}
+} // namespace detail
 /**
  * @brief A condition variable that is robust against use of longjmp in signal handlers.
  *
@@ -28,24 +74,76 @@ namespace FEXCore {
 class InterruptableConditionVariable final {
 public:
   bool Wait(struct timespec* Timeout = nullptr) {
-    while (true) {
-      uint32_t Expected = SIGNALED;
-      uint32_t Desired = UNSIGNALED;
+    uint32_t Expected = SIGNALED;
+    uint32_t Desired = UNSIGNALED;
 
-      // If the mutex was already signaled then we can early exit
+    // If the mutex was already signaled then we can early exit
+    if (Mutex.compare_exchange_strong(Expected, Desired)) {
+      return true;
+    }
+
+    if (!Timeout) {
+      while (true) {
+        constexpr int Op = FUTEX_WAIT | FUTEX_PRIVATE_FLAG;
+        // WAIT will keep sleeping on the futex word while it is `val`
+        ::syscall(SYS_futex, &Mutex, Op,
+                  Desired, // val
+                  nullptr, // Timeout/val2
+                  nullptr, // Addr2
+                  0);      // val3
+
+        Expected = SIGNALED;
+        if (Mutex.compare_exchange_strong(Expected, Desired)) {
+          return true;
+        }
+      }
+    }
+
+    constexpr long NanosecondsPerSecond = 1'000'000'000L;
+    if (Timeout->tv_sec < 0 || Timeout->tv_nsec < 0 || Timeout->tv_nsec >= NanosecondsPerSecond ||
+        (Timeout->tv_sec == 0 && Timeout->tv_nsec == 0)) {
+      return false;
+    }
+
+    // Use an absolute CLOCK_MONOTONIC deadline via FUTEX_WAIT_BITSET so EINTR or
+    // spurious wakeups cannot restart the relative timeout from scratch.
+    struct timespec AbsDeadline {};
+    if (::clock_gettime(CLOCK_MONOTONIC, &AbsDeadline) != 0) {
+      return false;
+    }
+
+    constexpr time_t MaxSec = std::numeric_limits<time_t>::max();
+    long TotalNsec = AbsDeadline.tv_nsec + Timeout->tv_nsec;
+    time_t CarrySec = 0;
+    if (TotalNsec >= NanosecondsPerSecond) {
+      TotalNsec -= NanosecondsPerSecond;
+      CarrySec = 1;
+    }
+
+    if (Timeout->tv_sec > MaxSec - AbsDeadline.tv_sec ||
+        (CarrySec > 0 && AbsDeadline.tv_sec + Timeout->tv_sec > MaxSec - CarrySec)) {
+      AbsDeadline.tv_sec = MaxSec;
+      AbsDeadline.tv_nsec = NanosecondsPerSecond - 1;
+    } else {
+      AbsDeadline.tv_sec += Timeout->tv_sec + CarrySec;
+      AbsDeadline.tv_nsec = TotalNsec;
+    }
+
+    while (true) {
+      constexpr int Op = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG;
+      int Result = ::syscall(SYS_futex, &Mutex, Op,
+                             Desired,                // val
+                             &AbsDeadline,           // absolute CLOCK_MONOTONIC deadline
+                             nullptr,                // Addr2
+                             FUTEX_BITSET_MATCH_ANY); // val3
+      const int Err = errno;
+
+      Expected = SIGNALED;
       if (Mutex.compare_exchange_strong(Expected, Desired)) {
         return true;
       }
 
-      constexpr int Op = FUTEX_WAIT | FUTEX_PRIVATE_FLAG;
-      // WAIT will keep sleeping on the futex word while it is `val`
-      int Result = ::syscall(SYS_futex, &Mutex, Op,
-                             Desired, // val
-                             Timeout, // Timeout/val2
-                             nullptr, // Addr2
-                             0);      // val3
-
-      if (Timeout && Result == -1 && errno == ETIMEDOUT) {
+      if (Result == -1 && (Err == ETIMEDOUT || Err == EINVAL)) {
         return false;
       }
     }
@@ -53,10 +151,7 @@ public:
 
   template<class Rep, class Period>
   bool WaitFor(const std::chrono::duration<Rep, Period>& time) {
-    struct timespec Timeout {};
-    auto SecondsDuration = std::chrono::duration_cast<std::chrono::seconds>(time);
-    Timeout.tv_sec = SecondsDuration.count();
-    Timeout.tv_nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(time - SecondsDuration).count();
+    struct timespec Timeout = detail::DurationToTimespec(time);
     return Wait(&Timeout);
   }
 
@@ -94,21 +189,52 @@ private:
 class InterruptableConditionVariable final {
 public:
   bool Wait(struct timespec* Timeout = nullptr) {
-    while (true) {
-      uint32_t Expected = SIGNALED;
-      uint32_t Desired = UNSIGNALED;
+    uint32_t Expected = SIGNALED;
+    uint32_t Desired = UNSIGNALED;
 
-      // If the mutex was already signaled then we can early exit
+    // If the mutex was already signaled then we can early exit
+    if (Mutex.compare_exchange_strong(Expected, Desired)) {
+      return true;
+    }
+
+    if (!Timeout) {
+      while (true) {
+        // WaitOnAddress returns when the value at `Address` differs from the value at `CompareAddress`.
+        WaitOnAddress(&Mutex, &Desired, 4, INFINITE);
+
+        Expected = SIGNALED;
+        if (Mutex.compare_exchange_strong(Expected, Desired)) {
+          return true;
+        }
+      }
+    }
+
+    constexpr long NanosecondsPerSecond = 1'000'000'000L;
+    if (Timeout->tv_sec < 0 || Timeout->tv_nsec < 0 || Timeout->tv_nsec >= NanosecondsPerSecond ||
+        (Timeout->tv_sec == 0 && Timeout->tv_nsec == 0)) {
+      return false;
+    }
+
+    const auto Deadline = detail::ComputeSaturatedSteadyDeadline(std::chrono::steady_clock::now(), *Timeout);
+
+    while (true) {
+      const auto Now = std::chrono::steady_clock::now();
+      if (Now >= Deadline) {
+        return false;
+      }
+
+      const auto RemainingNS = std::chrono::duration_cast<std::chrono::nanoseconds>(Deadline - Now).count();
+      const uint64_t RemainingMS = (static_cast<uint64_t>(RemainingNS) + 999'999ULL) / 1'000'000ULL;
+      const DWORD WaitMS = static_cast<DWORD>(std::min<uint64_t>(RemainingMS, static_cast<uint64_t>(INFINITE - 1)));
+
+      bool Result = WaitOnAddress(&Mutex, &Desired, 4, WaitMS);
+
+      Expected = SIGNALED;
       if (Mutex.compare_exchange_strong(Expected, Desired)) {
         return true;
       }
-      // Windows only supports millisecond granularity.
-      const uint32_t TimeoutMS = Timeout ? Timeout->tv_sec * 1000 + (Timeout->tv_nsec / 1000000) : 0;
 
-      // WaitOnAddress returns when the value at `Address` differs from the value at `CompareAddress`.
-      bool Result = WaitOnAddress(&Mutex, &Desired, 4, TimeoutMS);
-
-      if (Timeout && Result == false && GetLastError() == ERROR_TIMEOUT) {
+      if (!Result && GetLastError() == ERROR_TIMEOUT && std::chrono::steady_clock::now() >= Deadline) {
         return false;
       }
     }
@@ -116,10 +242,7 @@ public:
 
   template<class Rep, class Period>
   bool WaitFor(const std::chrono::duration<Rep, Period>& time) {
-    struct timespec Timeout {};
-    auto SecondsDuration = std::chrono::duration_cast<std::chrono::seconds>(time);
-    Timeout.tv_sec = SecondsDuration.count();
-    Timeout.tv_nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(time - SecondsDuration).count();
+    struct timespec Timeout = detail::DurationToTimespec(time);
     return Wait(&Timeout);
   }
 

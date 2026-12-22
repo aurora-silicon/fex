@@ -14,7 +14,7 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 68
   },
   "Comment": [
     "These are instruction combinations that could be more optimal if FEX optimized for them"
@@ -80,7 +80,7 @@
     },
     "cmp with memory and dead flags keeps the load": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Compare against memory with the flags overwritten before any read.",
         "The compare can go but the load has to stay: it may fault, and HotSpot's C1",
@@ -93,13 +93,12 @@
       "ExpectedArm64ASM": [
         "ldapur x20, [x5]",
         "nop",
-        "add x21, x10, #0x128 (296)",
-        "ldapur x27, [x21]",
+        "add x21, x10, #0x100 (256)",
+        "ldapur x27, [x21, #40]",
         "nop",
         "adds x26, x27, #0x1 (1)",
-        "add x21, x10, #0x128 (296)",
         "nop",
-        "stlur x26, [x21]",
+        "stlur x26, [x21, #40]",
         "cfinv"
       ]
     }

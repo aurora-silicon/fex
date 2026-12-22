@@ -400,16 +400,15 @@ DEF_OP(VFCVTN2) {
   const auto VectorLower = GetVReg(Op->VectorLower);
   const auto VectorUpper = GetVReg(Op->VectorUpper);
 
-  auto Lower = VectorLower;
-  if (Dst != VectorLower) {
+  if (Dst == VectorLower) {
+    fcvtn2(SubEmitSize, Dst.Q(), VectorUpper.Q());
+  } else if (Dst != VectorUpper) {
+    mov(Dst.Q(), VectorLower.Q());
+    fcvtn2(SubEmitSize, Dst.Q(), VectorUpper.Q());
+  } else {
     mov(VTMP1.Q(), VectorLower.Q());
-    Lower = VTMP1;
-  }
-
-  fcvtn2(SubEmitSize, Lower.Q(), VectorUpper.Q());
-
-  if (Dst != VectorLower) {
-    mov(Dst.Q(), Lower.Q());
+    fcvtn2(SubEmitSize, VTMP1.Q(), VectorUpper.Q());
+    mov(Dst.Q(), VTMP1.Q());
   }
 }
 
@@ -433,16 +432,15 @@ DEF_OP(VBFCVTN2) {
   const auto VectorLower = GetVReg(Op->VectorLower);
   const auto VectorUpper = GetVReg(Op->VectorUpper);
 
-  auto Lower = VectorLower;
-  if (Dst != VectorLower) {
+  if (Dst == VectorLower) {
+    bfcvtn2(Dst.Q(), VectorUpper.Q());
+  } else if (Dst != VectorUpper) {
+    mov(Dst.Q(), VectorLower.Q());
+    bfcvtn2(Dst.Q(), VectorUpper.Q());
+  } else {
     mov(VTMP1.Q(), VectorLower.Q());
-    Lower = VTMP1;
-  }
-
-  bfcvtn2(Lower.Q(), VectorUpper.Q());
-
-  if (Dst != VectorLower) {
-    mov(Dst.Q(), Lower.Q());
+    bfcvtn2(VTMP1.Q(), VectorUpper.Q());
+    mov(Dst.Q(), VTMP1.Q());
   }
 }
 

@@ -69,7 +69,8 @@ namespace DiskCache {
     uint32_t GuestSize;
     XXH128_hash_t GuestHash;
     fextl::shared_ptr<fextl::vector<uint8_t>> MemoryBlob;
-    fextl::vector<uint32_t> GuestExtents;
+    // Empty when the entire guest block is one extent, [0, GuestSize).
+    fextl::vector<uint32_t> SparseGuestExtents;
     std::optional<fextl::list<MemoryLRUKey>::iterator> LRUEntry;
   };
 
@@ -154,9 +155,9 @@ namespace DiskCache {
       return FD ? FD->GetHandle() : (File::File::FileHandleType)-1;
     }
     ssize_t Size();
-    bool ReadAll(fextl::vector<uint8_t>& Out); // from first blob
     bool ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
-    bool WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset);
+    bool WriteBlob(ssize_t FileSize, const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks,
+                   uint64_t& OutBlobOffset);
 
   private:
     static constexpr uint32_t OPEN_LOCK_TIMEOUT_MS = 100;
@@ -169,7 +170,7 @@ namespace DiskCache {
   class IndexedDB {
   public:
     ~IndexedDB();
-    bool Open(const fextl::string& CacheDBName, bool ReadOnly);
+    bool Open(const fextl::string& CacheDBName, bool ReadOnly, bool AllowMapping = true);
     void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
@@ -280,7 +281,7 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 65;
+  static constexpr uint16_t FormatVersion = 68;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

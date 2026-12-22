@@ -25,22 +25,34 @@ void StatAllocBase::SaveHeader(FEXCore::SHMStats::AppType AppType) {
 }
 
 bool StatAllocBase::AllocateMoreSlots() {
+  if (!Base || !Head || !Stats) {
+    return false;
+  }
+
+  const uint32_t TargetSize = FEXCore::Utils::WinSyncSHM::ComputeNextStatsSize(CurrentSize, MAX_STATS_SIZE);
+  if (TargetSize == 0) {
+    return false;
+  }
+
   const auto OriginalSlotCount = TotalSlotsFromSize();
-
-  uint32_t NewSize = FrontendAllocateSlots(CurrentSize * 2);
-
-  if (NewSize == CurrentSize) {
+  const uint32_t NewSize = FrontendAllocateSlots(TargetSize);
+  if (!FEXCore::Utils::WinSyncSHM::DidStatsAllocationGrow(CurrentSize, NewSize, sizeof(FEXCore::SHMStats::ThreadStatsHeader),
+                                                          sizeof(FEXCore::SHMStats::ThreadStats))) {
     return false;
   }
 
   CurrentSize = NewSize;
   Head->Size.store(CurrentSize, std::memory_order_relaxed);
-  RemainingSlots = TotalSlotsFromSize() - OriginalSlotCount;
+  RemainingSlots += TotalSlotsFromSize() - OriginalSlotCount;
 
   return true;
 }
 
 FEXCore::SHMStats::ThreadStats* StatAllocBase::AllocateSlot(uint32_t TID) {
+  if (!Base || !Head || !Stats) {
+    return nullptr;
+  }
+
   if (!RemainingSlots) {
     if (!AllocateMoreSlots()) {
       return nullptr;
@@ -50,11 +62,16 @@ FEXCore::SHMStats::ThreadStats* StatAllocBase::AllocateSlot(uint32_t TID) {
   // Find a free slot
   store_memory_barrier();
   FEXCore::SHMStats::ThreadStats* AllocatedSlot {};
-  for (size_t i = 0; i < TotalSlotsFromSize(); ++i) {
-    AllocatedSlot = &Stats[i];
-    if (AllocatedSlot->TID.load(std::memory_order_relaxed) == 0) {
+  const uint32_t TotalSlots = TotalSlotsFromSize();
+  for (size_t i = 0; i < TotalSlots; ++i) {
+    if (Stats[i].TID.load(std::memory_order_relaxed) == 0) {
+      AllocatedSlot = &Stats[i];
       break;
     }
+  }
+  if (!AllocatedSlot) {
+    RemainingSlots = 0;
+    return nullptr;
   }
 
   --RemainingSlots;
@@ -78,7 +95,7 @@ FEXCore::SHMStats::ThreadStats* StatAllocBase::AllocateSlot(uint32_t TID) {
 }
 
 void StatAllocBase::DeallocateSlot(FEXCore::SHMStats::ThreadStats* AllocatedSlot) {
-  if (!AllocatedSlot) {
+  if (!AllocatedSlot || !Base || !Head || !Stats) {
     return;
   }
 
@@ -93,14 +110,18 @@ void StatAllocBase::DeallocateSlot(FEXCore::SHMStats::ThreadStats* AllocatedSlot
   const bool IsTail = AllocatedSlot == StatTail;
 
   // Update the linked list.
-  if (Head->Head == SlotOffset) {
+  if (Head->Head.load(std::memory_order_relaxed) == SlotOffset) {
     Head->Head.store(AllocatedSlotNext, std::memory_order_relaxed);
     if (IsTail) {
       StatTail = nullptr;
     }
   } else {
-    for (size_t i = 0; i < TotalSlotsFromSize(); ++i) {
+    const uint32_t TotalSlots = TotalSlotsFromSize();
+    for (size_t i = 0; i < TotalSlots; ++i) {
       auto Slot = &Stats[i];
+      if (Slot->TID.load(std::memory_order_relaxed) == 0) {
+        continue;
+      }
       auto NextSlotOffset = Slot->Next.load(std::memory_order_relaxed);
 
       if (NextSlotOffset == SlotOffset) {
@@ -114,6 +135,9 @@ void StatAllocBase::DeallocateSlot(FEXCore::SHMStats::ThreadStats* AllocatedSlot
       }
     }
   }
+
+  // Clear Next after unlinking so future deallocations cannot match stale links on a freed slot.
+  AllocatedSlot->Next.store(0, std::memory_order_relaxed);
 
   ++RemainingSlots;
 }

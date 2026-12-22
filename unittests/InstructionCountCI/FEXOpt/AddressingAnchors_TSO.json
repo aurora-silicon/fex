@@ -1,0 +1,92 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "TSO",
+      "LRCPC",
+      "LRCPC2",
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP"
+    ],
+    "BinaryCacheVersion": 68
+  },
+  "Comment": [
+    "Verify LRCPC2 TSO anchor caching reuses 256-byte and 4 KiB boundary anchors",
+    "across RMW operations and nearby scalar loads/stores."
+  ],
+  "Instructions": {
+    "LRCPC2 TSO negative stack loads share anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov rax, [rbp - 0x180]",
+        "mov rcx, [rbp - 0x188]",
+        "mov rdx, [rbp - 0x190]"
+      ],
+      "ExpectedArm64ASM": [
+        "sub x20, x9, #0x200 (512)",
+        "ldapur x4, [x20, #128]",
+        "nop",
+        "ldapur x7, [x20, #120]",
+        "nop",
+        "ldapur x5, [x20, #112]",
+        "nop"
+      ]
+    },
+    "LRCPC2 TSO positive struct loads share anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov rax, [rbx + 0x200]",
+        "mov rcx, [rbx + 0x208]",
+        "mov rdx, [rbx + 0x210]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x6, #0x200 (512)",
+        "ldapur x4, [x20]",
+        "nop",
+        "ldapur x7, [x20, #8]",
+        "nop",
+        "ldapur x5, [x20, #16]",
+        "nop"
+      ]
+    },
+    "LRCPC2 TSO RMW reuses anchor between load and store": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "add qword [rsi + 0x128], 1"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x10, #0x100 (256)",
+        "ldapur x27, [x20, #40]",
+        "nop",
+        "adds x26, x27, #0x1 (1)",
+        "nop",
+        "stlur x26, [x20, #40]",
+        "cfinv"
+      ]
+    },
+    "LRCPC2 TSO 4 KiB boundary straddle shares anchor": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov rax, [rbp - 0x1008]",
+        "mov rcx, [rbp - 0x0ff8]"
+      ],
+      "ExpectedArm64ASM": [
+        "sub x20, x9, #0x1000 (4096)",
+        "ldapur x4, [x20, #-8]",
+        "nop",
+        "ldapur x7, [x20, #8]",
+        "nop"
+      ]
+    }
+  }
+}

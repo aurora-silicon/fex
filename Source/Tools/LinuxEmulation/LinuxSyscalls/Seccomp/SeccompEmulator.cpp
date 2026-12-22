@@ -15,8 +15,12 @@ $end_info$
 #include <CodeEmitter/Emitter.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/fextl/fmt.h>
+#include <FEXCore/fextl/vector.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/SeccompPolicyHelpers.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
 #include <fcntl.h>
@@ -121,6 +125,59 @@ $end_info$
 // - ptrace unsupported
 
 namespace FEX::HLE {
+static_assert(FEXCore::Utils::SeccompPolicy::MODE_DISABLED == SECCOMP_MODE_DISABLED);
+static_assert(FEXCore::Utils::SeccompPolicy::MODE_STRICT == SECCOMP_MODE_STRICT);
+static_assert(FEXCore::Utils::SeccompPolicy::MODE_FILTER == SECCOMP_MODE_FILTER);
+static_assert(FEXCore::Utils::SeccompPolicy::ACTION_KILL_PROCESS == SECCOMP_RET_KILL_PROCESS);
+static_assert(FEXCore::Utils::SeccompPolicy::ACTION_KILL_THREAD == SECCOMP_RET_KILL_THREAD);
+static_assert(FEXCore::Utils::SeccompPolicy::ACTION_TRAP == SECCOMP_RET_TRAP);
+static_assert(FEXCore::Utils::SeccompPolicy::ACTION_ERRNO == SECCOMP_RET_ERRNO);
+static_assert(FEXCore::Utils::SeccompPolicy::ACTION_USER_NOTIF == SECCOMP_RET_USER_NOTIF);
+static_assert(FEXCore::Utils::SeccompPolicy::ACTION_TRACE == SECCOMP_RET_TRACE);
+static_assert(FEXCore::Utils::SeccompPolicy::ACTION_LOG == SECCOMP_RET_LOG);
+static_assert(FEXCore::Utils::SeccompPolicy::ACTION_ALLOW == SECCOMP_RET_ALLOW);
+static_assert(FEXCore::Utils::SeccompPolicy::BPF_MAX_INSNS == BPF_MAXINSNS);
+
+namespace {
+bool WriteAll(int FD, const void* Buf, size_t Size) {
+  const auto* Bytes = static_cast<const uint8_t*>(Buf);
+  size_t Written = 0;
+  while (Written < Size) {
+    const ssize_t Res = ::write(FD, Bytes + Written, Size - Written);
+    if (Res < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (Res == 0) {
+      return false;
+    }
+    Written += static_cast<size_t>(Res);
+  }
+  return true;
+}
+
+bool ReadAll(int FD, void* Buf, size_t Size) {
+  auto* Bytes = static_cast<uint8_t*>(Buf);
+  size_t TotalRead = 0;
+  while (TotalRead < Size) {
+    const ssize_t Res = ::read(FD, Bytes + TotalRead, Size - TotalRead);
+    if (Res < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (Res == 0) {
+      return false;
+    }
+    TotalRead += static_cast<size_t>(Res);
+  }
+  return true;
+}
+} // namespace
+
 uint64_t SeccompEmulator::Handle(FEXCore::Core::CpuStateFrame* Frame, uint32_t Op, uint32_t flags, void* arg) {
   // If seccomp isn't enabled then say so.
   if (!NeedsSeccomp) {
@@ -146,6 +203,7 @@ uint64_t SeccompEmulator::GetSeccomp(FEXCore::Core::CpuStateFrame* Frame) {
   }
 
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+  auto lk = FEXCore::MaskSignalsAndLockMutex(FilterMutex);
   return Thread->SeccompMode;
 }
 
@@ -196,6 +254,18 @@ void SeccompEmulator::FreeSeccompFilters(FEX::HLE::ThreadStateObject* Thread) {
   }
 }
 
+bool SeccompEmulator::TryLockBeforeFork() {
+  return FilterMutex.try_lock();
+}
+
+void SeccompEmulator::UnlockAfterFork(bool Child) {
+  if (Child) {
+    FilterMutex.StealAndDropActiveLocks();
+  } else {
+    FilterMutex.unlock();
+  }
+}
+
 struct SerializedFilter {
   size_t CodeSize;
   uint32_t FilterInstructions;
@@ -211,7 +281,8 @@ struct SerializationHeader {
 
 std::optional<int> SeccompEmulator::SerializeFilters(FEXCore::Core::CpuStateFrame* Frame) {
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-  if (Thread->SeccompMode == SECCOMP_MODE_DISABLED) {
+  auto lk = FEXCore::MaskSignalsAndLockMutex(FilterMutex);
+  if (Thread->SeccompMode == SECCOMP_MODE_DISABLED || Thread->Filters.empty()) {
     // Didn't have seccomp enabled.
     return std::nullopt;
   }
@@ -228,8 +299,7 @@ std::optional<int> SeccompEmulator::SerializeFilters(FEXCore::Core::CpuStateFram
     .SeccompMode = Thread->SeccompMode,
   };
 
-  int Res = write(FD, &Header, sizeof(Header));
-  if (Res == -1) {
+  if (!WriteAll(FD, &Header, sizeof(Header))) {
     LogMan::Msg::EFmt("Couldn't write header!");
     close(FD);
     return -1;
@@ -242,15 +312,13 @@ std::optional<int> SeccompEmulator::SerializeFilters(FEXCore::Core::CpuStateFram
       .ShouldLog = Filter->ShouldLog,
     };
 
-    Res = write(FD, &SFilter, sizeof(SFilter));
-    if (Res == -1) {
+    if (!WriteAll(FD, &SFilter, sizeof(SFilter))) {
       LogMan::Msg::EFmt("Couldn't write filter header!");
       close(FD);
       return -1;
     }
 
-    Res = write(FD, (const void*)Filter->Func, Filter->MappedSize);
-    if (Res == -1) {
+    if (!WriteAll(FD, reinterpret_cast<const void*>(Filter->Func), Filter->MappedSize)) {
       LogMan::Msg::EFmt("Couldn't write filter!");
       close(FD);
       return -1;
@@ -270,46 +338,73 @@ std::optional<int> SeccompEmulator::SerializeFilters(FEXCore::Core::CpuStateFram
 
 void SeccompEmulator::DeserializeFilters(FEXCore::Core::CpuStateFrame* Frame, int FD) {
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+  auto lk = FEXCore::MaskSignalsAndLockMutex(FilterMutex);
 
-  SerializationHeader Header;
-  int Res = read(FD, &Header, sizeof(Header));
-  if (Res == -1 || Res != sizeof(Header)) {
-    LogMan::Msg::EFmt("Couldn't read Seccomp header!");
+  SerializationHeader Header {};
+  if (!ReadAll(FD, &Header, sizeof(Header)) ||
+      !FEXCore::Utils::SeccompPolicy::ValidateSerializedHeader(Header.NumberOfFilters, Header.SeccompMode)) {
+    LogMan::Msg::EFmt("Couldn't read valid Seccomp header!");
     close(FD);
     return;
   }
 
+  const size_t HostPageSize = std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+  fextl::vector<SeccompFilterInfo> Deserialized;
+  fextl::vector<uint32_t> ChainInsns;
+  Deserialized.reserve(Header.NumberOfFilters);
+  ChainInsns.reserve(Header.NumberOfFilters);
+
+  auto Cleanup = [&Deserialized]() {
+    for (const auto& Entry : Deserialized) {
+      FEXCore::Allocator::munmap(reinterpret_cast<void*>(Entry.Func), Entry.MappedSize);
+    }
+  };
+
   for (size_t i = 0; i < Header.NumberOfFilters; ++i) {
-    SerializedFilter SFilter;
+    SerializedFilter SFilter {};
 
-    Res = read(FD, &SFilter, sizeof(SFilter));
-    if (Res == -1 || Res != sizeof(SFilter)) {
-      LogMan::Msg::EFmt("Couldn't read Seccomp Filter header!");
+    if (!ReadAll(FD, &SFilter, sizeof(SFilter)) ||
+        !FEXCore::Utils::SeccompPolicy::ValidateSerializedFilterEntry(SFilter.CodeSize, SFilter.FilterInstructions) ||
+        !FEXCore::Utils::SeccompPolicy::ValidateChainInstructionBudget(ChainInsns, SFilter.FilterInstructions)) {
+      LogMan::Msg::EFmt("Couldn't read valid Seccomp Filter header!");
+      Cleanup();
       close(FD);
       return;
     }
-    auto Ptr = FEXCore::Allocator::mmap(nullptr, SFilter.CodeSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (Ptr == (void*)~0ULL) {
+
+    const size_t MappedSize = FEXCore::AlignUp(SFilter.CodeSize, HostPageSize);
+    auto Ptr = FEXCore::Allocator::mmap(nullptr, MappedSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!Ptr || Ptr == MAP_FAILED) {
       LogMan::Msg::EFmt("Couldn't allocate ptr for filter!");
+      Cleanup();
       close(FD);
       return;
     }
 
-    Res = read(FD, Ptr, SFilter.CodeSize);
-    if (Res == -1 || Res != SFilter.CodeSize) {
+    if (!ReadAll(FD, Ptr, SFilter.CodeSize)) {
       LogMan::Msg::EFmt("Couldn't read Seccomp Filter code!");
+      FEXCore::Allocator::munmap(Ptr, MappedSize);
+      Cleanup();
       close(FD);
       return;
     }
 
-    ::mprotect(Ptr, SFilter.CodeSize, PROT_READ | PROT_EXEC);
+    ARMEmitter::Emitter::ClearICache(Ptr, SFilter.CodeSize);
+    if (::mprotect(Ptr, MappedSize, PROT_READ | PROT_EXEC) != 0) {
+      LogMan::Msg::EFmt("Couldn't protect Seccomp Filter code!");
+      FEXCore::Allocator::munmap(Ptr, MappedSize);
+      Cleanup();
+      close(FD);
+      return;
+    }
 
-    FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(Ptr), SFilter.CodeSize);
+    FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(Ptr), MappedSize);
+    Deserialized.emplace_back(SeccompFilterInfo {(SeccompFilterFunc)Ptr, 1, MappedSize, SFilter.FilterInstructions, SFilter.ShouldLog});
+    ChainInsns.emplace_back(SFilter.FilterInstructions);
+  }
 
-    auto& it =
-      Filters.emplace_back(SeccompFilterInfo {(SeccompFilterFunc)Ptr, 1, SFilter.CodeSize, SFilter.FilterInstructions, SFilter.ShouldLog});
-    TotalFilterInstructions += SFilter.FilterInstructions;
-
+  for (const auto& Entry : Deserialized) {
+    auto& it = Filters.emplace_back(Entry);
     // Append the filter to the thread.
     Thread->Filters.emplace_back(&it);
   }
@@ -323,10 +418,24 @@ SeccompEmulator::ExecuteFilterResult
 SeccompEmulator::ExecuteFilter(FEXCore::Core::CpuStateFrame* Frame, uint64_t JITPC, FEX::HLE::SyscallArguments* Args) {
   if (!HasFilter(Frame)) {
     // Seccomp not installed. Allow it.
-    return {false, 0};
+    return {false, false, 0};
   }
   // Reconstruct the RIP from the JITPC.
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+
+  // Snapshot the thread's filter list under FilterMutex so concurrent TSyncFilters
+  // cannot reallocate Thread->Filters while we iterate it.
+  fextl::vector<SeccompFilterInfo*> FilterSnapshot;
+  uint32_t ThreadSeccompMode {};
+  {
+    auto lk = FEXCore::MaskSignalsAndLockMutex(FilterMutex);
+    if (Thread->Filters.empty()) {
+      return {false, false, 0};
+    }
+    FilterSnapshot = Thread->Filters;
+    ThreadSeccompMode = Thread->SeccompMode;
+  }
+
   const uint64_t RIP = Thread->Thread->CTX->RestoreRIPFromHostPC(Frame->Thread, JITPC);
 
   const auto Arch = Is64BitMode() ? AUDIT_ARCH_X86_64 : AUDIT_ARCH_I386;
@@ -354,7 +463,7 @@ SeccompEmulator::ExecuteFilter(FEXCore::Core::CpuStateFrame* Frame, uint64_t JIT
 
     bool HasResult {};
     // seccomp filters are executed from latest added to oldest.
-    for (auto it = Thread->Filters.rbegin(); it != Thread->Filters.rend(); ++it) {
+    for (auto it = FilterSnapshot.rbegin(); it != FilterSnapshot.rend(); ++it) {
       // Explicitly zero scratch memory.
       memset(&Data.ScratchMemory, 0, sizeof(Data.ScratchMemory));
 
@@ -397,7 +506,7 @@ SeccompEmulator::ExecuteFilter(FEXCore::Core::CpuStateFrame* Frame, uint64_t JIT
     int Signal = 0;
     switch (ActionMasked) {
     case SECCOMP_RET_KILL_PROCESS:
-    case SECCOMP_RET_KILL_THREAD: Signal = GetKillSignal(); break;
+    case SECCOMP_RET_KILL_THREAD: Signal = GetKillSignal(ThreadSeccompMode); break;
     case SECCOMP_RET_TRAP: Signal = SIGSYS; break;
     default: break;
     }
@@ -412,66 +521,68 @@ SeccompEmulator::ExecuteFilter(FEXCore::Core::CpuStateFrame* Frame, uint64_t JIT
                       Filename(), Signal, Arch, Args->Argument[0], RIP, SeccompResult);
   }
 
+  const auto Disposition = FEXCore::Utils::SeccompPolicy::ClassifySeccompAction(ActionMasked);
+
   switch (ActionMasked) {
   // Unknown actions behave like RET_KILL_PROCESS.
   default:
   case SECCOMP_RET_KILL_PROCESS: {
-    const int KillSignal = GetKillSignal();
+    const int KillSignal = GetKillSignal(ThreadSeccompMode);
     // Ignores signal handler and sigmask
     uint64_t Mask = 1ULL << (KillSignal - 1);
     SignalDelegation->GuestSigProcMask(Thread, SIG_UNBLOCK, &Mask, nullptr);
     SignalDelegation->UninstallHostHandler(KillSignal);
-    kill(0, KillSignal);
-    break;
+    ::kill(::getpid(), KillSignal);
+    return {Disposition.EarlyReturn, Disposition.Trapped, 0};
   }
   case SECCOMP_RET_KILL_THREAD: {
     // Ignores signal handler and sigmask
-    uint64_t Mask = 1 << (SIGSYS - 1);
+    uint64_t Mask = 1ULL << (SIGSYS - 1);
     SignalDelegation->GuestSigProcMask(Thread, SIG_UNBLOCK, &Mask, nullptr);
     SignalDelegation->UninstallHostHandler(SIGSYS);
     FHU::Syscalls::tgkill(::getpid(), ::gettid(), SIGSYS);
-    break;
+    return {Disposition.EarlyReturn, Disposition.Trapped, 0};
   }
   case SECCOMP_RET_TRAP: {
+    // Advance guest RIP past the 2-byte `syscall` / `int 0x80` instruction before
+    // delivering SIGSYS so ucontext RIP and si_call_addr match Linux ABI and
+    // returning from a SIGSYS handler resumes after the trapped syscall without
+    // executing the syscall or clobbering RAX.
+    const uint64_t NextRIP = Thread->Thread->CurrentFrame->State.rip + 2;
+    Thread->Thread->CurrentFrame->State.rip = NextRIP;
+
     siginfo_t Info {
       .si_signo = SIGSYS,
       .si_errno = static_cast<int32_t>(DataMasked),
       .si_code = 1, // SYS_SECCOMP
     };
 
-    Info.si_call_addr = reinterpret_cast<void*>(RIP);
+    Info.si_call_addr = reinterpret_cast<void*>(NextRIP);
     Info.si_syscall = Args->Argument[0];
     Info.si_arch = Arch;
 
     SignalDelegation->QueueSignal(::getpid(), ::gettid(), SIGSYS, &Info, true);
-    break;
+    return {Disposition.EarlyReturn, Disposition.Trapped, 0};
   }
   case SECCOMP_RET_ERRNO: {
     // errno return is clamped.
-    return {true, -(std::min<uint64_t>(DataMasked, 4095))};
+    return {Disposition.EarlyReturn, Disposition.Trapped, -(std::min<uint64_t>(DataMasked, 4095))};
   }
   case SECCOMP_RET_TRACE: {
     // When no tracer attached, behave like RET_ERRNO returning ENOSYS.
     // TODO: Implement once FEX supports tracing.
-    return {true, static_cast<uint64_t>(-ENOSYS)};
+    return {Disposition.EarlyReturn, Disposition.Trapped, static_cast<uint64_t>(-ENOSYS)};
   }
   case SECCOMP_RET_USER_NOTIF:
   case SECCOMP_RET_LOG:
   case SECCOMP_RET_ALLOW: break;
   }
 
-  return {false, 0};
+  return {Disposition.EarlyReturn, Disposition.Trapped, 0};
 }
 
 // Equivalent to seccomp(SECCOMP_SET_MODE_STRICT, ...);
 uint64_t SeccompEmulator::SetModeStrict(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const void* arg) {
-  const auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-
-  if (::prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0) {
-    // The caller did not have the CAP_SYS_ADMIN capability in its user namespace, or had not set no_new_privs before using SECCOMP_SET_MODE_FILTER.
-    return -EACCES;
-  }
-
   if (flags != 0) {
     // The specified flags are invalid for the given operation.
     return -EINVAL;
@@ -479,11 +590,6 @@ uint64_t SeccompEmulator::SetModeStrict(FEXCore::Core::CpuStateFrame* Frame, uin
 
   if (arg != nullptr) {
     // The specified arg are invalid for the given operation.
-    return -EINVAL;
-  }
-
-  if (Thread->SeccompMode == SECCOMP_MODE_FILTER) {
-    // Filter mode cannot move to strict
     return -EINVAL;
   }
 
@@ -529,47 +635,35 @@ uint64_t SeccompEmulator::SetModeStrict(FEXCore::Core::CpuStateFrame* Frame, uin
     .len = (unsigned short)(sizeof(strict_filter_x32) / sizeof(strict_filter_x32[0])),
     .filter = const_cast<struct sock_filter*>(strict_filter_x32),
   };
-  CurrentKillSignal = SIGKILL;
   const sock_fprog* prog = Is64BitMode() ? &prog_x64 : &prog_x32;
-  SetModeFilter(Frame, 0, prog);
-  Thread->SeccompMode = SECCOMP_MODE_STRICT;
-
-  return 0;
+  return SetModeFilter(Frame, 0, prog, /*RequireNoNewPrivs=*/false, SECCOMP_MODE_STRICT);
 }
 
 uint64_t SeccompEmulator::CanDoTSync(FEXCore::Core::CpuStateFrame* Frame) {
   auto ParentThread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
   auto Threads = SyscallHandler->TM.GetThreads();
 
+  fextl::vector<uintptr_t> CallerChain;
+  CallerChain.reserve(ParentThread->Filters.size());
+  for (const auto* Filter : ParentThread->Filters) {
+    CallerChain.emplace_back(reinterpret_cast<uintptr_t>(Filter->Func));
+  }
+
+  fextl::vector<uintptr_t> SiblingChain;
   for (auto& Thread : *Threads) {
     if (Thread == ParentThread) {
       // Skip same thread.
       continue;
     }
 
-    if (Thread->SeccompMode == SECCOMP_MODE_DISABLED) {
-      // Threads which have seccomp disabled are safe to TSync
-      continue;
+    SiblingChain.clear();
+    SiblingChain.reserve(Thread->Filters.size());
+    for (const auto* Filter : Thread->Filters) {
+      SiblingChain.emplace_back(reinterpret_cast<uintptr_t>(Filter->Func));
     }
 
-    if (Thread->SeccompMode != ParentThread->SeccompMode) {
-      /// If the seccomp mode differs between threads then it can't tsync.
-      /// Strict versus filter mode aren't tsync compatible.
+    if (!FEXCore::Utils::SeccompPolicy::IsTSyncChainCompatible(ParentThread->SeccompMode, CallerChain, Thread->SeccompMode, SiblingChain)) {
       return Thread->ThreadInfo.TID;
-    }
-
-    if (Thread->Filters.size() != ParentThread->Filters.size()) {
-      // If the filter count doesn't even match then it can't tsync.
-      return Thread->ThreadInfo.TID;
-    }
-
-    // Walk each filter and ensure the entry points are the same and in the same order.
-    for (size_t i = 0; i < ParentThread->Filters.size(); ++i) {
-      if (Thread->Filters[i]->Func != ParentThread->Filters[i]->Func) {
-        /// Entry point mismatch, not the same filter.
-        /// Not tsync compatible.
-        return Thread->ThreadInfo.TID;
-      }
     }
   }
 
@@ -581,18 +675,43 @@ void SeccompEmulator::TSyncFilters(FEXCore::Core::CpuStateFrame* Frame) {
   auto ParentThread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
   auto Threads = SyscallHandler->TM.GetThreads();
 
+  fextl::vector<uintptr_t> CallerChain;
+  CallerChain.reserve(ParentThread->Filters.size());
+  for (const auto* Filter : ParentThread->Filters) {
+    CallerChain.emplace_back(reinterpret_cast<uintptr_t>(Filter->Func));
+  }
+
+  fextl::vector<uintptr_t> SiblingChain;
   for (auto& Thread : *Threads) {
     if (Thread == ParentThread) {
       // Skip same thread.
       continue;
     }
 
-    Thread->Filters.clear();
-    Thread->Filters = ParentThread->Filters;
-    for (auto& Filter : ParentThread->Filters) {
-      // Need to increment all the refcounters
-      std::atomic_ref<uint64_t>(Filter->RefCount)++;
+    SiblingChain.clear();
+    SiblingChain.reserve(Thread->Filters.size());
+    for (const auto* Filter : Thread->Filters) {
+      SiblingChain.emplace_back(reinterpret_cast<uintptr_t>(Filter->Func));
     }
+
+    if (const auto AppendStart = FEXCore::Utils::SeccompPolicy::ComputeTSyncAppendStart(CallerChain, SiblingChain)) {
+      // Preserve existing ancestor prefix references and only add/refcount the missing suffix.
+      for (size_t i = *AppendStart; i < ParentThread->Filters.size(); ++i) {
+        auto* Filter = ParentThread->Filters[i];
+        Thread->Filters.emplace_back(Filter);
+        std::atomic_ref<uint64_t>(Filter->RefCount)++;
+      }
+    } else {
+      // Defensive fallback: release existing references before replacing so RefCount never leaks.
+      for (auto* Filter : Thread->Filters) {
+        std::atomic_ref<uint64_t>(Filter->RefCount).fetch_sub(1);
+      }
+      Thread->Filters = ParentThread->Filters;
+      for (auto* Filter : ParentThread->Filters) {
+        std::atomic_ref<uint64_t>(Filter->RefCount)++;
+      }
+    }
+
     Thread->SeccompMode = ParentThread->SeccompMode;
     if (Thread->Thread && Thread->Thread->CurrentFrame) {
       std::atomic_ref<uint32_t>(Thread->Thread->CurrentFrame->HasSeccompFilter).store(Thread->Filters.empty() ? 0U : 1U, std::memory_order_release);
@@ -601,7 +720,8 @@ void SeccompEmulator::TSyncFilters(FEXCore::Core::CpuStateFrame* Frame) {
 }
 
 // Equivalent to seccomp(SECCOMP_SET_MODE_FILTER, ...);
-uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const sock_fprog* prog) {
+uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const sock_fprog* prog, bool RequireNoNewPrivs,
+                                        uint32_t TargetMode) {
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
   // Order of checks in this function matter
@@ -631,7 +751,7 @@ uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uin
     return -EFAULT;
   }
 
-  if (::prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0) {
+  if (RequireNoNewPrivs && ::prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0) {
     // The caller did not have the CAP_SYS_ADMIN capability in its user namespace, or had not set no_new_privs before using SECCOMP_SET_MODE_FILTER.
     return -EACCES;
   }
@@ -642,11 +762,24 @@ uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uin
     return -EINVAL;
   }
 
+  if (!prog->filter) {
+    return -EFAULT;
+  }
+
   // Don't interrupt me while I'm jitting.
   auto lk = FEXCore::MaskSignalsAndLockMutex(FilterMutex);
 
-  const size_t TotalFinalInstructions = TotalFilterInstructions + prog->len + Thread->Filters.size() * BPF_MULTIFILTERPENALTY;
-  if (TotalFinalInstructions > BPF_MAX_INSNS_PER_PATH) {
+  if (TargetMode == SECCOMP_MODE_STRICT && Thread->SeccompMode == SECCOMP_MODE_FILTER) {
+    // Filter mode cannot move to strict.
+    return -EINVAL;
+  }
+
+  fextl::vector<uint32_t> ExistingChainInsns;
+  ExistingChainInsns.reserve(Thread->Filters.size());
+  for (const auto* Filter : Thread->Filters) {
+    ExistingChainInsns.emplace_back(Filter->FilterInstructions);
+  }
+  if (!FEXCore::Utils::SeccompPolicy::ValidateChainInstructionBudget(ExistingChainInsns, prog->len)) {
     return -ENOMEM;
   }
 
@@ -673,11 +806,10 @@ uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uin
   auto Result = emit.JITFilter(flags, prog);
   if (Result == 0) {
     auto& it = Filters.emplace_back(SeccompFilterInfo {(SeccompFilterFunc)emit.GetFunc(), 1, emit.AllocationSize(), prog->len, LoggingEnabled});
-    TotalFilterInstructions += prog->len;
 
     // Append the filter to the thread.
     Thread->Filters.emplace_back(&it);
-    Thread->SeccompMode = SECCOMP_MODE_FILTER;
+    Thread->SeccompMode = TargetMode;
     std::atomic_ref<uint32_t>(Frame->HasSeccompFilter).store(1U, std::memory_order_release);
     if (flags & SECCOMP_FILTER_FLAG_TSYNC) {
       TSyncFilters(Frame);
@@ -718,6 +850,9 @@ uint64_t SeccompEmulator::GetNotifSizes(uint32_t flags, struct seccomp_notif_siz
   if (flags != 0) {
     // Unknown flags passed in
     return -EINVAL;
+  }
+  if (!sizes) {
+    return -EFAULT;
   }
   sizes->seccomp_notif = sizeof(struct seccomp_notif);
   sizes->seccomp_notif_resp = sizeof(struct seccomp_notif_resp);

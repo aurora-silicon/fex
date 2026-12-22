@@ -1,0 +1,376 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "CSSC",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 68
+  },
+  "Comment": [
+    "Verify ARM64 codegen for SHL r/m, 1 (adds/cmn), TZCNT/LZCNT flags (cmp+ccmp),",
+    "BSR/FindMSB (clz+eor), 16-bit POPCNT (AllowUpperGarbage), and x87 FILD (clz +",
+    "reused NZCV csel)."
+  ],
+  "Instructions": {
+    "shl al, 1 (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "shl al, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl w0, w4, #24",
+        "cmn w0, w4, lsl #24",
+        "add w26, w4, w4",
+        "bfxil x4, x26, #0, #8",
+        "cfinv"
+      ]
+    },
+    "shl ax, 1 (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "shl ax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl w0, w4, #16",
+        "cmn w0, w4, lsl #16",
+        "add w26, w4, w4",
+        "bfxil x4, x26, #0, #16",
+        "cfinv"
+      ]
+    },
+    "shl eax, 1 (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shl eax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "adds w26, w4, w4",
+        "cfinv",
+        "mov x4, x26"
+      ]
+    },
+    "shl rax, 1 (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shl rax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "adds x26, x4, x4",
+        "cfinv",
+        "mov x4, x26"
+      ]
+    },
+    "shl dword [rbx], 1 (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "shl dword [rbx], 1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr w20, [x6]",
+        "adds w26, w20, w20",
+        "str w26, [x6]",
+        "cfinv"
+      ]
+    },
+    "shl rax, 1 + adc rdx, 0 (dead flags after)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "shl rax, 1",
+        "adc rdx, 0",
+        "xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "adds x4, x4, x4",
+        "mov w7, #0x0",
+        "cfinv",
+        "cinc x5, x5, lo",
+        "negs w26, wzr"
+      ]
+    },
+    "shl eax, 1 (dead flags)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shl eax, 1",
+        "xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "add w4, w4, w4",
+        "negs w26, wzr",
+        "mov w7, #0x0"
+      ]
+    },
+    "tzcnt ax, bx (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "tzcnt ax, bx"
+      ],
+      "ExpectedArm64ASM": [
+        "rbit w20, w6",
+        "orr w20, w20, #0x8000",
+        "clz w20, w20",
+        "bfxil x4, x20, #0, #16",
+        "cmp w20, #0x10 (16)",
+        "ccmp w20, #0, #nzcv, ne"
+      ]
+    },
+    "tzcnt eax, ebx (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "tzcnt eax, ebx"
+      ],
+      "ExpectedArm64ASM": [
+        "rbit w4, w6",
+        "clz w4, w4",
+        "cmp w4, #0x20 (32)",
+        "ccmp w4, #0, #nzcv, ne"
+      ]
+    },
+    "tzcnt rax, rbx (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "tzcnt rax, rbx"
+      ],
+      "ExpectedArm64ASM": [
+        "rbit x4, x6",
+        "clz x4, x4",
+        "cmp x4, #0x40 (64)",
+        "ccmp x4, #0, #nzcv, ne"
+      ]
+    },
+    "lzcnt ax, bx (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "lzcnt ax, bx"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl w20, w6, #16",
+        "orr w20, w20, #0x8000",
+        "clz w20, w20",
+        "bfxil x4, x20, #0, #16",
+        "cmp w20, #0x10 (16)",
+        "ccmp w20, #0, #nzcv, ne"
+      ]
+    },
+    "lzcnt eax, ebx (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "lzcnt eax, ebx"
+      ],
+      "ExpectedArm64ASM": [
+        "clz w4, w6",
+        "cmp w4, #0x20 (32)",
+        "ccmp w4, #0, #nzcv, ne"
+      ]
+    },
+    "lzcnt rax, rbx (live flags)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "lzcnt rax, rbx"
+      ],
+      "ExpectedArm64ASM": [
+        "clz x4, x6",
+        "cmp x4, #0x40 (64)",
+        "ccmp x4, #0, #nzcv, ne"
+      ]
+    },
+    "tzcnt eax, ebx (dead flags)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "tzcnt eax, ebx",
+        "xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "rbit w4, w6",
+        "clz w4, w4",
+        "negs w26, wzr",
+        "mov w7, #0x0"
+      ]
+    },
+    "bsr ax, bx": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "bsr ax, bx"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl w20, w6, #16",
+        "clz w20, w20",
+        "eor w20, w20, #0xf",
+        "tst w6, #0xffff",
+        "csel x20, x4, x20, eq",
+        "bfxil x4, x20, #0, #16"
+      ]
+    },
+    "bsr eax, ebx": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "bsr eax, ebx"
+      ],
+      "ExpectedArm64ASM": [
+        "clz w20, w6",
+        "eor w20, w20, #0x1f",
+        "tst w6, w6",
+        "csel x4, x4, x20, eq"
+      ]
+    },
+    "bsr rax, rbx": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "bsr rax, rbx"
+      ],
+      "ExpectedArm64ASM": [
+        "clz x20, x6",
+        "eor x20, x20, #0x3f",
+        "tst x6, x6",
+        "csel x4, x4, x20, eq"
+      ]
+    },
+    "popcnt ax, bx": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "popcnt ax, bx"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov s0, w6",
+        "cnt v0.8b, v0.8b",
+        "addp v0.8b, v0.8b, v0.8b",
+        "umov w20, v0.b[0]",
+        "bfxil x4, x20, #0, #16",
+        "mov w27, #0x0",
+        "cmp w20, #0x0 (0)",
+        "mov w26, #0x1"
+      ]
+    },
+    "fild word [rax]": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 26,
+      "x86Insts": [
+        "fild word [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsh x20, [x4]",
+        "mrs x21, nzcv",
+        "cmp x20, #0x0 (0)",
+        "mov w22, #0x8000",
+        "csel x22, x22, xzr, lt",
+        "cneg x20, x20, mi",
+        "clz x23, x20",
+        "lsl x20, x20, x23",
+        "mov w24, #0x403e",
+        "sub x23, x24, x23",
+        "csel x23, x23, xzr, ne",
+        "orr x22, x22, x23",
+        "fmov d2, x20",
+        "fmov v2.D[1], x22",
+        "msr nzcv, x21",
+        "ldrb w20, [x28, #1051]",
+        "add w20, w20, #0x7 (7)",
+        "and w20, w20, #0x7",
+        "strb w20, [x28, #1051]",
+        "add x21, x28, x20, lsl #4",
+        "str q2, [x21, #1056]",
+        "ldrb w21, [x28, #1202]",
+        "mov w22, #0x1",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20",
+        "strb w20, [x28, #1202]"
+      ]
+    },
+    "fild dword [rax]": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 26,
+      "x86Insts": [
+        "fild dword [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrsw x20, [x4]",
+        "mrs x21, nzcv",
+        "cmp x20, #0x0 (0)",
+        "mov w22, #0x8000",
+        "csel x22, x22, xzr, lt",
+        "cneg x20, x20, mi",
+        "clz x23, x20",
+        "lsl x20, x20, x23",
+        "mov w24, #0x403e",
+        "sub x23, x24, x23",
+        "csel x23, x23, xzr, ne",
+        "orr x22, x22, x23",
+        "fmov d2, x20",
+        "fmov v2.D[1], x22",
+        "msr nzcv, x21",
+        "ldrb w20, [x28, #1051]",
+        "add w20, w20, #0x7 (7)",
+        "and w20, w20, #0x7",
+        "strb w20, [x28, #1051]",
+        "add x21, x28, x20, lsl #4",
+        "str q2, [x21, #1056]",
+        "ldrb w21, [x28, #1202]",
+        "mov w22, #0x1",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20",
+        "strb w20, [x28, #1202]"
+      ]
+    },
+    "fild qword [rax]": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 26,
+      "x86Insts": [
+        "fild qword [rax]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr x20, [x4]",
+        "mrs x21, nzcv",
+        "cmp x20, #0x0 (0)",
+        "mov w22, #0x8000",
+        "csel x22, x22, xzr, lt",
+        "cneg x20, x20, mi",
+        "clz x23, x20",
+        "lsl x20, x20, x23",
+        "mov w24, #0x403e",
+        "sub x23, x24, x23",
+        "csel x23, x23, xzr, ne",
+        "orr x22, x22, x23",
+        "fmov d2, x20",
+        "fmov v2.D[1], x22",
+        "msr nzcv, x21",
+        "ldrb w20, [x28, #1051]",
+        "add w20, w20, #0x7 (7)",
+        "and w20, w20, #0x7",
+        "strb w20, [x28, #1051]",
+        "add x21, x28, x20, lsl #4",
+        "str q2, [x21, #1056]",
+        "ldrb w21, [x28, #1202]",
+        "mov w22, #0x1",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20",
+        "strb w20, [x28, #1202]"
+      ]
+    }
+  }
+}

@@ -8,6 +8,7 @@
 #include <FEXCore/Utils/WritePriorityMutex.h>
 
 #include <FEXCore/fextl/map.h>
+#include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/memory_resource.h>
 #include <FEXCore/fextl/robin_map.h>
 #include <FEXCore/fextl/robin_set.h>
@@ -117,11 +118,40 @@ struct GuestToHostMap {
 
   struct BlockEntry {
     uint64_t HostCode;
-    fextl::vector<uint64_t> CodePages;
+
+  private:
+    // The common one-page mapping needs no page allocation under the map lock.
+    struct FreePages {
+      void operator()(uint64_t* Pages) const {
+        FEXCore::Allocator::aligned_free(Pages);
+      }
+    };
+    uint64_t InlinePage {};
+    fextl::unique_ptr<uint64_t[], FreePages> OtherPages;
+    size_t PageCount {};
+
+  public:
     // Start of the compiled block this entry is in, 0 if that block can't be reused.
     uint64_t BlockBegin {};
     // Set by the first L3 lookup that finds this entry, see MarkUsed.
     mutable uint8_t Used {};
+
+    BlockEntry(uint64_t Host, std::span<const uint64_t> Pages, uint64_t Begin)
+      : HostCode {Host}
+      , PageCount {Pages.size()}
+      , BlockBegin {Begin} {
+      if (PageCount == 1) {
+        InlinePage = Pages.front();
+      } else if (PageCount > 1) {
+        OtherPages.reset(static_cast<uint64_t*>(FEXCore::Allocator::aligned_alloc(alignof(uint64_t), Pages.size_bytes())));
+        std::copy(Pages.begin(), Pages.end(), OtherPages.get());
+      }
+    }
+
+    // Build the view on demand. Inserting or erasing another mapping can move the inline value.
+    std::span<const uint64_t> CodePages() const {
+      return {PageCount <= 1 ? &InlinePage : OtherPages.get(), PageCount};
+    }
 
     // A thread found this entry in L3: it runs code that a cache miss brought back, so it is likely to run again. Readers set it
     // concurrently.
@@ -182,9 +212,7 @@ struct GuestToHostMap {
     //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
     //       may already contain the block address. Since is comparatively rare, we'll just leak
     //       one of the two blocks in this case.
-    return BlockList
-      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end()), BlockBegin})
-      .first->second;
+    return BlockList.insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, CodePages, BlockBegin}).first->second;
   }
 
   bool HasCodePage(uint64_t Address, const LookupCacheReadLockToken&) const {
@@ -274,7 +302,8 @@ struct GuestToHostMap {
       return std::nullopt;
     }
 
-    ReusableBlock Block {It->second.BlockBegin, Record->second.Size, {}, It->second.CodePages};
+    const auto Pages = It->second.CodePages();
+    ReusableBlock Block {It->second.BlockBegin, Record->second.Size, {}, {Pages.begin(), Pages.end()}};
     // Invalidation removes every entry of a block at once, as each of its pages lists all of them.
     for (auto Entry : Record->second.Entries) {
       auto EntryIt = ReuseBlockList.find(Entry);
@@ -379,7 +408,8 @@ struct GuestToHostMap {
         auto It = BlockList.find(Entry);
         if (It != BlockList.end() && It->second.BlockBegin == Begin) {
           if (Block.Entries.empty()) {
-            Block.CodePages = It->second.CodePages;
+            const auto Pages = It->second.CodePages();
+            Block.CodePages.assign(Pages.begin(), Pages.end());
           }
           Block.Entries.emplace_back(Entry, It->second.HostCode);
         }
@@ -472,10 +502,11 @@ struct GuestToHostMap {
         }
       } else if (Snapshot) {
         const auto& ExistingEntry = Existing->second;
+        const auto Pages = ExistingEntry.CodePages();
         const uint32_t ExistingOffset = static_cast<uint32_t>(Snapshot->CodePagesPool.size());
-        const uint32_t ExistingCount = static_cast<uint32_t>(ExistingEntry.CodePages.size());
-        Snapshot->CodePagesPool.insert(Snapshot->CodePagesPool.end(), ExistingEntry.CodePages.begin(), ExistingEntry.CodePages.end());
-        for (auto CodePage : ExistingEntry.CodePages) {
+        const uint32_t ExistingCount = static_cast<uint32_t>(Pages.size());
+        Snapshot->CodePagesPool.insert(Snapshot->CodePagesPool.end(), Pages.begin(), Pages.end());
+        for (auto CodePage : Pages) {
           Snapshot->Pages.insert(CodePage >> 12);
         }
         Snapshot->Entries.emplace(Entry, CarriedEntry {ExistingEntry.HostCode, ExistingOffset, ExistingCount});
@@ -607,11 +638,12 @@ public:
           Entry->MarkUsed();
           HostPtr = Entry->HostCode;
           FromL3 = true;
-          if (Entry->CodePages.size() <= std::size(InlineCodePages)) {
-            InlineCodePageCount = Entry->CodePages.size();
-            std::copy(Entry->CodePages.begin(), Entry->CodePages.end(), InlineCodePages);
+          const auto Pages = Entry->CodePages();
+          if (Pages.size() <= std::size(InlineCodePages)) {
+            InlineCodePageCount = Pages.size();
+            std::copy(Pages.begin(), Pages.end(), InlineCodePages);
           } else {
-            OverflowCodePages = Entry->CodePages;
+            OverflowCodePages.assign(Pages.begin(), Pages.end());
           }
         }
       }
@@ -649,61 +681,67 @@ public:
       return L1Entry.HostCode;
     }
 
-    if (!Shared->Lock.TryLockSharedNoFP()) [[unlikely]] {
+    auto& Map = *Shared;
+    if (!Map.Lock.TryLockSharedNoFP()) [[unlikely]] {
       return 0;
     }
 
-#define FEX_UNLOCK_SHARED_NOFP()                                        do {                                                                    if (OutWakeSharedLock) {                                                *OutWakeSharedLock = Shared->Lock.UnlockSharedNoFPNeedsWake();      } else {                                                                Shared->Lock.UnlockSharedNoFP();                                    }                                                                   } while (0)
+    auto Unlock = [&]() {
+      if (OutWakeSharedLock) {
+        *OutWakeSharedLock = Map.Lock.UnlockSharedNoFPNeedsWake();
+      } else {
+        Map.Lock.UnlockSharedNoFP();
+      }
+    };
 
     uintptr_t HostPtr {};
-    bool FromL3 = false;
-    const bool L2Enabled = !DisableL2Cache();
-    LookupCacheEntry* L2Slot = nullptr;
-
-    if (L2Enabled) [[unlikely]] {
+    LookupCacheEntry* L2Fill = nullptr;
+    if (!DisableL2Cache()) [[unlikely]] {
       const auto PageIndex = (Address & (VirtualMemSize - 1)) >> 12;
-      const auto PageOffset = Address & 0x0FFFU;
       const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
       const auto LocalPagePointer = Pointers[PageIndex];
-      if (LocalPagePointer) {
-        auto* BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
-        L2Slot = &BlockPointers[PageOffset];
-        if (L2Slot->GuestCode == Address) {
-          HostPtr = L2Slot->HostCode;
-        }
+      if (!LocalPagePointer) {
+        // Only the slow path can allocate an L2 page, even if L3 has the block.
+        Unlock();
+        return 0;
+      }
+
+      auto& Slot = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer)[Address & 0x0FFFU];
+      if (Slot.GuestCode == Address && Slot.HostCode) [[likely]] {
+        HostPtr = Slot.HostCode;
+      } else {
+        // Defer the fill until L3 validation and the dynamic L1 resize check both succeed.
+        L2Fill = &Slot;
       }
     }
 
     if (!HostPtr) [[likely]] {
       // Try L3 (shared GuestToHostMap::BlockList)
-      auto It = Shared->BlockList.find(Address);
-      if (It == Shared->BlockList.end()) {
-        FEX_UNLOCK_SHARED_NOFP();
+      auto It = Map.BlockList.find(Address);
+      if (It == Map.BlockList.end()) {
+        Unlock();
         return 0;
       }
 
       const auto& Entry = It->second;
-      // Require an existing L2 page backing when L2 is enabled; otherwise fall back once
-      // so CacheBlockMapping can allocate or clear L2 cleanly.
-      if (!Entry.HostCode || (L2Enabled && !L2Slot)) {
-        FEX_UNLOCK_SHARED_NOFP();
+      if (!Entry.HostCode) {
+        Unlock();
         return 0;
       }
 
       // Require every guest code page of this block to already be tracked in this thread's
       // CachedCodePages so this path performs zero heap allocations. First-time blocks fall
       // back once to CompileBlock -> FindBlock -> CacheBlockMapping.
-      for (const auto CodePage : Entry.CodePages) {
+      for (const auto CodePage : Entry.CodePages()) {
         auto PageIt = CachedCodePages.find(CodePage >> 12);
         if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) {
-          FEX_UNLOCK_SHARED_NOFP();
+          Unlock();
           return 0;
         }
       }
 
       Entry.MarkUsed();
       HostPtr = Entry.HostCode;
-      FromL3 = true;
     }
 
     // Check the 1-second DynamicL1Cache resize tick BEFORE mutating L1/L2/L2L3CacheHits so
@@ -716,27 +754,28 @@ public:
 #ifdef ARCHITECTURE_arm64
         const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
         if (Freq != 0 && (ReadSampleCounter() - LastPeriodTicks) >= (Freq * SamplePeriodSeconds)) {
-          FEX_UNLOCK_SHARED_NOFP();
+          Unlock();
           return 0;
         }
 #else
-        FEX_UNLOCK_SHARED_NOFP();
+        Unlock();
         return 0;
 #endif
       }
     }
 
-    if (FromL3 && L2Slot) {
-      L2Slot->GuestCode = Address;
-      L2Slot->HostCode = HostPtr;
+    if (L2Fill) {
+      L2Fill->GuestCode = Address;
+      L2Fill->HostCode = HostPtr;
     }
 
-    AddL1Entry(Address, HostPtr);
+    // Only this thread can resize L1, and a pending resize returned above.
+    L1Entry.GuestCode = Address;
+    L1Entry.HostCode = HostPtr;
     if (TrackDynamicL1) {
       L2L3CacheHits = NextHits;
     }
-    FEX_UNLOCK_SHARED_NOFP();
-#undef FEX_UNLOCK_SHARED_NOFP
+    Unlock();
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
     return HostPtr;
@@ -921,7 +960,8 @@ public:
           const auto Address = *It;
           if (auto Entry = NewMap.FindBlock(Address, lk)) {
             Entry->MarkUsed();
-            BatchResolved.push_back({Address, Entry->HostCode, Entry->CodePages});
+            const auto Pages = Entry->CodePages();
+            BatchResolved.push_back({Address, Entry->HostCode, {Pages.begin(), Pages.end()}});
           } else {
             BatchMissing.push_back(Address);
           }
@@ -1068,7 +1108,7 @@ private:
   void ClearL2CacheNoLock();
 
   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken&) {
-    CacheBlockMappingNoLock(Address, Entry.CodePages, Entry.HostCode, L1Only);
+    CacheBlockMappingNoLock(Address, Entry.CodePages(), Entry.HostCode, L1Only);
   }
 
   // The L1/L2 part of CacheBlockMapping (thread-local; protected against cross-thread invalidation by CodeInvalidationMutex).

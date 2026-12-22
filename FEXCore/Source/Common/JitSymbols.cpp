@@ -3,10 +3,31 @@
 
 #include "Common/JitSymbols.h"
 
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 
 namespace FEXCore {
+namespace {
+  void WriteAll(int& fd, const char* Data, size_t Size) {
+    size_t Written = 0;
+    while (Written < Size && fd != -1) {
+      const ssize_t Result = write(fd, Data + Written, Size - Written);
+      if (Result > 0) {
+        Written += static_cast<size_t>(Result);
+        continue;
+      }
+      if (Result == -1 && errno == EINTR) {
+        continue;
+      }
+      if (Result == -1 && errno == EBADF) {
+        fd = -1;
+      }
+      break;
+    }
+  }
+} // namespace
+
 JITSymbols::JITSymbols() {}
 
 JITSymbols::~JITSymbols() {
@@ -16,6 +37,10 @@ JITSymbols::~JITSymbols() {
 }
 
 void JITSymbols::InitFile(uint32_t ProcessPID) {
+  if (fd != -1) {
+    close(fd);
+    fd = -1;
+  }
   // We can't use FILE here since we must be robust against forking processes closing our FD from under us.
   const auto PerfMap = fextl::fmt::format("/tmp/perf-{}.map", ProcessPID);
   fd = open(PerfMap.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644);
@@ -29,10 +54,7 @@ void JITSymbols::RegisterNamedRegion(const void* HostAddr, uint32_t CodeSize, st
   // Linux perf format is very straightforward
   // `<HostPtr> <Size> <Name>\n`
   const auto Buffer = fextl::fmt::format("{} {:x} {}\n", HostAddr, CodeSize, Name);
-  auto Result = write(fd, Buffer.c_str(), Buffer.size());
-  if (Result == -1 && errno == EBADF) {
-    fd = -1;
-  }
+  WriteAll(fd, Buffer.c_str(), Buffer.size());
 }
 
 void JITSymbols::RegisterJITSpace(const void* HostAddr, uint32_t CodeSize) {
@@ -43,10 +65,7 @@ void JITSymbols::RegisterJITSpace(const void* HostAddr, uint32_t CodeSize) {
   // Linux perf format is very straightforward
   // `<HostPtr> <Size> <Name>\n`
   const auto Buffer = fextl::fmt::format("{} {:x} FEXJIT\n", HostAddr, CodeSize);
-  auto Result = write(fd, Buffer.c_str(), Buffer.size());
-  if (Result == -1 && errno == EBADF) {
-    fd = -1;
-  }
+  WriteAll(fd, Buffer.c_str(), Buffer.size());
 }
 
 // Buffered JIT symbols.
@@ -62,11 +81,17 @@ void JITSymbols::Register(FEXCore::JITSymbolBuffer* Buffer, const void* HostAddr
   // Linux perf format is very straightforward
   // `<HostPtr> <Size> <Name>\n`
   const auto FMTResult = fmt::format_to_n(CurrentBufferOffset, RemainingSize, "{} {:x} JIT_0x{:x}_{}\n", HostAddr, CodeSize, GuestAddr, HostAddr);
-  if (FMTResult.out >= &Buffer->Buffer[Buffer->BUFFER_SIZE]) {
-    // Couldn't fit, need to force a write.
-    WriteBuffer(Buffer, true);
-    // Rerun
-    Register(Buffer, HostAddr, GuestAddr, CodeSize);
+  if (FMTResult.size > RemainingSize) {
+    // Couldn't fit, flush buffered entries first.
+    if (Buffer->Offset > 0) {
+      WriteBuffer(Buffer, true);
+      if (FMTResult.size <= Buffer->BUFFER_SIZE) {
+        Register(Buffer, HostAddr, GuestAddr, CodeSize);
+        return;
+      }
+    }
+    const auto Direct = fextl::fmt::format("{} {:x} JIT_0x{:x}_{}\n", HostAddr, CodeSize, GuestAddr, HostAddr);
+    WriteAll(fd, Direct.c_str(), Direct.size());
     return;
   }
 
@@ -87,11 +112,17 @@ void JITSymbols::Register(FEXCore::JITSymbolBuffer* Buffer, const void* HostAddr
   // `<HostPtr> <Size> <Name>\n`
   const auto FMTResult =
     fmt::format_to_n(CurrentBufferOffset, RemainingSize, "{} {:x} {}+0x{:x} ({})\n", HostAddr, CodeSize, Name, Offset, HostAddr);
-  if (FMTResult.out >= &Buffer->Buffer[Buffer->BUFFER_SIZE]) {
-    // Couldn't fit, need to force a write.
-    WriteBuffer(Buffer, true);
-    // Rerun
-    Register(Buffer, HostAddr, CodeSize, Name, Offset);
+  if (FMTResult.size > RemainingSize) {
+    // Couldn't fit, flush buffered entries first.
+    if (Buffer->Offset > 0) {
+      WriteBuffer(Buffer, true);
+      if (FMTResult.size <= Buffer->BUFFER_SIZE) {
+        Register(Buffer, HostAddr, CodeSize, Name, Offset);
+        return;
+      }
+    }
+    const auto Direct = fextl::fmt::format("{} {:x} {}+0x{:x} ({})\n", HostAddr, CodeSize, Name, Offset, HostAddr);
+    WriteAll(fd, Direct.c_str(), Direct.size());
     return;
   }
 
@@ -111,11 +142,17 @@ void JITSymbols::RegisterNamedRegion(FEXCore::JITSymbolBuffer* Buffer, const voi
   // Linux perf format is very straightforward
   // `<HostPtr> <Size> <Name>\n`
   const auto FMTResult = fmt::format_to_n(CurrentBufferOffset, RemainingSize, "{} {:x} {}\n", HostAddr, CodeSize, Name);
-  if (FMTResult.out >= &Buffer->Buffer[Buffer->BUFFER_SIZE]) {
-    // Couldn't fit, need to force a write.
-    WriteBuffer(Buffer, true);
-    // Rerun
-    RegisterNamedRegion(Buffer, HostAddr, CodeSize, Name);
+  if (FMTResult.size > RemainingSize) {
+    // Couldn't fit, flush buffered entries first.
+    if (Buffer->Offset > 0) {
+      WriteBuffer(Buffer, true);
+      if (FMTResult.size <= Buffer->BUFFER_SIZE) {
+        RegisterNamedRegion(Buffer, HostAddr, CodeSize, Name);
+        return;
+      }
+    }
+    const auto Direct = fextl::fmt::format("{} {:x} {}\n", HostAddr, CodeSize, Name);
+    WriteAll(fd, Direct.c_str(), Direct.size());
     return;
   }
 
@@ -124,20 +161,20 @@ void JITSymbols::RegisterNamedRegion(FEXCore::JITSymbolBuffer* Buffer, const voi
 }
 
 void JITSymbols::WriteBuffer(FEXCore::JITSymbolBuffer* Buffer, bool ForceWrite) {
+  if (Buffer->Offset == 0) {
+    return;
+  }
+
   auto Now = std::chrono::steady_clock::now();
   if (!ForceWrite) {
-    if (((Buffer->LastWrite - Now) < Buffer->MAXIMUM_THRESHOLD) && Buffer->Offset < Buffer->NEEDS_WRITE_DISTANCE) {
+    if (((Now - Buffer->LastWrite) < Buffer->MAXIMUM_THRESHOLD) && Buffer->Offset < Buffer->NEEDS_WRITE_DISTANCE) {
       // Still buffering, no need to write.
       return;
     }
   }
 
   Buffer->LastWrite = Now;
-  auto Result = write(fd, Buffer->Buffer, Buffer->Offset);
-  if (Result == -1 && errno == EBADF) {
-    fd = -1;
-  }
-
+  WriteAll(fd, Buffer->Buffer, Buffer->Offset);
   Buffer->Offset = 0;
 }
 } // namespace FEXCore

@@ -13,7 +13,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 68
   },
   "Instructions": {
     "bsf ax, bx": {
@@ -45,35 +45,32 @@
       ]
     },
     "tzcnt ax, bx": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": "0xf3 0x0f 0xbc",
       "ExpectedArm64ASM": [
         "orr w20, w6, #0x10000",
         "ctz w20, w20",
         "bfxil x4, x20, #0, #16",
-        "cmn wzr, w20, lsl #16",
-        "eor x20, x20, #0x10",
-        "rmif x20, #3, #nzCv"
+        "cmp w20, #0x10 (16)",
+        "ccmp w20, #0, #nzcv, ne"
       ]
     },
     "tzcnt eax, ebx": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "0xf3 0x0f 0xbc",
       "ExpectedArm64ASM": [
         "ctz w4, w6",
-        "cmp w4, #0x0 (0)",
-        "eor x20, x4, #0x20",
-        "rmif x20, #4, #nzCv"
+        "cmp w4, #0x20 (32)",
+        "ccmp w4, #0, #nzcv, ne"
       ]
     },
     "tzcnt rax, rbx": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "0xf3 0x0f 0xbc",
       "ExpectedArm64ASM": [
         "ctz x4, x6",
-        "cmp x4, #0x0 (0)",
-        "eor x20, x4, #0x40",
-        "rmif x20, #5, #nzCv"
+        "cmp x4, #0x40 (64)",
+        "ccmp x4, #0, #nzcv, ne"
       ]
     },
     "rep movsb": {

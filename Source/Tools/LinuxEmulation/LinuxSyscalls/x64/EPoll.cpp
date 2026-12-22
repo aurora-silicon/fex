@@ -11,6 +11,7 @@ $end_info$
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x64/Types.h"
 
+#include <FEXCore/Utils/X64SyscallHelpers.h>
 #include <FEXCore/fextl/vector.h>
 
 #include <array>
@@ -45,50 +46,69 @@ namespace {
       }
     }
   };
+
+  bool CopyEpollEventsToGuest(FEX::HLE::epoll_event_x86* GuestEvents, const struct epoll_event* HostEvents, size_t Count) {
+    if (Count > 0 && !GuestEvents) {
+      return false;
+    }
+    for (size_t i = 0; i < Count; ++i) {
+      const FEX::HLE::epoll_event_x86 GuestEvent = HostEvents[i];
+      if (!FaultSafeUserMemAccess::TryCopyToUser(&GuestEvents[i], &GuestEvent, sizeof(GuestEvent))) {
+        return false;
+      }
+    }
+    return true;
+  }
 } // namespace
 
 void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X64(
     epoll_wait, [](FEXCore::Core::CpuStateFrame* Frame, int epfd, FEX::HLE::epoll_event_x86* events, int maxevents, int timeout) -> uint64_t {
-      EpollEventBuffer Events(maxevents);
-      uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.Data, maxevents, timeout, nullptr, 8);
+      const auto Check = FEXCore::Utils::X64Syscall::ValidateEpollWaitArgs(reinterpret_cast<uint64_t>(events), maxevents);
+      if (Check.Errno != 0) {
+        return static_cast<uint64_t>(static_cast<int64_t>(Check.Errno));
+      }
+      EpollEventBuffer Events(Check.EffectiveMaxEvents);
+      uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.Data, Check.EffectiveMaxEvents, timeout, nullptr, 8);
 
-      if (Result != -1) {
-        FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
-        for (size_t i = 0; i < Result; ++i) {
-          events[i] = Events.Data[i];
+      if (FEXCore::Utils::X64Syscall::ShouldWriteBackResult(Result)) {
+        if (!CopyEpollEventsToGuest(events, Events.Data, Result)) {
+          return -EFAULT;
         }
       }
       SYSCALL_ERRNO();
     });
 
   REGISTER_SYSCALL_IMPL_X64(epoll_ctl, [](FEXCore::Core::CpuStateFrame* Frame, int epfd, int op, int fd, FEX::HLE::epoll_event_x86* event) -> uint64_t {
-    struct epoll_event Event;
+    struct epoll_event Event {};
     struct epoll_event* EventPtr {};
     if (event) {
-      FaultSafeUserMemAccess::VerifyIsReadable(event, sizeof(FEX::HLE::epoll_event_x86));
-      Event = *event;
+      FEX::HLE::epoll_event_x86 GuestEvent = Event;
+      if (!FaultSafeUserMemAccess::TryCopyFromUser(&GuestEvent, event, sizeof(GuestEvent))) {
+        return -EFAULT;
+      }
+      Event = GuestEvent;
       EventPtr = &Event;
     }
     uint64_t Result = ::syscall(SYSCALL_DEF(epoll_ctl), epfd, op, fd, EventPtr);
-    if (Result != -1 && event) {
-      FaultSafeUserMemAccess::VerifyIsWritable(event, sizeof(FEX::HLE::epoll_event_x86));
-      *event = Event;
-    }
     SYSCALL_ERRNO();
   });
 
   REGISTER_SYSCALL_IMPL_X64(epoll_pwait,
                             [](FEXCore::Core::CpuStateFrame* Frame, int epfd, FEX::HLE::epoll_event_x86* events, int maxevent, int timeout,
                                const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
-                              EpollEventBuffer Events(maxevent);
+                              const auto Check = FEXCore::Utils::X64Syscall::ValidateEpollWaitArgs(reinterpret_cast<uint64_t>(events), maxevent);
+                              if (Check.Errno != 0) {
+                                return static_cast<uint64_t>(static_cast<int64_t>(Check.Errno));
+                              }
+                              EpollEventBuffer Events(Check.EffectiveMaxEvents);
 
-                              uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.Data, maxevent, timeout, sigmask, sigsetsize);
+                              uint64_t Result =
+                                ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.Data, Check.EffectiveMaxEvents, timeout, sigmask, sigsetsize);
 
-                              if (Result != -1) {
-                                FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
-                                for (size_t i = 0; i < Result; ++i) {
-                                  events[i] = Events.Data[i];
+                              if (FEXCore::Utils::X64Syscall::ShouldWriteBackResult(Result)) {
+                                if (!CopyEpollEventsToGuest(events, Events.Data, Result)) {
+                                  return -EFAULT;
                                 }
                               }
 
@@ -98,14 +118,18 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL_X64(epoll_pwait2,
                             [](FEXCore::Core::CpuStateFrame* Frame, int epfd, FEX::HLE::epoll_event_x86* events, int maxevent,
                                timespec* timeout, const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
-                              EpollEventBuffer Events(maxevent);
+                              const auto Check = FEXCore::Utils::X64Syscall::ValidateEpollWaitArgs(reinterpret_cast<uint64_t>(events), maxevent);
+                              if (Check.Errno != 0) {
+                                return static_cast<uint64_t>(static_cast<int64_t>(Check.Errno));
+                              }
+                              EpollEventBuffer Events(Check.EffectiveMaxEvents);
 
-                              uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events.Data, maxevent, timeout, sigmask, sigsetsize);
+                              uint64_t Result =
+                                ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events.Data, Check.EffectiveMaxEvents, timeout, sigmask, sigsetsize);
 
-                              if (Result != -1) {
-                                FaultSafeUserMemAccess::VerifyIsWritable(events, sizeof(FEX::HLE::epoll_event_x86) * Result);
-                                for (size_t i = 0; i < Result; ++i) {
-                                  events[i] = Events.Data[i];
+                              if (FEXCore::Utils::X64Syscall::ShouldWriteBackResult(Result)) {
+                                if (!CopyEpollEventsToGuest(events, Events.Data, Result)) {
+                                  return -EFAULT;
                                 }
                               }
 

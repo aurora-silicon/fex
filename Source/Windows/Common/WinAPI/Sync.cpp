@@ -13,6 +13,7 @@
 #include <processenv.h>
 #include <atomic>
 #include <iterator>
+#include <FEXCore/Utils/WinSyncAndSHMHelpers.h>
 #include "../Priv.h"
 
 // FEX runs on the guest's own threads, so it must not block on anything that parks the thread with
@@ -243,12 +244,20 @@ std::atomic<uint32_t>& CSWord(LPCRITICAL_SECTION CS) {
   return *reinterpret_cast<std::atomic<uint32_t>*>(&CS->LockCount);
 }
 
+std::atomic<HANDLE>& CSOwner(LPCRITICAL_SECTION CS) {
+  return *reinterpret_cast<std::atomic<HANDLE>*>(&CS->OwningThread);
+}
+
 HANDLE CurrentThreadId() {
   return GetCurrentTEB()->ClientId.UniqueThread;
 }
 } // namespace
 
 WINBOOL WaitOnAddress(volatile void* Address, void* CompareAddress, SIZE_T AddressSize, DWORD dwMilliseconds) {
+  if (!FEXCore::Utils::WinSyncSHM::IsValidWinWaitAddressSize(AddressSize)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
   LARGE_INTEGER Time;
   if (ParkOnAddress(Address, CompareAddress, AddressSize, RelativeTimeout(dwMilliseconds, &Time))) {
     return TRUE;
@@ -307,7 +316,7 @@ DLLEXPORT_FUNC(void, InitializeCriticalSection, (LPCRITICAL_SECTION lpCriticalSe
 
 DLLEXPORT_FUNC(void, EnterCriticalSection, (LPCRITICAL_SECTION lpCriticalSection)) {
   HANDLE Self = CurrentThreadId();
-  if (lpCriticalSection->OwningThread == Self) {
+  if (CSOwner(lpCriticalSection).load(std::memory_order_relaxed) == Self) {
     ++lpCriticalSection->RecursionCount;
     return;
   }
@@ -323,7 +332,7 @@ DLLEXPORT_FUNC(void, EnterCriticalSection, (LPCRITICAL_SECTION lpCriticalSection
       Cur = State.exchange(2, std::memory_order_acquire);
     }
   }
-  lpCriticalSection->OwningThread = Self;
+  CSOwner(lpCriticalSection).store(Self, std::memory_order_relaxed);
   lpCriticalSection->RecursionCount = 1;
 }
 
@@ -331,7 +340,7 @@ DLLEXPORT_FUNC(void, LeaveCriticalSection, (LPCRITICAL_SECTION lpCriticalSection
   if (--lpCriticalSection->RecursionCount) {
     return;
   }
-  lpCriticalSection->OwningThread = nullptr;
+  CSOwner(lpCriticalSection).store(nullptr, std::memory_order_relaxed);
   auto& State = CSWord(lpCriticalSection);
   if (State.exchange(0, std::memory_order_release) == 2) {
     UnparkAddress(&State, false);
@@ -340,7 +349,7 @@ DLLEXPORT_FUNC(void, LeaveCriticalSection, (LPCRITICAL_SECTION lpCriticalSection
 
 DLLEXPORT_FUNC(WINBOOL, TryEnterCriticalSection, (LPCRITICAL_SECTION lpCriticalSection)) {
   HANDLE Self = CurrentThreadId();
-  if (lpCriticalSection->OwningThread == Self) {
+  if (CSOwner(lpCriticalSection).load(std::memory_order_relaxed) == Self) {
     ++lpCriticalSection->RecursionCount;
     return TRUE;
   }
@@ -348,7 +357,7 @@ DLLEXPORT_FUNC(WINBOOL, TryEnterCriticalSection, (LPCRITICAL_SECTION lpCriticalS
   if (!CSWord(lpCriticalSection).compare_exchange_strong(Cur, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
     return FALSE;
   }
-  lpCriticalSection->OwningThread = Self;
+  CSOwner(lpCriticalSection).store(Self, std::memory_order_relaxed);
   lpCriticalSection->RecursionCount = 1;
   return TRUE;
 }
@@ -431,7 +440,6 @@ DLLEXPORT_FUNC(WINBOOL, SwitchToThread, ()) {
 
 DLLEXPORT_FUNC(void, Sleep, (DWORD dwMilliseconds)) {
   LARGE_INTEGER Time;
-  // A negative value indicates a relative time measured in 100ns intervals.
-  Time.QuadPart = static_cast<ULONGLONG>(dwMilliseconds) * -10000;
+  Time.QuadPart = FEXCore::Utils::WinSyncSHM::ComputeWinSleepTimeout100ns(dwMilliseconds);
   NtDelayExecution(false, &Time);
 }

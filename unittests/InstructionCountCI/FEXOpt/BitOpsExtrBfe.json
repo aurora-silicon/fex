@@ -1,0 +1,543 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "CSSC",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 68
+  },
+  "Comment": [
+    "Verify DeadFlagCalculationElimination folds inverted bitwise ops (bic/orn/eon",
+    "and shifted orn/eon), complement-shift combines (extr), and bitfield extracts",
+    "(ubfx/sbfx from shl+shr, shl+sar, shr+and, and+shr) while preserving",
+    "non-foldable edge cases."
+  ],
+  "Instructions": {
+    "and32 not (not + and -> bic)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "not eax",
+        "and eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "bic w4, w6, w4",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "and64 not (not + and -> bic)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "not rax",
+        "and rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "bic x4, x6, x4",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "or32 not (not + or -> orn)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "not eax",
+        "or eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "orn w4, w6, w4",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "or64 not (not + or -> orn)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "not rax",
+        "or rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "orn x4, x6, x4",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "or32 ror not (ror + not + or -> orn ror)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "ror eax, 5",
+        "not eax",
+        "or eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "orn w4, w6, w4, ror #5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "or64 ror not (ror + not + or -> orn ror)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "ror rax, 19",
+        "not rax",
+        "or rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "orn x4, x6, x4, ror #19",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "xor32 not (not + xor -> eon)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "not eax",
+        "xor eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "eon w4, w6, w4",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "xor64 not (not + xor -> eon)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "not rax",
+        "xor rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "eon x4, x6, x4",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "xor32 lsl not (shl + not + xor -> eon lsl)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shl eax, 7",
+        "not eax",
+        "xor eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "eon w4, w6, w4, lsl #7",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "xor64 lsr not (shr + not + xor -> eon lsr)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shr rax, 11",
+        "not rax",
+        "xor rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "eon x4, x6, x4, lsr #11",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "xor32 asr not (sar + not + xor -> eon asr)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "sar eax, 3",
+        "not eax",
+        "xor eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "eon w4, w6, w4, asr #3",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "xor64 ror not (ror + not + xor -> eon ror)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "ror rax, 13",
+        "not rax",
+        "xor rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "eon x4, x6, x4, ror #13",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "bfe32 shl+shr (ubfx)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shl eax, 8",
+        "shr eax, 24",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "ubfx w4, w4, #16, #8",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "bfe64 shl+shr (ubfx)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shl rax, 12",
+        "shr rax, 40",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "ubfx x4, x4, #28, #24",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "sbfe32 shl+sar (sbfx)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shl eax, 16",
+        "sar eax, 24",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "sbfx w4, w4, #8, #8",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "sbfe64 shl+sar (sbfx)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shl rax, 24",
+        "sar rax, 56",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "sbfx x4, x4, #32, #8",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "bfe32 shr+and (ubfx)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shr eax, 8",
+        "and eax, 0xff",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "ubfx w4, w4, #8, #8",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "bfe64 shr+and clamped width (ubfx)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "shr rax, 56",
+        "and rax, 0xffff",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "lsr x4, x4, #56",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "bfe32 and+shr (ubfx)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "and eax, 0xff00",
+        "shr eax, 8",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "ubfx w4, w4, #8, #8",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "bfe64 and+shr with discarded low bits (ubfx)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "and rax, 0x00ffffff",
+        "shr rax, 8",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "ubfx x4, x4, #8, #16",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "extr32 shl+shr+or killed temp (extr)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "shl eax, 8",
+        "shr ecx, 24",
+        "or eax, ecx",
+        "xor ecx, ecx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x0",
+        "extr w4, w4, w7, #24",
+        "mov x7, x20",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "extr64 shl+shr+xor killed temp (extr)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "shl rax, 17",
+        "shr rcx, 47",
+        "xor rax, rcx",
+        "mov ecx, 0",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x0",
+        "extr x4, x4, x7, #47",
+        "mov x7, x20",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "extr32 shl+shr+add killed temp (extr)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "shl eax, 12",
+        "shr ecx, 20",
+        "add eax, ecx",
+        "mov ecx, edx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "extr w4, w4, w7, #20",
+        "mov w7, w5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "not+shl+xor must not fold (~x << k != ~(x << k))": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "not eax",
+        "shl eax, 5",
+        "xor eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mvn w4, w4",
+        "eor w4, w6, w4, lsl #5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "shl+shr with s1 > s2 must not fold": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "shl eax, 16",
+        "shr eax, 8",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl w4, w4, #16",
+        "lsr w4, w4, #8",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "shl+sar with s1 > s2 must not fold": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "shl eax, 16",
+        "sar eax, 8",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl w4, w4, #16",
+        "asr w4, w4, #8",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "shr+and non-contiguous mask must not fold": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "shr eax, 4",
+        "and eax, 0x55",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x55",
+        "and w4, w20, w4, lsr #4",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "and+shr non-contiguous shifted mask must not fold": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "and eax, 0x5500",
+        "shr eax, 8",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x5500",
+        "and w4, w4, w20",
+        "lsr w4, w4, #8",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "extr mismatched shift sum must not fold": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "shl eax, 8",
+        "shr ecx, 20",
+        "or eax, ecx",
+        "xor ecx, ecx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x0",
+        "lsr w7, w7, #20",
+        "orr w4, w7, w4, lsl #8",
+        "mov x7, x20",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "extr with sar must not fold": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "shl eax, 8",
+        "sar ecx, 24",
+        "or eax, ecx",
+        "xor ecx, ecx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x0",
+        "asr w7, w7, #24",
+        "orr w4, w7, w4, lsl #8",
+        "mov x7, x20",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "extr with live second reg must not fold": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "shl eax, 8",
+        "shr ecx, 24",
+        "or eax, ecx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "lsr w7, w7, #24",
+        "orr w4, w7, w4, lsl #8",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "mismatched width not32 + and64 must not fold": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "not eax",
+        "and rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mvn w4, w4",
+        "and x4, x4, x6",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "mismatched width shl32 + shr64 must not fold": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "shl eax, 8",
+        "shr rax, 16",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl w4, w4, #8",
+        "lsr x4, x4, #16",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "intervening faulting load blocks not+and fold": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "not eax",
+        "mov ecx, dword [rdx]",
+        "and eax, ecx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mvn w4, w4",
+        "ldr w7, [x5]",
+        "and w4, w4, w7",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    }
+  }
+}

@@ -104,6 +104,8 @@ struct JITTestEnv {
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
+    // The carry-sinking checks require the FlagM CFINV instruction.
+    HostFeatures.SupportsFlagM = true;
 
     ActiveCapture = &Capture;
     LogMan::Msg::InstallHandler(CaptureMsgHandler);

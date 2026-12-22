@@ -95,18 +95,25 @@ public:
   // Allocate memory.
   // Returns nullptr on failure to allocate.
   void* allocate(size_t size) {
+    if (size == 0 || size > arena_base_size) {
+      return nullptr;
+    }
+
     const auto allocation_order = find_allocation_order(size);
     for (size_t i = 0; i < num_bitset_buckets; ++i) {
       const auto bitset_index = get_bitset_index_from_allocation_order(allocation_order, i);
       auto& bucket = bitset_buckets[bitset_index];
 
-      if (!bucket.bucket_allocation_size) {
+      if (!bucket.bucket_allocation_size || size > bucket.bucket_allocation_size) {
         continue;
       }
 
       const auto bucket_granule_size = bitset_buckets[bitset_index].bucket_granule_size;
       const auto aligned_size = FEXCore::AlignUpPowerOf2(size, bucket_granule_size);
       const auto bits_to_allocate = FEXCore::DividePow2(aligned_size, bucket_granule_size);
+      if (bits_to_allocate == 0 || bits_to_allocate > bucket.atomic_bitset.size_in_bits()) {
+        continue;
+      }
 
       auto allocated_bitset_index = bucket.atomic_bitset.allocate(bits_to_allocate);
 
@@ -125,6 +132,10 @@ public:
 
   // Free memory.
   void free(void* ptr, size_t size) {
+    if (!ptr || size == 0) {
+      return;
+    }
+
     for (auto& bucket : bitset_buckets) {
       if (ptr >= bucket.bucket_allocation_base && ptr < (bucket.bucket_allocation_base + bucket.bucket_allocation_size)) {
         // Pointer base must be aligned to granule size, but size doesn't need to be.
@@ -146,6 +157,10 @@ public:
   // Completely clear the allocator.
   // Not thread safe!
   void clear() {
+    if (!arena_base || !bitset_base) {
+      return;
+    }
+
     // VirtualDontNeed replaces pages with zero page.
     FEXCore::Allocator::VirtualDontNeed(arena_base, arena_base_size);
     FEXCore::Allocator::VirtualDontNeed(bitset_base, bitset_base_size);

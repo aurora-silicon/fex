@@ -6,19 +6,21 @@ desc: Used for launching games from Steam
 $end_info$
 */
 
+#include "CompatToolHelpers.h"
 #include "PortabilityInfo.h"
-#include "Common/Config.h"
 #include "FEXCore/Utils/FileLoading.h"
 #include "FEXCore/Utils/StringUtils.h"
 #include "FEXHeaderUtils/Filesystem.h"
 
+#include <errno.h>
 #include <optional>
 #include <stdlib.h>
 #include <string.h>
 #include <tiny-json.h>
+#include <unistd.h>
 
-fextl::string GenerateSteamConfigTemplate(const FEX::Config::PortableInformation& PortableInfo) {
-  const auto ConfigTemplatePath = PortableInfo.InterpreterPath + "ConfigTemplate.json";
+fextl::string GenerateSteamConfigTemplate(const fextl::string& ToolRoot, const fextl::string& SteamConfigDir) {
+  const auto ConfigTemplatePath = ToolRoot + "ConfigTemplate.json";
   if (!FHU::Filesystem::Exists(ConfigTemplatePath)) {
     return {};
   }
@@ -36,7 +38,7 @@ fextl::string GenerateSteamConfigTemplate(const FEX::Config::PortableInformation
   const char* RuntimeDir = getenv("XDG_RUNTIME_DIR");
   const char* CacheDir = getenv("XDG_CACHE_HOME");
   const auto UserDirectory = fextl::fmt::format("/run/user/{}", geteuid());
-  if (GraphicsProvider) {
+  if (FEX::Steam::IsNonEmpty(GraphicsProvider)) {
     MountPoint = FHU::Filesystem::ParentPath(GraphicsProvider);
   } else if (RuntimeDir) {
     MountPoint = fextl::fmt::format("{}/fexrootfs/", RuntimeDir);
@@ -50,32 +52,20 @@ fextl::string GenerateSteamConfigTemplate(const FEX::Config::PortableInformation
   }
 
   // Update the @FEX_COMPAT_TOOL@ config to point to the root of the depot.
-  FEXCore::StringUtils::ReplaceAllInPlace(Data, "@FEX_COMPAT_TOOL@", PortableInfo.InterpreterPath);
+  FEXCore::StringUtils::ReplaceAllInPlace(Data, "@FEX_COMPAT_TOOL@", ToolRoot);
 
   // TODO: This path is getting phased out.
   FEXCore::StringUtils::ReplaceAllInPlace(Data, "@FEX_ROOTFS_PATH@", MountPoint);
 
-  // Save the json.
-  const auto ConfigPath = FEX::Config::GetConfigDirectory(false, PortableInfo);
-  const auto ConfigLocation = ConfigPath + "Config.json";
-  if (!FHU::Filesystem::CreateDirectories(ConfigPath)) {
+  if (!FEX::Steam::WriteFileAtomically(SteamConfigDir, "Config.json", Data)) {
     return {};
   }
 
-  auto File = FEXCore::File::File(ConfigLocation.c_str(),
-                                  FEXCore::File::FileModes::WRITE | FEXCore::File::FileModes::CREATE | FEXCore::File::FileModes::TRUNCATE);
-
-  if (!File.IsValid()) {
-    return {};
-  }
-
-  File.Write(Data.data(), Data.size());
-  return ConfigPath;
+  return SteamConfigDir;
 }
 
-fextl::string GenerateSteamAppConfig(const FEX::Config::PortableInformation& PortableInfo) {
-  const auto user_config = getenv("FEX_APP_CONFIG");
-  if (user_config) {
+fextl::string GenerateSteamAppConfig(const fextl::string& SteamConfigDir) {
+  if (FEX::Steam::IsNonEmpty(getenv("FEX_APP_CONFIG"))) {
     // If user supplied config then don't use Steam config.
     return {};
   }
@@ -177,42 +167,25 @@ fextl::string GenerateSteamAppConfig(const FEX::Config::PortableInformation& Por
   Dest = json_objClose(Dest);
   json_end(Dest);
 
-  // Save the json.
-  const auto ConfigPath = FEX::Config::GetConfigDirectory(false, PortableInfo);
-  const auto ConfigLocation = ConfigPath + "app_config.json";
-  if (!FHU::Filesystem::CreateDirectories(ConfigPath)) {
+  const auto ConfigLocation = SteamConfigDir + "app_config.json";
+  if (!FEX::Steam::WriteFileAtomically(SteamConfigDir, "app_config.json", std::string_view {Buffer, strlen(Buffer)})) {
     return {};
   }
 
-  auto File = FEXCore::File::File(ConfigLocation.c_str(),
-                                  FEXCore::File::FileModes::WRITE | FEXCore::File::FileModes::CREATE | FEXCore::File::FileModes::TRUNCATE);
-
-  if (!File.IsValid()) {
-    return {};
-  }
-
-  File.Write(Buffer, strlen(Buffer));
   return ConfigLocation;
 }
 
-// Steam starts a compatibility tool as `fex-compat-tool VERB -- COMMAND...` (toolmanifest.vdf);
-// its runtime then starts this tool again, inside the container, with only the command.
-static bool IsSteamLaunch(int argc, const char** argv) {
-  return argc >= 3 && strcmp(argv[2], "--") == 0 && (strcmp(argv[1], "run") == 0 || strcmp(argv[1], "waitforexitandrun") == 0);
-}
-
 // What Steam's runtime needs to run COMMAND through this tool's FEX.
-static void SetupSteamLaunch(const FEX::Config::PortableInformation& PortableInfo) {
+static void SetupSteamLaunch(const fextl::string& ToolRoot) {
   // pressure-vessel runs for this machine and starts the game with emulator.json's FEX.
   setenv("STEAM_COMPAT_MACHINE_ARCHITECTURE", "aarch64-linux-gnu", true);
-  setenv("STEAM_COMPAT_EMULATOR", (PortableInfo.InterpreterPath + "emulator.json").c_str(), true);
+  setenv("STEAM_COMPAT_EMULATOR", (ToolRoot + "emulator.json").c_str(), true);
 
-  // The x86 graphics drivers and root, unless Steam names them: the system's guest image, with
-  // the system's own Mesa laid over it where it provides one.
-  if (!getenv("STEAM_COMPAT_GRAPHICS_PROVIDER")) {
-    for (const char* Provider : {"/usr/share/guestos/aurora-fex-mesa/graphics_provider.json",
-                                 "/usr/share/guestos/fex-mesa/graphics_provider.json"}) {
-      if (FHU::Filesystem::Exists(Provider)) {
+  if (!FEX::Steam::IsNonEmpty(getenv("STEAM_COMPAT_GRAPHICS_PROVIDER"))) {
+    const char* AuroraProvider = getenv("AURORA_FEX_GRAPHICS_PROVIDER");
+    for (const char* Provider :
+         {AuroraProvider, "/usr/share/guestos/aurora-fex-mesa/graphics_provider.json", "/usr/share/guestos/fex-mesa/graphics_provider.json"}) {
+      if (FEX::Steam::IsNonEmpty(Provider) && ::access(Provider, R_OK) == 0) {
         setenv("STEAM_COMPAT_GRAPHICS_PROVIDER", Provider, true);
         break;
       }
@@ -224,33 +197,52 @@ static void SetupSteamLaunch(const FEX::Config::PortableInformation& PortableInf
 }
 
 int main(int argc, const char** argv) {
-  const bool SteamLaunch = IsSteamLaunch(argc, argv);
-  if (SteamLaunch) {
-    // This tool's own FEX, configuration and root, never the system's.
+  const bool InSteamContainer = FEX::Steam::IsNonEmpty(getenv("STEAM_COMPAT_EMULATOR"));
+  const auto Invocation = FEX::Steam::ParseCompatToolArgs(argc, argv, InSteamContainer);
+
+  if (const auto* Path = std::get_if<FEX::Steam::PrintPath>(&Invocation)) {
+    fextl::fmt::print("{}\n", Path->PathArg);
+    return 0;
+  }
+
+  if (const auto* Error = std::get_if<FEX::Steam::ParseError>(&Invocation)) {
+    fextl::fmt::print(stderr, "FEXCompatTool: {}\n", Error->Message);
+    return 1;
+  }
+
+  const auto& Run = std::get<FEX::Steam::RunCommand>(Invocation);
+  const auto ToolRoot = FEX::GetSelfPath();
+  if (!ToolRoot || ToolRoot->empty()) {
+    fextl::fmt::print(stderr, "FEXCompatTool: unable to resolve compatibility tool directory\n");
+    return 1;
+  }
+
+  const auto SteamConfigDir = FEX::Steam::ResolveSteamConfigDir(getenv("STEAM_COMPAT_DATA_PATH"));
+  if (Run.IsOuterSteamLaunch) {
+    if (!SteamConfigDir) {
+      fextl::fmt::print(stderr, "FEXCompatTool: STEAM_COMPAT_DATA_PATH is not set\n");
+      return 1;
+    }
     setenv("FEX_PORTABLE", "1", true);
+    SetupSteamLaunch(*ToolRoot);
   }
 
-  const auto PortableInfo = FEX::ReadPortabilityInformation();
-  if (SteamLaunch) {
-    SetupSteamLaunch(PortableInfo);
-    // The verb and "--" go; FEX runs the command.
-    argv += 2;
+  if (SteamConfigDir) {
+    const auto TemplateConfigPath = GenerateSteamConfigTemplate(*ToolRoot, *SteamConfigDir);
+    const auto AppConfigPath = GenerateSteamAppConfig(*SteamConfigDir);
+
+    if (!TemplateConfigPath.empty() && !FEX::Steam::IsNonEmpty(getenv("FEX_APP_CONFIG_LOCATION"))) {
+      setenv("FEX_APP_CONFIG_LOCATION", TemplateConfigPath.c_str(), true);
+    }
+
+    if (!AppConfigPath.empty()) {
+      setenv("FEX_APP_CONFIG", AppConfigPath.c_str(), true);
+    }
   }
 
-  const auto TemplateConfigPath = GenerateSteamConfigTemplate(PortableInfo);
-  const auto AppConfigPath = GenerateSteamAppConfig(PortableInfo);
+  const auto FEXInterpreterPath = *ToolRoot + "usr/bin/FEX";
 
-  if (!TemplateConfigPath.empty()) {
-    setenv("FEX_APP_CONFIG_LOCATION", TemplateConfigPath.c_str(), true);
-  }
-
-  if (!AppConfigPath.empty()) {
-    setenv("FEX_APP_CONFIG", AppConfigPath.c_str(), true);
-  }
-
-  const auto FEXInterpreterPath = PortableInfo.InterpreterPath + "usr/bin/FEX";
-
-  // Due to no arguments for this application, just replace argv[0] and execve again.
+  argv += Run.IsOuterSteamLaunch ? 2 : 0;
   argv[0] = FEXInterpreterPath.c_str();
   execv(FEXInterpreterPath.c_str(), const_cast<char* const*>(argv));
 

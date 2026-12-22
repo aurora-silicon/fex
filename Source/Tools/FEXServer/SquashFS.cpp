@@ -5,6 +5,7 @@
 #include "Common/FileFormatCheck.h"
 
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Utils/FEXServerHelpers.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXHeaderUtils/Syscalls.h>
@@ -26,8 +27,9 @@ static fextl::string MountParent {};
 static fextl::string MountFolder {};
 
 static void ShutdownImagePID() {
-  if (FuseMountPID) {
+  if (FEXCore::Utils::FEXServer::IsValidDaemonChildPID(FuseMountPID)) {
     FHU::Syscalls::tgkill(FuseMountPID, FuseMountPID, SIGINT);
+    FuseMountPID = 0;
   }
 }
 
@@ -150,10 +152,30 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
   }
 
   // Create local FDs so our internal forks can communicate
-  int fds[2];
-  pipe2(fds, 0);
+  int fds[2] {-1, -1};
+  if (pipe2(fds, O_CLOEXEC) != 0) {
+    LogMan::Msg::EFmt("[FEXServer] Couldn't create squashfs status pipe: {} {}", errno, strerror(errno));
+    rmdir(MountFolder.c_str());
+    if (!MountParent.empty()) {
+      rmdir(MountParent.c_str());
+      MountParent.clear();
+    }
+    return false;
+  }
 
-  int pid = fork();
+  const pid_t pid = fork();
+  if (pid < 0) {
+    LogMan::Msg::EFmt("[FEXServer] Couldn't fork squashfs mount helper: {} {}", errno, strerror(errno));
+    close(fds[0]);
+    close(fds[1]);
+    rmdir(MountFolder.c_str());
+    if (!MountParent.empty()) {
+      rmdir(MountParent.c_str());
+      MountParent.clear();
+    }
+    return false;
+  }
+
   if (pid == 0) {
     // Child
     close(fds[0]); // Close read side
@@ -182,13 +204,14 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
 
       // Let the parent know that we couldn't execute for some reason
       uint64_t error {1};
-      write(fds[1], &error, sizeof(error));
+      [[maybe_unused]] ssize_t Ignored = write(fds[1], &error, sizeof(error));
 
-      // End the child
-      exit(1);
+      // End the child without running parent atexit handlers or flushing parent stdio
+      _exit(1);
     }
   } else {
     FuseMountPID = pid;
+    close(fds[1]); // Close write side in parent to avoid FD leak
     // Parent
     // Wait for the child to exit
     // This will happen with execvpe of squashmount or exit on failure
@@ -200,11 +223,15 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
     PollFD.fd = fds[0];
     PollFD.events = POLLIN;
 
-    int Result = poll(&PollFD, 1, 0);
+    int Result {};
+    do {
+      Result = poll(&PollFD, 1, 0);
+    } while (Result == -1 && errno == EINTR);
 
-    if (Result == 1 && PollFD.revents & POLLIN) {
+    if (Result == 1 && (PollFD.revents & POLLIN)) {
       // Child couldn't execvpe for whatever reason
       // Remove the mount path and leave Just in case it was created
+      FuseMountPID = 0;
       rmdir(MountFolder.c_str());
       if (!MountParent.empty()) {
         rmdir(MountParent.c_str());
@@ -239,7 +266,7 @@ void UnmountRootFS() {
 
   // Handle final mount removal
   // fusermount for unmounting the mountpoint, then the {erfsfuse, squashfuse} will exit automatically
-  int pid = fork();
+  const pid_t pid = fork();
 
   if (pid == 0) {
     const char* argv[5];
@@ -255,13 +282,17 @@ void UnmountRootFS() {
       if (execvp(argv[0], (char* const*)argv) == -1) {
         fprintf(stderr, "fusermount{3,} failed to execute. You may have an mount living at '%s' to clean up now\n", MountFolder.c_str());
         fprintf(stderr, "Try `%s %s %s %s`\n", argv[0], argv[1], argv[2], argv[3]);
-        exit(1);
+        _exit(1);
       }
     }
   } else {
-    // Wait for fusermount to leave
-    while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR)
-      ;
+    if (FEXCore::Utils::FEXServer::IsValidDaemonChildPID(pid)) {
+      // Wait for fusermount to leave
+      while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR)
+        ;
+    } else {
+      LogMan::Msg::EFmt("[FEXServer] Couldn't fork fusermount helper: {} {}", errno, strerror(errno));
+    }
 
     // Remove the mount path
     rmdir(MountFolder.c_str());

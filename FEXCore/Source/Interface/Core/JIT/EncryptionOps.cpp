@@ -19,21 +19,40 @@ DEF_OP(VAESEnc) {
   const auto OpSize = IROp->Size;
 
   const auto Dst = GetVReg(Node);
-  const auto Key = GetVReg(Op->Key);
   const auto State = GetVReg(Op->State);
-  const auto ZeroReg = GetVReg(Op->ZeroReg);
+  const auto PreXor = GetVReg(Op->ZeroReg);
 
   LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
 
+  if (Op->Key.IsInvalid()) {
+    if (Dst == State) {
+      aese(Dst.Q(), PreXor.Q());
+      aesmc(Dst.Q(), Dst.Q());
+    } else if (Dst == PreXor) {
+      aese(Dst.Q(), State.Q());
+      aesmc(Dst.Q(), Dst.Q());
+    } else {
+      mov(Dst.Q(), State.Q());
+      aese(Dst.Q(), PreXor.Q());
+      aesmc(Dst.Q(), Dst.Q());
+    }
+    return;
+  }
+
+  const auto Key = GetVReg(Op->Key);
   if (Dst == State && Dst != Key) {
     // Optimal case in which Dst already contains the starting state.
-    // This matches the common case of XMM AES.
-    aese(Dst.Q(), ZeroReg.Q());
+    aese(Dst.Q(), PreXor.Q());
+    aesmc(Dst.Q(), Dst.Q());
+    eor(Dst.Q(), Dst.Q(), Key.Q());
+  } else if (Dst == PreXor && Dst != Key) {
+    // AESE is commutative in (State, PreXor).
+    aese(Dst.Q(), State.Q());
     aesmc(Dst.Q(), Dst.Q());
     eor(Dst.Q(), Dst.Q(), Key.Q());
   } else {
     mov(VTMP1.Q(), State.Q());
-    aese(VTMP1, ZeroReg.Q());
+    aese(VTMP1, PreXor.Q());
     aesmc(VTMP1, VTMP1);
     eor(Dst.Q(), VTMP1.Q(), Key.Q());
   }
@@ -44,20 +63,34 @@ DEF_OP(VAESEncLast) {
   const auto OpSize = IROp->Size;
 
   const auto Dst = GetVReg(Node);
-  const auto Key = GetVReg(Op->Key);
   const auto State = GetVReg(Op->State);
-  const auto ZeroReg = GetVReg(Op->ZeroReg);
+  const auto PreXor = GetVReg(Op->ZeroReg);
 
   LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
 
+  if (Op->Key.IsInvalid()) {
+    if (Dst == State) {
+      aese(Dst.Q(), PreXor.Q());
+    } else if (Dst == PreXor) {
+      aese(Dst.Q(), State.Q());
+    } else {
+      mov(Dst.Q(), State.Q());
+      aese(Dst.Q(), PreXor.Q());
+    }
+    return;
+  }
+
+  const auto Key = GetVReg(Op->Key);
   if (Dst == State && Dst != Key) {
     // Optimal case in which Dst already contains the starting state.
-    // This matches the common case of XMM AES.
-    aese(Dst.Q(), ZeroReg.Q());
+    aese(Dst.Q(), PreXor.Q());
+    eor(Dst.Q(), Dst.Q(), Key.Q());
+  } else if (Dst == PreXor && Dst != Key) {
+    aese(Dst.Q(), State.Q());
     eor(Dst.Q(), Dst.Q(), Key.Q());
   } else {
     mov(VTMP1.Q(), State.Q());
-    aese(VTMP1, ZeroReg.Q());
+    aese(VTMP1, PreXor.Q());
     eor(Dst.Q(), VTMP1.Q(), Key.Q());
   }
 }
@@ -67,21 +100,39 @@ DEF_OP(VAESDec) {
   const auto OpSize = IROp->Size;
 
   const auto Dst = GetVReg(Node);
-  const auto Key = GetVReg(Op->Key);
   const auto State = GetVReg(Op->State);
-  const auto ZeroReg = GetVReg(Op->ZeroReg);
+  const auto PreXor = GetVReg(Op->ZeroReg);
 
   LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
 
+  if (Op->Key.IsInvalid()) {
+    if (Dst == State) {
+      aesd(Dst.Q(), PreXor.Q());
+      aesimc(Dst.Q(), Dst.Q());
+    } else if (Dst == PreXor) {
+      aesd(Dst.Q(), State.Q());
+      aesimc(Dst.Q(), Dst.Q());
+    } else {
+      mov(Dst.Q(), State.Q());
+      aesd(Dst.Q(), PreXor.Q());
+      aesimc(Dst.Q(), Dst.Q());
+    }
+    return;
+  }
+
+  const auto Key = GetVReg(Op->Key);
   if (Dst == State && Dst != Key) {
     // Optimal case in which Dst already contains the starting state.
-    // This matches the common case of XMM AES.
-    aesd(Dst.Q(), ZeroReg.Q());
+    aesd(Dst.Q(), PreXor.Q());
+    aesimc(Dst.Q(), Dst.Q());
+    eor(Dst.Q(), Dst.Q(), Key.Q());
+  } else if (Dst == PreXor && Dst != Key) {
+    aesd(Dst.Q(), State.Q());
     aesimc(Dst.Q(), Dst.Q());
     eor(Dst.Q(), Dst.Q(), Key.Q());
   } else {
     mov(VTMP1.Q(), State.Q());
-    aesd(VTMP1, ZeroReg.Q());
+    aesd(VTMP1, PreXor.Q());
     aesimc(VTMP1, VTMP1);
     eor(Dst.Q(), VTMP1.Q(), Key.Q());
   }
@@ -92,20 +143,34 @@ DEF_OP(VAESDecLast) {
   const auto OpSize = IROp->Size;
 
   const auto Dst = GetVReg(Node);
-  const auto Key = GetVReg(Op->Key);
   const auto State = GetVReg(Op->State);
-  const auto ZeroReg = GetVReg(Op->ZeroReg);
+  const auto PreXor = GetVReg(Op->ZeroReg);
 
   LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "Currently only supports 128-bit operations.");
 
+  if (Op->Key.IsInvalid()) {
+    if (Dst == State) {
+      aesd(Dst.Q(), PreXor.Q());
+    } else if (Dst == PreXor) {
+      aesd(Dst.Q(), State.Q());
+    } else {
+      mov(Dst.Q(), State.Q());
+      aesd(Dst.Q(), PreXor.Q());
+    }
+    return;
+  }
+
+  const auto Key = GetVReg(Op->Key);
   if (Dst == State && Dst != Key) {
     // Optimal case in which Dst already contains the starting state.
-    // This matches the common case of XMM AES.
-    aesd(Dst.Q(), ZeroReg.Q());
+    aesd(Dst.Q(), PreXor.Q());
+    eor(Dst.Q(), Dst.Q(), Key.Q());
+  } else if (Dst == PreXor && Dst != Key) {
+    aesd(Dst.Q(), State.Q());
     eor(Dst.Q(), Dst.Q(), Key.Q());
   } else {
     mov(VTMP1.Q(), State.Q());
-    aesd(VTMP1, ZeroReg.Q());
+    aesd(VTMP1, PreXor.Q());
     eor(Dst.Q(), VTMP1.Q(), Key.Q());
   }
 }
@@ -115,31 +180,29 @@ DEF_OP(VAESKeyGenAssist) {
   const auto Dst = GetVReg(Node);
   const auto Src = GetVReg(Op->Src);
   const auto Swizzle = GetVReg(Op->KeyGenTBLSwizzle);
-  auto ZeroReg = GetVReg(Op->ZeroReg);
+  const auto ZeroReg = GetVReg(Op->ZeroReg);
 
-  if (Dst == ZeroReg) {
-    // Seriously? ZeroReg ended up being the destination register?
-    // Just copy it over in this case...
-    mov(VTMP1.Q(), ZeroReg.Q());
-    ZeroReg = VTMP1;
+  if (Dst == Swizzle) {
+    mov(VTMP1.Q(), Src.Q());
+    aese(VTMP1, ZeroReg.Q());
+    tbl(Dst.Q(), VTMP1.Q(), Swizzle.Q());
+  } else if (Dst == ZeroReg) {
+    // AESE is commutative in (Src, ZeroReg); avoid copying either input.
+    aese(Dst, Src.Q());
+    tbl(Dst.Q(), Dst.Q(), Swizzle.Q());
+  } else {
+    if (Dst != Src) {
+      mov(Dst.Q(), Src.Q());
+    }
+    aese(Dst, ZeroReg.Q());
+    tbl(Dst.Q(), Dst.Q(), Swizzle.Q());
   }
-
-  if (Dst != Src) {
-    mov(Dst.Q(), Src.Q());
-  }
-
-  // Do a "regular" AESE step
-  aese(Dst, ZeroReg.Q());
 
   // Now EOR in the RCON
   if (Op->RCON) {
-    tbl(Dst.Q(), Dst.Q(), Swizzle.Q());
-
     LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Op->RCON) << 32);
     dup(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), TMP1);
     eor(Dst.Q(), Dst.Q(), VTMP2.Q());
-  } else {
-    tbl(Dst.Q(), Dst.Q(), Swizzle.Q());
   }
 }
 
@@ -296,6 +359,9 @@ DEF_OP(VSha256U0) {
 
   if (Dst == Src1) {
     sha256su0(Dst, Src2);
+  } else if (Dst != Src2) {
+    mov(Dst.Q(), Src1.Q());
+    sha256su0(Dst, Src2);
   } else {
     mov(VTMP1.Q(), Src1.Q());
     sha256su0(VTMP1, Src2);
@@ -310,14 +376,14 @@ DEF_OP(VSha256U1) {
   const auto Src1 = GetVReg(Op->Src1);
   const auto Src2 = GetVReg(Op->Src2);
 
-  if (Dst != Src1 && Dst != Src2) {
-    movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
-    sha256su1(Dst, Src1, Src2);
-  } else {
-    movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
-    sha256su1(VTMP1, Src1, Src2);
-    mov(Dst.Q(), VTMP1.Q());
+  // SHA256SU1(Vd=Src1, Vn=0, Vm={0, 0, Src2[2], Src2[3]}) computes
+  // exact x86 SHA256MSG2(Src1, Src2) without pre-rotating Src1.
+  movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
+  zip2(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), VTMP1.Q(), Src2.Q());
+  if (Dst != Src1) {
+    mov(Dst.Q(), Src1.Q());
   }
+  sha256su1(Dst, VTMP1, VTMP2);
 }
 
 DEF_OP(PCLMUL) {

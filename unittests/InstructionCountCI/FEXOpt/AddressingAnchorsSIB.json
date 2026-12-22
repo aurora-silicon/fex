@@ -1,0 +1,134 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "TSO",
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP"
+    ],
+    "BinaryCacheVersion": 68
+  },
+  "Comment": [
+    "Verify SIB anchor caching, access-size scaled-window anchors (up to 64 KiB for 128-bit",
+    "and 32 KiB for 64-bit), range-based anchor reuse (including cross-page RIP-relative),",
+    "and BaseGPR/IndexGPR invalidation."
+  ],
+  "Instructions": {
+    "SIB 128-bit XMM loads across 4 KiB pages share 64 KiB anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "movdqa xmm0, [rax + rcx*8 + 0x216190]",
+        "movdqa xmm1, [rax + rcx*8 + 0x2155d0]",
+        "movdqa xmm2, [rax + rcx*8 + 0x217c10]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x4, x7, lsl #3",
+        "add x20, x20, #0x210000 (2162688)",
+        "ldr q16, [x20, #24976]",
+        "ldr q17, [x20, #21968]",
+        "ldr q18, [x20, #31760]"
+      ]
+    },
+    "SIB 64-bit loads across 4 KiB pages share 32 KiB anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov rax, [rbx + rdx*8 + 0x12340]",
+        "mov rcx, [rbx + rdx*8 + 0x15340]",
+        "mov rsi, [rbx + rdx*8 + 0x16800]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x6, x5, lsl #3",
+        "add x20, x20, #0x10000 (65536)",
+        "ldr x4, [x20, #9024]",
+        "ldr x7, [x20, #21312]",
+        "ldr x10, [x20, #26624]"
+      ]
+    },
+    "Single-base 64-bit loads across 4 KiB pages share 32 KiB anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov rax, [rbx + 0x12340]",
+        "mov rcx, [rbx + 0x15340]",
+        "mov rdx, [rbx + 0x16ff8]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x6, #0x10000 (65536)",
+        "ldr x4, [x20, #9024]",
+        "ldr x7, [x20, #21312]",
+        "ldr x5, [x20, #28664]"
+      ]
+    },
+    "Large negative stack loads across 4 KiB pages share 32 KiB anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov rax, [rbp - 0x2500]",
+        "mov rcx, [rbp - 0x4500]",
+        "mov rdx, [rbp - 0x6500]"
+      ],
+      "ExpectedArm64ASM": [
+        "sub x20, x9, #0x8000 (32768)",
+        "ldr x4, [x20, #23296]",
+        "ldr x7, [x20, #15104]",
+        "ldr x5, [x20, #6912]"
+      ]
+    },
+    "Index-only 128-bit loads across 4 KiB pages share 64 KiB anchor": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movdqa xmm0, [rcx*8 + 0x216190]",
+        "movdqa xmm1, [rcx*8 + 0x2155d0]"
+      ],
+      "ExpectedArm64ASM": [
+        "lsl x20, x7, #3",
+        "add x20, x20, #0x210000 (2162688)",
+        "ldr q16, [x20, #24976]",
+        "ldr q17, [x20, #21968]"
+      ]
+    },
+    "Cross-page RIP-relative 64-bit loads reuse live 4 KiB RIP anchor": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rax, [rel $+0x10008]",
+        "mov rcx, [rel $+0x12009]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x20000",
+        "ldr x4, [x20, #8]",
+        "ldr x7, [x20, #8208]"
+      ]
+    },
+    "IndexGPR mutation invalidates SIB anchor": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "mov rax, [rbx + rdx*8 + 0x12340]",
+        "add rdx, 1",
+        "mov rcx, [rbx + rdx*8 + 0x12340]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x6, x5, lsl #3",
+        "add x20, x20, #0x10000 (65536)",
+        "ldr x4, [x20, #9024]",
+        "adds x26, x5, #0x1 (1)",
+        "mov x27, x5",
+        "mov x5, x26",
+        "add x20, x6, x5, lsl #3",
+        "add x20, x20, #0x10000 (65536)",
+        "ldr x7, [x20, #9024]",
+        "cfinv"
+      ]
+    }
+  }
+}

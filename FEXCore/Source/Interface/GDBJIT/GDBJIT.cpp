@@ -4,7 +4,11 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/RuntimeUtilsHelpers.h>
 #include <FEXCore/fextl/vector.h>
+
+#include <mutex>
+#include <span>
 
 #if defined(GDB_SYMBOLS_ENABLED)
 
@@ -61,14 +65,22 @@ void GDBJITRegister(const FEXCore::ExecutableFileInfo& Entry, uintptr_t VAFileSt
       }
     }
 
-    size_t size = sizeof(info_t) + 1 * sizeof(blocks_t) + Lines.size() * sizeof(gdb_line_mapping);
+    const auto SizeOpt = FEXCore::Utils::RuntimeUtils::ComputeGDBJITRecordSize(
+      sizeof(info_t), 1 * sizeof(blocks_t), sizeof(gdb_line_mapping), Lines.size());
+    if (!SizeOpt) {
+      return;
+    }
+    const size_t size = *SizeOpt;
 
-    auto mem = (uint8_t*)malloc(size);
+    auto mem = static_cast<uint8_t*>(malloc(size));
+    if (!mem) {
+      return;
+    }
     auto base = mem;
     info_t* info = (info_t*)mem;
     mem += sizeof(info_t);
 
-    strncpy(info->filename, map->SourceFile.c_str(), 511);
+    FEXCore::Utils::RuntimeUtils::CopyTruncatedCString(std::span<char>(info->filename, sizeof(info->filename)), map->SourceFile);
 
     info->nblocks = 1;
 
@@ -78,7 +90,7 @@ void GDBJITRegister(const FEXCore::ExecutableFileInfo& Entry, uintptr_t VAFileSt
     mem += info->nblocks * sizeof(blocks_t);
 
     for (int i = 0; i < info->nblocks; i++) {
-      strncpy(blocks[i].name, SymName.c_str(), 511);
+      FEXCore::Utils::RuntimeUtils::CopyTruncatedCString(std::span<char>(blocks[i].name, sizeof(blocks[i].name)), SymName);
       blocks[i].start = HostEntry;
       blocks[i].end = HostEntry + DebugData.HostCodeSize;
     }
@@ -97,6 +109,9 @@ void GDBJITRegister(const FEXCore::ExecutableFileInfo& Entry, uintptr_t VAFileSt
 
     entry->symfile_addr = (const char*)info;
     entry->symfile_size = size;
+
+    static std::mutex GDBJITMutex;
+    std::lock_guard lk {GDBJITMutex};
 
     if (__jit_debug_descriptor.first_entry) {
       __jit_debug_descriptor.relevant_entry->next_entry = entry;

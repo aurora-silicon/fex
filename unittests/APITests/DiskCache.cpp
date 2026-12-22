@@ -10,22 +10,28 @@
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Threads.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <pthread.h>
 #include <set>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
+#include <vector>
 
 namespace {
 class EmptyLayer final : public FEXCore::Config::Layer {
@@ -203,11 +209,15 @@ struct Process {
     REQUIRE(Impl->CompileBlock(Thread->CurrentFrame, RIP(Index)) != 0);
   }
 
-  bool Hits(uint32_t Index) {
-    std::shared_lock Lock(CTX->GetCodeInvalidationMutex());
+  std::optional<FEXCore::DiskCache::CodeHitData> LookupLocked(uint32_t Index) {
     Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, RIP(Index), 0, true, false);
     std::optional<uint64_t> GuestCodeKey;
-    return Impl->DiskCache.Lookup(Thread, std::nullopt, RIP(Index), GuestCodeKey).has_value();
+    return Impl->DiskCache.Lookup(Thread, std::nullopt, RIP(Index), GuestCodeKey);
+  }
+
+  bool Hits(uint32_t Index) {
+    std::shared_lock Lock(CTX->GetCodeInvalidationMutex());
+    return LookupLocked(Index).has_value();
   }
 
   // Waits for pending stores and opens the cache again, as the next process would.
@@ -238,6 +248,166 @@ std::set<std::string> CacheFiles(const TempDir& Dir) {
   return Files;
 }
 } // namespace
+
+TEST_CASE("DiskCache - replaying a disk hit from memory relocates each copy independently") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "65536");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    constexpr uint32_t Other = 4096 / Process::BlockStride;
+    memcpy(P.Code + Other * Process::BlockStride, P.Code, Process::BlockStride);
+    P.Compile(0);
+    P.Reopen();
+
+    std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+    const auto First = P.LookupLocked(0);
+    REQUIRE(First);
+    REQUIRE_FALSE(First->HostCode.empty());
+    REQUIRE(First->EntryPointRIPs.size() == 1);
+    REQUIRE(First->EntryPointRIPs.front() == P.RIP(0));
+    REQUIRE(First->EntryPointHostOffsets.size() == 1);
+    REQUIRE(First->EntryPointHostOffsets.front() < First->HostCode.size());
+
+    // With mapping disabled, dropping the file contents makes any fallback to disk a miss.
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    std::filesystem::resize_file(BucketDir(Dir) / *Files.begin(), 0);
+    for (const auto Index : {Other, 0U, Other, 0U}) {
+      const auto Hit = P.LookupLocked(Index);
+      REQUIRE(Hit);
+      REQUIRE(Hit->GuestPages.size() == 1);
+      CHECK(Hit->GuestPages.front() == P.RIP(Index));
+      REQUIRE(Hit->EntryPointRIPs.size() == 1);
+      CHECK(Hit->EntryPointRIPs.front() == P.RIP(Index));
+      CHECK(std::ranges::equal(Hit->EntryPointHostOffsets, First->EntryPointHostOffsets));
+      if (Index == 0) {
+        CHECK(std::ranges::equal(Hit->HostCode, First->HostCode));
+      }
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - duplicate writes to one file replay from memory") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "65536");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    // Both contexts open the empty index before either one publishes its block.
+    Process A;
+    {
+      Process B;
+      A.Compile(0);
+      A.Reopen(); // Drain the first write while B still has the empty index.
+      B.Compile(0);
+    }
+    A.Reopen();
+
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto File = BucketDir(Dir) / *Files.begin();
+    auto Path = File;
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(Path.replace_extension().c_str(), true));
+    FEXCore::DiskCache::Index Index;
+    bool FoundMetadata {};
+    Reader.PopulateIndex(Index, FoundMetadata);
+    REQUIRE(FoundMetadata);
+    REQUIRE(Index.size() == 1);
+    CHECK_FALSE(Index.begin()->second.MoreEntries);
+    const auto& Main = Index.begin()->second.MainEntry;
+    CHECK(Main.Offset + Main.Size == std::filesystem::file_size(File));
+
+    // A separate database with matching records still needs its own entries.
+    FEXCore::DiskCache::IndexedDB Other;
+    REQUIRE(Other.Open(Path.c_str(), true));
+    Other.PopulateIndex(Index, FoundMetadata);
+    REQUIRE(Index.begin()->second.MoreEntries);
+    REQUIRE(Index.begin()->second.MoreEntries->size() == 2);
+    CHECK(Index.begin()->second.MoreEntries->begin()->second.DB == &Other);
+
+    REQUIRE(A.Hits(0));
+    // With mapping disabled the second lookup must use the copy saved by the first.
+    std::filesystem::resize_file(File, 0);
+    CHECK(A.Hits(0));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - matching blocks across generations replay from memory") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "65536");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    P.Compile(0);
+    P.Compile(1);
+    P.Reopen();
+
+    // Two generations can contain the same block. Keep both backing files independently removable.
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto Bucket = BucketDir(Dir);
+    const auto Base = std::filesystem::path(*Files.begin()).stem().string();
+    for (const auto* Suffix : {".foz", "_idx.foz"}) {
+      REQUIRE(std::filesystem::copy_file(Bucket / (Base + Suffix), Bucket / (Base + ".1" + Suffix)));
+    }
+    P.Reopen();
+
+    std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+    const auto First = P.LookupLocked(0);
+    REQUIRE(First);
+    // Only the warmed entry should survive when neither file can serve a read.
+    std::filesystem::resize_file(Bucket / (Base + ".foz"), 0);
+    std::filesystem::resize_file(Bucket / (Base + ".1.foz"), 0);
+    CHECK_FALSE(P.LookupLocked(1));
+    const auto Again = P.LookupLocked(0);
+    REQUIRE(Again);
+    CHECK(std::ranges::equal(Again->HostCode, First->HostCode));
+    CHECK(std::ranges::equal(Again->EntryPointRIPs, First->EntryPointRIPs));
+    CHECK(std::ranges::equal(Again->GuestPages, First->GuestPages));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a read-only cache evicts old memory hits without a writer") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "4096");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHERODBNAMES, "Seed");
+  {
+    Process P;
+    constexpr uint32_t Blocks = 128;
+    for (uint32_t Index = 0; Index < Blocks; ++Index) {
+      P.Compile(Index);
+    }
+    P.Reopen();
+
+    // Publish the completed generation as a read-only database and prevent reopening it for writing.
+    const auto Bucket = BucketDir(Dir);
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto File = Bucket / *Files.begin();
+    std::filesystem::rename(File, Bucket / "Seed.foz");
+    std::filesystem::rename(Bucket / (File.stem().string() + "_idx.foz"), Bucket / "Seed_idx.foz");
+    std::filesystem::create_directory(File);
+    P.Reopen();
+    REQUIRE_FALSE(P.Impl->DiskCache.IsWritingDiskCache());
+    REQUIRE(P.Impl->DiskCache.IsReadingDiskCache());
+    for (uint32_t Index = 0; Index < Blocks; ++Index) {
+      REQUIRE(P.Hits(Index));
+    }
+    std::filesystem::resize_file(Bucket / "Seed.foz", 0);
+    CHECK(P.Hits(Blocks - 1));
+    CHECK_FALSE(P.Hits(0));
+  }
+  FEXCore::Config::Shutdown();
+}
 
 TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest two") {
   TempDir Dir;
@@ -287,6 +457,99 @@ TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - a small current generation loads alongside a larger previous one") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  MapCacheFiles Mappings;
+  {
+    Process P;
+    constexpr uint32_t OlderBlocks = 128;
+    for (uint32_t i = 0; i < OlderBlocks; ++i) {
+      P.Compile(i);
+    }
+    P.Reopen();
+
+    // Start the next generation without depending on the host code size or the file size limit.
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto File = BucketDir(Dir) / *Files.begin();
+    {
+      FEXCore::DiskCache::IndexedDB Next;
+      REQUIRE(Next.Open((File.parent_path() / (File.stem().string() + ".1")).c_str(), false));
+    }
+    P.Reopen();
+    P.Compile(OlderBlocks);
+    P.Reopen();
+
+    // The newest file is read first. Growing the index for the older file must preserve that first hit.
+    REQUIRE(MapCacheFiles::Live == 2);
+    CHECK(P.Hits(OlderBlocks));
+    for (uint32_t i = 0; i < OlderBlocks; ++i) {
+      REQUIRE(P.Hits(i));
+    }
+    CHECK_FALSE(P.Hits(OlderBlocks + 1));
+  }
+  CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - index reads can split a record or span a large extent list") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    using namespace FEXCore::DiskCache;
+    const auto Path = Dir.Path / "Split";
+    const auto IndexFile = Path.string() + "_idx.foz";
+    IndexedDB DB;
+    REQUIRE(DB.Open(Path.c_str(), false));
+    MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "0123456789abcdef0123456789abcdef", 32);
+    MesaFOZ::mesa_index_db_file_entry Entry {};
+    constexpr size_t WindowSize = 256 * 1024;
+    constexpr uint32_t Count = WindowSize / sizeof(uint32_t);
+    struct IndexData {
+      XXH128_hash_t GuestHash;
+      uint64_t GuestFootprint;
+      uint32_t GuestSize;
+      uint32_t GuestExtentsCount;
+      uint32_t Extents[Count];
+    };
+    const auto Extra = fextl::make_unique<IndexData>();
+    Extra->GuestSize = Count;
+    const fextl::vector<uint8_t> Blob(sizeof(BlobFixedHeader) + Count);
+    for (uint32_t i = 0; i < Count; i += 2) {
+      Extra->Extents[i] = i;
+      Extra->Extents[i + 1] = 1;
+    }
+    const auto Store = [&](uint64_t Hash, uint32_t Words) {
+      Extra->GuestExtentsCount = Words;
+      const auto Size = sizeof(IndexData) - sizeof(Extra->Extents) + Words * sizeof(uint32_t);
+      REQUIRE(DB.StoreCacheBlob(Key, Hash, Blob, Entry, {reinterpret_cast<const uint8_t*>(Extra.get()), Size}));
+    };
+
+    // Leave 119 bytes for the first record, enough for the header but only part of its extent list.
+    std::filesystem::resize_file(IndexFile, std::filesystem::file_size(IndexFile) + WindowSize - 119);
+    Store(1, 2);
+    Store(2, Count);
+    Store(3, 2);
+    Store(4, 2);
+    std::filesystem::resize_file(IndexFile, std::filesystem::file_size(IndexFile) - 1);
+
+    Index Entries;
+    bool FoundMetadata {};
+    DB.PopulateIndex(Entries, FoundMetadata);
+    REQUIRE(Entries.size() == 3);
+    CHECK(Entries.at(1).MainEntry.SparseGuestExtents.size() == 2);
+    const auto& Large = Entries.at(2).MainEntry.SparseGuestExtents;
+    REQUIRE(Large.size() == Count);
+    CHECK(memcmp(Large.data(), Extra->Extents, sizeof(Extra->Extents)) == 0);
+    CHECK(Entries.at(3).MainEntry.Offset > Entries.at(2).MainEntry.Offset);
+    CHECK_FALSE(Entries.contains(4));
+    CHECK_FALSE(FoundMetadata);
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - records after a partial index record still load") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);
@@ -315,6 +578,51 @@ TEST_CASE("DiskCache - records after a partial index record still load") {
     P.Reopen();
     for (uint32_t Index = 0; Index < 20; ++Index) {
       CHECK(P.Hits(Index));
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - index key validation skips malformed records and keeps the next block") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto File = BucketDir(Dir) / *Files.begin();
+    const fextl::string Path = File.replace_extension().c_str();
+    const auto IndexFile = Path + "_idx.foz";
+
+    // Leave a partial write so the following records are unaligned.
+    REQUIRE(std::ofstream(IndexFile.c_str(), std::ios::binary | std::ios::app).put('x'));
+    const auto Offset = std::filesystem::file_size(IndexFile.c_str());
+    P.Compile(0);
+    P.Compile(1);
+    P.Reopen();
+
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(Path, true));
+    std::fstream Out(IndexFile.c_str(), std::ios::binary | std::ios::in | std::ios::out);
+    FEXCore::DiskCache::MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "0123456789abcdef0123456789abcdef", 32);
+    const auto Check = [&](size_t Expected) {
+      Out.seekp(Offset);
+      REQUIRE(Out.write(reinterpret_cast<const char*>(Key.bytes), sizeof(Key.bytes)).flush());
+      FEXCore::DiskCache::Index Index;
+      bool FoundMetadata {};
+      Reader.PopulateIndex(Index, FoundMetadata);
+      CHECK(FoundMetadata);
+      CHECK(Index.size() == Expected);
+    };
+
+    Check(2);
+    for (size_t i = 0; i < sizeof(Key.bytes); ++i) {
+      INFO("Key byte " << i);
+      const auto Saved = Key.bytes[i];
+      Key.bytes[i] = i < 32 ? 'A' : '0';
+      Check(1);
+      Key.bytes[i] = Saved;
     }
   }
   FEXCore::Config::Shutdown();
@@ -349,6 +657,626 @@ TEST_CASE("DiskCache - processes sharing a file stop at the size limit") {
     CHECK(A.Full());
     CHECK(B.Full());
     CHECK(std::filesystem::file_size(std::string(Path.c_str()) + ".foz") <= 16 * 1024);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - replay tracks exactly the guest pages and bytes covered by each block") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    using Decoder = FEXCore::Frontend::Decoder;
+    constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+    const auto Base = P.RIP(0);
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Base, Base, Base + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    // Use a stable file key so a miss after editing live bytes comes from extent validation.
+    const auto Check = [&](uint32_t Start, uint32_t Size, uint32_t GapEnd, std::span<const uint64_t> Pages) {
+      const auto RIP = Base + Start;
+      std::optional<uint64_t> Key;
+      const auto Lookup = [&] {
+        return Cache.Lookup(P.Thread, Region, RIP, Key);
+      };
+      {
+        std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+        REQUIRE_FALSE(Lookup());
+        REQUIRE(Key);
+        Decoder::DecodedBlockInformation Info {};
+        if (GapEnd) {
+          Info.Blocks.push_back({.Entry = RIP, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+          Info.Blocks.push_back({.Entry = RIP + GapEnd, .Size = Size - GapEnd, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+        } else {
+          Info.Blocks.push_back({.Entry = RIP, .Size = Size, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+        }
+        uint8_t HostCode[12] {};
+        FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{RIP, HostCode}}, .Size = sizeof(HostCode)};
+        REQUIRE(Cache.Store(P.Thread, Region, RIP, *Key, {P.Code + Start, Size}, Compiled, {}, &Info));
+      }
+      for (bool Reopen : {false, true}) {
+        if (Reopen) {
+          P.Reopen();
+        }
+        std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+        if (GapEnd) {
+          P.Code[Start + GapEnd / 2] ^= 1;
+        }
+        const auto Hit = Lookup();
+        REQUIRE(Hit);
+        CHECK(std::ranges::equal(Hit->GuestPages, Pages));
+        P.Code[Start + Size - 1] ^= 1;
+        CHECK_FALSE(Lookup());
+        P.Code[Start + Size - 1] ^= 1;
+      }
+    };
+
+    const uint64_t OnePage[] {Base};
+    const uint64_t BothPages[] {Base, Base + PageSize};
+    const uint64_t SparsePages[] {Base, Base + 2 * PageSize};
+    Check(PageSize - 6, 6, 0, OnePage);
+    Check(PageSize - 3, 6, 0, BothPages);
+    Check(0, 2 * PageSize + 6, 2 * PageSize, SparsePages);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - alternating writers append small and large records at the current file end") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 20);
+  {
+    using namespace FEXCore::DiskCache;
+    const fextl::string Path = (Dir.Path / "Shared").string().c_str();
+    IndexedDB A, B;
+    REQUIRE(A.Open(Path, false));
+    REQUIRE(B.Open(Path, false));
+
+    MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "0123456789abcdef0123456789abcdef", 32);
+    constexpr size_t HeaderSize = sizeof(Key) + sizeof(MesaFOZ::foz_payload_header);
+    const auto File = Dir.Path / "Shared.foz";
+    const auto IndexFile = Dir.Path / "Shared_idx.foz";
+    auto NextOffset = std::filesystem::file_size(File);
+    auto NextIndex = std::filesystem::file_size(IndexFile);
+    const auto Append = [&](IndexedDB& Writer, size_t Size, size_t IndexSize, uint8_t Tag) {
+      const fextl::vector<uint8_t> Blob(Size, Tag);
+      const fextl::vector<uint8_t> IndexBlob(IndexSize, Tag + 1);
+      MesaFOZ::mesa_index_db_file_entry Entry {};
+      REQUIRE(Writer.StoreCacheBlob(Key, Tag, Blob, Entry, IndexBlob));
+      CHECK(Entry.cache_db_file_offset == NextOffset + HeaderSize);
+      CHECK(Entry.size == Size);
+
+      fextl::vector<uint8_t> Copy(Size);
+      REQUIRE(Writer.ReadCacheBlob(Entry.cache_db_file_offset, Copy));
+      CHECK(Copy == Blob);
+
+      std::ifstream In(IndexFile, std::ios::binary);
+      In.seekg(NextIndex + HeaderSize);
+      MesaFOZ::mesa_index_db_file_entry Stored {};
+      REQUIRE(In.read(reinterpret_cast<char*>(&Stored), sizeof(Stored)));
+      CHECK(memcmp(&Stored, &Entry, sizeof(Entry)) == 0);
+      Copy.resize(IndexSize);
+      REQUIRE(In.read(reinterpret_cast<char*>(Copy.data()), Copy.size()));
+      CHECK(Copy == IndexBlob);
+
+      NextOffset += HeaderSize + Size;
+      NextIndex += HeaderSize + sizeof(Entry) + IndexSize;
+      CHECK(std::filesystem::file_size(File) == NextOffset);
+      CHECK(std::filesystem::file_size(IndexFile) == NextIndex);
+    };
+
+    Append(A, 256, 40, 1);
+    Append(B, 8192, 40, 2);
+    Append(A, 1024 - HeaderSize, 2048, 3);
+    Append(B, 1025 - HeaderSize, 40, 4);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a mapped reader can load a block appended before it reads the index") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  MapCacheFiles Mappings;
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto File = BucketDir(Dir) / *Files.begin();
+    const fextl::string Path = File.replace_extension().c_str();
+
+    // Both readers map the initial file. A different handle then appends a block and its index record.
+    FEXCore::DiskCache::IndexedDB ReadOnly, Writable;
+    REQUIRE(ReadOnly.Open(Path, true));
+    REQUIRE(Writable.Open(Path, false));
+    REQUIRE(MapCacheFiles::Live == 3);
+    P.Compile(0);
+    P.Reopen();
+    REQUIRE(P.Hits(0));
+
+    for (auto* Reader : {&ReadOnly, &Writable}) {
+      INFO("Read-only mapping = " << (Reader == &ReadOnly));
+      FEXCore::DiskCache::Index Index;
+      bool FoundMetadata {};
+      Reader->PopulateIndex(Index, FoundMetadata);
+      REQUIRE(FoundMetadata);
+      REQUIRE(Index.size() == 1);
+      const auto& Entry = Index.begin()->second.MainEntry;
+      REQUIRE(Entry.GuestSize == 6);
+      REQUIRE(Entry.Size >= Entry.GuestSize);
+      fextl::vector<uint8_t> Blob(Entry.Size);
+      REQUIRE(Reader->ReadCacheBlob(Entry.Offset, Blob));
+      CHECK(memcmp(Blob.data() + Blob.size() - Entry.GuestSize, P.Code, Entry.GuestSize) == 0);
+      CHECK_FALSE(Reader->ReadCacheBlob(Entry.Offset + 1, Blob));
+      CHECK_FALSE(Reader->ReadCacheBlob(Entry.Offset + Entry.Size, Blob));
+    }
+  }
+  CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - rejects blob headers whose section counts overflow 32-bit size math") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    REQUIRE(P.Hits(0));
+
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto CacheFile = BucketDir(Dir) / *Files.begin();
+    const fextl::string BasePath = CacheFile.replace_extension().c_str();
+    const auto DataFile = BasePath + ".foz";
+
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(BasePath, true));
+    FEXCore::DiskCache::Index Index;
+    bool FoundMetadata {};
+    Reader.PopulateIndex(Index, FoundMetadata);
+    REQUIRE(FoundMetadata);
+    REQUIRE(Index.size() == 1);
+    const uint64_t BlobOffset = Index.begin()->second.MainEntry.Offset;
+
+    // 0x40000000 * (sizeof(uint64_t) + sizeof(uint32_t)) == 0x300000000 == 0 (mod 2^32).
+    // 32-bit SizeNeeded arithmetic wraps back to EntrySizeWithoutGuestCode and overflows HitData.Blob.
+    FEXCore::DiskCache::BlobFixedHeader Header {};
+    {
+      std::fstream File(DataFile.c_str(), std::ios::binary | std::ios::in | std::ios::out);
+      File.seekg(static_cast<std::streamoff>(BlobOffset));
+      REQUIRE(File.read(reinterpret_cast<char*>(&Header), sizeof(Header)));
+      Header.EntryPointCount += 0x40000000U;
+      File.seekp(static_cast<std::streamoff>(BlobOffset));
+      REQUIRE(File.write(reinterpret_cast<const char*>(&Header), sizeof(Header)).flush());
+    }
+
+    P.Reopen();
+    CHECK_FALSE(P.Hits(0));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing guest extents") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto CacheFile = BucketDir(Dir) / *Files.begin();
+    const fextl::string BasePath = CacheFile.replace_extension().c_str();
+    const auto IndexFile = BasePath + "_idx.foz";
+
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(BasePath, true));
+    FEXCore::DiskCache::Index InitialIndex;
+    bool FoundMetadata {};
+    Reader.PopulateIndex(InitialIndex, FoundMetadata);
+    REQUIRE(InitialIndex.size() == 1);
+    const auto& ValidEntry = InitialIndex.begin()->second.MainEntry;
+
+    // (a) Append a syntactically well-formed index record with GuestSize == 0; PopulateIndex must reject it.
+    struct __attribute__((packed)) IndexExtra {
+      XXH128_hash_t GuestHash;
+      uint64_t GuestFootprint;
+      uint32_t GuestSize;
+      uint32_t GuestExtentsCount;
+    };
+    FEXCore::DiskCache::MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "fedcba9876543210fedcba9876543210", 32);
+    const uint32_t ZeroExtent[2] {0, 0};
+    const FEXCore::DiskCache::MesaFOZ::mesa_index_db_file_entry Common {
+      .hash = InitialIndex.begin()->first ^ 0x12345678ULL,
+      .size = ValidEntry.Size,
+      .last_access_time = 0,
+      .cache_db_file_offset = ValidEntry.Offset,
+    };
+    const IndexExtra Extra {
+      .GuestHash = ValidEntry.GuestHash,
+      .GuestFootprint = 0x9999ULL,
+      .GuestSize = 0,
+      .GuestExtentsCount = 2,
+    };
+    const uint32_t PayloadSize = sizeof(Common) + sizeof(Extra) + sizeof(ZeroExtent);
+    const FEXCore::DiskCache::MesaFOZ::foz_payload_header Header {
+      .payload_size = PayloadSize,
+      .format = 1,
+      .crc = 0,
+      .uncompressed_size = PayloadSize,
+    };
+    {
+      std::ofstream Out(IndexFile.c_str(), std::ios::binary | std::ios::app);
+      Out.write(reinterpret_cast<const char*>(Key.bytes), sizeof(Key.bytes));
+      Out.write(reinterpret_cast<const char*>(&Header), sizeof(Header));
+      Out.write(reinterpret_cast<const char*>(&Common), sizeof(Common));
+      Out.write(reinterpret_cast<const char*>(&Extra), sizeof(Extra));
+      Out.write(reinterpret_cast<const char*>(ZeroExtent), sizeof(ZeroExtent));
+      REQUIRE(Out.good());
+    }
+
+    FEXCore::DiskCache::Index Index;
+    FoundMetadata = false;
+    Reader.PopulateIndex(Index, FoundMetadata);
+    CHECK(FoundMetadata);
+    CHECK(Index.size() == 1);
+
+    // (b) Store a multi-page block whose trailing DataMask ends at CurEndExtent, producing a valid {8, 0} extent.
+    // The 8-byte block starts 4 bytes before a page boundary; bytes [4, 8) on the next page are masked out,
+    // so Lookup must accept the block and report only the first page without corrupting GuestPages.
+    using Decoder = FEXCore::Frontend::Decoder;
+    const uint64_t Page0 = reinterpret_cast<uint64_t>(P.Code);
+    const uint64_t Base = Page0 + 4096 - 4;
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Page0, Page0, Page0 + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    std::optional<uint64_t> GuestCodeKey;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, Base, GuestCodeKey));
+      REQUIRE(GuestCodeKey);
+
+      Decoder::DecodedBlockInformation Info {};
+      Decoder::DecodedBlocks Block {.Entry = Base, .Size = 8, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS};
+      Block.DataMasks.push_back({.FieldAddress = Base + 4, .Type = Decoder::DataMaskType::NOP, .ValueSize = 4});
+      Info.Blocks.push_back(std::move(Block));
+
+      uint8_t HostCode[12] {};
+      HostCode[0] = 0x5A;
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{Base, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *GuestCodeKey, {reinterpret_cast<const uint8_t*>(Base), 8}, Compiled, {}, &Info));
+    }
+
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      const auto Hit = Cache.Lookup(P.Thread, Region, Base, LookupKey);
+      REQUIRE(Hit);
+      REQUIRE(Hit->HostCode.size() == 12);
+      CHECK(Hit->HostCode[0] == 0x5A);
+      REQUIRE(Hit->GuestPages.size() == 1);
+      CHECK(Hit->GuestPages[0] == Page0);
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - concurrent MoreEntries store and lookup with zero memory LRU") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    using Decoder = FEXCore::Frontend::Decoder;
+    const auto Base = P.RIP(0);
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Base, Base, Base + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    auto* ReaderThread = P.CTX->CreateThread();
+    auto* ReaderFrame = ReaderThread->CurrentFrame;
+    ReaderFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &P.GDT[0];
+    ReaderFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &P.GDT[0];
+    ReaderFrame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+    ReaderFrame->State.cs_cached = P.Thread->CurrentFrame->State.cs_cached;
+
+    // Seed MainEntry + multiple MoreEntries colliding on the same LookupKey (same file offset) with distinct hashes.
+    constexpr uint32_t Variants = 24;
+    std::optional<uint64_t> SharedKey;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, Base, SharedKey));
+      REQUIRE(SharedKey);
+    }
+
+    std::atomic<bool> Stop {false};
+    std::thread Reader([&] {
+      while (!Stop.load(std::memory_order_relaxed)) {
+        std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+        std::optional<uint64_t> Key;
+        (void)Cache.Lookup(ReaderThread, Region, Base, Key);
+      }
+    });
+
+    for (uint32_t Variant = 0; Variant < Variants; ++Variant) {
+      std::unique_lock MutateLock(P.CTX->GetCodeInvalidationMutex());
+      P.Code[0] = 0xB8;
+      memcpy(&P.Code[1], &Variant, sizeof(Variant));
+      P.Code[5] = 0xC3;
+      MutateLock.unlock();
+
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      Decoder::DecodedBlockInformation Info {};
+      Info.Blocks.push_back({.Entry = Base, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostCode[12] {};
+      HostCode[0] = static_cast<uint8_t>(Variant);
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{Base, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *SharedKey, {P.Code, 6}, Compiled, {}, &Info));
+    }
+
+    Stop.store(true, std::memory_order_relaxed);
+    Reader.join();
+    P.CTX->DestroyThread(ReaderThread);
+
+    P.Reopen();
+    for (uint32_t Variant = 0; Variant < Variants; ++Variant) {
+      P.Code[0] = 0xB8;
+      memcpy(&P.Code[1], &Variant, sizeof(Variant));
+      P.Code[5] = 0xC3;
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> Key;
+      const auto Hit = Cache.Lookup(P.Thread, Region, Base, Key);
+      REQUIRE(Hit);
+      REQUIRE(Hit->HostCode.size() == 12);
+      CHECK(Hit->HostCode[0] == static_cast<uint8_t>(Variant));
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - PopulateIndex recognizes short metadata blobs without duplicating them") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    const auto DBBase = fextl::string((Dir.Path / "short_meta").string());
+    FEXCore::DiskCache::IndexedDB Writer;
+    REQUIRE(Writer.Open(DBBase, false));
+
+    FEXCore::DiskCache::MesaFOZ::foz_payload_key MetaKey {};
+    memset(MetaKey.bytes, 0xFF, sizeof(MetaKey.bytes));
+    // Metadata payload smaller than sizeof(BlobFixedHeader) (36 bytes).
+    const uint8_t ShortMeta[16] {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t IndexExtra[32] {};
+    FEXCore::DiskCache::MesaFOZ::mesa_index_db_file_entry Entry {};
+    REQUIRE(Writer.StoreCacheBlob(MetaKey, ~0ULL, ShortMeta, Entry, IndexExtra));
+
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(DBBase, true));
+    FEXCore::DiskCache::Index Index;
+    bool FoundMetadata = false;
+    Reader.PopulateIndex(Index, FoundMetadata);
+    CHECK(FoundMetadata);
+    CHECK(Index.empty());
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - disabling file mapping does not clear the global FileMapper callback") {
+  TempDir Dir;
+  MapCacheFiles Mapped;
+
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(MapCacheFiles::Peak == 0);
+  }
+
+  // Re-enable mapping in a later context without re-registering SetFileMapper.
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "1");
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(MapCacheFiles::Peak > 0);
+  }
+  CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - Lookup rejects corrupt EntryPointHostOffsets and missing primary entrypoint") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    using Decoder = FEXCore::Frontend::Decoder;
+    const auto Base = P.RIP(0);
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Base, Base, Base + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    std::optional<uint64_t> Key;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, Base, Key));
+      REQUIRE(Key);
+
+      Decoder::DecodedBlockInformation Info {};
+      Info.Blocks.push_back({.Entry = Base, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostCode[16] {};
+      HostCode[0] = 0xAB;
+      HostCode[1] = 0xCD;
+      HostCode[2] = 0xEF;
+      HostCode[3] = 0x12;
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{Base, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *Key, {P.Code, 6}, Compiled, {}, &Info));
+    }
+
+    // Flush to disk and verify a clean hit first.
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      REQUIRE(Cache.Lookup(P.Thread, Region, Base, LookupKey).has_value());
+    }
+
+    // Find the stored host-code sentinel inside the cache .foz file.
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto CachePath = BucketDir(Dir) / *Files.begin();
+    std::vector<uint8_t> Bytes;
+    {
+      std::ifstream In(CachePath, std::ios::binary);
+      Bytes.assign(std::istreambuf_iterator<char>(In), std::istreambuf_iterator<char>());
+    }
+    const uint8_t Marker[4] {0xAB, 0xCD, 0xEF, 0x12};
+    auto It = std::search(Bytes.begin(), Bytes.end(), std::begin(Marker), std::end(Marker));
+    REQUIRE(It != Bytes.end());
+    const size_t HostCodeOff = static_cast<size_t>(It - Bytes.begin());
+    const size_t EntryRIPOff = HostCodeOff + 16;
+    const size_t EntryHostOff = EntryRIPOff + sizeof(uint64_t);
+    REQUIRE(EntryHostOff + sizeof(uint32_t) <= Bytes.size());
+
+    // (a) Corrupt EntryPointHostOffsets[0] to be >= HostSize (16).
+    {
+      auto Mutated = Bytes;
+      const uint32_t BadHostOff = 16;
+      memcpy(Mutated.data() + EntryHostOff, &BadHostOff, sizeof(BadHostOff));
+      std::ofstream Out(CachePath, std::ios::binary | std::ios::trunc);
+      Out.write(reinterpret_cast<const char*>(Mutated.data()), static_cast<std::streamsize>(Mutated.size()));
+    }
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      CHECK_FALSE(Cache.Lookup(P.Thread, Region, Base, LookupKey).has_value());
+    }
+
+    // (b) Restore HostOffset, corrupt EntryPointRIPs[0] so primary relative RIP != 0.
+    {
+      auto Mutated = Bytes;
+      const uint64_t BadRelRIP = 0x10;
+      memcpy(Mutated.data() + EntryRIPOff, &BadRelRIP, sizeof(BadRelRIP));
+      std::ofstream Out(CachePath, std::ios::binary | std::ios::trunc);
+      Out.write(reinterpret_cast<const char*>(Mutated.data()), static_cast<std::streamsize>(Mutated.size()));
+    }
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      CHECK_FALSE(Cache.Lookup(P.Thread, Region, Base, LookupKey).has_value());
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - high generation rollover prunes in O(files) and advances past full newest generation") {
+  TempDir Dir;
+  constexpr uint64_t TinyLimit = 8192;
+  SetupConfig(Dir, TinyLimit);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+
+    const auto Files0 = CacheFiles(Dir);
+    REQUIRE(Files0.size() == 1);
+    const std::string Gen0Name = *Files0.begin();
+    REQUIRE(Gen0Name.ends_with(".foz"));
+    const std::string BaseStem = Gen0Name.substr(0, Gen0Name.size() - 4);
+    const auto Bucket = BucketDir(Dir);
+
+    // Seed a high-numbered generation that is ALREADY full (size >= TinyLimit).
+    constexpr uint32_t HighGen = 50'000'000U;
+    const auto HighBase = fextl::string((Bucket / (BaseStem + "." + std::to_string(HighGen))).string());
+    {
+      FEXCore::DiskCache::IndexedDB FullGen;
+      REQUIRE(FullGen.Open(HighBase, false));
+    }
+    // Pad both gen 0 and HighGen .foz to TinyLimit so the very next store rolls over past HighGen to HighGen + 1.
+    for (const auto& Path : {Bucket / Gen0Name, std::filesystem::path((HighBase + ".foz").c_str())}) {
+      std::ofstream Pad(Path, std::ios::binary | std::ios::app);
+      std::vector<char> Zeros(TinyLimit, 0);
+      Pad.write(Zeros.data(), static_cast<std::streamsize>(Zeros.size()));
+    }
+
+    const auto Start = std::chrono::steady_clock::now();
+    P.Compile(1);
+    P.Reopen();
+    const auto ElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - Start).count();
+    CHECK(ElapsedMs < 5000);
+
+    const auto FilesAfter = CacheFiles(Dir);
+    // Generation 0 must be pruned; rollover must have advanced past full HighGen to HighGen + 1.
+    CHECK(FilesAfter.count(Gen0Name) == 0);
+    CHECK(FilesAfter.count(BaseStem + "." + std::to_string(HighGen) + ".foz") == 1);
+    CHECK(FilesAfter.count(BaseStem + "." + std::to_string(HighGen + 1) + ".foz") == 1);
+    CHECK(P.Hits(1));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - Store keys identical GuestHash by GuestFootprint cleanly") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    using Decoder = FEXCore::Frontend::Decoder;
+    const auto Base = P.RIP(0);
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, Base, Base, Base + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+
+    std::optional<uint64_t> Key;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, Base, Key));
+      REQUIRE(Key);
+
+      // Variant A: 8-byte block with bytes [4, 8) NOP-masked -> hashes only [0, 4), footprint F1.
+      Decoder::DecodedBlockInformation InfoA {};
+      Decoder::DecodedBlocks BlockA {.Entry = Base, .Size = 8, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS};
+      BlockA.DataMasks.push_back({.FieldAddress = Base + 4, .Type = Decoder::DataMaskType::NOP, .ValueSize = 4});
+      InfoA.Blocks.push_back(std::move(BlockA));
+      uint8_t HostA[12] {};
+      HostA[0] = 0x11;
+      FEXCore::CPU::CPUBackend::CompiledCode CompiledA {.BlockBegin = HostA, .EntryPoints = {{Base, HostA}}, .Size = sizeof(HostA)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *Key, {P.Code, 8}, CompiledA, {}, &InfoA));
+
+      // Variant B: 4-byte unmasked block -> identical GuestHash over [0, 4), different GuestFootprint F2.
+      Decoder::DecodedBlockInformation InfoB {};
+      InfoB.Blocks.push_back({.Entry = Base, .Size = 4, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostB[12] {};
+      HostB[0] = 0x22;
+      FEXCore::CPU::CPUBackend::CompiledCode CompiledB {.BlockBegin = HostB, .EntryPoints = {{Base, HostB}}, .Size = sizeof(HostB)};
+      REQUIRE(Cache.Store(P.Thread, Region, Base, *Key, {P.Code, 4}, CompiledB, {}, &InfoB));
+    }
+
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> LookupKey;
+      const auto Hit = Cache.Lookup(P.Thread, Region, Base, LookupKey);
+      REQUIRE(Hit);
+      CHECK((Hit->HostCode[0] == 0x11 || Hit->HostCode[0] == 0x22));
+    }
   }
   FEXCore::Config::Shutdown();
 }

@@ -106,6 +106,8 @@ struct JITTestEnv {
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
+    // Without FlagM the carry inversion also contains #0x20000000, which matches the anchor prefix.
+    HostFeatures.SupportsFlagM = true;
 
     ActiveCapture = &Capture;
     LogMan::Msg::InstallHandler(CaptureMsgHandler);

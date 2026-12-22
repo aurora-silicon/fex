@@ -8,7 +8,7 @@
       "AFP",
       "CRYPTO"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 68
   },
   "Comment": [
     "SSE4.2 string instructions are skipped here.",
@@ -333,13 +333,14 @@
       ]
     },
     "blendps xmm0, xmm1, 0111b": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "0x66 0x0f 0x3a 0x0c"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3168]",
-        "tbx v16.16b, {v17.16b}, v2.16b"
+        "mov v0.16b, v17.16b",
+        "mov v0.s[3], v16.s[3]",
+        "mov v16.16b, v0.16b"
       ]
     },
     "blendps xmm0, xmm1, 1000b": {
@@ -372,13 +373,14 @@
       ]
     },
     "blendps xmm0, xmm1, 1011b": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "0x66 0x0f 0x3a 0x0c"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3200]",
-        "tbx v16.16b, {v17.16b}, v2.16b"
+        "mov v0.16b, v17.16b",
+        "mov v0.s[2], v16.s[2]",
+        "mov v16.16b, v0.16b"
       ]
     },
     "blendps xmm0, xmm1, 1100b": {
@@ -391,23 +393,25 @@
       ]
     },
     "blendps xmm0, xmm1, 1101b": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "0x66 0x0f 0x3a 0x0c"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3216]",
-        "tbx v16.16b, {v17.16b}, v2.16b"
+        "mov v0.16b, v17.16b",
+        "mov v0.s[1], v16.s[1]",
+        "mov v16.16b, v0.16b"
       ]
     },
     "blendps xmm0, xmm1, 1110b": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "0x66 0x0f 0x3a 0x0c"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3232]",
-        "tbx v16.16b, {v17.16b}, v2.16b"
+        "mov v0.16b, v17.16b",
+        "mov v0.s[0], v16.s[0]",
+        "mov v16.16b, v0.16b"
       ]
     },
     "blendps xmm0, xmm1, 1111b": {
@@ -1007,7 +1011,7 @@
       ]
     },
     "dpps xmm0, xmm1, 11110111b": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
@@ -1016,8 +1020,7 @@
         "fmul v3.4s, v16.4s, v17.4s",
         "faddp v3.4s, v3.4s, v3.4s",
         "faddp s3, v3.2s",
-        "dup v3.4s, v3.s[0]",
-        "mov v16.16b, v3.16b",
+        "dup v16.4s, v3.s[0]",
         "mov v16.s[3], v2.s[0]"
       ]
     },
@@ -1064,7 +1067,7 @@
       ]
     },
     "dpps xmm0, xmm1, 11111011b": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
@@ -1073,8 +1076,7 @@
         "fmul v3.4s, v16.4s, v17.4s",
         "faddp v3.4s, v3.4s, v3.4s",
         "faddp s3, v3.2s",
-        "dup v3.4s, v3.s[0]",
-        "mov v16.16b, v3.16b",
+        "dup v16.4s, v3.s[0]",
         "mov v16.s[2], v2.s[0]"
       ]
     },
@@ -1093,7 +1095,7 @@
       ]
     },
     "dpps xmm0, xmm1, 11111101b": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
@@ -1102,13 +1104,12 @@
         "fmul v3.4s, v16.4s, v17.4s",
         "faddp v3.4s, v3.4s, v3.4s",
         "faddp s3, v3.2s",
-        "dup v3.4s, v3.s[0]",
-        "mov v16.16b, v3.16b",
+        "dup v16.4s, v3.s[0]",
         "mov v16.s[1], v2.s[0]"
       ]
     },
     "dpps xmm0, xmm1, 11111110b": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
@@ -1117,8 +1118,7 @@
         "fmul v3.4s, v16.4s, v17.4s",
         "faddp v3.4s, v3.4s, v3.4s",
         "faddp s3, v3.2s",
-        "dup v3.4s, v3.s[0]",
-        "mov v16.16b, v3.16b",
+        "dup v16.4s, v3.s[0]",
         "mov v16.s[0], v2.s[0]"
       ]
     },

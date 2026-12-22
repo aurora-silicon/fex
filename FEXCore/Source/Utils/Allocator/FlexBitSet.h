@@ -42,7 +42,14 @@ struct FlexBitSet final {
     memset(Memory, 0, SizeInBytes(Elements));
   }
   void MemSet(size_t Elements) {
-    memset(Memory, 0xFF, SizeInBytes(Elements));
+    const size_t FullElements = Elements / MinimumSizeBits;
+    const size_t RemainderBits = Elements % MinimumSizeBits;
+    if (FullElements) {
+      memset(Memory, 0xFF, FullElements * MinimumSize);
+    }
+    if (RemainderBits) {
+      Memory[FullElements] |= static_cast<ElementType>((1ULL << RemainderBits) - 1);
+    }
   }
 
   // Range scanning results
@@ -74,6 +81,10 @@ struct FlexBitSet final {
   // @return The scan results
   template<bool WantUnset>
   BitsetScanResults BackwardScanForRange(size_t BeginningElement, size_t ElementCount, size_t MinimumElement) {
+    if (ElementCount == 0 || BeginningElement < MinimumElement || (BeginningElement - MinimumElement) < (ElementCount - 1)) {
+      return BitsetScanResults {~0ULL, false};
+    }
+
     bool FoundHole {};
 
     // Final element to iterate to.
@@ -98,6 +109,11 @@ struct FlexBitSet final {
           FoundHole = true;
         }
 
+        // Stop before subtracting Remaining would drop below FinalElement or underflow size_t.
+        if (CurrentPage - FinalElement < Remaining) {
+          break;
+        }
+
         // Didn't find a slab range
         CurrentPage -= Remaining;
       } else {
@@ -116,10 +132,14 @@ struct FlexBitSet final {
   // @return The scan results
   template<bool WantUnset>
   BitsetScanResults ForwardScanForRange(size_t BeginningElement, size_t ElementCount, size_t ElementsInSet) {
+    if (ElementCount == 0 || ElementCount > ElementsInSet) {
+      return BitsetScanResults {~0ULL, false};
+    }
+
     bool FoundHole {};
 
-    // Final element to iterate to.
-    const size_t FinalElement = ElementsInSet - ElementCount + 1;
+    // Final starting element that still fits ElementCount elements within [0, ElementsInSet).
+    const size_t FinalElement = ElementsInSet - ElementCount;
 
     for (size_t CurrentElement = BeginningElement; CurrentElement <= FinalElement;) {
       // If we have enough free space, check if we have enough free pages that are contiguous
@@ -140,6 +160,11 @@ struct FlexBitSet final {
         // If we found at least one Element hole then track that
         if (Remaining != ElementCount) {
           FoundHole = true;
+        }
+
+        // Stop before adding Remaining would exceed FinalElement or overflow size_t.
+        if (FinalElement - CurrentElement < Remaining) {
+          break;
         }
 
         // Didn't find a slab range

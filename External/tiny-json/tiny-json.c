@@ -561,19 +561,20 @@ static int escape( int ch ) {
   * @return Pointer to the null character of the destination string. */
 static char* atoesc( char* dest, char const* src ) {
     for( ; *src != '\0'; ++dest, ++src ) {
-        if ( *src >= ' ' && *src != '\"' && *src != '\\' && *src != '/' )
-            *dest = *src;
+        unsigned char const ch = (unsigned char)*src;
+        if ( ch >= ' ' && ch != '\"' && ch != '\\' && ch != '/' )
+            *dest = (char)ch;
         else {
             *dest++ = '\\';
-            int const esc = escape( *src );
+            int const esc = escape( ch );
             if ( esc )
                 *dest = esc;
             else {
                 *dest++ = 'u';
                 *dest++ = '0';
                 *dest++ = '0';
-                *dest++ = nibbletoch( *src / 16 );
-                *dest++ = nibbletoch( *src );
+                *dest++ = nibbletoch( ch >> 4 );
+                *dest = nibbletoch( ch );
             }
         }
     }

@@ -27,6 +27,7 @@ struct FILE;
 #include <errhandlingapi.h>
 #include <wine/debug.h>
 #include "../Priv.h"
+#include <FEXCore/Utils/WinCRTIOHelpers.h>
 
 struct FILE {
   HANDLE Handle {INVALID_HANDLE_VALUE};
@@ -54,16 +55,7 @@ int ErrnoReturn(int Value) {
 }
 
 DWORD OpenFlagToAccess(int OpenFlag) {
-  if (OpenFlag & _O_RDONLY) {
-    return GENERIC_READ;
-  }
-  if (OpenFlag & _O_WRONLY) {
-    return GENERIC_WRITE;
-  }
-  if (OpenFlag & _O_RDWR) {
-    return GENERIC_READ | GENERIC_WRITE;
-  }
-  return 0;
+  return FEXCore::WinCRTIO::TranslateOpenFlagToAccess(OpenFlag, _O_RDONLY, _O_WRONLY, _O_RDWR, GENERIC_READ, GENERIC_WRITE);
 }
 
 DWORD OpenFlagToCreation(int OpenFlag) {
@@ -100,12 +92,19 @@ int AllocateFile(std::unique_ptr<FILE>&& File) {
 
 FILE* GetFile(int FileHandle) {
   std::scoped_lock Lock {FileTableLock};
+  if (!FEXCore::WinCRTIO::IsValidFDIndex(FileHandle, OpenFileTable.size())) {
+    return nullptr;
+  }
   return OpenFileTable[FileHandle].get();
 }
 
-void RemoveFile(int FileHandle) {
+bool RemoveFile(int FileHandle) {
   std::scoped_lock Lock {FileTableLock};
+  if (!FEXCore::WinCRTIO::IsValidFDIndex(FileHandle, OpenFileTable.size()) || !OpenFileTable[FileHandle]) {
+    return false;
+  }
   OpenFileTable[FileHandle].reset();
+  return true;
 }
 
 DWORD OriginToMoveMethod(int Origin) {
@@ -132,18 +131,8 @@ DLLEXPORT_FUNC(int, _wsopen, (const wchar_t* Filename, int OpenFlag, int ShareFl
     }
   }
   auto access = OpenFlagToAccess(OpenFlag);
-  ULONG sharing = FILE_SHARE_READ;
-  if (access == GENERIC_WRITE) {
-    sharing |= FILE_SHARE_WRITE;
-  }
-
-  if (ShareFlag == _SH_DENYRW) {
-    sharing = 0;
-  } else if (ShareFlag == _SH_DENYWR) {
-    sharing &= ~FILE_SHARE_WRITE;
-  } else if (ShareFlag == _SH_DENYRD) {
-    sharing &= ~FILE_SHARE_READ;
-  }
+  ULONG sharing =
+    FEXCore::WinCRTIO::TranslateShareFlagToWin32(ShareFlag, _SH_DENYRW, _SH_DENYWR, _SH_DENYRD, FILE_SHARE_READ, FILE_SHARE_WRITE);
 
   HANDLE Handle = CreateFileW(Filename, access, sharing, nullptr, OpenFlagToCreation(OpenFlag), Attrs, nullptr);
   if (Handle != INVALID_HANDLE_VALUE) {
@@ -186,9 +175,9 @@ DLLEXPORT_FUNC(int, _sopen, (const char* Filename, int OpenFlag, int ShareFlag, 
     va_start(VA, ShareFlag);
     PermMode = va_arg(VA, int);
     va_end(VA);
-    ret = _wopen(FilenameW.Buffer, OpenFlag, ShareFlag, PermMode);
+    ret = _wsopen(FilenameW.Buffer, OpenFlag, ShareFlag, PermMode);
   } else {
-    ret = _wopen(FilenameW.Buffer, OpenFlag, ShareFlag);
+    ret = _wsopen(FilenameW.Buffer, OpenFlag, ShareFlag);
   }
   RtlFreeUnicodeString(&FilenameW);
   return ret;
@@ -219,7 +208,9 @@ DLLEXPORT_FUNC(int, open, (const char* Filename, int OpenFlag, ...)) {
 }
 
 DLLEXPORT_FUNC(int, _close, (int FileHandle)) {
-  RemoveFile(FileHandle);
+  if (!RemoveFile(FileHandle)) {
+    return ErrnoReturn(EBADF);
+  }
   return 0;
 }
 
@@ -228,15 +219,20 @@ int close(int FileHandle) {
 }
 
 int64_t _lseeki64(int FileHandle, int64_t Offset, int Origin) {
-  LARGE_INTEGER Res;
-  SetFilePointerEx(GetFile(FileHandle)->Handle, LARGE_INTEGER {.QuadPart = Offset}, &Res, OriginToMoveMethod(Origin));
+  FILE* File = GetFile(FileHandle);
+  if (!File) {
+    return ErrnoReturn(EBADF);
+  }
+  LARGE_INTEGER Res {};
+  if (!SetFilePointerEx(File->Handle, LARGE_INTEGER {.QuadPart = Offset}, &Res, OriginToMoveMethod(Origin))) {
+    return ErrnoReturn(EINVAL);
+  }
   return Res.QuadPart;
 }
 
 DLLEXPORT_FUNC(long, _lseek, (int FileHandle, long Offset, int Origin)) {
-  LARGE_INTEGER Res;
-  SetFilePointerEx(GetFile(FileHandle)->Handle, LARGE_INTEGER {.QuadPart = Offset}, &Res, OriginToMoveMethod(Origin));
-  return Res.QuadPart;
+  const int64_t Res = _lseeki64(FileHandle, Offset, Origin);
+  return Res < 0 ? -1L : static_cast<long>(Res);
 }
 
 long lseek(int FileHandle, long Offset, int Origin) {
@@ -244,14 +240,18 @@ long lseek(int FileHandle, long Offset, int Origin) {
 }
 
 int64_t _telli64(int FileHandle) {
-  LARGE_INTEGER Res;
-  SetFilePointerEx(GetFile(FileHandle)->Handle, LARGE_INTEGER {}, &Res, FILE_CURRENT);
-  return Res.QuadPart;
+  return _lseeki64(FileHandle, 0, SEEK_CUR);
 }
 
 DLLEXPORT_FUNC(int, _read, (int FileHandle, void* DstBuf, unsigned int MaxCharCount)) {
-  DWORD Read;
-  ReadFile(GetFile(FileHandle)->Handle, DstBuf, MaxCharCount, &Read, nullptr);
+  FILE* File = GetFile(FileHandle);
+  if (!File) {
+    return ErrnoReturn(EBADF);
+  }
+  DWORD Read = 0;
+  if (!ReadFile(File->Handle, DstBuf, MaxCharCount, &Read, nullptr)) {
+    return ErrnoReturn(EIO);
+  }
   return static_cast<int>(Read);
 }
 
@@ -260,12 +260,17 @@ int read(int FileHandle, void* DstBuf, unsigned int MaxCharCount) {
 }
 
 DLLEXPORT_FUNC(int, _write, (int FileHandle, const void* Buf, unsigned int MaxCharCount)) {
-  DWORD Written;
   FILE* File = GetFile(FileHandle);
-  if (File->Append) {
-    SetFilePointerEx(File->Handle, LARGE_INTEGER {}, nullptr, FILE_END);
+  if (!File) {
+    return ErrnoReturn(EBADF);
   }
-  WriteFile(File->Handle, Buf, MaxCharCount, &Written, nullptr);
+  DWORD Written = 0;
+  if (File->Append && !SetFilePointerEx(File->Handle, LARGE_INTEGER {}, nullptr, FILE_END)) {
+    return ErrnoReturn(EIO);
+  }
+  if (!WriteFile(File->Handle, Buf, MaxCharCount, &Written, nullptr)) {
+    return ErrnoReturn(EIO);
+  }
   return static_cast<int>(Written);
 }
 
@@ -274,8 +279,12 @@ int write(int FileHandle, const void* Buf, unsigned int MaxCharCount) {
 }
 
 DLLEXPORT_FUNC(int, ftruncate, (int FileHandle, off_t Length)) {
+  FILE* File = GetFile(FileHandle);
+  if (!File) {
+    return ErrnoReturn(EBADF);
+  }
   FILE_END_OF_FILE_INFO Info {.EndOfFile = {.QuadPart = Length}};
-  if (!SetFileInformationByHandle(GetFile(FileHandle)->Handle, FileEndOfFileInfo, &Info, sizeof(Info))) {
+  if (!SetFileInformationByHandle(File->Handle, FileEndOfFileInfo, &Info, sizeof(Info))) {
     return ErrnoReturn(EINVAL);
   }
   return 0;
@@ -339,12 +348,20 @@ FILE* fdopen(int _FileHandle, const char* _Mode) {
 }
 
 int fclose(FILE* File) {
-  RemoveFile(File->FileHandle);
+  if (!File || !RemoveFile(File->FileHandle)) {
+    errno = EBADF;
+    return EOF;
+  }
   return 0;
 }
 
 DLLEXPORT_FUNC(int, _fseeki64, (FILE * File, _off64_t Offset, int Origin)) {
-  SetFilePointerEx(File->Handle, LARGE_INTEGER {.QuadPart = Offset}, nullptr, OriginToMoveMethod(Origin));
+  if (!File) {
+    return ErrnoReturn(EBADF);
+  }
+  if (!SetFilePointerEx(File->Handle, LARGE_INTEGER {.QuadPart = Offset}, nullptr, OriginToMoveMethod(Origin))) {
+    return ErrnoReturn(EINVAL);
+  }
   return 0;
 }
 
@@ -353,28 +370,54 @@ int fseek(FILE* File, long Offset, int Origin) {
 }
 
 DLLEXPORT_FUNC(_off64_t, _ftelli64, (FILE * File)) {
-  LARGE_INTEGER Res;
-  SetFilePointerEx(File->Handle, LARGE_INTEGER {}, &Res, FILE_CURRENT);
+  if (!File) {
+    return ErrnoReturn(EBADF);
+  }
+  LARGE_INTEGER Res {};
+  if (!SetFilePointerEx(File->Handle, LARGE_INTEGER {}, &Res, FILE_CURRENT)) {
+    return ErrnoReturn(EINVAL);
+  }
   return Res.QuadPart;
 }
 
 long ftell(FILE* File) {
-  return static_cast<long>(_ftelli64(File));
+  const _off64_t Pos = _ftelli64(File);
+  return Pos < 0 ? -1L : static_cast<long>(Pos);
 }
 
 size_t fread(void* __restrict__ DstBuf, size_t ElementSize, size_t Count, FILE* __restrict__ File) {
-  DWORD Read;
-  ReadFile(File->Handle, DstBuf, ElementSize * Count, &Read, nullptr);
-  return static_cast<size_t>(Read);
+  if (!File) {
+    errno = EBADF;
+    return 0;
+  }
+  auto* Dst = static_cast<uint8_t*>(DstBuf);
+  return FEXCore::WinCRTIO::StreamTransferElements(ElementSize, Count, [&](size_t Offset, uint32_t ChunkBytes, uint32_t& OutRead) {
+    DWORD Read = 0;
+    if (!ReadFile(File->Handle, Dst + Offset, ChunkBytes, &Read, nullptr)) {
+      return false;
+    }
+    OutRead = Read;
+    return true;
+  });
 }
 
 size_t fwrite(const void* __restrict__ Str, size_t Size, size_t Count, FILE* __restrict__ File) {
-  DWORD Written;
-  if (File->Append) {
-    SetFilePointerEx(File->Handle, LARGE_INTEGER {}, nullptr, FILE_END);
+  if (!File) {
+    errno = EBADF;
+    return 0;
   }
-  WriteFile(File->Handle, Str, Size * Count, &Written, nullptr);
-  return static_cast<size_t>(Written);
+  if (File->Append && !SetFilePointerEx(File->Handle, LARGE_INTEGER {}, nullptr, FILE_END)) {
+    return 0;
+  }
+  const auto* Src = static_cast<const uint8_t*>(Str);
+  return FEXCore::WinCRTIO::StreamTransferElements(Size, Count, [&](size_t Offset, uint32_t ChunkBytes, uint32_t& OutWritten) {
+    DWORD Written = 0;
+    if (!WriteFile(File->Handle, Src + Offset, ChunkBytes, &Written, nullptr)) {
+      return false;
+    }
+    OutWritten = Written;
+    return true;
+  });
 }
 
 void setbuf(FILE* __restrict__ _File, char* __restrict__ _Buffer) {

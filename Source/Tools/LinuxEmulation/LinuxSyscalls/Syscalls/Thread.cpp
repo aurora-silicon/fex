@@ -22,6 +22,7 @@ $end_info$
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/Event.h>
+#include <FEXCore/Utils/X64SyscallHelpers.h>
 
 #include <FEXHeaderUtils/Syscalls.h>
 
@@ -141,14 +142,16 @@ FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEX
   uint64_t Result = NewThread->ThreadInfo.TID;
 
   // Sets the child TID to pointer in ParentTID
-  if (flags & CLONE_PARENT_SETTID) {
-    *reinterpret_cast<pid_t*>(args->args.parent_tid) = Result;
+  if ((flags & CLONE_PARENT_SETTID) && args->args.parent_tid) {
+    const pid_t ChildTID = static_cast<pid_t>(Result);
+    (void)FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<pid_t*>(args->args.parent_tid), &ChildTID, sizeof(ChildTID));
   }
 
   // Sets the child TID to the pointer in ChildTID
-  if (flags & CLONE_CHILD_SETTID) {
+  if ((flags & CLONE_CHILD_SETTID) && args->args.child_tid) {
     NewThread->ThreadInfo.set_child_tid = reinterpret_cast<int32_t*>(args->args.child_tid);
-    *reinterpret_cast<pid_t*>(args->args.child_tid) = Result;
+    const pid_t ChildTID = static_cast<pid_t>(Result);
+    (void)FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<pid_t*>(args->args.child_tid), &ChildTID, sizeof(ChildTID));
   }
 
   // When the thread exits, clear the child thread ID at ChildTID
@@ -159,13 +162,13 @@ FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEX
   }
 
   // clone3 flag
-  if (flags & CLONE_PIDFD) {
+  if ((flags & CLONE_PIDFD) && args->args.pidfd) {
     // Use pidfd_open to emulate this flag
     const int pidfd = ::syscall(SYSCALL_DEF(pidfd_open), Result, 0);
     if (pidfd == -1) {
       LogMan::Msg::EFmt("Couldn't get pidfd of TID {}. errno={}\n", Result, errno);
-    } else {
-      *reinterpret_cast<int*>(args->args.pidfd) = pidfd;
+    } else if (!FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<int*>(args->args.pidfd), &pidfd, sizeof(pidfd))) {
+      ::close(pidfd);
     }
   }
 
@@ -289,16 +292,25 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
 
   const bool IsVFork = flags & CLONE_VFORK;
   pid_t Result {};
-  int VForkFDs[2];
+  int CloneErrno = 0;
+  int VForkFDs[2] {-1, -1};
   if (IsVFork) {
     // Use pipes as a mechanism for knowing when the child process is exiting.
     // FEX can't use `waitpid` for this since the child process may want to use it.
     // If we use `waitpid` then the kernel won't return the same data if asked again.
-    pipe2(VForkFDs, O_CLOEXEC);
+    if (pipe2(VForkFDs, O_CLOEXEC) != 0) {
+      const int PipeErrno = errno;
+      FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, false);
+      ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Mask, nullptr, sizeof(Mask));
+      return -PipeErrno;
+    }
 
     // XXX: We don't currently support a real `vfork` as it causes problems.
     // Currently behaves like a fork (with wait after the fact), which isn't correct. Need to find where the problem is
     Result = CloneFork(flags, exit_signal);
+    if (Result == -1) {
+      CloneErrno = errno;
+    }
 
     if (Result == 0) {
       // Close the read end of the pipe.
@@ -307,9 +319,16 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
     } else {
       // Close the write end of the pipe.
       close(VForkFDs[1]);
+      if (Result == -1) {
+        close(VForkFDs[0]);
+        VForkFDs[0] = -1;
+      }
     }
   } else {
     Result = CloneFork(flags, exit_signal);
+    if (Result == -1) {
+      CloneErrno = errno;
+    }
   }
   const bool IsChild = Result == 0;
 
@@ -350,9 +369,10 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
     }
 
     // Sets the child TID to the pointer in ChildTID
-    if (flags & CLONE_CHILD_SETTID) {
+    if ((flags & CLONE_CHILD_SETTID) && child_tid) {
       ThreadObject->ThreadInfo.set_child_tid = child_tid;
-      *child_tid = ThreadObject->ThreadInfo.TID;
+      const pid_t ChildTID = ThreadObject->ThreadInfo.TID;
+      (void)FaultSafeUserMemAccess::TryCopyToUser(child_tid, &ChildTID, sizeof(ChildTID));
     }
 
     // When the thread exits, clear the child thread ID at ChildTID
@@ -366,8 +386,9 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
     return 0;
   } else {
     if (Result != -1) {
-      if (flags & CLONE_PARENT_SETTID) {
-        *parent_tid = Result;
+      if ((flags & CLONE_PARENT_SETTID) && parent_tid) {
+        const pid_t ChildTID = Result;
+        (void)FaultSafeUserMemAccess::TryCopyToUser(parent_tid, &ChildTID, sizeof(ChildTID));
       }
     }
 
@@ -377,7 +398,7 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Mask, nullptr, sizeof(Mask));
 
     // VFork needs the parent to wait for the child to exit.
-    if (IsVFork) {
+    if (FEXCore::Utils::X64Syscall::ShouldWaitVForkChild(IsVFork, Result)) {
       // Wait for the read end of the pipe to close.
       pollfd PollFD {};
       PollFD.fd = VForkFDs[0];
@@ -394,7 +415,10 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
     }
 
     // Parent
-    SYSCALL_ERRNO();
+    if (Result == -1) {
+      return -CloneErrno;
+    }
+    return Result;
   }
 }
 
@@ -448,9 +472,38 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL(clone3, ([](FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::kernel_clone3_args* cl_args, size_t size) -> uint64_t {
+                          const int32_t SizeErr = FEXCore::Utils::X64Syscall::ValidateClone3ArgsSize(size);
+                          if (SizeErr != 0) {
+                            return static_cast<uint64_t>(static_cast<int64_t>(SizeErr));
+                          }
+                          if (!cl_args) {
+                            return -EFAULT;
+                          }
+
                           FEX::HLE::clone3_args args {};
                           args.Type = TypeOfClone::TYPE_CLONE3;
-                          memcpy(&args.args, cl_args, std::min(sizeof(FEX::HLE::kernel_clone3_args), size));
+                          const size_t CopySize = std::min(sizeof(FEX::HLE::kernel_clone3_args), size);
+                          if (!FaultSafeUserMemAccess::TryCopyFromUser(&args.args, cl_args, CopySize)) {
+                            return -EFAULT;
+                          }
+
+                          if (size > sizeof(FEX::HLE::kernel_clone3_args)) {
+                            const auto* Tail = reinterpret_cast<const uint8_t*>(cl_args) + sizeof(FEX::HLE::kernel_clone3_args);
+                            size_t Remaining = size - sizeof(FEX::HLE::kernel_clone3_args);
+                            uint8_t Chunk[64];
+                            while (Remaining > 0) {
+                              const size_t Step = std::min(Remaining, sizeof(Chunk));
+                              if (!FaultSafeUserMemAccess::TryCopyFromUser(Chunk, Tail, Step)) {
+                                return -EFAULT;
+                              }
+                              if (FEXCore::Utils::X64Syscall::HasNonZeroTrailingBytes(Chunk, Step)) {
+                                return -E2BIG;
+                              }
+                              Tail += Step;
+                              Remaining -= Step;
+                            }
+                          }
+
                           return CloneHandler(Frame, &args);
                         }));
 
@@ -549,11 +602,12 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                             return 0;
                           }
                           case PR_SET_SECCOMP: {
-                            uint32_t Operation {};
-                            if (arg2 == SECCOMP_MODE_STRICT) Operation = SECCOMP_SET_MODE_STRICT;
-                            if (arg2 == SECCOMP_MODE_FILTER) Operation = SECCOMP_SET_MODE_FILTER;
+                            const auto Operation = FEXCore::Utils::X64Syscall::MapPrctlSeccompMode(arg2);
+                            if (!Operation) {
+                              return -EINVAL;
+                            }
 
-                            return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, Operation, 0, reinterpret_cast<void*>(arg3));
+                            return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, *Operation, 0, reinterpret_cast<void*>(arg3));
                           }
                           case PR_GET_SECCOMP: return FEX::HLE::_SyscallHandler->SeccompEmulator.GetSeccomp(Frame);
                           case PR_GET_AUXV: {
@@ -567,9 +621,16 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                             const auto auxv = FEX::HLE::_SyscallHandler->GetCodeLoader()->GetAuxv();
                             const auto auxvBase = auxv.address;
                             const auto auxvSize = auxv.size;
-                            size_t MinSize = std::min(auxvSize, UserSize);
+                            if (auxvBase == 0 || auxvSize == 0) {
+                              return 0;
+                            }
 
-                            memcpy(addr, reinterpret_cast<void*>(auxvBase), MinSize);
+                            const size_t MinSize = std::min(auxvSize, UserSize);
+                            if (MinSize > 0) {
+                              if (!addr || !FaultSafeUserMemAccess::TryCopyToUser(addr, reinterpret_cast<const void*>(auxvBase), MinSize)) {
+                                return -EFAULT;
+                              }
+                            }
 
                             // Returns the size of auxv without truncation.
                             return auxvSize;
@@ -599,11 +660,17 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
       Result = 0;
       break;
     case 0x1003: // ARCH_GET_FS
-      *reinterpret_cast<uint64_t*>(addr) = Frame->State.fs_cached;
+      if (!addr || !FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<void*>(addr), &Frame->State.fs_cached,
+                                                          sizeof(Frame->State.fs_cached))) {
+        return -EFAULT;
+      }
       Result = 0;
       break;
     case 0x1004: // ARCH_GET_GS
-      *reinterpret_cast<uint64_t*>(addr) = Frame->State.gs_cached;
+      if (!addr || !FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<void*>(addr), &Frame->State.gs_cached,
+                                                          sizeof(Frame->State.gs_cached))) {
+        return -EFAULT;
+      }
       Result = 0;
       break;
     case 0x3001:        // ARCH_CET_STATUS

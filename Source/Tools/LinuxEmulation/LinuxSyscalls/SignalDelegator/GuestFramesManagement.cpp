@@ -14,6 +14,7 @@ $end_info$
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/FPState.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/SignalDelegatorHelpers.h>
 
 #include <csignal>
 #include <cstddef>
@@ -173,35 +174,40 @@ uint64_t SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* T
   COPY_REG(RSP);
 #undef COPY_REG
   auto* xstate = reinterpret_cast<FEXCore::x86_64::xstate*>(guest_uctx->uc_mcontext.fpregs);
-  auto* fpstate = &xstate->fpstate;
+  if (xstate) {
+    auto* fpstate = &xstate->fpstate;
+    const bool HasYmm = FEXCore::Utils::SignalDelegatorHelpers::HasValidAvxXState(
+      SupportsAVX, fpstate->sw_reserved.magic1, fpstate->sw_reserved.xfeatures,
+      FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_1, FEXCore::x86_64::fpx_sw_bytes::FEATURE_YMM);
 
-  if (SupportsAVX) {
-    CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, xstate->ymmh.ymmh_space);
-  } else {
-    CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, nullptr);
-  }
+    if (HasYmm) {
+      CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, xstate->ymmh.ymmh_space);
+    } else {
+      CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, nullptr);
+    }
 
-  // Technically if mxcsr contains invalid bits then rt_sigreturn should return -EINVAL.
-  // TODO: FEX doesn't support this today.
-  Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
+    // Technically if mxcsr contains invalid bits then rt_sigreturn should return -EINVAL.
+    // TODO: FEX doesn't support this today.
+    Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
 
-  // FCW store default
-  Frame->State.FCW = fpstate->fcw;
-  Frame->State.AbridgedFTW = fpstate->ftw;
+    // FCW store default
+    Frame->State.FCW = fpstate->fcw;
+    Frame->State.AbridgedFTW = fpstate->ftw;
 
-  // Deconstruct FSW
-  Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = fpstate->fsw & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (fpstate->fsw >> 8) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (fpstate->fsw >> 9) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (fpstate->fsw >> 10) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (fpstate->fsw >> 14) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (fpstate->fsw >> 11) & 0b111;
+    // Deconstruct FSW
+    Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = fpstate->fsw & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (fpstate->fsw >> 8) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (fpstate->fsw >> 9) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (fpstate->fsw >> 10) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (fpstate->fsw >> 14) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (fpstate->fsw >> 11) & 0b111;
 
-  // Copy float registers
-  const uint16_t CurrentOffset = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
-  for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_MMS; ++i) {
-    const auto modulo_i = (i + CurrentOffset) % 8;
-    memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], sizeof(Frame->State.mm[0]));
+    // Copy float registers
+    const uint16_t CurrentOffset = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+    for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_MMS; ++i) {
+      const auto modulo_i = (i + CurrentOffset) % 8;
+      memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], sizeof(Frame->State.mm[0]));
+    }
   }
 
   return guest_uctx->uc_sigmask.val[0];
@@ -238,37 +244,42 @@ uint64_t SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* 
   COPY_REG(RCX, cx);
   COPY_REG(RSP, sp);
 #undef COPY_REG
-  auto* xstate = reinterpret_cast<FEXCore::x86::xstate*>(guest_uctx->sc.fpstate);
-  auto* fpstate = &xstate->fpstate;
+  auto* xstate = reinterpret_cast<FEXCore::x86::xstate*>(static_cast<uintptr_t>(guest_uctx->sc.fpstate));
+  if (xstate) {
+    auto* fpstate = &xstate->fpstate;
+    const bool HasYmm = FEXCore::Utils::SignalDelegatorHelpers::HasValidAvxXState(
+      SupportsAVX, fpstate->sw_reserved.magic1, fpstate->sw_reserved.xfeatures,
+      FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_1, FEXCore::x86_64::fpx_sw_bytes::FEATURE_YMM);
 
-  // Extended XMM state
-  if (SupportsAVX) {
-    CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, xstate->ymmh.ymmh_space);
-  } else {
-    CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, nullptr);
-  }
+    // Extended XMM state
+    if (HasYmm) {
+      CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, xstate->ymmh.ymmh_space);
+    } else {
+      CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, nullptr);
+    }
 
-  // Invalid bits are silently masked off in 32-bit.
-  Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
+    // Invalid bits are silently masked off in 32-bit.
+    Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
 
-  // FCW store default
-  Frame->State.FCW = fpstate->fcw;
-  Frame->State.AbridgedFTW = FEXCore::FPState::ConvertToAbridgedFTW(fpstate->ftw);
+    // FCW store default
+    Frame->State.FCW = fpstate->fcw;
+    Frame->State.AbridgedFTW = FEXCore::FPState::ConvertToAbridgedFTW(fpstate->ftw);
 
-  // Deconstruct FSW
-  Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = fpstate->fsw & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (fpstate->fsw >> 8) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (fpstate->fsw >> 9) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (fpstate->fsw >> 10) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (fpstate->fsw >> 14) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (fpstate->fsw >> 11) & 0b111;
+    // Deconstruct FSW
+    Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = fpstate->fsw & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (fpstate->fsw >> 8) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (fpstate->fsw >> 9) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (fpstate->fsw >> 10) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (fpstate->fsw >> 14) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (fpstate->fsw >> 11) & 0b111;
 
-  // Copy float registers
-  const uint16_t CurrentOffset = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
-  for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_MMS; ++i) {
-    // 32-bit st register size is only 10 bytes. Not padded to 16byte like x86-64
-    const auto modulo_i = (i + CurrentOffset) % 8;
-    memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], 10);
+    // Copy float registers
+    const uint16_t CurrentOffset = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+    for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_MMS; ++i) {
+      // 32-bit st register size is only 10 bytes. Not padded to 16byte like x86-64
+      const auto modulo_i = (i + CurrentOffset) % 8;
+      memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], 10);
+    }
   }
 
   return (static_cast<uint64_t>(guest_uctx->extramask[0]) << 32) | guest_uctx->sc.oldmask;
@@ -305,37 +316,42 @@ uint64_t SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState
   COPY_REG(RCX);
   COPY_REG(RSP);
 #undef COPY_REG
-  auto* xstate = reinterpret_cast<FEXCore::x86::xstate*>(guest_uctx->uc.uc_mcontext.fpregs);
-  auto* fpstate = &xstate->fpstate;
+  auto* xstate = reinterpret_cast<FEXCore::x86::xstate*>(static_cast<uintptr_t>(guest_uctx->uc.uc_mcontext.fpregs));
+  if (xstate) {
+    auto* fpstate = &xstate->fpstate;
+    const bool HasYmm = FEXCore::Utils::SignalDelegatorHelpers::HasValidAvxXState(
+      SupportsAVX, fpstate->sw_reserved.magic1, fpstate->sw_reserved.xfeatures,
+      FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_1, FEXCore::x86_64::fpx_sw_bytes::FEATURE_YMM);
 
-  // Extended XMM state
-  if (SupportsAVX) {
-    CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, xstate->ymmh.ymmh_space);
-  } else {
-    CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, nullptr);
-  }
+    // Extended XMM state
+    if (HasYmm) {
+      CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, xstate->ymmh.ymmh_space);
+    } else {
+      CTX->SetXMMRegistersFromState(Thread, fpstate->_xmm, nullptr);
+    }
 
-  // Invalid bits are silently masked off in 32-bit.
-  Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
+    // Invalid bits are silently masked off in 32-bit.
+    Frame->State.mxcsr = fpstate->mxcsr & 0xFFFF;
 
-  // FCW store default
-  Frame->State.FCW = fpstate->fcw;
-  Frame->State.AbridgedFTW = FEXCore::FPState::ConvertToAbridgedFTW(fpstate->ftw);
+    // FCW store default
+    Frame->State.FCW = fpstate->fcw;
+    Frame->State.AbridgedFTW = FEXCore::FPState::ConvertToAbridgedFTW(fpstate->ftw);
 
-  // Deconstruct FSW
-  Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = fpstate->fsw & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (fpstate->fsw >> 8) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (fpstate->fsw >> 9) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (fpstate->fsw >> 10) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (fpstate->fsw >> 14) & 1;
-  Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (fpstate->fsw >> 11) & 0b111;
+    // Deconstruct FSW
+    Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = fpstate->fsw & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (fpstate->fsw >> 8) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C1_LOC] = (fpstate->fsw >> 9) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = (fpstate->fsw >> 10) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (fpstate->fsw >> 14) & 1;
+    Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (fpstate->fsw >> 11) & 0b111;
 
-  // Copy float registers
-  const uint16_t CurrentOffset = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
-  for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_MMS; ++i) {
-    // 32-bit st register size is only 10 bytes. Not padded to 16byte like x86-64
-    const auto modulo_i = (i + CurrentOffset) % 8;
-    memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], 10);
+    // Copy float registers
+    const uint16_t CurrentOffset = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+    for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_MMS; ++i) {
+      // 32-bit st register size is only 10 bytes. Not padded to 16byte like x86-64
+      const auto modulo_i = (i + CurrentOffset) % 8;
+      memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], 10);
+    }
   }
 
   return guest_uctx->uc.uc_sigmask.val[0];

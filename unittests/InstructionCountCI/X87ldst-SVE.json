@@ -11,7 +11,7 @@
       "FLAGM2",
       "RPRES"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 68
   },
   "Instructions": {
     "fstp tword [rax]": {
@@ -34,7 +34,7 @@
     },
     "2-store 80bit": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 18,
       "x86Insts": [
         "fstp tword [rax]",
         "fstp tword [rax+10]"
@@ -54,11 +54,9 @@
         "and w20, w20, #0x7",
         "strb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
-        "mov w22, #0xc0c0",
-        "lsr w20, w22, w20",
-        "bic w20, w21, w20",
+        "mov w22, #0x3f3f",
+        "lsl w20, w22, w20",
+        "and w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -146,7 +144,7 @@
     },
     "2-load 80bit": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 18,
       "x86Insts": [
         "fld tword [rax]",
         "fld tword [rax+10]"
@@ -166,11 +164,9 @@
         "add x21, x28, x21, lsl #4",
         "str q2, [x21, #1056]",
         "ldrb w21, [x28, #1202]",
-        "mov w22, #0x8",
-        "sub w20, w22, w20",
         "mov w22, #0x303",
-        "lsr w20, w22, w20",
-        "orr w20, w21, w20",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },

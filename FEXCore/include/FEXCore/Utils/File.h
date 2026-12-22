@@ -5,6 +5,8 @@
 #include <FEXCore/Utils/EnumOperators.h>
 #include "FEXCore/Utils/LogManager.h"
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <thread>
 #include <utility>
@@ -111,6 +113,12 @@ public:
    * @return The number of bytes actually written or -1 on error.
    */
   ssize_t Write(const void* Buffer, size_t Bytes) {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return -1;
+    }
     if (!Seekable) {
       LOGMAN_THROW_A_FMT(false, "Can't use non-positioned ops on a non-seekable file!");
       return -1;
@@ -141,6 +149,12 @@ public:
    * @return The number of bytes read or -1 on error.
    */
   ssize_t Read(void* Buffer, size_t Bytes) {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return -1;
+    }
     if (!Seekable) {
       LOGMAN_THROW_A_FMT(false, "Can't use non-positioned ops on a non-seekable file!");
       return -1;
@@ -159,6 +173,12 @@ public:
   }
 
   ssize_t PRead(void* Buffer, size_t Bytes, uint64_t Offset) {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return -1;
+    }
     if (Seekable) {
       LOGMAN_THROW_A_FMT(false, "Can't use positioned ops on a seekable file!");
       return -1;
@@ -180,6 +200,12 @@ public:
   }
 
   ssize_t PWrite(const void* Buffer, size_t Bytes, uint64_t Offset) {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return -1;
+    }
     if (Seekable) {
       LOGMAN_THROW_A_FMT(false, "Can't use positioned ops on a seekable file!");
       return -1;
@@ -201,18 +227,54 @@ public:
   }
 
   bool Lock(uint32_t TimeoutMS) {
-    for (uint32_t i = 0;; ++i) {
-      if (TryLock()) {
-        return true;
-      }
-      if (i >= TimeoutMS) {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return false;
+    }
+
+    const auto First = TryLockStatus();
+    if (First == LockAttemptResult::Acquired) {
+      return true;
+    }
+    if (First == LockAttemptResult::Error || TimeoutMS == 0) {
+      return false;
+    }
+
+    const auto Deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(TimeoutMS);
+    auto Backoff = std::chrono::milliseconds(1);
+    constexpr auto MaxBackoff = std::chrono::milliseconds(16);
+
+    while (true) {
+      const auto Now = std::chrono::steady_clock::now();
+      if (Now >= Deadline) {
         return false;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+      const auto Remaining = std::chrono::duration_cast<std::chrono::milliseconds>(Deadline - Now);
+      const auto SleepFor = Remaining.count() > 0 ? std::min(Backoff, Remaining) : std::chrono::milliseconds(1);
+      std::this_thread::sleep_for(SleepFor);
+
+      const auto Attempt = TryLockStatus();
+      if (Attempt == LockAttemptResult::Acquired) {
+        return true;
+      }
+      if (Attempt == LockAttemptResult::Error) {
+        return false;
+      }
+
+      Backoff = std::min(Backoff * 2, MaxBackoff);
     }
   }
 
   bool Unlock() {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return false;
+    }
     if (!Locked) {
       return false; // we could return true here :thonk:
     }
@@ -281,6 +343,12 @@ public:
    * @return True if the flush occured.
    */
   bool Flush() {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return false;
+    }
 #ifndef _WIN32
     return fsync(Handle) == 0;
 #else
@@ -289,6 +357,12 @@ public:
   }
 
   ssize_t Size() {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return -1;
+    }
 #ifndef _WIN32
     struct stat st;
     if (fstat(Handle, &st) != 0) {
@@ -313,6 +387,12 @@ public:
    * @return The current file pointer location or -1.
    */
   ssize_t Seek(ssize_t Distance, SeekOp Op) {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return -1;
+    }
     if (!Seekable) {
       LOGMAN_THROW_A_FMT(false, "Can't use non-positioned ops on a non-seekable file!");
       return -1;
@@ -335,17 +415,39 @@ protected:
 
   File(FileHandleType Handle, bool ShouldClose, bool Seekable = true)
     : ShouldClose {ShouldClose}
-    , IsValidHandle {true}
+#ifdef _WIN32
+    , IsValidHandle {Handle != INVALID_HANDLE_VALUE && Handle != nullptr}
+#else
+    , IsValidHandle {Handle >= 0}
+#endif
     , Handle {Handle}
     , Seekable {Seekable} {}
 private:
-  bool TryLock() {
+  enum class LockAttemptResult {
+    Acquired,
+    Contended,
+    Error,
+  };
+
+  LockAttemptResult TryLockStatus() {
+    if (!IsValidHandle) {
+#ifndef _WIN32
+      errno = EBADF;
+#endif
+      return LockAttemptResult::Error;
+    }
     if (Locked) {
-      return true;
+      return LockAttemptResult::Acquired;
     }
 #ifndef _WIN32
-    if (flock(Handle, LOCK_EX | LOCK_NB) == -1) {
-      return false;
+    while (flock(Handle, LOCK_EX | LOCK_NB) == -1) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EWOULDBLOCK || errno == EAGAIN) {
+        return LockAttemptResult::Contended;
+      }
+      return LockAttemptResult::Error;
     }
 #else
     // mimic posix advisory-only lock by locking some unattainably-high bit
@@ -353,17 +455,28 @@ private:
     Overlapped.Offset = static_cast<DWORD>(LOCK_SENTINEL_OFFSET);
     Overlapped.OffsetHigh = static_cast<DWORD>(LOCK_SENTINEL_OFFSET >> 32);
     if (!LockFileEx(Handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &Overlapped)) {
-      return false;
+      if (GetLastError() == ERROR_LOCK_VIOLATION) {
+        return LockAttemptResult::Contended;
+      }
+      return LockAttemptResult::Error;
     }
 #endif
     Locked = true;
-    return true;
+    return LockAttemptResult::Acquired;
+  }
+
+  bool TryLock() {
+    return TryLockStatus() == LockAttemptResult::Acquired;
   }
 
   bool ShouldClose {};
   bool IsValidHandle {};
 
-  FileHandleType Handle {};
+#ifdef _WIN32
+  FileHandleType Handle {INVALID_HANDLE_VALUE};
+#else
+  FileHandleType Handle {-1};
+#endif
   bool Seekable = true;
   bool Locked = false;
 #ifndef _WIN32

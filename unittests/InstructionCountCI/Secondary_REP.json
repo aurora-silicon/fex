@@ -12,7 +12,7 @@
       "FRINTTS",
       "CSSC"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 68
   },
   "Instructions": {
     "movss xmm0, xmm1": {
@@ -392,15 +392,14 @@
       ]
     },
     "pshufhw xmm0, xmm1, 01010000b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Upper elements Self-zip",
         "0xf3 0x0f 0x70"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2544]",
-        "ldr q2, [x0, #1280]",
-        "tbl v16.16b, {v17.16b}, v2.16b"
+        "zip2 v2.8h, v17.8h, v17.8h",
+        "trn1 v16.2d, v17.2d, v2.2d"
       ]
     },
     "pshufhw xmm0, xmm1, 1": {
@@ -456,11 +455,10 @@
       ]
     },
     "popcnt ax, bx": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": "0xf3 0x0f 0xb8",
       "ExpectedArm64ASM": [
-        "uxth w20, w6",
-        "fmov s0, w20",
+        "fmov s0, w6",
         "cnt v0.8b, v0.8b",
         "addp v0.8b, v0.8b, v0.8b",
         "umov w20, v0.b[0]",
@@ -497,89 +495,65 @@
       ]
     },
     "tzcnt ax, bx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 6,
       "Comment": "0xf3 0x0f 0xbc",
       "ExpectedArm64ASM": [
         "rbit w20, w6",
         "orr w20, w20, #0x8000",
         "clz w20, w20",
         "bfxil x4, x20, #0, #16",
-        "cmn wzr, w20, lsl #16",
-        "eor x20, x20, #0x10",
-        "ubfx x20, x20, #4, #1",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "cmp w20, #0x10 (16)",
+        "ccmp w20, #0, #nzcv, ne"
       ]
     },
     "tzcnt eax, ebx": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 4,
       "Comment": "0xf3 0x0f 0xbc",
       "ExpectedArm64ASM": [
         "rbit w4, w6",
         "clz w4, w4",
-        "cmp w4, #0x0 (0)",
-        "eor x20, x4, #0x20",
-        "ubfx x20, x20, #5, #1",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "cmp w4, #0x20 (32)",
+        "ccmp w4, #0, #nzcv, ne"
       ]
     },
     "tzcnt rax, rbx": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 4,
       "Comment": "0xf3 0x0f 0xbc",
       "ExpectedArm64ASM": [
         "rbit x4, x6",
         "clz x4, x4",
-        "cmp x4, #0x0 (0)",
-        "eor x20, x4, #0x40",
-        "ubfx x20, x20, #6, #1",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "cmp x4, #0x40 (64)",
+        "ccmp x4, #0, #nzcv, ne"
       ]
     },
     "lzcnt ax, bx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 6,
       "Comment": "0xf3 0x0f 0xbd",
       "ExpectedArm64ASM": [
         "lsl w20, w6, #16",
         "orr w20, w20, #0x8000",
         "clz w20, w20",
         "bfxil x4, x20, #0, #16",
-        "cmn wzr, w20, lsl #16",
-        "eor x20, x20, #0x10",
-        "ubfx x20, x20, #4, #1",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "cmp w20, #0x10 (16)",
+        "ccmp w20, #0, #nzcv, ne"
       ]
     },
     "lzcnt eax, ebx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 3,
       "Comment": "0xf3 0x0f 0xbd",
       "ExpectedArm64ASM": [
         "clz w4, w6",
-        "cmp w4, #0x0 (0)",
-        "eor x20, x4, #0x20",
-        "ubfx x20, x20, #5, #1",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "cmp w4, #0x20 (32)",
+        "ccmp w4, #0, #nzcv, ne"
       ]
     },
     "lzcnt rax, rbx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 3,
       "Comment": "0xf3 0x0f 0xbd",
       "ExpectedArm64ASM": [
         "clz x4, x6",
-        "cmp x4, #0x0 (0)",
-        "eor x20, x4, #0x40",
-        "ubfx x20, x20, #6, #1",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "cmp x4, #0x40 (64)",
+        "ccmp x4, #0, #nzcv, ne"
       ]
     },
     "cmpss xmm0, xmm1, 0": {

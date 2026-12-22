@@ -3,7 +3,9 @@
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/TypeDefines.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -49,7 +51,9 @@ public:
   // Returns initial bit offset on success, ~0ULL on failure.
   size_t allocate(size_t count) {
     LOGMAN_THROW_A_FMT(count != 0, "Can't allocate zero");
-    LOGMAN_THROW_A_FMT(count <= bits_to_track, "Can't allocate larger than size");
+    if (count > bits_to_track) {
+      return invalid();
+    }
 
     if (count == 1) [[likely]] {
       // Common and trivial case.
@@ -68,7 +72,7 @@ public:
   // Frees a contiguous set of bits.
   void free(size_t index, size_t count) {
     LOGMAN_THROW_A_FMT(count != 0, "Can't free zero");
-    LOGMAN_THROW_A_FMT(index < bits_to_track, "Can't free beyond end");
+    LOGMAN_THROW_A_FMT(index < bits_to_track && count <= (bits_to_track - index), "Can't free beyond end");
 
     if (count == 1) [[likely]] {
       free_one(index);
@@ -81,13 +85,24 @@ public:
     free_large_amount(index, count);
   }
 
+  // Returns whether VirtualDontNeed (MADV_DONTNEED) can safely zero [BaseAddr, BaseAddr + Bytes)
+  // without failing with EINVAL or clobbering adjacent memory within the same host page.
+  static constexpr bool CanUseVirtualDontNeed(uintptr_t BaseAddr, size_t Bytes, size_t HostPageSize) {
+    return HostPageSize != 0 && (BaseAddr % HostPageSize) == 0 && (Bytes % HostPageSize) == 0;
+  }
+
   // Clears the entire bitset.
   // Not thread safe!
   void clear() {
     const size_t bytes = words_to_track * sizeof(uint64_t);
     if constexpr (page_sized) {
-      // VirtualDontNeed replaces pages with zero page.
-      FEXCore::Allocator::VirtualDontNeed(base, bytes);
+      const size_t host_page_size = std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+      if (CanUseVirtualDontNeed(reinterpret_cast<uintptr_t>(base), bytes, host_page_size)) {
+        // VirtualDontNeed replaces pages with zero page.
+        FEXCore::Allocator::VirtualDontNeed(base, bytes);
+      } else {
+        memset(base, 0, bytes);
+      }
     } else {
       memset(base, 0, bytes);
     }
@@ -267,10 +282,13 @@ private:
     // This version of the code needs to explicitly deal with large allocations that can't fit in a word.
     // So we are always scanning minimum 2 words.
     const size_t num_words_to_scan = FEXCore::AlignUpPowerOf2(count, WORD_SIZE_BITS) / WORD_SIZE_BITS;
-    const size_t last_word_to_scan = ending_word_index - num_words_to_scan - 1;
+    if (ending_word_index < num_words_to_scan) {
+      return invalid();
+    }
+    const size_t max_base_index = ending_word_index - num_words_to_scan;
 
     // Scan forward to find the first word.
-    for (size_t base_index = beginning_word_index; base_index < last_word_to_scan;) {
+    for (size_t base_index = beginning_word_index; base_index <= max_base_index;) {
       uint64_t leading_zeros {};
 
       size_t center_word_index = 1;
@@ -295,6 +313,22 @@ private:
 
         return true;
       };
+
+      if (!check_head_fitment()) {
+        continue;
+      }
+
+      // Compute exact word span needed from base_index given leading_zeros so center/tail scans never read OOB.
+      // When leading_zeros < 64, the span can require up to num_words_to_scan + 1 words; if that exceeds
+      // ending_word_index, no subsequent base_index can fit either (since base_index + 1 needs at least
+      // num_words_to_scan words).
+      const size_t rem_after_head = count - leading_zeros;
+      const size_t center_words_needed = rem_after_head / WORD_SIZE_BITS;
+      const size_t tail_bits_needed = rem_after_head % WORD_SIZE_BITS;
+      const size_t words_needed = 1 + center_words_needed + (tail_bits_needed ? 1 : 0);
+      if (base_index + words_needed > ending_word_index) {
+        break;
+      }
 
       auto check_center_fitment = [&]() -> bool {
         // Subtract the number of zeros.
@@ -344,10 +378,6 @@ private:
         return true;
       };
 
-      if (!check_head_fitment()) {
-        continue;
-      }
-
       if (!check_center_fitment()) {
         continue;
       }
@@ -362,9 +392,8 @@ private:
         return base_index * WORD_SIZE_BITS + head_leading_offset;
       }
 
-      // Failure to fit here means we could never fit in this full range. Jump past all the bits
-      // Rescanning the tail to avoid fragmented sparsity on the tails.
-      base_index += num_words_to_scan - 1;
+      // Another thread raced with our allocation; advance by one word to continue scanning without skipping free words.
+      ++base_index;
     }
 
     return invalid();

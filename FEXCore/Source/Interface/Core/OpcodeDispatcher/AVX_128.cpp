@@ -270,10 +270,37 @@ void OpDispatchBuilder::AVX128_VectorShiftWideImpl(OpcodeArgs, IR::OpSize Elemen
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, false);
 
+  RefPair Result {};
+  if (!Is128Bit && !CTX->HostFeatures.SupportsSVE128()) {
+    // Hoist the 64-bit unsigned shift count saturation and element broadcast once across
+    // both 128-bit halves of a 256-bit AdvSIMD shift, instead of saturating and broadcasting
+    // Src2.Low[63:0] twice inside the per-lane wide shift ops.
+    // Shift counts >= 64 saturate all 16/32/64-bit x86 shifts; (c >> 6) == 0 iff unsigned c < 64.
+    // ARMv8 USHL/SSHL inspect only the low signed byte of each element, so broadcasting byte 0
+    // supplies the clamped shift count (or its negation for logical right shifts) to every lane.
+    Ref High = _VUShrI(OpSize::i128Bit, OpSize::i64Bit, Src2.Low, 6);
+    Ref InRange = _VCMPEQZ(OpSize::i128Bit, OpSize::i64Bit, High);
+    Ref MaxVec = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 64);
+    Ref Clamped = _VBSL(OpSize::i128Bit, InRange, Src2.Low, MaxVec);
+    if (IROp == OP_VUSHRSWIDE) {
+      Clamped = _VNeg(OpSize::i128Bit, OpSize::i8Bit, Clamped);
+    }
+    Ref ShiftVec = _VDupElement(OpSize::i128Bit, OpSize::i8Bit, Clamped, 0);
+
+    if (IROp == OP_VSSHRSWIDE) {
+      Result.Low = _VSShr(OpSize::i128Bit, ElementSize, Src1.Low, ShiftVec, false);
+      Result.High = _VSShr(OpSize::i128Bit, ElementSize, Src1.High, ShiftVec, false);
+    } else {
+      Result.Low = _VUShl(OpSize::i128Bit, ElementSize, Src1.Low, ShiftVec, false);
+      Result.High = _VUShl(OpSize::i128Bit, ElementSize, Src1.High, ShiftVec, false);
+    }
+
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
+    return;
+  }
+
   // Incoming element size for the shift source is always 8-bytes in the lower register.
   DeriveOp(Low, IROp, _VUShrSWide(OpSize::i128Bit, ElementSize, Src1.Low, Src2.Low));
-
-  RefPair Result {};
   Result.Low = Low;
 
   if (Is128Bit) {
@@ -805,20 +832,32 @@ void OpDispatchBuilder::AVX128_ExtendVectorElements(OpcodeArgs, IR::OpSize Eleme
   if (DstSize == OpSize::i128Bit) {
     // 128-bit operation is easy, it stays within the single register.
     Result.Low = Transform(Src);
+    // Regular zero-extending semantics.
+    Result.High = LoadZeroVector(OpSize::i128Bit);
+  } else if (!CTX->HostFeatures.SupportsSVE128()) {
+    // Widen in a single 128-bit register until the penultimate element size, where all
+    // 256-bit destination elements fill 128 bits, then split once via AdvSIMD SXTL/SXTL2
+    // or UXTL/UXTL2. Guarded on !SupportsSVE128 because SVE128 lowers V{S,U}XTL2 to
+    // {S,U}UNPKHI, which unpacks the upper half of the full SVE vector register rather than [127:64].
+    const auto SplitElementSize = IR::SizeToOpSize(IR::OpSizeToSize(DstElementSize) >> 1);
+    for (auto CurrentElementSize = ElementSize; CurrentElementSize != SplitElementSize; CurrentElementSize = CurrentElementSize << 1) {
+      Src = Signed ? _VSXTL(OpSize::i128Bit, CurrentElementSize, Src) : _VUXTL(OpSize::i128Bit, CurrentElementSize, Src);
+    }
+    if (Signed) {
+      Result.Low = _VSXTL(OpSize::i128Bit, SplitElementSize, Src);
+      Result.High = _VSXTL2(OpSize::i128Bit, SplitElementSize, Src);
+    } else {
+      Result.Low = _VUXTL(OpSize::i128Bit, SplitElementSize, Src);
+      Result.High = _VUXTL2(OpSize::i128Bit, SplitElementSize, Src);
+    }
   } else {
-    // 256-bit operation is a bit special. It splits the incoming source between lower and upper registers.
+    // 256-bit operation on SVE128: split the incoming source between lower and upper registers.
     size_t TotalElementCount = IR::NumElements(OpSize::i256Bit, DstElementSize);
     size_t TotalElementsToSplitSize = (TotalElementCount / 2) * IR::OpSizeToSize(ElementSize);
 
-    // Split the number of elements in half between lower and upper.
     Ref SrcHigh = _VDupElement(OpSize::i128Bit, IR::SizeToOpSize(TotalElementsToSplitSize), Src, 1);
     Result.Low = Transform(Src);
     Result.High = Transform(SrcHigh);
-  }
-
-  if (DstSize == OpSize::i128Bit) {
-    // Regular zero-extending semantics.
-    Result.High = LoadZeroVector(OpSize::i128Bit);
   }
 
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
@@ -845,16 +884,14 @@ void OpDispatchBuilder::AVX128_MOVMSK(OpcodeArgs, IR::OpSize ElementSize) {
   };
 
   auto Mask4Byte = [this](Ref Src) {
-    // Shift all the sign bits to the bottom of their respective elements.
-    Src = _VUShrI(OpSize::i128Bit, OpSize::i32Bit, Src, 31);
-    // Load the specific 128-bit movmskps shift elements operator.
-    auto ConstantUSHL = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_MOVMSKPS_SHIFT);
-    // Shift the sign bits in to specific locations.
-    Src = _VUShl(OpSize::i128Bit, OpSize::i32Bit, Src, ConstantUSHL, false);
-    // Add across the vector so the sign bits will end up in bits [3:0]
-    Src = _VAddV(OpSize::i128Bit, OpSize::i32Bit, Src);
-    // Extract to a GPR.
-    return _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Src, 0);
+    // UnZip2 the 4 upper 16-bit halves into the lower 64 bits so the 4 sign
+    // bits sit at positions 15, 31, 47, 63, then isolate and fold in a GPR.
+    Src = _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src, Src);
+    Ref GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src, 0);
+    GPR = _And(OpSize::i64Bit, GPR, Constant(0x8000'8000'8000'8000ULL));
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 15);
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 30);
+    return _Bfe(OpSize::i64Bit, 4, 15, GPR);
   };
 
   Ref GPR {};
@@ -865,12 +902,16 @@ void OpDispatchBuilder::AVX128_MOVMSK(OpcodeArgs, IR::OpSize ElementSize) {
       GPR = Mask4Byte(Src.Low);
     }
   } else if (ElementSize == OpSize::i32Bit) {
+    // UnZip2 all 8 upper 16-bit halves, then their 8 top bytes into the lower
+    // 64 bits so the 8 sign bits sit at positions 7, 15, ..., 63.
     Ref Fused = _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src.Low, Src.High);
-    Fused = _VUShrI(OpSize::i128Bit, OpSize::i16Bit, Fused, 15);
-    auto ConstantUSHL = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_INCREMENTAL_U16_INDEX);
-    Fused = _VUShl(OpSize::i128Bit, OpSize::i16Bit, Fused, ConstantUSHL, false);
-    Fused = _VAddV(OpSize::i128Bit, OpSize::i16Bit, Fused);
-    GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, Fused, 0);
+    Fused = _VUnZip2(OpSize::i128Bit, OpSize::i8Bit, Fused, Fused);
+    GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Fused, 0);
+    GPR = _And(OpSize::i64Bit, GPR, Constant(0x8080'8080'8080'8080ULL));
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 7);
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 14);
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 28);
+    GPR = _Bfe(OpSize::i64Bit, 8, 7, GPR);
   } else {
     GPR = Mask4Byte(_VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src.Low, Src.High));
   }
@@ -949,10 +990,41 @@ void OpDispatchBuilder::AVX128_VPINSRDQ(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VariableShiftImpl(OpcodeArgs, IROps IROp) {
-  AVX128_VectorBinaryImpl(Op, OpSizeFromDst(Op), OpSizeFromSrc(Op), [this, IROp](IR::OpSize ElementSize, Ref Src1, Ref Src2) {
-    DeriveOp(Shift, IROp, _VUShr(OpSize::i128Bit, ElementSize, Src1, Src2, true));
-    return Shift;
-  });
+  const auto DstSize = OpSizeFromDst(Op);
+  const auto ElementSize = OpSizeFromSrc(Op);
+  if (DstSize == OpSize::i128Bit) {
+    AVX128_VectorBinaryImpl(Op, DstSize, ElementSize, [this, IROp](IR::OpSize ElemSize, Ref Src1, Ref Src2) {
+      DeriveOp(Shift, IROp, _VUShr(OpSize::i128Bit, ElemSize, Src1, Src2, true));
+      return Shift;
+    });
+    return;
+  }
+
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, true);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, true);
+
+  // Hoist the saturation limit vector once across both 128-bit halves instead of
+  // materializing it separately inside each lane's range-checked shift.
+  const uint64_t MaxShift = IROp == OP_VSSHR ? IR::OpSizeAsBits(ElementSize) - 1 : IR::OpSizeAsBits(ElementSize);
+  Ref ClampedLow {};
+  Ref ClampedHigh {};
+  if (ElementSize == OpSize::i32Bit) {
+    Ref MaxVec = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, static_cast<uint8_t>(MaxShift));
+    ClampedLow = _VUMin(OpSize::i128Bit, OpSize::i32Bit, Src2.Low, MaxVec);
+    ClampedHigh = _VUMin(OpSize::i128Bit, OpSize::i32Bit, Src2.High, MaxVec);
+  } else {
+    Ref MaxVec = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, Constant(MaxShift));
+    auto Clamp64 = [this, MaxVec](Ref ShiftVec) {
+      Ref Cmp = _VUCMPGT(OpSize::i128Bit, OpSize::i64Bit, ShiftVec, MaxVec);
+      return _VBSL(OpSize::i128Bit, Cmp, MaxVec, ShiftVec);
+    };
+    ClampedLow = Clamp64(Src2.Low);
+    ClampedHigh = Clamp64(Src2.High);
+  }
+
+  DeriveOp(Low, IROp, _VUShr(OpSize::i128Bit, ElementSize, Src1.Low, ClampedLow, false));
+  DeriveOp(High, IROp, _VUShr(OpSize::i128Bit, ElementSize, Src1.High, ClampedHigh, false));
+  AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Low, .High = High});
 }
 
 void OpDispatchBuilder::AVX128_ShiftDoubleImm(OpcodeArgs, ShiftDirection Dir) {
@@ -1033,10 +1105,31 @@ void OpDispatchBuilder::AVX128_VADDSUBP(OpcodeArgs, IR::OpSize ElementSize) {
 
 void OpDispatchBuilder::AVX128_VPMULL(OpcodeArgs, IR::OpSize ElementSize, bool Signed) {
   LOGMAN_THROW_A_FMT(ElementSize == OpSize::i32Bit, "Currently only handles 32-bit -> 64-bit");
+  const auto DstSize = OpSizeFromDst(Op);
+  if (DstSize == OpSize::i128Bit) {
+    AVX128_VectorBinaryImpl(Op, DstSize, ElementSize, [&](IR::OpSize _ElementSize, Ref Src1, Ref Src2) -> Ref {
+      return PMULLOpImpl(OpSize::i128Bit, _ElementSize, Signed, Src1, Src2);
+    });
+    return;
+  }
 
-  AVX128_VectorBinaryImpl(Op, OpSizeFromDst(Op), ElementSize, [&](IR::OpSize _ElementSize, Ref Src1, Ref Src2) -> Ref {
-    return PMULLOpImpl(OpSize::i128Bit, _ElementSize, Signed, Src1, Src2);
-  });
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, true);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, true);
+
+  // Pack all four even 32-bit lanes across both 128-bit halves with one UZP1 per operand,
+  // then compute both 64-bit product halves via {U,S}MULL and {U,S}MULL2.
+  Ref EvenSrc1 = _VUnZip(OpSize::i128Bit, ElementSize, Src1.Low, Src1.High);
+  Ref EvenSrc2 = _VUnZip(OpSize::i128Bit, ElementSize, Src2.Low, Src2.High);
+
+  RefPair Result {};
+  if (Signed) {
+    Result.Low = _VSMull(OpSize::i128Bit, ElementSize, EvenSrc1, EvenSrc2);
+    Result.High = _VSMull2(OpSize::i128Bit, ElementSize, EvenSrc1, EvenSrc2);
+  } else {
+    Result.Low = _VUMull(OpSize::i128Bit, ElementSize, EvenSrc1, EvenSrc2);
+    Result.High = _VUMull2(OpSize::i128Bit, ElementSize, EvenSrc1, EvenSrc2);
+  }
+  AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
 void OpDispatchBuilder::AVX128_VPMULHRSW(OpcodeArgs) {
@@ -1119,7 +1212,7 @@ void OpDispatchBuilder::AVX128_Vector_CVT_Float_To_Float(OpcodeArgs, IR::OpSize 
     LOGMAN_THROW_A_FMT(DstElementSize < SrcElementSize, "cvtps2pd xmm, ymm doesn't exist");
 
     // cvtpd2ps xmm, ymm
-    Result.Low = _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 0, Result.Low, TransformLow(Src.High));
+    Result.Low = _VFCVTN2(OpSize::i128Bit, SrcElementSize, Result.Low, Src.High);
   }
 
   if (Is128BitDst) {
@@ -1137,6 +1230,18 @@ void OpDispatchBuilder::AVX128_Vector_CVT_Float_To_Int(OpcodeArgs, IR::OpSize Sr
   // VCVTPD2DQ/VCVTTPD2DQ only use the bottom lane, even for the 256-bit version.
   auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128BitSrc);
   RefPair Result {};
+
+  if (!Is128BitSrc && SrcElementSize == OpSize::i64Bit && CTX->HostFeatures.SupportsFRINTTS) {
+    // Both halves convert f64 -> i64 in [INT32_MIN, INT32_MAX] via frint32{x,z} + fcvtzs.
+    // Pack all four 32-bit lanes in one UZP1 instead of XTN + XTN + ZIP1.
+    Ref LowRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Src.Low, HostRoundingMode, OpSize::i32Bit);
+    Ref LowInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, LowRounded);
+    Ref HighRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Src.High, HostRoundingMode, OpSize::i32Bit);
+    Ref HighInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, HighRounded);
+    Result = AVX128_Zext(_VUnZip(OpSize::i128Bit, OpSize::i32Bit, LowInt, HighInt));
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
+    return;
+  }
 
   Result.Low = Vector_CVT_Float_To_Int32Impl(Op, OpSize::i128Bit, Src.Low, OpSize::i128Bit, SrcElementSize, HostRoundingMode, Is128BitSrc);
   if (Is128BitSrc) {
@@ -1746,68 +1851,63 @@ void OpDispatchBuilder::AVX128_VPERM2(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VTESTP(OpcodeArgs, IR::OpSize ElementSize) {
+  LOGMAN_THROW_A_FMT(ElementSize == OpSize::i32Bit || ElementSize == OpSize::i64Bit, "Unexpected VTESTP element size");
   const auto Size = GetSrcSize(Op);
   const auto Is128Bit = Size == Core::CPUState::XMM_SSE_REG_SIZE;
 
+  const bool SelfTest = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
-  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
 
-  // For 128-bit, we use the common path.
-  if (Is128Bit) {
-    VTESTOpImpl(OpSize::i128Bit, ElementSize, Src1.Low, Src2.Low);
+  // Unsigned 32-bit max preserves bit 31 as the logical OR of input sign bits:
+  // max_u32(a, b) >= 0x80000000 iff (a >= 0x80000000 || b >= 0x80000000).
+  // For 64-bit elements, unzipping the odd 32-bit halves brings each double's
+  // sign bit (bit 63) into bit 31 of a 32-bit lane.
+  if (SelfTest) {
+    // Self-test fast path: Dest & Dest == Dest, and ~Dest & Dest == 0 unconditionally -> CF = 1.
+    Ref Combined = Is128Bit ? Src1.Low : _VOr(OpSize::i128Bit, Src1.Low, Src1.High);
+    Ref Max {};
+    if (ElementSize == OpSize::i32Bit) {
+      Max = _VUMaxV(OpSize::i128Bit, OpSize::i32Bit, Combined);
+    } else {
+      Ref Hi32 = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Combined, Combined);
+      Max = _VUMaxP(OpSize::i64Bit, OpSize::i32Bit, Hi32, Hi32);
+    }
+    Ref GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Max, 0);
+    Ref ZF = _Lshr(OpSize::i32Bit, GPR, Constant(31));
+    SetNZ_ZeroCV(OpSize::i32Bit, ZF);
+    // SetNZ_ZeroCV sets hardware C = 1 with CFInverted = true (x86 CF = 0);
+    // flipping CFInverted makes x86 CF = 1 directly with no extra instructions.
+    CarryInvert();
+    ZeroPF_AF();
     return;
   }
 
-  // For 256-bit, we need to split up the operation. This is nontrivial.
-  // Let's go the simple route here.
-  Ref ZF, CFInv;
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
 
-  const auto ElementSizeInBits = IR::OpSizeAsBits(ElementSize);
-
-  {
-    // Calculate ZF first.
-    auto AndLow = _VAnd(OpSize::i128Bit, Src2.Low, Src1.Low);
-    auto AndHigh = _VAnd(OpSize::i128Bit, Src2.High, Src1.High);
-
-    auto ShiftLow = _VUShrI(OpSize::i128Bit, ElementSize, AndLow, ElementSizeInBits - 1);
-    auto ShiftHigh = _VUShrI(OpSize::i128Bit, ElementSize, AndHigh, ElementSizeInBits - 1);
-    // Only have the signs now, add it all
-    auto AddResult = _VAdd(OpSize::i128Bit, ElementSize, ShiftHigh, ShiftLow);
-    Ref AddWide {};
-    if (ElementSize == OpSize::i32Bit) {
-      AddWide = _VAddV(OpSize::i128Bit, ElementSize, AddResult);
-    } else {
-      AddWide = _VAddP(OpSize::i128Bit, ElementSize, AddResult, AddResult);
-    }
-
-    // ExtGPR will either be [0, 8] or [0, 16] If 0 then set Flag.
-    ZF = _VExtractToGPR(OpSize::i128Bit, ElementSize, AddWide, 0);
+  Ref ZfVec = _VAnd(OpSize::i128Bit, Src2.Low, Src1.Low);
+  Ref CfVec = _VAndn(OpSize::i128Bit, Src2.Low, Src1.Low);
+  if (!Is128Bit) {
+    // Merge both 128-bit halves with OR before sign-bit reduction so they share one reduction.
+    ZfVec = _VOr(OpSize::i128Bit, ZfVec, _VAnd(OpSize::i128Bit, Src2.High, Src1.High));
+    CfVec = _VOr(OpSize::i128Bit, CfVec, _VAndn(OpSize::i128Bit, Src2.High, Src1.High));
   }
 
-  {
-    // Calculate CF Second
-    auto AndLow = _VAndn(OpSize::i128Bit, Src2.Low, Src1.Low);
-    auto AndHigh = _VAndn(OpSize::i128Bit, Src2.High, Src1.High);
-
-    auto ShiftLow = _VUShrI(OpSize::i128Bit, ElementSize, AndLow, ElementSizeInBits - 1);
-    auto ShiftHigh = _VUShrI(OpSize::i128Bit, ElementSize, AndHigh, ElementSizeInBits - 1);
-    // Only have the signs now, add it all
-    auto AddResult = _VAdd(OpSize::i128Bit, ElementSize, ShiftHigh, ShiftLow);
-    Ref AddWide {};
-    if (ElementSize == OpSize::i32Bit) {
-      AddWide = _VAddV(OpSize::i128Bit, ElementSize, AddResult);
-    } else {
-      AddWide = _VAddP(OpSize::i128Bit, ElementSize, AddResult, AddResult);
-    }
-
-    // ExtGPR will either be [0, 8] or [0, 16] If 0 then set Flag.
-    auto ExtGPR = _VExtractToGPR(OpSize::i128Bit, ElementSize, AddWide, 0);
-    CFInv = To01(OpSize::i64Bit, ExtGPR);
+  // Pack ZfVec's reduced sign bit into lane 0 (bit 31) and CfVec's into lane 1 (bit 63)
+  // so both cross SIMD->GPR in a single 64-bit fmov.
+  Ref Pair {};
+  if (ElementSize == OpSize::i32Bit) {
+    Pair = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec);
+  } else {
+    Pair = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec);
   }
+  Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
+  Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Reduced, 0);
 
-  // As in PTest, this sets Z appropriately while zeroing the rest of NZCV.
+  // Shifting right by 31 yields 0 or 1, guaranteeing bit 31 is 0 so SetNZ_ZeroCV(i32Bit)
+  // clears SF and OF while setting ZF = (bit31 == 0).
+  Ref ZF = _Lshr(OpSize::i32Bit, Both, Constant(31));
   SetNZ_ZeroCV(OpSize::i32Bit, ZF);
-  SetCFInverted(CFInv);
+  SetCFInverted(Both, 63, true);
   ZeroPF_AF();
 }
 
@@ -1825,6 +1925,32 @@ void OpDispatchBuilder::AVX128_PTest(OpcodeArgs) {
   }
 
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+
+  if (CTX->HostFeatures.SupportsFlagM) {
+    Ref Test1 = _VAnd(OpSize::i128Bit, Src1.Low, Src2.Low);
+    Ref Test2 = _VAndn(OpSize::i128Bit, Src2.Low, Src1.Low);
+    if (!Is128Bit) {
+      Test1 = _VOr(OpSize::i128Bit, Test1, _VAnd(OpSize::i128Bit, Src1.High, Src2.High));
+      Test2 = _VOr(OpSize::i128Bit, Test2, _VAndn(OpSize::i128Bit, Src2.High, Src1.High));
+    }
+
+    // Reduce both 128-bit vectors into lanes 0 and 1 of one 64-bit value via pairwise u32 max,
+    // convert each lane to all-1s (zero) / 0 (non-zero), and transfer both in a single fmov.
+    Ref Pair = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Test1, Test2);
+    Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
+    Ref IsZero = _VCMPEQZ(OpSize::i128Bit, OpSize::i32Bit, Reduced);
+    Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, IsZero, 0);
+
+    // Low 32 bits are 0xFFFFFFFF iff Test1 == 0, else 0. Adding 1 sets N=0 (SF=0),
+    // Z=(Test1 == 0), and V=0 (OF=0) in one instruction.
+    HandleNZCVWrite();
+    _AddWithFlags(OpSize::i32Bit, Both, Constant(1));
+    // Bit 63 is 1 iff Test2 == 0 (x86 CF = 1). Insert directly into C with CFInverted = false.
+    SetRFLAG<X86State::RFLAG_CF_RAW_LOC>(Both, 63, true);
+    CFInverted = false;
+    ZeroPF_AF();
+    return;
+  }
 
   // For 128-bit, use the common path.
   if (Is128Bit) {
@@ -1861,9 +1987,43 @@ void OpDispatchBuilder::AVX128_PTest(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VPERMILReg(OpcodeArgs, IR::OpSize ElementSize) {
-  AVX128_VectorBinaryImpl(Op, OpSizeFromSrc(Op), ElementSize, [this](IR::OpSize _ElementSize, Ref Src, Ref Indices) {
-    return VPERMILRegOpImpl(OpSize::i128Bit, _ElementSize, Src, Indices);
-  });
+  const auto Is128Bit = OpSizeFromSrc(Op) == OpSize::i128Bit;
+  auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Indices = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+
+  RefPair Result {};
+  if (ElementSize == OpSize::i64Bit) {
+    // VPERMILPD selects lane 0 or 1 within each 128-bit half via bit 1 of each 64-bit control element.
+    // Shifting bit 1 to the sign bit and using CMLT #0 + DUP + BSL avoids constructing 16-byte TBL masks.
+    auto PermLanePD = [this](Ref SrcLane, Ref IdxLane) {
+      Ref Mask = _VCMPLTZ(OpSize::i128Bit, OpSize::i64Bit, _VShlI(OpSize::i128Bit, OpSize::i64Bit, IdxLane, 62));
+      Ref Lane0 = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, SrcLane, 0);
+      Ref Lane1 = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, SrcLane, 1);
+      return _VBSL(OpSize::i128Bit, Mask, Lane1, Lane0);
+    };
+
+    Result.Low = PermLanePD(Src.Low, Indices.Low);
+    Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : PermLanePD(Src.High, Indices.High);
+  } else {
+    // VPERMILPS selects 32-bit lanes k in [0..3] via bits [1:0] of each control element.
+    // Since 4*k + 3 <= 15 < 256, k * 0x04040404 + 0x03020100 builds all four byte indices
+    // [4k, 4k+1, 4k+2, 4k+3] per 32-bit lane with no inter-byte carry.
+    Ref IndexMask = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, 0b11);
+    Ref Mul4 = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 4);
+    Ref IncBytes = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_INCREMENTAL_U8_INDEX);
+    Ref Repeating3210 = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, IncBytes, 0);
+
+    auto PermLanePS = [this, IndexMask, Mul4, Repeating3210](Ref SrcLane, Ref IdxLane) {
+      Ref Sanitized = _VAnd(OpSize::i128Bit, IdxLane, IndexMask);
+      Ref ByteIndices = _VMLA(OpSize::i32Bit, Sanitized, Mul4, Repeating3210);
+      return _VTBL1(OpSize::i128Bit, SrcLane, ByteIndices);
+    };
+
+    Result.Low = PermLanePS(Src.Low, Indices.Low);
+    Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : PermLanePS(Src.High, Indices.High);
+  }
+
+  AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
 void OpDispatchBuilder::AVX128_VPERMD(OpcodeArgs) {
@@ -1871,19 +2031,23 @@ void OpDispatchBuilder::AVX128_VPERMD(OpcodeArgs) {
   auto Indices = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, true);
   auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, true);
 
-  auto DoPerm = [this](RefPair Src, Ref Indices, Ref IndexMask, Ref AddVector) {
-    Ref FinalIndices = VPERMDIndices(OpSize::i128Bit, Indices, IndexMask, AddVector);
-    return _VTBL2(OpSize::i128Bit, Src.Low, Src.High, FinalIndices);
+  // VPERMD/VPERMPS select 32-bit lanes k in [0..7] via bits [2:0] of each control element.
+  // Since 4*k + 3 <= 31 < 256, k * 0x04040404 + 0x03020100 builds the four byte indices
+  // [4k, 4k+1, 4k+2, 4k+3] per 32-bit lane without TRN/SHL chains or GPR constant setup.
+  Ref IndexMask = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, 0b111);
+  Ref Mul4 = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 4);
+  Ref IncBytes = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_INCREMENTAL_U8_INDEX);
+  Ref Repeating3210 = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, IncBytes, 0);
+
+  auto DoPerm = [this, IndexMask, Mul4, Repeating3210](RefPair SrcPair, Ref IdxLane) {
+    Ref Sanitized = _VAnd(OpSize::i128Bit, IdxLane, IndexMask);
+    Ref FinalIndices = _VMLA(OpSize::i32Bit, Sanitized, Mul4, Repeating3210);
+    return _VTBL2(OpSize::i128Bit, SrcPair.Low, SrcPair.High, FinalIndices);
   };
 
   RefPair Result {};
-
-  Ref IndexMask = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, 0b111);
-  Ref AddConst = Constant(0x03020100);
-  Ref Repeating3210 = _VDupFromGPR(OpSize::i128Bit, OpSize::i32Bit, AddConst);
-
-  Result.Low = DoPerm(Src, Indices.Low, IndexMask, Repeating3210);
-  Result.High = DoPerm(Src, Indices.High, IndexMask, Repeating3210);
+  Result.Low = DoPerm(Src, Indices.Low);
+  Result.High = DoPerm(Src, Indices.High);
 
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }

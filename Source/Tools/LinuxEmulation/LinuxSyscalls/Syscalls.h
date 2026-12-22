@@ -291,6 +291,7 @@ public:
 
   ///// VMA (Virtual Memory Area) tracking /////
   static bool HandleSegfault(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext);
+  bool TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress);
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
   // MarkGuestExecutableRange protects the writable views of shared memory that exist when code is compiled. A view mapped or made
   // writable later (the RW half of a W^X double mapping, as .NET uses) must be protected where it aliases an executable view too,
@@ -325,6 +326,13 @@ public:
   }
   void DisableXIDCheck() {
     NeedToCheckXID = false;
+  }
+  bool HasInjectedXkbShim() const {
+    return InjectedXkbShim;
+  }
+  void RegisterXkbCompatShim(std::string_view GuestPath, std::string_view HostPath) {
+    FM.AddCompatOverlay(GuestPath, HostPath);
+    InjectedXkbShim = true;
   }
 
   constexpr static uint64_t TASK_MAX_64BIT = (1ULL << 48);
@@ -397,12 +405,15 @@ private:
 
   bool RecordSMCFaultLocked(uint64_t PageBase, uint64_t NowTicks, uint64_t WindowTicks);
   void EraseSMCFaultPageLocked(uint64_t PageBase);
+  void UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* Thread, uintptr_t MappingBase, const VMATracking::VMAEntry& VMAEntry,
+                              uintptr_t FaultAddress);
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
   void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size) const;
   void ClearInlineSMCState(uintptr_t Base, uintptr_t Size);
 
   FEX::CodeLoader* LocalLoader {};
   bool NeedToCheckXID {true};
+  bool InjectedXkbShim {false};
 
 #ifdef DEBUG_STRACE
   void Strace(FEXCore::Core::CpuStateFrame* Frame, uint64_t Ret);
@@ -645,11 +656,33 @@ uint64_t GetDentsEmulation(int fd, T* dirp, uint32_t count);
 namespace FaultSafeUserMemAccess {
   // These are little helper functions for cases when FEX needs to copy data to or from the application in a robust fashion.
   // CopyFromUser and CopyToUser are memcpy routines that expect to safely SIGSEGV when reading or writing application memory respectively.
-  // Returns zero if the memcpy completed, or crashes with SIGABRT and a log message if it faults.
+  // Returns zero if the memcpy completed, or EFAULT if it faults.
   [[nodiscard]]
   size_t CopyFromUser(void* Dest, const void* Src, size_t Size);
   [[nodiscard]]
   size_t CopyToUser(void* Dest, const void* Src, size_t Size);
+
+  [[nodiscard]]
+  static inline bool TryCopyFromUser(void* Dest, const void* Src, size_t Size) {
+    if (Size == 0) {
+      return true;
+    }
+    if (!Src) {
+      return false;
+    }
+    return CopyFromUser(Dest, Src, Size) == 0;
+  }
+
+  [[nodiscard]]
+  static inline bool TryCopyToUser(void* Dest, const void* Src, size_t Size) {
+    if (Size == 0) {
+      return true;
+    }
+    if (!Dest) {
+      return false;
+    }
+    return CopyToUser(Dest, Src, Size) == 0;
+  }
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED && defined(ARCHITECTURE_arm64)
   // These helpers just check if the user pointer is readable and writable.
   // This is useful in an assert build that can be safely sprinkled through the syscall handler without overhead in release builds.
@@ -687,15 +720,24 @@ namespace FaultSafeUserMemAccess {
     }
   }
 #endif
+  enum class FaultKind {
+    None,
+    CopyFromUser,
+    CopyToUser,
+    VerifyRead,
+    VerifyWrite,
+  };
+
+  FaultKind ClassifyFaultLocation(uint64_t PC);
   bool IsFaultLocation(uint64_t PC);
+  bool RedirectFaultToEFAULT(void* UContext, FaultKind Kind);
 
   static inline bool TryHandleSafeFault(int Signal, const siginfo_t& SigInfo, void* UContext) {
-    if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR) &&
-        FaultSafeUserMemAccess::IsFaultLocation(ArchHelpers::Context::GetPc(UContext))) {
-      // Return from the subroutine, returning EFAULT.
-      ArchHelpers::Context::SetArmReg(UContext, 0, EFAULT);
-      ArchHelpers::Context::SetPc(UContext, ArchHelpers::Context::GetArmReg(UContext, 30));
-      return true;
+    if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR)) {
+      const auto Kind = ClassifyFaultLocation(ArchHelpers::Context::GetPc(UContext));
+      if (Kind != FaultKind::None) {
+        return RedirectFaultToEFAULT(UContext, Kind);
+      }
     }
 
     return false;

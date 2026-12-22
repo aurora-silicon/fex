@@ -12,12 +12,12 @@
       "SVE256",
       "I8MM"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 68
   },
   "Instructions": {
     "vpdpbusd xmm0, xmm1, xmm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 2 0b01 0x50 128-bit",
         "vpdpbusd xmm0, xmm1, xmm2",
@@ -30,17 +30,15 @@
         "movi v2.16b, #0x80",
         "eor v2.16b, v17.16b, v2.16b",
         "movi v3.16b, #0x40",
-        "mov v4.16b, v16.16b",
-        "sdot v4.4s, v18.16b, v3.16b",
-        "sdot v4.4s, v18.16b, v3.16b",
-        "mov v16.16b, v4.16b",
+        "sdot v16.4s, v18.16b, v3.16b",
+        "sdot v16.4s, v18.16b, v3.16b",
         "sdot v16.4s, v2.16b, v18.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vpdpbusd ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x50 256-bit",
         "vpdpbusd ymm0, ymm1, ymm2",
@@ -55,10 +53,8 @@
         "movi v5.16b, #0x80",
         "eor v5.16b, v17.16b, v5.16b",
         "movi v6.16b, #0x40",
-        "mov v7.16b, v16.16b",
-        "sdot v7.4s, v18.16b, v6.16b",
-        "sdot v7.4s, v18.16b, v6.16b",
-        "mov v16.16b, v7.16b",
+        "sdot v16.4s, v18.16b, v6.16b",
+        "sdot v16.4s, v18.16b, v6.16b",
         "sdot v16.4s, v5.16b, v18.16b",
         "movi v5.16b, #0x80",
         "eor v3.16b, v3.16b, v5.16b",

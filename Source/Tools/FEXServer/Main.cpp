@@ -9,6 +9,7 @@
 #include "Common/Config.h"
 #include "Common/FEXServerClient.h"
 
+#include <FEXCore/Utils/FEXServerHelpers.h>
 #include <fmt/color.h>
 
 #include <chrono>
@@ -50,29 +51,30 @@ void ClientMsgHandler(int FD, FEXServerClient::Logging::PacketMsg* const Msg, co
   if (!StartTime.tv_sec && !StartTime.tv_nsec) {
     StartTime = Msg->Header.Timestamp;
   }
-  auto seconds = Msg->Header.Timestamp.tv_sec - StartTime.tv_sec - (Msg->Header.Timestamp.tv_nsec < StartTime.tv_nsec);
-  auto nanos = (1'000'000'000 + Msg->Header.Timestamp.tv_nsec - StartTime.tv_nsec) % 1'000'000'000;
-  char Metadata[128];
-  auto Cursor =
-    fmt::format_to(&Metadata[0], DisableColors.value_or(LogMan::DebugLevelStyle(Msg->Level)), "{}", LogMan::DebugLevelStr(Msg->Level));
-  Cursor = fmt::format_to(Cursor, DisableColors.value_or(fmt::fg(fmt::color::light_gray)), " {}|{} ", Msg->Header.PID, Msg->Header.TID);
-  Cursor = fmt::format_to(Cursor, DisableColors.value_or(fmt::fg(fmt::color::gray)), "{}.{:03}", seconds, nanos / 1000000);
-  *Cursor = 0;
-  auto Output = fmt::format("{} {}\n", Metadata, MsgStr);
-  write(STDERR_FILENO, Output.c_str(), Output.size());
+  const auto Delta = FEXCore::Utils::FEXServer::ComputeClientLogDelta(StartTime, Msg->Header.Timestamp);
+  fmt::memory_buffer Metadata;
+  fmt::format_to(std::back_inserter(Metadata), DisableColors.value_or(LogMan::DebugLevelStyle(Msg->Level)), "{}",
+                 LogMan::DebugLevelStr(Msg->Level));
+  fmt::format_to(std::back_inserter(Metadata), DisableColors.value_or(fmt::fg(fmt::color::light_gray)), " {}|{} ", Msg->Header.PID,
+                 Msg->Header.TID);
+  fmt::format_to(std::back_inserter(Metadata), DisableColors.value_or(fmt::fg(fmt::color::gray)), "{}.{:03}", Delta.Seconds, Delta.Millis);
+  auto Output = fmt::format("{} {}\n", std::string_view {Metadata.data(), Metadata.size()}, MsgStr);
+  [[maybe_unused]] ssize_t Ignored = write(STDERR_FILENO, Output.c_str(), Output.size());
 }
 } // namespace Logging
 
 namespace {
 void ActionHandler(int sig, siginfo_t* info, void* context) {
-  // TODO: Fix this
-  if (sig == SIGINT) {
-    // Someone trying to kill us. Shutdown.
-    ProcessPipe::Shutdown();
-
-    // Clear "^C" string that most terminals print when pressing Ctrl+C.
-    fprintf(stderr, "\r");
-    return;
+  if (sig == SIGINT || sig == SIGTERM) {
+    // Request clean reactor shutdown once WaitForRequests() has armed async stop.
+    // Duplicate signals during teardown remain handled (no-op) so FUSE mounts and lock files clean up.
+    if (ProcessPipe::Shutdown()) {
+      if (sig == SIGINT) {
+        // Clear "^C" string that most terminals print when pressing Ctrl+C (async-signal-safe).
+        [[maybe_unused]] ssize_t Ignored = write(STDERR_FILENO, "\r", 1);
+      }
+      return;
+    }
   }
   _exit(1);
 }

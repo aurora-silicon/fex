@@ -432,3 +432,141 @@ TEST_CASE("VMATracking::ChangeProtectionFlags strategies and TreeRemove successo
   }
   REQUIRE(Tracking.VMAs.empty());
 }
+
+TEST_CASE("VMATracking::ChangeProtectionFlags handles empty, untracked, gap, and overflow ranges") {
+  FEX::HLE::VMATracking::VMATracking Tracking;
+  std::unique_lock Lock(Tracking.Mutex);
+
+  const auto RX = FEX::HLE::VMATracking::VMAProt::fromProt(PROT_READ | PROT_EXEC);
+  const auto RW = FEX::HLE::VMATracking::VMAProt::fromProt(PROT_READ | PROT_WRITE);
+  const auto RO = FEX::HLE::VMATracking::VMAProt::fromProt(PROT_READ);
+  const auto SharedFlags = FEX::HLE::VMATracking::VMAFlags::fromFlags(MAP_SHARED);
+
+  // 1) Empty VMA map must be a no-op (previously dereferenced VMAs.end()).
+  Tracking.ChangeProtectionFlags(0x10000, 0x2000, RO);
+  REQUIRE(Tracking.VMAs.empty());
+
+  FEX::HLE::VMATracking::MRID Mrid {5, 303};
+  auto ResIt = Tracking.InsertMappedResource(Mrid, FEX::HLE::VMATracking::MappedResource {nullptr, nullptr, 0, {}, {}});
+  ResIt->second.Iterator = ResIt;
+  auto* Resource = &ResIt->second;
+
+  // Two discontiguous VMAs with a gap [0x14000, 0x18000):
+  //   VMA A: [0x10000, 0x14000) offset 0x1000 RW
+  //   VMA B: [0x18000, 0x1C000) offset 0x9000 RW
+  Tracking.TrackVMARange(nullptr, Resource, 0x10000, 0x1000, 0x4000, SharedFlags, RW);
+  Tracking.TrackVMARange(nullptr, Resource, 0x18000, 0x9000, 0x4000, SharedFlags, RW);
+  VerifyResourceTree(Tracking, Resource);
+
+  // 2) Range completely below all tracked VMAs.
+  Tracking.ChangeProtectionFlags(0x1000, 0x2000, RX);
+  VerifyResourceTree(Tracking, Resource);
+  REQUIRE(Tracking.VMAs.size() == 2);
+  CHECK(Tracking.FindVMAEntry(0x10000)->second.Prot.All == RW.All);
+
+  // 3) Range starting below the lowest VMA and ending inside VMA A: [0x8000, 0x12000).
+  Tracking.ChangeProtectionFlags(0x8000, 0xA000, RO);
+  VerifyResourceTree(Tracking, Resource);
+  REQUIRE(Tracking.VMAs.size() == 3);
+  CHECK(Tracking.FindVMAEntry(0x10000)->second.Length == 0x2000);
+  CHECK(Tracking.FindVMAEntry(0x10000)->second.Prot.All == RO.All);
+  CHECK(Tracking.FindVMAEntry(0x12000)->second.Length == 0x2000);
+  CHECK(Tracking.FindVMAEntry(0x12000)->second.Offset == 0x3000);
+  CHECK(Tracking.FindVMAEntry(0x12000)->second.Prot.All == RW.All);
+
+  // 4) Range spanning across the untracked gap and splitting both endpoints: [0x13000, 0x1A000).
+  Tracking.ChangeProtectionFlags(0x13000, 0x7000, RX);
+  VerifyResourceTree(Tracking, Resource);
+  REQUIRE(Tracking.VMAs.size() == 5);
+  CHECK(Tracking.FindVMAEntry(0x12000)->second.Length == 0x1000);
+  CHECK(Tracking.FindVMAEntry(0x12000)->second.Prot.All == RW.All);
+  CHECK(Tracking.FindVMAEntry(0x13000)->second.Length == 0x1000);
+  CHECK(Tracking.FindVMAEntry(0x13000)->second.Offset == 0x4000);
+  CHECK(Tracking.FindVMAEntry(0x13000)->second.Prot.All == RX.All);
+  CHECK(Tracking.FindVMAEntry(0x18000)->second.Length == 0x2000);
+  CHECK(Tracking.FindVMAEntry(0x18000)->second.Offset == 0x9000);
+  CHECK(Tracking.FindVMAEntry(0x18000)->second.Prot.All == RX.All);
+  CHECK(Tracking.FindVMAEntry(0x1A000)->second.Length == 0x2000);
+  CHECK(Tracking.FindVMAEntry(0x1A000)->second.Offset == 0xB000);
+  CHECK(Tracking.FindVMAEntry(0x1A000)->second.Prot.All == RW.All);
+
+  // 5) Range matching a VMA base and extending past its end into unmapped space: [0x1A000, 0x20000).
+  Tracking.ChangeProtectionFlags(0x1A000, 0x6000, RO);
+  VerifyResourceTree(Tracking, Resource);
+  REQUIRE(Tracking.VMAs.size() == 5);
+  CHECK(Tracking.FindVMAEntry(0x1A000)->second.Length == 0x2000);
+  CHECK(Tracking.FindVMAEntry(0x1A000)->second.Prot.All == RO.All);
+
+  // 6) Range starting inside the highest VMA and extending past its end: [0x1B000, 0x22000).
+  Tracking.ChangeProtectionFlags(0x1B000, 0x7000, RX);
+  VerifyResourceTree(Tracking, Resource);
+  REQUIRE(Tracking.VMAs.size() == 6);
+  CHECK(Tracking.FindVMAEntry(0x1A000)->second.Length == 0x1000);
+  CHECK(Tracking.FindVMAEntry(0x1A000)->second.Prot.All == RO.All);
+  CHECK(Tracking.FindVMAEntry(0x1B000)->second.Length == 0x1000);
+  CHECK(Tracking.FindVMAEntry(0x1B000)->second.Offset == 0xC000);
+  CHECK(Tracking.FindVMAEntry(0x1B000)->second.Prot.All == RX.All);
+
+  // 7) Address-space end and Base + Length overflow handling.
+  const uint64_t HighBase = 0xFFFF'FFFF'FFFF'C000ULL;
+  Tracking.TrackVMARange(nullptr, Resource, HighBase, 0x20000, 0x4000, SharedFlags, RW);
+  VerifyResourceTree(Tracking, Resource);
+  REQUIRE(Tracking.FindVMAEntry(HighBase + 0x3FFFULL) != Tracking.VMAs.end());
+  CHECK(Tracking.FindVMAEntry(HighBase + 0x3FFFULL)->second.Base == HighBase);
+
+  // Base + Length wraps past UINT64_MAX; must protect [HighBase + 0x2000, 2^64) without wrapping Top.
+  Tracking.ChangeProtectionFlags(HighBase + 0x2000ULL, 0x8000ULL, RX);
+  VerifyResourceTree(Tracking, Resource);
+  REQUIRE(Tracking.FindVMAEntry(HighBase) != Tracking.VMAs.end());
+  CHECK(Tracking.FindVMAEntry(HighBase)->second.Length == 0x2000);
+  CHECK(Tracking.FindVMAEntry(HighBase)->second.Prot.All == RW.All);
+  REQUIRE(Tracking.FindVMAEntry(HighBase + 0x2000ULL) != Tracking.VMAs.end());
+  CHECK(Tracking.FindVMAEntry(HighBase + 0x2000ULL)->second.Length == 0x2000);
+  CHECK(Tracking.FindVMAEntry(HighBase + 0x2000ULL)->second.Offset == 0x22000);
+  CHECK(Tracking.FindVMAEntry(HighBase + 0x2000ULL)->second.Prot.All == RX.All);
+  // Low VMAs must remain untouched when HighBase + Length overflows.
+  CHECK(Tracking.FindVMAEntry(0x10000)->second.Prot.All == RO.All);
+
+  // DeleteVMARange with Base + Length wrapping past UINT64_MAX must delete only the high tail.
+  Tracking.DeleteVMARange(nullptr, HighBase + 0x1000ULL, 0x8000ULL, Resource);
+  VerifyResourceTree(Tracking, Resource);
+  REQUIRE(Tracking.FindVMAEntry(HighBase) != Tracking.VMAs.end());
+  CHECK(Tracking.FindVMAEntry(HighBase)->second.Length == 0x1000);
+  CHECK(Tracking.FindVMAEntry(HighBase + 0x1000ULL) == Tracking.VMAs.end());
+  CHECK(Tracking.FindVMAEntry(0x10000) != Tracking.VMAs.end());
+}
+
+TEST_CASE("VMATracking::DeleteVMARange zero length is no-op and DeleteSHMRegion stops cleanly") {
+  FEX::HLE::VMATracking::VMATracking Tracking;
+  std::unique_lock Lock(Tracking.Mutex);
+
+  const auto RW = FEX::HLE::VMATracking::VMAProt::fromProt(PROT_READ | PROT_WRITE);
+  const auto RO = FEX::HLE::VMATracking::VMAProt::fromProt(PROT_READ);
+  const auto SharedFlags = FEX::HLE::VMATracking::VMAFlags::fromFlags(MAP_SHARED);
+
+  Tracking.TrackVMARange(nullptr, nullptr, 0x20000, 0, 0x4000, SharedFlags, RW);
+  // Zero-length delete in the middle of an existing VMA must not split it.
+  Tracking.DeleteVMARange(nullptr, 0x22000, 0);
+  REQUIRE(Tracking.VMAs.size() == 1);
+  CHECK(Tracking.FindVMAEntry(0x20000)->second.Length == 0x4000);
+
+  // SHM region split by mprotect + an unrelated VMA inside the same span.
+  FEX::HLE::VMATracking::MRID ShmMrid {FEX::HLE::VMATracking::SpecialDev::SHM, 42};
+  auto ShmIt = Tracking.InsertMappedResource(ShmMrid, FEX::HLE::VMATracking::MappedResource {nullptr, nullptr, 0x6000, {}, {}});
+  ShmIt->second.Iterator = ShmIt;
+  auto* ShmRes = &ShmIt->second;
+
+  Tracking.TrackVMARange(nullptr, ShmRes, 0x40000, 0, 0x6000, SharedFlags, RW);
+  Tracking.ChangeProtectionFlags(0x42000, 0x2000, RO);
+  // Overwrite the middle with an anonymous VMA so the SHM resource has two non-adjacent pieces.
+  Tracking.TrackVMARange(nullptr, nullptr, 0x42000, 0, 0x2000, SharedFlags, RW);
+  VerifyResourceTree(Tracking, ShmRes);
+
+  const uintptr_t DeletedSize = Tracking.DeleteSHMRegion(nullptr, 0x40000);
+  CHECK(DeletedSize == 0x6000);
+  CHECK(Tracking.FindVMAEntry(0x40000) == Tracking.VMAs.end());
+  CHECK(Tracking.FindVMAEntry(0x44000) == Tracking.VMAs.end());
+  // Unrelated VMA at 0x42000 and earlier VMA at 0x20000 must remain intact.
+  CHECK(Tracking.FindVMAEntry(0x42000) != Tracking.VMAs.end());
+  CHECK(Tracking.FindVMAEntry(0x20000) != Tracking.VMAs.end());
+}

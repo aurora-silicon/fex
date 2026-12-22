@@ -82,18 +82,32 @@ void GdbServer::WaitForThreadWakeup() {
   ThreadBreakEvent.Wait();
 }
 
-GdbServer::~GdbServer() {
-  CloseListenSocket();
+void GdbServer::CloseCommsSocketLocked() {
+  if (CommsSocket) {
+    Reactor.cancel(CommsSocket->FD);
+    close(CommsSocket->FD);
+    CommsSocket.reset();
+    ++CommsGeneration;
+  }
+}
 
-  if (gdbServerThread->joinable()) {
+GdbServer::~GdbServer() {
+  ShuttingDown.store(true, std::memory_order_release);
+  Reactor.stop_async();
+
+  if (gdbServerThread && gdbServerThread->joinable()) {
     gdbServerThread->join(nullptr);
   }
+
+  CloseListenSocket();
 }
 
 GdbServer::GdbServer(FEXCore::Context::Context* ctx, FEX::HLE::SignalDelegator* SignalDelegation, FEX::HLE::SyscallHandler* const SyscallHandler)
   : CTX(ctx)
   , SyscallHandler {SyscallHandler}
   , SignalDelegation {SignalDelegation} {
+  Reactor.enable_async_stop();
+
   // Pass all signals by default
   std::fill(PassSignals.begin(), PassSignals.end(), true);
 
@@ -140,21 +154,26 @@ static int calculateChecksum(const fextl::string& packet) {
   return checksum;
 }
 
-static fextl::string hexstring(fextl::istringstream& ss, int delm) {
-  fextl::string ret;
-
-  char hexString[3] = {0, 0, 0};
-  while (ss.peek() != delm) {
-    ss.read(hexString, 2);
-    int c = std::strtoul(hexString, nullptr, 16);
-    ret.push_back((char)c);
+static std::optional<fextl::string> hexstring(fextl::istringstream& ss, int delm) {
+  const auto Pos = ss.tellg();
+  if (Pos == std::istringstream::pos_type(-1)) {
+    return std::nullopt;
+  }
+  const auto Str = ss.str();
+  const auto Start = static_cast<size_t>(Pos);
+  if (Start > Str.size()) {
+    return std::nullopt;
   }
 
-  if (delm != -1) {
-    ss.get();
+  size_t Consumed = 0;
+  auto Decoded = FEXCore::Utils::GdbServer::DecodeHexString(std::string_view(Str).substr(Start), static_cast<char>(delm), delm != -1, Consumed);
+  if (!Decoded) {
+    ss.setstate(std::ios::failbit);
+    return std::nullopt;
   }
 
-  return ret;
+  ss.seekg(static_cast<std::streamoff>(Start + Consumed));
+  return Decoded;
 }
 
 static fextl::string appendHex(const char* data, size_t length) {
@@ -176,65 +195,13 @@ static fextl::string encodeHex(std::string_view str) {
 
 // Packet parser
 // Takes a serial stream and reads a single packet
-// Un-escapes chars, checks the checksum and request a retransmit if it fails.
-// Once the checksum is validated, it acknowledges and returns the packet in a string
-fextl::string GdbServer::ReadPacket(const std::span<std::byte>& RawMessage) {
-  fextl::string packet {};
-
-  // The GDB "Remote Serial Protocal" was originally 7bit clean for use on serial ports.
-  // Binary data is useally hex encoded. However some later extentions just put
-  // raw 8bit binary data.
-
-  // Packets are in the format
-  // $<data>#<checksum>
-  // where any $ or # in the packet body are escaped ('}' followed by the char XORed with 0x20)
-  // The checksum is a single unsigned byte sum of the data, hex encoded.
-
-  if (RawMessage.empty() || (char)RawMessage[0] != '$') {
-    ERROR_AND_DIE_FMT("Expected GDB protocol messages to start with '$'");
+// Un-escapes chars, checks the checksum and returns nullopt if malformed or checksum fails.
+std::optional<fextl::string> GdbServer::ReadPacket(const std::span<std::byte>& RawMessage) {
+  auto Decoded = FEXCore::Utils::GdbServer::DecodeGdbPacket(RawMessage);
+  if (!Decoded) {
+    LogMan::Msg::EFmt("Received invalid GDB packet ({} bytes)", RawMessage.size());
   }
-
-  for (auto It = std::next(RawMessage.begin()); It != RawMessage.end(); ++It) {
-    char c = (char)*It;
-    switch (c) {
-    case '$': // start of packet
-      ERROR_AND_DIE_FMT("Unescaped control character");
-      break;
-
-    case '}': // escape char
-    {
-      if (std::next(It) == RawMessage.end()) {
-        ERROR_AND_DIE_FMT("Missing character after escape indicator");
-      }
-      char escaped = (char)*++It;
-      packet.push_back(escaped ^ 0x20);
-      break;
-    }
-
-    case '#': // end of packet
-    {
-      if (RawMessage.end() - It <= 2) {
-        ERROR_AND_DIE_FMT("Missing checksum at end of packet");
-      }
-
-      char hexString[3] = {0, 0, 0};
-      hexString[0] = (char)*++It;
-      hexString[1] = (char)*++It;
-      int expected_checksum = std::strtoul(hexString, nullptr, 16);
-
-      if (calculateChecksum(packet) == expected_checksum) {
-        return packet;
-      } else {
-        LogMan::Msg::EFmt("Received Invalid Packet: ${}#{:02x}", packet, expected_checksum);
-      }
-      break;
-    }
-
-    default: packet.push_back(c); break;
-    }
-  }
-
-  return "";
+  return Decoded;
 }
 
 static fextl::string escapePacket(const fextl::string& packet) {
@@ -296,15 +263,18 @@ const FEX::HLE::ThreadStateObject* GdbServer::FindThreadByTID(uint32_t TID) {
   }
 
   // Return parent thread if TID isn't found.
-  return Threads->at(0);
+  return Threads->empty() ? nullptr : Threads->at(0);
 }
 
 GdbServer::GDBContextDefinition GdbServer::GenerateContextDefinition(const FEX::HLE::ThreadStateObject* ThreadObject) {
   GDBContextDefinition GDB {};
+  if (!ThreadObject || !ThreadObject->Thread || !ThreadObject->Thread->CurrentFrame) {
+    return GDB;
+  }
   FEXCore::Core::CPUState state {};
 
   // Copy the thread state.
-  memcpy(&state, ThreadObject->Thread->CurrentFrame, sizeof(state));
+  memcpy(&state, &ThreadObject->Thread->CurrentFrame->State, sizeof(state));
 
   // Encode the GDB context definition
   memcpy(&GDB.gregs[0], &state.gregs[0], sizeof(GDB.gregs));
@@ -481,7 +451,13 @@ GdbServer::HandledPacketType GdbServer::XferCommandLibraries(const fextl::string
 
 GdbServer::HandledPacketType GdbServer::XferCommandAuxv(const fextl::string& annex, int offset, int length) {
   const auto* CodeLoader = SyscallHandler->GetCodeLoader();
+  if (!CodeLoader) {
+    return {"E00", HandledPacketType::TYPE_ACK};
+  }
   const auto [auxv_ptr, auxv_size] = CodeLoader->GetAuxv();
+  if (!auxv_ptr || auxv_size == 0) {
+    return {EncodeXferString({}, offset, length), HandledPacketType::TYPE_ACK};
+  }
 
   fextl::string data;
   if (Is64BitMode()) {
@@ -572,32 +548,12 @@ GdbServer::HandledPacketType GdbServer::handleXfer(const fextl::string& packet) 
   return {"", HandledPacketType::TYPE_UNKNOWN};
 }
 
-static size_t CheckMemMapping(uint64_t Address, size_t Size) {
-  uint64_t AddressEnd = Address + Size;
+static size_t CheckMemMapping(uint64_t Address, size_t Size, bool RequireWrite = false) {
   fextl::string MapsFile;
-  FEXCore::FileLoading::LoadFile(MapsFile, "/proc/self/maps");
-  fextl::istringstream MapsStream(MapsFile);
-
-  fextl::string Line;
-
-  while (std::getline(MapsStream, Line)) {
-    if (MapsStream.eof()) {
-      break;
-    }
-    uint64_t Begin, End;
-    char r, w, x, p;
-    if (sscanf(Line.c_str(), "%lx-%lx %c%c%c%c", &Begin, &End, &r, &w, &x, &p) == 6) {
-      if (Begin <= Address && End > Address) {
-        ssize_t Overrun {};
-        if (AddressEnd > End) {
-          Overrun = AddressEnd - End;
-        }
-        return Size - Overrun;
-      }
-    }
+  if (!FEXCore::FileLoading::LoadFile(MapsFile, "/proc/self/maps")) {
+    return 0;
   }
-
-  return 0;
+  return FEXCore::Utils::GdbServer::CheckMappedAccessLength(MapsFile, Address, Size, RequireWrite);
 }
 
 GdbServer::HandledPacketType GdbServer::handleProgramOffsets() {
@@ -666,6 +622,9 @@ GdbServer::HandledPacketType GdbServer::CommandReadRegisters(const fextl::string
   // Pause up front
   SyscallHandler->TM.Pause();
   const FEX::HLE::ThreadStateObject* CurrentThread = FindThreadByTID(CurrentDebuggingThread);
+  if (!CurrentThread) {
+    return {"E00", HandledPacketType::TYPE_ACK};
+  }
   const size_t NumGPR = Is64BitMode() ? FEXCore::Core::CPUState::NUM_GPRS : FEXCore::Core::CPUState::NUM_GPRS / 2;
   const size_t GPRSize = Is64BitMode() ? sizeof(uint64_t) : sizeof(uint32_t);
   const size_t NumXMM = Is64BitMode() ? FEXCore::Core::CPUState::NUM_XMMS : FEXCore::Core::CPUState::NUM_XMMS / 2;
@@ -750,22 +709,26 @@ GdbServer::HandledPacketType GdbServer::CommandMemory(const fextl::string& packe
   ss >> std::hex >> length;
 
   if (write) {
-    ss.get();                 // discard colon
-    data = hexstring(ss, -1); // grab data until end of file.
+    if (ss.get() != ':') {
+      return {"E00", HandledPacketType::TYPE_ACK};
+    }
+    auto Decoded = hexstring(ss, -1); // grab data until end of file.
+    if (!Decoded) {
+      return {"E00", HandledPacketType::TYPE_ACK};
+    }
+    data = std::move(*Decoded);
   }
 
   // validate packet
-  if (ss.fail() || !ss.eof() || (write && (data.length() != length))) {
+  if (ss.fail() || (!write && !ss.eof()) || (write && (data.length() != length))) {
     return {"E00", HandledPacketType::TYPE_ACK};
   }
 
-  length = CheckMemMapping(addr, length);
-  if (length == 0) {
+  const size_t MappedLength = CheckMemMapping(addr, length, write);
+  if (MappedLength == 0 || (write && MappedLength < data.length())) {
     return {"E00", HandledPacketType::TYPE_ACK};
   }
 
-  // TODO: check we are in a valid memory range
-  //       Also, clamp length
   void* ptr = reinterpret_cast<void*>(addr);
 
   if (write) {
@@ -773,7 +736,7 @@ GdbServer::HandledPacketType GdbServer::CommandMemory(const fextl::string& packe
     // TODO: invalidate any code
     return {"OK", HandledPacketType::TYPE_ACK};
   } else {
-    return {encodeHex((unsigned char*)ptr, length), HandledPacketType::TYPE_ACK};
+    return {encodeHex((unsigned char*)ptr, MappedLength), HandledPacketType::TYPE_ACK};
   }
 }
 
@@ -784,6 +747,9 @@ GdbServer::HandledPacketType GdbServer::CommandReadReg(const fextl::string& pack
   ss >> std::hex >> addr;
 
   const FEX::HLE::ThreadStateObject* CurrentThread = FindThreadByTID(CurrentDebuggingThread);
+  if (!CurrentThread) {
+    return {"E00", HandledPacketType::TYPE_ACK};
+  }
   auto GDB = GenerateContextDefinition(CurrentThread);
 
   if (addr >= offsetof(GDBContextDefinition, gregs[0]) && addr < offsetof(GDBContextDefinition, gregs[16])) {
@@ -824,18 +790,15 @@ GdbServer::HandledPacketType GdbServer::CommandQuery(const fextl::string& packet
   };
 
   const auto split = [](const fextl::string& Str, char deliminator) -> fextl::vector<fextl::string> {
-    fextl::vector<fextl::string> Elements;
-    fextl::istringstream Input(Str);
-    for (fextl::string line; std::getline(Input, line); Elements.emplace_back(line))
-      ;
-    return Elements;
+    return FEXCore::Utils::GdbServer::SplitGdbField(Str, deliminator);
   };
 
   if (match("QNonStop:")) {
-    auto ss = fextl::istringstream(packet);
-    ss.seekg(fextl::string("QNonStop:").size());
-    ss.get(); // discard colon
-    ss >> NonStopMode;
+    const auto Parsed = FEXCore::Utils::GdbServer::ParseNonStopPacket(packet);
+    if (!Parsed) {
+      return {"E00", HandledPacketType::TYPE_ACK};
+    }
+    NonStopMode = *Parsed;
     return {"OK", HandledPacketType::TYPE_ACK};
   }
   if (match("qSupported:")) {
@@ -944,6 +907,9 @@ GdbServer::HandledPacketType GdbServer::CommandQuery(const fextl::string& packet
   if (match("qC")) {
     // Returns the current Thread ID
     auto Threads = SyscallHandler->TM.GetThreads();
+    if (Threads->empty()) {
+      return {"E00", HandledPacketType::TYPE_ACK};
+    }
     fextl::ostringstream ss;
     ss << "m" << std::hex << Threads->at(0)->ThreadInfo.TID;
     return {ss.str(), HandledPacketType::TYPE_ACK};
@@ -978,9 +944,9 @@ GdbServer::HandledPacketType GdbServer::CommandQuery(const fextl::string& packet
 
     // We now have a semi-colon deliminated list of signals to pass to the guest process
     for (fextl::string tmp; std::getline(ss, tmp, ';');) {
-      uint32_t Signal = std::stoi(tmp.c_str(), nullptr, 16);
-      if (Signal < FEX::HLE::SignalDelegator::MAX_SIGNALS) {
-        PassSignals[Signal] = true;
+      const auto Parsed = FEXCore::Utils::GdbServer::ParseHexUInt32(tmp);
+      if (Parsed && *Parsed <= FEX::HLE::SignalDelegator::MAX_SIGNALS) {
+        PassSignals[*Parsed] = true;
       }
     }
 
@@ -1012,17 +978,8 @@ GdbServer::HandledPacketType GdbServer::CommandQuery(const fextl::string& packet
 
     struct utsname buf {};
     if (uname(&buf) != -1) {
-      uint32_t Major {};
-      uint32_t Minor {};
-      uint32_t Patch {};
-
-      // Parse kernel version in the form of `<Major>.<Minor>.<Patch>[Optional Data]`
-      const auto End = buf.release + sizeof(buf.release);
-      auto Results = std::from_chars(buf.release, End, Major, 10);
-      Results = std::from_chars(Results.ptr + 1, End, Minor, 10);
-      Results = std::from_chars(Results.ptr + 1, End, Patch, 10);
-
-      HostFeatures += fextl::fmt::format("os_version:{}.{}.{};", Major, Minor, Patch);
+      const auto Ver = FEXCore::Utils::GdbServer::ParseKernelReleaseVersion(buf.release);
+      HostFeatures += fextl::fmt::format("os_version:{}.{}.{};", Ver.Major, Ver.Minor, Ver.Patch);
 
       // os_build returns the release untouched.
       HostFeatures += fextl::fmt::format("os_build:{};", encodeHex(buf.release));
@@ -1070,21 +1027,35 @@ GdbServer::HandledPacketType GdbServer::HandlevFile(const fextl::string& packet)
   };
   const auto F_data = [](int result, const fextl::string& data) -> fextl::string {
     // Binary encoded data is raw appended to the end
-    return fextl::fmt::format("F{:#x};", result) + data;
+    return fextl::fmt::format("F{:x};", result) + data;
   };
 
   std::optional<fextl::istringstream> ss;
   if ((ss = match("vFile:open:"))) {
-    fextl::string filename;
-    int flags;
-    int mode;
+    int flags {};
+    int mode {};
 
-    filename = hexstring(*ss, ',');
+    auto filename = hexstring(*ss, ',');
+    if (!filename) {
+      errno = EINVAL;
+      return {F_error(), HandledPacketType::TYPE_ACK};
+    }
     *ss >> std::hex >> flags;
-    ss->get(); // discard comma
+    if (ss->get() != ',') {
+      errno = EINVAL;
+      return {F_error(), HandledPacketType::TYPE_ACK};
+    }
     *ss >> std::hex >> mode;
+    if (ss->fail()) {
+      errno = EINVAL;
+      return {F_error(), HandledPacketType::TYPE_ACK};
+    }
 
-    return {F(open(filename.c_str(), flags, mode)), HandledPacketType::TYPE_ACK};
+    const int OpenedFD = open(filename->c_str(), flags | O_CLOEXEC, mode);
+    if (OpenedFD < 0) {
+      return {F_error(), HandledPacketType::TYPE_ACK};
+    }
+    return {F(OpenedFD), HandledPacketType::TYPE_ACK};
   }
   if ((ss = match("vFile:setfs:"))) {
     int pid;
@@ -1099,19 +1070,28 @@ GdbServer::HandledPacketType GdbServer::HandlevFile(const fextl::string& packet)
     return {F(0), HandledPacketType::TYPE_ACK};
   }
   if ((ss = match("vFile:pread:"))) {
-    int fd, count, offset;
+    int fd {};
+    int64_t count {};
+    int64_t offset {};
 
     *ss >> std::hex >> fd;
-    ss->get(); // discard comma
-    *ss >> std::hex >> count;
-    ss->get(); // discard comma
-    *ss >> std::hex >> offset;
-
-    fextl::string data(count, '\0');
-    if (lseek(fd, offset, SEEK_SET) < 0) {
+    if (ss->get() != ',') {
+      errno = EINVAL;
       return {F_error(), HandledPacketType::TYPE_ACK};
     }
-    int ret = read(fd, data.data(), count);
+    *ss >> std::hex >> count;
+    if (ss->get() != ',') {
+      errno = EINVAL;
+      return {F_error(), HandledPacketType::TYPE_ACK};
+    }
+    *ss >> std::hex >> offset;
+    if (ss->fail() || !FEXCore::Utils::GdbServer::ValidateVFilePReadArgs(fd, count, offset)) {
+      errno = EINVAL;
+      return {F_error(), HandledPacketType::TYPE_ACK};
+    }
+
+    fextl::string data(static_cast<size_t>(count), '\0');
+    const ssize_t ret = pread(fd, data.data(), static_cast<size_t>(count), static_cast<off_t>(offset));
     if (ret < 0) {
       return {F_error(), HandledPacketType::TYPE_ACK};
     }
@@ -1120,8 +1100,8 @@ GdbServer::HandledPacketType GdbServer::HandlevFile(const fextl::string& packet)
       return {F(0), HandledPacketType::TYPE_ACK};
     }
 
-    data.resize(ret);
-    return {F_data(ret, data), HandledPacketType::TYPE_ACK};
+    data.resize(static_cast<size_t>(ret));
+    return {F_data(static_cast<int>(ret), data), HandledPacketType::TYPE_ACK};
   }
 
   return {"", HandledPacketType::TYPE_ACK};
@@ -1209,6 +1189,9 @@ GdbServer::HandledPacketType GdbServer::CommandUnknown(const fextl::string& pack
 
 GdbServer::HandledPacketType GdbServer::ProcessPacket(const fextl::string& packet) {
   // Packet commands list: https://sourceware.org/gdb/current/onlinedocs/gdb.html/Packets.html#Packets
+  if (packet.empty()) {
+    return {"", HandledPacketType::TYPE_UNKNOWN};
+  }
 
   switch (packet[0]) {
   // Command: $!
@@ -1345,6 +1328,9 @@ GdbServer::HandledPacketType GdbServer::ProcessPacket(const fextl::string& packe
 
 void GdbServer::SendPacketPair(const HandledPacketType& response) {
   std::lock_guard lk(sendMutex);
+  if (!CommsSocket) {
+    return;
+  }
   if (response.TypeResponse == HandledPacketType::TYPE_ACK || response.TypeResponse == HandledPacketType::TYPE_ONLYACK) {
     SendACK(*CommsSocket, false);
   } else if (response.TypeResponse == HandledPacketType::TYPE_NACK || response.TypeResponse == HandledPacketType::TYPE_ONLYNACK) {
@@ -1361,48 +1347,42 @@ void GdbServer::SendPacketPair(const HandledPacketType& response) {
 
 std::pair<fextl::vector<std::byte>::iterator, bool>
 GdbServer::MatchPacket(fextl::vector<std::byte>::iterator begin, fextl::vector<std::byte>::iterator end) {
-  if (CommsBuffer.empty()) {
+  if (CommsBuffer.empty() || end <= CommsBuffer.begin()) {
     return std::make_pair(begin, false);
   }
-  switch ((char)CommsBuffer[0]) {
-  case '+':
-  case '-':
-  case '\x03':
-    // No further data
-    return std::make_pair(std::next(begin), true);
-
-  case '$': {
-    // Message format: $packet-data#checksum, where checksum is a single byte.
-    auto match = std::find(begin, end, (std::byte)'#');
-    if (match == end) {
-      // No match; fetch more data
-      return std::make_pair(end, false);
-    } else if (end - match <= 2) {
-      // Found '#' but missing the checksum bytes
-      return std::make_pair(match, false);
-    } else {
-      return std::make_pair(std::next(match, 3), true);
-    }
-    break;
-  }
-
-  default: ERROR_AND_DIE_FMT("Unexpected character at beginning of GDB packet: {}", CommsBuffer[0]);
-  }
+  const auto Available = static_cast<size_t>(end - CommsBuffer.begin());
+  const auto Match = FEXCore::Utils::GdbServer::MatchGdbPacketFrame(std::span<const std::byte>(CommsBuffer.data(), Available));
+  return std::make_pair(CommsBuffer.begin() + static_cast<ptrdiff_t>(Match.Consumed), Match.Complete);
 }
 
-void GdbServer::HandlePacket(fasio::error ec, size_t BytesInMessage) {
-  if (ec != fasio::error::success || BytesInMessage == 0) {
-    ERROR_AND_DIE_FMT("Failed");
+void GdbServer::HandlePacket(uint64_t Generation, fasio::error ec, size_t BytesInMessage) {
+  if (!FEXCore::Utils::GdbServer::IsCurrentClientGeneration(Generation, CommsGeneration)) {
+    return;
+  }
+
+  if (ec != fasio::error::success || BytesInMessage == 0 || BytesInMessage > CommsBuffer.size()) {
+    std::lock_guard lk(sendMutex);
+    if (FEXCore::Utils::GdbServer::IsCurrentClientGeneration(Generation, CommsGeneration)) {
+      CloseCommsSocketLocked();
+    }
+    CommsBuffer.clear();
+    NoAckMode = false;
+    SettingNoAckMode = false;
+    return;
   }
 
   char c = (char)CommsBuffer[0];
   switch (c) {
   case '$': {
     auto packet = ReadPacket(std::span {CommsBuffer}.subspan(0, BytesInMessage));
-    auto response = ProcessPacket(packet);
+    if (!packet) {
+      SendPacketPair({"", HandledPacketType::TYPE_ONLYNACK});
+      break;
+    }
+    auto response = ProcessPacket(*packet);
     SendPacketPair(response);
     if (response.TypeResponse == HandledPacketType::TYPE_UNKNOWN) {
-      LogMan::Msg::DFmt("Unknown packet {}", packet);
+      LogMan::Msg::DFmt("Unknown packet {}", *packet);
     }
     break;
   }
@@ -1413,7 +1393,9 @@ void GdbServer::HandlePacket(fasio::error ec, size_t BytesInMessage) {
     // NAK, Resend requested
     {
       std::lock_guard lk(sendMutex);
-      SendPacket(*CommsSocket, {});
+      if (CommsSocket) {
+        SendPacket(*CommsSocket, {});
+      }
     }
     break;
   case '\x03': { // ASCII EOT
@@ -1429,10 +1411,15 @@ void GdbServer::HandlePacket(fasio::error ec, size_t BytesInMessage) {
   default: LogMan::Msg::DFmt("GdbServer: Unexpected byte {} ({:02x})", c, c);
   }
 
-  CommsBuffer.erase(CommsBuffer.begin(), CommsBuffer.begin() + BytesInMessage);
+  CommsBuffer.erase(CommsBuffer.begin(), CommsBuffer.begin() + static_cast<ptrdiff_t>(BytesInMessage));
+
+  if (!CommsSocket || !FEXCore::Utils::GdbServer::IsCurrentClientGeneration(Generation, CommsGeneration) ||
+      ShuttingDown.load(std::memory_order_acquire)) {
+    return;
+  }
 
   async_read_until(*CommsSocket, fasio::dynamic_vector_buffer {CommsBuffer}, std::bind_front(&GdbServer::MatchPacket, this),
-                   std::bind_front(&GdbServer::HandlePacket, this));
+                   std::bind_front(&GdbServer::HandlePacket, this, Generation));
 }
 
 
@@ -1444,24 +1431,44 @@ void GdbServer::GdbServerLoop() {
   }
 
   Acceptor->async_accept([this](fasio::error ec, std::optional<fasio::tcp_socket> Socket) {
-    if (ec != fasio::error::success) {
+    if (ec != fasio::error::success || !Socket) {
       // Listen socket error or shutting down
-      if (CommsSocket) {
-        LogMan::Msg::EFmt("[GdbServer] gdbserver shutting down: {}", CommsSocket->FD);
-        close(CommsSocket->FD);
-        CommsSocket.reset();
+      const int AcceptErrno = errno;
+      if (FEXCore::Utils::GdbServer::ShouldContinueAcceptAfterError(
+            ShuttingDown.load(std::memory_order_acquire), ec == fasio::error::eof, AcceptErrno)) {
+        // Transient accept error: keep any active client socket intact and wait for another connection
+        return fasio::post_callback::repeat;
       }
-      // Repeat to wait for another connection
-      return fasio::post_callback::repeat;
+
+      {
+        std::lock_guard lk(sendMutex);
+        if (CommsSocket) {
+          LogMan::Msg::EFmt("[GdbServer] gdbserver closing client socket: {}", CommsSocket->FD);
+          CloseCommsSocketLocked();
+        }
+      }
+      CommsBuffer.clear();
+      NoAckMode = false;
+      SettingNoAckMode = false;
+      return fasio::post_callback::stop_reactor;
     }
 
-    CommsSocket.emplace(*std::move(Socket));
+    uint64_t Generation = 0;
+    {
+      std::lock_guard lk(sendMutex);
+      CloseCommsSocketLocked();
+      CommsSocket.emplace(*std::move(Socket));
+      Generation = ++CommsGeneration;
+    }
+    CommsBuffer.clear();
+    NoAckMode = false;
+    SettingNoAckMode = false;
 
     // Receive packet data
     async_read_until(*CommsSocket, fasio::dynamic_vector_buffer {CommsBuffer}, std::bind_front(&GdbServer::MatchPacket, this),
-                     std::bind_front(&GdbServer::HandlePacket, this));
+                     std::bind_front(&GdbServer::HandlePacket, this, Generation));
 
-    // Repeat to catch disconnect events
+    // Repeat to catch future connections
     return fasio::post_callback::repeat;
   });
 
@@ -1471,10 +1478,9 @@ void GdbServer::GdbServerLoop() {
   Reactor.run();
 
   // Shut down
-  std::lock_guard lk(sendMutex);
-  if (CommsSocket) {
-    close(CommsSocket->FD);
-    CommsSocket.reset();
+  {
+    std::lock_guard lk(sendMutex);
+    CloseCommsSocketLocked();
   }
 
   CloseListenSocket();
@@ -1521,7 +1527,10 @@ void GdbServer::OpenListenSocket() {
 
 void GdbServer::CloseListenSocket() {
   Acceptor.reset();
-  unlink(GdbUnixSocketPath.c_str());
+  if (!GdbUnixSocketPath.empty()) {
+    unlink(GdbUnixSocketPath.c_str());
+    GdbUnixSocketPath.clear();
+  }
 }
 
 #endif

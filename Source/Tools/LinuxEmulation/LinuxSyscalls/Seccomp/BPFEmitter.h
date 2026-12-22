@@ -54,6 +54,8 @@ private:
 
   fextl::unordered_map<uint32_t, ARMEmitter::ForwardLabel> JumpLabels;
   fextl::unordered_map<uint32_t, ARMEmitter::ForwardLabel> ConstPool;
+  ARMEmitter::ForwardLabel DivZeroLabel {};
+  bool HasDivByX {};
 
   using JumpLabelIterator = decltype(JumpLabels)::iterator;
 

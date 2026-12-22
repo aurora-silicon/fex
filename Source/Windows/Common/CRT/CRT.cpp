@@ -16,7 +16,7 @@ __attribute__((section(".CRT$XCZ"))) void (*XCZ)() = nullptr;
 __attribute__((section(".CRT$XDA"))) void (*XDA)() = nullptr;
 __attribute__((section(".CRT$XDZ"))) void (*XDZ)() = nullptr;
 __attribute__((section(".CRT$XLA"))) void (*XLA)(HINSTANCE, DWORD, LPVOID*) = nullptr;
-__attribute__((section(".CRT$XZA"))) void (*XLZ)(HINSTANCE, DWORD, LPVOID*) = nullptr;
+__attribute__((section(".CRT$XLZ"))) void (*XLZ)(HINSTANCE, DWORD, LPVOID*) = nullptr;
 
 uint64_t _tls_index;
 extern void (*__CTOR_LIST__[])();

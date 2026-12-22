@@ -1,6 +1,9 @@
 #include <catch2/catch_all.hpp>
 #include <FEXCore/Utils/Allocator.h>
 
+#include <string>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -189,4 +192,105 @@ TEST_CASE("MadviseDontNeedAlignment") {
   // Accept 64 KiB-aligned ranges (including the 4 MiB CallRetStack).
   CHECK(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K), 0x10000));
   CHECK(IsMadviseDontNeedRangeAligned(reinterpret_cast<const void*>(Aligned64K), 4ULL * 1024 * 1024));
+}
+
+TEST_CASE("DetermineHostVABits aligns probes to 4K, 16K, and 64K host pages") {
+  static size_t ActivePageSize = 0;
+  static size_t ActiveMaxVABits = 0;
+
+  auto StrictKernelProbe = [](void* Addr, size_t Size) -> bool {
+    const uintptr_t UAddr = reinterpret_cast<uintptr_t>(Addr);
+    // Match Linux __get_unmapped_area() + MAP_FIXED_NOREPLACE rules:
+    // address and length must be host-page-aligned and fit below TASK_SIZE.
+    if ((UAddr & (ActivePageSize - 1)) != 0 || Size == 0 || (Size & (ActivePageSize - 1)) != 0) {
+      return false;
+    }
+    const uintptr_t TaskSize = 1ULL << ActiveMaxVABits;
+    return UAddr <= TaskSize - Size;
+  };
+
+  for (size_t PageSize : {4096ULL, 16384ULL, 65536ULL}) {
+    for (size_t MaxVABits : {48ULL, 47ULL, 39ULL}) {
+      ActivePageSize = PageSize;
+      ActiveMaxVABits = MaxVABits;
+      CHECK(FEXCore::Allocator::DetermineHostVABits(PageSize, StrictKernelProbe) == MaxVABits);
+    }
+  }
+
+  CHECK(FEXCore::Allocator::GetHostVABits() >= 36);
+}
+
+TEST_CASE("CollectMemoryGaps handles short and mid-line reads across a pipe") {
+  int PipeFDs[2];
+  REQUIRE(pipe(PipeFDs) == 0);
+
+  const std::string MapsData = "00100000-00102000 r--p 00000000 00:00 0 placeholder\n"
+                               "00200000-00204000 r-xp 00000000 00:00 0 placeholder\n"
+                               "00280000-00290000 rw-p 00000000 00:00 0 placeholder\n";
+
+  std::thread Writer([&]() {
+    // Deliver data in small chunks (much smaller than CollectMemoryGaps's 2048-byte buffer)
+    // to force short POSIX read() returns, including mid-line splits.
+    size_t Offset = 0;
+    while (Offset < MapsData.size()) {
+      const size_t Chunk = std::min<size_t>(17, MapsData.size() - Offset);
+      const ssize_t Written = write(PipeFDs[1], MapsData.data() + Offset, Chunk);
+      if (Written <= 0) {
+        break;
+      }
+      Offset += static_cast<size_t>(Written);
+      usleep(1000);
+    }
+    close(PipeFDs[1]);
+  });
+
+  auto Mappings = FEXCore::Allocator::CollectMemoryGaps(0x0, 0x300000, PipeFDs[0]);
+  close(PipeFDs[0]);
+  Writer.join();
+
+  CHECK_THAT(Mappings, Catch::Matchers::Equals(fextl::vector<MemoryRegion> {
+                         FromTo(0x0, 0x100000),
+                         FromTo(0x102000, 0x200000),
+                         FromTo(0x204000, 0x280000),
+                         FromTo(0x290000, 0x300000),
+                       }));
+}
+
+TEST_CASE("CollectMemoryGaps handles overlong lines without hanging") {
+  int PipeFDs[2];
+  REQUIRE(pipe(PipeFDs) == 0);
+
+  // Two lines exceeding the 2048-byte internal buffer (up to Linux PATH_MAX),
+  // including a final line without a trailing newline. Total size (~9.8 KiB) fits
+  // inside the default 64 KiB Linux pipe buffer without needing a writer thread.
+  const std::string MapsData = "00100000-00102000 r--p 00000000 00:00 0 /" + std::string(2500, 'a') + "\n" +
+                               "00200000-00204000 r-xp 00000000 00:00 0 /" + std::string(4500, 'b') + "\n" +
+                               "00280000-00290000 rw-p 00000000 00:00 0 /" + std::string(2600, 'c');
+
+  REQUIRE(write(PipeFDs[1], MapsData.data(), MapsData.size()) == static_cast<ssize_t>(MapsData.size()));
+  close(PipeFDs[1]);
+
+  pid_t Pid = fork();
+  REQUIRE(Pid >= 0);
+  if (Pid == 0) {
+    alarm(5);
+    auto Mappings = FEXCore::Allocator::CollectMemoryGaps(0x0, 0x300000, PipeFDs[0]);
+    const bool Ok = Mappings.size() == 4 && Mappings[0] == FromTo(0x0, 0x100000) && Mappings[1] == FromTo(0x102000, 0x200000) &&
+                    Mappings[2] == FromTo(0x204000, 0x280000) && Mappings[3] == FromTo(0x290000, 0x300000);
+    _exit(Ok ? 0 : 1);
+  }
+  close(PipeFDs[0]);
+
+  int Status = 0;
+  REQUIRE(waitpid(Pid, &Status, 0) == Pid);
+  CHECK(WIFEXITED(Status));
+  CHECK(WEXITSTATUS(Status) == 0);
+}
+
+TEST_CASE("CollectMemoryGaps handles invalid fd and empty range safely") {
+  auto InvalidFDRegions = FEXCore::Allocator::CollectMemoryGaps(0x1000, 0x3000, -1);
+  CHECK_THAT(InvalidFDRegions, Catch::Matchers::Equals(fextl::vector<MemoryRegion> {FromTo(0x1000, 0x3000)}));
+
+  auto EmptyRange = FEXCore::Allocator::CollectMemoryGaps(0x3000, 0x3000, -1);
+  CHECK(EmptyRange.empty());
 }

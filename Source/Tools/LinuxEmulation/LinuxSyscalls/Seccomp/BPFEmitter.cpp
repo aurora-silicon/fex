@@ -9,12 +9,23 @@ $end_info$
 
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/SeccompBPFValidate.h>
 
+#include <cerrno>
+#include <cstddef>
 #include <linux/bpf_common.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <sys/mman.h>
 
 namespace FEX::HLE {
+static_assert(sizeof(sock_filter) == sizeof(FEXCore::Utils::SeccompBPF::Instruction));
+static_assert(alignof(sock_filter) == alignof(FEXCore::Utils::SeccompBPF::Instruction));
+static_assert(offsetof(sock_filter, code) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, code));
+static_assert(offsetof(sock_filter, jt) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, jt));
+static_assert(offsetof(sock_filter, jf) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, jf));
+static_assert(offsetof(sock_filter, k) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, k));
+static_assert(sizeof(seccomp_data) == FEXCore::Utils::SeccompBPF::SECCOMP_DATA_SIZE);
 
 #define EMIT_INST(x)               \
   do {                             \
@@ -56,7 +67,6 @@ using EmissionErrorCheck = decltype([](uint64_t Result) { return Result != 0; })
 constexpr auto REG_A = ARMEmitter::WReg::w0;
 constexpr auto REG_X = ARMEmitter::WReg::w1;
 constexpr auto REG_TMP = ARMEmitter::WReg::w2;
-constexpr auto REG_TMP2 = ARMEmitter::WReg::w3;
 constexpr auto REG_SECCOMP_DATA = ARMEmitter::XReg::x4;
 
 template<bool CalculateSize>
@@ -74,8 +84,10 @@ uint64_t BPFEmitter::HandleLoad(uint32_t BPFIP, const sock_filter* Inst) {
   }
   case BPF_ABS: {
     // ABS has some restrictions
+    // - Only BPF_LD | BPF_W | BPF_ABS is permitted by Linux seccomp_check_filter()
     // - Must be 4-byte aligned
     // - Must be less than the size of seccomp_data
+    VALIDATE(BPF_CLASS(Inst->code) == BPF_LD);
     const auto Offset = Inst->k;
 
     // Need to be 4-byte aligned.
@@ -134,8 +146,9 @@ uint64_t BPFEmitter::HandleALU(uint32_t BPFIP, const sock_filter* Inst) {
   case BPF_AND:
   case BPF_LSH:
   case BPF_RSH:
-  case BPF_MOD:
   case BPF_XOR: {
+    VALIDATE(FEXCore::Utils::SeccompBPF::ValidateALUConstant(Op, SrcType, Inst->k));
+
     auto SrcReg = REG_X;
     if (SrcType == BPF_K) {
       SrcReg = REG_TMP;
@@ -148,6 +161,10 @@ uint64_t BPFEmitter::HandleALU(uint32_t BPFIP, const sock_filter* Inst) {
     case BPF_SUB: EMIT_INST(sub(ARMEmitter::Size::i32Bit, REG_A, REG_A, SrcReg)); break;
     case BPF_MUL: EMIT_INST(mul(ARMEmitter::Size::i32Bit, REG_A, REG_A, SrcReg)); break;
     case BPF_DIV:
+      if (SrcType == BPF_X) {
+        HasDivByX = true;
+        EMIT_INST((void)cbz(ARMEmitter::Size::i32Bit, REG_X, &DivZeroLabel));
+      }
       // Specifically unsigned.
       EMIT_INST(udiv(ARMEmitter::Size::i32Bit, REG_A, REG_A, SrcReg));
       break;
@@ -155,11 +172,6 @@ uint64_t BPFEmitter::HandleALU(uint32_t BPFIP, const sock_filter* Inst) {
     case BPF_AND: EMIT_INST(and_(ARMEmitter::Size::i32Bit, REG_A, REG_A, SrcReg)); break;
     case BPF_LSH: EMIT_INST(lslv(ARMEmitter::Size::i32Bit, REG_A, REG_A, SrcReg)); break;
     case BPF_RSH: EMIT_INST(lsrv(ARMEmitter::Size::i32Bit, REG_A, REG_A, SrcReg)); break;
-    case BPF_MOD:
-      // Specifically unsigned.
-      EMIT_INST(udiv(ARMEmitter::Size::i32Bit, REG_TMP2, REG_A, SrcReg));
-      EMIT_INST(msub(ARMEmitter::Size::i32Bit, REG_A, REG_TMP2, SrcReg, REG_A));
-      break;
     case BPF_XOR: EMIT_INST(eor(ARMEmitter::Size::i32Bit, REG_A, REG_A, SrcReg)); break;
     default: RETURN_ERROR(-EINVAL);
     }
@@ -190,13 +202,10 @@ uint64_t BPFEmitter::HandleJmp(uint32_t BPFIP, uint32_t NumInst, const sock_filt
     // Only BPF_K supported on JA.
     VALIDATE(SrcType == BPF_K);
 
-    // BPF IP register is effectively only 32-bit. Treat k constant like a signed integer.
-    // This allows it to jump anywhere in the program.
-    // But! Loops are EXPLICITLY disallowed inside of BPF programs.
-    // This is to prevent DOS style attacks through BPF programs.
-    uint64_t Target = BPFIP + Inst->k + 1;
-    // Must not jump past the end.
-    VALIDATE(Target < NumInst);
+    // Classic BPF only allows strictly forward jumps within the filter; compute
+    // in 64-bit unsigned arithmetic so large k values cannot wrap around 2^32.
+    uint32_t Target {};
+    VALIDATE(FEXCore::Utils::SeccompBPF::ValidateJumpAlwaysTarget(BPFIP, NumInst, Inst->k, Target));
 
     JumpLabelIterator TargetLabel {};
 
@@ -217,11 +226,9 @@ uint64_t BPFEmitter::HandleJmp(uint32_t BPFIP, uint32_t NumInst, const sock_filt
       auto Const = ConstPool.try_emplace(Inst->k, ARMEmitter::ForwardLabel {});
       EMIT_INST(ldr(CompareSrcReg, &Const.first->second));
     }
-    uint32_t TargetTrue = BPFIP + Inst->jt + 1;
-    uint32_t TargetFalse = BPFIP + Inst->jf + 1;
-
-    // Must not jump past the end.
-    VALIDATE(TargetTrue < NumInst && TargetFalse < NumInst);
+    uint32_t TargetTrue {};
+    uint32_t TargetFalse {};
+    VALIDATE(FEXCore::Utils::SeccompBPF::ValidateCondJumpTargets(BPFIP, NumInst, Inst->jt, Inst->jf, TargetTrue, TargetFalse));
 
     ARMEmitter::Condition CompareResultOp;
     if (Op == BPF_JEQ) {
@@ -268,7 +275,6 @@ uint64_t BPFEmitter::HandleRet(uint32_t BPFIP, const sock_filter* Inst) {
     EMIT_INST(ldr(ARMEmitter::WReg::w0, &Const.first->second));
     break;
   }
-  case BPF_X: EMIT_INST(mov(ARMEmitter::WReg::w0, REG_X)); break;
   case BPF_A:
     // w0 is already REG_A
     static_assert(REG_A == ARMEmitter::WReg::w0, "This is expected to be the same");
@@ -298,6 +304,12 @@ template<bool CalculateSize, class Pred>
 uint64_t BPFEmitter::HandleEmission(uint32_t flags, const sock_fprog* prog) {
   constexpr Pred PredFunc;
   uint64_t CalculatedSize {};
+  HasDivByX = false;
+  DivZeroLabel = {};
+
+  if (!prog || !prog->filter || prog->len == 0 || BPF_CLASS(prog->filter[prog->len - 1].code) != BPF_RET) {
+    RETURN_ERROR(-EINVAL);
+  }
 
   for (uint32_t i = 0; i < prog->len; ++i) {
     if constexpr (!CalculateSize) {
@@ -348,15 +360,25 @@ uint64_t BPFEmitter::HandleEmission(uint32_t flags, const sock_fprog* prog) {
     HadError = PredFunc(Result);
 
     if (HadError) {
-      if constexpr (!CalculateSize) {
-        // Had error, early return and free the memory.
-        FEXCore::Allocator::munmap(GetBufferBase(), FuncSize);
-      }
+      ConstPool.clear();
+      JumpLabels.clear();
+      HasDivByX = false;
       return Result;
     }
 
     if constexpr (CalculateSize) {
       CalculatedSize += Result;
+    }
+  }
+
+  if (HasDivByX) {
+    // Classic BPF returns 0 (SECCOMP_RET_KILL_THREAD) on runtime division by X == 0.
+    if constexpr (CalculateSize) {
+      CalculatedSize += 8;
+    } else {
+      (void)Bind(&DivZeroLabel);
+      movz(REG_A, 0);
+      ret();
     }
   }
 
@@ -367,6 +389,7 @@ uint64_t BPFEmitter::HandleEmission(uint32_t flags, const sock_fprog* prog) {
     // Size calculation could have added constants and jump labels. Erase them now.
     ConstPool.clear();
     JumpLabels.clear();
+    HasDivByX = false;
 
     return CalculatedSize;
   }
@@ -375,14 +398,31 @@ uint64_t BPFEmitter::HandleEmission(uint32_t flags, const sock_fprog* prog) {
 }
 
 uint64_t BPFEmitter::JITFilter(uint32_t flags, const sock_fprog* prog) {
-  FuncSize = HandleEmission<true, SizeErrorCheck>(flags, prog);
+  Func = nullptr;
+  FuncSize = 0;
+  ConstPool.clear();
+  JumpLabels.clear();
 
-  if (FuncSize == ~0ULL) {
-    // Buffer size calculation found invalid code.
+  if (!prog || !FEXCore::Utils::SeccompBPF::ValidateProgram(
+                   reinterpret_cast<const FEXCore::Utils::SeccompBPF::Instruction*>(prog->filter), prog->len, sizeof(seccomp_data))) {
     return -EINVAL;
   }
 
-  SetBuffer((uint8_t*)FEXCore::Allocator::mmap(nullptr, FuncSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), FuncSize);
+  FuncSize = HandleEmission<true, SizeErrorCheck>(flags, prog);
+
+  if (FuncSize == ~0ULL || FuncSize == 0) {
+    // Buffer size calculation found invalid code.
+    FuncSize = 0;
+    return -EINVAL;
+  }
+
+  void* Buffer = FEXCore::Allocator::mmap(nullptr, FuncSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (!Buffer || Buffer == MAP_FAILED) {
+    FuncSize = 0;
+    return -ENOMEM;
+  }
+
+  SetBuffer(static_cast<uint8_t*>(Buffer), FuncSize);
 
   FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(GetBufferBase()), FuncSize);
 
@@ -391,8 +431,9 @@ uint64_t BPFEmitter::JITFilter(uint32_t flags, const sock_fprog* prog) {
   uint64_t Result = HandleEmission<false, EmissionErrorCheck>(flags, prog);
 
   if (Result != 0) {
-    // Had error, early return and free the memory.
+    // Had error, early return and free the memory once.
     FEXCore::Allocator::munmap(GetBufferBase(), FuncSize);
+    FuncSize = 0;
     return Result;
   }
 
@@ -406,7 +447,14 @@ uint64_t BPFEmitter::JITFilter(uint32_t flags, const sock_fprog* prog) {
   }
 
   ClearICache(CodeBegin, CodeOnlySize);
-  ::mprotect(CodeBegin, AllocationSize(), PROT_READ | PROT_EXEC);
+  if (::mprotect(CodeBegin, AllocationSize(), PROT_READ | PROT_EXEC) != 0) {
+    const int Err = errno;
+    FEXCore::Allocator::munmap(GetBufferBase(), FuncSize);
+    FuncSize = 0;
+    ConstPool.clear();
+    JumpLabels.clear();
+    return Err ? -Err : -EACCES;
+  }
   Func = CodeBegin;
 
   if constexpr (false) {

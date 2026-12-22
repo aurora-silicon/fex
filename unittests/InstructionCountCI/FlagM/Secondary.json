@@ -12,7 +12,7 @@
       "AFP",
       "CSSC"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 68
   },
   "Instructions": {
     "ucomiss xmm0, xmm1": {
@@ -652,26 +652,24 @@
       ]
     },
     "shld ax, bx, 16": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "0x0f 0xac",
       "ExpectedArm64ASM": [
-        "uxth w20, w6",
-        "uxth w21, w4",
-        "orr x26, x20, x21, lsl #16",
+        "uxth w20, w4",
+        "orr x26, x6, x20, lsl #16",
         "cmn wzr, w26, lsl #16",
-        "eor x20, x21, #0x1",
+        "eor x20, x20, #0x1",
         "rmif x20, #63, #nzCv",
         "bfxil x4, x26, #0, #16"
       ]
     },
     "shld ax, bx, 31": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "0x0f 0xac",
       "ExpectedArm64ASM": [
         "uxth w20, w6",
-        "uxth w21, w4",
         "lsr w20, w20, #17",
-        "orr x26, x20, x21, lsl #31",
+        "orr x26, x20, x4, lsl #31",
         "cmn wzr, w26, lsl #16",
         "bfxil x4, x26, #0, #16",
         "cfinv"
@@ -770,21 +768,15 @@
       ]
     },
     "shld ax, bx, cl": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 15,
       "Comment": "0x0f 0xad",
       "ExpectedArm64ASM": [
         "uxth w20, w6",
         "uxth w21, w4",
         "and x22, x7, #0x1f",
-        "mov w23, #0x10",
-        "sub x23, x23, x22",
-        "lsl x24, x21, x22",
-        "lsr w20, w20, w23",
-        "orr x20, x24, x20",
-        "mrs x23, nzcv",
-        "cmp x22, #0x0 (0)",
-        "csel x20, x21, x20, eq",
-        "msr nzcv, x23",
+        "orr x20, x20, x21, lsl #16",
+        "lsl x20, x20, x22",
+        "lsr x20, x20, #16",
         "and w0, w22, #0x1f",
         "cbz w0, #+0x1c",
         "cmn wzr, w20, lsl #16",
@@ -797,54 +789,45 @@
       ]
     },
     "shld eax, ebx, cl": {
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 15,
       "Comment": "0x0f 0xad",
       "ExpectedArm64ASM": [
-        "mov w20, w4",
-        "and x21, x7, #0x1f",
-        "neg x22, x21",
-        "lsl x23, x20, x21",
-        "lsr w22, w6, w22",
-        "orr x22, x23, x22",
-        "mrs x23, nzcv",
-        "cmp x21, #0x0 (0)",
-        "csel x22, x20, x22, eq",
-        "msr nzcv, x23",
-        "and w0, w21, #0x1f",
+        "lsl w20, w4, w7",
+        "mvn w21, w7",
+        "lsr w22, w6, #1",
+        "lsr w21, w22, w21",
+        "orr w20, w20, w21",
+        "and w0, w7, #0x1f",
         "cbz w0, #+0x20",
-        "ands w26, w22, w22",
-        "neg w0, w21",
-        "lsr w0, w20, w0",
+        "ands w26, w20, w20",
+        "neg w0, w7",
+        "lsr w0, w4, w0",
         "mvn x0, x0",
-        "eor w2, w20, w22",
+        "eor w2, w4, w20",
         "rmif x0, #63, #nzCv",
         "rmif x2, #31, #nzcV",
-        "mov w4, w22"
+        "mov x4, x20"
       ]
     },
     "shld rax, rbx, cl": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 15,
       "Comment": "0x0f 0xad",
       "ExpectedArm64ASM": [
-        "and x20, x7, #0x3f",
-        "neg x21, x20",
-        "lsl x22, x4, x20",
-        "lsr x21, x6, x21",
-        "orr x21, x22, x21",
-        "mrs x22, nzcv",
-        "cmp x20, #0x0 (0)",
-        "csel x21, x4, x21, eq",
-        "msr nzcv, x22",
-        "and w0, w20, #0x3f",
+        "lsl x20, x4, x7",
+        "mvn x21, x7",
+        "lsr x22, x6, #1",
+        "lsr x21, x22, x21",
+        "orr x20, x20, x21",
+        "and w0, w7, #0x3f",
         "cbz x0, #+0x20",
-        "ands x26, x21, x21",
-        "neg x0, x20",
+        "ands x26, x20, x20",
+        "neg x0, x7",
         "lsr x0, x4, x0",
         "mvn x0, x0",
-        "eor x2, x4, x21",
+        "eor x2, x4, x20",
         "rmif x0, #63, #nzCv",
         "rmif x2, #63, #nzcV",
-        "mov x4, x21"
+        "mov x4, x20"
       ]
     },
     "bts ax, bx": {
@@ -1096,17 +1079,16 @@
       ]
     },
     "cmpxchg [rcx], bl": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "0x0f 0xb0",
       "ExpectedArm64ASM": [
-        "uxtb x20, w4",
-        "mov w21, w4",
-        "casalb w21, w6, [x7]",
-        "eor x27, x20, x21",
-        "lsl w0, w20, #24",
-        "cmp w0, w21, lsl #24",
-        "sub w26, w20, w21",
-        "bfxil x4, x21, #0, #8"
+        "mov w20, w4",
+        "casalb w20, w6, [x7]",
+        "eor x27, x4, x20",
+        "lsl w0, w4, #24",
+        "cmp w0, w20, lsl #24",
+        "sub w26, w4, w20",
+        "bfxil x4, x20, #0, #8"
       ]
     },
     "cmpxchg ax, bx": {
@@ -1121,17 +1103,16 @@
       ]
     },
     "cmpxchg [rcx], bx": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "0x0f 0xb1",
       "ExpectedArm64ASM": [
-        "uxth x20, w4",
-        "mov w21, w4",
-        "casalh w21, w6, [x7]",
-        "eor x27, x20, x21",
-        "lsl w0, w20, #16",
-        "cmp w0, w21, lsl #16",
-        "sub w26, w20, w21",
-        "bfxil x4, x21, #0, #16"
+        "mov w20, w4",
+        "casalh w20, w6, [x7]",
+        "eor x27, x4, x20",
+        "lsl w0, w4, #16",
+        "cmp w0, w20, lsl #16",
+        "sub w26, w4, w20",
+        "bfxil x4, x20, #0, #16"
       ]
     },
     "cmpxchg eax, ebx": {
@@ -1308,7 +1289,7 @@
       ]
     },
     "btc [rax], bx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": "0x0f 0xbb",
       "ExpectedArm64ASM": [
         "ubfx x20, x6, #0, #3",
@@ -1318,8 +1299,7 @@
         "ldrb w23, [x4, x21, sxtx]",
         "eor x22, x23, x22",
         "strb w22, [x4, x21, sxtx]",
-        "lsr w20, w23, w20",
-        "eor x20, x20, #0x1",
+        "lsr x20, x22, x20",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -1335,7 +1315,7 @@
       ]
     },
     "btc [rax], ebx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": "0x0f 0xbb",
       "ExpectedArm64ASM": [
         "ubfx x20, x6, #0, #3",
@@ -1345,8 +1325,7 @@
         "ldrb w23, [x4, x21, sxtx]",
         "eor x22, x23, x22",
         "strb w22, [x4, x21, sxtx]",
-        "lsr w20, w23, w20",
-        "eor x20, x20, #0x1",
+        "lsr x20, x22, x20",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -1362,7 +1341,7 @@
       ]
     },
     "btc [rax], rbx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": "0x0f 0xbb",
       "ExpectedArm64ASM": [
         "ubfx x20, x6, #0, #3",
@@ -1372,8 +1351,7 @@
         "ldrb w23, [x4, x21, sxtx]",
         "eor x22, x23, x22",
         "strb w22, [x4, x21, sxtx]",
-        "lsr w20, w23, w20",
-        "eor x20, x20, #0x1",
+        "lsr x20, x22, x20",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -1454,51 +1432,46 @@
       ]
     },
     "bsr ax, bx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "0x0f 0xbd",
       "ExpectedArm64ASM": [
-        "mov x0, #0xf",
         "lsl w20, w6, #16",
         "clz w20, w20",
-        "sub x20, x0, x20",
+        "eor w20, w20, #0xf",
         "tst w6, #0xffff",
         "csel x20, x4, x20, eq",
         "bfxil x4, x20, #0, #16"
       ]
     },
     "bsr eax, ebx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x0f 0xbd",
       "ExpectedArm64ASM": [
-        "mov x0, #0x1f",
         "clz w20, w6",
-        "sub x20, x0, x20",
+        "eor w20, w20, #0x1f",
         "tst w6, w6",
         "csel x4, x4, x20, eq"
       ]
     },
     "bsr rax, rbx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x0f 0xbd",
       "ExpectedArm64ASM": [
-        "mov x0, #0x3f",
         "clz x20, x6",
-        "sub x20, x0, x20",
+        "eor x20, x20, #0x3f",
         "tst x6, x6",
         "csel x4, x4, x20, eq"
       ]
     },
     "xadd al, bl": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": "0x0f 0xc0",
       "ExpectedArm64ASM": [
-        "uxtb w20, w4",
-        "uxtb w21, w6",
-        "eor x27, x20, x21",
-        "lsl w0, w20, #24",
-        "cmn w0, w21, lsl #24",
-        "add w26, w20, w21",
-        "bfxil x6, x20, #0, #8",
+        "eor x27, x4, x6",
+        "lsl w0, w4, #24",
+        "cmn w0, w6, lsl #24",
+        "add w26, w4, w6",
+        "bfxil x6, x4, #0, #8",
         "bfxil x4, x26, #0, #8",
         "cfinv"
       ]
@@ -1518,16 +1491,14 @@
       ]
     },
     "xadd ax, bx": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": "0x0f 0xc1",
       "ExpectedArm64ASM": [
-        "uxth w20, w4",
-        "uxth w21, w6",
-        "eor x27, x20, x21",
-        "lsl w0, w20, #16",
-        "cmn w0, w21, lsl #16",
-        "add w26, w20, w21",
-        "bfxil x6, x20, #0, #16",
+        "eor x27, x4, x6",
+        "lsl w0, w4, #16",
+        "cmn w0, w6, lsl #16",
+        "add w26, w4, w6",
+        "bfxil x6, x4, #0, #16",
         "bfxil x4, x26, #0, #16",
         "cfinv"
       ]
@@ -1547,13 +1518,12 @@
       ]
     },
     "xadd eax, ebx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "0x0f 0xc1",
       "ExpectedArm64ASM": [
         "mov w20, w4",
-        "mov w21, w6",
-        "eor x27, x20, x21",
-        "adds w26, w20, w21",
+        "eor x27, x20, x6",
+        "adds w26, w20, w6",
         "cfinv",
         "mov x6, x20",
         "mov x4, x26"

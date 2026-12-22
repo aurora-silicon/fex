@@ -13,7 +13,9 @@
 #include <locale.h>
 #include <wchar.h>
 #include <time.h>
+#include <stdarg.h>
 #include "../Priv.h"
+#include <FEXCore/Utils/WinCRTIOHelpers.h>
 #undef vsprintf
 
 extern "C" int __cdecl vsprintf(char* __restrict__ _Dest, const char* __restrict__ _Format, va_list _Args) __MINGW_ATTRIB_DEPRECATED_SEC_WARN;
@@ -116,12 +118,13 @@ DLLEXPORT_FUNC(size_t, _strftime_l,
 }
 
 int vsnprintf(char* __restrict__ Dest, size_t Count, const char* __restrict__ Format, va_list Args) {
-  int ret = _vsnprintf(Dest, Count, Format, Args);
-  if (ret == -1) {
-    Dest[Count - 1] = '\0';
-    return _vsnprintf(nullptr, 0, Format, Args);
-  }
-  return ret;
+  va_list ArgsCopy;
+  va_copy(ArgsCopy, Args);
+  const int Ret = FEXCore::WinCRTIO::SafeVsnprintfAdapter(
+    Dest, Count, [&](char* Buf, size_t Size) { return _vsnprintf(Buf, Size, Format, Args); },
+    [&]() { return _vscprintf(Format, ArgsCopy); });
+  va_end(ArgsCopy);
+  return Ret;
 }
 
 int snprintf(char* stream, size_t n, const char* format, ...) {

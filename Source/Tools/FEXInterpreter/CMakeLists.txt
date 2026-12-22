@@ -27,6 +27,10 @@ target_compile_options(FEX PRIVATE ${FEX_TUNE_COMPILE_FLAGS})
 
 LinkerGC(FEX)
 
+if (TARGET GuestCompat)
+  add_dependencies(FEX GuestCompat)
+endif()
+
 install(TARGETS FEX RUNTIME
     DESTINATION bin
     COMPONENT Runtime)

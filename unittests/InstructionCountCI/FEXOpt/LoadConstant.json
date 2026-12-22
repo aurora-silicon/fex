@@ -1,0 +1,188 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "AFP",
+      "SVE128",
+      "SVE256",
+      "I8MM",
+      "DOTPROD",
+      "RPRES"
+    ],
+    "BinaryCacheVersion": 68
+  },
+  "Comment": [
+    "Verifies optimal ARM64 constant materialization in Arm64Emitter::LoadConstant:",
+    "shifted movn (32-bit and 64-bit), general movn+movk, and 2/3-instruction orr+movk."
+  ],
+  "Instructions": {
+    "32-bit shifted movn (FLT_MAX)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov eax, 0x7f7fffff"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x7f7fffff"
+      ]
+    },
+    "32-bit shifted movn (0x1234ffff)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov eax, 0x1234ffff"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x1234ffff"
+      ]
+    },
+    "64-bit shifted movn lsl #16": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov rax, 0xffffffff1234ffff"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0xffffffff1234ffff"
+      ]
+    },
+    "64-bit shifted movn lsl #32": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov rax, 0xffff1234ffffffff"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0xffff1234ffffffff"
+      ]
+    },
+    "64-bit shifted movn lsl #48 (DBL_MAX)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov rax, 0x7fefffffffffffff"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0x7fefffffffffffff"
+      ]
+    },
+    "64-bit movn + movk split 0xFFFF chunks": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, 0xffff1234ffff5678"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0xffffffffffff5678",
+        "movk x4, #0x1234, lsl #32"
+      ]
+    },
+    "64-bit movn + movk low and high 0xFFFF chunks": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, 0x1234ffff5678ffff"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0xffffffff5678ffff",
+        "movk x4, #0x1234, lsl #48"
+      ]
+    },
+    "64-bit movn + movk mixed zero and two 0xFFFF chunks": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, 0x0000ffffffff1234"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0xffffffffffff1234",
+        "movk x4, #0x0, lsl #48"
+      ]
+    },
+    "64-bit orr + movk contiguous bitmask plus 1 chunk": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, 0x7fffffffffff1234"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0xffffffffffff1234",
+        "movk x4, #0x7fff, lsl #48"
+      ]
+    },
+    "64-bit orr + movk SWAR repeated byte mask plus 1 chunk": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, 0x0101010101010100"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0x101010101010101",
+        "movk x4, #0x100"
+      ]
+    },
+    "64-bit orr + movk 3-chunk bitmask plus 1 chunk": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, 0x123400007fffffff"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0x7fffffff",
+        "movk x4, #0x1234, lsl #48"
+      ]
+    },
+    "64-bit movn + 2*movk single 0xFFFF chunk": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rax, 0xffff123456789abc"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0xffffffffffff9abc",
+        "movk x4, #0x5678, lsl #16",
+        "movk x4, #0x1234, lsl #32"
+      ]
+    },
+    "64-bit orr + 2*movk contiguous bitmask plus 2 chunks": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rax, 0x7fffffff12345678"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0xffffffffffff5678",
+        "movk x4, #0x1234, lsl #16",
+        "movk x4, #0x7fff, lsl #48"
+      ]
+    },
+    "64-bit orr + 2*movk wrapped bitmask plus 2 chunks": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rax, 0xff00123400ff5678"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0xff00000000ffffff",
+        "movk x4, #0x5678",
+        "movk x4, #0x1234, lsl #32"
+      ]
+    },
+    "64-bit orr + 2*movk repeated 32-bit SWAR plus 2 chunks": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rax, 0x0101010112345678"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, #0x101010101010101",
+        "movk x4, #0x5678",
+        "movk x4, #0x1234, lsl #16"
+      ]
+    }
+  }
+}

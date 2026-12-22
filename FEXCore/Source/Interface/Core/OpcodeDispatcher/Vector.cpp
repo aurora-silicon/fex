@@ -742,16 +742,14 @@ void OpDispatchBuilder::MOVMSKOp(OpcodeArgs, IR::OpSize ElementSize) {
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
   const auto F32Handler = [this](Ref Input, OpSize VecSize) {
-    // Shift all the sign bits to the bottom of their respective elements.
-    Input = _VUShrI(VecSize, OpSize::i32Bit, Input, 31);
-    // Load the specific 128-bit movmskps shift elements operator.
-    auto ConstantUSHL = LoadAndCacheNamedVectorConstant(VecSize, NAMED_VECTOR_MOVMSKPS_SHIFT);
-    // Shift the sign bits in to specific locations.
-    Input = _VUShl(VecSize, OpSize::i32Bit, Input, ConstantUSHL, false);
-    // Add across the vector so the sign bits will end up in bits [3:0]
-    Input = _VAddV(VecSize, OpSize::i32Bit, Input);
-    // Extract to a GPR.
-    return _VExtractToGPR(VecSize, OpSize::i32Bit, Input, 0);
+    // UnZip2 the 4 upper 16-bit halves into the lower 64 bits so the 4 sign
+    // bits sit at positions 15, 31, 47, 63, then isolate and fold in a GPR.
+    Input = _VUnZip2(VecSize, OpSize::i16Bit, Input, Input);
+    Ref GPR = _VExtractToGPR(VecSize, OpSize::i64Bit, Input, 0);
+    GPR = _And(OpSize::i64Bit, GPR, Constant(0x8000'8000'8000'8000ULL));
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 15);
+    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 30);
+    return _Bfe(OpSize::i64Bit, 4, 15, GPR);
   };
 
   const auto F64Handler = [this](Ref Input, OpSize VecSize) {
@@ -934,8 +932,36 @@ Ref OpDispatchBuilder::PShufWLane(IR::OpSize Size, FEXCore::IR::IndexNamedVector
   const bool Is128BitLane = Size == OpSize::i128Bit;
   const auto NumElements = IR::NumElements(Size, IR::OpSize::i16Bit);
   const auto HalfNumElements = NumElements >> 1;
+  const auto Base = LowLane ? 0U : HalfNumElements;
 
-  // TODO: There can be more optimized copies here.
+  // Combine a 128-bit vector whose low and high 64-bit halves are identical
+  // with the untouched half of IncomingLane.
+  const auto MergeDup = [&](Ref Dup) -> Ref {
+    if (!Is128BitLane) {
+      return Dup;
+    }
+    if (LowLane) {
+      // DUP goes low, Source goes high.
+      return _VTrn2(Size, OpSize::i64Bit, Dup, IncomingLane);
+    }
+    // Source goes low, DUP goes high.
+    return _VTrn(Size, OpSize::i64Bit, IncomingLane, Dup);
+  };
+
+  // Combine a permuted 128-bit vector whose matching 64-bit half holds the
+  // shuffled elements with the untouched half of IncomingLane.
+  // Keeping IncomingLane as DestVector emits 2 instructions for in-place
+  // Dst == Src (including the high lane of 256-bit AVX128) and 3 for Dst != Src.
+  const auto MergeHalf = [&](Ref Perm) -> Ref {
+    if (!Is128BitLane) {
+      return Perm;
+    }
+    if (LowLane) {
+      return _VInsElement(Size, OpSize::i64Bit, 0, 0, IncomingLane, Perm);
+    }
+    return _VInsElement(Size, OpSize::i64Bit, 1, 1, IncomingLane, Perm);
+  };
+
   switch (Shuffle) {
   case IdentityCopy: {
     // Special case identity copy.
@@ -946,21 +972,68 @@ Ref OpDispatchBuilder::PShufWLane(IR::OpSize Size, FEXCore::IR::IndexNamedVector
   case 0b10'10'10'10:
   case 0b11'11'11'11: {
     // Special case element duplicate and broadcast to low or high 64-bits.
-    Ref Dup = _VDupElement(Size, OpSize::i16Bit, IncomingLane, (LowLane ? 0 : HalfNumElements) + (Shuffle & 0b11));
-    if (Is128BitLane) {
-      if (LowLane) {
-        // DUP goes low.
-        // Source goes high.
-        Dup = _VTrn2(Size, OpSize::i64Bit, Dup, IncomingLane);
-      } else {
-        // DUP goes high.
-        // Source goes low.
-        Dup = _VTrn(Size, OpSize::i64Bit, IncomingLane, Dup);
-      }
-    }
-
-    return Dup;
+    Ref Dup = _VDupElement(Size, OpSize::i16Bit, IncomingLane, Base + (Shuffle & 0b11));
+    return MergeDup(Dup);
   }
+  case 0b01'00'01'00:
+  case 0b11'10'11'10: {
+    // Duplicate low or high 32-bit pair across the 64-bit half.
+    const auto PairIdx = (LowLane ? 0U : 2U) + (Shuffle == 0b11'10'11'10 ? 1U : 0U);
+    Ref Dup = _VDupElement(Size, OpSize::i32Bit, IncomingLane, PairIdx);
+    return MergeDup(Dup);
+  }
+  case 0b10'11'00'01: {
+    // Swap adjacent 16-bit elements within each 32-bit word: [w1, w0, w3, w2].
+    return MergeHalf(_VRev32(Size, OpSize::i16Bit, IncomingLane));
+  }
+  case 0b00'01'10'11: {
+    // Reverse all four 16-bit elements within the 64-bit half: [w3, w2, w1, w0].
+    return MergeHalf(_VRev64(Size, OpSize::i16Bit, IncomingLane));
+  }
+  case 0b01'00'11'10: {
+    // Swap the two 32-bit halves within the 64-bit half: [w2, w3, w0, w1].
+    return MergeHalf(_VRev64(Size, OpSize::i32Bit, IncomingLane));
+  }
+  case 0b01'01'00'00: {
+    // Duplicate lower two 16-bit elements: [w0, w0, w1, w1].
+    if (LowLane) {
+      return MergeHalf(_VZip(Size, OpSize::i16Bit, IncomingLane, IncomingLane));
+    }
+    Ref Zip = _VZip2(Size, OpSize::i16Bit, IncomingLane, IncomingLane);
+    return _VTrn(Size, OpSize::i64Bit, IncomingLane, Zip);
+  }
+  case 0b11'11'10'10: {
+    // Duplicate upper two 16-bit elements: [w2, w2, w3, w3].
+    if (LowLane) {
+      if (!Is128BitLane) {
+        return _VZip2(Size, OpSize::i16Bit, IncomingLane, IncomingLane);
+      }
+      Ref Zip = _VZip(Size, OpSize::i16Bit, IncomingLane, IncomingLane);
+      return _VTrn2(Size, OpSize::i64Bit, Zip, IncomingLane);
+    }
+    return MergeHalf(_VZip2(Size, OpSize::i16Bit, IncomingLane, IncomingLane));
+  }
+  case 0b10'10'00'00: {
+    // Duplicate even 16-bit elements: [w0, w0, w2, w2].
+    return MergeHalf(_VTrn(Size, OpSize::i16Bit, IncomingLane, IncomingLane));
+  }
+  case 0b11'11'01'01: {
+    // Duplicate odd 16-bit elements: [w1, w1, w3, w3].
+    return MergeHalf(_VTrn2(Size, OpSize::i16Bit, IncomingLane, IncomingLane));
+  }
+  // Single-element self-inserts (3 of 4 lanes are identity).
+  case 0b11'10'01'01:
+  case 0b11'10'01'10:
+  case 0b11'10'01'11: return _VInsElement(Size, OpSize::i16Bit, Base + 0, Base + (Shuffle & 0b11), IncomingLane, IncomingLane);
+  case 0b11'10'00'00:
+  case 0b11'10'10'00:
+  case 0b11'10'11'00: return _VInsElement(Size, OpSize::i16Bit, Base + 1, Base + ((Shuffle >> 2) & 0b11), IncomingLane, IncomingLane);
+  case 0b11'00'01'00:
+  case 0b11'01'01'00:
+  case 0b11'11'01'00: return _VInsElement(Size, OpSize::i16Bit, Base + 2, Base + ((Shuffle >> 4) & 0b11), IncomingLane, IncomingLane);
+  case 0b00'10'01'00:
+  case 0b01'10'01'00:
+  case 0b10'10'01'00: return _VInsElement(Size, OpSize::i16Bit, Base + 3, Base + ((Shuffle >> 6) & 0b11), IncomingLane, IncomingLane);
   default: {
     // PSHUFLW needs to scale index by 16.
     // PSHUFHW needs to scale index by 16.
@@ -1953,6 +2026,76 @@ Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Re
         // Lower 32-bit elements inverted, Top 64-bits inserted
         auto RevLHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, LHS);
         return _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, RevLHS, RHS);
+      }
+      case 0b01'00'10'11: {
+        // Upper 32-bit elements of LHS inverted, low 64-bits of RHS inserted: [a3, a2, b0, b1]
+        auto RevLHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, LHS);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RevLHS, 8);
+      }
+      case 0b11'10'10'11: {
+        // Upper 32-bit elements of LHS inverted, high 64-bits of RHS inserted: [a3, a2, b2, b3]
+        auto RevLHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, LHS);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, RevLHS, RHS);
+      }
+      case 0b00'01'01'00: {
+        // Low 64-bits of LHS, lower 32-bit elements of RHS inverted: [a0, a1, b1, b0]
+        auto RevRHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, RHS);
+        return _VZip(OpSize::i128Bit, OpSize::i64Bit, LHS, RevRHS);
+      }
+      case 0b00'01'11'10: {
+        // High 64-bits of LHS, lower 32-bit elements of RHS inverted: [a2, a3, b1, b0]
+        auto RevRHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, RHS);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, RevRHS, LHS, 8);
+      }
+      case 0b10'11'01'00: {
+        // Low 64-bits of LHS, upper 32-bit elements of RHS inverted: [a0, a1, b3, b2]
+        auto RevRHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, RHS);
+        return _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, LHS, RevRHS);
+      }
+      case 0b10'11'11'10: {
+        // High 64-bits of LHS, upper 32-bit elements of RHS inverted: [a2, a3, b3, b2]
+        auto RevRHS = _VRev64(OpSize::i128Bit, OpSize::i32Bit, RHS);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, LHS, RevRHS);
+      }
+      case 0b01'00'10'01: {
+        // Middle 64-bits of LHS, low 64-bits of RHS: [a1, a2, b0, b1]
+        auto ExtLHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, LHS, LHS, 4);
+        return _VZip(OpSize::i128Bit, OpSize::i64Bit, ExtLHS, RHS);
+      }
+      case 0b11'10'10'01: {
+        // Middle 64-bits of LHS, high 64-bits of RHS: [a1, a2, b2, b3]
+        auto ExtLHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, LHS, LHS, 12);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, ExtLHS, RHS);
+      }
+      case 0b01'00'00'11: {
+        // Wrapped outer elements of LHS, low 64-bits of RHS: [a3, a0, b0, b1]
+        auto ExtLHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, LHS, LHS, 4);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, ExtLHS, 8);
+      }
+      case 0b11'10'00'11: {
+        // Wrapped outer elements of LHS, high 64-bits of RHS: [a3, a0, b2, b3]
+        auto ExtLHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, LHS, LHS, 4);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, ExtLHS, RHS);
+      }
+      case 0b10'01'01'00: {
+        // Low 64-bits of LHS, middle 64-bits of RHS: [a0, a1, b1, b2]
+        auto ExtRHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RHS, 4);
+        return _VZip(OpSize::i128Bit, OpSize::i64Bit, LHS, ExtRHS);
+      }
+      case 0b10'01'11'10: {
+        // High 64-bits of LHS, middle 64-bits of RHS: [a2, a3, b1, b2]
+        auto ExtRHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RHS, 4);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, ExtRHS, LHS, 8);
+      }
+      case 0b00'11'01'00: {
+        // Low 64-bits of LHS, wrapped outer elements of RHS: [a0, a1, b3, b0]
+        auto ExtRHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RHS, 12);
+        return _VZip(OpSize::i128Bit, OpSize::i64Bit, LHS, ExtRHS);
+      }
+      case 0b00'11'11'10: {
+        // High 64-bits of LHS, wrapped outer elements of RHS: [a2, a3, b3, b0]
+        auto ExtRHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RHS, 4);
+        return _VZip2(OpSize::i128Bit, OpSize::i64Bit, LHS, ExtRHS);
       }
       case 0b00'00'00'00:
       case 0b00'00'01'01:
@@ -4320,14 +4463,12 @@ Ref OpDispatchBuilder::VectorBlendImpl(OpSize Size, IR::OpSize ElementSize, Ref 
       auto ConstantSwizzle = LoadAndCacheNamedVectorConstant(Size, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_0110B);
       return _VTBX1(Size, Src1, Src2, ConstantSwizzle);
     }
-    case 0b0111: {
+    case 0b0111:
       // Dest[31:0]   = Src2[31:0]
       // Dest[63:32]  = Src2[63:32]
       // Dest[95:64]  = Src2[95:64]
       // Dest[127:96] = Src1[127:96]
-      auto ConstantSwizzle = LoadAndCacheNamedVectorConstant(Size, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_0111B);
-      return _VTBX1(Size, Src1, Src2, ConstantSwizzle);
-    }
+      return _VInsElement(Size, ElementSize, 3, 3, Src2, Src1);
     case 0b1000:
       // Dest[31:0]   = Src1[31:0]
       // Dest[63:32]  = Src1[63:32]
@@ -4352,36 +4493,30 @@ Ref OpDispatchBuilder::VectorBlendImpl(OpSize Size, IR::OpSize ElementSize, Ref 
       auto Temp = _VRev64(Size, OpSize::i32Bit, Src1);
       return _VTrn2(Size, ElementSize, Temp, Src2);
     }
-    case 0b1011: {
+    case 0b1011:
       // Dest[31:0]   = Src2[31:0]
       // Dest[63:32]  = Src2[63:32]
       // Dest[95:64]  = Src1[95:64]
       // Dest[127:96] = Src2[127:96]
-      auto ConstantSwizzle = LoadAndCacheNamedVectorConstant(Size, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_1011B);
-      return _VTBX1(Size, Src1, Src2, ConstantSwizzle);
-    }
+      return _VInsElement(Size, ElementSize, 2, 2, Src2, Src1);
     case 0b1100:
       // Dest[31:0]   = Src1[31:0]
       // Dest[63:32]  = Src1[63:32]
       // Dest[95:64]  = Src2[95:64]
       // Dest[127:96] = Src2[127:96]
       return _VInsElement(Size, OpSize::i64Bit, 1, 1, Src1, Src2);
-    case 0b1101: {
+    case 0b1101:
       // Dest[31:0]   = Src2[31:0]
       // Dest[63:32]  = Src1[63:32]
       // Dest[95:64]  = Src2[95:64]
       // Dest[127:96] = Src2[127:96]
-      auto ConstantSwizzle = LoadAndCacheNamedVectorConstant(Size, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_1101B);
-      return _VTBX1(Size, Src1, Src2, ConstantSwizzle);
-    }
-    case 0b1110: {
+      return _VInsElement(Size, ElementSize, 1, 1, Src2, Src1);
+    case 0b1110:
       // Dest[31:0]   = Src1[31:0]
       // Dest[63:32]  = Src2[63:32]
       // Dest[95:64]  = Src2[95:64]
       // Dest[127:96] = Src2[127:96]
-      auto ConstantSwizzle = LoadAndCacheNamedVectorConstant(Size, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_1110B);
-      return _VTBX1(Size, Src1, Src2, ConstantSwizzle);
-    }
+      return _VInsElement(Size, ElementSize, 0, 0, Src2, Src1);
     case 0b1111:
       // Dest[31:0]   = Src2[31:0]
       // Dest[63:32]  = Src2[63:32]
@@ -4488,6 +4623,22 @@ Ref OpDispatchBuilder::VectorBlendImpl(OpSize Size, IR::OpSize ElementSize, Ref 
     case 0b1'1'1'1'1'0'0'0: {
       auto Tmp = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src2, 6);
       return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Tmp, Tmp, 10);
+    }
+    case 0b0'1'0'1'0'1'0'1: {
+      auto Tmp = _VRev32(Size, OpSize::i16Bit, Src2);
+      return _VTrn2(Size, OpSize::i16Bit, Tmp, Src1);
+    }
+    case 0b1'0'1'0'1'0'1'0: {
+      auto Tmp = _VRev32(Size, OpSize::i16Bit, Src1);
+      return _VTrn2(Size, OpSize::i16Bit, Tmp, Src2);
+    }
+    case 0b0'0'1'1'0'0'1'1: {
+      auto Tmp = _VRev64(Size, OpSize::i32Bit, Src2);
+      return _VTrn2(Size, OpSize::i32Bit, Tmp, Src1);
+    }
+    case 0b1'1'0'0'1'1'0'0: {
+      auto Tmp = _VRev64(Size, OpSize::i32Bit, Src1);
+      return _VTrn2(Size, OpSize::i32Bit, Tmp, Src2);
     }
     default: break;
     }
@@ -5395,38 +5546,80 @@ Ref OpDispatchBuilder::VBLENDOpImpl(IR::OpSize VecSize, IR::OpSize ElementSize, 
 
   const auto ElementsPerLane = uint32_t(IR::NumElements(OpSize::i128Bit, ElementSize));
   const auto Mask = (1U << ElementsPerLane) - 1;
+  const auto MaskedSelector = static_cast<uint8_t>(Selector & Mask);
 
-  // Now, we determine which mask portion has the higher population count.
-  // we use this to determine which source we use as the base to insert into.
-  //
-  // For example each bit in a mask that is set means that element in Src2
-  // will be inserted into the destination. If that bit is not set, then it's
-  // the element in Src1 that will be inserted instead.
-  //
-  // If we have more bits incoming from a particular source, then we can reappropriate
-  // that source as the destination and only perform inserts from the other source
-  // where necessary, which reduces the overall amount of element insertions that
-  // need to take place.
-  //
-  // In the event we tie, then we can just use Src1 and only perform incoming insertions
-  // that come from Src2.
-  const auto NumSrc2Bits = uint32_t(std::popcount(Selector & Mask));
+  if (MaskedSelector == 0) {
+    // 128-bit VEX blend instructions must zero the upper 128 bits of YMM.
+    return _VMov(OpSize::i128Bit, Src1);
+  }
+  if (MaskedSelector == Mask) {
+    return _VMov(OpSize::i128Bit, Src2);
+  }
+
+  if (ElementSize == OpSize::i64Bit) {
+    return VectorBlendImpl(OpSize::i128Bit, ElementSize, Src1, Src2, MaskedSelector);
+  }
+
+  if (ElementSize == OpSize::i32Bit) {
+    switch (MaskedSelector) {
+    case 0b0110:
+    case 0b1001:
+      // Keep the register-only two-insert path rather than loading a constant table + VTBX1.
+      break;
+    default: return VectorBlendImpl(OpSize::i128Bit, ElementSize, Src1, Src2, MaskedSelector);
+    }
+  } else if (ElementSize == OpSize::i16Bit) {
+    switch (MaskedSelector) {
+    case 0b0000'0011:
+    case 0b0000'1100:
+    case 0b0011'0000:
+    case 0b1100'0000:
+    case 0b1111'1100:
+    case 0b1111'0011:
+    case 0b1100'1111:
+    case 0b0011'1111:
+    case 0b0000'1111:
+    case 0b1111'0000:
+    case 0b0000'0111:
+    case 0b0001'1111:
+    case 0b1110'0000:
+    case 0b1111'1000:
+    case 0b0101'0101:
+    case 0b1010'1010:
+    case 0b0011'0011:
+    case 0b1100'1100: return VectorBlendImpl(OpSize::i128Bit, ElementSize, Src1, Src2, MaskedSelector);
+    default: break;
+    }
+  }
+
+  // Determine which mask portion has the higher population count so we use
+  // that source as the base and insert only the differing elements from the other.
+  const auto NumSrc2Bits = uint32_t(std::popcount(MaskedSelector));
   const auto NumSrc1Bits = ElementsPerLane - NumSrc2Bits;
   const auto IsUsingSrc1 = NumSrc1Bits >= NumSrc2Bits;
   Ref Result = IsUsingSrc1 ? Src1 : Src2;
   Ref Source = IsUsingSrc1 ? Src2 : Src1;
+  const uint32_t DiffMask = IsUsingSrc1 ? MaskedSelector : (~MaskedSelector & Mask);
 
-  const auto NumElements = IR::NumElements(VecSize, ElementSize);
-  for (int i = 0; i < NumElements; i++) {
-    const auto SelectorIndex = (Selector >> i) & 1;
-    if (IsUsingSrc1 && SelectorIndex == 0) {
-      continue;
+  if (ElementSize == OpSize::i16Bit) {
+    for (int i = 0; i < 8;) {
+      if ((i & 1) == 0 && ((DiffMask >> i) & 0b11U) == 0b11U) {
+        Result = _VInsElement(VecSize, OpSize::i32Bit, i / 2, i / 2, Result, Source);
+        i += 2;
+      } else {
+        if ((DiffMask >> i) & 1U) {
+          Result = _VInsElement(VecSize, OpSize::i16Bit, i, i, Result, Source);
+        }
+        ++i;
+      }
     }
-    if (!IsUsingSrc1 && SelectorIndex != 0) {
-      continue;
-    }
+    return Result;
+  }
 
-    Result = _VInsElement(VecSize, ElementSize, i, i, Result, Source);
+  for (int i = 0; i < int(ElementsPerLane); i++) {
+    if ((DiffMask >> i) & 1U) {
+      Result = _VInsElement(VecSize, ElementSize, i, i, Result, Source);
+    }
   }
 
   return Result;

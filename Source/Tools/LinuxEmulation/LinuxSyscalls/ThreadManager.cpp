@@ -8,9 +8,12 @@
 
 #include <FEXHeaderUtils/Syscalls.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/CallRetStackLayout.h>
 #include <FEXCore/Utils/Profiler.h>
+#include <FEXCore/Utils/ThreadManagerHelpers.h>
 #include <FEXCore/fextl/fmt.h>
 
+#include <cerrno>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/stat.h>
@@ -33,8 +36,8 @@ void ThreadManager::StatAlloc::Initialize() {
   if (fd == -1) {
     return;
   }
-  CurrentSize = sysconf(_SC_PAGESIZE);
-  CurrentSize = CurrentSize > 0 ? CurrentSize : FEXCore::Utils::FEX_PAGE_SIZE;
+  CurrentSize = FEXCore::Utils::ThreadManager::NormalizeStatAllocPageSize(sysconf(_SC_PAGESIZE), FEXCore::Utils::FEX_PAGE_SIZE,
+                                                                          MAX_STATS_SIZE);
 
   if (ftruncate(fd, CurrentSize) == -1) {
     LogMan::Msg::EFmt("[StatAlloc] ftruncate failed");
@@ -71,8 +74,8 @@ err:
 }
 
 uint32_t ThreadManager::StatAlloc::FrontendAllocateSlots(uint32_t NewSize) {
-  if (CurrentSize == MAX_STATS_SIZE) {
-    // Allocator has reached maximum slots. We can't allocate anymore.
+  if (!FEXCore::Utils::ThreadManager::CanGrowStatAlloc(Base, CurrentSize, MAX_STATS_SIZE)) {
+    // Allocator wasn't initialized or has reached maximum slots. We can't allocate anymore.
     // New threads won't get stats.
     return CurrentSize;
   }
@@ -116,6 +119,9 @@ void ThreadManager::StatAlloc::DeallocateSlot(FEXCore::SHMStats::ThreadStats* Al
 }
 
 void ThreadManager::StatAlloc::CleanupForExit() {
+  if (!ProfileStats()) {
+    return;
+  }
   shm_unlink(fextl::fmt::format("fex-{}-stats", ::getpid()).c_str());
 }
 
@@ -140,7 +146,9 @@ void ThreadManager::StatAlloc::UnlockAfterFork(FEXCore::Core::InternalThreadStat
 
   // shm_memory ownership is retained by the parent process, so the child must replace it with its own one.
   // Otherwise this process will keep reporting in the original parent thread's stats region.
-  FEXCore::Allocator::munmap(Base, MAX_STATS_SIZE);
+  if (Base != nullptr) {
+    FEXCore::Allocator::munmap(Base, MAX_STATS_SIZE);
+  }
   Base = nullptr;
   CurrentSize = 0;
   Head = nullptr;
@@ -167,8 +175,6 @@ void ThreadManager::SetThreadName(const char* name) {
   pthread_setname_np(pthread_self(), name);
 }
 
-constexpr size_t CALLRET_STACK_ALLOC_SIZE = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE;
-
 FEX::HLE::ThreadStateObject*
 ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint64_t ParentTID, FEX::HLE::ThreadStateObject* InheritThread) {
   auto ThreadStateObject = new FEX::HLE::ThreadStateObject;
@@ -181,19 +187,27 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
   ThreadStateObject->Thread = CTX->CreateThread(NewThreadState);
   auto Frame = ThreadStateObject->Thread->CurrentFrame;
 
-  // Allocate the call-ret stack with guard pages on both sides
-  auto AllocBase =
-    reinterpret_cast<uint64_t>(FEXCore::Allocator::mmap(nullptr, CALLRET_STACK_ALLOC_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  const size_t GuardSize = FEXCore::Utils::GetCallRetStackGuardSize();
+  const size_t AllocSize = FEXCore::Utils::ComputeCallRetStackAllocSize(GuardSize);
 
-  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", reinterpret_cast<void*>(AllocBase), CALLRET_STACK_ALLOC_SIZE);
+  // Allocate the call-ret stack with host-page-aligned guard pages on both sides
+  void* AllocPtr = FEXCore::Allocator::mmap(nullptr, AllocSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  LOGMAN_THROW_A_FMT(AllocPtr != MAP_FAILED, "Failed to mmap call-ret stack (size=0x{:x}, errno={})", AllocSize, errno);
+  const auto AllocBase = reinterpret_cast<uint64_t>(AllocPtr);
+
+  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", AllocPtr, AllocSize);
 
   // Disable HUGEPAGE on callret stacks.
-  FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<void*>(AllocBase), CALLRET_STACK_ALLOC_SIZE, FEXCore::Allocator::THPControl::Disable);
+  FEXCore::Allocator::VirtualTHPControl(AllocPtr, AllocSize, FEXCore::Allocator::THPControl::Disable);
 
-  // Set the base used for invalidation to the start past the guard pages
-  ThreadStateObject->Thread->CallRetStackBase = reinterpret_cast<void*>(AllocBase + FEXCore::Utils::FEX_PAGE_SIZE);
-  ::mprotect(ThreadStateObject->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, PROT_READ | PROT_WRITE);
-  Frame->State.callret_sp = ThreadStateObject->GetCallRetStackInfo().DefaultLocation;
+  // Set the base used for invalidation to the start past the lower guard page
+  const auto Layout = FEXCore::Utils::ComputeCallRetStackLayout(AllocBase, GuardSize);
+  ThreadStateObject->CallRetStackGuardSize = Layout.GuardSize;
+  ThreadStateObject->Thread->CallRetStackBase = reinterpret_cast<void*>(Layout.StackBase);
+  const int ProtectRes = ::mprotect(ThreadStateObject->Thread->CallRetStackBase, Layout.StackSize, PROT_READ | PROT_WRITE);
+  LOGMAN_THROW_A_FMT(ProtectRes == 0, "Failed to mprotect call-ret stack (base=0x{:x}, size=0x{:x}, errno={})", Layout.StackBase,
+                     Layout.StackSize, errno);
+  Frame->State.callret_sp = Layout.DefaultLocation;
 
   ThreadStateObject->Thread->FrontendPtr = ThreadStateObject;
   if (ProfileStats()) {
@@ -210,14 +224,24 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
     // They are then forked from the parent thread.
     static_assert(sizeof(ThreadStateObject->gdt) == (8 * 32));
     memcpy(ThreadStateObject->gdt, InheritThread->gdt, sizeof(ThreadStateObject->gdt));
-    if (InheritThread->ldt_entry_count) {
-      const auto new_ldt_size = InheritThread->ldt_entry_count * FEX::HLE::SyscallHandler::LDT_ENTRY_SIZE;
-      ThreadStateObject->ldt_entries = reinterpret_cast<FEXCore::Core::CPUState::gdt_segment*>(
-        FEXCore::Allocator::mmap(nullptr, new_ldt_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-      FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(ThreadStateObject->ldt_entries), new_ldt_size);
+    if (InheritThread->ldt_entry_count && InheritThread->ldt_entries) {
+      const auto new_ldt_size = FEXCore::Utils::ThreadManager::ComputeInheritedLDTByteSize(
+        InheritThread->ldt_entry_count, FEX::HLE::SyscallHandler::LDT_ENTRY_SIZE, FEX::HLE::SyscallHandler::MAX_LDT_ENTRIES);
+      if (new_ldt_size != 0) {
+        void* MappedLDT = FEXCore::Allocator::mmap(nullptr, new_ldt_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (MappedLDT != MAP_FAILED) {
+          ThreadStateObject->ldt_entries = reinterpret_cast<FEXCore::Core::CPUState::gdt_segment*>(MappedLDT);
+          FEXCore::Allocator::VirtualName("FEXMem_Misc", MappedLDT, new_ldt_size);
 
-      ThreadStateObject->ldt_entry_count = InheritThread->ldt_entry_count;
-      memcpy(ThreadStateObject->ldt_entries, InheritThread->ldt_entries, new_ldt_size);
+          ThreadStateObject->ldt_entry_count = InheritThread->ldt_entry_count;
+          memcpy(ThreadStateObject->ldt_entries, InheritThread->ldt_entries, new_ldt_size);
+          Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] =
+            FEXCore::Utils::ThreadManager::ResolveSegmentArrayLDT(ThreadStateObject->ldt_entries, ThreadStateObject->ldt_entry_count,
+                                                                  &ThreadStateObject->gdt[0]);
+        } else {
+          LogMan::Msg::EFmt("Failed to mmap inherited LDT (size=0x{:x}, errno={})", new_ldt_size, errno);
+        }
+      }
     }
   } else {
     // Without any thread data to inherit, setup the default gdt.
@@ -254,7 +278,10 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
     }
   }
 
-  ++IdleWaitRefCount;
+  {
+    FEXCore::ScopedSignalMasker SignalMask {~0ULL};
+    IdleWait.Increment();
+  }
   return ThreadStateObject;
 }
 
@@ -304,19 +331,30 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
   }
 
   // Free the call-ret stack
-  FEXCore::Allocator::munmap(reinterpret_cast<void*>(Thread->GetCallRetStackInfo().AllocationBase), CALLRET_STACK_ALLOC_SIZE);
+  const auto CallRetStackInfo = Thread->GetCallRetStackInfo();
+  FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
+                             CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
 
   // If the LDT segment exists then deallocate it.
-  if (Thread->ldt_entry_count) {
-    FEXCore::Allocator::munmap(Thread->ldt_entries, Thread->ldt_entry_count * FEX::HLE::SyscallHandler::LDT_ENTRY_SIZE);
+  if (Thread->ldt_entry_count && Thread->ldt_entries) {
+    const auto LDTByteSize = FEXCore::Utils::ThreadManager::ComputeInheritedLDTByteSize(
+      Thread->ldt_entry_count, FEX::HLE::SyscallHandler::LDT_ENTRY_SIZE, FEX::HLE::SyscallHandler::MAX_LDT_ENTRIES);
+    if (LDTByteSize != 0) {
+      FEXCore::Allocator::munmap(Thread->ldt_entries, LDTByteSize);
+    }
   }
+
+  const bool ShouldDecrementIdle =
+    FEXCore::Utils::ThreadManager::ShouldDecrementIdleOnThreadDeletion(Thread->ThreadSleeping.load(std::memory_order_acquire));
 
   CTX->DestroyThread(Thread->Thread);
   FEX::HLE::_SyscallHandler->SeccompEmulator.FreeSeccompFilters(Thread);
 
   delete Thread;
-  --IdleWaitRefCount;
-  IdleWaitCV.notify_all();
+  if (ShouldDecrementIdle) {
+    FEXCore::ScopedSignalMasker SignalMask {~0ULL};
+    IdleWait.DecrementAndNotify();
+  }
 }
 
 void ThreadManager::NotifyPause() {
@@ -353,18 +391,10 @@ void ThreadManager::Run() {
 }
 
 void ThreadManager::WaitForIdleWithTimeout() {
-  std::unique_lock<std::mutex> lk(IdleWaitMutex);
-  bool WaitResult = IdleWaitCV.wait_for(lk, std::chrono::milliseconds(1500), [this] { return IdleWaitRefCount.load() == 0; });
-
-  if (!WaitResult) {
-    // The wait failed, this will occur if we stepped in to a syscall
-    // That's okay, we just need to pause the threads manually
-    NotifyPause();
-  }
-
-  // We have sent every thread a pause signal
-  // Now wait again because they /will/ be going to sleep
-  WaitForIdle();
+  // Release IdleWait's mutex before NotifyPause() (which locks ThreadCreationMutex)
+  // and before re-waiting, avoiding self-deadlock and lock-order inversion.
+  IdleWait.WaitForIdleWithTimeout(std::chrono::milliseconds(1500), [this] { NotifyPause(); });
+  Running = false;
 }
 
 void ThreadManager::WaitForThreadsToRun() {
@@ -374,9 +404,8 @@ void ThreadManager::WaitForThreadsToRun() {
     NumThreads = Threads.size();
   }
 
-  // Spin while waiting for the threads to start up
-  std::unique_lock<std::mutex> lk(IdleWaitMutex);
-  IdleWaitCV.wait(lk, [this, NumThreads] { return IdleWaitRefCount.load() >= NumThreads; });
+  // Wait for the threads to start up
+  IdleWait.WaitForCountAtLeast(NumThreads);
 
   Running = true;
 }
@@ -438,18 +467,20 @@ void ThreadManager::SleepThread(FEXCore::Context::Context* CTX, FEXCore::Core::C
   }
 #endif
 
-  --IdleWaitRefCount;
-  IdleWaitCV.notify_all();
-
-  ThreadObject->ThreadSleeping = true;
+  {
+    FEXCore::ScopedSignalMasker SignalMask {~0ULL};
+    ThreadObject->ThreadSleeping.store(true, std::memory_order_release);
+    IdleWait.DecrementAndNotify();
+  }
 
   // Go to sleep
   ThreadObject->ThreadPaused.Wait();
 
-  ++IdleWaitRefCount;
-  ThreadObject->ThreadSleeping = false;
-
-  IdleWaitCV.notify_all();
+  {
+    FEXCore::ScopedSignalMasker SignalMask {~0ULL};
+    ThreadObject->ThreadSleeping.store(false, std::memory_order_release);
+    IdleWait.IncrementAndNotify();
+  }
 }
 
 void ThreadManager::UnpauseThread(FEX::HLE::ThreadStateObject* Thread) {
@@ -457,41 +488,53 @@ void ThreadManager::UnpauseThread(FEX::HLE::ThreadStateObject* Thread) {
 }
 
 void ThreadManager::LockBeforeFork() {
+  ThreadCreationMutex.lock();
+  LDTMutex.lock();
   Stat.LockBeforeFork();
+  IdleWait.LockBeforeFork();
 }
 
 void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
-  Stat.UnlockAfterFork(LiveThread, Child);
   if (!Child) {
+    IdleWait.UnlockAfterFork(false);
+    Stat.UnlockAfterFork(LiveThread, false);
+    LDTMutex.unlock();
+    ThreadCreationMutex.unlock();
     return;
   }
+
+  Stat.UnlockAfterFork(LiveThread, true);
 
   // This function is called after fork
   // We need to cleanup some of the thread data that is dead
   for (auto& DeadThread : Threads) {
-    // The fork parent retains ownership of ThreadStats
-    DeadThread->Thread->ThreadStats = nullptr;
-
     if (DeadThread->Thread == LiveThread) {
       continue;
     }
 
-    // Despite what google searches may susgest, glibc actually has special code to handle forks
-    // with multiple active threads.
-    // It cleans up the stacks of dead threads and marks them as terminated.
-    // It also cleans up a bunch of internal mutexes.
+    // The fork parent retains ownership of ThreadStats
+    DeadThread->Thread->ThreadStats = nullptr;
 
-    // FIXME: TLS is probally still alive. Investigate
+    // Free dead thread call-ret stack, LDT mapping, and seccomp filters before destroying FEXCore state.
+    if (DeadThread->Thread->CallRetStackBase != nullptr) {
+      const auto CallRetStackInfo = DeadThread->GetCallRetStackInfo();
+      if (CallRetStackInfo.AllocationEnd > CallRetStackInfo.AllocationBase) {
+        FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
+                                   CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
+      }
+    }
 
-    // Deconstructing the Interneal thread state should clean up most of the state.
-    // But if anything on the now deleted stack is holding a refrence to the heap, it will be leaked
+    if (DeadThread->ldt_entry_count && DeadThread->ldt_entries) {
+      const auto LDTByteSize = FEXCore::Utils::ThreadManager::ComputeInheritedLDTByteSize(
+        DeadThread->ldt_entry_count, FEX::HLE::SyscallHandler::LDT_ENTRY_SIZE, FEX::HLE::SyscallHandler::MAX_LDT_ENTRIES);
+      if (LDTByteSize != 0) {
+        FEXCore::Allocator::munmap(DeadThread->ldt_entries, LDTByteSize);
+      }
+    }
+
+    FEX::HLE::_SyscallHandler->SeccompEmulator.FreeSeccompFilters(DeadThread);
     CTX->DestroyThread(DeadThread->Thread);
     delete DeadThread;
-
-    // FIXME: Make sure sure nothing gets leaked via the heap. Ideas:
-    //         * Make sure nothing is allocated on the heap without ref in InternalThreadState
-    //         * Surround any code that heap allocates with a per-thread mutex.
-    //           Before forking, the the forking thread can lock all thread mutexes.
   }
 
   // Remove all threads but the live thread from Threads
@@ -514,14 +557,13 @@ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThre
   FEXCore::Threads::Thread::CleanupAfterFork();
 
   // We now only have one thread.
-  IdleWaitRefCount = 1;
+  IdleWait.UnlockAfterFork(true);
+  LDTMutex.StealAndDropActiveLocks();
   ThreadCreationMutex.StealAndDropActiveLocks();
 }
 
 void ThreadManager::WaitForIdle() {
-  std::unique_lock<std::mutex> lk(IdleWaitMutex);
-  IdleWaitCV.wait(lk, [this] { return IdleWaitRefCount.load() == 0; });
-
+  IdleWait.WaitForIdle();
   Running = false;
 }
 

@@ -9,6 +9,7 @@
 
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Profiler.h>
+#include <FEXCore/Utils/RuntimeUtilsHelpers.h>
 #include <FEXCore/Utils/SpinWaitLock.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/fextl/fmt.h>
@@ -19,21 +20,8 @@ namespace FEXCore::Profiler {
 constexpr static uint64_t NanosecondsInSecond = 1'000'000'000ULL;
 
 #ifdef ARCHITECTURE_arm64
-static uint64_t NanosecondPerCycleMultipler {1};
-static uint64_t NanosecondPerCycleDivisor {1};
-
 static void InitCycleCountConversion() {
-  // Only scale inside the range of one hour.
-  constexpr static uint64_t HoursInRange = 1;
-  constexpr static uint64_t SecondsInRange = HoursInRange * 60 * 60;
-  const static uint64_t CyclesInRange = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency * SecondsInRange;
-
-  const uint64_t MultiplyAmount = UINT64_MAX / CyclesInRange;
-  const double CyclesPerNanosecond =
-    static_cast<double>(FEXCore::Utils::SpinWaitLock::CycleCounterFrequency) / static_cast<double>(NanosecondsInSecond);
-
-  NanosecondPerCycleMultipler = MultiplyAmount;
-  NanosecondPerCycleDivisor = MultiplyAmount * CyclesPerNanosecond;
+  // Exact 128-bit split scaling reads CycleCounterFrequency directly without precomputed overflow-prone factors.
 }
 
 static inline uint64_t GetCycleTime() {
@@ -42,7 +30,7 @@ static inline uint64_t GetCycleTime() {
 }
 
 static inline uint64_t ConvertTimescale(uint64_t Cycles) {
-  return Cycles * NanosecondPerCycleMultipler / NanosecondPerCycleDivisor;
+  return FEXCore::Utils::RuntimeUtils::ScaleTicksToNanoseconds(Cycles, FEXCore::Utils::SpinWaitLock::CycleCounterFrequency);
 }
 #else
 static void InitCycleCountConversion() {
@@ -60,19 +48,22 @@ static inline uint64_t GetCycleTime() {
 }
 #else
 static inline uint64_t GetCycleTime() {
-  // GetCycleTime needs to return nanoseconds, query the interface.
-  static uint64_t FrequencyScale = {};
-  if (!FrequencyScale) [[unlikely]] {
+  // GetCycleTime needs to return nanoseconds, query the interface once without busy-spinning.
+  static uint64_t CachedFrequency = []() -> uint64_t {
     LARGE_INTEGER Frequency {};
-    while (!QueryPerformanceFrequency(&Frequency))
-      ;
-    // On WINE this will always result in a scale of 100.
-    FrequencyScale = NanosecondsInSecond / Frequency.QuadPart;
+    if (!QueryPerformanceFrequency(&Frequency) || Frequency.QuadPart <= 0) {
+      return 0;
+    }
+    return static_cast<uint64_t>(Frequency.QuadPart);
+  }();
+  if (CachedFrequency == 0) {
+    return 0;
   }
-  LARGE_INTEGER ticks;
-  while (!QueryPerformanceCounter(&ticks))
-    ;
-  return ticks.QuadPart * FrequencyScale;
+  LARGE_INTEGER ticks {};
+  if (!QueryPerformanceCounter(&ticks) || ticks.QuadPart < 0) {
+    return 0;
+  }
+  return FEXCore::Utils::RuntimeUtils::ScaleTicksToNanoseconds(static_cast<uint64_t>(ticks.QuadPart), CachedFrequency);
 }
 #endif
 static inline uint64_t ConvertTimescale(uint64_t Cycles) {

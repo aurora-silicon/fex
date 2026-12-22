@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "Common/VolatileMetadata.h"
 
+#include <FEXCore/Utils/CommonParsingHelpers.h>
 #include <FEXCore/Utils/LogManager.h>
-
-#include <cstdlib>
 
 #include <range/v3/view/split.hpp>
 #include <range/v3/view/transform.hpp>
@@ -59,17 +58,10 @@ fextl::unordered_map<fextl::string, ExtendedVolatileMetadata> ParseExtendedVolat
         }
 
         uint64_t begin {}, end {};
-        char* str_end;
-        begin = std::strtoull(tso_region_view.data(), &str_end, 16);
-        LOGMAN_THROW_A_FMT(tso_region_view.data() != str_end, "Couldn't parse begin {}", tso_region_view);
-
-        // Skip `-` separator.
-        ++str_end;
-
-        LOGMAN_THROW_A_FMT(str_end != tso_region_view.end(), "Couldn't parse end {}", tso_region_view);
-        auto str_begin = str_end;
-        end = std::strtoull(str_begin, &str_end, 16);
-        LOGMAN_THROW_A_FMT(str_begin != str_end, "Couldn't parse end {}", tso_region_view);
+        if (!FEXCore::Utils::CommonParsing::ParseHexRange(tso_region_view, begin, end)) {
+          LogMan::Msg::EFmt("Couldn't parse volatile range {}", tso_region_view);
+          continue;
+        }
 
         current_module->second.VolatileValidRanges.Insert({begin, end});
       }
@@ -90,9 +82,10 @@ fextl::unordered_map<fextl::string, ExtendedVolatileMetadata> ParseExtendedVolat
         }
 
         uint64_t offset {};
-        char* str_end;
-        offset = std::strtoull(tso_region_view.data(), &str_end, 16);
-        LOGMAN_THROW_A_FMT(tso_region_view.data() != str_end, "Couldn't parse offset {}", tso_region_view);
+        if (!FEXCore::Utils::CommonParsing::ParseHexU64(tso_region_view, offset)) {
+          LogMan::Msg::EFmt("Couldn't parse volatile instruction offset {}", tso_region_view);
+          continue;
+        }
 
         current_module->second.VolatileInstructions.insert(offset);
       }

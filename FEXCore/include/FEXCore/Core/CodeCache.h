@@ -294,7 +294,7 @@ public:
    *
    * StartPage and EndPage a 0-based relative page offsets into the cached code.
    */
-  static std::span<std::byte> SelectCodeRangeToFinalize(MappedCodeCacheFile&, size_t StartPage, size_t EndPage);
+  static std::span<std::byte> SelectCodeRangeToFinalize(MappedCodeCacheFile&, size_t StartPage, size_t EndPage, size_t HostPageSize = 0);
 
   /**
    * Finalize code pages in the given range (see SelectCodePagesToFinalize) for execution.

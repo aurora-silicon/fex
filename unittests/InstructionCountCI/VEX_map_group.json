@@ -9,7 +9,7 @@
       "FLAGM",
       "FLAGM2"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 68
   },
   "Instructions": {
     "vpsrlw xmm0, xmm1, 0": {
@@ -569,7 +569,7 @@
       ]
     },
     "vldmxcsr [rax]": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map group 15 0b010"
       ],
@@ -581,9 +581,8 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "bfi x0, x21, #22, #3",
         "bfi x0, x1, #22, #2",
-        "lsr x1, x21, #2",
-        "bfi x0, x1, #24, #1",
         "msr fpcr, x0"
       ]
     },

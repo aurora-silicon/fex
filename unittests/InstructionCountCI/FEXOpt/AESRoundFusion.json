@@ -1,0 +1,212 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "CRYPTO"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 68
+  },
+  "Comment": [
+    "Verify AES-NI round fusion folds whitening XOR and chained round key XORs",
+    "into ARM64 AESE/AESD operands while keeping multi-use, self-aliased, and",
+    "potentially-faulting memory-key chains unfused."
+  ],
+  "Instructions": {
+    "aes128 full encrypt 10 rounds (reg keys)": {
+      "x86InstructionCount": 11,
+      "ExpectedInstructionCount": 20,
+      "x86Insts": [
+        "pxor xmm0, xmm1",
+        "aesenc xmm0, xmm2",
+        "aesenc xmm0, xmm3",
+        "aesenc xmm0, xmm4",
+        "aesenc xmm0, xmm5",
+        "aesenc xmm0, xmm6",
+        "aesenc xmm0, xmm7",
+        "aesenc xmm0, xmm8",
+        "aesenc xmm0, xmm9",
+        "aesenc xmm0, xmm10",
+        "aesenclast xmm0, xmm11"
+      ],
+      "ExpectedArm64ASM": [
+        "aese v16.16b, v17.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v18.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v19.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v20.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v21.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v22.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v23.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v24.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v25.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v26.16b",
+        "eor v16.16b, v16.16b, v27.16b"
+      ]
+    },
+    "non-fusable mem-key chain (fault-safe)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "pxor xmm0, [rsi]",
+        "aesenc xmm0, [rsi + 16]",
+        "aesenclast xmm0, [rsi + 32]"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x10]",
+        "eor v16.16b, v16.16b, v2.16b",
+        "ldr q2, [x10, #16]",
+        "movi v3.2d, #0x0",
+        "aese v16.16b, v3.16b",
+        "aesmc v16.16b, v16.16b",
+        "eor v16.16b, v16.16b, v2.16b",
+        "ldr q2, [x10, #32]",
+        "aese v16.16b, v3.16b",
+        "eor v16.16b, v16.16b, v2.16b"
+      ]
+    },
+    "aes128 full decrypt 10 rounds (reg keys)": {
+      "x86InstructionCount": 11,
+      "ExpectedInstructionCount": 20,
+      "x86Insts": [
+        "pxor xmm0, xmm1",
+        "aesdec xmm0, xmm2",
+        "aesdec xmm0, xmm3",
+        "aesdec xmm0, xmm4",
+        "aesdec xmm0, xmm5",
+        "aesdec xmm0, xmm6",
+        "aesdec xmm0, xmm7",
+        "aesdec xmm0, xmm8",
+        "aesdec xmm0, xmm9",
+        "aesdec xmm0, xmm10",
+        "aesdeclast xmm0, xmm11"
+      ],
+      "ExpectedArm64ASM": [
+        "aesd v16.16b, v17.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v16.16b, v18.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v16.16b, v19.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v16.16b, v20.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v16.16b, v21.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v16.16b, v22.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v16.16b, v23.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v16.16b, v24.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v16.16b, v25.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v16.16b, v26.16b",
+        "eor v16.16b, v16.16b, v27.16b"
+      ]
+    },
+    "interleaved 2-way aes rounds": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "pxor xmm0, xmm2",
+        "pxor xmm1, xmm2",
+        "aesenc xmm0, xmm3",
+        "aesenc xmm1, xmm3",
+        "aesenclast xmm0, xmm4",
+        "aesenclast xmm1, xmm4"
+      ],
+      "ExpectedArm64ASM": [
+        "aese v16.16b, v18.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v17.16b, v18.16b",
+        "aesmc v17.16b, v17.16b",
+        "aese v16.16b, v19.16b",
+        "eor v16.16b, v16.16b, v20.16b",
+        "aese v17.16b, v19.16b",
+        "eor v17.16b, v17.16b, v20.16b"
+      ]
+    },
+    "aesenc + aesenclast chain without pxor": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "aesenc xmm0, xmm1",
+        "aesenclast xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
+        "aese v16.16b, v2.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v17.16b",
+        "eor v16.16b, v16.16b, v18.16b"
+      ]
+    },
+    "non-fusable multi-use pxor + aesenc": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "pxor xmm0, xmm1",
+        "movdqa xmm5, xmm0",
+        "aesenc xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "eor v16.16b, v16.16b, v17.16b",
+        "mov v21.16b, v16.16b",
+        "movi v2.2d, #0x0",
+        "aese v16.16b, v2.16b",
+        "aesmc v16.16b, v16.16b",
+        "eor v16.16b, v16.16b, v18.16b"
+      ]
+    },
+    "non-fusable self-key aliasing aesenc": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "aesenc xmm0, xmm1",
+        "aesenc xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
+        "aese v16.16b, v2.16b",
+        "aesmc v16.16b, v16.16b",
+        "eor v16.16b, v16.16b, v17.16b",
+        "mov v0.16b, v16.16b",
+        "aese v0.16b, v2.16b",
+        "aesmc v0.16b, v0.16b",
+        "eor v16.16b, v0.16b, v16.16b"
+      ]
+    },
+    "non-fusable self-keyed prior round": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "aesenc xmm0, xmm0",
+        "aesenc xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
+        "mov v0.16b, v16.16b",
+        "aese v0.16b, v2.16b",
+        "aesmc v0.16b, v0.16b",
+        "eor v16.16b, v0.16b, v16.16b",
+        "aese v16.16b, v2.16b",
+        "aesmc v16.16b, v16.16b",
+        "eor v16.16b, v16.16b, v17.16b"
+      ]
+    }
+  }
+}
