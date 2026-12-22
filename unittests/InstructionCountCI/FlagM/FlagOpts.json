@@ -688,6 +688,56 @@
         "subs w26, w4, #0x0 (0)"
       ]
     },
+    "BT and JC": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "bt eax, 5",
+        "jc .t",
+        "nop",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "tbnz w4, #5, #+0x4",
+        "negs w26, wzr",
+        "mov w7, #0x0"
+      ]
+    },
+    "BT and JNC": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "bt rax, 45",
+        "jnc .t",
+        "nop",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "tbz x4, #45, #+0x4",
+        "negs w26, wzr",
+        "mov w7, #0x0"
+      ]
+    },
+    "SHR and JC": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov ecx, eax",
+        "shr ecx, 3",
+        "jc .t",
+        "nop",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x7, x4",
+        "lsr w20, w7, #3",
+        "mov x21, x7",
+        "mov x7, x20",
+        "tbnz w21, #2, #+0x4",
+        "negs w26, wzr",
+        "mov w7, #0x0"
+      ]
+    },
     "ADC with zero after an add": {
       "x86InstructionCount": 2,
       "ExpectedInstructionCount": 5,

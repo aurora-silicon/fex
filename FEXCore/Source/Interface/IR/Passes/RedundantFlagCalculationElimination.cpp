@@ -1592,15 +1592,17 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
   // Skip past metadata and register/flag spills at the end -- they don't touch
   // NZCV or mutate SSA operands. Note: Jcc sets SideEffects=true so Core.cpp
   // emits OP_GUESTOPCODE before CondJump, and TESTOp emits OP_INVALIDATEFLAGS.
-  auto PrevWrap = CodeNode->Header.Previous;
-  while (true) {
-    const auto PrevOp = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op;
-    if (PrevOp == OP_STOREREGISTER || PrevOp == OP_STOREPF || PrevOp == OP_STOREAF || PrevOp == OP_GUESTOPCODE || PrevOp == OP_INVALIDATEFLAGS) {
-      PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
-      continue;
+  auto SkipMetadata = [&](OrderedNodeWrapper Wrap) {
+    while (true) {
+      const auto PrevOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap)->Op;
+      if (PrevOp == OP_STOREREGISTER || PrevOp == OP_STOREPF || PrevOp == OP_STOREAF || PrevOp == OP_GUESTOPCODE || PrevOp == OP_INVALIDATEFLAGS) {
+        Wrap = CurrentIR.GetNode(Wrap)->Header.Previous;
+        continue;
+      }
+      return Wrap;
     }
-    break;
-  }
+  };
+  auto PrevWrap = SkipMetadata(CodeNode->Header.Previous);
 
   auto IsGPRNode = [&](OrderedNodeWrapper Wrap) -> bool {
     const auto ArgOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap)->Op;
@@ -1815,7 +1817,43 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
   }
 
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
-  if (Prev->Op == OP_AXFLAG) {
+  if (Prev->Op == OP_CARRYINVERT && (Op->Cond == CondClass::ULT || Op->Cond == CondClass::UGE)) {
+    // Only this branch reads the carry. Take it on the other polarity instead.
+    Ref InvertNode = CurrentIR.GetNode(PrevWrap);
+    PrevWrap = SkipMetadata(InvertNode->Header.Previous);
+    Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
+    Op->Cond = Op->Cond == CondClass::ULT ? CondClass::UGE : CondClass::ULT;
+    IREmit->Remove(InvertNode);
+  }
+
+  if (Prev->Op == OP_RMIFNZCV) {
+    if (Op->Cond != CondClass::ULT && Op->Cond != CondClass::UGE) {
+      return;
+    }
+    // BT and JC, or a shift and JC: RMIF copies one bit of a register to the
+    // carry, and only this branch reads it. Test the bit itself.
+    bool BranchIfSet = Op->Cond == CondClass::UGE;
+    const auto* Rmif = Prev->C<IR::IROp_RmifNZCV>();
+    if (!(Rmif->Mask & FLAG_C) || !IsGPRNode(Rmif->Src)) {
+      return;
+    }
+
+    Ref ValNode = CurrentIR.GetNode(Rmif->Src);
+    uint32_t Bit = (Rmif->Rotate + 1) & 63;
+    PeelBitTestSource(ValNode, Bit);
+    uint64_t Flip {};
+    const auto* ValOp = CurrentIR.GetOp<IR::IROp_Header>(ValNode);
+    if (ValOp->Op == OP_XOR && ValOp->Size == OpSize::i64Bit && ValNode->GetUses() == 1 && DeadNodeCount < DeadNodes.size() &&
+        IsGPRNode(ValOp->Args[0]) && TryGetConst(ValOp->Args[1], Flip)) {
+      // The carry is stored inverted.
+      PushDeadNode(ValNode);
+      PushDeadConst(CurrentIR.GetNode(ValOp->Args[1]));
+      ValNode = CurrentIR.GetNode(ValOp->Args[0]);
+      BranchIfSet ^= (Flip >> Bit) & 1;
+      PeelBitTestSource(ValNode, Bit);
+    }
+    FoldToBitTest(ValNode, Bit, BranchIfSet);
+  } else if (Prev->Op == OP_AXFLAG) {
     // Pattern match a branch fed by AXFLAG.
     CondClass ArmCond = X86ToArmFloatCond(Op->Cond);
     if (ArmCond == CondClass::AL) {
