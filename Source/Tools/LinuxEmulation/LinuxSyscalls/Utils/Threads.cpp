@@ -172,14 +172,13 @@ __attribute__((naked)) static void StackPivotAndCall(void* Arg, FEXCore::Threads
   // rsi: Function to call
   // rdx: StackPivot
   __asm volatile(R"(
-    // Copy original stack in to RSP.
+    // Stack pivot.
     movq %%rsp, %%rcx;
+    movq %%rdx, %%rsp;
 
-    // Store original stack on new stack
+    // Store original stack on new stack, twice to keep the stack aligned to 16 bytes for the call.
     pushq %%rcx;
-
-    // Store stack pivot on new stack.
-    pushq %%rdx;
+    pushq %%rcx;
 
     // rdi already contains function argument.
     callq *%%rsi;
