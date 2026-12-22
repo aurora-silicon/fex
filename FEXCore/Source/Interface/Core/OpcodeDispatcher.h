@@ -488,6 +488,8 @@ public:
   void IMULOp(OpcodeArgs);
   void STOSOp(OpcodeArgs);
   void MOVSOp(OpcodeArgs);
+  // Moves the address register of a string instruction past a number of elements.
+  void SkipStringElements(uint32_t GPR, Ref Address, Ref Elements, OpSize Size);
   void CMPSOp(OpcodeArgs);
   void LODSOp(OpcodeArgs);
   void SCASOp(OpcodeArgs);

@@ -2650,6 +2650,86 @@ DEF_OP(MemCpy) {
   }
 }
 
+DEF_OP(StringSkip) {
+  const auto Op = IROp->C<IR::IROp_StringSkip>();
+  const uint32_t SizeLog2 = FEXCore::ilog2(IR::OpSizeToSize(Op->Size));
+  const auto SubRegSize = static_cast<ARMEmitter::SubRegSize>(SizeLog2);
+  const bool IsCompare = !Op->Addr2.IsInvalid();
+  const auto Count = GetReg(Op->Count);
+  const auto Dst = GetReg(Node);
+
+  // TMP1 = First address
+  // TMP2 = Elements that can still be skipped
+  // TMP4 = Second address
+  ARMEmitter::BackwardLabel Again {};
+  ARMEmitter::ForwardLabel Found {};
+  ARMEmitter::ForwardLabel Done {};
+
+  mov(TMP1, GetReg(Op->Addr1).X());
+  if (IsCompare) {
+    mov(TMP4, GetReg(Op->Addr2).X());
+  } else {
+    dup(SubRegSize, VTMP2.Q(), GetReg(Op->Value));
+  }
+  // Searches without a limit use a count of -1. Clearing the sign keeps the subtraction below from taking that for an underflow.
+  const auto LoadLimit = [&](ARMEmitter::Register Reg) {
+    sub(ARMEmitter::Size::i64Bit, Reg, Count, 1);
+    and_(ARMEmitter::Size::i64Bit, Reg, Reg, ~0ULL >> 1);
+  };
+  LoadLimit(TMP2);
+
+  (void)Bind(&Again);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Done);
+
+  // The vector can reach past the element that ends the loop. That is only invisible inside of the page of its first element, which
+  // the guest reads in any case.
+  const auto LeaveIfCrossingPage = [&](ARMEmitter::Register Address) {
+    and_(ARMEmitter::Size::i64Bit, TMP3, Address, 0xFFF);
+    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 0xFF1);
+    (void)tbz(TMP3, 63, &Done);
+  };
+  LeaveIfCrossingPage(TMP1);
+  ldr(VTMP1.Q(), TMP1, 0);
+  if (IsCompare) {
+    LeaveIfCrossingPage(TMP4);
+    ldr(VTMP2.Q(), TMP4, 0);
+  }
+
+  // Four bits for each byte that ends the loop.
+  cmeq(SubRegSize, VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+  if (!Op->StopOnEqual) {
+    mvn(ARMEmitter::SubRegSize::i8Bit, VTMP1.Q(), VTMP1.Q());
+  }
+  shrn(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D(), 4);
+  umov<ARMEmitter::SubRegSize::i64Bit>(TMP3, VTMP1, 0);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &Found);
+
+  // Subtract and saturate at zero, without the guest's flags.
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 16 >> SizeLog2);
+  bic(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP2, ARMEmitter::ShiftType::ASR, 63);
+
+  // Stop at the start of a page. If the page can't be read, the guest sees the fault with exact registers.
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 16);
+  and_(ARMEmitter::Size::i64Bit, TMP3, TMP1, 0xFFF);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Done);
+  if (IsCompare) {
+    add(ARMEmitter::Size::i64Bit, TMP4, TMP4, 16);
+    and_(ARMEmitter::Size::i64Bit, TMP3, TMP4, 0xFFF);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Done);
+  }
+  (void)b(&Again);
+
+  (void)Bind(&Found);
+  rbit(ARMEmitter::Size::i64Bit, TMP3, TMP3);
+  clz(ARMEmitter::Size::i64Bit, TMP3, TMP3);
+  sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSR, 2 + SizeLog2);
+  bic(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP2, ARMEmitter::ShiftType::ASR, 63);
+
+  (void)Bind(&Done);
+  LoadLimit(TMP3);
+  sub(ARMEmitter::Size::i64Bit, Dst, TMP3, TMP2);
+}
+
 DEF_OP(CacheLineClear) {
   if (!CTX->HostFeatures.SupportsCacheMaintenanceOps) {
     dmb(ARMEmitter::BarrierScope::SY);
