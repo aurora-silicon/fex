@@ -113,6 +113,8 @@ static void CapturingHandler_non_realtime(int signal, ...) {
   //  uint32_t signal;
   //  sigcontext_32 sc;
   sigframe_ia32* frame = (sigframe_ia32*)((size_t)__builtin_frame_address(0) + 4);
+  // The compiler would drop the writes to this function's own frame as dead.
+  __asm volatile("" : "+r"(frame));
   sigcontext_32* context = &frame->sc;
 
   from_handler_32 = {*context, signal, 0};
@@ -193,6 +195,8 @@ static void CapturingHandler_realtime() {
   //  uint32_t ????;
   //  rt_sigframe_ia32 frame;
   rt_sigframe_ia32* frame = (rt_sigframe_ia32*)((size_t)__builtin_frame_address(0) + 4);
+  // The compiler would drop the writes to this function's own frame as dead.
+  __asm volatile("" : "+r"(frame));
   int signal = frame->signal;
   siginfo_t* siginfo = &frame->info;
   ucontext_t* _context = &frame->uc;
