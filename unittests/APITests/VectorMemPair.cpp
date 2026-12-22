@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "BlockInstructions.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
@@ -65,18 +66,8 @@ struct XMemCounts {
 };
 
 XMemCounts CountXMemInsnsForBase(const FEXCore::CPU::CPUBackend::CompiledCode& Code, uint64_t GuestRIP, uint8_t BaseArmReg) {
-  REQUIRE(Code.BlockBegin != nullptr);
-  REQUIRE(Code.EntryPoints.contains(GuestRIP));
-  const auto* Header = reinterpret_cast<const FEXCore::CPU::CPUBackend::JITCodeHeader*>(Code.BlockBegin);
-  const uint8_t* EntryPtr = Code.EntryPoints.at(GuestRIP);
-  const uint8_t* CodeEnd = Code.BlockBegin + Header->OffsetToBlockTail;
-  REQUIRE(CodeEnd > EntryPtr);
-
-  const uint32_t* Insns = reinterpret_cast<const uint32_t*>(EntryPtr);
-  const size_t Count = static_cast<size_t>(CodeEnd - EntryPtr) / 4;
   XMemCounts Res {};
-  for (size_t i = 0; i < Count; ++i) {
-    const uint32_t W = Insns[i];
+  for (const uint32_t W : InstructionsUntilExit(Code, GuestRIP)) {
     const uint8_t Rn = static_cast<uint8_t>((W >> 5) & 0x1FU);
     if (Rn == BaseArmReg) {
       if ((W & 0xFFC00000U) == 0xA9400000U) {
@@ -145,18 +136,8 @@ void AppendMovGpr64ToMem(fextl::vector<uint8_t>& Out, uint8_t BaseReg, int32_t D
 }
 
 QMemCounts CountQMemInsns(const FEXCore::CPU::CPUBackend::CompiledCode& Code, uint64_t GuestRIP) {
-  REQUIRE(Code.BlockBegin != nullptr);
-  REQUIRE(Code.EntryPoints.contains(GuestRIP));
-  const auto* Header = reinterpret_cast<const FEXCore::CPU::CPUBackend::JITCodeHeader*>(Code.BlockBegin);
-  const uint8_t* EntryPtr = Code.EntryPoints.at(GuestRIP);
-  const uint8_t* CodeEnd = Code.BlockBegin + Header->OffsetToBlockTail;
-  REQUIRE(CodeEnd > EntryPtr);
-
-  const uint32_t* Insns = reinterpret_cast<const uint32_t*>(EntryPtr);
-  const size_t Count = static_cast<size_t>(CodeEnd - EntryPtr) / 4;
   QMemCounts Res {};
-  for (size_t i = 0; i < Count; ++i) {
-    const uint32_t W = Insns[i];
+  for (const uint32_t W : InstructionsUntilExit(Code, GuestRIP)) {
     if ((W & 0xFFC00000U) == 0xAD400000U) {
       ++Res.LdpQ; // ldp qT1, qT2, [Xn, #simm7*16]
     } else if ((W & 0xFFC00000U) == 0xAD000000U) {

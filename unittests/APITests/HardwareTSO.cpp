@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "BlockInstructions.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Frontend.h"
@@ -76,18 +77,9 @@ bool IsSoftwareTSOInsn(uint32_t W) {
 }
 
 TSOInsnCounts CountSoftwareTSO(const FEXCore::CPU::CPUBackend::CompiledCode& Code, uint64_t GuestRIP) {
-  REQUIRE(Code.BlockBegin != nullptr);
-  REQUIRE(Code.EntryPoints.contains(GuestRIP));
-  const auto* Header = reinterpret_cast<const FEXCore::CPU::CPUBackend::JITCodeHeader*>(Code.BlockBegin);
-  const uint8_t* EntryPtr = Code.EntryPoints.at(GuestRIP);
-  const uint8_t* CodeEnd = Code.BlockBegin + Header->OffsetToBlockTail;
-  REQUIRE(CodeEnd > EntryPtr);
-
-  const uint32_t* Insns = reinterpret_cast<const uint32_t*>(EntryPtr);
-  const size_t Count = static_cast<size_t>(CodeEnd - EntryPtr) / 4;
   TSOInsnCounts Res {};
-  for (size_t i = 0; i < Count; ++i) {
-    if (IsSoftwareTSOInsn(Insns[i])) {
+  for (const uint32_t W : InstructionsUntilExit(Code, GuestRIP)) {
+    if (IsSoftwareTSOInsn(W)) {
       ++Res.SoftwareTSO;
     }
   }

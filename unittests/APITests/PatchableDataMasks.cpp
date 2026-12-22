@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "BlockInstructions.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
@@ -568,24 +569,14 @@ TEST_CASE("File-backed repeated imm32 stores emit zero nops and reuse constant")
     for (bool IsFileBacked : {false, true}) {
       Harness.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Harness.Thread, PC, 64, false, IsFileBacked);
       auto Live = Harness.Impl()->CompileCode(Harness.Thread, PC, 64);
-      REQUIRE(Live.CompiledCode.BlockBegin != nullptr);
-      REQUIRE(Live.CompiledCode.EntryPoints.contains(PC));
-
-      const auto* Header = reinterpret_cast<const FEXCore::CPU::CPUBackend::JITCodeHeader*>(Live.CompiledCode.BlockBegin);
-      const uint8_t* EntryPtr = Live.CompiledCode.EntryPoints.at(PC);
-      const uint8_t* CodeEnd = Live.CompiledCode.BlockBegin + Header->OffsetToBlockTail;
-      REQUIRE(CodeEnd > EntryPtr);
-
-      const uint32_t* Insns = reinterpret_cast<const uint32_t*>(EntryPtr);
-      const size_t Count = static_cast<size_t>(CodeEnd - EntryPtr) / 4;
       size_t NopCount = 0;
       size_t FloatConstMovCount = 0;
-      for (size_t i = 0; i < Count; ++i) {
-        if (Insns[i] == 0xD503201FU) {
+      for (const uint32_t W : InstructionsUntilExit(Live.CompiledCode, PC)) {
+        if (W == 0xD503201FU) {
           ++NopCount;
         }
         // movz w/x?, #0x3f80, lsl #16 -> bits [30:21] = 0b1010010101 (0x52A / 0xD2A), imm16 = 0x3f80
-        if ((Insns[i] & 0x7FF00000U) == 0x52A00000U && ((Insns[i] >> 5) & 0xFFFFU) == 0x3F80U) {
+        if ((W & 0x7FF00000U) == 0x52A00000U && ((W >> 5) & 0xFFFFU) == 0x3F80U) {
           ++FloatConstMovCount;
         }
       }

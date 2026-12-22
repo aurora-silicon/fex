@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "Disassembly.h"
 #include "Common/HostFeatures.h"
 #include "Windows/Common/Arm64ECFPCRState.h"
 
@@ -10,7 +11,6 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
-#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/string.h>
@@ -50,37 +50,6 @@ public:
   }
 };
 
-struct DisasmCapture {
-  bool Capturing {};
-  fextl::vector<fextl::string> Lines;
-
-  void Reset() {
-    Capturing = false;
-    Lines.clear();
-  }
-};
-
-DisasmCapture* ActiveCapture {};
-
-void CaptureMsgHandler(LogMan::DebugLevels, const char* Message) {
-  if (!ActiveCapture) {
-    return;
-  }
-  std::string_view View {Message};
-  if (View.find("Disassemble Begin") != std::string_view::npos) {
-    ActiveCapture->Lines.clear();
-    ActiveCapture->Capturing = true;
-    return;
-  }
-  if (View.find("Disassemble End") != std::string_view::npos) {
-    ActiveCapture->Capturing = false;
-    return;
-  }
-  if (ActiveCapture->Capturing) {
-    ActiveCapture->Lines.emplace_back(View);
-  }
-}
-
 struct JITCompileEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   DummySignalDelegator SignalDelegation;
@@ -113,9 +82,6 @@ struct JITCompileEnv {
     HostFeatures.ProcessFeatures.SupportsSVE256 = false;
     HostFeatures.ProcessFeatures.LazyAFP = EnableLazyAFP;
 
-    ActiveCapture = &Capture;
-    LogMan::Msg::InstallHandler(CaptureMsgHandler);
-
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
@@ -139,7 +105,6 @@ struct JITCompileEnv {
   }
 
   ~JITCompileEnv() {
-    ActiveCapture = nullptr;
     if (CodeBuf && CodeBuf != MAP_FAILED) {
       FEXCore::Allocator::munmap(CodeBuf, CodeBufSize);
     }
@@ -150,7 +115,7 @@ struct JITCompileEnv {
     FEXCore::Config::Shutdown();
   }
 
-  fextl::vector<fextl::string> CompileBytes(std::initializer_list<uint8_t> Bytes, int32_t MaxInst = -1) {
+  fextl::vector<fextl::string> CompileBytes(std::initializer_list<uint8_t> Bytes) {
     REQUIRE(Bytes.size() <= CodeBufSize);
     {
       auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection(CTX->GetCodeInvalidationMutex(), Thread);
@@ -158,12 +123,7 @@ struct JITCompileEnv {
       CTX->InvalidateThreadCachedCodeRange(Thread, reinterpret_cast<uint64_t>(CodeBuf), CodeBufSize);
     }
     std::memcpy(CodeBuf, Bytes.begin(), Bytes.size());
-    Capture.Reset();
-    if (MaxInst > 0) {
-      CTX->CompileRIPCount(Thread, reinterpret_cast<uint64_t>(CodeBuf), static_cast<uint64_t>(MaxInst));
-    } else {
-      CTX->CompileRIP(Thread, reinterpret_cast<uint64_t>(CodeBuf));
-    }
+    Capture.Compile(*CTX, Thread, reinterpret_cast<uint64_t>(CodeBuf));
     return Capture.Lines;
   }
 };
@@ -171,25 +131,6 @@ struct JITCompileEnv {
 std::string AFPActiveOffsetToken() {
   const auto Str = fextl::fmt::format("[x28, #{}]", offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
   return std::string(Str.data(), Str.size());
-}
-
-size_t CountContaining(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
-  size_t Count = 0;
-  for (const auto& Line : Lines) {
-    if (Line.find(Needle) != fextl::string::npos) {
-      ++Count;
-    }
-  }
-  return Count;
-}
-
-std::optional<size_t> FindFirstContaining(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
-  for (size_t i = 0; i < Lines.size(); ++i) {
-    if (Lines[i].find(Needle) != fextl::string::npos) {
-      return i;
-    }
-  }
-  return std::nullopt;
 }
 
 void VerifySingleLazyAFPGuardBeforeOp(const fextl::vector<fextl::string>& Lines, std::string_view ExpectedOpMnemonic) {
@@ -249,6 +190,7 @@ TEST_CASE("LazyAFP - ProcessFeaturesHash and CpuStateFrame layout") {
 }
 
 TEST_CASE("LazyAFP - Integer-only and bitwise vector blocks emit zero FPCR or AFPActive guards") {
+  RequireDisassembly();
   SECTION("Integer-only block") {
     JITCompileEnv Env(/*EnableAFP=*/true, /*EnableLazyAFP=*/true);
     // add rax, rbx; xor ecx, edx; imul rax, rcx; ud2
@@ -258,7 +200,6 @@ TEST_CASE("LazyAFP - Integer-only and bitwise vector blocks emit zero FPCR or AF
       0x48, 0x0f, 0xaf, 0xc1, // imul rax, rcx
       0x0f, 0x0b,             // ud2
     });
-    REQUIRE(!Lines.empty());
     CHECK(CountContaining(Lines, AFPActiveOffsetToken()) == 0);
     CHECK(CountContaining(Lines, "fpcr") == 0);
   }
@@ -272,7 +213,6 @@ TEST_CASE("LazyAFP - Integer-only and bitwise vector blocks emit zero FPCR or AF
       0x66, 0x0f, 0xdb, 0xc3, // pand xmm0, xmm3
       0x0f, 0x0b,             // ud2
     });
-    REQUIRE(!Lines.empty());
     CHECK(CountContaining(Lines, AFPActiveOffsetToken()) == 0);
     CHECK(CountContaining(Lines, "fpcr") == 0);
   }
@@ -281,13 +221,13 @@ TEST_CASE("LazyAFP - Integer-only and bitwise vector blocks emit zero FPCR or AF
     JITCompileEnv NonLazyEnv(/*EnableAFP=*/true, /*EnableLazyAFP=*/false);
     // addss xmm0, xmm1; ud2
     const auto Lines = NonLazyEnv.CompileBytes({0xf3, 0x0f, 0x58, 0xc1, 0x0f, 0x0b});
-    REQUIRE(!Lines.empty());
     CHECK(CountContaining(Lines, AFPActiveOffsetToken()) == 0);
     CHECK(CountContaining(Lines, "fpcr") == 0);
   }
 }
 
 TEST_CASE("LazyAFP - Every FP arithmetic, conv, compare, min/max, RPRES, FMA, and x87 F64 op activates FPCR.AH|NEP") {
+  RequireDisassembly();
   SECTION("SSE/AVX/FMA/F16C guarded FP ops") {
     JITCompileEnv Env(/*EnableAFP=*/true, /*EnableLazyAFP=*/true, /*EnableRPRES=*/true);
 
@@ -360,6 +300,7 @@ TEST_CASE("LazyAFP - Every FP arithmetic, conv, compare, min/max, RPRES, FMA, an
 }
 
 TEST_CASE("LazyAFP - Per-block amortization and multi-block shared cold stub") {
+  RequireDisassembly();
   JITCompileEnv Env(/*EnableAFP=*/true, /*EnableLazyAFP=*/true, /*EnableRPRES=*/true);
 
   SECTION("Multiple FP ops in one basic block emit only ONE guard and ONE cold stub") {

@@ -4,7 +4,6 @@
 #include "Common/InheritedFDs.h"
 
 #include <FEXCore/Config/Config.h>
-#include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
@@ -15,6 +14,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <linux/limits.h>
@@ -37,8 +37,8 @@ struct UserConfigs {
     WriteRootFS(Root / ".fex-emu/Config.json", "/user/rootfs");
     WriteRootFS(Root / "override.json", "/override/rootfs");
     setenv("HOME", Root.c_str(), 1);
-    for (const char* Name :
-         {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "FEX_APP_CONFIG_LOCATION", "FEX_APP_DATA_LOCATION", "FEX_APP_CONFIG", "SteamAppId"}) {
+    for (const char* Name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "FEX_APP_CONFIG_LOCATION", "FEX_APP_DATA_LOCATION", "FEX_APP_CONFIG",
+                             "SteamAppId", "STEAM_COMPAT_DATA_PATH"}) {
       unsetenv(Name);
     }
   }
@@ -118,23 +118,23 @@ Loaded Load(bool SecureExecution, char** Envp) {
     Envp);
 }
 
-// A FEXServer the caller runs on the socket name FEX connects to. It answers the RootFS request with a
+// A FEXServer the caller runs on the socket path FEX connects to. It answers the RootFS request with a
 // directory the caller controls.
 class CallerServer {
 public:
   static constexpr const char* RootFS = "/caller/rootfs";
 
-  CallerServer() {
+  explicit CallerServer(const fextl::string& SocketPath) {
     Listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     REQUIRE(Listener != -1);
     REQUIRE(pipe2(Stop, O_CLOEXEC) == 0);
 
-    // The abstract name FEXServerClient::ConnectToServer() tries first. If this user's own FEXServer
-    // already holds it, FEX would reach that server instead, which is just as much the caller's.
-    const auto Name = fextl::fmt::format("{}.FEXServer.Socket", getuid());
+    REQUIRE(SocketPath.size() < sizeof(sockaddr_un::sun_path));
+    std::filesystem::create_directories(std::filesystem::path {SocketPath}.parent_path());
     sockaddr_un Addr {.sun_family = AF_UNIX};
-    memcpy(Addr.sun_path + 1, Name.data(), Name.size());
-    Bound = bind(Listener, reinterpret_cast<sockaddr*>(&Addr), sizeof(Addr.sun_family) + 1 + Name.size()) == 0 && listen(Listener, 4) == 0;
+    memcpy(Addr.sun_path, SocketPath.data(), SocketPath.size());
+    REQUIRE(bind(Listener, reinterpret_cast<sockaddr*>(&Addr), sizeof(Addr)) == 0);
+    REQUIRE(listen(Listener, 4) == 0);
 
     Thread = std::thread([this] { Serve(); });
   }
@@ -148,7 +148,6 @@ public:
     close(Stop[1]);
   }
 
-  bool Bound {};
   std::atomic<int> Connections {};
 
 private:
@@ -273,37 +272,44 @@ TEST_CASE("SecureExecution - relative paths don't resolve in the caller's direct
 
 TEST_CASE("SecureExecution - no FEXServer chooses the RootFS") {
   UserConfigs User;
-  CallerServer Server;
 
-  auto System = [] {
+  // FEX starts the FEXServer next to it when it can't connect to one.
+  const auto Started = User.Root / "started";
+  std::ofstream(User.Root / "FEXServer") << "#!/bin/sh\n: > '" << Started.string() << "'\n";
+  std::filesystem::permissions(User.Root / "FEXServer", std::filesystem::perms::owner_all);
+
+  // A Steam build ignores the configured path and uses one in the data directory.
+  auto System = [&User] {
     auto Layer = fextl::make_unique<SystemValues>();
     Layer->Set(FEXCore::Config::CONFIG_ROOTFS, "/system/rootfs");
+    Layer->Set(FEXCore::Config::CONFIG_SERVERSOCKETPATH, (User.Root / "FEXServer.Socket").c_str());
     return Layer;
   };
+  CallerServer Server {WithConfig(false, System(), [] { return FEXServerClient::GetServerSocketPath(false); })};
+
   struct Client {
     bool SetUp;
     int ServerFD;
     fextl::string RootFS;
   };
-  auto Connect = [] {
-    const bool SetUp = FEXServerClient::SetupClient("/nonexistent/FEX");
+  auto Connect = [&User] {
+    const bool SetUp = FEXServerClient::SetupClient((User.Root / "FEX").c_str());
     return Client {SetUp, FEXServerClient::GetServerFD(), GetString(FEXCore::Config::CONFIG_ROOTFS)};
   };
 
-  // With credentials the caller did not have, FEX doesn't connect, and the system config's RootFS stays.
+  // With credentials the caller did not have, FEX neither connects to a server nor starts one, and the system config's RootFS stays.
   const auto Secure = WithConfig(true, System(), Connect);
   CHECK_FALSE(Secure.SetUp);
   CHECK(Secure.ServerFD == -1);
   CHECK(Secure.RootFS == "/system/rootfs");
   CHECK(Server.Connections == 0);
+  CHECK_FALSE(std::filesystem::exists(Started));
 
   // Normally the server's RootFS replaces it, which is what the check above guards against.
-  if (Server.Bound) {
-    const auto Normal = WithConfig(false, System(), Connect);
-    CHECK(Normal.SetUp);
-    CHECK(Normal.RootFS == CallerServer::RootFS);
-    CHECK(Server.Connections == 1);
-  }
+  const auto Normal = WithConfig(false, System(), Connect);
+  CHECK(Normal.SetUp);
+  CHECK(Normal.RootFS == CallerServer::RootFS);
+  CHECK(Server.Connections == 1);
 }
 
 TEST_CASE("SecureExecution - the thunk database reads only the system's configs") {

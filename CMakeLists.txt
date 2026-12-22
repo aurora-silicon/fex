@@ -458,7 +458,13 @@ add_compile_options(-Wno-trigraphs)
 add_compile_definitions(GLOBAL_DATA_DIRECTORY="${DATA_DIRECTORY}/")
 
 if (BUILD_TESTING)
-  find_package(Catch2 3 QUIET)
+  # Listing the tests starts every test program, and most of them abort on a host without 4 KB pages. PRE_TEST lists them when
+  # ctest runs, even with -R, instead of after linking. So on such a host, only ctest itself has to run with 4 KB pages.
+  set(CMAKE_CATCH_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST CACHE STRING "When to list the Catch2 tests")
+  set_property(CACHE CMAKE_CATCH_DISCOVER_TESTS_DISCOVERY_MODE PROPERTY STRINGS PRE_TEST POST_BUILD)
+
+  # Older versions count a skipped test as failed.
+  find_package(Catch2 3.7.1 QUIET)
   if (NOT Catch2_FOUND)
     add_subdirectory(External/Catch2/)
 

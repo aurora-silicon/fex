@@ -37,6 +37,13 @@ set(TESTS
 
 list(APPEND LIBS Common FEXCore FEXCore_Base JemallocLibs)
 
+# Tests include FEXCore's internal headers, so they need its CPU flags (crc32.h) and its VIXL_DISASSEMBLER setting, which changes
+# the layout of Arm64Emitter. The tests also use it to skip their disassembly checks.
+add_compile_options(${FEX_TUNE_COMPILE_FLAGS})
+if (ENABLE_VIXL_DISASSEMBLER)
+  add_compile_definitions(VIXL_DISASSEMBLER=1)
+endif()
+
 foreach(API_TEST ${TESTS})
   add_executable(${API_TEST} ${API_TEST}.cpp)
   target_link_libraries(${API_TEST} PRIVATE ${LIBS} Catch2::Catch2WithMain)
@@ -103,17 +110,13 @@ target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/
 target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
-if (ENABLE_VIXL_DISASSEMBLER)
-  target_compile_definitions(CallReturnNopPadding PRIVATE VIXL_DISASSEMBLER=1)
-  target_compile_definitions(PatchableDataMasks PRIVATE VIXL_DISASSEMBLER=1)
-  target_compile_definitions(VectorMemPair PRIVATE VIXL_DISASSEMBLER=1)
-endif()
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)

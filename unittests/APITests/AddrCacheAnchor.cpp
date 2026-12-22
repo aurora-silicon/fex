@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "Disassembly.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Addressing.h"
@@ -12,7 +13,6 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
-#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/ThreadPoolAllocator.h>
 #include <FEXCore/fextl/fmt.h>
@@ -26,7 +26,6 @@
 #include <cstring>
 #include <initializer_list>
 #include <optional>
-#include <string_view>
 #include <sys/mman.h>
 
 namespace {
@@ -49,37 +48,6 @@ public:
     return {0, UINT64_MAX, true};
   }
 };
-
-struct DisasmCapture {
-  bool Capturing {};
-  fextl::vector<fextl::string> Lines;
-
-  void Reset() {
-    Capturing = false;
-    Lines.clear();
-  }
-};
-
-DisasmCapture* ActiveCapture {};
-
-void CaptureMsgHandler(LogMan::DebugLevels, const char* Message) {
-  if (!ActiveCapture) {
-    return;
-  }
-  std::string_view View {Message};
-  if (View.find("Disassemble Begin") != std::string_view::npos) {
-    ActiveCapture->Lines.clear();
-    ActiveCapture->Capturing = true;
-    return;
-  }
-  if (View.find("Disassemble End") != std::string_view::npos) {
-    ActiveCapture->Capturing = false;
-    return;
-  }
-  if (ActiveCapture->Capturing) {
-    ActiveCapture->Lines.emplace_back(View);
-  }
-}
 
 struct JITTestEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
@@ -109,9 +77,6 @@ struct JITTestEnv {
     // Without FlagM the carry inversion also contains #0x20000000, which matches the anchor prefix.
     HostFeatures.SupportsFlagM = true;
 
-    ActiveCapture = &Capture;
-    LogMan::Msg::InstallHandler(CaptureMsgHandler);
-
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
@@ -135,7 +100,6 @@ struct JITTestEnv {
   }
 
   ~JITTestEnv() {
-    ActiveCapture = nullptr;
     if (CodeBuf && CodeBuf != MAP_FAILED) {
       FEXCore::Allocator::munmap(CodeBuf, CodeBufSize);
     }
@@ -155,24 +119,14 @@ struct JITTestEnv {
     }
     std::memset(CodeBuf, 0xCC, CodeBufSize);
     std::memcpy(CodeBuf, Bytes.begin(), Bytes.size());
-    Capture.Reset();
-    CTX->CompileRIP(Thread, reinterpret_cast<uint64_t>(CodeBuf));
+    Capture.Compile(*CTX, Thread, reinterpret_cast<uint64_t>(CodeBuf));
     return Capture.Lines;
   }
 };
-
-size_t CountContaining(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
-  size_t Count = 0;
-  for (const auto& Line : Lines) {
-    if (Line.find(Needle) != fextl::string::npos) {
-      ++Count;
-    }
-  }
-  return Count;
-}
 } // namespace
 
 TEST_CASE("AddrCacheAnchor - Negative stack offsets share a single 256-byte aligned anchor") {
+  RequireDisassembly();
   JITTestEnv Env;
   // mov rax, [rbp - 0x180]; mov rcx, [rbp - 0x188]; mov rdx, [rbp - 0x190]; ret
   // 48 8B 85 80 FE FF FF   mov rax, [rbp - 0x180]
@@ -185,7 +139,6 @@ TEST_CASE("AddrCacheAnchor - Negative stack offsets share a single 256-byte alig
     0x48, 0x8B, 0x95, 0x70, 0xFE, 0xFF, 0xFF,
     0xC3,
   });
-  REQUIRE(!Lines.empty());
 
   // Only one `sub x..., x..., #0x200` anchor should be emitted for all 3 accesses.
   CHECK(CountContaining(Lines, "#0x200") == 1);
@@ -198,6 +151,7 @@ TEST_CASE("AddrCacheAnchor - Negative stack offsets share a single 256-byte alig
 }
 
 TEST_CASE("AddrCacheAnchor - Unaligned large XMM offsets share a single 256-byte aligned anchor") {
+  RequireDisassembly();
   JITTestEnv Env;
   // movups xmm0, [rbx + 0x104]; movups xmm1, [rbx + 0x114]; ret
   // 0F 10 83 04 01 00 00   movups xmm0, [rbx + 0x104]
@@ -208,7 +162,6 @@ TEST_CASE("AddrCacheAnchor - Unaligned large XMM offsets share a single 256-byte
     0x0F, 0x10, 0x8B, 0x14, 0x01, 0x00, 0x00,
     0xC3,
   });
-  REQUIRE(!Lines.empty());
 
   // Only one `add x..., x..., #0x100` anchor should be emitted for both unaligned XMM loads.
   CHECK(CountContaining(Lines, "#0x100") == 1);
@@ -218,6 +171,7 @@ TEST_CASE("AddrCacheAnchor - Unaligned large XMM offsets share a single 256-byte
 }
 
 TEST_CASE("AddrCacheAnchor - Modifying BaseGPR invalidates cached anchor") {
+  RequireDisassembly();
   JITTestEnv Env;
   // mov rax, [rbp - 0x180]; add rbp, 0x10; mov rcx, [rbp - 0x188]; ret
   // 48 8B 85 80 FE FF FF   mov rax, [rbp - 0x180]
@@ -230,7 +184,6 @@ TEST_CASE("AddrCacheAnchor - Modifying BaseGPR invalidates cached anchor") {
     0x48, 0x8B, 0x8D, 0x78, 0xFE, 0xFF, 0xFF,
     0xC3,
   });
-  REQUIRE(!Lines.empty());
 
   // Two separate `#0x200` anchor computations must be emitted because rbp was modified in between.
   CHECK(CountContaining(Lines, "#0x200") == 2);

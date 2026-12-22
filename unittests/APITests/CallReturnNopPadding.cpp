@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "Disassembly.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Frontend.h"
@@ -13,7 +14,6 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
-#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/string.h>
@@ -59,37 +59,6 @@ public:
   }
 };
 
-struct DisasmCapture {
-  bool Capturing {};
-  fextl::vector<fextl::string> Lines;
-
-  void Reset() {
-    Capturing = false;
-    Lines.clear();
-  }
-};
-
-DisasmCapture* ActiveCapture {};
-
-void CaptureMsgHandler(LogMan::DebugLevels, const char* Message) {
-  if (!ActiveCapture) {
-    return;
-  }
-  std::string_view View {Message};
-  if (View.find("Disassemble Begin") != std::string_view::npos) {
-    ActiveCapture->Lines.clear();
-    ActiveCapture->Capturing = true;
-    return;
-  }
-  if (View.find("Disassemble End") != std::string_view::npos) {
-    ActiveCapture->Capturing = false;
-    return;
-  }
-  if (ActiveCapture->Capturing) {
-    ActiveCapture->Lines.emplace_back(View);
-  }
-}
-
 struct CallReturnNopTestEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   DummySignalDelegator SignalDelegation;
@@ -116,9 +85,6 @@ struct CallReturnNopTestEnv {
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
-
-    ActiveCapture = &Capture;
-    LogMan::Msg::InstallHandler(CaptureMsgHandler);
 
     PageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     REQUIRE(PageSize >= 4096);
@@ -147,8 +113,6 @@ struct CallReturnNopTestEnv {
   }
 
   ~CallReturnNopTestEnv() {
-    ActiveCapture = nullptr;
-    LogMan::Msg::InstallHandler(nullptr);
     if (Thread) {
       CTX->DestroyThread(Thread);
     }
@@ -176,9 +140,8 @@ struct CallReturnNopTestEnv {
   }
 
   uintptr_t CompileAt(size_t Offset) {
-    Capture.Reset();
     const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
-    CTX->CompileRIP(Thread, GuestRIP);
+    Capture.Compile(*CTX, Thread, GuestRIP);
     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
   }
 
@@ -193,17 +156,11 @@ struct CallReturnNopTestEnv {
   }
 
   bool HasDisasm(std::string_view Needle) const {
-    return std::any_of(Capture.Lines.begin(), Capture.Lines.end(),
-                       [Needle](const auto& Line) { return Line.find(Needle) != fextl::string::npos; });
+    return FindDisasm(Needle).has_value();
   }
 
   std::optional<size_t> FindDisasm(std::string_view Needle, size_t Start = 0) const {
-    for (size_t i = Start; i < Capture.Lines.size(); ++i) {
-      if (Capture.Lines[i].find(Needle) != fextl::string::npos) {
-        return i;
-      }
-    }
-    return std::nullopt;
+    return FindFirstContaining(Capture.Lines, Needle, Start);
   }
 
   size_t CountCallReturnBlocks(size_t Offset) {

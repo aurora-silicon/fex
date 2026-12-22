@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "Disassembly.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUBackend.h"
@@ -15,7 +16,6 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
-#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include "Utils/variable_length_integer.h"
 #include <FEXCore/fextl/fmt.h>
@@ -29,7 +29,6 @@
 #include <cstring>
 #include <initializer_list>
 #include <optional>
-#include <string_view>
 #include <sys/mman.h>
 
 namespace {
@@ -55,37 +54,6 @@ public:
     return {0, UINT64_MAX, true};
   }
 };
-
-struct DisasmCapture {
-  bool Capturing {};
-  fextl::vector<fextl::string> Lines;
-
-  void Reset() {
-    Capturing = false;
-    Lines.clear();
-  }
-};
-
-DisasmCapture* ActiveCapture {};
-
-void CaptureMsgHandler(LogMan::DebugLevels, const char* Message) {
-  if (!ActiveCapture) {
-    return;
-  }
-  std::string_view View {Message};
-  if (View.find("Disassemble Begin") != std::string_view::npos) {
-    ActiveCapture->Lines.clear();
-    ActiveCapture->Capturing = true;
-    return;
-  }
-  if (View.find("Disassemble End") != std::string_view::npos) {
-    ActiveCapture->Capturing = false;
-    return;
-  }
-  if (ActiveCapture->Capturing) {
-    ActiveCapture->Lines.emplace_back(View);
-  }
-}
 
 struct JITTestEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
@@ -113,9 +81,6 @@ struct JITTestEnv {
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
 
-    ActiveCapture = &Capture;
-    LogMan::Msg::InstallHandler(CaptureMsgHandler);
-
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
@@ -140,7 +105,6 @@ struct JITTestEnv {
   }
 
   ~JITTestEnv() {
-    ActiveCapture = nullptr;
     if (CodeBuf && CodeBuf != MAP_FAILED) {
       FEXCore::Allocator::munmap(CodeBuf, CodeBufSize);
     }
@@ -155,29 +119,13 @@ struct JITTestEnv {
     return static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
   }
 
-  fextl::vector<fextl::string> CompileAtOffset(size_t Offset, std::initializer_list<uint8_t> Bytes, int32_t MaxInst = -1) {
+  fextl::vector<fextl::string> CompileAtOffset(size_t Offset, std::initializer_list<uint8_t> Bytes, uint64_t MaxInst = 0) {
     REQUIRE(Offset + Bytes.size() <= CodeBufSize);
     std::memcpy(CodeBuf + Offset, Bytes.begin(), Bytes.size());
-    Capture.Reset();
-    const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
-    if (MaxInst < 0) {
-      CTX->CompileRIP(Thread, GuestRIP);
-    } else {
-      CTX->CompileRIPCount(Thread, GuestRIP, static_cast<uint64_t>(MaxInst));
-    }
+    Capture.Compile(*CTX, Thread, reinterpret_cast<uint64_t>(CodeBuf + Offset), MaxInst);
     return Capture.Lines;
   }
 };
-
-size_t CountMatching(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
-  size_t Count = 0;
-  for (const auto& Line : Lines) {
-    if (Line.find(Needle) != fextl::string::npos) {
-      ++Count;
-    }
-  }
-  return Count;
-}
 } // namespace
 
 TEST_CASE("BlockStartBitmap - direct bitmap lookup, multi-word scan, boundaries, and reset") {
@@ -262,13 +210,11 @@ TEST_CASE("BlockStartBitmap - end-to-end JIT block recovery without InlineJITBlo
   //   mov eax, [rdi]   (2 bytes: 8B 07, GuestA + 0)
   //   add eax, [rsi]   (2 bytes: 03 06, GuestA + 2)
   //   ret              (1 byte:  C3,    GuestA + 4)
-  const auto LinesA = Env.CompileAtOffset(0x000, {0x8B, 0x07, 0x03, 0x06, 0xC3});
-  REQUIRE(!LinesA.empty());
+  Env.CompileAtOffset(0x000, {0x8B, 0x07, 0x03, 0x06, 0xC3});
 
   // Block B (offset 0x100): single instruction (MaxInst = 1, SingleInst == true):
   //   add eax, 7   (3 bytes: 83 C0 07)
-  const auto LinesB = Env.CompileAtOffset(0x100, {0x83, 0xC0, 0x07}, /*MaxInst=*/1);
-  REQUIRE(!LinesB.empty());
+  Env.CompileAtOffset(0x100, {0x83, 0xC0, 0x07}, /*MaxInst=*/1);
 
   const uint64_t GuestA = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x000);
   const uint64_t GuestB = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x100);
@@ -415,6 +361,7 @@ TEST_CASE("BlockStartBitmap - MappedCodeCacheFile sorted offset table lookup") {
 }
 
 TEST_CASE("BlockStartBitmap - zero-instruction EmitEntryPoint on leaf-RET and post-CALL return") {
+  RequireDisassembly();
   JITTestEnv Env;
 
   SECTION("Pure leaf-RET entry emits 0 EmitEntryPoint instructions (no adr/str to x28)") {
@@ -424,13 +371,12 @@ TEST_CASE("BlockStartBitmap - zero-instruction EmitEntryPoint on leaf-RET and po
       0x89, 0xF8,       // mov eax, edi
       0xC3,             // ret
     });
-    REQUIRE(!Lines.empty());
     for (size_t i = 0; i < Lines.size(); ++i) {
       UNSCOPED_INFO("Leaf[" << i << "]: " << Lines[i]);
     }
 
     // Zero stores to [x28] (old InlineJITBlockHeader offset 0).
-    CHECK(CountMatching(Lines, "[x28]") == 0);
+    CHECK(CountContaining(Lines, "[x28]") == 0);
     // First emitted instruction is the guest `add` itself (not `adr` or `str`).
     CHECK(Lines[0].find("adr ") == fextl::string::npos);
     CHECK(Lines[0].find("str ") == fextl::string::npos);
@@ -444,26 +390,19 @@ TEST_CASE("BlockStartBitmap - zero-instruction EmitEntryPoint on leaf-RET and po
       0xB8, 0x34, 0x12, 0x00, 0x00, // mov eax, 0x1234
       0xC3,                         // ret
     });
-    REQUIRE(!Lines.empty());
     for (size_t i = 0; i < Lines.size(); ++i) {
       UNSCOPED_INFO("CallRet[" << i << "]: " << Lines[i]);
     }
 
     // Zero stores to [x28] anywhere in the entire multiblock (neither entry nor l_CallReturn).
-    CHECK(CountMatching(Lines, "[x28]") == 0);
+    CHECK(CountContaining(Lines, "[x28]") == 0);
 
-    // Find the movz for 0x1234 (`mov w..., #0x1234`); the instruction immediately before it
-    // must be the CALL's exit branch (`b #...` or `bl #...`), proving 0 EmitEntryPoint instructions at l_CallReturn.
-    size_t MovIdx = Lines.size();
-    for (size_t i = 0; i < Lines.size(); ++i) {
-      if (Lines[i].find("#0x1234") != fextl::string::npos) {
-        MovIdx = i;
-        break;
-      }
-    }
-    REQUIRE(MovIdx > 0);
-    REQUIRE(MovIdx < Lines.size());
-    CHECK((Lines[MovIdx - 1].find("b #") != fextl::string::npos || Lines[MovIdx - 1].find("bl #") != fextl::string::npos ||
-           Lines[MovIdx - 1].find("b ") != fextl::string::npos));
+    // Find the guest `mov`; the instruction immediately before it must be the CALL's exit branch (`b #...` or `bl #...`),
+    // proving 0 EmitEntryPoint instructions at l_CallReturn. Includes the register, because the return address can contain 0x1234.
+    const auto MovIdx = FindFirstContaining(Lines, "mov w4, #0x1234");
+    REQUIRE(MovIdx.has_value());
+    REQUIRE(*MovIdx > 0);
+    const auto& Exit = Lines[*MovIdx - 1];
+    CHECK((Exit.starts_with("b #") || Exit.starts_with("bl #")));
   }
 }

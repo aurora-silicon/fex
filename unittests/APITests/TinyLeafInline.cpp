@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#include "BlockInstructions.h"
+#include "Disassembly.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Frontend.h"
@@ -11,14 +13,12 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
-#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/set.h>
-#include <FEXCore/fextl/string.h>
-#include <FEXCore/fextl/vector.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -62,37 +62,6 @@ public:
   }
 };
 
-struct DisasmCapture {
-  bool Capturing {};
-  fextl::vector<fextl::string> Lines;
-
-  void Reset() {
-    Capturing = false;
-    Lines.clear();
-  }
-};
-
-DisasmCapture* ActiveCapture {};
-
-void CaptureMsgHandler(LogMan::DebugLevels, const char* Message) {
-  if (!ActiveCapture) {
-    return;
-  }
-  std::string_view View {Message};
-  if (View.find("Disassemble Begin") != std::string_view::npos) {
-    ActiveCapture->Lines.clear();
-    ActiveCapture->Capturing = true;
-    return;
-  }
-  if (View.find("Disassemble End") != std::string_view::npos) {
-    ActiveCapture->Capturing = false;
-    return;
-  }
-  if (ActiveCapture->Capturing) {
-    ActiveCapture->Lines.emplace_back(View);
-  }
-}
-
 struct TinyLeafTestEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   DummySignalDelegator SignalDelegation;
@@ -119,9 +88,6 @@ struct TinyLeafTestEnv {
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
 
-    ActiveCapture = &Capture;
-    LogMan::Msg::InstallHandler(CaptureMsgHandler);
-
     CodeBuf = static_cast<uint8_t*>(mmap(nullptr, CodeBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     REQUIRE(CodeBuf != MAP_FAILED);
     std::memset(CodeBuf, 0xCC, CodeBufSize);
@@ -144,8 +110,6 @@ struct TinyLeafTestEnv {
   }
 
   ~TinyLeafTestEnv() {
-    ActiveCapture = nullptr;
-    LogMan::Msg::InstallHandler(nullptr);
     if (Thread) {
       CTX->DestroyThread(Thread);
     }
@@ -171,46 +135,13 @@ struct TinyLeafTestEnv {
   }
 
   uintptr_t CompileAt(size_t Offset, uint64_t MaxInst = 0) {
-    Capture.Reset();
     const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
-    if (MaxInst != 0) {
-      CTX->CompileRIPCount(Thread, GuestRIP, MaxInst);
-    } else {
-      CTX->CompileRIP(Thread, GuestRIP);
-    }
-    const auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP);
-
-    // The disassembly includes the trailing exit linker pointer. Its low word
-    // can decode as BL or STP depending on ASLR. Verify the literal before
-    // dropping its two words so a layout change cannot hide real instructions.
-    if (HostCode && !Capture.Lines.empty()) {
-      const auto Linker = Thread->CurrentFrame->Pointers.ExitFunctionLinker;
-      constexpr size_t LiteralWords = sizeof(Linker) / sizeof(uint32_t);
-      REQUIRE(Capture.Lines.size() >= LiteralWords);
-      const auto CodeWords = Capture.Lines.size() - LiteralWords;
-      const auto* Literal = reinterpret_cast<const void*>(HostCode + CodeWords * sizeof(uint32_t));
-      REQUIRE(std::memcmp(Literal, &Linker, sizeof(Linker)) == 0);
-      Capture.Lines.resize(CodeWords);
-    }
-    return HostCode;
+    Capture.Compile(*CTX, Thread, GuestRIP, MaxInst);
+    return Thread->LookupCache->FindBlock(Thread, GuestRIP);
   }
 
   bool HasDisasm(std::string_view Needle) const {
-    for (const auto& Line : Capture.Lines) {
-      if (Line.find(Needle) != fextl::string::npos) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  std::optional<size_t> FindDisasmIndex(std::string_view Needle) const {
-    for (size_t i = 0; i < Capture.Lines.size(); ++i) {
-      if (Capture.Lines[i].find(Needle) != fextl::string::npos) {
-        return i;
-      }
-    }
-    return std::nullopt;
+    return FindFirstContaining(Capture.Lines, Needle).has_value();
   }
 };
 } // namespace
@@ -244,11 +175,13 @@ TEST_CASE("TinyLeafInline - pure ALU leaf inlines with architectural stack write
   CHECK(!Leaf.HasMemoryAccess);
   CHECK(Leaf.IsDiskCacheWindowed);
 
+#ifdef VIXL_DISASSEMBLER
   // Zero CallRetStack push (`stp ..., [x27, #-16]!` or `bl`) for the inlined call,
   // while preserving the architectural return-address write to `[RSP - 8]`.
   CHECK(!Env.HasDisasm("bl "));
   CHECK(!Env.HasDisasm("stp "));
   CHECK(Env.HasDisasm("stur "));
+#endif
 }
 
 TEST_CASE("TinyLeafInline - memory-reading getter preserves exact callee RIP and guest stack push/pop") {
@@ -292,14 +225,19 @@ TEST_CASE("TinyLeafInline - memory-reading getter preserves exact callee RIP and
   CHECK(Env.SyscallHandler.ProtectedPages.contains(Page0));
   CHECK(Env.SyscallHandler.ProtectedPages.contains(Page1));
 
+#ifdef VIXL_DISASSEMBLER
   // No CallRetStack push or direct `bl` emitted for the inlined call.
   CHECK(!Env.HasDisasm("bl "));
+#endif
 
   // Locate the inlined `ldrb ..., [..., #82]` instruction and verify RestoreRIPFromHostPC
   // reconstructs exact callee LeafPC (not CallPC!) if the load faults.
-  const auto LdrbIdx = Env.FindDisasmIndex("ldrb");
-  REQUIRE(LdrbIdx.has_value());
-  const uint64_t LdrbHostPC = HostCode + (*LdrbIdx) * 4ULL;
+  const auto* Tail = Env.Impl()->GetBlockInfoFromHostPC(Env.Thread, HostCode).InlineTail;
+  REQUIRE(Tail != nullptr);
+  const auto Insns = InstructionsUntilExit({reinterpret_cast<const uint32_t*>(HostCode), reinterpret_cast<const uint32_t*>(Tail)});
+  const auto Ldrb = std::ranges::find_if(Insns, [](uint32_t W) { return (W & 0xFFFFFC00U) == 0x39414800U; });
+  REQUIRE(Ldrb != Insns.end());
+  const uint64_t LdrbHostPC = reinterpret_cast<uint64_t>(&*Ldrb);
   // The block is found from the host PC via the code buffer's block-start bitmap.
   const uint64_t RestoredRIP = Env.Impl()->RestoreRIPFromHostPC(Env.Thread, LdrbHostPC);
   CHECK(RestoredRIP == LeafPC);
@@ -404,7 +342,9 @@ TEST_CASE("TinyLeafInline - 4-insn max boundary and consecutive inlined calls in
   CHECK(Decoded->InlinedLeaves.at(Call2PC).HasMemoryAccess);
   CHECK(Decoded->InlinedLeaves.at(Call2PC).NumBodyInstructions == 4);
   CHECK(Decoded->Blocks.size() == 1); // Both calls inlined into a single basic block!
+#ifdef VIXL_DISASSEMBLER
   CHECK(!Env.HasDisasm("bl "));
+#endif
 }
 
 TEST_CASE("TinyLeafInline - strict opcode allow-list rejects segment moves, CLI/STI, INS/OUTS, MASKMOV, and DIV without RSP corruption") {
@@ -449,10 +389,12 @@ TEST_CASE("TinyLeafInline - strict opcode allow-list rejects segment moves, CLI/
     CHECK(Decoded->InlinedLeaves.empty());
     // Must stay a normal 2-block CALL + CallReturnBlock with CallRetStack push (no partial inline).
     CHECK(Decoded->Blocks.size() == 2);
+#ifdef VIXL_DISASSEMBLER
     CHECK(Env.HasDisasm("stp "));
     // Normal CALL pushes NextRIP once (single `str ...` to guest stack in caller block);
     // verify there is no stray partial-leaf stack adjustment (`add` back of RSP without RET).
     CHECK(!Env.HasDisasm("ldr w4, [x11]"));
+#endif
   }
 
   // Verify allow-listed read-only leaves (MOVSXD, MOVSS load, CMOV/SET/BSWAP/POPCNT, NOP) still inline.

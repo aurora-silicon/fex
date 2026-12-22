@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "Disassembly.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
@@ -16,7 +17,6 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
-#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/string.h>
@@ -29,7 +29,6 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <sys/mman.h>
 
 namespace {
@@ -55,37 +54,6 @@ public:
     return {0, UINT64_MAX, true};
   }
 };
-
-struct DisasmCapture {
-  bool Capturing {};
-  fextl::vector<fextl::string> Lines;
-
-  void Reset() {
-    Capturing = false;
-    Lines.clear();
-  }
-};
-
-DisasmCapture* ActiveCapture {};
-
-void CaptureMsgHandler(LogMan::DebugLevels, const char* Message) {
-  if (!ActiveCapture) {
-    return;
-  }
-  std::string_view View {Message};
-  if (View.find("Disassemble Begin") != std::string_view::npos) {
-    ActiveCapture->Lines.clear();
-    ActiveCapture->Capturing = true;
-    return;
-  }
-  if (View.find("Disassemble End") != std::string_view::npos) {
-    ActiveCapture->Capturing = false;
-    return;
-  }
-  if (ActiveCapture->Capturing) {
-    ActiveCapture->Lines.emplace_back(View);
-  }
-}
 
 struct JITTestEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
@@ -113,9 +81,6 @@ struct JITTestEnv {
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
 
-    ActiveCapture = &Capture;
-    LogMan::Msg::InstallHandler(CaptureMsgHandler);
-
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
@@ -139,7 +104,6 @@ struct JITTestEnv {
   }
 
   ~JITTestEnv() {
-    ActiveCapture = nullptr;
     if (CodeBuf && CodeBuf != MAP_FAILED) {
       FEXCore::Allocator::munmap(CodeBuf, CodeBufSize);
     }
@@ -163,8 +127,7 @@ struct JITTestEnv {
     }
     std::memset(CodeBuf, 0xCC, CodeBufSize);
     std::memcpy(CodeBuf, Bytes.begin(), Bytes.size());
-    Capture.Reset();
-    CTX->CompileRIP(Thread, reinterpret_cast<uint64_t>(CodeBuf));
+    Capture.Compile(*CTX, Thread, reinterpret_cast<uint64_t>(CodeBuf));
     return Capture.Lines;
   }
 
@@ -186,25 +149,6 @@ struct JITTestEnv {
   }
 };
 
-size_t CountContaining(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
-  size_t Count = 0;
-  for (const auto& Line : Lines) {
-    if (Line.find(Needle) != fextl::string::npos) {
-      ++Count;
-    }
-  }
-  return Count;
-}
-
-std::optional<size_t> FindFirstContaining(const fextl::vector<fextl::string>& Lines, std::string_view Needle, size_t Start = 0) {
-  for (size_t i = Start; i < Lines.size(); ++i) {
-    if (Lines[i].find(Needle) != fextl::string::npos) {
-      return i;
-    }
-  }
-  return std::nullopt;
-}
-
 size_t CountNonZero(const fextl::vector<uint8_t>& Vec) {
   size_t Count = 0;
   for (uint8_t V : Vec) {
@@ -217,10 +161,10 @@ size_t CountNonZero(const fextl::vector<uint8_t>& Vec) {
 } // namespace
 
 TEST_CASE("ColdBranchStubs - RET falls straight through into ret and cold miss stub balances HW RAS") {
+  RequireDisassembly();
   JITTestEnv Env;
   // mov eax, edi; ret
   const auto Lines = Env.CompileBytes({0x89, 0xF8, 0xC3});
-  REQUIRE(!Lines.empty());
 
   const auto PopIdx = FindFirstContaining(Lines, "ldp x0, x1, [x25], #16");
   REQUIRE(PopIdx.has_value());
@@ -243,12 +187,12 @@ TEST_CASE("ColdBranchStubs - RET falls straight through into ret and cold miss s
 }
 
 TEST_CASE("ColdBranchStubs - Indirect JMP and CALL invert L1 hit to fall-through cbnz") {
+  RequireDisassembly();
   JITTestEnv Env;
 
   SECTION("Indirect JMP falls through into br x1 with out-of-line Dispatcher miss stub") {
     // jmp rax
     const auto Lines = Env.CompileBytes({0xFF, 0xE0});
-    REQUIRE(!Lines.empty());
 
     const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x0, [x0]");
     REQUIRE(L1Idx.has_value());
@@ -266,7 +210,6 @@ TEST_CASE("ColdBranchStubs - Indirect JMP and CALL invert L1 hit to fall-through
   SECTION("Indirect CALL with known return block falls through into adr+stp+blr x1") {
     // call rax; mov eax, 1; ud2 (avoid 0x90 nop after call, which Frontend treats as noreturn padding)
     const auto Lines = Env.CompileBytes({0xFF, 0xD0, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x0B});
-    REQUIRE(!Lines.empty());
 
     const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x0, [x0]");
     REQUIRE(L1Idx.has_value());
@@ -284,12 +227,12 @@ TEST_CASE("ColdBranchStubs - Indirect JMP and CALL invert L1 hit to fall-through
 }
 
 TEST_CASE("ColdBranchStubs - Truncated CALL (invalid CallReturnBlock) uses b/br instead of bl/blr") {
+  RequireDisassembly();
   JITTestEnv Env;
 
   SECTION("Direct CALL followed by INT3 padding emits b (not bl)") {
     // call +0x1000; int3 (0xCC stops multiblock decoding past CALL -> CallReturnBlock invalid)
     const auto Lines = Env.CompileBytes({0xE8, 0xFB, 0x0F, 0x00, 0x00, 0xCC});
-    REQUIRE(!Lines.empty());
 
     const auto PushZeroIdx = FindFirstContaining(Lines, "stp xzr, xzr, [x25, #-16]!");
     REQUIRE(PushZeroIdx.has_value());
@@ -301,7 +244,6 @@ TEST_CASE("ColdBranchStubs - Truncated CALL (invalid CallReturnBlock) uses b/br 
   SECTION("Indirect CALL followed by INT3 padding emits br (not blr)") {
     // call rax; int3
     const auto Lines = Env.CompileBytes({0xFF, 0xD0, 0xCC});
-    REQUIRE(!Lines.empty());
 
     const auto PushZeroIdx = FindFirstContaining(Lines, "stp xzr, xzr, [x25, #-16]!");
     REQUIRE(PushZeroIdx.has_value());
@@ -411,8 +353,7 @@ TEST_CASE("ColdBranchStubs - RestoreRIPFromHostPC returns Frame->State.rip for D
   JITTestEnv Env;
   // Compile a block; BlockStartBitmap automatically maps HostPC -> JITCodeHeader without
   // needing any runtime InlineJITBlockHeader store.
-  const auto Lines = Env.CompileBytes({0x89, 0xF8, 0xC3});
-  REQUIRE(!Lines.empty());
+  Env.CompileBytes({0x89, 0xF8, 0xC3});
 
   const uint64_t GuestEntry = reinterpret_cast<uint64_t>(Env.CodeBuf);
   const uintptr_t HostEntry = Env.Thread->LookupCache->FindBlock(Env.Thread, GuestEntry);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "Disassembly.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Addressing.h"
@@ -12,7 +13,6 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
-#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/string.h>
@@ -24,7 +24,6 @@
 #include <cstring>
 #include <initializer_list>
 #include <optional>
-#include <string_view>
 #include <sys/mman.h>
 
 namespace {
@@ -47,37 +46,6 @@ public:
     return {0, UINT64_MAX, true};
   }
 };
-
-struct DisasmCapture {
-  bool Capturing {};
-  fextl::vector<fextl::string> Lines;
-
-  void Reset() {
-    Capturing = false;
-    Lines.clear();
-  }
-};
-
-DisasmCapture* ActiveCapture {};
-
-void CaptureMsgHandler(LogMan::DebugLevels, const char* Message) {
-  if (!ActiveCapture) {
-    return;
-  }
-  std::string_view View {Message};
-  if (View.find("Disassemble Begin") != std::string_view::npos) {
-    ActiveCapture->Lines.clear();
-    ActiveCapture->Capturing = true;
-    return;
-  }
-  if (View.find("Disassemble End") != std::string_view::npos) {
-    ActiveCapture->Capturing = false;
-    return;
-  }
-  if (ActiveCapture->Capturing) {
-    ActiveCapture->Lines.emplace_back(View);
-  }
-}
 
 struct JITTestEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
@@ -107,9 +75,6 @@ struct JITTestEnv {
     // The carry-sinking checks require the FlagM CFINV instruction.
     HostFeatures.SupportsFlagM = true;
 
-    ActiveCapture = &Capture;
-    LogMan::Msg::InstallHandler(CaptureMsgHandler);
-
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
@@ -133,7 +98,6 @@ struct JITTestEnv {
   }
 
   ~JITTestEnv() {
-    ActiveCapture = nullptr;
     if (CodeBuf && CodeBuf != MAP_FAILED) {
       FEXCore::Allocator::munmap(CodeBuf, CodeBufSize);
     }
@@ -153,24 +117,14 @@ struct JITTestEnv {
     }
     std::memset(CodeBuf, 0xCC, CodeBufSize);
     std::memcpy(CodeBuf, Bytes.begin(), Bytes.size());
-    Capture.Reset();
-    CTX->CompileRIP(Thread, reinterpret_cast<uint64_t>(CodeBuf));
+    Capture.Compile(*CTX, Thread, reinterpret_cast<uint64_t>(CodeBuf));
     return Capture.Lines;
   }
 };
-
-size_t CountContaining(const fextl::vector<fextl::string>& Lines, std::string_view Needle) {
-  size_t Count = 0;
-  for (const auto& Line : Lines) {
-    if (Line.find(Needle) != fextl::string::npos) {
-      ++Count;
-    }
-  }
-  return Count;
-}
 } // namespace
 
 TEST_CASE("RIPAnchorAndCfinv - 4KB RIP-relative page anchor reuses base across nearby global/IAT loads") {
+  RequireDisassembly();
   JITTestEnv Env;
   // CodeBuf is page-aligned (0x...000).
   // 0x00: 48 8B 05 09 01 05 00   mov rax, [rip + 0x50109]  -> target page +0x50000, residual 0x110
@@ -183,7 +137,6 @@ TEST_CASE("RIPAnchorAndCfinv - 4KB RIP-relative page anchor reuses base across n
     0x48, 0x8B, 0x15, 0x1B, 0x01, 0x05, 0x00,
     0xC3,
   });
-  REQUIRE(!Lines.empty());
 
   // Only one 48-bit address materialization (<= 2 movk instructions) should be emitted for all 3 loads
   // instead of 3 separate mov/movk/movk sequences (6 movk instructions).
@@ -194,6 +147,7 @@ TEST_CASE("RIPAnchorAndCfinv - 4KB RIP-relative page anchor reuses base across n
 }
 
 TEST_CASE("RIPAnchorAndCfinv - SinkCarryInvert moves cfinv out of hot loop/branch into cold exit") {
+  RequireDisassembly();
   JITTestEnv Env;
 
   // Hot loop with ADD (uninverted CF) -> JNE back-edge (kills CF) vs cold RET exit (CF live):
@@ -205,22 +159,13 @@ TEST_CASE("RIPAnchorAndCfinv - SinkCarryInvert moves cfinv out of hot loop/branc
     0x75, 0xFB,
     0xC3,
   });
-  REQUIRE(!LoopLines.empty());
 
-  size_t BneIdx = LoopLines.size();
-  size_t CfinvIdx = LoopLines.size();
-  for (size_t i = 0; i < LoopLines.size(); ++i) {
-    if (BneIdx == LoopLines.size() && LoopLines[i].find("b.ne ") != fextl::string::npos) {
-      BneIdx = i;
-    }
-    if (CfinvIdx == LoopLines.size() && LoopLines[i].find("cfinv") != fextl::string::npos) {
-      CfinvIdx = i;
-    }
-  }
-  REQUIRE(BneIdx < LoopLines.size());
-  REQUIRE(CfinvIdx < LoopLines.size());
+  const auto BneIdx = FindFirstContaining(LoopLines, "b.ne ");
+  const auto CfinvIdx = FindFirstContaining(LoopLines, "cfinv");
+  REQUIRE(BneIdx.has_value());
+  REQUIRE(CfinvIdx.has_value());
   // cfinv must be sunk AFTER b.ne (into the cold exit block), not executed inside the hot loop.
-  CHECK(CfinvIdx > BneIdx);
+  CHECK(*CfinvIdx > *BneIdx);
 
   // Hot straight-line ADD -> JZ far external exit (CF live) vs fallthrough ADD (kills CF):
   // 0x0: 01 D0                  add eax, edx
@@ -233,19 +178,9 @@ TEST_CASE("RIPAnchorAndCfinv - SinkCarryInvert moves cfinv out of hot loop/branc
     0x83, 0xC0, 0x01,
     0xC3,
   });
-  REQUIRE(!BranchLines.empty());
 
-  size_t BeqIdx = BranchLines.size();
-  size_t FirstCfinvIdx = BranchLines.size();
-  for (size_t i = 0; i < BranchLines.size(); ++i) {
-    if (BeqIdx == BranchLines.size() && BranchLines[i].find("b.eq ") != fextl::string::npos) {
-      BeqIdx = i;
-    }
-    if (FirstCfinvIdx == BranchLines.size() && BranchLines[i].find("cfinv") != fextl::string::npos) {
-      FirstCfinvIdx = i;
-    }
-  }
-  REQUIRE(BeqIdx < BranchLines.size());
+  const auto BeqIdx = FindFirstContaining(BranchLines, "b.eq ");
+  REQUIRE(BeqIdx.has_value());
   // No cfinv may precede the hot-path b.eq branch.
-  CHECK(FirstCfinvIdx > BeqIdx);
+  CHECK(FindFirstContaining(BranchLines, "cfinv").value_or(BranchLines.size()) > *BeqIdx);
 }
