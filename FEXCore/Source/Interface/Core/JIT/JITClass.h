@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/LoopHeaderAnalysis.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include "Interface/Core/JIT/SuspendAnalysis.h"
@@ -115,8 +116,11 @@ private:
   CPUBackend::CompiledCode CodeData {};
 
   fextl::vector<ARMEmitter::BiDirectionalLabel> JumpTargets;
-  fextl::vector<uint32_t> BlockOrder;
-  fextl::vector<uint8_t> IsBackEdgeTarget;
+
+  // Where to look for pending signals, see FindPendingInterruptChecks.
+  LoopHeaderAnalysis LoopHeaders;
+  fextl::vector<uint32_t> EntryBlocks;
+  fextl::vector<uint32_t> CallReturnBlocks;
 
   ARMEmitter::BiDirectionalLabel* JumpTarget(IR::OrderedNodeWrapper Node) {
     auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
@@ -173,13 +177,16 @@ private:
   };
   fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
 
-#ifdef _WIN32
   struct PendingExternalEntryStub {
     uint64_t GuestRIP;
     uint32_t GuestEntryOffset;
     ARMEmitter::BiDirectionalLabel* InternalTarget;
   };
   fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
+
+#ifdef _WIN32
+  fextl::vector<uint32_t> BlockOrder;
+
   struct PendingSuspendStub {
     ARMEmitter::ForwardLabel ColdLabel;
     uint32_t GuestEntryOffset;
@@ -725,6 +732,12 @@ private:
 
   void EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper, ARMEmitter::Register Lower,
                   ARMEmitter::Register Divisor);
+
+  void FindPendingInterruptChecks(bool CheckTF);
+  [[nodiscard]]
+  bool NeedsPendingInterruptCheck(const IR::IROp_CodeBlock* Block) const {
+    return LoopHeaders.IsAlwaysChecked(Block->ID) || (Block->GuestEntryOffset != 0 && LoopHeaders.IsLoopHeader(Block->ID));
+  }
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck(uint32_t GuestEntryOffset);
