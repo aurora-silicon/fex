@@ -42,20 +42,18 @@ struct Result {
   uint32_t BX;
 };
 
-Result Loop() {
+extern "C" const char LoopCarryHead[];
+
+// Not inlined, because it defines a symbol
+__attribute__((noinline)) Result Loop() {
   Result Res {};
-  __asm volatile(
-#if defined(__x86_64__)
-    "lea rsi, [rip + 1f]\n"
-#else
-    "call 3f\n3: pop esi\nadd esi, offset 1f - 3b\n"
-#endif
-    R"(
-    mov %[Head], esi
+  LoopHead = reinterpret_cast<uintptr_t>(LoopCarryHead);
+  __asm volatile(R"(
     xor esi, esi
     mov ebx, 0x10
     jmp 2f
-  1:
+  .globl LoopCarryHead
+  LoopCarryHead:
     # Only reached with a set carry
     setnc dl
     movzx edx, dl
@@ -65,11 +63,11 @@ Result Loop() {
     cmp ecx, 1
     sbb eax, eax
     add eax, 1
-    je 1b
+    je LoopCarryHead
     xor eax, eax
     mov %[BX], ebx
   )"
-    : "=&S"(Res.WrongCarry), [BX] "=m"(Res.BX), [Head] "=m"(LoopHead)
+    : "=&S"(Res.WrongCarry), [BX] "=m"(Res.BX)
     : [Done] "m"(Done)
     : "eax", "ebx", "ecx", "edx", "cc", "memory");
   return Res;

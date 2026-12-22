@@ -11,12 +11,13 @@ extern "C" const char AfterFault[];
 
 // The upper halves of the YMM registers need 64 bytes of spill slots. 150,000 times that is more than a stack of 8 MiB.
 asm(R"(
+.intel_syntax noprefix
 .text
 .p2align 4
 .globl FaultingLoop
 FaultingLoop:
   xor edx, edx
-1:
+2:
 .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
   vpaddq ymm\n, ymm\n, ymm\n
 .endr
@@ -27,7 +28,7 @@ AfterFault:
   vpxor ymm\n, ymm0, ymm\n
 .endr
   dec rdi
-  jnz 1b
+  jnz 2b
   vzeroupper
   ret
 )");

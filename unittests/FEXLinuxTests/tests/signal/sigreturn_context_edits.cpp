@@ -298,7 +298,7 @@ __attribute__((noinline)) static bool SpinAF(uint8_t& ZFKept, uint8_t& PFKept) {
   int Ok = 0;
   uintptr_t Index;
   __asm volatile(R"(
-    mov %[InLoop], 1
+    mov dword ptr %[InLoop], 1
     xor %k[Index], %k[Index]
     add %k[Index], 0
   .LSpinAF:
@@ -306,12 +306,12 @@ __attribute__((noinline)) static bool SpinAF(uint8_t& ZFKept, uint8_t& PFKept) {
     movzx %k[Index], ah
     movzx %k[Index], byte ptr [%[Table] + %[Index]]
     jecxz .LSpinAF
-    mov %[Ok], 1
+    mov dword ptr %[Ok], 1
   .global EscapeAF
   EscapeAF:
     setz byte ptr [%[ZFKept]]
     setp byte ptr [%[PFKept]]
-    mov %[InLoop], 0
+    mov dword ptr %[InLoop], 0
   )"
                  : [Index] "=&c"(Index), [Ok] "+m"(Ok), [InLoop] "=m"(InLoop)
                  : [ZFKept] "r"(&ZFKept), [PFKept] "r"(&PFKept), [Table] "r"(AFBit)
