@@ -127,7 +127,7 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
 #endif
 }
 
-ContextImpl::JITBlockInfo ContextImpl::GetBlockInfoFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
+ContextImpl::JITBlockInfo ContextImpl::GetBlockInfoFromHostPC(const FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
   uintptr_t BlockBegin = 0;
   if (Thread && Thread->CPUBackend) {
     BlockBegin = Thread->CPUBackend->FindBlockHeader(HostPC);
@@ -192,6 +192,38 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
 
   // Fallback to what is stored in the RIP currently.
   return Frame->State.rip;
+}
+
+static const CPU::CPUBackend::JITPinnedVectorRange* FindPinnedVectorRange(const ContextImpl::JITBlockInfo& Info, uint64_t HostPC) {
+  if (!Info.InlineTail) {
+    return nullptr;
+  }
+
+  const uint64_t Offset = HostPC - reinterpret_cast<uint64_t>(Info.InlineHeader);
+  const auto* Ranges = reinterpret_cast<const CPU::CPUBackend::JITPinnedVectorRange*>(
+    reinterpret_cast<uintptr_t>(Info.InlineTail) + Info.InlineTail->OffsetToPinnedVectorRanges);
+  for (uint32_t i = 0; i < Info.InlineTail->NumberOfPinnedVectorRanges; ++i) {
+    if (Offset >= Ranges[i].HostBegin && Offset < Ranges[i].HostEnd) {
+      return &Ranges[i];
+    }
+  }
+  return nullptr;
+}
+
+void ContextImpl::SpillPinnedVectorState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostFPRs) {
+  if (const auto* Range = FindPinnedVectorRange(GetBlockInfoFromHostPC(Thread, HostPC), HostPC)) {
+    for (uint32_t i = 0; i < Range->Count; ++i) {
+      memcpy(&Thread->CurrentFrame->State.avx_high[Range->Slot[i]][0], &HostFPRs[Range->VReg[i]], sizeof(__uint128_t));
+    }
+  }
+}
+
+void ContextImpl::FillPinnedVectorState(const FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, __uint128_t* HostFPRs) {
+  if (const auto* Range = FindPinnedVectorRange(GetBlockInfoFromHostPC(Thread, HostPC), HostPC)) {
+    for (uint32_t i = 0; i < Range->Count; ++i) {
+      memcpy(&HostFPRs[Range->VReg[i]], &Thread->CurrentFrame->State.avx_high[Range->Slot[i]][0], sizeof(__uint128_t));
+    }
+  }
 }
 
 uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,

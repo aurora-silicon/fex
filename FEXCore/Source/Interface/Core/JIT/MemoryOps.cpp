@@ -141,10 +141,9 @@ DEF_OP(LoadRegister) {
     mov(GetReg(Node).X(), StaticRegisters[Op->Reg].X());
   } else if (Op->Class == IR::RegClass::FPR) {
     const auto regSize = HostSupportsAVX256 ? IR::OpSize::i256Bit : IR::OpSize::i128Bit;
-    LOGMAN_THROW_A_FMT(Op->Reg < StaticFPRegisters.size(), "out of range reg");
     LOGMAN_THROW_A_FMT(IROp->Size == regSize, "expected sized");
 
-    const auto guest = StaticFPRegisters[Op->Reg];
+    const auto guest = GetVReg(IR::PhysicalRegister(IR::RegClass::FPRFixed, Op->Reg));
     const auto host = GetVReg(Node);
 
     if (HostSupportsAVX256) {

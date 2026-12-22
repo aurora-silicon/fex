@@ -88,6 +88,20 @@ public:
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
   FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
   /**
+   * @brief Writes the upper halves of YMM registers that the JIT keeps in host registers at HostPC to the thread's state.
+   *
+   * Does nothing if there are none. Needed whenever the static registers are spilled from a host context that is in the JIT.
+   *
+   * @param Thread The thread getting the state reconstructed
+   * @param HostPC The host PC of the context
+   * @param HostFPRs The 32 host vector registers of the context
+   */
+  FEX_DEFAULT_VISIBILITY virtual void
+  SpillPinnedVectorState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostFPRs) = 0;
+  ///< The inverse of SpillPinnedVectorState, for resuming the JIT code at HostPC with the upper halves from the thread's state.
+  FEX_DEFAULT_VISIBILITY virtual void
+  FillPinnedVectorState(const FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, __uint128_t* HostFPRs) = 0;
+  /**
    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
    *
    * @param Thread The thread getting the state reconstructed

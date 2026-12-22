@@ -167,6 +167,8 @@ private:
   };
   fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
 
+  fextl::vector<JITPinnedVectorRange> PinnedVectorRanges;
+
 #ifdef _WIN32
   struct PendingExternalEntryStub {
     uint64_t GuestRIP;
@@ -213,6 +215,9 @@ private:
     LOGMAN_THROW_A_FMT(RegClass == IR::RegClass::FPRFixed || RegClass == IR::RegClass::FPR, "Unexpected Class: {}", Reg.Class);
 
     if (RegClass == IR::RegClass::FPRFixed) {
+      if (Reg.Reg >= IR::PinnedFPRBase) {
+        return GeneralFPRegisters[GeneralFPRegisters.size() - 1 - (Reg.Reg - IR::PinnedFPRBase)];
+      }
       return StaticFPRegisters[Reg.Reg];
     } else if (RegClass == IR::RegClass::FPR) {
       return GeneralFPRegisters[Reg.Reg];

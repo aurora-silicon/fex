@@ -98,6 +98,25 @@ namespace CPU {
       bool SingleInst;
 
       uint8_t _Pad[3];
+
+      // Number of JITPinnedVectorRange entries for this JIT code section, and the offset from this tail to the first of them.
+      uint32_t NumberOfPinnedVectorRanges;
+      uint32_t OffsetToPinnedVectorRanges;
+    };
+
+    // A range of host code that keeps the upper halves of some guest YMM registers in host registers. What the context has for
+    // them is out of date in there, see AVXHighPromotion.
+    struct JITPinnedVectorRange {
+      // Offsets from the JITCodeHeader.
+      uint32_t HostBegin;
+      uint32_t HostEnd;
+
+      // Host register VReg[i] holds the upper half of guest register Slot[i].
+      uint8_t Count;
+      uint8_t Slot[8];
+      uint8_t VReg[8];
+
+      uint8_t _Pad[3];
     };
 
     /**

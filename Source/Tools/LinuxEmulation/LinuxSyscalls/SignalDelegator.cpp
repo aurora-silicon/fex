@@ -149,6 +149,7 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
   }
 
   SpillSRAFPRs(Thread, ucontext);
+  CTX->SpillPinnedVectorState(Thread, ArchHelpers::Context::GetPc(ucontext), ArchHelpers::Context::GetArmFPRs(ucontext));
 
   uint32_t EFlags =
     CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext));
@@ -173,6 +174,7 @@ void SignalDelegator::FillSRA(FEXCore::Core::InternalThreadState* Thread, void* 
   }
 
   FillSRAFPRs(Thread, ucontext);
+  CTX->FillPinnedVectorState(Thread, ArchHelpers::Context::GetPc(ucontext), ArchHelpers::Context::GetArmFPRs(ucontext));
 
   ArchHelpers::Context::SetArmPState(
     ucontext, CTX->FlipHostEFLAGS(ChangedEFLAGS, ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext)));
@@ -604,6 +606,10 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
     const bool FprsUnspilled = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::SRA_FPR_UNSPILLED) != 0;
     if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext)) && !InThunkCall) {
       // We are in jit, SRA must be spilled
+#ifdef ARCHITECTURE_arm64
+      // The pause handler only knows about the static registers.
+      CTX->SpillPinnedVectorState(Thread, ArchHelpers::Context::GetPc(ucontext), ArchHelpers::Context::GetArmFPRs(ucontext));
+#endif
       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddressSpillSRA);
     } else {
       // We are in non-jit, SRA GPRs are already spilled; sync live FPRs and clear AFP if unspilled.

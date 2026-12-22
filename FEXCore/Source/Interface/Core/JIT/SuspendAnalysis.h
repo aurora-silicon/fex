@@ -154,7 +154,7 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     const auto* BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
     BlockOrder[BlockIROp->ID] = Order++;
-    if (BlockIROp->EntryPoint || BlockIROp->GuestEntryOffset != 0) {
+    if (BlockIROp->EntryPoint || BlockIROp->GuestEntryOffset != 0 || BlockIROp->StartsInstruction) {
       Out.HasGuestOffsetOrEntry[BlockIROp->ID] = 1;
     }
   }

@@ -719,7 +719,10 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   RAPass->AddRegisters(IR::RegClass::GPR, GeneralRegisters.size());
   RAPass->AddRegisters(IR::RegClass::GPRFixed, StaticRegisters.size());
   RAPass->AddRegisters(IR::RegClass::FPR, GeneralFPRegisters.size());
-  RAPass->AddRegisters(IR::RegClass::FPRFixed, StaticFPRegisters.size());
+  static_assert(IR::PinnedFPRBase + IR::MaxPinnedFPRs <= 32, "Doesn't fit in PhysicalRegister");
+  LOGMAN_THROW_A_FMT(StaticFPRegisters.size() <= IR::PinnedFPRBase && GeneralFPRegisters.size() >= IR::MinDynamicFPRs, "Pinned registers "
+                                                                                                                       "don't fit");
+  RAPass->AddRegisters(IR::RegClass::FPRFixed, IR::PinnedFPRBase + IR::MaxPinnedFPRs);
   RAPass->SetNumPairRegs(PairRegisters);
 
   {
@@ -1030,6 +1033,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
+  PinnedVectorRanges.clear();
 #ifdef _WIN32
   PendingExternalEntryStubs.clear();
 #endif
@@ -1125,6 +1129,27 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
   }
 
+  // Called where the code of a block starts or ends.
+  uint64_t CurrentPinnedSlots {};
+  const auto UpdatePinnedVectorRange = [&](uint64_t PinnedSlots) {
+    if (PinnedSlots == CurrentPinnedSlots) {
+      return;
+    }
+
+    const uint32_t Offset = GetCursorOffset();
+    if (CurrentPinnedSlots != 0) {
+      PinnedVectorRanges.back().HostEnd = Offset;
+    }
+    if (PinnedSlots != 0) {
+      auto& Range = PinnedVectorRanges.emplace_back(JITPinnedVectorRange {.HostBegin = Offset});
+      for (; Range.Count < IR::MaxPinnedFPRs && ((PinnedSlots >> (Range.Count * 8)) & 0xFF) != 0; ++Range.Count) {
+        Range.Slot[Range.Count] = ((PinnedSlots >> (Range.Count * 8)) & 0xFF) - 1;
+        Range.VReg[Range.Count] = GetVReg(IR::PhysicalRegister(IR::RegClass::FPRFixed, IR::PinnedFPRBase + Range.Count)).Idx();
+      }
+    }
+    CurrentPinnedSlots = PinnedSlots;
+  };
+
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
@@ -1154,6 +1179,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         b_OrRestart(PendingTargetLabel);
         PendingTargetLabel = nullptr;
       }
+      UpdatePinnedVectorRange(BlockIROp->PinnedFPRSlots);
 
       if (BlockIROp->EntryPoint) {
         uint64_t BlockStartRIP = Entry + BlockIROp->GuestEntryOffset;
@@ -1237,12 +1263,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
 
       // Blocks the decoder made for a guest address start a guest instruction: they carry its offset, or are the entry block.
+      // StartsInstruction marks a loop that starts at the entry block, but is entered through a separate block.
       // Emit the pending interrupt check at every entry point (covering inter-multiblock edges and call returns) and at every
       // intra-multiblock back-edge target (covering all loops, including self-loops and irreducible loops), while skipping
       // forward-only internal blocks where execution reaches an exit or back-edge in bounded instructions. Blocks inside an
       // instruction, like a REP loop, have neither, so that loop finishes first.
       if (CTX->Config.NeedsPendingInterruptFaultCheck &&
-          (BlockIROp->EntryPoint || (BlockIROp->GuestEntryOffset != 0 && IsBackEdgeTarget[BlockIROp->ID]))) {
+          (BlockIROp->EntryPoint || ((BlockIROp->GuestEntryOffset != 0 || BlockIROp->StartsInstruction) && IsBackEdgeTarget[BlockIROp->ID]))) {
         if (!BlockIROp->EntryPoint) {
           DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
         }
@@ -1277,6 +1304,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     b_OrRestart(PendingTargetLabel);
   }
   PendingTargetLabel = nullptr;
+  UpdatePinnedVectorRange(0);
 
   if (PendingCallReturnTargetLabel) {
     b_OrRestart(PendingCallReturnTargetLabel);
@@ -1473,7 +1501,15 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   //   FEXCore::Utils::vl64 GuestRIPOffset;
   // };
 
-  const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
+  // The pinned vector ranges come first because they need to be aligned.
+  JITBlockTail.NumberOfPinnedVectorRanges = PinnedVectorRanges.size();
+  JITBlockTail.OffsetToPinnedVectorRanges = sizeof(JITBlockTail);
+  const auto PinnedVectorRangesSize = PinnedVectorRanges.size() * sizeof(JITPinnedVectorRange);
+  if (PinnedVectorRangesSize != 0) {
+    memcpy(JITBlockTailLocation + sizeof(JITBlockTail), PinnedVectorRanges.data(), PinnedVectorRangesSize);
+  }
+
+  const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail) + PinnedVectorRangesSize;
   auto JITRIPEntriesLocation = JITRIPEntriesBegin;
 
   {

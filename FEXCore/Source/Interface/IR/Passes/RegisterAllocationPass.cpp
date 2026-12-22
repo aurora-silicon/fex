@@ -140,6 +140,8 @@ private:
   static constexpr uint32_t SpillSlotMask = SpillGenStep - 1U;
 
   RegisterClassData Classes[IR::NumClasses];
+  // The number of dynamic FPRs without any pinned registers.
+  uint32_t NumDynamicFPRs {};
 
   IREmitter* IREmit {};
   IRListView* IR {};
@@ -625,6 +627,9 @@ void ConstrainedRAPass::AddRegisters(IR::RegClass Class, uint32_t RegisterCount)
   LOGMAN_THROW_A_FMT(RegisterCount <= 31, "Up to 31 regs supported");
 
   Classes[FEXCore::ToUnderlying(Class)].Count = RegisterCount;
+  if (Class == RegClass::FPR) {
+    NumDynamicFPRs = RegisterCount;
+  }
 }
 
 static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode, Ref CodeNode) {
@@ -959,12 +964,16 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     // Spilling is local, so reset this per-block
     AnySpilled = false;
 
+    auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
+
+    // Pinned registers are the last dynamic registers.
+    LOGMAN_THROW_A_FMT(BlockIROp->NumPinnedFPRs <= NumDynamicFPRs, "Too many pinned registers");
+    Classes[FEXCore::ToUnderlying(RegClass::FPR)].Count = NumDynamicFPRs - BlockIROp->NumPinnedFPRs;
+
     // At the start of each block, all registers are available.
     for (auto& Class : Classes) {
       Class.Available = (1u << Class.Count) - 1;
     }
-
-    auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
 
     // Backwards pass: analyze kill bits and SRA affinities
     {

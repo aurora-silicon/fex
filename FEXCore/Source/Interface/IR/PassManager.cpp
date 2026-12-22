@@ -81,6 +81,9 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     if (ctx->HostFeatures.SupportsAtomics) {
       InsertPass(CreateAtomicConstantFoldPass());
     }
+    if (ctx->HostFeatures.SupportsAVX() && !ctx->HostFeatures.SupportsSVE256()) {
+      InsertPass(CreateAVXHighPromotionPass());
+    }
   }
 
   InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");

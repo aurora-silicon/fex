@@ -2412,7 +2412,15 @@ private:
     return LoadRegCache(Reg, GPR0Index + Reg, RegClass::GPR, GetGPROpSize());
   }
 
+  // Lets AVXHighPromotion skip the multiblocks that it can't do anything for.
+  void RecordAVXHighUse(uint8_t Index) {
+    if (Index >= AVXHigh0Index) {
+      CurrentHeader->HasAVXHigh = true;
+    }
+  }
+
   Ref LoadContext(IR::OpSize Size, uint8_t Index) {
+    RecordAVXHighUse(Index);
     return LoadRegCache(CacheIndexToContextOffset(Index), Index, CacheIndexClass(Index), Size);
   }
 
@@ -2433,6 +2441,7 @@ private:
   }
 
   void StoreContext(uint8_t Index, Ref Value) {
+    RecordAVXHighUse(Index);
     LOGMAN_THROW_A_FMT(Index < 64, "valid index");
     LOGMAN_THROW_A_FMT(Value != InvalidNode, "storing valid");
 
