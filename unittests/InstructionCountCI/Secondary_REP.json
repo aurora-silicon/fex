@@ -645,13 +645,14 @@
       ]
     },
     "movq2dq xmm0, mm0": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 5,
       "Comment": "0xf3 0x0f 0xd6",
       "ExpectedArm64ASM": [
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d16, [x28, #1056]"
+        "ldr d2, [x28, #1056]",
+        "mov v16.8b, v2.8b"
       ]
     },
     "cvtdq2pd xmm0, xmm1": {
