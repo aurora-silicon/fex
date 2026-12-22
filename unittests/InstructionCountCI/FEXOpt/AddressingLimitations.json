@@ -1129,13 +1129,12 @@
         "mov edx, [rbx+rcx*4+0x10]"
       ],
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "ExpectedArm64ASM": [
         "add x20, x6, x7, lsl #2",
         "ldr w4, [x20, #8]",
-        "mov w20, #0x1",
-        "lsl w0, w7, #24",
-        "cmn w0, w20, lsl #24",
+        "mov w0, #0x1000000",
+        "cmn w0, w7, lsl #24",
         "add w26, w7, #0x1 (1)",
         "mov x20, x7",
         "bfxil x20, x26, #0, #8",

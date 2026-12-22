@@ -167,8 +167,14 @@ DEF_OP(AddNZCV) {
 
   uint64_t Const;
   if (IsInlineConstant(Op->Src2, &Const)) {
-    LOGMAN_THROW_A_FMT(IROp->Size >= IR::OpSize::i32Bit, "Constant not allowed here");
-    cmn(EmitSize, Src1, Const);
+    if (IROp->Size < IR::OpSize::i32Bit) {
+      const uint32_t Bits = IR::OpSizeAsBits(IROp->Size);
+      LOGMAN_THROW_A_FMT(Const < (1ULL << Bits), "Constant not allowed here");
+      movz(ARMEmitter::Size::i32Bit, TMP1, Const << (16 - Bits), 16);
+      cmn(EmitSize, TMP1, Src1, ARMEmitter::ShiftType::LSL, 32 - Bits);
+    } else {
+      cmn(EmitSize, Src1, Const);
+    }
   } else if (IROp->Size < IR::OpSize::i32Bit) {
     unsigned Shift = 32 - IR::OpSizeAsBits(IROp->Size);
 
@@ -326,9 +332,19 @@ DEF_OP(SubNZCV) {
       }
       subs(EmitSize, Dst, GetZeroableReg(Op->Src1), ARMEmitter::Reg::zr);
     } else if (OpSize < IR::OpSize::i32Bit) {
-      LOGMAN_THROW_A_FMT(Const == 0, "Only zero inline constant supported for narrow SubNZCV");
-      lsl(ARMEmitter::Size::i32Bit, TMP1, GetReg(Op->Src1), 32 - IR::OpSizeAsBits(OpSize));
-      cmp(EmitSize, TMP1, 0);
+      const auto Src1 = GetReg(Op->Src1);
+      const uint32_t Bits = IR::OpSizeAsBits(OpSize);
+      if (Const == 0) {
+        lsl(ARMEmitter::Size::i32Bit, TMP1, Src1, 32 - Bits);
+        cmp(EmitSize, TMP1, 0);
+      } else {
+        // x - K and x + (2^Bits - K) have the same flags for 0 < K < 2^Bits,
+        // except for V if K is the most negative value, which isn't used here.
+        // An add can shift x itself, and MOVZ makes the shifted constant.
+        LOGMAN_THROW_A_FMT(Const < (1ULL << Bits) && Const != (1ULL << (Bits - 1)), "Constant not allowed here");
+        movz(ARMEmitter::Size::i32Bit, TMP1, ((1U << Bits) - Const) << (16 - Bits), 16);
+        cmn(EmitSize, TMP1, Src1, ARMEmitter::ShiftType::LSL, 32 - Bits);
+      }
     } else {
       cmp(EmitSize, GetReg(Op->Src1), Const);
     }

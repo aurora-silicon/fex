@@ -298,6 +298,9 @@ private:
   [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
   template<bool kAPFLG>
   Ref PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
+  void InlineNarrowConstants(IREmitter* IREmit, IRListView& CurrentIR);
+  template<bool kAPFLG>
+  void NarrowAddToSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
   template<bool kAPFLG>
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
@@ -454,6 +457,28 @@ private:
     uint32_t Gen = 0;
   };
   ShiftLoadScratchData ShiftLoadScratch;
+  static constexpr uint32_t NumNarrowRegs = 16;
+  struct NarrowScratch {
+    // Per LoadRegister: known width in bits, 0 if unknown, or AtBlockEntry | register.
+    static constexpr uint8_t AtBlockEntry = 0x80;
+    // The widths that are tracked. 7 bits is a byte without its sign bit.
+    static constexpr std::array<uint8_t, 3> Widths {7, 8, 16};
+    using Masks = std::array<uint16_t, Widths.size()>; // registers per width
+    struct BlockState {
+      Masks In;      // registers that are narrow on entry
+      Masks Gen;     // registers that the block leaves narrow
+      uint16_t Keep; // registers that the block doesn't write
+    };
+    fextl::vector<uint8_t> Loads;
+    fextl::vector<uint32_t> LoadsBeforeFault; // IDs with an entry in Loads since the last op that can fault
+    fextl::vector<BlockState> Blocks;
+    uint32_t Count = 0;
+    Masks In {}; // of the current block
+  };
+  NarrowScratch Narrow;
+  void FindNarrowRegisters(IRListView& CurrentIR, ControlFlowGraph& CFG);
+  void EnterNarrowBlock(uint32_t ID);
+  bool IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) const;
   [[gnu::always_inline]] void Touch(uint32_t ID, Ref Node);
   template<bool kDryRun>
   [[gnu::always_inline]] uint32_t Uses(IRListView& CurrentIR, Ref Node);
@@ -1033,18 +1058,39 @@ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
   }
 }
 
-static bool IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) {
+bool DeadFlagCalculationEliminination::IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits) const {
   const uint64_t Mask = (1ULL << Bits) - 1;
   const auto* Header = CurrentIR.GetOp<IROp_Header>(Arg);
 
   switch (Header->Op) {
+  case OP_LOADREGISTER: {
+    const uint32_t ID = Arg.ID().Value;
+    if (ID >= Narrow.Count) {
+      return false;
+    }
+    const uint8_t Known = Narrow.Loads[ID];
+    if (Known & NarrowScratch::AtBlockEntry) {
+      return (Narrow.In[Bits >= 16 ? 2 : Bits >= 8 ? 1 : 0] >> (Known & 0xF)) & 1;
+    }
+    return Known != 0 && Known <= Bits;
+  }
+  case OP_NZCVSELECT: {
+    // SETcc
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto* Src = CurrentIR.GetOp<IROp_Header>(Header->Args[i]);
+      if (Src->Op != OP_INLINECONSTANT || Src->C<IR::IROp_InlineConstant>()->Constant > Mask) {
+        return false;
+      }
+    }
+    return true;
+  }
   case OP_LOADMEM: {
     const auto* Op = Header->C<IR::IROp_LoadMem>();
-    return Op->Class == RegClass::GPR && (Header->Size == OpSize::i8Bit || (Bits >= 16 && Header->Size == OpSize::i16Bit));
+    return Op->Class == RegClass::GPR && IR::OpSizeAsBits(Header->Size) <= Bits;
   }
   case OP_LOADMEMTSO: {
     const auto* Op = Header->C<IR::IROp_LoadMemTSO>();
-    return Op->Class == RegClass::GPR && (Header->Size == OpSize::i8Bit || (Bits >= 16 && Header->Size == OpSize::i16Bit));
+    return Op->Class == RegClass::GPR && IR::OpSizeAsBits(Header->Size) <= Bits;
   }
   case OP_CONSTANT: return Header->C<IR::IROp_Constant>()->Constant <= Mask;
   case OP_INLINECONSTANT: return Header->C<IR::IROp_InlineConstant>()->Constant <= Mask;
@@ -1066,6 +1112,142 @@ static bool IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint
     return false;
   }
   default: return false;
+  }
+}
+
+// Finds the guest registers that hold a zero-extended 8-bit or 16-bit value,
+// so that compares and tests of the low part can use the whole register.
+// Compilers load bytes with MOVZX and then compare AL, often a few blocks later.
+//
+// A unit can only be entered at its entry points, where nothing is known. Within
+// it, guest registers change by StoreRegister, and by a signal handler that
+// returns to an op that faulted. Handlers of other signals enter the unit again.
+static bool IsNonFaultingForDeadStore(IROps Op);
+
+void DeadFlagCalculationEliminination::FindNarrowRegisters(IRListView& CurrentIR, ControlFlowGraph& CFG) {
+  const uint32_t Count = CurrentIR.GetSSACount();
+  if (Narrow.Loads.size() < Count) {
+    Narrow.Loads.resize(Count);
+  }
+  Narrow.Count = Count;
+  Narrow.Blocks.resize(CFG.BlockMap.size());
+  // Nothing is known at a block's entry until the end of this function.
+  Narrow.In = {};
+
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    const auto* CodeBlock = BlockHeader->C<IROp_CodeBlock>();
+    std::array<uint8_t, NumNarrowRegs> Regs;
+    for (uint32_t i = 0; i < NumNarrowRegs; ++i) {
+      Regs[i] = NarrowScratch::AtBlockEntry | i;
+    }
+
+    for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
+      switch (IROp->Op) {
+      case OP_LOADREGISTER: {
+        const auto* Op = IROp->C<IROp_LoadRegister>();
+        const bool IsGPR = Op->Class == RegClass::GPR || Op->Class == RegClass::GPRFixed;
+        const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
+        Narrow.Loads[ID] = IsGPR && Op->Reg < NumNarrowRegs ? Regs[Op->Reg] : 0;
+        if (Narrow.Loads[ID]) {
+          Narrow.LoadsBeforeFault.push_back(ID);
+        }
+        break;
+      }
+      case OP_STOREREGISTER: {
+        const auto Phys = PhysicalRegister(CodeNode);
+        if ((Phys.AsRegClass() == RegClass::GPR || Phys.AsRegClass() == RegClass::GPRFixed) && Phys.Reg < NumNarrowRegs) {
+          const auto Value = IROp->Args[0];
+          if (CurrentIR.GetOp<IROp_Header>(Value)->Op == OP_LOADREGISTER) {
+            Regs[Phys.Reg] = Narrow.Loads[Value.ID().Value];
+          } else {
+            Regs[Phys.Reg] = 0;
+            for (const uint8_t Width : NarrowScratch::Widths) {
+              if (IsZeroExtendedTo(CurrentIR, Value, Width)) {
+                Regs[Phys.Reg] = Width;
+                break;
+              }
+            }
+          }
+        }
+        break;
+      }
+      // Nothing in the block runs after these.
+      case OP_JUMP:
+      case OP_CONDJUMP:
+      case OP_EXITFUNCTION:
+      case OP_ENDBLOCK:
+      // These can't fault.
+      case OP_GUESTOPCODE:
+      case OP_LOADCONTEXTPAIR:
+      case OP_STORECONTEXT:
+      case OP_STORECONTEXTPAIR:
+      case OP_CONDADDNZCV:
+      case OP_CONDSUBNZCV:
+      case OP_ADCWITHFLAGS:
+      case OP_ADCZEROWITHFLAGS:
+      case OP_SBBWITHFLAGS:
+      case OP_SHIFTFLAGS:
+      case OP_ROTATEFLAGS: break;
+      default:
+        if (!IsNonFaultingForDeadStore(IROp->Op)) {
+          // The value of an earlier load can be in the guest register itself, so if it's used after this op, it changes as well.
+          Regs.fill(0);
+          for (const uint32_t ID : Narrow.LoadsBeforeFault) {
+            Narrow.Loads[ID] = 0;
+          }
+          Narrow.LoadsBeforeFault.clear();
+        }
+        break;
+      }
+    }
+    Narrow.LoadsBeforeFault.clear();
+
+    // A copy of a register that was not written in this block counts as unknown.
+    auto& State = Narrow.Blocks[CodeBlock->ID];
+    State = {};
+    for (uint32_t i = 0; i < NumNarrowRegs; ++i) {
+      const uint16_t Bit = 1U << i;
+      State.Keep |= Regs[i] == (NarrowScratch::AtBlockEntry | i) ? Bit : 0;
+      for (size_t w = 0; w < State.Gen.size(); ++w) {
+        State.Gen[w] |= Regs[i] != 0 && Regs[i] <= NarrowScratch::Widths[w] ? Bit : 0;
+      }
+    }
+    if (!CodeBlock->EntryPoint && CFG.Get(CodeBlock->ID)->PredCount != 0) {
+      State.In.fill(0xFFFF);
+    }
+  }
+
+  // Start from "everything is narrow" and remove what a predecessor does not
+  // guarantee. Stopping early would be wrong, so give up instead.
+  bool Changed = true;
+  for (uint32_t Round = 0; Changed; ++Round) {
+    Changed = false;
+    for (uint32_t ID = 0; ID < Narrow.Blocks.size(); ++ID) {
+      auto& State = Narrow.Blocks[ID];
+      // A register that is narrow for one width is narrow for the wider ones.
+      if (!State.In.back()) {
+        continue;
+      }
+      auto In = State.In;
+      if (Round < 16) {
+        CFG.ForEachPredecessor(CFG.Get(ID), [&](uint32_t Pred) {
+          const auto& From = Narrow.Blocks[Pred];
+          for (size_t w = 0; w < In.size(); ++w) {
+            In[w] &= From.Gen[w] | (From.In[w] & From.Keep);
+          }
+        });
+      } else {
+        In = {};
+      }
+      Changed |= In != State.In;
+      State.In = In;
+    }
+  }
+}
+
+void DeadFlagCalculationEliminination::EnterNarrowBlock(uint32_t ID) {
+  if (Narrow.Count) {
+    Narrow.In = Narrow.Blocks[ID].In;
   }
 }
 
@@ -1098,6 +1280,65 @@ static Ref FindPairedAPFLGFromCompare(IRListView& CurrentIR, Ref CodeNode, IROp_
   return CurrentIR.GetNode(NextWrap);
 }
 
+// Compares and adds of a byte or word that are still narrow by now need the
+// constant in the top bits. The JIT makes it there, so don't keep it in a register.
+void DeadFlagCalculationEliminination::InlineNarrowConstants(IREmitter* IREmit, IRListView& CurrentIR) {
+  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
+      if ((IROp->Op != OP_SUBNZCV && IROp->Op != OP_ADDNZCV) || (IROp->Size != OpSize::i8Bit && IROp->Size != OpSize::i16Bit)) {
+        continue;
+      }
+      const auto* Src1 = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
+      const auto* Src2 = CurrentIR.GetOp<IROp_Header>(IROp->Args[1]);
+      if (Src1->Op == OP_INLINECONSTANT || Src2->Op != OP_CONSTANT) {
+        continue;
+      }
+
+      const bool IsAdd = IROp->Op == OP_ADDNZCV;
+      const uint32_t Bits = IR::OpSizeAsBits(IROp->Size);
+      const uint64_t Value = Src2->C<IR::IROp_Constant>()->Constant & ((1ULL << Bits) - 1);
+      // The JIT negates the constant of a compare, which is wrong for V if that overflows.
+      if (Value == 0 || (!IsAdd && Value == 1ULL << (Bits - 1))) {
+        continue;
+      }
+
+      Ref ConstNode = CurrentIR.GetNode(IROp->Args[1]);
+      Ref PairedAPFLG = FindPairedAPFLGFromCompare(CurrentIR, CodeNode, IROp, IsAdd);
+      IREmit->SetWriteCursorBefore(CodeNode);
+      Ref Inline = IREmit->_InlineConstant(Value);
+      IREmit->ReplaceNodeArgument(CodeNode, 1, Inline);
+      if (PairedAPFLG) {
+        IREmit->ReplaceNodeArgument(PairedAPFLG, 1, Inline);
+      }
+      if (ConstNode->GetUses() == 0) {
+        IREmit->Remove(ConstNode);
+      }
+    }
+  }
+}
+
+// Compilers move a carry from a register back to CF with ADD r8, -1. For a
+// constant K != 0, x + K carries out of the narrow size exactly if
+// x >= 2^Bits - K, and is zero exactly if x == 2^Bits - K. That is the C and Z of
+// a compare, for which PromoteNarrowSubNZCV has shorter code.
+template<bool kAPFLG>
+void DeadFlagCalculationEliminination::NarrowAddToSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp) {
+  const auto* Src2 = CurrentIR.GetOp<IROp_Header>(IROp->Args[1]);
+  if ((IROp->Size != OpSize::i8Bit && IROp->Size != OpSize::i16Bit) || Src2->Op != OP_CONSTANT) {
+    return;
+  }
+  const uint64_t Mask = (1ULL << IR::OpSizeAsBits(IROp->Size)) - 1;
+  const uint64_t Value = Src2->C<IR::IROp_Constant>()->Constant & Mask;
+  // PF and AF are those of the add.
+  if (Value == 0 || (kAPFLG && FindPairedAPFLGFromCompare(CurrentIR, CodeNode, IROp, true))) {
+    return;
+  }
+
+  IREmit->SetWriteCursorBefore(CodeNode);
+  IREmit->ReplaceNodeArgument(CodeNode, 1, IREmit->_Constant(Mask + 1 - Value));
+  IROp->Op = OP_SUBNZCV;
+}
+
 template<bool kAPFLG>
 Ref DeadFlagCalculationEliminination::PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp,
                                                            uint32_t LiveFlags) {
@@ -1123,11 +1364,43 @@ Ref DeadFlagCalculationEliminination::PromoteNarrowSubNZCV(IREmitter* IREmit, IR
     CanInlineSrc2Imm = ARMEmitter::IsImmAddSub(MaskedSrc2Imm);
   }
 
-  if (LiveFlags & (FLAG_N | FLAG_V)) {
+  // If both values are below the narrow sign bit then the difference cannot
+  // overflow the narrow size, and has the same sign as the 32-bit one.
+  const bool NoSignBits = IsZeroExtendedTo(CurrentIR, IROp->Args[0], Bits - 1) &&
+                          (CanInlineSrc2Imm ? MaskedSrc2Imm <= (Mask >> 1) : IsZeroExtendedTo(CurrentIR, IROp->Args[1], Bits - 1));
+
+  if ((LiveFlags & (FLAG_N | FLAG_V)) && !NoSignBits) {
     // A 32-bit compare of zero-extended values gets N and V wrong, except V of
     // a compare with zero, which never overflows.
-    if (!CanInlineSrc2Imm || MaskedSrc2Imm != 0) {
+    if (!CanInlineSrc2Imm) {
       return nullptr;
+    }
+
+    if (MaskedSrc2Imm != 0) {
+      if (!PairedAPFLG || !Src1Zext) {
+        return nullptr;
+      }
+
+      // PF, AF, C and Z of the 32-bit subtraction are right. N is the top bit
+      // of the narrow result, and V is set if the sign of Src1 differs from
+      // those of the constant and of the result. This is shorter than a compare
+      // for each half of the flags, and doesn't have to read NZCV.
+      Ref Src1Node = CurrentIR.GetNode(IROp->Args[0]);
+      IREmit->SetWriteCursorBefore(CodeNode);
+      IREmit->ReplaceNodeArgument(CodeNode, 1, IREmit->_InlineConstant(MaskedSrc2Imm));
+      IROp->Size = OpSize::i32Bit;
+      IROp->Op = OP_SUBWITHFLAGS;
+      IREmit->SetWriteCursor(CodeNode);
+      if (LiveFlags & FLAG_N) {
+        IREmit->_RmifNZCV(CodeNode, Bits - 4, FLAG_N);
+      }
+      if (LiveFlags & FLAG_V) {
+        const bool NegativeImm = MaskedSrc2Imm > (Mask >> 1);
+        Ref Overflow = NegativeImm ? IREmit->_Andn(OpSize::i32Bit, CodeNode, Src1Node) : IREmit->_Andn(OpSize::i32Bit, Src1Node, CodeNode);
+        IREmit->_RmifNZCV(Overflow, Bits - 1, FLAG_V);
+      }
+      IREmit->Remove(PairedAPFLG);
+      return PairedAPFLG;
     }
 
     if (LiveFlags & FLAG_N) {
@@ -1556,7 +1829,17 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     }
 
     const uint32_t Width = IR::OpSizeAsBits(Prev->Size);
-    if (Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) {
+    if ((Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) && Prev->Args[0] == Prev->Args[1] && IsGPRNode(Prev->Args[0]) &&
+        (Width >= 32 || IsZeroExtendedTo(CurrentIR, Prev->Args[0], Width))) {
+      // TEST AL, AL after MOVZX: the whole register is zero exactly if AL is.
+      Ref ValNode = CurrentIR.GetNode(Prev->Args[0]);
+      IREmit->SetWriteCursorBefore(CodeNode);
+      Ref Zero = IREmit->_InlineConstant(0);
+      IREmit->ReplaceNodeArgument(CodeNode, 0, ValNode);
+      IREmit->ReplaceNodeArgument(CodeNode, 1, Zero);
+      Op->FromNZCV = false;
+      Op->CompareSize = Width == 64 ? OpSize::i64Bit : OpSize::i32Bit;
+    } else if (Op->Cond == CondClass::EQ || Op->Cond == CondClass::NEQ) {
       Ref ValNode {};
       Ref ConstNode {};
       uint32_t Bit {};
@@ -3464,6 +3747,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
     Scratch.Run = 1;
   }
 
+  EnterNarrowBlock(BlockIROp->ID);
+
   // Initialize the FlagsRead mask according to the exit instruction.
   auto [ExitNode, ExitOp] = CodeLast();
   if (ExitOp->Op == IR::OP_CONDJUMP) {
@@ -3609,7 +3894,19 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           IROp->Op = OP_TESTZ;
         }
 
+        // If a source is below the narrow sign bit then the result isn't
+        // negative, and a 32-bit test sets every flag.
+        if (!kDryRun && !Eliminated && IROp->Op == OP_TESTNZ && IROp->Size < OpSize::i32Bit) {
+          const uint32_t Low = IR::OpSizeAsBits(IROp->Size) - 1;
+          if (IsZeroExtendedTo(CurrentIR, IROp->Args[0], Low) || IsZeroExtendedTo(CurrentIR, IROp->Args[1], Low)) {
+            IROp->Size = OpSize::i32Bit;
+          }
+        }
+
         if constexpr (!kDryRun) {
+          if (!Eliminated && IROp->Op == OP_ADDNZCV && IROp->Size < OpSize::i32Bit && !(PreFlagsRead & (FLAG_N | FLAG_V))) {
+            NarrowAddToSub<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp);
+          }
           if (!Eliminated && IROp->Op == OP_SUBNZCV && IROp->Size < OpSize::i32Bit) {
             if (Ref RemovedAPFLG = PromoteNarrowSubNZCV<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp, PreFlagsRead)) {
               LiveFlags |= (RemovedAPFLG == LastKeptAPFLG) ? LastKeptAPFLGLivePA : (FLAG_P | FLAG_A);
@@ -5879,6 +6176,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   }
 
   Scratch.WriteBack = false;
+  Narrow.Count = 0;
 
   bool SingleBlockNoSelfEdge = false;
   if (BlockCount == 1) {
@@ -5890,6 +6188,9 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       if (Block->ID == 0 && ExitOp->Op != IR::OP_CONDJUMP && ExitOp->Op != IR::OP_JUMP) {
         SingleBlockNoSelfEdge = true;
         CFG.InitSingleBlock(BlockNode);
+        if (CurrentIR.GetHeader()->NarrowFlags) {
+          FindNarrowRegisters(CurrentIR, CFG);
+        }
         if (APFLG) {
           ProcessBlock<true, false, false>(IREmit, CurrentIR, BlockNode, CFG);
         } else {
@@ -5920,6 +6221,10 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       }
 
       CFG.Get(Block->ID)->Node = BlockNode;
+    }
+
+    if (CurrentIR.GetHeader()->NarrowFlags) {
+      FindNarrowRegisters(CurrentIR, CFG);
     }
 
     // After processing a block, if we made progress, we must process its
@@ -5963,10 +6268,15 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
 
         const unsigned LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
         if (!Op->FromNZCV || (FlagsOut & LiveHostFlags) == 0) {
+          EnterNarrowBlock(BlockIROp->ID);
           FoldBranch(IREmit, CurrentIR, Op, ExitNode);
         }
       }
     }
+  }
+
+  if (CurrentIR.GetHeader()->NarrowFlags) {
+    InlineNarrowConstants(IREmit, CurrentIR);
   }
 
   if (CSSC) {

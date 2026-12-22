@@ -796,7 +796,7 @@ TEST_CASE("RFCE - narrow compare with zero keeps all live flags") {
     Result Out {};
     auto IR = IREmit.ViewIR();
     for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
-      if (IROp->Op == OP_SUBNZCV) {
+      if (IROp->Op == OP_SUBNZCV || IROp->Op == OP_SUBWITHFLAGS) {
         const auto* Src2 = IR.GetOp<IROp_Header>(IROp->Args[1]);
         Out.CmpSize = IROp->Size;
         Out.InlineZero = Src2->Op == OP_INLINECONSTANT && Src2->C<IROp_InlineConstant>()->Constant == 0;
@@ -830,11 +830,12 @@ TEST_CASE("RFCE - narrow compare with zero keeps all live flags") {
       CHECK(NoAPFLG.InlineZero);
       CHECK(NoAPFLG.NumRmif == 0);
 
-      // N and V of a compare with anything else need the narrow compare.
+      // N and V of a compare with anything else need the narrow compare, unless
+      // the operand is zero-extended. Then both come from the 32-bit difference.
       const auto NonZero = Run(true, Size, FromMemory, 1);
-      CHECK(NonZero.CmpSize == Size);
-      CHECK(NonZero.HasAPFLGFromCompare);
-      CHECK(NonZero.NumRmif == 0);
+      CHECK(NonZero.CmpSize == (FromMemory ? OpSize::i32Bit : Size));
+      CHECK(NonZero.HasAPFLGFromCompare == !FromMemory);
+      CHECK(NonZero.NumRmif == (FromMemory ? 2 : 0));
     }
   }
 }

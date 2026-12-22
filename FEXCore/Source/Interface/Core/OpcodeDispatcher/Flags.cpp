@@ -439,6 +439,7 @@ Ref OpDispatchBuilder::CalculateFlags_SUB(IR::OpSize SrcSize, Ref Src1, Ref Src2
     Res = APFLG() ? _SubWithFlags(SrcSize, Src1, Src2) : SubWithFlags(SrcSize, Src1, Src2);
     CalculatePFAFFromHost(Res);
   } else {
+    CurrentHeader->NarrowFlags = true;
     _SubNZCV(SrcSize, Src1, Src2);
     if (APFLG()) {
       // Narrow SubNZCV sets NZCV via top-aligned shifts, which clobbers
@@ -480,6 +481,7 @@ Ref OpDispatchBuilder::CalculateFlags_ADD(IR::OpSize SrcSize, Ref Src1, Ref Src2
     Res = APFLG() ? _AddWithFlags(SrcSize, Src1, Src2) : AddWithFlags(SrcSize, Src1, Src2);
     CalculatePFAFFromHost(Res);
   } else {
+    CurrentHeader->NarrowFlags = true;
     _AddNZCV(SrcSize, Src1, Src2);
     if (APFLG()) {
       // As in CalculateFlags_SUB.

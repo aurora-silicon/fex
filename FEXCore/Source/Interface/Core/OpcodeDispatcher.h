@@ -2029,6 +2029,7 @@ private:
 
       CFInverted = true;
     } else {
+      CurrentHeader->NarrowFlags = true;
       _TestNZ(SrcSize, Res, Res);
       CFInverted = false;
 
