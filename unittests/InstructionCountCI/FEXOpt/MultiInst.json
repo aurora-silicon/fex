@@ -14,7 +14,7 @@
       "AFP",
       "CSSC"
     ],
-    "BinaryCacheVersion": 76
+    "BinaryCacheVersion": 77
   },
   "Comment": [
     "These are instruction combinations that could be more optimal if FEX optimized for them"
@@ -255,11 +255,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
         "ldrb w21, [x10]",
         "strb w21, [x11]",
         "add x10, x10, x20",
-        "add x11, x11, x20",
-        "strb w20, [x28, #1018]"
+        "add x11, x11, x20"
       ]
     },
     "positive movsw": {
@@ -275,11 +275,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
         "ldrh w21, [x10]",
         "strh w21, [x11]",
         "add x10, x10, x20, lsl #1",
-        "add x11, x11, x20, lsl #1",
-        "strb w20, [x28, #1018]"
+        "add x11, x11, x20, lsl #1"
       ]
     },
     "positive movsd": {
@@ -295,11 +295,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
         "ldr w21, [x10]",
         "str w21, [x11]",
         "add x10, x10, x20, lsl #2",
-        "add x11, x11, x20, lsl #2",
-        "strb w20, [x28, #1018]"
+        "add x11, x11, x20, lsl #2"
       ]
     },
     "positive movsq": {
@@ -315,11 +315,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
         "ldr x21, [x10]",
         "str x21, [x11]",
         "add x10, x10, x20, lsl #3",
-        "add x11, x11, x20, lsl #3",
-        "strb w20, [x28, #1018]"
+        "add x11, x11, x20, lsl #3"
       ]
     },
     "negative movsb": {
@@ -335,11 +335,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
+        "strb w20, [x28, #1018]",
         "ldrb w21, [x10]",
         "strb w21, [x11]",
         "add x10, x10, x20",
-        "add x11, x11, x20",
-        "strb w20, [x28, #1018]"
+        "add x11, x11, x20"
       ]
     },
     "negative movsw": {
@@ -355,11 +355,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
+        "strb w20, [x28, #1018]",
         "ldrh w21, [x10]",
         "strh w21, [x11]",
         "add x10, x10, x20, lsl #1",
-        "add x11, x11, x20, lsl #1",
-        "strb w20, [x28, #1018]"
+        "add x11, x11, x20, lsl #1"
       ]
     },
     "negative movsd": {
@@ -375,11 +375,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
+        "strb w20, [x28, #1018]",
         "ldr w21, [x10]",
         "str w21, [x11]",
         "add x10, x10, x20, lsl #2",
-        "add x11, x11, x20, lsl #2",
-        "strb w20, [x28, #1018]"
+        "add x11, x11, x20, lsl #2"
       ]
     },
     "negative movsq": {
@@ -395,11 +395,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
+        "strb w20, [x28, #1018]",
         "ldr x21, [x10]",
         "str x21, [x11]",
         "add x10, x10, x20, lsl #3",
-        "add x11, x11, x20, lsl #3",
-        "strb w20, [x28, #1018]"
+        "add x11, x11, x20, lsl #3"
       ]
     },
     "positive rep movsb": {
@@ -415,6 +415,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
         "mov x0, x7",
         "mov x1, x11",
         "mov x2, x10",
@@ -431,8 +432,8 @@
         "mov x1, x11",
         "mov x2, x10",
         "mov x0, x7",
-        "add x22, x1, x0",
-        "add x21, x2, x0",
+        "add x21, x1, x0",
+        "add x20, x2, x0",
         "b #+0xa8",
         "msr nzcv, x3",
         "mov x1, x11",
@@ -473,12 +474,11 @@
         "strb w3, [x1], #1",
         "sub x0, x0, #0x1 (1)",
         "cbnz x0, #-0xc",
-        "mov x22, x1",
-        "mov x21, x2",
+        "mov x21, x1",
+        "mov x20, x2",
         "mov w7, #0x0",
-        "strb w20, [x28, #1018]",
-        "mov x11, x22",
-        "mov x10, x21"
+        "mov x11, x21",
+        "mov x10, x20"
       ]
     },
     "positive rep movsw": {
@@ -494,6 +494,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
         "mov x0, x7",
         "mov x1, x11",
         "mov x2, x10",
@@ -511,8 +512,8 @@
         "mov x1, x11",
         "mov x2, x10",
         "mov x0, x7",
-        "add x22, x1, x0, lsl #1",
-        "add x21, x2, x0, lsl #1",
+        "add x21, x1, x0, lsl #1",
+        "add x20, x2, x0, lsl #1",
         "b #+0x9c",
         "msr nzcv, x3",
         "mov x1, x11",
@@ -550,12 +551,11 @@
         "strh w3, [x1], #2",
         "sub x0, x0, #0x1 (1)",
         "cbnz x0, #-0xc",
-        "mov x22, x1",
-        "mov x21, x2",
+        "mov x21, x1",
+        "mov x20, x2",
         "mov w7, #0x0",
-        "strb w20, [x28, #1018]",
-        "mov x11, x22",
-        "mov x10, x21"
+        "mov x11, x21",
+        "mov x10, x20"
       ]
     },
     "positive rep movsd": {
@@ -571,6 +571,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
         "mov x0, x7",
         "mov x1, x11",
         "mov x2, x10",
@@ -588,8 +589,8 @@
         "mov x1, x11",
         "mov x2, x10",
         "mov x0, x7",
-        "add x22, x1, x0, lsl #2",
-        "add x21, x2, x0, lsl #2",
+        "add x21, x1, x0, lsl #2",
+        "add x20, x2, x0, lsl #2",
         "b #+0x90",
         "msr nzcv, x3",
         "mov x1, x11",
@@ -624,12 +625,11 @@
         "str w3, [x1], #4",
         "sub x0, x0, #0x1 (1)",
         "cbnz x0, #-0xc",
-        "mov x22, x1",
-        "mov x21, x2",
+        "mov x21, x1",
+        "mov x20, x2",
         "mov w7, #0x0",
-        "strb w20, [x28, #1018]",
-        "mov x11, x22",
-        "mov x10, x21"
+        "mov x11, x21",
+        "mov x10, x20"
       ]
     },
     "positive rep movsq": {
@@ -645,6 +645,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
         "mov x0, x7",
         "mov x1, x11",
         "mov x2, x10",
@@ -662,8 +663,8 @@
         "mov x1, x11",
         "mov x2, x10",
         "mov x0, x7",
-        "add x22, x1, x0, lsl #3",
-        "add x21, x2, x0, lsl #3",
+        "add x21, x1, x0, lsl #3",
+        "add x20, x2, x0, lsl #3",
         "b #+0x84",
         "msr nzcv, x3",
         "mov x1, x11",
@@ -695,12 +696,11 @@
         "str x3, [x1], #8",
         "sub x0, x0, #0x1 (1)",
         "cbnz x0, #-0xc",
-        "mov x22, x1",
-        "mov x21, x2",
+        "mov x21, x1",
+        "mov x20, x2",
         "mov w7, #0x0",
-        "strb w20, [x28, #1018]",
-        "mov x11, x22",
-        "mov x10, x21"
+        "mov x11, x21",
+        "mov x10, x20"
       ]
     },
     "negative rep movsb": {
@@ -716,6 +716,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
+        "strb w20, [x28, #1018]",
         "mov x0, x7",
         "mov x1, x11",
         "mov x2, x10",
@@ -736,8 +737,8 @@
         "mov x1, x11",
         "mov x2, x10",
         "mov x0, x7",
-        "sub x22, x1, x0",
-        "sub x21, x2, x0",
+        "sub x21, x1, x0",
+        "sub x20, x2, x0",
         "b #+0xa8",
         "msr nzcv, x3",
         "add x1, x11, #0x1 (1)",
@@ -778,12 +779,11 @@
         "strb w3, [x1, #-1]!",
         "sub x0, x0, #0x1 (1)",
         "cbnz x0, #-0xc",
-        "sub x22, x1, #0x1 (1)",
-        "sub x21, x2, #0x1 (1)",
+        "sub x21, x1, #0x1 (1)",
+        "sub x20, x2, #0x1 (1)",
         "mov w7, #0x0",
-        "strb w20, [x28, #1018]",
-        "mov x11, x22",
-        "mov x10, x21"
+        "mov x11, x21",
+        "mov x10, x20"
       ]
     },
     "negative rep movsw": {
@@ -799,6 +799,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
+        "strb w20, [x28, #1018]",
         "mov x0, x7",
         "mov x1, x11",
         "mov x2, x10",
@@ -820,8 +821,8 @@
         "mov x1, x11",
         "mov x2, x10",
         "mov x0, x7",
-        "sub x22, x1, x0, lsl #1",
-        "sub x21, x2, x0, lsl #1",
+        "sub x21, x1, x0, lsl #1",
+        "sub x20, x2, x0, lsl #1",
         "b #+0x9c",
         "msr nzcv, x3",
         "add x1, x11, #0x2 (2)",
@@ -859,12 +860,11 @@
         "strh w3, [x1, #-2]!",
         "sub x0, x0, #0x1 (1)",
         "cbnz x0, #-0xc",
-        "sub x22, x1, #0x2 (2)",
-        "sub x21, x2, #0x2 (2)",
+        "sub x21, x1, #0x2 (2)",
+        "sub x20, x2, #0x2 (2)",
         "mov w7, #0x0",
-        "strb w20, [x28, #1018]",
-        "mov x11, x22",
-        "mov x10, x21"
+        "mov x11, x21",
+        "mov x10, x20"
       ]
     },
     "negative rep movsd": {
@@ -880,6 +880,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
+        "strb w20, [x28, #1018]",
         "mov x0, x7",
         "mov x1, x11",
         "mov x2, x10",
@@ -901,8 +902,8 @@
         "mov x1, x11",
         "mov x2, x10",
         "mov x0, x7",
-        "sub x22, x1, x0, lsl #2",
-        "sub x21, x2, x0, lsl #2",
+        "sub x21, x1, x0, lsl #2",
+        "sub x20, x2, x0, lsl #2",
         "b #+0x90",
         "msr nzcv, x3",
         "add x1, x11, #0x4 (4)",
@@ -937,12 +938,11 @@
         "str w3, [x1, #-4]!",
         "sub x0, x0, #0x1 (1)",
         "cbnz x0, #-0xc",
-        "sub x22, x1, #0x4 (4)",
-        "sub x21, x2, #0x4 (4)",
+        "sub x21, x1, #0x4 (4)",
+        "sub x20, x2, #0x4 (4)",
         "mov w7, #0x0",
-        "strb w20, [x28, #1018]",
-        "mov x11, x22",
-        "mov x10, x21"
+        "mov x11, x21",
+        "mov x10, x20"
       ]
     },
     "negative rep movsq": {
@@ -958,6 +958,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
+        "strb w20, [x28, #1018]",
         "mov x0, x7",
         "mov x1, x11",
         "mov x2, x10",
@@ -979,8 +980,8 @@
         "mov x1, x11",
         "mov x2, x10",
         "mov x0, x7",
-        "sub x22, x1, x0, lsl #3",
-        "sub x21, x2, x0, lsl #3",
+        "sub x21, x1, x0, lsl #3",
+        "sub x20, x2, x0, lsl #3",
         "b #+0x84",
         "msr nzcv, x3",
         "add x1, x11, #0x8 (8)",
@@ -1012,12 +1013,11 @@
         "str x3, [x1, #-8]!",
         "sub x0, x0, #0x1 (1)",
         "cbnz x0, #-0xc",
-        "sub x22, x1, #0x8 (8)",
-        "sub x21, x2, #0x8 (8)",
+        "sub x21, x1, #0x8 (8)",
+        "sub x20, x2, #0x8 (8)",
         "mov w7, #0x0",
-        "strb w20, [x28, #1018]",
-        "mov x11, x22",
-        "mov x10, x21"
+        "mov x11, x21",
+        "mov x10, x20"
       ]
     },
     "positive rep stosb": {
@@ -1033,18 +1033,18 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "uxtb w21, w4",
+        "strb w20, [x28, #1018]",
+        "uxtb w20, w4",
         "mov x0, x7",
         "mov x1, x11",
         "cbz x0, #+0x18",
         "mrs x2, nzcv",
-        "setp [x1]!, x0!, x21",
-        "setm [x1]!, x0!, x21",
-        "sete [x1]!, x0!, x21",
+        "setp [x1]!, x0!, x20",
+        "setm [x1]!, x0!, x20",
+        "sete [x1]!, x0!, x20",
         "msr nzcv, x2",
         "add x11, x11, x7",
-        "mov w7, #0x0",
-        "strb w20, [x28, #1018]"
+        "mov w7, #0x0"
       ]
     },
     "positive rep stosw": {
@@ -1060,9 +1060,10 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "uxth w21, w4",
+        "strb w20, [x28, #1018]",
+        "uxth w20, w4",
         "mov x1, x11",
-        "dup v1.8h, w21",
+        "dup v1.8h, w20",
         "lsr x2, x7, #5",
         "cbz x2, #+0x14",
         "stp q1, q1, [x1], #32",
@@ -1078,10 +1079,9 @@
         "tbz w7, #1, #+0x8",
         "str s1, [x1], #4",
         "tbz w7, #0, #+0x8",
-        "strh w21, [x1], #2",
+        "strh w20, [x1], #2",
         "add x11, x11, x7, lsl #1",
-        "mov w7, #0x0",
-        "strb w20, [x28, #1018]"
+        "mov w7, #0x0"
       ]
     },
     "positive rep stosd": {
@@ -1097,9 +1097,10 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "mov w21, w4",
+        "strb w20, [x28, #1018]",
+        "mov w20, w4",
         "mov x1, x11",
-        "dup v1.4s, w21",
+        "dup v1.4s, w20",
         "lsr x2, x7, #4",
         "cbz x2, #+0x14",
         "stp q1, q1, [x1], #32",
@@ -1113,10 +1114,9 @@
         "tbz w7, #1, #+0x8",
         "str d1, [x1], #8",
         "tbz w7, #0, #+0x8",
-        "str w21, [x1], #4",
+        "str w20, [x1], #4",
         "add x11, x11, x7, lsl #2",
-        "mov w7, #0x0",
-        "strb w20, [x28, #1018]"
+        "mov w7, #0x0"
       ]
     },
     "positive rep stosq": {
@@ -1132,6 +1132,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
         "mov x1, x11",
         "dup v1.2d, x4",
         "lsr x2, x7, #3",
@@ -1147,8 +1148,7 @@
         "tbz w7, #0, #+0x8",
         "str x4, [x1], #8",
         "add x11, x11, x7, lsl #3",
-        "mov w7, #0x0",
-        "strb w20, [x28, #1018]"
+        "mov w7, #0x0"
       ]
     },
     "negative rep stosb": {
@@ -1164,20 +1164,20 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
-        "uxtb w21, w4",
+        "strb w20, [x28, #1018]",
+        "uxtb w20, w4",
         "mov x0, x7",
         "mov x1, x11",
         "cbz x0, #+0x20",
         "sub x1, x1, x0",
         "add x1, x1, #0x1 (1)",
         "mrs x2, nzcv",
-        "setp [x1]!, x0!, x21",
-        "setm [x1]!, x0!, x21",
-        "sete [x1]!, x0!, x21",
+        "setp [x1]!, x0!, x20",
+        "setm [x1]!, x0!, x20",
+        "sete [x1]!, x0!, x20",
         "msr nzcv, x2",
         "sub x11, x11, x7",
-        "mov w7, #0x0",
-        "strb w20, [x28, #1018]"
+        "mov w7, #0x0"
       ]
     },
     "negative rep stosw": {
@@ -1193,10 +1193,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
-        "uxth w21, w4",
+        "strb w20, [x28, #1018]",
+        "uxth w20, w4",
         "mov x1, x11",
         "add x1, x1, #0x2 (2)",
-        "dup v1.8h, w21",
+        "dup v1.8h, w20",
         "lsr x2, x7, #5",
         "cbz x2, #+0x14",
         "stp q1, q1, [x1, #-32]!",
@@ -1212,10 +1213,9 @@
         "tbz w7, #1, #+0x8",
         "str s1, [x1, #-4]!",
         "tbz w7, #0, #+0x8",
-        "strh w21, [x1, #-2]!",
+        "strh w20, [x1, #-2]!",
         "sub x11, x11, x7, lsl #1",
-        "mov w7, #0x0",
-        "strb w20, [x28, #1018]"
+        "mov w7, #0x0"
       ]
     },
     "negative rep stosd": {
@@ -1231,10 +1231,11 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
-        "mov w21, w4",
+        "strb w20, [x28, #1018]",
+        "mov w20, w4",
         "mov x1, x11",
         "add x1, x1, #0x4 (4)",
-        "dup v1.4s, w21",
+        "dup v1.4s, w20",
         "lsr x2, x7, #4",
         "cbz x2, #+0x14",
         "stp q1, q1, [x1, #-32]!",
@@ -1248,10 +1249,9 @@
         "tbz w7, #1, #+0x8",
         "str d1, [x1, #-8]!",
         "tbz w7, #0, #+0x8",
-        "str w21, [x1, #-4]!",
+        "str w20, [x1, #-4]!",
         "sub x11, x11, x7, lsl #2",
-        "mov w7, #0x0",
-        "strb w20, [x28, #1018]"
+        "mov w7, #0x0"
       ]
     },
     "negative rep stosq": {
@@ -1267,6 +1267,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
+        "strb w20, [x28, #1018]",
         "mov x1, x11",
         "add x1, x1, #0x8 (8)",
         "dup v1.2d, x4",
@@ -1283,8 +1284,7 @@
         "tbz w7, #0, #+0x8",
         "str x4, [x1, #-8]!",
         "sub x11, x11, x7, lsl #3",
-        "mov w7, #0x0",
-        "strb w20, [x28, #1018]"
+        "mov w7, #0x0"
       ]
     },
     "Sekiro spill block": {

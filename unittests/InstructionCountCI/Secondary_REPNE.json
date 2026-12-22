@@ -10,7 +10,7 @@
       "FCMA",
       "AFP"
     ],
-    "BinaryCacheVersion": 76
+    "BinaryCacheVersion": 77
   },
   "Instructions": {
     "movsd xmm0, xmm1": {
