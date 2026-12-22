@@ -2,6 +2,7 @@
 Test_SelfModifyingCode/Delinking.asm
 Test_SelfModifyingCode/DifferentBlock.asm
 Test_SelfModifyingCode/SameBlock.asm
+Test_Multiblock/CallReturnPadding.asm
 
 # Simulator can't do wfe
 Test_Primary/Pause.asm

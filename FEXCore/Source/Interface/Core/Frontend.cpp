@@ -1623,6 +1623,13 @@ void Decoder::BranchTargetInMultiblockRange() {
   const auto InstEnd = DecodeInst->PC + DecodeInst->InstSize;
 
   if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
+    const auto FirstByte = PeekByte(0);
+    if (FirstByte.value_or(0) != 0 && FirstByte != 0xCC) {
+      // If the return address does not become part of this multiblock, the call still gets a host return address there: a linked
+      // branch to that guest address. Only a call that is followed by a trap or by nothing surely doesn't return.
+      DecodeInst->Flags |= DecodeFlags::FLAG_CALL_MAY_RETURN;
+    }
+
     if (ExecutableRangeWritable && CTX->AreMonoHacksActive()) {
       // Mono generated code often contains noreturn calls with garbage following them, and calls are always backpatched
       // after CIL compilation leading to n recompiles for a multiblock with n calls. Choose to minimize stutters over
@@ -1632,7 +1639,8 @@ void Decoder::BranchTargetInMultiblockRange() {
 
     // Compilers pad after a call that doesn't return, because the next function starts there. A third of the functions in optimised
     // C++ end this way (_Unwind_Resume, __assert_fail, __stack_chk_fail). Going on would translate the next function, and from there
-    // the one after it, up to MaxInst. Getting this wrong for a call that does return only costs a compile when it returns.
+    // the one after it, up to MaxInst. Compilers also pad after a call that returns, to align a loop that follows. Getting this wrong
+    // for such a call costs a compile when it returns, and a direct branch each time after that (see FLAG_CALL_MAY_RETURN).
     auto PeekAfterNopPrefixes = [this](uint8_t StartOffset, uint8_t& PrefixCount) {
       PrefixCount = 0;
       auto Byte = PeekByte(StartOffset);
@@ -1644,10 +1652,15 @@ void Decoder::BranchTargetInMultiblockRange() {
 
     uint8_t PrefixBytes = 0;
     const auto NextByte = PeekAfterNopPrefixes(0, PrefixBytes);
-    if (!NextByte || NextByte == 0xCC || (NextByte == 0x0F && PeekByte(static_cast<uint8_t>(PrefixBytes + 1)) == 0x1F)) {
+    if (!NextByte || NextByte == 0xCC) {
       return;
     }
-    if (NextByte == 0x90) {
+    // Padding inside of a function aligns a loop. A conditional branch from before the call to beyond it shows that the function goes on.
+    const bool FunctionGoesOn = MaxCondBranchForward > InstEnd;
+    if (!FunctionGoesOn && NextByte == 0x0F && PeekByte(static_cast<uint8_t>(PrefixBytes + 1)) == 0x1F) {
+      return;
+    }
+    if (!FunctionGoesOn && NextByte == 0x90) {
       // Only treat a plain 0x90 as inter-function alignment padding when it has NOP prefixes (e.g. 66 90),
       // pads to a 16-byte boundary, or is followed by more padding/unreadable memory. .NET CoreCLR emits a
       // lone unaligned 0x90 after returning calls; stopping there drops CallReturnBlock and breaks CallRetStack.

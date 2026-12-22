@@ -209,9 +209,9 @@ public:
     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode);
   }
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
-                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0) {
+                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0, uint64_t CallReturnRIP = 0) {
     FlushRegisterCache();
-    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize);
+    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize, CallReturnRIP);
   }
   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
     FlushRegisterCache();
@@ -1758,14 +1758,32 @@ private:
     return _GetRelocatedPC(Op, Offset, false);
   }
 
-  void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock) {
+  // Where a call returns to: the block in this multiblock, or the guest address if the decoder stopped after the call.
+  struct CallReturnTarget {
+    Ref Block;
+    uint64_t RIP;
+  };
+  CallReturnTarget GetCallReturnTarget(const FEXCore::X86Tables::DecodedOp& Op) {
+    uint64_t NextRIP = Op->PC + Op->InstSize;
+    if (const auto It = JumpTargets.find(NextRIP); It != JumpTargets.end() && It->second.IsEntryPoint) {
+      return {It->second.BlockEntry, 0};
+    }
+    if (!Is64BitMode) {
+      NextRIP &= 0xFFFFFFFFU;
+    }
+    return {InvalidNode, Op->Flags & X86Tables::DecodeFlags::FLAG_CALL_MAY_RETURN ? NextRIP : 0};
+  }
+
+  void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
+                       uint64_t CallReturnRIP = 0) {
     uint64_t PatchOffset = 0;
     uint64_t PatchSize = 0;
     if (Op->Src[0].IsLiteralPatchable() && Offset && Offset == (int64_t)Op->Src[0].Literal()) {
       PatchOffset = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
       PatchSize = Op->Src[0].Data.LiteralPatchable.Width;
     }
-    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize);
+    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize,
+                 CallReturnRIP);
   }
 
   void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset = 0) {

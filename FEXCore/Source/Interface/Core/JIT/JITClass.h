@@ -436,6 +436,9 @@ private:
     }
   }
 
+  bool HasLinkedCallReturn(const IR::IROp_ExitFunction* Op) const;
+  void EmitLinkedCallReturn(uint64_t ReturnRIP);
+
   // Restart helpers
   template<ARMEmitter::IsLabel T>
   void bl_OrRestart(T* Label) {

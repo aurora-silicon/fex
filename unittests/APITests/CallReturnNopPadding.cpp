@@ -279,7 +279,9 @@ TEST_CASE("CallReturnNopPadding - lone unaligned 0x90 after CALL keeps CallRetur
 TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment, and INT3 stop decoding") {
   CallReturnNopTestEnv Env;
 
-  auto ExpectStopsAfterIndirectCall = [&](size_t CallOffset, std::initializer_list<uint8_t> TailBytes) {
+  // The decoder stops after the call. Unless nothing but a trap follows, the call may still return, so it pushes the address of a linked
+  // branch to its return address.
+  auto ExpectStopsAfterIndirectCall = [&](size_t CallOffset, std::initializer_list<uint8_t> TailBytes, bool MayReturn = true) {
     Env.ResetCodeBuffer();
     Env.WriteBytes(CallOffset, {0xFF, 0xD0});
     Env.WriteBytes(CallOffset + 2, TailBytes);
@@ -290,17 +292,29 @@ TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment
     CHECK_FALSE(Env.HasBlockAt(InstEnd));
 
 #ifdef VIXL_DISASSEMBLER
+    const auto& Lines = Env.Capture.Lines;
     const auto PushZeroIdx = Env.FindDisasm("stp xzr, xzr, [x25, #-16]!");
-    REQUIRE(PushZeroIdx.has_value());
-    REQUIRE(*PushZeroIdx + 1 < Env.Capture.Lines.size());
-    CHECK(Env.Capture.Lines[*PushZeroIdx + 1] == "br x1");
-    CHECK_FALSE(Env.HasDisasm("blr "));
+    if (MayReturn) {
+      CHECK_FALSE(PushZeroIdx.has_value());
+      const auto CallIdx = Env.FindDisasm("blr x1");
+      REQUIRE(CallIdx.has_value());
+      REQUIRE(*CallIdx >= 2);
+      REQUIRE(*CallIdx + 1 < Lines.size());
+      CHECK(Lines[*CallIdx - 2].find("adr x0, #+0xc") == 0);
+      CHECK(Lines[*CallIdx - 1].find("stp ") == 0);
+      CHECK(Lines[*CallIdx + 1].find("b #+") == 0);
+    } else {
+      REQUIRE(PushZeroIdx.has_value());
+      REQUIRE(*PushZeroIdx + 1 < Lines.size());
+      CHECK(Lines[*PushZeroIdx + 1] == "br x1");
+      CHECK_FALSE(Env.HasDisasm("blr x1"));
+    }
 #endif
     CHECK(Env.CountCallReturnBlocks(CallOffset) == 0);
   };
 
   SECTION("call rax; 0xCC stops") {
-    ExpectStopsAfterIndirectCall(0x000, {0xCC, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+    ExpectStopsAfterIndirectCall(0x000, {0xCC, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}, /*MayReturn=*/false);
   }
 
   SECTION("call rax; 0x90; 0x90 stops") {
@@ -338,7 +352,7 @@ TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment
     ExpectStopsAfterIndirectCall(0x00D, {0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
   }
 
-  SECTION("Direct call; 0x90 padding to 16-byte boundary stops and emits b (not bl)") {
+  SECTION("Direct call; 0x90 padding to 16-byte boundary stops and links the return address") {
     // Call at +0x00A (5 bytes) -> InstEnd = +0x00F, InstEnd + 1 = +0x010 (16-byte aligned).
     Env.ResetCodeBuffer();
     Env.WriteBytes(0x00A, {
@@ -353,17 +367,29 @@ TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment
     CHECK_FALSE(Env.HasBlockAt(InstEnd));
 
 #ifdef VIXL_DISASSEMBLER
-    const auto PushZeroIdx = Env.FindDisasm("stp xzr, xzr, [x25, #-16]!");
-    REQUIRE(PushZeroIdx.has_value());
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
     const auto& Lines = Env.Capture.Lines;
-    const size_t BranchIdx = *PushZeroIdx + 1;
-    REQUIRE(BranchIdx < Lines.size());
-    CHECK(Lines[BranchIdx].find("b #+") == 0);
-    // VIXL also decodes the address literals after the branch. A literal can look like a linked call.
-    CHECK(std::none_of(Lines.begin(), Lines.begin() + BranchIdx, [](const auto& Line) { return Line.starts_with("bl "); }));
+    const auto CallIdx = Env.FindDisasm("bl #+");
+    REQUIRE(CallIdx.has_value());
+    REQUIRE(*CallIdx + 1 < Lines.size());
+    CHECK(Lines[*CallIdx + 1].find("b #+") == 0);
 #endif
     CHECK(Env.CountCallReturnBlocks(0x00A) == 0);
   }
+}
+
+TEST_CASE("CallReturnNopPadding - padding inside of a function doesn't stop decoding") {
+  CallReturnNopTestEnv Env;
+
+  // test edi, edi; jz +0x20 (beyond the call); call rax; nop dword [rax]; mov eax, 1; ret
+  Env.ResetCodeBuffer();
+  Env.WriteBytes(0x000, {0x85, 0xFF, 0x74, 0x20, 0xFF, 0xD0, 0x0F, 0x1F, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  Env.WriteBytes(0x024, {0xC3});
+  REQUIRE(Env.CompileAt(0x000) != 0);
+  const uint64_t InstEnd = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x006);
+  CHECK(Env.HasEntryPointAt(InstEnd));
+  CHECK(Env.HasBlockAt(InstEnd));
+  CHECK(Env.CountCallReturnBlocks(0x000) == 1);
 }
 
 TEST_CASE("CallReturnNopPadding - page boundary and unreadable memory after CALL + 0x90 stop safely") {
@@ -379,7 +405,7 @@ TEST_CASE("CallReturnNopPadding - page boundary and unreadable memory after CALL
     CHECK_FALSE(Env.HasEntryPointAt(InstEnd));
     CHECK_FALSE(Env.HasBlockAt(InstEnd));
 #ifdef VIXL_DISASSEMBLER
-    CHECK(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
 #endif
     CHECK(Env.CountCallReturnBlocks(CallOffset) == 0);
   }
@@ -410,7 +436,7 @@ TEST_CASE("CallReturnNopPadding - page boundary and unreadable memory after CALL
     CHECK_FALSE(Env.HasEntryPointAt(InstEnd));
     CHECK_FALSE(Env.HasBlockAt(InstEnd));
 #ifdef VIXL_DISASSEMBLER
-    CHECK(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
 #endif
     CHECK(Env.CountCallReturnBlocks(0x104) == 0);
   }
