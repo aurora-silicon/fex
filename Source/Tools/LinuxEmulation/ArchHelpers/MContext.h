@@ -23,6 +23,8 @@ enum ContextFlags : uint32_t {
   CONTEXT_FLAG_INDISPATCHER = (1U << 1),
   CONTEXT_FLAG_FPR_IN_UCONTEXT = (1U << 2),
   CONTEXT_FLAG_SYSCALL_TRAP = (1U << 3),
+  // Interrupted by an asynchronous signal, which JIT code only takes where all guest state is in its registers and the context.
+  CONTEXT_FLAG_EXACT_STATE = (1U << 4),
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED

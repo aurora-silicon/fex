@@ -594,7 +594,7 @@ DEF_OP(Thunk) {
     ldr(TMP1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
     sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
     str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
-    EmitPendingInterruptFaultCheck();
+    // Don't take a deferred signal here: its frame would have the RIP of the thunk, which has run already. The next check takes it.
   }
 }
 

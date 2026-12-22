@@ -154,6 +154,7 @@ public:
   void FillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, uint32_t ChangedEFLAGS);
   void SpillSRAFPRs(FEXCore::Core::InternalThreadState* Thread, void* ucontext);
   void FillSRAFPRs(FEXCore::Core::InternalThreadState* Thread, void* ucontext);
+  bool HandlerChangedRegisters(FEXCore::Core::InternalThreadState* Thread, const ArchHelpers::Context::ContextBackup* Context, void* ucontext) const;
 
 private:
   enum DefaultBehaviourType {
