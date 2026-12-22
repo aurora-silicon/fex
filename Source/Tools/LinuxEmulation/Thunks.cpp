@@ -17,6 +17,7 @@ $end_info$
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/CompilerDefs.h>
+#include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/unordered_map.h>
@@ -226,7 +227,7 @@ void ThunkHandler_impl::LoadLib(std::string_view Name) {
   while (SOName.ends_with('/')) {
     SOName.pop_back();
   }
-  SOName = fmt::format("{}{}/{}-host.so", SOName, (Is64BitMode() ? "" : "_32"), Name);
+  SOName = fextl::fmt::format("{}{}/{}-host.so", SOName, (Is64BitMode() ? "" : "_32"), Name);
 
   LogMan::Msg::DFmt("LoadLib: {} -> {}", Name, SOName);
 
