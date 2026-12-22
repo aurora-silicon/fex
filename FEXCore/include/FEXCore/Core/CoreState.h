@@ -470,6 +470,9 @@ struct JITPointers {
 
   // Copy of process-wide named vector constants data.
   alignas(16) uint64_t NamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX][2];
+
+  // Offset from the host's thread pointer to the rseq area that its libc registered for every thread. Zero if there is none.
+  uint64_t RseqOffset {};
 #ifdef ARCHITECTURE_arm64ec
   // ARM64EC direct-JIT fast-leaf dispatcher stubs & Wine QPC shared metadata.
   uint64_t DirectCallECLeaf0Arg {};

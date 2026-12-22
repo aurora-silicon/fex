@@ -43,10 +43,33 @@ $end_info$
 #include <atomic>
 #else
 #include <FEXHeaderUtils/Syscalls.h>
+#include <sys/auxv.h>
+#endif
+
+#ifndef _WIN32
+// Since glibc 2.35. Weak, because older versions and other libcs don't have them.
+extern "C" {
+[[gnu::weak]] extern const ptrdiff_t __rseq_offset;
+[[gnu::weak]] extern const unsigned int __rseq_size;
+}
 #endif
 
 namespace {
 #ifndef _WIN32
+
+// Offset from the thread pointer to a registered rseq area in which the kernel maintains both cpu_id and node_id, or zero.
+static uint64_t GetRseqOffset() {
+#ifdef ARCHITECTURE_arm64
+  // The kernel has written node_id since 6.3, the first version to report a feature size. Some versions of glibc give a size that
+  // leaves node_id out although they register the full original 32 bytes, so ask the kernel for that.
+  constexpr unsigned long RseqFeatureSize = 27; // AT_RSEQ_FEATURE_SIZE
+  constexpr unsigned long NodeIDEnd = 24;
+  if (&__rseq_offset && &__rseq_size && __rseq_size != 0 && ::getauxval(RseqFeatureSize) >= NodeIDEnd) {
+    return static_cast<uint64_t>(__rseq_offset);
+  }
+#endif
+  return 0;
+}
 
 static std::optional<uint64_t> RDRANDFallback(uint64_t Reseed) {
   uint64_t Value {};
@@ -753,6 +776,9 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     }
     Ptrs.ExitFunctionLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::ExitFunctionLink);
     Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
+#ifndef _WIN32
+    Ptrs.RseqOffset = GetRseqOffset();
+#endif
   }
 
   CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
