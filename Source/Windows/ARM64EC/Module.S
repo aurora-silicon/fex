@@ -90,12 +90,8 @@ ExitFunctionEC:
   //   2. Check SuspendDoorbell AFTER clearing InSimulation = 0.
   ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
   ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo (hoisted to hide load latency)
-  cbz w17, 1f
-  mrs x17, fpcr
-  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
-  msr fpcr, x17
-  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
-1:
+  cbnz w17, exit_clear_afp
+exit_afp_is_clear:
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
   cbnz w17, ExitFunctionSuspendPoint
@@ -135,6 +131,13 @@ ret_sp_misaligned:
   adrp lr, X64ReturnInstr
   ldr lr, [lr, #:lo12:X64ReturnInstr]
   br x17
+
+exit_clear_afp:
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  b exit_afp_is_clear
 
 .global ExitFunctionSuspendPoint
 ExitFunctionSuspendPoint:
