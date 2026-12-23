@@ -13,7 +13,7 @@
       "FLAGM",
       "FLAGM2"
     ],
-    "BinaryCacheVersion": 76
+    "BinaryCacheVersion": 77
   },
   "Instructions": {
     "vcvttss2si eax, xmm0": {

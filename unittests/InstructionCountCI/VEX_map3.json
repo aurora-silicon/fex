@@ -8,7 +8,7 @@
     "DisabledHostFeatures": [
       "AFP"
     ],
-    "BinaryCacheVersion": 76
+    "BinaryCacheVersion": 77
   },
   "Instructions": {
     "vpermq ymm0, ymm1, 1": {
