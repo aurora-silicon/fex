@@ -378,6 +378,45 @@ DLLEXPORT_FUNC(DWORD, GetFileAttributesW, (LPCWSTR lpFileName)) {
   UNIMPLEMENTED();
 }
 
+DLLEXPORT_FUNC(WINBOOL, GetFileAttributesExA, (LPCSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation)) {
+  ScopedUnicodeString FileName {lpFileName};
+  return GetFileAttributesExW(FileName->Buffer, fInfoLevelId, lpFileInformation);
+}
+
+DLLEXPORT_FUNC(WINBOOL, GetFileAttributesExW, (LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation)) {
+  if (fInfoLevelId != GetFileExInfoStandard) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return false;
+  }
+
+  ScopedUnicodeString NTPath;
+  if (!RtlDosPathNameToNtPathName_U(lpFileName, &*NTPath, nullptr, nullptr)) {
+    SetLastError(ERROR_PATH_NOT_FOUND);
+    return false;
+  }
+
+  OBJECT_ATTRIBUTES ObjAttributes;
+  InitializeObjectAttributes(&ObjAttributes, &*NTPath, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+
+  FILE_NETWORK_OPEN_INFORMATION Info {};
+  if (!WinAPIReturn(NtQueryFullAttributesFile(&ObjAttributes, &Info))) {
+    return false;
+  }
+
+  const auto ToFileTime = [](const LARGE_INTEGER& Time) {
+    return FILETIME {.dwLowDateTime = Time.LowPart, .dwHighDateTime = static_cast<DWORD>(Time.HighPart)};
+  };
+  *static_cast<WIN32_FILE_ATTRIBUTE_DATA*>(lpFileInformation) = WIN32_FILE_ATTRIBUTE_DATA {
+    .dwFileAttributes = Info.FileAttributes,
+    .ftCreationTime = ToFileTime(Info.CreationTime),
+    .ftLastAccessTime = ToFileTime(Info.LastAccessTime),
+    .ftLastWriteTime = ToFileTime(Info.LastWriteTime),
+    .nFileSizeHigh = static_cast<DWORD>(Info.EndOfFile.HighPart),
+    .nFileSizeLow = Info.EndOfFile.LowPart,
+  };
+  return true;
+}
+
 DLLEXPORT_FUNC(WINBOOL, SetFileAttributesA, (LPCSTR lpFileName, DWORD dwFileAttributes)) {
   UNIMPLEMENTED();
 }
@@ -388,7 +427,20 @@ DLLEXPORT_FUNC(WINBOOL, SetFileAttributesW, (LPCWSTR lpFileName, DWORD dwFileAtt
 
 DLLEXPORT_FUNC(WINBOOL, SetFileTime,
                (HANDLE hFile, CONST FILETIME* lpCreationTime, CONST FILETIME* lpLastAccessTime, CONST FILETIME* lpLastWriteTime)) {
-  UNIMPLEMENTED();
+  // Zero leaves a time, or the attributes, as they are.
+  FILE_BASIC_INFORMATION Info {};
+  const auto SetTime = [](LARGE_INTEGER& Out, const FILETIME* Time) {
+    if (Time) {
+      Out.LowPart = Time->dwLowDateTime;
+      Out.HighPart = static_cast<LONG>(Time->dwHighDateTime);
+    }
+  };
+  SetTime(Info.CreationTime, lpCreationTime);
+  SetTime(Info.LastAccessTime, lpLastAccessTime);
+  SetTime(Info.LastWriteTime, lpLastWriteTime);
+
+  IO_STATUS_BLOCK IOSB {};
+  return WinAPIReturn(NtSetInformationFile(hFile, &IOSB, &Info, sizeof(Info), FileBasicInformation));
 }
 
 DLLEXPORT_FUNC(WINBOOL, MoveFileExA, (LPCSTR lpExistingFileName, LPCSTR lpNewFileName, DWORD dwFlags)) {
