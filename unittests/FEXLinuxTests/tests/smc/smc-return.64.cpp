@@ -114,3 +114,43 @@ TEST_CASE("SMC return: another thread writes the code a function returns to") {
   });
   CHECK(Result == 2);
 }
+
+TEST_CASE("SMC return: another thread writes code while this one is in front of a call in it") {
+  // The translation is dropped while this thread runs it. The call comes after that, and returns to code that changed.
+  auto Page = static_cast<uint8_t*>(mmap(nullptr, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Page != MAP_FAILED);
+  // Starts at 1, so that the value is aligned
+  const auto Function = Page + 1024 + 1;
+  const uint8_t FunctionCode[] = {
+    0x48, 0x89, 0xF8,                   // mov rax, rdi
+    0x48, 0x89, 0xF7,                   // mov rdi, rsi
+    0x48, 0x83, 0xEC, 0x08,             // sub rsp, 8
+    0xC7, 0x02, 0x01, 0x00, 0x00, 0x00, // mov dword ptr [rdx], 1
+    0xF3, 0x90,                         // pause
+    0x83, 0x7A, 0x04, 0x00,             // cmp dword ptr [rdx + 4], 0
+    0x74, 0xF8,                         // je -8
+    0xFF, 0xD0,                         // call rax
+    0x48, 0x83, 0xC4, 0x08,             // add rsp, 8
+    0xB8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1
+    0xC3,                               // ret
+  };
+  memcpy(Function, FunctionCode, sizeof(FunctionCode));
+  const auto Value = reinterpret_cast<uint32_t*>(Function + 31);
+  REQUIRE(reinterpret_cast<uintptr_t>(Value) % alignof(uint32_t) == 0);
+
+  struct {
+    std::atomic<uint32_t> Waiting;
+    std::atomic<uint32_t> Written;
+  } Flags {};
+  std::thread Writer([&] {
+    while (!Flags.Waiting.load()) { }
+    std::atomic_ref(*Value).store(2);
+    Flags.Written.store(1);
+  });
+  const auto Run = reinterpret_cast<uint32_t (*)(void (*)(void*), void*, void*)>(Function);
+  // It serializes after it saw that the code was written. So the code after the call has to be the new one.
+  const auto Result = Run([](void*) { Serialize(); }, nullptr, &Flags);
+  Writer.join();
+  CHECK(Result == 2);
+  munmap(Page, PAGE);
+}

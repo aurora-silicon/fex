@@ -59,6 +59,8 @@ struct X86ContextBackup {
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;
+  // CpuStateFrame::SeenCodeDrops when the signal arrived
+  uint64_t SeenCodeDrops;
   FEXCore::Core::CPUState GuestState;
   static constexpr int RedZoneSize = 128;
 };
@@ -91,6 +93,8 @@ struct ArmContextBackup {
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;
+  // CpuStateFrame::SeenCodeDrops when the signal arrived
+  uint64_t SeenCodeDrops;
   FEXCore::Core::CPUState GuestState;
 
   // Arm64 doesn't have a red zone

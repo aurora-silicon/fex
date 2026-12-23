@@ -70,6 +70,11 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_THUNKCONFIG=${CMAKE_SOURCE_DIR}/Data/CI/FEXLinuxTestsThunks.json")
     endif()
 
+    if(TEST_NAME STREQUAL "execveat_memfd")
+      # The test installs seccomp filters. Even if FEX is installed, its programs should run in the FEX under test.
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_NEEDSSECCOMP=1;FEX_PORTABLE=1")
+    endif()
+
     if(TEST_NAME STREQUAL "rdrand")
       # Force use of the software fallback to exercise that path
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_HOSTFEATURES=disablerng;FEX_SOFTWARERNG=1")
@@ -80,9 +85,19 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
     endif()
 
+    if(TEST_NAME STREQUAL "diskcache-jump-target")
+      # The test needs blocks from the disk cache, and reads FEX's count of them
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1;FEX_PROFILESTATS=1")
+    endif()
+
     if(TEST_NAME STREQUAL "call_padding")
       # The test reads FEX's compile count
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
+    endif()
+
+    if(TEST_NAME STREQUAL "seccomp_filter")
+      # FEX only emulates seccomp with this option
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_NEEDSSECCOMP=1")
     endif()
 
     if(TEST_NAME STREQUAL "code_buffer_reuse")
@@ -93,6 +108,11 @@ function(AddTests Tests BinDirectory Bitness)
     if(TEST_NAME STREQUAL "smc-inline")
       # The test reads FEX's SMC fault count and translation size
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
+    endif()
+
+    if(TEST_NAME STREQUAL "l1_size_in_handler")
+      # Only the code for the L2 cache writes to the L1 cache with the size that is in the CPU state
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISABLEL2CACHE=0")
     endif()
 
     if(TEST_NAME STREQUAL "fork_thread_exit")

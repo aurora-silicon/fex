@@ -621,6 +621,7 @@ bool InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
     for (auto Thread : Threads) {
       CTX.InvalidateThreadCachedCodeRange(Thread.second, Address, Size);
     }
+    CTX.CountCodeDrop();
     return true;
   }
   return false;

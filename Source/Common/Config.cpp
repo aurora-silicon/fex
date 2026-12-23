@@ -430,9 +430,8 @@ static fextl::string RecoverGuestProgramFilename(fextl::string Program, bool Exe
   //   - `pathname` with execve (See Side Note)
   //   - FD path with execveat and FD doesn't have an existing file on the disk
   //
-  // ProgramFDFromEnv: Arg[0] is Application provided data or `/dev/fd/<FD>` from above fix-up.
-  //   - execveat was either passed no arguments (argv=NULL) or the first argument is an empty string (argv[0]="").
-  //   - FD path with execveat and FD doesn't have an existing file on the disk
+  // ProgramFDFromEnv: Arg[0] is the path from FEX's own execve, or `/dev/fd/<FD>` from above fix-up if that was empty.
+  //   - After binfmt_misc, FEX can also start itself again for 4 KiB pages (PageSizeExec). Arg[0] is still the one from binfmt_misc then.
   //
   // Side Note:
   //  The `execve` syscall doesn't take an FD but binfmt_misc will give FEX an FD to execute still.
@@ -446,6 +445,8 @@ static fextl::string RecoverGuestProgramFilename(fextl::string Program, bool Exe
   //    execveat binfmt_misc args layout: `FEX <Path provided to execve pathname> <user provided argv[0]> <user provided argv[n]>...`
   //  - Regular execveat with FD. FD points to file on disk that has been deleted.
   //    execveat binfmt_misc args layout: `FEX /dev/fd/<FD> <user provided argv[0]> <user provided argv[n]>...`
+  //  - FEX started by the application's execve or execveat without binfmt_misc. The path is empty for an execveat with FD.
+  //    args layout: `FEX <path or ""> <user provided argv[0]> <user provided argv[n]>...`
 #ifndef _WIN32
   if (ExecFDInterp || ProgramFDFromEnv != -1) {
     // Only in the case that FEX is executing an FD will the program argument potentially be a symlink.

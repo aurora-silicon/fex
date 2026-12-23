@@ -3,6 +3,7 @@
 #include "Interface/Core/JIT/JITClass.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <array>
 #include <cstdint>
@@ -157,6 +158,47 @@ TEST_CASE("CodeBufferCarry - a retired generation without links can be reused ri
   auto lk = Env.Map.AcquireWriteLock();
   CHECK(Env.Map.Retire(lk, true).empty());
   CHECK(Env.Map.TakeReusableBlock(CarryEnv::Guest(0), lk));
+}
+
+TEST_CASE("CodeBufferCarry - a write to code of a retired generation is reported") {
+  // A thread can still be in a loop there, and only leaves it if it knows of the write.
+  const bool KeepForReuse = GENERATE(false, true);
+  const bool StillReusable = GENERATE(false, true);
+  CAPTURE(KeepForReuse, StillReusable);
+
+  constexpr uint64_t NumPages = 4;
+  const auto PageAt = [](uint64_t Index) {
+    return CarryEnv::Page + Index * 0x2000;
+  };
+  GuestToHostMap Map;
+  {
+    auto lk = Map.AcquireWriteLock();
+    for (uint64_t i = 0; i < NumPages; ++i) {
+      const std::array Pages {PageAt(i)};
+      const std::array Entries {PageAt(i) + 0x100};
+      Map.AddBlockMapping(Entries[0], Pages, reinterpret_cast<void*>(0x9000 + i * 64), lk, 0x9000 + i * 64);
+      Map.AddBlockExecutableRange(Entries, PageAt(i), 0x1000, lk);
+      Map.AddBlockRecord(0x9000 + i * 64, 64, Entries, lk);
+    }
+  }
+  CHECK(Map.InvalidateRange(PageAt(0), 1));
+  {
+    auto lk = Map.AcquireWriteLock();
+    (void)Map.Retire(lk, KeepForReuse);
+    if (!StillReusable) {
+      // What happens when the next generation is retired
+      (void)Map.TakeReuseTables(lk);
+    }
+  }
+
+  // There is no code any more on the first page, and none between two of the others.
+  CHECK_FALSE(Map.InvalidateRange(PageAt(0), 0x2000));
+  CHECK_FALSE(Map.InvalidateRange(PageAt(1) + 0x1000, 0x1000));
+  CHECK(Map.InvalidateRange(PageAt(1) + 0xFFF, 1));
+  // Only once
+  CHECK_FALSE(Map.InvalidateRange(PageAt(1), 0x2000));
+  CHECK(Map.InvalidateRange(PageAt(1), (NumPages - 1) * 0x2000));
+  CHECK_FALSE(Map.InvalidateRange(0, ~0ULL));
 }
 
 TEST_CASE("CodeBufferCarry - Retire drops CarriedSnapshot") {

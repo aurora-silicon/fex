@@ -307,3 +307,41 @@ TEST_CASE("cpuid faulting") {
     CHECK(fn0.edx == fn_emu.edx);
   }
 }
+
+static volatile long handler_result {};
+static void DisableCPUIDHandler(int) {
+  handler_result = syscall(SYS_arch_prctl, ARCH_SET_CPUID, (void*)0);
+}
+
+static void EnableCPUIDHandler(int) {
+  handler_result = syscall(SYS_arch_prctl, ARCH_SET_CPUID, (void*)1);
+}
+
+TEST_CASE("cpuid faulting switched in a signal handler") {
+  if (syscall(SYS_arch_prctl, ARCH_SET_CPUID, (void*)1) != 0) {
+    // Unsupported, just skip.
+    return;
+  }
+
+  struct sigaction act {};
+  act.sa_sigaction = SignalHandler;
+  act.sa_flags = SA_SIGINFO;
+  REQUIRE(sigaction(SIGSEGV, &act, nullptr) == 0);
+
+  // This is a setting of the thread. The return from the handler doesn't undo it.
+  signal(SIGUSR1, DisableCPUIDHandler);
+  REQUIRE(raise(SIGUSR1) == 0);
+  REQUIRE(handler_result == 0);
+  CHECK(syscall(SYS_arch_prctl, ARCH_GET_CPUID, (void*)0) == 0);
+  faults = 0;
+  get_cpuid(0, 0);
+  CHECK(faults == 1);
+
+  signal(SIGUSR1, EnableCPUIDHandler);
+  REQUIRE(raise(SIGUSR1) == 0);
+  REQUIRE(handler_result == 0);
+  CHECK(syscall(SYS_arch_prctl, ARCH_GET_CPUID, (void*)0) == 1);
+  faults = 0;
+  get_cpuid(0, 0);
+  CHECK(faults == 0);
+}

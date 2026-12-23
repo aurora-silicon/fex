@@ -59,6 +59,8 @@ target_link_libraries(smc-shared-2.${BITNESS} PRIVATE rt pthread)
 
 target_link_libraries(thunk_testlib.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})
 
+target_link_libraries(vdso_test.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})
+
 target_link_libraries(vulkan_procaddr.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})
 target_include_directories(vulkan_procaddr.${BITNESS} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../External/Vulkan-Headers/include")
 

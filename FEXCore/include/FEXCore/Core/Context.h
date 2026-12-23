@@ -164,6 +164,13 @@ public:
   // To be called for every thread after InvalidateCodeBuffersCodeRange, with what that returned.
   FEX_DEFAULT_VISIBILITY virtual void
   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped = true) = 0;
+  // To be called after that, if InvalidateCodeBuffersCodeRange returned true, and before the guest code can change. Threads that serialize
+  // compare this count with the one they saw last. When they see the new one, they must not find the dropped code in their caches anymore.
+  FEX_DEFAULT_VISIBILITY virtual void CountCodeDrop() = 0;
+  // To be called by a thread for an event that serializes on x86, like the return from a signal handler. If code was dropped since
+  // SeenCodeDrops, a value of CpuStateFrame::SeenCodeDrops, this empties its call-return stack and returns true. The thread can have been
+  // in the dropped code then, and must not go on in the translated code that it was in.
+  FEX_DEFAULT_VISIBILITY virtual bool SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) = 0;
   FEX_DEFAULT_VISIBILITY virtual FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void
