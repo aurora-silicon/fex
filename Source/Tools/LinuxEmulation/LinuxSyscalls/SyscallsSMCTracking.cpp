@@ -243,6 +243,13 @@ bool SyscallHandler::TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* 
 // - guest-side self-modifying code (SMC)
 // - lazy loading of mapped code cache pages
 bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext) {
+  if (static_cast<const siginfo_t*>(info)->si_code <= SI_USER) {
+    // Not a fault, but a signal that the program has sent, for example with tgkill. It has no address, and it can arrive at any time. If
+    // this thread is just holding VMATracking.Mutex exclusively, locking it again below would fail, and the unlock after that would release
+    // the lock that the interrupted code still needs. When that unlocks it as well, the mutex stays locked for good.
+    return false;
+  }
+
   const auto FaultAddress = (uintptr_t)((siginfo_t*)info)->si_addr;
 
   const auto InterruptFaultPage = reinterpret_cast<uintptr_t>(&Thread->InterruptFaultPage);
