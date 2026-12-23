@@ -2107,8 +2107,7 @@ bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const
 
 void Decoder::CopyGuestCode() {
   BlockInfo.GuestCode.clear();
-  const bool IsStored = CTX->DiskCache.IsWritingDiskCache() && (IsFileBacked || CTX->DiskCache.IsAnonCachingEnabled());
-  if (!IsStored || BlockInfo.HasNonDiskCacheableInline) {
+  if (!CTX->DiskCache.IsWritingDiskCache() || BlockInfo.HasNonDiskCacheableInline) {
     return;
   }
 

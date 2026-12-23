@@ -1040,7 +1040,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     }
   }
 
-  if (!HasCustomIR) {
+  if (WantsDiskCachePatching && !HasCustomIR) {
     Thread->FrontendDecoder->CopyGuestCode();
   }
   Thread->FrontendDecoder->DelayedDisownBuffer();
