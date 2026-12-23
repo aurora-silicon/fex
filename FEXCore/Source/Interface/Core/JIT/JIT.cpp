@@ -503,7 +503,7 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
 #endif
       break;
     }
-    // Fallback ABI calls spill/fill static regs (clearing FPCR.NEP|AH and AFPActive when LazyAFP is active).
+    // Fallback ABI calls can clear FPCR.NEP|AH and AFPActive when LazyAFP is active (see Dispatcher::GenerateABICall).
     InvalidateBlockAFPEnsured();
   }
 }

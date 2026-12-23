@@ -2874,12 +2874,16 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
   constexpr static auto VABI1 = ARMEmitter::VReg::v0;
   constexpr static auto VABI2 = ARMEmitter::VReg::v1;
 
+  // The handlers for 80-bit numbers and for string comparisons only calculate with integers, so they can run while FEAT_AFP is enabled. Apple
+  // cores need about 75 cycles to disable and enable it, and nothing else overlaps with that.
+  const bool FPCR = ABI == FABI_F64_F64_PTR || ABI == FABI_F64_F64_F64_PTR || ABI == FABI_F64x2_F64_PTR;
+
   auto FillF80x2Result = [&]() {
     if (!TMP_ABIARGS) {
       mov(VTMP1.Q(), VABI1.Q());
       mov(VTMP2.Q(), VABI2.Q());
     }
-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
+    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
   };
 
   auto FillF64x2Result = [&]() {
@@ -2887,49 +2891,49 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
       fmov(VTMP1.D(), VABI1.D());
       fmov(VTMP2.D(), VABI2.D());
     }
-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
+    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
   };
 
   auto FillF80Result = [&]() {
     if (VTMP1 != VABI1) {
       mov(VTMP1.Q(), VABI1.Q());
     }
-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
+    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
   };
 
   auto FillF64Result = [&]() {
     if (!TMP_ABIARGS) {
       fmov(VTMP1.D(), VABI1.D());
     }
-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
+    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
   };
 
   auto FillF32Result = [&]() {
     if (!TMP_ABIARGS) {
       fmov(VTMP1.S(), VABI1.S());
     }
-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
+    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
   };
 
   auto FillI64Result = [&]() {
     if (!TMP_ABIARGS) {
       mov(TMP1, ARMEmitter::XReg::x0);
     }
-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
+    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
   };
 
   auto FillI32Result = [&]() {
     if (!TMP_ABIARGS) {
       mov(TMP1.W(), ARMEmitter::WReg::w0);
     }
-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
+    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
   };
 
   auto FillI16Result = [&]() {
     if (!TMP_ABIARGS) {
       mov(TMP1, ARMEmitter::XReg::x0);
     }
-    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true);
+    FillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, true, FPCR);
   };
 
   switch (ABI) {
@@ -2959,7 +2963,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): source
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
     if (!TMP_ABIARGS) {
@@ -2990,7 +2994,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     ret();
 
     (void)Bind(&SlowPath);
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
     if (!TMP_ABIARGS) {
@@ -3011,7 +3015,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): vector source
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     if (!TMP_ABIARGS) {
       fmov(VABI1.D(), VTMP1.D());
@@ -3032,7 +3036,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // x30: return
     // vtmp1 (v0/v16): vector source 1
     // vtmp2 (v1/v17): vector source 2
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     if (!TMP_ABIARGS) {
       fmov(VABI1.D(), VTMP1.D());
@@ -3053,7 +3057,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): source
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
     if (!TMP_ABIARGS) {
@@ -3074,7 +3078,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): source
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
     if (!TMP_ABIARGS) {
@@ -3095,7 +3099,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): source
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
     if (!TMP_ABIARGS) {
@@ -3117,7 +3121,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // x30: return
     // vtmp1 (v0/v16): vector source 1
     // vtmp2 (v1/v17): vector source 2
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
     if (!TMP_ABIARGS) {
@@ -3139,7 +3143,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): vector source 1
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
     mov(ARMEmitter::XReg::x1, STATE);
@@ -3161,7 +3165,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // x30: return
     // vtmp1 (v0/v16): vector source 1
     // vtmp2 (v1/v17): vector source 2
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
     if (!TMP_ABIARGS) {
@@ -3185,7 +3189,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // vtmp1 (v0/v16): vector source 1
     // vtmp2 (v1/v16): vector source 2
 
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
     mov(ARMEmitter::XReg::x1, STATE);
@@ -3208,7 +3212,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // vtmp1 (v0/v16): vector source 1
     // vtmp2 (v1/v16): vector source 2
 
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     mov(ARMEmitter::XReg::x0, STATE);
     if (!TMP_ABIARGS) {
@@ -3233,7 +3237,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // tmp2 (x1/x11): source 2
     // tmp3 (x2/x12): source 3
 
-    const size_t OriginalSPOffset = SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP4, true);
+    const size_t OriginalSPOffset = SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP4, true, FPCR);
 
     // Load the Fallback handler pointer from the stack.
     ldr(FallbackPointerReg, ARMEmitter::XReg::rsp, OriginalSPOffset);
@@ -3261,7 +3265,7 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     // vtmp1 (v0/v16): vector source 1
     // vtmp2 (v1/v17): vector source 2
     // tmp1 (x0/x10): source 1
-    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+    SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true, FPCR);
 
     if (!TMP_ABIARGS) {
       mov(VABI1.Q(), VTMP1.Q());
