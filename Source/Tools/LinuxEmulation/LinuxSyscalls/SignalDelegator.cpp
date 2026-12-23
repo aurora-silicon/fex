@@ -254,6 +254,7 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
   Context->SigInfoLocation = 0;
   Context->BlockStackSize = 0;
   Context->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
+  Context->SeenCodeDrops = Thread->CurrentFrame->SeenCodeDrops;
 
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
   if (IsGuestSignal && ThreadObject->SignalInfo.InSigSuspend) {
@@ -422,19 +423,31 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     }
 #endif
 
+    // The return from a signal handler serializes. If code was dropped since the interrupted code last did that, the thread can have been
+    // in it. The handler can have serialized meanwhile, so this takes the count from before it.
+    const bool CodeDropped = CTX->SerializeThread(Thread, Context->SeenCodeDrops);
+
     const bool IsSyscallTrap = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP) != 0;
     // JIT code relies on what earlier instructions left in a register, like an upper half that has been zero since before a loop, or a
     // byte that is zero-extended. After a change by the handler it must not go on with that, so enter it again, like after a change of
-    // RIP. After a fault in the middle of a block that isn't possible: x87 values and upper halves of YMM registers aren't in the
-    // context before its end.
-    const bool ChangedRegisters = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) &&
-                                  Context->InSyscallInfo == 0 && HandlerChangedRegisters(Thread, Context, ucontext);
-    // If the base of a segment has changed, enter it again even then, and lose such values. The rest of the block would use the old base.
-    // If the fault came from an access through the base, it would even come again and again.
+    // RIP. The same goes if it can be old. After a fault in the middle of a block that isn't possible: x87 values and upper halves of
+    // YMM registers aren't in the context before its end.
+    const bool ExactState = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) && Context->InSyscallInfo == 0;
+    // The dispatcher takes signals between two blocks, when it has already looked up or translated the next one. That can be old, too.
+    const bool BetweenBlocks = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER) && Context->InSyscallInfo == 0;
+    const bool EnterAgain = (ExactState && (CodeDropped || HandlerChangedRegisters(Thread, Context, ucontext))) || (BetweenBlocks && CodeDropped);
+    // If the base of a segment has changed, enter it again even after a fault, and lose such values. The rest of the block would use the
+    // old base. If the fault came from an access through the base, it would even come again and again.
     const bool ChangedSegmentBases = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT) &&
                                      Context->InSyscallInfo == 0 && HandlerChangedSegmentBases(State, Context->GuestState);
-    if (!IsSyscallTrap &&
-        (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || ChangedRegisters || ChangedSegmentBases)) {
+    const bool LookUpBlock = !IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException ||
+                                                EnterAgain || ChangedSegmentBases);
+    if (!LookUpBlock) {
+      // The thread goes on where it was. That can be dropped code, so it has to notice the drop again the next time it serializes.
+      Frame->SeenCodeDrops = Context->SeenCodeDrops;
+    }
+
+    if (LookUpBlock) {
       // Go back to the top of the dispatcher to run from the frame's RIP.
       // The dispatcher will run a different guest instruction, so the interrupted syscall won't clear its spill mask.
       Frame->InSyscallInfo = 0;

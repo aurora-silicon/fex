@@ -9,6 +9,7 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <sys/mman.h>
 #include <utility>
 
 using FEXCore::GuestToHostMap;
@@ -222,6 +224,50 @@ TEST_CASE("CodeBufferMove - a fast lookup needs L2 backing and refills L1 on a h
   CHECK(Cache.TryFindBlockNoFP(Env.Thread, Other) == 0x2000);
   Cache.InvalidateCache(Guest, Map.AcquireWriteLock());
   CHECK(Cache.TryFindBlockNoFP(Env.Thread, Guest) == 0);
+}
+
+TEST_CASE("CodeBufferMove - a thread that serializes after a drop forgets entries that came back to L1") {
+  MoveEnv Env {true};
+  auto* Thread = Env.Thread;
+  auto& Cache = *Thread->LookupCache;
+  constexpr auto StackSize = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+  auto* Stack = FEXCore::Allocator::mmap(nullptr, StackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(Stack != MAP_FAILED);
+  Thread->CallRetStackBase = Stack;
+  auto* ReturnAddress = static_cast<uint64_t*>(Stack);
+  *ReturnAddress = 0x1000;
+
+  GuestToHostMap Map;
+  MoveEnv::Add(Map, MoveEnv::A, 0x1000);
+  Env.Run(Map, MoveEnv::A);
+
+  // Nothing was dropped, so everything stays.
+  CHECK_FALSE(Env.CTX->SerializeThread(Thread, Thread->CurrentFrame->SeenCodeDrops));
+  CHECK(Env.Cached(MoveEnv::A) == 0x1000);
+  CHECK(*ReturnAddress == 0x1000);
+
+  using L1Set = FEXCore::LookupCache::L1Set;
+  const auto Mask = Cache.GetScaledL1PointerMask() / sizeof(L1Set);
+  auto& Set = reinterpret_cast<L1Set*>(Cache.GetL1Pointer())[FEXCore::LookupCache::HashL1Index(MoveEnv::A) & Mask];
+  const auto Before = Set;
+  {
+    auto Guard = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Thread);
+    REQUIRE(Map.InvalidateRange(MoveEnv::Page, 0x1000));
+    REQUIRE(Cache.InvalidateCacheRange(MoveEnv::Page, 0x1000));
+    REQUIRE(Set.Ways[0].GuestCode == 0);
+    // What the dispatcher does if it has read the entry from L2 right before that
+    Set = Before;
+    Env.CTX->CountCodeDrop();
+  }
+  REQUIRE(Env.Cached(MoveEnv::A) == 0x1000);
+
+  CHECK(Env.CTX->SerializeThread(Thread, Thread->CurrentFrame->SeenCodeDrops));
+  CHECK(Env.Cached(MoveEnv::A) == 0);
+  CHECK(*ReturnAddress == 0);
+  CHECK_FALSE(Env.CTX->SerializeThread(Thread, Thread->CurrentFrame->SeenCodeDrops));
+
+  Thread->CallRetStackBase = nullptr;
+  FEXCore::Allocator::munmap(Stack, StackSize);
 }
 
 TEST_CASE("CodeBufferMove - moving keeps the entries the new generation has, pointed at its code") {

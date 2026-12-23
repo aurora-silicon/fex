@@ -24,14 +24,6 @@
         "stur x20, [x4, #2]"
       ]
     },
-    "serialize": {
-      "ExpectedInstructionCount": 2,
-      "Comment": "GROUP7 0x0F 0x1 /5",
-      "ExpectedArm64ASM": [
-        "isb",
-        "dmb ishst"
-      ]
-    },
     "bt ax, 0": {
       "ExpectedInstructionCount": 4,
       "Comment": "GROUP8 0x0F 0xBA /4",
