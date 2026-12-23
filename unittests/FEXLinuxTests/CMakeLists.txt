@@ -106,8 +106,8 @@ function(AddTests Tests BinDirectory Bitness)
     endif()
 
     if(TEST_NAME STREQUAL "call_padding")
-      # The test reads FEX's compile count
-      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
+      # The test reads FEX's compile count. The first translation leaves the code after a call for later.
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1;FEX_HOTCOUNT=0")
     endif()
 
     if(TEST_NAME STREQUAL "seccomp_filter")
@@ -116,8 +116,8 @@ function(AddTests Tests BinDirectory Bitness)
     endif()
 
     if(TEST_NAME STREQUAL "code_buffer_reuse")
-      # The test reads FEX's compile count and translation size
-      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
+      # The test reads FEX's compile count and translation size. Only code from the second step moves to a new code buffer.
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1;FEX_HOTCOUNT=0")
     endif()
 
     if(TEST_NAME STREQUAL "smc-inline")

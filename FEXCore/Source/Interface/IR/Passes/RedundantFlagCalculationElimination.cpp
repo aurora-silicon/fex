@@ -617,6 +617,9 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
       .CanEliminate = true,
     });
 
+  // Can leave the unit
+  case OP_VALIDATECODE: return FlagInfo::Pack({.Read = FLAG_ALL});
+
   case OP_LOADPF: return FlagInfo::Pack({.Read = FLAG_P});
   case OP_LOADAF: return FlagInfo::Pack({.Read = FLAG_A});
   case OP_STOREPF: return FlagInfo::Pack({.Write = FLAG_P, .CanEliminate = true});
@@ -6080,6 +6083,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   Scratch.WriteBack = false;
   BlockCandidates.assign(BlockCount, 0);
 
+  // Dead flags are worth removing even from code that runs only once, as each op costs time in the passes after this one. The rest isn't.
+  const bool Quick = IsQuick();
   bool SingleBlockNoSelfEdge = false;
   if (BlockCount == 1) {
     for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
@@ -6135,11 +6140,18 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
         CFG.ForEachPredecessor(Info, [&](uint32_t Pred) { CFG.AddWorklist(Worklist, Pred); });
       }
     }
+    if (Quick) {
+      return;
+    }
 
     if (APFLG && Scratch.WriteBack && CFG.BlockMap.size() > 1) {
       CurrentIR = IREmit->ViewIR();
       SolveFromNothingLive(IREmit, CurrentIR, CFG);
     }
+  }
+
+  if (Quick) {
+    return;
   }
 
   CurrentIR = IREmit->ViewIR();

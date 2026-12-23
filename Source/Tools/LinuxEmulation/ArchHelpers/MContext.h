@@ -25,6 +25,8 @@ enum ContextFlags : uint32_t {
   CONTEXT_FLAG_SYSCALL_TRAP = (1U << 3),
   // Interrupted by an asynchronous signal, which JIT code only takes where all guest state is in its registers and the context.
   CONTEXT_FLAG_EXACT_STATE = (1U << 4),
+  // The interrupted code was going to leave its block, see ThreadStateObject::SignalInfo::LeaveBlock.
+  CONTEXT_FLAG_LEAVE_BLOCK = (1U << 5),
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
@@ -260,8 +262,19 @@ constexpr static uint64_t ESR1_WNR = 1 << 6;
 // Permissions fault - Page mapped but with incorrect permission from access.
 // The low two bits are the level of the page table walk that faulted, not an exception level.
 constexpr static uint64_t ESR1_DataAbort_DFSC = 0b111111;
+constexpr static uint64_t ESR1_DataAbort_PermissionFault = 0b001100;
 
 std::string_view GetESRName(uint64_t ESR);
+
+// Whether the host has raised the signal for a fault at this address. A program can also send itself a signal with the si_code of a fault.
+// The kernel keeps the ESR and the address of a thread's last fault, and puts them into the frames of all signals that come after it.
+static inline bool IsFaultAt(void* ucontext, uint64_t Address) {
+  if (!(Address & (1ULL << 55))) {
+    // The CPU ignores the top byte, and the kernel has removed it here.
+    Address &= (1ULL << 56) - 1;
+  }
+  return GetArmESR(ucontext) != 0 && GetMContext(ucontext)->fault_address == Address;
+}
 
 static inline uint32_t GetProtectFlags(void* ucontext) {
   uint64_t ESR = GetArmESR(ucontext);
@@ -276,7 +289,11 @@ static inline uint32_t GetProtectFlags(void* ucontext) {
     ProtectFlags |= FEXCore::X86State::X86_PF_WRITE;
   }
 
-  // PF_PROT is not returned to user on x86, so don't return the difference between permission fault and translation fault.
+  if ((ESR & ESR1_DataAbort_DFSC & ~0b11) == ESR1_DataAbort_PermissionFault) {
+    // Fault was due to the permissions of a page that is there
+    ProtectFlags |= FEXCore::X86State::X86_PF_PROT;
+  }
+
   return ProtectFlags;
 }
 
@@ -391,6 +408,10 @@ static inline uint64_t GetArmPState(void* ucontext) {
 
 static inline uint64_t* GetArmGPRs(void* ucontext) {
   ERROR_AND_DIE_FMT("Not implemented for x86 host");
+}
+
+static inline bool IsFaultAt(void* ucontext, uint64_t Address) {
+  return static_cast<uint64_t>(GetMContext(ucontext)->gregs[REG_CR2]) == Address;
 }
 
 static inline uint32_t GetProtectFlags(void* ucontext) {

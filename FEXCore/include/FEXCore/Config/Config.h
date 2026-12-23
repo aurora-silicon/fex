@@ -48,6 +48,13 @@ enum ConfigSMCChecks {
   CONFIG_SMC_FULL,
 };
 
+// The default of HotCount. Translation in two steps hasn't run under Wine yet, so it's off there for now.
+#ifdef _WIN32
+constexpr int32_t DEFAULT_HOT_COUNT = 0;
+#else
+constexpr int32_t DEFAULT_HOT_COUNT = 300;
+#endif
+
 enum class LayerType {
   LAYER_GLOBAL_MAIN, ///< /usr/share/fex-emu/Config.json by default
   LAYER_MAIN,
