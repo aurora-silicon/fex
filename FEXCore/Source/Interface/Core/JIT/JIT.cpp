@@ -1030,6 +1030,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
   PendingDivideErrorStubs.clear();
+  PendingFloatFlagsStubs.clear();
 #ifdef _WIN32
   PendingExternalEntryStubs.clear();
   PendingSuspendStubs.clear();
@@ -1391,6 +1392,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
       br(TMP2);
     }
+  }
+
+  for (auto& Stub : PendingFloatFlagsStubs) {
+    BindOrRestart(&Stub.Label);
+    EmitFloatFlags(Stub.Cond, Stub.Flags);
+    b_OrRestart(Stub.Target);
   }
 
   for (auto& Stub : PendingDivideErrorStubs) {

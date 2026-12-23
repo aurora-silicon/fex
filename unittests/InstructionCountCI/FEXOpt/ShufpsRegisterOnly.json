@@ -8,8 +8,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "shufps xmm0, xmm1, 0x4b": {

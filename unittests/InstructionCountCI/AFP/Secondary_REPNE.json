@@ -7,8 +7,7 @@
     "DisabledHostFeatures": [
       "SVE128",
       "SVE256"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "cvtsi2sd xmm0, eax": {

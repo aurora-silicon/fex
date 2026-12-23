@@ -83,6 +83,12 @@ OpDispatchBuilder::AVX128_LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tabl
     A.Displacement = static_cast<int32_t>(Operand.Data.SIB.Offset);
   }
 
+  // The segment base can be a part of the base address, because the order of the additions doesn't matter.
+  // TODO: It does with the address size prefix, because the gather operations truncate the whole sum, and not only what comes before the segment.
+  if (Ref Segment = GetSegment(Op->Flags)) {
+    A.BaseAddr = A.BaseAddr ? Add(OpSize::i64Bit, A.BaseAddr, Segment) : Segment;
+  }
+
   return A;
 }
 
@@ -401,7 +407,7 @@ void OpDispatchBuilder::AVX128_MOVVectorNT(OpcodeArgs) {
   if (Op->Dest.IsGPR()) {
     ///< MOVNTDQA load non-temporal comes from SSE4.1 and is extended by AVX/AVX2.
     RefPair Src {};
-    Ref SrcAddr = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.LoadData = false});
+    Ref SrcAddr = MakeSegmentAddress(Op, Op->Src[0]);
     Src.Low = _VLoadNonTemporal(OpSize::i128Bit, SrcAddr, 0);
 
     if (Is128Bit) {
@@ -412,7 +418,7 @@ void OpDispatchBuilder::AVX128_MOVVectorNT(OpcodeArgs) {
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, Src);
   } else {
     auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit, MemoryAccessType::STREAM);
-    Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+    Ref Dest = MakeSegmentAddress(Op, Op->Dest);
 
     if (Is128Bit) {
       // Single store non-temporal for 128-bit operations.
@@ -779,7 +785,7 @@ void OpDispatchBuilder::AVX128_MOVBetweenGPR_FPR(OpcodeArgs) {
       StoreResultGPR(Op, Op->Dest, Src.Low);
     } else {
       // Storing first element to memory.
-      Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+      Ref Dest = MakeSegmentAddress(Op, Op->Dest);
       _StoreMemFPR(OpSizeFromDst(Op), Dest, Src.Low, OpSize::i8Bit);
     }
   }

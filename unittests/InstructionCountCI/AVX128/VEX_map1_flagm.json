@@ -9,8 +9,7 @@
       "AFP",
       "SVE128",
       "SVE256"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "vucomiss xmm0, xmm1": {

@@ -50,7 +50,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       // Pass nfds and user fd_set pointers directly to raw SYS_pselect6 so the kernel
       // clamps nfds against fdt->max_fds and returns -EFAULT safely without over-probing
       // up to 256 MiB for callers like select(INT_MAX, &small_fd_set, ...).
-      const long Result = ::syscall(SYSCALL_DEF(pselect6), nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
+      const long Result = LastSyscall(Frame, SYSCALL_DEF(pselect6), nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
       if (Result == -1) {
         const int SavedErrno = errno;
         if (timeout && SavedErrno == EINTR) {

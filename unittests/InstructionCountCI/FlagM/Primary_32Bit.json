@@ -10,8 +10,7 @@
       "SVE256",
       "AFP",
       "APFLG"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "push es": {

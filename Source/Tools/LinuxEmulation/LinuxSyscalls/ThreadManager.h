@@ -126,6 +126,8 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   std::optional<GdbInfoStruct> GdbInfo;
 
   int StatusCode {};
+  // The thread has called SYS_exit. Guarded by ThreadCreationMutex.
+  bool Exiting {};
 
   struct CallRetStackInfo {
     uint64_t AllocationBase;
@@ -214,6 +216,16 @@ public:
     auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
     Threads.emplace_back(Thread);
   }
+
+  /**
+   * @brief Call this when a guest thread leaves with SYS_exit, before it is destroyed
+   *
+   * Linux ends a process with its last thread, but threads of FEX itself would keep it alive.
+   *
+   * @return If no other guest thread is left. Then the caller has to end the process.
+   */
+  [[nodiscard]]
+  bool ExitThread(FEX::HLE::ThreadStateObject* Thread);
 
   void DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false);
   void StopThread(FEX::HLE::ThreadStateObject* Thread);

@@ -12,8 +12,7 @@
       "SVE256",
       "I8MM",
       "DOTPROD"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Comment": [
     "Tracks ARM64 instruction counts for SHA256/SHA1 crypto lowering, chained SHA256RNDS2 involution bypass, bit-test branch folding, and 32-bit KillMove."

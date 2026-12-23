@@ -11,8 +11,7 @@
       "FLAGM",
       "FLAGM2",
       "TPIDRRO"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "sgdt [rax]": {

@@ -314,7 +314,11 @@
         "HasSideEffects": true,
         "RAOverride": "0"
       },
-      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}": {
+      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}, u8:$TrueFloatFlags{0}, u8:$FalseFloatFlags{0}": {
+        "Desc": ["Jumps to TrueBlock if the condition holds, else to FalseBlock.",
+                 "TrueFloatFlags and FalseFloatFlags are for a jump on the raw flags of an FCmp. They say which x86 flags of a COMISS the way to",
+                 "that block sets after the jump: 0 for none, 1 for NZCV as AXFlag does, 2 for NZCV, PF and AF with Apple APFLG"
+                ],
         "Inline": ["", "AddSub"],
         "HasSideEffects": true,
         "RAOverride": "2"

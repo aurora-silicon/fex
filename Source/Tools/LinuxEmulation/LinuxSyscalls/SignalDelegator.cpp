@@ -608,11 +608,11 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // The guest starts its signal frame with a zero initialized FPU
   // Set that up now. Little bit costly but it's a requirement
   // This state will be restored on rt_sigreturn
-  memset(Frame->State.xmm.avx.data, 0, sizeof(Frame->State.xmm));
-  memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
-  memset(Frame->State.mm, 0, sizeof(Frame->State.mm));
-  Frame->State.FCW = 0x37F;
-  Frame->State.AbridgedFTW = 0;
+  ResetFPUState(Frame);
+#ifdef ARCHITECTURE_arm64
+  // The handler starts with the FPCR of the interrupted code. The dispatcher doesn't set rounding and flush-to-zero in it.
+  ArchHelpers::Context::SetArmFPCRFromMXCSR(ucontext, Frame->State.mxcsr);
+#endif
 
   // Set the new PC
   ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
@@ -871,6 +871,22 @@ bool SignalDelegator::HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateOb
   return false;
 }
 
+// If the guest's syscall is done, but its result is still on the way to the guest's registers.
+bool SignalDelegator::IsSyscallFinished(const FEXCore::Core::InternalThreadState* Thread, uint64_t PC) const {
+#ifdef ARCHITECTURE_arm64
+  if (PC > Config.DirectSyscallAddress && PC <= Config.DirectSyscallDeferAddress) {
+    return true;
+  }
+
+  // LastSyscall sets the flag right before the svc. At the svc, the host hasn't started, or it starts again after the signal (SA_RESTART).
+  constexpr uint32_t SVC = 0xD400'0001;
+  return (Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::SYSCALL_LAST_STEP) != 0 &&
+         *reinterpret_cast<const uint32_t*>(PC) != SVC;
+#else
+  return false;
+#endif
+}
+
 bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* Thread, int Signal, void* Info, void* UContext) {
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
@@ -981,6 +997,11 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
+
+  // Linux runs the handler of a signal that arrives during a syscall at its end: RIP is after the instruction and RAX has the result, like
+  // -EINTR. Only if the syscall starts again after the handler, RIP is at the instruction and RAX has the number. pthread_cancel in
+  // glibc 2.41 and musl tells from RIP if it can still cancel the thread. So once the syscall is done, wait until the frame shows it.
+  MustDeferSignal |= IsSyscallFinished(Thread, ArchHelpers::Context::GetPc(UContext));
 
   // JIT and dispatcher code is only at a guest instruction boundary at its pending interrupt checks, and between them it
   // can hold guest state the frame can't show, like a register mid-update or an address computed from one. The same goes for
@@ -1741,7 +1762,7 @@ static void CheckForPendingSignals(const FEX::HLE::ThreadStateObject* Thread) {
   }
 }
 
-uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset) {
+uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset, bool LastStep) {
   // The order in which we handle signal mask setting is important here
   // old and new can point to the same location in memory.
   // Even if the pointers are to same memory location, we must store the original signal mask
@@ -1766,6 +1787,13 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
     // signal cannot race in between and leave HostMask or DeferredSignalFrames inconsistent.
     constexpr uint64_t AllSignals = ~0ULL;
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
+
+    if (LastStep) {
+      // The next signals arrive when the new mask is set, and wait for the result. This must not be set earlier: a signal that arrives
+      // before all are masked has to run its handler at once. If it waited, the new mask could block it, and it would stay in
+      // DeferredSignalFrames. The host doesn't know about it there, so a ppoll that allows it again would wait for another one.
+      Thread->Thread->CurrentFrame->InSyscallInfo |= FEXCore::Core::CpuStateFrame::SYSCALL_LAST_STEP;
+    }
 
     OldSet = Thread->SignalInfo.CurrentSignalMask.Val;
     uint64_t NewMask = OldSet;
