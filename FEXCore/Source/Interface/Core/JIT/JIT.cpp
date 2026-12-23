@@ -1028,11 +1028,14 @@ void Arm64JITCore::ClearPendingStateBeforeStores() {
 
   // For each block if there is a store between its start and the next check. Go backwards, so that this is known for most jump targets.
   // Code that the compiler has put behind the rest of its function jumps backwards, and the block it comes back to only has a check if
-  // it starts a loop. So go over all blocks again until nothing changes. That is once more at most in nearly all cases.
+  // it starts a loop. So look at the blocks that jump there again. If one of them turns out to lead to a store, go over all blocks again
+  // until nothing changes.
   enum : uint8_t { NoStore, Store, NotKnownYet };
   StoresBeforeCheck.assign(IR->GetHeader()->BlockCount, NotKnownYet);
   bool Again {};
+  bool TargetNotKnown {};
   auto CheckBlock = [&](const IR::IROp_CodeBlock* Block) {
+    TargetNotKnown = false;
     if (Block->Last == Block->Begin) {
       StoresBeforeCheck[Block->ID] = Store;
       return;
@@ -1044,7 +1047,7 @@ void Arm64JITCore::ClearPendingStateBeforeStores() {
         return false;
       }
       const auto Stores = StoresBeforeCheck[TargetBlock->ID];
-      Again |= Stores == NotKnownYet;
+      TargetNotKnown |= Stores == NotKnownYet;
       return Stores == Store;
     };
 
@@ -1101,12 +1104,23 @@ void Arm64JITCore::ClearPendingStateBeforeStores() {
     StoresBeforeCheck[Block->ID] = Stores;
   };
 
-  do {
-    Again = false;
-    for (auto BlockIt = OrderedBlocks.rbegin(); BlockIt != OrderedBlocks.rend(); ++BlockIt) {
-      CheckBlock(*BlockIt);
+  // The blocks to look at again move to the end of the list, over ones that are done.
+  auto FirstAgain = OrderedBlocks.end();
+  for (auto BlockIt = OrderedBlocks.end(); BlockIt != OrderedBlocks.begin();) {
+    CheckBlock(*--BlockIt);
+    if (TargetNotKnown) {
+      std::swap(*--FirstAgain, *BlockIt);
     }
-  } while (Again);
+  }
+  for (auto BlockIt = OrderedBlocks.end(); BlockIt != FirstAgain;) {
+    CheckBlock(*--BlockIt);
+  }
+  while (Again) {
+    Again = false;
+    for (auto BlockIt = OrderedBlocks.end(); BlockIt != OrderedBlocks.begin();) {
+      CheckBlock(*--BlockIt);
+    }
+  }
 }
 
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
