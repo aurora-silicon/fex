@@ -1935,6 +1935,16 @@ void Decoder::AddJumpTableTargets() {
     *It = Seen;
   }
 
+  // Most switches run once or never, so wait until several cases were entered. Not with the disk cache: there every case is only
+  // translated once for all runs, and a function that is loaded from it doesn't get here to add its switches to the profile. Nor where
+  // this code can't be replaced later: in a code cache for other runs, and without SMC checks, which also turn off the invalidation.
+  const bool FollowNow = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache() ||
+                         CTX->GetCodeCache().IsGeneratingCache || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_NONE;
+  const auto SwitchState = FollowNow ? SwitchProfile::State::Hot : CTX->SwitchProfile.Find(Table);
+  if (SwitchState == SwitchProfile::State::Cold) {
+    return;
+  }
+
   constexpr int64_t MAX_CASE_DISTANCE = 0x10000;
   const uint64_t AddressMask = BlockInfo.Is64BitMode ? ~0ULL : 0xFFFFFFFFULL;
   const auto* HostTable =
@@ -1975,6 +1985,11 @@ void Decoder::AddJumpTableTargets() {
     } else if (!Bounded && (Distance < 0 || Distance > static_cast<int64_t>(JumpEnd - EntryPoint) + MAX_CASE_DISTANCE)) {
       break; // The end of a table without a bounds check
     }
+  }
+
+  if (SwitchState == SwitchProfile::State::Unknown) {
+    CTX->SwitchProfile.Add(Table, EntryPoint, Jump->PC, Cases);
+    return;
   }
 
   for (const auto Case : Cases) {
