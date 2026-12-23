@@ -129,5 +129,12 @@ static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
 static_assert(
   (offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) <= 65520,
   "Fault page is outside of immediate range from CPU state");
+#ifdef ARCHITECTURE_arm64
+// The check for signals in translated code has this distance, also in code that the disk cache has stored. It changes when CpuStateFrame
+// gets too long for the space in front of the fault page. Then DiskCache's FormatVersion has to change as well.
+static_assert(
+  (offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) == 3776,
+  "Stored code has another distance to the fault page");
+#endif
 
 } // namespace FEXCore::Core

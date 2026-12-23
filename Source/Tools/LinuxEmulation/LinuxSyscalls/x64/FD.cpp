@@ -7,7 +7,6 @@ $end_info$
 
 #include "LinuxSyscalls/FileManagement.h"
 #include "LinuxSyscalls/Syscalls.h"
-#include "LinuxSyscalls/TemporarySigMask.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x64/Types.h"
 
@@ -51,7 +50,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       // Pass nfds and user fd_set pointers directly to raw SYS_pselect6 so the kernel
       // clamps nfds against fdt->max_fds and returns -EFAULT safely without over-probing
       // up to 256 MiB for callers like select(INT_MAX, &small_fd_set, ...).
-      const long Result = ::syscall(SYSCALL_DEF(pselect6), nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
+      const long Result = LastSyscall(Frame, SYSCALL_DEF(pselect6), nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
       if (Result == -1) {
         const int SavedErrno = errno;
         if (timeout && SavedErrno == EINTR) {
@@ -71,35 +70,6 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
       }
       return static_cast<uint64_t>(Result);
     });
-
-  REGISTER_SYSCALL_IMPL_X64(ppoll,
-                            [](FEXCore::Core::CpuStateFrame* Frame, struct pollfd* fds, nfds_t nfds, struct timespec* timeout,
-                               const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
-                              const int64_t Result =
-                                SyscallWithTemporarySigMask(Frame, sigmask, sigsetsize, [&](const uint64_t* Mask, size_t Size) {
-                                  return ::syscall(SYSCALL_DEF(ppoll), fds, nfds, timeout, Mask, Size);
-                                });
-                              SYSCALL_ERRNO();
-                            });
-
-  struct SigSetArgPack {
-    const uint64_t* SigSet;
-    size_t Size;
-  };
-  REGISTER_SYSCALL_IMPL_X64(pselect6,
-                            [](FEXCore::Core::CpuStateFrame* Frame, int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
-                               struct timespec* timeout, const SigSetArgPack* sigmaskpack) -> uint64_t {
-                              SigSetArgPack Pack {};
-                              if (sigmaskpack && !FaultSafeUserMemAccess::TryCopyFromUser(&Pack, sigmaskpack, sizeof(Pack))) {
-                                return -EFAULT;
-                              }
-                              const int64_t Result =
-                                SyscallWithTemporarySigMask(Frame, Pack.SigSet, Pack.Size, [&](const uint64_t* Mask, size_t Size) {
-                                  const SigSetArgPack HostPack {Mask, Size};
-                                  return ::syscall(SYSCALL_DEF(pselect6), nfds, readfds, writefds, exceptfds, timeout, &HostPack);
-                                });
-                              SYSCALL_ERRNO();
-                            });
 
   REGISTER_SYSCALL_IMPL_X64(fcntl, [](FEXCore::Core::CpuStateFrame* Frame, int fd, int cmd, uint64_t arg) -> uint64_t {
     uint64_t Result {};

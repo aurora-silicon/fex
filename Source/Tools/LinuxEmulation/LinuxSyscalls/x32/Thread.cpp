@@ -131,7 +131,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
   REGISTER_SYSCALL_IMPL_X32(waitpid, [](FEXCore::Core::CpuStateFrame* Frame, pid_t pid, int32_t* status, int32_t options) -> uint64_t {
     FaultSafeUserMemAccess::VerifyIsWritableOrNull(status, sizeof(*status));
-    uint64_t Result = ::waitpid(pid, status, options);
+    uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(wait4), pid, status, options, nullptr);
     SYSCALL_ERRNO();
   });
 
@@ -344,7 +344,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     if (rusage) {
       usage64_p = &usage64;
     }
-    uint64_t Result = ::wait4(pid, wstatus, options, usage64_p);
+    uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(wait4), pid, wstatus, options, usage64_p);
     if (rusage && FEXCore::Utils::X32Compat::ShouldWriteWait4Rusage(Result)) {
       FaultSafeUserMemAccess::VerifyIsWritable(rusage, sizeof(*rusage));
       *rusage = usage64;
@@ -359,7 +359,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                               struct rusage* usage64_p = rusage ? &usage64 : nullptr;
 
                               siginfo_t info64 {};
-                              uint64_t Result = ::syscall(SYSCALL_DEF(waitid), which, upid, &info64, options, usage64_p);
+                              uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(waitid), which, upid, &info64, options, usage64_p);
 
                               if (Result == 0) {
                                 if (FEXCore::Utils::X32Compat::ShouldWriteWaitidRusage(Result, info64.si_pid, rusage != nullptr)) {

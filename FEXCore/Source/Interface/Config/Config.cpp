@@ -587,8 +587,8 @@ fextl::string SerializeForCache() {
   SerializeValue.template operator()<type, CONFIG_##enum>(FEXCore::Config::Get_##enum(), default);
 #define OPT_STR(group, enum, json, default) \
   SerializeValue.template operator()<fextl::string, CONFIG_##enum>(FEXCore::Config::Get_##enum(), default);
-#define OPT_STRARRAY(group, enum, json, default) // Unsupported.
-#define OPT_STRENUM(group, enum, json, default)  // Unsupported.
+#define OPT_STRARRAY(group, enum, json, default) \
+  static_assert(!Config_AffectsCodeGen[FEXCore::ToUnderlying(CONFIG_##enum)], "Lists can't be part of the cache's key yet");
 #include <FEXCore/Config/ConfigValues.inl>
   return Config;
 }

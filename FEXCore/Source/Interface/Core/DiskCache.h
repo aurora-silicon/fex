@@ -9,6 +9,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/File.h>
 #include <FEXCore/Utils/WorkQueueThread.h>
+#include <FEXCore/fextl/deque.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/unordered_set.h>
@@ -16,6 +17,7 @@
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/vector.h>
 #include <stdint.h>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -156,8 +158,10 @@ namespace DiskCache {
     }
     ssize_t Size();
     bool ReadBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
-    bool WriteBlob(ssize_t FileSize, const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks,
-                   uint64_t& OutBlobOffset);
+    // Adds a record to Records, for WriteRecords. Returns where its blob starts in there.
+    static size_t AppendRecord(fextl::vector<uint8_t>& Records, const MesaFOZ::foz_payload_key& Key,
+                               std::span<const std::span<const uint8_t>> BlobChunks);
+    bool WriteRecords(uint64_t Offset, std::span<const uint8_t> Records);
 
   private:
     static constexpr uint32_t OPEN_LOCK_TIMEOUT_MS = 100;
@@ -165,6 +169,16 @@ namespace DiskCache {
     fextl::string FileName;
     fextl::unique_ptr<File::File> FD;
     bool ReadOnly = false;
+  };
+
+  // A block for IndexedDB::StoreCacheBlobs, which fills in IndexEntry and Stored.
+  struct StoreRequest {
+    const MesaFOZ::foz_payload_key* UniqueKey;
+    uint64_t LookupKey;
+    std::span<const uint8_t> Blob;
+    std::span<const uint8_t> IndexBlob;
+    MesaFOZ::mesa_index_db_file_entry IndexEntry {};
+    bool Stored {};
   };
 
   class IndexedDB {
@@ -175,6 +189,10 @@ namespace DiskCache {
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
                         MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
+    // Appends the blobs in order, taking each file's lock and writing to it only once.
+    // Returns how many of the requests are dealt with, stored or not.
+    // If that isn't all of them, either this file is full (Full() is true) or locking failed (returns 0 with Full() false).
+    size_t StoreCacheBlobs(std::span<StoreRequest> Requests);
     bool Full() const {
       return MaxSizeReached;
     }
@@ -231,8 +249,16 @@ namespace DiskCache {
     bool IsValidating() const {
       return Validation;
     }
+    // Whether the cache looks for the code of a block, or stores it.
+    bool CanHaveBlock(bool IsFileBacked) const {
+      return (IsReadingDiskCache() || IsWritingDiskCache()) && (IsFileBacked || IsAnonCachingEnabled());
+    }
     bool IsAnonCachingEnabled() const {
       return AnonCaching;
+    }
+    void Flush();
+    uint64_t GetStoreBatchCount() const {
+      return StoreBatches.load(std::memory_order_acquire);
     }
 
   private:
@@ -240,9 +266,17 @@ namespace DiskCache {
     void RetireGeneration(IndexedDB* Expired);
     // Makes Generation of the read-write cache the one stores go to.
     bool OpenRWGeneration(uint32_t Generation);
-    // Runs on the Writer. Returns the DB the blob was stored in, or nullptr.
-    IndexedDB* StoreToRWCacheDB(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
-                                MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
+    bool OpenNextRWGeneration();
+
+    struct PendingStore {
+      MesaFOZ::foz_payload_key UniqueKey;
+      uint64_t LookupKey;
+      fextl::shared_ptr<fextl::vector<uint8_t>> BlobRef;
+      fextl::vector<uint8_t> IndexBlob;
+    };
+    // These run on the Writer.
+    void StoreToRWCacheDB(std::span<PendingStore> Stores);
+    void PublishStores(std::span<PendingStore> Stores, std::span<const StoreRequest> Requests);
     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
@@ -260,6 +294,14 @@ namespace DiskCache {
     fextl::vector<uint8_t> MetadataBlob;
     Index Index;
     std::mutex IndexLock;
+
+    // Each of these has a CacheStoreWorkItem in the Writer's queue. An item takes as many as fit a batch, so that a burst of compiles
+    // doesn't lock and write the files for every block: on Wine, each lock and unlock is a request to the wineserver, which all of
+    // the process' threads share. Later items then find nothing left to do. Bounded, as a fork waits for the item that runs.
+    static constexpr size_t STORE_BATCH_SIZE = 256 * 1024;
+    std::mutex PendingStoresLock;
+    fextl::deque<PendingStore> PendingStores;
+    std::atomic<uint64_t> StoreBatches {};
     struct CacheStoreWorkItem;
 
     struct PruneMemoryLRUWorkItem;

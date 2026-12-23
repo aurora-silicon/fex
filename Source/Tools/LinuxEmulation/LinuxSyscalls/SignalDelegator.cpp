@@ -46,6 +46,10 @@ $end_info$
 #define SS_AUTODISARM (1U << 31)
 #endif
 
+#ifndef SA_EXPOSE_TAGBITS
+#define SA_EXPOSE_TAGBITS 0x00000800
+#endif
+
 namespace FEX::HLE {
 #ifdef ARCHITECTURE_x86_64
 __attribute__((naked)) static void sigrestore() {
@@ -79,15 +83,30 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
     LogMan::Msg::AFmt("Thread {} has received a signal and hasn't registered itself with the delegate! Programming error!",
                       FHU::Syscalls::gettid());
   } else {
+    // With bit 55 clear, the CPU ignores the top byte of an address, and SA_EXPOSE_TAGBITS keeps that byte in si_addr. It only matters to
+    // the guest. The host handlers need the address that the CPU has accessed.
+    void* HostInfo = Info;
+    siginfo_t UntaggedInfo;
+    if (Signal == SIGSEGV) {
+      const auto SigInfo = static_cast<const siginfo_t*>(Info);
+      const auto Address = reinterpret_cast<uint64_t>(SigInfo->si_addr);
+      const bool HasAddress = SigInfo->si_code > SI_USER && SigInfo->si_code < SI_KERNEL;
+      if (HasAddress && (Address >> 56) != 0 && !(Address & (1ULL << 55))) {
+        UntaggedInfo = *SigInfo;
+        UntaggedInfo.si_addr = reinterpret_cast<void*>(Address & ((1ULL << 56) - 1));
+        HostInfo = &UntaggedInfo;
+      }
+    }
+
     SignalHandler& Handler = HostHandlers[Signal];
     for (auto& HandlerFunc : Handler.Handlers) {
-      if (HandlerFunc(Thread->Thread, Signal, Info, UContext)) {
+      if (HandlerFunc(Thread->Thread, Signal, HostInfo, UContext)) {
         // If the host handler handled the fault then we can continue now
         return;
       }
     }
 
-    if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, Info, UContext)) {
+    if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, HostInfo, UContext)) {
       return;
     }
 
@@ -627,6 +646,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   uint32_t eflags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
   ContextBackup->OriginalEFLAGS = eflags;
 
+  SetFaultFields(Thread, ContextBackup, Signal, HostSigInfo, ucontext);
+
   if (Is64BitMode) {
     NewGuestSP = SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
   } else {
@@ -658,11 +679,11 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // The guest starts its signal frame with a zero initialized FPU
   // Set that up now. Little bit costly but it's a requirement
   // This state will be restored on rt_sigreturn
-  memset(Frame->State.xmm.avx.data, 0, sizeof(Frame->State.xmm));
-  memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
-  memset(Frame->State.mm, 0, sizeof(Frame->State.mm));
-  Frame->State.FCW = 0x37F;
-  Frame->State.AbridgedFTW = 0;
+  ResetFPUState(Frame);
+#ifdef ARCHITECTURE_arm64
+  // The handler starts with the FPCR of the interrupted code. The dispatcher doesn't set rounding and flush-to-zero in it.
+  ArchHelpers::Context::SetArmFPCRFromMXCSR(ucontext, Frame->State.mxcsr);
+#endif
 
   // Set the new PC
   ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
@@ -912,6 +933,22 @@ bool SignalDelegator::HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateOb
   return false;
 }
 
+// If the guest's syscall is done, but its result is still on the way to the guest's registers.
+bool SignalDelegator::IsSyscallFinished(const FEXCore::Core::InternalThreadState* Thread, uint64_t PC) const {
+#ifdef ARCHITECTURE_arm64
+  if (PC > Config.DirectSyscallAddress && PC <= Config.DirectSyscallDeferAddress) {
+    return true;
+  }
+
+  // LastSyscall sets the flag right before the svc. At the svc, the host hasn't started, or it starts again after the signal (SA_RESTART).
+  constexpr uint32_t SVC = 0xD400'0001;
+  return (Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::SYSCALL_LAST_STEP) != 0 &&
+         *reinterpret_cast<const uint32_t*>(PC) != SVC;
+#else
+  return false;
+#endif
+}
+
 void SignalDelegator::UpdateInterruptFaultPage(const FEX::HLE::ThreadStateObject* ThreadObject) const {
   auto& Page = ThreadObject->Thread->InterruptFaultPage;
   const bool Fault = ThreadObject->SignalInfo.LeaveBlock || HasDeliverableDeferredSignal(ThreadObject);
@@ -1028,6 +1065,11 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
+
+  // Linux runs the handler of a signal that arrives during a syscall at its end: RIP is after the instruction and RAX has the result, like
+  // -EINTR. Only if the syscall starts again after the handler, RIP is at the instruction and RAX has the number. pthread_cancel in
+  // glibc 2.41 and musl tells from RIP if it can still cancel the thread. So once the syscall is done, wait until the frame shows it.
+  MustDeferSignal |= IsSyscallFinished(Thread, ArchHelpers::Context::GetPc(UContext));
 
   // JIT and dispatcher code is only at a guest instruction boundary at its pending interrupt checks, and between them it
   // can hold guest state the frame can't show, like a register mid-update or an address computed from one. The same goes for
@@ -1326,6 +1368,10 @@ bool SignalDelegator::InstallHostThunk(int Signal) {
 
   // Default flags for us
   SignalHandler.HostAction.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  if (Signal == SIGSEGV) {
+    // The guest gets to know when an address isn't a canonical one because of its top byte. Before Linux 5.11 this does nothing.
+    SignalHandler.HostAction.sa_flags |= SA_EXPOSE_TAGBITS;
+  }
 
   bool Result = UpdateHostThunk(Signal);
 
@@ -1826,7 +1872,7 @@ void SignalDelegator::DeliverDeferredSignals(FEX::HLE::ThreadStateObject* Thread
   }
 }
 
-uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset) {
+uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset, bool LastStep) {
   // The order in which we handle signal mask setting is important here
   // old and new can point to the same location in memory.
   // Even if the pointers are to same memory location, we must store the original signal mask
@@ -1863,6 +1909,16 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
     // It isn't enough if nothing is blocked at all: a fork does that to get the host mask back in line with the guest's, after FEX has
     // blocked more for itself.
     const bool OnlySyncsHost = how == SIG_BLOCK && MaskedSet == 0;
+
+    // From here on, signals wait for the result. This must not be set before the new mask is certain: a signal that arrives earlier has to
+    // run its handler at once. If it waited, the new mask could block it, and it would stay in DeferredSignalFrames. The host doesn't know
+    // about it there, so a ppoll that allows it again would wait for another one.
+    const auto StartLastStep = [&] {
+      if (LastStep) {
+        Thread->Thread->CurrentFrame->InSyscallInfo |= FEXCore::Core::CpuStateFrame::SYSCALL_LAST_STEP;
+      }
+    };
+
     bool Done = false;
     while (!Done && !OnlySyncsHost && Thread->Thread && Thread->Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0) {
       // These arrived before this change, so the guest gets them first.
@@ -1891,6 +1947,7 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
 
       OldSet = CurrentMask;
       CurrentMask = NewMask;
+      StartLastStep();
       std::atomic_signal_fence(std::memory_order_seq_cst);
       Done = true;
     }
@@ -1902,6 +1959,7 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
       ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
       std::atomic_signal_fence(std::memory_order_seq_cst);
 
+      StartLastStep();
       OldSet = CurrentMask;
       CurrentMask = Apply(OldSet);
       std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -1958,9 +2016,15 @@ uint64_t SignalDelegator::GuestSigPending(FEX::HLE::ThreadStateObject* Thread, u
   return 0;
 }
 
-bool SignalDelegator::BeginTemporarySigMask(FEX::HLE::ThreadStateObject* Thread, uint64_t GuestMask, TemporarySigMask* Mask) {
+uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize) {
+  if (!FEXCore::Utils::SignalDelegatorHelpers::IsValidGuestSigSetSize(sigsetsize)) {
+    return -EINVAL;
+  }
+
   constexpr uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-  const uint64_t SuspendMask = GuestMask & IgnoredSignalsMask;
+  // Read *set from guest memory before masking signals so bad pointers or MTRACK faults
+  // still fault cleanly with SIGSEGV unmasked.
+  const uint64_t SuspendMask = *set & IgnoredSignalsMask;
 
   // Mask all signals (including Required) before snapshotting CurrentSignalMask and
   // transitioning PreviousSuspendMask, CurrentSignalMask, and InSigSuspend together, so
@@ -1971,17 +2035,17 @@ bool SignalDelegator::BeginTemporarySigMask(FEX::HLE::ThreadStateObject* Thread,
   ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
   std::atomic_signal_fence(std::memory_order_seq_cst);
 
-  Mask->SavedMask = Thread->SignalInfo.CurrentSignalMask.Val;
-  Thread->SignalInfo.PreviousSuspendMask.Val = Mask->SavedMask;
+  const uint64_t SavedPreSuspendMask = Thread->SignalInfo.CurrentSignalMask.Val;
+  Thread->SignalInfo.PreviousSuspendMask.Val = SavedPreSuspendMask;
   Thread->SignalInfo.CurrentSignalMask.Val = SuspendMask;
   Thread->SignalInfo.InSigSuspend = true;
   std::atomic_signal_fence(std::memory_order_seq_cst);
 
-  // Deliver any FEX-queued deferred signals unblocked by SuspendMask before sleeping in the
-  // host system call (the kernel does not know about FEX's per-thread deferred queue).
+  // Deliver any FEX-queued deferred signals unblocked by SuspendMask before sleeping in host
+  // rt_sigsuspend (the kernel does not know about FEX's per-thread deferred queue).
   // Triggering InterruptFaultPage while InSigSuspend is active lets HandleGuestSignal dispatch
-  // an unblocked deferred frame (saving the previous mask for rt_sigreturn and clearing
-  // InSigSuspend), or drain ignored frames and continue to the host system call.
+  // an unblocked deferred frame (saving SavedPreSuspendMask for rt_sigreturn and clearing
+  // InSigSuspend), or drain ignored frames and continue to host rt_sigsuspend.
   while (Thread->SignalInfo.InSigSuspend && Thread->Thread && HasDeliverableDeferredSignal(Thread)) {
     mprotect(reinterpret_cast<void*>(&Thread->Thread->InterruptFaultPage), sizeof(Thread->Thread->InterruptFaultPage), PROT_NONE);
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &BlockAsyncMask, nullptr, 8);
@@ -1993,39 +2057,36 @@ bool SignalDelegator::BeginTemporarySigMask(FEX::HLE::ThreadStateObject* Thread,
     std::atomic_signal_fence(std::memory_order_seq_cst);
   }
 
-  if (!Thread->SignalInfo.InSigSuspend) {
-    return false;
-  }
-
-  // Move any overflow PendingSignals unblocked by SuspendMask into the kernel pending set
-  // while AllSignals stays masked, so the host system call atomically unmasks HostMask
-  // and wakes immediately without a lost-wakeup window for cross-thread Required signals.
-  const uint64_t DeliverablePending = ~SuspendMask & Thread->SignalInfo.PendingSignals;
-  if (DeliverablePending != 0) {
-    Thread->SignalInfo.PendingSignals &= ~DeliverablePending;
-    for (size_t i = 0; i < MAX_SIGNALS; ++i) {
-      if (DeliverablePending & (1ULL << i)) {
-        FHU::Syscalls::tgkill(Thread->ThreadInfo.PID, Thread->ThreadInfo.TID, static_cast<int>(i + 1));
+  uint64_t Result = static_cast<uint64_t>(-EINTR);
+  if (Thread->SignalInfo.InSigSuspend) {
+    // Move any overflow PendingSignals unblocked by SuspendMask into the kernel pending set
+    // while AllSignals stays masked, so host rt_sigsuspend atomically unmasks HostSuspendMask
+    // and wakes immediately without a lost-wakeup window for cross-thread Required signals.
+    const uint64_t DeliverablePending = ~SuspendMask & Thread->SignalInfo.PendingSignals;
+    if (DeliverablePending != 0) {
+      Thread->SignalInfo.PendingSignals &= ~DeliverablePending;
+      for (size_t i = 0; i < MAX_SIGNALS; ++i) {
+        if (DeliverablePending & (1ULL << i)) {
+          FHU::Syscalls::tgkill(Thread->ThreadInfo.PID, Thread->ThreadInfo.TID, static_cast<int>(i + 1));
+        }
       }
+      std::atomic_signal_fence(std::memory_order_seq_cst);
     }
-    std::atomic_signal_fence(std::memory_order_seq_cst);
+
+    const uint64_t HostSuspendMask = MaskToHostSigMask(SuspendMask | GetDeferredSignalsMask(Thread));
+    const long SyscallRet = ::syscall(SYS_rt_sigsuspend, &HostSuspendMask, 8);
+    Result = SyscallRet == -1 ? static_cast<uint64_t>(-errno) : static_cast<uint64_t>(SyscallRet);
   }
 
-  Mask->HostMask = MaskToHostSigMask(SuspendMask | GetDeferredSignalsMask(Thread));
-  return true;
-}
-
-void SignalDelegator::EndTemporarySigMask(FEX::HLE::ThreadStateObject* Thread, const TemporarySigMask& Mask) {
   // Re-mask AllSignals in case a guest signal handler ran and rt_sigreturn changed the host
-  // signal mask, then restore the previous logical mask only if no guest signal handler
-  // interrupted the system call (which clears InSigSuspend and lets rt_sigreturn install the guest
+  // signal mask, then restore the pre-suspend logical mask only if no guest signal handler
+  // interrupted sigsuspend (which clears InSigSuspend and lets rt_sigreturn install the guest
   // frame's uc_sigmask, including any edits made by the handler).
-  constexpr uint64_t AllSignals = ~0ULL;
   ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, 8);
   std::atomic_signal_fence(std::memory_order_seq_cst);
   if (Thread->SignalInfo.InSigSuspend) {
     Thread->SignalInfo.InSigSuspend = false;
-    Thread->SignalInfo.CurrentSignalMask.Val = Mask.SavedMask;
+    Thread->SignalInfo.CurrentSignalMask.Val = SavedPreSuspendMask;
   }
   const uint64_t RestoredHostMask = MaskToHostSigMask(Thread->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(Thread));
   if (Thread->Thread && Thread->SignalInfo.DeferredSignalFrameCount != 0) {
@@ -2034,24 +2095,6 @@ void SignalDelegator::EndTemporarySigMask(FEX::HLE::ThreadStateObject* Thread, c
   ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &RestoredHostMask, nullptr, 8);
 
   CheckForPendingSignals(Thread);
-}
-
-uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize) {
-  if (!FEXCore::Utils::SignalDelegatorHelpers::IsValidGuestSigSetSize(sigsetsize)) {
-    return -EINVAL;
-  }
-
-  // Read *set from guest memory before masking signals so bad pointers or MTRACK faults
-  // still fault cleanly with SIGSEGV unmasked.
-  const uint64_t SuspendMask = *set;
-
-  TemporarySigMask Mask;
-  uint64_t Result = static_cast<uint64_t>(-EINTR);
-  if (BeginTemporarySigMask(Thread, SuspendMask, &Mask)) {
-    const long SyscallRet = ::syscall(SYS_rt_sigsuspend, &Mask.HostMask, 8);
-    Result = SyscallRet == -1 ? static_cast<uint64_t>(-errno) : static_cast<uint64_t>(SyscallRet);
-  }
-  EndTemporarySigMask(Thread, Mask);
 
   return Result;
 }

@@ -25,200 +25,55 @@ $end_info$
 #include <unistd.h>
 
 namespace FEX::HLE {
-#ifdef ARCHITECTURE_arm64
 template<int syscall_num>
 requires (syscall_num != -1)
 uint64_t SyscallPassthrough0(FEXCore::Core::CpuStateFrame* Frame) {
-  register uint64_t x0 asm("x0");
-  register int x8 asm("x8") = syscall_num;
-  __asm volatile(R"(
-    svc #0;
-  )"
-                 : "=r"(x0)
-                 : "r"(x8)
-                 : "memory");
-  return x0;
+  return LastSyscallRaw(Frame, syscall_num);
 }
 
 template<int syscall_num>
 requires (syscall_num != -1)
 uint64_t SyscallPassthrough1(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1) {
-  register uint64_t x0 asm("x0") = arg1;
-  register int x8 asm("x8") = syscall_num;
-  __asm volatile(R"(
-    svc #0;
-  )"
-                 : "=r"(x0)
-                 : "r"(x8), "r"(x0)
-                 : "memory");
-  return x0;
+  return LastSyscallRaw(Frame, syscall_num, arg1);
 }
 
 template<int syscall_num>
 requires (syscall_num != -1)
 uint64_t SyscallPassthrough2(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2) {
-  register uint64_t x0 asm("x0") = arg1;
-  register uint64_t x1 asm("x1") = arg2;
-  register int x8 asm("x8") = syscall_num;
-  __asm volatile(R"(
-    svc #0;
-  )"
-                 : "=r"(x0)
-                 : "r"(x8), "r"(x0), "r"(x1)
-                 : "memory");
-  return x0;
+  return LastSyscallRaw(Frame, syscall_num, arg1, arg2);
 }
 
 template<int syscall_num>
 requires (syscall_num != -1)
 uint64_t SyscallPassthrough3(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
-  register uint64_t x0 asm("x0") = arg1;
-  register uint64_t x1 asm("x1") = arg2;
-  register uint64_t x2 asm("x2") = arg3;
-  register int x8 asm("x8") = syscall_num;
-  __asm volatile(R"(
-    svc #0;
-  )"
-                 : "=r"(x0)
-                 : "r"(x8), "r"(x0), "r"(x1), "r"(x2)
-                 : "memory");
-  return x0;
+  return LastSyscallRaw(Frame, syscall_num, arg1, arg2, arg3);
 }
 
 template<int syscall_num>
 requires (syscall_num != -1)
 uint64_t SyscallPassthrough4(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4) {
-  register uint64_t x0 asm("x0") = arg1;
-  register uint64_t x1 asm("x1") = arg2;
-  register uint64_t x2 asm("x2") = arg3;
-  register uint64_t x3 asm("x3") = arg4;
-  register int x8 asm("x8") = syscall_num;
-  __asm volatile(R"(
-    svc #0;
-  )"
-                 : "=r"(x0)
-                 : "r"(x8), "r"(x0), "r"(x1), "r"(x2), "r"(x3)
-                 : "memory");
-  return x0;
+  return LastSyscallRaw(Frame, syscall_num, arg1, arg2, arg3, arg4);
 }
 
 template<int syscall_num>
 requires (syscall_num != -1)
 uint64_t SyscallPassthrough5(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5) {
-  register uint64_t x0 asm("x0") = arg1;
-  register uint64_t x1 asm("x1") = arg2;
-  register uint64_t x2 asm("x2") = arg3;
-  register uint64_t x3 asm("x3") = arg4;
-  register uint64_t x4 asm("x4") = arg5;
-  register int x8 asm("x8") = syscall_num;
-  __asm volatile(R"(
-    svc #0;
-  )"
-                 : "=r"(x0)
-                 : "r"(x8), "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
-                 : "memory");
-  return x0;
+  return LastSyscallRaw(Frame, syscall_num, arg1, arg2, arg3, arg4, arg5);
 }
 
 template<int syscall_num>
 requires (syscall_num != -1)
 uint64_t SyscallPassthrough6(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5,
                              uint64_t arg6) {
-  register uint64_t x0 asm("x0") = arg1;
-  register uint64_t x1 asm("x1") = arg2;
-  register uint64_t x2 asm("x2") = arg3;
-  register uint64_t x3 asm("x3") = arg4;
-  register uint64_t x4 asm("x4") = arg5;
-  register uint64_t x5 asm("x5") = arg6;
-  register int x8 asm("x8") = syscall_num;
-  __asm volatile(R"(
-    svc #0;
-  )"
-                 : "=r"(x0)
-                 : "r"(x8), "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
-                 : "memory");
-  return x0;
+  return LastSyscallRaw(Frame, syscall_num, arg1, arg2, arg3, arg4, arg5, arg6);
 }
 
 template<int syscall_num>
 requires (syscall_num != -1)
 uint64_t SyscallPassthrough7(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5,
                              uint64_t arg6, uint64_t arg7) {
-  register uint64_t x0 asm("x0") = arg1;
-  register uint64_t x1 asm("x1") = arg2;
-  register uint64_t x2 asm("x2") = arg3;
-  register uint64_t x3 asm("x3") = arg4;
-  register uint64_t x4 asm("x4") = arg5;
-  register uint64_t x5 asm("x5") = arg6;
-  register uint64_t x6 asm("x6") = arg7;
-  register int x8 asm("x8") = syscall_num;
-  __asm volatile(R"(
-    svc #0;
-  )"
-                 : "=r"(x0)
-                 : "r"(x8), "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6)
-                 : "memory");
-  return x0;
+  return LastSyscallRaw(Frame, syscall_num, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
 }
-#else
-template<int syscall_num>
-requires (syscall_num != -1)
-uint64_t SyscallPassthrough0(FEXCore::Core::CpuStateFrame* Frame) {
-  uint64_t Result = ::syscall(syscall_num);
-  SYSCALL_ERRNO();
-}
-
-template<int syscall_num>
-requires (syscall_num != -1)
-uint64_t SyscallPassthrough1(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1) {
-  uint64_t Result = ::syscall(syscall_num, arg1);
-  SYSCALL_ERRNO();
-}
-
-template<int syscall_num>
-requires (syscall_num != -1)
-uint64_t SyscallPassthrough2(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2) {
-  uint64_t Result = ::syscall(syscall_num, arg1, arg2);
-  SYSCALL_ERRNO();
-}
-
-template<int syscall_num>
-requires (syscall_num != -1)
-uint64_t SyscallPassthrough3(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
-  uint64_t Result = ::syscall(syscall_num, arg1, arg2, arg3);
-  SYSCALL_ERRNO();
-}
-
-template<int syscall_num>
-requires (syscall_num != -1)
-uint64_t SyscallPassthrough4(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4) {
-  uint64_t Result = ::syscall(syscall_num, arg1, arg2, arg3, arg4);
-  SYSCALL_ERRNO();
-}
-
-template<int syscall_num>
-requires (syscall_num != -1)
-uint64_t SyscallPassthrough5(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5) {
-  uint64_t Result = ::syscall(syscall_num, arg1, arg2, arg3, arg4, arg5);
-  SYSCALL_ERRNO();
-}
-
-template<int syscall_num>
-requires (syscall_num != -1)
-uint64_t SyscallPassthrough6(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5,
-                             uint64_t arg6) {
-  uint64_t Result = ::syscall(syscall_num, arg1, arg2, arg3, arg4, arg5, arg6);
-  SYSCALL_ERRNO();
-}
-
-template<int syscall_num>
-requires (syscall_num != -1)
-uint64_t SyscallPassthrough7(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5,
-                             uint64_t arg6, uint64_t arg7) {
-  uint64_t Result = ::syscall(syscall_num, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
-  SYSCALL_ERRNO();
-}
-#endif
 
 #ifdef ARCHITECTURE_arm64
 // Opcodes that x86-64 guests can't use, see below.
@@ -796,6 +651,8 @@ namespace x64 {
     REGISTER_PASSTHROUGH_X64(mq_notify, 2);
     REGISTER_PASSTHROUGH_X64(mq_getsetattr, 3);
     REGISTER_PASSTHROUGH_X64(waitid, 5);
+    REGISTER_PASSTHROUGH_X64(pselect6, 6);
+    REGISTER_PASSTHROUGH_X64(ppoll, 5);
     REGISTER_PASSTHROUGH_X64(set_robust_list, 2);
     REGISTER_PASSTHROUGH_X64(get_robust_list, 3);
     REGISTER_PASSTHROUGH_X64(sync_file_range, 4);
@@ -902,6 +759,7 @@ namespace x32 {
     REGISTER_SYSCALL_IMPL_X32(timerfd_gettime64, SyscallPassthrough2<SYSCALL_DEF(timerfd_gettime)>);
     REGISTER_SYSCALL_IMPL_X32(timerfd_settime64, SyscallPassthrough4<SYSCALL_DEF(timerfd_settime)>);
     REGISTER_SYSCALL_IMPL_X32(utimensat_time64, SyscallPassthrough4<SYSCALL_DEF(utimensat)>);
+    REGISTER_SYSCALL_IMPL_X32(ppoll_time64, SyscallPassthrough5<SYSCALL_DEF(ppoll)>);
     REGISTER_SYSCALL_IMPL_X32(mq_timedsend_time64, SyscallPassthrough5<SYSCALL_DEF(mq_timedsend)>);
     REGISTER_SYSCALL_IMPL_X32(mq_timedreceive_time64, SyscallPassthrough5<SYSCALL_DEF(mq_timedreceive)>);
     REGISTER_SYSCALL_IMPL_X32(semtimedop_time64, SyscallPassthrough4<SYSCALL_DEF(semtimedop)>);

@@ -89,6 +89,32 @@ auto Arm64JITCore::InsertGuestRIPLiteral(uint64_t GuestRIP) -> NamedSymbolLitera
 }
 
 void Arm64JITCore::InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constant) {
+  if (HotCount) {
+    // The shortest way to make the constant takes longer to find than this unit can make up for. Units that count aren't stored either,
+    // so there is nothing to relocate.
+    const bool Below = Constant < Entry;
+    const uint64_t Distance = Below ? Entry - Constant : Constant - Entry;
+    // The load reaches back 1 MiB. The code of a very long block can be longer.
+    const bool InReach = GetCursorAddress<uint8_t*>() - EntryRIP.Location <= 1024 * 1024;
+    if (InReach && Distance < (1U << 24)) {
+      const auto Move = [&](uint32_t Imm, bool LSL12) {
+        if (Below) {
+          sub(ARMEmitter::Size::i64Bit, Reg, Reg, Imm, LSL12);
+        } else {
+          add(ARMEmitter::Size::i64Bit, Reg, Reg, Imm, LSL12);
+        }
+      };
+      ldr(Reg.X(), &EntryRIP);
+      if (Distance >> 12) {
+        Move(Distance >> 12, true);
+      }
+      if (Distance & 0xFFF) {
+        Move(Distance & 0xFFF, false);
+      }
+      return;
+    }
+  }
+
   Relocation MoveABI {};
   MoveABI.GuestRIP.Header = {.Offset = GetCursorOffset(), .Type = FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE};
   // NOTE: Cache serialization will subtract the guest binary base address later to produce consistency results
