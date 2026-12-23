@@ -4,7 +4,9 @@
     "EnabledHostFeatures": [
       "AFP",
       "RPRES",
-      "LazyAFP"
+      "LazyAFP",
+      "FLAGM",
+      "FLAGM2"
     ],
     "DisabledHostFeatures": [
       "SVE128",

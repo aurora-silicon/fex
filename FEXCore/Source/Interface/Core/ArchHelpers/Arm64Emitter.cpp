@@ -812,9 +812,18 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
   }
 }
 
+// Whether spills and fills of the static registers also switch the FEAT_AFP bits of FPCR
+static bool SwitchesAFP(const FEXCore::HostFeatures& Features) {
+#ifdef VIXL_SIMULATOR
+  // The simulator can't run this. Listings aren't run, and they show the code for hardware on every machine.
+  return Features.SupportsAFP && Features.IsInstCountCI;
+#else
+  return Features.SupportsAFP;
+#endif
+}
+
 void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
-#ifndef VIXL_SIMULATOR
-  if (Options.SetAFP && EmitterCTX->HostFeatures.SupportsAFP) {
+  if (Options.SetAFP && SwitchesAFP(EmitterCTX->HostFeatures)) {
     LOGMAN_THROW_A_FMT(TmpReg != TmpReg2, "FillSpecialRegs requires distinct temporary registers");
 
     if (EmitterCTX->HostFeatures.ProcessFeatures.LazyAFP) {
@@ -872,7 +881,6 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
       (void)Bind(&SkipFPCR);
     }
   }
-#endif
 
   if (Options.SetPredRegs && EmitterCTX->HostFeatures.SupportsSVE()) {
     // Set up predicate registers.
@@ -893,8 +901,7 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
 }
 
 void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
-#ifndef VIXL_SIMULATOR
-  if (Options.FPCR && EmitterCTX->HostFeatures.SupportsAFP) {
+  if (Options.FPCR && SwitchesAFP(EmitterCTX->HostFeatures)) {
     // Disable AFP features when spilling registers.
     //
     // Disable FPCR.NEP and FPCR.AH and FPCR.FIZ
@@ -924,7 +931,6 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
       strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
     }
   }
-#endif
 
   if (Options.NZCV) {
     // Regardless of what GPRs/FPRs we're spilling, we need to spill NZCV since it

@@ -80,9 +80,19 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
     endif()
 
+    if(TEST_NAME STREQUAL "diskcache-jump-target")
+      # The test needs blocks from the disk cache, and reads FEX's count of them
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1;FEX_PROFILESTATS=1")
+    endif()
+
     if(TEST_NAME STREQUAL "call_padding")
       # The test reads FEX's compile count
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
+    endif()
+
+    if(TEST_NAME STREQUAL "seccomp_filter")
+      # FEX only emulates seccomp with this option
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_NEEDSSECCOMP=1")
     endif()
 
     if(TEST_NAME STREQUAL "code_buffer_reuse")
