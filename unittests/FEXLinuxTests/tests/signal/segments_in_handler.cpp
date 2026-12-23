@@ -7,6 +7,7 @@
 #include <asm/ldt.h>
 #include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -26,7 +27,7 @@ constexpr uintptr_t NewValue = 0x22222222;
 const uintptr_t OldSegment[] = {OldValue};
 const uintptr_t NewSegment[] = {NewValue};
 
-// A page that faults until the handler makes it readable.
+// A page that faults until the handler makes it readable. The one before it is always readable.
 constexpr size_t PageSize = 65536;
 uintptr_t* Page;
 
@@ -36,9 +37,12 @@ volatile int Signals;
 
 void ProtectPage() {
   if (!Page) {
-    void* Ptr = mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* Ptr = mmap(nullptr, 2 * PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     REQUIRE(Ptr != MAP_FAILED);
-    Page = static_cast<uintptr_t*>(Ptr);
+    for (size_t i = 0; i < 2 * PageSize; i++) {
+      static_cast<uint8_t*>(Ptr)[i] = i * 7;
+    }
+    Page = reinterpret_cast<uintptr_t*>(static_cast<uint8_t*>(Ptr) + PageSize);
     Page[0] = OldValue;
   }
   REQUIRE(mprotect(Page, PageSize, PROT_NONE) == 0);
@@ -167,6 +171,14 @@ TEST_CASE("Signals: FS and GS keep the base from a handler") {
     }
   }
 
+  SECTION("GS from a nested handler") {
+    SetHandler(SIGUSR2, [](int, siginfo_t*, void*) { raise(SIGUSR1); });
+    HandlerCode = ARCH_SET_GS;
+    REQUIRE(SetBase(ARCH_SET_GS, OldSegment) == 0);
+    REQUIRE(raise(SIGUSR2) == 0);
+    CHECK(ReadGS() == NewValue);
+  }
+
   SECTION("GS in a loop") {
     HandlerCode = ARCH_SET_GS;
     REQUIRE(SetBase(ARCH_SET_GS, OldSegment) == 0);
@@ -217,6 +229,38 @@ TEST_CASE("Signals: a new base from a handler counts right after a fault") {
     const auto Value = ReadFS();
     SetBase(ARCH_SET_FS, OldFS);
     CHECK(Value == NewValue);
+  }
+
+  SECTION("GS after a fault in the middle of a copy") {
+    HandlerCode = ARCH_SET_GS;
+    REQUIRE(SetBase(ARCH_SET_GS, OldSegment) == 0);
+    uint8_t Copy[128];
+    const uint8_t* const Start = reinterpret_cast<uint8_t*>(Page) - sizeof(Copy) / 2;
+    const uint8_t* Source = Start;
+    uint8_t* Destination = Copy;
+    size_t Size = sizeof(Copy);
+    ReadGS();
+    __asm volatile("rep movsb" : "+S"(Source), "+D"(Destination), "+c"(Size) : : "memory");
+    const auto Value = ReadGS();
+    CHECK(Value == NewValue);
+    CHECK(memcmp(Copy, Start, sizeof(Copy)) == 0);
+    CHECK(Source == Start + sizeof(Copy));
+  }
+
+  SECTION("the same base again") {
+    // The block goes on then, and has not lost the x87 value.
+    HandlerCode = ARCH_SET_GS;
+    REQUIRE(SetBase(ARCH_SET_GS, NewSegment) == 0);
+    const double Value = 3.5;
+    double Result;
+    [[maybe_unused]] uintptr_t Ignored;
+    __asm volatile("fld %[Value]; mov %[Ignored], [%[Page]]; fstp %[Result]"
+                   : [Result] "=m"(Result), [Ignored] "=r"(Ignored)
+                   : [Value] "m"(Value), [Page] "r"(Page)
+                   : "st");
+    CHECK(Result == Value);
+    CHECK(Signals == 1);
+    CHECK(ReadGS() == NewValue);
   }
 
   SECTION("the access through GS faults") {
