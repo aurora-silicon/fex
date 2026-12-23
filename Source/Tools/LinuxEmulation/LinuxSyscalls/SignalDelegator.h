@@ -308,6 +308,10 @@ private:
   uint64_t RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
                                FEXCore::Core::CpuStateFrame* Frame);
 
+  ///< Changes the host's siginfo of a fault to the one of an x86 CPU, and sets the thread's LastFault for the signal frame.
+  void SetFaultFields(FEXCore::Core::InternalThreadState* Thread, const ArchHelpers::Context::ContextBackup* ContextBackup, int Signal,
+                      siginfo_t* SigInfo, void* ucontext);
+
   ///< Setup the signal frame for x64.
   uint64_t SetupFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
                           FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext,

@@ -678,6 +678,9 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
       .CanEliminate = true,
     });
 
+  // Can leave the unit
+  case OP_VALIDATECODE: return FlagInfo::Pack({.Read = FLAG_ALL});
+
   case OP_LOADPF: return FlagInfo::Pack({.Read = FLAG_P});
   case OP_LOADAF: return FlagInfo::Pack({.Read = FLAG_A});
   case OP_STOREPF: return FlagInfo::Pack({.Write = FLAG_P, .CanEliminate = true});

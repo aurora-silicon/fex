@@ -83,6 +83,8 @@ TEST_CASE("MissingBlocks - a unit without the block at its start gets no code") 
   FEXCore::Config::ReloadMetaLayer();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+  // Otherwise the first step only translates the block at the start, and doesn't get to the relocation.
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "0");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "0");
   // The decoder only looks at the relocations of a file with this, or in the offline compiler.
