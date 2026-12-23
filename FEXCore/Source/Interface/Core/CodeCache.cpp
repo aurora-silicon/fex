@@ -457,6 +457,8 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
     if (!ValidationCTX->InitCore()) {
       ERROR_AND_DIE_FMT("Failed to create cache load validation context");
     }
+    // InitCore told the SignalDelegator, which both contexts share, to use the dispatcher of the new one. The guest runs in ours.
+    CTX.SignalDelegation->SetConfig(CTX.Dispatcher->MakeSignalDelegatorConfig());
 
     ValidationThread.reset(ValidationCTX->CreateThread(nullptr));
 
@@ -487,8 +489,20 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
     std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase() + ReservedHeader, NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()})
       .subspan(0, CachedCode.size_bytes());
 
+  // Has to come before each GenerateIR and CompileCode. The pages of the cached blocks are protected already.
+  const auto SetupDecoder = [this](uint64_t GuestRIP) {
+    ValidationThread->FrontendDecoder->SetupDecodeInstructionsAtEntry(ValidationThread.get(), GuestRIP, 0, false /* Protect */,
+                                                                      true /* IsFileBacked */);
+  };
+
   while (!GuestBlocks.empty()) {
-    auto [CompiledBlocks, _, _2, _3, _4] = ValidationCTX->CompileCode(ValidationThread.get(), *GuestBlocks.begin(), 0 /* TODO: Set MaxInst? */);
+    const uint64_t GuestRIP = *GuestBlocks.begin();
+    SetupDecoder(GuestRIP);
+    const auto CompiledBlocks = ValidationCTX->CompileCode(ValidationThread.get(), GuestRIP).CompiledCode;
+    if (!CompiledBlocks.EntryPoints.contains(GuestRIP)) {
+      ERROR_AND_DIE_FMT("Cache validation failed: the cache has code for guest block {:#x}, but compiling it gives none",
+                        GuestRIP - Section.FileStartVA);
+    }
     for (auto& Entry : CompiledBlocks.EntryPoints) {
       GuestBlocks.erase(Entry.first);
     }
@@ -496,9 +510,9 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
 
   // Patch FEX-internal function addresses with values from the main Context to ensure the code blocks are comparable
   auto NewRelocations = ValidationThread->CPUBackend->TakeRelocations(Section.FileStartVA);
-  NewRelocations.erase(std::remove_if(NewRelocations.begin(), NewRelocations.end(), [](const CPU::Relocation& Reloc) {
+  std::erase_if(NewRelocations, [](const CPU::Relocation& Reloc) {
     return Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL && Reloc.Header.Type != CPU::RelocationTypes::RELOC_NAMED_THUNK_MOVE;
-  }));
+  });
   (void)ApplyCodeRelocations(Section.FileStartVA,
                              std::as_writable_bytes(std::span {NewCodeBuffer->GetBufferBase(), NewCodeBuffer->GetBufferBase() + NewCodeBuffer->UsableSize()}),
                              NewRelocations, false);
@@ -536,11 +550,13 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
 
         if (i == 1) {
           if (tail->RIP >= Section.BeginVA && tail->RIP < Section.EndVA) {
-            auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, _] =
-              ValidationCTX->GenerateIR(ValidationThread.get(), tail->RIP, false, FEXCore::Config::Get_MAXINST());
-            fextl::ostringstream ss;
-            FEXCore::IR::Dump(&ss, &*IRView);
-            LogMan::Msg::EFmt("IR:\n{}", ss.str());
+            SetupDecoder(tail->RIP);
+            const auto IRView = ValidationCTX->GenerateIR(ValidationThread.get(), tail->RIP, false, 0).IRView;
+            if (IRView) {
+              fextl::ostringstream ss;
+              FEXCore::IR::Dump(&ss, &*IRView);
+              LogMan::Msg::EFmt("IR:\n{}", ss.str());
+            }
           } else {
             LogMan::Msg::EFmt("Can't dump IR for out-of-range RIP {:#x}", tail->RIP);
           }
