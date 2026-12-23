@@ -305,8 +305,9 @@ public:
   void ProtectCodePage(uint64_t Page);
 
   // Copies the decoded code for the disk cache, and nothing if it isn't what was decoded any more. The protection of the pages doesn't
-  // stop another process from changing it, in shared memory or through /proc/<pid>/mem. The cache would then have the translation of the
-  // old code under the hash of the new one, and keep it. Has to come before DelayedDisownBuffer.
+  // stop every write while the code is translated: another thread can make a page writable, and only its invalidation waits for the
+  // translation. Writes through a second mapping of the memory or from another process don't fault at all. The cache would then have the
+  // translation of the old code under the hash of the new one, and keep it. Has to come before DelayedDisownBuffer.
   void CopyGuestCode();
 
   const DecodedBlockInformation* GetDecodedBlockInfo() const {
