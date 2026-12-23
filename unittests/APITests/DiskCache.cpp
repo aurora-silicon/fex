@@ -12,12 +12,14 @@
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/DiskCache.h>
 #include <FEXCore/Core/DiskCacheFileMapper.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/fextl/fmt.h>
 #include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/Threads.h>
 
@@ -44,8 +46,12 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <xxhash.h>
 
 namespace {
+#define CONFIG_AFFECTSCODEGEN
+#include <FEXCore/Config/ConfigOptions.inl>
+
 class EmptyLayer final : public FEXCore::Config::Layer {
 public:
   EmptyLayer()
@@ -524,6 +530,92 @@ TEST_CASE("DiskCache - a read-only cache evicts old memory hits without a writer
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - every option that changes code changes the key") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+
+  struct CodeOption {
+    FEXCore::Config::ConfigOption Option;
+    std::string Name;
+    std::string Value;
+    std::string OtherValue;
+  };
+  std::vector<CodeOption> Options;
+  const auto Add = [&](FEXCore::Config::ConfigOption Option, const char* Name, std::string Value, std::string OtherValue) {
+    if (Config_AffectsCodeGen[FEXCore::ToUnderlying(Option)]) {
+      Options.push_back({Option, Name, std::move(Value), std::move(OtherValue)});
+    }
+  };
+#define OPT_BASE(type, group, enum, json, default)                                            \
+  Add(FEXCore::Config::CONFIG_##enum, #json, std::to_string(FEXCore::Config::Get_##enum()()), \
+      std::to_string(FEXCore::Config::Get_##enum()() ^ 1));
+#define OPT_STR(group, enum, json, default)                                                                    \
+  Add(FEXCore::Config::CONFIG_##enum, #json, std::string {std::string_view {FEXCore::Config::Get_##enum()()}}, \
+      std::string {std::string_view {FEXCore::Config::Get_##enum()()}} + "x");
+// SerializeForCache() doesn't compile if one of these changes code.
+#define OPT_STRARRAY(group, enum, json, default)
+#include <FEXCore/Config/ConfigValues.inl>
+
+  // One of each type
+  for (const auto* Name : {"Multiblock", "SMCChecks", "MaxInst", "JITFeatures", "ExtendedVolatileMetadata"}) {
+    CHECK(std::ranges::count(Options, Name, &CodeOption::Name) == 1);
+  }
+
+  const auto Key = FEXCore::Config::SerializeForCache();
+  for (const auto& [Option, Name, Value, OtherValue] : Options) {
+    INFO(Name << "=" << OtherValue);
+    FEXCore::Config::Set(Option, OtherValue);
+    CHECK(FEXCore::Config::SerializeForCache() != Key);
+
+    FEXCore::Config::Set(Option, Value);
+    REQUIRE(FEXCore::Config::SerializeForCache() == Key);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code for other JIT features has a cache of its own") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+  }
+  {
+    Process P;
+    CHECK(P.Hits(0));
+    P.Compile(1);
+  }
+  CHECK(CacheFiles(Dir).size() == 1);
+
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_JITFEATURES, std::to_string(FEXCore::ToUnderlying(FEXCore::Config::JITFeatures::ENABLEX87FIP)));
+  {
+    Process P;
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(0);
+  }
+  CHECK(CacheFiles(Dir).size() == 2);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code for another TSC scale has a cache of its own") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+
+    // As if the counter had half the frequency
+    ++P.Impl->Config.TSCScale;
+    P.Reopen();
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(1);
+  }
+  CHECK(CacheFiles(Dir).size() == 2);
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest two") {
   TempDir Dir;
   SetupConfig(Dir, 32 * 1024);
@@ -750,6 +842,48 @@ TEST_CASE("DiskCache - pruning removes nothing but unused caches of FEX") {
     Process P;
     CHECK(fs::exists(File));
   }
+}
+
+TEST_CASE("DiskCache - a cache of another version isn't used") {
+  namespace fs = std::filesystem;
+  TempDir Dir;
+  SetupConfig(Dir, 1024 * 1024);
+  uint64_t Features {};
+  {
+    Process P;
+    P.Compile(0);
+    Features = P.Impl->HostFeatures.HashForCaching().HostFeaturesHash;
+  }
+  const auto FolderOfVersion = [&](auto Version) {
+    struct __attribute__((packed)) {
+      decltype(Version) FormatVersion;
+      uint64_t HostFeaturesHash;
+    } const Key {Version, Features};
+    return Dir.Path / fextl::fmt::format("{:016x}", XXH3_64bits(&Key, sizeof(Key))).c_str();
+  };
+
+  const auto Version = FEXCore::DiskCache::GetFormatVersion();
+  static_assert(sizeof(Version) == 8);
+  const auto Current = BucketDir(Dir);
+  REQUIRE((Current == FolderOfVersion(Version)));
+
+  // The version had 16 bits before. All 64 bits count now.
+  for (const auto& Other : {FolderOfVersion(static_cast<uint16_t>(Version)), FolderOfVersion(uint16_t {85}), FolderOfVersion(Version ^ 1),
+                            FolderOfVersion(Version ^ (1ULL << 63))}) {
+    CAPTURE(Other.string());
+    fs::rename(Current, Other);
+    {
+      Process P;
+      CHECK_FALSE(P.Hits(0));
+    }
+    // Another FEX may still use it.
+    CHECK(fs::exists(Other));
+    fs::remove_all(Current);
+    fs::rename(Other, Current);
+  }
+
+  Process P;
+  CHECK(P.Hits(0));
 }
 
 TEST_CASE("DiskCache - the guest can't close the files of the cache") {

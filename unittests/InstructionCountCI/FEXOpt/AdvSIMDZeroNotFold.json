@@ -8,8 +8,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 90
+    ]
   },
   "Comment": [
     "Verify AdvSIMD 128-bit zero-compare and VNot/AllOnes folding in",

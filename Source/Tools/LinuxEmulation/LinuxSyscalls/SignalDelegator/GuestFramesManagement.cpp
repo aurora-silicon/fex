@@ -137,6 +137,21 @@ static void SetXStateInfo(T* xstate, bool is_avx_enabled) {
   }
 }
 
+void SignalDelegator::ResetFPUState(FEXCore::Core::CpuStateFrame* Frame) {
+  memset(Frame->State.xmm.avx.data, 0, sizeof(Frame->State.xmm));
+  memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
+  memset(Frame->State.mm, 0, sizeof(Frame->State.mm));
+  Frame->State.FCW = 0x37F;
+  Frame->State.AbridgedFTW = 0;
+  for (auto Flag : {FEXCore::X86State::X87FLAG_IE_LOC, FEXCore::X86State::X87FLAG_C0_LOC, FEXCore::X86State::X87FLAG_C1_LOC,
+                    FEXCore::X86State::X87FLAG_C2_LOC, FEXCore::X86State::X87FLAG_C3_LOC, FEXCore::X86State::X87FLAG_TOP_LOC}) {
+    Frame->State.flags[Flag] = 0;
+  }
+
+  constexpr uint32_t DefaultMXCSR = 0x1F80;
+  Frame->State.mxcsr = DefaultMXCSR;
+}
+
 uint64_t SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
                                            FEXCore::Core::CpuStateFrame* Frame) {
   auto* guest_uctx = reinterpret_cast<FEXCore::x86_64::ucontext_t*>(Context->UContextLocation);
@@ -208,6 +223,9 @@ uint64_t SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* T
       const auto modulo_i = (i + CurrentOffset) % 8;
       memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], sizeof(Frame->State.mm[0]));
     }
+  } else {
+    // Linux does this if the handler has removed the pointer.
+    ResetFPUState(Frame);
   }
 
   return guest_uctx->uc_sigmask.val[0];
@@ -280,6 +298,9 @@ uint64_t SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* 
       const auto modulo_i = (i + CurrentOffset) % 8;
       memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], 10);
     }
+  } else {
+    // Linux does this if the handler has removed the pointer.
+    ResetFPUState(Frame);
   }
 
   return (static_cast<uint64_t>(guest_uctx->extramask[0]) << 32) | guest_uctx->sc.oldmask;
@@ -352,6 +373,9 @@ uint64_t SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState
       const auto modulo_i = (i + CurrentOffset) % 8;
       memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], 10);
     }
+  } else {
+    // Linux does this if the handler has removed the pointer.
+    ResetFPUState(Frame);
   }
 
   return guest_uctx->uc.uc_sigmask.val[0];

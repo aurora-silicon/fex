@@ -9,8 +9,7 @@
       "FlagM",
       "FlagM2",
       "APFLG"
-    ],
-    "BinaryCacheVersion": 90
+    ]
   },
   "Instructions": {
     "push es": {

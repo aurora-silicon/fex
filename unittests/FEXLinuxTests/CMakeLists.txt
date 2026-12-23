@@ -85,8 +85,18 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_HOSTFEATURES=disablerng;FEX_SOFTWARERNG=1")
     endif()
 
+    if(TEST_NAME STREQUAL "syscall_exit")
+      # The disk cache has a thread in FEX, which must not keep the process alive
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
+    endif()
+
     if(TEST_NAME STREQUAL "diskcache-gap")
       # The test needs blocks stored in the disk cache
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
+    endif()
+
+    if(TEST_NAME STREQUAL "diskcache-mapped-file")
+      # By default, a release build of FEX doesn't read the start of the file
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
     endif()
 

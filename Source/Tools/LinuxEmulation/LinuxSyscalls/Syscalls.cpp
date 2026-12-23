@@ -212,6 +212,25 @@ static uint64_t CheckExecutable(int FD, const char* Path, int Flags) {
   return ::syscall(SYSCALL_DEF(faccessat2), FD, Path, X_OK, AT_EACCESS | Flags) == -1 ? -errno : 0;
 }
 
+// Checks the interpreter of a script. If that is a script too, goes on with its interpreter, and leaves the program that runs in the end
+// in Interpreter. Returns zero or an error.
+static uint64_t FollowInterpreters(fextl::string* Interpreter) {
+  for (int Scripts = 1;; ++Scripts) {
+    if (const uint64_t Error = CheckExecutable(AT_FDCWD, Interpreter->c_str(), 0)) {
+      return Error;
+    }
+    // The kernel opens the interpreter of a script before it counts the script.
+    if (Scripts > FHU::MaxScripts) {
+      return -ELOOP;
+    }
+    auto Next = GetShebangInterpFilename(*Interpreter);
+    if (Next.empty()) {
+      return 0;
+    }
+    *Interpreter = std::move(Next);
+  }
+}
+
 #ifndef AT_EXECVE_CHECK
 #define AT_EXECVE_CHECK 0x10000
 #endif
@@ -269,40 +288,37 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     return Error;
   }
 
-  const auto Type = IsFDExec ? ELFLoader::ELFContainer::GetELFType(Args.dirfd) : ELFLoader::ELFContainer::GetELFType(Filename);
-  const fextl::string ShebangInterpreter = IsFDExec ? GetShebangInterpFD(Args.dirfd) : GetShebangInterpFilename(Filename);
+  fextl::string ShebangInterpreter = IsFDExec ? GetShebangInterpFD(Args.dirfd) : GetShebangInterpFilename(Filename);
   const bool IsShebang = !ShebangInterpreter.empty();
   const bool IsCloseOnExecFD = IsFDExec && (fcntl(Args.dirfd, F_GETFD) & FD_CLOEXEC);
 
+  // Of the program that runs in the end
+  ELFLoader::ELFContainer::ELFType Type;
   if (IsShebang) {
     // The interpreter opens a script from a descriptor through that descriptor, so it has to stay open.
     if (IsCloseOnExecFD) {
       return -ENOENT;
     }
-    if (const uint64_t Error = CheckExecutable(AT_FDCWD, ShebangInterpreter.c_str(), 0)) {
+    if (const uint64_t Error = FollowInterpreters(&ShebangInterpreter)) {
       return Error;
     }
+    Type = ELFLoader::ELFContainer::GetELFType(ShebangInterpreter);
+  } else {
+    Type = IsFDExec ? ELFLoader::ELFContainer::GetELFType(Args.dirfd) : ELFLoader::ELFContainer::GetELFType(Filename);
   }
 
-  if (!IsShebang && Type == ELFLoader::ELFContainer::ELFType::TYPE_NONE) {
+  if (Type == ELFLoader::ELFContainer::ELFType::TYPE_NONE) {
     // If our interpeter doesn't support this file format AND ELF format is NONE then ENOEXEC
     // binfmt_misc could end up handling this case but we can't know that without parsing binfmt_misc ourselves
     // Return -ENOEXEC until proven otherwise
     return -ENOEXEC;
   }
 
-  // We are trying to execute an ELF of a different architecture
+  // We are trying to execute an ELF of a different architecture, or a script for one (e.g. /usr/bin/python from the host FS).
   // We can't know if we can support this without architecture specific checks and binfmt_misc parsing
-  // Just execve it and let the kernel handle the process
-  const bool IsOtherELF = Type == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF;
-
-  // We are trying to execute a shebang handled by a different architecture interpreter (e.g. /usr/bin/python from the host FS).
-  // In this case we just defer to the kernel.
-  const bool IsForeignShebang =
-    IsShebang && ELFLoader::ELFContainer::GetELFType(ShebangInterpreter) == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF;
-
-  // The kernel runs these without FEX.
-  const bool RunsWithoutFEX = IsOtherELF || IsForeignShebang;
+  // Just execve it and let the kernel handle the process, without FEX. The kernel doesn't look for the interpreter of a script in the
+  // RootFS.
+  const bool RunsWithoutFEX = Type == ELFLoader::ELFContainer::ELFType::TYPE_OTHER_ELF;
 
   fextl::vector<const char*> EnvpArgs {};
   char* const* EnvpPtr = envp;
@@ -317,7 +333,8 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
     }
   };
 
-  const bool IsX86ELF = Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_32 || Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_64;
+  const bool IsX86ELF =
+    !IsShebang && (Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_32 || Type == ELFLoader::ELFContainer::ELFType::TYPE_X86_64);
 
   // If the FEX interpreter is installed then just execve the ELF file. This will stay inside of our emulated environment, since binfmt_misc
   // will capture it. It can't run a program from a close-on-exec FD.
@@ -573,6 +590,10 @@ bool SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
   auto SetResult = [](FEXCore::Core::CpuStateFrame* Frame, uint64_t Result) {
     const auto Mask = Is64Bit ? ~0ULL : ~0U;
     auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+
+    // Signals now wait until RIP and the registers fit together, see LastSyscall.
+    Frame->InSyscallInfo |= FEXCore::Core::CpuStateFrame::SYSCALL_LAST_STEP;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
 
     Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = Result & Mask;
   };

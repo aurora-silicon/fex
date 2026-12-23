@@ -7,8 +7,7 @@
     "DisabledHostFeatures": [
       "SVE256",
       "AFP"
-    ],
-    "BinaryCacheVersion": 90
+    ]
   },
   "Instructions": {
     "movmskps eax, xmm0": {

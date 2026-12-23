@@ -784,17 +784,21 @@ namespace DiskCache {
     }
 
     fextl::string SerializedConfig = FEXCore::Config::SerializeForCache();
+    // RDTSC shifts the counter by this number. It depends on the counter's frequency, which isn't one of the HostFeatures.
+    SerializedConfig += fextl::fmt::format("TSCScale={}", CTX->Config.TSCScale);
 
     const auto HostFeatureHash = CTX->HostFeatures.HashForCaching();
 
+    const uint64_t FormatVersion = GetFormatVersion();
     struct __attribute__((packed)) {
-      uint16_t FormatVersion;
+      uint64_t FormatVersion;
       uint64_t HostFeaturesHash;
     } MachineBucketData = {FormatVersion, HostFeatureHash.HostFeaturesHash};
 
     uint8_t ProcessFeaturesHash {};
     memcpy(&ProcessFeaturesHash, &HostFeatureHash.ProcessFeaturesHash, sizeof(ProcessFeaturesHash));
     LogMan::Msg::IFmt("Disk Cache features:");
+    LogMan::Msg::IFmt("Version: 0x{:016x}", FormatVersion);
     LogMan::Msg::IFmt("HostFeatures Hash: 0x{:016x}", HostFeatureHash.HostFeaturesHash);
     LogMan::Msg::IFmt("ProcessFeaturesHash: 0x{:02x}", ProcessFeaturesHash);
 
@@ -1822,10 +1826,6 @@ namespace DiskCache {
     // hand the rest off to the writer thread
     Writer->QueueWork(fextl::make_unique<CacheStoreWorkItem>(this, Key, LookupKey, std::move(BlobRef), std::move(IndexBlob)));
     return true;
-  }
-
-  uint16_t GetFormatVersion() {
-    return FormatVersion;
   }
 } // namespace DiskCache
 

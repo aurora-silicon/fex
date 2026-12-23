@@ -552,6 +552,10 @@ struct SignalDelegatorConfig {
   uint64_t SignalHandlerReturnAddress {};
   uint64_t SignalHandlerReturnAddressRT {};
 
+  // The svc instruction for syscalls that the dispatcher does without C++ code, and the one that stores the count which defers signals.
+  uint64_t DirectSyscallAddress {};
+  uint64_t DirectSyscallDeferAddress {};
+
   // Pause handlers.
   uint64_t PauseReturnInstruction {};
   uint64_t ThreadPauseHandlerAddressSpillSRA {};
