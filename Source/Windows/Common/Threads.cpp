@@ -8,6 +8,7 @@
 #include <FEXCore/fextl/memory.h>
 
 #include <atomic>
+#include <iterator>
 #include <winternl.h>
 #include <windows.h>
 
@@ -56,14 +57,20 @@ namespace WinThreadImpl {
       }
 
       if (Handle && ThreadName) {
-        UNICODE_STRING ThreadNameW;
-        if (RtlCreateUnicodeStringFromAsciiz(&ThreadNameW, ThreadName)) {
-          THREAD_NAME_INFORMATION info {
-            .ThreadName = ThreadNameW,
-          };
-          NtSetInformationThread(Handle, static_cast<THREADINFOCLASS>(38) /* ThreadNameInformation */, &info, sizeof(info));
-          RtlFreeUnicodeString(&ThreadNameW);
+        // Not on the heap of the process: a thread that the program has suspended can hold its lock.
+        WCHAR Name[32];
+        USHORT Length = 0;
+        while (Length < std::size(Name) && ThreadName[Length]) {
+          Name[Length] = static_cast<unsigned char>(ThreadName[Length]);
+          ++Length;
         }
+        UNICODE_STRING ThreadNameW {};
+        ThreadNameW.Length = ThreadNameW.MaximumLength = Length * sizeof(WCHAR);
+        ThreadNameW.Buffer = Name;
+        THREAD_NAME_INFORMATION info {
+          .ThreadName = ThreadNameW,
+        };
+        NtSetInformationThread(Handle, static_cast<THREADINFOCLASS>(38) /* ThreadNameInformation */, &info, sizeof(info));
       }
     }
 
