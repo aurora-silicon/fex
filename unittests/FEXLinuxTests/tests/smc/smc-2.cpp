@@ -20,12 +20,14 @@ TEST_CASE("SMC: mremap") {
 TEST_CASE("SMC: shmat") {
   auto shm = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0777);
   auto code = (char*)shmat(shm, nullptr, SHM_EXEC);
+  shmctl(shm, IPC_RMID, nullptr);
   CHECK(test(code, "shmat") == 0);
 }
 
 TEST_CASE("SMC: shmat_mremap") {
   auto shm = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0777);
   auto code = (char*)shmat(shm, nullptr, SHM_EXEC);
+  shmctl(shm, IPC_RMID, nullptr);
   auto code2 = (char*)mremap(code, 0, 4096, MREMAP_MAYMOVE);
   CHECK(test(code2, "shmat_mremap") == 0);
 }
