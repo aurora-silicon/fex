@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Forks while other threads are in something that takes a lock in FEX. The child does the same, so it hangs if it got a copy of the
-// locked mutex.
+// Forks while other threads are in something that takes a lock in FEX or in the host's allocator. The child hangs if it then waits for
+// its copy of the locked mutex.
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
@@ -51,7 +51,7 @@ void Fork(Result& Result, F Child) {
 
 // Three threads repeat Action. Each forked process calls Child.
 template<typename F, typename G>
-void ForkDuring(F Action, G Child) {
+void ForkDuring(F Action, G Child, int Forks = 150) {
   std::atomic<bool> Start {}, Stop {};
   std::atomic<int> Failed {};
   std::vector<std::thread> Threads;
@@ -64,14 +64,17 @@ void ForkDuring(F Action, G Child) {
     });
   }
 
-  // From here on this thread must not allocate, as Action may move the program break.
-  Start = true;
   Result Result {};
-  for (int i = 0; i < 150 && !Result.Hung; ++i) {
-    Fork(Result, [&] { return Child() && Child(); });
-  }
+  // Fork from a new thread. The host's allocator has no memory cached for it, so its child would need the allocator's locks.
+  // The loop must not call the guest's malloc, as Action may move the program break.
+  std::thread([&] {
+    Start = true;
+    for (int i = 0; i < Forks && !Result.Hung; ++i) {
+      Fork(Result, [&] { return Child() && Child(); });
+    }
+    Stop = true;
+  }).join();
 
-  Stop = true;
   for (auto& Thread : Threads) {
     Thread.join();
   }
@@ -83,6 +86,12 @@ void ForkDuring(F Action, G Child) {
 
 TEST_CASE("fork while other threads start and end") {
   ForkDuring(RunThread, RunThread);
+}
+
+// Ending the child's only thread must not need the host's allocator. Its locks are held so briefly that a hang shows only in some runs,
+// mostly on a busy machine.
+TEST_CASE("end the only thread of a forked child while other threads start and end") {
+  ForkDuring(RunThread, [] { return ::syscall(SYS_exit, 0) == 0; }, 600);
 }
 
 TEST_CASE("fork while other threads move the program break") {
@@ -117,7 +126,7 @@ TEST_CASE("fork after the first thread ended") {
   Result Result {.Hung = 0, .Wrong = 1};
   std::thread([&] {
     // Tries again in case the machine was just busy
-    for (int i = 0; i < 5 && Result.Wrong; ++i) {
+    for (int i = 0; i < 5 && Result.Wrong && !Result.Hung; ++i) {
       Result = {};
       Fork(Result, [] {
         pthread_t Thread;

@@ -90,13 +90,22 @@ TEST_CASE("FileManagement - Dup3FlagsForEmulatedFD preserves O_CLOEXEC on live F
   ::close(PipeFDs[1]);
 }
 
-TEST_CASE("FileManagement - MatchProtectedInode ignores unset zero inodes") {
-  REQUIRE(MatchProtectedInode(0, 0, 0, 0) == nullptr);
-  REQUIRE(MatchProtectedInode(0, 100, 200, 0) == nullptr);
-  REQUIRE(MatchProtectedInode(100, 100, 200, 300) == std::string_view {"RootFS"});
-  REQUIRE(MatchProtectedInode(200, 0, 200, 0) == std::string_view {"/proc"});
-  REQUIRE(MatchProtectedInode(300, 100, 200, 300) == std::string_view {"code map"});
-  REQUIRE(MatchProtectedInode(999, 100, 200, 300) == nullptr);
+TEST_CASE("FileManagement - IsFDFolder finds the folders of one process") {
+  REQUIRE(IsFDFolder("/proc/12/fd", "12"));
+  REQUIRE(IsFDFolder("/proc/12/fdinfo", "12"));
+  REQUIRE(IsFDFolder("/proc/12/task/12/fd", "12"));
+  REQUIRE(IsFDFolder("/proc/12/task/34/fdinfo", "12"));
+  REQUIRE(IsFDFolder("/a sandbox/proc/12/fd", "12"));
+
+  REQUIRE_FALSE(IsFDFolder("/proc", "12"));
+  REQUIRE_FALSE(IsFDFolder("/proc/12", "12"));
+  REQUIRE_FALSE(IsFDFolder("/proc/12/task", "12"));
+  REQUIRE_FALSE(IsFDFolder("/proc/12/map_files", "12"));
+  REQUIRE_FALSE(IsFDFolder("/proc/112/fd", "12"));
+  REQUIRE_FALSE(IsFDFolder("/proc/34/fd", "12"));
+  REQUIRE_FALSE(IsFDFolder("/proc/34/task/56/fd", "12"));
+  REQUIRE_FALSE(IsFDFolder("fd", "12"));
+  REQUIRE_FALSE(IsFDFolder("", "12"));
 }
 
 TEST_CASE("FileManagement - PollFdsByteSizeOverflows catches multiplication wrap") {

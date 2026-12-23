@@ -175,11 +175,9 @@ void ThreadManager::SetThreadName(const char* name) {
   pthread_setname_np(pthread_self(), name);
 }
 
-FEX::HLE::ThreadStateObject*
-ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint64_t ParentTID, FEX::HLE::ThreadStateObject* InheritThread) {
+FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, FEX::HLE::ThreadStateObject* InheritThread) {
   auto ThreadStateObject = new FEX::HLE::ThreadStateObject;
 
-  ThreadStateObject->ThreadInfo.parent_tid = ParentTID;
   ThreadStateObject->ThreadInfo.PID = ::getpid();
 
   ThreadStateObject->ThreadInfo.TID = FHU::Syscalls::gettid();
@@ -288,7 +286,7 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
 void ThreadManager::DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall) {
   {
     // Mask signals on the calling thread rather than using Thread's deferred refcount:
-    // DestroyThread runs after UninstallTLSState on exiting threads and on the parent thread for CLONE_VFORK.
+    // DestroyThread runs after UninstallTLSState on exiting threads.
     auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
     auto It = std::find(Threads.begin(), Threads.end(), Thread);
     LOGMAN_THROW_A_FMT(It != Threads.end(), "Thread wasn't in Threads");
@@ -309,12 +307,11 @@ void ThreadManager::StopThread(FEX::HLE::ThreadStateObject* Thread) {
 
 void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall) {
   if (Thread->ExecutionThread) {
-    if (Thread->ExecutionThread->joinable()) {
-      Thread->ExecutionThread->join(nullptr);
-    }
-
     if (Thread->ExecutionThread->IsSelf()) {
+      // Nobody joins a thread that deletes itself, so pthreads must free it.
       Thread->ExecutionThread->detach();
+    } else if (Thread->ExecutionThread->joinable()) {
+      Thread->ExecutionThread->join(nullptr);
     }
   }
 
@@ -330,11 +327,6 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
     FEXCore::Allocator::UninstallTLSData(Thread->Thread);
   }
 
-  // Free the call-ret stack
-  const auto CallRetStackInfo = Thread->GetCallRetStackInfo();
-  FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
-                             CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
-
   // If the LDT segment exists then deallocate it.
   if (Thread->ldt_entry_count && Thread->ldt_entries) {
     const auto LDTByteSize = FEXCore::Utils::ThreadManager::ComputeInheritedLDTByteSize(
@@ -347,7 +339,14 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
   const bool ShouldDecrementIdle =
     FEXCore::Utils::ThreadManager::ShouldDecrementIdleOnThreadDeletion(Thread->ThreadSleeping.load(std::memory_order_acquire));
 
+  const auto CallRetStackInfo = Thread->GetCallRetStackInfo();
   CTX->DestroyThread(Thread->Thread);
+
+  // Free the call-ret stack. Until DestroyThread has taken the thread off its list, replacing a code buffer clears this memory, whoever
+  // has it by then.
+  FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
+                             CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
+
   FEX::HLE::_SyscallHandler->SeccompEmulator.FreeSeccompFilters(Thread);
 
   delete Thread;

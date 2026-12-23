@@ -197,8 +197,7 @@ public:
     return (LastOp == OP_BFE || LastOp == OP_STOREREGISTER) && PhysicalRegister(LastNode) == PhysicalRegister(CodeNode);
   }
 
-  void SetGenerationsForTest(uint8_t SeenGenVal, uint32_t SpillSlotsGenVal) {
-    CurrentSeenGen = SeenGenVal;
+  void SetSpillSlotsGenerationForTest(uint32_t SpillSlotsGenVal) {
     CurrentSpillSlotsGenTag = (SpillSlotsGenVal & 0x0FFFu) << SpillGenShift;
   }
 
@@ -213,11 +212,8 @@ private:
   IRListView* IR {};
   const FEXCore::CPUIDEmu* CPUID {};
 
-  // Map of nodes to their preferred register, to coalesce load/store reg.
-  fextl::vector<PhysicalRegister> PreferredReg;
-
-  // Map of assigned registers. Does not grow beyond the initial set.
-  fextl::vector<PhysicalRegister> SSAToReg;
+  // Number of nodes before this pass adds any.
+  size_t SSACount {};
 
   // Maps defs to their assigned spill slot + 1, packed as (CurrentSpillSlotsGenTag | (Slot + 1)).
   // Persistent across compiles and lazily allocated on the first non-rematerializable spill.
@@ -236,12 +232,18 @@ private:
   // Next-use distance relative to the block end of each source, last first.
   fextl::vector<uint32_t> SourcesNextUses;
 
-  // Sources that have been seen in the current compile, stamped by CurrentSeenGen.
-  fextl::vector<uint8_t> SeenGen;
-  uint8_t CurrentSeenGen {};
-
   // SourcesNextUses is read backwards, this tracks the index
   int64_t SourceIndex {};
+
+  // Preferred register of a node, to coalesce load/store reg.
+  static PhysicalRegister PreferredReg(Ref Node) {
+    return PhysicalRegister::FromRaw(Node->PreferredReg);
+  }
+
+  // Register that has the value of a node. Invalid for a node that this pass hasn't come to, and for those that never get one.
+  static PhysicalRegister CurrentReg(Ref Node) {
+    return PhysicalRegister::FromRaw(Node->CurrentReg);
+  }
 
   uint32_t GetSpillSlot(uint32_t ID) const {
     const uint32_t Diff = SpillSlotsGen[ID] ^ CurrentSpillSlotsGenTag;
@@ -255,6 +257,22 @@ private:
 
   void ClearSpillSlot(uint32_t ID) {
     SpillSlotsGen[ID] = 0;
+  }
+
+  // The value isn't used anymore, so another one can have its slot.
+  void FreeSpillSlot(uint32_t ID) {
+    const uint32_t SlotPlusOne = GetSpillSlot(ID);
+    if (SlotPlusOne == 0) {
+      return;
+    }
+
+    const uint32_t Slot = SlotPlusOne - 1;
+    ClearSpillSlot(ID);
+    const int Pool = SpillSlotPool[Slot];
+    if (Pool >= 0 && SpillSlotInUse[Slot]) {
+      SpillSlotInUse[Slot] = 0;
+      FreeSpillSlots[Pool].PushBack(Slot);
+    }
   }
 
   static bool Rematerializable(const IROp_Header* IROp) {
@@ -342,7 +360,7 @@ private:
         continue;
       }
       const Ref Value = IR->GetNode(Arg);
-      const auto Reg = PreferredReg[Arg.ID().Value];
+      const auto Reg = PreferredReg(Value);
       if (Reg.IsInvalid() || GetClass(Reg)->RegToSSA[Reg.Reg] != Value) {
         continue;
       }
@@ -361,10 +379,9 @@ private:
   }
 
   bool IsInRegisterFile(Ref Node) const {
-    auto ID = IR->GetID(Node).Value;
-    LOGMAN_THROW_A_FMT(ID < SSAToReg.size(), "Only old nodes looked up");
+    LOGMAN_THROW_A_FMT(IR->GetID(Node).Value < SSACount, "Only old nodes looked up");
 
-    const PhysicalRegister Reg = SSAToReg[ID];
+    const PhysicalRegister Reg = CurrentReg(Node);
     const RegisterClassData* Class = GetClass(Reg);
 
     return (Class->Available & GetRegBits(Reg)) == 0 && Class->RegToSSA[Reg.Reg] == Node;
@@ -393,7 +410,7 @@ private:
         auto V = I->Args[s];
         V.ClearKill();
 
-        if (IsValidArg(V) && SSAToReg[V.ID().Value] == Reg) {
+        if (IsValidArg(V) && CurrentReg(IR->GetNode(V)) == Reg) {
           return true;
         }
       }
@@ -465,8 +482,8 @@ private:
 
   void CalculateNextUses(IROp_CodeBlock* BlockIROp, IROp_Header* Until) {
     SourcesNextUses.clear();
-    if (NextUses.size() < SSAToReg.size()) [[unlikely]] {
-      NextUses.resize(SSAToReg.size(), 0U);
+    if (NextUses.size() < SSACount) [[unlikely]] {
+      NextUses.resize(SSACount, 0U);
     }
 
     // IP relative to the end of the block.
@@ -525,9 +542,9 @@ private:
 
     foreach_bit(i, Allocated) {
       Ref Node = Class->RegToSSA[i];
-      auto Reg = SSAToReg[IR->GetID(Node).Value];
-
       LOGMAN_THROW_A_FMT(Node != nullptr, "Invariant3");
+
+      auto Reg = CurrentReg(Node);
       LOGMAN_THROW_A_FMT(Reg.Reg == i, "Invariant4");
 
       // Skip any source used by the current instruction, it is unspillable.
@@ -550,7 +567,7 @@ private:
 
     LOGMAN_THROW_A_FMT(Candidate != nullptr, "must've found something..");
 
-    PhysicalRegister Reg = SSAToReg[IR->GetID(Candidate).Value];
+    PhysicalRegister Reg = CurrentReg(Candidate);
     LOGMAN_THROW_A_FMT(Reg.Reg == BestReg, "Invariant6");
 
     IROp_Header* Header = IR->GetOp<IROp_Header>(Candidate);
@@ -569,8 +586,8 @@ private:
           CurrentSpillSlotsGenTag = SpillGenStep;
           std::fill(SpillSlotsGen.begin(), SpillSlotsGen.end(), 0U);
         }
-        if (SpillSlotsGen.size() < SSAToReg.size()) [[unlikely]] {
-          SpillSlotsGen.resize(SSAToReg.size(), 0U);
+        if (SpillSlotsGen.size() < SSACount) [[unlikely]] {
+          SpillSlotsGen.resize(SSACount, 0U);
         }
         HasSpillSlots = true;
       }
@@ -609,11 +626,7 @@ private:
   void RemapReg(Ref Node, PhysicalRegister Reg) {
     RegisterClassData* Class = GetClass(Reg);
     Class->RegToSSA[Reg.Reg] = Node;
-
-    uint32_t Index = IR->GetID(Node).Value;
-    if (Index < SSAToReg.size()) {
-      SSAToReg[Index] = Reg;
-    }
+    Node->CurrentReg = Reg.Raw;
   }
 
   // Record a given assignment of register Reg to Node.
@@ -655,7 +668,8 @@ private:
   }
 
   // Assigns the preferred register if it's free, which settles most of the destinations.
-  [[gnu::always_inline]] bool AssignPreferredReg(Ref Node, uint32_t ID, PhysicalRegister Reg) {
+  [[gnu::always_inline]] bool AssignPreferredReg(Ref Node) {
+    const PhysicalRegister Reg = PreferredReg(Node);
     if (Reg.IsInvalid()) {
       return false;
     }
@@ -668,7 +682,7 @@ private:
 
     Class->Available &= ~RegBits;
     Class->RegToSSA[Reg.Reg] = Node;
-    SSAToReg[ID] = Reg;
+    Node->CurrentReg = Reg.Raw;
     Node->Reg = Reg.Raw;
     return true;
   }
@@ -676,18 +690,14 @@ private:
   // Assign a register for a given Node, spilling if necessary.
   // Returns true if a spill instruction was inserted before CodeNode.
   bool AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
-    const uint32_t Node = IR->GetID(CodeNode).Value;
+    // Prioritize preferred registers. The nodes that this pass adds have none.
+    if (PhysicalRegister Reg = PreferredReg(CodeNode); !Reg.IsInvalid()) {
+      RegisterClassData* Class = GetClass(Reg);
+      uint32_t RegBits = GetRegBits(Reg);
 
-    // Prioritize preferred registers.
-    if (Node < PreferredReg.size()) {
-      if (PhysicalRegister Reg = PreferredReg[Node]; !Reg.IsInvalid()) {
-        RegisterClassData* Class = GetClass(Reg);
-        uint32_t RegBits = GetRegBits(Reg);
-
-        if ((Class->Available & RegBits) == RegBits) {
-          SetReg(CodeNode, Reg);
-          return false;
-        }
+      if ((Class->Available & RegBits) == RegBits) {
+        SetReg(CodeNode, Reg);
+        return false;
       }
     }
 
@@ -1077,23 +1087,12 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   // pointers stay in registers.
   const IRListView View = IR_;
 
-  const size_t SSACount = View.GetSSACount();
-  PreferredReg.resize(SSACount, PhysicalRegister::Invalid());
-  SSAToReg.resize(SSACount, PhysicalRegister::Invalid());
+  SSACount = View.GetSSACount();
   HasSpillSlots = false;
 
-  if (++CurrentSeenGen == 0) [[unlikely]] {
-    CurrentSeenGen = 1;
-    std::fill(SeenGen.begin(), SeenGen.end(), uint8_t {0});
-  }
-  if (SeenGen.size() < SSACount) [[unlikely]] {
-    SeenGen.resize(SSACount, uint8_t {0});
-  }
-
-  PhysicalRegister* const Preferred = PreferredReg.data();
-  const PhysicalRegister* const Assigned = SSAToReg.data();
-  uint8_t* const Seen = SeenGen.data();
-  const uint8_t SeenNow = CurrentSeenGen;
+  // Arguments that are not there refer to this node. It must never get a kill bit, or they would no longer count as invalid.
+  LOGMAN_THROW_A_FMT(View.WrapNode(IREmit->Invalid()).IsInvalid(), "The invalid node has to be the first");
+  IREmit->Invalid()->FoundLastUse = 1;
 
   for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
     // Spilling is local, so reset this per-block
@@ -1138,7 +1137,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           const Ref SRANode = DecodeSRANode(View, IROp, CodeNode, Traits);
           auto Reg = DecodeSRAReg(IROp, CodeNode);
 
-          Preferred[View.GetID(SRANode).Value] = Reg;
+          SRANode->PreferredReg = Reg.Raw;
           GetClass(Reg)->RegToSSA[Reg.Reg] = SRANode;
           ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
 
@@ -1160,10 +1159,9 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         //
         // Reset PreferredReg if that is not the case, ensuring SRA correctness.
         PhysicalRegister ValidPref = PhysicalRegister::Invalid();
-        const uint32_t CodeID = View.GetID(CodeNode).Value;
-        if (auto Reg = Preferred[CodeID]; !Reg.IsInvalid()) {
+        if (auto Reg = PreferredReg(CodeNode); !Reg.IsInvalid()) {
           if (GetClass(Reg)->RegToSSA[Reg.Reg] != CodeNode || !(HoistableStores & FixedRegBit(Reg))) {
-            Preferred[CodeID] = PhysicalRegister::Invalid();
+            CodeNode->PreferredReg = PhysicalRegister::Invalid().Raw;
           } else {
             ValidPref = Reg;
             ChainedPreferredMask[Reg.Class] &= ~(1u << Reg.Reg);
@@ -1177,14 +1175,15 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
 
         const int NumArgs = IR::GetRAArgs(IROp->Op);
         for (int i = NumArgs - 1; i >= 0; --i) {
-          const auto& Arg = IROp->Args[i];
-          if (!Arg.IsInvalid()) {
-            const uint32_t Index = Arg.ID().Value;
-            if (Seen[Index] != SeenNow) {
-              Seen[Index] = SeenNow;
-              IROp->Args[i].SetKill();
-            }
+          // This comes from the end of the block, so the first use that it finds is the last one. That is hard to predict, so there is
+          // always a store. Invalid arguments need no check, see above.
+          auto Arg = IROp->Args[i];
+          const Ref Value = View.GetNode(Arg);
+          if (!Value->FoundLastUse) {
+            Arg.SetKill();
           }
+          IROp->Args[i] = Arg;
+          Value->FoundLastUse = 1;
         }
 
         // Propagate a valid SRA preference backward through a killed TiedSource
@@ -1209,8 +1208,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
                     break;
                   }
                 }
-                if (!AliasesOtherArg && Preferred[TiedID].IsInvalid()) {
-                  Ref TiedNode = IR->GetNode(TiedArgUnmarked);
+                Ref TiedNode = View.GetNode(TiedArgUnmarked);
+                if (!AliasesOtherArg && PreferredReg(TiedNode).IsInvalid()) {
                   const IROp_Header* TiedOp = IR->GetOp<IROp_Header>(TiedNode);
                   const auto TiedClass = GetRegClassFromNode(TiedOp);
                   const bool ClassMatches =
@@ -1220,7 +1219,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
                                        TiedOp->Op == OP_ALLOCATEGPR || TiedOp->Op == OP_ALLOCATEGPRAFTER ||
                                        TiedOp->Op == OP_ALLOCATEFPR;
                   if (ClassMatches && !IsSRAOp) {
-                    Preferred[TiedID] = ValidPref;
+                    TiedNode->PreferredReg = ValidPref.Raw;
                     HasChainedPreferences = true;
                     GetClass(ValidPref)->RegToSSA[ValidPref.Reg] = TiedNode;
                     ChainedPreferredMask[ValidPref.Class] |= (1u << ValidPref.Reg);
@@ -1339,40 +1338,29 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       }
 
       for (int s = 0; s < NumArgs; ++s) {
-        if (IROp->Args[s].IsInvalid()) {
-          continue;
+        auto Arg = IROp->Args[s];
+        const bool HasKill = Arg.HasKill();
+        Arg.ClearKill();
+        const Ref Value = View.GetNode(Arg);
+        const PhysicalRegister Reg = CurrentReg(Value);
+
+        // Inline constants and invalid arguments have no register and stay as they are.
+        const bool HasReg = !Reg.IsInvalid();
+        const bool Kill = HasKill && HasReg;
+        LOGMAN_THROW_A_FMT(!Kill || IsInRegisterFile(Value), "sources in file");
+
+        // Which arguments are the last use is hard to predict, so there is no branch for it.
+        GetClass(Reg)->Available |= uint32_t(Kill) << Reg.Reg;
+        if (HasSpillSlots && Kill) {
+          FreeSpillSlot(View.GetID(Value).Value);
         }
 
-        bool Kill = IROp->Args[s].HasKill();
-        IROp->Args[s].ClearKill();
-        const auto ID = IROp->Args[s].ID().Value;
-        auto Reg = Assigned[ID];
-
-        if (!Reg.IsInvalid()) {
-          if (Kill) {
-            LOGMAN_THROW_A_FMT(IsInRegisterFile(IR->GetNode(IROp->Args[s])), "sources in file");
-            FreeReg(Reg);
-            if (HasSpillSlots) {
-              if (const uint32_t SlotPlusOne = GetSpillSlot(ID); SlotPlusOne != 0) {
-                const uint32_t Slot = SlotPlusOne - 1;
-                ClearSpillSlot(ID);
-                const int Pool = SpillSlotPool[Slot];
-                if (Pool >= 0 && SpillSlotInUse[Slot]) {
-                  SpillSlotInUse[Slot] = 0;
-                  FreeSpillSlots[Pool].PushBack(Slot);
-                }
-              }
-            }
-          }
-
-          IROp->Args[s].SetImmediate(Reg.Raw);
-        }
+        IROp->Args[s] = HasReg ? OrderedNodeWrapper::FromImmediate(Reg.Raw) : Arg;
       }
 
       // Assign destinations.
       if (GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid()) {
-        const uint32_t CodeID = View.GetID(CodeNode).Value;
-        if (!AssignPreferredReg(CodeNode, CodeID, Preferred[CodeID]) && AssignReg(IROp, BlockIROp, CodeNode, IROp)) {
+        if (!AssignPreferredReg(CodeNode) && AssignReg(IROp, BlockIROp, CodeNode, IROp)) {
           LastNode = nullptr;
           LastNodeSameGuestOpcode = false;
         }
@@ -1405,8 +1393,6 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     }
   }
 
-  PreferredReg.clear();
-  SSAToReg.clear();
   if (HasSpillSlots) [[unlikely]] {
     SpillSlotPool.clear();
     SpillSlotInUse.clear();
@@ -1419,9 +1405,9 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
   IR->GetHeader()->PostRA = true;
 }
 
-void SetRegisterAllocationPassGenerationsForTest(RegisterAllocationPass* Pass, uint8_t SeenGenVal, uint32_t SpillSlotsGenVal);
-void SetRegisterAllocationPassGenerationsForTest(RegisterAllocationPass* Pass, uint8_t SeenGenVal, uint32_t SpillSlotsGenVal) {
-  static_cast<ConstrainedRAPass*>(Pass)->SetGenerationsForTest(SeenGenVal, SpillSlotsGenVal);
+void SetRegisterAllocationPassGenerationForTest(RegisterAllocationPass* Pass, uint32_t SpillSlotsGenVal);
+void SetRegisterAllocationPassGenerationForTest(RegisterAllocationPass* Pass, uint32_t SpillSlotsGenVal) {
+  static_cast<ConstrainedRAPass*>(Pass)->SetSpillSlotsGenerationForTest(SpillSlotsGenVal);
 }
 
 fextl::unique_ptr<IR::Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID) {

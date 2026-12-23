@@ -177,6 +177,43 @@ TEST_CASE("CodeBufferCarry - Retire drops CarriedSnapshot") {
   CHECK(Map.GetCarriedSnapshot() == nullptr);
 }
 
+TEST_CASE("CodeBufferCarry - a write to any page of a carried block severs the links to it") {
+  static uint32_t Severed;
+  Severed = 0;
+  constexpr uint64_t FirstPage = 0x10000;
+  constexpr uint64_t SecondPage = 0x11000;
+  constexpr uint64_t First = FirstPage + 0x100;
+  constexpr uint64_t Second = SecondPage + 0x100;
+
+  GuestToHostMap Map;
+  {
+    auto lk = Map.AcquireWriteLock();
+    // Second was compiled again before the copy arrived. That block has no code from the first page, the copy does.
+    const std::array Pages {SecondPage};
+    const std::array Entries {Second};
+    Map.AddBlockMapping(Second, Pages, reinterpret_cast<void*>(0x9000), lk, 0x9000);
+    Map.AddBlockExecutableRange(Entries, SecondPage, 0x1000, lk);
+    Map.AddBlockRecord(0x9000, 64, Entries, lk);
+
+    GuestToHostMap::ReusableBlock Block {0x1000, 64, {{First, 0x1000}, {Second, 0x1020}}, {FirstPage, SecondPage}};
+    Map.AddCarriedBlock(Block, 0x5000, lk);
+  }
+  {
+    // What CarrySurvivingBlocks records for a carried exit to Second, which it linked to the copy
+    std::lock_guard lk(Map.BlockLinksLock);
+    Map.AddBlockLinkLocked(Second, reinterpret_cast<ExitFunctionLinkData*>(0x7020), [](ExitFunctionLinkData*, bool) -> void* {
+      ++Severed;
+      return nullptr;
+    });
+  }
+  CHECK(Map.FindBlock(First, Map.AcquireReadLock())->HostCode == 0x5000);
+  CHECK(Map.FindBlock(Second, Map.AcquireReadLock())->HostCode == 0x9000);
+
+  CHECK(Map.InvalidateRange(FirstPage, 1));
+  CHECK(Severed == 1);
+  CHECK(Map.FindBlock(First, Map.AcquireReadLock()) == nullptr);
+}
+
 TEST_CASE("CodeBufferCarry - a copied direct exit reaches its local thunk when the target moves out of range") {
   using FEXCore::CPU::Arm64JITCore;
   for (bool Call : {false, true}) {

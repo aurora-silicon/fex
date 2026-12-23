@@ -20,6 +20,9 @@
 // Specifies that a structure member or structure itself should have the smallest possible alignment.
 #define FEX_PACKED __attribute__((packed))
 
+// Tells callers that the function can return a second time, like setjmp.
+#define FEX_RETURNS_TWICE __attribute__((returns_twice))
+
 // Causes execution to exit abnormally.
 #define FEX_TRAP_EXECUTION FEXCore::Assert::ForcedAssert()
 

@@ -72,21 +72,22 @@ inline constexpr size_t OpenAt2MaxSize = 4096;
   return CopyLen;
 }
 
-[[nodiscard]] constexpr const char* MatchProtectedInode(uint64_t Inode, int64_t RootFSFDInode, int64_t ProcFDInode,
-                                                        int64_t CodeMapInode) noexcept {
-  if (Inode == 0) {
-    return nullptr;
+// Whether Path is a folder with the descriptors of this process or one of its threads, like /proc/12/fd or /proc/12/task/34/fdinfo.
+[[nodiscard]] constexpr bool IsFDFolder(std::string_view Path, std::string_view PID) noexcept {
+  const auto TakeLast = [&Path] {
+    const size_t Slash = Path.rfind('/');
+    if (Slash == Path.npos) {
+      return std::string_view {};
+    }
+    const auto Name = Path.substr(Slash + 1);
+    Path = Path.substr(0, Slash);
+    return Name;
+  };
+  const auto Folder = TakeLast();
+  if (Folder != "fd" && Folder != "fdinfo") {
+    return false;
   }
-  if (RootFSFDInode > 0 && Inode == static_cast<uint64_t>(RootFSFDInode)) {
-    return "RootFS";
-  }
-  if (ProcFDInode > 0 && Inode == static_cast<uint64_t>(ProcFDInode)) {
-    return "/proc";
-  }
-  if (CodeMapInode > 0 && Inode == static_cast<uint64_t>(CodeMapInode)) {
-    return "code map";
-  }
-  return nullptr;
+  return TakeLast() == PID || (TakeLast() == "task" && TakeLast() == PID);
 }
 
 [[nodiscard]] constexpr bool PollFdsByteSizeOverflows(size_t NFds, size_t PollFdSize) noexcept {

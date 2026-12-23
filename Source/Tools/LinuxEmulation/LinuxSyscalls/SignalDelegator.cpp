@@ -887,13 +887,21 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
 
   // JIT and dispatcher code is only at a guest instruction boundary at its pending interrupt checks, and between them it
-  // can hold guest state the frame can't show, like a register mid-update or an address computed from one. Wait for the next
-  // check, so the guest handler sees and changes exact state. Not while the thread is marked as in a syscall: that state is
-  // exact as well, and a blocking syscall must be interrupted.
-  const auto PC = ArchHelpers::Context::GetPc(UContext);
-  const bool BetweenChecks = (CTX->IsAddressInCodeBuffer(Thread, PC) || IsAddressInDispatcher(PC)) && Thread->CurrentFrame->InSyscallInfo == 0;
+  // can hold guest state the frame can't show, like a register mid-update or an address computed from one. The same goes for
+  // the C++ code that it calls for single instructions, like x87 operations: the guest's registers are wherever that code has
+  // saved them, and the frame has old values. Wait for the next check, so the guest handler sees and changes exact state.
+  // Not while the thread is marked as in a syscall or thunk: that state is exact as well, and a blocking syscall must be
+  // interrupted. Nothing else that JIT code calls waits for something that needs a signal.
+  const bool BetweenChecks = Thread->CurrentFrame->InSyscallInfo == 0;
   bool FromDeferredFault = false;
   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
+#ifdef ARCHITECTURE_arm64
+    // C++ code checks as well when it releases a lock, but only the checks in JIT and dispatcher code are at an instruction
+    // boundary. Leave the signal to the next one of those.
+    const auto PC = ArchHelpers::Context::GetPc(UContext);
+    MustDeferSignal |= BetweenChecks && !CTX->IsAddressInCodeBuffer(Thread, PC) && !IsAddressInDispatcher(PC);
+#endif
+
     if (!MustDeferSignal) {
       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
       // Pull the newest deliverable (unblocked) signal frame off the stack.
@@ -945,7 +953,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       // rt_sigreturn will never run, so we must re-protect InterruptFaultPage before returning if more deliverable frames remain.
     } else {
 #ifdef ARCHITECTURE_arm64
-      // If RefCount != 0 then that means we hit an access with nested signal-deferring sections.
+      // If RefCount != 0 then that means we hit an access with nested signal-deferring sections, otherwise one in C++ code.
       // Increment the PC past the 4-byte InterruptFaultPage access (`str`/`ldr zr, [...]`) until we reach the outermost section.
       ArchHelpers::Context::SetPc(UContext, ArchHelpers::Context::GetPc(UContext) + 4);
       return;
@@ -1021,8 +1029,15 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   // Remove the pending signal
   ThreadObject->SignalInfo.PendingSignals &= ~(1ULL << (Signal - 1));
 
+  // An instruction that raised a signal can't go on. If that signal is blocked or ignored, Linux ends the process and doesn't run a
+  // handler. The host doesn't do this for the signals that FEX itself needs, as those are never blocked or ignored there.
+  const bool SignalIsBlocked = (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) != 0;
+  const bool SignalIsIgnored = Handler.GuestAction.sigaction_handler.handler == SIG_IGN ||
+                               (Handler.GuestAction.sigaction_handler.handler == SIG_DFL && Handler.OldAction.handler == SIG_IGN);
+  const bool ForceDefault = (SignalIsBlocked || SignalIsIgnored) && !IsAsyncSignal(&SigInfo, Signal);
+
   // We have an emulation thread pointer, we can now modify its state
-  if (Handler.GuestAction.sigaction_handler.handler == SIG_DFL) {
+  if (ForceDefault || Handler.GuestAction.sigaction_handler.handler == SIG_DFL) {
     if (Handler.DefaultBehaviour == DEFAULT_TERM || Handler.DefaultBehaviour == DEFAULT_COREDUMP) {
       // Let the signal fall through to the unhandled path
       // This way the parent process can know it died correctly
@@ -1056,11 +1071,13 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 
   // Unhandled crash
   // Call back in to the previous handler
-  if (Handler.OldAction.sa_flags & SA_SIGINFO) {
+  if (!ForceDefault && (Handler.OldAction.sa_flags & SA_SIGINFO)) {
     Handler.OldAction.sigaction(Signal, &SigInfo, UContext);
-  } else if (Handler.OldAction.handler == SIG_IGN || (Handler.OldAction.handler == SIG_DFL && Handler.DefaultBehaviour == DEFAULT_IGNORE)) {
+  } else if (!ForceDefault && (Handler.OldAction.handler == SIG_IGN ||
+                               (Handler.OldAction.handler == SIG_DFL && Handler.DefaultBehaviour == DEFAULT_IGNORE))) {
     // Do nothing
-  } else if (Handler.OldAction.handler == SIG_DFL && (Handler.DefaultBehaviour == DEFAULT_COREDUMP || Handler.DefaultBehaviour == DEFAULT_TERM)) {
+  } else if (ForceDefault || (Handler.OldAction.handler == SIG_DFL &&
+                              (Handler.DefaultBehaviour == DEFAULT_COREDUMP || Handler.DefaultBehaviour == DEFAULT_TERM))) {
     CTX->FlushAndCloseCodeMap();
 
 #ifndef FEX_DISABLE_TELEMETRY
@@ -1517,6 +1534,24 @@ uint64_t SignalDelegator::RegisterGuestSignalHandler(int Signal, const GuestSigA
   }
 
   return 0;
+}
+
+void SignalDelegator::ResetGuestSignalHandlers() {
+  auto lk = FEXCore::MaskSignalsAndLockMutex(GuestDelegatorMutex);
+  for (size_t Signal = 1; Signal < HostHandlers.size(); ++Signal) {
+    if (Signal == SIGKILL || Signal == SIGSTOP || !HostHandlers[Signal].Installed) {
+      // The guest can't or didn't change this one.
+      continue;
+    }
+
+    auto& Action = HostHandlers[Signal].GuestAction;
+    const bool Ignored = Action.sigaction_handler.handler == SIG_IGN;
+    Action = {};
+    if (Ignored) {
+      Action.sigaction_handler.handler = SIG_IGN;
+    }
+    UpdateHostThunk(Signal);
+  }
 }
 
 void SignalDelegator::CheckXIDHandler() {

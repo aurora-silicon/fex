@@ -478,7 +478,9 @@ struct GuestToHostMap {
     }
   }
 
-  // Adds a block copied to NewBegin, see FindSurvivingBlocks. Entry points this generation already has keep their code.
+  // Adds a block copied to NewBegin, see FindSurvivingBlocks. Entry points this generation already has keep their code. They are
+  // still recorded and listed on all pages of the copy, as carried exits are linked to it: whatever drops the copy has to sever those
+  // links too, also if the other block doesn't have code from the same pages.
   void AddCarriedBlock(const ReusableBlock& Block, uint64_t NewBegin, const LookupCacheWriteLockToken& lk, CarriedSnapshot* Snapshot = nullptr) {
     fextl::vector<uint64_t> Entries;
     Entries.reserve(Block.Entries.size());
@@ -493,8 +495,8 @@ struct GuestToHostMap {
       }
     }
     for (auto [Entry, OldHost] : Block.Entries) {
+      Entries.push_back(Entry);
       if (auto Existing = BlockList.find(Entry); Existing == BlockList.end()) {
-        Entries.push_back(Entry);
         const uint64_t NewHost = NewBegin + (OldHost - Block.Begin);
         AddBlockMapping(Entry, Block.CodePages, reinterpret_cast<void*>(NewHost), lk, NewBegin);
         if (Snapshot) {

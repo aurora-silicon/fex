@@ -4810,6 +4810,27 @@ DEF_OP(VFNMLSElement) {
   }
 }
 
+DEF_OP(VSQRDMLAH) {
+  const auto Op = IROp->C<IR::IROp_VSQRDMLAH>();
+  const auto SubRegSize = ConvertSubRegSize4(IROp);
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  const auto Addend = GetVReg(Op->Addend);
+
+  if (Dst != Addend && (Dst == Vector1 || Dst == Vector2)) {
+    mov(VTMP1.Q(), Addend.Q());
+    sqrdmlah(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+    mov(Dst.Q(), VTMP1.Q());
+    return;
+  }
+
+  if (Dst != Addend) {
+    mov(Dst.Q(), Addend.Q());
+  }
+  sqrdmlah(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+}
+
 DEF_OP(VMLA) {
   const auto Op = IROp->C<IR::IROp_VMLA>();
   const auto SubRegSize = ConvertSubRegSize4(IROp);

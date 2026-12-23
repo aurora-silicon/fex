@@ -1,0 +1,111 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 77
+  },
+  "Comment": [
+    "What instructions compute from one whole vector register is kept in the block until something writes to the register"
+  ],
+  "Instructions": {
+    "PMADDUBSW with the same coefficients": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 17,
+      "x86Insts": [
+        "pmaddubsw xmm0, xmm4",
+        "pmaddubsw xmm1, xmm4",
+        "pmaddubsw xmm2, xmm4"
+      ],
+      "ExpectedArm64ASM": [
+        "ushr v2.8h, v16.8h, #8",
+        "sshr v3.8h, v20.8h, #8",
+        "shl v4.8h, v16.8h, #8",
+        "ushr v4.8h, v4.8h, #1",
+        "shl v5.8h, v20.8h, #8",
+        "mul v16.8h, v2.8h, v3.8h",
+        "sqrdmlah v16.8h, v4.8h, v5.8h",
+        "ushr v2.8h, v17.8h, #8",
+        "shl v4.8h, v17.8h, #8",
+        "ushr v4.8h, v4.8h, #1",
+        "mul v17.8h, v2.8h, v3.8h",
+        "sqrdmlah v17.8h, v4.8h, v5.8h",
+        "ushr v2.8h, v18.8h, #8",
+        "shl v4.8h, v18.8h, #8",
+        "ushr v4.8h, v4.8h, #1",
+        "mul v18.8h, v2.8h, v3.8h",
+        "sqrdmlah v18.8h, v4.8h, v5.8h"
+      ]
+    },
+    "PMADDUBSW with the same coefficients, 256-bit": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 28,
+      "x86Insts": [
+        "vpmaddubsw ymm0, ymm0, ymm4",
+        "vpmaddubsw ymm1, ymm1, ymm4"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "ldr q3, [x28, #256]",
+        "ushr v4.8h, v16.8h, #8",
+        "sshr v5.8h, v20.8h, #8",
+        "shl v6.8h, v16.8h, #8",
+        "ushr v6.8h, v6.8h, #1",
+        "shl v7.8h, v20.8h, #8",
+        "mul v16.8h, v4.8h, v5.8h",
+        "sqrdmlah v16.8h, v6.8h, v7.8h",
+        "ushr v4.8h, v2.8h, #8",
+        "sshr v6.8h, v3.8h, #8",
+        "shl v2.8h, v2.8h, #8",
+        "ushr v2.8h, v2.8h, #1",
+        "shl v3.8h, v3.8h, #8",
+        "mul v4.8h, v4.8h, v6.8h",
+        "sqrdmlah v4.8h, v2.8h, v3.8h",
+        "ldr q2, [x28, #208]",
+        "ushr v8.8h, v17.8h, #8",
+        "shl v9.8h, v17.8h, #8",
+        "ushr v9.8h, v9.8h, #1",
+        "mul v17.8h, v8.8h, v5.8h",
+        "sqrdmlah v17.8h, v9.8h, v7.8h",
+        "ushr v5.8h, v2.8h, #8",
+        "shl v2.8h, v2.8h, #8",
+        "ushr v2.8h, v2.8h, #1",
+        "mul v5.8h, v5.8h, v6.8h",
+        "sqrdmlah v5.8h, v2.8h, v3.8h",
+        "stp q4, q5, [x28, #192]"
+      ]
+    },
+    "PMADDUBSW with changed coefficients": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 15,
+      "x86Insts": [
+        "pmaddubsw xmm0, xmm4",
+        "paddb xmm4, xmm3",
+        "pmaddubsw xmm1, xmm4"
+      ],
+      "ExpectedArm64ASM": [
+        "ushr v2.8h, v16.8h, #8",
+        "sshr v3.8h, v20.8h, #8",
+        "shl v4.8h, v16.8h, #8",
+        "ushr v4.8h, v4.8h, #1",
+        "shl v5.8h, v20.8h, #8",
+        "mul v16.8h, v2.8h, v3.8h",
+        "sqrdmlah v16.8h, v4.8h, v5.8h",
+        "add v20.16b, v20.16b, v19.16b",
+        "ushr v2.8h, v17.8h, #8",
+        "sshr v3.8h, v20.8h, #8",
+        "shl v4.8h, v17.8h, #8",
+        "ushr v4.8h, v4.8h, #1",
+        "shl v5.8h, v20.8h, #8",
+        "mul v17.8h, v2.8h, v3.8h",
+        "sqrdmlah v17.8h, v4.8h, v5.8h"
+      ]
+    }
+  }
+}

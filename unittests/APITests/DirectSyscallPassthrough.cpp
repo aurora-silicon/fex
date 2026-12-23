@@ -96,7 +96,6 @@ TEST_CASE("DirectSyscallPassthroughTable") {
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_pread_64] == FEX::HLE::Arm64::SYSCALL_Arm64_pread_64);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_pwrite_64] == FEX::HLE::Arm64::SYSCALL_Arm64_pwrite_64);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_io_uring_enter] == FEX::HLE::Arm64::SYSCALL_Arm64_io_uring_enter);
-  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_io_uring_register] == FEX::HLE::Arm64::SYSCALL_Arm64_io_uring_register);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_bpf] == FEX::HLE::Arm64::SYSCALL_Arm64_bpf);
   CHECK(X64Handler->GetDefinition(FEX::HLE::x64::SYSCALL_x64_bpf)->NumArgs == 5);
 
@@ -141,6 +140,9 @@ TEST_CASE("DirectSyscallPassthroughTable") {
   // Non-passthrough / emulated syscalls MUST stay on the slow path (-1).
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_setpgid] == -1);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_io_uring_setup] == -1);
+#ifdef ARCHITECTURE_arm64
+  CHECK(Table[FEX::HLE::x64::SYSCALL_x64_io_uring_register] == -1);
+#endif
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_perf_event_open] == -1);
   CHECK(X64Handler->GetDefinition(FEX::HLE::x64::SYSCALL_x64_perf_event_open)->NumArgs == 5);
   CHECK(Table[FEX::HLE::x64::SYSCALL_x64_openat] == -1);

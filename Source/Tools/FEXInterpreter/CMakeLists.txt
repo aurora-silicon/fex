@@ -8,7 +8,8 @@ endif()
 
 add_executable(FEX
   FEXInterpreter.cpp
-  AOT/AOTGenerator.cpp)
+  AOT/AOTGenerator.cpp
+  ${CMAKE_SOURCE_DIR}/Source/Common/Linux/PageSizeExec.cpp)
 
 target_compile_definitions(FEX PRIVATE ${DEFINES})
 if (ENABLE_JEMALLOC_GLIBC_ALLOC)

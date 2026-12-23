@@ -991,6 +991,8 @@ public:
                                std::function<Ref(IR::OpSize ElementSize, Ref Src1, Ref Src2)> Helper);
   void AVX128_VectorShiftWideImpl(OpcodeArgs, IR::OpSize ElementSize, IROps IROp);
   void AVX128_VectorShiftImmImpl(OpcodeArgs, IR::OpSize ElementSize, IROps IROp);
+  // The same with the operands' indices in the register cache for GetVectorPart.
+  void AVX128_VectorBinaryPartsImpl(OpcodeArgs, std::function<Ref(Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index)> Helper);
   void AVX128_VectorTrinaryImpl(OpcodeArgs, IR::OpSize SrcSize, IR::OpSize ElementSize, Ref Src3,
                                 std::function<Ref(IR::OpSize ElementSize, Ref Src1, Ref Src2, Ref Src3)> Helper);
 
@@ -1620,7 +1622,8 @@ private:
 
   Ref PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2);
 
-  Ref PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2);
+  // Src1Index and Src2Index: see VectorPart.
+  Ref PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index);
 
   Ref VPDPBUSDOpImpl(IR::OpSize Size, Ref Acc, Ref Src1, Ref Src2, bool Saturating);
 
@@ -2394,6 +2397,59 @@ private:
     }
     RegCache.LastDefValid = 0;
     RegCache.ByteMasks = 0;
+    ClearVectorParts();
+  }
+
+  // Values that instructions compute from one whole vector register, and that code often needs again: a filter uses the same
+  // coefficients many times in a block. They are ordinary IR values of the current block, so nothing depends on them but the
+  // instructions that use them, and the register allocator spills them if it needs the registers.
+  enum class VectorPart : uint8_t {
+    OddU8,  // The odd bytes, zero-extended to 16 bits.
+    OddS8,  // The odd bytes, sign-extended to 16 bits.
+    EvenU8, // The even bytes, zero-extended to 16 bits, << 7.
+    EvenS8, // The even bytes << 8.
+    Count,
+  };
+
+  struct {
+    // Bitmasks of VectorPart for XMM0-15 and then for the upper halves of YMM0-15.
+    uint8_t Valid[32];
+    Ref Value[32][static_cast<size_t>(VectorPart::Count)];
+  } VectorParts {};
+  static_assert(static_cast<size_t>(VectorPart::Count) <= 8);
+
+  void ClearVectorParts() {
+    std::fill(std::begin(VectorParts.Valid), std::end(VectorParts.Valid), 0);
+  }
+
+  void InvalidateVectorParts(uint8_t Index) {
+    static_assert(FPR15Index + 1 == AVXHigh0Index && AVXHigh15Index - FPR0Index + 1 == std::size(decltype(VectorParts) {}.Valid));
+    VectorParts.Valid[Index - FPR0Index] = 0;
+  }
+
+  // The index in the register cache of a vector operand, or -1 if it is in memory or an MMX register.
+  static int32_t VectorOperandIndex(const X86Tables::DecodedOperand& Operand, bool High = false) {
+    if (!Operand.IsGPR() || Operand.Data.GPR.GPR < X86State::REG_XMM_0 || Operand.Data.GPR.GPR > X86State::REG_XMM_15) {
+      return -1;
+    }
+    return (High ? AVXHigh0Index : FPR0Index) + Operand.Data.GPR.GPR - X86State::REG_XMM_0;
+  }
+
+  // Returns a part of the vector register with this index in the register cache, and computes it if the block hasn't needed it since
+  // the last write to the register. An index of -1 always computes it.
+  template<typename F>
+  Ref GetVectorPart(int32_t Index, VectorPart Part, F&& Compute) {
+    if (Index < 0) {
+      return Compute();
+    }
+    auto& Valid = VectorParts.Valid[Index - FPR0Index];
+    auto& Value = VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)];
+    const uint8_t Bit = 1U << static_cast<uint8_t>(Part);
+    if ((Valid & Bit) == 0) {
+      Value = Compute();
+      Valid |= Bit;
+    }
+    return Value;
   }
 
   AddrBaseCache AddrCache {};
@@ -2429,8 +2485,11 @@ private:
     RegCache.LastDef[Index] = nullptr;
     if (Index >= GPR0Index && Index <= GPR15Index) {
       AddrCache.InvalidateGPR(Index - GPR0Index);
-    } else if (Index >= FPR0Index && Index <= FPR15Index) {
-      RegCache.ByteMasks &= ~(1U << (Index - FPR0Index));
+    } else if (Index >= FPR0Index) {
+      InvalidateVectorParts(Index);
+      if (Index <= FPR15Index) {
+        RegCache.ByteMasks &= ~(1U << (Index - FPR0Index));
+      }
     }
   }
 
@@ -2556,11 +2615,14 @@ private:
     RegCache.LastDefIndex[Index] = RegCache.Index;
     if (Index >= GPR0Index && Index <= GPR15Index) {
       AddrCache.InvalidateGPR(Index - GPR0Index);
-    } else if (Index >= FPR0Index && Index <= FPR15Index) {
-      const uint32_t XMM = Index - FPR0Index;
-      const bool ByteMask = IsByteMask(Value);
-      RegCache.ByteMasks = (RegCache.ByteMasks & ~(1U << XMM)) | (uint32_t(ByteMask) << XMM);
-      RegCache.ByteMaskSince[XMM] = DualListData.ListSize() / sizeof(OrderedNode);
+    } else if (Index >= FPR0Index) {
+      InvalidateVectorParts(Index);
+      if (Index <= FPR15Index) {
+        const uint32_t XMM = Index - FPR0Index;
+        const bool ByteMask = IsByteMask(Value);
+        RegCache.ByteMasks = (RegCache.ByteMasks & ~(1U << XMM)) | (uint32_t(ByteMask) << XMM);
+        RegCache.ByteMaskSince[XMM] = DualListData.ListSize() / sizeof(OrderedNode);
+      }
     }
   }
 
@@ -2831,6 +2893,7 @@ private:
     NumDirtyNamedVectorSlots = 0;
     CachedIndexedNamedVectorConstants.clear();
     std::fill(std::begin(CachedPSHUFBMask), std::end(CachedPSHUFBMask), nullptr);
+    ClearVectorParts();
   }
 
   std::optional<CondClass> DecodeNZCVCondition(uint8_t OP);

@@ -46,15 +46,11 @@ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
 }
 
-void DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
-  if (!Thread->CallRetStackBase) {
-    return;
-  }
-  const auto Bounds = FEXCore::Utils::WinSyncSHM::ComputeCallRetStackBounds(
-    reinterpret_cast<uint64_t>(Thread->CallRetStackBase), FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, CALLRET_STACK_GUARD_SIZE);
-  Thread->CallRetStackBase = nullptr;
-  if (Bounds.Valid) {
-    ::VirtualFree(reinterpret_cast<void*>(Bounds.AllocationBase), 0, MEM_RELEASE);
+// Takes what GetInfoThread returned, as this must run after the DestroyThread of the context: until then, FEXCore can clear the call-ret
+// stack of the thread from another one. If the memory was free, that could hit whatever has been allocated there since.
+void Free(const CallRetStackInfo& Info) {
+  if (Info.AllocationBase) {
+    ::VirtualFree(reinterpret_cast<void*>(Info.AllocationBase), 0, MEM_RELEASE);
   }
 }
 
