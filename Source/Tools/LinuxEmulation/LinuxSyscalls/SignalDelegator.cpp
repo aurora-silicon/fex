@@ -350,12 +350,22 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   // Restore host state
   ArchHelpers::Context::RestoreContext(ucontext, Context);
 
+  // Reset the guest state. A few things in there belong to the thread and not to the interrupted code. The handler can have changed them,
+  // so they stay as they are now.
   auto& State = Thread->CurrentFrame->State;
+  // The size of the L1 cache, because LookupCache only knows the new one. With the old size, translated code would look for its targets in
+  // the wrong place. The dispatcher would also put them there, where invalidating them doesn't find them.
+  const auto L1Mask = State.L1Mask;
+  // Whether CPUID raises a signal, see ARCH_SET_CPUID. The kernel keeps this in the thread, it isn't in the signal frame.
+  const auto CoreFlags = State.CoreFlags;
+  // The LDT, because modify_ldt replaces the table and unmaps the old one.
+  auto* const LDT = State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT];
   const std::tuple HandlerSegments {State.ds_idx, State.ds_cached, State.es_idx, State.es_cached,
                                     State.fs_idx, State.fs_cached, State.gs_idx, State.gs_cached};
-
-  // Reset the guest state
   memcpy(&State, &Context->GuestState, sizeof(State));
+  State.L1Mask = L1Mask;
+  State.CoreFlags = CoreFlags;
+  State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = LDT;
 
   if (Is64BitMode && Type != RestoreType::TYPE_PAUSE) {
     // Of the segments, a 64-bit signal frame only has CS and SS. Linux leaves the others as the handler has set them.

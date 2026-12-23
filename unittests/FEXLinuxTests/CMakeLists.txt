@@ -95,6 +95,11 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
     endif()
 
+    if(TEST_NAME STREQUAL "l1_size_in_handler")
+      # Only the code for the L2 cache writes to the L1 cache with the size that is in the CPU state
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISABLEL2CACHE=0")
+    endif()
+
     if(TEST_NAME STREQUAL "fork_thread_exit")
       # Each case waits 30 seconds before it reports a hang
       set_property(TEST "${TEST_CASE}.jit.flt" PROPERTY TIMEOUT 302)
