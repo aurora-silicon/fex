@@ -12,7 +12,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 80
+    "BinaryCacheVersion": 81
   },
   "Comment": [
     "Copies between registers whose use isn't the next instruction, and 32-bit copies of values without an upper half."
