@@ -85,6 +85,11 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_HOSTFEATURES=disablerng;FEX_SOFTWARERNG=1")
     endif()
 
+    if(TEST_NAME STREQUAL "lookup_cache_shrink")
+      # The dispatcher only writes to L1 with the L2 cache
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISABLEL2CACHE=0")
+    endif()
+
     if(TEST_NAME STREQUAL "syscall_exit")
       # The disk cache has a thread in FEX, which must not keep the process alive
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")

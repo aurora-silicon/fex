@@ -4803,9 +4803,9 @@ void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSiz
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
-  // Mask register is encoded within bits [7:4] of the selector
+  // Mask register is encoded within bits [7:4] of the selector. 32-bit code has only eight registers, and the CPU ignores bit 7.
   const auto Src3Selector = Op->Src[2].Literal();
-  Ref Mask = LoadXMMRegister((Src3Selector >> 4) & 0b1111);
+  Ref Mask = LoadXMMRegister((Src3Selector >> 4) & (Is64BitMode ? 0b1111 : 0b111));
 
   Ref Shifted = _VSShrI(SrcSize, ElementSize, Mask, ElementSizeBits - 1);
   Ref Result = _VBSL(SrcSize, Shifted, Src2, Src1);
