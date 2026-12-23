@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -233,7 +234,13 @@ TEST_CASE("CodeCacheValidation - Caches of two files that fit their code") {
   REQUIRE(AddressMapped != nullptr);
 
   Messages.clear();
-  LogMan::Msg::InstallHandler(RecordMessage);
+  LogMan::Msg::InstallHandler([](LogMan::DebugLevels Level, const char* Message) {
+    RecordMessage(Level, Message);
+    if (Level == LogMan::ASSERT) {
+      // The process ends now.
+      fprintf(stderr, "%s", Messages.c_str());
+    }
+  });
   CHECK(CodeCache.EnableLoadedSection(Test.Thread, *BranchMapped, BranchCode.Section()));
   const auto AfterFirst = std::exchange(Messages, {});
   CHECK(CodeCache.EnableLoadedSection(Test.Thread, *AddressMapped, AddressCode.Section()));
