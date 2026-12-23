@@ -15,7 +15,6 @@ $end_info$
 #include "LinuxSyscalls/ThreadManager.h"
 #include "LinuxSyscalls/Seccomp/SeccompEmulator.h"
 #include "LinuxSyscalls/SyscallsVMATracking.h"
-#include "ArchHelpers/MContext.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Thunks.h>
@@ -643,7 +642,8 @@ uint64_t GetDentsEmulation(int fd, T* dirp, uint32_t count);
 
 namespace FaultSafeUserMemAccess {
   // These are little helper functions for cases when FEX needs to copy data to or from the application in a robust fashion.
-  // CopyFromUser and CopyToUser are memcpy routines that expect to safely SIGSEGV when reading or writing application memory respectively.
+  // CopyFromUser and CopyToUser are memcpy routines that expect to safely SIGSEGV or SIGBUS when reading or writing application memory
+  // respectively. SIGBUS is only handled on ARM64 hosts.
   // Returns zero if the memcpy completed, or EFAULT if it faults.
   [[nodiscard]]
   size_t CopyFromUser(void* Dest, const void* Src, size_t Size);
@@ -726,19 +726,10 @@ namespace FaultSafeUserMemAccess {
   };
 
   FaultKind ClassifyFaultLocation(uint64_t PC);
-  bool IsFaultLocation(uint64_t PC);
-  bool RedirectFaultToEFAULT(void* UContext, FaultKind Kind);
 
-  static inline bool TryHandleSafeFault(int Signal, const siginfo_t& SigInfo, void* UContext) {
-    if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR)) {
-      const auto Kind = ClassifyFaultLocation(ArchHelpers::Context::GetPc(UContext));
-      if (Kind != FaultKind::None) {
-        return RedirectFaultToEFAULT(UContext, Kind);
-      }
-    }
-
-    return false;
-  }
+  // If the fault is from CopyFromUser or CopyToUser, changes the context so that the function returns EFAULT, and returns true. Returns false
+  // for any other fault, except that one in a Verify function ends the process. Call it after everything else that can resolve the fault.
+  bool TryHandleFault(void* UContext);
 } // namespace FaultSafeUserMemAccess
 
 
