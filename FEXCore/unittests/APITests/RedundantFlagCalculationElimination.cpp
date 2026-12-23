@@ -10,8 +10,10 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <random>
 
 namespace {
 using namespace FEXCore::IR;
@@ -1381,6 +1383,138 @@ TEST_CASE("RFCE - FoldVectorBitwise finds a widening multiply of the upper halve
     HasProduct |= IROp->Op == OP_VSMULL2;
   }
   CHECK(HasProduct);
+}
+
+TEST_CASE("RFCE - keeps the flags that something reads, whatever the blocks look like") {
+  enum class Exit { Leave, Jump, CompareFlags, CompareRegister };
+  struct BlockSpec {
+    fextl::vector<bool> Writes; ///< Each op writes all flags, or reads them
+    Exit End;
+    uint32_t Taken;
+    uint32_t Next;
+  };
+
+  std::mt19937 Rng(0xF1A65);
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+
+  for (const bool APFLG : {false, true}) {
+    // Used again for all, as in the JIT.
+    auto Pass = CreateDeadFlagCalculationEliminination(APFLG);
+    size_t Wrong = 0;
+    size_t Folded = 0;
+    size_t Removed = 0;
+
+    for (int Iter = 0; Iter < 500; ++Iter) {
+      const uint32_t Count = 1 + Rng() % 12;
+      fextl::vector<BlockSpec> Specs(Count);
+      fextl::vector<uint32_t> Order(Count);
+      for (uint32_t i = 0; i < Count; ++i) {
+        Order[i] = i;
+        Specs[i].Writes.resize(Rng() % 4);
+        for (size_t Op = 0; Op < Specs[i].Writes.size(); ++Op) {
+          Specs[i].Writes[Op] = Rng() % 2 != 0;
+        }
+        Specs[i].End = static_cast<Exit>(Rng() % 4);
+        Specs[i].Taken = Rng() % Count;
+        Specs[i].Next = Rng() % Count;
+      }
+      // The multiblock starts with the first block, the others can come in any order.
+      std::shuffle(Order.begin() + 1, Order.end(), Rng);
+
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      fextl::vector<Ref> Blocks;
+      for (uint32_t i = 0; i < Count; ++i) {
+        Blocks.push_back(IREmit.CreateCodeNode(i == 0, i * 16));
+      }
+      for (uint32_t i = 1; i < Count; ++i) {
+        IREmit.LinkCodeBlocks(Blocks[Order[i - 1]], Blocks[Order[i]]);
+      }
+      Header.first->Blocks = IREmit.WrapNode(Blocks[0]);
+
+      for (uint32_t i = 0; i < Count; ++i) {
+        const auto& Spec = Specs[i];
+        IREmit.SetCurrentCodeBlock(Blocks[i]);
+        for (const bool Write : Spec.Writes) {
+          if (Write) {
+            Ref Src1 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+            Ref Src2 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+            IREmit._AddNZCV(OpSize::i64Bit, Src1, Src2);
+          } else {
+            Ref Store = IREmit._StoreRegister(IREmit._LoadNZCV(), OpSize::i32Bit);
+            Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+          }
+        }
+
+        if (Spec.End == Exit::Leave) {
+          IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                               IREmit.Invalid());
+        } else if (Spec.End == Exit::Jump) {
+          IREmit._Jump(Blocks[Spec.Next]);
+        } else {
+          Ref Value = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+          Ref Zero = IREmit._InlineConstant(0);
+          if (Spec.End == Exit::CompareFlags) {
+            IREmit._SubNZCV(OpSize::i64Bit, Value, Zero);
+            IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Blocks[Spec.Taken], Blocks[Spec.Next], CondClass::EQ, OpSize::i64Bit, true);
+          } else {
+            IREmit._CondJump(Value, Zero, Blocks[Spec.Taken], Blocks[Spec.Next], CondClass::EQ, OpSize::i64Bit, false);
+          }
+        }
+      }
+
+      // Starts with flags that are read everywhere, and goes through all blocks until nothing changes.
+      fextl::vector<uint8_t> LiveIn(Count, 1);
+      fextl::vector<uint8_t> LiveOut(Count, 1);
+      fextl::vector<size_t> KeptWrites(Count, 0);
+      for (bool Changed = true; Changed;) {
+        Changed = false;
+        for (uint32_t i = 0; i < Count; ++i) {
+          const auto& Spec = Specs[i];
+          LiveOut[i] = Spec.End == Exit::Leave ? 1 : Spec.End == Exit::Jump ? LiveIn[Spec.Next] : LiveIn[Spec.Taken] | LiveIn[Spec.Next];
+          bool Live = LiveOut[i] && Spec.End != Exit::CompareFlags;
+          KeptWrites[i] = 0;
+          for (size_t Op = Spec.Writes.size(); Op-- > 0;) {
+            KeptWrites[i] += Spec.Writes[Op] && Live;
+            Live = !Spec.Writes[Op];
+          }
+          Changed |= LiveIn[i] != Live;
+          LiveIn[i] = Live;
+        }
+      }
+
+      Pass->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      for (uint32_t i = 0; i < Count; ++i) {
+        const auto& Spec = Specs[i];
+        size_t Writes = 0;
+        size_t Compares = 0;
+        size_t Jumps = 0;
+        bool FromNZCV = false;
+        for (auto [CodeNode, IROp] : IR.GetCode(Blocks[i])) {
+          Writes += IROp->Op == OP_ADDNZCV;
+          Compares += IROp->Op == OP_SUBNZCV;
+          if (IROp->Op == OP_CONDJUMP) {
+            ++Jumps;
+            FromNZCV = IROp->C<IROp_CondJump>()->FromNZCV;
+          }
+        }
+
+        // A compare with zero becomes a part of the jump if nothing else needs its flags.
+        const bool KeepsCompare = Spec.End == Exit::CompareFlags && LiveOut[i];
+        Wrong += Writes != KeptWrites[i] || Compares != KeepsCompare || FromNZCV != KeepsCompare ||
+                 Jumps != (Spec.End == Exit::CompareFlags || Spec.End == Exit::CompareRegister);
+        Folded += Spec.End == Exit::CompareFlags && !KeepsCompare;
+        Removed += std::count(Spec.Writes.begin(), Spec.Writes.end(), true) - KeptWrites[i];
+      }
+    }
+
+    CHECK(Wrong == 0);
+    CHECK(Folded > 100);
+    CHECK(Removed > 100);
+  }
 }
 
 // What each op does to the flags is written down here once more, next to what the pass has in its tables. If you change it for an op on
