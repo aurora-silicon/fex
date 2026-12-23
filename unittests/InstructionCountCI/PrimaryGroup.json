@@ -9,8 +9,7 @@
       "FLAGM",
       "FLAGM2",
       "APFLG"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Comment": [
     "Instructions in this table that are marked optimal don't have their flag calculation part of this assumption",

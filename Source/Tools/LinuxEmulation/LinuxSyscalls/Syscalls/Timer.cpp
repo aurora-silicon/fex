@@ -26,8 +26,8 @@ void RegisterTimer(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL(pause, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t {
-    uint64_t Result = ::pause();
-    SYSCALL_ERRNO();
+    // Like pause in glibc. ARM64 doesn't have the syscall.
+    return LastSyscallRaw(Frame, SYSCALL_DEF(ppoll));
   });
 }
 } // namespace FEX::HLE

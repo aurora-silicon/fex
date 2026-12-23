@@ -678,6 +678,15 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
       const auto& CodeBlocks = BlockInfo->Blocks;
 
+      // Everything from here on relies on the unit starting with the block at GuestRIP. If that is missing, there must be no code instead
+      // of code made from something that isn't there.
+      if (CodeBlocks.empty() || CodeBlocks.front().Entry != GuestRIP) [[unlikely]] {
+        LogMan::Msg::EFmt("The unit for {:#x} has no block at its start", GuestRIP);
+        Thread->FrontendDecoder->DelayedDisownBuffer();
+        Thread->OpDispatcher->DelayedDisownBuffer();
+        return {std::nullopt, 0, 0, 0, 0};
+      }
+
       Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
                                           AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
 

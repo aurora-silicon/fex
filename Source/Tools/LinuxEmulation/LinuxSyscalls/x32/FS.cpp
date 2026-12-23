@@ -62,10 +62,10 @@ void RegisterFS(FEX::HLE::SyscallHandler* Handler) {
           if (Err != 0) {
             return static_cast<uint64_t>(Err);
           }
-          Result = Delegator->GuestSigProcMask(Thread, SIG_SETMASK, &NewMask64, &OldMask64);
+          Result = Delegator->GuestSigProcMask(Thread, SIG_SETMASK, &NewMask64, &OldMask64, true);
         } else {
           const uint64_t LowMask64 = static_cast<uint64_t>(GuestSet32);
-          Result = Delegator->GuestSigProcMask(Thread, how, &LowMask64, &OldMask64);
+          Result = Delegator->GuestSigProcMask(Thread, how, &LowMask64, &OldMask64, true);
         }
 
         if (Result != 0) {

@@ -941,13 +941,16 @@ void Dispatcher::EmitDispatcher() {
                                          ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_R8));
 
       // ARM64 Linux svc #0 architecturally preserves x9..x30, SP, v0..v31, and FPCR.
+      DirectSyscallAddress = GetCursorAddress<uint64_t>();
       svc(0);
 
       if (CTX->Config.NeedsPendingInterruptFaultCheck) {
         // Defer async signals across storing RAX/RIP, refilling static GPRs, and clearing InSyscallInfo
         // so a signal cannot observe a partial return state or partially refilled GPRs.
+        // Up to the store, the signal handler does this on its own, from the addresses.
         ldr(ARMEmitter::XReg::x1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
         add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, ARMEmitter::Reg::r1, 1);
+        DirectSyscallDeferAddress = GetCursorAddress<uint64_t>();
         str(ARMEmitter::XReg::x1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
       }
 
@@ -3421,6 +3424,9 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
     .AbsoluteLoopTopAddressFillSRA = AbsoluteLoopTopAddressFillSRA,
     .SignalHandlerReturnAddress = SignalHandlerReturnAddress,
     .SignalHandlerReturnAddressRT = SignalHandlerReturnAddressRT,
+
+    .DirectSyscallAddress = DirectSyscallAddress,
+    .DirectSyscallDeferAddress = DirectSyscallDeferAddress,
 
     .PauseReturnInstruction = PauseReturnInstruction,
     .ThreadPauseHandlerAddressSpillSRA = ThreadPauseHandlerAddressSpillSRA,

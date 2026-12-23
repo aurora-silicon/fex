@@ -7,8 +7,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Comment": [
     "Verify post-RA LoadContext pairing into LoadContextPair (ldp) for ascending and",

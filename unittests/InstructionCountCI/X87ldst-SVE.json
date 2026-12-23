@@ -10,8 +10,7 @@
       "FLAGM",
       "FLAGM2",
       "RPRES"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "fstp tword [rax]": {

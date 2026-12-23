@@ -8,8 +8,7 @@
       "FLAGM2",
       "SVE256",
       "SVE128"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "vpsrlw xmm0, xmm1, 0": {

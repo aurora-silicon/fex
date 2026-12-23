@@ -53,6 +53,10 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   struct DeferredSignalState {
     siginfo_t Info;
     int Signal;
+    // The guest has blocked the signal, but the mask of the syscall that it has interrupted allows it.
+    bool AllowedBySyscall;
+    // The mask of the syscall that the signal has ended, if that has one. It is only for the first handler that starts after the syscall.
+    std::optional<uint64_t> SyscallMask;
   };
   static constexpr size_t MAX_DEFERRED_SIGNALS = 64;
 
@@ -84,7 +88,7 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     // Queue of thread local signal frames that have been deferred.
     // Fixed-capacity inline storage avoids heap allocation inside a signal handler.
-    // Async signals aren't guaranteed to be delivered in any particular order, but FEX treats them as FILO.
+    // The oldest one comes first and is handled first. The host sends signals in the order in which Linux starts their handlers.
     std::array<DeferredSignalState, MAX_DEFERRED_SIGNALS> DeferredSignalFrames {};
     size_t DeferredSignalFrameCount {};
   } SignalInfo {};
@@ -122,6 +126,8 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   std::optional<GdbInfoStruct> GdbInfo;
 
   int StatusCode {};
+  // The thread has called SYS_exit. Guarded by ThreadCreationMutex.
+  bool Exiting {};
 
   struct CallRetStackInfo {
     uint64_t AllocationBase;
@@ -210,6 +216,16 @@ public:
     auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
     Threads.emplace_back(Thread);
   }
+
+  /**
+   * @brief Call this when a guest thread leaves with SYS_exit, before it is destroyed
+   *
+   * Linux ends a process with its last thread, but threads of FEX itself would keep it alive.
+   *
+   * @return If no other guest thread is left. Then the caller has to end the process.
+   */
+  [[nodiscard]]
+  bool ExitThread(FEX::HLE::ThreadStateObject* Thread);
 
   void DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false);
   void StopThread(FEX::HLE::ThreadStateObject* Thread);
