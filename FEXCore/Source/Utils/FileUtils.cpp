@@ -48,8 +48,8 @@ FEX_DEFAULT_VISIBILITY bool IsRootInFolderOfUser(fextl::string Path) {
   }
   while (!Path.empty()) {
     struct stat Stat {};
-    if (::stat(Path.c_str(), &Stat) == 0) {
-      return Stat.st_uid != 0;
+    if (::stat(Path.c_str(), &Stat) == 0 && Stat.st_uid != 0) {
+      return true;
     }
     const auto Separator = Path.rfind('/');
     Path.resize(Separator == fextl::string::npos ? 0 : Separator);

@@ -92,8 +92,10 @@ TEST_CASE("FileUtils - root is told apart from the user that a folder belongs to
   CHECK_FALSE(IsRootInFolderOfUser(Mine));
   CHECK_FALSE(IsRootInFolderOfUser("/proc/missing/missing/"));
 
-  // In a user namespace, this user can be root, and the real root is somebody else. /proc always belongs to that one.
-  enum ChildResult { Good, NoNamespace, WrongForMine, WrongForOther };
+  // In a user namespace, this user can be root, and the real root is somebody else. /proc always belongs to that one, and so does the
+  // outermost folder with the temporary ones.
+  std::filesystem::create_directory(Root.Path / "folder");
+  enum ChildResult { Good, NoNamespace, WrongForOther, WrongInOther, WrongForMine };
   const pid_t Child = fork();
   REQUIRE(Child >= 0);
   if (Child == 0) {
@@ -104,11 +106,17 @@ TEST_CASE("FileUtils - root is told apart from the user that a folder belongs to
     if (unshare(CLONE_NEWUSER) != 0 || !Write("/proc/self/uid_map", IDs) || geteuid() != 0) {
       _exit(NoNamespace);
     }
-    if (IsRootInFolderOfUser(Mine) || IsRootInFolderOfUser(Mine + "/missing/missing/")) {
-      _exit(WrongForMine);
-    }
     if (!IsRootInFolderOfUser("/proc") || !IsRootInFolderOfUser("/proc/missing/missing/")) {
       _exit(WrongForOther);
+    }
+    if (!IsRootInFolderOfUser(Mine) || !IsRootInFolderOfUser(Mine + "/missing/missing/")) {
+      _exit(WrongInOther);
+    }
+    if (chroot(Mine.c_str()) != 0) {
+      _exit(NoNamespace);
+    }
+    if (IsRootInFolderOfUser("/folder") || IsRootInFolderOfUser("/folder/missing/missing/")) {
+      _exit(WrongForMine);
     }
     _exit(Good);
   }
