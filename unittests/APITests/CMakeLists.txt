@@ -26,6 +26,7 @@ set(TESTS
   MemoryNotifyLock
   PatchableDataMasks
   RegisterAllocationSpillSlots
+  RetpolineLowering
   RIPAnchorAndCfinv
   SecureExecution
   StringUtils
@@ -113,6 +114,7 @@ target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Sour
 target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(RetpolineLowering PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

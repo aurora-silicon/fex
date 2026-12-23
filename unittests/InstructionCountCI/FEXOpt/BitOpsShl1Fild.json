@@ -13,7 +13,7 @@
       "CSSC",
       "MOPS"
     ],
-    "BinaryCacheVersion": 77
+    "BinaryCacheVersion": 78
   },
   "Comment": [
     "Verify ARM64 codegen for SHL r/m, 1 (adds/cmn), TZCNT/LZCNT flags (cmp+ccmp),",

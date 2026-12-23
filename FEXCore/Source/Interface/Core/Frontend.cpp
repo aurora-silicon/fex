@@ -1233,6 +1233,172 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
   return DecodedBlockStatus::SUCCESS;
 }
 
+bool Decoder::TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall,
+                                  bool WantsDataMasks, bool BlockForceFullSMC, DecodedBlocks& Block) {
+  // Lower 64-bit LLVM/GCC retpoline thunks (`[endbr64;] call +disp; ...; mov [rsp], reg64; ret`)
+  // to native indirect CALL/JMP (`ff /2` or `ff /4`) so retpolines don't force a CallRetStack
+  // mismatch and hardware RAS misprediction on every indirect jump.
+  if (!BlockInfo.Is64BitMode || CTX->Config.SingleStepConfig) {
+    return false;
+  }
+  if ((DecodeInst->Flags & (X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK)) != 0) {
+    return false;
+  }
+  if (CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || BlockForceFullSMC || ExecutableRangeNeedsInlineSMCChecks) {
+    return false;
+  }
+  if (ExecutableRangeWritable && (WantsDataMasks || CTX->AreMonoHacksActive())) {
+    return false;
+  }
+  if (CTX->GetCodeCache().IsGeneratingCache || Relocations) {
+    return false;
+  }
+#ifdef ARCHITECTURE_arm64ec
+  if (TargetRIP < (1ULL << 47) && RtlIsEcCode(TargetRIP)) {
+    return false;
+  }
+#endif
+
+  const bool HasBoundedExecRange = (ExecutableRangeEnd > ExecutableRangeBase) && ((ExecutableRangeEnd - ExecutableRangeBase) < (1ULL << 40));
+  const uint64_t BranchPage = BranchPC & FEXCore::Utils::FEX_PAGE_MASK;
+  auto CanReadRange = [&](uint64_t Addr, size_t Len) -> bool {
+    if (Addr > UINT64_MAX - Len) {
+      return false;
+    }
+    if (Addr < ExecutableRangeBase || Addr + Len > ExecutableRangeEnd || Addr < SectionMinAddress || Addr + Len > SectionMaxAddress) {
+      return false;
+    }
+    if (!HasBoundedExecRange &&
+        ((Addr & FEXCore::Utils::FEX_PAGE_MASK) != BranchPage || ((Addr + Len - 1) & FEXCore::Utils::FEX_PAGE_MASK) != BranchPage)) {
+      return false;
+    }
+    return true;
+  };
+
+  const uint64_t SavedCurrentCodePage = CurrentCodePage;
+  auto ProtectRange = [&](uint64_t Addr, size_t Len) {
+    const uint64_t P0 = Addr & FEXCore::Utils::FEX_PAGE_MASK;
+    const uint64_t P1 = (Addr + Len - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+    if (P0 != CurrentCodePage) {
+      ProtectCodePage(P0);
+    }
+    if (P1 != CurrentCodePage) {
+      ProtectCodePage(P1);
+    }
+  };
+  auto RecordRange = [&](uint64_t Addr, size_t Len) {
+    const uint64_t P0 = Addr & FEXCore::Utils::FEX_PAGE_MASK;
+    const uint64_t P1 = (Addr + Len - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+    RecordCodePage(P0);
+    if (P1 != P0) {
+      RecordCodePage(P1);
+    }
+  };
+  auto ReadGuestBytes = [&](uint64_t Addr, uint8_t* Dst, size_t Len) -> bool {
+    if (!CanReadRange(Addr, Len)) {
+      return false;
+    }
+    ProtectRange(Addr, Len);
+    const uint8_t* Src = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, Addr).AdjustedInstStream;
+    return FEXCore::FaultSafeGuestRead::CopyGuestBytes(Dst, Src, Len) == Len;
+  };
+
+  // Match the 5-byte retpoline tail: `mov [rsp], reg64; ret` (`48/4C 89 xx 24 C3`, reg64 != RSP).
+  auto MatchRetpolineTail = [&](uint64_t TailRIP, uint8_t& OutReg) -> bool {
+    uint8_t B[5] {};
+    if (!ReadGuestBytes(TailRIP, B, sizeof(B))) {
+      return false;
+    }
+    if ((B[0] != 0x48 && B[0] != 0x4C) || B[1] != 0x89 || (B[2] & 0xC7) != 0x04 || B[3] != 0x24 || B[4] != 0xC3) {
+      return false;
+    }
+    const uint8_t Reg = static_cast<uint8_t>(((B[0] & 0x04) << 1) | ((B[2] >> 3) & 7));
+    if (Reg == FEXCore::X86State::REG_RSP) {
+      return false;
+    }
+    OutReg = Reg;
+    return true;
+  };
+
+  uint8_t Reg = 0;
+  bool RewrittenAsCall = IsCall;
+  bool Matched = false;
+  uint64_t MatchedThunkRIP = 0;
+  size_t MatchedThunkLen = 0;
+  uint64_t MatchedTailRIP = 0;
+
+  // Case 1: `call`/`jmp` to a retpoline thunk (`[endbr64;] call +disp; ...; mov [rsp], reg; ret`).
+  uint8_t ThunkBytes[9] {};
+  if (ReadGuestBytes(TargetRIP, ThunkBytes, 5)) {
+    uint64_t CallRIP = TargetRIP;
+    size_t PrefixLen = 0;
+    const uint8_t* T = ThunkBytes;
+    if (T[0] == 0xF3 && T[1] == 0x0F && T[2] == 0x1E && T[3] == 0xFA && ReadGuestBytes(TargetRIP + 4, ThunkBytes + 4, 5)) {
+      CallRIP += 4;
+      PrefixLen = 4;
+      T = ThunkBytes + 4;
+    }
+    if (T[0] == 0xE8) {
+      int32_t Disp {};
+      std::memcpy(&Disp, T + 1, sizeof(Disp));
+      if (Disp > 0 && Disp <= 32) {
+        const uint64_t TailRIP = CallRIP + 5 + static_cast<uint64_t>(Disp);
+        if (MatchRetpolineTail(TailRIP, Reg)) {
+          Matched = true;
+          MatchedThunkRIP = TargetRIP;
+          MatchedThunkLen = PrefixLen + 5;
+          MatchedTailRIP = TailRIP;
+        }
+      }
+    }
+  }
+
+  // Case 2: Executing a retpoline thunk's own `call +disp` directly.
+  if (!Matched && IsCall) {
+    const int64_t Rel = static_cast<int64_t>(TargetRIP) - static_cast<int64_t>(BranchPC + DecodeInst->InstSize);
+    if (Rel > 0 && Rel <= 32 && MatchRetpolineTail(TargetRIP, Reg)) {
+      Matched = true;
+      RewrittenAsCall = false;
+      MatchedTailRIP = TargetRIP;
+    }
+  }
+
+  CurrentCodePage = SavedCurrentCodePage;
+  if (!Matched) {
+    return false;
+  }
+
+  if (MatchedThunkRIP) {
+    RecordRange(MatchedThunkRIP, MatchedThunkLen);
+  }
+  RecordRange(MatchedTailRIP, 5);
+  BlockInfo.HasNonDiskCacheableInline = true;
+
+  // Drop any DataMask recorded for this instruction's original relative displacement.
+  while (!Block.DataMasks.empty() && Block.DataMasks.back().FieldAddress >= BranchPC) {
+    Block.DataMasks.pop_back();
+  }
+
+  constexpr uint16_t CallIndirectIdx =
+    ((X86Tables::TYPE_GROUP_5 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xFF) << 3) | 2;
+  constexpr uint16_t JmpIndirectIdx =
+    ((X86Tables::TYPE_GROUP_5 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xFF) << 3) | 4;
+
+  DecodeInst->TableInfo = &X86Tables::PrimaryInstGroupOps[RewrittenAsCall ? CallIndirectIdx : JmpIndirectIdx];
+  DecodeInst->OP = 0xFF;
+  DecodeInst->OPRaw = 0xFF;
+  DecodeInst->Flags = X86Tables::DecodeFlags::GenSizeDstSize(X86Tables::DecodeFlags::SIZE_64BIT) |
+                      X86Tables::DecodeFlags::GenSizeSrcSize(X86Tables::DecodeFlags::SIZE_64BIT);
+  DecodeInst->Dest = {};
+  DecodeInst->Src[0] = {};
+  DecodeInst->Src[0].Type = X86Tables::DecodedOperand::OpType::GPR;
+  DecodeInst->Src[0].Data.GPR.GPR = Reg;
+  DecodeInst->Src[0].Data.GPR.HighBits = false;
+  DecodeInst->Src[1] = {};
+  DecodeInst->Src[2] = {};
+  return true;
+}
+
 bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t CallPC, uint64_t NextRIP, uint64_t TargetRIP,
                                     bool WantsDataMasks, bool BlockForceFullSMC) {
   if (!AllowTinyLeafInlining || !CTX->Config.Multiblock || !BlockInfo.Is64BitMode || MaxInst <= 1 || CTX->Config.SingleStepConfig) {
@@ -2257,8 +2423,23 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         RecordCodePage(OpMaxPage);
       }
 
+      bool RewrittenRetpoline = false;
+      if ((DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] ||
+           DecodeInst->TableInfo == &X86Tables::BaseOps[0xEB]) &&
+          (DecodeInst->Src[0].IsLiteral() || DecodeInst->Src[0].IsLiteralPatchable())) {
+        const uint64_t LiteralOff =
+          DecodeInst->Src[0].IsLiteral() ? DecodeInst->Src[0].Literal() : DecodeInst->Src[0].Data.LiteralPatchable.Value;
+        if (LiteralOff != 0) {
+          const bool IsCall = DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8];
+          const uint64_t TargetRIP = OpEndAddress + LiteralOff;
+          RewrittenRetpoline =
+            TryRewriteRetpoline(_InstStream, OpAddress, TargetRIP, IsCall, WantsDataMasks, BlockIt->ForceFullSMCDetection, *BlockIt);
+        }
+      }
+
       bool InlinedTinyLeafCall = false;
-      if (DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8] && DecodeInst->Src[0].IsLiteral() && DecodeInst->Src[0].Literal() != 0) {
+      if (!RewrittenRetpoline && DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8] && DecodeInst->Src[0].IsLiteral() &&
+          DecodeInst->Src[0].Literal() != 0) {
         const uint64_t TargetRIP = OpEndAddress + DecodeInst->Src[0].Literal();
         InlinedTinyLeafCall =
           TryInlineTinyLeafCall(_InstStream, OpAddress, OpEndAddress, TargetRIP, WantsDataMasks, BlockIt->ForceFullSMCDetection);
