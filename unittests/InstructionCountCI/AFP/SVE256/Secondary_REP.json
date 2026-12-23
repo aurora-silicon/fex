@@ -8,8 +8,7 @@
     ],
     "DisabledHostFeatures": [
       "RPRES"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "cvtsi2ss xmm0, eax": {

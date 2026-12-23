@@ -13,6 +13,7 @@
 #include <FEXCore/Utils/ThreadManagerHelpers.h>
 #include <FEXCore/fextl/fmt.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <sys/mman.h>
 #include <sys/personality.h>
@@ -281,6 +282,13 @@ FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(const FEXCore::Core::CP
     IdleWait.Increment();
   }
   return ThreadStateObject;
+}
+
+bool ThreadManager::ExitThread(FEX::HLE::ThreadStateObject* Thread) {
+  auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
+  // Two threads can get here at the same time, and stay in Threads until later. So the last one is the one that finds all others marked.
+  Thread->Exiting = true;
+  return std::ranges::all_of(Threads, &ThreadStateObject::Exiting);
 }
 
 void ThreadManager::DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall) {

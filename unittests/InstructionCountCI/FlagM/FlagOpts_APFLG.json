@@ -10,8 +10,7 @@
       "SVE128",
       "SVE256",
       "AFP"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "APFLG cmp -1; je": {
@@ -264,6 +263,70 @@
         "cset x20, vc",
         "tbz w20, #0, #+0x4",
         "cmp w4, #0x0 (0)"
+      ]
+    },
+    "APFLG comisd; mov; ja with all flags live where it goes": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "comisd xmm1, xmm0",
+        "mov eax, 1",
+        "ja .t",
+        "xor eax, eax",
+        ".t: nop"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp d17, d16",
+        "mov w4, #0x1",
+        "b.gt #+0x10",
+        "negs w4, wzr"
+      ]
+    },
+    "APFLG ucomisd; jae with all flags live behind it": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 16,
+      "x86Insts": [
+        "ucomisd xmm0, xmm1",
+        "jae .t",
+        "lahf",
+        "jmp .e",
+        ".t: xor eax, eax",
+        ".e: nop"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp d16, d17",
+        "b.ge #+0x38",
+        "cset w0, vc",
+        "cmn w0, #0x0 (0)",
+        "cset x20, lo",
+        "mrs x21, nzcv",
+        "ubfx w22, w21, #26, #1",
+        "orr x20, x20, x22, lsl #2",
+        "ubfx w22, w21, #27, #1",
+        "orr x20, x20, x22, lsl #4",
+        "and x21, x21, #0xc0000000",
+        "orr x20, x20, x21, lsr #24",
+        "orr x20, x20, #0x2",
+        "bfi x4, x20, #8, #8",
+        "b #+0x8",
+        "negs w4, wzr"
+      ]
+    },
+    "APFLG ucomisd; jbe with all flags live on both ways": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "ucomisd xmm0, xmm1",
+        "jbe .t",
+        "mov eax, 1",
+        ".t: nop"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp d16, d17",
+        "b.le #+0x18",
+        "mov w0, #0x1",
+        "cmp w0, #0x0 (0)",
+        "mov w4, #0x1"
       ]
     }
   }

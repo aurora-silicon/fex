@@ -18,6 +18,16 @@ function(patch_library_wine target)
       of=$<TARGET_FILE:${target}>)
 endfunction()
 
+# Wine loads the emulator DLLs before most others. FEXCore links with import libraries that have all of the Win32 API, so without this check
+# a new call to one of its functions goes unnoticed.
+function(check_imports target)
+  list(JOIN ARGN "," allowed)
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -DOBJDUMP=${CMAKE_OBJDUMP} -DDLL=$<TARGET_FILE:${target}> -DALLOWED=${allowed}
+      -P ${CMAKE_SOURCE_DIR}/Data/CMake/check_dll_imports.cmake
+    VERBATIM)
+endfunction()
+
 separate_arguments(CXX_FLAGS_LIST NATIVE_COMMAND "${CMAKE_CXX_FLAGS}")
 execute_process(COMMAND ${CMAKE_CXX_COMPILER} ${CXX_FLAGS_LIST} -print-libgcc-file-name
   OUTPUT_VARIABLE LIBGCC_PATH

@@ -16,6 +16,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -93,14 +94,17 @@ static bool MakeInlineChecked(const uint8_t* Stats, uint8_t* Page) {
   return SumStat(Stats, SMCCountOffset) == Faults;
 }
 
-// 64 register-only instructions in one block
+// 64 register-only instructions in one block. Which ones is random, so that FEX has to translate them in each run, even if its disk cache
+// has the code of earlier runs. The size of the translation stays the same.
 static size_t WriteStraightLine(uint8_t* Code) {
+  uint64_t Random {};
+  REQUIRE(getrandom(&Random, sizeof(Random), 0) == sizeof(Random));
   size_t Size = 0;
   for (int i = 0; i < 64; ++i) {
-    // add rax, rbx
+    // add rax, rcx or add rax, rbx
     Code[Size++] = 0x48;
     Code[Size++] = 0x01;
-    Code[Size++] = 0xD8;
+    Code[Size++] = (Random >> i) & 1 ? 0xC8 : 0xD8;
   }
   Code[Size++] = 0xC3;
   return Size;

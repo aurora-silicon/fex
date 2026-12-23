@@ -1,7 +1,7 @@
 %ifdef CONFIG
 {
   "RegData": {
-    "RBX": "0x6dd2f5ee8f291f78"
+    "RBX": "0x418eeef70a9f9ce8"
   }
 }
 %endif
@@ -185,6 +185,90 @@ mulsd xmm3, xmm4
 jnp .t23
 xor rbx, 1
 .t23:
+imul rbx, rbx, 0x1003f
+ucomiss xmm0, xmm1
+movaps xmm2, xmm0
+jg .t24
+xor rbx, 1
+.t24:
+shl rbx, 1
+ucomiss xmm0, xmm1
+movaps xmm2, xmm1
+addss xmm2, xmm0
+mov eax, ebx
+jg .t25
+xor rbx, 1
+.t25:
+shl rbx, 1
+ucomisd xmm4, xmm5
+movapd xmm3, xmm5
+mulsd xmm3, xmm4
+jg .t26
+xor rbx, 1
+.t26:
+shl rbx, 1
+ucomiss xmm0, xmm1
+movaps xmm2, xmm0
+jge .t27
+xor rbx, 1
+.t27:
+shl rbx, 1
+ucomiss xmm0, xmm1
+movaps xmm2, xmm1
+addss xmm2, xmm0
+mov eax, ebx
+jge .t28
+xor rbx, 1
+.t28:
+shl rbx, 1
+ucomisd xmm4, xmm5
+movapd xmm3, xmm5
+mulsd xmm3, xmm4
+jge .t29
+xor rbx, 1
+.t29:
+shl rbx, 1
+ucomiss xmm0, xmm1
+movaps xmm2, xmm0
+jl .t30
+xor rbx, 1
+.t30:
+imul rbx, rbx, 0x1003f
+ucomiss xmm0, xmm1
+movaps xmm2, xmm1
+addss xmm2, xmm0
+mov eax, ebx
+jl .t31
+xor rbx, 1
+.t31:
+shl rbx, 1
+ucomisd xmm4, xmm5
+movapd xmm3, xmm5
+mulsd xmm3, xmm4
+jl .t32
+xor rbx, 1
+.t32:
+shl rbx, 1
+ucomiss xmm0, xmm1
+movaps xmm2, xmm0
+jle .t33
+xor rbx, 1
+.t33:
+shl rbx, 1
+ucomiss xmm0, xmm1
+movaps xmm2, xmm1
+addss xmm2, xmm0
+mov eax, ebx
+jle .t34
+xor rbx, 1
+.t34:
+shl rbx, 1
+ucomisd xmm4, xmm5
+movapd xmm3, xmm5
+mulsd xmm3, xmm4
+jle .t35
+xor rbx, 1
+.t35:
 inc ecx
 cmp ecx, 6
 jne .next
