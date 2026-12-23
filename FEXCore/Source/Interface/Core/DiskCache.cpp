@@ -855,6 +855,11 @@ namespace DiskCache {
       return;
     }
 
+    if (BasePathOverride().empty() && FEXCore::Config::GetCacheDirectory().empty()) {
+      LogMan::Msg::IFmt("Disk Cache: this user has no place for it");
+      return;
+    }
+
     fextl::string SerializedConfig = FEXCore::Config::SerializeForCache();
     // RDTSC shifts the counter by this number. It depends on the counter's frequency, which isn't one of the HostFeatures.
     SerializedConfig += fextl::fmt::format("TSCScale={}", CTX->Config.TSCScale);
