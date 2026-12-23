@@ -132,7 +132,8 @@ struct HostFeatures {
   uint32_t SupportsHardwareTSO : 1 {};  // [38]
   // MUL VL scales addresses by the full host vector length, even with a narrower predicate.
   uint32_t SVEVectorLengthInBytes : 9 {};  // [47:39] 16..256 bytes, or zero if unknown
-  uint32_t pad                    : 16 {}; // [63:48]
+  uint32_t SupportsRDM            : 1 {};  // [48]
+  uint32_t pad                    : 15 {}; // [63:49]
 
   // This affects codegen, but it isn't machine state
   ProcessFeaturesHash ProcessFeatures {};

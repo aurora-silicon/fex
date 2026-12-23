@@ -11,7 +11,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 80
+    "BinaryCacheVersion": 83
   },
   "Comment": [
     "Verify vector bitwise fusion in DeadFlagCalculationEliminination::FoldVectorBitwise:",

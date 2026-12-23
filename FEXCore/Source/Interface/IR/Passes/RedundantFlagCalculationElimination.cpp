@@ -23,6 +23,7 @@ $end_info$
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <initializer_list>
 #include <utility>
 
 // Flag bit flags
@@ -340,8 +341,8 @@ private:
 
   ControlFlowGraph CFG;
   WorklistRing Worklist;
-  // FoldCandidate bits per block ID, from the last time that ProcessBlock went through the block
-  fextl::vector<uint16_t> BlockCandidates;
+  // BlockKinds per block ID, from the last time that ProcessBlock went through the block
+  fextl::vector<uint64_t> BlockCandidates;
   APFLGScratch Scratch;
   struct CSSCScratchData {
     fextl::vector<uint32_t> DeadStamp;
@@ -490,6 +491,7 @@ private:
     fextl::vector<SearchStep> Search;
     uint32_t Count = 0;
     uint32_t CurrentBlock = 0;
+    bool HasCompare = false; // in any block
   };
   NarrowScratch Narrow;
   void InitNarrowRegisters(const IRListView& CurrentIR);
@@ -870,66 +872,140 @@ static bool IsNonFaultingForDeadStore(IROps Op) {
   return OpTraits[Op] & TRAIT_NON_FAULTING;
 }
 
-// The folds below each walk all IR, but most blocks have nothing for them to change. ProcessBlock sees every op anyway, so it finds the
-// blocks that do. Each bit stands for ops that its fold can't do anything without. All values are local to a block, so an op in another
-// block never counts. A fold that learns a new pattern has to add the ops that the pattern needs here. The same goes for ops that come up
-// between ProcessBlock and the fold. An op that goes away in between only costs a walk that finds nothing.
-enum FoldCandidate : uint16_t {
-  // FoldVectorBitwise: an or/xor, a broadcast element to multiply by, a multiply to accumulate, an interleave, an inversion,
-  // or a compare that may be with zero.
-  FOLD_VECTOR_BITWISE = 1U << 0,
-  // FoldScalarZeroInsert: an insert into a vector, or a zero vector whose store can die.
-  FOLD_SCALAR_ZERO_INSERT = 1U << 1,
-  // FoldBitwiseExtrAndBitfield: a left or logical right shift, or an inversion, that feeds another op.
-  FOLD_BITFIELD = 1U << 2,
-  // FoldShiftedALU: a shift, or an addition of a value to itself, that feeds another op.
-  FOLD_SHIFTED_ALU = 1U << 3,
+// The folds below each walk all ops of a block, but most blocks have nothing for them to change. ProcessBlock sees every op anyway, so it
+// finds the blocks that do.
+//
+// Nearly every pattern joins two ops: one makes a value, and a later one uses it. All values are local to a block, so both are in the same
+// block, in this order. An op has the kinds of ops that patterns look for, and it wants the kinds that have to come after it in a pattern
+// that starts with it. ProcessBlock goes backwards. When it reaches an op it already knows the kinds that come after it.
+//
+// A fold that learns a new pattern has to add the ops that the pattern needs here. The same goes for ops that come up between ProcessBlock
+// and the fold. An op that goes away in between only costs a walk that finds nothing.
+enum OpKind : uint32_t {
+  // FoldVectorBitwise.
+  KIND_VECTOR_LOGIC = 1U << 0,
+  KIND_VECTOR_XOR = 1U << 1,
+  KIND_VECTOR_NOT_USER = 1U << 2,
+  KIND_VECTOR_MULTIPLY = 1U << 3,
+  KIND_VECTOR_ADD_SUB = 1U << 4,
+  KIND_VECTOR_COMPARE = 1U << 5,
+  KIND_VECTOR_ZIP = 1U << 6,
+  KIND_VECTOR_ZIP2 = 1U << 7,
+  // FoldBitwiseExtrAndBitfield.
+  KIND_SHIFT_LEFT = 1U << 8,
+  KIND_SHIFT_RIGHT = 1U << 9,
+  KIND_LOGICAL_SHIFT_RIGHT = 1U << 10,
+  KIND_AND = 1U << 11,
+  KIND_LOGIC = 1U << 12,
+  // FoldShiftedALU: takes a shifted operand.
+  KIND_SHIFT_USER = 1U << 13,
+  // SinkCarryInvert.
+  KIND_COND_JUMP = 1U << 14,
+
+  // The rest counts on its own.
+  // FoldScalarZeroInsert: an insert into a vector, or a zero that may be overwritten.
+  KIND_SCALAR_ZERO_INSERT = 1U << 15,
   // FoldSignExtendAndNarrowBfe: a bitfield extract.
-  FOLD_BFE = 1U << 4,
-  // SolveZeroAboveAcrossBlocks: an insert into a vector. Only the whole function's answer counts.
-  HAS_SCALAR_INSERT = 1U << 5,
-  // RemoveKnownZeroHighStores: a store that may set the upper half of a YMM register. Again for the whole function.
-  HAS_CONTEXT_STORE = 1U << 6,
-  // AtomicConstantFoldPass: an atomic operation. This is for the whole function too.
-  HAS_ATOMIC_FETCH = 1U << 7,
+  KIND_BFE = 1U << 16,
   // FoldCSSC: a selection.
-  FOLD_CSSC = 1U << 8,
+  KIND_SELECT = 1U << 17,
+  // SolveZeroAboveAcrossBlocks: an insert into a vector. Only the whole function's answer counts.
+  KIND_SCALAR_INSERT = 1U << 18,
+  // RemoveKnownZeroHighStores: a store that may set the upper half of a YMM register. Again for the whole function.
+  KIND_CONTEXT_STORE = 1U << 19,
+  // AtomicConstantFoldPass: an atomic operation. This is for the whole function too.
+  KIND_ATOMIC_FETCH = 1U << 20,
 };
 
-constexpr auto FoldCandidates = [] {
-  std::array<uint16_t, OP_LAST + 1> Ret {};
-  for (auto Op : {OP_VOR, OP_VXOR, OP_VDUPELEMENT, OP_VMUL, OP_VMULELEMENT, OP_VZIP, OP_VNOT, OP_VCMPEQ, OP_VCMPGT}) {
-    Ret[Op] |= FOLD_VECTOR_BITWISE;
-  }
-  for (auto Op : {OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT, OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT,
-                  OP_VFDIVSCALARINSERT, OP_VFSQRTSCALARINSERT, OP_VFTOFSCALARINSERT, OP_VFMINSCALARINSERT, OP_VFMAXSCALARINSERT,
-                  OP_VFRECPSCALARINSERT, OP_VFRSQRTSCALARINSERT, OP_VFTOISCALARINSERT, OP_VFCMPSCALARINSERT, OP_VFMLASCALARINSERT,
-                  OP_VFMLSSCALARINSERT, OP_VFNMLASCALARINSERT, OP_VFNMLSSCALARINSERT}) {
-    Ret[Op] |= FOLD_SCALAR_ZERO_INSERT | HAS_SCALAR_INSERT;
-  }
-  for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}) {
-    Ret[Op] |= FOLD_SCALAR_ZERO_INSERT;
-  }
-  for (auto Op : {OP_CONTEXTCLEAR, OP_STORECONTEXT, OP_STORECONTEXTPAIR}) {
-    Ret[Op] |= HAS_CONTEXT_STORE;
-  }
-  for (auto Op : {OP_ATOMICFETCHADD, OP_ATOMICFETCHSUB, OP_ATOMICFETCHAND, OP_ATOMICFETCHCLR, OP_ATOMICFETCHOR, OP_ATOMICFETCHXOR, OP_ATOMICSWAP}) {
-    Ret[Op] |= HAS_ATOMIC_FETCH;
-  }
-  for (auto Op : {OP_SELECT, OP_NZCVSELECT}) {
-    Ret[Op] |= FOLD_CSSC;
-  }
-  for (auto Op : {OP_LSHL, OP_LSHR, OP_NOT}) {
-    // FoldBitwiseExtrAndBitfield makes bitfield extracts, which FoldSignExtendAndNarrowBfe then looks at.
-    Ret[Op] |= FOLD_BITFIELD | FOLD_BFE;
-  }
-  for (auto Op : {OP_LSHL, OP_LSHR, OP_ASHR, OP_ROR}) {
-    // Only some additions count, ProcessBlock looks at them.
-    Ret[Op] |= FOLD_SHIFTED_ALU;
-  }
-  for (auto Op : {OP_BFE, OP_SBFE}) {
-    Ret[Op] |= FOLD_BFE;
-  }
+// What the ops of a block say about it: the kinds that it has in the lower half, and in the upper half the kinds that come after an op that
+// wants them.
+using BlockKinds = uint64_t;
+
+constexpr BlockKinds Wanted(uint32_t Kinds) {
+  return BlockKinds {Kinds} << 32;
+}
+
+// Adds an op in front of the ops that are in Kinds.
+constexpr BlockKinds AddInFront(BlockKinds Kinds, BlockKinds Op) {
+  return Kinds | (Op & (Kinds << 32 | UINT32_MAX));
+}
+
+constexpr BlockKinds FOLD_VECTOR_BITWISE = Wanted(KIND_VECTOR_LOGIC | KIND_VECTOR_XOR | KIND_VECTOR_NOT_USER | KIND_VECTOR_MULTIPLY |
+                                                  KIND_VECTOR_ADD_SUB | KIND_VECTOR_COMPARE | KIND_VECTOR_ZIP | KIND_VECTOR_ZIP2);
+constexpr BlockKinds FOLD_BITFIELD = Wanted(KIND_SHIFT_LEFT | KIND_SHIFT_RIGHT | KIND_LOGICAL_SHIFT_RIGHT | KIND_AND | KIND_LOGIC);
+constexpr BlockKinds FOLD_SHIFTED_ALU = Wanted(KIND_SHIFT_USER);
+constexpr BlockKinds FOLD_CARRY_INVERT = Wanted(KIND_COND_JUMP);
+// FoldBitwiseExtrAndBitfield makes bitfield extracts, which FoldSignExtendAndNarrowBfe then looks at.
+constexpr BlockKinds FOLD_BFE = KIND_BFE | FOLD_BITFIELD;
+
+constexpr auto OpKinds = [] {
+  std::array<BlockKinds, OP_LAST + 1> Ret {};
+  auto Are = [&](std::initializer_list<IROps> Ops, uint32_t Kinds) {
+    for (auto Op : Ops) {
+      Ret[Op] |= Kinds;
+    }
+  };
+  auto Want = [&](std::initializer_list<IROps> Ops, uint32_t Kinds) {
+    for (auto Op : Ops) {
+      Ret[Op] |= Wanted(Kinds);
+    }
+  };
+
+  // Selects, absolute differences and three-way operations end in an or/xor. A select also has a VAND, but never without one of these.
+  Are({OP_VOR, OP_VXOR}, KIND_VECTOR_LOGIC);
+  Want({OP_VUQSUB, OP_VANDN, OP_VNOT, OP_VXOR}, KIND_VECTOR_LOGIC);
+  // An xor with a value that is equal to itself is an inversion.
+  Are({OP_VXOR}, KIND_VECTOR_XOR);
+  Want({OP_VCMPEQ}, KIND_VECTOR_XOR);
+  // Inverted operands.
+  Are({OP_VAND, OP_VBSL, OP_VNOT}, KIND_VECTOR_NOT_USER);
+  Want({OP_VNOT}, KIND_VECTOR_NOT_USER);
+  // Multiplies by one element.
+  Are({OP_VFMUL, OP_VFMLA, OP_VFNMLA, OP_VFMLS, OP_VFNMLS, OP_VMUL}, KIND_VECTOR_MULTIPLY);
+  Want({OP_VDUPELEMENT}, KIND_VECTOR_MULTIPLY);
+  // Integer multiply-add.
+  Are({OP_VADD, OP_VSUB}, KIND_VECTOR_ADD_SUB);
+  Want({OP_VMUL, OP_VMULELEMENT}, KIND_VECTOR_ADD_SUB);
+  // Compares with zero.
+  Are({OP_VCMPEQ, OP_VCMPGT}, KIND_VECTOR_COMPARE);
+  Want({OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}, KIND_VECTOR_COMPARE);
+  // Interleaves that join the halves of products, or that narrow in three rounds.
+  Are({OP_VZIP, OP_VZIP2}, KIND_VECTOR_ZIP);
+  Want({OP_VMUL, OP_VUMULL, OP_VSMULL}, KIND_VECTOR_ZIP);
+  Are({OP_VZIP2}, KIND_VECTOR_ZIP2);
+  Want({OP_VZIP}, KIND_VECTOR_ZIP2);
+
+  // Bitfield extracts from two shifts, or from a shift and a mask.
+  Are({OP_LSHR, OP_ASHR}, KIND_SHIFT_RIGHT);
+  Want({OP_LSHL}, KIND_SHIFT_RIGHT);
+  Are({OP_LSHR}, KIND_LOGICAL_SHIFT_RIGHT);
+  Want({OP_AND}, KIND_LOGICAL_SHIFT_RIGHT);
+  Are({OP_AND}, KIND_AND);
+  Want({OP_LSHR}, KIND_AND);
+  // Extracts from a pair of registers have shifts in both directions. The other order is above.
+  Are({OP_LSHL}, KIND_SHIFT_LEFT);
+  Want({OP_LSHR}, KIND_SHIFT_LEFT);
+  // Inverted operands.
+  Are({OP_AND, OP_OR, OP_XOR}, KIND_LOGIC);
+  Want({OP_NOT}, KIND_LOGIC);
+
+  // An addition of a value to itself is a shift too, ProcessBlock looks at those.
+  Are({OP_ADD, OP_SUB, OP_AND, OP_OR, OP_XOR, OP_ORNROR, OP_XORNSHIFT}, KIND_SHIFT_USER);
+  Want({OP_LSHL, OP_LSHR, OP_ASHR, OP_ROR}, KIND_SHIFT_USER);
+
+  Are({OP_CONDJUMP}, KIND_COND_JUMP);
+  Want({OP_CARRYINVERT}, KIND_COND_JUMP);
+
+  Are({OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT, OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT, OP_VFDIVSCALARINSERT,
+       OP_VFSQRTSCALARINSERT, OP_VFTOFSCALARINSERT, OP_VFMINSCALARINSERT, OP_VFMAXSCALARINSERT, OP_VFRECPSCALARINSERT, OP_VFRSQRTSCALARINSERT,
+       OP_VFTOISCALARINSERT, OP_VFCMPSCALARINSERT, OP_VFMLASCALARINSERT, OP_VFMLSSCALARINSERT, OP_VFNMLASCALARINSERT, OP_VFNMLSSCALARINSERT},
+      KIND_SCALAR_ZERO_INSERT | KIND_SCALAR_INSERT);
+  Are({OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}, KIND_SCALAR_ZERO_INSERT);
+  Are({OP_BFE, OP_SBFE}, KIND_BFE);
+  Are({OP_SELECT, OP_NZCVSELECT}, KIND_SELECT);
+  Are({OP_CONTEXTCLEAR, OP_STORECONTEXT, OP_STORECONTEXTPAIR}, KIND_CONTEXT_STORE);
+  Are({OP_ATOMICFETCHADD, OP_ATOMICFETCHSUB, OP_ATOMICFETCHAND, OP_ATOMICFETCHCLR, OP_ATOMICFETCHOR, OP_ATOMICFETCHXOR, OP_ATOMICSWAP},
+      KIND_ATOMIC_FETCH);
   return Ret;
 }();
 
@@ -1276,6 +1352,7 @@ void DeadFlagCalculationEliminination::InitNarrowRegisters(const IRListView& Cur
     Narrow.LoadsBeforeFault.resize(Count);
   }
   Narrow.Count = Count;
+  Narrow.HasCompare = false;
   Narrow.Blocks.assign(CFG.BlockMap.size(), {});
 }
 
@@ -1856,6 +1933,10 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
   // successor block that actually needs FLAG_C so the hot path executes zero `cfinv` ops.
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    if (!(BlockCandidates[BlockIROp->ID] & FOLD_CARRY_INVERT)) {
+      continue;
+    }
+
     auto CodeLast = CurrentIR.at(BlockIROp->Last);
     --CodeLast;
 
@@ -1913,6 +1994,8 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
     IREmit->Remove(CarryInvNode);
     IREmit->SetWriteCursor(CurrentIR.GetNode(LiveTargetBlock->Begin));
     IREmit->_CarryInvert();
+    // It can go on from there.
+    BlockCandidates[LiveTargetBlock->ID] |= FOLD_CARRY_INVERT;
   }
 }
 
@@ -2548,7 +2631,7 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
 
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
-    if (!(BlockCandidates[BlockIROp->ID] & FOLD_CSSC)) {
+    if (!(BlockCandidates[BlockIROp->ID] & KIND_SELECT)) {
       continue;
     }
 
@@ -4017,6 +4100,21 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
   }
 }
 
+// x + x is x << 1. FoldShiftedALU takes the same value twice, or two loads of one register.
+static bool IsAddToItself(const IRListView& CurrentIR, const IROp_Header* IROp) {
+  if (IROp->Args[0] == IROp->Args[1]) {
+    return true;
+  }
+  const auto* Src1 = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
+  const auto* Src2 = CurrentIR.GetOp<IROp_Header>(IROp->Args[1]);
+  if (Src1->Op != OP_LOADREGISTER || Src2->Op != OP_LOADREGISTER) {
+    return false;
+  }
+  const auto* Load1 = Src1->C<IROp_LoadRegister>();
+  const auto* Load2 = Src2->C<IROp_LoadRegister>();
+  return Load1->Class == Load2->Class && Load1->Reg == Load2->Reg;
+}
+
 /**
  * @brief This pass removes dead code locally.
  */
@@ -4058,8 +4156,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   Ref LastKeptAPFLG = nullptr;
   uint32_t LastKeptAPFLGLivePA = 0;
 
-  // FoldCandidate bits of the ops that stay
-  uint16_t Candidates = 0;
+  // About the ops that stay
+  BlockKinds Candidates = 0;
 
   // Iterate the block in reverse
   while (true) {
@@ -4219,6 +4317,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           }
           if (!Eliminated && (IROp->Op == OP_SUBNZCV || IROp->Op == OP_ADDNZCV) && IROp->Size < OpSize::i32Bit && Narrow.Count) {
             Narrow.Blocks[BlockIROp->ID].HasCompare = true;
+            Narrow.HasCompare = true;
           }
         }
 
@@ -4243,14 +4342,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         if (!Eliminated && (OpTraits[IROp->Op] & TRAIT_ADD_SUB)) {
           FoldNegImmAddSub<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp, LiveFlags);
 
-          if (IROp->Op == OP_ADD && !(Candidates & FOLD_SHIFTED_ALU)) {
-            // x + x is x << 1. MatchShiftOp takes the same value twice, or two loads of one register.
-            const auto Src1 = IROp->Args[0];
-            const auto Src2 = IROp->Args[1];
-            if (Src1 == Src2 ||
-                (CurrentIR.GetOp<IROp_Header>(Src2)->Op == OP_LOADREGISTER && CurrentIR.GetOp<IROp_Header>(Src1)->Op == OP_LOADREGISTER)) {
-              Candidates |= FOLD_SHIFTED_ALU;
-            }
+          if (IROp->Op == OP_ADD && (Candidates & KIND_SHIFT_USER) && IsAddToItself(CurrentIR, IROp)) {
+            Candidates |= FOLD_SHIFTED_ALU;
           }
         }
       }
@@ -4264,7 +4357,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
     // The code above can replace the op, so this has to come after it.
     if (!kDryRun && !Eliminated) {
-      Candidates |= FoldCandidates[IROp->Op];
+      Candidates = AddInFront(Candidates, OpKinds[IROp->Op]);
     }
 
     // Iterate in reverse
@@ -5266,7 +5359,7 @@ bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
   }
 
   for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
-    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & FOLD_SCALAR_ZERO_INSERT)) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & KIND_SCALAR_ZERO_INSERT)) {
       continue;
     }
 
@@ -6578,8 +6671,18 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
 
   CurrentIR = IREmit->ViewIR();
 
+  BlockKinds AllCandidates = 0;
+  for (const BlockKinds Candidates : BlockCandidates) {
+    AllCandidates |= Candidates;
+  }
+  HasScalarInsert = AllCandidates & KIND_SCALAR_INSERT;
+  HasContextStore = AllCandidates & KIND_CONTEXT_STORE;
+  CurrentIR.GetHeader()->HasAtomicFetch = (AllCandidates & KIND_ATOMIC_FETCH) != 0;
+
   if (!SingleBlockNoSelfEdge) {
-    SinkCarryInvert(IREmit, CurrentIR, CFG);
+    if (AllCandidates & FOLD_CARRY_INVERT) {
+      SinkCarryInvert(IREmit, CurrentIR, CFG);
+    }
 
     // Fold compares into branches now that we're otherwise optimized. This needs
     // to run after eliminating carries etc and it needs the global flag metadata.
@@ -6604,31 +6707,30 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     }
   }
 
-  if (CurrentIR.GetHeader()->NarrowFlags) {
+  if (CurrentIR.GetHeader()->NarrowFlags && Narrow.HasCompare) {
     InlineNarrowConstants(IREmit, CurrentIR);
   }
 
-  if (CSSC) {
+  if (CSSC && (AllCandidates & KIND_SELECT)) {
     FoldCSSC(IREmit, CurrentIR, CFG);
   }
-
-  uint16_t AllCandidates = 0;
-  for (const uint16_t Candidates : BlockCandidates) {
-    AllCandidates |= Candidates;
+  if (AllCandidates & FOLD_VECTOR_BITWISE) {
+    FoldVectorBitwise(IREmit, CurrentIR);
   }
-  HasScalarInsert = AllCandidates & HAS_SCALAR_INSERT;
-  HasContextStore = AllCandidates & HAS_CONTEXT_STORE;
-  CurrentIR.GetHeader()->HasAtomicFetch = (AllCandidates & HAS_ATOMIC_FETCH) != 0;
-
-  FoldVectorBitwise(IREmit, CurrentIR);
-  if (!SVE256) {
+  if (!SVE256 && (AllCandidates & KIND_SCALAR_ZERO_INSERT)) {
     if (FoldScalarZeroInsert(IREmit, CurrentIR, SingleBlockNoSelfEdge ? nullptr : &CFG)) {
       ForwardScalarInserts(IREmit);
     }
   }
-  FoldBitwiseExtrAndBitfield(IREmit, CurrentIR);
-  FoldShiftedALU(IREmit, CurrentIR);
-  FoldSignExtendAndNarrowBfe(IREmit, CurrentIR);
+  if (AllCandidates & FOLD_BITFIELD) {
+    FoldBitwiseExtrAndBitfield(IREmit, CurrentIR);
+  }
+  if (AllCandidates & FOLD_SHIFTED_ALU) {
+    FoldShiftedALU(IREmit, CurrentIR);
+  }
+  if (AllCandidates & FOLD_BFE) {
+    FoldSignExtendAndNarrowBfe(IREmit, CurrentIR);
+  }
 
   // The parity optimization works on the deferred raw PF, which APFLG
   // replaces with NZCV bit 26.

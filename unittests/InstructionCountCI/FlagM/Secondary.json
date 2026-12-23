@@ -12,7 +12,7 @@
       "AFP",
       "CSSC"
     ],
-    "BinaryCacheVersion": 80
+    "BinaryCacheVersion": 83
   },
   "Instructions": {
     "ucomiss xmm0, xmm1": {
