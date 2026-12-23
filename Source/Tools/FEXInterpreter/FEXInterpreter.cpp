@@ -688,10 +688,10 @@ int main(int argc, char** argv, char** const envp) {
   SyscallHandler->DeserializeSeccompFD(ParentThread, FEXSeccompFD);
 
   // Load VDSO in to memory prior to mapping our ELFs.
-  auto VDSOMapping = FEX::VDSO::LoadVDSOThunks(ParentThread->Thread, Loader.Is64BitMode(), SyscallHandler.get());
+  auto VDSOMapping = FEX::VDSO::LoadVDSO(ParentThread->Thread, Loader.Is64BitMode(), SyscallHandler.get());
 
   // Pass in our VDSO thunks
-  ThunkHandler->AppendThunkDefinitions(FEX::VDSO::GetVDSOThunkDefinitions(Loader.Is64BitMode()));
+  ThunkHandler->AppendThunkDefinitions(FEX::VDSO::GetVDSOThunkDefinitions());
   SignalDelegation->SetVDSOSymbols();
 
   {
@@ -713,11 +713,6 @@ int main(int argc, char** argv, char** const envp) {
     // Request code cache generation, from the FEXServer if there is one
     if (FEXServerClient::GetServerFD() != -1) {
       FEXServerClient::PopulateCodeCache(FEXServerClient::GetServerFD(), Loader.GetMainElfFD(), FEXCore::Config::Get_MULTIBLOCK());
-    }
-
-    if (VDSOMapping) {
-      // Finalize code cache for libVDSO-guest.so. This needs to be done explicitly since VDSO doesn't use LoadLib.
-      SyscallHandler->TriggerGuestLibWrapperCodeCacheLoad(*ParentThread->Thread, reinterpret_cast<uintptr_t>(VDSOMapping.VDSOBase));
     }
   }
 

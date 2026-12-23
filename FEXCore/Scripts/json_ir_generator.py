@@ -524,6 +524,7 @@ def print_ir_hassideeffects():
         ("LoweredX87", "bool"),
         ("AccessesGuestMemory", "bool"),
         ("KeepUnused", "bool"),
+        ("CodeMayChange", "bool"),
         ("TiedSource", "int8_t"),
     ]:
         output_file.write(

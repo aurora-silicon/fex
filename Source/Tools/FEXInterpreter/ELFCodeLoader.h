@@ -546,8 +546,7 @@ public:
     // r--p 0002c000 00:2a 22                         /tmp/.FEXMount178532-oiFrTF/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 7fffff6f9000-7fffff6fa000
     // ---p 00000000 00:00 0 7fffff6fa000-7fffff6fe000 rw-p 00037000 00:2a 22
     // /tmp/.FEXMount178532-oiFrTF/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 7fffff7fe000-7fffffffe000 rw-p 00000000 00:00 0 7fffffffe000-7ffffffff000
-    // r--p 00000000 08:82 7082611                    /usr/share/fex-emu/GuestThunks/libVDSO-guest.so 7ffffffff000-800000000000 rw-p
-    // 00000000 00:00 0
+    // r-xp 00000000 00:00 0                          [vdso]
     uint64_t ELFLoadHint = 0;
 
     if (!MainElf.InterpreterElf.empty()) {
@@ -676,31 +675,10 @@ public:
     } else {
       AuxVariables.emplace_back(auxv_t {4, 0x20}); // AT_PHENT
 
-      auto VSyscallEntry = FEX::VDSO::GetVSyscallEntry(VDSOBase);
-      if (!VSyscallEntry) [[unlikely]] {
-        // If the VDSO thunk doesn't exist then we might not have a vsyscall entry.
-        // Newer glibc requires vsyscall to exist now. So let's allocate a buffer and stick a vsyscall in to it.
-        auto VSyscallPage =
-          Handler->GuestMmap(Thread, nullptr, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-        if (FEX::HLE::HasSyscallError(VSyscallPage)) {
-          LogMan::Msg::EFmt("Failed to allocate 32-bit vsyscall page");
-          return false;
-        }
-        constexpr static uint8_t VSyscallCode[] = {
-          0xcd, 0x80, // int 0x80
-          0xc3,       // ret
-        };
-        memcpy(VSyscallPage, VSyscallCode, sizeof(VSyscallCode));
-        mprotect(VSyscallPage, FEXCore::Utils::FEX_PAGE_SIZE, PROT_READ);
-        VSyscallEntry = reinterpret_cast<uint64_t>(VSyscallPage);
-      }
-
-      AuxVariables.emplace_back(auxv_t {32, VSyscallEntry}); // AT_SYSINFO - Entry point to syscall
+      AuxVariables.emplace_back(auxv_t {32, FEX::VDSO::GetVSyscallEntry(VDSOBase)}); // AT_SYSINFO - Entry point to syscall
     }
 
-    if (VDSOBase) {
-      AuxVariables.emplace_back(auxv_t {33, reinterpret_cast<uint64_t>(VDSOBase)}); // AT_SYSINFO_EHDR - Address of the start of VDSO
-    }
+    AuxVariables.emplace_back(auxv_t {33, reinterpret_cast<uint64_t>(VDSOBase)}); // AT_SYSINFO_EHDR - Address of the start of VDSO
 
     AuxVariables.emplace_back(auxv_t {3, MainElfBase + MainElf.ehdr.e_phoff}); // Program header
     AuxVariables.emplace_back(auxv_t {7, InterpeterElfBase});                  // AT_BASE - Interpreter address

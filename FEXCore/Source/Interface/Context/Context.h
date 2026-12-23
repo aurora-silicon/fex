@@ -163,6 +163,8 @@ public:
     uint64_t RIP {};
     // The host carry is the inverse of CF.
     bool CarryInverted {true};
+    // Some guest state is only stored at the end of the block.
+    bool PendingState {false};
   };
   [[nodiscard]]
   GuestInstructionInfo GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const;
@@ -171,6 +173,7 @@ public:
   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+  bool HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs, uint64_t PSTATE) override;
@@ -245,6 +248,8 @@ public:
   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
   bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped = true) override;
+  void CountCodeDrop() override;
+  bool SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) override;
   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
     return CodeInvalidationMutex;
   }
@@ -402,6 +407,9 @@ public:
   // Isolate on its own 128-byte cache line (Apple Silicon / ARM64) to avoid
   // false sharing with adjacent fields and EntryCompileLocks[0..30].
   alignas(128) FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
+  // How often translated code was dropped because the guest code changed. Only written with the mutex held. See SerializeThread.
+  // Not on the cache line of the mutex, which every compile writes to: each CPUID reads this.
+  alignas(128) std::atomic<uint64_t> CodeDrops {};
   // Taken while compiling a guest entry, by hash of its RIP. See CompileBlockLocked.
   alignas(128) std::array<FEXCore::Utils::WritePriorityMutex::Mutex, 1024> EntryCompileLocks {};
 
@@ -423,6 +431,7 @@ public:
   ContextImpl(const FEXCore::HostFeatures& Features);
 
   static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  static void SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame);
 
   // This is used as a replacement for the SMC writes in the mono callsite backpatcher that avoids atomic operations
   // (safe as the invalidation mutex is locked) and manually invalidates the modified range. Allowing SMC to be detected

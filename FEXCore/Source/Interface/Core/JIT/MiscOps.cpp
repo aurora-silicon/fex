@@ -43,7 +43,7 @@ DEF_OP(GuestOpcode) {
   auto Op = IROp->C<IR::IROp_GuestOpcode>();
   // metadata
   DebugData->GuestOpcodes.push_back(
-    {static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Op->CarryInverted});
+    {static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Op->CarryInverted, Op->PendingState});
 }
 
 DEF_OP(Fence) {

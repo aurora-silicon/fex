@@ -118,6 +118,20 @@ private:
   fextl::vector<uint32_t> BlockOrder;
   fextl::vector<uint8_t> IsBackEdgeTarget;
 
+  // Blocks the decoder made for a guest address start a guest instruction: they carry its offset, or are the entry block.
+  // Emit the pending interrupt check at every entry point (covering inter-multiblock edges and call returns) and at every
+  // intra-multiblock back-edge target (covering all loops, including self-loops and irreducible loops), while skipping
+  // forward-only internal blocks where execution reaches an exit or back-edge in bounded instructions. Blocks inside an
+  // instruction, like a REP loop, have neither, so that loop finishes first.
+  bool StartsWithInterruptCheck(const IR::IROp_CodeBlock* Block) const {
+    return Block->EntryPoint || (Block->GuestEntryOffset != 0 && IsBackEdgeTarget[Block->ID]);
+  }
+
+  // Used by ClearPendingStateBeforeStores
+  fextl::vector<const IR::IROp_CodeBlock*> OrderedBlocks;
+  fextl::vector<uint8_t> StoresBeforeCheck;
+  void ClearPendingStateBeforeStores();
+
   ARMEmitter::BiDirectionalLabel* JumpTarget(IR::OrderedNodeWrapper Node) {
     auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
     return &JumpTargets[Block->ID];

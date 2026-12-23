@@ -557,6 +557,12 @@ struct CpuStateFrame {
   // Per-thread 1-bit rotating victim byte offset (0 or sizeof(LookupCacheEntry) = 16)
   // for lockless 2-way L1 refills in the dispatcher.
   uint8_t L1VictimOffset {};
+
+  // See ContextImpl::SerializeThread. At the end, so that the offsets of the other members stay the same.
+  uint64_t SeenCodeDrops {};
+  uint64_t CodeDropsPointer {};
+  // Where blocks that end with BranchHint::Serialize go
+  uint64_t DispatcherSerialize {};
 };
 static_assert(offsetof(CpuStateFrame, AFPActive) <= 4095, "AFPActive must fit 12-bit unsigned byte offset");
 static_assert(offsetof(CpuStateFrame, L1VictimOffset) <= 4095, "L1VictimOffset must fit 12-bit unsigned byte offset");

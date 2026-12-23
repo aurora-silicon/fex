@@ -1246,13 +1246,26 @@ public:
     _StoreContext(Size, Class, Value, Offset);
   }
 
-  // Call this before each guest instruction. Mark is false if the instruction can't fault.
-  void StartGuestInstruction(uint64_t Offset, bool Mark) {
+  // Call this before each guest instruction. Mark is false if the instruction can't fault. LeaveAtOnce: see LeaveBlockAtOnce.
+  void StartGuestInstruction(uint64_t Offset, bool Mark, bool LeaveAtOnce = false) {
     GuestInstruction.Offset = Offset;
+    GuestInstruction.LeaveAtOnce = LeaveAtOnce;
+    GuestInstruction.Op = nullptr;
     if (Mark) {
       MarkGuestInstruction();
     } else {
       GuestInstruction.Mark = InstructionMark::None;
+    }
+  }
+
+  // If an instruction changes code that can run before the block ends, the block has to be left right there, even if that loses state that
+  // isn't in the context yet. The fault handler finds that out from the first address that faults. Use this for instructions where it
+  // can't: ones that store more than 32 bytes, or not from the lowest address up.
+  void LeaveBlockAtOnce() {
+    GuestInstruction.LeaveAtOnce = true;
+    if (GuestInstruction.Op) {
+      GuestInstruction.Op->LeaveAtOnce = true;
+      GuestInstruction.Op->PendingState = false;
     }
   }
 
@@ -1279,10 +1292,7 @@ public:
     uint64_t Mask = ~0ULL;
 
     if (SRAOnly) {
-      const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
-      const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
-
-      Mask &= (GPRMask | FPRMask);
+      Mask &= StaticRegisterMask();
       Bits &= Mask;
 
       // A signal frame gets DF from the context, and if the handler changes RIP, the code after it runs with DF from the frame. Writes of DF are
@@ -1440,15 +1450,30 @@ private:
   struct {
     uint64_t Offset {};
     InstructionMark Mark {InstructionMark::NoInstruction};
+    // See LeaveBlockAtOnce
+    bool LeaveAtOnce {};
+    // The last IROp_GuestOpcode of the instruction
+    IROp_GuestOpcode* Op {};
   } GuestInstruction;
 
   InstructionMark CarryMark() const {
     return CFInverted ? InstructionMark::CarryInverted : InstructionMark::CarryNotInverted;
   }
 
+  // The part of the register cache that is written back before every instruction.
+  static constexpr uint64_t StaticRegisterMask() {
+    const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
+    const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
+    return GPRMask | FPRMask;
+  }
+
   [[gnu::noinline]] void MarkGuestInstruction() {
     GuestInstruction.Mark = CarryMark();
-    _GuestOpcode(GuestInstruction.Offset, CFInverted);
+    // Upper halves of YMM registers, MMX registers and FS and GS bases stay in the cache until the end of the block. X87StackOptimization
+    // does the same with the x87 stack, and adds that to the mark.
+    const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
+    CurrentHeader->HasPendingState |= PendingState;
+    GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce).first;
   }
 
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);

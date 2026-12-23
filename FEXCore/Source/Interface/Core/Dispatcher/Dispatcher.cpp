@@ -1048,6 +1048,51 @@ void Dispatcher::EmitDispatcher() {
     EmitL1Lookup();
   }
 
+  // Sets TMP1 to zero if no code was dropped since the thread last serialized. Clobbers TMP2.
+  auto EmitCompareCodeDrops = [&]() {
+    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, CodeDropsPointer));
+    ldr(TMP1, TMP1, 0);
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, SeenCodeDrops));
+    sub(TMP1, TMP1, TMP2);
+  };
+
+  // This and the next one expect the guest state like LoopTop: static registers in place, RIP in the context.
+  ARMEmitter::BackwardLabel CodeWasDropped;
+  {
+    (void)Bind(&CodeWasDropped);
+
+    // Emptying the stack can free and allocate memory on Windows. The guard keeps Wine from calling back into FEX for that.
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+
+      mov(ARMEmitter::XReg::x0, STATE);
+      LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, reinterpret_cast<uintptr_t>(&Context::ContextImpl::SerializeThreadFromJit));
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<void, void*>(ARMEmitter::Reg::r1);
+      } else {
+        blr(ARMEmitter::Reg::r1);
+      }
+
+      FillStaticRegs();
+    });
+
+    (void)b(&LoopTop);
+  }
+
+  {
+    // Blocks that end with a serializing instruction come here, except for CPUID. See ContextImpl::SerializeThread.
+    SerializeHandlerAddress = GetCursorAddress<uint64_t>();
+
+    // Everything before it is done, and links that other threads changed are seen from here on.
+    dmb(ARMEmitter::BarrierScope::ISH);
+    isb();
+
+    EmitCompareCodeDrops();
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &CodeWasDropped);
+
+    EmitL1Lookup();
+  }
+
   {
     // All dynamic and static registers are spilled coming in to this handler.
     // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
@@ -1104,6 +1149,10 @@ void Dispatcher::EmitDispatcher() {
     mov(ARMEmitter::Size::i32Bit, RCXReg, Res1);
     ubfx(ARMEmitter::Size::i64Bit, RBXReg, Res0, 32, 32);
     ubfx(ARMEmitter::Size::i64Bit, RDXReg, Res1, 32, 32);
+
+    // CPUID also serializes
+    EmitCompareCodeDrops();
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &CodeWasDropped);
 
     EmitL1Lookup();
 
@@ -3284,6 +3333,11 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
 }
 
 void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) {
+  Thread->CurrentFrame->DispatcherSerialize = SerializeHandlerAddress;
+  Thread->CurrentFrame->CodeDropsPointer = reinterpret_cast<uint64_t>(&CTX->CodeDrops);
+  // Its call-return stack is still empty
+  Thread->CurrentFrame->SeenCodeDrops = CTX->CodeDrops.load(std::memory_order_acquire);
+
   // Setup dispatcher specific pointers that need to be accessed from JIT code
   {
     auto& Ptrs = Thread->CurrentFrame->Pointers;

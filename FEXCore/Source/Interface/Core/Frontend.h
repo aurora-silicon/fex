@@ -243,6 +243,10 @@ public:
     fextl::set<uint64_t> EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
+    // The last call or jump that is translated together with code that isn't between it and the end of the block's address range: a small
+    // function or a retpoline. 0 if there is none. If an instruction changes such code, its address doesn't show that this code runs next,
+    // so all instructions up to here have to leave the block at once if they change code.
+    uint64_t LastFoldedBranch {};
   };
 
   Decoder(FEXCore::Core::InternalThreadState* Thread);
