@@ -47,6 +47,7 @@ class BoundedSyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
   uint64_t ExecBase {};
   uint64_t ExecSize {};
+  std::vector<FEXCore::Core::InternalThreadState*> OtherThreads;
 
   void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
 
@@ -66,6 +67,9 @@ public:
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection(CTX->CodeInvalidationMutex, Thread);
     CTX->InvalidateCodeBuffersCodeRange(Start, Length);
     CTX->InvalidateThreadCachedCodeRange(Thread, Start, Length);
+    for (auto* Other : OtherThreads) {
+      CTX->InvalidateThreadCachedCodeRange(Other, Start, Length);
+    }
   }
 };
 
@@ -80,7 +84,7 @@ struct CallReturnNopTestEnv {
   size_t TotalMapSize {};
   DisasmCapture Capture;
 
-  CallReturnNopTestEnv() {
+  explicit CallReturnNopTestEnv(size_t MinCodeSize = 0) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -96,7 +100,7 @@ struct CallReturnNopTestEnv {
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
 
-    PageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    PageSize = std::max(static_cast<size_t>(sysconf(_SC_PAGESIZE)), MinCodeSize);
     REQUIRE(PageSize >= 4096);
     TotalMapSize = PageSize * 2;
 
@@ -123,6 +127,9 @@ struct CallReturnNopTestEnv {
   }
 
   ~CallReturnNopTestEnv() {
+    for (auto* Other : SyscallHandler.OtherThreads) {
+      CTX->DestroyThread(Other);
+    }
     if (Thread) {
       CTX->DestroyThread(Thread);
     }
@@ -160,6 +167,10 @@ struct CallReturnNopTestEnv {
     const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
     CTX->CompileRIPCount(Thread, GuestRIP, 0);
     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  }
+
+  FEXCore::Core::InternalThreadState* AddThread() {
+    return SyscallHandler.OtherThreads.emplace_back(CTX->CreateThread(&Thread->CurrentFrame->State));
   }
 
   bool HasBlockAt(uint64_t GuestRIP) const {
@@ -491,6 +502,36 @@ TEST_CASE("CallReturnNopPadding - the cases of a switch join the multiblock once
   CHECK_FALSE(Env.HasBlockAt(Base + 0x050));
 }
 
+TEST_CASE("CallReturnNopPadding - all threads leave the old code of a case once it is part of the multiblock") {
+  constexpr size_t OTHER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE;
+  CallReturnNopTestEnv Env {OTHER_PAGE * 2};
+  Env.ResetCodeBuffer();
+  // cmp eax, 1; ja +0x3b (0x040); lea rcx, [rip + 0x54] (0x060); movsxd rax, dword [rcx + rax*4]; add rax, rcx; jmp rax
+  Env.WriteBytes(
+    0x000, {0x83, 0xF8, 0x01, 0x77, 0x3B, 0x48, 0x8D, 0x0D, 0x54, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xC8, 0xFF, 0xE0});
+  Env.WriteBytes(0x020, {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});      // case 0
+  Env.WriteBytes(OTHER_PAGE, {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3}); // case 1, on another page than the switch
+  Env.WriteBytes(0x040, {0xC3});                                    // default
+  Env.WriteBytes(0x060, {0xC0, 0xFF, 0xFF, 0xFF, 0xA0, 0x0F, 0x00, 0x00});
+  REQUIRE(Env.CompileAt(0x000) != 0);
+
+  // The other thread enters case 1 first and gets code for it.
+  const uint64_t Case = reinterpret_cast<uint64_t>(Env.CodeBuf + OTHER_PAGE);
+  auto* Other = Env.AddThread();
+  Env.CTX->CompileRIPCount(Other, Case, 0);
+  const auto OldCode = Other->LookupCache->FindBlock(Other, Case);
+  REQUIRE(OldCode != 0);
+
+  // This one enters the last case that is left, which translates the function again.
+  REQUIRE(Env.CompileWithoutCapture(0x020) != 0);
+  REQUIRE(Env.HasEntryPointAt(Case));
+
+  const auto NewCode = Env.Thread->LookupCache->FindBlock(Env.Thread, Case);
+  CHECK(NewCode != 0);
+  CHECK(NewCode != OldCode);
+  CHECK(Other->LookupCache->FindBlock(Other, Case) == NewCode);
+}
+
 TEST_CASE("SwitchProfile - a switch gets hot once several different cases were entered") {
   using FEXCore::Frontend::SwitchProfile;
   using State = SwitchProfile::State;
@@ -513,7 +554,8 @@ TEST_CASE("SwitchProfile - a switch gets hot once several different cases were e
   const auto Hot = Profile.Enter(0x1000 + SwitchProfile::HOT_CASES * 0x10);
   REQUIRE(Hot);
   CHECK(Hot->Entry == 0x500);
-  CHECK(Hot->JumpPC == 0x520);
+  CHECK(Hot->Begin == 0x520);
+  CHECK(Hot->End == 0x1000 + (SwitchProfile::HOT_CASES + 2) * 0x10 + 1);
   CHECK(Profile.Find(0x8000) == State::Hot);
   // Only once
   CHECK_FALSE(Profile.Enter(0x1000 + (SwitchProfile::HOT_CASES + 1) * 0x10));
@@ -522,6 +564,14 @@ TEST_CASE("SwitchProfile - a switch gets hot once several different cases were e
   Profile.Add(0x9000, 0x600, 0x620, std::array<uint64_t, 3> {0x3000, 0x3010, 0x3000});
   CHECK_FALSE(Profile.Enter(0x3010));
   CHECK(Profile.Enter(0x3000));
+
+  // Compilers also put cases in front of the jump.
+  Profile.Add(0xB000, 0x3F00, 0x4020, std::array<uint64_t, 2> {0x4010, 0x4000});
+  CHECK_FALSE(Profile.Enter(0x4000));
+  const auto Before = Profile.Enter(0x4010);
+  REQUIRE(Before);
+  CHECK(Before->Begin == 0x4000);
+  CHECK(Before->End == 0x4021);
 
   // Without cases in reach there is nothing to wait for.
   Profile.Add(0xA000, 0x700, 0x720, {});

@@ -33,10 +33,12 @@ public:
     Hot,
   };
 
-  // Where to translate again: the entry of the multiblock that had the switch first, and the switch's jump.
   struct HotSwitch {
+    // Where to translate again: the entry of the multiblock that had the switch first.
     uint64_t Entry;
-    uint64_t JumpPC;
+    // What to drop before: the switch's jump and the start of each case. The cases that were entered have code of their own there.
+    uint64_t Begin;
+    uint64_t End;
   };
 
   State Find(uint64_t Table) {
@@ -56,7 +58,8 @@ public:
       Different += Cases.insert_or_assign(Case, Table).second;
     }
     if (Different) {
-      Tables.insert_or_assign(Table, Switch {Entry, JumpPC, std::min(Different, HOT_CASES)});
+      const auto [First, Last] = std::ranges::minmax(TableCases);
+      Tables.insert_or_assign(Table, Switch {{Entry, std::min(First, JumpPC), std::max(Last, JumpPC) + 1}, std::min(Different, HOT_CASES)});
     }
   }
 
@@ -72,13 +75,12 @@ public:
     if (Table == Tables.end() || !Table->second.CasesLeft || --Table->second.CasesLeft) {
       return std::nullopt;
     }
-    return HotSwitch {Table->second.Entry, Table->second.JumpPC};
+    return Table->second.Hot;
   }
 
 private:
   struct Switch {
-    uint64_t Entry;
-    uint64_t JumpPC;
+    HotSwitch Hot;
     uint32_t CasesLeft; // Until the switch is hot
   };
 

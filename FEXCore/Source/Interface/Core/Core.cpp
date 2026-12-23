@@ -1131,8 +1131,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, &HotSwitch);
   if (HotSwitch) [[unlikely]] {
     // GuestRIP is one of the cases. Drop the code around the switch, also for threads that run in it, and translate it again from where
-    // it started before. This includes the cases that were translated on their own up to now.
-    SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, HotSwitch->JumpPC, 1);
+    // it started before. This includes the cases that were translated on their own up to now, on whichever page they are. A thread that
+    // has run one of them would keep that code otherwise, and go through the lookup cache twice each time, there and back to the switch.
+    SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, HotSwitch->Begin, HotSwitch->End - HotSwitch->Begin);
     CompileBlockLocked(Frame, HotSwitch->Entry, 0);
     HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst);
   }
