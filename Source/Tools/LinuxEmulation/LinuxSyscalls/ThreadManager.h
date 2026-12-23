@@ -86,11 +86,21 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     uint64_t PendingSignals {};
 
+    // The thread's last fault in the form of an x86 CPU. Every signal frame has it, also one of a signal that isn't a fault.
+    struct {
+      uint32_t TrapNo {};
+      uint32_t ErrorCode {};
+      uint64_t CR2 {};
+    } LastFault {};
+
     // Queue of thread local signal frames that have been deferred.
     // Fixed-capacity inline storage avoids heap allocation inside a signal handler.
     // The oldest one comes first and is handled first. The host sends signals in the order in which Linux starts their handlers.
     std::array<DeferredSignalState, MAX_DEFERRED_SIGNALS> DeferredSignalFrames {};
     size_t DeferredSignalFrameCount {};
+
+    // The guest code of the block that this thread is in may have changed. The next check for signals in JIT code leaves the block.
+    bool LeaveBlock {};
   } SignalInfo {};
 
   // Seccomp thread specific data.

@@ -167,7 +167,7 @@
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
-      "IRHeader SSA:$Blocks, u64:$OriginalRIP, u32:$BlockCount, u32:$NumHostInstructions, u32:$SpillSlots, i1:$PostRA{false}, i1:$HasX87{false}, i1:$ReadsParity{false}, i1:$HasAtomicFetch{true}": {
+      "IRHeader SSA:$Blocks, u64:$OriginalRIP, u32:$BlockCount, u32:$NumHostInstructions, u32:$SpillSlots, i1:$PostRA{false}, i1:$HasX87{false}, i1:$ReadsParity{false}, i1:$HasAtomicFetch{true}, i1:$HasPendingState{false}": {
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
@@ -194,19 +194,22 @@
         "JITDispatchOverride": "NoOp"
       },
 
-      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}": {
+      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}": {
         "Desc": ["Marks the beginning of a guest opcode. It is repeated in the middle of one where CarryInverted changes",
-                 "CarryInverted: The host carry is the inverse of CF, if CF is still needed"
+                 "CarryInverted: The host carry is the inverse of CF, if CF is still needed",
+                 "PendingState: Earlier instructions changed guest state that only the end of the block stores, like x87 registers. The JIT clears",
+                 "this if a later instruction can store to memory before the next interrupt check",
+                 "LeaveAtOnce: If the instruction changes code, the block has to be left at once. PendingState is never set then"
                 ],
         "HasSideEffects": true
       },
 
-      "GPR = ValidateCode GPR:$crc, GPR:$Address, u32:$CodeLength": {
-        "HasSideEffects": true,
-        "DestSize": "OpSize::i64Bit"
-      },
-
-      "ThreadRemoveCodeEntry GPR:$EntryToInvalidate, GPR:$NewRIP": {
+      "ValidateCode i64:$GuestEntryOffset, u32:$CodeLength, u32:$CRC, GPR:$PatchableCRC": {
+        "CanFault": true,
+        "Desc": ["Leaves the block for the instruction at GuestEntryOffset if the guest code from there on has changed",
+                 "All guest state has to be where the end of a block leaves it, as this can be one",
+                 "PatchableCRC: Takes the place of CRC if it is valid"
+                ],
         "HasSideEffects": true
       },
 
@@ -586,11 +589,12 @@
         "HasSideEffects": true
       },
 
-      "StoreMem RegisterClass:$Class, OpSize:#Size, SSA:$Value, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
+      "StoreMem RegisterClass:$Class, OpSize:#Size, SSA:$Value, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale, i1:$ToContext{false}": {
         "CanFault": true,
         "Desc": [ "Stores a value to memory.",
                   "Zero Extends if value's type is too small",
-                  "Truncates if value's type is too large"
+                  "Truncates if value's type is too large",
+                  "ToContext: The address is inside of the CPU context, so this can't change guest code"
                 ],
         "Inline": ["Zero", "", "Mem"],
         "HasSideEffects": true,

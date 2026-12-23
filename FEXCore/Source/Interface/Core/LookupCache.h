@@ -135,11 +135,15 @@ struct GuestToHostMap {
     uint64_t BlockBegin {};
     // Set by the first L3 lookup that finds this entry, see MarkUsed.
     mutable uint8_t Used {};
+    // The code counts how often it is entered, see Frontend::Decoder::UnitKind. No exit gets linked to it, as it is soon replaced or
+    // never entered again, and it is never reused, so BlockBegin is 0.
+    bool Counted {};
 
-    BlockEntry(uint64_t Host, std::span<const uint64_t> Pages, uint64_t Begin)
+    BlockEntry(uint64_t Host, std::span<const uint64_t> Pages, uint64_t Begin, bool Counted = false)
       : HostCode {Host}
       , PageCount {Pages.size()}
-      , BlockBegin {Begin} {
+      , BlockBegin {Begin}
+      , Counted {Counted} {
       if (PageCount == 1) {
         InlinePage = Pages.front();
       } else if (PageCount > 1) {
@@ -183,6 +187,15 @@ struct GuestToHostMap {
 
   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
 
+  // Where the function starts that a block belongs to, for blocks that a counted unit goes on to. Only a hint: if the code has changed
+  // meanwhile, then the second step translates more than it needs to.
+  fextl::robin_map<uint64_t, uint64_t> FunctionStarts;
+
+  uint64_t FunctionStartOf(uint64_t Address) const {
+    const auto It = FunctionStarts.find(Address);
+    return It == FunctionStarts.end() ? Address : It->second;
+  }
+
   // Keyed by the block's host start
   fextl::robin_map<uint64_t, BlockRecord> Blocks;
 
@@ -210,12 +223,17 @@ struct GuestToHostMap {
 
   // Adds to Guest -> Host code mapping
   const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken&,
-                                    uint64_t BlockBegin = 0) {
+                                    uint64_t BlockBegin = 0, bool Counted = false) {
     // This may replace an existing mapping
-    // NOTE: Generally no previous entry should exist, however there is one exception:
+    // NOTE: Code that counts how often it is entered gets replaced by the code that is made when the count is used up.
+    //       Otherwise no previous entry should exist generally, however there is one exception:
     //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
     //       may already contain the block address. Since is comparatively rare, we'll just leak
     //       one of the two blocks in this case.
+    if (Counted) {
+      // Another thread may have been faster, with the second step of a unit that has this address as one of its entries.
+      return BlockList.try_emplace(Address, (uintptr_t)HostCode, CodePages, BlockBegin, Counted).first->second;
+    }
     return BlockList.insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, CodePages, BlockBegin}).first->second;
   }
 
@@ -246,6 +264,10 @@ struct GuestToHostMap {
     // Remove from CarriedSnapshot if present (under exclusive CodeInvalidationMutex / write lock).
     if (CarriedStorage) {
       CarriedStorage->Entries.erase(Address);
+    }
+
+    if (!FunctionStarts.empty()) {
+      FunctionStarts.erase(Address);
     }
 
     // Remove from BlockList
@@ -488,7 +510,8 @@ struct GuestToHostMap {
     }
   }
 
-  // Adds a block copied to NewBegin, see FindSurvivingBlocks. Entry points this generation already has keep their code. They are
+  // Adds a block copied to NewBegin, see FindSurvivingBlocks. Entry points this generation already has keep their code, unless that
+  // counts its entries: the copy is what the second step would make once more. They are
   // still recorded and listed on all pages of the copy, as carried exits are linked to it: whatever drops the copy has to sever those
   // links too, also if the other block doesn't have code from the same pages.
   void AddCarriedBlock(const ReusableBlock& Block, uint64_t NewBegin, const LookupCacheWriteLockToken& lk, CarriedSnapshot* Snapshot = nullptr) {
@@ -506,7 +529,7 @@ struct GuestToHostMap {
     }
     for (auto [Entry, OldHost] : Block.Entries) {
       Entries.push_back(Entry);
-      if (auto Existing = BlockList.find(Entry); Existing == BlockList.end()) {
+      if (auto Existing = BlockList.find(Entry); Existing == BlockList.end() || Existing->second.Counted) {
         const uint64_t NewHost = NewBegin + (OldHost - Block.Begin);
         AddBlockMapping(Entry, Block.CodePages, reinterpret_cast<void*>(NewHost), lk, NewBegin);
         if (Snapshot) {
@@ -689,6 +712,53 @@ public:
     return HostPtr;
   }
 
+  struct SharedBlock {
+    uintptr_t HostCode;
+    bool Counted;
+  };
+  // Looks for a block without this thread's caches, which may still have counted code that another thread has replaced or removed. That
+  // isn't wrong: the code is still right, or checks that itself, and once its count is used up each entry gets here. The caches get the
+  // new code then. If there is none, they lose the old one, as it would only get here again.
+  SharedBlock FindSharedBlock(uint64_t Address) {
+    uintptr_t HostCode {};
+    fextl::vector<uint64_t> CodePages;
+    {
+      auto lk = Shared->AcquireReadLock();
+      const auto* Entry = Shared->FindBlock(Address, lk);
+      if (!Entry) {
+        DropCacheEntry(Address);
+        return {0, false};
+      }
+      if (Entry->Counted) {
+        return {Entry->HostCode, true};
+      }
+      HostCode = Entry->HostCode;
+      const auto Pages = Entry->CodePages();
+      CodePages.assign(Pages.begin(), Pages.end());
+    }
+    CacheBlockMappingNoLock(Address, CodePages, HostCode, false);
+    return {HostCode, false};
+  }
+
+  // Whether there is code for the address that doesn't count its entries
+  bool HasFinalBlock(uint64_t Address) {
+    auto lk = Shared->AcquireReadLock();
+    const auto* Entry = Shared->FindBlock(Address, lk);
+    return Entry && !Entry->Counted;
+  }
+
+  // Where the function starts that has the code at Address. This is Address itself if that isn't known, or if there is code already that
+  // starts there and doesn't count its entries.
+  uint64_t FindFunctionStart(uint64_t Address) {
+    auto lk = Shared->AcquireReadLock();
+    const auto Start = Shared->FunctionStartOf(Address);
+    if (Start == Address) {
+      return Address;
+    }
+    const auto* Entry = Shared->FindBlock(Start, lk);
+    return Entry && Entry->Counted ? Start : Address;
+  }
+
   // Fast, non-blocking, zero-allocation L1/L2/L3 lookup for NoFP/NoSIMD dispatcher paths.
   // Returns 0 whenever slow-path handling is required (lock contention, cache miss, first-time
   // CachedCodePages/L2-page allocation, or DynamicL1Cache 1-second resize tick).
@@ -836,14 +906,16 @@ public:
     return AddBlockExecutableRange(Addresses, Start, Length, lk);
   }
 
-  // Adds to Guest -> Host code mapping with the write lock held.
-  void AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken& lk,
-                       uint64_t BlockBegin = 0) {
-    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk, BlockBegin);
+  // Adds to Guest -> Host code mapping with the write lock held. Returns the code that is mapped now. That isn't HostCode if this is a
+  // counted unit and another thread was faster, see GuestToHostMap::AddBlockMapping.
+  uintptr_t AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken& lk,
+                            uint64_t BlockBegin = 0, bool Counted = false) {
+    const auto& Entry = Shared->AddBlockMapping(Address, CodePages, HostCode, lk, BlockBegin, Counted);
 
     // There is no need to update L1 or L2, they will get updated on first lookup
     // However, adding to L1 here increases performance
     CacheBlockMapping(Address, Entry, true, lk);
+    return Entry.HostCode;
   }
 
   // Adds to Guest -> Host code mapping
@@ -1159,11 +1231,12 @@ private:
   }
 
   // The L1/L2 part of CacheBlockMapping (thread-local; protected against cross-thread invalidation by CodeInvalidationMutex).
+  // With L1Only, nothing is added to L2. But if it has code for this address already, for example from the first step, that is replaced.
   void CacheHostCodeNoLock(uint64_t Address, uint64_t HostCode, bool L1Only) {
     // Do L1
     AddL1Entry(Address, HostCode);
 
-    if (!DisableL2Cache() && !L1Only) {
+    if (!DisableL2Cache()) {
       // Do ful map
       auto FullAddress = Address;
       Address = Address & (VirtualMemSize - 1);
@@ -1174,6 +1247,9 @@ private:
       uintptr_t* Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
       uint64_t LocalPagePointer = Pointers[Address];
       if (!LocalPagePointer) {
+        if (L1Only) {
+          return;
+        }
         // We don't have a page pointer for this address
         // Allocate one now if we can
         uintptr_t NewPageBacking = AllocateBackingForPage();
@@ -1189,6 +1265,9 @@ private:
 
       // Add the new pointer to the page block
       auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
+      if (L1Only && BlockPointers[PageOffset].GuestCode != FullAddress) {
+        return;
+      }
 
       // This silently replaces existing mappings
       BlockPointers[PageOffset].GuestCode = FullAddress;

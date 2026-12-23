@@ -163,6 +163,8 @@ public:
     uint64_t RIP {};
     // The host carry is the inverse of CF.
     bool CarryInverted {true};
+    // Some guest state is only stored at the end of the block.
+    bool PendingState {false};
   };
   [[nodiscard]]
   GuestInstructionInfo GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const;
@@ -171,6 +173,7 @@ public:
   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+  bool HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs, uint64_t PSTATE) override;
@@ -382,6 +385,7 @@ public:
     FEX_CONFIG_OPT(MemcpySetTSOEnabled, MEMCPYSETTSOENABLED);
     FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
     FEX_CONFIG_OPT(MaxInstPerBlock, MAXINST);
+    FEX_CONFIG_OPT(HotCount, HOTCOUNT);
     FEX_CONFIG_OPT(RootFSPath, ROOTFS);
     FEX_CONFIG_OPT(GlobalJITNaming, GLOBALJITNAMING);
     FEX_CONFIG_OPT(LibraryJITNaming, LIBRARYJITNAMING);
@@ -428,7 +432,9 @@ public:
 
   ContextImpl(const FEXCore::HostFeatures& Features);
 
-  static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // For a unit that found its guest code changed. ReturnAddress is behind the branch that the check left with. That branch belongs to the
+  // instruction to go on with, whose address this stores in State.rip.
+  static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t ReturnAddress);
   static void SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame);
 
   // This is used as a replacement for the SMC writes in the mono callsite backpatcher that avoids atomic operations
@@ -451,7 +457,8 @@ public:
 
   struct CompileCodeResult {
     CPU::CPUBackend::CompiledCode CompiledCode;
-    fextl::unique_ptr<FEXCore::Core::DebugData> DebugData;
+    // Valid until the thread compiles again
+    FEXCore::Core::DebugData* DebugData;
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
@@ -469,6 +476,12 @@ public:
 #endif
 #endif
   uintptr_t CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // New code gets whole units once the process has made this many counted ones. A counted unit costs about 5,000 cycles, so a program that
+  // runs a lot of different code spends 30 million at most on the first step. Programs that start, do little and exit stay below: dash
+  // makes about 3,000 units, git 3,500 and bash 5,700. A forked child counts from 0.
+  static constexpr uint32_t MaxCountedUnits = 6000;
+  // For a counted unit that was entered often enough: translates its code again, see Frontend::Decoder::UnitKind.
+  uintptr_t CompileHotBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
 
   // Copies the blocks likely to run again into the latest CodeBuffer generation (see CarrySurvivingBlocks), then drops lookup data
   // of every generation older than the latest one and clears the thread-local caches of all threads still executing from those
@@ -606,7 +619,21 @@ private:
   FEXCore::ForkableUniqueMutex ThreadListLock;
   fextl::vector<FEXCore::Core::InternalThreadState*> ThreadList;
 
-  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst);
+  enum class CompileReason : uint8_t {
+    // Code that is about to run has no translation.
+    Miss,
+    // Somebody asked for the translation, ahead of running the code or without ever running it. So this doesn't start with a unit that
+    // counts.
+    Request,
+    // The count of a counted unit is used up.
+    Hot,
+  };
+  // Written with GuestToHostMap::Lock held, see MaxCountedUnits.
+  std::atomic<uint32_t> NumCountedUnits {};
+
+  uintptr_t CompileUnit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason);
+  // Alone: don't look for the function around the code.
+  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason, bool Alone);
 
   // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover, and again at the next one after PrepareForRightsChange.
   // Last, so that it finishes its work before anything it uses is destroyed.

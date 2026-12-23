@@ -3275,6 +3275,7 @@ void OpDispatchBuilder::AVXVFCMPOp(OpcodeArgs, IR::OpSize ElementSize) {
 }
 
 void OpDispatchBuilder::FXSaveOp(OpcodeArgs) {
+  LeaveBlockAtOnce();
   Ref Mem = MakeSegmentAddress(Op, Op->Dest);
 
   SaveX87State(Op, Mem);
@@ -3300,6 +3301,8 @@ void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
   //       for features that are in the lower 32 bits, so EAX only is sufficient.
   const auto OpSize = GetGPROpSize();
 
+  // This doesn't need LeaveBlockAtOnce. All stores are in IR blocks that begin in here. The jumps to them have written earlier state to the
+  // context, and the first store in each marks the instruction again, without PendingState.
   const auto StoreIfFlagSet = [this, OpSize](uint32_t BitIndex, auto fn, uint32_t FieldSize = 1) {
     Ref Mask = LoadGPRRegister(X86State::REG_RAX);
     Ref BitFlag = _Bfe(OpSize, FieldSize, BitIndex, Mask);
@@ -4800,9 +4803,9 @@ void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSiz
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
-  // Mask register is encoded within bits [7:4] of the selector
+  // Mask register is encoded within bits [7:4] of the selector. 32-bit code has only eight registers, and the CPU ignores bit 7.
   const auto Src3Selector = Op->Src[2].Literal();
-  Ref Mask = LoadXMMRegister((Src3Selector >> 4) & 0b1111);
+  Ref Mask = LoadXMMRegister((Src3Selector >> 4) & (Is64BitMode ? 0b1111 : 0b111));
 
   Ref Shifted = _VSShrI(SrcSize, ElementSize, Mask, ElementSizeBits - 1);
   Ref Result = _VBSL(SrcSize, Shifted, Src2, Src1);
