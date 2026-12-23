@@ -7,7 +7,6 @@ $end_info$
 */
 
 #include "LinuxSyscalls/Syscalls.h"
-#include "LinuxSyscalls/TemporarySigMask.h"
 #include "LinuxSyscalls/Types.h"
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/x32/Types.h"
@@ -107,9 +106,7 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
                               EpollEventBuffer Events(Check.EffectiveMaxEvents);
 
                               uint64_t Result =
-                                SyscallWithTemporarySigMask(Frame, sigmask, sigsetsize, [&](const uint64_t* Mask, size_t Size) {
-                                  return ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.Data, Check.EffectiveMaxEvents, timeout, Mask, Size);
-                                });
+                                ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.Data, Check.EffectiveMaxEvents, timeout, sigmask, sigsetsize);
 
                               if (FEXCore::Utils::X32Compat::ShouldWriteBackResult(Result)) {
                                 if (!CopyEpollEventsToGuest(events, Events.Data, Result)) {
@@ -140,9 +137,7 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
                               }
 
                               uint64_t Result =
-                                SyscallWithTemporarySigMask(Frame, sigmask, sigsetsize, [&](const uint64_t* Mask, size_t Size) {
-                                  return ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events.Data, Check.EffectiveMaxEvents, timed_ptr, Mask, Size);
-                                });
+                                ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events.Data, Check.EffectiveMaxEvents, timed_ptr, sigmask, sigsetsize);
 
                               if (FEXCore::Utils::X32Compat::ShouldWriteBackResult(Result)) {
                                 if (!CopyEpollEventsToGuest(events, Events.Data, Result)) {

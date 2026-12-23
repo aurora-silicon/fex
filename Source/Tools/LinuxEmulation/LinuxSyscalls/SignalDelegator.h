@@ -98,23 +98,6 @@ public:
   uint64_t GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset);
   uint64_t GuestSigPending(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize);
   uint64_t GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize);
-
-  struct TemporarySigMask {
-    uint64_t HostMask;
-    uint64_t SavedMask;
-  };
-  /**
-   * @brief Switches to the mask that a guest system call like ppoll or rt_sigsuspend waits with
-   *
-   * The guest handler of a signal that arrives during the wait must run although the thread's own mask may block it, and it returns
-   * to that mask. Until EndTemporarySigMask the host blocks all signals, the host system call has to be given HostMask.
-   *
-   * @return false if a handler already ran, for a signal that FEX had queued. Then don't wait but return EINTR to the guest.
-   */
-  [[nodiscard]]
-  bool BeginTemporarySigMask(FEX::HLE::ThreadStateObject* Thread, uint64_t GuestMask, TemporarySigMask* Mask);
-  void EndTemporarySigMask(FEX::HLE::ThreadStateObject* Thread, const TemporarySigMask& Mask);
-
   uint64_t GuestSigTimedWait(uint64_t* set, siginfo_t* info, const struct timespec* timeout, size_t sigsetsize);
   uint64_t GuestSignalFD(int fd, const uint64_t* set, size_t sigsetsize, int flags);
   /**  @} */

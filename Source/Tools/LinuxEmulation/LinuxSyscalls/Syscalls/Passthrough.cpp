@@ -796,6 +796,8 @@ namespace x64 {
     REGISTER_PASSTHROUGH_X64(mq_notify, 2);
     REGISTER_PASSTHROUGH_X64(mq_getsetattr, 3);
     REGISTER_PASSTHROUGH_X64(waitid, 5);
+    REGISTER_PASSTHROUGH_X64(pselect6, 6);
+    REGISTER_PASSTHROUGH_X64(ppoll, 5);
     REGISTER_PASSTHROUGH_X64(set_robust_list, 2);
     REGISTER_PASSTHROUGH_X64(get_robust_list, 3);
     REGISTER_PASSTHROUGH_X64(sync_file_range, 4);
@@ -902,6 +904,7 @@ namespace x32 {
     REGISTER_SYSCALL_IMPL_X32(timerfd_gettime64, SyscallPassthrough2<SYSCALL_DEF(timerfd_gettime)>);
     REGISTER_SYSCALL_IMPL_X32(timerfd_settime64, SyscallPassthrough4<SYSCALL_DEF(timerfd_settime)>);
     REGISTER_SYSCALL_IMPL_X32(utimensat_time64, SyscallPassthrough4<SYSCALL_DEF(utimensat)>);
+    REGISTER_SYSCALL_IMPL_X32(ppoll_time64, SyscallPassthrough5<SYSCALL_DEF(ppoll)>);
     REGISTER_SYSCALL_IMPL_X32(mq_timedsend_time64, SyscallPassthrough5<SYSCALL_DEF(mq_timedsend)>);
     REGISTER_SYSCALL_IMPL_X32(mq_timedreceive_time64, SyscallPassthrough5<SYSCALL_DEF(mq_timedreceive)>);
     REGISTER_SYSCALL_IMPL_X32(semtimedop_time64, SyscallPassthrough4<SYSCALL_DEF(semtimedop)>);

@@ -6,7 +6,6 @@ $end_info$
 */
 
 #include "LinuxSyscalls/Syscalls.h"
-#include "LinuxSyscalls/TemporarySigMask.h"
 #include "LinuxSyscalls/x32/IoctlEmulation.h"
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/x32/SyscallsEnum.h"
@@ -216,8 +215,8 @@ struct GuestFDSet32Buffer {
 };
 
 // Shared helper for 32-bit select, _newselect, pselect6, and pselect6_time64.
-static int64_t RunPSelect32(FEXCore::Core::CpuStateFrame* Frame, int nfds, fd_set32* readfds, fd_set32* writefds, fd_set32* exceptfds,
-                            struct timespec* timeout, const sigset_argpack32* sigmaskpack) {
+static int64_t RunPSelect32(int nfds, fd_set32* readfds, fd_set32* writefds, fd_set32* exceptfds, struct timespec* timeout,
+                            const sigset_argpack32* sigmaskpack) {
   if (nfds < 0) {
     return -EINVAL;
   }
@@ -281,19 +280,10 @@ static int64_t RunPSelect32(FEXCore::Core::CpuStateFrame* Frame, int nfds, fd_se
     }
   }
 
-  int64_t Result = SyscallWithTemporarySigMask(Frame, SigmaskPtr, SigsetSize, [&](const uint64_t* Mask, size_t Size) -> int64_t {
-    const int64_t HostResult = FEXCore::Utils::FDSelect::InvokeHostPSelect6(
-      SYSCALL_DEF(pselect6), ClampedNFDs, (readfds && GuestBytes > 0) ? &HostRead : nullptr,
-      (writefds && GuestBytes > 0) ? &HostWrite : nullptr, (exceptfds && GuestBytes > 0) ? &HostExcept : nullptr, timeout, Mask, Size);
-    if (HostResult < 0) {
-      errno = -HostResult;
-      return -1;
-    }
-    return HostResult;
-  });
-  if (Result == -1) {
-    Result = -errno;
-  }
+  const int64_t Result = FEXCore::Utils::FDSelect::InvokeHostPSelect6(
+    SYSCALL_DEF(pselect6), ClampedNFDs, (readfds && GuestBytes > 0) ? &HostRead : nullptr,
+    (writefds && GuestBytes > 0) ? &HostWrite : nullptr, (exceptfds && GuestBytes > 0) ? &HostExcept : nullptr, timeout, SigmaskPtr,
+    SigsetSize);
 
   if (Result >= 0 && GuestBytes > 0) {
     if (readfds) {
@@ -336,7 +326,7 @@ auto selectHandler = [](FEXCore::Core::CpuStateFrame* Frame, int nfds, fd_set32*
     ts_ptr = &ts64;
   }
 
-  const int64_t Result = RunPSelect32(Frame, nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
+  const int64_t Result = RunPSelect32(nfds, readfds, writefds, exceptfds, ts_ptr, nullptr);
   if (timeout && (Result >= 0 || Result == -EINTR)) {
     struct timeval RemTV {};
     RemTV.tv_sec = ts64.tv_sec;
@@ -365,11 +355,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                 timed_ptr = &tp64;
                               }
 
-                              uint64_t Result =
-                                SyscallWithTemporarySigMask(Frame, sigmask, sigsetsize, [&](const uint64_t* Mask, size_t Size) {
-                                  return ::syscall(SYSCALL_DEF(ppoll), fds, nfds, timed_ptr, Mask, Size);
-                                });
-                              const int SavedErrno = errno;
+                              uint64_t Result = ::syscall(SYSCALL_DEF(ppoll), fds, nfds, timed_ptr, sigmask, sigsetsize);
 
                               if (timeout_ts) {
                                 struct timespec32 timeout {};
@@ -380,16 +366,6 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                 (void)FaultSafeCopyToUser(timeout_ts, &timeout, sizeof(timeout));
                               }
 
-                              return Result == -1 ? -SavedErrno : Result;
-                            });
-
-  REGISTER_SYSCALL_IMPL_X32(ppoll_time64,
-                            [](FEXCore::Core::CpuStateFrame* Frame, struct pollfd* fds, nfds_t nfds, struct timespec* timeout,
-                               const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
-                              const int64_t Result =
-                                SyscallWithTemporarySigMask(Frame, sigmask, sigsetsize, [&](const uint64_t* Mask, size_t Size) {
-                                  return ::syscall(SYSCALL_DEF(ppoll), fds, nfds, timeout, Mask, Size);
-                                });
                               SYSCALL_ERRNO();
                             });
 
@@ -816,7 +792,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                 tp_ptr = &tp64;
                               }
 
-                              const int64_t Result = RunPSelect32(Frame, nfds, readfds, writefds, exceptfds, tp_ptr, sigmaskpack);
+                              const int64_t Result = RunPSelect32(nfds, readfds, writefds, exceptfds, tp_ptr, sigmaskpack);
                               if (timeout && (Result >= 0 || Result == -EINTR)) {
                                 struct timespec32 RemTS32 {};
                                 RemTS32 = tp64;
@@ -892,7 +868,7 @@ void RegisterFD(FEX::HLE::SyscallHandler* Handler) {
                                 tp_ptr = &tp64;
                               }
 
-                              const int64_t Result = RunPSelect32(Frame, nfds, readfds, writefds, exceptfds, tp_ptr, sigmaskpack);
+                              const int64_t Result = RunPSelect32(nfds, readfds, writefds, exceptfds, tp_ptr, sigmaskpack);
                               if (timeout && (Result >= 0 || Result == -EINTR)) {
                                 // Write to user memory can fail if timeout is read-only; kernel ignores this.
                                 (void)FaultSafeCopyToUser(timeout, &tp64, sizeof(tp64));
