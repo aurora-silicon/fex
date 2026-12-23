@@ -412,6 +412,11 @@ public:
   void RemovePostRA(Ref Node) {
     Node->Unlink(DualListData.ListBegin());
   }
+  // Puts a node back where RemovePostRA took it from. The nodes before and after it must be the same as then.
+  void RestorePostRA(Ref Node) {
+    const auto Base = DualListData.ListBegin();
+    Node->Header.Previous.GetNode(Base)->append(Base, Node);
+  }
 
   void CopyData(const IREmitter& rhs) {
     LOGMAN_THROW_A_FMT(rhs.DualListData.DataBackingSize() <= DualListData.DataBackingSize(), "Trying to take ownership of data that is too "
