@@ -2033,9 +2033,8 @@ void Decoder::BranchTargetInMultiblockRange() {
     // C++ end this way (_Unwind_Resume, __assert_fail, __stack_chk_fail). Going on would translate the next function, and from there
     // the one after it, up to MaxInst. Compilers also pad after a call that returns, to align a loop that follows. Getting this wrong
     // for such a call costs a compile when it returns, and a direct branch each time after that (see FLAG_CALL_MAY_RETURN).
-    auto PeekAfterNopPrefixes = [this](uint8_t StartOffset, uint8_t& PrefixCount) {
+    auto PeekAfterNopPrefixes = [this](uint8_t StartOffset, std::optional<uint8_t> Byte, uint8_t& PrefixCount) {
       PrefixCount = 0;
-      auto Byte = PeekByte(StartOffset);
       while ((Byte == 0x66 || Byte == 0x2E) && PrefixCount < MAX_INST_SIZE) {
         Byte = PeekByte(static_cast<uint8_t>(StartOffset + (++PrefixCount)));
       }
@@ -2043,7 +2042,7 @@ void Decoder::BranchTargetInMultiblockRange() {
     };
 
     uint8_t PrefixBytes = 0;
-    const auto NextByte = PeekAfterNopPrefixes(0, PrefixBytes);
+    const auto NextByte = PeekAfterNopPrefixes(0, FirstByte, PrefixBytes);
     if (!NextByte || NextByte == 0xCC) {
       return;
     }
@@ -2060,7 +2059,7 @@ void Decoder::BranchTargetInMultiblockRange() {
         return;
       }
       uint8_t AfterPrefixes = 0;
-      const auto AfterNop = PeekAfterNopPrefixes(1, AfterPrefixes);
+      const auto AfterNop = PeekAfterNopPrefixes(1, PeekByte(1), AfterPrefixes);
       if (!AfterNop || AfterNop == 0x90 || AfterNop == 0xCC ||
           (AfterNop == 0x0F && PeekByte(static_cast<uint8_t>(1 + AfterPrefixes + 1)) == 0x1F)) {
         return;
