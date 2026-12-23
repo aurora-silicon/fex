@@ -226,6 +226,10 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
   NewSP -= StackOffset;
   NewSP = FEXCore::AlignDown(NewSP, 16);
 
+  // The signal handler runs with this stack pointer, and so does the code of FEX that it calls. Some of that blocks SIGSEGV, and it can
+  // be blocked here as well.
+  FEXCore::Allocator::ReserveMainThreadStack(NewSP);
+
   auto Context = reinterpret_cast<ArchHelpers::Context::ContextBackup*>(NewSP);
   ArchHelpers::Context::BackupContext(ucontext, Context);
 

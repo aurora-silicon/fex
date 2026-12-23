@@ -321,6 +321,13 @@ bool TryGrowMainThreadStack(uintptr_t FaultAddress) {
   return true;
 }
 
+void ReserveMainThreadStack(uintptr_t StackPointer) {
+  // Far more than FEX's own code needs. The guard region has at least four times this size, so it includes this address if the stack
+  // ends before it.
+  constexpr size_t Reserve = 256 * 1024;
+  TryGrowMainThreadStack(StackPointer - Reserve);
+}
+
 fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
   const uintptr_t StackLocation_u64 = reinterpret_cast<uintptr_t>(alloca(0));
 
