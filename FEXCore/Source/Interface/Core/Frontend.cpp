@@ -2239,13 +2239,21 @@ bool Decoder::InstCanContinue() const {
   return false;
 }
 
+fextl::vector<Decoder::DecodedBlocks>::iterator Decoder::FirstBlockFrom(uint64_t Address) {
+  auto& Blocks = BlockInfo.Blocks;
+  // The lowest address is always decoded next. So there are only blocks after it, or after its targets, if a branch went backwards.
+  if (Blocks.empty() || Blocks.back().Entry < Address) {
+    return Blocks.end();
+  }
+  return std::lower_bound(Blocks.begin(), Blocks.end(), Address, [](const auto& Block, uint64_t Entry) { return Block.Entry < Entry; });
+}
+
 void Decoder::AddBranchTarget(uint64_t Target) {
   if (VisitedBlocks.contains(Target)) {
     return;
   }
 
-  auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Target,
-                                      [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+  auto BlockSuccIt = FirstBlockFrom(Target);
 
   LOGMAN_THROW_A_FMT(BlockSuccIt == BlockInfo.Blocks.end() || BlockSuccIt->Entry != Target, "unexpected");
 
@@ -2524,8 +2532,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         continue;
       }
 
-      auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), RIPToDecode,
-                                          [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+      auto BlockSuccIt = FirstBlockFrom(RIPToDecode);
 
       LOGMAN_THROW_A_FMT(BlockSuccIt == BlockInfo.Blocks.end() || BlockSuccIt->Entry != RIPToDecode, "unexpected");
 
@@ -2774,8 +2781,14 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
   BlockInfo.TotalInstructionCount = TotalInstructions;
 
+  // Both are sorted.
+  auto EntryPointIt = BlockInfo.EntryPoints.cbegin();
+  const auto EntryPointEnd = BlockInfo.EntryPoints.cend();
   for (auto& Block : BlockInfo.Blocks) {
-    Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
+    while (EntryPointIt != EntryPointEnd && *EntryPointIt < Block.Entry) {
+      ++EntryPointIt;
+    }
+    Block.IsEntryPoint = EntryPointIt != EntryPointEnd && *EntryPointIt == Block.Entry;
   }
 
   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
@@ -2834,7 +2847,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   LOGMAN_THROW_A_FMT(BlockInfo.Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
 
   EntryPoint = PC;
-  BlockInfo.EntryPoints = {PC};
+  BlockInfo.EntryPoints.clear();
+  BlockInfo.EntryPoints.insert(PC);
 
   TotalInstructions = 0;
 

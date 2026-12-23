@@ -240,7 +240,7 @@ public:
     bool Is64BitMode {};
     bool HasNonDiskCacheableInline {};
     fextl::vector<DecodedBlocks> Blocks;
-    fextl::set<uint64_t> EntryPoints;
+    FlatOrderedSet EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
   };
@@ -326,6 +326,9 @@ private:
   bool InstCanContinue() const;
 
   void AddBranchTarget(uint64_t Target);
+
+  // The first block that starts at Address or after it
+  fextl::vector<DecodedBlocks>::iterator FirstBlockFrom(uint64_t Address);
 
   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
   void PruneInlinedBranchDataMasks();

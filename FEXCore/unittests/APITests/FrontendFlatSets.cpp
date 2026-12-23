@@ -331,6 +331,93 @@ TEST_CASE("Frontend Decoder - multi-page CodePages and ProtectedCodePages dedupl
   Dec->DelayedDisownBuffer();
 }
 
+TEST_CASE("Frontend Decoder - blocks before ones that are decoded already, and entry points") {
+  FrontendTestEnv Env;
+
+  // The branch at +0x043 goes back to +0x020, between two blocks that are decoded already.
+  Env.WriteRel32Branch(0x000, 0xE9, 0x00, 0x040); // jmp +0x040
+  Env.WriteBytes(0x020, {0x83, 0xC3, 0x01});      // add ebx, 1
+  Env.WriteRel32Branch(0x023, 0x0F, 0x84, 0x030); // je +0x030
+  Env.WriteBytes(0x029, {0xC3});                  // ret
+  Env.WriteRel32Branch(0x030, 0xE8, 0x00, 0x060); // call +0x060
+  Env.WriteBytes(0x035, {0xC3});                  // ret
+  Env.WriteBytes(0x040, {0x83, 0xC1, 0x01});      // add ecx, 1
+  Env.WriteRel32Branch(0x043, 0x0F, 0x85, 0x020); // jne +0x020
+  Env.WriteBytes(0x049, {0xC3});                  // ret
+  // Five times add eax, 1, and ret: too long to be inlined at the call
+  Env.WriteBytes(0x060, {0x83, 0xC0, 0x01, 0x83, 0xC0, 0x01, 0x83, 0xC0, 0x01, 0x83, 0xC0, 0x01, 0x83, 0xC0, 0x01, 0xC3});
+
+  const uint64_t Base = reinterpret_cast<uint64_t>(Env.CodeBuf);
+  auto* Dec = Env.Thread->FrontendDecoder.get();
+
+  // The second time, everything that the decoder keeps has the values of the first one.
+  for (int Attempt = 0; Attempt < 2; ++Attempt) {
+    Dec->SetupDecodeInstructionsAtEntry(Env.Thread, Base, 0, /*Protect=*/true, /*IsFileBacked=*/false);
+    Dec->DecodeLoop(Env.CodeBuf);
+
+    const auto* Info = Dec->GetDecodedBlockInfo();
+    fextl::vector<uint64_t> Offsets;
+    fextl::vector<uint64_t> EntryOffsets;
+    for (const auto& Block : Info->Blocks) {
+      Offsets.push_back(Block.Entry - Base);
+      if (Block.IsEntryPoint) {
+        EntryOffsets.push_back(Block.Entry - Base);
+      }
+    }
+    CHECK(Offsets == fextl::vector<uint64_t> {0x000, 0x020, 0x029, 0x030, 0x035, 0x040, 0x049});
+    // The first block, and where the call returns to
+    CHECK(EntryOffsets == fextl::vector<uint64_t> {0x000, 0x035});
+    CHECK(fextl::vector<uint64_t>(Info->EntryPoints.begin(), Info->EntryPoints.end()) == fextl::vector<uint64_t> {Base, Base + 0x035});
+
+    Dec->DelayedDisownBuffer();
+  }
+}
+
+TEST_CASE("OpDispatchBuilder - finds the block of each jump target") {
+  FrontendTestEnv Env;
+
+  auto* OpDisp = Env.Thread->OpDispatcher.get();
+  const uint64_t Base = reinterpret_cast<uint64_t>(Env.CodeBuf);
+  const auto Offset = [](size_t Block) {
+    return Block * 0x10;
+  };
+
+  for (size_t NumBlocks = 1; NumBlocks <= 20; ++NumBlocks) {
+    fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks> Synthetic;
+    for (size_t i = 0; i < NumBlocks; ++i) {
+      Synthetic.push_back({.Entry = Base + Offset(i), .IsEntryPoint = i == 0});
+    }
+
+    OpDisp->ResetWorkingList();
+    OpDisp->BeginFunction(Base, &Synthetic, NumBlocks, /*_Is64BitMode=*/true, false);
+
+    // Every block is found from every other one.
+    bool AllFound = true;
+    bool OthersIgnored = true;
+    for (size_t Current = 0; Current < NumBlocks; ++Current) {
+      OpDisp->SetNewBlockIfChanged(Base + Offset(Current));
+      const auto CurrentBlock = OpDisp->GetNewJumpBlock(Base + Offset(Current));
+      AllFound &= OpDisp->GetCurrentBlock() == CurrentBlock;
+
+      auto IR = OpDisp->ViewIR();
+      for (size_t i = 0; i < NumBlocks; ++i) {
+        const auto Block = OpDisp->GetNewJumpBlock(Base + Offset(i));
+        AllFound &= IR.GetOp<FEXCore::IR::IROp_CodeBlock>(Block)->GuestEntryOffset == Offset(i);
+
+        // An address between two blocks, or after the last one
+        OpDisp->SetNewBlockIfChanged(Base + Offset(i) + 1);
+        OthersIgnored &= OpDisp->GetCurrentBlock() == CurrentBlock;
+      }
+      OpDisp->SetNewBlockIfChanged(Base - 1);
+      OthersIgnored &= OpDisp->GetCurrentBlock() == CurrentBlock;
+    }
+    CHECK(AllFound);
+    CHECK(OthersIgnored);
+
+    OpDisp->DelayedDisownBuffer();
+  }
+}
+
 TEST_CASE("OpDispatchBuilder - CreateJumpBlocks and Finalize unemitted block ordering + unsorted/duplicate fallback") {
   FrontendTestEnv Env;
 
