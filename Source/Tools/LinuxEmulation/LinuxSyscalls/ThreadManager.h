@@ -91,6 +91,9 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     // The oldest one comes first and is handled first. The host sends signals in the order in which Linux starts their handlers.
     std::array<DeferredSignalState, MAX_DEFERRED_SIGNALS> DeferredSignalFrames {};
     size_t DeferredSignalFrameCount {};
+
+    // The guest code of the block that this thread is in may have changed. The next check for signals in JIT code leaves the block.
+    bool LeaveBlock {};
   } SignalInfo {};
 
   // Seccomp thread specific data.

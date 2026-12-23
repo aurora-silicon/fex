@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include "Interface/Core/JIT/SuspendAnalysis.h"
@@ -55,7 +56,16 @@ public:
 
   [[nodiscard]]
   CPUBackend::CompiledCode EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
-                                       FEXCore::Core::DebugData* DebugData, bool CheckTF) override;
+                                       FEXCore::Core::DebugData* DebugData, bool CheckTF, uint32_t HotCount) override;
+
+  [[nodiscard]]
+  FEXCore::Core::DebugData& GetDebugData() override {
+    return UnitDebugData;
+  }
+
+  void Recycle(CompiledCode&& Code) override {
+    CodeData = std::move(Code);
+  }
 
   [[nodiscard]]
   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
@@ -118,12 +128,28 @@ private:
   fextl::vector<uint32_t> BlockOrder;
   fextl::vector<uint8_t> IsBackEdgeTarget;
 
+  // Blocks the decoder made for a guest address start a guest instruction: they carry its offset, or are the entry block.
+  // Emit the pending interrupt check at every entry point (covering inter-multiblock edges and call returns) and at every
+  // intra-multiblock back-edge target (covering all loops, including self-loops and irreducible loops), while skipping
+  // forward-only internal blocks where execution reaches an exit or back-edge in bounded instructions. Blocks inside an
+  // instruction, like a REP loop, have neither, so that loop finishes first.
+  bool StartsWithInterruptCheck(const IR::IROp_CodeBlock* Block) const {
+    return Block->EntryPoint || (Block->GuestEntryOffset != 0 && IsBackEdgeTarget[Block->ID]);
+  }
+
+  // Used by ClearPendingStateBeforeStores
+  fextl::vector<const IR::IROp_CodeBlock*> OrderedBlocks;
+  fextl::vector<uint8_t> StoresBeforeCheck;
+  void ClearPendingStateBeforeStores();
+
   ARMEmitter::BiDirectionalLabel* JumpTarget(IR::OrderedNodeWrapper Node) {
     auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
     return &JumpTargets[Block->ID];
   }
 
   fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
+  // For a unit of one block, which no call inside of it can return to. Needs no memory.
+  ARMEmitter::BiDirectionalLabel OnlyBlockReturnTarget {};
 
   struct PendingJumpThunk {
     uint64_t CallerAddress;
@@ -437,7 +463,24 @@ private:
     uint32_t End;
   };
 
+  // Leaves a unit that counts to the guest address in TMP1. It won't run often enough to make up for linking its exits, or for the
+  // time that it takes to emit a lookup.
+  void EmitUnlinkedExit(bool Call) {
+    str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, UnlinkedExit));
+    if (Call) {
+      blr(TMP2);
+    } else {
+      br(TMP2);
+    }
+  }
+
   void EmitLinkedBranch(uint64_t GuestRIP, bool Call, uint64_t PatchSiteAddress = 0, uint8_t PatchSiteSize = 0) {
+    if (HotCount) {
+      InsertGuestRIPMove(TMP1, GuestRIP);
+      EmitUnlinkedExit(Call);
+      return;
+    }
     PendingJumpThunks.push_back({GetCursorAddress<uint64_t>(), GuestRIP, {}, PatchSiteAddress, PatchSiteSize});
     auto& Thunk = PendingJumpThunks.back();
     BindOrRestart(&Thunk.Label);
@@ -622,6 +665,7 @@ private:
   }
 
   IR::RegisterAllocationPass* RAPass {};
+  FEXCore::Core::DebugData UnitDebugData {};
   FEXCore::Core::DebugData* DebugData {};
 
   void ResetStack();
@@ -752,6 +796,13 @@ private:
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck();
+
+  // Not 0 while a unit is compiled that counts its entries. The count is in front of its code.
+  uint32_t HotCount {};
+  ARMEmitter::BackwardLabel EntryCount {};
+  // Guest address of the entry, for the addresses in a unit that counts. See InsertGuestRIPMove.
+  ARMEmitter::BackwardLabel EntryRIP {};
+  ARMEmitter::ForwardLabel CountUsedUp {};
 
   // ARM64EC lazy FEAT_AFP: emit a 2-instruction (3 under far jumps) fast-path guard (ldrb + cbz to cold stub)
   // before the first AFP-dependent op in a basic block so FPCR.NEP|AH are only enabled on demand.
