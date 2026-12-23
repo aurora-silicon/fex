@@ -465,11 +465,7 @@ namespace DiskCache {
     const auto Path = RWGenerationPath(RWDBBasePath, Generation);
     // Processes that still have it open keep using it.
     for (const auto& File : {Path + "_idx.foz", Path + ".foz"}) {
-#ifdef _WIN32
-      DeleteFileA(File.c_str());
-#else
-      unlink(File.c_str());
-#endif
+      FEXCore::FileUtils::RemoveFile(File);
     }
   }
 
@@ -634,7 +630,81 @@ namespace DiskCache {
     FileUnmapper = Release;
   }
 
-  static inline void PruneStaleEntries(std::string_view CacheBase, std::string_view MachineBucketHash) {
+  static bool IsHash(std::string_view Name) {
+    return Name.size() == 16 && Name.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+  }
+
+  // The files FEX itself creates in a bucket: RWCacheDB_<ProcessBucketHash>[.<Generation>], then .foz or _idx.foz
+  static bool IsRWCacheFile(std::string_view Name) {
+    constexpr std::string_view Prefix = "RWCacheDB_";
+    constexpr size_t HashSize = 16;
+    if (!Name.starts_with(Prefix) || !IsHash(Name.substr(Prefix.size(), HashSize))) {
+      return false;
+    }
+    Name.remove_prefix(Prefix.size() + HashSize);
+    if (Name.starts_with('.')) {
+      const auto Digits = Name.find_first_not_of("0123456789", 1);
+      if (Digits != std::string_view::npos && Digits > 1) {
+        Name.remove_prefix(Digits);
+      }
+    }
+    return Name == ".foz" || Name == "_idx.foz";
+  }
+
+  // Another version of FEX may still use its bucket, also right now. Neither the access time (noatime) nor the write time (a full
+  // cache isn't written) tells, so each process sets the write time of its cache at the start, see MarkUsed.
+  static constexpr int64_t SECONDS_PER_DAY = 24 * 60 * 60;
+  static constexpr int64_t UNUSED_BUCKET_SECONDS = 14 * SECONDS_PER_DAY;
+
+  static void MarkUsed(const fextl::string& CacheFile) {
+    const auto Info = FEXCore::FileUtils::GetPathInfo(CacheFile);
+    if (Info && Info->SecondsSinceWrite >= SECONDS_PER_DAY) {
+      FEXCore::FileUtils::SetWriteTimeToNow(CacheFile);
+    }
+  }
+
+  static bool IsUnused(const fextl::string& Path, FEXCore::FileUtils::PathInfo::PathType Type) {
+    const auto Info = FEXCore::FileUtils::GetPathInfo(Path);
+    return Info && Info->Type == Type && Info->SecondsSinceWrite >= UNUSED_BUCKET_SECONDS;
+  }
+
+  // Removes nothing unless the folder is old and has only old files of FEX in it. The folder itself goes only if it is empty then.
+  static void RemoveUnusedBucket(const fextl::string& Bucket) {
+    using PathType = FEXCore::FileUtils::PathInfo::PathType;
+    if (!IsUnused(Bucket, PathType::Directory)) {
+      return;
+    }
+
+    struct Contents {
+      const fextl::string& Bucket;
+      fextl::vector<fextl::string> Files;
+      bool Keep;
+    } Contents {Bucket, {}, false};
+    FEXCore::FileUtils::WalkDirectory(
+      Bucket,
+      [](std::string_view Name, bool IsDir, const void* UserData) {
+        auto* Contents = const_cast<struct Contents*>(static_cast<const struct Contents*>(UserData));
+        auto File = fextl::fmt::format("{}/{}", Contents->Bucket, Name);
+        if (IsDir || !IsRWCacheFile(Name) || !IsUnused(File, PathType::Regular)) {
+          Contents->Keep = true;
+        } else {
+          Contents->Files.push_back(std::move(File));
+        }
+      },
+      &Contents);
+    if (Contents.Keep) {
+      return;
+    }
+
+    // A process that has the files open keeps using them.
+    for (const auto& File : Contents.Files) {
+      FEXCore::FileUtils::RemoveFile(File);
+    }
+    FEXCore::FileUtils::RemoveEmptyDirectory(Bucket);
+  }
+
+  // The path can be set by the user, so it may have other things in it than caches.
+  static void PruneStaleEntries(std::string_view CacheBase, std::string_view MachineBucketHash) {
     FEXCORE_PROFILE_SCOPED("DiskCache::PruneStaleEntries");
     FEX_CONFIG_OPT(DiskCachePruneStaleEntries, DISKCACHEPRUNESTALEENTRIES);
 
@@ -652,16 +722,11 @@ namespace DiskCache {
     FEXCore::FileUtils::WalkDirectory(
       CacheBase,
       [](std::string_view name, bool is_dir, const void* user_data) {
-        if (!is_dir) {
-          return;
-        }
-
         auto capture = reinterpret_cast<const struct SimpleCapture*>(user_data);
 
-        // Current behaviour is to remove entries that no longer match the MachineBucketHash.
-        // This means that if the Disk Cache version no longer matches, or the FEXCore::HostFeatures differ, then they get removed.
-        if (name != capture->MachineBucketHash) {
-          FEXCore::FileUtils::RecursiveRemoveDirectory(fextl::fmt::format("{}/{}", capture->CacheBase, name));
+        // The MachineBucketHash of another version of the Disk Cache, or of other FEXCore::HostFeatures.
+        if (is_dir && IsHash(name) && name != capture->MachineBucketHash) {
+          RemoveUnusedBucket(fextl::fmt::format("{}{}", capture->CacheBase, name));
         }
       },
       &SimpleCapture);
@@ -750,6 +815,8 @@ namespace DiskCache {
     fextl::string BasePath = BasePathOverride();
     if (BasePath.empty()) {
       BasePath = FEXCore::Config::GetCacheDirectory() + "DiskCache/";
+    } else if (!BasePath.ends_with('/') && !BasePath.ends_with('\\')) {
+      BasePath += '/';
     }
 
     const auto MachineBucketHashAsString = fextl::fmt::format("{:016x}", MachineBucketHash);
@@ -762,6 +829,7 @@ namespace DiskCache {
     MetadataBlob = std::move(BucketBytes);
     const auto Newest = NewestRWGeneration(RWDBBasePath);
     OpenRWGeneration(Newest);
+    MarkUsed(RWGenerationPath(RWDBBasePath, Newest) + "_idx.foz");
     if (Newest > 0) {
       OpenCacheDB(RWGenerationPath(RWDBBasePath, Newest - 1), true);
     }

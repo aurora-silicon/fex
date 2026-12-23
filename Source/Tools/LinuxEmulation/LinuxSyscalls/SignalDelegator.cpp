@@ -1519,6 +1519,24 @@ uint64_t SignalDelegator::RegisterGuestSignalHandler(int Signal, const GuestSigA
   return 0;
 }
 
+void SignalDelegator::ResetGuestSignalHandlers() {
+  auto lk = FEXCore::MaskSignalsAndLockMutex(GuestDelegatorMutex);
+  for (size_t Signal = 1; Signal < HostHandlers.size(); ++Signal) {
+    if (Signal == SIGKILL || Signal == SIGSTOP || !HostHandlers[Signal].Installed) {
+      // The guest can't or didn't change this one.
+      continue;
+    }
+
+    auto& Action = HostHandlers[Signal].GuestAction;
+    const bool Ignored = Action.sigaction_handler.handler == SIG_IGN;
+    Action = {};
+    if (Ignored) {
+      Action.sigaction_handler.handler = SIG_IGN;
+    }
+    UpdateHostThunk(Signal);
+  }
+}
+
 void SignalDelegator::CheckXIDHandler() {
   auto lk = FEXCore::MaskSignalsAndLockMutex(GuestDelegatorMutex);
   std::lock_guard lk2(HostDelegatorMutex);

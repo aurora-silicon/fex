@@ -95,22 +95,6 @@ void ResumeAfterFork(bool Child);
 bool TryLockBeforeFork();
 void UnlockAfterFork(bool Child);
 
-/**
- * @brief Allocates a stack object from the internally managed stack pool.
- */
-void* AllocateStackObject();
-
-/**
- * @brief Deallocates a stack from the internally managed stack pool.
- *
- * Will not free the memory immediately, instead saving for reuse temporarily to solve race conditions on stack usage while stack tears down.
- *
- * @param Ptr The stack base from `AllocateStackObject`
- * @param Status The status to pass to the exit syscall.
- */
-[[noreturn]]
-void DeallocateStackObjectAndExit(void* Ptr, int Status);
-
 void* GetStackBase(FEXCore::Threads::Thread* ThreadObject);
 
 [[noreturn]]

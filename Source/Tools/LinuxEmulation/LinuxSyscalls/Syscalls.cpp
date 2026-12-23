@@ -17,7 +17,6 @@ $end_info$
 #include "LinuxSyscalls/LinuxAllocator.h"
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
-#include "LinuxSyscalls/Syscalls/Thread.h"
 #include "LinuxSyscalls/Utils/Threads.h"
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
@@ -31,7 +30,6 @@ $end_info$
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
-#include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
@@ -45,14 +43,12 @@ $end_info$
 #include <FEXHeaderUtils/Syscalls.h>
 
 #include <algorithm>
-#include <alloca.h>
 #include <charconv>
 #include <functional>
 #include <linux/audit.h>
 #include <linux/seccomp.h>
 #include <memory>
 #include <regex>
-#include <sched.h>
 #include <span>
 #include <stdio.h>
 #include <stdlib.h>
@@ -271,6 +267,12 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
       // This is because this path is a symlink to the executing application, which is always `FEX`.
       // ex: JRE and shapez.io do this self-execution.
       Filename = SyscallHandler->Filename();
+
+      // The program may only exist inside the RootFS.
+      auto Path = SyscallHandler->FM.GetEmulatedPath(Filename.c_str(), true);
+      if (!Path.empty() && FHU::Filesystem::Exists(Path)) {
+        Filename = std::move(Path);
+      }
     }
 
     Type = ELFLoader::ELFContainer::GetELFType(Filename);
@@ -500,269 +502,6 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
 
   SYSCALL_ERRNO();
 }
-
-static bool AnyFlagsSet(uint64_t Flags, uint64_t Mask) {
-  return (Flags & Mask) != 0;
-}
-
-static bool AllFlagsSet(uint64_t Flags, uint64_t Mask) {
-  return (Flags & Mask) == Mask;
-}
-
-struct StackFrameData {
-  FEX::HLE::ThreadStateObject* Thread {};
-  FEXCore::Context::Context* CTX {};
-  FEXCore::Core::CpuStateFrame NewFrame {};
-  FEX::HLE::clone3_args GuestArgs {};
-};
-
-struct StackFramePlusRet {
-  uint64_t Ret;
-  StackFrameData Data;
-  uint64_t Pad;
-};
-
-[[noreturn]]
-static void CloneBody(StackFrameData* Data, bool NeedsDataFree) {
-  uint64_t Result = FEX::HLE::HandleNewClone(Data->Thread, Data->CTX, &Data->NewFrame, &Data->GuestArgs);
-  auto Stack = Data->GuestArgs.NewStack;
-  if (NeedsDataFree) {
-    FEXCore::Allocator::free(Data);
-  }
-
-  FEX::LinuxEmulation::Threads::DeallocateStackObjectAndExit(Stack, Result);
-  FEX_UNREACHABLE;
-}
-
-[[noreturn]]
-static void Clone3HandlerRet() {
-  StackFrameData* Data = (StackFrameData*)alloca(0);
-  CloneBody(Data, false);
-}
-
-static int Clone2HandlerRet(void* arg) {
-  StackFrameData* Data = (StackFrameData*)arg;
-  CloneBody(Data, true);
-}
-
-// Clone3 flags
-#ifndef CLONE_CLEAR_SIGHAND
-#define CLONE_CLEAR_SIGHAND 0x100000000ULL
-#endif
-#ifndef CLONE_INTO_CGROUP
-#define CLONE_INTO_CGROUP 0x200000000ULL
-#endif
-#ifndef CLONE_NEWTIME
-// Overlaps CSIGNAL, can only be used with clone3 and not clone2
-#define CLONE_NEWTIME 0x00000080ULL
-#endif
-
-static void PrintFlags(uint64_t Flags) {
-#define FLAGPRINT(x, y) \
-  if (Flags & (y)) LogMan::Msg::IFmt("\tFlag: " #x)
-  FLAGPRINT(CSIGNAL, 0x000000FF);
-  FLAGPRINT(CLONE_VM, 0x00000100);
-  FLAGPRINT(CLONE_FS, 0x00000200);
-  FLAGPRINT(CLONE_FILES, 0x00000400);
-  FLAGPRINT(CLONE_SIGHAND, 0x00000800);
-  FLAGPRINT(CLONE_PTRACE, 0x00002000);
-  FLAGPRINT(CLONE_VFORK, 0x00004000);
-  FLAGPRINT(CLONE_PARENT, 0x00008000);
-  FLAGPRINT(CLONE_THREAD, 0x00010000);
-  FLAGPRINT(CLONE_NEWNS, 0x00020000);
-  FLAGPRINT(CLONE_SYSVSEM, 0x00040000);
-  FLAGPRINT(CLONE_SETTLS, 0x00080000);
-  FLAGPRINT(CLONE_PARENT_SETTID, 0x00100000);
-  FLAGPRINT(CLONE_CHILD_CLEARTID, 0x00200000);
-  FLAGPRINT(CLONE_DETACHED, 0x00400000);
-  FLAGPRINT(CLONE_UNTRACED, 0x00800000);
-  FLAGPRINT(CLONE_CHILD_SETTID, 0x01000000);
-  FLAGPRINT(CLONE_NEWCGROUP, 0x02000000);
-  FLAGPRINT(CLONE_NEWUTS, 0x04000000);
-  FLAGPRINT(CLONE_NEWIPC, 0x08000000);
-  FLAGPRINT(CLONE_NEWUSER, 0x10000000);
-  FLAGPRINT(CLONE_NEWPID, 0x20000000);
-  FLAGPRINT(CLONE_NEWNET, 0x40000000);
-  FLAGPRINT(CLONE_IO, 0x80000000);
-  FLAGPRINT(CLONE_PIDFD, 0x00001000);
-#undef FLAGPRINT
-};
-
-static uint64_t Clone2Handler(FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args) {
-  StackFrameData* Data = (StackFrameData*)FEXCore::Allocator::malloc(sizeof(StackFrameData));
-  Data->Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-  Data->CTX = Frame->Thread->CTX;
-  Data->GuestArgs = *args;
-
-  // Create a copy of the parent frame
-  memcpy(&Data->NewFrame, Frame, sizeof(FEXCore::Core::CpuStateFrame));
-
-  // Remove flags that will break us
-  constexpr uint64_t INVALID_FOR_HOST = CLONE_SETTLS;
-  uint64_t Flags = (args->args.flags & ~INVALID_FOR_HOST) | args->args.exit_signal;
-  uint64_t Result = ::clone(Clone2HandlerRet,                                    // To be called function
-                            (void*)((uint64_t)args->NewStack + args->StackSize), // Stack
-                            Flags,                                               // Flags
-                            Data,                                                // Argument
-                            (pid_t*)args->args.parent_tid,                       // parent_tid
-                            0,                                                   // XXX: What is correct for this? tls
-                            (pid_t*)args->args.child_tid);                       // child_tid
-
-  // Only parent will get here
-  SYSCALL_ERRNO();
-}
-
-static uint64_t Clone3Handler(FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args) {
-  constexpr size_t Offset = sizeof(StackFramePlusRet);
-  StackFramePlusRet* Data = (StackFramePlusRet*)(reinterpret_cast<uint64_t>(args->NewStack) + args->StackSize - Offset);
-  Data->Ret = (uint64_t)Clone3HandlerRet;
-  Data->Data.Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-  Data->Data.CTX = Frame->Thread->CTX;
-  Data->Data.GuestArgs = *args;
-
-  FEX::HLE::kernel_clone3_args HostArgs {};
-  HostArgs.flags = args->args.flags;
-  HostArgs.pidfd = args->args.pidfd;
-  HostArgs.child_tid = args->args.child_tid;
-  HostArgs.parent_tid = args->args.parent_tid;
-  HostArgs.exit_signal = args->args.exit_signal;
-  // Host stack is always created
-  HostArgs.stack = reinterpret_cast<uint64_t>(args->NewStack);
-  HostArgs.stack_size = args->StackSize - Offset; // Needs to be 16 byte aligned
-  HostArgs.tls = 0;                               // XXX: What is correct for this?
-  HostArgs.set_tid = args->args.set_tid;
-  HostArgs.set_tid_size = args->args.set_tid_size;
-  HostArgs.cgroup = args->args.cgroup;
-
-  // Create a copy of the parent frame
-  memcpy(&Data->Data.NewFrame, Frame, sizeof(FEXCore::Core::CpuStateFrame));
-  uint64_t Result = ::syscall(SYSCALL_DEF(clone3), &HostArgs, sizeof(HostArgs));
-
-  // Only parent will get here
-  SYSCALL_ERRNO();
-};
-
-uint64_t CloneHandler(FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args) {
-  uint64_t flags = args->args.flags;
-
-  if (flags & CLONE_CLEAR_SIGHAND) {
-    // CLONE_CLEAR_SIGHAND was added in kernel 5.5. FEX doesn't properly support this.
-    // glibc started using this flag in 2.38 as an optimization for posix_spawn.
-    // If clone returns EINVAL or ENOSYS then it will fallback to the non-optimized path.
-    LogMan::Msg::IFmt("CLONE_CLEAR_SIGHAND passed to clone3. Returning EINVAL.");
-    return -EINVAL;
-  }
-
-  auto HasUnhandledFlags = [](FEX::HLE::clone3_args* args) -> bool {
-    constexpr uint64_t UNHANDLED_FLAGS = CLONE_NEWNS |
-                                         // CLONE_UNTRACED |
-                                         CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
-                                         CLONE_IO | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP;
-
-    if ((args->args.flags & UNHANDLED_FLAGS) != 0) {
-      // Basic unhandled flags
-      return true;
-    }
-
-    if (args->args.set_tid_size > 0) {
-      // set_tid isn't exposed through anything other than clone3
-      return true;
-    }
-
-    if (args->Type == TypeOfClone::TYPE_CLONE3) {
-      if (AnyFlagsSet(args->args.flags, CLONE_NEWTIME)) {
-        // New time namespace overlaps with CSIGNAL, only available in clone3
-        return true;
-      }
-    }
-
-    if (AnyFlagsSet(args->args.flags, CLONE_THREAD)) {
-      if (!AllFlagsSet(args->args.flags, CLONE_SYSVSEM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND)) {
-        LogMan::Msg::IFmt("clone: CLONE_THREAD: Unsupported flags w/ CLONE_THREAD (Shared Resources), {:X}", args->args.flags);
-        return false;
-      }
-    } else {
-      if (AnyFlagsSet(args->args.flags, CLONE_SYSVSEM | CLONE_SIGHAND | CLONE_VM)) {
-        // CLONE_VM is particularly nasty here
-        // Memory regions at the point of clone(More similar to a fork) are shared
-        LogMan::Msg::IFmt("clone: Unsupported flags w/o CLONE_THREAD (Shared Resources), {:X}", args->args.flags);
-        return false;
-      }
-    }
-
-    // We support everything here
-    return false;
-  };
-
-  // If there are flags that can't be handled regularly then we need to hand off to the true clone handler
-  if (HasUnhandledFlags(args)) {
-    if (!AnyFlagsSet(flags, CLONE_THREAD)) {
-      // Has an unsupported flag
-      // Fall to a handler that can handle this case
-
-      args->SignalMask = ~0ULL;
-      ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &args->SignalMask, &args->SignalMask, sizeof(args->SignalMask));
-
-      // Need to create a stack for the host thread.
-      // LockBeforeFork grabs the allocator mutex to block allocations temporarily, so this must be allocated before
-      args->StackSize = FEX::LinuxEmulation::Threads::STACK_SIZE;
-      args->NewStack = FEX::LinuxEmulation::Threads::AllocateStackObject();
-
-      FEX::HLE::_SyscallHandler->LockBeforeFork(Frame->Thread);
-
-      uint64_t Result {};
-      if (args->Type == TYPE_CLONE2) {
-        Result = Clone2Handler(Frame, args);
-      } else {
-        Result = Clone3Handler(Frame, args);
-      }
-
-      if (Result != 0) {
-        // Parent
-        // Unlock the mutexes on both sides of the fork
-        FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, false);
-
-        ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &args->SignalMask, nullptr, sizeof(args->SignalMask));
-      }
-      return Result;
-    } else {
-      LogMan::Msg::IFmt("Unsupported flag with CLONE_THREAD. This breaks TLS, falling down classic thread path");
-      PrintFlags(flags);
-    }
-  }
-
-  constexpr uint64_t TASK_MAX = (1ULL << 48); // 48-bits until we can query the host side VA sanely. AArch64 doesn't expose this in cpuinfo
-  if (args->args.tls && args->args.tls >= TASK_MAX) {
-    return -EPERM;
-  }
-
-  auto Thread = Frame->Thread;
-
-  if (AnyFlagsSet(flags, CLONE_PTRACE)) {
-    PrintFlags(flags);
-    LogMan::Msg::DFmt("clone: Ptrace* not supported");
-  }
-
-  if (!(flags & CLONE_THREAD)) {
-    // CLONE_PARENT is ignored (Implied by CLONE_THREAD)
-    return FEX::HLE::ForkGuest(Thread, Frame, args);
-  } else {
-    auto NewThread = FEX::HLE::CreateNewThread(Thread->CTX, Frame, args);
-
-    // Return the new threads TID
-    uint64_t Result = NewThread->ThreadInfo.TID;
-
-    if (flags & CLONE_VFORK) {
-      // If VFORK is set then the calling process is suspended until the thread exits with execve or exit
-      NewThread->ExecutionThread->join(nullptr);
-
-      // Normally a thread cleans itself up on exit. But because we need to join, we are now responsible
-      FEX::HLE::_SyscallHandler->TM.DestroyThread(NewThread);
-    }
-
-    SYSCALL_ERRNO();
-  }
-};
 
 uint64_t SyscallHandler::HandleBRK(FEXCore::Core::CpuStateFrame* Frame, void* Addr) {
   // Defer signals before taking MMapMutex: GuestMunmap/GuestMmap below nest deferred signal sections,

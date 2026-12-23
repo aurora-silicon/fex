@@ -34,6 +34,7 @@ public:
    * @name Calls provided API functions
    * @{ */
 
+  // The owner must join the thread, unless the thread detaches itself.
   static fextl::unique_ptr<Thread> Create(ThreadFunc Func, void* Arg, Flags Flags = {}, const char* ThreadName = nullptr);
 
   static void CleanupAfterFork();

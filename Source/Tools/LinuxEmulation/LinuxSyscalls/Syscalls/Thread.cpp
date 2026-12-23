@@ -22,6 +22,7 @@ $end_info$
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/Event.h>
+#include <FEXCore/Utils/SignalDelegatorHelpers.h>
 #include <FEXCore/Utils/X64SyscallHelpers.h>
 
 #include <FEXHeaderUtils/Syscalls.h>
@@ -31,6 +32,7 @@ $end_info$
 #include <linux/futex.h>
 #include <linux/seccomp.h>
 #include <linux/sched.h>
+#include <optional>
 #include <stdint.h>
 #include <sched.h>
 #include <sys/personality.h>
@@ -44,9 +46,49 @@ $end_info$
 #include <unistd.h>
 #include <sys/fsuid.h>
 
+#ifndef PIDFD_THREAD
+#define PIDFD_THREAD O_EXCL
+#endif
+
 ARG_TO_STR(idtype_t, "%u")
 
 namespace FEX::HLE {
+
+enum TypeOfClone {
+  TYPE_CLONE2,
+  TYPE_CLONE3,
+};
+
+// Gives a new thread or process the stack and the TLS that its creator asked for.
+static void SetCloneState(FEXCore::Core::CpuStateFrame* Frame, const clone_args& args) {
+  if (args.stack) {
+    Frame->State.gregs[FEXCore::X86State::REG_RSP] = args.stack + args.stack_size;
+  }
+
+  if (args.flags & CLONE_SETTLS) {
+    auto tls = reinterpret_cast<void*>(args.tls);
+    if (FEX::HLE::_SyscallHandler->Is64BitMode()) {
+      x64::SetThreadArea(Frame, tls);
+    } else {
+      x32::SetThreadArea(Frame, tls);
+    }
+  }
+}
+
+static void SetChildTID(FEX::HLE::ThreadStateObject* Thread, const clone_args& args, pid_t TID) {
+  const uint64_t flags = args.flags;
+  auto child_tid = reinterpret_cast<pid_t*>(args.child_tid);
+
+  // Stores the child's TID at child_tid
+  if (flags & CLONE_CHILD_SETTID) {
+    (void)FaultSafeUserMemAccess::TryCopyToUser(child_tid, &TID, sizeof(TID));
+  }
+
+  // When the thread exits, clear the TID at child_tid
+  // Additionally wakeup a futex at that address
+  // Address /may/ be changed with SET_TID_ADDRESS syscall
+  Thread->ThreadInfo.clear_child_tid = flags & CLONE_CHILD_CLEARTID ? child_tid : nullptr;
+}
 
 struct ExecutionThreadHandler {
   FEXCore::Context::Context* CTX;
@@ -98,45 +140,40 @@ static void* ThreadHandler(void* Data) {
   return nullptr;
 }
 
-FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args) {
-  uint64_t flags = args->args.flags;
+static pid_t CreateNewThread(FEXCore::Core::CpuStateFrame* Frame, const clone_args& args) {
+  uint64_t flags = args.flags;
   auto NewThread = [&] {
     // This takes locks that a fork takes too. A guest signal handler must not run meanwhile, as it could fork.
     FEXCore::DeferredSignalRefCountGuard Guard {Frame->Thread};
-    return FEX::HLE::_SyscallHandler->TM.CreateThread(&Frame->State, args->args.parent_tid,
-                                                      FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame));
+    return FEX::HLE::_SyscallHandler->TM.CreateThread(&Frame->State, FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame));
   }();
 
   NewThread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
-  if (args->Type == TYPE_CLONE3) {
-    // stack pointer points to the lowest address to the stack
-    // set RSP to stack + size
-    NewThread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP] = args->args.stack + args->args.stack_size;
-  } else {
-    NewThread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP] = args->args.stack;
-  }
+  SetCloneState(NewThread->Thread->CurrentFrame, args);
 
+  // Set us to start just after the syscall instruction
   if (FEX::HLE::_SyscallHandler->Is64BitMode()) {
-    if (flags & CLONE_SETTLS) {
-      x64::SetThreadArea(NewThread->Thread->CurrentFrame, reinterpret_cast<void*>(args->args.tls));
-    }
-    // Set us to start just after the syscall instruction
     x64::AdjustRipForNewThread(NewThread->Thread->CurrentFrame);
   } else {
-    if (flags & CLONE_SETTLS) {
-      x32::SetThreadArea(NewThread->Thread->CurrentFrame, reinterpret_cast<void*>(args->args.tls));
-    }
     x32::AdjustRipForNewThread(NewThread->Thread->CurrentFrame);
   }
 
   // Initialize a new thread for execution.
   ExecutionThreadHandler Arg {
-    .CTX = CTX,
+    .CTX = Frame->Thread->CTX,
     .Thread = NewThread,
     .SignalMask = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame)->SignalInfo.CurrentSignalMask.Val,
   };
   // The new thread can't handle a signal before it has called RegisterTLSState. Like an internal one, it starts with all of them blocked.
   NewThread->ExecutionThread = FEXCore::Threads::Thread::Create(ThreadHandler, &Arg, {.Internal = true});
+
+  if (!NewThread->ExecutionThread->joinable()) {
+    // The host couldn't create it, for example because the user has too many threads. A created one is still joinable, as it waits for us.
+    FEXCore::DeferredSignalRefCountGuard Guard {Frame->Thread};
+    FEX::HLE::_SyscallHandler->TM.TrackThread(NewThread);
+    FEX::HLE::_SyscallHandler->TM.DestroyThread(NewThread);
+    return -EAGAIN;
+  }
 
   // Wait for the thread to have started.
   Arg.ThreadWaiting.Wait();
@@ -150,36 +187,22 @@ FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEX
     FEX::HLE::_SyscallHandler->DisableXIDCheck();
   }
 
-  // Return the new threads TID
-  uint64_t Result = NewThread->ThreadInfo.TID;
+  // The thread can end and free NewThread once it runs, so read this before.
+  const pid_t Result = NewThread->ThreadInfo.TID;
 
-  // Sets the child TID to pointer in ParentTID
-  if ((flags & CLONE_PARENT_SETTID) && args->args.parent_tid) {
-    const pid_t ChildTID = static_cast<pid_t>(Result);
-    (void)FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<pid_t*>(args->args.parent_tid), &ChildTID, sizeof(ChildTID));
+  // Stores the new thread's TID at parent_tid
+  if (flags & CLONE_PARENT_SETTID) {
+    (void)FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<pid_t*>(args.parent_tid), &Result, sizeof(Result));
   }
 
-  // Sets the child TID to the pointer in ChildTID
-  if ((flags & CLONE_CHILD_SETTID) && args->args.child_tid) {
-    NewThread->ThreadInfo.set_child_tid = reinterpret_cast<int32_t*>(args->args.child_tid);
-    const pid_t ChildTID = static_cast<pid_t>(Result);
-    (void)FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<pid_t*>(args->args.child_tid), &ChildTID, sizeof(ChildTID));
-  }
+  SetChildTID(NewThread, args, Result);
 
-  // When the thread exits, clear the child thread ID at ChildTID
-  // Additionally wakeup a futex at that address
-  // Address /may/ be changed with SET_TID_ADDRESS syscall
-  if (flags & CLONE_CHILD_CLEARTID) {
-    NewThread->ThreadInfo.clear_child_tid = reinterpret_cast<int32_t*>(args->args.child_tid);
-  }
-
-  // clone3 flag
-  if ((flags & CLONE_PIDFD) && args->args.pidfd) {
+  if (flags & CLONE_PIDFD) {
     // Use pidfd_open to emulate this flag
-    const int pidfd = ::syscall(SYSCALL_DEF(pidfd_open), Result, 0);
+    const int pidfd = ::syscall(SYSCALL_DEF(pidfd_open), Result, PIDFD_THREAD);
     if (pidfd == -1) {
       LogMan::Msg::EFmt("Couldn't get pidfd of TID {}. errno={}\n", Result, errno);
-    } else if (!FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<int*>(args->args.pidfd), &pidfd, sizeof(pidfd))) {
+    } else if (!FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<int*>(args.pidfd), &pidfd, sizeof(pidfd))) {
       ::close(pidfd);
     }
   }
@@ -192,246 +215,288 @@ FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEX
   // Wait for the thread to start running.
   Arg.StartRunningResponse.Wait();
 
-  return NewThread;
+  return Result;
 }
 
-uint64_t HandleNewClone(FEX::HLE::ThreadStateObject* Thread, FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame,
-                        FEX::HLE::clone3_args* CloneArgs) {
-  FEXCore::Allocator::InitializeThread();
-  auto GuestArgs = &CloneArgs->args;
-  uint64_t flags = GuestArgs->flags;
-  bool CreatedNewThreadObject {};
+// The flags of a process that the kernel handles. FEX handles the others, as far as it can.
+static uint64_t HostCloneFlags(uint64_t Flags) {
+  uint64_t FEXFlags = CLONE_VM | CLONE_SIGHAND | CLONE_CLEAR_SIGHAND | CLONE_VFORK | CLONE_SETTLS | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+  if (Flags & CLONE_VFORK) {
+    // CloneVFork's pipe only works if the parent and the child have their own FD tables.
+    FEXFlags |= CLONE_FILES;
+  }
+  return Flags & ~FEXFlags;
+}
 
-  if (flags & CLONE_THREAD) {
-    // Overwrite thread
-    Thread = FEX::HLE::_SyscallHandler->TM.CreateThread(&Frame->State, GuestArgs->parent_tid,
-                                                        FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame));
+// Returns the child's PID, 0 in the child, or a negative errno.
+static pid_t CloneFork(TypeOfClone Type, const clone_args& args) {
+  auto HostArgs = args;
+  HostArgs.flags = HostCloneFlags(HostArgs.flags);
+  // The child continues on its copy of this stack.
+  HostArgs.stack = 0;
+  HostArgs.stack_size = 0;
 
-    Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
-    if (GuestArgs->stack == 0) {
-      // Copies in the original thread's stack
-    } else {
-      Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP] = GuestArgs->stack;
-    }
+  const pid_t Result = Type == TYPE_CLONE3 ?
+                         ::syscall(SYSCALL_DEF(clone3), &HostArgs, sizeof(HostArgs)) :
+                         ::syscall(SYSCALL_DEF(clone), HostArgs.flags | HostArgs.exit_signal, nullptr, HostArgs.parent_tid, nullptr, nullptr);
+  return Result == -1 ? -errno : Result;
+}
 
-    // CLONE_PARENT_SETTID, CLONE_CHILD_SETTID, CLONE_CHILD_CLEARTID, CLONE_PIDFD will be handled by kernel
-    // Call execution thread directly since we already are on the new thread
-    CreatedNewThreadObject = true;
+// Like CloneFork. The parent also gets an FD for WaitForVForkChild. It is the read end of a pipe that the child closes when it exits or calls
+// execve.
+// FEX can't use `waitpid` for this since the child process may want to use it.
+// If we use `waitpid` then the kernel won't return the same data if asked again.
+static pid_t CloneVFork(TypeOfClone Type, const clone_args& args, int* WaitFD) {
+  int FDs[2];
+  if (::pipe2(FDs, O_CLOEXEC) != 0) {
+    return -errno;
+  }
+
+  const pid_t Result = CloneFork(Type, args);
+  // Before another thread can fork and copy these. The child keeps the write end.
+  if (Result != 0) {
+    ::close(FDs[1]);
+  }
+  if (Result > 0) {
+    *WaitFD = FDs[0];
   } else {
-    // If we don't have CLONE_THREAD then we are effectively a fork
-    // Clear all the other threads that are being tracked
-    // Frame->Thread is /ONLY/ safe to access when CLONE_THREAD flag is not set
+    ::close(FDs[0]);
+  }
+  return Result;
+}
+
+// Waits until the vfork child has closed its write end of the pipe.
+static void WaitForVForkChild(int FD) {
+  pollfd PollFD {.fd = FD, .events = POLLIN, .revents = 0};
+  while (::poll(&PollFD, 1, -1) == -1 && errno == EINTR)
+    ;
+  ::close(FD);
+}
+
+static void SetUpForkedChild(FEXCore::Core::CpuStateFrame* Frame, const clone_args& args) {
+  const uint64_t flags = args.flags;
+  auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+
+  // update the internal TID
+  ThreadObject->ThreadInfo.TID = FHU::Syscalls::gettid();
+  ThreadObject->ThreadInfo.PID = ::getpid();
+  FEX::HLE::_SyscallHandler->FM.UpdatePID(ThreadObject->ThreadInfo.PID);
+
+  // As in the kernel. It keeps the list of a 64-bit process itself.
+  ThreadObject->ThreadInfo.robust_list_head = 0;
+
+  SetCloneState(Frame, args);
+
+  if ((flags & (CLONE_VM | CLONE_VFORK)) == CLONE_VM) {
+    // As in the kernel, only these children don't keep the alternate signal stack.
+    FEXCore::Utils::SignalDelegatorHelpers::DisarmGuestAltStack(ThreadObject->SignalInfo.GuestAltStack);
+  }
+
+  if (flags & CLONE_CLEAR_SIGHAND) {
+    FEX::HLE::_SyscallHandler->GetSignalDelegator()->ResetGuestSignalHandlers();
+  }
+
+  SetChildTID(ThreadObject, args, ThreadObject->ThreadInfo.TID);
+}
+
+static uint64_t ForkGuest(FEXCore::Core::CpuStateFrame* Frame, TypeOfClone Type, const clone_args& args) {
+  const uint64_t flags = args.flags;
+  auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
+
+  // The kernel stores the TID and the pidfd, as that has to happen before the child runs. It can't write to a page with translated code, so
+  // make the page writable here. This can't be done under the fork locks, as the fault handler takes them. If the guest runs code from the
+  // same page before the fork, the TID isn't stored, or the clone fails with EFAULT for a pidfd. Another thread can do that, or a handler
+  // for a sent SIGSEGV or SIGBUS, which have to stay unblocked for faults.
+  constexpr uint64_t AllButFaults = ~((1ULL << (SIGSEGV - 1)) | (1ULL << (SIGBUS - 1)));
+  FEX::HLE::ThreadManager::SetSignalMask(AllButFaults);
+  if (flags & CLONE_PARENT_SETTID) {
+    (void)FaultSafeUserMemAccess::TryMakeWritable(reinterpret_cast<pid_t*>(args.parent_tid));
+  }
+  if (flags & CLONE_PIDFD) {
+    (void)FaultSafeUserMemAccess::TryMakeWritable(reinterpret_cast<int*>(args.pidfd));
+  }
+
+  pid_t Result;
+  std::optional<FEXCore::DeferredSignalRefCountGuard> ChildSetup;
+  {
+    FEXCore::ScopedSignalMasker Masker {~0ULL};
+
+    // Just before we fork, we lock all syscall mutexes so that both processes will end up with a locked mutex
+    FEX::HLE::_SyscallHandler->LockBeforeFork(Frame->Thread);
+
+    // XXX: We don't currently support a real `vfork`. It behaves like a fork whose parent waits until the child exits or calls execve.
+    // It also waits for processes that the child forks before that.
+    const bool IsVFork = flags & CLONE_VFORK;
+    int VForkFD {-1};
+    Result = IsVFork ? CloneVFork(Type, args, &VForkFD) : CloneFork(Type, args);
+
     // Unlock the mutexes on both sides of the fork
-    FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, true);
-
-    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &CloneArgs->SignalMask, nullptr, sizeof(CloneArgs->SignalMask));
-
-    Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
-    if (GuestArgs->stack == 0) {
-      // Copies in the original thread's stack
-    } else {
-      Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP] = GuestArgs->stack;
-    }
-  }
-
-  if (CloneArgs->Type == TYPE_CLONE3) {
-    // If we are coming from a clone3 handler then we need to adjust RSP.
-    Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP] += CloneArgs->args.stack_size;
-  }
-
-  if (FEX::HLE::_SyscallHandler->Is64BitMode()) {
-    if (flags & CLONE_SETTLS) {
-      x64::SetThreadArea(Thread->Thread->CurrentFrame, reinterpret_cast<void*>(GuestArgs->tls));
-    }
-    // Set us to start just after the syscall instruction
-    x64::AdjustRipForNewThread(Thread->Thread->CurrentFrame);
-  } else {
-    if (flags & CLONE_SETTLS) {
-      x32::SetThreadArea(Thread->Thread->CurrentFrame, reinterpret_cast<void*>(GuestArgs->tls));
-    }
-    x32::AdjustRipForNewThread(Thread->Thread->CurrentFrame);
-  }
-
-  // Depending on clone settings, our TID and PID could have changed
-  Thread->ThreadInfo.TID = FHU::Syscalls::gettid();
-  Thread->ThreadInfo.PID = ::getpid();
-  FEX::HLE::_SyscallHandler->FM.UpdatePID(Thread->ThreadInfo.PID);
-
-  if (CreatedNewThreadObject) {
-    FEX::HLE::_SyscallHandler->TM.TrackThread(Thread);
-  }
-
-  FEX::HLE::_SyscallHandler->RegisterTLSState(Thread);
-
-  // Start exuting the thread directly
-  // Our host clone starts in a new stack space, so it can't return back to the JIT space
-  CTX->ExecuteThread(Thread->Thread);
-
-  constexpr uint64_t AllSignals = ~0ULL;
-  ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &AllSignals, nullptr, sizeof(AllSignals));
-  FEX::HLE::_SyscallHandler->UninstallTLSState(Thread);
-
-  // The rest of the context remains as is and the thread will continue executing
-  return Thread->StatusCode;
-}
-
-static int CloneFork(uint32_t flags, uint64_t exit_signal) {
-  return ::syscall(SYSCALL_DEF(clone), (flags & (CLONE_FS | CLONE_FILES)) | exit_signal, nullptr, nullptr, nullptr, nullptr);
-}
-
-uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args) {
-  const uint64_t flags = args->args.flags;
-  auto stack = reinterpret_cast<const void*>(args->args.stack);
-  const uint64_t stack_size = args->args.stack_size;
-  auto parent_tid = reinterpret_cast<pid_t*>(args->args.parent_tid);
-  auto child_tid = reinterpret_cast<pid_t*>(args->args.child_tid);
-  auto tls = reinterpret_cast<void*>(args->args.tls);
-  const uint64_t exit_signal = args->args.exit_signal;
-
-  // Sanity check flags here.
-  if (args->Type == TypeOfClone::TYPE_CLONE3) {
-    constexpr uint64_t UnsupportedFlags = CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP | CLONE_NEWTIME;
-    if (args->args.flags & UnsupportedFlags) {
-      LogMan::Msg::EFmt("fork: Unsupported flags passed. {:#x}", args->args.flags & UnsupportedFlags);
-    }
-  }
-
-  // Just before we fork, we lock all syscall mutexes so that both processes will end up with a locked mutex
-  uint64_t Mask {~0ULL};
-  ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Mask, &Mask, sizeof(Mask));
-
-  FEX::HLE::_SyscallHandler->LockBeforeFork(Frame->Thread);
-
-  const bool IsVFork = flags & CLONE_VFORK;
-  pid_t Result {};
-  int CloneErrno = 0;
-  int VForkFDs[2] {-1, -1};
-  if (IsVFork) {
-    // Use pipes as a mechanism for knowing when the child process is exiting.
-    // FEX can't use `waitpid` for this since the child process may want to use it.
-    // If we use `waitpid` then the kernel won't return the same data if asked again.
-    if (pipe2(VForkFDs, O_CLOEXEC) != 0) {
-      const int PipeErrno = errno;
-      FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, false);
-      ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Mask, nullptr, sizeof(Mask));
-      return -PipeErrno;
-    }
-
-    // XXX: We don't currently support a real `vfork` as it causes problems.
-    // Currently behaves like a fork (with wait after the fact), which isn't correct. Need to find where the problem is
-    Result = CloneFork(flags, exit_signal);
-    if (Result == -1) {
-      CloneErrno = errno;
-    }
+    FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, Result == 0);
 
     if (Result == 0) {
-      // Close the read end of the pipe.
-      // Keep the write end open so the parent can poll it.
-      close(VForkFDs[0]);
-    } else {
-      // Close the write end of the pipe.
-      close(VForkFDs[1]);
-      if (Result == -1) {
-        close(VForkFDs[0]);
-        VForkFDs[0] = -1;
-      }
-    }
-  } else {
-    Result = CloneFork(flags, exit_signal);
-    if (Result == -1) {
-      CloneErrno = errno;
+      // The parent can already send signals. The guest's handlers must only run once the child is set up.
+      ChildSetup.emplace(Frame->Thread);
+    } else if (Result > 0 && IsVFork) {
+      WaitForVForkChild(VForkFD);
     }
   }
-  const bool IsChild = Result == 0;
 
-  if (IsChild) {
-    auto ThreadObject = static_cast<FEX::HLE::ThreadStateObject*>(Thread->FrontendPtr);
-    // Unlock the mutexes on both sides of the fork
-    FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, IsChild);
-
-    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Mask, nullptr, sizeof(Mask));
-
-    // Child
-    // update the internal TID
-    ThreadObject->ThreadInfo.TID = FHU::Syscalls::gettid();
-    ThreadObject->ThreadInfo.PID = ::getpid();
-    FEX::HLE::_SyscallHandler->FM.UpdatePID(ThreadObject->ThreadInfo.PID);
-    ThreadObject->ThreadInfo.clear_child_tid = nullptr;
-
-    // only a  single thread running so no need to remove anything from the thread array
-
-    // Handle child setup now
-    if (stack != nullptr) {
-      // use specified stack
-      Frame->State.gregs[FEXCore::X86State::REG_RSP] = reinterpret_cast<uint64_t>(stack) + stack_size;
-    } else {
-      // In the case of fork and nullptr stack then the child uses the same stack space as the parent
-      // Same virtual address, different addressspace
-    }
-
-    if (FEX::HLE::_SyscallHandler->Is64BitMode()) {
-      if (flags & CLONE_SETTLS) {
-        x64::SetThreadArea(Frame, tls);
-      }
-    } else {
-      // 32bit TLS doesn't just set the fs register
-      if (flags & CLONE_SETTLS) {
-        x32::SetThreadArea(Frame, tls);
-      }
-    }
-
-    // Sets the child TID to the pointer in ChildTID
-    if ((flags & CLONE_CHILD_SETTID) && child_tid) {
-      ThreadObject->ThreadInfo.set_child_tid = child_tid;
-      const pid_t ChildTID = ThreadObject->ThreadInfo.TID;
-      (void)FaultSafeUserMemAccess::TryCopyToUser(child_tid, &ChildTID, sizeof(ChildTID));
-    }
-
-    // When the thread exits, clear the child thread ID at ChildTID
-    // Additionally wakeup a futex at that address
-    // Address /may/ be changed with SET_TID_ADDRESS syscall
-    if (flags & CLONE_CHILD_CLEARTID) {
-      ThreadObject->ThreadInfo.clear_child_tid = child_tid;
-    }
-
-    // the rest of the context remains as is, this thread will keep executing
-    return 0;
-  } else {
-    if (Result != -1) {
-      if ((flags & CLONE_PARENT_SETTID) && parent_tid) {
-        const pid_t ChildTID = Result;
-        (void)FaultSafeUserMemAccess::TryCopyToUser(parent_tid, &ChildTID, sizeof(ChildTID));
-      }
-    }
-
-    // Unlock the mutexes on both sides of the fork
-    FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, IsChild);
-
-    ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Mask, nullptr, sizeof(Mask));
-
-    // VFork needs the parent to wait for the child to exit.
-    if (FEXCore::Utils::X64Syscall::ShouldWaitVForkChild(IsVFork, Result)) {
-      // Wait for the read end of the pipe to close.
-      pollfd PollFD {};
-      PollFD.fd = VForkFDs[0];
-      PollFD.events = POLLIN | POLLOUT | POLLRDHUP | POLLERR | POLLHUP | POLLNVAL;
-
-      // Mask all signals until the child process returns.
-      sigset_t SignalMask {};
-      sigfillset(&SignalMask);
-      while (ppoll(&PollFD, 1, nullptr, &SignalMask) == -1 && errno == EINTR)
-        ;
-
-      // Close the read end now.
-      close(VForkFDs[0]);
-    }
-
-    // Parent
-    if (Result == -1) {
-      return -CloneErrno;
-    }
-    return Result;
+  if (Result == 0) {
+    // This writes to the guest's memory, which can fault.
+    SetUpForkedChild(Frame, args);
+    ChildSetup.reset();
   }
+
+  // Back to the guest's mask. A handler that ran meanwhile may have changed it.
+  constexpr uint64_t None {};
+  FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigProcMask(ThreadObject, SIG_BLOCK, &None, nullptr);
+
+  // In the child, the rest of the context remains as is, this thread will keep executing
+  return Result;
+}
+
+// The rules of kernel/fork.c. The kernel never sees the arguments of a thread, and FEX removes some flags of a process.
+static bool AreCloneArgsValid(const clone_args& args) {
+  const uint64_t Flags = args.flags;
+  const auto Exclusive = [Flags](uint64_t A, uint64_t B) {
+    return !(Flags & A) || !(Flags & B);
+  };
+  const auto Requires = [Flags](uint64_t A, uint64_t B) {
+    return !(Flags & A) || (Flags & B);
+  };
+
+  return (Exclusive(CLONE_PIDFD, CLONE_PARENT_SETTID) || args.pidfd != args.parent_tid) && Requires(CLONE_THREAD, CLONE_SIGHAND) &&
+         Requires(CLONE_SIGHAND, CLONE_VM) && Exclusive(CLONE_SIGHAND, CLONE_CLEAR_SIGHAND) && Exclusive(CLONE_FS, CLONE_NEWNS | CLONE_NEWUSER) &&
+         Exclusive(CLONE_THREAD, CLONE_NEWUSER | CLONE_NEWPID) && Exclusive(CLONE_PIDFD, CLONE_DETACHED);
+}
+
+static uint64_t CloneHandler(FEXCore::Core::CpuStateFrame* Frame, TypeOfClone Type, const clone_args& args) {
+  const uint64_t flags = args.flags;
+
+  if (!AreCloneArgsValid(args)) {
+    return -EINVAL;
+  }
+
+  if (flags & CLONE_SETTLS) {
+    if (!FEX::HLE::_SyscallHandler->Is64BitMode()) {
+      if (const uint64_t Error = x32::CheckCloneTLS(reinterpret_cast<const void*>(args.tls)); Error != 0) {
+        return Error;
+      }
+    } else if (args.tls >= SyscallHandler::TASK_MAX_64BIT) {
+      return -EPERM;
+    }
+  }
+
+  if (!(flags & CLONE_THREAD)) {
+    const uint64_t Copied = flags & ~HostCloneFlags(flags) & (CLONE_VM | CLONE_SIGHAND | CLONE_FILES);
+    if (Copied) {
+      LogMan::Msg::IFmt("clone: The child gets copies of what these flags share: {:X}", Copied);
+    }
+    return ForkGuest(Frame, Type, args);
+  }
+
+  constexpr uint64_t UNHANDLED_FLAGS = CLONE_VFORK | CLONE_PTRACE | CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC |
+                                       CLONE_NEWNET | CLONE_NEWTIME | CLONE_IO | CLONE_INTO_CGROUP;
+  if ((flags & UNHANDLED_FLAGS) || args.set_tid_size > 0) {
+    LogMan::Msg::IFmt("clone: Ignoring flags {:X} and {} set_tid entries with CLONE_THREAD", flags & UNHANDLED_FLAGS, args.set_tid_size);
+  }
+
+  constexpr uint64_t SHARED_FLAGS = CLONE_SYSVSEM | CLONE_FS | CLONE_FILES;
+  if ((flags & SHARED_FLAGS) != SHARED_FLAGS) {
+    LogMan::Msg::IFmt("clone: CLONE_THREAD without all of the shared resource flags, {:X}", flags);
+  }
+
+  if (flags & CLONE_PIDFD) {
+    if (!FaultSafeUserMemAccess::TryMakeWritable(reinterpret_cast<int*>(args.pidfd))) {
+      return -EFAULT;
+    }
+
+    // Fail before there is a thread if the kernel has no pidfds for threads, or if there is no free FD.
+    const int Probe = ::syscall(SYSCALL_DEF(pidfd_open), FHU::Syscalls::gettid(), PIDFD_THREAD);
+    if (Probe == -1) {
+      return -errno;
+    }
+    ::close(Probe);
+  }
+
+  return CreateNewThread(Frame, args);
+}
+
+uint64_t Clone2Handler(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, void* stack, pid_t* parent_tid, pid_t* child_tid, void* tls) {
+  // This syscall isn't able to select TIDs or cgroups.
+  const clone_args args {
+    .flags = flags & ~CSIGNAL,                       // This no longer contains CSIGNAL
+    .pidfd = reinterpret_cast<uint64_t>(parent_tid), // For clone, pidfd is duplicated here
+    .child_tid = reinterpret_cast<uint64_t>(child_tid),
+    .parent_tid = reinterpret_cast<uint64_t>(parent_tid),
+    .exit_signal = flags & CSIGNAL,
+    .stack = reinterpret_cast<uint64_t>(stack), // The top of the stack, so stack_size stays 0
+    .tls = reinterpret_cast<uint64_t>(tls),
+  };
+  return CloneHandler(Frame, TYPE_CLONE2, args);
+}
+
+// As clone3_args_valid in kernel/fork.c. The kernel checks a process again, and may know more flags.
+static bool AreClone3ArgsValid(const clone_args& args, size_t size) {
+  constexpr uint64_t KnownFlags = 0xffff'ffffULL | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP;
+  if ((args.flags & CLONE_THREAD) && (args.flags & ~KnownFlags)) {
+    return false;
+  }
+
+  if (args.flags & (CLONE_DETACHED | (CSIGNAL & ~CLONE_NEWTIME))) {
+    return false;
+  }
+
+  if (args.exit_signal > SignalDelegator::MAX_SIGNALS || ((args.flags & (CLONE_THREAD | CLONE_PARENT)) && args.exit_signal != 0)) {
+    return false;
+  }
+
+  constexpr uint64_t MaxPIDNamespaceLevel = 32;
+  if ((args.set_tid == 0) != (args.set_tid_size == 0) || args.set_tid_size > MaxPIDNamespaceLevel) {
+    return false;
+  }
+
+  if ((args.flags & CLONE_INTO_CGROUP) && (size < CLONE_ARGS_SIZE_VER2 || args.cgroup > INT_MAX)) {
+    return false;
+  }
+
+  constexpr uint64_t StackMax = SyscallHandler::TASK_MAX_64BIT;
+  return (args.stack == 0) == (args.stack_size == 0) && args.stack_size <= StackMax && args.stack <= StackMax - args.stack_size;
+}
+
+static uint64_t Clone3Handler(FEXCore::Core::CpuStateFrame* Frame, clone_args* cl_args, size_t size) {
+  if (const int32_t SizeErr = FEXCore::Utils::X64Syscall::ValidateClone3ArgsSize(size); SizeErr != 0) {
+    return SizeErr;
+  }
+
+  clone_args args {};
+  const size_t CopySize = std::min(sizeof(clone_args), size);
+  if (!FaultSafeUserMemAccess::TryCopyFromUser(&args, cl_args, CopySize)) {
+    return -EFAULT;
+  }
+
+  if (size > sizeof(clone_args)) {
+    const auto* Tail = reinterpret_cast<const uint8_t*>(cl_args) + sizeof(clone_args);
+    size_t Remaining = size - sizeof(clone_args);
+    uint8_t Chunk[64];
+    while (Remaining > 0) {
+      const size_t Step = std::min(Remaining, sizeof(Chunk));
+      if (!FaultSafeUserMemAccess::TryCopyFromUser(Chunk, Tail, Step)) {
+        return -EFAULT;
+      }
+      if (FEXCore::Utils::X64Syscall::HasNonZeroTrailingBytes(Chunk, Step)) {
+        return -E2BIG;
+      }
+      Tail += Step;
+      Remaining -= Step;
+    }
+  }
+
+  if (!AreClone3ArgsValid(args, size)) {
+    return -EINVAL;
+  }
+
+  return CloneHandler(Frame, TYPE_CLONE3, args);
 }
 
 void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
@@ -440,84 +505,19 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     FEX_UNREACHABLE;
   });
 
-  REGISTER_SYSCALL_IMPL(fork, ([](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t {
-                          FEX::HLE::clone3_args args {.Type = TypeOfClone::TYPE_CLONE2,
-                                                      .args = {
-                                                        .flags = 0,
-                                                        .pidfd = 0,
-                                                        .child_tid = 0,
-                                                        .parent_tid = 0,
-                                                        .exit_signal = SIGCHLD,
-                                                        .stack = 0,
-                                                        .stack_size = 0,
-                                                        .tls = 0,
-                                                        .set_tid = 0,
-                                                        .set_tid_size = 0,
-                                                        .cgroup = 0,
-                                                      }};
+  REGISTER_SYSCALL_IMPL(
+    fork, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t { return Clone2Handler(Frame, SIGCHLD, nullptr, nullptr, nullptr, nullptr); });
 
-                          return ForkGuest(Frame->Thread, Frame, &args);
-                        }));
-
-  REGISTER_SYSCALL_IMPL(vfork, ([](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t {
-                          FEX::HLE::clone3_args args {.Type = TypeOfClone::TYPE_CLONE2,
-                                                      .args = {
-                                                        .flags = CLONE_VFORK,
-                                                        .pidfd = 0,
-                                                        .child_tid = 0,
-                                                        .parent_tid = 0,
-                                                        .exit_signal = SIGCHLD,
-                                                        .stack = 0,
-                                                        .stack_size = 0,
-                                                        .tls = 0,
-                                                        .set_tid = 0,
-                                                        .set_tid_size = 0,
-                                                        .cgroup = 0,
-                                                      }};
-
-                          return ForkGuest(Frame->Thread, Frame, &args);
-                        }));
+  REGISTER_SYSCALL_IMPL(vfork, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t {
+    return Clone2Handler(Frame, CLONE_VFORK | SIGCHLD, nullptr, nullptr, nullptr, nullptr);
+  });
 
   REGISTER_SYSCALL_IMPL(getpgrp, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t {
     uint64_t Result = ::getpgrp();
     SYSCALL_ERRNO();
   });
 
-  REGISTER_SYSCALL_IMPL(clone3, ([](FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::kernel_clone3_args* cl_args, size_t size) -> uint64_t {
-                          const int32_t SizeErr = FEXCore::Utils::X64Syscall::ValidateClone3ArgsSize(size);
-                          if (SizeErr != 0) {
-                            return static_cast<uint64_t>(static_cast<int64_t>(SizeErr));
-                          }
-                          if (!cl_args) {
-                            return -EFAULT;
-                          }
-
-                          FEX::HLE::clone3_args args {};
-                          args.Type = TypeOfClone::TYPE_CLONE3;
-                          const size_t CopySize = std::min(sizeof(FEX::HLE::kernel_clone3_args), size);
-                          if (!FaultSafeUserMemAccess::TryCopyFromUser(&args.args, cl_args, CopySize)) {
-                            return -EFAULT;
-                          }
-
-                          if (size > sizeof(FEX::HLE::kernel_clone3_args)) {
-                            const auto* Tail = reinterpret_cast<const uint8_t*>(cl_args) + sizeof(FEX::HLE::kernel_clone3_args);
-                            size_t Remaining = size - sizeof(FEX::HLE::kernel_clone3_args);
-                            uint8_t Chunk[64];
-                            while (Remaining > 0) {
-                              const size_t Step = std::min(Remaining, sizeof(Chunk));
-                              if (!FaultSafeUserMemAccess::TryCopyFromUser(Chunk, Tail, Step)) {
-                                return -EFAULT;
-                              }
-                              if (FEXCore::Utils::X64Syscall::HasNonZeroTrailingBytes(Chunk, Step)) {
-                                return -E2BIG;
-                              }
-                              Tail += Step;
-                              Remaining -= Step;
-                            }
-                          }
-
-                          return CloneHandler(Frame, &args);
-                        }));
+  REGISTER_SYSCALL_IMPL(clone3, Clone3Handler);
 
   REGISTER_SYSCALL_IMPL(exit, [](FEXCore::Core::CpuStateFrame* Frame, int status) -> uint64_t {
     // TLS/DTV teardown is something FEX can't control. Disable glibc checking when we leave a pthread.
@@ -525,10 +525,12 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     FEXCore::Allocator::YesIKnowImNotSupposedToUseTheGlibcAllocator::HardDisable();
     auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
-    if (ThreadObject->ThreadInfo.clear_child_tid) {
-      auto Addr = std::atomic_ref<int32_t>(*ThreadObject->ThreadInfo.clear_child_tid);
-      Addr.store(0);
-      syscall(SYSCALL_DEF(futex), ThreadObject->ThreadInfo.clear_child_tid, FUTEX_WAKE, ~0ULL, 0, 0, 0);
+    // Like the kernel, ignore a slot that can't be written.
+    if (int32_t* Slot = ThreadObject->ThreadInfo.clear_child_tid; Slot && FaultSafeUserMemAccess::TryMakeWritable(Slot)) {
+      // A joining thread can free the slot once it is 0, so this must be a single store. It isn't a store-release, as the slot can be misaligned.
+      std::atomic_thread_fence(std::memory_order_release);
+      __atomic_store_n(Slot, 0, __ATOMIC_RELAXED);
+      syscall(SYSCALL_DEF(futex), Slot, FUTEX_WAKE, ~0ULL, 0, 0, 0);
     }
 
     ThreadObject->StatusCode = status;
@@ -546,7 +548,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
       FEX::LinuxEmulation::Threads::LongjumpDeallocateAndExit(ThreadObject, status);
     } else {
       FEX::HLE::_SyscallHandler->TM.DestroyThread(ThreadObject, true);
-      FEX::LinuxEmulation::Threads::DeallocateStackObjectAndExit(nullptr, status);
+      ::syscall(SYSCALL_DEF(exit), status);
     }
     // This will never be reached
     std::terminate();
