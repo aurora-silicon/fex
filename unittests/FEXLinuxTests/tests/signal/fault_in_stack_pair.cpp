@@ -108,7 +108,8 @@ static Result Run(const uint8_t* Function, uint8_t* Stack, void (*Change_)(greg_
   Change = Change_;
   Seen = {};
   Result R {0x1111, 0x2222, 0x3333};
-  __asm volatile("sub " SP ", 128; call " DI "; add " SP ", 128;"
+  // The cmp sets PF, for the pairs that change it.
+  __asm volatile("sub " SP ", 128; cmp eax, eax; call " DI "; add " SP ", 128;"
                  : "+a"(R.RegA), "+c"(R.RegC), "+d"(R.RegD), "+S"(Stack), "+D"(Function)
                  :
                  : "cc", "memory", "mm0", "st", "xmm0");
@@ -145,6 +146,11 @@ PAIR(pair_load_vector, "nop", "movsd xmm0, [" SP "]", "movsd xmm1, [" SP " + 8]"
 PAIR(pair_store_carry, "mov edx, -1; add edx, 2", "mov [" SP "], " A, "mov [" SP " + " WORD "], " C, "adc " C ", 0");
 PAIR(pair_store_cmc, "mov edx, -1; add edx, 2", "mov [" SP "], " A "; cmc", "mov [" SP " + " WORD "], " C, "adc " C ", 0");
 PAIR(pair_push_flags, "cmp eax, eax", PUSHF, PUSHF, "nop");
+// Only the setp needs PF, and FEX can keep that in a register of the block.
+PAIR(pair_push_pf_clear, "mov eax, 0x0000; sahf", "push " A, "push " C, "setp dl; add " SI ", 1");
+PAIR(pair_push_pf_set, "mov eax, 0x0400; sahf", "push " A, "push " C, "setp dl; add " SI ", 1");
+PAIR(pair_push_equal, "pxor xmm0, xmm0; ucomisd xmm0, xmm0", "push " A, "push " C, "setp dl; add " SI ", 1");
+PAIR(pair_push_unordered, "pcmpeqd xmm0, xmm0; ucomisd xmm0, xmm0", "push " A, "push " C, "setp dl; add " SI ", 1");
 PAIR(pair_store_x87, "fld1", "mov [" SP "], " A, "mov [" SP " + " WORD "], " C, "fistp dword ptr [" SP "]; mov edx, [" SP "]");
 PAIR(pair_store_x87_branch, "fld1", "mov [" SP "], " A, "mov [" SP " + " WORD "], " C, "jmp 2f; 2: fistp dword ptr [" SP "]; mov edx, [" SP "]");
 
@@ -250,6 +256,25 @@ TEST_CASE("Signals: second of two neighbouring stack accesses faults") {
   CHECK(StackIs(Low));
   CHECK((Load(Low) & 0x8D5) == 0x44);
   CHECK((Load(Low - W) & 0x8D5) == 0x44);
+
+  // PF may only be in a register of the block at the fault. FEX repeats both pushes then and reports the first one.
+  const struct {
+    const uint8_t *Function, *Second;
+    Word PF;
+  } Parity[] = {
+    {pair_push_pf_clear, pair_push_pf_clear_second, 0},
+    {pair_push_pf_set, pair_push_pf_set_second, 1},
+    {pair_push_equal, pair_push_equal_second, 0},
+    {pair_push_unordered, pair_push_unordered_second, 1},
+  };
+  for (const auto& Test : Parity) {
+    Store(Low - W, 0);
+    R = Run(Test.Function, Low + W);
+    CHECK(StackIs(Is(Test.Second) ? Low : Low + W));
+    CHECK((R.RegD & 0xFF) == Test.PF);
+    CHECK(Load(Low) == R.RegA);
+    CHECK(Load(Low - W) == 0x2222);
+  }
 
   // The x87 stack is not in the context at the fault, so FEX repeats both stores here and reports the first one.
   for (const auto* Function : {pair_store_x87, pair_store_x87_branch}) {

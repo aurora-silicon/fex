@@ -94,7 +94,7 @@ struct OpDispatchTestEnv {
   uint8_t* CodeBuf {};
   static constexpr size_t CodeBufSize = 4096 * 2;
 
-  OpDispatchTestEnv() {
+  explicit OpDispatchTestEnv(const FEXCore::HostFeatures& Features = {}) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -110,7 +110,6 @@ struct OpDispatchTestEnv {
     SyscallHandler.ExecBase = reinterpret_cast<uint64_t>(CodeBuf);
     SyscallHandler.ExecSize = CodeBufSize;
 
-    FEXCore::HostFeatures Features {};
     CTX = FEXCore::Context::Context::CreateNewContext(Features);
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
@@ -339,4 +338,45 @@ TEST_CASE("OpDispatchBuilder - CachedIndexedNamedVectorConstants flat cache key 
   CHECK(Access::CachedIndexedNamedVectorConstants(D).size() == 1);
 
   D->DelayedDisownBuffer();
+}
+
+TEST_CASE("OpDispatchBuilder - a pair of pushes is not marked while PF is forwarded") {
+  // sahf; push rax; push rcx; setp dl; add rsi, 1; ret
+  constexpr uint8_t Code[] = {0x9E, 0x50, 0x51, 0x0F, 0x9A, 0xC2, 0x48, 0x83, 0xC6, 0x01, 0xC3};
+
+  for (const bool APFLG : {false, true}) {
+    for (const bool WithSAHF : {false, true}) {
+      DYNAMIC_SECTION("SupportsAPFLG=" << APFLG << " WithSAHF=" << WithSAHF) {
+        FEXCore::HostFeatures Features {};
+        Features.SupportsFlagM = true;
+        Features.SupportsAPFLG = APFLG;
+        OpDispatchTestEnv Env(Features);
+        std::memcpy(Env.CodeBuf, Code, sizeof(Code));
+
+        const uint64_t RIP = reinterpret_cast<uint64_t>(Env.CodeBuf) + (WithSAHF ? 0 : 1);
+        const int64_t SecondPush = WithSAHF ? 2 : 1;
+        Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, RIP, 0);
+        auto Res = static_cast<FEXCore::Context::ContextImpl*>(Env.CTX.get())->GenerateIR(Env.Thread, RIP, false, 0);
+        REQUIRE(Res.IRView.has_value());
+
+        size_t Pairs = 0;
+        size_t Marked = 0;
+        for (auto [BlockNode, BlockHeader] : Res.IRView->GetBlocks()) {
+          for (auto [CodeNode, IROp] : Res.IRView->GetCode(BlockNode)) {
+            if (IROp->Op == FEXCore::IR::OP_PUSHTWO) {
+              ++Pairs;
+            } else if (IROp->Op == FEXCore::IR::OP_GUESTOPCODE && IROp->C<FEXCore::IR::IROp_GuestOpcode>()->SecondOfPair) {
+              ++Marked;
+              CHECK(IROp->C<FEXCore::IR::IROp_GuestOpcode>()->GuestEntryOffset == SecondPush);
+            }
+          }
+        }
+        CHECK(Pairs == 1);
+        // With APFLG, the setp uses the value from the sahf, and nothing puts it into NZCV. Without it, PF is in its register.
+        CHECK(Marked == (APFLG && WithSAHF ? 0 : 1));
+
+        Env.Thread->OpDispatcher->DelayedDisownBuffer();
+      }
+    }
+  }
 }

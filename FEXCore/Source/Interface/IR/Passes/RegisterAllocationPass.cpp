@@ -1489,7 +1489,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             Marker = View.GetNode(Marker->Header.Previous);
           }
           auto* Op = View.GetOp<IROp_Header>(Marker)->CW<IROp_GuestOpcode>();
-          Op->SecondOfPair = !Op->PendingState;
+          Op->SecondOfPair = !Op->PendingState && !Op->ForwardedPFAF;
         }
         IREmit->RemovePostRA(LastNode);
         ForgetLastNode();
