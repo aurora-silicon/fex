@@ -196,12 +196,21 @@ ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEX
     }
   }
 
-  if (i != 0 && InlineTail->OffsetToCarryNotInverted != 0) {
+  auto GetBit = [&](uint32_t OffsetToBits) {
+    if (i == 0 || OffsetToBits == 0) {
+      return false;
+    }
     const uint32_t Entry = i - 1;
-    const auto Bits = reinterpret_cast<const uint8_t*>(Tail + InlineTail->OffsetToCarryNotInverted);
-    Info.CarryInverted = !((Bits[Entry / 8] >> (Entry % 8)) & 1);
-  }
+    const auto Bits = reinterpret_cast<const uint8_t*>(Tail + OffsetToBits);
+    return ((Bits[Entry / 8] >> (Entry % 8)) & 1) != 0;
+  };
+  Info.CarryInverted = !GetBit(InlineTail->OffsetToCarryNotInverted);
+  Info.PendingState = GetBit(InlineTail->OffsetToPendingState);
   return Info;
+}
+
+bool ContextImpl::HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  return GetGuestInstructionFromHostPC(Thread, HostPC).PendingState;
 }
 
 uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
@@ -575,6 +584,19 @@ void ContextImpl::ResumeAfterFork(bool Child) {
   DiskCache.ResumeAfterFork(Child);
 }
 
+bool ContextImpl::PrepareForRightsChange() {
+  FEXCore::ScopedSignalMasker Masker {~0ULL};
+  fextl::unique_ptr<WorkQueueThread> Retirer;
+  {
+    std::scoped_lock lk {CodeBufferRetirerLock};
+    Retirer = std::move(CodeBufferRetirer);
+  }
+  const bool RetirerEnded = Retirer != nullptr;
+  // Not under the lock: its work needs CodeInvalidationMutex, and a thread that holds this can be waiting for the lock.
+  Retirer.reset();
+  return RetirerEnded;
+}
+
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CodeInvalidationMutex.lock();
   ThreadListLock.lock();
@@ -719,9 +741,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       // Checking every instruction before it runs costs a CRC and an exit path per instruction, which made such code about 30
       // times its normal size. Here one check covers a range of instructions: from the start of the block or the instruction
       // after one that can change code, up to and including the next one that can. That is an instruction that can write guest
-      // memory, or a fence, which is how SERIALIZE makes other threads' changes visible. So this thread's own changes are seen
-      // before the next instruction runs, as before, and other threads' changes at the next range, which every serializing
-      // instruction starts.
+      // memory, or a fence. So this thread's own changes are seen before the next instruction runs, as before, and other threads'
+      // changes at the next range. Serializing instructions end the block, so there is always a new range behind them.
       // The range grows as instructions are dispatched, so its check is patched with the size and CRC as it goes.
       IR::IROp_ValidateCode* InlineCheck {};
       IR::IROp_Constant* InlineCheckCRC {};
@@ -766,7 +787,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         const bool SideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
         Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
 
-        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects);
+        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects,
+                                                    InstAddress <= BlockInfo->LastFoldedBranch);
 
         const uint8_t ValidateSize = DecodedInfo->ValidateSize;
         const bool CheckInstruction = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection;
@@ -1195,20 +1217,6 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     if (Hit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
-        fextl::vector<uint64_t> UnprotectedPages;
-        {
-          auto ReadLock = Thread->LookupCache->Shared->AcquireReadLock();
-          for (auto& CodePage : Hit->GuestPages) {
-            if (!Thread->LookupCache->Shared->HasCodePage(CodePage, ReadLock)) {
-              UnprotectedPages.push_back(CodePage);
-            }
-          }
-        }
-        for (auto CodePage : UnprotectedPages) {
-          // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
-          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-        }
-
         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
         uintptr_t CachedHostCode = 0;
@@ -1768,6 +1776,51 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
     Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
   }
+}
+
+void ContextImpl::CountCodeDrop() {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+#endif
+
+  CodeDrops.fetch_add(1, std::memory_order_release);
+}
+
+// On x86, a thread can go on with old code after another thread changed it, but only up to its next serializing instruction.
+//
+// Dropping code removes the links and lookup entries that lead to it, and empties all call-return stacks. But a thread can bring back two
+// things afterwards:
+// - If it is in that code, it goes on there. If it then makes a call, it has a return address into the dropped code on its stack again.
+// - If it was about to copy the entry from its L2 to its L1 cache, the entry is in L1 again. See LookupCache::DropUnlockedL1Entries.
+//
+// So blocks end at serializing instructions, and the thread compares the number of drops with that of the last time there. If they
+// differ, it empties its own stack and, if it has an L2 cache, L1. It has left its block at that point, so nothing leads to the dropped
+// code anymore.
+//
+// A drop is counted when the caches of all threads are clear, and before the guest code can change. Earlier, a thread could take the new
+// number and then still enter the dropped code through its own cache. Later, it could know of the change and not see the new number.
+bool ContextImpl::SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) {
+  // Read before anything is emptied: if there is another drop meanwhile, the next time finds it.
+  const auto Current = CodeDrops.load(std::memory_order_acquire);
+  if (Current == SeenCodeDrops) {
+    return false;
+  }
+
+  Thread->CurrentFrame->SeenCodeDrops = Current;
+  Thread->LookupCache->DropUnlockedL1Entries();
+  Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+  return true;
+}
+
+void ContextImpl::SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame) {
+  auto CTX = static_cast<ContextImpl*>(Frame->Thread->CTX);
+#ifdef _WIN32
+  // Without FEXUnixLib, VirtualDontNeed decommits the stack and commits it again with the protection that it had. A thread that drops code
+  // does the same to all stacks, with this mutex held. If both did it at once, one could find the stack decommitted, without a
+  // protection. Its commit would fail, and the stack would stay decommitted.
+  auto lk = GuardSignalDeferringSection<std::shared_lock>(CTX->CodeInvalidationMutex, Frame->Thread);
+#endif
+  CTX->SerializeThread(Frame->Thread, Frame->SeenCodeDrops);
 }
 
 void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {

@@ -25,6 +25,8 @@ enum ContextFlags : uint32_t {
   CONTEXT_FLAG_SYSCALL_TRAP = (1U << 3),
   // Interrupted by an asynchronous signal, which JIT code only takes where all guest state is in its registers and the context.
   CONTEXT_FLAG_EXACT_STATE = (1U << 4),
+  // The interrupted code was going to leave its block, see ThreadStateObject::SignalInfo::LeaveBlock.
+  CONTEXT_FLAG_LEAVE_BLOCK = (1U << 5),
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
@@ -59,6 +61,8 @@ struct X86ContextBackup {
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;
+  // CpuStateFrame::SeenCodeDrops when the signal arrived
+  uint64_t SeenCodeDrops;
   FEXCore::Core::CPUState GuestState;
   static constexpr int RedZoneSize = 128;
 };
@@ -91,6 +95,8 @@ struct ArmContextBackup {
   uint64_t FPStateLocation;
   uint64_t UContextLocation;
   uint64_t SigInfoLocation;
+  // CpuStateFrame::SeenCodeDrops when the signal arrived
+  uint64_t SeenCodeDrops;
   FEXCore::Core::CPUState GuestState;
 
   // Arm64 doesn't have a red zone

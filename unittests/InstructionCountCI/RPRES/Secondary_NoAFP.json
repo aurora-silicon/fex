@@ -8,8 +8,7 @@
       "AFP",
       "SVE128",
       "SVE256"
-    ],
-    "BinaryCacheVersion": 83
+    ]
   },
   "Instructions": {
     "rsqrtss xmm0, xmm1": {

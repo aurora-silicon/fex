@@ -1,13 +1,14 @@
 {
   "Features": {
     "Bitness": 64,
-    "EnabledHostFeatures": [],
+    "EnabledHostFeatures": [
+      "CRYPTO"
+    ],
     "DisabledHostFeatures": [
       "AFP",
       "SVE256",
       "SVE128"
-    ],
-    "BinaryCacheVersion": 83
+    ]
   },
   "Instructions": {
     "vpermq ymm0, ymm1, 1": {

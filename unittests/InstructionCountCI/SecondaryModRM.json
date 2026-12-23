@@ -10,8 +10,7 @@
       "AFP",
       "FLAGM",
       "FLAGM2"
-    ],
-    "BinaryCacheVersion": 83
+    ]
   },
   "Instructions": {
     "xgetbv": {

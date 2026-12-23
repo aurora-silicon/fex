@@ -105,6 +105,9 @@ namespace CPU {
       // Offset after this block to one bit for each RIP entry, which is set if the host carry is CF. Usually it's the inverse of CF, and if
       // that is so for all entries, this is 0.
       uint32_t OffsetToCarryNotInverted;
+
+      // The same for instructions that run while some guest state isn't in the context or static registers yet, like x87 registers.
+      uint32_t OffsetToPendingState;
     };
 
     /**

@@ -129,6 +129,17 @@ void LookupCache::ShrinkL1Table(L1Set* Sets, size_t NumSets) {
   }
 }
 
+void LookupCache::ClearL1Table(L1Set* Sets, size_t NumSets) {
+  for (size_t i = 0; i < NumSets; ++i) {
+    for (auto& Way : Sets[i].Ways) {
+      // Most of a large table was never used. Writing to it would allocate its memory.
+      if (Way.GuestCode) {
+        Way.GuestCode = 0;
+      }
+    }
+  }
+}
+
 void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread) {
   // If host pointer was found in L2 or L3, then add it to the counter.
   // Keeping track not L1 misses, but specifically L2/L3 hits.
@@ -250,6 +261,11 @@ fextl::vector<GuestToHostMap::RecordedLink> GuestToHostMap::Retire(const LookupC
 
   Carried.store(nullptr, std::memory_order_relaxed);
   CarriedStorage.reset();
+
+  RetiredCodePages.reserve(CodePages.size());
+  for (const auto& [Page, Entries] : CodePages) {
+    RetiredCodePages.push_back(Page);
+  }
 
   // No block of this generation may be found through L3 anymore. Once delinked, its blocks can still be copied elsewhere.
   if (KeepForReuse) {

@@ -11,8 +11,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 83
+    ]
   },
   "Comment": [
     "Verify extended demanded-bits elimination across Bfe, Sbfe, constant-mask And,",

@@ -645,8 +645,17 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                               return -EINVAL;
                             }
 
-                            return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, *Operation, 0, reinterpret_cast<void*>(arg3));
+                            // Strict mode has no argument. The seccomp system call wants a null there, but prctl ignores it.
+                            void* const Argument = *Operation == SECCOMP_SET_MODE_STRICT ? nullptr : reinterpret_cast<void*>(arg3);
+                            return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, *Operation, 0, Argument);
                           }
+                          case PR_SET_NO_NEW_PRIVS:
+                          case PR_SET_SECUREBITS:
+                          case PR_CAPBSET_DROP:
+                            // See RightsChange1 in Passthrough.cpp. FEX itself applies seccomp filters, and only to the guest's code.
+                            Frame->Thread->CTX->PrepareForRightsChange();
+                            Result = ::prctl(option, arg2, arg3, arg4, arg5);
+                            break;
                           case PR_GET_SECCOMP: return FEX::HLE::_SyscallHandler->SeccompEmulator.GetSeccomp(Frame);
                           case PR_GET_AUXV: {
                             if (arg4 || arg5) {

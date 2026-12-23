@@ -12,7 +12,6 @@
 #include <csignal>
 #include <cerrno>
 #include <cstdint>
-#include <sys/time.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -89,24 +88,26 @@ TEST_CASE("Signals: a handler entered from a blocking syscall isn't in that sysc
   act.sa_flags = SA_SIGINFO;
   REQUIRE(sigaction(SIGSEGV, &act, nullptr) == 0);
   struct sigaction AlarmAct {};
-  AlarmAct.sa_handler = AlarmHandler; // No SA_RESTART: read returns EINTR after the handler
+  AlarmAct.sa_handler = AlarmHandler;
   REQUIRE(sigaction(SIGALRM, &AlarmAct, nullptr) == 0);
 
   Page2 = static_cast<volatile char*>(mmap(nullptr, PageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   REQUIRE(Page2 != MAP_FAILED);
-  int Pipe[2];
-  REQUIRE(pipe(Pipe) == 0);
+  // A raised SIGALRM waits until sigsuspend lets it through
+  sigset_t Alarm, None;
+  sigemptyset(&None);
+  sigemptyset(&Alarm);
+  sigaddset(&Alarm, SIGALRM);
+  REQUIRE(sigprocmask(SIG_BLOCK, &Alarm, nullptr) == 0);
 
   constexpr int Iterations = 50;
   Faults = 0;
   for (int i = 0; i < Iterations; i++) {
     REQUIRE(mprotect((void*)Page2, PageSize, PROT_READ) == 0);
     AlarmSeed = i;
-    itimerval Timer {.it_interval = {}, .it_value = {.tv_sec = 0, .tv_usec = 1000}};
-    REQUIRE(setitimer(ITIMER_REAL, &Timer, nullptr) == 0);
-    char Byte;
-    // Blocks until SIGALRM arrives in the syscall; the handler takes a fault in Inner()
-    REQUIRE(read(Pipe[0], &Byte, 1) == -1);
+    REQUIRE(raise(SIGALRM) == 0);
+    // SIGALRM arrives in the syscall; the handler takes a fault in Inner()
+    REQUIRE(sigsuspend(&None) == -1);
     REQUIRE(errno == EINTR);
   }
 

@@ -138,6 +138,36 @@ TEST_CASE("PartialRegisterBfi - dead code goes away together with what only it u
   }
 }
 
+// Such an operation can set the invalid flag of the x87 status word.
+TEST_CASE("PartialRegisterBfi - an x87 operation stays if nothing uses its result") {
+  SECTION("Next to dead code") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      Ref Value = LoadGPR(IREmit, 0);
+      Ref Extended = IREmit._Bfe(OpSize::i64Bit, 8, 0, Value);
+      Ref Operand = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      IREmit._F80Div(Operand, Operand);
+      IREmit._Not(OpSize::i64Bit, Value);
+      StoreGPR(IREmit, 1, Extended);
+    });
+
+    CHECK(Result.Count(OP_F80DIV) == 1);
+    CHECK(Result.Count(OP_LOADREGISTER) == 2);
+    CHECK(Result.Count(OP_NOT) == 0);
+    CHECK(Result.After.size() + 1 == Result.Before.size());
+  }
+
+  SECTION("With all bits of its operands") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      Ref Extended = IREmit._Bfe(OpSize::i64Bit, 8, 0, LoadGPR(IREmit, 0));
+      Ref Operand = IREmit._VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Extended);
+      IREmit._F80Div(Operand, Operand);
+    });
+
+    CHECK(Result.Before == Result.After);
+    CHECK(Result.Count(OP_BFE) == 1);
+  }
+}
+
 TEST_CASE("PartialRegisterBfi - a byte that is written twice is only inserted once") {
   const auto BuildInsert = [](IREmitter& IREmit, uint8_t Source) {
     Ref Old = LoadGPR(IREmit, 0);

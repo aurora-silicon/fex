@@ -8,8 +8,7 @@
     ],
     "DisabledHostFeatures": [
       "RPRES"
-    ],
-    "BinaryCacheVersion": 83
+    ]
   },
   "Instructions": {
     "vsqrtss xmm0, xmm1, xmm2": {

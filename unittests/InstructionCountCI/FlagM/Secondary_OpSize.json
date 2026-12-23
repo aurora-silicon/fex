@@ -10,8 +10,7 @@
       "SVE256",
       "AFP",
       "FCMA"
-    ],
-    "BinaryCacheVersion": 83
+    ]
   },
   "Instructions": {
     "ucomisd xmm0, xmm1": {
