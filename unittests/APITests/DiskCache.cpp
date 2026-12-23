@@ -956,6 +956,118 @@ TEST_CASE("DiskCache - a small current generation loads alongside a larger previ
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - all caches together stay within the limit") {
+  namespace fs = std::filesystem;
+  using std::chrono::hours;
+  constexpr size_t KB = 1024;
+  const auto SetLimit = [](size_t Limit) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMAXTOTALSIZE, std::to_string(Limit));
+  };
+  // 180 KB in two files
+  constexpr const char* Endings[] {".foz", "_idx.foz"};
+  const auto Write = [&](const fs::path& Cache, hours Age) {
+    fs::create_directories(Cache.parent_path());
+    for (const auto* Ending : Endings) {
+      const auto File = Cache.string() + Ending;
+      std::ofstream(File) << std::string(90 * KB, 'x');
+      fs::last_write_time(File, fs::file_time_type::clock::now() - Age);
+    }
+    return Cache;
+  };
+  // The number of its files
+  const auto Count = [&](const fs::path& Cache) {
+    return std::ranges::count_if(Endings, [&](const auto* Ending) { return fs::exists(Cache.string() + Ending); });
+  };
+
+  TempDir Dir;
+  SetupConfig(Dir, 1024 * KB);
+  {
+    Process P;
+    P.Compile(0);
+  }
+  const auto Own = BucketDir(Dir);
+  const auto OwnName = *CacheFiles(Dir).begin();
+  size_t OwnSize = 0;
+  for (const auto& Entry : fs::directory_iterator(Own)) {
+    OwnSize += Entry.file_size();
+  }
+  REQUIRE(OwnSize < 100 * KB);
+  // The clean-up runs once a day.
+  const auto NextDay = [&] {
+    const auto IndexFile = Own / (OwnName.substr(0, OwnName.size() - 4) + "_idx.foz");
+    fs::last_write_time(IndexFile, fs::file_time_type::clock::now() - hours {24 * 12});
+  };
+
+  const std::string Name = "RWCacheDB_0123456789abcdef";
+  const auto Oldest = Write(Dir.Path / "00000000000000a1" / Name, hours {24 * 10});
+  const auto OtherSettings = Write(Own / Name, hours {24 * 7});
+  const auto Older = Write(Dir.Path / "00000000000000a2" / (Name + ".3"), hours {24 * 5});
+  const auto Newer = Write(Dir.Path / "00000000000000a2" / (Name + ".4"), hours {2});
+  // Doesn't count, and stays
+  const auto Foreign = Write(Dir.Path / "00000000000000a4" / Name, hours {24 * 10});
+  std::ofstream(Foreign.parent_path() / "notes.txt") << "content";
+
+  SetLimit(640 * KB);
+  {
+    Process P;
+    // Not yet
+    CHECK(Count(Oldest) == 2);
+  }
+  NextDay();
+  {
+    Process P;
+    CHECK(P.Hits(0));
+    CHECK_FALSE(fs::exists(Oldest.parent_path()));
+    CHECK(Count(OtherSettings) == 2);
+    CHECK(Count(Older) == 2);
+    CHECK(Count(Newer) == 2);
+  }
+  SetLimit(300 * KB);
+  NextDay();
+  {
+    Process P;
+    CHECK(P.Hits(0));
+    CHECK(Count(OtherSettings) == 0);
+    CHECK(Count(Older) == 0);
+    CHECK(Count(Newer) == 2);
+  }
+  // Even if its own cache is too large already
+  SetLimit(1);
+  NextDay();
+  {
+    Process P;
+    CHECK(P.Hits(0));
+    CHECK_FALSE(fs::exists(Newer.parent_path()));
+  }
+  CHECK(Count(Foreign) == 2);
+
+  // No limit
+  Write(Oldest, hours {24 * 10});
+  SetLimit(0);
+  NextDay();
+  {
+    Process P;
+    CHECK(P.Hits(0));
+    CHECK(Count(Oldest) == 2);
+  }
+
+  // A cache that grows
+  SetLimit(200 * KB);
+  {
+    Process P;
+    CHECK(Count(Oldest) == 2);
+    for (uint32_t Index = 0; Index < Process::CodeSize / Process::BlockStride; ++Index) {
+      P.Compile(Index);
+    }
+    P.Impl->DiskCache.Flush();
+    CHECK(Count(Oldest) == 0);
+    P.Reopen();
+    CHECK(P.Hits(Process::CodeSize / Process::BlockStride - 1));
+  }
+  CHECK(Count(Foreign) == 2);
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - index reads can split a record or span a large extent list") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);

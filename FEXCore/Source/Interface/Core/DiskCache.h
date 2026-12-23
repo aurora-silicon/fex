@@ -17,6 +17,7 @@
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/vector.h>
 #include <stdint.h>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -196,6 +197,10 @@ namespace DiskCache {
     bool Full() const {
       return MaxSizeReached;
     }
+    // Of the file with the blobs
+    uint64_t Size() {
+      return std::max<ssize_t>(CacheFOZ.Size(), 0);
+    }
 
   private:
     // stores run on the Writer, so returning quick isn't as important
@@ -263,6 +268,12 @@ namespace DiskCache {
     // Makes Generation of the read-write cache the one stores go to.
     bool OpenRWGeneration(uint32_t Generation);
     bool OpenNextRWGeneration();
+    // Limits what all caches need on the disk. Runs for a new cache, once a day, and on the Writer each time the cache has grown by a step.
+    void CleanUp();
+    uint64_t CleanUpStep() const {
+      constexpr uint64_t MAX_STEP = 64 * 1024 * 1024;
+      return MaxTotalSize == 0 ? MAX_STEP : std::clamp<uint64_t>(MaxTotalSize / 16, 1, MAX_STEP);
+    }
 
     struct PendingStore {
       MesaFOZ::foz_payload_key UniqueKey;
@@ -286,6 +297,8 @@ namespace DiskCache {
     fextl::unique_ptr<IndexedDB> RWCacheDB;
     fextl::unique_ptr<IndexedDB> PreviousRWCacheDB;
     uint32_t RWGeneration {};
+    uint64_t CleanUpSteps {};
+    fextl::string CacheBasePath;
     fextl::string RWDBBasePath;
     fextl::vector<uint8_t> MetadataBlob;
     Index Index;
@@ -316,6 +329,7 @@ namespace DiskCache {
     FEX_CONFIG_OPT(BasePathOverride, DISKCACHEPATH);
     FEX_CONFIG_OPT(RODBNames, DISKCACHERODBNAMES);
     FEX_CONFIG_OPT(MemoryLRUMaxSize, DISKCACHEMEMORYSIZE);
+    FEX_CONFIG_OPT(MaxTotalSize, DISKCACHEMAXTOTALSIZE);
 
     uint64_t MemoryLRUEvictThreshold = MemoryLRUMaxSize / 25;
   };
