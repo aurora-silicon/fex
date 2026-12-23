@@ -1398,8 +1398,8 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
   // Get the current host signal mask
   ::syscall(SYS_rt_sigprocmask, 0, nullptr, &Thread->SignalInfo.CurrentSignalMask.Val, 8);
 
-  // A new thread starts with all signals blocked, and a process inherits what its parent blocked. From here on the host never blocks the
-  // signals that FEX needs. GuestSigProcMask relies on that: it only adds to the host mask if the guest doesn't unblock anything.
+  // A new thread starts with all signals blocked, and a process inherits what its parent blocked. While the guest runs, the host never
+  // blocks the signals that FEX needs. GuestSigProcMask relies on that: it only adds to the host mask if the guest doesn't unblock anything.
   const uint64_t HostMask = MaskToHostSigMask(Thread->SignalInfo.CurrentSignalMask.Val);
   ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
 }
@@ -1612,8 +1612,12 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
     // handler would, because rt_sigreturn derives the host mask from CurrentSignalMask. In a signal-deferring section none runs.
     //
     // That makes one host call enough if the guest only blocks signals, which Wine does for every server call.
+    //
+    // It isn't enough if nothing is blocked at all: a fork does that to get the host mask back in line with the guest's, after FEX has
+    // blocked more for itself.
+    const bool OnlySyncsHost = how == SIG_BLOCK && MaskedSet == 0;
     bool Done = false;
-    while (!Done && Thread->Thread && Thread->Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0) {
+    while (!Done && !OnlySyncsHost && Thread->Thread && Thread->Thread->CurrentFrame->State.DeferredSignalRefCount.Load() == 0) {
       // These arrived before this change, so the guest gets them first.
       DeliverDeferredSignals(Thread);
       if (Unblocks() || Thread->SignalInfo.DeferredSignalFrameCount != 0) {
