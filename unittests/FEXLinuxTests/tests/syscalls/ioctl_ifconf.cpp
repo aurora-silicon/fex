@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <linux/ethtool.h>
+#include <linux/if_tun.h>
 #include <linux/sockios.h>
 #include <net/if.h>
 #include <net/if_arp.h>
@@ -363,6 +364,22 @@ static bool HasLine(const char* Path, const std::string& Start, const std::strin
 
 constexpr int NoNamespace = 100;
 
+// The function returns 0, NoNamespace or something else if it failed. It runs in a process of its own, as it changes the namespaces.
+static void CheckInChild(auto&& Function) {
+  const pid_t Child = fork();
+  REQUIRE(Child != -1);
+  if (Child == 0) {
+    _exit(Function());
+  }
+  int Status {};
+  REQUIRE(waitpid(Child, &Status, 0) == Child);
+  REQUIRE(WIFEXITED(Status));
+  if (WEXITSTATUS(Status) == NoNamespace) {
+    SKIP("This system doesn't allow network namespaces");
+  }
+  CHECK(WEXITSTATUS(Status) == 0);
+}
+
 // Returns 0, NoNamespace or which step failed
 static int ChangeRoutes(ifreq* Loopback, rtentry* Route, in6_rtmsg* Route6) {
   if (unshare(CLONE_NEWUSER | CLONE_NEWNET) == -1) {
@@ -406,17 +423,46 @@ TEST_CASE("SIOCADDRT: in a new network namespace") {
   Loopback->ifr_flags = IFF_UP;
   auto Route = MakeAtEnd(MakeRoute("lo"));
   auto Route6 = MakeAtEnd(MakeRoute6(1));
+  CheckInChild([&] { return ChangeRoutes(Loopback, Route, Route6); });
+}
 
-  const pid_t Child = fork();
-  REQUIRE(Child != -1);
-  if (Child == 0) {
-    _exit(ChangeRoutes(Loopback, Route, Route6));
+constexpr char TunName[] = "fextest-tun";
+
+// Returns 0, NoNamespace or which step failed
+static int CreateTun(ifreq* Request) {
+  if (unshare(CLONE_NEWUSER | CLONE_NEWNET) == -1) {
+    return NoNamespace;
   }
-  int Status {};
-  REQUIRE(waitpid(Child, &Status, 0) == Child);
-  REQUIRE(WIFEXITED(Status));
-  if (WEXITSTATUS(Status) == NoNamespace) {
-    SKIP("This system doesn't allow network namespaces");
+  const int FD = open("/dev/net/tun", O_RDWR);
+  if (FD == -1) {
+    return 1;
   }
-  CHECK(WEXITSTATUS(Status) == 0);
+  if (ioctl(FD, TUNSETIFF, Request) == -1) {
+    return errno == EPERM ? NoNamespace : 2;
+  }
+  if (strcmp(Request->ifr_name, TunName) != 0) {
+    return 3;
+  }
+  memset(Request, 0xA5, sizeof(*Request));
+  if (ioctl(FD, TUNGETIFF, Request) == -1) {
+    return 4;
+  }
+  return strcmp(Request->ifr_name, TunName) == 0 && (Request->ifr_flags & IFF_TUN) ? 0 : 5;
+}
+
+TEST_CASE("TUNSETIFF") {
+  const int FD = open("/dev/net/tun", O_RDWR);
+  if (FD == -1) {
+    SKIP("This system has no /dev/net/tun, or it can't be opened");
+  }
+  // Without a type this has to fail, but only after the structure is read
+  CHECK(ioctl(FD, TUNSETIFF, MakeAtEnd(MakeRequest(TunName))) == -1);
+  CHECK((errno == EPERM || errno == EINVAL));
+  CHECK(ioctl(FD, TUNSETIFF, nullptr) == -1);
+  CHECK(errno == EFAULT);
+  close(FD);
+
+  auto Request = MakeAtEnd(MakeRequest(TunName));
+  Request->ifr_flags = IFF_TUN | IFF_NO_PI;
+  CheckInChild([&] { return CreateTun(Request); });
 }

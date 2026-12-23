@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <linux/if.h>
+#include <linux/if_tun.h>
 #include <linux/sockios.h>
 #include <linux/userfaultfd.h>
 #include <net/route.h>
@@ -338,6 +339,14 @@ namespace Socket {
 
     if (cmd >= SIOCDEVPRIVATE && cmd <= SIOCDEVPRIVATE + 15) {
       // The driver decides what these have in the union. A pointer is only right if the guest cleared the 4 bytes behind it.
+      return InterfaceRequest(fd, cmd, args, IfreqContent::Same);
+    }
+    return BasicHandler::BasicHandler(Frame, fd, cmd, args);
+  }
+
+  // /dev/net/tun has some commands with a struct ifreq, although the type in their number is that of terminals.
+  static uint32_t TunHandler(FEXCore::Core::CpuStateFrame* Frame, int fd, uint32_t cmd, uint32_t args) {
+    if (cmd == TUNSETIFF || cmd == TUNGETIFF || cmd == TUNSETQUEUE) {
       return InterfaceRequest(fd, cmd, args, IfreqContent::Same);
     }
     return BasicHandler::BasicHandler(Frame, fd, cmd, args);
@@ -1265,6 +1274,7 @@ static constexpr std::array<DRMLRUCacheFDCache::HandlerType, 1U << _IOC_TYPEBITS
   };
 
   Handlers[_IOC_TYPE(SIOCGIFCONF)] = FEX::HLE::x32::Socket::Handler;
+  Handlers[_IOC_TYPE(TUNSETIFF)] = FEX::HLE::x32::Socket::TunHandler;
 
 #define _BASIC_META(x) Handlers[_IOC_TYPE(x)] = FEX::HLE::x32::V4l2::V4l2Handler;
 #define _BASIC_META_VAR(x, args...) Handlers[_IOC_TYPE(x(args))] = FEX::HLE::x32::V4l2::V4l2Handler;
