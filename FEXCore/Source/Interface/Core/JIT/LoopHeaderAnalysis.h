@@ -4,6 +4,7 @@
 #include <FEXCore/fextl/vector.h>
 
 #include <cstdint>
+#include <utility>
 
 namespace FEXCore::CPU {
 
@@ -16,89 +17,88 @@ namespace FEXCore::CPU {
  *
  * Cycles through a block that is checked anyway need no other check, so edges into such blocks are left out.
  *
+ * The walk asks for the edges of a block when it gets there, so nobody has to collect them first. Its Graph has:
+ * - Block: A pointer type
+ * - uint32_t ID(Block): Below the BlockCount that Reset got
+ * - bool IsAlwaysChecked(Block)
+ * - std::pair<Block, Block> Successors(Block): nullptr if there are fewer than two
+ *
  * The storage is reused between compiles.
  */
 class LoopHeaderAnalysis final {
 public:
   void Reset(uint32_t BlockCount) {
-    Blocks.assign(BlockCount, Block {});
-    HasBackwardEdge = false;
+    States.assign(BlockCount, 0);
+    if (Path.size() < BlockCount) {
+      Path.resize(BlockCount);
+    }
   }
 
-  void AddEdge(uint32_t From, uint32_t To) {
-    auto& Source = Blocks[From];
-    Source.Successors[Source.NumSuccessors++] = To;
-    HasBackwardEdge |= To <= From;
-  }
-
-  void SetAlwaysChecked(uint32_t ID, bool AlwaysChecked) {
-    Blocks[ID].AlwaysChecked = AlwaysChecked;
-  }
-
-  [[nodiscard]]
-  bool IsAlwaysChecked(uint32_t ID) const {
-    return Blocks[ID].AlwaysChecked;
-  }
-
-  // Needs a call for each block that can be entered from outside, after all edges are known.
+  // Needs a call for each block that can be entered from outside.
   // Start with the one that is entered first, otherwise a loop may be entered in its middle and the check ends up there.
-  void Walk(uint32_t Start) {
-    // Every cycle has an edge to a block with the same or a lower ID. Without one there is nothing to find.
-    if (!HasBackwardEdge || Blocks[Start].State != WalkState::New) {
+  template<typename Graph>
+  void Walk(const Graph& G, typename Graph::Block Start) {
+    using Block = typename Graph::Block;
+    auto* const State = States.data();
+    if (State[G.ID(Start)] & VISITED) {
       return;
     }
 
-    Path.clear();
-    Path.push_back(Start);
-    Blocks[Start].State = WalkState::OnPath;
-
-    while (!Path.empty()) {
-      auto& Current = Blocks[Path.back()];
-      if (Current.NextSuccessor == Current.NumSuccessors) {
-        Current.State = WalkState::Done;
-        Path.pop_back();
-        continue;
+    // Looks at the target of an edge, and returns true if the walk has to go on there.
+    const auto IsNew = [&](Block To) {
+      auto& ToState = State[G.ID(To)];
+      if (!(ToState & VISITED)) {
+        return !G.IsAlwaysChecked(To);
       }
-
-      const uint32_t NextID = Current.Successors[Current.NextSuccessor++];
-      auto& Next = Blocks[NextID];
-      if (Next.AlwaysChecked) {
-        continue;
+      if ((ToState & ON_PATH) && !G.IsAlwaysChecked(To)) {
+        ToState |= LOOP_HEADER;
       }
+      return false;
+    };
 
-      if (Next.State == WalkState::OnPath) {
-        Next.LoopHeader = true;
-      } else if (Next.State == WalkState::New) {
-        Next.State = WalkState::OnPath;
-        Path.push_back(NextID);
+    PathEntry* const PathBegin = Path.data();
+    PathEntry* PathEnd = PathBegin;
+    Block Current = Start;
+    while (true) {
+      const uint32_t ID = G.ID(Current);
+      auto [Next, Other] = G.Successors(Current);
+      State[ID] |= VISITED | ON_PATH;
+      *PathEnd++ = {Other, ID};
+
+      while (!Next || !IsNew(Next)) {
+        auto& Last = PathEnd[-1];
+        Next = static_cast<Block>(std::exchange(Last.Other, nullptr));
+        if (!Next) {
+          State[Last.ID] &= ~ON_PATH;
+          if (--PathEnd == PathBegin) {
+            return;
+          }
+        }
       }
+      Current = Next;
     }
   }
 
   [[nodiscard]]
   bool IsLoopHeader(uint32_t ID) const {
-    return Blocks[ID].LoopHeader;
+    return States[ID] & LOOP_HEADER;
   }
 
 private:
-  enum class WalkState : uint8_t {
-    New,
-    OnPath,
-    Done,
+  static constexpr uint8_t VISITED = 1U << 0;
+  // The walk is in this block or in one that it leads to.
+  static constexpr uint8_t ON_PATH = 1U << 1;
+  static constexpr uint8_t LOOP_HEADER = 1U << 2;
+
+  struct PathEntry {
+    // The successor that the walk hasn't looked at yet.
+    const void* Other;
+    uint32_t ID;
   };
 
-  struct Block {
-    uint32_t Successors[2] {};
-    uint8_t NumSuccessors {};
-    uint8_t NextSuccessor {};
-    WalkState State {WalkState::New};
-    bool AlwaysChecked {};
-    bool LoopHeader {};
-  };
-
-  fextl::vector<Block> Blocks;
-  fextl::vector<uint32_t> Path;
-  bool HasBackwardEdge {};
+  fextl::vector<uint8_t> States;
+  // No block is in it twice.
+  fextl::vector<PathEntry> Path;
 };
 
 } // namespace FEXCore::CPU

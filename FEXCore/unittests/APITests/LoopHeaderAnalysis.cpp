@@ -3,8 +3,10 @@
 
 #include "Interface/Core/JIT/LoopHeaderAnalysis.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -17,25 +19,39 @@ struct Graph {
     : Successors(BlockCount)
     , UncheckedEntry(BlockCount) { }
 
+  bool IsAlwaysChecked(uint32_t ID) const {
+    return !UncheckedEntry[ID] && std::find(Entries.begin(), Entries.end(), ID) != Entries.end();
+  }
+
   void Analyze(FEXCore::CPU::LoopHeaderAnalysis& Analysis) const {
-    Analysis.Reset(Successors.size());
-    for (uint32_t i = 0; i < Successors.size(); ++i) {
-      for (auto To : Successors[i]) {
-        Analysis.AddEdge(i, To);
+    struct View {
+      using Block = const std::vector<uint32_t>*;
+      const Graph* G;
+
+      uint32_t ID(Block Node) const {
+        return Node - G->Successors.data();
       }
-    }
+      bool IsAlwaysChecked(Block Node) const {
+        return G->IsAlwaysChecked(ID(Node));
+      }
+      std::pair<Block, Block> Successors(Block Node) const {
+        const auto Target = [&](size_t i) {
+          return i < Node->size() ? &G->Successors[(*Node)[i]] : nullptr;
+        };
+        return {Target(0), Target(1)};
+      }
+    };
+
+    Analysis.Reset(Successors.size());
     for (auto Entry : Entries) {
-      Analysis.SetAlwaysChecked(Entry, !UncheckedEntry[Entry]);
-    }
-    for (auto Entry : Entries) {
-      Analysis.Walk(Entry);
+      Analysis.Walk(View {this}, &Successors[Entry]);
     }
   }
 
   // Whether a path from an entry can go on forever without reaching a check.
   bool HasUncheckedLoop(const FEXCore::CPU::LoopHeaderAnalysis& Analysis) const {
     auto IsChecked = [&](uint32_t ID) {
-      return Analysis.IsAlwaysChecked(ID) || Analysis.IsLoopHeader(ID);
+      return IsAlwaysChecked(ID) || Analysis.IsLoopHeader(ID);
     };
 
     std::vector<bool> Reachable(Successors.size());
@@ -120,13 +136,13 @@ TEST_CASE("LoopHeaderAnalysis - a loop through an entry point needs a check only
 
   FEXCore::CPU::LoopHeaderAnalysis Analysis;
   G.Analyze(Analysis);
-  CHECK(Analysis.IsAlwaysChecked(2));
+  CHECK(G.IsAlwaysChecked(2));
   CHECK_FALSE(Analysis.IsLoopHeader(2));
   CHECK_FALSE(Analysis.IsLoopHeader(3));
 
   G.UncheckedEntry[2] = true;
   G.Analyze(Analysis);
-  CHECK_FALSE(Analysis.IsAlwaysChecked(2));
+  CHECK_FALSE(G.IsAlwaysChecked(2));
   CHECK(Analysis.IsLoopHeader(2));
   CHECK_FALSE(Analysis.IsLoopHeader(3));
 }
