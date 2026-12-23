@@ -54,6 +54,10 @@ public:
     auto Disp = TranslateModes(Modes);
     Handle = open(Filepath, Disp, DEFAULT_USER_PERMS);
     IsValidHandle = Handle != -1;
+    struct stat Info;
+    if (IsValidHandle && fstat(Handle, &Info) == 0) {
+      Identity = {true, Info.st_dev, Info.st_ino};
+    }
 #else
     auto Disp = TranslateModes(Modes);
     if (Disp.CreationFlag == OPEN_ALWAYS && Disp.TruncateOnExist) {
@@ -79,6 +83,7 @@ public:
     , Handle(std::exchange(Other.Handle, INVALID_HANDLE_VALUE))
 #else
     , Handle(std::exchange(Other.Handle, -1))
+    , Identity(std::exchange(Other.Identity, {}))
 #endif
     , Seekable(std::exchange(Other.Seekable, false))
     , Locked(std::exchange(Other.Locked, false)) {
@@ -92,6 +97,9 @@ public:
     std::swap(ShouldClose, Other.ShouldClose);
     std::swap(IsValidHandle, Other.IsValidHandle);
     std::swap(Handle, Other.Handle);
+#ifndef _WIN32
+    std::swap(Identity, Other.Identity);
+#endif
     std::swap(Seekable, Other.Seekable);
     std::swap(Locked, Other.Locked);
     return *this;
@@ -184,6 +192,9 @@ public:
       return -1;
     }
 #ifndef _WIN32
+    if (!StillOpen()) {
+      return -1;
+    }
     return pread(Handle, Buffer, Bytes, Offset);
 #else
     DWORD BytesRead {};
@@ -211,6 +222,9 @@ public:
       return -1;
     }
 #ifndef _WIN32
+    if (!StillOpen()) {
+      return -1;
+    }
     return pwrite(Handle, Buffer, Bytes, Offset);
 #else
     DWORD BytesWritten {};
@@ -279,6 +293,11 @@ public:
       return false; // we could return true here :thonk:
     }
 #ifndef _WIN32
+    if (!StillOpen()) {
+      // Closing it released the lock.
+      Locked = false;
+      return false;
+    }
     if (flock(Handle, LOCK_UN) == -1) {
       return false;
     }
@@ -302,7 +321,9 @@ public:
       return;
     }
 #ifndef _WIN32
-    close(Handle);
+    if (StillOpen()) {
+      close(Handle);
+    }
 #else
     CloseHandle(Handle);
 #endif
@@ -365,7 +386,7 @@ public:
     }
 #ifndef _WIN32
     struct stat st;
-    if (fstat(Handle, &st) != 0) {
+    if (!StillOpen(&st)) {
       return -1;
     }
     return st.st_size;
@@ -440,6 +461,9 @@ private:
       return LockAttemptResult::Acquired;
     }
 #ifndef _WIN32
+    if (!StillOpen()) {
+      return LockAttemptResult::Error;
+    }
     while (flock(Handle, LOCK_EX | LOCK_NB) == -1) {
       if (errno == EINTR) {
         continue;
@@ -476,6 +500,30 @@ private:
   FileHandleType Handle {INVALID_HANDLE_VALUE};
 #else
   FileHandleType Handle {-1};
+
+  struct FileIdentity {
+    bool Known;
+    dev_t Device;
+    ino_t Inode;
+  };
+  FileIdentity Identity {};
+
+  // The guest shares our descriptors and can close them. Daemons close all from 3 on, for example. The next file that the guest opens gets
+  // the same number then, and we must not write to that, lock it or close it.
+  bool StillOpen(struct stat* Info = nullptr) const {
+    struct stat Local;
+    if (!Info) {
+      Info = &Local;
+    }
+    if (fstat(Handle, Info) != 0) {
+      return false;
+    }
+    if (Identity.Known && (Info->st_dev != Identity.Device || Info->st_ino != Identity.Inode)) {
+      errno = EBADF;
+      return false;
+    }
+    return true;
+  }
 #endif
   bool Seekable = true;
   bool Locked = false;

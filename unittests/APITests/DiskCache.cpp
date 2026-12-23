@@ -21,6 +21,7 @@
 #include <FEXCore/Utils/Threads.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +29,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -36,7 +38,9 @@
 #include <pthread.h>
 #include <set>
 #include <string>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -551,6 +555,85 @@ TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest
     for (uint32_t Index = FirstHit; Index < Blocks; ++Index) {
       CHECK(P.Hits(Index));
     }
+  }
+  CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - files that the guest opened after it closed all descriptors stay intact") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  const bool Mapping = GENERATE(false, true);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, Mapping ? "1" : "0");
+  MapCacheFiles Mappings;
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+
+    const auto CacheFDs = [&] {
+      std::vector<int> FDs;
+      for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
+        std::error_code Error;
+        if (std::filesystem::read_symlink(FD.path(), Error).parent_path() == BucketDir(Dir)) {
+          FDs.push_back(std::stoi(FD.path().filename().string()));
+        }
+      }
+      return FDs;
+    };
+    struct GuestFile {
+      int FD;
+      std::filesystem::path Path;
+    };
+    std::vector<GuestFile> GuestFiles;
+    const std::string Content = "The guest's own data";
+    for (const int FD : CacheFDs()) {
+      GuestFile File {FD, Dir.Path.string() + "-guest" + std::to_string(FD)};
+      std::ofstream(File.Path) << Content;
+      const int New = ::open(File.Path.c_str(), O_RDWR | O_CLOEXEC);
+      REQUIRE(New != -1);
+      // Closes the file of the cache
+      REQUIRE(::dup2(New, FD) == FD);
+      REQUIRE(::close(New) == 0);
+      GuestFiles.push_back(std::move(File));
+    }
+    REQUIRE(GuestFiles.size() >= 2);
+    REQUIRE(CacheFDs().empty());
+
+    CHECK(P.Hits(0) == Mapping);
+    P.Compile(1);
+    // Waits for the store and closes the files of the cache
+    P.Reopen();
+
+    for (const auto& File : GuestFiles) {
+      std::ifstream In(File.Path, std::ios::binary);
+      CHECK(std::string(std::istreambuf_iterator<char>(In), {}) == Content);
+      // Another process can lock it, and it's still open.
+      const int Other = ::open(File.Path.c_str(), O_RDWR | O_CLOEXEC);
+      CHECK(::flock(Other, LOCK_EX | LOCK_NB) == 0);
+      struct stat Mine {}, Opened {};
+      CHECK(::fstat(File.FD, &Mine) == 0);
+      CHECK(::fstat(Other, &Opened) == 0);
+      CHECK(Mine.st_ino == Opened.st_ino);
+      ::close(Other);
+      ::close(File.FD);
+      std::filesystem::remove(File.Path);
+    }
+
+    // The cache works again once its files are open. This process still has block 1, so only another one would store that.
+    CHECK(P.Hits(0));
+    CHECK_FALSE(P.Hits(1));
+    P.Compile(2);
+    P.Reopen();
+    CHECK(P.Hits(2));
+  }
+  {
+    Process P;
+    CHECK_FALSE(P.Hits(1));
+    P.Compile(1);
+    P.Reopen();
+    CHECK(P.Hits(1));
   }
   CHECK(MapCacheFiles::Live == 0);
   FEXCore::Config::Shutdown();
