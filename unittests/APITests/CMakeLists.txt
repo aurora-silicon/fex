@@ -29,6 +29,7 @@ set(TESTS
   CodeBufferCarry
   CodeBufferMove
   CodeBufferTurnover
+  CodeCacheValidation
   CompactedEFLAGS
   CompatTool
   ConstPropAndDeadStoreOpt
@@ -237,6 +238,7 @@ target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXC
 target_include_directories(CodeBufferCarry PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferMove PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferTurnover PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(CodeCacheValidation PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CompactedEFLAGS PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/")
