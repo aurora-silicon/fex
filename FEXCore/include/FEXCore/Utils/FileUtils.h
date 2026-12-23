@@ -19,10 +19,12 @@ struct PathInfo {
   int64_t SecondsSinceWrite;
   // In bytes, for a regular file
   uint64_t Size;
+  // Always true on Windows
+  bool BelongsToUser;
 };
 
 /**
- * @brief Returns the type, the age and the size of what is at the path. Links aren't followed, they are of the type Other.
+ * @brief Returns the type, the age, the size and the owner of what is at the path. Links aren't followed, they are of the type Other.
  *
  * Path must not end with a separator, or a link to a directory would be followed.
  */

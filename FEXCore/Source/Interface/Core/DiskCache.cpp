@@ -494,12 +494,16 @@ namespace DiskCache {
     return Search.Newest;
   }
 
-  // Path has no endings of files, see RWGenerationPath.
-  static void RemoveCacheFiles(const fextl::string& Path) {
-    // Processes that still have it open keep using it.
-    for (const auto& File : {Path + "_idx.foz", Path + ".foz"}) {
-      FEXCore::FileUtils::RemoveFile(File);
+  // Path has no endings of files, see RWGenerationPath. Returns whether both files are gone.
+  static bool RemoveCacheFiles(const fextl::string& Path) {
+    // Processes that still have it open keep using it. The index goes last: if another process opens the cache in between, its new file
+    // with the blobs stays, and not a new index next to a file that is about to go.
+    for (const auto& File : {Path + ".foz", Path + "_idx.foz"}) {
+      if (!FEXCore::FileUtils::RemoveFile(File) && FEXCore::FileUtils::GetPathInfo(File)) {
+        return false;
+      }
     }
+    return true;
   }
 
   static void PruneOldRWGenerations(const fextl::string& RWDBBasePath, uint32_t KeepFromGeneration) {
@@ -719,9 +723,30 @@ namespace DiskCache {
   }
 
   // Another version of FEX may still use its bucket, also right now. Neither the access time (noatime) nor the write time (a full
-  // cache isn't written) tells, so each process sets the write time of its index file at the start if that is more than a day ago.
+  // cache isn't written) tells, so each process sets the write time of its cache at the start, see MarkUsed.
   static constexpr int64_t SECONDS_PER_DAY = 24 * 60 * 60;
   static constexpr int64_t UNUSED_BUCKET_SECONDS = 14 * SECONDS_PER_DAY;
+
+  static void MarkUsed(const fextl::string& CacheFile) {
+    const auto Info = FEXCore::FileUtils::GetPathInfo(CacheFile);
+    if (Info && Info->SecondsSinceWrite >= SECONDS_PER_DAY) {
+      FEXCore::FileUtils::SetWriteTimeToNow(CacheFile);
+    }
+  }
+
+  // Returns whether no process did the daily clean-up in the last 24 hours, and notes that this one does.
+  static bool StartDailyCleanUp(const fextl::string& CacheBasePath) {
+    const auto TimeFile = CacheBasePath + "last-cleanup";
+    const auto Info = FEXCore::FileUtils::GetPathInfo(TimeFile);
+    if (Info && Info->SecondsSinceWrite >= 0 && Info->SecondsSinceWrite < SECONDS_PER_DAY) {
+      return false;
+    }
+    if (!Info) {
+      const File::File NewFile {TimeFile.c_str(), File::FileModes::WRITE | File::FileModes::CREATE | File::FileModes::PRIVATE};
+    }
+    FEXCore::FileUtils::SetWriteTimeToNow(TimeFile);
+    return true;
+  }
 
   // A generation of a cache. The path has no endings of files.
   struct StoredCache {
@@ -731,23 +756,40 @@ namespace DiskCache {
     int64_t SecondsSinceUse;
   };
 
-  // Adds the caches in this folder to Caches. Returns false if there is anything else in it.
-  static bool FindCaches(const fextl::string& Bucket, fextl::vector<StoredCache>& Caches) {
+  // RODBNames is the value of the option. Its names can have folders in front, but a cache with the same name is already reason enough.
+  static bool IsNamedByUser(std::string_view RODBNames, std::string_view Cache) {
+    while (!RODBNames.empty()) {
+      const auto Delim = std::min(RODBNames.find(','), RODBNames.size());
+      if (RODBNames.substr(0, Delim).ends_with(Cache)) {
+        return true;
+      }
+      RODBNames.remove_prefix(std::min(Delim + 1, RODBNames.size()));
+    }
+    return false;
+  }
+
+  // Adds the caches of this user in this folder to Caches. Returns false if there is anything else in it than caches, or one that the user
+  // has named as a read-only database. Those of other users are passed over.
+  static bool FindCaches(const fextl::string& Bucket, std::string_view RODBNames, fextl::vector<StoredCache>& Caches) {
     struct Search {
       const fextl::string& Bucket;
+      std::string_view RODBNames;
       fextl::vector<StoredCache>& Caches;
       size_t First;
       bool OnlyCaches;
-    } Search {Bucket, Caches, Caches.size(), true};
+    } Search {Bucket, RODBNames, Caches, Caches.size(), true};
     FEXCore::FileUtils::WalkDirectory(
       Bucket,
       [](std::string_view File, bool, const void* UserData) {
         using PathType = FEXCore::FileUtils::PathInfo::PathType;
-        auto& [Bucket, Caches, First, OnlyCaches] = *const_cast<struct Search*>(static_cast<const struct Search*>(UserData));
+        auto& [Bucket, RODBNames, Caches, First, OnlyCaches] = *const_cast<struct Search*>(static_cast<const struct Search*>(UserData));
         const auto Name = RWCacheName(File);
         const auto Info = FEXCore::FileUtils::GetPathInfo(fextl::fmt::format("{}/{}", Bucket, File));
-        if (Name.empty() || !Info || Info->Type != PathType::Regular) {
+        if (Name.empty() || !Info || Info->Type != PathType::Regular || IsNamedByUser(RODBNames, Name)) {
           OnlyCaches = false;
+          return;
+        }
+        if (!Info->BelongsToUser) {
           return;
         }
         const auto Path = fextl::fmt::format("{}/{}", Bucket, Name);
@@ -770,8 +812,8 @@ namespace DiskCache {
   }
 
   // Removes the caches of other builds that weren't used for two weeks, then those that weren't used for the longest time until the rest is
-  // within the limit. The path can be set by the user, so it may have other things in it than caches. Those stay, and so does everything
-  // in a folder with such things in it.
+  // within the limit. The path can be set by the user, so it may have other things in it than caches. Those stay. In the folders of other
+  // builds, the caches next to them stay as well.
   void DiskCache::CleanUp() {
     FEXCORE_PROFILE_SCOPED("DiskCache::CleanUp");
     FEX_CONFIG_OPT(PruneStaleEntries, DISKCACHEPRUNESTALEENTRIES);
@@ -796,7 +838,7 @@ namespace DiskCache {
     fextl::vector<StoredCache> Caches;
     for (const auto& Bucket : Search.Buckets) {
       const size_t First = Caches.size();
-      const bool OnlyCaches = FindCaches(Bucket, Caches);
+      const bool OnlyCaches = FindCaches(Bucket, RODBNames(), Caches);
       if (RWDBBasePath.starts_with(Bucket)) {
         // It can have read-only databases of the user in it, see DiskCacheRODBNames.
         continue;
@@ -806,11 +848,9 @@ namespace DiskCache {
         continue;
       }
       if (PruneStaleEntries && IsUnused(Bucket, std::span {Caches}.subspan(First))) {
-        for (const auto& Cache : std::span {Caches}.subspan(First)) {
-          RemoveCacheFiles(Cache.Path);
-        }
+        Caches.erase(std::remove_if(Caches.begin() + First, Caches.end(), [](const auto& Cache) { return RemoveCacheFiles(Cache.Path); }),
+                     Caches.end());
         FEXCore::FileUtils::RemoveEmptyDirectory(Bucket);
-        Caches.resize(First);
       }
     }
 
@@ -830,7 +870,10 @@ namespace DiskCache {
           (RWGeneration > 0 && Cache.Path == RWGenerationPath(RWDBBasePath, RWGeneration - 1))) {
         continue;
       }
-      RemoveCacheFiles(Cache.Path);
+      if (!RemoveCacheFiles(Cache.Path)) {
+        // For example in a folder that this user can't write to
+        continue;
+      }
       // Does nothing if there is another cache in it
       FEXCore::FileUtils::RemoveEmptyDirectory(Cache.Path.substr(0, Cache.Path.find_last_of('/')));
       TotalSize -= Cache.Size;
@@ -962,11 +1005,12 @@ namespace DiskCache {
       MetadataBlob = std::move(BucketBytes);
       const auto Newest = NewestRWGeneration(RWDBBasePath);
       const auto IndexFile = RWGenerationPath(RWDBBasePath, Newest) + "_idx.foz";
-      const auto IndexInfo = FEXCore::FileUtils::GetPathInfo(IndexFile);
-      if (OpenRWGeneration(Newest) && (!IndexInfo || IndexInfo->SecondsSinceWrite >= SECONDS_PER_DAY)) {
-        // This cache is new, or nothing used it today.
-        FEXCore::FileUtils::SetWriteTimeToNow(IndexFile);
-        CleanUp();
+      const bool IsNew = !FEXCore::FileUtils::GetPathInfo(IndexFile);
+      if (OpenRWGeneration(Newest)) {
+        MarkUsed(IndexFile);
+        if (StartDailyCleanUp(CacheBasePath) || IsNew) {
+          CleanUp();
+        }
       }
       if (Newest > 0) {
         OpenCacheDB(RWGenerationPath(RWDBBasePath, Newest - 1), true);

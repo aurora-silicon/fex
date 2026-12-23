@@ -39,6 +39,7 @@ FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& 
                                     PathInfo::PathType::Other,
     .SecondsSinceWrite = static_cast<int64_t>(::time(nullptr)) - static_cast<int64_t>(Stat.st_mtime),
     .Size = static_cast<uint64_t>(Stat.st_size),
+    .BelongsToUser = Stat.st_uid == ::geteuid(),
   };
 }
 
@@ -289,6 +290,7 @@ FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& 
                                                                                                PathInfo::PathType::Regular,
     .SecondsSinceWrite = static_cast<int64_t>(ToTicks(Now) - ToTicks(Data.ftLastWriteTime)) / TICKS_PER_SECOND,
     .Size = (uint64_t {Data.nFileSizeHigh} << 32) | Data.nFileSizeLow,
+    .BelongsToUser = true,
   };
 }
 

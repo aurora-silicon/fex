@@ -265,8 +265,11 @@ struct Process {
 std::filesystem::path BucketDir(const TempDir& Dir) {
   std::filesystem::path Bucket;
   for (const auto& Entry : std::filesystem::directory_iterator(Dir.Path)) {
-    REQUIRE(Bucket.empty());
-    Bucket = Entry.path();
+    // Next to it is the file with the time of the last clean-up.
+    if (Entry.is_directory()) {
+      REQUIRE(Bucket.empty());
+      Bucket = Entry.path();
+    }
   }
   return Bucket;
 }
@@ -830,8 +833,9 @@ TEST_CASE("DiskCache - pruning removes nothing but unused caches of FEX") {
     }
     CHECK(fs::exists(Path / "photos" / "photo.jpg"));
     CHECK_FALSE(fs::exists(Path / "00000000000000a1"));
-    // The cache is in the folder, not next to it
-    CHECK(std::distance(fs::directory_iterator(Path), fs::directory_iterator {}) == 2);
+    // The cache is in the folder, not next to it, and so is the time of the clean-up
+    CHECK(fs::exists(Path / "last-cleanup"));
+    CHECK(std::distance(fs::directory_iterator(Path), fs::directory_iterator {}) == 3);
     CHECK((BucketDir(Dir) == Path));
   }
 
@@ -956,28 +960,35 @@ TEST_CASE("DiskCache - a small current generation loads alongside a larger previ
   FEXCore::Config::Shutdown();
 }
 
+constexpr size_t KB = 1024;
+constexpr const char* CacheEndings[] {".foz", "_idx.foz"};
+
+// A cache of another program, 180 KB in two files
+static std::filesystem::path WriteOtherCache(const std::filesystem::path& Cache, std::chrono::hours Age) {
+  std::filesystem::create_directories(Cache.parent_path());
+  for (const auto* Ending : CacheEndings) {
+    const auto File = Cache.string() + Ending;
+    std::ofstream(File) << std::string(90 * KB, 'x');
+    std::filesystem::last_write_time(File, std::filesystem::file_time_type::clock::now() - Age);
+  }
+  return Cache;
+}
+
+// The number of its files
+static size_t CountCacheFiles(const std::filesystem::path& Cache) {
+  return std::ranges::count_if(CacheEndings, [&](const auto* Ending) { return std::filesystem::exists(Cache.string() + Ending); });
+}
+
+static void SetTotalLimit(size_t Limit) {
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMAXTOTALSIZE, std::to_string(Limit));
+}
+
 TEST_CASE("DiskCache - all caches together stay within the limit") {
   namespace fs = std::filesystem;
   using std::chrono::hours;
-  constexpr size_t KB = 1024;
-  const auto SetLimit = [](size_t Limit) {
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMAXTOTALSIZE, std::to_string(Limit));
-  };
-  // 180 KB in two files
-  constexpr const char* Endings[] {".foz", "_idx.foz"};
-  const auto Write = [&](const fs::path& Cache, hours Age) {
-    fs::create_directories(Cache.parent_path());
-    for (const auto* Ending : Endings) {
-      const auto File = Cache.string() + Ending;
-      std::ofstream(File) << std::string(90 * KB, 'x');
-      fs::last_write_time(File, fs::file_time_type::clock::now() - Age);
-    }
-    return Cache;
-  };
-  // The number of its files
-  const auto Count = [&](const fs::path& Cache) {
-    return std::ranges::count_if(Endings, [&](const auto* Ending) { return fs::exists(Cache.string() + Ending); });
-  };
+  constexpr auto Write = WriteOtherCache;
+  constexpr auto Count = CountCacheFiles;
+  constexpr auto SetLimit = SetTotalLimit;
 
   TempDir Dir;
   SetupConfig(Dir, 1024 * KB);
@@ -986,16 +997,14 @@ TEST_CASE("DiskCache - all caches together stay within the limit") {
     P.Compile(0);
   }
   const auto Own = BucketDir(Dir);
-  const auto OwnName = *CacheFiles(Dir).begin();
   size_t OwnSize = 0;
   for (const auto& Entry : fs::directory_iterator(Own)) {
     OwnSize += Entry.file_size();
   }
   REQUIRE(OwnSize < 100 * KB);
-  // The clean-up runs once a day.
+  // The clean-up runs once a day, also if the cache is written all the time.
   const auto NextDay = [&] {
-    const auto IndexFile = Own / (OwnName.substr(0, OwnName.size() - 4) + "_idx.foz");
-    fs::last_write_time(IndexFile, fs::file_time_type::clock::now() - hours {24 * 12});
+    fs::last_write_time(Dir.Path / "last-cleanup", fs::file_time_type::clock::now() - hours {25});
   };
 
   const std::string Name = "RWCacheDB_0123456789abcdef";
@@ -1003,7 +1012,9 @@ TEST_CASE("DiskCache - all caches together stay within the limit") {
   const auto OtherSettings = Write(Own / Name, hours {24 * 7});
   const auto Older = Write(Dir.Path / "00000000000000a2" / (Name + ".3"), hours {24 * 5});
   const auto Newer = Write(Dir.Path / "00000000000000a2" / (Name + ".4"), hours {2});
-  // Doesn't count, and stays
+  // These don't count, and they stay.
+  const auto Named = Write(Own / "RWCacheDB_fedcba9876543210", hours {24 * 20});
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHERODBNAMES, "Other," + Named.filename().string());
   const auto Foreign = Write(Dir.Path / "00000000000000a4" / Name, hours {24 * 10});
   std::ofstream(Foreign.parent_path() / "notes.txt") << "content";
 
@@ -1031,15 +1042,19 @@ TEST_CASE("DiskCache - all caches together stay within the limit") {
     CHECK(Count(Older) == 0);
     CHECK(Count(Newer) == 2);
   }
-  // Even if its own cache is too large already
+  // Even if its own cache is too large already, and nothing used it for a long time
   SetLimit(1);
   NextDay();
+  for (const auto& Entry : fs::directory_iterator(Own)) {
+    fs::last_write_time(Entry.path(), fs::file_time_type::clock::now() - hours {24 * 30});
+  }
   {
     Process P;
     CHECK(P.Hits(0));
     CHECK_FALSE(fs::exists(Newer.parent_path()));
   }
   CHECK(Count(Foreign) == 2);
+  CHECK(Count(Named) == 2);
 
   // No limit
   Write(Oldest, hours {24 * 10});
@@ -1065,6 +1080,32 @@ TEST_CASE("DiskCache - all caches together stay within the limit") {
     CHECK(P.Hits(Process::CodeSize / Process::BlockStride - 1));
   }
   CHECK(Count(Foreign) == 2);
+  CHECK(Count(Named) == 2);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a cache that can't be deleted still counts") {
+  using std::chrono::hours;
+  if (geteuid() == 0) {
+    SKIP("root can delete everything");
+  }
+  TempDir Dir;
+  SetupConfig(Dir, 1024 * KB);
+  const std::string Name = "RWCacheDB_0123456789abcdef";
+  const auto Stuck = WriteOtherCache(Dir.Path / "00000000000000a1" / Name, hours {24 * 10});
+  const auto Older = WriteOtherCache(Dir.Path / "00000000000000a2" / Name, hours {24 * 5});
+  const auto Newer = WriteOtherCache(Dir.Path / "00000000000000a3" / Name, hours {2});
+  std::filesystem::permissions(Stuck.parent_path(), std::filesystem::perms {0500});
+  // One of the three has to go.
+  SetTotalLimit(480 * KB);
+  {
+    Process P;
+    CHECK(P.Impl->DiskCache.IsWritingDiskCache());
+  }
+  CHECK(CountCacheFiles(Stuck) == 2);
+  CHECK(CountCacheFiles(Older) == 0);
+  CHECK(CountCacheFiles(Newer) == 2);
+  std::filesystem::permissions(Stuck.parent_path(), std::filesystem::perms {0700});
   FEXCore::Config::Shutdown();
 }
 

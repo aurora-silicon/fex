@@ -262,7 +262,8 @@
         "AffectsCodeGen": "false",
         "Desc": [
           "Size limit on all disk caches together, with those of other FEX versions and settings. Default 4G, 0 for no limit",
-          "The caches that weren't used for the longest time are deleted first. The one that a program uses right now stays."
+          "The caches that weren't used for the longest time are deleted first. The one of the program that does this stays,",
+          "and so do the ones in its DiskCacheRODBNames."
         ]
       },
       "DiskCachePruneStaleEntries": {
