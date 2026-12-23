@@ -329,6 +329,7 @@ void OpDispatchBuilder::PUSHREGOp(OpcodeArgs) {
 void OpDispatchBuilder::PUSHAOp(OpcodeArgs) {
   // 32bit only
   const auto Size = OpSizeFromSrc(Op);
+  LeaveBlockAtOnce();
 
   Ref OldSP = _Copy(LoadGPRRegister(X86State::REG_RSP));
 
@@ -701,6 +702,16 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
       TargetOffset = TargetOffset - 0x1'0000'0000ULL;
     }
     Target &= 0xFFFFFFFFU;
+  }
+
+  if (AlwaysLeave) {
+    // Both ways are exits. Choosing the address needs no blocks for them.
+    if (const auto Cond = DecodeNZCVCondition(Op->OP & 0xF)) {
+      const auto TakenPC = GetRelocatedPC(Op, TargetOffset);
+      const auto NextPC = GetRelocatedPC(Op);
+      ExitFunction(_NZCVSelect(GetGPROpSize(), *Cond, TakenPC, NextPC));
+      return;
+    }
   }
 
   FlushRegisterCache();
@@ -3233,6 +3244,7 @@ void OpDispatchBuilder::EnterOp(OpcodeArgs) {
   auto temp_RBP = NewSP;
 
   if (Level > 0) {
+    LeaveBlockAtOnce();
     for (uint8_t i = 1; i < Level; ++i) {
       auto MemLoc = Sub(GPRSize, OldBP, i * IR::OpSizeToSize(OperandSize));
       auto Mem = _LoadMemGPR(OperandSize, MemLoc, OperandSize);
@@ -3520,6 +3532,7 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
     // FEX doesn't support partial faulting REP instructions.
     // Converting this to a `MemSet` IR op optimizes this quite significantly in our codegen.
     // If FEX is to gain support for faulting REP instructions, then this implementation needs to change significantly.
+    LeaveBlockAtOnce();
     Ref Src = LoadGPRRegister(X86State::REG_RAX, Size);
     Ref Dest = LoadGPRRegister(X86State::REG_RDI, AddrSize);
 
@@ -3546,6 +3559,7 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
   const auto AddrSize = GetStringOpSize(Op);
 
   if (Op->Flags & (FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX | FEXCore::X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) {
+    LeaveBlockAtOnce();
     auto SrcAddr = LoadGPRRegister(X86State::REG_RSI, AddrSize);
     auto DstAddr = LoadGPRRegister(X86State::REG_RDI, AddrSize);
     auto Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
@@ -4356,7 +4370,7 @@ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::
 }
 
 void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
-                                      uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
+                                      uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock, bool AlwaysLeave) {
   Entry = RIP;
   Is64BitMode = _Is64BitMode;
   LOGMAN_THROW_A_FMT(Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
@@ -4368,6 +4382,12 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
   SetCurrentCodeBlock(Block);
   IRHeader.first->Blocks = Block->Wrapped(DualListData.ListBegin());
   CurrentHeader = IRHeader.first;
+  this->AlwaysLeave = AlwaysLeave;
+  if (AlwaysLeave) {
+    // A branch to the start is an exit as well.
+    LOGMAN_THROW_A_FMT(Blocks->size() == 1, "Only for a single block");
+    JumpTargets.clear();
+  }
 }
 
 void OpDispatchBuilder::Finalize() {
@@ -5477,6 +5497,7 @@ void OpDispatchBuilder::CLZeroOp(OpcodeArgs) {
     UnimplementedOp(Op);
     return;
   }
+  LeaveBlockAtOnce();
   _CacheLineZero(MakeSegmentAddress(X86State::REG_RAX, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX));
 }
 

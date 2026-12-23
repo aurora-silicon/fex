@@ -361,6 +361,12 @@ DEF_OP(ExitFunction) {
       return;
     }
 
+    if (HotCount && Op->Hint != IR::BranchHint::Call) {
+      mov(ARMEmitter::Size::i64Bit, TMP1, RipReg);
+      EmitUnlinkedExit(false);
+      return;
+    }
+
     // 2-way set-associative L1 Cache: probe Way 0 inline and fall straight through on hit.
     // Way 1 probe and DispatcherLoopTop miss fallback live out-of-line in PendingL1ColdStubs.
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));

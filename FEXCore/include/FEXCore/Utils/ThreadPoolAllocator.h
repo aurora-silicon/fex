@@ -6,6 +6,7 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/SpinWaitLock.h>
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/fextl/list.h>
 
@@ -51,9 +52,26 @@ public:
    */
   using ContainerType = fextl::list<MemoryBuffer*>;
   /**
-   * @brief steady_clock to ensure long running applications don't hit any timeskip problems.
+   * @brief Steady, to ensure long running applications don't hit any timeskip problems.
+   *
+   * Translating a unit of code disowns several buffers, and their age only matters in seconds. steady_clock synchronizes the pipeline for
+   * each read on ARM64, so this reads the counter without doing that. Another thread can see a time that is slightly in the future.
    */
-  using ClockType = std::chrono::steady_clock;
+  struct ClockType {
+    using duration = std::chrono::nanoseconds;
+    using rep = duration::rep;
+    using period = duration::period;
+    using time_point = std::chrono::time_point<ClockType>;
+    static constexpr bool is_steady = true;
+
+    static time_point now() {
+#ifdef ARCHITECTURE_arm64
+      return time_point {duration {SpinWaitLock::GetCycleCounterRelaxed() * SpinWaitLock::CyclesPerNanosecond}};
+#else
+      return time_point {std::chrono::duration_cast<duration>(std::chrono::steady_clock::now().time_since_epoch())};
+#endif
+    }
+  };
   /**
    * @brief Atomic flag state for letting the client know if it owns the buffer
    */
@@ -142,12 +160,16 @@ public:
    * Once the buffer is disowned, the allocator can take back ownership of the buffer at any time
    *
    * Use ReownOrClaimBuffer if you want to attempt reusing a buffer being held on to.
+   *
+   * @return The time that is recorded as the last use
    */
-  void DisownBuffer(ContainerType::iterator Buffer) {
+  ClockType::time_point DisownBuffer(ContainerType::iterator Buffer) {
     // Client still owns the buffer but isn't using it
     // Allows us to claim it back if necessary
-    (*Buffer)->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
+    const auto Now = ClockType::now();
+    (*Buffer)->LastUsed.store(Now, std::memory_order_relaxed);
     (*Buffer)->CurrentClientOwnedFlag->store(ClientFlags::FLAG_DISOWNED);
+    return Now;
   }
 
   /**
@@ -172,8 +194,7 @@ public:
     }
 
     // If we managed to change the flag from DISOWNED to OWNED then we have successfully reclaimed
-    // Finish setting up state
-    (*Buffer)->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
+    // Its last use only matters again once it is disowned or unclaimed, and both set it.
     return Buffer;
   }
 
@@ -317,6 +338,7 @@ protected:
   }
 
   void UnclaimBufferImpl(ContainerType::iterator Buffer) {
+    (*Buffer)->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
     (*Buffer)->CurrentClientOwnedFlag = nullptr;
     UnclaimedBuffers.emplace_back(*Buffer);
     ClaimedBuffers.erase(Buffer);
@@ -634,9 +656,7 @@ public:
 
     // Always disown but not always unclaim
     // Disowning = cheap, unclaiming = expensive
-    ThreadAllocator.DisownBuffer(Info);
-
-    auto Now = std::chrono::steady_clock::now();
+    const auto Now = ThreadAllocator.DisownBuffer(Info);
     if ((Now - Previous) >= std::chrono::duration(std::chrono::milliseconds(PeriodMS))) {
       if (CountPer < PeriodFrequency) {
         // Only unclaim the buffer if our buffer usage isn't excessive in the last period
@@ -675,6 +695,6 @@ private:
 
   // Threshold counting
   uint64_t CountPer {};
-  std::chrono::steady_clock::time_point Previous;
+  FEXCore::Utils::IntrusivePooledAllocator::ClockType::time_point Previous;
 };
 } // namespace FEXCore::Utils

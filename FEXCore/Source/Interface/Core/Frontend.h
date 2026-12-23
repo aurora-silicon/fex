@@ -206,6 +206,19 @@ public:
     BREAKPOINT_3,
   };
 
+  // New code is translated in two steps, as most of the code that a program can reach never runs.
+  enum class UnitKind : uint8_t {
+    // All code that can be reached from the entry
+    Whole,
+    // The first step: only the block at the entry. The unit counts how often it is entered. Every branch leaves it, also one to its
+    // own start, so that a loop counts as well.
+    Counted,
+    // The second step, once the count is used up: like Whole. It starts where the function does, as far as that is known, and has the
+    // code that used up its count as a second entry, because a loop in there can run for a long time before the function is called again.
+    // Also for code that is missing in a function that began with the first step, once a process makes no more counted units.
+    Hot,
+  };
+
   enum class DataMaskType : uint8_t { NONE, MOV, BRANCH, DISP, NOP };
 
   struct DataMask final {
@@ -243,6 +256,10 @@ public:
     FlatOrderedSet EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
+    // The last call or jump that is translated together with code that isn't between it and the end of the block's address range: a small
+    // function or a retpoline. 0 if there is none. If an instruction changes such code, its address doesn't show that this code runs next,
+    // so all instructions up to here have to leave the block at once if they change code.
+    uint64_t LastFoldedBranch {};
   };
 
   Decoder(FEXCore::Core::InternalThreadState* Thread);
@@ -262,8 +279,25 @@ public:
   void SetAllowTinyLeafInlining(bool Allow) {
     AllowTinyLeafInlining = Allow;
   }
+  // SecondEntry: Another address behind PC to enter the unit at, only for UnitKind::Hot. It isn't in the unit if that gets too long.
   void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool Protect = false,
-                                      bool IsFileBacked = false);
+                                      bool IsFileBacked = false, UnitKind Kind = UnitKind::Whole, uint64_t SecondEntry = 0);
+  UnitKind GetUnitKind() const {
+    return Kind;
+  }
+  uint64_t GetSecondEntry() const {
+    return SecondEntry;
+  }
+  // Where a counted unit goes on in the same function, for a unit that starts at FunctionStart. If it ends in a call, that's where the
+  // call returns to.
+  template<typename F>
+  void ForEachSuccessor(uint64_t FunctionStart, F&& Func) const {
+    for (size_t i = 0; i < NumSuccessors; ++i) {
+      if (Successors[i] >= FunctionStart && Successors[i] < DecodedMaxAddress + MAX_FORWARD_BRANCH_DIST) {
+        Func(Successors[i]);
+      }
+    }
+  }
   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
   // If SetupDecodeInstructionsAtEntry got Protect: write-protects the page, unless that has happened since then or it has code.
   void ProtectCodePage(uint64_t Page);
@@ -357,6 +391,7 @@ private:
   void DecodeREXIfValid(int8_t ExpectedOffset = -1);
 
   static constexpr size_t DefaultDecodedBufferSize = 0x10000;
+  static constexpr uint64_t MAX_FORWARD_BRANCH_DIST = FEXCore::Utils::FEX_PAGE_SIZE * 4;
   FEXCore::X86Tables::DecodedInst* DecodedBuffer {};
   Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 5000, 500> PoolObject;
   size_t DecodedSize {};
@@ -366,6 +401,10 @@ private:
   bool ProtectCodePages {};
   bool IsFileBacked {};
   bool AllowTinyLeafInlining {true};
+  UnitKind Kind {};
+  uint64_t SecondEntry {};
+  std::array<uint64_t, 2> Successors {};
+  size_t NumSuccessors {};
   FlatOrderedSet ProtectedCodePages;
   bool EntryBlock {};
   bool FinalInstruction {};

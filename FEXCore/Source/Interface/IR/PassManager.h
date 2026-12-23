@@ -33,7 +33,12 @@ public:
     Manager = _Manager;
   }
 
+  bool SkipIfQuick {};
+
 protected:
+  // A pass can also run without a manager.
+  bool IsQuick() const;
+
   PassManager* Manager {};
 };
 
@@ -45,7 +50,11 @@ public:
 
   // Executes all of the passes added to the manager.
   // If assertions are enabled, this will also run all validation passes.
-  void Run(IREmitter* IREmit);
+  // Quick leaves out the passes, and the parts of passes, that take longer than they save in code that runs only a few times.
+  void Run(IREmitter* IREmit, bool Quick = false);
+  bool IsQuick() const {
+    return Quick;
+  }
 
   // Inserts a new pass into the manager, optionally also assigning a name to it
   // for use in the lookup functions,
@@ -80,6 +89,7 @@ private:
   using PassArrayType = fextl::vector<fextl::unique_ptr<Pass>>;
   PassArrayType::iterator InsertAt(PassArrayType::iterator pos, fextl::unique_ptr<Pass> Pass);
 
+  bool Quick {};
   PassArrayType Passes;
   fextl::unordered_map<fextl::string, Pass*> NameToPassMaping;
 
@@ -93,4 +103,8 @@ private:
   FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
   FEX_CONFIG_OPT(PassManagerDumpIR, PASSMANAGERDUMPIR);
 };
+
+inline bool Pass::IsQuick() const {
+  return Manager && Manager->IsQuick();
+}
 } // namespace FEXCore::IR
