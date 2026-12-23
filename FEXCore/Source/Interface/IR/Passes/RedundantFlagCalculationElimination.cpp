@@ -720,6 +720,8 @@ enum OpTrait : uint8_t {
   TRAIT_FLAGS = 1U << 5,
   // EliminateDeadCode: has to stay even if nothing uses the result.
   TRAIT_SIDE_EFFECTS = 1U << 6,
+  // ProcessBlock: says in which form the carry is. That only matters if HasPlainCarry is set for the block.
+  TRAIT_CARRY_MARK = 1U << 7,
 };
 
 // Strict non-faulting ops across which a register store that nothing reads can be eliminated.
@@ -871,6 +873,7 @@ constexpr auto OpTraits = [] {
   for (auto Op : {OP_STORECONTEXT, OP_STORECONTEXTPAIR, OP_CONTEXTCLEAR, OP_STORECONTEXTINDEXED}) {
     Ret[Op] |= TRAIT_YMM_HIGH;
   }
+  Ret[OP_GUESTOPCODE] |= TRAIT_CARRY_MARK;
   return Ret;
 }();
 
@@ -4188,6 +4191,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   uint32_t LastKeptAPFLGLivePA = 0;
 
   CarryMarks.clear();
+  const uint8_t FlagTraits = TRAIT_FLAGS | TRAIT_ADD_SUB | (!kDryRun && BlockIROp->HasPlainCarry ? TRAIT_CARRY_MARK : 0);
 
   // About the ops that stay
   BlockKinds Candidates = 0;
@@ -4204,7 +4208,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
     // which can extract PF or AF from a LoadNZCV.
     const uint8_t Traits = OpTraits[IROp->Op];
     bool Eliminated = EliminateDeadCode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp, Traits);
-    if (!Eliminated && ((Traits & (TRAIT_FLAGS | TRAIT_ADD_SUB)) || (kSolve && (IROp->Op == OP_BFE || IROp->Op == OP_SBFE)))) {
+    if (!Eliminated && ((Traits & FlagTraits) || (kSolve && (IROp->Op == OP_BFE || IROp->Op == OP_SBFE)))) {
       // Optimiation algorithm: For each flag written...
       //
       //  If the flag has a later read (per FlagsRead), remove the flag from
@@ -4384,6 +4388,10 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           if (IROp->Op == OP_ADD && (Candidates & KIND_SHIFT_USER) && IsAddToItself(CurrentIR, IROp)) {
             Candidates |= FOLD_SHIFTED_ALU;
           }
+        } else if (IROp->Op == OP_GUESTOPCODE) {
+          if (auto Mark = IROp->CW<IR::IROp_GuestOpcode>(); !Mark->CarryInverted) {
+            AddCarryMark(Mark);
+          }
         }
       }
 
@@ -4391,11 +4399,6 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         NoteLoadNZCVUses(CurrentIR, IROp);
       } else if (kAPFLG && !kSolve && !Eliminated && IROp->Op == OP_STOREAPFLG && (ExitOp->Op == OP_JUMP || ExitOp->Op == OP_CONDJUMP)) {
         Scratch.WriteBack |= IsPFAFWriteBack(CurrentIR, IROp);
-      }
-    } else if (!kDryRun && IROp->Op == OP_GUESTOPCODE) {
-      // Doesn't use flags, but says in which form the carry is.
-      if (auto Mark = IROp->CW<IR::IROp_GuestOpcode>(); !Mark->CarryInverted) [[unlikely]] {
-        AddCarryMark(Mark);
       }
     }
 

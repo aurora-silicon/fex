@@ -1471,6 +1471,9 @@ private:
   [[gnu::noinline]] void MarkGuestInstruction() {
     GuestInstruction.Mark = CarryMark();
     _GuestOpcode(GuestInstruction.Offset, CFInverted);
+    if (!CFInverted) {
+      CurrentCodeBlock->Op(DualListData.DataBegin())->CW<IROp_CodeBlock>()->HasPlainCarry = true;
+    }
   }
 
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);

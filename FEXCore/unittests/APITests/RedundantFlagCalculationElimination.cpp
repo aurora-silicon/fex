@@ -261,6 +261,7 @@ TEST_CASE("RFCE - marks of guest instructions only keep the form of a carry that
   auto Block = IREmit.CreateCodeNode();
   IREmit.SetCurrentCodeBlock(Block);
   Header.first->Blocks = IREmit.WrapNode(Block);
+  Block.first->HasPlainCarry = true;
 
   Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
   Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
