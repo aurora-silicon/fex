@@ -4561,11 +4561,12 @@ void OpDispatchBuilder::UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg
     _StoreContextGPR(OpSize::i32Bit, NewSegment, offsetof(FEXCore::Core::CPUState, ds_cached));
     break;
   case FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX:
-    _StoreContextGPR(OpSize::i32Bit, NewSegment, offsetof(FEXCore::Core::CPUState, fs_cached));
+    // Only FS and GS can have a base of 64 bits, from arch_prctl or WRFSBASE. So clear its upper half as well.
+    _StoreContextGPR(GetGPROpSize(), NewSegment, offsetof(FEXCore::Core::CPUState, fs_cached));
     InvalidateReg(FSBaseIndex);
     break;
   case FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX:
-    _StoreContextGPR(OpSize::i32Bit, NewSegment, offsetof(FEXCore::Core::CPUState, gs_cached));
+    _StoreContextGPR(GetGPROpSize(), NewSegment, offsetof(FEXCore::Core::CPUState, gs_cached));
     InvalidateReg(GSBaseIndex);
     break;
   default: break; // Do nothing
