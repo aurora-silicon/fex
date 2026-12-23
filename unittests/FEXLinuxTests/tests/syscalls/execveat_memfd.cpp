@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <list>
 #include <span>
 #include <string>
 #include <unistd.h>
@@ -174,11 +175,23 @@ struct ExecutableFile {
     REQUIRE(fchmod(fd, 0755) == 0);
     close(fd);
   }
+  ExecutableFile(const ExecutableFile&) = delete;
   ~ExecutableFile() {
     unlink(Path);
   }
   char Path[40] = "/tmp/execveat_memfd.XXXXXX";
 };
+
+// Runs a script that starts Interpreter, by path and by descriptor.
+static std::vector<int> RunScriptFor(const std::string& Interpreter) {
+  const char* const Arguments[] = {"argv0", "argument", nullptr};
+  const std::string Script = "#!" + Interpreter + "\n";
+  const ExecutableFile File {Script};
+  const int fd = MakeMemFD("Script", 0, Script);
+  const std::vector Result {Run(AT_FDCWD, File.Path, Arguments), Run(fd, "", Arguments)};
+  close(fd);
+  return Result;
+}
 
 TEST_CASE("execveat - x86 program") {
   const bool WithSeccompFilter = GENERATE(false, true);
@@ -265,6 +278,54 @@ TEST_CASE("execveat - x86 program") {
   }
 }
 
+TEST_CASE("execveat - script with a script as its interpreter") {
+  SECTION("arguments") {
+    // /bin/sh -e <inner script> "one argument" <outer script> argument
+    const ExecutableFile Inner {std::string(R"(#!/bin/sh -e
+      case $- in *e*) ;; *) exit 1 ;; esac
+      [ $# = 3 ] && [ -x "$0" ] && [ "$1" = "one argument" ] && [ -f "$2" ] && [ "$0" != "$2" ] && [ "$3" = argument ] && exit 42
+    )")};
+    CHECK(RunScriptFor(std::string(Inner.Path) + " one argument") == std::vector {42, 42});
+  }
+
+  SECTION("a shell of the host") {
+    const HostShell Shell;
+    const ExecutableFile Inner {"#!" + Shell.Path + "\nexit 42\n"};
+    CHECK(RunScriptFor(Inner.Path) == std::vector {42, 42});
+  }
+
+  SECTION("number of scripts") {
+    const ExecutableFile Program {MakeX86Program(ReportArguments)};
+    // Linux looks for the interpreter of the sixth script, before it finds that this is one too many.
+    const bool Missing = GENERATE(false, true);
+    CAPTURE(Missing);
+
+    // Each script starts the one before it.
+    std::list<ExecutableFile> Scripts;
+    std::string Interpreter = Missing ? "/tmp/missing" : Program.Path;
+    for (int Count = 1; Count <= 5; ++Count) {
+      CAPTURE(Count);
+      // Each script adds its path.
+      const int Expected = Missing ? 128 + ENOENT : StartedWith(Count + 2, '/');
+      CHECK(RunScriptFor(Interpreter) == std::vector {Expected, Expected});
+      Interpreter = Scripts.emplace_back("#!" + Interpreter + "\n").Path;
+    }
+    const int Error = Missing ? ENOENT : ELOOP;
+    CHECK(RunScriptFor(Interpreter) == std::vector {128 + Error, 128 + Error});
+  }
+
+  SECTION("errors of the inner script") {
+    const auto [Text, Error] = GENERATE(table<std::string, int>({
+      {"#!/tmp\n", EACCES},
+      {"#!/tmp/missing\n", ENOENT},
+      {"text", ENOEXEC},
+    }));
+    CAPTURE(Text);
+    const ExecutableFile Inner {Text};
+    CHECK(RunScriptFor(Inner.Path) == std::vector {128 + Error, 128 + Error});
+  }
+}
+
 // glibc's execvp looks in the next folder of PATH after these errors, but gives the file to a shell after ENOEXEC.
 TEST_CASE("execveat - errors before the format") {
   const char* const Arguments[] = {"argv0", nullptr};
@@ -293,12 +354,7 @@ TEST_CASE("execveat - errors before the format") {
       {"/" + std::string(252, 'x'), ENOENT},
     }));
     CAPTURE(Interpreter);
-    const std::string Script = "#!" + Interpreter + "\n";
-    const ExecutableFile File {Script};
-    CHECK(Run(AT_FDCWD, File.Path, Arguments) == 128 + Error);
-    const int fd = MakeMemFD("Script", 0, Script);
-    CHECK(Run(fd, "", Arguments) == 128 + Error);
-    close(fd);
+    CHECK(RunScriptFor(Interpreter) == std::vector {128 + Error, 128 + Error});
   }
 }
 

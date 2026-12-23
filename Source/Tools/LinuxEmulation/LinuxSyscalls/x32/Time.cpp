@@ -105,9 +105,9 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
     if (req) {
       FaultSafeUserMemAccess::VerifyIsReadable(req, sizeof(*req));
       const struct timespec req64 = *req;
-      Result = ::nanosleep(&req64, rem64_ptr);
+      Result = LastSyscall(Frame, SYSCALL_DEF(nanosleep), &req64, rem64_ptr);
     } else {
-      Result = ::nanosleep(nullptr, rem64_ptr);
+      Result = LastSyscall(Frame, SYSCALL_DEF(nanosleep), nullptr, rem64_ptr);
     }
 
     const int SavedErrno = errno;
@@ -154,7 +154,7 @@ void RegisterTime(FEX::HLE::SyscallHandler* Handler) {
       }
 
       // Can't use glibc helper here since it does additional validation and data munging that breaks games.
-      uint64_t Result = ::syscall(SYSCALL_DEF(clock_nanosleep), clockid, flags, req64_ptr, rem64_ptr);
+      uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(clock_nanosleep), clockid, flags, req64_ptr, rem64_ptr);
       const int SavedErrno = errno;
 
       if (FEXCore::Utils::X32Compat::ShouldWriteSleepRemain(Result, SavedErrno, flags, remain != nullptr)) {

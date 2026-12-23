@@ -391,7 +391,10 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
       const uint8_t BaseREX = (DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B) != 0 ? 1 : 0;
 
       Operand->Data.SIB.Index = MapModRMToReg(IndexREX, SIB.index, false, false, IsIndexVector, false, InvalidSIBIndex);
-      Operand->Data.SIB.Base = MapModRMToReg(BaseREX, SIB.base, false, false, false, false, ModRM.mod == 0 ? 0b101 : 16);
+      // With mod = 0, base = 0b101 means that there is no base register, only an index and a 32-bit displacement.
+      // The CPU doesn't decode REX.B or VEX.B for that, so it isn't R13 either. See "Special Cases of REX Encodings" in the SDM.
+      Operand->Data.SIB.Base =
+        ModRM.mod == 0 && SIB.base == 0b101 ? FEXCore::X86State::REG_INVALID : MapModRMToReg(BaseREX, SIB.base, false, false, false, false);
     }
 
     LOGMAN_THROW_A_FMT(Displacement <= 4, "Number of bytes should be <= 4 for literal src");
@@ -1329,7 +1332,8 @@ bool Decoder::DecodeCommonInstruction(uint64_t PC) {
         RM->Type = DecodedOperand::OpType::SIB;
         RM->Data.SIB.Scale = 1 << SIB.scale;
         RM->Data.SIB.Index = Index == 0b100 ? FEXCore::X86State::REG_INVALID : FEXCore::X86State::REG_RAX + Index;
-        RM->Data.SIB.Base = ModRM.mod == 0b00 && Base == 0b101 ? FEXCore::X86State::REG_INVALID : FEXCore::X86State::REG_RAX + Base;
+        // Without a base register if this is 0b101, whatever REX.B is.
+        RM->Data.SIB.Base = ModRM.mod == 0b00 && SIB.base == 0b101 ? FEXCore::X86State::REG_INVALID : FEXCore::X86State::REG_RAX + Base;
         if (ModRM.mod != 0b00 || SIB.base == 0b101) {
           RM->Data.SIB.Offset = ReadDisplacement();
         }
