@@ -29,7 +29,7 @@ FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& 
 /**
  * @brief Returns if this process runs as root and the path is in a folder of another user, who can't access what root creates there.
  *
- * If the path doesn't exist, the closest folder that does counts. Always false on Windows.
+ * All folders on the path count: one of root in there is from an earlier program that ran as root. Always false on Windows.
  */
 FEX_DEFAULT_VISIBILITY bool IsRootInFolderOfUser(fextl::string Path);
 

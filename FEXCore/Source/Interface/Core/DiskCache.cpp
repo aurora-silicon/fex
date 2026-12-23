@@ -901,13 +901,13 @@ namespace DiskCache {
     }
 
     const auto MachineBucketHashAsString = fextl::fmt::format("{:016x}", MachineBucketHash);
-    PruneStaleEntries(BasePath, MachineBucketHashAsString);
-
+    const auto AllBucketsPath = BasePath;
     BasePath += MachineBucketHashAsString + "/";
     if (FEXCore::FileUtils::IsRootInFolderOfUser(BasePath)) {
       // For example with sudo -E. The user couldn't read files of root, and their programs would run without a cache from then on.
       LogMan::Msg::IFmt("Disk Cache: root doesn't use the cache of another user");
     } else {
+      PruneStaleEntries(AllBucketsPath, MachineBucketHashAsString);
       FHU::Filesystem::CreateDirectories(BasePath);
 
       RWDBBasePath = fextl::fmt::format("{}RWCacheDB_{:016x}", BasePath, ProcessBucketHash);
