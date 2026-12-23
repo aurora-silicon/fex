@@ -90,6 +90,11 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
     endif()
 
+    if(TEST_NAME STREQUAL "mmap_empty_file")
+      # FEX only looks at the mapped file for its caches
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
+    endif()
+
     if(TEST_NAME STREQUAL "diskcache-jump-target")
       # The test needs blocks from the disk cache, and reads FEX's count of them
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1;FEX_PROFILESTATS=1")
