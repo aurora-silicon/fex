@@ -561,12 +561,15 @@ static bool FinishFirstOfPair(void* ucontext, siginfo_t* Info) {
   const uint32_t Register = Push || (Mode == 1 && !Vector && (Inst & 31) == 31) ? (Inst >> 10) & 31 : Inst & 31;
 
   const auto FaultAddress = reinterpret_cast<uint64_t>(Info->si_addr);
-  if (FaultAddress - Second >= Size) {
+  // Without a fault of the host, a program has sent the signal, and neither of the two has run.
+  if (!ArchHelpers::Context::IsFaultAt(ucontext, FaultAddress) || FaultAddress - Second >= Size) {
     return false;
   }
   if (((First ^ FaultAddress) & FEXCore::Utils::FEX_PAGE_MASK) == 0) {
-    // The same page, so the first one faults as well. The CPU can report either.
+    // The same page, so the first one faults as well, and for the same reason. The CPU can report either. SetFaultFields takes the address
+    // from the siginfo, and it has to be the one in the context for that.
     Info->si_addr = reinterpret_cast<void*>(First);
+    ArchHelpers::Context::SetFaultAddress(ucontext, First);
     return false;
   }
 

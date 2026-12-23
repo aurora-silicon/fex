@@ -36,6 +36,9 @@ static constexpr int IndexA = REG_EAX, IndexC = REG_ECX, IndexD = REG_EDX, Index
 
 using Word = uintptr_t;
 static constexpr size_t PageSize = 4096;
+static constexpr Word TRAP_PF = 14;
+// The bits of the error code. For the CPU, a page with PROT_NONE isn't there, so the one for the protection is never set here.
+static constexpr Word PF_WRITE = 2, PF_USER = 4;
 // Three pages. The code has its stack pointer in the second one, and the others fault once.
 static uint8_t* Pages;
 
@@ -45,13 +48,16 @@ struct SeenState {
   uintptr_t Address;
   uintptr_t Stack;
   Word RegA, RegC, RegD;
+  Word TrapNo, Error;
+  uintptr_t CR2;
 };
 static SeenState Seen;
 static void (*Change)(greg_t* Regs);
 static uint8_t AltStack[64 * 1024];
 
 static void Handler(int, siginfo_t* Info, void* Context) {
-  auto* Regs = static_cast<ucontext_t*>(Context)->uc_mcontext.gregs;
+  auto& MContext = static_cast<ucontext_t*>(Context)->uc_mcontext;
+  auto* Regs = MContext.gregs;
   Seen = {
     .Faults = Seen.Faults + 1,
     .IP = static_cast<uintptr_t>(Regs[IndexIP]),
@@ -60,6 +66,13 @@ static void Handler(int, siginfo_t* Info, void* Context) {
     .RegA = static_cast<Word>(Regs[IndexA]),
     .RegC = static_cast<Word>(Regs[IndexC]),
     .RegD = static_cast<Word>(Regs[IndexD]),
+    .TrapNo = static_cast<Word>(Regs[REG_TRAPNO]),
+    .Error = static_cast<Word>(Regs[REG_ERR]),
+#ifdef __x86_64__
+    .CR2 = static_cast<uintptr_t>(Regs[REG_CR2]),
+#else
+    .CR2 = static_cast<uintptr_t>(MContext.cr2),
+#endif
   };
   if (Seen.Faults > 1) {
     _exit(1);
@@ -68,6 +81,10 @@ static void Handler(int, siginfo_t* Info, void* Context) {
   if (Change) {
     Change(Regs);
   }
+}
+
+static void SkipUD2(int, siginfo_t*, void* Context) {
+  static_cast<ucontext_t*>(Context)->uc_mcontext.gregs[IndexIP] += 2;
 }
 
 // A function that sets the stack pointer to SI and runs the code in a block of its own.
@@ -85,7 +102,7 @@ struct Result {
   Word RegA, RegC, RegD;
 };
 
-static Result Run(const uint8_t* Function, uint8_t* Stack, void (*Change_)(greg_t*) = nullptr) {
+static Result Run(const uint8_t* Function, uint8_t* Stack, void (*Change_)(greg_t*) = nullptr, Word Error = PF_USER | PF_WRITE) {
   mprotect(Pages, PageSize, PROT_NONE);
   mprotect(Pages + 2 * PageSize, PageSize, PROT_NONE);
   Change = Change_;
@@ -96,6 +113,9 @@ static Result Run(const uint8_t* Function, uint8_t* Stack, void (*Change_)(greg_
                  :
                  : "cc", "memory", "mm0", "st", "xmm0");
   CHECK(Seen.Faults == 1);
+  CHECK(Seen.TrapNo == TRAP_PF);
+  CHECK(Seen.Error == Error);
+  CHECK(Seen.CR2 == Seen.Address);
   return R;
 }
 
@@ -112,6 +132,8 @@ static void Setup() {
   act.sa_sigaction = Handler;
   act.sa_flags = SA_SIGINFO | SA_ONSTACK;
   sigaction(SIGSEGV, &act, nullptr);
+  act.sa_sigaction = SkipUD2;
+  sigaction(SIGILL, &act, nullptr);
 }
 
 PAIR(pair_store, "nop", "mov [" SP "], " A, "mov [" SP " + " WORD "], " C, "mov " D ", [" SP "]");
@@ -176,14 +198,14 @@ TEST_CASE("Signals: second of two neighbouring stack accesses faults") {
 
   Store(High - W, 0xAAAA);
   Store(High, 0xBBBB);
-  R = Run(pair_load, High - W);
+  R = Run(pair_load, High - W, nullptr, PF_USER);
   CHECK(Is(pair_load_second));
   CHECK(At(High));
   CHECK(Seen.RegA == 0xAAAA);
   CHECK(Seen.RegC == 0x2222);
   CHECK(R.RegA == 0xAAAA);
   CHECK(R.RegC == 0xBBBB);
-  R = Run(pair_load, High - W, [](greg_t* Regs) { Regs[IndexA] = 8; });
+  R = Run(pair_load, High - W, [](greg_t* Regs) { Regs[IndexA] = 8; }, PF_USER);
   CHECK(R.RegA == 8);
   CHECK(R.RegC == 0xBBBB);
 
@@ -194,7 +216,7 @@ TEST_CASE("Signals: second of two neighbouring stack accesses faults") {
   CHECK(Load(Low) == 0x1111);
   CHECK(Load(Low - W) == 0x2222);
 
-  R = Run(pair_pop, High - W);
+  R = Run(pair_pop, High - W, nullptr, PF_USER);
   CHECK(Is(pair_pop_second));
   CHECK(At(High));
   CHECK(StackIs(High));
@@ -202,14 +224,14 @@ TEST_CASE("Signals: second of two neighbouring stack accesses faults") {
   CHECK(R.RegA == 0xAAAA);
   CHECK(R.RegC == 0xBBBB);
 
-  R = Run(pair_pop_same, High - W);
+  R = Run(pair_pop_same, High - W, nullptr, PF_USER);
   CHECK(Is(pair_pop_same_second));
   CHECK(Seen.RegA == 0xAAAA);
   CHECK(R.RegA == 0xBBBB);
 
   const uint64_t Values[] = {0xCCCC, 0xDDDD};
   memcpy(High - 8, Values, sizeof(Values));
-  R = Run(pair_load_vector, High - 8);
+  R = Run(pair_load_vector, High - 8, nullptr, PF_USER);
   CHECK(Is(pair_load_vector_second));
   CHECK(static_cast<uint32_t>(R.RegA) == 0xCCCC);
   CHECK(static_cast<uint32_t>(R.RegC) == 0xDDDD);
@@ -237,13 +259,15 @@ TEST_CASE("Signals: second of two neighbouring stack accesses faults") {
     CHECK(Load(High) == 0x2222);
   }
 
-  // Both fault, and the first one is reported.
+  // Both fault, and the first one is reported. The ud2 changes what Linux keeps of the last fault, which the frame must not get here.
+  __asm volatile("ud2");
   R = Run(pair_push, Low);
   CHECK(Is(pair_push_first));
   CHECK(At(Low - W));
   CHECK(StackIs(Low));
   CHECK(Load(Low - W) == 0x1111);
   CHECK(Load(Low - 2 * W) == 0x2222);
+  __asm volatile("ud2");
   R = Run(pair_store, High);
   CHECK(Is(pair_store_first));
   CHECK(At(High));

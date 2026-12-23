@@ -268,14 +268,20 @@ constexpr static uint64_t ESR1_DataAbort_PermissionFault = 0b001100;
 
 std::string_view GetESRName(uint64_t ESR);
 
+// An address in the form that fault_address has. The CPU ignores the top byte, and the kernel has removed it there.
+static inline uint64_t GetUntaggedAddress(uint64_t Address) {
+  return (Address & (1ULL << 55)) ? Address : Address & ((1ULL << 56) - 1);
+}
+
 // Whether the host has raised the signal for a fault at this address. A program can also send itself a signal with the si_code of a fault.
 // The kernel keeps the ESR and the address of a thread's last fault, and puts them into the frames of all signals that come after it.
 static inline bool IsFaultAt(void* ucontext, uint64_t Address) {
-  if (!(Address & (1ULL << 55))) {
-    // The CPU ignores the top byte, and the kernel has removed it here.
-    Address &= (1ULL << 56) - 1;
-  }
-  return GetArmESR(ucontext) != 0 && GetMContext(ucontext)->fault_address == Address;
+  return GetArmESR(ucontext) != 0 && GetMContext(ucontext)->fault_address == GetUntaggedAddress(Address);
+}
+
+// For a fault that gets reported at another address than the host did. The ESR stays, so the reason for it has to be the same.
+static inline void SetFaultAddress(void* ucontext, uint64_t Address) {
+  GetMContext(ucontext)->fault_address = GetUntaggedAddress(Address);
 }
 
 static inline uint32_t GetProtectFlags(void* ucontext) {
