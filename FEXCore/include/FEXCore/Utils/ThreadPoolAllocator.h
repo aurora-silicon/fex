@@ -10,6 +10,7 @@
 #include <FEXCore/fextl/list.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -75,6 +76,8 @@ public:
     size_t Size;
     std::atomic<std::chrono::time_point<ClockType>> LastUsed;
     BufferOwnedFlag* CurrentClientOwnedFlag {};
+    // How much is writable of each part that the client uses, see PoolBufferWithTimedRetirement::MakeWritable
+    std::array<size_t, 2> Writable {};
   };
   // Ensure that the atomic objects of MemoryBuffer are lock free
   static_assert(decltype(MemoryBuffer::LastUsed) {}.is_always_lock_free, "Oops, needs to be lock free");
@@ -214,6 +217,15 @@ public:
 #endif
 
   virtual ~IntrusivePooledAllocator() = default;
+
+  /**
+   * @brief Makes a part of a buffer writable, for allocators with buffers that aren't from the start
+   *
+   * @return false if there isn't enough memory
+   */
+  virtual bool MakeWritable(void* Ptr, size_t Size) {
+    return true;
+  }
 
   // XXX: Is this a good amount?
   /**
@@ -396,6 +408,9 @@ private:
 
 /**
  * @brief Thread pool allocator that allocates and frees objects that uses mmap
+ *
+ * Linux counts everything that is writable against RLIMIT_DATA, touched or not. The buffers are sized for the largest blocks of code, so
+ * they are only readable at first. Clients use `PoolBufferWithTimedRetirement::MakeWritable`.
  */
 class PooledAllocatorVirtual final : public IntrusivePooledAllocator {
 public:
@@ -407,9 +422,21 @@ public:
     FreeAllBuffers();
   }
 
+  bool MakeWritable(void* Ptr, size_t Size) override {
+#ifdef _WIN32
+    return true;
+#else
+    return FEXCore::Allocator::VirtualProtect(Ptr, Size, FEXCore::Allocator::ProtectOptions::Read | FEXCore::Allocator::ProtectOptions::Write);
+#endif
+  }
+
 private:
   void* Alloc(size_t Size) override {
+#ifdef _WIN32
     auto Result = FEXCore::Allocator::VirtualAlloc(Size);
+#else
+    auto Result = FEXCore::Allocator::mmap(nullptr, Size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
     if (Name) {
       FEXCore::Allocator::VirtualName(Name, Result, Size);
     }
@@ -603,6 +630,36 @@ public:
 
   Type ReownOrClaimBuffer(std::optional<size_t> NewSize = std::nullopt) {
     return ReownOrClaimBufferWithSize(NewSize).Ptr;
+  }
+
+  /**
+   * @brief How much of one of the two parts of the owned buffer is writable
+   */
+  size_t GetWritableSize(size_t Part) const {
+    return (*Info)->Writable[Part];
+  }
+
+  /**
+   * @brief Makes more of one of the two parts of the owned buffer writable. It stays so when another client gets the buffer.
+   *
+   * @param Part The number of the part
+   * @param Begin Where the part begins in the buffer, a multiple of the page size
+   * @param PartSize The size of the part
+   * @param Needed How many bytes of the part need to be writable
+   *
+   * @return How much of the part is writable now
+   */
+  size_t MakeWritable(size_t Part, size_t Begin, size_t PartSize, size_t Needed) {
+    constexpr size_t MinimumSize = 128 * 1024;
+    auto& Writable = (*Info)->Writable[Part];
+    const size_t NewSize = std::min<size_t>(std::max<size_t>(FEXCore::AlignUp(Needed, MinimumSize), Writable * 2), PartSize);
+    if (NewSize > Writable) {
+      if (!ThreadAllocator.MakeWritable(reinterpret_cast<uint8_t*>((*Info)->Ptr) + Begin + Writable, NewSize - Writable)) {
+        ERROR_AND_DIE_FMT("Couldn't get {} KB of memory to compile a block of code. Is RLIMIT_DATA too low?", (NewSize - Writable) / 1024);
+      }
+      Writable = NewSize;
+    }
+    return Writable;
   }
 
   /**

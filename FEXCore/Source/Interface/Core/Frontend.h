@@ -344,6 +344,8 @@ private:
 
   static constexpr size_t DefaultDecodedBufferSize = 0x10000;
   FEXCore::X86Tables::DecodedInst* DecodedBuffer {};
+  // How many entries of DecodedBuffer are writable
+  size_t DecodedBufferWritable {};
   Utils::PoolBufferWithTimedRetirement<FEXCore::X86Tables::DecodedInst*, 5000, 500> PoolObject;
   size_t DecodedSize {};
   uint64_t TotalInstructions {};
