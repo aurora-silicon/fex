@@ -136,8 +136,8 @@ struct TestContext {
 
 // The cache that the offline compiler would write for the function, mapped like at a start of the program.
 struct CacheFile {
-  explicit CacheFile(std::span<const uint8_t> Function) {
-    MappedCode Code {Function};
+  explicit CacheFile(std::span<const uint8_t> Function)
+    : Code {Function} {
     MappedCode* const Files[] = {&Code};
     TestContext Test {Files, false};
     Test.CTX->CompileRIP(Test.Thread, Code.RIP());
@@ -159,6 +159,10 @@ struct CacheFile {
   CacheFile& operator=(const CacheFile&) = delete;
 
   std::span<std::byte> Data;
+
+private:
+  // Stays mapped, so that the test has its code at another address.
+  MappedCode Code;
 };
 
 std::string Messages;
