@@ -136,6 +136,13 @@ void SignalDelegator::FillSRAFPRs(FEXCore::Core::InternalThreadState* Thread, vo
 #endif
 }
 
+// Translated code loads the bases of FS and GS once and keeps them in registers for the rest of a block. It loads the others each time, but
+// can use an address again that it has calculated with one of them.
+static bool HandlerChangedSegmentBases(const FEXCore::Core::CPUState& State, const FEXCore::Core::CPUState& Interrupted) {
+  return State.fs_cached != Interrupted.fs_cached || State.gs_cached != Interrupted.gs_cached || State.ds_cached != Interrupted.ds_cached ||
+         State.es_cached != Interrupted.es_cached || State.ss_cached != Interrupted.ss_cached || State.cs_cached != Interrupted.cs_cached;
+}
+
 // Compares the registers from the guest's signal frame with those that the interrupted JIT code had.
 bool SignalDelegator::HandlerChangedRegisters(FEXCore::Core::InternalThreadState* Thread,
                                               const ArchHelpers::Context::ContextBackup* Context, void* ucontext) const {
@@ -412,7 +419,12 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     // context before its end.
     const bool ChangedRegisters = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) &&
                                   Context->InSyscallInfo == 0 && HandlerChangedRegisters(Thread, Context, ucontext);
-    if (!IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || ChangedRegisters)) {
+    // If the base of a segment has changed, enter it again even then, and lose such values. The rest of the block would use the old base.
+    // If the fault came from an access through the base, it would even come again and again.
+    const bool ChangedSegmentBases = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT) &&
+                                     Context->InSyscallInfo == 0 && HandlerChangedSegmentBases(State, Context->GuestState);
+    if (!IsSyscallTrap &&
+        (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || ChangedRegisters || ChangedSegmentBases)) {
       // Go back to the top of the dispatcher to run from the frame's RIP.
       // The dispatcher will run a different guest instruction, so the interrupted syscall won't clear its spill mask.
       Frame->InSyscallInfo = 0;

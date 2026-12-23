@@ -7,6 +7,7 @@
 #include <asm/ldt.h>
 #include <csignal>
 #include <cstdint>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <ucontext.h>
@@ -25,6 +26,33 @@ constexpr uintptr_t NewValue = 0x22222222;
 const uintptr_t OldSegment[] = {OldValue};
 const uintptr_t NewSegment[] = {NewValue};
 
+// A page that faults until the handler makes it readable.
+constexpr size_t PageSize = 65536;
+uintptr_t* Page;
+
+// The page is the segment, so changing the base is enough.
+volatile bool PageIsSegment;
+volatile int Signals;
+
+void ProtectPage() {
+  if (!Page) {
+    void* Ptr = mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(Ptr != MAP_FAILED);
+    Page = static_cast<uintptr_t*>(Ptr);
+    Page[0] = OldValue;
+  }
+  REQUIRE(mprotect(Page, PageSize, PROT_NONE) == 0);
+  Signals = 0;
+}
+
+void UnprotectPage(int Signal) {
+  Signals = Signals + 1;
+  // If the page is the segment and there is a second fault, the new base had no effect. Don't let it fault forever.
+  if (Signal == SIGSEGV && (!PageIsSegment || Signals > 1)) {
+    mprotect(Page, PageSize, PROT_READ);
+  }
+}
+
 void SetHandler(int Signal, void (*Handler)(int, siginfo_t*, void*)) {
   struct sigaction Action {};
   Action.sa_sigaction = Handler;
@@ -32,16 +60,22 @@ void SetHandler(int Signal, void (*Handler)(int, siginfo_t*, void*)) {
   REQUIRE(sigaction(Signal, &Action, nullptr) == 0);
 }
 
-uintptr_t ReadFS() {
+// FEX keeps the base of FS and GS in a register for the rest of a block. So these have to be inlined, to have several of them in one block.
+[[gnu::always_inline]] inline uintptr_t ReadFS() {
   uintptr_t Value;
   __asm volatile("mov %0, fs:[0]" : "=r"(Value) : : "memory");
   return Value;
+}
+
+[[gnu::always_inline]] inline void ReadPage() {
+  [[maybe_unused]] uintptr_t Value;
+  __asm volatile("mov %0, [%1]" : "=r"(Value) : "r"(Page) : "memory");
 }
 } // namespace
 
 #ifdef __x86_64__
 namespace {
-uintptr_t ReadGS() {
+[[gnu::always_inline]] inline uintptr_t ReadGS() {
   uintptr_t Value;
   __asm volatile("mov %0, gs:[0]" : "=r"(Value) : : "memory");
   return Value;
@@ -68,7 +102,9 @@ const uintptr_t* GetFSBase() {
 volatile int HandlerCode;
 volatile bool UseWRGSBASE;
 
-[[gnu::no_stack_protector]] void Handler(int, siginfo_t*, void*) {
+[[gnu::no_stack_protector]] void Handler(int Signal, siginfo_t*, void*) {
+  UnprotectPage(Signal);
+  // This comes last, as it can change FS.
   if (UseWRGSBASE) {
     __asm volatile("wrgsbase %0" : : "r"(NewSegment));
   } else {
@@ -158,6 +194,40 @@ TEST_CASE("Signals: ES keeps the selector from a handler") {
   CHECK(GetES() == UserDS);
   SetES(0);
 }
+
+TEST_CASE("Signals: a new base from a handler counts right after a fault") {
+  SetHandler(SIGSEGV, Handler);
+  ProtectPage();
+
+  SECTION("GS") {
+    HandlerCode = ARCH_SET_GS;
+    REQUIRE(SetBase(ARCH_SET_GS, OldSegment) == 0);
+    ReadGS();
+    ReadPage();
+    const auto Value = ReadGS();
+    CHECK(Value == NewValue);
+  }
+
+  SECTION("FS") {
+    HandlerCode = ARCH_SET_FS;
+    const auto OldFS = GetFSBase();
+    ReadFS();
+    ReadPage();
+    // No libc from here until FS has its old base again
+    const auto Value = ReadFS();
+    SetBase(ARCH_SET_FS, OldFS);
+    CHECK(Value == NewValue);
+  }
+
+  SECTION("the access through GS faults") {
+    HandlerCode = ARCH_SET_GS;
+    PageIsSegment = true;
+    REQUIRE(SetBase(ARCH_SET_GS, Page) == 0);
+    CHECK(ReadGS() == NewValue);
+    CHECK(Signals == 1);
+    PageIsSegment = false;
+  }
+}
 #else
 namespace {
 struct Descriptor {
@@ -199,7 +269,8 @@ void SetFS(uint16_t Selector) {
 enum class Change { Descriptor, SelectorInFrame, Register };
 volatile Change HandlerChange;
 
-void Handler(int, siginfo_t*, void* Context) {
+void Handler(int Signal, siginfo_t*, void* Context) {
+  UnprotectPage(Signal);
   switch (HandlerChange) {
   case Change::Descriptor: First.SetBase(NewSegment); break;
   case Change::SelectorInFrame: static_cast<ucontext_t*>(Context)->uc_mcontext.gregs[REG_FS] = Second.Selector(); break;
@@ -237,6 +308,37 @@ TEST_CASE("Signals: FS after a handler") {
     REQUIRE(raise(SIGUSR1) == 0);
     CHECK(ReadFS() == OldValue);
     CHECK(GetFS() == First.Selector());
+  }
+
+  SetFS(0);
+}
+
+TEST_CASE("Signals: a new base from a handler counts right after a fault") {
+  SetHandler(SIGSEGV, Handler);
+  ProtectPage();
+
+  SECTION("the descriptor from the handler") {
+    SetUp(Change::Descriptor, OldSegment);
+    ReadFS();
+    ReadPage();
+    const auto Value = ReadFS();
+    CHECK(Value == NewValue);
+  }
+
+  SECTION("the selector in the frame") {
+    SetUp(Change::SelectorInFrame, OldSegment);
+    ReadFS();
+    ReadPage();
+    const auto Value = ReadFS();
+    CHECK(Value == NewValue);
+  }
+
+  SECTION("the access through FS faults") {
+    SetUp(Change::Descriptor, Page);
+    PageIsSegment = true;
+    CHECK(ReadFS() == NewValue);
+    CHECK(Signals == 1);
+    PageIsSegment = false;
   }
 
   SetFS(0);
