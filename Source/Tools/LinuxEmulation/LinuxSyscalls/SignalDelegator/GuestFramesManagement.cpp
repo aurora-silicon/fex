@@ -7,19 +7,23 @@ $end_info$
 */
 
 #include "LinuxSyscalls/SignalDelegator.h"
+#include "LinuxSyscalls/Syscalls.h"
 
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/FPState.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalDelegatorHelpers.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <shared_mutex>
 
 namespace FEX::HLE {
 constexpr uint32_t X86_SA_RESTORER = 0x04000000;
@@ -29,27 +33,17 @@ enum class SigInfoLayout {
   LAYOUT_TIMER,
   LAYOUT_POLL,
   LAYOUT_FAULT,
-  LAYOUT_FAULT_RIP,
   LAYOUT_CHLD,
   LAYOUT_RT,
   LAYOUT_SYS,
 };
 
 // Calculate the siginfo layout based on Signal and si_code.
-static SigInfoLayout CalculateSigInfoLayout(int Signal, int si_code, uint32_t err_code) {
+static SigInfoLayout CalculateSigInfoLayout(int Signal, int si_code) {
   if (si_code > SI_USER && si_code < SI_KERNEL) {
     // For signals that are not considered RT.
-    if (Signal == SIGSEGV || Signal == SIGBUS || Signal == SIGTRAP) {
-      if (err_code & FEXCore::X86State::X86_PF_INSTR) {
-        // Fault layout but addr refers to RIP.
-        return SigInfoLayout::LAYOUT_FAULT_RIP;
-      } else {
-        // Regular FAULT layout.
-        return SigInfoLayout::LAYOUT_FAULT;
-      }
-    } else if (Signal == SIGILL || Signal == SIGFPE) {
-      // Fault layout but addr refers to RIP.
-      return SigInfoLayout::LAYOUT_FAULT_RIP;
+    if (Signal == SIGSEGV || Signal == SIGBUS || Signal == SIGTRAP || Signal == SIGILL || Signal == SIGFPE) {
+      return SigInfoLayout::LAYOUT_FAULT;
     } else if (Signal == SIGCHLD) {
       // Child layout
       return SigInfoLayout::LAYOUT_CHLD;
@@ -74,45 +68,71 @@ static SigInfoLayout CalculateSigInfoLayout(int Signal, int si_code, uint32_t er
   return SigInfoLayout::LAYOUT_KILL;
 }
 
-static uint32_t ConvertSignalToTrapNo(int Signal, siginfo_t* HostSigInfo) {
-  switch (Signal) {
-  case SIGSEGV:
-    if (HostSigInfo->si_code == SEGV_MAPERR || HostSigInfo->si_code == SEGV_ACCERR) {
-      // Protection fault
-      return FEXCore::X86State::X86_TRAPNO_PF;
+void SignalDelegator::SetFaultFields(FEXCore::Core::InternalThreadState* Thread, const ArchHelpers::Context::ContextBackup* ContextBackup,
+                                     int Signal, siginfo_t* SigInfo, void* ucontext) {
+  auto& LastFault = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.LastFault;
+  uint64_t Address = reinterpret_cast<uint64_t>(SigInfo->si_addr);
+  uint32_t ErrorCode {};
+
+  if (ContextBackup->FaultToTopAndGeneratedException) {
+    const auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
+    SigInfo->si_code = Fault.si_code;
+
+    const bool HasAddress = Fault.si_code != SI_KERNEL;
+    if (!HasAddress || Fault.TrapNo != FEXCore::X86State::X86_TRAPNO_PF) {
+      SigInfo->si_addr = HasAddress ? reinterpret_cast<void*>(ContextBackup->OriginalRIP) : nullptr;
+      LastFault.TrapNo = Fault.TrapNo;
+      LastFault.ErrorCode = Fault.err_code;
+      return;
     }
-    break;
-  case SIGBUS:
-    if (HostSigInfo->si_code == BUS_ADRERR) {
-      // A page fault the kernel could not resolve (a truncated file, userfaultfd write protection that raises SIGBUS). x86
-      // reports it as a #PF with its error code, the same as a SIGSEGV.
-      return FEXCore::X86State::X86_TRAPNO_PF;
-    }
-    break;
+
+    // An instruction fetch from memory that isn't executable, or isn't there.
+    Address = Fault.FaultAddress;
+    ErrorCode = Fault.err_code;
+  } else if (((Signal == SIGSEGV && (SigInfo->si_code == SEGV_MAPERR || SigInfo->si_code == SEGV_ACCERR)) ||
+              (Signal == SIGBUS && SigInfo->si_code == BUS_ADRERR)) &&
+             ArchHelpers::Context::IsFaultAt(ucontext, Address)) {
+    // The SIGBUS is a page fault the kernel could not resolve (a truncated file, userfaultfd write protection that raises SIGBUS). x86
+    // reports it as a #PF with its error code, the same as a SIGSEGV.
+    ErrorCode = ArchHelpers::Context::GetProtectFlags(ucontext);
+  } else {
+    // Not a fault, or one that the program has made up. The frame gets the values of the last one, as Linux keeps them in the thread.
+    return;
   }
 
-  // Unknown mapping, fall back to old behaviour and just pass signal
-  return Signal;
-}
-
-static uint32_t ConvertSignalToError(void* ucontext, int Signal, siginfo_t* HostSigInfo) {
-  switch (Signal) {
-  case SIGSEGV:
-    if (HostSigInfo->si_code == SEGV_MAPERR || HostSigInfo->si_code == SEGV_ACCERR) {
-      // Protection fault
-      // Always a user fault for us
-      return ArchHelpers::Context::GetProtectFlags(ucontext);
-    }
-    break;
-  case SIGBUS:
-    if (HostSigInfo->si_code == BUS_ADRERR) {
-      return ArchHelpers::Context::GetProtectFlags(ucontext);
-    }
-    break;
+  if (Is64BitMode && static_cast<uint64_t>(static_cast<int64_t>(Address << 16) >> 16) != Address) {
+    // Bits 47 to 63 of a canonical address are all the same. An x86 CPU doesn't look for a page at any other address, it raises #GP. That
+    // doesn't tell the address, and CR2 keeps its value.
+    SigInfo->si_code = SI_KERNEL;
+    SigInfo->si_addr = nullptr;
+    LastFault.TrapNo = FEXCore::X86State::X86_TRAPNO_GP;
+    LastFault.ErrorCode = 0;
+    return;
   }
 
-  // Not a page fault issue
-  return 0;
+  if (Signal == SIGSEGV && SigInfo->si_code == SEGV_ACCERR) {
+    // The host also gives this for memory that FEX has reserved, and an instruction fetch always has it. It takes a mapping of the guest.
+    auto& VMATracking = FEX::HLE::_SyscallHandler->VMATracking;
+    auto lk = FEXCore::MaskSignalsAndLockMutex<std::shared_lock>(VMATracking.Mutex);
+    const auto Entry = VMATracking.FindVMAEntry(Address);
+    if (Entry == VMATracking.VMAs.end()) {
+      SigInfo->si_code = SEGV_MAPERR;
+      ErrorCode &= ~FEXCore::X86State::X86_PF_PROT;
+    } else if ((ErrorCode & FEXCore::X86State::X86_PF_INSTR) && Entry->second.Prot.All == 0) {
+      // For the CPU, a page with PROT_NONE isn't there. For other accesses, the host has told the same.
+      ErrorCode &= ~FEXCore::X86State::X86_PF_PROT;
+    }
+  }
+
+  // Linux always sets the bit for the addresses of the kernel, so that a process can't find out what is mapped there.
+  if (Is64BitMode && Address >= FEXCore::Allocator::X86_64_TASK_SIZE) {
+    ErrorCode |= FEXCore::X86State::X86_PF_PROT;
+  }
+
+  SigInfo->si_addr = reinterpret_cast<void*>(Address);
+  LastFault.TrapNo = FEXCore::X86State::X86_TRAPNO_PF;
+  LastFault.ErrorCode = ErrorCode;
+  LastFault.CR2 = Address;
 }
 
 template<typename T>
@@ -449,30 +469,17 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
 
   // aarch64 and x86_64 siginfo_t matches. We can just copy this over
   // SI_USER could also potentially have random data in it, needs to be bit perfect
-  // For guest faults we don't have a real way to reconstruct state to a real guest RIP
   *guest_siginfo = *HostSigInfo;
 
   if (ContextBackup->FaultToTopAndGeneratedException) {
-    guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_TRAPNO] = Frame->SynchronousFaultData.TrapNo;
-    guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_ERR] = Frame->SynchronousFaultData.err_code;
-
-    // Overwrite si_code and si_addr
-    guest_siginfo->si_code = Thread->CurrentFrame->SynchronousFaultData.si_code;
-    if (Frame->SynchronousFaultData.FaultAddress) {
-      guest_siginfo->si_addr = reinterpret_cast<void*>(Frame->SynchronousFaultData.FaultAddress);
-    } else {
-      guest_siginfo->si_addr = reinterpret_cast<void*>(ContextBackup->OriginalRIP);
-    }
     Signal = Frame->SynchronousFaultData.Signal;
-  } else {
-    guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_TRAPNO] = ConvertSignalToTrapNo(Signal, HostSigInfo);
-    guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_ERR] = ConvertSignalToError(ucontext, Signal, HostSigInfo);
   }
+
+  const auto& LastFault = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.LastFault;
+  guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_TRAPNO] = LastFault.TrapNo;
+  guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_ERR] = LastFault.ErrorCode;
   guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_OLDMASK] = ContextBackup->GuestSigMask;
-  guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_CR2] =
-    ((Signal == SIGSEGV || Signal == SIGBUS) && guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_TRAPNO] == FEXCore::X86State::X86_TRAPNO_PF) ?
-      reinterpret_cast<uint64_t>(guest_siginfo->si_addr) :
-      0;
+  guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_CR2] = LastFault.CR2;
 
 #define COPY_REG(x) guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_##x] = Frame->State.gregs[FEXCore::X86State::REG_##x];
   COPY_REG(R8);
@@ -597,13 +604,13 @@ uint64_t SignalDelegator::SetupFrame_ia32(FEXCore::Core::InternalThreadState* Th
   guest_uctx->sc.ss = Frame->State.ss_idx;
 
   if (ContextBackup->FaultToTopAndGeneratedException) {
-    guest_uctx->sc.trapno = Frame->SynchronousFaultData.TrapNo;
-    guest_uctx->sc.err = Frame->SynchronousFaultData.err_code;
     Signal = Frame->SynchronousFaultData.Signal;
-  } else {
-    guest_uctx->sc.trapno = ConvertSignalToTrapNo(Signal, HostSigInfo);
-    guest_uctx->sc.err = ConvertSignalToError(ucontext, Signal, HostSigInfo);
   }
+
+  const auto& LastFault = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.LastFault;
+  guest_uctx->sc.trapno = LastFault.TrapNo;
+  guest_uctx->sc.err = LastFault.ErrorCode;
+  guest_uctx->sc.cr2 = static_cast<uint32_t>(LastFault.CR2);
 
   guest_uctx->sc.ip = ContextBackup->OriginalRIP;
   guest_uctx->sc.flags = eflags;
@@ -734,20 +741,18 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* 
   guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_SS] = Frame->State.ss_idx;
 
   if (ContextBackup->FaultToTopAndGeneratedException) {
-    guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_TRAPNO] = Frame->SynchronousFaultData.TrapNo;
-    guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_ERR] = Frame->SynchronousFaultData.err_code;
     Signal = Frame->SynchronousFaultData.Signal;
-  } else {
-    guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_TRAPNO] = ConvertSignalToTrapNo(Signal, HostSigInfo);
-    guest_uctx->info.si_code = HostSigInfo->si_code;
-    guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_ERR] = ConvertSignalToError(ucontext, Signal, HostSigInfo);
   }
+
+  const auto& LastFault = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.LastFault;
+  guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_TRAPNO] = LastFault.TrapNo;
+  guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_ERR] = LastFault.ErrorCode;
+  guest_uctx->uc.uc_mcontext.cr2 = static_cast<uint32_t>(LastFault.CR2);
 
   guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] = ContextBackup->OriginalRIP;
   guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EFL] = eflags;
   guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_UESP] = Frame->State.gregs[FEXCore::X86State::REG_RSP];
   guest_uctx->uc.uc_mcontext.oldmask = static_cast<uint32_t>(ContextBackup->GuestSigMask);
-  guest_uctx->uc.uc_mcontext.cr2 = 0;
 
 #define COPY_REG(x) guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_##x] = Frame->State.gregs[FEXCore::X86State::REG_##x];
   COPY_REG(RDI);
@@ -802,14 +807,9 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* 
   // These three elements are in every siginfo
   guest_uctx->info.si_signo = HostSigInfo->si_signo;
   guest_uctx->info.si_errno = HostSigInfo->si_errno;
-  if (ContextBackup->FaultToTopAndGeneratedException) {
-    guest_uctx->info.si_code = Frame->SynchronousFaultData.si_code;
-  } else {
-    guest_uctx->info.si_code = HostSigInfo->si_code;
-  }
+  guest_uctx->info.si_code = HostSigInfo->si_code;
 
-  const SigInfoLayout Layout =
-    CalculateSigInfoLayout(Signal, guest_uctx->info.si_code, guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_ERR]);
+  const SigInfoLayout Layout = CalculateSigInfoLayout(Signal, HostSigInfo->si_code);
 
   switch (Layout) {
   case SigInfoLayout::LAYOUT_KILL:
@@ -827,20 +827,7 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* 
     break;
   case SigInfoLayout::LAYOUT_FAULT:
     // Macro expansion to get the si_addr
-    // This is the address trying to be accessed, not the RIP
     guest_uctx->info._sifields._sigfault.addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(HostSigInfo->si_addr));
-    break;
-  case SigInfoLayout::LAYOUT_FAULT_RIP:
-    // Macro expansion to get the si_addr
-    // Can't really give a real result here. Pull from the context for now
-    if (ContextBackup->FaultToTopAndGeneratedException && Frame->SynchronousFaultData.FaultAddress &&
-        Frame->SynchronousFaultData.Signal == FEXCore::Core::FAULT_SIGSEGV &&
-        Frame->SynchronousFaultData.TrapNo == FEXCore::X86State::X86_TRAPNO_PF) {
-      // Edge case for a synchronous fault due to partial instruction decode.
-      guest_uctx->info._sifields._sigfault.addr = static_cast<uint32_t>(Frame->SynchronousFaultData.FaultAddress);
-    } else {
-      guest_uctx->info._sifields._sigfault.addr = ContextBackup->OriginalRIP;
-    }
     break;
   case SigInfoLayout::LAYOUT_CHLD:
     guest_uctx->info._sifields._sigchld.pid = HostSigInfo->si_pid;

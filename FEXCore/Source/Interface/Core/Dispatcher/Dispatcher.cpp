@@ -1226,21 +1226,23 @@ void Dispatcher::EmitDispatcher() {
   }
 
   {
-    // All dynamic and static registers are spilled coming in to this handler.
-    // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
+    // From a check of guest code that failed, see DEF_OP(ValidateCode). The static registers are live, and the link register tells which
+    // check it was. State.rip is an old address until C++ has found the right one, so no signal may come in between.
     ThreadDispatchRemoveCodeEntry = GetCursorAddress<uint64_t>();
 
-    // Arguments are already in x0, x1. Just jump to the handler.
-    ldr(ARMEmitter::XReg::x2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadRemoveCodeEntryFromJIT));
-    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
-      GenerateIndirectRuntimeCall<void, void*, void*>(ARMEmitter::Reg::r2);
-    } else {
-      blr(ARMEmitter::Reg::r2);
-    }
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
 
-    FillStaticRegs({
-      .OptionalReg = ARMEmitter::Reg::r1,
-      .OptionalReg2 = ARMEmitter::Reg::r2,
+      mov(ARMEmitter::XReg::x0, STATE);
+      mov(ARMEmitter::XReg::x1, ARMEmitter::XReg::lr);
+      ldr(ARMEmitter::XReg::x2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadRemoveCodeEntryFromJIT));
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<void, void*, uint64_t>(ARMEmitter::Reg::r2);
+      } else {
+        blr(ARMEmitter::Reg::r2);
+      }
+
+      FillStaticRegs();
     });
 
     // Now go back to the regular dispatcher loop

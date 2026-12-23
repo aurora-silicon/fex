@@ -1125,6 +1125,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
   PendingDivideErrorStubs.clear();
+  PendingCodeChangedStubs.clear();
   PendingFloatFlagsStubs.clear();
 #ifdef _WIN32
   PendingExternalEntryStubs.clear();
@@ -1516,6 +1517,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       ARMEmitter::Reg::zr);
     hlt(0);
   }
+
+  EmitCodeChangedStubs();
 
 #ifdef _WIN32
   // The exception handlers recognize a suspend request by this instruction.
