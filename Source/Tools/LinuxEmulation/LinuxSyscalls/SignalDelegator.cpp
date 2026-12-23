@@ -658,14 +658,15 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
       // We are in jit, SRA must be spilled
       ArchHelpers::Context::SetPc(ucontext, Config.ThreadPauseHandlerAddressSpillSRA);
     } else {
-      // We are in non-jit, SRA GPRs are already spilled; sync live FPRs and clear AFP if unspilled.
-      // StoreThreadState already saved the original FPCR in ContextBackup so resume restores it.
+      // We are in non-jit, SRA GPRs are already spilled; sync live FPRs if unspilled.
       if (FprsUnspilled) {
         SpillSRAFPRs(Thread, ucontext);
-#ifdef ARCHITECTURE_arm64
-        ArchHelpers::Context::ClearArmAFP(ucontext);
-#endif
       }
+#ifdef ARCHITECTURE_arm64
+      // AFP is also still enabled in handlers that only use integers.
+      // StoreThreadState already saved the original FPCR in ContextBackup so resume restores it.
+      ArchHelpers::Context::ClearArmAFP(ucontext);
+#endif
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
       LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)) || InThunkCall || FprsUnspilled, "Signals in "
                                                                                                                         "dispatcher have "
@@ -697,18 +698,16 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
 
     // Set the new PC
     const bool InThunkCall = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0;
-    const bool FprsUnspilled = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::SRA_FPR_UNSPILLED) != 0;
     if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext)) && !InThunkCall) {
       // We are in jit, SRA must be spilled
       ArchHelpers::Context::SetPc(ucontext, Config.ThreadStopHandlerAddressSpillSRA);
     } else {
       // We are in non-jit, SRA is already spilled; clear AFP before returning to host C++.
-      if (FprsUnspilled) {
 #ifdef ARCHITECTURE_arm64
-        ArchHelpers::Context::ClearArmAFP(ucontext);
+      ArchHelpers::Context::ClearArmAFP(ucontext);
 #endif
-      }
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+      const bool FprsUnspilled = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::SRA_FPR_UNSPILLED) != 0;
       LOGMAN_THROW_A_FMT(!IsAddressInDispatcher(ArchHelpers::Context::GetPc(ucontext)) || InThunkCall || FprsUnspilled, "Signals in "
                                                                                                                         "dispatcher have "
                                                                                                                         "unsynchronized "
