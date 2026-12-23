@@ -38,6 +38,9 @@ public:
   void* DataAllocate(size_t Size) {
     LOGMAN_THROW_A_FMT(DataCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
     size_t NewOffset = DataCurrentOffset + Size;
+    if (NewOffset > DataWritable) [[unlikely]] {
+      DataWritable = MakeWritable(Data, NewOffset);
+    }
     uintptr_t NewPointer = Data + DataCurrentOffset;
     DataCurrentOffset = NewOffset;
     return reinterpret_cast<void*>(NewPointer);
@@ -47,6 +50,9 @@ public:
   void* ListAllocate(size_t Size) {
     LOGMAN_THROW_A_FMT(ListCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
     size_t NewOffset = ListCurrentOffset + Size;
+    if (NewOffset > ListWritable) [[unlikely]] {
+      ListWritable = MakeWritable(List, NewOffset);
+    }
     uintptr_t NewPointer = List + ListCurrentOffset;
     ListCurrentOffset = NewOffset;
     return reinterpret_cast<void*>(NewPointer);
@@ -87,6 +93,8 @@ public:
   void CopyData(const DualIntrusiveAllocator& rhs) {
     DataCurrentOffset = rhs.DataCurrentOffset;
     ListCurrentOffset = rhs.ListCurrentOffset;
+    DataWritable = MakeWritable(Data, DataCurrentOffset);
+    ListWritable = MakeWritable(List, ListCurrentOffset);
     memcpy(reinterpret_cast<void*>(Data), reinterpret_cast<void*>(rhs.Data), DataCurrentOffset);
     memcpy(reinterpret_cast<void*>(List), reinterpret_cast<void*>(rhs.List), ListCurrentOffset);
   }
@@ -95,10 +103,15 @@ protected:
   DualIntrusiveAllocator(size_t Size)
     : MemorySize {Size} {}
 
+  // Makes at least the first Size bytes of Data or List writable. Returns how many there are.
+  virtual size_t MakeWritable(uintptr_t Memory, size_t Size) = 0;
+
   uintptr_t Data {};
   uintptr_t List {};
   size_t DataCurrentOffset {0};
   size_t ListCurrentOffset {0};
+  size_t DataWritable {0};
+  size_t ListWritable {0};
   size_t MemorySize {};
 };
 
@@ -113,6 +126,11 @@ public:
   ~DualIntrusiveAllocatorMalloc() {
     FEXCore::Allocator::free(reinterpret_cast<void*>(Data));
   }
+
+private:
+  size_t MakeWritable(uintptr_t, size_t) override {
+    return MemorySize;
+  }
 };
 
 class DualIntrusiveAllocatorThreadPool final : public DualIntrusiveAllocator {
@@ -123,6 +141,8 @@ public:
   void ReownOrClaimBuffer() {
     Data = PoolObject.ReownOrClaimBuffer();
     List = Data + MemorySize;
+    DataWritable = PoolObject.GetWritableSize(0);
+    ListWritable = PoolObject.GetWritableSize(1);
   }
 
   void DelayedDisownBuffer() {
@@ -134,6 +154,10 @@ public:
   }
 
 private:
+  size_t MakeWritable(uintptr_t Memory, size_t Size) override {
+    return PoolObject.MakeWritable(Memory == Data ? 0 : 1, Memory - Data, MemorySize, Size);
+  }
+
   Utils::PoolBufferWithTimedRetirement<uintptr_t, 5000, 500> PoolObject;
 };
 

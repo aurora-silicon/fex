@@ -114,6 +114,9 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // The low address of the call-ret stack allocation (not including guard pages)
   void* CallRetStackBase {};
 
+  // See Context::ParkThread. Guarded by the context's ThreadListLock.
+  bool Parked {};
+
   uintptr_t JITGuardPage {};
   uint64_t JITGuardOverflowArgument {};
   FEXCore::UncheckedLongJump::JumpBuf RestartJump;
