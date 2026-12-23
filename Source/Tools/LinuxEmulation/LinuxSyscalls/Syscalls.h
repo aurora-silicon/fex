@@ -275,10 +275,14 @@ public:
                                              size_t OldSize, size_t NewSize) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
       if (OldAddress != NewAddress) {
-        if (OldSize != 0) {
-          // This also handles the MREMAP_DONTUNMAP case
-          TM.InvalidateGuestCodeRange(Thread, OldAddress, OldSize);
-        }
+        TM.InvalidateGuestCodeRanges(Thread, [&](auto&& Invalidate) {
+          if (OldSize != 0) {
+            // This also handles the MREMAP_DONTUNMAP case
+            Invalidate(OldAddress, OldSize);
+          }
+          // MREMAP_FIXED replaces what was there, which can have been code.
+          Invalidate(NewAddress, NewSize);
+        });
       } else {
         // If mapping shrunk, flush the unmapped region
         if (OldSize > NewSize) {

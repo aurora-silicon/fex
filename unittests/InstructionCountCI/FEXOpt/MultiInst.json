@@ -12,9 +12,10 @@
       "SVE256",
       "RPRES",
       "AFP",
-      "CSSC"
+      "CSSC",
+      "APFLG"
     ],
-    "BinaryCacheVersion": 78
+    "BinaryCacheVersion": 86
   },
   "Comment": [
     "These are instruction combinations that could be more optimal if FEX optimized for them"
@@ -38,7 +39,7 @@
     },
     "signed div narrow": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "div narrowing with known smaller sources",
         "dividend in rdx:rax"
@@ -49,6 +50,10 @@
       ],
       "ExpectedArm64ASM": [
         "asr x5, x4, #63",
+        "cbz x7, #+0x24",
+        "eor x0, x4, #0x8000000000000000",
+        "orn x0, x0, x7",
+        "cbz x0, #+0x18",
         "sdiv x20, x4, x7",
         "msub x5, x20, x7, x4",
         "mov x4, x20"
@@ -56,7 +61,7 @@
     },
     "unsigned div narrow": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "div narrowing with known smaller sources",
         "dividend in rdx:rax"
@@ -67,6 +72,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w5, #0x0",
+        "cbz x7, #+0x18",
         "udiv x20, x4, x7",
         "msub x5, x20, x7, x4",
         "mov x4, x20"
@@ -74,7 +80,7 @@
     },
     "unsigned div narrow with flags": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "div narrowing with known smaller sources",
         "dividend in rdx:rax"
@@ -86,6 +92,7 @@
       "ExpectedArm64ASM": [
         "negs w26, wzr",
         "mov w5, #0x0",
+        "cbz x7, #+0x18",
         "udiv x20, x4, x7",
         "msub x5, x20, x7, x4",
         "mov x4, x20"
@@ -93,7 +100,7 @@
     },
     "signed div narrow 32-bit": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 9,
       "x86Insts": [
         "mov    eax, edi",
         "cdq",
@@ -102,6 +109,10 @@
       "ExpectedArm64ASM": [
         "mov w4, w11",
         "asr w5, w4, #31",
+        "cbz w10, #+0x24",
+        "eor w0, w4, #0x80000000",
+        "orn w0, w0, w10",
+        "cbz w0, #+0x18",
         "sdiv w20, w4, w10",
         "msub w5, w20, w10, w4",
         "mov x4, x20"
@@ -109,7 +120,7 @@
     },
     "unsigned div narrow 32-bit": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 7,
       "x86Insts": [
         "mov    eax, edi",
         "xor    edx, edx",
@@ -119,6 +130,7 @@
         "mov w4, w11",
         "negs w26, wzr",
         "mov w5, #0x0",
+        "cbz w10, #+0x18",
         "udiv w20, w4, w10",
         "msub w5, w20, w10, w4",
         "mov x4, x20"
@@ -126,7 +138,7 @@
     },
     "signed div narrow mem": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 9,
       "x86Insts": [
         "cqo",
         "idiv qword [rdi]"
@@ -134,6 +146,10 @@
       "ExpectedArm64ASM": [
         "asr x5, x4, #63",
         "ldr x20, [x11]",
+        "cbz x20, #+0x24",
+        "eor x0, x4, #0x8000000000000000",
+        "orn x0, x0, x20",
+        "cbz x0, #+0x18",
         "sdiv x22, x4, x20",
         "msub x5, x22, x20, x4",
         "mov x4, x22"
@@ -141,7 +157,7 @@
     },
     "unsigned div narrow 32-bit mem": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 7,
       "x86Insts": [
         "xor edx, edx",
         "div dword [rdi]"
@@ -150,6 +166,7 @@
         "negs w26, wzr",
         "mov w5, #0x0",
         "ldr w20, [x11]",
+        "cbz w20, #+0x18",
         "udiv w22, w4, w20",
         "msub w5, w22, w20, w4",
         "mov x4, x22"
@@ -157,7 +174,7 @@
     },
     "signed div narrow 32-bit intervening": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 12,
       "x86Insts": [
         "cdq",
         "add rcx, 1",
@@ -168,6 +185,10 @@
         "adds x26, x7, #0x1 (1)",
         "mov x27, x7",
         "mov x7, x26",
+        "cbz w7, #+0x28",
+        "eor w0, w4, #0x80000000",
+        "orn w0, w0, w7",
+        "cbz w0, #+0x1c",
         "sdiv w20, w4, w7",
         "msub w5, w20, w7, w4",
         "cfinv",
@@ -176,7 +197,7 @@
     },
     "signed div 32-bit rax clobbered (must not narrow)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 16,
       "x86Insts": [
         "cdq",
         "add eax, 1",
@@ -190,11 +211,15 @@
         "mov x0, x4",
         "bfi x0, x5, #32, #32",
         "sxtw x1, w7",
-        "sdiv x20, x0, x1",
-        "msub x22, x20, x1, x0",
-        "mov w4, w20",
-        "mov w5, w22",
-        "cfinv"
+        "cbz x1, #+0x2c",
+        "sdiv x2, x0, x1",
+        "sub x3, x2, w2, sxtw",
+        "cbnz x3, #+0x20",
+        "msub w22, w2, w1, w0",
+        "mov w20, w2",
+        "cfinv",
+        "mov x5, x22",
+        "mov x4, x20"
       ]
     },
     "push ax, bx": {

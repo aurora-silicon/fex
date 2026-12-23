@@ -1289,7 +1289,6 @@ public:
       // A signal frame gets DF from the context, and if the handler changes RIP, the code after it runs with DF from the frame. Writes of DF are
       // rare, so store them at once, but keep the cached value.
       Bits |= RegCache.Written & (1ull << DFIndex);
-      RegCache.Written &= ~(1ull << DFIndex);
     }
 
     if (MMXOnly) {
@@ -1302,13 +1301,25 @@ public:
       WriteRegisterCache(Bits);
     }
 
-    RegCache.Written &= ~Mask;
     RegCache.Cached &= ~Mask;
     RegCache.Partial &= ~Mask;
   }
 
-  // Stores the cached registers in Bits. Only for FlushRegisterCache, as they still count as written.
+  // Before an instruction that can raise #DE. FEX leaves the block then, so what the signal handler sees, and the program goes on with, has
+  // to be in the context. That includes PF and AF, which have to be in NZCV with APFLG. The registers and the x87 stack stay cached.
+  void StoreStateForDivideError() {
+    CalculateDeferredFlags();
+    WriteRegisterCache(RegCache.Written);
+    // In MMX state the x87 stack is in the context already.
+    if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
+      _SyncStackToSlow();
+    }
+  }
+
+  // Stores the cached registers in Bits. They stay cached.
   [[gnu::noinline]] void WriteRegisterCache(uint64_t Bits) {
+    RegCache.Written &= ~Bits;
+
     const auto GPRSize = GetGPROpSize();
     const auto VectorSize = GetGuestVectorLength();
 
@@ -1377,9 +1388,9 @@ protected:
     MayHaveChangedCode = true;
   }
 
-  // An instruction can change the form of the carry before it accesses memory. Mark it again in that case.
-  void RecordGuestMemoryAccess() override {
-    // Optimization passes emit memory accesses as well.
+  // An instruction can change the form of the carry before an op that can fault. Mark it again in that case.
+  void RecordCanFault() override {
+    // Optimization passes emit such ops as well.
     if (GuestInstruction.Mark != CarryMark() && GuestInstruction.Mark != InstructionMark::NoInstruction) {
       MarkGuestInstruction();
     }

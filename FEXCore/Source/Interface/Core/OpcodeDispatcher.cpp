@@ -164,7 +164,8 @@ void OpDispatchBuilder::IRETOp(OpcodeArgs) {
     StoreGPRRegister(X86State::REG_RSP, SP);
   }
 
-  ExitFunction(NewRIP, BranchHint::CheckTF);
+  // Also checks TF
+  ExitFunction(NewRIP, BranchHint::Serialize);
   BlockSetRIP = true;
 }
 
@@ -3130,6 +3131,8 @@ void OpDispatchBuilder::AASOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AAMOp(OpcodeArgs) {
+  StoreStateForDivideError();
+
   auto AL = LoadGPRRegister(X86State::REG_RAX, OpSize::i8Bit);
   auto Imm8 = Constant(Op->Src[0].Literal() & 0xFF);
   Ref Quotient = _AllocateGPR(true);
@@ -3982,11 +3985,13 @@ void OpDispatchBuilder::NEGOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::DIVOp(OpcodeArgs) {
+  StoreStateForDivideError();
+
   const auto GPRSize = GetGPROpSize();
   auto Size = OpSizeFromSrc(Op);
 
-  // This loads the divisor. 32-bit/64-bit paths mask inside the JIT, 8/16 do not.
-  Ref Divisor = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= OpSize::i32Bit});
+  // This loads the divisor. The JIT extends it.
+  Ref Divisor = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
 
   if (Size == OpSize::i64Bit && !Is64BitMode) {
     LogMan::Msg::EFmt("Doesn't exist in 32bit mode");
@@ -3997,16 +4002,15 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
   Ref Quotient = _AllocateGPR(true);
   Ref Remainder = _AllocateGPR(true);
 
-  if (Size == OpSize::i8Bit) {
-    Ref Src1 = LoadGPRRegister(X86State::REG_RAX, OpSize::i16Bit);
+  Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
 
-    _UDiv(OpSize::i16Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
+  if (Size == OpSize::i8Bit) {
+    _UDiv(OpSize::i8Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
 
     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
     auto ResultAX = _Bfi(GPRSize, 8, 8, Quotient, Remainder);
     StoreGPRRegister(X86State::REG_RAX, ResultAX, OpSize::i16Bit);
   } else {
-    Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
     bool NarrowUpper = false;
     if (Size >= OpSize::i32Bit) {
       uint64_t RDXConst {};
@@ -4020,10 +4024,7 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
     _UDiv(Size, Src1, Upper, Divisor, Quotient, Remainder);
 
     if (Size == OpSize::i32Bit) {
-      if (!NarrowUpper) {
-        Quotient = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Quotient);
-        Remainder = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Remainder);
-      }
+      // The results are zero-extended.
       Size = OpSize::iInvalid;
     }
 
@@ -4037,11 +4038,13 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
+  StoreStateForDivideError();
+
   const auto GPRSize = GetGPROpSize();
   auto Size = OpSizeFromSrc(Op);
 
-  // This loads the divisor. 32-bit/64-bit paths mask inside the JIT, 8/16 do not.
-  Ref Divisor = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= OpSize::i32Bit});
+  // This loads the divisor. The JIT extends it.
+  Ref Divisor = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
 
   if (Size == OpSize::i64Bit && !Is64BitMode) {
     LogMan::Msg::EFmt("Doesn't exist in 32bit mode");
@@ -4052,18 +4055,15 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
   Ref Quotient = _AllocateGPR(true);
   Ref Remainder = _AllocateGPR(true);
 
-  if (Size == OpSize::i8Bit) {
-    Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
-    Src1 = _Sbfe(OpSize::i64Bit, 16, 0, Src1);
-    Divisor = _Sbfe(OpSize::i64Bit, 8, 0, Divisor);
+  Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
 
-    _Div(OpSize::i64Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
+  if (Size == OpSize::i8Bit) {
+    _Div(OpSize::i8Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
 
     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
     auto ResultAX = _Bfi(GPRSize, 8, 8, Quotient, Remainder);
     StoreGPRRegister(X86State::REG_RAX, ResultAX, OpSize::i16Bit);
   } else {
-    Ref Src1 = LoadGPRRegister(X86State::REG_RAX);
     bool NarrowUpper = false;
     if (Size >= OpSize::i32Bit) {
       constexpr uint8_t RAXIndex = GPR0Index + X86State::REG_RAX;
@@ -4086,10 +4086,7 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
     _Div(Size, Src1, Upper, Divisor, Quotient, Remainder);
 
     if (Size == OpSize::i32Bit) {
-      if (!NarrowUpper) {
-        Quotient = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Quotient);
-        Remainder = _Bfe(OpSize::i32Bit, IR::OpSizeAsBits(Size), 0, Remainder);
-      }
+      // The results are zero-extended.
       Size = OpSize::iInvalid;
     }
 
@@ -5418,8 +5415,11 @@ void OpDispatchBuilder::StoreFenceOrCLFlush(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::SerializeOp(OpcodeArgs) {
-  _Fence(FenceType::Inst);
-  _Fence(FenceType::Store);
+  // Calculate flags early.
+  CalculateDeferredFlags();
+
+  ExitFunction(GetRelocatedPC(Op), BranchHint::Serialize);
+  BlockSetRIP = true;
 }
 
 void OpDispatchBuilder::UMonitorOrCLRSSBSY(OpcodeArgs) {

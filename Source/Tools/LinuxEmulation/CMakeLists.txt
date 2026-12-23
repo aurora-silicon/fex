@@ -3,6 +3,7 @@ add_compile_options(-fno-operator-names)
 
 add_library(LinuxEmulation STATIC
   VDSO_Emulation.cpp
+  VDSO_Image.cpp
   Thunks.cpp
   ArchHelpers/MContext.cpp
   GdbServer/Info.cpp

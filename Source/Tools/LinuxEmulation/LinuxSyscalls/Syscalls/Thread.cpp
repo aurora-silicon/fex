@@ -645,7 +645,9 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                               return -EINVAL;
                             }
 
-                            return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, *Operation, 0, reinterpret_cast<void*>(arg3));
+                            // Strict mode has no argument. The seccomp system call wants a null there, but prctl ignores it.
+                            void* const Argument = *Operation == SECCOMP_SET_MODE_STRICT ? nullptr : reinterpret_cast<void*>(arg3);
+                            return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, *Operation, 0, Argument);
                           }
                           case PR_GET_SECCOMP: return FEX::HLE::_SyscallHandler->SeccompEmulator.GetSeccomp(Frame);
                           case PR_GET_AUXV: {

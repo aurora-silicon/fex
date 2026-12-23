@@ -19,6 +19,7 @@ $end_info$
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <linux/filter.h>
 #include <linux/mqueue.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -1715,5 +1716,17 @@ struct FEX_ANNOTATE("fex-match") compat_select_args {
 
 static_assert(std::is_trivially_copyable_v<compat_select_args>);
 static_assert(sizeof(compat_select_args) == 20);
+
+struct FEX_ANNOTATE("alias-x86_32-sock_fprog") FEX_ANNOTATE("fex-match") sock_fprog32 {
+  uint16_t len;
+  compat_uptr_t filter;
+
+  operator sock_fprog() const {
+    return {.len = len, .filter = reinterpret_cast<sock_filter*>(static_cast<uintptr_t>(filter))};
+  }
+};
+
+static_assert(std::is_trivially_copyable_v<sock_fprog32>);
+static_assert(sizeof(sock_fprog32) == 8);
 
 } // namespace FEX::HLE::x32

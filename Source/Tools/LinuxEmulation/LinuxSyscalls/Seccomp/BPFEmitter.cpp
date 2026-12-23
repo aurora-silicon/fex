@@ -19,14 +19,6 @@ $end_info$
 #include <sys/mman.h>
 
 namespace FEX::HLE {
-static_assert(sizeof(sock_filter) == sizeof(FEXCore::Utils::SeccompBPF::Instruction));
-static_assert(alignof(sock_filter) == alignof(FEXCore::Utils::SeccompBPF::Instruction));
-static_assert(offsetof(sock_filter, code) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, code));
-static_assert(offsetof(sock_filter, jt) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, jt));
-static_assert(offsetof(sock_filter, jf) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, jf));
-static_assert(offsetof(sock_filter, k) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, k));
-static_assert(sizeof(seccomp_data) == FEXCore::Utils::SeccompBPF::SECCOMP_DATA_SIZE);
-
 #define EMIT_INST(x)               \
   do {                             \
     if constexpr (CalculateSize) { \
@@ -402,11 +394,6 @@ uint64_t BPFEmitter::JITFilter(uint32_t flags, const sock_fprog* prog) {
   FuncSize = 0;
   ConstPool.clear();
   JumpLabels.clear();
-
-  if (!prog || !FEXCore::Utils::SeccompBPF::ValidateProgram(
-                   reinterpret_cast<const FEXCore::Utils::SeccompBPF::Instruction*>(prog->filter), prog->len, sizeof(seccomp_data))) {
-    return -EINVAL;
-  }
 
   FuncSize = HandleEmission<true, SizeErrorCheck>(flags, prog);
 

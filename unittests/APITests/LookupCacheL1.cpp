@@ -104,3 +104,27 @@ TEST_CASE("LookupCacheL1 - shrinking keeps the entries of the upper half that ha
   CHECK(Finds(Table, NumSets, Lower1));
   CHECK_FALSE(Finds(Table, NumSets, Colliding));
 }
+
+TEST_CASE("LookupCacheL1 - clearing removes every entry") {
+  constexpr size_t NumSets = 64;
+  std::vector<L1Set> Table(NumSets);
+  std::vector<uint64_t> Addresses;
+  for (uint64_t Address = 0x400000; Addresses.size() < NumSets * LookupCache::L1_WAYS; Address += 0x10) {
+    if (Insert(Table, NumSets, Address)) {
+      Addresses.push_back(Address);
+    }
+  }
+
+  LookupCache::ClearL1Table(Table.data(), NumSets);
+
+  for (auto Address : Addresses) {
+    CHECK_FALSE(Finds(Table, NumSets, Address));
+  }
+  for (const auto& Set : Table) {
+    for (const auto& Way : Set.Ways) {
+      CHECK(Way.GuestCode == 0);
+      // A lookup that has just read the old GuestCode must not get a null pointer
+      CHECK(Way.HostCode != 0);
+    }
+  }
+}
