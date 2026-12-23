@@ -555,7 +555,15 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
       // A joining thread can free the slot once it is 0, so this must be a single store. It isn't a store-release, as the slot can be misaligned.
       std::atomic_thread_fence(std::memory_order_release);
       __atomic_store_n(Slot, 0, __ATOMIC_RELAXED);
-      syscall(SYSCALL_DEF(futex), Slot, FUTEX_WAKE, ~0ULL, 0, 0, 0);
+      auto Wake = [Slot] {
+        return ::syscall(SYSCALL_DEF(futex), Slot, FUTEX_WAKE, ~0ULL, 0, 0, 0);
+      };
+      // This fails if another thread has run code from the page since the store, as FEX has protected it again then. It has woken nobody in
+      // that case, so do it once more. No store here, as the slot can have other data by now. With other threads the page stays writable.
+      if (Wake() == -1 && errno == EFAULT &&
+          FEX::HLE::_SyscallHandler->TryHandleSMCWriteFault(Frame->Thread, reinterpret_cast<uintptr_t>(Slot), true)) {
+        Wake();
+      }
     }
 
     ThreadObject->StatusCode = status;

@@ -608,11 +608,10 @@ void SyscallHandler::ProtectNewWritableAliases(FEXCore::Core::InternalThreadStat
 }
 
 // The first page from Begin on that is trapped, or Begin itself if it is on such a page
-std::optional<uint64_t> SyscallHandler::FindTrappedPage(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End) const {
+std::optional<uint64_t> SyscallHandler::FindTrappedPageLocked(uint64_t Begin, uint64_t End) const {
   if (Begin >= End) {
     return std::nullopt;
   }
-  auto InlineLock = FEXCore::GuardSignalDeferringSection<std::shared_lock>(InlineSMCMutex, Thread);
   const auto Trapped = TrappedPages.Query(Begin);
   if (Trapped.Enclosed) {
     return Begin;
@@ -672,24 +671,62 @@ void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Fr
   const uint64_t PagesBegin = TrappedPagesBegin.load(std::memory_order_relaxed);
   const uint64_t PagesEnd = TrappedPagesEnd.load(std::memory_order_relaxed);
 
-  ForEachSyscallOutput(Frame, [&](uint64_t Address, uint64_t End, bool EndKnown) {
-    End = std::min(End, PagesEnd);
-    auto Page = FindTrappedPage(Thread, std::max(Address, PagesBegin), End);
-    if (!Page) {
-      return;
-    }
+  struct Output {
+    uint64_t Address;
+    uint64_t End;
+    bool EndKnown;
+  };
+  // A call with vectors can have more than a thousand. All threads share the lock, so take it once for many of them.
+  std::array<Output, 64> Outputs;
+  size_t NumOutputs {};
+
+  auto MakeWritable = [&](const Output& Entry) {
+    auto FindTrappedPage = [&](uint64_t Begin, uint64_t End) {
+      auto InlineLock = FEXCore::GuardSignalDeferringSection<std::shared_lock>(InlineSMCMutex, Thread);
+      return FindTrappedPageLocked(Begin, End);
+    };
 
     // The kernel stops at the first page that it can't write, and programs can pass a size that is much larger than the buffer. If the end
     // isn't known, take only the mapping of the address. What follows can be code that has nothing to do with this.
-    End = FindEndOfWritableMemory(Thread, Address, End, !EndKnown);
+    const uint64_t End = FindEndOfWritableMemory(Thread, Entry.Address, Entry.End, !Entry.EndKnown);
     const size_t SMCPageSize = GetSMCPageSize();
-    while (Page && *Page < End) {
+    auto Page = FindTrappedPage(std::max(Entry.Address, PagesBegin), End);
+    while (Page) {
       // Does nothing if another thread was faster, or if the guest can't write the page.
       // Without a known end most of these pages aren't written. That is no reason to give them inline checks for good.
-      TryHandleSMCWriteFault(Thread, *Page, EndKnown);
-      Page = FindTrappedPage(Thread, FEXCore::Utils::AlignDownSMCPage(*Page, SMCPageSize) + SMCPageSize, End);
+      TryHandleSMCWriteFault(Thread, *Page, Entry.EndKnown);
+      Page = FindTrappedPage(FEXCore::Utils::AlignDownSMCPage(*Page, SMCPageSize) + SMCPageSize, End);
     }
+  };
+
+  auto HandleOutputs = [&] {
+    // Most have no trapped page. Keep only the others.
+    size_t NumTrapped {};
+    if (NumOutputs != 0) {
+      auto InlineLock = FEXCore::GuardSignalDeferringSection<std::shared_lock>(InlineSMCMutex, Thread);
+      for (size_t i = 0; i < NumOutputs; ++i) {
+        if (FindTrappedPageLocked(std::max(Outputs[i].Address, PagesBegin), Outputs[i].End)) {
+          Outputs[NumTrapped++] = Outputs[i];
+        }
+      }
+    }
+    for (size_t i = 0; i < NumTrapped; ++i) {
+      MakeWritable(Outputs[i]);
+    }
+    NumOutputs = 0;
+  };
+
+  ForEachSyscallOutput(Frame, [&](uint64_t Address, uint64_t End, bool EndKnown) {
+    End = std::min(End, PagesEnd);
+    if (std::max(Address, PagesBegin) >= End) {
+      return;
+    }
+    if (NumOutputs == Outputs.size()) {
+      HandleOutputs();
+    }
+    Outputs[NumOutputs++] = {Address, End, EndKnown};
   });
+  HandleOutputs();
 }
 
 void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {

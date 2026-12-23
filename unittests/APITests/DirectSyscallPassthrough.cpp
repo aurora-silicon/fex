@@ -120,7 +120,7 @@ TEST_CASE("SyscallOutputs_64Bit") {
         Outputs {{0x1000, 16, true}, {0x2000, 16, true}, {0x3000, 16, true}, {0x4000, 16, true}});
 
   // The size doesn't overflow
-  CHECK(GetOutputs<true>({SYSCALL_x64_epoll_wait, 3, 0x1000, ~0ULL}) == Outputs {{0x1000, ~0ULL, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_io_getevents, 1, 0, ~0ULL, 0x1000}) == Outputs {{0x1000, ~0ULL, true}});
 
   // These only read guest memory
   CHECK(GetOutputs<true>({SYSCALL_x64_write, 3, 0x1000, 100}).empty());
@@ -134,6 +134,14 @@ TEST_CASE("SyscallOutputs_64Bit") {
   CHECK(GetOutputs<true>({SYSCALL_x64_fcntl, 3, UPPER_HALF | 5, 0x1000}) == Outputs {{0x1000, 32, true}});
   CHECK(GetOutputs<true>({SYSCALL_x64_prctl, UPPER_HALF | 16, 0x1000}) == Outputs {{0x1000, 16, true}});
   CHECK(GetOutputs<true>({SYSCALL_x64_keyctl, UPPER_HALF | 11, 1, 0x1000, 100}) == Outputs {{0x1000, 100, true}});
+  // And of these counts, but not of a size like that of read
+  CHECK(GetOutputs<true>({SYSCALL_x64_epoll_wait, 3, 0x1000, UPPER_HALF | 10}) == Outputs {{0x1000, 120, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_poll, 0x1000, UPPER_HALF | 10}) == Outputs {{0x1000, 80, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_getdents64, 3, 0x1000, UPPER_HALF | 100}) == Outputs {{0x1000, 100, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_readlink, 0x2000, 0x1000, UPPER_HALF | 100}) == Outputs {{0x1000, 100, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_sched_getaffinity, 0, UPPER_HALF | 8, 0x1000}) == Outputs {{0x1000, 8, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_sendmmsg, 3, 0x1000, UPPER_HALF | 2}) == Outputs {{0x1000, 128, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_read, 3, 0x1000, UPPER_HALF | 100}) == Outputs {{0x1000, UPPER_HALF | 100, true}});
 
   // The second futex is at 0x3000. Without the flag for private futexes the kernel needs memory that it can write for each command.
   constexpr uint64_t PRIVATE = 128;
@@ -162,6 +170,11 @@ TEST_CASE("SyscallOutputs_64Bit") {
 
   const uint32_t Size = 28;
   CHECK(GetOutputs<true>({SYSCALL_x64_accept, 3, 0x1000, AddressOf(Size)}) == Outputs {{0x1000, 28, true}, {AddressOf(Size), 4, true}});
+  // No address is longer than 128 bytes
+  const uint32_t LargeSize = 0x7FFF'FFFF;
+  CHECK(GetOutputs<true>({SYSCALL_x64_accept, 3, 0x1000, AddressOf(LargeSize)}) == Outputs {{0x1000, 128, true}, {AddressOf(LargeSize), 4, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_recvfrom, 3, 0x1000, 100, 0, 0x2000, AddressOf(LargeSize)}) ==
+        Outputs {{0x1000, 100, true}, {0x2000, 128, true}, {AddressOf(LargeSize), 4, true}});
   // For SO_GET_FILTER of SOL_SOCKET that is a number of instructions
   CHECK(GetOutputs<true>({SYSCALL_x64_getsockopt, 3, 1, 26, 0x1000, AddressOf(Size)}) ==
         Outputs {{0x1000, 28 * 8, true}, {AddressOf(Size), 4, true}});
@@ -173,9 +186,22 @@ TEST_CASE("SyscallOutputs_64Bit") {
   CHECK(GetOutputs<true>({SYSCALL_x64_process_madvise, 3, AddressOf(Vectors), 2, 23}) == Outputs {{0x1000, 10, true}, {0x2000, 20, true}});
   CHECK(GetOutputs<true>({SYSCALL_x64_process_madvise, 3, AddressOf(Vectors), 2, 4}).empty());
 
-  // The key in each request
-  const uint64_t Requests[] = {0x1000, 0x2000};
-  CHECK(GetOutputs<true>({SYSCALL_x64_io_submit, 1, 2, AddressOf(Requests)}) == Outputs {{0x1008, 4, true}, {0x2008, 4, true}});
+  // Only if this process is written
+  CHECK(GetOutputs<true>({SYSCALL_x64_process_vm_writev, static_cast<uint64_t>(getpid()), 0x1000, 1, AddressOf(Vectors), 2}) ==
+        Outputs {{0x1000, 10, true}, {0x2000, 20, true}});
+  CHECK(GetOutputs<true>({SYSCALL_x64_process_vm_writev, static_cast<uint64_t>(getppid()), 0x1000, 1, AddressOf(Vectors), 2}).empty());
+
+  // The key in each request, and the buffers of those that read. The third word has the command, and the buffer and its size follow.
+  const uint64_t ReadRequest[8] = {0, 0, 0, 0x3000, 100};
+  const uint64_t WriteRequest[8] = {0, 0, 1, 0x4000, 100};
+  const uint64_t ReadVectorRequest[8] = {0, 0, 7, AddressOf(Vectors), 2};
+  const uint64_t Requests[] = {AddressOf(ReadRequest), AddressOf(WriteRequest), AddressOf(ReadVectorRequest)};
+  CHECK(GetOutputs<true>({SYSCALL_x64_io_submit, 1, 3, AddressOf(Requests)}) == Outputs {{AddressOf(ReadRequest) + 8, 4, true},
+                                                                                         {0x3000, 100, true},
+                                                                                         {AddressOf(WriteRequest) + 8, 4, true},
+                                                                                         {AddressOf(ReadVectorRequest) + 8, 4, true},
+                                                                                         {0x1000, 10, true},
+                                                                                         {0x2000, 20, true}});
 
   // Name, size of the name, vectors, number of vectors, control data and its size, flags, and the size of the message
   const uint64_t Messages[] = {0x3000, 16, AddressOf(Vectors), 1, 0x4000, 24, 0, 0};

@@ -20,7 +20,9 @@ $end_info$
 #include <cstdint>
 #include <initializer_list>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <type_traits>
+#include <unistd.h>
 
 namespace FEX::HLE {
 // Guest memory that a system call can have the kernel write
@@ -31,7 +33,9 @@ struct SyscallOutput {
     Fixed,
     // Size bytes for each element. The argument Count has their number.
     Array,
-    // The argument Count points to a uint32_t with the size
+    // The same, but the kernel takes the number as 32 bits. The upper half of the register can have anything.
+    Array32,
+    // The argument Count points to a uint32_t with the size. No more than Size bytes are written, if that isn't 0.
     SizedByPointer,
     // One bit for each element, in whole words of Size bytes
     BitSet,
@@ -50,13 +54,17 @@ struct SyscallOutput {
 
 using SyscallOutputs = std::array<SyscallOutput, 4>;
 
+// The size of sockaddr_storage. The kernel has no longer addresses, but programs can pass any size.
+inline constexpr uint16_t MAX_SOCKET_ADDRESS = 128;
+
 // Calls that aren't here don't write guest memory, or only FEX does it, for example for the signal calls, arch_prctl and perf_event_open. A
 // store by FEX faults like one by the guest. For some of the calls that are here FEX also gives the kernel a buffer of its own, but not in
 // both modes or not for all arguments, and it does no harm to have them.
 //
 // Not covered:
 // - The TID and the pidfd that the kernel stores for a fork. ForkGuest makes their pages writable itself.
-// - What the kernel writes after the call: the buffers of aio and io_uring, and robust futexes when a 64-bit thread exits.
+// - The buffers of io_uring, also those that are written during io_uring_enter.
+// - What the kernel writes after the call: buffers of aio, and robust futexes when a 64-bit thread exits.
 // - Addresses in the structures of getsockopt, setsockopt and ptrace.
 template<bool Is64Bit>
 inline constexpr auto SyscallOutputTable = [] {
@@ -75,8 +83,11 @@ inline constexpr auto SyscallOutputTable = [] {
   auto Elements = [](uint8_t Address, uint8_t Count, uint16_t Size = 1) {
     return SyscallOutput {Array, Address, Count, Size};
   };
-  auto SizedBy = [](uint8_t Address, uint8_t SizeAddress) {
-    return SyscallOutput {SizedByPointer, Address, SizeAddress, 0};
+  auto Elements32 = [](uint8_t Address, uint8_t Count, uint16_t Size = 1) {
+    return SyscallOutput {Array32, Address, Count, Size};
+  };
+  auto SizedBy = [](uint8_t Address, uint8_t SizeAddress, uint16_t MaxSize = 0) {
+    return SyscallOutput {SizedByPointer, Address, SizeAddress, MaxSize};
   };
   constexpr uint16_t WORD = Is64Bit ? 8 : 4;
   // FEX passes some calls of 32-bit programs to the host as they are, and that one has 64-bit words
@@ -106,8 +117,8 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(readv, {IOVecs, 2, 3});
   SET(preadv, {IOVecs, 2, 3});
   SET(preadv2, {IOVecs, 2, 3});
-  SET(getdents, Elements(2, 3));
-  SET(getdents64, Elements(2, 3));
+  SET(getdents, Elements32(2, 3));
+  SET(getdents64, Elements32(2, 3));
   SET(readdir, Bytes(2, 268));
   SET(_llseek, Bytes(4, 8));
   SET(sendfile, Bytes(3, WORD));
@@ -138,8 +149,8 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(ustat, Bytes(2, 32));
   SET(cachestat, Bytes(3, 40));
   SET(getcwd, Elements(1, 2));
-  SET(readlink, Elements(2, 3));
-  SET(readlinkat, Elements(3, 4));
+  SET(readlink, Elements32(2, 3));
+  SET(readlinkat, Elements32(3, 4));
   SET(getxattr, Elements(3, 4));
   SET(lgetxattr, Elements(3, 4));
   SET(fgetxattr, Elements(3, 4));
@@ -156,18 +167,17 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(quotactl_fd, Bytes(4, ANY_STRUCT));
   SET(pipe, Bytes(1, 8));
   SET(pipe2, Bytes(1, 8));
-  SET(poll, Elements(1, 2, 8));
-  SET(ppoll, Elements(1, 2, 8), Bytes(3, TIMESPEC));
-  SET(ppoll_time64, Elements(1, 2, 8), Bytes(3, TIMESPEC64));
+  SET(poll, Elements32(1, 2, 8));
+  SET(ppoll, Elements32(1, 2, 8), Bytes(3, TIMESPEC));
+  SET(ppoll_time64, Elements32(1, 2, 8), Bytes(3, TIMESPEC64));
   // In 32 bit this gets a pointer to the arguments, and FEX copies the results
   SET_X64(select, Bits(2, 1), Bits(3, 1), Bits(4, 1), Bytes(5, TIMESPEC));
   SET(_newselect, Bits(2, 1), Bits(3, 1), Bits(4, 1), Bytes(5, TIMESPEC));
   SET(pselect6, Bits(2, 1), Bits(3, 1), Bits(4, 1), Bytes(5, TIMESPEC));
   SET(pselect6_time64, Bits(2, 1), Bits(3, 1), Bits(4, 1), Bytes(5, TIMESPEC64));
-  SET(epoll_wait, Elements(2, 3, 12));
-  SET(epoll_pwait, Elements(2, 3, 12));
-  SET(epoll_pwait2, Elements(2, 3, 12));
-  // Not the buffers of the requests, which are written later
+  SET(epoll_wait, Elements32(2, 3, 12));
+  SET(epoll_pwait, Elements32(2, 3, 12));
+  SET(epoll_pwait2, Elements32(2, 3, 12));
   SET(io_setup, Bytes(2, HOST_WORD));
   SET(io_submit, {Special});
   SET(io_getevents, Elements(4, 3, 32));
@@ -178,18 +188,18 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(io_uring_register, {Special});
 
   // Sockets
-  SET_X64(accept, SizedBy(2, 3), Bytes(3, 4));
-  SET(accept4, SizedBy(2, 3), Bytes(3, 4));
-  SET(getsockname, SizedBy(2, 3), Bytes(3, 4));
-  SET(getpeername, SizedBy(2, 3), Bytes(3, 4));
+  SET_X64(accept, SizedBy(2, 3, MAX_SOCKET_ADDRESS), Bytes(3, 4));
+  SET(accept4, SizedBy(2, 3, MAX_SOCKET_ADDRESS), Bytes(3, 4));
+  SET(getsockname, SizedBy(2, 3, MAX_SOCKET_ADDRESS), Bytes(3, 4));
+  SET(getpeername, SizedBy(2, 3, MAX_SOCKET_ADDRESS), Bytes(3, 4));
   SET(getsockopt, {Special});
   SET(socketpair, Bytes(4, 8));
-  SET(recvfrom, Elements(2, 3), SizedBy(5, 6), Bytes(6, 4));
+  SET(recvfrom, Elements(2, 3), SizedBy(5, 6, MAX_SOCKET_ADDRESS), Bytes(6, 4));
   SET(recvmsg, {Message, 2});
   SET(recvmmsg, {Messages, 2, 3}, Bytes(5, TIMESPEC));
   SET(recvmmsg_time64, {Messages, 2, 3}, Bytes(5, TIMESPEC64));
   // Stores the size of each message in the array
-  SET(sendmmsg, Elements(2, 3, MMSGHDR));
+  SET(sendmmsg, Elements32(2, 3, MMSGHDR));
   SET(socketcall, {Special});
 
   // Memory and processes
@@ -199,8 +209,7 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(get_mempolicy, Bytes(1, 4), {BitSet, 2, 3, HOST_WORD});
   SET(move_pages, Elements(5, 2, 4));
   SET(process_vm_readv, {IOVecs, 2, 3});
-  // If it is this process that is written
-  SET(process_vm_writev, {IOVecs, 4, 5});
+  SET(process_vm_writev, {Special});
   SET(wait4, Bytes(2, 4), Bytes(4, RUSAGE));
   SET(waitpid, Bytes(2, 4));
   SET(waitid, Bytes(3, SIGINFO), Bytes(5, RUSAGE));
@@ -219,15 +228,15 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(get_robust_list, Bytes(2, WORD), Bytes(3, WORD));
   SET(getcpu, Bytes(1, 4), Bytes(2, 4));
   SET(sched_getparam, Bytes(2, 4));
-  SET(sched_getattr, Elements(2, 3));
+  SET(sched_getattr, Elements32(2, 3));
   // The size that the kernel knows, if the one in the structure is wrong
   SET(sched_setattr, Bytes(2, 4));
-  SET(sched_getaffinity, Elements(3, 2));
+  SET(sched_getaffinity, Elements32(3, 2));
   SET(sched_rr_get_interval, Bytes(2, TIMESPEC));
   SET(sched_rr_get_interval_time64, Bytes(2, TIMESPEC64));
   // In 32 bit this would have 2 bytes for each, but the host's call stores 4
-  SET(getgroups, Elements(2, 1, 4));
-  SET(getgroups32, Elements(2, 1, 4));
+  SET(getgroups, Elements32(2, 1, 4));
+  SET(getgroups32, Elements32(2, 1, 4));
   SET(getresuid, Bytes(1, 4), Bytes(2, 4), Bytes(3, 4));
   SET(getresgid, Bytes(1, 4), Bytes(2, 4), Bytes(3, 4));
   SET(getresuid32, Bytes(1, 4), Bytes(2, 4), Bytes(3, 4));
@@ -281,7 +290,7 @@ inline constexpr auto SyscallOutputTable = [] {
   SET(olduname, Bytes(1, 325));
   SET(oldolduname, Bytes(1, 45));
   SET(sysinfo, Bytes(1, Is64Bit ? 112 : 64));
-  SET(syslog, Elements(2, 3));
+  SET(syslog, Elements32(2, 3));
   SET(keyctl, {Special});
   SET(bpf, {Special});
   SET(lsm_get_self_attr, SizedBy(2, 3), Bytes(3, 4));
@@ -336,10 +345,10 @@ void ForEachOutputOfSyscall(const std::array<uint64_t, 7>& Args, auto&& Fn) {
     uint64_t Size;
     Fn(Address, __builtin_mul_overflow(Count, ElementSize, &Size) ? ~0ULL : Size, true);
   };
-  auto VisitSizedByPointer = [&](uint64_t Address, uint64_t SizeAddress) {
+  auto VisitSizedByPointer = [&](uint64_t Address, uint64_t SizeAddress, uint32_t MaxSize) {
     uint32_t Size;
     if (Address != 0 && Read(Size, SizeAddress)) {
-      Fn(Address, Size, true);
+      Fn(Address, MaxSize != 0 ? std::min(Size, MaxSize) : Size, true);
     }
   };
   auto VisitBitSet = [&](uint64_t Address, uint64_t Count, uint64_t WordSize) {
@@ -360,10 +369,9 @@ void ForEachOutputOfSyscall(const std::array<uint64_t, 7>& Args, auto&& Fn) {
       return false;
     }
     Fn(Address, sizeof(Header), true);
-    // Without an address the sizes don't count and can be anything. The kernel has no longer names than sockaddr_storage.
-    constexpr uint32_t MAX_NAME = 128;
+    // Without an address the sizes don't count and can be anything.
     if (Header.Name != 0) {
-      Fn(Header.Name, std::min(Header.NameSize, MAX_NAME), true);
+      Fn(Header.Name, std::min<uint32_t>(Header.NameSize, MAX_SOCKET_ADDRESS), true);
     }
     if (Header.Control != 0) {
       Fn(Header.Control, Header.ControlSize, true);
@@ -439,12 +447,30 @@ void ForEachOutputOfSyscall(const std::array<uint64_t, 7>& Args, auto&& Fn) {
       // One structure or an array. The addresses can also be those of buffers, and to register them the kernel has to be able to write them.
       VisitUnknownStructure(Args[3], std::max<uint64_t>(static_cast<uint32_t>(Args[4]) * 16ULL, 128));
     } else if (IS(io_submit)) {
-      // The kernel stores a key in each request. This is the host's call in both modes, so the array has 64-bit addresses.
+      // The kernel stores a key in each request, and many reads are done before the call returns. This is the host's call in both modes, so
+      // the array has 64-bit addresses.
       constexpr uint64_t MAX_REQUESTS = 64 * 1024;
-      constexpr uint64_t KEY_OFFSET = 8;
-      uint64_t Request;
-      for (uint64_t i = 0; i < std::min(Args[2], MAX_REQUESTS) && Read(Request, Args[3] + i * sizeof(Request)); ++i) {
-        Fn(Request + KEY_OFFSET, 4, true);
+      constexpr uint16_t COMMAND_PREAD = 0;
+      constexpr uint16_t COMMAND_PREADV = 7;
+      struct {
+        uint64_t Data;
+        uint32_t Key;
+        uint32_t Flags;
+        uint16_t Command;
+        uint16_t Priority;
+        uint32_t FD;
+        uint64_t Buffer;
+        uint64_t Size;
+      } Request;
+      static_assert(sizeof(Request) == 40);
+      uint64_t Address;
+      for (uint64_t i = 0; i < std::min(Args[2], MAX_REQUESTS) && Read(Address, Args[3] + i * sizeof(Address)) && Read(Request, Address); ++i) {
+        Fn(Address + offsetof(decltype(Request), Key), sizeof(Request.Key), true);
+        if (Request.Command == COMMAND_PREAD) {
+          Fn(Request.Buffer, Request.Size, true);
+        } else if (Request.Command == COMMAND_PREADV) {
+          VisitIOVecs(Request.Buffer, Request.Size);
+        }
       }
     } else if (IS(getsockopt)) {
       VisitGetSockOpt(Args[2], Args[3], Args[4], Args[5]);
@@ -559,6 +585,11 @@ void ForEachOutputOfSyscall(const std::array<uint64_t, 7>& Args, auto&& Fn) {
       if (static_cast<uint32_t>(Args[4]) == ADVICE_POPULATE_WRITE) {
         VisitIOVecs(Args[2], Args[3]);
       }
+    } else if (IS(process_vm_writev)) {
+      // Only if this process is the one that is written. The PID can also be the TID of any of its threads.
+      if (::syscall(SYS_tgkill, ::getpid(), static_cast<pid_t>(Args[1]), 0) == 0) {
+        VisitIOVecs(Args[4], Args[5]);
+      }
     } else if (IS(mincore)) {
       Fn(Args[3], (Args[2] + FEXCore::Utils::FEX_PAGE_SIZE - 1) / FEXCore::Utils::FEX_PAGE_SIZE, true);
     } else if (IS(getxattrat)) {
@@ -610,7 +641,7 @@ void ForEachOutputOfSyscall(const std::array<uint64_t, 7>& Args, auto&& Fn) {
         case 6:  // getsockname
         case 7:  // getpeername
         case 18: // accept4
-          VisitSizedByPointer(Inner[1], Inner[2]);
+          VisitSizedByPointer(Inner[1], Inner[2], MAX_SOCKET_ADDRESS);
           Fn(Inner[2], 4, true);
           break;
         case 8: // socketpair
@@ -621,7 +652,7 @@ void ForEachOutputOfSyscall(const std::array<uint64_t, 7>& Args, auto&& Fn) {
           break;
         case 12: // recvfrom
           Fn(Inner[1], Inner[2], true);
-          VisitSizedByPointer(Inner[4], Inner[5]);
+          VisitSizedByPointer(Inner[4], Inner[5], MAX_SOCKET_ADDRESS);
           Fn(Inner[5], 4, true);
           break;
         case 15: // getsockopt
@@ -654,11 +685,12 @@ void ForEachOutputOfSyscall(const std::array<uint64_t, 7>& Args, auto&& Fn) {
     case None: return;
     case Fixed: Fn(Address, Output.Size, true); break;
     case Array: VisitArray(Address, Count, Output.Size); break;
-    case SizedByPointer: VisitSizedByPointer(Address, Count); break;
+    case Array32: VisitArray(Address, static_cast<uint32_t>(Count), Output.Size); break;
+    case SizedByPointer: VisitSizedByPointer(Address, Count, Output.Size); break;
     case BitSet: VisitBitSet(Address, Count, Output.Size); break;
     case IOVecs: VisitIOVecs(Address, Count); break;
     case Message: VisitMessage(Address); break;
-    case Messages: VisitMessages(Address, Count); break;
+    case Messages: VisitMessages(Address, static_cast<uint32_t>(Count)); break;
     case Special: VisitSpecial(); break;
     }
   }

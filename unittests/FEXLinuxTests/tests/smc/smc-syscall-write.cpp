@@ -551,8 +551,8 @@ static bool SharedFutex2(uint8_t* Memory, const RunCode& Run) {
 }
 
 #ifdef __x86_64__
-// The kernel stores a key in the request. In 32 bit FEX doesn't convert the array of requests.
-static bool SubmitRequest(uint8_t* Memory, const RunCode& Run) {
+// Reads a file. The kernel stores a key in the request. In 32 bit FEX doesn't convert the array of requests.
+static bool SubmitRequest(struct iocb* Request, char* Buffer, const RunCode& Run) {
   aio_context_t Context {};
   if (syscall(SYS_io_setup, 1, &Context) != 0) {
     WARN("io_submit isn't tested, as there is no aio");
@@ -560,20 +560,18 @@ static bool SubmitRequest(uint8_t* Memory, const RunCode& Run) {
   }
   const int FD = memfd_create("smc-syscall-write", 0);
   REQUIRE(write(FD, "text", 4) == 4);
-  char Text[4] {};
-  struct iocb Request {};
-  Request.aio_key = 5;
-  Request.aio_lio_opcode = IOCB_CMD_PREAD;
-  Request.aio_fildes = FD;
-  Request.aio_buf = reinterpret_cast<uintptr_t>(Text);
-  Request.aio_nbytes = sizeof(Text);
-  memcpy(Memory, &Request, sizeof(Request));
-  auto Requests = reinterpret_cast<struct iocb*>(Memory);
+  struct iocb Read {};
+  Read.aio_key = 5;
+  Read.aio_lio_opcode = IOCB_CMD_PREAD;
+  Read.aio_fildes = FD;
+  Read.aio_buf = reinterpret_cast<uintptr_t>(Buffer);
+  Read.aio_nbytes = 4;
+  memcpy(Request, &Read, sizeof(Read));
   Run();
-  bool Result = syscall(SYS_io_submit, Context, 1, &Requests) == 1 && Load<struct iocb>(Memory).aio_key == 0;
+  bool Result = syscall(SYS_io_submit, Context, 1, &Request) == 1 && Request->aio_key == 0;
   if (Result) {
     struct io_event Event {};
-    Result = syscall(SYS_io_getevents, Context, 1, 1, &Event, nullptr) == 1 && memcmp(Text, "text", 4) == 0;
+    Result = syscall(SYS_io_getevents, Context, 1, 1, &Event, nullptr) == 1 && Event.res == 4 && memcmp(Buffer, "text", 4) == 0;
   }
   syscall(SYS_io_destroy, Context);
   close(FD);
@@ -775,7 +773,16 @@ static const StoringCall StoringCalls[] = {
 #ifdef __i386__
   {"futex", SharedFutex},
 #else
-  {"io_submit", SubmitRequest},
+  {"io_submit",
+   [](uint8_t* Memory, const RunCode& Run) {
+     char Buffer[4] {};
+     return SubmitRequest(reinterpret_cast<struct iocb*>(Memory), Buffer, Run);
+   }},
+  {"io_submit, the buffer",
+   [](uint8_t* Memory, const RunCode& Run) {
+     struct iocb Request {};
+     return SubmitRequest(&Request, reinterpret_cast<char*>(Memory), Run);
+   }},
   {"F_GETLK with an upper half", GetLockWithUpperHalf},
   {"PR_GET_NAME with an upper half", GetNameWithUpperHalf},
   {"MADV_POPULATE_WRITE with an upper half", PopulateWithUpperHalf},

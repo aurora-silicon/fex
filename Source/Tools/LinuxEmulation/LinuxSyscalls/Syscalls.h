@@ -391,7 +391,8 @@ private:
   // PageSMCFaultTable is a fixed-size inline 4-way set-associative table so HandleSegfault never
   // allocates when tracking per-page faults. InlineSMCIntervals is pre-reserved at startup for
   // up to 256 promoted pages (1 MiB) before reallocating; any reallocation past that is
-  // protected by ScopedDisableAllocatorDeferredSignals (Layer 1).
+  // protected by ScopedDisableAllocatorDeferredSignals (Layer 1). The same goes for TrappedPages,
+  // where Remove can split an interval and so needs one more.
   static constexpr uint8_t INLINE_SMC_PROMOTION_THRESHOLD = 4;
   static constexpr size_t INLINE_SMC_INITIAL_INTERVAL_CAPACITY = 256;
   static constexpr size_t INLINE_SMC_FAULT_TABLE_SETS = 128;
@@ -416,7 +417,7 @@ private:
   std::atomic<uint64_t> TrappedPagesEnd {};
 
   void AddTrappedPagesLocked(uint64_t Begin, uint64_t End);
-  std::optional<uint64_t> FindTrappedPage(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End) const;
+  std::optional<uint64_t> FindTrappedPageLocked(uint64_t Begin, uint64_t End) const;
   uint64_t FindEndOfWritableMemory(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End, bool FirstMappingOnly);
   void ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, auto&& Fn) const;
   void MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame);
