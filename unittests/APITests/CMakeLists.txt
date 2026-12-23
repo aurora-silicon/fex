@@ -14,6 +14,7 @@ set(TESTS
   ELFLoadLayout
   ExtendedVolatileMetadata
   FaultSafeGuestRead
+  FEXServerStart
   fextl_function
   FileMappingBaseAddress
   Filesystem
@@ -24,6 +25,7 @@ set(TESTS
   LazyAFP
   LookupCacheL1
   MemoryNotifyLock
+  PageSizeExec
   PatchableDataMasks
   RegisterAllocationSpillSlots
   RetpolineLowering
@@ -97,6 +99,9 @@ add_executable(FDSelectSyscallFaults FDSelectSyscallFaults.cpp)
 target_link_libraries(FDSelectSyscallFaults PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
 catch_discover_tests(FDSelectSyscallFaults
   TEST_SUFFIX ".FDSelectSyscallFaults.APITest")
+
+# Starts the FEXServer in the same directory.
+add_dependencies(FEXServerStart FEXServer)
 
 target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

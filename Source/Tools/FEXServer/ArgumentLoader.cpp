@@ -6,10 +6,26 @@
 
 #include "git_version.h"
 
+#include <fcntl.h>
 #include <fmt/format.h>
+#include <unistd.h>
 
 namespace FEXServer::Config {
 constexpr std::string_view Version = "FEX-Emu (" GIT_DESCRIBE_STRING ") ";
+
+// If a program has closed its stdin, stdout or stderr, the pipe that it opens for FEXServer gets that number. FEXServer needs the number
+// for its own stdio, so the pipe moves to another one.
+static int MoveAboveStdio(int FD) {
+  if (FD < 0 || FD > STDERR_FILENO) {
+    return FD;
+  }
+  const int NewFD = fcntl(FD, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+  if (NewFD == -1) {
+    return FD;
+  }
+  close(FD);
+  return NewFD;
+}
 
 FEXServerOptions Load(int argc, char** argv) {
   FEXServerOptions FEXOptions {};
@@ -39,9 +55,10 @@ FEXServerOptions Load(int argc, char** argv) {
 
   int WaitPipe = Options.get("wait_pipe");
   if (WaitPipe != -1) {
-    PipeScanner::SetWaitPipe(WaitPipe);
+    PipeScanner::SetWaitPipe(MoveAboveStdio(WaitPipe));
+    FEXOptions.StartedByProgram = true;
   }
-  ProcessPipe::SetWatchFD(Options.get("watch_fd"));
+  ProcessPipe::SetWatchFD(MoveAboveStdio(Options.get("watch_fd")));
   return FEXOptions;
 }
 } // namespace FEXServer::Config

@@ -113,3 +113,4 @@ Test_SSE4a/insertq_variable.asm
 
 # Simulator can't handle long jump through signal handler
 Test_FEX_bugs/CodeBufferOverflow.asm
+Test_FEX_bugs/CodeBufferOverflowSizes.asm

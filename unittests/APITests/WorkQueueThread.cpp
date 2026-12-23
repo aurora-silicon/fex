@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <utility>
 
 TEST_CASE("WorkQueueThread - destroying a paused queue finishes its items") {
   struct Item final : FEXCore::WorkQueueThread::WorkItem {
@@ -16,8 +17,7 @@ TEST_CASE("WorkQueueThread - destroying a paused queue finishes its items") {
     }
     std::atomic<bool>& Done;
   };
-  // Never freed: the worker may still use it on its way out, after the queue is gone.
-  (void)FEX::LinuxEmulation::Threads::SetupThreadHandlers().release();
+  auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
   std::atomic<bool> Done = false;
   {
     FEXCore::WorkQueueThread Queue;
@@ -25,4 +25,5 @@ TEST_CASE("WorkQueueThread - destroying a paused queue finishes its items") {
     Queue.QueueWork(fextl::make_unique<Item>(Done));
   }
   CHECK(Done);
+  FEX::LinuxEmulation::Threads::Shutdown(std::move(StackTracker));
 }

@@ -19,6 +19,7 @@ $end_info$
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/Utils/FileManagementHelpers.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/string.h>
@@ -28,6 +29,7 @@ $end_info$
 #include <FEXHeaderUtils/Syscalls.h>
 
 #include <algorithm>
+#include <charconv>
 #include <errno.h>
 #include <cstring>
 #include <linux/openat2.h>
@@ -50,21 +52,24 @@ bool FileManager::RootFSPathExists(const char* Filepath) const {
   LOGMAN_THROW_A_FMT(Filepath && Filepath[0] == '/', "Filepath needs to be absolute");
   // Without a RootFS (e.g. FEX_ROOTFS="" inside pressure-vessel) RootFSFD is AT_FDCWD: look the path up from the
   // real root, not relative to the working directory.
-  return FHU::Filesystem::ExistsAt(RootFSFD, RootFSFD == AT_FDCWD ? Filepath : Filepath + 1);
+  const int DirFD = RootFSFD;
+  return FHU::Filesystem::ExistsAt(DirFD, DirFD == AT_FDCWD ? Filepath : Filepath + 1);
 }
 
 bool FileManager::RootFSPathIsRealDirectory(const char* Filepath) const {
   LOGMAN_THROW_A_FMT(Filepath && Filepath[0] == '/', "Filepath needs to be absolute");
-  const char* Lookup = RootFSFD == AT_FDCWD ? Filepath : Filepath + 1;
+  const int DirFD = RootFSFD;
+  const char* Lookup = DirFD == AT_FDCWD ? Filepath : Filepath + 1;
   struct stat Buffer {};
-  return ::fstatat(RootFSFD, Lookup, &Buffer, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(Buffer.st_mode);
+  return ::fstatat(DirFD, Lookup, &Buffer, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(Buffer.st_mode);
 }
 
 bool FileManager::RootFSPathIsSymlinkTo(const char* Filepath, std::string_view TargetA, std::string_view TargetB) const {
   LOGMAN_THROW_A_FMT(Filepath && Filepath[0] == '/', "Filepath needs to be absolute");
-  const char* Lookup = RootFSFD == AT_FDCWD ? Filepath : Filepath + 1;
+  const int DirFD = RootFSFD;
+  const char* Lookup = DirFD == AT_FDCWD ? Filepath : Filepath + 1;
   char Buf[PATH_MAX];
-  const ssize_t Len = ::readlinkat(RootFSFD, Lookup, Buf, sizeof(Buf));
+  const ssize_t Len = ::readlinkat(DirFD, Lookup, Buf, sizeof(Buf));
   if (Len <= 0) {
     return false;
   }
@@ -264,7 +269,7 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
     if (RootFSFD == -1) {
       RootFSFD = AT_FDCWD;
     } else {
-      TrackFEXFD(RootFSFD);
+      FEXCore::Utils::OwnFDs::Adopt(RootFSFD);
     }
   }
 
@@ -375,7 +380,8 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
   // Keep an fd open for /proc, to bypass chroot-style sandboxes
   ProcFD = open("/proc", O_RDONLY | O_CLOEXEC);
   if (ProcFD != -1) {
-    // Track the st_dev of /proc, to check for inode equality
+    FEXCore::Utils::OwnFDs::Adopt(ProcFD);
+    // Track the st_dev of /proc, to recognize its folders
     struct stat Buffer;
     auto Result = fstat(ProcFD, &Buffer);
     if (Result >= 0) {
@@ -389,11 +395,11 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
 }
 
 FileManager::~FileManager() {
-  if (RootFSFD >= 0) {
-    close(RootFSFD);
-  }
-  if (ProcFD >= 0) {
-    close(ProcFD);
+  for (const int FD : {RootFSFD.load(), ProcFD.load()}) {
+    if (FD >= 0) {
+      FEXCore::Utils::OwnFDs::Release(FD);
+      close(FD);
+    }
   }
 }
 
@@ -549,7 +555,8 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
     return EmulatedFDPathResult {AT_FDCWD, thunkOverlay->second.c_str()};
   }
 
-  if (RootFSFD == AT_FDCWD) {
+  const int DirFD = RootFSFD;
+  if (DirFD == AT_FDCWD) {
     // If RootFS doesn't exist
     return NoEntry;
   }
@@ -574,7 +581,7 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
       // We need to check if the filepath exists and is a symlink.
       // If the initial filepath doesn't exist then early exit.
       // If it did exist at some state then trace it all all the way to the final link.
-      int Result = fstatat(RootFSFD, &SubPath[1], &Buffer, AT_SYMLINK_NOFOLLOW);
+      int Result = fstatat(DirFD, &SubPath[1], &Buffer, AT_SYMLINK_NOFOLLOW);
       if (Result != 0 && errno == ENOENT && !HadAtLeastOne) {
         // Initial file didn't exist at all
         return NoEntry;
@@ -589,7 +596,7 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
         auto CurrentTmp = TmpPaths[CurrentIndex];
 
         // Get the symlink of RootFS FD + stripped subpath.
-        auto SymlinkSize = FEX::HLE::GetSymlink(RootFSFD, &SubPath[1], CurrentTmp, PATH_MAX - 1);
+        auto SymlinkSize = FEX::HLE::GetSymlink(DirFD, &SubPath[1], CurrentTmp, PATH_MAX - 1);
 
         // This might be a /proc symlink into the RootFS, so strip it in that case.
         SymlinkSize = StripRootFSPrefix(CurrentTmp, SymlinkSize, false);
@@ -616,7 +623,7 @@ FileManager::GetEmulatedFDPath(int dirfd, const char* pathname, bool FollowSymli
   }
 
   // Return the pair of rootfs FD plus relative subpath by stripping off the front '/'
-  return EmulatedFDPathResult {RootFSFD, &SubPath[1]};
+  return EmulatedFDPathResult {DirFD, &SubPath[1]};
 }
 
 ///< Returns true if the pathname is self and symlink flags are set NOFOLLOW.
@@ -754,27 +761,75 @@ uint64_t FileManager::Open(const char* pathname, int flags, uint32_t mode) {
 }
 
 uint64_t FileManager::Close(int fd) {
-  EmuFD.OnCloseFD(fd);
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-  if (CheckIfFDInTrackedSet(fd)) {
-    LogMan::Msg::EFmt("{} closing FEX FD {}", __func__, fd);
-    RemoveFEXFD(fd);
+  if (FEXCore::Utils::OwnFDs::Contains(fd)) {
+    errno = EBADF;
+    return -1;
   }
-#endif
 
+  EmuFD.OnCloseFD(fd);
   return ::close(fd);
+}
+
+// Duplicates a descriptor of the guest to a number of its choice. Dup takes the old one.
+template<typename F>
+static uint64_t DupTo(int oldfd, int newfd, F&& Dup) {
+  namespace OwnFDs = FEXCore::Utils::OwnFDs;
+  if (OwnFDs::Contains(oldfd)) {
+    // Nothing is open there for the guest.
+    return Dup(-1);
+  }
+
+  const auto Move = OwnFDs::MoveAway(newfd);
+  if (Move == OwnFDs::MoveResult::Failed) {
+    errno = EBUSY;
+    return -1;
+  }
+
+  const int Result = Dup(oldfd);
+  if (Result == -1 && Move == OwnFDs::MoveResult::Moved) {
+    const int Error = errno;
+    ::close(newfd);
+    errno = Error;
+  }
+  return Result;
+}
+
+uint64_t FileManager::Dup2(int oldfd, int newfd) {
+  const uint64_t Result = DupTo(oldfd, newfd, [newfd](int FD) { return ::dup2(FD, newfd); });
+  if (Result != -1ULL) {
+    EmuFD.OnDupFD(oldfd, newfd);
+  }
+  return Result;
+}
+
+uint64_t FileManager::Dup3(int oldfd, int newfd, int flags) {
+  const uint64_t Result = DupTo(oldfd, newfd, [newfd, flags](int FD) { return ::dup3(FD, newfd, flags); });
+  if (Result != -1ULL) {
+    EmuFD.OnDupFD(oldfd, newfd);
+  }
+  return Result;
 }
 
 uint64_t FileManager::CloseRange(unsigned int first, unsigned int last, unsigned int flags) {
 #ifndef CLOSE_RANGE_CLOEXEC
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-  if (!(flags & CLOSE_RANGE_CLOEXEC) && CheckIfFDRangeInTrackedSet(first, last)) {
-    LogMan::Msg::EFmt("{} closing FEX FDs in range ({}, {})", __func__, first, last);
-    RemoveFEXFDRange(first, last);
-  }
+#ifndef CLOSE_RANGE_UNSHARE
+#define CLOSE_RANGE_UNSHARE (1U << 1)
 #endif
+  if ((flags & ~CLOSE_RANGE_UNSHARE) == 0) {
+    // Close only what is between FEX's own descriptors. The other flags don't close anything here, and FEX's are close-on-exec anyway.
+    for (int Own; first <= last && (Own = FEXCore::Utils::OwnFDs::FirstIn(first, last)) != -1; first = Own + 1) {
+      if (static_cast<unsigned int>(Own) > first) {
+        if (const uint64_t Result = CloseRange(first, Own - 1, flags); Result != 0) {
+          return Result;
+        }
+      }
+      if (static_cast<unsigned int>(Own) == last) {
+        return 0;
+      }
+    }
+  }
 
   uint64_t Result = ::syscall(SYSCALL_DEF(close_range), first, last, flags);
   if (Result == 0 && !(flags & CLOSE_RANGE_CLOEXEC)) {
@@ -1391,62 +1446,30 @@ uint64_t FileManager::RemovexattrAt(int dfd, const char* pathname, uint32_t at_f
 
 void FileManager::UpdatePID(uint32_t PID) {
   CurrentPID = PID;
-  RootFSFDInode = 0;
-  ProcFDInode = 0;
-
-  if (ProcFD < 0) {
-    return;
-  }
-
-  // Track the inode of /proc/self/fd/<RootFSFD>, to be able to hide it.
-  // When no RootFS is configured (RootFSFD == AT_FDCWD), still track ProcFD below.
-  if (RootFSFD >= 0) {
-    auto FDpath = fextl::fmt::format("self/fd/{}", RootFSFD);
-    struct stat Buffer {};
-    int Result = fstatat(ProcFD, FDpath.c_str(), &Buffer, AT_SYMLINK_NOFOLLOW);
-    if (Result >= 0) {
-      RootFSFDInode = Buffer.st_ino;
-    }
-  }
-
-  // And track the ProcFSFD itself
-  auto FDpath = fextl::fmt::format("self/fd/{}", ProcFD);
-  struct stat Buffer {};
-  int Result = fstatat(ProcFD, FDpath.c_str(), &Buffer, AT_SYMLINK_NOFOLLOW);
-  if (Result >= 0) {
-    ProcFDInode = Buffer.st_ino;
-  }
 }
 
-bool FileManager::IsProtectedFile(int ParentDirFD, uint64_t inode) const {
-  // Check if we have to hide this entry
-  const char* Match = FEXCore::Utils::FileManagement::MatchProtectedInode(inode, RootFSFDInode, ProcFDInode, CodeMapInode);
-  if (Match && ProcFD >= 0) {
-    struct stat Buffer;
-    if (fstat(ParentDirFD, &Buffer) >= 0) {
-      if (Buffer.st_dev == ProcFSDev) {
-        LogMan::Msg::DFmt("Hiding directory entry for {} FD", Match);
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-void FileManager::SetProtectedCodeMapFD(int FD) {
-  if (FD == -1) {
-    CodeMapInode = 0;
-    return;
+bool FileManager::IsProtectedFile(int ParentDirFD, const char* Name) const {
+  // Check if this can be one of our descriptors
+  const auto End = Name + strlen(Name);
+  int FD {};
+  const auto Parsed = std::from_chars(Name, End, FD);
+  if (Parsed.ec != std::errc {} || Parsed.ptr != End || !FEXCore::Utils::OwnFDs::Contains(FD)) {
+    return false;
   }
 
-  auto FDPath = fextl::fmt::format("self/fd/{}", FD);
-  struct stat Buffer {};
-  auto Result = fstatat(ProcFD, FDPath.c_str(), &Buffer, AT_SYMLINK_NOFOLLOW);
-  if (Result >= 0) {
-    CodeMapInode = Buffer.st_ino;
-  } else {
-    CodeMapInode = 0;
+  struct stat Buffer;
+  if (ProcFD < 0 || fstat(ParentDirFD, &Buffer) != 0 || Buffer.st_dev != ProcFSDev) {
+    return false;
   }
+
+  // The number can also be a process, or belong to another one. Compare with the PID that this /proc uses, which differs from ours in a
+  // sandbox with its own PID namespace.
+  char Self[32];
+  char Folder[PATH_MAX];
+  const ssize_t SelfLength = readlinkat(ProcFD, "self", Self, sizeof(Self));
+  const ssize_t FolderLength = readlinkat(ProcFD, fextl::fmt::format("self/fd/{}", ParentDirFD).c_str(), Folder, sizeof(Folder));
+  return SelfLength > 0 && FolderLength > 0 &&
+         FEXCore::Utils::FileManagement::IsFDFolder({Folder, static_cast<size_t>(FolderLength)}, {Self, static_cast<size_t>(SelfLength)});
 }
 
 } // namespace FEX::HLE

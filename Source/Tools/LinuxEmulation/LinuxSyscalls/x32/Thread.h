@@ -27,5 +27,7 @@ struct user_desc {
 };
 
 uint64_t SetThreadArea(FEXCore::Core::CpuStateFrame* Frame, void* tls);
+// Returns the error with which clone rejects a TLS descriptor, or 0. Unlike set_thread_area, clone can't allocate an entry.
+uint64_t CheckCloneTLS(const void* tls);
 void AdjustRipForNewThread(FEXCore::Core::CpuStateFrame* Frame);
 } // namespace FEX::HLE::x32

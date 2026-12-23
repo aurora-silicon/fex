@@ -295,7 +295,7 @@ private:
   [[gnu::always_inline]] FlagInfo Classify(IROp_Header* Node);
   unsigned FlagsForCondClassType(CondClass Cond);
   template<bool kDryRun>
-  [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
+  [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint8_t Traits);
   template<bool kAPFLG>
   Ref PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
@@ -303,7 +303,6 @@ private:
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
-  void FindFoldCandidates(IRListView& CurrentIR);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
   bool FoldScalarZeroInsert(IREmitter* IREmit, IRListView& CurrentIR, const ControlFlowGraph* CFG);
   void ForwardScalarInserts(IREmitter* IREmit);
@@ -333,8 +332,8 @@ private:
 
   ControlFlowGraph CFG;
   WorklistRing Worklist;
-  // FoldCandidate bits per block ID, see FindFoldCandidates
-  fextl::vector<uint8_t> BlockCandidates;
+  // FoldCandidate bits per block ID, from the last time that ProcessBlock went through the block
+  fextl::vector<uint16_t> BlockCandidates;
   APFLGScratch Scratch;
   struct CSSCScratchData {
     fextl::vector<uint32_t> DeadStamp;
@@ -403,7 +402,7 @@ private:
   };
   ZeroAboveSolverData ZeroAboveSolver;
 
-  // Found by FindFoldCandidates. Most code has neither.
+  // Whether any block has such a candidate. Most code has neither.
   bool HasScalarInsert {};
   bool HasContextStore {};
 
@@ -643,7 +642,7 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
 }
 
 constexpr auto FlagInfos = [] {
-  std::array<FlagInfo, OP_LAST> ret = {};
+  std::array<FlagInfo, OP_LAST + 1> ret = {};
 
   for (unsigned i = 0; i < OP_LAST; ++i) {
     ret[i] = ClassifyConst(IROps(i));
@@ -660,6 +659,10 @@ enum OpTrait : uint8_t {
   TRAIT_ZERO_ABOVE = 1U << 1,
   // RemoveKnownZeroHighStores: may change the upper half of a YMM register.
   TRAIT_YMM_HIGH = 1U << 2,
+  // ProcessBlock: reads or writes flags, so that FlagInfos has something about it.
+  TRAIT_FLAGS = 1U << 3,
+  // EliminateDeadCode: has to stay even if nothing uses the result.
+  TRAIT_SIDE_EFFECTS = 1U << 4,
 };
 
 // Safe ops that do not implicitly clobber guest FPRs outside explicit StoreRegister.
@@ -742,6 +745,12 @@ constexpr auto OpTraits = [] {
     if (!PreservesFPRRegs(IROps(Op))) {
       Ret[Op] |= TRAIT_ZERO_ABOVE | TRAIT_YMM_HIGH;
     }
+    if (FlagInfos[Op].Raw != 0) {
+      Ret[Op] |= TRAIT_FLAGS;
+    }
+    if (IR::HasSideEffects_[Op]) {
+      Ret[Op] |= TRAIT_SIDE_EFFECTS;
+    }
   }
   for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER, OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_LOADMEM, OP_LOADMEMTSO, OP_VCASTFROMGPR,
                   OP_VMOV, OP_VAND, OP_VANDN, OP_VOR, OP_VXOR, OP_VINSELEMENT}) {
@@ -755,6 +764,69 @@ constexpr auto OpTraits = [] {
   }
   for (auto Op : {OP_STORECONTEXT, OP_STORECONTEXTPAIR, OP_CONTEXTCLEAR, OP_STORECONTEXTINDEXED}) {
     Ret[Op] |= TRAIT_YMM_HIGH;
+  }
+  return Ret;
+}();
+
+// The folds below each walk all IR, but most blocks have nothing for them to change. ProcessBlock sees every op anyway, so it finds the
+// blocks that do. Each bit stands for ops that its fold can't do anything without. All values are local to a block, so an op in another
+// block never counts. A fold that learns a new pattern has to add the ops that the pattern needs here. The same goes for ops that come up
+// between ProcessBlock and the fold. An op that goes away in between only costs a walk that finds nothing.
+enum FoldCandidate : uint16_t {
+  // FoldVectorBitwise: an or/xor, a broadcast element to multiply by, a multiply to accumulate, an interleave, an inversion,
+  // or a compare that may be with zero.
+  FOLD_VECTOR_BITWISE = 1U << 0,
+  // FoldScalarZeroInsert: an insert into a vector, or a zero vector whose store can die.
+  FOLD_SCALAR_ZERO_INSERT = 1U << 1,
+  // FoldBitwiseExtrAndBitfield: a left or logical right shift, or an inversion, that feeds another op.
+  FOLD_BITFIELD = 1U << 2,
+  // FoldShiftedALU: a shift, or an addition of a value to itself, that feeds another op.
+  FOLD_SHIFTED_ALU = 1U << 3,
+  // FoldSignExtendAndNarrowBfe: a bitfield extract.
+  FOLD_BFE = 1U << 4,
+  // SolveZeroAboveAcrossBlocks: an insert into a vector. Only the whole function's answer counts.
+  HAS_SCALAR_INSERT = 1U << 5,
+  // RemoveKnownZeroHighStores: a store that may set the upper half of a YMM register. Again for the whole function.
+  HAS_CONTEXT_STORE = 1U << 6,
+  // AtomicConstantFoldPass: an atomic operation. This is for the whole function too.
+  HAS_ATOMIC_FETCH = 1U << 7,
+  // FoldCSSC: a selection.
+  FOLD_CSSC = 1U << 8,
+};
+
+constexpr auto FoldCandidates = [] {
+  std::array<uint16_t, OP_LAST + 1> Ret {};
+  for (auto Op : {OP_VOR, OP_VXOR, OP_VDUPELEMENT, OP_VMUL, OP_VMULELEMENT, OP_VZIP, OP_VNOT, OP_VCMPEQ, OP_VCMPGT}) {
+    Ret[Op] |= FOLD_VECTOR_BITWISE;
+  }
+  for (auto Op : {OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT, OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT,
+                  OP_VFDIVSCALARINSERT, OP_VFSQRTSCALARINSERT, OP_VFTOFSCALARINSERT, OP_VFMINSCALARINSERT, OP_VFMAXSCALARINSERT,
+                  OP_VFRECPSCALARINSERT, OP_VFRSQRTSCALARINSERT, OP_VFTOISCALARINSERT, OP_VFCMPSCALARINSERT, OP_VFMLASCALARINSERT,
+                  OP_VFMLSSCALARINSERT, OP_VFNMLASCALARINSERT, OP_VFNMLSSCALARINSERT}) {
+    Ret[Op] |= FOLD_SCALAR_ZERO_INSERT | HAS_SCALAR_INSERT;
+  }
+  for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}) {
+    Ret[Op] |= FOLD_SCALAR_ZERO_INSERT;
+  }
+  for (auto Op : {OP_CONTEXTCLEAR, OP_STORECONTEXT, OP_STORECONTEXTPAIR}) {
+    Ret[Op] |= HAS_CONTEXT_STORE;
+  }
+  for (auto Op : {OP_ATOMICFETCHADD, OP_ATOMICFETCHSUB, OP_ATOMICFETCHAND, OP_ATOMICFETCHCLR, OP_ATOMICFETCHOR, OP_ATOMICFETCHXOR, OP_ATOMICSWAP}) {
+    Ret[Op] |= HAS_ATOMIC_FETCH;
+  }
+  for (auto Op : {OP_SELECT, OP_NZCVSELECT}) {
+    Ret[Op] |= FOLD_CSSC;
+  }
+  for (auto Op : {OP_LSHL, OP_LSHR, OP_NOT}) {
+    // FoldBitwiseExtrAndBitfield makes bitfield extracts, which FoldSignExtendAndNarrowBfe then looks at.
+    Ret[Op] |= FOLD_BITFIELD | FOLD_BFE;
+  }
+  for (auto Op : {OP_LSHL, OP_LSHR, OP_ASHR, OP_ROR}) {
+    // Only some additions count, ProcessBlock looks at them.
+    Ret[Op] |= FOLD_SHIFTED_ALU;
+  }
+  for (auto Op : {OP_BFE, OP_SBFE}) {
+    Ret[Op] |= FOLD_BFE;
   }
   return Ret;
 }();
@@ -919,9 +991,9 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
 // General purpose dead code elimination. Returns whether flag handling should
 // be skipped (because it was removed or could not possibly affect flags).
 template<bool kDryRun>
-bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp) {
+bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint8_t Traits) {
   // Can't remove anything used or with side effects.
-  if (Uses<kDryRun>(CurrentIR, CodeNode) > 0 || IR::HasSideEffects(IROp->Op)) {
+  if (Uses<kDryRun>(CurrentIR, CodeNode) > 0 || (Traits & TRAIT_SIDE_EFFECTS)) {
     return false;
   }
 
@@ -1899,6 +1971,10 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
 
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    if (!(BlockCandidates[BlockIROp->ID] & FOLD_CSSC)) {
+      continue;
+    }
+
     auto CodeBegin = CurrentIR.at(BlockIROp->Begin);
     auto CodeLast = CurrentIR.at(BlockIROp->Last);
     --CodeLast;
@@ -2259,84 +2335,6 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
       }
     }
   }
-}
-
-// The folds below each walk all IR, but most blocks have nothing for them to change. One walk finds the blocks that do.
-// Each bit stands for ops that its fold can't do anything without. All values are local to a block, so an op in another block
-// never counts. A fold that learns a new pattern has to add the ops that the pattern needs here.
-enum FoldCandidate : uint8_t {
-  // FoldVectorBitwise: an or/xor, a broadcast element to multiply by, a multiply to accumulate, an interleave, an inversion,
-  // or a compare that may be with zero.
-  FOLD_VECTOR_BITWISE = 1U << 0,
-  // FoldScalarZeroInsert: an insert into a vector, or a zero vector whose store can die.
-  FOLD_SCALAR_ZERO_INSERT = 1U << 1,
-  // FoldBitwiseExtrAndBitfield: a left or logical right shift, or an inversion, that feeds another op.
-  FOLD_BITFIELD = 1U << 2,
-  // FoldShiftedALU: a shift, or an addition of a value to itself, that feeds another op.
-  FOLD_SHIFTED_ALU = 1U << 3,
-  // FoldSignExtendAndNarrowBfe: a bitfield extract.
-  FOLD_BFE = 1U << 4,
-  // SolveZeroAboveAcrossBlocks: an insert into a vector. Only the whole function's answer counts.
-  HAS_SCALAR_INSERT = 1U << 5,
-  // RemoveKnownZeroHighStores: a store that may set the upper half of a YMM register. Again for the whole function.
-  HAS_CONTEXT_STORE = 1U << 6,
-};
-
-constexpr auto FoldCandidates = [] {
-  std::array<uint8_t, OP_LAST + 1> Ret {};
-  for (auto Op : {OP_VOR, OP_VXOR, OP_VDUPELEMENT, OP_VMUL, OP_VMULELEMENT, OP_VZIP, OP_VNOT, OP_VCMPEQ, OP_VCMPGT}) {
-    Ret[Op] |= FOLD_VECTOR_BITWISE;
-  }
-  for (auto Op : {OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT, OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT,
-                  OP_VFDIVSCALARINSERT, OP_VFSQRTSCALARINSERT, OP_VFTOFSCALARINSERT, OP_VFMINSCALARINSERT, OP_VFMAXSCALARINSERT,
-                  OP_VFRECPSCALARINSERT, OP_VFRSQRTSCALARINSERT, OP_VFTOISCALARINSERT, OP_VFCMPSCALARINSERT, OP_VFMLASCALARINSERT,
-                  OP_VFMLSSCALARINSERT, OP_VFNMLASCALARINSERT, OP_VFNMLSSCALARINSERT}) {
-    Ret[Op] |= FOLD_SCALAR_ZERO_INSERT | HAS_SCALAR_INSERT;
-  }
-  for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}) {
-    Ret[Op] |= FOLD_SCALAR_ZERO_INSERT;
-  }
-  for (auto Op : {OP_CONTEXTCLEAR, OP_STORECONTEXT, OP_STORECONTEXTPAIR}) {
-    Ret[Op] |= HAS_CONTEXT_STORE;
-  }
-  for (auto Op : {OP_LSHL, OP_LSHR, OP_NOT}) {
-    // FoldBitwiseExtrAndBitfield makes bitfield extracts, which FoldSignExtendAndNarrowBfe then looks at.
-    Ret[Op] |= FOLD_BITFIELD | FOLD_BFE;
-  }
-  for (auto Op : {OP_LSHL, OP_LSHR, OP_ASHR, OP_ROR}) {
-    Ret[Op] |= FOLD_SHIFTED_ALU;
-  }
-  for (auto Op : {OP_BFE, OP_SBFE}) {
-    Ret[Op] |= FOLD_BFE;
-  }
-  return Ret;
-}();
-
-void DeadFlagCalculationEliminination::FindFoldCandidates(IRListView& CurrentIR) {
-  BlockCandidates.assign(CurrentIR.GetHeader()->BlockCount, 0);
-  uint8_t FoundAnywhere = 0;
-
-  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
-    uint8_t Found = 0;
-    for (auto [CodeNode, IROp] : CurrentIR.GetCode(Block)) {
-      Found |= FoldCandidates[IROp->Op];
-
-      if (IROp->Op == OP_ADD && !(Found & FOLD_SHIFTED_ALU)) {
-        // x + x is x << 1. MatchShiftOp takes the same value twice, or two loads of one register.
-        const auto Src1 = IROp->Args[0];
-        const auto Src2 = IROp->Args[1];
-        if (Src1 == Src2 ||
-            (CurrentIR.GetOp<IROp_Header>(Src2)->Op == OP_LOADREGISTER && CurrentIR.GetOp<IROp_Header>(Src1)->Op == OP_LOADREGISTER)) {
-          Found |= FOLD_SHIFTED_ALU;
-        }
-      }
-    }
-    BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] = Found;
-    FoundAnywhere |= Found;
-  }
-
-  HasScalarInsert = FoundAnywhere & HAS_SCALAR_INSERT;
-  HasContextStore = FoundAnywhere & HAS_CONTEXT_STORE;
 }
 
 void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR) {
@@ -3447,6 +3445,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
  */
 template<bool kAPFLG, bool kSolve, bool kDryRun>
 bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG) {
+  static_assert(kAPFLG || !kSolve, "Only APFLG has something to solve");
+
   uint32_t FlagsRead = FLAG_ALL;
 
   // Reverse iteration is not yet working with the iterators
@@ -3479,6 +3479,9 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   Ref LastKeptAPFLG = nullptr;
   uint32_t LastKeptAPFLGLivePA = 0;
 
+  // FoldCandidate bits of the ops that stay
+  uint16_t Candidates = 0;
+
   // Iterate the block in reverse
   while (true) {
     auto [CodeNode, IROp] = CodeLast();
@@ -3486,7 +3489,12 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
     // Optimizing flags can cause earlier flag reads to become dead but dead
     // flag reads should not impede optimiation of earlier dead flag writes.
     // We must DCE as we go to ensure we converge in a single iteration.
-    if (!EliminateDeadCode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp)) {
+    //
+    // Most of the ops that stay don't read or write flags, so there is nothing to classify. Only SolveFromNothingLive looks at two of them,
+    // which can extract PF or AF from a LoadNZCV.
+    const uint8_t Traits = OpTraits[IROp->Op];
+    bool Eliminated = EliminateDeadCode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp, Traits);
+    if (!Eliminated && ((Traits & (TRAIT_FLAGS | TRAIT_ADD_SUB)) || (kSolve && (IROp->Op == OP_BFE || IROp->Op == OP_SBFE)))) {
       // Optimiation algorithm: For each flag written...
       //
       //  If the flag has a later read (per FlagsRead), remove the flag from
@@ -3550,7 +3558,6 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
       const uint32_t PreFlagsRead = FlagsRead;
       uint32_t LiveFlags = PreFlagsRead;
-      bool Eliminated = false;
       if (!Info.Trivial()) {
         if ((FlagsRead & Info.Write()) == 0) {
           if constexpr (kAPFLG && !kDryRun) {
@@ -3641,6 +3648,16 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
       if constexpr (!kDryRun) {
         if (!Eliminated && (OpTraits[IROp->Op] & TRAIT_ADD_SUB)) {
           FoldNegImmAddSub<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp, LiveFlags);
+
+          if (IROp->Op == OP_ADD && !(Candidates & FOLD_SHIFTED_ALU)) {
+            // x + x is x << 1. MatchShiftOp takes the same value twice, or two loads of one register.
+            const auto Src1 = IROp->Args[0];
+            const auto Src2 = IROp->Args[1];
+            if (Src1 == Src2 ||
+                (CurrentIR.GetOp<IROp_Header>(Src2)->Op == OP_LOADREGISTER && CurrentIR.GetOp<IROp_Header>(Src1)->Op == OP_LOADREGISTER)) {
+              Candidates |= FOLD_SHIFTED_ALU;
+            }
+          }
         }
       }
 
@@ -3651,11 +3668,20 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
       }
     }
 
+    // The code above can replace the op, so this has to come after it.
+    if (!kDryRun && !Eliminated) {
+      Candidates |= FoldCandidates[IROp->Op];
+    }
+
     // Iterate in reverse
     if (CodeLast == CodeBegin) {
       break;
     }
     --CodeLast;
+  }
+
+  if constexpr (!kDryRun) {
+    BlockCandidates[BlockIROp->ID] = Candidates;
   }
 
   // For the purposes of global propagation, the content of our progress doesn't
@@ -5879,6 +5905,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   }
 
   Scratch.WriteBack = false;
+  BlockCandidates.assign(BlockCount, 0);
 
   bool SingleBlockNoSelfEdge = false;
   if (BlockCount == 1) {
@@ -5973,7 +6000,14 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     FoldCSSC(IREmit, CurrentIR, CFG);
   }
 
-  FindFoldCandidates(CurrentIR);
+  uint16_t AllCandidates = 0;
+  for (const uint16_t Candidates : BlockCandidates) {
+    AllCandidates |= Candidates;
+  }
+  HasScalarInsert = AllCandidates & HAS_SCALAR_INSERT;
+  HasContextStore = AllCandidates & HAS_CONTEXT_STORE;
+  CurrentIR.GetHeader()->HasAtomicFetch = (AllCandidates & HAS_ATOMIC_FETCH) != 0;
+
   FoldVectorBitwise(IREmit, CurrentIR);
   if (!SVE256) {
     if (FoldScalarZeroInsert(IREmit, CurrentIR, SingleBlockNoSelfEdge ? nullptr : &CFG)) {

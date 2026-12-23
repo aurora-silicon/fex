@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/fextl/fmt.h>
 
 #include "Common/JitSymbols.h"
@@ -32,18 +33,20 @@ JITSymbols::JITSymbols() {}
 
 JITSymbols::~JITSymbols() {
   if (fd != -1) {
+    Utils::OwnFDs::Release(fd);
     close(fd);
   }
 }
 
 void JITSymbols::InitFile(uint32_t ProcessPID) {
   if (fd != -1) {
+    Utils::OwnFDs::Release(fd);
     close(fd);
     fd = -1;
   }
   // We can't use FILE here since we must be robust against forking processes closing our FD from under us.
   const auto PerfMap = fextl::fmt::format("/tmp/perf-{}.map", ProcessPID);
-  fd = open(PerfMap.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644);
+  fd = Utils::OwnFDs::Adopt(open(PerfMap.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644));
 }
 
 void JITSymbols::RegisterNamedRegion(const void* HostAddr, uint32_t CodeSize, std::string_view Name) {

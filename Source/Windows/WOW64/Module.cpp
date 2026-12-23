@@ -805,8 +805,9 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
   // GDT and LDT are mirrored, only free one.
   delete[] ThreadState->CurrentFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT];
 
-  FEX::Windows::CallRetStack::DestroyThread(ThreadState);
+  const auto CallRetStackInfo = FEX::Windows::CallRetStack::GetInfoThread(ThreadState);
   CTX->DestroyThread(ThreadState);
+  FEX::Windows::CallRetStack::Free(CallRetStackInfo);
   if (Self) {
     FEX::Windows::DeinitCRTThread();
   }

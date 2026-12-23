@@ -122,7 +122,7 @@ bool IsSRAGPRStore(Ref Node, const IROp_Header* Op, uint32_t& OutReg) {
 
 // Strict positive whitelist of ops guaranteed not to fault, exit the block,
 // mark a GuestOpcode exception boundary, or implicitly observe fixed guest GPRs.
-bool IsNonBarrierOp(IROps Op) {
+constexpr bool IsNonBarrierOp(IROps Op) {
   switch (Op) {
   case OP_INLINECONSTANT:
   case OP_INLINEENTRYPOINTOFFSET:
@@ -222,6 +222,51 @@ bool IsNonBarrierOp(IROps Op) {
   default: return false;
   }
 }
+
+// What FindWork asks about every op, so that it only has to look closer at a few.
+enum OpTrait : uint8_t {
+  // Ends the region in which writes of static registers can go away.
+  TRAIT_BARRIER = 1U << 0,
+  TRAIT_SIDE_EFFECTS = 1U << 1,
+  // Can go away if nothing uses the result.
+  TRAIT_PURE = 1U << 2,
+  // Loads or stores a static register.
+  TRAIT_SRA = 1U << 3,
+  // The rewrite patterns start at these ops, or at the store of a Bfi.
+  TRAIT_PATTERN = 1U << 4,
+  // ComputeArgDemand has a case for it. For all others, every bit of the operands counts as needed.
+  TRAIT_DEMAND = 1U << 5,
+};
+
+constexpr auto OpTraits = [] {
+  std::array<uint8_t, OP_LAST + 1> Ret {};
+  for (size_t Op = 0; Op < Ret.size(); ++Op) {
+    if (!IsNonBarrierOp(IROps(Op))) {
+      Ret[Op] |= TRAIT_BARRIER;
+    }
+    if (IR::HasSideEffects_[Op]) {
+      Ret[Op] |= TRAIT_SIDE_EFFECTS;
+    } else if (IR::IRDest[Op] && Op != OP_INLINECONSTANT && Op != OP_INLINEENTRYPOINTOFFSET) {
+      Ret[Op] |= TRAIT_PURE;
+    }
+  }
+  for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER}) {
+    Ret[Op] |= TRAIT_SRA;
+  }
+  for (auto Op : {OP_BFI, OP_BFXIL, OP_BFE, OP_SBFE, OP_AND}) {
+    Ret[Op] |= TRAIT_PATTERN;
+  }
+  for (auto Op : {OP_COPY,         OP_BFE,         OP_SBFE,         OP_BFI,          OP_BFXIL,        OP_AND,       OP_OR,
+                  OP_ANDN,         OP_XOR,         OP_NOT,          OP_ADD,          OP_SUB,          OP_MUL,       OP_UMUL,
+                  OP_NEG,          OP_ADDSHIFT,    OP_SUBSHIFT,     OP_ANDSHIFT,     OP_XORSHIFT,     OP_XORNSHIFT, OP_ORLSHL,
+                  OP_ORLSHR,       OP_LSHL,        OP_LSHR,         OP_ASHR,         OP_ROR,          OP_EXTR,      OP_SHIFTFLAGS,
+                  OP_UMULL,        OP_SMULL,       OP_VCASTFROMGPR, OP_VINSGPR,      OP_STOREPF,      OP_STOREAF,   OP_CONDJUMP,
+                  OP_STORECONTEXT, OP_NZCVSELECT,  OP_SELECT,       OP_PARITY,       OP_ADDNZCV,      OP_SUBNZCV,   OP_TESTNZ,
+                  OP_TESTZ,        OP_SETSMALLNZV, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS, OP_STOREMEM,  OP_STOREMEMTSO}) {
+    Ret[Op] |= TRAIT_DEMAND;
+  }
+  return Ret;
+}();
 
 bool GetShiftOpInfo(const IROp_Header* Op, ShiftType& OutShift, uint8_t& OutAmt) {
   switch (Op->Op) {
@@ -737,6 +782,71 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
   }
 }
 
+// Whether a block has to be looked at because of this op. Dead code only goes away in blocks with such an op.
+bool IsCandidate(const IROp_Header* Op) {
+  switch (Op->Op) {
+  case OP_BFI:
+  case OP_BFXIL:
+  case OP_AND: return true;
+  case OP_BFE: return Op->C<IROp_Bfe>()->lsb == 0;
+  case OP_SBFE: return Op->C<IROp_Sbfe>()->lsb == 0;
+  default: return false;
+  }
+}
+
+// Whether one of the patterns 2 to 4 of Run can match at this op, if something needs these bits of its result. They have more conditions,
+// so this can say yes for an op that stays, but it must never say no for one that a pattern changes.
+bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Need) {
+  switch (Op->Op) {
+  case OP_BFI: {
+    if (!IsValidBfi(Op)) {
+      return false;
+    }
+    const auto* Bfi = Op->C<IROp_Bfi>();
+    if ((Bfi->lsb == 0 && (Need & ~FieldMask(Bfi->Width, 0)) == 0ULL) || (Need & BfiModifiedMask(Op)) == 0ULL) {
+      return true;
+    }
+    const auto* DestOp = CurrentIR.GetOp<IROp_Header>(Bfi->Dest);
+    return IsValidBfi(DestOp) && (ComputeArgDemand(CurrentIR, Op, IROp_Bfi::Dest_Index, Need) & BfiModifiedMask(DestOp)) == 0ULL;
+  }
+  case OP_BFXIL: {
+    if (!IsValidBfxil(Op)) {
+      return false;
+    }
+    const auto* Bfx = Op->C<IROp_Bfxil>();
+    const uint64_t LowMask = FieldMask(Bfx->Width, 0);
+    return (Bfx->lsb == 0 && (Need & ~LowMask) == 0ULL) || (Need & (LowMask | ~SizeMask(Op->Size))) == 0ULL;
+  }
+  case OP_BFE: {
+    const auto* Bfe = Op->C<IROp_Bfe>();
+    return Bfe->lsb == 0 && Bfe->Width > 0 && Bfe->Width <= 64 && (Need & ~FieldMask(Bfe->Width, 0)) == 0ULL;
+  }
+  case OP_SBFE: {
+    const auto* Sbfe = Op->C<IROp_Sbfe>();
+    return Sbfe->lsb == 0 && Sbfe->Width > 0 && Sbfe->Width <= 64 && (Need & ~FieldMask(Sbfe->Width, 0)) == 0ULL;
+  }
+  case OP_AND: {
+    const OpSize EmitOpSize = (Op->Size >= OpSize::i32Bit && Op->Size <= OpSize::i64Bit) ? Op->Size : OpSize::i32Bit;
+    uint64_t ConstMask = 0;
+    return (TryGetConstValue(CurrentIR, Op->Args[1], ConstMask) || TryGetConstValue(CurrentIR, Op->Args[0], ConstMask)) &&
+           (Need & ~(ConstMask & SizeMask(EmitOpSize))) == 0ULL;
+  }
+  default: return false;
+  }
+}
+
+// Removes the ops of a block that nothing uses, and those that only they used.
+void RemoveDeadCode(IREmitter* IREmit, const IRListView& CurrentIR, Ref BlockNode) {
+  const auto* Block = CurrentIR.GetOp<IROp_CodeBlock>(BlockNode);
+  const auto Begin = CurrentIR.at(Block->Begin);
+  for (auto It = CurrentIR.at(Block->Last); It != Begin; --It) {
+    const auto [CodeNode, IROp] = It();
+    if ((OpTraits[IROp->Op] & TRAIT_PURE) && CodeNode->GetUses() == 0) {
+      IREmit->Remove(CodeNode);
+    }
+  }
+}
+
 struct BlockInst {
   Ref Node {};
   IROp_Header* Op {};
@@ -768,6 +878,21 @@ public:
   void Run(IREmitter* IREmit) override;
 
 private:
+  enum class BlockWork : uint8_t {
+    // No op that a pattern starts at. Dead code stays in such a block.
+    NoCandidate,
+    // There are such ops, but they and everything else stay.
+    Nothing,
+    // Ops that nothing uses have to go away, and no pattern matches.
+    DeadCode,
+    // Patterns can match.
+    Rewrite,
+  };
+  BlockWork FindWork(const IRListView& CurrentIR, Ref BlockNode);
+
+  // For FindWork, by node ID: the bits of the result that something needs. All zero before Run gets to the first block.
+  fextl::vector<uint64_t> NeededBits;
+
   fextl::vector<BlockInst> Insts;
   fextl::vector<uint64_t> Demanded;
   fextl::vector<int32_t> NodeToIdx;
@@ -796,6 +921,85 @@ private:
   }
 };
 
+// Finds out if the patterns can change anything in a block, with one look at each op and without lists of uses. This does what phase 2 of
+// Run does, and stops at the first op that a pattern may change.
+PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork(const IRListView& CurrentIR, Ref BlockNode) {
+  // A copy that nothing else points to, so that the base pointers stay in registers.
+  const IRListView View = CurrentIR;
+  const auto* Block = View.GetOp<IROp_CodeBlock>(BlockNode);
+  const auto Last = View.at(Block->Last);
+
+  bool HasDeadCode = false;
+
+  // No pattern can match before the first candidate.
+  auto First = View.at(Block->Begin);
+  while (true) {
+    const auto [CodeNode, IROp] = First();
+    const uint8_t Traits = OpTraits[IROp->Op];
+    if ((Traits & TRAIT_PATTERN) && IsCandidate(IROp)) {
+      break;
+    }
+    HasDeadCode |= (Traits & TRAIT_PURE) && CodeNode->GetUses() == 0;
+    if (First == Last) {
+      return BlockWork::NoCandidate;
+    }
+    ++First;
+  }
+
+  uint64_t* const Needed = NeededBits.data();
+  // The static registers that a later store in the same region overwrites, and what is needed of them before that. All bits of the other
+  // registers are needed.
+  uint32_t Overwritten = 0;
+  std::array<uint64_t, MaxSRAGPRs> NeededOfReg {};
+
+  for (auto It = Last;; --It) {
+    const auto [CodeNode, IROp] = It();
+    const uint8_t Traits = OpTraits[IROp->Op];
+    const uint64_t Need = Needed[View.GetID(CodeNode).Value];
+
+    if ((Traits & TRAIT_PURE) && CodeNode->GetUses() == 0) {
+      HasDeadCode = true;
+    } else if ((Traits & TRAIT_PATTERN) && MayRewrite(View, IROp, Need)) {
+      return BlockWork::Rewrite;
+    }
+
+    uint32_t Reg = 0;
+    if ((Traits & TRAIT_SRA) && IsSRAGPRStore(CodeNode, IROp, Reg)) {
+      const uint32_t RegBit = 1U << Reg;
+      const OrderedNodeWrapper Value = IROp->Args[0];
+      if (!(Overwritten & RegBit)) {
+        Needed[Value.ID().Value] = ~0ULL;
+      } else if (IsValidBfi(View.GetOp<IROp_Header>(Value))) {
+        // Pattern 1
+        return BlockWork::Rewrite;
+      } else {
+        Needed[Value.ID().Value] |= NeededOfReg[Reg];
+      }
+      Overwritten |= RegBit;
+      NeededOfReg[Reg] = 0ULL;
+    } else if ((Traits & TRAIT_SRA) && IsSRAGPRLoad(IROp, Reg)) {
+      // This only matters if the register is in Overwritten. If not, then the store before this doesn't look at it.
+      NeededOfReg[Reg] |= Need;
+    } else if ((Traits & TRAIT_SIDE_EFFECTS) || Need != 0ULL) {
+      const uint8_t NumArgs = IR::GetRAArgs(IROp->Op);
+      for (uint8_t a = 0; a < NumArgs; ++a) {
+        const OrderedNodeWrapper Arg = IROp->Args[a];
+        if (Arg.IsInvalid()) {
+          continue;
+        }
+        Needed[Arg.ID().Value] |= (Traits & TRAIT_DEMAND) ? ComputeArgDemand(View, IROp, a, Need) : ~0ULL;
+      }
+    }
+
+    if (Traits & TRAIT_BARRIER) {
+      Overwritten = 0;
+    }
+    if (It == First) {
+      return HasDeadCode ? BlockWork::DeadCode : BlockWork::Nothing;
+    }
+  }
+}
+
 void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
   FEXCORE_PROFILE_SCOPED("PassManager::PartialRegisterBfiElimination");
 
@@ -810,37 +1014,32 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     NodeToIdxGen.resize(SSACount, 0);
   }
 
-  for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
-    Insts.clear();
-    bool HasCandidate = false;
+  NeededBits.assign(SSACount, 0ULL);
 
+  for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+    const BlockWork Work = FindWork(CurrentIR, BlockNode);
+    if (Work == BlockWork::NoCandidate) {
+      continue;
+    }
+    if (Work == BlockWork::DeadCode) {
+      RemoveDeadCode(IREmit, CurrentIR, BlockNode);
+      continue;
+    }
+#if !defined(ASSERTIONS_ENABLED) || !ASSERTIONS_ENABLED
+    // With assertions, go on, to see at the end that there really is nothing.
+    if (Work == BlockWork::Nothing) {
+      continue;
+    }
+#endif
+
+    Insts.clear();
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
-      switch (IROp->Op) {
-      case OP_BFI:
-      case OP_BFXIL:
-      case OP_AND: HasCandidate = true; break;
-      case OP_BFE:
-        if (IROp->C<IROp_Bfe>()->lsb == 0) {
-          HasCandidate = true;
-        }
-        break;
-      case OP_SBFE:
-        if (IROp->C<IROp_Sbfe>()->lsb == 0) {
-          HasCandidate = true;
-        }
-        break;
-      default: break;
-      }
       Insts.push_back(BlockInst {
         .Node = CodeNode,
         .Op = IROp,
         .ID = CurrentIR.GetID(CodeNode).Value,
         .Removed = false,
       });
-    }
-
-    if (!HasCandidate) {
-      continue;
     }
 
     if (++CurrentGen == 0) {
@@ -952,7 +1151,9 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         if (!SideEffects && Demanded[i] == 0ULL) {
           continue;
         }
-        Demanded[ArgIdx] |= ComputeArgDemand(CurrentIR, Op, a, Demanded[i]);
+        const uint64_t ArgDemand = ComputeArgDemand(CurrentIR, Op, a, Demanded[i]);
+        LOGMAN_THROW_A_FMT((OpTraits[Op->Op] & TRAIT_DEMAND) || ArgDemand == ~0ULL, "{} needs TRAIT_DEMAND", IR::GetName(Op->Op));
+        Demanded[ArgIdx] |= ArgDemand;
       }
 
       if (!NonBarrier) {
@@ -1337,6 +1538,8 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         ChangedAny = true;
       }
     }
+
+    LOGMAN_THROW_A_FMT(Work == BlockWork::Rewrite || !ChangedAny, "FindWork has to find everything that the patterns change");
 
     // Phase 4: Final cleanup sweep for newly exposed lsb==0 Bfes/Sbfes (from shifted Bfe->Src
     // rewrites in Phase 3) and newly dead pure producers (e.g. dead LoadRegister/Constant).
