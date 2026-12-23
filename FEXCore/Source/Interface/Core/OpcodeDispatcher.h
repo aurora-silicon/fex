@@ -1311,12 +1311,25 @@ public:
     RegCache.Written &= ~Mask;
     RegCache.Cached &= ~Mask;
     RegCache.Partial &= ~Mask;
+
+    if (!SRAOnly && !MMXOnly) {
+      RegCache.Copies = 0;
+    }
   }
 
   // Stores the cached registers in Bits. Only for FlushRegisterCache, as they still count as written.
   [[gnu::noinline]] void WriteRegisterCache(uint64_t Bits) {
     const auto GPRSize = GetGPROpSize();
     const auto VectorSize = GetGuestVectorLength();
+
+    // PartialRegisterBfiElimination removes a copy of a register if the block overwrites it.
+    const auto IsCopy = [this](Ref Value) -> uint64_t {
+      return GetOpHeader(WrapNode(Value))->Op == OP_LOADREGISTER;
+    };
+    if (RegCache.Copies & Bits) [[unlikely]] {
+      CurrentCodeBlock->Op(DualListData.DataBegin())->CW<IROp_CodeBlock>()->OverwritesCopy = true;
+    }
+    RegCache.Copies &= ~Bits;
 
     // Write backwards. This is a heuristic to improve coalescing, since we
     // often copy from (low) fixed GPRs to (high) PF/AF for celebrity
@@ -1328,6 +1341,7 @@ public:
       if (Index >= GPR0Index && Index <= GPR15Index) {
         Ref R = _StoreRegister(Value, GPRSize);
         R->Reg = PhysicalRegister(RegClass::GPRFixed, Index - GPR0Index).Raw;
+        RegCache.Copies |= IsCopy(Value) << Index;
       } else if (Index == PFIndex) {
         _StorePF(Value, GPRSize);
       } else if (Index == AFIndex) {
@@ -1335,6 +1349,7 @@ public:
       } else if (Index >= FPR0Index && Index <= FPR15Index) {
         Ref R = _StoreRegister(Value, VectorSize);
         R->Reg = PhysicalRegister(RegClass::FPRFixed, Index - FPR0Index).Raw;
+        RegCache.Copies |= IsCopy(Value) << Index;
       } else if (Index == DFIndex) {
         _StoreContextGPR(OpSize::i8Bit, Value, offsetof(Core::CPUState, flags[X86State::RFLAG_DF_RAW_LOC]));
       } else {
@@ -2350,6 +2365,9 @@ private:
     // Indicates that Value contains only the lower 64-bit of the full 80-bit
     // register. Used for MMX/x87 optimization.
     uint64_t Partial;
+
+    // Bitmask of the registers whose last store in the current block was a copy of another register.
+    uint64_t Copies;
 
     // Bitmask of register indices whose LastDef/PrevDef/LastDefIndex/PrevDefIndex
     // entries were written in the current block and must be cleared on flush.

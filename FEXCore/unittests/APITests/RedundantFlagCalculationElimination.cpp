@@ -1485,3 +1485,46 @@ TEST_CASE("RFCE - FoldVectorBitwise finds a widening multiply of the upper halve
   }
   CHECK(HasProduct);
 }
+
+TEST_CASE("RFCE - marks the blocks that PartialRegisterBfiElimination has to look at") {
+  const auto Load = [](IREmitter& IREmit, uint8_t Reg) -> Ref {
+    return IREmit._LoadRegister(Reg, RegClass::GPR, OpSize::i64Bit);
+  };
+  const auto Store = [](IREmitter& IREmit, uint8_t Reg, Ref Value) {
+    Ref Node = IREmit._StoreRegister(Value, OpSize::i64Bit);
+    Node->Reg = PhysicalRegister(RegClass::GPRFixed, Reg).Raw;
+  };
+  const auto IsMarked = [](auto&& Build, bool OverwritesCopy = false) -> bool {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x6a000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Block.first->OverwritesCopy = OverwritesCopy;
+    Build(IREmit);
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+    return IREmit.ViewIR().GetOp<IROp_CodeBlock>(Block)->MayHavePartials;
+  };
+
+  CHECK_FALSE(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, IREmit._Add(OpSize::i64Bit, Load(IREmit, 0), Load(IREmit, 1))); }));
+  CHECK(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, Load(IREmit, 0))); }));
+  CHECK(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, IREmit._Bfi(OpSize::i64Bit, 8, 0, Load(IREmit, 2), Load(IREmit, 0))); }));
+
+  // The flag pass itself makes a bitfield extract from this later.
+  CHECK(IsMarked([&](IREmitter& IREmit) {
+    Ref Shifted = IREmit._Lshl(OpSize::i64Bit, Load(IREmit, 0), IREmit._InlineConstant(40));
+    Store(IREmit, 2, IREmit._Lshr(OpSize::i64Bit, Shifted, IREmit._InlineConstant(56)));
+  }));
+
+  // The translator notes the copies that a block overwrites.
+  CHECK_FALSE(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, Load(IREmit, 0)); }));
+  CHECK(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, Load(IREmit, 0)); }, /*OverwritesCopy=*/true));
+}

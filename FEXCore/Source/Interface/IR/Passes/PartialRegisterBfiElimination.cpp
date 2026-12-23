@@ -1201,19 +1201,30 @@ private:
   enum class BlockWork : uint8_t {
     // Everything stays.
     Nothing,
+    // Only a store in front of the first candidate could go away. That isn't worth a look.
+    TooLittle,
     // Ops that nothing uses have to go away, and that is all.
     DeadCode,
     // The phases of Run can find something.
     Rewrite,
   };
-  BlockWork FindWork(const IRListView& CurrentIR, Ref BlockNode);
-  bool HasCandidate(const IRListView& CurrentIR, Ref BlockNode);
+  // The first op of a block that IsCandidate knows, and what is in front of it.
+  struct Candidate {
+    Ref Node;
+    // The op in front of its region, and the static registers that this region has copied from others before it.
+    Ref Front;
+    uint32_t Copied;
+    // CopyRegions has its region already.
+    bool HasCopy;
+  };
+  bool FindCandidate(const IRListView& CurrentIR, Ref BlockNode, Candidate& Ret);
+  BlockWork FindWork(const IRListView& CurrentIR, Ref BlockNode, const Candidate& First);
   void DropCopies(IREmitter* IREmit, const IRListView& CurrentIR, Ref Front);
 
   // By node ID: the bits of the result that something needs. All zero before Run gets to the first block.
   fextl::vector<uint64_t> NeededBits;
 
-  // The regions of the current block with a copy that they overwrite, by the op in front of each. HasCandidate and FindWork fill this.
+  // The regions of the current block with a copy that they overwrite, by the op in front of each. FindCandidate and FindWork fill this.
   fextl::vector<Ref> CopyRegions;
   // For DropCopies
   fextl::vector<RegionInst> Region;
@@ -1281,9 +1292,9 @@ private:
   }
 };
 
-// Whether a block has an op that IsCandidate knows. This stops at the first one. If there is none, then CopyRegions is complete, and none
-// of those copies has a zero extension.
-bool PartialRegisterBfiElimination::HasCandidate(const IRListView& CurrentIR, Ref BlockNode) {
+// Looks for the first op in a block that IsCandidate knows. If there is none, then CopyRegions is complete afterwards, and none of those
+// copies has a zero extension.
+bool PartialRegisterBfiElimination::FindCandidate(const IRListView& CurrentIR, Ref BlockNode, Candidate& Ret) {
   const IRListView View = CurrentIR;
   CopyRegions.clear();
   Ref Front = View.GetNode(View.GetOp<IROp_CodeBlock>(BlockNode)->Begin);
@@ -1291,7 +1302,7 @@ bool PartialRegisterBfiElimination::HasCandidate(const IRListView& CurrentIR, Re
   uint32_t Copied = 0;
 
   for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
-    const uint8_t Traits = OpTraits[IROp->Op];
+    const auto Traits = OpTraits[IROp->Op];
     if (!(Traits & (TRAIT_PATTERN | TRAIT_BARRIER))) {
       continue;
     }
@@ -1305,18 +1316,29 @@ bool PartialRegisterBfiElimination::HasCandidate(const IRListView& CurrentIR, Re
       if ((Copied & RegBit) && (CopyRegions.empty() || CopyRegions.back() != Front)) {
         CopyRegions.push_back(Front);
       }
-      Copied = IsCopy(View, IROp) ? Copied | RegBit : Copied & ~RegBit;
+      // A zero extension would be a candidate.
+      const bool CopiesRegister = View.GetOp<IROp_Header>(IROp->Args[0])->Op == OP_LOADREGISTER;
+      Copied = CopiesRegister ? Copied | RegBit : Copied & ~RegBit;
     } else if (IsCandidate(IROp)) {
+      Ret = {
+        .Node = CodeNode,
+        .Front = Front,
+        .Copied = Copied,
+        .HasCopy = !CopyRegions.empty() && CopyRegions.back() == Front,
+      };
       return true;
     }
   }
   return false;
 }
 
-// Computes the needed bits of all results in a block, and finds out if the phases of Run can change anything. In most blocks they can't, so
-// this looks at each op only once, from the last one to the first, and doesn't make any lists. Copies don't count here, CopyRegions has
-// those afterwards.
-PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork(const IRListView& CurrentIR, Ref BlockNode) {
+// Computes the needed bits of the results in a block, and finds out if the phases of Run can change anything. In most blocks they can't, so
+// this looks at each op only once, from the last one to the first, and doesn't make any lists. In front of the first candidate it only goes
+// on if there is a reason to. If the phases have to run, then it goes through the whole block, because they use the needed bits.
+//
+// Copies don't count here, CopyRegions has those afterwards.
+PartialRegisterBfiElimination::BlockWork
+PartialRegisterBfiElimination::FindWork(const IRListView& CurrentIR, Ref BlockNode, const Candidate& First) {
   // A copy that nothing else points to, so that the base pointers stay in registers.
   const IRListView View = CurrentIR;
   uint64_t* const Needed = NeededBits.data();
@@ -1325,7 +1347,9 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
   bool CanRewrite = false;
   // The current region overwrites a copy.
   bool HasCopy = false;
-  CopyRegions.clear();
+  bool InFrontOfFirst = false;
+  // With assertions, Run goes on if this finds nothing, to see that the phases don't either. They need all needed bits for that.
+  bool OnlyForAssertions = false;
 
   // One bit per static register, numbered like in IsSRAStore: a later store in the same region overwrites it.
   uint32_t Overwritten = 0;
@@ -1350,7 +1374,16 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
   const auto* Block = View.GetOp<IROp_CodeBlock>(BlockNode);
   // This is BeginBlock, and there is nothing to know about that.
   const auto Begin = View.at(Block->Begin);
-  for (auto It = View.at(Block->Last); It != Begin; --It) {
+  auto It = View.at(Block->Last);
+  for (; It != Begin; --It) {
+    if (InFrontOfFirst && !CanRewrite && Extended == 0) {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+      OnlyForAssertions = true;
+#else
+      break;
+#endif
+    }
+
     const auto [CodeNode, IROp] = It();
     const auto [Traits, NumArgs] = OpInfos[IROp->Op];
     const uint32_t ID = It.ID().Value;
@@ -1405,23 +1438,35 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
 
     if (Traits & TRAIT_BARRIER) {
       Overwritten = 0;
-      if (HasCopy) {
+      if (HasCopy && !InFrontOfFirst) {
         CopyRegions.push_back(CodeNode);
-        HasCopy = false;
       }
+      HasCopy = false;
       // If an op without side effects turns out to be dead then it doesn't end a region for phase 5.
       if (Traits & TRAIT_SIDE_EFFECTS) {
         Extended = 0;
       }
     }
+
+    if (CodeNode == First.Node) {
+      // FindCandidate has looked at the copies from here on, but it can't know if this region overwrites them later.
+      if (!First.HasCopy && (HasCopy || (Overwritten & First.Copied))) {
+        CopyRegions.push_back(First.Front);
+      }
+      InFrontOfFirst = true;
+    }
   }
 
-  if (HasCopy) {
-    CopyRegions.push_back(View.GetNode(Block->Begin));
+  for (; It != Begin && !CanRewrite && !HasDeadCode; --It) {
+    const auto [CodeNode, IROp] = It();
+    HasDeadCode = (OpTraits[IROp->Op] & TRAIT_PURE) && CodeNode->GetUses() == 0;
   }
 
-  if (CanRewrite) {
+  if (CanRewrite && !OnlyForAssertions) {
     return BlockWork::Rewrite;
+  }
+  if (CanRewrite && !HasDeadCode) {
+    return BlockWork::TooLittle;
   }
   return HasDeadCode ? BlockWork::DeadCode : BlockWork::Nothing;
 }
@@ -1654,13 +1699,20 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
   NeededBits.assign(SSACount, 0ULL);
 
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
-    // Much of the code is in blocks without anything to do here, and nothing changes in most of the other blocks either.
-    const bool Candidate = HasCandidate(CurrentIR, BlockNode);
-    const BlockWork Work = Candidate ? FindWork(CurrentIR, BlockNode) : BlockWork::Nothing;
+    // Most of the code is in blocks without anything to do here, which the flag pass has found. Most of the others also stay as they are.
+    Candidate First {};
+    if (!BlockHeader->C<IROp_CodeBlock>()->MayHavePartials) {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+      LOGMAN_THROW_A_FMT(!FindCandidate(CurrentIR, BlockNode, First), "The flag pass has to find every candidate");
+#endif
+      continue;
+    }
+    const bool HasCandidate = FindCandidate(CurrentIR, BlockNode, First);
+    const BlockWork Work = HasCandidate ? FindWork(CurrentIR, BlockNode, First) : BlockWork::Nothing;
     for (Ref Front : CopyRegions) {
       DropCopies(IREmit, CurrentIR, Front);
     }
-    if (!Candidate) {
+    if (!HasCandidate || Work == BlockWork::TooLittle) {
       continue;
     }
     if (Work == BlockWork::DeadCode) {
