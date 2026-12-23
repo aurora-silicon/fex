@@ -194,12 +194,14 @@
         "JITDispatchOverride": "NoOp"
       },
 
-      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}": {
+      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}, i1:$SecondOfPair{false}": {
         "Desc": ["Marks the beginning of a guest opcode. It is repeated in the middle of one where CarryInverted changes",
                  "CarryInverted: The host carry is the inverse of CF, if CF is still needed",
                  "PendingState: Earlier instructions changed guest state that only the end of the block stores, like x87 registers. The JIT clears",
                  "this if a later instruction can store to memory before the next interrupt check",
-                 "LeaveAtOnce: If the instruction changes code, the block has to be left at once, even with PendingState"
+                 "LeaveAtOnce: If the instruction changes code, the block has to be left at once, even with PendingState",
+                 "SecondOfPair: The second half of the pair of loads or stores before this belongs to this guest opcode, and without a fault",
+                 "of the first half, all guest state is in its registers and the context"
                 ],
         "HasSideEffects": true
       },

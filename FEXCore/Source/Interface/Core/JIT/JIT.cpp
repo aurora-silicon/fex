@@ -1595,7 +1595,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   //   FEXCore::Utils::vl64 GuestRIPOffset;
   // };
   //
-  // The bits at OffsetToCarryNotInverted and OffsetToPendingState follow.
+  // The bits at OffsetToCarryNotInverted, OffsetToPendingState and OffsetToSecondOfPair follow.
 
   const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
   auto JITRIPEntriesLocation = JITRIPEntriesBegin;
@@ -1641,6 +1641,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     };
     JITBlockTail.OffsetToCarryNotInverted = StoreBits([](const auto& GuestOpcode) -> bool { return !GuestOpcode.CarryInverted; });
     JITBlockTail.OffsetToPendingState = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.PendingState; });
+    JITBlockTail.OffsetToSecondOfPair = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.SecondOfPair; });
   }
 
   SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);

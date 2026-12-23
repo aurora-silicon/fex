@@ -168,6 +168,15 @@ uint32_t ContextImpl::GetBlockStackSize(FEXCore::Core::InternalThreadState* Thre
   return InlineTail ? InlineTail->StackSize : 0;
 }
 
+// One of the bits that JITCodeTail has for each RIP entry
+static bool GetRIPEntryBit(const CPU::CPUBackend::JITCodeTail* InlineTail, uint32_t OffsetToBits, uint32_t Entry) {
+  if (OffsetToBits == 0) {
+    return false;
+  }
+  const auto Bits = reinterpret_cast<const uint8_t*>(InlineTail) + OffsetToBits;
+  return ((Bits[Entry / 8] >> (Entry % 8)) & 1) != 0;
+}
+
 ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
   auto [InlineHeader, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
   if (!InlineTail) {
@@ -196,16 +205,10 @@ ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEX
     }
   }
 
-  auto GetBit = [&](uint32_t OffsetToBits) {
-    if (i == 0 || OffsetToBits == 0) {
-      return false;
-    }
-    const uint32_t Entry = i - 1;
-    const auto Bits = reinterpret_cast<const uint8_t*>(Tail + OffsetToBits);
-    return ((Bits[Entry / 8] >> (Entry % 8)) & 1) != 0;
-  };
-  Info.CarryInverted = !GetBit(InlineTail->OffsetToCarryNotInverted);
-  Info.PendingState = GetBit(InlineTail->OffsetToPendingState);
+  if (i != 0) {
+    Info.CarryInverted = !GetRIPEntryBit(InlineTail, InlineTail->OffsetToCarryNotInverted, i - 1);
+    Info.PendingState = GetRIPEntryBit(InlineTail, InlineTail->OffsetToPendingState, i - 1);
+  }
   return Info;
 }
 
@@ -218,6 +221,37 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
 
   // Fallback to what is stored in the RIP currently.
   return Info.InlineTail ? Info.RIP : Thread->CurrentFrame->State.rip;
+}
+
+FEXCore::Context::Context::FaultInfo ContextImpl::GetFaultInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  auto [InlineHeader, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
+  if (!InlineTail || InlineTail->OffsetToSecondOfPair == 0) {
+    return {};
+  }
+
+  auto RIPEntry = reinterpret_cast<const uint8_t*>(InlineTail) + InlineTail->OffsetToRIPEntries;
+  uint64_t EntryHostPC = reinterpret_cast<uint64_t>(InlineHeader);
+  uint64_t EntryGuestRIP = InlineTail->RIP;
+  for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
+    const auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
+    RIPEntry += Offset.Size;
+    EntryHostPC += Offset.IntegerARMPC;
+    EntryGuestRIP += Offset.IntegerX86RIP;
+    if (EntryHostPC > HostPC + 4) {
+      break;
+    }
+
+    // Other instructions without code of their own can have an entry at the same place.
+    if (EntryHostPC == HostPC + 4 && GetRIPEntryBit(InlineTail, InlineTail->OffsetToSecondOfPair, i)) {
+      const bool CarryInverted = !GetRIPEntryBit(InlineTail, InlineTail->OffsetToCarryNotInverted, i);
+      return {
+        .IsPair = true,
+        .SecondFlipsCarry = CarryInverted != GetGuestInstructionFromHostPC(Thread, HostPC).CarryInverted,
+        .SecondRIP = EntryGuestRIP,
+      };
+    }
+  }
+  return {};
 }
 
 uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs,

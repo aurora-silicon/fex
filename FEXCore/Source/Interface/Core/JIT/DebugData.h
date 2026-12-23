@@ -18,9 +18,10 @@ struct DebugDataSubblock {
 
 struct DebugDataGuestOpcode {
   uint64_t GuestEntryOffset;
-  int64_t HostEntryOffset : 62;
+  int64_t HostEntryOffset : 61;
   uint64_t CarryInverted : 1 {true}; ///< The host carry is the inverse of CF
   uint64_t PendingState   : 1 {false}; ///< Some guest state is only stored at the end of the block
+  uint64_t SecondOfPair   : 1 {false}; ///< See JITCodeTail::OffsetToSecondOfPair
 };
 
 /**
