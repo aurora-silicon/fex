@@ -8,6 +8,14 @@ An experimental code cache helps minimize in-game stuttering as much as possible
 Furthermore, a per-app configuration system allows tweaking performance per game, e.g. by skipping costly memory model emulation.
 We also provide a user-friendly FEXConfig GUI to explore and change these settings.
 
+## Reporting problems
+This is the version of FEX that Aurora Silicon's distributions ship. Please report problems to the distribution you use:
+[Fedora](https://github.com/aurora-silicon/fedora-aurora/issues),
+[Arch](https://github.com/aurora-silicon/alarm-aurora/issues),
+[Debian](https://github.com/aurora-silicon/debian-aurora/issues),
+[Ubuntu](https://github.com/aurora-silicon/ubuntu-aurora/issues) or
+[NixOS](https://github.com/aurora-silicon/nixos-aurora/issues).
+
 ## Prerequisites
 FEX requires ARMv8.0-a or newer hardware, with minimum extensions FEAT_FP and FEAT_CRC32.
 

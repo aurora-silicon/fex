@@ -122,44 +122,32 @@ namespace DiskCache {
     return true;
   }
 
-  bool FOZFile::WriteBlob(ssize_t FileSize, const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks,
-                          uint64_t& OutBlobOffset) {
-    if (FileSize < 0) {
-      return false;
-    }
-
+  size_t FOZFile::AppendRecord(fextl::vector<uint8_t>& Records, const MesaFOZ::foz_payload_key& Key,
+                               std::span<const std::span<const uint8_t>> BlobChunks) {
     uint64_t TotalBlobSize = 0;
     for (const std::span<const uint8_t>& Chunk : BlobChunks) {
       TotalBlobSize += Chunk.size();
     }
 
-    MesaFOZ::foz_payload_header ScratchHeader {.payload_size = (uint32_t)TotalBlobSize,
-                                               .format = MesaFOZ::FOSSILIZE_COMPRESSION_NONE,
-                                               .crc = 0, // todo? maybe
-                                               .uncompressed_size = (uint32_t)TotalBlobSize};
+    const MesaFOZ::foz_payload_header Header {.payload_size = (uint32_t)TotalBlobSize,
+                                              .format = MesaFOZ::FOSSILIZE_COMPRESSION_NONE,
+                                              .crc = 0, // todo? maybe
+                                              .uncompressed_size = (uint32_t)TotalBlobSize};
+    const auto* HeaderBytes = reinterpret_cast<const uint8_t*>(&Header);
 
-    // One write per record: a process killed between separate writes left a partial record, and the next store was
-    // appended right after it.
-    // Stage short blocks and index records inline. Larger records still use a single positioned write.
-    fextl::fmt::basic_memory_buffer<uint8_t, 1024> Record;
-    Record.resize(sizeof(Key.bytes) + sizeof(ScratchHeader) + TotalBlobSize);
-    uint8_t* Cursor = Record.data();
-    memcpy(Cursor, Key.bytes, sizeof(Key.bytes));
-    Cursor += sizeof(Key.bytes);
-    memcpy(Cursor, &ScratchHeader, sizeof(ScratchHeader));
-    Cursor += sizeof(ScratchHeader);
+    Records.insert(Records.end(), std::begin(Key.bytes), std::end(Key.bytes));
+    Records.insert(Records.end(), HeaderBytes, HeaderBytes + sizeof(Header));
+    const size_t BlobStart = Records.size();
     for (const std::span<const uint8_t>& Chunk : BlobChunks) {
-      if (Chunk.size() != 0) {
-        memcpy(Cursor, Chunk.data(), Chunk.size());
-        Cursor += Chunk.size();
-      }
+      Records.insert(Records.end(), Chunk.begin(), Chunk.end());
     }
+    return BlobStart;
+  }
 
-    if (FD->PWrite(Record.data(), Record.size(), FileSize) != (ssize_t)Record.size()) {
-      return false;
-    }
-    OutBlobOffset = (uint64_t)FileSize + sizeof(Key.bytes) + sizeof(ScratchHeader);
-    return true;
+  bool FOZFile::WriteRecords(uint64_t Offset, std::span<const uint8_t> Records) {
+    // One write for everything: a process killed between separate writes left a partial record, and the next store was
+    // appended right after it.
+    return FD->PWrite(Records.data(), Records.size(), Offset) == (ssize_t)Records.size();
   }
 
   // Entry keys contain 32 lowercase hex digits and zero padding. Only the all-0xFF metadata key has nonzero padding.
@@ -348,66 +336,105 @@ namespace DiskCache {
 
   bool IndexedDB::StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
                                  MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob) {
+    StoreRequest Request {.UniqueKey = &UniqueKey, .LookupKey = LookupKey, .Blob = Blob, .IndexBlob = IndexBlob};
+    StoreCacheBlobs({&Request, 1});
+    if (Request.Stored) {
+      IndexEntry = Request.IndexEntry;
+    }
+    return Request.Stored;
+  }
+
+  size_t IndexedDB::StoreCacheBlobs(std::span<StoreRequest> Requests) {
     if (ReadOnly) {
       // shouldn't happen
-      return false;
+      return Requests.size();
     }
-
-    const uint64_t RecordSize = sizeof(UniqueKey) + sizeof(MesaFOZ::foz_payload_header) + Blob.size();
-    if (MaxSizeReached || FOZ_REF_MAGIC_SIZE + RecordSize > MaxFileSize) {
-      // A blob that doesn't fit even an empty file doesn't make this one full.
-      return false;
+    if (MaxSizeReached) {
+      return 0;
     }
 
     if (!CacheFOZ.Lock(STORE_LOCK_TIMEOUT_MS) || !IndexFOZ.Lock(STORE_LOCK_TIMEOUT_MS)) {
       CacheFOZ.Unlock();
       IndexFOZ.Unlock();
-      return false;
+      return 0;
     }
 
-    // Every process using this file appends to it, so check the size it has now.
-    const ssize_t FileSize = CacheFOZ.Size();
-    if (FileSize < 0 || (uint64_t)FileSize + RecordSize > MaxFileSize) {
-      MaxSizeReached = FileSize >= 0;
+    // Every process using these files appends to them, so check the sizes they have now.
+    // Both files stay locked, so these are also the append offsets.
+    const ssize_t CacheSize = CacheFOZ.Size();
+    const ssize_t IndexSize = IndexFOZ.Size();
+    if (CacheSize < 0 || IndexSize < 0) {
       CacheFOZ.Unlock();
       IndexFOZ.Unlock();
-      return false;
+      return Requests.size();
     }
 
-    // Both files stay locked, so the size checked above is also the append offset.
-    std::span<const uint8_t> BlobChunks[] = {Blob};
-    uint64_t BlobOffset = 0;
-    if (!CacheFOZ.WriteBlob(FileSize, UniqueKey, BlobChunks, BlobOffset)) {
-      CacheFOZ.Unlock();
-      IndexFOZ.Unlock();
-      return false;
+    fextl::vector<uint8_t> CacheRecords;
+    fextl::vector<uint8_t> IndexRecords;
+    if ((uint64_t)CacheSize < MaxFileSize) {
+      size_t CacheReserve = 0;
+      size_t IndexReserve = 0;
+      const uint64_t RemainingFileSpace = MaxFileSize - (uint64_t)CacheSize;
+      for (const auto& Request : Requests) {
+        const uint64_t RecordSize = sizeof(*Request.UniqueKey) + sizeof(MesaFOZ::foz_payload_header) + Request.Blob.size();
+        if (FOZ_REF_MAGIC_SIZE + RecordSize > MaxFileSize) {
+          continue;
+        }
+        if (RecordSize > RemainingFileSpace - CacheReserve) {
+          break;
+        }
+        CacheReserve += RecordSize;
+        IndexReserve +=
+          sizeof(*Request.UniqueKey) + sizeof(MesaFOZ::foz_payload_header) + sizeof(Request.IndexEntry) + Request.IndexBlob.size();
+      }
+      CacheRecords.reserve(CacheReserve);
+      IndexRecords.reserve(IndexReserve);
+    }
+    size_t Done = 0;
+    for (auto& Request : Requests) {
+      const uint64_t RecordSize = sizeof(*Request.UniqueKey) + sizeof(MesaFOZ::foz_payload_header) + Request.Blob.size();
+      if (FOZ_REF_MAGIC_SIZE + RecordSize > MaxFileSize) {
+        // A blob that doesn't fit even an empty file doesn't make this one full.
+        ++Done;
+        continue;
+      }
+      if ((uint64_t)CacheSize + CacheRecords.size() + RecordSize > MaxFileSize) {
+        MaxSizeReached = true;
+        break;
+      }
+
+      const std::span<const uint8_t> BlobChunks[] = {Request.Blob};
+      const size_t BlobStart = FOZFile::AppendRecord(CacheRecords, *Request.UniqueKey, BlobChunks);
+      Request.IndexEntry = {.hash = Request.LookupKey,
+                            .size = (uint32_t)Request.Blob.size(),
+                            .last_access_time = 0, // todo..
+                            .cache_db_file_offset = (uint64_t)CacheSize + BlobStart};
+      const std::span<const uint8_t> IndexBlobChunks[] = {
+        {reinterpret_cast<const uint8_t*>(&Request.IndexEntry), sizeof(Request.IndexEntry)},
+        Request.IndexBlob,
+      };
+      FOZFile::AppendRecord(IndexRecords, *Request.UniqueKey, IndexBlobChunks);
+      Request.Stored = true;
+      ++Done;
     }
 
-    IndexEntry = {.hash = LookupKey,
-                  .size = (uint32_t)Blob.size(),
-                  .last_access_time = 0, // todo..
-                  .cache_db_file_offset = BlobOffset};
-
-    std::span<const uint8_t> IndexBlobChunks[] = {
-      {(const uint8_t*)&IndexEntry, sizeof(IndexEntry)},
-      IndexBlob,
-    };
-    uint64_t UnusedIndexBlobOffset = 0;
-    if (!IndexFOZ.WriteBlob(IndexFOZ.Size(), UniqueKey, IndexBlobChunks, UnusedIndexBlobOffset)) {
-      CacheFOZ.Unlock();
-      IndexFOZ.Unlock();
-      return false;
-    }
+    // The blobs go first, so that the index never refers to one that isn't there.
+    const bool Written =
+      CacheRecords.empty() || (CacheFOZ.WriteRecords(CacheSize, CacheRecords) && IndexFOZ.WriteRecords(IndexSize, IndexRecords));
 
     CacheFOZ.Unlock();
     IndexFOZ.Unlock();
 
-    // publish new file size for memory-mapped reads
-    if (CacheFileMapping) {
-      CacheFileSize = BlobOffset + Blob.size();
+    if (!Written) {
+      for (auto& Request : Requests.first(Done)) {
+        Request.Stored = false;
+      }
+    } else if (CacheFileMapping && !CacheRecords.empty()) {
+      // publish new file size for memory-mapped reads
+      CacheFileSize = (uint64_t)CacheSize + CacheRecords.size();
     }
 
-    return true;
+    return Done;
   }
 
   bool DiskCache::OpenCacheDB(const fextl::string& CacheDBName, bool PreviousGeneration) {
@@ -590,40 +617,63 @@ namespace DiskCache {
     return true;
   }
 
-  IndexedDB* DiskCache::StoreToRWCacheDB(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
-                                         MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob) {
-    if (RWCacheDB->StoreCacheBlob(UniqueKey, LookupKey, Blob, IndexEntry, IndexBlob)) {
-      return RWCacheDB.get();
-    }
-    if (!RWCacheDB->Full()) {
-      return nullptr;
-    }
-
+  bool DiskCache::OpenNextRWGeneration() {
     // Another process may have started the next generation, or a later one, already.
     const auto Previous = RWGeneration;
     const uint32_t NextMin = Previous < std::numeric_limits<uint32_t>::max() ? Previous + 1 : Previous;
     const uint32_t NextGeneration = std::max(NextMin, NewestRWGeneration(RWDBBasePath));
     if (NextGeneration == Previous || !OpenRWGeneration(NextGeneration)) {
-      return nullptr;
+      return false;
     }
     if (RWGeneration >= 2) {
       PruneOldRWGenerations(RWDBBasePath, RWGeneration - 1);
+    }
+    return true;
+  }
+
+  void DiskCache::StoreToRWCacheDB(std::span<PendingStore> Stores) {
+    if (Stores.empty()) {
+      return;
+    }
+    StoreBatches.fetch_add(1, std::memory_order_release);
+
+    fextl::vector<StoreRequest> AllRequests;
+    AllRequests.reserve(Stores.size());
+    for (const auto& Store : Stores) {
+      AllRequests.push_back({.UniqueKey = &Store.UniqueKey, .LookupKey = Store.LookupKey, .Blob = *Store.BlobRef, .IndexBlob = Store.IndexBlob});
     }
 
-    if (RWCacheDB->StoreCacheBlob(UniqueKey, LookupKey, Blob, IndexEntry, IndexBlob)) {
-      return RWCacheDB.get();
+    std::span<StoreRequest> Requests = AllRequests;
+    uint32_t FullGenerations = 0;
+    while (!Requests.empty()) {
+      size_t Done = RWCacheDB->StoreCacheBlobs(Requests);
+      if (Done == 0) {
+        if (!RWCacheDB->Full()) {
+          // Locking timed out: give up on the first store only and put the rest back at the front of PendingStores.
+          PublishStores(Stores.first(1), Requests.first(1));
+          const auto Remaining = Stores.subspan(1);
+          if (!Remaining.empty()) {
+            std::lock_guard Guard(PendingStoresLock);
+            for (auto It = Remaining.rbegin(); It != Remaining.rend(); ++It) {
+              PendingStores.push_front(std::move(*It));
+            }
+          }
+          return;
+        }
+        // Another process may already have filled the generation that this opens, so try twice before giving up on a store.
+        // If opening the next generation itself failed, give up on the batch instead of retrying it for every store.
+        if (FullGenerations < 2 && OpenNextRWGeneration()) {
+          ++FullGenerations;
+          continue;
+        }
+        Done = FullGenerations < 2 ? Requests.size() : 1;
+      }
+      // Before another generation opens: that deletes the DB of the one before the previous, with the entries that refer to it.
+      PublishStores(Stores.first(Done), Requests.first(Done));
+      Stores = Stores.subspan(Done);
+      Requests = Requests.subspan(Done);
+      FullGenerations = 0;
     }
-    // The generation discovered above may already have been filled by another process.
-    if (!RWCacheDB->Full() || RWGeneration == std::numeric_limits<uint32_t>::max()) {
-      return nullptr;
-    }
-    if (!OpenRWGeneration(RWGeneration + 1)) {
-      return nullptr;
-    }
-    if (RWGeneration >= 2) {
-      PruneOldRWGenerations(RWDBBasePath, RWGeneration - 1);
-    }
-    return RWCacheDB->StoreCacheBlob(UniqueKey, LookupKey, Blob, IndexEntry, IndexBlob) ? RWCacheDB.get() : nullptr;
   }
 
   FEX_DEFAULT_VISIBILITY void SetFileMapper(FileMapperFunc Func, FileUnmapperFunc Release) {
@@ -750,9 +800,28 @@ namespace DiskCache {
     }
 
     BucketHash = {};
+    StoreBatches.store(0, std::memory_order_relaxed);
     ReadingDiskCache = false;
     WritingDiskCache = false;
     Initialized = false;
+  }
+
+  void DiskCache::Flush() {
+    if (!Writer) {
+      return;
+    }
+    auto Done = fextl::make_shared<std::atomic<bool>>(false);
+    struct BarrierWorkItem final : WorkQueueThread::WorkItem {
+      fextl::shared_ptr<std::atomic<bool>> Done;
+      explicit BarrierWorkItem(fextl::shared_ptr<std::atomic<bool>> Done)
+        : Done(std::move(Done)) {}
+      void Run() override {
+        Done->store(true, std::memory_order_release);
+        Done->notify_one();
+      }
+    };
+    Writer->QueueWork(fextl::make_unique<BarrierWorkItem>(Done));
+    Done->wait(false, std::memory_order_acquire);
   }
 
   void DiskCache::Reinit(FEXCore::Context::ContextImpl* CTX) {
@@ -770,6 +839,9 @@ namespace DiskCache {
     if (Child) {
       // The writer thread only exists in the parent, which also does the queued stores. It can't be joined here.
       (void)Writer.release();
+      // Neither the writer nor a compiling thread was in the middle of using these: see PauseBeforeFork and CompileBlock.
+      PendingStores.clear();
+      StoreBatches.store(0, std::memory_order_relaxed);
     } else if (Writer) {
       Writer->Resume();
     }
@@ -784,6 +856,8 @@ namespace DiskCache {
     }
 
     fextl::string SerializedConfig = FEXCore::Config::SerializeForCache();
+    // RDTSC shifts the counter by this number. It depends on the counter's frequency, which isn't one of the HostFeatures.
+    SerializedConfig += fextl::fmt::format("TSCScale={}", CTX->Config.TSCScale);
 
     const auto HostFeatureHash = CTX->HostFeatures.HashForCaching();
 
@@ -1449,52 +1523,64 @@ namespace DiskCache {
     return nullptr;
   }
 
-  struct DiskCache::CacheStoreWorkItem final : WorkQueueThread::WorkItem {
-    DiskCache* Self;
-    MesaFOZ::foz_payload_key UniqueKey;
-    uint64_t LookupKey;
-    fextl::shared_ptr<fextl::vector<uint8_t>> BlobRef;
-    fextl::vector<uint8_t> IndexBlob;
-    CacheStoreWorkItem(DiskCache* Self, const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey,
-                       fextl::shared_ptr<fextl::vector<uint8_t>> BlobRef, fextl::vector<uint8_t>&& IndexBlob)
-      : Self(Self)
-      , UniqueKey(UniqueKey)
-      , LookupKey(LookupKey)
-      , BlobRef(std::move(BlobRef))
-      , IndexBlob(std::move(IndexBlob)) {}
-    void Run() override {
-      const std::span<const uint8_t> Blob = *BlobRef;
-      struct MesaFOZ::mesa_index_db_file_entry IndexHeader;
-      IndexedDB* DB = Self->StoreToRWCacheDB(UniqueKey, LookupKey, Blob, IndexHeader, IndexBlob);
+  void DiskCache::PublishStores(std::span<PendingStore> Stores, std::span<const StoreRequest> Requests) {
+    bool AddedToLRU = false;
+    {
+      std::lock_guard Guard(IndexLock);
+      for (size_t i = 0; i < Stores.size(); ++i) {
+        const auto& Store = Stores[i];
+        const auto& Request = Requests[i];
+        const uint64_t BlobSize = Request.Blob.size();
+        const auto* IndexAfterHeader = reinterpret_cast<const IndexExtraBlobHeader*>(Store.IndexBlob.data());
 
-      const bool KeepEntryInMemory = Blob.size() <= Self->MemoryLRUMaxSize;
-      const IndexExtraBlobHeader* IndexAfterHeader = reinterpret_cast<const IndexExtraBlobHeader*>(IndexBlob.data());
-
-      bool AddedToLRU = false;
-      {
-        std::lock_guard Guard(Self->IndexLock);
-        auto IndexEntry = Self->LookupLocked(LookupKey, IndexAfterHeader->GuestHash, IndexAfterHeader->GuestFootprint);
+        auto IndexEntry = LookupLocked(Store.LookupKey, IndexAfterHeader->GuestHash, IndexAfterHeader->GuestFootprint);
         LOGMAN_THROW_A_FMT(IndexEntry != nullptr, "Stored Index entry not found?");
-        if (IndexEntry) {
-          if (DB) {
-            IndexEntry->DB = DB;
-            IndexEntry->Offset = IndexHeader.cache_db_file_offset;
-          }
-          if (!KeepEntryInMemory) {
-            IndexEntry->MemoryBlob.reset();
-          } else if (!IndexEntry->LRUEntry) {
-            std::lock_guard LRUGuard(Self->MemoryLRULock);
-            Self->MemoryLRU.push_front({LookupKey, IndexAfterHeader->GuestHash, IndexAfterHeader->GuestFootprint, (uint32_t)Blob.size()});
-            IndexEntry->LRUEntry = Self->MemoryLRU.begin();
-            Self->MemoryLRUCurrentSize += Blob.size();
-            AddedToLRU = true;
-          }
+        if (!IndexEntry) {
+          continue;
+        }
+        if (Request.Stored) {
+          IndexEntry->DB = RWCacheDB.get();
+          IndexEntry->Offset = Request.IndexEntry.cache_db_file_offset;
+        }
+        if (BlobSize > MemoryLRUMaxSize) {
+          IndexEntry->MemoryBlob.reset();
+        } else if (!IndexEntry->LRUEntry) {
+          std::lock_guard LRUGuard(MemoryLRULock);
+          MemoryLRU.push_front({Store.LookupKey, IndexAfterHeader->GuestHash, IndexAfterHeader->GuestFootprint, (uint32_t)BlobSize});
+          IndexEntry->LRUEntry = MemoryLRU.begin();
+          MemoryLRUCurrentSize += BlobSize;
+          AddedToLRU = true;
         }
       }
+    }
 
-      if (AddedToLRU) {
-        // Already on the writer. Shutdown may have reset Self->Writer while draining these stores.
-        PruneMemoryLRUWorkItem {Self}.Run();
+    // Pruning takes a blob with another reference for one that is being read.
+    for (auto& Store : Stores) {
+      Store.BlobRef.reset();
+    }
+
+    if (AddedToLRU) {
+      // Already on the writer. Shutdown may have reset Writer while draining these stores.
+      PruneMemoryLRUWorkItem {this}.Run();
+    }
+  }
+
+  struct DiskCache::CacheStoreWorkItem final : WorkQueueThread::WorkItem {
+    DiskCache* Self;
+    CacheStoreWorkItem(DiskCache* Self)
+      : Self(Self) {}
+    void Run() override {
+      fextl::vector<PendingStore> Batch;
+      {
+        std::lock_guard Guard(Self->PendingStoresLock);
+        auto& Pending = Self->PendingStores;
+        for (size_t Size = 0; !Pending.empty() && Size < STORE_BATCH_SIZE; Pending.pop_front()) {
+          Size += Pending.front().BlobRef->size();
+          Batch.push_back(std::move(Pending.front()));
+        }
+      }
+      if (!Batch.empty()) {
+        Self->StoreToRWCacheDB(Batch);
       }
     }
   };
@@ -1822,7 +1908,11 @@ namespace DiskCache {
     memcpy(IndexBlob.data() + sizeof(IndexExtraBlobHeader), ExactGuestCodeExtents.data(), ExactGuestCodeExtents.size() * sizeof(uint32_t));
 
     // hand the rest off to the writer thread
-    Writer->QueueWork(fextl::make_unique<CacheStoreWorkItem>(this, Key, LookupKey, std::move(BlobRef), std::move(IndexBlob)));
+    {
+      std::lock_guard Guard(PendingStoresLock);
+      PendingStores.push_back({Key, LookupKey, std::move(BlobRef), std::move(IndexBlob)});
+    }
+    Writer->QueueWork(fextl::make_unique<CacheStoreWorkItem>(this));
     return true;
   }
 } // namespace DiskCache

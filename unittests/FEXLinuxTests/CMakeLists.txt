@@ -85,6 +85,11 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_HOSTFEATURES=disablerng;FEX_SOFTWARERNG=1")
     endif()
 
+    if(TEST_NAME STREQUAL "syscall_exit")
+      # The disk cache has a thread in FEX, which must not keep the process alive
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
+    endif()
+
     if(TEST_NAME STREQUAL "diskcache-gap")
       # The test needs blocks stored in the disk cache
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
@@ -101,8 +106,8 @@ function(AddTests Tests BinDirectory Bitness)
     endif()
 
     if(TEST_NAME STREQUAL "call_padding")
-      # The test reads FEX's compile count
-      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
+      # The test reads FEX's compile count. The first translation leaves the code after a call for later.
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1;FEX_HOTCOUNT=0")
     endif()
 
     if(TEST_NAME STREQUAL "seccomp_filter")
@@ -111,8 +116,8 @@ function(AddTests Tests BinDirectory Bitness)
     endif()
 
     if(TEST_NAME STREQUAL "code_buffer_reuse")
-      # The test reads FEX's compile count and translation size
-      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
+      # The test reads FEX's compile count and translation size. Only code from the second step moves to a new code buffer.
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1;FEX_HOTCOUNT=0")
     endif()
 
     if(TEST_NAME STREQUAL "smc-inline")

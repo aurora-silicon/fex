@@ -591,6 +591,10 @@ bool SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
     const auto Mask = Is64Bit ? ~0ULL : ~0U;
     auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
+    // Signals now wait until RIP and the registers fit together, see LastSyscall.
+    Frame->InSyscallInfo |= FEXCore::Core::CpuStateFrame::SYSCALL_LAST_STEP;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+
     Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = Result & Mask;
   };
 

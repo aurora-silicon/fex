@@ -68,6 +68,12 @@ void IRValidation::Run(IREmitter* IREmit) {
     }
 
     const auto BlockID = CurrentIR.GetID(BlockNode);
+    if (BlockIROp->Begin.IsInvalid() || BlockIROp->Last.IsInvalid()) {
+      // There is no code to look at.
+      HadError = true;
+      Errors << "%" << BlockID << " Is a block without a beginning or an end" << std::endl;
+      continue;
+    }
     BlockInfo* CurrentBlock = &OffsetToBlockMap.try_emplace(BlockID).first->second;
 
     // We only allow defs local to a single block, so clear live set per block
