@@ -8,7 +8,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 78
+    "BinaryCacheVersion": 86
   },
   "Comment": [
     "Verify register-only NEON codegen for 3-op/aliasing VBLENDPS 3-bit masks,",

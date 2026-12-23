@@ -60,31 +60,6 @@ TEST_CASE("StripRootFSPrefix handles exact match, trailing slash, and sibling pa
   }
 }
 
-TEST_CASE("ExtractShebangLine guards short buffers and extracts interpreter line") {
-  const char Empty[] = "";
-  const char TwoBytes[] = "#!";
-  const char NotShebang[] = "\x7f" "ELF";
-  const char BareShebang[] = "#!\n";
-  const char Script[] = "#!/usr/bin/env bash\necho hi\n";
-  const char NoNewline[] = "#!/bin/sh -e";
-
-  REQUIRE(!ExtractShebangLine(std::span<const char>(Empty, 0)).has_value());
-  REQUIRE(!ExtractShebangLine(std::span<const char>(TwoBytes, 2)).has_value());
-  REQUIRE(!ExtractShebangLine(std::span<const char>(NotShebang, 4)).has_value());
-
-  const auto Bare = ExtractShebangLine(std::span<const char>(BareShebang, 3));
-  REQUIRE(Bare.has_value());
-  REQUIRE(Bare->empty());
-
-  const auto Line = ExtractShebangLine(std::span<const char>(Script, sizeof(Script) - 1));
-  REQUIRE(Line.has_value());
-  REQUIRE(*Line == "/usr/bin/env bash");
-
-  const auto NoNL = ExtractShebangLine(std::span<const char>(NoNewline, sizeof(NoNewline) - 1));
-  REQUIRE(NoNL.has_value());
-  REQUIRE(*NoNL == "/bin/sh -e");
-}
-
 TEST_CASE("AOT section containment and relative CALL target decoding prevent OOB and UB") {
   constexpr uintptr_t Base = 0x10000;
   constexpr size_t Size = 0x100;

@@ -11,10 +11,13 @@
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/Utils/PrctlUtils.h>
 #include <FEXCore/Utils/StringUtils.h>
+#include <FEXHeaderUtils/Filesystem.h>
 
+#include <array>
 #include <charconv>
 #include <range/v3/view/split.hpp>
 #include <range/v3/view/transform.hpp>
+#include <string_view>
 
 #ifdef ARCHITECTURE_x86_64
 #include "Common/X86Features.h"
@@ -647,9 +650,22 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
 
 #ifndef _WIN32
 namespace TPIDRRO {
+  static bool HasOneNUMANode() {
+    // The nodes that can ever come online, for example "0" or "0-1". The buffer is long enough to tell the first one from the others.
+    std::array<char, 8> Nodes;
+    const auto Size = FEXCore::FileLoading::LoadFileToBuffer("/sys/devices/system/node/possible", Nodes);
+    if (Size > 0) {
+      return std::string_view {Nodes.data(), static_cast<size_t>(Size)} == "0\n";
+    }
+    // A kernel without NUMA doesn't have this folder. Without sysfs there is no answer.
+    return !FHU::Filesystem::Exists("/sys/devices/system/node") && FHU::Filesystem::Exists("/sys/devices/system/cpu");
+  }
+
   bool SupportsTPIDRRO_CPU() {
     // 1 means supports, anything else is unsupported.
-    return prctl(PR_GET_TPIDRRO_CPU, 0, 0, 0, 0) == 1;
+    // The register has only the number of the CPU, but RDPID, RDTSCP and getcpu() of the guest also give the NUMA node. Without the
+    // register they come from a system call, which knows both.
+    return prctl(PR_GET_TPIDRRO_CPU, 0, 0, 0, 0) == 1 && HasOneNUMANode();
   }
 } // namespace TPIDRRO
 #endif
