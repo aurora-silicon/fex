@@ -57,6 +57,9 @@ struct FlagInfoUnpacked {
   IROps Replacement;
   IROps ReplacementNoWrite;
 
+  // APFLG: the instruction can keep PF/AF as they are. It reads them only for that, so if nothing needs them later then it doesn't read them.
+  bool PassesPFAF;
+
   // Needs speical handling
   bool Special;
 };
@@ -65,41 +68,49 @@ struct FlagInfo {
   uint64_t Raw;
 
   static constexpr struct FlagInfo Pack(struct FlagInfoUnpacked F) {
-    uint64_t R = F.Read | (F.Write << 8) | (F.CanEliminate << 16) | (((uint64_t)F.Replacement) << 32) |
+    uint64_t R = F.Read | (F.Write << 8) | (F.CanEliminate << 16) | (F.PassesPFAF << 17) | (((uint64_t)F.Replacement) << 32) |
                  ((uint64_t)F.ReplacementNoWrite << 48) | (F.Special ? (1ull << 63) : 0);
     return {.Raw = R};
   }
 
-  bool Trivial() const {
+  constexpr bool Trivial() const {
     return Raw == 0;
   }
 
-  unsigned Read() const {
+  constexpr unsigned Read() const {
     return Bits(0, 8);
   }
 
-  unsigned Write() const {
+  constexpr unsigned Write() const {
     return Bits(8, 8);
   }
 
-  bool CanEliminate() const {
+  constexpr bool CanEliminate() const {
     return Bits(16, 1);
   }
 
-  bool Special() const {
+  constexpr bool PassesPFAF() const {
+    return Bits(17, 1);
+  }
+
+  constexpr bool Special() const {
     return Bits(63, 1);
   }
 
-  IROps Replacement() const {
+  constexpr IROps Replacement() const {
     return (IROps)Bits(32, 16);
   }
 
-  IROps ReplacementNoWrite() const {
+  constexpr IROps ReplacementNoWrite() const {
     return (IROps)Bits(48, 16);
   }
 
+  constexpr FlagInfo WithoutRead(unsigned Flags) const {
+    return {.Raw = Raw & ~uint64_t {Flags}};
+  }
+
 private:
-  unsigned Bits(unsigned Start, unsigned Count) const {
+  constexpr unsigned Bits(unsigned Start, unsigned Count) const {
     return (Raw >> Start) & ((1u << Count) - 1);
   }
 };
@@ -328,7 +339,7 @@ private:
   const bool SHA3;
   const bool AFP;
   const bool SVE256;
-  [[gnu::always_inline]] FlagInfo ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info);
+  template<bool kAPFLG>
   FlagInfo ClassifySpecial(IROp_Header* IROp);
 
   ControlFlowGraph CFG;
@@ -652,6 +663,61 @@ constexpr auto FlagInfos = [] {
   return ret;
 }();
 
+static constexpr FlagInfo ClassifyConstAPFLG(IROps Op) {
+  const FlagInfo Info = ClassifyConst(Op);
+  unsigned Read = Info.Read();
+  unsigned Write = Info.Write();
+  bool PassesPFAF = false;
+
+  if (Info.Special()) {
+    // ClassifySpecial knows about APFLG.
+    return Info;
+  }
+
+  switch (Op) {
+  case OP_CARRYINVERT:
+  case OP_ROTATEFLAGS:
+  case OP_CMPPAIRZ:
+    // RMIF/CFINV keep bits 26/27; CmpPairZ restores them.
+    return Info;
+
+  case OP_LOADNZCV: Read |= FLAG_P | FLAG_A; break;
+
+  case OP_SHIFTFLAGS:
+    // Conditionally computes PF/AF, else keeps them.
+    Read |= FLAG_P | FLAG_A;
+    Write |= FLAG_P | FLAG_A;
+    PassesPFAF = true;
+    break;
+
+  default:
+    if (Write & FLAG_NZCV) {
+      Write |= FLAG_P | FLAG_A;
+    }
+    break;
+  }
+
+  return FlagInfo::Pack({
+    .Read = Read,
+    .Write = Write,
+    .CanEliminate = Info.CanEliminate(),
+    .Replacement = Info.Replacement(),
+    .ReplacementNoWrite = Info.ReplacementNoWrite(),
+    .PassesPFAF = PassesPFAF,
+  });
+}
+
+// The same for APFLG, where every write of NZCV also writes PF/AF.
+constexpr auto FlagInfosAPFLG = [] {
+  std::array<FlagInfo, OP_LAST + 1> ret = {};
+
+  for (unsigned i = 0; i < OP_LAST; ++i) {
+    ret[i] = ClassifyConstAPFLG(IROps(i));
+  }
+
+  return ret;
+}();
+
 // What the walks over all ops need to know about an op, so that the common ones cost one load and one test.
 enum OpTrait : uint8_t {
   // FoldNegImmAddSub: an addition or subtraction.
@@ -906,59 +972,13 @@ constexpr auto OpKinds = [] {
   return Ret;
 }();
 
-FlagInfo DeadFlagCalculationEliminination::ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info) {
-  unsigned Read = Info.Read();
-  unsigned Write = Info.Write();
-
-  switch (IROp->Op) {
-  case OP_RMIFNZCV:
-  case OP_CARRYINVERT:
-  case OP_ROTATEFLAGS:
-  case OP_CMPPAIRZ:
-    // RMIF/CFINV keep bits 26/27; CmpPairZ restores them.
-    return Info;
-
-  case OP_LOADNZCV: Read |= FLAG_P | FLAG_A; break;
-
-  case OP_CONDADDNZCV:
-  case OP_CONDSUBNZCV:
-  case OP_SHIFTFLAGS:
-    // Conditionally computes PF/AF, else keeps them.
-    Read |= FLAG_P | FLAG_A;
-    Write |= FLAG_P | FLAG_A;
-    break;
-
-  default:
-    if (Write & FLAG_NZCV) {
-      Write |= FLAG_P | FLAG_A;
-    }
-    break;
-  }
-
-  if (Read == Info.Read() && Write == Info.Write()) {
-    return Info;
-  }
-
-  return FlagInfo::Pack({
-    .Read = Read,
-    .Write = Write,
-    .CanEliminate = Info.CanEliminate(),
-    .Replacement = Info.Replacement(),
-    .ReplacementNoWrite = Info.ReplacementNoWrite(),
-  });
+template<bool kAPFLG>
+FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
+  const FlagInfo Info = kAPFLG ? FlagInfosAPFLG[IROp->Op] : FlagInfos[IROp->Op];
+  return Info.Special() ? ClassifySpecial<kAPFLG>(IROp) : Info;
 }
 
 template<bool kAPFLG>
-FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
-  FlagInfo Info = FlagInfos[IROp->Op];
-  if (!Info.Special()) {
-    return kAPFLG ? ClassifyAPFLG(IROp, Info) : Info;
-  }
-
-  Info = ClassifySpecial(IROp);
-  return kAPFLG ? ClassifyAPFLG(IROp, Info) : Info;
-}
-
 FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
   switch (IROp->Op) {
   case OP_NZCVSELECT:
@@ -988,15 +1008,19 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
 
   case OP_CONDSUBNZCV:
   case OP_CONDADDNZCV: {
+    // With APFLG, conditionally computes PF/AF, else keeps them.
+    constexpr unsigned PFAF = kAPFLG ? FLAG_P | FLAG_A : 0;
     auto Op = IROp->C<IR::IROp_CondAddNZCV>();
     return FlagInfo::Pack({
-      .Read = FlagsForCondClassType(Op->Cond),
-      .Write = FLAG_NZCV,
+      .Read = FlagsForCondClassType(Op->Cond) | PFAF,
+      .Write = FLAG_NZCV | PFAF,
       .CanEliminate = true,
+      .PassesPFAF = kAPFLG,
     });
   }
 
   case OP_RMIFNZCV: {
+    // Keeps bits 26/27, so this is the same with APFLG.
     auto Op = IROp->C<IR::IROp_RmifNZCV>();
 
     static_assert(FLAG_N == (1 << 3), "rmif mask lines up with our bits");
@@ -1037,6 +1061,10 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
 
     if (Op->Flags & (1u << X86State::RFLAG_AF_RAW_LOC)) {
       Flags |= FLAG_A;
+    }
+
+    if (kAPFLG && (Flags & FLAG_NZCV)) {
+      Flags |= FLAG_P | FLAG_A;
     }
 
     // The mental model of InvalidateFlags is writing undefined values to all
@@ -3608,14 +3636,9 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
       // APFLG: these keep PF/AF when their condition fails, and PF/AF feed
       // only their own PF/AF, so they read PF/AF only if those are needed later.
-      if (kAPFLG && !(FlagsRead & (FLAG_P | FLAG_A)) && (IROp->Op == OP_CONDADDNZCV || IROp->Op == OP_CONDSUBNZCV || IROp->Op == OP_SHIFTFLAGS)) {
-        Info = FlagInfo::Pack({
-          .Read = Info.Read() & ~(FLAG_P | FLAG_A),
-          .Write = Info.Write(),
-          .CanEliminate = Info.CanEliminate(),
-          .Replacement = Info.Replacement(),
-          .ReplacementNoWrite = Info.ReplacementNoWrite(),
-        });
+      // Few ops do that, so ask for it first.
+      if (kAPFLG && Info.PassesPFAF() && !(FlagsRead & (FLAG_P | FLAG_A))) {
+        Info = Info.WithoutRead(FLAG_P | FLAG_A);
       }
 
       // APFLG: a LoadNZCV whose sole live user is an immediate BFE extracting
