@@ -10,6 +10,7 @@
 #include "FEXCore/Core/HostFeatures.h"
 #include "Interface/Core/Addressing.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -103,6 +104,7 @@ public:
   void clear() {
     buffer.fill({StackSlot::UNUSED, T::Invalid});
     TopOffset = 0;
+    Freed = false;
   }
 
   void dump() const {
@@ -121,6 +123,13 @@ public:
 
   void setTagInvalid(size_t Index) {
     buffer[Index].Type = StackSlot::INVALID;
+    Freed = true;
+  }
+
+  // Does the real stack differ? Popped values don't count, as almost always the register was empty before the push. If it wasn't, TopOffset
+  // shows it, unless FDECSTP goes back to it.
+  bool hasChanges() const {
+    return TopOffset != 0 || Freed || getValidMask() != 0;
   }
 
   // Returns a mask to set in AbridgedTagWord
@@ -147,6 +156,8 @@ public:
 
 private:
   std::array<StackSlotEntry, size> buffer {};
+  // An instruction like FFREE has emptied a register.
+  bool Freed = false;
 };
 
 class X87StackOptimization final : public Pass {
@@ -337,6 +348,12 @@ private:
   std::array<bool, 8> FlushValuesPending {};
   bool FlushValidPending = false;
   void FlushCachedRegs();
+
+  // Is there anything that the end of the block still has to store?
+  bool HasPendingState() const {
+    return StackData.hasChanges() || FlushTopPending || FlushValidPending ||
+           std::ranges::any_of(FlushValuesPending, [](bool Pending) { return Pending; });
+  }
 
   Ref GetFTW();
 
@@ -613,7 +630,8 @@ void X87StackOptimization::FlushCachedRegs() {
   for (size_t i = 0; i < FlushValuesPending.size(); i++) {
     if (FlushValuesPending[i]) {
       OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(i);
-      IREmit->_StoreMemFPR(Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::SXTX, 1);
+      IREmit->_StoreMem(RegClass::FPR, Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size,
+                        MemOffsetType::SXTX, 1, true);
       // store
       FlushValuesPending[i] = false;
     }
@@ -750,6 +768,10 @@ void X87StackOptimization::Run(IREmitter* Emit) {
           SynchronizeStackValues();
           FlushCachedRegs();
           Reset();
+        } else if (IROp->Op == OP_GUESTOPCODE && HasPendingState()) {
+          auto* Op = IROp->CW<IROp_GuestOpcode>();
+          Op->PendingState = !Op->LeaveAtOnce;
+          HeaderOp->HasPendingState |= Op->PendingState;
         }
         continue;
       }

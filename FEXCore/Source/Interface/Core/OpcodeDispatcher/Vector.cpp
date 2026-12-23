@@ -3275,6 +3275,7 @@ void OpDispatchBuilder::AVXVFCMPOp(OpcodeArgs, IR::OpSize ElementSize) {
 }
 
 void OpDispatchBuilder::FXSaveOp(OpcodeArgs) {
+  LeaveBlockAtOnce();
   Ref Mem = MakeSegmentAddress(Op, Op->Dest);
 
   SaveX87State(Op, Mem);
@@ -3300,6 +3301,8 @@ void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
   //       for features that are in the lower 32 bits, so EAX only is sufficient.
   const auto OpSize = GetGPROpSize();
 
+  // This doesn't need LeaveBlockAtOnce. All stores are in IR blocks that begin in here. The jumps to them have written earlier state to the
+  // context, and the first store in each marks the instruction again, without PendingState.
   const auto StoreIfFlagSet = [this, OpSize](uint32_t BitIndex, auto fn, uint32_t FieldSize = 1) {
     Ref Mask = LoadGPRRegister(X86State::REG_RAX);
     Ref BitFlag = _Bfe(OpSize, FieldSize, BitIndex, Mask);
