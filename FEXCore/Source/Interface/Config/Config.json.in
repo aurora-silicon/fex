@@ -18,6 +18,18 @@
           "Maximum number of instruction to store in a block"
         ]
       },
+      "HotCount": {
+        "Type": "int32",
+        "Default": "FEXCore::Config::DEFAULT_HOT_COUNT",
+        "TextDefault": "300, or 0 on Windows for now",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Translates new code in two steps, which makes programs start faster: first only the block that runs next.",
+          "Once a block was entered this many times, it is translated again, together with the function around it.",
+          "0 turns this off. Then everything that new code can reach is translated at once.",
+          "That is always done for code that the disk cache can store, and once a process has translated a lot of new code."
+        ]
+      },
       "EnableCodeCachingWIP": {
         "Type": "bool",
         "Default": "false",

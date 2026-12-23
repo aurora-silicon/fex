@@ -378,7 +378,10 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
       const uint8_t BaseREX = (DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B) != 0 ? 1 : 0;
 
       Operand->Data.SIB.Index = MapModRMToReg(IndexREX, SIB.index, false, false, IsIndexVector, false, InvalidSIBIndex);
-      Operand->Data.SIB.Base = MapModRMToReg(BaseREX, SIB.base, false, false, false, false, ModRM.mod == 0 ? 0b101 : 16);
+      // With mod = 0, base = 0b101 means that there is no base register, only an index and a 32-bit displacement.
+      // The CPU doesn't decode REX.B or VEX.B for that, so it isn't R13 either. See "Special Cases of REX Encodings" in the SDM.
+      Operand->Data.SIB.Base =
+        ModRM.mod == 0 && SIB.base == 0b101 ? FEXCore::X86State::REG_INVALID : MapModRMToReg(BaseREX, SIB.base, false, false, false, false);
     }
 
     LOGMAN_THROW_A_FMT(Displacement <= 4, "Number of bytes should be <= 4 for literal src");
@@ -1765,7 +1768,6 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     RecordCodePage(LeafPages[i]);
   }
 
-  constexpr uint64_t MAX_FORWARD_BRANCH_DIST = FEXCore::Utils::FEX_PAGE_SIZE * 4;
   Leaf.IsDiskCacheWindowed = (TargetRIP >= EntryPoint && TargetRIP + Leaf.Size <= EntryPoint + MAX_FORWARD_BRANCH_DIST);
   if (Leaf.IsDiskCacheWindowed) {
     DecodedMaxAddress = std::max(DecodedMaxAddress, TargetRIP + Leaf.Size);
@@ -1785,7 +1787,6 @@ bool Decoder::IsValidMultiblockTarget(uint64_t TargetRIP) const {
   // If the target RIP is x86 code within the symbol ranges then we are golden
   // Forbid distant branches to have the cost code better match the guest code layout, avoiding massive (range-wise) code
   // blocks in highly fragmented guest code. Such branches are often not-taken branches to garbage in obfuscated code.
-  constexpr uint64_t MAX_FORWARD_BRANCH_DIST = FEXCore::Utils::FEX_PAGE_SIZE * 4;
   const uint64_t InstEnd = DecodeInst->PC + DecodeInst->InstSize;
   bool Valid = TargetRIP >= EntryPoint && TargetRIP < std::min(InstEnd + MAX_FORWARD_BRANCH_DIST, SectionMaxAddress);
 #ifdef ARCHITECTURE_arm64ec
@@ -1802,6 +1803,10 @@ void Decoder::AddJumpTableTargets() {
   // What this finds is only a hint. The cases become entry points, and the jump still loads its target from guest memory and looks
   // it up, so a table that changes or was misread is harmless. The code of each case belongs to the multiblock like any other block,
   // and is protected and invalidated the same way.
+  if (Kind == UnitKind::Counted) {
+    // Only has the block with the jump. The second step finds the cases.
+    return;
+  }
   if (CTX->GetCodeCache().IsGeneratingCache || Relocations || (ExecutableRangeWritable && CTX->AreMonoHacksActive())) {
     // The table may not be mapped where the code expects it, or it changes all the time.
     return;
@@ -1939,10 +1944,11 @@ void Decoder::AddJumpTableTargets() {
     *It = Seen;
   }
 
-  // Most switches run once or never, so wait until several cases were entered. Not with the disk cache: there every case is only
-  // translated once for all runs, and a function that is loaded from it doesn't get here to add its switches to the profile. Nor where
-  // this code can't be replaced later: in a code cache for other runs, and without SMC checks, which also turn off the invalidation.
-  const bool FollowNow = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache() ||
+  // Most switches run once or never, so wait until several cases were entered. Not in the second step, as this code runs often. Not with
+  // the disk cache: there every case is only translated once for all runs, and a function that is loaded from it doesn't get here to add
+  // its switches to the profile. Nor where this code can't be replaced later: in a code cache for other runs, and without SMC checks,
+  // which also turn off the invalidation.
+  const bool FollowNow = Kind == UnitKind::Hot || CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache() ||
                          CTX->GetCodeCache().IsGeneratingCache || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_NONE;
   const auto SwitchState = FollowNow ? SwitchProfile::State::Hot : CTX->SwitchProfile.Find(Table);
   if (SwitchState == SwitchProfile::State::Cold) {
@@ -2026,6 +2032,11 @@ void Decoder::BranchTargetInMultiblockRange() {
       // Mono generated code often contains noreturn calls with garbage following them, and calls are always backpatched
       // after CIL compilation leading to n recompiles for a multiblock with n calls. Choose to minimize stutters over
       // raw performance and disable tracking past calls for mono generated code.
+      return;
+    }
+
+    if (Kind == UnitKind::Counted) {
+      AddBranchTarget(InstEnd);
       return;
     }
 
@@ -2117,7 +2128,8 @@ void Decoder::BranchTargetInMultiblockRange() {
     AddBranchTarget(InstEnd);
   }
 
-  if (IsValidMultiblockTarget(TargetRIP)) {
+  // How far a counted unit can go back depends on where its function starts, see ForEachSuccessor.
+  if (Kind == UnitKind::Counted || IsValidMultiblockTarget(TargetRIP)) {
     // Update our conditional branch ranges before we return
     if (Conditional) {
       MaxCondBranchForward = std::max(MaxCondBranchForward, TargetRIP);
@@ -2224,6 +2236,14 @@ bool Decoder::InstCanContinue() const {
 }
 
 void Decoder::AddBranchTarget(uint64_t Target) {
+  if (Kind == UnitKind::Counted) {
+    // Every branch leaves the unit. Only keep where to.
+    if (NumSuccessors < Successors.size()) {
+      Successors[NumSuccessors++] = Target;
+    }
+    return;
+  }
+
   if (VisitedBlocks.contains(Target)) {
     return;
   }
@@ -2489,8 +2509,7 @@ void Decoder::PruneInlinedBranchDataMasks() {
 
 void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
-  const bool DiskCacheActive = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
-  const bool WantsDataMasks = DiskCacheActive && (IsFileBacked || CTX->DiskCache.IsAnonCachingEnabled());
+  const bool WantsDataMasks = CTX->DiskCache.CanHaveBlock(IsFileBacked);
   const bool CanDedupBlock = !WantsDataMasks && (IsFileBacked ? !CTX->RequiresRelocatableConstants() : !CTX->CodeCache.IsGeneratingCache);
 
   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
@@ -2503,7 +2522,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       // Leave code that is already translated as an exit, which block linking turns into a branch to that translation. Decoding it
       // again would translate it twice: a branch back into a large multiblock would translate everything after it once more.
       // The code caches need multiblocks that do not depend on what else ran before, so they keep decoding.
-      if (!EntryBlock && CanDedupBlock && Thread->LookupCache->FindBlock(Thread, RIPToDecode)) {
+      // Code that counts how often it runs doesn't matter here, as it runs only a few times.
+      if (!EntryBlock && CanDedupBlock &&
+          (CTX->Config.HotCount() > 0 ? Thread->LookupCache->HasFinalBlock(RIPToDecode) : Thread->LookupCache->FindBlock(Thread, RIPToDecode) != 0)) {
         Paused = false;
         continue;
       }
@@ -2589,8 +2610,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       DecodedMinAddress = std::min(DecodedMinAddress, OpAddress);
       DecodedMaxAddress = std::max(DecodedMaxAddress, OpEndAddress);
 
-      if (OpEndAddress > NextBlockStartAddress) {
-        // This instruction would overlap with another so skip adding it to the multiblock
+      if (OpEndAddress > NextBlockStartAddress && !(EntryBlock && EraseBlock)) {
+        // This instruction would overlap with another so skip adding it to the multiblock. The first one of the unit has to stay, though:
+        // the second entry can be inside of it, and nothing can be translated without the entry block.
         break;
       }
 
@@ -2781,9 +2803,12 @@ void Decoder::RecordCodePage(uint64_t Page) {
 }
 
 void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool Protect,
-                                             bool IsFileBacked) {
+                                             bool IsFileBacked, UnitKind Kind, uint64_t SecondEntry) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
   this->IsFileBacked = IsFileBacked;
+  this->Kind = Kind;
+  this->SecondEntry = SecondEntry;
+  NumSuccessors = 0;
   AllowTinyLeafInlining = true;
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.HasNonDiskCacheableInline = false;
@@ -2836,6 +2861,11 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
 
   // Entry is a jump target
   BlocksToDecode.Reset(PC);
+  if (SecondEntry) {
+    LOGMAN_THROW_A_FMT(SecondEntry > PC, "A unit starts at its lowest address");
+    BlocksToDecode.insert(SecondEntry);
+    BlockInfo.EntryPoints.emplace(SecondEntry);
+  }
 
   ProtectCodePages = Protect;
   BlockInfo.CodePages.clear();

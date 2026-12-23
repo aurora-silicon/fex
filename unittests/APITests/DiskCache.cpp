@@ -3,6 +3,7 @@
 #include "Interface/Context/Context.h"
 #include "Interface/Core/DiskCache.h"
 #include "Interface/Core/Frontend.h"
+#include "Interface/Core/LookupCache.h"
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/ThreadManager.h"
@@ -49,6 +50,9 @@
 #include <xxhash.h>
 
 namespace {
+#define CONFIG_AFFECTSCODEGEN
+#include <FEXCore/Config/ConfigOptions.inl>
+
 class EmptyLayer final : public FEXCore::Config::Layer {
 public:
   EmptyLayer()
@@ -524,6 +528,92 @@ TEST_CASE("DiskCache - a read-only cache evicts old memory hits without a writer
     CHECK(P.Hits(Blocks - 1));
     CHECK_FALSE(P.Hits(0));
   }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - every option that changes code changes the key") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+
+  struct CodeOption {
+    FEXCore::Config::ConfigOption Option;
+    std::string Name;
+    std::string Value;
+    std::string OtherValue;
+  };
+  std::vector<CodeOption> Options;
+  const auto Add = [&](FEXCore::Config::ConfigOption Option, const char* Name, std::string Value, std::string OtherValue) {
+    if (Config_AffectsCodeGen[FEXCore::ToUnderlying(Option)]) {
+      Options.push_back({Option, Name, std::move(Value), std::move(OtherValue)});
+    }
+  };
+#define OPT_BASE(type, group, enum, json, default)                                            \
+  Add(FEXCore::Config::CONFIG_##enum, #json, std::to_string(FEXCore::Config::Get_##enum()()), \
+      std::to_string(FEXCore::Config::Get_##enum()() ^ 1));
+#define OPT_STR(group, enum, json, default)                                                                    \
+  Add(FEXCore::Config::CONFIG_##enum, #json, std::string {std::string_view {FEXCore::Config::Get_##enum()()}}, \
+      std::string {std::string_view {FEXCore::Config::Get_##enum()()}} + "x");
+// SerializeForCache() doesn't compile if one of these changes code.
+#define OPT_STRARRAY(group, enum, json, default)
+#include <FEXCore/Config/ConfigValues.inl>
+
+  // One of each type
+  for (const auto* Name : {"Multiblock", "SMCChecks", "MaxInst", "JITFeatures", "ExtendedVolatileMetadata"}) {
+    CHECK(std::ranges::count(Options, Name, &CodeOption::Name) == 1);
+  }
+
+  const auto Key = FEXCore::Config::SerializeForCache();
+  for (const auto& [Option, Name, Value, OtherValue] : Options) {
+    INFO(Name << "=" << OtherValue);
+    FEXCore::Config::Set(Option, OtherValue);
+    CHECK(FEXCore::Config::SerializeForCache() != Key);
+
+    FEXCore::Config::Set(Option, Value);
+    REQUIRE(FEXCore::Config::SerializeForCache() == Key);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code for other JIT features has a cache of its own") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+  }
+  {
+    Process P;
+    CHECK(P.Hits(0));
+    P.Compile(1);
+  }
+  CHECK(CacheFiles(Dir).size() == 1);
+
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_JITFEATURES, std::to_string(FEXCore::ToUnderlying(FEXCore::Config::JITFeatures::ENABLEX87FIP)));
+  {
+    Process P;
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(0);
+  }
+  CHECK(CacheFiles(Dir).size() == 2);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code for another TSC scale has a cache of its own") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+
+    // As if the counter had half the frequency
+    ++P.Impl->Config.TSCScale;
+    P.Reopen();
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(1);
+  }
+  CHECK(CacheFiles(Dir).size() == 2);
   FEXCore::Config::Shutdown();
 }
 
@@ -1091,6 +1181,257 @@ TEST_CASE("DiskCache - replay tracks exactly the guest pages and bytes covered b
     Check(PageSize - 6, 6, 0, OnePage);
     Check(PageSize - 3, 6, 0, BothPages);
     Check(0, 2 * PageSize + 6, 2 * PageSize, SparsePages);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a batch writes the same files as one store at a time") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 20);
+  {
+    using namespace FEXCore::DiskCache;
+    constexpr size_t Count = 50;
+    fextl::vector<MesaFOZ::foz_payload_key> Keys(Count);
+    fextl::vector<fextl::vector<uint8_t>> Blobs, IndexBlobs;
+    fextl::vector<StoreRequest> Requests;
+    for (size_t i = 0; i < Count; ++i) {
+      memset(Keys[i].bytes, 0, sizeof(Keys[i].bytes));
+      memcpy(Keys[i].bytes, std::to_string(10'000 + i).c_str(), 5);
+      Blobs.emplace_back(1 + i * 97, uint8_t(i));
+      IndexBlobs.emplace_back(32 + (i % 3) * 8, uint8_t(~i));
+    }
+    for (size_t i = 0; i < Count; ++i) {
+      Requests.push_back({.UniqueKey = &Keys[i], .LookupKey = i, .Blob = Blobs[i], .IndexBlob = IndexBlobs[i]});
+    }
+
+    const auto Open = [&](IndexedDB& DB, const char* Name) {
+      REQUIRE(DB.Open((Dir.Path / Name).string().c_str(), false));
+    };
+    const auto Content = [&](const char* Name) {
+      std::ifstream In(Dir.Path / Name, std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(In), {});
+    };
+    IndexedDB Single, Batch;
+    Open(Single, "Single");
+    Open(Batch, "Batch");
+    fextl::vector<MesaFOZ::mesa_index_db_file_entry> Entries(Count);
+    for (size_t i = 0; i < Count; ++i) {
+      REQUIRE(Single.StoreCacheBlob(Keys[i], i, Blobs[i], Entries[i], IndexBlobs[i]));
+    }
+    // The second batch starts where the first one ended.
+    const std::span<StoreRequest> All = Requests;
+    REQUIRE(Batch.StoreCacheBlobs(All.first(20)) == 20);
+    REQUIRE(Batch.StoreCacheBlobs(All.subspan(20)) == Count - 20);
+
+    for (size_t i = 0; i < Count; ++i) {
+      INFO("Request " << i);
+      CHECK(Requests[i].Stored);
+      CHECK(memcmp(&Requests[i].IndexEntry, &Entries[i], sizeof(Entries[i])) == 0);
+      fextl::vector<uint8_t> Copy(Blobs[i].size());
+      REQUIRE(Batch.ReadCacheBlob(Requests[i].IndexEntry.cache_db_file_offset, Copy));
+      CHECK(Copy == Blobs[i]);
+    }
+    CHECK(Content("Single.foz") == Content("Batch.foz"));
+    CHECK(Content("Single_idx.foz") == Content("Batch_idx.foz"));
+    CHECK(Content("Batch.foz").size() > Count * 97);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a batch stops where the file is full and passes over blobs that never fit") {
+  TempDir Dir;
+  SetupConfig(Dir, 16 * 1024);
+  {
+    using namespace FEXCore::DiskCache;
+    IndexedDB DB;
+    REQUIRE(DB.Open((Dir.Path / "Batch").string().c_str(), false));
+    MesaFOZ::foz_payload_key Key {};
+    memcpy(Key.bytes, "0123456789abcdef0123456789abcdef", 32);
+    const fextl::vector<uint8_t> Blob(1000), Huge(16 * 1024), IndexBlob(32);
+    fextl::vector<StoreRequest> Requests(30, {.UniqueKey = &Key, .LookupKey = 1, .Blob = Blob, .IndexBlob = IndexBlob});
+    Requests[0].Blob = Requests[3].Blob = Huge;
+
+    constexpr size_t Fit = (16 * 1024 - 16) / (1000 + 56);
+    REQUIRE(DB.StoreCacheBlobs(Requests) == Fit + 2);
+    CHECK(DB.Full());
+    for (size_t i = 0; i < Requests.size(); ++i) {
+      INFO("Request " << i);
+      CHECK(Requests[i].Stored == (i != 0 && i != 3 && i < Fit + 2));
+    }
+    CHECK(std::filesystem::file_size(Dir.Path / "Batch.foz") == 16 + Fit * (1000 + 56));
+
+    // Nothing is stored in a full file, nor written to it.
+    CHECK(DB.StoreCacheBlobs(std::span {Requests}.subspan(Fit + 2)) == 0);
+    CHECK(std::filesystem::file_size(Dir.Path / "Batch.foz") == 16 + Fit * (1000 + 56));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - one batch can fill several generations") {
+  TempDir Dir;
+  SetupConfig(Dir, 8 * 1024);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  MapCacheFiles Mappings;
+  {
+    Process P;
+    constexpr uint32_t Blocks = Process::CodeSize / Process::BlockStride;
+    // Hold the writer back, so that it finds all stores waiting.
+    P.CTX->PauseBeforeFork();
+    for (uint32_t Index = 0; Index < Blocks; ++Index) {
+      P.Compile(Index);
+    }
+    // They hit before they are on disk.
+    CHECK(P.Hits(0));
+    CHECK(P.Hits(Blocks - 1));
+    P.CTX->ResumeAfterFork(false);
+    P.Impl->DiskCache.Flush();
+
+    const uint64_t Batches = P.Impl->DiskCache.GetStoreBatchCount();
+    CHECK(Batches > 0);
+    CHECK(Batches < Blocks / 16);
+
+    // Generation 0 is gone; surviving hits must read from the published DB and offset in memory.
+    CHECK_FALSE(P.Hits(0));
+    CHECK(MapCacheFiles::Live == 2);
+    CHECK(MapCacheFiles::Peak == 3);
+    std::vector<std::optional<std::vector<uint8_t>>> BeforeReopen(Blocks);
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      for (uint32_t Index = 0; Index < Blocks; ++Index) {
+        if (const auto Hit = P.LookupLocked(Index)) {
+          BeforeReopen[Index].emplace(Hit->HostCode.begin(), Hit->HostCode.end());
+        }
+      }
+    }
+
+    P.Reopen();
+
+    CHECK(MapCacheFiles::Live == 2);
+    CHECK(MapCacheFiles::Peak == 3);
+    CHECK(CacheFiles(Dir).size() == 2);
+    uint32_t FirstHit = 0;
+    while (FirstHit < Blocks && !P.Hits(FirstHit)) {
+      ++FirstHit;
+    }
+    CHECK(FirstHit > 0);
+    REQUIRE(FirstHit < Blocks);
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      for (uint32_t Index = 0; Index < Blocks; ++Index) {
+        const auto Hit = P.LookupLocked(Index);
+        if (Index < FirstHit) {
+          CHECK_FALSE(Hit);
+          CHECK_FALSE(BeforeReopen[Index]);
+        } else {
+          REQUIRE(Hit);
+          REQUIRE(BeforeReopen[Index]);
+          CHECK(std::ranges::equal(*BeforeReopen[Index], Hit->HostCode));
+        }
+      }
+    }
+  }
+  CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a file lock timeout drops only the first store and requeues the rest") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto CachePath = BucketDir(Dir) / *Files.begin();
+
+    // Declared after Process so it unlocks before ~Process joins the writer even if an assertion fails.
+    FEXCore::File::File Locker(CachePath.c_str(), FEXCore::File::FileModes::READ | FEXCore::File::FileModes::WRITE, false);
+    REQUIRE(Locker.IsValid());
+    REQUIRE(Locker.Lock(1000));
+
+    constexpr uint32_t Count = 8;
+    P.CTX->PauseBeforeFork();
+    for (uint32_t Index = 0; Index < Count; ++Index) {
+      P.Compile(Index);
+    }
+    CHECK(P.Hits(0));
+    CHECK(P.Hits(Count - 1));
+    P.CTX->ResumeAfterFork(false);
+
+    // Wait until batch 1 starts, then pause so batch 2 cannot run until we release the lock.
+    for (int Try = 0; Try < 500 && P.Impl->DiskCache.GetStoreBatchCount() == 0; ++Try) {
+      std::this_thread::sleep_for(std::chrono::milliseconds {5});
+    }
+    REQUIRE(P.Impl->DiskCache.GetStoreBatchCount() == 1);
+
+    P.CTX->PauseBeforeFork();
+    CHECK_FALSE(P.Hits(0));
+    CHECK(P.Hits(1));
+    CHECK(P.Hits(Count - 1));
+    REQUIRE(Locker.Unlock());
+    P.CTX->ResumeAfterFork(false);
+
+    P.Impl->DiskCache.Flush();
+    CHECK(P.Impl->DiskCache.GetStoreBatchCount() == 2);
+    CHECK_FALSE(P.Hits(0));
+    for (uint32_t Index = 1; Index < Count; ++Index) {
+      CHECK(P.Hits(Index));
+    }
+
+    P.Reopen();
+    CHECK_FALSE(P.Hits(0));
+    for (uint32_t Index = 1; Index < Count; ++Index) {
+      CHECK(P.Hits(Index));
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - failing to open the next generation drops the batch without retrying each store") {
+  TempDir Dir;
+  constexpr uint64_t Limit = 8 * 1024;
+  SetupConfig(Dir, Limit);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, "0");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    const auto Bucket = BucketDir(Dir);
+    const auto Gen0Path = Bucket / *Files.begin();
+    const auto Gen1Path = Bucket / (Gen0Path.stem().string() + ".1.foz");
+    std::filesystem::resize_file(Gen0Path, Limit);
+
+    // Hold the lock on an empty generation 1 file so FOZFile::Open hits its 100 ms open lock timeout.
+    FEXCore::File::File Locker(Gen1Path.c_str(),
+                               FEXCore::File::FileModes::READ | FEXCore::File::FileModes::WRITE | FEXCore::File::FileModes::CREATE, false);
+    REQUIRE(Locker.IsValid());
+    REQUIRE(Locker.Lock(1000));
+
+    constexpr uint32_t Count = 32;
+    P.CTX->PauseBeforeFork();
+    for (uint32_t Index = 0; Index < Count; ++Index) {
+      P.Compile(Index);
+    }
+    const auto Start = std::chrono::steady_clock::now();
+    P.CTX->ResumeAfterFork(false);
+    P.Impl->DiskCache.Flush();
+    const auto ElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - Start).count();
+
+    // One failed open takes ~100 ms; retrying for each of the 32 stores would take >= 3200 ms.
+    CHECK(ElapsedMs < 2000);
+    CHECK(P.Impl->DiskCache.GetStoreBatchCount() == 1);
+    for (uint32_t Index = 0; Index < Count; ++Index) {
+      CHECK_FALSE(P.Hits(Index));
+    }
+
+    // Once generation 1 can open, subsequent stores advance and persist normally.
+    REQUIRE(Locker.Unlock());
+    P.Compile(Count);
+    P.Impl->DiskCache.Flush();
+    P.Reopen();
+    CHECK(P.Hits(Count));
   }
   FEXCore::Config::Shutdown();
 }
@@ -1905,6 +2246,37 @@ TEST_CASE("DiskCache - a fork that has to retry its locks does not let another s
     Fork.join();
     CHECK(Mapper.OpensMoreThan(Opens));
     P.CTX->DestroyThread(ForkThread);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code that the cache can store is translated as a whole at once") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "30");
+  const auto Counts = [](Process& P, uint32_t Index) {
+    return P.Thread->LookupCache->FindSharedBlock(P.RIP(Index)).Counted;
+  };
+  {
+    Process P;
+    P.Compile(0);
+    CHECK_FALSE(Counts(P, 0));
+    P.Reopen();
+    CHECK(P.Hits(0));
+  }
+  {
+    // The next start has nothing to translate.
+    Process P;
+    P.Compile(0);
+    CHECK_FALSE(Counts(P, 0));
+  }
+  {
+    // The cache leaves out code that isn't from a file, so that starts with a unit that counts its entries.
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEANONCACHING, "0");
+    Process P;
+    P.Compile(0);
+    CHECK(Counts(P, 0));
   }
   FEXCore::Config::Shutdown();
 }

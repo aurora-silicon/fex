@@ -313,6 +313,7 @@ private:
   template<bool kAPFLG>
   void NarrowAddToSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+  void SetFloatFlagsAfterBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode, uint32_t TrueFlags, uint32_t FalseFlags);
   template<bool kAPFLG>
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
@@ -667,6 +668,9 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
       .Write = FLAG_NZCV,
       .CanEliminate = true,
     });
+
+  // Can leave the unit
+  case OP_VALIDATECODE: return FlagInfo::Pack({.Read = FLAG_ALL});
 
   case OP_LOADPF: return FlagInfo::Pack({.Read = FLAG_P});
   case OP_LOADAF: return FlagInfo::Pack({.Read = FLAG_A});
@@ -1283,13 +1287,12 @@ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
   // E would be "equal or unordered", no condition code.
   // G would be "greater than or less than", no condition code.
   //
-  // SF/OF conditions are trivial and therefore shouldn't actually be generated
+  // SF and OF are 0 after a compare. So LE would be ZF, the same as E.
   switch (X86) {
   case CondClass::UGE /* A  */: return CondClass::FGE /* GE */;
   case CondClass::UGT /* AE */: return CondClass::FGT /* GT */;
   case CondClass::ULT /* B  */: return CondClass::SLT /* LT */;
   case CondClass::ULE /* BE */: return CondClass::SLE /* LE */;
-  case CondClass::SLE /* LE */: return CondClass::SLE /* LE */;
   default: return CondClass::AL;
   }
 }
@@ -2010,6 +2013,103 @@ void DeadFlagCalculationEliminination::SinkCarryInvert(IREmitter* IREmit, IRList
   }
 }
 
+// Compilers schedule register copies and arithmetic between a floating-point compare and its branch. AXFLAG can go if they leave
+// the flags alone. They must not fault either, because the guest would see the flags as they are without AXFLAG.
+//
+// Finds AXFLAG from Wrap on backwards. With StoreAPFLG, PF and AF may be stored once in between, and that is returned as well.
+static Ref FindAXFlag(const IRListView& CurrentIR, OrderedNodeWrapper Wrap, Ref* StoreAPFLG = nullptr) {
+  constexpr uint32_t MaxAXFlagDistance = 16;
+  for (uint32_t i = 0; i < MaxAXFlagDistance; ++i) {
+    Ref Node = CurrentIR.GetNode(Wrap);
+    const auto Op = CurrentIR.GetOp<IR::IROp_Header>(Node)->Op;
+    if (Op == OP_AXFLAG) {
+      return Node;
+    }
+    if (Op == OP_STOREAPFLG && StoreAPFLG && !*StoreAPFLG) {
+      *StoreAPFLG = Node;
+    } else if (Op != OP_GUESTOPCODE || !StoreAPFLG) {
+      const bool WritesOnlyPFAF = Op == OP_STOREPF || Op == OP_STOREAF || Op == OP_INVALIDATEFLAGS;
+      if (Op == OP_BEGINBLOCK || !IsNonFaultingForDeadStore(Op) || IR::ImplicitFlagClobber(Op) || (!FlagInfos[Op].Trivial() && !WritesOnlyPFAF)) {
+        break;
+      }
+    }
+    Wrap = Node->Header.Previous;
+  }
+  return nullptr;
+}
+
+// A branch on a COMISS whose flags are still needed behind it, usually because the unit ends there. With APFLG that takes AXFLAG and four
+// more instructions, and the branch would wait for all of them. If it is mispredicted, as in sorting, that is a large part of its time.
+//
+// So branch on the raw flags of the FCMP. Each way that needs the x86 flags sets them after the branch, where some of them are known.
+void DeadFlagCalculationEliminination::SetFloatFlagsAfterBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode,
+                                                                uint32_t TrueFlags, uint32_t FalseFlags) {
+  CondClass ArmCond {};
+  switch (Op->Cond) {
+  case CondClass::UGT: ArmCond = CondClass::FGT; break;
+  case CondClass::UGE: ArmCond = CondClass::FGE; break;
+  case CondClass::ULT: ArmCond = CondClass::FLU; break;
+  case CondClass::ULE: ArmCond = CondClass::FLEU; break;
+  default: return;
+  }
+
+  Ref Store {};
+  Ref AXFlag = FindAXFlag(CurrentIR, CodeNode->Header.Previous, &Store);
+  // Without FEAT_FlagM2, AXFLAG takes a register and is several instructions.
+  if (!AXFlag || !CurrentIR.GetOp<IR::IROp_AXFlag>(AXFlag)->V_inv.IsInvalid()) {
+    return;
+  }
+
+  Ref Ordered {};
+  if (!Store) {
+    // Only AXFLAG is saved. That isn't worth another jump on the taken way.
+    if (TrueFlags) {
+      return;
+    }
+  } else {
+    // PF has to be the unordered flag of this compare, and AF zero.
+    const auto* StoreOp = CurrentIR.GetOp<IR::IROp_StoreAPFLG>(Store);
+    if (StoreOp->Mask != 7) {
+      return;
+    }
+    const auto* Select = CurrentIR.GetOp<IR::IROp_Header>(StoreOp->PF);
+    auto IsInlineConstant = [&](OrderedNodeWrapper Wrap, uint64_t Value) {
+      const auto* Header = CurrentIR.GetOp<IR::IROp_Header>(Wrap);
+      return Header->Op == OP_INLINECONSTANT && Header->C<IR::IROp_InlineConstant>()->Constant == Value;
+    };
+    if (Select->Op != OP_NZCVSELECT || Select->C<IR::IROp_NZCVSelect>()->Cond != CondClass::FNU || !IsInlineConstant(Select->Args[0], 1) ||
+        !IsInlineConstant(Select->Args[1], 0) || !IsInlineConstant(StoreOp->AF, 0)) {
+      return;
+    }
+    for (auto Wrap = AXFlag->Header.Previous; Wrap != StoreOp->PF; Wrap = CurrentIR.GetNode(Wrap)->Header.Previous) {
+      const auto PrevOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap)->Op;
+      if (PrevOp != OP_NZCVSELECT && PrevOp != OP_INLINECONSTANT && PrevOp != OP_CONSTANT) {
+        return;
+      }
+    }
+    Ordered = CurrentIR.GetNode(StoreOp->PF);
+  }
+
+  auto Needed = [&](uint32_t Flags) -> uint8_t {
+    if (Ordered && (Flags & (FLAG_P | FLAG_A))) {
+      return 2;
+    }
+    return Flags ? 1 : 0;
+  };
+  Op->Cond = ArmCond;
+  Op->TrueFloatFlags = Needed(TrueFlags);
+  Op->FalseFloatFlags = Needed(FalseFlags);
+
+  IREmit->Remove(AXFlag);
+  if (Ordered) {
+    IREmit->Remove(Store);
+    // SETNP or CMOVNP may use it as well.
+    if (Ordered->GetUses() == 0) {
+      IREmit->Remove(Ordered);
+    }
+  }
+}
+
 void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
   // Skip past metadata and register/flag spills at the end -- they don't touch
   // NZCV or mutate SSA operands. Note: Jcc sets SideEffects=true so Core.cpp
@@ -2220,22 +2320,8 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     return;
   }
 
-  // Compilers schedule register copies and arithmetic between a floating-point compare and its branch. AXFLAG can go if they leave
-  // the flags alone. They must not fault either, because the guest would see the flags as they are without AXFLAG.
-  constexpr uint32_t MaxAXFlagDistance = 16;
-  auto Candidate = PrevWrap;
-  for (uint32_t i = 0; i < MaxAXFlagDistance; ++i) {
-    const auto CandidateOp = CurrentIR.GetOp<IR::IROp_Header>(Candidate)->Op;
-    if (CandidateOp == OP_AXFLAG) {
-      PrevWrap = Candidate;
-      break;
-    }
-    const bool WritesOnlyPFAF = CandidateOp == OP_STOREPF || CandidateOp == OP_STOREAF || CandidateOp == OP_INVALIDATEFLAGS;
-    if (CandidateOp == OP_BEGINBLOCK || !IsNonFaultingForDeadStore(CandidateOp) || IR::ImplicitFlagClobber(CandidateOp) ||
-        (!FlagInfos[CandidateOp].Trivial() && !WritesOnlyPFAF)) {
-      break;
-    }
-    Candidate = CurrentIR.GetNode(Candidate)->Header.Previous;
+  if (const auto AXFlag = FindAXFlag(CurrentIR, PrevWrap)) {
+    PrevWrap = CurrentIR.WrapNode(AXFlag);
   }
 
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
@@ -6607,6 +6693,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   Narrow.Count = 0;
   BlockCandidates.assign(BlockCount, 0);
 
+  // Dead flags are worth removing even from code that runs only once, as each op costs time in the passes after this one. The rest isn't.
+  const bool Quick = IsQuick();
   bool SingleBlockNoSelfEdge = false;
   if (BlockCount == 1) {
     for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
@@ -6617,6 +6705,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       if (Block->ID == 0 && ExitOp->Op != IR::OP_CONDJUMP && ExitOp->Op != IR::OP_JUMP) {
         SingleBlockNoSelfEdge = true;
         CFG.InitSingleBlock(BlockNode);
+        CurrentIR.GetHeader()->HasBackwardJump = false;
         if (CurrentIR.GetHeader()->NarrowFlags) {
           InitNarrowRegisters(CurrentIR);
         }
@@ -6650,6 +6739,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
         CFG.RecordEdge(CurrentIR, Block->ID, ExitOp->Args[0]);
       }
     }
+    CurrentIR.GetHeader()->HasBackwardJump = CFG.HasBackwardEdge;
 
     if (CurrentIR.GetHeader()->NarrowFlags) {
       InitNarrowRegisters(CurrentIR);
@@ -6671,6 +6761,9 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       }
     };
     ProcessWorklist();
+    if (Quick) {
+      return;
+    }
 
     CurrentIR = IREmit->ViewIR();
     if (APFLG && Scratch.WriteBack && CFG.BlockMap.size() > 1) {
@@ -6679,6 +6772,10 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       CurrentIR = IREmit->ViewIR();
       ProcessWorklist();
     }
+  }
+
+  if (Quick) {
+    return;
   }
 
   CurrentIR = IREmit->ViewIR();
@@ -6690,7 +6787,6 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   HasScalarInsert = AllCandidates & KIND_SCALAR_INSERT;
   HasContextStore = AllCandidates & KIND_CONTEXT_STORE;
   CurrentIR.GetHeader()->HasAtomicFetch = (AllCandidates & KIND_ATOMIC_FETCH) != 0;
-  CurrentIR.GetHeader()->HasBackwardJump = CFG.HasBackwardEdge;
 
   if (!SingleBlockNoSelfEdge) {
     if (AllCandidates & FOLD_CARRY_INVERT) {
@@ -6709,12 +6805,14 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       auto [ExitNode, ExitOp] = CodeLast();
       if (ExitOp->Op == IR::OP_CONDJUMP) {
         auto Op = ExitOp->CW<IR::IROp_CondJump>();
-        uint32_t FlagsOut = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
-
-        const unsigned LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
-        if (!Op->FromNZCV || (FlagsOut & LiveHostFlags) == 0) {
+        const uint32_t LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
+        const uint32_t TrueFlags = CFG.Get(CurrentIR, Op->TrueBlock)->Flags & LiveHostFlags;
+        const uint32_t FalseFlags = CFG.Get(CurrentIR, Op->FalseBlock)->Flags & LiveHostFlags;
+        if (!Op->FromNZCV || (TrueFlags | FalseFlags) == 0) {
           EnterNarrowBlock(BlockIROp->ID);
           FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+        } else {
+          SetFloatFlagsAfterBranch(IREmit, CurrentIR, Op, ExitNode, TrueFlags, FalseFlags);
         }
       }
     }

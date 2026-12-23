@@ -183,3 +183,69 @@ TEST_CASE("Signals: Mask of ppoll and sa_mask") {
   CHECK((InterruptedMasks & (1ULL << (SIGUSR2 - 1))) == 0);
   REQUIRE(sigprocmask(SIG_SETMASK, &Old, nullptr) == 0);
 }
+
+// A signal can arrive while sigprocmask blocks it. Then either its handler runs before sigprocmask returns, or the signal waits, and ppoll
+// allows it. It must not get lost in between.
+static volatile int LateCalls;
+
+TEST_CASE("Signals: Signal while sigprocmask blocks it") {
+  struct sigaction Action {};
+  Action.sa_handler = [](int) {
+    LateCalls = LateCalls + 1;
+  };
+  REQUIRE(sigaction(SIGUSR1, &Action, nullptr) == 0);
+
+  sigset_t Blocked, Empty, Old;
+  sigemptyset(&Empty);
+  sigemptyset(&Blocked);
+  sigaddset(&Blocked, SIGUSR1);
+  REQUIRE(sigprocmask(SIG_SETMASK, &Empty, &Old) == 0);
+
+  // One signal in each round, as another one would end ppoll and hide that the first one is lost. The delay changes, so that the signals
+  // arrive in all parts of the loop below.
+  constexpr int Rounds = 20'000;
+  std::atomic<int> Round {}, Sent {};
+  const pthread_t Waiter = pthread_self();
+  std::thread Sender([&] {
+    for (int i = 1; i <= Rounds; ++i) {
+      int Now;
+      while ((Now = Round.load()) != i) {
+        if (Now < 0) {
+          return;
+        }
+        sched_yield();
+      }
+      for (volatile int Delay = i * 1021 % 4096; Delay > 0; Delay = Delay - 1) { }
+      pthread_kill(Waiter, SIGUSR1);
+      Sent = i;
+    }
+  });
+
+  int Lost = 0, Repeated = 0, InWait = 0;
+  for (int i = 1; i <= Rounds && Lost == 0; ++i) {
+    LateCalls = 0;
+    Round = i;
+    while (LateCalls == 0 && Lost == 0) {
+      sigprocmask(SIG_BLOCK, &Blocked, nullptr);
+      // The other thread may still be on its way back from pthread_kill.
+      for (int n = 0; n < 100 && Sent != i; ++n) { }
+      if (LateCalls == 0 && Sent == i) {
+        const timespec Timeout {.tv_sec = 2, .tv_nsec = 0};
+        if (ppoll(nullptr, 0, &Timeout, &Empty) == 0 || LateCalls == 0) {
+          ++Lost;
+        }
+        ++InWait;
+      }
+      sigprocmask(SIG_UNBLOCK, &Blocked, nullptr);
+    }
+    Repeated += LateCalls > 1;
+  }
+  Round = -1;
+  Sender.join();
+
+  CHECK(Lost == 0);
+  CHECK(Repeated == 0);
+  // Some have to arrive while they are blocked, or this doesn't test anything.
+  CHECK(InWait > 0);
+  REQUIRE(sigprocmask(SIG_SETMASK, &Old, nullptr) == 0);
+}

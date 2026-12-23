@@ -240,6 +240,7 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   Carried.store(nullptr, std::memory_order_relaxed);
   CarriedStorage.reset();
   BlockList.clear();
+  FunctionStarts.clear();
   Blocks.clear();
   DropReusableBlocks(lk);
 }
@@ -277,6 +278,7 @@ fextl::vector<GuestToHostMap::RecordedLink> GuestToHostMap::Retire(const LookupC
     DropReusableBlocks(lk);
   }
   BlockList.clear();
+  FunctionStarts.clear();
   CodePages.clear();
   Blocks.clear();
   return Links;

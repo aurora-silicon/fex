@@ -1682,3 +1682,44 @@ TEST_CASE("RFCE - FoldScalarZeroInsert knows nothing about a value that FoldVect
   RunLoads();
   CHECK(RunInsert(true));
 }
+
+TEST_CASE("RFCE - a check of the guest code reads all flags") {
+  // The check can leave the block, and then the code after it needs the flags of the first compare.
+  for (const bool HasCheck : {false, true}) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x6A000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref A = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref B = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    IREmit._SubNZCV(OpSize::i32Bit, A, B);
+    IREmit._StorePF(A, OpSize::i32Bit);
+    IREmit._StoreAF(A, OpSize::i32Bit);
+    if (HasCheck) {
+      IREmit._ValidateCode(4, 4, 0x12345678, IREmit.Invalid());
+    }
+    IREmit._SubNZCV(OpSize::i32Bit, B, A);
+    IREmit._StorePF(B, OpSize::i32Bit);
+    IREmit._StoreAF(B, OpSize::i32Bit);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    uint32_t Compares = 0, PF = 0, AF = 0;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      Compares += IROp->Op == OP_SUBNZCV;
+      PF += IROp->Op == OP_STOREPF;
+      AF += IROp->Op == OP_STOREAF;
+    }
+    const uint32_t Expected = HasCheck ? 2 : 1;
+    CHECK(Compares == Expected);
+    CHECK(PF == Expected);
+    CHECK(AF == Expected);
+  }
+}

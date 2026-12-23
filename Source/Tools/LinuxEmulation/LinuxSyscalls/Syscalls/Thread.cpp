@@ -518,6 +518,19 @@ static uint64_t Clone3Handler(FEXCore::Core::CpuStateFrame* Frame, clone_args* c
   return CloneHandler(Frame, TYPE_CLONE3, args);
 }
 
+[[noreturn]]
+static void ExitProcess(FEXCore::Core::CpuStateFrame* Frame, int Status) {
+  Frame->Thread->CTX->FlushAndCloseCodeMap();
+
+  // Save telemetry if we're exiting.
+  FEX::HLE::_SyscallHandler->GetSignalDelegator()->SaveTelemetry();
+  FEX::HLE::_SyscallHandler->TM.CleanupForExit();
+
+  ::syscall(SYSCALL_DEF(exit_group), Status);
+  // This will never be reached
+  std::terminate();
+}
+
 void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_SYSCALL_IMPL(rt_sigreturn, [](FEXCore::Core::CpuStateFrame* Frame) -> uint64_t {
     FEX::HLE::_SyscallHandler->GetSignalDelegator()->HandleSignalHandlerReturn(true);
@@ -559,6 +572,10 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     }
 
     ThreadObject->StatusCode = status;
+
+    if (FEX::HLE::_SyscallHandler->TM.ExitThread(ThreadObject)) {
+      ExitProcess(Frame, status);
+    }
 
     // Mask all signals on the host as well before uninstalling TLS and unmapping the signal altstack so an
     // asynchronous signal cannot enter SignalHandlerThunk and fault in GetThreadFromAltStack.
@@ -748,16 +765,6 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     return ThreadObject->ThreadInfo.TID;
   });
 
-  REGISTER_SYSCALL_IMPL(exit_group, [](FEXCore::Core::CpuStateFrame* Frame, int status) -> uint64_t {
-    Frame->Thread->CTX->FlushAndCloseCodeMap();
-
-    // Save telemetry if we're exiting.
-    FEX::HLE::_SyscallHandler->GetSignalDelegator()->SaveTelemetry();
-    FEX::HLE::_SyscallHandler->TM.CleanupForExit();
-
-    syscall(SYSCALL_DEF(exit_group), status);
-    // This will never be reached
-    std::terminate();
-  });
+  REGISTER_SYSCALL_IMPL(exit_group, [](FEXCore::Core::CpuStateFrame* Frame, int status) -> uint64_t { ExitProcess(Frame, status); });
 }
 } // namespace FEX::HLE

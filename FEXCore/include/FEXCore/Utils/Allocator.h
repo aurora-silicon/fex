@@ -68,11 +68,17 @@ struct MemoryRegion {
 FEX_DEFAULT_VISIBILITY fextl::vector<MemoryRegion> CollectMemoryGaps(uintptr_t Begin, uintptr_t End, int MapsFD);
 FEX_DEFAULT_VISIBILITY fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End);
 FEX_DEFAULT_VISIBILITY void ReclaimMemoryRegion(const fextl::vector<MemoryRegion>& Regions);
+
+// The end of the addresses that x86-64 Linux gives to a process (TASK_SIZE_MAX). It never maps the last page below 2^47, because a SYSCALL
+// at its end would return to an address that isn't canonical.
+constexpr uint64_t X86_64_TASK_SIZE = (1ULL << 47) - 4096;
+
 // When running a 64-bit executable on ARM then userspace guest only gets 47 bits of VA
 // This is a feature of x86-64 where the kernel gets a full 128TB of VA space
 // x86-64 canonical addresses with bit 48 set will sign extend the address (Ignoring LA57)
 // AArch64 canonical addresses are only up to bits 48/52 with the remainder being other things
 // Use this to reserve the top 128TB of VA so the guest never see it
+// The page in front of it, which x86-64 Linux doesn't give to a process either, is reserved too if the host has 4K pages
 // Returns nullptr on host VA < 48bits
 FEX_DEFAULT_VISIBILITY fextl::vector<MemoryRegion> Setup48BitAllocatorIfExists(size_t PageSize);
 

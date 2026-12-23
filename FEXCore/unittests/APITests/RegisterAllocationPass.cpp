@@ -1248,3 +1248,46 @@ TEST_CASE("ConstrainedRAPass - every op still gets the values that it uses") {
     CHECK(Fills > 5000U);
   }
 }
+
+TEST_CASE("ConstrainedRAPass - nothing changes a guest register before a check of the guest code that is ahead of its store") {
+  // The check can leave the block, and then changed code goes on with these registers. That goes for PF and AF as well, which an op that
+  // can fault doesn't keep.
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x6B000, 0, 1, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  Ref A = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref Sum = IREmit._Add(OpSize::i64Bit, A, IREmit._InlineConstant(1));
+  Ref One = IREmit._Constant(0x10001);
+  Ref Two = IREmit._Constant(0x20002);
+  IREmit._ValidateCode(4, 4, 0x12345678, IREmit.Invalid());
+  IREmit._StorePF(One, OpSize::i32Bit);
+  IREmit._StoreAF(Two, OpSize::i32Bit);
+  Ref Store = IREmit._StoreRegister(Sum, OpSize::i64Bit);
+  Store->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+  auto PassOwner = CreateRegisterAllocationPass(nullptr);
+  auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+  ConfigureRA(Pass, 7, 14);
+  Pass->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool IsAhead = true;
+  uint32_t Values = 0;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    if (IROp->Op == OP_VALIDATECODE) {
+      IsAhead = false;
+    } else if (IsAhead && (IROp->Op == OP_ADD || IROp->Op == OP_CONSTANT)) {
+      ++Values;
+      CHECK(PhysicalRegister(CodeNode).AsRegClass() == RegClass::GPR);
+    }
+  }
+  CHECK_FALSE(IsAhead);
+  CHECK(Values == 3);
+}
