@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/BackEdgeAnalysis.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include "Interface/Core/JIT/SuspendAnalysis.h"
@@ -115,8 +116,7 @@ private:
   CPUBackend::CompiledCode CodeData {};
 
   fextl::vector<ARMEmitter::BiDirectionalLabel> JumpTargets;
-  fextl::vector<uint32_t> BlockOrder;
-  fextl::vector<uint8_t> IsBackEdgeTarget;
+  BackEdgeAnalysis BackEdges;
 
   ARMEmitter::BiDirectionalLabel* JumpTarget(IR::OrderedNodeWrapper Node) {
     auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
@@ -181,6 +181,7 @@ private:
   };
   fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
   MultiblockSuspendAnalysis SuspendAnalysis;
+  fextl::vector<uint32_t> BlockOrder;
 #endif
 
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
