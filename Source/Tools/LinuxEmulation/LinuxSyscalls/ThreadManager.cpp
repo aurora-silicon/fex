@@ -188,8 +188,9 @@ FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(const FEXCore::Core::CP
   const size_t GuardSize = FEXCore::Utils::GetCallRetStackGuardSize();
   const size_t AllocSize = FEXCore::Utils::ComputeCallRetStackAllocSize(GuardSize);
 
-  // Allocate the call-ret stack with host-page-aligned guard pages on both sides
-  void* AllocPtr = FEXCore::Allocator::mmap(nullptr, AllocSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  // Allocate the call-ret stack with host-page-aligned guard pages on both sides.
+  // With MAP_GROWSDOWN the kernel counts this as stack instead of against RLIMIT_DATA. It can't grow, there is no free space below.
+  void* AllocPtr = FEXCore::Allocator::mmap(nullptr, AllocSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_GROWSDOWN, -1, 0);
   LOGMAN_THROW_A_FMT(AllocPtr != MAP_FAILED, "Failed to mmap call-ret stack (size=0x{:x}, errno={})", AllocSize, errno);
   const auto AllocBase = reinterpret_cast<uint64_t>(AllocPtr);
 
