@@ -199,6 +199,17 @@ namespace CPU {
       }
     }
 
+    // Lets go of all code buffers that this thread doesn't need when it runs no code. Requires CodeInvalidationMutex to be held.
+    // Returns whether there were any from before a signal handler. The thread can have gone on in one of them after the handler. Then its
+    // call-return stack, and with an L2 cache its L1, can still lead there.
+    [[nodiscard]]
+    bool ReleaseOldCodeBuffers() {
+      const bool HadOld = !SignalHandlerCodeBuffers.empty();
+      LeaveRetiredCodeBuffer();
+      SignalHandlerCodeBuffers.clear();
+      return HadOld;
+    }
+
   protected:
     // Max spill slot size in bytes. We need at most 32 bytes
     // to be able to handle a 256-bit vector store to a slot.
