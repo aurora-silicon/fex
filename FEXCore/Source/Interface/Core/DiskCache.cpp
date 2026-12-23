@@ -67,10 +67,14 @@ namespace DiskCache {
 
     File::FileModes Modes = File::FileModes::READ;
     if (!ReadOnly) {
-      Modes = Modes | File::FileModes::WRITE | File::FileModes::CREATE;
+      Modes = Modes | File::FileModes::WRITE | File::FileModes::CREATE | File::FileModes::PRIVATE;
     }
     FD = fextl::make_unique<File::File>(FileName.c_str(), Modes, false);
-    if (!FD->IsValid()) {
+    // The host code in it runs with the rights of this process.
+    if (!FD->IsTrusted()) {
+      if (FD->IsValid()) {
+        LogMan::Msg::IFmt("Disk Cache: not using {}, as another user can write to it", FileName);
+      }
       FD.reset();
       return false;
     }

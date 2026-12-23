@@ -42,6 +42,7 @@
 #include <set>
 #include <string>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -1947,6 +1948,56 @@ TEST_CASE("DiskCache - PopulateIndex recognizes short metadata blobs without dup
     CHECK(Index.empty());
   }
   FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - only files that no other user can write to are used") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    // Even if new files may have all rights
+    const auto OldMask = ::umask(0);
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    ::umask(OldMask);
+    REQUIRE(P.Hits(0));
+
+    std::vector<std::filesystem::path> Files;
+    for (const auto& Entry : std::filesystem::directory_iterator(BucketDir(Dir))) {
+      Files.push_back(Entry.path());
+    }
+    REQUIRE(Files.size() == 2);
+    for (const auto& File : Files) {
+      CAPTURE(File);
+      CHECK(std::filesystem::status(File).permissions() == std::filesystem::perms {0600});
+      for (const mode_t Mode : {0620, 0602}) {
+        CAPTURE(Mode);
+        REQUIRE(::chmod(File.c_str(), Mode) == 0);
+        P.Reopen();
+        CHECK_FALSE(P.Hits(0));
+        CHECK_FALSE(P.Impl->DiskCache.IsWritingDiskCache());
+      }
+      // Others may read it.
+      REQUIRE(::chmod(File.c_str(), 0644) == 0);
+      P.Reopen();
+      CHECK(P.Hits(0));
+      REQUIRE(::chmod(File.c_str(), 0600) == 0);
+    }
+  }
+  FEXCore::Config::Shutdown();
+
+  using FEXCore::File::File;
+  struct stat Info {};
+  Info.st_mode = S_IFREG | 0600;
+  Info.st_uid = 1000;
+  CHECK(File::IsTrustedBy(Info, 1000));
+  CHECK_FALSE(File::IsTrustedBy(Info, 1001));
+  // Code of another user must not run as root either.
+  CHECK_FALSE(File::IsTrustedBy(Info, 0));
+  Info.st_uid = 0;
+  CHECK(File::IsTrustedBy(Info, 1000));
+  Info.st_mode = S_IFIFO | 0600;
+  CHECK_FALSE(File::IsTrustedBy(Info, 1000));
 }
 
 TEST_CASE("DiskCache - disabling file mapping does not clear the global FileMapper callback") {
