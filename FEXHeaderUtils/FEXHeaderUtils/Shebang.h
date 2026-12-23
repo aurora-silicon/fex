@@ -10,6 +10,10 @@ namespace FHU {
 // The start of a file, where the kernel looks for its format. A shorter file has zeros behind it.
 using FileHeader = std::array<char, 256>;
 
+// The interpreter of a script can be a script too. The kernel follows this many #! lines, with the one of the started script.
+// One more fails with ELOOP.
+constexpr int MaxScripts = 5;
+
 struct Shebang {
   std::string_view Interpreter;
   // Everything behind the interpreter, also with spaces in it, is one argument.
