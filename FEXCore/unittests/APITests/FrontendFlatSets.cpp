@@ -15,9 +15,11 @@
 #include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <random>
 #include <sys/mman.h>
 
 namespace {
@@ -177,6 +179,72 @@ TEST_CASE("FlatOrderedSet and FlatDescendingSet invariants") {
   CHECK(Ordered.size() == 1);
   CHECK(Ordered.contains(0x9000));
   CHECK_FALSE(Ordered.contains(0x1000));
+}
+
+TEST_CASE("Frontend Decoder - the short way for common instructions gives the same result") {
+  // Only an instruction that has 16 bytes left in its page can take the short way. So decode everything twice, at the start and at the end
+  // of a page. Builds with assertions compare both ways for each instruction as well.
+  FrontendTestEnv Env;
+  auto* Dec = Env.Thread->FrontendDecoder.get();
+  const uint64_t Base = reinterpret_cast<uint64_t>(Env.CodeBuf);
+  using InstructionBytes = std::array<uint8_t, 15>;
+
+  struct Result {
+    FEXCore::Frontend::Decoder::DecodedBlockStatus Status;
+    std::array<uint8_t, sizeof(FEXCore::X86Tables::DecodedInst)> Inst;
+    bool operator==(const Result&) const = default;
+  };
+
+  const auto Decode = [&](size_t Offset, const InstructionBytes& Bytes) {
+    // The first instruction never takes the short way, so start with a nop.
+    Env.CodeBuf[Offset - 1] = 0x90;
+    std::memcpy(Env.CodeBuf + Offset, Bytes.data(), Bytes.size());
+    Dec->SetupDecodeInstructionsAtEntry(Env.Thread, Base + Offset - 1, 2);
+    Dec->DecodeLoop(Env.CodeBuf + Offset - 1);
+
+    const auto* Info = Dec->GetDecodedBlockInfo();
+    REQUIRE(Info->Blocks.size() == 1);
+    REQUIRE(Info->Blocks[0].NumInstructions == 2);
+
+    auto Inst = Info->Blocks[0].DecodedInstructions[1];
+    Inst.PC -= Base + Offset;
+    Result Res {.Status = Info->Blocks[0].BlockStatus};
+    std::memcpy(Res.Inst.data(), &Inst, sizeof(Inst));
+    Dec->DelayedDisownBuffer();
+    return Res;
+  };
+
+  std::mt19937 Rng(0xDEC0DE);
+  size_t Valid = 0;
+  size_t Wrong = 0;
+  InstructionBytes FirstWrong {};
+
+  // All opcodes with one or two bytes and all ModRM bytes, four times each: without a REX prefix, and then with a random one.
+  for (uint32_t i = 0; i < 4 * 2 * 256 * 256; ++i) {
+    InstructionBytes Bytes;
+    std::generate(Bytes.begin(), Bytes.end(), [&] { return static_cast<uint8_t>(Rng()); });
+
+    size_t Size = 0;
+    if (i >> 17) {
+      Bytes[Size++] = 0x40 | (Rng() & 0xF);
+    }
+    if ((i >> 16) & 1) {
+      Bytes[Size++] = 0x0F;
+    }
+    Bytes[Size++] = i >> 8;
+    Bytes[Size++] = i;
+
+    const auto Short = Decode(4096 + 1, Bytes);
+    const auto General = Decode(2 * 4096 - Bytes.size(), Bytes);
+    Valid += General.Status == FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS;
+    if (!(Short == General) && Wrong++ == 0) {
+      FirstWrong = Bytes;
+    }
+  }
+
+  CAPTURE(FirstWrong);
+  CHECK(Wrong == 0);
+  CHECK(Valid > 200000);
 }
 
 TEST_CASE("Frontend Decoder - mid-block split via AddBranchTarget and forward/backward branches") {

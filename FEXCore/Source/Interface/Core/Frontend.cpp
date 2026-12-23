@@ -153,6 +153,19 @@ int32_t Decoder::CheckRangeExecutableSlow(uint64_t Address, uint64_t Size) {
   return Size;
 }
 
+bool Decoder::FetchInstruction() {
+  constexpr uint64_t FetchSize = 16;
+  static_assert(FetchSize > MAX_INST_SIZE && FetchSize <= sizeof(Instruction));
+
+  // The checks of CheckRangeExecutable, for all bytes at once. The bytes after the instruction must not have an effect, so all of them
+  // need to be in the page of the first byte, which gets read in any case.
+  const uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream);
+  const bool InKnownRange = Address >= ExecutableRangeBase && Address < ExecutableRangeEnd && FetchSize <= ExecutableRangeEnd - Address;
+  const bool InOnePage = (Address & ~FEXCore::Utils::FEX_PAGE_MASK) <= FEXCore::Utils::FEX_PAGE_SIZE - FetchSize;
+  return InKnownRange && InOnePage && !Thread->CurrentFrame->State.Dr7 &&
+         FEXCore::FaultSafeGuestRead::CopyGuest16Bytes(Instruction.data(), InstStream.AdjustedInstStream);
+}
+
 uint8_t Decoder::ReadByte() {
   std::optional<uint8_t> Byte = PeekByte(0);
   if (!Byte || InstructionSize == MAX_INST_SIZE) {
@@ -1160,13 +1173,251 @@ void Decoder::DecodeREXIfValid(int8_t ExpectedOffset) {
   }
 }
 
-Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+// The size of an operand in DecodeFlags, for an instruction without an operand size prefix.
+// Index: its size in the opcode table, 8 if there is a REX.W, 16 if it can have 64 bits (in 64-bit code, or in a vector register).
+constexpr auto CommonOperandSizes = []() consteval {
+  static_assert(uint32_t {InstFlags::SIZE_8BIT} == DecodeFlags::SIZE_8BIT && uint32_t {InstFlags::SIZE_16BIT} == DecodeFlags::SIZE_16BIT &&
+                uint32_t {InstFlags::SIZE_128BIT} == DecodeFlags::SIZE_128BIT && uint32_t {InstFlags::SIZE_256BIT} == DecodeFlags::SIZE_256BIT);
+  std::array<uint8_t, 32> Table {};
+  for (uint32_t i = 0; i < Table.size(); ++i) {
+    const auto Size = i & InstFlags::SIZE_MASK;
+    const bool Widened = (i & 8) || Size == InstFlags::SIZE_64BIT || Size == InstFlags::SIZE_64BITDEF;
+    if (Size == InstFlags::SIZE_8BIT || Size == InstFlags::SIZE_16BIT || Size == InstFlags::SIZE_128BIT || Size == InstFlags::SIZE_256BIT) {
+      Table[i] = Size;
+    } else {
+      Table[i] = Widened && (i & 16) ? DecodeFlags::SIZE_64BIT : DecodeFlags::SIZE_32BIT;
+    }
+  }
+  return Table;
+}();
+
+bool Decoder::DecodeCommonInstruction(uint64_t PC) {
+  if (Relocations) [[unlikely]] {
+    return false;
+  }
+
+  const uint8_t* const Code = Instruction.data();
+  const bool Is64BitMode = BlockInfo.Is64BitMode;
+
+  // An optional REX prefix. There can't be another prefix: they have types in the opcode table that aren't accepted below.
+  const bool HasREX = Is64BitMode && (Code[0] & 0xF0) == 0x40;
+  const uint32_t REX = HasREX ? Code[0] : 0;
+  const bool REX_W = (REX & 0b1000) != 0;
+  const uint32_t REX_R = (REX & 0b0100) << 1;
+  const uint32_t REX_X = (REX & 0b0010) << 2;
+  const uint32_t REX_B = (REX & 0b0001) << 3;
+  uint32_t Size = HasREX ? 1 : 0;
+
+  // The opcode, with its ModRM byte if that is a part of it.
+  uint8_t OPRaw = Code[Size++];
+  const X86InstInfo* Info = &BaseOps[OPRaw];
+  if (OPRaw == 0x0F) {
+    OPRaw = Code[Size++];
+    Info = &SecondBaseOps[OPRaw];
+  }
+
+  const auto SelectMode = [Is64BitMode](const X86InstInfo* Entry) {
+    return Entry->Type == TYPE_ARCH_DISPATCHER ? &Entry->OpcodeDispatcher.Indirect[Is64BitMode ? 1 : 0] : Entry;
+  };
+  Info = SelectMode(Info);
+
+  X86Tables::ModRMDecoded ModRM;
+  ModRM.Hex = Code[Size];
+
+  uint16_t OP = OPRaw;
+  const bool IsGroup = Info->Type >= TYPE_GROUP_1 && Info->Type <= TYPE_GROUP_11;
+  if (IsGroup) {
+    OP = ((Info->Type - TYPE_GROUP_1) << 6) | (Info->MoreBytes << 3) | ModRM.reg;
+    Info = SelectMode(&PrimaryInstGroupOps[OP]);
+  }
+
+  // MMX and VEX. All of the other flags are taken into account below, or only change something for an instruction with a prefix.
+  constexpr auto UncommonFlags = InstFlags::FLAGS_SF_MMX | InstFlags::FLAGS_VEX_SRC_MASK | InstFlags::FLAGS_VEX_VSIB |
+                                 InstFlags::FLAGS_VEX_L_1 | InstFlags::FLAGS_REX_W_0 | InstFlags::FLAGS_REX_W_1;
+  const auto Flags = Info->Flags;
+  const bool HasModRM = (Flags & InstFlags::FLAGS_MODRM) != 0;
+  if (Info->Type != TYPE_INST || (Flags & UncommonFlags) || (IsGroup && !HasModRM)) {
+    return false;
+  }
+
+  uint32_t LiteralSize = Info->MoreBytes;
+  if ((Flags & InstFlags::FLAGS_DISPLACE_SIZE_MUL_2) && REX_W) {
+    LiteralSize *= 2;
+  }
+  // ENTER has 3 bytes, and the instruction for thunks has 32.
+  if (LiteralSize > 8 || (LiteralSize & (LiteralSize - 1))) {
+    return false;
+  }
+
+  if (HasModRM) {
+    const auto NotAllowed = (ModRM.mod == 0b11 ? InstFlags::FLAGS_SF_MOD_MEM_ONLY : InstFlags::FLAGS_SF_MOD_REG_ONLY) |
+                            (ModRM.reg ? InstFlags::FLAGS_SF_MOD_ZERO_REG : InstFlags::FLAGS_NONE);
+    if (Flags & NotAllowed) {
+      return false;
+    }
+  }
+
+  // From here on, the instruction is one of the common forms.
+  auto* const Inst = &DecodedBuffer[DecodedSize];
+  memset(Inst, 0, sizeof(*Inst));
+  uint8_t FieldOffset = LastFieldReadOffset;
+  uint8_t FieldSize = LastFieldReadSize;
+
+  uint32_t InstDecodeFlags = (HasREX ? DecodeFlags::FLAG_REX_PREFIX : 0) | (REX_R ? DecodeFlags::FLAG_REX_XGPR_R : 0) |
+                             (REX_X ? DecodeFlags::FLAG_REX_XGPR_X : 0) | (REX_B ? DecodeFlags::FLAG_REX_XGPR_B : 0);
+  if (REX_W) {
+    InstDecodeFlags |= DecodeFlags::FLAG_REX_WIDENING;
+    DecodeFlags::PushOpAddr(&InstDecodeFlags, DecodeFlags::FLAG_WIDENING_SIZE_LAST);
+  }
+
+  const bool HasXMMFlags = (Flags & InstFlags::FLAGS_XMM_FLAGS) != 0;
+  const bool HasXMMDst = HasXMMFlags && !(Flags & InstFlags::FLAGS_SF_DST_GPR);
+  const bool HasXMMSrc = HasXMMFlags && !(Flags & InstFlags::FLAGS_SF_SRC_GPR);
+  const uint32_t DstSize = CommonOperandSizes[InstFlags::GetSizeDstFlags(Flags) | (REX_W ? 8 : 0) | (Is64BitMode || HasXMMDst ? 16 : 0)];
+  const uint32_t SrcSize = CommonOperandSizes[InstFlags::GetSizeSrcFlags(Flags) | (REX_W ? 8 : 0) | (Is64BitMode || HasXMMSrc ? 16 : 0)];
+  InstDecodeFlags |= DecodeFlags::GenSizeDstSize(DstSize) | DecodeFlags::GenSizeSrcSize(SrcSize);
+
+  const auto SetRegister = [HasREX](DecodedOperand* Operand, uint32_t Index, bool IsXMM, uint32_t OperandSize) {
+    // AH, CH, DH and BH. With a REX prefix, these are SPL, BPL, SIL and DIL.
+    const bool HighBits = OperandSize == DecodeFlags::SIZE_8BIT && !HasREX && Index >= 0b100;
+    Operand->Type = DecodedOperand::OpType::GPR;
+    Operand->Data.GPR.HighBits = HighBits;
+    Operand->Data.GPR.GPR = IsXMM ? FEXCore::X86State::REG_XMM_0 + Index : FEXCore::X86State::REG_RAX + Index - (HighBits ? 0b100 : 0);
+  };
+
+  // Uses the next bytes of the instruction as a number.
+  const auto ReadField = [&](uint32_t FieldBytes) {
+    uint64_t Value;
+    memcpy(&Value, &Code[Size], sizeof(Value));
+    FieldOffset = Size;
+    FieldSize = FieldBytes;
+    Size += FieldBytes;
+    return Value & (~0ULL >> (64 - FieldBytes * 8));
+  };
+
+  if (HAS_NON_XMM_SUBFLAG(Flags, InstFlags::FLAGS_SF_REX_IN_BYTE)) {
+    LOGMAN_THROW_A_FMT(!HasModRM, "This instruction shouldn't have ModRM!");
+    SetRegister(&Inst->Dest, REX_B | (OP & 0b111), false, DstSize);
+  }
+
+  if (HasModRM) {
+    ++Size;
+    Inst->ModRM = ModRM.Hex;
+    InstDecodeFlags |= DecodeFlags::FLAG_DECODED_MODRM;
+
+    const bool RMIsDest = (Flags & InstFlags::FLAGS_SF_MOD_DST) != 0;
+    auto* const Reg = RMIsDest ? &Inst->Src[0] : &Inst->Dest;
+    auto* const RM = RMIsDest ? &Inst->Dest : &Inst->Src[0];
+    SetRegister(Reg, REX_R | ModRM.reg, RMIsDest ? HasXMMSrc : HasXMMDst, RMIsDest ? SrcSize : DstSize);
+
+    if (ModRM.mod == 0b11) {
+      SetRegister(RM, REX_B | ModRM.rm, RMIsDest ? HasXMMDst : HasXMMSrc, RMIsDest ? DstSize : SrcSize);
+    } else {
+      // See DecodeModRM_64
+      const auto ReadDisplacement = [&]() -> int64_t {
+        return ModRM.mod == 0b01 ? static_cast<int8_t>(ReadField(1)) : static_cast<int64_t>(ReadField(4));
+      };
+
+      if (ModRM.rm == 0b100) {
+        X86Tables::SIBDecoded SIB;
+        SIB.Hex = Code[Size++];
+        Inst->SIB = SIB.Hex;
+        InstDecodeFlags |= DecodeFlags::FLAG_DECODED_SIB;
+
+        const uint32_t Index = REX_X | SIB.index;
+        const uint32_t Base = REX_B | SIB.base;
+        RM->Type = DecodedOperand::OpType::SIB;
+        RM->Data.SIB.Scale = 1 << SIB.scale;
+        RM->Data.SIB.Index = Index == 0b100 ? FEXCore::X86State::REG_INVALID : FEXCore::X86State::REG_RAX + Index;
+        RM->Data.SIB.Base = ModRM.mod == 0b00 && Base == 0b101 ? FEXCore::X86State::REG_INVALID : FEXCore::X86State::REG_RAX + Base;
+        if (ModRM.mod != 0b00 || SIB.base == 0b101) {
+          RM->Data.SIB.Offset = ReadDisplacement();
+        }
+      } else if (ModRM.mod != 0b00) {
+        RM->Type = DecodedOperand::OpType::GPRIndirect;
+        RM->Data.GPRIndirect.GPR = FEXCore::X86State::REG_RAX + (REX_B | ModRM.rm);
+        RM->Data.GPRIndirect.Displacement = ReadDisplacement();
+      } else if (ModRM.rm == 0b101) {
+        RM->Type = DecodedOperand::OpType::RIPRelative;
+        RM->Data.RIPLiteral.Value = ReadDisplacement();
+      } else {
+        RM->Type = DecodedOperand::OpType::GPRDirect;
+        RM->Data.GPR.GPR = FEXCore::X86State::REG_RAX + (REX_B | ModRM.rm);
+      }
+    }
+  }
+
+  if (LiteralSize) {
+    auto* const Literal = &Inst->Src[HasModRM ? 1 : 0];
+    uint64_t Value = ReadField(LiteralSize);
+    const bool SignExtend =
+      (Flags & InstFlags::FLAGS_SRC_SEXT) || ((Flags & InstFlags::FLAGS_SRC_SEXT64BIT) && DstSize == DecodeFlags::SIZE_64BIT);
+    if (SignExtend) {
+      const uint32_t Unused = 64 - std::min(LiteralSize, 4U) * 8;
+      Value = static_cast<uint64_t>(static_cast<int64_t>(Value << Unused) >> Unused);
+    }
+
+    Literal->Type = DecodedOperand::OpType::Literal;
+    Literal->Data.Literal.Value = Value;
+    // In bytes. DstSize is the logarithm of that, plus one.
+    Literal->Data.Literal.Size = SignExtend ? 1U << (DstSize - 1) : LiteralSize;
+  }
+
+  LOGMAN_THROW_A_FMT(Size <= MAX_INST_SIZE, "No instruction with one prefix is that long");
+  Inst->PC = PC;
+  Inst->TableInfo = Info;
+  Inst->Flags = InstDecodeFlags;
+  Inst->InstCRC = FEXCore::Utils::crc32_short(Code, Size);
+  Inst->OP = OP;
+  Inst->OPRaw = OPRaw;
+  Inst->InstSize = Size;
+  Inst->ValidateSize = Size;
+  Inst->REXIndex = HasREX ? 1 : 0;
+
+  DecodeInst = Inst;
+  InstructionSize = Size;
+  LastFieldReadOffset = FieldOffset;
+  LastFieldReadSize = FieldSize;
+  return true;
+}
+
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+// With assertions, all instructions get decoded by DecodeInstructionImpl, and this compares the result.
+Decoder::DecodedBlockStatus Decoder::CheckCommonInstruction(uint64_t PC) {
+  const auto CommonBytes = Instruction;
+  const auto CommonSize = InstructionSize;
+  const auto CommonFieldOffset = LastFieldReadOffset;
+  const auto CommonFieldSize = LastFieldReadSize;
+  // Both clear the whole struct first, so this also compares what an operand doesn't use.
+  std::array<uint8_t, sizeof(DecodedInst)> CommonInst;
+  memcpy(CommonInst.data(), DecodeInst, sizeof(DecodedInst));
+
+  const auto Status = DecodeInstructionImpl(PC);
+
+  // Another thread can change or unmap the code between the two.
+  if (!HitNonExecutableRange && memcmp(Instruction.data(), CommonBytes.data(), std::min(InstructionSize, CommonSize)) == 0) {
+    LOGMAN_THROW_A_FMT(Status == DecodedBlockStatus::SUCCESS && InstructionSize == CommonSize && LastFieldReadOffset == CommonFieldOffset &&
+                         LastFieldReadSize == CommonFieldSize && memcmp(DecodeInst, CommonInst.data(), sizeof(DecodedInst)) == 0,
+                       "DecodeCommonInstruction is wrong for the instruction at 0x{:x} with opcode 0x{:x}, ModRM 0x{:x}", PC,
+                       DecodeInst->OPRaw, DecodeInst->ModRM);
+  }
+  return Status;
+}
+#endif
+
+Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC, bool Fetched) {
   // Will be set if DecodeInstructionImpl tries to read non-executable memory
   HitNonExecutableRange = false;
-  HitInlineSMCCheckRange = false;
   HitBadRelocation = false;
   HitBreakpoint = ~0U;
-  auto ErrorDuringDecoding = DecodeInstructionImpl(PC);
+  const bool IsCommon = (Fetched || FetchInstruction()) && DecodeCommonInstruction(PC);
+  // DecodeInstructionImpl sets this for each byte that it reads
+  HitInlineSMCCheckRange = IsCommon && ExecutableRangeNeedsInlineSMCChecks;
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  const auto ErrorDuringDecoding = IsCommon ? CheckCommonInstruction(PC) : DecodeInstructionImpl(PC);
+#else
+  const auto ErrorDuringDecoding = IsCommon ? DecodedBlockStatus::SUCCESS : DecodeInstructionImpl(PC);
+#endif
 
   if (ErrorDuringDecoding != DecodedBlockStatus::SUCCESS || HitNonExecutableRange || HitBadRelocation) [[unlikely]] {
     // Put an invalid instruction in the stream so the core can raise SIGILL if hit
@@ -2324,7 +2575,13 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       auto OpMinPage = OpAddress & FEXCore::Utils::FEX_PAGE_MASK;
       auto OpMaxPage = OpMaxAddress & FEXCore::Utils::FEX_PAGE_MASK;
 
-      if (!EntryBlock && OpMinPage == OpMaxPage && PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0) [[unlikely]] {
+      // A page has to be protected before something gets decoded from it. If it is, then this already reads the instruction.
+      const bool Fetched = OpMinPage == CurrentCodePage && FetchInstruction();
+      const auto StartsWithNullBytes = [&] {
+        return Fetched ? (Instruction[0] | Instruction[1]) == 0 : PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0;
+      };
+
+      if (!EntryBlock && OpMinPage == OpMaxPage && StartsWithNullBytes()) [[unlikely]] {
         // End the multiblock early if we hit 2 consecutive null bytes (add [rax], al) in the same page with the
         // assumption we are most likely trying to explore garbage code.
         // Nothing is translated from these bytes, so their page doesn't need to be added (and protected) first.
@@ -2341,7 +2598,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       }
 
       LastFieldReadSize = 0;
-      BlockIt->BlockStatus = DecodeInstruction(OpAddress);
+      BlockIt->BlockStatus = DecodeInstruction(OpAddress, Fetched);
       if (HitBadRelocation) {
         BlockInfo.TotalInstructionCount = 0;
         BlockInfo.Blocks = {*BlockIt};
