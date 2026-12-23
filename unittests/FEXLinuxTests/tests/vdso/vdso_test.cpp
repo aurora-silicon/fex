@@ -23,6 +23,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include <unwind.h>
+#include <utility>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -598,26 +599,32 @@ TEST_CASE("vDSO: getcpu") {
 }
 
 #if __SIZEOF_POINTER__ == 8
-TEST_CASE("vDSO: getrandom") {
-  // The same steps as in glibc and Go.
+using getrandom_type = ssize_t (*)(void*, size_t, unsigned, void*, size_t);
+
+// Returns a page for the state of __vdso_getrandom and the size of the state. The same steps as in glibc and Go.
+static std::pair<void*, size_t> MapRandomState(getrandom_type GetRandom) {
   struct {
     uint32_t StateSize;
     uint32_t Protection;
     uint32_t Flags;
     uint32_t Reserved[13];
   } Parameters {};
-  using getrandom_function = ssize_t (*)(void*, size_t, unsigned, void*, size_t);
-  const auto GetRandom = Function<getrandom_function>("__vdso_getrandom");
-  REQUIRE(GetRandom != nullptr);
   REQUIRE(GetRandom(nullptr, 0, 0, &Parameters, ~size_t {}) == 0);
   REQUIRE(Parameters.StateSize > 0);
   REQUIRE(Parameters.StateSize <= 4096);
 
   void* State = ::mmap(nullptr, 4096, Parameters.Protection, Parameters.Flags, -1, 0);
   REQUIRE(State != MAP_FAILED);
+  return {State, Parameters.StateSize};
+}
+
+TEST_CASE("vDSO: getrandom") {
+  const auto GetRandom = Function<getrandom_type>("__vdso_getrandom");
+  REQUIRE(GetRandom != nullptr);
+  const auto [State, StateSize] = MapRandomState(GetRandom);
   uint8_t Bytes[3][64] {};
   for (auto& Block : Bytes) {
-    CHECK(GetRandom(Block, sizeof(Block), 0, State, Parameters.StateSize) == sizeof(Block));
+    CHECK(GetRandom(Block, sizeof(Block), 0, State, StateSize) == sizeof(Block));
   }
   CHECK(::memcmp(Bytes[0], Bytes[1], sizeof(Bytes[0])) != 0);
   CHECK(::memcmp(Bytes[1], Bytes[2], sizeof(Bytes[0])) != 0);
@@ -673,7 +680,18 @@ __attribute__((noinline)) static void ReadClocks() {
   UnwindCaller = nullptr;
 }
 
-#if __SIZEOF_POINTER__ == 4
+#if __SIZEOF_POINTER__ == 8
+static std::pair<void*, size_t> RandomState;
+
+__attribute__((noinline)) static void ReadRandom() {
+  UnwindCaller = ReadRandom;
+  uint8_t Bytes[64];
+  for (int i = 0; i < 20'000; ++i) {
+    reinterpret_cast<getrandom_type>(UnwindFunction)(Bytes, sizeof(Bytes), 0, RandomState.first, RandomState.second);
+  }
+  UnwindCaller = nullptr;
+}
+#else
 __attribute__((noinline)) static void CallKernelVSyscall() {
   UnwindCaller = CallKernelVSyscall;
   for (int i = 0; i < 1000; ++i) {
@@ -727,7 +745,16 @@ TEST_CASE("vDSO: Unwind") {
   CheckUnwind(FindSymbol("__vdso_clock_gettime"), ReadClocks);
 }
 
-#if __SIZEOF_POINTER__ == 4
+#if __SIZEOF_POINTER__ == 8
+// FEX has a shorter way to call the host's functions for the clocks. It never takes that for this one, also without the disk cache.
+TEST_CASE("vDSO: Unwind from getrandom") {
+  const auto GetRandom = Function<getrandom_type>("__vdso_getrandom");
+  REQUIRE(GetRandom != nullptr);
+  RandomState = MapRandomState(GetRandom);
+  CheckUnwind(reinterpret_cast<uintptr_t>(GetRandom), ReadRandom);
+  CHECK(::munmap(RandomState.first, 4096) == 0);
+}
+#else
 TEST_CASE("vDSO: Unwind from __kernel_vsyscall") {
   CheckUnwind(::getauxval(AT_SYSINFO), CallKernelVSyscall);
 }
