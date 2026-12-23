@@ -136,7 +136,7 @@ uint64_t GetDentsEmulation(int fd, T* dirp, uint32_t count) {
 
       TmpOffset += InputRecLen;
 
-      if (FEX::HLE::_SyscallHandler->FM.IsProtectedFile(fd, Outgoing->d_ino)) {
+      if (FEX::HLE::_SyscallHandler->FM.IsProtectedFile(fd, Outgoing->d_name)) {
         continue;
       }
 
@@ -831,9 +831,6 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
   SeccompEmulator.UnlockAfterFork(Child);
   FM.UnlockAfterFork(Child);
   if (Child) {
-    // Code maps are closed upon fork in the child
-    FM.SetProtectedCodeMapFD(-1);
-
     ThunkHandler->ThunksMutex.StealAndDropActiveLocks();
     InlineSMCMutex.StealAndDropActiveLocks();
     VMATracking.Mutex.StealAndDropActiveLocks();

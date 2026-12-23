@@ -7,12 +7,14 @@
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXHeaderUtils/Filesystem.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <fcntl.h>
 #include <linux/limits.h>
@@ -71,7 +73,7 @@ int RequestPIDFDPacket(int ServerSocket, PacketType Type) {
   return NewFD;
 }
 
-static int ServerFD {-1};
+static std::atomic<int> ServerFD {-1};
 
 fextl::string GetServerLockFolder() {
   return FEXCore::Config::GetDataDirectory() + "Server/";
@@ -257,6 +259,7 @@ bool SetupClient(std::string_view InterpreterPath) {
   if (ServerFD == -1) {
     return false;
   }
+  FEXCore::Utils::OwnFDs::Adopt(ServerFD);
 
   // If we were started in a container then we want to use the rootfs that they provided.
   // In the pressure-vessel case this is a combination of our rootfs and the steam soldier runtime.

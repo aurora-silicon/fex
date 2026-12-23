@@ -708,16 +708,16 @@ static_assert(sizeof(linux_dirent_32) == 12);
 
 // There is no public definition of this struct
 // Matches the definition of `struct linux_dirent64` in include/linux/dirent.h
-struct FEX_ANNOTATE("fex-match") linux_dirent_64 {
+struct FEX_ANNOTATE("fex-match") FEX_PACKED linux_dirent_64 {
   compat_uint64_t d_ino;
   compat_uint64_t d_off;
   uint16_t d_reclen;
   uint8_t d_type;
-  uint8_t _pad[5];
   char d_name[];
 };
 static_assert(std::is_trivially_copyable_v<linux_dirent_64>);
-static_assert(sizeof(linux_dirent_64) == 24);
+static_assert(offsetof(linux_dirent_64, d_name) == 19);
+static_assert(sizeof(linux_dirent_64) == 19);
 
 // There is no public definition of this struct
 // Matches `struct compat_sigset_argpack`

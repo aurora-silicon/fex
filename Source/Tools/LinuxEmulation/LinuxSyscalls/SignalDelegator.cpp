@@ -887,13 +887,21 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
 
   // JIT and dispatcher code is only at a guest instruction boundary at its pending interrupt checks, and between them it
-  // can hold guest state the frame can't show, like a register mid-update or an address computed from one. Wait for the next
-  // check, so the guest handler sees and changes exact state. Not while the thread is marked as in a syscall: that state is
-  // exact as well, and a blocking syscall must be interrupted.
-  const auto PC = ArchHelpers::Context::GetPc(UContext);
-  const bool BetweenChecks = (CTX->IsAddressInCodeBuffer(Thread, PC) || IsAddressInDispatcher(PC)) && Thread->CurrentFrame->InSyscallInfo == 0;
+  // can hold guest state the frame can't show, like a register mid-update or an address computed from one. The same goes for
+  // the C++ code that it calls for single instructions, like x87 operations: the guest's registers are wherever that code has
+  // saved them, and the frame has old values. Wait for the next check, so the guest handler sees and changes exact state.
+  // Not while the thread is marked as in a syscall or thunk: that state is exact as well, and a blocking syscall must be
+  // interrupted. Nothing else that JIT code calls waits for something that needs a signal.
+  const bool BetweenChecks = Thread->CurrentFrame->InSyscallInfo == 0;
   bool FromDeferredFault = false;
   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
+#ifdef ARCHITECTURE_arm64
+    // C++ code checks as well when it releases a lock, but only the checks in JIT and dispatcher code are at an instruction
+    // boundary. Leave the signal to the next one of those.
+    const auto PC = ArchHelpers::Context::GetPc(UContext);
+    MustDeferSignal |= BetweenChecks && !CTX->IsAddressInCodeBuffer(Thread, PC) && !IsAddressInDispatcher(PC);
+#endif
+
     if (!MustDeferSignal) {
       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
       // Pull the newest deliverable (unblocked) signal frame off the stack.
@@ -945,7 +953,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       // rt_sigreturn will never run, so we must re-protect InterruptFaultPage before returning if more deliverable frames remain.
     } else {
 #ifdef ARCHITECTURE_arm64
-      // If RefCount != 0 then that means we hit an access with nested signal-deferring sections.
+      // If RefCount != 0 then that means we hit an access with nested signal-deferring sections, otherwise one in C++ code.
       // Increment the PC past the 4-byte InterruptFaultPage access (`str`/`ldr zr, [...]`) until we reach the outermost section.
       ArchHelpers::Context::SetPc(UContext, ArchHelpers::Context::GetPc(UContext) + 4);
       return;

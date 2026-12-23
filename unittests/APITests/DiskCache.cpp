@@ -18,6 +18,7 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/Threads.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -738,6 +739,39 @@ TEST_CASE("DiskCache - pruning removes nothing but unused caches of FEX") {
     Process P;
     CHECK(fs::exists(File));
   }
+}
+
+TEST_CASE("DiskCache - the guest can't close the files of the cache") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  const auto CacheFDs = [&] {
+    std::vector<int> FDs;
+    for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
+      std::error_code Error;
+      if (std::filesystem::read_symlink(FD.path(), Error).parent_path() == BucketDir(Dir)) {
+        FDs.push_back(std::stoi(FD.path().filename().string()));
+      }
+    }
+    return FDs;
+  };
+
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+
+    const auto FDs = CacheFDs();
+    CHECK(FDs.size() >= 2);
+    for (const int FD : FDs) {
+      CHECK(FEXCore::Utils::OwnFDs::Contains(FD));
+    }
+  }
+
+  // Nothing stays reserved for closed files.
+  CHECK(CacheFDs().empty());
+  CHECK(FEXCore::Utils::OwnFDs::FirstIn(0, ~0U) == -1);
+  FEXCore::Config::Shutdown();
 }
 
 TEST_CASE("DiskCache - files that the guest opened after it closed all descriptors stay intact") {

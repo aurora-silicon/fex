@@ -36,6 +36,7 @@ $end_info$
 #include <FEXCore/Utils/InterpreterAOTHelpers.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/Telemetry.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/PrctlUtils.h>
@@ -74,7 +75,7 @@ $end_info$
 
 namespace FEX::Logging {
 static bool SilentLog {};
-static int OutputFD {STDERR_FILENO};
+static std::atomic<int> OutputFD {STDERR_FILENO};
 
 // Set an empty style to disable coloring when FEXServer output is e.g. piped to a file
 static bool DisableOutputColors {};
@@ -111,7 +112,7 @@ void AssertHandler(const char* Message) {
 }
 
 namespace FEXServer {
-  static int FEXServerFD {-1};
+  static std::atomic<int> FEXServerFD {-1};
 
   void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
     FEXServerClient::MsgHandler(FEXServerFD, Level, Message);
@@ -139,12 +140,13 @@ void Init() {
     //
     // We want to maintain the original output location otherwise we
     // can run in to problems of writing to some file
-    auto LogFD = OutputFD;
+    int LogFD = OutputFD;
     if (LogFile == "stderr") {
       LogFD = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
     } else if (LogFile == "server") {
       Logging::FEXServer::FEXServerFD = FEXServerClient::RequestLogFD(FEXServerClient::GetServerFD());
       if (FEXServer::FEXServerFD != -1) {
+        FEXCore::Utils::OwnFDs::Adopt(FEXServer::FEXServerFD);
         LogMan::Throw::InstallHandler(Logging::FEXServer::AssertHandler);
         LogMan::Msg::InstallHandler(Logging::FEXServer::MsgHandler);
       }
@@ -158,6 +160,9 @@ void Init() {
       Logging::SilentLog = true;
     } else {
       OutputFD = LogFD;
+      if (LogFD > STDERR_FILENO) {
+        FEXCore::Utils::OwnFDs::Adopt(OutputFD);
+      }
     }
   }
   DisableOutputColors = !isatty(OutputFD);
@@ -668,17 +673,6 @@ int main(int argc, char** argv, char** const envp) {
   fextl::unique_ptr<FEX::GdbServer> DebugServer;
   if (GdbServer) {
     DebugServer = fextl::make_unique<FEX::GdbServer>(CTX.get(), SignalDelegation.get(), SyscallHandler.get());
-  }
-
-  // Now that we have the syscall handler. Track some FDs that are FEX owned.
-  if (FEX::Logging::OutputFD > 2) {
-    SyscallHandler->FM.TrackFEXFD(FEX::Logging::OutputFD);
-  }
-  if (FEXServerClient::GetServerFD() != -1) {
-    SyscallHandler->FM.TrackFEXFD(FEXServerClient::GetServerFD());
-  }
-  if (FEX::Logging::FEXServer::FEXServerFD != -1) {
-    SyscallHandler->FM.TrackFEXFD(FEX::Logging::FEXServer::FEXServerFD);
   }
 
   if (!CTX->InitCore()) {

@@ -74,6 +74,7 @@ namespace DiskCache {
       FD.reset();
       return false;
     }
+    FD->KeepFromGuest();
 
     bool Valid = false;
     bool TookLock = false;
