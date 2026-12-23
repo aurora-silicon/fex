@@ -15,7 +15,7 @@
       "SVE256",
       "CSSC"
     ],
-    "BinaryCacheVersion": 86
+    "BinaryCacheVersion": 88
   },
   "Instructions": {
     "fstp dword [ebx*4+0x204a20]": {

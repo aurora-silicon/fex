@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <random>
+#include <utility>
 
 namespace {
 using namespace FEXCore::IR;
@@ -1700,4 +1701,115 @@ TEST_CASE("RFCE - knows which flags every op reads and writes") {
       }
     }
   }
+}
+
+TEST_CASE("RFCE - FoldScalarZeroInsert knows nothing about a value that FoldVectorBitwise adds") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  // One pass for all functions, as in a guest thread. Its table of known upper bits keeps its memory between them.
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, /*AFP=*/false, /*SVE256=*/false);
+
+  auto BeginFunction = [&](uint64_t RIP) {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), RIP, 0, 0, 0, 0);
+    OrderedNode* First = IREmit.CreateCodeNode(true, 0);
+    OrderedNode* Second = IREmit.CreateCodeNode(false, 16);
+    Header.first->Blocks = IREmit.WrapNode(First);
+    IREmit.LinkCodeBlocks(First, Second);
+    return std::pair<OrderedNode*, OrderedNode*> {First, Second};
+  };
+  auto StoreXMM1 = [&](Ref Value) {
+    Ref Store = IREmit._StoreRegister(Value, OpSize::i128Bit);
+    Store->Reg = PhysicalRegister(RegClass::FPRFixed, 1).Raw;
+  };
+  auto Exit = [&] {
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+  };
+
+  // A row of 32-bit loads, so that the table says "zero above bit 32" for all IDs from FirstLoad to LastLoad.
+  uint32_t FirstLoad = 0;
+  uint32_t LastLoad = 0;
+  auto RunLoads = [&] {
+    auto [First, Second] = BeginFunction(0x70000);
+    IREmit.SetCurrentCodeBlock(First);
+    Ref Addr = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    for (uint32_t i = 0; i < 256; ++i) {
+      Ref Load = IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Addr, OpSize::i32Bit);
+      LastLoad = IREmit.ViewIR().GetID(Load).Value;
+      if (i == 0) {
+        FirstLoad = LastLoad;
+      }
+    }
+    REQUIRE(LastLoad == FirstLoad + 255);
+
+    // Without an insert the table isn't used.
+    Ref Dest = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+    Ref Src = IREmit._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+    StoreXMM1(IREmit._VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 0, Dest, Src));
+    IREmit._Jump(Second);
+
+    IREmit.SetCurrentCodeBlock(Second);
+    Exit();
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    uint32_t Loads = 0;
+    for (auto [CodeNode, IROp] : IR.GetCode(First)) {
+      Loads += IROp->Op == OP_LOADMEM;
+    }
+    REQUIRE(Loads == 256);
+  };
+
+  // XMM1 is written in the first block, and the second block inserts a scalar into it. Returns if the insert is still there.
+  auto RunInsert = [&](bool Compare) {
+    auto [First, Second] = BeginFunction(0x71000);
+    IREmit.SetCurrentCodeBlock(First);
+    if (Compare) {
+      // PXOR and PCMPEQD. FoldVectorBitwise replaces the comparison with a new VCMPEQZ, which can have ones in every bit.
+      Ref Vector = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref Zero = IREmit._LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+      StoreXMM1(IREmit._VCMPEQ(OpSize::i128Bit, OpSize::i32Bit, Vector, Zero));
+    } else {
+      Ref Addr = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      StoreXMM1(IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Addr, OpSize::i32Bit));
+    }
+    IREmit._Jump(Second);
+
+    IREmit.SetCurrentCodeBlock(Second);
+    Ref Scalar = IREmit._VCastFromGPR(OpSize::i32Bit, OpSize::i32Bit, IREmit._LoadRegister(1, RegClass::GPR, OpSize::i32Bit));
+    Ref Dest = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+    StoreXMM1(IREmit._VInsElement(OpSize::i128Bit, OpSize::i32Bit, 0, 0, Dest, Scalar));
+    Exit();
+
+    const uint32_t CountBefore = IREmit.ViewIR().GetSSACount();
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    if (Compare) {
+      uint32_t CompareID = 0;
+      for (auto [CodeNode, IROp] : IR.GetCode(First)) {
+        if (IROp->Op == OP_VCMPEQZ) {
+          CompareID = IR.GetID(CodeNode).Value;
+        }
+      }
+      // Otherwise this doesn't test anything: the fold has to add a value, and the function before has to have a load with the same ID.
+      REQUIRE(CompareID >= CountBefore);
+      REQUIRE(CompareID >= FirstLoad);
+      REQUIRE(CompareID <= LastLoad);
+    }
+
+    uint32_t Inserts = 0;
+    for (auto [CodeNode, IROp] : IR.GetCode(Second)) {
+      Inserts += IROp->Op == OP_VINSELEMENT;
+    }
+    return Inserts == 1;
+  };
+
+  // The load has zeroes above bit 32, so the insert does nothing.
+  CHECK_FALSE(RunInsert(false));
+
+  RunLoads();
+  CHECK(RunInsert(true));
 }
