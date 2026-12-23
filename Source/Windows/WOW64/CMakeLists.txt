@@ -4,6 +4,7 @@ add_library(wow64fex SHARED
   $<TARGET_OBJECTS:FEXCore_object>)
 
 patch_library_wine(wow64fex)
+check_imports(wow64fex ntdll.dll wow64.dll)
 
 target_include_directories(wow64fex PRIVATE
   "${CMAKE_SOURCE_DIR}/Source/Windows/include/"

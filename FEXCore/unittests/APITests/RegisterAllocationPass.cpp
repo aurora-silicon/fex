@@ -10,9 +10,18 @@
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <numeric>
+#include <random>
+#include <string>
 #include <vector>
+
+#include <fmt/format.h>
 
 namespace FEXCore::IR {
 void SetRegisterAllocationPassGenerationForTest(RegisterAllocationPass* Pass, uint32_t SpillSlotsGenVal);
@@ -422,6 +431,184 @@ TEST_CASE("ConstrainedRAPass - missing arguments stay invalid, and a value used 
   CHECK(Loads == 4U);
 }
 
+TEST_CASE("ConstrainedRAPass - inline constants leave the list, and what is on both sides of them merges") {
+  constexpr uint32_t NumGPR = 4;
+  constexpr uint32_t NumFPR = 4;
+  constexpr uint32_t PairRegs = 2;
+
+  auto PassOwner = CreateRegisterAllocationPass(nullptr);
+  auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+  ConfigureRA(Pass, NumGPR, NumFPR, PairRegs);
+
+  const auto Snap = RunAndCompareFresh(Pass, NumGPR, NumFPR, PairRegs, [](IREmitter& E) {
+    E.ReownOrClaimBuffer();
+    auto Header = E._IRHeader(E.Invalid(), 0x43000, 0, 1, 0, 0);
+    OrderedNode* Block = E.CreateCodeNode(true, 0);
+    Header.first->Blocks = E.WrapNode(Block);
+    E.SetCurrentCodeBlock(Block);
+
+    Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref Offset0 = E._InlineConstant(16);
+    Ref Loaded0 = E._LoadMem(RegClass::GPR, OpSize::i64Bit, Base, Offset0, OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref Offset1 = E._InlineConstant(24);
+    Ref Loaded1 = E._LoadMem(RegClass::GPR, OpSize::i64Bit, Base, Offset1, OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref Sum = E._Add(OpSize::i64Bit, Loaded0, Loaded1);
+    Ref Result = E._Add(OpSize::i64Bit, Sum, E._InlineConstant(5));
+    Ref St = E._StoreRegister(Result, OpSize::i64Bit);
+    St->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+    E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+  });
+
+  const auto& Ops = Snap.Blocks.at(0).Ops;
+  const auto Count = [&Ops](IROps Op) {
+    return std::ranges::count_if(Ops, [Op](const OpSnapshot& Snapshot) { return Snapshot.Op == Op; });
+  };
+  CHECK(Count(OP_INLINECONSTANT) == 0);
+  CHECK(Count(OP_LOADMEM) == 0);
+  CHECK(Count(OP_LOADMEMPAIR) == 1);
+
+  // The op that uses one still finds it.
+  const auto Add = std::ranges::find_if(Ops, [](const OpSnapshot& Op) { return Op.Op == OP_ADD && !Op.Args.at(1).IsImmediate; });
+  REQUIRE(Add != Ops.end());
+  CHECK(Add->Args[1].NonImmOp == OP_INLINECONSTANT);
+  CHECK(Add->Args[1].InlineConst == 5U);
+  CHECK(Add->Reg == PhysicalRegister(RegClass::GPRFixed, 1).Raw);
+}
+
+TEST_CASE("ConstrainedRAPass - the op after a compare of two inline constants stays the same") {
+  constexpr uint32_t NumGPR = 4;
+  constexpr uint32_t NumFPR = 4;
+  constexpr uint32_t PairRegs = 2;
+
+  auto PassOwner = CreateRegisterAllocationPass(nullptr);
+  auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+  ConfigureRA(Pass, NumGPR, NumFPR, PairRegs);
+
+  // The JIT writes a zero that directly follows with the compare. LoadBetween gets removed.
+  const auto OpAfterCompare = [&](bool LoadBetween, bool ConstantBetween) {
+    const auto Snap = RunAndCompareFresh(Pass, NumGPR, NumFPR, PairRegs, [&](IREmitter& E) {
+      E.ReownOrClaimBuffer();
+      auto Header = E._IRHeader(E.Invalid(), 0x44000, 0, 1, 0, 0);
+      OrderedNode* Block = E.CreateCodeNode(true, 0);
+      Header.first->Blocks = E.WrapNode(Block);
+      E.SetCurrentCodeBlock(Block);
+
+      Ref Value = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Zero = E._InlineConstant(0);
+      E._SubNZCV(OpSize::i64Bit, Zero, Zero);
+      if (LoadBetween) {
+        Value = E._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
+      }
+      Ref Five = ConstantBetween ? E._InlineConstant(5) : nullptr;
+      Ref Result = E._Constant(0);
+      Result = E._Add(OpSize::i64Bit, Result, Value);
+      Result = E._Add(OpSize::i64Bit, Result, Five ? Five : E._InlineConstant(6));
+      Ref St = E._StoreRegister(Result, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+      E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+    });
+
+    const auto& Ops = Snap.Blocks.at(0).Ops;
+    const auto Compare = std::ranges::find(Ops, OP_SUBNZCV, &OpSnapshot::Op);
+    REQUIRE(Compare != Ops.end());
+    return (Compare + 1)->Op;
+  };
+
+  CHECK(OpAfterCompare(false, false) == OP_CONSTANT);
+  CHECK(OpAfterCompare(true, false) == OP_CONSTANT);
+  CHECK(OpAfterCompare(false, true) == OP_INLINECONSTANT);
+  CHECK(OpAfterCompare(true, true) == OP_INLINECONSTANT);
+}
+
+TEST_CASE("ConstrainedRAPass - every register of a register file can be in use") {
+  struct Counts {
+    uint32_t GPR, GPRFixed, FPR, FPRFixed;
+  };
+
+  // 64-bit guest, 32-bit guest, and as many as fit.
+  for (const auto& Num : {Counts {7, 18, 14, 16}, Counts {14, 10, 22, 8}, Counts {14, 18, 16, 16}}) {
+    CAPTURE(Num.GPR, Num.GPRFixed, Num.FPR, Num.FPRFixed);
+
+    // Holds all statically allocated registers and more values on top.
+    const auto Run = [&Num](uint32_t NumGPRValues, uint32_t NumFPRValues) {
+      FEXCore::Utils::PooledAllocatorMalloc Alloc;
+      IREmitter E(Alloc, false);
+      E.ReownOrClaimBuffer();
+      auto Header = E._IRHeader(E.Invalid(), 0x45000, 0, 1, 0, 0);
+      OrderedNode* Block = E.CreateCodeNode(true, 0);
+      Header.first->Blocks = E.WrapNode(Block);
+      E.SetCurrentCodeBlock(Block);
+
+      std::vector<Ref> GPRs;
+      for (uint32_t i = 0; i < Num.GPRFixed - 2; ++i) {
+        GPRs.push_back(E._LoadRegister(i, RegClass::GPR, OpSize::i64Bit));
+      }
+      GPRs.push_back(E._LoadPF(OpSize::i64Bit));
+      GPRs.push_back(E._LoadAF(OpSize::i64Bit));
+      for (uint32_t i = 0; i < NumGPRValues; ++i) {
+        GPRs.push_back(E._Add(OpSize::i64Bit, GPRs[0], E._InlineConstant(i + 1)));
+      }
+
+      std::vector<Ref> FPRs;
+      for (uint32_t i = 0; i < Num.FPRFixed; ++i) {
+        FPRs.push_back(E._LoadRegister(i, RegClass::FPR, OpSize::i128Bit));
+      }
+      for (uint32_t i = 0; i < NumFPRValues; ++i) {
+        FPRs.push_back(E._VAdd(OpSize::i128Bit, OpSize::i32Bit, FPRs[0], FPRs[1]));
+      }
+
+      Ref GPRResult = GPRs.back();
+      for (size_t i = GPRs.size() - 1; i-- > 0;) {
+        GPRResult = E._Xor(OpSize::i64Bit, GPRResult, GPRs[i]);
+      }
+      Ref FPRResult = FPRs.back();
+      for (size_t i = FPRs.size() - 1; i-- > 0;) {
+        FPRResult = E._VXor(OpSize::i128Bit, FPRResult, FPRs[i]);
+      }
+      Ref GPRStore = E._StoreRegister(GPRResult, OpSize::i64Bit);
+      GPRStore->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+      Ref FPRStore = E._StoreRegister(FPRResult, OpSize::i128Bit);
+      FPRStore->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+      E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+
+      auto PassOwner = CreateRegisterAllocationPass(nullptr);
+      auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+      Pass->AddRegisters(RegClass::GPR, Num.GPR);
+      Pass->AddRegisters(RegClass::GPRFixed, Num.GPRFixed);
+      Pass->AddRegisters(RegClass::FPR, Num.FPR);
+      Pass->AddRegisters(RegClass::FPRFixed, Num.FPRFixed);
+      Pass->SetNumPairRegs(4);
+      Pass->Run(&E);
+      return CaptureSnapshot(E.ViewIR());
+    };
+
+    const auto Full = Run(Num.GPR, Num.FPR);
+    CHECK(Full.SpillOpCount == 0U);
+    std::vector<uint8_t> GPRs, FPRs;
+    for (const auto& Op : Full.Blocks.at(0).Ops) {
+      CHECK(Op.Op != OP_COPY);
+      CHECK(Op.Op != OP_VMOV);
+      if (Op.Op == OP_ADD) {
+        GPRs.push_back(Op.Reg);
+      } else if (Op.Op == OP_VADD) {
+        FPRs.push_back(Op.Reg);
+      }
+    }
+    // The lowest free register comes first.
+    REQUIRE(GPRs.size() == Num.GPR);
+    for (uint32_t i = 0; i < Num.GPR; ++i) {
+      CHECK(GPRs[i] == PhysicalRegister(RegClass::GPR, i).Raw);
+    }
+    REQUIRE(FPRs.size() == Num.FPR);
+    for (uint32_t i = 0; i < Num.FPR; ++i) {
+      CHECK(FPRs[i] == PhysicalRegister(RegClass::FPR, i).Raw);
+    }
+
+    CHECK(Run(Num.GPR + 1, Num.FPR).SpillOpCount == 1U);
+    CHECK(Run(Num.GPR, Num.FPR + 1).SpillOpCount == 1U);
+  }
+}
+
 TEST_CASE("ConstrainedRAPass - self-restoring NextUses and 12-bit SpillSlotsGen rollover") {
   constexpr uint32_t NumGPR = 4;
   constexpr uint32_t NumFPR = 4;
@@ -562,5 +749,502 @@ TEST_CASE("ConstrainedRAPass - self-restoring NextUses and 12-bit SpillSlotsGen 
     CHECK(SpillRolloverSnap.SpillSlots >= 6U);
     CHECK(SpillRolloverSnap.SpillOpCount >= 6U);
     CHECK(SpillRolloverSnap.FillOpCount >= 6U);
+  }
+}
+
+namespace {
+// The registers that the JIT gives the pass.
+struct RegisterCounts {
+  uint32_t GPR, GPRFixed, FPR, FPRFixed, Pairs;
+};
+constexpr RegisterCounts Guest64Bit {7, 18, 14, 16, 4};
+constexpr RegisterCounts Guest32Bit {14, 10, 22, 8, 10};
+constexpr RegisterCounts ARM64EC {6, 18, 14, 16, 4};
+constexpr RegisterCounts ARM64ECWithAPFLG {8, 18, 14, 16, 4};
+
+fextl::unique_ptr<Pass> CreatePass(const RegisterCounts& Num) {
+  auto PassOwner = CreateRegisterAllocationPass(nullptr);
+  auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+  Pass->AddRegisters(RegClass::GPR, Num.GPR);
+  Pass->AddRegisters(RegClass::GPRFixed, Num.GPRFixed);
+  Pass->AddRegisters(RegClass::FPR, Num.FPR);
+  Pass->AddRegisters(RegClass::FPRFixed, Num.FPRFixed);
+  Pass->SetNumPairRegs(Num.Pairs);
+  return PassOwner;
+}
+
+// One line for each op, with the registers that it got. Those of the guest are R and V, the others r and v.
+std::string Print(const IRListView& IR) {
+  const auto Name = [](PhysicalRegister Reg) {
+    constexpr std::array<char, 5> Classes {'?', 'r', 'R', 'v', 'V'};
+    return fmt::format("{}{}", Classes.at(Reg.Class), uint32_t(Reg.Reg));
+  };
+
+  std::string Out;
+  for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+    for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+      const IROps Op = IROp->Op;
+      if (Op == OP_BEGINBLOCK || Op == OP_ENDBLOCK || Op == OP_JUMP || Op == OP_EXITFUNCTION || Op == OP_INLINEENTRYPOINTOFFSET ||
+          Op == OP_INLINECONSTANT) {
+        continue;
+      }
+
+      Out += '\n';
+      if (const PhysicalRegister Reg(CodeNode); !Reg.IsInvalid()) {
+        Out += Name(Reg) + " = ";
+      }
+      Out += fmt::format("{} i{}", GetName(Op), OpSizeAsBits(IROp->Size));
+
+      const int NumArgs = GetRAArgs(Op);
+      for (int i = 0; i < NumArgs; ++i) {
+        const OrderedNodeWrapper Arg = IROp->Args[i];
+        if (Arg.IsImmediate()) {
+          Out += " " + Name(PhysicalRegister(Arg));
+        } else {
+          Out += fmt::format(" #{}", uint64_t(IR.GetOp<IROp_InlineConstant>(Arg)->Constant));
+        }
+      }
+
+      if (Op == OP_CONSTANT) {
+        Out += fmt::format(" #{}", uint64_t(IROp->C<IROp_Constant>()->Constant));
+      } else if (Op == OP_SPILLREGISTER) {
+        Out += fmt::format(" [{}]", uint32_t(IROp->C<IROp_SpillRegister>()->Slot));
+      } else if (Op == OP_FILLREGISTER) {
+        Out += fmt::format(" [{}]", uint32_t(IROp->C<IROp_FillRegister>()->Slot));
+      }
+    }
+  }
+  return Out;
+}
+
+// Runs all blocks one after the other, before or after register allocation. The result of an op is a hash of its arguments, whatever the op
+// does. So what this returns, a hash of everything that the guest sees, changes with every value that gets lost or mixed up.
+uint64_t Interpret(const IRListView& IR, const RegisterCounts& Num) {
+  // By the raw value of PhysicalRegister. All of them start with something else.
+  std::array<uint64_t, 256> Registers;
+  std::iota(Registers.begin(), Registers.end(), 1);
+  // Values are in their nodes until they get registers.
+  std::vector<uint64_t> Nodes(IR.GetSSACount());
+  std::vector<uint64_t> Slots(IR.SpillSlots());
+  uint64_t Memory = 0;
+
+  const auto Mix = [](uint64_t Hash, uint64_t Value) {
+    return (std::rotl(Hash, 5) ^ Value) * 0x9E37'79B9'7F4A'7C15ULL;
+  };
+  const auto GuestRegister = [&](RegClass Class, uint32_t Reg) -> uint64_t& {
+    return Registers[PhysicalRegister(Class, Reg).Raw];
+  };
+  const auto MixGuestRegisters = [&](uint64_t Hash, uint32_t NumGPRs) {
+    for (uint32_t i = 0; i < NumGPRs; ++i) {
+      Hash = Mix(Hash, GuestRegister(RegClass::GPRFixed, i));
+    }
+    for (uint32_t i = 0; i < Num.FPRFixed; ++i) {
+      Hash = Mix(Hash, GuestRegister(RegClass::FPRFixed, i));
+    }
+    return Hash;
+  };
+  const auto Argument = [&](OrderedNodeWrapper Arg) -> uint64_t& {
+    if (Arg.IsImmediate()) {
+      return Registers[Arg.GetImmediate()];
+    }
+    uint64_t& Value = Nodes[Arg.ID().Value];
+    if (IR.GetOp<IROp_Header>(Arg)->Op == OP_INLINECONSTANT) {
+      Value = IR.GetOp<IROp_InlineConstant>(Arg)->Constant;
+    }
+    return Value;
+  };
+  const uint32_t PF = Num.GPRFixed - 2;
+  const uint32_t AF = Num.GPRFixed - 1;
+
+  for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+    for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+      uint64_t& Result = IR.PostRA() ? Registers[CodeNode->Reg] : Nodes[IR.GetID(CodeNode).Value];
+      const int NumArgs = GetRAArgs(IROp->Op);
+
+      switch (IROp->Op) {
+      case OP_BEGINBLOCK:
+      case OP_ENDBLOCK:
+      case OP_JUMP:
+      case OP_EXITFUNCTION:
+      case OP_INLINEENTRYPOINTOFFSET:
+      case OP_INLINECONSTANT:
+      case OP_ALLOCATEGPR:
+      case OP_ALLOCATEGPRAFTER: break;
+      case OP_LOADREGISTER: {
+        const auto* Op = IROp->C<IROp_LoadRegister>();
+        Result = GuestRegister(Op->Class == RegClass::FPR ? RegClass::FPRFixed : RegClass::GPRFixed, Op->Reg);
+        break;
+      }
+      case OP_LOADPF: Result = GuestRegister(RegClass::GPRFixed, PF); break;
+      case OP_STOREREGISTER: Registers[CodeNode->Reg] = Argument(IROp->Args[0]); break;
+      case OP_STOREAF: GuestRegister(RegClass::GPRFixed, AF) = Argument(IROp->Args[0]); break;
+      case OP_COPY:
+      case OP_VMOV: Result = Argument(IROp->Args[0]); break;
+      case OP_SPILLREGISTER: Slots.at(IROp->C<IROp_SpillRegister>()->Slot) = Argument(IROp->Args[0]); break;
+      case OP_FILLREGISTER: Result = Slots.at(IROp->C<IROp_FillRegister>()->Slot); break;
+      case OP_CONSTANT: Result = IROp->C<IROp_Constant>()->Constant; break;
+      case OP_DIV:
+      case OP_CASPAIR: {
+        // These write their last two arguments.
+        uint64_t Hash = IROp->Op;
+        for (int i = 0; i < NumArgs - 2; ++i) {
+          Hash = Mix(Hash, Argument(IROp->Args[i]));
+        }
+        if (IROp->Op == OP_CASPAIR) {
+          // If this faults, a signal handler sees the registers. PF and AF may already have changed then.
+          Memory = Mix(Memory, MixGuestRegisters(Hash, PF));
+        }
+        Argument(IROp->Args[NumArgs - 2]) = Mix(Hash, 1);
+        Argument(IROp->Args[NumArgs - 1]) = Mix(Hash, 2);
+        break;
+      }
+      default: {
+        uint64_t Hash = Mix(IROp->Op, OpSizeAsBits(IROp->Size));
+        for (int i = 0; i < NumArgs; ++i) {
+          Hash = Mix(Hash, Argument(IROp->Args[i]));
+        }
+        Result = Hash;
+        break;
+      }
+      }
+    }
+  }
+  return MixGuestRegisters(Memory, Num.GPRFixed);
+}
+
+Ref LoadGuest(IREmitter& E, RegClass Class, uint32_t Reg, OpSize Size = OpSize::i64Bit) {
+  return E._LoadRegister(Reg, Class, Size);
+}
+
+void StoreGuest(IREmitter& E, RegClass Class, uint32_t Reg, Ref Value, OpSize Size = OpSize::i64Bit) {
+  Ref Store = E._StoreRegister(Value, Size);
+  Store->Reg = PhysicalRegister(Class, Reg).Raw;
+}
+
+// Builds a function of blocks with the ops that Fill adds. Each block jumps to the next one.
+template<typename FillFn>
+void BuildBlocks(IREmitter& E, uint32_t Count, FillFn&& Fill) {
+  E.ReownOrClaimBuffer();
+  auto Header = E._IRHeader(E.Invalid(), 0x60000, 0, 1, 0, 0);
+  std::vector<Ref> Blocks;
+  for (uint32_t i = 0; i < Count; ++i) {
+    Blocks.push_back(E.CreateCodeNode(i == 0, i * 16));
+  }
+  for (uint32_t i = 1; i < Count; ++i) {
+    E.LinkCodeBlocks(Blocks[i - 1], Blocks[i]);
+  }
+  Header.first->Blocks = E.WrapNode(Blocks[0]);
+
+  for (uint32_t i = 0; i < Count; ++i) {
+    E.SetCurrentCodeBlock(Blocks[i]);
+    Fill(E);
+    if (i + 1 < Count) {
+      E._Jump(Blocks[i + 1]);
+    } else {
+      E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+    }
+  }
+}
+
+// Ops with two results, which should get a pair of registers, while more values are alive than there are registers.
+void FillWithPairs(IREmitter& E) {
+  Ref Base = LoadGuest(E, RegClass::GPR, 0);
+  Ref Old = LoadGuest(E, RegClass::GPR, 3);
+  std::vector<Ref> Values;
+  for (uint32_t i = 0; i < 5; ++i) {
+    Values.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 1)));
+  }
+  Ref Fourth = Values[3];
+  Ref Divisor = E._Constant(1000001);
+  Ref Quotient = E._AllocateGPR(true);
+  Ref Remainder = E._AllocateGPR(true);
+  E._Div(OpSize::i64Bit, Values[0], Values[1], Divisor, Quotient, Remainder);
+  // Old has to leave the register.
+  StoreGuest(E, RegClass::GPRFixed, 3, Quotient);
+
+  Ref ExpectedLo = LoadGuest(E, RegClass::GPR, 0);
+  Ref ExpectedHi = LoadGuest(E, RegClass::GPR, 2);
+  Ref DesiredLo = LoadGuest(E, RegClass::GPR, 3);
+  Ref DesiredHi = LoadGuest(E, RegClass::GPR, 1);
+  Ref Address = LoadGuest(E, RegClass::GPR, 4);
+  Ref Lo = E._AllocateGPR(true);
+  Ref Hi = E._AllocateGPRAfter(Lo);
+  E._CASPair(OpSize::i64Bit, ExpectedLo, ExpectedHi, DesiredLo, DesiredHi, Address, Lo, Hi);
+  StoreGuest(E, RegClass::GPRFixed, 0, Lo);
+
+  Values.insert(Values.end(), {Divisor, Quotient, Remainder, Old});
+  Ref Result = Hi;
+  for (Ref Value : Values) {
+    Result = E._Xor(OpSize::i64Bit, Result, Value);
+  }
+  Result = E._Bfi(OpSize::i64Bit, 8, 8, Result, Fourth);
+  StoreGuest(E, RegClass::GPRFixed, 2, Result);
+}
+
+// More vectors of 256 and 128 bits than there are registers.
+void FillWithVectors(IREmitter& E) {
+  constexpr auto Wide = OpSize::i256Bit;
+  constexpr auto Narrow = OpSize::i128Bit;
+  constexpr auto Element = OpSize::i32Bit;
+  Ref First = LoadGuest(E, RegClass::FPR, 0, Wide);
+  Ref Second = LoadGuest(E, RegClass::FPR, 1, Wide);
+  Ref Zero = E._LoadNamedVectorConstant(Wide, NamedVectorConstant::NAMED_VECTOR_ZERO);
+  std::vector<Ref> NarrowValues, WideValues;
+  for (uint32_t i = 0; i < 5; ++i) {
+    NarrowValues.push_back(E._VAdd(Narrow, Element, First, Zero));
+  }
+  for (uint32_t i = 0; i < 10; ++i) {
+    WideValues.push_back(E._VAdd(Wide, Element, First, Second));
+  }
+  // Second has to leave the register.
+  StoreGuest(E, RegClass::FPRFixed, 1, NarrowValues[0], Narrow);
+
+  Ref Result = NarrowValues[0];
+  for (uint32_t i = 1; i < 5; ++i) {
+    Result = E._VInsElement(Narrow, Element, 1, 0, Result, NarrowValues[i]);
+  }
+  StoreGuest(E, RegClass::FPRFixed, 2, Result, Narrow);
+
+  Result = Second;
+  for (Ref Value : WideValues) {
+    Result = E._VAdd(Wide, Element, Result, Value);
+  }
+  Result = E._VAdd(Wide, Element, Result, Zero);
+  StoreGuest(E, RegClass::FPRFixed, 0, Result, Wide);
+}
+
+// Every value can be used until the end.
+void FillRandomly(IREmitter& E, const RegisterCounts& Num, std::mt19937& Rng) {
+  constexpr auto Size = OpSize::i64Bit;
+  constexpr auto Element = OpSize::i32Bit;
+  const uint32_t NumGuestGPRs = Num.GPRFixed - 2;
+  std::vector<Ref> GPRs {LoadGuest(E, RegClass::GPR, 0)};
+  std::vector<Ref> FPRs {LoadGuest(E, RegClass::FPR, 0, OpSize::i256Bit)};
+  const auto AnyGPR = [&] {
+    return GPRs[Rng() % GPRs.size()];
+  };
+  const auto AnyFPR = [&] {
+    return FPRs[Rng() % FPRs.size()];
+  };
+
+  for (uint32_t i = 1; i <= 300; ++i) {
+    const uint32_t Kind = Rng() % 16;
+    const auto VectorSize = Rng() % 2 ? OpSize::i256Bit : OpSize::i128Bit;
+    if (Kind == 0) {
+      GPRs.push_back(LoadGuest(E, RegClass::GPR, Rng() % NumGuestGPRs));
+    } else if (Kind == 1) {
+      FPRs.push_back(LoadGuest(E, RegClass::FPR, Rng() % Num.FPRFixed, VectorSize));
+    } else if (Kind == 2) {
+      Ref Value = AnyGPR();
+      StoreGuest(E, RegClass::GPRFixed, Rng() % NumGuestGPRs, Value);
+    } else if (Kind == 3) {
+      Ref Value = AnyFPR();
+      StoreGuest(E, RegClass::FPRFixed, Rng() % Num.FPRFixed, Value, VectorSize);
+    } else if (Kind == 4) {
+      GPRs.push_back(E._LoadPF(Size));
+    } else if (Kind == 5) {
+      E._StoreAF(AnyGPR(), Size);
+    } else if (Kind == 6) {
+      // Too large for an inline constant
+      GPRs.push_back(E._Constant(0x10001 * i));
+    } else if (Kind == 7) {
+      FPRs.push_back(E._LoadNamedVectorConstant(VectorSize, NamedVectorConstant::NAMED_VECTOR_ZERO));
+    } else if (Kind == 8) {
+      Ref Value = AnyGPR();
+      GPRs.push_back(E._Add(Size, Value, E._InlineConstant(i)));
+    } else if (Kind == 9) {
+      Ref Dest = AnyGPR();
+      Ref Src = AnyGPR();
+      GPRs.push_back(E._Bfi(Size, 8, 8, Dest, Src));
+    } else if (Kind == 10) {
+      Ref Dest = AnyFPR();
+      Ref Src = AnyFPR();
+      FPRs.push_back(E._VInsElement(VectorSize, Element, 1, 0, Dest, Src));
+    } else if (Kind <= 12) {
+      Ref Src1 = AnyFPR();
+      Ref Src2 = AnyFPR();
+      FPRs.push_back(E._VAdd(VectorSize, Element, Src1, Src2));
+    } else if (Kind == 13) {
+      Ref Src1 = AnyGPR();
+      Ref Src2 = AnyGPR();
+      GPRs.push_back(E._Xor(Size, Src1, Src2));
+    } else if (Kind == 14) {
+      Ref Lower = AnyGPR();
+      Ref Upper = AnyGPR();
+      Ref Divisor = AnyGPR();
+      Ref Quotient = E._AllocateGPR(true);
+      Ref Remainder = E._AllocateGPR(true);
+      E._Div(Size, Lower, Upper, Divisor, Quotient, Remainder);
+      GPRs.insert(GPRs.end(), {Quotient, Remainder});
+    } else {
+      // This one has seven arguments. Only the results need registers.
+      Ref ExpectedLo = LoadGuest(E, RegClass::GPR, 0);
+      Ref ExpectedHi = LoadGuest(E, RegClass::GPR, 2);
+      Ref DesiredLo = LoadGuest(E, RegClass::GPR, 3);
+      Ref DesiredHi = LoadGuest(E, RegClass::GPR, 1);
+      Ref Address = LoadGuest(E, RegClass::GPR, 4);
+      Ref Lo = E._AllocateGPR(true);
+      Ref Hi = E._AllocateGPRAfter(Lo);
+      E._CASPair(Size, ExpectedLo, ExpectedHi, DesiredLo, DesiredHi, Address, Lo, Hi);
+      GPRs.insert(GPRs.end(), {Lo, Hi});
+    }
+  }
+
+  for (uint32_t i = 0; i < 4; ++i) {
+    StoreGuest(E, RegClass::GPRFixed, i, AnyGPR());
+    StoreGuest(E, RegClass::FPRFixed, i, AnyFPR(), OpSize::i256Bit);
+  }
+}
+} // namespace
+
+// This fails for every other choice of registers and of values to spill. If you change that on purpose, copy the new result from the
+// output, and look through it before.
+TEST_CASE("ConstrainedRAPass - more values than registers, with the expected result written down") {
+  const auto Allocate = [](const RegisterCounts& Num, void (*Fill)(IREmitter&)) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    BuildBlocks(IREmit, 1, Fill);
+    CreatePass(Num)->Run(&IREmit);
+    return Print(IREmit.ViewIR());
+  };
+
+  CHECK(Allocate(Guest64Bit, FillWithPairs) == R"(
+r0 = Add i64 R0 #1
+r1 = Add i64 R0 #2
+r2 = Add i64 R0 #3
+r3 = Add i64 R0 #4
+r4 = Add i64 R0 #5
+r5 = Constant i64 #1000001
+SpillRegister i64 r4 [0]
+r4 = Constant i64 #1000001
+Div i64 r0 r1 r4 r6 r5
+r4 = Copy i64 R3
+R3 = StoreRegister i64 r6
+SpillRegister i64 r4 [1]
+SpillRegister i64 r5 [2]
+CASPair i64 R0 R2 R3 R1 R4 r4 r5
+R0 = StoreRegister i64 r4
+r0 = Xor i64 r5 r0
+r0 = Xor i64 r0 r1
+r0 = Xor i64 r0 r2
+r0 = Xor i64 r0 r3
+r1 = FillRegister i64 [0]
+r0 = Xor i64 r0 r1
+r1 = Constant i64 #1000001
+r0 = Xor i64 r0 r1
+r0 = Xor i64 r0 r6
+r1 = FillRegister i64 [2]
+r0 = Xor i64 r0 r1
+r1 = FillRegister i64 [1]
+R2 = Xor i64 r0 r1
+R2 = Bfi i64 R2 r3)");
+
+  CHECK(Allocate(ARM64EC, FillWithPairs) == R"(
+r0 = Add i64 R0 #1
+r1 = Add i64 R0 #2
+r2 = Add i64 R0 #3
+r3 = Add i64 R0 #4
+r4 = Add i64 R0 #5
+r5 = Constant i64 #1000001
+SpillRegister i64 r4 [0]
+SpillRegister i64 r3 [1]
+r3 = Constant i64 #1000001
+Div i64 r0 r1 r3 r5 r4
+r3 = Copy i64 R3
+R3 = StoreRegister i64 r5
+SpillRegister i64 r3 [2]
+SpillRegister i64 r4 [3]
+CASPair i64 R0 R2 R3 R1 R4 r3 r4
+R0 = StoreRegister i64 r3
+r0 = Xor i64 r4 r0
+r0 = Xor i64 r0 r1
+r0 = Xor i64 r0 r2
+r1 = FillRegister i64 [1]
+r0 = Xor i64 r0 r1
+r2 = FillRegister i64 [0]
+r0 = Xor i64 r0 r2
+r2 = Constant i64 #1000001
+r0 = Xor i64 r0 r2
+r0 = Xor i64 r0 r5
+r2 = FillRegister i64 [3]
+r0 = Xor i64 r0 r2
+r2 = FillRegister i64 [2]
+R2 = Xor i64 r0 r2
+R2 = Bfi i64 R2 r1)");
+
+  CHECK(Allocate(Guest64Bit, FillWithVectors) == R"(
+v0 = LoadNamedVectorConstant i256
+v1 = VAdd i128 V0 v0
+v2 = VAdd i128 V0 v0
+v3 = VAdd i128 V0 v0
+v4 = VAdd i128 V0 v0
+v5 = VAdd i128 V0 v0
+v6 = VAdd i256 V0 V1
+v7 = VAdd i256 V0 V1
+v8 = VAdd i256 V0 V1
+v9 = VAdd i256 V0 V1
+v10 = VAdd i256 V0 V1
+v11 = VAdd i256 V0 V1
+v12 = VAdd i256 V0 V1
+v13 = VAdd i256 V0 V1
+v0 = VAdd i256 V0 V1
+SpillRegister i256 v0 [0]
+v0 = VAdd i256 V0 V1
+SpillRegister i256 v0 [1]
+v0 = VMov i256 V1
+V1 = StoreRegister i128 v1
+V2 = VInsElement i128 v1 v2
+V2 = VInsElement i128 V2 v3
+V2 = VInsElement i128 V2 v4
+V2 = VInsElement i128 V2 v5
+v0 = VAdd i256 v0 v6
+v0 = VAdd i256 v0 v7
+v0 = VAdd i256 v0 v8
+v0 = VAdd i256 v0 v9
+v0 = VAdd i256 v0 v10
+v0 = VAdd i256 v0 v11
+v0 = VAdd i256 v0 v12
+v0 = VAdd i256 v0 v13
+v1 = FillRegister i256 [0]
+v0 = VAdd i256 v0 v1
+v1 = FillRegister i256 [1]
+v0 = VAdd i256 v0 v1
+v1 = LoadNamedVectorConstant i256
+V0 = VAdd i256 v0 v1)");
+}
+
+TEST_CASE("ConstrainedRAPass - every op still gets the values that it uses") {
+  for (const auto& Num : {Guest64Bit, Guest32Bit, ARM64EC, ARM64ECWithAPFLG}) {
+    CAPTURE(Num.GPR, Num.GPRFixed, Num.FPR, Num.FPRFixed);
+
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    // Used again for all functions, as in the JIT.
+    auto Pass = CreatePass(Num);
+    std::mt19937 Rng(0x4EA);
+    size_t Wrong = 0;
+    size_t Spills = 0;
+    size_t Fills = 0;
+    size_t Fingerprint = 0;
+
+    for (uint32_t Iter = 0; Iter < 100; ++Iter) {
+      // The pass takes some of its state from one block to the next, like the free spill slots.
+      const uint32_t BlockCount = 1 + Rng() % 4;
+      BuildBlocks(IREmit, BlockCount, [&](IREmitter& E) { FillRandomly(E, Num, Rng); });
+      const uint64_t Expected = Interpret(IREmit.ViewIR(), Num);
+      Pass->Run(&IREmit);
+      Wrong += Interpret(IREmit.ViewIR(), Num) != Expected;
+
+      const auto Snap = CaptureSnapshot(IREmit.ViewIR());
+      Spills += Snap.SpillOpCount;
+      Fills += Snap.FillOpCount;
+      Fingerprint = std::rotl(Fingerprint, 1) ^ std::hash<std::string> {}(Print(IREmit.ViewIR()));
+    }
+
+    // To compare two versions of the pass, run them with -s.
+    CAPTURE(Fingerprint);
+    CHECK(Wrong == 0U);
+    CHECK(Spills > 5000U);
+    CHECK(Fills > 5000U);
   }
 }

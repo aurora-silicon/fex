@@ -5,6 +5,7 @@ add_library(arm64ecfex SHARED
   $<TARGET_OBJECTS:FEXCore_object>)
 
 patch_library_wine(arm64ecfex)
+check_imports(arm64ecfex ntdll.dll)
 
 target_include_directories(arm64ecfex PRIVATE
   "${CMAKE_SOURCE_DIR}/Source/Windows/include/"

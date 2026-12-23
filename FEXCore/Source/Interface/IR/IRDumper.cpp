@@ -96,6 +96,12 @@ static void PrintArg(fextl::ostringstream* out, const IRListView* IR, OrderedNod
   }
 
   auto [CodeNode, IROp] = IR->at(Arg)();
+  if (IROp->Op == OP_INLINECONSTANT && IR->PostRA()) {
+    // The register allocator took it out of the list, so its value is only here.
+    PrintArg(out, IR, static_cast<uint64_t>(IROp->C<IROp_InlineConstant>()->Constant));
+    return;
+  }
+
   const auto ArgID = Arg.ID();
 
   if (ArgID.IsInvalid()) {
