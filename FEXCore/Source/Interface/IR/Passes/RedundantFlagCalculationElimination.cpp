@@ -491,6 +491,7 @@ private:
     fextl::vector<SearchStep> Search;
     uint32_t Count = 0;
     uint32_t CurrentBlock = 0;
+    bool HasCompare = false; // in any block
   };
   NarrowScratch Narrow;
   void InitNarrowRegisters(const IRListView& CurrentIR);
@@ -1351,6 +1352,7 @@ void DeadFlagCalculationEliminination::InitNarrowRegisters(const IRListView& Cur
     Narrow.LoadsBeforeFault.resize(Count);
   }
   Narrow.Count = Count;
+  Narrow.HasCompare = false;
   Narrow.Blocks.assign(CFG.BlockMap.size(), {});
 }
 
@@ -4315,6 +4317,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           }
           if (!Eliminated && (IROp->Op == OP_SUBNZCV || IROp->Op == OP_ADDNZCV) && IROp->Size < OpSize::i32Bit && Narrow.Count) {
             Narrow.Blocks[BlockIROp->ID].HasCompare = true;
+            Narrow.HasCompare = true;
           }
         }
 
@@ -6704,7 +6707,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     }
   }
 
-  if (CurrentIR.GetHeader()->NarrowFlags) {
+  if (CurrentIR.GetHeader()->NarrowFlags && Narrow.HasCompare) {
     InlineNarrowConstants(IREmit, CurrentIR);
   }
 
