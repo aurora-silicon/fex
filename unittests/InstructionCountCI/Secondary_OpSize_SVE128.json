@@ -7,8 +7,7 @@
     "DisabledHostFeatures": [
       "SVE256",
       "AFP"
-    ],
-    "BinaryCacheVersion": 89
+    ]
   },
   "Instructions": {
     "psrlw xmm0, xmm1": {

@@ -12,12 +12,14 @@
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/DiskCache.h>
 #include <FEXCore/Core/DiskCacheFileMapper.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/fextl/fmt.h>
 #include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/Threads.h>
 
@@ -44,6 +46,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <xxhash.h>
 
 namespace {
 class EmptyLayer final : public FEXCore::Config::Layer {
@@ -750,6 +753,48 @@ TEST_CASE("DiskCache - pruning removes nothing but unused caches of FEX") {
     Process P;
     CHECK(fs::exists(File));
   }
+}
+
+TEST_CASE("DiskCache - a cache of another version isn't used") {
+  namespace fs = std::filesystem;
+  TempDir Dir;
+  SetupConfig(Dir, 1024 * 1024);
+  uint64_t Features {};
+  {
+    Process P;
+    P.Compile(0);
+    Features = P.Impl->HostFeatures.HashForCaching().HostFeaturesHash;
+  }
+  const auto FolderOfVersion = [&](auto Version) {
+    struct __attribute__((packed)) {
+      decltype(Version) FormatVersion;
+      uint64_t HostFeaturesHash;
+    } const Key {Version, Features};
+    return Dir.Path / fextl::fmt::format("{:016x}", XXH3_64bits(&Key, sizeof(Key))).c_str();
+  };
+
+  const auto Version = FEXCore::DiskCache::GetFormatVersion();
+  static_assert(sizeof(Version) == 8);
+  const auto Current = BucketDir(Dir);
+  REQUIRE((Current == FolderOfVersion(Version)));
+
+  // The version had 16 bits before. All 64 bits count now.
+  for (const auto& Other : {FolderOfVersion(static_cast<uint16_t>(Version)), FolderOfVersion(uint16_t {85}), FolderOfVersion(Version ^ 1),
+                            FolderOfVersion(Version ^ (1ULL << 63))}) {
+    CAPTURE(Other.string());
+    fs::rename(Current, Other);
+    {
+      Process P;
+      CHECK_FALSE(P.Hits(0));
+    }
+    // Another FEX may still use it.
+    CHECK(fs::exists(Other));
+    fs::remove_all(Current);
+    fs::rename(Other, Current);
+  }
+
+  Process P;
+  CHECK(P.Hits(0));
 }
 
 TEST_CASE("DiskCache - the guest can't close the files of the cache") {

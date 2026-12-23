@@ -10,8 +10,7 @@
       "FLAGM2",
       "MOPS",
       "CSSC"
-    ],
-    "BinaryCacheVersion": 89
+    ]
   },
   "Instructions": {
     "add bl, cl": {

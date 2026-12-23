@@ -283,10 +283,9 @@ namespace DiskCache {
   };
 
   static constexpr uint16_t AnonPrefixGuestBytes = 64;
-  // The current version of the diskcache.
-  // This must be changed any time codegen changes occur!
-  // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 89;
+  // GetFormatVersion() is the current version of the disk cache. Nobody has to raise it: the build computes it from the sources that
+  // decide what the cache stores, see DISKCACHE_VERSION_INPUTS in FEXCore/Source/CMakeLists.txt. Any edit of these files makes all
+  // older caches invalid, also one of a comment.
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 
