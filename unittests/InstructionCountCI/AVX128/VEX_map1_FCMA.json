@@ -9,7 +9,7 @@
       "SVE256",
       "SVE128"
     ],
-    "BinaryCacheVersion": 78
+    "BinaryCacheVersion": 79
   },
   "Instructions": {
     "vaddsubpd xmm0, xmm1, xmm2": {
