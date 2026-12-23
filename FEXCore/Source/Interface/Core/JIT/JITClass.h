@@ -206,6 +206,12 @@ private:
     bool CarryInverted;
   };
   fextl::vector<PendingDivideErrorStub> PendingDivideErrorStubs;
+  struct PendingCodeChangedStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    // The guest instruction that has to be translated again
+    uint64_t GuestEntryOffset;
+  };
+  fextl::vector<PendingCodeChangedStub> PendingCodeChangedStubs;
 
   // Sets the x86 flags of a COMISS after the branch on it was taken.
   struct PendingFloatFlagsStub {
@@ -791,6 +797,7 @@ private:
   // Adds code that raises #DE for the guest instruction that is being compiled, and returns the label to branch to. The next call can
   // invalidate the pointer.
   ARMEmitter::ForwardLabel* AddDivideErrorStub();
+  void EmitCodeChangedStubs();
   // Turns the raw flags of an FCMP into those of a COMISS. Cond is a condition that is known to hold for the raw flags.
   void EmitFloatFlags(IR::CondClass Cond, uint8_t Flags);
 

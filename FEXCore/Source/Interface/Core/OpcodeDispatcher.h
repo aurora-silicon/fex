@@ -1325,6 +1325,16 @@ public:
     }
   }
 
+  // Before a check of the guest code. If that fails, it leaves the block, and other code goes on with the guest's state. So everything has
+  // to be where the end of a block leaves it.
+  void StoreStateForCodeCheck() {
+    FlushRegisterCache();
+    // In MMX state the x87 stack is in the context already.
+    if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
+      _SyncStackToSlow();
+    }
+  }
+
   // Stores the cached registers in Bits. They stay cached.
   [[gnu::noinline]] void WriteRegisterCache(uint64_t Bits) {
     RegCache.Written &= ~Bits;
