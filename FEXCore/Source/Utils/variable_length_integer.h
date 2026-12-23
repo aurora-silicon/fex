@@ -3,6 +3,8 @@
 
 #include <FEXCore/Utils/CompilerDefs.h>
 
+#include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdint>
 #include <cstddef>
@@ -227,27 +229,29 @@ public:
   }
 
   static size_t Encode(uint8_t* dst, uint64_t data_arm, uint64_t data_rip) {
-    auto vl8_type = reinterpret_cast<vl8_enc*>(dst);
-    auto vl16_type = reinterpret_cast<vl16_enc*>(dst);
     auto vl32_type = reinterpret_cast<vl32_enc*>(dst);
     auto vl64_type = reinterpret_cast<vl64_enc*>(dst);
 
-    if (can_encode_vl8(data_arm, data_rip)) {
-      *vl8_type = {
+    // What fits in 8 bits fits in 16 bits too, and nearly all pairs fit in one of them. Which one is hard to predict, so don't branch on
+    // it: the last byte is written first, and the first byte replaces it if there is only one.
+    if (can_encode_vl16(data_arm, data_rip)) {
+      const bool is_vl8 = can_encode_vl8(data_arm, data_rip);
+      const size_t size = is_vl8 ? sizeof(vl8_enc) : sizeof(vl16_enc);
+      const auto vl8_byte = std::bit_cast<uint8_t>(vl8_enc {
         .IntegerARMPC = static_cast<uint8_t>((data_arm - 1) >> vl8_arm_align_bits),
         .IntegerX86RIP = static_cast<uint8_t>(data_rip - 1),
         .Type = vl8_type_header,
-      };
-      return sizeof(vl8_enc);
-    } else if (can_encode_vl16(data_arm, data_rip)) {
-      *vl16_type = {
+      });
+      const auto vl16_bytes = std::bit_cast<std::array<uint8_t, sizeof(vl16_enc)>>(vl16_enc {
         .HighBits {
           .IntegerX86RIP = static_cast<int8_t>(static_cast<int64_t>(data_rip)),
           .Type = vl16_type_header,
         },
-        .IntegerARMPC = static_cast<int8_t>(static_cast<int64_t>(data_arm) >> vl8_arm_align_bits),
-      };
-      return sizeof(vl16_enc);
+        .IntegerARMPC = static_cast<int8_t>(static_cast<int64_t>(data_arm) >> vl16_arm_align_bits),
+      });
+      dst[size - 1] = vl16_bytes[1];
+      dst[0] = is_vl8 ? vl8_byte : vl16_bytes[0];
+      return size;
     } else if (can_encode_vl32(data_arm, data_rip)) {
       *vl32_type = {
         .Type = vl32_type_header,
@@ -314,32 +318,24 @@ private:
   };
   static_assert(sizeof(vl64_enc) == 17);
 
+  // Returns 0 if data is one of [min, max] << align_bits. The number of values has to be a power of two: then the distance from the first
+  // one only has bits of max - min set, and one comparison is enough for several ranges.
+  static constexpr uint64_t outside_bits(uint64_t data, int64_t min, int64_t max, int64_t align_bits) {
+    return (data - (static_cast<uint64_t>(min) << align_bits)) & ~(static_cast<uint64_t>(max - min) << align_bits);
+  }
+
   // vl8 can hold a two small unsigned integers.
   // Encoded in 8-bit.
   constexpr static int64_t vl8_type_header = 0;
   constexpr static int64_t vl8_arm_min = 1;
   constexpr static int64_t vl8_arm_max = 16;
   constexpr static int64_t vl8_arm_align_bits = 2;
-  constexpr static int64_t vl8_arm_shift_mask = (1U << vl8_arm_align_bits) - 1;
   constexpr static int64_t vl8_pc_min = 1;
   constexpr static int64_t vl8_pc_max = 8;
+  static_assert(std::has_single_bit<uint64_t>(vl8_arm_max - vl8_arm_min + 1) && std::has_single_bit<uint64_t>(vl8_pc_max - vl8_pc_min + 1));
   static bool can_encode_vl8(uint64_t data_arm, uint64_t data_rip) {
-    // GuestPC can only be [1,8] bytes.
-    if (data_rip < vl8_pc_min || data_rip > vl8_pc_max) {
-      return false;
-    }
-    // Unaligned doesn't fit at all.
-    if (data_arm & vl8_arm_shift_mask) {
-      return false;
-    }
-
-    // HostPC can only be [1,16] instructions.
-    int64_t ShiftedHostPC = data_arm >> vl8_arm_align_bits;
-    if (ShiftedHostPC < vl8_arm_min || ShiftedHostPC > vl8_arm_max) {
-      return false;
-    }
-
-    return true;
+    // GuestPC can only be [1,8] bytes, and HostPC only [1,16] instructions. Unaligned doesn't fit at all.
+    return (outside_bits(data_arm, vl8_arm_min, vl8_arm_max, vl8_arm_align_bits) | outside_bits(data_rip, vl8_pc_min, vl8_pc_max, 0)) == 0;
   }
 
   // vl16 can hold a two small signed integers
@@ -348,27 +344,12 @@ private:
   constexpr static int64_t vl16_arm_min = -128;
   constexpr static int64_t vl16_arm_max = 127;
   constexpr static int64_t vl16_arm_align_bits = 2;
-  constexpr static int64_t vl16_arm_shift_mask = (1U << vl16_arm_align_bits) - 1;
   constexpr static int64_t vl16_pc_min = -32;
   constexpr static int64_t vl16_pc_max = 31;
-  static bool can_encode_vl16(int64_t data_arm, int64_t data_rip) {
-    // GuestPC can only be [-32,31] bytes.
-    if (data_rip < vl16_pc_min || data_rip > vl16_pc_max) {
-      return false;
-    }
-
-    // Unaligned doesn't fit at all.
-    if (data_arm & vl16_arm_shift_mask) {
-      return false;
-    }
-
-    // HostPC can only be [-128,127] instructions.
-    int64_t ShiftedHostPC = data_arm >> vl16_arm_align_bits;
-    if (ShiftedHostPC < vl16_arm_min || ShiftedHostPC > vl16_arm_max) {
-      return false;
-    }
-
-    return true;
+  static_assert(std::has_single_bit<uint64_t>(vl16_arm_max - vl16_arm_min + 1) && std::has_single_bit<uint64_t>(vl16_pc_max - vl16_pc_min + 1));
+  static bool can_encode_vl16(uint64_t data_arm, uint64_t data_rip) {
+    // GuestPC can only be [-32,31] bytes, and HostPC only [-128,127] instructions. Unaligned doesn't fit at all.
+    return (outside_bits(data_arm, vl16_arm_min, vl16_arm_max, vl16_arm_align_bits) | outside_bits(data_rip, vl16_pc_min, vl16_pc_max, 0)) == 0;
   }
 
   // vl32 can hold a two 32-bit integers.
