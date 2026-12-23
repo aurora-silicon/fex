@@ -254,7 +254,7 @@ TEST_CASE("CodeBufferMove - a thread that serializes after a drop forgets entrie
     auto Guard = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Thread);
     REQUIRE(Map.InvalidateRange(MoveEnv::Page, 0x1000));
     REQUIRE(Cache.InvalidateCacheRange(MoveEnv::Page, 0x1000));
-    REQUIRE(Set.Ways[0].GuestCode == 0);
+    REQUIRE(Set.Ways[0].GuestCode != MoveEnv::A);
     // What the dispatcher does if it has read the entry from L2 right before that
     Set = Before;
     Env.CTX->CountCodeDrop();

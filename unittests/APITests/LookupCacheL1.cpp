@@ -122,7 +122,8 @@ TEST_CASE("LookupCacheL1 - clearing removes every entry") {
   }
   for (const auto& Set : Table) {
     for (const auto& Way : Set.Ways) {
-      CHECK(Way.GuestCode == 0);
+      // 0 would be an entry for the address 0 in the first set.
+      CHECK(Way.GuestCode == (&Set == &Table[0] ? 1 : 0));
       // A lookup that has just read the old GuestCode must not get a null pointer
       CHECK(Way.HostCode != 0);
     }
