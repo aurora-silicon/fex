@@ -5,7 +5,6 @@
 #include <FEXCore/fextl/queue.h>
 #include <FEXCore/fextl/set.h>
 
-#include <algorithm>
 #include <bit>
 #include <condition_variable>
 #include <cstddef>
@@ -54,17 +53,6 @@ inline size_t StripRootFSPrefix(std::string_view ProgramPath, std::string_view R
     return 0;
   }
   return RootFS.size();
-}
-
-// Extract the interpreter line after "#!" up to the first newline (or end of buffer).
-// Returns std::nullopt if the buffer is too short or does not start with "#!".
-inline std::optional<std::string_view> ExtractShebangLine(std::span<const char> Header) {
-  if (Header.size() <= 2 || Header[0] != '#' || Header[1] != '!') {
-    return std::nullopt;
-  }
-  const auto Begin = Header.begin() + 2;
-  const auto End = std::find(Begin, Header.end(), '\n');
-  return std::string_view(Header.data() + 2, static_cast<size_t>(End - Begin));
 }
 
 // Overflow-safe half-open containment check: Address in [SectionBase, SectionBase + SectionSize)

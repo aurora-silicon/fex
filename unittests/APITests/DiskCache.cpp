@@ -24,6 +24,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -31,6 +32,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -57,11 +59,24 @@ class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
   void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return std::nullopt;
+    if (!File) {
+      return std::nullopt;
+    }
+    return FEXCore::ExecutableFileSectionInfo {*File, FileBegin, FileBegin, FileEnd};
   }
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
     return {0, UINT64_MAX, false};
   }
+  void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Start, uint64_t Length) override {
+    if (OnProtect) {
+      OnProtect(Start, Length);
+    }
+  }
+
+  // The file that all code is from, if any
+  const FEXCore::ExecutableFileInfo* File {};
+  uintptr_t FileBegin {}, FileEnd {};
+  std::function<void(uint64_t, uint64_t)> OnProtect;
 };
 
 // Exercise the mapped read path too. Closing an fd alone leaves its mapped file alive.
@@ -1035,6 +1050,172 @@ TEST_CASE("DiskCache - replay tracks exactly the guest pages and bytes covered b
   FEXCore::Config::Shutdown();
 }
 
+// The target isn't compared, because the relocation takes it from the guest's code. If the guest changes it later, that has to drop the block.
+TEST_CASE("DiskCache - the target of a branch is on a page of the block") {
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    // jmp +0x10, with a page boundary behind the opcode
+    constexpr std::array<uint8_t, 5> GuestCode {0xE9, 0x10, 0, 0, 0};
+    memcpy(P.Code + PageSize - 1, GuestCode.data(), GuestCode.size());
+    const auto RIP = P.RIP(0) + PageSize - 1;
+    REQUIRE(P.Impl->CompileBlock(P.Thread->CurrentFrame, RIP) != 0);
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      P.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(P.Thread, RIP, 0, true, false);
+      std::optional<uint64_t> Key;
+      const auto Hit = P.Impl->DiskCache.Lookup(P.Thread, std::nullopt, RIP, Key);
+      REQUIRE(Hit);
+      const uint64_t Pages[] {P.RIP(0), P.RIP(0) + PageSize};
+      CHECK(std::ranges::equal(Hit->GuestPages, Pages));
+    }
+
+    // The same for a block that goes on behind the page with the target
+    using Decoder = FEXCore::Frontend::Decoder;
+    constexpr uint64_t Size = PageSize + 1 + 6;
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> Key;
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, RIP, Key));
+      REQUIRE(Key);
+      Decoder::DecodedBlocks Jump {.Entry = RIP, .Size = GuestCode.size(), .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS};
+      // This kind isn't compared either, and needs no relocation.
+      Jump.DataMasks.push_back({.FieldAddress = RIP + 1, .Type = Decoder::DataMaskType::NOP, .ValueSize = 4});
+      Decoder::DecodedBlockInformation Info {};
+      Info.Blocks.push_back(std::move(Jump));
+      Info.Blocks.push_back({.Entry = RIP + PageSize + 1, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostCode[12] {};
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{RIP, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, RIP, *Key, {reinterpret_cast<const uint8_t*>(RIP), Size}, Compiled, {}, &Info));
+    }
+    P.Reopen();
+    {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      std::optional<uint64_t> Key;
+      const auto Hit = Cache.Lookup(P.Thread, Region, RIP, Key);
+      REQUIRE(Hit);
+      const uint64_t Pages[] {P.RIP(0), P.RIP(0) + PageSize, P.RIP(0) + 2 * PageSize};
+      CHECK(std::ranges::equal(Hit->GuestPages, Pages));
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
+// A lookup reuses the hash of the guest's code for the next candidate if that compares the same bytes. Such a block can still end elsewhere.
+TEST_CASE("DiskCache - candidates that compare the same bytes have their own pages") {
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    const auto RIP = P.RIP(0) + PageSize - 8;
+    uint8_t& FirstByte = P.Code[PageSize - 8];
+    FEXCore::ExecutableFileInfo File;
+    const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+    auto& Cache = P.Impl->DiskCache;
+    using Decoder = FEXCore::Frontend::Decoder;
+    std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+
+    // The first six bytes are compared. The long block ends on the next page.
+    constexpr uint8_t LongBlock = 1, ShortBlock = 2;
+    const auto Store = [&](uint8_t Block, uint64_t Size) {
+      FirstByte = Block;
+      std::optional<uint64_t> Key;
+      REQUIRE_FALSE(Cache.Lookup(P.Thread, Region, RIP, Key));
+      REQUIRE(Key);
+      Decoder::DecodedBlockInformation Info {};
+      Info.Blocks.push_back({.Entry = RIP, .Size = 6, .BlockStatus = Decoder::DecodedBlockStatus::SUCCESS});
+      uint8_t HostCode[12] {};
+      FEXCore::CPU::CPUBackend::CompiledCode Compiled {.BlockBegin = HostCode, .EntryPoints = {{RIP, HostCode}}, .Size = sizeof(HostCode)};
+      REQUIRE(Cache.Store(P.Thread, Region, RIP, *Key, {reinterpret_cast<const uint8_t*>(RIP), Size}, Compiled, {}, &Info));
+    };
+    Store(LongBlock, 12);
+    // Later ones are tried first.
+    Store(ShortBlock, 6);
+
+    const auto PagesOf = [&](uint8_t Block) {
+      FirstByte = Block;
+      std::optional<uint64_t> Key;
+      const auto Hit = Cache.Lookup(P.Thread, Region, RIP, Key);
+      REQUIRE(Hit);
+      return std::vector<uint64_t> {Hit->GuestPages.begin(), Hit->GuestPages.end()};
+    };
+    CHECK(PagesOf(LongBlock) == std::vector {P.RIP(0), P.RIP(0) + PageSize});
+    CHECK(PagesOf(ShortBlock) == std::vector {P.RIP(0)});
+  }
+  FEXCore::Config::Shutdown();
+}
+
+// A write to a page that isn't protected yet goes unnoticed. So whatever another thread writes until the protection has to be seen by the
+// comparison that follows it.
+TEST_CASE("DiskCache - all pages of a block are protected before they are compared") {
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::ExecutableFileInfo File;
+  File.FileId = 0x1234;
+  // mov eax, 1; ret, with a page boundary in the middle
+  constexpr std::array<uint8_t, 6> GuestCode {0xB8, 1, 0, 0, 0, 0xC3};
+  constexpr uint64_t Start = PageSize - 3;
+  using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
+
+  for (const bool IsHit : {false, true}) {
+    Process P;
+    memcpy(P.Code + Start, GuestCode.data(), GuestCode.size());
+    P.SyscallHandler.File = &File;
+    P.SyscallHandler.FileBegin = P.RIP(0);
+    P.SyscallHandler.FileEnd = P.RIP(0) + Process::CodeSize;
+    const auto RIP = P.RIP(0) + Start;
+    const FEXCore::ExecutableFileSectionInfo Region {File, P.RIP(0), P.RIP(0), P.RIP(0) + Process::CodeSize};
+    // As in CompileBlock
+    const auto IsStored = [&] {
+      std::shared_lock Lock(P.CTX->GetCodeInvalidationMutex());
+      P.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(P.Thread, RIP, 0, true, true);
+      std::optional<uint64_t> Key;
+      return P.Impl->DiskCache.Lookup(P.Thread, Region, RIP, Key).has_value();
+    };
+    if (IsHit) {
+      Ranges Protected;
+      P.SyscallHandler.OnProtect = [&](uint64_t Base, uint64_t Length) {
+        Protected.emplace_back(Base, Length);
+      };
+      REQUIRE(IsStored());
+      // Each page once
+      CHECK(Protected == Ranges {{P.RIP(0), PageSize}, {P.RIP(0) + PageSize, PageSize}});
+      // Changed at the last moment, on each of the two pages
+      for (const uint64_t Offset : {1, 4}) {
+        CAPTURE(Offset);
+        P.SyscallHandler.OnProtect = [&](uint64_t Base, uint64_t Length) {
+          if (RIP + Offset >= Base && RIP + Offset < Base + Length) {
+            P.Code[Start + Offset] = 7;
+          }
+        };
+        CHECK_FALSE(IsStored());
+        CHECK(P.Code[Start + Offset] == 7);
+        P.Code[Start + Offset] = GuestCode[Offset];
+      }
+    }
+    P.SyscallHandler.OnProtect = {};
+    REQUIRE(P.Impl->CompileBlock(P.Thread->CurrentFrame, RIP) != 0);
+    if (IsHit) {
+      // Pages with code are protected already.
+      uint32_t Calls = 0;
+      P.SyscallHandler.OnProtect = [&](uint64_t, uint64_t) {
+        ++Calls;
+      };
+      CHECK(IsStored());
+      CHECK(Calls == 0);
+    }
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - alternating writers append small and large records at the current file end") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 20);
@@ -1239,8 +1420,8 @@ TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing 
     CHECK(Index.size() == 1);
 
     // (b) Store a multi-page block whose trailing DataMask ends at CurEndExtent, producing a valid {8, 0} extent.
-    // The 8-byte block starts 4 bytes before a page boundary; bytes [4, 8) on the next page are masked out,
-    // so Lookup must accept the block and report only the first page without corrupting GuestPages.
+    // The 8-byte block starts 4 bytes before a page boundary; bytes [4, 8) on the next page are masked out.
+    // Lookup must accept the block and report both pages, as a relocation can depend on masked bytes.
     using Decoder = FEXCore::Frontend::Decoder;
     const uint64_t Page0 = reinterpret_cast<uint64_t>(P.Code);
     const uint64_t Base = Page0 + 4096 - 4;
@@ -1273,8 +1454,9 @@ TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing 
       REQUIRE(Hit);
       REQUIRE(Hit->HostCode.size() == 12);
       CHECK(Hit->HostCode[0] == 0x5A);
-      REQUIRE(Hit->GuestPages.size() == 1);
+      REQUIRE(Hit->GuestPages.size() == 2);
       CHECK(Hit->GuestPages[0] == Page0);
+      CHECK(Hit->GuestPages[1] == Page0 + 4096);
     }
   }
   FEXCore::Config::Shutdown();

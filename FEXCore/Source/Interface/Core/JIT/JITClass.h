@@ -173,6 +173,14 @@ private:
   };
   fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
 
+  // Raises #DE for one division.
+  struct PendingDivideErrorStub {
+    ARMEmitter::ForwardLabel Label;
+    uint64_t GuestEntryOffset;
+    bool CarryInverted;
+  };
+  fextl::vector<PendingDivideErrorStub> PendingDivideErrorStubs;
+
 #ifdef _WIN32
   struct PendingExternalEntryStub {
     uint64_t GuestRIP;
@@ -720,8 +728,21 @@ private:
   void EmitTFCheck();
   bool CompilingCheckTF {};
 
+  // Saves the host flags to State.flags. Clobbers TMP1.
+  void SpillNZCV();
+  // Restores them from there. Clobbers TMP1.
+  void FillNZCV();
+  // Unsigned 128-bit by 64-bit division. Goes to DoesNotFit before it writes Quotient and Remainder, if the quotient has more than 64 bits
+  // or the divisor is zero. Clobbers NZCV and the temporary registers.
   void EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper, ARMEmitter::Register Lower,
-                  ARMEmitter::Register Divisor);
+                  ARMEmitter::Register Divisor, ARMEmitter::ForwardLabel* DoesNotFit);
+  // Divides Upper:Lower by Divisor, each of Size, which is 8 to 32 bits. An 8-bit division has no Upper, its dividend is the low 16 bits of
+  // Lower. Goes to DivideError before it writes Quotient and Remainder. Clobbers the temporary registers, keeps NZCV.
+  void EmitNarrowingDivide(IR::OpSize Size, bool Signed, ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Lower,
+                           IR::OrderedNodeWrapper Upper, ARMEmitter::Register Divisor, ARMEmitter::ForwardLabel* DivideError);
+  // Adds code that raises #DE for the guest instruction that is being compiled, and returns the label to branch to. The next call can
+  // invalidate the pointer.
+  ARMEmitter::ForwardLabel* AddDivideErrorStub();
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck(uint32_t GuestEntryOffset);

@@ -8,6 +8,7 @@ $end_info$
 #include "CodeEmitter/Emitter.h"
 #include "FEXCore/IR/IR.h"
 #include "Interface/Context/Context.h"
+#include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/JITClass.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
@@ -965,9 +966,12 @@ DEF_OP(PExt) {
 // https://ridiculousfish.com/blog/posts/labor-of-division-episode-iv.html
 // https://ridiculousfish.com/blog/posts/labor-of-division-episode-v.html
 void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper,
-                              ARMEmitter::Register Lower, ARMEmitter::Register Divisor) {
+                              ARMEmitter::Register Lower, ARMEmitter::Register Divisor, ARMEmitter::ForwardLabel* DoesNotFit) {
   const auto EmitSize = ARMEmitter::Size::i64Bit;
-  ARMEmitter::ForwardLabel UpperReduced {};
+
+  // The algorithm needs Upper < Divisor. Otherwise the quotient doesn't fit or the divisor is zero.
+  cmp(EmitSize, Upper, Divisor);
+  (void)b(ARMEmitter::Condition::CC_HS, DoesNotFit);
 
   // We work in base 2**32.
   // A uint32 holds a single digit. A uint64 holds two digits.
@@ -985,16 +989,9 @@ void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Registe
   // A partial remainder.
   const auto Rem = TMP3;
 
-  // Check for overflow and divide by 0.
-  // TODO: IF FEX handled #DE, we could simplify this I think.
   if (NumHi != Upper) {
     mov(EmitSize, NumHi, Upper);
   }
-  cmp(EmitSize, Upper, Divisor);
-  (void)b(ARMEmitter::Condition::CC_LO, &UpperReduced);
-  udiv(EmitSize, Quotient, Upper, Divisor);
-  msub(EmitSize, NumHi, Quotient, Divisor, Upper);
-  (void)Bind(&UpperReduced);
 
   // Determine the normalization factor. We multiply den by this, so that its leading digit is at
   // least half b. In binary this means just shifting left by the number of leading zeros, so that
@@ -1099,128 +1096,172 @@ void Arm64JITCore::EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Registe
   orr(EmitSize, Quotient, Remainder, Quotient, ARMEmitter::ShiftType::LSL, 32);
 }
 
+ARMEmitter::ForwardLabel* Arm64JITCore::AddDivideErrorStub() {
+  const auto& GuestOpcode = DebugData->GuestOpcodes.back();
+  return &PendingDivideErrorStubs
+            .emplace_back(PendingDivideErrorStub {.GuestEntryOffset = GuestOpcode.GuestEntryOffset, .CarryInverted = GuestOpcode.CarryInverted})
+            .Label;
+}
+
+void Arm64JITCore::EmitNarrowingDivide(IR::OpSize Size, bool Signed, ARMEmitter::Register Quotient, ARMEmitter::Register Remainder,
+                                       ARMEmitter::Register Lower, IR::OrderedNodeWrapper Upper, ARMEmitter::Register Divisor,
+                                       ARMEmitter::ForwardLabel* DivideError) {
+  const auto EmitSize = Size == IR::OpSize::i32Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+  const auto Bits = IR::OpSizeAsBits(Size);
+  const auto Dividend = TMP1;
+  const auto WideDivisor = TMP2;
+  const auto WideQuotient = TMP3;
+
+  // The registers can have anything above their Size.
+  if (Upper.IsInvalid()) {
+    if (Signed) {
+      sbfx(EmitSize, Dividend, Lower, 0, Bits * 2);
+    } else {
+      ubfx(EmitSize, Dividend, Lower, 0, Bits * 2);
+    }
+  } else {
+    mov(EmitSize, Dividend, Lower);
+    bfi(EmitSize, Dividend, GetReg(Upper), Bits, Bits);
+  }
+
+  // Zero only if the quotient fits in Size. If the dividend fills the register, the most negative one divided by -1 wraps to itself, which
+  // doesn't fit either.
+  const auto Excess = TMP4;
+  if (Signed) {
+    const auto Extend = Size == IR::OpSize::i8Bit  ? ARMEmitter::ExtendedType::SXTB :
+                        Size == IR::OpSize::i16Bit ? ARMEmitter::ExtendedType::SXTH :
+                                                     ARMEmitter::ExtendedType::SXTW;
+    sbfx(EmitSize, WideDivisor, Divisor, 0, Bits);
+    cbz_OrRestart(EmitSize, WideDivisor, DivideError);
+    sdiv(EmitSize, WideQuotient, Dividend, WideDivisor);
+    sub(EmitSize, Excess, WideQuotient, WideQuotient, Extend);
+  } else {
+    ubfx(EmitSize, WideDivisor, Divisor, 0, Bits);
+    cbz_OrRestart(EmitSize, WideDivisor, DivideError);
+    udiv(EmitSize, WideQuotient, Dividend, WideDivisor);
+    lsr(EmitSize, Excess, WideQuotient, Bits);
+  }
+  cbnz_OrRestart(EmitSize, Excess, DivideError);
+
+  // Both results fit in Size now. Zero-extends them from 32 bits.
+  msub(ARMEmitter::Size::i32Bit, Remainder, WideQuotient, WideDivisor, Dividend);
+  mov(ARMEmitter::Size::i32Bit, Quotient, WideQuotient);
+}
+
+// The long divisions need NZCV, which can hold the flags of the guest.
+void Arm64JITCore::SpillNZCV() {
+  mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
+  str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
+}
+
+void Arm64JITCore::FillNZCV() {
+  ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
+  msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+}
+
+// The outputs can be the registers of the guest. At a fault, every division leaves them as they were.
 DEF_OP(Div) {
   auto Op = IROp->C<IR::IROp_Div>();
   const auto OpSize = IROp->Size;
 
   const auto Quotient = GetReg(Op->OutQuotient);
   const auto Remainder = GetReg(Op->OutRemainder);
-  auto Lower = GetReg(Op->Lower);
-  auto Divisor = GetReg(Op->Divisor);
+  const auto Lower = GetReg(Op->Lower);
+  const auto Divisor = GetReg(Op->Divisor);
+  auto* DivideError = AddDivideErrorStub();
 
-  if (Op->Upper.IsInvalid()) {
+  const auto DivideLower = [&] {
     const auto EmitSize = ConvertSize(IROp);
-
-    if (OpSize == IR::OpSize::i8Bit) {
-      sxtb(EmitSize, TMP1, Lower);
-      sxtb(EmitSize, TMP2, Divisor);
-
-      Lower = TMP1;
-      Divisor = TMP2;
-    } else if (OpSize == IR::OpSize::i16Bit) {
-      sxth(EmitSize, TMP1, Lower);
-      sxth(EmitSize, TMP2, Divisor);
-
-      Lower = TMP1;
-      Divisor = TMP2;
-    }
+    cbz_OrRestart(EmitSize, Divisor, DivideError);
+    // Only the most negative number divided by -1 doesn't fit.
+    eor(EmitSize, TMP1, Lower, 1ULL << (IR::OpSizeAsBits(OpSize) - 1));
+    orn(EmitSize, TMP1, TMP1, Divisor);
+    cbz_OrRestart(EmitSize, TMP1, DivideError);
 
     sdiv(EmitSize, Quotient, Lower, Divisor);
     msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+  };
+
+  if (OpSize >= IR::OpSize::i32Bit && Op->Upper.IsInvalid()) {
+    DivideLower();
     return;
   }
 
-  const auto EmitSize = OpSize >= IR::OpSize::i32Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+  if (OpSize < IR::OpSize::i64Bit) {
+    EmitNarrowingDivide(OpSize, true, Quotient, Remainder, Lower, Op->Upper, Divisor, DivideError);
+    return;
+  }
+
+  // 128-bit by 64-bit
+  const auto EmitSize = ARMEmitter::Size::i64Bit;
   const auto Upper = GetReg(Op->Upper);
+  ARMEmitter::ForwardLabel Only64Bit {};
+  ARMEmitter::ForwardLabel LongDIVRet {};
 
-  // Each source is OpSize in size
-  // So you can have up to a 128bit divide from x86-64
-  switch (OpSize) {
-  case IR::OpSize::i16Bit: {
-    uxth(EmitSize, TMP1, Lower);
-    bfi(EmitSize, TMP1, Upper, 16, 16);
-    sxth(EmitSize, TMP2, Divisor);
-    sdiv(EmitSize, Quotient, TMP1, TMP2);
-    msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
-    break;
+  // Check if the upper bits match the sign-extended top bit of the lower 64 bits.
+  eor(EmitSize, TMP1, Upper, Lower, ARMEmitter::ShiftType::ASR, 63);
+
+  // If the sign bit matches then the result is zero
+  (void)cbz(EmitSize, TMP1, &Only64Bit);
+
+  // Long divide
+  // EmitDivllu() is the unsigned case, so we need to "cast" to unsigned first,
+  // and then apply the correct sign back to the results afterwards.
+  {
+    const auto Sign = TMP1;
+    const auto AbsUpper = TMP3;
+    const auto AbsLower = TMP4;
+    const auto AbsDivisor = TMP2;
+    ARMEmitter::ForwardLabel DoesNotFit {};
+
+    SpillNZCV();
+    // EmitDivllu() writes these before it is known that the signed quotient fits.
+    stp<ARMEmitter::IndexType::PRE>(Quotient.X(), Remainder.X(), ARMEmitter::Reg::rsp, -16);
+
+    // Extract sign bit of the dividend.
+    asr(EmitSize, Sign, Upper, 63);
+
+    // Compute absolute value of the 128 bit dividend.
+    eor(EmitSize, AbsLower, Lower, Sign);
+    eor(EmitSize, AbsUpper, Upper, Sign);
+    subs(EmitSize, AbsLower, AbsLower, Sign);
+    sbc(EmitSize, AbsUpper, AbsUpper, Sign);
+
+    // Absolute value of the divisor.
+    cmp(EmitSize, Divisor, 0);
+    cneg(EmitSize, AbsDivisor, Divisor, ARMEmitter::Condition::CC_LT);
+
+    // Now do the unsigned divide.
+    EmitDivllu(Quotient, Remainder, AbsUpper, AbsLower, AbsDivisor, &DoesNotFit);
+
+    // The quotient is negative when the dividend and the divisor have different signs.
+    eor(EmitSize, TMP1, Upper, Divisor);
+    cmp(EmitSize, TMP1, 0);
+    cneg(EmitSize, Quotient, Quotient, ARMEmitter::Condition::CC_LT);
+
+    // It isn't zero here, so if it has the wrong sign then it was too large.
+    eor(EmitSize, TMP1, TMP1, Quotient);
+    (void)tbnz(TMP1, 63, &DoesNotFit);
+
+    FillNZCV();
+    add(EmitSize, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 16);
+
+    // Compute the remainder.
+    msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+
+    // Skip 64-bit path
+    (void)b(&LongDIVRet);
+
+    (void)Bind(&DoesNotFit);
+    FillNZCV();
+    ldp<ARMEmitter::IndexType::POST>(Quotient.X(), Remainder.X(), ARMEmitter::Reg::rsp, 16);
+    b_OrRestart(DivideError);
   }
-  case IR::OpSize::i32Bit: {
-    // TODO: 32-bit operation should be guaranteed not to leave garbage in the upper bits.
-    mov(EmitSize, TMP1, Lower);
-    bfi(EmitSize, TMP1, Upper, 32, 32);
-    sxtw(TMP2, Divisor.W());
-    sdiv(EmitSize, Quotient, TMP1, TMP2);
-    msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
-    break;
-  }
-  case IR::OpSize::i64Bit: {
-    ARMEmitter::ForwardLabel Only64Bit {};
-    ARMEmitter::ForwardLabel LongDIVRet {};
 
-    // Check if the upper bits match the sign-extended top bit of the lower 64 bits.
-    eor(EmitSize, TMP1, Upper, Lower, ARMEmitter::ShiftType::ASR, 63);
+  (void)Bind(&Only64Bit);
+  DivideLower();
 
-    // If the sign bit matches then the result is zero
-    (void)cbz(EmitSize, TMP1, &Only64Bit);
-    // The x86 instruction raises #DE when the divisor is zero which we don't do.
-    // TODO: #DE
-    (void)cbz(EmitSize, Divisor, &Only64Bit);
-
-    // Long divide
-    // EmitDivllu() is the unsigned case, so we need to "cast" to unsigned first,
-    // and then apply the correct sign back to the results afterwards.
-    {
-      const auto Sign = TMP1;
-      const auto AbsUpper = TMP3;
-      const auto AbsLower = TMP4;
-      const auto AbsDivisor = TMP2;
-
-      mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
-      str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
-
-      // Extract sign bit of the dividend.
-      asr(EmitSize, Sign, Upper, 63);
-
-      // Compute absolute value of the 128 bit dividend.
-      eor(EmitSize, AbsLower, Lower, Sign);
-      eor(EmitSize, AbsUpper, Upper, Sign);
-      subs(EmitSize, AbsLower, AbsLower, Sign);
-      sbc(EmitSize, AbsUpper, AbsUpper, Sign);
-
-      // Absolute value of the divisor.
-      cmp(EmitSize, Divisor, 0);
-      cneg(EmitSize, AbsDivisor, Divisor, ARMEmitter::Condition::CC_LT);
-
-      // Now do the unsigned divide.
-      EmitDivllu(Quotient, Remainder, AbsUpper, AbsLower, AbsDivisor);
-
-      // The quotient is negative when the dividend and the divisor have different signs.
-      eor(EmitSize, TMP1, Upper, Divisor);
-      cmp(EmitSize, TMP1, 0);
-      cneg(EmitSize, Quotient, Quotient, ARMEmitter::Condition::CC_LT);
-
-      ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
-      msr(ARMEmitter::SystemRegister::NZCV, TMP1);
-
-      // Compute the remainder.
-      msub(EmitSize, Remainder, Quotient, Divisor, Lower);
-
-      // Skip 64-bit path
-      (void)b(&LongDIVRet);
-    }
-
-    (void)Bind(&Only64Bit);
-    // 64-Bit only
-    {
-      sdiv(EmitSize, Quotient, Lower, Divisor);
-      msub(EmitSize, Remainder, Quotient, Divisor, Lower);
-    }
-
-    (void)Bind(&LongDIVRet);
-    break;
-  }
-  default: LOGMAN_MSG_A_FMT("Unknown DIV Size: {}", OpSize); break;
-  }
+  (void)Bind(&LongDIVRet);
 }
 
 DEF_OP(UDiv) {
@@ -1231,79 +1272,57 @@ DEF_OP(UDiv) {
   const auto Remainder = GetReg(Op->OutRemainder);
   const auto Lower = GetReg(Op->Lower);
   const auto Divisor = GetReg(Op->Divisor);
+  auto* DivideError = AddDivideErrorStub();
 
-  // Each source is OpSize in size
-  // So you can have up to a 128bit divide from x86-64=
-  if (Op->Upper.IsInvalid()) {
+  const auto DivideLower = [&] {
     const auto EmitSize = ConvertSize(IROp);
+    cbz_OrRestart(EmitSize, Divisor, DivideError);
     udiv(EmitSize, Quotient, Lower, Divisor);
     msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+  };
+
+  if (OpSize >= IR::OpSize::i32Bit && Op->Upper.IsInvalid()) {
+    DivideLower();
     return;
   }
 
-  const auto EmitSize = OpSize >= IR::OpSize::i32Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+  if (OpSize < IR::OpSize::i64Bit) {
+    EmitNarrowingDivide(OpSize, false, Quotient, Remainder, Lower, Op->Upper, Divisor, DivideError);
+    return;
+  }
+
+  // 128-bit by 64-bit
+  const auto EmitSize = ARMEmitter::Size::i64Bit;
   const auto Upper = GetReg(Op->Upper);
+  ARMEmitter::ForwardLabel Only64Bit {};
+  ARMEmitter::ForwardLabel LongDIVRet {};
 
-  switch (OpSize) {
-  case IR::OpSize::i16Bit: {
-    uxth(EmitSize, TMP1, Lower);
-    bfi(EmitSize, TMP1, Upper, 16, 16);
-    udiv(EmitSize, Quotient, TMP1, Divisor);
-    msub(EmitSize, Remainder, Quotient, Divisor, TMP1);
-    break;
+  // Check the upper bits for zero
+  // If the upper bits are zero then we can do a 64-bit divide
+  (void)cbz(EmitSize, Upper, &Only64Bit);
+
+  // Long divide
+  {
+    ARMEmitter::ForwardLabel DoesNotFit {};
+    SpillNZCV();
+    EmitDivllu(Quotient, Remainder, Upper, Lower, Divisor, &DoesNotFit);
+    FillNZCV();
+
+    // Compute the remainder.
+    msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+
+    // Skip 64-bit path
+    (void)b(&LongDIVRet);
+
+    (void)Bind(&DoesNotFit);
+    FillNZCV();
+    b_OrRestart(DivideError);
   }
-  case IR::OpSize::i32Bit: {
-    // We need to mask divisor if we have Upper bits, since the frontend does
-    // not on the hope that we can optimize to use the path above.
-    mov(ARMEmitter::Size::i32Bit, TMP2, Divisor);
 
-    // TODO: 32-bit operation should be guaranteed not to leave garbage in the upper bits.
-    mov(EmitSize, TMP1, Lower);
-    bfi(EmitSize, TMP1, Upper, 32, 32);
-    udiv(EmitSize, Quotient, TMP1, TMP2);
-    msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
-    break;
-  }
-  case IR::OpSize::i64Bit: {
-    ARMEmitter::ForwardLabel Only64Bit {};
-    ARMEmitter::ForwardLabel LongDIVRet {};
+  (void)Bind(&Only64Bit);
+  DivideLower();
 
-    // Check the upper bits for zero
-    // If the upper bits are zero then we can do a 64-bit divide
-    (void)cbz(EmitSize, Upper, &Only64Bit);
-    // The x86 instruction raises #DE when the divisor is zero which we don't do.
-    // TODO: #DE
-    (void)cbz(EmitSize, Divisor, &Only64Bit);
-
-    // Long divide
-    {
-      mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
-      str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
-
-      EmitDivllu(Quotient, Remainder, Upper, Lower, Divisor);
-
-      ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
-      msr(ARMEmitter::SystemRegister::NZCV, TMP1);
-
-      // Compute the remainder.
-      msub(EmitSize, Remainder, Quotient, Divisor, Lower);
-
-      // Skip 64-bit path
-      (void)b(&LongDIVRet);
-    }
-
-    (void)Bind(&Only64Bit);
-    // 64-Bit only
-    {
-      udiv(EmitSize, Quotient, Lower, Divisor);
-      msub(EmitSize, Remainder, Quotient, Divisor, Lower);
-    }
-
-    (void)Bind(&LongDIVRet);
-    break;
-  }
-  default: LOGMAN_MSG_A_FMT("Unknown LUDIV Size: {}", OpSize); break;
-  }
+  (void)Bind(&LongDIVRet);
 }
 
 DEF_OP(Not) {

@@ -47,7 +47,7 @@ $end_info$
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXHeaderUtils/Filesystem.h>
-#include <FEXHeaderUtils/StringArgumentParser.h>
+#include <FEXHeaderUtils/Shebang.h>
 
 #include <atomic>
 #include <cerrno>
@@ -236,48 +236,50 @@ static void* DiskCacheFilemapper(FEXCore::File::File::FileHandleType Handle, uin
   return Result;
 }
 
-bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fextl::vector<fextl::string>* args) {
+static std::optional<FHU::FileHeader> ReadProgramHeader(const fextl::string& Filename, const fextl::string& RootFS) {
   int FD {-1};
 
   // Attempt to open the filename from the rootfs first. This has to be the file that the loader will find.
   // The kernel would follow an absolute link from the host's root instead of the rootfs.
-  FD = open(ELFCodeLoader::ResolveRootfsFile(*Filename, RootFS).c_str(), O_RDONLY | O_CLOEXEC);
+  FD = open(ELFCodeLoader::ResolveRootfsFile(Filename, RootFS).c_str(), O_RDONLY | O_CLOEXEC);
   if (FD == -1) {
     // Failing that, attempt to open the filename directly.
-    FD = open(Filename->c_str(), O_RDONLY | O_CLOEXEC);
+    FD = open(Filename.c_str(), O_RDONLY | O_CLOEXEC);
     if (FD == -1) {
-      return false;
+      return std::nullopt;
     }
   }
 
-  std::array<char, 257> Header;
+  FHU::FileHeader Header {};
   ssize_t ReadSize {};
   do {
     ReadSize = pread(FD, Header.data(), Header.size(), 0);
   } while (ReadSize == -1 && errno == EINTR);
   close(FD);
 
-  // Is the file large enough for shebang (and check ReadSize before building span)
-  if (ReadSize <= 2) {
-    return false;
+  if (ReadSize <= 0) {
+    return std::nullopt;
   }
+  return Header;
+}
 
-  const auto Data = std::span<const char>(Header.data(), static_cast<size_t>(ReadSize));
-
-  // Handle shebang files
-  if (const auto InterpreterLine = FEXCore::Utils::InterpreterAOT::ExtractShebangLine(Data)) {
-    const auto ShebangArguments = FHU::ParseArgumentsFromString(*InterpreterLine);
-    if (ShebangArguments.empty()) {
-      return false;
+// Replaces a script with its interpreter, until that isn't a script. Returns false if a file is missing or empty.
+bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fextl::vector<fextl::string>* args) {
+  for (int Scripts = 1; const auto Header = ReadProgramHeader(*Filename, RootFS); ++Scripts) {
+    const auto Script = FHU::ParseShebang(*Header);
+    // execve already returned ELOOP for too many scripts. This only ends the loop if FEX was started with one of them directly.
+    if (!Script || Scripts > FHU::MaxScripts) {
+      return true;
     }
+    *Filename = Script->Interpreter;
 
-    // Executable argument
-    *Filename = ShebangArguments.at(0);
-
-    // Insert all the arguments at the start
-    args->insert(args->begin(), ShebangArguments.begin(), ShebangArguments.end());
+    // The interpreter and its argument go in front of all others.
+    if (Script->Argument) {
+      args->emplace(args->begin(), *Script->Argument);
+    }
+    args->emplace(args->begin(), Script->Interpreter);
   }
-  return true;
+  return false;
 }
 
 /**
@@ -544,7 +546,7 @@ int main(int argc, char** argv, char** const envp) {
   bool ProgramExists = InterpreterHandler(&Program.ProgramPath, LDPath(), &Args);
 
   if (!ExecutedWithFD && FEXFD == -1 && !ProgramExists) {
-    // Early exit if the program passed in doesn't exist
+    // Early exit if the program passed in, or the interpreter of a script, doesn't exist
     // Will prevent a crash later
     fextl::fmt::print(stderr, "{}: command not found\n", Program.ProgramPath);
     return -ENOEXEC;
@@ -688,10 +690,10 @@ int main(int argc, char** argv, char** const envp) {
   SyscallHandler->DeserializeSeccompFD(ParentThread, FEXSeccompFD);
 
   // Load VDSO in to memory prior to mapping our ELFs.
-  auto VDSOMapping = FEX::VDSO::LoadVDSOThunks(ParentThread->Thread, Loader.Is64BitMode(), SyscallHandler.get());
+  auto VDSOMapping = FEX::VDSO::LoadVDSO(ParentThread->Thread, Loader.Is64BitMode(), SyscallHandler.get());
 
   // Pass in our VDSO thunks
-  ThunkHandler->AppendThunkDefinitions(FEX::VDSO::GetVDSOThunkDefinitions(Loader.Is64BitMode()));
+  ThunkHandler->AppendThunkDefinitions(FEX::VDSO::GetVDSOThunkDefinitions());
   SignalDelegation->SetVDSOSymbols();
 
   {
@@ -713,11 +715,6 @@ int main(int argc, char** argv, char** const envp) {
     // Request code cache generation, from the FEXServer if there is one
     if (FEXServerClient::GetServerFD() != -1) {
       FEXServerClient::PopulateCodeCache(FEXServerClient::GetServerFD(), Loader.GetMainElfFD(), FEXCore::Config::Get_MULTIBLOCK());
-    }
-
-    if (VDSOMapping) {
-      // Finalize code cache for libVDSO-guest.so. This needs to be done explicitly since VDSO doesn't use LoadLib.
-      SyscallHandler->TriggerGuestLibWrapperCodeCacheLoad(*ParentThread->Thread, reinterpret_cast<uintptr_t>(VDSOMapping.VDSOBase));
     }
   }
 

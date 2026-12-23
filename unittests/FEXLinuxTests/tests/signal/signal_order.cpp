@@ -103,3 +103,62 @@ TEST_CASE("signal order") {
     CHECK(Order[i - 1] == ExpectedOrder[i - 1]);
   }
 }
+
+// The handlers in the order in which they ran. The value of a realtime signal is added to its number.
+static volatile int RunCount;
+static int Runs[8];
+
+static void RecordRun(int Signal, siginfo_t* Info, void*) {
+  if (RunCount < 8) {
+    Runs[RunCount] = Signal + (Signal == SIGRTMIN ? Info->si_value.sival_int : 0);
+    RunCount = RunCount + 1;
+  }
+}
+
+TEST_CASE("signal order: several signals that one call unblocks") {
+  const int RT = SIGRTMIN;
+  // Linux starts the handlers in the order of the signal numbers, and those of the same realtime signal as they were sent. If sa_mask is
+  // empty, each one is interrupted by the next one before its first instruction. So the last one runs first, except that a signal blocks
+  // itself.
+  constexpr int Total = 5;
+  const int WithMask[Total] = {SIGHUP, SIGUSR1, SIGUSR2, RT + 100, RT + 200};
+  const int WithoutMask[Total] = {RT + 100, RT + 200, SIGUSR2, SIGUSR1, SIGHUP};
+
+  for (const bool BlockAll : {false, true}) {
+    CAPTURE(BlockAll);
+    struct sigaction Action {};
+    Action.sa_sigaction = RecordRun;
+    Action.sa_flags = SA_SIGINFO;
+    if (BlockAll) {
+      sigfillset(&Action.sa_mask);
+    } else {
+      sigemptyset(&Action.sa_mask);
+    }
+
+    sigset_t Blocked, Old;
+    sigemptyset(&Blocked);
+    for (int Signal : {SIGHUP, SIGUSR1, SIGUSR2, RT}) {
+      REQUIRE(sigaction(Signal, &Action, nullptr) == 0);
+      sigaddset(&Blocked, Signal);
+    }
+    REQUIRE(sigprocmask(SIG_BLOCK, &Blocked, &Old) == 0);
+
+    RunCount = 0;
+    for (int Value : {100, 200}) {
+      sigval Data {};
+      Data.sival_int = Value;
+      REQUIRE(sigqueue(getpid(), RT, Data) == 0);
+    }
+    for (int Signal : {SIGUSR2, SIGUSR1, SIGHUP}) {
+      REQUIRE(raise(Signal) == 0);
+    }
+    CHECK(RunCount == 0);
+
+    REQUIRE(sigprocmask(SIG_SETMASK, &Old, nullptr) == 0);
+    REQUIRE(RunCount == Total);
+    for (int i = 0; i < Total; ++i) {
+      CAPTURE(i);
+      CHECK(Runs[i] == (BlockAll ? WithMask[i] : WithoutMask[i]));
+    }
+  }
+}

@@ -1,7 +1,9 @@
 {
   "Features": {
     "Bitness": 64,
-    "EnabledHostFeatures": [],
+    "EnabledHostFeatures": [
+      "RDM"
+    ],
     "DisabledHostFeatures": [
       "SVE128",
       "SVE256",
@@ -9,7 +11,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 80
+    "BinaryCacheVersion": 88
   },
   "Comment": [
     "What instructions compute from one whole vector register is kept in the block until something writes to the register"

@@ -243,6 +243,13 @@ bool SyscallHandler::TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* 
 // - guest-side self-modifying code (SMC)
 // - lazy loading of mapped code cache pages
 bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext) {
+  if (static_cast<const siginfo_t*>(info)->si_code <= SI_USER) {
+    // Not a fault, but a signal that the program has sent, for example with tgkill. It has no address, and it can arrive at any time. If
+    // this thread is just holding VMATracking.Mutex exclusively, locking it again below would fail, and the unlock after that would release
+    // the lock that the interrupted code still needs. When that unlocks it as well, the mutex stays locked for good.
+    return false;
+  }
+
   const auto FaultAddress = (uintptr_t)((siginfo_t*)info)->si_addr;
 
   const auto InterruptFaultPage = reinterpret_cast<uintptr_t>(&Thread->InterruptFaultPage);
@@ -611,15 +618,11 @@ struct ReadELFHeadersResult {
   bool HasCodeRelocations;
 };
 
-static ReadELFHeadersResult ReadELFHeaders(int FD, std::span<std::byte> HeaderData = {}) {
-  std::string_view ELFMagic = ELFMAG;
-  if (HeaderData.data()) {
-    if (HeaderData.size_bytes() < ELFMagic.size() || std::memcmp(ELFMagic.data(), HeaderData.data(), ELFMagic.size()) != 0) {
-      // Not an ELF file
-      return {};
-    }
-  } else {
-    // Read from FD in case the caller didn't have a mapped header available
+static ReadELFHeadersResult ReadELFHeaders(int FD) {
+  char Magic[SELFMAG];
+  if (!ELFParser::PreadExact(FD, Magic, sizeof(Magic), 0) || std::memcmp(ELFMAG, Magic, sizeof(Magic)) != 0) {
+    // Not an ELF file. ReadElf below would log an error for it.
+    return {};
   }
 
   // Re-open the file with a fresh file descriptor (and let ELFParser close it on return).
@@ -1351,10 +1354,10 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
         bool CheckForElfFileDiskCache = (offset == 0) && EnableDiskCache;
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-        CheckForElfFile = true;
+        CheckForElfFile = offset == 0;
 #endif
         if (CheckForElfFile) {
-          auto ELFResult = ReadELFHeaders(fd, std::span {reinterpret_cast<std::byte*>(addr), length});
+          auto ELFResult = ReadELFHeaders(fd);
           Resource->ProgramHeaders = std::move(ELFResult.ProgramHeaders);
           Resource->MappedFile->Relocations = std::move(ELFResult.Relocations);
           Resource->RequiresDelayedCacheLoad = ELFResult.HasCodeRelocations;
@@ -1386,11 +1389,8 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
           if (MaxAddress > MinAddress) {
             Resource->MappedFile->MappedSize = MaxAddress - MinAddress;
           }
-
-          LOGMAN_THROW_A_FMT(Resource->ProgramHeaders.empty() || offset == 0, "Expected file offset 0 for the first mapping of an ELF "
-                                                                              "file");
         } else if (CheckForElfFileDiskCache) {
-          auto ELFResult = ReadELFHeaders(fd, std::span {reinterpret_cast<std::byte*>(addr), length});
+          auto ELFResult = ReadELFHeaders(fd);
           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename, &ELFResult.BuildID);
         } else {
           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename);

@@ -194,6 +194,10 @@ struct GuestToHostMap {
   // Set while the exits of the reuse blocks are still linked (see Retire): a copy would branch to a stale relative target.
   bool ReuseBlocksLinked {};
 
+  // The pages of all code that this generation had when it was retired, in ascending order. A thread can be in a loop in that code for as
+  // long as this generation exists, and nothing else here knows it any more.
+  fextl::vector<uint64_t> RetiredCodePages;
+
   struct ReusableBlock {
     uint64_t Begin;
     uint64_t Size;
@@ -248,12 +252,13 @@ struct GuestToHostMap {
     return BlockList.erase(Address) != 0;
   }
 
+  // Returns whether there was code from this range. A thread can still run it, also if this generation is retired.
   bool InvalidateRange(uint64_t Start, uint64_t Length) {
     auto lk = AcquireWriteLock();
 
     auto lower = CodePages.lower_bound(Start >> 12);
     auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
-    const bool HadEntries = lower != upper;
+    bool HadEntries = lower != upper;
 
     auto* Snap = CarriedStorage.get();
     for (auto it = lower; it != upper; it++) {
@@ -275,6 +280,11 @@ struct GuestToHostMap {
       }
     }
     ReuseCodePages.erase(lower, upper);
+
+    const auto RetiredBegin = std::ranges::lower_bound(RetiredCodePages, Start >> 12);
+    const auto RetiredEnd = std::ranges::upper_bound(RetiredBegin, RetiredCodePages.end(), (Start + Length - 1) >> 12);
+    HadEntries |= RetiredBegin != RetiredEnd;
+    RetiredCodePages.erase(RetiredBegin, RetiredEnd);
     return HadEntries;
   }
 
@@ -589,6 +599,8 @@ public:
   static void GrowL1Table(L1Set* Sets, size_t NumSets);
   // ShrinkL1Table moves the entries of the upper half of a table of 2 * NumSets sets into the free ways of the lower half.
   static void ShrinkL1Table(L1Set* Sets, size_t NumSets);
+  // Removes all entries. HostCode stays, as in DropCacheEntry.
+  static void ClearL1Table(L1Set* Sets, size_t NumSets);
 
   LookupCache(FEXCore::Context::ContextImpl* CTX);
   ~LookupCache();
@@ -1087,6 +1099,16 @@ public:
   void ClearCache(const LookupCacheWriteLockToken&);
   void ClearL2Cache(const LookupCacheBaseLockToken&);
   void ClearThreadLocalCaches(const LookupCacheWriteLockToken&);
+
+  // Clears L1 if there is an L2 cache. The dispatcher copies entries from there to L1 without a lock. So it can have read one right before
+  // another thread invalidated it, and have written it to L1 right after that. Everything else that adds entries to L1 holds a lock that
+  // keeps invalidation away.
+  // Only for the thread that this belongs to. Needs no lock, as other threads only remove entries.
+  void DropUnlockedL1Entries() {
+    if (!DisableL2Cache()) {
+      ClearL1Table(reinterpret_cast<L1Set*>(L1Pointer), L1PointerMask + 1);
+    }
+  }
 
   uintptr_t GetL1Pointer() const {
     return L1Pointer;

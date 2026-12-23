@@ -59,12 +59,17 @@ target_link_libraries(smc-shared-2.${BITNESS} PRIVATE rt pthread)
 
 target_link_libraries(thunk_testlib.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})
 
+target_link_libraries(vdso_test.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})
+
 target_link_libraries(vulkan_procaddr.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})
 target_include_directories(vulkan_procaddr.${BITNESS} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../External/Vulkan-Headers/include")
 
 target_link_libraries(timer-sigev-thread.${BITNESS} PRIVATE rt pthread)
 
 target_link_libraries(sigtest_async_mask.${BITNESS} PRIVATE pthread)
+
+target_link_libraries(sent_sigsegv.${BITNESS} PRIVATE pthread)
+target_link_libraries(syscall_mask.${BITNESS} PRIVATE pthread)
 
 target_link_libraries(smc-unexec-stack.${BITNESS} PRIVATE -Wl,-z,noexecstack)
 

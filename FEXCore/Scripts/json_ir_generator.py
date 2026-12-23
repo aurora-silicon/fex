@@ -56,7 +56,8 @@ class OpDefinition:
     DynamicDispatch: bool
     LoweredX87: bool
     CodeMayChange: bool
-    AccessesGuestMemory: bool
+    CanFault: bool
+    KeepUnused: bool
     JITDispatch: bool
     JITDispatchOverride: str
     TiedSource: int
@@ -83,7 +84,8 @@ class OpDefinition:
         self.DynamicDispatch = False
         self.LoweredX87 = False
         self.CodeMayChange = False
-        self.AccessesGuestMemory = False
+        self.CanFault = False
+        self.KeepUnused = False
         self.JITDispatch = True
         self.JITDispatchOverride = None
         self.TiedSource = -1
@@ -225,73 +227,79 @@ def parse_ops(ops):
                     OpArg.NameWithPrefix = NameWithPrefix
                     OpDef.Arguments.append(OpArg)
 
-            # Additional metadata
+            # Additional metadata. Taking the members out leaves the unknown ones for the check below.
             if "DestSize" in op_val:
-                OpDef.DestSize = op_val["DestSize"]
+                OpDef.DestSize = op_val.pop("DestSize")
 
             if "ElementSize" in op_val:
-                OpDef.ElementSize = op_val["ElementSize"]
+                OpDef.ElementSize = op_val.pop("ElementSize")
 
             if len(op_class):
                 OpDef.OpClass = op_class
 
             if "HasSideEffects" in op_val:
-                OpDef.HasSideEffects = bool(op_val["HasSideEffects"])
+                OpDef.HasSideEffects = bool(op_val.pop("HasSideEffects"))
 
             if "ImplicitFlagClobber" in op_val:
-                OpDef.ImplicitFlagClobber = bool(op_val["ImplicitFlagClobber"])
+                OpDef.ImplicitFlagClobber = bool(op_val.pop("ImplicitFlagClobber"))
 
             if "ArgPrinter" in op_val:
-                OpDef.ArgPrinter = bool(op_val["ArgPrinter"])
+                OpDef.ArgPrinter = bool(op_val.pop("ArgPrinter"))
 
             if "RAOverride" in op_val:
-                OpDef.RAOverride = int(op_val["RAOverride"])
+                OpDef.RAOverride = int(op_val.pop("RAOverride"))
 
             if "SwitchGen" in op_val:
-                OpDef.SwitchGen = op_val["SwitchGen"]
+                OpDef.SwitchGen = op_val.pop("SwitchGen")
 
             if "EmitValidation" in op_val:
-                OpDef.EmitValidation.extend(op_val["EmitValidation"])
+                OpDef.EmitValidation.extend(op_val.pop("EmitValidation"))
 
             if "Desc" in op_val:
-                OpDef.Desc = op_val["Desc"]
+                OpDef.Desc = op_val.pop("Desc")
                 if not isinstance(OpDef.Desc, list):
                     ExitError(f"Desc field for op {OpDef.Name} must be an array of strings")
                 if not all(isinstance(item, str) for item in OpDef.Desc):
                     ExitError(f"Desc field for op {OpDef.Name} must only contain strings")
 
             if "DynamicDispatch" in op_val:
-                OpDef.DynamicDispatch = bool(op_val["DynamicDispatch"])
-
-            if "JITDispatch" in op_val:
-                OpDef.JITDispatch = bool(op_val["JITDispatch"])
-
-            if "JITDispatchOverride" in op_val:
-                OpDef.JITDispatchOverride = op_val["JITDispatchOverride"]
+                OpDef.DynamicDispatch = bool(op_val.pop("DynamicDispatch"))
 
             if "X87" in op_val:
-                OpDef.LoweredX87 = op_val["X87"]
+                OpDef.LoweredX87 = op_val.pop("X87")
 
                 # X87 implies !JITDispatch
                 assert("JITDispatch" not in op_val)
                 OpDef.JITDispatch = False
 
+            if "JITDispatch" in op_val:
+                OpDef.JITDispatch = bool(op_val.pop("JITDispatch"))
+
+            if "JITDispatchOverride" in op_val:
+                OpDef.JITDispatchOverride = op_val.pop("JITDispatchOverride")
+
             if "CodeMayChange" in op_val:
-                OpDef.CodeMayChange = bool(op_val["CodeMayChange"])
+                OpDef.CodeMayChange = bool(op_val.pop("CodeMayChange"))
                 if OpDef.CodeMayChange and not OpDef.HasSideEffects:
                     ExitError(f"Op {OpDef.Name} can change guest code, so it must have side effects")
 
-            if "AccessesGuestMemory" in op_val:
-                OpDef.AccessesGuestMemory = bool(op_val["AccessesGuestMemory"])
+            if "CanFault" in op_val:
+                OpDef.CanFault = bool(op_val.pop("CanFault"))
+
+            if "KeepUnused" in op_val:
+                OpDef.KeepUnused = bool(op_val.pop("KeepUnused"))
 
             if "TiedSource" in op_val:
-                OpDef.TiedSource = op_val["TiedSource"]
+                OpDef.TiedSource = op_val.pop("TiedSource")
 
             # Pad Inline out to the argument count
             OpDef.Inline = [''] * len(OpDef.Arguments)
             if "Inline" in op_val:
-                Value = op_val["Inline"]
+                Value = op_val.pop("Inline")
                 OpDef.Inline[0:len(Value)] = Value
+
+            if op_val:
+                ExitError(f"IR op {OpDef.Name} has unknown members: {', '.join(op_val)}")
 
             # Do some fixups of the data here
             if len(OpDef.EmitValidation) != 0:
@@ -517,7 +525,8 @@ def print_ir_hassideeffects():
         ("HasSideEffects", "bool"),
         ("ImplicitFlagClobber", "bool"),
         ("LoweredX87", "bool"),
-        ("AccessesGuestMemory", "bool"),
+        ("CanFault", "bool"),
+        ("KeepUnused", "bool"),
         ("TiedSource", "int8_t"),
     ]:
         output_file.write(
@@ -731,8 +740,8 @@ def print_ir_allocator_helpers():
                 output_file.write("\t\tRecordCodeMayChange();\n")
 
             # Lets the dispatcher record the state that a fault finds. This is after SaveNZCV, which can move the flags.
-            if op.AccessesGuestMemory:
-                output_file.write("\t\tRecordGuestMemoryAccess();\n")
+            if op.CanFault:
+                output_file.write("\t\tRecordCanFault();\n")
 
             output_file.write("\t\tauto _Op = AllocateOp<IROp_{}, IROps::OP_{}>();\n".format(op.Name, op.Name.upper()))
 

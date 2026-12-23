@@ -4,13 +4,15 @@
     "EnabledHostFeatures": [
       "AFP",
       "RPRES",
-      "LazyAFP"
+      "LazyAFP",
+      "FLAGM",
+      "FLAGM2"
     ],
     "DisabledHostFeatures": [
       "SVE128",
       "SVE256"
     ],
-    "BinaryCacheVersion": 80
+    "BinaryCacheVersion": 88
   },
   "Comment": [
     "ARM64EC lazy FEAT_AFP codegen: integer and bitwise ops stay FPCR-free, guarded FP ops emit one 2-instruction guard per basic block"

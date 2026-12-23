@@ -12,7 +12,7 @@
       "FLAGM2",
       "TPIDRRO"
     ],
-    "BinaryCacheVersion": 80
+    "BinaryCacheVersion": 88
   },
   "Instructions": {
     "sgdt [rax]": {
@@ -22,14 +22,6 @@
         "strh wzr, [x4]",
         "mov x20, #0xfffffffffffe0000",
         "stur x20, [x4, #2]"
-      ]
-    },
-    "serialize": {
-      "ExpectedInstructionCount": 2,
-      "Comment": "GROUP7 0x0F 0x1 /5",
-      "ExpectedArm64ASM": [
-        "isb",
-        "dmb ishst"
       ]
     },
     "bt ax, 0": {

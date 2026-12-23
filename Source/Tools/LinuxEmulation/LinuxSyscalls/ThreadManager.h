@@ -53,6 +53,10 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   struct DeferredSignalState {
     siginfo_t Info;
     int Signal;
+    // The guest has blocked the signal, but the mask of the syscall that it has interrupted allows it.
+    bool AllowedBySyscall;
+    // The mask of the syscall that the signal has ended, if that has one. It is only for the first handler that starts after the syscall.
+    std::optional<uint64_t> SyscallMask;
   };
   static constexpr size_t MAX_DEFERRED_SIGNALS = 64;
 
@@ -84,7 +88,7 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     // Queue of thread local signal frames that have been deferred.
     // Fixed-capacity inline storage avoids heap allocation inside a signal handler.
-    // Async signals aren't guaranteed to be delivered in any particular order, but FEX treats them as FILO.
+    // The oldest one comes first and is handled first. The host sends signals in the order in which Linux starts their handlers.
     std::array<DeferredSignalState, MAX_DEFERRED_SIGNALS> DeferredSignalFrames {};
     size_t DeferredSignalFrameCount {};
   } SignalInfo {};
@@ -245,6 +249,9 @@ public:
       const bool Invalidated = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
       for (auto& Thread : Threads) {
         CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, Invalidated);
+      }
+      if (Invalidated) {
+        CTX->CountCodeDrop();
       }
       return Invalidated;
     });
