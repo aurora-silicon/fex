@@ -8,7 +8,6 @@
 #include <limits>
 #include <optional>
 #include <sys/epoll.h>
-#include <sys/types.h>
 
 namespace FEXCore::Utils::X64Syscall {
 
@@ -76,11 +75,6 @@ constexpr size_t ComputeLdtTableBytes(size_t OldEntryCount, uint32_t EntryNumber
   const size_t RequiredCount = static_cast<size_t>(EntryNumber) + 1;
   const size_t NewCount = std::max(std::min(OldEntryCount, MaxEntries), RequiredCount);
   return NewCount * EntrySize;
-}
-
-// Parent should only wait on the vfork completion pipe when CloneFork actually spawned a child.
-constexpr bool ShouldWaitVForkChild(bool IsVFork, pid_t CloneResult) {
-  return IsVFork && CloneResult > 0;
 }
 
 struct EpollWaitCheck {

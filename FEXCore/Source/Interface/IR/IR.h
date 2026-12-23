@@ -236,7 +236,14 @@ public:
   //
   // This is the raw value of a PhysicalRegister data structure.
   uint8_t Reg;
-  uint8_t Pad[3];
+
+  // Only for the register allocator, which would otherwise need a table by node ID for each of these. All zero until it runs.
+  //
+  // The register that it wants to give the node, and the one that has the value now. Raw values of PhysicalRegister as well.
+  uint8_t PreferredReg;
+  uint8_t CurrentReg;
+  // 1 once it knows where the last use is.
+  uint8_t FoundLastUse;
 
   using value_type = OrderedNodeWrapper;
 

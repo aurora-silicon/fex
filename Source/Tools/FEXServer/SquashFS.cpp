@@ -179,6 +179,10 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
   if (pid == 0) {
     // Child
     close(fds[0]); // Close read side
+
+    // erofsfuse prints its version to stdout, which may be the output of the x86 program that started FEXServer. Its errors go to stderr.
+    dup2(open("/dev/null", O_WRONLY | O_CLOEXEC), STDOUT_FILENO);
+
     const char* argv[6];
     int argc = 0;
     argv[argc++] = EroFS ? "erofsfuse" : "squashfuse";
@@ -198,9 +202,8 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
     // Try and execute {erofsfuse, squashfuse} to mount our rootfs
     if (execvpe(argv[0], (char* const*)argv, environ) == -1) {
       // Give a hopefully helpful error message for users
-      LogMan::Msg::EFmt("[FEXServer] '{}' Couldn't execute for some reason: {} {}\n", argv[0], errno, strerror(errno));
-      LogMan::Msg::EFmt("[FEXServer] To mount squashfs rootfs files you need {} installed\n", argv[0]);
-      LogMan::Msg::EFmt("[FEXServer] Check your FUSE setup.\n");
+      // LogMan has no handler if FEXServer isn't in the foreground, so this goes to stderr.
+      fprintf(stderr, "FEXServer: Couldn't run %s, which is needed to mount the RootFS image: %s\n", argv[0], strerror(errno));
 
       // Let the parent know that we couldn't execute for some reason
       uint64_t error {1};
@@ -218,6 +221,9 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
     while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR)
       ;
 
+    // The mount is served by a process that the child has left in the background. Another process can get the child's PID from now on.
+    FuseMountPID = 0;
+
     // Check the child pipe for messages
     pollfd PollFD;
     PollFD.fd = fds[0];
@@ -231,7 +237,6 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
     if (Result == 1 && (PollFD.revents & POLLIN)) {
       // Child couldn't execvpe for whatever reason
       // Remove the mount path and leave Just in case it was created
-      FuseMountPID = 0;
       rmdir(MountFolder.c_str());
       if (!MountParent.empty()) {
         rmdir(MountParent.c_str());

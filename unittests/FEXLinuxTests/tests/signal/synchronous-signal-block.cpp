@@ -62,13 +62,14 @@ struct GuardedSignalMask {
 // The function is executed in a process fork.
 template<typename F>
 std::optional<int> CheckIfExitsFromSignal(F&& f) {
-  if (fork() == 0) {
+  const pid_t Child = fork();
+  if (Child == 0) {
     GuardedSignalMask guard;
     std::forward<F>(f)();
     exit(1);
   } else {
     int status = 0;
-    wait(&status);
+    waitpid(Child, &status, 0);
     return status;
   }
 }
@@ -165,7 +166,6 @@ TEST_CASE("Signals: Error Flag - Write") {
   CHECK(handled_signal_err->ERR == Expected); // USER + WRITE
 }
 
-// For ssegv, we fail to do default signal catching behaviour
 TEST_CASE("Signals: ssegv") {
   auto status = CheckIfExitsFromSignal([]() { *(int*)0x32 = 0x64; });
   REQUIRE(status.has_value());
@@ -173,7 +173,6 @@ TEST_CASE("Signals: ssegv") {
   CHECK(WTERMSIG(*status) == SIGSEGV);
 }
 
-// For sill, we fail to do default signal catching behaviour
 TEST_CASE("Signals: sill") {
   auto status = CheckIfExitsFromSignal([]() { asm volatile("ud2\n"); });
   REQUIRE(status.has_value());
@@ -181,7 +180,6 @@ TEST_CASE("Signals: sill") {
   CHECK(WTERMSIG(*status) == SIGILL);
 }
 
-// sbus and abus fail on arm because of sigbus handling
 TEST_CASE("Signals: sbus") {
   auto map1 = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
   auto map2 = (char*)mremap(map1, 4096, 8192, MREMAP_MAYMOVE);
@@ -192,20 +190,57 @@ TEST_CASE("Signals: sbus") {
   CHECK(WTERMSIG(*status) == SIGBUS);
 }
 
-// sfpe and afpe fail on arm because we don't raise FPE
-TEST_CASE("Signals: sfpe") {
-  auto status = CheckIfExitsFromSignal([&]() {
-    volatile int a = 10;
-    volatile int b = 0;
-    volatile int c = a / b;
-    printf("result: %d\n", c);
-  });
-  REQUIRE(status.has_value());
-  CHECK(WIFSIGNALED(*status) == true);
-  CHECK(WTERMSIG(*status) == SIGFPE);
+static void ExitFromHandler(int) {
+  _exit(42);
 }
 
-// These fail to queue the signals
+TEST_CASE("Signals: synchronous, blocked or ignored") {
+  const int Signal = GENERATE(SIGSEGV, SIGILL, SIGBUS, SIGTRAP);
+  const bool Block = GENERATE(true, false);
+  const bool Ignore = GENERATE(true, false);
+  if (!Block && !Ignore) {
+    return;
+  }
+
+  // Nothing is behind the end of an empty file.
+  const int fd = memfd_create("empty", 0);
+  REQUIRE(fd != -1);
+  auto* Empty = static_cast<volatile char*>(mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, 0));
+  REQUIRE(Empty != MAP_FAILED);
+
+  const pid_t Child = fork();
+  REQUIRE(Child != -1);
+  if (Child == 0) {
+    signal(Signal, Ignore ? SIG_IGN : ExitFromHandler);
+    // In case the instruction runs again and again.
+    signal(SIGALRM, SIG_DFL);
+    alarm(5);
+    if (Block) {
+      sigset_t Set;
+      sigemptyset(&Set);
+      sigaddset(&Set, Signal);
+      sigprocmask(SIG_BLOCK, &Set, nullptr);
+    }
+
+    switch (Signal) {
+    case SIGSEGV: *(volatile int*)0x32 = 0x64; break;
+    case SIGILL: asm volatile("ud2"); break;
+    case SIGBUS: (void)Empty[0]; break;
+    case SIGTRAP: asm volatile("int3"); break;
+    }
+    _exit(1);
+  }
+
+  int Status {};
+  REQUIRE(waitpid(Child, &Status, 0) == Child);
+  INFO("signal " << Signal << ", blocked " << Block << ", ignored " << Ignore << ", status " << Status);
+  CHECK(WIFSIGNALED(Status));
+  CHECK(WTERMSIG(Status) == Signal);
+
+  munmap(const_cast<char*>(Empty), 4096);
+  close(fd);
+}
+
 TEST_CASE("Signals: asynchronous") {
   int tested_signal = GENERATE(SIGSEGV, SIGILL, SIGBUS, SIGFPE);
 

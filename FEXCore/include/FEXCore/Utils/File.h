@@ -4,6 +4,7 @@
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/Utils/EnumOperators.h>
 #include "FEXCore/Utils/LogManager.h"
+#include <FEXCore/Utils/OwnFDs.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -102,6 +103,15 @@ public:
 
   FileHandleType GetHandle() {
     return Handle;
+  }
+
+  /**
+   * @brief For a file that stays open while the guest runs: keeps the guest from closing it. This changes the handle.
+   */
+  void KeepFromGuest() {
+#ifndef _WIN32
+    Handle = Utils::OwnFDs::Adopt(Handle);
+#endif
   }
 
   /**
@@ -302,6 +312,7 @@ public:
       return;
     }
 #ifndef _WIN32
+    Utils::OwnFDs::Release(Handle);
     close(Handle);
 #else
     CloseHandle(Handle);

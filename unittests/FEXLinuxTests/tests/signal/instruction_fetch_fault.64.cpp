@@ -1,20 +1,20 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#include <csetjmp>
 #include <cstdint>
 #include <cstring>
 
-static jmp_buf LongJump {};
+static sigjmp_buf LongJump {};
 static volatile sig_atomic_t CaughtSignal {};
 static void* volatile FaultAddress {};
 
 static void SignalHandler(int Signal, siginfo_t* Info, void*) {
   CaughtSignal = Signal;
   FaultAddress = Info->si_addr;
-  longjmp(LongJump, 1);
+  siglongjmp(LongJump, 1);
 }
 
 // Runs Bytes placed at the end of an executable page whose next page is PROT_NONE.
@@ -44,7 +44,8 @@ static void CheckCrossPageFetchFault(const uint8_t* Bytes, size_t Size, size_t B
 
   CaughtSignal = 0;
   FaultAddress = nullptr;
-  if (setjmp(LongJump) == 0) {
+  // Also restores the signal mask. The next fault would end the process if the signal was still blocked.
+  if (sigsetjmp(LongJump, 1) == 0) {
     Func();
     FAIL("Cross-page instruction unexpectedly executed");
   }

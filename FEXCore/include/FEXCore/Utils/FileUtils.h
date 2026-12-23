@@ -5,7 +5,42 @@
 
 #include <FEXCore/Utils/CompilerDefs.h>
 
+#include <cstdint>
+#include <optional>
+
 namespace FEXCore::FileUtils {
+struct PathInfo {
+  enum class PathType {
+    Regular,
+    Directory,
+    Other,
+  } Type;
+  // Negative if the time of the last write is in the future.
+  int64_t SecondsSinceWrite;
+};
+
+/**
+ * @brief Returns the type and the age of what is at the path. Links aren't followed, they are of the type Other.
+ *
+ * Path must not end with a separator, or a link to a directory would be followed.
+ */
+FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& Path);
+
+/**
+ * @brief Sets the time of the last write to the current time. Changes nothing else.
+ */
+FEX_DEFAULT_VISIBILITY bool SetWriteTimeToNow(const fextl::string& Path);
+
+/**
+ * @brief Removes one file, or the link itself if it is one.
+ */
+FEX_DEFAULT_VISIBILITY bool RemoveFile(const fextl::string& Path);
+
+/**
+ * @brief Removes a directory if nothing is in it.
+ */
+FEX_DEFAULT_VISIBILITY bool RemoveEmptyDirectory(const fextl::string& Path);
+
 /**
  * @brief Removes an entirely directory passed in. Including the path itself.
  *

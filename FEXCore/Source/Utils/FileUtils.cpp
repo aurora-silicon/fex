@@ -3,12 +3,14 @@
 #include <FEXCore/fextl/functional.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/Utils/CompilerDefs.h>
+#include <FEXCore/Utils/FileUtils.h>
 #include <FEXCore/Utils/LogManager.h>
 
 #ifndef _WIN32
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #else
 #include <windows.h>
@@ -26,6 +28,31 @@ extern "C" NTSTATUS RtlUnicodeToUTF8N(OUT PCHAR UTF8StringDestination, IN ULONG 
 
 namespace FEXCore::FileUtils {
 #ifndef _WIN32
+FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& Path) {
+  struct stat Stat {};
+  if (::lstat(Path.c_str(), &Stat) != 0) {
+    return std::nullopt;
+  }
+  return PathInfo {
+    .Type = S_ISREG(Stat.st_mode) ? PathInfo::PathType::Regular :
+            S_ISDIR(Stat.st_mode) ? PathInfo::PathType::Directory :
+                                    PathInfo::PathType::Other,
+    .SecondsSinceWrite = static_cast<int64_t>(::time(nullptr)) - static_cast<int64_t>(Stat.st_mtime),
+  };
+}
+
+FEX_DEFAULT_VISIBILITY bool SetWriteTimeToNow(const fextl::string& Path) {
+  return ::utimensat(AT_FDCWD, Path.c_str(), nullptr, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+FEX_DEFAULT_VISIBILITY bool RemoveFile(const fextl::string& Path) {
+  return ::unlink(Path.c_str()) == 0;
+}
+
+FEX_DEFAULT_VISIBILITY bool RemoveEmptyDirectory(const fextl::string& Path) {
+  return ::rmdir(Path.c_str()) == 0;
+}
+
 static inline bool unlinkat(int fd, const char* path, bool dir) {
   if (::unlinkat(fd, path, dir ? AT_REMOVEDIR : 0) == -1) {
     return errno == ENOENT;
@@ -228,6 +255,47 @@ end:
 }
 
 #else
+static uint64_t ToTicks(const FILETIME& Time) {
+  return (uint64_t {Time.dwHighDateTime} << 32) | Time.dwLowDateTime;
+}
+
+FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& Path) {
+  WIN32_FILE_ATTRIBUTE_DATA Data {};
+  if (!GetFileAttributesExA(Path.c_str(), GetFileExInfoStandard, &Data)) {
+    return std::nullopt;
+  }
+  FILETIME Now {};
+  GetSystemTimeAsFileTime(&Now);
+  constexpr int64_t TICKS_PER_SECOND = 10'000'000;
+  return PathInfo {
+    .Type = (Data.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ? PathInfo::PathType::Other :
+            (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)                               ? PathInfo::PathType::Directory :
+                                                                                               PathInfo::PathType::Regular,
+    .SecondsSinceWrite = static_cast<int64_t>(ToTicks(Now) - ToTicks(Data.ftLastWriteTime)) / TICKS_PER_SECOND,
+  };
+}
+
+FEX_DEFAULT_VISIBILITY bool SetWriteTimeToNow(const fextl::string& Path) {
+  HANDLE Handle = CreateFileA(Path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (Handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  FILETIME Now {};
+  GetSystemTimeAsFileTime(&Now);
+  const bool Success = SetFileTime(Handle, nullptr, nullptr, &Now);
+  CloseHandle(Handle);
+  return Success;
+}
+
+FEX_DEFAULT_VISIBILITY bool RemoveFile(const fextl::string& Path) {
+  return DeleteFileA(Path.c_str());
+}
+
+FEX_DEFAULT_VISIBILITY bool RemoveEmptyDirectory(const fextl::string& Path) {
+  return RemoveDirectoryA(Path.c_str());
+}
+
 static inline std::optional<UNICODE_STRING> PathToNTPath(std::string_view Path) {
   UNICODE_STRING PathW;
   if (!RtlCreateUnicodeStringFromAsciiz(&PathW, fextl::string(Path).c_str())) {

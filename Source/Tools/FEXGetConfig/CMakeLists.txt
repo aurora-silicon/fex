@@ -1,4 +1,6 @@
-add_executable(FEXGetConfig Main.cpp)
+add_executable(FEXGetConfig
+  Main.cpp
+  ${CMAKE_SOURCE_DIR}/Source/Common/Linux/PageSizeExec.cpp)
 
 list(APPEND LIBS Common JemallocDummy)
 

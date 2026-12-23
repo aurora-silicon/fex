@@ -10,21 +10,11 @@ $end_info$
 #include <cstdint>
 #include <sys/types.h>
 
-namespace FEXCore::Context {
-class Context;
-}
-
 namespace FEXCore::Core {
 struct CpuStateFrame;
-struct InternalThreadState;
-} // namespace FEXCore::Core
+}
 
 namespace FEX::HLE {
-struct clone3_args;
-struct ThreadStateObject;
-
-FEX::HLE::ThreadStateObject* CreateNewThread(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args);
-uint64_t HandleNewClone(FEX::HLE::ThreadStateObject* Thread, FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame,
-                        FEX::HLE::clone3_args* GuestArgs);
-uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::CpuStateFrame* Frame, FEX::HLE::clone3_args* args);
+// Handles the clone syscall. Takes the arguments in 64-bit order.
+uint64_t Clone2Handler(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, void* stack, pid_t* parent_tid, pid_t* child_tid, void* tls);
 } // namespace FEX::HLE
