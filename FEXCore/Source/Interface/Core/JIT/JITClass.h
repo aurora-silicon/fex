@@ -119,7 +119,6 @@ private:
 
   // Where to look for pending signals, see FindPendingInterruptChecks.
   LoopHeaderAnalysis LoopHeaders;
-  fextl::vector<uint32_t> EntryBlocks;
   bool HasLoopHeaders {};
   bool ReturnsSkipCheck {};
 

@@ -980,39 +980,50 @@ void Arm64JITCore::FindPendingInterruptChecks(bool CheckTF) {
     return;
   }
 
-  LoopHeaders.Reset(IR->GetHeader()->BlockCount);
-  EntryBlocks.clear();
+  struct BlockGraph {
+    using Block = const IR::IROp_CodeBlock*;
+    const Arm64JITCore* JIT;
+    const IR::IRListView* IR;
 
-  auto AddEdge = [this](uint32_t From, IR::OrderedNodeWrapper To) {
-    LoopHeaders.AddEdge(From, IR->GetOp<IR::IROp_CodeBlock>(To)->ID);
+    uint32_t ID(Block Node) const {
+      return Node->ID;
+    }
+
+    bool IsAlwaysChecked(Block Node) const {
+      return JIT->HasCheckAtEntry(Node);
+    }
+
+    std::pair<Block, Block> Successors(Block Node) const {
+      if (Node->Last == Node->Begin) {
+        return {};
+      }
+      auto CodeLast = IR->at(Node->Last);
+      auto [LastNode, LastOp] = CodeLast();
+      if (LastOp->Op == IR::OP_ENDBLOCK) {
+        --CodeLast;
+      }
+      auto [ExitNode, ExitOp] = CodeLast();
+      if (ExitOp->Op == IR::OP_JUMP) {
+        return {Target(ExitOp->C<IR::IROp_Jump>()->TargetBlock), nullptr};
+      }
+      if (ExitOp->Op == IR::OP_CONDJUMP) {
+        const auto* Op = ExitOp->C<IR::IROp_CondJump>();
+        return {Target(Op->TrueBlock), Target(Op->FalseBlock)};
+      }
+      return {};
+    }
+
+    Block Target(IR::OrderedNodeWrapper Node) const {
+      return IR->GetOp<IR::IROp_CodeBlock>(Node);
+    }
   };
 
+  const BlockGraph Graph {this, IR};
+  LoopHeaders.Reset(IR->GetHeader()->BlockCount);
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-    auto BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
-    if (BlockIROp->EntryPoint) {
-      LoopHeaders.SetAlwaysChecked(BlockIROp->ID, HasCheckAtEntry(BlockIROp));
-      EntryBlocks.push_back(BlockIROp->ID);
+    if (auto BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>(); BlockIROp->EntryPoint) {
+      LoopHeaders.Walk(Graph, BlockIROp);
     }
-
-    if (BlockIROp->Last == BlockIROp->Begin) {
-      continue;
-    }
-    auto CodeLast = IR->at(BlockIROp->Last);
-    auto [LastNode, LastOp] = CodeLast();
-    if (LastOp->Op == IR::OP_ENDBLOCK) {
-      --CodeLast;
-    }
-    auto [ExitNode, ExitOp] = CodeLast();
-    if (ExitOp->Op == IR::OP_JUMP) {
-      AddEdge(BlockIROp->ID, ExitOp->C<IR::IROp_Jump>()->TargetBlock);
-    } else if (ExitOp->Op == IR::OP_CONDJUMP) {
-      AddEdge(BlockIROp->ID, ExitOp->C<IR::IROp_CondJump>()->TrueBlock);
-      AddEdge(BlockIROp->ID, ExitOp->C<IR::IROp_CondJump>()->FalseBlock);
-    }
-  }
-
-  for (const auto ID : EntryBlocks) {
-    LoopHeaders.Walk(ID);
   }
 }
 

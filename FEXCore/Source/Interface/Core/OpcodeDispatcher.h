@@ -232,6 +232,17 @@ public:
   bool FinishOp(uint64_t NextRIP, bool LastOp) {
     ++RegCache.Index;
 
+    if (LastOp && !BlockSetRIP) [[unlikely]] {
+      return LeaveToNextBlock(NextRIP);
+    }
+
+    BlockSetRIP = false;
+
+    return false;
+  }
+
+  // Apart from FinishOp, which runs for every instruction and stays small this way.
+  [[gnu::noinline]] bool LeaveToNextBlock(uint64_t NextRIP) {
     // If we are switching to a new block and this current block has yet to set a RIP
     // Then we need to insert an unconditional jump from the current block to the one we are going to
     // This happens most frequently when an instruction jumps backwards to another location
@@ -242,22 +253,16 @@ public:
     //  rdi, 0x8
     //  cmp qword [rdi-8], 0
     //  jne .label
-    if (LastOp && !BlockSetRIP) {
-      auto it = JumpTargets.find(NextRIP);
-      if (it == JumpTargets.end()) {
-
-        const auto GPRSize = GetGPROpSize();
-        // If we don't have a jump target to a new block then we have to leave
-        // Set the RIP to the next instruction and leave
-        ExitFunction(_InlineEntrypointOffset(GPRSize, NextRIP - Entry));
-      } else if (it != JumpTargets.end()) {
-        Jump(it->second.BlockEntry);
-        return true;
-      }
+    auto it = JumpTargets.find(NextRIP);
+    if (it != JumpTargets.end()) {
+      Jump(it->second.BlockEntry);
+      return true;
     }
 
-    BlockSetRIP = false;
-
+    const auto GPRSize = GetGPROpSize();
+    // If we don't have a jump target to a new block then we have to leave
+    // Set the RIP to the next instruction and leave
+    ExitFunction(_InlineEntrypointOffset(GPRSize, NextRIP - Entry));
     return false;
   }
 
