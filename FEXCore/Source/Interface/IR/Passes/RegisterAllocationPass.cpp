@@ -1256,6 +1256,10 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         // An op that can fault writes its result after the point where it faults.
         if (Traits & TRAIT_CAN_FAULT) {
           HoistableStores &= (Traits & TRAIT_WRITES_ARGUMENTS) ? AlwaysHoistable | GetWrittenArguments(IROp, &PoppedAddress) : AlwaysHoistable;
+          if (IROp->Op == OP_VALIDATECODE) {
+            // If the guest code has changed, what comes instead of it can read PF and AF.
+            HoistableStores = 0;
+          }
         }
 
         const int NumArgs = Traits >> TRAIT_ARGS_SHIFT;

@@ -793,7 +793,6 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       // changes at the next range. Serializing instructions end the block, so there is always a new range behind them.
       // The range grows as instructions are dispatched, so its check is patched with the size and CRC as it goes.
       IR::IROp_ValidateCode* InlineCheck {};
-      IR::IROp_Constant* InlineCheckCRC {};
 
       uint64_t BlockInstructionsLength {};
       for (size_t i = 0; i < InstsInBlock; ++i) {
@@ -833,59 +832,34 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // Pending APFLG PF/AF may stay out of NZCV across an instruction that
         // cannot fault or leave the block; anything else sees them in NZCV.
         const bool SideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
-        Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
-
-        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects,
-                                                    InstAddress <= BlockInfo->LastFoldedBranch);
-
         const uint8_t ValidateSize = DecodedInfo->ValidateSize;
         const bool CheckInstruction = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection;
+        const bool NewCheck = CheckInstruction && ValidateSize != 0 && !InlineCheck;
+        if (NewCheck) {
+          Thread->OpDispatcher->StoreStateForCodeCheck();
+        } else {
+          Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
+        }
+
+        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects || NewCheck,
+                                                    InstAddress <= BlockInfo->LastFoldedBranch);
+
         auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
         if (CheckInstruction && ValidateSize != 0 && InlineCheck) {
           // Covered by the open range
-          InlineCheckCRC->Constant = FEXCore::Utils::crc32_append(
-            InlineCheckCRC->Constant, FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr), ValidateSize);
+          InlineCheck->CRC = FEXCore::Utils::crc32_append(
+            InlineCheck->CRC, FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr), ValidateSize);
           InlineCheck->CodeLength += ValidateSize;
-        } else if (CheckInstruction && ValidateSize != 0) {
-          auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
-
-          auto Value = FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr);
-          IR::Ref CRC {};
-          if (Block.ForceFullSMCDetection) {
-            // Not pooled, as its value changes with the range.
-            auto Constant = Thread->OpDispatcher->_Constant(Value);
-            InlineCheckCRC = Constant.first;
-            CRC = Constant;
-          } else if (WantsDiskCachePatching) {
-            CRC = Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, ValidateSize);
-          } else {
-            CRC = Thread->OpDispatcher->Constant(Value);
+        } else if (NewCheck) {
+          const uint32_t CRC = FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr);
+          IR::Ref PatchableCRC = Thread->OpDispatcher->Invalid();
+          if (!Block.ForceFullSMCDetection && WantsDiskCachePatching) {
+            PatchableCRC = Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, CRC, (int64_t)ExistingCodePtr, ValidateSize);
           }
-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, ValidateSize);
+          auto Check = Thread->OpDispatcher->_ValidateCode(InstAddress - GuestRIP, ValidateSize, CRC, PatchableCRC);
           if (Block.ForceFullSMCDetection) {
-            InlineCheck = CodeChanged.first;
+            InlineCheck = Check.first;
           }
-
-          auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
-
-          auto CurrentBlock = Thread->OpDispatcher->GetCurrentBlock();
-          auto CodeWasChangedBlock = Thread->OpDispatcher->CreateNewCodeBlockAtEnd();
-          Thread->OpDispatcher->SetTrueJumpTarget(InvalidateCodeCond, CodeWasChangedBlock);
-
-          Thread->OpDispatcher->SetCurrentCodeBlock(CodeWasChangedBlock);
-          Thread->OpDispatcher->StartNewBlock();
-
-          // Generate a relocatable entry for invalidation purposes.
-          auto EntryToInvalidate = Thread->OpDispatcher->_EntrypointOffset(GPRSize, 0);
-          auto NewRIP = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
-          // Invalidate and exit the function
-          Thread->OpDispatcher->_ThreadRemoveCodeEntry(EntryToInvalidate, NewRIP);
-
-          auto NextOpBlock = Thread->OpDispatcher->CreateNewCodeBlockAfter(CurrentBlock);
-
-          Thread->OpDispatcher->SetFalseJumpTarget(InvalidateCodeCond, NextOpBlock);
-          Thread->OpDispatcher->SetCurrentCodeBlock(NextOpBlock);
-          Thread->OpDispatcher->StartNewBlock();
         }
 
         if (TableInfo && TableInfo->OpcodeDispatcher.OpDispatch) {
@@ -986,7 +960,6 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               // all checked.
               if (Thread->OpDispatcher->CodeMayHaveChanged() || ValidateSize != DecodedInfo->InstSize) {
                 InlineCheck = nullptr;
-                InlineCheckCRC = nullptr;
               }
 
               if (BlockInForceTSOValidRange) {
@@ -1940,8 +1913,16 @@ void ContextImpl::SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame) {
   CTX->SerializeThread(Frame->Thread, Frame->SeenCodeDrops);
 }
 
-void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
-  static_cast<ContextImpl*>(Frame->Thread->CTX)->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, GuestRIP, 1);
+void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t ReturnAddress) {
+  auto CTX = static_cast<ContextImpl*>(Frame->Thread->CTX);
+  const uint64_t HostPC = ReturnAddress - 4;
+  const auto Info = CTX->GetGuestInstructionFromHostPC(Frame->Thread, HostPC);
+  // The thread still has the code buffer that it came from, so this can only be a bug, and there is no address to go on with.
+  if (!Info.InlineTail) [[unlikely]] {
+    ERROR_AND_DIE_FMT("Changed code left from an unknown block at {:#x}", HostPC);
+  }
+  Frame->State.rip = Info.RIP;
+  CTX->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, Info.InlineTail->RIP, 1);
 }
 
 std::optional<CustomIRResult>

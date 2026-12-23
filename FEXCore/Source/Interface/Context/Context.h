@@ -433,7 +433,9 @@ public:
 
   ContextImpl(const FEXCore::HostFeatures& Features);
 
-  static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP);
+  // For a unit that found its guest code changed. ReturnAddress is behind the branch that the check left with. That branch belongs to the
+  // instruction to go on with, whose address this stores in State.rip.
+  static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t ReturnAddress);
   static void SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame);
 
   // This is used as a replacement for the SMC writes in the mono callsite backpatcher that avoids atomic operations

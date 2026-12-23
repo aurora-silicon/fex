@@ -47,6 +47,10 @@ $end_info$
 #define SS_AUTODISARM (1U << 31)
 #endif
 
+#ifndef SA_EXPOSE_TAGBITS
+#define SA_EXPOSE_TAGBITS 0x00000800
+#endif
+
 namespace FEX::HLE {
 #ifdef ARCHITECTURE_x86_64
 __attribute__((naked)) static void sigrestore() {
@@ -80,15 +84,30 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
     LogMan::Msg::AFmt("Thread {} has received a signal and hasn't registered itself with the delegate! Programming error!",
                       FHU::Syscalls::gettid());
   } else {
+    // With bit 55 clear, the CPU ignores the top byte of an address, and SA_EXPOSE_TAGBITS keeps that byte in si_addr. It only matters to
+    // the guest. The host handlers need the address that the CPU has accessed.
+    void* HostInfo = Info;
+    siginfo_t UntaggedInfo;
+    if (Signal == SIGSEGV) {
+      const auto SigInfo = static_cast<const siginfo_t*>(Info);
+      const auto Address = reinterpret_cast<uint64_t>(SigInfo->si_addr);
+      const bool HasAddress = SigInfo->si_code > SI_USER && SigInfo->si_code < SI_KERNEL;
+      if (HasAddress && (Address >> 56) != 0 && !(Address & (1ULL << 55))) {
+        UntaggedInfo = *SigInfo;
+        UntaggedInfo.si_addr = reinterpret_cast<void*>(Address & ((1ULL << 56) - 1));
+        HostInfo = &UntaggedInfo;
+      }
+    }
+
     SignalHandler& Handler = HostHandlers[Signal];
     for (auto& HandlerFunc : Handler.Handlers) {
-      if (HandlerFunc(Thread->Thread, Signal, Info, UContext)) {
+      if (HandlerFunc(Thread->Thread, Signal, HostInfo, UContext)) {
         // If the host handler handled the fault then we can continue now
         return;
       }
     }
 
-    if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, Info, UContext)) {
+    if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, HostInfo, UContext)) {
       return;
     }
 
@@ -704,6 +723,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   ContextBackup->OriginalRIP = Thread->CurrentFrame->State.rip;
   uint32_t eflags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
   ContextBackup->OriginalEFLAGS = eflags;
+
+  SetFaultFields(Thread, ContextBackup, Signal, HostSigInfo, ucontext);
 
   if (Is64BitMode) {
     NewGuestSP = SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
@@ -1432,6 +1453,10 @@ bool SignalDelegator::InstallHostThunk(int Signal) {
 
   // Default flags for us
   SignalHandler.HostAction.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  if (Signal == SIGSEGV) {
+    // The guest gets to know when an address isn't a canonical one because of its top byte. Before Linux 5.11 this does nothing.
+    SignalHandler.HostAction.sa_flags |= SA_EXPOSE_TAGBITS;
+  }
 
   bool Result = UpdateHostThunk(Signal);
 

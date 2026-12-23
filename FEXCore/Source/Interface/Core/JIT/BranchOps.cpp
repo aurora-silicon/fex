@@ -664,77 +664,97 @@ DEF_OP(Thunk) {
 
 DEF_OP(ValidateCode) {
   auto Op = IROp->C<IR::IROp_ValidateCode>();
-  auto Base = GetReg(Op->Address).X();
   int len = Op->CodeLength;
 
-  const auto Dst = GetReg(Node);
-  const auto CRC32Reg = GetReg(Op->crc);
+  // This must not change NZCV.
+  uint64_t Address = Entry + Op->GuestEntryOffset;
+  if (!CTX->Config.Is64BitMode) {
+    Address &= 0xFFFF'FFFFULL;
+  }
+  InsertGuestRIPMove(TMP4, Address);
 
   // Changes to TMP1
   auto WorkingReg = ARMEmitter::XReg::zr;
-  auto BaseReg = TMP2;
+  auto BaseReg = TMP4;
   auto TmpDataReg = TMP3;
-  mov(ARMEmitter::Size::i64Bit, BaseReg, Base);
+  uint32_t Offset = 0;
 
   while (len >= 8) {
-    ldr<ARMEmitter::IndexType::POST>(TmpDataReg, BaseReg, 8);
+    if (Offset == 4096) {
+      // ldrb reaches up to 4095
+      add(ARMEmitter::Size::i64Bit, TMP2, BaseReg, 4096);
+      BaseReg = TMP2;
+      Offset = 0;
+    }
+    ldr(TmpDataReg, BaseReg, Offset);
     crc32x(TMP1, WorkingReg, TmpDataReg);
     len -= 8;
+    Offset += 8;
     WorkingReg = TMP1;
   }
 
-  while (len >= 4) {
-    ldr<ARMEmitter::IndexType::POST>(TmpDataReg.W(), BaseReg, 4);
+  if (Offset == 4096 && len) {
+    add(ARMEmitter::Size::i64Bit, TMP2, BaseReg, 4096);
+    BaseReg = TMP2;
+    Offset = 0;
+  }
+
+  if (len >= 4) {
+    ldr(TmpDataReg.W(), BaseReg, Offset);
     crc32w(TMP1.W(), WorkingReg.W(), TmpDataReg.W());
     len -= 4;
+    Offset += 4;
     WorkingReg = TMP1;
   }
 
-  while (len >= 2) {
-    ldrh<ARMEmitter::IndexType::POST>(TmpDataReg.W(), BaseReg, 2);
+  if (len >= 2) {
+    ldrh(TmpDataReg.W(), BaseReg, Offset);
     crc32h(TMP1.W(), WorkingReg.W(), TmpDataReg.W());
     len -= 2;
+    Offset += 2;
     WorkingReg = TMP1;
   }
 
-  while (len >= 1) {
-    ldrb<ARMEmitter::IndexType::POST>(TmpDataReg.W(), BaseReg, 1);
+  if (len) {
+    ldrb(TmpDataReg.W(), BaseReg, Offset);
     crc32b(TMP1.W(), WorkingReg.W(), TmpDataReg.W());
-    len -= 1;
     WorkingReg = TMP1;
   }
 
-  sub(ARMEmitter::Size::i32Bit, Dst, WorkingReg, CRC32Reg);
+  // Anything but 0 in TMP1 means that the code has changed.
+  auto CRCReg = TMP2.R();
+  if (Op->PatchableCRC.IsInvalid()) {
+    LoadConstant(ARMEmitter::Size::i32Bit, CRCReg, Op->CRC);
+  } else {
+    CRCReg = GetReg(Op->PatchableCRC);
+  }
+  sub(ARMEmitter::Size::i32Bit, TMP1, WorkingReg, CRCReg);
 
-  ARMEmitter::ForwardLabel End;
-  cbz_OrRestart(ARMEmitter::Size::i32Bit, Dst, &End);
-
-  LoadConstant(ARMEmitter::Size::i32Bit, Dst, 1);
-  BindOrRestart(&End);
+  auto& Stub = PendingCodeChangedStubs.emplace_back();
+  Stub.GuestEntryOffset = Op->GuestEntryOffset;
+  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);
 }
 
-DEF_OP(ThreadRemoveCodeEntry) {
-  auto Op = IROp->C<IR::IROp_ThreadRemoveCodeEntry>();
+// Code that checks itself has a check for every few guest instructions, so one instruction per check has to be enough here. The return
+// address of the branch tells the dispatcher which check it was, and with it the guest's RIP and the unit. The guest's registers and flags
+// stay where they are.
+void Arm64JITCore::EmitCodeChangedStubs() {
+  if (PendingCodeChangedStubs.empty()) {
+    return;
+  }
 
-  SpillStaticRegs(TMP1);
+  ARMEmitter::ForwardLabel Leave;
+  for (auto& Stub : PendingCodeChangedStubs) {
+    BindOrRestart(&Stub.ColdLabel);
+    DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+    bl_OrRestart(&Leave);
+  }
 
+  BindOrRestart(&Leave);
   // Not coming back.
   ResetStack();
-
-  // Store the new RIP to go to.
-  str(GetReg(Op->NewRIP).X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
-
-  // Move the entry to ABI before saving state.
-  mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, GetReg(Op->EntryToInvalidate));
-
-  // Arguments are passed as follows:
-  // X0: Thread
-  // X1: RIPToInvalidate
-  mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE.R());
-
-  // Jump to the invalidate dispatch handler. We won't return after this.
-  ldr(ARMEmitter::XReg::x2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadDispatchRemoveCodeEntry));
-  br(ARMEmitter::XReg::x2);
+  ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.ThreadDispatchRemoveCodeEntry));
+  br(TMP1);
 }
 
 DEF_OP(CPUID) {

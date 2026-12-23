@@ -52,11 +52,11 @@ TEST_CASE("Signals: SIGILL flags") {
     uint64_t RegisterErr;
   };
 
-  constexpr static std::array<TestArray, 2> ProtArray {{
-    {PROT_READ | PROT_WRITE, 21}, {PROT_READ, 21},
-
-    // FEX doesn't currently support reporting this correctly.
-    // { PROT_NONE, 20 },
+  constexpr static std::array<TestArray, 3> ProtArray {{
+    {PROT_READ | PROT_WRITE, 21},
+    {PROT_READ, 21},
+    // For the CPU, the page isn't there.
+    {PROT_NONE, 20},
   }};
 
   for (auto& Prot : ProtArray) {
