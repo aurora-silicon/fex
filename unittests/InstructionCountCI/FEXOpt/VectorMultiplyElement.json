@@ -8,8 +8,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 81
+    ]
   },
   "Instructions": {
     "SSE matrix times vector, all four lanes": {

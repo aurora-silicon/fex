@@ -7,8 +7,7 @@
     "DisabledHostFeatures": [
       "SVE256",
       "AFP"
-    ],
-    "BinaryCacheVersion": 81
+    ]
   },
   "Instructions": {
     "dpps xmm0, xmm1, 00000000b": {

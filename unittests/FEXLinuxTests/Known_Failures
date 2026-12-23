@@ -1,7 +1,3 @@
 ###
 ### Disabled tests ###
 ###
-
-# FEX doesn't raise SIGFPE for a division by zero
-divide_error.32
-divide_error.64

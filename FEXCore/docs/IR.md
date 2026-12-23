@@ -193,40 +193,19 @@ Like GetCode, except it uses AllNodesIterator to allow easy iterating over every
 ## JSON file
 An example of what the IR json looks like
 ```
-"StoreContext": {
-  "SSAArgs": "1",
-  "Args": [
-    "uint8_t", "Size",
-    "uint32_t", "Offset"
-  ]
+"GPR = Add OpSize:#Size, GPR:$Src1, GPR:$Src2": {
+  "Desc": ["Integer Add"],
+  "DestSize": "Size"
 },
 ```
-The json entry name will be the name of the IR op and the dispatcher function.
-This means you'll get a `_Add(...)` dispatcher function generated
+The json entry name declares the result, the name and the arguments of the IR op. It also gets a dispatcher function, `_Add(...)` here.
 
 ### JSON IR element options
-* `HasDest`
-  * This is used on ops that return a value. Used for tracking of if ops return data
-* `SSAArgs`
-  * These are the number of arguments that the op consumes that are SSA based
-  * Needs to come from previous ops that had a destination
-* `SSANames`
-  * Allows you to name the SSA arguments in an op
-  * Otherwise the Op names will only be able to be accessed from the Header of the IR through its arguments array
-* `Args`
-  * These are defined arguments that are stored in the IR encoding that aren't SSA based
-  * Useful for things that are constant encoded and won't change after the fact
-* `FixedDestSize`
-  * This allows you to override the op's destination size in bytes
-  * Most ops with implicitly calculate their destination size through the maximum sizes of the IR arguments passed in
 * `DestSize`
-  * This allows an IR size override that isn't just a size in bytes
-  * This can let the size of the op be another argument or something more extensive
+  * The size of the destination. It can be an argument of the op or a C++ expression
 * `RAOverride`
   * This allows an op to take regular SSA arguments (So optimization passes will still be aware of them) but also not have them be register allocated
   * Useful for block handling ops, where blocks aren't something that get register allocated but still need to have their uses tracked
-* `HelperGen`
-  * If there is a complex IR Op that needs to be defined but you don't want an automatic dispatcher generated then this disables the generation of the
-    dispatcher
-* `Last`
-  * This is a special element only used for the last element in the list
+
+The `Docs` list at the top of `IR.json` has more of them, and describes the syntax of the names. `json_ir_generator.py` rejects options that it
+doesn't know.

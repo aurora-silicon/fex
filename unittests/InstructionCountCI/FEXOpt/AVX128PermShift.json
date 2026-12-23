@@ -8,8 +8,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 81
+    ]
   },
   "Comment": [
     "Verify AVX128 VPERMILPD/VPERMILPS, VPERMD/VPERMPS, 256-bit wide shift, and 256-bit variable shift lowerings."

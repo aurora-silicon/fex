@@ -9,8 +9,7 @@
     "DisabledHostFeatures": [
       "SVE128",
       "SVE256"
-    ],
-    "BinaryCacheVersion": 81
+    ]
   },
   "Instructions": {
     "FMOD scalar loop": {

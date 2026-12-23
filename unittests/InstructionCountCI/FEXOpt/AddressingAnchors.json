@@ -11,8 +11,7 @@
       "RPRES",
       "AFP",
       "TSO"
-    ],
-    "BinaryCacheVersion": 81
+    ]
   },
   "Comment": [
     "Verify 4 KiB page-aligned anchors and 4 KiB page-boundary SIMM9 anchors",

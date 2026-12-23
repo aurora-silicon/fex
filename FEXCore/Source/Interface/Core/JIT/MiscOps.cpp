@@ -43,7 +43,7 @@ DEF_OP(GuestOpcode) {
   auto Op = IROp->C<IR::IROp_GuestOpcode>();
   // metadata
   DebugData->GuestOpcodes.push_back(
-    {static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Op->CarryInverted});
+    {static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Op->CarryInverted, Op->PendingState});
 }
 
 DEF_OP(Fence) {
@@ -63,25 +63,7 @@ DEF_OP(Break) {
   // First we must reset the stack
   ResetStack();
 
-  Core::CpuStateFrame::SynchronousFaultDataStruct State = {
-    .FaultToTopAndGeneratedException = 1,
-    .Signal = Op->Reason.Signal,
-    .TrapNo = Op->Reason.TrapNumber,
-    .si_code = Op->Reason.si_code,
-    .err_code = Op->Reason.ErrorRegister,
-    .FaultAddress = 0, // Comes from SSA argument.
-  };
-
-  uint64_t Constant {};
-  memcpy(&Constant, &State, sizeof(uint64_t));
-
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Constant));
-
-  auto FaultGPR = GetZeroableReg(Op->FaultAddress);
-
-  // Can't use stp, offset is too large.
-  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
-  str(FaultGPR.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
+  StoreSynchronousFaultData(Op->Reason, GetZeroableReg(Op->FaultAddress));
 
   if (CTX->HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults) {
     ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));

@@ -530,7 +530,8 @@ enum class ShiftType : uint8_t {
   ROR,
 };
 
-enum class BranchHint : uint8_t { None = 0, Call, Return, CheckTF };
+// Serialize: other threads can have changed the code at the target, and the block must not lead to an old version of it.
+enum class BranchHint : uint8_t { None = 0, Call, Return, CheckTF, Serialize };
 
 
 // Converts a size stored as an integer in to an OpSize enum.

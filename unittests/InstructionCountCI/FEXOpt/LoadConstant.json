@@ -12,8 +12,7 @@
       "I8MM",
       "DOTPROD",
       "RPRES"
-    ],
-    "BinaryCacheVersion": 81
+    ]
   },
   "Comment": [
     "Verifies optimal ARM64 constant materialization in Arm64Emitter::LoadConstant:",

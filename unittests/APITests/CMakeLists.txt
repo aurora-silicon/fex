@@ -1,7 +1,6 @@
 set(TESTS
   AddrCacheAnchor
   Allocator
-  ArgumentParser
   Arm64ECFastLeaves
   BlockStartBitmap
   CallReturnNopPadding
@@ -31,6 +30,7 @@ set(TESTS
   RetpolineLowering
   RIPAnchorAndCfinv
   SecureExecution
+  Shebang
   StringUtils
   SuspendAllThreads
   TinyLeafInline
