@@ -12,6 +12,7 @@ $end_info$
 #include "Common/FDUtils.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/EmulatedFiles/EmulatedFiles.h"
+#include "VDSO_Emulation.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -597,8 +598,24 @@ EmulatedFDManager::EmulatedFDManager(FEXCore::Context::Context* ctx)
 
 EmulatedFDManager::~EmulatedFDManager() {}
 
+// Gives the mapping in the last line the name that the kernel gives to its vDSO. FEX makes that mapping, so the kernel doesn't know it.
+static void SetVDSOName(fextl::string* Lines, size_t LineStart) {
+  // The name comes behind the range, the permissions, the offset, the device and the inode. The kernel puts it in column 73.
+  size_t End = LineStart;
+  for (size_t Field = 0; Field < 5; ++Field) {
+    End = Lines->find_first_of(" \n", End + 1);
+    if (End == fextl::string::npos) {
+      return;
+    }
+  }
+  Lines->resize(End);
+  Lines->resize(std::max(End + 1, LineStart + 73), ' ');
+  Lines->append("[vdso]\n");
+}
+
 static fextl::string FilterProcMaps(std::string_view Raw, uint64_t MaxGuestAddr, bool IsSmaps,
                                     const FEX::HLE::VMATracking::VMATracking* VMATracking) {
+  const auto VDSOBase = reinterpret_cast<uint64_t>(FEX::VDSO::GetVDSOSymbols().VDSO_Base);
   fextl::string Filtered;
   Filtered.reserve(Raw.size());
 
@@ -628,6 +645,9 @@ static fextl::string FilterProcMaps(std::string_view Raw, uint64_t MaxGuestAddr,
               Filtered[SpacePos + 2] = Entry->second.Prot.Writable ? 'w' : '-';
               Filtered[SpacePos + 3] = Entry->second.Prot.Executable ? 'x' : '-';
             }
+          }
+          if (Addr == VDSOBase) {
+            SetVDSOName(&Filtered, LineStartOffset);
           }
         }
       }

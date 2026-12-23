@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "DummyHandlers.h"
-#include "Common/HostFeatures.h"
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/DiskCache.h>
+#include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/Utils/Allocator.h>
@@ -227,7 +227,6 @@ struct TestInfo {
 
 struct TestHeader {
   uint64_t Bitness;
-  uint64_t BinaryCacheVersion;
   uint64_t NumTests {};
   uint64_t EnabledHostFeatures;
   uint64_t DisabledHostFeatures;
@@ -291,34 +290,11 @@ static bool TestInstructions(FEXCore::Context::Context* CTX, FEXCore::Core::Inte
     CurrentTest = reinterpret_cast<const TestInfo*>(&CurrentTest->Code[CurrentTest->CodeSize]);
   }
 
-  auto ExpectedFormatVersion = FEXCore::DiskCache::GetFormatVersion();
-  if (TestHeaderData->BinaryCacheVersion != ExpectedFormatVersion) {
-    // Disk cache binary version updated but failed to update instcount ci tracking.
-    LogMan::Msg::EFmt("Fail: TestHarness binary cache version is '{}' but test json is '{}'", ExpectedFormatVersion,
-                      TestHeaderData->BinaryCacheVersion);
-    LogMan::Msg::EFmt("Fail: Please run `ninja instcountci_tests ; ninja instcountci_update_tests` and commit with `git commit -m "
-                      "\"InstcountCI: Update\"` to update instcount CI files");
-    TestsPassed = false;
+  if (!TestsPassed) {
+    LogMan::Msg::EFmt("Fail: If this change is intended, run `ninja instcountci_update_tests` and commit the new listings");
   }
 
   if (UpdatedInstructionCountsPath) {
-    if (!TestsPassed && TestHeaderData->BinaryCacheVersion == ExpectedFormatVersion) {
-      // Binary cache versions matched but instructions mismatched. Need to update the format version.
-      // Print a message warning about this otherwise we'll forget about it.
-      LogMan::Msg::EFmt("Fail: Excuse me ma'am, sir, or other unworldly being that is running this software.");
-      LogMan::Msg::EFmt("Fail: InstcountCI results have changed but the FEXCore::DiskCache::FormatVersion hasn't been updated!");
-      LogMan::Msg::EFmt("Fail: This means with your change you are invalidating disk cache entries for everyone. Be sure to know the "
-                        "consequences!");
-      LogMan::Msg::EFmt("Fail: Please increment that number, recompile everything and rerun `ninja instcountci_tests ; ninja "
-                        "instcountci_update_tests`");
-      LogMan::Msg::EFmt("Fail: DiskCache version should be incremented from '{}' to '{}'", ExpectedFormatVersion, ExpectedFormatVersion + 1);
-
-      // Unlink the file, to ensure it doesn't update with `instcountci_update_tests`
-      unlink(UpdatedInstructionCountsPath);
-
-      return TestsPassed;
-    }
-
     // Unlink the file.
     unlink(UpdatedInstructionCountsPath);
 
@@ -332,10 +308,6 @@ static bool TestInstructions(FEXCore::Context::Context* CTX, FEXCore::Core::Inte
     }
 
     FD.Write("{\n", 2);
-
-    FD.Write(fextl::fmt::format("\t\"{}\": {{\n", "Features"));
-    FD.Write(fextl::fmt::format("\t\t\"{}\": {}\n", "BinaryCacheVersion", ExpectedFormatVersion));
-    FD.Write(fextl::fmt::format("\t}},\n"));
 
     FD.Write(fextl::fmt::format("\t\"{}\": {{\n", "Instructions"));
 
@@ -494,6 +466,102 @@ public:
 };
 } // namespace
 
+// Features that a test can enable or disable. The numbers are the same as in Scripts/InstructionCountParser.py.
+enum TestFeatures : uint64_t {
+  FEATURE_SVE128 = (1U << 0),
+  FEATURE_SVE256 = (1U << 1),
+  FEATURE_CLZERO = (1U << 2),
+  FEATURE_RNG = (1U << 3),
+  FEATURE_FCMA = (1U << 4),
+  FEATURE_CSSC = (1U << 5),
+  FEATURE_AFP = (1U << 6),
+  FEATURE_RPRES = (1U << 7),
+  FEATURE_FLAGM = (1U << 8),
+  FEATURE_FLAGM2 = (1U << 9),
+  FEATURE_CRYPTO = (1U << 10),
+  FEATURE_AES256 = (1U << 11),
+  FEATURE_SVEBITPERM = (1U << 12),
+  FEATURE_TSO = (1U << 13),
+  FEATURE_LRCPC = (1U << 14),
+  FEATURE_LRCPC2 = (1U << 15),
+  FEATURE_FRINTTS = (1U << 16),
+  FEATURE_MOPS = (1U << 17),
+  FEATURE_I8MM = (1U << 18),
+  FEATURE_DOTPROD = (1U << 19),
+  FEATURE_BF16 = (1U << 20),
+  FEATURE_TPIDRRO = (1U << 21),
+  FEATURE_APFLG = (1U << 22),
+  FEATURE_SHA3 = (1U << 23),
+  FEATURE_LAZYAFP = (1U << 24),
+  FEATURE_RDM = (1U << 25),
+};
+
+// Describes the machine that the tests compile code for. It must come from the test file alone: whatever is read from the machine that runs
+// this tool ends up in the listings, and then every machine writes different ones. A feature that the file doesn't enable is off.
+static FEXCore::HostFeatures GetHostFeatures() {
+  const bool Conflict = (TestHeaderData->EnabledHostFeatures & TestHeaderData->DisabledHostFeatures) != 0;
+  LogMan::Throw::AFmt(!Conflict, "The test enables and disables the same host feature");
+
+  const auto Enabled = [](TestFeatures Feature) {
+    return (TestHeaderData->EnabledHostFeatures & Feature) != 0;
+  };
+
+  FEXCore::HostFeatures Features {};
+  Features.IsInstCountCI = true;
+
+  // All tests get these.
+  Features.DCacheLineLog2 = 4; // 64 bytes
+  Features.SupportsCacheMaintenanceOps = true;
+  Features.SupportsAtomics = true;
+  Features.SupportsPreserveAllABI = true;
+  Features.Supports3DNow = true;
+  Features.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Linux;
+  Features.ProcessFeatures.Is64BitMode = TestHeaderData->Bitness == 64;
+  Features.ProcessFeatures.SupportsAVX = true;
+  // One CPU core of an unknown model.
+  Features.CPUMIDRs.resize(1);
+
+  Features.ProcessFeatures.SupportsSVE128 = Enabled(FEATURE_SVE128);
+  Features.ProcessFeatures.SupportsSVE256 = Enabled(FEATURE_SVE256);
+  if (Enabled(FEATURE_SVE256)) {
+    Features.SVEVectorLengthInBytes = 32;
+  } else if (Enabled(FEATURE_SVE128)) {
+    Features.SVEVectorLengthInBytes = 16;
+  }
+  Features.SupportsSVEBitPerm = Enabled(FEATURE_SVEBITPERM);
+
+  // Only FPCR.AH from FEAT_AFP gives the estimates of FEAT_RPRES their precision.
+  Features.SupportsAFP = Enabled(FEATURE_AFP);
+  Features.SupportsRPRES = Enabled(FEATURE_AFP) && Enabled(FEATURE_RPRES);
+  Features.ProcessFeatures.LazyAFP = Enabled(FEATURE_AFP) && Enabled(FEATURE_LAZYAFP);
+
+  Features.SupportsAES = Enabled(FEATURE_CRYPTO);
+  Features.SupportsCRC = Enabled(FEATURE_CRYPTO);
+  Features.SupportsSHA = Enabled(FEATURE_CRYPTO);
+  Features.SupportsPMULL_128Bit = Enabled(FEATURE_CRYPTO);
+  Features.SupportsAES256 = Enabled(FEATURE_CRYPTO) || Enabled(FEATURE_AES256);
+  Features.SupportsSHA3 = Enabled(FEATURE_SHA3);
+
+  Features.SupportsAPFLG = Enabled(FEATURE_APFLG);
+  Features.SupportsBF16 = Enabled(FEATURE_BF16);
+  Features.SupportsCLZERO = Enabled(FEATURE_CLZERO);
+  Features.SupportsCPUIndexInTPIDRRO = Enabled(FEATURE_TPIDRRO);
+  Features.SupportsCSSC = Enabled(FEATURE_CSSC);
+  Features.SupportsDotProd = Enabled(FEATURE_DOTPROD);
+  Features.SupportsFCMA = Enabled(FEATURE_FCMA);
+  Features.SupportsFlagM = Enabled(FEATURE_FLAGM);
+  Features.SupportsFlagM2 = Enabled(FEATURE_FLAGM2);
+  Features.SupportsFRINTTS = Enabled(FEATURE_FRINTTS);
+  Features.SupportsI8MM = Enabled(FEATURE_I8MM);
+  Features.SupportsMOPS = Enabled(FEATURE_MOPS);
+  Features.SupportsRAND = Enabled(FEATURE_RNG);
+  Features.SupportsRCPC = Enabled(FEATURE_LRCPC);
+  Features.SupportsRDM = Enabled(FEATURE_RDM);
+  Features.SupportsTSOImm9 = Enabled(FEATURE_LRCPC2);
+
+  return Features;
+}
+
 int main(int argc, char** argv, char** const envp) {
   FEXCore::Allocator::GLIBCScopedFault GLIBFaultScope;
 
@@ -535,105 +603,6 @@ int main(int argc, char** argv, char** const envp) {
 
   FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
 
-  // Host feature override. Only supports overriding SVE width.
-  enum HostFeatures {
-    FEATURE_SVE128 = (1U << 0),
-    FEATURE_SVE256 = (1U << 1),
-    FEATURE_CLZERO = (1U << 2),
-    FEATURE_RNG = (1U << 3),
-    FEATURE_FCMA = (1U << 4),
-    FEATURE_CSSC = (1U << 5),
-    FEATURE_AFP = (1U << 6),
-    FEATURE_RPRES = (1U << 7),
-    FEATURE_FLAGM = (1U << 8),
-    FEATURE_FLAGM2 = (1U << 9),
-    FEATURE_CRYPTO = (1U << 10),
-    FEATURE_AES256 = (1U << 11),
-    FEATURE_SVEBITPERM = (1U << 12),
-    FEATURE_TSO = (1U << 13),
-    FEATURE_LRCPC = (1U << 14),
-    FEATURE_LRCPC2 = (1U << 15),
-    FEATURE_FRINTTS = (1U << 16),
-    FEATURE_MOPS = (1U << 17),
-    FEATURE_I8MM = (1U << 18),
-    FEATURE_DOTPROD = (1U << 19),
-    FEATURE_BF16 = (1U << 20),
-    FEATURE_TPIDRRO = (1U << 21),
-    FEATURE_APFLG = (1U << 22),
-    FEATURE_SHA3 = (1U << 23),
-    FEATURE_LAZYAFP = (1U << 24),
-  };
-
-  uint64_t SVEWidth = 0;
-  uint64_t HostFeatureControl {};
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_SVE128) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLESVE);
-    SVEWidth = 128;
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_SVE256) {
-    SVEWidth = 256;
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_CLZERO) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLECLZERO);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_RNG) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLERNG);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_FCMA) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEFCMA);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_CSSC) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLECSSC);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_AFP) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEAFP);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_RPRES) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLERPRES);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_FLAGM) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEFLAGM);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_FLAGM2) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEFLAGM2);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_CRYPTO) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLECRYPTO);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_SVEBITPERM) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLESVEBITPERM);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_LRCPC) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLELRCPC);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_LRCPC2) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLELRCPC2);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_FRINTTS) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEFRINTTS);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_MOPS) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEMOPS);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_I8MM) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEI8MM);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_DOTPROD) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEDOTPROD);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_BF16) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEBF16);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_TPIDRRO) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLETPIDRRO);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_APFLG) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEAPFLG);
-  }
-  if (TestHeaderData->EnabledHostFeatures & FEATURE_SHA3) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLESHA3);
-  }
-
   if (TestHeaderData->EnabledHostFeatures & FEATURE_TSO) {
     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_TSOENABLED, "1");
     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_VECTORTSOENABLED, "1");
@@ -643,97 +612,21 @@ int main(int argc, char** argv, char** const envp) {
     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_TSOENABLED, "0");
   }
 
-  // Always enable ARMv8.1 LSE atomics.
-  HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEATOMICS);
-
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_SVE128) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLESVE);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_CLZERO) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLECLZERO);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_RNG) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLERNG);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_FCMA) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEFCMA);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_CSSC) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLECSSC);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_AFP) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEAFP);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_RPRES) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLERPRES);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_FLAGM) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEFLAGM);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_FLAGM2) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEFLAGM2);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_CRYPTO) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLECRYPTO);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_SVEBITPERM) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLESVEBITPERM);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_LRCPC) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLELRCPC);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_LRCPC2) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLELRCPC2);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_FRINTTS) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEFRINTTS);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_MOPS) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEMOPS);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_I8MM) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEI8MM);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_DOTPROD) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEDOTPROD);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_BF16) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEBF16);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_TPIDRRO) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLETPIDRRO);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_APFLG) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEAPFLG);
-  }
-  if (TestHeaderData->DisabledHostFeatures & FEATURE_SHA3) {
-    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLESHA3);
-  }
-
   if (TestHeaderData->DisabledHostFeatures & FEATURE_TSO) {
     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_TSOENABLED, "0");
     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_VECTORTSOENABLED, "0");
     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_MEMCPYSETTSOENABLED, "0");
   }
 
-  // Always enable preserve_all abi.
-  HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEPRESERVEALLABI);
+  // The scale of the TSC comes from the frequency of this machine's counter.
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_SMALLTSCSCALE, "0");
 
-  FEXCore::Config::Set(FEXCore::Config::CONFIG_HOSTFEATURES, fextl::fmt::format("{}", HostFeatureControl));
-  FEXCore::Config::Set(FEXCore::Config::CONFIG_FORCESVEWIDTH, fextl::fmt::format("{}", SVEWidth));
+  const auto HostFeatures = GetHostFeatures();
+  // The simulator has its own vector length.
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_FORCESVEWIDTH, fextl::fmt::format("{}", HostFeatures.SVEVectorLengthInBytes * 8));
 
   // Create FEXCore context.
-  fextl::unique_ptr<FEXCore::Context::Context> CTX;
-  {
-    auto HostFeatures = FEX::FetchHostFeatures(TestHeaderData->Bitness == 64);
-    HostFeatures.IsInstCountCI = true;
-    // Instruction fixtures target a specific VL independently of the machine running them.
-    HostFeatures.SVEVectorLengthInBytes = SVEWidth / 8;
-    if (TestHeaderData->EnabledHostFeatures & FEATURE_LAZYAFP) {
-      HostFeatures.ProcessFeatures.LazyAFP = HostFeatures.SupportsAFP;
-    }
-    CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
-  }
+  auto CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
 
   auto SignalDelegation = FEX::DummyHandlers::CreateSignalDelegator();
   auto SyscallHandler = fextl::make_unique<SimpleSyscallHandler>();

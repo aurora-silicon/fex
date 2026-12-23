@@ -8,8 +8,7 @@
     "DisabledHostFeatures": [
       "SVE256",
       "AFP"
-    ],
-    "BinaryCacheVersion": 82
+    ]
   },
   "Instructions": {
     "sha1nexte xmm0, xmm1": {

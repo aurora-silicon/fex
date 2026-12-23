@@ -11,8 +11,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 82
+    ]
   },
   "Comment": [
     "Verify LoadMem + Sbfe folding into LoadMemSigned (ldrsb/ldrsh/ldrsw and",

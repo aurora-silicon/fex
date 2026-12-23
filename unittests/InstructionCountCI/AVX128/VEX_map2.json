@@ -2,7 +2,8 @@
   "Features": {
     "Bitness": 64,
     "EnabledHostFeatures": [
-      "BF16"
+      "BF16",
+      "CRYPTO"
     ],
     "DisabledHostFeatures": [
       "AFP",
@@ -12,8 +13,7 @@
       "SVE256",
       "I8MM",
       "DOTPROD"
-    ],
-    "BinaryCacheVersion": 82
+    ]
   },
   "Instructions": {
     "vpshufb xmm0, xmm1, xmm2": {
@@ -123,11 +123,11 @@
       "ExpectedArm64ASM": [
         "ushr v2.8h, v17.8h, #8",
         "sshr v3.8h, v18.8h, #8",
+        "shl v4.8h, v17.8h, #8",
+        "ushr v4.8h, v4.8h, #1",
+        "shl v5.8h, v18.8h, #8",
         "mul v2.8h, v2.8h, v3.8h",
-        "shl v3.8h, v17.8h, #8",
-        "ushr v3.8h, v3.8h, #1",
-        "shl v4.8h, v18.8h, #8",
-        "sqdmulh v3.8h, v3.8h, v4.8h",
+        "sqdmulh v3.8h, v4.8h, v5.8h",
         "sqadd v16.8h, v3.8h, v2.8h",
         "stp xzr, xzr, [x28, #192]"
       ]
@@ -141,18 +141,18 @@
         "ldp q2, q3, [x28, #208]",
         "ushr v4.8h, v17.8h, #8",
         "sshr v5.8h, v18.8h, #8",
+        "shl v6.8h, v17.8h, #8",
+        "ushr v6.8h, v6.8h, #1",
+        "shl v7.8h, v18.8h, #8",
         "mul v4.8h, v4.8h, v5.8h",
-        "shl v5.8h, v17.8h, #8",
-        "ushr v5.8h, v5.8h, #1",
-        "shl v6.8h, v18.8h, #8",
-        "sqdmulh v5.8h, v5.8h, v6.8h",
+        "sqdmulh v5.8h, v6.8h, v7.8h",
         "sqadd v16.8h, v5.8h, v4.8h",
         "ushr v4.8h, v2.8h, #8",
         "sshr v5.8h, v3.8h, #8",
-        "mul v4.8h, v4.8h, v5.8h",
         "shl v2.8h, v2.8h, #8",
         "ushr v2.8h, v2.8h, #1",
         "shl v3.8h, v3.8h, #8",
+        "mul v4.8h, v4.8h, v5.8h",
         "sqdmulh v2.8h, v2.8h, v3.8h",
         "sqadd v2.8h, v2.8h, v4.8h",
         "str q2, [x28, #192]"

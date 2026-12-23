@@ -85,6 +85,12 @@ public:
   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
   ///< How far the stack pointer is lowered inside of the block. To leave it other than through its exits, add this again.
   FEX_DEFAULT_VISIBILITY virtual uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+  ///< If the block has guest state at this instruction that it only stores at its end: x87 and MMX registers, upper halves of YMM
+  ///< registers. Leaving it there would lose that. General purpose and XMM registers are always up to date between instructions.
+  ///< This is false for instructions that have to leave the block anyway if they change code. Those are ones that store more than 32 bytes,
+  ///< ones in front of a branch that is translated together with code from elsewhere, and ones where a later instruction can store to
+  ///< memory before the block gets to its next check for signals.
+  FEX_DEFAULT_VISIBILITY virtual bool HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
 
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
@@ -144,6 +150,12 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void ResumeAfterFork(bool Child) {}
   FEX_DEFAULT_VISIBILITY virtual void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {}
   FEX_DEFAULT_VISIBILITY virtual void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {}
+  // Call it before a guest thread gives up rights or enters a namespace, without any lock. The kernel does that for one thread only, so
+  // this ends the thread that frees old code buffers. It comes back when it is needed.
+  // Returns whether a thread has ended. The kernel can still count that one for a moment.
+  FEX_DEFAULT_VISIBILITY virtual bool PrepareForRightsChange() {
+    return false;
+  }
 #endif
   FEX_DEFAULT_VISIBILITY virtual void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) = 0;
@@ -164,6 +176,13 @@ public:
   // To be called for every thread after InvalidateCodeBuffersCodeRange, with what that returned.
   FEX_DEFAULT_VISIBILITY virtual void
   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped = true) = 0;
+  // To be called after that, if InvalidateCodeBuffersCodeRange returned true, and before the guest code can change. Threads that serialize
+  // compare this count with the one they saw last. When they see the new one, they must not find the dropped code in their caches anymore.
+  FEX_DEFAULT_VISIBILITY virtual void CountCodeDrop() = 0;
+  // To be called by a thread for an event that serializes on x86, like the return from a signal handler. If code was dropped since
+  // SeenCodeDrops, a value of CpuStateFrame::SeenCodeDrops, this empties its call-return stack and returns true. The thread can have been
+  // in the dropped code then, and must not go on in the translated code that it was in.
+  FEX_DEFAULT_VISIBILITY virtual bool SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) = 0;
   FEX_DEFAULT_VISIBILITY virtual FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void

@@ -9,8 +9,7 @@
       "FLAGM",
       "FLAGM2",
       "SVE256"
-    ],
-    "BinaryCacheVersion": 82
+    ]
   },
   "Comment": [
     "This file tracks the translations for the 'peephole' optimizations in FEX.",

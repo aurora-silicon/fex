@@ -7,9 +7,9 @@
       "SVE256",
       "AFP",
       "FlagM",
-      "FlagM2"
-    ],
-    "BinaryCacheVersion": 82
+      "FlagM2",
+      "APFLG"
+    ]
   },
   "Instructions": {
     "push es": {
@@ -338,11 +338,12 @@
       ]
     },
     "aam": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 11,
       "Comment": "0xd4",
       "ExpectedArm64ASM": [
         "uxtb w20, w4",
         "mov w21, #0xa",
+        "cbz x21, #+0x2c",
         "udiv x22, x20, x21",
         "msub x12, x22, x21, x20",
         "add x26, x12, x22, lsl #8",
@@ -370,7 +371,7 @@
       ]
     },
     "db 0xd4, 0x40": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "aam with a different immediate byte base",
         "0xd4"
@@ -378,6 +379,7 @@
       "ExpectedArm64ASM": [
         "uxtb w20, w4",
         "mov w21, #0x40",
+        "cbz x21, #+0x2c",
         "udiv x22, x20, x21",
         "msub x12, x22, x21, x20",
         "add x26, x12, x22, lsl #8",

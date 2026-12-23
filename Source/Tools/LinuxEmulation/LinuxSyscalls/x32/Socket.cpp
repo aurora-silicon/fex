@@ -534,25 +534,12 @@ static uint64_t SetSockOpt(int sockfd, int level, int optname, auto_compat_ptr<v
     switch (optname) {
     case SO_ATTACH_FILTER:
     case SO_ATTACH_REUSEPORT_CBPF: {
-      struct sock_fprog32 {
-        uint16_t len;
-        uint32_t filter;
-      };
-      struct sock_fprog64 {
-        uint16_t len;
-        uint64_t filter;
-      };
-
       if (optlen != sizeof(sock_fprog32)) {
         return -EINVAL;
       }
 
-      sock_fprog32* prog = reinterpret_cast<sock_fprog32*>(optval.Ptr);
-      sock_fprog64 prog64 {};
-      prog64.len = prog->len;
-      prog64.filter = prog->filter;
-
-      Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, &prog64, sizeof(sock_fprog64));
+      const sock_fprog prog64 = *reinterpret_cast<const sock_fprog32*>(optval.Ptr);
+      Result = ::syscall(SYSCALL_DEF(setsockopt), sockfd, level, optname, &prog64, sizeof(prog64));
       break;
     }
     case SO_RCVTIMEO_OLD: {

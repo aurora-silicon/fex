@@ -13,6 +13,7 @@ $end_info$
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <errno.h>
 #include <linux/io_uring.h>
@@ -20,6 +21,7 @@ $end_info$
 #include <linux/userfaultfd.h>
 #include <stdint.h>
 #include <sys/epoll.h>
+#include <thread>
 #include <unistd.h>
 
 namespace FEX::HLE {
@@ -383,6 +385,47 @@ static uint64_t PerfEventOpenFiltered(FEXCore::Core::CpuStateFrame* Frame, perf_
 }
 #endif
 
+// These change the rights of the thread that calls them, or its namespaces. FEXCore's own thread would keep the old ones, in the same
+// memory as the guest, and with a second thread in the process the kernel refuses some of these calls.
+template<int syscall_num>
+static uint64_t RightsChange1(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1) {
+  Frame->Thread->CTX->PrepareForRightsChange();
+  return SyscallPassthrough1<syscall_num>(Frame, arg1);
+}
+
+template<int syscall_num>
+static uint64_t RightsChange2(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2) {
+  Frame->Thread->CTX->PrepareForRightsChange();
+  return SyscallPassthrough2<syscall_num>(Frame, arg1, arg2);
+}
+
+template<int syscall_num>
+static uint64_t RightsChange3(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
+  Frame->Thread->CTX->PrepareForRightsChange();
+  return SyscallPassthrough3<syscall_num>(Frame, arg1, arg2, arg3);
+}
+
+// unshare and setns fail with EINVAL for a user namespace while there is a second thread. One that has just ended can still count, as
+// the kernel wakes up pthread_join a moment before it removes the thread.
+template<typename F>
+static uint64_t ChangeNamespace(FEXCore::Core::CpuStateFrame* Frame, F&& Syscall) {
+  const bool ThreadEnded = Frame->Thread->CTX->PrepareForRightsChange();
+  uint64_t Result = Syscall();
+  for (int Try = 0; Try < 20 && ThreadEnded && Result == static_cast<uint64_t>(-EINVAL); ++Try) {
+    std::this_thread::sleep_for(std::chrono::microseconds {500});
+    Result = Syscall();
+  }
+  return Result;
+}
+
+static uint64_t Unshare(FEXCore::Core::CpuStateFrame* Frame, uint64_t flags) {
+  return ChangeNamespace(Frame, [&] { return SyscallPassthrough1<SYSCALL_DEF(unshare)>(Frame, flags); });
+}
+
+static uint64_t SetNS(FEXCore::Core::CpuStateFrame* Frame, uint64_t fd, uint64_t nstype) {
+  return ChangeNamespace(Frame, [&] { return SyscallPassthrough2<SYSCALL_DEF(setns)>(Frame, fd, nstype); });
+}
+
 // Conservatively exclude signal-sending syscalls from the NoFP direct-passthrough fast path
 // so explicit signal dispatch stays on the C++ slow path.
 constexpr int16_t DirectPassthroughNumber(int X64SyscallNumber, int Arm64SyscallNumber) {
@@ -480,8 +523,8 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(getuid, 0);
   REGISTER_PASSTHROUGH_COMMON(syslog, 3);
   REGISTER_PASSTHROUGH_COMMON(getgid, 0);
-  REGISTER_PASSTHROUGH_COMMON(setuid, 1);
-  REGISTER_PASSTHROUGH_COMMON(setgid, 1);
+  REGISTER_SYSCALL_IMPL(setuid, RightsChange1<SYSCALL_DEF(setuid)>);
+  REGISTER_SYSCALL_IMPL(setgid, RightsChange1<SYSCALL_DEF(setgid)>);
   REGISTER_PASSTHROUGH_COMMON(geteuid, 0);
   REGISTER_PASSTHROUGH_COMMON(getegid, 0);
   // posix_spawn(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETPGROUP) does setsid()
@@ -504,20 +547,20 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   });
   REGISTER_PASSTHROUGH_COMMON(getppid, 0);
   REGISTER_PASSTHROUGH_COMMON(setsid, 0);
-  REGISTER_PASSTHROUGH_COMMON(setreuid, 2);
-  REGISTER_PASSTHROUGH_COMMON(setregid, 2);
+  REGISTER_SYSCALL_IMPL(setreuid, RightsChange2<SYSCALL_DEF(setreuid)>);
+  REGISTER_SYSCALL_IMPL(setregid, RightsChange2<SYSCALL_DEF(setregid)>);
   REGISTER_PASSTHROUGH_COMMON(getgroups, 2);
-  REGISTER_PASSTHROUGH_COMMON(setgroups, 2);
-  REGISTER_PASSTHROUGH_COMMON(setresuid, 3);
+  REGISTER_SYSCALL_IMPL(setgroups, RightsChange2<SYSCALL_DEF(setgroups)>);
+  REGISTER_SYSCALL_IMPL(setresuid, RightsChange3<SYSCALL_DEF(setresuid)>);
   REGISTER_PASSTHROUGH_COMMON(getresuid, 3);
-  REGISTER_PASSTHROUGH_COMMON(setresgid, 3);
+  REGISTER_SYSCALL_IMPL(setresgid, RightsChange3<SYSCALL_DEF(setresgid)>);
   REGISTER_PASSTHROUGH_COMMON(getresgid, 3);
   REGISTER_PASSTHROUGH_COMMON(getpgid, 1);
-  REGISTER_PASSTHROUGH_COMMON(setfsuid, 1);
-  REGISTER_PASSTHROUGH_COMMON(setfsgid, 1);
+  REGISTER_SYSCALL_IMPL(setfsuid, RightsChange1<SYSCALL_DEF(setfsuid)>);
+  REGISTER_SYSCALL_IMPL(setfsgid, RightsChange1<SYSCALL_DEF(setfsgid)>);
   REGISTER_PASSTHROUGH_COMMON(getsid, 1);
   REGISTER_PASSTHROUGH_COMMON(capget, 2);
-  REGISTER_PASSTHROUGH_COMMON(capset, 2);
+  REGISTER_SYSCALL_IMPL(capset, RightsChange2<SYSCALL_DEF(capset)>);
   REGISTER_PASSTHROUGH_COMMON(getpriority, 2);
   REGISTER_PASSTHROUGH_COMMON(setpriority, 3);
   REGISTER_PASSTHROUGH_COMMON(sched_setparam, 2);
@@ -528,8 +571,8 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(sched_get_priority_min, 1);
   REGISTER_PASSTHROUGH_COMMON(mlock, 2);
   REGISTER_PASSTHROUGH_COMMON(munlock, 2);
-  REGISTER_PASSTHROUGH_COMMON(pivot_root, 2);
-  REGISTER_PASSTHROUGH_COMMON(chroot, 1);
+  REGISTER_SYSCALL_IMPL(pivot_root, RightsChange2<SYSCALL_DEF(pivot_root)>);
+  REGISTER_SYSCALL_IMPL(chroot, RightsChange1<SYSCALL_DEF(chroot)>);
   REGISTER_PASSTHROUGH_COMMON(sync, 0);
   REGISTER_PASSTHROUGH_COMMON(acct, 1);
   REGISTER_PASSTHROUGH_COMMON(mount, 5);
@@ -574,7 +617,7 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(linkat, 5);
   REGISTER_PASSTHROUGH_COMMON(symlinkat, 3);
   REGISTER_PASSTHROUGH_COMMON(fchmodat, 3);
-  REGISTER_PASSTHROUGH_COMMON(unshare, 1);
+  REGISTER_SYSCALL_IMPL(unshare, Unshare);
   REGISTER_PASSTHROUGH_COMMON(splice, 6);
   REGISTER_PASSTHROUGH_COMMON(tee, 4);
   REGISTER_PASSTHROUGH_COMMON(move_pages, 6);
@@ -589,7 +632,7 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(name_to_handle_at, 5);
   REGISTER_PASSTHROUGH_COMMON(open_by_handle_at, 3);
   REGISTER_PASSTHROUGH_COMMON(syncfs, 1);
-  REGISTER_PASSTHROUGH_COMMON(setns, 2);
+  REGISTER_SYSCALL_IMPL(setns, SetNS);
   REGISTER_PASSTHROUGH_COMMON(getcpu, 3);
   REGISTER_PASSTHROUGH_COMMON(kcmp, 5);
   REGISTER_PASSTHROUGH_COMMON(sched_setattr, 3);
@@ -615,7 +658,7 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
   REGISTER_PASSTHROUGH_COMMON(quotactl_fd, 4);
   REGISTER_PASSTHROUGH_COMMON(landlock_create_ruleset, 3);
   REGISTER_PASSTHROUGH_COMMON(landlock_add_rule, 4);
-  REGISTER_PASSTHROUGH_COMMON(landlock_restrict_self, 2);
+  REGISTER_SYSCALL_IMPL(landlock_restrict_self, RightsChange2<SYSCALL_DEF(landlock_restrict_self)>);
   REGISTER_PASSTHROUGH_COMMON(memfd_secret, 1);
   REGISTER_PASSTHROUGH_COMMON(process_mrelease, 2);
   if (Handler->IsHostKernelVersionAtLeast(5, 16, 0)) {
@@ -835,19 +878,19 @@ namespace x32 {
     REGISTER_SYSCALL_IMPL_X32(getgid32, SyscallPassthrough0<SYSCALL_DEF(getgid)>);
     REGISTER_SYSCALL_IMPL_X32(geteuid32, SyscallPassthrough0<SYSCALL_DEF(geteuid)>);
     REGISTER_SYSCALL_IMPL_X32(getegid32, SyscallPassthrough0<SYSCALL_DEF(getegid)>);
-    REGISTER_SYSCALL_IMPL_X32(setreuid32, SyscallPassthrough2<SYSCALL_DEF(setreuid)>);
-    REGISTER_SYSCALL_IMPL_X32(setregid32, SyscallPassthrough2<SYSCALL_DEF(setregid)>);
+    REGISTER_SYSCALL_IMPL_X32(setreuid32, RightsChange2<SYSCALL_DEF(setreuid)>);
+    REGISTER_SYSCALL_IMPL_X32(setregid32, RightsChange2<SYSCALL_DEF(setregid)>);
     REGISTER_SYSCALL_IMPL_X32(getgroups32, SyscallPassthrough2<SYSCALL_DEF(getgroups)>);
-    REGISTER_SYSCALL_IMPL_X32(setgroups32, SyscallPassthrough2<SYSCALL_DEF(setgroups)>);
+    REGISTER_SYSCALL_IMPL_X32(setgroups32, RightsChange2<SYSCALL_DEF(setgroups)>);
     REGISTER_SYSCALL_IMPL_X32(fchown32, SyscallPassthrough3<SYSCALL_DEF(fchown)>);
-    REGISTER_SYSCALL_IMPL_X32(setresuid32, SyscallPassthrough3<SYSCALL_DEF(setresuid)>);
+    REGISTER_SYSCALL_IMPL_X32(setresuid32, RightsChange3<SYSCALL_DEF(setresuid)>);
     REGISTER_SYSCALL_IMPL_X32(getresuid32, SyscallPassthrough3<SYSCALL_DEF(getresuid)>);
-    REGISTER_SYSCALL_IMPL_X32(setresgid32, SyscallPassthrough3<SYSCALL_DEF(setresgid)>);
+    REGISTER_SYSCALL_IMPL_X32(setresgid32, RightsChange3<SYSCALL_DEF(setresgid)>);
     REGISTER_SYSCALL_IMPL_X32(getresgid32, SyscallPassthrough3<SYSCALL_DEF(getresgid)>);
-    REGISTER_SYSCALL_IMPL_X32(setuid32, SyscallPassthrough1<SYSCALL_DEF(setuid)>);
-    REGISTER_SYSCALL_IMPL_X32(setgid32, SyscallPassthrough1<SYSCALL_DEF(setgid)>);
-    REGISTER_SYSCALL_IMPL_X32(setfsuid32, SyscallPassthrough1<SYSCALL_DEF(setfsuid)>);
-    REGISTER_SYSCALL_IMPL_X32(setfsgid32, SyscallPassthrough1<SYSCALL_DEF(setfsgid)>);
+    REGISTER_SYSCALL_IMPL_X32(setuid32, RightsChange1<SYSCALL_DEF(setuid)>);
+    REGISTER_SYSCALL_IMPL_X32(setgid32, RightsChange1<SYSCALL_DEF(setgid)>);
+    REGISTER_SYSCALL_IMPL_X32(setfsuid32, RightsChange1<SYSCALL_DEF(setfsuid)>);
+    REGISTER_SYSCALL_IMPL_X32(setfsgid32, RightsChange1<SYSCALL_DEF(setfsgid)>);
     REGISTER_SYSCALL_IMPL_X32(sendfile64, SyscallPassthrough4<SYSCALL_DEF(sendfile)>);
     REGISTER_SYSCALL_IMPL_X32(clock_gettime64, SyscallPassthrough2<SYSCALL_DEF(clock_gettime)>);
     REGISTER_SYSCALL_IMPL_X32(clock_settime64, SyscallPassthrough2<SYSCALL_DEF(clock_settime)>);

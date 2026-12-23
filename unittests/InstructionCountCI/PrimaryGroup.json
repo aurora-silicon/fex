@@ -7,9 +7,9 @@
       "SVE256",
       "AFP",
       "FLAGM",
-      "FLAGM2"
-    ],
-    "BinaryCacheVersion": 82
+      "FLAGM2",
+      "APFLG"
+    ]
   },
   "Comment": [
     "Instructions in this table that are marked optimal don't have their flag calculation part of this assumption",
@@ -2445,25 +2445,33 @@
       ]
     },
     "div bl": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 10,
       "Comment": "GROUP2 0xf6 /6",
       "ExpectedArm64ASM": [
-        "uxtb w20, w6",
-        "uxth w23, w4",
-        "udiv w22, w23, w20",
-        "msub w21, w22, w20, w23",
-        "bfi x22, x21, #8, #8",
-        "bfxil x4, x22, #0, #16"
+        "uxth w0, w4",
+        "uxtb w1, w6",
+        "cbz w1, #+0x28",
+        "udiv w2, w0, w1",
+        "lsr w3, w2, #8",
+        "cbnz w3, #+0x1c",
+        "msub w22, w2, w1, w0",
+        "mov w20, w2",
+        "bfi x20, x22, #8, #8",
+        "bfxil x4, x20, #0, #16"
       ]
     },
     "idiv bl": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 10,
       "Comment": "GROUP2 0xf6 /7",
       "ExpectedArm64ASM": [
-        "sxth x21, w4",
-        "sxtb x23, w6",
-        "sdiv x20, x21, x23",
-        "msub x22, x20, x23, x21",
+        "sxth w0, w4",
+        "sxtb w1, w6",
+        "cbz w1, #+0x28",
+        "sdiv w2, w0, w1",
+        "sub w3, w2, w2, sxtb",
+        "cbnz w3, #+0x1c",
+        "msub w22, w2, w1, w0",
+        "mov w20, w2",
         "bfi x20, x22, #8, #8",
         "bfxil x4, x20, #0, #16"
       ]
@@ -2651,44 +2659,49 @@
       ]
     },
     "div bx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 11,
       "Comment": "GROUP2 0xf7 /6",
       "ExpectedArm64ASM": [
-        "uxth w20, w6",
-        "uxth w0, w4",
+        "mov w0, w4",
         "bfi w0, w5, #16, #16",
-        "udiv w22, w0, w20",
-        "msub w21, w22, w20, w0",
-        "bfxil x4, x22, #0, #16",
-        "bfxil x5, x21, #0, #16"
+        "uxth w1, w6",
+        "cbz w1, #+0x28",
+        "udiv w2, w0, w1",
+        "lsr w3, w2, #16",
+        "cbnz w3, #+0x1c",
+        "msub w22, w2, w1, w0",
+        "mov w20, w2",
+        "bfxil x4, x20, #0, #16",
+        "bfxil x5, x22, #0, #16"
       ]
     },
     "div ebx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 11,
       "Comment": "GROUP2 0xf7 /6",
       "ExpectedArm64ASM": [
-        "mov w1, w6",
         "mov x0, x4",
         "bfi x0, x5, #32, #32",
-        "udiv x20, x0, x1",
-        "msub x22, x20, x1, x0",
-        "mov w4, w20",
-        "mov w5, w22"
+        "ubfx x1, x6, #0, #32",
+        "cbz x1, #+0x28",
+        "udiv x2, x0, x1",
+        "lsr x3, x2, #32",
+        "cbnz x3, #+0x1c",
+        "msub w22, w2, w1, w0",
+        "mov w20, w2",
+        "mov x5, x22",
+        "mov x4, x20"
       ]
     },
     "div rbx": {
-      "ExpectedInstructionCount": 50,
+      "ExpectedInstructionCount": 51,
       "Comment": "GROUP2 0xf7 /6",
       "ExpectedArm64ASM": [
         "cbz x5, #+0xb8",
-        "cbz x6, #+0xb4",
         "mrs x0, nzcv",
         "str w0, [x28, #1032]",
-        "mov x2, x5",
         "cmp x5, x6",
-        "b.lo #+0xc",
-        "udiv x20, x5, x6",
-        "msub x2, x20, x6, x5",
+        "b.hs #+0x9c",
+        "mov x2, x5",
         "clz x0, x6",
         "lsl x1, x6, x0",
         "lsl x2, x2, x0",
@@ -2725,7 +2738,11 @@
         "ldr w0, [x28, #1032]",
         "msr nzcv, x0",
         "msub x22, x20, x6, x4",
-        "b #+0xc",
+        "b #+0x1c",
+        "ldr w0, [x28, #1032]",
+        "msr nzcv, x0",
+        "b #+0x20",
+        "cbz x6, #+0x1c",
         "udiv x20, x4, x6",
         "msub x22, x20, x6, x4",
         "mov x5, x22",
@@ -2733,41 +2750,48 @@
       ]
     },
     "idiv bx": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 11,
       "Comment": "GROUP2 0xf7 /7",
       "ExpectedArm64ASM": [
-        "uxth w20, w6",
-        "uxth w0, w4",
+        "mov w0, w4",
         "bfi w0, w5, #16, #16",
-        "sxth w1, w20",
-        "sdiv w22, w0, w1",
-        "msub w21, w22, w1, w0",
-        "bfxil x4, x22, #0, #16",
-        "bfxil x5, x21, #0, #16"
+        "sxth w1, w6",
+        "cbz w1, #+0x28",
+        "sdiv w2, w0, w1",
+        "sub w3, w2, w2, sxth",
+        "cbnz w3, #+0x1c",
+        "msub w22, w2, w1, w0",
+        "mov w20, w2",
+        "bfxil x4, x20, #0, #16",
+        "bfxil x5, x22, #0, #16"
       ]
     },
     "idiv ebx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 11,
       "Comment": "GROUP2 0xf7 /7",
       "ExpectedArm64ASM": [
         "mov x0, x4",
         "bfi x0, x5, #32, #32",
         "sxtw x1, w6",
-        "sdiv x20, x0, x1",
-        "msub x22, x20, x1, x0",
-        "mov w4, w20",
-        "mov w5, w22"
+        "cbz x1, #+0x28",
+        "sdiv x2, x0, x1",
+        "sub x3, x2, w2, sxtw",
+        "cbnz x3, #+0x1c",
+        "msub w22, w2, w1, w0",
+        "mov w20, w2",
+        "mov x5, x22",
+        "mov x4, x20"
       ]
     },
     "idiv rbx": {
-      "ExpectedInstructionCount": 60,
+      "ExpectedInstructionCount": 69,
       "Comment": "GROUP2 0xf7 /7",
       "ExpectedArm64ASM": [
         "eor x0, x5, x4, asr #63",
-        "cbz x0, #+0xdc",
-        "cbz x6, #+0xd8",
+        "cbz x0, #+0xf0",
         "mrs x0, nzcv",
         "str w0, [x28, #1032]",
+        "stp x20, x22, [sp, #-16]!",
         "asr x0, x5, #63",
         "eor x3, x4, x0",
         "eor x2, x5, x0",
@@ -2776,9 +2800,7 @@
         "cmp x6, #0x0 (0)",
         "cneg x1, x6, lt",
         "cmp x2, x1",
-        "b.lo #+0xc",
-        "udiv x20, x2, x1",
-        "msub x2, x20, x1, x2",
+        "b.hs #+0xb0",
         "clz x0, x1",
         "lsl x1, x1, x0",
         "lsl x2, x2, x0",
@@ -2815,10 +2837,21 @@
         "eor x0, x5, x6",
         "cmp x0, #0x0 (0)",
         "cneg x20, x20, lt",
+        "eor x0, x0, x20",
+        "tbnz x0, #63, #+0x18",
         "ldr w0, [x28, #1032]",
         "msr nzcv, x0",
+        "add sp, sp, #0x10 (16)",
         "msub x22, x20, x6, x4",
-        "b #+0xc",
+        "b #+0x2c",
+        "ldr w0, [x28, #1032]",
+        "msr nzcv, x0",
+        "ldp x20, x22, [sp], #16",
+        "b #+0x2c",
+        "cbz x6, #+0x28",
+        "eor x0, x4, #0x8000000000000000",
+        "orn x0, x0, x6",
+        "cbz x0, #+0x1c",
         "sdiv x20, x4, x6",
         "msub x22, x20, x6, x4",
         "mov x5, x22",

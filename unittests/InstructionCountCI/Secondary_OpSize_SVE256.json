@@ -6,8 +6,7 @@
       "SVE256",
       "AFP"
     ],
-    "DisabledHostFeatures": [],
-    "BinaryCacheVersion": 82
+    "DisabledHostFeatures": []
   },
   "Instructions": {
     "pmulhuw xmm0, xmm1": {

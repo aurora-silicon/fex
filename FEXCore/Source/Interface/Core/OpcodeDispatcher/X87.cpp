@@ -476,6 +476,7 @@ void OpDispatchBuilder::X87LDENV(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
+  LeaveBlockAtOnce();
   _SyncStackToSlow();
 
   // 14 bytes for 16bit

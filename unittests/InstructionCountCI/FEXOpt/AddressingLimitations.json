@@ -1,14 +1,15 @@
 {
   "Features": {
     "Bitness": 64,
-    "EnabledHostFeatures": [],
+    "EnabledHostFeatures": [
+      "FLAGM"
+    ],
     "DisabledHostFeatures": [
       "SVE128",
       "SVE256",
       "RPRES",
       "AFP"
-    ],
-    "BinaryCacheVersion": 82
+    ]
   },
   "Comment": [
     "Instructions that explicitly push against the limits of ARM's loadstore instructions"

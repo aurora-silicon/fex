@@ -9,8 +9,7 @@
       "FLAGM",
       "FLAGM2",
       "SVE256"
-    ],
-    "BinaryCacheVersion": 82
+    ]
   },
   "Instructions": {
     "vmovntps [rax], xmm0": {

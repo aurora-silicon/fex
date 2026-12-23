@@ -550,7 +550,7 @@ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThre
   ThreadObject->SignalInfo.DeferredSignalFrameCount = 0;
   ThreadObject->SignalInfo.PendingSignals = 0;
   ThreadObject->SignalInfo.InSigSuspend = false;
-  mprotect(reinterpret_cast<void*>(&LiveThread->InterruptFaultPage), sizeof(LiveThread->InterruptFaultPage), PROT_READ | PROT_WRITE);
+  ThreadObject->SignalInfo.Delegator->UpdateInterruptFaultPage(ThreadObject);
 
   // Clean up dead stacks
   FEXCore::Threads::Thread::CleanupAfterFork();

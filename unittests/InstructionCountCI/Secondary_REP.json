@@ -11,8 +11,7 @@
       "FLAGM2",
       "FRINTTS",
       "CSSC"
-    ],
-    "BinaryCacheVersion": 82
+    ]
   },
   "Instructions": {
     "movss xmm0, xmm1": {
