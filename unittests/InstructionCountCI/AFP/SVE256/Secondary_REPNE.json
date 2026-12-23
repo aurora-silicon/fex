@@ -7,7 +7,7 @@
       "AFP"
     ],
     "DisabledHostFeatures": [],
-    "BinaryCacheVersion": 86
+    "BinaryCacheVersion": 88
   },
   "Instructions": {
     "cvtsi2sd xmm0, eax": {
