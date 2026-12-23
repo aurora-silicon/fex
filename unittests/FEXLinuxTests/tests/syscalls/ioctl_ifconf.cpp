@@ -1,4 +1,4 @@
-// SIOCGIFCONF: struct ifconf and struct ifreq have other sizes in 32-bit programs.
+// Socket ioctls whose structures have other sizes in 32-bit programs: ifconf, ifreq, ifmap, rtentry, in6_rtmsg, timeval and timespec
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -6,14 +6,29 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
+#include <fstream>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 #include <net/if.h>
+#include <net/if_arp.h>
+#include <net/route.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sched.h>
+#include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+
+#ifndef SIOCGSTAMP_OLD
+#define SIOCGSTAMP_OLD 0x8906
+#define SIOCGSTAMPNS_OLD 0x8907
+#endif
 
 constexpr size_t PageSize = 4096;
 // Enough for any machine that runs this
@@ -115,4 +130,293 @@ TEST_CASE("SIOCGIFCONF: errors") {
   CHECK(errno == EBADF);
   close(Null);
   close(FD);
+}
+
+// The structure ends where its memory does, so that any access behind it fails
+template<typename T>
+static T* MakeAtEnd(const T& Value) {
+  static auto End = MapWithEnd(PageSize);
+  auto Result = reinterpret_cast<T*>(End) - 1;
+  memcpy(Result, &Value, sizeof(T));
+  return Result;
+}
+
+static ifreq MakeRequest(const char* Name) {
+  ifreq Request {};
+  strcpy(Request.ifr_name, Name);
+  return Request;
+}
+
+// Without the right to change the network the kernel reads the structure and then returns EPERM. Otherwise it looks for the interface.
+constexpr char NoInterface[] = "fextest-none";
+static bool NotAllowedOrNoInterface() {
+  return errno == EPERM || errno == ENODEV;
+}
+
+TEST_CASE("struct ifreq") {
+  const int FD = OpenSocket();
+
+  // This one always has the index 1
+  auto Request = MakeAtEnd(MakeRequest("lo"));
+  REQUIRE(ioctl(FD, SIOCGIFINDEX, Request) == 0);
+  CHECK(Request->ifr_ifindex == 1);
+  CHECK(std::string {Request->ifr_name} == "lo");
+
+  Request = MakeAtEnd(MakeRequest(""));
+  Request->ifr_ifindex = 1;
+  CHECK(ioctl(FD, SIOCGIFNAME, Request) == 0);
+  CHECK(std::string {Request->ifr_name} == "lo");
+
+  Request = MakeAtEnd(MakeRequest("lo"));
+  CHECK(ioctl(FD, SIOCGIFFLAGS, Request) == 0);
+  CHECK((Request->ifr_flags & IFF_LOOPBACK) != 0);
+
+  Request = MakeAtEnd(MakeRequest("lo"));
+  CHECK(ioctl(FD, SIOCGIFHWADDR, Request) == 0);
+  CHECK(Request->ifr_hwaddr.sa_family == ARPHRD_LOOPBACK);
+
+  Request = MakeAtEnd(MakeRequest("lo"));
+  CHECK(ioctl(FD, SIOCGIFMTU, Request) == 0);
+  CHECK(Request->ifr_mtu > 0);
+
+  Request = MakeAtEnd(MakeRequest("lo"));
+  if (ioctl(FD, SIOCGIFADDR, Request) == 0) {
+    CHECK(Request->ifr_addr.sa_family == AF_INET);
+  } else {
+    CHECK(errno == EADDRNOTAVAIL);
+  }
+
+  CHECK(ioctl(FD, SIOCGIFINDEX, MakeAtEnd(MakeRequest(NoInterface))) == -1);
+  CHECK(errno == ENODEV);
+  close(FD);
+}
+
+TEST_CASE("struct ifreq: errors") {
+  const int FD = OpenSocket();
+  auto Requests = reinterpret_cast<ifreq*>(MapWithEnd(PageSize)) - 2;
+  Requests[0] = MakeRequest("lo");
+  Requests[1] = MakeRequest(NoInterface);
+  REQUIRE(mprotect(reinterpret_cast<uint8_t*>(Requests + 2) - PageSize, PageSize, PROT_READ) == 0);
+
+  // The index can't be stored
+  CHECK(ioctl(FD, SIOCGIFINDEX, &Requests[0]) == -1);
+  CHECK(errno == EFAULT);
+  // Nothing is stored
+  CHECK(ioctl(FD, SIOCSIFFLAGS, &Requests[1]) == -1);
+  CHECK(NotAllowedOrNoInterface());
+  // The structure doesn't end where its memory does
+  CHECK(ioctl(FD, SIOCGIFINDEX, reinterpret_cast<uint8_t*>(&Requests[1]) + 4) == -1);
+  CHECK(errno == EFAULT);
+  CHECK(ioctl(FD, SIOCGIFINDEX, nullptr) == -1);
+  CHECK(errno == EFAULT);
+
+  // The file descriptor is checked first
+  const int Null = open("/dev/null", O_RDWR);
+  for (const unsigned long Command : {SIOCGIFINDEX, SIOCGIFMAP, SIOCETHTOOL, SIOCGSTAMP_OLD, SIOCADDRT}) {
+    INFO("Command: " << Command);
+    CHECK(ioctl(Null, Command, nullptr) == -1);
+    CHECK(errno == ENOTTY);
+    CHECK(ioctl(-1, Command, nullptr) == -1);
+    CHECK(errno == EBADF);
+  }
+  close(Null);
+  close(FD);
+}
+
+TEST_CASE("SIOCGIFMAP") {
+  const int FD = OpenSocket();
+  auto Request = MakeAtEnd(MakeRequest("lo"));
+  memset(&Request->ifr_ifru, 0xA5, sizeof(Request->ifr_ifru));
+  REQUIRE(ioctl(FD, SIOCGIFMAP, Request) == 0);
+  // No hardware
+  CHECK(Request->ifr_map.mem_start == 0);
+  CHECK(Request->ifr_map.mem_end == 0);
+  CHECK(Request->ifr_map.base_addr == 0);
+  CHECK(Request->ifr_map.irq == 0);
+  CHECK(Request->ifr_map.dma == 0);
+  CHECK(Request->ifr_map.port == 0);
+  close(FD);
+}
+
+TEST_CASE("SIOCETHTOOL") {
+  const int FD = OpenSocket();
+  ethtool_value Link {};
+  Link.cmd = ETHTOOL_GLINK;
+  Link.data = 0xA5A5A5A5;
+  auto Request = MakeAtEnd(MakeRequest("lo"));
+  // What follows the pointer in the union isn't used
+  memset(&Request->ifr_ifru, 0xA5, sizeof(Request->ifr_ifru));
+  Request->ifr_data = reinterpret_cast<char*>(&Link);
+  REQUIRE(ioctl(FD, SIOCETHTOOL, Request) == 0);
+  CHECK(Link.data <= 1);
+  close(FD);
+}
+
+TEST_CASE("SIOCGSTAMP") {
+  struct Time {
+    long Seconds;
+    long Fraction;
+  };
+  const int FD = OpenSocket();
+  CHECK(ioctl(FD, SIOCGSTAMP_OLD, MakeAtEnd(Time {})) == -1);
+  CHECK(errno == ENOENT);
+
+  // Send something to itself
+  sockaddr_in Address {};
+  Address.sin_family = AF_INET;
+  Address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t AddressSize = sizeof(Address);
+  if (bind(FD, reinterpret_cast<sockaddr*>(&Address), AddressSize) == -1 && errno == EADDRNOTAVAIL) {
+    SKIP("The loopback interface has no address");
+  }
+  REQUIRE(getsockname(FD, reinterpret_cast<sockaddr*>(&Address), &AddressSize) == 0);
+  const long Before = time(nullptr);
+  char Data = 1;
+  REQUIRE(sendto(FD, &Data, sizeof(Data), 0, reinterpret_cast<sockaddr*>(&Address), AddressSize) == 1);
+  pollfd Poll {.fd = FD, .events = POLLIN, .revents = 0};
+  REQUIRE(poll(&Poll, 1, 10000) == 1);
+  REQUIRE(recv(FD, &Data, sizeof(Data), 0) == 1);
+  const long After = time(nullptr);
+
+  auto Micro = MakeAtEnd(Time {-1, -1});
+  REQUIRE(ioctl(FD, SIOCGSTAMP_OLD, Micro) == 0);
+  const Time Stamp = *Micro;
+  CHECK(Stamp.Seconds >= Before);
+  // time() can be a few milliseconds late
+  CHECK(Stamp.Seconds <= After + 1);
+  CHECK(Stamp.Fraction >= 0);
+  CHECK(Stamp.Fraction < 1'000'000);
+
+  auto Nano = MakeAtEnd(Time {-1, -1});
+  REQUIRE(ioctl(FD, SIOCGSTAMPNS_OLD, Nano) == 0);
+  CHECK(Nano->Seconds == Stamp.Seconds);
+  CHECK(Nano->Fraction / 1000 == Stamp.Fraction);
+  close(FD);
+}
+
+static void SetAddress(sockaddr* Result, uint32_t Address) {
+  sockaddr_in IPv4 {};
+  IPv4.sin_family = AF_INET;
+  IPv4.sin_addr.s_addr = htonl(Address);
+  memcpy(Result, &IPv4, sizeof(IPv4));
+}
+
+// 10.11.12.0/24
+static rtentry MakeRoute(const char* Device) {
+  rtentry Route {};
+  SetAddress(&Route.rt_dst, 0x0A0B0C00);
+  SetAddress(&Route.rt_genmask, 0xFFFFFF00);
+  Route.rt_flags = RTF_UP | RTF_MTU | RTF_WINDOW | RTF_IRTT;
+  // One more than the real one
+  Route.rt_metric = 8;
+  Route.rt_dev = const_cast<char*>(Device);
+  Route.rt_mtu = 1400;
+  Route.rt_window = 1000;
+  Route.rt_irtt = 5;
+  return Route;
+}
+
+// fd12::/64
+static in6_rtmsg MakeRoute6(int Interface) {
+  in6_rtmsg Route {};
+  Route.rtmsg_dst.s6_addr[0] = 0xFD;
+  Route.rtmsg_dst.s6_addr[1] = 0x12;
+  Route.rtmsg_dst_len = 64;
+  Route.rtmsg_metric = 0x123;
+  Route.rtmsg_flags = RTF_UP;
+  Route.rtmsg_ifindex = Interface;
+  return Route;
+}
+
+TEST_CASE("SIOCADDRT: errors") {
+  // Nothing is changed, also if this runs as root
+  const int FD = OpenSocket();
+  CHECK(ioctl(FD, SIOCADDRT, MakeAtEnd(MakeRoute(NoInterface))) == -1);
+  CHECK(NotAllowedOrNoInterface());
+  CHECK(ioctl(FD, SIOCDELRT, MakeAtEnd(MakeRoute(NoInterface))) == -1);
+  CHECK(NotAllowedOrNoInterface());
+  CHECK(ioctl(FD, SIOCADDRT, nullptr) == -1);
+  CHECK(errno == EFAULT);
+  close(FD);
+
+  const int FD6 = socket(AF_INET6, SOCK_DGRAM, 0);
+  if (FD6 == -1) {
+    WARN("This system has no IPv6");
+    return;
+  }
+  CHECK(ioctl(FD6, SIOCADDRT, MakeAtEnd(MakeRoute6(0x7FFFFFF0))) == -1);
+  CHECK(NotAllowedOrNoInterface());
+  CHECK(ioctl(FD6, SIOCADDRT, nullptr) == -1);
+  CHECK(errno == EFAULT);
+  close(FD6);
+}
+
+static bool HasLine(const char* Path, const std::string& Start, const std::string& Part) {
+  std::ifstream File {Path};
+  for (std::string Line; std::getline(File, Line);) {
+    if (Line.starts_with(Start) && Line.find(Part) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+constexpr int NoNamespace = 100;
+
+// Returns 0, NoNamespace or which step failed
+static int ChangeRoutes(ifreq* Loopback, rtentry* Route, in6_rtmsg* Route6) {
+  if (unshare(CLONE_NEWUSER | CLONE_NEWNET) == -1) {
+    return NoNamespace;
+  }
+  const int FD = socket(AF_INET, SOCK_DGRAM, 0);
+  if (ioctl(FD, SIOCSIFFLAGS, Loopback) == -1) {
+    // Some systems allow the namespace, but give no rights in it.
+    return errno == EPERM ? NoNamespace : 1;
+  }
+  if (ioctl(FD, SIOCADDRT, Route) == -1) {
+    return 2;
+  }
+  // Interface, destination, gateway, flags, two unused, metric, mask, MTU, window, round-trip time
+  if (!HasLine("/proc/self/net/route", "lo\t000C0B0A\t00000000\t0001\t0\t0\t7\t00FFFFFF\t1400\t1000\t5", "")) {
+    return 3;
+  }
+  if (ioctl(FD, SIOCDELRT, Route) == -1) {
+    return 4;
+  }
+  if (ioctl(FD, SIOCDELRT, Route) != -1 || errno != ESRCH) {
+    return 5;
+  }
+
+  const int FD6 = socket(AF_INET6, SOCK_DGRAM, 0);
+  if (FD6 == -1) {
+    return 0;
+  }
+  if (ioctl(FD6, SIOCADDRT, Route6) == -1) {
+    // IPv6 can be disabled for the interface
+    return errno == EACCES ? 0 : 6;
+  }
+  if (!HasLine("/proc/self/net/ipv6_route", "fd120000000000000000000000000000 40 ", " 00000123 ")) {
+    return 7;
+  }
+  return ioctl(FD6, SIOCDELRT, Route6) == -1 ? 8 : 0;
+}
+
+TEST_CASE("SIOCADDRT: in a new network namespace") {
+  auto Loopback = MakeAtEnd(MakeRequest("lo"));
+  Loopback->ifr_flags = IFF_UP;
+  auto Route = MakeAtEnd(MakeRoute("lo"));
+  auto Route6 = MakeAtEnd(MakeRoute6(1));
+
+  const pid_t Child = fork();
+  REQUIRE(Child != -1);
+  if (Child == 0) {
+    _exit(ChangeRoutes(Loopback, Route, Route6));
+  }
+  int Status {};
+  REQUIRE(waitpid(Child, &Status, 0) == Child);
+  REQUIRE(WIFEXITED(Status));
+  if (WEXITSTATUS(Status) == NoNamespace) {
+    SKIP("This system doesn't allow network namespaces");
+  }
+  CHECK(WEXITSTATUS(Status) == 0);
 }
