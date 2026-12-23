@@ -1,0 +1,17 @@
+name: Create a guest RootFS
+description: Create a RootFS for the guest tests, and set FEX_ROOTFS. Needs setup-env.
+
+runs:
+  using: composite
+  steps:
+    - name: Create a guest RootFS
+      # The guest tests need no more than the x86 C and C++ libraries, which came with the cross packages.
+      shell: bash
+      run: |
+        rootfs=$RUNNER_TEMP/rootfs
+        mkdir -p "$rootfs"/{lib,lib64,tmp}
+        cp -a /usr/x86_64-linux-gnu/lib "$rootfs/lib/x86_64-linux-gnu"
+        cp -a /usr/i686-linux-gnu/lib "$rootfs/lib/i386-linux-gnu"
+        ln -s ../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$rootfs/lib64/ld-linux-x86-64.so.2"
+        ln -s i386-linux-gnu/ld-linux.so.2 "$rootfs/lib/ld-linux.so.2"
+        echo "FEX_ROOTFS=$rootfs" >> "$GITHUB_ENV"

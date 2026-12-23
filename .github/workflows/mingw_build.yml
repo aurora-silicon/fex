@@ -7,48 +7,73 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push replaces a pull request's run. On main, a waiting run gives way to a newer one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   BUILD_TYPE: Debug
+  LLVM_MINGW: 20260908
+  LLVM_MINGW_SHA256: c907dd2302a292b663add18752a55ce9d544ca0fd19cf33c086ca242d5994ea6
 
 jobs:
   mingw_build:
-    runs-on: ${{ matrix.arch }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     strategy:
       matrix:
-        arch: [[self-hosted, ARM64, mingw], [self-hosted, ARM64EC, mingw, ARM64]]
+        # libwow64fex.dll and libarm64ecfex.dll
+        cpu: [aarch64, arm64ec]
       fail-fast: false
 
     steps:
     - uses: actions/checkout@v7
       with:
-        fetch-depth: '0'
-        fetch-tags: 'true'
+        persist-credentials: false
 
-    - name: Set runner label
-      run: echo "runner_label=${{ matrix.arch[1] }}" >> $GITHUB_ENV
-
-    - name: Add MingGW to PATH
-      run: echo "$HOME/llvm-mingw/build/bin/" >> $GITHUB_PATH
-
-    - name: Set CC
-      run: |
-        case '${{ matrix.arch[1] }}' in
-          x64) _cpu=x86_64 ;;
-          ARM64) _cpu=aarch64 ;;
-          ARM64EC) _cpu=arm64ec ;;
-        esac
-        echo "MINGW_TRIPLE=${_cpu}-w64-mingw32" >> $GITHUB_ENV
-
+    # These compilers are wrappers, which don't change with the compiler behind them. So the release is part of the
+    # compiler cache's name.
     - name: Setup Build Environment
+      id: setup
       uses: ./.github/workflows/setup-env
+      with:
+        cache: mingw-${{ matrix.cpu }}-${{ env.LLVM_MINGW }}
 
+    - name: Install LLVM MinGW
+      run: |
+        archive=llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-aarch64.tar.xz
+        cd "$RUNNER_TEMP"
+        curl -fsSLO --retry 3 "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/$archive"
+        echo "$LLVM_MINGW_SHA256  $archive" | sha256sum --check
+        mkdir llvm-mingw
+        tar -C llvm-mingw -xf "$archive" --strip-components=1
+        echo "$RUNNER_TEMP/llvm-mingw/bin" >> "$GITHUB_PATH"
+
+    # Runners differ in CPU, and the version changes with every commit. Fix both, so that compiles can be reused.
     - name: Configure CMake
       run: |
-        cmake -S . -B build -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/Data/CMake/toolchain_mingw.cmake \
-        -DMINGW_TRIPLE=$MINGW_TRIPLE -G Ninja -DENABLE_LTO=False -DENABLE_ASSERTIONS=True -DENABLE_X86_HOST_DEBUG=True -DBUILD_TESTING=False \
-        -DCMAKE_INSTALL_PREFIX="$PWD"/build/install \
-        -DBUILD_FEX_MINGW_TESTS=True -DLLVM_MINGW="$HOME/llvm-mingw/build/"
+        cmake -S . -B build -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -G Ninja \
+          -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/Data/CMake/toolchain_mingw.cmake" \
+          -DMINGW_TRIPLE=${{ matrix.cpu }}-w64-mingw32 \
+          -DENABLE_LTO=False -DENABLE_ASSERTIONS=True -DBUILD_TESTING=False -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+          -DENABLE_CCACHE=False -DTUNE_CPU=none -DOVERRIDE_VERSION=FEX -DOVERRIDE_HASH=0
 
     - name: Build
       run: cmake --build build
+
+    - name: Show the compiler cache's use
+      # The counters are part of the cache: clear them, so that each run shows its own.
+      run: ccache --show-stats --zero-stats
+
+    - name: Save the compiler cache
+      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ${{ steps.setup.outputs.cache-key }}
