@@ -78,6 +78,59 @@ TEST_CASE("FileUtils - WalkDirectory and RecursiveRemoveDirectory handle errors 
   CHECK(FEXCore::FileUtils::RecursiveRemoveDirectory(fextl::string(SubDir.string())));
 }
 
+TEST_CASE("FileUtils - path info, write times and single removals don't follow links") {
+  using namespace FEXCore::FileUtils;
+  using PathType = PathInfo::PathType;
+  ScopedTempDir Root("info");
+  const auto String = [](const std::filesystem::path& Path) {
+    return fextl::string(Path.string());
+  };
+  const auto Folder = Root.Path / "folder";
+  const auto File = Folder / "file.txt";
+  const auto FileLink = Root.Path / "file_link";
+  const auto FolderLink = Root.Path / "folder_link";
+  std::filesystem::create_directories(Folder);
+  std::ofstream(File) << "hello";
+  std::filesystem::create_symlink(File, FileLink);
+  std::filesystem::create_directory_symlink(Folder, FolderLink);
+
+  const auto TypeOf = [&](const std::filesystem::path& Path) {
+    const auto Info = GetPathInfo(String(Path));
+    REQUIRE(Info.has_value());
+    return Info->Type;
+  };
+  CHECK(TypeOf(File) == PathType::Regular);
+  CHECK(TypeOf(Folder) == PathType::Directory);
+  CHECK(TypeOf(FileLink) == PathType::Other);
+  CHECK(TypeOf(FolderLink) == PathType::Other);
+  CHECK_FALSE(GetPathInfo(String(Root.Path / "missing")).has_value());
+
+  const auto Now = std::filesystem::file_time_type::clock::now();
+  std::filesystem::last_write_time(File, Now - std::chrono::hours {10});
+  auto Age = GetPathInfo(String(File))->SecondsSinceWrite;
+  CHECK(Age >= 10 * 3600 - 5);
+  CHECK(Age <= 10 * 3600 + 300);
+  // Through the link nothing changes
+  CHECK(SetWriteTimeToNow(String(FileLink)));
+  CHECK(GetPathInfo(String(File))->SecondsSinceWrite >= 10 * 3600 - 5);
+  CHECK(SetWriteTimeToNow(String(File)));
+  Age = GetPathInfo(String(File))->SecondsSinceWrite;
+  CHECK(Age >= -5);
+  CHECK(Age <= 300);
+  std::filesystem::last_write_time(File, Now + std::chrono::hours {10});
+  CHECK(GetPathInfo(String(File))->SecondsSinceWrite < 0);
+  CHECK_FALSE(SetWriteTimeToNow(String(Root.Path / "missing")));
+
+  CHECK_FALSE(RemoveEmptyDirectory(String(Folder)));
+  CHECK_FALSE(RemoveEmptyDirectory(String(FolderLink)));
+  CHECK_FALSE(RemoveFile(String(Folder)));
+  CHECK(RemoveFile(String(FileLink)));
+  CHECK(std::filesystem::exists(File));
+  CHECK(RemoveFile(String(File)));
+  CHECK(RemoveEmptyDirectory(String(Folder)));
+  CHECK_FALSE(std::filesystem::exists(Folder));
+}
+
 TEST_CASE("JITSymbols - oversized entries, exact-fit entries, and time-threshold flushing") {
   const uint32_t FakePID = static_cast<uint32_t>(getpid()) + 500000U;
   const std::string MapPath = "/tmp/perf-" + std::to_string(FakePID) + ".map";

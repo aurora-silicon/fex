@@ -219,6 +219,9 @@ uint64_t SyscallPassthrough7(FEXCore::Core::CpuStateFrame* Frame, uint64_t arg1,
 #endif
 
 #ifdef ARCHITECTURE_arm64
+// Opcodes that x86-64 guests can't use, see below.
+constexpr static std::array<uint32_t, 4> RefusedIOUringOps = {IORING_OP_EPOLL_CTL, IORING_OP_EPOLL_WAIT, IORING_OP_URING_CMD, IORING_OP_URING_CMD128};
+
 // io_uring for x86-64 guests. The queues are guest memory the kernel reads directly, so FEX can't rewrite
 // requests. Every opcode's arguments have the same layout on x86-64 and arm64 except the epoll ones (x86's epoll_event
 // is a 12-byte packed struct, 16 bytes elsewhere) and URING_CMD (driver-defined payloads FEX can't know). So each ring
@@ -256,7 +259,7 @@ static uint64_t IOUringSetupRestricted(FEXCore::Core::CpuStateFrame* Frame, uint
       res[n++].register_op = op;
     }
     for (uint32_t op = 0; op < sqe_ops; ++op) {
-      if (op == IORING_OP_EPOLL_CTL || op == IORING_OP_EPOLL_WAIT || op == IORING_OP_URING_CMD || op == IORING_OP_URING_CMD128) {
+      if (std::ranges::find(RefusedIOUringOps, op) != RefusedIOUringOps.end()) {
         continue;
       }
       res[n].opcode = IORING_RESTRICTION_SQE_OP;
@@ -277,11 +280,41 @@ static uint64_t IOUringSetupRestricted(FEXCore::Core::CpuStateFrame* Frame, uint
   }
 
   params.flags = guest_flags;
+  // libuv since 1.45 (Node.js has it) takes this feature as its sign for a new enough kernel. It then sends its epoll_ctl
+  // calls through the ring and calls abort() if one is refused. Without the feature it closes the ring and uses epoll_ctl.
+  params.features &= ~IORING_FEAT_RSRC_TAGS;
   if (FaultSafeUserMemAccess::CopyToUser(guest_params, &params, sizeof(params)) == EFAULT) {
     close(fd);
     return -EFAULT;
   }
   return fd;
+}
+
+// The probe tells a guest which opcodes it can use: leave out the ones that its rings refuse.
+static uint64_t IOUringRegister(FEXCore::Core::CpuStateFrame* Frame, int fd, uint32_t opcode, void* arg, uint32_t nr_args) {
+  const uint64_t Result = ::syscall(SYSCALL_DEF(io_uring_register), fd, opcode, arg, nr_args);
+  if (Result == 0 && (opcode & ~IORING_REGISTER_USE_REGISTERED_RING) == IORING_REGISTER_PROBE) {
+    auto* guest_probe = reinterpret_cast<io_uring_probe*>(arg);
+    decltype(guest_probe->ops_len) ops_len;
+    if (FaultSafeUserMemAccess::CopyFromUser(&ops_len, &guest_probe->ops_len, sizeof(ops_len)) == EFAULT) {
+      return -EFAULT;
+    }
+    for (const uint32_t op : RefusedIOUringOps) {
+      if (op >= ops_len) {
+        continue;
+      }
+      auto* guest_flags = &guest_probe->ops[op].flags;
+      uint16_t flags;
+      if (FaultSafeUserMemAccess::CopyFromUser(&flags, guest_flags, sizeof(flags)) == EFAULT) {
+        return -EFAULT;
+      }
+      flags &= ~IO_URING_OP_SUPPORTED;
+      if (FaultSafeUserMemAccess::CopyToUser(guest_flags, &flags, sizeof(flags)) == EFAULT) {
+        return -EFAULT;
+      }
+    }
+  }
+  SYSCALL_ERRNO();
 }
 
 // perf_event_open for x86-64 guests on arm64. struct perf_event_attr, perf_event_mmap_page, and
@@ -632,11 +665,12 @@ namespace x64 {
     } else {
 #ifdef ARCHITECTURE_arm64
       REGISTER_SYSCALL_IMPL_X64(io_uring_setup, IOUringSetupRestricted);
+      REGISTER_SYSCALL_IMPL_X64(io_uring_register, IOUringRegister);
 #else
       REGISTER_SYSCALL_IMPL_X64(io_uring_setup, SyscallPassthrough2<SYSCALL_DEF(io_uring_setup)>);
+      REGISTER_PASSTHROUGH_X64(io_uring_register, 4);
 #endif
       REGISTER_PASSTHROUGH_X64(io_uring_enter, 6);
-      REGISTER_PASSTHROUGH_X64(io_uring_register, 4);
     }
     REGISTER_PASSTHROUGH_X64(ftruncate, 2);
     FEX::HLE::x64::RegisterSyscall(

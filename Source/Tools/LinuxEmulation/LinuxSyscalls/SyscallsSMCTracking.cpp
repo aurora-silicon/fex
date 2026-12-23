@@ -65,6 +65,7 @@ struct procmap_query {
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/SMCPageLayout.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/SpinWaitLock.h>
@@ -883,12 +884,10 @@ int SyscallHandler::OpenCodeMapFile() {
   [[maybe_unused]] auto ret = flock(CodeMapFD, LOCK_EX);
   LOGMAN_THROW_A_FMT(ret == 0, "Could not lock code map");
 
-  FM.SetProtectedCodeMapFD(CodeMapFD);
-
   // Ensure the file descriptor is closed on exec
   auto flags = fcntl(CodeMapFD, F_GETFD);
   fcntl(CodeMapFD, F_SETFD, flags | FD_CLOEXEC);
-  return CodeMapFD;
+  return FEXCore::Utils::OwnFDs::Adopt(CodeMapFD);
 }
 
 struct KernelQueryResult {

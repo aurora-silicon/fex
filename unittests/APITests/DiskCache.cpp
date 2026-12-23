@@ -18,6 +18,7 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/Threads.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -553,6 +554,219 @@ TEST_CASE("DiskCache - a full generation starts the next one, keeping the newest
     }
   }
   CHECK(MapCacheFiles::Live == 0);
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - pruning removes nothing but unused caches of FEX") {
+  namespace fs = std::filesystem;
+  constexpr auto Old = std::chrono::hours {24 * 60};
+  constexpr auto Recent = std::chrono::hours {24 * 3};
+  // Sets the write time of a folder and of the files in it. Not of what a link points to.
+  const auto SetAge = [](const fs::path& Folder, std::chrono::hours Age) {
+    const auto Time = fs::file_time_type::clock::now() - Age;
+    for (const auto& Entry : fs::recursive_directory_iterator(Folder)) {
+      if (!Entry.is_symlink()) {
+        fs::last_write_time(Entry.path(), Time);
+      }
+    }
+    fs::last_write_time(Folder, Time);
+  };
+  const auto Write = [](const fs::path& File) {
+    fs::create_directories(File.parent_path());
+    std::ofstream(File) << "content";
+    REQUIRE(fs::exists(File));
+  };
+
+  TempDir Dir;
+  SetupConfig(Dir, 1024 * 1024);
+  fs::path Current;
+  SECTION("the current folder, also after a long time without use") {
+    {
+      Process P;
+      P.Compile(0);
+    }
+    Current = BucketDir(Dir);
+    SetAge(Current, Old);
+    {
+      Process P;
+      CHECK(P.Hits(0));
+      P.Compile(1);
+    }
+    // The next version of FEX goes by this
+    bool Marked = false;
+    for (const auto& Entry : fs::directory_iterator(Current)) {
+      Marked |=
+        Entry.path().string().ends_with("_idx.foz") && fs::file_time_type::clock::now() - Entry.last_write_time() < std::chrono::hours {1};
+    }
+    CHECK(Marked);
+    Process P;
+    CHECK(P.Hits(0));
+    CHECK(P.Hits(1));
+  }
+
+  SECTION("hits alone mark a cache as used") {
+    {
+      Process P;
+      P.Compile(0);
+    }
+    Current = BucketDir(Dir);
+    SetAge(Current, Old);
+    {
+      Process P;
+      CHECK(P.Hits(0));
+    }
+    const auto Newest = [&] {
+      auto Time = fs::file_time_type::min();
+      for (const auto& Entry : fs::directory_iterator(Current)) {
+        Time = std::max(Time, Entry.last_write_time());
+      }
+      return Time;
+    };
+    CHECK(fs::file_time_type::clock::now() - Newest() < std::chrono::hours {1});
+  }
+
+  SECTION("everything else in the cache path") {
+    const std::string Hash = "0123456789abcdef";
+    const auto Cache = "RWCacheDB_" + Hash;
+    // Unused caches
+    const auto Unused = Dir.Path / "00000000000000a1";
+    for (const auto* Suffix : {".foz", "_idx.foz", ".1.foz", ".1_idx.foz", ".23.foz", ".23_idx.foz"}) {
+      Write(Unused / (Cache + Suffix));
+    }
+    const auto Empty = Dir.Path / "00000000000000a2";
+    fs::create_directories(Empty);
+    // Caches of other versions that were used lately. Versions that don't mark their cache still write to it when they add a block.
+    const auto Marked = Dir.Path / "00000000000000b1";
+    const auto Unmarked = Dir.Path / "00000000000000b2";
+    for (const auto& Used : {Marked, Unmarked}) {
+      Write(Used / (Cache + ".foz"));
+      Write(Used / (Cache + "_idx.foz"));
+    }
+
+    // Folders and files that aren't FEX's
+    std::vector<fs::path> Foreign {
+      Dir.Path / "photos" / "photo.jpg",
+      Dir.Path / "photos" / (Cache + ".foz"),
+      Dir.Path / "0123456789ABCDEF" / (Cache + ".foz"),
+      Dir.Path / "0123456789abcde" / (Cache + ".foz"),
+      Dir.Path / "0123456789abcdef0" / (Cache + ".foz"),
+      Dir.Path / "0123456789abcdeg" / (Cache + ".foz"),
+      // Named like a cache, but with something else in it
+      Dir.Path / "00000000000000c1" / (Cache + ".foz"),
+      Dir.Path / "00000000000000c1" / "notes.txt",
+      Dir.Path / "00000000000000c2" / (Cache + ".foz"),
+      Dir.Path / "00000000000000c2" / "folder" / (Cache + ".foz"),
+      Dir.Path / "00000000000000c3" / (Cache + ".backup.foz"),
+      Dir.Path / "00000000000000c4" / "RWCacheDB_backup.foz",
+      Dir.Path / "00000000000000c5" / ("Shared" + Cache + ".foz"),
+      Dir.Path / "00000000000000c6" / (Cache + "."),
+      // A read-only database that a user put there, see DiskCacheRODBNames
+      Dir.Path / "00000000000000c7" / (Cache + ".foz"),
+      Dir.Path / "00000000000000c7" / (Cache + "_idx.foz"),
+      Dir.Path / "00000000000000c7" / "Shared.foz",
+      Dir.Path / "00000000000000c7" / "Shared_idx.foz",
+    };
+    for (const auto& File : Foreign) {
+      Write(File);
+    }
+    // A file named like a cache folder
+    Foreign.push_back(Dir.Path / "00000000000000d1");
+    Write(Foreign.back());
+
+    for (const auto& Entry : fs::directory_iterator(Dir.Path)) {
+      if (Entry.is_directory()) {
+        SetAge(Entry.path(), Old);
+      } else {
+        fs::last_write_time(Entry.path(), fs::file_time_type::clock::now() - Old);
+      }
+    }
+    fs::last_write_time(Marked / (Cache + "_idx.foz"), fs::file_time_type::clock::now() - Recent);
+    fs::last_write_time(Unmarked / (Cache + ".foz"), fs::file_time_type::clock::now() - Recent);
+
+    // Links to a folder that looks like an unused cache, and to one of its files
+    TempDir Elsewhere;
+    const auto Target = Elsewhere.Path / "00000000000000e1";
+    Write(Target / (Cache + ".foz"));
+    SetAge(Target, Old);
+    fs::create_directory_symlink(Target, Dir.Path / "00000000000000e1");
+    const auto WithLink = Dir.Path / "00000000000000e2";
+    fs::create_directories(WithLink);
+    fs::create_symlink(Target / (Cache + ".foz"), WithLink / (Cache + ".foz"));
+    SetAge(WithLink, Old);
+
+    Process P;
+    CHECK_FALSE(fs::exists(Unused));
+    CHECK_FALSE(fs::exists(Empty));
+    for (const auto& Used : {Marked, Unmarked}) {
+      CHECK(fs::exists(Used / (Cache + ".foz")));
+      CHECK(fs::exists(Used / (Cache + "_idx.foz")));
+    }
+    for (const auto& File : Foreign) {
+      CAPTURE(File.string());
+      CHECK(fs::exists(File));
+    }
+    CHECK(fs::is_symlink(Dir.Path / "00000000000000e1"));
+    CHECK(fs::is_symlink(WithLink / (Cache + ".foz")));
+    CHECK(fs::exists(Target / (Cache + ".foz")));
+  }
+
+  SECTION("a cache path without a separator at the end") {
+    const auto Path = Dir.Path / "cache";
+    Write(Path / "photos" / "photo.jpg");
+    Write(Path / "00000000000000a1" / "RWCacheDB_0123456789abcdef.foz");
+    SetAge(Path, Old);
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, Path.string());
+    {
+      Process P;
+      P.Compile(0);
+    }
+    CHECK(fs::exists(Path / "photos" / "photo.jpg"));
+    CHECK_FALSE(fs::exists(Path / "00000000000000a1"));
+    // The cache is in the folder, not next to it
+    CHECK(std::distance(fs::directory_iterator(Path), fs::directory_iterator {}) == 2);
+    CHECK((BucketDir(Dir) == Path));
+  }
+
+  SECTION("pruning can be turned off") {
+    const auto File = Dir.Path / "00000000000000a1" / "RWCacheDB_0123456789abcdef.foz";
+    Write(File);
+    SetAge(File.parent_path(), Old);
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPRUNESTALEENTRIES, "0");
+    Process P;
+    CHECK(fs::exists(File));
+  }
+}
+
+TEST_CASE("DiskCache - the guest can't close the files of the cache") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  const auto CacheFDs = [&] {
+    std::vector<int> FDs;
+    for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
+      std::error_code Error;
+      if (std::filesystem::read_symlink(FD.path(), Error).parent_path() == BucketDir(Dir)) {
+        FDs.push_back(std::stoi(FD.path().filename().string()));
+      }
+    }
+    return FDs;
+  };
+
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    CHECK(P.Hits(0));
+
+    const auto FDs = CacheFDs();
+    CHECK(FDs.size() >= 2);
+    for (const int FD : FDs) {
+      CHECK(FEXCore::Utils::OwnFDs::Contains(FD));
+    }
+  }
+
+  // Nothing stays reserved for closed files.
+  CHECK(CacheFDs().empty());
+  CHECK(FEXCore::Utils::OwnFDs::FirstIn(0, ~0U) == -1);
   FEXCore::Config::Shutdown();
 }
 

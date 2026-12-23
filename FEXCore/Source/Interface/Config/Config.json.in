@@ -262,7 +262,7 @@
         "AffectsCodeGen": "false",
         "Desc": [
           "Allows FEX to prune stale disk cache entries on startup.",
-          "Frees space by removing cache entries associated with old FEX versions."
+          "Frees space by removing the caches of other FEX versions that weren't used for two weeks."
         ]
       }
     },

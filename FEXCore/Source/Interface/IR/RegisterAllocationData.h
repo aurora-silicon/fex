@@ -29,6 +29,12 @@ union PhysicalRegister {
   PhysicalRegister(Ref Node)
     : Raw(Node->Reg) {}
 
+  static PhysicalRegister FromRaw(uint8_t Raw) {
+    PhysicalRegister Ret(RegClass::Invalid, 0);
+    Ret.Raw = Raw;
+    return Ret;
+  }
+
   RegClass AsRegClass() const {
     return RegClass {Class};
   }

@@ -254,14 +254,8 @@ constexpr static uint64_t ESR1_WNR = 1 << 6;
 // DFSC - Default Status Code
 // Translation fault - No page mapped
 // Permissions fault - Page mapped but with incorrect permission from access.
+// The low two bits are the level of the page table walk that faulted, not an exception level.
 constexpr static uint64_t ESR1_DataAbort_DFSC = 0b111111;
-constexpr static uint64_t ESR1_DataAbort_TranslationFault_EL0 = 0b000111;
-constexpr static uint64_t ESR1_DataAbort_PermissionFault_EL0 = 0b001111;
-constexpr static uint64_t ESR1_DataAbort_Level = 0b11;
-constexpr static uint64_t ESR1_DataAbort_Level_EL3 = 0b00;
-constexpr static uint64_t ESR1_DataAbort_Level_EL2 = 0b01;
-constexpr static uint64_t ESR1_DataAbort_Level_EL1 = 0b10;
-constexpr static uint64_t ESR1_DataAbort_Level_EL0 = 0b11;
 
 std::string_view GetESRName(uint64_t ESR);
 
@@ -270,11 +264,8 @@ static inline uint32_t GetProtectFlags(void* ucontext) {
   LOGMAN_THROW_A_FMT((ESR & ESR1_EC) == ESR1_EC_DataAbort, "Unknown ESR1 EC type: 0x{:x} != 0x{:x}. Received '{}'", ESR & ESR1_EC,
                      ESR1_EC_DataAbort, GetESRName(ESR));
 
-  uint32_t ProtectFlags {};
-  if ((ESR & ESR1_DataAbort_Level) == ESR1_DataAbort_Level_EL0) {
-    // Always a user error for us.
-    ProtectFlags |= FEXCore::X86State::X86_PF_USER;
-  }
+  // Always a user error for us.
+  uint32_t ProtectFlags = FEXCore::X86State::X86_PF_USER;
 
   if (ESR & ESR1_WNR) {
     // Fault was due to a write

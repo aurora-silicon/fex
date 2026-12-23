@@ -90,6 +90,9 @@ public:
    */
   uint64_t RegisterGuestSignalHandler(int Signal, const GuestSigAction* Action, struct GuestSigAction* OldAction);
 
+  // Resets the handler, flags and mask of each signal. Ignored signals stay ignored.
+  void ResetGuestSignalHandlers();
+
   uint64_t RegisterGuestSigAltStack(FEX::HLE::ThreadStateObject* Thread, const stack_t* ss, stack_t* old_ss);
 
   uint64_t GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset);

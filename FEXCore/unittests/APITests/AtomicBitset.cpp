@@ -622,6 +622,9 @@ TEST_CASE("Larger than word - rewind") {
       Running = true;
       if (slot != set.invalid()) {
         set.free(slot, 1);
+
+        // The other thread needs all bits at once, so leave this one free for a while too.
+        std::this_thread::yield();
       } else {
         LogMan::Msg::DFmt("We're full!");
         break;

@@ -8,6 +8,7 @@
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/robin_map.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
 #include <algorithm>
@@ -141,6 +142,7 @@ public:
 
   void ResetAfterFork() {
     if (CodeMapFD.value_or(-1) != -1) {
+      Utils::OwnFDs::Release(CodeMapFD.value());
       close(CodeMapFD.value());
       CodeMapFD.reset();
     }

@@ -195,6 +195,7 @@ CodeMapWriter::CodeMapWriter(CodeMapOpener& Opener, bool OpenEagerly)
 CodeMapWriter::~CodeMapWriter() {
   if (CodeMapFD.value_or(-1) != -1) {
     Flush(BufferOffset);
+    Utils::OwnFDs::Release(*CodeMapFD);
     close(*CodeMapFD);
   }
 }

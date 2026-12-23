@@ -8,6 +8,7 @@ $end_info$
 #include "ArchHelpers/UContext.h"
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
+#include "LinuxSyscalls/Syscalls/Thread.h"
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/x32/Thread.h"
 #include "LinuxSyscalls/x32/Types.h"
@@ -22,7 +23,6 @@ $end_info$
 #include <errno.h>
 #include <grp.h>
 #include <linux/futex.h>
-#include <sched.h>
 #include <signal.h>
 #include <sys/fsuid.h>
 #include <sys/resource.h>
@@ -47,6 +47,14 @@ namespace FEX::HLE::x32 {
 // 8/14 = etc
 constexpr uint32_t TLS_NextEntry = FEXCore::Utils::X32Compat::X32TLSEntryMin;
 constexpr uint32_t TLS_MaxEntry = FEXCore::Utils::X32Compat::X32TLSEntryMax;
+
+uint64_t CheckCloneTLS(const void* tls) {
+  user_desc Desc;
+  if (!FaultSafeUserMemAccess::TryCopyFromUser(&Desc, tls, sizeof(Desc))) {
+    return -EFAULT;
+  }
+  return FEXCore::Utils::X32Compat::IsValidX32TLSEntry(Desc.entry_number) ? 0 : -EINVAL;
+}
 
 uint64_t SetThreadArea(FEXCore::Core::CpuStateFrame* Frame, void* tls) {
   struct x32::user_desc* u_info = reinterpret_cast<struct x32::user_desc*>(tls);
@@ -117,35 +125,9 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     FEX_UNREACHABLE;
   });
 
-  REGISTER_SYSCALL_IMPL_X32(
-    clone, ([](FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, void* stack, pid_t* parent_tid, void* tls, pid_t* child_tid) -> uint64_t {
-      // This is slightly different EFAULT behaviour, if child_tid or parent_tid is invalid then the kernel just doesn't write to the
-      // pointer. Still need to be EFAULT safe although.
-      if ((flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) && child_tid) {
-        FaultSafeUserMemAccess::VerifyIsWritable(child_tid, sizeof(*child_tid));
-      }
-
-      if ((flags & CLONE_PARENT_SETTID) && parent_tid) {
-        FaultSafeUserMemAccess::VerifyIsWritable(parent_tid, sizeof(*parent_tid));
-      }
-
-
-      FEX::HLE::clone3_args args {.Type = TypeOfClone::TYPE_CLONE2,
-                                  .args = {
-                                    .flags = flags & ~CSIGNAL,                       // This no longer contains CSIGNAL
-                                    .pidfd = reinterpret_cast<uint64_t>(parent_tid), // For clone, pidfd is duplicated here
-                                    .child_tid = reinterpret_cast<uint64_t>(child_tid),
-                                    .parent_tid = reinterpret_cast<uint64_t>(parent_tid),
-                                    .exit_signal = flags & CSIGNAL,
-                                    .stack = reinterpret_cast<uint64_t>(stack),
-                                    .stack_size = 0, // This syscall isn't able to see the stack size
-                                    .tls = reinterpret_cast<uint64_t>(tls),
-                                    .set_tid = 0, // This syscall isn't able to select TIDs
-                                    .set_tid_size = 0,
-                                    .cgroup = 0, // This syscall can't select cgroups
-                                  }};
-      return CloneHandler(Frame, &args);
-    }));
+  REGISTER_SYSCALL_IMPL_X32(clone,
+                            ([](FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, void* stack, pid_t* parent_tid, void* tls,
+                                pid_t* child_tid) -> uint64_t { return Clone2Handler(Frame, flags, stack, parent_tid, child_tid, tls); }));
 
   REGISTER_SYSCALL_IMPL_X32(waitpid, [](FEXCore::Core::CpuStateFrame* Frame, pid_t pid, int32_t* status, int32_t options) -> uint64_t {
     FaultSafeUserMemAccess::VerifyIsWritableOrNull(status, sizeof(*status));
