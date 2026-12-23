@@ -1170,6 +1170,13 @@ struct PlannedBypass {
   uint8_t NewAmount {0};
 };
 
+// Instruction of the region that DropCopies looks at. The indices below count from the start of the region.
+struct RegionInst {
+  IROp_Header* Op;
+  Ref Node; // nullptr once it is removed
+  OrderedNodeWrapper Value;
+};
+
 // A static register that holds the same value as another one since StoreIdx.
 struct RegisterCopy {
   static constexpr uint32_t MaxReaders = 8;
@@ -1200,9 +1207,16 @@ private:
     Rewrite,
   };
   BlockWork FindWork(const IRListView& CurrentIR, Ref BlockNode);
+  bool HasCandidate(const IRListView& CurrentIR, Ref BlockNode);
+  void DropCopies(IREmitter* IREmit, const IRListView& CurrentIR, Ref Front);
 
   // By node ID: the bits of the result that something needs. All zero before Run gets to the first block.
   fextl::vector<uint64_t> NeededBits;
+
+  // The regions of the current block with a copy that they overwrite, by the op in front of each. HasCandidate and FindWork fill this.
+  fextl::vector<Ref> CopyRegions;
+  // For DropCopies
+  fextl::vector<RegionInst> Region;
 
   // The instructions of the current block. This and the arrays below only grow, nothing clears them.
   fextl::vector<BlockInst> Insts;
@@ -1267,8 +1281,41 @@ private:
   }
 };
 
+// Whether a block has an op that IsCandidate knows. This stops at the first one. If there is none, then CopyRegions is complete, and none
+// of those copies has a zero extension.
+bool PartialRegisterBfiElimination::HasCandidate(const IRListView& CurrentIR, Ref BlockNode) {
+  const IRListView View = CurrentIR;
+  CopyRegions.clear();
+  Ref Front = View.GetNode(View.GetOp<IROp_CodeBlock>(BlockNode)->Begin);
+  // One bit per static register: it was copied from another one in this region.
+  uint32_t Copied = 0;
+
+  for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+    const uint8_t Traits = OpTraits[IROp->Op];
+    if (!(Traits & (TRAIT_PATTERN | TRAIT_BARRIER))) {
+      continue;
+    }
+
+    uint32_t Reg = 0;
+    if (Traits & TRAIT_BARRIER) {
+      Front = CodeNode;
+      Copied = 0;
+    } else if (IsSRAStore(CodeNode, IROp, Reg)) {
+      const uint32_t RegBit = 1U << Reg;
+      if ((Copied & RegBit) && (CopyRegions.empty() || CopyRegions.back() != Front)) {
+        CopyRegions.push_back(Front);
+      }
+      Copied = IsCopy(View, IROp) ? Copied | RegBit : Copied & ~RegBit;
+    } else if (IsCandidate(IROp)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Computes the needed bits of all results in a block, and finds out if the phases of Run can change anything. In most blocks they can't, so
-// this looks at each op only once, from the last one to the first, and doesn't make any lists.
+// this looks at each op only once, from the last one to the first, and doesn't make any lists. Copies don't count here, CopyRegions has
+// those afterwards.
 PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork(const IRListView& CurrentIR, Ref BlockNode) {
   // A copy that nothing else points to, so that the base pointers stay in registers.
   const IRListView View = CurrentIR;
@@ -1276,6 +1323,9 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
 
   bool HasDeadCode = false;
   bool CanRewrite = false;
+  // The current region overwrites a copy.
+  bool HasCopy = false;
+  CopyRegions.clear();
 
   // One bit per static register, numbered like in IsSRAStore: a later store in the same region overwrites it.
   uint32_t Overwritten = 0;
@@ -1312,8 +1362,7 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
         const uint32_t RegBit = 1U << Reg;
         const bool IsOverwritten = Overwritten & RegBit;
         Overwritten |= RegBit;
-        // Phase 2b
-        CanRewrite = CanRewrite || (IsOverwritten && IsCopy(View, IROp));
+        HasCopy = HasCopy || (IsOverwritten && IsCopy(View, IROp));
 
         if (Reg < MaxSRAGPRs) {
           const uint64_t RegNeed = IsOverwritten ? NeededOfReg[Reg] : ~0ULL;
@@ -1356,6 +1405,10 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
 
     if (Traits & TRAIT_BARRIER) {
       Overwritten = 0;
+      if (HasCopy) {
+        CopyRegions.push_back(CodeNode);
+        HasCopy = false;
+      }
       // If an op without side effects turns out to be dead then it doesn't end a region for phase 5.
       if (Traits & TRAIT_SIDE_EFFECTS) {
         Extended = 0;
@@ -1363,10 +1416,227 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
     }
   }
 
+  if (HasCopy) {
+    CopyRegions.push_back(View.GetNode(Block->Begin));
+  }
+
   if (CanRewrite) {
     return BlockWork::Rewrite;
   }
   return HasDeadCode ? BlockWork::DeadCode : BlockWork::Nothing;
+}
+
+// Copies between static registers. x86 code copies a register before a two-operand instruction overwrites it.
+// The allocator merges a copy only with the instruction directly behind it, but compilers schedule others in between.
+// If the copy is overwritten in the same region then nothing can observe it: no op in a region faults or leaves the
+// block, and the RIP that an asynchronous signal sees is the one in front of the region. So its readers can read the
+// original register, as long as that wasn't written, and the copy goes away.
+//
+// A region is only a few instructions long, so this looks for the uses of a value in the ops behind it instead of making lists.
+void PartialRegisterBfiElimination::DropCopies(IREmitter* IREmit, const IRListView& CurrentIR, Ref Front) {
+  const IRListView View = CurrentIR;
+  Region.clear();
+  for (auto It = ++View.at(Front);; ++It) {
+    const auto [CodeNode, IROp] = It();
+    if (IsRegionBarrier(IROp->Op)) {
+      break;
+    }
+    Region.push_back({.Op = IROp, .Node = CodeNode, .Value = CodeNode->Wrapped(View.GetListData())});
+  }
+  const int32_t Size = static_cast<int32_t>(Region.size());
+
+  // Puts the uses of a value in front of End into LiveUses, the first one first. Returns if these are all.
+  const auto CollectUses = [&](int32_t Idx, int32_t End) -> bool {
+    LiveUses.clear();
+    const auto Value = Region[Idx].Value;
+    uint32_t Left = Region[Idx].Node->GetUses();
+    for (int32_t i = Idx + 1; i < End && Left != 0; ++i) {
+      if (!Region[i].Node) {
+        continue;
+      }
+      const IROp_Header* Op = Region[i].Op;
+      const uint8_t NumArgs = OpInfos[Op->Op].NumArgs;
+      for (uint8_t a = 0; a < NumArgs; ++a) {
+        if (Op->Args[a] == Value) {
+          LiveUses.push_back({.UserIdx = i, .ArgIdx = a});
+          --Left;
+        }
+      }
+    }
+    return Left == 0;
+  };
+
+  const auto LastUse = [&](int32_t Idx) -> int32_t {
+    if (!CollectUses(Idx, Size)) {
+      return Size;
+    }
+    return LiveUses.empty() ? -1 : LiveUses.back().UserIdx;
+  };
+
+  const auto RemoveInst = [&](int32_t Idx) {
+    IREmit->Remove(Region[Idx].Node);
+    Region[Idx].Node = nullptr;
+  };
+
+  // Lets the users in LiveUses, which are all of them, read another load of the same value.
+  const auto ReplaceLoad = [&](int32_t OldIdx, int32_t NewIdx) {
+    for (const UseEntry& U : LiveUses) {
+      IREmit->ReplaceNodeArgument(Region[U.UserIdx].Node, U.ArgIdx, Region[NewIdx].Node);
+    }
+    NeededBits[Region[NewIdx].Value.ID().Value] |= NeededBits[Region[OldIdx].Value.ID().Value];
+    RemoveInst(OldIdx);
+  };
+
+  const auto CanDrop = [&](const RegisterCopy& Copy, int32_t Overwrite) -> bool {
+    const int32_t End = Copy.SrcOverwrittenIdx >= 0 ? std::min(Overwrite, Copy.SrcOverwrittenIdx + 1) : Overwrite;
+    for (uint32_t r = 0; r < Copy.NumReaders; ++r) {
+      if (!Region[Copy.Readers[r]].Node) {
+        continue;
+      }
+      if (!CollectUses(Copy.Readers[r], End)) {
+        return false;
+      }
+      if (Copy.Low32) {
+        for (const UseEntry& U : LiveUses) {
+          const IROp_Header* UserOp = Region[U.UserIdx].Op;
+          uint64_t Need = NeededBits[Region[U.UserIdx].Value.ID().Value];
+          if (UserOp->Op != OP_STOREREGISTER) {
+            Need = ComputeArgDemand(View, UserOp, U.ArgIdx, Need);
+          }
+          if ((Need >> 32) != 0) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  uint32_t ActiveCopies = 0;
+
+  // Makes a load of the copy a load of the original. Two loads of a static register that are live at the same time cost
+  // a move in the allocator, so this shares one where they would overlap.
+  const auto RetargetLoad = [&](const RegisterCopy& Copy, int32_t LoadIdx) {
+    uint32_t Reg = 0;
+    for (int32_t k = LoadIdx - 1; k > Copy.StoreIdx; --k) {
+      if (Region[k].Node && IsSRALoad(Region[k].Op, Reg) && Reg == Copy.Src && LastUse(k) > LoadIdx) {
+        CollectUses(LoadIdx, Size);
+        ReplaceLoad(LoadIdx, k);
+        return;
+      }
+    }
+
+    const int32_t Last = LastUse(LoadIdx);
+    Region[LoadIdx].Op->CW<IROp_LoadRegister>()->Reg = Copy.Src % MaxSRAGPRs;
+    if (Copy.SrcStoreIdx >= 0) {
+      // The original can be a copy itself, and can still go away.
+      auto& SrcCopy = Copies[Copy.Src];
+      if (((ActiveCopies >> Copy.Src) & 1) && SrcCopy.StoreIdx == Copy.SrcStoreIdx) {
+        if (SrcCopy.NumReaders == RegisterCopy::MaxReaders) {
+          ActiveCopies &= ~(1U << Copy.Src);
+        } else {
+          SrcCopy.Readers[SrcCopy.NumReaders++] = LoadIdx;
+        }
+      }
+    }
+    for (int32_t k = LoadIdx + 1; k < Last; ++k) {
+      if (Region[k].Node && IsSRALoad(Region[k].Op, Reg) && Reg == Copy.Src && CollectUses(k, Size)) {
+        ReplaceLoad(k, LoadIdx);
+      }
+    }
+  };
+
+  std::array<int32_t, MaxSRARegs> LastStore;
+  LastStore.fill(-1);
+  bool Changed = false;
+
+  for (int32_t i = 0; i < Size; ++i) {
+    const IROp_Header* Op = Region[i].Op;
+    if (!(OpTraits[Op->Op] & TRAIT_SRA) || !Region[i].Node) {
+      continue;
+    }
+
+    uint32_t Reg = 0;
+    if (IsSRALoad(Op, Reg)) {
+      if ((ActiveCopies >> Reg) & 1) {
+        auto& Copy = Copies[Reg];
+        if (Copy.NumReaders == RegisterCopy::MaxReaders) {
+          ActiveCopies &= ~(1U << Reg);
+        } else {
+          Copy.Readers[Copy.NumReaders++] = i;
+        }
+      }
+      continue;
+    }
+
+    if (!IsSRAStore(Region[i].Node, Op, Reg)) {
+      continue;
+    }
+
+    const uint32_t RegBit = 1U << Reg;
+    if ((ActiveCopies & RegBit) && CanDrop(Copies[Reg], i)) {
+      const RegisterCopy& Copy = Copies[Reg];
+      for (uint32_t r = 0; r < Copy.NumReaders; ++r) {
+        if (Region[Copy.Readers[r]].Node) {
+          RetargetLoad(Copy, Copy.Readers[r]);
+        }
+      }
+      // A copy of this copy is now one of the original.
+      for (uint32_t Bits = ActiveCopies & ~RegBit; Bits != 0; Bits &= Bits - 1) {
+        auto& Other = Copies[std::countr_zero(Bits)];
+        if (Other.Src == Reg && Other.SrcOverwrittenIdx < 0) {
+          Other.Src = Copy.Src;
+          Other.SrcOverwrittenIdx = Copy.SrcOverwrittenIdx;
+          Other.SrcStoreIdx = Copy.SrcStoreIdx;
+          Other.Low32 |= Copy.Low32;
+        }
+      }
+      RemoveInst(Copy.StoreIdx);
+      Changed = true;
+    }
+
+    for (uint32_t Bits = ActiveCopies; Bits != 0; Bits &= Bits - 1) {
+      auto& Copy = Copies[std::countr_zero(Bits)];
+      if (Copy.Src == Reg && Copy.SrcOverwrittenIdx < 0) {
+        Copy.SrcOverwrittenIdx = i;
+      }
+    }
+    ActiveCopies &= ~RegBit;
+
+    // The value is a load, maybe with a zero extension behind it. Both have to be in this region.
+    const auto FindInst = [&](OrderedNodeWrapper Value) {
+      int32_t Idx = i - 1;
+      while (Idx >= 0 && !(Region[Idx].Node && Region[Idx].Value == Value)) {
+        --Idx;
+      }
+      return Idx;
+    };
+    if (IsCopy(View, Op)) {
+      const auto* Value = View.GetOp<IROp_Header>(Op->Args[0]);
+      const bool Low32 = IsZeroExtend32(Value);
+      const int32_t LoadIdx = Low32 && View.GetNode(Op->Args[0])->GetUses() != 1 ? -1 : FindInst(Low32 ? Value->Args[0] : Op->Args[0]);
+      uint32_t Src = 0;
+      if (LoadIdx >= 0 && IsSRALoad(Region[LoadIdx].Op, Src) && Src != Reg && LastStore[Src] < LoadIdx) {
+        Copies[Reg] = RegisterCopy {
+          .StoreIdx = i,
+          .SrcOverwrittenIdx = -1,
+          .SrcStoreIdx = LastStore[Src],
+          .Src = static_cast<uint8_t>(Src),
+          .Low32 = Low32,
+        };
+        ActiveCopies |= RegBit;
+      }
+    }
+    LastStore[Reg] = i;
+  }
+
+  if (Changed) {
+    for (int32_t i = Size - 1; i >= 0; --i) {
+      if (Region[i].Node && (OpTraits[Region[i].Op->Op] & TRAIT_PURE) && Region[i].Node->GetUses() == 0) {
+        RemoveInst(i);
+      }
+    }
+  }
 }
 
 void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
@@ -1384,20 +1654,15 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
   NeededBits.assign(SSACount, 0ULL);
 
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
-    // Much of the code is in blocks without anything to do here.
-    bool Found = false;
-    for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
-      if ((OpTraits[IROp->Op] & TRAIT_PATTERN) && (IsCandidate(IROp) || IsCopy(CurrentIR, IROp))) {
-        Found = true;
-        break;
-      }
+    // Much of the code is in blocks without anything to do here, and nothing changes in most of the other blocks either.
+    const bool Candidate = HasCandidate(CurrentIR, BlockNode);
+    const BlockWork Work = Candidate ? FindWork(CurrentIR, BlockNode) : BlockWork::Nothing;
+    for (Ref Front : CopyRegions) {
+      DropCopies(IREmit, CurrentIR, Front);
     }
-    if (!Found) {
+    if (!Candidate) {
       continue;
     }
-
-    // Nothing changes in most of the other blocks either.
-    const BlockWork Work = FindWork(CurrentIR, BlockNode);
     if (Work == BlockWork::DeadCode) {
       RemoveDeadCode(IREmit, CurrentIR, BlockNode);
       continue;
@@ -1418,7 +1683,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     // Phase 1: Forward scan to build barrier-free region StoreRegister/LoadRegister
     // def-use chains and per-node SSA use lists.
     bool HasZeroExtend = false;
-    bool HasCopy = false;
     std::array<int32_t, MaxSRAGPRs> ActiveStore {};
     ActiveStore.fill(-1);
     {
@@ -1477,10 +1741,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           }
         }
 
-        if (Traits & TRAIT_PATTERN) {
-          HasCopy = HasCopy || IsCopy(View, IROp);
-          HasZeroExtend |= IROp->Op == OP_BFE && IROp->C<IROp_Bfe>()->lsb == 0;
-        }
+        HasZeroExtend |= IROp->Op == OP_BFE && IROp->C<IROp_Bfe>()->lsb == 0;
 
         if (Traits & TRAIT_BARRIER) {
           // Break all StoreRegister chains so guest GPR state stays exact
@@ -1520,7 +1781,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     }
     const int32_t M = static_cast<int32_t>(NumInsts);
 
-    // Phase 2, the backward demanded-bits propagation, is in FindWork.
+    // Phase 2, the backward demanded-bits propagation, is in FindWork. DropCopies has removed the copies already.
 
     // Helper: verify that our tracked live uses match Node->GetUses() exactly.
     auto CollectLiveUses = [&](int32_t NodeIdx, fextl::vector<UseEntry>& OutUses) -> bool {
@@ -1624,180 +1885,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     };
 
     bool ChangedAny = false;
-
-    // Phase 2b: copies between static registers. x86 code copies a register before a two-operand instruction overwrites it.
-    // The allocator merges a copy only with the instruction directly behind it, but compilers schedule others in between.
-    // If the copy is overwritten in the same region then nothing can observe it: no op in a region faults or leaves the
-    // block, and the RIP that an asynchronous signal sees is the one in front of the region. So its readers can read the
-    // original register, as long as that wasn't written, and the copy goes away.
-    if (HasCopy) {
-      std::array<int32_t, MaxSRARegs> LastStore {};
-      LastStore.fill(-1);
-      uint32_t ActiveCopies = 0;
-      int32_t LastBarrier = -1;
-
-      const auto LastLiveUse = [&](int32_t Idx) -> int32_t {
-        int32_t Last = -1;
-        if (!CollectLiveUses(Idx, LiveUses)) {
-          return M;
-        }
-        for (const UseEntry& U : LiveUses) {
-          Last = std::max(Last, U.UserIdx);
-        }
-        return Last;
-      };
-
-      const auto CanDropCopy = [&](const RegisterCopy& Copy, int32_t Overwrite) -> bool {
-        for (uint32_t r = 0; r < Copy.NumReaders; ++r) {
-          if (Insts[Copy.Readers[r]].Removed) {
-            continue;
-          }
-          if (!CollectLiveUses(Copy.Readers[r], LiveUses)) {
-            return false;
-          }
-          for (const UseEntry& U : LiveUses) {
-            if (U.UserIdx >= Overwrite || (Copy.SrcOverwrittenIdx >= 0 && U.UserIdx > Copy.SrcOverwrittenIdx)) {
-              return false;
-            }
-            if (Copy.Low32) {
-              const IROp_Header* UserOp = Insts[U.UserIdx].Op;
-              const uint64_t Need = UserOp->Op == OP_STOREREGISTER ? Insts[U.UserIdx].Demanded :
-                                                                     ComputeArgDemand(CurrentIR, UserOp, U.ArgIdx, Insts[U.UserIdx].Demanded);
-              if ((Need >> 32) != 0) {
-                return false;
-              }
-            }
-          }
-        }
-        return true;
-      };
-
-      // Makes a load of the copy a load of the original. Two loads of a static register that are live at the same time cost
-      // a move in the allocator, so this shares one where they would overlap.
-      const auto RetargetLoad = [&](const RegisterCopy& Copy, int32_t LoadIdx) {
-        uint32_t Reg = 0;
-        for (int32_t k = LoadIdx - 1; k > Copy.StoreIdx; --k) {
-          if (!Insts[k].Removed && IsSRALoad(Insts[k].Op, Reg) && Reg == Copy.Src && LastLiveUse(k) > LoadIdx) {
-            if (CollectLiveUses(LoadIdx, LiveUses)) {
-              Insts[k].Demanded |= Insts[LoadIdx].Demanded;
-              ReplaceAllTrackedUses(LoadIdx, k, LiveUses);
-              RemoveInst(LoadIdx);
-              return;
-            }
-            break;
-          }
-        }
-
-        const int32_t Last = LastLiveUse(LoadIdx);
-        Insts[LoadIdx].Op->CW<IROp_LoadRegister>()->Reg = Copy.Src % MaxSRAGPRs;
-        if (Copy.SrcStoreIdx >= 0) {
-          AddToList(Insts[Copy.SrcStoreIdx].FirstReader, LoadIdx);
-          // The original can be a copy itself, and can still go away.
-          auto& SrcCopy = Copies[Copy.Src];
-          if (((ActiveCopies >> Copy.Src) & 1) && SrcCopy.StoreIdx == Copy.SrcStoreIdx) {
-            if (SrcCopy.NumReaders == RegisterCopy::MaxReaders) {
-              ActiveCopies &= ~(1U << Copy.Src);
-            } else {
-              SrcCopy.Readers[SrcCopy.NumReaders++] = LoadIdx;
-            }
-          }
-        }
-        for (int32_t k = LoadIdx + 1; k < Last; ++k) {
-          if (!Insts[k].Removed && IsSRALoad(Insts[k].Op, Reg) && Reg == Copy.Src && CollectLiveUses(k, LiveUses)) {
-            Insts[LoadIdx].Demanded |= Insts[k].Demanded;
-            ReplaceAllTrackedUses(k, LoadIdx, LiveUses);
-            RemoveInst(k);
-          }
-        }
-      };
-
-      for (uint32_t e = 0; e < NumRegisterEvents; ++e) {
-        const int32_t i = RegisterEvents[e];
-        const IROp_Header* Op = Insts[i].Op;
-        if (Insts[i].Removed) {
-          continue;
-        }
-
-        uint32_t Reg = 0;
-        if (IsSRALoad(Op, Reg)) {
-          if ((ActiveCopies >> Reg) & 1) {
-            auto& Copy = Copies[Reg];
-            if (Copy.NumReaders == RegisterCopy::MaxReaders) {
-              ActiveCopies &= ~(1U << Reg);
-            } else {
-              Copy.Readers[Copy.NumReaders++] = i;
-            }
-          }
-          continue;
-        }
-
-        if (!IsSRAStore(Insts[i].Node, Op, Reg)) {
-          if (IsRegionBarrier(Op->Op)) {
-            ActiveCopies = 0;
-            LastBarrier = i;
-          }
-          continue;
-        }
-
-        const uint32_t RegBit = 1U << Reg;
-        if (ActiveCopies & RegBit) {
-          const RegisterCopy& Copy = Copies[Reg];
-          if (CanDropCopy(Copy, i)) {
-            for (uint32_t r = 0; r < Copy.NumReaders; ++r) {
-              if (!Insts[Copy.Readers[r]].Removed) {
-                RetargetLoad(Copy, Copy.Readers[r]);
-              }
-            }
-            if (Reg < MaxSRAGPRs) {
-              const int32_t Prev = Insts[Copy.StoreIdx].PrevStoreIdx;
-              if (Prev >= 0) {
-                Insts[Prev].OverwrittenByStoreIdx = i;
-              }
-              Insts[i].PrevStoreIdx = Prev;
-            }
-            // A copy of this copy is now one of the original.
-            for (uint32_t Bits = ActiveCopies & ~RegBit; Bits != 0; Bits &= Bits - 1) {
-              auto& Other = Copies[std::countr_zero(Bits)];
-              if (Other.Src == Reg && Other.SrcOverwrittenIdx < 0) {
-                Other.Src = Copy.Src;
-                Other.SrcOverwrittenIdx = Copy.SrcOverwrittenIdx;
-                Other.SrcStoreIdx = Copy.SrcStoreIdx;
-                Other.Low32 |= Copy.Low32;
-              }
-            }
-            RemoveInst(Copy.StoreIdx);
-            ChangedAny = true;
-          }
-        }
-
-        for (uint32_t Bits = ActiveCopies; Bits != 0; Bits &= Bits - 1) {
-          auto& Copy = Copies[std::countr_zero(Bits)];
-          if (Copy.Src == Reg && Copy.SrcOverwrittenIdx < 0) {
-            Copy.SrcOverwrittenIdx = i;
-          }
-        }
-        ActiveCopies &= ~RegBit;
-
-        const int32_t ValueIdx = LookupWrapIdx(Op->Args[0]);
-        if (ValueIdx >= 0) {
-          const IROp_Header* Value = Insts[ValueIdx].Op;
-          const bool Low32 = IsZeroExtend32(Value) && Insts[ValueIdx].Node->GetUses() == 1;
-          const int32_t LoadIdx = Low32 ? LookupWrapIdx(Value->C<IROp_Bfe>()->Src) : ValueIdx;
-          uint32_t Src = 0;
-          if (LoadIdx > LastBarrier && IsSRALoad(Insts[LoadIdx].Op, Src) && Src != Reg && LastStore[Src] < LoadIdx) {
-            Copies[Reg] = RegisterCopy {
-              .StoreIdx = i,
-              .SrcOverwrittenIdx = -1,
-              .SrcStoreIdx = LastStore[Src] > LastBarrier ? LastStore[Src] : -1,
-              .Src = static_cast<uint8_t>(Src),
-              .Low32 = Low32,
-            };
-            ActiveCopies |= RegBit;
-          }
-        }
-        LastStore[Reg] = i;
-      }
-    }
 
     // Phase 3: Backward rewrite pass collapsing redundant Bfi StoreRegister chains
     // and direct SSA Bfi/Bfe nodes.

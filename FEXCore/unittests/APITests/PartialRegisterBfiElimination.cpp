@@ -199,6 +199,93 @@ TEST_CASE("PartialRegisterBfi - a copy goes away if the same region overwrites i
 
     CHECK(Result.Before == Result.After);
   }
+
+  SECTION("In each region on its own") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      Ref Address = LoadGPR(IREmit, 3);
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+      IREmit._StoreMemGPR(OpSize::i64Bit, Address, Address);
+      StoreGPR(IREmit, 2, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 2, IREmit._Neg(OpSize::i64Bit, LoadGPR(IREmit, 2)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_LOADREGISTER) == 3);
+    CHECK(Result.Count(OP_NOT) == 1);
+    CHECK(Result.Count(OP_NEG) == 1);
+  }
+
+  SECTION("Not if the original is overwritten before the last use") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 0, IREmit._Neg(OpSize::i64Bit, LoadGPR(IREmit, 2)));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
+
+  SECTION("Not if the value is still used after that") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      Ref Address = LoadGPR(IREmit, 3);
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      Ref Value = LoadGPR(IREmit, 1);
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, Value));
+      IREmit._StoreMemGPR(OpSize::i64Bit, Address, Value);
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
+
+  SECTION("A copy of a copy") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 2, LoadGPR(IREmit, 1));
+      StoreGPR(IREmit, 2, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 2)));
+      StoreGPR(IREmit, 1, IREmit._Neg(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_LOADREGISTER) == 2);
+  }
+
+  SECTION("Next to a load of the original") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      Ref Original = LoadGPR(IREmit, 0);
+      StoreGPR(IREmit, 1, IREmit._Mul(OpSize::i64Bit, Original, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 1);
+    CHECK(Result.Count(OP_LOADREGISTER) == 1);
+  }
+}
+
+TEST_CASE("PartialRegisterBfi - a 32-bit copy only goes away if nothing reads its upper half") {
+  const auto BuildCopy = [](IREmitter& IREmit) {
+    StoreGPR(IREmit, 1, IREmit._Bfe(OpSize::i64Bit, 32, 0, LoadGPR(IREmit, 0)));
+  };
+
+  SECTION("32-bit reader") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      BuildCopy(IREmit);
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i32Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Count(OP_BFE) == 0);
+    CHECK(Result.Count(OP_STOREREGISTER) == 1);
+    CHECK(Result.Count(OP_LOADREGISTER) == 1);
+  }
+
+  SECTION("64-bit reader") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      BuildCopy(IREmit);
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
 }
 
 TEST_CASE("PartialRegisterBfi - a store goes away if nothing reads it before the next one") {
