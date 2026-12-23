@@ -182,7 +182,7 @@ static inline bool FaultSafeCopyToUser(void* Dest, const void* Src, size_t Size)
   return FaultSafeUserMemAccess::TryCopyToUser(Dest, Src, Size);
 }
 
-static uint64_t SendMsg(int sockfd, const struct msghdr32* msg, int flags) {
+static uint64_t SendMsg(FEXCore::Core::CpuStateFrame* Frame, int sockfd, const struct msghdr32* msg, int flags) {
   MsgHdr32Snapshot GuestMsg {};
   if (!FaultSafeCopyFromUser(&GuestMsg, msg, sizeof(GuestMsg))) {
     return -EFAULT;
@@ -238,11 +238,11 @@ static uint64_t SendMsg(int sockfd, const struct msghdr32* msg, int flags) {
     }
   }
 
-  uint64_t Result = ::sendmsg(sockfd, &HostHeader, flags);
+  uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(sendmsg), sockfd, &HostHeader, flags);
   SYSCALL_ERRNO();
 }
 
-static uint64_t RecvMsg(int sockfd, struct msghdr32* msg, int flags) {
+static uint64_t RecvMsg(FEXCore::Core::CpuStateFrame* Frame, int sockfd, struct msghdr32* msg, int flags) {
   MsgHdr32Snapshot GuestMsg {};
   if (!FaultSafeCopyFromUser(&GuestMsg, msg, sizeof(GuestMsg))) {
     return -EFAULT;
@@ -282,7 +282,7 @@ static uint64_t RecvMsg(int sockfd, struct msghdr32* msg, int flags) {
     HostHeader.msg_controllen = HostControlCap;
   }
 
-  uint64_t Result = ::recvmsg(sockfd, &HostHeader, flags);
+  uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(recvmsg), sockfd, &HostHeader, flags);
   if (Result != -1) {
     int32_t NewFlags = HostHeader.msg_flags;
     const size_t StageCap = GuestControlPtr ? std::min<size_t>(GuestControlCap, HostHeader.msg_controllen) : 0;
@@ -310,8 +310,8 @@ static uint64_t RecvMsg(int sockfd, struct msghdr32* msg, int flags) {
   SYSCALL_ERRNO();
 }
 
-static uint64_t RecvMMsg(int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags, struct timespec* timeout_ts,
-                         timespec32* guest_timeout_ts = nullptr) {
+static uint64_t RecvMMsg(FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags,
+                         struct timespec* timeout_ts, timespec32* guest_timeout_ts = nullptr) {
   vlen = std::min<uint32_t>(vlen, static_cast<uint32_t>(FEXCore::Utils::Socket32::MaxIovCount));
   if (vlen > 0 && !msgvec) {
     return -EFAULT;
@@ -376,7 +376,7 @@ static uint64_t RecvMMsg(int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_
     HostMHeader[i].msg_len = GuestMHeaders[i].msg_len;
   }
 
-  uint64_t Result = ::recvmmsg(sockfd, HostMHeader.empty() ? nullptr : HostMHeader.data(), vlen, flags, timeout_ts);
+  uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(recvmmsg), sockfd, HostMHeader.empty() ? nullptr : HostMHeader.data(), vlen, flags, timeout_ts);
   if (Result != -1) {
     const size_t ReceivedCount = std::min<size_t>(Result, vlen);
     fextl::vector<fextl::vector<uint8_t>> GuestControlStages(ReceivedCount);
@@ -433,7 +433,7 @@ static uint64_t RecvMMsg(int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_
   SYSCALL_ERRNO();
 }
 
-static uint64_t SendMMsg(int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags) {
+static uint64_t SendMMsg(FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags) {
   vlen = std::min<uint32_t>(vlen, static_cast<uint32_t>(FEXCore::Utils::Socket32::MaxIovCount));
   if (vlen > 0 && !msgvec) {
     return -EFAULT;
@@ -513,7 +513,7 @@ static uint64_t SendMMsg(int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_
     HostMmsg[i].msg_len = GuestMHeaders[i].msg_len;
   }
 
-  uint64_t Result = ::sendmmsg(sockfd, HostMmsg.empty() ? nullptr : HostMmsg.data(), vlen, flags);
+  uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(sendmmsg), sockfd, HostMmsg.empty() ? nullptr : HostMmsg.data(), vlen, flags);
 
   if (Result != -1) {
     const size_t SentCount = std::min<size_t>(Result, vlen);
@@ -841,11 +841,11 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
       break;
     }
     case OP_SENDMSG: {
-      return SendMsg(Arguments[0], reinterpret_cast<const struct msghdr32*>(Arguments[1]), Arguments[2]);
+      return SendMsg(Frame, Arguments[0], reinterpret_cast<const struct msghdr32*>(Arguments[1]), Arguments[2]);
       break;
     }
     case OP_RECVMSG: {
-      return RecvMsg(Arguments[0], reinterpret_cast<struct msghdr32*>(Arguments[1]), Arguments[2]);
+      return RecvMsg(Frame, Arguments[0], reinterpret_cast<struct msghdr32*>(Arguments[1]), Arguments[2]);
       break;
     }
     case OP_ACCEPT4: {
@@ -865,10 +865,10 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
         timed_ptr = &tp64;
       }
 
-      return RecvMMsg(Arguments[0], Arguments[1], Arguments[2], Arguments[3], timed_ptr, timeout_ts);
+      return RecvMMsg(Frame, Arguments[0], Arguments[1], Arguments[2], Arguments[3], timed_ptr, timeout_ts);
     }
     case OP_SENDMMSG: {
-      return SendMMsg(Arguments[0], reinterpret_cast<mmsghdr_32*>(Arguments[1]), Arguments[2], Arguments[3]);
+      return SendMMsg(Frame, Arguments[0], reinterpret_cast<mmsghdr_32*>(Arguments[1]), Arguments[2], Arguments[3]);
       break;
     }
     default: LOGMAN_MSG_A_FMT("Unsupported socketcall op: {}", call); break;
@@ -877,12 +877,12 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
   });
 
   REGISTER_SYSCALL_IMPL_X32(sendmsg, [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, const struct msghdr32* msg, int flags) -> uint64_t {
-    return SendMsg(sockfd, msg, flags);
+    return SendMsg(Frame, sockfd, msg, flags);
   });
 
   REGISTER_SYSCALL_IMPL_X32(sendmmsg,
                             [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen,
-                               int flags) -> uint64_t { return SendMMsg(sockfd, msgvec, vlen, flags); });
+                               int flags) -> uint64_t { return SendMMsg(Frame, sockfd, msgvec, vlen, flags); });
 
   REGISTER_SYSCALL_IMPL_X32(recvmmsg,
                             [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen,
@@ -898,15 +898,15 @@ void RegisterSocket(FEX::HLE::SyscallHandler* Handler) {
                                 timed_ptr = &tp64;
                               }
 
-                              return RecvMMsg(sockfd, msgvec, vlen, flags, timed_ptr, timeout_ts);
+                              return RecvMMsg(Frame, sockfd, msgvec, vlen, flags, timed_ptr, timeout_ts);
                             });
 
   REGISTER_SYSCALL_IMPL_X32(recvmmsg_time64,
                             [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, auto_compat_ptr<mmsghdr_32> msgvec, uint32_t vlen, int flags,
-                               struct timespec* timeout_ts) -> uint64_t { return RecvMMsg(sockfd, msgvec, vlen, flags, timeout_ts); });
+                               struct timespec* timeout_ts) -> uint64_t { return RecvMMsg(Frame, sockfd, msgvec, vlen, flags, timeout_ts); });
 
   REGISTER_SYSCALL_IMPL_X32(recvmsg, [](FEXCore::Core::CpuStateFrame* Frame, int sockfd, struct msghdr32* msg, int flags) -> uint64_t {
-    return RecvMsg(sockfd, msg, flags);
+    return RecvMsg(Frame, sockfd, msg, flags);
   });
 
   REGISTER_SYSCALL_IMPL_X32(setsockopt,

@@ -9,8 +9,7 @@
       "SVE128",
       "SVE256",
       "AFP"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "ptest xmm0, xmm1": {

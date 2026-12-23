@@ -6,10 +6,12 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/SpinWaitLock.h>
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/fextl/list.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -51,9 +53,26 @@ public:
    */
   using ContainerType = fextl::list<MemoryBuffer*>;
   /**
-   * @brief steady_clock to ensure long running applications don't hit any timeskip problems.
+   * @brief Steady, to ensure long running applications don't hit any timeskip problems.
+   *
+   * Translating a unit of code disowns several buffers, and their age only matters in seconds. steady_clock synchronizes the pipeline for
+   * each read on ARM64, so this reads the counter without doing that. Another thread can see a time that is slightly in the future.
    */
-  using ClockType = std::chrono::steady_clock;
+  struct ClockType {
+    using duration = std::chrono::nanoseconds;
+    using rep = duration::rep;
+    using period = duration::period;
+    using time_point = std::chrono::time_point<ClockType>;
+    static constexpr bool is_steady = true;
+
+    static time_point now() {
+#ifdef ARCHITECTURE_arm64
+      return time_point {duration {SpinWaitLock::GetCycleCounterRelaxed() * SpinWaitLock::CyclesPerNanosecond}};
+#else
+      return time_point {std::chrono::duration_cast<duration>(std::chrono::steady_clock::now().time_since_epoch())};
+#endif
+    }
+  };
   /**
    * @brief Atomic flag state for letting the client know if it owns the buffer
    */
@@ -75,6 +94,8 @@ public:
     size_t Size;
     std::atomic<std::chrono::time_point<ClockType>> LastUsed;
     BufferOwnedFlag* CurrentClientOwnedFlag {};
+    // How much is writable of each part that the client uses, see PoolBufferWithTimedRetirement::MakeWritable
+    std::array<size_t, 2> Writable {};
   };
   // Ensure that the atomic objects of MemoryBuffer are lock free
   static_assert(decltype(MemoryBuffer::LastUsed) {}.is_always_lock_free, "Oops, needs to be lock free");
@@ -142,12 +163,16 @@ public:
    * Once the buffer is disowned, the allocator can take back ownership of the buffer at any time
    *
    * Use ReownOrClaimBuffer if you want to attempt reusing a buffer being held on to.
+   *
+   * @return The time that is recorded as the last use
    */
-  void DisownBuffer(ContainerType::iterator Buffer) {
+  ClockType::time_point DisownBuffer(ContainerType::iterator Buffer) {
     // Client still owns the buffer but isn't using it
     // Allows us to claim it back if necessary
-    (*Buffer)->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
+    const auto Now = ClockType::now();
+    (*Buffer)->LastUsed.store(Now, std::memory_order_relaxed);
     (*Buffer)->CurrentClientOwnedFlag->store(ClientFlags::FLAG_DISOWNED);
+    return Now;
   }
 
   /**
@@ -172,8 +197,7 @@ public:
     }
 
     // If we managed to change the flag from DISOWNED to OWNED then we have successfully reclaimed
-    // Finish setting up state
-    (*Buffer)->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
+    // Its last use only matters again once it is disowned or unclaimed, and both set it.
     return Buffer;
   }
 
@@ -214,6 +238,15 @@ public:
 #endif
 
   virtual ~IntrusivePooledAllocator() = default;
+
+  /**
+   * @brief Makes a part of a buffer writable, for allocators with buffers that aren't from the start
+   *
+   * @return false if there isn't enough memory
+   */
+  virtual bool MakeWritable(void* Ptr, size_t Size) {
+    return true;
+  }
 
   // XXX: Is this a good amount?
   /**
@@ -317,6 +350,7 @@ protected:
   }
 
   void UnclaimBufferImpl(ContainerType::iterator Buffer) {
+    (*Buffer)->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
     (*Buffer)->CurrentClientOwnedFlag = nullptr;
     UnclaimedBuffers.emplace_back(*Buffer);
     ClaimedBuffers.erase(Buffer);
@@ -396,6 +430,9 @@ private:
 
 /**
  * @brief Thread pool allocator that allocates and frees objects that uses mmap
+ *
+ * Linux counts everything that is writable against RLIMIT_DATA, touched or not. The buffers are sized for the largest blocks of code, so
+ * they are only readable at first. Clients use `PoolBufferWithTimedRetirement::MakeWritable`.
  */
 class PooledAllocatorVirtual final : public IntrusivePooledAllocator {
 public:
@@ -407,9 +444,21 @@ public:
     FreeAllBuffers();
   }
 
+  bool MakeWritable(void* Ptr, size_t Size) override {
+#ifdef _WIN32
+    return true;
+#else
+    return FEXCore::Allocator::VirtualProtect(Ptr, Size, FEXCore::Allocator::ProtectOptions::Read | FEXCore::Allocator::ProtectOptions::Write);
+#endif
+  }
+
 private:
   void* Alloc(size_t Size) override {
+#ifdef _WIN32
     auto Result = FEXCore::Allocator::VirtualAlloc(Size);
+#else
+    auto Result = FEXCore::Allocator::mmap(nullptr, Size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
     if (Name) {
       FEXCore::Allocator::VirtualName(Name, Result, Size);
     }
@@ -606,6 +655,36 @@ public:
   }
 
   /**
+   * @brief How much of one of the two parts of the owned buffer is writable
+   */
+  size_t GetWritableSize(size_t Part) const {
+    return (*Info)->Writable[Part];
+  }
+
+  /**
+   * @brief Makes more of one of the two parts of the owned buffer writable. It stays so when another client gets the buffer.
+   *
+   * @param Part The number of the part
+   * @param Begin Where the part begins in the buffer, a multiple of the page size
+   * @param PartSize The size of the part
+   * @param Needed How many bytes of the part need to be writable
+   *
+   * @return How much of the part is writable now
+   */
+  size_t MakeWritable(size_t Part, size_t Begin, size_t PartSize, size_t Needed) {
+    constexpr size_t MinimumSize = 128 * 1024;
+    auto& Writable = (*Info)->Writable[Part];
+    const size_t NewSize = std::min<size_t>(std::max<size_t>(FEXCore::AlignUp(Needed, MinimumSize), Writable * 2), PartSize);
+    if (NewSize > Writable) {
+      if (!ThreadAllocator.MakeWritable(reinterpret_cast<uint8_t*>((*Info)->Ptr) + Begin + Writable, NewSize - Writable)) {
+        ERROR_AND_DIE_FMT("Couldn't get {} KB of memory to compile a block of code. Is RLIMIT_DATA too low?", (NewSize - Writable) / 1024);
+      }
+      Writable = NewSize;
+    }
+    return Writable;
+  }
+
+  /**
    * @brief Assertion feature to check if current buffer is in a disowned or free state.
    *
    * Useful to validate that buffers are disowned at the correct places in code.
@@ -634,9 +713,7 @@ public:
 
     // Always disown but not always unclaim
     // Disowning = cheap, unclaiming = expensive
-    ThreadAllocator.DisownBuffer(Info);
-
-    auto Now = std::chrono::steady_clock::now();
+    const auto Now = ThreadAllocator.DisownBuffer(Info);
     if ((Now - Previous) >= std::chrono::duration(std::chrono::milliseconds(PeriodMS))) {
       if (CountPer < PeriodFrequency) {
         // Only unclaim the buffer if our buffer usage isn't excessive in the last period
@@ -675,6 +752,6 @@ private:
 
   // Threshold counting
   uint64_t CountPer {};
-  std::chrono::steady_clock::time_point Previous;
+  FEXCore::Utils::IntrusivePooledAllocator::ClockType::time_point Previous;
 };
 } // namespace FEXCore::Utils

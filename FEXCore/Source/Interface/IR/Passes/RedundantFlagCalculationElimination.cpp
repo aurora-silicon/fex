@@ -300,6 +300,7 @@ private:
   template<bool kAPFLG>
   Ref PromoteNarrowSubNZCV(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+  void SetFloatFlagsAfterBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode, uint32_t TrueFlags, uint32_t FalseFlags);
   template<bool kAPFLG>
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
@@ -616,6 +617,9 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
       .CanEliminate = true,
     });
 
+  // Can leave the unit
+  case OP_VALIDATECODE: return FlagInfo::Pack({.Read = FLAG_ALL});
+
   case OP_LOADPF: return FlagInfo::Pack({.Read = FLAG_P});
   case OP_LOADAF: return FlagInfo::Pack({.Read = FLAG_A});
   case OP_STOREPF: return FlagInfo::Pack({.Write = FLAG_P, .CanEliminate = true});
@@ -860,9 +864,9 @@ constexpr auto OpKinds = [] {
   // Multiplies by one element.
   Are({OP_VFMUL, OP_VFMLA, OP_VFNMLA, OP_VFMLS, OP_VFNMLS, OP_VMUL}, KIND_VECTOR_MULTIPLY);
   Want({OP_VDUPELEMENT}, KIND_VECTOR_MULTIPLY);
-  // Integer multiply-add.
+  // Integer multiply-add. PMADDWD has a VSMULL2.
   Are({OP_VADD, OP_VSUB}, KIND_VECTOR_ADD_SUB);
-  Want({OP_VMUL, OP_VMULELEMENT}, KIND_VECTOR_ADD_SUB);
+  Want({OP_VMUL, OP_VMULELEMENT, OP_VSMULL2}, KIND_VECTOR_ADD_SUB);
   // Compares with zero.
   Are({OP_VCMPEQ, OP_VCMPGT}, KIND_VECTOR_COMPARE);
   Want({OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}, KIND_VECTOR_COMPARE);
@@ -1169,13 +1173,12 @@ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
   // E would be "equal or unordered", no condition code.
   // G would be "greater than or less than", no condition code.
   //
-  // SF/OF conditions are trivial and therefore shouldn't actually be generated
+  // SF and OF are 0 after a compare. So LE would be ZF, the same as E.
   switch (X86) {
   case CondClass::UGE /* A  */: return CondClass::FGE /* GE */;
   case CondClass::UGT /* AE */: return CondClass::FGT /* GT */;
   case CondClass::ULT /* B  */: return CondClass::SLT /* LT */;
   case CondClass::ULE /* BE */: return CondClass::SLE /* LE */;
-  case CondClass::SLE /* LE */: return CondClass::SLE /* LE */;
   default: return CondClass::AL;
   }
 }
@@ -1468,6 +1471,103 @@ static bool IsNonFaultingForDeadStore(IROps Op) {
   }
 }
 
+// Compilers schedule register copies and arithmetic between a floating-point compare and its branch. AXFLAG can go if they leave
+// the flags alone. They must not fault either, because the guest would see the flags as they are without AXFLAG.
+//
+// Finds AXFLAG from Wrap on backwards. With StoreAPFLG, PF and AF may be stored once in between, and that is returned as well.
+static Ref FindAXFlag(const IRListView& CurrentIR, OrderedNodeWrapper Wrap, Ref* StoreAPFLG = nullptr) {
+  constexpr uint32_t MaxAXFlagDistance = 16;
+  for (uint32_t i = 0; i < MaxAXFlagDistance; ++i) {
+    Ref Node = CurrentIR.GetNode(Wrap);
+    const auto Op = CurrentIR.GetOp<IR::IROp_Header>(Node)->Op;
+    if (Op == OP_AXFLAG) {
+      return Node;
+    }
+    if (Op == OP_STOREAPFLG && StoreAPFLG && !*StoreAPFLG) {
+      *StoreAPFLG = Node;
+    } else if (Op != OP_GUESTOPCODE || !StoreAPFLG) {
+      const bool WritesOnlyPFAF = Op == OP_STOREPF || Op == OP_STOREAF || Op == OP_INVALIDATEFLAGS;
+      if (Op == OP_BEGINBLOCK || !IsNonFaultingForDeadStore(Op) || IR::ImplicitFlagClobber(Op) || (!FlagInfos[Op].Trivial() && !WritesOnlyPFAF)) {
+        break;
+      }
+    }
+    Wrap = Node->Header.Previous;
+  }
+  return nullptr;
+}
+
+// A branch on a COMISS whose flags are still needed behind it, usually because the unit ends there. With APFLG that takes AXFLAG and four
+// more instructions, and the branch would wait for all of them. If it is mispredicted, as in sorting, that is a large part of its time.
+//
+// So branch on the raw flags of the FCMP. Each way that needs the x86 flags sets them after the branch, where some of them are known.
+void DeadFlagCalculationEliminination::SetFloatFlagsAfterBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode,
+                                                                uint32_t TrueFlags, uint32_t FalseFlags) {
+  CondClass ArmCond {};
+  switch (Op->Cond) {
+  case CondClass::UGT: ArmCond = CondClass::FGT; break;
+  case CondClass::UGE: ArmCond = CondClass::FGE; break;
+  case CondClass::ULT: ArmCond = CondClass::FLU; break;
+  case CondClass::ULE: ArmCond = CondClass::FLEU; break;
+  default: return;
+  }
+
+  Ref Store {};
+  Ref AXFlag = FindAXFlag(CurrentIR, CodeNode->Header.Previous, &Store);
+  // Without FEAT_FlagM2, AXFLAG takes a register and is several instructions.
+  if (!AXFlag || !CurrentIR.GetOp<IR::IROp_AXFlag>(AXFlag)->V_inv.IsInvalid()) {
+    return;
+  }
+
+  Ref Ordered {};
+  if (!Store) {
+    // Only AXFLAG is saved. That isn't worth another jump on the taken way.
+    if (TrueFlags) {
+      return;
+    }
+  } else {
+    // PF has to be the unordered flag of this compare, and AF zero.
+    const auto* StoreOp = CurrentIR.GetOp<IR::IROp_StoreAPFLG>(Store);
+    if (StoreOp->Mask != 7) {
+      return;
+    }
+    const auto* Select = CurrentIR.GetOp<IR::IROp_Header>(StoreOp->PF);
+    auto IsInlineConstant = [&](OrderedNodeWrapper Wrap, uint64_t Value) {
+      const auto* Header = CurrentIR.GetOp<IR::IROp_Header>(Wrap);
+      return Header->Op == OP_INLINECONSTANT && Header->C<IR::IROp_InlineConstant>()->Constant == Value;
+    };
+    if (Select->Op != OP_NZCVSELECT || Select->C<IR::IROp_NZCVSelect>()->Cond != CondClass::FNU || !IsInlineConstant(Select->Args[0], 1) ||
+        !IsInlineConstant(Select->Args[1], 0) || !IsInlineConstant(StoreOp->AF, 0)) {
+      return;
+    }
+    for (auto Wrap = AXFlag->Header.Previous; Wrap != StoreOp->PF; Wrap = CurrentIR.GetNode(Wrap)->Header.Previous) {
+      const auto PrevOp = CurrentIR.GetOp<IR::IROp_Header>(Wrap)->Op;
+      if (PrevOp != OP_NZCVSELECT && PrevOp != OP_INLINECONSTANT && PrevOp != OP_CONSTANT) {
+        return;
+      }
+    }
+    Ordered = CurrentIR.GetNode(StoreOp->PF);
+  }
+
+  auto Needed = [&](uint32_t Flags) -> uint8_t {
+    if (Ordered && (Flags & (FLAG_P | FLAG_A))) {
+      return 2;
+    }
+    return Flags ? 1 : 0;
+  };
+  Op->Cond = ArmCond;
+  Op->TrueFloatFlags = Needed(TrueFlags);
+  Op->FalseFloatFlags = Needed(FalseFlags);
+
+  IREmit->Remove(AXFlag);
+  if (Ordered) {
+    IREmit->Remove(Store);
+    // SETNP or CMOVNP may use it as well.
+    if (Ordered->GetUses() == 0) {
+      IREmit->Remove(Ordered);
+    }
+  }
+}
+
 void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
   // Skip past metadata and register/flag spills at the end -- they don't touch
   // NZCV or mutate SSA operands. Note: Jcc sets SideEffects=true so Core.cpp
@@ -1676,22 +1776,8 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     return;
   }
 
-  // Compilers schedule register copies and arithmetic between a floating-point compare and its branch. AXFLAG can go if they leave
-  // the flags alone. They must not fault either, because the guest would see the flags as they are without AXFLAG.
-  constexpr uint32_t MaxAXFlagDistance = 16;
-  auto Candidate = PrevWrap;
-  for (uint32_t i = 0; i < MaxAXFlagDistance; ++i) {
-    const auto CandidateOp = CurrentIR.GetOp<IR::IROp_Header>(Candidate)->Op;
-    if (CandidateOp == OP_AXFLAG) {
-      PrevWrap = Candidate;
-      break;
-    }
-    const bool WritesOnlyPFAF = CandidateOp == OP_STOREPF || CandidateOp == OP_STOREAF || CandidateOp == OP_INVALIDATEFLAGS;
-    if (CandidateOp == OP_BEGINBLOCK || !IsNonFaultingForDeadStore(CandidateOp) || IR::ImplicitFlagClobber(CandidateOp) ||
-        (!FlagInfos[CandidateOp].Trivial() && !WritesOnlyPFAF)) {
-      break;
-    }
-    Candidate = CurrentIR.GetNode(Candidate)->Header.Previous;
+  if (const auto AXFlag = FindAXFlag(CurrentIR, PrevWrap)) {
+    PrevWrap = CurrentIR.WrapNode(AXFlag);
   }
 
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
@@ -2534,8 +2620,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
 
       if (OpCode == OP_VOR || OpCode == OP_VXOR || (HasMultiply && OpCode == OP_VDUPELEMENT) ||
-          (HasIntAddSub && (OpCode == OP_VMUL || OpCode == OP_VMULELEMENT)) || (HasNotConsumer && OpCode == OP_VNOT) ||
-          (HasZeroCmpConsumer && IsZeroVectorProducer(IROp))) {
+          (HasIntAddSub && (OpCode == OP_VMUL || OpCode == OP_VMULELEMENT || OpCode == OP_VSMULL2)) ||
+          (HasNotConsumer && OpCode == OP_VNOT) || (HasZeroCmpConsumer && IsZeroVectorProducer(IROp))) {
         HasCandidate = true;
       }
       NumHalfZips += (OpCode == OP_VZIP || OpCode == OP_VZIP2) && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i16Bit;
@@ -2801,6 +2887,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       case OP_VZIP2:
       case OP_VUMULL:
       case OP_VSMULL:
+      case OP_VSMULL2:
+      case OP_VADDP:
       case OP_VUNZIP:
       case OP_VTRN2:
       case OP_VINSELEMENT:
@@ -2843,6 +2931,17 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       }
       const uint32_t StoreID = CurrentIR.GetID(Store).Value;
       return StoreID < OrigSSACount && VecScratch.StoreKilled[StoreID] == 1 && VecScratch.StoreReads[StoreID] == 1;
+    };
+
+    // The same for the operation behind it. A copy in another register can go away while the original stays.
+    auto SourceDiesWithReader = [&](Ref Node) -> bool {
+      while (DiesWithReader(Node)) {
+        if (CurrentIR.GetOp<IROp_Header>(Node)->Op != OP_LOADREGISTER) {
+          return true;
+        }
+        Node = VecScratch.LoadVal[CurrentIR.GetID(Node).Value];
+      }
+      return false;
     };
 
     auto CanonOp = [&](OrderedNodeWrapper Arg) -> const IROp_Header* {
@@ -2976,8 +3075,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       }
 
       if (OpCode == OP_VUQSUB || OpCode == OP_VSMULH || OpCode == OP_VUMULH || OpCode == OP_VUMULL || OpCode == OP_VSMULL ||
-          OpCode == OP_VUNZIP || OpCode == OP_VTRN2 || OpCode == OP_VINSELEMENT || OpCode == OP_VTBL1 || OpCode == OP_VUSHRI ||
-          OpCode == OP_VSSHRI || OpCode == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+          OpCode == OP_VSMULL2 || OpCode == OP_VADDP || OpCode == OP_VUNZIP || OpCode == OP_VTRN2 || OpCode == OP_VINSELEMENT ||
+          OpCode == OP_VTBL1 || OpCode == OP_VUSHRI || OpCode == OP_VSSHRI || OpCode == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
         MarkLocal(CodeNode);
         It = Next;
         continue;
@@ -3212,6 +3311,53 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         MarkLocal(CodeNode);
         It = Next;
         continue;
+      }
+
+      // PMADDWD is SMULL and SMULL2, and an ADDP that joins neighboring products. Filters and transforms then add several such results.
+      // Joining the products after the addition returns the same sums modulo 2^32. So SMLAL and SMLAL2 can add the products of
+      // one PMADDWD to those of the other one, and only one ADDP is left.
+      if (OpCode == OP_VADD && IROp->Size == OpSize::i128Bit && IROp->ElementSize == OpSize::i32Bit) {
+        const auto IsWordOp = [](const IROp_Header* Header, IROps Op) {
+          return Header->Op == Op && Header->Size == OpSize::i128Bit && Header->ElementSize == OpSize::i32Bit;
+        };
+        const auto TryFoldMultiplyAdd = [&](unsigned ProductArg) {
+          Ref ProductNode = CurrentIR.GetNode(IROp->Args[ProductArg]);
+          Ref SumNode = CurrentIR.GetNode(IROp->Args[1 - ProductArg]);
+          const auto* Product = CurrentIR.GetOp<IROp_Header>(LookupCanon(ProductNode));
+          const auto* Sum = CurrentIR.GetOp<IROp_Header>(LookupCanon(SumNode));
+          if (!IsWordOp(Product, OP_VADDP) || !IsWordOp(Sum, OP_VADDP) || !SourceDiesWithReader(ProductNode)) {
+            return false;
+          }
+
+          const auto* Low = CurrentIR.GetOp<IROp_Header>(Product->Args[0]);
+          const auto* High = CurrentIR.GetOp<IROp_Header>(Product->Args[1]);
+          const auto* SumLow = CurrentIR.GetOp<IROp_Header>(Sum->Args[0]);
+          const auto* SumHigh = CurrentIR.GetOp<IROp_Header>(Sum->Args[1]);
+          if (!IsWordOp(Low, OP_VSMULL) || !IsWordOp(High, OP_VSMULL2) || Low->Args[0] != High->Args[0] || Low->Args[1] != High->Args[1] ||
+              !(IsWordOp(SumLow, OP_VSMULL) || IsWordOp(SumLow, OP_VSMLAL)) || !(IsWordOp(SumHigh, OP_VSMULL2) || IsWordOp(SumHigh, OP_VSMLAL2))) {
+            return false;
+          }
+
+          // An earlier sum can still need the products.
+          if (CurrentIR.GetNode(Product->Args[0])->GetUses() != 1 || CurrentIR.GetNode(Product->Args[1])->GetUses() != 1) {
+            return false;
+          }
+
+          Ref Vector1 = CurrentIR.GetNode(Low->Args[0]);
+          Ref Vector2 = CurrentIR.GetNode(Low->Args[1]);
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref NewLow = IREmit->_VSMLAL(OpSize::i16Bit, Vector1, Vector2, CurrentIR.GetNode(Sum->Args[0]));
+          Ref NewHigh = IREmit->_VSMLAL2(OpSize::i16Bit, Vector1, Vector2, CurrentIR.GetNode(Sum->Args[1]));
+          Ref NewNode = IREmit->_VAddP(OpSize::i128Bit, OpSize::i32Bit, NewLow, NewHigh);
+          ReplaceJoin(CodeNode, NewNode, ProductNode, SumNode);
+          // The next addition can continue the sum.
+          MarkLocal(NewNode);
+          return true;
+        };
+        if (TryFoldMultiplyAdd(1) || TryFoldMultiplyAdd(0)) {
+          It = Next;
+          continue;
+        }
       }
 
       // Fold single-use integer vector multiply into ARM64 MLA/MLS (and 32-bit element-indexed variants).
@@ -5997,6 +6143,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   Scratch.WriteBack = false;
   BlockCandidates.assign(BlockCount, 0);
 
+  // Dead flags are worth removing even from code that runs only once, as each op costs time in the passes after this one. The rest isn't.
+  const bool Quick = IsQuick();
   bool SingleBlockNoSelfEdge = false;
   if (BlockCount == 1) {
     for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
@@ -6052,11 +6200,18 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
         CFG.ForEachPredecessor(Info, [&](uint32_t Pred) { CFG.AddWorklist(Worklist, Pred); });
       }
     }
+    if (Quick) {
+      return;
+    }
 
     if (APFLG && Scratch.WriteBack && CFG.BlockMap.size() > 1) {
       CurrentIR = IREmit->ViewIR();
       SolveFromNothingLive(IREmit, CurrentIR, CFG);
     }
+  }
+
+  if (Quick) {
+    return;
   }
 
   CurrentIR = IREmit->ViewIR();
@@ -6086,11 +6241,13 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       auto [ExitNode, ExitOp] = CodeLast();
       if (ExitOp->Op == IR::OP_CONDJUMP) {
         auto Op = ExitOp->CW<IR::IROp_CondJump>();
-        uint32_t FlagsOut = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
-
-        const unsigned LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
-        if (!Op->FromNZCV || (FlagsOut & LiveHostFlags) == 0) {
+        const uint32_t LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
+        const uint32_t TrueFlags = CFG.Get(CurrentIR, Op->TrueBlock)->Flags & LiveHostFlags;
+        const uint32_t FalseFlags = CFG.Get(CurrentIR, Op->FalseBlock)->Flags & LiveHostFlags;
+        if (!Op->FromNZCV || (TrueFlags | FalseFlags) == 0) {
           FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+        } else {
+          SetFloatFlagsAfterBranch(IREmit, CurrentIR, Op, ExitNode, TrueFlags, FalseFlags);
         }
       }
     }

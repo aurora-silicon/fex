@@ -12,8 +12,7 @@
       "RPRES",
       "AFP",
       "MOPS"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "bsf ax, bx": {

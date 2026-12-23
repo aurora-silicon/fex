@@ -88,7 +88,7 @@ void RegisterSignals(FEX::HLE::SyscallHandler* Handler) {
     uint64_t Set {};
     uint64_t NewSet = (~0ULL << 32) | New;
     FEX::HLE::_SyscallHandler->GetSignalDelegator()->GuestSigProcMask(FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame),
-                                                                      SIG_SETMASK, &NewSet, &Set);
+                                                                      SIG_SETMASK, &NewSet, &Set, true);
     return Set & ~0U;
   });
 

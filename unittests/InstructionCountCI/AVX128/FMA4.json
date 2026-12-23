@@ -6,12 +6,11 @@
       "AFP",
       "SVE256",
       "SVE128"
-    ],
-    "BinaryCacheVersion": 88
+    ]
   },
   "Instructions": {
     "vfmaddsubps xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x5c 128-bit"
       ],
@@ -20,6 +19,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -27,7 +27,7 @@
       ]
     },
     "vfmaddsubps ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x5c 256-bit"
       ],
@@ -36,6 +36,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -43,7 +44,7 @@
       ]
     },
     "vfmaddsubpd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x5d 128-bit"
       ],
@@ -52,6 +53,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -59,7 +61,7 @@
       ]
     },
     "vfmaddsubpd ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x5d 256-bit"
       ],
@@ -68,6 +70,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -75,7 +78,7 @@
       ]
     },
     "vfmsubaddps xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x5e 128-bit"
       ],
@@ -84,6 +87,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -91,7 +95,7 @@
       ]
     },
     "vfmsubaddps ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x5e 256-bit"
       ],
@@ -100,6 +104,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -107,7 +112,7 @@
       ]
     },
     "vfmsubaddpd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x5f 128-bit"
       ],
@@ -116,6 +121,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -123,7 +129,7 @@
       ]
     },
     "vfmsubaddpd ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x5f 256-bit"
       ],
@@ -132,6 +138,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -139,7 +146,7 @@
       ]
     },
     "vfmaddps xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x68 128-bit"
       ],
@@ -148,6 +155,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -155,7 +163,7 @@
       ]
     },
     "vfmaddps ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x68 256-bit"
       ],
@@ -164,6 +172,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -171,7 +180,7 @@
       ]
     },
     "vfmaddpd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x69 128-bit"
       ],
@@ -180,6 +189,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -187,7 +197,7 @@
       ]
     },
     "vfmaddpd ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x69 256-bit"
       ],
@@ -196,6 +206,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -203,7 +214,7 @@
       ]
     },
     "vfmaddss xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x6a 128-bit"
       ],
@@ -212,6 +223,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -219,7 +231,7 @@
       ]
     },
     "vfmaddsd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x6b 128-bit"
       ],
@@ -228,6 +240,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -235,7 +248,7 @@
       ]
     },
     "vfmsubps xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x6c 128-bit"
       ],
@@ -244,6 +257,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -251,7 +265,7 @@
       ]
     },
     "vfmsubps ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x6c 256-bit"
       ],
@@ -260,6 +274,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -267,7 +282,7 @@
       ]
     },
     "vfmsubpd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x6d 128-bit"
       ],
@@ -276,6 +291,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -283,7 +299,7 @@
       ]
     },
     "vfmsubpd ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x6d 256-bit"
       ],
@@ -292,6 +308,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -299,7 +316,7 @@
       ]
     },
     "vfmsubss xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x6e 128-bit"
       ],
@@ -308,6 +325,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -315,7 +333,7 @@
       ]
     },
     "vfmsubsd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x6f 128-bit"
       ],
@@ -324,6 +342,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -331,7 +350,7 @@
       ]
     },
     "vfnmaddps xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x78 128-bit"
       ],
@@ -340,6 +359,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -347,7 +367,7 @@
       ]
     },
     "vfnmaddpd ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x78 256-bit"
       ],
@@ -356,6 +376,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -363,7 +384,7 @@
       ]
     },
     "vfnmaddss xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x79 128-bit"
       ],
@@ -372,6 +393,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -379,7 +401,7 @@
       ]
     },
     "vfnmaddsd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x7a 128-bit"
       ],
@@ -388,6 +410,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -395,7 +418,7 @@
       ]
     },
     "vfnmsubps xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x7c 128-bit"
       ],
@@ -404,6 +427,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -411,7 +435,7 @@
       ]
     },
     "vfnmsubps ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x7c 256-bit"
       ],
@@ -420,6 +444,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -427,7 +452,7 @@
       ]
     },
     "vfnmsubpd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x7d 128-bit"
       ],
@@ -436,6 +461,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -443,7 +469,7 @@
       ]
     },
     "vfnmsubpd ymm0, ymm1, ymm2, ymm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x7d 256-bit"
       ],
@@ -452,6 +478,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -459,7 +486,7 @@
       ]
     },
     "vfnmsubss xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x7e 128-bit"
       ],
@@ -468,6 +495,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",
@@ -475,7 +503,7 @@
       ]
     },
     "vfnmsubsd xmm0, xmm1, xmm2, xmm3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 3 0b01 0x7f 128-bit"
       ],
@@ -484,6 +512,7 @@
         "str x20, [x28, #24]",
         "mov w20, #0x0",
         "mov w0, #0x401",
+        "movk w0, #0x206, lsl #16",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
         "ldr x0, [x28, #2808]",

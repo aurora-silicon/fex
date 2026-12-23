@@ -15,10 +15,11 @@ $end_info$
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
-#include <FEXCore/fextl/map.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
+#include <utility>
 
 namespace FEXCore::CPU {
 union Relocation;
@@ -51,10 +52,24 @@ namespace CPU {
 
     virtual ~CPUBackend();
 
+    // The guest addresses that a unit can be entered at, with their host code. Most units have one or a few, so this needs no tree.
+    struct EntryPointList : fextl::vector<std::pair<uint64_t, uint8_t*>> {
+      using fextl::vector<std::pair<uint64_t, uint8_t*>>::vector;
+
+      // Returns nullptr if the unit can't be entered at GuestRIP.
+      uint8_t* at(uint64_t GuestRIP) const {
+        const auto It = std::ranges::find(*this, GuestRIP, &value_type::first);
+        return It == end() ? nullptr : It->second;
+      }
+      bool contains(uint64_t GuestRIP) const {
+        return at(GuestRIP) != nullptr;
+      }
+    };
+
     struct CompiledCode {
       // Where this code block begins.
       uint8_t* BlockBegin;
-      fextl::map<uint64_t, uint8_t*> EntryPoints;
+      EntryPointList EntryPoints;
       // The total size of the codeblock from [BlockBegin, BlockBegin+Size).
       size_t Size;
       // Offset of BlockBegin from the start of the CodeBuffer it lives in
@@ -105,6 +120,9 @@ namespace CPU {
       // Offset after this block to one bit for each RIP entry, which is set if the host carry is CF. Usually it's the inverse of CF, and if
       // that is so for all entries, this is 0.
       uint32_t OffsetToCarryNotInverted;
+
+      // The same for instructions that run while some guest state isn't in the context or static registers yet, like x87 registers.
+      uint32_t OffsetToPendingState;
     };
 
     /**
@@ -120,12 +138,20 @@ namespace CPU {
      * @param IR -  IR that maps to the IR for this RIP
      * @param DebugData - Debug data that is available for this IR indirectly
      * @param CheckTF - If EFLAGS.TF checks should be emitted at the start of the block
+     * @param HotCount - After this many entries the code goes to CompileHotBlock. 0 if it doesn't count.
      *
      * @return Information about the compiled code block.
      */
     [[nodiscard]]
     virtual CompiledCode EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
-                                     FEXCore::Core::DebugData* DebugData, bool CheckTF) = 0;
+                                     FEXCore::Core::DebugData* DebugData, bool CheckTF, uint32_t HotCount = 0) = 0;
+
+    // For EmitJITCode. Used again for each unit, so that its lists keep their memory.
+    [[nodiscard]]
+    virtual FEXCore::Core::DebugData& GetDebugData() = 0;
+
+    // Takes back what EmitJITCode returned, once it isn't needed anymore, to use its memory for the next unit.
+    virtual void Recycle(CompiledCode&& Code) = 0;
 
     virtual CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) {
       return {};
@@ -171,6 +197,17 @@ namespace CPU {
       if (CurrentCodeBuffer->Retired) {
         UpdateCodeBuffer();
       }
+    }
+
+    // Lets go of all code buffers that this thread doesn't need when it runs no code. Requires CodeInvalidationMutex to be held.
+    // Returns whether there were any from before a signal handler. The thread can have gone on in one of them after the handler. Then its
+    // call-return stack, and with an L2 cache its L1, can still lead there.
+    [[nodiscard]]
+    bool ReleaseOldCodeBuffers() {
+      const bool HadOld = !SignalHandlerCodeBuffers.empty();
+      LeaveRetiredCodeBuffer();
+      SignalHandlerCodeBuffers.clear();
+      return HadOld;
     }
 
   protected:

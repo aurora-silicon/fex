@@ -1,0 +1,130 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "If PADDD adds results of PMADDWD, the products are added before their neighbors, so one ADDP is enough."
+  ],
+  "Instructions": {
+    "Sum of two results": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "pmaddwd xmm0, xmm4",
+        "pmaddwd xmm1, xmm5",
+        "paddd xmm0, xmm1",
+        "movdqa xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "smull v2.4s, v16.4h, v20.4h",
+        "smull2 v3.4s, v16.8h, v20.8h",
+        "smlal v2.4s, v17.4h, v21.4h",
+        "smlal2 v3.4s, v17.8h, v21.8h",
+        "addp v16.4s, v2.4s, v3.4s",
+        "mov v17.16b, v18.16b"
+      ]
+    },
+    "Sum of three results, 256-bit": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 22,
+      "x86Insts": [
+        "vpmaddwd ymm0, ymm0, ymm4",
+        "vpmaddwd ymm1, ymm1, ymm5",
+        "vpaddd ymm0, ymm0, ymm1",
+        "vpmaddwd ymm1, ymm2, ymm4",
+        "vpaddd ymm0, ymm0, ymm1",
+        "vmovdqa ymm1, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "ldr q3, [x28, #256]",
+        "smull v4.4s, v16.4h, v20.4h",
+        "smull2 v5.4s, v16.8h, v20.8h",
+        "smull v6.4s, v2.4h, v3.4h",
+        "smull2 v2.4s, v2.8h, v3.8h",
+        "ldr q7, [x28, #208]",
+        "ldr q8, [x28, #272]",
+        "smlal v4.4s, v17.4h, v21.4h",
+        "smlal2 v5.4s, v17.8h, v21.8h",
+        "smlal v6.4s, v7.4h, v8.4h",
+        "smlal2 v2.4s, v7.8h, v8.8h",
+        "ldr q7, [x28, #224]",
+        "smlal v4.4s, v18.4h, v20.4h",
+        "smlal2 v5.4s, v18.8h, v20.8h",
+        "addp v16.4s, v4.4s, v5.4s",
+        "smlal v6.4s, v7.4h, v3.4h",
+        "smlal2 v2.4s, v7.8h, v3.8h",
+        "addp v2.4s, v6.4s, v2.4s",
+        "ldr q3, [x28, #240]",
+        "stp q2, q3, [x28, #192]",
+        "mov v17.16b, v19.16b"
+      ]
+    },
+    "One of the results stays": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "pmaddwd xmm0, xmm4",
+        "pmaddwd xmm1, xmm5",
+        "paddd xmm1, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "smull v2.4s, v16.4h, v20.4h",
+        "smull2 v3.4s, v16.8h, v20.8h",
+        "addp v16.4s, v2.4s, v3.4s",
+        "smlal v2.4s, v17.4h, v21.4h",
+        "smlal2 v3.4s, v17.8h, v21.8h",
+        "addp v17.4s, v2.4s, v3.4s"
+      ]
+    },
+    "Both results stay": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "pmaddwd xmm0, xmm4",
+        "pmaddwd xmm1, xmm5",
+        "movdqa xmm2, xmm0",
+        "paddd xmm2, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "smull v2.4s, v16.4h, v20.4h",
+        "smull2 v3.4s, v16.8h, v20.8h",
+        "addp v16.4s, v2.4s, v3.4s",
+        "smull v2.4s, v17.4h, v21.4h",
+        "smull2 v3.4s, v17.8h, v21.8h",
+        "addp v17.4s, v2.4s, v3.4s",
+        "add v18.4s, v16.4s, v17.4s"
+      ]
+    },
+    "Sum and difference": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "pmaddwd xmm0, xmm4",
+        "pmaddwd xmm1, xmm5",
+        "movdqa xmm2, xmm0",
+        "psubd xmm0, xmm1",
+        "paddd xmm2, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "smull v2.4s, v16.4h, v20.4h",
+        "smull2 v3.4s, v16.8h, v20.8h",
+        "addp v16.4s, v2.4s, v3.4s",
+        "smull v2.4s, v17.4h, v21.4h",
+        "smull2 v3.4s, v17.8h, v21.8h",
+        "addp v17.4s, v2.4s, v3.4s",
+        "mov v18.16b, v16.16b",
+        "sub v16.4s, v16.4s, v17.4s",
+        "add v18.4s, v18.4s, v17.4s"
+      ]
+    }
+  }
+}

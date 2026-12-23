@@ -23,6 +23,7 @@
 #include <bit>
 #include <cstdint>
 #include <fmt/format.h>
+#include <span>
 #include <stddef.h>
 #include <utility>
 
@@ -171,6 +172,11 @@ public:
 
     // Need to clear any named constants that were cached.
     ClearCachedNamedConstants();
+  }
+
+  // The guest instructions of the block that is dispatched next, for decisions that depend on what follows.
+  void SetGuestBlock(std::span<const X86Tables::DecodedInst> Instructions) {
+    GuestBlock = Instructions;
   }
 
   IRPair<IROp_Jump> Jump() {
@@ -387,7 +393,7 @@ public:
   }
 
   void BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks, uint32_t NumInstructions,
-                     bool Is64BitMode, bool MonoBackpatcherBlock);
+                     bool Is64BitMode, bool MonoBackpatcherBlock, bool AlwaysLeave = false);
   void Finalize();
 
   // Dispatch builder functions
@@ -1246,13 +1252,26 @@ public:
     _StoreContext(Size, Class, Value, Offset);
   }
 
-  // Call this before each guest instruction. Mark is false if the instruction can't fault.
-  void StartGuestInstruction(uint64_t Offset, bool Mark) {
+  // Call this before each guest instruction. Mark is false if the instruction can't fault. LeaveAtOnce: see LeaveBlockAtOnce.
+  void StartGuestInstruction(uint64_t Offset, bool Mark, bool LeaveAtOnce = false) {
     GuestInstruction.Offset = Offset;
+    GuestInstruction.LeaveAtOnce = LeaveAtOnce;
+    GuestInstruction.Op = nullptr;
     if (Mark) {
       MarkGuestInstruction();
     } else {
       GuestInstruction.Mark = InstructionMark::None;
+    }
+  }
+
+  // If an instruction changes code that can run before the block ends, the block has to be left right there, even if that loses state that
+  // isn't in the context yet. The fault handler finds that out from the first address that faults. Use this for instructions where it
+  // can't: ones that store more than 32 bytes, or not from the lowest address up.
+  void LeaveBlockAtOnce() {
+    GuestInstruction.LeaveAtOnce = true;
+    if (GuestInstruction.Op) {
+      GuestInstruction.Op->LeaveAtOnce = true;
+      GuestInstruction.Op->PendingState = false;
     }
   }
 
@@ -1279,10 +1298,7 @@ public:
     uint64_t Mask = ~0ULL;
 
     if (SRAOnly) {
-      const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
-      const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
-
-      Mask &= (GPRMask | FPRMask);
+      Mask &= StaticRegisterMask();
       Bits &= Mask;
 
       // A signal frame gets DF from the context, and if the handler changes RIP, the code after it runs with DF from the frame. Writes of DF are
@@ -1309,6 +1325,16 @@ public:
   void StoreStateForDivideError() {
     CalculateDeferredFlags();
     WriteRegisterCache(RegCache.Written);
+    // In MMX state the x87 stack is in the context already.
+    if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
+      _SyncStackToSlow();
+    }
+  }
+
+  // Before a check of the guest code. If that fails, it leaves the block, and other code goes on with the guest's state. So everything has
+  // to be where the end of a block leaves it.
+  void StoreStateForCodeCheck() {
+    FlushRegisterCache();
     // In MMX state the x87 stack is in the context already.
     if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
       _SyncStackToSlow();
@@ -1451,15 +1477,30 @@ private:
   struct {
     uint64_t Offset {};
     InstructionMark Mark {InstructionMark::NoInstruction};
+    // See LeaveBlockAtOnce
+    bool LeaveAtOnce {};
+    // The last IROp_GuestOpcode of the instruction
+    IROp_GuestOpcode* Op {};
   } GuestInstruction;
 
   InstructionMark CarryMark() const {
     return CFInverted ? InstructionMark::CarryInverted : InstructionMark::CarryNotInverted;
   }
 
+  // The part of the register cache that is written back before every instruction.
+  static constexpr uint64_t StaticRegisterMask() {
+    const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
+    const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
+    return GPRMask | FPRMask;
+  }
+
   [[gnu::noinline]] void MarkGuestInstruction() {
     GuestInstruction.Mark = CarryMark();
-    _GuestOpcode(GuestInstruction.Offset, CFInverted);
+    // Upper halves of YMM registers, MMX registers and FS and GS bases stay in the cache until the end of the block. X87StackOptimization
+    // does the same with the x87 stack, and adds that to the mark.
+    const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
+    CurrentHeader->HasPendingState |= PendingState;
+    GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce).first;
   }
 
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
@@ -1573,6 +1614,8 @@ private:
   const bool CFInvertedABI {true};
 
   FlatJumpTargetMap JumpTargets;
+  // Every branch leaves the unit, so JumpTargets is empty.
+  bool AlwaysLeave {};
   bool HandledLock {false};
   bool MayHaveChangedCode {false};
   bool DecodeFailure {false};
@@ -1632,6 +1675,26 @@ private:
                   const X86Tables::DecodedOperand& Imm);
 
   Ref PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2);
+
+  // PMADDWD of Products and Words, if PMADDUBSW wrote Products and the block does this often enough for a check if both are together a
+  // dot product of bytes. Returns false without emitting anything otherwise. Removes the result of PMADDUBSW, so the caller has to
+  // write Result to Products.
+  bool PMADDWDAsDotProduct(OpcodeArgs, const X86Tables::DecodedOperand& Products, const X86Tables::DecodedOperand& Words, bool Is256Bit,
+                           RefPair* Result);
+
+  // True if at least three PMADDWDs from this one on multiply Words by the result of a PMADDUBSW with these Bytes, before something
+  // writes to one of the two registers. HasProducts is a bitmask of the XMM registers that have such results now.
+  bool HasManyDotProducts(OpcodeArgs, int32_t Bytes, int32_t Words, uint32_t HasProducts) const;
+
+  // For an instruction that writes to an XMM register and can't fault: removes the block's only store of a value to that register, if
+  // nothing read the register since and no signal frame could show it. Returns false otherwise.
+  bool RemoveOverwrittenStore(Ref Value, int32_t XMM);
+
+  // Checks once per block if the signed bytes of a register can make PMADDUBSW saturate, if the block uses the register often enough.
+  void CheckPMADDUBSWCoefficients(OpcodeArgs, const X86Tables::DecodedOperand& Coefficients, bool Is256Bit);
+
+  // Sets VectorPart::MaySaturate for the halves of an XMM or YMM register that don't have it. CheckHigh is for the upper half.
+  void CheckPMADDUBSWSaturation(int32_t LowIndex, bool CheckHigh);
 
   // Src1Index and Src2Index: see VectorPart.
   Ref PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index);
@@ -1733,6 +1796,8 @@ private:
 #undef OpcodeArgs
 
   Ref AppendSegmentOffset(Ref Value, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false);
+  // Writes back RCX, RSI or RDI after a repeated string instruction. Counter is the value before the instruction.
+  void StoreRepeatedStringRegister(uint32_t GPR, Ref Value, Ref Counter, IR::OpSize AddrSize);
   Ref GetSegment(uint32_t Flags, uint32_t DefaultPrefix = FEXCore::X86Tables::DecodeFlags::FLAG_NO_PREFIX, bool Override = false);
 
   void UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg);
@@ -1845,6 +1910,13 @@ private:
     StoreResult(RegClass::FPR, Op, Src, Align, AccessType);
   }
 
+  // Size of the address calculation of an instruction, before the segment base is added.
+  [[nodiscard]]
+  IR::OpSize GetAddressSize(uint32_t Flags) const {
+    const auto GPRSize = GetGPROpSize();
+    return (Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0 ? (GPRSize >> 1) : GPRSize;
+  }
+
   // In several instances, it's desirable to get a base address with the segment offset
   // applied to it. This pulls all the common-case appending into a single set of functions.
   [[nodiscard]]
@@ -1858,7 +1930,8 @@ private:
   }
   [[nodiscard]]
   Ref MakeSegmentAddress(X86State::X86Reg Reg, uint32_t Flags, uint32_t DefaultPrefix = 0, bool Override = false) {
-    Ref Address = LoadGPRRegister(Reg);
+    // Only the lower half of the register is the address with the address size prefix.
+    Ref Address = LoadGPRRegister(Reg, GetAddressSize(Flags));
     return AppendSegmentOffset(Address, Flags, DefaultPrefix, Override);
   }
 
@@ -2419,18 +2492,26 @@ private:
     OddS8,  // The odd bytes, sign-extended to 16 bits.
     EvenU8, // The even bytes, zero-extended to 16 bits, << 7.
     EvenS8, // The even bytes << 8.
+    // For VMAddUBS:
+    EvenS8Extended, // The even bytes, sign-extended to 16 bits.
+    OddMinusEvenS8, // OddS8 - EvenS8
+    MaySaturate,    // A GPR. Zero if PMADDUBSW can't saturate with these signed bytes.
+    // For PMADDUBSW and then PMADDWD:
+    ProductSum, // The value of the register, if it is the result of PMADDUBSWOpImpl.
+    NotOnes,    // A GPR. Zero if all 16-bit elements are one.
     Count,
   };
 
   struct {
     // Bitmasks of VectorPart for XMM0-15 and then for the upper halves of YMM0-15.
-    uint8_t Valid[32];
+    uint16_t Valid[32];
     Ref Value[32][static_cast<size_t>(VectorPart::Count)];
   } VectorParts {};
-  static_assert(static_cast<size_t>(VectorPart::Count) <= 8);
+  static_assert(static_cast<size_t>(VectorPart::Count) <= 16);
 
   void ClearVectorParts() {
     std::fill(std::begin(VectorParts.Valid), std::end(VectorParts.Valid), 0);
+    DotProductCheck = {};
   }
 
   void InvalidateVectorParts(uint8_t Index) {
@@ -2446,6 +2527,35 @@ private:
     return (High ? AVXHigh0Index : FPR0Index) + Operand.Data.GPR.GPR - X86State::REG_XMM_0;
   }
 
+  // Returns a part if the block has it and nothing wrote to the register since, or null.
+  Ref FindVectorPart(int32_t Index, VectorPart Part) const {
+    if (Index < 0 || ((VectorParts.Valid[Index - FPR0Index] >> static_cast<uint8_t>(Part)) & 1) == 0) {
+      return nullptr;
+    }
+    return VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)];
+  }
+
+  void SetVectorPart(int32_t Index, VectorPart Part, Ref Value) {
+    VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)] = Value;
+    VectorParts.Valid[Index - FPR0Index] |= 1U << static_cast<uint8_t>(Part);
+  }
+
+  // For PMADDUBSW after it wrote its result
+  void SetProductSum(const X86Tables::DecodedOperand& Dest, bool High) {
+    const int32_t Index = VectorOperandIndex(Dest, High);
+    if (Index >= 0) {
+      SetVectorPart(Index, VectorPart::ProductSum, RegCache.LastDef[Index]);
+    }
+  }
+
+  // The operands of PMADDUBSW, from the result of PMADDUBSWOpImpl. Bytes is one of the parts of the register with the signed bytes.
+  struct ProductOperands {
+    Ref Vector;
+    Ref Bytes;
+    VectorPart Part;
+  };
+  ProductOperands GetProductOperands(Ref ProductSum);
+
   // Returns a part of the vector register with this index in the register cache, and computes it if the block hasn't needed it since
   // the last write to the register. An index of -1 always computes it.
   template<typename F>
@@ -2455,13 +2565,22 @@ private:
     }
     auto& Valid = VectorParts.Valid[Index - FPR0Index];
     auto& Value = VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)];
-    const uint8_t Bit = 1U << static_cast<uint8_t>(Part);
+    const uint16_t Bit = 1U << static_cast<uint8_t>(Part);
     if ((Valid & Bit) == 0) {
       Value = Compute();
       Valid |= Bit;
     }
     return Value;
   }
+
+  // The last combination of two checks for PMADDUBSW and then PMADDWD
+  struct {
+    Ref MaySaturate;
+    Ref NotOnes;
+    Ref Either;
+  } DotProductCheck {};
+
+  std::span<const X86Tables::DecodedInst> GuestBlock {};
 
   AddrBaseCache AddrCache {};
 

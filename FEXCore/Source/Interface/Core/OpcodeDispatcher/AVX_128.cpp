@@ -83,6 +83,12 @@ OpDispatchBuilder::AVX128_LoadVSIB(const X86Tables::DecodedOp& Op, const X86Tabl
     A.Displacement = static_cast<int32_t>(Operand.Data.SIB.Offset);
   }
 
+  // The segment base can be a part of the base address, because the order of the additions doesn't matter.
+  // TODO: It does with the address size prefix, because the gather operations truncate the whole sum, and not only what comes before the segment.
+  if (Ref Segment = GetSegment(Op->Flags)) {
+    A.BaseAddr = A.BaseAddr ? Add(OpSize::i64Bit, A.BaseAddr, Segment) : Segment;
+  }
+
   return A;
 }
 
@@ -401,7 +407,7 @@ void OpDispatchBuilder::AVX128_MOVVectorNT(OpcodeArgs) {
   if (Op->Dest.IsGPR()) {
     ///< MOVNTDQA load non-temporal comes from SSE4.1 and is extended by AVX/AVX2.
     RefPair Src {};
-    Ref SrcAddr = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.LoadData = false});
+    Ref SrcAddr = MakeSegmentAddress(Op, Op->Src[0]);
     Src.Low = _VLoadNonTemporal(OpSize::i128Bit, SrcAddr, 0);
 
     if (Is128Bit) {
@@ -412,7 +418,7 @@ void OpDispatchBuilder::AVX128_MOVVectorNT(OpcodeArgs) {
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, Src);
   } else {
     auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit, MemoryAccessType::STREAM);
-    Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+    Ref Dest = MakeSegmentAddress(Op, Op->Dest);
 
     if (Is128Bit) {
       // Single store non-temporal for 128-bit operations.
@@ -779,7 +785,7 @@ void OpDispatchBuilder::AVX128_MOVBetweenGPR_FPR(OpcodeArgs) {
       StoreResultGPR(Op, Op->Dest, Src.Low);
     } else {
       // Storing first element to memory.
-      Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+      Ref Dest = MakeSegmentAddress(Op, Op->Dest);
       _StoreMemFPR(OpSizeFromDst(Op), Dest, Src.Low, OpSize::i8Bit);
     }
   }
@@ -1592,12 +1598,28 @@ void OpDispatchBuilder::AVX128_VPHADDSW(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VPMADDUBSW(OpcodeArgs) {
+  CheckPMADDUBSWCoefficients(Op, Op->Src[1], OpSizeFromDst(Op) == OpSize::i256Bit);
   AVX128_VectorBinaryPartsImpl(Op, [this](Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index) {
     return PMADDUBSWOpImpl(OpSize::i128Bit, Src1, Src2, Src1Index, Src2Index);
   });
+  SetProductSum(Op->Dest, false);
+  if (OpSizeFromDst(Op) == OpSize::i256Bit) {
+    SetProductSum(Op->Dest, true);
+  }
 }
 
 void OpDispatchBuilder::AVX128_VPMADDWD(OpcodeArgs) {
+  const bool Is256Bit = OpSizeFromDst(Op) == OpSize::i256Bit;
+  RefPair DotProduct {};
+  if (PMADDWDAsDotProduct(Op, Op->Src[0], Op->Src[1], Is256Bit, &DotProduct) ||
+      PMADDWDAsDotProduct(Op, Op->Src[1], Op->Src[0], Is256Bit, &DotProduct)) {
+    if (!Is256Bit) {
+      DotProduct.High = LoadZeroVector(OpSize::i128Bit);
+    }
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, DotProduct);
+    return;
+  }
+
   AVX128_VectorBinaryImpl(Op, OpSizeFromDst(Op), OpSize::i128Bit,
                           [this](IR::OpSize _ElementSize, Ref Src1, Ref Src2) { return PMADDWDOpImpl(OpSize::i128Bit, Src1, Src2); });
 }
@@ -1800,7 +1822,8 @@ void OpDispatchBuilder::AVX128_VectorVariableBlend(OpcodeArgs, IR::OpSize Elemen
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
 
-  uint8_t MaskRegister = (Src3Selector >> 4) & 0b1111;
+  // 32-bit code has only eight registers, and the CPU ignores bit 7.
+  uint8_t MaskRegister = (Src3Selector >> 4) & (Is64BitMode ? 0b1111 : 0b111);
   RefPair Mask {.Low = AVX128_LoadXMMRegister(MaskRegister, false)};
 
   if (!Is128Bit) {

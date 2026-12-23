@@ -167,7 +167,7 @@
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
-      "IRHeader SSA:$Blocks, u64:$OriginalRIP, u32:$BlockCount, u32:$NumHostInstructions, u32:$SpillSlots, i1:$PostRA{false}, i1:$HasX87{false}, i1:$ReadsParity{false}, i1:$HasAtomicFetch{true}": {
+      "IRHeader SSA:$Blocks, u64:$OriginalRIP, u32:$BlockCount, u32:$NumHostInstructions, u32:$SpillSlots, i1:$PostRA{false}, i1:$HasX87{false}, i1:$ReadsParity{false}, i1:$HasAtomicFetch{true}, i1:$HasPendingState{false}": {
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
@@ -194,19 +194,22 @@
         "JITDispatchOverride": "NoOp"
       },
 
-      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}": {
+      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}": {
         "Desc": ["Marks the beginning of a guest opcode. It is repeated in the middle of one where CarryInverted changes",
-                 "CarryInverted: The host carry is the inverse of CF, if CF is still needed"
+                 "CarryInverted: The host carry is the inverse of CF, if CF is still needed",
+                 "PendingState: Earlier instructions changed guest state that only the end of the block stores, like x87 registers. The JIT clears",
+                 "this if a later instruction can store to memory before the next interrupt check",
+                 "LeaveAtOnce: If the instruction changes code, the block has to be left at once. PendingState is never set then"
                 ],
         "HasSideEffects": true
       },
 
-      "GPR = ValidateCode GPR:$crc, GPR:$Address, u32:$CodeLength": {
-        "HasSideEffects": true,
-        "DestSize": "OpSize::i64Bit"
-      },
-
-      "ThreadRemoveCodeEntry GPR:$EntryToInvalidate, GPR:$NewRIP": {
+      "ValidateCode i64:$GuestEntryOffset, u32:$CodeLength, u32:$CRC, GPR:$PatchableCRC": {
+        "CanFault": true,
+        "Desc": ["Leaves the block for the instruction at GuestEntryOffset if the guest code from there on has changed",
+                 "All guest state has to be where the end of a block leaves it, as this can be one",
+                 "PatchableCRC: Takes the place of CRC if it is valid"
+                ],
         "HasSideEffects": true
       },
 
@@ -314,7 +317,11 @@
         "HasSideEffects": true,
         "RAOverride": "0"
       },
-      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}": {
+      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}, u8:$TrueFloatFlags{0}, u8:$FalseFloatFlags{0}": {
+        "Desc": ["Jumps to TrueBlock if the condition holds, else to FalseBlock.",
+                 "TrueFloatFlags and FalseFloatFlags are for a jump on the raw flags of an FCmp. They say which x86 flags of a COMISS the way to",
+                 "that block sets after the jump: 0 for none, 1 for NZCV as AXFlag does, 2 for NZCV, PF and AF with Apple APFLG"
+                ],
         "Inline": ["", "AddSub"],
         "HasSideEffects": true,
         "RAOverride": "2"
@@ -582,11 +589,12 @@
         "HasSideEffects": true
       },
 
-      "StoreMem RegisterClass:$Class, OpSize:#Size, SSA:$Value, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
+      "StoreMem RegisterClass:$Class, OpSize:#Size, SSA:$Value, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale, i1:$ToContext{false}": {
         "CanFault": true,
         "Desc": [ "Stores a value to memory.",
                   "Zero Extends if value's type is too small",
-                  "Truncates if value's type is too large"
+                  "Truncates if value's type is too large",
+                  "ToContext: The address is inside of the CPU context, so this can't change guest code"
                 ],
         "Inline": ["Zero", "", "Mem"],
         "HasSideEffects": true,
@@ -2631,6 +2639,28 @@
           "ElementSize == OpSize::i8Bit || ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
         ]
       },
+      "FPR = VSMLAL OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, FPR:$Addend": {
+        "Desc": ["Signed widening multiply-add of the low elements: Addend + Vector1 * Vector2.",
+                 "ElementSize is the source size"
+                ],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize << 1",
+        "TiedSource": 2,
+        "EmitValidation": [
+          "ElementSize == OpSize::i8Bit || ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
+        ]
+      },
+      "FPR = VSMLAL2 OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, FPR:$Addend": {
+        "Desc": ["Signed widening multiply-add of the high elements: Addend + Vector1 * Vector2.",
+                 "ElementSize is the source size"
+                ],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize << 1",
+        "TiedSource": 2,
+        "EmitValidation": [
+          "ElementSize == OpSize::i8Bit || ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
+        ]
+      },
       "FPR = VMLAElement FPR:$Vector1, FPR:$Vector2, FPR:$Addend, u8:$Index": {
         "Desc": ["Integer vector multiply-add by element: Addend + Vector1 * Vector2[Index]."],
         "DestSize": "OpSize::i128Bit",
@@ -2706,6 +2736,30 @@
         "EmitValidation": [
           "RegisterSize == FEXCore::IR::OpSize::i128Bit || RegisterSize == FEXCore::IR::OpSize::i256Bit"
         ]
+      },
+      "FPR = VUAddLP OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
+        "Desc": ["Unsigned add long pairwise. Adds adjacent pairs of elements in to elements of twice the size.",
+                 "ElementSize is the source size"
+                ],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize << 1",
+        "EmitValidation": [
+          "RegisterSize == OpSize::i128Bit"
+        ]
+      },
+      "FPR = VMAddUBS FPR:$Vector, FPR:$Even, FPR:$OddMinusEven, GPR:$MaySaturate": {
+        "Desc": ["x86 PMADDUBSW: multiplies the unsigned bytes of Vector by signed bytes and adds the products of each pair to 16 bits with signed",
+                 "saturation.",
+                 "The signed bytes are split: Even has the even ones, sign-extended to 16 bits, and OddMinusEven the odd ones minus the even ones << 8.",
+                 "MaySaturate must be zero only if no pair can saturate, whatever is in Vector. Then the sum is calculated modulo 2^16."],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "OpSize::i16Bit"
+      },
+      "FPR = VMAddUBSWD FPR:$Vector, FPR:$Bytes, FPR:$Words, GPR:$NotDotProduct": {
+        "Desc": ["x86 PMADDUBSW of the unsigned bytes of Vector and the signed Bytes, and then PMADDWD with Words. Needs FEAT_I8MM.",
+                 "NotDotProduct must be zero only if no pair can saturate, whatever is in Vector, and all 16-bit elements of Words are 1."],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "OpSize::i32Bit"
       },
       "FPR = VSAddLP OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
         "Desc": ["Signed add long pairwise. Adds adjacent pairs of elements in to elements of twice the size.",
@@ -3518,6 +3572,8 @@
         "HasSideEffects": true
       },
       "FPR = F80FPREM FPR:$X80Src1, FPR:$X80Src2": {
+        "Desc": ["Sets C0, C1 and C3 to the lowest bits of the quotient"],
+        "HasSideEffects": true,
         "DestSize": "OpSize::i128Bit",
         "KeepUnused": true,
         "JITDispatch": false
@@ -3527,6 +3583,8 @@
         "HasSideEffects": true
       },
       "FPR = F80FPREM1 FPR:$X80Src1, FPR:$X80Src2": {
+        "Desc": ["Sets C0, C1 and C3 to the lowest bits of the quotient"],
+        "HasSideEffects": true,
         "DestSize": "OpSize::i128Bit",
         "KeepUnused": true,
         "JITDispatch": false

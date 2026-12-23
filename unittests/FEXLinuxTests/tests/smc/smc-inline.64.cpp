@@ -16,6 +16,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -93,14 +94,17 @@ static bool MakeInlineChecked(const uint8_t* Stats, uint8_t* Page) {
   return SumStat(Stats, SMCCountOffset) == Faults;
 }
 
-// 64 register-only instructions in one block
+// 64 register-only instructions in one block. Which ones is random, so that FEX has to translate them in each run, even if its disk cache
+// has the code of earlier runs. The size of the translation stays the same.
 static size_t WriteStraightLine(uint8_t* Code) {
+  uint64_t Random {};
+  REQUIRE(getrandom(&Random, sizeof(Random), 0) == sizeof(Random));
   size_t Size = 0;
   for (int i = 0; i < 64; ++i) {
-    // add rax, rbx
+    // add rax, rcx or add rax, rbx
     Code[Size++] = 0x48;
     Code[Size++] = 0x01;
-    Code[Size++] = 0xD8;
+    Code[Size++] = (Random >> i) & 1 ? 0xC8 : 0xD8;
   }
   Code[Size++] = 0xC3;
   return Size;
@@ -188,6 +192,168 @@ TEST_CASE("SMC inline: store through a register to a later instruction of the sa
   for (int i = 0; i < 4; ++i) {
     memcpy(Code, Original, sizeof(Original));
     CHECK(Call(Code) == 0x12345678);
+  }
+}
+
+TEST_CASE("SMC inline: flags stay when the next instruction changes") {
+  InlinePage Inline;
+  if (!Inline.Stats) {
+    SUCCEED("Needs FEX's stats");
+    return;
+  }
+  REQUIRE(Inline.Ready);
+
+  auto Code = Inline.Page + 1024;
+  const uint8_t Original[] = {
+    0x83, 0xFF, 0x05,                         // cmp edi, 5
+    0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x99, // mov byte [rip + 1], 0x99: the first immediate byte of the next instruction
+    0xB9, 0x11, 0x22, 0x33, 0x44,             // mov ecx, 0x44332211
+    0x9C,                                     // pushfq
+    0x58,                                     // pop rax
+    0x25, 0xD5, 0x08, 0x00, 0x00,             // and eax, 0x8D5: CF, PF, AF, ZF, SF and OF
+    0x48, 0xC1, 0xE1, 0x20,                   // shl rcx, 32
+    0x48, 0x09, 0xC8,                         // or rax, rcx
+    0xC3,                                     // ret
+  };
+  for (const uint32_t Value : {5U, 0U, 4U, 8U, 0x15U, 0x80000000U, 0x80000005U, 0xFFFFFFFFU}) {
+    uint64_t Expected {};
+    // LEA doesn't change flags. The compiler can have values below the stack pointer.
+    __asm__ volatile("lea rsp, [rsp - 128]; cmp %1, 5; pushfq; pop %0; lea rsp, [rsp + 128]" : "=&r"(Expected) : "r"(Value) : "cc");
+    Expected = (Expected & 0x8D5) | 0x4433229900000000UL;
+    for (int i = 0; i < 2; ++i) {
+      memcpy(Code, Original, sizeof(Original));
+      INFO("cmp " << Value << ", 5");
+      CHECK(Call(Code, Value) == Expected);
+    }
+  }
+}
+
+TEST_CASE("SMC inline: PF and AF stay when the next instruction, which writes them, changes") {
+  InlinePage Inline;
+  if (!Inline.Stats) {
+    SUCCEED("Needs FEX's stats");
+    return;
+  }
+  REQUIRE(Inline.Ready);
+
+  auto Code = Inline.Page + 1024;
+  const uint8_t Original[] = {
+    0x83, 0xFF, 0x05,                                           // cmp edi, 5
+    0xC7, 0x44, 0x24, 0xF0, 0x01, 0x00, 0x00, 0x00,             // mov dword [rsp - 16], 1: FEX uses the same constant for the PF of popcnt
+    0xC7, 0x05, 0x00, 0x00, 0x00, 0x00, 0x9C, 0x58, 0x90, 0x90, // mov dword [rip], 0x9090589C: pushfq; pop rax; nop; nop
+    0xF3, 0x0F, 0xB8, 0xCF,                                     // popcnt ecx, edi
+    0x25, 0xD5, 0x08, 0x00, 0x00,                               // and eax, 0x8D5: CF, PF, AF, ZF, SF and OF
+    0xC3,                                                       // ret
+  };
+  for (const uint32_t Value : {5U, 0U, 4U, 8U, 0x15U, 0x80000005U}) {
+    uint64_t Expected {};
+    __asm__ volatile("lea rsp, [rsp - 128]; cmp %1, 5; pushfq; pop %0; lea rsp, [rsp + 128]" : "=&r"(Expected) : "r"(Value) : "cc");
+    for (int i = 0; i < 2; ++i) {
+      memcpy(Code, Original, sizeof(Original));
+      INFO("cmp " << Value << ", 5");
+      CHECK(Call(Code, Value) == (Expected & 0x8D5));
+    }
+  }
+}
+
+TEST_CASE("SMC inline: MMX and SSE registers stay when the next instruction changes") {
+  InlinePage Inline;
+  if (!Inline.Stats) {
+    SUCCEED("Needs FEX's stats");
+    return;
+  }
+  REQUIRE(Inline.Ready);
+
+  auto Code = Inline.Page + 1024;
+  const uint8_t Original[] = {
+    0x0F, 0x6E, 0xC7,                         // movd mm0, edi
+    0x66, 0x0F, 0x6E, 0xCF,                   // movd xmm1, edi
+    0x0F, 0xFE, 0xC0,                         // paddd mm0, mm0
+    0x66, 0x0F, 0xFE, 0xC9,                   // paddd xmm1, xmm1
+    0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x99, // mov byte [rip + 1], 0x99: the first immediate byte of the next instruction
+    0xB9, 0x11, 0x22, 0x33, 0x44,             // mov ecx, 0x44332211
+    0x0F, 0x7E, 0xC0,                         // movd eax, mm0
+    0x66, 0x0F, 0x7E, 0xCA,                   // movd edx, xmm1
+    0x0F, 0x77,                               // emms
+    0x01, 0xD0,                               // add eax, edx
+    0x48, 0xC1, 0xE1, 0x20,                   // shl rcx, 32
+    0x48, 0x09, 0xC8,                         // or rax, rcx
+    0xC3,                                     // ret
+  };
+  for (uint32_t i = 1; i < 5; ++i) {
+    memcpy(Code, Original, sizeof(Original));
+    CHECK(Call(Code, i) == (0x4433229900000000UL | (4 * i)));
+  }
+}
+
+TEST_CASE("SMC inline: upper halves of YMM registers stay when the next instruction changes") {
+  if (!__builtin_cpu_supports("avx")) {
+    SUCCEED("Needs AVX");
+    return;
+  }
+  InlinePage Inline;
+  if (!Inline.Stats) {
+    SUCCEED("Needs FEX's stats");
+    return;
+  }
+  REQUIRE(Inline.Ready);
+
+  auto Code = Inline.Page + 1024;
+  const uint8_t Original[] = {
+    0xC5, 0xFE, 0x6F, 0x0F,                   // vmovdqu ymm1, [rdi]
+    0xC5, 0xF4, 0x58, 0xD1,                   // vaddps ymm2, ymm1, ymm1
+    0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x99, // mov byte [rip + 1], 0x99: the first immediate byte of the next instruction
+    0xB9, 0x11, 0x22, 0x33, 0x44,             // mov ecx, 0x44332211
+    0xC5, 0xFE, 0x7F, 0x4F, 0x20,             // vmovdqu [rdi + 32], ymm1
+    0xC5, 0xFE, 0x7F, 0x57, 0x40,             // vmovdqu [rdi + 64], ymm2
+    0xC5, 0xF8, 0x77,                         // vzeroupper
+    0x89, 0xC8,                               // mov eax, ecx
+    0xC3,                                     // ret
+  };
+  for (int i = 1; i < 5; ++i) {
+    // What the code loads, and then the two registers
+    float Values[24] {};
+    for (int j = 0; j < 8; ++j) {
+      Values[j] = i * 10 + j;
+    }
+    memcpy(Code, Original, sizeof(Original));
+    CHECK(Call(Code, reinterpret_cast<uint64_t>(Values)) == 0x44332299);
+    for (int j = 0; j < 8; ++j) {
+      INFO("element " << j);
+      CHECK(Values[8 + j] == i * 10 + j);
+      CHECK(Values[16 + j] == 2 * (i * 10 + j));
+    }
+  }
+}
+
+TEST_CASE("SMC inline: x87 stack stays when the next instruction changes") {
+  InlinePage Inline;
+  if (!Inline.Stats) {
+    SUCCEED("Needs FEX's stats");
+    return;
+  }
+  REQUIRE(Inline.Ready);
+
+  auto Code = Inline.Page + 1024;
+  const uint8_t Original[] = {
+    0xD9, 0xE8,                               // fld1
+    0xD9, 0xE8,                               // fld1
+    0xD9, 0xE8,                               // fld1
+    0xDE, 0xC1,                               // faddp st1: 2, 1
+    0xC6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x99, // mov byte [rip + 1], 0x99: the first immediate byte of the next instruction
+    0xB9, 0x11, 0x22, 0x33, 0x44,             // mov ecx, 0x44332211
+    0xD8, 0xC0,                               // fadd st0, st0: 4, 1
+    0xDE, 0xE9,                               // fsubp st1: 1 - 4
+    0xD9, 0xE0,                               // fchs
+    0xDF, 0x7C, 0x24, 0xF8,                   // fistp qword [rsp - 8]
+    0x48, 0x8B, 0x44, 0x24, 0xF8,             // mov rax, [rsp - 8]
+    0x48, 0xC1, 0xE1, 0x20,                   // shl rcx, 32
+    0x48, 0x09, 0xC8,                         // or rax, rcx
+    0xC3,                                     // ret
+  };
+  for (int i = 0; i < 4; ++i) {
+    memcpy(Code, Original, sizeof(Original));
+    CHECK(Call(Code) == 0x4433229900000003UL);
   }
 }
 
@@ -292,4 +458,55 @@ TEST_CASE("SMC inline: SERIALIZE sees another thread's change") {
   Writer.join();
   munmap(Buffer, Size);
   CHECK(Result == 2);
+}
+
+TEST_CASE("SMC inline: a thread enters a function again that another thread has changed") {
+  InlinePage Inline;
+  if (!Inline.Stats) {
+    SUCCEED("Needs FEX's stats");
+    return;
+  }
+  REQUIRE(Inline.Ready);
+
+  for (uint32_t Round = 0; Round < 4; ++Round) {
+    auto Function = Inline.Page + 1024 + Round * 64;
+    auto Writer = Function + 32;
+    // call Writer; mov eax, imm32; ret
+    const uint8_t Code[] = {0xE8, 0x1B, 0x00, 0x00, 0x00, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3};
+    memcpy(Function, Code, sizeof(Code));
+    // mov [rip - 32], edi: the imm32 above; ret
+    const uint8_t Write[] = {0x89, 0x3D, 0xE0, 0xFF, 0xFF, 0xFF, 0xC3};
+    memcpy(Writer, Write, sizeof(Write));
+
+    std::atomic<uint32_t> Step {};
+    uint64_t First {}, Last {};
+    std::thread Other([&] {
+      First = Call(Function, 1);
+      Step.store(1);
+      while (Step.load() != 2) {
+        std::this_thread::yield();
+      }
+      Last = Call(Function, 3);
+    });
+    while (Step.load() != 1) {
+      std::this_thread::yield();
+    }
+
+    // Often enough to have the function translated once more, while the other thread may still have the first translation. The change
+    // comes when this thread has left the start of the function, and it doesn't run that again.
+    uint32_t Wrong {};
+    for (uint32_t i = 0; i < 2000; ++i) {
+      Wrong += Call(Function, 1) != 1;
+    }
+    CHECK(Wrong == 0);
+    CHECK(Call(Function, 2) == 2);
+
+    // The other thread would never return if it only found its old translation again and again.
+    alarm(20);
+    Step.store(2);
+    Other.join();
+    alarm(0);
+    CHECK(First == 1);
+    CHECK(Last == 3);
+  }
 }

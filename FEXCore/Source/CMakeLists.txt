@@ -113,8 +113,10 @@ if (ENABLE_ZYDIS)
 endif()
 
 if (ARCHITECTURE_arm64 AND HAS_CLANG_PRESERVE_ALL)
+  # A function with preserve_all that calls a normal function saves v8-v31 on every call. With a stack protector, which many distributions
+  # switch on, __stack_chk_fail is such a function.
   list(APPEND DEFINES
-    "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
+    "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all,no_stack_protector))"
     "-DFEXCORE_HAS_PRESERVE_ALL_ATTR=1")
 else()
   list(APPEND DEFINES
@@ -214,6 +216,46 @@ set_source_files_properties(${OUTPUT_MAN_NAME} PROPERTIES
   GENERATED TRUE)
 set_source_files_properties(${OUTPUT_MAN_NAME_COMPRESS} PROPERTIES
   GENERATED TRUE)
+
+# Generate the version of the disk cache. A cache is only used by a FEX with the same version, so everything belongs here that
+# decides what the cache stores and isn't in DiskCache's key (options and features of the host are). Rather a file too many than
+# one too few: with a file missing here, FEX could run old code after an update. All paths are relative to the source folder.
+set(DISKCACHE_VERSION_INPUTS
+  CodeEmitter
+  FEXCore/CMakeLists.txt
+  FEXCore/Scripts
+  FEXCore/Source
+  FEXCore/include
+  FEXHeaderUtils
+  # These find the guest instructions that need barriers.
+  Source/Common/VolatileMetadata.cpp
+  Source/Common/VolatileMetadata.h
+  Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+  Source/Windows/Common/ImageTracker.cpp
+  Source/Windows/Common/ImageTracker.h)
+set(OUTPUT_DISKCACHE_VERSION "${CMAKE_BINARY_DIR}/generated/DiskCacheVersion.cpp")
+
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
+
+# The script lists the files and folders that it read in the depfile. So it runs again if a file is changed, added or removed, but
+# it only writes the output if the version is another one.
+if (POLICY CMP0116)
+  cmake_policy(SET CMP0116 NEW)
+endif()
+add_custom_command(
+  OUTPUT "${OUTPUT_DISKCACHE_VERSION}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../Scripts/disk_cache_version.py"
+  DEPFILE "${OUTPUT_DISKCACHE_VERSION}.d"
+  COMMAND "python3" "${CMAKE_CURRENT_SOURCE_DIR}/../Scripts/disk_cache_version.py"
+    --root "${CMAKE_SOURCE_DIR}"
+    --output "${OUTPUT_DISKCACHE_VERSION}"
+    --depfile "${OUTPUT_DISKCACHE_VERSION}.d"
+    --option "ENABLE_ASSERTIONS=$<BOOL:${ENABLE_ASSERTIONS}>"
+    --option "ENABLE_OFFLINE_TELEMETRY=$<BOOL:${ENABLE_OFFLINE_TELEMETRY}>"
+    --option "ENABLE_VIXL_SIMULATOR=$<BOOL:${ENABLE_VIXL_SIMULATOR}>"
+    ${DISKCACHE_VERSION_INPUTS}
+  VERBATIM)
+list(APPEND SRCS "${OUTPUT_DISKCACHE_VERSION}")
 
 # Create the target
 add_custom_target(CONFIG_INC

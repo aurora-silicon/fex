@@ -69,7 +69,7 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
         return static_cast<uint64_t>(static_cast<int64_t>(Check.Errno));
       }
       EpollEventBuffer Events(Check.EffectiveMaxEvents);
-      uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.Data, Check.EffectiveMaxEvents, timeout, nullptr, 8);
+      uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(epoll_pwait), epfd, Events.Data, Check.EffectiveMaxEvents, timeout, nullptr, 8);
 
       if (FEXCore::Utils::X64Syscall::ShouldWriteBackResult(Result)) {
         if (!CopyEpollEventsToGuest(events, Events.Data, Result)) {
@@ -103,8 +103,8 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
                               }
                               EpollEventBuffer Events(Check.EffectiveMaxEvents);
 
-                              uint64_t Result =
-                                ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.Data, Check.EffectiveMaxEvents, timeout, sigmask, sigsetsize);
+                              uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(epoll_pwait), epfd, Events.Data, Check.EffectiveMaxEvents,
+                                                            timeout, sigmask, sigsetsize);
 
                               if (FEXCore::Utils::X64Syscall::ShouldWriteBackResult(Result)) {
                                 if (!CopyEpollEventsToGuest(events, Events.Data, Result)) {
@@ -124,8 +124,8 @@ void RegisterEpoll(FEX::HLE::SyscallHandler* Handler) {
                               }
                               EpollEventBuffer Events(Check.EffectiveMaxEvents);
 
-                              uint64_t Result =
-                                ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events.Data, Check.EffectiveMaxEvents, timeout, sigmask, sigsetsize);
+                              uint64_t Result = LastSyscall(Frame, SYSCALL_DEF(epoll_pwait2), epfd, Events.Data, Check.EffectiveMaxEvents,
+                                                            timeout, sigmask, sigsetsize);
 
                               if (FEXCore::Utils::X64Syscall::ShouldWriteBackResult(Result)) {
                                 if (!CopyEpollEventsToGuest(events, Events.Data, Result)) {

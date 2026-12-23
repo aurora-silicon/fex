@@ -17,6 +17,7 @@ $end_info$
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CPUID.h>
+#include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/EmulatedFilesHelpers.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
@@ -845,12 +846,11 @@ std::pair<EmulatedFDManager::RefreshResult, int64_t> EmulatedFDManager::RefreshP
   }
 
   // Filter out FEX host allocations above the x86 guest virtual address ceiling.
-  // On 48-bit VA ARM64 hosts, FEX reserves [1 << 47, 1 << 48) for host allocations in 64-bit mode
-  // and >= (1 << 32) in 32-bit mode.
-  constexpr uint64_t TASK_SIZE_64 = 1ULL << 47;
+  // On 48-bit VA ARM64 hosts, FEX reserves everything from the end of the guest's address space up to 1 << 48 for host allocations in
+  // 64-bit mode and >= (1 << 32) in 32-bit mode.
   constexpr uint64_t TASK_SIZE_32 = 1ULL << 32;
   const bool Is64Bit = FEX::HLE::_SyscallHandler->Is64BitMode();
-  const uint64_t MaxGuestAddr = Is64Bit ? TASK_SIZE_64 : TASK_SIZE_32;
+  const uint64_t MaxGuestAddr = Is64Bit ? FEXCore::Allocator::X86_64_TASK_SIZE : TASK_SIZE_32;
   const bool IsSelf = FEXCore::Utils::EmulatedFiles::IsProcMapsTargetSelf(State.IsSelfPath, State.TargetPid, ::getpid());
 
   fextl::string Filtered;

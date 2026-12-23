@@ -13,12 +13,15 @@
 #include <FEXCore/Utils/ThreadManagerHelpers.h>
 #include <FEXCore/fextl/fmt.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <mutex>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <git_version.h>
+#include <utility>
 
 namespace FEX::HLE {
 
@@ -175,21 +178,50 @@ void ThreadManager::SetThreadName(const char* name) {
   pthread_setname_np(pthread_self(), name);
 }
 
-FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, FEX::HLE::ThreadStateObject* InheritThread) {
-  auto ThreadStateObject = new FEX::HLE::ThreadStateObject;
+ThreadManager::ParkedThread* ThreadManager::ParkThread(FEXCore::Core::InternalThreadState* Thread) {
+  for (auto& Parked : ParkedThreads) {
+    if (Parked.Thread) {
+      continue;
+    }
+    if (!CTX->ParkThread(Thread)) {
+      return nullptr;
+    }
+    Parked.Thread = Thread;
+    Parked.Ready.store(false, std::memory_order_relaxed);
+    Parked.Taken = false;
+    return &Parked;
+  }
+  return nullptr;
+}
 
-  ThreadStateObject->ThreadInfo.PID = ::getpid();
+void ThreadManager::DestroyParkedThreads() {
+  for (auto& Parked : ParkedThreads) {
+    if (Parked.Thread && !Parked.Taken && Parked.Ready.load(std::memory_order_acquire)) {
+      DestroyThreadState(std::exchange(Parked.Thread, nullptr));
+    }
+  }
+}
 
-  ThreadStateObject->ThreadInfo.TID = FHU::Syscalls::gettid();
+FEXCore::Core::InternalThreadState* ThreadManager::TakeParkedThread() {
+  // The caller defers signals.
+  std::lock_guard lk(ThreadCreationMutex);
+  for (auto& Parked : ParkedThreads) {
+    if (Parked.Thread && !Parked.Taken && Parked.Ready.load(std::memory_order_acquire)) {
+      // Code can be invalidated until the new thread runs, so it stays in the list until TrackThread.
+      Parked.Taken = true;
+      return Parked.Thread;
+    }
+  }
+  return nullptr;
+}
 
-  ThreadStateObject->Thread = CTX->CreateThread(NewThreadState);
-  auto Frame = ThreadStateObject->Thread->CurrentFrame;
-
+void ThreadManager::AllocateCallRetStack(FEXCore::Core::InternalThreadState* Thread) {
   const size_t GuardSize = FEXCore::Utils::GetCallRetStackGuardSize();
   const size_t AllocSize = FEXCore::Utils::ComputeCallRetStackAllocSize(GuardSize);
 
-  // Allocate the call-ret stack with host-page-aligned guard pages on both sides
-  void* AllocPtr = FEXCore::Allocator::mmap(nullptr, AllocSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  // Allocate the call-ret stack with host-page-aligned guard pages on both sides.
+  // With MAP_GROWSDOWN the kernel counts this as stack instead of against RLIMIT_DATA. It can't grow, there is no free space below.
+  void* AllocPtr = FEXCore::Allocator::mmap(nullptr, AllocSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_GROWSDOWN, -1, 0);
   LOGMAN_THROW_A_FMT(AllocPtr != MAP_FAILED, "Failed to mmap call-ret stack (size=0x{:x}, errno={})", AllocSize, errno);
   const auto AllocBase = reinterpret_cast<uint64_t>(AllocPtr);
 
@@ -200,12 +232,40 @@ FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(const FEXCore::Core::CP
 
   // Set the base used for invalidation to the start past the lower guard page
   const auto Layout = FEXCore::Utils::ComputeCallRetStackLayout(AllocBase, GuardSize);
-  ThreadStateObject->CallRetStackGuardSize = Layout.GuardSize;
-  ThreadStateObject->Thread->CallRetStackBase = reinterpret_cast<void*>(Layout.StackBase);
-  const int ProtectRes = ::mprotect(ThreadStateObject->Thread->CallRetStackBase, Layout.StackSize, PROT_READ | PROT_WRITE);
+  Thread->CallRetStackBase = reinterpret_cast<void*>(Layout.StackBase);
+  const int ProtectRes = ::mprotect(Thread->CallRetStackBase, Layout.StackSize, PROT_READ | PROT_WRITE);
   LOGMAN_THROW_A_FMT(ProtectRes == 0, "Failed to mprotect call-ret stack (base=0x{:x}, size=0x{:x}, errno={})", Layout.StackBase,
                      Layout.StackSize, errno);
-  Frame->State.callret_sp = Layout.DefaultLocation;
+}
+
+void ThreadManager::DestroyThreadState(FEXCore::Core::InternalThreadState* Thread) {
+  const auto Layout = FEXCore::Utils::ComputeCallRetStackLayoutFromBase(reinterpret_cast<uint64_t>(Thread->CallRetStackBase),
+                                                                        FEXCore::Utils::GetCallRetStackGuardSize());
+  CTX->DestroyThread(Thread);
+
+  // Free the call-ret stack. Until DestroyThread has taken the thread off its list, replacing a code buffer clears this memory, whoever
+  // has it by then.
+  FEXCore::Allocator::munmap(reinterpret_cast<void*>(Layout.AllocationBase), Layout.TotalAllocSize);
+}
+
+FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, FEX::HLE::ThreadStateObject* InheritThread) {
+  auto ThreadStateObject = new FEX::HLE::ThreadStateObject;
+
+  ThreadStateObject->ThreadInfo.PID = ::getpid();
+
+  ThreadStateObject->ThreadInfo.TID = FHU::Syscalls::gettid();
+
+  if (auto Parked = NewThreadState ? TakeParkedThread() : nullptr) {
+    CTX->ResetParkedThread(Parked, *NewThreadState);
+    ThreadStateObject->Thread = Parked;
+  } else {
+    ThreadStateObject->Thread = CTX->CreateThread(NewThreadState);
+    AllocateCallRetStack(ThreadStateObject->Thread);
+  }
+  auto Frame = ThreadStateObject->Thread->CurrentFrame;
+
+  ThreadStateObject->CallRetStackGuardSize = FEXCore::Utils::GetCallRetStackGuardSize();
+  Frame->State.callret_sp = ThreadStateObject->GetCallRetStackInfo().DefaultLocation;
 
   ThreadStateObject->Thread->FrontendPtr = ThreadStateObject;
   if (ProfileStats()) {
@@ -283,7 +343,15 @@ FEX::HLE::ThreadStateObject* ThreadManager::CreateThread(const FEXCore::Core::CP
   return ThreadStateObject;
 }
 
+bool ThreadManager::ExitThread(FEX::HLE::ThreadStateObject* Thread) {
+  auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
+  // Two threads can get here at the same time, and stay in Threads until later. So the last one is the one that finds all others marked.
+  Thread->Exiting = true;
+  return std::ranges::all_of(Threads, &ThreadStateObject::Exiting);
+}
+
 void ThreadManager::DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall) {
+  ParkedThread* Parked {};
   {
     // Mask signals on the calling thread rather than using Thread's deferred refcount:
     // DestroyThread runs after UninstallTLSState on exiting threads.
@@ -293,19 +361,23 @@ void ThreadManager::DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool Need
     Threads.erase(It);
     if (Threads.empty()) {
       Thread->Thread->CTX->FlushAndCloseCodeMap();
+      // The program ends.
+      DestroyParkedThreads();
+    } else {
+      Parked = ParkThread(Thread->Thread);
     }
   }
 
-  Stat.DeallocateSlot(Thread->Thread->ThreadStats);
+  Stat.DeallocateSlot(std::exchange(Thread->Thread->ThreadStats, nullptr));
 
-  HandleThreadDeletion(Thread, NeedsTLSUninstall);
+  HandleThreadDeletion(Thread, NeedsTLSUninstall, Parked);
 }
 
 void ThreadManager::StopThread(FEX::HLE::ThreadStateObject* Thread) {
   SignalDelegation->SignalThread(Thread->Thread, SignalEvent::Stop);
 }
 
-void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall) {
+void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall, ParkedThread* Parked) {
   if (Thread->ExecutionThread) {
     if (Thread->ExecutionThread->IsSelf()) {
       // Nobody joins a thread that deletes itself, so pthreads must free it.
@@ -339,17 +411,17 @@ void ThreadManager::HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bo
   const bool ShouldDecrementIdle =
     FEXCore::Utils::ThreadManager::ShouldDecrementIdleOnThreadDeletion(Thread->ThreadSleeping.load(std::memory_order_acquire));
 
-  const auto CallRetStackInfo = Thread->GetCallRetStackInfo();
-  CTX->DestroyThread(Thread->Thread);
-
-  // Free the call-ret stack. Until DestroyThread has taken the thread off its list, replacing a code buffer clears this memory, whoever
-  // has it by then.
-  FEXCore::Allocator::munmap(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase),
-                             CallRetStackInfo.AllocationEnd - CallRetStackInfo.AllocationBase);
+  if (!Parked) {
+    DestroyThreadState(Thread->Thread);
+  }
 
   FEX::HLE::_SyscallHandler->SeccompEmulator.FreeSeccompFilters(Thread);
 
   delete Thread;
+  if (Parked) {
+    // From here on, a new thread can have it.
+    Parked->Ready.store(true, std::memory_order_release);
+  }
   if (ShouldDecrementIdle) {
     FEXCore::ScopedSignalMasker SignalMask {~0ULL};
     IdleWait.DecrementAndNotify();
@@ -536,6 +608,19 @@ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThre
     delete DeadThread;
   }
 
+  // The threads that were just ending or starting with these are gone as well.
+  for (auto& Parked : ParkedThreads) {
+    if (Parked.Thread) {
+      Parked.Thread->ThreadStats = nullptr;
+      if (Parked.Taken) {
+        // A signal for the thread that was starting with it may have left this protected, see ContextImpl::ParkThread.
+        mprotect(reinterpret_cast<void*>(&Parked.Thread->InterruptFaultPage), sizeof(Parked.Thread->InterruptFaultPage), PROT_READ | PROT_WRITE);
+      }
+      Parked.Taken = false;
+      Parked.Ready.store(true, std::memory_order_relaxed);
+    }
+  }
+
   // Remove all threads but the live thread from Threads
   Threads.clear();
 
@@ -550,7 +635,7 @@ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThre
   ThreadObject->SignalInfo.DeferredSignalFrameCount = 0;
   ThreadObject->SignalInfo.PendingSignals = 0;
   ThreadObject->SignalInfo.InSigSuspend = false;
-  mprotect(reinterpret_cast<void*>(&LiveThread->InterruptFaultPage), sizeof(LiveThread->InterruptFaultPage), PROT_READ | PROT_WRITE);
+  ThreadObject->SignalInfo.Delegator->UpdateInterruptFaultPage(ThreadObject);
 
   // Clean up dead stacks
   FEXCore::Threads::Thread::CleanupAfterFork();
@@ -573,5 +658,6 @@ ThreadManager::~ThreadManager() {
     HandleThreadDeletion(Thread);
   }
   Threads.clear();
+  DestroyParkedThreads();
 }
 } // namespace FEX::HLE

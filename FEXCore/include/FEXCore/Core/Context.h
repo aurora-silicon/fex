@@ -85,6 +85,12 @@ public:
   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
   ///< How far the stack pointer is lowered inside of the block. To leave it other than through its exits, add this again.
   FEX_DEFAULT_VISIBILITY virtual uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+  ///< If the block has guest state at this instruction that it only stores at its end: x87 and MMX registers, upper halves of YMM
+  ///< registers. Leaving it there would lose that. General purpose and XMM registers are always up to date between instructions.
+  ///< This is false for instructions that have to leave the block anyway if they change code. Those are ones that store more than 32 bytes,
+  ///< ones in front of a branch that is translated together with code from elsewhere, and ones where a later instruction can store to
+  ///< memory before the block gets to its next check for signals.
+  FEX_DEFAULT_VISIBILITY virtual bool HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
 
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
@@ -136,6 +142,27 @@ public:
   FEX_DEFAULT_VISIBILITY virtual FEXCore::Core::InternalThreadState* CreateThread(const FEXCore::Core::CPUState* NewThreadState = nullptr) = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void DestroyThread(FEXCore::Core::InternalThreadState* Thread) = 0;
+
+  /**
+   * @brief Keeps the state of a thread that ended, so that a new thread can use it. This saves setting up a JIT and its caches, and the new
+   * thread finds the code that the old one has looked up.
+   *
+   * The frontend must call InvalidateThreadCachedCodeRange for it like for any other thread, and can still give it to DestroyThread.
+   * ParkThread and UnparkThread must not run at the same time as InvalidateThreadCachedCodeRange.
+   *
+   * @return false if this state isn't worth keeping, or can't be used again. The frontend has to destroy it then.
+   */
+  FEX_DEFAULT_VISIBILITY virtual bool ParkThread(FEXCore::Core::InternalThreadState* Thread) = 0;
+
+  /**
+   * @brief Gives a parked thread the registers of a new one. Then it is like what CreateThread returns, except that the frontend's pointers
+   * in it (CallRetStackBase, FrontendPtr and ThreadStats) don't change. It stays parked until UnparkThread.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void
+  ResetParkedThread(FEXCore::Core::InternalThreadState* Thread, const FEXCore::Core::CPUState& NewThreadState) = 0;
+
+  ///< To be called before a parked thread runs.
+  FEX_DEFAULT_VISIBILITY virtual void UnparkThread(FEXCore::Core::InternalThreadState* Thread) = 0;
 #ifndef _WIN32
   // Waits for the running disk cache store and holds back the next one until ResumeAfterFork. Call it once per fork, before the first
   // LockBeforeFork: the store may need those locks, and retrying them must not let another store start. Several threads can pause at once.

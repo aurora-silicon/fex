@@ -56,7 +56,7 @@ void OpDispatchBuilder::MOVVectorNTOp(OpcodeArgs, bool IsAVX) {
 
   if (Op->Dest.IsGPR() && Size >= OpSize::i128Bit) {
     ///< MOVNTDQA load non-temporal comes from SSE4.1 and is extended by AVX/AVX2.
-    Ref SrcAddr = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.LoadData = false});
+    Ref SrcAddr = MakeSegmentAddress(Op, Op->Src[0]);
     auto Src = _VLoadNonTemporal(Size, SrcAddr, 0);
 
     if (IsAVX) {
@@ -81,7 +81,7 @@ void OpDispatchBuilder::MOVVectorNTOp(OpcodeArgs, bool IsAVX) {
       // MMX 64-bit comes from MOVNTQ
       StoreResultFPR(Op, Src, OpSize::i8Bit, MemoryAccessType::STREAM);
     } else {
-      Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+      Ref Dest = MakeSegmentAddress(Op, Op->Dest);
 
       // Single store non-temporal for larger operations.
       _VStoreNonTemporal(Size, Src, Dest, 0);
@@ -3173,7 +3173,7 @@ void OpDispatchBuilder::MOVBetweenGPR_FPR(OpcodeArgs, VectorOpType VectorType) {
       const auto DstSize = std::max(OpSize::i32Bit, OpSizeFromDst(Op));
 
       // Storing first element to memory.
-      Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+      Ref Dest = MakeSegmentAddress(Op, Op->Dest);
       _StoreMemFPR(DstSize, Dest, Src, OpSize::i8Bit);
     }
   }
@@ -3275,6 +3275,7 @@ void OpDispatchBuilder::AVXVFCMPOp(OpcodeArgs, IR::OpSize ElementSize) {
 }
 
 void OpDispatchBuilder::FXSaveOp(OpcodeArgs) {
+  LeaveBlockAtOnce();
   Ref Mem = MakeSegmentAddress(Op, Op->Dest);
 
   SaveX87State(Op, Mem);
@@ -3300,6 +3301,8 @@ void OpDispatchBuilder::XSaveOpImpl(OpcodeArgs) {
   //       for features that are in the lower 32 bits, so EAX only is sufficient.
   const auto OpSize = GetGPROpSize();
 
+  // This doesn't need LeaveBlockAtOnce. All stores are in IR blocks that begin in here. The jumps to them have written earlier state to the
+  // context, and the first store in each marks the instruction again, without PendingState.
   const auto StoreIfFlagSet = [this, OpSize](uint32_t BitIndex, auto fn, uint32_t FieldSize = 1) {
     Ref Mask = LoadGPRRegister(X86State::REG_RAX);
     Ref BitFlag = _Bfe(OpSize, FieldSize, BitIndex, Mask);
@@ -4060,8 +4063,213 @@ Ref OpDispatchBuilder::PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
   return _VAddP(Size, OpSize::i32Bit, Lower, Upper);
 }
 
+bool OpDispatchBuilder::RemoveOverwrittenStore(Ref Value, int32_t XMM) {
+  if (Value->GetUses() != 1) {
+    return false;
+  }
+
+  constexpr uint32_t MaxNodes = 128;
+  const Ref End = GetWriteCursor();
+  Ref Store {};
+  Ref Node = Value;
+  for (uint32_t i = 0; Node != End; ++i) {
+    if (i == MaxNodes || Node->Header.Next.IsInvalid()) {
+      return false;
+    }
+    Node = UnwrapNode(Node->Header.Next);
+    const auto* Header = GetOpHeader(WrapNode(Node));
+
+    switch (Header->Op) {
+    // These are marked as having side effects, but they don't emit code.
+    case OP_GUESTOPCODE:
+    case OP_INLINECONSTANT: break;
+    case OP_STOREREGISTER:
+      if (Node->Reg == PhysicalRegister(RegClass::FPRFixed, XMM).Raw) {
+        if (Header->C<IR::IROp_StoreRegister>()->Value != WrapNode(Value)) {
+          return false;
+        }
+        Store = Node;
+      }
+      break;
+    case OP_LOADREGISTER: {
+      // The number of uses doesn't matter. The register cache can hold the load as the upper half of a YMM register or as an MMX register,
+      // and it only stores those at the end of the block.
+      const auto* Load = Header->C<IR::IROp_LoadRegister>();
+      if (Store && Load->Class == RegClass::FPR && Load->Reg == static_cast<uint32_t>(XMM)) {
+        return false;
+      }
+      break;
+    }
+    // These read guest memory, so a signal frame could show the register.
+    case OP_VBROADCASTFROMMEM:
+    case OP_LOADMEMX87SVEOPTPREDICATE: return false;
+    default:
+      if (IR::HasSideEffects(Header->Op)) {
+        return false;
+      }
+      break;
+    }
+  }
+
+  if (!Store) {
+    return false;
+  }
+  if (Store == End) {
+    SetWriteCursor(UnwrapNode(Store->Header.Previous));
+  }
+  Remove(Store);
+  return true;
+}
+
+bool OpDispatchBuilder::HasManyDotProducts(OpcodeArgs, int32_t Bytes, int32_t Words, uint32_t HasProducts) const {
+  // An inlined function isn't part of the guest block.
+  if (GuestBlock.empty() || Op < &GuestBlock.front() || Op > &GuestBlock.back()) {
+    return false;
+  }
+
+  // The check takes about as long as it saves in two uses.
+  constexpr uint32_t MinUses = 3;
+  constexpr size_t MaxDistance = 256;
+  const auto XMM = [](const X86Tables::DecodedOperand& Operand) {
+    return VectorOperandIndex(Operand) - FPR0Index;
+  };
+  const auto Following = GuestBlock.subspan(Op - &GuestBlock.front());
+  uint32_t Uses {};
+  for (const auto& Inst : Following.first(std::min(Following.size(), MaxDistance))) {
+    if (!Inst.TableInfo) {
+      continue;
+    }
+    const auto Handler = Inst.TableInfo->OpcodeDispatcher.OpDispatch;
+    const bool IsVEX = Handler == &OpDispatchBuilder::AVX128_VPMADDWD || Handler == &OpDispatchBuilder::AVX128_VPMADDUBSW;
+    const int32_t Dest = XMM(Inst.Dest);
+    const int32_t Src1 = IsVEX ? XMM(Inst.Src[0]) : Dest;
+    const int32_t Src2 = XMM(Inst.Src[IsVEX ? 1 : 0]);
+
+    bool WritesProducts = false;
+    if (Handler == &OpDispatchBuilder::PMADDWD || Handler == &OpDispatchBuilder::AVX128_VPMADDWD) {
+      const int32_t Products = Src2 == Words ? Src1 : Src1 == Words ? Src2 : -1;
+      if (Products >= 0 && Products == Dest && ((HasProducts >> Products) & 1) != 0 && ++Uses == MinUses) {
+        return true;
+      }
+    } else if (Handler == &OpDispatchBuilder::PMADDUBSW || Handler == &OpDispatchBuilder::AVX128_VPMADDUBSW) {
+      WritesProducts = Src2 == Bytes;
+    }
+
+    if (Dest >= 0) {
+      if (Dest == Bytes || Dest == Words) {
+        return false;
+      }
+      HasProducts = (HasProducts & ~(1U << Dest)) | (uint32_t(WritesProducts) << Dest);
+    }
+  }
+  return false;
+}
+
+OpDispatchBuilder::ProductOperands OpDispatchBuilder::GetProductOperands(Ref ProductSum) {
+  if (Ref Even = GetArgIfOp(ProductSum, OP_VMADDUBS, 1)) {
+    return {.Vector = GetArgIfOp(ProductSum, OP_VMADDUBS, 0), .Bytes = Even, .Part = VectorPart::EvenS8Extended};
+  }
+  Ref Odd = GetArgIfOp(ProductSum, OP_VSQRDMLAH, 2);
+  return {.Vector = GetArgIfOp(GetArgIfOp(Odd, OP_VMUL, 0), OP_VUSHRI, 0), .Bytes = GetArgIfOp(Odd, OP_VMUL, 1), .Part = VectorPart::OddS8};
+}
+
+bool OpDispatchBuilder::PMADDWDAsDotProduct(OpcodeArgs, const X86Tables::DecodedOperand& Products, const X86Tables::DecodedOperand& Words,
+                                            bool Is256Bit, RefPair* Result) {
+  const int32_t ProductsIndex = VectorOperandIndex(Products);
+  const int32_t WordsIndex = VectorOperandIndex(Words);
+  if (!CTX->HostFeatures.SupportsI8MM || WordsIndex < 0 || WordsIndex == ProductsIndex || VectorOperandIndex(Op->Dest) != ProductsIndex ||
+      !FindVectorPart(ProductsIndex, VectorPart::ProductSum)) {
+    return false;
+  }
+
+  constexpr int32_t HighOffset = AVXHigh0Index - FPR0Index;
+  const uint32_t Halves = Is256Bit ? 2 : 1;
+
+  // The upper half of the result of PMADDUBSW is only stored at the end of the block, so it has no uses yet unless an instruction read it.
+  std::array<ProductOperands, 2> Operands {};
+  for (uint32_t i = 0; i < Halves; ++i) {
+    Ref ProductSum = FindVectorPart(ProductsIndex + i * HighOffset, VectorPart::ProductSum);
+    Operands[i] = GetProductOperands(ProductSum);
+    if (!Operands[i].Vector || !Operands[i].Bytes || (i == 1 && ProductSum->GetUses() != 0)) {
+      return false;
+    }
+  }
+  // The register with the signed bytes must not have changed since.
+  const auto IsBytes = [&](const ProductOperands& Product, int32_t Index) {
+    return Product.Bytes && FindVectorPart(Index, Product.Part) == Product.Bytes;
+  };
+  int32_t BytesIndex = FPR0Index;
+  while (!IsBytes(Operands[0], BytesIndex) || (Is256Bit && !IsBytes(Operands[1], BytesIndex + HighOffset))) {
+    if (++BytesIndex > FPR15Index) {
+      return false;
+    }
+  }
+
+  // Once per block and register, check if a pair of products could saturate and if all words are one.
+  const auto IsMissing = [&](int32_t Index, uint32_t Half, VectorPart Part) {
+    return Half < Halves && !FindVectorPart(Index + Half * HighOffset, Part);
+  };
+  const std::array<bool, 2> CheckWords {IsMissing(WordsIndex, 0, VectorPart::NotOnes), IsMissing(WordsIndex, 1, VectorPart::NotOnes)};
+  if (IsMissing(BytesIndex, 0, VectorPart::MaySaturate) || IsMissing(BytesIndex, 1, VectorPart::MaySaturate) || CheckWords[0] || CheckWords[1]) {
+    uint32_t HasProducts {};
+    for (int32_t Index = FPR0Index; Index <= FPR15Index; ++Index) {
+      HasProducts |= uint32_t(IsBytes(GetProductOperands(FindVectorPart(Index, VectorPart::ProductSum)), BytesIndex)) << (Index - FPR0Index);
+    }
+    if (!HasManyDotProducts(Op, BytesIndex - FPR0Index, WordsIndex - FPR0Index, HasProducts)) {
+      return false;
+    }
+  }
+
+  // Nothing is emitted before this, and it is the last condition.
+  if (!RemoveOverwrittenStore(FindVectorPart(ProductsIndex, VectorPart::ProductSum), ProductsIndex - FPR0Index)) {
+    return false;
+  }
+
+  CheckPMADDUBSWSaturation(BytesIndex, Is256Bit);
+
+  const auto Size = OpSize::i128Bit;
+  const auto Load = [&](int32_t Index, uint32_t Half) {
+    return AVX128_LoadXMMRegister(Index - FPR0Index, Half != 0);
+  };
+  if (CheckWords[0] || CheckWords[1]) {
+    Ref Ones = _VectorImm(Size, OpSize::i16Bit, 1);
+    Ref Difference {};
+    for (uint32_t i = 0; i < Halves; ++i) {
+      if (CheckWords[i]) {
+        Ref Half = _VXor(Size, Load(WordsIndex, i), Ones);
+        Difference = Difference ? _VOr(Size, Difference, Half) : Half;
+      }
+    }
+    Ref NotOnes = _VExtractToGPR(Size, OpSize::i32Bit, _VUMaxV(Size, OpSize::i32Bit, Difference), 0);
+    for (uint32_t i = 0; i < Halves; ++i) {
+      if (CheckWords[i]) {
+        SetVectorPart(WordsIndex + i * HighOffset, VectorPart::NotOnes, NotOnes);
+      }
+    }
+  }
+
+  std::array<Ref, 2> Results {};
+  for (uint32_t i = 0; i < Halves; ++i) {
+    Ref MaySaturate = FindVectorPart(BytesIndex + i * HighOffset, VectorPart::MaySaturate);
+    Ref NotOnes = FindVectorPart(WordsIndex + i * HighOffset, VectorPart::NotOnes);
+    // Both halves of a YMM register and most instructions of a loop use the same pair of checks.
+    if (DotProductCheck.MaySaturate != MaySaturate || DotProductCheck.NotOnes != NotOnes) {
+      DotProductCheck = {MaySaturate, NotOnes, _Or(OpSize::i32Bit, MaySaturate, NotOnes)};
+    }
+    Results[i] = _VMAddUBSWD(Operands[i].Vector, Load(BytesIndex, i), Load(WordsIndex, i), DotProductCheck.Either);
+  }
+  *Result = {.Low = Results[0], .High = Results[1]};
+  return true;
+}
+
 void OpDispatchBuilder::PMADDWD(OpcodeArgs) {
   const auto Size = OpSizeFromSrc(Op);
+
+  RefPair DotProduct {};
+  if (Size == OpSize::i128Bit && PMADDWDAsDotProduct(Op, Op->Dest, Op->Src[0], false, &DotProduct)) {
+    StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, DotProduct.Low);
+    return;
+  }
 
   Ref Src1 = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
@@ -4078,6 +4286,66 @@ void OpDispatchBuilder::VPMADDWDOp(OpcodeArgs) {
 
   Ref Result = PMADDWDOpImpl(Size, Src1, Src2);
   StoreResultFPR(Op, Result);
+}
+
+void OpDispatchBuilder::CheckPMADDUBSWSaturation(int32_t LowIndex, bool CheckHigh) {
+  constexpr int32_t HighOffset = AVXHigh0Index - FPR0Index;
+  const auto Size = OpSize::i128Bit;
+  const std::array<bool, 2> Needed {!FindVectorPart(LowIndex, VectorPart::MaySaturate),
+                                    CheckHigh && !FindVectorPart(LowIndex + HighOffset, VectorPart::MaySaturate)};
+
+  // A pair can't saturate if the sum of its magnitudes is at most 128, as 255 * 128 < 32768. No sum is above 256.
+  Ref Sums {};
+  for (uint32_t i = 0; i < Needed.size(); ++i) {
+    if (Needed[i]) {
+      Ref Half = _VUAddLP(Size, OpSize::i8Bit, _VAbs(Size, OpSize::i8Bit, AVX128_LoadXMMRegister(LowIndex - FPR0Index, i != 0)));
+      Sums = Sums ? _VUMax(Size, OpSize::i16Bit, Sums, Half) : Half;
+    }
+  }
+  if (!Sums) {
+    return;
+  }
+  Ref MaxSum = _VExtractToGPR(Size, OpSize::i16Bit, _VUMaxV(Size, OpSize::i16Bit, Sums), 0);
+  Ref MaySaturate = _Lshr(OpSize::i32Bit, Add(OpSize::i32Bit, MaxSum, 127), Constant(8));
+  for (uint32_t i = 0; i < Needed.size(); ++i) {
+    if (Needed[i]) {
+      SetVectorPart(LowIndex + i * HighOffset, VectorPart::MaySaturate, MaySaturate);
+    }
+  }
+}
+
+void OpDispatchBuilder::CheckPMADDUBSWCoefficients(OpcodeArgs, const X86Tables::DecodedOperand& Coefficients, bool Is256Bit) {
+  const int32_t LowIndex = VectorOperandIndex(Coefficients);
+  if (LowIndex < 0 || (FindVectorPart(LowIndex, VectorPart::MaySaturate) &&
+                       (!Is256Bit || FindVectorPart(VectorOperandIndex(Coefficients, true), VectorPart::MaySaturate)))) {
+    return;
+  }
+
+  // An inlined function isn't part of the guest block.
+  if (GuestBlock.empty() || Op < &GuestBlock.front() || Op > &GuestBlock.back()) {
+    return;
+  }
+
+  // The check and the split take about as long as they save in three uses. So look for at least four before the next write.
+  constexpr uint32_t MinUses = 4;
+  constexpr size_t MaxDistance = 256;
+  const auto IsCoefficients = [&](const X86Tables::DecodedOperand& Operand) {
+    return Operand.IsGPR() && Operand.Data.GPR.GPR == Coefficients.Data.GPR.GPR;
+  };
+  const size_t CoefficientsSrc = &Coefficients - Op->Src;
+  const auto Following = GuestBlock.subspan(Op - &GuestBlock.front());
+  uint32_t Uses {};
+  for (const auto& Inst : Following.first(std::min(Following.size(), MaxDistance))) {
+    if (Inst.TableInfo == Op->TableInfo && IsCoefficients(Inst.Src[CoefficientsSrc])) {
+      ++Uses;
+    }
+    if (Uses == MinUses || IsCoefficients(Inst.Dest)) {
+      break;
+    }
+  }
+  if (Uses == MinUses) {
+    CheckPMADDUBSWSaturation(LowIndex, Is256Bit);
+  }
 }
 
 Ref OpDispatchBuilder::PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index) {
@@ -4105,6 +4373,17 @@ Ref OpDispatchBuilder::PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int3
     // Src1 is unsigned and Src2 signed. Multiply the odd and the even bytes on their own. Then both products are already in the
     // 16-bit lane that the saturating add needs, and no unzip is necessary.
     const auto Half = OpSize::i16Bit;
+
+    if (Ref MaySaturate = FindVectorPart(Src2Index, VectorPart::MaySaturate)) {
+      const auto Shifted = [&] {
+        return GetVectorPart(Src2Index, VectorPart::EvenS8, [&] { return _VShlI(Size, Half, Src2, 8); });
+      };
+      Ref Even = GetVectorPart(Src2Index, VectorPart::EvenS8Extended, [&] { return _VSShrI(Size, Half, Shifted(), 8); });
+      Ref OddMinusEven =
+        GetVectorPart(Src2Index, VectorPart::OddMinusEvenS8, [&] { return _VSub(Size, Half, _VSShrI(Size, Half, Src2, 8), Shifted()); });
+      return _VMAddUBS(Src1, Even, OddMinusEven, MaySaturate);
+    }
+
     Ref OddU8 = GetVectorPart(Src1Index, VectorPart::OddU8, [&] { return _VUShrI(Size, Half, Src1, 8); });
     Ref OddS8 = GetVectorPart(Src2Index, VectorPart::OddS8, [&] { return _VSShrI(Size, Half, Src2, 8); });
     Ref EvenU8 = GetVectorPart(Src1Index, VectorPart::EvenU8, [&] { return _VUShrI(Size, Half, _VShlI(Size, Half, Src1, 8), 1); });
@@ -4141,8 +4420,12 @@ void OpDispatchBuilder::PMADDUBSW(OpcodeArgs) {
   Ref Src1 = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
+  if (Size == OpSize::i128Bit) {
+    CheckPMADDUBSWCoefficients(Op, Op->Src[0], false);
+  }
   Ref Result = PMADDUBSWOpImpl(Size, Src1, Src2, VectorOperandIndex(Op->Dest), VectorOperandIndex(Op->Src[0]));
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
+  SetProductSum(Op->Dest, false);
 }
 
 void OpDispatchBuilder::VPMADDUBSWOp(OpcodeArgs) {
@@ -4800,9 +5083,9 @@ void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSiz
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
-  // Mask register is encoded within bits [7:4] of the selector
+  // Mask register is encoded within bits [7:4] of the selector. 32-bit code has only eight registers, and the CPU ignores bit 7.
   const auto Src3Selector = Op->Src[2].Literal();
-  Ref Mask = LoadXMMRegister((Src3Selector >> 4) & 0b1111);
+  Ref Mask = LoadXMMRegister((Src3Selector >> 4) & (Is64BitMode ? 0b1111 : 0b111));
 
   Ref Shifted = _VSShrI(SrcSize, ElementSize, Mask, ElementSizeBits - 1);
   Ref Result = _VBSL(SrcSize, Shifted, Src2, Src1);
@@ -6350,6 +6633,12 @@ OpDispatchBuilder::RefVSIB OpDispatchBuilder::LoadVSIB(const X86Tables::DecodedO
     }
   } else {
     A.Displacement = static_cast<int32_t>(Operand.Data.SIB.Offset);
+  }
+
+  // The segment base can be a part of the base address, because the order of the additions doesn't matter.
+  // TODO: It does with the address size prefix, because the gather operations truncate the whole sum, and not only what comes before the segment.
+  if (Ref Segment = GetSegment(Op->Flags)) {
+    A.BaseAddr = A.BaseAddr ? Add(OpSize::i64Bit, A.BaseAddr, Segment) : Segment;
   }
 
   return A;

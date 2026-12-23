@@ -48,6 +48,7 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/CallRetStackLayout.h>
 #include <FEXCore/Utils/Event.h>
 #include <FEXCore/Utils/File.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -196,12 +197,21 @@ ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEX
     }
   }
 
-  if (i != 0 && InlineTail->OffsetToCarryNotInverted != 0) {
+  auto GetBit = [&](uint32_t OffsetToBits) {
+    if (i == 0 || OffsetToBits == 0) {
+      return false;
+    }
     const uint32_t Entry = i - 1;
-    const auto Bits = reinterpret_cast<const uint8_t*>(Tail + InlineTail->OffsetToCarryNotInverted);
-    Info.CarryInverted = !((Bits[Entry / 8] >> (Entry % 8)) & 1);
-  }
+    const auto Bits = reinterpret_cast<const uint8_t*>(Tail + OffsetToBits);
+    return ((Bits[Entry / 8] >> (Entry % 8)) & 1) != 0;
+  };
+  Info.CarryInverted = !GetBit(InlineTail->OffsetToCarryNotInverted);
+  Info.PendingState = GetBit(InlineTail->OffsetToPendingState);
   return Info;
+}
+
+bool ContextImpl::HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  return GetGuestInstructionFromHostPC(Thread, HostPC).PendingState;
 }
 
 uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
@@ -471,9 +481,6 @@ void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread)
   Thread->FrontendDecoder = fextl::make_unique<FEXCore::Frontend::Decoder>(Thread);
   Thread->PassManager = fextl::make_unique<FEXCore::IR::PassManager>(this);
 
-  Thread->CurrentFrame->State.L1Pointer = Thread->LookupCache->GetL1Pointer();
-  Thread->CurrentFrame->State.L1Mask = Thread->LookupCache->GetScaledL1PointerMask();
-
   Thread->CurrentFrame->Pointers.L2Pointer = Thread->LookupCache->GetPagePointer();
 
   Dispatcher->InitThreadPointers(Thread);
@@ -484,6 +491,14 @@ void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread)
   // We finalize *after* the CPU backend is initialized, as the CPU backend will
   // provide necessary register information to the register allocation pass.
   Thread->PassManager->Finalize();
+}
+
+// What the state of a new thread doesn't have from its creator
+static void InitializeThreadState(FEXCore::Core::InternalThreadState* Thread) {
+  auto& State = Thread->CurrentFrame->State;
+  State.L1Pointer = Thread->LookupCache->GetL1Pointer();
+  State.L1Mask = Thread->LookupCache->GetScaledL1PointerMask();
+  State.DeferredSignalRefCount.Store(0);
 }
 
 FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Core::CPUState* NewThreadState) {
@@ -501,8 +516,7 @@ FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Cor
   Thread->CurrentFrame->Thread = Thread;
 
   InitializeCompiler(Thread);
-
-  Thread->CurrentFrame->State.DeferredSignalRefCount.Store(0);
+  InitializeThreadState(Thread);
 
   {
     std::lock_guard lk(ThreadListLock);
@@ -530,6 +544,84 @@ void ContextImpl::DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
   delete Thread;
 }
 
+// SeenCodeDrops of a parked thread whose caches lead to code that is gone. CodeDrops never gets there, so UnparkThread empties them.
+static constexpr uint64_t STALE_CACHES = ~0ULL;
+
+// Frees the memory of a call-return stack that has been deep. It is up to 1 MB, and a new thread rarely needs it.
+// The stack grows down without gaps, so its entries at one depth tell whether it got there, and other threads don't pay for a system call.
+// Calls without a known return address push zeros, so this looks at a few entries.
+static void TrimCallRetStack(FEXCore::Core::InternalThreadState* Thread) {
+  constexpr size_t MaxKept = 64 * 1024;
+  constexpr size_t EntriesToCheck = 4;
+
+  const auto Layout =
+    FEXCore::Utils::ComputeCallRetStackLayoutFromBase(reinterpret_cast<uint64_t>(Thread->CallRetStackBase), Allocator::GetHostPageSize());
+  const auto Entries = reinterpret_cast<const uint64_t*>(Layout.DefaultLocation - MaxKept);
+  if (std::any_of(Entries, Entries + EntriesToCheck * 2, [](uint64_t Value) { return Value != 0; })) {
+    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+  }
+}
+
+bool ContextImpl::ParkThread(FEXCore::Core::InternalThreadState* Thread) {
+  // If the thread ended in a signal handler, it can still hold code buffers for the code that the signal interrupted.
+  if (Thread->CurrentFrame->SignalHandlerRefCounter != 0 || !Thread->LookupCache->IsSmall()) {
+    return false;
+  }
+
+  TrimCallRetStack(Thread);
+
+  {
+    std::shared_lock lk(CodeInvalidationMutex);
+    if (Thread->CPUBackend->ReleaseOldCodeBuffers()) {
+      Thread->CurrentFrame->SeenCodeDrops = STALE_CACHES;
+    }
+
+    // From here on RetireOldCodeBuffers moves it to the newest code buffer.
+    std::lock_guard lk2(ThreadListLock);
+    Thread->Parked = true;
+  }
+
+  // A signal that was deferred just before the thread ended may have left this protected.
+  FEXCore::Allocator::VirtualProtect(&Thread->InterruptFaultPage, sizeof(Thread->InterruptFaultPage),
+                                     Allocator::ProtectOptions::Read | Allocator::ProtectOptions::Write);
+  return true;
+}
+
+void ContextImpl::ResetParkedThread(FEXCore::Core::InternalThreadState* Thread, const FEXCore::Core::CPUState& NewThreadState) {
+  LOGMAN_THROW_A_FMT(Thread->Parked, "Only a parked thread can be reset");
+  auto Frame = Thread->CurrentFrame;
+  memcpy(&Frame->State, &NewThreadState, sizeof(FEXCore::Core::CPUState));
+  InitializeThreadState(Thread);
+
+  // The rest of what changes while a thread runs. Frame->Pointers is the same for all threads, except for the L2 cache, which stays.
+  // UnparkThread needs SeenCodeDrops.
+  Frame->ReturningStackLocation = 0;
+  Frame->InSyscallInfo = 0;
+  Frame->SynchronousFaultData = {};
+  Frame->SignalHandlerRefCounter = 0;
+  Frame->HasSeccompFilter = 0;
+  Frame->AFPActive = 0;
+#ifdef _WIN32
+  Frame->SuspendDoorbell = 0;
+#else
+  Frame->SUDMode = 0;
+  Frame->SUDOffset = 0;
+  Frame->SUDLength = 0;
+#endif
+  Frame->L1VictimOffset = 0;
+  Thread->ExclusiveStore = {};
+}
+
+void ContextImpl::UnparkThread(FEXCore::Core::InternalThreadState* Thread) {
+  {
+    std::lock_guard lk(ThreadListLock);
+    Thread->Parked = false;
+  }
+
+  // The old thread can have been in dropped code when it ended, so its caches can lead there again. The caches of a new thread never do.
+  SerializeThread(Thread, Thread->CurrentFrame->SeenCodeDrops);
+}
+
 #ifndef _WIN32
 void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread, bool Child) {
   Allocator::UnlockAfterFork(LiveThread, Child);
@@ -542,6 +634,8 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
 
   Profiler::PostForkAction(Child);
   if (Child) {
+    // A child is a process of its own, and mostly a short one.
+    NumCountedUnits.store(0, std::memory_order_relaxed);
     if (CodeMapWriter) {
       CodeMapWriter->ResetAfterFork();
     }
@@ -555,8 +649,7 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     (void)CodeBufferRetirer.release();
     CustomIRMutex.StealAndDropActiveLocks();
     ThreadListLock.StealAndDropActiveLocks();
-    ThreadList.clear();
-    ThreadList.emplace_back(LiveThread);
+    std::erase_if(ThreadList, [LiveThread](const auto* Thread) { return Thread != LiveThread && !Thread->Parked; });
   } else {
     CustomIRMutex.unlock();
     ThreadListLock.unlock();
@@ -653,8 +746,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
   bool HasCustomIR {};
 
-  const bool WantsDiskCachePatching = (DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache()) &&
-                                      (Thread->FrontendDecoder->IsCurrentBlockFileBacked() || DiskCache.IsAnonCachingEnabled());
+  const auto Kind = Thread->FrontendDecoder->GetUnitKind();
+  const bool Counted = Kind == Frontend::Decoder::UnitKind::Counted;
+  Thread->OpDispatcher->SetMultiblock(Config.Multiblock && !Counted);
+
+  const bool WantsDiskCachePatching = DiskCache.CanHaveBlock(Thread->FrontendDecoder->IsCurrentBlockFileBacked());
 
   if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
     std::shared_lock lk(CustomIRMutex);
@@ -678,8 +774,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
       const auto& CodeBlocks = BlockInfo->Blocks;
 
+      // Everything from here on relies on the unit starting with the block at GuestRIP. If that is missing, there must be no code instead
+      // of code made from something that isn't there.
+      if (CodeBlocks.empty() || CodeBlocks.front().Entry != GuestRIP) [[unlikely]] {
+        LogMan::Msg::EFmt("The unit for {:#x} has no block at its start", GuestRIP);
+        Thread->FrontendDecoder->DelayedDisownBuffer();
+        Thread->OpDispatcher->DelayedDisownBuffer();
+        return {std::nullopt, 0, 0, 0, 0};
+      }
+
       Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
-                                          AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
+                                          AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP, Counted);
 
       const auto GPRSize = Thread->OpDispatcher->GetGPROpSize();
 
@@ -721,6 +826,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
       // Reset any block-specific state
       Thread->OpDispatcher->StartNewBlock();
+      Thread->OpDispatcher->SetGuestBlock({Block.DecodedInstructions, Block.NumInstructions});
 
       const uint64_t InstsInBlock = Block.NumInstructions;
       if (InstsInBlock == 0) {
@@ -736,7 +842,6 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       // changes at the next range. Serializing instructions end the block, so there is always a new range behind them.
       // The range grows as instructions are dispatched, so its check is patched with the size and CRC as it goes.
       IR::IROp_ValidateCode* InlineCheck {};
-      IR::IROp_Constant* InlineCheckCRC {};
 
       uint64_t BlockInstructionsLength {};
       for (size_t i = 0; i < InstsInBlock; ++i) {
@@ -776,58 +881,34 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // Pending APFLG PF/AF may stay out of NZCV across an instruction that
         // cannot fault or leave the block; anything else sees them in NZCV.
         const bool SideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
-        Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
-
-        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects);
-
         const uint8_t ValidateSize = DecodedInfo->ValidateSize;
         const bool CheckInstruction = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection;
+        const bool NewCheck = CheckInstruction && ValidateSize != 0 && !InlineCheck;
+        if (NewCheck) {
+          Thread->OpDispatcher->StoreStateForCodeCheck();
+        } else {
+          Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
+        }
+
+        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects || NewCheck,
+                                                    InstAddress <= BlockInfo->LastFoldedBranch);
+
         auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
         if (CheckInstruction && ValidateSize != 0 && InlineCheck) {
           // Covered by the open range
-          InlineCheckCRC->Constant = FEXCore::Utils::crc32_append(
-            InlineCheckCRC->Constant, FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr), ValidateSize);
+          InlineCheck->CRC = FEXCore::Utils::crc32_append(
+            InlineCheck->CRC, FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr), ValidateSize);
           InlineCheck->CodeLength += ValidateSize;
-        } else if (CheckInstruction && ValidateSize != 0) {
-          auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
-
-          auto Value = FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr);
-          IR::Ref CRC {};
-          if (Block.ForceFullSMCDetection) {
-            // Not pooled, as its value changes with the range.
-            auto Constant = Thread->OpDispatcher->_Constant(Value);
-            InlineCheckCRC = Constant.first;
-            CRC = Constant;
-          } else if (WantsDiskCachePatching) {
-            CRC = Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, ValidateSize);
-          } else {
-            CRC = Thread->OpDispatcher->Constant(Value);
+        } else if (NewCheck) {
+          const uint32_t CRC = FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr);
+          IR::Ref PatchableCRC = Thread->OpDispatcher->Invalid();
+          if (!Block.ForceFullSMCDetection && WantsDiskCachePatching) {
+            PatchableCRC = Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, CRC, (int64_t)ExistingCodePtr, ValidateSize);
           }
-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, ValidateSize);
+          auto Check = Thread->OpDispatcher->_ValidateCode(InstAddress - GuestRIP, ValidateSize, CRC, PatchableCRC);
           if (Block.ForceFullSMCDetection) {
-            InlineCheck = CodeChanged.first;
+            InlineCheck = Check.first;
           }
-
-          auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
-
-          auto CurrentBlock = Thread->OpDispatcher->GetCurrentBlock();
-          auto CodeWasChangedBlock = Thread->OpDispatcher->CreateNewCodeBlockAtEnd();
-          Thread->OpDispatcher->SetTrueJumpTarget(InvalidateCodeCond, CodeWasChangedBlock);
-
-          Thread->OpDispatcher->SetCurrentCodeBlock(CodeWasChangedBlock);
-          Thread->OpDispatcher->StartNewBlock();
-
-          // Generate a relocatable entry for invalidation purposes.
-          auto EntryToInvalidate = Thread->OpDispatcher->_EntrypointOffset(GPRSize, 0);
-          auto NewRIP = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
-          // Invalidate and exit the function
-          Thread->OpDispatcher->_ThreadRemoveCodeEntry(EntryToInvalidate, NewRIP);
-
-          auto NextOpBlock = Thread->OpDispatcher->CreateNewCodeBlockAfter(CurrentBlock);
-
-          Thread->OpDispatcher->SetFalseJumpTarget(InvalidateCodeCond, NextOpBlock);
-          Thread->OpDispatcher->SetCurrentCodeBlock(NextOpBlock);
-          Thread->OpDispatcher->StartNewBlock();
         }
 
         if (TableInfo && TableInfo->OpcodeDispatcher.OpDispatch) {
@@ -928,7 +1009,6 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               // all checked.
               if (Thread->OpDispatcher->CodeMayHaveChanged() || ValidateSize != DecodedInfo->InstSize) {
                 InlineCheck = nullptr;
-                InlineCheckCRC = nullptr;
               }
 
               if (BlockInForceTSOValidRange) {
@@ -994,12 +1074,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       if (RetryWithoutTinyLeafInline) {
         const bool Protect = Thread->FrontendDecoder->IsProtectingCodePages();
         const bool FileBacked = Thread->FrontendDecoder->IsCurrentBlockFileBacked();
+        const auto SecondEntry = Thread->FrontendDecoder->GetSecondEntry();
         Thread->FrontendDecoder->DelayedDisownBuffer();
         Thread->OpDispatcher->DelayedDisownBuffer();
         Thread->OpDispatcher->ResetWorkingList();
         TotalInstructions = 0;
         TotalInstructionsLength = 0;
-        Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, Protect, FileBacked);
+        Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, Protect, FileBacked, Kind, SecondEntry);
         Thread->FrontendDecoder->SetAllowTinyLeafInlining(false);
         continue;
       }
@@ -1026,7 +1107,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   }
 
   // Run the passmanager over the IR from the dispatcher
-  Thread->PassManager->Run(IREmitter);
+  Thread->PassManager->Run(IREmitter, Counted);
 
   // Debug
   if (ShouldDump) {
@@ -1067,7 +1148,10 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   // We could lock CodeBufferWriteMutex earlier to prevent this from happening,
   // but this would increase lock contention. Redundant frontend runs aren't
   // as expensive and are easily reverted.
-  if (MaxInst != 1) {
+  // The two steps hardly need this, as EntryCompileLocks lets one thread at a time translate a block or a function. Which function that is
+  // can change while a thread waits, and then two of them may translate the same one. Either unit is right.
+  const auto Kind = Thread->FrontendDecoder->GetUnitKind();
+  if (MaxInst != 1 && Kind == Frontend::Decoder::UnitKind::Whole) {
     if (auto Block = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
       // Raced to compile, release the OpDispatcher IR.
       Thread->OpDispatcher->DelayedDisownBuffer();
@@ -1081,12 +1165,13 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
     }
   }
 
-  auto DebugData = fextl::make_unique<FEXCore::Core::DebugData>();
+  auto& DebugData = Thread->CPUBackend->GetDebugData();
 
   // If the trap flag is set we generate single instruction blocks that each check to generate a single step exception.
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
 
-  auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, DebugData.get(), TFSet);
+  auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, &DebugData, TFSet,
+                                                      Kind == Frontend::Decoder::UnitKind::Counted ? Config.HotCount() : 0);
 
   // Release the IR
   Thread->OpDispatcher->DelayedDisownBuffer();
@@ -1095,7 +1180,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   Thread->OpDispatcher->ValidateDisownedOrFree();
   return {
     .CompiledCode = std::move(CompiledCode),
-    .DebugData = std::move(DebugData),
+    .DebugData = &DebugData,
     .StartAddr = StartAddr,
     .Length = Length,
     .NeedsAddGuestCodeRanges = NeedsAddGuestCodeRanges,
@@ -1116,8 +1201,20 @@ uintptr_t ContextImpl::CompleteNoFPDeferredWakes(FEXCore::Core::CpuStateFrame* F
 }
 #endif
 
+uintptr_t ContextImpl::CompileHotBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
+  return CompileUnit(Frame, GuestRIP, 0, CompileReason::Hot);
+}
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
-  const auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst);
+  return CompileUnit(Frame, GuestRIP, MaxInst, CompileReason::Miss);
+}
+
+uintptr_t ContextImpl::CompileUnit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason) {
+  auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, Reason, false);
+  if (!HostCode && Reason != CompileReason::Request) {
+    // The unit of the function got too long before it came to this code.
+    HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, Reason, true);
+  }
 
   // If a compile (in this or any other thread) started a new CodeBuffer generation, have the older ones retired, so that their
   // memory can be released as soon as every thread has left them. Only one thread needs to ask per generation switch.
@@ -1128,7 +1225,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   return HostCode;
 }
 
-uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+uintptr_t
+ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason, bool Alone) {
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.
     // Force MaxInst to only be one in this case.
@@ -1151,18 +1249,49 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   Thread->CPUBackend->LeaveRetiredCodeBuffer();
   Thread->LookupCache->RetargetCarriedCode();
 
-  // Is the code in the cache?
-  // The backends only check L1 and L2, not L3
-  if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
-    return HostCode;
-  }
+  const auto Find = [&]() -> uintptr_t {
+    if (Reason == CompileReason::Hot) {
+      const auto Block = Thread->LookupCache->FindSharedBlock(GuestRIP);
+      if (Block.Counted) {
+        return 0;
+      }
+      // Either another thread was faster, or the code has been invalidated. In that case it starts with the first step again.
+      Reason = CompileReason::Miss;
+      if (Block.HostCode) {
+        return Block.HostCode;
+      }
+    }
+    return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  };
 
   // Threads running the same code miss on the same entry at the same time. If they each compile it, the copies fill the code
   // buffer and the clear that follows makes all of them miss together again. So take turns, and look again when it's our turn.
+  // Mostly nobody else is at it, and then one look is enough.
   // No fork can see this held: forking takes CodeInvalidationMutex exclusively.
-  std::lock_guard EntryCompileLock(EntryCompileLocks[(GuestRIP ^ (GuestRIP >> 10) ^ (GuestRIP >> 20)) % EntryCompileLocks.size()]);
-  if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
+  // The second step translates the function, so there the threads that come from different blocks of it take turns.
+  // With enough counted units, code that is missing gets a whole unit, and that has to start with the function as well. If the start is
+  // counted, a unit from here would cut the function in two, and a loop could then go from one to the other in each iteration.
+  // The hook for Mono's back-patcher is in the unit that starts at MonoBackpatcherBlock, and has to see all of its writes. A counted unit
+  // has only one block of it, so there are no new ones once Mono is loaded.
+  const bool Counting = NumCountedUnits.load(std::memory_order_relaxed) < MaxCountedUnits && !AreMonoHacksActive();
+  const auto FindStart = [&]() {
+    const bool FromStart = !Alone && (Reason == CompileReason::Hot || (Reason == CompileReason::Miss && MaxInst == 0 && !Counting));
+    return FromStart ? Thread->LookupCache->FindFunctionStart(GuestRIP) : GuestRIP;
+  };
+  const auto LockRIP = FindStart();
+  std::unique_lock EntryCompileLock(EntryCompileLocks[(LockRIP ^ (LockRIP >> 10) ^ (LockRIP >> 20)) % EntryCompileLocks.size()], std::try_to_lock);
+
+  // Is the code in the cache?
+  // The backends only check L1 and L2, not L3
+  if (auto HostCode = Find()) {
     return HostCode;
+  }
+
+  if (!EntryCompileLock.owns_lock()) {
+    EntryCompileLock.lock();
+    if (auto HostCode = Find()) {
+      return HostCode;
+    }
   }
 
   // Blocks are carried over for every thread at once (see CarrySurvivingBlocks), so whichever thread compiles next counts them.
@@ -1178,9 +1307,21 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     }
   }
 
+  // The address that is about to run. GuestRIP is where the unit starts.
+  const uint64_t WantedRIP = GuestRIP;
+  GuestRIP = FindStart();
+
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
   const bool IsFileBacked = Region && Region->FileStartVA != 0;
-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true, IsFileBacked);
+  // Debug symbols and the code map for the offline compiler describe whole units. The disk cache stores whole units as well: the code that
+  // runs only a few times is most of what a short program runs, and the next start would have to translate it again.
+  const bool TwoSteps = Reason == CompileReason::Miss && Counting && Config.HotCount() > 0 && Config.Multiblock && MaxInst == 0 &&
+                        !Config.GDBSymbols() && !CodeMapWriter && !DiskCache.CanHaveBlock(IsFileBacked);
+  const auto Kind = Reason == CompileReason::Hot || WantedRIP != GuestRIP ? Frontend::Decoder::UnitKind::Hot :
+                    TwoSteps                                              ? Frontend::Decoder::UnitKind::Counted :
+                                                                            Frontend::Decoder::UnitKind::Whole;
+  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true, IsFileBacked, Kind,
+                                                          WantedRIP != GuestRIP ? WantedRIP : 0);
   std::optional<DiskCache::CodeHitData> Hit;
   std::optional<uint64_t> DiskCacheGuestCodeKey;
   {
@@ -1202,7 +1343,7 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
           for (size_t i = 0; i < Hit->EntryPointRIPs.size(); i++) {
             void* HostAddr = LoadedCode.BlockBegin + Hit->EntryPointHostOffsets[i];
             Thread->LookupCache->Shared->AddBlockMapping(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, WriteLock, BlockBegin);
-            if (Hit->EntryPointRIPs[i] == GuestRIP) {
+            if (Hit->EntryPointRIPs[i] == WantedRIP) {
               CachedHostCode = reinterpret_cast<uintptr_t>(HostAddr);
             }
           }
@@ -1214,7 +1355,8 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
           Thread->LookupCache->CacheBlockMappingNoLock(Hit->EntryPointRIPs[i], Hit->GuestPages, HostAddr, true);
         }
 
-        LOGMAN_THROW_A_FMT(CachedHostCode != 0, "Couldn't find GuestRIP in Disk Cache entrypoints!");
+        // Only a counted unit that isn't from a file, but starts its function in one, can miss here. It gets a unit of its own.
+        LOGMAN_THROW_A_FMT(CachedHostCode != 0 || WantedRIP != GuestRIP, "Couldn't find GuestRIP in Disk Cache entrypoints!");
 
         FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheHitCount, 1);
         Thread->FrontendDecoder->DelayedDisownBuffer();
@@ -1231,7 +1373,7 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
 
   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
-  auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+  auto CodePtr = CompiledCode.EntryPoints.at(GuestRIP);
   if (CodePtr == nullptr) {
     return 0;
   } else if (!DebugData) {
@@ -1311,12 +1453,16 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     CodePages = BlockInfo->CodePages;
   }
 
+  const bool Counted = Kind == Frontend::Decoder::UnitKind::Counted;
+
   // Insert to lookup cache under a single exclusive GuestToHostMap::Lock acquisition to minimize
   // writer transitions and concurrent reader stalls.
   fextl::vector<uint64_t> EntryRIPs;
-  EntryRIPs.reserve(CompiledCode.EntryPoints.size());
-  for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-    EntryRIPs.push_back(GuestAddr);
+  if (!Counted) {
+    EntryRIPs.reserve(CompiledCode.EntryPoints.size());
+    for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+      EntryRIPs.push_back(GuestAddr);
+    }
   }
   {
     auto WriteLock = Thread->LookupCache->AcquireWriteLock(Thread);
@@ -1327,19 +1473,40 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
         Thread->LookupCache->AddBlockExecutableRange(BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
       }
     }
-    for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-      Thread->LookupCache->Shared->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, reinterpret_cast<uint64_t>(CompiledCode.BlockBegin));
+    auto* Shared = Thread->LookupCache->Shared;
+    if (Counted) {
+      // Threads can only get here at the same time while the code buffer changes. A lost count doesn't matter then.
+      NumCountedUnits.store(NumCountedUnits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      // This caches it as well, because it can be the code of another thread, which may be from more pages than this unit.
+      CodePtr = reinterpret_cast<uint8_t*>(Thread->LookupCache->AddBlockMapping(GuestRIP, CodePages, CodePtr, WriteLock, 0, true));
+      const auto Start = Shared->FunctionStartOf(GuestRIP);
+      Thread->FrontendDecoder->ForEachSuccessor(Start, [&](uint64_t Next) { Shared->FunctionStarts.try_emplace(Next, Start); });
+    } else {
+      const auto BlockBegin = reinterpret_cast<uint64_t>(CompiledCode.BlockBegin);
+      for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+        const auto& Entry = Shared->AddBlockMapping(GuestAddr, CodePages, HostAddr, WriteLock, BlockBegin);
+        if (Reason == CompileReason::Hot) {
+          // It has run often, so it's worth carrying into the next code buffer.
+          Entry.MarkUsed();
+        }
+      }
+      Thread->LookupCache->AddBlockRecord(BlockBegin, CompiledCode.Size, std::move(EntryRIPs), WriteLock);
     }
-    Thread->LookupCache->AddBlockRecord(reinterpret_cast<uint64_t>(CompiledCode.BlockBegin), CompiledCode.Size, std::move(EntryRIPs), WriteLock);
   }
-  for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
-    Thread->LookupCache->CacheBlockMappingNoLock(GuestAddr, CodePages, reinterpret_cast<uintptr_t>(HostAddr), true);
+  if (!Counted) {
+    for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+      Thread->LookupCache->CacheBlockMappingNoLock(GuestAddr, CodePages, reinterpret_cast<uintptr_t>(HostAddr), true);
+    }
   }
 
   // Clear any relocations that might have been generated
   if (!CodeCache.IsGeneratingCache) {
     Thread->CPUBackend->ClearRelocations();
   }
+  if (WantedRIP != GuestRIP) {
+    CodePtr = CompiledCode.EntryPoints.at(WantedRIP);
+  }
+  Thread->CPUBackend->Recycle(std::move(CompiledCode));
 
   Thread->FrontendDecoder->ValidateDisownedOrFree();
   Thread->OpDispatcher->ValidateDisownedOrFree();
@@ -1409,7 +1576,7 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
 
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
   auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
-  auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+  auto CodePtr = CompiledCode.EntryPoints.at(GuestRIP);
   if (CodePtr == nullptr) {
     return 0;
   }
@@ -1528,6 +1695,11 @@ void ContextImpl::RetireOldCodeBuffers() {
       const bool InRetired = std::any_of(Retired.begin(), Retired.end(),
                                          [Shared](const auto& Buffer) { return Buffer->LookupCache.get() == Shared; });
       if (!InRetired) {
+        continue;
+      }
+      if (T->Parked) {
+        // Nothing runs with this one, so it can move right away. It has to, as it would keep the retired generation's memory.
+        T->CPUBackend->UpdateCodeBuffer();
         continue;
       }
       T->LookupCache->InvalidateAllCachedCode();
@@ -1651,7 +1823,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
       uint64_t Target {};
       if (auto It = NewHostCode.find(Record->GuestRIP); It != NewHostCode.end()) {
         Target = It->second;
-      } else if (auto Entry = Map.FindBlock(Record->GuestRIP, lk)) {
+      } else if (auto Entry = Map.FindBlock(Record->GuestRIP, lk); Entry && !Entry->Counted) {
         Target = Entry->HostCode;
       }
       if (Target) {
@@ -1743,6 +1915,12 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
   // The thread can have return addresses into a dropped block that it never looked up: direct branches between blocks are linked for
   // all threads as soon as one takes them. So what this thread has cached doesn't tell whether its call-return stack is affected.
   if (Thread->LookupCache->InvalidateCacheRange(Start, Length) || CodeDropped) {
+    if (Thread->Parked) {
+      // Empty the stack once if a new thread uses it, rather than each time.
+      Thread->CurrentFrame->SeenCodeDrops = STALE_CACHES;
+      return;
+    }
+
     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
 
     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
@@ -1795,8 +1973,16 @@ void ContextImpl::SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame) {
   CTX->SerializeThread(Frame->Thread, Frame->SeenCodeDrops);
 }
 
-void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
-  static_cast<ContextImpl*>(Frame->Thread->CTX)->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, GuestRIP, 1);
+void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t ReturnAddress) {
+  auto CTX = static_cast<ContextImpl*>(Frame->Thread->CTX);
+  const uint64_t HostPC = ReturnAddress - 4;
+  const auto Info = CTX->GetGuestInstructionFromHostPC(Frame->Thread, HostPC);
+  // The thread still has the code buffer that it came from, so this can only be a bug, and there is no address to go on with.
+  if (!Info.InlineTail) [[unlikely]] {
+    ERROR_AND_DIE_FMT("Changed code left from an unknown block at {:#x}", HostPC);
+  }
+  Frame->State.rip = Info.RIP;
+  CTX->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, Info.InlineTail->RIP, 1);
 }
 
 std::optional<CustomIRResult>
