@@ -11,7 +11,7 @@
       "AFP",
       "FCMA"
     ],
-    "BinaryCacheVersion": 79
+    "BinaryCacheVersion": 82
   },
   "Instructions": {
     "ucomisd xmm0, xmm1": {

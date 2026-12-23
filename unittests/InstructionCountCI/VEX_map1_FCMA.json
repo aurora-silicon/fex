@@ -8,7 +8,7 @@
       "FCMA"
     ],
     "DisabledHostFeatures": [],
-    "BinaryCacheVersion": 79
+    "BinaryCacheVersion": 82
   },
   "Instructions": {
     "vaddsubpd xmm0, xmm1, xmm2": {

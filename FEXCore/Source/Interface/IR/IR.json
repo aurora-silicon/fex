@@ -2601,6 +2601,16 @@
         "ElementSize": "OpSize::i32Bit",
         "EmitValidation": ["Index < 4"]
       },
+      "FPR = VSQRDMLAH OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, FPR:$Addend": {
+        "Desc": ["Signed saturating rounding doubling multiply-add, high half: Addend + ((2 * Vector1 * Vector2) >> ElementBits).",
+                 "Rounds and saturates once, after the addition. Needs FEAT_RDM."],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize",
+        "TiedSource": 2,
+        "EmitValidation": [
+          "ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
+        ]
+      },
       "FPR = VMLA OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, FPR:$Addend": {
         "Desc": ["Integer vector multiply-add: Addend + Vector1 * Vector2."],
         "DestSize": "OpSize::i128Bit",

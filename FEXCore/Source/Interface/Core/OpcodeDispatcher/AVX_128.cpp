@@ -246,6 +246,24 @@ void OpDispatchBuilder::AVX128_VectorBinaryImpl(OpcodeArgs, IR::OpSize SrcSize, 
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
+void OpDispatchBuilder::AVX128_VectorBinaryPartsImpl(OpcodeArgs,
+                                                     std::function<Ref(Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index)> Helper) {
+  const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
+
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+  RefPair Result {};
+  Result.Low = Helper(Src1.Low, Src2.Low, VectorOperandIndex(Op->Src[0]), VectorOperandIndex(Op->Src[1]));
+
+  if (Is128Bit) {
+    Result.High = LoadZeroVector(OpSize::i128Bit);
+  } else {
+    Result.High = Helper(Src1.High, Src2.High, VectorOperandIndex(Op->Src[0], true), VectorOperandIndex(Op->Src[1], true));
+  }
+
+  AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
+}
+
 void OpDispatchBuilder::AVX128_VectorTrinaryImpl(OpcodeArgs, IR::OpSize SrcSize, IR::OpSize ElementSize, Ref Src3,
                                                  std::function<Ref(IR::OpSize ElementSize, Ref Src1, Ref Src2, Ref Src3)> Helper) {
   const auto Is128Bit = SrcSize == OpSize::i128Bit;
@@ -1574,8 +1592,9 @@ void OpDispatchBuilder::AVX128_VPHADDSW(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VPMADDUBSW(OpcodeArgs) {
-  AVX128_VectorBinaryImpl(Op, OpSizeFromDst(Op), OpSize::i128Bit,
-                          [this](IR::OpSize _ElementSize, Ref Src1, Ref Src2) { return PMADDUBSWOpImpl(OpSize::i128Bit, Src1, Src2); });
+  AVX128_VectorBinaryPartsImpl(Op, [this](Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index) {
+    return PMADDUBSWOpImpl(OpSize::i128Bit, Src1, Src2, Src1Index, Src2Index);
+  });
 }
 
 void OpDispatchBuilder::AVX128_VPMADDWD(OpcodeArgs) {

@@ -12,7 +12,7 @@
       "AFP",
       "CSSC"
     ],
-    "BinaryCacheVersion": 79
+    "BinaryCacheVersion": 82
   },
   "Instructions": {
     "popcnt ax, bx": {

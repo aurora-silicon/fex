@@ -9,7 +9,7 @@
       "SVE256",
       "RPRES"
     ],
-    "BinaryCacheVersion": 79
+    "BinaryCacheVersion": 82
   },
   "Instructions": {
     "cvtsi2ss xmm0, eax": {

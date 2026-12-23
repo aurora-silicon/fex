@@ -11,7 +11,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 79
+    "BinaryCacheVersion": 82
   },
   "Comment": [
     "Verify AES-NI round fusion folds whitening XOR and chained round key XORs",
