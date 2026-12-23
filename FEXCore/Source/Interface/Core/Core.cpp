@@ -1733,7 +1733,7 @@ bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
   return Invalidated;
 }
 
-void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped) {
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 #endif
@@ -1742,7 +1742,9 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
   Thread->FrontendDecoder->ResetExecutableRangeCache();
 
-  if (Thread->LookupCache->InvalidateCacheRange(Start, Length)) {
+  // The thread can have return addresses into a dropped block that it never looked up: direct branches between blocks are linked for
+  // all threads as soon as one takes them. So what this thread has cached doesn't tell whether its call-return stack is affected.
+  if (Thread->LookupCache->InvalidateCacheRange(Start, Length) || CodeDropped) {
     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
 
     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend

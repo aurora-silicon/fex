@@ -8,7 +8,7 @@
       "SVE128",
       "SVE256"
     ],
-    "BinaryCacheVersion": 78
+    "BinaryCacheVersion": 81
   },
   "Instructions": {
     "cvtsi2sd xmm0, eax": {

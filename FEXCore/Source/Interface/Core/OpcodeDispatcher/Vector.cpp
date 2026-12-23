@@ -4080,7 +4080,7 @@ void OpDispatchBuilder::VPMADDWDOp(OpcodeArgs) {
   StoreResultFPR(Op, Result);
 }
 
-Ref OpDispatchBuilder::PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
+Ref OpDispatchBuilder::PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index) {
   if (Size == OpSize::i64Bit) {
     const auto MultSize = Size << 1;
     // 64bit is more efficient
@@ -4102,15 +4102,21 @@ Ref OpDispatchBuilder::PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
   }
 
   if (Size == OpSize::i128Bit) {
-    // Multiply the even and the odd bytes on their own. Then both products are already in the
+    // Src1 is unsigned and Src2 signed. Multiply the odd and the even bytes on their own. Then both products are already in the
     // 16-bit lane that the saturating add needs, and no unzip is necessary.
     const auto Half = OpSize::i16Bit;
-    Ref Odd = _VMul(Size, Half, _VUShrI(Size, Half, Src1, 8), _VSShrI(Size, Half, Src2, 8));
-    // SQDMULH returns (2 * x * y) >> 16. With x = u8 << 7 and y = s8 << 8 that is u8 * s8 exactly.
-    // It can't saturate, because x is never negative.
-    Ref EvenU8 = _VUShrI(Size, Half, _VShlI(Size, Half, Src1, 8), 1);
-    Ref Even = _VSQDMulH(Size, Half, EvenU8, _VShlI(Size, Half, Src2, 8));
-    return _VSQAdd(Size, Half, Even, Odd);
+    Ref OddU8 = GetVectorPart(Src1Index, VectorPart::OddU8, [&] { return _VUShrI(Size, Half, Src1, 8); });
+    Ref OddS8 = GetVectorPart(Src2Index, VectorPart::OddS8, [&] { return _VSShrI(Size, Half, Src2, 8); });
+    Ref EvenU8 = GetVectorPart(Src1Index, VectorPart::EvenU8, [&] { return _VUShrI(Size, Half, _VShlI(Size, Half, Src1, 8), 1); });
+    Ref EvenS8 = GetVectorPart(Src2Index, VectorPart::EvenS8, [&] { return _VShlI(Size, Half, Src2, 8); });
+
+    // SQDMULH and SQRDMLAH use (2 * x * y) >> 16. With x = u8 << 7 and y = s8 << 8 that is u8 * s8 exactly, and rounding changes
+    // nothing. It can't saturate, because x is never negative.
+    Ref Odd = _VMul(Size, Half, OddU8, OddS8);
+    if (CTX->HostFeatures.SupportsRDM) {
+      return _VSQRDMLAH(Half, EvenU8, EvenS8, Odd);
+    }
+    return _VSQAdd(Size, Half, _VSQDMulH(Size, Half, EvenU8, EvenS8), Odd);
   }
 
   // Src1 is unsigned
@@ -4135,7 +4141,7 @@ void OpDispatchBuilder::PMADDUBSW(OpcodeArgs) {
   Ref Src1 = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
-  Ref Result = PMADDUBSWOpImpl(Size, Src1, Src2);
+  Ref Result = PMADDUBSWOpImpl(Size, Src1, Src2, VectorOperandIndex(Op->Dest), VectorOperandIndex(Op->Src[0]));
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
 
@@ -4145,7 +4151,7 @@ void OpDispatchBuilder::VPMADDUBSWOp(OpcodeArgs) {
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
-  Ref Result = PMADDUBSWOpImpl(Size, Src1, Src2);
+  Ref Result = PMADDUBSWOpImpl(Size, Src1, Src2, VectorOperandIndex(Op->Src[0]), VectorOperandIndex(Op->Src[1]));
   StoreResultFPR(Op, Result);
 }
 

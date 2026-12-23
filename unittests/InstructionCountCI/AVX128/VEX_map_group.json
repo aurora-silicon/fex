@@ -9,7 +9,7 @@
       "SVE256",
       "SVE128"
     ],
-    "BinaryCacheVersion": 78
+    "BinaryCacheVersion": 81
   },
   "Instructions": {
     "vpsrlw xmm0, xmm1, 0": {

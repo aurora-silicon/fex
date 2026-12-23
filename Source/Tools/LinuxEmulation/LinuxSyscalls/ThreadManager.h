@@ -244,7 +244,7 @@ public:
     Fn([this](uint64_t Start, uint64_t Length) -> bool {
       const bool Invalidated = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
       for (auto& Thread : Threads) {
-        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length);
+        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, Invalidated);
       }
       return Invalidated;
     });
