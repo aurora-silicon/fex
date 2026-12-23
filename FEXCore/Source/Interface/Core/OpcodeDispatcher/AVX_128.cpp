@@ -1806,7 +1806,8 @@ void OpDispatchBuilder::AVX128_VectorVariableBlend(OpcodeArgs, IR::OpSize Elemen
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
 
-  uint8_t MaskRegister = (Src3Selector >> 4) & 0b1111;
+  // 32-bit code has only eight registers, and the CPU ignores bit 7.
+  uint8_t MaskRegister = (Src3Selector >> 4) & (Is64BitMode ? 0b1111 : 0b111);
   RefPair Mask {.Low = AVX128_LoadXMMRegister(MaskRegister, false)};
 
   if (!Is128Bit) {

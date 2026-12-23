@@ -85,6 +85,12 @@ public:
   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
   ///< How far the stack pointer is lowered inside of the block. To leave it other than through its exits, add this again.
   FEX_DEFAULT_VISIBILITY virtual uint32_t GetBlockStackSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+  ///< If the block has guest state at this instruction that it only stores at its end: x87 and MMX registers, upper halves of YMM
+  ///< registers. Leaving it there would lose that. General purpose and XMM registers are always up to date between instructions.
+  ///< This is false for instructions that have to leave the block anyway if they change code. Those are ones that store more than 32 bytes,
+  ///< ones in front of a branch that is translated together with code from elsewhere, and ones where a later instruction can store to
+  ///< memory before the block gets to its next check for signals.
+  FEX_DEFAULT_VISIBILITY virtual bool HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
 
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
