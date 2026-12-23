@@ -41,6 +41,21 @@ FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& 
   };
 }
 
+FEX_DEFAULT_VISIBILITY bool IsRootInFolderOfUser(fextl::string Path) {
+  if (::geteuid() != 0) {
+    return false;
+  }
+  while (!Path.empty()) {
+    struct stat Stat {};
+    if (::stat(Path.c_str(), &Stat) == 0) {
+      return Stat.st_uid != 0;
+    }
+    const auto Separator = Path.rfind('/');
+    Path.resize(Separator == fextl::string::npos ? 0 : Separator);
+  }
+  return false;
+}
+
 FEX_DEFAULT_VISIBILITY bool SetWriteTimeToNow(const fextl::string& Path) {
   return ::utimensat(AT_FDCWD, Path.c_str(), nullptr, AT_SYMLINK_NOFOLLOW) == 0;
 }
@@ -273,6 +288,10 @@ FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& 
                                                                                                PathInfo::PathType::Regular,
     .SecondsSinceWrite = static_cast<int64_t>(ToTicks(Now) - ToTicks(Data.ftLastWriteTime)) / TICKS_PER_SECOND,
   };
+}
+
+FEX_DEFAULT_VISIBILITY bool IsRootInFolderOfUser(fextl::string) {
+  return false;
 }
 
 FEX_DEFAULT_VISIBILITY bool SetWriteTimeToNow(const fextl::string& Path) {

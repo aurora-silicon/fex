@@ -8,8 +8,11 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
+#include <sched.h>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -76,6 +79,46 @@ TEST_CASE("FileUtils - WalkDirectory and RecursiveRemoveDirectory handle errors 
 
   // Removing a non-existent directory succeeds cleanly.
   CHECK(FEXCore::FileUtils::RecursiveRemoveDirectory(fextl::string(SubDir.string())));
+}
+
+TEST_CASE("FileUtils - root is told apart from the user that a folder belongs to") {
+  using FEXCore::FileUtils::IsRootInFolderOfUser;
+  ScopedTempDir Root("owner");
+  const fextl::string Mine {Root.Path.string()};
+  const auto IDs = "0 " + std::to_string(geteuid()) + " 1";
+  if (geteuid() == 0) {
+    SKIP("needs a user other than root");
+  }
+  CHECK_FALSE(IsRootInFolderOfUser(Mine));
+  CHECK_FALSE(IsRootInFolderOfUser("/proc/missing/missing/"));
+
+  // In a user namespace, this user can be root, and the real root is somebody else. /proc always belongs to that one.
+  enum ChildResult { Good, NoNamespace, WrongForMine, WrongForOther };
+  const pid_t Child = fork();
+  REQUIRE(Child >= 0);
+  if (Child == 0) {
+    const auto Write = [](const char* File, std::string_view Contents) {
+      const int FD = open(File, O_WRONLY | O_CLOEXEC);
+      return FD >= 0 && write(FD, Contents.data(), Contents.size()) == static_cast<ssize_t>(Contents.size());
+    };
+    if (unshare(CLONE_NEWUSER) != 0 || !Write("/proc/self/uid_map", IDs) || geteuid() != 0) {
+      _exit(NoNamespace);
+    }
+    if (IsRootInFolderOfUser(Mine) || IsRootInFolderOfUser(Mine + "/missing/missing/")) {
+      _exit(WrongForMine);
+    }
+    if (!IsRootInFolderOfUser("/proc") || !IsRootInFolderOfUser("/proc/missing/missing/")) {
+      _exit(WrongForOther);
+    }
+    _exit(Good);
+  }
+  int Status {};
+  REQUIRE(waitpid(Child, &Status, 0) == Child);
+  REQUIRE(WIFEXITED(Status));
+  if (WEXITSTATUS(Status) == NoNamespace) {
+    SKIP("no user namespaces here");
+  }
+  CHECK(WEXITSTATUS(Status) == Good);
 }
 
 TEST_CASE("FileUtils - path info, write times and single removals don't follow links") {
