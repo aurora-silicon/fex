@@ -941,17 +941,22 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
   FEX_UNREACHABLE;
 }
 
+FEXCore::X86Tables::DecodedInst* Decoder::ClearNextInstruction() {
+  if (DecodedSize >= DecodedBufferWritable) [[unlikely]] {
+    constexpr size_t EntrySize = sizeof(FEXCore::X86Tables::DecodedInst);
+    DecodedBufferWritable = PoolObject.MakeWritable(0, 0, EntrySize * DefaultDecodedBufferSize, EntrySize * (DecodedSize + 1)) / EntrySize;
+  }
+  auto* const Inst = &DecodedBuffer[DecodedSize];
+  memset(Inst, 0, sizeof(*Inst));
+  return Inst;
+}
+
 Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
   InstructionSize = 0;
   LastEscapePrefix = 0;
   Instruction.fill(0);
 
-  if (DecodedSize >= DecodedBufferWritable) [[unlikely]] {
-    constexpr size_t EntrySize = sizeof(FEXCore::X86Tables::DecodedInst);
-    DecodedBufferWritable = PoolObject.MakeWritable(0, 0, EntrySize * DefaultDecodedBufferSize, EntrySize * (DecodedSize + 1)) / EntrySize;
-  }
-  DecodeInst = &DecodedBuffer[DecodedSize];
-  memset(DecodeInst, 0, sizeof(DecodedInst));
+  DecodeInst = ClearNextInstruction();
   DecodeInst->PC = PC;
 
   for (;;) {
@@ -1265,8 +1270,7 @@ bool Decoder::DecodeCommonInstruction(uint64_t PC) {
   }
 
   // From here on, the instruction is one of the common forms.
-  auto* const Inst = &DecodedBuffer[DecodedSize];
-  memset(Inst, 0, sizeof(*Inst));
+  auto* const Inst = ClearNextInstruction();
   uint8_t FieldOffset = LastFieldReadOffset;
   uint8_t FieldSize = LastFieldReadSize;
 

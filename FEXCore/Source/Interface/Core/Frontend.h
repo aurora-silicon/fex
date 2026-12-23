@@ -339,6 +339,8 @@ private:
 
   FEX_CONFIG_OPT(EnableCodeCacheValidation, ENABLECODECACHEVALIDATION);
 
+  // Returns the next entry of DecodedBuffer, writable and empty.
+  FEXCore::X86Tables::DecodedInst* ClearNextInstruction();
   DecodedBlockStatus DecodeInstructionImpl(uint64_t PC);
   // Fetched: FetchInstruction has just succeeded for this instruction.
   DecodedBlockStatus DecodeInstruction(uint64_t PC, bool Fetched = false);
