@@ -3,6 +3,7 @@
 #include "Interface/Context/Context.h"
 #include "Interface/Core/DiskCache.h"
 #include "Interface/Core/Frontend.h"
+#include "Interface/Core/LookupCache.h"
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/ThreadManager.h"
@@ -2245,6 +2246,37 @@ TEST_CASE("DiskCache - a fork that has to retry its locks does not let another s
     Fork.join();
     CHECK(Mapper.OpensMoreThan(Opens));
     P.CTX->DestroyThread(ForkThread);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - code that the cache can store is translated as a whole at once") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "30");
+  const auto Counts = [](Process& P, uint32_t Index) {
+    return P.Thread->LookupCache->FindSharedBlock(P.RIP(Index)).Counted;
+  };
+  {
+    Process P;
+    P.Compile(0);
+    CHECK_FALSE(Counts(P, 0));
+    P.Reopen();
+    CHECK(P.Hits(0));
+  }
+  {
+    // The next start has nothing to translate.
+    Process P;
+    P.Compile(0);
+    CHECK_FALSE(Counts(P, 0));
+  }
+  {
+    // The cache leaves out code that isn't from a file, so that starts with a unit that counts its entries.
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEANONCACHING, "0");
+    Process P;
+    P.Compile(0);
+    CHECK(Counts(P, 0));
   }
   FEXCore::Config::Shutdown();
 }

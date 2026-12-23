@@ -95,6 +95,7 @@ void IREmitter::ResetWorkingList() {
   InvalidNode = reinterpret_cast<Ref>(DualListData.ListAllocate(sizeof(OrderedNode)));
   memset(InvalidNode, 0, sizeof(OrderedNode));
   CurrentCodeBlock = nullptr;
+  LastCodeBlock = nullptr;
 }
 
 void IREmitter::ReplaceAllUsesWithRange(Ref Node, Ref NewNode, AllNodesIterator Begin, AllNodesIterator End) {
@@ -163,14 +164,9 @@ IREmitter::IRPair<IROp_CodeBlock> IREmitter::CreateNewCodeBlockAfter(Ref insertA
   } else {
     LOGMAN_THROW_A_FMT(CurrentCodeBlock != nullptr, "CurrentCodeBlock must not be null here");
 
-    // Find last block
-    auto LastBlock = CurrentCodeBlock;
-
-    while (LastBlock->Header.Next.GetNode(DualListData.ListBegin()) != InvalidNode) {
-      LastBlock = LastBlock->Header.Next.GetNode(DualListData.ListBegin());
-    }
-
-    // Append it after the last block
+    // Without any links, the current block is the only one. Units can have thousands of blocks, so don't look for the end of the list.
+    auto LastBlock = LastCodeBlock ? LastCodeBlock : CurrentCodeBlock;
+    LOGMAN_THROW_A_FMT(LastBlock->Header.Next.GetNode(DualListData.ListBegin()) == InvalidNode, "LastCodeBlock isn't the last one");
     LinkCodeBlocks(LastBlock, CodeNode);
   }
 

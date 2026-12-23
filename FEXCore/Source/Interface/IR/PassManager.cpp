@@ -77,9 +77,9 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HostFeatures.SupportsCSSC,
                                                       ctx->HostFeatures.SupportsSHA3, ctx->HostFeatures.SupportsAFP,
                                                       ctx->HostFeatures.SupportsSVE256()));
-    InsertPass(CreatePartialRegisterBfiEliminationPass());
+    InsertPass(CreatePartialRegisterBfiEliminationPass())->SkipIfQuick = true;
     if (ctx->HostFeatures.SupportsAtomics) {
-      InsertPass(CreateAtomicConstantFoldPass());
+      InsertPass(CreateAtomicConstantFoldPass())->SkipIfQuick = true;
     }
   }
 
@@ -109,11 +109,14 @@ void PassManager::InsertValidationPass(fextl::unique_ptr<Pass> Pass, const fextl
 }
 #endif
 
-void PassManager::Run(IREmitter* IREmit) {
+void PassManager::Run(IREmitter* IREmit, bool Quick) {
   FEXCORE_PROFILE_SCOPED("PassManager::Run");
+  this->Quick = Quick;
 
   for (const auto& Pass : Passes) {
-    Pass->Run(IREmit);
+    if (!Quick || !Pass->SkipIfQuick) {
+      Pass->Run(IREmit);
+    }
   }
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED

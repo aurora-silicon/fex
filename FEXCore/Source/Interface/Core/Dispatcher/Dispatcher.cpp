@@ -95,6 +95,7 @@ void Dispatcher::EmitDispatcher() {
 #endif
 #endif
   ARMEmitter::ForwardLabel l_CompileSingleStep;
+  ARMEmitter::ForwardLabel l_CompileHotBlock;
   ARMEmitter::ForwardLabel l_DirectTable;
 
   // Push all the register we need to save
@@ -607,6 +608,54 @@ void Dispatcher::EmitDispatcher() {
       mov(ARMEmitter::XReg::x1, STATE);
       // x2 contains guest RIP
       ldr(ARMEmitter::XReg::x4, &l_CompileSingleStep);
+
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t>(ARMEmitter::Reg::r4);
+      } else {
+        blr(ARMEmitter::Reg::r4); // { CTX, Frame, RIP }
+      }
+
+      // Result is now in x0
+      if (!TMP_ABIARGS) {
+        mov(TMP1, ARMEmitter::XReg::x0);
+      }
+
+      FillStaticRegs();
+    });
+
+    // Jump to the compiled block
+    br(TMP1);
+  }
+
+  {
+    // Like an exit with a variable target. TMP1 = State.rip = target
+    UnlinkedExitAddress = GetCursorAddress<uint64_t>();
+    ARMEmitter::ForwardLabel l_Way1;
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    eor(ARMEmitter::Size::i64Bit, TMP4, TMP1, TMP1, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
+    and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
+    add(TMP2, TMP2, TMP3);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP3, TMP4, TMP2, 0);
+    sub(TMP4, TMP4, TMP1);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &l_Way1);
+    br(TMP3);
+    (void)Bind(&l_Way1);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP3, TMP4, TMP2, sizeof(LookupCache::LookupCacheEntry));
+    sub(TMP4, TMP4, TMP1);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &LoopTop);
+    br(TMP3);
+  }
+
+  {
+    CompileHotBlockAddress = GetCursorAddress<uint64_t>();
+
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+
+      ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, State.rip));
+      ldr(ARMEmitter::XReg::x0, &l_CTX);
+      mov(ARMEmitter::XReg::x1, STATE);
+      ldr(ARMEmitter::XReg::x4, &l_CompileHotBlock);
 
       if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
         GenerateIndirectRuntimeCall<uintptr_t, void*, void*, uint64_t>(ARMEmitter::Reg::r4);
@@ -1299,6 +1348,9 @@ void Dispatcher::EmitDispatcher() {
 
   FEXCore::Utils::MemberFunctionToPointerCast PMFCompileSingleStep(&FEXCore::Context::ContextImpl::CompileSingleStep);
   dc64(PMFCompileSingleStep.GetConvertedPointer());
+  (void)Bind(&l_CompileHotBlock);
+  FEXCore::Utils::MemberFunctionToPointerCast PMFCompileHotBlock(&FEXCore::Context::ContextImpl::CompileHotBlock);
+  dc64(PMFCompileHotBlock.GetConvertedPointer());
   if (EnableDirectPassthrough) {
     (void)Bind(&l_DirectTable);
     dc64(reinterpret_cast<uintptr_t>(DirectTable.data()));
@@ -3343,6 +3395,8 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.DispatcherLoopTopEnterEC = AbsoluteLoopTopAddressEnterEC;
     Ptrs.DispatcherLoopTopEnterECFillSRA = AbsoluteLoopTopAddressEnterECFillSRA;
     Ptrs.ExitFunctionLinker = ExitFunctionLinkerAddress;
+    Thread->CurrentFrame->CompileHotBlock = CompileHotBlockAddress;
+    Thread->CurrentFrame->UnlinkedExit = UnlinkedExitAddress;
     Ptrs.ThreadStopHandlerSpillSRA = ThreadStopHandlerAddressSpillSRA;
     Ptrs.ThreadPauseHandlerSpillSRA = ThreadPauseHandlerAddressSpillSRA;
     Ptrs.ThreadDispatchSyscallHandler = ThreadDispatchSyscallHandler;
