@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -292,10 +293,16 @@ fextl::vector<MemoryRegion> CollectMemoryGaps(uintptr_t Begin, uintptr_t End, in
 // Tracks the region below the main thread stack, which is reserved for stack growth,
 // as well as the guard region directly below the stack window.
 static uintptr_t MainThreadStackReserveBegin {};
-static uintptr_t MainThreadStackWindowBegin {};
+static std::atomic<uintptr_t> MainThreadStackWindowBegin {};
 static uintptr_t MainThreadStackWindowEnd {};
 static size_t MainThreadStackGuardSize {};
-static uintptr_t MainThreadStackGuardBegin {};
+static std::atomic<uintptr_t> MainThreadStackGuardBegin {};
+
+// A signal can interrupt TryGrowMainThreadStack, and the stack can already have grown further when that goes on.
+static void LowerStackBound(std::atomic<uintptr_t>& Bound, uintptr_t NewBound) {
+  uintptr_t OldBound = Bound;
+  while (NewBound < OldBound && !Bound.compare_exchange_weak(OldBound, NewBound)) { }
+}
 
 // Currently, guest signal handlers leak space on the main stack
 // if they exit via longjmp instead of sigreturn. Because of this memory leak
@@ -303,21 +310,21 @@ static uintptr_t MainThreadStackGuardBegin {};
 // violates RLIMIT_STACK, but until we fix the leak, we don't have much choice.
 // TODO: Once the leak is fixed, remove this function entirely.
 bool TryGrowMainThreadStack(uintptr_t FaultAddress) {
+  const uintptr_t WindowBegin = MainThreadStackWindowBegin;
   const auto Grown = FEXCore::Utils::RuntimeUtils::ComputeGrownStackWindow(
-    FaultAddress, MainThreadStackReserveBegin, MainThreadStackWindowBegin, MainThreadStackWindowEnd, MainThreadStackGuardSize,
-    MainThreadStackGuardBegin);
+    FaultAddress, MainThreadStackReserveBegin, WindowBegin, MainThreadStackWindowEnd, MainThreadStackGuardSize, MainThreadStackGuardBegin);
   if (!Grown) {
     return false;
   }
 
   const uintptr_t NewWindowBegin = Grown->NewWindowBegin;
-  if (mprotect(reinterpret_cast<void*>(NewWindowBegin), MainThreadStackWindowBegin - NewWindowBegin, PROT_READ | PROT_WRITE) != 0) {
+  if (mprotect(reinterpret_cast<void*>(NewWindowBegin), WindowBegin - NewWindowBegin, PROT_READ | PROT_WRITE) != 0) {
     return false;
   }
 
-  // Move the window and the guard region below it down.
-  MainThreadStackWindowBegin = NewWindowBegin;
-  MainThreadStackGuardBegin = Grown->NewGuardBegin;
+  // Move the window and the guard region below it down. The guard region first, so there is never a gap between them.
+  LowerStackBound(MainThreadStackGuardBegin, Grown->NewGuardBegin);
+  LowerStackBound(MainThreadStackWindowBegin, NewWindowBegin);
   return true;
 }
 
@@ -388,8 +395,8 @@ fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
         FEXCore::Utils::RuntimeUtils::ComputeSubClamped(MainThreadStackWindowBegin, MainThreadStackGuardSize, MainThreadStackReserveBegin);
 
       // Protect the stack window.
-      const auto Result = mprotect(reinterpret_cast<void*>(MainThreadStackWindowBegin), Size, PROT_READ | PROT_WRITE);
-      LogMan::Throw::AFmt(Result == 0, "StealMemoryRegion:Stack: mprotect({:x}, {:x}) failed: {}", MainThreadStackWindowBegin, Size, errno);
+      const auto Result = mprotect(reinterpret_cast<void*>(MainThreadStackWindowBegin.load()), Size, PROT_READ | PROT_WRITE);
+      LogMan::Throw::AFmt(Result == 0, "StealMemoryRegion:Stack: mprotect({:x}, {:x}) failed: {}", MainThreadStackWindowBegin.load(), Size, errno);
 
       Regions.erase(StackRegionIt);
     }
