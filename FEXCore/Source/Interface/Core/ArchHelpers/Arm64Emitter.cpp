@@ -3,6 +3,7 @@
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Context/Context.h"
+#include "Interface/IR/IR.h"
 
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/X86Enums.h>
@@ -541,6 +542,26 @@ namespace {
     return false;
   }
 } // namespace
+
+void Arm64Emitter::StoreSynchronousFaultData(const IR::BreakDefinition& Reason, ARMEmitter::Register FaultAddress) {
+  LOGMAN_THROW_A_FMT(FaultAddress != TMP1, "TMP1 holds the other fields");
+
+  const Core::CpuStateFrame::SynchronousFaultDataStruct Data = {
+    .FaultToTopAndGeneratedException = 1,
+    .Signal = Reason.Signal,
+    .TrapNo = Reason.TrapNumber,
+    .si_code = Reason.si_code,
+    .err_code = Reason.ErrorRegister,
+    .FaultAddress = 0, // Comes from the register.
+  };
+  uint64_t Constant {};
+  memcpy(&Constant, &Data, sizeof(uint64_t));
+
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Constant);
+  // Can't use stp, offset is too large.
+  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
+  str(FaultAddress.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData.FaultAddress));
+}
 
 void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, PadType Pad, int MaxBytes) {
   bool NOPPad = false;

@@ -47,7 +47,7 @@ $end_info$
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXHeaderUtils/Filesystem.h>
-#include <FEXHeaderUtils/StringArgumentParser.h>
+#include <FEXHeaderUtils/Shebang.h>
 
 #include <atomic>
 #include <cerrno>
@@ -250,32 +250,25 @@ bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fe
     }
   }
 
-  std::array<char, 257> Header;
+  FHU::FileHeader Header {};
   ssize_t ReadSize {};
   do {
     ReadSize = pread(FD, Header.data(), Header.size(), 0);
   } while (ReadSize == -1 && errno == EINTR);
   close(FD);
 
-  // Is the file large enough for shebang (and check ReadSize before building span)
-  if (ReadSize <= 2) {
+  if (ReadSize <= 0) {
     return false;
   }
 
-  const auto Data = std::span<const char>(Header.data(), static_cast<size_t>(ReadSize));
+  if (const auto Script = FHU::ParseShebang(Header)) {
+    *Filename = Script->Interpreter;
 
-  // Handle shebang files
-  if (const auto InterpreterLine = FEXCore::Utils::InterpreterAOT::ExtractShebangLine(Data)) {
-    const auto ShebangArguments = FHU::ParseArgumentsFromString(*InterpreterLine);
-    if (ShebangArguments.empty()) {
-      return false;
+    // The interpreter and its argument go in front of all others.
+    if (Script->Argument) {
+      args->emplace(args->begin(), *Script->Argument);
     }
-
-    // Executable argument
-    *Filename = ShebangArguments.at(0);
-
-    // Insert all the arguments at the start
-    args->insert(args->begin(), ShebangArguments.begin(), ShebangArguments.end());
+    args->emplace(args->begin(), Script->Interpreter);
   }
   return true;
 }

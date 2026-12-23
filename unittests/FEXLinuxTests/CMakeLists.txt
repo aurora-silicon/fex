@@ -66,8 +66,18 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_MAXCODEBUFFERSIZE=16777216")
     endif()
 
+    if(TEST_NAME STREQUAL "code_buffer_thread")
+      # The smallest size, to have the first code buffer get full early
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_INITIALCODEBUFFERSIZE=16777216")
+    endif()
+
     if(TEST_NAME STREQUAL "thunk_testlib")
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_THUNKCONFIG=${CMAKE_SOURCE_DIR}/Data/CI/FEXLinuxTestsThunks.json")
+    endif()
+
+    if(TEST_NAME STREQUAL "execveat_memfd")
+      # The test installs seccomp filters. Even if FEX is installed, its programs should run in the FEX under test.
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_NEEDSSECCOMP=1;FEX_PORTABLE=1")
     endif()
 
     if(TEST_NAME STREQUAL "rdrand")

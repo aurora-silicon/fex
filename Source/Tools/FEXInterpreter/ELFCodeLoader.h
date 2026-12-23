@@ -264,21 +264,21 @@ public:
                 InterpreterMode Mode = InterpreterMode::Load, const FEX::XkbCompat::HostShimLocation& HostShim = {}) {
     ApplicationArgs = args;
 
-    bool LoadedWithFD = false;
-    int FD = getauxval(AT_EXECFD);
-
-    if (ProgramFDFromEnv != -1) {
-      // If we passed the execve FD to us then use that.
-      FD = ProgramFDFromEnv;
+    // The program that FEX got as an FD, or -1. If we passed the execve FD to us then use that.
+    int FD = ProgramFDFromEnv;
+    if (FD == -1) {
+      // From binfmt_misc. A 0 is treated as none, because getauxval returns that for a missing entry.
+      const int ExecFD = getauxval(AT_EXECFD);
+      if (ExecFD != 0) {
+        FD = ExecFD;
+      }
     }
+    const bool LoadedWithFD = FD != -1;
 
-    // If we are provided an EXECFD then attempt to execute that first
-    // This happens in the case of binfmt_misc usage
-    if (FD != 0) {
+    if (LoadedWithFD) {
       if (!MainElf.ReadElf(FD)) {
         return;
       }
-      LoadedWithFD = true;
     } else {
       if (!MainElf.ReadElf(ResolveRootfsFile(Filename, RootFS)) && !MainElf.ReadElf(Filename)) {
         return;

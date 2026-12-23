@@ -5,8 +5,8 @@
     "RDX": "0xffffffffffffffff",
     "RBX": "0xfffffffc00000011",
     "RCX": "0x7fffffda00000012",
-    "RSI": "0x99999998c6336d75",
-    "RDI": "0xfffffffdd0ab1f43",
+    "RSI": "0x33333332ef293004",
+    "RDI": "0xffffffffef63712c",
     "R8":  "0x0000000000003412",
     "R9":  "0x000000000000cdab",
     "R12": "0x000000000001fb43",
@@ -34,7 +34,7 @@ mov rbx, rax
 mov rcx, rdx
 
 ; 2. 128-by-64 signed IDIV (negative dividend / negative divisor, long path)
-mov rdx, 0xfffffffcffffffff
+mov rdx, 0xfffffffeffffffff
 mov rax, 0xedcba98765432110
 mov rbp, 0xfffffffafffffff9
 idiv rbp

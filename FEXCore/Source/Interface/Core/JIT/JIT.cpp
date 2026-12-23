@@ -829,22 +829,14 @@ void Arm64JITCore::EmitTFCheck() {
   and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~(1 << 1));
   strb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
 
-  Core::CpuStateFrame::SynchronousFaultDataStruct State = {
-    .FaultToTopAndGeneratedException = 1,
-    .Signal = Core::FAULT_SIGTRAP,
-    .TrapNo = X86State::X86_TRAPNO_DB,
-    .si_code = 2,
-    .err_code = 0,
-    .FaultAddress = 0,
-  };
-
-  uint64_t Constant {};
-  memcpy(&Constant, &State, sizeof(uint64_t));
-
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Constant));
-  // Can't use stp, offset is too large.
-  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
-  str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
+  StoreSynchronousFaultData(
+    {
+      .ErrorRegister = 0,
+      .Signal = Core::FAULT_SIGTRAP,
+      .TrapNumber = X86State::X86_TRAPNO_DB,
+      .si_code = 2,
+    },
+    ARMEmitter::Reg::zr);
 
   ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
   br(TMP1);
@@ -1037,6 +1029,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
+  PendingDivideErrorStubs.clear();
 #ifdef _WIN32
   PendingExternalEntryStubs.clear();
 #endif
@@ -1394,6 +1387,21 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
       br(TMP2);
     }
+  }
+
+  for (auto& Stub : PendingDivideErrorStubs) {
+    BindOrRestart(&Stub.Label);
+    // The frontend gets the guest state at this HLT the same way as at a fault of a memory access.
+    DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Stub.CarryInverted});
+    StoreSynchronousFaultData(
+      {
+        .ErrorRegister = 0,
+        .Signal = Core::FAULT_SIGFPE,
+        .TrapNumber = X86State::X86_TRAPNO_DE,
+        .si_code = 1, // FPE_INTDIV
+      },
+      ARMEmitter::Reg::zr);
+    hlt(0);
   }
 
 #ifdef _WIN32

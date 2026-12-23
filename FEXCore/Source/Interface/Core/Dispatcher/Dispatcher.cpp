@@ -6,6 +6,7 @@
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
 #include "Interface/Core/LookupCache.h"
+#include "Interface/IR/IR.h"
 #include "Utils/MemberFunctionToPointer.h"
 
 #include <FEXCore/Config/Config.h>
@@ -1169,23 +1170,15 @@ void Dispatcher::EmitDispatcher() {
     // CPUID fault handling
     (void)Bind(&SetupCPUIDFault);
 
-    constexpr Core::CpuStateFrame::SynchronousFaultDataStruct State = {
-      .FaultToTopAndGeneratedException = 1,
-      .Signal = Core::FAULT_SIGSEGV,
-      .TrapNo = X86State::X86_TRAPNO_GP,
-      .si_code = 0x80,
-      .err_code = 0,
-      .FaultAddress = 0, // Comes from register.
-    };
-
-    uint64_t Constant {};
-    memcpy(&Constant, &State, sizeof(uint64_t));
-
-    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Constant));
-
-    str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
     ldr(TMP2, STATE_PTR(CpuStateFrame, State.rip));
-    str(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
+    StoreSynchronousFaultData(
+      {
+        .ErrorRegister = 0,
+        .Signal = Core::FAULT_SIGSEGV,
+        .TrapNumber = X86State::X86_TRAPNO_GP,
+        .si_code = 0x80,
+      },
+      TMP2.R());
 
     (void)b(&GuestSIGSEGVLabelPostSpill);
   }

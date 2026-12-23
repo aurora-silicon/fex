@@ -8,7 +8,8 @@
     "DisabledHostFeatures": [
       "SVE128",
       "SVE256",
-      "AFP"
+      "AFP",
+      "APFLG"
     ],
     "BinaryCacheVersion": 90
   },
@@ -415,11 +416,12 @@
       ]
     },
     "aam": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": "0xd4",
       "ExpectedArm64ASM": [
         "uxtb w20, w4",
         "mov w21, #0xa",
+        "cbz x21, #+0x24",
         "udiv x22, x20, x21",
         "msub x12, x22, x21, x20",
         "add x26, x12, x22, lsl #8",
@@ -443,7 +445,7 @@
       ]
     },
     "db 0xd4, 0x40": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "aam with a different immediate byte base",
         "0xd4"
@@ -451,6 +453,7 @@
       "ExpectedArm64ASM": [
         "uxtb w20, w4",
         "mov w21, #0x40",
+        "cbz x21, #+0x24",
         "udiv x22, x20, x21",
         "msub x12, x22, x21, x20",
         "add x26, x12, x22, lsl #8",
