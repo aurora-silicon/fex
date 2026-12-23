@@ -328,7 +328,9 @@ struct CodeCacheHeader {
   // 5: Add the stack size to JITCodeTail
   // 6: Add the offset to the carry bits to JITCodeTail
   // 7: Raise the divide error of DIV and IDIV
-  static constexpr uint32_t CurrentFormatVersion = 7;
+  // 8: Add the offset to the pending state bits to JITCodeTail
+  // 9: A failed check of guest code calls the dispatcher with its own address in the link register
+  static constexpr uint32_t CurrentFormatVersion = 9;
   uint32_t FormatVersion = CurrentFormatVersion;
   uint8_t FEXVersion[20] = {};
   uint32_t NumBlocks;

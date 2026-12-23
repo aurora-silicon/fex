@@ -46,6 +46,10 @@ $end_info$
 #define SS_AUTODISARM (1U << 31)
 #endif
 
+#ifndef SA_EXPOSE_TAGBITS
+#define SA_EXPOSE_TAGBITS 0x00000800
+#endif
+
 namespace FEX::HLE {
 #ifdef ARCHITECTURE_x86_64
 __attribute__((naked)) static void sigrestore() {
@@ -79,15 +83,30 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
     LogMan::Msg::AFmt("Thread {} has received a signal and hasn't registered itself with the delegate! Programming error!",
                       FHU::Syscalls::gettid());
   } else {
+    // With bit 55 clear, the CPU ignores the top byte of an address, and SA_EXPOSE_TAGBITS keeps that byte in si_addr. It only matters to
+    // the guest. The host handlers need the address that the CPU has accessed.
+    void* HostInfo = Info;
+    siginfo_t UntaggedInfo;
+    if (Signal == SIGSEGV) {
+      const auto SigInfo = static_cast<const siginfo_t*>(Info);
+      const auto Address = reinterpret_cast<uint64_t>(SigInfo->si_addr);
+      const bool HasAddress = SigInfo->si_code > SI_USER && SigInfo->si_code < SI_KERNEL;
+      if (HasAddress && (Address >> 56) != 0 && !(Address & (1ULL << 55))) {
+        UntaggedInfo = *SigInfo;
+        UntaggedInfo.si_addr = reinterpret_cast<void*>(Address & ((1ULL << 56) - 1));
+        HostInfo = &UntaggedInfo;
+      }
+    }
+
     SignalHandler& Handler = HostHandlers[Signal];
     for (auto& HandlerFunc : Handler.Handlers) {
-      if (HandlerFunc(Thread->Thread, Signal, Info, UContext)) {
+      if (HandlerFunc(Thread->Thread, Signal, HostInfo, UContext)) {
         // If the host handler handled the fault then we can continue now
         return;
       }
     }
 
-    if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, Info, UContext)) {
+    if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, HostInfo, UContext)) {
       return;
     }
 
@@ -209,6 +228,30 @@ void SignalDelegator::FillSRA(FEXCore::Core::InternalThreadState* Thread, void* 
 #endif
 }
 
+void SignalDelegator::LeaveBlock(FEXCore::Core::InternalThreadState* Thread, void* ucontext, bool SingleInst) {
+  const uint64_t PC = ArchHelpers::Context::GetPc(ucontext);
+  SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF);
+
+  // The block doesn't reach its exit, which would release its spill slots.
+  ArchHelpers::Context::SetSp(ucontext, ArchHelpers::Context::GetSp(ucontext) + CTX->GetBlockStackSize(Thread, PC));
+  // The dispatcher loads the static registers from the thread state
+  ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
+  ArchHelpers::Context::SetFillSRASingleInst(ucontext, SingleInst);
+}
+
+void SignalDelegator::LeaveBlockAtNextCheck(FEX::HLE::ThreadStateObject* Thread) {
+  Thread->SignalInfo.LeaveBlock = true;
+  UpdateInterruptFaultPage(Thread);
+}
+
+void SignalDelegator::ResetLeaveBlock(FEX::HLE::ThreadStateObject* Thread) {
+  Thread->SignalInfo.LeaveBlock = false;
+  // The invalidation has emptied the call-return stack, but the block went on after it. If it ended with a call, its address is on the
+  // stack again. The function mustn't return to it, as the block's page isn't protected anymore. Empty all of it, because the stack pointer
+  // doesn't show where the address is: leaving a block sets that to an older value.
+  FEXCore::Allocator::VirtualDontNeed(Thread->Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+}
+
 ArchHelpers::Context::ContextBackup*
 SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, int Signal, void* ucontext, bool IsGuestSignal) {
   // We can end up getting a signal at any point in our host state
@@ -256,6 +299,12 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
     ThreadObject->SignalInfo.InSigSuspend = false;
   } else {
     Context->GuestSigMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
+  }
+
+  // The interrupted code still has to leave its block when it goes on. A guest handler can go on with it without telling us, by a jump.
+  if (ThreadObject->SignalInfo.LeaveBlock) {
+    Context->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_LEAVE_BLOCK;
+    ResetLeaveBlock(ThreadObject);
   }
 
   // Store fault to top status and then reset it
@@ -452,10 +501,14 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     }
   }
 
+  auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+  if (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_LEAVE_BLOCK) {
+    LeaveBlockAtNextCheck(ThreadObject);
+  }
+
   if (Type != RestoreType::TYPE_PAUSE) {
     constexpr uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
     RestoredGuestMask &= IgnoredSignalsMask;
-    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
     ThreadObject->SignalInfo.CurrentSignalMask.Val = RestoredGuestMask;
     const uint64_t RestoredHostMask = MaskToHostSigMask(RestoredGuestMask | GetDeferredSignalsMask(ThreadObject));
     memcpy(&ArchHelpers::Context::GetUContext(ucontext)->uc_sigmask, &RestoredHostMask, sizeof(uint64_t));
@@ -577,6 +630,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   uint32_t eflags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
   ContextBackup->OriginalEFLAGS = eflags;
 
+  SetFaultFields(Thread, ContextBackup, Signal, HostSigInfo, ucontext);
+
   if (Is64BitMode) {
     NewGuestSP = SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
   } else {
@@ -652,8 +707,7 @@ bool SignalDelegator::HandleSIGILL(FEXCore::Core::InternalThreadState* Thread, i
     if (ThreadObject->SignalInfo.DeferredSignalFrameCount != 0) {
       // Keep InterruptFaultPage in sync with the restored mask: re-arm to PROT_NONE if any
       // queued deferred signal is now deliverable, or disarm to RW if all remain blocked.
-      mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage),
-               HasDeliverableDeferredSignal(ThreadObject) ? PROT_NONE : (PROT_READ | PROT_WRITE));
+      UpdateInterruptFaultPage(ThreadObject);
     }
     return true;
   }
@@ -770,8 +824,7 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
     --Thread->CurrentFrame->SignalHandlerRefCounter;
 
     if (ThreadObject->SignalInfo.DeferredSignalFrameCount != 0) {
-      mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage),
-               HasDeliverableDeferredSignal(ThreadObject) ? PROT_NONE : (PROT_READ | PROT_WRITE));
+      UpdateInterruptFaultPage(ThreadObject);
     }
 
     ThreadObject->SignalReason.store(SignalEvent::Nothing);
@@ -885,6 +938,12 @@ bool SignalDelegator::IsSyscallFinished(const FEXCore::Core::InternalThreadState
 #else
   return false;
 #endif
+}
+
+void SignalDelegator::UpdateInterruptFaultPage(const FEX::HLE::ThreadStateObject* ThreadObject) const {
+  auto& Page = ThreadObject->Thread->InterruptFaultPage;
+  const bool Fault = ThreadObject->SignalInfo.LeaveBlock || HasDeliverableDeferredSignal(ThreadObject);
+  mprotect(reinterpret_cast<void*>(&Page), sizeof(Page), Fault ? PROT_NONE : (PROT_READ | PROT_WRITE));
 }
 
 bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* Thread, int Signal, void* Info, void* UContext) {
@@ -1050,6 +1109,22 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
         // CurrentSignalMask (e.g. inside a synchronous SIGSEGV handler whose sa_mask blocks SIGUSR1).
         // Leave InterruptFaultPage RW and preserve uc_sigmask; rt_sigreturn or rt_sigprocmask will
         // re-arm InterruptFaultPage once a deferred signal becomes unblocked.
+        if (ThreadObject->SignalInfo.LeaveBlock) {
+          const uint64_t CheckPC = ArchHelpers::Context::GetPc(UContext);
+          const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, CheckPC);
+          if (InJIT || IsAddressInDispatcher(CheckPC)) {
+            ResetLeaveBlock(ThreadObject);
+            // In the dispatcher the thread has left the block already, and a syscall or thunk doesn't go back to it either, so there is
+            // nothing left to do. If the page stayed protected, every check in the syscall's C++ code would fault for nothing.
+            if (InJIT && Thread->CurrentFrame->InSyscallInfo == 0) {
+              LeaveBlock(Thread, UContext, false);
+            }
+          } else {
+            // C++ code that the block has called. The block may go on after it, so leave this to its next check. Skip this one.
+            UpdateInterruptFaultPage(ThreadObject);
+            ArchHelpers::Context::SetPc(UContext, CheckPC + 4);
+          }
+        }
         return;
       }
 
@@ -1170,8 +1245,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   }
 
   auto RearmDeferredFaultIfNeeded = [&]() {
-    if (FromDeferredFault && HasDeliverableDeferredSignal(ThreadObject)) {
-      mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
+    if (FromDeferredFault) {
+      UpdateInterruptFaultPage(ThreadObject);
     }
   };
 
@@ -1216,8 +1291,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       // re-arm to PROT_NONE if another unblocked deferred signal remains (so a long-running or
       // non-returning handler cannot starve it), or disarm to RW if NewGuestMask blocks them all.
       if (ThreadObject->SignalInfo.DeferredSignalFrameCount != 0) {
-        mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage),
-                 HasDeliverableDeferredSignal(ThreadObject) ? PROT_NONE : (PROT_READ | PROT_WRITE));
+        UpdateInterruptFaultPage(ThreadObject);
       }
 
       // We handled this signal, continue running
@@ -1285,6 +1359,10 @@ bool SignalDelegator::InstallHostThunk(int Signal) {
 
   // Default flags for us
   SignalHandler.HostAction.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  if (Signal == SIGSEGV) {
+    // The guest gets to know when an address isn't a canonical one because of its top byte. Before Linux 5.11 this does nothing.
+    SignalHandler.HostAction.sa_flags |= SA_EXPOSE_TAGBITS;
+  }
 
   bool Result = UpdateHostThunk(Signal);
 
@@ -1813,8 +1891,7 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
     uint64_t HostMask = MaskToHostSigMask(NewMask | GetDeferredSignalsMask(Thread));
 
     if (Thread->Thread && Thread->SignalInfo.DeferredSignalFrameCount != 0) {
-      mprotect(reinterpret_cast<void*>(&Thread->Thread->InterruptFaultPage), sizeof(Thread->Thread->InterruptFaultPage),
-               HasDeliverableDeferredSignal(Thread) ? PROT_NONE : (PROT_READ | PROT_WRITE));
+      UpdateInterruptFaultPage(Thread);
     }
 
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
@@ -1934,8 +2011,7 @@ uint64_t SignalDelegator::GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, u
   }
   const uint64_t RestoredHostMask = MaskToHostSigMask(Thread->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(Thread));
   if (Thread->Thread) {
-    mprotect(reinterpret_cast<void*>(&Thread->Thread->InterruptFaultPage), sizeof(Thread->Thread->InterruptFaultPage),
-             HasDeliverableDeferredSignal(Thread) ? PROT_NONE : (PROT_READ | PROT_WRITE));
+    UpdateInterruptFaultPage(Thread);
   }
   ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &RestoredHostMask, nullptr, 8);
 

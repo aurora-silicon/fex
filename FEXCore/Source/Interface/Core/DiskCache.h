@@ -254,6 +254,10 @@ namespace DiskCache {
     bool IsValidating() const {
       return Validation;
     }
+    // Whether the cache looks for the code of a block, or stores it.
+    bool CanHaveBlock(bool IsFileBacked) const {
+      return (IsReadingDiskCache() || IsWritingDiskCache()) && (IsFileBacked || IsAnonCachingEnabled());
+    }
     bool IsAnonCachingEnabled() const {
       return AnonCaching;
     }
