@@ -1530,6 +1530,48 @@ TEST_CASE("RFCE - marks the blocks that PartialRegisterBfiElimination has to loo
   CHECK(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, Load(IREmit, 0)); }, /*OverwritesCopy=*/true));
 }
 
+TEST_CASE("RFCE - tells the JIT whether the code jumps back") {
+  // Block i ends with a jump to Targets[i]. The last one leaves the function if it has no target.
+  const auto HasBackwardJump = [](std::initializer_list<uint32_t> Targets, uint32_t BlockCount) -> bool {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x6b000, 0, 0, 0, 0);
+    fextl::vector<OrderedNode*> Blocks;
+    for (uint32_t i = 0; i < BlockCount; ++i) {
+      Blocks.push_back(IREmit.CreateCodeNode(i == 0, i * 16));
+      if (i != 0) {
+        IREmit.LinkCodeBlocks(Blocks[i - 1], Blocks[i]);
+      }
+    }
+    Header.first->Blocks = IREmit.WrapNode(Blocks[0]);
+
+    for (uint32_t i = 0; i < BlockCount; ++i) {
+      IREmit.SetCurrentCodeBlock(Blocks[i]);
+      if (i < Targets.size()) {
+        IREmit._Jump(Blocks[Targets.begin()[i]]);
+      } else {
+        IREmit._InvalidateFlags(~0U);
+        IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                             IREmit.Invalid());
+      }
+    }
+
+    // Without the pass, the JIT has to look for loops itself.
+    CHECK(IREmit.ViewIR().GetHeader()->HasBackwardJump);
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+    return IREmit.ViewIR().GetHeader()->HasBackwardJump;
+  };
+
+  CHECK_FALSE(HasBackwardJump({}, 1));
+  CHECK_FALSE(HasBackwardJump({1}, 2));
+  CHECK_FALSE(HasBackwardJump({2, 2}, 3));
+  CHECK(HasBackwardJump({0}, 1));
+  CHECK(HasBackwardJump({1, 0}, 2));
+  CHECK(HasBackwardJump({1, 1}, 3));
+}
+
 TEST_CASE("RFCE - FoldScalarZeroInsert knows nothing about a value that FoldVectorBitwise adds") {
   FEXCore::Utils::PooledAllocatorMalloc Allocator;
   IREmitter IREmit(Allocator, false);

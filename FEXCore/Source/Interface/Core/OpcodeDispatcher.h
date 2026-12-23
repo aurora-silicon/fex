@@ -211,6 +211,10 @@ public:
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
                                          uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0, uint64_t CallReturnRIP = 0) {
     FlushRegisterCache();
+    if (Hint == BranchHint::Call && CallReturnBlock != InvalidNode) {
+      // Tells the JIT where returns come in, see FindPendingInterruptChecks.
+      CallReturnBlock->Op(DualListData.DataBegin())->CW<IROp_CodeBlock>()->ReturnTarget = true;
+    }
     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize, CallReturnRIP);
   }
   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {

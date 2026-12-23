@@ -965,18 +965,32 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
 }
 
 void Arm64JITCore::FindPendingInterruptChecks(bool CheckTF) {
+  // A return through the call-return stack doesn't need a check: the callee was entered through one. So any number of calls and
+  // returns has as many checks as calls, and returns alone end when they have used up the calls before them.
+  // Everything else that enters the block goes through a stub with a check.
+#ifdef _WIN32
+  ReturnsSkipCheck = false;
+#else
+  ReturnsSkipCheck = !CheckTF && !Context::BLOCK_DEBUGGING;
+#endif
+
+  // Most code has no loop.
+  HasLoopHeaders = IR->GetHeader()->HasBackwardJump;
+  if (!HasLoopHeaders) {
+    return;
+  }
+
   LoopHeaders.Reset(IR->GetHeader()->BlockCount);
   EntryBlocks.clear();
-  CallReturnBlocks.clear();
 
-  auto GetBlock = [this](IR::OrderedNodeWrapper Block) {
-    return IR->GetOp<IR::IROp_CodeBlock>(Block);
+  auto AddEdge = [this](uint32_t From, IR::OrderedNodeWrapper To) {
+    LoopHeaders.AddEdge(From, IR->GetOp<IR::IROp_CodeBlock>(To)->ID);
   };
 
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-    auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
+    auto BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
     if (BlockIROp->EntryPoint) {
-      LoopHeaders.SetAlwaysChecked(BlockIROp->ID, true);
+      LoopHeaders.SetAlwaysChecked(BlockIROp->ID, HasCheckAtEntry(BlockIROp));
       EntryBlocks.push_back(BlockIROp->ID);
     }
 
@@ -990,29 +1004,11 @@ void Arm64JITCore::FindPendingInterruptChecks(bool CheckTF) {
     }
     auto [ExitNode, ExitOp] = CodeLast();
     if (ExitOp->Op == IR::OP_JUMP) {
-      LoopHeaders.AddEdge(BlockIROp->ID, GetBlock(ExitOp->C<IR::IROp_Jump>()->TargetBlock)->ID);
+      AddEdge(BlockIROp->ID, ExitOp->C<IR::IROp_Jump>()->TargetBlock);
     } else if (ExitOp->Op == IR::OP_CONDJUMP) {
-      LoopHeaders.AddEdge(BlockIROp->ID, GetBlock(ExitOp->C<IR::IROp_CondJump>()->TrueBlock)->ID);
-      LoopHeaders.AddEdge(BlockIROp->ID, GetBlock(ExitOp->C<IR::IROp_CondJump>()->FalseBlock)->ID);
+      AddEdge(BlockIROp->ID, ExitOp->C<IR::IROp_CondJump>()->TrueBlock);
+      AddEdge(BlockIROp->ID, ExitOp->C<IR::IROp_CondJump>()->FalseBlock);
     }
-#ifndef _WIN32
-    else if (ExitOp->Op == IR::OP_EXITFUNCTION && !CheckTF && !Context::BLOCK_DEBUGGING) {
-      auto Exit = ExitOp->C<IR::IROp_ExitFunction>();
-      if (Exit->Hint == IR::BranchHint::Call && !Exit->CallReturnBlock.IsInvalid()) {
-        // A return through the call-return stack doesn't need a check: the callee was entered through one. So any number of calls and
-        // returns has as many checks as calls, and returns alone end when they have used up the calls before them.
-        // Everything else that enters the block goes through a stub with a check.
-        auto ReturnBlock = GetBlock(Exit->CallReturnBlock);
-        if (ReturnBlock->EntryPoint && ReturnBlock->GuestEntryOffset != 0) {
-          CallReturnBlocks.push_back(ReturnBlock->ID);
-        }
-      }
-    }
-#endif
-  }
-
-  for (const auto ID : CallReturnBlocks) {
-    LoopHeaders.SetAlwaysChecked(ID, false);
   }
 
   for (const auto ID : EntryBlocks) {

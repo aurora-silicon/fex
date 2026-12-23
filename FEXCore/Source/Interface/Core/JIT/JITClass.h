@@ -120,7 +120,8 @@ private:
   // Where to look for pending signals, see FindPendingInterruptChecks.
   LoopHeaderAnalysis LoopHeaders;
   fextl::vector<uint32_t> EntryBlocks;
-  fextl::vector<uint32_t> CallReturnBlocks;
+  bool HasLoopHeaders {};
+  bool ReturnsSkipCheck {};
 
   // Used by ClearPendingStateBeforeStores
   fextl::vector<const IR::IROp_CodeBlock*> OrderedBlocks;
@@ -761,8 +762,12 @@ private:
 
   void FindPendingInterruptChecks(bool CheckTF);
   [[nodiscard]]
+  bool HasCheckAtEntry(const IR::IROp_CodeBlock* Block) const {
+    return Block->EntryPoint && !(ReturnsSkipCheck && Block->ReturnTarget && Block->GuestEntryOffset != 0);
+  }
+  [[nodiscard]]
   bool NeedsPendingInterruptCheck(const IR::IROp_CodeBlock* Block) const {
-    return LoopHeaders.IsAlwaysChecked(Block->ID) || (Block->GuestEntryOffset != 0 && LoopHeaders.IsLoopHeader(Block->ID));
+    return HasCheckAtEntry(Block) || (HasLoopHeaders && Block->GuestEntryOffset != 0 && LoopHeaders.IsLoopHeader(Block->ID));
   }
 
   void EmitPendingInterruptFaultCheck();
