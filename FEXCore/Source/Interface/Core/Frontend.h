@@ -253,7 +253,7 @@ public:
     bool Is64BitMode {};
     bool HasNonDiskCacheableInline {};
     fextl::vector<DecodedBlocks> Blocks;
-    fextl::set<uint64_t> EntryPoints;
+    FlatOrderedSet EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
     // The last call or jump that is translated together with code that isn't between it and the end of the block's address range: a small
@@ -339,8 +339,21 @@ private:
 
   FEX_CONFIG_OPT(EnableCodeCacheValidation, ENABLECODECACHEVALIDATION);
 
+  // Returns the next entry of DecodedBuffer, writable and empty.
+  FEXCore::X86Tables::DecodedInst* ClearNextInstruction();
   DecodedBlockStatus DecodeInstructionImpl(uint64_t PC);
-  DecodedBlockStatus DecodeInstruction(uint64_t PC);
+  // Fetched: FetchInstruction has just succeeded for this instruction.
+  DecodedBlockStatus DecodeInstruction(uint64_t PC, bool Fetched = false);
+
+  // Copies the instruction at InstStream to `Instruction`, before it's known how long it is. Returns false if that could read something
+  // that the instruction doesn't have, or miss something that has to be checked for each of its bytes.
+  bool FetchInstruction();
+  // Decodes the instruction that FetchInstruction has copied, if it has one of the forms that nearly all instructions have. Otherwise, it
+  // changes nothing and returns false, and DecodeInstructionImpl has to decode the instruction. It would do the same for the common forms.
+  bool DecodeCommonInstruction(uint64_t PC);
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  DecodedBlockStatus CheckCommonInstruction(uint64_t PC);
+#endif
 
   void BranchTargetInMultiblockRange();
   bool TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall,
@@ -351,6 +364,9 @@ private:
   bool InstCanContinue() const;
 
   void AddBranchTarget(uint64_t Target);
+
+  // The first block that starts at Address or after it
+  fextl::vector<DecodedBlocks>::iterator FirstBlockFrom(uint64_t Address);
 
   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
   void PruneInlinedBranchDataMasks();
@@ -403,8 +419,8 @@ private:
   uint64_t BlockStartOffset {};
   bool EraseBlock {};
 
-  uint8_t LastFieldReadOffset;
-  uint8_t LastFieldReadSize;
+  uint8_t LastFieldReadOffset {};
+  uint8_t LastFieldReadSize {};
 
   uint64_t ExecutableRangeBase {};
   uint64_t ExecutableRangeEnd {};
@@ -442,8 +458,9 @@ private:
   }
 
   uint8_t InstructionSize {};
-  // Contains the full decoded instruction, unless it is a `Thunk` instruction.
-  std::array<uint8_t, MAX_INST_SIZE> Instruction;
+  // Contains the full decoded instruction, unless it is a `Thunk` instruction. After FetchInstruction, it also has the bytes that follow.
+  // Has room to load 8 bytes from any place in the instruction.
+  std::array<uint8_t, 24> Instruction;
   uint8_t LastEscapePrefix {};
   FEXCore::X86Tables::DecodedInst* DecodeInst;
 

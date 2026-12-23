@@ -58,6 +58,20 @@ static inline uint32_t crc32(const T* Ptr, size_t Size, uint32_t Initial = 0) {
   return Result;
 }
 
+// CRC of the first Size bytes, 1 to 16, of a buffer that has 16 bytes.
+static inline uint32_t crc32_short(const uint8_t* Ptr, size_t Size) {
+#if defined(ARCHITECTURE_arm64)
+  // With a zero initial value, null bytes at the start don't change the result. So move the data to the end, instead of a loop for each
+  // size of the rest.
+  unsigned __int128 Data;
+  __builtin_memcpy(&Data, Ptr, sizeof(Data));
+  Data <<= (sizeof(Data) - Size) * 8;
+  return __crc32d(__crc32d(0, static_cast<uint64_t>(Data)), static_cast<uint64_t>(Data >> 64));
+#else
+  return crc32(Ptr, Size);
+#endif
+}
+
 // CRC of the bytes A followed by the bytes B, from the CRCs of A and B and the size of B.
 static inline uint32_t crc32_append(uint32_t CRCA, uint32_t CRCB, size_t SizeB) {
   // With a zero initial value and no final xor, crc(A, B) == crc(A, zeroes the size of B) ^ crc(B).

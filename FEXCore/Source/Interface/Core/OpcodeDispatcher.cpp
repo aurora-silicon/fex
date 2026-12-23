@@ -913,7 +913,7 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
   if (Multiblock) {
     auto JumpBlock = JumpTargets.find(TargetRIP);
     if (JumpBlock != JumpTargets.end()) {
-      Jump(GetNewJumpBlock(TargetRIP));
+      Jump(JumpBlock->second.BlockEntry);
     } else {
       // If the block isn't a jump target then we need to create an exit block
       auto Jump_ = Jump();

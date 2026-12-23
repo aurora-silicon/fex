@@ -1248,6 +1248,88 @@ TEST_CASE("RFCE - AtomicConstantFoldPass learns whether there are atomic operati
   }
 }
 
+TEST_CASE("RFCE - PartialRegisterBfiElimination learns which blocks have bitfield ops") {
+  struct Case {
+    const char* Name;
+    // What the block has after the pass, or OP_LAST if it has none of the ops that matter
+    IROps Op;
+    Ref (*Build)(IREmitter& IREmit, Ref X, Ref Y);
+  };
+  constexpr auto Size = OpSize::i64Bit;
+  const std::array Cases {
+    Case {"addition", OP_LAST, [](IREmitter& IREmit, Ref X, Ref Y) -> Ref { return IREmit._Add(Size, X, Y); }},
+    Case {"insert", OP_BFI, [](IREmitter& IREmit, Ref X, Ref Y) -> Ref { return IREmit._Bfi(Size, 8, 0, X, Y); }},
+    Case {"low insert", OP_BFXIL, [](IREmitter& IREmit, Ref X, Ref Y) -> Ref { return IREmit._Bfxil(Size, 8, 8, X, Y); }},
+    Case {"extract", OP_BFE, [](IREmitter& IREmit, Ref X, Ref Y) -> Ref { return IREmit._Add(Size, IREmit._Bfe(Size, 8, 0, X), Y); }},
+    Case {"signed", OP_SBFE, [](IREmitter& IREmit, Ref X, Ref Y) -> Ref { return IREmit._Add(Size, IREmit._Sbfe(Size, 8, 0, X), Y); }},
+    Case {"and", OP_AND, [](IREmitter& IREmit, Ref X, Ref Y) -> Ref { return IREmit._And(Size, X, Y); }},
+    // These ops only come up in the pass: because the flags are dead, for a compare of the lower bits, and from two shifts.
+    Case {"and with dead flags", OP_AND, [](IREmitter& IREmit, Ref X, Ref Y) -> Ref { return IREmit._AndWithFlags(Size, X, Y); }},
+    Case {"narrow compare", OP_BFE,
+          [](IREmitter& IREmit, Ref X, Ref Y) -> Ref {
+            IREmit._SubNZCV(OpSize::i8Bit, X, IREmit._Constant(5));
+            return IREmit._NZCVSelect(Size, CondClass::EQ, X, Y);
+          }},
+    Case {"two shifts", OP_BFE,
+          [](IREmitter& IREmit, Ref X, Ref Y) -> Ref {
+            Ref Left = IREmit._Lshl(Size, X, IREmit._InlineConstant(8));
+            return IREmit._Add(Size, IREmit._Lshr(Size, Left, IREmit._InlineConstant(8)), Y);
+          }},
+  };
+
+  for (const auto& Test : Cases) {
+    // The other block only has a copy.
+    for (bool CaseFirst : {false, true}) {
+      CAPTURE(Test.Name, CaseFirst);
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x67000, 0, 1, 0, 0);
+      auto First = IREmit.CreateCodeNode();
+      auto Second = IREmit.CreateCodeNode();
+      Header.first->Blocks = IREmit.WrapNode(First);
+      IREmit.LinkCodeBlocks(First, Second);
+
+      const auto Fill = [&](bool WithCase) {
+        Ref Value = IREmit._LoadRegister(0, RegClass::GPR, Size);
+        if (WithCase) {
+          Value = Test.Build(IREmit, Value, IREmit._LoadRegister(1, RegClass::GPR, Size));
+        }
+        Ref Store = IREmit._StoreRegister(Value, Size);
+        Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+        IREmit._InvalidateFlags(~0U);
+      };
+
+      IREmit.SetCurrentCodeBlock(First);
+      Fill(CaseFirst);
+      IREmit._Jump(Second);
+      IREmit.SetCurrentCodeBlock(Second);
+      Fill(!CaseFirst);
+      IREmit._ExitFunction(Size, IREmit._InlineEntrypointOffset(Size, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+      // Without the pass, PartialRegisterBfiElimination has to look for itself.
+      CHECK(IREmit.ViewIR().GetOp<IROp_CodeBlock>(Ref(First))->HasBitfieldOps);
+      CHECK(IREmit.ViewIR().GetOp<IROp_CodeBlock>(Ref(Second))->HasBitfieldOps);
+
+      CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      for (Ref Block : {Ref(First), Ref(Second)}) {
+        IROps Found = OP_LAST;
+        for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+          for (IROps Op : {OP_BFI, OP_BFXIL, OP_BFE, OP_SBFE, OP_AND}) {
+            Found = IROp->Op == Op ? Op : Found;
+          }
+        }
+        const bool WithCase = (Block == Ref(First)) == CaseFirst;
+        CHECK(Found == (WithCase ? Test.Op : OP_LAST));
+        CHECK(IR.GetOp<IROp_CodeBlock>(Block)->HasBitfieldOps == (Found != OP_LAST));
+      }
+    }
+  }
+}
+
 TEST_CASE("RFCE - SinkCarryInvert moves an inversion on through a block that only jumps") {
   FEXCore::Utils::PooledAllocatorMalloc Allocator;
   IREmitter IREmit(Allocator, false);

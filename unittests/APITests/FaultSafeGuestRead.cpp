@@ -40,6 +40,13 @@ TEST_CASE("FaultSafeGuestRead - valid reads") {
     }
   }
 
+  for (size_t Offset = 0; Offset < 17; ++Offset) {
+    Dst.fill(0xCC);
+    CHECK(FEXCore::FaultSafeGuestRead::CopyGuest16Bytes(Dst.data(), Src.data() + Offset));
+    CHECK(std::memcmp(Dst.data(), Src.data() + Offset, 16) == 0);
+    CHECK(Dst[16] == 0xCC);
+  }
+
   uint64_t FakePC = 0x12345678ULL;
   uint64_t FakeX0 = 0xCAFEBABEULL;
   CHECK_FALSE(FEXCore::FaultSafeGuestRead::TryHandleFault(FakePC, FakeX0, 0xDEADBEEFULL));
@@ -150,6 +157,19 @@ TEST_CASE("FaultSafeGuestRead - PROT_NONE, NULL, cross-page partial copy, and SI
   // Faulting CopyGuestBytes on PROT_NONE at offset 0.
   Buf.fill(0xCC);
   CHECK(FEXCore::FaultSafeGuestRead::CopyGuestBytes(Buf.data(), Mem + PageSize, 16) == 0);
+  CHECK(Buf[0] == 0xCC);
+
+  // CopyGuest16Bytes up to the end of the readable page, across it, and after it.
+  Buf.fill(0xCC);
+  FaultsCaught = 0;
+  CHECK(FEXCore::FaultSafeGuestRead::CopyGuest16Bytes(Buf.data(), Mem + PageSize - 16));
+  CHECK(std::memcmp(Buf.data(), Mem + PageSize - 16, 16) == 0);
+  CHECK(FaultsCaught == 0);
+  Buf.fill(0xCC);
+  CHECK_FALSE(FEXCore::FaultSafeGuestRead::CopyGuest16Bytes(Buf.data(), Mem + PageSize - 15));
+  CHECK_FALSE(FEXCore::FaultSafeGuestRead::CopyGuest16Bytes(Buf.data(), Mem + PageSize));
+  CHECK_FALSE(FEXCore::FaultSafeGuestRead::CopyGuest16Bytes(Buf.data(), nullptr));
+  CHECK(FaultsCaught == 3);
   CHECK(Buf[0] == 0xCC);
 
   // Faulting CopyGuestBytes on unmapped nullptr (both 8-byte and byte-loop paths).

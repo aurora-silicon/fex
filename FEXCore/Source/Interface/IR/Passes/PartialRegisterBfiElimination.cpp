@@ -1018,15 +1018,29 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     return;
   }
 
-  if (NodeToIdx.size() < SSACount) {
-    NodeToIdx.resize(SSACount, -1);
-    NodeToIdxGen.resize(SSACount, 0);
-  }
-
-  NeededBits.assign(SSACount, 0ULL);
+  bool Prepared = false;
 
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+    // Most blocks have no op that a pattern starts at. DeadFlagCalculationElimination looks at every op and leaves a note.
+    const bool HasBitfieldOps = BlockHeader->C<IROp_CodeBlock>()->HasBitfieldOps;
+#if !defined(ASSERTIONS_ENABLED) || !ASSERTIONS_ENABLED
+    // With assertions, go on, to see that the note is right.
+    if (!HasBitfieldOps) {
+      continue;
+    }
+#endif
+
+    if (!Prepared) {
+      Prepared = true;
+      if (NodeToIdx.size() < SSACount) {
+        NodeToIdx.resize(SSACount, -1);
+        NodeToIdxGen.resize(SSACount, 0);
+      }
+      NeededBits.assign(SSACount, 0ULL);
+    }
+
     const BlockWork Work = FindWork(CurrentIR, BlockNode);
+    LOGMAN_THROW_A_FMT(HasBitfieldOps || Work == BlockWork::NoCandidate, "The block has an op that a pattern starts at");
     if (Work == BlockWork::NoCandidate) {
       continue;
     }

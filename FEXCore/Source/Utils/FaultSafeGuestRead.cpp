@@ -12,6 +12,7 @@ extern uint8_t FEX_CopyGuestBytes_Fault8;
 extern uint8_t FEX_CopyGuestBytes_ByteLoop;
 extern uint8_t FEX_CopyGuestBytes_Fault1;
 extern uint8_t FEX_CopyGuestBytes_Done;
+extern uint8_t FEX_CopyGuest16Bytes_FaultInst;
 }
 
 __attribute__((naked, used)) FEX_DEFAULT_VISIBILITY int32_t ReadGuestByte(const uint8_t* Src) {
@@ -68,6 +69,20 @@ __attribute__((naked, used)) FEX_DEFAULT_VISIBILITY size_t CopyGuestBytes(void* 
                    : "memory");
 }
 
+__attribute__((naked, used)) FEX_DEFAULT_VISIBILITY bool CopyGuest16Bytes(void* Dst, const void* Src) {
+  __asm volatile(R"(
+    hint #34
+  .globl FEX_CopyGuest16Bytes_FaultInst
+  .hidden FEX_CopyGuest16Bytes_FaultInst
+  FEX_CopyGuest16Bytes_FaultInst:
+    ldp x2, x3, [x1]
+    stp x2, x3, [x0]
+    mov w0, #1
+    ret
+  )" ::
+                   : "memory");
+}
+
 FEX_DEFAULT_VISIBILITY bool TryHandleFault(uint64_t& PC, uint64_t& X0, uint64_t LR) {
   if (PC == reinterpret_cast<uint64_t>(&FEX_ReadGuestByte_FaultInst)) {
     X0 = ~0ULL;
@@ -80,6 +95,11 @@ FEX_DEFAULT_VISIBILITY bool TryHandleFault(uint64_t& PC, uint64_t& X0, uint64_t 
   }
   if (PC == reinterpret_cast<uint64_t>(&FEX_CopyGuestBytes_Fault1)) {
     PC = reinterpret_cast<uint64_t>(&FEX_CopyGuestBytes_Done);
+    return true;
+  }
+  if (PC == reinterpret_cast<uint64_t>(&FEX_CopyGuest16Bytes_FaultInst)) {
+    X0 = 0;
+    PC = LR;
     return true;
   }
   return false;
@@ -97,6 +117,11 @@ FEX_DEFAULT_VISIBILITY size_t CopyGuestBytes(void* Dst, const void* Src, size_t 
   }
   std::memcpy(Dst, Src, Size);
   return Size;
+}
+
+FEX_DEFAULT_VISIBILITY bool CopyGuest16Bytes(void* Dst, const void* Src) {
+  std::memcpy(Dst, Src, 16);
+  return true;
 }
 
 FEX_DEFAULT_VISIBILITY bool TryHandleFault(uint64_t& PC, uint64_t& X0, uint64_t LR) {

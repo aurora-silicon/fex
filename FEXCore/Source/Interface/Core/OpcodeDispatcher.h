@@ -137,6 +137,7 @@ public:
     }
 
     it->second.HaveEmitted = true;
+    JumpTargets.SetCurrent(it);
 
     if (CurrentCodeBlock->Wrapped(DualListData.ListBegin()).ID() == it->second.BlockEntry->Wrapped(DualListData.ListBegin()).ID()) {
       return;
@@ -1514,6 +1515,7 @@ private:
 
     void clear() {
       Entries.clear();
+      Next = 0;
     }
     void reserve(size_t Capacity) {
       Entries.reserve(Capacity);
@@ -1538,6 +1540,11 @@ private:
       return Entries.end();
     }
 
+    // Tells which block is being translated, so that find looks at the one after it first.
+    void SetCurrent(iterator Current) {
+      Next = static_cast<size_t>(Current - Entries.begin()) + 1;
+    }
+
     void emplace_back(uint64_t Key, JumpTargetInfo Value) {
       Entries.emplace_back(Key, Value);
     }
@@ -1551,31 +1558,37 @@ private:
     }
 
     iterator find(uint64_t Key) {
-      if (Entries.empty() || Key < Entries.front().first || Key > Entries.back().first) {
-        return Entries.end();
-      }
-      auto It = std::lower_bound(Entries.begin(), Entries.end(), Key,
-                                 [](const value_type& Entry, uint64_t Target) { return Entry.first < Target; });
-      if (It != Entries.end() && It->first == Key) {
-        return It;
-      }
-      return Entries.end();
+      return Entries.begin() + IndexOf(Key);
     }
 
     const_iterator find(uint64_t Key) const {
-      if (Entries.empty() || Key < Entries.front().first || Key > Entries.back().first) {
-        return Entries.end();
-      }
-      auto It = std::lower_bound(Entries.begin(), Entries.end(), Key,
-                                 [](const value_type& Entry, uint64_t Target) { return Entry.first < Target; });
-      if (It != Entries.end() && It->first == Key) {
-        return It;
-      }
-      return Entries.end();
+      return Entries.begin() + IndexOf(Key);
     }
 
   private:
+    // The index of Key, or the number of entries if it isn't there
+    size_t IndexOf(uint64_t Key) const {
+      const size_t Size = Entries.size();
+      // Where a conditional jump goes on if it isn't taken, where a call returns to, and the block that is translated next
+      if (Next < Size && Entries[Next].first == Key) {
+        return Next;
+      }
+      if (Size == 0 || Key < Entries.front().first || Key > Entries.back().first) {
+        return Size;
+      }
+      // Find the last entry that isn't above Key. No branch depends on the entries, because it would be mispredicted half of the time.
+      size_t Index = 0;
+      for (size_t Count = Size; Count > 1;) {
+        const size_t Half = Count / 2;
+        Index += Entries[Index + Half].first <= Key ? Half : 0;
+        Count -= Half;
+      }
+      return Entries[Index].first == Key ? Index : Size;
+    }
+
     fextl::vector<value_type> Entries;
+    // The entry after the one of the block that is being translated
+    size_t Next {};
   };
 
   FEXCore::Context::ContextImpl* CTX {};
