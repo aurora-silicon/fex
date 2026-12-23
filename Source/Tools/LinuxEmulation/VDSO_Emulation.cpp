@@ -423,6 +423,10 @@ VDSOParser::VDSOParser(const uint8_t* HeaderBase) {
   const char* DynamicStringTable = reinterpret_cast<const char*>(&HeaderBase[DynamicStringHeader->sh_offset]);
   const size_t DynamicStringSize = static_cast<size_t>(DynamicStringHeader->sh_size);
 
+  const auto LoadBias = FEXCore::Utils::ComputeVDSOLoadBias(
+    reinterpret_cast<uint64_t>(HeaderBase),
+    std::span {reinterpret_cast<const Elf64_Phdr*>(&HeaderBase[Header->e_phoff]), static_cast<size_t>(Header->e_phnum)});
+
   // Scan all the symbols and populate the look-up table.
   for (size_t i = 0; i < NumberOfDynamicSymbols; ++i) {
     auto Offset = DynamicSymbolHeader->sh_offset + (i * DynamicSymbolHeader->sh_entsize);
@@ -431,8 +435,7 @@ VDSOParser::VDSOParser(const uint8_t* HeaderBase) {
     if (Symbol->st_info != 0 && Symbol->st_shndx != SHN_UNDEF) {
       const auto Name = FEXCore::Utils::ReadVDSOBoundedString(DynamicStringTable, DynamicStringSize, Symbol->st_name);
       if (Name && !Name->empty()) {
-        auto SymbolPtr = HeaderBase + Symbol->st_value;
-        Symbols[*Name] = const_cast<void*>(static_cast<const void*>(SymbolPtr));
+        Symbols[*Name] = reinterpret_cast<void*>(LoadBias + Symbol->st_value);
       }
     }
   }
