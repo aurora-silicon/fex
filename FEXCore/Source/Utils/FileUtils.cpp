@@ -38,6 +38,7 @@ FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& 
             S_ISDIR(Stat.st_mode) ? PathInfo::PathType::Directory :
                                     PathInfo::PathType::Other,
     .SecondsSinceWrite = static_cast<int64_t>(::time(nullptr)) - static_cast<int64_t>(Stat.st_mtime),
+    .Size = static_cast<uint64_t>(Stat.st_size),
   };
 }
 
@@ -287,6 +288,7 @@ FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& 
             (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)                               ? PathInfo::PathType::Directory :
                                                                                                PathInfo::PathType::Regular,
     .SecondsSinceWrite = static_cast<int64_t>(ToTicks(Now) - ToTicks(Data.ftLastWriteTime)) / TICKS_PER_SECOND,
+    .Size = (uint64_t {Data.nFileSizeHigh} << 32) | Data.nFileSizeLow,
   };
 }
 
