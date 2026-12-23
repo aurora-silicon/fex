@@ -1699,8 +1699,14 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
   NeededBits.assign(SSACount, 0ULL);
 
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
-    // Much of the code is in blocks without anything to do here, and nothing changes in most of the other blocks either.
+    // Most of the code is in blocks without anything to do here, which the flag pass has found. Most of the others also stay as they are.
     Candidate First {};
+    if (!BlockHeader->C<IROp_CodeBlock>()->MayHavePartials) {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+      LOGMAN_THROW_A_FMT(!FindCandidate(CurrentIR, BlockNode, First), "The flag pass has to find every candidate");
+#endif
+      continue;
+    }
     const bool HasCandidate = FindCandidate(CurrentIR, BlockNode, First);
     const BlockWork Work = HasCandidate ? FindWork(CurrentIR, BlockNode, First) : BlockWork::Nothing;
     for (Ref Front : CopyRegions) {
