@@ -227,6 +227,7 @@ constexpr bool IsNonBarrierOp(IROps Op) {
 enum OpTrait : uint8_t {
   // Ends the region in which writes of static registers can go away.
   TRAIT_BARRIER = 1U << 0,
+  // Has to stay even if nothing uses the result, with its operands.
   TRAIT_SIDE_EFFECTS = 1U << 1,
   // Can go away if nothing uses the result.
   TRAIT_PURE = 1U << 2,
@@ -244,7 +245,7 @@ constexpr auto OpTraits = [] {
     if (!IsNonBarrierOp(IROps(Op))) {
       Ret[Op] |= TRAIT_BARRIER;
     }
-    if (IR::HasSideEffects_[Op]) {
+    if (IR::HasSideEffects_[Op] || IR::KeepUnused_[Op]) {
       Ret[Op] |= TRAIT_SIDE_EFFECTS;
     } else if (IR::IRDest[Op] && Op != OP_INLINECONSTANT && Op != OP_INLINEENTRYPOINTOFFSET) {
       Ret[Op] |= TRAIT_PURE;
@@ -1136,7 +1137,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       }
 
       const bool NonBarrier = IsNonBarrierOp(Op->Op);
-      const bool SideEffects = IR::HasSideEffects(Op->Op);
+      const bool SideEffects = OpTraits[Op->Op] & TRAIT_SIDE_EFFECTS;
       const uint8_t NumArgs = IR::GetRAArgs(Op->Op);
 
       for (uint8_t a = 0; a < NumArgs; ++a) {
@@ -1198,10 +1199,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         return false;
       }
       const IROps OpCode = Insts[Idx].Op->Op;
-      if (OpCode == OP_INLINECONSTANT || OpCode == OP_INLINEENTRYPOINTOFFSET) {
-        return false;
-      }
-      return IR::GetHasDest(OpCode) && !IR::HasSideEffects(OpCode) && Insts[Idx].Node->GetUses() == 0;
+      return (OpTraits[OpCode] & TRAIT_PURE) && Insts[Idx].Node->GetUses() == 0;
     };
 
     // Eliminating a zero-offset Bfe/Sbfe/And extends SrcIdx's live range to the

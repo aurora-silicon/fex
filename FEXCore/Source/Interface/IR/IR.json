@@ -50,6 +50,9 @@
     "* AccessesGuestMemory",
     "  * The op can fault, and the signal handler of the guest sees the state at that point",
     "  * RecordGuestMemoryAccess is called before the op is emitted",
+    "* KeepUnused",
+    "  * The op also sets the invalid flag of the x87 status word, so it stays even if nothing uses its result",
+    "  * It has no other side effects, and passes can move accesses of guest registers across it",
     "* EmitValidation",
     "  * List of validations to emit for the IR emitter",
     "  * These are validations that can't be automatically inferred and need to be hand-written",
@@ -3359,6 +3362,7 @@
       },
       "FPR = F80Add FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80SubStack u8:$DstStack, u8:$SrcStack1, u8:$SrcStack2": {
@@ -3392,6 +3396,7 @@
           "`FPR = X80Src2 - X80Src1`"
         ],
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80MulStack u8:$SrcStack1, u8:$SrcStack2": {
@@ -3410,6 +3415,7 @@
       },
       "FPR = F80Mul FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80DivStack u8:$DstStack, u8:$SrcStack1, u8:$SrcStack2": {
@@ -3446,6 +3452,7 @@
           "`FPR = X80Src1 / X80Src2`"
         ],
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80StackXchange u8:$SrcStack": {
@@ -3490,6 +3497,7 @@
       },
       "FPR = F80ATAN FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80FPREMStack": {
@@ -3498,6 +3506,7 @@
       },
       "FPR = F80FPREM FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80FPREM1Stack": {
@@ -3506,6 +3515,7 @@
       },
       "FPR = F80FPREM1 FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80SCALEStack": {
@@ -3514,6 +3524,7 @@
       },
       "FPR = F80SCALE FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80CVT OpSize:#Size, FPR:$X80Src": {
@@ -3541,6 +3552,7 @@
       },
       "FPR = F80Round FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80F2XM1Stack": {
@@ -3549,10 +3561,12 @@
       },
       "FPR = F80F2XM1 FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80TAN FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80SINStack": {
@@ -3561,6 +3575,7 @@
       },
       "FPR = F80SIN FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80COSStack": {
@@ -3569,6 +3584,7 @@
       },
       "FPR = F80COS FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR:$Sin, FPR:$Cos = F80SINCOS FPR:$X80Src": {
@@ -3586,6 +3602,7 @@
       },
       "FPR = F80SQRT FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80XTRACT_EXP FPR:$X80Src": {
@@ -3647,6 +3664,7 @@
       },
       "FPR = F80FYL2X FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80FYL2XP1Stack": {
@@ -3661,6 +3679,7 @@
       },
       "FPR = F80FYL2XP1 FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80VBSLStack OpSize:#RegisterSize, FPR:$VectorMask, u8:$SrcStack1, u8:$SrcStack2": {

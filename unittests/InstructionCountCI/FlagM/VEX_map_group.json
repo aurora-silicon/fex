@@ -9,7 +9,7 @@
     "DisabledHostFeatures": [
       "AFP"
     ],
-    "BinaryCacheVersion": 75
+    "BinaryCacheVersion": 78
   },
   "Instructions": {
     "blsr eax, ebx": {

@@ -14,7 +14,7 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 75
+    "BinaryCacheVersion": 78
   },
   "Comment": [
     "Verify LRCPC2 TSO anchor caching reuses 256-byte and 4 KiB boundary anchors",
