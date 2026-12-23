@@ -1184,6 +1184,13 @@ public:
     }
   }
 
+  // Whether this uses so little memory that keeping it for another thread is worth it (see Context::ParkThread)
+  bool IsSmall() const {
+    constexpr size_t MaxL2Size = 1024 * 1024;
+    constexpr size_t MaxCodePages = 1024;
+    return L1Committed <= MIN_L1_SIZE && PageMemoryCommitted <= MaxL2Size && CachedCodePages.size() <= MaxCodePages;
+  }
+
   uintptr_t GetL1Pointer() const {
     return L1Pointer;
   }
@@ -1253,6 +1260,11 @@ private:
           return;
         }
         // We don't have a page pointer for this address
+        if (!CommitPagePointer(Address)) [[unlikely]] {
+          // The kernel has no memory for us. L1 and L3 have the block, that is enough.
+          return;
+        }
+
         // Allocate one now if we can
         uintptr_t NewPageBacking = AllocateBackingForPage();
         if (!NewPageBacking) {
@@ -1278,18 +1290,25 @@ private:
   }
 
   uintptr_t AllocateBackingForPage() {
-    uintptr_t NewBase = AllocateOffset;
     uintptr_t NewEnd = AllocateOffset + SIZE_PER_PAGE;
 
-    if (NewEnd >= CODE_SIZE) {
+    if (NewEnd >= CODE_SIZE || !CommitPageMemory(NewEnd)) {
       // We ran out of block backing space. Need to clear the block cache and tell the JIT cores to clear their caches as well
       // Tell whatever is calling this that it needs to do it.
       return 0;
     }
 
     AllocateOffset = NewEnd;
-    return PageMemory + NewBase;
+    // From the end to the front, so that the used part is next to L1.
+    return L1Pointer - NewEnd;
   }
+
+  // Makes a part of the cache writable.
+  static bool Commit(uintptr_t Ptr, size_t Size);
+  // Makes the part of PagePointer writable that has the entry for this page.
+  bool CommitPagePointer(size_t Page);
+  // Makes the last Size bytes of PageMemory writable.
+  bool CommitPageMemory(size_t Size);
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
@@ -1312,9 +1331,19 @@ private:
 
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+  constexpr static size_t MIN_L1_SIZE = MIN_L1_ENTRIES * sizeof(LookupCacheEntry);
   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
 
   size_t AllocateOffset {};
+
+  // What is writable of PagePointer and of PageMemory. One part of PagePointer is for 512 MB of guest memory, so most threads use two or
+  // three. The first MIN_PAGE_MEMORY_COMMIT bytes of PageMemory are for eight guest pages with code.
+  constexpr static size_t PAGE_POINTER_COMMIT = 1024 * 1024;
+  constexpr static size_t MIN_PAGE_MEMORY_COMMIT = 8 * SIZE_PER_PAGE;
+  fextl::vector<bool> PagePointerCommitted;
+  size_t PageMemoryCommitted {};
+  // What is writable of the L1. This doesn't get smaller when the L1 shrinks.
+  size_t L1Committed {};
 
   FEXCore::Context::ContextImpl* ctx;
   uint64_t VirtualMemSize {};

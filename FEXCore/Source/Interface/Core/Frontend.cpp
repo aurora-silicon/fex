@@ -933,6 +933,10 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
   LastEscapePrefix = 0;
   Instruction.fill(0);
 
+  if (DecodedSize >= DecodedBufferWritable) [[unlikely]] {
+    constexpr size_t EntrySize = sizeof(FEXCore::X86Tables::DecodedInst);
+    DecodedBufferWritable = PoolObject.MakeWritable(0, 0, EntrySize * DefaultDecodedBufferSize, EntrySize * (DecodedSize + 1)) / EntrySize;
+  }
   DecodeInst = &DecodedBuffer[DecodedSize];
   memset(DecodeInst, 0, sizeof(DecodedInst));
   DecodeInst->PC = PC;
@@ -2829,6 +2833,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   JumpTables.clear();
   MaxCondBranchBackwards = ~0ULL;
   DecodedBuffer = PoolObject.ReownOrClaimBuffer();
+  DecodedBufferWritable = PoolObject.GetWritableSize(0) / sizeof(FEXCore::X86Tables::DecodedInst);
   // Protections may have changed since the last decode, and whether code needs inline SMC checks depends on them
   ExecutableRangeBase = 0;
   ExecutableRangeEnd = 0;

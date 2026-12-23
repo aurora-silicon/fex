@@ -215,6 +215,10 @@ public:
    */
   void DestroyThread(FEXCore::Core::InternalThreadState* Thread) override;
 
+  bool ParkThread(FEXCore::Core::InternalThreadState* Thread) override;
+  void ResetParkedThread(FEXCore::Core::InternalThreadState* Thread, const FEXCore::Core::CPUState& NewThreadState) override;
+  void UnparkThread(FEXCore::Core::InternalThreadState* Thread) override;
+
 #ifndef _WIN32
   void PauseBeforeFork() override;
   void ResumeAfterFork(bool Child) override;
@@ -622,7 +626,7 @@ private:
   std::mutex CodeBufferListLock;
   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
 
-  // Every live thread of this context. Maintained by CreateThread/DestroyThread; only used to kick threads
+  // Every live or parked thread of this context. Maintained by CreateThread/DestroyThread; only used to kick threads
   // out of retired CodeBuffer generations. Locked after CodeInvalidationMutex, never before it.
   FEXCore::ForkableUniqueMutex ThreadListLock;
   fextl::vector<FEXCore::Core::InternalThreadState*> ThreadList;
