@@ -95,7 +95,11 @@ public:
 
   uint64_t RegisterGuestSigAltStack(FEX::HLE::ThreadStateObject* Thread, const stack_t* ss, stack_t* old_ss);
 
-  uint64_t GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset);
+  /**
+   * @param LastStep True if the guest's syscall is done after this. Signals that arrive once the new mask is set then wait until the
+   * guest's registers have the result, like after LastSyscall. So nothing that comes after this may block.
+   */
+  uint64_t GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset, bool LastStep = false);
   uint64_t GuestSigPending(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize);
   uint64_t GuestSigSuspend(FEX::HLE::ThreadStateObject* Thread, uint64_t* set, size_t sigsetsize);
   uint64_t GuestSigTimedWait(uint64_t* set, siginfo_t* info, const struct timespec* timeout, size_t sigsetsize);
@@ -295,12 +299,19 @@ private:
     ///< FP state now follows after this.
   };
 
+  ///< Sets the initial state of the FPU, including MXCSR and the vector registers.
+  static void ResetFPUState(FEXCore::Core::CpuStateFrame* Frame);
+
   uint64_t RestoreFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
                             FEXCore::Core::CpuStateFrame* Frame);
   uint64_t RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
                              FEXCore::Core::CpuStateFrame* Frame);
   uint64_t RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* Context,
                                FEXCore::Core::CpuStateFrame* Frame);
+
+  ///< Changes the host's siginfo of a fault to the one of an x86 CPU, and sets the thread's LastFault for the signal frame.
+  void SetFaultFields(FEXCore::Core::InternalThreadState* Thread, const ArchHelpers::Context::ContextBackup* ContextBackup, int Signal,
+                      siginfo_t* SigInfo, void* ucontext);
 
   ///< Setup the signal frame for x64.
   uint64_t SetupFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
@@ -333,6 +344,7 @@ private:
   uint64_t MaskToHostSigMask(uint64_t GuestMask) const;
   uint64_t GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject) const;
   bool HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateObject* ThreadObject) const;
+  bool IsSyscallFinished(const FEXCore::Core::InternalThreadState* Thread, uint64_t PC) const;
 
   // Runs the guest handlers of queued signals that the guest does not block. Not in a signal-deferring section or with SIGSEGV masked.
   void DeliverDeferredSignals(FEX::HLE::ThreadStateObject* Thread) const;

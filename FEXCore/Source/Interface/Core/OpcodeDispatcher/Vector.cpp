@@ -56,7 +56,7 @@ void OpDispatchBuilder::MOVVectorNTOp(OpcodeArgs, bool IsAVX) {
 
   if (Op->Dest.IsGPR() && Size >= OpSize::i128Bit) {
     ///< MOVNTDQA load non-temporal comes from SSE4.1 and is extended by AVX/AVX2.
-    Ref SrcAddr = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.LoadData = false});
+    Ref SrcAddr = MakeSegmentAddress(Op, Op->Src[0]);
     auto Src = _VLoadNonTemporal(Size, SrcAddr, 0);
 
     if (IsAVX) {
@@ -81,7 +81,7 @@ void OpDispatchBuilder::MOVVectorNTOp(OpcodeArgs, bool IsAVX) {
       // MMX 64-bit comes from MOVNTQ
       StoreResultFPR(Op, Src, OpSize::i8Bit, MemoryAccessType::STREAM);
     } else {
-      Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+      Ref Dest = MakeSegmentAddress(Op, Op->Dest);
 
       // Single store non-temporal for larger operations.
       _VStoreNonTemporal(Size, Src, Dest, 0);
@@ -3173,7 +3173,7 @@ void OpDispatchBuilder::MOVBetweenGPR_FPR(OpcodeArgs, VectorOpType VectorType) {
       const auto DstSize = std::max(OpSize::i32Bit, OpSizeFromDst(Op));
 
       // Storing first element to memory.
-      Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
+      Ref Dest = MakeSegmentAddress(Op, Op->Dest);
       _StoreMemFPR(DstSize, Dest, Src, OpSize::i8Bit);
     }
   }
@@ -4803,9 +4803,9 @@ void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSiz
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
-  // Mask register is encoded within bits [7:4] of the selector
+  // Mask register is encoded within bits [7:4] of the selector. 32-bit code has only eight registers, and the CPU ignores bit 7.
   const auto Src3Selector = Op->Src[2].Literal();
-  Ref Mask = LoadXMMRegister((Src3Selector >> 4) & 0b1111);
+  Ref Mask = LoadXMMRegister((Src3Selector >> 4) & (Is64BitMode ? 0b1111 : 0b111));
 
   Ref Shifted = _VSShrI(SrcSize, ElementSize, Mask, ElementSizeBits - 1);
   Ref Result = _VBSL(SrcSize, Shifted, Src2, Src1);
@@ -6353,6 +6353,12 @@ OpDispatchBuilder::RefVSIB OpDispatchBuilder::LoadVSIB(const X86Tables::DecodedO
     }
   } else {
     A.Displacement = static_cast<int32_t>(Operand.Data.SIB.Offset);
+  }
+
+  // The segment base can be a part of the base address, because the order of the additions doesn't matter.
+  // TODO: It does with the address size prefix, because the gather operations truncate the whole sum, and not only what comes before the segment.
+  if (Ref Segment = GetSegment(Op->Flags)) {
+    A.BaseAddr = A.BaseAddr ? Add(OpSize::i64Bit, A.BaseAddr, Segment) : Segment;
   }
 
   return A;

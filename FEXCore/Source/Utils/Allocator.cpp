@@ -418,7 +418,7 @@ fextl::vector<MemoryRegion> Setup48BitAllocatorIfExists(size_t PageSize) {
     return {};
   }
 
-  uintptr_t Begin48BitVA = 0x0'8000'0000'0000ULL;
+  uintptr_t Begin48BitVA = AlignUp(X86_64_TASK_SIZE, std::max<uint64_t>(PageSize, FEXCore::Utils::FEX_PAGE_SIZE));
   uintptr_t End48BitVA = 0x1'0000'0000'0000ULL;
   auto Regions = StealMemoryRegion(Begin48BitVA, End48BitVA);
   if (Regions.empty()) {

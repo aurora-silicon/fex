@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include "Interface/Core/JIT/SuspendAnalysis.h"
@@ -55,7 +56,16 @@ public:
 
   [[nodiscard]]
   CPUBackend::CompiledCode EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
-                                       FEXCore::Core::DebugData* DebugData, bool CheckTF) override;
+                                       FEXCore::Core::DebugData* DebugData, bool CheckTF, uint32_t HotCount) override;
+
+  [[nodiscard]]
+  FEXCore::Core::DebugData& GetDebugData() override {
+    return UnitDebugData;
+  }
+
+  void Recycle(CompiledCode&& Code) override {
+    CodeData = std::move(Code);
+  }
 
   [[nodiscard]]
   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
@@ -138,6 +148,8 @@ private:
   }
 
   fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
+  // For a unit of one block, which no call inside of it can return to. Needs no memory.
+  ARMEmitter::BiDirectionalLabel OnlyBlockReturnTarget {};
 
   struct PendingJumpThunk {
     uint64_t CallerAddress;
@@ -194,6 +206,21 @@ private:
     bool CarryInverted;
   };
   fextl::vector<PendingDivideErrorStub> PendingDivideErrorStubs;
+  struct PendingCodeChangedStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    // The guest instruction that has to be translated again
+    uint64_t GuestEntryOffset;
+  };
+  fextl::vector<PendingCodeChangedStub> PendingCodeChangedStubs;
+
+  // Sets the x86 flags of a COMISS after the branch on it was taken.
+  struct PendingFloatFlagsStub {
+    ARMEmitter::ForwardLabel Label;
+    ARMEmitter::BiDirectionalLabel* Target;
+    IR::CondClass Cond;
+    uint8_t Flags;
+  };
+  fextl::vector<PendingFloatFlagsStub> PendingFloatFlagsStubs;
 
 #ifdef _WIN32
   struct PendingExternalEntryStub {
@@ -447,7 +474,24 @@ private:
     uint32_t End;
   };
 
+  // Leaves a unit that counts to the guest address in TMP1. It won't run often enough to make up for linking its exits, or for the
+  // time that it takes to emit a lookup.
+  void EmitUnlinkedExit(bool Call) {
+    str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, UnlinkedExit));
+    if (Call) {
+      blr(TMP2);
+    } else {
+      br(TMP2);
+    }
+  }
+
   void EmitLinkedBranch(uint64_t GuestRIP, bool Call, uint64_t PatchSiteAddress = 0, uint8_t PatchSiteSize = 0) {
+    if (HotCount) {
+      InsertGuestRIPMove(TMP1, GuestRIP);
+      EmitUnlinkedExit(Call);
+      return;
+    }
     PendingJumpThunks.push_back({GetCursorAddress<uint64_t>(), GuestRIP, {}, PatchSiteAddress, PatchSiteSize});
     auto& Thunk = PendingJumpThunks.back();
     BindOrRestart(&Thunk.Label);
@@ -632,6 +676,7 @@ private:
   }
 
   IR::RegisterAllocationPass* RAPass {};
+  FEXCore::Core::DebugData UnitDebugData {};
   FEXCore::Core::DebugData* DebugData {};
 
   void ResetStack();
@@ -757,9 +802,19 @@ private:
   // Adds code that raises #DE for the guest instruction that is being compiled, and returns the label to branch to. The next call can
   // invalidate the pointer.
   ARMEmitter::ForwardLabel* AddDivideErrorStub();
+  void EmitCodeChangedStubs();
+  // Turns the raw flags of an FCMP into those of a COMISS. Cond is a condition that is known to hold for the raw flags.
+  void EmitFloatFlags(IR::CondClass Cond, uint8_t Flags);
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck(uint32_t GuestEntryOffset);
+
+  // Not 0 while a unit is compiled that counts its entries. The count is in front of its code.
+  uint32_t HotCount {};
+  ARMEmitter::BackwardLabel EntryCount {};
+  // Guest address of the entry, for the addresses in a unit that counts. See InsertGuestRIPMove.
+  ARMEmitter::BackwardLabel EntryRIP {};
+  ARMEmitter::ForwardLabel CountUsedUp {};
 
   // ARM64EC lazy FEAT_AFP: emit a 2-instruction (3 under far jumps) fast-path guard (ldrb + cbz to cold stub)
   // before the first AFP-dependent op in a basic block so FPCR.NEP|AH are only enabled on demand.
