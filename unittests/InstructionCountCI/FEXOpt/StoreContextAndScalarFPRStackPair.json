@@ -8,7 +8,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 77
+    "BinaryCacheVersion": 80
   },
   "Comment": [
     "Verify scalar 32/64-bit FPR RSP stack ldp/stp pairing (movss, movsd, vmovss, vmovsd, movq)",

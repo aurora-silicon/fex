@@ -12,7 +12,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 77
+    "BinaryCacheVersion": 80
   },
   "Comment": [
     "Verify PartialRegisterBfiElimination eliminates redundant partial-register",
