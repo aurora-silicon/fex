@@ -6,14 +6,17 @@
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/set.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <random>
 #include <span>
 #include <sys/mman.h>
+#include <utility>
 
 namespace {
 class EmptyLayer final : public FEXCore::Config::Layer {
@@ -277,4 +280,83 @@ TEST_CASE("Arm64Emitter::LoadConstant fuzz equivalence across structured and ran
     REQUIRE(Insns32.size() <= 2);
     REQUIRE(EvalLoadConstantInsns(Insns32, Reg.Idx()) == Val32);
   }
+}
+
+TEST_CASE("Arm64Emitter::LoadConstant finds every orr + movk") {
+  EmitterScope Scope;
+  const auto Reg = ARMEmitter::Reg::r7;
+
+  // All 64-bit logical immediates.
+  fextl::set<uint64_t> LogicalImms;
+  for (uint32_t ESize = 2; ESize <= 64; ESize *= 2) {
+    for (uint32_t Ones = 1; Ones < ESize; ++Ones) {
+      uint64_t Value = 0;
+      for (uint32_t Bit = 0; Bit < 64; ++Bit) {
+        Value |= static_cast<uint64_t>(Bit % ESize < Ones) << Bit;
+      }
+      for (uint32_t Rotate = 0; Rotate < ESize; ++Rotate) {
+        LogicalImms.insert(std::rotr(Value, Rotate));
+      }
+    }
+  }
+  REQUIRE(LogicalImms.size() == 5334);
+
+  // Tries everything. The first one found counts, in the order of LoadConstant.
+  auto Find = [&](uint64_t Value) -> std::pair<uint64_t, int> {
+    for (int i = 0; i < 4; ++i) {
+      const uint64_t Opposite = (Value >> ((i ^ 2) * 16)) & 0xFFFF;
+      for (uint64_t Part : {uint64_t {0}, uint64_t {0xFFFF}, Opposite}) {
+        const uint64_t Candidate = (Value & ~(0xFFFFULL << (i * 16))) | (Part << (i * 16));
+        if (LogicalImms.contains(Candidate)) {
+          return {Candidate, i};
+        }
+      }
+    }
+    return {0, -1};
+  };
+
+  size_t Found = 0;
+  size_t Wrong = 0;
+  auto Test = [&](uint64_t Value) {
+    int NonZero = 0;
+    int NonOnes = 0;
+    for (int i = 0; i < 4; ++i) {
+      NonZero += static_cast<uint16_t>(Value >> (i * 16)) != 0;
+      NonOnes += static_cast<uint16_t>(Value >> (i * 16)) != 0xFFFF;
+    }
+    if (NonZero < 3 || NonOnes < 3 || LogicalImms.contains(Value)) {
+      // Found without a search.
+      return;
+    }
+
+    const auto Insns = Scope.Emitter->EmitLoadConstant(ARMEmitter::Size::i64Bit, Reg, Value);
+    const auto [Base, Chunk] = Find(Value);
+    if (Chunk < 0) {
+      Wrong += Insns.size() <= 2;
+      return;
+    }
+    ++Found;
+    const uint32_t Movk = 0xF2800000U | (Chunk << 21) | (static_cast<uint32_t>((Value >> (Chunk * 16)) & 0xFFFF) << 5) | Reg.Idx();
+    Wrong += Insns.size() != 2 || (Insns[0] & 0xFF8003FFU) != (0xB20003E0U | Reg.Idx()) || DecodeLogicalImm(Insns[0], true) != Base ||
+             Insns[1] != Movk;
+  };
+
+  std::mt19937_64 Rng(0xC0FFEE);
+  for (uint64_t Imm : LogicalImms) {
+    for (int i = 0; i < 4; ++i) {
+      const uint64_t Cleared = Imm & ~(0xFFFFULL << (i * 16));
+      for (uint64_t Part : {uint64_t {0}, uint64_t {0xFFFF}, uint64_t {0x1234}, Rng() & 0xFFFF}) {
+        Test(Cleared | (Part << (i * 16)));
+      }
+    }
+  }
+  CHECK(Found > 10000);
+
+  // Values like guest addresses, and random ones.
+  for (int i = 0; i < 20000; ++i) {
+    Test(0x5555'0000'0000ULL | (Rng() & 0xFFFF'FFFF));
+    Test(0x7F00'0000'0000ULL | (Rng() & 0xFF'FFFF'FFFF));
+    Test(Rng());
+  }
+  CHECK(Wrong == 0);
 }
