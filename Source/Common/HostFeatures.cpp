@@ -522,6 +522,7 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
   HostFeatures.SupportsI8MM = Features.Supports(CPUFeatures::Feature::I8MM);
   HostFeatures.SupportsDotProd = Features.Supports(CPUFeatures::Feature::DotProd);
   HostFeatures.SupportsBF16 = Features.Supports(CPUFeatures::Feature::BF16);
+  HostFeatures.SupportsRDM = Features.Supports(CPUFeatures::Feature::RDM);
 
 #ifdef VIXL_SIMULATOR
   // Match the vector length configured in Arm64Emitter.

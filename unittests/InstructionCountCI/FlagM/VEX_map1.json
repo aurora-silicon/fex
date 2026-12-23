@@ -12,7 +12,7 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 81
+    "BinaryCacheVersion": 84
   },
   "Instructions": {
     "vucomiss xmm0, xmm1": {
