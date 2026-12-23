@@ -373,8 +373,20 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   // Restore host state
   ArchHelpers::Context::RestoreContext(ucontext, Context);
 
-  // Reset the guest state
-  memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
+  // Reset the guest state. A few things in there belong to the thread and not to the interrupted code. The handler can have changed them,
+  // so they stay as they are now.
+  auto& State = Thread->CurrentFrame->State;
+  // The size of the L1 cache, because LookupCache only knows the new one. With the old size, translated code would look for its targets in
+  // the wrong place. The dispatcher would also put them there, where invalidating them doesn't find them.
+  const auto L1Mask = State.L1Mask;
+  // Whether CPUID raises a signal, see ARCH_SET_CPUID. The kernel keeps this in the thread, it isn't in the signal frame.
+  const auto CoreFlags = State.CoreFlags;
+  // The LDT, because modify_ldt replaces the table and unmaps the old one.
+  auto* const LDT = State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT];
+  memcpy(&State, &Context->GuestState, sizeof(State));
+  State.L1Mask = L1Mask;
+  State.CoreFlags = CoreFlags;
+  State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = LDT;
 
   // Also whether the interrupted code was in a syscall. A guest handler returns through rt_sigreturn, a syscall the JIT
   // marks with every register spilled and never unmarks, because this restore resumes the interrupted code instead.
@@ -432,8 +444,9 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     const bool IsSyscallTrap = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP) != 0;
     // JIT code relies on what earlier instructions left in a register, like an upper half that has been zero since before a loop, or a
     // byte that is zero-extended. After a change by the handler it must not go on with that, so enter it again, like after a change of
-    // RIP. The same goes if it can be old. After a fault in the middle of a block that isn't possible: x87 values and upper halves of
-    // YMM registers aren't in the context before its end.
+    // RIP. The same goes if it can be old. After a fault of a memory access in the middle of a block that isn't possible, because x87
+    // values and upper halves of YMM registers can still be missing in the context. A division stores them before it raises its error, so
+    // that error can enter the code again.
     const bool ExactState = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) && Context->InSyscallInfo == 0;
     // The dispatcher takes signals between two blocks, when it has already looked up or translated the next one. That can be old, too.
     const bool BetweenBlocks = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER) && Context->InSyscallInfo == 0;
@@ -684,6 +697,17 @@ bool SignalDelegator::HandleSIGILL(FEXCore::Core::InternalThreadState* Thread, i
     // Ref count our faults
     // We use this to track if it is safe to clear cache
     --Thread->CurrentFrame->SignalHandlerRefCounter;
+    return true;
+  }
+
+  const auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
+  if (Fault.FaultToTopAndGeneratedException && Fault.Signal == FEXCore::Core::FAULT_SIGFPE &&
+      !IsAsyncSignal(static_cast<const siginfo_t*>(info), Signal)) {
+    // The host has no instruction like HLT that always raises SIGFPE, so the JIT uses the one for SIGILL.
+    siginfo_t GuestInfo {};
+    GuestInfo.si_signo = SIGFPE;
+    GuestInfo.si_code = Fault.si_code;
+    HandleSignal(FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread), SIGFPE, &GuestInfo, ucontext);
     return true;
   }
 
@@ -1167,6 +1191,9 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       // If the signal wasn't sent by the kernel then we need to reraise it.
       // This is necessary since returning from this signal handler now might just continue executing.
       // eg: If sent from tgkill then the signal gets dropped and returns.
+      // The guest can have blocked it: a division error arrives as SIGILL, so SIGFPE stays blocked on the host. Open it for the code that
+      // this handler returns to, so that a core dump shows the state there.
+      ::sigdelset(&_context->uc_sigmask, Signal);
       FHU::Syscalls::tgkill(::getpid(), FHU::Syscalls::gettid(), Signal);
     }
   } else {

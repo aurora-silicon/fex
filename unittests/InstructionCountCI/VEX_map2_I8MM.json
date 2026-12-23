@@ -12,7 +12,7 @@
       "FLAGM2",
       "SVEBITPERM"
     ],
-    "BinaryCacheVersion": 88
+    "BinaryCacheVersion": 89
   },
   "Instructions": {
     "vpdpbusd xmm0, xmm1, xmm2": {

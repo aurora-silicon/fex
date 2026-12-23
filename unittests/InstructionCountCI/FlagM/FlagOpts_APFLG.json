@@ -11,7 +11,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 88
+    "BinaryCacheVersion": 89
   },
   "Instructions": {
     "APFLG cmp -1; je": {
@@ -170,13 +170,14 @@
     },
     "APFLG xor edx, edx; div (upper half stays folded)": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "xor edx, edx",
         "div ecx"
       ],
       "ExpectedArm64ASM": [
         "negs w5, wzr",
+        "cbz w7, #+0x18",
         "udiv w20, w4, w7",
         "msub w5, w20, w7, w4",
         "mov x4, x20"

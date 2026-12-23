@@ -219,6 +219,7 @@ public:
   void ResumeAfterFork(bool Child) override;
   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) override;
   void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) override;
+  bool PrepareForRightsChange() override;
 #endif
   void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) override;
   void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) override;
@@ -610,8 +611,8 @@ private:
 
   uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst);
 
-  // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover. Last, so that it finishes its work before anything it
-  // uses is destroyed.
+  // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover, and again at the next one after PrepareForRightsChange.
+  // Last, so that it finishes its work before anything it uses is destroyed.
   FEXCore::ForkableUniqueMutex CodeBufferRetirerLock;
   fextl::unique_ptr<WorkQueueThread> CodeBufferRetirer;
 };

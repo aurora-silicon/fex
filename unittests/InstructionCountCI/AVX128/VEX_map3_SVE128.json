@@ -8,7 +8,7 @@
       "AFP",
       "SVE256"
     ],
-    "BinaryCacheVersion": 88
+    "BinaryCacheVersion": 89
   },
   "Instructions": {
     "vblendvps xmm0, xmm1, xmm2, xmm3": {

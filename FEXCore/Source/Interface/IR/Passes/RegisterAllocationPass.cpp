@@ -69,9 +69,9 @@ namespace {
     // Stores a statically allocated register. The value is the first argument.
     TRAIT_SRA_STORE = 1U << 5,
     TRAIT_SRA = TRAIT_SRA_LOAD | TRAIT_SRA_STORE,
-    // Accesses guest memory. No store of a guest register must be hoisted across it.
-    TRAIT_ACCESS = 1U << 6,
-    // An access that writes registers which are its arguments.
+    // Can fault with the state of the guest at that point. No store of a guest register must be hoisted across it.
+    TRAIT_CAN_FAULT = 1U << 6,
+    // An op that can fault and writes registers which are its arguments.
     TRAIT_WRITES_ARGUMENTS = 1U << 7,
   };
 
@@ -81,11 +81,11 @@ namespace {
       if (IR::HasSideEffects_[Op]) {
         Traits[Op] |= TRAIT_ENDS_CHAINS;
       }
-      if (IR::AccessesGuestMemory_[Op]) {
-        Traits[Op] |= TRAIT_ACCESS;
+      if (IR::CanFault_[Op]) {
+        Traits[Op] |= TRAIT_CAN_FAULT;
       }
     }
-    for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_CASPAIR}) {
+    for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_CASPAIR, IR::OP_DIV, IR::OP_UDIV}) {
       Traits[Op] |= TRAIT_WRITES_ARGUMENTS;
     }
     for (auto Op : {IR::OP_GUESTOPCODE, IR::OP_LOADMEM, IR::OP_LOADMEMTSO, IR::OP_STOREMEM, IR::OP_STOREMEMTSO, IR::OP_VBROADCASTFROMMEM,
@@ -349,8 +349,8 @@ private:
     return 1ULL << (Reg.Reg | (Reg.Class & 4) << 3);
   }
 
-  // Some accesses of guest memory write their results to registers that are arguments. These writes come after the access. Not inlined because
-  // few operations need it, and the loop that calls it has no registers left.
+  // Some ops that can fault write their results to registers that are arguments. These writes come after the point where they fault. Not
+  // inlined because few ops need it, and the loop that calls it has no registers left.
   [[gnu::noinline]] uint64_t GetWrittenArguments(const IROp_Header* IROp, Ref* PoppedAddress) const {
     uint64_t Written = 0;
     for (int i = 0; i < IR::GetRAArgs(IROp->Op); ++i) {
@@ -789,8 +789,8 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
     return false;
   }
 
-  // If an access of guest memory faults, the signal handler sees the register, and the instruction may run again from its start.
-  return !IR::AccessesGuestMemory(IROp->Op);
+  // If the op faults, the signal handler sees the register, and the instruction may run again from its start.
+  return !IR::CanFault(IROp->Op);
 }
 
 static bool IsSignext(const IROp_Header* IROp, OrderedNodeWrapper Src, OpSize Size) {
@@ -1037,7 +1037,8 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
     if (!Op->Upper.IsInvalid() && PhysicalRegister(Op->Upper) == PhysicalRegister(LastNode)) {
       if (IROp->Op == OP_DIV ? IsSignext(LastOp, Op->Lower, IROp->Size) : IsZero(LastOp)) {
         Op->Upper.SetInvalid();
-        return PhysicalRegister(LastNode) == PhysicalRegister(Op->OutRemainder);
+        // The extension stays. If the division faults, the signal handler sees it.
+        return false;
       }
     }
   } else if (IROp->Op == OP_XGETBV && PhysicalRegister(IROp->Args[0]) == PhysicalRegister(LastNode) && LastOp->Op == OP_CONSTANT) {
@@ -1117,9 +1118,9 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       std::array<uint32_t, IR::NumClasses> ChainedPreferredMask {};
       // False if ChainedPreferredMask is known to be zero, which it nearly always is.
       bool HasChainedPreferences = false;
-      // A guest register must not change before an earlier access of guest memory, by the same guest instruction or another one. If that
+      // A guest register must not change before an earlier op that can fault, of the same guest instruction or another one. If that
       // faults, the signal handler sees the register, and the instruction may run again from its start. So the store of a guest register
-      // can only be hoisted if the walk hasn't passed an access since then. One bit for each register, see FixedRegBit.
+      // can only be hoisted if the walk hasn't passed such an op since then. One bit for each register, see FixedRegBit.
       uint64_t HoistableStores = 0;
       // PF and AF are like NZCV: they are written before an instruction stores its result.
       const uint64_t AlwaysHoistable = 3ULL << FirstFlagReg();
@@ -1154,7 +1155,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         // Coalescing an SRA store is equivalent to hoisting the store,
         // implying write-after-write and read-after-write hazards. We can only
         // coalesce if there is no intervening load/store of the register and no
-        // intervening access of guest memory (and for chained TiedSource
+        // intervening op that can fault (and for chained TiedSource
         // preferences, no intervening GuestOpcode or faulting op).
         //
         // Reset PreferredReg if that is not the case, ensuring SRA correctness.
@@ -1168,8 +1169,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           }
         }
 
-        // The result of an access is written after it.
-        if (Traits & TRAIT_ACCESS) {
+        // An op that can fault writes its result after the point where it faults.
+        if (Traits & TRAIT_CAN_FAULT) {
           HoistableStores &= (Traits & TRAIT_WRITES_ARGUMENTS) ? AlwaysHoistable | GetWrittenArguments(IROp, &PoppedAddress) : AlwaysHoistable;
         }
 

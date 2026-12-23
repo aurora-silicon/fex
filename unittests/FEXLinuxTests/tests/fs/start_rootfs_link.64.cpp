@@ -1,10 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
+#include "x86_program.h"
 
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
-#include <elf.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <string>
@@ -21,37 +20,6 @@
 constexpr static uint8_t Code[] = {0xbf, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x35, 0x15, 0x00, 0x00, 0x00, 0xba,
                                    0x06, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x31, 0xff,
                                    0xb8, 0xe7, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x72, 0x6f, 0x6f, 0x74, 0x66, 0x73};
-
-static std::string MakeProgram() {
-  constexpr uint64_t Base = 0x40'0000;
-  constexpr uint64_t Offset = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr);
-  Elf64_Ehdr Header {};
-  memcpy(Header.e_ident, ELFMAG, SELFMAG);
-  Header.e_ident[EI_CLASS] = ELFCLASS64;
-  Header.e_ident[EI_DATA] = ELFDATA2LSB;
-  Header.e_ident[EI_VERSION] = EV_CURRENT;
-  Header.e_type = ET_EXEC;
-  Header.e_machine = EM_X86_64;
-  Header.e_version = EV_CURRENT;
-  Header.e_entry = Base + Offset;
-  Header.e_phoff = sizeof(Elf64_Ehdr);
-  Header.e_ehsize = sizeof(Elf64_Ehdr);
-  Header.e_phentsize = sizeof(Elf64_Phdr);
-  Header.e_phnum = 1;
-
-  Elf64_Phdr Segment {};
-  Segment.p_type = PT_LOAD;
-  Segment.p_flags = PF_R | PF_X;
-  Segment.p_vaddr = Segment.p_paddr = Base;
-  Segment.p_filesz = Segment.p_memsz = Offset + sizeof(Code);
-  Segment.p_align = 0x1000;
-
-  std::string Result;
-  Result.append(reinterpret_cast<const char*>(&Header), sizeof(Header));
-  Result.append(reinterpret_cast<const char*>(&Segment), sizeof(Segment));
-  Result.append(reinterpret_cast<const char*>(Code), sizeof(Code));
-  return Result;
-}
 
 static void MakeFile(const std::filesystem::path& Path, const std::string& Data) {
   std::filesystem::create_directories(Path.parent_path());
@@ -113,7 +81,7 @@ TEST_CASE("start a program inside the RootFS through absolute links") {
   REQUIRE(mkdtemp(Template.data()) != nullptr);
   const fs::path Dir = fs::canonical(Template);
   const std::string Root = Dir.string() + "/root";
-  const std::string Program = MakeProgram();
+  const std::string Program = MakeX86Program(Code);
 
   // The same layout as in Debian, in a folder that no host has.
   const std::string Guest = "/fex_start_link";

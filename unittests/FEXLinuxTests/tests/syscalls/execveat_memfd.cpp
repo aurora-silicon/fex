@@ -1,13 +1,19 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include "x86_program.h"
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <span>
 #include <string>
 #include <unistd.h>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -75,13 +81,32 @@ static int MakeMemFD(const char* Name, unsigned Flags, std::span<const char> Dat
   return fd;
 }
 
-// Runs the FD's program in a child. Returns its exit code, or 128 + errno if it couldn't be started.
-static int RunFD(int FD, std::vector<const char*> Args) {
-  Args.push_back(nullptr);
+struct RunOptions {
+  char* const* Envp = environ;
+  // Lets all system calls through, but new programs have to inherit it.
+  bool WithSeccompFilter = false;
+  // -1 closes it.
+  int Stdin = STDIN_FILENO;
+};
+
+// Runs a program in a child, the FD's one if the path is empty. Returns its exit code, or 128 + errno if it couldn't be started.
+static int Run(int FD, const char* Path, const char* const* Argv, RunOptions Options = {}) {
   const pid_t Child = fork();
   REQUIRE(Child != -1);
   if (Child == 0) {
-    ::syscall(SYS_execveat, FD, "", Args.data(), nullptr, AT_EMPTY_PATH);
+    if (Options.WithSeccompFilter) {
+      sock_filter Allow = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+      const sock_fprog Program {.len = 1, .filter = &Allow};
+      if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &Program)) {
+        _exit(255);
+      }
+    }
+    if (Options.Stdin == -1) {
+      close(STDIN_FILENO);
+    } else {
+      dup2(Options.Stdin, STDIN_FILENO);
+    }
+    ::syscall(SYS_execveat, FD, Path, Argv, Options.Envp, *Path ? 0 : AT_EMPTY_PATH);
     _exit(128 + errno);
   }
 
@@ -89,6 +114,12 @@ static int RunFD(int FD, std::vector<const char*> Args) {
   REQUIRE(waitpid(Child, &Status, 0) == Child);
   REQUIRE(WIFEXITED(Status));
   return WEXITSTATUS(Status);
+}
+
+// Without an environment. Linux allows a null envp.
+static int RunFD(int FD, std::vector<const char*> Args) {
+  Args.push_back(nullptr);
+  return Run(FD, "", Args.data(), {.Envp = nullptr});
 }
 
 TEST_CASE("execveat - memfd - MFD_CLOEXEC") {
@@ -118,4 +149,215 @@ TEST_CASE("execveat - memfd - script") {
   const int fd = MakeMemFD("Script", 0, Script);
   CHECK(RunFD(fd, {"tmp"}) == 42);
   close(fd);
+}
+
+// The exit code tells how it was started.
+static constexpr uint8_t ReportArguments[] = {
+  0x48, 0x8b, 0x74, 0x24, 0x08, // mov rsi, [rsp + 8]
+  0x0f, 0xb6, 0x3e,             // movzx edi, byte [rsi]
+  0x03, 0x3c, 0x24,             // add edi, [rsp]
+  0x83, 0xc7, 0x10,             // add edi, 16
+  0xb8, 0xe7, 0x00, 0x00, 0x00, // mov eax, 231 (exit_group)
+  0x0f, 0x05,                   // syscall
+};
+
+// That exit code: argc plus the first character of argv[0]. The 16 keeps it apart from those of a program that fails.
+static constexpr int StartedWith(int Argc, char FirstOfArgv0) {
+  return 16 + Argc + FirstOfArgv0;
+}
+
+struct ExecutableFile {
+  explicit ExecutableFile(std::span<const char> Data) {
+    const int fd = mkostemp(Path, O_CLOEXEC);
+    REQUIRE(fd != -1);
+    REQUIRE(write(fd, Data.data(), Data.size()) == static_cast<ssize_t>(Data.size()));
+    REQUIRE(fchmod(fd, 0755) == 0);
+    close(fd);
+  }
+  ~ExecutableFile() {
+    unlink(Path);
+  }
+  char Path[40] = "/tmp/execveat_memfd.XXXXXX";
+};
+
+TEST_CASE("execveat - x86 program") {
+  const bool WithSeccompFilter = GENERATE(false, true);
+  CAPTURE(WithSeccompFilter);
+  const RunOptions Options {.WithSeccompFilter = WithSeccompFilter};
+
+  const char* const Arguments[] = {"argv0", "argument", nullptr};
+  const char* const NoArguments[] = {nullptr};
+  const std::string Program = MakeX86Program(ReportArguments);
+  const ExecutableFile ProgramFile {Program};
+
+  SECTION("by descriptor") {
+    for (const unsigned Flags : {0U, MFD_CLOEXEC}) {
+      CAPTURE(Flags);
+      const int fd = MakeMemFD("Program", Flags, Program);
+      CHECK(Run(fd, "", Arguments, Options) == StartedWith(2, 'a'));
+      // Linux adds an empty argv[0].
+      CHECK(Run(fd, "", NoArguments, Options) == StartedWith(1, 0));
+      CHECK(Run(fd, "", nullptr, Options) == StartedWith(1, 0));
+      REQUIRE(fchmod(fd, 0644) == 0);
+      CHECK(Run(fd, "", Arguments, Options) == 128 + EACCES);
+      close(fd);
+    }
+  }
+
+  SECTION("by path") {
+    CHECK(Run(AT_FDCWD, ProgramFile.Path, Arguments, Options) == StartedWith(2, 'a'));
+    CHECK(Run(AT_FDCWD, ProgramFile.Path, NoArguments, Options) == StartedWith(1, 0));
+    CHECK(Run(AT_FDCWD, ProgramFile.Path, nullptr, Options) == StartedWith(1, 0));
+    REQUIRE(chmod(ProgramFile.Path, 0644) == 0);
+    CHECK(Run(AT_FDCWD, ProgramFile.Path, Arguments, Options) == 128 + EACCES);
+  }
+
+  // The guest's own, or if stdin is closed, the one that FEX copies (by descriptor) or opens (by path)
+  SECTION("descriptor 0") {
+    const int fd = MakeMemFD("Program", MFD_CLOEXEC, Program);
+    CHECK(Run(STDIN_FILENO, "", Arguments, {.WithSeccompFilter = WithSeccompFilter, .Stdin = fd}) == StartedWith(2, 'a'));
+    CHECK(Run(fd, "", Arguments, {.WithSeccompFilter = WithSeccompFilter, .Stdin = -1}) == StartedWith(2, 'a'));
+    CHECK(Run(AT_FDCWD, ProgramFile.Path, Arguments, {.WithSeccompFilter = WithSeccompFilter, .Stdin = -1}) == StartedWith(2, 'a'));
+    close(fd);
+  }
+
+  // As the interpreter of a script, the program gets its own path, the path of the script, and the arguments without argv[0].
+  const std::string Script = std::string("#!") + ProgramFile.Path + "\n";
+
+  SECTION("script by path") {
+    const ExecutableFile ScriptFile {Script};
+    CHECK(Run(AT_FDCWD, ScriptFile.Path, Arguments, Options) == StartedWith(3, '/'));
+    CHECK(Run(AT_FDCWD, ScriptFile.Path, NoArguments, Options) == StartedWith(2, '/'));
+    CHECK(Run(AT_FDCWD, ScriptFile.Path, nullptr, Options) == StartedWith(2, '/'));
+    REQUIRE(chmod(ProgramFile.Path, 0644) == 0);
+    CHECK(Run(AT_FDCWD, ScriptFile.Path, Arguments, Options) == 128 + EACCES);
+    REQUIRE(chmod(ProgramFile.Path, 0755) == 0);
+    REQUIRE(chmod(ScriptFile.Path, 0644) == 0);
+    CHECK(Run(AT_FDCWD, ScriptFile.Path, Arguments, Options) == 128 + EACCES);
+  }
+
+  // Everything behind the interpreter is one argument, in front of the path of the script.
+  SECTION("script with an argument") {
+    const ExecutableFile ScriptFile {std::string("#!\t") + ProgramFile.Path + "\tone argument\twith blanks\t\n"};
+    CHECK(Run(AT_FDCWD, ScriptFile.Path, Arguments, Options) == StartedWith(4, '/'));
+  }
+
+  SECTION("script by descriptor") {
+    const int fd = MakeMemFD("Script", 0, Script);
+    CHECK(Run(fd, "", Arguments, Options) == StartedWith(3, '/'));
+    REQUIRE(chmod(ProgramFile.Path, 0644) == 0);
+    CHECK(Run(fd, "", Arguments, Options) == 128 + EACCES);
+    REQUIRE(chmod(ProgramFile.Path, 0755) == 0);
+    REQUIRE(fchmod(fd, 0644) == 0);
+    CHECK(Run(fd, "", Arguments, Options) == 128 + EACCES);
+    close(fd);
+    // The interpreter couldn't open the script.
+    const int ClosedFD = MakeMemFD("Script", MFD_CLOEXEC, Script);
+    CHECK(Run(ClosedFD, "", Arguments, Options) == 128 + ENOENT);
+    close(ClosedFD);
+  }
+
+  // With a RootFS this is an x86 shell.
+  SECTION("shell script by descriptor") {
+    const int fd = MakeMemFD("Script", 0, std::string("#!/bin/sh\nexit 42\n"));
+    CHECK(Run(fd, "", Arguments, Options) == 42);
+    close(fd);
+  }
+}
+
+// glibc's execvp looks in the next folder of PATH after these errors, but gives the file to a shell after ENOEXEC.
+TEST_CASE("execveat - errors before the format") {
+  const char* const Arguments[] = {"argv0", nullptr};
+
+  SECTION("not a regular file") {
+    CHECK(Run(AT_FDCWD, "/tmp", Arguments) == 128 + EACCES);
+    const int fd = open("/tmp", O_RDONLY | O_DIRECTORY);
+    REQUIRE(fd != -1);
+    CHECK(Run(fd, "", Arguments) == 128 + EACCES);
+    close(fd);
+  }
+
+  SECTION("no such file") {
+    CHECK(Run(AT_FDCWD, "/tmp/missing/program", Arguments) == 128 + ENOENT);
+    const ExecutableFile File {std::string("text")};
+    CHECK(Run(AT_FDCWD, (std::string(File.Path) + "/program").c_str(), Arguments) == 128 + ENOTDIR);
+  }
+
+  SECTION("interpreter of a script") {
+    const auto [Interpreter, Error] = GENERATE(table<std::string, int>({
+      {"/tmp", EACCES},
+      {"/dev/null", EACCES},
+      {"/tmp/missing", ENOENT},
+      // The kernel reads 256 bytes. The first name can be cut off there, and the second one still has its newline.
+      {"/" + std::string(254, 'x'), ENOEXEC},
+      {"/" + std::string(252, 'x'), ENOENT},
+    }));
+    CAPTURE(Interpreter);
+    const std::string Script = "#!" + Interpreter + "\n";
+    const ExecutableFile File {Script};
+    CHECK(Run(AT_FDCWD, File.Path, Arguments) == 128 + Error);
+    const int fd = MakeMemFD("Script", 0, Script);
+    CHECK(Run(fd, "", Arguments) == 128 + Error);
+    close(fd);
+  }
+}
+
+// The first character of argv[0] is the number of a descriptor. The exit code is 0 if that is open, or else errno.
+static constexpr uint8_t ReportDescriptor[] = {
+  0x48, 0x8b, 0x74, 0x24, 0x08, // mov rsi, [rsp + 8]
+  0x0f, 0xb6, 0x3e,             // movzx edi, byte [rsi]
+  0xbe, 0x01, 0x00, 0x00, 0x00, // mov esi, 1 (F_GETFD)
+  0xb8, 0x48, 0x00, 0x00, 0x00, // mov eax, 72 (fcntl)
+  0x0f, 0x05,                   // syscall
+  0x89, 0xc7,                   // mov edi, eax
+  0xf7, 0xdf,                   // neg edi
+  0xb8, 0xe7, 0x00, 0x00, 0x00, // mov eax, 231 (exit_group)
+  0x0f, 0x05,                   // syscall
+};
+
+TEST_CASE("execveat - x86 program - its descriptor stays open") {
+  const int fd = MakeMemFD("Program", 0, MakeX86Program(ReportDescriptor));
+  const char Number[] = {static_cast<char>(fd), 0};
+  const char* const Arguments[] = {Number, nullptr};
+  CHECK(Run(fd, "", Arguments) == 0);
+
+  const char* const ArgumentsForStdin[] = {"", nullptr};
+  CHECK(Run(STDIN_FILENO, "", ArgumentsForStdin, {.Stdin = fd}) == 0);
+
+  const char* const ArgumentsForClosed[] = {"\xff", nullptr};
+  CHECK(Run(fd, "", ArgumentsForClosed) == EBADF);
+  close(fd);
+  CHECK(Run(fd, "", Arguments) == 128 + EBADF);
+}
+
+#ifndef AT_EXECVE_CHECK
+#define AT_EXECVE_CHECK 0x10000
+#endif
+
+TEST_CASE("execveat - AT_EXECVE_CHECK") {
+  const char* const Arguments[] = {"argv0", nullptr};
+  const auto Check = [&](int FD, const char* Path = "") {
+    const int Flags = AT_EXECVE_CHECK | (*Path ? 0 : AT_EMPTY_PATH);
+    return ::syscall(SYS_execveat, FD, Path, Arguments, environ, Flags) == 0 ? 0 : errno;
+  };
+
+  // An interpreter asks about a script that it has opened itself.
+  const int fd = MakeMemFD("Script", MFD_CLOEXEC, std::string("#!/bin/sh\n"));
+  const int Result = Check(fd);
+  if (Result == EINVAL) {
+    close(fd);
+    SKIP("The kernel is older than 6.14");
+  }
+  CHECK(Result == 0);
+  REQUIRE(fchmod(fd, 0644) == 0);
+  CHECK(Check(fd) == EACCES);
+  close(fd);
+
+  // The format doesn't matter.
+  const std::string Text = "text\n";
+  const int TextFD = MakeMemFD("Text", MFD_CLOEXEC, Text);
+  CHECK(Check(TextFD) == 0);
+  close(TextFD);
+  const ExecutableFile TextFile {Text};
+  CHECK(Check(AT_FDCWD, TextFile.Path) == 0);
 }

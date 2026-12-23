@@ -24,6 +24,10 @@
 namespace FEXCore::Context {
 class ContextImpl;
 }
+namespace FEXCore::IR {
+struct BreakDefinition;
+}
+
 namespace FEXCore::X86State {
 enum X86Reg : uint32_t;
 }
@@ -127,6 +131,10 @@ public:
   static uint64_t SignExtendPatchableData(uint64_t Value, uint8_t ValueSize);
 
 protected:
+  // Tells the frontend which exception the guest gets for the host signal that the code raises next. Clobbers TMP1, which can't be
+  // FaultAddress.
+  void StoreSynchronousFaultData(const IR::BreakDefinition& Reason, ARMEmitter::Register FaultAddress);
+
   FEXCore::Context::ContextImpl* EmitterCTX;
 
   std::span<const ARMEmitter::Register> StaticRegisters {};

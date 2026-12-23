@@ -26,6 +26,7 @@ public:
 
   BPFEmitter() = default;
 
+  // The program must have passed SeccompBPF::ValidateProgram. The emitter's own checks don't cover everything that the kernel rejects.
   uint64_t JITFilter(uint32_t flags, const sock_fprog* prog);
   void* GetFunc() const {
     return Func;

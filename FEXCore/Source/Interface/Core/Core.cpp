@@ -584,6 +584,19 @@ void ContextImpl::ResumeAfterFork(bool Child) {
   DiskCache.ResumeAfterFork(Child);
 }
 
+bool ContextImpl::PrepareForRightsChange() {
+  FEXCore::ScopedSignalMasker Masker {~0ULL};
+  fextl::unique_ptr<WorkQueueThread> Retirer;
+  {
+    std::scoped_lock lk {CodeBufferRetirerLock};
+    Retirer = std::move(CodeBufferRetirer);
+  }
+  const bool RetirerEnded = Retirer != nullptr;
+  // Not under the lock: its work needs CodeInvalidationMutex, and a thread that holds this can be waiting for the lock.
+  Retirer.reset();
+  return RetirerEnded;
+}
+
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CodeInvalidationMutex.lock();
   ThreadListLock.lock();
@@ -1186,20 +1199,6 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
     if (Hit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
-        fextl::vector<uint64_t> UnprotectedPages;
-        {
-          auto ReadLock = Thread->LookupCache->Shared->AcquireReadLock();
-          for (auto& CodePage : Hit->GuestPages) {
-            if (!Thread->LookupCache->Shared->HasCodePage(CodePage, ReadLock)) {
-              UnprotectedPages.push_back(CodePage);
-            }
-          }
-        }
-        for (auto CodePage : UnprotectedPages) {
-          // Protect before the page is recorded: a decoder that finds code on a page takes it as protected
-          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
-        }
-
         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
 
         uintptr_t CachedHostCode = 0;

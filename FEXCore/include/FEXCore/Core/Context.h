@@ -150,6 +150,12 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void ResumeAfterFork(bool Child) {}
   FEX_DEFAULT_VISIBILITY virtual void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {}
   FEX_DEFAULT_VISIBILITY virtual void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {}
+  // Call it before a guest thread gives up rights or enters a namespace, without any lock. The kernel does that for one thread only, so
+  // this ends the thread that frees old code buffers. It comes back when it is needed.
+  // Returns whether a thread has ended. The kernel can still count that one for a moment.
+  FEX_DEFAULT_VISIBILITY virtual bool PrepareForRightsChange() {
+    return false;
+  }
 #endif
   FEX_DEFAULT_VISIBILITY virtual void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) = 0;

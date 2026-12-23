@@ -87,12 +87,14 @@ private:
   // Equivalent to seccomp(SECCOMP_SET_MODE_STRICT, ...);
   uint64_t SetModeStrict(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const void* arg);
   // Equivalent to seccomp(SECCOMP_SET_MODE_FILTER, ...);
-  uint64_t SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const sock_fprog* prog, bool RequireNoNewPrivs = true,
-                         uint32_t TargetMode = 2 /* SECCOMP_MODE_FILTER */);
+  uint64_t SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const void* arg);
+  // Compiles a program and adds it to the thread, or to all threads with TSYNC. The program must be valid. `prog` and its filter must be
+  // FEX's own memory, not the guest's.
+  uint64_t InstallFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const sock_fprog* prog, uint32_t TargetMode);
   // Equivalent to seccomp(SECCOMP_GET_ACTION_AVAIL, ...);
-  uint64_t GetActionAvail(uint32_t flags, const uint32_t* action);
+  uint64_t GetActionAvail(uint32_t flags, const uint32_t* GuestAction);
   // Equivalent to seccomp(SECCOMP_GET_NOTIF_SIZES, ...);
-  uint64_t GetNotifSizes(uint32_t flags, struct seccomp_notif_sizes* sizes);
+  uint64_t GetNotifSizes(uint32_t flags, struct seccomp_notif_sizes* GuestSizes);
 
   // 0 on TSync possible
   /// TID for the first thread that breaks tsync.
