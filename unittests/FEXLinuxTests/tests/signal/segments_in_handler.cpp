@@ -254,10 +254,10 @@ TEST_CASE("Signals: a new base from a handler counts right after a fault") {
     const double Value = 3.5;
     double Result;
     [[maybe_unused]] uintptr_t Ignored;
-    __asm volatile("fld %[Value]; mov %[Ignored], [%[Page]]; fstp %[Result]"
-                   : [Result] "=m"(Result), [Ignored] "=r"(Ignored)
-                   : [Value] "m"(Value), [Page] "r"(Page)
-                   : "st");
+    __asm volatile("fld qword ptr [%[Value]]; mov %[Ignored], [%[Page]]; fstp qword ptr [%[Result]]"
+                   : [Ignored] "=&r"(Ignored)
+                   : [Value] "r"(&Value), [Page] "r"(Page), [Result] "r"(&Result)
+                   : "st", "memory");
     CHECK(Result == Value);
     CHECK(Signals == 1);
     CHECK(ReadGS() == NewValue);
