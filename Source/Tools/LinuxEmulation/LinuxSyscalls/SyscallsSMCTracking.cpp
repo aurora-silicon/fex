@@ -298,15 +298,23 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread, 
     const uint64_t PC = ArchHelpers::Context::GetPc(ucontext);
     if (CTX->IsAddressInCodeBuffer(Thread, PC) && !CTX->IsCurrentBlockSingleInst(Thread, PC) &&
         CTX->IsAddressInCurrentBlock(Thread, PC, FaultBase, SMCPageSize)) {
-      // If we are not in a single-instruction block, and the SMC write address could intersect with the current block,
-      // reconstruct the context and repeat the faulting instruction as a single-instruction block so any SMC it performs
-      // is immediately picked up.
-      ThreadObject->SignalInfo.Delegator->SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF);
+      // The block may contain what this store or later ones change, and later ones don't fault anymore, so it has to be left.
+      // But x87 and MMX registers and upper halves of YMM registers can have values that only the end of the block stores, and leaving it
+      // here would lose them. In that case let the block go on to its next check for signals, where the context has everything. That is
+      // before it can run any earlier instruction again. If this store or a later one changes the rest of the block, it can't wait that
+      // long. HasPendingState is always false if there can be a later one, or if the address and MaxStoreSize don't show which code this
+      // one changes.
+      constexpr uint64_t MaxStoreSize = 32;
+      const bool ChangesNextInstructions = FaultAddress + MaxStoreSize > CTX->RestoreRIPFromHostPC(Thread, PC) &&
+                                           CTX->IsAddressInCurrentBlock(Thread, PC, FaultAddress, MaxStoreSize);
+      if (CTX->HasPendingState(Thread, PC) && !ChangesNextInstructions) {
+        ThreadObject->SignalInfo.Delegator->LeaveBlockAtNextCheck(ThreadObject);
+        return true;
+      }
 
-      // Adjust context to return to the dispatcher, reloading SRA from thread state
-      const auto& Config = ThreadObject->SignalInfo.Delegator->GetConfig();
-      ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
-      ArchHelpers::Context::SetArmReg(ucontext, 1, 1); // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+      // Reconstruct the context and repeat the faulting instruction as a single-instruction block, so any SMC it performs is
+      // immediately picked up.
+      ThreadObject->SignalInfo.Delegator->LeaveBlock(Thread, ucontext, true);
     }
 
     return true;

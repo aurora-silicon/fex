@@ -11,8 +11,7 @@
       "SVE128",
       "SVE256",
       "I8MM"
-    ],
-    "BinaryCacheVersion": 84
+    ]
   },
   "Instructions": {
     "vpdpbusd xmm0, xmm1, xmm2": {

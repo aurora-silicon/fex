@@ -9,8 +9,7 @@
     "DisabledHostFeatures": [
       "AFP",
       "SVEBITPERM"
-    ],
-    "BinaryCacheVersion": 84
+    ]
   },
   "Instructions": {
     "vtestps xmm0, xmm1": {

@@ -6,8 +6,7 @@
       "SVE256",
       "AFP"
     ],
-    "DisabledHostFeatures": [],
-    "BinaryCacheVersion": 84
+    "DisabledHostFeatures": []
   },
   "Instructions": {
     "vroundss xmm0, xmm1, 00000000b": {

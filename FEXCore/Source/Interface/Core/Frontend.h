@@ -243,6 +243,10 @@ public:
     fextl::set<uint64_t> EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
+    // The last call or jump that is translated together with code that isn't between it and the end of the block's address range: a small
+    // function or a retpoline. 0 if there is none. If an instruction changes such code, its address doesn't show that this code runs next,
+    // so all instructions up to here have to leave the block at once if they change code.
+    uint64_t LastFoldedBranch {};
   };
 
   Decoder(FEXCore::Core::InternalThreadState* Thread);
@@ -265,6 +269,8 @@ public:
   void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool Protect = false,
                                       bool IsFileBacked = false);
   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
+  // If SetupDecodeInstructionsAtEntry got Protect: write-protects the page, unless that has happened since then or it has code.
+  void ProtectCodePage(uint64_t Page);
 
   const DecodedBlockInformation* GetDecodedBlockInfo() const {
     return &BlockInfo;
@@ -327,7 +333,6 @@ private:
   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
   int32_t CheckRangeExecutableSlow(uint64_t Address, uint64_t Size);
 
-  void ProtectCodePage(uint64_t Page);
   void RecordCodePage(uint64_t Page);
 
   uint8_t ReadByte();

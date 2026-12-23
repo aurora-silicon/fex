@@ -9,6 +9,7 @@ $end_info$
 #include "LinuxSyscalls/Seccomp/SeccompEmulator.h"
 
 #include "LinuxSyscalls/x32/Syscalls.h"
+#include "LinuxSyscalls/x32/Types.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/SignalDelegator.h"
 
@@ -20,6 +21,7 @@ $end_info$
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/SeccompBPFValidate.h>
 #include <FEXCore/Utils/SeccompPolicyHelpers.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
@@ -125,6 +127,14 @@ $end_info$
 // - ptrace unsupported
 
 namespace FEX::HLE {
+static_assert(sizeof(sock_filter) == sizeof(FEXCore::Utils::SeccompBPF::Instruction));
+static_assert(alignof(sock_filter) == alignof(FEXCore::Utils::SeccompBPF::Instruction));
+static_assert(offsetof(sock_filter, code) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, code));
+static_assert(offsetof(sock_filter, jt) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, jt));
+static_assert(offsetof(sock_filter, jf) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, jf));
+static_assert(offsetof(sock_filter, k) == offsetof(FEXCore::Utils::SeccompBPF::Instruction, k));
+static_assert(sizeof(seccomp_data) == FEXCore::Utils::SeccompBPF::SECCOMP_DATA_SIZE);
+
 static_assert(FEXCore::Utils::SeccompPolicy::MODE_DISABLED == SECCOMP_MODE_DISABLED);
 static_assert(FEXCore::Utils::SeccompPolicy::MODE_STRICT == SECCOMP_MODE_STRICT);
 static_assert(FEXCore::Utils::SeccompPolicy::MODE_FILTER == SECCOMP_MODE_FILTER);
@@ -186,7 +196,7 @@ uint64_t SeccompEmulator::Handle(FEXCore::Core::CpuStateFrame* Frame, uint32_t O
 
   switch (Op) {
   case SECCOMP_SET_MODE_STRICT: return SetModeStrict(Frame, flags, arg);
-  case SECCOMP_SET_MODE_FILTER: return SetModeFilter(Frame, flags, static_cast<const sock_fprog*>(arg));
+  case SECCOMP_SET_MODE_FILTER: return SetModeFilter(Frame, flags, arg);
   case SECCOMP_GET_ACTION_AVAIL: return GetActionAvail(flags, static_cast<const uint32_t*>(arg));
   case SECCOMP_GET_NOTIF_SIZES: return GetNotifSizes(flags, static_cast<struct seccomp_notif_sizes*>(arg));
   default:
@@ -636,7 +646,7 @@ uint64_t SeccompEmulator::SetModeStrict(FEXCore::Core::CpuStateFrame* Frame, uin
     .filter = const_cast<struct sock_filter*>(strict_filter_x32),
   };
   const sock_fprog* prog = Is64BitMode() ? &prog_x64 : &prog_x32;
-  return SetModeFilter(Frame, 0, prog, /*RequireNoNewPrivs=*/false, SECCOMP_MODE_STRICT);
+  return InstallFilter(Frame, 0, prog, SECCOMP_MODE_STRICT);
 }
 
 uint64_t SeccompEmulator::CanDoTSync(FEXCore::Core::CpuStateFrame* Frame) {
@@ -720,21 +730,14 @@ void SeccompEmulator::TSyncFilters(FEXCore::Core::CpuStateFrame* Frame) {
 }
 
 // Equivalent to seccomp(SECCOMP_SET_MODE_FILTER, ...);
-uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const sock_fprog* prog, bool RequireNoNewPrivs,
-                                        uint32_t TargetMode) {
-  auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-
-  // Order of checks in this function matter
-  // 1) Check flags
-  // 2) Check if program is invalid
+uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const void* arg) {
+  // The checks are in the kernel's order, because the first one that fails decides the guest's error.
   uint32_t SUPPORTED_FLAGS = SECCOMP_FILTER_FLAG_TSYNC |      // 1U << 0
                              SECCOMP_FILTER_FLAG_LOG |        // 1U << 1
                              SECCOMP_FILTER_FLAG_SPEC_ALLOW | // 1U << 2
                              // SECCOMP_FILTER_FLAG_NEW_LISTENER |      // 1U << 3
                              SECCOMP_FILTER_FLAG_TSYNC_ESRCH | // 1U << 4
                              0;
-
-  const bool DoingTsync = flags & SECCOMP_FILTER_FLAG_TSYNC;
 
   if (flags & ~SUPPORTED_FLAGS) {
     // Unknown flags passed in.
@@ -747,24 +750,54 @@ uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uin
     return -EINVAL;
   }
 
-  if (!prog) {
-    return -EFAULT;
+  sock_fprog Program {};
+  if (Is64BitMode()) {
+    if (!FaultSafeUserMemAccess::TryCopyFromUser(&Program, arg, sizeof(Program))) {
+      return -EFAULT;
+    }
+  } else {
+    x32::sock_fprog32 Program32 {};
+    if (!FaultSafeUserMemAccess::TryCopyFromUser(&Program32, arg, sizeof(Program32))) {
+      return -EFAULT;
+    }
+    Program = Program32;
   }
 
-  if (RequireNoNewPrivs && ::prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0) {
-    // The caller did not have the CAP_SYS_ADMIN capability in its user namespace, or had not set no_new_privs before using SECCOMP_SET_MODE_FILTER.
-    return -EACCES;
-  }
-
-  if (prog->len > BPF_MAXINSNS || prog->len == 0) {
+  if (Program.len > BPF_MAXINSNS || Program.len == 0) {
     // operation specified SECCOMP_SET_MODE_FILTER, but the filter program pointed to by args was not valid or the length of the filter
     // program was zero or exceeded BPF_MAXINSNS (4096) instructions.
     return -EINVAL;
   }
 
-  if (!prog->filter) {
+  if (::prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0) {
+    // The caller did not have the CAP_SYS_ADMIN capability in its user namespace, or had not set no_new_privs before using SECCOMP_SET_MODE_FILTER.
+    return -EACCES;
+  }
+
+  if (!Program.filter) {
+    // EINVAL for a null filter, EFAULT for any other unreadable address.
+    return -EINVAL;
+  }
+
+  // Check and compile a copy, as another thread can change the guest's memory meanwhile. It's on the stack because signals are open here,
+  // and a handler of the guest must not interrupt the allocator.
+  sock_filter Filter[BPF_MAXINSNS];
+  if (!FaultSafeUserMemAccess::TryCopyFromUser(Filter, Program.filter, Program.len * sizeof(sock_filter))) {
     return -EFAULT;
   }
+  Program.filter = Filter;
+
+  // InstallFilter checks the other threads and the size of all filters together, which the kernel does later.
+  if (!FEXCore::Utils::SeccompBPF::ValidateProgram(reinterpret_cast<const FEXCore::Utils::SeccompBPF::Instruction*>(Filter), Program.len,
+                                                   sizeof(seccomp_data))) {
+    return -EINVAL;
+  }
+
+  return InstallFilter(Frame, flags, &Program, SECCOMP_MODE_FILTER);
+}
+
+uint64_t SeccompEmulator::InstallFilter(FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, const sock_fprog* prog, uint32_t TargetMode) {
+  auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
   // Don't interrupt me while I'm jitting.
   auto lk = FEXCore::MaskSignalsAndLockMutex(FilterMutex);
@@ -788,7 +821,7 @@ uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uin
     DumpProgram(prog);
   }
 
-  if (DoingTsync) {
+  if (flags & SECCOMP_FILTER_FLAG_TSYNC) {
     auto TSyncThread = CanDoTSync(Frame);
     if (TSyncThread != 0) {
       if (flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH) {
@@ -820,17 +853,17 @@ uint64_t SeccompEmulator::SetModeFilter(FEXCore::Core::CpuStateFrame* Frame, uin
 }
 
 // Equivalent to seccomp(SECCOMP_GET_ACTION_AVAIL, ...);
-uint64_t SeccompEmulator::GetActionAvail(uint32_t flags, const uint32_t* action) {
+uint64_t SeccompEmulator::GetActionAvail(uint32_t flags, const uint32_t* GuestAction) {
   if (flags != 0) {
     // Unknown flags passed in
     return -EINVAL;
   }
 
-  if (!action) {
-    // Invalid action
+  uint32_t Action {};
+  if (!FaultSafeUserMemAccess::TryCopyFromUser(&Action, GuestAction, sizeof(Action))) {
     return -EFAULT;
   }
-  switch (*action) {
+  switch (Action) {
   case SECCOMP_RET_KILL_PROCESS:
   case SECCOMP_RET_KILL_THREAD:
   case SECCOMP_RET_TRAP:
@@ -846,19 +879,18 @@ uint64_t SeccompEmulator::GetActionAvail(uint32_t flags, const uint32_t* action)
 }
 
 // Equivalent to seccomp(SECCOMP_GET_NOTIF_SIZES, ...);
-uint64_t SeccompEmulator::GetNotifSizes(uint32_t flags, struct seccomp_notif_sizes* sizes) {
+uint64_t SeccompEmulator::GetNotifSizes(uint32_t flags, struct seccomp_notif_sizes* GuestSizes) {
   if (flags != 0) {
     // Unknown flags passed in
     return -EINVAL;
   }
-  if (!sizes) {
-    return -EFAULT;
-  }
-  sizes->seccomp_notif = sizeof(struct seccomp_notif);
-  sizes->seccomp_notif_resp = sizeof(struct seccomp_notif_resp);
-  sizes->seccomp_data = sizeof(struct seccomp_data);
+  const struct seccomp_notif_sizes Sizes {
+    .seccomp_notif = sizeof(struct seccomp_notif),
+    .seccomp_notif_resp = sizeof(struct seccomp_notif_resp),
+    .seccomp_data = sizeof(struct seccomp_data),
+  };
 
-  return 0;
+  return FaultSafeUserMemAccess::TryCopyToUser(GuestSizes, &Sizes, sizeof(Sizes)) ? 0 : -EFAULT;
 }
 
 } // namespace FEX::HLE

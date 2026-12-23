@@ -375,6 +375,7 @@ constexpr bool IsNonBarrierVectorOp(IROps Op) {
 enum OpTrait : uint8_t {
   // Ends the region in which writes of static registers can move or go away.
   TRAIT_BARRIER = 1U << 0,
+  // Has to stay even if nothing uses the result, with its operands.
   TRAIT_SIDE_EFFECTS = 1U << 1,
   // Can go away if nothing uses the result.
   TRAIT_PURE = 1U << 2,
@@ -394,7 +395,7 @@ constexpr auto OpTraits = [] {
     if (!IsNonBarrierOp(IROps(Op)) && !IsNonBarrierVectorOp(IROps(Op))) {
       Ret[Op] |= TRAIT_BARRIER | TRAIT_REGISTER_EVENT;
     }
-    if (IR::HasSideEffects_[Op]) {
+    if (IR::HasSideEffects_[Op] || IR::KeepUnused_[Op]) {
       Ret[Op] |= TRAIT_SIDE_EFFECTS;
     } else if (IR::IRDest[Op] && Op != OP_INLINECONSTANT && Op != OP_INLINEENTRYPOINTOFFSET) {
       Ret[Op] |= TRAIT_PURE;

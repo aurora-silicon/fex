@@ -10,8 +10,7 @@
       "FLAGM2",
       "SVE128",
       "SVE256"
-    ],
-    "BinaryCacheVersion": 84
+    ]
   },
   "Instructions": {
     "vpdpbusd xmm0, xmm1, xmm2": {

@@ -40,16 +40,17 @@
     "## Op members ##",
     "* Desc",
     "  * List of text for documenting this IR op.",
-    "* OpClass",
-    "  * Textual class to group IR ops by type",
-    "* DestClass",
-    "  * SSA class of the return when the return type is `SSA`",
-    "  * Not used if the destination type is one of {GPR, FPR}",
     "* DestSize",
     "  * The size of the destination type",
-    "* AccessesGuestMemory",
-    "  * The op can fault, and the signal handler of the guest sees the state at that point",
-    "  * RecordGuestMemoryAccess is called before the op is emitted",
+    "* CanFault",
+    "  * The op accesses guest memory or can raise a divide error, and the signal handler of the guest sees the state at that point",
+    "  * Flags can be missing if later instructions overwrite them in any case",
+    "  * If an access of guest memory faults, x87 and MMX registers and the upper halves of YMM registers can be missing as well, because",
+    "    they can still be cached at that point. A division stores them first",
+    "  * RecordCanFault is called before the op is emitted",
+    "* KeepUnused",
+    "  * The op also sets the invalid flag of the x87 status word, so it stays even if nothing uses its result",
+    "  * It has no other side effects, and passes can move accesses of guest registers across it",
     "* EmitValidation",
     "  * List of validations to emit for the IR emitter",
     "  * These are validations that can't be automatically inferred and need to be hand-written",
@@ -166,11 +167,11 @@
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
-      "IRHeader SSA:$Blocks, u64:$OriginalRIP, u32:$BlockCount, u32:$NumHostInstructions, u32:$SpillSlots, i1:$PostRA{false}, i1:$HasX87{false}, i1:$ReadsParity{false}, i1:$NarrowFlags{false}, i1:$HasAtomicFetch{true}": {
+      "IRHeader SSA:$Blocks, u64:$OriginalRIP, u32:$BlockCount, u32:$NumHostInstructions, u32:$SpillSlots, i1:$PostRA{false}, i1:$HasX87{false}, i1:$ReadsParity{false}, i1:$NarrowFlags{false}, i1:$HasAtomicFetch{true}, i1:$HasPendingState{false}, i1:$HasBackwardJump{true}": {
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
-      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, u32:$GuestEntryOffset{0}, i1:$OverwritesCopy{false}, i1:$MayHavePartials{true}, i1:$HasPlainCarry{false}": {
+      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, u32:$GuestEntryOffset{0}, i1:$ReturnTarget{false}, i1:$OverwritesCopy{false}, i1:$MayHavePartials{true}, i1:$HasPlainCarry{false}": {
         "SwitchGen": false,
         "RAOverride": "0",
         "JITDispatchOverride": "NoOp"
@@ -193,16 +194,18 @@
         "JITDispatchOverride": "NoOp"
       },
 
-      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}": {
+      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}": {
         "Desc": ["Marks the beginning of a guest opcode. It is repeated in the middle of one where CarryInverted changes",
-                 "CarryInverted: The host carry is the inverse of CF. If CF isn't needed anymore, the host carry can be an older one"
+                 "CarryInverted: The host carry is the inverse of CF. If CF isn't needed anymore, the host carry can be an older one",
+                 "PendingState: Earlier instructions changed guest state that only the end of the block stores, like x87 registers. The JIT clears",
+                 "this if a later instruction can store to memory before the next interrupt check",
+                 "LeaveAtOnce: If the instruction changes code, the block has to be left at once. PendingState is never set then"
                 ],
         "HasSideEffects": true
       },
 
       "GPR = ValidateCode GPR:$crc, GPR:$Address, u32:$CodeLength": {
         "HasSideEffects": true,
-        "HasDest": true,
         "DestSize": "OpSize::i64Bit"
       },
 
@@ -559,14 +562,14 @@
       },
 
       "SSA = LoadMem RegisterClass:$Class, OpSize:#Size, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "Inline": ["", "Mem"],
         "DestSize": "Size"
       },
 
       "GPR = LoadMemSigned OpSize:#Size, OpSize:$LoadSize, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": [
           "Loads a value of width LoadSize from memory and sign-extends it into",
           "a GPR destination. Matches Sbfe: i16/i32 destinations sign-extend to",
@@ -577,17 +580,18 @@
       },
 
       "SSA:$Value1, SSA:$Value2 = LoadMemPair RegisterClass:$Class, OpSize:#Size, GPR:$Addr, u32:$Offset": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Load a pair of values from memory."],
         "DestSize": "Size",
         "HasSideEffects": true
       },
 
-      "StoreMem RegisterClass:$Class, OpSize:#Size, SSA:$Value, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
-        "AccessesGuestMemory": true,
+      "StoreMem RegisterClass:$Class, OpSize:#Size, SSA:$Value, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale, i1:$ToContext{false}": {
+        "CanFault": true,
         "Desc": [ "Stores a value to memory.",
                   "Zero Extends if value's type is too small",
-                  "Truncates if value's type is too large"
+                  "Truncates if value's type is too large",
+                  "ToContext: The address is inside of the CPU context, so this can't change guest code"
                 ],
         "Inline": ["Zero", "", "Mem"],
         "HasSideEffects": true,
@@ -596,7 +600,7 @@
       },
 
       "StoreMemPair RegisterClass:$Class, OpSize:#Size, SSA:$Value1, SSA:$Value2, GPR:$Addr, u32:$Offset": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": [ "Stores a pair of values to memory.",
                   "Zero Extends if value's type is too small",
                   "Truncates if value's type is too large"
@@ -608,7 +612,7 @@
       },
 
       "StoreMemX87SVEOptPredicate OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Value, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": [ "Stores a value to memory using SVE predicate mask that's designed",
                   "specifically for use in the X87 SVE Ldst optimization." ],
         "DestSize": "RegisterSize",
@@ -617,7 +621,7 @@
         "ElementSize": "ElementSize"
       },
       "FPR = LoadMemX87SVEOptPredicate OpSize:#RegisterSize, OpSize:#ElementSize, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": [ "Loads a value to memory using SVE predicate mask that's designed",
                   "specifically for use in the X87 SVE Ldst optimization." ],
         "DestSize": "RegisterSize",
@@ -625,7 +629,7 @@
       },
 
       "SSA = LoadMemTSO RegisterClass:$Class, OpSize:#Size, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "Desc": ["Does a x86 TSO compatible load from memory. Offset must be Invalid()."
                 ],
@@ -634,7 +638,7 @@
       },
 
       "StoreMemTSO RegisterClass:$Class, OpSize:#Size, SSA:$Value, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Does a x86 TSO compatible store to memory. Offset must be Invalid()."
                 ],
         "Inline": ["Zero", "", "Memtso"],
@@ -644,7 +648,7 @@
       },
 
       "FPR = VLoadVectorMasked OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Mask, GPR:$Addr, GPR:$Offset, MemOffsetType:$OffsetType, u8:$OffsetScale": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "Desc": ["Does a masked load similar to VPMASKMOV/VMASKMOV where the upper bit of each element",
                  "determines whether or not that element will be loaded from memory"],
@@ -653,7 +657,7 @@
         "ElementSize": "ElementSize"
       },
       "VStoreVectorMasked OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Mask, FPR:$Data, GPR:$Addr, GPR:$Offset, MemOffsetType:$OffsetType, u8:$OffsetScale": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Does a masked store similar to VPMASKMOV/VMASKMOV where the upper bit of each element",
                  "determines whether or not that element will be stored to memory"],
         "HasSideEffects": true,
@@ -663,7 +667,7 @@
         "ElementSize": "ElementSize"
       },
       "FPR = VLoadVectorGatherMasked OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Incoming, FPR:$Mask, GPR:$AddrBase, FPR:$VectorIndexLow, FPR:$VectorIndexHigh, OpSize:$VectorIndexElementSize, u8:$OffsetScale, u8:$DataElementOffsetStart, u8:$IndexElementOffsetStart, OpSize:$AddrSize, i1:$MaskAllOnes{false}": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "Desc": [
           "Does a masked load similar to VPGATHERD* where the upper bit of each element",
@@ -680,7 +684,7 @@
         ]
       },
       "FPR = VLoadVectorGatherMaskedQPS OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Incoming, FPR:$MaskReg, GPR:$AddrBase, FPR:$VectorIndexLow, FPR:$VectorIndexHigh, u8:$OffsetScale, OpSize:$AddrSize, i1:$MaskAllOnes{false}": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "Desc": [
           "Does a masked load similar to VPGATHERQPS where the upper bit of each element",
@@ -699,7 +703,7 @@
         ]
       },
       "FPR = VLoadVectorElement OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$DstSrc, u8:$Index, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "Desc": ["Does a memory load to a single element of a vector.",
                  "Leaves the rest of the vector's data intact.",
@@ -709,7 +713,7 @@
         "ElementSize": "ElementSize"
       },
       "VStoreVectorElement OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Value, u8:$Index, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Does a memory store of a single element of a vector.",
                  "Matches arm64 st1 semantics"],
         "HasSideEffects": true,
@@ -718,13 +722,13 @@
         "ElementSize": "ElementSize"
       },
       "FPR = VBroadcastFromMem OpSize:#RegisterSize, OpSize:#ElementSize, GPR:$Address": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Broadcasts an ElementSize value from memory into each element of a vector."],
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },
       "GPR = Push OpSize:#Size, OpSize:$ValueSize, GPR:$Value, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": [
           "Pushes a value to the address, returning the new pointer after incrementing.",
           "The address is decremented by the value size while.",
@@ -736,7 +740,7 @@
         "DestSize": "Size"
       },
       "PushTwo OpSize:#Size, OpSize:$ValueSize, GPR:$Value1, GPR:$Value2, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": [
           "Push two values to the address, incrementing the pointer in the place.",
           "Fused post-RA so doesn't have a destination."
@@ -754,7 +758,7 @@
         "TiedSource": 0
       },
       "GPR:$Addr, GPR:$Value = Pop OpSize:$Size, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": [
           "Pops a value from the address, updating the new pointer after incrementing.",
           "The address is incremented by the size via an RMW source/destintaion."
@@ -763,13 +767,13 @@
         "DestSize": "Size"
       },
       "GPR:$Addr, GPR:$Value1, GPR:$Value2 = PopTwo OpSize:$Size, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Pop two values from the address. Fused post-RA."],
         "HasSideEffects": true,
         "DestSize": "Size"
       },
       "GPR = MemSet i1:$IsAtomic, OpSize:$Size, GPR:$Prefix, GPR:$Addr, GPR:$Value, GPR:$Length, GPR:$Direction": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Duplicates behaviour of x86 STOS repeat",
                  "Returns the final address that gets generated without the prefix appended."
                 ],
@@ -779,7 +783,7 @@
         "DestSize": "OpSize::i64Bit"
       },
       "GPR:$DstAddress, GPR:$SrcAddress = MemCpy i1:$IsAtomic, OpSize:$Size, GPR:$Dest, GPR:$Src, GPR:$Length, GPR:$Direction": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Duplicates behaviour of x86 MOVS repeat",
                  "Returns the final addresses after they have been incremented or decremented"
                 ],
@@ -789,7 +793,7 @@
         "DestSize": "OpSize::i64Bit"
       },
       "GPR = StringSkip OpSize:$Size, GPR:$Addr1, GPR:$Addr2, GPR:$Value, GPR:$Count, i1:$StopOnEqual": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Returns how many elements a forward x86 SCAS or CMPS repeat can skip, because they do not end the loop",
                  "Compares [Addr1] with [Addr2], or with Value if Addr2 is invalid",
                  "Never skips the last element, so the loop always has an element left to set the flags with",
@@ -799,7 +803,7 @@
         "DestSize": "OpSize::i64Bit"
       },
       "CacheLineClear GPR:$Addr, i1:$Serialize": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Does a 64 byte cacheline clear at the address specified",
                  "Only clears the data cachelines. Doesn't do any zeroing",
                  "Can skip serialization if requested."
@@ -807,7 +811,7 @@
         "HasSideEffects": true
       },
       "CacheLineClean GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Does a 64 byte cacheline clean at the address specified",
                  "Only cleans the data cachelines. Doesn't do any zeroing",
                  "Skips the invalidation step of the CacheLineClear operation"
@@ -815,7 +819,7 @@
         "HasSideEffects": true
       },
       "CacheLineZero GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Does a 64 byte zero at the address specified",
                  "Writing zeroes to memory",
                  "It is specifically non-temporal and weakly ordered",
@@ -844,7 +848,7 @@
         "DestSize": "OpSize::i64Bit"
       },
       "VStoreNonTemporal OpSize:#RegisterSize, FPR:$Value, GPR:$Addr, i8:$Offset": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Does a non-temporal memory store of a vector.",
                  "Matches arm64 SVE stnt1b semantics.",
                  "Specifically weak-memory model ordered to match x86 non-temporal stores."
@@ -858,7 +862,7 @@
         ]
       },
       "VStoreNonTemporalPair OpSize:#RegisterSize, FPR:$ValueLow, FPR:$ValueHigh, GPR:$Addr, i8:$Offset": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Does a non-temporal memory store of two vector registers.",
                  "Matches arm64 stnp semantics.",
                  "Specifically weak-memory model ordered to match x86 non-temporal stores."
@@ -872,7 +876,7 @@
         ]
       },
       "FPR = VLoadNonTemporal OpSize:#RegisterSize, GPR:$Addr, i8:$Offset": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "Desc": ["Does a non-temporal memory load of a vector.",
                  "Matches arm64 SVE ldnt1b semantics.",
@@ -899,7 +903,7 @@
     },
     "Atomic": {
       "GPR = CAS OpSize:#Size, GPR:$Expected, GPR:$Desired, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "CodeMayChange": true,
         "Desc": ["Does a compare and swap of values to a memory location",
@@ -918,7 +922,7 @@
         ]
       },
       "GPR:$Lo, GPR:$Hi = CASPair OpSize:#Size, GPR:$ExpectedLo, GPR:$ExpectedHi, GPR:$DesiredLo, GPR:$DesiredHi, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": ["Does a compare and exchange with two pairs of values",
                  "ssa0 is the comparison value",
                  "ssa1 is the new value",
@@ -933,7 +937,7 @@
         ]
       },
       "GPR = AtomicSwap OpSize:#Size, GPR:$Value, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "CodeMayChange": true,
         "Desc": ["Atomic integer swap"
@@ -944,7 +948,7 @@
         ]
       },
       "GPR = AtomicFetchAdd OpSize:#Size, GPR:$Value, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and add",
@@ -958,7 +962,7 @@
         ]
       },
       "GPR = AtomicFetchSub OpSize:#Size, GPR:$Value, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and sub",
@@ -972,7 +976,7 @@
         ]
       },
       "GPR = AtomicFetchAnd OpSize:#Size, GPR:$Value, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and binary and",
@@ -986,7 +990,7 @@
         ]
       },
       "GPR = AtomicFetchCLR OpSize:#Size, GPR:$Value, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and binary clear",
@@ -1002,7 +1006,7 @@
         ]
       },
       "GPR = AtomicFetchOr OpSize:#Size, GPR:$Value, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and binary or",
@@ -1016,7 +1020,7 @@
         ]
       },
       "GPR = AtomicFetchXor OpSize:#Size, GPR:$Value, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and binary exclusive or",
@@ -1030,7 +1034,7 @@
         ]
       },
       "GPR = AtomicFetchNeg OpSize:#Size, GPR:$Addr": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "HasSideEffects": true,
         "CodeMayChange": true,
         "Desc": ["Atomic integer fetch and two's complement negate",
@@ -1766,21 +1770,37 @@
       },
 
       "GPR:$Quotient, GPR:$Remainder = Div OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor": {
+        "CanFault": true,
         "Desc": ["Integer long signed division returning lower bits",
                  "The Lower and Upper registers will be concated together to generate a dividend twice the size",
                  "Then the divisor divides the temporary dividend and returns the results in the original sized register",
-                 "If Upper is invalid, this is a non-long division."
+                 "If Upper is invalid, this is a non-long division. Only for 32-bit and 64-bit.",
+                 "An 8-bit division has no Upper, its dividend is the low 16 bits of Lower.",
+                 "Results up to 32-bit are zero-extended from 32 bits. The bits above Size of an 8-bit or 16-bit result are copies of its sign.",
+                 "Raises #DE if the divisor is zero or the quotient doesn't fit. Quotient and Remainder aren't written then."
                 ],
         "DestSize": "Size",
+        "EmitValidation": [
+          "#Size != IR::OpSize::i8Bit || GetOpRegClass($Upper) == RegClass::Invalid",
+          "#Size != IR::OpSize::i16Bit || GetOpRegClass($Upper) != RegClass::Invalid"
+        ],
         "HasSideEffects": true
       },
       "GPR:$Quotient, GPR:$Remainder = UDiv OpSize:#Size, GPR:$Lower, GPR:$Upper, GPR:$Divisor": {
+        "CanFault": true,
         "Desc": ["Integer long unsigned division returning lower bits",
                  "The Lower and Upper registers will be concated together to generate a dividend twice the size",
                  "Then the divisor divides the temporary dividend and returns the results in the original sized register",
-                 "If Upper is invalid, this is a non-long division."
+                 "If Upper is invalid, this is a non-long division. Only for 32-bit and 64-bit.",
+                 "An 8-bit division has no Upper, its dividend is the low 16 bits of Lower.",
+                 "Results are zero-extended.",
+                 "Raises #DE if the divisor is zero or the quotient doesn't fit. Quotient and Remainder aren't written then."
                 ],
         "DestSize": "Size",
+        "EmitValidation": [
+          "#Size != IR::OpSize::i8Bit || GetOpRegClass($Upper) == RegClass::Invalid",
+          "#Size != IR::OpSize::i16Bit || GetOpRegClass($Upper) != RegClass::Invalid"
+        ],
         "HasSideEffects": true
       },
 
@@ -3317,7 +3337,7 @@
         "X87": true
       },
       "StoreStackMem OpSize:$SourceSize, OpSize:$StoreSize, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
-        "AccessesGuestMemory": true,
+        "CanFault": true,
         "Desc": [
           "Takes the top value off the x87 stack and stores it to memory.",
           "SourceSize is 128bit for F80 values, 64-bit for low precision.",
@@ -3374,6 +3394,7 @@
       },
       "FPR = F80Add FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80SubStack u8:$DstStack, u8:$SrcStack1, u8:$SrcStack2": {
@@ -3407,6 +3428,7 @@
           "`FPR = X80Src2 - X80Src1`"
         ],
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80MulStack u8:$SrcStack1, u8:$SrcStack2": {
@@ -3425,6 +3447,7 @@
       },
       "FPR = F80Mul FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80DivStack u8:$DstStack, u8:$SrcStack1, u8:$SrcStack2": {
@@ -3461,6 +3484,7 @@
           "`FPR = X80Src1 / X80Src2`"
         ],
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80StackXchange u8:$SrcStack": {
@@ -3505,6 +3529,7 @@
       },
       "FPR = F80ATAN FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80FPREMStack": {
@@ -3513,6 +3538,7 @@
       },
       "FPR = F80FPREM FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80FPREM1Stack": {
@@ -3521,6 +3547,7 @@
       },
       "FPR = F80FPREM1 FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80SCALEStack": {
@@ -3529,6 +3556,7 @@
       },
       "FPR = F80SCALE FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80CVT OpSize:#Size, FPR:$X80Src": {
@@ -3556,6 +3584,7 @@
       },
       "FPR = F80Round FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80F2XM1Stack": {
@@ -3564,10 +3593,12 @@
       },
       "FPR = F80F2XM1 FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80TAN FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80SINStack": {
@@ -3576,6 +3607,7 @@
       },
       "FPR = F80SIN FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80COSStack": {
@@ -3584,6 +3616,7 @@
       },
       "FPR = F80COS FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR:$Sin, FPR:$Cos = F80SINCOS FPR:$X80Src": {
@@ -3601,6 +3634,7 @@
       },
       "FPR = F80SQRT FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80XTRACT_EXP FPR:$X80Src": {
@@ -3662,6 +3696,7 @@
       },
       "FPR = F80FYL2X FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80FYL2XP1Stack": {
@@ -3676,6 +3711,7 @@
       },
       "FPR = F80FYL2XP1 FPR:$X80Src1, FPR:$X80Src2": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "F80VBSLStack OpSize:#RegisterSize, FPR:$VectorMask, u8:$SrcStack1, u8:$SrcStack2": {

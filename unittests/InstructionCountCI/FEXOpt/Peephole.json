@@ -12,8 +12,7 @@
       "SVE256",
       "I8MM",
       "DOTPROD"
-    ],
-    "BinaryCacheVersion": 84
+    ]
   },
   "Comment": [
     "This file tracks the translations for the 'peephole' optimizations in FEX.",

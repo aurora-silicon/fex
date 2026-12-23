@@ -1,3 +1,6 @@
 # FEX refuses the userfaultfd modes that wait for a handler thread, a real kernel offers them.
 userfaultfd.64
 userfaultfd.32
+# These want all functions of the vDSO that FEX makes. Kernels before Linux 7.0 don't have __vdso_clock_getres_time64.
+vdso_test.32
+vdso_code_page.32

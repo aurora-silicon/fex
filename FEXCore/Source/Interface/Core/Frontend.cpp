@@ -1373,6 +1373,7 @@ bool Decoder::TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t Branch
   }
   RecordRange(MatchedTailRIP, 5);
   BlockInfo.HasNonDiskCacheableInline = true;
+  BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, BranchPC);
 
   // Drop any DataMask recorded for this instruction's original relative displacement.
   while (!Block.DataMasks.empty() && Block.DataMasks.back().FieldAddress >= BranchPC) {
@@ -1770,6 +1771,9 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     DecodedMaxAddress = std::max(DecodedMaxAddress, TargetRIP + Leaf.Size);
   } else {
     BlockInfo.HasNonDiskCacheableInline = true;
+  }
+  if (TargetRIP < CallPC || !Leaf.IsDiskCacheWindowed) {
+    BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, CallPC);
   }
 
   BlockInfo.InlinedLeaves.emplace(CallPC, Leaf);
@@ -2786,6 +2790,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.HasNonDiskCacheableInline = false;
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
+  BlockInfo.LastFoldedBranch = 0;
   VisitedBlocks.clear();
   CurrentBlockTargets.clear();
   // Reset internal state management

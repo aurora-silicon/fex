@@ -11,8 +11,7 @@
       "FCMA",
       "RPRES",
       "AFP"
-    ],
-    "BinaryCacheVersion": 84
+    ]
   },
   "Instructions": {
     "vucomiss xmm0, xmm1": {

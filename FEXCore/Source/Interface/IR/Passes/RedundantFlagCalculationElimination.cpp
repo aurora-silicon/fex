@@ -199,10 +199,13 @@ struct ControlFlowGraph {
 
   fextl::vector<BlockInfo> BlockMap;
   fextl::vector<PredEdge> PredEdges;
+  // Without one there is no loop.
+  bool HasBackwardEdge = false;
 
   void Init(WorklistRing& Worklist, uint32_t BlockCount) {
     BlockMap.resize(BlockCount);
     PredEdges.clear();
+    HasBackwardEdge = false;
     Worklist.Clear();
     Worklist.Reserve(BlockCount);
 
@@ -223,6 +226,7 @@ struct ControlFlowGraph {
   void InitSingleBlock(Ref BlockNode) {
     BlockMap.resize(1);
     PredEdges.clear();
+    HasBackwardEdge = false;
     BlockMap[0] = {
       .Node = BlockNode,
       .PredHead = InvalidEdge,
@@ -252,7 +256,9 @@ struct ControlFlowGraph {
     PredEdges.push_back({.Pred = From, .Next = Info->PredHead});
     Info->PredHead = EdgeIdx;
     ++Info->PredCount;
-    Info->JumpedBackTo |= Info->Node != nullptr;
+    const bool Backward = Info->Node != nullptr;
+    Info->JumpedBackTo |= Backward;
+    HasBackwardEdge |= Backward;
   }
 
   template<typename Fn>
@@ -848,7 +854,7 @@ constexpr auto OpTraits = [] {
     if (FlagInfos[Op].Raw != 0) {
       Ret[Op] |= TRAIT_FLAGS;
     }
-    if (IR::HasSideEffects_[Op]) {
+    if (IR::HasSideEffects_[Op] || IR::KeepUnused_[Op]) {
       Ret[Op] |= TRAIT_SIDE_EFFECTS;
     }
   }
@@ -6726,6 +6732,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   HasScalarInsert = AllCandidates & KIND_SCALAR_INSERT;
   HasContextStore = AllCandidates & KIND_CONTEXT_STORE;
   CurrentIR.GetHeader()->HasAtomicFetch = (AllCandidates & KIND_ATOMIC_FETCH) != 0;
+  CurrentIR.GetHeader()->HasBackwardJump = CFG.HasBackwardEdge;
 
   if (!SingleBlockNoSelfEdge) {
     if (AllCandidates & FOLD_CARRY_INVERT) {
@@ -6766,6 +6773,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     FoldVectorBitwise(IREmit, CurrentIR);
   }
   if (!SVE256 && (AllCandidates & KIND_SCALAR_ZERO_INSERT)) {
+    // This has a table with all values, so it needs a view that includes the ones that the folds above have added.
+    CurrentIR = IREmit->ViewIR();
     if (FoldScalarZeroInsert(IREmit, CurrentIR, SingleBlockNoSelfEdge ? nullptr : &CFG)) {
       ForwardScalarInserts(IREmit);
     }

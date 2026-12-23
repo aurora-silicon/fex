@@ -34,6 +34,7 @@ $end_info$
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -855,22 +856,14 @@ void Arm64JITCore::EmitTFCheck() {
   and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~(1 << 1));
   strb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
 
-  Core::CpuStateFrame::SynchronousFaultDataStruct State = {
-    .FaultToTopAndGeneratedException = 1,
-    .Signal = Core::FAULT_SIGTRAP,
-    .TrapNo = X86State::X86_TRAPNO_DB,
-    .si_code = 2,
-    .err_code = 0,
-    .FaultAddress = 0,
-  };
-
-  uint64_t Constant {};
-  memcpy(&Constant, &State, sizeof(uint64_t));
-
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Constant));
-  // Can't use stp, offset is too large.
-  str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
-  str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
+  StoreSynchronousFaultData(
+    {
+      .ErrorRegister = 0,
+      .Signal = Core::FAULT_SIGTRAP,
+      .TrapNumber = X86State::X86_TRAPNO_DB,
+      .si_code = 2,
+    },
+    ARMEmitter::Reg::zr);
 
   ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
   br(TMP1);
@@ -972,18 +965,32 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
 }
 
 void Arm64JITCore::FindPendingInterruptChecks(bool CheckTF) {
+  // A return through the call-return stack doesn't need a check: the callee was entered through one. So any number of calls and
+  // returns has as many checks as calls, and returns alone end when they have used up the calls before them.
+  // Everything else that enters the block goes through a stub with a check.
+#ifdef _WIN32
+  ReturnsSkipCheck = false;
+#else
+  ReturnsSkipCheck = !CheckTF && !Context::BLOCK_DEBUGGING;
+#endif
+
+  // Most code has no loop.
+  HasLoopHeaders = IR->GetHeader()->HasBackwardJump;
+  if (!HasLoopHeaders) {
+    return;
+  }
+
   LoopHeaders.Reset(IR->GetHeader()->BlockCount);
   EntryBlocks.clear();
-  CallReturnBlocks.clear();
 
-  auto GetBlock = [this](IR::OrderedNodeWrapper Block) {
-    return IR->GetOp<IR::IROp_CodeBlock>(Block);
+  auto AddEdge = [this](uint32_t From, IR::OrderedNodeWrapper To) {
+    LoopHeaders.AddEdge(From, IR->GetOp<IR::IROp_CodeBlock>(To)->ID);
   };
 
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-    auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
+    auto BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
     if (BlockIROp->EntryPoint) {
-      LoopHeaders.SetAlwaysChecked(BlockIROp->ID, true);
+      LoopHeaders.SetAlwaysChecked(BlockIROp->ID, HasCheckAtEntry(BlockIROp));
       EntryBlocks.push_back(BlockIROp->ID);
     }
 
@@ -997,34 +1004,109 @@ void Arm64JITCore::FindPendingInterruptChecks(bool CheckTF) {
     }
     auto [ExitNode, ExitOp] = CodeLast();
     if (ExitOp->Op == IR::OP_JUMP) {
-      LoopHeaders.AddEdge(BlockIROp->ID, GetBlock(ExitOp->C<IR::IROp_Jump>()->TargetBlock)->ID);
+      AddEdge(BlockIROp->ID, ExitOp->C<IR::IROp_Jump>()->TargetBlock);
     } else if (ExitOp->Op == IR::OP_CONDJUMP) {
-      LoopHeaders.AddEdge(BlockIROp->ID, GetBlock(ExitOp->C<IR::IROp_CondJump>()->TrueBlock)->ID);
-      LoopHeaders.AddEdge(BlockIROp->ID, GetBlock(ExitOp->C<IR::IROp_CondJump>()->FalseBlock)->ID);
+      AddEdge(BlockIROp->ID, ExitOp->C<IR::IROp_CondJump>()->TrueBlock);
+      AddEdge(BlockIROp->ID, ExitOp->C<IR::IROp_CondJump>()->FalseBlock);
     }
-#ifndef _WIN32
-    else if (ExitOp->Op == IR::OP_EXITFUNCTION && !CheckTF && !Context::BLOCK_DEBUGGING) {
-      auto Exit = ExitOp->C<IR::IROp_ExitFunction>();
-      if (Exit->Hint == IR::BranchHint::Call && !Exit->CallReturnBlock.IsInvalid()) {
-        // A return through the call-return stack doesn't need a check: the callee was entered through one. So any number of calls and
-        // returns has as many checks as calls, and returns alone end when they have used up the calls before them.
-        // Everything else that enters the block goes through a stub with a check.
-        auto ReturnBlock = GetBlock(Exit->CallReturnBlock);
-        if (ReturnBlock->EntryPoint && ReturnBlock->GuestEntryOffset != 0) {
-          CallReturnBlocks.push_back(ReturnBlock->ID);
-        }
-      }
-    }
-#endif
-  }
-
-  for (const auto ID : CallReturnBlocks) {
-    LoopHeaders.SetAlwaysChecked(ID, false);
   }
 
   for (const auto ID : EntryBlocks) {
     LoopHeaders.Walk(ID);
   }
+}
+
+// If a store hits the page of its own block and that has PendingState, the fault handler lets the block go on to its next interrupt check,
+// with the page not protected anymore. If a second store changed the code on the way there, nothing would notice that, and the old
+// instructions behind it would run. So keep PendingState only where no path to the next check has another store, or anything else after
+// which the thread can see changed code.
+void Arm64JITCore::ClearPendingStateBeforeStores() {
+  OrderedBlocks.clear();
+  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+    OrderedBlocks.push_back(BlockHeader->C<IR::IROp_CodeBlock>());
+  }
+
+  // For each block if there is a store between its start and the next check. Go backwards, so that this is known for most jump targets.
+  // Code that the compiler has put behind the rest of its function jumps backwards, and the block it comes back to only has a check if
+  // it starts a loop. So go over all blocks again until nothing changes. That is once more at most in nearly all cases.
+  enum : uint8_t { NoStore, Store, NotKnownYet };
+  StoresBeforeCheck.assign(IR->GetHeader()->BlockCount, NotKnownYet);
+  bool Again {};
+  auto CheckBlock = [&](const IR::IROp_CodeBlock* Block) {
+    if (Block->Last == Block->Begin) {
+      StoresBeforeCheck[Block->ID] = Store;
+      return;
+    }
+
+    auto StoresAfterJump = [&](IR::OrderedNodeWrapper Target) -> bool {
+      const auto TargetBlock = IR->GetOp<IR::IROp_CodeBlock>(Target);
+      if (NeedsPendingInterruptCheck(TargetBlock)) {
+        return false;
+      }
+      const auto Stores = StoresBeforeCheck[TargetBlock->ID];
+      Again |= Stores == NotKnownYet;
+      return Stores == Store;
+    };
+
+    // Stores of guest instructions behind the current one, and of the rest of the current one
+    bool LaterStores = false;
+    bool OwnStores = false;
+    bool InCall = false;
+
+    const auto Begin = IR->at(Block->Begin);
+    for (auto CodeIt = IR->at(Block->Last); CodeIt != Begin; --CodeIt) {
+      const auto IROp = CodeIt().Header;
+      switch (IROp->Op) {
+      case IR::OP_JUMP: LaterStores = StoresAfterJump(IROp->C<IR::IROp_Jump>()->TargetBlock); break;
+      case IR::OP_CONDJUMP: {
+        const auto Op = IROp->C<IR::IROp_CondJump>();
+        LaterStores = StoresAfterJump(Op->TrueBlock) || StoresAfterJump(Op->FalseBlock);
+        break;
+      }
+      case IR::OP_EXITFUNCTION:
+        // All code that can run next starts with a check. Only a return through the call-return stack doesn't lead to one, but the
+        // invalidation has emptied that stack, see InvalidateThreadCachedCodeRange.
+        LaterStores = OwnStores = false;
+        InCall = IROp->C<IR::IROp_ExitFunction>()->Hint == IR::BranchHint::Call;
+        break;
+      case IR::OP_SYSCALL:
+      case IR::OP_THUNK:
+        // The rest of the block only leaves it, and the next code starts with a check.
+        LaterStores = OwnStores = false;
+        break;
+      case IR::OP_GUESTOPCODE:
+        if (LaterStores) {
+          IROp->CW<IR::IROp_GuestOpcode>()->PendingState = false;
+        }
+        LaterStores |= OwnStores;
+        OwnStores = InCall = false;
+        break;
+      case IR::OP_PUSH:
+        if (InCall) {
+          // The return address of a call that leaves the block. Nothing runs between this store and the check.
+          InCall = false;
+          break;
+        }
+        OwnStores = true;
+        break;
+      case IR::OP_STOREMEM:
+        // The end of a block stores x87 registers to the context with this as well.
+        OwnStores |= !IROp->C<IR::IROp_StoreMem>()->ToContext;
+        break;
+      default: OwnStores |= IR::CodeMayChange(IROp->Op); break;
+      }
+    }
+    const uint8_t Stores = LaterStores || OwnStores ? Store : NoStore;
+    Again |= StoresBeforeCheck[Block->ID] == NoStore && Stores == Store;
+    StoresBeforeCheck[Block->ID] = Stores;
+  };
+
+  do {
+    Again = false;
+    for (auto BlockIt = OrderedBlocks.rbegin(); BlockIt != OrderedBlocks.rend(); ++BlockIt) {
+      CheckBlock(*BlockIt);
+    }
+  } while (Again);
 }
 
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
@@ -1042,6 +1124,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     FindPendingInterruptChecks(CheckTF);
+
+    if (IR->GetHeader()->HasPendingState) {
+      ClearPendingStateBeforeStores();
+    }
   }
 
 #ifdef _WIN32
@@ -1083,6 +1169,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
+  PendingDivideErrorStubs.clear();
   PendingExternalEntryStubs.clear();
 #ifdef _WIN32
   PendingSuspendStubs.clear();
@@ -1455,6 +1542,21 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
   }
 
+  for (auto& Stub : PendingDivideErrorStubs) {
+    BindOrRestart(&Stub.Label);
+    // The frontend gets the guest state at this HLT the same way as at a fault of a memory access.
+    DebugData->GuestOpcodes.push_back({Stub.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Stub.CarryInverted});
+    StoreSynchronousFaultData(
+      {
+        .ErrorRegister = 0,
+        .Signal = Core::FAULT_SIGFPE,
+        .TrapNumber = X86State::X86_TRAPNO_DE,
+        .si_code = 1, // FPE_INTDIV
+      },
+      ARMEmitter::Reg::zr);
+    hlt(0);
+  }
+
 #ifdef _WIN32
   // The exception handlers recognize a suspend request by this instruction.
   static constexpr uint16_t SuspendMagic {0xCAFE};
@@ -1544,7 +1646,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   //   FEXCore::Utils::vl64 GuestRIPOffset;
   // };
   //
-  // The bits at OffsetToCarryNotInverted follow.
+  // The bits at OffsetToCarryNotInverted and OffsetToPendingState follow.
 
   const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
   auto JITRIPEntriesLocation = JITRIPEntriesBegin;
@@ -1555,7 +1657,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     JITBlockTail.OffsetToRIPEntries = JITRIPEntriesBegin - JITBlockTailLocation;
     uintptr_t CurrentRIPOffset = 0;
     uint64_t CurrentPCOffset = 0;
-    bool AllInverted = true;
 
     for (const auto& GuestOpcode : DebugData->GuestOpcodes) {
       int64_t HostPCOffset = GuestOpcode.HostEntryOffset - CurrentPCOffset;
@@ -1565,15 +1666,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
       CurrentPCOffset = GuestOpcode.HostEntryOffset;
       CurrentRIPOffset = GuestOpcode.GuestEntryOffset;
-      AllInverted &= GuestOpcode.CarryInverted;
     }
 
-    if (!AllInverted) {
-      JITBlockTail.OffsetToCarryNotInverted = JITRIPEntriesLocation - JITBlockTailLocation;
+    // Stores one bit for each entry and returns the offset to them, or 0 if none is set.
+    auto StoreBits = [&](auto IsSet) -> uint32_t {
+      if (std::ranges::none_of(DebugData->GuestOpcodes, IsSet)) {
+        return 0;
+      }
+
+      const uint32_t Offset = JITRIPEntriesLocation - JITBlockTailLocation;
       uint32_t Bits = 0;
       uint32_t NumBits = 0;
       for (const auto& GuestOpcode : DebugData->GuestOpcodes) {
-        Bits |= uint32_t {!GuestOpcode.CarryInverted} << NumBits;
+        Bits |= uint32_t {IsSet(GuestOpcode)} << NumBits;
         if (++NumBits == 8) {
           *JITRIPEntriesLocation++ = Bits;
           Bits = 0;
@@ -1583,7 +1688,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       if (NumBits != 0) {
         *JITRIPEntriesLocation++ = Bits;
       }
-    }
+      return Offset;
+    };
+    JITBlockTail.OffsetToCarryNotInverted = StoreBits([](const auto& GuestOpcode) -> bool { return !GuestOpcode.CarryInverted; });
+    JITBlockTail.OffsetToPendingState = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.PendingState; });
   }
 
   SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);

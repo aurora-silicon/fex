@@ -211,6 +211,10 @@ public:
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
                                          uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0, uint64_t CallReturnRIP = 0) {
     FlushRegisterCache();
+    if (Hint == BranchHint::Call && CallReturnBlock != InvalidNode) {
+      // Tells the JIT where returns come in, see FindPendingInterruptChecks.
+      CallReturnBlock->Op(DualListData.DataBegin())->CW<IROp_CodeBlock>()->ReturnTarget = true;
+    }
     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize, CallReturnRIP);
   }
   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
@@ -1253,13 +1257,26 @@ public:
     _StoreContext(Size, Class, Value, Offset);
   }
 
-  // Call this before each guest instruction. Mark is false if the instruction can't fault.
-  void StartGuestInstruction(uint64_t Offset, bool Mark) {
+  // Call this before each guest instruction. Mark is false if the instruction can't fault. LeaveAtOnce: see LeaveBlockAtOnce.
+  void StartGuestInstruction(uint64_t Offset, bool Mark, bool LeaveAtOnce = false) {
     GuestInstruction.Offset = Offset;
+    GuestInstruction.LeaveAtOnce = LeaveAtOnce;
+    GuestInstruction.Op = nullptr;
     if (Mark) {
       MarkGuestInstruction();
     } else {
       GuestInstruction.Mark = InstructionMark::None;
+    }
+  }
+
+  // If an instruction changes code that can run before the block ends, the block has to be left right there, even if that loses state that
+  // isn't in the context yet. The fault handler finds that out from the first address that faults. Use this for instructions where it
+  // can't: ones that store more than 32 bytes, or not from the lowest address up.
+  void LeaveBlockAtOnce() {
+    GuestInstruction.LeaveAtOnce = true;
+    if (GuestInstruction.Op) {
+      GuestInstruction.Op->LeaveAtOnce = true;
+      GuestInstruction.Op->PendingState = false;
     }
   }
 
@@ -1286,16 +1303,12 @@ public:
     uint64_t Mask = ~0ULL;
 
     if (SRAOnly) {
-      const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
-      const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
-
-      Mask &= (GPRMask | FPRMask);
+      Mask &= StaticRegisterMask();
       Bits &= Mask;
 
       // A signal frame gets DF from the context, and if the handler changes RIP, the code after it runs with DF from the frame. Writes of DF are
       // rare, so store them at once, but keep the cached value.
       Bits |= RegCache.Written & (1ull << DFIndex);
-      RegCache.Written &= ~(1ull << DFIndex);
     }
 
     if (MMXOnly) {
@@ -1308,7 +1321,6 @@ public:
       WriteRegisterCache(Bits);
     }
 
-    RegCache.Written &= ~Mask;
     RegCache.Cached &= ~Mask;
     RegCache.Partial &= ~Mask;
 
@@ -1317,8 +1329,21 @@ public:
     }
   }
 
-  // Stores the cached registers in Bits. Only for FlushRegisterCache, as they still count as written.
+  // Before an instruction that can raise #DE. FEX leaves the block then, so what the signal handler sees, and the program goes on with, has
+  // to be in the context. That includes PF and AF, which have to be in NZCV with APFLG. The registers and the x87 stack stay cached.
+  void StoreStateForDivideError() {
+    CalculateDeferredFlags();
+    WriteRegisterCache(RegCache.Written);
+    // In MMX state the x87 stack is in the context already.
+    if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
+      _SyncStackToSlow();
+    }
+  }
+
+  // Stores the cached registers in Bits. They stay cached.
   [[gnu::noinline]] void WriteRegisterCache(uint64_t Bits) {
+    RegCache.Written &= ~Bits;
+
     const auto GPRSize = GetGPROpSize();
     const auto VectorSize = GetGuestVectorLength();
 
@@ -1398,9 +1423,9 @@ protected:
     MayHaveChangedCode = true;
   }
 
-  // An instruction can change the form of the carry before it accesses memory. Mark it again in that case.
-  void RecordGuestMemoryAccess() override {
-    // Optimization passes emit memory accesses as well.
+  // An instruction can change the form of the carry before an op that can fault. Mark it again in that case.
+  void RecordCanFault() override {
+    // Optimization passes emit such ops as well.
     if (GuestInstruction.Mark != CarryMark() && GuestInstruction.Mark != InstructionMark::NoInstruction) {
       MarkGuestInstruction();
     }
@@ -1462,15 +1487,30 @@ private:
   struct {
     uint64_t Offset {};
     InstructionMark Mark {InstructionMark::NoInstruction};
+    // See LeaveBlockAtOnce
+    bool LeaveAtOnce {};
+    // The last IROp_GuestOpcode of the instruction
+    IROp_GuestOpcode* Op {};
   } GuestInstruction;
 
   InstructionMark CarryMark() const {
     return CFInverted ? InstructionMark::CarryInverted : InstructionMark::CarryNotInverted;
   }
 
+  // The part of the register cache that is written back before every instruction.
+  static constexpr uint64_t StaticRegisterMask() {
+    const uint64_t GPRMask = ((1ull << (AFIndex - GPR0Index + 1)) - 1) << GPR0Index;
+    const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
+    return GPRMask | FPRMask;
+  }
+
   [[gnu::noinline]] void MarkGuestInstruction() {
     GuestInstruction.Mark = CarryMark();
-    _GuestOpcode(GuestInstruction.Offset, CFInverted);
+    // Upper halves of YMM registers, MMX registers and FS and GS bases stay in the cache until the end of the block. X87StackOptimization
+    // does the same with the x87 stack, and adds that to the mark.
+    const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
+    CurrentHeader->HasPendingState |= PendingState;
+    GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce).first;
     if (!CFInverted) {
       CurrentCodeBlock->Op(DualListData.DataBegin())->CW<IROp_CodeBlock>()->HasPlainCarry = true;
     }

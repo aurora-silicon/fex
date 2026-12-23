@@ -9,8 +9,7 @@
       "FLAGM",
       "FLAGM2",
       "CRYPTO"
-    ],
-    "BinaryCacheVersion": 84
+    ]
   },
   "Instructions": {
     "pshufb mm0, mm1": {
@@ -154,11 +153,11 @@
       "ExpectedArm64ASM": [
         "ushr v2.8h, v16.8h, #8",
         "sshr v3.8h, v17.8h, #8",
+        "shl v4.8h, v16.8h, #8",
+        "ushr v4.8h, v4.8h, #1",
+        "shl v5.8h, v17.8h, #8",
         "mul v2.8h, v2.8h, v3.8h",
-        "shl v3.8h, v16.8h, #8",
-        "ushr v3.8h, v3.8h, #1",
-        "shl v4.8h, v17.8h, #8",
-        "sqdmulh v3.8h, v3.8h, v4.8h",
+        "sqdmulh v3.8h, v4.8h, v5.8h",
         "sqadd v16.8h, v3.8h, v2.8h"
       ]
     },

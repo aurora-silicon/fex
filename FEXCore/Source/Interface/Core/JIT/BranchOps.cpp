@@ -88,6 +88,18 @@ DEF_OP(ExitFunction) {
 
   uint64_t NewRIP;
 
+  if (Op->Hint == IR::BranchHint::Serialize) {
+    if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
+      InsertGuestRIPMove(TMP1, NewRIP);
+      str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    } else {
+      str(GetReg(Op->NewRIP).X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    }
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, DispatcherSerialize));
+    br(TMP2);
+    return;
+  }
+
   if constexpr (Context::BLOCK_DEBUGGING) {
     // Skip block linking when BLOCK_DEBUGGING as it adds overhead and is unncessary.
     // This is a debug only feature and doesn't need caching help.
