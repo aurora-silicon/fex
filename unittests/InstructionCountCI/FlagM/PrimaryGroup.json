@@ -11,7 +11,7 @@
       "AFP",
       "APFLG"
     ],
-    "BinaryCacheVersion": 86
+    "BinaryCacheVersion": 88
   },
   "Instructions": {
     "add al, 1": {

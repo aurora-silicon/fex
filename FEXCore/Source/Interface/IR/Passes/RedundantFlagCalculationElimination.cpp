@@ -6166,6 +6166,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     FoldVectorBitwise(IREmit, CurrentIR);
   }
   if (!SVE256 && (AllCandidates & KIND_SCALAR_ZERO_INSERT)) {
+    // This has a table with all values, so it needs a view that includes the ones that the folds above have added.
+    CurrentIR = IREmit->ViewIR();
     if (FoldScalarZeroInsert(IREmit, CurrentIR, SingleBlockNoSelfEdge ? nullptr : &CFG)) {
       ForwardScalarInserts(IREmit);
     }
