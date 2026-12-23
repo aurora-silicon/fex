@@ -38,6 +38,7 @@ $end_info$
 #include <syscall.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 
@@ -342,8 +343,18 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   // Restore host state
   ArchHelpers::Context::RestoreContext(ucontext, Context);
 
+  auto& State = Thread->CurrentFrame->State;
+  const std::tuple HandlerSegments {State.ds_idx, State.ds_cached, State.es_idx, State.es_cached,
+                                    State.fs_idx, State.fs_cached, State.gs_idx, State.gs_cached};
+
   // Reset the guest state
-  memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
+  memcpy(&State, &Context->GuestState, sizeof(State));
+
+  if (Is64BitMode && Type != RestoreType::TYPE_PAUSE) {
+    // Of the segments, a 64-bit signal frame only has CS and SS. Linux leaves the others as the handler has set them.
+    std::tie(State.ds_idx, State.ds_cached, State.es_idx, State.es_cached, State.fs_idx, State.fs_cached, State.gs_idx, State.gs_cached) =
+      HandlerSegments;
+  }
 
   // Also whether the interrupted code was in a syscall. A guest handler returns through rt_sigreturn, a syscall the JIT
   // marks with every register spilled and never unmarks, because this restore resumes the interrupted code instead.
