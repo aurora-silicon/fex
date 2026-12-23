@@ -666,7 +666,8 @@ static void (*volatile UnwindCaller)();
 __attribute__((noinline)) static void ReadClocks() {
   UnwindCaller = ReadClocks;
   timespec Time;
-  for (int i = 0; i < 1000; ++i) {
+  // Enough for several signals in one call of this function. FEX could show RIP of one signal to the next one, until a system call hid that.
+  for (int i = 0; i < 20'000; ++i) {
     reinterpret_cast<gettime_type>(UnwindFunction)(CLOCK_MONOTONIC, &Time);
   }
   UnwindCaller = nullptr;

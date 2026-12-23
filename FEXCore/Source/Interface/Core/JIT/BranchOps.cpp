@@ -603,13 +603,10 @@ DEF_OP(Thunk) {
   }
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
-    if (IsNoFPLeaf) {
-      // Store the thunk block's guest entry RIP before setting IN_THUNK_CALL | SRA_FPR_UNSPILLED
-      // so an async signal interrupting execution inside the host vDSO thunk finds the exact
-      // guest RIP in Frame->State.rip without needing InlineJITBlockHeader.
-      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Entry);
-      str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, rip));
-    }
+    // A signal that arrives in the host's function takes RIP from the context, as there is no JIT code to get it from. So store the
+    // address of this instruction before setting IN_THUNK_CALL. Otherwise the signal frame would have an old RIP with the current stack.
+    InsertGuestRIPMove(TMP1, Entry + DebugData->GuestOpcodes.back().GuestEntryOffset);
+    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, rip));
     // Mark the thread as in a thunk call so SignalDelegator does not clobber spilled static GPRs
     // with host registers, and (for NoFP leaf thunks) knows static FPRs live in ucontext.
     // Non-leaf thunks may block, so flush pending deferred signals before the call.
