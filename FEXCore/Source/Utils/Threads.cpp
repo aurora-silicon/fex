@@ -30,6 +30,18 @@ void FEXCore::Threads::Thread::CleanupAfterFork() {
   return Ptrs.CleanupAfterFork();
 }
 
+void FEXCore::Threads::Thread::DeferSuspend() {
+  if (Ptrs.DeferSuspend) {
+    Ptrs.DeferSuspend();
+  }
+}
+
+void FEXCore::Threads::Thread::AllowSuspend() {
+  if (Ptrs.AllowSuspend) {
+    Ptrs.AllowSuspend();
+  }
+}
+
 void FEXCore::Threads::Thread::SetInternalPointers(const Pointers& _Ptrs) {
   Ptrs = _Ptrs;
 }

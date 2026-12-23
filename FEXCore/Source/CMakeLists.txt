@@ -75,6 +75,7 @@ set(SRCS
   Utils/LongJump.cpp
   Utils/Telemetry.cpp
   Utils/Threads.cpp
+  Utils/WakeEvent.cpp
   Utils/WorkQueueThread.cpp
   Utils/Profiler.cpp)
 

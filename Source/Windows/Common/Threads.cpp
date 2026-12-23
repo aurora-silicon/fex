@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Threads.h"
 #include "CRT/CRT.h"
+#include "Priv.h"
 
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Threads.h>
@@ -12,6 +13,30 @@
 
 namespace FEX::Windows {
 namespace WinThreadImpl {
+  // While InSyscallCallback is set, a suspend only sets the doorbell of the CPU area, and the thread goes on. On ARM64EC, this also keeps
+  // the thread's allocations from the notifications, which take locks.
+  static void DeferSuspend() {
+    GetCurrentTEB()->ChpeV2CpuAreaInfo->InSyscallCallback = true;
+    // A suspend interrupts this thread, so the order only matters to the compiler.
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+  }
+
+  static void AllowSuspend() {
+    auto* CPUArea = GetCurrentTEB()->ChpeV2CpuAreaInfo;
+    const volatile ULONG* SuspendDoorbell = CPUArea->SuspendDoorbell;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    CPUArea->InSyscallCallback = false;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    if (*SuspendDoorbell) {
+      // NtContinue resets the doorbell and stops the thread. After that, RtlCaptureContext returns a second time.
+      CONTEXT Context;
+      RtlCaptureContext(&Context);
+      if (*SuspendDoorbell) {
+        NtContinue(&Context, FALSE);
+      }
+    }
+  }
+
   class Thread final : public FEXCore::Threads::Thread {
   public:
     Thread(FEXCore::Threads::ThreadFunc Func, void* Arg, FEXCore::Threads::Flags Flags, const char* ThreadName)
@@ -82,6 +107,17 @@ namespace WinThreadImpl {
 
   private:
     static void RunThread(Thread* This) {
+      // The thread needs these to defer a suspend. Wine only gives it a CPU area on ARM64EC, and never a doorbell.
+      ULONG SuspendDoorbell {};
+      CHPE_V2_CPU_AREA_INFO OwnCPUArea {};
+      auto*& CPUArea = GetCurrentTEB()->ChpeV2CpuAreaInfo;
+      const bool HasOwnCPUArea = !CPUArea;
+      if (HasOwnCPUArea) {
+        CPUArea = &OwnCPUArea;
+      }
+      CPUArea->SuspendDoorbell = &SuspendDoorbell;
+
+      DeferSuspend();
       This->TID.store(GetCurrentThreadId(), std::memory_order_relaxed);
       if (This->GetFlags().LowPriority) {
         LONG Priority = THREAD_BASE_PRIORITY_IDLE;
@@ -89,8 +125,15 @@ namespace WinThreadImpl {
       }
       // do initialization we skipped earlier here around the user entrypoint
       FEX::Windows::InitCRTThread();
+      // UserFunc defers it by itself if it can also allow it, see FEXCore::Threads::Thread::DeferSuspend.
+      AllowSuspend();
       This->ReturnValue = This->UserFunc(This->UserArg);
+      DeferSuspend();
       FEX::Windows::DeinitCRTThread();
+      if (HasOwnCPUArea) {
+        // Wine would free it. The other one stays as it is: NtTerminateThread gets to FEX on ARM64EC, which takes a lock.
+        CPUArea = nullptr;
+      }
       NtTerminateThread(GetCurrentThread(), 0);
     }
 
@@ -114,6 +157,8 @@ void SetupThreadHandlers() {
   FEXCore::Threads::Pointers Ptrs = {
     .CreateThread = WinThreadImpl::CreateThread,
     .CleanupAfterFork = WinThreadImpl::CleanupAfterFork,
+    .DeferSuspend = WinThreadImpl::DeferSuspend,
+    .AllowSuspend = WinThreadImpl::AllowSuspend,
   };
   FEXCore::Threads::Thread::SetInternalPointers(Ptrs);
 }
