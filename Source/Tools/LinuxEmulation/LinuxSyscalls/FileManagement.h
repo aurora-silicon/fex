@@ -15,6 +15,7 @@ $end_info$
 #include <FEXCore/fextl/vector.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
@@ -56,6 +57,8 @@ public:
   ~FileManager();
   uint64_t Open(const char* pathname, int flags, uint32_t mode);
   uint64_t Close(int fd);
+  uint64_t Dup2(int oldfd, int newfd);
+  uint64_t Dup3(int oldfd, int newfd, int flags);
   uint64_t CloseRange(unsigned int first, unsigned int last, unsigned int flags);
   uint64_t Stat(const char* pathname, void* buf);
   uint64_t Lstat(const char* path, void* buf);
@@ -94,10 +97,9 @@ public:
   uint64_t Statfs(const char* path, void* buf);
 
   void UpdatePID(uint32_t PID);
-  // Helper to detect FEX-internal files from their inode and parent directory FD.
+  // Helper to detect FEX-internal files from their name and parent directory FD.
   // This is useful to deal with Chromium/CEF, which closes any FDs reported in /proc/self/fd/.
-  bool IsProtectedFile(int ParentDirFD, uint64_t inode) const;
-  void SetProtectedCodeMapFD(int FD);
+  bool IsProtectedFile(int ParentDirFD, const char* Name) const;
 
   fextl::string GetEmulatedPath(const char* pathname, bool FollowSymlink = false) const;
   fextl::string GetHostPath(fextl::string& Path, bool AliasedOnly) const;
@@ -111,84 +113,16 @@ public:
     EmuFD.OnDupFD(oldfd, newfd);
   }
   bool TryLockBeforeFork() {
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-    if (!FEXTrackingFDMutex.try_lock()) {
-      return false;
-    }
-    if (!EmuFD.TryLockBeforeFork()) {
-      FEXTrackingFDMutex.unlock();
-      return false;
-    }
-    return true;
-#else
     return EmuFD.TryLockBeforeFork();
-#endif
   }
   void UnlockAfterFork(bool Child) {
     EmuFD.UnlockAfterFork(Child);
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-    if (Child) {
-      FEXTrackingFDMutex.StealAndDropActiveLocks();
-    } else {
-      FEXTrackingFDMutex.unlock();
-    }
-#endif
   }
   FEX::EmulatedFile::EmulatedFDManager& GetEmulatedFDManager() {
     return EmuFD;
   }
 
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-  void TrackFEXFD(int FD) noexcept {
-    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
-    FEXTrackingFDs.emplace(FD);
-  }
-
-  void RemoveFEXFD(int FD) noexcept {
-    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
-    FEXTrackingFDs.erase(FD);
-  }
-
-  void RemoveFEXFDRange(int begin, int end) noexcept {
-    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
-
-    std::erase_if(FEXTrackingFDs, [begin, end](int FD) { return FD >= begin && (FD <= end || end == -1); });
-  }
-
-  bool CheckIfFDInTrackedSet(int FD) const noexcept {
-    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
-    return FEXTrackingFDs.contains(FD);
-  }
-
-  bool CheckIfFDRangeInTrackedSet(int begin, int end) const noexcept {
-    auto lk = FEXCore::MaskSignalsAndLockMutex(FEXTrackingFDMutex);
-    // Just linear scan since the number of tracking FDs is low.
-    for (auto it : FEXTrackingFDs) {
-      if (it >= begin && (it <= end || end == -1)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-#else
-  void TrackFEXFD(int FD) const noexcept {}
-  bool CheckIfFDInTrackedSet(int FD) const noexcept {
-    return false;
-  }
-  void RemoveFEXFD(int FD) const noexcept {}
-  void RemoveFEXFDRange(int begin, int end) const noexcept {}
-  bool CheckIfFDRangeInTrackedSet(int begin, int end) const noexcept {
-    return false;
-  }
-#endif
-
 private:
-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-  mutable FEXCore::ForkableUniqueMutex FEXTrackingFDMutex;
-  fextl::set<int> FEXTrackingFDs;
-#endif
-
   using FDPathTmpData = std::array<char[PATH_MAX], 2>;
   struct EmulatedFDPathResult final {
     int FD;
@@ -223,11 +157,9 @@ private:
   FEX_CONFIG_OPT(AppConfigName, APP_CONFIG_NAME);
   FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
   uint32_t CurrentPID {};
-  int RootFSFD {AT_FDCWD};
-  int ProcFD {-1};
-  int64_t RootFSFDInode = 0;
-  int64_t ProcFDInode = 0;
-  int64_t CodeMapInode = 0;
+  // Atomic because they change if the guest wants the number for itself.
+  std::atomic<int> RootFSFD {AT_FDCWD};
+  std::atomic<int> ProcFD {-1};
   dev_t ProcFSDev {};
 };
 } // namespace FEX::HLE

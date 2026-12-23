@@ -7,6 +7,8 @@ struct FEXServerOptions {
   bool Kill;
   bool Foreground;
   bool Wait;
+  // An x86 program or FEXServerManager started this FEXServer and waits until it is ready.
+  bool StartedByProgram;
   uint32_t PersistentTimeout;
 };
 

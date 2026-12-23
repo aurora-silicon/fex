@@ -165,11 +165,9 @@ void StackTracker::DeallocateStackObjectImmediately(void* Ptr) {
 
 [[noreturn]]
 void StackTracker::DeallocateStackObjectAndExit(void* Ptr, int Status) {
-  if (Ptr) {
-    RemoveStackFromLivePool(Ptr);
-    auto ReadyToBeReaped = AddStackToDeadPool(Ptr);
-    *ReadyToBeReaped = true;
-  }
+  RemoveStackFromLivePool(Ptr);
+  auto ReadyToBeReaped = AddStackToDeadPool(Ptr);
+  *ReadyToBeReaped = true;
 
 #ifdef ARCHITECTURE_arm64
   __asm volatile("mov x8, %[SyscallNum];"
@@ -269,37 +267,38 @@ namespace PThreads {
       }
       {
         std::lock_guard lk {STracker->PThreadMutex};
-        pthread_create(&Thread, &Attr, InitializeThread, this);
+        Joinable = pthread_create(&Thread, &Attr, InitializeThread, this) == 0;
       }
       if (BlockingSignals) {
         HLE::ThreadManager::SetSignalMask(OldMask);
       }
       pthread_attr_destroy(&Attr);
+      if (!Joinable) {
+        // There is no thread, and pthread_create may have left anything in this.
+        Thread = {};
+        STracker->DeallocateStackObjectImmediately(Stack);
+        return;
+      }
       if (ThreadName) {
         pthread_setname_np(Thread, ThreadName);
       }
     }
 
+    // Tracked here because pthread_getattr_np allocates, which can hang in a forked child.
     bool joinable() override {
-      pthread_attr_t Attr {};
-      if (pthread_getattr_np(Thread, &Attr) == 0) {
-        int AttachState {};
-        if (pthread_attr_getdetachstate(&Attr, &AttachState) == 0) {
-          if (AttachState == PTHREAD_CREATE_JOINABLE) {
-            pthread_attr_destroy(&Attr);
-            return true;
-          }
-        }
-        pthread_attr_destroy(&Attr);
-      }
-      return false;
+      return Joinable;
     }
 
     bool join(void** ret) override {
-      return pthread_join(Thread, ret) == 0;
+      if (pthread_join(Thread, ret) != 0) {
+        return false;
+      }
+      Joinable = false;
+      return true;
     }
 
     bool detach() override {
+      Joinable = false;
       return pthread_detach(Thread) == 0;
     }
 
@@ -350,6 +349,7 @@ namespace PThreads {
 
   private:
     pthread_t Thread;
+    bool Joinable {};
     StackTracker* STracker;
     FEXCore::Threads::ThreadFunc UserFunc;
     void* UserArg;
@@ -371,7 +371,9 @@ namespace PThreads {
     STracker = Thread->GetStackTracker();
     FEXCore::UncheckedLongJump::JumpBuf exit_resolver {};
 
-    bool LongJumpExit {};
+    // Set if the thread left through LongjumpDeallocateAndExit.
+    FEX::HLE::ThreadStateObject* ThreadObject {};
+    uint32_t Status {};
 
     if (Thread->GetFlags().LowPriority) {
       setpriority(PRIO_PROCESS, FHU::Syscalls::gettid(), 19);
@@ -384,23 +386,19 @@ namespace PThreads {
       StackPivotAndCall(Thread->GetUserArg(), Thread->GetUserFunc(),
                         reinterpret_cast<uint64_t>(StackBase) + FEX::LinuxEmulation::Threads::STACK_SIZE);
     } else {
-      LongJumpExit = true;
+      ThreadObject = Thread->GetThreadObject();
+      Status = Thread->GetStatus();
     }
 
-    const auto Status = Thread->GetStatus();
-    auto ThreadObject = Thread->GetThreadObject();
     // TLS/DTV teardown is something FEX can't control. Disable glibc checking when we leave a pthread.
     FEXCore::Allocator::YesIKnowImNotSupposedToUseTheGlibcAllocator::HardDisable();
-
-    // Detach to ensure thread teardown occurs.
-    Thread->detach();
 
     // The first thread of a process, here one that another thread forked, stays a zombie until all others are gone.
     // A fork couldn't tell when it has left glibc, so don't return to pthreads in it.
     const bool IsLeader = FHU::Syscalls::gettid() == ::getpid();
-    const bool ReturnToPThreads = LongJumpExit && Status == 0 && !IsLeader;
+    const bool ReturnToPThreads = ThreadObject && Status == 0 && !IsLeader;
 
-    if (LongJumpExit) {
+    if (ThreadObject) {
       // We have ownership of the thread object. Make sure to clean it up to prevent memory leaks.
       FEX::HLE::_SyscallHandler->TM.DestroyThread(ThreadObject, true);
       if (ReturnToPThreads) {
@@ -411,11 +409,11 @@ namespace PThreads {
     }
 
     if (!ReturnToPThreads) {
-      // If we didn't have a long jump exit (So not a pthread thread) OR status wasn't zero then we need to terminate locally.
-      // There is an api limitation in glibc/pthreads where a function's return value is ignored and not passed to SYS_exit.
-      // In or to match error condition thread exits, we must call SYS_exit ourselves in this case.
+      // Threads whose function returned (FEX's own, and guest threads that FEX stopped), the first thread of a process and threads with a
+      // nonzero status end here, with a raw SYS_exit.
+      // glibc ignores a thread function's return value and doesn't pass it to SYS_exit.
       //
-      // This is a memory leak if this is a pthread based thread! We can't work around this.
+      // This leaks memory if the thread is detached, as guest threads are. We can't work around this.
       // - Leaks 128KB PTHREAD_STACK_MIN
       // - Leaks some glibc internal dtv tracking data.
       STracker->DeallocateStackObjectAndExit(StackBase, Status);
@@ -470,16 +468,6 @@ bool TryLockBeforeFork() {
 
 void UnlockAfterFork(bool Child) {
   PThreads::STracker->UnlockAfterFork(Child);
-}
-
-void* AllocateStackObject() {
-  return PThreads::STracker->AllocateStackObject();
-}
-
-[[noreturn]]
-void DeallocateStackObjectAndExit(void* Ptr, int Status) {
-  PThreads::STracker->DeallocateStackObjectAndExit(Ptr, Status);
-  FEX_UNREACHABLE;
 }
 
 [[noreturn]]

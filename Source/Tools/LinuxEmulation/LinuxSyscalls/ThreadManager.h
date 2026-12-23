@@ -59,10 +59,8 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   FEXCore::Core::InternalThreadState* Thread;
 
   struct {
-    uint32_t parent_tid;
     uint32_t PID;
     std::atomic<uint32_t> TID;
-    int32_t* set_child_tid {0};
     int32_t* clear_child_tid {0};
     uint64_t robust_list_head {0};
   } ThreadInfo {};
@@ -204,8 +202,8 @@ public:
     return static_cast<FEX::HLE::ThreadStateObject*>(Thread->FrontendPtr);
   }
 
-  FEX::HLE::ThreadStateObject* CreateThread(const FEXCore::Core::CPUState* NewThreadState = nullptr, uint64_t ParentTID = 0,
-                                            FEX::HLE::ThreadStateObject* InheritThread = nullptr);
+  FEX::HLE::ThreadStateObject*
+  CreateThread(const FEXCore::Core::CPUState* NewThreadState = nullptr, FEX::HLE::ThreadStateObject* InheritThread = nullptr);
   void TrackThread(FEX::HLE::ThreadStateObject* Thread) {
     // Mask signals on the calling thread rather than using Thread's deferred refcount:
     // TrackThread is called from the parent thread in CreateNewThread and before RegisterTLSState.

@@ -1105,7 +1105,15 @@ uintptr_t ContextImpl::CompleteNoFPDeferredWakes(FEXCore::Core::CpuStateFrame* F
 #endif
 
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
-  const auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst);
+  std::optional<Frontend::SwitchProfile::HotSwitch> HotSwitch;
+  auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, &HotSwitch);
+  if (HotSwitch) [[unlikely]] {
+    // GuestRIP is one of the cases. Drop the code around the switch, also for threads that run in it, and translate it again from where
+    // it started before. This includes the cases that were translated on their own up to now.
+    SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, HotSwitch->JumpPC, 1);
+    CompileBlockLocked(Frame, HotSwitch->Entry, 0);
+    HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst);
+  }
 
   // If a compile (in this or any other thread) started a new CodeBuffer generation, have the older ones retired, so that their
   // memory can be released as soon as every thread has left them. Only one thread needs to ask per generation switch.
@@ -1116,7 +1124,8 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   return HostCode;
 }
 
-uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst,
+                                          std::optional<Frontend::SwitchProfile::HotSwitch>* HotSwitch) {
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.
     // Force MaxInst to only be one in this case.
@@ -1151,6 +1160,15 @@ uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, u
   std::lock_guard EntryCompileLock(EntryCompileLocks[(GuestRIP ^ (GuestRIP >> 10) ^ (GuestRIP >> 20)) % EntryCompileLocks.size()]);
   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
     return HostCode;
+  }
+
+  if (HotSwitch && MaxInst == 0) {
+    // If the function was dropped meanwhile, there is nothing to replace.
+    const auto Switch = SwitchProfile.Enter(GuestRIP);
+    if (Switch && Thread->LookupCache->FindBlock(Thread, Switch->Entry)) [[unlikely]] {
+      *HotSwitch = Switch;
+      return 0;
+    }
   }
 
   // Blocks are carried over for every thread at once (see CarrySurvivingBlocks), so whichever thread compiles next counts them.

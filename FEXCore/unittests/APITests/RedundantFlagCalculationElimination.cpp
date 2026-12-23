@@ -1288,3 +1288,119 @@ TEST_CASE("RFCE - flags don't move into a block that a later one jumps back to")
     CHECK_FALSE(Forward.Kept);
   }
 }
+
+TEST_CASE("RFCE - FoldShiftedALU finds an addition that only gets there by dropping dead flags") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x64000, 0, 1, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  Ref X = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref Y = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+  // The block has no shift. This becomes an Add once its flags are known to be dead, and x + x is x << 1.
+  Ref Twice = IREmit._AddWithFlags(OpSize::i64Bit, X, X);
+  Ref Store = IREmit._StoreRegister(IREmit._Xor(OpSize::i64Bit, Y, Twice), OpSize::i64Bit);
+  Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool HasXorShift = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    CHECK(IROp->Op != OP_ADDWITHFLAGS);
+    CHECK(IROp->Op != OP_ADD);
+    if (IROp->Op == OP_XORSHIFT) {
+      HasXorShift = true;
+      const auto* Op = IROp->C<IROp_XorShift>();
+      CHECK(Op->Shift == ShiftType::LSL);
+      CHECK(Op->ShiftAmount == 1);
+    }
+  }
+  CHECK(HasXorShift);
+}
+
+TEST_CASE("RFCE - FoldCSSC finds a selection in a block after one without") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x65000, 0, 1, 0, 0);
+  auto First = IREmit.CreateCodeNode();
+  auto Second = IREmit.CreateCodeNode();
+  Header.first->Blocks = IREmit.WrapNode(First);
+  IREmit.LinkCodeBlocks(First, Second);
+
+  IREmit.SetCurrentCodeBlock(First);
+  Ref Copied = IREmit._StoreRegister(IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit), OpSize::i64Bit);
+  Copied->Reg = PhysicalRegister(RegClass::GPRFixed, 4).Raw;
+  IREmit._Jump(Second);
+
+  IREmit.SetCurrentCodeBlock(Second);
+  Ref X = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref Y = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+  IREmit._SubNZCV(OpSize::i64Bit, X, Y);
+  Ref Min = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::SLT, X, Y);
+  Ref Store = IREmit._StoreRegister(Min, OpSize::i64Bit);
+  Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                       IREmit.Invalid());
+
+  CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/true)->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool HasMin = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Second)) {
+    CHECK(IROp->Op != OP_NZCVSELECT);
+    CHECK(IROp->Op != OP_SUBNZCV);
+    HasMin |= IROp->Op == OP_SMIN;
+  }
+  CHECK(HasMin);
+}
+
+TEST_CASE("RFCE - AtomicConstantFoldPass learns whether there are atomic operations") {
+  for (bool HasAtomic : {false, true}) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x66000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    // Without the other pass, AtomicConstantFoldPass has to look for itself.
+    CHECK(IREmit.ViewIR().GetHeader()->HasAtomicFetch);
+
+    Ref Value = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    if (HasAtomic) {
+      Value = IREmit._AtomicFetchSub(OpSize::i32Bit, IREmit._Constant(1), Value);
+    }
+    Ref Store = IREmit._StoreRegister(Value, OpSize::i64Bit);
+    Store->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+    CHECK(IREmit.ViewIR().GetHeader()->HasAtomicFetch == HasAtomic);
+
+    CreateAtomicConstantFoldPass()->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasFetchAdd = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      // Subtracting a constant is adding the negative one, which saves a neg.
+      CHECK(IROp->Op != OP_ATOMICFETCHSUB);
+      HasFetchAdd |= IROp->Op == OP_ATOMICFETCHADD;
+    }
+    CHECK(HasFetchAdd == HasAtomic);
+  }
+}

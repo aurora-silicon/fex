@@ -3,6 +3,7 @@
 
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/deque.h>
+#include <FEXCore/fextl/list.h>
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/vector.h>
 
@@ -66,7 +67,8 @@ private:
   FEXCore::ForkableUniqueMutex DeadStackPoolMutex {};
   FEXCore::ForkableUniqueMutex LiveStackPoolMutex {};
 
-  fextl::deque<DeadStackPoolItem> DeadStackPool {};
+  // A list, as a thread that exits sets ReadyToBeReaped of its item without the lock. Removing other items must not move it.
+  fextl::list<DeadStackPoolItem> DeadStackPool {};
   fextl::deque<StackPoolItem> LiveStackPool {};
 
   struct ExitingThread {
@@ -94,22 +96,6 @@ void ResumeAfterFork(bool Child);
 [[nodiscard]]
 bool TryLockBeforeFork();
 void UnlockAfterFork(bool Child);
-
-/**
- * @brief Allocates a stack object from the internally managed stack pool.
- */
-void* AllocateStackObject();
-
-/**
- * @brief Deallocates a stack from the internally managed stack pool.
- *
- * Will not free the memory immediately, instead saving for reuse temporarily to solve race conditions on stack usage while stack tears down.
- *
- * @param Ptr The stack base from `AllocateStackObject`
- * @param Status The status to pass to the exit syscall.
- */
-[[noreturn]]
-void DeallocateStackObjectAndExit(void* Ptr, int Status);
 
 void* GetStackBase(FEXCore::Threads::Thread* ThreadObject);
 

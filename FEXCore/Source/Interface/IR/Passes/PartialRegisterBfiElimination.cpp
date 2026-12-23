@@ -419,6 +419,20 @@ constexpr auto OpTraits = [] {
   return Ret;
 }();
 
+// The traits together with the number of operands, for the loops that need both for every op.
+struct OpInfo {
+  uint8_t Traits;
+  uint8_t NumArgs;
+};
+
+constexpr auto OpInfos = [] {
+  std::array<OpInfo, OP_LAST + 1> Ret {};
+  for (size_t Op = 0; Op < OP_LAST; ++Op) {
+    Ret[Op] = {.Traits = OpTraits[Op], .NumArgs = IR::IRRAArgs[Op]};
+  }
+  return Ret;
+}();
+
 bool IsRegionBarrier(IROps Op) {
   return OpTraits[Op] & TRAIT_BARRIER;
 }
@@ -1052,10 +1066,73 @@ bool IsCopy(const IRListView& CurrentIR, const IROp_Header* Op) {
   return Value->Op == OP_LOADREGISTER;
 }
 
+// Whether one of the patterns 2 to 4 of Run can match at this op, if something needs these bits of its result. They have more conditions,
+// so this can say yes for an op that stays, but it must never say no for one that a pattern changes.
+bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Need) {
+  switch (Op->Op) {
+  case OP_BFI: {
+    if (!IsValidBfi(Op)) {
+      return false;
+    }
+    const auto* Bfi = Op->C<IROp_Bfi>();
+    if ((Bfi->lsb == 0 && (Need & ~FieldMask(Bfi->Width, 0)) == 0ULL) || (Need & BfiModifiedMask(Op)) == 0ULL) {
+      return true;
+    }
+    const auto* DestOp = CurrentIR.GetOp<IROp_Header>(Bfi->Dest);
+    return IsValidBfi(DestOp) && (ComputeArgDemand(CurrentIR, Op, IROp_Bfi::Dest_Index, Need) & BfiModifiedMask(DestOp)) == 0ULL;
+  }
+  case OP_BFXIL: {
+    if (!IsValidBfxil(Op)) {
+      return false;
+    }
+    const auto* Bfx = Op->C<IROp_Bfxil>();
+    const uint64_t LowMask = FieldMask(Bfx->Width, 0);
+    return (Bfx->lsb == 0 && (Need & ~LowMask) == 0ULL) || (Need & (LowMask | ~SizeMask(Op->Size))) == 0ULL;
+  }
+  case OP_BFE: {
+    const auto* Bfe = Op->C<IROp_Bfe>();
+    return Bfe->lsb == 0 && Bfe->Width > 0 && Bfe->Width <= 64 &&
+           ((Need & ~FieldMask(Bfe->Width, 0)) == 0ULL || IsZeroAbove(CurrentIR, CurrentIR.GetOp<IROp_Header>(Bfe->Src), Bfe->Width));
+  }
+  case OP_SBFE: {
+    const auto* Sbfe = Op->C<IROp_Sbfe>();
+    return Sbfe->lsb == 0 && Sbfe->Width > 0 && Sbfe->Width <= 64 && (Need & ~FieldMask(Sbfe->Width, 0)) == 0ULL;
+  }
+  case OP_AND: {
+    const OpSize EmitOpSize = (Op->Size >= OpSize::i32Bit && Op->Size <= OpSize::i64Bit) ? Op->Size : OpSize::i32Bit;
+    uint64_t ConstMask = 0;
+    return (TryGetConstValue(CurrentIR, Op->Args[1], ConstMask) || TryGetConstValue(CurrentIR, Op->Args[0], ConstMask)) &&
+           (Need & ~(ConstMask & SizeMask(EmitOpSize))) == 0ULL;
+  }
+  default: return false;
+  }
+}
+
+// At most what KnownBits of the pass returns. This doesn't know what is in the static registers, and says 0 if that matters.
+uint8_t MinResultBits(const IRListView& CurrentIR, const IROp_Header* Op, uint32_t Depth = 0) {
+  uint32_t Reg = 0;
+  if (Depth == 8 || IsSRAGPRLoad(Op, Reg)) {
+    return 0;
+  }
+  return MaxResultBits(CurrentIR, Op, [&] { return MinResultBits(CurrentIR, CurrentIR.GetOp<IROp_Header>(Op->Args[0]), Depth + 1); });
+}
+
+// Removes the ops of a block that nothing uses, and those that only they used.
+void RemoveDeadCode(IREmitter* IREmit, const IRListView& CurrentIR, Ref BlockNode) {
+  const auto* Block = CurrentIR.GetOp<IROp_CodeBlock>(BlockNode);
+  const auto Begin = CurrentIR.at(Block->Begin);
+  for (auto It = CurrentIR.at(Block->Last); It != Begin; --It) {
+    const auto [CodeNode, IROp] = It();
+    if ((OpTraits[IROp->Op] & TRAIT_PURE) && CodeNode->GetUses() == 0) {
+      IREmit->Remove(CodeNode);
+    }
+  }
+}
+
 struct BlockInst {
   Ref Node;
   IROp_Header* Op;
-  // Bits of the result that something needs. Only valid from the first candidate of the block on.
+  // Bits of the result that something needs.
   uint64_t Demanded;
   uint32_t ID;
   // Neighbours in the chain of stores to the same static register within a region, or -1.
@@ -1114,7 +1191,20 @@ public:
   void Run(IREmitter* IREmit) override;
 
 private:
-  // The instructions of the current block. This and the other arrays only grow, nothing clears them.
+  enum class BlockWork : uint8_t {
+    // Everything stays.
+    Nothing,
+    // Ops that nothing uses have to go away, and that is all.
+    DeadCode,
+    // The phases of Run can find something.
+    Rewrite,
+  };
+  BlockWork FindWork(const IRListView& CurrentIR, Ref BlockNode);
+
+  // By node ID: the bits of the result that something needs. All zero before Run gets to the first block.
+  fextl::vector<uint64_t> NeededBits;
+
+  // The instructions of the current block. This and the arrays below only grow, nothing clears them.
   fextl::vector<BlockInst> Insts;
   uint32_t NumInsts {};
   // By node ID: IndexBase plus the index in Insts. Nodes of the blocks before this one are below IndexBase.
@@ -1127,7 +1217,7 @@ private:
   fextl::vector<PlannedBypass> ScratchPlan;
   std::array<RegisterCopy, MaxSRARegs> Copies;
   // Instructions that the phases about whole registers look at: accesses to static registers, the ends of regions and
-  // zero extensions.
+  // zero extensions. If nothing else is between the ends of several regions, then only one of them is here.
   fextl::vector<int32_t> RegisterEvents;
   uint32_t NumRegisterEvents {};
   // For a load of a static register, the index of the value that the same region stored there, or -1.
@@ -1177,6 +1267,108 @@ private:
   }
 };
 
+// Computes the needed bits of all results in a block, and finds out if the phases of Run can change anything. In most blocks they can't, so
+// this looks at each op only once, from the last one to the first, and doesn't make any lists.
+PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork(const IRListView& CurrentIR, Ref BlockNode) {
+  // A copy that nothing else points to, so that the base pointers stay in registers.
+  const IRListView View = CurrentIR;
+  uint64_t* const Needed = NeededBits.data();
+
+  bool HasDeadCode = false;
+  bool CanRewrite = false;
+
+  // One bit per static register, numbered like in IsSRAStore: a later store in the same region overwrites it.
+  uint32_t Overwritten = 0;
+  // What is needed of these registers before that. All bits of the others are needed.
+  std::array<uint64_t, MaxSRAGPRs> NeededOfReg {};
+  // One bit per register: phase 5 drops a later zero extension in this region if the value that is stored here has at most so many bits.
+  uint32_t Extended = 0;
+  std::array<uint8_t, MaxSRAGPRs> ExtendedWidth {};
+
+  // Whether a value has at most Width bits. If it comes from a register then the stores before this have to answer that.
+  const auto IsNarrow = [&](const IROp_Header* Value, uint8_t Width) {
+    uint32_t Reg = 0;
+    if (!IsSRAGPRLoad(Value, Reg)) {
+      return MinResultBits(View, Value) <= Width;
+    }
+    const uint32_t RegBit = 1U << Reg;
+    ExtendedWidth[Reg] = (Extended & RegBit) ? std::max(ExtendedWidth[Reg], Width) : Width;
+    Extended |= RegBit;
+    return false;
+  };
+
+  const auto* Block = View.GetOp<IROp_CodeBlock>(BlockNode);
+  // This is BeginBlock, and there is nothing to know about that.
+  const auto Begin = View.at(Block->Begin);
+  for (auto It = View.at(Block->Last); It != Begin; --It) {
+    const auto [CodeNode, IROp] = It();
+    const auto [Traits, NumArgs] = OpInfos[IROp->Op];
+    const uint32_t ID = It.ID().Value;
+    const uint64_t Need = Needed[ID];
+
+    if (Traits & TRAIT_SRA) {
+      uint32_t Reg = 0;
+      if (IsSRAStore(CodeNode, IROp, Reg)) {
+        const uint32_t RegBit = 1U << Reg;
+        const bool IsOverwritten = Overwritten & RegBit;
+        Overwritten |= RegBit;
+        // Phase 2b
+        CanRewrite = CanRewrite || (IsOverwritten && IsCopy(View, IROp));
+
+        if (Reg < MaxSRAGPRs) {
+          const uint64_t RegNeed = IsOverwritten ? NeededOfReg[Reg] : ~0ULL;
+          NeededOfReg[Reg] = 0ULL;
+          Needed[ID] = RegNeed;
+          Needed[IROp->Args[0].ID().Value] |= RegNeed;
+
+          if (!CanRewrite) {
+            const auto* Value = View.GetOp<IROp_Header>(IROp->Args[0]);
+            // Pattern 1. Without needed bits, either nothing reads the register, or only dead code does.
+            CanRewrite = (IsOverwritten && (RegNeed == 0ULL || IsValidBfi(Value))) ||
+                         // Phase 5. This doesn't clear the bit, because it doesn't know if the load is before or behind this store.
+                         ((Extended & RegBit) && IsNarrow(Value, ExtendedWidth[Reg]));
+          }
+          continue;
+        }
+      } else if (IsSRAGPRLoad(IROp, Reg)) {
+        // This only matters if the register is in Overwritten. If not, then the store before this doesn't look at it.
+        NeededOfReg[Reg] |= Need;
+      }
+    }
+
+    if ((Traits & TRAIT_PURE) && CodeNode->GetUses() == 0) {
+      HasDeadCode = true;
+    } else if ((Traits & TRAIT_PATTERN) && !CanRewrite) {
+      CanRewrite = MayRewrite(View, IROp, Need);
+      if (IROp->Op == OP_BFE && IROp->C<IROp_Bfe>()->lsb == 0) {
+        CanRewrite = CanRewrite || IsNarrow(View.GetOp<IROp_Header>(IROp->C<IROp_Bfe>()->Src), IROp->C<IROp_Bfe>()->Width);
+      }
+    }
+
+    if ((Traits & TRAIT_SIDE_EFFECTS) || Need != 0ULL) {
+      for (uint8_t a = 0; a < NumArgs; ++a) {
+        const OrderedNodeWrapper Arg = IROp->Args[a];
+        if (!Arg.IsInvalid() && !Arg.IsImmediate()) {
+          Needed[Arg.ID().Value] |= (Traits & TRAIT_DEMAND) ? ComputeArgDemand(View, IROp, a, Need) : ~0ULL;
+        }
+      }
+    }
+
+    if (Traits & TRAIT_BARRIER) {
+      Overwritten = 0;
+      // If an op without side effects turns out to be dead then it doesn't end a region for phase 5.
+      if (Traits & TRAIT_SIDE_EFFECTS) {
+        Extended = 0;
+      }
+    }
+  }
+
+  if (CanRewrite) {
+    return BlockWork::Rewrite;
+  }
+  return HasDeadCode ? BlockWork::DeadCode : BlockWork::Nothing;
+}
+
 void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
   FEXCORE_PROFILE_SCOPED("PassManager::PartialRegisterBfiElimination");
 
@@ -1189,9 +1381,10 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
   if (NodeToIdx.size() < SSACount) {
     NodeToIdx.resize(SSACount, 0);
   }
+  NeededBits.assign(SSACount, 0ULL);
 
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
-    // Half of the code is in blocks without anything to do here.
+    // Much of the code is in blocks without anything to do here.
     bool Found = false;
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
       if ((OpTraits[IROp->Op] & TRAIT_PATTERN) && (IsCandidate(IROp) || IsCopy(CurrentIR, IROp))) {
@@ -1203,6 +1396,19 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       continue;
     }
 
+    // Nothing changes in most of the other blocks either.
+    const BlockWork Work = FindWork(CurrentIR, BlockNode);
+    if (Work == BlockWork::DeadCode) {
+      RemoveDeadCode(IREmit, CurrentIR, BlockNode);
+      continue;
+    }
+#if !defined(ASSERTIONS_ENABLED) || !ASSERTIONS_ENABLED
+    // With assertions, go on, to see that there really is nothing.
+    if (Work == BlockWork::Nothing) {
+      continue;
+    }
+#endif
+
     IndexBase += NumInsts;
     if (IndexBase > UINT32_MAX - SSACount) [[unlikely]] {
       std::fill(NodeToIdx.begin(), NodeToIdx.end(), 0);
@@ -1211,24 +1417,30 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
 
     // Phase 1: Forward scan to build barrier-free region StoreRegister/LoadRegister
     // def-use chains and per-node SSA use lists.
-    int32_t FirstCandidate = -1;
     bool HasZeroExtend = false;
     bool HasCopy = false;
     std::array<int32_t, MaxSRAGPRs> ActiveStore {};
     ActiveStore.fill(-1);
     {
-      // This looks at every op of half of the code, so keep everything in locals.
+      // This looks at every op, so keep everything in locals.
       const IRListView View = CurrentIR;
       BlockInst* Inst = Insts.data();
       ListEntry* Entries = ListEntries.data();
       int32_t* Events = RegisterEvents.data();
       uint32_t* const ToIdx = NodeToIdx.data();
+      const uint64_t* const Needed = NeededBits.data();
       const uint32_t Base = IndexBase;
       int32_t Capacity = Insts.size();
       uint32_t EntryCount = 0, EventCount = 0;
+      // The number of events up to the last end of a region.
+      uint32_t BarrierEventCount = 0;
+      // An entry of ActiveStore only counts if it is behind the last end of a region.
+      int32_t LastBarrier = -1;
       int32_t i = 0;
 
-      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+      const auto Code = View.GetCode(BlockNode);
+      for (auto It = Code.begin(), End = Code.end(); It != End; ++It) {
+        const auto [CodeNode, IROp] = *It;
         if (i == Capacity) [[unlikely]] {
           GrowForBlock();
           Inst = Insts.data();
@@ -1237,12 +1449,12 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           Capacity = Insts.size();
         }
 
-        const uint8_t Traits = OpTraits[IROp->Op];
-        const uint32_t ID = View.GetID(CodeNode).Value;
+        const auto [Traits, NumArgs] = OpInfos[IROp->Op];
+        const uint32_t ID = It.ID().Value;
         Inst[i] = {
           .Node = CodeNode,
           .Op = IROp,
-          .Demanded = 0,
+          .Demanded = Needed[ID],
           .ID = ID,
           .OverwrittenByStoreIdx = -1,
           .PrevStoreIdx = -1,
@@ -1253,7 +1465,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         ToIdx[ID] = Base + i;
 
         // Record explicit SSA uses for every op in the block.
-        const uint8_t NumArgs = IR::GetRAArgs(IROp->Op);
         for (uint8_t a = 0; a < NumArgs; ++a) {
           const OrderedNodeWrapper Arg = IROp->Args[a];
           if (Arg.IsInvalid() || Arg.IsImmediate()) {
@@ -1267,33 +1478,37 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         }
 
         if (Traits & TRAIT_PATTERN) {
-          if (FirstCandidate < 0 && IsCandidate(IROp)) {
-            FirstCandidate = i;
-          }
           HasCopy = HasCopy || IsCopy(View, IROp);
           HasZeroExtend |= IROp->Op == OP_BFE && IROp->C<IROp_Bfe>()->lsb == 0;
         }
 
-        if (Traits & TRAIT_REGISTER_EVENT) {
+        if (Traits & TRAIT_BARRIER) {
+          // Break all StoreRegister chains so guest GPR state stays exact
+          // at every faulting op, GuestOpcode, or control-flow transfer.
+          LastBarrier = i;
+          if (EventCount != BarrierEventCount) {
+            Events[EventCount++] = i;
+            // The phases below can remove an op without side effects, and it doesn't end a region then.
+            if (Traits & TRAIT_SIDE_EFFECTS) {
+              BarrierEventCount = EventCount;
+            }
+          }
+        } else if (Traits & TRAIT_REGISTER_EVENT) {
           Events[EventCount++] = i;
 
           uint32_t Reg = 0;
           if (IsSRAGPRLoad(IROp, Reg)) {
-            if (ActiveStore[Reg] >= 0) {
+            if (ActiveStore[Reg] > LastBarrier) {
               auto& Store = Inst[ActiveStore[Reg]];
               Entries[EntryCount] = {.Idx = i, .Next = Store.FirstReader, .ArgIdx = 0};
               Store.FirstReader = static_cast<int32_t>(EntryCount++);
             }
           } else if (IsSRAGPRStore(CodeNode, IROp, Reg)) {
-            if (ActiveStore[Reg] >= 0) {
+            if (ActiveStore[Reg] > LastBarrier) {
               Inst[ActiveStore[Reg]].OverwrittenByStoreIdx = i;
               Inst[i].PrevStoreIdx = ActiveStore[Reg];
             }
             ActiveStore[Reg] = i;
-          } else if (Traits & TRAIT_BARRIER) {
-            // Barrier: break all StoreRegister chains so guest GPR state stays exact
-            // at every faulting op, GuestOpcode, or control-flow transfer.
-            ActiveStore.fill(-1);
           }
         }
         ++i;
@@ -1305,48 +1520,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     }
     const int32_t M = static_cast<int32_t>(NumInsts);
 
-    // Phase 2: Backward demanded-bits propagation, up to the first op that can profit from it. A block that only copies
-    // registers doesn't need it.
-    std::array<uint64_t, MaxSRAGPRs> DemandedReg {};
-    DemandedReg.fill(~0ULL);
-
-    for (int32_t i = M - 1; FirstCandidate >= 0 && i > FirstCandidate; --i) {
-      const auto& Inst = Insts[i];
-      const IROp_Header* Op = Inst.Op;
-      const uint8_t Traits = OpTraits[Op->Op];
-
-      if (Traits & TRAIT_SRA) {
-        uint32_t Reg = 0;
-        if (IsSRAGPRStore(Inst.Node, Op, Reg)) {
-          const uint64_t Need = DemandedReg[Reg];
-          Insts[i].Demanded = Need;
-          if (const int32_t ValIdx = LookupWrapIdx(Op->Args[0]); ValIdx >= 0) {
-            Insts[ValIdx].Demanded |= Need;
-          }
-          DemandedReg[Reg] = 0ULL;
-          continue;
-        }
-
-        if (IsSRAGPRLoad(Op, Reg)) {
-          DemandedReg[Reg] |= Inst.Demanded;
-          continue;
-        }
-      }
-
-      if ((Traits & TRAIT_SIDE_EFFECTS) || Inst.Demanded != 0ULL) {
-        const uint8_t NumArgs = IR::GetRAArgs(Op->Op);
-        for (uint8_t a = 0; a < NumArgs; ++a) {
-          const int32_t ArgIdx = LookupWrapIdx(Op->Args[a]);
-          if (ArgIdx >= 0) {
-            Insts[ArgIdx].Demanded |= (Traits & TRAIT_DEMAND) ? ComputeArgDemand(CurrentIR, Op, a, Inst.Demanded) : ~0ULL;
-          }
-        }
-      }
-
-      if (Traits & TRAIT_BARRIER) {
-        DemandedReg.fill(~0ULL);
-      }
-    }
+    // Phase 2, the backward demanded-bits propagation, is in FindWork.
 
     // Helper: verify that our tracked live uses match Node->GetUses() exactly.
     auto CollectLiveUses = [&](int32_t NodeIdx, fextl::vector<UseEntry>& OutUses) -> bool {
@@ -1458,9 +1632,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     // original register, as long as that wasn't written, and the copy goes away.
     if (HasCopy) {
       std::array<int32_t, MaxSRARegs> LastStore {};
-      std::array<int32_t, MaxSRARegs> RegionStore {};
       LastStore.fill(-1);
-      RegionStore.fill(-1);
       uint32_t ActiveCopies = 0;
       int32_t LastBarrier = -1;
 
@@ -1562,7 +1734,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         if (!IsSRAStore(Insts[i].Node, Op, Reg)) {
           if (IsRegionBarrier(Op->Op)) {
             ActiveCopies = 0;
-            RegionStore.fill(-1);
             LastBarrier = i;
           }
           continue;
@@ -1617,7 +1788,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
             Copies[Reg] = RegisterCopy {
               .StoreIdx = i,
               .SrcOverwrittenIdx = -1,
-              .SrcStoreIdx = RegionStore[Src],
+              .SrcStoreIdx = LastStore[Src] > LastBarrier ? LastStore[Src] : -1,
               .Src = static_cast<uint8_t>(Src),
               .Low32 = Low32,
             };
@@ -1625,7 +1796,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           }
         }
         LastStore[Reg] = i;
-        RegionStore[Reg] = i;
       }
     }
 
@@ -1931,6 +2101,8 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       }
     }
 
+    LOGMAN_THROW_A_FMT(Work == BlockWork::Rewrite || !ChangedAny, "FindWork has to find everything that the phases change");
+
     // Phase 4: Final cleanup sweep for newly exposed lsb==0 Bfes/Sbfes (from shifted Bfe->Src
     // rewrites in Phase 3) and newly dead pure producers (e.g. dead LoadRegister/Constant).
     if (ChangedAny) {
@@ -1984,6 +2156,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           const int32_t SrcIdx = LookupWrapIdx(Bfe->Src);
           if (Bfe->lsb == 0 && KnownBits(CurrentIR, SrcIdx) <= Bfe->Width && CollectLiveUses(i, LiveUses) &&
               !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
+            LOGMAN_THROW_A_FMT(Work == BlockWork::Rewrite, "FindWork has to find everything that the phases change");
             ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
             RemoveInst(i);
           }

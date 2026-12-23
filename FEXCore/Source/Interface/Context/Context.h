@@ -6,6 +6,7 @@
 #include "Interface/Core/CPUID.h"
 #include "Interface/Core/DiskCache.h"
 #include "Interface/Core/SharedCodeBufferManager.h"
+#include "Interface/Core/SwitchProfile.h"
 #include <Interface/IR/IntrusiveIRList.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -197,10 +198,6 @@ public:
    *    - Thread = CreateThread(NewState);
    *    - Thread->ExecutionThread = FEXCore::Threads::Thread::Create(ThreadHandler, Arg);
    *    - ThreadHandler calls `CTX->ExecuteThread(Thread)`
-   *  OS fork (New thread created with a clone of thread state):
-   *    - clone{2, 3}
-   *    - Thread = CreateThread(CopyOfThreadState);
-   *    - ExecuteThread(Thread); // Starts executing without creating another host thread
    *  Thunk callback executing guest code from native host thread
    *    - Thread = CreateThread(NewState);
    *    - HandleCallback(Thread, RIP);
@@ -425,6 +422,8 @@ public:
   DiskCache::DiskCache DiskCache;
   CodeCache CodeCache;
   fextl::unique_ptr<CodeMapWriter> CodeMapWriter;
+  // Only used while CodeInvalidationMutex is held, so a fork never sees it locked.
+  Frontend::SwitchProfile SwitchProfile;
 
   SignalDelegator* SignalDelegation {};
 
@@ -608,7 +607,9 @@ private:
   FEXCore::ForkableUniqueMutex ThreadListLock;
   fextl::vector<FEXCore::Core::InternalThreadState*> ThreadList;
 
-  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst);
+  // With HotSwitch, this can return without translating anything: the switch it stores there needs its function translated first.
+  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst,
+                               std::optional<Frontend::SwitchProfile::HotSwitch>* HotSwitch = nullptr);
 
   // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover. Last, so that it finishes its work before anything it
   // uses is destroyed.

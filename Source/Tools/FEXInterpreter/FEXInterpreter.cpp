@@ -9,6 +9,7 @@ $end_info$
 #include "Common/ArgumentLoader.h"
 #include "Common/FEXServerClient.h"
 #include "Common/Config.h"
+#include "Common/FDUtils.h"
 #include "Common/HostFeatures.h"
 #include "Common/InheritedFDs.h"
 #include "Common/Linux/LinuxVersion.h"
@@ -35,6 +36,7 @@ $end_info$
 #include <FEXCore/Utils/InterpreterAOTHelpers.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/OwnFDs.h>
 #include <FEXCore/Utils/Telemetry.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/PrctlUtils.h>
@@ -56,11 +58,13 @@ $end_info$
 #include <elf.h>
 #include <fcntl.h>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <set>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -71,7 +75,7 @@ $end_info$
 
 namespace FEX::Logging {
 static bool SilentLog {};
-static int OutputFD {STDERR_FILENO};
+static std::atomic<int> OutputFD {STDERR_FILENO};
 
 // Set an empty style to disable coloring when FEXServer output is e.g. piped to a file
 static bool DisableOutputColors {};
@@ -108,7 +112,7 @@ void AssertHandler(const char* Message) {
 }
 
 namespace FEXServer {
-  static int FEXServerFD {-1};
+  static std::atomic<int> FEXServerFD {-1};
 
   void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
     FEXServerClient::MsgHandler(FEXServerFD, Level, Message);
@@ -136,12 +140,13 @@ void Init() {
     //
     // We want to maintain the original output location otherwise we
     // can run in to problems of writing to some file
-    auto LogFD = OutputFD;
+    int LogFD = OutputFD;
     if (LogFile == "stderr") {
       LogFD = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
     } else if (LogFile == "server") {
       Logging::FEXServer::FEXServerFD = FEXServerClient::RequestLogFD(FEXServerClient::GetServerFD());
       if (FEXServer::FEXServerFD != -1) {
+        FEXCore::Utils::OwnFDs::Adopt(FEXServer::FEXServerFD);
         LogMan::Throw::InstallHandler(Logging::FEXServer::AssertHandler);
         LogMan::Msg::InstallHandler(Logging::FEXServer::MsgHandler);
       }
@@ -155,6 +160,9 @@ void Init() {
       Logging::SilentLog = true;
     } else {
       OutputFD = LogFD;
+      if (LogFD > STDERR_FILENO) {
+        FEXCore::Utils::OwnFDs::Adopt(OutputFD);
+      }
     }
   }
   DisableOutputColors = !isatty(OutputFD);
@@ -231,8 +239,9 @@ static void* DiskCacheFilemapper(FEXCore::File::File::FileHandleType Handle, uin
 bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fextl::vector<fextl::string>* args) {
   int FD {-1};
 
-  // Attempt to open the filename from the rootfs first.
-  FD = open(fextl::fmt::format("{}{}", RootFS, *Filename).c_str(), O_RDONLY | O_CLOEXEC);
+  // Attempt to open the filename from the rootfs first. This has to be the file that the loader will find.
+  // The kernel would follow an absolute link from the host's root instead of the rootfs.
+  FD = open(ELFCodeLoader::ResolveRootfsFile(*Filename, RootFS).c_str(), O_RDONLY | O_CLOEXEC);
   if (FD == -1) {
     // Failing that, attempt to open the filename directly.
     FD = open(Filename->c_str(), O_RDONLY | O_CLOEXEC);
@@ -269,6 +278,37 @@ bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fe
     args->insert(args->begin(), ShebangArguments.begin(), ShebangArguments.end());
   }
   return true;
+}
+
+/**
+ * @brief Path of the loaded program as Linux would report it in `/proc/self/exe`: without links, and from the guest's root.
+ *
+ * The path that the program was started with can't be resolved a second time, because its links and the program may only exist
+ * inside the RootFS. The kernel knows the path of the file that was opened.
+ *
+ * @param ProgramFD The file descriptor that the program was loaded from
+ *
+ * @return Nothing if the program can't be found by that path, for example a memfd or a deleted file
+ */
+std::optional<fextl::string> GetLoadedProgramPath(int ProgramFD, const fextl::string& RootFS) {
+  char Path[PATH_MAX];
+  const int Length = FEX::get_fdpath(ProgramFD, Path);
+  if (Length <= 0 || Length >= PATH_MAX || Path[0] != '/') {
+    return std::nullopt;
+  }
+  fextl::string ProgramPath(Path, Length);
+
+  struct stat Opened {};
+  struct stat Named {};
+  if (fstat(ProgramFD, &Opened) != 0 || stat(ProgramPath.c_str(), &Named) != 0 || Opened.st_dev != Named.st_dev ||
+      Opened.st_ino != Named.st_ino) {
+    return std::nullopt;
+  }
+
+  if (!RootFS.empty() && realpath(RootFS.c_str(), Path)) {
+    ProgramPath.erase(0, FEXCore::Utils::InterpreterAOT::StripRootFSPrefix(ProgramPath, Path));
+  }
+  return ProgramPath;
 }
 
 /**
@@ -575,6 +615,11 @@ int main(int argc, char** argv, char** const envp) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_CONFIG_NAME, Program.ProgramName);
   }
 
+  if (const auto LoadedPath = GetLoadedProgramPath(Loader.GetMainElfFD(), LDPath())) {
+    // Programs find their own files through this path, for example Java its libraries.
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_FILENAME, *LoadedPath);
+  }
+
   // Setup Thread handlers, so FEXCore can create threads.
   auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
 
@@ -628,17 +673,6 @@ int main(int argc, char** argv, char** const envp) {
   fextl::unique_ptr<FEX::GdbServer> DebugServer;
   if (GdbServer) {
     DebugServer = fextl::make_unique<FEX::GdbServer>(CTX.get(), SignalDelegation.get(), SyscallHandler.get());
-  }
-
-  // Now that we have the syscall handler. Track some FDs that are FEX owned.
-  if (FEX::Logging::OutputFD > 2) {
-    SyscallHandler->FM.TrackFEXFD(FEX::Logging::OutputFD);
-  }
-  if (FEXServerClient::GetServerFD() != -1) {
-    SyscallHandler->FM.TrackFEXFD(FEXServerClient::GetServerFD());
-  }
-  if (FEX::Logging::FEXServer::FEXServerFD != -1) {
-    SyscallHandler->FM.TrackFEXFD(FEX::Logging::FEXServer::FEXServerFD);
   }
 
   if (!CTX->InitCore()) {

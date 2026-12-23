@@ -54,13 +54,6 @@ TEST_CASE("LDT entry bounds reject entry_number == MAX_LDT_ENTRIES", "[X64Syscal
   CHECK(ComputeLdtTableBytes(0, 8192, EntrySize, MaxEntries) == 0);
 }
 
-TEST_CASE("ShouldWaitVForkChild skips wait on failed CloneFork", "[X64Syscall]") {
-  CHECK(ShouldWaitVForkChild(true, 1234));
-  CHECK_FALSE(ShouldWaitVForkChild(true, -1));
-  CHECK_FALSE(ShouldWaitVForkChild(true, 0));
-  CHECK_FALSE(ShouldWaitVForkChild(false, 1234));
-}
-
 TEST_CASE("ValidateEpollWaitArgs prevents OOM and enforces Linux limits", "[X64Syscall]") {
   // Invalid maxevents
   CHECK(ValidateEpollWaitArgs(0x10000, 0).Errno == -EINVAL);

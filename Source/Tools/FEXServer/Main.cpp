@@ -10,6 +10,7 @@
 #include "Common/FEXServerClient.h"
 
 #include <FEXCore/Utils/FEXServerHelpers.h>
+#include <FEXHeaderUtils/Filesystem.h>
 #include <fmt/color.h>
 
 #include <chrono>
@@ -121,10 +122,68 @@ static void DeparentSelf() {
     _exit(0);
   }
 }
+
+/**
+ * @brief Opens /dev/null as stdin, stdout and stderr where they are closed
+ *
+ * Otherwise the lock file and the sockets of FEXServer would get these numbers, and messages would be written into them.
+ */
+static void OpenClosedStdio() {
+  int FD {};
+  do {
+    FD = ::open("/dev/null", O_RDWR);
+  } while (FD != -1 && FD <= STDERR_FILENO);
+
+  if (FD != -1) {
+    ::close(FD);
+  }
+}
+
+/**
+ * @brief Lets go of the stdio of the program that started FEXServer
+ *
+ * FEXServer runs until the last x86 program has ended. A shell that reads the output of the first one, as in $(program), would wait for all
+ * of them, because it waits until nobody has the pipe open anymore. Programs that read from a socket or a pseudo terminal do the same. The
+ * file system of a file couldn't be unmounted for as long.
+ */
+static void ReleaseStdio() {
+  const int Null = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+  if (Null == -1) {
+    return;
+  }
+
+  ::dup2(Null, STDIN_FILENO);
+  ::dup2(Null, STDOUT_FILENO);
+
+  // The log of the clients goes to stderr, so keep it if the log was asked for.
+  FEX_CONFIG_OPT(SilentLog, SILENTLOG);
+  FEX_CONFIG_OPT(OutputLog, OUTPUTLOG);
+  if (SilentLog() || OutputLog() != "server") {
+    ::dup2(Null, STDERR_FILENO);
+  }
+
+  ::close(Null);
+}
+
+/**
+ * @brief Leaves the working directory of the program that started FEXServer, which couldn't be unmounted otherwise
+ */
+static void ReleaseWorkingDirectory() {
+  // These come from environment variables, which can be relative to the working directory. The RootFS image can be in the data or config
+  // directory, and FEXServer reads it again before it unmounts it.
+  for (const auto& Path : {FEX::Config::GetCacheDirectory(), FEXCore::Config::GetDataDirectory(false),
+                           FEXCore::Config::GetConfigDirectory(false), SquashFS::GetMountFolder()}) {
+    if (!Path.empty() && FHU::Filesystem::IsRelative(Path)) {
+      return;
+    }
+  }
+  [[maybe_unused]] const int Ignored = ::chdir("/");
+}
 } // namespace
 
 int main(int argc, char** argv, char** const envp) {
   auto Options = FEXServer::Config::Load(argc, argv);
+  OpenClosedStdio();
 
   SetupSignals();
 
@@ -221,8 +280,17 @@ int main(int argc, char** argv, char** const envp) {
   }
 
   if (!SquashFS::InitializeSquashFS()) {
-    LogMan::Msg::DFmt("[FEXServer] Couldn't mount squashfs");
+    FEX_CONFIG_OPT(RootFS, ROOTFS);
+    fprintf(stderr, "FEXServer: Couldn't mount the RootFS image %s, exiting\n", RootFS().c_str());
+
+    // The log thread is running. If it isn't joined, the destructor of its std::thread aborts FEXServer.
+    Logger::Shutdown();
     return -1;
+  }
+
+  if (Options.StartedByProgram) {
+    ReleaseStdio();
+    ReleaseWorkingDirectory();
   }
 
   // Close the pipes we found at the start

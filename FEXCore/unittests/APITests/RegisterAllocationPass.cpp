@@ -15,7 +15,7 @@
 #include <vector>
 
 namespace FEXCore::IR {
-void SetRegisterAllocationPassGenerationsForTest(RegisterAllocationPass* Pass, uint8_t SeenGenVal, uint32_t SpillSlotsGenVal);
+void SetRegisterAllocationPassGenerationForTest(RegisterAllocationPass* Pass, uint32_t SpillSlotsGenVal);
 }
 
 namespace {
@@ -308,7 +308,7 @@ TEST_CASE("ConstrainedRAPass - multi-compile reuse matches fresh pass across spi
   CHECK(FinalSmall == SmallSnap);
 }
 
-TEST_CASE("ConstrainedRAPass - 8-bit SeenGen rollover clears primed gen-1 stamps") {
+TEST_CASE("ConstrainedRAPass - a reused pass finds every last use") {
   // Use a tight 2-GPR budget so any missed kill flag immediately causes a spurious spill.
   constexpr uint32_t NumGPR = 2;
   constexpr uint32_t NumFPR = 4;
@@ -318,7 +318,7 @@ TEST_CASE("ConstrainedRAPass - 8-bit SeenGen rollover clears primed gen-1 stamps
   auto* ReusedPass = static_cast<RegisterAllocationPass*>(ReusedOwner.get());
   ConfigureRA(ReusedPass, NumGPR, NumFPR, PairRegs);
 
-  // Run #1 (gen 1): Prime SeenGen across low SSA IDs.
+  // Run #1: Uses at the same node IDs as in run #2.
   {
     FEXCore::Utils::PooledAllocatorMalloc PrimeAlloc;
     IREmitter PrimeEmit(PrimeAlloc, false);
@@ -350,15 +350,11 @@ TEST_CASE("ConstrainedRAPass - 8-bit SeenGen rollover clears primed gen-1 stamps
     CHECK(PrimeEmit.ViewIR().GetHeader()->PostRA);
   }
 
-  // Force CurrentSeenGen to 0xFF so the next Run() wraps back to 1 and collides with all
-  // primed gen-1 stamps unless SeenGen is zero-filled on rollover.
-  SetRegisterAllocationPassGenerationsForTest(ReusedPass, 0xFFU, 0U);
-
-  // Run #2 (wraps to gen 1):
+  // Run #2:
   // Sequential 2-live-value chain with InlineConstant operands requires Kill flags to free GPRs
-  // after each step. Stale SeenGen == 1 would suppress SetKill and force spurious spills under
-  // NumGPR == 2.
-  const auto RolloverSnap = RunAndCompareFresh(ReusedPass, NumGPR, NumFPR, PairRegs, [](IREmitter& E) {
+  // after each step. Anything left over from run #1 would suppress SetKill and force spurious
+  // spills under NumGPR == 2.
+  const auto ReusedSnap = RunAndCompareFresh(ReusedPass, NumGPR, NumFPR, PairRegs, [](IREmitter& E) {
     E.ReownOrClaimBuffer();
     auto Header = E._IRHeader(E.Invalid(), 0x41000, 0, 1, 0, 0);
     OrderedNode* Block = E.CreateCodeNode(true, 0);
@@ -377,8 +373,53 @@ TEST_CASE("ConstrainedRAPass - 8-bit SeenGen rollover clears primed gen-1 stamps
     St->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
     E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
   });
-  CHECK(RolloverSnap.SpillSlots == 0U);
-  CHECK(RolloverSnap.SpillOpCount == 0U);
+  CHECK(ReusedSnap.SpillSlots == 0U);
+  CHECK(ReusedSnap.SpillOpCount == 0U);
+}
+
+TEST_CASE("ConstrainedRAPass - missing arguments stay invalid, and a value used twice by an op is freed once") {
+  constexpr uint32_t NumGPR = 2;
+  constexpr uint32_t NumFPR = 4;
+  constexpr uint32_t PairRegs = 2;
+
+  auto PassOwner = CreateRegisterAllocationPass(nullptr);
+  auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+  ConfigureRA(Pass, NumGPR, NumFPR, PairRegs);
+
+  const auto Snap = RunAndCompareFresh(Pass, NumGPR, NumFPR, PairRegs, [](IREmitter& E) {
+    E.ReownOrClaimBuffer();
+    auto Header = E._IRHeader(E.Invalid(), 0x42000, 0, 1, 0, 0);
+    OrderedNode* Block = E.CreateCodeNode(true, 0);
+    Header.first->Blocks = E.WrapNode(Block);
+    E.SetCurrentCodeBlock(Block);
+
+    Ref Value = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    for (uint32_t i = 0; i < 4; ++i) {
+      // The offset isn't there.
+      Ref Loaded = E._LoadMem(RegClass::GPR, OpSize::i64Bit, Value, E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      Value = E._Add(OpSize::i64Bit, Loaded, Loaded);
+    }
+    Ref St = E._StoreRegister(Value, OpSize::i64Bit);
+    St->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+    E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+  });
+  CHECK(Snap.SpillSlots == 0U);
+  CHECK(Snap.SpillOpCount == 0U);
+
+  uint32_t Loads = 0;
+  for (const auto& Op : Snap.Blocks.at(0).Ops) {
+    if (Op.Op == OP_LOADMEM) {
+      ++Loads;
+      REQUIRE(Op.Args.size() == 2U);
+      CHECK(Op.Args[0].IsImmediate);
+      CHECK(Op.Args[1].IsInvalid);
+    } else if (Op.Op == OP_ADD) {
+      REQUIRE(Op.Args.size() == 2U);
+      CHECK(Op.Args[0].IsImmediate);
+      CHECK(Op.Args[0] == Op.Args[1]);
+    }
+  }
+  CHECK(Loads == 4U);
 }
 
 TEST_CASE("ConstrainedRAPass - self-restoring NextUses and 12-bit SpillSlotsGen rollover") {
@@ -490,8 +531,8 @@ TEST_CASE("ConstrainedRAPass - self-restoring NextUses and 12-bit SpillSlotsGen 
       CHECK(E.ViewIR().GetHeader()->SpillSlots >= 6U);
     }
 
-    // Isolate SpillSlotsGen rollover (SeenGen=20, SpillSlotsGen=0x0FFFu -> wraps to 1).
-    SetRegisterAllocationPassGenerationsForTest(Pass, 20U, 0x0FFFu);
+    // Isolate SpillSlotsGen rollover (SpillSlotsGen=0x0FFFu -> wraps to 1).
+    SetRegisterAllocationPassGenerationForTest(Pass, 0x0FFFu);
 
     const auto SpillRolloverSnap = RunAndCompareFresh(Pass, NumGPR, NumFPR, PairRegs, [](IREmitter& E) {
       E.ReownOrClaimBuffer();

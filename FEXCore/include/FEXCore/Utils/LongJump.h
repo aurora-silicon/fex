@@ -33,7 +33,9 @@ struct JumpBuf {
 };
 #endif
 
-[[nodiscard]] FEX_DEFAULT_VISIBILITY uint64_t SetJump(JumpBuf& Buffer);
+// Without FEX_RETURNS_TWICE, the compiler gives the stack slots of variables that the code behind SetJump needs to other values once that code
+// has run. After LongJump it would run again with those.
+[[nodiscard]] FEX_DEFAULT_VISIBILITY FEX_RETURNS_TWICE uint64_t SetJump(JumpBuf& Buffer);
 [[noreturn]] FEX_DEFAULT_VISIBILITY void LongJump(const JumpBuf& Buffer, uint64_t Value);
 FEX_DEFAULT_VISIBILITY void ManuallyLoadJumpBuf(const JumpBuf& Buffer, uint64_t Value, uint64_t* GPRs, __uint128_t* FPRs, uint64_t* PC);
 } // namespace FEXCore::UncheckedLongJump

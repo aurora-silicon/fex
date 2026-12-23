@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <latch>
 #include <sys/mman.h>
 #include <thread>
 #include <vector>
@@ -69,12 +70,15 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
   DelinkCount.store(0, std::memory_order_relaxed);
   std::atomic<bool> Stop {false};
   std::atomic<uint64_t> ReadHits {0};
+  // The linkers wait for the readers. They are quick, and could else be done before a reader has even started.
+  std::latch ReadersRunning {2};
 
   // Concurrent L3 lookup readers
   std::vector<std::thread> Threads;
   for (int r = 0; r < 2; ++r) {
     Threads.emplace_back([&]() {
-      while (!Stop.load(std::memory_order_relaxed)) {
+      ReadersRunning.count_down();
+      do {
         auto RLk = Map.AcquireReadLock();
         for (uint64_t i = 0; i < 64; ++i) {
           const auto* Entry = Map.FindBlock(0x1000 + i * 16, RLk);
@@ -82,13 +86,14 @@ TEST_CASE("GuestToHostMap - AddBlockLink under shared read lock coexists with co
             ReadHits.fetch_add(1, std::memory_order_relaxed);
           }
         }
-      }
+      } while (!Stop.load(std::memory_order_relaxed));
     });
   }
 
   // Concurrent linkers taking ONLY AcquireReadLock() + BlockLinksLock
   for (int l = 0; l < 2; ++l) {
     Threads.emplace_back([&, l]() {
+      ReadersRunning.wait();
       for (uint64_t i = 0; i < 64; ++i) {
         auto RLk = Map.AcquireReadLock();
         auto* LinkPtr = reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(0x40000 + (static_cast<uint64_t>(l) << 12) + i * 16);

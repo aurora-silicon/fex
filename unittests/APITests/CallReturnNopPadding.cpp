@@ -6,6 +6,7 @@
 #include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/Core/LookupCache.h"
 #include "Interface/Core/OpcodeDispatcher.h"
+#include "Interface/Core/SwitchProfile.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -22,6 +23,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -29,6 +31,7 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 class EmptyLayer final : public FEXCore::Config::Layer {
@@ -56,6 +59,13 @@ public:
       return {ExecBase, ExecSize, false, false};
     }
     return {0, 0, false, false};
+  }
+
+  void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    auto* CTX = static_cast<FEXCore::Context::ContextImpl*>(Thread->CTX);
+    auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection(CTX->CodeInvalidationMutex, Thread);
+    CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    CTX->InvalidateThreadCachedCodeRange(Thread, Start, Length);
   }
 };
 
@@ -442,7 +452,7 @@ TEST_CASE("CallReturnNopPadding - page boundary and unreadable memory after CALL
   }
 }
 
-TEST_CASE("CallReturnNopPadding - the cases of a switch join the multiblock") {
+TEST_CASE("CallReturnNopPadding - the cases of a switch join the multiblock once they were entered") {
   CallReturnNopTestEnv Env;
   Env.ResetCodeBuffer();
   // cmp eax, 2; ja +0x3b (0x040); lea rcx, [rip + 0x54] (0x060); movsxd rax, dword [rcx + rax*4]; add rax, rcx; jmp rax
@@ -457,9 +467,70 @@ TEST_CASE("CallReturnNopPadding - the cases of a switch join the multiblock") {
 
   const uint64_t Base = reinterpret_cast<uint64_t>(Env.CodeBuf);
   for (const uint64_t Case : {0x020, 0x030}) {
+    CHECK_FALSE(Env.HasBlockAt(Base + Case));
+  }
+  CHECK(Env.HasBlockAt(Base + 0x040));
+
+  // Entering the last case translates the function again.
+  REQUIRE(Env.CompileAt(0x020) != 0);
+  CHECK_FALSE(Env.HasBlockAt(Base));
+  REQUIRE(Env.CompileAt(0x030) != 0);
+  CHECK(Env.HasBlockAt(Base));
+  for (const uint64_t Case : {0x020, 0x030}) {
     CHECK(Env.HasEntryPointAt(Base + Case));
     CHECK(Env.HasBlockAt(Base + Case));
   }
   CHECK(Env.HasBlockAt(Base + 0x040));
   CHECK_FALSE(Env.HasBlockAt(Base + 0x050));
+}
+
+TEST_CASE("SwitchProfile - a switch gets hot once several different cases were entered") {
+  using FEXCore::Frontend::SwitchProfile;
+  using State = SwitchProfile::State;
+  SwitchProfile Profile;
+  std::vector<uint64_t> Cases;
+  for (uint64_t i = 0; i < SwitchProfile::HOT_CASES + 3; ++i) {
+    Cases.push_back(0x1000 + i * 0x10);
+    Cases.push_back(0x1000); // Entries can lead to the same case
+  }
+  CHECK(Profile.Find(0x8000) == State::Unknown);
+  Profile.Add(0x8000, 0x500, 0x520, Cases);
+  CHECK(Profile.Find(0x8000) == State::Cold);
+
+  CHECK_FALSE(Profile.Enter(0x0FF0));
+  for (uint64_t i = 0; i + 1 < SwitchProfile::HOT_CASES; ++i) {
+    CHECK_FALSE(Profile.Enter(0x1000 + i * 0x10));
+    CHECK_FALSE(Profile.Enter(0x1000 + i * 0x10)); // Counts once
+  }
+  CHECK(Profile.Find(0x8000) == State::Cold);
+  const auto Hot = Profile.Enter(0x1000 + SwitchProfile::HOT_CASES * 0x10);
+  REQUIRE(Hot);
+  CHECK(Hot->Entry == 0x500);
+  CHECK(Hot->JumpPC == 0x520);
+  CHECK(Profile.Find(0x8000) == State::Hot);
+  // Only once
+  CHECK_FALSE(Profile.Enter(0x1000 + (SwitchProfile::HOT_CASES + 1) * 0x10));
+
+  // A switch with fewer cases gets hot when all of them were entered.
+  Profile.Add(0x9000, 0x600, 0x620, std::array<uint64_t, 3> {0x3000, 0x3010, 0x3000});
+  CHECK_FALSE(Profile.Enter(0x3010));
+  CHECK(Profile.Enter(0x3000));
+
+  // Without cases in reach there is nothing to wait for.
+  Profile.Add(0xA000, 0x700, 0x720, {});
+  CHECK(Profile.Find(0xA000) == State::Unknown);
+
+  // Full: start again instead of growing.
+  Cases.clear();
+  for (uint64_t i = 0; i < 0x1000; ++i) {
+    Cases.push_back(0x100000 + i);
+  }
+  for (uint64_t i = 0; i <= SwitchProfile::MAX_CASES / Cases.size(); ++i) {
+    Profile.Add(0x100000 + i, 0x700, 0x720, Cases);
+    for (auto& Case : Cases) {
+      Case += Cases.size();
+    }
+  }
+  CHECK(Profile.Find(0x8000) == State::Unknown);
+  CHECK(Profile.Find(0x100000 + SwitchProfile::MAX_CASES / Cases.size()) == State::Cold);
 }

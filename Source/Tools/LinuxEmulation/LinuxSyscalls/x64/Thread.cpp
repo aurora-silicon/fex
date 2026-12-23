@@ -7,6 +7,7 @@ $end_info$
 
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
+#include "LinuxSyscalls/Syscalls/Thread.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x64/Thread.h"
 
@@ -16,7 +17,6 @@ $end_info$
 #include <FEXCore/fextl/vector.h>
 
 #include <array>
-#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <sys/mman.h>
@@ -276,38 +276,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     }
   });
 
-  REGISTER_SYSCALL_IMPL_X64(
-    clone, ([](FEXCore::Core::CpuStateFrame* Frame, uint32_t flags, void* stack, pid_t* parent_tid, pid_t* child_tid, void* tls) -> uint64_t {
-      // This is slightly different EFAULT behaviour, if child_tid or parent_tid is invalid then the kernel just doesn't write to the
-      // pointer. Still need to be EFAULT safe although.
-      if ((flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) && child_tid) {
-        FaultSafeUserMemAccess::VerifyIsWritable(child_tid, sizeof(*child_tid));
-      }
-
-      if ((flags & CLONE_PARENT_SETTID) && parent_tid) {
-        FaultSafeUserMemAccess::VerifyIsWritable(parent_tid, sizeof(*parent_tid));
-      }
-
-      FEX::HLE::clone3_args args {
-        .Type = TypeOfClone::TYPE_CLONE2,
-        .args =
-          {
-
-            .flags = flags & ~CSIGNAL, // This no longer contains CSIGNAL
-            .pidfd = 0,                // For clone, pidfd is duplicated here
-            .child_tid = reinterpret_cast<uint64_t>(child_tid),
-            .parent_tid = reinterpret_cast<uint64_t>(parent_tid),
-            .exit_signal = flags & CSIGNAL,
-            .stack = reinterpret_cast<uint64_t>(stack),
-            .stack_size = 0, // This syscall isn't able to see the stack size
-            .tls = reinterpret_cast<uint64_t>(tls),
-            .set_tid = 0, // This syscall isn't able to select TIDs
-            .set_tid_size = 0,
-            .cgroup = 0, // This syscall can't select cgroups
-          },
-      };
-      return CloneHandler(Frame, &args);
-    }));
+  REGISTER_SYSCALL_IMPL_X64(clone, Clone2Handler);
 
   REGISTER_SYSCALL_IMPL_X64(sigaltstack, [](FEXCore::Core::CpuStateFrame* Frame, const stack_t* ss, stack_t* old_ss) -> uint64_t {
     FaultSafeUserMemAccess::VerifyIsReadableOrNull(ss, sizeof(*ss));
