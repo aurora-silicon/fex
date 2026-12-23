@@ -801,13 +801,20 @@ static fextl::string FindCacheDirectory() {
   return HomeDir.empty() ? HomeDir : HomeDir + "/.cache/fex-emu/";
 #else
   const char* PrefixAppData = getenv("LOCALAPPDATA");
-  return PrefixAppData ? (fextl::string {PrefixAppData} + "\\fex-emu\\") : fextl::string {".\\"};
+  return PrefixAppData && PrefixAppData[0] != '\0' ? fextl::string {PrefixAppData} + "\\fex-emu\\" : fextl::string {};
 #endif
 }
 
 fextl::string GetCacheDirectory() {
   auto CacheDir = FindCacheDirectory();
-  return CacheDir.empty() ? GetHomeDirectory() + "/.cache/fex-emu/" : CacheDir;
+  if (!CacheDir.empty()) {
+    return CacheDir;
+  }
+#ifndef _WIN32
+  return GetHomeDirectory() + "/.cache/fex-emu/";
+#else
+  return ".\\";
+#endif
 }
 
 fextl::string GetConfigFileLocation(bool Global, const PortableInformation& PortableInfo) {
