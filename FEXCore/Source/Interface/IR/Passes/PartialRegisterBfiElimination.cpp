@@ -836,13 +836,21 @@ bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Nee
   }
 }
 
+// Whether an op can go away because nothing uses its result. This looks at the uses of the other ops too: which ops are pure follows no
+// pattern, so the CPU often guesses a branch wrong that asks for it.
+bool IsDead(uint8_t Traits, Ref CodeNode) {
+  const bool Pure = (Traits & TRAIT_PURE) != 0;
+  const bool Unused = CodeNode->GetUses() == 0;
+  return Pure & Unused;
+}
+
 // Removes the ops of a block that nothing uses, and those that only they used.
 void RemoveDeadCode(IREmitter* IREmit, const IRListView& CurrentIR, Ref BlockNode) {
   const auto* Block = CurrentIR.GetOp<IROp_CodeBlock>(BlockNode);
   const auto Begin = CurrentIR.at(Block->Begin);
   for (auto It = CurrentIR.at(Block->Last); It != Begin; --It) {
     const auto [CodeNode, IROp] = It();
-    if ((OpTraits[IROp->Op] & TRAIT_PURE) && CodeNode->GetUses() == 0) {
+    if (IsDead(OpTraits[IROp->Op], CodeNode)) {
       IREmit->Remove(CodeNode);
     }
   }
@@ -940,7 +948,7 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
     if ((Traits & TRAIT_PATTERN) && IsCandidate(IROp)) {
       break;
     }
-    HasDeadCode |= (Traits & TRAIT_PURE) && CodeNode->GetUses() == 0;
+    HasDeadCode |= IsDead(Traits, CodeNode);
     if (First == Last) {
       return BlockWork::NoCandidate;
     }
@@ -958,9 +966,9 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
     const uint8_t Traits = OpTraits[IROp->Op];
     const uint64_t Need = Needed[View.GetID(CodeNode).Value];
 
-    if ((Traits & TRAIT_PURE) && CodeNode->GetUses() == 0) {
-      HasDeadCode = true;
-    } else if ((Traits & TRAIT_PATTERN) && MayRewrite(View, IROp, Need)) {
+    const bool Dead = IsDead(Traits, CodeNode);
+    HasDeadCode |= Dead;
+    if ((Traits & TRAIT_PATTERN) && !Dead && MayRewrite(View, IROp, Need)) {
       return BlockWork::Rewrite;
     }
 
