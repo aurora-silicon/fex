@@ -236,17 +236,17 @@ static void* DiskCacheFilemapper(FEXCore::File::File::FileHandleType Handle, uin
   return Result;
 }
 
-bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fextl::vector<fextl::string>* args) {
+static std::optional<FHU::FileHeader> ReadProgramHeader(const fextl::string& Filename, const fextl::string& RootFS) {
   int FD {-1};
 
   // Attempt to open the filename from the rootfs first. This has to be the file that the loader will find.
   // The kernel would follow an absolute link from the host's root instead of the rootfs.
-  FD = open(ELFCodeLoader::ResolveRootfsFile(*Filename, RootFS).c_str(), O_RDONLY | O_CLOEXEC);
+  FD = open(ELFCodeLoader::ResolveRootfsFile(Filename, RootFS).c_str(), O_RDONLY | O_CLOEXEC);
   if (FD == -1) {
     // Failing that, attempt to open the filename directly.
-    FD = open(Filename->c_str(), O_RDONLY | O_CLOEXEC);
+    FD = open(Filename.c_str(), O_RDONLY | O_CLOEXEC);
     if (FD == -1) {
-      return false;
+      return std::nullopt;
     }
   }
 
@@ -258,10 +258,19 @@ bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fe
   close(FD);
 
   if (ReadSize <= 0) {
-    return false;
+    return std::nullopt;
   }
+  return Header;
+}
 
-  if (const auto Script = FHU::ParseShebang(Header)) {
+// Replaces a script with its interpreter, until that isn't a script. Returns false if a file is missing or empty.
+bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fextl::vector<fextl::string>* args) {
+  for (int Scripts = 1; const auto Header = ReadProgramHeader(*Filename, RootFS); ++Scripts) {
+    const auto Script = FHU::ParseShebang(*Header);
+    // execve already returned ELOOP for too many scripts. This only ends the loop if FEX was started with one of them directly.
+    if (!Script || Scripts > FHU::MaxScripts) {
+      return true;
+    }
     *Filename = Script->Interpreter;
 
     // The interpreter and its argument go in front of all others.
@@ -270,7 +279,7 @@ bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fe
     }
     args->emplace(args->begin(), Script->Interpreter);
   }
-  return true;
+  return false;
 }
 
 /**
@@ -537,7 +546,7 @@ int main(int argc, char** argv, char** const envp) {
   bool ProgramExists = InterpreterHandler(&Program.ProgramPath, LDPath(), &Args);
 
   if (!ExecutedWithFD && FEXFD == -1 && !ProgramExists) {
-    // Early exit if the program passed in doesn't exist
+    // Early exit if the program passed in, or the interpreter of a script, doesn't exist
     // Will prevent a crash later
     fextl::fmt::print(stderr, "{}: command not found\n", Program.ProgramPath);
     return -ENOEXEC;

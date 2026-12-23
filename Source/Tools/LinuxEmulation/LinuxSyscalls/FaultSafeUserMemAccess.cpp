@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "ArchHelpers/MContext.h"
 #include "LinuxSyscalls/Syscalls.h"
 
 #include <cerrno>
@@ -180,11 +181,7 @@ FaultKind ClassifyFaultLocation(uint64_t PC) {
   return FaultKind::None;
 }
 
-bool IsFaultLocation(uint64_t PC) {
-  return ClassifyFaultLocation(PC) != FaultKind::None;
-}
-
-bool RedirectFaultToEFAULT(void* UContext, FaultKind Kind) {
+static bool RedirectFaultToEFAULT(void* UContext, FaultKind Kind) {
   if (Kind == FaultKind::CopyFromUser || Kind == FaultKind::CopyToUser) {
     // Return from the subroutine, returning EFAULT.
     ArchHelpers::Context::SetArmReg(UContext, 0, EFAULT);
@@ -257,11 +254,7 @@ FaultKind ClassifyFaultLocation(uint64_t PC) {
   return FaultKind::None;
 }
 
-bool IsFaultLocation(uint64_t PC) {
-  return ClassifyFaultLocation(PC) != FaultKind::None;
-}
-
-bool RedirectFaultToEFAULT(void* UContext, FaultKind Kind) {
+static bool RedirectFaultToEFAULT(void* UContext, FaultKind Kind) {
   if (Kind == FaultKind::CopyFromUser) {
     ArchHelpers::Context::GetMContext(UContext)->gregs[REG_RAX] = EFAULT;
     ArchHelpers::Context::SetPc(UContext, reinterpret_cast<uint64_t>(&CopyFromUser_FaultRet));
@@ -290,12 +283,16 @@ FaultKind ClassifyFaultLocation(uint64_t PC) {
   return FaultKind::None;
 }
 
-bool IsFaultLocation(uint64_t PC) {
-  return false;
-}
-
-bool RedirectFaultToEFAULT(void* UContext, FaultKind Kind) {
+static bool RedirectFaultToEFAULT(void* UContext, FaultKind Kind) {
   return false;
 }
 #endif
+
+bool TryHandleFault(void* UContext) {
+  const auto Kind = ClassifyFaultLocation(ArchHelpers::Context::GetPc(UContext));
+  if (Kind == FaultKind::VerifyRead || Kind == FaultKind::VerifyWrite) {
+    ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
+  }
+  return RedirectFaultToEFAULT(UContext, Kind);
+}
 } // namespace FEX::HLE::FaultSafeUserMemAccess

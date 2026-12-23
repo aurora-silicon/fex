@@ -890,11 +890,22 @@ uint64_t SignalDelegator::GetDeferredSignalsMask(const FEX::HLE::ThreadStateObje
   return Mask;
 }
 
-bool SignalDelegator::HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateObject* ThreadObject) const {
-  const uint64_t BlockedMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
+static bool IsDeliverable(const FEX::HLE::ThreadStateObject* ThreadObject, const FEX::HLE::ThreadStateObject::DeferredSignalState& Deferred) {
+  return Deferred.AllowedBySyscall || (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Deferred.Signal - 1))) == 0;
+}
+
+static bool HasSignalAllowedBySyscall(const FEX::HLE::ThreadStateObject* ThreadObject) {
   for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
-    const int DeferredSignal = ThreadObject->SignalInfo.DeferredSignalFrames[i].Signal;
-    if ((BlockedMask & (1ULL << (DeferredSignal - 1))) == 0) {
+    if (ThreadObject->SignalInfo.DeferredSignalFrames[i].AllowedBySyscall) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SignalDelegator::HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateObject* ThreadObject) const {
+  for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
+    if (IsDeliverable(ThreadObject, ThreadObject->SignalInfo.DeferredSignalFrames[i])) {
       return true;
     }
   }
@@ -922,25 +933,21 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
 
   if (Signal == SIGSEGV && (SigInfo.si_code == SEGV_MAPERR || SigInfo.si_code == SEGV_ACCERR)) {
     const auto Kind = FaultSafeUserMemAccess::ClassifyFaultLocation(ArchHelpers::Context::GetPc(UContext));
-    if (Kind != FaultSafeUserMemAccess::FaultKind::None) {
+    if (Kind != FaultSafeUserMemAccess::FaultKind::None && SigInfo.si_code == SEGV_ACCERR) {
       const auto FaultAddr = reinterpret_cast<uintptr_t>(SigInfo.si_addr);
-      if (SigInfo.si_code == SEGV_ACCERR) {
-        if (FEXCore::Allocator::TryGrowMainThreadStack(FaultAddr)) {
-          return true;
-        }
-        // Let SMC write-tracking unprotect writable guest pages holding translated code and
-        // retry the store before treating the fault as EFAULT or a verification failure.
-        if ((Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser || Kind == FaultSafeUserMemAccess::FaultKind::VerifyWrite) &&
-            FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->TryHandleSMCWriteFault(Thread, FaultAddr)) {
-          return true;
-        }
+      if (FEXCore::Allocator::TryGrowMainThreadStack(FaultAddr)) {
+        return true;
       }
-
-      if (Kind == FaultSafeUserMemAccess::FaultKind::CopyFromUser || Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser) {
-        return FaultSafeUserMemAccess::RedirectFaultToEFAULT(UContext, Kind);
+      // Let SMC write-tracking unprotect writable guest pages holding translated code and
+      // retry the store before treating the fault as EFAULT or a verification failure.
+      if ((Kind == FaultSafeUserMemAccess::FaultKind::CopyToUser || Kind == FaultSafeUserMemAccess::FaultKind::VerifyWrite) &&
+          FEX::HLE::_SyscallHandler && FEX::HLE::_SyscallHandler->TryHandleSMCWriteFault(Thread, FaultAddr)) {
+        return true;
       }
+    }
 
-      ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
+    if (FaultSafeUserMemAccess::TryHandleFault(UContext)) {
+      return true;
     }
   }
 
@@ -964,6 +971,57 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
   return false;
 }
 
+// ppoll, pselect6, epoll_pwait and others have a signal mask of their own while they wait. If a signal ends the wait, Linux starts its
+// handler before the thread gets back its own mask: the handler's sa_mask is added to the mask of the syscall, and only the frame has the
+// mask of the thread. Returns the mask of the syscall if the signal has just ended one of them.
+static std::optional<uint64_t> GetMaskOfInterruptedSyscall(int Signal, void* UContext) {
+#ifdef ARCHITECTURE_arm64
+  // The kernel has only changed the register of the result.
+  const auto* GPRs = ArchHelpers::Context::GetArmGPRs(UContext);
+  if (GPRs[0] != static_cast<uint64_t>(-EINTR)) {
+    return std::nullopt;
+  }
+
+  auto Read = [](uint64_t Address, auto* Value) {
+    return FaultSafeUserMemAccess::CopyFromUser(Value, reinterpret_cast<const void*>(Address), sizeof(*Value)) != EFAULT;
+  };
+
+  constexpr uint32_t SVC = 0xD400'0001;
+  uint32_t Instruction {};
+  if (!Read(ArchHelpers::Context::GetPc(UContext) - 4, &Instruction) || Instruction != SVC) {
+    return std::nullopt;
+  }
+
+  uint64_t MaskAddress {};
+  switch (GPRs[8]) {
+  case SYSCALL_DEF(ppoll): MaskAddress = GPRs[3]; break;
+  case SYSCALL_DEF(epoll_pwait):
+  case SYSCALL_DEF(epoll_pwait2): MaskAddress = GPRs[4]; break;
+  case SYSCALL_DEF(pselect6):
+  case SYSCALL_DEF(io_pgetevents):
+    // A struct with the address and the size.
+    if (GPRs[5] == 0 || !Read(GPRs[5], &MaskAddress)) {
+      return std::nullopt;
+    }
+    break;
+  default: return std::nullopt;
+  }
+
+  uint64_t Mask {};
+  if (MaskAddress == 0 || !Read(MaskAddress, &Mask)) {
+    return std::nullopt;
+  }
+
+  // A signal that this mask blocks has arrived later, when the thread had its own mask again.
+  if (Mask & (1ULL << (Signal - 1))) {
+    return std::nullopt;
+  }
+  return Mask;
+#else
+  return std::nullopt;
+#endif
+}
+
 void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, void* Info, void* UContext) {
   auto Thread = ThreadObject->Thread;
   ucontext_t* _context = (ucontext_t*)UContext;
@@ -978,6 +1036,18 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   // Not while the thread is marked as in a syscall or thunk: that state is exact as well, and a blocking syscall must be
   // interrupted. Nothing else that JIT code calls waits for something that needs a signal.
   const bool BetweenChecks = Thread->CurrentFrame->InSyscallInfo == 0;
+
+  // A signal that only the mask of a syscall allows waits for the end of that syscall. Signals that arrive after it have to wait behind it.
+  // If one of their handlers ran first, the waiting signal would interrupt it, even if the handler's sa_mask blocks it. The syscall has
+  // ended with EINTR at that point, so it doesn't need a signal anymore. A thunk may go on and wait again.
+  const bool BehindAllowedSignal =
+    (Thread->CurrentFrame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) == 0 && HasSignalAllowedBySyscall(ThreadObject);
+
+  std::optional<uint64_t> SyscallMask;
+  if (!BetweenChecks && IsAsyncSignal(&SigInfo, Signal)) {
+    SyscallMask = GetMaskOfInterruptedSyscall(Signal, UContext);
+  }
+
   bool FromDeferredFault = false;
   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
 #ifdef ARCHITECTURE_arm64
@@ -989,16 +1059,14 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 
     if (!MustDeferSignal) {
       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
-      // Pull the newest deliverable (unblocked) signal frame off the stack.
+      // Take the oldest deliverable (unblocked) signal from the queue, as Linux would have started its handler first.
 
       mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_READ | PROT_WRITE);
 
-      const uint64_t BlockedMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
       size_t SelectedIdx = ThreadObject->SignalInfo.DeferredSignalFrameCount;
-      for (size_t i = ThreadObject->SignalInfo.DeferredSignalFrameCount; i > 0; --i) {
-        const int DeferredSignal = ThreadObject->SignalInfo.DeferredSignalFrames[i - 1].Signal;
-        if ((BlockedMask & (1ULL << (DeferredSignal - 1))) == 0) {
-          SelectedIdx = i - 1;
+      for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
+        if (IsDeliverable(ThreadObject, ThreadObject->SignalInfo.DeferredSignalFrames[i])) {
+          SelectedIdx = i;
           break;
         }
       }
@@ -1035,6 +1103,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
 
       Signal = Selected.Signal;
       SigInfo = Selected.Info;
+      SyscallMask = Selected.SyscallMask;
       // Remove only the popped signal's temporary defer mask while preserving CurrentSignalMask
       // (including any enclosing synchronous signal handler's sa_mask) and remaining deferred masks.
       const uint64_t RestoredHostMask = MaskToHostSigMask(ThreadObject->SignalInfo.CurrentSignalMask.Val | GetDeferredSignalsMask(ThreadObject));
@@ -1064,9 +1133,15 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       ERROR_AND_DIE_FMT("X86 shouldn't hit this InterruptFaultPage");
 #endif
     }
-  } else if (IsAsyncSignal(&SigInfo, Signal) &&
-             ((ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) || MustDeferSignal || BetweenChecks)) {
+  } else if (IsAsyncSignal(&SigInfo, Signal) && ((ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) ||
+                                                 MustDeferSignal || BetweenChecks || BehindAllowedSignal)) {
     const bool SignalIsMasked = (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) != 0;
+
+    // ppoll, pselect6, epoll_pwait and others have a mask of their own while they wait. If a signal arrives that only this mask allows,
+    // they end with EINTR, and Linux runs the handler before the thread goes on. The host has done the same up to here. Without a mask of
+    // a syscall, it doesn't send a signal that the guest has blocked, except the ones that FEX itself needs.
+    bool AllowedBySyscall = SignalIsMasked && !BetweenChecks && !HostHandlers[Signal].Required.load(std::memory_order_relaxed);
+    const bool SignalIsDeliverable = !SignalIsMasked || AllowedBySyscall;
 
     // If the signal is asynchronous (as determined by si_code) and either currently blocked by the
     // guest signal mask (e.g. a Required host signal like SIGSEGV/SIGILL/SIGBUS raised while masked
@@ -1078,11 +1153,27 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     constexpr int LINUX_SIGRTMIN = 32;
     if (Signal < LINUX_SIGRTMIN) {
       for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
-        if (ThreadObject->SignalInfo.DeferredSignalFrames[i].Signal == Signal) {
-          if (!SignalIsMasked) {
+        auto& Deferred = ThreadObject->SignalInfo.DeferredSignalFrames[i];
+        if (Deferred.Signal == Signal) {
+          Deferred.AllowedBySyscall |= AllowedBySyscall;
+          if (SyscallMask) {
+            Deferred.SyscallMask = SyscallMask;
+          }
+          if (SignalIsDeliverable) {
             mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
           }
           return;
+        }
+      }
+    } else if (AllowedBySyscall) {
+      // Realtime signals with the same number stay in order. If an older one is still blocked, the syscall has allowed that one.
+      for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
+        auto& Deferred = ThreadObject->SignalInfo.DeferredSignalFrames[i];
+        if (Deferred.Signal == Signal && !Deferred.AllowedBySyscall) {
+          Deferred.AllowedBySyscall = true;
+          Deferred.SyscallMask = SyscallMask;
+          AllowedBySyscall = false;
+          break;
         }
       }
     }
@@ -1101,6 +1192,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     ThreadObject->SignalInfo.DeferredSignalFrames[ThreadObject->SignalInfo.DeferredSignalFrameCount++] = ThreadStateObject::DeferredSignalState {
       .Info = SigInfo,
       .Signal = Signal,
+      .AllowedBySyscall = AllowedBySyscall,
+      .SyscallMask = SyscallMask,
     };
 
     // Mask only this queued signal on the host (if not Required) so it cannot re-deliver while
@@ -1110,7 +1203,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     // Only arm InterruptFaultPage when this signal is currently deliverable. Signals queued
     // because CurrentSignalMask blocks them will arm InterruptFaultPage once unmasked by
     // rt_sigreturn, GuestSigProcMask, or GuestSigSuspend.
-    if (!SignalIsMasked) {
+    if (SignalIsDeliverable) {
       mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
     }
 
@@ -1150,8 +1243,13 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     if (Handler.GuestHandler &&
         Handler.GuestHandler(Thread, Signal, &SigInfo, UContext, &Handler.GuestAction, &ThreadObject->SignalInfo.GuestAltStack)) {
       // POSIX/Linux signal delivery ORs sa_mask (and Signal unless SA_NODEFER) into the existing blocked mask.
-      const uint64_t NewGuestMask = GetGuestSignalHandlerMask(Signal, ThreadObject->SignalInfo.CurrentSignalMask.Val);
+      const uint64_t NewGuestMask = GetGuestSignalHandlerMask(Signal, SyscallMask.value_or(ThreadObject->SignalInfo.CurrentSignalMask.Val));
       ThreadObject->SignalInfo.CurrentSignalMask.Val = NewGuestMask;
+
+      // Signals that arrived together with this one interrupt its handler, or run after it.
+      for (size_t i = 0; i < ThreadObject->SignalInfo.DeferredSignalFrameCount; ++i) {
+        ThreadObject->SignalInfo.DeferredSignalFrames[i].SyscallMask.reset();
+      }
 
       const uint64_t NewHostMask = MaskToHostSigMask(NewGuestMask | GetDeferredSignalsMask(ThreadObject));
       memcpy(&_context->uc_sigmask, &NewHostMask, sizeof(uint64_t));
@@ -1447,8 +1545,12 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
     siginfo_t* info = reinterpret_cast<siginfo_t*>(_info);
     auto* GPRs = ArchHelpers::Context::GetArmGPRs(ucontext);
     auto* PC = ArchHelpers::Context::GetArmPc(ucontext);
-    if (info->si_code == BUS_ADRERR || info->si_code == BUS_OBJERR || info->si_code == BUS_ADRALN) {
+    if (info->si_code == BUS_ADRERR || info->si_code == BUS_OBJERR || info->si_code == BUS_ADRALN || info->si_code == BUS_MCEERR_AR) {
       if (FEXCore::FaultSafeGuestRead::TryHandleFault(*PC, GPRs[0], GPRs[30])) {
+        return true;
+      }
+      // For example memory behind the end of a mapped file, or a userfaultfd range with UFFD_FEATURE_SIGBUS. The kernel returns EFAULT.
+      if (FaultSafeUserMemAccess::TryHandleFault(ucontext)) {
         return true;
       }
     }

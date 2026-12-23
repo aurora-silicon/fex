@@ -1,6 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <cerrno>
 #include <cstdint>
+#include <fcntl.h>
+#include <linux/openat2.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -169,5 +172,24 @@ TEST_CASE("ppoll_64") {
     auto ret = ::syscall(SYS_ppoll_time64, &valid_fds, 1, &readonly_ts, &valid_sigset, sizeof(uint64_t));
     REQUIRE(ret == 0);
     CHECK(readonly_ts.tv_sec == 1);
+  }
+}
+
+TEST_CASE("memory behind the end of a mapped file") {
+  // The program itself would get SIGBUS there, but a system call returns EFAULT.
+  const int FD = memfd_create("empty", 0);
+  REQUIRE(FD != -1);
+  void* Behind = mmap(nullptr, sysconf(_SC_PAGESIZE), PROT_READ | PROT_WRITE, MAP_SHARED, FD, 0);
+  REQUIRE(Behind != MAP_FAILED);
+  close(FD);
+
+  SECTION("read by the call") {
+    CHECK(::syscall(SYS_openat2, AT_FDCWD, "/", Behind, sizeof(struct open_how)) == -1);
+    CHECK(errno == EFAULT);
+  }
+
+  SECTION("written by the call") {
+    CHECK(::syscall(SYS_uname, Behind) == -1);
+    CHECK(errno == EFAULT);
   }
 }
