@@ -749,7 +749,7 @@ constexpr auto OpTraits = [] {
     if (FlagInfos[Op].Raw != 0) {
       Ret[Op] |= TRAIT_FLAGS;
     }
-    if (IR::HasSideEffects_[Op]) {
+    if (IR::HasSideEffects_[Op] || IR::KeepUnused_[Op]) {
       Ret[Op] |= TRAIT_SIDE_EFFECTS;
     }
   }

@@ -57,6 +57,7 @@ class OpDefinition:
     LoweredX87: bool
     CodeMayChange: bool
     AccessesGuestMemory: bool
+    KeepUnused: bool
     JITDispatch: bool
     JITDispatchOverride: str
     TiedSource: int
@@ -84,6 +85,7 @@ class OpDefinition:
         self.LoweredX87 = False
         self.CodeMayChange = False
         self.AccessesGuestMemory = False
+        self.KeepUnused = False
         self.JITDispatch = True
         self.JITDispatchOverride = None
         self.TiedSource = -1
@@ -283,6 +285,9 @@ def parse_ops(ops):
 
             if "AccessesGuestMemory" in op_val:
                 OpDef.AccessesGuestMemory = bool(op_val["AccessesGuestMemory"])
+
+            if "KeepUnused" in op_val:
+                OpDef.KeepUnused = bool(op_val["KeepUnused"])
 
             if "TiedSource" in op_val:
                 OpDef.TiedSource = op_val["TiedSource"]
@@ -518,6 +523,7 @@ def print_ir_hassideeffects():
         ("ImplicitFlagClobber", "bool"),
         ("LoweredX87", "bool"),
         ("AccessesGuestMemory", "bool"),
+        ("KeepUnused", "bool"),
         ("TiedSource", "int8_t"),
     ]:
         output_file.write(
