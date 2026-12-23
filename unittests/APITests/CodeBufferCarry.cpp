@@ -256,6 +256,27 @@ TEST_CASE("CodeBufferCarry - a write to any page of a carried block severs the l
   CHECK(Map.FindBlock(First, Map.AcquireReadLock()) == nullptr);
 }
 
+TEST_CASE("CodeBufferCarry - a carried block replaces code that counts its entries") {
+  constexpr uint64_t Address = CarryEnv::Page + 0x100;
+  GuestToHostMap Map;
+  auto Snap = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+  auto lk = Map.AcquireWriteLock();
+  const std::array Pages {CarryEnv::Page};
+  const std::array Entries {Address};
+  Map.AddBlockMapping(Address, Pages, reinterpret_cast<void*>(0x9000), lk, 0, true);
+  Map.AddBlockExecutableRange(Entries, CarryEnv::Page, 0x1000, lk);
+  REQUIRE(Map.BlockList.find(Address)->second.Counted);
+
+  GuestToHostMap::ReusableBlock Block {0x1000, 64, {{Address, 0x1020}}, {CarryEnv::Page}};
+  Map.AddCarriedBlock(Block, 0x5000, lk, Snap.get());
+  const auto& Entry = Map.BlockList.find(Address)->second;
+  CHECK(Entry.HostCode == 0x5020);
+  CHECK(Entry.BlockBegin == 0x5000);
+  CHECK_FALSE(Entry.Counted);
+  REQUIRE(Snap->Entries.contains(Address));
+  CHECK(Snap->Entries.find(Address)->second.HostCode == 0x5020);
+}
+
 TEST_CASE("CodeBufferCarry - a copied direct exit reaches its local thunk when the target moves out of range") {
   using FEXCore::CPU::Arm64JITCore;
   for (bool Call : {false, true}) {
