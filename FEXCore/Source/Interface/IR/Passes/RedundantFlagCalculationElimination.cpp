@@ -37,6 +37,8 @@ $end_info$
 #define FLAG_ZCV (FLAG_Z | FLAG_C | FLAG_V)
 #define FLAG_NZCV (FLAG_N | FLAG_ZCV)
 #define FLAG_ALL (FLAG_NZCV | FLAG_A | FLAG_P)
+// Not a flag, for conditions that hold whatever the flags are
+#define FLAG_ANY (1U << 6)
 
 namespace FEXCore::IR {
 
@@ -57,6 +59,9 @@ struct FlagInfoUnpacked {
   IROps Replacement;
   IROps ReplacementNoWrite;
 
+  // APFLG: the instruction can keep PF/AF as they are. It reads them only for that, so if nothing needs them later then it doesn't read them.
+  bool PassesPFAF;
+
   // Needs speical handling
   bool Special;
 };
@@ -65,41 +70,49 @@ struct FlagInfo {
   uint64_t Raw;
 
   static constexpr struct FlagInfo Pack(struct FlagInfoUnpacked F) {
-    uint64_t R = F.Read | (F.Write << 8) | (F.CanEliminate << 16) | (((uint64_t)F.Replacement) << 32) |
+    uint64_t R = F.Read | (F.Write << 8) | (F.CanEliminate << 16) | (F.PassesPFAF << 17) | (((uint64_t)F.Replacement) << 32) |
                  ((uint64_t)F.ReplacementNoWrite << 48) | (F.Special ? (1ull << 63) : 0);
     return {.Raw = R};
   }
 
-  bool Trivial() const {
+  constexpr bool Trivial() const {
     return Raw == 0;
   }
 
-  unsigned Read() const {
+  constexpr unsigned Read() const {
     return Bits(0, 8);
   }
 
-  unsigned Write() const {
+  constexpr unsigned Write() const {
     return Bits(8, 8);
   }
 
-  bool CanEliminate() const {
+  constexpr bool CanEliminate() const {
     return Bits(16, 1);
   }
 
-  bool Special() const {
+  constexpr bool PassesPFAF() const {
+    return Bits(17, 1);
+  }
+
+  constexpr bool Special() const {
     return Bits(63, 1);
   }
 
-  IROps Replacement() const {
+  constexpr IROps Replacement() const {
     return (IROps)Bits(32, 16);
   }
 
-  IROps ReplacementNoWrite() const {
+  constexpr IROps ReplacementNoWrite() const {
     return (IROps)Bits(48, 16);
   }
 
+  constexpr FlagInfo WithoutRead(unsigned Flags) const {
+    return {.Raw = Raw & ~uint64_t {Flags}};
+  }
+
 private:
-  unsigned Bits(unsigned Start, unsigned Count) const {
+  constexpr unsigned Bits(unsigned Start, unsigned Count) const {
     return (Raw >> Start) & ((1u << Count) - 1);
   }
 };
@@ -187,9 +200,18 @@ struct BlockInfo {
   Ref Node;
   uint32_t PredHead;
   uint32_t PredCount;
+  // Where this block can go to. Without a jump that is ControlFlowGraph::Outside, and a missing second one is ControlFlowGraph::Nowhere.
+  std::array<BlockInfo*, 2> Successors;
+  bool HasLaterPred;  ///< This block or one with a higher ID jumps here
+  uint8_t KeepBranch; ///< FoldBranch can't do anything if one of these is in FlagsOut() | FLAG_ANY
   uint8_t Flags;
   bool InWorklist;
   bool Seen; ///< SinkCarryInvert has reached this block
+
+  // The flags that something may read after this block.
+  uint32_t FlagsOut() const {
+    return Successors[0]->Flags | Successors[1]->Flags;
+  }
 };
 
 struct ControlFlowGraph {
@@ -198,9 +220,17 @@ struct ControlFlowGraph {
   fextl::vector<BlockInfo> BlockMap;
   fextl::vector<PredEdge> PredEdges;
 
+  // These stand for the code outside of the multiblock, which can read all flags, and for a successor that a block doesn't have. With them,
+  // every block has two successors, and nothing has to look at the end of a block to find out which flags are read after it.
+  // Only their flags mean something.
+  BlockInfo Outside {};
+  BlockInfo Nowhere {};
+
   void Init(WorklistRing& Worklist, uint32_t BlockCount) {
     BlockMap.resize(BlockCount);
-    PredEdges.clear();
+    PredEdges.resize(size_t {BlockCount} * 2);
+    Outside.Flags = FLAG_ALL;
+    Nowhere.Flags = 0;
     Worklist.Clear();
     Worklist.Reserve(BlockCount);
 
@@ -210,6 +240,9 @@ struct ControlFlowGraph {
         .Node = nullptr,
         .PredHead = InvalidEdge,
         .PredCount = 0,
+        .Successors = {&Outside, &Nowhere},
+        .HasLaterPred = false,
+        .KeepBranch = FLAG_ANY,
         .Flags = FLAG_ALL,
         .InWorklist = true,
         .Seen = false,
@@ -221,10 +254,15 @@ struct ControlFlowGraph {
   void InitSingleBlock(Ref BlockNode) {
     BlockMap.resize(1);
     PredEdges.clear();
+    Outside.Flags = FLAG_ALL;
+    Nowhere.Flags = 0;
     BlockMap[0] = {
       .Node = BlockNode,
       .PredHead = InvalidEdge,
       .PredCount = 0,
+      .Successors = {&Outside, &Nowhere},
+      .HasLaterPred = false,
+      .KeepBranch = FLAG_ANY,
       .Flags = FLAG_ALL,
       .InWorklist = false,
       .Seen = false,
@@ -243,12 +281,35 @@ struct ControlFlowGraph {
     return Get(IR.GetOp<IR::IROp_CodeBlock>(Block));
   }
 
-  void RecordEdge(const IRListView& IR, uint32_t From, OrderedNodeWrapper To) {
-    auto* Info = Get(IR, To);
-    const uint32_t EdgeIdx = static_cast<uint32_t>(PredEdges.size());
-    PredEdges.push_back({.Pred = From, .Next = Info->PredHead});
-    Info->PredHead = EdgeIdx;
-    ++Info->PredCount;
+  // Records where a block goes to. Needs one call for each block, in their order.
+  // How a block ends is hard to predict, so this doesn't branch on it.
+  void RecordExit(const IRListView& IR, Ref BlockNode, const IROp_CodeBlock* Block, const IROp_Header* Exit) {
+    const bool IsCondJump = Exit->Op == OP_CONDJUMP;
+    const bool IsJump = IsCondJump | (Exit->Op == OP_JUMP);
+
+    // The block itself takes the place of a target that isn't there, so that there is an ID to look at.
+    const auto Self = IR.WrapNode(BlockNode);
+    const size_t FirstArg = IsCondJump ? IROp_CondJump::TrueBlock_Index : IROp_Jump::TargetBlock_Index;
+    const OrderedNodeWrapper* First = IsJump ? &Exit->Args[FirstArg] : &Self;
+    const OrderedNodeWrapper* Second = IsCondJump ? &Exit->Args[IROp_CondJump::FalseBlock_Index] : &Self;
+    const std::array<uint32_t, 2> TargetIDs {IR.GetOp<IROp_CodeBlock>(*First)->ID, IR.GetOp<IROp_CodeBlock>(*Second)->ID};
+
+    static constexpr bool NoCondJump = true;
+    const bool FromNZCV = *(IsCondJump ? &Exit->C<IROp_CondJump>()->FromNZCV : &NoCondJump);
+
+    auto* Info = Get(Block);
+    Info->Node = BlockNode;
+    Info->Successors = {IsJump ? Get(TargetIDs[0]) : &Outside, IsCondJump ? Get(TargetIDs[1]) : &Nowhere};
+    Info->KeepBranch = IsCondJump ? (FromNZCV ? FLAG_ALL : 0) : FLAG_ANY;
+
+    for (uint32_t i = 0; i < 2; ++i) {
+      const uint32_t Edge = Block->ID * 2 + i;
+      auto* To = Info->Successors[i];
+      PredEdges[Edge] = {.Pred = Block->ID, .Next = To->PredHead};
+      To->PredHead = Edge;
+      ++To->PredCount;
+      To->HasLaterPred |= Block->ID >= TargetIDs[i];
+    }
   }
 
   template<typename Fn>
@@ -329,7 +390,7 @@ private:
   const bool SHA3;
   const bool AFP;
   const bool SVE256;
-  [[gnu::always_inline]] FlagInfo ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info);
+  template<bool kAPFLG>
   FlagInfo ClassifySpecial(IROp_Header* IROp);
 
   ControlFlowGraph CFG;
@@ -656,6 +717,61 @@ constexpr auto FlagInfos = [] {
   return ret;
 }();
 
+static constexpr FlagInfo ClassifyConstAPFLG(IROps Op) {
+  const FlagInfo Info = ClassifyConst(Op);
+  unsigned Read = Info.Read();
+  unsigned Write = Info.Write();
+  bool PassesPFAF = false;
+
+  if (Info.Special()) {
+    // ClassifySpecial knows about APFLG.
+    return Info;
+  }
+
+  switch (Op) {
+  case OP_CARRYINVERT:
+  case OP_ROTATEFLAGS:
+  case OP_CMPPAIRZ:
+    // RMIF/CFINV keep bits 26/27; CmpPairZ restores them.
+    return Info;
+
+  case OP_LOADNZCV: Read |= FLAG_P | FLAG_A; break;
+
+  case OP_SHIFTFLAGS:
+    // Conditionally computes PF/AF, else keeps them.
+    Read |= FLAG_P | FLAG_A;
+    Write |= FLAG_P | FLAG_A;
+    PassesPFAF = true;
+    break;
+
+  default:
+    if (Write & FLAG_NZCV) {
+      Write |= FLAG_P | FLAG_A;
+    }
+    break;
+  }
+
+  return FlagInfo::Pack({
+    .Read = Read,
+    .Write = Write,
+    .CanEliminate = Info.CanEliminate(),
+    .Replacement = Info.Replacement(),
+    .ReplacementNoWrite = Info.ReplacementNoWrite(),
+    .PassesPFAF = PassesPFAF,
+  });
+}
+
+// The same for APFLG, where every write of NZCV also writes PF/AF.
+constexpr auto FlagInfosAPFLG = [] {
+  std::array<FlagInfo, OP_LAST + 1> ret = {};
+
+  for (unsigned i = 0; i < OP_LAST; ++i) {
+    ret[i] = ClassifyConstAPFLG(IROps(i));
+  }
+
+  return ret;
+}();
+
 // What the walks over all ops need to know about an op, so that the common ones cost one load and one test.
 enum OpTrait : uint8_t {
   // FoldNegImmAddSub: an addition or subtraction.
@@ -910,59 +1026,13 @@ constexpr auto OpKinds = [] {
   return Ret;
 }();
 
-FlagInfo DeadFlagCalculationEliminination::ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info) {
-  unsigned Read = Info.Read();
-  unsigned Write = Info.Write();
-
-  switch (IROp->Op) {
-  case OP_RMIFNZCV:
-  case OP_CARRYINVERT:
-  case OP_ROTATEFLAGS:
-  case OP_CMPPAIRZ:
-    // RMIF/CFINV keep bits 26/27; CmpPairZ restores them.
-    return Info;
-
-  case OP_LOADNZCV: Read |= FLAG_P | FLAG_A; break;
-
-  case OP_CONDADDNZCV:
-  case OP_CONDSUBNZCV:
-  case OP_SHIFTFLAGS:
-    // Conditionally computes PF/AF, else keeps them.
-    Read |= FLAG_P | FLAG_A;
-    Write |= FLAG_P | FLAG_A;
-    break;
-
-  default:
-    if (Write & FLAG_NZCV) {
-      Write |= FLAG_P | FLAG_A;
-    }
-    break;
-  }
-
-  if (Read == Info.Read() && Write == Info.Write()) {
-    return Info;
-  }
-
-  return FlagInfo::Pack({
-    .Read = Read,
-    .Write = Write,
-    .CanEliminate = Info.CanEliminate(),
-    .Replacement = Info.Replacement(),
-    .ReplacementNoWrite = Info.ReplacementNoWrite(),
-  });
+template<bool kAPFLG>
+FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
+  const FlagInfo Info = kAPFLG ? FlagInfosAPFLG[IROp->Op] : FlagInfos[IROp->Op];
+  return Info.Special() ? ClassifySpecial<kAPFLG>(IROp) : Info;
 }
 
 template<bool kAPFLG>
-FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
-  FlagInfo Info = FlagInfos[IROp->Op];
-  if (!Info.Special()) {
-    return kAPFLG ? ClassifyAPFLG(IROp, Info) : Info;
-  }
-
-  Info = ClassifySpecial(IROp);
-  return kAPFLG ? ClassifyAPFLG(IROp, Info) : Info;
-}
-
 FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
   switch (IROp->Op) {
   case OP_NZCVSELECT:
@@ -992,15 +1062,19 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
 
   case OP_CONDSUBNZCV:
   case OP_CONDADDNZCV: {
+    // With APFLG, conditionally computes PF/AF, else keeps them.
+    constexpr unsigned PFAF = kAPFLG ? FLAG_P | FLAG_A : 0;
     auto Op = IROp->C<IR::IROp_CondAddNZCV>();
     return FlagInfo::Pack({
-      .Read = FlagsForCondClassType(Op->Cond),
-      .Write = FLAG_NZCV,
+      .Read = FlagsForCondClassType(Op->Cond) | PFAF,
+      .Write = FLAG_NZCV | PFAF,
       .CanEliminate = true,
+      .PassesPFAF = kAPFLG,
     });
   }
 
   case OP_RMIFNZCV: {
+    // Keeps bits 26/27, so this is the same with APFLG.
     auto Op = IROp->C<IR::IROp_RmifNZCV>();
 
     static_assert(FLAG_N == (1 << 3), "rmif mask lines up with our bits");
@@ -1041,6 +1115,10 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
 
     if (Op->Flags & (1u << X86State::RFLAG_AF_RAW_LOC)) {
       Flags |= FLAG_A;
+    }
+
+    if (kAPFLG && (Flags & FLAG_NZCV)) {
+      Flags |= FLAG_P | FLAG_A;
     }
 
     // The mental model of InvalidateFlags is writing undefined values to all
@@ -2149,14 +2227,7 @@ void DeadFlagCalculationEliminination::FoldCSSC(IREmitter* IREmit, IRListView& C
     // Step 1: Backward flag-liveness scan to identify OP_NZCVSELECT nodes whose
     // host flags are completely dead after the select.
     bool HasCandidate = false;
-    uint32_t FlagsRead = FLAG_ALL;
-    auto [ExitNode, ExitOp] = CodeLast();
-    if (ExitOp->Op == IR::OP_CONDJUMP) {
-      auto Op = ExitOp->C<IR::IROp_CondJump>();
-      FlagsRead = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
-    } else if (ExitOp->Op == IR::OP_JUMP) {
-      FlagsRead = CFG.Get(CurrentIR, ExitOp->Args[0])->Flags;
-    }
+    uint32_t FlagsRead = CFG.Get(BlockIROp)->FlagsOut();
 
     auto Scan = CodeLast;
     while (true) {
@@ -3629,8 +3700,6 @@ template<bool kAPFLG, bool kSolve, bool kDryRun>
 bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG) {
   static_assert(kAPFLG || !kSolve, "Only APFLG has something to solve");
 
-  uint32_t FlagsRead = FLAG_ALL;
-
   // Reverse iteration is not yet working with the iterators
   auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
 
@@ -3647,13 +3716,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   }
 
   // Initialize the FlagsRead mask according to the exit instruction.
-  auto [ExitNode, ExitOp] = CodeLast();
-  if (ExitOp->Op == IR::OP_CONDJUMP) {
-    auto Op = ExitOp->C<IR::IROp_CondJump>();
-    FlagsRead = CFG.Get(CurrentIR, Op->TrueBlock)->Flags | CFG.Get(CurrentIR, Op->FalseBlock)->Flags;
-  } else if (ExitOp->Op == IR::OP_JUMP) {
-    FlagsRead = CFG.Get(CurrentIR, ExitOp->Args[0])->Flags;
-  }
+  auto* ThisBlock = CFG.Get(BlockIROp);
+  uint32_t FlagsRead = ThisBlock->FlagsOut();
 
   // Track the PF/AF liveness consumed by the most recently kept
   // APFLGFromCompare so removing it when promoting its paired narrow compare
@@ -3694,14 +3758,9 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
       // APFLG: these keep PF/AF when their condition fails, and PF/AF feed
       // only their own PF/AF, so they read PF/AF only if those are needed later.
-      if (kAPFLG && !(FlagsRead & (FLAG_P | FLAG_A)) && (IROp->Op == OP_CONDADDNZCV || IROp->Op == OP_CONDSUBNZCV || IROp->Op == OP_SHIFTFLAGS)) {
-        Info = FlagInfo::Pack({
-          .Read = Info.Read() & ~(FLAG_P | FLAG_A),
-          .Write = Info.Write(),
-          .CanEliminate = Info.CanEliminate(),
-          .Replacement = Info.Replacement(),
-          .ReplacementNoWrite = Info.ReplacementNoWrite(),
-        });
+      // Few ops do that, so ask for it first.
+      if (kAPFLG && Info.PassesPFAF() && !(FlagsRead & (FLAG_P | FLAG_A))) {
+        Info = Info.WithoutRead(FLAG_P | FLAG_A);
       }
 
       // APFLG: a LoadNZCV whose sole live user is an immediate BFE extracting
@@ -3839,7 +3898,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
       if (kSolve && !Eliminated && (IROp->Op == OP_RMIFNZCV || IROp->Op == OP_BFE || IROp->Op == OP_SBFE)) {
         NoteLoadNZCVUses(CurrentIR, IROp);
-      } else if (kAPFLG && !kSolve && !Eliminated && IROp->Op == OP_STOREAPFLG && (ExitOp->Op == OP_JUMP || ExitOp->Op == OP_CONDJUMP)) {
+      } else if (kAPFLG && !kSolve && !Eliminated && IROp->Op == OP_STOREAPFLG && ThisBlock->Successors[0] != &CFG.Outside) {
         Scratch.WriteBack |= IsPFAFWriteBack(CurrentIR, IROp);
       }
     }
@@ -3863,8 +3922,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   // For the purposes of global propagation, the content of our progress doesn't
   // matter -- only the difference in our final FlagsRead contributes to changes
   // in the predecessors.
-  uint32_t OldFlagsRead = CFG.Get(BlockIROp->ID)->Flags;
-  CFG.Get(BlockIROp->ID)->Flags = FlagsRead;
+  const uint32_t OldFlagsRead = ThisBlock->Flags;
+  ThisBlock->Flags = FlagsRead;
   return (OldFlagsRead != FlagsRead);
 }
 
@@ -6115,28 +6174,27 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       auto CodeLast = CurrentIR.at(Block->Last);
       --CodeLast;
       auto [ExitNode, ExitOp] = CodeLast();
-      if (ExitOp->Op == IR::OP_CONDJUMP) {
-        auto Op = ExitOp->C<IR::IROp_CondJump>();
-
-        CFG.RecordEdge(CurrentIR, Block->ID, Op->TrueBlock);
-        CFG.RecordEdge(CurrentIR, Block->ID, Op->FalseBlock);
-      } else if (ExitOp->Op == IR::OP_JUMP) {
-        CFG.RecordEdge(CurrentIR, Block->ID, ExitOp->Args[0]);
-      }
-
-      CFG.Get(Block->ID)->Node = BlockNode;
+      CFG.RecordExit(CurrentIR, BlockNode, Block, ExitOp);
     }
 
     // After processing a block, if we made progress, we must process its
     // predecessors to propagate globally. A block will be reprocessed only if
     // there is a loop backedge.
+    //
+    // The worklist starts with all blocks and goes from the highest ID to the
+    // lowest. In this first round, a predecessor with a lower ID is still in
+    // the worklist, so most blocks have nothing to add.
+    uint32_t FirstRound = BlockCount;
     while (!Worklist.Empty()) {
       const uint32_t Block = Worklist.PopBack();
       auto* Info = CFG.Get(Block);
       Info->InWorklist = false;
 
-      if (APFLG ? ProcessBlock<true, false, false>(IREmit, CurrentIR, Info->Node, CFG) :
-                  ProcessBlock<false, false, false>(IREmit, CurrentIR, Info->Node, CFG)) {
+      const bool Changed = APFLG ? ProcessBlock<true, false, false>(IREmit, CurrentIR, Info->Node, CFG) :
+                                   ProcessBlock<false, false, false>(IREmit, CurrentIR, Info->Node, CFG);
+      const bool InFirstRound = FirstRound != 0;
+      FirstRound -= InFirstRound;
+      if ((!InFirstRound || Info->HasLaterPred) && Changed) {
         CFG.ForEachPredecessor(Info, [&](uint32_t Pred) { CFG.AddWorklist(Worklist, Pred); });
       }
     }
@@ -6172,19 +6230,23 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     // Fold compares into branches now that we're otherwise optimized. This needs
     // to run after eliminating carries etc and it needs the global flag metadata.
     // But it only needs to run once, we don't do it in the loop.
-    for (auto [Block, _] : CurrentIR.GetBlocks()) {
-      // Grab the jump
-      auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
-      auto CodeLast = CurrentIR.at(BlockIROp->Last);
-      --CodeLast;
+    //
+    // This only changes conditional jumps. KeepBranch has FLAG_ANY for all other
+    // blocks, and the flags that keep the jump from being folded.
+    const uint32_t LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
+    for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+      const auto* BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
+      const auto* Info = CFG.Get(BlockIROp);
+      if ((Info->KeepBranch & FLAG_ANY) == 0) {
+        // Grab the jump
+        auto CodeLast = CurrentIR.at(BlockIROp->Last);
+        --CodeLast;
 
-      auto [ExitNode, ExitOp] = CodeLast();
-      if (ExitOp->Op == IR::OP_CONDJUMP) {
+        auto [ExitNode, ExitOp] = CodeLast();
         auto Op = ExitOp->CW<IR::IROp_CondJump>();
-        const uint32_t LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
-        const uint32_t TrueFlags = CFG.Get(CurrentIR, Op->TrueBlock)->Flags & LiveHostFlags;
-        const uint32_t FalseFlags = CFG.Get(CurrentIR, Op->FalseBlock)->Flags & LiveHostFlags;
-        if (!Op->FromNZCV || (TrueFlags | FalseFlags) == 0) {
+        const uint32_t TrueFlags = Info->Successors[0]->Flags & LiveHostFlags;
+        const uint32_t FalseFlags = Info->Successors[1]->Flags & LiveHostFlags;
+        if (((TrueFlags | FalseFlags) & Info->KeepBranch) == 0) {
           FoldBranch(IREmit, CurrentIR, Op, ExitNode);
         } else {
           SetFloatFlagsAfterBranch(IREmit, CurrentIR, Op, ExitNode, TrueFlags, FalseFlags);

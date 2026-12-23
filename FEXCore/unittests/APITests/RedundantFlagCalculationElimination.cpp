@@ -10,7 +10,10 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <random>
 #include <utility>
 
 namespace {
@@ -1381,6 +1384,323 @@ TEST_CASE("RFCE - FoldVectorBitwise finds a widening multiply of the upper halve
     HasProduct |= IROp->Op == OP_VSMULL2;
   }
   CHECK(HasProduct);
+}
+
+TEST_CASE("RFCE - keeps the flags that something reads, whatever the blocks look like") {
+  enum class Exit { Leave, Jump, CompareFlags, CompareRegister };
+  struct BlockSpec {
+    fextl::vector<bool> Writes; ///< Each op writes all flags, or reads them
+    Exit End;
+    uint32_t Taken;
+    uint32_t Next;
+  };
+
+  std::mt19937 Rng(0xF1A65);
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+
+  for (const bool APFLG : {false, true}) {
+    // Used again for all, as in the JIT.
+    auto Pass = CreateDeadFlagCalculationEliminination(APFLG);
+    size_t Wrong = 0;
+    size_t Folded = 0;
+    size_t Removed = 0;
+
+    for (int Iter = 0; Iter < 500; ++Iter) {
+      const uint32_t Count = 1 + Rng() % 12;
+      fextl::vector<BlockSpec> Specs(Count);
+      fextl::vector<uint32_t> Order(Count);
+      for (uint32_t i = 0; i < Count; ++i) {
+        Order[i] = i;
+        Specs[i].Writes.resize(Rng() % 4);
+        for (size_t Op = 0; Op < Specs[i].Writes.size(); ++Op) {
+          Specs[i].Writes[Op] = Rng() % 2 != 0;
+        }
+        Specs[i].End = static_cast<Exit>(Rng() % 4);
+        Specs[i].Taken = Rng() % Count;
+        Specs[i].Next = Rng() % Count;
+      }
+      // The multiblock starts with the first block, the others can come in any order.
+      std::shuffle(Order.begin() + 1, Order.end(), Rng);
+
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      fextl::vector<Ref> Blocks;
+      for (uint32_t i = 0; i < Count; ++i) {
+        Blocks.push_back(IREmit.CreateCodeNode(i == 0, i * 16));
+      }
+      for (uint32_t i = 1; i < Count; ++i) {
+        IREmit.LinkCodeBlocks(Blocks[Order[i - 1]], Blocks[Order[i]]);
+      }
+      Header.first->Blocks = IREmit.WrapNode(Blocks[0]);
+
+      for (uint32_t i = 0; i < Count; ++i) {
+        const auto& Spec = Specs[i];
+        IREmit.SetCurrentCodeBlock(Blocks[i]);
+        for (const bool Write : Spec.Writes) {
+          if (Write) {
+            Ref Src1 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+            Ref Src2 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+            IREmit._AddNZCV(OpSize::i64Bit, Src1, Src2);
+          } else {
+            Ref Store = IREmit._StoreRegister(IREmit._LoadNZCV(), OpSize::i32Bit);
+            Store->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+          }
+        }
+
+        if (Spec.End == Exit::Leave) {
+          IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                               IREmit.Invalid());
+        } else if (Spec.End == Exit::Jump) {
+          IREmit._Jump(Blocks[Spec.Next]);
+        } else {
+          Ref Value = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+          Ref Zero = IREmit._InlineConstant(0);
+          if (Spec.End == Exit::CompareFlags) {
+            IREmit._SubNZCV(OpSize::i64Bit, Value, Zero);
+            IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Blocks[Spec.Taken], Blocks[Spec.Next], CondClass::EQ, OpSize::i64Bit, true);
+          } else {
+            IREmit._CondJump(Value, Zero, Blocks[Spec.Taken], Blocks[Spec.Next], CondClass::EQ, OpSize::i64Bit, false);
+          }
+        }
+      }
+
+      // Starts with flags that are read everywhere, and goes through all blocks until nothing changes.
+      fextl::vector<uint8_t> LiveIn(Count, 1);
+      fextl::vector<uint8_t> LiveOut(Count, 1);
+      fextl::vector<size_t> KeptWrites(Count, 0);
+      for (bool Changed = true; Changed;) {
+        Changed = false;
+        for (uint32_t i = 0; i < Count; ++i) {
+          const auto& Spec = Specs[i];
+          LiveOut[i] = Spec.End == Exit::Leave ? 1 : Spec.End == Exit::Jump ? LiveIn[Spec.Next] : LiveIn[Spec.Taken] | LiveIn[Spec.Next];
+          bool Live = LiveOut[i] && Spec.End != Exit::CompareFlags;
+          KeptWrites[i] = 0;
+          for (size_t Op = Spec.Writes.size(); Op-- > 0;) {
+            KeptWrites[i] += Spec.Writes[Op] && Live;
+            Live = !Spec.Writes[Op];
+          }
+          Changed |= LiveIn[i] != Live;
+          LiveIn[i] = Live;
+        }
+      }
+
+      Pass->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      for (uint32_t i = 0; i < Count; ++i) {
+        const auto& Spec = Specs[i];
+        size_t Writes = 0;
+        size_t Compares = 0;
+        size_t Jumps = 0;
+        bool FromNZCV = false;
+        for (auto [CodeNode, IROp] : IR.GetCode(Blocks[i])) {
+          Writes += IROp->Op == OP_ADDNZCV;
+          Compares += IROp->Op == OP_SUBNZCV;
+          if (IROp->Op == OP_CONDJUMP) {
+            ++Jumps;
+            FromNZCV = IROp->C<IROp_CondJump>()->FromNZCV;
+          }
+        }
+
+        // A compare with zero becomes a part of the jump if nothing else needs its flags.
+        const bool KeepsCompare = Spec.End == Exit::CompareFlags && LiveOut[i];
+        Wrong += Writes != KeptWrites[i] || Compares != KeepsCompare || FromNZCV != KeepsCompare ||
+                 Jumps != (Spec.End == Exit::CompareFlags || Spec.End == Exit::CompareRegister);
+        Folded += Spec.End == Exit::CompareFlags && !KeepsCompare;
+        Removed += std::count(Spec.Writes.begin(), Spec.Writes.end(), true) - KeptWrites[i];
+      }
+    }
+
+    CHECK(Wrong == 0);
+    CHECK(Folded > 100);
+    CHECK(Removed > 100);
+  }
+}
+
+// What each op does to the flags is written down here once more, next to what the pass has in its tables. If you change it for an op on
+// purpose, check that against the code that the JIT emits for it.
+TEST_CASE("RFCE - knows which flags every op reads and writes") {
+  // The first four are the bits of RmifNZCV's mask.
+  constexpr uint32_t V = 1, C = 2, Z = 4, N = 8, PF = 16, AF = 32;
+  constexpr uint32_t NZCV = N | Z | C | V;
+  constexpr uint32_t AllFlags = NZCV | PF | AF;
+  constexpr auto Size = OpSize::i64Bit;
+
+  // What changes with APFLG, where PF and AF are a part of NZCV.
+  enum class PFAF {
+    Same,
+    Read,
+    Written,
+    MayBeWritten, ///< Or they stay as they are. So the op reads them, but only if something needs them later.
+  };
+  enum class Result { None, GPR, FPR };
+  struct Sources {
+    Ref A, B, VectorA, VectorB;
+  };
+  struct FlagOp {
+    const char* Name;
+    uint32_t Reads;
+    uint32_t Writes;
+    PFAF WithAPFLG;
+    Result Type; ///< What to store in a register. Then the op stays, even if nothing needs its flags.
+    Ref (*Build)(IREmitter& E, const Sources& Src);
+  };
+
+  const FlagOp Ops[] = {
+    {"AndWithFlags", 0, NZCV, PFAF::Written, Result::GPR,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._AndWithFlags(Size, Src.A, Src.B); }},
+    {"AddWithFlags", 0, NZCV, PFAF::Written, Result::GPR,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._AddWithFlags(Size, Src.A, Src.B); }},
+    {"SubWithFlags", 0, NZCV, PFAF::Written, Result::GPR,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._SubWithFlags(Size, Src.A, Src.B); }},
+    {"AdcWithFlags", C, NZCV, PFAF::Written, Result::GPR,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._AdcWithFlags(Size, Src.A, Src.B); }},
+    {"AdcZeroWithFlags", C, NZCV, PFAF::Written, Result::GPR,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._AdcZeroWithFlags(Size, Src.A); }},
+    {"SbbWithFlags", C, NZCV, PFAF::Written, Result::GPR,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._SbbWithFlags(Size, Src.A, Src.B); }},
+    {"RDRAND", 0, NZCV, PFAF::Written, Result::GPR, [](IREmitter& E, const Sources&) -> Ref { return E._RDRAND(false); }},
+    {"AddNZCV", 0, NZCV, PFAF::Written, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._AddNZCV(Size, Src.A, Src.B); }},
+    {"SubNZCV", 0, NZCV, PFAF::Written, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._SubNZCV(Size, Src.A, Src.B); }},
+    {"AdcNZCV", C, NZCV, PFAF::Written, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._AdcNZCV(Size, Src.A, Src.B); }},
+    {"SbbNZCV", C, NZCV, PFAF::Written, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._SbbNZCV(Size, Src.A, Src.B); }},
+    {"TestNZ", 0, NZCV, PFAF::Written, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._TestNZ(Size, Src.A, Src.B); }},
+    {"FCmp", 0, NZCV, PFAF::Written, Result::None,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._FCmp(Size, Src.VectorA, Src.VectorB); }},
+    {"StoreNZCV", 0, NZCV, PFAF::Written, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._StoreNZCV(Src.A); }},
+    {"AXFlag", Z | C | V, NZCV, PFAF::Written, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._AXFlag(Src.A); }},
+    {"SetSmallNZV", 0, N | Z | V, PFAF::Written, Result::None,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._SetSmallNZV(OpSize::i8Bit, Src.A); }},
+    {"InvalidateFlags CF", 0, C, PFAF::Written, Result::None,
+     [](IREmitter& E, const Sources&) -> Ref { return E._InvalidateFlags(1U << FEXCore::X86State::RFLAG_CF_RAW_LOC); }},
+    {"InvalidateFlags PF", 0, PF, PFAF::Same, Result::None,
+     [](IREmitter& E, const Sources&) -> Ref { return E._InvalidateFlags(1U << FEXCore::X86State::RFLAG_PF_RAW_LOC); }},
+
+    {"ShiftFlags", NZCV | PF, NZCV | PF, PFAF::MayBeWritten, Result::None,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._ShiftFlags(Size, Src.A, Src.A, ShiftType::LSL, Src.B, Src.B, false); }},
+    {"CondAddNZCV", N | Z | V, NZCV, PFAF::MayBeWritten, Result::None,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._CondAddNZCV(Size, Src.A, Src.B, CondClass::SGT, 0); }},
+    {"CondSubNZCV", Z | C, NZCV, PFAF::MayBeWritten, Result::None,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._CondSubNZCV(Size, Src.A, Src.B, CondClass::UGT, 0); }},
+
+    {"RotateFlags", C | V, C | V, PFAF::Same, Result::None,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._RotateFlags(Size, Src.A, Src.B, true); }},
+    {"CarryInvert", C, C, PFAF::Same, Result::None, [](IREmitter& E, const Sources&) -> Ref { return E._CarryInvert(); }},
+    {"CmpPairZ", 0, Z, PFAF::Same, Result::None,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._CmpPairZ(Size, Src.A, Src.B, Src.B, Src.A); }},
+    {"RmifNZCV", 0, N | C, PFAF::Same, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._RmifNZCV(Src.A, 0, N | C); }},
+    {"StorePF", 0, PF, PFAF::Same, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._StorePF(Src.A, Size); }},
+    {"StoreAF", 0, AF, PFAF::Same, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._StoreAF(Src.A, Size); }},
+    {"StoreAPFLG PF", 0, PF, PFAF::Same, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._StoreAPFLG(Src.A, Src.B, 1); }},
+    {"StoreAPFLG AF", 0, AF, PFAF::Same, Result::None, [](IREmitter& E, const Sources& Src) -> Ref { return E._StoreAPFLG(Src.A, Src.B, 2); }},
+    {"APFLGFromCompare", 0, PF | AF, PFAF::Same, Result::None,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._APFLGFromCompare(Src.A, Src.B, false); }},
+
+    {"LoadNZCV", NZCV, 0, PFAF::Read, Result::GPR, [](IREmitter& E, const Sources&) -> Ref { return E._LoadNZCV(); }},
+    {"LoadNZCVOnly", NZCV, 0, PFAF::Same, Result::GPR, [](IREmitter& E, const Sources&) -> Ref { return E._LoadNZCVOnly(); }},
+    {"LoadPF", PF, 0, PFAF::Same, Result::GPR, [](IREmitter& E, const Sources&) -> Ref { return E._LoadPF(Size); }},
+    {"LoadAF", AF, 0, PFAF::Same, Result::GPR, [](IREmitter& E, const Sources&) -> Ref { return E._LoadAF(Size); }},
+    {"Adc", C, 0, PFAF::Same, Result::GPR, [](IREmitter& E, const Sources& Src) -> Ref { return E._Adc(Size, Src.A, Src.B); }},
+    {"AdcZero", C, 0, PFAF::Same, Result::GPR, [](IREmitter& E, const Sources& Src) -> Ref { return E._AdcZero(Size, Src.A); }},
+    {"Sbb", C, 0, PFAF::Same, Result::GPR, [](IREmitter& E, const Sources& Src) -> Ref { return E._Sbb(Size, Src.A, Src.B); }},
+    {"Neg", N | V, 0, PFAF::Same, Result::GPR, [](IREmitter& E, const Sources& Src) -> Ref { return E._Neg(Size, Src.A, CondClass::SLT); }},
+    {"NZCVSelect", Z | C, 0, PFAF::Same, Result::GPR,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._NZCVSelect(Size, CondClass::ULE, Src.A, Src.B); }},
+    {"NZCVSelectIncrement", N, 0, PFAF::Same, Result::GPR,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._NZCVSelectIncrement(Size, CondClass::PL, Src.A, Src.B); }},
+    {"NZCVSelectV", V, 0, PFAF::Same, Result::FPR,
+     [](IREmitter& E, const Sources& Src) -> Ref { return E._NZCVSelectV(OpSize::i128Bit, CondClass::VC, Src.VectorA, Src.VectorB); }},
+  };
+
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  const auto StoreGPR = [&](Ref Value, uint32_t Reg) {
+    Ref Store = IREmit._StoreRegister(Value, Size);
+    Store->Reg = PhysicalRegister(RegClass::GPRFixed, Reg).Raw;
+  };
+
+  for (const bool APFLG : {false, true}) {
+    auto Pass = CreateDeadFlagCalculationEliminination(APFLG);
+
+    for (const auto& Op : Ops) {
+      for (uint32_t LiveAfter = 0; LiveAfter <= AllFlags; ++LiveAfter) {
+        // One op for each flag, which writes only that. Then the op to test, and reads of the flags in LiveAfter.
+        IREmit.ReownOrClaimBuffer();
+        auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+        Ref Block = IREmit.CreateCodeNode(true, 0);
+        Header.first->Blocks = IREmit.WrapNode(Block);
+        IREmit.SetCurrentCodeBlock(Block);
+
+        Sources Src {};
+        Src.A = IREmit._LoadRegister(0, RegClass::GPR, Size);
+        Src.B = IREmit._LoadRegister(1, RegClass::GPR, Size);
+        Src.VectorA = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+        Src.VectorB = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+
+        fextl::vector<Ref> Writers;
+        for (const uint32_t Flag : {V, C, Z, N}) {
+          Writers.push_back(IREmit._RmifNZCV(Src.A, 0, static_cast<uint8_t>(Flag)));
+        }
+        Writers.push_back(IREmit._StorePF(Src.A, Size));
+        Writers.push_back(IREmit._StoreAF(Src.A, Size));
+
+        Ref Tested = Op.Build(IREmit, Src);
+        if (Op.Type == Result::GPR) {
+          StoreGPR(Tested, 2);
+        } else if (Op.Type == Result::FPR) {
+          Ref Store = IREmit._StoreRegister(Tested, OpSize::i128Bit);
+          Store->Reg = PhysicalRegister(RegClass::FPRFixed, 2).Raw;
+        }
+
+        constexpr std::array<CondClass, 4> ReadsOne {CondClass::VS, CondClass::UGE, CondClass::EQ, CondClass::MI};
+        for (uint32_t i = 0; i < ReadsOne.size(); ++i) {
+          if (LiveAfter & (1U << i)) {
+            StoreGPR(IREmit._NZCVSelect(Size, ReadsOne[i], Src.A, Src.B), 3 + i);
+          }
+        }
+        if (LiveAfter & PF) {
+          StoreGPR(IREmit._LoadPF(Size), 7);
+        }
+        if (LiveAfter & AF) {
+          StoreGPR(IREmit._LoadAF(Size), 8);
+        }
+        // The exit would read all flags.
+        IREmit._InvalidateFlags(~0U);
+        IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                             IREmit.Invalid());
+
+        uint32_t Reads = Op.Reads;
+        uint32_t Writes = Op.Writes;
+        if (APFLG && Op.WithAPFLG == PFAF::Read) {
+          Reads |= PF | AF;
+        } else if (APFLG && Op.WithAPFLG == PFAF::Written) {
+          Writes |= PF | AF;
+        } else if (APFLG && Op.WithAPFLG == PFAF::MayBeWritten) {
+          Writes |= PF | AF;
+          Reads = (Reads & NZCV) | ((LiveAfter & (PF | AF)) ? PF | AF : 0);
+        }
+        const bool Stays = Op.Type != Result::None || (Writes & LiveAfter) != 0;
+        const uint32_t LiveBefore = Stays ? (LiveAfter & ~Writes) | Reads : LiveAfter;
+
+        Pass->Run(&IREmit);
+
+        bool Stayed = false;
+        uint32_t Written = 0;
+        auto IR = IREmit.ViewIR();
+        for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+          Stayed |= CodeNode == Tested;
+          for (size_t i = 0; i < Writers.size(); ++i) {
+            Written |= CodeNode == Writers[i] ? 1U << i : 0;
+          }
+        }
+
+        CAPTURE(APFLG, Op.Name, LiveAfter);
+        CHECK(Stayed == Stays);
+        CHECK(Written == LiveBefore);
+      }
+    }
+  }
 }
 
 TEST_CASE("RFCE - FoldScalarZeroInsert knows nothing about a value that FoldVectorBitwise adds") {
