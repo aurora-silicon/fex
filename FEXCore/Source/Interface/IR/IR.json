@@ -204,12 +204,12 @@
         "HasSideEffects": true
       },
 
-      "GPR = ValidateCode GPR:$crc, GPR:$Address, u32:$CodeLength": {
-        "HasSideEffects": true,
-        "DestSize": "OpSize::i64Bit"
-      },
-
-      "ThreadRemoveCodeEntry GPR:$EntryToInvalidate, GPR:$NewRIP": {
+      "ValidateCode i64:$GuestEntryOffset, u32:$CodeLength, u32:$CRC, GPR:$PatchableCRC": {
+        "CanFault": true,
+        "Desc": ["Leaves the block for the instruction at GuestEntryOffset if the guest code from there on has changed",
+                 "All guest state has to be where the end of a block leaves it, as this can be one",
+                 "PatchableCRC: Takes the place of CRC if it is valid"
+                ],
         "HasSideEffects": true
       },
 
