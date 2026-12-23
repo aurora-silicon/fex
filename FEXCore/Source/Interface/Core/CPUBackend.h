@@ -19,6 +19,7 @@ $end_info$
 #include <algorithm>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 namespace FEXCore::CPU {
@@ -123,7 +124,12 @@ namespace CPU {
 
       // The same for instructions that run while some guest state isn't in the context or static registers yet, like x87 registers.
       uint32_t OffsetToPendingState;
+
+      uint32_t _Pad2;
     };
+    // The compiler leaves padding as it was in the buffer, but the same guest code has to give the same bytes: the caches are compared
+    // with new code to validate them.
+    static_assert(std::has_unique_object_representations_v<JITCodeTail>, "No padding without a name");
 
     /**
      * @brief Tells this CPUBackend to compile code for the provided IR and DebugData
