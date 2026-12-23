@@ -30,7 +30,7 @@ static void Fault() {
 
 // Returns how many states need at least a quarter more than what is usable at the start, or 0 if the test isn't possible.
 static int GetSignalCount() {
-  constexpr rlim_t MaxUsable = 64 * 1024 * 1024;
+  static constexpr rlim_t MaxUsable = 64 * 1024 * 1024;
   static const int Count = [] {
     struct rlimit Limit {};
     if (getrlimit(RLIMIT_STACK, &Limit) != 0) {
