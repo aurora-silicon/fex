@@ -156,6 +156,8 @@ TEST_CASE("FileUtils - path info, write times and single removals don't follow l
   CHECK(TypeOf(FolderLink) == PathType::Other);
   CHECK_FALSE(GetPathInfo(String(Root.Path / "missing")).has_value());
   CHECK(GetPathInfo(String(File))->Size == 5);
+  CHECK(GetPathInfo(String(File))->BelongsToUser);
+  CHECK(GetPathInfo("/proc/version")->BelongsToUser == (geteuid() == 0));
 
   const auto Now = std::filesystem::file_time_type::clock::now();
   std::filesystem::last_write_time(File, Now - std::chrono::hours {10});
