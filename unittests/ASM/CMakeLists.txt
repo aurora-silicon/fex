@@ -91,7 +91,10 @@ foreach(ASM_SRC ${ASM_SOURCES})
     set(TEST_NAME "${TEST_DESC}/Test_64Bit_${REL_TEST_ASM}")
     string(REPLACE " " ";" FEX_ARGS_LIST ${FEX_ARGS})
 
-    if (TEST_NAME MATCHES "SelfModifyingCode")
+    if (REL_TEST_ASM STREQUAL "SelfModifyingCode/RetpolineThunk.asm" AND NOT MINGW)
+      # The JIT doesn't look into thunks with full, so use what programs run with. The harness for Windows has no write protection.
+      list(APPEND FEX_ARGS_LIST "FEX_SMCCHECKS=mtrack")
+    elseif (TEST_NAME MATCHES "SelfModifyingCode")
       list(APPEND FEX_ARGS_LIST "FEX_SMCCHECKS=full")
     endif()
 

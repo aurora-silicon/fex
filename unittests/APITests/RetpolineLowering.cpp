@@ -41,6 +41,7 @@ class BoundedSyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
   uint64_t ExecBase {};
   uint64_t ExecSize {};
+  bool ExecWritable {};
 
   void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
 
@@ -50,7 +51,7 @@ public:
 
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
     if (Address >= ExecBase && Address < ExecBase + ExecSize) {
-      return {ExecBase, ExecSize, false, false};
+      return {ExecBase, ExecSize, ExecWritable, false};
     }
     return {0, 0, false, false};
   }
@@ -167,9 +168,9 @@ struct RetpolineTestEnv {
                     });
   }
 
-  uintptr_t CompileAt(size_t Offset) {
+  uintptr_t CompileAt(size_t Offset, uint64_t MaxInst = 0) {
     const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
-    Capture.Compile(*CTX, Thread, GuestRIP);
+    Capture.Compile(*CTX, Thread, GuestRIP, MaxInst);
     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
   }
 
@@ -312,6 +313,32 @@ TEST_CASE("RetpolineLowering - rejects invalid tails, RSP targets, and guard-pag
     Env.WriteRel32(0x000, 0xE9, 0x100);
     REQUIRE(Env.CompileAt(0x000) != 0);
     CHECK(Env.FirstBlockLastInst().OP == 0xE9);
+  }
+
+  SECTION("Rejects thunks that the guest can write to, step through or has breakpoints for") {
+    const auto OpOfCall = [&](uint64_t MaxInst = 0) {
+      Env.ResetCodeBuffer();
+      Env.WriteRetpolineThunk(0x100, FEXCore::X86State::REG_R11);
+      Env.WriteRel32(0x000, 0xE8, 0x100);
+      REQUIRE(Env.CompileAt(0x000, MaxInst) != 0);
+      return Env.FirstBlockLastInst().OP;
+    };
+    CHECK(OpOfCall() == 0xFF);
+
+    Env.SyscallHandler.ExecWritable = true;
+    CHECK(OpOfCall() == 0xE8);
+    Env.SyscallHandler.ExecWritable = false;
+
+    CHECK(OpOfCall(1) == 0xE8);
+
+    auto& State = Env.Thread->CurrentFrame->State;
+    State.Dr[0] = reinterpret_cast<uint64_t>(Env.CodeBuf) + 0x100;
+    State.Dr7 = 1;
+    CHECK(OpOfCall() == 0xE8);
+    // Without an enabled breakpoint, reserved bits don't matter.
+    State.Dr7 = 0x400;
+    CHECK(OpOfCall() == 0xFF);
+    State.Dr7 = 0;
   }
 
   SECTION("Does not fault when thunk or tail crosses into PROT_NONE guard page") {
