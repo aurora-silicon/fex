@@ -155,6 +155,13 @@ struct CallReturnNopTestEnv {
     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
   }
 
+  // For an address that can end up in the middle of a unit. Capture only knows units that start with their entry point.
+  uintptr_t CompileWithoutCapture(size_t Offset) {
+    const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
+    CTX->CompileRIPCount(Thread, GuestRIP, 0);
+    return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  }
+
   bool HasBlockAt(uint64_t GuestRIP) const {
     const auto* Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo();
     return std::any_of(Decoded->Blocks.begin(), Decoded->Blocks.end(),
@@ -474,7 +481,7 @@ TEST_CASE("CallReturnNopPadding - the cases of a switch join the multiblock once
   // Entering the last case translates the function again.
   REQUIRE(Env.CompileAt(0x020) != 0);
   CHECK_FALSE(Env.HasBlockAt(Base));
-  REQUIRE(Env.CompileAt(0x030) != 0);
+  REQUIRE(Env.CompileWithoutCapture(0x030) != 0);
   CHECK(Env.HasBlockAt(Base));
   for (const uint64_t Case : {0x020, 0x030}) {
     CHECK(Env.HasEntryPointAt(Base + Case));

@@ -921,6 +921,8 @@ enum OpKind : uint32_t {
   KIND_CONTEXT_STORE = 1U << 19,
   // AtomicConstantFoldPass: an atomic operation. This is for the whole function too.
   KIND_ATOMIC_FETCH = 1U << 20,
+  // PartialRegisterBfiElimination: an insert into a part of a register.
+  KIND_INSERT = 1U << 21,
 };
 
 // What the ops of a block say about it: the kinds that it has in the lower half, and in the upper half the kinds that come after an op that
@@ -943,6 +945,8 @@ constexpr BlockKinds FOLD_SHIFTED_ALU = Wanted(KIND_SHIFT_USER);
 constexpr BlockKinds FOLD_CARRY_INVERT = Wanted(KIND_COND_JUMP);
 // FoldBitwiseExtrAndBitfield makes bitfield extracts, which FoldSignExtendAndNarrowBfe then looks at.
 constexpr BlockKinds FOLD_BFE = KIND_BFE | FOLD_BITFIELD;
+// What PartialRegisterBfiElimination looks for. It runs next. The translator has noted the copies of registers.
+constexpr BlockKinds PARTIAL_REGISTERS = KIND_BFE | KIND_AND | KIND_INSERT | FOLD_BITFIELD;
 
 constexpr auto OpKinds = [] {
   std::array<BlockKinds, OP_LAST + 1> Ret {};
@@ -1008,6 +1012,7 @@ constexpr auto OpKinds = [] {
       KIND_SCALAR_ZERO_INSERT | KIND_SCALAR_INSERT);
   Are({OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM}, KIND_SCALAR_ZERO_INSERT);
   Are({OP_BFE, OP_SBFE}, KIND_BFE);
+  Are({OP_BFI, OP_BFXIL}, KIND_INSERT);
   Are({OP_SELECT, OP_NZCVSELECT}, KIND_SELECT);
   Are({OP_CONTEXTCLEAR, OP_STORECONTEXT, OP_STORECONTEXTPAIR}, KIND_CONTEXT_STORE);
   Are({OP_ATOMICFETCHADD, OP_ATOMICFETCHSUB, OP_ATOMICFETCHAND, OP_ATOMICFETCHCLR, OP_ATOMICFETCHOR, OP_ATOMICFETCHXOR, OP_ATOMICSWAP},
@@ -4408,6 +4413,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
   if constexpr (!kDryRun) {
     BlockCandidates[BlockIROp->ID] = Candidates;
+    BlockIROp->MayHavePartials = BlockIROp->OverwritesCopy || (Candidates & PARTIAL_REGISTERS) != 0;
   }
 
   // For the purposes of global propagation, the content of our progress doesn't

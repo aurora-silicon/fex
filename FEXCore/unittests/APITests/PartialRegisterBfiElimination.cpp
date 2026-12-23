@@ -260,6 +260,43 @@ TEST_CASE("PartialRegisterBfi - a copy goes away if the same region overwrites i
     CHECK(Result.Count(OP_STOREREGISTER) == 1);
     CHECK(Result.Count(OP_LOADREGISTER) == 1);
   }
+
+  SECTION("In front of an extension that stays") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      Ref Address = LoadGPR(IREmit, 3);
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+      IREmit._StoreMemGPR(OpSize::i64Bit, Address, Address);
+      StoreGPR(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, LoadGPR(IREmit, 4)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_LOADREGISTER) == 3);
+    CHECK(Result.Count(OP_BFE) == 1);
+  }
+
+  SECTION("With an extension that stays in between") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, LoadGPR(IREmit, 4)));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_LOADREGISTER) == 2);
+    CHECK(Result.Count(OP_BFE) == 1);
+  }
+}
+
+TEST_CASE("PartialRegisterBfi - an extension goes away if the stored value is that narrow already") {
+  const auto Result = RunPass([](IREmitter& IREmit) {
+    StoreGPR(IREmit, 1, IREmit._Lshr(OpSize::i32Bit, LoadGPR(IREmit, 0), IREmit._InlineConstant(24)));
+    StoreGPR(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, LoadGPR(IREmit, 1)));
+  });
+
+  CHECK(Result.Count(OP_BFE) == 0);
+  CHECK(Result.Count(OP_LSHR) == 1);
+  CHECK(Result.Count(OP_STOREREGISTER) == 2);
 }
 
 TEST_CASE("PartialRegisterBfi - a 32-bit copy only goes away if nothing reads its upper half") {
