@@ -507,6 +507,12 @@ private:
   void EnterNarrowBlock(uint32_t ID);
   bool IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint32_t Bits);
   static uint32_t GetZeroExtendedWidth(const IRListView& CurrentIR, const IROp_Header* Header);
+
+  // ProcessBlock: the marks of guest instructions, up to the next write of the carry, which say that the host carry is CF.
+  fextl::vector<IROp_GuestOpcode*> CarryMarks;
+  // Not inlined, because the loop in ProcessBlock is short of registers.
+  [[gnu::noinline]] void AddCarryMark(IROp_GuestOpcode* Mark);
+  [[gnu::noinline]] void UpdateCarryMarks(const IROp_Header* IROp, FlagInfo Info, bool Eliminated);
   [[gnu::always_inline]] void Touch(uint32_t ID, Ref Node);
   template<bool kDryRun>
   [[gnu::always_inline]] uint32_t Uses(IRListView& CurrentIR, Ref Node);
@@ -724,6 +730,8 @@ enum OpTrait : uint8_t {
   TRAIT_FLAGS = 1U << 5,
   // EliminateDeadCode: has to stay even if nothing uses the result.
   TRAIT_SIDE_EFFECTS = 1U << 6,
+  // ProcessBlock: says in which form the carry is. That only matters if HasPlainCarry is set for the block.
+  TRAIT_CARRY_MARK = 1U << 7,
 };
 
 // Strict non-faulting ops across which a register store that nothing reads can be eliminated.
@@ -875,6 +883,7 @@ constexpr auto OpTraits = [] {
   for (auto Op : {OP_STORECONTEXT, OP_STORECONTEXTPAIR, OP_CONTEXTCLEAR, OP_STORECONTEXTINDEXED}) {
     Ret[Op] |= TRAIT_YMM_HIGH;
   }
+  Ret[OP_GUESTOPCODE] |= TRAIT_CARRY_MARK;
   return Ret;
 }();
 
@@ -1179,6 +1188,26 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
   }
 
   FEX_UNREACHABLE;
+}
+
+void DeadFlagCalculationEliminination::AddCarryMark(IROp_GuestOpcode* Mark) {
+  CarryMarks.push_back(Mark);
+}
+
+// Called for a write of the carry in front of the CarryMarks, after its unread flags are removed. If it doesn't write the carry anymore,
+// the host carry at the marks is an older one, which usually is the inverse of CF. Nothing reads CF there, but a signal handler can see it.
+void DeadFlagCalculationEliminination::UpdateCarryMarks(const IROp_Header* IROp, FlagInfo Info, bool Eliminated) {
+  // Undefined flags leave the host carry as it is.
+  if (IROp->Op == OP_INVALIDATEFLAGS) {
+    return;
+  }
+
+  if (Eliminated || IROp->Op == Info.Replacement()) {
+    for (auto Mark : CarryMarks) {
+      Mark->CarryInverted = true;
+    }
+  }
+  CarryMarks.clear();
 }
 
 // General purpose dead code elimination. Returns whether flag handling should
@@ -4253,6 +4282,9 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   Ref LastKeptAPFLG = nullptr;
   uint32_t LastKeptAPFLGLivePA = 0;
 
+  CarryMarks.clear();
+  const uint8_t FlagTraits = TRAIT_FLAGS | TRAIT_ADD_SUB | (!kDryRun && BlockIROp->HasPlainCarry ? TRAIT_CARRY_MARK : 0);
+
   // About the ops that stay
   BlockKinds Candidates = 0;
 
@@ -4268,7 +4300,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
     // which can extract PF or AF from a LoadNZCV.
     const uint8_t Traits = OpTraits[IROp->Op];
     bool Eliminated = EliminateDeadCode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp, Traits);
-    if (!Eliminated && ((Traits & (TRAIT_FLAGS | TRAIT_ADD_SUB)) || (kSolve && (IROp->Op == OP_BFE || IROp->Op == OP_SBFE)))) {
+    if (!Eliminated && ((Traits & FlagTraits) || (kSolve && (IROp->Op == OP_BFE || IROp->Op == OP_SBFE)))) {
       // Optimiation algorithm: For each flag written...
       //
       //  If the flag has a later read (per FlagsRead), remove the flag from
@@ -4425,6 +4457,12 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           }
         }
 
+        if constexpr (!kDryRun) {
+          if ((Info.Write() & FLAG_C) && !CarryMarks.empty()) [[unlikely]] {
+            UpdateCarryMarks(IROp, Info, Eliminated);
+          }
+        }
+
         FlagsRead &= ~Info.Write();
 
         // If we eliminated the instruction, we eliminate its read too. This
@@ -4441,6 +4479,10 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
           if (IROp->Op == OP_ADD && (Candidates & KIND_SHIFT_USER) && IsAddToItself(CurrentIR, IROp)) {
             Candidates |= FOLD_SHIFTED_ALU;
+          }
+        } else if (IROp->Op == OP_GUESTOPCODE) {
+          if (auto Mark = IROp->CW<IR::IROp_GuestOpcode>(); !Mark->CarryInverted) {
+            AddCarryMark(Mark);
           }
         }
       }

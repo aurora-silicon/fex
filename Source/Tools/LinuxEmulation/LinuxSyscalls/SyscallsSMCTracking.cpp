@@ -619,6 +619,11 @@ FEXCore::HLE::ExecutableRangeInfo SyscallHandler::QueryGuestExecutableRange(FEXC
   return ClipToInlineSMCIntervalsLocked(Address, Range);
 }
 
+bool SyscallHandler::IsGuestAddressMapped(uint64_t Address) {
+  auto lk = FEXCore::MaskSignalsAndLockMutex<std::shared_lock>(VMATracking.Mutex);
+  return VMATracking.FindVMAEntry(Address) != VMATracking.VMAs.end();
+}
+
 struct ReadELFHeadersResult {
   fextl::vector<Elf64_Phdr> ProgramHeaders;
   fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations;

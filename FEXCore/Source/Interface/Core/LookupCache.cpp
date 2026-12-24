@@ -184,7 +184,8 @@ void LookupCache::ClearL1Table(L1Set* Sets, size_t NumSets) {
     for (auto& Way : Sets[i].Ways) {
       // Most of a large table was never used. Writing to it would allocate its memory.
       if (Way.GuestCode) {
-        Way.GuestCode = 0;
+        // As in DropCacheEntry, so that nothing finds the entry with the address 0
+        Way.GuestCode = i == 0 ? 1 : 0;
       }
     }
   }

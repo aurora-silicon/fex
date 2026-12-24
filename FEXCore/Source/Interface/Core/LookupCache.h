@@ -1101,10 +1101,12 @@ public:
 private:
   void DropCacheEntry(uint64_t Address) {
     // Do 2-way L1
-    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
+    const auto L1Index = HashL1Index(Address) & L1PointerMask;
+    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[L1Index];
     for (auto& Way : L1Bucket.Ways) {
       if (Way.GuestCode == Address) {
-        Way.GuestCode = 0;
+        // Nothing finds an entry with the address of another set. 0 belongs in the first one and 1 in the second.
+        Way.GuestCode = L1Index == 0 ? 1 : 0;
         // Leave Way.HostCode as is, so that concurrent lookups won't read a null pointer
         // This is a soft guarantee for cross thread invalidation, as atomics are not used
         // and it hasn't been thoroughly tested

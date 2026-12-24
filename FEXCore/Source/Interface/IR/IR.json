@@ -171,7 +171,7 @@
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
-      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, u32:$GuestEntryOffset{0}, i1:$ReturnTarget{false}, i1:$OverwritesCopy{false}, i1:$MayHavePartials{true}": {
+      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, u32:$GuestEntryOffset{0}, i1:$ReturnTarget{false}, i1:$OverwritesCopy{false}, i1:$MayHavePartials{true}, i1:$HasPlainCarry{false}": {
         "SwitchGen": false,
         "RAOverride": "0",
         "JITDispatchOverride": "NoOp"
@@ -196,7 +196,7 @@
 
       "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}": {
         "Desc": ["Marks the beginning of a guest opcode. It is repeated in the middle of one where CarryInverted changes",
-                 "CarryInverted: The host carry is the inverse of CF, if CF is still needed",
+                 "CarryInverted: The host carry is the inverse of CF. If CF isn't needed anymore, the host carry can be an older one",
                  "PendingState: Earlier instructions changed guest state that only the end of the block stores, like x87 registers. The JIT clears",
                  "this if a later instruction can store to memory before the next interrupt check",
                  "LeaveAtOnce: If the instruction changes code, the block has to be left at once. PendingState is never set then"

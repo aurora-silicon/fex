@@ -82,6 +82,17 @@ static void ProtectPage() {
     CHECK(CarryAtFault == Expected);                                                      \
   } while (0)
 
+// Nothing reads the carry of Code, so it isn't calculated. It's the same as the one before, and that is what the handler has to see.
+#define CHECK_UNREAD_CARRY(Expected, Before, Code)                                                \
+  do {                                                                                            \
+    INFO(Before Code);                                                                            \
+    HandlerAction = Action::Return;                                                               \
+    CHECK(RUN(Before "setc dl;" Code, "mov ecx, [" SI "]; xor ecx, ecx;") == 0);                  \
+    CHECK(CarryAtFault == Expected);                                                              \
+    CHECK(RUN(Before "setc dl;" Code "nop;", "mov [" SI "], ecx; mov ecx, 1; cmp ecx, 2;") == 1); \
+    CHECK(CarryAtFault == Expected);                                                              \
+  } while (0)
+
 TEST_CASE("Signals: carry flag in the frame of a fault") {
   void* Pages = mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   REQUIRE(Pages != MAP_FAILED);
@@ -107,6 +118,14 @@ TEST_CASE("Signals: carry flag in the frame of a fault") {
   CHECK_CARRY(1, "stc; inc eax;");
   CHECK_CARRY(1, "add eax, -1; adc eax, -1;");
   CHECK_CARRY(0, "add eax, -1; cmc;");
+
+  CHECK_UNREAD_CARRY(1, "cmp ecx, 1;", "add eax, -1;");
+  CHECK_UNREAD_CARRY(0, "cmp ecx, 0;", "add eax, 1;");
+  CHECK_UNREAD_CARRY(0, "cmp ecx, 0;", "and eax, 4;");
+  CHECK_UNREAD_CARRY(0, "cmp ecx, 0;", "test al, al;");
+  // The carry of the first ADD is read and stays, whether it was read before or after the fault.
+  CHECK_UNREAD_CARRY(1, "add eax, -1;", "");
+  CHECK_UNREAD_CARRY(0, "add eax, 1;", "");
 
   munmap(Pages, PageSize);
 }

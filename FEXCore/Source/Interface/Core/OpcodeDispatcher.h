@@ -1526,6 +1526,9 @@ private:
     const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
     CurrentHeader->HasPendingState |= PendingState;
     GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce).first;
+    if (!CFInverted) {
+      CurrentCodeBlock->Op(DualListData.DataBegin())->CW<IROp_CodeBlock>()->HasPlainCarry = true;
+    }
   }
 
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
