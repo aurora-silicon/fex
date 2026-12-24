@@ -519,6 +519,23 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
 
   BlockSetRIP = true;
 
+  if (Op->Src[0].IsLiteralLiveSMC()) {
+    const auto ConstantPC = GetRelocatedPC(Op);
+    const uint64_t NextRIP = Op->PC + Op->InstSize;
+    const uint64_t FieldAddr = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+    Ref Rel32 = _LoadMemGPRAutoTSO(OpSize::i32Bit, Constant(FieldAddr), OpSize::i8Bit);
+    Ref Target = Add(GPRSize, Constant(NextRIP), _Sbfe(GPRSize, 32, 0, Rel32));
+    Push(GPRSize, ConstantPC);
+    ExitFunction(Target, BranchHint::Call, ConstantPC, [&]() {
+      auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
+      if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
+        return CallReturnJumpTarget->second.BlockEntry;
+      }
+      return InvalidNode;
+    }());
+    return;
+  }
+
   // Call instruction only uses up to 32-bit signed displacement
   const int64_t TargetOffset = Op->Src[0].Literal();
 
@@ -891,6 +908,16 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
   CalculateDeferredFlags();
 
   BlockSetRIP = true;
+
+  if (Op->Src[0].IsLiteralLiveSMC()) {
+    const auto GPRSize = GetGPROpSize();
+    const uint64_t NextRIP = Op->PC + Op->InstSize;
+    const uint64_t FieldAddr = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+    Ref Rel32 = _LoadMemGPRAutoTSO(OpSize::i32Bit, Constant(FieldAddr), OpSize::i8Bit);
+    Ref Target = Add(GPRSize, Constant(NextRIP), _Sbfe(GPRSize, 32, 0, Rel32));
+    ExitFunction(Target);
+    return;
+  }
 
   // Jump instruction only uses up to 32-bit signed displacement
   int64_t TargetOffset = Op->Src[0].Literal();
@@ -4916,6 +4943,11 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::De
       // zero extend
       const uint64_t Width = Operand.Data.Literal.Size * 8;
       return Constant(Width == 64 ? Operand.Literal() : Operand.Literal() & ((1ULL << Width) - 1));
+    }
+    if (Operand.IsLiteralLiveSMC()) {
+      const uint64_t FieldAddr = Op->PC + Operand.Data.LiteralPatchable.FieldOffset;
+      const auto LoadSize = Operand.Data.LiteralPatchable.Width == 8 ? OpSize::i64Bit : OpSize::i32Bit;
+      return _LoadMemGPRAutoTSO(LoadSize, Constant(FieldAddr), OpSize::i8Bit);
     }
   }
 

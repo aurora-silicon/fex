@@ -346,6 +346,20 @@ namespace CPU {
     }
   }
 
+  void CPUBackend::LeaveRetiredCodeBuffer() {
+    if (!CurrentCodeBuffer) {
+      return;
+    }
+    if (CurrentCodeBuffer->Retired) [[unlikely]] {
+      UpdateCodeBuffer();
+    } else if (SharedCodeBuffers.GetLatestRawPtr() != CurrentCodeBuffer.get()) [[unlikely]] {
+      if (auto Latest = SharedCodeBuffers.GetLatestSharedIfAllocated();
+          Latest && Latest != CurrentCodeBuffer && Latest->LookupCache->CarryPending.load(std::memory_order_acquire) == 0) {
+        UpdateCodeBuffer();
+      }
+    }
+  }
+
   bool CPUBackend::IsAddressInCurrentCodeBuffer(uintptr_t Address) const {
     return CurrentCodeBuffer && CheckCodeBuffer(*CurrentCodeBuffer, Address);
   }

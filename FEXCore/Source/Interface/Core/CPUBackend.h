@@ -193,13 +193,15 @@ namespace CPU {
     // Requires CodeInvalidationMutex to be held.
     void UpdateCodeBuffer();
 
-    // Moves this thread to the newest generation if its current one was retired, so that it looks code up where the newest one has
-    // it (including what RetireOldCodeBuffers carried over) instead of copying or compiling it again. Requires CodeInvalidationMutex
-    // to be held.
-    void LeaveRetiredCodeBuffer() {
-      if (CurrentCodeBuffer->Retired) {
-        UpdateCodeBuffer();
-      }
+    // Moves this thread to the newest generation if its current one was retired, OR once a newer
+    // generation has finished carrying surviving blocks (CarryPending == 0), so that it looks code
+    // up where the newest one has it instead of copying or compiling it again.
+    // Requires CodeInvalidationMutex to be held.
+    void LeaveRetiredCodeBuffer();
+
+    [[nodiscard]]
+    fextl::shared_ptr<CodeBuffer> GetCurrentCodeBuffer() const {
+      return CurrentCodeBuffer;
     }
 
     // Lets go of all code buffers that this thread doesn't need when it runs no code. Requires CodeInvalidationMutex to be held.

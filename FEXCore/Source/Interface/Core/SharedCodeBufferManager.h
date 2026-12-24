@@ -282,6 +282,18 @@ public:
     return Latest.get();
   }
 
+  // Lifetime-safe shared_ptr variant for callers without exclusive CodeInvalidationMutex.
+  fextl::shared_ptr<CodeBuffer> GetLatestSharedIfAllocated() const {
+    std::scoped_lock lk {LatestMutex};
+    return Latest;
+  }
+
+  // Lock-free pointer identity snapshot for fast equality checks against a thread's CurrentCodeBuffer.
+  // Never dereference the returned pointer; call GetLatestSharedIfAllocated() if it differs.
+  const CodeBuffer* GetLatestRawPtr() const {
+    return LatestRawPtr.load(std::memory_order_acquire);
+  }
+
 #ifndef _WIN32
   void LockBeforeFork();
   void UnlockAfterFork(bool Child);
@@ -290,6 +302,7 @@ public:
 private:
   mutable FEXCore::ForkableUniqueMutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
+  std::atomic<const CodeBuffer*> LatestRawPtr {nullptr};
   fextl::vector<fextl::shared_ptr<CodeBuffer>> Replaced;
 
   fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size, std::unique_lock<FEXCore::ForkableUniqueMutex>& lk);

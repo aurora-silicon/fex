@@ -173,7 +173,11 @@ public:
   void NotifyWritten(TrackerT& Tracker, uint64_t Address, uint64_t Size) {
     if (Tracker.IntersectsExecutable(Address, Size)) {
       std::scoped_lock Lock(ThreadMutex);
-      Tracker.InvalidateAlignedInterval(Address, Size, false);
+      if constexpr (requires { Tracker.InvalidateDataWriteInterval(Address, Size); }) {
+        Tracker.InvalidateDataWriteInterval(Address, Size);
+      } else {
+        Tracker.InvalidateAlignedInterval(Address, Size, false);
+      }
     }
   }
 

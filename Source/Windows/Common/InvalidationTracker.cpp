@@ -142,23 +142,47 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
   const bool NeedsInvalidate = [&]() {
     std::unique_lock Lock(IntervalsLock);
 
-    // Pure non-writable executable -> non-writable executable no-ops (e.g. RX -> RX)
-    // cannot have been written to, cannot untrap an RWX page, and cannot have cached
-    // NOEXEC stubs, so skip acquiring CodeInvalidationMutex exclusively.
+    // Fast paths avoiding exclusive CodeInvalidationMutex + full-range invalidation:
+    // 1. Pure RX -> RX no-ops cannot have been written to, cannot untrap RWX, and cannot hold NOEXEC stubs.
+    // 2. When inline SMC checks are active and ProtInterval is already fully covered by
+    //    (RWXIntervals ∩ InlineSMCIntervals) with no RefusedIntervals:
+    //    - RWX -> RWX no-ops (matching DEP state) change nothing; every block already runs ValidateCode.
+    //    - RWX -> RX transitions only tighten permissions; every block compiled while RWX already runs
+    //      ValidateCode, so any pre-transition write is caught inline on execution without a full-page wipe.
     const bool HasExec = ProtHasExec(Prot);
     const bool EffectiveExec = IsExecutableProtLocked(Prot);
     const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
-    if (EffectiveExec && !EffectiveRWX) {
-      const auto XQuery = XIntervals.Query(ProtInterval.Offset);
-      if (XQuery.Enclosed && XQuery.Interval.End >= ProtInterval.End && !RWXIntervals.Intersect(ProtInterval)) {
-        const bool WantDEPPromoted = DEPDisabled && !HasExec;
-        const bool DEPMatch = WantDEPPromoted ? ([&]() {
+    if (EffectiveExec) {
+      const bool WantDEPPromoted = DEPDisabled && !HasExec;
+      const auto DEPMatch = [&]() {
+        if (WantDEPPromoted) {
           const auto DEPQuery = DEPPromotedIntervals.Query(ProtInterval.Offset);
           return DEPQuery.Enclosed && DEPQuery.Interval.End >= ProtInterval.End;
-        }()) :
-                                                !DEPPromotedIntervals.Intersect(ProtInterval);
-        if (DEPMatch) {
+        }
+        return !DEPPromotedIntervals.Intersect(ProtInterval);
+      };
+
+      if (!EffectiveRWX) {
+        const auto XQuery = XIntervals.Query(ProtInterval.Offset);
+        if (XQuery.Enclosed && XQuery.Interval.End >= ProtInterval.End && !RWXIntervals.Intersect(ProtInterval) && DEPMatch()) {
           return false;
+        }
+      }
+
+      if (!SMCDetectionDisabled && !RefusedIntervals.Intersect(ProtInterval)) {
+        const auto RWXQuery = RWXIntervals.Query(ProtInterval.Offset);
+        if (RWXQuery.Enclosed && RWXQuery.Interval.End >= ProtInterval.End) {
+          const auto InlineQuery = InlineSMCIntervals.Query(ProtInterval.Offset);
+          if (InlineQuery.Enclosed && InlineQuery.Interval.End >= ProtInterval.End) {
+            if (EffectiveRWX) {
+              if (DEPMatch()) {
+                return false;
+              }
+            } else {
+              InsertIfExecutableLocked(ProtInterval, Prot);
+              return false;
+            }
+          }
         }
       }
     }
@@ -407,6 +431,89 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
   InvalidateIntervalInternalLocked(Range.Offset, Range.End - Range.Offset);
 }
 
+void InvalidationTracker::InvalidateDataWriteInterval(uint64_t Address, uint64_t Size) {
+  const auto Range = FEXCore::WinInvalidation::AlignNullWildcardPageRange(Address, Size);
+  if (Range.Offset == Range.End) {
+    return;
+  }
+
+  if (Address == 0) {
+    InvalidateAlignedInterval(Address, Size, false);
+    return;
+  }
+
+  // Fast path: if the entire flushed/written range is already in (RWXIntervals ∩ InlineSMCIntervals)
+  // with inline SMC active and no refused pages, every compiled block on these pages already runs
+  // ValidateCode on entry. Skip CodeInvalidationMutex, full-page wipes, and 149-thread CallRetStack flushes.
+  {
+    std::shared_lock ILock(IntervalsLock);
+    if (!SMCDetectionDisabled && !RefusedIntervals.Intersect(Range)) {
+      const auto RWXQuery = RWXIntervals.Query(Range.Offset);
+      if (RWXQuery.Enclosed && RWXQuery.Interval.End >= Range.End) {
+        const auto InlineQuery = InlineSMCIntervals.Query(Range.Offset);
+        if (InlineQuery.Enclosed && InlineQuery.Interval.End >= Range.End) {
+          return;
+        }
+      }
+    }
+  }
+
+  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+
+  fextl::vector<FEXCore::IntervalList<uint64_t>::Interval> NonInlineSubranges;
+  bool SkipInline = false;
+  {
+    std::shared_lock ILock(IntervalsLock);
+    SkipInline = !SMCDetectionDisabled && !RefusedIntervals.Intersect(Range);
+    for (uint64_t Cur = Range.Offset; Cur < Range.End;) {
+      const auto Sub =
+        FEXCore::WinInvalidation::NextNonInlineInvalidationSubrange(Cur, Range.End, SkipInline, RWXIntervals, InlineSMCIntervals);
+      if (Sub.End <= Sub.Start) {
+        break;
+      }
+      if (!Sub.Skip) {
+        NonInlineSubranges.emplace_back(Sub.Start, Sub.End);
+      }
+      Cur = Sub.End;
+    }
+  }
+
+  if (NonInlineSubranges.empty()) {
+    return;
+  }
+
+  static constexpr uint64_t MAX_PROMOTE_FLUSH_BYTES = 16 * FEXCore::Utils::FEX_PAGE_SIZE;
+  fextl::vector<FEXCore::IntervalList<uint64_t>::Interval> InvalidatedSubranges;
+  for (const auto& Sub : NonInlineSubranges) {
+    if (InvalidateIntervalInternalLocked(Sub.Offset, Sub.End - Sub.Offset) && (Sub.End - Sub.Offset) <= MAX_PROMOTE_FLUSH_BYTES) {
+      InvalidatedSubranges.push_back(Sub);
+    }
+  }
+
+  // Promote frequently-flushed small RWX ranges to InlineSMCIntervals so subsequent
+  // FlushInstructionCache / NotifyMemoryDirty calls hit the lockless fast path above.
+  if (!InvalidatedSubranges.empty()) {
+    std::unique_lock ILock(IntervalsLock);
+    if (!SMCDetectionDisabled) {
+      const uint64_t NowTicks = GetSMCFaultClockTicks();
+      const uint64_t WindowTicks = GetSMCFaultWindowTicks();
+      for (const auto& Sub : InvalidatedSubranges) {
+        for (uint64_t PageBase = Sub.Offset; PageBase < Sub.End; PageBase += FEXCore::Utils::FEX_PAGE_SIZE) {
+          if (RWXIntervals.Query(PageBase).Enclosed && !InlineSMCIntervals.Query(PageBase).Enclosed &&
+              SMCFaultTracker.RecordFault(PageBase, NowTicks, WindowTicks)) {
+            InlineSMCIntervals.Insert({PageBase, PageBase + FEXCore::Utils::FEX_PAGE_SIZE});
+            const ULONG UntrapProt = GetUntrapProt(PageBase);
+            ULONG TmpProt;
+            void* TmpAddress = reinterpret_cast<void*>(PageBase);
+            SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
+            NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt);
+          }
+        }
+      }
+    }
+  }
+}
+
 void InvalidationTracker::InvalidateBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
                                           uint64_t HostBlockBegin) {
   std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
@@ -422,13 +529,13 @@ void InvalidationTracker::InvalidateBlock(FEXCore::Core::InternalThreadState* Ca
         DroppedPages.push_back(FailingRIP >> 12);
       }
     }
+    if (CallingThread) {
+      CTX.InvalidateThreadCachedBlock(CallingThread, DroppedEntries, DroppedPages, true);
+    }
+    return;
   }
   for (auto Thread : Threads) {
-    const bool ForceDropL1L2 = !Invalidated || Thread.second == CallingThread;
-    CTX.InvalidateThreadCachedBlock(Thread.second, DroppedEntries, DroppedPages, ForceDropL1L2);
-  }
-  if (Invalidated) {
-    CTX.CountCodeDrop();
+    CTX.InvalidateThreadCachedBlock(Thread.second, DroppedEntries, DroppedPages, Thread.second == CallingThread);
   }
 }
 
@@ -458,14 +565,18 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
     const uint64_t FaultBase = FaultAddress & FEXCore::Utils::FEX_PAGE_MASK;
     std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
 
+    bool AlreadyInlineSMC = false;
     {
       std::shared_lock ILock(IntervalsLock);
       if (!RWXIntervals.Query(FaultAddress).Enclosed) {
         return false;
       }
+      AlreadyInlineSMC = !SMCDetectionDisabled && InlineSMCIntervals.Query(FaultBase).Enclosed;
     }
 
-    const bool Invalidated = InvalidateIntervalInternalLocked(FaultBase, FEXCore::Utils::FEX_PAGE_SIZE);
+    // If another thread already promoted and untrapped FaultBase while our fault was in flight,
+    // every compiled block on FaultBase already runs inline ValidateCode: skip wiping them.
+    const bool Invalidated = AlreadyInlineSMC ? false : InvalidateIntervalInternalLocked(FaultBase, FEXCore::Utils::FEX_PAGE_SIZE);
 
     {
       std::unique_lock ILock(IntervalsLock);

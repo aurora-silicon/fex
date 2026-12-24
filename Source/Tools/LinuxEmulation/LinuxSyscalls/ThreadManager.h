@@ -337,18 +337,18 @@ public:
           DroppedPages.push_back(FailingRIP >> 12);
         }
       }
+      if (CallingThread) {
+        CTX->InvalidateThreadCachedBlock(CallingThread, DroppedEntries, DroppedPages, true);
+      }
+      return;
     }
     for (auto& Thread : Threads) {
-      const bool ForceDropL1L2 = !Invalidated || Thread->Thread == CallingThread;
-      CTX->InvalidateThreadCachedBlock(Thread->Thread, DroppedEntries, DroppedPages, ForceDropL1L2);
+      CTX->InvalidateThreadCachedBlock(Thread->Thread, DroppedEntries, DroppedPages, Thread->Thread == CallingThread);
     }
     for (auto& Parked : ParkedThreads) {
       if (Parked.Thread) {
-        CTX->InvalidateThreadCachedBlock(Parked.Thread, DroppedEntries, DroppedPages, !Invalidated);
+        CTX->InvalidateThreadCachedBlock(Parked.Thread, DroppedEntries, DroppedPages, false);
       }
-    }
-    if (Invalidated) {
-      CTX->CountCodeDrop();
     }
   }
 

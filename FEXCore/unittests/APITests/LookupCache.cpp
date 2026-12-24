@@ -3,6 +3,7 @@
 
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
+#include "Utils/crc32.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/HostFeatures.h>
@@ -579,6 +580,144 @@ TEST_CASE("LookupCache - single-block invalidation preserves sibling blocks on t
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("LookupCache - stale HostBlockBegin does not invalidate a newer replacement block") {
+  FEXCore::GuestToHostMap Map;
+  constexpr uint64_t Page = 0x0600'0000ULL;
+  constexpr uint64_t EntryRIP = Page + 0x40;
+  constexpr uint64_t OldBegin = 0x8100'0000ULL;
+  constexpr uint64_t NewBegin = 0x8200'0000ULL;
+
+  FEXCore::Context::ExitFunctionLinkData LinkNew {.GuestRIP = 0};
+  const auto CountDelinker = +[](FEXCore::Context::ExitFunctionLinkData* Data, bool) -> void* {
+    ++Data->GuestRIP;
+    return nullptr;
+  };
+
+  {
+    auto WLk = Map.AcquireWriteLock();
+    const std::array<uint64_t, 1> Entries {EntryRIP};
+    const std::array<uint64_t, 1> Pages {Page};
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(EntryRIP, Pages, reinterpret_cast<void*>(NewBegin), WLk, NewBegin);
+    Map.AddBlockRecord(NewBegin, 0x40, Entries, WLk);
+    Map.AddBlockLink(EntryRIP, &LinkNew, CountDelinker, WLk);
+  }
+
+  // A stale thread failing on OldBegin must NOT destroy NewBegin or sever NewBegin's links.
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  CHECK_FALSE(Map.InvalidateBlock(EntryRIP, EntryRIP, DroppedEntries, DroppedPages, OldBegin));
+  CHECK(DroppedEntries.empty());
+  CHECK(LinkNew.GuestRIP == 0);
+  {
+    auto RLk = Map.AcquireReadLock();
+    const auto* Active = Map.FindBlock(EntryRIP, RLk);
+    REQUIRE(Active != nullptr);
+    CHECK(Active->BlockBegin == NewBegin);
+    CHECK(Active->HostCode == NewBegin);
+  }
+
+  // Invalidating with the matching NewBegin succeeds and severs its links.
+  CHECK(Map.InvalidateBlock(EntryRIP, EntryRIP, DroppedEntries, DroppedPages, NewBegin));
+  CHECK(LinkNew.GuestRIP == 1);
+  {
+    auto RLk = Map.AcquireReadLock();
+    CHECK(Map.FindBlock(EntryRIP, RLk) == nullptr);
+  }
+}
+
+TEST_CASE("LookupCache - SMCVariant parks on InvalidateBlock, reactivates on matching bytes, and purges on InvalidateRange") {
+  void* GuestMem = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(GuestMem != MAP_FAILED);
+
+  auto* Code = static_cast<uint8_t*>(GuestMem);
+  const uint64_t Page = reinterpret_cast<uint64_t>(GuestMem);
+  const uint64_t EntryRIP = Page + 0x20;
+  constexpr uint64_t HostA = 0x9100'0000ULL;
+  constexpr uint64_t HostB = 0x9200'0000ULL;
+
+  const std::array<uint8_t, 4> BytesA {0xB8, 0x01, 0x00, 0x00};
+  const std::array<uint8_t, 4> BytesB {0xB8, 0x02, 0x00, 0x00};
+  const uint32_t CrcA = FEXCore::Utils::crc32(BytesA.data(), BytesA.size());
+  const uint32_t CrcB = FEXCore::Utils::crc32(BytesB.data(), BytesB.size());
+
+  FEXCore::GuestToHostMap Map;
+  const std::array<uint64_t, 1> Entries {EntryRIP};
+  const std::array<uint64_t, 1> Pages {Page};
+
+  // Register Variant A and invalidate it via InvalidateBlock -> parks HostA in SMCVariants.
+  std::memcpy(Code + 0x20, BytesA.data(), BytesA.size());
+  {
+    auto WLk = Map.AcquireWriteLock();
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(EntryRIP, Pages, reinterpret_cast<void*>(HostA), WLk, HostA);
+    Map.AddBlockRecord(HostA, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New, EntryRIP, {{0, 4, CrcA}});
+  }
+
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  CHECK(Map.InvalidateBlock(EntryRIP, EntryRIP, DroppedEntries, DroppedPages, HostA));
+  CHECK(Map.SMCVariants.contains(EntryRIP));
+  CHECK(Map.TotalSMCVariants == 1);
+
+  // Register Variant B as active.
+  std::memcpy(Code + 0x20, BytesB.data(), BytesB.size());
+  {
+    auto WLk = Map.AcquireWriteLock();
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(EntryRIP, Pages, reinterpret_cast<void*>(HostB), WLk, HostB);
+    Map.AddBlockRecord(HostB, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New, EntryRIP, {{0, 4, CrcB}});
+  }
+
+  // Flip guest bytes back to BytesA -> TryActivateSMCVariantLocked restores HostA and parks HostB!
+  std::memcpy(Code + 0x20, BytesA.data(), BytesA.size());
+  fextl::vector<std::pair<uint64_t, uint64_t>> OutEntries;
+  fextl::vector<uint64_t> OutPages;
+  {
+    auto WLk = Map.AcquireWriteLock();
+    CHECK(Map.TryActivateSMCVariantLocked(EntryRIP, EntryRIP, HostB, true, WLk, OutEntries, OutPages));
+    REQUIRE(OutEntries.size() == 1);
+    CHECK(OutEntries[0].first == EntryRIP);
+    CHECK(OutEntries[0].second == HostA);
+    const auto ActiveIt = Map.BlockList.find(EntryRIP);
+    REQUIRE(ActiveIt != Map.BlockList.end());
+    CHECK(ActiveIt->second.BlockBegin == HostA);
+  }
+  // HostB is now parked in SMCVariants.
+  CHECK(Map.SMCVariants.contains(EntryRIP));
+  CHECK(Map.TotalSMCVariants == 1);
+
+  // InvalidateRange purges BOTH active blocks and parked SMCVariants + mutation tracking for Page.
+  CHECK(Map.InvalidateRange(Page, 0x1000));
+  CHECK(Map.SMCVariants.empty());
+  CHECK(Map.SMCVariantCodePages.empty());
+  CHECK(Map.TotalSMCVariants == 0);
+  CHECK_FALSE(Map.IsHotMutatedSMCRIP(EntryRIP));
+
+  munmap(GuestMem, 4096);
+}
+
+TEST_CASE("LookupCache - WaitForCarryDone wakes promptly on ClearCarryPending") {
+  FEXCore::GuestToHostMap Map;
+  Map.CarryPending.store(1, std::memory_order_release);
+
+  std::atomic<bool> Woke {false};
+  std::latch Started {1};
+  std::thread Waiter([&]() {
+    Started.count_down();
+    Map.WaitForCarryDone(2000);
+    Woke.store(true, std::memory_order_release);
+  });
+
+  Started.wait();
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  CHECK_FALSE(Woke.load(std::memory_order_acquire));
+  Map.ClearCarryPending();
+  Waiter.join();
+  CHECK(Woke.load(std::memory_order_acquire));
+  CHECK(Map.CarryPending.load(std::memory_order_acquire) == 0);
+}
+
 TEST_CASE("GuestToHostMap - multi-page InvalidateBlock records other pages in RetiredCodePages") {
   FEXCore::GuestToHostMap Map;
 
@@ -653,5 +792,278 @@ TEST_CASE("GuestToHostMap - multi-page InvalidateBlock records other pages in Re
   }
   CHECK(Map.InvalidateRange(Page5, 0x1000));
   CHECK_FALSE(Map.InvalidateRange(Page5, 0x1000));
+}
 
+TEST_CASE("LookupCache - SMC Bloom filters, deferred ICache flushes, and diff-only CodePages activation") {
+  FEXCore::GuestToHostMap Map;
+  constexpr uint64_t Page = 0x5100'0000ULL;
+  constexpr uint64_t EntryRIP = Page + 0x40;
+  constexpr uint64_t SiblingRIP = Page + 0x200;
+  constexpr uint64_t HostA = 0x9100'0000ULL;
+  constexpr uint64_t HostB = 0x9200'0000ULL;
+  constexpr uint64_t HostSib = 0x9300'0000ULL;
+
+  // Empty map: both lock-free Bloom pre-filters immediately reject without taking Map.Lock.
+  CHECK_FALSE(Map.MayHaveSMCVariant(EntryRIP));
+  CHECK_FALSE(Map.MayBeHotMutatedSMCRIP(EntryRIP));
+
+  FEXCore::Context::ExitFunctionLinkData LinkB {.GuestRIP = 0};
+  uint64_t FlushedNowCount = 0;
+  static uint64_t* GFlushedNowCount = nullptr;
+  GFlushedNowCount = &FlushedNowCount;
+  const auto RecordDelinker = +[](FEXCore::Context::ExitFunctionLinkData* Data, bool FlushNow) -> void* {
+    ++Data->GuestRIP;
+    if (FlushNow) {
+      ++(*GFlushedNowCount);
+    }
+    return reinterpret_cast<void*>(0xDEAD'BEE0ULL);
+  };
+
+  {
+    auto WLk = Map.AcquireWriteLock();
+    const std::array<uint64_t, 1> Pages {Page};
+    const std::array<uint64_t, 1> SibEntries {SiblingRIP};
+    Map.AddBlockExecutableRange(SibEntries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(SiblingRIP, Pages, reinterpret_cast<void*>(HostSib), WLk, HostSib);
+    Map.AddBlockRecord(HostSib, 0x20, SibEntries, WLk);
+
+    const std::array<uint64_t, 1> Entries {EntryRIP};
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(EntryRIP, Pages, reinterpret_cast<void*>(HostA), WLk, HostA);
+    Map.AddBlockRecord(HostA, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New, EntryRIP, {{0, 3, 0x1234}}, false);
+  }
+
+  // Park HostA via InvalidateBlock -> SMCVariant Bloom turns on.
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  CHECK(Map.InvalidateBlock(EntryRIP, EntryRIP, DroppedEntries, DroppedPages, HostA));
+  CHECK(Map.MayHaveSMCVariant(EntryRIP));
+  CHECK_FALSE(Map.MayBeHotMutatedSMCRIP(EntryRIP));
+
+  // Install HostB with an incoming link so activation of HostA must sever LinkB and defer ICache flush.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    const std::array<uint64_t, 1> Pages {Page};
+    const std::array<uint64_t, 1> Entries {EntryRIP};
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(EntryRIP, Pages, reinterpret_cast<void*>(HostB), WLk, HostB);
+    Map.AddBlockRecord(HostB, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New, EntryRIP, {{0, 3, 0x5678}}, false);
+    Map.AddBlockLink(EntryRIP, &LinkB, RecordDelinker, WLk);
+
+    fextl::vector<std::pair<uint64_t, uint64_t>> OutEntries;
+    fextl::vector<uint64_t> OutPages;
+    fextl::vector<void*> DeferredFlushes;
+    REQUIRE(Map.TryActivateSpecificSMCVariantLocked(EntryRIP, EntryRIP, HostA, WLk, OutEntries, OutPages, &DeferredFlushes));
+    CHECK(LinkB.GuestRIP == 1);
+    CHECK(FlushedNowCount == 0);
+    REQUIRE(DeferredFlushes.size() == 1);
+    CHECK(DeferredFlushes[0] == reinterpret_cast<void*>(0xDEAD'BEE0ULL));
+    // Same-page, same-entry activation must keep CodePages[Page >> 12] intact without duplicating EntryRIP.
+    auto PageIt = Map.CodePages.find(Page >> 12);
+    REQUIRE(PageIt != Map.CodePages.end());
+    CHECK(std::ranges::count(PageIt->second, SiblingRIP) == 1);
+    CHECK(std::ranges::count(PageIt->second, EntryRIP) == 1);
+
+    // Reaching HOT_MUTATED_SMC_THRESHOLD sets HotMutatedSMCBloom.
+    Map.RecordSMCMutationLocked(EntryRIP, WLk);
+    CHECK(Map.MayBeHotMutatedSMCRIP(EntryRIP));
+  }
+  CHECK(Map.IsHotMutatedSMCRIP(EntryRIP));
+
+  // ClearCache resets both Bloom filters and TotalSMCVariantsAtomic.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    Map.ClearCache(WLk);
+  }
+  CHECK_FALSE(Map.MayHaveSMCVariant(EntryRIP));
+  CHECK_FALSE(Map.MayBeHotMutatedSMCRIP(EntryRIP));
+  CHECK_FALSE(Map.IsHotMutatedSMCRIP(EntryRIP));
+}
+
+TEST_CASE("LookupCache - MoveToGuestToHostMap during CarryPending skips NewMap lock and PublishCarriedBlocks restores snapshot") {
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
+  auto CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+  OvercommitHandler Handler;
+  CTX->SetSyscallHandler(&Handler);
+
+  FEXCore::GuestToHostMap OldMap;
+  FEXCore::GuestToHostMap NewMap;
+  auto Cache = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+  Cache->Shared = &OldMap;
+
+  constexpr uint64_t Page1 = 0x5200'0000ULL;
+  constexpr uint64_t Page2 = 0x5200'1000ULL;
+  constexpr uint64_t RIP1 = Page1 + 0x20;
+  constexpr uint64_t RIP2 = Page2 + 0x40;
+  constexpr uint64_t OldHost1 = 0xA000'0000ULL;
+  constexpr uint64_t OldHost2 = 0xA000'1000ULL;
+  constexpr uint64_t NewHost1 = 0xB000'0000ULL;
+  constexpr uint64_t ExistingHost2 = 0xB000'2000ULL;
+
+  Cache->CacheBlockMappingNoLock(RIP1, std::array<uint64_t, 1> {Page1}, OldHost1, true);
+  Cache->CacheBlockMappingNoLock(RIP2, std::array<uint64_t, 1> {Page2}, OldHost2, true);
+  REQUIRE(L1Contains(*Cache, RIP1));
+  REQUIRE(L1Contains(*Cache, RIP2));
+
+  // Pre-seed NewMap with a non-counted block at RIP2 and set CarryPending = 1.
+  NewMap.CarryPending.store(1, std::memory_order_release);
+  {
+    auto WLk = NewMap.AcquireWriteLock();
+    const std::array<uint64_t, 1> E2 {RIP2};
+    const std::array<uint64_t, 1> P2 {Page2};
+    NewMap.AddBlockExecutableRange(E2, Page2, 0x1000, WLk);
+    NewMap.AddBlockMapping(RIP2, P2, reinterpret_cast<void*>(ExistingHost2), WLk, ExistingHost2);
+    NewMap.AddBlockRecord(ExistingHost2, 0x40, E2, WLk);
+
+    // Hold NewMap's exclusive WriteLock on THIS thread while calling MoveToGuestToHostMap(NewMap).
+    // Any attempt by MoveToGuestToHostMap to acquire NewMap.Lock while CarryPending != 0 would self-deadlock.
+    Cache->MoveToGuestToHostMap(NewMap);
+  }
+
+  // L1 entries must be dropped immediately while CarryPending == 1, yet CachedCodePages stays for RetargetCarriedCode.
+  CHECK_FALSE(L1Contains(*Cache, RIP1));
+  CHECK_FALSE(L1Contains(*Cache, RIP2));
+
+  // Publish carried blocks outside-lock snapshot builder, then clear CarryPending and retarget.
+  fextl::vector<FEXCore::GuestToHostMap::ReusableBlock> Carried;
+  Carried.push_back({OldHost1, 0x40, {{RIP1, OldHost1}}, {Page1}});
+  Carried.push_back({OldHost2, 0x40, {{RIP2, OldHost2}}, {Page2}});
+  const std::array<uint64_t, 2> NewBegins {NewHost1, 0xB000'3000ULL};
+  NewMap.PublishCarriedBlocks(Carried, NewBegins, 2);
+  NewMap.ClearCarryPending();
+
+  const auto* Snap = NewMap.GetCarriedSnapshot();
+  REQUIRE(Snap != nullptr);
+  REQUIRE(Snap->Entries.contains(RIP1));
+  REQUIRE(Snap->Entries.contains(RIP2));
+  CHECK(Snap->Entries.at(RIP1).HostCode == NewHost1);
+  // Pre-existing non-counted entry at RIP2 keeps ExistingHost2 in both BlockList and CarriedSnapshot.
+  CHECK(Snap->Entries.at(RIP2).HostCode == ExistingHost2);
+
+  // RetargetCarriedCode repopulates L1 lock-free via CarriedSnapshot (verified again while holding WriteLock).
+  {
+    auto WLk = NewMap.AcquireWriteLock();
+    Cache->RetargetCarriedCode();
+  }
+  CHECK(L1Contains(*Cache, RIP1));
+  CHECK(L1Contains(*Cache, RIP2));
+
+  Cache.reset();
+  CTX.reset();
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("LookupCache - 16-thread concurrent lookup, compile, SMC variant activation, and turnover") {
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
+  auto CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+  OvercommitHandler Handler;
+  CTX->SetSyscallHandler(&Handler);
+
+  FEXCore::GuestToHostMap Map;
+  constexpr size_t NumThreads = 16;
+  std::vector<std::unique_ptr<FEXCore::LookupCache>> Caches;
+  Caches.reserve(NumThreads);
+  for (size_t i = 0; i < NumThreads; ++i) {
+    Caches.push_back(std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get())));
+    Caches.back()->Shared = &Map;
+  }
+
+  constexpr uint64_t BasePage = 0x5300'0000ULL;
+  constexpr size_t NumSMC = 16;
+  // Seed initial blocks + parked SMC variants for 16 RIPs.
+  for (size_t i = 0; i < NumSMC; ++i) {
+    const uint64_t Page = BasePage + (i << 12);
+    const uint64_t RIP = Page + 0x20;
+    const uint64_t HostA = 0xC000'0000ULL + i * 0x100;
+    const uint64_t HostB = 0xC100'0000ULL + i * 0x100;
+    {
+      auto WLk = Map.AcquireWriteLock();
+      const std::array<uint64_t, 1> Pages {Page};
+      const std::array<uint64_t, 1> Entries {RIP};
+      Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+      Map.AddBlockMapping(RIP, Pages, reinterpret_cast<void*>(HostA), WLk, HostA);
+      Map.AddBlockRecord(HostA, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New, RIP, {{0, 3, static_cast<uint32_t>(i)}}, false);
+    }
+    fextl::vector<uint64_t> DE, DP;
+    Map.InvalidateBlock(RIP, RIP, DE, DP, HostA);
+    {
+      auto WLk = Map.AcquireWriteLock();
+      const std::array<uint64_t, 1> Pages {Page};
+      const std::array<uint64_t, 1> Entries {RIP};
+      Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+      Map.AddBlockMapping(RIP, Pages, reinterpret_cast<void*>(HostB), WLk, HostB);
+      Map.AddBlockRecord(HostB, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New, RIP, {{0, 3, static_cast<uint32_t>(i + 100)}}, false);
+    }
+  }
+
+  std::atomic<uint64_t> Activations {0};
+  std::atomic<uint64_t> Reads {0};
+  std::latch StartLatch {static_cast<ptrdiff_t>(NumThreads)};
+  std::vector<std::thread> Workers;
+  Workers.reserve(NumThreads);
+
+  for (size_t t = 0; t < NumThreads; ++t) {
+    Workers.emplace_back([&, t]() {
+      StartLatch.arrive_and_wait();
+      if (t < 8) {
+        // 8 reader threads pounding FindBlock + Bloom checks concurrently.
+        for (size_t iter = 0; iter < 500; ++iter) {
+          const uint64_t RIP = BasePage + ((iter % NumSMC) << 12) + 0x20;
+          (void)Map.MayHaveSMCVariant(RIP);
+          auto RLk = Map.AcquireReadLock();
+          if (Map.FindBlock(RIP, RLk) != nullptr) {
+            Reads.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      } else if (t < 12) {
+        // 4 SMC variant activators toggling between HostA <-> HostB via TryActivateSpecificSMCVariantLocked.
+        for (size_t iter = 0; iter < 150; ++iter) {
+          const size_t idx = (t + iter) % NumSMC;
+          const uint64_t RIP = BasePage + (idx << 12) + 0x20;
+          const uint64_t TargetBegin = (iter & 1) ? (0xC000'0000ULL + idx * 0x100) : (0xC100'0000ULL + idx * 0x100);
+          fextl::vector<std::pair<uint64_t, uint64_t>> OutEntries;
+          fextl::vector<uint64_t> OutPages;
+          fextl::vector<void*> DeferredFlushes;
+          {
+            auto WLk = Map.AcquireWriteLock();
+            if (Map.TryActivateSpecificSMCVariantLocked(RIP, RIP, TargetBegin, WLk, OutEntries, OutPages, &DeferredFlushes)) {
+              Activations.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+          if (!DeferredFlushes.empty()) {
+            FEXCore::GuestToHostMap::FlushDeferredICache(DeferredFlushes);
+          }
+        }
+      } else {
+        // 4 compiler threads publishing distinct non-SMC blocks under WriteLock.
+        for (size_t iter = 0; iter < 200; ++iter) {
+          const uint64_t Page = BasePage + ((64 + t * 8 + (iter % 8)) << 12);
+          const uint64_t RIP = Page + (iter * 16);
+          const uint64_t Host = 0xD000'0000ULL + (t * 0x10000) + iter * 0x40;
+          const std::array<uint64_t, 1> Pages {Page};
+          const std::array<uint64_t, 1> Entries {RIP};
+          {
+            auto WLk = Map.AcquireWriteLock();
+            Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+            Map.AddBlockMapping(RIP, Pages, reinterpret_cast<void*>(Host), WLk, Host);
+            Map.AddBlockRecord(Host, 0x40, Entries, WLk);
+          }
+          Caches[t]->CacheBlockMappingNoLock(RIP, Pages, Host, true);
+        }
+      }
+    });
+  }
+
+  for (auto& W : Workers) {
+    W.join();
+  }
+
+  CHECK(Reads.load() > 0);
+  CHECK(Activations.load() > 0);
+
+  Caches.clear();
+  CTX.reset();
+  FEXCore::Config::Shutdown();
 }

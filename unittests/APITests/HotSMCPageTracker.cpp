@@ -13,11 +13,10 @@ constexpr uint64_t Window = 1000;
 TEST_CASE("HotSMCPageTracker promotes on threshold within sliding window", "[HotSMCPageTracker]") {
   FEX::Windows::HotSMCPageTracker Tracker;
   constexpr uint64_t Page = 0x100000;
+  static_assert(FEX::Windows::HotSMCPageTracker::PROMOTION_THRESHOLD == 2);
 
   REQUIRE_FALSE(Tracker.RecordFault(Page, 100, Window));
   REQUIRE(Tracker.GetActiveEntries() == 1);
-  REQUIRE_FALSE(Tracker.RecordFault(Page, 200, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Page, 500, Window));
   REQUIRE(Tracker.RecordFault(Page, 1100, Window));
   REQUIRE(Tracker.GetActiveEntries() == 0);
 }
@@ -27,12 +26,8 @@ TEST_CASE("HotSMCPageTracker resets count when window expires", "[HotSMCPageTrac
   constexpr uint64_t Page = 0x200000;
 
   REQUIRE_FALSE(Tracker.RecordFault(Page, 100, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Page, 400, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Page, 800, Window));
   // Window elapsed (1101 - 100 > 1000): resets to count 1 rather than promoting.
   REQUIRE_FALSE(Tracker.RecordFault(Page, 1101, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Page, 1200, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Page, 1300, Window));
   REQUIRE(Tracker.RecordFault(Page, 1400, Window));
   REQUIRE(Tracker.GetActiveEntries() == 0);
 }
@@ -45,8 +40,6 @@ TEST_CASE("HotSMCPageTracker clears tracked pages in unmapped or reprotected ran
 
   REQUIRE_FALSE(Tracker.RecordFault(P0, 10, Window));
   REQUIRE_FALSE(Tracker.RecordFault(P1, 20, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(P1, 30, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(P1, 40, Window));
   REQUIRE_FALSE(Tracker.RecordFault(P2, 50, Window));
   REQUIRE(Tracker.GetActiveEntries() == 3);
 
@@ -55,8 +48,6 @@ TEST_CASE("HotSMCPageTracker clears tracked pages in unmapped or reprotected ran
 
   // P1 was cleared so it needs a full threshold count again.
   REQUIRE_FALSE(Tracker.RecordFault(P1, 60, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(P1, 70, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(P1, 80, Window));
   REQUIRE(Tracker.RecordFault(P1, 90, Window));
   REQUIRE(Tracker.GetActiveEntries() == 2);
 
@@ -82,14 +73,12 @@ TEST_CASE("HotSMCPageTracker evicts oldest way in a full 8-way set", "[HotSMCPag
   }
   REQUIRE(Tracker.GetActiveEntries() == Ways);
 
-  // Inserting 9th page into same set evicts Pages[0] (oldest), keeping active count at 8.
+  // Inserting 9th page into same set evicts Pages[0] (way 0), keeping active count at 8.
   REQUIRE_FALSE(Tracker.RecordFault(Pages[Ways], 10 * (Ways + 1), Window));
   REQUIRE(Tracker.GetActiveEntries() == Ways);
 
-  // Pages[1] survived eviction and promotes after 3 more faults.
-  REQUIRE_FALSE(Tracker.RecordFault(Pages[1], 100, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Pages[1], 110, Window));
-  REQUIRE(Tracker.RecordFault(Pages[1], 120, Window));
+  // Pages[1] survived eviction and promotes on its 2nd fault.
+  REQUIRE(Tracker.RecordFault(Pages[1], 100, Window));
   REQUIRE(Tracker.GetActiveEntries() == Ways - 1);
 }
 
@@ -187,13 +176,9 @@ TEST_CASE("HotSMCPageTracker ClearRange handles small probe, large scan, and edg
   Tracker.ClearRange(Base + 100 * PageSize, Base + 500 * PageSize);
   REQUIRE(Tracker.GetActiveEntries() == 197);
 
-  // Page 0 survived and promotes after 3 more faults; page 200 was cleared and needs 4.
-  REQUIRE_FALSE(Tracker.RecordFault(Base, 700, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Base, 701, Window));
-  REQUIRE(Tracker.RecordFault(Base, 702, Window));
+  // Page 0 survived and promotes on its 2nd fault; page 200 was cleared and needs 2 faults.
+  REQUIRE(Tracker.RecordFault(Base, 700, Window));
 
   REQUIRE_FALSE(Tracker.RecordFault(Base + 200 * PageSize, 710, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Base + 200 * PageSize, 711, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Base + 200 * PageSize, 712, Window));
-  REQUIRE(Tracker.RecordFault(Base + 200 * PageSize, 713, Window));
+  REQUIRE(Tracker.RecordFault(Base + 200 * PageSize, 711, Window));
 }
