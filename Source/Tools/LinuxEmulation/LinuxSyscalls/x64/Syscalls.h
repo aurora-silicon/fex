@@ -89,13 +89,24 @@ public:
       {SYSCALL_x64_dup, FEX::HLE::Arm64::SYSCALL_Arm64_dup},
     }};
     for (const auto& [X64Nr, Arm64Nr] : Slots) {
-      std::atomic_ref<int16_t>(DirectPassthroughTable[X64Nr]).store(Enabled ? int16_t {-1} : Arm64Nr, std::memory_order_release);
+      const auto Entry = std::atomic_ref(DirectPassthroughTable[X64Nr]);
+      const bool Stoppable = HasStoppableOutputs(X64Nr);
+      const bool Direct = !Enabled && !(Stoppable && OutputsStopped.load());
+      Entry.store(Direct ? Arm64Nr : int16_t {-1});
+      if (Direct && Stoppable && OutputsStopped.load()) {
+        // Another thread has stopped them just now, and may have been here first.
+        Entry.store(-1);
+      }
     }
   }
+
+  void StopDirectSyscallsWithOutputs() override;
 
 private:
   void RegisterSyscallHandlers();
 
+  static bool HasStoppableOutputs(int Number);
+  std::atomic<bool> OutputsStopped {};
   std::array<int16_t, SYSCALL_x64_MAX> DirectPassthroughTable = [] {
     std::array<int16_t, SYSCALL_x64_MAX> Table;
     Table.fill(-1);

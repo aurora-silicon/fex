@@ -142,6 +142,10 @@ namespace DiskCache {
   class FOZFile {
   public:
     bool Open(const fextl::string& CacheFileName, bool ReadOnly);
+    // Whether the last Open failed because the start of the file isn't what FEX writes there.
+    bool IsDamaged() const {
+      return Damaged;
+    }
     bool Lock(uint32_t TimeoutMS) {
       if (!FD) {
         return false;
@@ -170,6 +174,7 @@ namespace DiskCache {
     fextl::string FileName;
     fextl::unique_ptr<File::File> FD;
     bool ReadOnly = false;
+    bool Damaged = false;
   };
 
   // A block for IndexedDB::StoreCacheBlobs, which fills in IndexEntry and Stored.
@@ -186,6 +191,10 @@ namespace DiskCache {
   public:
     ~IndexedDB();
     bool Open(const fextl::string& CacheDBName, bool ReadOnly, bool AllowMapping = true);
+    // Whether Open failed because one of the files is damaged. No process can use them again then.
+    bool IsDamaged() const {
+      return CacheFOZ.IsDamaged() || IndexFOZ.IsDamaged() || OnlyIndex;
+    }
     void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
@@ -213,6 +222,7 @@ namespace DiskCache {
     void (*Unmap)(void*, uint64_t) {};
     std::atomic<uint64_t> CacheFileSize;
     FOZFile IndexFOZ;
+    bool OnlyIndex = false;
     bool ReadOnly = false;
     bool MaxSizeReached = false;
 
@@ -227,6 +237,9 @@ namespace DiskCache {
 
     void PauseBeforeFork();
     void ResumeAfterFork(bool Child);
+    // Does the stores that wait for the Writer and ends it. Later ones are dropped. Doesn't open another file, so stores that don't fit
+    // the current one are dropped too. If the Writer hasn't ended at Deadline, lookups find nothing any more. Else they still work.
+    void StopStoring(std::chrono::steady_clock::time_point Deadline);
 
     // Callers hold the code invalidation mutex shared until the last use of the cached entry.
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
@@ -292,8 +305,9 @@ namespace DiskCache {
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
     bool Initialized {};
-    bool ReadingDiskCache {};
+    std::atomic<bool> ReadingDiskCache {};
     bool WritingDiskCache {};
+    std::atomic<bool> StoringStopped {};
     FEXCore::Context::ContextImpl* CTX;
     XXH128_hash_t BucketHash;
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;

@@ -1124,6 +1124,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
+  PendingVectorStubs.clear();
   PendingDivideErrorStubs.clear();
   PendingCodeChangedStubs.clear();
   PendingFloatFlagsStubs.clear();
@@ -1491,6 +1492,22 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
       br(TMP2);
     }
+  }
+
+  if (!PendingVectorStubs.empty()) {
+    const auto LastGuestOpcode = DebugData->GuestOpcodes.back();
+    const auto AddGuestOpcode = [this, DebugData](FEXCore::Core::DebugDataGuestOpcode GuestOpcode) {
+      GuestOpcode.HostEntryOffset = GetCursorAddress<uint8_t*>() - CodeData.BlockBegin;
+      DebugData->GuestOpcodes.push_back(GuestOpcode);
+    };
+    for (auto& Stub : PendingVectorStubs) {
+      BindOrRestart(&Stub.ColdLabel);
+      AddGuestOpcode(Stub.GuestOpcode);
+      EmitVectorStub(Stub);
+      b_OrRestart(&Stub.ResumeLabel);
+    }
+    // The code after the stubs keeps the guest instruction that it had without them.
+    AddGuestOpcode(LastGuestOpcode);
   }
 
   for (auto& Stub : PendingFloatFlagsStubs) {

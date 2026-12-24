@@ -65,6 +65,7 @@ namespace DiskCache {
   bool FOZFile::Open(const fextl::string& FOZFileName, bool ReadOnly) {
     FileName = FOZFileName;
     this->ReadOnly = ReadOnly;
+    Damaged = false;
 
     File::FileModes Modes = File::FileModes::READ;
     if (!ReadOnly) {
@@ -95,14 +96,16 @@ namespace DiskCache {
       Size = FD->Size();
     }
 
-    if (Size == 0 && !ReadOnly) {
+    if (Size >= 0 && Size < FOZ_REF_MAGIC_SIZE && !ReadOnly) {
+      // New, or a full disk or a killed process cut the header off. Nothing else is in the file then.
       Valid = FD->PWrite(MesaFOZ::stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE, 0) == FOZ_REF_MAGIC_SIZE;
     } else {
       uint8_t magic[FOZ_REF_MAGIC_SIZE];
-      if (FD->PRead(magic, FOZ_REF_MAGIC_SIZE, 0) == FOZ_REF_MAGIC_SIZE &&
-          memcmp(magic, MesaFOZ::stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE - 1) == 0) {
+      if (FD->PRead(magic, FOZ_REF_MAGIC_SIZE, 0) == FOZ_REF_MAGIC_SIZE) {
         int version = magic[FOZ_REF_MAGIC_SIZE - 1];
-        Valid = version <= MesaFOZ::FOSSILIZE_FORMAT_VERSION && version >= MesaFOZ::FOSSILIZE_FORMAT_MIN_COMPAT_VERSION;
+        Valid = memcmp(magic, MesaFOZ::stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE - 1) == 0 &&
+                version <= MesaFOZ::FOSSILIZE_FORMAT_VERSION && version >= MesaFOZ::FOSSILIZE_FORMAT_MIN_COMPAT_VERSION;
+        Damaged = !Valid;
       }
     }
 
@@ -177,6 +180,11 @@ namespace DiskCache {
       return false;
     }
     if (!IndexFOZ.Open(CacheDBName + "_idx.foz", ReadOnly)) {
+      return false;
+    }
+    // Blobs are written before their index records. So if only the index has something in it, it belongs to a file that is gone.
+    if (!ReadOnly && IndexFOZ.Size() > FOZ_REF_MAGIC_SIZE && CacheFOZ.Size() == FOZ_REF_MAGIC_SIZE) {
+      OnlyIndex = true;
       return false;
     }
 
@@ -585,9 +593,20 @@ namespace DiskCache {
   }
 
   bool DiskCache::OpenRWGeneration(uint32_t Generation) {
+    const auto Path = RWGenerationPath(RWDBBasePath, Generation);
     auto DB = fextl::make_unique<IndexedDB>();
-    if (!DB->Open(RWGenerationPath(RWDBBasePath, Generation), false, !!MapDiskCacheFiles)) {
-      return false;
+    if (!DB->Open(Path, false, !!MapDiskCacheFiles)) {
+      if (!DB->IsDamaged()) {
+        return false;
+      }
+      // Otherwise this cache would stay off until someone deletes the files. New ones take their place, because a process that has
+      // the old ones open may still read them. If another process does the same, one of the two stores to files that nobody finds.
+      LogMan::Msg::IFmt("Disk Cache: {} is damaged, so it starts anew", Path);
+      RemoveCacheFiles(Path);
+      DB = fextl::make_unique<IndexedDB>();
+      if (!DB->Open(Path, false, !!MapDiskCacheFiles)) {
+        return false;
+      }
     }
 
     bool FoundMetadata = false;
@@ -628,6 +647,11 @@ namespace DiskCache {
   }
 
   bool DiskCache::OpenNextRWGeneration() {
+    // On Windows, the thread that ends the process can hold the PEB lock while it waits for the Writer. Opening a file needs that lock.
+    if (StoringStopped) {
+      return false;
+    }
+
     // Another process may have started the next generation, or a later one, already.
     const auto Previous = RWGeneration;
     const uint32_t NextMin = Previous < std::numeric_limits<uint32_t>::max() ? Previous + 1 : Previous;
@@ -900,11 +924,12 @@ namespace DiskCache {
     StoreBatches.store(0, std::memory_order_relaxed);
     ReadingDiskCache = false;
     WritingDiskCache = false;
+    StoringStopped = false;
     Initialized = false;
   }
 
   void DiskCache::Flush() {
-    if (!Writer) {
+    if (!Writer || StoringStopped) {
       return;
     }
     auto Done = fextl::make_shared<std::atomic<bool>>(false);
@@ -919,6 +944,15 @@ namespace DiskCache {
     };
     Writer->QueueWork(fextl::make_unique<BarrierWorkItem>(Done));
     Done->wait(false, std::memory_order_acquire);
+  }
+
+  void DiskCache::StopStoring(std::chrono::steady_clock::time_point Deadline) {
+    StoringStopped = true;
+    // Writer itself stays, as another thread can be in Store or Lookup.
+    if (Writer && !Writer->Finish(Deadline)) {
+      // It can get killed while it holds one of the locks that a lookup needs.
+      ReadingDiskCache = false;
+    }
   }
 
   void DiskCache::Reinit(FEXCore::Context::ContextImpl* CTX) {
@@ -1165,9 +1199,26 @@ namespace DiskCache {
     return Buffer;
   }
 
+  static bool HasInstructionBreakpoint(const Core::CPUState& State) {
+    if (!State.Dr7) [[likely]] {
+      return false;
+    }
+    for (size_t i = 0; i < Core::CPUState::NUM_DEBUG_ADDRESSES; ++i) {
+      if (Core::CPUState::IsInstructionBPEnabled(i, State.Dr7)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
     if (!IsReadingDiskCache()) {
+      return std::nullopt;
+    }
+
+    // A stored block knows nothing of this thread's breakpoints and would run past them. Without a key, the block isn't stored either.
+    if (HasInstructionBreakpoint(Thread->CurrentFrame->State)) [[unlikely]] {
       return std::nullopt;
     }
 
@@ -1537,10 +1588,10 @@ namespace DiskCache {
     }
 
     if (StoreInMemory && MemoryLRUCurrentSize > MemoryLRUMaxSize + MemoryLRUEvictThreshold) {
-      if (Writer) {
+      if (Writer && !StoringStopped) {
         Writer->QueueWork(fextl::make_unique<PruneMemoryLRUWorkItem>(this));
       } else {
-        // A forked child, or a cache with only read-only databases, has no writer thread.
+        // A forked child, a cache with only read-only databases, or a process that ends has no writer thread.
         PruneMemoryLRUWorkItem {this}.Run();
       }
     }
@@ -1695,7 +1746,7 @@ namespace DiskCache {
                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
                         std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
     // A forked child has no writer.
-    if (!Writer || CompiledCode.SkipDiskCache) {
+    if (!Writer || StoringStopped || CompiledCode.SkipDiskCache) {
       return false;
     }
     if (!DecodedBlockInfo || DecodedBlockInfo->HasNonDiskCacheableInline) {

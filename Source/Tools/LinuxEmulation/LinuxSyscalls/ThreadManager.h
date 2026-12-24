@@ -101,6 +101,17 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     // The guest code of the block that this thread is in may have changed. The next check for signals in JIT code leaves the block.
     bool LeaveBlock {};
+
+    // FEX's handlers need SIGSEGV and SIGBUS for faults, but the guest can also send these at any time. One that interrupts another handler
+    // has to wait for the end of that, unless this is set. It's set while a handler accesses the guest's memory, and while guest code runs
+    // on the stack for signals, which it does after a fault in a handler.
+    bool SentFaultsAllowed {};
+    // The same for the code that the current handler has interrupted. The handler changes it if the thread goes on with other code.
+    bool InterruptedSentFaultsAllowed {};
+    // Which of SIGSEGV and SIGBUS are blocked in the current handler, as a signal mask. The kernel blocks the handler's own signal, and the
+    // other one is blocked once the guest has sent one that has to wait. This can have too many, but not too few. Only this thread uses it,
+    // but its signals can arrive while it's changed.
+    std::atomic<uint64_t> BlockedFaults {};
   } SignalInfo {};
 
   // Seccomp thread specific data.
@@ -225,6 +236,14 @@ public:
     // TrackThread is called from the parent thread in CreateNewThread and before RegisterTLSState.
     auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
     Threads.emplace_back(Thread);
+    NumThreads = Threads.size();
+    for (auto& Parked : ParkedThreads) {
+      if (Parked.Thread == Thread->Thread) {
+        Parked.Thread = nullptr;
+        CTX->UnparkThread(Thread->Thread);
+        break;
+      }
+    }
   }
 
   /**
@@ -272,6 +291,11 @@ public:
       for (auto& Thread : Threads) {
         CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, Invalidated);
       }
+      for (auto& Parked : ParkedThreads) {
+        if (Parked.Thread) {
+          CTX->InvalidateThreadCachedCodeRange(Parked.Thread, Start, Length, Invalidated);
+        }
+      }
       if (Invalidated) {
         CTX->CountCodeDrop();
       }
@@ -296,6 +320,11 @@ public:
     return &Threads;
   }
 
+  // Unlike with GetThreads, no lock is needed.
+  bool HasSeveralThreads() const {
+    return NumThreads.load(std::memory_order_relaxed) > 1;
+  }
+
 private:
   StatAlloc Stat;
   FEXCore::Context::Context* CTX;
@@ -304,12 +333,38 @@ private:
   FEXCore::ForkableUniqueMutex ThreadCreationMutex;
   FEXCore::ForkableUniqueMutex LDTMutex;
   fextl::vector<FEX::HLE::ThreadStateObject*> Threads;
+  std::atomic<size_t> NumThreads {};
+
+  // FEXCore's states and the call-ret stacks of threads that ended. New threads use them, as it takes long to set these up, and as their
+  // caches have the code that threads run when they start and end. That code must stay valid, so invalidation can't skip them.
+  // Guarded by ThreadCreationMutex.
+  struct ParkedThread {
+    FEXCore::Core::InternalThreadState* Thread {};
+    // Set by the thread that ended when it no longer uses the state. It doesn't take the mutex for this.
+    std::atomic<bool> Ready {};
+    // A new thread got it, but isn't in Threads yet.
+    bool Taken {};
+  };
+  // Enough for programs that start one short thread after the other, or a few at once. Each can use some hundred KB.
+  static constexpr size_t MAX_PARKED_THREADS = 8;
+  std::array<ParkedThread, MAX_PARKED_THREADS> ParkedThreads {};
+
+  // These two need ThreadCreationMutex.
+  ParkedThread* ParkThread(FEXCore::Core::InternalThreadState* Thread);
+  void DestroyParkedThreads();
+  // Returns nullptr if there is none.
+  FEXCore::Core::InternalThreadState* TakeParkedThread();
+
+  void AllocateCallRetStack(FEXCore::Core::InternalThreadState* Thread);
+  // Also frees the call-ret stack.
+  void DestroyThreadState(FEXCore::Core::InternalThreadState* Thread);
 
   // Thread idling support.
   bool Running {};
   FEXCore::Utils::ThreadManager::IdleWaitTracker IdleWait;
 
-  void HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false);
+  // Doesn't destroy FEXCore's state if it was parked.
+  void HandleThreadDeletion(FEX::HLE::ThreadStateObject* Thread, bool NeedsTLSUninstall = false, ParkedThread* Parked = nullptr);
   void NotifyPause();
   FEX_CONFIG_OPT(ProfileStats, PROFILESTATS);
   FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
