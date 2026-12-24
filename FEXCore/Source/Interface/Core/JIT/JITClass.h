@@ -147,7 +147,15 @@ private:
     return &JumpTargets[Block->ID];
   }
 
-  fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
+  ARMEmitter::BiDirectionalLabel* CallReturnTarget(IR::OrderedNodeWrapper Node) {
+    if (CallReturnTargets.empty()) {
+      return &OnlyBlockReturnTarget;
+    }
+    auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
+    return &CallReturnTargets[Block->ID];
+  }
+
+  fextl::vector<ARMEmitter::BiDirectionalLabel> CallReturnTargets;
   // For a unit of one block, which no call inside of it can return to. Needs no memory.
   ARMEmitter::BiDirectionalLabel OnlyBlockReturnTarget {};
 
@@ -479,9 +487,39 @@ private:
                                                   IR::MemOffsetType OffsetType, uint8_t OffsetScale);
 
   [[nodiscard]]
-  bool IsInlineConstant(const IR::OrderedNodeWrapper& Node, uint64_t* Value = nullptr) const;
+  bool IsInlineConstant(const IR::OrderedNodeWrapper& WNode, uint64_t* Value = nullptr) const {
+    if (WNode.IsImmediate()) {
+      return false;
+    }
+
+    auto OpHeader = IR->GetOp<IR::IROp_Header>(WNode);
+    if (OpHeader->Op == IR::IROps::OP_INLINECONSTANT) {
+      if (Value) {
+        *Value = OpHeader->C<IR::IROp_InlineConstant>()->Constant;
+      }
+      return true;
+    }
+    return false;
+  }
   [[nodiscard]]
-  bool IsInlineEntrypointOffset(const IR::OrderedNodeWrapper& WNode, uint64_t* Value) const;
+  bool IsInlineEntrypointOffset(const IR::OrderedNodeWrapper& WNode, uint64_t* Value) const {
+    if (WNode.IsImmediate()) {
+      return false;
+    }
+
+    auto OpHeader = IR->GetOp<IR::IROp_Header>(WNode);
+    if (OpHeader->Op == IR::IROps::OP_INLINEENTRYPOINTOFFSET) {
+      if (Value) {
+        uint64_t Mask = ~0ULL;
+        if (OpHeader->Size == IR::OpSize::i32Bit) {
+          Mask = 0xFFFF'FFFFULL;
+        }
+        *Value = (Entry + OpHeader->C<IR::IROp_InlineEntrypointOffset>()->Offset) & Mask;
+      }
+      return true;
+    }
+    return false;
+  }
 
   struct LiveRange {
     uint32_t Begin;
