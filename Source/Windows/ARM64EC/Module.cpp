@@ -1563,7 +1563,14 @@ public:
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    std::scoped_lock Lock(ThreadCreationMutex);
     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+  }
+
+  void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                uint64_t HostBlockBegin = 0) override {
+    std::scoped_lock Lock(ThreadCreationMutex);
+    InvalidationTracker->InvalidateBlock(Thread, EntryRIP, FailingRIP, HostBlockBegin);
   }
 
   void MarkOvercommitRange(uint64_t Start, uint64_t Length) override {

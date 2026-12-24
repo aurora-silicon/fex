@@ -770,6 +770,13 @@ void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState
   InvalidateCodeRangeIfNecessary(Thread, Start, Length, false);
 }
 
+void SyscallHandler::InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                              uint64_t HostBlockBegin) {
+  if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
+    TM.InvalidateGuestCodeBlock(Thread, EntryRIP, FailingRIP, HostBlockBegin);
+  }
+}
+
 static FEXCore::ExecutableFileSectionInfo BuildSectionInfo(const VMATracking::MappedResource& Resource, uint64_t Base, uint64_t Size) {
   return FEXCore::ExecutableFileSectionInfo {*Resource.MappedFile, Resource.FirstVMA()->Base, Base, Base + Size};
 }

@@ -64,30 +64,136 @@ TEST_CASE("HotSMCPageTracker clears tracked pages in unmapped or reprotected ran
   REQUIRE(Tracker.GetActiveEntries() == 0);
 }
 
-TEST_CASE("HotSMCPageTracker evicts oldest way in a full 4-way set", "[HotSMCPageTracker]") {
+TEST_CASE("HotSMCPageTracker evicts oldest way in a full 8-way set", "[HotSMCPageTracker]") {
   FEX::Windows::HotSMCPageTracker Tracker;
 
-  // All pages with identical low 21 bits XOR-mix to the same set when stepping by 1 << 21.
-  constexpr uint64_t Stride = 1ULL << (12 + 21);
+  // All pages with identical low 30 page-index bits XOR-mix to the same set when stepping by 1 << (12 + 30).
+  constexpr uint64_t Stride = 1ULL << (12 + 30);
   constexpr uint64_t Base = 0x400000;
-  const uint64_t Pages[5] = {
-    Base + 0 * Stride, Base + 1 * Stride, Base + 2 * Stride, Base + 3 * Stride, Base + 4 * Stride,
-  };
+  constexpr size_t Ways = FEX::Windows::HotSMCPageTracker::TABLE_WAYS;
+  uint64_t Pages[Ways + 1];
+  for (size_t i = 0; i <= Ways; ++i) {
+    Pages[i] = Base + i * Stride;
+  }
 
-  // Fill all 4 ways with Page[0] oldest (t=10).
-  REQUIRE_FALSE(Tracker.RecordFault(Pages[0], 10, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Pages[1], 20, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Pages[2], 30, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Pages[3], 40, Window));
-  REQUIRE(Tracker.GetActiveEntries() == 4);
+  // Fill all 8 ways with Pages[0] oldest (t=10).
+  for (size_t i = 0; i < Ways; ++i) {
+    REQUIRE_FALSE(Tracker.RecordFault(Pages[i], 10 * (i + 1), Window));
+  }
+  REQUIRE(Tracker.GetActiveEntries() == Ways);
 
-  // Inserting 5th page into same set evicts Pages[0] (oldest), keeping active count at 4.
-  REQUIRE_FALSE(Tracker.RecordFault(Pages[4], 50, Window));
-  REQUIRE(Tracker.GetActiveEntries() == 4);
+  // Inserting 9th page into same set evicts Pages[0] (oldest), keeping active count at 8.
+  REQUIRE_FALSE(Tracker.RecordFault(Pages[Ways], 10 * (Ways + 1), Window));
+  REQUIRE(Tracker.GetActiveEntries() == Ways);
 
   // Pages[1] survived eviction and promotes after 3 more faults.
-  REQUIRE_FALSE(Tracker.RecordFault(Pages[1], 60, Window));
-  REQUIRE_FALSE(Tracker.RecordFault(Pages[1], 70, Window));
-  REQUIRE(Tracker.RecordFault(Pages[1], 80, Window));
-  REQUIRE(Tracker.GetActiveEntries() == 3);
+  REQUIRE_FALSE(Tracker.RecordFault(Pages[1], 100, Window));
+  REQUIRE_FALSE(Tracker.RecordFault(Pages[1], 110, Window));
+  REQUIRE(Tracker.RecordFault(Pages[1], 120, Window));
+  REQUIRE(Tracker.GetActiveEntries() == Ways - 1);
+}
+
+TEST_CASE("HotSMCPageTracker promotes 4500+ concurrent RWX pages without thrashing", "[HotSMCPageTracker]") {
+  FEX::Windows::HotSMCPageTracker Tracker;
+
+  // Contiguous 4,600-page (~18 MiB) RWX pool: every page must promote with zero evictions.
+  constexpr uint64_t ContigBase = 0x6ffff4000000ULL;
+  constexpr size_t ContigPages = 4600;
+  constexpr uint64_t BigWindow = 100'000;
+  uint64_t Now = 1;
+  size_t Promoted = 0;
+  for (uint8_t Round = 0; Round < FEX::Windows::HotSMCPageTracker::PROMOTION_THRESHOLD; ++Round) {
+    for (size_t p = 0; p < ContigPages; ++p) {
+      if (Tracker.RecordFault(ContigBase + p * PageSize, Now++, BigWindow)) {
+        ++Promoted;
+      }
+    }
+  }
+  CHECK(Promoted == ContigPages);
+  CHECK(Tracker.GetActiveEntries() == 0);
+
+  // Alternating/scattered 4,500-page RWX pool across non-contiguous gaps:
+  // >96% promote on the first 4-fault sweep, and as promoted slots clear the rest converge to 100%.
+  constexpr size_t ScatteredPages = 4500;
+  std::array<bool, ScatteredPages> IsPromoted {};
+  Promoted = 0;
+  for (uint8_t Round = 0; Round < FEX::Windows::HotSMCPageTracker::PROMOTION_THRESHOLD; ++Round) {
+    for (size_t p = 0; p < ScatteredPages; ++p) {
+      const uint64_t Addr = ContigBase + ((p * 7 + (p / 64) * 31) << 12);
+      if (Tracker.RecordFault(Addr, Now++, BigWindow)) {
+        IsPromoted[p] = true;
+        ++Promoted;
+      }
+    }
+  }
+  CHECK(Promoted >= 4350);
+  // Once promoted pages leave the tracker, remaining pages promote cleanly in one more sweep.
+  for (uint8_t Round = 0; Round < FEX::Windows::HotSMCPageTracker::PROMOTION_THRESHOLD; ++Round) {
+    for (size_t p = 0; p < ScatteredPages; ++p) {
+      if (IsPromoted[p]) {
+        continue;
+      }
+      const uint64_t Addr = ContigBase + ((p * 7 + (p / 64) * 31) << 12);
+      if (Tracker.RecordFault(Addr, Now++, BigWindow)) {
+        IsPromoted[p] = true;
+        ++Promoted;
+      }
+    }
+  }
+  CHECK(Promoted == ScatteredPages);
+  CHECK(Tracker.GetActiveEntries() == 0);
+
+  // Even a 12-page cyclic storm colliding into a single 8-way set converges to 100% promotion
+  // (instead of livelocking forever under pure oldest-way eviction).
+  constexpr uint64_t Stride = 1ULL << (12 + 30);
+  constexpr size_t CollidingPages = 12;
+  std::array<bool, CollidingPages> CollidingPromoted {};
+  size_t CollidingCount = 0;
+  for (size_t Round = 0; Round < 16 && CollidingCount < CollidingPages; ++Round) {
+    for (size_t i = 0; i < CollidingPages; ++i) {
+      if (CollidingPromoted[i]) {
+        continue;
+      }
+      if (Tracker.RecordFault(ContigBase + i * Stride, Now++, BigWindow)) {
+        CollidingPromoted[i] = true;
+        ++CollidingCount;
+      }
+    }
+  }
+  CHECK(CollidingCount == CollidingPages);
+  CHECK(Tracker.GetActiveEntries() == 0);
+}
+
+TEST_CASE("HotSMCPageTracker ClearRange handles small probe, large scan, and edge ranges", "[HotSMCPageTracker]") {
+  FEX::Windows::HotSMCPageTracker Tracker;
+  constexpr uint64_t Base = 0x80000000ULL;
+
+  // Empty and inverted ranges are safe no-ops.
+  Tracker.ClearRange(Base, Base);
+  Tracker.ClearRange(Base + PageSize, Base);
+  REQUIRE(Tracker.GetActiveEntries() == 0);
+
+  // Populate 600 contiguous pages (exceeds TABLE_SETS / 4 = 256 so we can test both paths).
+  for (size_t i = 0; i < 600; ++i) {
+    REQUIRE_FALSE(Tracker.RecordFault(Base + i * PageSize, 10 + i, Window));
+  }
+  REQUIRE(Tracker.GetActiveEntries() == 600);
+
+  // Small unaligned range (probe path): Base + 0x800 .. Base + 0x3800 clears pages 1, 2, 3 (not 0 or 4).
+  Tracker.ClearRange(Base + 0x800, Base + 3 * PageSize + 0x800);
+  REQUIRE(Tracker.GetActiveEntries() == 597);
+
+  // Large range (full-scan path): clears pages [100, 500) -> 400 pages removed.
+  Tracker.ClearRange(Base + 100 * PageSize, Base + 500 * PageSize);
+  REQUIRE(Tracker.GetActiveEntries() == 197);
+
+  // Page 0 survived and promotes after 3 more faults; page 200 was cleared and needs 4.
+  REQUIRE_FALSE(Tracker.RecordFault(Base, 700, Window));
+  REQUIRE_FALSE(Tracker.RecordFault(Base, 701, Window));
+  REQUIRE(Tracker.RecordFault(Base, 702, Window));
+
+  REQUIRE_FALSE(Tracker.RecordFault(Base + 200 * PageSize, 710, Window));
+  REQUIRE_FALSE(Tracker.RecordFault(Base + 200 * PageSize, 711, Window));
+  REQUIRE_FALSE(Tracker.RecordFault(Base + 200 * PageSize, 712, Window));
+  REQUIRE(Tracker.RecordFault(Base + 200 * PageSize, 713, Window));
 }

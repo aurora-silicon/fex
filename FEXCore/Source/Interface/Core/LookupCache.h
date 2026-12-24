@@ -210,8 +210,9 @@ struct GuestToHostMap {
   // Set while the exits of the reuse blocks are still linked (see Retire): a copy would branch to a stale relative target.
   bool ReuseBlocksLinked {};
 
-  // The pages of all code that this generation had when it was retired, in ascending order. A thread can be in a loop in that code for as
-  // long as this generation exists, and nothing else here knows it any more.
+  // The pages of all code that this generation had when it was retired, plus all pages of multi-page units dropped via InvalidateBlock,
+  // in ascending order. A thread can still be in that code or hold a return address into an unchecked page on its call-return stack, and
+  // nothing else here knows it any more.
   fextl::vector<uint64_t> RetiredCodePages;
 
   struct ReusableBlock {
@@ -359,6 +360,160 @@ struct GuestToHostMap {
       RetiredCodePages.erase(RetiredBegin, RetiredEnd);
     }
     return HadEntries;
+  }
+
+  // Invalidates only the compiled unit(s) matching EntryRIP / FailingRIP (and HostBlockBegin if known),
+  // leaving unrelated sibling blocks on the same 4 KiB page intact.
+  // Appends every invalidated guest entry RIP to OutEntries and every affected page index (addr >> 12)
+  // to OutPages. Returns true if any live or reusable block entry was dropped.
+  bool InvalidateBlock(uint64_t EntryRIP, uint64_t FailingRIP, fextl::vector<uint64_t>& OutEntries, fextl::vector<uint64_t>& OutPages,
+                       uint64_t HostBlockBegin = 0) {
+    auto lk = AcquireWriteLock();
+    bool Invalidated = false;
+    auto* Snap = CarriedStorage.get();
+
+    auto AppendUnique = [](fextl::vector<uint64_t>& Vec, uint64_t Val) {
+      if (std::ranges::find(Vec, Val) == Vec.end()) {
+        Vec.push_back(Val);
+      }
+    };
+
+    auto PruneFromVector = [](fextl::vector<uint64_t>& Vec, const fextl::vector<uint64_t>& Dropped) {
+      if (Dropped.size() <= 8) {
+        size_t i = 0;
+        while (i < Vec.size()) {
+          if (std::ranges::find(Dropped, Vec[i]) != Dropped.end()) {
+            Vec[i] = Vec.back();
+            Vec.pop_back();
+          } else {
+            ++i;
+          }
+        }
+      } else {
+        fextl::robin_set<uint64_t> DroppedSet(Dropped.begin(), Dropped.end());
+        size_t i = 0;
+        while (i < Vec.size()) {
+          if (DroppedSet.contains(Vec[i])) {
+            Vec[i] = Vec.back();
+            Vec.pop_back();
+          } else {
+            ++i;
+          }
+        }
+      }
+    };
+
+    auto CollectPages = [&](uint64_t Addr, std::span<const uint64_t> Pages, fextl::vector<uint64_t>& LocalPages) {
+      if (Pages.empty()) {
+        AppendUnique(LocalPages, Addr >> 12);
+      } else {
+        for (const auto CodePage : Pages) {
+          AppendUnique(LocalPages, CodePage >> 12);
+        }
+      }
+    };
+
+    auto RecordRetiredPage = [&](uint64_t PageIdx) {
+      const auto Pos = std::ranges::lower_bound(RetiredCodePages, PageIdx);
+      if (Pos == RetiredCodePages.end() || *Pos != PageIdx) {
+        RetiredCodePages.insert(Pos, PageIdx);
+      }
+    };
+
+    auto InvalidateTable = [&](auto& EntryMap, auto& RecordMap, auto& PageMap, bool IsLive) {
+      auto DropEntries = [&](const fextl::vector<uint64_t>& LocalEntries, const fextl::vector<uint64_t>& LocalPages) {
+        if (LocalEntries.empty()) {
+          return;
+        }
+        Invalidated = true;
+        for (const auto Entry : LocalEntries) {
+          if (IsLive) {
+            Erase(Entry, lk);
+          } else {
+            EntryMap.erase(Entry);
+          }
+          OutEntries.push_back(Entry);
+        }
+        // If a dropped unit spanned multiple pages, any of its pages (including FailingRIP's page when a
+        // basic block starts on a write-trapped page and runs into an inline-checked page) may be write-trapped.
+        // Record all pages of a multi-page unit in RetiredCodePages so a subsequent write to any of them still
+        // counts as a code drop and clears threads' call-return stacks even if no live entries remain on that page.
+        const bool MultiPage = LocalPages.size() > 1;
+        for (const auto PageIdx : LocalPages) {
+          if (auto PageIt = PageMap.find(PageIdx); PageIt != PageMap.end()) {
+            PruneFromVector(PageIt->second, LocalEntries);
+            if (PageIt->second.empty()) {
+              if (IsLive && Snap) {
+                Snap->Pages.erase(PageIdx);
+              }
+              PageMap.erase(PageIt);
+            }
+          }
+          if (MultiPage) {
+            RecordRetiredPage(PageIdx);
+          }
+          OutPages.push_back(PageIdx);
+        }
+      };
+
+      auto DropRecord = [&](auto RecordIt, uint64_t BlockBegin, uint64_t ExtraRIP = 0, std::span<const uint64_t> ExtraPages = {}) {
+        fextl::vector<uint64_t> LocalEntries;
+        fextl::vector<uint64_t> LocalPages;
+        LocalEntries.reserve(RecordIt->second.Entries.size() + (ExtraRIP != 0 ? 1 : 0));
+        for (const auto Entry : RecordIt->second.Entries) {
+          if (auto EntryIt = EntryMap.find(Entry); EntryIt != EntryMap.end() && EntryIt->second.BlockBegin == BlockBegin) {
+            LocalEntries.push_back(Entry);
+            CollectPages(Entry, EntryIt->second.CodePages(), LocalPages);
+          }
+        }
+        if (ExtraRIP != 0 && std::ranges::find(LocalEntries, ExtraRIP) == LocalEntries.end()) {
+          LocalEntries.push_back(ExtraRIP);
+          CollectPages(ExtraRIP, ExtraPages, LocalPages);
+        }
+        RecordMap.erase(RecordIt);
+        DropEntries(LocalEntries, LocalPages);
+      };
+
+      auto DropByRIP = [&](uint64_t TargetRIP) {
+        auto It = EntryMap.find(TargetRIP);
+        if (It == EntryMap.end()) {
+          if (IsLive && !FunctionStarts.empty()) {
+            FunctionStarts.erase(TargetRIP);
+          }
+          return;
+        }
+
+        const uint64_t BlockBegin = It->second.BlockBegin;
+        if (BlockBegin != 0) {
+          if (auto RecordIt = RecordMap.find(BlockBegin); RecordIt != RecordMap.end()) {
+            DropRecord(RecordIt, BlockBegin, TargetRIP, It->second.CodePages());
+            return;
+          }
+        }
+
+        fextl::vector<uint64_t> LocalEntries {TargetRIP};
+        fextl::vector<uint64_t> LocalPages;
+        CollectPages(TargetRIP, It->second.CodePages(), LocalPages);
+        DropEntries(LocalEntries, LocalPages);
+      };
+
+      if (HostBlockBegin != 0) {
+        if (auto RecordIt = RecordMap.find(HostBlockBegin); RecordIt != RecordMap.end()) {
+          DropRecord(RecordIt, HostBlockBegin);
+        }
+      }
+      DropByRIP(EntryRIP);
+      if (FailingRIP != EntryRIP) {
+        DropByRIP(FailingRIP);
+      }
+    };
+
+    InvalidateTable(BlockList, Blocks, CodePages, true);
+    if (!ReuseBlockList.empty() || !ReuseBlocks.empty()) {
+      InvalidateTable(ReuseBlockList, ReuseBlocks, ReuseCodePages, false);
+    }
+
+    return Invalidated;
   }
 
   void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries, const LookupCacheWriteLockToken&,
@@ -1367,6 +1522,50 @@ public:
       return true;
     }
     return false;
+  }
+
+  // Invalidates only the specified guest block entries on the specified pages from L1, L2, and CachedCodePages,
+  // leaving unrelated sibling blocks on the same pages intact.
+  // Requires CodeInvalidationMutex to be held exclusively (no GuestToHostMap::Lock needed).
+  bool InvalidateCacheEntries(std::span<const uint64_t> Entries, std::span<const uint64_t> Pages, bool ForceDropL1L2 = false) {
+    if (Entries.empty()) {
+      return false;
+    }
+
+    bool Dropped = false;
+    if (!CachedCodePages.empty()) {
+      size_t ErasedPages = 0;
+      for (const auto Page : Pages) {
+        if (!MayHaveCachedPage(Page)) {
+          continue;
+        }
+        auto It = CachedCodePages.find(Page);
+        if (It == CachedCodePages.end()) {
+          continue;
+        }
+        auto& PageEntries = It->second;
+        for (const auto Entry : Entries) {
+          if (PageEntries.erase(Entry) != 0) {
+            DropCacheEntry(Entry);
+            Dropped = true;
+          }
+        }
+        if (PageEntries.empty()) {
+          CachedCodePages.erase(It);
+          ++ErasedPages;
+        }
+      }
+      if (ErasedPages != 0) {
+        NoteCachedPageErased(ErasedPages);
+      }
+    }
+
+    if (ForceDropL1L2) {
+      for (const auto Entry : Entries) {
+        DropCacheEntry(Entry);
+      }
+    }
+    return Dropped;
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
