@@ -6,6 +6,10 @@
 #include <rpmalloc/rpmalloc.h>
 #include "CRT.h"
 
+// From RPMalloc.c
+extern "C" void FEX_rpmalloc_initialize();
+extern "C" void FEX_rpmalloc_thread_finalize();
+
 extern "C" {
 __attribute__((section(".CRT$FEXA"))) void (*FEXA)() = nullptr;
 __attribute__((section(".CRT$FEXZ"))) void (*FEXZ)() = nullptr;
@@ -40,7 +44,7 @@ void RunFuncArray(TFuncIt Begin, TFuncIt End, TArgs... Args) {
 
 namespace FEX::Windows {
 void InitCRTProcess() {
-  rpmalloc_initialize(nullptr);
+  FEX_rpmalloc_initialize();
 
   auto GNUCtorBegin = &__CTOR_LIST__[1];
   auto GNUCtorEnd = GNUCtorBegin;
@@ -62,6 +66,6 @@ void InitCRTThread() {
 
 void DeinitCRTThread() {
   RunFuncArray(&XLA, &XLZ, nullptr, DLL_THREAD_DETACH, nullptr);
-  rpmalloc_thread_finalize();
+  FEX_rpmalloc_thread_finalize();
 }
 } // namespace FEX::Windows

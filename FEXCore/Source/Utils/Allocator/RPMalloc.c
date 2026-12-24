@@ -63,6 +63,18 @@ static void* commit_block(void* ptr) {
   return ptr;
 }
 #else
+#include "KeptPages.h"
+
+void FEX_rpmalloc_initialize(void) {
+  kept_pages_install();
+  rpmalloc_initialize(0);
+}
+
+void FEX_rpmalloc_thread_finalize(void) {
+  kept_pages_release();
+  rpmalloc_thread_finalize();
+}
+
 static inline void* commit_block(void* ptr) {
   return ptr;
 }
