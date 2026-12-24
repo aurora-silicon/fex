@@ -76,7 +76,7 @@ namespace {
   }
 
   // What the two passes over a block ask about every op, so that they only have to look it up once.
-  enum OpTrait : uint16_t {
+  enum OpTrait : uint32_t {
     // Loads a statically allocated register.
     TRAIT_SRA_LOAD = 1U << 0,
     // A preference that got propagated through a tied source must not be hoisted across this op.
@@ -102,12 +102,21 @@ namespace {
     TRAIT_MOVE = 1U << 10,
     TRAIT_INLINE_CONSTANT = 1U << 11,
     TRAIT_GUEST_OPCODE = 1U << 12,
-    // The number of arguments is in the bits above.
-    TRAIT_ARGS_SHIFT = 13,
+    // OP_ALLOCATEGPR, OP_ALLOCATEGPRAFTER, or OP_ALLOCATEFPR.
+    TRAIT_IS_ALLOCATE = 1U << 13,
+    // Tied source index + 1 (0 if none), 3 bits [16:18].
+    TRAIT_TIED_SHIFT = 16,
+    TRAIT_TIED_MASK = 7U,
+    // Static RegClass (IR::GetRegClass(Op)), 3 bits [19:21].
+    TRAIT_CLASS_SHIFT = 19,
+    TRAIT_CLASS_MASK = 7U,
+    // The number of arguments is in the bits above [22:31].
+    TRAIT_ARGS_SHIFT = 22,
   };
 
   constexpr auto OpTraits = [] {
-    std::array<uint16_t, IR::OP_LAST + 1> Traits {};
+    static_assert(IR::NumClasses <= 8, "RegClass must fit in 3 trait bits");
+    std::array<uint32_t, IR::OP_LAST + 1> Traits {};
     for (size_t Op = 0; Op < Traits.size(); ++Op) {
       const uint32_t NumArgs = IR::IRRAArgs[Op];
       Traits[Op] |= NumArgs << TRAIT_ARGS_SHIFT;
@@ -115,12 +124,20 @@ namespace {
         // Too many for the bits that are left. This isn't a constant expression, so it doesn't compile.
         std::abort();
       }
+      const uint32_t ClassRaw = FEXCore::ToUnderlying(IR::IRRegClasses[Op]);
+      Traits[Op] |= (ClassRaw & TRAIT_CLASS_MASK) << TRAIT_CLASS_SHIFT;
       if (IR::IRDest[Op]) {
         Traits[Op] |= TRAIT_HAS_DEST;
       }
-      if (const int TiedIdx = GetTiedSourceForCoalesce(IR::IROps(Op));
-          TiedIdx >= 0 && TiedIdx < int(NumArgs) && !IR::HasSideEffects_[Op] && Op != IR::OP_VBSL) {
-        Traits[Op] |= TRAIT_PROPAGATES;
+      const int TiedIdx = GetTiedSourceForCoalesce(IR::IROps(Op));
+      if (TiedIdx >= 0) {
+        if (TiedIdx + 1 > int(TRAIT_TIED_MASK)) {
+          std::abort();
+        }
+        Traits[Op] |= uint32_t(TiedIdx + 1) << TRAIT_TIED_SHIFT;
+        if (TiedIdx < int(NumArgs) && !IR::HasSideEffects_[Op] && Op != IR::OP_VBSL) {
+          Traits[Op] |= TRAIT_PROPAGATES;
+        }
       }
       if (IR::HasSideEffects_[Op]) {
         Traits[Op] |= TRAIT_ENDS_CHAINS;
@@ -142,9 +159,10 @@ namespace {
     for (auto Op : {IR::OP_STOREREGISTER, IR::OP_STOREPF, IR::OP_STOREAF}) {
       Traits[Op] |= TRAIT_SRA_STORE | TRAIT_MAYBE_TRIVIAL;
     }
-    for (auto Op : {IR::OP_ALLOCATEGPR, IR::OP_ALLOCATEGPRAFTER, IR::OP_ALLOCATEFPR, IR::OP_RMWHANDLE}) {
-      Traits[Op] |= TRAIT_MAYBE_TRIVIAL;
+    for (auto Op : {IR::OP_ALLOCATEGPR, IR::OP_ALLOCATEGPRAFTER, IR::OP_ALLOCATEFPR}) {
+      Traits[Op] |= TRAIT_MAYBE_TRIVIAL | TRAIT_IS_ALLOCATE;
     }
+    Traits[IR::OP_RMWHANDLE] |= TRAIT_MAYBE_TRIVIAL;
     for (auto Op : {IR::OP_PUSH, IR::OP_POP, IR::OP_LOADMEM, IR::OP_STOREMEM, IR::OP_LOADCONTEXT, IR::OP_STORECONTEXT}) {
       Traits[Op] |= TRAIT_MERGES_WITH_SAME;
     }
@@ -731,35 +749,40 @@ private:
   }
 
   // The register that the result of an op should get. Invalid if there is none left.
-  PhysicalRegister ChooseReg(const IROp_Header* IROp, uint64_t FreeRegs) const {
+  PhysicalRegister ChooseReg(const IROp_Header* IROp, uint32_t Traits, uint64_t FreeRegs) const {
     // Try to handle tied registers. This can fail, the JIT will insert moves.
-    if (int TiedIdx = GetTiedSourceForCoalesce(IROp->Op); TiedIdx >= 0) {
-      auto Reg = PhysicalRegister(IROp->Args[TiedIdx]);
+    if (const uint32_t TiedPlusOne = (Traits >> TRAIT_TIED_SHIFT) & TRAIT_TIED_MASK; TiedPlusOne != 0) {
+      auto Reg = PhysicalRegister(IROp->Args[TiedPlusOne - 1]);
 
       if (Reg.AsRegClass() != RegClass::GPRFixed && Reg.AsRegClass() != RegClass::FPRFixed && (FreeRegs & GetRegBit(Reg))) {
         return Reg;
       }
     }
 
-    const RegClass Class = GetRegClassFromNode(IROp);
+    RegClass Class = static_cast<RegClass>((Traits >> TRAIT_CLASS_SHIFT) & TRAIT_CLASS_MASK);
+    if (Class == RegClass::Complex) {
+      Class = GetRegClassFromNode(IROp);
+    }
     const uint32_t Free = GetRegsOfClass(FreeRegs, Class);
 
     // Try to coalesce reserved pairs. Just a heuristic to remove some moves.
-    if (IROp->Op == OP_ALLOCATEGPR && IROp->C<IROp_AllocateGPR>()->ForPair) {
-      // Only choose base register R if R and R + 1 are both free
-      uint32_t Pairs = Free & (Free >> 1);
+    if (Traits & TRAIT_IS_ALLOCATE) [[unlikely]] {
+      if (IROp->Op == OP_ALLOCATEGPR && IROp->C<IROp_AllocateGPR>()->ForPair) {
+        // Only choose base register R if R and R + 1 are both free
+        uint32_t Pairs = Free & (Free >> 1);
 
-      // Only consider aligned registers in the pair region
-      constexpr uint32_t EVEN_BITS = 0x55555555;
-      Pairs &= (EVEN_BITS & ((1u << PairRegs) - 1));
+        // Only consider aligned registers in the pair region
+        constexpr uint32_t EVEN_BITS = 0x55555555;
+        Pairs &= (EVEN_BITS & ((1u << PairRegs) - 1));
 
-      if (Pairs) {
-        return PhysicalRegister(RegClass::GPR, std::countr_zero(Pairs));
-      }
-    } else if (IROp->Op == OP_ALLOCATEGPRAFTER) {
-      auto After = PhysicalRegister(IROp->Args[0]);
-      if ((After.Reg & 1) == 0 && Free & (1ull << (After.Reg + 1))) {
-        return PhysicalRegister(RegClass::GPR, After.Reg + 1);
+        if (Pairs) {
+          return PhysicalRegister(RegClass::GPR, std::countr_zero(Pairs));
+        }
+      } else if (IROp->Op == OP_ALLOCATEGPRAFTER) {
+        auto After = PhysicalRegister(IROp->Args[0]);
+        if ((After.Reg & 1) == 0 && Free & (1ull << (After.Reg + 1))) {
+          return PhysicalRegister(RegClass::GPR, After.Reg + 1);
+        }
       }
     }
 
@@ -770,7 +793,7 @@ private:
   void AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
     LOGMAN_THROW_A_FMT(PreferredReg(CodeNode).IsInvalid(), "Only nodes from before this pass have preferences");
 
-    if (const auto Reg = ChooseReg(IROp, Available); !Reg.IsInvalid()) {
+    if (const auto Reg = ChooseReg(IROp, OpTraits[IROp->Op], Available); !Reg.IsInvalid()) {
       SetReg(CodeNode, Reg);
     } else {
       SpillAndAssignReg(IROp, Block, CodeNode, Pivot);
@@ -1399,6 +1422,30 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           IREmit->RemovePostRA(CodeNode);
           continue;
         }
+
+        // Fast path for non-spilling SRA stores (1 arg, pre-assigned/no dest, usually coalesced).
+        if (!(AnySpilledBeforeThisInstruction | HasSpillSlots)) [[likely]] {
+          auto Arg = IROp->Args[0];
+          const bool Kill = Arg.HasKill();
+          Arg.ClearKill();
+          const Ref Value = View.GetNode(Arg);
+          const PhysicalRegister Reg = CurrentReg(Value);
+          LOGMAN_THROW_A_FMT(Reg.IsInvalid() ? !IsValidArg(Arg) : IsInRegisterFile(Value, FreeRegs), "sources in file");
+          FreeRegs |= GetRegBit(Reg) & (0 - uint64_t(Kill));
+          IROp->Args[0] = Reg.IsInvalid() ? Arg : OrderedNodeWrapper::FromImmediate(Reg.Raw);
+          if (Reg == SRAReg) {
+            IREmit->RemovePostRA(CodeNode);
+          } else if (MayPostRAMerge(View, LastNode, LastTraits, CodeNode, IROp, Traits) &&
+                     TryPostRAMerge(LastNode, CodeNode, IROp, LastNodeSameGuestOpcode)) {
+            IREmit->RemovePostRA(LastNode);
+            ForgetLastNode();
+          } else {
+            LastNode = CodeNode;
+            LastTraits = Traits;
+            LastNodeSameGuestOpcode = true;
+          }
+          continue;
+        }
       }
 
       // Fill all sources that are not already in the register file.
@@ -1409,38 +1456,39 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       // Also update next-use info, again only relevant if we've spilled.
       const int NumArgs = Traits >> TRAIT_ARGS_SHIFT;
 
-      if (AnySpilledBeforeThisInstruction) [[unlikely]] {
-        Available = FreeRegs;
-        for (int s = 0; s < NumArgs; ++s) {
-          auto V = IROp->Args[s];
-          V.ClearKill();
+      if (AnySpilledBeforeThisInstruction | HasSpillSlots) [[unlikely]] {
+        if (AnySpilledBeforeThisInstruction) {
+          Available = FreeRegs;
+          for (int s = 0; s < NumArgs; ++s) {
+            auto V = IROp->Args[s];
+            V.ClearKill();
 
-          if (!IsValidArg(V)) {
-            continue;
+            if (!IsValidArg(V)) {
+              continue;
+            }
+
+            Ref Old = IR->GetNode(V);
+
+            SourceIndex--;
+            LOGMAN_THROW_A_FMT(SourceIndex >= 0, "Consistent source count");
+            NextUses[V.ID().Value] = SourcesNextUses[SourceIndex];
+
+            if (!IsInRegisterFile(Old, Available)) {
+              IREmit->SetWriteCursorBefore(CodeNode);
+              ForgetLastNode();
+
+              Ref Fill = InsertFill(Old);
+
+              AssignReg(IR->GetOp<IROp_Header>(Fill), BlockIROp, Fill, IROp);
+              RemapReg(Old, PhysicalRegister(Fill));
+            }
           }
-
-          Ref Old = IR->GetNode(V);
-
-          SourceIndex--;
-          LOGMAN_THROW_A_FMT(SourceIndex >= 0, "Consistent source count");
-          NextUses[V.ID().Value] = SourcesNextUses[SourceIndex];
-
-          if (!IsInRegisterFile(Old, Available)) {
-            IREmit->SetWriteCursorBefore(CodeNode);
-            ForgetLastNode();
-
-            Ref Fill = InsertFill(Old);
-
-            AssignReg(IR->GetOp<IROp_Header>(Fill), BlockIROp, Fill, IROp);
-            RemapReg(Old, PhysicalRegister(Fill));
-          }
+          FreeRegs = Available;
         }
-        FreeRegs = Available;
-      }
 
-      // Not in the loop below, because the compiler makes a branch of it for each argument there.
-      if (HasSpillSlots) [[unlikely]] {
-        FreeKilledSpillSlots(IROp, NumArgs);
+        if (HasSpillSlots) {
+          FreeKilledSpillSlots(IROp, NumArgs);
+        }
       }
 
       for (int s = 0; s < NumArgs; ++s) {
@@ -1464,7 +1512,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         // Prioritize preferred registers. Without one the bit is 0.
         PhysicalRegister Reg = PreferredReg(CodeNode);
         if (!(FreeRegs & GetRegBit(Reg))) {
-          Reg = ChooseReg(IROp, FreeRegs);
+          Reg = ChooseReg(IROp, Traits, FreeRegs);
         }
 
         if (!Reg.IsInvalid()) [[likely]] {
