@@ -5,7 +5,14 @@
 
 namespace FEXCore::FaultSafeGuestRead {
 
-#if defined(ARCHITECTURE_arm64) && !defined(_WIN32)
+#if defined(ARCHITECTURE_arm64)
+// COFF has no visibility. Symbols aren't exported there unless they are listed.
+#ifdef _WIN32
+#define FAULT_LABEL(Name) ".globl " #Name "\n" #Name ":\n"
+#else
+#define FAULT_LABEL(Name) ".globl " #Name "\n.hidden " #Name "\n" #Name ":\n"
+#endif
+
 extern "C" {
 extern uint8_t FEX_ReadGuestByte_FaultInst;
 extern uint8_t FEX_CopyGuestBytes_Fault8;
@@ -17,9 +24,7 @@ extern uint8_t FEX_CopyGuestBytes_Done;
 __attribute__((naked, used)) FEX_DEFAULT_VISIBILITY int32_t ReadGuestByte(const uint8_t* Src) {
   __asm volatile(R"(
     hint #34
-  .globl FEX_ReadGuestByte_FaultInst
-  .hidden FEX_ReadGuestByte_FaultInst
-  FEX_ReadGuestByte_FaultInst:
+  )" FAULT_LABEL(FEX_ReadGuestByte_FaultInst) R"(
     ldrb w0, [x0]
     ret
   )" ::
@@ -35,9 +40,7 @@ __attribute__((naked, used)) FEX_DEFAULT_VISIBILITY size_t CopyGuestBytes(void* 
   1:
     cmp x2, #8
     b.lo FEX_CopyGuestBytes_ByteLoop
-  .globl FEX_CopyGuestBytes_Fault8
-  .hidden FEX_CopyGuestBytes_Fault8
-  FEX_CopyGuestBytes_Fault8:
+  )" FAULT_LABEL(FEX_CopyGuestBytes_Fault8) R"(
     ldr x3, [x1]
     add x1, x1, #8
     str x3, [x0], #8
@@ -45,13 +48,9 @@ __attribute__((naked, used)) FEX_DEFAULT_VISIBILITY size_t CopyGuestBytes(void* 
     sub x2, x2, #8
     b 1b
 
-  .globl FEX_CopyGuestBytes_ByteLoop
-  .hidden FEX_CopyGuestBytes_ByteLoop
-  FEX_CopyGuestBytes_ByteLoop:
+  )" FAULT_LABEL(FEX_CopyGuestBytes_ByteLoop) R"(
     cbz x2, FEX_CopyGuestBytes_Done
-  .globl FEX_CopyGuestBytes_Fault1
-  .hidden FEX_CopyGuestBytes_Fault1
-  FEX_CopyGuestBytes_Fault1:
+  )" FAULT_LABEL(FEX_CopyGuestBytes_Fault1) R"(
     ldrb w3, [x1]
     add x1, x1, #1
     strb w3, [x0], #1
@@ -59,9 +58,7 @@ __attribute__((naked, used)) FEX_DEFAULT_VISIBILITY size_t CopyGuestBytes(void* 
     sub x2, x2, #1
     cbnz x2, FEX_CopyGuestBytes_ByteLoop
 
-  .globl FEX_CopyGuestBytes_Done
-  .hidden FEX_CopyGuestBytes_Done
-  FEX_CopyGuestBytes_Done:
+  )" FAULT_LABEL(FEX_CopyGuestBytes_Done) R"(
     mov x0, x4
     ret
   )" ::
@@ -85,6 +82,7 @@ FEX_DEFAULT_VISIBILITY bool TryHandleFault(uint64_t& PC, uint64_t& X0, uint64_t 
   return false;
 }
 
+#undef FAULT_LABEL
 #else
 
 FEX_DEFAULT_VISIBILITY int32_t ReadGuestByte(const uint8_t* Src) {

@@ -153,6 +153,27 @@ public:
   FEX_DEFAULT_VISIBILITY virtual FEXCore::Core::InternalThreadState* CreateThread(const FEXCore::Core::CPUState* NewThreadState = nullptr) = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void DestroyThread(FEXCore::Core::InternalThreadState* Thread) = 0;
+
+  /**
+   * @brief Keeps the state of a thread that ended, so that a new thread can use it. This saves setting up a JIT and its caches, and the new
+   * thread finds the code that the old one has looked up.
+   *
+   * The frontend must call InvalidateThreadCachedCodeRange for it like for any other thread, and can still give it to DestroyThread.
+   * ParkThread and UnparkThread must not run at the same time as InvalidateThreadCachedCodeRange.
+   *
+   * @return false if this state isn't worth keeping, or can't be used again. The frontend has to destroy it then.
+   */
+  FEX_DEFAULT_VISIBILITY virtual bool ParkThread(FEXCore::Core::InternalThreadState* Thread) = 0;
+
+  /**
+   * @brief Gives a parked thread the registers of a new one. Then it is like what CreateThread returns, except that the frontend's pointers
+   * in it (CallRetStackBase, FrontendPtr and ThreadStats) don't change. It stays parked until UnparkThread.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void
+  ResetParkedThread(FEXCore::Core::InternalThreadState* Thread, const FEXCore::Core::CPUState& NewThreadState) = 0;
+
+  ///< To be called before a parked thread runs.
+  FEX_DEFAULT_VISIBILITY virtual void UnparkThread(FEXCore::Core::InternalThreadState* Thread) = 0;
 #ifndef _WIN32
   // Waits for the running disk cache store and holds back the next one until ResumeAfterFork. Call it once per fork, before the first
   // LockBeforeFork: the store may need those locks, and retrying them must not let another store start. Several threads can pause at once.
@@ -168,6 +189,10 @@ public:
     return false;
   }
 #endif
+  // Call it before the other threads of a process get killed while this one goes on, without any lock of FEXCore. Does the stores that
+  // wait for the disk cache and ends the threads of FEXCore, as a killed one could hold a lock that the last thread needs. Nothing is
+  // stored after that. The other threads should be stopped and hold no lock, but it returns after about two seconds in any case.
+  FEX_DEFAULT_VISIBILITY virtual void PrepareForProcessEnd() = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetThunkHandler(FEXCore::ThunkHandler* Handler) = 0;

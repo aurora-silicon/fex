@@ -268,3 +268,47 @@ TEST_CASE("Allocator - small requests reserve and release complete host pages") 
 
   Alloc::OSAllocator::ReleaseAllocatorWorkaround(std::move(Allocator));
 }
+
+TEST_CASE("Allocator - uses a large region in parts") {
+  const size_t HostPageSize = std::max<size_t>(FEXCore::Allocator::GetHostPageSize(), FEXCore::Utils::FEX_PAGE_SIZE);
+  constexpr size_t GB = 1024ULL * 1024 * 1024;
+  constexpr size_t RegionSize = 2048 * GB;
+  constexpr int Flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  auto* Region = static_cast<uint8_t*>(mmap(nullptr, RegionSize, PROT_NONE, Flags | MAP_NORESERVE, -1, 0));
+  REQUIRE(Region != MAP_FAILED);
+  fextl::vector<FEXCore::Allocator::MemoryRegion> Regions {{.Ptr = Region, .Size = RegionSize}};
+  auto Allocator = Alloc::OSAllocator::Create64BitAllocatorWithRegions(Regions);
+
+  const auto Map = [&](void* Hint, size_t Size, int ExtraFlags = 0) {
+    auto* Ptr = static_cast<uint8_t*>(Allocator->Mmap(Hint, Size, PROT_READ, Flags | ExtraFlags, -1, 0));
+    REQUIRE(!HasSyscallError(Ptr));
+    REQUIRE(Ptr >= Region);
+    REQUIRE(Ptr + Size <= Region + RegionSize);
+    return Ptr;
+  };
+
+  auto* First = Map(nullptr, HostPageSize);
+  // A bitmap for all of the region would be 64 MB with 4 KB pages, and 16 MB with 16 KB pages.
+  CHECK(First < Region + 64 * 1024 * 1024 + 2 * HostPageSize + 256 * GB / HostPageSize / 8 + HostPageSize);
+
+  // Addresses that nothing has used yet, one of them where the bitmap of a part could be.
+  for (const size_t Offset : {1500 * GB, 1024 * GB + 64 * 1024 * 1024 + HostPageSize, RegionSize - HostPageSize}) {
+    auto* Ptr = Map(Region + Offset, HostPageSize, MAP_FIXED_NOREPLACE);
+    CHECK(Ptr == Region + Offset);
+    CHECK(Allocator->Mmap(Region + Offset, HostPageSize, PROT_READ, Flags | MAP_FIXED_NOREPLACE, -1, 0) == reinterpret_cast<void*>(-EEXIST));
+  }
+
+  // More than one part
+  auto* Large = Map(nullptr, 300 * GB);
+  auto* Second = Map(nullptr, HostPageSize);
+  CHECK((Second + HostPageSize <= Large || Second >= Large + 300 * GB));
+  CHECK(Second != First);
+  REQUIRE(Allocator->Munmap(Large, 300 * GB) == 0);
+  CHECK(Map(Large, 300 * GB, MAP_FIXED_NOREPLACE) == Large);
+
+  // There is no room for this much in one piece anymore.
+  CHECK(HasSyscallError(Allocator->Mmap(nullptr, 1600 * GB, PROT_READ, Flags, -1, 0)));
+
+  Alloc::OSAllocator::ReleaseAllocatorWorkaround(std::move(Allocator));
+  REQUIRE(munmap(Region, RegionSize) == 0);
+}

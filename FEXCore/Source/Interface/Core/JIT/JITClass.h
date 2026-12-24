@@ -199,6 +199,18 @@ private:
   };
   fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
 
+  // The rare case of a vector operation that checks for it with a branch, behind the code of the block.
+  struct PendingVectorStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel ResumeLabel;
+    const IR::IROp_Header* IROp;
+    IR::Ref Node;
+    // The guest instruction that the stub belongs to, for signals.
+    FEXCore::Core::DebugDataGuestOpcode GuestOpcode;
+  };
+  fextl::vector<PendingVectorStub> PendingVectorStubs;
+  void EmitVectorStub(const PendingVectorStub& Stub);
+
   // Raises #DE for one division.
   struct PendingDivideErrorStub {
     ARMEmitter::ForwardLabel Label;
