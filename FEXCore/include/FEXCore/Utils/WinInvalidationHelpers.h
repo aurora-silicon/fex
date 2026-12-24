@@ -130,4 +130,40 @@ inline RWXProtectSubrange NextRWXProtectSubrange(uint64_t ProtAddress, uint64_t 
   return {ProtAddress, SubEnd, false, false};
 }
 
+struct DataWriteInvalidationSubrange {
+  uint64_t Start {0};
+  uint64_t End {0};
+  bool Skip {false};
+};
+
+// Splits [Address, RangeEnd) for data-write / instruction-cache-flush invalidation.
+// When SkipInlineSMC is true, subranges fully covered by (RWXIntervals ∩ InlineSMCIntervals)
+// are marked Skip because every compiled block on those pages already runs inline ValidateCode.
+inline DataWriteInvalidationSubrange NextNonInlineInvalidationSubrange(uint64_t Address, uint64_t RangeEnd, bool SkipInlineSMC,
+                                                                       const FEXCore::IntervalList<uint64_t>& RWXIntervals,
+                                                                       const FEXCore::IntervalList<uint64_t>& InlineSMCIntervals) {
+  if (Address >= RangeEnd) {
+    return {Address, Address, true};
+  }
+  if (!SkipInlineSMC) {
+    return {Address, RangeEnd, false};
+  }
+
+  const auto RWXQuery = RWXIntervals.Query(Address);
+  if (!RWXQuery.Enclosed) {
+    const uint64_t SubEnd = RWXQuery.Size ? std::min(RangeEnd, SaturatingRangeEnd(Address, RWXQuery.Size)) : RangeEnd;
+    return {Address, SubEnd, false};
+  }
+
+  const uint64_t RWXEnd = std::min(RangeEnd, SaturatingRangeEnd(Address, RWXQuery.Size));
+  const auto InlineQuery = InlineSMCIntervals.Query(Address);
+  if (InlineQuery.Enclosed) {
+    const uint64_t InlineEnd = std::min(RangeEnd, SaturatingRangeEnd(Address, InlineQuery.Size));
+    return {Address, std::min(RWXEnd, InlineEnd), true};
+  }
+
+  const uint64_t SubEnd = InlineQuery.Size ? std::min(RWXEnd, SaturatingRangeEnd(Address, InlineQuery.Size)) : RWXEnd;
+  return {Address, SubEnd, false};
+}
+
 } // namespace FEXCore::WinInvalidation

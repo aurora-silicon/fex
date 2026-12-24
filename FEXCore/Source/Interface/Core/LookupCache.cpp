@@ -12,10 +12,19 @@ $end_info$
 
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
+#include "Utils/crc32.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstring>
+#ifndef _WIN32
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#else
+#include <synchapi.h>
+#endif
 
 namespace FEXCore {
 GuestToHostMap::GuestToHostMap()
@@ -336,6 +345,260 @@ void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
   Shared->ClearCache(lk);
 }
 
+void GuestToHostMap::ClearCarryPending() {
+  if (CarryPending.exchange(0, std::memory_order_release) != 0) {
+#ifndef _WIN32
+    ::syscall(SYS_futex, &CarryPending, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, INT_MAX);
+#else
+    WakeByAddressAll(&CarryPending);
+#endif
+  }
+}
+
+void GuestToHostMap::WaitForCarryDone(uint32_t TimeoutMs) {
+  uint32_t Expected = 1;
+  if (CarryPending.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+#ifndef _WIN32
+  struct timespec Ts {};
+  Ts.tv_sec = TimeoutMs / 1000;
+  Ts.tv_nsec = static_cast<long>(TimeoutMs % 1000) * 1'000'000L;
+  ::syscall(SYS_futex, &CarryPending, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, Expected, &Ts);
+#else
+  WaitOnAddress(&CarryPending, &Expected, sizeof(Expected), TimeoutMs);
+#endif
+}
+
+bool GuestToHostMap::MatchesLiveGuestBytes(uint64_t UnitEntryRIP, std::span<const ValidateSpan> Spans, bool Is64BitMode) {
+  if (Spans.empty()) {
+    return false;
+  }
+  for (const auto& Span : Spans) {
+    uint64_t Addr = UnitEntryRIP + Span.GuestOffset;
+    if (!Is64BitMode) {
+      Addr &= 0xFFFF'FFFFULL;
+    }
+    if (FEXCore::Utils::crc32(reinterpret_cast<const uint8_t*>(Addr), Span.Length) != Span.CRC) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void GuestToHostMap::RecordSMCMutationLocked(uint64_t EntryRIP, const LookupCacheWriteLockToken&) {
+  if (!EntryRIP) {
+    return;
+  }
+  auto It = SMCMutationCounts.find(EntryRIP);
+  if (It == SMCMutationCounts.end()) {
+    if (SMCMutationCounts.size() >= MAX_TOTAL_SMC_VARIANTS) {
+      return;
+    }
+    SMCMutationCounts.emplace(EntryRIP, uint16_t {1});
+    return;
+  }
+  if (It->second < std::numeric_limits<uint16_t>::max()) {
+    ++It->second;
+  }
+  if (It->second >= HOT_MUTATED_SMC_THRESHOLD && !HasHotMutatedSMCRIPs.load(std::memory_order_relaxed)) {
+    HasHotMutatedSMCRIPs.store(true, std::memory_order_relaxed);
+  }
+}
+
+void GuestToHostMap::ParkSMCVariantLocked(uint64_t BlockBegin, const BlockRecord& Record,
+                                          const fextl::vector<std::pair<uint64_t, uint64_t>>& LiveEntries,
+                                          const fextl::vector<uint64_t>& FullPages, const LookupCacheWriteLockToken&) {
+  if (!BlockBegin || !Record.UnitEntryRIP || Record.ValidateSpans.empty() || Record.ValidateSpans.size() > MAX_SMC_VARIANT_SPANS ||
+      LiveEntries.empty() || LiveEntries.size() > MAX_SMC_VARIANT_ENTRIES) {
+    return;
+  }
+
+  auto& List = SMCVariants[Record.UnitEntryRIP];
+  for (const auto& Existing : List) {
+    if (Existing.BlockBegin == BlockBegin || Existing.ValidateSpans == Record.ValidateSpans) {
+      return;
+    }
+  }
+
+  if (List.size() >= MAX_SMC_VARIANTS_PER_RIP) {
+    List.erase(List.begin());
+    --TotalSMCVariants;
+  }
+  if (TotalSMCVariants >= MAX_TOTAL_SMC_VARIANTS) {
+    return;
+  }
+
+  List.push_back(SMCVariant {
+    .UnitEntryRIP = Record.UnitEntryRIP,
+    .BlockBegin = BlockBegin,
+    .Size = Record.Size,
+    .Entries = LiveEntries,
+    .CodePages = FullPages,
+    .ValidateSpans = Record.ValidateSpans,
+  });
+  ++TotalSMCVariants;
+
+  for (const auto PageAddr : FullPages) {
+    auto& PageRIPs = SMCVariantCodePages[PageAddr >> 12];
+    if (std::ranges::find(PageRIPs, Record.UnitEntryRIP) == PageRIPs.end()) {
+      PageRIPs.push_back(Record.UnitEntryRIP);
+    }
+  }
+}
+
+void GuestToHostMap::EraseSMCVariantsForPagesLocked(uint64_t StartPage, uint64_t EndPage, const LookupCacheWriteLockToken&) {
+  auto EraseRIP = [&](uint64_t UnitEntryRIP) {
+    if (auto VarIt = SMCVariants.find(UnitEntryRIP); VarIt != SMCVariants.end()) {
+      TotalSMCVariants -= VarIt->second.size();
+      SMCVariants.erase(VarIt);
+    }
+    SMCMutationCounts.erase(UnitEntryRIP);
+  };
+
+  if (StartPage == EndPage) {
+    if (auto It = SMCVariantCodePages.find(StartPage); It != SMCVariantCodePages.end()) {
+      for (const auto UnitEntryRIP : It->second) {
+        EraseRIP(UnitEntryRIP);
+      }
+      SMCVariantCodePages.erase(It);
+    }
+    return;
+  }
+
+  auto Lower = SMCVariantCodePages.lower_bound(StartPage);
+  auto Upper = SMCVariantCodePages.upper_bound(EndPage);
+  for (auto It = Lower; It != Upper; ++It) {
+    for (const auto UnitEntryRIP : It->second) {
+      EraseRIP(UnitEntryRIP);
+    }
+  }
+  SMCVariantCodePages.erase(Lower, Upper);
+}
+
+bool GuestToHostMap::TryActivateSMCVariantLocked(uint64_t EntryRIP, uint64_t RequiredRIP, uint64_t ExcludeBlockBegin, bool Is64BitMode,
+                                                 const LookupCacheWriteLockToken& lk,
+                                                 fextl::vector<std::pair<uint64_t, uint64_t>>& OutEntries,
+                                                 fextl::vector<uint64_t>& OutPages) {
+  auto VarIt = SMCVariants.find(EntryRIP);
+  if (VarIt == SMCVariants.end() || VarIt->second.empty()) {
+    return false;
+  }
+
+  auto& List = VarIt->second;
+  size_t MatchIdx = List.size();
+  for (size_t i = 0; i < List.size(); ++i) {
+    const auto& Candidate = List[i];
+    if (Candidate.BlockBegin == ExcludeBlockBegin) {
+      continue;
+    }
+    const bool HasRequired =
+      std::ranges::any_of(Candidate.Entries, [RequiredRIP](const auto& Pair) { return Pair.first == RequiredRIP; });
+    if (!HasRequired) {
+      continue;
+    }
+    if (MatchesLiveGuestBytes(Candidate.UnitEntryRIP, Candidate.ValidateSpans, Is64BitMode)) {
+      MatchIdx = i;
+      break;
+    }
+  }
+
+  if (MatchIdx == List.size()) {
+    return false;
+  }
+
+  SMCVariant Matched = std::move(List[MatchIdx]);
+  List.erase(List.begin() + static_cast<std::ptrdiff_t>(MatchIdx));
+  --TotalSMCVariants;
+  if (List.empty()) {
+    SMCVariants.erase(VarIt);
+  }
+
+  auto PruneFromPage = [](fextl::vector<uint64_t>& Vec, const fextl::vector<uint64_t>& Dropped) {
+    size_t i = 0;
+    while (i < Vec.size()) {
+      if (std::ranges::find(Dropped, Vec[i]) != Dropped.end()) {
+        Vec[i] = Vec.back();
+        Vec.pop_back();
+      } else {
+        ++i;
+      }
+    }
+  };
+
+  // Deactivate and park the currently active block at EntryRIP (if any) before installing Matched.
+  // Never mutate CarriedStorage here because callers hold CodeInvalidationMutex shared, not exclusive.
+  if (auto ActiveIt = BlockList.find(EntryRIP); ActiveIt != BlockList.end()) {
+    const uint64_t OldBlockBegin = ActiveIt->second.BlockBegin;
+    if (OldBlockBegin != 0 && OldBlockBegin != Matched.BlockBegin) {
+      if (auto OldRecIt = Blocks.find(OldBlockBegin); OldRecIt != Blocks.end()) {
+        fextl::vector<uint64_t> OldEntryRIPs;
+        fextl::vector<std::pair<uint64_t, uint64_t>> OldEntryPairs;
+        fextl::vector<uint64_t> OldFullPages;
+        const bool CanParkOld = !OldRecIt->second.ValidateSpans.empty() && OldRecIt->second.UnitEntryRIP != 0 &&
+                                OldRecIt->second.Entries.size() <= MAX_SMC_VARIANT_ENTRIES;
+        for (const auto Entry : OldRecIt->second.Entries) {
+          if (auto EIt = BlockList.find(Entry); EIt != BlockList.end() && EIt->second.BlockBegin == OldBlockBegin) {
+            OldEntryRIPs.push_back(Entry);
+            OldEntryPairs.emplace_back(Entry, EIt->second.HostCode);
+            const auto Pages = EIt->second.CodePages();
+            if (Pages.empty()) {
+              const uint64_t P = Entry & FEXCore::Utils::FEX_PAGE_MASK;
+              if (std::ranges::find(OldFullPages, P) == OldFullPages.end()) {
+                OldFullPages.push_back(P);
+              }
+            } else {
+              for (const auto P : Pages) {
+                const uint64_t Aligned = P & FEXCore::Utils::FEX_PAGE_MASK;
+                if (std::ranges::find(OldFullPages, Aligned) == OldFullPages.end()) {
+                  OldFullPages.push_back(Aligned);
+                }
+              }
+            }
+          }
+        }
+        if (CanParkOld && !OldEntryPairs.empty()) {
+          ParkSMCVariantLocked(OldBlockBegin, OldRecIt->second, OldEntryPairs, OldFullPages, lk);
+        }
+        Blocks.erase(OldRecIt);
+        for (const auto Entry : OldEntryRIPs) {
+          Erase(Entry, lk, false);
+        }
+        for (const auto PageAddr : OldFullPages) {
+          if (auto PageIt = CodePages.find(PageAddr >> 12); PageIt != CodePages.end()) {
+            PruneFromPage(PageIt->second, OldEntryRIPs);
+            if (PageIt->second.empty()) {
+              CodePages.erase(PageIt);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Sever any incoming links to Matched's entry points before installing Matched.
+  fextl::vector<uint64_t> MatchedEntryRIPs;
+  MatchedEntryRIPs.reserve(Matched.Entries.size());
+  for (const auto& [GuestAddr, HostAddr] : Matched.Entries) {
+    MatchedEntryRIPs.push_back(GuestAddr);
+    Erase(GuestAddr, lk, false);
+  }
+
+  for (const auto PageAddr : Matched.CodePages) {
+    AddBlockExecutableRange(MatchedEntryRIPs, PageAddr, FEXCore::Utils::FEX_PAGE_SIZE, lk);
+  }
+  for (const auto& [GuestAddr, HostAddr] : Matched.Entries) {
+    const auto& Entry = AddBlockMapping(GuestAddr, Matched.CodePages, reinterpret_cast<void*>(HostAddr), lk, Matched.BlockBegin);
+    Entry.MarkUsed();
+  }
+  AddBlockRecord(Matched.BlockBegin, Matched.Size, std::move(MatchedEntryRIPs), lk, BlockOrigin::Reused, Matched.UnitEntryRIP,
+                 std::move(Matched.ValidateSpans));
+
+  OutEntries = std::move(Matched.Entries);
+  OutPages = std::move(Matched.CodePages);
+  return true;
+}
+
 void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   // Allocate a new pointer from the BlockLinks pma again.
   {
@@ -348,6 +611,11 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   BlockList.clear();
   FunctionStarts.clear();
   Blocks.clear();
+  SMCVariants.clear();
+  SMCVariantCodePages.clear();
+  SMCMutationCounts.clear();
+  TotalSMCVariants = 0;
+  HasHotMutatedSMCRIPs.store(false, std::memory_order_relaxed);
   DropReusableBlocks(lk);
 }
 
@@ -387,6 +655,11 @@ fextl::vector<GuestToHostMap::RecordedLink> GuestToHostMap::Retire(const LookupC
   FunctionStarts.clear();
   CodePages.clear();
   Blocks.clear();
+  SMCVariants.clear();
+  SMCVariantCodePages.clear();
+  SMCMutationCounts.clear();
+  TotalSMCVariants = 0;
+  HasHotMutatedSMCRIPs.store(false, std::memory_order_relaxed);
   return Links;
 }
 

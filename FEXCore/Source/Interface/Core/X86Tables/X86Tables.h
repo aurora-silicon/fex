@@ -129,6 +129,7 @@ struct DecodedOperand {
     Literal,
     LiteralRelocation,
     LiteralPatchable,
+    LiteralLiveSMC,
     SIB,
     SIBRelocation
   };
@@ -163,6 +164,9 @@ struct DecodedOperand {
   bool IsLiteralPatchable() const {
     return Type == OpType::LiteralPatchable;
   }
+  bool IsLiteralLiveSMC() const {
+    return Type == OpType::LiteralLiveSMC;
+  }
   bool IsSIB() const {
     return Type == OpType::SIB;
   }
@@ -171,7 +175,7 @@ struct DecodedOperand {
   }
 
   uint64_t Literal() const {
-    LOGMAN_THROW_A_FMT(IsLiteral() || IsLiteralPatchable(), "Precondition: must be a literal");
+    LOGMAN_THROW_A_FMT(IsLiteral() || IsLiteralPatchable() || IsLiteralLiveSMC(), "Precondition: must be a literal");
     return Data.Literal.Value;
   }
 

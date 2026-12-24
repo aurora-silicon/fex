@@ -61,7 +61,7 @@ public:
     }
 
     auto [FirstIt, EndIt] =
-      std::equal_range(Intervals.begin(), Intervals.end(), Entry, [](const auto& LHS, const auto& RHS) { return LHS.End <= RHS.Offset; });
+      std::equal_range(Intervals.begin(), Intervals.end(), Entry, [](const auto& LHS, const auto& RHS) { return LHS.End < RHS.Offset; });
 
     if (FirstIt == EndIt) {
       // No overlaps

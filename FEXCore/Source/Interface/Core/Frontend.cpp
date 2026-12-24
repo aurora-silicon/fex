@@ -1869,6 +1869,9 @@ void Decoder::BranchTargetInMultiblockRange() {
     break;
   case 0xE9:
   case 0xEB: // Both are unconditional JMP instructions
+    if (DecodeInst->Src[0].IsLiteralLiveSMC()) {
+      return;
+    }
     TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
     Conditional = false;
     break;
@@ -1984,6 +1987,9 @@ bool Decoder::InstCanContinue() const {
   const auto GPRSize = GetGPROpSize();
 
   if (DecodeInst->OP == 0xE8) { // Call - immediate target
+    if (DecodeInst->Src[0].IsLiteralLiveSMC()) {
+      return false;
+    }
     const uint64_t NextRIP = DecodeInst->PC + DecodeInst->InstSize;
     TargetRIP = DecodeInst->PC + DecodeInst->InstSize + DecodeInst->Src[0].Literal();
 
@@ -2290,8 +2296,12 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       // Leave code that is already translated as an exit, which block linking turns into a branch to that translation. Decoding it
       // again would translate it twice: a branch back into a large multiblock would translate everything after it once more.
       // The code caches need multiblocks that do not depend on what else ran before, so they keep decoding.
+      // Inline-SMC units are never stored in DiskCache, so allow deduping them once past any DiskCache prefix pause.
       // Code that counts how often it runs doesn't matter here, as it runs only a few times.
-      if (!EntryBlock && CanDedupBlock &&
+      const bool AllowInlineSMCDedup = GuestSizePause == 0 && !CTX->CodeCache.IsGeneratingCache && !Relocations &&
+                                       (ExecutableRangeNeedsInlineSMCChecks ||
+                                        (!BlockInfo.Blocks.empty() && BlockInfo.Blocks.front().ForceFullSMCDetection));
+      if (!EntryBlock && (CanDedupBlock || AllowInlineSMCDedup) &&
           (CTX->Config.HotCount() > 0 ? Thread->LookupCache->HasFinalBlock(RIPToDecode) : Thread->LookupCache->FindBlock(Thread, RIPToDecode) != 0)) {
         Paused = false;
         continue;
@@ -2392,6 +2402,44 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       if (HitInlineSMCCheckRange) {
         BlockIt->ForceFullSMCDetection = true;
+      }
+
+      // For hot self-modifying stubs that patch operands repeatedly (e.g. trampoline targets/immediates),
+      // validate only the prefix/opcode bytes and read the operand live from guest memory so operand-only
+      // patches execute without triggering ValidateCode failures or recompilations.
+      if (HotMutatedSMCRIP && (BlockIt->ForceFullSMCDetection || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL) &&
+          BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS && BlockInfo.Is64BitMode && !Relocations &&
+          !CTX->CodeCache.IsGeneratingCache && !CTX->Config.SingleStepConfig() && MaxInst != 1 &&
+          !Thread->CurrentFrame->State.Dr7 &&
+          (OpAddress & FEXCore::Utils::FEX_PAGE_MASK) == ((OpEndAddress - 1) & FEXCore::Utils::FEX_PAGE_MASK) &&
+          !(DecodeInst->Flags &
+            (DecodeFlags::FLAG_OPERAND_SIZE | DecodeFlags::FLAG_ADDRESS_SIZE | DecodeFlags::FLAG_SEGMENTS | DecodeFlags::FLAG_LOCK))) {
+        auto MarkLiveSMCLiteral = [&](uint8_t OpcodeValidateLen, uint8_t FieldWidth) {
+          const uint64_t Val = DecodeInst->Src[0].Data.Literal.Value;
+          const uint8_t Size = DecodeInst->Src[0].Data.Literal.Size;
+          DecodeInst->ValidateSize = OpcodeValidateLen;
+          DecodeInst->InstCRC = FEXCore::Utils::crc32(Instruction.data(), OpcodeValidateLen);
+          DecodeInst->Src[0].Type = X86Tables::DecodedOperand::OpType::LiteralLiveSMC;
+          DecodeInst->Src[0].Data.LiteralPatchable.Value = Val;
+          DecodeInst->Src[0].Data.LiteralPatchable.Size = Size;
+          DecodeInst->Src[0].Data.LiteralPatchable.FieldOffset = OpcodeValidateLen;
+          DecodeInst->Src[0].Data.LiteralPatchable.Width = FieldWidth;
+          BlockInfo.HasNonDiskCacheableInline = true;
+        };
+
+        if ((DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8]) &&
+            DecodeInst->InstSize == 5 && DecodeInst->Src[0].IsLiteral()) {
+          MarkLiveSMCLiteral(1, 4);
+        } else if (DecodeInst->OP >= 0xB8 && DecodeInst->OP <= 0xBF &&
+                   DecodeInst->TableInfo == &X86Tables::BaseOps[DecodeInst->OP] && DecodeInst->Dest.IsGPR() &&
+                   DecodeInst->Src[0].IsLiteral()) {
+          if (DecodeInst->InstSize == 10 && DecodeInst->Src[0].Data.Literal.Size == 8) {
+            MarkLiveSMCLiteral(2, 8);
+          } else if ((DecodeInst->InstSize == 5 || DecodeInst->InstSize == 6) &&
+                     !(DecodeInst->Flags & DecodeFlags::FLAG_REX_WIDENING) && DecodeInst->Src[0].Data.Literal.Size == 4) {
+            MarkLiveSMCLiteral(static_cast<uint8_t>(DecodeInst->InstSize - 4), 4);
+          }
+        }
       }
 
       // if we weren't provided relocations (guest JIT), try to detect what we can
@@ -2600,6 +2648,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   // Protections may have changed since the last decode, and whether code needs inline SMC checks depends on them
   ExecutableRangeBase = 0;
   ExecutableRangeEnd = 0;
+  HotMutatedSMCRIP = Thread && Thread->LookupCache && Thread->LookupCache->Shared &&
+                     Thread->LookupCache->Shared->IsHotMutatedSMCRIP(PC);
 
   // Decode operating mode from thread's CS segment.
   const auto CSSegment = Core::CPUState::GetSegmentFromIndex(Thread->CurrentFrame->State, Thread->CurrentFrame->State.cs_idx);

@@ -410,6 +410,8 @@ private:
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
   bool ExecutableRangeNeedsInlineSMCChecks {};
+  // Set when EntryPoint has mutated repeatedly via inline SMC in this CodeBuffer generation.
+  bool HotMutatedSMCRIP {};
   // Set when any byte of the current instruction came from a range that needs inline SMC checks
   bool HitInlineSMCCheckRange {};
   bool HitNonExecutableRange {};

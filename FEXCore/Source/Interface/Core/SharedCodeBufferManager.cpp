@@ -230,10 +230,11 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t 
   if (Replacing) {
     Replaced.push_back(std::move(Latest));
     // Until RetireOldCodeBuffers has carried the blocks that keep running into it
-    Buffer->LookupCache->CarryPending.store(true, std::memory_order_relaxed);
+    Buffer->LookupCache->CarryPending.store(1, std::memory_order_relaxed);
   }
 
   Latest = Buffer;
+  LatestRawPtr.store(Latest.get(), std::memory_order_release);
 
   if (Replacing) {
     RetirePending.store(true, std::memory_order_release);

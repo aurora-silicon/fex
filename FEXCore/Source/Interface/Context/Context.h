@@ -457,6 +457,15 @@ public:
 
   void RemoveCustomIREntrypoint(FEXCore::Core::InternalThreadState* Thread, uintptr_t Entrypoint);
 
+  // Snapshot of one ValidateCode check emitted for an inline-SMC unit.
+  // GuestOffset is InstAddress - UnitEntryRIP (unsigned wraparound matches Entry + GuestEntryOffset).
+  struct ValidateSpan {
+    uint64_t GuestOffset;
+    uint32_t Length;
+    uint32_t CRC;
+    bool operator==(const ValidateSpan&) const = default;
+  };
+
   struct GenerateIRResult {
     std::optional<IR::IRListView> IRView;
     uint64_t TotalInstructions;
@@ -464,6 +473,7 @@ public:
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
+    fextl::vector<ValidateSpan> ValidateSpans;
   };
   [[nodiscard]]
   GenerateIRResult GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst);
@@ -475,6 +485,7 @@ public:
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
+    fextl::vector<ValidateSpan> ValidateSpans;
   };
   [[nodiscard]]
   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
@@ -648,10 +659,15 @@ private:
   // Alone: don't look for the function around the code.
   uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason, bool Alone);
 
+  // Fast paths for inline-SMC variant reuse under shared CodeInvalidationMutex (see Core.cpp).
+  bool TryReuseLiveOrVariantSMC(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                uint64_t FailedBlockBegin);
+  uintptr_t TryActivateSMCVariantForCompile(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+
   // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover, and again at the next one after PrepareForRightsChange.
   // Last, so that it finishes its work before anything it uses is destroyed.
   FEXCore::ForkableUniqueMutex CodeBufferRetirerLock;
-  bool ProcessEnds {};
+  std::atomic<bool> ProcessEnds {};
   fextl::unique_ptr<WorkQueueThread> CodeBufferRetirer;
 };
 } // namespace FEXCore::Context

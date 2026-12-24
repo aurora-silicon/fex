@@ -14,7 +14,7 @@ namespace FEX::Windows {
 // dynamically promote hot self-modifying RWX pages to inline SMC checks.
 class HotSMCPageTracker {
 public:
-  static constexpr uint8_t PROMOTION_THRESHOLD = 4;
+  static constexpr uint8_t PROMOTION_THRESHOLD = 2;
   static constexpr size_t TABLE_SETS = 1024;
   static constexpr size_t TABLE_WAYS = 8;
   static constexpr size_t TABLE_ENTRIES = TABLE_SETS * TABLE_WAYS;
@@ -90,12 +90,13 @@ public:
     }
 
     // Prefer an empty slot, then an expired slot, then the lowest-count slot starting
-    // from a stride-3 rotating cursor so colliding cyclic working sets (>TABLE_WAYS pages)
-    // and hot pairs behind cold pages both converge to promotion without livelocking.
+    // from a pseudo-random rotating cursor so colliding cyclic working sets (>TABLE_WAYS pages)
+    // and hot pairs behind cold pages both converge to promotion without FIFO livelocking
+    // even when PROMOTION_THRESHOLD == 2 (where every tracked slot has Count() == 1).
     Entry* Target = EmptySlot ? EmptySlot : ExpiredSlot;
     if (!Target) {
-      const size_t StartWay = EvictCursor & (TABLE_WAYS - 1);
-      EvictCursor += 3;
+      const size_t StartWay = (EvictCursor >> 29) & (TABLE_WAYS - 1);
+      EvictCursor = EvictCursor * 1664525U + 1013904223U;
       uint8_t BestCount = 0xFFU;
       for (size_t i = 0; i < TABLE_WAYS; ++i) {
         auto& Slot = Table[SetBase + ((StartWay + i) & (TABLE_WAYS - 1))];

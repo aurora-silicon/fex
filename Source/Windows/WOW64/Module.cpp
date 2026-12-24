@@ -985,17 +985,17 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
 
 void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->InvalidateDataWriteInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
 }
 
 void BTCpuFlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->InvalidateDataWriteInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
 }
 
 void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->InvalidateDataWriteInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
 }
 
 void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
@@ -1060,7 +1060,7 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, 
   // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
   if (After && Status == STATUS_SUCCESS) {
     std::scoped_lock Lock(ThreadCreationMutex);
-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+    InvalidationTracker->InvalidateDataWriteInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
   }
 }
 

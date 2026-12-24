@@ -2078,7 +2078,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
 
   std::scoped_lock Lock(ThreadCreationMutex);
   RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
-  InvalidationTracker->InvalidateAlignedInterval(Addr, Len, false);
+  InvalidationTracker->InvalidateDataWriteInterval(Addr, Len);
 }
 
 void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
@@ -2093,7 +2093,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
 
   std::scoped_lock Lock(ThreadCreationMutex);
   RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
-  InvalidationTracker->InvalidateAlignedInterval(Addr, Len, false);
+  InvalidationTracker->InvalidateDataWriteInterval(Addr, Len);
 }
 
 void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
@@ -2108,7 +2108,7 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
 
   std::scoped_lock Lock(ThreadCreationMutex);
   RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
-  InvalidationTracker->InvalidateAlignedInterval(Addr, Len, false);
+  InvalidationTracker->InvalidateDataWriteInterval(Addr, Len);
 }
 
 void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, NTSTATUS Status) {

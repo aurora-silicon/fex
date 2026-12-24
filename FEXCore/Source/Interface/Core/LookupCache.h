@@ -179,16 +179,71 @@ struct GuestToHostMap {
     Carried,
   };
 
+  // Snapshot of one ValidateCode check emitted for an inline-SMC unit.
+  using ValidateSpan = FEXCore::Context::ContextImpl::ValidateSpan;
+
+  // A previously compiled host variant of a self-modifying inline-SMC unit retained in the
+  // current CodeBuffer generation. When guest bytes cycle back to a previously compiled state,
+  // the variant is reactivated without recompiling, leaking CodeBuffer bytes, or taking exclusive
+  // CodeInvalidationMutex.
+  struct SMCVariant {
+    uint64_t UnitEntryRIP {};
+    uint64_t BlockBegin {};
+    uint64_t Size {};
+    fextl::vector<std::pair<uint64_t, uint64_t>> Entries;
+    fextl::vector<uint64_t> CodePages;
+    fextl::vector<ValidateSpan> ValidateSpans;
+  };
+
+  static constexpr size_t MAX_SMC_VARIANTS_PER_RIP = 8;
+  static constexpr size_t MAX_TOTAL_SMC_VARIANTS = 65536;
+  static constexpr size_t MAX_SMC_VARIANT_SPANS = 8;
+  static constexpr size_t MAX_SMC_VARIANT_ENTRIES = 4;
+  static constexpr uint16_t HOT_MUTATED_SMC_THRESHOLD = 2;
+
   // A compiled block: its host code [Begin, Begin + Size) and every guest entry point into it.
   struct BlockRecord {
     uint64_t Size;
     fextl::vector<uint64_t> Entries;
     BlockOrigin Origin {};
+    uint64_t UnitEntryRIP {};
+    fextl::vector<ValidateSpan> ValidateSpans;
   };
 
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
 
   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
+
+  // Previously-compiled host variants for mutated inline-SMC units, keyed by UnitEntryRIP.
+  fextl::robin_map<uint64_t, fextl::vector<SMCVariant>> SMCVariants;
+  // Page index (Page >> 12) -> UnitEntryRIPs with parked variants referencing that page,
+  // so InvalidateRange purges every variant touching a modified/unmapped page.
+  fextl::map<uint64_t, fextl::vector<uint64_t>> SMCVariantCodePages;
+  size_t TotalSMCVariants {};
+
+  // Per-EntryRIP inline-SMC mutation count within this CodeBuffer generation.
+  fextl::robin_map<uint64_t, uint16_t> SMCMutationCounts;
+  std::atomic<bool> HasHotMutatedSMCRIPs {false};
+
+  static bool MatchesLiveGuestBytes(uint64_t UnitEntryRIP, std::span<const ValidateSpan> Spans, bool Is64BitMode);
+
+  bool IsHotMutatedSMCRIP(uint64_t EntryRIP) {
+    if (!HasHotMutatedSMCRIPs.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    auto lk = AcquireReadLock();
+    auto It = SMCMutationCounts.find(EntryRIP);
+    return It != SMCMutationCounts.end() && It->second >= HOT_MUTATED_SMC_THRESHOLD;
+  }
+
+  void RecordSMCMutationLocked(uint64_t EntryRIP, const LookupCacheWriteLockToken&);
+  void ParkSMCVariantLocked(uint64_t BlockBegin, const BlockRecord& Record,
+                            const fextl::vector<std::pair<uint64_t, uint64_t>>& LiveEntries,
+                            const fextl::vector<uint64_t>& FullPages, const LookupCacheWriteLockToken&);
+  void EraseSMCVariantsForPagesLocked(uint64_t StartPage, uint64_t EndPage, const LookupCacheWriteLockToken&);
+  bool TryActivateSMCVariantLocked(uint64_t EntryRIP, uint64_t RequiredRIP, uint64_t ExcludeBlockBegin, bool Is64BitMode,
+                                   const LookupCacheWriteLockToken&, fextl::vector<std::pair<uint64_t, uint64_t>>& OutEntries,
+                                   fextl::vector<uint64_t>& OutPages);
 
   // Where the function starts that a block belongs to, for blocks that a counted unit goes on to. Only a hint: if the code has changed
   // meanwhile, then the second step translates more than it needs to.
@@ -220,6 +275,8 @@ struct GuestToHostMap {
     // Guest entry point and its host code in the retired generation
     fextl::vector<std::pair<uint64_t, uint64_t>> Entries;
     fextl::vector<uint64_t> CodePages;
+    uint64_t UnitEntryRIP {};
+    fextl::vector<ValidateSpan> ValidateSpans;
   };
 
   GuestToHostMap();
@@ -253,7 +310,7 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
-  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
+  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&, bool UpdateCarriedStorage = true) {
     // Sever any links to this block
     {
       std::lock_guard LinksLk(BlockLinksLock);
@@ -266,8 +323,8 @@ struct GuestToHostMap {
       }
     }
 
-    // Remove from CarriedSnapshot if present (under exclusive CodeInvalidationMutex / write lock).
-    if (CarriedStorage) {
+    // Remove from CarriedSnapshot if present (only under exclusive CodeInvalidationMutex).
+    if (UpdateCarriedStorage && CarriedStorage) {
       CarriedStorage->Entries.erase(Address);
     }
 
@@ -323,6 +380,9 @@ struct GuestToHostMap {
           RetiredCodePages.erase(RetiredIt);
         }
       }
+      if (!SMCVariantCodePages.empty()) {
+        EraseSMCVariantsForPagesLocked(StartPage, EndPage, lk);
+      }
       return HadEntries;
     }
 
@@ -357,6 +417,9 @@ struct GuestToHostMap {
       const auto RetiredEnd = std::ranges::upper_bound(RetiredBegin, RetiredCodePages.end(), EndPage);
       HadEntries |= RetiredBegin != RetiredEnd;
       RetiredCodePages.erase(RetiredBegin, RetiredEnd);
+    }
+    if (!SMCVariantCodePages.empty()) {
+      EraseSMCVariantsForPagesLocked(StartPage, EndPage, lk);
     }
     return HadEntries;
   }
@@ -435,6 +498,16 @@ struct GuestToHostMap {
       }
     };
 
+    auto CollectFullPages = [&](uint64_t Addr, std::span<const uint64_t> Pages, fextl::vector<uint64_t>& FullPages) {
+      if (Pages.empty()) {
+        AppendUnique(FullPages, Addr & FEXCore::Utils::FEX_PAGE_MASK);
+      } else {
+        for (const auto CodePage : Pages) {
+          AppendUnique(FullPages, CodePage & FEXCore::Utils::FEX_PAGE_MASK);
+        }
+      }
+    };
+
     auto InvalidateLiveByBlockBegin = [&](uint64_t BlockBegin) {
       if (!BlockBegin) {
         return;
@@ -445,12 +518,27 @@ struct GuestToHostMap {
       }
       fextl::vector<uint64_t> LocalEntries;
       fextl::vector<uint64_t> LocalPages;
+      fextl::vector<std::pair<uint64_t, uint64_t>> LiveEntryPairs;
+      fextl::vector<uint64_t> FullPages;
+      const bool CanPark = !RecordIt->second.ValidateSpans.empty() && RecordIt->second.UnitEntryRIP != 0 &&
+                           RecordIt->second.Entries.size() <= MAX_SMC_VARIANT_ENTRIES;
       LocalEntries.reserve(RecordIt->second.Entries.size());
       for (const auto Entry : RecordIt->second.Entries) {
         if (auto EntryIt = BlockList.find(Entry); EntryIt != BlockList.end() && EntryIt->second.BlockBegin == BlockBegin) {
           LocalEntries.push_back(Entry);
           CollectPages(Entry, EntryIt->second.CodePages(), LocalPages);
+          if (CanPark) {
+            LiveEntryPairs.emplace_back(Entry, EntryIt->second.HostCode);
+            CollectFullPages(Entry, EntryIt->second.CodePages(), FullPages);
+          }
         }
+      }
+      const uint64_t MutatedRIP = RecordIt->second.UnitEntryRIP ? RecordIt->second.UnitEntryRIP : EntryRIP;
+      if (CanPark && !LiveEntryPairs.empty()) {
+        ParkSMCVariantLocked(BlockBegin, RecordIt->second, LiveEntryPairs, FullPages, lk);
+      }
+      if (!LocalEntries.empty()) {
+        RecordSMCMutationLocked(MutatedRIP, lk);
       }
       Blocks.erase(RecordIt);
       InvalidateLiveEntries(LocalEntries, LocalPages);
@@ -459,28 +547,51 @@ struct GuestToHostMap {
     auto InvalidateLiveByRIP = [&](uint64_t TargetRIP) {
       auto It = BlockList.find(TargetRIP);
       if (It == BlockList.end()) {
-        if (!FunctionStarts.empty()) {
+        if (HostBlockBegin == 0 && !FunctionStarts.empty()) {
           FunctionStarts.erase(TargetRIP);
         }
         return;
       }
 
       const uint64_t BlockBegin = It->second.BlockBegin;
+      // When the caller identified a specific stale host block (HostBlockBegin != 0),
+      // never destroy a newer block another thread already compiled for TargetRIP.
+      if (HostBlockBegin != 0 && BlockBegin != 0 && BlockBegin != HostBlockBegin) {
+        return;
+      }
+
       if (BlockBegin != 0) {
         if (auto RecordIt = Blocks.find(BlockBegin); RecordIt != Blocks.end()) {
           fextl::vector<uint64_t> LocalEntries;
           fextl::vector<uint64_t> LocalPages;
+          fextl::vector<std::pair<uint64_t, uint64_t>> LiveEntryPairs;
+          fextl::vector<uint64_t> FullPages;
+          const bool CanPark = !RecordIt->second.ValidateSpans.empty() && RecordIt->second.UnitEntryRIP != 0 &&
+                               RecordIt->second.Entries.size() <= MAX_SMC_VARIANT_ENTRIES;
           LocalEntries.reserve(RecordIt->second.Entries.size());
           for (const auto Entry : RecordIt->second.Entries) {
             if (auto EntryIt = BlockList.find(Entry); EntryIt != BlockList.end() && EntryIt->second.BlockBegin == BlockBegin) {
               LocalEntries.push_back(Entry);
               CollectPages(Entry, EntryIt->second.CodePages(), LocalPages);
+              if (CanPark) {
+                LiveEntryPairs.emplace_back(Entry, EntryIt->second.HostCode);
+                CollectFullPages(Entry, EntryIt->second.CodePages(), FullPages);
+              }
             }
           }
           if (std::ranges::find(LocalEntries, TargetRIP) == LocalEntries.end()) {
             LocalEntries.push_back(TargetRIP);
             CollectPages(TargetRIP, It->second.CodePages(), LocalPages);
+            if (CanPark) {
+              LiveEntryPairs.emplace_back(TargetRIP, It->second.HostCode);
+              CollectFullPages(TargetRIP, It->second.CodePages(), FullPages);
+            }
           }
+          const uint64_t MutatedRIP = RecordIt->second.UnitEntryRIP ? RecordIt->second.UnitEntryRIP : TargetRIP;
+          if (CanPark && !LiveEntryPairs.empty() && LiveEntryPairs.size() <= MAX_SMC_VARIANT_ENTRIES) {
+            ParkSMCVariantLocked(BlockBegin, RecordIt->second, LiveEntryPairs, FullPages, lk);
+          }
+          RecordSMCMutationLocked(MutatedRIP, lk);
           Blocks.erase(RecordIt);
           InvalidateLiveEntries(LocalEntries, LocalPages);
           return;
@@ -490,6 +601,7 @@ struct GuestToHostMap {
       fextl::vector<uint64_t> LocalEntries {TargetRIP};
       fextl::vector<uint64_t> LocalPages;
       CollectPages(TargetRIP, It->second.CodePages(), LocalPages);
+      RecordSMCMutationLocked(TargetRIP, lk);
       InvalidateLiveEntries(LocalEntries, LocalPages);
     };
 
@@ -544,6 +656,9 @@ struct GuestToHostMap {
       }
 
       const uint64_t BlockBegin = It->second.BlockBegin;
+      if (HostBlockBegin != 0 && BlockBegin != 0 && BlockBegin != HostBlockBegin) {
+        return;
+      }
       if (BlockBegin != 0) {
         if (auto RecordIt = ReuseBlocks.find(BlockBegin); RecordIt != ReuseBlocks.end()) {
           fextl::vector<uint64_t> LocalEntries;
@@ -587,13 +702,16 @@ struct GuestToHostMap {
   }
 
   void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries, const LookupCacheWriteLockToken&,
-                      BlockOrigin Origin = BlockOrigin::New) {
-    Blocks.insert_or_assign(Begin, BlockRecord {Size, fextl::vector<uint64_t>(Entries.begin(), Entries.end()), Origin});
+                      BlockOrigin Origin = BlockOrigin::New, uint64_t UnitEntryRIP = 0,
+                      fextl::vector<ValidateSpan>&& ValidateSpans = {}) {
+    Blocks.insert_or_assign(
+      Begin, BlockRecord {Size, fextl::vector<uint64_t>(Entries.begin(), Entries.end()), Origin, UnitEntryRIP, std::move(ValidateSpans)});
   }
 
   void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken&,
-                      BlockOrigin Origin = BlockOrigin::New) {
-    Blocks.insert_or_assign(Begin, BlockRecord {Size, std::move(Entries), Origin});
+                      BlockOrigin Origin = BlockOrigin::New, uint64_t UnitEntryRIP = 0,
+                      fextl::vector<ValidateSpan>&& ValidateSpans = {}) {
+    Blocks.insert_or_assign(Begin, BlockRecord {Size, std::move(Entries), Origin, UnitEntryRIP, std::move(ValidateSpans)});
   }
 
   // Removes the retired block containing the entry point Address from the reuse tables and returns it, if it is still valid.
@@ -611,7 +729,8 @@ struct GuestToHostMap {
     }
 
     const auto Pages = It->second.CodePages();
-    ReusableBlock Block {It->second.BlockBegin, Record->second.Size, {}, {Pages.begin(), Pages.end()}};
+    ReusableBlock Block {It->second.BlockBegin, Record->second.Size, {}, {Pages.begin(), Pages.end()},
+                         Record->second.UnitEntryRIP, std::move(Record->second.ValidateSpans)};
     // Invalidation removes every entry of a block at once, as each of its pages lists all of them.
     for (auto Entry : Record->second.Entries) {
       auto EntryIt = ReuseBlockList.find(Entry);
@@ -711,8 +830,9 @@ struct GuestToHostMap {
     SurvivingBlocks Survivors;
     Survivors.Blocks.reserve(Ordered.size());
     for (auto [Begin, Size] : Ordered) {
-      ReusableBlock Block {Begin, Size, {}, {}};
-      for (auto Entry : Blocks.find(Begin)->second.Entries) {
+      const auto& Record = Blocks.find(Begin)->second;
+      ReusableBlock Block {Begin, Size, {}, {}, Record.UnitEntryRIP, Record.ValidateSpans};
+      for (auto Entry : Record.Entries) {
         auto It = BlockList.find(Entry);
         if (It != BlockList.end() && It->second.BlockBegin == Begin) {
           if (Block.Entries.empty()) {
@@ -738,9 +858,13 @@ struct GuestToHostMap {
   // copies can be linked as the originals are (see ContextImpl::CarrySurvivingBlocks). Guarded by BlockLinksLock.
   bool LinksFrozen {};
 
-  // Set from when this generation replaces another one until the blocks carried over from that one are in place: a thread that moves
-  // here meanwhile doesn't find its working set yet (see LookupCache::MoveToGuestToHostMap).
-  std::atomic<bool> CarryPending {};
+  // Set (1) from when this generation replaces another one until the blocks carried over from that one are in place (0):
+  // a thread that moves here meanwhile doesn't find its working set yet (see LookupCache::MoveToGuestToHostMap).
+  // Uses uint32_t so threads waiting in CompileBlockLocked can sleep directly on futex / WaitOnAddress.
+  std::atomic<uint32_t> CarryPending {};
+
+  void ClearCarryPending();
+  void WaitForCarryDone(uint32_t TimeoutMs = 250);
 
   // Immutable snapshot of blocks carried into this generation by ContextImpl::CarrySurvivingBlocks.
   // Published once before CarryPending is cleared and only mutated or destroyed under exclusive
@@ -826,7 +950,8 @@ struct GuestToHostMap {
     for (auto CodePage : Block.CodePages) {
       AddBlockExecutableRange(Entries, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, lk);
     }
-    AddBlockRecord(NewBegin, Block.Size, std::move(Entries), lk, BlockOrigin::Carried);
+    auto SpansCopy = Block.ValidateSpans;
+    AddBlockRecord(NewBegin, Block.Size, std::move(Entries), lk, BlockOrigin::Carried, Block.UnitEntryRIP, std::move(SpansCopy));
   }
 
   void AddBlockLinkLocked(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
@@ -1257,8 +1382,9 @@ public:
   }
 
   void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken& lk,
-                      GuestToHostMap::BlockOrigin Origin = GuestToHostMap::BlockOrigin::New) {
-    Shared->AddBlockRecord(Begin, Size, std::move(Entries), lk, Origin);
+                      GuestToHostMap::BlockOrigin Origin = GuestToHostMap::BlockOrigin::New, uint64_t UnitEntryRIP = 0,
+                      fextl::vector<GuestToHostMap::ValidateSpan>&& ValidateSpans = {}) {
+    Shared->AddBlockRecord(Begin, Size, std::move(Entries), lk, Origin, UnitEntryRIP, std::move(ValidateSpans));
   }
 
   // Records a compiled block, so that it can be copied into the next generation instead of being compiled again
@@ -1297,7 +1423,7 @@ public:
   // the blocks are there (see RetargetCarriedCode).
   void MoveToGuestToHostMap(GuestToHostMap& NewMap) {
     Shared = &NewMap;
-    RetargetPending = NewMap.CarryPending.load(std::memory_order_acquire);
+    RetargetPending = NewMap.CarryPending.load(std::memory_order_acquire) != 0;
 
     if (!RetargetPending) {
       if (const auto* Snap = NewMap.GetCarriedSnapshot()) {
@@ -1465,7 +1591,7 @@ public:
   // Looks up the entries MoveToGuestToHostMap couldn't find, once the blocks carried into this thread's generation are in place.
   // Requires CodeInvalidationMutex to be held.
   void RetargetCarriedCode() {
-    if (RetargetPending && !Shared->CarryPending.load(std::memory_order_acquire)) {
+    if (RetargetPending && Shared->CarryPending.load(std::memory_order_acquire) == 0) {
       MoveToGuestToHostMap(*Shared);
     }
   }
@@ -1510,6 +1636,11 @@ private:
   }
 
 public:
+  // Drops a single stale entry from this thread's L1 and L2 caches only (caller is the owning thread).
+  void DropLocalCacheEntry(uint64_t Address) {
+    DropCacheEntry(Address);
+  }
+
   // Invalidates all L1/L2 entries for all guest blocks that intersect the given range.
   // Requires CodeInvalidationMutex to be held exclusively, which keeps other threads away from
   // this thread's CachedCodePages and L1/L2 writes without acquiring GuestToHostMap::Lock.

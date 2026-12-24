@@ -765,12 +765,11 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
 }
 
 void Arm64JITCore::ClearCache() {
-  // NOTE: Holding on to the reference here is required to ensure validity of the WriteLock mutex
-  auto PrevCodeBuffer = CurrentCodeBuffer;
-  auto lk = PrevCodeBuffer->LookupCache->AcquireWriteLock();
-
+  // Move to the new shared CodeBuffer via MoveToGuestToHostMap rather than wiping CachedCodePages:
+  // the new buffer starts with CarryPending set, so preserving CachedCodePages lets RetargetCarriedCode
+  // restore the triggering thread's working set as soon as RetireOldCodeBuffers finishes carrying it.
   auto CodeBuffer = AcquireNewSharedCodeBuffer();
-  ThreadState->LookupCache->ChangeGuestToHostMapping(*PrevCodeBuffer, *CodeBuffer->LookupCache, lk);
+  ThreadState->LookupCache->MoveToGuestToHostMap(*CodeBuffer->LookupCache);
 }
 
 Arm64JITCore::~Arm64JITCore() {}

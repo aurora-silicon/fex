@@ -260,3 +260,80 @@ TEST_CASE("WinInvalidation: Negative control demonstrates legacy formula failure
   FixedRWX.Insert(FixedSec.Range);
   CHECK(FixedRWX.Query(SecBase + 0x1500).Enclosed);
 }
+
+TEST_CASE("IntervalList: Insert coalesces adjacent spans and Remove splits without touching neighbors", "[WinInvalidation]") {
+  IntervalList<uint64_t> List;
+  constexpr uint64_t Base = 0x1'0000'0000ULL;
+  constexpr size_t NumPages = 4500;
+
+  // Insert 4,500 adjacent 4 KiB pages in scattered/alternating order (evens first, then odds).
+  for (size_t i = 0; i < NumPages; i += 2) {
+    List.Insert({Base + i * FEX_PAGE_SIZE, Base + (i + 1) * FEX_PAGE_SIZE});
+  }
+  for (size_t i = 1; i < NumPages; i += 2) {
+    List.Insert({Base + i * FEX_PAGE_SIZE, Base + (i + 1) * FEX_PAGE_SIZE});
+  }
+
+  size_t SpanCount = 0;
+  for (const auto& I : List) {
+    ++SpanCount;
+    CHECK(I.Offset == Base);
+    CHECK(I.End == Base + NumPages * FEX_PAGE_SIZE);
+  }
+  REQUIRE(SpanCount == 1);
+  CHECK(List.Query(Base).Enclosed);
+  CHECK(List.Query(Base + (NumPages / 2) * FEX_PAGE_SIZE).Enclosed);
+  CHECK_FALSE(List.Query(Base + NumPages * FEX_PAGE_SIZE).Enclosed);
+
+  // Removing a single interior page splits into 2 spans.
+  const uint64_t Mid = Base + 2000 * FEX_PAGE_SIZE;
+  List.Remove({Mid, Mid + FEX_PAGE_SIZE});
+  CHECK_FALSE(List.Query(Mid).Enclosed);
+  CHECK(List.Query(Mid - FEX_PAGE_SIZE).Enclosed);
+  CHECK(List.Query(Mid + FEX_PAGE_SIZE).Enclosed);
+
+  // Removing an adjacent non-overlapping span must not disturb either neighbor.
+  List.Remove({Base + NumPages * FEX_PAGE_SIZE, Base + (NumPages + 4) * FEX_PAGE_SIZE});
+  CHECK(List.Query(Base + (NumPages - 1) * FEX_PAGE_SIZE).Enclosed);
+}
+
+TEST_CASE("WinInvalidation: NextNonInlineInvalidationSubrange skips RWX-inline spans only", "[WinInvalidation]") {
+  IntervalList<uint64_t> RWX;
+  IntervalList<uint64_t> InlineSMC;
+
+  // Layout across [0x10000, 0x17000):
+  // - [0x10000, 0x11000): non-RWX exec (must invalidate)
+  // - [0x11000, 0x12000): RWX, not inline (must invalidate)
+  // - [0x12000, 0x14000): RWX & inline (MUST SKIP)
+  // - [0x14000, 0x15000): RWX, not inline (must invalidate)
+  // - [0x15000, 0x16000): non-RWX, inline flag present (must invalidate, not RWX)
+  // - [0x16000, 0x17000): RWX & inline (MUST SKIP)
+  RWX.Insert({0x11000, 0x15000});
+  RWX.Insert({0x16000, 0x17000});
+  InlineSMC.Insert({0x12000, 0x14000});
+  InlineSMC.Insert({0x15000, 0x17000});
+
+  std::vector<std::pair<uint64_t, uint64_t>> Invalidated;
+  for (uint64_t Addr = 0x10000; Addr < 0x17000;) {
+    const auto Sub = NextNonInlineInvalidationSubrange(Addr, 0x17000, true, RWX, InlineSMC);
+    REQUIRE(Sub.Start == Addr);
+    REQUIRE(Sub.End > Sub.Start);
+    REQUIRE(Sub.End <= 0x17000);
+    if (!Sub.Skip) {
+      Invalidated.emplace_back(Sub.Start, Sub.End);
+    }
+    Addr = Sub.End;
+  }
+
+  REQUIRE(Invalidated.size() == 4);
+  CHECK(Invalidated[0] == std::pair<uint64_t, uint64_t> {0x10000, 0x11000});
+  CHECK(Invalidated[1] == std::pair<uint64_t, uint64_t> {0x11000, 0x12000});
+  CHECK(Invalidated[2] == std::pair<uint64_t, uint64_t> {0x14000, 0x15000});
+  CHECK(Invalidated[3] == std::pair<uint64_t, uint64_t> {0x15000, 0x16000});
+
+  // With SkipInlineSMC == false, the entire range must be invalidated as a single span.
+  const auto FullSub = NextNonInlineInvalidationSubrange(0x10000, 0x17000, false, RWX, InlineSMC);
+  CHECK_FALSE(FullSub.Skip);
+  CHECK(FullSub.Start == 0x10000);
+  CHECK(FullSub.End == 0x17000);
+}

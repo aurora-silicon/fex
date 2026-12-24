@@ -3,6 +3,7 @@
 
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
+#include "Utils/crc32.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/HostFeatures.h>
@@ -577,4 +578,142 @@ TEST_CASE("LookupCache - single-block invalidation preserves sibling blocks on t
   CacheB.reset();
   CTX.reset();
   FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("LookupCache - stale HostBlockBegin does not invalidate a newer replacement block") {
+  FEXCore::GuestToHostMap Map;
+  constexpr uint64_t Page = 0x0600'0000ULL;
+  constexpr uint64_t EntryRIP = Page + 0x40;
+  constexpr uint64_t OldBegin = 0x8100'0000ULL;
+  constexpr uint64_t NewBegin = 0x8200'0000ULL;
+
+  FEXCore::Context::ExitFunctionLinkData LinkNew {.GuestRIP = 0};
+  const auto CountDelinker = +[](FEXCore::Context::ExitFunctionLinkData* Data, bool) -> void* {
+    ++Data->GuestRIP;
+    return nullptr;
+  };
+
+  {
+    auto WLk = Map.AcquireWriteLock();
+    const std::array<uint64_t, 1> Entries {EntryRIP};
+    const std::array<uint64_t, 1> Pages {Page};
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(EntryRIP, Pages, reinterpret_cast<void*>(NewBegin), WLk, NewBegin);
+    Map.AddBlockRecord(NewBegin, 0x40, Entries, WLk);
+    Map.AddBlockLink(EntryRIP, &LinkNew, CountDelinker, WLk);
+  }
+
+  // A stale thread failing on OldBegin must NOT destroy NewBegin or sever NewBegin's links.
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  CHECK_FALSE(Map.InvalidateBlock(EntryRIP, EntryRIP, DroppedEntries, DroppedPages, OldBegin));
+  CHECK(DroppedEntries.empty());
+  CHECK(LinkNew.GuestRIP == 0);
+  {
+    auto RLk = Map.AcquireReadLock();
+    const auto* Active = Map.FindBlock(EntryRIP, RLk);
+    REQUIRE(Active != nullptr);
+    CHECK(Active->BlockBegin == NewBegin);
+    CHECK(Active->HostCode == NewBegin);
+  }
+
+  // Invalidating with the matching NewBegin succeeds and severs its links.
+  CHECK(Map.InvalidateBlock(EntryRIP, EntryRIP, DroppedEntries, DroppedPages, NewBegin));
+  CHECK(LinkNew.GuestRIP == 1);
+  {
+    auto RLk = Map.AcquireReadLock();
+    CHECK(Map.FindBlock(EntryRIP, RLk) == nullptr);
+  }
+}
+
+TEST_CASE("LookupCache - SMCVariant parks on InvalidateBlock, reactivates on matching bytes, and purges on InvalidateRange") {
+  void* GuestMem = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(GuestMem != MAP_FAILED);
+
+  auto* Code = static_cast<uint8_t*>(GuestMem);
+  const uint64_t Page = reinterpret_cast<uint64_t>(GuestMem);
+  const uint64_t EntryRIP = Page + 0x20;
+  constexpr uint64_t HostA = 0x9100'0000ULL;
+  constexpr uint64_t HostB = 0x9200'0000ULL;
+
+  const std::array<uint8_t, 4> BytesA {0xB8, 0x01, 0x00, 0x00};
+  const std::array<uint8_t, 4> BytesB {0xB8, 0x02, 0x00, 0x00};
+  const uint32_t CrcA = FEXCore::Utils::crc32(BytesA.data(), BytesA.size());
+  const uint32_t CrcB = FEXCore::Utils::crc32(BytesB.data(), BytesB.size());
+
+  FEXCore::GuestToHostMap Map;
+  const std::array<uint64_t, 1> Entries {EntryRIP};
+  const std::array<uint64_t, 1> Pages {Page};
+
+  // Register Variant A and invalidate it via InvalidateBlock -> parks HostA in SMCVariants.
+  std::memcpy(Code + 0x20, BytesA.data(), BytesA.size());
+  {
+    auto WLk = Map.AcquireWriteLock();
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(EntryRIP, Pages, reinterpret_cast<void*>(HostA), WLk, HostA);
+    Map.AddBlockRecord(HostA, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New, EntryRIP, {{0, 4, CrcA}});
+  }
+
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  CHECK(Map.InvalidateBlock(EntryRIP, EntryRIP, DroppedEntries, DroppedPages, HostA));
+  CHECK(Map.SMCVariants.contains(EntryRIP));
+  CHECK(Map.TotalSMCVariants == 1);
+
+  // Register Variant B as active.
+  std::memcpy(Code + 0x20, BytesB.data(), BytesB.size());
+  {
+    auto WLk = Map.AcquireWriteLock();
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(EntryRIP, Pages, reinterpret_cast<void*>(HostB), WLk, HostB);
+    Map.AddBlockRecord(HostB, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New, EntryRIP, {{0, 4, CrcB}});
+  }
+
+  // Flip guest bytes back to BytesA -> TryActivateSMCVariantLocked restores HostA and parks HostB!
+  std::memcpy(Code + 0x20, BytesA.data(), BytesA.size());
+  fextl::vector<std::pair<uint64_t, uint64_t>> OutEntries;
+  fextl::vector<uint64_t> OutPages;
+  {
+    auto WLk = Map.AcquireWriteLock();
+    CHECK(Map.TryActivateSMCVariantLocked(EntryRIP, EntryRIP, HostB, true, WLk, OutEntries, OutPages));
+    REQUIRE(OutEntries.size() == 1);
+    CHECK(OutEntries[0].first == EntryRIP);
+    CHECK(OutEntries[0].second == HostA);
+    const auto ActiveIt = Map.BlockList.find(EntryRIP);
+    REQUIRE(ActiveIt != Map.BlockList.end());
+    CHECK(ActiveIt->second.BlockBegin == HostA);
+  }
+  // HostB is now parked in SMCVariants.
+  CHECK(Map.SMCVariants.contains(EntryRIP));
+  CHECK(Map.TotalSMCVariants == 1);
+
+  // InvalidateRange purges BOTH active blocks and parked SMCVariants + mutation tracking for Page.
+  CHECK(Map.InvalidateRange(Page, 0x1000));
+  CHECK(Map.SMCVariants.empty());
+  CHECK(Map.SMCVariantCodePages.empty());
+  CHECK(Map.TotalSMCVariants == 0);
+  CHECK_FALSE(Map.IsHotMutatedSMCRIP(EntryRIP));
+
+  munmap(GuestMem, 4096);
+}
+
+TEST_CASE("LookupCache - WaitForCarryDone wakes promptly on ClearCarryPending") {
+  FEXCore::GuestToHostMap Map;
+  Map.CarryPending.store(1, std::memory_order_release);
+
+  std::atomic<bool> Woke {false};
+  std::latch Started {1};
+  std::thread Waiter([&]() {
+    Started.count_down();
+    Map.WaitForCarryDone(2000);
+    Woke.store(true, std::memory_order_release);
+  });
+
+  Started.wait();
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  CHECK_FALSE(Woke.load(std::memory_order_acquire));
+  Map.ClearCarryPending();
+  Waiter.join();
+  CHECK(Woke.load(std::memory_order_acquire));
+  CHECK(Map.CarryPending.load(std::memory_order_acquire) == 0);
 }
