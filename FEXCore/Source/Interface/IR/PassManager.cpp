@@ -74,6 +74,11 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
   // still be well-formed regardless of the modifications made to it.
   if (!DisablePasses()) {
     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
+    if (ctx->Config.x87ReducedPrecision) {
+      // After the x87 stack pass, which creates the rounding for FRNDINT. Before the elimination of dead code, because a rounding mode
+      // that nothing needs stays behind unused.
+      InsertPass(CreateX87RoundingModeEliminationPass());
+    }
     InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HostFeatures.SupportsCSSC,
                                                       ctx->HostFeatures.SupportsSHA3, ctx->HostFeatures.SupportsAFP,
                                                       ctx->HostFeatures.SupportsSVE256()));

@@ -5335,6 +5335,7 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
     case OP_VFDIV:
     case OP_VFSQRT:
     case OP_VECTOR_FTOI:
+    case OP_FLOAT_F64TOIWITHMODE:
     case OP_VMOV: Size = IROp->Size; break;
     case OP_FCMP: Size = IROp->C<IROp_FCmp>()->ElementSize; break;
     case OP_FLOAT_FTOF: Size = IROp->C<IROp_Float_FToF>()->SrcElementSize; break;

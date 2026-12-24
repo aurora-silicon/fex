@@ -95,6 +95,11 @@ public:
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
   FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+  ///< Returns the Arm64 FPCR with the rounding mode that the guest has set, if the JIT hasn't done that yet at this host PC. Only use
+  ///< this for an instruction that faulted, or if the thread leaves the block there. While the instruction that sets
+  ///< the next rounding mode does that, the result can be wrong. It either can't fault anymore then, or has already stored the new control
+  ///< word, like FRSTOR.
+  FEX_DEFAULT_VISIBILITY virtual uint32_t RestoreFPCRFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint32_t FPCR) = 0;
   /**
    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
    *

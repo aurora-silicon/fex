@@ -174,6 +174,34 @@ DEF_OP(Float_FromGPR_S) {
   }
 }
 
+DEF_OP(Float_F64ToIWithMode) {
+  EnsureAFPActive();
+  const auto Op = IROp->C<IR::IROp_Float_F64ToIWithMode>();
+
+  const auto Dst = GetVReg(Node).D();
+  const auto Scalar = GetVReg(Op->Scalar).D();
+  const auto Mode = GetReg(Op->RoundMode);
+
+  // 0: nearest, 1: down, 2: up, 3: truncate
+  // One place in the guest code nearly always uses the same mode, so the branches predict well. Truncation is the usual one.
+  // The host flags hold guest flags here and have to survive.
+  ARMEmitter::ForwardLabel NearestOrDown, Up, Nearest, Done;
+  (void)tbz(Mode, 1, &NearestOrDown);
+  (void)tbz(Mode, 0, &Up);
+  frintz(Dst, Scalar);
+  (void)b(&Done);
+  (void)Bind(&Up);
+  frintp(Dst, Scalar);
+  (void)b(&Done);
+  (void)Bind(&NearestOrDown);
+  (void)tbz(Mode, 0, &Nearest);
+  frintm(Dst, Scalar);
+  (void)b(&Done);
+  (void)Bind(&Nearest);
+  frintn(Dst, Scalar);
+  (void)Bind(&Done);
+}
+
 DEF_OP(Float_FToF) {
   EnsureAFPActive();
   auto Op = IROp->C<IR::IROp_Float_FToF>();

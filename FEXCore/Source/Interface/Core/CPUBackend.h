@@ -123,6 +123,9 @@ namespace CPU {
 
       // The same for instructions that run while some guest state isn't in the context or static registers yet, like x87 registers.
       uint32_t OffsetToPendingState;
+
+      // The same for instructions that run after an FLDCW that left the rounding mode of the host as it was.
+      uint32_t OffsetToRoundingInFCW;
     };
 
     /**

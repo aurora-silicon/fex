@@ -44,6 +44,7 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   using namespace FEXCore::IR;
   switch (Op) {
   case OP_FCMP:
+  case OP_FLOAT_F64TOIWITHMODE:
   case OP_FLOAT_FTOF:
   case OP_FLOAT_FROMGPR_S:
   case OP_FLOAT_TOGPR_ZS:

@@ -70,6 +70,7 @@ set(SRCS
   Interface/IR/Passes/PartialRegisterBfiElimination.cpp
   Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
   Interface/IR/Passes/RegisterAllocationPass.cpp
+  Interface/IR/Passes/x87RoundingModeElimination.cpp
   Interface/IR/Passes/x87StackOptimizationPass.cpp
   Utils/FaultSafeGuestRead.cpp
   Utils/LongJump.cpp

@@ -277,6 +277,13 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
 #endif
 }
 
+void SignalDelegator::RestoreFPCR(FEXCore::Core::InternalThreadState* Thread, void* ucontext) {
+#ifdef ARCHITECTURE_arm64
+  auto* FPCR = ArchHelpers::Context::GetArmFPCR(ucontext);
+  *FPCR = CTX->RestoreFPCRFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext), *FPCR);
+#endif
+}
+
 // The inverse of SpillSRA, for resuming the interrupted JIT code with the guest state in the frame.
 void SignalDelegator::FillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, uint32_t ChangedEFLAGS) {
 #ifdef ARCHITECTURE_arm64
@@ -302,6 +309,7 @@ void SignalDelegator::FillSRA(FEXCore::Core::InternalThreadState* Thread, void* 
 
 void SignalDelegator::LeaveBlock(FEXCore::Core::InternalThreadState* Thread, void* ucontext, bool SingleInst) {
   const uint64_t PC = ArchHelpers::Context::GetPc(ucontext);
+  RestoreFPCR(Thread, ucontext);
   SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF);
 
   // The block doesn't reach its exit, which would release its spill slots.
@@ -549,6 +557,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
   const bool WasInSigSuspend = ThreadObject->SignalInfo.InSigSuspend;
 
+  // The guest's handler can make the thread go on elsewhere.
+  RestoreFPCR(Thread, ucontext);
   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext, true);
 
   auto Frame = Thread->CurrentFrame;

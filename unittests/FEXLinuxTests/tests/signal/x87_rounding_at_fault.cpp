@@ -6,8 +6,8 @@
 #include <sys/mman.h>
 #include <ucontext.h>
 
-// The rounding mode of conversions to integer after a fault in an x87 instruction. With FEX_X87REDUCEDPRECISION=1, FEX also has to keep the
-// mode of the host the same as the one in the control word.
+// Conversions to integer between two FLDCW have to use the mode of the first one, also if a fault between the two makes the thread go on
+// elsewhere. With FEX_X87REDUCEDPRECISION=1, the JIT leaves out what that FLDCW does to the host.
 
 #ifdef __x86_64__
 #define REG_IP REG_RIP
@@ -30,6 +30,7 @@ struct Input {
   uint16_t Mode;
   uint16_t Nearest;
 };
+static const Input Truncate {2.75, 0xf7f, 0x37f};
 
 struct Output {
   int32_t Value;
@@ -39,17 +40,23 @@ struct Output {
 using Function = void (*)(Output*, const Input*, void* Memory);
 
 // A function that loads the value, sets the mode, runs the instructions and sets the mode back to nearest.
-// DI is the output, SI the input and DX the memory.
-#define CODE(Name, Instructions)                            \
-  extern "C" char Name[];                                   \
-  __asm(".text; " #Name ": " ARGS "fld qword ptr [" SI "];" \
-        "fldcw [" SI " + 8];" Instructions "fldcw [" SI " + 10];" RETURN);
+// DI is the output, SI the input and DX the memory. The jump puts FLD into a block of its own, so that no x87 register is waiting to be
+// stored when the instructions store to the page of the code.
+#define CODE(Name, Instructions)                                       \
+  extern "C" char Name[], Name##End[];                                 \
+  __asm(".text; " #Name ": " ARGS "fld qword ptr [" SI "]; jmp 1f; 1:" \
+        "fldcw [" SI " + 8];" Instructions "fldcw [" SI " + 10];" RETURN #Name "End:");
 
 // The handler goes on at the second label if the instruction at the first one faults.
+CODE(FaultInStore, "StoreFault: mov dword ptr [" DX "], 1; AfterStoreFault: fistp dword ptr [" DI "];")
 CODE(FaultInFldenv, "FldenvFault: fldenv [" DX "]; AfterFldenvFault: fnstcw [" DI " + 4]; fistp dword ptr [" DI "];")
 
+// These run on the page that they store to, so that FEX has to leave the block at the store.
+CODE(StoreResult, "fistp dword ptr [" DI "];")
+CODE(StoreBeforeRound, "mov dword ptr [" DI "], 7; frndint; fistp dword ptr [" DI "];")
+
 extern "C" {
-extern const char FldenvFault[], AfterFldenvFault[];
+extern const char StoreFault[], AfterStoreFault[], FldenvFault[], AfterFldenvFault[];
 }
 
 static void SkipInstruction(int Signal, siginfo_t*, void* Context) {
@@ -57,7 +64,9 @@ static void SkipInstruction(int Signal, siginfo_t*, void* Context) {
   const auto Address = [](const char* Label) {
     return static_cast<greg_t>(reinterpret_cast<uintptr_t>(Label));
   };
-  if (IP == Address(FldenvFault)) {
+  if (IP == Address(StoreFault)) {
+    IP = Address(AfterStoreFault);
+  } else if (IP == Address(FldenvFault)) {
     IP = Address(AfterFldenvFault);
   } else {
     signal(Signal, SIG_DFL);
@@ -89,16 +98,51 @@ private:
   struct sigaction OldAction {};
 };
 
+TEST_CASE("x87 rounding: handler goes on after the instruction") {
+  FaultingPage Page;
+
+  struct {
+    Input In;
+    int32_t Expected;
+  } const Cases[] = {
+    {Truncate, 2},
+    {{2.75, 0x77f, 0x37f}, 2}, // Down
+    {{2.25, 0xb7f, 0x37f}, 3}, // Up
+  };
+  for (const auto& Case : Cases) {
+    CAPTURE(Case.In.Mode);
+    Output Out {};
+    reinterpret_cast<Function>(FaultInStore)(&Out, &Case.In, Page.Address);
+    CHECK(Out.Value == Case.Expected);
+  }
+}
+
 // If the environment is only partly readable, FLDENV must not change the control word or the rounding mode.
 TEST_CASE("x87 rounding: fault in FLDENV") {
   FaultingPage Page;
   uint8_t* Environment = Page.Address - 4;
-  const uint16_t Truncate = 0xf7f;
-  memcpy(Environment, &Truncate, sizeof(Truncate));
+  memcpy(Environment, &Truncate.Mode, sizeof(Truncate.Mode));
 
   const Input Nearest {2.75, 0x37f, 0x37f};
   Output Out {};
   reinterpret_cast<Function>(FaultInFldenv)(&Out, &Nearest, Environment);
   CHECK(Out.Mode == Nearest.Mode);
   CHECK(Out.Value == 3);
+}
+
+static int32_t RunOnOwnPage(const char* Begin, const char* End) {
+  auto Page = static_cast<uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Page != MAP_FAILED);
+  memcpy(Page, Begin, End - Begin);
+
+  auto Out = reinterpret_cast<Output*>(Page + 2048);
+  reinterpret_cast<Function>(Page)(Out, &Truncate, nullptr);
+  const int32_t Value = Out->Value;
+  munmap(Page, 4096);
+  return Value;
+}
+
+TEST_CASE("x87 rounding: store to the page of the code") {
+  CHECK(RunOnOwnPage(StoreResult, StoreResultEnd) == 2);
+  CHECK(RunOnOwnPage(StoreBeforeRound, StoreBeforeRoundEnd) == 2);
 }
