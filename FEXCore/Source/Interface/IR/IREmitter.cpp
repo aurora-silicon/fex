@@ -98,18 +98,19 @@ void IREmitter::ResetWorkingList() {
 }
 
 void IREmitter::ReplaceAllUsesWithRange(Ref Node, Ref NewNode, AllNodesIterator Begin, AllNodesIterator End) {
-  uintptr_t ListBegin = DualListData.ListBegin();
-  auto NodeId = Node->Wrapped(ListBegin).ID();
+  const uintptr_t ListBegin = DualListData.ListBegin();
+  const uint32_t NodeOffset = Node->Wrapped(ListBegin).NodeOffset;
+  const uint32_t NewNodeOffset = NewNode->Wrapped(ListBegin).NodeOffset;
 
   while (Begin != End) {
     auto [RealNode, IROp] = Begin();
 
     const uint8_t NumArgs = IR::GetArgs(IROp->Op);
     for (uint8_t i = 0; i < NumArgs; ++i) {
-      if (IROp->Args[i].ID() == NodeId) {
+      if (IROp->Args[i].NodeOffset == NodeOffset) {
         Node->RemoveUse();
         NewNode->AddUse();
-        IROp->Args[i].NodeOffset = NewNode->Wrapped(ListBegin).NodeOffset;
+        IROp->Args[i].NodeOffset = NewNodeOffset;
 
         // We can stop searching once all uses of the node are gone.
         if (Node->NumUses == 0) {

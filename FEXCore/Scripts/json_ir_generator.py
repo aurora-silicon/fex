@@ -645,7 +645,7 @@ def print_ir_allocator_helpers():
 
     output_file.write("\ttemplate<class T, IROps T2>\n"
                       "\tT *AllocateOrphanOp() {\n"
-                      "\t\tsize_t Size = FEXCore::IR::GetSize(T2);\n"
+                      "\t\tconstexpr size_t Size = sizeof(T);\n"
                       "\t\tauto Op = reinterpret_cast<T*>(DualListData.DataAllocate(Size));\n"
                       "\t\tmemset(Op, 0, Size);\n"
                       "\t\tOp->Header.Op = T2;\n"
@@ -654,11 +654,12 @@ def print_ir_allocator_helpers():
 
     output_file.write("\ttemplate<class T, IROps T2>\n"
                       "\tIRPair<T> AllocateOp() {\n"
-                      "\t\tsize_t Size = FEXCore::IR::GetSize(T2);\n"
-                      "\t\tauto Op = reinterpret_cast<T*>(DualListData.DataAllocate(Size));\n"
+                      "\t\tconstexpr size_t Size = sizeof(T);\n"
+                      "\t\tconst uint32_t DataOffset = DualListData.DataAllocateOffset(Size);\n"
+                      "\t\tauto Op = reinterpret_cast<T*>(DualListData.DataBegin() + DataOffset);\n"
                       "\t\tmemset(Op, 0, Size);\n"
                       "\t\tOp->Header.Op = T2;\n"
-                      "\t\treturn IRPair<T>{Op, CreateNode(&Op->Header)};\n"
+                      "\t\treturn IRPair<T>{Op, CreateNodeFromOffset(DataOffset)};\n"
                       "\t}\n\n")
 
     output_file.write("\tIR::OpSize GetOpSize(const OrderedNode *Op) const {\n"

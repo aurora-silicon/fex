@@ -246,33 +246,35 @@ public:
   DEF_ADDSUB(AddWithFlags)
   DEF_ADDSUB(SubWithFlags)
 
-  struct ConstantData {
-    int64_t Value;
-    ConstPad Pad;
+  struct ConstantMeta {
     int32_t MaxBytes;
-    [[nodiscard]] auto operator<=>(const ConstantData&) const noexcept = default;
+    ConstPad Pad;
+    [[nodiscard]] bool operator==(const ConstantMeta&) const noexcept = default;
   };
-  ConstantData Constants[32];
+  int64_t ConstantValues[32];
+  ConstantMeta ConstantMetas[32];
   Ref ConstantRefs[32];
   uint32_t NrConstants;
 
   Ref Constant(int64_t Value, ConstPad Pad = IR::ConstPad::NoPad, int32_t MaxBytes = 0) {
-    const ConstantData Data {
-      .Value = Value,
-      .Pad = Pad,
-      .MaxBytes = MaxBytes,
-    };
     // Search for the constant in the pool.
-    for (unsigned i = 0; i < std::min(NrConstants, 32u); ++i) {
-      if (Constants[i] == Data) {
-        return ConstantRefs[i];
+    const unsigned Limit = std::min(NrConstants, 32u);
+    for (unsigned i = 0; i < Limit; ++i) {
+      if (ConstantValues[i] == Value) {
+        if (ConstantMetas[i].Pad == Pad && ConstantMetas[i].MaxBytes == MaxBytes) [[likely]] {
+          return ConstantRefs[i];
+        }
       }
     }
 
     // Otherwise, materialize a fresh constant and pool it.
     Ref R = _Constant(Value, Pad, MaxBytes);
     unsigned i = (NrConstants++) & 31;
-    Constants[i] = Data;
+    ConstantValues[i] = Value;
+    ConstantMetas[i] = {
+      .MaxBytes = MaxBytes,
+      .Pad = Pad,
+    };
     ConstantRefs[i] = R;
     return R;
   }
@@ -513,18 +515,34 @@ public:
 protected:
   void RemoveArgUses(Ref Node);
 
-  Ref CreateNode(IROp_Header* Op) {
-    uintptr_t ListBegin = DualListData.ListBegin();
-    size_t Size = sizeof(OrderedNode);
-    void* Ptr = DualListData.ListAllocate(Size);
-    Ref Node = new (Ptr) OrderedNode();
-    Node->Header.Value.SetOffset(DualListData.DataBegin(), reinterpret_cast<uintptr_t>(Op));
+  Ref CreateNodeFromOffset(uint32_t DataOffset) {
+    const uint32_t NodeOffset = DualListData.ListAllocateOffset(sizeof(OrderedNode));
+    const uintptr_t ListBegin = DualListData.ListBegin();
+    Ref Node = reinterpret_cast<Ref>(ListBegin + NodeOffset);
+    Node->Header.Value.NodeOffset = DataOffset;
+    Node->NumUses = 0;
+    Node->Reg = 0;
+    Node->PreferredReg = 0;
+    Node->CurrentReg = 0;
+    Node->FoundLastUse = 0;
 
-    if (CurrentWriteCursor) {
-      CurrentWriteCursor->append(ListBegin, Node);
+    if (Ref Cursor = CurrentWriteCursor) [[likely]] {
+      const uint32_t CursorOffset = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(Cursor) - ListBegin);
+      const uint32_t NextOffset = Cursor->Header.Next.NodeOffset;
+      Node->Header.Next.NodeOffset = NextOffset;
+      Node->Header.Previous.NodeOffset = CursorOffset;
+      Cursor->Header.Next.NodeOffset = NodeOffset;
+      reinterpret_cast<Ref>(ListBegin + NextOffset)->Header.Previous.NodeOffset = NodeOffset;
+    } else {
+      Node->Header.Next.NodeOffset = 0;
+      Node->Header.Previous.NodeOffset = 0;
     }
     CurrentWriteCursor = Node;
     return Node;
+  }
+
+  Ref CreateNode(IROp_Header* Op) {
+    return CreateNodeFromOffset(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(Op) - DualListData.DataBegin()));
   }
 
   Ref GetNode(uint32_t SSANode) {

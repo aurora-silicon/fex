@@ -35,27 +35,37 @@ public:
   }
 
   [[nodiscard]]
-  void* DataAllocate(size_t Size) {
+  uint32_t DataAllocateOffset(size_t Size) {
     LOGMAN_THROW_A_FMT(DataCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
-    size_t NewOffset = DataCurrentOffset + Size;
+    const size_t Offset = DataCurrentOffset;
+    const size_t NewOffset = Offset + Size;
     if (NewOffset > DataWritable) [[unlikely]] {
-      DataWritable = MakeWritable(Data, NewOffset);
+      GrowDataWritable(NewOffset);
     }
-    uintptr_t NewPointer = Data + DataCurrentOffset;
     DataCurrentOffset = NewOffset;
-    return reinterpret_cast<void*>(NewPointer);
+    return static_cast<uint32_t>(Offset);
+  }
+
+  [[nodiscard]]
+  uint32_t ListAllocateOffset(size_t Size) {
+    LOGMAN_THROW_A_FMT(ListCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
+    const size_t Offset = ListCurrentOffset;
+    const size_t NewOffset = Offset + Size;
+    if (NewOffset > ListWritable) [[unlikely]] {
+      GrowListWritable(NewOffset);
+    }
+    ListCurrentOffset = NewOffset;
+    return static_cast<uint32_t>(Offset);
+  }
+
+  [[nodiscard]]
+  void* DataAllocate(size_t Size) {
+    return reinterpret_cast<void*>(Data + DataAllocateOffset(Size));
   }
 
   [[nodiscard]]
   void* ListAllocate(size_t Size) {
-    LOGMAN_THROW_A_FMT(ListCheckSize(Size), "Ran out of space in DualIntrusiveAllocator during allocation");
-    size_t NewOffset = ListCurrentOffset + Size;
-    if (NewOffset > ListWritable) [[unlikely]] {
-      ListWritable = MakeWritable(List, NewOffset);
-    }
-    uintptr_t NewPointer = List + ListCurrentOffset;
-    ListCurrentOffset = NewOffset;
-    return reinterpret_cast<void*>(NewPointer);
+    return reinterpret_cast<void*>(List + ListAllocateOffset(Size));
   }
 
   [[nodiscard]]
@@ -105,6 +115,14 @@ protected:
 
   // Makes at least the first Size bytes of Data or List writable. Returns how many there are.
   virtual size_t MakeWritable(uintptr_t Memory, size_t Size) = 0;
+
+  [[gnu::noinline, gnu::cold]] void GrowDataWritable(size_t NewOffset) {
+    DataWritable = MakeWritable(Data, NewOffset);
+  }
+
+  [[gnu::noinline, gnu::cold]] void GrowListWritable(size_t NewOffset) {
+    ListWritable = MakeWritable(List, NewOffset);
+  }
 
   uintptr_t Data {};
   uintptr_t List {};
