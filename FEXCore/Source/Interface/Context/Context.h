@@ -474,6 +474,7 @@ public:
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
     fextl::vector<ValidateSpan> ValidateSpans;
+    bool HasLiveSMCCandidate {};
   };
   [[nodiscard]]
   GenerateIRResult GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst);
@@ -486,6 +487,7 @@ public:
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
     fextl::vector<ValidateSpan> ValidateSpans;
+    bool HasLiveSMCCandidate {};
   };
   [[nodiscard]]
   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);

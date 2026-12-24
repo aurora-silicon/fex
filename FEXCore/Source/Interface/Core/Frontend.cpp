@@ -2407,14 +2407,20 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       // For hot self-modifying stubs that patch operands repeatedly (e.g. trampoline targets/immediates),
       // validate only the prefix/opcode bytes and read the operand live from guest memory so operand-only
       // patches execute without triggering ValidateCode failures or recompilations.
-      if (HotMutatedSMCRIP && (BlockIt->ForceFullSMCDetection || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL) &&
+      // Also record whether a not-yet-hot inline-SMC unit contains a live-operand candidate so 2-state
+      // toggling stubs graduate once into live-operand mode instead of ping-ponging SMC variants.
+      if ((BlockIt->ForceFullSMCDetection || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL) &&
           BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS && BlockInfo.Is64BitMode && !Relocations &&
           !CTX->CodeCache.IsGeneratingCache && !CTX->Config.SingleStepConfig() && MaxInst != 1 &&
           !Thread->CurrentFrame->State.Dr7 &&
           (OpAddress & FEXCore::Utils::FEX_PAGE_MASK) == ((OpEndAddress - 1) & FEXCore::Utils::FEX_PAGE_MASK) &&
           !(DecodeInst->Flags &
             (DecodeFlags::FLAG_OPERAND_SIZE | DecodeFlags::FLAG_ADDRESS_SIZE | DecodeFlags::FLAG_SEGMENTS | DecodeFlags::FLAG_LOCK))) {
-        auto MarkLiveSMCLiteral = [&](uint8_t OpcodeValidateLen, uint8_t FieldWidth) {
+        auto HandleLiveSMCLiteral = [&](uint8_t OpcodeValidateLen, uint8_t FieldWidth) {
+          if (!HotMutatedSMCRIP) {
+            BlockInfo.HasLiveSMCCandidate = true;
+            return;
+          }
           const uint64_t Val = DecodeInst->Src[0].Data.Literal.Value;
           const uint8_t Size = DecodeInst->Src[0].Data.Literal.Size;
           DecodeInst->ValidateSize = OpcodeValidateLen;
@@ -2429,15 +2435,15 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
         if ((DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8]) &&
             DecodeInst->InstSize == 5 && DecodeInst->Src[0].IsLiteral()) {
-          MarkLiveSMCLiteral(1, 4);
+          HandleLiveSMCLiteral(1, 4);
         } else if (DecodeInst->OP >= 0xB8 && DecodeInst->OP <= 0xBF &&
                    DecodeInst->TableInfo == &X86Tables::BaseOps[DecodeInst->OP] && DecodeInst->Dest.IsGPR() &&
                    DecodeInst->Src[0].IsLiteral()) {
           if (DecodeInst->InstSize == 10 && DecodeInst->Src[0].Data.Literal.Size == 8) {
-            MarkLiveSMCLiteral(2, 8);
+            HandleLiveSMCLiteral(2, 8);
           } else if ((DecodeInst->InstSize == 5 || DecodeInst->InstSize == 6) &&
                      !(DecodeInst->Flags & DecodeFlags::FLAG_REX_WIDENING) && DecodeInst->Src[0].Data.Literal.Size == 4) {
-            MarkLiveSMCLiteral(static_cast<uint8_t>(DecodeInst->InstSize - 4), 4);
+            HandleLiveSMCLiteral(static_cast<uint8_t>(DecodeInst->InstSize - 4), 4);
           }
         }
       }
@@ -2628,6 +2634,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   AllowTinyLeafInlining = true;
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.HasNonDiskCacheableInline = false;
+  BlockInfo.HasLiveSMCCandidate = false;
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
   BlockInfo.LastFoldedBranch = 0;

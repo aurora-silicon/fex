@@ -431,8 +431,11 @@ TEST_CASE("CodeBufferMove - entries waiting for carried blocks come back once th
   Env.Run(Old, MoveEnv::A);
   Env.Run(Old, MoveEnv::B);
 
+  // While CarryPending is set, MoveToGuestToHostMap drops stale L1/L2 entries without taking
+  // New.Lock (avoiding a multi-thread read/write convoy against CarrySurvivingBlocks) and
+  // keeps CachedCodePages intact until CarryPending clears.
   Env.Move(New);
-  CHECK(Env.Cached(MoveEnv::A) == 0x5000);
+  CHECK(Env.Cached(MoveEnv::A) == 0);
   CHECK(Env.Cached(MoveEnv::B) == 0);
 
   MoveEnv::Add(New, MoveEnv::B, 0x6000);
@@ -440,6 +443,7 @@ TEST_CASE("CodeBufferMove - entries waiting for carried blocks come back once th
     auto lk = Env.SharedLock();
     Env.Thread->LookupCache->RetargetCarriedCode();
   }
+  CHECK(Env.Cached(MoveEnv::A) == 0);
   CHECK(Env.Cached(MoveEnv::B) == 0);
 
   New.CarryPending = false;
@@ -447,6 +451,7 @@ TEST_CASE("CodeBufferMove - entries waiting for carried blocks come back once th
     auto lk = Env.SharedLock();
     Env.Thread->LookupCache->RetargetCarriedCode();
   }
+  CHECK(Env.Cached(MoveEnv::A) == 0x5000);
   CHECK(Env.Cached(MoveEnv::B) == 0x6000);
 }
 

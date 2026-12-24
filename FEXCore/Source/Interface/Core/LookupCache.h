@@ -193,6 +193,7 @@ struct GuestToHostMap {
     fextl::vector<std::pair<uint64_t, uint64_t>> Entries;
     fextl::vector<uint64_t> CodePages;
     fextl::vector<ValidateSpan> ValidateSpans;
+    bool HasLiveSMCCandidate {};
   };
 
   static constexpr size_t MAX_SMC_VARIANTS_PER_RIP = 8;
@@ -200,6 +201,8 @@ struct GuestToHostMap {
   static constexpr size_t MAX_SMC_VARIANT_SPANS = 8;
   static constexpr size_t MAX_SMC_VARIANT_ENTRIES = 4;
   static constexpr uint16_t HOT_MUTATED_SMC_THRESHOLD = 2;
+  static constexpr size_t SMC_VARIANT_BLOOM_WORDS = 32; // 2048 bits
+  static constexpr size_t HOT_MUTATED_BLOOM_WORDS = 16; // 1024 bits
 
   // A compiled block: its host code [Begin, Begin + Size) and every guest entry point into it.
   struct BlockRecord {
@@ -208,6 +211,7 @@ struct GuestToHostMap {
     BlockOrigin Origin {};
     uint64_t UnitEntryRIP {};
     fextl::vector<ValidateSpan> ValidateSpans;
+    bool HasLiveSMCCandidate {};
   };
 
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
@@ -217,18 +221,82 @@ struct GuestToHostMap {
   // Previously-compiled host variants for mutated inline-SMC units, keyed by UnitEntryRIP.
   fextl::robin_map<uint64_t, fextl::vector<SMCVariant>> SMCVariants;
   // Page index (Page >> 12) -> UnitEntryRIPs with parked variants referencing that page,
-  // so InvalidateRange purges every variant touching a modified/unmapped page.
-  fextl::map<uint64_t, fextl::vector<uint64_t>> SMCVariantCodePages;
+  // so InvalidateRange purges every variant touching a modified/unmapped page in O(1) per insert.
+  fextl::map<uint64_t, fextl::robin_set<uint64_t>> SMCVariantCodePages;
   size_t TotalSMCVariants {};
+
+  // Lock-free atomic pre-filters avoiding GuestToHostMap::Lock acquisitions on non-SMC RIPs.
+  std::atomic<uint32_t> TotalSMCVariantsAtomic {0};
+  alignas(64) std::array<std::atomic<uint64_t>, SMC_VARIANT_BLOOM_WORDS> SMCVariantBloom {};
 
   // Per-EntryRIP inline-SMC mutation count within this CodeBuffer generation.
   fextl::robin_map<uint64_t, uint16_t> SMCMutationCounts;
   std::atomic<bool> HasHotMutatedSMCRIPs {false};
+  alignas(64) std::array<std::atomic<uint64_t>, HOT_MUTATED_BLOOM_WORDS> HotMutatedSMCBloom {};
+
+  static constexpr uint64_t MixRIPHash(uint64_t RIP) {
+    return (RIP ^ (RIP >> 16)) * 0x9E3779B97F4A7C15ULL;
+  }
+
+  void MarkSMCVariantBloom(uint64_t RIP) {
+    const uint64_t H = MixRIPHash(RIP);
+    constexpr uint64_t Mask = SMC_VARIANT_BLOOM_WORDS * 64 - 1;
+    const uint64_t B1 = (H >> 53) & Mask;
+    const uint64_t B2 = (H >> 42) & Mask;
+    SMCVariantBloom[B1 >> 6].fetch_or(1ULL << (B1 & 63), std::memory_order_release);
+    SMCVariantBloom[B2 >> 6].fetch_or(1ULL << (B2 & 63), std::memory_order_release);
+  }
+
+  void ClearSMCVariantBloom() {
+    for (auto& W : SMCVariantBloom) {
+      W.store(0, std::memory_order_relaxed);
+    }
+  }
+
+  bool MayHaveSMCVariant(uint64_t RIP) const {
+    if (TotalSMCVariantsAtomic.load(std::memory_order_acquire) == 0) {
+      return false;
+    }
+    const uint64_t H = MixRIPHash(RIP);
+    constexpr uint64_t Mask = SMC_VARIANT_BLOOM_WORDS * 64 - 1;
+    const uint64_t B1 = (H >> 53) & Mask;
+    const uint64_t B2 = (H >> 42) & Mask;
+    return ((SMCVariantBloom[B1 >> 6].load(std::memory_order_acquire) >> (B1 & 63)) & 1ULL) != 0 &&
+           ((SMCVariantBloom[B2 >> 6].load(std::memory_order_acquire) >> (B2 & 63)) & 1ULL) != 0;
+  }
+
+  void MarkHotMutatedSMCBloom(uint64_t RIP) {
+    const uint64_t H = MixRIPHash(RIP);
+    constexpr uint64_t Mask = HOT_MUTATED_BLOOM_WORDS * 64 - 1;
+    const uint64_t B1 = (H >> 54) & Mask;
+    const uint64_t B2 = (H >> 44) & Mask;
+    HotMutatedSMCBloom[B1 >> 6].fetch_or(1ULL << (B1 & 63), std::memory_order_release);
+    HotMutatedSMCBloom[B2 >> 6].fetch_or(1ULL << (B2 & 63), std::memory_order_release);
+  }
+
+  void ClearHotMutatedSMCBloom() {
+    for (auto& W : HotMutatedSMCBloom) {
+      W.store(0, std::memory_order_relaxed);
+    }
+  }
+
+  bool MayBeHotMutatedSMCRIP(uint64_t RIP) const {
+    if (!HasHotMutatedSMCRIPs.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const uint64_t H = MixRIPHash(RIP);
+    constexpr uint64_t Mask = HOT_MUTATED_BLOOM_WORDS * 64 - 1;
+    const uint64_t B1 = (H >> 54) & Mask;
+    const uint64_t B2 = (H >> 44) & Mask;
+    return ((HotMutatedSMCBloom[B1 >> 6].load(std::memory_order_acquire) >> (B1 & 63)) & 1ULL) != 0 &&
+           ((HotMutatedSMCBloom[B2 >> 6].load(std::memory_order_acquire) >> (B2 & 63)) & 1ULL) != 0;
+  }
 
   static bool MatchesLiveGuestBytes(uint64_t UnitEntryRIP, std::span<const ValidateSpan> Spans, bool Is64BitMode);
+  static void FlushDeferredICache(std::span<void* const> Addrs);
 
   bool IsHotMutatedSMCRIP(uint64_t EntryRIP) {
-    if (!HasHotMutatedSMCRIPs.load(std::memory_order_relaxed)) {
+    if (!MayBeHotMutatedSMCRIP(EntryRIP)) {
       return false;
     }
     auto lk = AcquireReadLock();
@@ -237,13 +305,16 @@ struct GuestToHostMap {
   }
 
   void RecordSMCMutationLocked(uint64_t EntryRIP, const LookupCacheWriteLockToken&);
-  void ParkSMCVariantLocked(uint64_t BlockBegin, const BlockRecord& Record,
-                            const fextl::vector<std::pair<uint64_t, uint64_t>>& LiveEntries,
-                            const fextl::vector<uint64_t>& FullPages, const LookupCacheWriteLockToken&);
+  void ParkSMCVariantLocked(uint64_t BlockBegin, BlockRecord& Record,
+                            fextl::vector<std::pair<uint64_t, uint64_t>>&& LiveEntries,
+                            fextl::vector<uint64_t>&& FullPages, const LookupCacheWriteLockToken&);
   void EraseSMCVariantsForPagesLocked(uint64_t StartPage, uint64_t EndPage, const LookupCacheWriteLockToken&);
+  bool TryActivateSpecificSMCVariantLocked(uint64_t EntryRIP, uint64_t RequiredRIP, uint64_t MatchedBlockBegin,
+                                           const LookupCacheWriteLockToken&, fextl::vector<std::pair<uint64_t, uint64_t>>& OutEntries,
+                                           fextl::vector<uint64_t>& OutPages, fextl::vector<void*>* DeferredICacheFlushes = nullptr);
   bool TryActivateSMCVariantLocked(uint64_t EntryRIP, uint64_t RequiredRIP, uint64_t ExcludeBlockBegin, bool Is64BitMode,
                                    const LookupCacheWriteLockToken&, fextl::vector<std::pair<uint64_t, uint64_t>>& OutEntries,
-                                   fextl::vector<uint64_t>& OutPages);
+                                   fextl::vector<uint64_t>& OutPages, fextl::vector<void*>* DeferredICacheFlushes = nullptr);
 
   // Where the function starts that a block belongs to, for blocks that a counted unit goes on to. Only a hint: if the code has changed
   // meanwhile, then the second step translates more than it needs to.
@@ -278,6 +349,7 @@ struct GuestToHostMap {
     fextl::vector<uint64_t> CodePages;
     uint64_t UnitEntryRIP {};
     fextl::vector<ValidateSpan> ValidateSpans;
+    bool HasLiveSMCCandidate {};
   };
 
   GuestToHostMap();
@@ -311,15 +383,19 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
-  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&, bool UpdateCarriedStorage = true) {
+  bool Erase(uint64_t Address, const LookupCacheWriteLockToken&, bool UpdateCarriedStorage = true,
+             fextl::vector<void*>* DeferredICacheFlushes = nullptr) {
     // Sever any links to this block
     {
       std::lock_guard LinksLk(BlockLinksLock);
       if (!BlockLinks->empty()) {
+        const bool FlushNow = DeferredICacheFlushes == nullptr;
         for (auto it = BlockLinks->lower_bound({Address, nullptr});
              it != BlockLinks->end() && it->first.GuestDestination == Address;
              it = BlockLinks->erase(it)) {
-          it->second(it->first.HostLink, true);
+          if (void* Patched = it->second(it->first.HostLink, FlushNow); !FlushNow && Patched) {
+            DeferredICacheFlushes->push_back(Patched);
+          }
         }
       }
     }
@@ -349,78 +425,83 @@ struct GuestToHostMap {
                                : Start + Length - 1;
     const uint64_t EndPage = EndAddr >> 12;
 
-    auto lk = AcquireWriteLock();
+    fextl::vector<void*> DeferredICacheFlushes;
     bool HadEntries = false;
-    auto* Snap = CarriedStorage.get();
+    {
+      auto lk = AcquireWriteLock();
+      auto* Snap = CarriedStorage.get();
 
-    if (StartPage == EndPage) {
-      if (auto it = CodePages.find(StartPage); it != CodePages.end()) {
-        HadEntries = true;
-        if (Snap) {
-          Snap->Pages.erase(StartPage);
-        }
-        for (const auto& Entry : it->second) {
-          Erase(Entry, lk);
-        }
-        CodePages.erase(it);
-      }
-
-      if (!ReuseCodePages.empty()) {
-        if (auto it = ReuseCodePages.find(StartPage); it != ReuseCodePages.end()) {
-          for (const auto& Entry : it->second) {
-            ReuseBlockList.erase(Entry);
-          }
-          ReuseCodePages.erase(it);
-        }
-      }
-
-      if (!RetiredCodePages.empty()) {
-        const auto RetiredIt = std::ranges::lower_bound(RetiredCodePages, StartPage);
-        if (RetiredIt != RetiredCodePages.end() && *RetiredIt == StartPage) {
+      if (StartPage == EndPage) {
+        if (auto it = CodePages.find(StartPage); it != CodePages.end()) {
           HadEntries = true;
-          RetiredCodePages.erase(RetiredIt);
+          if (Snap) {
+            Snap->Pages.erase(StartPage);
+          }
+          for (const auto& Entry : it->second) {
+            Erase(Entry, lk, true, &DeferredICacheFlushes);
+          }
+          CodePages.erase(it);
+        }
+
+        if (!ReuseCodePages.empty()) {
+          if (auto it = ReuseCodePages.find(StartPage); it != ReuseCodePages.end()) {
+            for (const auto& Entry : it->second) {
+              ReuseBlockList.erase(Entry);
+            }
+            ReuseCodePages.erase(it);
+          }
+        }
+
+        if (!RetiredCodePages.empty()) {
+          const auto RetiredIt = std::ranges::lower_bound(RetiredCodePages, StartPage);
+          if (RetiredIt != RetiredCodePages.end() && *RetiredIt == StartPage) {
+            HadEntries = true;
+            RetiredCodePages.erase(RetiredIt);
+          }
+        }
+        if (!SMCVariantCodePages.empty()) {
+          EraseSMCVariantsForPagesLocked(StartPage, EndPage, lk);
+        }
+      } else {
+        auto lower = CodePages.lower_bound(StartPage);
+        auto upper = CodePages.upper_bound(EndPage);
+        HadEntries = lower != upper;
+
+        for (auto it = lower; it != upper; it++) {
+          if (Snap) {
+            Snap->Pages.erase(it->first);
+          }
+          for (const auto& Entry : it->second) {
+            Erase(Entry, lk, true, &DeferredICacheFlushes);
+          }
+        }
+        CodePages.erase(lower, upper);
+
+        // Retired blocks of these pages must not be reused either.
+        if (!ReuseCodePages.empty()) {
+          lower = ReuseCodePages.lower_bound(StartPage);
+          upper = ReuseCodePages.upper_bound(EndPage);
+          for (auto it = lower; it != upper; it++) {
+            for (const auto& Entry : it->second) {
+              ReuseBlockList.erase(Entry);
+            }
+          }
+          ReuseCodePages.erase(lower, upper);
+        }
+
+        if (!RetiredCodePages.empty()) {
+          const auto RetiredBegin = std::ranges::lower_bound(RetiredCodePages, StartPage);
+          const auto RetiredEnd = std::ranges::upper_bound(RetiredBegin, RetiredCodePages.end(), EndPage);
+          HadEntries |= RetiredBegin != RetiredEnd;
+          RetiredCodePages.erase(RetiredBegin, RetiredEnd);
+        }
+        if (!SMCVariantCodePages.empty()) {
+          EraseSMCVariantsForPagesLocked(StartPage, EndPage, lk);
         }
       }
-      if (!SMCVariantCodePages.empty()) {
-        EraseSMCVariantsForPagesLocked(StartPage, EndPage, lk);
-      }
-      return HadEntries;
     }
-
-    auto lower = CodePages.lower_bound(StartPage);
-    auto upper = CodePages.upper_bound(EndPage);
-    HadEntries = lower != upper;
-
-    for (auto it = lower; it != upper; it++) {
-      if (Snap) {
-        Snap->Pages.erase(it->first);
-      }
-      for (const auto& Entry : it->second) {
-        Erase(Entry, lk);
-      }
-    }
-    CodePages.erase(lower, upper);
-
-    // Retired blocks of these pages must not be reused either.
-    if (!ReuseCodePages.empty()) {
-      lower = ReuseCodePages.lower_bound(StartPage);
-      upper = ReuseCodePages.upper_bound(EndPage);
-      for (auto it = lower; it != upper; it++) {
-        for (const auto& Entry : it->second) {
-          ReuseBlockList.erase(Entry);
-        }
-      }
-      ReuseCodePages.erase(lower, upper);
-    }
-
-    if (!RetiredCodePages.empty()) {
-      const auto RetiredBegin = std::ranges::lower_bound(RetiredCodePages, StartPage);
-      const auto RetiredEnd = std::ranges::upper_bound(RetiredBegin, RetiredCodePages.end(), EndPage);
-      HadEntries |= RetiredBegin != RetiredEnd;
-      RetiredCodePages.erase(RetiredBegin, RetiredEnd);
-    }
-    if (!SMCVariantCodePages.empty()) {
-      EraseSMCVariantsForPagesLocked(StartPage, EndPage, lk);
+    if (!DeferredICacheFlushes.empty()) {
+      FlushDeferredICache(DeferredICacheFlushes);
     }
     return HadEntries;
   }
@@ -431,206 +512,212 @@ struct GuestToHostMap {
   // to OutPages. Returns true if any live or reusable block entry was dropped.
   bool InvalidateBlock(uint64_t EntryRIP, uint64_t FailingRIP, fextl::vector<uint64_t>& OutEntries, fextl::vector<uint64_t>& OutPages,
                        uint64_t HostBlockBegin = 0) {
-    auto lk = AcquireWriteLock();
+    fextl::vector<void*> DeferredICacheFlushes;
     bool Invalidated = false;
-    auto* Snap = CarriedStorage.get();
+    {
+      auto lk = AcquireWriteLock();
+      auto* Snap = CarriedStorage.get();
 
-    auto AppendUnique = [](fextl::vector<uint64_t>& Vec, uint64_t Val) {
-      if (std::ranges::find(Vec, Val) == Vec.end()) {
-        Vec.push_back(Val);
-      }
-    };
-
-    auto PruneFromVector = [](fextl::vector<uint64_t>& Vec, const fextl::vector<uint64_t>& Dropped) {
-      if (Dropped.size() <= 8) {
-        size_t i = 0;
-        while (i < Vec.size()) {
-          if (std::ranges::find(Dropped, Vec[i]) != Dropped.end()) {
-            Vec[i] = Vec.back();
-            Vec.pop_back();
-          } else {
-            ++i;
-          }
-        }
-      } else {
-        fextl::robin_set<uint64_t> DroppedSet(Dropped.begin(), Dropped.end());
-        size_t i = 0;
-        while (i < Vec.size()) {
-          if (DroppedSet.contains(Vec[i])) {
-            Vec[i] = Vec.back();
-            Vec.pop_back();
-          } else {
-            ++i;
-          }
-        }
-      }
-    };
-
-    auto CollectPages = [&](uint64_t Addr, std::span<const uint64_t> Pages, fextl::vector<uint64_t>& LocalPages) {
-      if (Pages.empty()) {
-        AppendUnique(LocalPages, Addr >> 12);
-      } else {
-        for (const auto CodePage : Pages) {
-          AppendUnique(LocalPages, CodePage >> 12);
-        }
-      }
-    };
-
-    auto RecordRetiredPage = [&](uint64_t PageIdx) {
-      const auto Pos = std::ranges::lower_bound(RetiredCodePages, PageIdx);
-      if (Pos == RetiredCodePages.end() || *Pos != PageIdx) {
-        RetiredCodePages.insert(Pos, PageIdx);
-      }
-    };
-
-    auto CollectFullPages = [&](uint64_t Addr, std::span<const uint64_t> Pages, fextl::vector<uint64_t>& FullPages) {
-      if (Pages.empty()) {
-        AppendUnique(FullPages, Addr & FEXCore::Utils::FEX_PAGE_MASK);
-      } else {
-        for (const auto CodePage : Pages) {
-          AppendUnique(FullPages, CodePage & FEXCore::Utils::FEX_PAGE_MASK);
-        }
-      }
-    };
-
-    auto InvalidateTable = [&](auto& EntryMap, auto& RecordMap, auto& PageMap, bool IsLive) {
-      auto DropEntries = [&](const fextl::vector<uint64_t>& LocalEntries, const fextl::vector<uint64_t>& LocalPages) {
-        if (LocalEntries.empty()) {
-          return;
-        }
-        Invalidated = true;
-        for (const auto Entry : LocalEntries) {
-          if (IsLive) {
-            Erase(Entry, lk);
-          } else {
-            EntryMap.erase(Entry);
-          }
-          OutEntries.push_back(Entry);
-        }
-        // If a dropped unit spanned multiple pages, any of its pages (including FailingRIP's page when a
-        // basic block starts on a write-trapped page and runs into an inline-checked page) may be write-trapped.
-        // Record all pages of a multi-page unit in RetiredCodePages so a subsequent write to any of them still
-        // counts as a code drop and clears threads' call-return stacks even if no live entries remain on that page.
-        const bool MultiPage = LocalPages.size() > 1;
-        for (const auto PageIdx : LocalPages) {
-          if (auto PageIt = PageMap.find(PageIdx); PageIt != PageMap.end()) {
-            PruneFromVector(PageIt->second, LocalEntries);
-            if (PageIt->second.empty()) {
-              if (IsLive && Snap) {
-                Snap->Pages.erase(PageIdx);
-              }
-              PageMap.erase(PageIt);
-            }
-          }
-          if (MultiPage) {
-            RecordRetiredPage(PageIdx);
-          }
-          OutPages.push_back(PageIdx);
+      auto AppendUnique = [](fextl::vector<uint64_t>& Vec, uint64_t Val) {
+        if (std::ranges::find(Vec, Val) == Vec.end()) {
+          Vec.push_back(Val);
         }
       };
 
-      auto DropRecord = [&](auto RecordIt, uint64_t BlockBegin, uint64_t ExtraRIP = 0, std::span<const uint64_t> ExtraPages = {},
-                            uint64_t ExtraHostCode = 0) {
-        fextl::vector<uint64_t> LocalEntries;
-        fextl::vector<uint64_t> LocalPages;
-        fextl::vector<std::pair<uint64_t, uint64_t>> LiveEntryPairs;
-        fextl::vector<uint64_t> FullPages;
-        const bool CanPark = IsLive && !RecordIt->second.ValidateSpans.empty() && RecordIt->second.UnitEntryRIP != 0 &&
-                             RecordIt->second.Entries.size() <= MAX_SMC_VARIANT_ENTRIES;
-        LocalEntries.reserve(RecordIt->second.Entries.size() + (ExtraRIP != 0 ? 1 : 0));
-        for (const auto Entry : RecordIt->second.Entries) {
-          if (auto EntryIt = EntryMap.find(Entry); EntryIt != EntryMap.end() && EntryIt->second.BlockBegin == BlockBegin) {
-            LocalEntries.push_back(Entry);
-            CollectPages(Entry, EntryIt->second.CodePages(), LocalPages);
-            if (CanPark) {
-              LiveEntryPairs.emplace_back(Entry, EntryIt->second.HostCode);
-              CollectFullPages(Entry, EntryIt->second.CodePages(), FullPages);
+      auto PruneFromVector = [](fextl::vector<uint64_t>& Vec, const fextl::vector<uint64_t>& Dropped) {
+        if (Dropped.size() <= 8) {
+          size_t i = 0;
+          while (i < Vec.size()) {
+            if (std::ranges::find(Dropped, Vec[i]) != Dropped.end()) {
+              Vec[i] = Vec.back();
+              Vec.pop_back();
+            } else {
+              ++i;
+            }
+          }
+        } else {
+          fextl::robin_set<uint64_t> DroppedSet(Dropped.begin(), Dropped.end());
+          size_t i = 0;
+          while (i < Vec.size()) {
+            if (DroppedSet.contains(Vec[i])) {
+              Vec[i] = Vec.back();
+              Vec.pop_back();
+            } else {
+              ++i;
             }
           }
         }
-        if (ExtraRIP != 0 && std::ranges::find(LocalEntries, ExtraRIP) == LocalEntries.end()) {
-          LocalEntries.push_back(ExtraRIP);
-          CollectPages(ExtraRIP, ExtraPages, LocalPages);
-          if (CanPark && ExtraHostCode != 0) {
-            LiveEntryPairs.emplace_back(ExtraRIP, ExtraHostCode);
-            CollectFullPages(ExtraRIP, ExtraPages, FullPages);
-          }
-        }
-        if (IsLive) {
-          const uint64_t MutatedRIP = RecordIt->second.UnitEntryRIP ? RecordIt->second.UnitEntryRIP : (ExtraRIP ? ExtraRIP : EntryRIP);
-          if (CanPark && !LiveEntryPairs.empty() && LiveEntryPairs.size() <= MAX_SMC_VARIANT_ENTRIES) {
-            ParkSMCVariantLocked(BlockBegin, RecordIt->second, LiveEntryPairs, FullPages, lk);
-          }
-          if (!LocalEntries.empty()) {
-            RecordSMCMutationLocked(MutatedRIP, lk);
-          }
-        }
-        RecordMap.erase(RecordIt);
-        DropEntries(LocalEntries, LocalPages);
       };
 
-      auto DropByRIP = [&](uint64_t TargetRIP) {
-        auto It = EntryMap.find(TargetRIP);
-        if (It == EntryMap.end()) {
-          if (IsLive && HostBlockBegin == 0 && !FunctionStarts.empty()) {
-            FunctionStarts.erase(TargetRIP);
+      auto CollectPages = [&](uint64_t Addr, std::span<const uint64_t> Pages, fextl::vector<uint64_t>& LocalPages) {
+        if (Pages.empty()) {
+          AppendUnique(LocalPages, Addr >> 12);
+        } else {
+          for (const auto CodePage : Pages) {
+            AppendUnique(LocalPages, CodePage >> 12);
           }
-          return;
         }
+      };
 
-        const uint64_t BlockBegin = It->second.BlockBegin;
-        // When the caller identified a specific stale host block (HostBlockBegin != 0),
-        // never destroy a newer block another thread already compiled for TargetRIP.
-        if (HostBlockBegin != 0 && BlockBegin != 0 && BlockBegin != HostBlockBegin) {
-          return;
+      auto RecordRetiredPage = [&](uint64_t PageIdx) {
+        const auto Pos = std::ranges::lower_bound(RetiredCodePages, PageIdx);
+        if (Pos == RetiredCodePages.end() || *Pos != PageIdx) {
+          RetiredCodePages.insert(Pos, PageIdx);
         }
+      };
 
-        if (BlockBegin != 0) {
-          if (auto RecordIt = RecordMap.find(BlockBegin); RecordIt != RecordMap.end()) {
-            DropRecord(RecordIt, BlockBegin, TargetRIP, It->second.CodePages(), It->second.HostCode);
+      auto CollectFullPages = [&](uint64_t Addr, std::span<const uint64_t> Pages, fextl::vector<uint64_t>& FullPages) {
+        if (Pages.empty()) {
+          AppendUnique(FullPages, Addr & FEXCore::Utils::FEX_PAGE_MASK);
+        } else {
+          for (const auto CodePage : Pages) {
+            AppendUnique(FullPages, CodePage & FEXCore::Utils::FEX_PAGE_MASK);
+          }
+        }
+      };
+
+      auto InvalidateTable = [&](auto& EntryMap, auto& RecordMap, auto& PageMap, bool IsLive) {
+        auto DropEntries = [&](const fextl::vector<uint64_t>& LocalEntries, const fextl::vector<uint64_t>& LocalPages) {
+          if (LocalEntries.empty()) {
             return;
           }
-        }
+          Invalidated = true;
+          for (const auto Entry : LocalEntries) {
+            if (IsLive) {
+              Erase(Entry, lk, true, &DeferredICacheFlushes);
+            } else {
+              EntryMap.erase(Entry);
+            }
+            OutEntries.push_back(Entry);
+          }
+          // If a dropped unit spanned multiple pages, any of its pages (including FailingRIP's page when a
+          // basic block starts on a write-trapped page and runs into an inline-checked page) may be write-trapped.
+          // Record all pages of a multi-page unit in RetiredCodePages so a subsequent write to any of them still
+          // counts as a code drop and clears threads' call-return stacks even if no live entries remain on that page.
+          const bool MultiPage = LocalPages.size() > 1;
+          for (const auto PageIdx : LocalPages) {
+            if (auto PageIt = PageMap.find(PageIdx); PageIt != PageMap.end()) {
+              PruneFromVector(PageIt->second, LocalEntries);
+              if (PageIt->second.empty()) {
+                if (IsLive && Snap) {
+                  Snap->Pages.erase(PageIdx);
+                }
+                PageMap.erase(PageIt);
+              }
+            }
+            if (MultiPage) {
+              RecordRetiredPage(PageIdx);
+            }
+            OutPages.push_back(PageIdx);
+          }
+        };
 
-        fextl::vector<uint64_t> LocalEntries {TargetRIP};
-        fextl::vector<uint64_t> LocalPages;
-        CollectPages(TargetRIP, It->second.CodePages(), LocalPages);
-        if (IsLive) {
-          RecordSMCMutationLocked(TargetRIP, lk);
+        auto DropRecord = [&](auto RecordIt, uint64_t BlockBegin, uint64_t ExtraRIP = 0, std::span<const uint64_t> ExtraPages = {},
+                              uint64_t ExtraHostCode = 0) {
+          fextl::vector<uint64_t> LocalEntries;
+          fextl::vector<uint64_t> LocalPages;
+          fextl::vector<std::pair<uint64_t, uint64_t>> LiveEntryPairs;
+          fextl::vector<uint64_t> FullPages;
+          const bool CanPark = IsLive && !RecordIt->second.ValidateSpans.empty() && RecordIt->second.UnitEntryRIP != 0 &&
+                               RecordIt->second.Entries.size() <= MAX_SMC_VARIANT_ENTRIES;
+          LocalEntries.reserve(RecordIt->second.Entries.size() + (ExtraRIP != 0 ? 1 : 0));
+          for (const auto Entry : RecordIt->second.Entries) {
+            if (auto EntryIt = EntryMap.find(Entry); EntryIt != EntryMap.end() && EntryIt->second.BlockBegin == BlockBegin) {
+              LocalEntries.push_back(Entry);
+              CollectPages(Entry, EntryIt->second.CodePages(), LocalPages);
+              if (CanPark) {
+                LiveEntryPairs.emplace_back(Entry, EntryIt->second.HostCode);
+                CollectFullPages(Entry, EntryIt->second.CodePages(), FullPages);
+              }
+            }
+          }
+          if (ExtraRIP != 0 && std::ranges::find(LocalEntries, ExtraRIP) == LocalEntries.end()) {
+            LocalEntries.push_back(ExtraRIP);
+            CollectPages(ExtraRIP, ExtraPages, LocalPages);
+            if (CanPark && ExtraHostCode != 0) {
+              LiveEntryPairs.emplace_back(ExtraRIP, ExtraHostCode);
+              CollectFullPages(ExtraRIP, ExtraPages, FullPages);
+            }
+          }
+          if (IsLive) {
+            const uint64_t MutatedRIP = RecordIt->second.UnitEntryRIP ? RecordIt->second.UnitEntryRIP : (ExtraRIP ? ExtraRIP : EntryRIP);
+            if (CanPark && !LiveEntryPairs.empty() && LiveEntryPairs.size() <= MAX_SMC_VARIANT_ENTRIES) {
+              ParkSMCVariantLocked(BlockBegin, RecordIt->second, std::move(LiveEntryPairs), std::move(FullPages), lk);
+            }
+            if (!LocalEntries.empty()) {
+              RecordSMCMutationLocked(MutatedRIP, lk);
+            }
+          }
+          RecordMap.erase(RecordIt);
+          DropEntries(LocalEntries, LocalPages);
+        };
+
+        auto DropByRIP = [&](uint64_t TargetRIP) {
+          auto It = EntryMap.find(TargetRIP);
+          if (It == EntryMap.end()) {
+            if (IsLive && HostBlockBegin == 0 && !FunctionStarts.empty()) {
+              FunctionStarts.erase(TargetRIP);
+            }
+            return;
+          }
+
+          const uint64_t BlockBegin = It->second.BlockBegin;
+          // When the caller identified a specific stale host block (HostBlockBegin != 0),
+          // never destroy a newer block another thread already compiled for TargetRIP.
+          if (HostBlockBegin != 0 && BlockBegin != 0 && BlockBegin != HostBlockBegin) {
+            return;
+          }
+
+          if (BlockBegin != 0) {
+            if (auto RecordIt = RecordMap.find(BlockBegin); RecordIt != RecordMap.end()) {
+              DropRecord(RecordIt, BlockBegin, TargetRIP, It->second.CodePages(), It->second.HostCode);
+              return;
+            }
+          }
+
+          fextl::vector<uint64_t> LocalEntries {TargetRIP};
+          fextl::vector<uint64_t> LocalPages;
+          CollectPages(TargetRIP, It->second.CodePages(), LocalPages);
+          if (IsLive) {
+            RecordSMCMutationLocked(TargetRIP, lk);
+          }
+          DropEntries(LocalEntries, LocalPages);
+        };
+
+        if (HostBlockBegin != 0) {
+          if (auto RecordIt = RecordMap.find(HostBlockBegin); RecordIt != RecordMap.end()) {
+            DropRecord(RecordIt, HostBlockBegin);
+          }
         }
-        DropEntries(LocalEntries, LocalPages);
+        DropByRIP(EntryRIP);
+        if (FailingRIP != EntryRIP) {
+          DropByRIP(FailingRIP);
+        }
       };
 
-      if (HostBlockBegin != 0) {
-        if (auto RecordIt = RecordMap.find(HostBlockBegin); RecordIt != RecordMap.end()) {
-          DropRecord(RecordIt, HostBlockBegin);
-        }
+      InvalidateTable(BlockList, Blocks, CodePages, true);
+      if (!ReuseBlockList.empty() || !ReuseBlocks.empty()) {
+        InvalidateTable(ReuseBlockList, ReuseBlocks, ReuseCodePages, false);
       }
-      DropByRIP(EntryRIP);
-      if (FailingRIP != EntryRIP) {
-        DropByRIP(FailingRIP);
-      }
-    };
-
-    InvalidateTable(BlockList, Blocks, CodePages, true);
-    if (!ReuseBlockList.empty() || !ReuseBlocks.empty()) {
-      InvalidateTable(ReuseBlockList, ReuseBlocks, ReuseCodePages, false);
     }
 
+    if (!DeferredICacheFlushes.empty()) {
+      FlushDeferredICache(DeferredICacheFlushes);
+    }
     return Invalidated;
   }
 
   void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries, const LookupCacheWriteLockToken&,
                       BlockOrigin Origin = BlockOrigin::New, uint64_t UnitEntryRIP = 0,
-                      fextl::vector<ValidateSpan>&& ValidateSpans = {}) {
-    Blocks.insert_or_assign(
-      Begin, BlockRecord {Size, fextl::vector<uint64_t>(Entries.begin(), Entries.end()), Origin, UnitEntryRIP, std::move(ValidateSpans)});
+                      fextl::vector<ValidateSpan>&& ValidateSpans = {}, bool HasLiveSMCCandidate = false) {
+    Blocks.insert_or_assign(Begin, BlockRecord {Size, fextl::vector<uint64_t>(Entries.begin(), Entries.end()), Origin, UnitEntryRIP,
+                                                std::move(ValidateSpans), HasLiveSMCCandidate});
   }
 
   void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken&,
                       BlockOrigin Origin = BlockOrigin::New, uint64_t UnitEntryRIP = 0,
-                      fextl::vector<ValidateSpan>&& ValidateSpans = {}) {
-    Blocks.insert_or_assign(Begin, BlockRecord {Size, std::move(Entries), Origin, UnitEntryRIP, std::move(ValidateSpans)});
+                      fextl::vector<ValidateSpan>&& ValidateSpans = {}, bool HasLiveSMCCandidate = false) {
+    Blocks.insert_or_assign(Begin, BlockRecord {Size, std::move(Entries), Origin, UnitEntryRIP, std::move(ValidateSpans), HasLiveSMCCandidate});
   }
 
   // Removes the retired block containing the entry point Address from the reuse tables and returns it, if it is still valid.
@@ -649,7 +736,7 @@ struct GuestToHostMap {
 
     const auto Pages = It->second.CodePages();
     ReusableBlock Block {It->second.BlockBegin, Record->second.Size, {}, {Pages.begin(), Pages.end()},
-                         Record->second.UnitEntryRIP, std::move(Record->second.ValidateSpans)};
+                         Record->second.UnitEntryRIP, std::move(Record->second.ValidateSpans), Record->second.HasLiveSMCCandidate};
     // Invalidation removes every entry of a block at once, as each of its pages lists all of them.
     for (auto Entry : Record->second.Entries) {
       auto EntryIt = ReuseBlockList.find(Entry);
@@ -750,7 +837,7 @@ struct GuestToHostMap {
     Survivors.Blocks.reserve(Ordered.size());
     for (auto [Begin, Size] : Ordered) {
       const auto& Record = Blocks.find(Begin)->second;
-      ReusableBlock Block {Begin, Size, {}, {}, Record.UnitEntryRIP, Record.ValidateSpans};
+      ReusableBlock Block {Begin, Size, {}, {}, Record.UnitEntryRIP, Record.ValidateSpans, Record.HasLiveSMCCandidate};
       for (auto Entry : Record.Entries) {
         auto It = BlockList.find(Entry);
         if (It != BlockList.end() && It->second.BlockBegin == Begin) {
@@ -833,7 +920,8 @@ struct GuestToHostMap {
   // counts its entries: the copy is what the second step would make once more. They are
   // still recorded and listed on all pages of the copy, as carried exits are linked to it: whatever drops the copy has to sever those
   // links too, also if the other block doesn't have code from the same pages.
-  void AddCarriedBlock(const ReusableBlock& Block, uint64_t NewBegin, const LookupCacheWriteLockToken& lk, CarriedSnapshot* Snapshot = nullptr) {
+  void AddCarriedBlockImpl(const ReusableBlock& Block, fextl::vector<ValidateSpan>&& Spans, uint64_t NewBegin,
+                           const LookupCacheWriteLockToken& lk, CarriedSnapshot* Snapshot) {
     fextl::vector<uint64_t> Entries;
     Entries.reserve(Block.Entries.size());
     uint32_t CodePagesOffset = 0;
@@ -869,8 +957,126 @@ struct GuestToHostMap {
     for (auto CodePage : Block.CodePages) {
       AddBlockExecutableRange(Entries, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, lk);
     }
+    AddBlockRecord(NewBegin, Block.Size, std::move(Entries), lk, BlockOrigin::Carried, Block.UnitEntryRIP, std::move(Spans),
+                   Block.HasLiveSMCCandidate);
+  }
+
+  void AddCarriedBlock(const ReusableBlock& Block, uint64_t NewBegin, const LookupCacheWriteLockToken& lk, CarriedSnapshot* Snapshot = nullptr) {
     auto SpansCopy = Block.ValidateSpans;
-    AddBlockRecord(NewBegin, Block.Size, std::move(Entries), lk, BlockOrigin::Carried, Block.UnitEntryRIP, std::move(SpansCopy));
+    AddCarriedBlockImpl(Block, std::move(SpansCopy), NewBegin, lk, Snapshot);
+  }
+
+  void AddCarriedBlock(ReusableBlock&& Block, uint64_t NewBegin, const LookupCacheWriteLockToken& lk, CarriedSnapshot* Snapshot = nullptr) {
+    AddCarriedBlockImpl(Block, std::move(Block.ValidateSpans), NewBegin, lk, Snapshot);
+  }
+
+  // Publishes a batch of carried blocks into this generation in short WriteLock windows while
+  // pre-building entry vectors and populating CarriedSnapshot entirely outside GuestToHostMap::Lock.
+  void PublishCarriedBlocks(std::span<ReusableBlock> CarriedBlocks, std::span<const uint64_t> NewBegins, size_t TotalEntryHint) {
+    if (CarriedBlocks.empty()) {
+      return;
+    }
+
+    auto Snapshot = fextl::make_unique<CarriedSnapshot>();
+    Snapshot->Entries.reserve(TotalEntryHint);
+    Snapshot->CodePagesPool.reserve(CarriedBlocks.size());
+
+    struct ResolvedEntry {
+      uint64_t Entry;
+      uint64_t HostCode;
+      uint32_t BlockOffset;
+      uint32_t CustomPagesOffset;
+      uint32_t CustomPagesCount;
+      bool UseCustomPages;
+    };
+
+    constexpr size_t PublishBatch = 64;
+    fextl::vector<fextl::vector<uint64_t>> BatchEntries(PublishBatch);
+    fextl::vector<ResolvedEntry> BatchResolved;
+    BatchResolved.reserve(PublishBatch * 2);
+    fextl::vector<uint64_t> CustomPages;
+
+    for (size_t Batch = 0; Batch < CarriedBlocks.size(); Batch += PublishBatch) {
+      const size_t BatchEnd = std::min(Batch + PublishBatch, CarriedBlocks.size());
+      const size_t Count = BatchEnd - Batch;
+
+      for (size_t k = 0; k < Count; ++k) {
+        const auto& Block = CarriedBlocks[Batch + k];
+        auto& Entries = BatchEntries[k];
+        Entries.clear();
+        Entries.reserve(Block.Entries.size());
+        for (const auto& [Entry, OldHost] : Block.Entries) {
+          Entries.push_back(Entry);
+        }
+      }
+
+      BatchResolved.clear();
+      CustomPages.clear();
+
+      {
+        auto lk = AcquireWriteLock();
+        for (size_t k = 0; k < Count; ++k) {
+          auto& Block = CarriedBlocks[Batch + k];
+          const uint64_t NewBegin = NewBegins[Batch + k];
+          auto& Entries = BatchEntries[k];
+
+          for (const auto& [Entry, OldHost] : Block.Entries) {
+            if (auto Existing = BlockList.find(Entry); Existing == BlockList.end() || Existing->second.Counted) {
+              const uint64_t NewHost = NewBegin + (OldHost - Block.Begin);
+              AddBlockMapping(Entry, Block.CodePages, reinterpret_cast<void*>(NewHost), lk, NewBegin);
+              BatchResolved.push_back({Entry, NewHost, static_cast<uint32_t>(k), 0, 0, false});
+            } else {
+              const auto& ExistingEntry = Existing->second;
+              const auto Pages = ExistingEntry.CodePages();
+              const uint32_t CustomOffset = static_cast<uint32_t>(CustomPages.size());
+              const uint32_t CustomCount = static_cast<uint32_t>(Pages.size());
+              CustomPages.insert(CustomPages.end(), Pages.begin(), Pages.end());
+              BatchResolved.push_back({Entry, ExistingEntry.HostCode, static_cast<uint32_t>(k), CustomOffset, CustomCount, true});
+            }
+          }
+          for (const auto CodePage : Block.CodePages) {
+            AddBlockExecutableRange(Entries, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, lk);
+          }
+          AddBlockRecord(NewBegin, Block.Size, std::move(Entries), lk, BlockOrigin::Carried, Block.UnitEntryRIP,
+                         std::move(Block.ValidateSpans), Block.HasLiveSMCCandidate);
+        }
+      }
+
+      std::array<std::pair<uint32_t, uint32_t>, PublishBatch> BlockPageRanges {};
+      for (size_t k = 0; k < Count; ++k) {
+        const auto& Block = CarriedBlocks[Batch + k];
+        if (!Block.CodePages.empty()) {
+          const uint32_t Offset = static_cast<uint32_t>(Snapshot->CodePagesPool.size());
+          const uint32_t PagesCount = static_cast<uint32_t>(Block.CodePages.size());
+          Snapshot->CodePagesPool.insert(Snapshot->CodePagesPool.end(), Block.CodePages.begin(), Block.CodePages.end());
+          for (const auto CodePage : Block.CodePages) {
+            Snapshot->Pages.insert(CodePage >> 12);
+          }
+          BlockPageRanges[k] = {Offset, PagesCount};
+        }
+      }
+
+      for (const auto& Res : BatchResolved) {
+        if (!Res.UseCustomPages) {
+          const auto [Offset, PagesCount] = BlockPageRanges[Res.BlockOffset];
+          Snapshot->Entries.emplace(Res.Entry, CarriedEntry {Res.HostCode, Offset, PagesCount});
+        } else {
+          const uint32_t ExistingOffset = static_cast<uint32_t>(Snapshot->CodePagesPool.size());
+          const auto BeginIt = CustomPages.begin() + Res.CustomPagesOffset;
+          const auto EndIt = BeginIt + Res.CustomPagesCount;
+          Snapshot->CodePagesPool.insert(Snapshot->CodePagesPool.end(), BeginIt, EndIt);
+          for (auto It = BeginIt; It != EndIt; ++It) {
+            Snapshot->Pages.insert(*It >> 12);
+          }
+          Snapshot->Entries.emplace(Res.Entry, CarriedEntry {Res.HostCode, ExistingOffset, Res.CustomPagesCount});
+        }
+      }
+    }
+
+    {
+      auto lk = AcquireWriteLock();
+      PublishCarriedSnapshot(std::move(Snapshot), lk);
+    }
   }
 
   void AddBlockLinkLocked(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
@@ -889,7 +1095,15 @@ struct GuestToHostMap {
 
     for (auto CurrentPage = Start >> 12, EndPage = (Start + Length - 1) >> 12; CurrentPage <= EndPage; CurrentPage++) {
       auto& CodePage = CodePages[CurrentPage];
-      rv |= CodePage.empty();
+      const bool Empty = CodePage.empty();
+      rv |= Empty;
+      if (Empty) {
+        size_t ReserveCount = 8;
+        if constexpr (std::ranges::sized_range<decltype(Addresses)>) {
+          ReserveCount = std::max<size_t>(ReserveCount, std::ranges::size(Addresses));
+        }
+        CodePage.reserve(ReserveCount);
+      }
       CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
     }
 
@@ -1302,8 +1516,8 @@ public:
 
   void AddBlockRecord(uint64_t Begin, uint64_t Size, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken& lk,
                       GuestToHostMap::BlockOrigin Origin = GuestToHostMap::BlockOrigin::New, uint64_t UnitEntryRIP = 0,
-                      fextl::vector<GuestToHostMap::ValidateSpan>&& ValidateSpans = {}) {
-    Shared->AddBlockRecord(Begin, Size, std::move(Entries), lk, Origin, UnitEntryRIP, std::move(ValidateSpans));
+                      fextl::vector<GuestToHostMap::ValidateSpan>&& ValidateSpans = {}, bool HasLiveSMCCandidate = false) {
+    Shared->AddBlockRecord(Begin, Size, std::move(Entries), lk, Origin, UnitEntryRIP, std::move(ValidateSpans), HasLiveSMCCandidate);
   }
 
   // Records a compiled block, so that it can be copied into the next generation instead of being compiled again
@@ -1344,8 +1558,20 @@ public:
     Shared = &NewMap;
     RetargetPending = NewMap.CarryPending.load(std::memory_order_acquire) != 0;
 
-    if (!RetargetPending) {
-      if (const auto* Snap = NewMap.GetCarriedSnapshot()) {
+    // While CarrySurvivingBlocks is still populating NewMap, do not scan NewMap page-by-page under
+    // NewMap.AcquireReadLock() — doing so creates a multi-thread read/write lock convoy directly against
+    // CarrySurvivingBlocks's WriteLock batches. Simply drop L1/L2 entries now and keep CachedCodePages
+    // intact so RetargetCarriedCode() repopulates everything lock-free via CarriedSnapshot once CarryPending == 0.
+    if (RetargetPending) {
+      for (auto& [Page, Entries] : CachedCodePages) {
+        for (const auto Address : Entries) {
+          DropCacheEntry(Address);
+        }
+      }
+      return;
+    }
+
+    if (const auto* Snap = NewMap.GetCarriedSnapshot()) {
         fextl::vector<std::pair<uint64_t, uint64_t>> ExtraPageEntries;
         fextl::vector<std::pair<uint64_t, uint64_t>> AllResolved;
         bool AnyErased = false;
@@ -1395,14 +1621,13 @@ public:
         for (const auto& [Address, HostCode] : AllResolved) {
           CacheHostCodeNoLock(Address, HostCode, false);
         }
-        if (AnyErased) {
-          RebuildCachedPageBloom();
-        }
-        return;
+      if (AnyErased) {
+        RebuildCachedPageBloom();
       }
+      return;
     }
 
-    // Fallback when CarryPending is still set or no CarriedSnapshot was built (e.g. JIT symbol naming or direct map tests).
+    // Fallback when no CarriedSnapshot was built (e.g. JIT symbol naming or direct map tests).
     // Short-circuit immediately when NewMap has no code yet, and otherwise batch read-only lookups under NewMap.Lock so
     // thread-local CachedCodePages / L1 / L2 mutations never hold GuestToHostMap::Lock.
     bool NewMapEmpty = false;

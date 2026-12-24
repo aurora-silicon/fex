@@ -252,6 +252,7 @@ public:
     uint64_t TotalInstructionCount;
     bool Is64BitMode {};
     bool HasNonDiskCacheableInline {};
+    bool HasLiveSMCCandidate {};
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block

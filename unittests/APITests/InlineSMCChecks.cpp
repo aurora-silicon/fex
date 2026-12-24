@@ -817,3 +817,104 @@ TEST_CASE("InlineSMCChecks - block starting on trapped page and running into inl
   P.Thread->CallRetStackBase = nullptr;
   munmap(CallRetStack, StackSize);
 }
+
+#ifdef VIXL_SIMULATOR
+TEST_CASE("InlineSMCChecks - 2-state toggling mov-imm stub graduates into live-operand mode") {
+  class LiveTwoStateHandler final : public FEXCore::HLE::SyscallHandler {
+  public:
+    FEXCore::Context::Context* CTX {};
+    FEXCore::Core::InternalThreadState* Thread {};
+    size_t BlockInvalidations {};
+
+    void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
+    std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+      return std::nullopt;
+    }
+    FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
+      return {0, UINT64_MAX, true, true};
+    }
+    void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                  uint64_t HostBlockBegin) override {
+      ++BlockInvalidations;
+      std::scoped_lock lk(CTX->GetCodeInvalidationMutex());
+      fextl::vector<uint64_t> DroppedEntries;
+      fextl::vector<uint64_t> DroppedPages;
+      const bool Invalidated = CTX->InvalidateCodeBuffersBlock(EntryRIP, FailingRIP, DroppedEntries, DroppedPages, HostBlockBegin);
+      if (!Invalidated) {
+        DroppedEntries.push_back(EntryRIP);
+        DroppedPages.push_back(EntryRIP >> 12);
+      }
+      CTX->InvalidateThreadCachedBlock(Thread, DroppedEntries, DroppedPages, !Invalidated || Thread == CallingThread);
+    }
+  };
+
+  Process P;
+  LiveTwoStateHandler Handler;
+  Handler.CTX = P.CTX.get();
+  Handler.Thread = P.Thread;
+  P.CTX->SetSyscallHandler(&Handler);
+
+  void* CallRetStack = FEXCore::Allocator::mmap(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, PROT_READ | PROT_WRITE,
+                                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(CallRetStack != MAP_FAILED);
+  P.Thread->CallRetStackBase = CallRetStack;
+  P.Thread->CurrentFrame->State.callret_sp =
+    reinterpret_cast<uint64_t>(CallRetStack) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
+
+  void* GuestStack = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(GuestStack != MAP_FAILED);
+
+  constexpr uint64_t SentinelStopRIP = 0x7FFF'DEAD'0000ULL;
+  const auto SigCfg = P.Context()->Dispatcher->MakeSignalDelegatorConfig();
+  P.Thread->LookupCache->AddBlockMapping(P.Thread, SentinelStopRIP, {},
+                                         reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+
+  auto RunAt = [&](uint64_t EntryRIP) -> uint64_t {
+    uint64_t StackTop = reinterpret_cast<uint64_t>(GuestStack) + 2048;
+    *reinterpret_cast<uint64_t*>(StackTop) = SentinelStopRIP;
+    auto& State = P.Thread->CurrentFrame->State;
+    State.rip = EntryRIP;
+    State.gregs[FEXCore::X86State::REG_RSP] = StackTop;
+    State.gregs[FEXCore::X86State::REG_RAX] = 0;
+    P.Context()->ExecuteThread(P.Thread);
+    return State.gregs[FEXCore::X86State::REG_RAX];
+  };
+
+  const uint64_t StubRIP = reinterpret_cast<uint64_t>(P.Code);
+  auto WriteMovImm = [&](uint32_t Val) {
+    P.Code[0] = 0xB8;
+    std::memcpy(P.Code + 1, &Val, 4);
+    P.Code[5] = 0xC3;
+  };
+
+  // Initial execution with V1, then toggle V1 -> V2 -> V1 -> V2 -> V3 -> V4.
+  // Before our fix, V1 <-> V2 reactivated parked HostV1 forever without ever graduating into LiteralLiveSMC!
+  WriteMovImm(0x11111111u);
+  CHECK(RunAt(StubRIP) == 0x11111111u);
+  REQUIRE(Handler.BlockInvalidations == 0);
+
+  // Mutation 1 (V1 -> V2): invalidates V1 and compiles V2.
+  WriteMovImm(0x22222222u);
+  CHECK(RunAt(StubRIP) == 0x22222222u);
+  CHECK(Handler.BlockInvalidations == 1);
+
+  // Mutation 2 (V2 -> V1): instead of ping-ponging back to parked fixed HostV1, graduates into LiteralLiveSMC!
+  WriteMovImm(0x11111111u);
+  CHECK(RunAt(StubRIP) == 0x11111111u);
+  CHECK(Handler.BlockInvalidations == 2);
+  const auto LiveHost = P.Find(StubRIP);
+  REQUIRE(LiveHost != 0);
+
+  // Subsequent toggles (both repeating V1/V2 and brand-new V3/V4) execute LiveHost with ZERO invalidations or recompiles!
+  for (uint32_t Val : {0x22222222u, 0x11111111u, 0x33333333u, 0x44444444u, 0x22222222u}) {
+    WriteMovImm(Val);
+    CHECK(RunAt(StubRIP) == Val);
+    CHECK(Handler.BlockInvalidations == 2);
+    CHECK(P.Find(StubRIP) == LiveHost);
+  }
+
+  munmap(GuestStack, 4096);
+  P.Thread->CallRetStackBase = nullptr;
+  FEXCore::Allocator::munmap(CallRetStack, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+}
+#endif
