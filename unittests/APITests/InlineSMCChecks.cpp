@@ -714,3 +714,106 @@ TEST_CASE("InlineSMCChecks - multi-page block invalidation still clears call-ret
   P.Thread->CallRetStackBase = nullptr;
   munmap(CallRetStack, StackSize);
 }
+
+TEST_CASE("InlineSMCChecks - block starting on trapped page and running into inline page flushes call-return stack when trapped page is invalidated") {
+  class TrappedToInlineSyscallHandler final : public FEXCore::HLE::SyscallHandler {
+  public:
+    FEXCore::Context::Context* CTX {};
+    FEXCore::Core::InternalThreadState* Thread {};
+    uint64_t TrappedPage {};
+    uint64_t InlinePage {};
+    size_t BlockInvalidations {};
+
+    void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
+    std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+      return std::nullopt;
+    }
+    FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
+      if (Address >= InlinePage && Address < InlinePage + 4096) {
+        return {InlinePage, 4096, true, true};
+      }
+      return {TrappedPage, 4096, true, false};
+    }
+    void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                  uint64_t HostBlockBegin) override {
+      ++BlockInvalidations;
+      std::scoped_lock lk(CTX->GetCodeInvalidationMutex());
+      fextl::vector<uint64_t> DroppedEntries;
+      fextl::vector<uint64_t> DroppedPages;
+      const bool Invalidated = CTX->InvalidateCodeBuffersBlock(EntryRIP, FailingRIP, DroppedEntries, DroppedPages, HostBlockBegin);
+      if (!Invalidated) {
+        DroppedEntries.push_back(EntryRIP);
+        DroppedPages.push_back(EntryRIP >> 12);
+      }
+      CTX->InvalidateThreadCachedBlock(Thread, DroppedEntries, DroppedPages, !Invalidated || Thread == CallingThread);
+      if (Invalidated) {
+        CTX->CountCodeDrop();
+      }
+    }
+  };
+
+  Process P(8192);
+  const uint64_t TrappedPage = reinterpret_cast<uint64_t>(P.Code);
+  const uint64_t InlinePage = TrappedPage + 4096;
+
+  TrappedToInlineSyscallHandler Handler;
+  Handler.CTX = P.CTX.get();
+  Handler.Thread = P.Thread;
+  Handler.TrappedPage = TrappedPage;
+  Handler.InlinePage = InlinePage;
+  P.CTX->SetSyscallHandler(&Handler);
+
+  // Single basic block starting at the end of write-trapped Page1 and continuing onto inline-checked Page2.
+  const size_t Offset = 4096 - 4;
+  constexpr std::array<uint8_t, 4> Page1Code {
+    0x89, 0x07, // mov [rdi], eax (on trapped Page1)
+    0x01, 0xC8, // add eax, ecx
+  };
+  constexpr std::array<uint8_t, 3> Page2Code {
+    0x01, 0xD0, // add eax, edx (on inline-checked Page2)
+    0xC3,       // ret
+  };
+  memcpy(P.Code + Offset, Page1Code.data(), Page1Code.size());
+  memcpy(P.Code + 4096, Page2Code.data(), Page2Code.size());
+
+  const uint64_t EntryRIP = TrappedPage + Offset;
+  const auto HostCode = P.Compile(EntryRIP);
+  REQUIRE(HostCode != 0);
+  {
+    auto RLk = P.Thread->LookupCache->Shared->AcquireReadLock();
+    REQUIRE(P.Thread->LookupCache->Shared->HasCodePage(TrappedPage, RLk));
+    REQUIRE(P.Thread->LookupCache->Shared->HasCodePage(InlinePage, RLk));
+  }
+  const auto Branches = P.FindLeavingBranches(HostCode);
+  REQUIRE(!Branches.empty());
+
+  constexpr size_t StackSize = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+  void* CallRetStack = mmap(nullptr, StackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(CallRetStack != MAP_FAILED);
+  P.Thread->CallRetStackBase = CallRetStack;
+  auto* const StackSlot = static_cast<uint64_t*>(CallRetStack);
+  constexpr uint64_t Sentinel = 0x123456789ABCDEF0ULL;
+  *StackSlot = Sentinel;
+
+  // Modify inline-checked Page2 and fail the block's first check (whose FailingRIP is on TrappedPage).
+  P.Code[4096] = 0x90;
+  auto* Frame = P.Thread->CurrentFrame;
+  Frame->State.rip = 0x1234;
+  FEXCore::Context::ContextImpl::ThreadRemoveCodeEntryFromJit(Frame, Branches[0] + 4);
+  CHECK(Handler.BlockInvalidations == 1);
+  CHECK(Frame->State.rip == EntryRIP);
+  CHECK(P.Find(EntryRIP) == 0);
+  CHECK(*StackSlot == Sentinel);
+
+  // Subsequent write to TrappedPage must still see TrappedPage in RetiredCodePages and flush CallRetStackBase.
+  {
+    std::scoped_lock lk(P.CTX->GetCodeInvalidationMutex());
+    const bool CodeDropped = P.CTX->InvalidateCodeBuffersCodeRange(TrappedPage, 4096);
+    CHECK(CodeDropped);
+    P.CTX->InvalidateThreadCachedCodeRange(P.Thread, TrappedPage, 4096, CodeDropped);
+  }
+  CHECK(*StackSlot == 0);
+
+  P.Thread->CallRetStackBase = nullptr;
+  munmap(CallRetStack, StackSize);
+}
