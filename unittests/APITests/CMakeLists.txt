@@ -39,7 +39,8 @@ set(TESTS
   TwoSteps
   VectorMemPair
   WildcardMatcher
-  WritePriorityMutex)
+  WritePriorityMutex
+  X87Math)
 
 list(APPEND LIBS Common FEXCore FEXCore_Base JemallocLibs)
 
@@ -135,6 +136,7 @@ target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/S
 target_include_directories(TwoSteps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(X87Math PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(ColdBranchStubs PRIVATE vixl::vixl)

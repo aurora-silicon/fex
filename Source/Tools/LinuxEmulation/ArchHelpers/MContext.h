@@ -27,6 +27,8 @@ enum ContextFlags : uint32_t {
   CONTEXT_FLAG_EXACT_STATE = (1U << 4),
   // The interrupted code was going to leave its block, see ThreadStateObject::SignalInfo::LeaveBlock.
   CONTEXT_FLAG_LEAVE_BLOCK = (1U << 5),
+  // ThreadStateObject::SignalInfo::SentFaultsAllowed of the interrupted code.
+  CONTEXT_FLAG_SENT_FAULTS_ALLOWED = (1U << 6),
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED

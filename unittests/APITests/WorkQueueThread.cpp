@@ -13,6 +13,24 @@
 #include <utility>
 
 namespace {
+struct Item final : FEXCore::WorkQueueThread::WorkItem {
+  explicit Item(std::atomic<bool>& Done)
+    : Done {Done} {}
+  void Run() override {
+    Done = true;
+  }
+  std::atomic<bool>& Done;
+};
+
+struct WaitItem final : FEXCore::WorkQueueThread::WorkItem {
+  explicit WaitItem(std::atomic<bool>& Released)
+    : Released {Released} {}
+  void Run() override {
+    Released.wait(false);
+  }
+  std::atomic<bool>& Released;
+};
+
 // Whether the guest could suspend the queue's thread now, how often that began, and how often it was allowed or deferred twice
 std::atomic<bool> CanBeSuspended {true};
 std::atomic<uint32_t> NumAllowed {}, NumMisplaced {};
@@ -56,14 +74,6 @@ bool WaitFor(T Condition) {
 } // namespace
 
 TEST_CASE("WorkQueueThread - destroying a paused queue finishes its items") {
-  struct Item final : FEXCore::WorkQueueThread::WorkItem {
-    explicit Item(std::atomic<bool>& Done)
-      : Done {Done} {}
-    void Run() override {
-      Done = true;
-    }
-    std::atomic<bool>& Done;
-  };
   auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
   std::atomic<bool> Done = false;
   {
@@ -72,6 +82,31 @@ TEST_CASE("WorkQueueThread - destroying a paused queue finishes its items") {
     Queue.QueueWork(fextl::make_unique<Item>(Done));
   }
   CHECK(Done);
+  FEX::LinuxEmulation::Threads::Shutdown(std::move(StackTracker));
+}
+
+TEST_CASE("WorkQueueThread - finishing a queue has a time limit") {
+  auto StackTracker = FEX::LinuxEmulation::Threads::SetupThreadHandlers();
+  std::atomic<bool> Released = false;
+  std::atomic<bool> Done = false;
+  std::atomic<bool> Late = false;
+  {
+    FEXCore::WorkQueueThread Queue;
+    Queue.QueueWork(fextl::make_unique<WaitItem>(Released));
+    Queue.QueueWork(fextl::make_unique<Item>(Done));
+    CHECK_FALSE(Queue.Finish(std::chrono::steady_clock::now() + std::chrono::milliseconds {50}));
+    CHECK_FALSE(Done);
+
+    Released = true;
+    Released.notify_all();
+    CHECK(Queue.Finish(std::chrono::steady_clock::now() + std::chrono::seconds {30}));
+    CHECK(Done);
+
+    // The thread is gone. Neither this nor the destructor waits for it.
+    Queue.QueueWork(fextl::make_unique<Item>(Late));
+    CHECK(Queue.Finish(std::chrono::steady_clock::now()));
+  }
+  CHECK_FALSE(Late);
   FEX::LinuxEmulation::Threads::Shutdown(std::move(StackTracker));
 }
 
@@ -111,6 +146,10 @@ TEST_CASE("WorkQueueThread - the guest can suspend the thread between two items,
     Queue.Resume();
     // Once after each item, and once more while it waits for the next ones
     CHECK(WaitFor([Before] { return NumRun == NumItems && NumAllowed >= Before + NumItems + 1 && CanBeSuspended; }));
+
+    // This has to wake the waiting thread. It must not get suspended any more then, as Finish joins it without a time limit.
+    CHECK(Queue.Finish(std::chrono::steady_clock::now() + std::chrono::seconds(10)));
+    CHECK_FALSE(CanBeSuspended);
   }
   CHECK(NumUnprotected == 0);
   CHECK(NumMisplaced == 0);

@@ -1598,12 +1598,28 @@ void OpDispatchBuilder::AVX128_VPHADDSW(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VPMADDUBSW(OpcodeArgs) {
+  CheckPMADDUBSWCoefficients(Op, Op->Src[1], OpSizeFromDst(Op) == OpSize::i256Bit);
   AVX128_VectorBinaryPartsImpl(Op, [this](Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index) {
     return PMADDUBSWOpImpl(OpSize::i128Bit, Src1, Src2, Src1Index, Src2Index);
   });
+  SetProductSum(Op->Dest, false);
+  if (OpSizeFromDst(Op) == OpSize::i256Bit) {
+    SetProductSum(Op->Dest, true);
+  }
 }
 
 void OpDispatchBuilder::AVX128_VPMADDWD(OpcodeArgs) {
+  const bool Is256Bit = OpSizeFromDst(Op) == OpSize::i256Bit;
+  RefPair DotProduct {};
+  if (PMADDWDAsDotProduct(Op, Op->Src[0], Op->Src[1], Is256Bit, &DotProduct) ||
+      PMADDWDAsDotProduct(Op, Op->Src[1], Op->Src[0], Is256Bit, &DotProduct)) {
+    if (!Is256Bit) {
+      DotProduct.High = LoadZeroVector(OpSize::i128Bit);
+    }
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, DotProduct);
+    return;
+  }
+
   AVX128_VectorBinaryImpl(Op, OpSizeFromDst(Op), OpSize::i128Bit,
                           [this](IR::OpSize _ElementSize, Ref Src1, Ref Src2) { return PMADDWDOpImpl(OpSize::i128Bit, Src1, Src2); });
 }

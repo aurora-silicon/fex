@@ -178,6 +178,10 @@ public:
     return false;
   }
 #endif
+  // Call it before the other threads of a process get killed while this one goes on, without any lock of FEXCore. Does the stores that
+  // wait for the disk cache and ends the threads of FEXCore, as a killed one could hold a lock that the last thread needs. Nothing is
+  // stored after that. The other threads should be stopped and hold no lock, but it returns after about two seconds in any case.
+  FEX_DEFAULT_VISIBILITY virtual void PrepareForProcessEnd() = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetThunkHandler(FEXCore::ThunkHandler* Handler) = 0;

@@ -16,6 +16,7 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/FaultSafeGuestRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/Profiler.h>
@@ -1720,6 +1721,8 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
     // This isn't 100% correct since another process calling `NtTerminateProcess` on our current process will SIGQUIT without warning.
     // We need WINE patches to capture this properly.
     SuspendAllThreads();
+    // The threads of FEXCore aren't in the list above, so they get killed as well.
+    CTX->PrepareForProcessEnd();
   }
 }
 
@@ -1864,6 +1867,11 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
         NtContinueNative(NativeContext, false);
       }
     }
+  }
+
+  // Any exception, as the memory can be a guard page or a file that got shorter. This must not take a lock: the read can hold some.
+  if (FEXCore::FaultSafeGuestRead::TryHandleFault(NativeContext->Pc, NativeContext->X0, NativeContext->Lr)) {
+    NtContinueNative(NativeContext, false);
   }
 
   const auto CPUArea = GetCPUArea();

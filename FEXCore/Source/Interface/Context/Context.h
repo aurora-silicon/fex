@@ -225,6 +225,7 @@ public:
   void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) override;
   bool PrepareForRightsChange() override;
 #endif
+  void PrepareForProcessEnd() override;
   void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) override;
   void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) override;
   void SetThunkHandler(FEXCore::ThunkHandler* Handler) override;
@@ -642,6 +643,7 @@ private:
   // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover, and again at the next one after PrepareForRightsChange.
   // Last, so that it finishes its work before anything it uses is destroyed.
   FEXCore::ForkableUniqueMutex CodeBufferRetirerLock;
+  bool ProcessEnds {};
   fextl::unique_ptr<WorkQueueThread> CodeBufferRetirer;
 };
 } // namespace FEXCore::Context

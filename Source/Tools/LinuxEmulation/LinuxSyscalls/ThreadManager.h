@@ -101,6 +101,17 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     // The guest code of the block that this thread is in may have changed. The next check for signals in JIT code leaves the block.
     bool LeaveBlock {};
+
+    // FEX's handlers need SIGSEGV and SIGBUS for faults, but the guest can also send these at any time. One that interrupts another handler
+    // has to wait for the end of that, unless this is set. It's set while a handler accesses the guest's memory, and while guest code runs
+    // on the stack for signals, which it does after a fault in a handler.
+    bool SentFaultsAllowed {};
+    // The same for the code that the current handler has interrupted. The handler changes it if the thread goes on with other code.
+    bool InterruptedSentFaultsAllowed {};
+    // Which of SIGSEGV and SIGBUS are blocked in the current handler, as a signal mask. The kernel blocks the handler's own signal, and the
+    // other one is blocked once the guest has sent one that has to wait. This can have too many, but not too few. Only this thread uses it,
+    // but its signals can arrive while it's changed.
+    std::atomic<uint64_t> BlockedFaults {};
   } SignalInfo {};
 
   // Seccomp thread specific data.
