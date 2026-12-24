@@ -154,6 +154,8 @@ public:
     DropLazyPFAF();
     CachedNZCV = nullptr;
     CFInverted = CFInvertedABI;
+    FloatCompareRAX = nullptr;
+    FloatCompareAH = nullptr;
 
     FlushRegisterCache();
     if (GuestInstruction.Mark != InstructionMark::NoInstruction) {
@@ -1499,10 +1501,10 @@ private:
     // does the same with the x87 stack, and adds that to the mark.
     const bool PendingState = (RegCache.Written & ~StaticRegisterMask()) != 0;
     CurrentHeader->HasPendingState |= PendingState && !GuestInstruction.LeaveAtOnce;
-    // Later readers of a known PF or AF use the value, and then the store to NZCV is removed if nothing else needs it. Code that is entered
-    // again at this instruction would read an older flag there. This is not a part of PendingState, which decides when a block that changes
-    // its own code can be left.
-    const bool ForwardedPFAF = LazyPF || LazyAF;
+    // Later readers of a known PF or AF use the value, and then the store of the flag is removed if nothing else needs it. Code that is
+    // entered again at this instruction would read an older flag there. This is not a part of PendingState, which decides when a block that
+    // changes its own code can be left.
+    const bool ForwardedPFAF = LazyPF || LazyAF || FloatCompareFlags || FloatComparePF;
     GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce, ForwardedPFAF).first;
   }
 
@@ -2055,7 +2057,21 @@ private:
   bool LazyPFDirty {};
   bool LazyAFDirty {};
 
+  // COMISS and similar clear SF, OF and AF, and set PF = ZF & CF. True behind them until any flag is written.
+  bool FloatCompareFlags {};
+  // LAHF behind such a compare: the new RAX, and a value with AH in bits 0 to 7 that has the PF of `test ah, 0x44` in bit 9.
+  Ref FloatCompareRAX {};
+  Ref FloatCompareAH {};
+  // The same value behind that TEST, until any flag is written.
+  Ref FloatComparePF {};
+
+  void DropFloatCompareFlags() {
+    FloatCompareFlags = false;
+    FloatComparePF = nullptr;
+  }
+
   void DropLazyPFAF() {
+    DropFloatCompareFlags();
     LazyPF = nullptr;
     LazyAF = nullptr;
     LazyPFInv = nullptr;
@@ -2065,6 +2081,7 @@ private:
 
   // APFLG: set 0/1 values of PF and/or AF (nullptr keeps the flag).
   void SetAPFLGBits(Ref PF, Ref AF, Ref PFInv = nullptr) {
+    DropFloatCompareFlags();
     if (PF) {
       LazyPF = PF;
       LazyPFInv = PFInv;
@@ -2194,6 +2211,7 @@ private:
   }
 
   void CarryInvert() {
+    DropFloatCompareFlags();
     CFInverted ^= true;
   }
 
@@ -2231,6 +2249,8 @@ private:
   }
 
   void SetRFLAG(Ref Value, unsigned BitOffset, unsigned ValueOffset = 0, bool MustMask = false) {
+    DropFloatCompareFlags();
+
     if (IsNZCV(BitOffset)) {
       InsertNZCV(BitOffset, Value, ValueOffset, MustMask);
       return;
@@ -2875,6 +2895,7 @@ private:
       _AXFlag(CTX->HostFeatures.SupportsFlagM2 ? Invalid() : V_inv);
       CFInverted = true;
       SetAPFLGBits(Unordered, Constant(0), V_inv);
+      FloatCompareFlags = true;
       return;
     }
     SetRFLAG<FEXCore::X86State::RFLAG_PF_RAW_LOC>(V_inv);
@@ -2895,6 +2916,7 @@ private:
     // Our AXFlag emulation on FlagM2-less systems needs V_inv passed.
     _AXFlag(CTX->HostFeatures.SupportsFlagM2 ? Invalid() : V_inv);
     CFInverted = true;
+    FloatCompareFlags = true;
   }
 
   // Set x87 comparison flags based on the result set by Arm FCMP. Clobbers

@@ -328,6 +328,32 @@
         "cmp w0, #0x0 (0)",
         "mov w4, #0x1"
       ]
+    },
+    "APFLG float == in code from MSVC": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "lahf",
+        "test ah, 0x44",
+        "jp .t",
+        "mov ebx, 1",
+        ".t: cmp ecx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "axflag",
+        "mrs x20, nzcv",
+        "lsr w20, w20, #26",
+        "and w20, w20, #0x18",
+        "mov w21, #0x203",
+        "movk w21, #0x4247, lsl #16",
+        "lsr w20, w21, w20",
+        "bfi x4, x20, #8, #8",
+        "tbnz w20, #9, #+0x8",
+        "mov w6, #0x1",
+        "cmp w7, w5"
+      ]
     }
   }
 }

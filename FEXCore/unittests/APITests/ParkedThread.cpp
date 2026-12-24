@@ -18,7 +18,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -26,7 +25,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <sys/mman.h>
-#include <thread>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 
@@ -295,28 +294,54 @@ TEST_CASE("ParkedThread - only keeps a small call-return stack") {
   }
 }
 
-TEST_CASE("ParkedThread - a thread whose L1 cache was large once isn't kept") {
+TEST_CASE("ParkedThread - gives back the memory that its L1 cache has grown by") {
+  using FEXCore::LookupCache;
+  constexpr size_t MinSize = LookupCache::MIN_L1_SETS * sizeof(LookupCache::L1Set);
+  constexpr size_t GrownSize = MinSize * 4;
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
   ParkedThreadEnv Env;
   auto& Cache = *Env.Thread->LookupCache;
   const auto SmallMask = Cache.GetScaledL1PointerMask();
-  CHECK(Cache.IsSmall());
-
-  // The size depends on how often something isn't in the L1. This is checked at every 32nd time, if the last check was a second ago.
-  const auto MissL1 = [&](size_t Times) {
-    for (size_t i = 0; i < Times; ++i) {
-      Cache.UpdateDynamicL1Stats(Env.Thread);
-    }
+  const auto Grown = reinterpret_cast<uint8_t*>(Cache.GetL1Pointer() + MinSize);
+  const auto ResidentPages = [&] {
+    std::vector<unsigned char> Pages((GrownSize - MinSize) / PageSize);
+    REQUIRE(mincore(Grown, GrownSize - MinSize, Pages.data()) == 0);
+    return std::count_if(Pages.begin(), Pages.end(), [](auto Page) { return Page & 1; });
   };
-  MissL1(32 * 1024);
-  std::this_thread::sleep_for(std::chrono::milliseconds {1100});
-  MissL1(32);
-  REQUIRE(Cache.GetScaledL1PointerMask() > SmallMask);
-  std::this_thread::sleep_for(std::chrono::milliseconds {1100});
-  MissL1(32);
-  REQUIRE(Cache.GetScaledL1PointerMask() == SmallMask);
 
-  // The part that it no longer uses is still writable, so it counts against RLIMIT_DATA.
-  CHECK(!Env.CTX->ParkThread(Env.Thread));
+  // One block in the part that stays, and one behind it
+  constexpr uint64_t Kept = 0x40040;
+  constexpr uint64_t Lost = 0x10010;
+  Cache.ResizeL1(Env.Thread, LookupCache::MIN_L1_SETS * 4);
+  Env.AddBlock(Kept, 0x5000'0000);
+  Env.AddBlock(Lost, 0x5000'1000);
+  REQUIRE(reinterpret_cast<uint8_t*>(&Env.L1SetOf(Kept)) < Grown);
+  REQUIRE(reinterpret_cast<uint8_t*>(&Env.L1SetOf(Lost)) >= Grown);
+  REQUIRE(ResidentPages() > 0);
+
+  REQUIRE(Env.CTX->ParkThread(Env.Thread));
+  CHECK(Cache.GetScaledL1PointerMask() == SmallMask);
+  CHECK(ResidentPages() == 0);
+  // Writable memory counts against RLIMIT_DATA. The kernel can't write there anymore. This has to be the system call: the function from glibc
+  // can write there itself, and would crash.
+  CHECK(::syscall(SYS_getrandom, Grown, 1, 0) == -1);
+
+  SECTION("a new thread finds both blocks") {
+    Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+    CHECK(Env.Thread->CurrentFrame->State.L1Mask == SmallMask);
+    Env.CTX->UnparkThread(Env.Thread);
+    CHECK(Env.L1SetOf(Kept).Ways[0].GuestCode == Kept);
+    CHECK(Cache.FindBlock(Env.Thread, Kept) == 0x5000'0000);
+    CHECK(Cache.FindBlock(Env.Thread, Lost) == 0x5000'1000);
+  }
+  SECTION("a block that was invalidated doesn't come back when the cache grows again") {
+    Env.Invalidate(0x10000, 0x1000);
+    Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+    Env.CTX->UnparkThread(Env.Thread);
+    Cache.ResizeL1(Env.Thread, LookupCache::MIN_L1_SETS * 4);
+    CHECK(Cache.FindBlock(Env.Thread, Kept) == 0x5000'0000);
+    CHECK(Cache.FindBlock(Env.Thread, Lost) == 0);
+  }
 }
 
 TEST_CASE("ParkedThread - gets the same state as a new thread") {

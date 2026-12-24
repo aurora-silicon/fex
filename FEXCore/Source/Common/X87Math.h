@@ -1079,6 +1079,17 @@ inline X80SoftFloat SpecialFSCALE(softfloat_state* State, const X80SoftFloat& x,
   return x;
 }
 
+// Both results of FXTRACT
+inline void SpecialFXTRACT(X80SoftFloat* Exponent, X80SoftFloat* Significand, softfloat_state* State, const X80SoftFloat& x) {
+  if (SpecialNaN(Significand, State, x, x)) {
+    *Exponent = *Significand;
+    return;
+  }
+  // Zero or infinity
+  *Exponent = Infinity(Classify(x) == OperandClass::Zero);
+  *Significand = x;
+}
+
 // Sine and tangent
 inline bool SpecialFSIN(X80SoftFloat* Result, softfloat_state* State, const X80SoftFloat& x) {
   if (SpecialNaN(Result, State, x, x)) {

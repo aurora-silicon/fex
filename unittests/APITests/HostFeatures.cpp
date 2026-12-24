@@ -134,3 +134,28 @@ TEST_CASE("HostFeatures - MUL VL depends on the full vector length") {
   CHECK(Narrow.HashForCaching().HostFeaturesHash != Wide.HashForCaching().HostFeaturesHash);
   CHECK(Fetch(2048).SVEVectorLengthInBytes == 256);
 }
+
+TEST_CASE("HostFeatures - Slow vector pair loads on M1") {
+  ConfigScope Scope;
+  auto Fetch = [](uint32_t Implementer, uint32_t PartNum) {
+    TestCPUFeatures CPUFeats;
+    FEXCore::HostFeatures Features {};
+    FEX::FetchHostFeatures(CPUFeats, Features, true, 0, (Implementer << 24) | (PartNum << 4));
+    return Features;
+  };
+
+  constexpr uint32_t Apple = 0x61;
+  const auto M1Pro = Fetch(Apple, 0x24);
+  CHECK(Fetch(Apple, 0x22).HasSlowVectorPairLoads);
+  CHECK(M1Pro.HasSlowVectorPairLoads);
+  CHECK(Fetch(Apple, 0x29).HasSlowVectorPairLoads);
+
+  const auto M2 = Fetch(Apple, 0x32);
+  CHECK_FALSE(M2.HasSlowVectorPairLoads);
+  // The A14 wasn't measured.
+  CHECK_FALSE(Fetch(Apple, 0x21).HasSlowVectorPairLoads);
+  CHECK_FALSE(Fetch(/*Arm=*/0x41, 0x24).HasSlowVectorPairLoads);
+
+  // Cached code depends on it.
+  CHECK(M1Pro.HashForCaching().HostFeaturesHash != M2.HashForCaching().HostFeaturesHash);
+}

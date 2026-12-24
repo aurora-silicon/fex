@@ -606,6 +606,9 @@ bool ContextImpl::ParkThread(FEXCore::Core::InternalThreadState* Thread) {
 
   {
     std::shared_lock lk(CodeInvalidationMutex);
+    if (!Thread->LookupCache->GiveBackGrownL1(Thread)) {
+      return false;
+    }
     if (Thread->CPUBackend->ReleaseOldCodeBuffers()) {
       Thread->CurrentFrame->SeenCodeDrops = STALE_CACHES;
     }

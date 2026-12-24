@@ -375,7 +375,20 @@ template<>
 struct OpHandlers<IR::OP_F80XTRACT_EXP> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    return X80SoftFloat::FXTRACT_EXP(Src1);
+    X87Math::Operand x;
+    if (X87Math::Decode(&x, Src1)) [[likely]] {
+      return X80SoftFloat(x.Exponent);
+    }
+    return Slow(FCW, Src1, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+    ScopedSoftFloatState State {FCW, Frame, true};
+    X80SoftFloat Exponent, Significand;
+    X87Math::SpecialFXTRACT(&Exponent, &Significand, &State.State, Src1);
+    return Exponent;
   }
 };
 
@@ -383,7 +396,20 @@ template<>
 struct OpHandlers<IR::OP_F80XTRACT_SIG> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    return X80SoftFloat::FXTRACT_SIG(Src1);
+    X87Math::Operand x;
+    if (X87Math::Decode(&x, Src1)) [[likely]] {
+      return X80SoftFloat(x.Sign, 0x3FFF, x.Significand);
+    }
+    return Slow(FCW, Src1, Frame);
+  }
+
+private:
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
+    ScopedSoftFloatState State {FCW, Frame, true};
+    X80SoftFloat Exponent, Significand;
+    X87Math::SpecialFXTRACT(&Exponent, &Significand, &State.State, Src1);
+    return Significand;
   }
 };
 

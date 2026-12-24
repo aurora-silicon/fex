@@ -3681,6 +3681,7 @@
       },
       "FPR = F80XTRACT_EXP FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80XTRACT_SIG FPR:$X80Src": {

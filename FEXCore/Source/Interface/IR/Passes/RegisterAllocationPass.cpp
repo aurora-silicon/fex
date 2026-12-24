@@ -245,8 +245,9 @@ void RegisterAllocationPass::SetNumPairRegs(uint32_t NumRegs) {
 
 class ConstrainedRAPass final : public RegisterAllocationPass {
 public:
-  explicit ConstrainedRAPass(const FEXCore::CPUIDEmu* CPUID)
-    : CPUID {CPUID} {}
+  ConstrainedRAPass(const FEXCore::CPUIDEmu* CPUID, bool SlowVectorPairLoads)
+    : CPUID {CPUID}
+    , SlowVectorPairLoads {SlowVectorPairLoads} {}
   void Run(IREmitter* IREmit) override;
   void AddRegisters(IR::RegClass Class, uint32_t RegisterCount) override;
   bool TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp, bool SameGuestOpcode);
@@ -293,6 +294,8 @@ private:
   IREmitter* IREmit {};
   IRListView* IR {};
   const FEXCore::CPUIDEmu* CPUID {};
+  // HostFeatures::HasSlowVectorPairLoads
+  const bool SlowVectorPairLoads;
 
   // Number of nodes before this pass adds any.
   size_t SSACount {};
@@ -953,6 +956,11 @@ bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* 
       return true;
     }
   } else if (IROp->Op == OP_LOADMEM && LastOp->Op == OP_LOADMEM) {
+    // Without a fast instruction for the pair, two loads are better, as each has its own guest instruction if it faults.
+    if (SlowVectorPairLoads && IROp->Size == OpSize::i128Bit) {
+      return false;
+    }
+
     // Allow intra-instruction pairing for all supported sizes, and ascending-only
     // cross-instruction pairing (Offset1 then Offset2 = Offset1 + Size) for 32/64/128-bit
     // FPR and 64-bit GPR loads using the RSP stack base (e.g. Windows x64 xmm6-xmm15,
@@ -1529,7 +1537,7 @@ void SetRegisterAllocationPassGenerationForTest(RegisterAllocationPass* Pass, ui
   static_cast<ConstrainedRAPass*>(Pass)->SetSpillSlotsGenerationForTest(SpillSlotsGenVal);
 }
 
-fextl::unique_ptr<IR::Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID) {
-  return fextl::make_unique<ConstrainedRAPass>(CPUID);
+fextl::unique_ptr<IR::Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID, bool SlowVectorPairLoads) {
+  return fextl::make_unique<ConstrainedRAPass>(CPUID, SlowVectorPairLoads);
 }
 } // namespace FEXCore::IR

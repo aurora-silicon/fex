@@ -68,7 +68,7 @@ DEF_OP(LoadContextPair) {
     switch (IROp->Size) {
     case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.S(), Dst2.S(), STATE, Op->Offset); break;
     case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.D(), Dst2.D(), STATE, Op->Offset); break;
-    case IR::OpSize::i128Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), STATE, Op->Offset); break;
+    case IR::OpSize::i128Bit: LoadVectorPair(Dst1, Dst2, STATE.R(), Op->Offset); break;
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemPair size: {}", IROp->Size); break;
     }
   }
@@ -832,7 +832,7 @@ DEF_OP(LoadMemPair) {
     switch (IROp->Size) {
     case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.S(), Dst2.S(), Addr, Op->Offset); break;
     case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.D(), Dst2.D(), Addr, Op->Offset); break;
-    case IR::OpSize::i128Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), Addr, Op->Offset); break;
+    case IR::OpSize::i128Bit: LoadVectorPair(Dst1, Dst2, Addr, Op->Offset); break;
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemPair size: {}", IROp->Size); break;
     }
   }
@@ -2233,7 +2233,7 @@ DEF_OP(MemCpy) {
       str<ARMEmitter::IndexType::POST>(TMP4, TMP2, Size);
       break;
     case 32:
-      ldp<ARMEmitter::IndexType::POST>(VTMP1.Q(), VTMP2.Q(), TMP3, Size);
+      LoadVectorPairPostIndex(VTMP1, VTMP2, TMP3.R(), Size);
       stp<ARMEmitter::IndexType::POST>(VTMP1.Q(), VTMP2.Q(), TMP2, Size);
       break;
     default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Size); break;

@@ -151,72 +151,6 @@ struct FEX_PACKED X80SoftFloat {
     return extF80_roundToInt(state, lhs, RoundMode, false);
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FXTRACT_SIG(const X80SoftFloat& lhs) {
-#if defined(DEBUG_X86_FLOAT)
-    BIGFLOAT Result;
-    asm(R"(
-    fninit;
-    fldt %[lhs]; # st0
-    fxtract;
-    fstpt %[result];
-    ffreep %%st(0);
-    )"
-        : [result] "=m"(Result)
-        : [lhs] "m"(lhs)
-        : "st", "st(1)");
-
-    return Result;
-#else
-    // Zero is a special case, the significand for +/- 0 is +/- zero.
-    if (lhs.Top.Exponent == 0x0 && lhs.Significand == 0x0) {
-      return lhs;
-    }
-    // Inf/NaN pass through unchanged in the significand slot.
-    if (lhs.Top.Exponent == 0x7FFF) {
-      return lhs;
-    }
-    X80SoftFloat Tmp = lhs;
-    Tmp.Top.Exponent = 0x3FFF;
-    Tmp.Top.Sign = lhs.Top.Sign;
-    return Tmp;
-#endif
-  }
-
-  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FXTRACT_EXP(const X80SoftFloat& lhs) {
-#if defined(DEBUG_X86_FLOAT)
-    BIGFLOAT Result;
-    asm(R"(
-    fninit;
-    fldt %[lhs]; # st0
-    fxtract;
-    ffreep %%st(0);
-    fstpt %[result];
-    )"
-        : [result] "=m"(Result)
-        : [lhs] "m"(lhs)
-        : "st", "st(1)");
-
-    return Result;
-#else
-    // Zero is a special case, the exponent is always -inf
-    if (lhs.Top.Exponent == 0x0 && lhs.Significand == 0x0) {
-      X80SoftFloat Result(1, 0x7FFFUL, 0x8000'0000'0000'0000UL);
-      return Result;
-    }
-    // +/-Inf returns +Inf in the exponent slot; NaN propagates.
-    if (lhs.Top.Exponent == 0x7FFF) {
-      if ((lhs.Significand & 0x7FFFFFFFFFFFFFFFULL) == 0) {
-        X80SoftFloat Result(0, 0x7FFFUL, 0x8000'0000'0000'0000UL);
-        return Result;
-      }
-      return lhs;
-    }
-
-    int32_t TrueExp = lhs.Top.Exponent - ExponentBias;
-    return i32_to_extF80(TrueExp);
-#endif
-  }
-
   FEXCORE_PRESERVE_ALL_ATTR static void
   FCMP(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs, bool* eq, bool* lt, bool* nan) {
     *eq = extF80_eq(state, lhs, rhs);
@@ -543,7 +477,6 @@ struct FEX_PACKED X80SoftFloat {
 private:
   static constexpr uint64_t IntegerBit = (1ULL << 63);
   static constexpr uint64_t Bottom62Significand = ((1ULL << 62) - 1);
-  static constexpr uint32_t ExponentBias = 16383;
 
   // Helper function to check for infinity and set invalid operation flag.
   // Returns true if infinity is dealt with, false otherwise.

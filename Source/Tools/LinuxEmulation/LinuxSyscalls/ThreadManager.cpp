@@ -359,6 +359,7 @@ void ThreadManager::DestroyThread(FEX::HLE::ThreadStateObject* Thread, bool Need
     auto It = std::find(Threads.begin(), Threads.end(), Thread);
     LOGMAN_THROW_A_FMT(It != Threads.end(), "Thread wasn't in Threads");
     Threads.erase(It);
+    NumThreads = Threads.size();
     if (Threads.empty()) {
       Thread->Thread->CTX->FlushAndCloseCodeMap();
       // The program ends.
@@ -630,6 +631,7 @@ void ThreadManager::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThre
   LiveThread->CurrentFrame->SUDOffset = 0;
   LiveThread->CurrentFrame->SUDLength = 0;
   Threads.push_back(ThreadObject);
+  NumThreads = Threads.size();
 
   // POSIX/Linux: a forked child starts with an empty pending signal set.
   ThreadObject->SignalInfo.DeferredSignalFrameCount = 0;

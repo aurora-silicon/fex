@@ -114,6 +114,8 @@ static fextl::string AppConfigName {};
 
 [[noreturn]]
 void JumpSetStack(uintptr_t PC, uintptr_t SP);
+[[noreturn]]
+void ResumeSimulation();
 }
 
 struct ThreadCPUArea {
@@ -1210,8 +1212,9 @@ struct alignas(16) KiUserExceptionDispatcherStackLayout {
 static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& Context, bool IsJIT) {
   auto Thread = CPUArea.ThreadState();
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-  const auto Result =
-    FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context.Pc, &Context.X0, IsJIT);
+  FEXCore::ArchHelpers::Arm64::EmulatedAtomicState AtomicState;
+  const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context.Pc,
+                                                                         &Context.X0, AtomicState, IsJIT);
   Context.Pc += Result.value_or(0);
   return Result.has_value();
 }
@@ -1491,9 +1494,16 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
   RaiseException(Thread, Rec, GuestContext);
 }
 
+static bool DropStaleNoExecBlock(FEXCore::Core::CpuStateFrame* Frame);
+
 [[noreturn]]
 static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {
   // Coming in to this function, the guest state is synchronized and the host thread is in a safe location.
+  if (DropStaleNoExecBlock(Frame)) {
+    LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Frame->State.rip);
+    ResumeSimulation();
+  }
+
   auto Thread = Frame->Thread;
   auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
 
@@ -1741,6 +1751,14 @@ public:
     GetCPUArea().Area->InSyscallCallback = Prev;
   }
 };
+
+namespace Exception {
+static bool DropStaleNoExecBlock(FEXCore::Core::CpuStateFrame* Frame) {
+  ScopedCallbackDisable guard;
+  std::scoped_lock Lock(ThreadCreationMutex);
+  return InvalidationTracker && InvalidationTracker->HandleStaleExecuteFault(Frame);
+}
+} // namespace Exception
 
 // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
 bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {

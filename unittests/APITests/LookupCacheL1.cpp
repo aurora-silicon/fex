@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <vector>
 
@@ -36,6 +38,38 @@ bool Finds(const std::vector<L1Set>& Table, size_t NumSets, uint64_t Address) {
   return false;
 }
 } // namespace
+
+TEST_CASE("LookupCacheL1 - a growing table gets a set for each block, but not more than it can have") {
+  constexpr size_t Min = LookupCache::MIN_L1_SETS, Max = LookupCache::MAX_L1_SETS;
+  for (size_t NumSets = Min; NumSets <= Max; NumSets *= 2) {
+    for (const size_t NumBlocks : {size_t {0}, size_t {1}, Min / 2, Min, Min + 1, Min * 5, Max / 2 + 1, Max, Max + 1, Max * 100}) {
+      CAPTURE(NumSets, NumBlocks);
+      const auto Grown = LookupCache::GrownL1Sets(NumSets, NumBlocks);
+      CHECK(std::has_single_bit(Grown));
+      CHECK(Grown >= NumSets);
+      CHECK(Grown <= Max);
+      CHECK(Grown >= std::min(NumBlocks, Max));
+      // Without end only up to eight times the size for all blocks
+      CHECK((Grown > NumSets || NumSets == Max || NumSets >= NumBlocks * 8));
+      CHECK((Grown == NumSets || Grown <= std::max(Min, NumBlocks * 2) * 8));
+    }
+  }
+  // This many blocks are enough to keep a size, and one less isn't.
+  for (size_t NumSets = Min * 16; NumSets <= Max; NumSets *= 2) {
+    CAPTURE(NumSets);
+    CHECK(LookupCache::GrownL1Sets(NumSets / 2, NumSets / 16 + 1) == NumSets);
+    CHECK(LookupCache::GrownL1Sets(NumSets / 2, NumSets / 16) == NumSets / 2);
+  }
+  for (size_t NumSets = Min * 2; NumSets < Min * 16; NumSets *= 2) {
+    CHECK(LookupCache::GrownL1Sets(NumSets / 2, 0) == NumSets);
+  }
+  CHECK(LookupCache::GrownL1Sets(Min, 0) == Min * 2);
+  CHECK(LookupCache::GrownL1Sets(Min * 4, 0) == Min * 8);
+  CHECK(LookupCache::GrownL1Sets(Min * 8, 0) == Min * 8);
+  CHECK(LookupCache::GrownL1Sets(Min, Min * 5) == Min * 8);
+  CHECK(LookupCache::GrownL1Sets(Min * 8, Min * 5) == Min * 16);
+  CHECK(LookupCache::GrownL1Sets(Max, Max) == Max);
+}
 
 TEST_CASE("LookupCacheL1 - growing keeps every entry where the larger mask looks for it") {
   constexpr size_t NumSets = 64;

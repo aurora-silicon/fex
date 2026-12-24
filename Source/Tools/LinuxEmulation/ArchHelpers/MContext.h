@@ -117,6 +117,10 @@ static inline mcontext_t* GetMContext(void* ucontext) {
   return &_context->uc_mcontext;
 }
 
+// If bit 55 is clear, the CPU ignores the top byte of an address, and the kernel removes it in fault_address.
+static inline uint64_t WithoutIgnoredByte(uint64_t Address) {
+  return Address & (1ULL << 55) ? Address : Address & ((1ULL << 56) - 1);
+}
 
 #ifdef ARCHITECTURE_arm64
 
@@ -237,7 +241,7 @@ static inline void SetArmFPCRFromMXCSR(void* ucontext, uint32_t MXCSR) {
   HostState->FPCR = FPCR;
 }
 
-static inline uint64_t GetArmESR(void* ucontext) {
+static inline uint64_t* FindArmESR(void* ucontext) {
   auto MContext = GetMContext(ucontext);
 
   size_t i = 0;
@@ -245,13 +249,18 @@ static inline uint64_t GetArmESR(void* ucontext) {
   do {
     if (HostState->Magic == ESR1_MAGIC) {
       auto ESR = reinterpret_cast<HostESRState*>(HostState);
-      return ESR->ESR;
+      return &ESR->ESR;
     }
     i += HostState->Size;
     HostState = reinterpret_cast<HostCTXHeader*>(&MContext->__reserved[i]);
   } while (HostState->Size != 0);
 
-  return 0;
+  return nullptr;
+}
+
+static inline uint64_t GetArmESR(void* ucontext) {
+  const uint64_t* ESR = FindArmESR(ucontext);
+  return ESR ? *ESR : 0;
 }
 
 constexpr static uint64_t ESR1_EC = 0b111111U << 26;
@@ -270,20 +279,23 @@ constexpr static uint64_t ESR1_DataAbort_PermissionFault = 0b001100;
 
 std::string_view GetESRName(uint64_t ESR);
 
-// An address in the form that fault_address has. The CPU ignores the top byte, and the kernel has removed it there.
-static inline uint64_t GetUntaggedAddress(uint64_t Address) {
-  return (Address & (1ULL << 55)) ? Address : Address & ((1ULL << 56) - 1);
-}
-
 // Whether the host has raised the signal for a fault at this address. A program can also send itself a signal with the si_code of a fault.
 // The kernel keeps the ESR and the address of a thread's last fault, and puts them into the frames of all signals that come after it.
 static inline bool IsFaultAt(void* ucontext, uint64_t Address) {
-  return GetArmESR(ucontext) != 0 && GetMContext(ucontext)->fault_address == GetUntaggedAddress(Address);
+  return GetArmESR(ucontext) != 0 && GetMContext(ucontext)->fault_address == WithoutIgnoredByte(Address);
 }
 
 // For a fault that gets reported at another address than the host did. The ESR stays, so the reason for it has to be the same.
 static inline void SetFaultAddress(void* ucontext, uint64_t Address) {
-  GetMContext(ucontext)->fault_address = GetUntaggedAddress(Address);
+  GetMContext(ucontext)->fault_address = WithoutIgnoredByte(Address);
+}
+
+// Replaces the fault that the context describes. The context has to come from a fault, so that it has an ESR record to replace.
+static inline void SetFault(void* ucontext, uint64_t Address, uint64_t ESR) {
+  GetMContext(ucontext)->fault_address = WithoutIgnoredByte(Address);
+  uint64_t* const ContextESR = FindArmESR(ucontext);
+  LOGMAN_THROW_A_FMT(ContextESR, "The context isn't from a fault");
+  *ContextESR = ESR;
 }
 
 static inline uint32_t GetProtectFlags(void* ucontext) {

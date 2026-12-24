@@ -65,6 +65,8 @@ target_link_libraries(smc-state.${BITNESS} PRIVATE pthread)
 
 target_link_libraries(smc-shared-2.${BITNESS} PRIVATE rt pthread)
 
+target_link_libraries(smc-syscall-write.${BITNESS} PRIVATE pthread)
+
 target_link_libraries(thunk_testlib.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})
 
 target_link_libraries(vdso_test.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})

@@ -354,6 +354,20 @@ private:
   bool HandleSignalPause(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext);
   bool HandleSIGILL(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext);
 
+  ///< A handler that accesses memory of the guest needs these around it, if that can fault. With the signal blocked, a fault ends the
+  ///< process. If the guest sends one of the signals in between, it waits for the next check for signals.
+  static void BeginFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject, uint64_t Signals);
+  static void EndFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject);
+
+#ifdef ARCHITECTURE_arm64
+  ///< Handles the SIGBUS of a JIT instruction that the CPU can't do atomically at that address. Emulates a read-modify-write, and patches
+  ///< an ordinary load or store. Returns false if this isn't such an instruction.
+  bool HandleUnalignedAccess(FEX::HLE::ThreadStateObject* ThreadObject, void* ucontext);
+  ///< For a SIGSEGV that FEX's other handlers can't resolve. If HandleUnalignedAccess has caused it, this ends the emulation and returns
+  ///< true. Once the host handler of the SIGSEGV has returned, HandleUnalignedAccess gives the fault to the guest.
+  static bool EndUnalignedAccess(FEX::HLE::ThreadStateObject* ThreadObject, const siginfo_t* Info, void* ucontext);
+#endif
+
   uint64_t GetGuestSignalHandlerMask(int Signal, uint64_t ExistingMask) const;
   uint64_t MaskToHostSigMask(uint64_t GuestMask) const;
   uint64_t GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject) const;

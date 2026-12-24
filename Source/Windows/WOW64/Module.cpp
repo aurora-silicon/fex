@@ -411,8 +411,9 @@ bool HandleUnalignedAccess(CONTEXT* Context) {
     return false;
   }
 
-  const auto Result =
-    FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context->Pc, &Context->X0);
+  FEXCore::ArchHelpers::Arm64::EmulatedAtomicState AtomicState;
+  const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context->Pc,
+                                                                         &Context->X0, AtomicState);
   Context->Pc += Result.value_or(0);
   return Result.has_value();
 }
@@ -907,6 +908,15 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
         } else {
           LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
         }
+        return true;
+      }
+
+      if (IsDispatcherAddress(Context->Pc) && InvalidationTracker->HandleStaleExecuteFault(Thread->CurrentFrame)) {
+        LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Thread->CurrentFrame->State.rip);
+
+        // The dispatcher has spilled the state before it raised this, so return there and look up the same address again
+        Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+        Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
         return true;
       }
     }

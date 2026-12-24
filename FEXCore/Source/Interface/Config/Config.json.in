@@ -365,20 +365,8 @@
         "Default": "true",
         "AffectsCodeGen": "false",
         "Desc": [
-          "Switches FEXCore's JIT L1 cache to be dynamically sized. Saving memory.",
-          "Can potentially introduce more stutters."
-        ]
-      },
-      "DynamicL1CacheIncreaseCountHeuristic": {
-        "Type": "uint64",
-        "Default": "250",
-        "AffectsCodeGen": "false",
-        "Desc": [
-          "Threshold of lookups per second that the L1 dynamic cache should increase its size.",
-          "Lower numbers means more aggressive scaling upward to the maximum size.",
-          "Higher numbers means more conservative scaling, using less memory.",
-          "Can potentially introduce stutters, more likely the higher the number.",
-          "Don't have this number smaller than the decrease count!"
+          "Lets FEXCore's JIT L1 cache start small in each thread, and grow when blocks that a thread needs again have lost their place in it.",
+          "Otherwise it has its full size of 16 MB from the start."
         ]
       },
       "DynamicL1CacheDecreaseCountHeuristic": {
@@ -386,11 +374,9 @@
         "Default": "50",
         "AffectsCodeGen": "false",
         "Desc": [
-          "Threshold of lookups per second that the L1 dynamic cache should decrease its size.",
-          "The higher the number, the more aggressively it reduces the L1 cache size.",
-          "Lower numbers means more conservative memory savings.",
-          "Can potentially introduce more stutters, more likely the higher the number.",
-          "Don't have this number larger than the increase count!"
+          "With fewer lookups per second that miss the L1 dynamic cache than this, its size may decrease.",
+          "It only does that if most of the code is gone that the thread had when the cache grew.",
+          "Lower numbers means more conservative memory savings."
         ]
       },
       "InitialCodeBufferSize": {

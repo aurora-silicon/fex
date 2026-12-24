@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <span>
@@ -607,6 +608,11 @@ public:
   static_assert(sizeof(L1Set) == L1_WAYS * sizeof(LookupCacheEntry));
   static_assert(sizeof(L1Set) == 32);
 
+  // Start with 8k entries (4k 2-way sets) in L1 to give 128KB of L1 cache to each thread.
+  // Max out at 1 million entries (512k 2-way sets) to give each thread 16MB of L1 cache maximum.
+  static constexpr size_t MIN_L1_SETS = 4 * 1024;   // Must be a power of 2
+  static constexpr size_t MAX_L1_SETS = 512 * 1024; // Must be a power of 2
+
   static constexpr uint32_t L1_HASH_SHIFT = 4;
 
   // Mix bits [k+3:4] into [k-1:0] so 16-byte-aligned x86-64 function entrypoints
@@ -614,6 +620,27 @@ public:
   // within any naturally aligned 2^k-byte window and mask-independent for DynamicL1Cache.
   static constexpr uint64_t HashL1Index(uint64_t Address) {
     return Address ^ (Address >> L1_HASH_SHIFT);
+  }
+
+  // How often blocks must have been missing in L1 again, because others took their place, until it grows. A lookup in L3 takes some hundred
+  // cycles, and this many of them take about as long as moving to a table of twice the size, with the page faults for its new part. So a
+  // thread never loses much more than it would have with the right size from the start, and one that ends early doesn't pay for a larger
+  // table that it doesn't need.
+  static constexpr size_t L1ReplacedLimit(size_t NumSets) {
+    return NumSets / 8;
+  }
+
+  // The number of sets for a table that has NumSets sets when that limit is reached. NumBlocks is how many blocks the thread has looked up
+  // so far.
+  static constexpr size_t GrownL1Sets(size_t NumSets, size_t NumBlocks) {
+    // With a set for each block, nine of ten blocks have a way. Going there at once saves the steps in between.
+    const size_t Fitting = std::clamp(std::bit_ceil(NumBlocks), MIN_L1_SETS, MAX_L1_SETS);
+    if (NumSets < Fitting) {
+      return Fitting;
+    }
+    // Some blocks that run often share a set. Each step separates two of any three in three of four cases, unless they are so close to
+    // each other that the size makes no difference. So this ends after three steps.
+    return std::max(NumSets, std::min({NumSets * 2, Fitting * 8, MAX_L1_SETS}));
   }
 
   // Keep the entries of an L1 table across a resize of the dynamic L1 cache.
@@ -644,10 +671,12 @@ public:
     if (L1Bucket.Ways[1].GuestCode == Address) {
       return L1Bucket.Ways[1].HostCode;
     }
+    const bool HasNoWay = IsFull(L1Bucket);
 
     // L2 and L3 need to be locked
     uintptr_t HostPtr {};
     bool FromL3 = false;
+    bool IsNew = false;
     uint64_t InlineCodePages[4];
     size_t InlineCodePageCount = 0;
     fextl::vector<uint64_t> OverflowCodePages;
@@ -700,11 +729,11 @@ public:
     if (FromL3) {
       const std::span<const uint64_t> Pages = OverflowCodePages.empty() ? std::span<const uint64_t>(InlineCodePages, InlineCodePageCount) :
                                                                           std::span<const uint64_t>(OverflowCodePages);
-      CacheBlockMappingNoLock(Address, Pages, HostPtr, false);
+      IsNew = CacheBlockMappingNoLock(Address, Pages, HostPtr, false);
     }
 
     if (HostPtr && DynamicL1Cache()) {
-      UpdateDynamicL1Stats(Thread);
+      UpdateDynamicL1Stats(Thread, HasNoWay && !IsNew);
     }
 
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
@@ -761,7 +790,7 @@ public:
 
   // Fast, non-blocking, zero-allocation L1/L2/L3 lookup for NoFP/NoSIMD dispatcher paths.
   // Returns 0 whenever slow-path handling is required (lock contention, cache miss, first-time
-  // CachedCodePages/L2-page allocation, or DynamicL1Cache 1-second resize tick).
+  // CachedCodePages/L2-page allocation, or if DynamicL1Cache may have to change the size of L1).
   // Marked always_inline + flatten so template helpers (e.g. BlockList.find) cannot resolve
   // via COMDAT/LTO to a +fp,+neon instantiation from another translation unit.
 #if defined(__clang__) || defined(__GNUC__)
@@ -840,12 +869,20 @@ public:
       HostPtr = Entry.HostCode;
     }
 
-    // Check the 1-second DynamicL1Cache resize tick BEFORE mutating L1/L2/L2L3CacheHits so
-    // the full FP heuristic and VirtualDontNeed resize run once per second via CompileBlock.
+    // Check whether DynamicL1Cache has to resize BEFORE mutating L1/L2/L2L3CacheHits, so that
+    // UpdateDynamicL1Stats does it via CompileBlock. It checks the time once per second.
     const bool TrackDynamicL1 = DynamicL1Cache();
     uint64_t NextHits = 0;
+    size_t NextReplaced = 0;
     if (TrackDynamicL1) {
       NextHits = L2L3CacheHits + 1;
+      // The thread has looked up this block before, see above. The largest table can't grow, so nothing is counted for it.
+      const size_t NumSets = L1PointerMask + 1;
+      NextReplaced = NumReplaced + (NumSets < MAX_L1_SETS && IsFull(L1Bucket));
+      if (NextReplaced >= L1ReplacedLimit(NumSets)) {
+        Unlock();
+        return 0;
+      }
       if ((NextHits & (SAMPLE_CHECK_STRIDE - 1)) == 0) {
 #ifdef ARCHITECTURE_arm64
         const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
@@ -868,6 +905,7 @@ public:
     AddL1Entry(Address, HostPtr);
     if (TrackDynamicL1) {
       L2L3CacheHits = NextHits;
+      NumReplaced = NextReplaced;
     }
     Unlock();
 
@@ -875,7 +913,15 @@ public:
     return HostPtr;
   }
 
-  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread);
+  // For each block that wasn't in L1, but in L2 or L3. WasReplaced: it was in L1 before, and now other blocks have both ways of its set.
+  void UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, bool WasReplaced);
+
+  // Changes the size of the L1 cache to NumSets sets. Only for the thread that this cache belongs to.
+  void ResizeL1(FEXCore::Core::InternalThreadState* Thread, size_t NumSets);
+
+  // Gives all memory back that L1 has grown by, for a thread that ended. Requires CodeInvalidationMutex to be held. Returns false if that
+  // isn't possible. The cache still works then, but isn't worth keeping for another thread.
+  bool GiveBackGrownL1(FEXCore::Core::InternalThreadState* Thread);
 
   GuestToHostMap* Shared = nullptr;
 
@@ -949,11 +995,14 @@ public:
   // Updates thread-local CachedCodePages and L1/L2 caches for a mapping already published
   // to Shared. Requires CodeInvalidationMutex to be held (shared or exclusive), which prevents
   // concurrent cross-thread invalidation of this thread's caches.
-  void CacheBlockMappingNoLock(uint64_t Address, std::span<const uint64_t> CodePages, uintptr_t HostCode, bool L1Only) {
+  // Returns whether this is new to the thread, or was invalidated since it had it.
+  bool CacheBlockMappingNoLock(uint64_t Address, std::span<const uint64_t> CodePages, uintptr_t HostCode, bool L1Only) {
+    bool IsNew = false;
     for (const auto CodePage : CodePages) {
-      CachedCodePages[CodePage >> 12].insert(Address);
+      IsNew |= CachedCodePages[CodePage >> 12].insert(Address).second;
     }
     CacheHostCodeNoLock(Address, HostCode, L1Only);
+    return IsNew;
   }
 
   // Moves this thread to NewMap, like ChangeGuestToHostMapping, but keeps the L1/L2 entries that NewMap has code for, pointed at
@@ -1182,11 +1231,12 @@ public:
     }
   }
 
-  // Whether this uses so little memory that keeping it for another thread is worth it (see Context::ParkThread)
+  // Whether this uses so little memory that keeping it for another thread is worth it (see Context::ParkThread), apart from what L1 has
+  // grown by. GiveBackGrownL1 is for that.
   bool IsSmall() const {
     constexpr size_t MaxL2Size = 1024 * 1024;
     constexpr size_t MaxCodePages = 1024;
-    return L1Committed <= MIN_L1_SIZE && PageMemoryCommitted <= MaxL2Size && CachedCodePages.size() <= MaxCodePages;
+    return PageMemoryCommitted <= MaxL2Size && CachedCodePages.size() <= MaxCodePages;
   }
 
   uintptr_t GetL1Pointer() const {
@@ -1214,6 +1264,24 @@ public:
   }
 
 private:
+  // Whether both ways of the set have a block
+  static bool IsFull(const L1Set& Set) {
+    return Set.Ways[0].GuestCode && Set.Ways[1].GuestCode;
+  }
+
+  // How many blocks the thread has looked up since they were last invalidated. One with code from several pages counts for each of them.
+  // Doesn't count on once there are Enough: with code from many pages, that can take as long as a part of a frame.
+  size_t NumCachedBlocks(size_t Enough) const {
+    size_t Sum = 0;
+    for (const auto& [Page, Entries] : CachedCodePages) {
+      Sum += Entries.size();
+      if (Sum >= Enough) {
+        break;
+      }
+    }
+    return Sum;
+  }
+
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
     auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(GuestAddress) & L1PointerMask];
     if (L1Bucket.Ways[0].GuestCode == GuestAddress) {
@@ -1320,17 +1388,10 @@ private:
 
   size_t TotalCacheSize;
 
-  // Start with 8k entries (4k 2-way sets) in L1 to give 128KB of L1 cache to each thread.
-  // Max out at 1 million entries (512k 2-way sets) to give each thread 16MB of L1 cache maximum.
-  constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
-  constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
-  constexpr static size_t MIN_L1_SETS = MIN_L1_ENTRIES / L1_WAYS;
-  constexpr static size_t MAX_L1_SETS = MAX_L1_ENTRIES / L1_WAYS;
-
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
-  constexpr static size_t MIN_L1_SIZE = MIN_L1_ENTRIES * sizeof(LookupCacheEntry);
-  constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
+  constexpr static size_t MIN_L1_SIZE = MIN_L1_SETS * sizeof(L1Set);
+  constexpr static size_t MAX_L1_SIZE = MAX_L1_SETS * sizeof(L1Set);
 
   size_t AllocateOffset {};
 
@@ -1346,8 +1407,9 @@ private:
   FEXCore::Context::ContextImpl* ctx;
   uint64_t VirtualMemSize {};
 
-  size_t CurrentL1Entries = MIN_L1_ENTRIES;
   uint64_t L2L3CacheHits {};
+  // Lookups since the last change of the size where the block was missing because others took its place in L1
+  size_t NumReplaced {};
   constexpr static uint64_t SAMPLE_CHECK_STRIDE = 32; // Must be a power of 2
   static_assert((SAMPLE_CHECK_STRIDE & (SAMPLE_CHECK_STRIDE - 1)) == 0, "SAMPLE_CHECK_STRIDE must be a power of 2");
 #ifdef ARCHITECTURE_arm64
@@ -1365,7 +1427,6 @@ private:
   std::chrono::steady_clock::time_point LastPeriod {};
   constexpr static std::chrono::seconds SamplePeriod {1};
 #endif
-  FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
 
   FEX_CONFIG_OPT(DynamicL1Cache, DYNAMICL1CACHE);

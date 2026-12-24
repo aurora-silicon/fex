@@ -151,6 +151,11 @@ PAIR(pair_push_pf_clear, "mov eax, 0x0000; sahf", "push " A, "push " C, "setp dl
 PAIR(pair_push_pf_set, "mov eax, 0x0400; sahf", "push " A, "push " C, "setp dl; add " SI ", 1");
 PAIR(pair_push_equal, "pxor xmm0, xmm0; ucomisd xmm0, xmm0", "push " A, "push " C, "setp dl; add " SI ", 1");
 PAIR(pair_push_unordered, "pcmpeqd xmm0, xmm0; ucomisd xmm0, xmm0", "push " A, "push " C, "setp dl; add " SI ", 1");
+// The same for a float compare whose result goes through AH
+PAIR(pair_push_equal_lahf, "pxor xmm0, xmm0; ucomisd xmm0, xmm0", "push " A, "push " C,
+     "mov esi, eax; lahf; movzx edx, ah; shr edx, 2; and edx, 1; mov eax, esi");
+PAIR(pair_push_equal_test, "pxor xmm0, xmm0; ucomisd xmm0, xmm0; lahf; test ah, 0x44", "push " A, "push " C, "setp dl; add " SI ", 1");
+PAIR(pair_push_unordered_test, "pcmpeqd xmm0, xmm0; ucomisd xmm0, xmm0; lahf; test ah, 0x44", "push " A, "push " C, "setp dl; add " SI ", 1");
 PAIR(pair_store_x87, "fld1", "mov [" SP "], " A, "mov [" SP " + " WORD "], " C, "fistp dword ptr [" SP "]; mov edx, [" SP "]");
 PAIR(pair_store_x87_branch, "fld1", "mov [" SP "], " A, "mov [" SP " + " WORD "], " C, "jmp 2f; 2: fistp dword ptr [" SP "]; mov edx, [" SP "]");
 
@@ -266,6 +271,9 @@ TEST_CASE("Signals: second of two neighbouring stack accesses faults") {
     {pair_push_pf_set, pair_push_pf_set_second, 1},
     {pair_push_equal, pair_push_equal_second, 0},
     {pair_push_unordered, pair_push_unordered_second, 1},
+    {pair_push_equal_lahf, pair_push_equal_lahf_second, 0},
+    {pair_push_equal_test, pair_push_equal_test_second, 0},
+    {pair_push_unordered_test, pair_push_unordered_test_second, 1},
   };
   for (const auto& Test : Parity) {
     Store(Low - W, 0);
