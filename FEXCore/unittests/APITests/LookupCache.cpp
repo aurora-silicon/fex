@@ -717,3 +717,79 @@ TEST_CASE("LookupCache - WaitForCarryDone wakes promptly on ClearCarryPending") 
   CHECK(Woke.load(std::memory_order_acquire));
   CHECK(Map.CarryPending.load(std::memory_order_acquire) == 0);
 }
+
+TEST_CASE("GuestToHostMap - multi-page InvalidateBlock records other pages in RetiredCodePages") {
+  FEXCore::GuestToHostMap Map;
+
+  constexpr uint64_t Page1 = 0x5000'0000ULL;
+  constexpr uint64_t Page2 = 0x5000'1000ULL;
+  constexpr uint64_t Page3 = 0x5000'2000ULL;
+  constexpr uint64_t Page4 = 0x5000'3000ULL;
+  constexpr uint64_t Page5 = 0x5000'4000ULL;
+
+  {
+    auto WLk = Map.AcquireWriteLock();
+    // Multi-page unit U1 spanning Page1 + Page2.
+    const std::array<uint64_t, 2> U1Entries {Page1 + 0x100, Page2 + 0x010};
+    const std::array<uint64_t, 2> U1Pages {Page1, Page2};
+    Map.AddBlockExecutableRange(U1Entries, Page1, 0x1000, WLk);
+    Map.AddBlockExecutableRange(U1Entries, Page2, 0x1000, WLk);
+    Map.AddBlockMapping(U1Entries[0], U1Pages, reinterpret_cast<void*>(0x8000'0000ULL), WLk, 0x8000'0000ULL);
+    Map.AddBlockMapping(U1Entries[1], U1Pages, reinterpret_cast<void*>(0x8000'0020ULL), WLk, 0x8000'0000ULL);
+    Map.AddBlockRecord(0x8000'0000ULL, 0x40, U1Entries, WLk);
+
+    // Single-page unit S1 on Page3 only.
+    const std::array<uint64_t, 1> S1Entries {Page3 + 0x100};
+    const std::array<uint64_t, 1> S1Pages {Page3};
+    Map.AddBlockExecutableRange(S1Entries, Page3, 0x1000, WLk);
+    Map.AddBlockMapping(S1Entries[0], S1Pages, reinterpret_cast<void*>(0x8100'0000ULL), WLk, 0x8100'0000ULL);
+    Map.AddBlockRecord(0x8100'0000ULL, 0x20, S1Entries, WLk);
+
+    // Multi-page unit U2 spanning Page4 + Page5, plus another live block on Page5 before Retire().
+    const std::array<uint64_t, 2> U2Entries {Page4 + 0x100, Page5 + 0x010};
+    const std::array<uint64_t, 2> U2Pages {Page4, Page5};
+    Map.AddBlockExecutableRange(U2Entries, Page4, 0x1000, WLk);
+    Map.AddBlockExecutableRange(U2Entries, Page5, 0x1000, WLk);
+    Map.AddBlockMapping(U2Entries[0], U2Pages, reinterpret_cast<void*>(0x8200'0000ULL), WLk, 0x8200'0000ULL);
+    Map.AddBlockMapping(U2Entries[1], U2Pages, reinterpret_cast<void*>(0x8200'0020ULL), WLk, 0x8200'0000ULL);
+    Map.AddBlockRecord(0x8200'0000ULL, 0x40, U2Entries, WLk);
+
+    const std::array<uint64_t, 1> Live5Entries {Page5 + 0x200};
+    const std::array<uint64_t, 1> Live5Pages {Page5};
+    Map.AddBlockExecutableRange(Live5Entries, Page5, 0x1000, WLk);
+    Map.AddBlockMapping(Live5Entries[0], Live5Pages, reinterpret_cast<void*>(0x8300'0000ULL), WLk, 0x8300'0000ULL);
+    Map.AddBlockRecord(0x8300'0000ULL, 0x20, Live5Entries, WLk);
+  }
+
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+
+  // Failing check on Page1 drops U1 and records Page2 in RetiredCodePages.
+  CHECK(Map.InvalidateBlock(Page1 + 0x100, Page1 + 0x100, DroppedEntries, DroppedPages, 0x8000'0000ULL));
+  {
+    auto RLk = Map.AcquireReadLock();
+    CHECK_FALSE(Map.HasCodePage(Page1, RLk));
+    CHECK_FALSE(Map.HasCodePage(Page2, RLk));
+  }
+  CHECK_FALSE(Map.InvalidateRange(Page1, 0x1000));
+  CHECK(Map.InvalidateRange(Page2, 0x1000));
+  CHECK_FALSE(Map.InvalidateRange(Page2, 0x1000));
+
+  // Single-page unit S1 on Page3 does NOT add Page3 to RetiredCodePages.
+  DroppedEntries.clear();
+  DroppedPages.clear();
+  CHECK(Map.InvalidateBlock(Page3 + 0x100, Page3 + 0x100, DroppedEntries, DroppedPages, 0x8100'0000ULL));
+  CHECK_FALSE(Map.InvalidateRange(Page3, 0x1000));
+
+  // Drop U2 (records Page5), then Retire() while Page5 is still in CodePages: RetiredCodePages stays sorted and deduplicated.
+  DroppedEntries.clear();
+  DroppedPages.clear();
+  CHECK(Map.InvalidateBlock(Page4 + 0x100, Page4 + 0x100, DroppedEntries, DroppedPages, 0x8200'0000ULL));
+  {
+    auto WLk = Map.AcquireWriteLock();
+    (void)Map.Retire(WLk, false);
+  }
+  CHECK(Map.InvalidateRange(Page5, 0x1000));
+  CHECK_FALSE(Map.InvalidateRange(Page5, 0x1000));
+
+}
