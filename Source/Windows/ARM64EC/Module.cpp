@@ -61,6 +61,7 @@ $end_info$
 #include <cstring>
 #include <type_traits>
 #include <mutex>
+#include "Common/HardwareTSO.h"
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -86,7 +87,8 @@ extern uint64_t SyscallTableEnd[];
 
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp) == 0xb0, "Module.S RetToEntryThunk callret_sp offset mismatch");
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
-static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x534, "Module.S ExitFunctionEC AFPActive offset mismatch");
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x538, "Module.S ExitFunctionEC AFPActive offset mismatch");
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, HardwareTSOState) == 0x534, "Module.S HardwareTSOState offset mismatch");
 static_assert(offsetof(CHPE_V2_CPU_AREA_INFO, InSimulation) == 0x0, "Module.S InSimulation offset mismatch");
 static_assert(offsetof(CHPE_V2_CPU_AREA_INFO, EmulatorStackBase) == 0x8, "Module.S EmulatorStackBase offset mismatch");
 static_assert(offsetof(CHPE_V2_CPU_AREA_INFO, EmulatorData) == 0x30, "Module.S EmulatorData[0] offset mismatch");
@@ -111,6 +113,12 @@ NTSTATUS NtAllocateVirtualMemoryNative(HANDLE, PVOID*, ULONG_PTR, SIZE_T*, ULONG
 NTSTATUS NtProtectVirtualMemoryNative(HANDLE, PVOID*, SIZE_T*, ULONG, ULONG*);
 NTSTATUS NtRaiseExceptionNative(EXCEPTION_RECORD*, ARM64_NT_CONTEXT*, BOOL);
 static fextl::string AppConfigName {};
+
+// Hardware TSO hooks, see Module.S
+extern void* TSOSyscallDispatcher;
+extern void* TSOUnixCallDispatcher;
+void* TSOOrigSyscallDispatcher;
+void* TSOOrigUnixCallDispatcher;
 
 [[noreturn]]
 void JumpSetStack(uintptr_t PC, uintptr_t SP);
@@ -1600,9 +1608,36 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
   uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
   Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
   Exception::LoadStateFromECContext(Thread, *Context);
+  FEX::Windows::HardwareTSO::EnsureOn(Thread->CurrentFrame);
 }
 
 FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "\"#NtContinueNative\"")
+
+void InstallHardwareTSOHooks(HMODULE NtDll) {
+  if (!FEX::Windows::HardwareTSO::PerThread()) {
+    return;
+  }
+
+  // Both are writable ntdll data that the ARM64EC syscall and unix call thunks load on every call. Modules that copy
+  // them before this point bypass the hooks, which only keeps their threads on longer.
+  if (const auto Ptr = reinterpret_cast<void**>(GetProcAddress(NtDll, "__wine_syscall_dispatcher"))) {
+    TSOOrigSyscallDispatcher = *Ptr;
+    *Ptr = &TSOSyscallDispatcher;
+  }
+
+  if (const auto Ptr = reinterpret_cast<void**>(GetProcAddress(NtDll, "__wine_unix_call_dispatcher_arm64ec"))) {
+    TSOOrigUnixCallDispatcher = *Ptr;
+    *Ptr = &TSOUnixCallDispatcher;
+  }
+}
+
+// Called before resuming a context with NtContinueNative, which bypasses the JIT entry points.
+void EnsureHardwareTSOForContinue(const ThreadCPUArea CPUArea, uint64_t Pc) {
+  auto* Thread = CPUArea.ThreadState();
+  if (Thread && (IsDispatcherAddress(Pc) || CTX->IsAddressInCodeBuffer(Thread, Pc))) {
+    FEX::Windows::HardwareTSO::EnsureOn(Thread->CurrentFrame);
+  }
+}
 
 NTSTATUS ProcessInit() {
   if (!InitSyscalls()) {
@@ -1645,10 +1680,7 @@ NTSTATUS ProcessInit() {
                                                                      FEX::Windows::UnixLib::GetPID(), ProbeWineAPFLGCPSR);
     SupportsAPFLG = HostFeatures.SupportsAPFLG;
     AllowFastRetToEntry = !HostFeatures.SupportsSVE() && (!HostFeatures.SupportsAFP || HostFeatures.ProcessFeatures.LazyAFP);
-    FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
-    if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
-      HostFeatures.SupportsHardwareTSO = true;
-    }
+    HostFeatures.SupportsHardwareTSO |= FEX::Windows::HardwareTSO::Init();
     LogMan::Msg::IFmt("FEX: ARM64EC features: UnixLib={} HardwareTSO={} APFLG={} AFP={} LazyAFP={} RPRES={} FlagM2={} ECV={} FastRetToEntry={}",
                       FEX::Windows::UnixLib::Available(), HostFeatures.SupportsHardwareTSO, HostFeatures.SupportsAPFLG,
                       HostFeatures.SupportsAFP, HostFeatures.ProcessFeatures.LazyAFP, HostFeatures.SupportsRPRES,
@@ -1697,6 +1729,7 @@ NTSTATUS ProcessInit() {
     LogMan::Msg::IFmt("[{}][{}] Sleeping for {} seconds", GetCurrentProcessId(), AppConfigName, StartupSleep());
     std::this_thread::sleep_for(std::chrono::seconds(StartupSleep()));
   }
+  InstallHardwareTSOHooks(NtDll);
 
   return STATUS_SUCCESS;
 }
@@ -1819,6 +1852,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
         NativeContext->Sp = CPUArea.EmulatorStackBase();
         NativeContext->X11 = 1;                                        // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
         NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
+        EnsureHardwareTSOForContinue(CPUArea, NativeContext->Pc);
       } else {
         LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", NativeContext->Pc, FaultAddress);
       }
@@ -1882,6 +1916,7 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
         Cont = OvercommitTracker->HandleAccessViolation(FaultAddress);
       }
       if (Cont) {
+        EnsureHardwareTSOForContinue(GetCPUArea(), NativeContext->Pc);
         NtContinueNative(NativeContext, false);
       }
     }
@@ -1903,6 +1938,7 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
   }
 
   if (Cont) {
+    EnsureHardwareTSOForContinue(CPUArea, NativeContext->Pc);
     NtContinueNative(NativeContext, false);
   }
 
@@ -2230,6 +2266,8 @@ NTSTATUS ThreadInit() {
       Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
     }
   }
+  // Set before SuspendDoorbell below, through which Module.S reads the state.
+  FEX::Windows::HardwareTSO::InitThread(Thread->CurrentFrame);
 
   CPUArea.ThreadState() = Thread;
   CPUArea.Area->SuspendDoorbell = reinterpret_cast<ULONG*>(&Thread->CurrentFrame->SuspendDoorbell);
@@ -2280,6 +2318,9 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
   auto ThreadState = CPUArea.ThreadState();
   // Memory hooks run by the teardown below must not use the state it frees.
   CPUArea.ThreadState() = nullptr;
+  // The hooked dispatchers in Module.S read CpuStateFrame::HardwareTSOState through SuspendDoorbell on every
+  // syscall, including the ones made by the teardown below, so it must not dangle into the freed ThreadState.
+  CPUArea.Area->SuspendDoorbell = nullptr;
 
   delete GetFrontendThreadData(ThreadState);
 

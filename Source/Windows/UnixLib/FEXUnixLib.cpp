@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: MIT
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <fcntl.h>
 #include <string>
 #include <sys/mman.h>
+#ifdef __APPLE__
+// macOS has no prctl: hardware TSO, kernel unaligned-atomic handling and VMA names are Linux
+// interfaces, so those requests report failure and FEX keeps its own fallbacks.
+static inline int prctl(int, ...) {
+  return -1;
+}
+#else
 #ifdef __aarch64__
 #include <sys/auxv.h>
 #endif
 #include <sys/prctl.h>
+#endif
 #include <unistd.h>
 
 #include "FEXUnixLib.h"
@@ -216,12 +225,16 @@ static NTSTATUS FEXUnixLib_GetPIDHandler(void* _Args) {
 
 static NTSTATUS FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler(void* _Args) {
   auto Args = reinterpret_cast<FEXUnixLib_CheckSupportsTPIDRRO_CPU*>(_Args);
+#ifdef __linux__
   Args->Result = prctl(PR_GET_TPIDRRO_CPU, 0, 0, 0, 0);
+#else
+  Args->Result = 0;
+#endif
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS FEXUnixLib_EnableAPFLGHandler(void*) {
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__linux__)
   if (!(getauxval(AT_HWCAP3) & HWCAP3_APPLE_APFLG)) {
     return STATUS_NOT_SUPPORTED;
   }
@@ -232,7 +245,7 @@ static NTSTATUS FEXUnixLib_EnableAPFLGHandler(void*) {
 }
 
 static NTSTATUS FEXUnixLib_SetAPFLGControlHandler(void* _Args) {
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(__linux__)
   if (!_Args) {
     return STATUS_NOT_SUPPORTED;
   }
@@ -250,6 +263,7 @@ static NTSTATUS FEXUnixLib_SetAPFLGControlHandler(void* _Args) {
   return STATUS_NOT_SUPPORTED;
 #endif
 }
+static NTSTATUS FEXUnixLib_ProbeHardwareTSOHandler(void* _Args);
 
 extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_SetHardwareTSOControlHandler,
@@ -264,6 +278,59 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_EnableAPFLGHandler,
   FEXUnixLib_SetAPFLGControlHandler,
   FEXUnixLib_UnmapFileHandler,
+  FEXUnixLib_ProbeHardwareTSOHandler,
 };
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <mach/kern_return.h>
+// Apple silicon provides x86 memory ordering (TSO) per thread through the x86_64 compat mode,
+// which requires the cross-architecture entitlement. The trap only switches the calling thread,
+// so the PE side switches every thread itself around JIT code and issues the trap directly
+// instead of through a unix call. This only checks that the trap works and returns its number.
+extern "C" kern_return_t thread_set_x86_64_compat(uint32_t enable) __attribute__((weak_import));
+
+// Returns the Mach trap number that the libsystem_kernel stub passes in x16, or 0 if the stub is
+// not the expected movn/svc/ret sequence. The PE side issues the trap from its own code instead
+// of calling the stub, because Wine takes a suspended ARM64EC thread whose PC is outside any
+// PE module for one running x64 code.
+static int64_t GetHardwareTSOTrapNumber() {
+  const auto Code = reinterpret_cast<const uint32_t*>(&thread_set_x86_64_compat);
+  if ((Code[0] & 0xffe0001f) != 0x92800010 || Code[1] != 0xd4001001 || Code[2] != 0xd65f03c0) {
+    return 0;
+  }
+  return ~static_cast<int64_t>((Code[0] >> 5) & 0xffff);
+}
+
+static FEXUnixLib_HardwareTSOProbeResult ProbeHardwareTSO() {
+  // On by default: FEX_HARDWARE_TSO=0 keeps software TSO, unset or 1 uses hardware TSO.
+  const char* Env = getenv("FEX_HARDWARE_TSO");
+  if (Env && !strcmp(Env, "0")) {
+    return FEXUnixLib_HardwareTSOProbeResult::Disabled;
+  }
+  if (Env && strcmp(Env, "1")) {
+    return FEXUnixLib_HardwareTSOProbeResult::InvalidValue;
+  }
+  if (!thread_set_x86_64_compat || !GetHardwareTSOTrapNumber()) {
+    return FEXUnixLib_HardwareTSOProbeResult::Unavailable;
+  }
+  // Leave this thread off like every other thread. If switching off fails it stays on, which is
+  // still correct, but the process then keeps software TSO.
+  if (thread_set_x86_64_compat(1) != KERN_SUCCESS || thread_set_x86_64_compat(0) != KERN_SUCCESS) {
+    return FEXUnixLib_HardwareTSOProbeResult::Unavailable;
+  }
+  return FEXUnixLib_HardwareTSOProbeResult::Available;
+}
+
+static NTSTATUS FEXUnixLib_ProbeHardwareTSOHandler(void* _Args) {
+  auto Args = reinterpret_cast<FEXUnixLib_ProbeHardwareTSOArgs*>(_Args);
+  Args->Result = ProbeHardwareTSO();
+  Args->Trap = Args->Result == FEXUnixLib_HardwareTSOProbeResult::Available ? GetHardwareTSOTrapNumber() : 0;
+  return STATUS_SUCCESS;
+}
+#else
+static NTSTATUS FEXUnixLib_ProbeHardwareTSOHandler(void* _Args) {
+  (void)_Args;
+  return STATUS_NOT_SUPPORTED;
+}
+#endif
 static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));
