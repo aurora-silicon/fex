@@ -939,6 +939,7 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
   }
 
   if (EnableCodeCaching && CachedSection) {
+    auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(CTX->GetCodeInvalidationMutex(), Thread);
     Thread->CTX->GetCodeCache().EnableLoadedSection(
       Thread, *static_cast<const VMATracking::ExecutableFileState&>(CachedSection->FileInfo).MappedCache, *CachedSection);
   }
@@ -1419,6 +1420,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
   for (auto& CachedSection : CachedSections) {
     auto Cache = static_cast<const VMATracking::ExecutableFileState&>(CachedSection.FileInfo).MappedCache.get();
     if (Cache) {
+      auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(CTX->GetCodeInvalidationMutex(), Thread);
       Thread->CTX->GetCodeCache().EnableLoadedSection(Thread, *Cache, CachedSection);
     }
   }
