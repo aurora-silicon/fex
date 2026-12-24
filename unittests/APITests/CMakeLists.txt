@@ -110,6 +110,11 @@ target_link_libraries(ParkedThreadFork PRIVATE ${LIBS} CommonTools LinuxEmulatio
 catch_discover_tests(ParkedThreadFork
   TEST_SUFFIX ".ParkedThreadFork.APITest")
 
+add_executable(CallRetStackSignal CallRetStackSignal.cpp)
+target_link_libraries(CallRetStackSignal PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+catch_discover_tests(CallRetStackSignal
+  TEST_SUFFIX ".CallRetStackSignal.APITest")
+
 # Starts the FEXServer in the same directory.
 add_dependencies(FEXServerStart FEXServer)
 
@@ -159,4 +164,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough DiskCache WorkQueueThread ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults ParkedThreadFork)
+add_dependencies(api_tests DirectSyscallPassthrough DiskCache WorkQueueThread ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults ParkedThreadFork CallRetStackSignal)
