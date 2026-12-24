@@ -54,7 +54,7 @@ public:
   // These inlining helpers are used by IRDefines.inc so define first.
   Ref InlineMem(OpSize Size, Ref Offset, MemOffsetType OffsetType, uint8_t& OffsetScale, bool TSO = false) {
     uint64_t Imm {};
-    if (OffsetType != MemOffsetType::SXTX || !IsValueConstant(WrapNode(Offset), &Imm)) {
+    if (Offset == InvalidNode || OffsetType != MemOffsetType::SXTX || !IsValueConstant(WrapNode(Offset), &Imm)) {
       return Offset;
     }
 
@@ -210,7 +210,8 @@ public:
       Src2 = -Src2;
     }
 
-    auto Dest = _Add(Size, Src1, Constant(Src2));
+    Ref ConstRef = (Size >= OpSize::i32Bit && ARMEmitter::IsImmAddSub(Src2)) ? Ref(_InlineConstant(Src2)) : Constant(Src2);
+    auto Dest = _Add(Size, Src1, ConstRef);
     Dest.first->Header.Op = Op;
     return Dest;
   }

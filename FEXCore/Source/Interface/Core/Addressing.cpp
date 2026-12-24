@@ -54,7 +54,9 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
 
   AddrCacheKey Key {};
   const bool UseCache = CacheCtx && CacheCtx->Cache && A.Cacheable && IsNonTrivial;
-  if (UseCache) {
+  const bool NeedCacheLookup = UseCache && (CacheCtx->Cache->Count != 0) && (A.Offset == 0 || A.AddrSize == GPRSize);
+  const bool NeedCacheInsert = UseCache && A.Offset == 0 && !(AllowUpperGarbage && A.AddrSize < GPRSize);
+  if (NeedCacheLookup || NeedCacheInsert) {
     Key = AddrCacheKey {
       .BaseVer = A.BaseGPR < CacheCtx->Cache->GPRVersion.size() ? CacheCtx->Cache->GPRVersion[A.BaseGPR] : 0U,
       .IndexVer = A.IndexGPR < CacheCtx->Cache->GPRVersion.size() ? CacheCtx->Cache->GPRVersion[A.IndexGPR] : 0U,
@@ -67,13 +69,9 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
       .GPRSize = GPRSize,
     };
 
-    if (A.Offset == 0) {
+    if (NeedCacheLookup) {
       if (Ref Hit = CacheCtx->Cache->Lookup(Key, CacheCtx->InstIndex)) {
-        return Hit;
-      }
-    } else if (A.AddrSize == GPRSize) {
-      if (Ref Hit = CacheCtx->Cache->Lookup(Key, CacheCtx->InstIndex)) {
-        return IREmit->Add(GPRSize, Hit, A.Offset);
+        return A.Offset == 0 ? Hit : IREmit->Add(GPRSize, Hit, A.Offset);
       }
     }
   }
@@ -131,7 +129,7 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
   }
 
   Ref Result = Tmp ?: IREmit->Constant(0);
-  if (UseCache && A.Offset == 0 && !(AllowUpperGarbage && A.AddrSize < GPRSize)) {
+  if (NeedCacheInsert) {
     CacheCtx->Cache->Insert(Key, Result, CacheCtx->InstIndex);
   }
 
@@ -139,16 +137,49 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
 }
 
 AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, bool HostSupportsTSOImm9, bool AtomicTSO,
-                              bool Vector, IR::OpSize AccessSize, const AddrCacheContext* CacheCtx) {
+                              bool Vector, IR::OpSize AccessSize, const AddrCacheContext* CacheCtx, bool AllowInlineOffset) {
   const auto Is32Bit = GPRSize == OpSize::i32Bit;
   const auto GPRSizeMatchesAddrSize = A.AddrSize == GPRSize;
   const auto OffsetIndexToLargeFor32Bit = Is32Bit && (A.Offset <= -16384 || A.Offset >= 16384);
-  if (!GPRSizeMatchesAddrSize || OffsetIndexToLargeFor32Bit) {
+  if (!GPRSizeMatchesAddrSize || OffsetIndexToLargeFor32Bit) [[unlikely]] {
     // If address size doesn't match GPR size then no optimizations can occur.
     return {
       .Base = LoadEffectiveAddress(IREmit, A, GPRSize, true, false, CacheCtx),
       .Index = IREmit->Invalid(),
     };
+  }
+
+  const auto AccessSizeAsImm = OpSizeToSize(AccessSize);
+  const uint64_t MaxUnsignedScaledOffset = static_cast<uint64_t>(AccessSizeAsImm) * 4095ULL;
+  const bool OffsetIsSIMM9 = A.Offset && A.Offset >= -256 && A.Offset <= 255;
+  const bool OffsetIsUnsignedScaled =
+    A.Offset > 0 && (A.Offset & (AccessSizeAsImm - 1)) == 0 && static_cast<uint64_t>(A.Offset) <= MaxUnsignedScaledOffset;
+  const bool OffsetFolds =
+    (AtomicTSO && !Vector && HostSupportsTSOImm9 && OffsetIsSIMM9) || (!AtomicTSO && (OffsetIsSIMM9 || OffsetIsUnsignedScaled));
+
+  auto MakeFoldedOffset = [&](int64_t Off) -> Ref {
+    return AllowInlineOffset ? Ref(IREmit->_InlineConstant(Off)) : IREmit->Constant(Off);
+  };
+
+  // Fast path for the most common addressing forms: [base] and [base + imm] with no index or segment.
+  // Avoids copying AddressMode and dispatching through LoadEffectiveAddress.
+  if (!A.HasIndex() && !A.Segment && (A.Base || A.BaseGPR < AddressMode::RIPAnchorGPR)) [[likely]] {
+    if (A.Offset == 0) {
+      Ref Base = A.Base ? A.Base : CacheCtx->LoadGPR(CacheCtx->Ctx, A.BaseGPR, GPRSize);
+      return {
+        .Base = Base,
+        .Index = IREmit->Invalid(),
+      };
+    }
+    if (OffsetFolds) {
+      Ref Base = A.Base ? A.Base : CacheCtx->LoadGPR(CacheCtx->Ctx, A.BaseGPR, GPRSize);
+      return {
+        .Base = Base,
+        .Index = MakeFoldedOffset(A.Offset),
+        .IndexType = MemOffsetType::SXTX,
+        .IndexScale = 1,
+      };
+    }
   }
 
   // Loadstore rules:
@@ -178,7 +209,6 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
   // * FEAT_LRCPC3 (Unsupported by FEXCore currently):
   //   LDAPUR/STLUR: [Reg + [-256,255]]
 
-  const auto AccessSizeAsImm = OpSizeToSize(AccessSize);
   auto FitsMemImm = [&](int64_t Offset) -> bool {
     if (Offset == 0) {
       return true;
@@ -187,11 +217,10 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     if (AtomicTSO) {
       return !Vector && HostSupportsTSOImm9 && IsSIMM9;
     }
-    const bool IsUnsignedScaled = Offset > 0 && (Offset & (AccessSizeAsImm - 1)) == 0 && (Offset / AccessSizeAsImm) <= 4095;
+    const bool IsUnsignedScaled =
+      Offset > 0 && (Offset & (AccessSizeAsImm - 1)) == 0 && static_cast<uint64_t>(Offset) <= MaxUnsignedScaledOffset;
     return IsSIMM9 || IsUnsignedScaled;
   };
-  const bool OffsetIsSIMM9 = A.Offset && A.Offset >= -256 && A.Offset <= 255;
-  const bool OffsetIsUnsignedScaled = A.Offset > 0 && (A.Offset & (AccessSizeAsImm - 1)) == 0 && (A.Offset / AccessSizeAsImm) <= 4095;
 
   // 4 KB page-aligned RIP-relative anchor caching for 64-bit IAT/global loads & stores.
   // Because page-aligned relocation shifts Entry by multiples of 4096, PageResidual = (TargetAddr & 0xFFF)
@@ -212,7 +241,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     if (Ref Anchor = CacheCtx->Cache->LookupRIPAnchorInRange(Key, TargetOffset, CacheCtx->InstIndex, FitsMemImm, HitResidual)) {
       return {
         .Base = Anchor,
-        .Index = HitResidual != 0 ? IREmit->Constant(HitResidual) : IREmit->Invalid(),
+        .Index = HitResidual != 0 ? MakeFoldedOffset(HitResidual) : IREmit->Invalid(),
         .IndexType = MemOffsetType::SXTX,
         .IndexScale = 1,
       };
@@ -228,7 +257,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
       CacheCtx->Cache->InsertRIPAnchor(Key, Anchor, CacheCtx->InstIndex);
       return {
         .Base = Anchor,
-        .Index = A.Offset != 0 ? IREmit->Constant(A.Offset) : IREmit->Invalid(),
+        .Index = A.Offset != 0 ? MakeFoldedOffset(A.Offset) : IREmit->Invalid(),
         .IndexType = MemOffsetType::SXTX,
         .IndexScale = 1,
       };
@@ -239,14 +268,14 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     };
   }
 
-  if ((AtomicTSO && !Vector && HostSupportsTSOImm9 && OffsetIsSIMM9) || (!AtomicTSO && (OffsetIsSIMM9 || OffsetIsUnsignedScaled))) {
+  if (OffsetFolds) {
     // Peel off the offset
     AddressMode B = A;
     B.Offset = 0;
 
     return {
       .Base = LoadEffectiveAddress(IREmit, B, GPRSize, true /* AddSegmentBase */, false, CacheCtx),
-      .Index = IREmit->Constant(A.Offset),
+      .Index = MakeFoldedOffset(A.Offset),
       .IndexType = MemOffsetType::SXTX,
       .IndexScale = 1,
     };
@@ -290,7 +319,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
       if (Ref HitAnchor = CacheCtx->Cache->LookupAnchorInRange(BaseKey, A.Offset, CacheCtx->InstIndex, FitsMemImm, HitResidual)) {
         return {
           .Base = HitAnchor,
-          .Index = HitResidual != 0 ? IREmit->Constant(HitResidual) : IREmit->Invalid(),
+          .Index = HitResidual != 0 ? MakeFoldedOffset(HitResidual) : IREmit->Invalid(),
           .IndexType = MemOffsetType::SXTX,
           .IndexScale = 1,
         };
@@ -360,7 +389,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
 
         return {
           .Base = Anchor,
-          .Index = Residual != 0 ? IREmit->Constant(Residual) : IREmit->Invalid(),
+          .Index = Residual != 0 ? MakeFoldedOffset(Residual) : IREmit->Invalid(),
           .IndexType = MemOffsetType::SXTX,
           .IndexScale = 1,
         };

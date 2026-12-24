@@ -727,7 +727,8 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
     auto OP = Op->OP & 0xF;
     auto Cond = DecodeNZCVCondition(OP);
     if (Cond) {
-      CondJump_ = CondJumpNZCV(*Cond);
+      // State was already flushed above.
+      CondJump_ = _CondJump(InvalidNode, InvalidNode, InvalidNode, InvalidNode, *Cond, OpSize::iInvalid, true);
     } else {
       LOGMAN_THROW_A_FMT(OP == 0xA || OP == 0xB, "only PF left");
       CondJump_ = FloatPF ? CondJumpBit(FloatPF, 9, OP == 0xA) : CondJumpBit(LoadPFRaw(false, false), 0, OP == 0xB);
@@ -737,29 +738,19 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
     if (TrueBlock != JumpTargets.end()) {
       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
     } else {
-      // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
       SetTrueJumpTarget(CondJump_, JumpTarget);
-      SetCurrentCodeBlock(JumpTarget);
-      StartNewBlock();
-
-      // Store the new RIP
-      ExitRelocatedPC(Op, TargetOffset);
+      EmitExitStubBlock(JumpTarget, Op, TargetOffset);
     }
 
     // Failure to take branch
     if (FalseBlock != JumpTargets.end()) {
       SetFalseJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
     } else {
-      // Make sure to start a new block after ending this one
       // Place it after this block for fallthrough optimization
       auto JumpTarget = CreateNewCodeBlockAfter(CurrentBlock);
       SetFalseJumpTarget(CondJump_, JumpTarget);
-      SetCurrentCodeBlock(JumpTarget);
-      StartNewBlock();
-
-      // Leave block & store the new RIP
-      ExitRelocatedPC(Op);
+      EmitExitStubBlock(JumpTarget, Op);
     }
   }
 }
@@ -788,29 +779,19 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
     if (TrueBlock != JumpTargets.end()) {
       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
     } else {
-      // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
       SetTrueJumpTarget(CondJump_, JumpTarget);
-      SetCurrentCodeBlock(JumpTarget);
-      StartNewBlock();
-
-      // Store the new RIP
-      ExitRelocatedPC(Op, Op->Src[0].Literal());
+      EmitExitStubBlock(JumpTarget, Op, Op->Src[0].Literal());
     }
 
     // Failure to take branch
     if (FalseBlock != JumpTargets.end()) {
       SetFalseJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
     } else {
-      // Make sure to start a new block after ending this one
       // Place it after the current block for fallthrough behavior
       auto JumpTarget = CreateNewCodeBlockAfter(CurrentBlock);
       SetFalseJumpTarget(CondJump_, JumpTarget);
-      SetCurrentCodeBlock(JumpTarget);
-      StartNewBlock();
-
-      // Leave block & store the new RIP
-      ExitRelocatedPC(Op);
+      EmitExitStubBlock(JumpTarget, Op);
     }
   }
 }
@@ -859,29 +840,19 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
     if (TrueBlock != JumpTargets.end()) {
       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
     } else {
-      // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
       SetTrueJumpTarget(CondJump_, JumpTarget);
-      SetCurrentCodeBlock(JumpTarget);
-      StartNewBlock();
-
-      // Store the new RIP
-      ExitRelocatedPC(Op, Op->Src[0].Literal());
+      EmitExitStubBlock(JumpTarget, Op, Op->Src[0].Literal());
     }
 
     // Failure to take branch
     if (FalseBlock != JumpTargets.end()) {
       SetFalseJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
     } else {
-      // Make sure to start a new block after ending this one
       // Place after this block for fallthrough behavior
       auto JumpTarget = CreateNewCodeBlockAfter(GetCurrentBlock());
       SetFalseJumpTarget(CondJump_, JumpTarget);
-      SetCurrentCodeBlock(JumpTarget);
-      StartNewBlock();
-
-      // Leave block & store the new RIP
-      ExitRelocatedPC(Op);
+      EmitExitStubBlock(JumpTarget, Op);
     }
   }
 }
@@ -910,12 +881,11 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
     TargetRIP &= 0xFFFFFFFFU;
   }
 
-  CalculateDeferredFlags();
   // This is just an unconditional relative literal jump
   if (Multiblock) {
     auto JumpBlock = JumpTargets.find(TargetRIP);
     if (JumpBlock != JumpTargets.end()) {
-      Jump(GetNewJumpBlock(TargetRIP));
+      Jump(JumpBlock->second.BlockEntry);
     } else {
       // If the block isn't a jump target then we need to create an exit block
       auto Jump_ = Jump();
@@ -923,9 +893,7 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
       // Place after this block for fallthrough behavior
       auto JumpTarget = CreateNewCodeBlockAfter(GetCurrentBlock());
       SetJumpTarget(Jump_, JumpTarget);
-      SetCurrentCodeBlock(JumpTarget);
-      StartNewBlock();
-      ExitRelocatedPC(Op, TargetOffset);
+      EmitExitStubBlock(JumpTarget, Op, TargetOffset);
     }
   } else {
     ExitRelocatedPC(Op, TargetOffset);
@@ -4737,34 +4705,19 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
   const uint32_t Prefix = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_SEGMENTS;
 
   AddressMode A {};
-  A.Segment = GetSegment(Op->Flags);
-  A.SegmentPrefix = A.Segment ? static_cast<uint8_t>(Prefix >> 11) : 0;
+  if (Prefix != 0) [[unlikely]] {
+    A.Segment = GetSegment(Op->Flags);
+    A.SegmentPrefix = A.Segment ? static_cast<uint8_t>(Prefix >> 11) : 0;
+  }
   A.AddrSize = (Op->Flags & X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) != 0 ? (GPRSize >> 1) : GPRSize;
   A.NonTSO = AccessType == MemoryAccessType::NONTSO || AccessType == MemoryAccessType::STREAM;
 
   const bool SegCacheable = (A.Segment == nullptr) || (Prefix == FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX) ||
                             (Prefix == FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX);
 
-  if (Operand.IsLiteral()) {
-    A.Offset = Operand.Literal();
-
-    if (Operand.Data.Literal.Size != 8 && IsLoad) {
-      // zero extend
-      uint64_t width = Operand.Data.Literal.Size * 8;
-      A.Offset &= ((1ULL << width) - 1);
-    }
-  } else if (Operand.IsGPR()) {
-    // Not an address, let the caller deal with it
-    A.AddrSize = GPRSize;
-  } else if (Operand.IsGPRDirect()) {
-    if (A.Segment && SegCacheable) {
-      A.BaseGPR = Operand.Data.GPR.GPR;
-      A.Cacheable = true;
-    } else {
-      A.Base = LoadGPRRegister(Operand.Data.GPR.GPR, GPRSize);
-    }
-    A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.GPR.GPR);
-  } else if (Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation()) {
+  switch (Operand.Type) {
+  case X86Tables::DecodedOperand::OpType::GPRIndirect:
+  case X86Tables::DecodedOperand::OpType::GPRIndirectRelocation: {
     if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp && (!A.Segment || SegCacheable)) {
       A.BaseGPR = Operand.Data.GPRIndirect.GPR;
       A.Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
@@ -4773,18 +4726,57 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       A.Base = LoadGPRRegister(Operand.Data.GPRIndirect.GPR, GPRSize);
       if (Operand.IsGPRIndirectRelocation()) {
         A.Base = Add(GPRSize, _EntrypointOffset(GPRSize, Operand.Data.GPRIndirect.Displacement), A.Base);
+      } else if (Operand.Data.GPRIndirect.PatchableDisp) {
+        A.Base = Add(GPRSize, A.Base,
+                     _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement),
+                                         Op->PC + Operand.Data.GPRIndirect.DispOffset, 4));
       } else {
-        if (Operand.Data.GPRIndirect.PatchableDisp) {
-          A.Base = Add(GPRSize, A.Base,
-                       _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement),
-                                           Op->PC + Operand.Data.GPRIndirect.DispOffset, 4));
-        } else {
-          A.Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
-        }
+        A.Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
       }
     }
     A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.GPRIndirect.GPR);
-  } else if (Operand.IsRIPRelative() || Operand.IsRIPRelativeRelocation()) {
+    break;
+  }
+  case X86Tables::DecodedOperand::OpType::SIB:
+  case X86Tables::DecodedOperand::OpType::SIBRelocation: {
+    const bool IsVSIB = IsLoad && ((Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) != 0);
+    const bool CanCacheSIB = Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && !IsVSIB && SegCacheable;
+
+    if (CanCacheSIB) {
+      A.BaseGPR = Operand.Data.SIB.Base;
+      if (Operand.Data.SIB.Index != FEXCore::X86State::REG_INVALID) {
+        A.IndexGPR = Operand.Data.SIB.Index;
+        A.IndexScale = Operand.Data.SIB.Scale;
+      }
+      A.Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
+      A.Cacheable = true;
+    } else {
+      if (Operand.Data.SIB.Base != FEXCore::X86State::REG_INVALID) {
+        A.Base = LoadGPRRegister(Operand.Data.SIB.Base, GPRSize);
+      }
+
+      if (!IsVSIB && Operand.Data.SIB.Index != FEXCore::X86State::REG_INVALID) {
+        A.Index = LoadGPRRegister(Operand.Data.SIB.Index, GPRSize);
+        A.IndexScale = Operand.Data.SIB.Scale;
+      }
+
+      if (Operand.IsSIBRelocation()) {
+        auto EPOffset = _EntrypointOffset(GPRSize, Operand.Data.SIB.Offset);
+        A.Base = A.Base ? Add(GPRSize, EPOffset, A.Base) : EPOffset;
+      } else if (Operand.Data.SIB.PatchableDisp) {
+        Ref PatchedDisp =
+          _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.SIB.Offset), Op->PC + Operand.Data.SIB.DispOffset, 4);
+        A.Base = A.Base ? Add(OpSize::i64Bit, A.Base, PatchedDisp) : PatchedDisp;
+      } else {
+        A.Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
+      }
+    }
+
+    A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.SIB.Base) || IsNonTSOReg(AccessType, Operand.Data.SIB.Index);
+    break;
+  }
+  case X86Tables::DecodedOperand::OpType::RIPRelative:
+  case X86Tables::DecodedOperand::OpType::RIPRelativeRelocation: {
     if (Is64BitMode) {
       if (Operand.IsRIPRelative() && Operand.Data.RIPLiteral.PatchableDisp) {
         A.Base = _PatchableGuestRIP(OpSize::i64Bit, Op->PC + Op->InstSize + static_cast<int32_t>(Operand.Data.RIPLiteral.Value),
@@ -4809,65 +4801,42 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
         A.Offset = Operand.Data.RIPLiteral.Value;
       }
     }
-  } else if (Operand.IsSIB() || Operand.IsSIBRelocation()) {
-    const bool IsVSIB = IsLoad && ((Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) != 0);
-    const bool CanCacheSIB = Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && !IsVSIB && SegCacheable;
-
-    if (CanCacheSIB) {
-      A.BaseGPR = Operand.Data.SIB.Base;
-      if (Operand.Data.SIB.Index != FEXCore::X86State::REG_INVALID) {
-        A.IndexGPR = Operand.Data.SIB.Index;
-        A.IndexScale = Operand.Data.SIB.Scale;
-      }
-      A.Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
+    break;
+  }
+  case X86Tables::DecodedOperand::OpType::GPRDirect: {
+    if (A.Segment && SegCacheable) {
+      A.BaseGPR = Operand.Data.GPR.GPR;
       A.Cacheable = true;
     } else {
-      if (Operand.Data.SIB.Base != FEXCore::X86State::REG_INVALID) {
-        A.Base = LoadGPRRegister(Operand.Data.SIB.Base, GPRSize);
-      }
-
-      // NOTE: VSIB cannot have the index * scale portion calculated ahead of time,
-      //       since the index in this case is a vector. So, we can't just apply the scale
-      //       to it, since this needs to be applied to each element in the index register
-      //       after said element has been sign extended. So, we pass this through for the
-      //       instruction implementation to handle.
-      //
-      //       What we do handle though, is the applying the displacement value to
-      //       the base register (if a base register is provided), since this is a
-      //       part of the address calculation that can be done ahead of time.
-      if (!IsVSIB && Operand.Data.SIB.Index != FEXCore::X86State::REG_INVALID) {
-        A.Index = LoadGPRRegister(Operand.Data.SIB.Index, GPRSize);
-        A.IndexScale = Operand.Data.SIB.Scale;
-      }
-
-      if (Operand.IsSIBRelocation()) {
-        auto EPOffset = _EntrypointOffset(GPRSize, Operand.Data.SIB.Offset);
-        if (A.Base) {
-          A.Base = Add(GPRSize, EPOffset, A.Base);
-        } else {
-          A.Base = EPOffset;
-        }
-      } else if (Operand.Data.SIB.PatchableDisp) {
-        Ref PatchedDisp =
-          _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.SIB.Offset), Op->PC + Operand.Data.SIB.DispOffset, 4);
-        if (A.Base) {
-          A.Base = Add(OpSize::i64Bit, A.Base, PatchedDisp);
-        } else {
-          A.Base = PatchedDisp;
-        }
-      } else {
-        A.Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
-      }
+      A.Base = LoadGPRRegister(Operand.Data.GPR.GPR, GPRSize);
     }
+    A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.GPR.GPR);
+    break;
+  }
+  case X86Tables::DecodedOperand::OpType::Literal: {
+    A.Offset = Operand.Literal();
 
-    A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.SIB.Base) || IsNonTSOReg(AccessType, Operand.Data.SIB.Index);
-  } else if (Operand.IsLiteralRelocation()) {
+    if (Operand.Data.Literal.Size != 8 && IsLoad) {
+      // zero extend
+      uint64_t width = Operand.Data.Literal.Size * 8;
+      A.Offset &= ((1ULL << width) - 1);
+    }
+    break;
+  }
+  case X86Tables::DecodedOperand::OpType::GPR:
+    // Not an address, let the caller deal with it
+    A.AddrSize = GPRSize;
+    break;
+  case X86Tables::DecodedOperand::OpType::LiteralRelocation:
     A.Base = _EntrypointOffset(GPRSize, Operand.Data.LiteralRelocation.EntrypointOffset);
-  } else if (Operand.IsLiteralPatchable()) {
+    break;
+  case X86Tables::DecodedOperand::OpType::LiteralPatchable:
     A.Base = _PatchableGuestData(OpSize::i64Bit, Operand.Data.LiteralPatchable.Value, Op->PC + Operand.Data.LiteralPatchable.FieldOffset,
                                  static_cast<uint64_t>(Operand.Data.LiteralPatchable.Width));
-  } else {
+    break;
+  default:
     LOGMAN_MSG_A_FMT("Unknown Src Type: {}\n", Operand.Type);
+    break;
   }
 
   return A;
@@ -4988,17 +4957,11 @@ void OpDispatchBuilder::StoreGPRRegister(uint32_t GPR, const Ref Src, IR::OpSize
     Reg = ARef(Reg).BfiInto(LoadGPRRegister(GPR), Offset, IR::OpSizeAsBits(Size));
   }
 
-  StoreRegister(GPR, false, Reg);
+  StoreGPRDirect(GPR, Reg);
 }
 
 void OpDispatchBuilder::StoreXMMRegister(uint32_t XMM, const Ref Src) {
   StoreRegister(XMM, true, Src);
-}
-
-Ref OpDispatchBuilder::LoadSource(RegClass Class, const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags,
-                                  const LoadSourceOptions& Options) {
-  const auto OpSize = OpSizeFromSrc(Op);
-  return LoadSource_WithOpSize(Class, Op, Operand, OpSize, Flags, Options);
 }
 
 void OpDispatchBuilder::StoreResult_WithOpSize(RegClass Class, FEXCore::X86Tables::DecodedOp Op, const X86Tables::DecodedOperand& Operand,
@@ -5090,11 +5053,6 @@ void OpDispatchBuilder::StoreResult_WithOpSize(RegClass Class, FEXCore::X86Table
       }
     }
   }
-}
-
-void OpDispatchBuilder::StoreResult(RegClass Class, X86Tables::DecodedOp Op, const X86Tables::DecodedOperand& Operand, Ref Src,
-                                    IR::OpSize Align, MemoryAccessType AccessType) {
-  StoreResult_WithOpSize(Class, Op, Operand, Src, OpSizeFromDst(Op), Align, AccessType);
 }
 
 void OpDispatchBuilder::StoreResult(RegClass Class, X86Tables::DecodedOp Op, Ref Src, IR::OpSize Align, MemoryAccessType AccessType) {

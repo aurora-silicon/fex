@@ -284,36 +284,27 @@ public:
   }
 
   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
-    if (TableInfo) {
-      if (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS | X86Tables::InstFlags::FLAGS_MEM_OFFSET)) {
-        // If it is marked as having memory access then always say it has a side-effect.
-        // Not always true but better to be safe.
-        return true;
-      }
-
-      if (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_SETS_RIP | X86Tables::InstFlags::FLAGS_BLOCK_END)) {
-        // Cooperative suspend interrupts can be triggered at any back-edge, the RIP must be reconstructed correctly in such cases
-        return true;
-      }
+    if (TableInfo && (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS | X86Tables::InstFlags::FLAGS_MEM_OFFSET |
+                                          X86Tables::InstFlags::FLAGS_SETS_RIP | X86Tables::InstFlags::FLAGS_BLOCK_END))) {
+      // If it is marked as having memory access then always say it has a side-effect.
+      // Cooperative suspend interrupts can also be triggered at any back-edge, so RIP must be reconstructed.
+      return true;
     }
 
-    auto CanHaveSideEffects = false;
+    // This isn't guaranteed that all of these types will access memory, but be safe.
+    constexpr uint32_t MemTypesMask =
+      (1U << FEXCore::ToUnderlying(X86Tables::DecodedOperand::OpType::GPRDirect)) |
+      (1U << FEXCore::ToUnderlying(X86Tables::DecodedOperand::OpType::GPRIndirect)) |
+      (1U << FEXCore::ToUnderlying(X86Tables::DecodedOperand::OpType::GPRIndirectRelocation)) |
+      (1U << FEXCore::ToUnderlying(X86Tables::DecodedOperand::OpType::RIPRelative)) |
+      (1U << FEXCore::ToUnderlying(X86Tables::DecodedOperand::OpType::RIPRelativeRelocation)) |
+      (1U << FEXCore::ToUnderlying(X86Tables::DecodedOperand::OpType::SIB)) |
+      (1U << FEXCore::ToUnderlying(X86Tables::DecodedOperand::OpType::SIBRelocation));
 
-    auto HasPotentialMemoryAccess = [](const X86Tables::DecodedOperand& Operand) -> bool {
-      if (Operand.IsNone()) {
-        return false;
-      }
-
-      // This isn't guaranteed that all of these types will access memory, but be safe.
-      return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation() || Operand.IsRIPRelative() ||
-             Operand.IsRIPRelativeRelocation() || Operand.IsSIB() || Operand.IsSIBRelocation();
-    };
-
-    CanHaveSideEffects |= HasPotentialMemoryAccess(Op->Dest);
-    CanHaveSideEffects |= HasPotentialMemoryAccess(Op->Src[0]);
-    CanHaveSideEffects |= HasPotentialMemoryAccess(Op->Src[1]);
-    CanHaveSideEffects |= HasPotentialMemoryAccess(Op->Src[2]);
-    return CanHaveSideEffects;
+    const uint32_t OpMask =
+      (1U << FEXCore::ToUnderlying(Op->Dest.Type)) | (1U << FEXCore::ToUnderlying(Op->Src[0].Type)) |
+      (1U << FEXCore::ToUnderlying(Op->Src[1].Type)) | (1U << FEXCore::ToUnderlying(Op->Src[2].Type));
+    return (OpMask & MemTypesMask) != 0;
   }
 
   template<typename F>
@@ -1844,6 +1835,19 @@ private:
     ExitRelocatedPC(Op, Offset, BranchHint::None, InvalidNode, InvalidNode);
   }
 
+  // Emit an exit-only stub block immediately after a block terminator that already flushed state.
+  void EmitExitStubBlock(IRPair<IROp_CodeBlock> StubBlock, const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset = 0) {
+    SetCurrentCodeBlock(StubBlock);
+    uint64_t PatchOffset = 0;
+    uint64_t PatchSize = 0;
+    if (Op->Src[0].IsLiteralPatchable() && Offset && Offset == (int64_t)Op->Src[0].Literal()) {
+      PatchOffset = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+      PatchSize = Op->Src[0].Data.LiteralPatchable.Width;
+    }
+    auto NewRIP = _GetRelocatedPC(Op, Offset, true /* Inline */);
+    _ExitFunction(GetGPROpSize(), NewRIP, BranchHint::None, InvalidNode, InvalidNode, PatchOffset, PatchSize);
+  }
+
   [[nodiscard]]
   static bool IsOperandMem(const X86Tables::DecodedOperand& Operand, bool Load) {
     // Literals are immediates as sources but memory addresses as destinations.
@@ -1859,7 +1863,9 @@ private:
   uint64_t CalcAddress(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, bool IsLoad);
 
   Ref LoadSource(RegClass Class, const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags,
-                 const LoadSourceOptions& Options = {});
+                 const LoadSourceOptions& Options = {}) {
+    return LoadSource_WithOpSize(Class, Op, Operand, OpSizeFromSrc(Op), Flags, Options);
+  }
   Ref LoadSourceGPR(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags,
                     const LoadSourceOptions& Options = {}) {
     return LoadSource(RegClass::GPR, Op, Operand, Flags, Options);
@@ -1892,7 +1898,9 @@ private:
   }
 
   void StoreResult(RegClass Class, X86Tables::DecodedOp Op, const X86Tables::DecodedOperand& Operand, Ref Src, OpSize Align,
-                   MemoryAccessType AccessType = MemoryAccessType::DEFAULT);
+                   MemoryAccessType AccessType = MemoryAccessType::DEFAULT) {
+    StoreResult_WithOpSize(Class, Op, Operand, Src, OpSizeFromDst(Op), Align, AccessType);
+  }
   void StoreResultGPR(X86Tables::DecodedOp Op, const X86Tables::DecodedOperand& Operand, Ref Src, OpSize Align = OpSize::iInvalid,
                       MemoryAccessType AccessType = MemoryAccessType::DEFAULT) {
     StoreResult(RegClass::GPR, Op, Operand, Src, Align, AccessType);
@@ -2521,6 +2529,8 @@ private:
   };
 
   struct {
+    // Bitmask of entries in Valid that are non-zero (32 bits covering XMM0-15 and YMM0-15 high halves).
+    uint32_t AnyValid;
     // Bitmasks of VectorPart for XMM0-15 and then for the upper halves of YMM0-15.
     uint16_t Valid[32];
     Ref Value[32][static_cast<size_t>(VectorPart::Count)];
@@ -2528,13 +2538,28 @@ private:
   static_assert(static_cast<size_t>(VectorPart::Count) <= 16);
 
   void ClearVectorParts() {
-    std::fill(std::begin(VectorParts.Valid), std::end(VectorParts.Valid), 0);
-    DotProductCheck = {};
+    if (VectorParts.AnyValid != 0) [[unlikely]] {
+      uint32_t Mask = VectorParts.AnyValid;
+      while (Mask != 0) {
+        const uint32_t Idx = std::countr_zero(Mask);
+        VectorParts.Valid[Idx] = 0;
+        Mask &= Mask - 1;
+      }
+      VectorParts.AnyValid = 0;
+      DotProductCheck = {};
+    } else if (DotProductCheck.Either != nullptr) [[unlikely]] {
+      DotProductCheck = {};
+    }
   }
 
   void InvalidateVectorParts(uint8_t Index) {
     static_assert(FPR15Index + 1 == AVXHigh0Index && AVXHigh15Index - FPR0Index + 1 == std::size(decltype(VectorParts) {}.Valid));
-    VectorParts.Valid[Index - FPR0Index] = 0;
+    const uint32_t Slot = Index - FPR0Index;
+    const uint32_t Bit = 1U << Slot;
+    if (VectorParts.AnyValid & Bit) [[unlikely]] {
+      VectorParts.Valid[Slot] = 0;
+      VectorParts.AnyValid &= ~Bit;
+    }
   }
 
   // The index in the register cache of a vector operand, or -1 if it is in memory or an MMX register.
@@ -2554,8 +2579,10 @@ private:
   }
 
   void SetVectorPart(int32_t Index, VectorPart Part, Ref Value) {
-    VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)] = Value;
-    VectorParts.Valid[Index - FPR0Index] |= 1U << static_cast<uint8_t>(Part);
+    const uint32_t Slot = Index - FPR0Index;
+    VectorParts.Value[Slot][static_cast<size_t>(Part)] = Value;
+    VectorParts.Valid[Slot] |= 1U << static_cast<uint8_t>(Part);
+    VectorParts.AnyValid |= 1U << Slot;
   }
 
   // For PMADDUBSW after it wrote its result
@@ -2581,12 +2608,14 @@ private:
     if (Index < 0) {
       return Compute();
     }
-    auto& Valid = VectorParts.Valid[Index - FPR0Index];
-    auto& Value = VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)];
+    const uint32_t Slot = Index - FPR0Index;
+    auto& Valid = VectorParts.Valid[Slot];
+    auto& Value = VectorParts.Value[Slot][static_cast<size_t>(Part)];
     const uint16_t Bit = 1U << static_cast<uint8_t>(Part);
     if ((Valid & Bit) == 0) {
       Value = Compute();
       Valid |= Bit;
+      VectorParts.AnyValid |= 1U << Slot;
     }
     return Value;
   }
@@ -2621,9 +2650,9 @@ private:
   }
 
   AddressMode SelectAddressModeCached(const AddressMode& A, IR::OpSize GPRSize, bool HostSupportsTSOImm9, bool AtomicTSO, bool Vector,
-                                      IR::OpSize AccessSize) {
+                                      IR::OpSize AccessSize, bool AllowInlineOffset = false) {
     const auto CacheCtx = MakeAddrCacheContext();
-    return SelectAddressMode(this, A, GPRSize, HostSupportsTSOImm9, AtomicTSO, Vector, AccessSize, &CacheCtx);
+    return SelectAddressMode(this, A, GPRSize, HostSupportsTSOImm9, AtomicTSO, Vector, AccessSize, &CacheCtx, AllowInlineOffset);
   }
 
   void InvalidateReg(uint8_t Index) {
@@ -2724,6 +2753,14 @@ private:
   }
 
   Ref LoadGPR(uint8_t Reg) {
+    if (Reg < 16) [[likely]] {
+      const uint64_t Bit = 1ull << Reg;
+      if (!(RegCache.Cached & Bit)) {
+        RegCache.Value[Reg] = _LoadRegister(Reg, RegClass::GPR, GetGPROpSize());
+        RegCache.Cached |= Bit;
+      }
+      return RegCache.Value[Reg];
+    }
     return LoadRegCache(Reg, GPR0Index + Reg, RegClass::GPR, GetGPROpSize());
   }
 
@@ -2740,11 +2777,34 @@ private:
   }
 
   Ref LoadXMMRegister(uint8_t Reg) {
-    return LoadRegCache(Reg, FPR0Index + Reg, RegClass::FPR, GetGuestVectorLength());
+    LOGMAN_THROW_A_FMT(Reg < 16, "valid xmm");
+    const uint8_t Index = FPR0Index + Reg;
+    const uint64_t Bit = 1ull << Index;
+    if (!(RegCache.Cached & Bit)) {
+      RegCache.Value[Index] = _LoadRegister(Reg, RegClass::FPR, GetGuestVectorLength());
+      RegCache.Cached |= Bit;
+    }
+    return RegCache.Value[Index];
   }
 
   Ref LoadDF() {
     return LoadGPR(DFIndex);
+  }
+
+  void StoreGPRDirect(uint8_t GPR, Ref Value) {
+    LOGMAN_THROW_A_FMT(GPR < 16, "valid gpr");
+    LOGMAN_THROW_A_FMT(Value != InvalidNode, "storing valid");
+
+    const uint64_t Bit = 1ull << GPR;
+    RegCache.Value[GPR] = Value;
+    RegCache.Cached |= Bit;
+    RegCache.Written |= Bit;
+    RegCache.LastDefValid |= Bit;
+    RegCache.PrevDef[GPR] = RegCache.LastDef[GPR];
+    RegCache.PrevDefIndex[GPR] = RegCache.LastDefIndex[GPR];
+    RegCache.LastDef[GPR] = Value;
+    RegCache.LastDefIndex[GPR] = RegCache.Index;
+    ++AddrCache.GPRVersion[GPR];
   }
 
   void StoreContext(uint8_t Index, Ref Value) {
@@ -2987,6 +3047,7 @@ private:
 
   // The index mask of PSHUFB for the current block, by log2 of the vector size.
   Ref CachedPSHUFBMask[NamedVectorConstantSizeSlots] {};
+  bool HasCachedPSHUFBMask {false};
 
   // Load and cache a named vector constant.
   Ref LoadAndCacheNamedVectorConstant(IR::OpSize Size, FEXCore::IR::NamedVectorConstant NamedConstant) {
@@ -3042,7 +3103,10 @@ private:
     }
     NumDirtyNamedVectorSlots = 0;
     CachedIndexedNamedVectorConstants.clear();
-    std::fill(std::begin(CachedPSHUFBMask), std::end(CachedPSHUFBMask), nullptr);
+    if (HasCachedPSHUFBMask) [[unlikely]] {
+      std::fill(std::begin(CachedPSHUFBMask), std::end(CachedPSHUFBMask), nullptr);
+      HasCachedPSHUFBMask = false;
+    }
     ClearVectorParts();
   }
 
@@ -3265,7 +3329,8 @@ private:
 
   Ref _LoadMemAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, OpSize Align = OpSize::i8Bit) {
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
-    const auto B = SelectAddressModeCached(A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
+    const auto B =
+      SelectAddressModeCached(A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size, true);
 
     if (AtomicTSO) {
       return _LoadMemTSO(Class, Size, B.Base, B.Index, Align, B.IndexType, B.IndexScale);
@@ -3328,7 +3393,8 @@ private:
 
   Ref _StoreMemAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, Ref Value, OpSize Align = OpSize::i8Bit) {
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
-    const auto B = SelectAddressModeCached(A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
+    const auto B =
+      SelectAddressModeCached(A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size, true);
 
     if (AtomicTSO) {
       return _StoreMemTSO(Class, Size, Value, B.Base, B.Index, Align, B.IndexType, B.IndexScale);

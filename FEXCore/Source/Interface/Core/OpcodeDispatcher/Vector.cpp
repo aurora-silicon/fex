@@ -890,6 +890,7 @@ Ref OpDispatchBuilder::GeneratePSHUFBMask(IR::OpSize SrcSize) {
   Ref& Mask = CachedPSHUFBMask[FEXCore::ilog2(IR::OpSizeToSize(SrcSize))];
   if (!Mask) {
     Mask = _VectorImm(SrcSize, OpSize::i8Bit, MaskImm);
+    HasCachedPSHUFBMask = true;
   }
   return Mask;
 }
