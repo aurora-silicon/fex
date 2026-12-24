@@ -1221,6 +1221,7 @@ public:
         InvalidateCache(Entry, lk);
       }
     }
+    CheckL1IsEmpty();
   }
 
   void ClearCache(const LookupCacheWriteLockToken&);
@@ -1228,13 +1229,36 @@ public:
   void ClearThreadLocalCaches(const LookupCacheWriteLockToken&);
 
   // Clears L1 if there is an L2 cache. The dispatcher copies entries from there to L1 without a lock. So it can have read one right before
-  // another thread invalidated it, and have written it to L1 right after that. Everything else that adds entries to L1 holds a lock that
-  // keeps invalidation away.
-  // Only for the thread that this belongs to. Needs no lock, as other threads only remove entries.
+  // another thread invalidated it, and have written it to L1 right after that. Everything else that adds entries to L1 lists them and holds
+  // a lock that keeps invalidation away.
+  // The thread that this belongs to needs no lock, as other threads only remove entries. Another thread needs CodeInvalidationMutex
+  // exclusively, and this one must not be in translated code. It can come back meanwhile: like after InvalidateCache, it then finds an
+  // entry as it was or not at all.
   void DropUnlockedL1Entries() {
     if (!DisableL2Cache()) {
       ClearL1Table(reinterpret_cast<L1Set*>(L1Pointer), L1PointerMask + 1);
     }
+  }
+
+  // For builds with assertions: finds a new way to add entries to L1 that doesn't list them, or doesn't hold a lock. Without an L2 cache,
+  // there must be none: nothing goes through the whole table then to look for entries that are left, neither when a thread moves to a new
+  // code buffer nor in GiveBackOldCodeBuffers.
+  // For a thread that is still in a retired generation, with CodeInvalidationMutex held exclusively. Large tables are only checked in part,
+  // so this takes less than 0.1 ms.
+  void CheckL1IsEmpty() const {
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    // A thread that hasn't looked up anything yet may not have memory for its table.
+    if (!DisableL2Cache() || CachedCodePages.empty()) {
+      return;
+    }
+    constexpr size_t MaxSets = 32 * 1024;
+    const auto Sets = reinterpret_cast<const L1Set*>(L1Pointer);
+    for (size_t i = 0; i < std::min<size_t>(L1PointerMask + 1, MaxSets); ++i) {
+      for (const auto& Way : Sets[i].Ways) {
+        LOGMAN_THROW_A_FMT(Way.GuestCode == 0, "L1 still has the code for {:#x}, but nothing lists it", Way.GuestCode);
+      }
+    }
+#endif
   }
 
   // Whether this uses so little memory that keeping it for another thread is worth it (see Context::ParkThread), apart from what L1 has

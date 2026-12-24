@@ -16,6 +16,7 @@ enum class FEXUnixLibFunctions : uint32_t {
   EnableAPFLG,
   SetAPFLGControl,
   UnmapFile,
+  ProcessBarrier,
   MAX,
 };
 

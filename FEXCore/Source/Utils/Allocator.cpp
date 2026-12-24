@@ -24,8 +24,10 @@
 #include <cstring>
 #include <fcntl.h>
 #ifndef _WIN32
+#include <linux/membarrier.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/user.h>
 #include <unistd.h>
 #endif
@@ -451,6 +453,12 @@ void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {
     Alloc64->UnlockAfterFork(Thread, Child);
   }
 }
+
+bool ProcessBarrier() {
+  // Does nothing if the process has registered before.
+  return ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0 &&
+         ::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0;
+}
 #else
 
 void VirtualNameNOP(const char*, const void*, size_t) {}
@@ -459,11 +467,15 @@ void VirtualAdviseColdNOP(const void* Ptr, size_t Size) {}
 bool VirtualMadviseDontNeedNOP(const void* Ptr, size_t Size) {
   return false;
 }
+bool ProcessBarrierNOP() {
+  return false;
+}
 
 VirtualNamePtr VirtualName {VirtualNameNOP};
 VirtualTHPPtr VirtualTHPControl {VirtualTHPNOP};
 VirtualAdviseColdPtr VirtualAdviseCold {VirtualAdviseColdNOP};
 VirtualMadviseDontNeedPtr VirtualMadviseDontNeed {VirtualMadviseDontNeedNOP};
+ProcessBarrierPtr ProcessBarrier {ProcessBarrierNOP};
 
 void SetupHooks(size_t PageSize, HookPtrs Ptrs) {
   HostPageSizeBytes = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
@@ -471,6 +483,7 @@ void SetupHooks(size_t PageSize, HookPtrs Ptrs) {
   VirtualTHPControl = Ptrs.VirtualTHPControl ? Ptrs.VirtualTHPControl : VirtualTHPNOP;
   VirtualAdviseCold = Ptrs.VirtualAdviseCold ? Ptrs.VirtualAdviseCold : VirtualAdviseColdNOP;
   VirtualMadviseDontNeed = Ptrs.VirtualMadviseDontNeed ? Ptrs.VirtualMadviseDontNeed : VirtualMadviseDontNeedNOP;
+  ProcessBarrier = Ptrs.ProcessBarrier ? Ptrs.ProcessBarrier : ProcessBarrierNOP;
   SetupAllocatorHooks(VirtualName);
 }
 

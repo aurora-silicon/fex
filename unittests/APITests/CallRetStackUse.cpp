@@ -195,9 +195,9 @@ TEST_CASE("CallRetStackUse - the stack of a thread that waits is emptied once") 
   // Between two syscalls, the thread is in translated code. So each time, the first drop has to empty the stack again.
   CHECK(Results.size() == 3);
   for (const auto& Result : Results) {
-    CHECK(Result.Before == CPUState::CALLRET_LEFT);
+    CHECK(Result.Before == CPUState::CALLRET_OUTSIDE);
     CHECK(Result.First);
-    CHECK(Result.After == CPUState::CALLRET_EMPTY);
+    CHECK(Result.After == (CPUState::CALLRET_OUTSIDE | CPUState::CALLRET_EMPTY));
     CHECK_FALSE(Result.Second);
   }
 

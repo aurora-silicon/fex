@@ -183,6 +183,10 @@ bool VirtualMadviseDontNeed(const void* Ptr, size_t Size) {
   return Call(FEXUnixLibFunctions::Madvise, &Args) == STATUS_SUCCESS;
 }
 
+bool ProcessBarrier() {
+  return SupportsFunction(FEXUnixLibFunctions::ProcessBarrier) && Call(FEXUnixLibFunctions::ProcessBarrier, nullptr) == STATUS_SUCCESS;
+}
+
 void VirtualName(const char* Name, const void* Ptr, size_t Size) {
   if (!SupportsVirtualName || !Available()) {
     return;
