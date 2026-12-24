@@ -71,6 +71,13 @@ foreach(API_TEST ${TESTS})
     TEST_SUFFIX ".${API_TEST}.APITest")
 endforeach()
 
+add_executable(CodeCacheLoad CodeCacheLoad.cpp)
+target_link_libraries(CodeCacheLoad PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
+target_include_directories(CodeCacheLoad PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+catch_discover_tests(CodeCacheLoad
+  TEST_SUFFIX ".CodeCacheLoad.APITest"
+  PROPERTIES TIMEOUT 60)
+
 add_executable(DirectSyscallPassthrough DirectSyscallPassthrough.cpp)
 target_link_libraries(DirectSyscallPassthrough PRIVATE ${LIBS} CommonTools LinuxEmulation Catch2::Catch2WithMain)
 catch_discover_tests(DirectSyscallPassthrough
@@ -195,4 +202,4 @@ add_custom_target(api_tests
 foreach(API_TEST ${TESTS})
   add_dependencies(api_tests ${API_TEST})
 endforeach()
-add_dependencies(api_tests DirectSyscallPassthrough DiskCache WorkQueueThread ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults ParkedThreadFork CallRetStackSignal)
+add_dependencies(api_tests CodeCacheLoad DirectSyscallPassthrough DiskCache WorkQueueThread ThunkDBPrefixes VMATracking ProcMaps XkbCompat Socket32SyscallFaults FDSelectSyscallFaults ParkedThreadFork CallRetStackSignal)
