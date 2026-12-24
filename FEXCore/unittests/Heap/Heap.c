@@ -37,6 +37,11 @@ void HeapKeepPages(int Keep) {
   rpmalloc_initialize(0);
 }
 
+// The heaps of threads that ended stay mapped, but no thread gets one of them any more.
+void HeapUseNew(void) {
+  global_heap_queue = 0;
+}
+
 uint64_t HeapCalls(void) {
   return atomic_load(&Calls);
 }

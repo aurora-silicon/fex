@@ -19,10 +19,12 @@ bool IsFilledWith(const void* Block, size_t Size, uint8_t Value) {
   return std::all_of(Bytes, Bytes + Size, [Value](uint8_t Byte) { return Byte == Value; });
 }
 
-// Runs this in a new thread, as each thread has its own heap. It gets the one of the thread before.
+// Runs this in a new thread, as each thread has its own heap. It's a new one, because blocks and pages that other tests left would change
+// the result.
 template<typename F>
 void InNewThread(bool KeepPages, F&& Func) {
   std::thread([&] {
+    HeapUseNew();
     HeapKeepPages(KeepPages);
     Func();
     HeapReleaseThread();
@@ -141,6 +143,7 @@ TEST_CASE("Kept pages - a thread that ends gives them back") {
   uint32_t Before {}, After {};
   uint64_t Calls {};
   std::thread([&] {
+    HeapUseNew();
     HeapKeepPages(true);
     UseBlock(3'000);
     UseBlock(10'000);
@@ -152,7 +155,11 @@ TEST_CASE("Kept pages - a thread that ends gives them back") {
   CHECK(Before > 0);
   CHECK(Calls == Before);
   // The next thread gets the same heap.
-  InNewThread(true, [&] { After = HeapKeptPages(); });
+  std::thread([&] {
+    HeapKeepPages(true);
+    After = HeapKeptPages();
+    HeapReleaseThread();
+  }).join();
   CHECK(After == 0);
 }
 
