@@ -3373,8 +3373,8 @@
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
         "ldr d2, [x20, #1056]",
-        "frinti d0, d2",
-        "fcvtzs w20, d0",
+        "frinti d2, d2",
+        "fcvtzs w20, d2",
         "str w20, [x4]"
       ]
     },
@@ -3387,8 +3387,8 @@
         "ldrb w20, [x28, #1051]",
         "add x21, x28, x20, lsl #4",
         "ldr d2, [x21, #1056]",
-        "frinti d0, d2",
-        "fcvtzs w21, d0",
+        "frinti d2, d2",
+        "fcvtzs w21, d2",
         "str w21, [x4]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",
@@ -8060,8 +8060,8 @@
         "ldrb w20, [x28, #1051]",
         "add x20, x28, x20, lsl #4",
         "ldr d2, [x20, #1056]",
-        "frinti d0, d2",
-        "fcvtzs x20, d0",
+        "frinti d2, d2",
+        "fcvtzs x20, d2",
         "strh w20, [x4]"
       ]
     },
@@ -8074,8 +8074,8 @@
         "ldrb w20, [x28, #1051]",
         "add x21, x28, x20, lsl #4",
         "ldr d2, [x21, #1056]",
-        "frinti d0, d2",
-        "fcvtzs x21, d0",
+        "frinti d2, d2",
+        "fcvtzs x21, d2",
         "strh w21, [x4]",
         "add w21, w20, #0x1 (1)",
         "and w21, w21, #0x7",

@@ -1801,14 +1801,6 @@
         "DestSize": "ElementSize"
       },
 
-      "GPR = Float_ToGPR_S OpSize:#DestElementSize, OpSize:$SrcElementSize, FPR:$Scalar": {
-        "Desc": ["Moves the scalar element to a GPR with conversion",
-                 "Converts the 32bit or 64bit float to an signed integer",
-                 "Rounding mode determined by host flag's rounding mode"
-                ],
-        "DestSize": "DestElementSize"
-      },
-
       "GPR = Float_ToGPR_ZS OpSize:#DestElementSize, OpSize:$SrcElementSize, FPR:$Scalar": {
         "Desc": ["Moves the scalar element to a GPR with conversion",
                  "Converts the 32bit or 64bit float to an signed integer rounding towards zero (Truncating)"
@@ -3086,13 +3078,6 @@
 
       "FPR = Vector_SToF OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
         "Desc": ["Vector op: Converts signed integer to same size float"],
-        "DestSize": "RegisterSize",
-        "ElementSize": "ElementSize"
-      },
-      "FPR = Vector_FToS OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
-        "Desc": ["Vector op: Converts float to signed integer, rounding towards zero",
-                 "Rounding mode determined by host rounding mode"
-                ],
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },

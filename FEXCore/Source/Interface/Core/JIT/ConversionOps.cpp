@@ -279,34 +279,6 @@ DEF_OP(Vector_FToZS) {
   }
 }
 
-DEF_OP(Vector_FToS) {
-  EnsureAFPActive();
-  const auto Op = IROp->C<IR::IROp_Vector_FToS>();
-  const auto OpSize = IROp->Size;
-
-  const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
-  LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-
-  const auto SubEmitSize = ConvertSubRegSize248(IROp);
-
-  const auto Dst = GetVReg(Node);
-  const auto Vector = GetVReg(Op->Vector);
-
-  if (HostSupportsSVE256 && Is256Bit) {
-    const auto Mask = PRED_TMP_32B;
-    frinti(SubEmitSize, Dst.Z(), Mask.Merging(), Vector.Z());
-    fcvtzs(Dst.Z(), SubEmitSize, Mask.Merging(), Dst.Z(), SubEmitSize);
-  } else {
-    if (OpSize == IR::OpSize::i64Bit) {
-      frinti(SubEmitSize, Dst.D(), Vector.D());
-      fcvtzs(SubEmitSize, Dst.D(), Dst.D());
-    } else {
-      frinti(SubEmitSize, Dst.Q(), Vector.Q());
-      fcvtzs(SubEmitSize, Dst.Q(), Dst.Q());
-    }
-  }
-}
-
 DEF_OP(Vector_FToF) {
   EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_FToF>();
