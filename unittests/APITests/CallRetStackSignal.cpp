@@ -144,4 +144,9 @@ TEST_CASE("CallRetStackSignal - a stack that a signal handler has used isn't emp
   Env.SignalDelegation->UninstallTLSState(ThreadObject);
   TM.DestroyThread(ThreadObject);
 }
+#else
+// Without a test case here, the program has nothing to list, and ctest then runs no test at all.
+TEST_CASE("CallRetStackSignal") {
+  SKIP("Needs an Arm64 host");
+}
 #endif
