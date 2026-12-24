@@ -1759,14 +1759,11 @@ void ContextImpl::RetireOldCodeBuffers() {
     SeverRetiredLinks();
   }
 
-  // 5. Nothing can look these generations up anymore. Any thread still inside one leaves at its next block exit
-  //    (or when it returns from a blocking syscall / signal handler). Tell the kernel to reclaim these pages first
-  //    under memory pressure (MADV_COLD on Linux and via FEXUnixLib::Madvise on Win32/ARM64EC).
-  for (auto& Buffer : Retired) {
-    // Except the one whose blocks are copied out next.
-    if (Buffer != ReuseSource) {
-      Allocator::VirtualAdviseCold(Buffer->GetBufferBase(), Buffer->TotalAllocationSize());
-    }
+  // 5. Nothing can look up or copy the blocks of the last ReuseSource anymore. Any thread still inside leaves at its next block exit (or
+  //    when it returns from a blocking syscall / signal handler). Tell the kernel to reclaim these pages first under memory pressure
+  //    (MADV_COLD on Linux and via FEXUnixLib::Madvise on Win32/ARM64EC), unless GiveBackOldCodeBuffers finds that no thread needs them.
+  if (PrevReuseSource) {
+    Allocator::VirtualAdviseCold(PrevReuseSource->GetBufferBase(), PrevReuseSource->TotalAllocationSize());
   }
 }
 
