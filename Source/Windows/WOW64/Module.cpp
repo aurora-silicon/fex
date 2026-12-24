@@ -867,6 +867,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   auto Thread = GetTLS().ThreadState();
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
 
+  if (Thread && CTX->IsAddressInGivenBackCodeBuffer(Thread, Context->Pc)) {
+    ERROR_AND_DIE_FMT("Thread {:X} is in a code buffer that was given back: pc: {:X}", GetCurrentThreadId(), Context->Pc);
+  }
+
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
 

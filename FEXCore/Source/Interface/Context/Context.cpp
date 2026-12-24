@@ -56,6 +56,11 @@ bool FEXCore::Context::ContextImpl::IsAddressInCodeBuffer(FEXCore::Core::Interna
   return Thread->CPUBackend->IsAddressInCodeBuffer(Address) || CodeCache.IsAddressInMappedCodeBuffer(Address);
 }
 
+bool FEXCore::Context::ContextImpl::IsAddressInGivenBackCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const {
+  const auto Buffer = Thread->CPUBackend->FindCodeBuffer(Address);
+  return Buffer && Buffer->GivenBack;
+}
+
 bool FEXCore::Context::ContextImpl::RequiresRelocatableConstants() const {
   // Support relocation when generating a cache or when generating reference code for validation
   return CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHEVALIDATION() || DiskCache.IsWritingDiskCache();

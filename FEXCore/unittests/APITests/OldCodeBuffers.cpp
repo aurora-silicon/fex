@@ -251,6 +251,10 @@ TEST_CASE("OldCodeBuffers - a buffer keeps its memory while something can need i
     REQUIRE((!(Use & CPUState::CALLRET_EMPTY) || Stack[8] == 0));
   }
 
+  const auto Address = reinterpret_cast<uintptr_t>(Base) + 0x1000;
+  CHECK(E.CTX->IsAddressInCodeBuffer(Thread, Address));
+  CHECK(!E.CTX->IsAddressInGivenBackCodeBuffer(Thread, Address));
+
   // The next time, nothing needs it any more.
   Use = CPUState::CALLRET_OUTSIDE;
   Frame->SignalHandlerRefCounter = 0;
@@ -259,6 +263,8 @@ TEST_CASE("OldCodeBuffers - a buffer keeps its memory while something can need i
   E.Replace();
   CHECK(IsMapped(Base));
   CHECK(ResidentSize(Base) == 0);
+  CHECK(E.CTX->IsAddressInCodeBuffer(Thread, Address));
+  CHECK(E.CTX->IsAddressInGivenBackCodeBuffer(Thread, Address));
 }
 
 TEST_CASE("OldCodeBuffers - a thread that comes back at any point finds nothing or keeps the memory") {

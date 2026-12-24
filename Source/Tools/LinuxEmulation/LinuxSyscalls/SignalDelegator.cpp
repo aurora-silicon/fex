@@ -777,6 +777,11 @@ bool SignalDelegator::HandleSIGILL(FEXCore::Core::InternalThreadState* Thread, i
     return true;
   }
 
+  if (CTX->IsAddressInGivenBackCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext))) {
+    ERROR_AND_DIE_FMT("Thread {} is in a code buffer that was given back: pc: {:X}", FHU::Syscalls::gettid(),
+                      ArchHelpers::Context::GetPc(ucontext));
+  }
+
   const auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
   if (Fault.FaultToTopAndGeneratedException && Fault.Signal == FEXCore::Core::FAULT_SIGFPE &&
       !IsAsyncSignal(static_cast<const siginfo_t*>(info), Signal)) {

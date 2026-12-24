@@ -1778,6 +1778,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     return true;
   }
 
+  if (CTX->IsAddressInGivenBackCodeBuffer(Thread, NativeContext->Pc)) {
+    ERROR_AND_DIE_FMT("Thread {:X} is in a code buffer that was given back: pc: {:X}", GetCurrentThreadId(), NativeContext->Pc);
+  }
+
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
 
