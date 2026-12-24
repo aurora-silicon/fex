@@ -1479,7 +1479,7 @@
       ]
     },
     "fldenv [rax]": {
-      "ExpectedInstructionCount": 30,
+      "ExpectedInstructionCount": 33,
       "Comment": [
         "0xd9 !11b /4"
       ],
@@ -1490,7 +1490,10 @@
         "rbit w1, w23",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbz x2, #+0x8",
         "msr fpcr, x0",
         "strh w20, [x28, #1200]",
         "ubfx w20, w21, #11, #3",
@@ -1517,7 +1520,7 @@
       ]
     },
     "fldcw [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "0xd9 !11b /5"
       ],
@@ -1527,7 +1530,10 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbz x2, #+0x8",
         "msr fpcr, x0",
         "strh w20, [x28, #1200]"
       ]
@@ -4015,7 +4021,7 @@
       ]
     },
     "fninit": {
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 19,
       "Comment": [
         "0xdb 11b 0xe3 /4"
       ],
@@ -4024,7 +4030,10 @@
         "rbit w1, w20",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbz x2, #+0x8",
         "msr fpcr, x0",
         "mov w20, #0x37f",
         "strh w20, [x28, #1200]",
@@ -5350,7 +5359,7 @@
       ]
     },
     "frstor [rax]": {
-      "ExpectedInstructionCount": 140,
+      "ExpectedInstructionCount": 143,
       "Comment": [
         "0xdd !11b /4"
       ],
@@ -5360,7 +5369,10 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbz x2, #+0x8",
         "msr fpcr, x0",
         "strh w20, [x28, #1200]",
         "ldr w20, [x4, #4]",
@@ -5498,7 +5510,7 @@
       ]
     },
     "fnsave [rax]": {
-      "ExpectedInstructionCount": 141,
+      "ExpectedInstructionCount": 144,
       "Comment": [
         "0xdd !11b /6"
       ],
@@ -5632,7 +5644,10 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbz x2, #+0x8",
         "msr fpcr, x0",
         "mov w20, #0x37f",
         "strh w20, [x28, #1200]",

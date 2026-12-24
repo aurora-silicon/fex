@@ -1338,7 +1338,7 @@
       ]
     },
     "fxrstor [rax]": {
-      "ExpectedInstructionCount": 109,
+      "ExpectedInstructionCount": 112,
       "Comment": "GROUP15 0x0F 0xAE /1",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -1428,8 +1428,11 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x21, #22, #3",
         "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbz x2, #+0x8",
         "msr fpcr, x0",
         "mov v31.16b, v3.16b",
         "mov v30.16b, v2.16b",
@@ -1467,7 +1470,7 @@
       ]
     },
     "ldmxcsr [rax]": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 13,
       "Comment": "GROUP15 0x0F 0xAE /2",
       "ExpectedArm64ASM": [
         "ldr w20, [x4]",
@@ -1477,8 +1480,11 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x21, #22, #3",
         "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbz x2, #+0x8",
         "msr fpcr, x0"
       ]
     },
@@ -1735,7 +1741,7 @@
       ]
     },
     "xrstor [rax]": {
-      "ExpectedInstructionCount": 184,
+      "ExpectedInstructionCount": 187,
       "Comment": "GROUP15 0x0F 0xAE /5",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -1909,7 +1915,7 @@
         "ldr x20, [x4, #512]",
         "ubfx x20, x20, #1, #2",
         "cbnz x20, #+0x8",
-        "b #+0x30",
+        "b #+0x3c",
         "ldr w20, [x4, #24]",
         "and w20, w20, #0xffff",
         "str w20, [x28, #972]",
@@ -1917,8 +1923,11 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x21, #22, #3",
         "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbz x2, #+0x8",
         "msr fpcr, x0",
         "b #+0x4",
         "add sp, sp, #0x20 (32)"

@@ -122,6 +122,7 @@ DEF_OP(SetRoundingMode) {
   lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 30);
 
   mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+  mov(ARMEmitter::Size::i64Bit, TMP3, TMP1);
 
   if (Op->SetDAZ) {
     // Only MXCSR updates carry FTZ (FPCR.FZ) and DAZ (FPCR.FIZ); x87 control word
@@ -145,8 +146,12 @@ DEF_OP(SetRoundingMode) {
     bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 22, 2);
   }
 
-  // Now save the new FPCR
+  // Now save the new FPCR. Writing it is expensive even when unchanged, so skip that. The host flags hold guest flags here.
+  ARMEmitter::ForwardLabel Unchanged;
+  eor(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Unchanged);
   msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+  (void)Bind(&Unchanged);
 }
 
 DEF_OP(PushRoundingMode) {
