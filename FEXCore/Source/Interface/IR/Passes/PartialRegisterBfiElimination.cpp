@@ -20,6 +20,7 @@ $end_info$
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstring>
 
 namespace FEXCore::IR {
 
@@ -224,36 +225,51 @@ constexpr bool IsNonBarrierOp(IROps Op) {
 }
 
 // What FindWork asks about every op, so that it only has to look closer at a few.
-enum OpTrait : uint8_t {
+enum OpTrait : uint16_t {
   // Ends the region in which writes of static registers can go away.
   TRAIT_BARRIER = 1U << 0,
   // Has to stay even if nothing uses the result, with its operands.
   TRAIT_SIDE_EFFECTS = 1U << 1,
   // Can go away if nothing uses the result.
   TRAIT_PURE = 1U << 2,
-  // Loads or stores a static register.
-  TRAIT_SRA = 1U << 3,
+  // Loads a static register (OP_LOADREGISTER).
+  TRAIT_SRA_LOAD = 1U << 3,
+  // Stores a static register (OP_STOREREGISTER).
+  TRAIT_SRA_STORE = 1U << 4,
   // The rewrite patterns start at these ops, or at the store of a Bfi.
-  TRAIT_PATTERN = 1U << 4,
+  TRAIT_PATTERN = 1U << 5,
   // ComputeArgDemand has a case for it. For all others, every bit of the operands counts as needed.
-  TRAIT_DEMAND = 1U << 5,
+  TRAIT_DEMAND = 1U << 6,
+  // FindWork may read Needed[ID] for this op (produces a dest value).
+  TRAIT_NEEDS_ID = 1U << 7,
+  // Bits [10:8]: IR::GetRAArgs(Op).
+  TRAIT_ARGS_SHIFT = 8U,
+  TRAIT_ARGS_MASK = 7U << 8U,
+  // Zero-arg non-barrier, non-pure, non-pattern, non-SRA op (complete no-op in FindWork).
+  TRAIT_SKIP = 1U << 11,
+  // Zero-arg barrier, non-pure, non-pattern, non-SRA op (only resets Overwritten in FindWork).
+  TRAIT_BARRIER_ONLY = 1U << 12,
 };
 
 constexpr auto OpTraits = [] {
-  std::array<uint8_t, OP_LAST + 1> Ret {};
+  std::array<uint16_t, OP_LAST + 1> Ret {};
   for (size_t Op = 0; Op < Ret.size(); ++Op) {
+    uint16_t T = static_cast<uint16_t>(IR::IRRAArgs[Op] << TRAIT_ARGS_SHIFT);
     if (!IsNonBarrierOp(IROps(Op))) {
-      Ret[Op] |= TRAIT_BARRIER;
+      T |= TRAIT_BARRIER;
     }
     if (IR::HasSideEffects_[Op] || IR::KeepUnused_[Op]) {
-      Ret[Op] |= TRAIT_SIDE_EFFECTS;
+      T |= TRAIT_SIDE_EFFECTS;
     } else if (IR::IRDest[Op] && Op != OP_INLINECONSTANT && Op != OP_INLINEENTRYPOINTOFFSET) {
-      Ret[Op] |= TRAIT_PURE;
+      T |= TRAIT_PURE;
     }
+    if (IR::IRDest[Op] && Op != OP_INLINECONSTANT && Op != OP_INLINEENTRYPOINTOFFSET && Op != OP_STOREREGISTER) {
+      T |= TRAIT_NEEDS_ID;
+    }
+    Ret[Op] = T;
   }
-  for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER}) {
-    Ret[Op] |= TRAIT_SRA;
-  }
+  Ret[OP_LOADREGISTER] |= TRAIT_SRA_LOAD;
+  Ret[OP_STOREREGISTER] |= TRAIT_SRA_STORE;
   for (auto Op : {OP_BFI, OP_BFXIL, OP_BFE, OP_SBFE, OP_AND}) {
     Ret[Op] |= TRAIT_PATTERN;
   }
@@ -265,6 +281,17 @@ constexpr auto OpTraits = [] {
                   OP_STORECONTEXT, OP_NZCVSELECT,  OP_SELECT,       OP_PARITY,       OP_ADDNZCV,      OP_SUBNZCV,   OP_TESTNZ,
                   OP_TESTZ,        OP_SETSMALLNZV, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS, OP_STOREMEM,  OP_STOREMEMTSO}) {
     Ret[Op] |= TRAIT_DEMAND;
+  }
+  for (size_t Op = 0; Op < Ret.size(); ++Op) {
+    const uint16_t T = Ret[Op];
+    const uint32_t NumArgs = (T & TRAIT_ARGS_MASK) >> TRAIT_ARGS_SHIFT;
+    if (NumArgs == 0 && !(T & (TRAIT_PURE | TRAIT_PATTERN | TRAIT_SRA_LOAD | TRAIT_SRA_STORE))) {
+      if (T & TRAIT_BARRIER) {
+        Ret[Op] |= TRAIT_BARRIER_ONLY;
+      } else {
+        Ret[Op] |= TRAIT_SKIP;
+      }
+    }
   }
   return Ret;
 }();
@@ -860,6 +887,17 @@ struct UseEntry {
   uint8_t ArgIdx {};
 };
 
+struct UseLink {
+  int32_t UserIdx {};
+  int32_t Next {};
+  uint8_t ArgIdx {};
+};
+
+struct ReaderLink {
+  int32_t LoadIdx {};
+  int32_t Next {};
+};
+
 enum class BypassAdjust : uint8_t {
   None,
   BfeLsb,
@@ -903,8 +941,11 @@ private:
   // Per-block SRA StoreRegister/LoadRegister tracking within barrier-free regions.
   fextl::vector<int32_t> OverwrittenByStoreIdx;
   fextl::vector<int32_t> PrevStoreIdx;
-  fextl::vector<fextl::vector<int32_t>> StoreReaders;
-  fextl::vector<fextl::vector<UseEntry>> UsesOf;
+  fextl::vector<int32_t> StoreReaderHead;
+  fextl::vector<ReaderLink> StoreReaderLinks;
+  fextl::vector<int32_t> UsesHead;
+  fextl::vector<UseLink> UseLinks;
+  fextl::vector<UseEntry> LiveUses;
   fextl::vector<PlannedBypass> ScratchPlan;
 
   int32_t LookupIdx(uint32_t ID) const {
@@ -936,7 +977,7 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
   auto First = View.at(Block->Begin);
   while (true) {
     const auto [CodeNode, IROp] = First();
-    const uint8_t Traits = OpTraits[IROp->Op];
+    const uint16_t Traits = OpTraits[IROp->Op];
     if ((Traits & TRAIT_PATTERN) && IsCandidate(IROp)) {
       break;
     }
@@ -948,6 +989,26 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
   }
 
   uint64_t* const Needed = NeededBits.data();
+  uint32_t MinDirty = UINT32_MAX;
+  uint32_t MaxDirty = 0;
+
+  auto MarkNeeded = [&](uint32_t ID, uint64_t Bits) {
+    Needed[ID] |= Bits;
+    MinDirty = std::min(MinDirty, ID);
+    MaxDirty = std::max(MaxDirty, ID);
+  };
+  auto SetNeededAll = [&](uint32_t ID) {
+    Needed[ID] = ~0ULL;
+    MinDirty = std::min(MinDirty, ID);
+    MaxDirty = std::max(MaxDirty, ID);
+  };
+  auto Finish = [&](BlockWork Res) -> BlockWork {
+    if (MinDirty <= MaxDirty) {
+      std::memset(Needed + MinDirty, 0, static_cast<size_t>(MaxDirty - MinDirty + 1U) * sizeof(uint64_t));
+    }
+    return Res;
+  };
+
   // The static registers that a later store in the same region overwrites, and what is needed of them before that. All bits of the other
   // registers are needed.
   uint32_t Overwritten = 0;
@@ -955,48 +1016,201 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
 
   for (auto It = Last;; --It) {
     const auto [CodeNode, IROp] = It();
-    const uint8_t Traits = OpTraits[IROp->Op];
-    const uint64_t Need = Needed[View.GetID(CodeNode).Value];
+    const uint16_t Traits = OpTraits[IROp->Op];
 
-    if ((Traits & TRAIT_PURE) && CodeNode->GetUses() == 0) {
-      HasDeadCode = true;
-    } else if ((Traits & TRAIT_PATTERN) && MayRewrite(View, IROp, Need)) {
-      return BlockWork::Rewrite;
-    }
-
-    uint32_t Reg = 0;
-    if ((Traits & TRAIT_SRA) && IsSRAGPRStore(CodeNode, IROp, Reg)) {
-      const uint32_t RegBit = 1U << Reg;
-      const OrderedNodeWrapper Value = IROp->Args[0];
-      if (!(Overwritten & RegBit)) {
-        Needed[Value.ID().Value] = ~0ULL;
-      } else if (IsValidBfi(View.GetOp<IROp_Header>(Value))) {
-        // Pattern 1
-        return BlockWork::Rewrite;
-      } else {
-        Needed[Value.ID().Value] |= NeededOfReg[Reg];
-      }
-      Overwritten |= RegBit;
-      NeededOfReg[Reg] = 0ULL;
-    } else if ((Traits & TRAIT_SRA) && IsSRAGPRLoad(IROp, Reg)) {
-      // This only matters if the register is in Overwritten. If not, then the store before this doesn't look at it.
-      NeededOfReg[Reg] |= Need;
-    } else if ((Traits & TRAIT_SIDE_EFFECTS) || Need != 0ULL) {
-      const uint8_t NumArgs = IR::GetRAArgs(IROp->Op);
-      for (uint8_t a = 0; a < NumArgs; ++a) {
-        const OrderedNodeWrapper Arg = IROp->Args[a];
-        if (Arg.IsInvalid()) {
-          continue;
-        }
-        Needed[Arg.ID().Value] |= (Traits & TRAIT_DEMAND) ? ComputeArgDemand(View, IROp, a, Need) : ~0ULL;
-      }
-    }
-
-    if (Traits & TRAIT_BARRIER) {
+    if (Traits & TRAIT_SKIP) {
+      // No-op in backward scan (e.g. InlineConstant, InvalidateFlags).
+    } else if (Traits & TRAIT_BARRIER_ONLY) {
       Overwritten = 0;
+    } else if (Traits & TRAIT_SRA_STORE) {
+      uint32_t Reg = 0;
+      const OrderedNodeWrapper Value = IROp->Args[0];
+      if (IsSRAGPRStore(CodeNode, IROp, Reg)) {
+        const uint32_t RegBit = 1U << Reg;
+        if (!(Overwritten & RegBit)) {
+          SetNeededAll(Value.ID().Value);
+        } else if (IsValidBfi(View.GetOp<IROp_Header>(Value))) {
+          // Pattern 1
+          return Finish(BlockWork::Rewrite);
+        } else if (const uint64_t RegNeed = NeededOfReg[Reg]; RegNeed != 0ULL) {
+          MarkNeeded(Value.ID().Value, RegNeed);
+        }
+        Overwritten |= RegBit;
+        NeededOfReg[Reg] = 0ULL;
+      } else if (!Value.IsInvalid()) {
+        SetNeededAll(Value.ID().Value);
+      }
+    } else if (Traits & TRAIT_SRA_LOAD) {
+      if (CodeNode->GetUses() == 0) {
+        HasDeadCode = true;
+      } else if (Overwritten != 0) {
+        const auto* LoadOp = IROp->C<IROp_LoadRegister>();
+        if (LoadOp->Reg < MaxSRAGPRs && (Overwritten & (1U << LoadOp->Reg)) &&
+            (LoadOp->Class == RegClass::GPR || LoadOp->Class == RegClass::GPRFixed)) {
+          NeededOfReg[LoadOp->Reg] |= Needed[View.GetID(CodeNode).Value];
+        }
+      }
+    } else {
+      const uint64_t Need = (Traits & TRAIT_NEEDS_ID) ? Needed[View.GetID(CodeNode).Value] : 0ULL;
+
+      if ((Traits & TRAIT_PURE) && CodeNode->GetUses() == 0) {
+        HasDeadCode = true;
+      } else if ((Traits & TRAIT_PATTERN) && MayRewrite(View, IROp, Need)) {
+        return Finish(BlockWork::Rewrite);
+      }
+
+      if ((Traits & TRAIT_SIDE_EFFECTS) || Need != 0ULL) {
+        const uint32_t NumArgs = (Traits & TRAIT_ARGS_MASK) >> TRAIT_ARGS_SHIFT;
+        if (!(Traits & TRAIT_DEMAND)) {
+          for (uint32_t a = 0; a < NumArgs; ++a) {
+            const OrderedNodeWrapper Arg = IROp->Args[a];
+            if (!Arg.IsInvalid()) {
+              SetNeededAll(Arg.ID().Value);
+            }
+          }
+        } else {
+          const OpSize EmitOpSize = (IROp->Size >= OpSize::i32Bit && IROp->Size <= OpSize::i64Bit) ? IROp->Size : OpSize::i32Bit;
+          const uint64_t EmitMask = SizeMask(EmitOpSize);
+          switch (IROp->Op) {
+          case OP_COPY: {
+            const OrderedNodeWrapper Arg = IROp->Args[0];
+            if (!Arg.IsInvalid() && Need != 0ULL) {
+              MarkNeeded(Arg.ID().Value, Need);
+            }
+            break;
+          }
+          case OP_XOR:
+          case OP_NOT:
+          case OP_NZCVSELECT: {
+            const uint64_t D = Need & EmitMask;
+            if (D != 0ULL) {
+              for (uint32_t a = 0; a < NumArgs; ++a) {
+                const OrderedNodeWrapper Arg = IROp->Args[a];
+                if (!Arg.IsInvalid()) {
+                  MarkNeeded(Arg.ID().Value, D);
+                }
+              }
+            }
+            break;
+          }
+          case OP_ADD:
+          case OP_SUB:
+          case OP_MUL:
+          case OP_UMUL:
+          case OP_NEG: {
+            const uint64_t Masked = Need & EmitMask;
+            const uint64_t D = (Masked == ~0ULL) ? ~0ULL : LowBitsClosure(Masked);
+            if (D != 0ULL) {
+              for (uint32_t a = 0; a < NumArgs; ++a) {
+                const OrderedNodeWrapper Arg = IROp->Args[a];
+                if (!Arg.IsInvalid()) {
+                  MarkNeeded(Arg.ID().Value, D);
+                }
+              }
+            }
+            break;
+          }
+          case OP_ADDNZCV:
+          case OP_SUBNZCV:
+          case OP_TESTNZ:
+          case OP_TESTZ: {
+            const uint64_t D = SizeMask(IROp->Size);
+            for (uint32_t a = 0; a < NumArgs; ++a) {
+              const OrderedNodeWrapper Arg = IROp->Args[a];
+              if (!Arg.IsInvalid()) {
+                MarkNeeded(Arg.ID().Value, D);
+              }
+            }
+            break;
+          }
+          case OP_ADDWITHFLAGS:
+          case OP_SUBWITHFLAGS: {
+            for (uint32_t a = 0; a < NumArgs; ++a) {
+              const OrderedNodeWrapper Arg = IROp->Args[a];
+              if (!Arg.IsInvalid()) {
+                MarkNeeded(Arg.ID().Value, EmitMask);
+              }
+            }
+            break;
+          }
+          case OP_STOREMEM:
+          case OP_STOREMEMTSO: {
+            const RegClass Class =
+              (IROp->Op == OP_STOREMEM) ? IROp->C<IROp_StoreMem>()->Class : IROp->C<IROp_StoreMemTSO>()->Class;
+            const uint64_t ValDemand = (Class == RegClass::GPR) ? SizeMask(IROp->Size) : ~0ULL;
+            if (!IROp->Args[0].IsInvalid()) {
+              MarkNeeded(IROp->Args[0].ID().Value, ValDemand);
+            }
+            for (uint32_t a = 1; a < NumArgs; ++a) {
+              const OrderedNodeWrapper Arg = IROp->Args[a];
+              if (!Arg.IsInvalid()) {
+                SetNeededAll(Arg.ID().Value);
+              }
+            }
+            break;
+          }
+          case OP_STORECONTEXT: {
+            if (!IROp->Args[0].IsInvalid()) {
+              const uint64_t D = (IROp->C<IROp_StoreContext>()->Class == RegClass::GPR) ? SizeMask(IROp->Size) : ~0ULL;
+              MarkNeeded(IROp->Args[0].ID().Value, D);
+            }
+            break;
+          }
+          case OP_BFE: {
+            const auto* Bfe = IROp->C<IROp_Bfe>();
+            const uint64_t D = (Bfe->Width == 0 || static_cast<unsigned>(Bfe->lsb) + Bfe->Width > 64) ?
+                                 ~0ULL :
+                                 ((Need & FieldMask(Bfe->Width, 0)) << Bfe->lsb);
+            if (D != 0ULL && !IROp->Args[0].IsInvalid()) {
+              MarkNeeded(IROp->Args[0].ID().Value, D);
+            }
+            break;
+          }
+          case OP_BFI: {
+            if (!IsValidBfi(IROp)) {
+              for (uint32_t a = 0; a < NumArgs; ++a) {
+                if (!IROp->Args[a].IsInvalid()) {
+                  SetNeededAll(IROp->Args[a].ID().Value);
+                }
+              }
+            } else {
+              const auto* Bfi = IROp->C<IROp_Bfi>();
+              const uint64_t MaskedOut = Need & SizeMask(IROp->Size);
+              const uint64_t FM = FieldMask(Bfi->Width, Bfi->lsb);
+              const uint64_t DestD = MaskedOut & ~FM;
+              const uint64_t SrcD = (MaskedOut & FM) >> Bfi->lsb;
+              if (DestD != 0ULL && !IROp->Args[IROp_Bfi::Dest_Index].IsInvalid()) {
+                MarkNeeded(IROp->Args[IROp_Bfi::Dest_Index].ID().Value, DestD);
+              }
+              if (SrcD != 0ULL && !IROp->Args[IROp_Bfi::Src_Index].IsInvalid()) {
+                MarkNeeded(IROp->Args[IROp_Bfi::Src_Index].ID().Value, SrcD);
+              }
+            }
+            break;
+          }
+          default: {
+            for (uint32_t a = 0; a < NumArgs; ++a) {
+              const OrderedNodeWrapper Arg = IROp->Args[a];
+              if (Arg.IsInvalid()) {
+                continue;
+              }
+              if (const uint64_t D = ComputeArgDemand(View, IROp, static_cast<uint8_t>(a), Need); D != 0ULL) {
+                MarkNeeded(Arg.ID().Value, D);
+              }
+            }
+            break;
+          }
+          }
+        }
+      }
+
+      if (Traits & TRAIT_BARRIER) {
+        Overwritten = 0;
+      }
     }
+
     if (It == First) {
-      return HasDeadCode ? BlockWork::DeadCode : BlockWork::Nothing;
+      return Finish(HasDeadCode ? BlockWork::DeadCode : BlockWork::Nothing);
     }
   }
 }
@@ -1010,15 +1224,34 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     return;
   }
 
-  if (NodeToIdx.size() < SSACount) {
-    NodeToIdx.resize(SSACount, -1);
-    NodeToIdxGen.resize(SSACount, 0);
+  const auto* Header = CurrentIR.GetHeader();
+#if !defined(ASSERTIONS_ENABLED) || !ASSERTIONS_ENABLED
+  if (!Header->HasPartialRegCandidate) {
+    return;
   }
+#endif
 
-  NeededBits.assign(SSACount, 0ULL);
+  bool SizedNeeded = false;
+  bool SizedRewriteScratch = false;
 
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+    const uint8_t PartialFlags = BlockHeader->C<IROp_CodeBlock>()->PartialRegFlags;
+    const bool SkipByDFE = !Header->HasPartialRegCandidate || ((PartialFlags & 0x80U) && !(PartialFlags & 0x01U));
+#if !defined(ASSERTIONS_ENABLED) || !ASSERTIONS_ENABLED
+    if (SkipByDFE) {
+      continue;
+    }
+#endif
+
+    if (!SizedNeeded) {
+      if (NeededBits.size() < SSACount) {
+        NeededBits.resize(SSACount, 0ULL);
+      }
+      SizedNeeded = true;
+    }
+
     const BlockWork Work = FindWork(CurrentIR, BlockNode);
+    LOGMAN_THROW_A_FMT(!SkipByDFE || Work == BlockWork::NoCandidate, "DFE missed a PartialRegisterBfiElimination candidate");
     if (Work == BlockWork::NoCandidate) {
       continue;
     }
@@ -1032,6 +1265,14 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       continue;
     }
 #endif
+
+    if (!SizedRewriteScratch) {
+      if (NodeToIdx.size() < SSACount) {
+        NodeToIdx.resize(SSACount, -1);
+        NodeToIdxGen.resize(SSACount, 0);
+      }
+      SizedRewriteScratch = true;
+    }
 
     Insts.clear();
     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
@@ -1052,21 +1293,23 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     Demanded.assign(M, 0ULL);
     OverwrittenByStoreIdx.assign(M, -1);
     PrevStoreIdx.assign(M, -1);
-    if (StoreReaders.size() < static_cast<size_t>(M)) {
-      StoreReaders.resize(M);
-    }
-    if (UsesOf.size() < static_cast<size_t>(M)) {
-      UsesOf.resize(M);
-    }
+    StoreReaderHead.assign(M, -1);
+    StoreReaderLinks.clear();
+    UsesHead.assign(M, -1);
+    UseLinks.clear();
     for (int32_t i = 0; i < M; ++i) {
-      StoreReaders[i].clear();
-      UsesOf[i].clear();
       const uint32_t ID = Insts[i].ID;
       if (ID < NodeToIdx.size()) {
         NodeToIdx[ID] = i;
         NodeToIdxGen[ID] = CurrentGen;
       }
     }
+
+    auto AddUseLink = [&](int32_t TargetIdx, int32_t UserIdx, uint8_t ArgIdx) {
+      const int32_t LinkIdx = static_cast<int32_t>(UseLinks.size());
+      UseLinks.push_back(UseLink {.UserIdx = UserIdx, .Next = UsesHead[TargetIdx], .ArgIdx = ArgIdx});
+      UsesHead[TargetIdx] = LinkIdx;
+    };
 
     // Phase 1: Forward scan to build barrier-free region StoreRegister/LoadRegister
     // def-use chains and per-node SSA use lists.
@@ -1076,32 +1319,43 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     for (int32_t i = 0; i < M; ++i) {
       const auto& Inst = Insts[i];
       const IROp_Header* Op = Inst.Op;
+      const uint16_t Traits = OpTraits[Op->Op];
+
+      if (Traits & TRAIT_SKIP) {
+        continue;
+      }
+      if (Traits & TRAIT_BARRIER_ONLY) {
+        ActiveStore.fill(-1);
+        continue;
+      }
 
       // Record explicit SSA uses for every op in the block.
-      const uint8_t NumArgs = IR::GetRAArgs(Op->Op);
-      for (uint8_t a = 0; a < NumArgs; ++a) {
+      const uint32_t NumArgs = (Traits & TRAIT_ARGS_MASK) >> TRAIT_ARGS_SHIFT;
+      for (uint32_t a = 0; a < NumArgs; ++a) {
         const OrderedNodeWrapper Arg = Op->Args[a];
         if (Arg.IsInvalid() || Arg.IsImmediate()) {
           continue;
         }
         const int32_t ArgIdx = LookupIdx(Arg.ID().Value);
         if (ArgIdx >= 0) {
-          UsesOf[ArgIdx].push_back(UseEntry {.UserIdx = i, .ArgIdx = a});
+          AddUseLink(ArgIdx, i, static_cast<uint8_t>(a));
         }
       }
 
       uint32_t Reg = 0;
-      if (IsSRAGPRLoad(Op, Reg)) {
+      if ((Traits & TRAIT_SRA_LOAD) && IsSRAGPRLoad(Op, Reg)) {
         if (ActiveStore[Reg] >= 0) {
-          StoreReaders[ActiveStore[Reg]].push_back(i);
+          const int32_t LinkIdx = static_cast<int32_t>(StoreReaderLinks.size());
+          StoreReaderLinks.push_back(ReaderLink {.LoadIdx = i, .Next = StoreReaderHead[ActiveStore[Reg]]});
+          StoreReaderHead[ActiveStore[Reg]] = LinkIdx;
         }
-      } else if (IsSRAGPRStore(Inst.Node, Op, Reg)) {
+      } else if ((Traits & TRAIT_SRA_STORE) && IsSRAGPRStore(Inst.Node, Op, Reg)) {
         if (ActiveStore[Reg] >= 0) {
           OverwrittenByStoreIdx[ActiveStore[Reg]] = i;
           PrevStoreIdx[i] = ActiveStore[Reg];
         }
         ActiveStore[Reg] = i;
-      } else if (!IsNonBarrierOp(Op->Op)) {
+      } else if (Traits & TRAIT_BARRIER) {
         // Barrier: break all StoreRegister chains so guest GPR state stays exact
         // at every faulting op, GuestOpcode, or control-flow transfer.
         ActiveStore.fill(-1);
@@ -1115,9 +1369,18 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     for (int32_t i = M - 1; i >= 0; --i) {
       const auto& Inst = Insts[i];
       const IROp_Header* Op = Inst.Op;
+      const uint16_t Traits = OpTraits[Op->Op];
+
+      if (Traits & TRAIT_SKIP) {
+        continue;
+      }
+      if (Traits & TRAIT_BARRIER_ONLY) {
+        DemandedReg.fill(~0ULL);
+        continue;
+      }
 
       uint32_t Reg = 0;
-      if (IsSRAGPRStore(Inst.Node, Op, Reg)) {
+      if ((Traits & TRAIT_SRA_STORE) && IsSRAGPRStore(Inst.Node, Op, Reg)) {
         const uint64_t Need = DemandedReg[Reg];
         Demanded[i] = Need;
         const OrderedNodeWrapper Val = Op->Args[0];
@@ -1131,33 +1394,29 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         continue;
       }
 
-      if (IsSRAGPRLoad(Op, Reg)) {
+      if ((Traits & TRAIT_SRA_LOAD) && IsSRAGPRLoad(Op, Reg)) {
         DemandedReg[Reg] |= Demanded[i];
         continue;
       }
 
-      const bool NonBarrier = IsNonBarrierOp(Op->Op);
-      const bool SideEffects = OpTraits[Op->Op] & TRAIT_SIDE_EFFECTS;
-      const uint8_t NumArgs = IR::GetRAArgs(Op->Op);
-
-      for (uint8_t a = 0; a < NumArgs; ++a) {
-        const OrderedNodeWrapper Arg = Op->Args[a];
-        if (Arg.IsInvalid() || Arg.IsImmediate()) {
-          continue;
+      const uint64_t Need = Demanded[i];
+      if ((Traits & TRAIT_SIDE_EFFECTS) || Need != 0ULL) {
+        const uint32_t NumArgs = (Traits & TRAIT_ARGS_MASK) >> TRAIT_ARGS_SHIFT;
+        for (uint32_t a = 0; a < NumArgs; ++a) {
+          const OrderedNodeWrapper Arg = Op->Args[a];
+          if (Arg.IsInvalid() || Arg.IsImmediate()) {
+            continue;
+          }
+          const int32_t ArgIdx = LookupIdx(Arg.ID().Value);
+          if (ArgIdx < 0) {
+            continue;
+          }
+          const uint64_t ArgDemand = (Traits & TRAIT_DEMAND) ? ComputeArgDemand(CurrentIR, Op, static_cast<uint8_t>(a), Need) : ~0ULL;
+          Demanded[ArgIdx] |= ArgDemand;
         }
-        const int32_t ArgIdx = LookupIdx(Arg.ID().Value);
-        if (ArgIdx < 0) {
-          continue;
-        }
-        if (!SideEffects && Demanded[i] == 0ULL) {
-          continue;
-        }
-        const uint64_t ArgDemand = ComputeArgDemand(CurrentIR, Op, a, Demanded[i]);
-        LOGMAN_THROW_A_FMT((OpTraits[Op->Op] & TRAIT_DEMAND) || ArgDemand == ~0ULL, "{} needs TRAIT_DEMAND", IR::GetName(Op->Op));
-        Demanded[ArgIdx] |= ArgDemand;
       }
 
-      if (!NonBarrier) {
+      if (Traits & TRAIT_BARRIER) {
         DemandedReg.fill(~0ULL);
       }
     }
@@ -1166,7 +1425,8 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     auto CollectLiveUses = [&](int32_t NodeIdx, fextl::vector<UseEntry>& OutUses) -> bool {
       OutUses.clear();
       const uint32_t TargetID = Insts[NodeIdx].ID;
-      for (const UseEntry& U : UsesOf[NodeIdx]) {
+      for (int32_t Link = UsesHead[NodeIdx]; Link >= 0; Link = UseLinks[Link].Next) {
+        const UseLink& U = UseLinks[Link];
         if (Insts[U.UserIdx].Removed) {
           continue;
         }
@@ -1174,16 +1434,16 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
         if (ArgWrap.IsInvalid() || ArgWrap.IsImmediate() || ArgWrap.ID().Value != TargetID) {
           continue;
         }
-        OutUses.push_back(U);
+        OutUses.push_back(UseEntry {.UserIdx = U.UserIdx, .ArgIdx = U.ArgIdx});
       }
       return OutUses.size() == Insts[NodeIdx].Node->GetUses();
     };
 
-    auto ReplaceAllTrackedUses = [&](int32_t OldIdx, int32_t NewIdx, const fextl::vector<UseEntry>& LiveUses) {
+    auto ReplaceAllTrackedUses = [&](int32_t OldIdx, int32_t NewIdx, const fextl::vector<UseEntry>& LiveUsesVec) {
       Ref NewNode = Insts[NewIdx].Node;
-      for (const UseEntry& U : LiveUses) {
+      for (const UseEntry& U : LiveUsesVec) {
         IREmit->ReplaceNodeArgument(Insts[U.UserIdx].Node, U.ArgIdx, NewNode);
-        UsesOf[NewIdx].push_back(U);
+        AddUseLink(NewIdx, U.UserIdx, U.ArgIdx);
       }
     };
 
@@ -1218,7 +1478,8 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       const uint32_t SrcID = Insts[SrcIdx].ID;
       int32_t EarliestDestructive = M;
       int32_t MaxOtherSrcUse = -1;
-      for (const UseEntry& U : UsesOf[SrcIdx]) {
+      for (int32_t Link = UsesHead[SrcIdx]; Link >= 0; Link = UseLinks[Link].Next) {
+        const UseLink& U = UseLinks[Link];
         if (Insts[U.UserIdx].Removed) {
           continue;
         }
@@ -1261,7 +1522,6 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       return false;
     };
 
-    fextl::vector<UseEntry> LiveUses;
     bool ChangedAny = false;
 
     // Phase 3: Backward rewrite pass collapsing redundant Bfi StoreRegister chains
@@ -1290,7 +1550,8 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
               ScratchPlan.clear();
               bool AllBypassable = true;
 
-              for (const int32_t LoadIdx : StoreReaders[i]) {
+              for (int32_t RLink = StoreReaderHead[i]; RLink >= 0; RLink = StoreReaderLinks[RLink].Next) {
+                const int32_t LoadIdx = StoreReaderLinks[RLink].LoadIdx;
                 if (Insts[LoadIdx].Removed) {
                   continue;
                 }
@@ -1385,10 +1646,11 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
                     SetShiftOpInfo(Insts[P.UserIdx].Op, (P.NewAmount == 0) ? ShiftType::LSL : ShiftType::LSR, P.NewAmount);
                   }
                   IREmit->ReplaceNodeArgument(Insts[P.UserIdx].Node, P.ArgIdx, Insts[P.TargetIdx].Node);
-                  UsesOf[P.TargetIdx].push_back(UseEntry {.UserIdx = P.UserIdx, .ArgIdx = P.ArgIdx});
+                  AddUseLink(P.TargetIdx, P.UserIdx, P.ArgIdx);
                 }
 
-                for (const int32_t LoadIdx : StoreReaders[i]) {
+                for (int32_t RLink = StoreReaderHead[i]; RLink >= 0; RLink = StoreReaderLinks[RLink].Next) {
+                  const int32_t LoadIdx = StoreReaderLinks[RLink].LoadIdx;
                   if (!Insts[LoadIdx].Removed && Insts[LoadIdx].Node->GetUses() == 0) {
                     RemoveInst(LoadIdx);
                   }
@@ -1450,7 +1712,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
               const int32_t OrigIdx = LookupWrapIdx(PrevBfi->Dest);
               if (OrigIdx >= 0 && !Insts[OrigIdx].Removed && IsGPRNode(Insts[OrigIdx].Op)) {
                 IREmit->ReplaceNodeArgument(Insts[i].Node, IROp_Bfi::Dest_Index, Insts[OrigIdx].Node);
-                UsesOf[OrigIdx].push_back(UseEntry {.UserIdx = i, .ArgIdx = IROp_Bfi::Dest_Index});
+                AddUseLink(OrigIdx, i, IROp_Bfi::Dest_Index);
                 ChangedAny = true;
               }
             }
