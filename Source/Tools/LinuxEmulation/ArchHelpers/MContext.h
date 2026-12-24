@@ -6,6 +6,7 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/X86Enums.h>
+#include <FEXCore/Utils/FPState.h>
 
 #include <signal.h>
 #include <string.h>
@@ -212,33 +213,31 @@ static inline __uint128_t* GetArmFPRs(void* ucontext) {
   return &HostState->FPRs[0];
 }
 
-static inline void ClearArmAFP(void* ucontext) {
+static inline uint32_t* GetArmFPCR(void* ucontext) {
   auto MContext = GetMContext(ucontext);
   HostFPRState* HostState = reinterpret_cast<HostFPRState*>(&MContext->__reserved[0]);
   LOGMAN_THROW_A_FMT(HostState->Head.Magic == FPR_MAGIC, "Wrong FPR Magic: 0x{:08x}", HostState->Head.Magic);
 
+  return &HostState->FPCR;
+}
+
+static inline void ClearArmAFP(void* ucontext) {
   // Clear FPCR.NEP (bit 2), FPCR.AH (bit 1), and FPCR.FIZ (bit 0) before returning to host C++.
   constexpr uint32_t AFPBits = (1U << 2) | (1U << 1) | (1U << 0);
-  HostState->FPCR &= ~AFPBits;
+  *GetArmFPCR(ucontext) &= ~AFPBits;
 }
 
 // What the JIT does with FPCR for LDMXCSR.
 static inline void SetArmFPCRFromMXCSR(void* ucontext, uint32_t MXCSR) {
-  auto MContext = GetMContext(ucontext);
-  HostFPRState* HostState = reinterpret_cast<HostFPRState*>(&MContext->__reserved[0]);
-  LOGMAN_THROW_A_FMT(HostState->Head.Magic == FPR_MAGIC, "Wrong FPR Magic: 0x{:08x}", HostState->Head.Magic);
-
-  constexpr uint32_t FIZ = 1U << 0, NEP = 1U << 2, RModeMinus = 1U << 23, RModePlus = 1U << 22, FZ = 1U << 24;
-  uint32_t FPCR = HostState->FPCR & ~(RModeMinus | RModePlus | FZ);
-  // Rounding control has the bits for down and up in the other order.
-  FPCR |= (MXCSR & (1U << 13)) ? RModeMinus : 0;
-  FPCR |= (MXCSR & (1U << 14)) ? RModePlus : 0;
-  FPCR |= (MXCSR & (1U << 15)) ? FZ : 0;
+  constexpr uint32_t FIZ = 1U << 0, NEP = 1U << 2, FZ = 1U << 24;
+  uint32_t* HostFPCR = GetArmFPCR(ucontext);
+  uint32_t FPCR = FEXCore::FPState::SetFPCRRounding(*HostFPCR, MXCSR >> 13);
+  FPCR = (FPCR & ~FZ) | ((MXCSR & (1U << 15)) ? FZ : 0);
   if (FPCR & NEP) {
     // DAZ only while the AFP bits of the JIT are set. Otherwise it gets set together with them.
     FPCR = (FPCR & ~FIZ) | ((MXCSR & (1U << 6)) ? FIZ : 0);
   }
-  HostState->FPCR = FPCR;
+  *HostFPCR = FPCR;
 }
 
 static inline uint64_t* FindArmESR(void* ucontext) {

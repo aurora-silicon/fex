@@ -51,6 +51,7 @@ $end_info$
 #include <FEXCore/Utils/CallRetStackLayout.h>
 #include <FEXCore/Utils/Event.h>
 #include <FEXCore/Utils/File.h>
+#include <FEXCore/Utils/FPState.h>
 #include <FEXCore/Utils/LogManager.h>
 #include "FEXCore/Utils/SignalScopeGuards.h"
 #include <FEXCore/Utils/Threads.h>
@@ -209,6 +210,7 @@ ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEX
   if (i != 0) {
     Info.CarryInverted = !GetRIPEntryBit(InlineTail, InlineTail->OffsetToCarryNotInverted, i - 1);
     Info.PendingState = GetRIPEntryBit(InlineTail, InlineTail->OffsetToPendingState, i - 1);
+    Info.RoundingInFCW = GetRIPEntryBit(InlineTail, InlineTail->OffsetToRoundingInFCW, i - 1);
   }
   return Info;
 }
@@ -253,6 +255,14 @@ FEXCore::Context::Context::FaultInfo ContextImpl::GetFaultInfo(FEXCore::Core::In
     }
   }
   return {};
+}
+
+uint32_t ContextImpl::RestoreFPCRFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint32_t FPCR) {
+  if (!GetGuestInstructionFromHostPC(Thread, HostPC).RoundingInFCW) {
+    return FPCR;
+  }
+
+  return FEXCore::FPState::SetFPCRRounding(FPCR, Thread->CurrentFrame->State.FCW >> 10);
 }
 
 uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs,

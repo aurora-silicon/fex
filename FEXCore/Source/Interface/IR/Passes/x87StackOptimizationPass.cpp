@@ -280,9 +280,6 @@ private:
   // Generates slow code to load/store a value from an offset from the top of the stack
   Ref LoadStackValueAtOffset_Slow(uint8_t Offset = 0);
   void StoreStackValueAtOffset_Slow(Ref Value, uint8_t Offset = 0, bool SetValid = true);
-  // Update Top value in slow path for a pop
-  void UpdateTopForPop_Slow(bool InvalidateTag = true);
-  void UpdateTopForPush_Slow();
   // Synchronizes the current simulated stack with the actual values.
   // Returns a new value for Top, that's synchronized between the simulated stack
   // and the actual FPU stack.
@@ -290,10 +287,10 @@ private:
   // Moves us from the fast to the slow path if ShouldMigrate is true.
   void MigrateToSlowPathIf(bool ShouldMigrate);
   // Top Cache Management
-  Ref GetTopWithCache_Slow();
-  Ref GetOffsetTopWithCache_Slow(uint8_t Offset, bool Reverse = false);
+  Ref GetTopWithCache_Slow(uint8_t Offset = 0);
   Ref GetOffsetTopAddressWithCache_Slow(uint8_t Offset);
-  void SetTopWithCache_Slow(Ref Value);
+  // Moves Top by Delta: 1 for a pop, -1 for a push
+  void MoveTop_Slow(int8_t Delta);
   Ref GetX87ValidTag_Slow(uint8_t Offset);
   // Resets fields to initial values
   void Reset();
@@ -319,10 +316,8 @@ private:
     std::optional<StackMemberData> Source {};
   };
 
-  // StackData, TopCache need to be always properly set to ensure
-  // they reflect the current state of the FPU. This sync only makes sense while
-  // taking the fast path. Once in the slow path, these don't make sense anymore
-  // and we are syncing everything.
+  // StackData needs to be always properly set to ensure it reflects the current state of the FPU.
+  // This sync only makes sense while taking the fast path. Once in the slow path, we are syncing everything.
 
   // Index on vector is offset to top value at start of block
   // If slow path is true, then StackData is always empty.
@@ -342,16 +337,17 @@ private:
   std::array<Ref, 8> ConstantPool {};
   Ref GetConstant(ssize_t Offset);
 
-  // Cached value for Top
-  // If slowpath is false, then TopCache is nullptr.
-  bool FlushTopPending = false;
+  // Difference of the current Top from the one in the context, modulo 8. Every position is calculated directly from the one in the
+  // context, so that a block that ends with the same Top doesn't store it, and later blocks don't have to wait for it.
+  uint8_t TopDelta {};
+
   std::array<bool, 8> FlushValuesPending {};
   bool FlushValidPending = false;
   void FlushCachedRegs();
 
   // Is there anything that the end of the block still has to store?
   bool HasPendingState() const {
-    return StackData.hasChanges() || FlushTopPending || FlushValidPending ||
+    return StackData.hasChanges() || TopDelta != 0 || FlushValidPending ||
            std::ranges::any_of(FlushValuesPending, [](bool Pending) { return Pending; });
   }
 
@@ -367,8 +363,7 @@ private:
   // Once we enter the slow path, we never come out.
   // This just simplifies the code atm. If there's a need to return to the fast path in the future
   // we can implement that but I would expect that there would be very few cases where that's necessary.
-  // On the slow path TopCache is always the last obtained version of top.
-  // TopOffset is ignored
+  // On the slow path, TopDelta gives the current top. TopOffset is ignored.
   bool SlowPath = false;
 
   // Keeping IREmitter not to pass arguments around
@@ -417,32 +412,16 @@ inline void X87StackOptimization::MigrateToSlowPathIf(bool ShouldMigrate) {
   }
 }
 
-inline Ref X87StackOptimization::GetTopWithCache_Slow() {
-  if (!TopOffsetCache[0]) {
-    TopOffsetCache[0] = IREmit->_LoadContextGPR(OpSize::i8Bit, offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
+inline Ref X87StackOptimization::GetTopWithCache_Slow(uint8_t Offset) {
+  Ref& ContextTop = TopOffsetCache[-TopDelta & 7];
+  if (!ContextTop) {
+    ContextTop = IREmit->_LoadContextGPR(OpSize::i8Bit, offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
   }
-  return TopOffsetCache[0];
-}
-
-inline Ref X87StackOptimization::GetOffsetTopWithCache_Slow(uint8_t Offset, bool Reverse) {
-  if (Reverse) {
-    Offset = 8 - Offset;
+  if (!TopOffsetCache[Offset]) {
+    TopOffsetCache[Offset] = IREmit->_And(OpSize::i32Bit, IREmit->Add(OpSize::i32Bit, ContextTop, (TopDelta + Offset) & 7), GetConstant(7));
   }
 
-  Offset &= 7;
-
-  if (TopOffsetCache[Offset]) {
-    return TopOffsetCache[Offset];
-  }
-
-  auto* OffsetTop = GetTopWithCache_Slow();
-  if (Offset != 0) {
-    OffsetTop = IREmit->_And(OpSize::i32Bit, IREmit->Add(OpSize::i32Bit, OffsetTop, Offset), GetConstant(7));
-    // GetTopWithCache_Slow already sets the cache so we don't need to set it here for offset == 0
-    TopOffsetCache[Offset] = OffsetTop;
-  }
-
-  return OffsetTop;
+  return TopOffsetCache[Offset];
 }
 
 inline Ref X87StackOptimization::GetOffsetTopAddressWithCache_Slow(uint8_t Offset) {
@@ -450,16 +429,22 @@ inline Ref X87StackOptimization::GetOffsetTopAddressWithCache_Slow(uint8_t Offse
     return TopOffsetAddressCache[Offset];
   }
 
-  Ref OffsetRef = GetOffsetTopWithCache_Slow(Offset);
+  Ref OffsetRef = GetTopWithCache_Slow(Offset);
   TopOffsetAddressCache[Offset] = IREmit->_FormContextAddress(OpSize::i64Bit, OffsetRef, 16);
 
   return TopOffsetAddressCache[Offset];
 }
 
-inline void X87StackOptimization::SetTopWithCache_Slow(Ref Value) {
-  InvalidateCachedRegs();
-  TopOffsetCache[0] = Value;
-  FlushTopPending = true;
+inline void X87StackOptimization::MoveTop_Slow(int8_t Delta) {
+  const auto Rotate = [Delta](auto& Container) {
+    std::rotate(Container.begin(), Container.begin() + (Delta & 7), Container.end());
+  };
+  Rotate(TopOffsetCache);
+  Rotate(TopOffsetAddressCache);
+  Rotate(TopValueCache);
+  Rotate(FlushValuesPending);
+  Rotate(TopValidCache);
+  TopDelta = (TopDelta + Delta) & 7;
 }
 
 inline Ref X87StackOptimization::GetFTW() {
@@ -477,7 +462,7 @@ inline void X87StackOptimization::SetX87ValidTag(uint8_t Offset, bool Valid) {
 inline Ref X87StackOptimization::GetX87ValidTag_Slow(uint8_t Offset) {
   switch (TopValidCache[Offset]) {
   case StackSlot::UNUSED:
-    return IREmit->_And(OpSize::i32Bit, IREmit->_Lshr(OpSize::i32Bit, GetFTW(), GetOffsetTopWithCache_Slow(Offset)), IREmit->_InlineConstant(1));
+    return IREmit->_And(OpSize::i32Bit, IREmit->_Lshr(OpSize::i32Bit, GetFTW(), GetTopWithCache_Slow(Offset)), IREmit->_InlineConstant(1));
   case StackSlot::INVALID: return GetConstant(0);
   case StackSlot::VALID: return GetConstant(1);
   }
@@ -526,7 +511,8 @@ inline void X87StackOptimization::StoreStackValue(Ref Value, uint8_t Offset, boo
 
 inline void X87StackOptimization::StackPop() {
   if (SlowPath) {
-    UpdateTopForPop_Slow();
+    SetX87ValidTag(0, false);
+    MoveTop_Slow(1);
   } else {
     StackData.pop();
   }
@@ -584,46 +570,10 @@ void X87StackOptimization::HandleBinopStack(IROps Op64, bool VFOp64, IROps Op80,
   HandleBinopValue(Op64, VFOp64, Op80, DestStackOffset, StackOffset2 != DestStackOffset, StackOffset1, StackNode, Reverse);
 }
 
-inline void X87StackOptimization::UpdateTopForPop_Slow(bool InvalidateTag) {
-  const auto PopContainer = [](auto& container) {
-    const auto begin = std::begin(container);
-    std::rotate(begin, std::next(begin), std::end(container));
-  };
-
-  if (InvalidateTag) {
-    SetX87ValidTag(0, false);
-  }
-
-  // Pop the top of the x87 stack
-  GetOffsetTopWithCache_Slow(1);
-  PopContainer(TopOffsetCache);
-  PopContainer(TopOffsetAddressCache);
-  PopContainer(TopValueCache);
-  PopContainer(FlushValuesPending);
-  PopContainer(TopValidCache);
-  FlushTopPending = true;
-}
-
-inline void X87StackOptimization::UpdateTopForPush_Slow() {
-  const auto PushContainer = [](auto& container) {
-    const auto end = std::end(container);
-    std::rotate(std::begin(container), std::prev(end), end);
-  };
-
-  // Push the top of the x87 stack
-  GetOffsetTopWithCache_Slow(1, true);
-  PushContainer(TopOffsetCache);
-  PushContainer(TopOffsetAddressCache);
-  PushContainer(TopValueCache);
-  PushContainer(FlushValuesPending);
-  PushContainer(TopValidCache);
-  FlushTopPending = true;
-}
-
 void X87StackOptimization::FlushCachedRegs() {
-  if (FlushTopPending) {
-    IREmit->_StoreContextGPR(OpSize::i8Bit, TopOffsetCache[0], offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
-    FlushTopPending = false;
+  if (TopDelta != 0) {
+    IREmit->_StoreContextGPR(OpSize::i8Bit, GetTopWithCache_Slow(), offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
+    TopDelta = 0;
   }
 
   auto Size = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
@@ -659,7 +609,7 @@ void X87StackOptimization::FlushCachedRegs() {
           Ref NewFTW = GetFTW();
           if (std::popcount(ValidMask) == 1 && (std::countr_zero(ValidMask) == 0 || TopOffsetCache[std::countr_zero(ValidMask)] != nullptr)) {
             const uint8_t BitIdx = std::countr_zero(ValidMask);
-            Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetOffsetTopWithCache_Slow(BitIdx));
+            Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetTopWithCache_Slow(BitIdx));
             NewFTW = IREmit->_Or(OpSize::i32Bit, NewFTW, RegMask);
           } else if (ValidMask) {
             // Duplicate the 8-bit mask across bits [15:0]; shifting left by Top (in [0, 7])
@@ -671,7 +621,7 @@ void X87StackOptimization::FlushCachedRegs() {
 
           if (std::popcount(InvalidMask) == 1 && (std::countr_zero(InvalidMask) == 0 || TopOffsetCache[std::countr_zero(InvalidMask)] != nullptr)) {
             const uint8_t BitIdx = std::countr_zero(InvalidMask);
-            Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetOffsetTopWithCache_Slow(BitIdx));
+            Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetTopWithCache_Slow(BitIdx));
             NewFTW = IREmit->_Andn(OpSize::i32Bit, NewFTW, RegMask);
           } else if (InvalidMask) {
             // Duplicate ~InvalidMask across bits [15:0]; shifting left by Top (in [0, 7])
@@ -701,14 +651,8 @@ Ref X87StackOptimization::SynchronizeStackValues() {
     return GetTopWithCache_Slow();
   }
 
-  // Store new top which is now the original top minus recorded top offset
-  // Careful with underflow wraparound.
-  const auto TopOffset = StackData.TopOffset;
-
-  if (TopOffset != 0) {
-    Ref NewTop = GetOffsetTopWithCache_Slow(TopOffset, true);
-    SetTopWithCache_Slow(NewTop);
-  }
+  // The new top is the original top minus the recorded top offset.
+  MoveTop_Slow(-StackData.TopOffset);
   StackData.TopOffset = 0;
 
   // Before leaving we need to write the current values in the stack to
@@ -891,7 +835,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         }
 
         if (SlowPath) {
-          UpdateTopForPush_Slow();
+          MoveTop_Slow(-1);
           StoreStackValueAtOffset_Slow(OneConst);
         } else {
           StackData.push(StackMemberInfo {OneConst});
@@ -924,7 +868,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         // Push values
         if (SlowPath) {
           StoreStackValueAtOffset_Slow(SinValue, 0, false);
-          UpdateTopForPush_Slow();
+          MoveTop_Slow(-1);
           StoreStackValueAtOffset_Slow(CosValue, 0, true);
         } else {
           StackData.setTop(StackMemberInfo {SinValue});
@@ -967,7 +911,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         auto* SourceNode = CurrentIR.GetNode(Op->X80Src);
 
         if (SlowPath) {
-          UpdateTopForPush_Slow();
+          MoveTop_Slow(-1);
           StoreStackValueAtOffset_Slow(SourceNode);
         } else {
           if (Op->OriginalValue.IsInvalid()) {
@@ -988,7 +932,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
 
         if (SlowPath) {
           Ref St0 = LoadStackValueAtOffset_Slow(Offset);
-          UpdateTopForPush_Slow();
+          MoveTop_Slow(-1);
           StoreStackValueAtOffset_Slow(St0);
         } else {
           StackData.push(*Value);
@@ -1204,7 +1148,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
 
       case OP_INCSTACKTOP: {
         if (SlowPath) {
-          UpdateTopForPop_Slow(false);
+          MoveTop_Slow(1);
         } else {
           StackData.rotate(false);
         }
@@ -1213,7 +1157,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
 
       case OP_DECSTACKTOP: {
         if (SlowPath) {
-          UpdateTopForPush_Slow();
+          MoveTop_Slow(-1);
         } else {
           StackData.rotate(true);
         }

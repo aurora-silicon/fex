@@ -194,13 +194,14 @@
         "JITDispatchOverride": "NoOp"
       },
 
-      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}, i1:$ForwardedPFAF{false}, i1:$SecondOfPair{false}": {
+      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}, i1:$ForwardedPFAF{false}, i1:$RoundingInFCW{false}, i1:$SecondOfPair{false}": {
         "Desc": ["Marks the beginning of a guest opcode. It is repeated in the middle of one where CarryInverted changes",
                  "CarryInverted: The host carry is the inverse of CF, if CF is still needed",
                  "PendingState: Earlier instructions changed guest state that only the end of the block stores, like x87 registers. The JIT clears",
                  "this if a later instruction can store to memory before the next interrupt check",
                  "LeaveAtOnce: If the instruction changes code, the block has to be left at once, even with PendingState",
                  "ForwardedPFAF: The rest of the block can take PF or AF from a value instead of NZCV, which may not have it then",
+                 "RoundingInFCW: The last FLDCW only stored the x87 control word and left the rounding mode of the host as it was",
                  "SecondOfPair: The second half of the pair of loads or stores before this belongs to this guest opcode, and without a fault",
                  "of the first half, all guest state that later instructions need is in its registers and the context"
                 ],
@@ -224,11 +225,6 @@
                  "This means it has a limitation of 4096 CPU cores. Which is fine and matches x86 behaviour"
                 ],
         "DestSize": "OpSize::i64Bit"
-      },
-      "GPR = GetRoundingMode": {
-        "Desc": ["Gets the current rounding mode options"
-                ],
-        "DestSize": "OpSize::i32Bit"
       },
 
       "SetRoundingMode GPR:$RoundMode, i1:$SetDAZ, GPR:$MXCSR": {
@@ -1804,14 +1800,6 @@
         "DestSize": "ElementSize"
       },
 
-      "GPR = Float_ToGPR_S OpSize:#DestElementSize, OpSize:$SrcElementSize, FPR:$Scalar": {
-        "Desc": ["Moves the scalar element to a GPR with conversion",
-                 "Converts the 32bit or 64bit float to an signed integer",
-                 "Rounding mode determined by host flag's rounding mode"
-                ],
-        "DestSize": "DestElementSize"
-      },
-
       "GPR = Float_ToGPR_ZS OpSize:#DestElementSize, OpSize:$SrcElementSize, FPR:$Scalar": {
         "Desc": ["Moves the scalar element to a GPR with conversion",
                  "Converts the 32bit or 64bit float to an signed integer rounding towards zero (Truncating)"
@@ -3086,16 +3074,15 @@
                 ],
         "DestSize": "DstElementSize"
       },
+      "FPR = Float_F64ToIWithMode FPR:$Scalar, GPR:$RoundMode": {
+        "Desc": ["Scalar op: Rounds a 64-bit float to integral",
+                 "Rounding mode determined by the RC field of the x87 control word, from 0 to 3"
+                ],
+        "DestSize": "OpSize::i64Bit"
+      },
 
       "FPR = Vector_SToF OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
         "Desc": ["Vector op: Converts signed integer to same size float"],
-        "DestSize": "RegisterSize",
-        "ElementSize": "ElementSize"
-      },
-      "FPR = Vector_FToS OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
-        "Desc": ["Vector op: Converts float to signed integer, rounding towards zero",
-                 "Rounding mode determined by host rounding mode"
-                ],
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },

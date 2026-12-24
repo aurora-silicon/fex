@@ -1357,6 +1357,7 @@ static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, A
   auto& State = Thread->CurrentFrame->State;
 
   State.rip = CTX->RestoreRIPFromHostPC(Thread, Context.Pc);
+  Context.Fpcr = CTX->RestoreFPCRFromHostPC(Thread, Context.Pc, Context.Fpcr);
 
   // Spill all SRA GPRs
   for (size_t i = 0; i < Config.SRAGPRCount; i++) {
