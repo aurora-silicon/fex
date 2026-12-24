@@ -33,7 +33,7 @@ namespace FEXCore::Frontend {
 
 using namespace FEXCore::X86Tables;
 
-static uint32_t MapModRMToReg(uint8_t REX, uint8_t bits, bool HighBits, bool HasREX, bool HasXMM, bool HasMM, uint8_t InvalidOffset = 16) {
+static inline uint32_t MapModRMToReg(uint8_t REX, uint8_t bits, bool HighBits, bool HasREX, bool HasXMM, bool HasMM, uint8_t InvalidOffset = 16) {
   using GPRArray = std::array<uint32_t, 16>;
 
   static constexpr GPRArray GPR8BitHighIndexes = {
@@ -136,8 +136,17 @@ int32_t Decoder::CheckRangeExecutableSlow(uint64_t Address, uint64_t Size) {
     ExecutableRangeNeedsInlineSMCChecks = RangeInfo.NeedsInlineSMCChecks;
 
     if (RangeInfo.Size == 0) {
+      FastBufAddr = 0;
+      FastBufEnd = 0;
+      FastPtr = nullptr;
+      FastLimit = 0;
       // Return the number of bytes that couldn't be decoded.
       return -(Size - RemainingSize);
+    }
+
+    if (ExecutableRangeNeedsInlineSMCChecks) {
+      FastBufAddr = 0;
+      FastBufEnd = 0;
     }
 
     uint64_t RangeRemainingSize = ExecutableRangeEnd - Address;
@@ -153,7 +162,63 @@ int32_t Decoder::CheckRangeExecutableSlow(uint64_t Address, uint64_t Size) {
   return Size;
 }
 
-uint8_t Decoder::ReadByte() {
+[[gnu::noinline]] void Decoder::BackfillInstBytes() {
+  if (InstructionSize > 0) {
+    const size_t Count = std::min<size_t>(InstructionSize, MAX_INST_SIZE);
+    if (FastPtr && Count <= FastLimit) {
+      std::memcpy(Instruction.data(), FastPtr, Count);
+    } else {
+      FEXCore::FaultSafeGuestRead::CopyGuestBytes(Instruction.data(), InstStream.AdjustedInstStream, Count);
+    }
+  }
+  RecordInstBytes = true;
+  FastPtr = nullptr;
+  FastLimit = 0;
+}
+
+[[gnu::noinline]] void Decoder::BackfillBlockInstCRCs(const uint8_t* BaseInstStream, DecodedBlocks& Block, uint64_t Count) {
+  if (FullSMCChecks) {
+    return;
+  }
+  std::array<uint8_t, MAX_INST_SIZE> Buf;
+  for (uint64_t i = 0; i < Count; ++i) {
+    auto& Inst = Block.DecodedInstructions[i];
+    if (Inst.ValidateSize > 0 && Inst.ValidateSize <= MAX_INST_SIZE) {
+      const auto Stream = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, Inst.PC);
+      const size_t Copied = FEXCore::FaultSafeGuestRead::CopyGuestBytes(Buf.data(), Stream.AdjustedInstStream, Inst.ValidateSize);
+      Inst.InstCRC = Copied == Inst.ValidateSize ? FEXCore::Utils::crc32(Buf.data(), Inst.ValidateSize) : 0;
+    }
+  }
+}
+
+[[gnu::noinline]] void Decoder::RefillFastBuf(uint64_t PC) {
+  const uint64_t PageEnd = (PC & FEXCore::Utils::FEX_PAGE_MASK) + FEXCore::Utils::FEX_PAGE_SIZE;
+  const uint64_t LimitAddr = std::min(PageEnd, ExecutableRangeEnd);
+  const size_t Want = std::min<uint64_t>(FastBuf.size(), LimitAddr - PC);
+  const size_t Copied = FEXCore::FaultSafeGuestRead::CopyGuestBytes(FastBuf.data(), InstStream.AdjustedInstStream, Want);
+  if (Copied > 0) [[likely]] {
+    FastBufAddr = PC;
+    FastBufEnd = PC + Copied;
+    FastPtr = FastBuf.data();
+    FastLimit = static_cast<uint8_t>(std::min<size_t>(MAX_INST_SIZE, Copied));
+  } else {
+    FastBufAddr = 0;
+    FastBufEnd = 0;
+    ExecutableRangeBase = 0;
+    ExecutableRangeEnd = 0;
+    FastPtr = nullptr;
+    FastLimit = 0;
+  }
+}
+
+inline uint8_t Decoder::ReadByte() {
+  if (InstructionSize < FastLimit) [[likely]] {
+    return FastPtr[InstructionSize++];
+  }
+  return ReadByteSlow();
+}
+
+[[gnu::noinline]] uint8_t Decoder::ReadByteSlow() {
   std::optional<uint8_t> Byte = PeekByte(0);
   if (!Byte || InstructionSize == MAX_INST_SIZE) {
     HitNonExecutableRange = true;
@@ -161,7 +226,18 @@ uint8_t Decoder::ReadByte() {
     return 0;
   }
 
-  Instruction[InstructionSize] = *Byte;
+  if (RecordInstBytes || HitInlineSMCCheckRange) [[unlikely]] {
+    if (!RecordInstBytes) [[unlikely]] {
+      BackfillInstBytes();
+    }
+    Instruction[InstructionSize] = *Byte;
+  } else if (InstructionSize == 0 && !HasDebugBreakpoints && !Relocations && !ExecutableRangeNeedsInlineSMCChecks &&
+             InstStream.AdjustedInstStream == InstStream.InstStream) {
+    const uint64_t PC = reinterpret_cast<uint64_t>(InstStream.InstStream);
+    if (PC >= ExecutableRangeBase && PC < ExecutableRangeEnd) {
+      RefillFastBuf(PC);
+    }
+  }
   InstructionSize++;
   return *Byte;
 }
@@ -173,6 +249,8 @@ std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
     if (Byte < 0) [[unlikely]] {
       ExecutableRangeBase = 0;
       ExecutableRangeEnd = 0;
+      FastBufAddr = 0;
+      FastBufEnd = 0;
       return std::nullopt;
     }
     return static_cast<uint8_t>(Byte);
@@ -181,7 +259,37 @@ std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
   }
 }
 
-std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+inline std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+  LOGMAN_THROW_A_FMT(Size != 0 && Size <= sizeof(uint64_t), "Unknown data size to read");
+
+  if (static_cast<size_t>(InstructionSize) + Size <= FastLimit) [[likely]] {
+    LastFieldReadOffset = InstructionSize;
+    LastFieldReadSize = Size;
+    uint64_t Res;
+    const uint8_t* Src = FastPtr + InstructionSize;
+    if (Size == 4) {
+      uint32_t V;
+      std::memcpy(&V, Src, 4);
+      Res = V;
+    } else if (Size == 1) {
+      Res = *Src;
+    } else if (Size == 2) {
+      uint16_t V;
+      std::memcpy(&V, Src, 2);
+      Res = V;
+    } else if (Size == 8) {
+      std::memcpy(&Res, Src, 8);
+    } else {
+      Res = 0;
+      std::memcpy(&Res, Src, Size);
+    }
+    InstructionSize += Size;
+    return {Res, false};
+  }
+  return ReadDataSlow(Size);
+}
+
+[[gnu::noinline]] std::pair<uint64_t, bool> Decoder::ReadDataSlow(uint8_t Size) {
   LOGMAN_THROW_A_FMT(Size != 0 && Size <= sizeof(uint64_t), "Unknown data size to read");
 
   uint64_t Res = 0;
@@ -195,24 +303,37 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
     if (Copied != Size) [[unlikely]] {
       ExecutableRangeBase = 0;
       ExecutableRangeEnd = 0;
+      FastBufAddr = 0;
+      FastBufEnd = 0;
       ReadableSize = -static_cast<int32_t>(Copied);
       BytesRead = Copied;
-      if (Copied > 0 && InstructionSize < MAX_INST_SIZE) {
+      if ((RecordInstBytes || HitInlineSMCCheckRange) && Copied > 0 && InstructionSize < MAX_INST_SIZE) {
+        if (!RecordInstBytes) {
+          BackfillInstBytes();
+        }
         std::memcpy(&Instruction[InstructionSize], &Res, std::min<size_t>(Copied, MAX_INST_SIZE - InstructionSize));
       }
       Res = 0;
-    } else if (InstructionSize < MAX_INST_SIZE) {
+    } else if ((RecordInstBytes || HitInlineSMCCheckRange) && InstructionSize < MAX_INST_SIZE) [[unlikely]] {
+      if (!RecordInstBytes) [[unlikely]] {
+        BackfillInstBytes();
+      }
       std::memcpy(&Instruction[InstructionSize], &Res, std::min<size_t>(Size, MAX_INST_SIZE - InstructionSize));
     }
   } else if (BytesRead > 0 && Address + Size >= Address && InstructionSize < MAX_INST_SIZE) {
     // Copy the readable prefix into Instruction so InstCRC on PARTIAL_DECODE_INST matches the
     // bytes validated by _ValidateCode, without double-reading live memory.
+    if (HitInlineSMCCheckRange && !RecordInstBytes) {
+      BackfillInstBytes();
+    }
     const size_t CopySize = std::min<size_t>({BytesRead, static_cast<size_t>(Size), MAX_INST_SIZE - InstructionSize});
     const size_t Copied =
       FEXCore::FaultSafeGuestRead::CopyGuestBytes(&Instruction[InstructionSize], &InstStream.AdjustedInstStream[InstructionSize], CopySize);
     if (Copied != CopySize) [[unlikely]] {
       ExecutableRangeBase = 0;
       ExecutableRangeEnd = 0;
+      FastBufAddr = 0;
+      FastBufEnd = 0;
       ReadableSize = -static_cast<int32_t>(Copied);
       BytesRead = Copied;
     }
@@ -381,7 +502,7 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
       // With mod = 0, base = 0b101 means that there is no base register, only an index and a 32-bit displacement.
       // The CPU doesn't decode REX.B or VEX.B for that, so it isn't R13 either. See "Special Cases of REX Encodings" in the SDM.
       Operand->Data.SIB.Base =
-        ModRM.mod == 0 && SIB.base == 0b101 ? FEXCore::X86State::REG_INVALID : MapModRMToReg(BaseREX, SIB.base, false, false, false, false);
+        ModRM.mod == 0 && SIB.base == 0b101 ? FEXCore::X86State::REG_INVALID : static_cast<uint8_t>(FEXCore::X86State::REG_RAX + ((BaseREX << 3) | SIB.base));
     }
 
     LOGMAN_THROW_A_FMT(Displacement <= 4, "Number of bytes should be <= 4 for literal src");
@@ -395,6 +516,8 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
         Literal = static_cast<int8_t>(Literal);
       }
       Operand->Data.SIB.Offset = Literal;
+    } else {
+      Operand->Data.SIB.Offset = 0;
     }
   } else if (ModRM.mod == 0) {
     // Explained in Table 1-14. "Operand Addressing Using ModRM and SIB Bytes"
@@ -406,8 +529,10 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
       Operand->Data.RIPLiteral.PatchableDisp = false;
     } else {
       // Register-direct addressing
+      const uint8_t BaseREX = (DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B) != 0 ? 1 : 0;
       Operand->Type = DecodedOperand::OpType::GPRDirect;
-      Operand->Data.GPR.GPR = MapModRMToReg(DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B ? 1 : 0, ModRM.rm, false, false, false, false);
+      Operand->Data.GPR.HighBits = false;
+      Operand->Data.GPR.GPR = static_cast<uint8_t>(FEXCore::X86State::REG_RAX + ((BaseREX << 3) | ModRM.rm));
     }
   } else {
     uint8_t DisplacementSize = ModRM.mod == 1 ? 1 : 4;
@@ -416,167 +541,151 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
       Literal = static_cast<int8_t>(Literal);
     }
 
+    const uint8_t BaseREX = (DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B) != 0 ? 1 : 0;
     Operand->Type = IsRelocation ? DecodedOperand::OpType::GPRIndirectRelocation : DecodedOperand::OpType::GPRIndirect;
-    Operand->Data.GPRIndirect.GPR = MapModRMToReg(DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B ? 1 : 0, ModRM.rm, false, false, false, false);
+    Operand->Data.GPRIndirect.GPR = static_cast<uint8_t>(FEXCore::X86State::REG_RAX + ((BaseREX << 3) | ModRM.rm));
     Operand->Data.GPRIndirect.Displacement = Literal;
     Operand->Data.GPRIndirect.PatchableDisp = false;
   }
 }
 
 Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstInfo* Info, uint16_t Op, DecodedHeader Options) {
-  if (Info->Type == FEXCore::X86Tables::TYPE_ARCH_DISPATCHER) [[unlikely]] {
-    // Dispatcher Op.
-    // TODO: Move this in to `NormalOpHeader`, Dispatch tables have a bug currently where some subtables don't inherit flags correctly.
-    // Can be seen by running FEX asm tests if this is removed.
-    return NormalOp(&Info->OpcodeDispatcher.Indirect[BlockInfo.Is64BitMode ? 1 : 0], Op);
+  if (Info->Type != FEXCore::X86Tables::TYPE_INST) [[unlikely]] {
+    if (Info->Type == FEXCore::X86Tables::TYPE_ARCH_DISPATCHER) {
+      // Dispatcher Op.
+      // TODO: Move this in to `NormalOpHeader`, Dispatch tables have a bug currently where some subtables don't inherit flags correctly.
+      // Can be seen by running FEX asm tests if this is removed.
+      return NormalOp(&Info->OpcodeDispatcher.Indirect[BlockInfo.Is64BitMode ? 1 : 0], Op);
+    }
+
+    DecodeInst->OP = Op;
+    DecodeInst->TableInfo = Info;
+
+    if (Info->Type == FEXCore::X86Tables::TYPE_UNKNOWN || Info->Type == FEXCore::X86Tables::TYPE_INVALID) {
+      return DecodedBlockStatus::INVALID_INST;
+    }
+
+    if (Info->Type == FEXCore::X86Tables::TYPE_UNIMPLEMENTED) {
+      return DecodedBlockStatus::UNIMPLEMENTED_INST;
+    }
+
+    LOGMAN_THROW_A_FMT(!(Info->Type >= FEXCore::X86Tables::TYPE_GROUP_1 && Info->Type <= FEXCore::X86Tables::TYPE_GROUP_P),
+                       "Group Ops should have been decoded before this!");
+  } else {
+    DecodeInst->OP = Op;
+    DecodeInst->TableInfo = Info;
   }
 
-  DecodeInst->OP = Op;
-  DecodeInst->TableInfo = Info;
+  const auto InfoFlags = Info->Flags;
+  uint32_t InstFlags = DecodeInst->Flags;
 
-  if (Info->Type == FEXCore::X86Tables::TYPE_UNKNOWN) {
-    return DecodedBlockStatus::INVALID_INST;
-  }
-
-  if (Info->Type == FEXCore::X86Tables::TYPE_INVALID) {
-    return DecodedBlockStatus::INVALID_INST;
-  }
-
-  if (Info->Type == FEXCore::X86Tables::TYPE_UNIMPLEMENTED) {
-    return DecodedBlockStatus::UNIMPLEMENTED_INST;
-  }
-
-  if (!(Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SUPPORTS_LOCK) && (DecodeInst->Flags & DecodeFlags::FLAG_LOCK)) {
+  if ((InstFlags & DecodeFlags::FLAG_LOCK) && !(InfoFlags & FEXCore::X86Tables::InstFlags::FLAGS_SUPPORTS_LOCK)) [[unlikely]] {
     // Instruction has lock prefix but doesn't support lock.
     return DecodedBlockStatus::UNIMPLEMENTED_INST;
   }
 
-  LOGMAN_THROW_A_FMT(!(Info->Type >= FEXCore::X86Tables::TYPE_GROUP_1 && Info->Type <= FEXCore::X86Tables::TYPE_GROUP_P), "Group Ops "
-                                                                                                                          "should have "
-                                                                                                                          "been decoded "
-                                                                                                                          "before this!");
-
-  uint8_t DestSize {};
+  const uint32_t TopOpAddr = FEXCore::X86Tables::DecodeFlags::GetOpAddr(InstFlags, 0);
   const bool HasWideningDisplacement =
-    (FEXCore::X86Tables::DecodeFlags::GetOpAddr(DecodeInst->Flags, 0) & FEXCore::X86Tables::DecodeFlags::FLAG_WIDENING_SIZE_LAST) != 0 ||
-    (Options.w && BlockInfo.Is64BitMode);
-  const bool HasNarrowingDisplacement =
-    (FEXCore::X86Tables::DecodeFlags::GetOpAddr(DecodeInst->Flags, 0) & FEXCore::X86Tables::DecodeFlags::FLAG_OPERAND_SIZE_LAST) != 0;
+    (TopOpAddr & FEXCore::X86Tables::DecodeFlags::FLAG_WIDENING_SIZE_LAST) != 0 || (Options.w && BlockInfo.Is64BitMode);
+  const bool HasNarrowingDisplacement = (TopOpAddr & FEXCore::X86Tables::DecodeFlags::FLAG_OPERAND_SIZE_LAST) != 0;
 
-  const bool HasXMMFlags = (Info->Flags & InstFlags::FLAGS_XMM_FLAGS) != 0;
-  bool HasXMMSrc =
-    HasXMMFlags && !HAS_XMM_SUBFLAG(Info->Flags, InstFlags::FLAGS_SF_SRC_GPR) && !HAS_XMM_SUBFLAG(Info->Flags, InstFlags::FLAGS_SF_MMX_SRC);
-  bool HasXMMDst =
-    HasXMMFlags && !HAS_XMM_SUBFLAG(Info->Flags, InstFlags::FLAGS_SF_DST_GPR) && !HAS_XMM_SUBFLAG(Info->Flags, InstFlags::FLAGS_SF_MMX_DST);
-  bool HasMMSrc =
-    HasXMMFlags && !HAS_XMM_SUBFLAG(Info->Flags, InstFlags::FLAGS_SF_SRC_GPR) && HAS_XMM_SUBFLAG(Info->Flags, InstFlags::FLAGS_SF_MMX_SRC);
-  bool HasMMDst =
-    HasXMMFlags && !HAS_XMM_SUBFLAG(Info->Flags, InstFlags::FLAGS_SF_DST_GPR) && HAS_XMM_SUBFLAG(Info->Flags, InstFlags::FLAGS_SF_MMX_DST);
+  const bool HasXMMFlags = (InfoFlags & InstFlags::FLAGS_XMM_FLAGS) != 0;
+  bool HasXMMSrc = false;
+  bool HasXMMDst = false;
+  bool HasMMSrc = false;
+  bool HasMMDst = false;
+  if (HasXMMFlags) [[unlikely]] {
+    HasXMMSrc = !(InfoFlags & InstFlags::FLAGS_SF_SRC_GPR) && !(InfoFlags & InstFlags::FLAGS_SF_MMX_SRC);
+    HasXMMDst = !(InfoFlags & InstFlags::FLAGS_SF_DST_GPR) && !(InfoFlags & InstFlags::FLAGS_SF_MMX_DST);
+    HasMMSrc = !(InfoFlags & InstFlags::FLAGS_SF_SRC_GPR) && (InfoFlags & InstFlags::FLAGS_SF_MMX_SRC);
+    HasMMDst = !(InfoFlags & InstFlags::FLAGS_SF_DST_GPR) && (InfoFlags & InstFlags::FLAGS_SF_MMX_DST);
+  }
 
   // Is ModRM present via explicit instruction encoded or REX?
-  const bool HasMODRM = !!(Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_MODRM);
+  const bool HasMODRM = (InfoFlags & FEXCore::X86Tables::InstFlags::FLAGS_MODRM) != 0;
 
-  const bool HasREX = !!(DecodeInst->Flags & DecodeFlags::FLAG_REX_PREFIX);
-  const bool Has16BitAddressing = !BlockInfo.Is64BitMode && DecodeInst->Flags & DecodeFlags::FLAG_ADDRESS_SIZE;
+  const bool HasREX = (InstFlags & DecodeFlags::FLAG_REX_PREFIX) != 0;
+  const bool Has16BitAddressing = !BlockInfo.Is64BitMode && (InstFlags & DecodeFlags::FLAG_ADDRESS_SIZE);
 
-  if (Options.w && (Info->Flags & InstFlags::FLAGS_REX_W_0)) {
-    return DecodedBlockStatus::INVALID_INST;
-  } else if (!Options.w && (Info->Flags & InstFlags::FLAGS_REX_W_1)) {
-    return DecodedBlockStatus::INVALID_INST;
+  constexpr auto VEXCheckMask = InstFlags::FLAGS_REX_W_0 | InstFlags::FLAGS_REX_W_1 | InstFlags::FLAGS_VEX_L_0 |
+                                InstFlags::FLAGS_VEX_L_1 | InstFlags::FLAGS_VEX_SRC_MASK;
+  const bool HasVEXMeta = (InfoFlags & VEXCheckMask) != 0 || Options.vvvv != 0;
+  if (HasVEXMeta) [[unlikely]] {
+    if (Options.w && (InfoFlags & InstFlags::FLAGS_REX_W_0)) {
+      return DecodedBlockStatus::INVALID_INST;
+    } else if (!Options.w && (InfoFlags & InstFlags::FLAGS_REX_W_1)) {
+      return DecodedBlockStatus::INVALID_INST;
+    }
+
+    if (Options.L && (InfoFlags & InstFlags::FLAGS_VEX_L_0)) {
+      return DecodedBlockStatus::INVALID_INST;
+    } else if (!Options.L && (InfoFlags & InstFlags::FLAGS_VEX_L_1)) {
+      return DecodedBlockStatus::INVALID_INST;
+    }
   }
 
-  if (Options.L && (Info->Flags & InstFlags::FLAGS_VEX_L_0)) {
-    return DecodedBlockStatus::INVALID_INST;
-  } else if (!Options.L && (Info->Flags & InstFlags::FLAGS_VEX_L_1)) {
-    return DecodedBlockStatus::INVALID_INST;
-  }
-
-  const bool UseVEXL = Options.L && !(Info->Flags & InstFlags::FLAGS_VEX_L_IGNORE);
-
-  // This is used for ModRM register modification
-  // For both modrm.reg and modrm.rm(when mod == 0b11) when value is >= 0b100
-  // then it changes from expected registers to the high 8bits of the lower registers
-  // Bit annoying to support
-  // In the case of no modrm (REX in byte situation) then it is unaffected
-  bool Is8BitSrc {};
-  bool Is8BitDest {};
+  const bool UseVEXL = Options.L && !(InfoFlags & InstFlags::FLAGS_VEX_L_IGNORE);
 
   // If we require ModRM and haven't decoded it yet, do it now
   // Some instructions have to read modrm upfront, others do it later
-  if (HasMODRM && !(DecodeInst->Flags & DecodeFlags::FLAG_DECODED_MODRM)) {
+  if (HasMODRM && !(InstFlags & DecodeFlags::FLAG_DECODED_MODRM)) {
     DecodeInst->ModRM = ReadByte();
-    DecodeInst->Flags |= DecodeFlags::FLAG_DECODED_MODRM;
+    InstFlags |= DecodeFlags::FLAG_DECODED_MODRM;
   }
 
   // New instruction size decoding
+  uint32_t DstDec;
+  uint32_t SrcDec;
   {
-    // Decode destinations first
-    const auto DstSizeFlag = FEXCore::X86Tables::InstFlags::GetSizeDstFlags(Info->Flags);
-    const auto SrcSizeFlag = FEXCore::X86Tables::InstFlags::GetSizeSrcFlags(Info->Flags);
+    const bool CanBe64Dst = BlockInfo.Is64BitMode || HasXMMDst || HasMMDst;
+    const bool CanBe64Src = BlockInfo.Is64BitMode || HasXMMSrc || HasMMSrc;
 
-    if (DstSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_8BIT) {
-      DecodeInst->Flags |= DecodeFlags::GenSizeDstSize(DecodeFlags::SIZE_8BIT);
-      DestSize = 1;
-      Is8BitDest = true;
-    } else if (DstSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_16BIT) {
-      DecodeInst->Flags |= DecodeFlags::GenSizeDstSize(DecodeFlags::SIZE_16BIT);
-      DestSize = 2;
-    } else if (DstSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_128BIT) {
-      if (UseVEXL) {
-        DecodeInst->Flags |= DecodeFlags::GenSizeDstSize(DecodeFlags::SIZE_256BIT);
-        DestSize = 32;
-      } else {
-        DecodeInst->Flags |= DecodeFlags::GenSizeDstSize(DecodeFlags::SIZE_128BIT);
-        DestSize = 16;
-      }
-    } else if (DstSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_256BIT) {
-      DecodeInst->Flags |= DecodeFlags::GenSizeDstSize(DecodeFlags::SIZE_256BIT);
-      DestSize = 32;
-    } else if (HasNarrowingDisplacement &&
-               (DstSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_DEF || DstSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_64BITDEF)) {
-      // See table 1-2. Operand-Size Overrides for this decoding
-      // If the default operating mode is 32bit and we have the operand size flag then the operating size drops to 16bit
-      DecodeInst->Flags |= DecodeFlags::GenSizeDstSize(DecodeFlags::SIZE_16BIT);
-      DestSize = 2;
-    } else if ((HasXMMDst || HasMMDst || BlockInfo.Is64BitMode) && (HasWideningDisplacement || DstSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_64BIT ||
-                                                                    DstSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_64BITDEF)) {
-      DecodeInst->Flags |= DecodeFlags::GenSizeDstSize(DecodeFlags::SIZE_64BIT);
-      DestSize = 8;
+    if ((InfoFlags >> FEXCore::X86Tables::InstFlags::FLAGS_SIZE_DST_OFF) == 0 && CanBe64Dst == CanBe64Src) [[likely]] {
+      DstDec = SrcDec = HasNarrowingDisplacement ? DecodeFlags::SIZE_16BIT :
+                        (CanBe64Dst && HasWideningDisplacement) ? DecodeFlags::SIZE_64BIT : DecodeFlags::SIZE_32BIT;
     } else {
-      DecodeInst->Flags |= DecodeFlags::GenSizeDstSize(DecodeFlags::SIZE_32BIT);
-      DestSize = 4;
+      const auto DstSizeFlag = FEXCore::X86Tables::InstFlags::GetSizeDstFlags(InfoFlags);
+      const auto SrcSizeFlag = FEXCore::X86Tables::InstFlags::GetSizeSrcFlags(InfoFlags);
+
+      auto ResolveSize = [&](uint64_t SizeFlag, bool CanBe64) -> uint32_t {
+        switch (SizeFlag) {
+        case FEXCore::X86Tables::InstFlags::SIZE_DEF:
+          if (HasNarrowingDisplacement) {
+            return DecodeFlags::SIZE_16BIT;
+          }
+          return (CanBe64 && HasWideningDisplacement) ? DecodeFlags::SIZE_64BIT : DecodeFlags::SIZE_32BIT;
+        case FEXCore::X86Tables::InstFlags::SIZE_8BIT: return DecodeFlags::SIZE_8BIT;
+        case FEXCore::X86Tables::InstFlags::SIZE_16BIT: return DecodeFlags::SIZE_16BIT;
+        case FEXCore::X86Tables::InstFlags::SIZE_32BIT:
+          return (CanBe64 && HasWideningDisplacement) ? DecodeFlags::SIZE_64BIT : DecodeFlags::SIZE_32BIT;
+        case FEXCore::X86Tables::InstFlags::SIZE_64BIT:
+          return CanBe64 ? DecodeFlags::SIZE_64BIT : DecodeFlags::SIZE_32BIT;
+        case FEXCore::X86Tables::InstFlags::SIZE_128BIT:
+          return UseVEXL ? DecodeFlags::SIZE_256BIT : DecodeFlags::SIZE_128BIT;
+        case FEXCore::X86Tables::InstFlags::SIZE_256BIT: return DecodeFlags::SIZE_256BIT;
+        case FEXCore::X86Tables::InstFlags::SIZE_64BITDEF:
+          if (HasNarrowingDisplacement) {
+            return DecodeFlags::SIZE_16BIT;
+          }
+          return CanBe64 ? DecodeFlags::SIZE_64BIT : DecodeFlags::SIZE_32BIT;
+        default: FEX_UNREACHABLE;
+        }
+      };
+
+      DstDec = ResolveSize(DstSizeFlag, CanBe64Dst);
+      SrcDec = (SrcSizeFlag == DstSizeFlag && CanBe64Src == CanBe64Dst) ? DstDec : ResolveSize(SrcSizeFlag, CanBe64Src);
     }
 
-    // Decode sources
-    if (SrcSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_8BIT) {
-      DecodeInst->Flags |= DecodeFlags::GenSizeSrcSize(DecodeFlags::SIZE_8BIT);
-      Is8BitSrc = true;
-    } else if (SrcSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_16BIT) {
-      DecodeInst->Flags |= DecodeFlags::GenSizeSrcSize(DecodeFlags::SIZE_16BIT);
-    } else if (SrcSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_128BIT) {
-      if (UseVEXL) {
-        DecodeInst->Flags |= DecodeFlags::GenSizeSrcSize(DecodeFlags::SIZE_256BIT);
-      } else {
-        DecodeInst->Flags |= DecodeFlags::GenSizeSrcSize(DecodeFlags::SIZE_128BIT);
-      }
-    } else if (SrcSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_256BIT) {
-      DecodeInst->Flags |= DecodeFlags::GenSizeSrcSize(DecodeFlags::SIZE_256BIT);
-    } else if (HasNarrowingDisplacement &&
-               (SrcSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_DEF || SrcSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_64BITDEF)) {
-      // See table 1-2. Operand-Size Overrides for this decoding
-      // If the default operating mode is 32bit and we have the operand size flag then the operating size drops to 16bit
-      DecodeInst->Flags |= DecodeFlags::GenSizeSrcSize(DecodeFlags::SIZE_16BIT);
-    } else if ((HasXMMSrc || HasMMSrc || BlockInfo.Is64BitMode) && (HasWideningDisplacement || SrcSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_64BIT ||
-                                                                    SrcSizeFlag == FEXCore::X86Tables::InstFlags::SIZE_64BITDEF)) {
-      DecodeInst->Flags |= DecodeFlags::GenSizeSrcSize(DecodeFlags::SIZE_64BIT);
-    } else {
-      DecodeInst->Flags |= DecodeFlags::GenSizeSrcSize(DecodeFlags::SIZE_32BIT);
-    }
+    InstFlags |= DecodeFlags::GenSizeDstSize(DstDec) | DecodeFlags::GenSizeSrcSize(SrcDec);
+    DecodeInst->Flags = InstFlags;
   }
+
+  const bool Is8BitDest = (DstDec == DecodeFlags::SIZE_8BIT);
+  const bool Is8BitSrc = (SrcDec == DecodeFlags::SIZE_8BIT);
 
   auto* CurrentDest = &DecodeInst->Dest;
 
-  if (HAS_NON_XMM_SUBFLAG(Info->Flags, FEXCore::X86Tables::InstFlags::FLAGS_SF_REX_IN_BYTE)) {
+  if (HAS_NON_XMM_SUBFLAG(InfoFlags, FEXCore::X86Tables::InstFlags::FLAGS_SF_REX_IN_BYTE)) {
     LOGMAN_THROW_A_FMT(!HasMODRM, "This instruction shouldn't have ModRM!");
 
     // If the REX is in the byte that means the lower nibble of the OP contains the destination GPR
@@ -586,52 +695,74 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
     CurrentDest->Type = DecodedOperand::OpType::GPR;
     DecodeInst->Dest.Data.GPR.HighBits = (Is8BitDest && !HasREX && (Op & 0b111) >= 0b100);
     CurrentDest->Data.GPR.GPR =
-      MapModRMToReg(DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B ? 1 : 0, Op & 0b111, Is8BitDest, HasREX, false, false);
-
-    if (CurrentDest->Data.GPR.GPR == FEXCore::X86State::REG_INVALID) {
-      return DecodedBlockStatus::INVALID_INST;
-    }
+      MapModRMToReg((InstFlags & DecodeFlags::FLAG_REX_XGPR_B) ? 1 : 0, Op & 0b111, Is8BitDest, HasREX, false, false);
   }
 
   uint8_t Bytes = Info->MoreBytes;
 
-  if ((Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_DISPLACE_SIZE_MUL_2) && HasWideningDisplacement) {
+  if ((InfoFlags & FEXCore::X86Tables::InstFlags::FLAGS_DISPLACE_SIZE_MUL_2) && HasWideningDisplacement) {
     Bytes <<= 1;
   }
-  if ((Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_DISPLACE_SIZE_DIV_2) && HasNarrowingDisplacement) {
+  if ((InfoFlags & FEXCore::X86Tables::InstFlags::FLAGS_DISPLACE_SIZE_DIV_2) && HasNarrowingDisplacement) {
     Bytes >>= 1;
   }
 
-  if ((Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_MEM_OFFSET) && (DecodeInst->Flags & DecodeFlags::FLAG_ADDRESS_SIZE)) {
+  if ((InfoFlags & FEXCore::X86Tables::InstFlags::FLAGS_MEM_OFFSET) && (InstFlags & DecodeFlags::FLAG_ADDRESS_SIZE)) {
     // If we have a memory offset and have the address size override then divide it just like narrowing displacement
     Bytes >>= 1;
   }
 
-  auto ModRMOperand = [&](FEXCore::X86Tables::DecodedOperand& GPR, FEXCore::X86Tables::DecodedOperand& NonGPR, bool HasXMMGPR,
-                          bool HasXMMNonGPR, bool HasMMGPR, bool HasMMNonGPR, bool GPR8Bit, bool NonGPR8Bit) {
+  size_t CurrentSrc = 0;
+
+  const auto VEXOperand = HasVEXMeta ? (InfoFlags & FEXCore::X86Tables::InstFlags::FLAGS_VEX_SRC_MASK) : FEXCore::X86Tables::InstFlags::FLAGS_VEX_NO_OPERAND;
+  if (HasVEXMeta) [[unlikely]] {
+    if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_NO_OPERAND && Options.vvvv) {
+      return DecodedBlockStatus::INVALID_INST;
+    }
+
+    if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_1ST_SRC) {
+      DecodeInst->Src[CurrentSrc].Type = DecodedOperand::OpType::GPR;
+      DecodeInst->Src[CurrentSrc].Data.GPR.HighBits = false;
+
+      // If we have XMM flags at all, then SRC 1 cannot be a GPR. The only case where
+      // this is possible is with BMI1 and BMI2 instructions (which are all GPR-based
+      // and don't use XMM flags)
+      DecodeInst->Src[CurrentSrc].Data.GPR.GPR = MapVEXToReg(Options.vvvv, HasXMMFlags);
+
+      ++CurrentSrc;
+    }
+  }
+
+  if (HasMODRM) {
     FEXCore::X86Tables::ModRMDecoded ModRM;
     ModRM.Hex = DecodeInst->ModRM;
 
-    if (ModRM.reg != 0b000 && (Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SF_MOD_ZERO_REG)) {
-      return false;
+    if ((InfoFlags & (InstFlags::FLAGS_SF_MOD_ZERO_REG | InstFlags::FLAGS_SF_MOD_MEM_ONLY | InstFlags::FLAGS_SF_MOD_REG_ONLY)) != 0) [[unlikely]] {
+      if (ModRM.reg != 0b000 && (InfoFlags & InstFlags::FLAGS_SF_MOD_ZERO_REG)) {
+        return DecodedBlockStatus::INVALID_INST;
+      }
+      if (ModRM.mod == 0b11 && (InfoFlags & InstFlags::FLAGS_SF_MOD_MEM_ONLY)) {
+        return DecodedBlockStatus::INVALID_INST;
+      }
+      if (ModRM.mod != 0b11 && (InfoFlags & InstFlags::FLAGS_SF_MOD_REG_ONLY)) {
+        return DecodedBlockStatus::INVALID_INST;
+      }
     }
 
-    if (ModRM.mod == 0b11 && (Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SF_MOD_MEM_ONLY)) {
-      return false;
-    }
-
-    if (ModRM.mod != 0b11 && (Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SF_MOD_REG_ONLY)) {
-      return false;
-    }
+    const bool ModDst = (InfoFlags & FEXCore::X86Tables::InstFlags::FLAGS_SF_MOD_DST) != 0;
+    auto& GPR = ModDst ? DecodeInst->Src[CurrentSrc] : DecodeInst->Dest;
+    auto& NonGPR = ModDst ? DecodeInst->Dest : DecodeInst->Src[CurrentSrc];
+    const bool HasXMMGPR = ModDst ? HasXMMSrc : HasXMMDst;
+    const bool HasXMMNonGPR = ModDst ? HasXMMDst : HasXMMSrc;
+    const bool HasMMGPR = ModDst ? HasMMSrc : HasMMDst;
+    const bool HasMMNonGPR = ModDst ? HasMMDst : HasMMSrc;
+    const bool GPR8Bit = ModDst ? Is8BitSrc : Is8BitDest;
+    const bool NonGPR8Bit = ModDst ? Is8BitDest : Is8BitSrc;
 
     // Decode the GPR source first
     GPR.Type = DecodedOperand::OpType::GPR;
     GPR.Data.GPR.HighBits = (GPR8Bit && ModRM.reg >= 0b100 && !HasREX);
-    GPR.Data.GPR.GPR = MapModRMToReg(DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_R ? 1 : 0, ModRM.reg, GPR8Bit, HasREX, HasXMMGPR, HasMMGPR);
-
-    if (GPR.Data.GPR.GPR == FEXCore::X86State::REG_INVALID) {
-      return false;
-    }
+    GPR.Data.GPR.GPR = MapModRMToReg((InstFlags & DecodeFlags::FLAG_REX_XGPR_R) ? 1 : 0, ModRM.reg, GPR8Bit, HasREX, HasXMMGPR, HasMMGPR);
 
     // ModRM.mod == 0b11 == Register
     // ModRM.Mod != 0b11 == Register-direct addressing
@@ -639,77 +770,45 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
       NonGPR.Type = DecodedOperand::OpType::GPR;
       NonGPR.Data.GPR.HighBits = (NonGPR8Bit && ModRM.rm >= 0b100 && !HasREX);
       NonGPR.Data.GPR.GPR =
-        MapModRMToReg(DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B ? 1 : 0, ModRM.rm, NonGPR8Bit, HasREX, HasXMMNonGPR, HasMMNonGPR);
-      if (NonGPR.Data.GPR.GPR == FEXCore::X86State::REG_INVALID) {
-        return false;
-      }
+        MapModRMToReg((InstFlags & DecodeFlags::FLAG_REX_XGPR_B) ? 1 : 0, ModRM.rm, NonGPR8Bit, HasREX, HasXMMNonGPR, HasMMNonGPR);
     } else {
       // Only decode if we haven't pre-decoded
-      if (NonGPR.IsNone()) {
-        auto Disp = DecodeModRMs_Disp[Has16BitAddressing];
-        (this->*Disp)(&NonGPR, ModRM);
-      }
-    }
-
-    return true;
-  };
-
-  size_t CurrentSrc = 0;
-
-  const auto VEXOperand = Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_VEX_SRC_MASK;
-  if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_NO_OPERAND && Options.vvvv) {
-    return DecodedBlockStatus::INVALID_INST;
-  }
-
-  if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_1ST_SRC) {
-    DecodeInst->Src[CurrentSrc].Type = DecodedOperand::OpType::GPR;
-    DecodeInst->Src[CurrentSrc].Data.GPR.HighBits = false;
-
-    // If we have XMM flags at all, then SRC 1 cannot be a GPR. The only case where
-    // this is possible is with BMI1 and BMI2 instructions (which are all GPR-based
-    // and don't use XMM flags)
-    DecodeInst->Src[CurrentSrc].Data.GPR.GPR = MapVEXToReg(Options.vvvv, HasXMMFlags);
-
-    ++CurrentSrc;
-  }
-
-  if (Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_MODRM) {
-    if (Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SF_MOD_DST) {
-      if (!ModRMOperand(DecodeInst->Src[CurrentSrc], DecodeInst->Dest, HasXMMSrc, HasXMMDst, HasMMSrc, HasMMDst, Is8BitSrc, Is8BitDest)) {
-        return DecodedBlockStatus::INVALID_INST;
-      }
-    } else {
-      if (!ModRMOperand(DecodeInst->Dest, DecodeInst->Src[CurrentSrc], HasXMMDst, HasXMMSrc, HasMMDst, HasMMSrc, Is8BitDest, Is8BitSrc)) {
-        return DecodedBlockStatus::INVALID_INST;
+      if (NonGPR.IsNone()) [[likely]] {
+        if (!Has16BitAddressing) [[likely]] {
+          DecodeModRM_64(&NonGPR, ModRM);
+        } else {
+          DecodeModRM_16(&NonGPR, ModRM);
+        }
       }
     }
     ++CurrentSrc;
   }
 
-  if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_2ND_SRC) {
-    DecodeInst->Src[CurrentSrc].Type = DecodedOperand::OpType::GPR;
-    DecodeInst->Src[CurrentSrc].Data.GPR.HighBits = false;
-    DecodeInst->Src[CurrentSrc].Data.GPR.GPR = MapVEXToReg(Options.vvvv, HasXMMSrc);
-    ++CurrentSrc;
-  }
+  if (HasVEXMeta) [[unlikely]] {
+    if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_2ND_SRC) {
+      DecodeInst->Src[CurrentSrc].Type = DecodedOperand::OpType::GPR;
+      DecodeInst->Src[CurrentSrc].Data.GPR.HighBits = false;
+      DecodeInst->Src[CurrentSrc].Data.GPR.GPR = MapVEXToReg(Options.vvvv, HasXMMSrc);
+      ++CurrentSrc;
+    }
 
-  if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_DST) {
-    CurrentDest->Type = DecodedOperand::OpType::GPR;
-    CurrentDest->Data.GPR.HighBits = false;
-    CurrentDest->Data.GPR.GPR = MapVEXToReg(Options.vvvv, HasXMMDst);
+    if (VEXOperand == FEXCore::X86Tables::InstFlags::FLAGS_VEX_DST) {
+      CurrentDest->Type = DecodedOperand::OpType::GPR;
+      CurrentDest->Data.GPR.HighBits = false;
+      CurrentDest->Data.GPR.GPR = MapVEXToReg(Options.vvvv, HasXMMDst);
+    }
   }
 
   if (Bytes <= 8 && Bytes > 0) {
     auto [Literal, IsRelocation] = ReadData(Bytes);
-    if (IsRelocation) {
+    if (IsRelocation) [[unlikely]] {
       DecodeInst->Src[CurrentSrc].Type = DecodedOperand::OpType::LiteralRelocation;
       DecodeInst->Src[CurrentSrc].Data.LiteralRelocation.EntrypointOffset = Literal;
     } else {
       DecodeInst->Src[CurrentSrc].Data.Literal.Size = Bytes;
 
-      if ((Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SRC_SEXT) ||
-          (DecodeFlags::GetSizeDstFlags(DecodeInst->Flags) == DecodeFlags::SIZE_64BIT &&
-           Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SRC_SEXT64BIT)) {
+      if ((InfoFlags & FEXCore::X86Tables::InstFlags::FLAGS_SRC_SEXT) ||
+          (DstDec == DecodeFlags::SIZE_64BIT && (InfoFlags & FEXCore::X86Tables::InstFlags::FLAGS_SRC_SEXT64BIT))) {
         if (Bytes == 1) {
           Literal = static_cast<int8_t>(Literal);
         } else if (Bytes == 2) {
@@ -717,7 +816,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
         } else {
           Literal = static_cast<int32_t>(Literal);
         }
-        DecodeInst->Src[CurrentSrc].Data.Literal.Size = DestSize;
+        DecodeInst->Src[CurrentSrc].Data.Literal.Size = static_cast<uint8_t>(1U << (DstDec - 1));
       }
 
       DecodeInst->Src[CurrentSrc].Type = DecodedOperand::OpType::Literal;
@@ -725,14 +824,14 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
     }
 
     Bytes = 0;
-  } else {
+  } else if (Bytes > 8) [[unlikely]] {
     // All real x86 instructions have byte sizes that are 8-bytes or less.
     // Thunk instruction has an additional 32-byte SHA256 payload that needs to be accounted for.
     InstructionSize += Bytes;
     Bytes = 0;
   }
 
-  if ((DecodeInst->Flags & DecodeFlags::FLAG_LOCK) && DecodeInst->Dest.IsGPR()) {
+  if ((InstFlags & DecodeFlags::FLAG_LOCK) && DecodeInst->Dest.IsGPR()) [[unlikely]] {
     // Instruction has lock prefix, but the destination isn't memory, this is invalid.
     return DecodedBlockStatus::UNIMPLEMENTED_INST;
   }
@@ -741,7 +840,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
                      DecodeInst->OP, DecodeInst->TableInfo->Name ?: "UND", InstructionSize, Bytes);
   DecodeInst->InstSize = InstructionSize;
   DecodeInst->ValidateSize = InstructionSize;
-  if (InstructionSize <= MAX_INST_SIZE) {
+  if (RecordInstBytes && InstructionSize <= MAX_INST_SIZE) [[unlikely]] {
     DecodeInst->InstCRC = FEXCore::Utils::crc32(Instruction.data(), InstructionSize);
   } else {
     DecodeInst->InstCRC = 0;
@@ -753,11 +852,12 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
   DecodeInst->OPRaw = DecodeInst->OP = Op;
   DecodeInst->TableInfo = Info;
 
-  if (Info->Type == FEXCore::X86Tables::TYPE_UNKNOWN) {
-    return DecodedBlockStatus::INVALID_INST;
+  // A normal instruction is the most likely.
+  if (Info->Type == FEXCore::X86Tables::TYPE_INST) [[likely]] {
+    return NormalOp(Info, Op);
   }
 
-  if (Info->Type == FEXCore::X86Tables::TYPE_INVALID) {
+  if (Info->Type == FEXCore::X86Tables::TYPE_UNKNOWN || Info->Type == FEXCore::X86Tables::TYPE_INVALID) {
     return DecodedBlockStatus::INVALID_INST;
   }
 
@@ -767,10 +867,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
 
   LOGMAN_THROW_A_FMT(Info->Type != FEXCore::X86Tables::TYPE_REX_PREFIX, "REX PREFIX should have been decoded before this!");
 
-  // A normal instruction is the most likely.
-  if (Info->Type == FEXCore::X86Tables::TYPE_INST) [[likely]] {
-    return NormalOp(Info, Op);
-  } else if (Info->Type == FEXCore::X86Tables::TYPE_ARCH_DISPATCHER) [[unlikely]] {
+  if (Info->Type == FEXCore::X86Tables::TYPE_ARCH_DISPATCHER) [[unlikely]] {
     // Dispatcher Op.
     return NormalOp(&Info->OpcodeDispatcher.Indirect[BlockInfo.Is64BitMode ? 1 : 0], Op);
   } else if (Info->Type >= FEXCore::X86Tables::TYPE_GROUP_1 && Info->Type <= FEXCore::X86Tables::TYPE_GROUP_11) {
@@ -928,25 +1025,91 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
   FEX_UNREACHABLE;
 }
 
+inline void Decoder::DecodeREXIfValid(int8_t ExpectedOffset) {
+  static_assert((0b001U << 8) == DecodeFlags::FLAG_REX_XGPR_B && (0b010U << 8) == DecodeFlags::FLAG_REX_XGPR_X &&
+                (0b100U << 8) == DecodeFlags::FLAG_REX_XGPR_R);
+  LOGMAN_THROW_A_FMT(ExpectedOffset < 0, "Expecting an negative offset for the REX offset!");
+  const int8_t REXIndex = InstructionSize + ExpectedOffset;
+
+  if (DecodeInst->REXIndex != 0 && DecodeInst->REXIndex == REXIndex) {
+    const uint32_t Op = REXByte;
+    uint32_t Flags = DecodeInst->Flags | DecodeFlags::FLAG_REX_PREFIX | ((Op & 0b0111U) << 8);
+    if (Op & 0b1000U) {
+      Flags |= DecodeFlags::FLAG_REX_WIDENING;
+      DecodeFlags::PushOpAddr(&Flags, DecodeFlags::FLAG_WIDENING_SIZE_LAST);
+    }
+    DecodeInst->Flags = Flags;
+  }
+}
+
 Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
   InstructionSize = 0;
   LastEscapePrefix = 0;
-  Instruction.fill(0);
+  REXByte = 0;
+
+  if (!RecordInstBytes && !HasDebugBreakpoints && !Relocations && InstStream.AdjustedInstStream == InstStream.InstStream) [[likely]] {
+    if (PC >= FastBufAddr && PC < FastBufEnd) [[likely]] {
+      const uint64_t Avail = FastBufEnd - PC;
+      if (Avail >= MAX_INST_SIZE || (PC & FEXCore::Utils::FEX_PAGE_MASK) != ((PC + Avail) & FEXCore::Utils::FEX_PAGE_MASK) ||
+          FastBufEnd == ExecutableRangeEnd) [[likely]] {
+        FastPtr = FastBuf.data() + (PC - FastBufAddr);
+        FastLimit = static_cast<uint8_t>(std::min<uint64_t>(MAX_INST_SIZE, Avail));
+      } else {
+        RefillFastBuf(PC);
+      }
+    } else if (PC >= ExecutableRangeBase && PC < ExecutableRangeEnd && !ExecutableRangeNeedsInlineSMCChecks) {
+      RefillFastBuf(PC);
+    } else {
+      FastPtr = nullptr;
+      FastLimit = 0;
+    }
+  } else {
+    FastPtr = nullptr;
+    FastLimit = 0;
+  }
 
   if (DecodedSize >= DecodedBufferWritable) [[unlikely]] {
     constexpr size_t EntrySize = sizeof(FEXCore::X86Tables::DecodedInst);
     DecodedBufferWritable = PoolObject.MakeWritable(0, 0, EntrySize * DefaultDecodedBufferSize, EntrySize * (DecodedSize + 1)) / EntrySize;
   }
   DecodeInst = &DecodedBuffer[DecodedSize];
-  memset(DecodeInst, 0, sizeof(DecodedInst));
   DecodeInst->PC = PC;
+  DecodeInst->Dest.Type = DecodedOperand::OpType::Nothing;
+  DecodeInst->Src[0].Type = DecodedOperand::OpType::Nothing;
+  DecodeInst->Src[1].Type = DecodedOperand::OpType::Nothing;
+  DecodeInst->Src[2].Type = DecodedOperand::OpType::Nothing;
+  std::memset(&DecodeInst->Flags, 0, sizeof(DecodedInst) - offsetof(DecodedInst, Flags));
 
   for (;;) {
-    if (InstructionSize >= MAX_INST_SIZE) {
+    if (InstructionSize >= MAX_INST_SIZE) [[unlikely]] {
       return DecodedBlockStatus::INVALID_INST;
     }
     uint8_t Op = ReadByte();
     switch (Op) {
+    case 0x40 ... 0x4F:
+      if (BlockInfo.Is64BitMode) [[likely]] {
+        DecodeInst->REXIndex = InstructionSize;
+        REXByte = Op;
+        break;
+      }
+      [[fallthrough]];
+    default:
+      [[likely]] { // Default base table
+        const X86InstInfo* Info = &FEXCore::X86Tables::BaseOps[Op];
+        if (Info->Type == FEXCore::X86Tables::TYPE_ARCH_DISPATCHER) {
+          Info = &Info->OpcodeDispatcher.Indirect[BlockInfo.Is64BitMode ? 1 : 0];
+        }
+
+        if (Info->Type == FEXCore::X86Tables::TYPE_REX_PREFIX) {
+          DecodeInst->REXIndex = InstructionSize;
+          REXByte = Op;
+        } else {
+          DecodeREXIfValid();
+          return NormalOpHeader(Info, Op);
+        }
+
+        break;
+      }
     case 0x0F: { // Escape Op
       uint8_t EscapeOp = ReadByte();
       switch (EscapeOp) {
@@ -967,8 +1130,11 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
           // All 3DNow! instructions have the second argument as the rm handler
           // We need to decode it upfront to get the displacement out of the way
           if (ModRM.mod != 0b11) {
-            auto Disp = DecodeModRMs_Disp[Has16BitAddressing];
-            (this->*Disp)(&DecodeInst->Src[0], ModRM);
+            if (!Has16BitAddressing) [[likely]] {
+              DecodeModRM_64(&DecodeInst->Src[0], ModRM);
+            } else {
+              DecodeModRM_16(&DecodeInst->Src[0], ModRM);
+            }
           }
 
           // Take a peek at the op just past the displacement
@@ -1034,9 +1200,10 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
           // If any of these three prefixes are used then it falls down the subtable
           // Additionally: If you hit repeat of differnt prefixes then only the LAST one before this one works for subtable selection
 
-          const bool NoOverlay = (FEXCore::X86Tables::SecondBaseOps[EscapeOp].Flags & InstFlags::FLAGS_NO_OVERLAY) != 0;
-          const bool NoOverlay66 = (FEXCore::X86Tables::SecondBaseOps[EscapeOp].Flags & InstFlags::FLAGS_NO_OVERLAY66) != 0;
-          const bool NoPrefixOrder = (FEXCore::X86Tables::SecondBaseOps[EscapeOp].Flags & InstFlags::FLAGS_NO_PREFIX_ORDER) != 0;
+          const auto EscapeFlags = FEXCore::X86Tables::SecondBaseOps[EscapeOp].Flags;
+          const bool NoOverlay = (EscapeFlags & InstFlags::FLAGS_NO_OVERLAY) != 0;
+          const bool NoOverlay66 = (EscapeFlags & InstFlags::FLAGS_NO_OVERLAY66) != 0;
+          const bool NoPrefixOrder = (EscapeFlags & InstFlags::FLAGS_NO_PREFIX_ORDER) != 0;
 
           DecodeREXIfValid(-2);
           if (NoOverlay) { // This section of the table ignores prefix extention
@@ -1110,69 +1277,17 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
     case 0x65: // GS prefix
       DecodeInst->Flags = (DecodeInst->Flags & ~FEXCore::X86Tables::DecodeFlags::FLAG_SEGMENTS) | DecodeFlags::FLAG_GS_PREFIX;
       break;
-    default:
-      [[likely]] { // Default base table
-        const X86InstInfo* Info = &FEXCore::X86Tables::BaseOps[Op];
-        if (Info->Type == FEXCore::X86Tables::TYPE_ARCH_DISPATCHER) {
-          Info = &Info->OpcodeDispatcher.Indirect[BlockInfo.Is64BitMode ? 1 : 0];
-        }
-
-        if (Info->Type == FEXCore::X86Tables::TYPE_REX_PREFIX) {
-          DecodeInst->REXIndex = InstructionSize;
-        } else {
-          DecodeREXIfValid();
-          return NormalOpHeader(Info, Op);
-        }
-
-        break;
-      }
-    }
-  }
-
-  if (DecodeInst->Dest.IsGPR()) {
-    return DecodedBlockStatus::INVALID_INST;
-  }
-
-  return DecodedBlockStatus::SUCCESS;
-}
-
-void Decoder::DecodeREXIfValid(int8_t ExpectedOffset) {
-  LOGMAN_THROW_A_FMT(ExpectedOffset < 0, "Expecting an negative offset for the REX offset!");
-  const int8_t REXIndex = InstructionSize + ExpectedOffset;
-
-  if (DecodeInst->REXIndex != 0 && DecodeInst->REXIndex == REXIndex) {
-    const uint8_t Op = Instruction[REXIndex - 1];
-    DecodeInst->Flags |= DecodeFlags::FLAG_REX_PREFIX;
-
-    // Widening displacement
-    if (Op & 0b1000) {
-      DecodeInst->Flags |= DecodeFlags::FLAG_REX_WIDENING;
-      DecodeFlags::PushOpAddr(&DecodeInst->Flags, DecodeFlags::FLAG_WIDENING_SIZE_LAST);
-    }
-
-    // XGPR_B bit set
-    if (Op & 0b0001) {
-      DecodeInst->Flags |= DecodeFlags::FLAG_REX_XGPR_B;
-    }
-
-    // XGPR_X bit set
-    if (Op & 0b0010) {
-      DecodeInst->Flags |= DecodeFlags::FLAG_REX_XGPR_X;
-    }
-
-    // XGPR_R bit set
-    if (Op & 0b0100) {
-      DecodeInst->Flags |= DecodeFlags::FLAG_REX_XGPR_R;
     }
   }
 }
 
-Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC, bool BlockForceFullSMC) {
   // Will be set if DecodeInstructionImpl tries to read non-executable memory
   HitNonExecutableRange = false;
   HitInlineSMCCheckRange = false;
   HitBadRelocation = false;
   HitBreakpoint = ~0U;
+  RecordInstBytes = FullSMCChecks || BlockForceFullSMC || ExecutableRangeNeedsInlineSMCChecks;
   auto ErrorDuringDecoding = DecodeInstructionImpl(PC);
 
   if (ErrorDuringDecoding != DecodedBlockStatus::SUCCESS || HitNonExecutableRange || HitBadRelocation) [[unlikely]] {
@@ -1195,7 +1310,10 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
       // executable prefix bytes are patched.
       const uint8_t ValidateSize = static_cast<uint8_t>(std::min<size_t>(InstructionSize, MAX_INST_SIZE));
       DecodeInst->ValidateSize = ValidateSize;
-      DecodeInst->InstCRC = ValidateSize ? FEXCore::Utils::crc32(Instruction.data(), ValidateSize) : 0;
+      if (HitInlineSMCCheckRange && !RecordInstBytes && ValidateSize) {
+        BackfillInstBytes();
+      }
+      DecodeInst->InstCRC = (RecordInstBytes && ValidateSize) ? FEXCore::Utils::crc32(Instruction.data(), ValidateSize) : 0;
       return DecodeInst->InstSize ? DecodedBlockStatus::PARTIAL_DECODE_INST : DecodedBlockStatus::NOEXEC_INST;
     }
 
@@ -1213,15 +1331,18 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
     // this cached InvalidOp block on resume.
     const uint8_t ValidateSize = static_cast<uint8_t>(std::min<size_t>(InstructionSize, MAX_INST_SIZE));
     DecodeInst->ValidateSize = ValidateSize;
-    DecodeInst->InstCRC = ValidateSize ? FEXCore::Utils::crc32(Instruction.data(), ValidateSize) : 0;
+    if (HitInlineSMCCheckRange && !RecordInstBytes && ValidateSize) {
+      BackfillInstBytes();
+    }
+    DecodeInst->InstCRC = (RecordInstBytes && ValidateSize) ? FEXCore::Utils::crc32(Instruction.data(), ValidateSize) : 0;
 
     return ErrorDuringDecoding;
-  } else if (!DecodeInst->TableInfo || (DecodeInst->TableInfo->Type == TYPE_INST && !DecodeInst->TableInfo->OpcodeDispatcher.OpDispatch)) {
+  } else if (!DecodeInst->TableInfo || (DecodeInst->TableInfo->Type == TYPE_INST && !DecodeInst->TableInfo->OpcodeDispatcher.OpDispatch)) [[unlikely]] {
     // If there wasn't an error during decoding but we have no dispatcher for the instruction then claim invalid instruction.
     return DecodedBlockStatus::INVALID_INST;
   }
 
-  if (CTX->AreMonoHacksActive() && !CTX->IsHardwareTSOSupported()) {
+  if (CTX->AreMonoHacksActive() && !CTX->IsHardwareTSOSupported()) [[unlikely]] {
     // Unity uses a standard SPSC ringbuffer with cached read/write pointers and thread waiting flags at the following
     // offsets, which are consistent between 32-bit and 64-bit Unity versions from 2015 onwards.
     auto IsKnownAtomicDisplacement = [](uint64_t Displacement) {
@@ -1641,8 +1762,9 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   const auto SavedInstStream = InstStream;
   auto* const SavedDecodeInst = DecodeInst;
   const auto SavedInstructionSize = InstructionSize;
-  const auto SavedInstruction = Instruction;
   const auto SavedLastEscapePrefix = LastEscapePrefix;
+  const auto SavedREXByte = REXByte;
+  const auto SavedRecordInstBytes = RecordInstBytes;
   const auto SavedLastFieldReadOffset = LastFieldReadOffset;
   const auto SavedLastFieldReadSize = LastFieldReadSize;
   const auto SavedCurrentCodePage = CurrentCodePage;
@@ -1748,8 +1870,9 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   InstStream = SavedInstStream;
   DecodeInst = SavedDecodeInst;
   InstructionSize = SavedInstructionSize;
-  Instruction = SavedInstruction;
   LastEscapePrefix = SavedLastEscapePrefix;
+  REXByte = SavedREXByte;
+  RecordInstBytes = SavedRecordInstBytes;
   LastFieldReadOffset = SavedLastFieldReadOffset;
   LastFieldReadSize = SavedLastFieldReadSize;
   CurrentCodePage = SavedCurrentCodePage;
@@ -1761,6 +1884,8 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   ExecutableRangeEnd = SavedExecRangeEnd;
   ExecutableRangeWritable = SavedExecRangeWritable;
   ExecutableRangeNeedsInlineSMCChecks = SavedExecRangeInlineSMC;
+  FastPtr = nullptr;
+  FastLimit = 0;
 
   if (!Matched) {
     return false;
@@ -2279,6 +2404,12 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
   const bool WantsDataMasks = CTX->DiskCache.CanHaveBlock(IsFileBacked);
   const bool CanDedupBlock = !WantsDataMasks && (IsFileBacked ? !CTX->RequiresRelocatableConstants() : !CTX->CodeCache.IsGeneratingCache);
+  FullSMCChecks = CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL;
+  HasDebugBreakpoints = Thread->CurrentFrame->State.Dr7 != 0;
+  FastBufAddr = 0;
+  FastBufEnd = 0;
+  FastPtr = nullptr;
+  FastLimit = 0;
 
   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
     bool Pausing = false;
@@ -2348,25 +2479,34 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       auto OpMinPage = OpAddress & FEXCore::Utils::FEX_PAGE_MASK;
       auto OpMaxPage = OpMaxAddress & FEXCore::Utils::FEX_PAGE_MASK;
 
-      if (!EntryBlock && OpMinPage == OpMaxPage && PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0) [[unlikely]] {
-        // End the multiblock early if we hit 2 consecutive null bytes (add [rax], al) in the same page with the
-        // assumption we are most likely trying to explore garbage code.
-        // Nothing is translated from these bytes, so their page doesn't need to be added (and protected) first.
-        break;
+      if (!EntryBlock && OpMinPage == OpMaxPage) {
+        bool TwoZeros;
+        if (OpAddress >= FastBufAddr && OpAddress + 2 <= FastBufEnd && OpMinPage == CurrentCodePage && !HasDebugBreakpoints) [[likely]] {
+          const size_t Off = OpAddress - FastBufAddr;
+          TwoZeros = (FastBuf[Off] == 0 && FastBuf[Off + 1] == 0);
+        } else {
+          TwoZeros = (PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0);
+        }
+        if (TwoZeros) [[unlikely]] {
+          // End the multiblock early if we hit 2 consecutive null bytes (add [rax], al) in the same page with the
+          // assumption we are most likely trying to explore garbage code.
+          // Nothing is translated from these bytes, so their page doesn't need to be added (and protected) first.
+          break;
+        }
       }
 
       // Before any byte of the instruction is read
-      if (OpMinPage != CurrentCodePage) {
+      if (OpMinPage != CurrentCodePage) [[unlikely]] {
         ProtectCodePage(OpMinPage);
       }
 
-      if (OpMaxPage != CurrentCodePage) {
+      if (OpMaxPage != OpMinPage && OpMaxPage != CurrentCodePage) [[unlikely]] {
         ProtectCodePage(OpMaxPage);
       }
 
       LastFieldReadSize = 0;
-      BlockIt->BlockStatus = DecodeInstruction(OpAddress);
-      if (HitBadRelocation) {
+      BlockIt->BlockStatus = DecodeInstruction(OpAddress, BlockIt->ForceFullSMCDetection);
+      if (HitBadRelocation) [[unlikely]] {
         BlockInfo.TotalInstructionCount = 0;
         BlockInfo.Blocks = {*BlockIt};
         BlockInfo.EntryPoints.clear();
@@ -2378,7 +2518,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       DecodedMinAddress = std::min(DecodedMinAddress, OpAddress);
       DecodedMaxAddress = std::max(DecodedMaxAddress, OpEndAddress);
 
-      if (OpEndAddress > NextBlockStartAddress && !(EntryBlock && EraseBlock)) {
+      if (OpEndAddress > NextBlockStartAddress && !(EntryBlock && EraseBlock)) [[unlikely]] {
         // This instruction would overlap with another so skip adding it to the multiblock. The first one of the unit has to stay, though:
         // the second entry can be inside of it, and nothing can be translated without the entry block.
         break;
@@ -2390,8 +2530,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       ++BlockIt->NumInstructions;
       BlockIt->Size += DecodeInst->InstSize;
 
-      if (HitInlineSMCCheckRange) {
-        BlockIt->ForceFullSMCDetection = true;
+      if (HitInlineSMCCheckRange) [[unlikely]] {
+        if (!BlockIt->ForceFullSMCDetection) {
+          BlockIt->ForceFullSMCDetection = true;
+          BackfillBlockInstCRCs(_InstStream, *BlockIt, BlockIt->NumInstructions - 1);
+        }
       }
 
       // if we weren't provided relocations (guest JIT), try to detect what we can
@@ -2443,34 +2586,39 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         break;
       }
 
-      RecordCodePage(OpMinPage);
-      if (OpMaxPage != OpMinPage && OpAddress + InstructionSize > OpMaxPage) {
+      if (OpMinPage != LastRecordedCodePage) [[unlikely]] {
+        RecordCodePage(OpMinPage);
+      }
+      if (OpMaxPage != OpMinPage && OpAddress + InstructionSize > OpMaxPage) [[unlikely]] {
         RecordCodePage(OpMaxPage);
       }
 
       bool RewrittenRetpoline = false;
-      if ((DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] ||
-           DecodeInst->TableInfo == &X86Tables::BaseOps[0xEB]) &&
-          (DecodeInst->Src[0].IsLiteral() || DecodeInst->Src[0].IsLiteralPatchable())) {
-        const uint64_t LiteralOff =
-          DecodeInst->Src[0].IsLiteral() ? DecodeInst->Src[0].Literal() : DecodeInst->Src[0].Data.LiteralPatchable.Value;
-        if (LiteralOff != 0) {
-          const bool IsCall = DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8];
-          const uint64_t TargetRIP = OpEndAddress + LiteralOff;
-          RewrittenRetpoline =
-            TryRewriteRetpoline(_InstStream, OpAddress, TargetRIP, IsCall, WantsDataMasks, BlockIt->ForceFullSMCDetection, *BlockIt);
+      bool InlinedTinyLeafCall = false;
+      const auto InstTableFlags = DecodeInst->TableInfo->Flags;
+      if ((InstTableFlags & FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP) != 0) [[unlikely]] {
+        if ((DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] ||
+             DecodeInst->TableInfo == &X86Tables::BaseOps[0xEB]) &&
+            (DecodeInst->Src[0].IsLiteral() || DecodeInst->Src[0].IsLiteralPatchable())) {
+          const uint64_t LiteralOff =
+            DecodeInst->Src[0].IsLiteral() ? DecodeInst->Src[0].Literal() : DecodeInst->Src[0].Data.LiteralPatchable.Value;
+          if (LiteralOff != 0) {
+            const bool IsCall = DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8];
+            const uint64_t TargetRIP = OpEndAddress + LiteralOff;
+            RewrittenRetpoline =
+              TryRewriteRetpoline(_InstStream, OpAddress, TargetRIP, IsCall, WantsDataMasks, BlockIt->ForceFullSMCDetection, *BlockIt);
+          }
+        }
+
+        if (!RewrittenRetpoline && DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8] && DecodeInst->Src[0].IsLiteral() &&
+            DecodeInst->Src[0].Literal() != 0) {
+          const uint64_t TargetRIP = OpEndAddress + DecodeInst->Src[0].Literal();
+          InlinedTinyLeafCall =
+            TryInlineTinyLeafCall(_InstStream, OpAddress, OpEndAddress, TargetRIP, WantsDataMasks, BlockIt->ForceFullSMCDetection);
         }
       }
 
-      bool InlinedTinyLeafCall = false;
-      if (!RewrittenRetpoline && DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8] && DecodeInst->Src[0].IsLiteral() &&
-          DecodeInst->Src[0].Literal() != 0) {
-        const uint64_t TargetRIP = OpEndAddress + DecodeInst->Src[0].Literal();
-        InlinedTinyLeafCall =
-          TryInlineTinyLeafCall(_InstStream, OpAddress, OpEndAddress, TargetRIP, WantsDataMasks, BlockIt->ForceFullSMCDetection);
-      }
-
-      if (GuestSizePause) {
+      if (GuestSizePause) [[unlikely]] {
         if (GuestSizePause > DecodeInst->InstSize) {
           GuestSizePause -= DecodeInst->InstSize;
         } else {
@@ -2481,22 +2629,27 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
       // Check if we need to end the entire multiblock
       FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DefaultDecodedBufferSize || TotalInstructions >= MaxInst;
-      if (FinalInstruction) {
+      if (FinalInstruction) [[unlikely]] {
         break;
       }
 
-      if (InlinedTinyLeafCall) {
+      if (InlinedTinyLeafCall) [[unlikely]] {
         if (OpEndAddress == NextBlockStartAddress) {
           break;
         }
-      } else if (!InstCanContinue()) {
+      } else if ((OpEndAddress == NextBlockStartAddress ||
+                  (InstTableFlags & (FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END | FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP)) != 0) &&
+                 !InstCanContinue()) {
         if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP) {
           // If we have multiblock enabled
           // If the branch target is within our multiblock range then we can keep going on
           // We don't want to short circuit this since we want to calculate our ranges still
           // NOTE: This will invalidate BlockIt, this is fine as we immediately break from the loop and EraseBlock cannot be true
           if (CTX->AreMonoHacksActive() && IsBranchMonoTailcall(BlockIt->NumInstructions)) {
-            BlockIt->ForceFullSMCDetection = true;
+            if (!BlockIt->ForceFullSMCDetection) {
+              BlockIt->ForceFullSMCDetection = true;
+              BackfillBlockInstCRCs(_InstStream, *BlockIt, BlockIt->NumInstructions);
+            }
           }
           BranchTargetInMultiblockRange();
         }
@@ -2600,6 +2753,10 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   // Protections may have changed since the last decode, and whether code needs inline SMC checks depends on them
   ExecutableRangeBase = 0;
   ExecutableRangeEnd = 0;
+  FastBufAddr = 0;
+  FastBufEnd = 0;
+  FastPtr = nullptr;
+  FastLimit = 0;
 
   // Decode operating mode from thread's CS segment.
   const auto CSSegment = Core::CPUState::GetSegmentFromIndex(Thread->CurrentFrame->State, Thread->CurrentFrame->State.cs_idx);

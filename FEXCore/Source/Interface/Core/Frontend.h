@@ -323,6 +323,9 @@ public:
 
   void ResetExecutableRangeCache() {
     ExecutableRangeBase = ExecutableRangeEnd = 0;
+    FastBufAddr = FastBufEnd = 0;
+    FastPtr = nullptr;
+    FastLimit = 0;
   }
 
 private:
@@ -340,7 +343,11 @@ private:
   FEX_CONFIG_OPT(EnableCodeCacheValidation, ENABLECODECACHEVALIDATION);
 
   DecodedBlockStatus DecodeInstructionImpl(uint64_t PC);
-  DecodedBlockStatus DecodeInstruction(uint64_t PC);
+  DecodedBlockStatus DecodeInstruction(uint64_t PC, bool BlockForceFullSMC = false);
+
+  void BackfillInstBytes();
+  void BackfillBlockInstCRCs(const uint8_t* BaseInstStream, DecodedBlocks& Block, uint64_t Count);
+  void RefillFastBuf(uint64_t PC);
 
   void BranchTargetInMultiblockRange();
   bool TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall,
@@ -364,8 +371,10 @@ private:
   void RecordCodePage(uint64_t Page);
 
   uint8_t ReadByte();
+  uint8_t ReadByteSlow();
   std::optional<uint8_t> PeekByte(uint8_t Offset);
   std::pair<uint64_t, bool> ReadData(uint8_t Size);
+  std::pair<uint64_t, bool> ReadDataSlow(uint8_t Size);
 
   void SkipBytes(uint8_t Size) {
     InstructionSize += Size;
@@ -414,6 +423,9 @@ private:
   bool HitInlineSMCCheckRange {};
   bool HitNonExecutableRange {};
   bool HitBadRelocation {};
+  bool RecordInstBytes {};
+  bool FullSMCChecks {};
+  bool HasDebugBreakpoints {};
   uint32_t HitBreakpoint {~0U};
 
   struct DecodeStream {
@@ -442,9 +454,15 @@ private:
   }
 
   uint8_t InstructionSize {};
-  // Contains the full decoded instruction, unless it is a `Thunk` instruction.
+  // Contains the full decoded instruction when SMC checks require byte capture.
   std::array<uint8_t, MAX_INST_SIZE> Instruction;
   uint8_t LastEscapePrefix {};
+  uint8_t REXByte {};
+  uint8_t FastLimit {};
+  const uint8_t* FastPtr {};
+  uint64_t FastBufAddr {};
+  uint64_t FastBufEnd {};
+  std::array<uint8_t, 256> FastBuf;
   FEXCore::X86Tables::DecodedInst* DecodeInst;
 
   // This is for multiblock data tracking
@@ -464,14 +482,8 @@ private:
   const fextl::robin_map<uint32_t, GuestRelocationType>* Relocations {nullptr};
 
   // ModRM rm decoding
-  using DecodeModRMPtr = void (FEXCore::Frontend::Decoder::*)(X86Tables::DecodedOperand* Operand, X86Tables::ModRMDecoded ModRM);
   void DecodeModRM_16(X86Tables::DecodedOperand* Operand, X86Tables::ModRMDecoded ModRM);
   void DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModRMDecoded ModRM);
-
-  static constexpr std::array<DecodeModRMPtr, 2> DecodeModRMs_Disp {
-    &FEXCore::Frontend::Decoder::DecodeModRM_64,
-    &FEXCore::Frontend::Decoder::DecodeModRM_16,
-  };
 
   const std::array<X86Tables::X86InstInfo, X86Tables::MAX_X87_TABLE_SIZE>* X87Table;
 
