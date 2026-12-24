@@ -222,11 +222,6 @@
                 ],
         "DestSize": "OpSize::i64Bit"
       },
-      "GPR = GetRoundingMode": {
-        "Desc": ["Gets the current rounding mode options"
-                ],
-        "DestSize": "OpSize::i32Bit"
-      },
 
       "SetRoundingMode GPR:$RoundMode, i1:$SetDAZ, GPR:$MXCSR": {
         "Desc": ["Sets the current rounding mode options for the thread"

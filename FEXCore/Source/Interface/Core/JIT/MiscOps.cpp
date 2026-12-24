@@ -90,33 +90,19 @@ DEF_OP(Break) {
   }
 }
 
-DEF_OP(GetRoundingMode) {
-  auto Dst = GetReg(Node);
-  mrs(Dst, ARMEmitter::SystemRegister::FPCR);
-  ubfx(ARMEmitter::Size::i64Bit, Dst, Dst, 22, 3);
-
-  // FTZ is already in the correct location
-  // Rounding mode is different
-  //
-  // Need to remap rounding mode from order nearest, pos inf, neg inf, toward
-  // zero. Just swapping 01 and 10. That's a bitfield reverse. Round mode is in
-  // bottom two bits. After reversing as a 32-bit operation, it'll be in [31:30]
-  // and ripe for reinsertion back at 0.
-  static_assert(FEXCore::ToUnderlying(IR::RoundMode::Nearest) == 0);
-  static_assert(FEXCore::ToUnderlying(IR::RoundMode::NegInfinity) == 1);
-  static_assert(FEXCore::ToUnderlying(IR::RoundMode::PosInfinity) == 2);
-  static_assert(FEXCore::ToUnderlying(IR::RoundMode::TowardsZero) == 3);
-
-  rbit(ARMEmitter::Size::i32Bit, TMP1, Dst);
-  bfi(ARMEmitter::Size::i64Bit, Dst, TMP1, 30, 2);
-}
-
 DEF_OP(SetRoundingMode) {
   auto Op = IROp->C<IR::IROp_SetRoundingMode>();
   auto Src = GetReg(Op->RoundMode);
   auto MXCSR = GetReg(Op->MXCSR);
 
-  // As above, setup the rounding flags in [31:30]
+  // Need to remap rounding mode from order nearest, neg inf, pos inf, toward
+  // zero. Just swapping 01 and 10. That's a bitfield reverse. Round mode is in
+  // bottom two bits. After reversing as a 32-bit operation, it'll be in [31:30]
+  static_assert(FEXCore::ToUnderlying(IR::RoundMode::Nearest) == 0);
+  static_assert(FEXCore::ToUnderlying(IR::RoundMode::NegInfinity) == 1);
+  static_assert(FEXCore::ToUnderlying(IR::RoundMode::PosInfinity) == 2);
+  static_assert(FEXCore::ToUnderlying(IR::RoundMode::TowardsZero) == 3);
+
   rbit(ARMEmitter::Size::i32Bit, TMP2, Src);
   // and extract
   lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 30);
