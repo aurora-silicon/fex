@@ -369,9 +369,15 @@ fextl::vector<GuestToHostMap::RecordedLink> GuestToHostMap::Retire(const LookupC
   Carried.store(nullptr, std::memory_order_relaxed);
   CarriedStorage.reset();
 
-  RetiredCodePages.reserve(CodePages.size());
+  const bool HadPreexistingRetiredPages = !RetiredCodePages.empty();
+  RetiredCodePages.reserve(RetiredCodePages.size() + CodePages.size());
   for (const auto& [Page, Entries] : CodePages) {
     RetiredCodePages.push_back(Page);
+  }
+  if (HadPreexistingRetiredPages) {
+    std::ranges::sort(RetiredCodePages);
+    const auto Dup = std::ranges::unique(RetiredCodePages);
+    RetiredCodePages.erase(Dup.begin(), Dup.end());
   }
 
   // No block of this generation may be found through L3 anymore. Once delinked, its blocks can still be copied elsewhere.
