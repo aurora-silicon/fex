@@ -205,6 +205,12 @@ protected:
   // We can't guarantee only the lower 64bits are used so flush everything
   static constexpr uint32_t CALLER_FPR_MASK = ~0U;
 
+  // Loads two 128-bit registers from consecutive memory, with LDP or with two LDRs if that is faster.
+  // Takes the offsets of LDP. Clobbers TMP1 if the offset is below -256.
+  void LoadVectorPair(ARMEmitter::VRegister Reg1, ARMEmitter::VRegister Reg2, ARMEmitter::Register Base, int32_t Offset);
+  // The same for post-index: loads from Base, then adds Offset to it.
+  void LoadVectorPairPostIndex(ARMEmitter::VRegister Reg1, ARMEmitter::VRegister Reg2, ARMEmitter::Register Base, int32_t Offset);
+
   // Generic push and pop vector registers.
   void PushVectorRegisters(ARMEmitter::Register TmpReg, bool SVERegs, std::span<const ARMEmitter::VRegister> VRegs);
   void PushGeneralRegisters(ARMEmitter::Register TmpReg, std::span<const ARMEmitter::Register> Regs);

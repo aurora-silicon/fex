@@ -24,7 +24,6 @@ const std::array<std::string_view, FEXCore::Telemetry::TelemetryType::TYPE_LAST>
   "16bit CAS Tear",
   "32bit CAS Tear",
   "64bit CAS Tear",
-  "128bit CAS Tear",
   "Crash mask",
   "Write 32-bit Segment ES",
   "Write 32-bit Segment SS",

@@ -6,6 +6,7 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/X86Enums.h>
+#include <FEXCore/Utils/FPState.h>
 
 #include <signal.h>
 #include <string.h>
@@ -27,6 +28,8 @@ enum ContextFlags : uint32_t {
   CONTEXT_FLAG_EXACT_STATE = (1U << 4),
   // The interrupted code was going to leave its block, see ThreadStateObject::SignalInfo::LeaveBlock.
   CONTEXT_FLAG_LEAVE_BLOCK = (1U << 5),
+  // ThreadStateObject::SignalInfo::SentFaultsAllowed of the interrupted code.
+  CONTEXT_FLAG_SENT_FAULTS_ALLOWED = (1U << 6),
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
@@ -113,6 +116,10 @@ static inline mcontext_t* GetMContext(void* ucontext) {
   return &_context->uc_mcontext;
 }
 
+// If bit 55 is clear, the CPU ignores the top byte of an address, and the kernel removes it in fault_address.
+static inline uint64_t WithoutIgnoredByte(uint64_t Address) {
+  return Address & (1ULL << 55) ? Address : Address & ((1ULL << 56) - 1);
+}
 
 #ifdef ARCHITECTURE_arm64
 
@@ -204,36 +211,34 @@ static inline __uint128_t* GetArmFPRs(void* ucontext) {
   return &HostState->FPRs[0];
 }
 
-static inline void ClearArmAFP(void* ucontext) {
+static inline uint32_t* GetArmFPCR(void* ucontext) {
   auto MContext = GetMContext(ucontext);
   HostFPRState* HostState = reinterpret_cast<HostFPRState*>(&MContext->__reserved[0]);
   LOGMAN_THROW_A_FMT(HostState->Head.Magic == FPR_MAGIC, "Wrong FPR Magic: 0x{:08x}", HostState->Head.Magic);
 
+  return &HostState->FPCR;
+}
+
+static inline void ClearArmAFP(void* ucontext) {
   // Clear FPCR.NEP (bit 2), FPCR.AH (bit 1), and FPCR.FIZ (bit 0) before returning to host C++.
   constexpr uint32_t AFPBits = (1U << 2) | (1U << 1) | (1U << 0);
-  HostState->FPCR &= ~AFPBits;
+  *GetArmFPCR(ucontext) &= ~AFPBits;
 }
 
 // What the JIT does with FPCR for LDMXCSR.
 static inline void SetArmFPCRFromMXCSR(void* ucontext, uint32_t MXCSR) {
-  auto MContext = GetMContext(ucontext);
-  HostFPRState* HostState = reinterpret_cast<HostFPRState*>(&MContext->__reserved[0]);
-  LOGMAN_THROW_A_FMT(HostState->Head.Magic == FPR_MAGIC, "Wrong FPR Magic: 0x{:08x}", HostState->Head.Magic);
-
-  constexpr uint32_t FIZ = 1U << 0, NEP = 1U << 2, RModeMinus = 1U << 23, RModePlus = 1U << 22, FZ = 1U << 24;
-  uint32_t FPCR = HostState->FPCR & ~(RModeMinus | RModePlus | FZ);
-  // Rounding control has the bits for down and up in the other order.
-  FPCR |= (MXCSR & (1U << 13)) ? RModeMinus : 0;
-  FPCR |= (MXCSR & (1U << 14)) ? RModePlus : 0;
-  FPCR |= (MXCSR & (1U << 15)) ? FZ : 0;
+  constexpr uint32_t FIZ = 1U << 0, NEP = 1U << 2, FZ = 1U << 24;
+  uint32_t* HostFPCR = GetArmFPCR(ucontext);
+  uint32_t FPCR = FEXCore::FPState::SetFPCRRounding(*HostFPCR, MXCSR >> 13);
+  FPCR = (FPCR & ~FZ) | ((MXCSR & (1U << 15)) ? FZ : 0);
   if (FPCR & NEP) {
     // DAZ only while the AFP bits of the JIT are set. Otherwise it gets set together with them.
     FPCR = (FPCR & ~FIZ) | ((MXCSR & (1U << 6)) ? FIZ : 0);
   }
-  HostState->FPCR = FPCR;
+  *HostFPCR = FPCR;
 }
 
-static inline uint64_t GetArmESR(void* ucontext) {
+static inline uint64_t* FindArmESR(void* ucontext) {
   auto MContext = GetMContext(ucontext);
 
   size_t i = 0;
@@ -241,13 +246,18 @@ static inline uint64_t GetArmESR(void* ucontext) {
   do {
     if (HostState->Magic == ESR1_MAGIC) {
       auto ESR = reinterpret_cast<HostESRState*>(HostState);
-      return ESR->ESR;
+      return &ESR->ESR;
     }
     i += HostState->Size;
     HostState = reinterpret_cast<HostCTXHeader*>(&MContext->__reserved[i]);
   } while (HostState->Size != 0);
 
-  return 0;
+  return nullptr;
+}
+
+static inline uint64_t GetArmESR(void* ucontext) {
+  const uint64_t* ESR = FindArmESR(ucontext);
+  return ESR ? *ESR : 0;
 }
 
 constexpr static uint64_t ESR1_EC = 0b111111U << 26;
@@ -269,11 +279,15 @@ std::string_view GetESRName(uint64_t ESR);
 // Whether the host has raised the signal for a fault at this address. A program can also send itself a signal with the si_code of a fault.
 // The kernel keeps the ESR and the address of a thread's last fault, and puts them into the frames of all signals that come after it.
 static inline bool IsFaultAt(void* ucontext, uint64_t Address) {
-  if (!(Address & (1ULL << 55))) {
-    // The CPU ignores the top byte, and the kernel has removed it here.
-    Address &= (1ULL << 56) - 1;
-  }
-  return GetArmESR(ucontext) != 0 && GetMContext(ucontext)->fault_address == Address;
+  return GetArmESR(ucontext) != 0 && GetMContext(ucontext)->fault_address == WithoutIgnoredByte(Address);
+}
+
+// Replaces the fault that the context describes. The context has to come from a fault, so that it has an ESR record to replace.
+static inline void SetFault(void* ucontext, uint64_t Address, uint64_t ESR) {
+  GetMContext(ucontext)->fault_address = WithoutIgnoredByte(Address);
+  uint64_t* const ContextESR = FindArmESR(ucontext);
+  LOGMAN_THROW_A_FMT(ContextESR, "The context isn't from a fault");
+  *ContextESR = ESR;
 }
 
 static inline uint32_t GetProtectFlags(void* ucontext) {

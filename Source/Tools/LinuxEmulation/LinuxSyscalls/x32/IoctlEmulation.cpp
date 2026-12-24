@@ -20,7 +20,11 @@
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <linux/if.h>
+#include <linux/sockios.h>
 #include <linux/userfaultfd.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
@@ -43,6 +47,69 @@ namespace BasicHandler {
     SYSCALL_ERRNO();
   }
 } // namespace BasicHandler
+
+namespace Socket {
+  struct ifconf32 {
+    int32_t Length;
+    uint32_t Buffer;
+  };
+  static_assert(sizeof(ifconf32) == 8);
+
+  // The start of the host's structure is the same. That one is larger because struct ifmap in its union has two longs.
+  struct ifreq32 {
+    char Name[IFNAMSIZ];
+    sockaddr Address;
+  };
+  static_assert(sizeof(ifreq32) == 32 && sizeof(ifreq) == 40);
+  static_assert(offsetof(ifreq32, Address) == offsetof(ifreq, ifr_ifru));
+
+  // SIOCGIFCONF, which has the same number in both modes. With the guest's structure the host's kernel would take 8 bytes that follow it as
+  // the address of the buffer.
+  static uint32_t GetInterfaces(int fd, uint32_t args) {
+    auto GuestConfig = reinterpret_cast<ifconf32*>(args);
+    ifconf32 Config;
+    if (!FaultSafeUserMemAccess::TryCopyFromUser(&Config, GuestConfig, sizeof(Config))) {
+      // EFAULT, but only if the file descriptor is right.
+      uint64_t Result = ::ioctl(fd, SIOCGIFCONF, nullptr);
+      SYSCALL_ERRNO();
+    }
+
+    // Without a buffer the kernel says how large it has to be.
+    const bool OnlySize = Config.Buffer == 0;
+    const size_t NumWanted = std::max(Config.Length, 0) / sizeof(ifreq32);
+    fextl::vector<ifreq> Interfaces(std::clamp<size_t>(NumWanted, 1, 32));
+    size_t Num {};
+    while (true) {
+      ifconf HostConfig {};
+      HostConfig.ifc_len = std::min(NumWanted, Interfaces.size()) * sizeof(ifreq);
+      HostConfig.ifc_req = OnlySize ? nullptr : Interfaces.data();
+      if (::ioctl(fd, SIOCGIFCONF, &HostConfig) == -1) {
+        return -errno;
+      }
+      Num = HostConfig.ifc_len / sizeof(ifreq);
+      if (OnlySize || Num < Interfaces.size() || NumWanted <= Interfaces.size()) {
+        break;
+      }
+      // There can be more, and the guest has space for them. The length that it passed can be far too large, so don't start with that.
+      Interfaces.resize(std::min(NumWanted, Interfaces.size() * 2));
+    }
+
+    for (size_t i = 0; i < Num && !OnlySize; ++i) {
+      if (!FaultSafeUserMemAccess::TryCopyToUser(reinterpret_cast<ifreq32*>(Config.Buffer) + i, &Interfaces[i], sizeof(ifreq32))) {
+        return -EFAULT;
+      }
+    }
+    Config.Length = Num * sizeof(ifreq32);
+    return FaultSafeUserMemAccess::TryCopyToUser(&GuestConfig->Length, &Config.Length, sizeof(Config.Length)) ? 0 : -EFAULT;
+  }
+
+  static uint32_t Handler(FEXCore::Core::CpuStateFrame* Frame, int fd, uint32_t cmd, uint32_t args) {
+    if (cmd == SIOCGIFCONF) {
+      return GetInterfaces(fd, args);
+    }
+    return BasicHandler::BasicHandler(Frame, fd, cmd, args);
+  }
+} // namespace Socket
 
 namespace V4l2 {
   static uint32_t V4l2Handler(FEXCore::Core::CpuStateFrame* Frame, int fd, uint32_t cmd, uint32_t args) {
@@ -963,6 +1030,8 @@ static constexpr std::array<DRMLRUCacheFDCache::HandlerType, 1U << _IOC_TYPEBITS
   Handlers[UFFDIO] = [](FEXCore::Core::CpuStateFrame* Frame, int fd, uint32_t cmd, uint32_t args) -> uint32_t {
     return FEX::HLE::UserfaultfdIoctl(fd, cmd, args);
   };
+
+  Handlers[_IOC_TYPE(SIOCGIFCONF)] = FEX::HLE::x32::Socket::Handler;
 
 #define _BASIC_META(x) Handlers[_IOC_TYPE(x)] = FEX::HLE::x32::V4l2::V4l2Handler;
 #define _BASIC_META_VAR(x, args...) Handlers[_IOC_TYPE(x(args))] = FEX::HLE::x32::V4l2::V4l2Handler;

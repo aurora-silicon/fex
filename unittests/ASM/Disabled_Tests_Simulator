@@ -70,6 +70,7 @@ Test_Secondary/09_XX_01_19.asm
 
 # Simulator doesn't handle rounding mode changes
 Test_Secondary/15_XX_2.asm
+Test_X87_F64/FLDCW_Convert_F64.asm
 Test_X87_F64/FLDCW_F64.asm
 Test_X87_F64/FLDCW_LiveStack_F64.asm
 Test_H0F3A/66_08.asm

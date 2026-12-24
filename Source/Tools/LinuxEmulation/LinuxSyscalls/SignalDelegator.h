@@ -61,6 +61,9 @@ public:
   SignalDelegator(FEXCore::Context::Context* _CTX, const std::string_view ApplicationName, bool SupportsAVX, bool SupportsSVE256);
   ~SignalDelegator() override;
 
+  ///< The most that a signal needs on the guest's stack before its handler starts, without the red zone. For AT_MINSIGSTKSZ.
+  static uint64_t GetMaxFrameSize(bool Is64Bit, bool HasAVX);
+
   // Called from the signal trampoline function.
   void HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Signal, void* Info, void* UContext);
 
@@ -165,6 +168,8 @@ public:
   void FillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, uint32_t ChangedEFLAGS);
   void SpillSRAFPRs(FEXCore::Core::InternalThreadState* Thread, void* ucontext);
   void FillSRAFPRs(FEXCore::Core::InternalThreadState* Thread, void* ucontext);
+  ///< Gives the host the rounding mode of the guest before a thread that was interrupted in JIT code goes on elsewhere.
+  void RestoreFPCR(FEXCore::Core::InternalThreadState* Thread, void* ucontext);
   bool HandlerChangedRegisters(FEXCore::Core::InternalThreadState* Thread, const ArchHelpers::Context::ContextBackup* Context, void* ucontext) const;
 
   /**
@@ -312,20 +317,32 @@ private:
   void SetFaultFields(FEXCore::Core::InternalThreadState* Thread, const ArchHelpers::Context::ContextBackup* ContextBackup, int Signal,
                       siginfo_t* SigInfo, void* ucontext);
 
+  ///< Where the parts of a signal frame are, as offsets from the stack pointer that the guest's handler starts with.
+  struct FrameLayout {
+    uint64_t FXSave;    ///< The FXSAVE area, which is aligned to 64 bytes.
+    uint64_t FPState;   ///< The FP state that the sigcontext points to.
+    uint64_t HostStack; ///< FEX's pointer to the ContextBackup.
+    uint64_t Size;
+  };
+  static FrameLayout GetFrameLayout(bool Is64Bit, bool HasAVX, bool SigInfoFrame);
+
+  ///< Returns the stack pointer for the guest's handler, or 0 if the frame has no place. The memory of the frame is writable then.
+  uint64_t PlaceFrame(const GuestSigAction& Action, const stack_t& AltStack, uint64_t GuestSP, const FrameLayout& Layout) const;
+
   ///< Setup the signal frame for x64.
-  uint64_t SetupFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
-                          FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext,
-                          GuestSigAction* GuestAction, stack_t* GuestStack, uint64_t NewGuestSP, const uint32_t eflags);
+  void SetupFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
+                      FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext, GuestSigAction* GuestAction,
+                      stack_t* GuestStack, uint64_t NewGuestSP, const FrameLayout& Layout, const uint32_t eflags);
 
   ///< Setup the signal frame for a 32-bit signal without SA_SIGINFO.
-  uint64_t SetupFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
-                           FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext,
-                           GuestSigAction* GuestAction, stack_t* GuestStack, uint64_t NewGuestSP, const uint32_t eflags);
+  void SetupFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
+                       FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext, GuestSigAction* GuestAction,
+                       stack_t* GuestStack, uint64_t NewGuestSP, const FrameLayout& Layout, const uint32_t eflags);
 
   ///< Setup the signal frame for a 32-bit signal with SA_SIGINFO.
-  uint64_t SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
-                             FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext,
-                             GuestSigAction* GuestAction, stack_t* GuestStack, uint64_t NewGuestSP, const uint32_t eflags);
+  void SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
+                         FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext, GuestSigAction* GuestAction,
+                         stack_t* GuestStack, uint64_t NewGuestSP, const FrameLayout& Layout, const uint32_t eflags);
 
   enum class RestoreType {
     TYPE_REALTIME,    ///< Signal restore type is from a `realtime` signal.
@@ -338,6 +355,20 @@ private:
                                    GuestSigAction* GuestAction, stack_t* GuestStack);
   bool HandleSignalPause(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext);
   bool HandleSIGILL(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext);
+
+  ///< A handler that accesses memory of the guest needs these around it, if that can fault. With the signal blocked, a fault ends the
+  ///< process. If the guest sends one of the signals in between, it waits for the next check for signals.
+  static void BeginFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject, uint64_t Signals);
+  static void EndFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject);
+
+#ifdef ARCHITECTURE_arm64
+  ///< Handles the SIGBUS of a JIT instruction that the CPU can't do atomically at that address. Emulates a read-modify-write, and patches
+  ///< an ordinary load or store. Returns false if this isn't such an instruction.
+  bool HandleUnalignedAccess(FEX::HLE::ThreadStateObject* ThreadObject, void* ucontext);
+  ///< For a SIGSEGV that FEX's other handlers can't resolve. If HandleUnalignedAccess has caused it, this ends the emulation and returns
+  ///< true. Once the host handler of the SIGSEGV has returned, HandleUnalignedAccess gives the fault to the guest.
+  static bool EndUnalignedAccess(FEX::HLE::ThreadStateObject* ThreadObject, const siginfo_t* Info, void* ucontext);
+#endif
 
   uint64_t GetGuestSignalHandlerMask(int Signal, uint64_t ExistingMask) const;
   uint64_t MaskToHostSigMask(uint64_t GuestMask) const;

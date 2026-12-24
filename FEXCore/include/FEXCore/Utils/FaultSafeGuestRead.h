@@ -21,7 +21,8 @@ FEX_DEFAULT_VISIBILITY int32_t ReadGuestByte(const uint8_t* Src);
 // (equal to Size on complete success, < Size if a load faulted).
 FEX_DEFAULT_VISIBILITY size_t CopyGuestBytes(void* Dst, const void* Src, size_t Size);
 
-// Called from host SIGSEGV/SIGBUS handlers before SMC or guest signal dispatch.
+// Called from host SIGSEGV/SIGBUS handlers before SMC or guest signal dispatch, and
+// from the exception handlers of the Windows DLLs.
 // If PC points to a FaultSafeGuestRead load instruction, redirects PC (and X0
 // when needed) to return cleanly to the caller and returns true.
 FEX_DEFAULT_VISIBILITY bool TryHandleFault(uint64_t& PC, uint64_t& X0, uint64_t LR);

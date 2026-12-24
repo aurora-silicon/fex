@@ -7,6 +7,7 @@
 #include "Common/FDUtils.h"
 #include "ELFLoadLayout.h"
 #include "FEXCore/Utils/Allocator.h"
+#include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "VDSO_Emulation.h"
 #include "Linux/Utils/ELFParser.h"
@@ -661,7 +662,8 @@ public:
     AuxVariables.emplace_back(auxv_t {5, MainElf.phdrs.size()});          // AT_PHNUM
     AuxVariables.emplace_back(auxv_t {16, HWCap});                        // AT_HWCAP
     AuxVariables.emplace_back(auxv_t {26, HWCap2});                       // AT_HWCAP2
-    AuxVariables.emplace_back(auxv_t {51, CalculateSignalStackSize()});   // AT_MINSIGSTKSZ
+    // AT_MINSIGSTKSZ
+    AuxVariables.emplace_back(auxv_t {51, FEX::HLE::SignalDelegator::GetMaxFrameSize(Is64BitMode(), SupportsAVX)});
     AuxPlatform = &AuxVariables.emplace_back(auxv_t {24, ~0ULL});         // AT_PLATFORM
     AuxExecFN = &AuxVariables.emplace_back(auxv_t {AT_EXECFN, ~0ULL});    // AT_EXECFN
 
@@ -1009,51 +1011,6 @@ public:
 
     // We need to know if we support AVX for AT_MINSIGSTKSZ
     SupportsAVX = !!(res_1.ecx & (1U << 28));
-  }
-
-  uint64_t CalculateSignalStackSize() const {
-    // We must calculate the required signal stack size that the "kernel" consumes.
-    // For FEX this means the amount of state we store in to the guest stack, not including the amount
-    // that FEX stores in to the host stack as well.
-    //
-    // This needs to match what we do in FEXCore's dispatcher (Which should at some point be moved to the frontend).
-    //
-    // This roughly means that we need to calculate the combined size of:
-    // - xstate or _libc_fstate depending on AVX support
-    // - ucontext_t
-    // - siginfo_t
-    // Size of state requiring to be stored is different between 32-bit and 64-bit.
-
-    uint64_t Result {};
-    if (Is64BitMode()) {
-      Result += sizeof(FEXCore::x86_64::ucontext_t);
-      Result = FEXCore::AlignUp(Result, alignof(FEXCore::x86_64::ucontext_t));
-      if (SupportsAVX) {
-        Result += sizeof(FEXCore::x86_64::xstate);
-        Result = FEXCore::AlignUp(Result, alignof(FEXCore::x86_64::xstate));
-      } else {
-        Result += sizeof(FEXCore::x86_64::_libc_fpstate);
-        Result = FEXCore::AlignUp(Result, alignof(FEXCore::x86_64::_libc_fpstate));
-      }
-
-      Result += sizeof(siginfo_t);
-      Result = FEXCore::AlignUp(Result, alignof(siginfo_t));
-    } else {
-      Result += sizeof(FEXCore::x86::ucontext_t);
-      Result = FEXCore::AlignUp(Result, alignof(FEXCore::x86::ucontext_t));
-      if (SupportsAVX) {
-        Result += sizeof(FEXCore::x86::xstate);
-        Result = FEXCore::AlignUp(Result, alignof(FEXCore::x86::xstate));
-      } else {
-        Result += sizeof(FEXCore::x86::_libc_fpstate);
-        Result = FEXCore::AlignUp(Result, alignof(FEXCore::x86::_libc_fpstate));
-      }
-
-      Result += sizeof(FEXCore::x86::siginfo_t);
-      Result = FEXCore::AlignUp(Result, alignof(FEXCore::x86::siginfo_t));
-    }
-
-    return Result;
   }
 
   constexpr static uint64_t BRK_SIZE = 8 * 1024 * 1024;

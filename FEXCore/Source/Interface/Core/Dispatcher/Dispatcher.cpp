@@ -1727,14 +1727,14 @@ void Dispatcher::EmitF64Sin() {
   msr(ARMEmitter::SystemRegister::NZCV, TMP1);
 
   // Restore q2-q5 and return.
-  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QReg::q4, ARMEmitter::QReg::q5, ARMEmitter::Reg::rsp, 32);
-  ldp<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::QReg::q3, ARMEmitter::Reg::rsp, 64);
+  LoadVectorPair(ARMEmitter::VReg::v4, ARMEmitter::VReg::v5, ARMEmitter::Reg::rsp, 32);
+  LoadVectorPairPostIndex(ARMEmitter::VReg::v2, ARMEmitter::VReg::v3, ARMEmitter::Reg::rsp, 64);
   ret();
 
   // Fallback path.
   (void)Bind(&Fallback);
-  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QReg::q4, ARMEmitter::QReg::q5, ARMEmitter::Reg::rsp, 32);
-  ldp<ARMEmitter::IndexType::POST>(ARMEmitter::QReg::q2, ARMEmitter::QReg::q3, ARMEmitter::Reg::rsp, 64);
+  LoadVectorPair(ARMEmitter::VReg::v4, ARMEmitter::VReg::v5, ARMEmitter::Reg::rsp, 32);
+  LoadVectorPairPostIndex(ARMEmitter::VReg::v2, ARMEmitter::VReg::v3, ARMEmitter::Reg::rsp, 64);
   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F64SIN].ABIHandler));
   ldr(TMP4, STATE_PTR(CpuStateFrame, Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F64SIN].Func));

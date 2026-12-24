@@ -22,8 +22,10 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
 #include <FEXCore/IR/IR.h>
+#include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/IntervalList.h>
+#include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/functional.h>
@@ -39,6 +41,7 @@ $end_info$
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <type_traits>
 #include <unistd.h>
 #include <list>
@@ -296,13 +299,32 @@ public:
 
   ///// VMA (Virtual Memory Area) tracking /////
   static bool HandleSegfault(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext);
-  bool TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress);
+  // BySyscall: There was no fault, but a system call is about to have the kernel write there.
+  bool TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress, bool BySyscall = false);
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
   // MarkGuestExecutableRange protects the writable views of shared memory that exist when code is compiled. A view mapped or made
   // writable later (the RW half of a W^X double mapping, as .NET uses) must be protected where it aliases an executable view too,
   // or writes through it never reach the code invalidation. Call with VMATracking.Mutex held, after tracking the change.
   void ProtectNewWritableAliases(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length);
+  // Runs Access while the host allows writes to the page, and removes the write access afterwards. For a page without it on the host. The
+  // guest can have write access there anyway, as FEX protects translated code. Meanwhile, writes of other threads don't fault there.
+  // Doesn't run Access for a shared mapping of a file that isn't open for writing. Call with VMATracking.Mutex locked
+  // exclusively, so that nobody else changes the protection of the page meanwhile.
+  void WithWritablePageLocked(uint64_t Address, auto&& Access) {
+    const auto Entry = VMATracking.FindVMAEntry(Address);
+    const size_t PageSize = FEXCore::Allocator::GetHostPageSize();
+    void* const Page = reinterpret_cast<void*>(FEXCore::AlignDown(Address, PageSize));
+    if (Entry == VMATracking.VMAs.end() || ::mprotect(Page, PageSize, PROT_READ | PROT_WRITE) != 0) {
+      return;
+    }
+
+    Access();
+    const auto Prot = Entry->second.Prot;
+    ::mprotect(Page, PageSize, HostProtection((Prot.Readable ? PROT_READ : PROT_NONE) | (Prot.Executable ? PROT_EXEC : PROT_NONE)));
+  }
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+  // Prepares guest memory for a system call that a guest signal handler had interrupted, and that goes on now. Runs in a signal handler.
+  void ResumeSyscallAfterSignal(FEXCore::Core::CpuStateFrame* Frame);
   std::optional<FEXCore::ExecutableFileSectionInfo>
   LookupExecutableFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) final override;
 
@@ -352,6 +374,8 @@ public:
   const uint64_t CodeCacheConfigId = 0; // TODO: Make unique to active configuration
 
   virtual void SetProcMapsInterception(bool Enabled) {}
+  // From now on, system calls that can write guest memory go through HandleSyscall. Can run in several threads at once.
+  virtual void StopDirectSyscallsWithOutputs() { }
 
   uint64_t read_ldt(FEXCore::Core::CpuStateFrame* Frame, void* ptr, unsigned long bytecount);
   uint64_t write_ldt(FEXCore::Core::CpuStateFrame* Frame, void* ptr, unsigned long bytecount, bool legacy);
@@ -393,7 +417,8 @@ private:
   // PageSMCFaultTable is a fixed-size inline 4-way set-associative table so HandleSegfault never
   // allocates when tracking per-page faults. InlineSMCIntervals is pre-reserved at startup for
   // up to 256 promoted pages (1 MiB) before reallocating; any reallocation past that is
-  // protected by ScopedDisableAllocatorDeferredSignals (Layer 1).
+  // protected by ScopedDisableAllocatorDeferredSignals (Layer 1). The same goes for TrappedPages,
+  // where Remove can split an interval and so needs one more.
   static constexpr uint8_t INLINE_SMC_PROMOTION_THRESHOLD = 4;
   static constexpr size_t INLINE_SMC_INITIAL_INTERVAL_CAPACITY = 256;
   static constexpr size_t INLINE_SMC_FAULT_TABLE_SETS = 128;
@@ -409,12 +434,30 @@ private:
   std::array<PageSMCFaultEntry, INLINE_SMC_FAULT_TABLE_ENTRIES> PageSMCFaultTable {};
   uint32_t ActiveSMCFaultEntries {};
 
+  // Pages that the guest can write, but that FEX has write-protected as they, or another view of the same memory, have translated code. A
+  // store by the guest or by FEX faults, but a store by the kernel makes the system call fail. So a system call that can write such a page
+  // makes it writable first. A page can stay here for longer than it is protected, which only costs time. Guarded by InlineSMCMutex.
+  FEXCore::IntervalList<uint64_t> TrappedPages;
+  // The same pages, but they stay here when a store makes them writable. FEX protects them again as soon as their code runs. Pages with
+  // inline SMC checks aren't here, as they are never protected. Guarded by InlineSMCMutex.
+  FEXCore::IntervalList<uint64_t> PagesWithCode;
+  // All that were ever trapped are between these. The end is 0 as long as there was none, which is so for most programs.
+  std::atomic<uint64_t> TrappedPagesBegin {~0ULL};
+  std::atomic<uint64_t> TrappedPagesEnd {};
+
+  void AddTrappedPagesLocked(uint64_t Begin, uint64_t End);
+  std::optional<uint64_t> FindTrappedPageLocked(uint64_t Begin, uint64_t End, bool EndKnown) const;
+  uint64_t FindEndOfWritableMemory(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End, bool FirstMappingOnly);
+  void ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, auto&& Fn) const;
+  void MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame, bool InSignalHandler = false);
+
   bool RecordSMCFaultLocked(uint64_t PageBase, uint64_t NowTicks, uint64_t WindowTicks);
   void EraseSMCFaultPageLocked(uint64_t PageBase);
+  static int HostProtection(int prot);
   void UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* Thread, uintptr_t MappingBase, const VMATracking::VMAEntry& VMAEntry,
-                              uintptr_t FaultAddress);
+                              uintptr_t FaultAddress, bool BySyscall = false);
   FEXCore::HLE::ExecutableRangeInfo ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const;
-  void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size) const;
+  void ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size);
   void ClearInlineSMCState(uintptr_t Base, uintptr_t Size);
 
   FEX::CodeLoader* LocalLoader {};

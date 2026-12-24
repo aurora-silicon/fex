@@ -42,8 +42,8 @@ DEF_OP(WFET) {
 DEF_OP(GuestOpcode) {
   auto Op = IROp->C<IR::IROp_GuestOpcode>();
   // metadata
-  DebugData->GuestOpcodes.push_back(
-    {static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Op->CarryInverted, Op->PendingState});
+  DebugData->GuestOpcodes.push_back({static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin,
+                                     Op->CarryInverted, Op->PendingState, Op->RoundingInFCW});
 }
 
 DEF_OP(Fence) {
@@ -90,38 +90,25 @@ DEF_OP(Break) {
   }
 }
 
-DEF_OP(GetRoundingMode) {
-  auto Dst = GetReg(Node);
-  mrs(Dst, ARMEmitter::SystemRegister::FPCR);
-  ubfx(ARMEmitter::Size::i64Bit, Dst, Dst, 22, 3);
-
-  // FTZ is already in the correct location
-  // Rounding mode is different
-  //
-  // Need to remap rounding mode from order nearest, pos inf, neg inf, toward
-  // zero. Just swapping 01 and 10. That's a bitfield reverse. Round mode is in
-  // bottom two bits. After reversing as a 32-bit operation, it'll be in [31:30]
-  // and ripe for reinsertion back at 0.
-  static_assert(FEXCore::ToUnderlying(IR::RoundMode::Nearest) == 0);
-  static_assert(FEXCore::ToUnderlying(IR::RoundMode::NegInfinity) == 1);
-  static_assert(FEXCore::ToUnderlying(IR::RoundMode::PosInfinity) == 2);
-  static_assert(FEXCore::ToUnderlying(IR::RoundMode::TowardsZero) == 3);
-
-  rbit(ARMEmitter::Size::i32Bit, TMP1, Dst);
-  bfi(ARMEmitter::Size::i64Bit, Dst, TMP1, 30, 2);
-}
-
 DEF_OP(SetRoundingMode) {
   auto Op = IROp->C<IR::IROp_SetRoundingMode>();
   auto Src = GetReg(Op->RoundMode);
   auto MXCSR = GetReg(Op->MXCSR);
 
-  // As above, setup the rounding flags in [31:30]
+  // Need to remap rounding mode from order nearest, neg inf, pos inf, toward
+  // zero. Just swapping 01 and 10. That's a bitfield reverse. Round mode is in
+  // bottom two bits. After reversing as a 32-bit operation, it'll be in [31:30]
+  static_assert(FEXCore::ToUnderlying(IR::RoundMode::Nearest) == 0);
+  static_assert(FEXCore::ToUnderlying(IR::RoundMode::NegInfinity) == 1);
+  static_assert(FEXCore::ToUnderlying(IR::RoundMode::PosInfinity) == 2);
+  static_assert(FEXCore::ToUnderlying(IR::RoundMode::TowardsZero) == 3);
+
   rbit(ARMEmitter::Size::i32Bit, TMP2, Src);
   // and extract
   lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 30);
 
   mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+  mov(ARMEmitter::Size::i64Bit, TMP3, TMP1);
 
   if (Op->SetDAZ) {
     // Only MXCSR updates carry FTZ (FPCR.FZ) and DAZ (FPCR.FIZ); x87 control word
@@ -145,8 +132,12 @@ DEF_OP(SetRoundingMode) {
     bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 22, 2);
   }
 
-  // Now save the new FPCR
+  // Now save the new FPCR. Writing it is expensive even when unchanged, so skip that. The host flags hold guest flags here.
+  ARMEmitter::ForwardLabel Unchanged;
+  eor(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Unchanged);
   msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+  (void)Bind(&Unchanged);
 }
 
 DEF_OP(PushRoundingMode) {

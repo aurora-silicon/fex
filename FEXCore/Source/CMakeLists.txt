@@ -70,6 +70,7 @@ set(SRCS
   Interface/IR/Passes/PartialRegisterBfiElimination.cpp
   Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
   Interface/IR/Passes/RegisterAllocationPass.cpp
+  Interface/IR/Passes/x87RoundingModeElimination.cpp
   Interface/IR/Passes/x87StackOptimizationPass.cpp
   Utils/FaultSafeGuestRead.cpp
   Utils/LongJump.cpp
@@ -113,8 +114,10 @@ if (ENABLE_ZYDIS)
 endif()
 
 if (ARCHITECTURE_arm64 AND HAS_CLANG_PRESERVE_ALL)
+  # A function with preserve_all that calls a normal function saves v8-v31 on every call. With a stack protector, which many distributions
+  # switch on, __stack_chk_fail is such a function.
   list(APPEND DEFINES
-    "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all))"
+    "-DFEXCORE_PRESERVE_ALL_ATTR=__attribute__((preserve_all,no_stack_protector))"
     "-DFEXCORE_HAS_PRESERVE_ALL_ATTR=1")
 else()
   list(APPEND DEFINES

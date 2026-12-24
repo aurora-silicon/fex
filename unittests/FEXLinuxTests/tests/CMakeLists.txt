@@ -33,11 +33,17 @@ endforeach()
 
 target_link_libraries(pthread_cancel.${BITNESS} PRIVATE pthread)
 
+target_link_libraries(lookup_cache_shrink.${BITNESS} PRIVATE pthread)
+
+target_link_libraries(rlimit_data.${BITNESS} PRIVATE pthread)
+
 target_link_libraries(rlimit_data_pthread.${BITNESS} PRIVATE pthread)
 
 target_link_libraries(clone_process.${BITNESS} PRIVATE pthread)
 
 target_link_libraries(thread_create.${BITNESS} PRIVATE pthread)
+
+target_link_libraries(thread_reuse.${BITNESS} PRIVATE pthread)
 
 target_link_options(smc-1-dynamic.${BITNESS} PRIVATE -z execstack)
 
@@ -59,6 +65,8 @@ target_link_libraries(smc-state.${BITNESS} PRIVATE pthread)
 
 target_link_libraries(smc-shared-2.${BITNESS} PRIVATE rt pthread)
 
+target_link_libraries(smc-syscall-write.${BITNESS} PRIVATE pthread)
+
 target_link_libraries(thunk_testlib.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})
 
 target_link_libraries(vdso_test.${BITNESS} PRIVATE ${CMAKE_DL_LIBS})
@@ -72,6 +80,8 @@ target_link_libraries(sigtest_async_mask.${BITNESS} PRIVATE pthread)
 
 target_link_libraries(sent_sigsegv.${BITNESS} PRIVATE pthread)
 target_link_libraries(syscall_mask.${BITNESS} PRIVATE pthread)
+
+target_link_libraries(sent_sigsegv_return.${BITNESS} PRIVATE pthread)
 
 target_link_libraries(smc-unexec-stack.${BITNESS} PRIVATE -Wl,-z,noexecstack)
 

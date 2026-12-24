@@ -568,7 +568,7 @@
       ]
     },
     "vldmxcsr [rax]": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 13,
       "Comment": [
         "Map group 15 0b010"
       ],
@@ -580,8 +580,11 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x21, #22, #3",
         "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbz x2, #+0x8",
         "msr fpcr, x0"
       ]
     },

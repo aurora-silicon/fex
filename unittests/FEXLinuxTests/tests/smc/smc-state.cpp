@@ -62,6 +62,24 @@ static void TestCode() {
       "  ret\n"
       "DoubleX87End:\n"
 
+      // When it gets to the store, only the top of the x87 stack is waiting to be stored: the first fnstsw stores the rest. The fst uses
+      // a register from the block before, so that FEX can't keep the stack within this block.
+      // The result is the status word. bx = where to store the x87 register
+      "MoveTopX87:\n"
+      "  fninit\n"
+      "  fld1\n"
+      "  jmp 2f\n" // Ends the block
+      "2:\n"
+      "  fst qword ptr [" REG "bx]\n"
+      "  fnstsw ax\n"
+      "  fincstp\n"
+      "  mov dword ptr [" REG "di], ecx\n"
+      "  fnstsw ax\n"
+      "  movzx edx, ax\n"
+      "  fninit\n"
+      "  ret\n"
+      "MoveTopX87End:\n"
+
       "DoubleMMX:\n"
       "  movq mm0, qword ptr [" REG "si]\n"
       "  paddd mm0, mm0\n"
@@ -375,6 +393,7 @@ static void TestCode() {
 extern "C" {
 extern const uint8_t CopyYMM[] __attribute__((visibility("hidden"))), CopyYMMEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t DoubleX87[] __attribute__((visibility("hidden"))), DoubleX87End[] __attribute__((visibility("hidden")));
+extern const uint8_t MoveTopX87[] __attribute__((visibility("hidden"))), MoveTopX87End[] __attribute__((visibility("hidden")));
 extern const uint8_t DoubleMMX[] __attribute__((visibility("hidden"))), DoubleMMXEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t ChangeInLoop[] __attribute__((visibility("hidden"))), ChangeInLoopEnd[] __attribute__((visibility("hidden")));
 extern const uint8_t StoreAndCall[] __attribute__((visibility("hidden"))), StoreAndCallEnd[] __attribute__((visibility("hidden")));
@@ -570,6 +589,16 @@ TEST_CASE("SMC: store of an x87 register next to the code") {
     double Out {};
     memcpy(&Out, Code.Page + DataOffset, sizeof(Out));
     CHECK(Out == 42.0);
+  }
+}
+
+TEST_CASE("SMC: store next to the code after a move of the top of the x87 stack") {
+  for (int i = 0; i < Pages; ++i) {
+    CodePage Code(MoveTopX87, MoveTopX87End);
+    double Out {};
+    const auto StatusWord = Code.Run(nullptr, &Out);
+    CHECK(((StatusWord >> 11) & 7) == 0);
+    CHECK(Out == 1.0);
   }
 }
 

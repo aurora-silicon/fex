@@ -1,6 +1,6 @@
-// Each thread in FEX has a table for the targets of indirect jumps. Once a second, FEX can change its size. If that happens while a signal
-// handler runs, translated code must not go back to the old size after the handler: it would keep targets in places where FEX doesn't look
-// when the program changes their code, and go on running the old code.
+// Each thread in FEX has a table for the targets of indirect jumps. It grows when it is too small. If that happens while a signal handler
+// runs, translated code must not go back to the old size after the handler: it would keep targets in places where FEX doesn't look when the
+// program changes their code, and go on running the old code.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <ctime>
 #include <sys/mman.h>
 
 namespace {
@@ -36,14 +35,9 @@ void CallAll(size_t Begin, size_t End) {
 }
 
 void Handler(int) {
-  // The first calls translate the functions. The next ones miss, and FEX counts that.
+  // The first calls translate the functions. The next ones miss, and before they are through, FEX has counted enough misses for a larger table.
   CallAll(0, NumFunctions);
-  CallAll(0, NumFunctions - 100);
-
-  // The next misses are the first ones after more than a second. FEX sees that there were more than 250 a second, and doubles the table.
-  timespec Left {.tv_sec = 1, .tv_nsec = 100'000'000};
-  while (nanosleep(&Left, &Left) != 0) { }
-  CallAll(NumFunctions - 100, NumFunctions);
+  CallAll(0, NumFunctions);
 }
 } // namespace
 

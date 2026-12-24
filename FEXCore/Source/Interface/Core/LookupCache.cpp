@@ -13,6 +13,10 @@ $end_info$
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
 
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+
 namespace FEXCore {
 GuestToHostMap::GuestToHostMap()
   : BlockLinks_mbr {"FEXMem_BlockLinks"} {
@@ -38,7 +42,13 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   // Allocate a region of memory that we can use to back our block pointers
   // We need one pointer per page of virtual memory
   // At 64GB of virtual memory this will allocate 128MB of virtual memory space
+#ifdef _WIN32
   PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
+#else
+  // Linux counts everything that is writable against RLIMIT_DATA, touched or not. Chromium allows its processes 4 GB. So all of this is
+  // only readable at first, and Commit makes the parts writable that are in use.
+  PagePointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::mmap(nullptr, TotalCacheSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+#endif
   LOGMAN_THROW_A_FMT(PagePointer != -1ULL, "Failed to allocate PagePointer");
 
   // Disable THP on the Lookup cache.
@@ -69,6 +79,16 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
     L1PointerMask = MAX_L1_SETS - 1;
   }
 
+  // The first part of the L1 cache and of the page memory in one go, they are next to each other.
+  const size_t L1Size = (L1PointerMask + 1) * sizeof(L1Set);
+  if (!Commit(L1Pointer - MIN_PAGE_MEMORY_COMMIT, MIN_PAGE_MEMORY_COMMIT + L1Size)) {
+    ERROR_AND_DIE_FMT("Couldn't get {} KB of memory for the lookup cache of a thread: {}", (MIN_PAGE_MEMORY_COMMIT + L1Size) / 1024,
+                      strerror(errno));
+  }
+  PageMemoryCommitted = MIN_PAGE_MEMORY_COMMIT;
+  L1Committed = L1Size;
+  PagePointerCommitted.resize(FEXCore::AlignUp(PageMemory - PagePointer, PAGE_POINTER_COMMIT) / PAGE_POINTER_COMMIT);
+
 #ifdef ARCHITECTURE_arm64
   LastPeriodTicks = ReadSampleCounter();
 #else
@@ -83,6 +103,36 @@ LookupCache::~LookupCache() {
 
   // No need to free BlockLinks map.
   // These will get freed when their memory allocators are deallocated.
+}
+
+bool LookupCache::Commit(uintptr_t Ptr, size_t Size) {
+#ifdef _WIN32
+  // OvercommitTracker does this at the first access.
+  return true;
+#else
+  return FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(Ptr), Size,
+                                            FEXCore::Allocator::ProtectOptions::Read | FEXCore::Allocator::ProtectOptions::Write);
+#endif
+}
+
+bool LookupCache::CommitPagePointer(size_t Page) {
+  const size_t Part = Page * sizeof(uintptr_t) / PAGE_POINTER_COMMIT;
+  if (!PagePointerCommitted[Part]) {
+    PagePointerCommitted[Part] = Commit(PagePointer + Part * PAGE_POINTER_COMMIT, PAGE_POINTER_COMMIT);
+  }
+  return PagePointerCommitted[Part];
+}
+
+bool LookupCache::CommitPageMemory(size_t Size) {
+  while (PageMemoryCommitted < Size) {
+    // Doubles, up to 8 MB at once.
+    const size_t Step = std::min<size_t>({PageMemoryCommitted, 8 * 1024 * 1024, CODE_SIZE - PageMemoryCommitted});
+    if (!Commit(L1Pointer - PageMemoryCommitted - Step, Step)) {
+      return false;
+    }
+    PageMemoryCommitted += Step;
+  }
+  return true;
 }
 
 void LookupCache::ClearL2CacheNoLock() {
@@ -140,7 +190,80 @@ void LookupCache::ClearL1Table(L1Set* Sets, size_t NumSets) {
   }
 }
 
-void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread) {
+void LookupCache::ResizeL1(FEXCore::Core::InternalThreadState* Thread, size_t NumSets) {
+  auto Sets = reinterpret_cast<L1Set*>(L1Pointer);
+  size_t CurrentSets = L1PointerMask + 1;
+
+  if (const size_t Size = NumSets * sizeof(L1Set); Size > L1Committed) {
+    if (!Commit(L1Pointer + L1Committed, Size - L1Committed)) {
+      // The kernel has no memory for us. The table works as it is, and gets here again if it still needs to grow.
+      return;
+    }
+    L1Committed = Size;
+  }
+
+  // Dropping the entries instead would send this thread back for its whole working set, through the lookup locks that every other
+  // thread takes too. The part behind the table is empty: shrinking clears it.
+  for (; CurrentSets < NumSets; CurrentSets *= 2) {
+    GrowL1Table(Sets, CurrentSets);
+  }
+
+  if (CurrentSets > NumSets) {
+    while (CurrentSets > NumSets) {
+      CurrentSets /= 2;
+      ShrinkL1Table(Sets, CurrentSets);
+    }
+
+    // Madvise the entries that we are dropping. Gives the memory back to the OS.
+    // They stay writable: a guest signal handler that returns restores the L1Mask from before it, which can be the larger one.
+    FEXCore::Allocator::VirtualDontNeed(Sets + NumSets, (MAX_L1_SETS - NumSets) * sizeof(L1Set), false);
+  }
+
+  L1PointerMask = NumSets - 1;
+
+  // Update the thread's L1 pointer mask to change how much cache it uses.
+  // Since we're in C-code, this is safe to update here.
+  Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+}
+
+bool LookupCache::GiveBackGrownL1(FEXCore::Core::InternalThreadState* Thread) {
+  if (L1Committed <= MIN_L1_SIZE) {
+    return true;
+  }
+#ifdef _WIN32
+  return false;
+#else
+  if (!DynamicL1Cache()) {
+    return false;
+  }
+
+  // The first sets can stay as they are: the smallest mask looks for their entries in the same places. The entries behind them are lost, and
+  // looked up again when they are needed.
+  // The kernel doesn't drop locked memory. Its old entries would come back when the table grows again, whatever was invalidated until then.
+  const auto Grown = reinterpret_cast<void*>(L1Pointer + MIN_L1_SIZE);
+  const size_t Size = L1Committed - MIN_L1_SIZE;
+  if (::madvise(Grown, Size, MADV_DONTNEED) != 0 ||
+      !FEXCore::Allocator::VirtualProtect(Grown, Size, FEXCore::Allocator::ProtectOptions::Read)) {
+    return false;
+  }
+
+  L1Committed = MIN_L1_SIZE;
+  L1PointerMask = MIN_L1_SETS - 1;
+  NumReplaced = 0;
+  Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+  return true;
+#endif
+}
+
+void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Thread, bool WasReplaced) {
+  // The largest table can't grow, so nothing is counted for it.
+  if (WasReplaced && L1PointerMask + 1 < MAX_L1_SETS && ++NumReplaced >= L1ReplacedLimit(L1PointerMask + 1)) {
+    NumReplaced = 0;
+    if (const size_t NumSets = GrownL1Sets(L1PointerMask + 1, NumCachedBlocks(MAX_L1_SETS)); NumSets != L1PointerMask + 1) {
+      ResizeL1(Thread, NumSets);
+    }
+  }
+
   // If host pointer was found in L2 or L3, then add it to the counter.
   // Keeping track not L1 misses, but specifically L2/L3 hits.
   ++L2L3CacheHits;
@@ -180,35 +303,16 @@ void LookupCache::UpdateDynamicL1Stats(FEXCore::Core::InternalThreadState* Threa
   LastPeriod = CurrentTime;
 #endif
 
-  // If larger than the sample period then check if we need to increase L1 cache size.
-  if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
-    if (CurrentL1Entries < MAX_L1_ENTRIES) {
-      // Dropping the entries instead would send this thread back for its whole working set, through the lookup locks that every
-      // other thread takes too. The upper half is empty: shrinking clears it.
-      GrowL1Table(reinterpret_cast<L1Set*>(L1Pointer), CurrentL1Entries / L1_WAYS);
+  if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
+    // So few lookups don't take a noticeable time, whatever their reason.
+    NumReplaced = 0;
 
-      CurrentL1Entries <<= 1;
-      L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
-
-      // Update the thread's L1 pointer mask to increase how much cache it uses.
-      // Since we're in C-code, this is safe to update here.
-      Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
-    }
-  } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
-    if (CurrentL1Entries > MIN_L1_ENTRIES) {
-      CurrentL1Entries >>= 1;
-      L1PointerMask = (CurrentL1Entries / L1_WAYS) - 1;
-
-      ShrinkL1Table(reinterpret_cast<L1Set*>(L1Pointer), CurrentL1Entries / L1_WAYS);
-
-      // Madvise the entries that we are dropping. Gives the memory back to the OS.
-      LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
-      size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
-      FEXCore::Allocator::VirtualDontNeed(FirstZeroL1Entry, ZeroMemorySize, false);
-
-      // Update the thread's L1 pointer mask to decrease how much cache it uses.
-      // Since we're in C-code, this is safe to update here.
-      Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
+    // The table only gets smaller if most of the code that it was made for is gone. A table of the right size has few misses too. Making
+    // that one smaller would bring them back, and then it would have to grow again. More blocks than a sixteenth of the sets are enough for
+    // GrownL1Sets to keep the size, so there is no need to count on from there.
+    const size_t CurrentSets = L1PointerMask + 1;
+    if (CurrentSets > MIN_L1_SETS && CurrentSets > GrownL1Sets(CurrentSets / 2, NumCachedBlocks(CurrentSets / 16 + 1))) {
+      ResizeL1(Thread, CurrentSets / 2);
     }
   }
 
@@ -219,6 +323,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Preserve code cache entries?
   // Clear L1 and L2 by clearing the full cache.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
+  AllocateOffset = 0;
 
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();

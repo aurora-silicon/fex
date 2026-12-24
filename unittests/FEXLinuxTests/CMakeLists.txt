@@ -46,8 +46,8 @@ function(AddTests Tests BinDirectory Bitness)
     endif()
 
     # Add jit test case
-    add_test(NAME "${TEST_CASE}.jit.flt"
-      COMMAND ${PYTHON_TEST_RUNNER} "${CMAKE_SOURCE_DIR}/Scripts/guest_test_runner.py"
+    set(JIT_TEST_COMMAND
+      ${PYTHON_TEST_RUNNER} "${CMAKE_SOURCE_DIR}/Scripts/guest_test_runner.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/Known_Failures"
       "${CMAKE_CURRENT_SOURCE_DIR}/Expected_Output"
       "${CMAKE_CURRENT_SOURCE_DIR}/Disabled_Tests"
@@ -56,8 +56,10 @@ function(AddTests Tests BinDirectory Bitness)
       "guest"
       "$<TARGET_FILE:FEX>"
       "${BIN_PATH}")
+    set(JIT_TEST_ENVIRONMENT "FEX_OUTPUTLOG=stderr;FEX_SILENTLOG=0;FEX_MAXINST=500")
+    add_test(NAME "${TEST_CASE}.jit.flt" COMMAND ${JIT_TEST_COMMAND})
 
-    set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_OUTPUTLOG=stderr;FEX_SILENTLOG=0;FEX_MAXINST=500")
+    set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "${JIT_TEST_ENVIRONMENT}")
     if(TEST_NAME STREQUAL "concurrent_compile")
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_PROFILESTATS=1")
     endif()
@@ -85,6 +87,11 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_HOSTFEATURES=disablerng;FEX_SOFTWARERNG=1")
     endif()
 
+    if(TEST_NAME STREQUAL "lookup_cache_shrink")
+      # The dispatcher only writes to L1 with the L2 cache
+      set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISABLEL2CACHE=0")
+    endif()
+
     if(TEST_NAME STREQUAL "syscall_exit")
       # The disk cache has a thread in FEX, which must not keep the process alive
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
@@ -100,7 +107,7 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1")
     endif()
 
-    if(TEST_NAME STREQUAL "diskcache-jump-target")
+    if(TEST_NAME STREQUAL "diskcache-hits")
       # The test needs blocks from the disk cache, and reads FEX's count of them
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISKCACHE=1;FEX_PROFILESTATS=1")
     endif()
@@ -128,6 +135,22 @@ function(AddTests Tests BinDirectory Bitness)
     if(TEST_NAME STREQUAL "l1_size_in_handler")
       # Only the code for the L2 cache writes to the L1 cache with the size that is in the CPU state
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISABLEL2CACHE=0")
+    endif()
+
+    if(TEST_NAME STREQUAL "x87_rounding_at_fault")
+      # With this option, x87 uses the rounding mode of the host
+      add_test(NAME "${TEST_CASE}.reduced_precision.jit.flt" COMMAND ${JIT_TEST_COMMAND})
+      set_property(TEST "${TEST_CASE}.reduced_precision.jit.flt" APPEND PROPERTY ENVIRONMENT
+        "${JIT_TEST_ENVIRONMENT};FEX_X87REDUCEDPRECISION=1")
+      set_property(TEST "${TEST_CASE}.reduced_precision.jit.flt" APPEND PROPERTY SKIP_RETURN_CODE 125)
+    endif()
+
+    if(TEST_NAME STREQUAL "unaligned_atomic_faults")
+      # The faults have to release the lock of this option
+      add_test(NAME "${TEST_CASE}.strict_split_locks.jit.flt" COMMAND ${JIT_TEST_COMMAND})
+      set_property(TEST "${TEST_CASE}.strict_split_locks.jit.flt" APPEND PROPERTY ENVIRONMENT
+        "${JIT_TEST_ENVIRONMENT};FEX_STRICTINPROCESSSPLITLOCKS=1")
+      set_property(TEST "${TEST_CASE}.strict_split_locks.jit.flt" APPEND PROPERTY SKIP_RETURN_CODE 125)
     endif()
 
     if(TEST_NAME STREQUAL "fork_thread_exit")

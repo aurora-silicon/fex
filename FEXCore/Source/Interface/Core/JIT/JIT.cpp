@@ -1124,6 +1124,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
+  PendingVectorStubs.clear();
   PendingDivideErrorStubs.clear();
   PendingCodeChangedStubs.clear();
   PendingFloatFlagsStubs.clear();
@@ -1493,6 +1494,22 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
   }
 
+  if (!PendingVectorStubs.empty()) {
+    const auto LastGuestOpcode = DebugData->GuestOpcodes.back();
+    const auto AddGuestOpcode = [this, DebugData](FEXCore::Core::DebugDataGuestOpcode GuestOpcode) {
+      GuestOpcode.HostEntryOffset = GetCursorAddress<uint8_t*>() - CodeData.BlockBegin;
+      DebugData->GuestOpcodes.push_back(GuestOpcode);
+    };
+    for (auto& Stub : PendingVectorStubs) {
+      BindOrRestart(&Stub.ColdLabel);
+      AddGuestOpcode(Stub.GuestOpcode);
+      EmitVectorStub(Stub);
+      b_OrRestart(&Stub.ResumeLabel);
+    }
+    // The code after the stubs keeps the guest instruction that it had without them.
+    AddGuestOpcode(LastGuestOpcode);
+  }
+
   for (auto& Stub : PendingFloatFlagsStubs) {
     BindOrRestart(&Stub.Label);
     EmitFloatFlags(Stub.Cond, Stub.Flags);
@@ -1598,7 +1615,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   //   FEXCore::Utils::vl64 GuestRIPOffset;
   // };
   //
-  // The bits at OffsetToCarryNotInverted and OffsetToPendingState follow.
+  // The bits at OffsetToCarryNotInverted, OffsetToPendingState and OffsetToRoundingInFCW follow.
 
   const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
   auto JITRIPEntriesLocation = JITRIPEntriesBegin;
@@ -1644,6 +1661,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     };
     JITBlockTail.OffsetToCarryNotInverted = StoreBits([](const auto& GuestOpcode) -> bool { return !GuestOpcode.CarryInverted; });
     JITBlockTail.OffsetToPendingState = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.PendingState; });
+    JITBlockTail.OffsetToRoundingInFCW = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.RoundingInFCW; });
   }
 
   SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);

@@ -194,12 +194,13 @@
         "JITDispatchOverride": "NoOp"
       },
 
-      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}": {
+      "GuestOpcode i64:$GuestEntryOffset, i1:$CarryInverted{true}, i1:$PendingState{false}, i1:$LeaveAtOnce{false}, i1:$RoundingInFCW{false}": {
         "Desc": ["Marks the beginning of a guest opcode. It is repeated in the middle of one where CarryInverted changes",
                  "CarryInverted: The host carry is the inverse of CF, if CF is still needed",
                  "PendingState: Earlier instructions changed guest state that only the end of the block stores, like x87 registers. The JIT clears",
                  "this if a later instruction can store to memory before the next interrupt check",
-                 "LeaveAtOnce: If the instruction changes code, the block has to be left at once. PendingState is never set then"
+                 "LeaveAtOnce: If the instruction changes code, the block has to be left at once. PendingState is never set then",
+                 "RoundingInFCW: The last FLDCW only stored the x87 control word and left the rounding mode of the host as it was"
                 ],
         "HasSideEffects": true
       },
@@ -221,11 +222,6 @@
                  "This means it has a limitation of 4096 CPU cores. Which is fine and matches x86 behaviour"
                 ],
         "DestSize": "OpSize::i64Bit"
-      },
-      "GPR = GetRoundingMode": {
-        "Desc": ["Gets the current rounding mode options"
-                ],
-        "DestSize": "OpSize::i32Bit"
       },
 
       "SetRoundingMode GPR:$RoundMode, i1:$SetDAZ, GPR:$MXCSR": {
@@ -1801,14 +1797,6 @@
         "DestSize": "ElementSize"
       },
 
-      "GPR = Float_ToGPR_S OpSize:#DestElementSize, OpSize:$SrcElementSize, FPR:$Scalar": {
-        "Desc": ["Moves the scalar element to a GPR with conversion",
-                 "Converts the 32bit or 64bit float to an signed integer",
-                 "Rounding mode determined by host flag's rounding mode"
-                ],
-        "DestSize": "DestElementSize"
-      },
-
       "GPR = Float_ToGPR_ZS OpSize:#DestElementSize, OpSize:$SrcElementSize, FPR:$Scalar": {
         "Desc": ["Moves the scalar element to a GPR with conversion",
                  "Converts the 32bit or 64bit float to an signed integer rounding towards zero (Truncating)"
@@ -2639,6 +2627,28 @@
           "ElementSize == OpSize::i8Bit || ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
         ]
       },
+      "FPR = VSMLAL OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, FPR:$Addend": {
+        "Desc": ["Signed widening multiply-add of the low elements: Addend + Vector1 * Vector2.",
+                 "ElementSize is the source size"
+                ],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize << 1",
+        "TiedSource": 2,
+        "EmitValidation": [
+          "ElementSize == OpSize::i8Bit || ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
+        ]
+      },
+      "FPR = VSMLAL2 OpSize:#ElementSize, FPR:$Vector1, FPR:$Vector2, FPR:$Addend": {
+        "Desc": ["Signed widening multiply-add of the high elements: Addend + Vector1 * Vector2.",
+                 "ElementSize is the source size"
+                ],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize << 1",
+        "TiedSource": 2,
+        "EmitValidation": [
+          "ElementSize == OpSize::i8Bit || ElementSize == OpSize::i16Bit || ElementSize == OpSize::i32Bit"
+        ]
+      },
       "FPR = VMLAElement FPR:$Vector1, FPR:$Vector2, FPR:$Addend, u8:$Index": {
         "Desc": ["Integer vector multiply-add by element: Addend + Vector1 * Vector2[Index]."],
         "DestSize": "OpSize::i128Bit",
@@ -2714,6 +2724,30 @@
         "EmitValidation": [
           "RegisterSize == FEXCore::IR::OpSize::i128Bit || RegisterSize == FEXCore::IR::OpSize::i256Bit"
         ]
+      },
+      "FPR = VUAddLP OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
+        "Desc": ["Unsigned add long pairwise. Adds adjacent pairs of elements in to elements of twice the size.",
+                 "ElementSize is the source size"
+                ],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize << 1",
+        "EmitValidation": [
+          "RegisterSize == OpSize::i128Bit"
+        ]
+      },
+      "FPR = VMAddUBS FPR:$Vector, FPR:$Even, FPR:$OddMinusEven, GPR:$MaySaturate": {
+        "Desc": ["x86 PMADDUBSW: multiplies the unsigned bytes of Vector by signed bytes and adds the products of each pair to 16 bits with signed",
+                 "saturation.",
+                 "The signed bytes are split: Even has the even ones, sign-extended to 16 bits, and OddMinusEven the odd ones minus the even ones << 8.",
+                 "MaySaturate must be zero only if no pair can saturate, whatever is in Vector. Then the sum is calculated modulo 2^16."],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "OpSize::i16Bit"
+      },
+      "FPR = VMAddUBSWD FPR:$Vector, FPR:$Bytes, FPR:$Words, GPR:$NotDotProduct": {
+        "Desc": ["x86 PMADDUBSW of the unsigned bytes of Vector and the signed Bytes, and then PMADDWD with Words. Needs FEAT_I8MM.",
+                 "NotDotProduct must be zero only if no pair can saturate, whatever is in Vector, and all 16-bit elements of Words are 1."],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "OpSize::i32Bit"
       },
       "FPR = VSAddLP OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
         "Desc": ["Signed add long pairwise. Adds adjacent pairs of elements in to elements of twice the size.",
@@ -3037,16 +3071,15 @@
                 ],
         "DestSize": "DstElementSize"
       },
+      "FPR = Float_F64ToIWithMode FPR:$Scalar, GPR:$RoundMode": {
+        "Desc": ["Scalar op: Rounds a 64-bit float to integral",
+                 "Rounding mode determined by the RC field of the x87 control word, from 0 to 3"
+                ],
+        "DestSize": "OpSize::i64Bit"
+      },
 
       "FPR = Vector_SToF OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
         "Desc": ["Vector op: Converts signed integer to same size float"],
-        "DestSize": "RegisterSize",
-        "ElementSize": "ElementSize"
-      },
-      "FPR = Vector_FToS OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector": {
-        "Desc": ["Vector op: Converts float to signed integer, rounding towards zero",
-                 "Rounding mode determined by host rounding mode"
-                ],
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },
@@ -3526,6 +3559,8 @@
         "HasSideEffects": true
       },
       "FPR = F80FPREM FPR:$X80Src1, FPR:$X80Src2": {
+        "Desc": ["Sets C0, C1 and C3 to the lowest bits of the quotient"],
+        "HasSideEffects": true,
         "DestSize": "OpSize::i128Bit",
         "KeepUnused": true,
         "JITDispatch": false
@@ -3535,6 +3570,8 @@
         "HasSideEffects": true
       },
       "FPR = F80FPREM1 FPR:$X80Src1, FPR:$X80Src2": {
+        "Desc": ["Sets C0, C1 and C3 to the lowest bits of the quotient"],
+        "HasSideEffects": true,
         "DestSize": "OpSize::i128Bit",
         "KeepUnused": true,
         "JITDispatch": false
@@ -3628,6 +3665,7 @@
       },
       "FPR = F80XTRACT_EXP FPR:$X80Src": {
         "DestSize": "OpSize::i128Bit",
+        "KeepUnused": true,
         "JITDispatch": false
       },
       "FPR = F80XTRACT_SIG FPR:$X80Src": {

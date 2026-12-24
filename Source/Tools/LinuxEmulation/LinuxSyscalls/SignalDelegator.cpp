@@ -66,11 +66,76 @@ static FEX::HLE::ThreadStateObject* GetThreadFromAltStack(const stack_t& alt_sta
   return ThreadObject;
 }
 
+constexpr static uint64_t FaultSignals = (1ULL << (SIGSEGV - 1)) | (1ULL << (SIGBUS - 1));
+
+// Whether the interrupted code runs on the stack for signals. That is one of FEX's handlers, see SentFaultsAllowed for the exception.
+static bool IsOnSignalStack(void* UContext) {
+  return FEXCore::Utils::SignalDelegatorHelpers::IsOnGuestAltStack(ArchHelpers::Context::GetSp(UContext),
+                                                                   ArchHelpers::Context::GetUContext(UContext)->uc_stack);
+}
+
+static uint64_t GetBlockedFaults(void* UContext) {
+  uint64_t Mask {};
+  memcpy(&Mask, &ArchHelpers::Context::GetUContext(UContext)->uc_sigmask, sizeof(Mask));
+  return Mask & FaultSignals;
+}
+
+// If the guest has sent this SIGSEGV or SIGBUS, and it has interrupted another handler, lets the kernel send it again after that one.
+static bool SendAgainAfterHandler(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, siginfo_t* Info, void* UContext) {
+  const uint64_t SignalBit = 1ULL << (Signal - 1);
+  if ((SignalBit & FaultSignals) == 0 || Info->si_code > SI_USER || ThreadObject->SignalInfo.SentFaultsAllowed || !IsOnSignalStack(UContext)) {
+    return false;
+  }
+
+  // The kernel has blocked the signal for this handler. The interrupted one goes on with it blocked, and returns to code that hasn't
+  // blocked it.
+  ::syscall(SYS_rt_tgsigqueueinfo, ::getpid(), FHU::Syscalls::gettid(), Signal, Info);
+  ::sigaddset(&ArchHelpers::Context::GetUContext(UContext)->uc_sigmask, Signal);
+  ThreadObject->SignalInfo.BlockedFaults.fetch_or(SignalBit, std::memory_order_relaxed);
+  return true;
+}
+
+void SignalDelegator::BeginFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject, uint64_t Signals) {
+  auto& SignalInfo = ThreadObject->SignalInfo;
+  SignalInfo.SentFaultsAllowed = true;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if (SignalInfo.BlockedFaults.load(std::memory_order_relaxed) & Signals) {
+    SignalInfo.BlockedFaults.fetch_and(~Signals, std::memory_order_relaxed);
+    ::syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &Signals, nullptr, sizeof(Signals));
+  }
+}
+
+void SignalDelegator::EndFaultingAccess(FEX::HLE::ThreadStateObject* ThreadObject) {
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  ThreadObject->SignalInfo.SentFaultsAllowed = false;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+
 static void SignalHandlerThunk(int Signal, siginfo_t* Info, void* UContext) {
   ucontext_t* _context = (ucontext_t*)UContext;
   auto ThreadObject = GetThreadFromAltStack(_context->uc_stack);
   FEXCORE_PROFILE_ACCUMULATION(ThreadObject->Thread, AccumulatedSignalTime);
-  ThreadObject->SignalInfo.Delegator->HandleSignal(ThreadObject, Signal, Info, UContext);
+  if (SendAgainAfterHandler(ThreadObject, Signal, Info, UContext)) {
+    return;
+  }
+
+  // This can have interrupted another handler, which needs its own values again.
+  auto& SignalInfo = ThreadObject->SignalInfo;
+  const bool InterruptedSentFaultsAllowed = SignalInfo.InterruptedSentFaultsAllowed;
+  SignalInfo.InterruptedSentFaultsAllowed = SignalInfo.SentFaultsAllowed;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  SignalInfo.SentFaultsAllowed = false;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  // The kernel has blocked the handler's own signal. Only add it, because another handler can have added the other one just now.
+  SignalInfo.BlockedFaults.fetch_or((1ULL << (Signal - 1)) & FaultSignals, std::memory_order_relaxed);
+
+  SignalInfo.Delegator->HandleSignal(ThreadObject, Signal, Info, UContext);
+
+  const bool SentFaultsAllowed = SignalInfo.InterruptedSentFaultsAllowed;
+  SignalInfo.InterruptedSentFaultsAllowed = InterruptedSentFaultsAllowed;
+  SignalInfo.BlockedFaults.store(GetBlockedFaults(UContext), std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  SignalInfo.SentFaultsAllowed = SentFaultsAllowed;
 }
 
 /**
@@ -90,10 +155,11 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
     if (Signal == SIGSEGV) {
       const auto SigInfo = static_cast<const siginfo_t*>(Info);
       const auto Address = reinterpret_cast<uint64_t>(SigInfo->si_addr);
+      const auto Untagged = ArchHelpers::Context::WithoutIgnoredByte(Address);
       const bool HasAddress = SigInfo->si_code > SI_USER && SigInfo->si_code < SI_KERNEL;
-      if (HasAddress && (Address >> 56) != 0 && !(Address & (1ULL << 55))) {
+      if (HasAddress && Untagged != Address) {
         UntaggedInfo = *SigInfo;
-        UntaggedInfo.si_addr = reinterpret_cast<void*>(Address & ((1ULL << 56) - 1));
+        UntaggedInfo.si_addr = reinterpret_cast<void*>(Untagged);
         HostInfo = &UntaggedInfo;
       }
     }
@@ -109,6 +175,12 @@ void SignalDelegator::HandleSignal(FEX::HLE::ThreadStateObject* Thread, int Sign
     if (Handler.FrontendHandler && Handler.FrontendHandler(Thread->Thread, Signal, HostInfo, UContext)) {
       return;
     }
+
+#ifdef ARCHITECTURE_arm64
+    if (Signal == SIGSEGV && EndUnalignedAccess(Thread, static_cast<const siginfo_t*>(Info), UContext)) {
+      return;
+    }
+#endif
 
     // Now let the frontend handle the signal
     // It's clearly a guest signal and this ends up being an OS specific issue
@@ -205,6 +277,13 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
 #endif
 }
 
+void SignalDelegator::RestoreFPCR(FEXCore::Core::InternalThreadState* Thread, void* ucontext) {
+#ifdef ARCHITECTURE_arm64
+  auto* FPCR = ArchHelpers::Context::GetArmFPCR(ucontext);
+  *FPCR = CTX->RestoreFPCRFromHostPC(Thread, ArchHelpers::Context::GetPc(ucontext), *FPCR);
+#endif
+}
+
 // The inverse of SpillSRA, for resuming the interrupted JIT code with the guest state in the frame.
 void SignalDelegator::FillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, uint32_t ChangedEFLAGS) {
 #ifdef ARCHITECTURE_arm64
@@ -230,6 +309,7 @@ void SignalDelegator::FillSRA(FEXCore::Core::InternalThreadState* Thread, void* 
 
 void SignalDelegator::LeaveBlock(FEXCore::Core::InternalThreadState* Thread, void* ucontext, bool SingleInst) {
   const uint64_t PC = ArchHelpers::Context::GetPc(ucontext);
+  RestoreFPCR(Thread, ucontext);
   SpillSRA(Thread, ucontext, Thread->CurrentFrame->InSyscallInfo & 0xFFFF);
 
   // The block doesn't reach its exit, which would release its spill slots.
@@ -307,6 +387,12 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
     ResetLeaveBlock(ThreadObject);
   }
 
+  // The thread goes on with a handler of the guest, or waits in a pause, on the same stack as the interrupted code.
+  if (ThreadObject->SignalInfo.InterruptedSentFaultsAllowed) {
+    Context->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SENT_FAULTS_ALLOWED;
+  }
+  ThreadObject->SignalInfo.InterruptedSentFaultsAllowed = IsOnSignalStack(ucontext);
+
   // Store fault to top status and then reset it
   Context->FaultToTopAndGeneratedException = Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException;
   Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException = false;
@@ -322,68 +408,11 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     // Some fun introspection here.
     // We store a pointer to our host-stack on the guest stack.
     // We need to inspect the guest state coming in, so we can get our host stack back.
-    uint64_t GuestSP = Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP];
-
-    if (Is64BitMode) {
-      // Signal frame layout on stack needs to be as follows
-      // void* ReturnPointer
-      // ucontext_t
-      // siginfo_t
-      // FP state
-      // Host stack location
-
-      GuestSP += sizeof(FEXCore::x86_64::ucontext_t);
-      GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86_64::ucontext_t));
-
-      GuestSP += sizeof(siginfo_t);
-      GuestSP = FEXCore::AlignUp(GuestSP, alignof(siginfo_t));
-
-      if (SupportsAVX) {
-        GuestSP += sizeof(FEXCore::x86_64::xstate);
-        GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86_64::xstate));
-      } else {
-        GuestSP += sizeof(FEXCore::x86_64::_libc_fpstate);
-        GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86_64::_libc_fpstate));
-      }
-    } else {
-      if (Type == RestoreType::TYPE_NONREALTIME) {
-        // Signal frame layout on stack needs to be as follows
-        // SigFrame_i32
-        // FPState
-        // Host stack location
-
-        // Remove the 4-byte pretcode /AND/ a legacy argument that is ignored.
-        GuestSP += sizeof(SigFrame_i32) - 8;
-        GuestSP = FEXCore::AlignUp(GuestSP, alignof(SigFrame_i32));
-
-        if (SupportsAVX) {
-          GuestSP += sizeof(FEXCore::x86::xstate);
-          GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86::xstate));
-        } else {
-          GuestSP += sizeof(FEXCore::x86::_libc_fpstate);
-          GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86::_libc_fpstate));
-        }
-      } else {
-        // Signal frame layout on stack needs to be as follows
-        // RTSigFrame_i32
-        // FPState
-        // Host stack location
-
-        // Remove the 4-byte pretcode.
-        GuestSP += sizeof(RTSigFrame_i32) - 4;
-        GuestSP = FEXCore::AlignUp(GuestSP, alignof(RTSigFrame_i32));
-
-        if (SupportsAVX) {
-          GuestSP += sizeof(FEXCore::x86::xstate);
-          GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86::xstate));
-        } else {
-          GuestSP += sizeof(FEXCore::x86::_libc_fpstate);
-          GuestSP = FEXCore::AlignUp(GuestSP, alignof(FEXCore::x86::_libc_fpstate));
-        }
-      }
-    }
-
-    OldSP = *reinterpret_cast<uint64_t*>(GuestSP);
+    // The handler's return has already popped the return address. In a 32-bit frame without siginfo, the restorer has popped the signal
+    // number too.
+    const uint64_t Popped = Is64BitMode || Type == RestoreType::TYPE_NONREALTIME ? 8 : 4;
+    const uint64_t FrameSP = Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP] - Popped;
+    OldSP = *reinterpret_cast<uint64_t*>(FrameSP + GetFrameLayout(Is64BitMode, SupportsAVX, Type == RestoreType::TYPE_REALTIME).HostStack);
   }
 
   uintptr_t NewSP = OldSP;
@@ -412,6 +441,10 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   // Left set, the next signal in the JIT would skip spilling the live registers and build its frame from a stale RSP,
   // over live stack.
   Thread->CurrentFrame->InSyscallInfo = Context->InSyscallInfo;
+  if (Type != RestoreType::TYPE_PAUSE && Context->InSyscallInfo != 0) {
+    // Uses the arguments of the system call, which the handler can change below.
+    FEX::HLE::_SyscallHandler->ResumeSyscallAfterSignal(Thread->CurrentFrame);
+  }
 
   uint64_t RestoredGuestMask = Context->GuestSigMask;
   if (Context->UContextLocation) {
@@ -505,6 +538,8 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   if (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_LEAVE_BLOCK) {
     LeaveBlockAtNextCheck(ThreadObject);
   }
+  ThreadObject->SignalInfo.InterruptedSentFaultsAllowed =
+    (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SENT_FAULTS_ALLOWED) != 0;
 
   if (Type != RestoreType::TYPE_PAUSE) {
     constexpr uint64_t IgnoredSignalsMask = ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
@@ -519,6 +554,11 @@ static bool IsAsyncSignal(const siginfo_t* Info, int Signal);
 
 bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext,
                                                   GuestSigAction* GuestAction, stack_t* GuestStack) {
+  auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+  const bool WasInSigSuspend = ThreadObject->SignalInfo.InSigSuspend;
+
+  // The guest's handler can make the thread go on elsewhere.
+  RestoreFPCR(Thread, ucontext);
   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext, true);
 
   auto Frame = Thread->CurrentFrame;
@@ -595,33 +635,13 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // interrupted code's value, and the handler's rt_sigreturn restores it.
   Thread->CurrentFrame->InSyscallInfo = 0;
 
-  auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
   if (ThreadObject->SyscallUserDispatch.TrapSignal != 0 && ThreadObject->SyscallUserDispatch.TrapSignal == Signal) {
     ThreadObject->SyscallUserDispatch.TrapSignal = 0;
     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALL_TRAP;
   }
 
   uint64_t OldGuestSP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
-  uint64_t NewGuestSP = OldGuestSP;
   stack_t FrameAltStack = FEXCore::Utils::SignalDelegatorHelpers::FormatGuestAltStackStatus(*GuestStack, OldGuestSP);
-
-  // altstack is only used if the signal handler was setup with SA_ONSTACK
-  if (GuestAction->sa_flags & SA_ONSTACK) {
-    // Additionally the altstack is only used if enabled (SS_DISABLE flag is not set)
-    if (!(GuestStack->ss_flags & SS_DISABLE) && GuestStack->ss_size != 0) {
-      // If our guest is already inside of the alternative stack
-      // Then that means we are hitting recursive signals and we need to walk back the stack correctly
-      if (FEXCore::Utils::SignalDelegatorHelpers::IsOnGuestAltStack(OldGuestSP, *GuestStack)) {
-        // We are already in the alt stack, the rest of the code will handle adjusting this
-      } else {
-        NewGuestSP = reinterpret_cast<uint64_t>(GuestStack->ss_sp) + GuestStack->ss_size;
-      }
-
-      if (GuestStack->ss_flags & SS_AUTODISARM) {
-        FEXCore::Utils::SignalDelegatorHelpers::DisarmGuestAltStack(*GuestStack);
-      }
-    }
-  }
 
   // siginfo_t
   siginfo_t* HostSigInfo = reinterpret_cast<siginfo_t*>(info);
@@ -632,18 +652,65 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
 
   SetFaultFields(Thread, ContextBackup, Signal, HostSigInfo, ucontext);
 
-  if (Is64BitMode) {
-    NewGuestSP = SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
+  // The guest's stack can be on a page with translated code, which is write-protected. Writing the frame then raises SIGSEGV. If the stack
+  // is behind the end of a mapped file, it raises SIGBUS. If the guest sends one of these meanwhile, that waits for the next check for
+  // signals, because InSyscallInfo is already 0.
+  BeginFaultingAccess(ThreadObject, FaultSignals);
+
+  const bool SigInfoFrame = (GuestAction->sa_flags & SA_SIGINFO) == SA_SIGINFO;
+  const FrameLayout Layout = GetFrameLayout(Is64BitMode, SupportsAVX, SigInfoFrame);
+  const uint64_t NewGuestSP = PlaceFrame(*GuestAction, *GuestStack, OldGuestSP, Layout);
+  if (NewGuestSP == 0) {
+    // No frame, see below
+  } else if (Is64BitMode) {
+    SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, Layout, eflags);
+  } else if (SigInfoFrame) {
+    SetupRTFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, Layout, eflags);
   } else {
-    const bool SigInfoFrame = (GuestAction->sa_flags & SA_SIGINFO) == SA_SIGINFO;
-    if (SigInfoFrame) {
-      NewGuestSP = SetupRTFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
-    } else {
-      NewGuestSP = SetupFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, eflags);
+    SetupFrame_ia32(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, &FrameAltStack, NewGuestSP, Layout, eflags);
+  }
+
+  EndFaultingAccess(ThreadObject);
+
+  // Linux does this first, so also if there is no frame.
+  const auto GuestHandler = GuestAction->sigaction_handler.sigaction;
+  if (GuestAction->sa_flags & SA_RESETHAND) {
+
+    {
+      // If SA_RESETHAND is set, then the signal handler is immediately reset to SIG_DFL.
+      std::lock_guard lk(GuestDelegatorMutex);
+      GuestAction->sigaction_handler.handler = SIG_DFL;
+    }
+
+    // If this signal is not required by FEX then we can fully uninstall the host handler as well.
+    if (HostHandlers[Signal].Required.load(std::memory_order_relaxed) != true) {
+      UninstallHostHandler(Signal);
     }
   }
 
-  Frame->State.rip = reinterpret_cast<uint64_t>(GuestAction->sigaction_handler.sigaction);
+  if (NewGuestSP == 0) {
+    // Put the thread back to where the signal found it. SyscallUserDispatch.TrapSignal stays 0, as that signal is gone. It would also be 0
+    // again once the handler for the SIGSEGV returns, and until then it would change how the thread returns from another SIGSYS.
+    ArchHelpers::Context::RestoreContext(ucontext, ContextBackup);
+    memcpy(&Frame->State, &ContextBackup->GuestState, sizeof(FEXCore::Core::CPUState));
+    Frame->InSyscallInfo = ContextBackup->InSyscallInfo;
+    Frame->SynchronousFaultData.FaultToTopAndGeneratedException = ContextBackup->FaultToTopAndGeneratedException;
+    --Frame->SignalHandlerRefCounter;
+    ThreadObject->SignalInfo.InSigSuspend = WasInSigSuspend;
+    if (ContextBackup->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_LEAVE_BLOCK) {
+      LeaveBlockAtNextCheck(ThreadObject);
+    }
+    ThreadObject->SignalInfo.InterruptedSentFaultsAllowed =
+      (ContextBackup->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SENT_FAULTS_ALLOWED) != 0;
+    return false;
+  }
+
+  // Linux does this for each signal with a handler, also if that runs on another stack.
+  if (GuestStack->ss_flags & SS_AUTODISARM) {
+    FEXCore::Utils::SignalDelegatorHelpers::DisarmGuestAltStack(*GuestStack);
+  }
+
+  Frame->State.rip = reinterpret_cast<uint64_t>(GuestHandler);
   Frame->State.gregs[FEXCore::X86State::REG_RSP] = NewGuestSP;
 
   // Linux clears DF, RF, and TF flags on signal.
@@ -674,20 +741,6 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
   // Set our state register to point to our guest thread data
   ArchHelpers::Context::SetState(ucontext, reinterpret_cast<uint64_t>(Frame));
-
-  if (GuestAction->sa_flags & SA_RESETHAND) {
-
-    {
-      // If SA_RESETHAND is set, then the signal handler is immediately reset to SIG_DFL.
-      std::lock_guard lk(GuestDelegatorMutex);
-      GuestAction->sigaction_handler.handler = SIG_DFL;
-    }
-
-    // If this signal is not required by FEX then we can fully uninstall the host handler as well.
-    if (HostHandlers[Signal].Required.load(std::memory_order_relaxed) != true) {
-      UninstallHostHandler(Signal);
-    }
-  }
 
   return true;
 }
@@ -740,9 +793,20 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
   SignalEvent SignalReason = ThreadObject->SignalReason.load();
   auto Frame = Thread->CurrentFrame;
 
+  // If this has interrupted the host's handler for another signal, signals that FEX itself needs are blocked. The thread leaves that
+  // handler, for good or until it goes on, and then needs them: pausing ends with an instruction that raises SIGILL.
+  const auto UnblockRequiredSignals = [&]() {
+    auto& SignalMask = ArchHelpers::Context::GetUContext(ucontext)->uc_sigmask;
+    uint64_t HostMask {};
+    memcpy(&HostMask, &SignalMask, sizeof(HostMask));
+    HostMask = MaskToHostSigMask(HostMask);
+    memcpy(&SignalMask, &HostMask, sizeof(HostMask));
+  };
+
   if (SignalReason == SignalEvent::Pause) {
-    // Store our thread state so we can come back to this
+    // Store our thread state so we can come back to this. That includes the signal mask.
     StoreThreadState(Thread, Signal, ucontext, false);
+    UnblockRequiredSignals();
 
     const bool InThunkCall = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0;
     const bool FprsUnspilled = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::SRA_FPR_UNSPILLED) != 0;
@@ -783,6 +847,7 @@ bool SignalDelegator::HandleSignalPause(FEXCore::Core::InternalThreadState* Thre
     // We don't care about anything at this point
     // Set the stack to our starting location when we entered the core and get out safely
     ArchHelpers::Context::SetSp(ucontext, Frame->ReturningStackLocation);
+    UnblockRequiredSignals();
 
     // Our ref counting doesn't matter anymore
     Thread->CurrentFrame->SignalHandlerRefCounter = 0;
@@ -1261,7 +1326,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
   const bool SignalIsBlocked = (ThreadObject->SignalInfo.CurrentSignalMask.Val & (1ULL << (Signal - 1))) != 0;
   const bool SignalIsIgnored = Handler.GuestAction.sigaction_handler.handler == SIG_IGN ||
                                (Handler.GuestAction.sigaction_handler.handler == SIG_DFL && Handler.OldAction.handler == SIG_IGN);
-  const bool ForceDefault = (SignalIsBlocked || SignalIsIgnored) && !IsAsyncSignal(&SigInfo, Signal);
+  bool ForceDefault = (SignalIsBlocked || SignalIsIgnored) && !IsAsyncSignal(&SigInfo, Signal);
 
   // We have an emulation thread pointer, we can now modify its state
   if (ForceDefault || Handler.GuestAction.sigaction_handler.handler == SIG_DFL) {
@@ -1273,10 +1338,16 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     RearmDeferredFaultIfNeeded();
     return;
   } else {
-    if (Handler.GuestHandler &&
-        Handler.GuestHandler(Thread, Signal, &SigInfo, UContext, &Handler.GuestAction, &ThreadObject->SignalInfo.GuestAltStack)) {
+    // Returns false and changes nothing if the guest's stack can't take the signal frame
+    auto EnterGuestHandler = [&](int GuestSignal, siginfo_t* GuestSigInfo) {
+      SignalHandler& GuestSignalHandler = HostHandlers[GuestSignal];
+      if (!GuestSignalHandler.GuestHandler(Thread, GuestSignal, GuestSigInfo, UContext, &GuestSignalHandler.GuestAction,
+                                           &ThreadObject->SignalInfo.GuestAltStack)) {
+        return false;
+      }
+
       // POSIX/Linux signal delivery ORs sa_mask (and Signal unless SA_NODEFER) into the existing blocked mask.
-      const uint64_t NewGuestMask = GetGuestSignalHandlerMask(Signal, SyscallMask.value_or(ThreadObject->SignalInfo.CurrentSignalMask.Val));
+      const uint64_t NewGuestMask = GetGuestSignalHandlerMask(GuestSignal, SyscallMask.value_or(ThreadObject->SignalInfo.CurrentSignalMask.Val));
       ThreadObject->SignalInfo.CurrentSignalMask.Val = NewGuestMask;
 
       // Signals that arrived together with this one interrupt its handler, or run after it.
@@ -1293,11 +1364,43 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       if (ThreadObject->SignalInfo.DeferredSignalFrameCount != 0) {
         UpdateInterruptFaultPage(ThreadObject);
       }
+      return true;
+    };
 
+    const bool WasAsync = IsAsyncSignal(&SigInfo, Signal);
+    if (EnterGuestHandler(Signal, &SigInfo)) {
       // We handled this signal, continue running
       return;
     }
-    ERROR_AND_DIE_FMT("Unhandled guest exception");
+
+    // Like Linux, drop a signal that the guest's stack has no place for, and raise a SIGSEGV instead. The guest can handle it on another
+    // stack. If it doesn't, or if there is no place for that signal either, it ends the process.
+    const SignalHandler& FaultHandler = HostHandlers[SIGSEGV];
+    const auto FaultAction = FaultHandler.GuestAction.sigaction_handler.handler;
+    const bool FaultIsBlocked = (SyscallMask.value_or(ThreadObject->SignalInfo.CurrentSignalMask.Val) & (1ULL << (SIGSEGV - 1))) != 0;
+    if (Signal != SIGSEGV && !FaultIsBlocked && FaultAction != SIG_DFL && FaultAction != SIG_IGN) {
+      siginfo_t StackFault {};
+      StackFault.si_signo = SIGSEGV;
+      StackFault.si_code = SI_KERNEL;
+      // The frame gets these instead if the dropped signal was for an exception that FEX has raised itself.
+      auto& FaultData = Thread->CurrentFrame->SynchronousFaultData;
+      FaultData.Signal = SIGSEGV;
+      FaultData.si_code = SI_KERNEL;
+      FaultData.FaultAddress = 0;
+      if (EnterGuestHandler(SIGSEGV, &StackFault)) {
+        // The thread is still where the dropped signal has interrupted it. If that was between two instructions, it can enter its code
+        // again after the handler. The SIGSEGV doesn't tell this, because it is like one for a fault.
+        auto* ContextBackup = reinterpret_cast<ArchHelpers::Context::ContextBackup*>(ArchHelpers::Context::GetSp(UContext));
+        if (WasAsync && (ContextBackup->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
+          ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE;
+        }
+        return;
+      }
+    }
+
+    Signal = SIGSEGV;
+    SigInfo = {};
+    ForceDefault = true;
   }
 
   // Unhandled crash
@@ -1332,7 +1435,9 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
       // This is necessary since returning from this signal handler now might just continue executing.
       // eg: If sent from tgkill then the signal gets dropped and returns.
       // The guest can have blocked it: a division error arrives as SIGILL, so SIGFPE stays blocked on the host. Open it for the code that
-      // this handler returns to, so that a core dump shows the state there.
+      // this handler returns to, so that a core dump shows the state there. In this handler, SIGSEGV can be open.
+      const uint64_t SignalMask = 1ULL << (Signal - 1);
+      ::syscall(SYS_rt_sigprocmask, SIG_BLOCK, &SignalMask, nullptr, sizeof(SignalMask));
       ::sigdelset(&_context->uc_sigmask, Signal);
       FHU::Syscalls::tgkill(::getpid(), FHU::Syscalls::gettid(), Signal);
     }
@@ -1404,12 +1509,21 @@ bool SignalDelegator::UpdateHostThunk(int Signal) {
   SignalHandler.HostAction.restorer = sigrestore;
 #endif
 
-  // Mask all non-Required signals while the host SignalHandlerThunk executes so another async
+  // Mask all signals while the host SignalHandlerThunk executes so another async
   // signal cannot re-enter SignalHandlerThunk mid-SpillSRA, mid-DeferredSignalFrames mutation,
   // mid-RestoreThreadState, or while holding GuestDelegatorMutex (SA_RESETHAND).
-  // Required signals (SIGSEGV, SIGBUS, SIGILL, SIGNAL_FOR_PAUSE) stay unmasked; guest masking
-  // (sa_mask and SA_NODEFER) is enforced via ucontext->uc_sigmask on return from the thunk.
-  SignalHandler.HostAction.sa_mask = MaskToHostSigMask(~0ULL);
+  // This includes SIGILL, which FEX itself needs, as the guest can send that as well.
+  // Guest masking (sa_mask and SA_NODEFER) is enforced via ucontext->uc_sigmask on return from the thunk.
+  SignalHandler.HostAction.sa_mask = ~0ULL;
+
+  // Not the one that stops threads: the handler for SIGSEGV can wait for a lock that a stopped thread holds.
+  SignalHandler.HostAction.sa_mask &= ~(1ULL << (SIGNAL_FOR_PAUSE - 1));
+  // And not SIGSEGV and SIGBUS, because the handlers access the guest's memory. Unblocking them only for that would cost each signal a
+  // system call. SignalHandlerThunk doesn't let those that the guest sends interrupt a handler.
+  // The kernel still blocks them in their own handlers, and BeginFaultingAccess unblocks them there. If they were open from the start, and
+  // another process sent them quickly, the kernel would put one frame on the other before a handler could run its first instruction, until
+  // the stack for signals is full.
+  SignalHandler.HostAction.sa_mask &= ~FaultSignals;
 
   // Check for SIG_IGN
   if (SignalHandler.GuestAction.sigaction_handler.handler == SIG_IGN && HostHandlers[Signal].Required.load(std::memory_order_relaxed) == false) {
@@ -1591,8 +1705,7 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
         return true;
       }
     }
-    const auto PCVal = *PC;
-    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, PCVal)) {
+    if (!Thread->CTX->IsAddressInCodeBuffer(Thread, *PC)) {
       // Wasn't a sigbus in JIT code
       return false;
     }
@@ -1602,11 +1715,8 @@ SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::str
       return false;
     }
 
-    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-    const auto Delegator = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.Delegator;
-    const auto Result = FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, Delegator->GetUnalignedHandlerType(), PCVal, GPRs);
-    ArchHelpers::Context::SetPc(ucontext, PCVal + Result.value_or(0));
-    return Result.has_value();
+    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+    return ThreadObject->SignalInfo.Delegator->HandleUnalignedAccess(ThreadObject, ucontext);
   };
 
   RegisterHostSignalHandler(SIGBUS, SigbusHandler, true);
@@ -1695,16 +1805,6 @@ void SignalDelegator::InstallOrUpdateRequiredHostThunk(int Signal, bool Required
   }
   if (!InstallHostThunk(Signal) && Required) {
     UpdateHostThunk(Signal);
-  }
-  if (Required) {
-    // Ensure previously-installed host thunks do not mask this newly-required signal.
-    const uint64_t Bit = 1ULL << (Signal - 1);
-    for (size_t i = 1; i < HostHandlers.size(); ++i) {
-      if (i != static_cast<size_t>(Signal) && i != SIGKILL && i != SIGSTOP && HostHandlers[i].Installed &&
-          (HostHandlers[i].HostAction.sa_mask & Bit)) {
-        UpdateHostThunk(i);
-      }
-    }
   }
 }
 

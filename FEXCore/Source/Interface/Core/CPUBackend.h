@@ -125,7 +125,8 @@ namespace CPU {
       // The same for instructions that run while some guest state isn't in the context or static registers yet, like x87 registers.
       uint32_t OffsetToPendingState;
 
-      uint32_t _Pad2;
+      // The same for instructions that run after an FLDCW that left the rounding mode of the host as it was.
+      uint32_t OffsetToRoundingInFCW;
     };
     // The compiler leaves padding as it was in the buffer, but the same guest code has to give the same bytes: the caches are compared
     // with new code to validate them.
@@ -203,6 +204,17 @@ namespace CPU {
       if (CurrentCodeBuffer->Retired) {
         UpdateCodeBuffer();
       }
+    }
+
+    // Lets go of all code buffers that this thread doesn't need when it runs no code. Requires CodeInvalidationMutex to be held.
+    // Returns whether there were any from before a signal handler. The thread can have gone on in one of them after the handler. Then its
+    // call-return stack, and with an L2 cache its L1, can still lead there.
+    [[nodiscard]]
+    bool ReleaseOldCodeBuffers() {
+      const bool HadOld = !SignalHandlerCodeBuffers.empty();
+      LeaveRetiredCodeBuffer();
+      SignalHandlerCodeBuffers.clear();
+      return HadOld;
     }
 
   protected:
