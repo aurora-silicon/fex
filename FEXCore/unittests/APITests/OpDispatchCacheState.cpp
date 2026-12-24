@@ -14,6 +14,7 @@
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -341,20 +342,36 @@ TEST_CASE("OpDispatchBuilder - CachedIndexedNamedVectorConstants flat cache key 
 }
 
 TEST_CASE("OpDispatchBuilder - a pair of pushes is not marked while PF is forwarded") {
-  // sahf; push rax; push rcx; setp dl; add rsi, 1; ret
-  constexpr uint8_t Code[] = {0x9E, 0x50, 0x51, 0x0F, 0x9A, 0xC2, 0x48, 0x83, 0xC6, 0x01, 0xC3};
+  struct TestCase {
+    const char* Name;
+    fextl::vector<uint8_t> Code;
+    // Without and with APFLG
+    size_t Marked[2];
+  };
+  // The ADD overwrites all flags, so the store of PF is only needed for a reader behind the pushes. A reader that knows the value doesn't
+  // need it. Without APFLG, the SETP behind the SAHF loads PF from its register.
+  const TestCase Tests[] = {
+    {"push rax; push rcx; setp dl; add rsi, 1; ret", {0x50, 0x51, 0x0F, 0x9A, 0xC2, 0x48, 0x83, 0xC6, 0x01, 0xC3}, {1, 1}},
+    {"sahf; push rax; push rcx; setp dl; add rsi, 1; ret", {0x9E, 0x50, 0x51, 0x0F, 0x9A, 0xC2, 0x48, 0x83, 0xC6, 0x01, 0xC3}, {1, 0}},
+    // The LAHF only needs the result of the compare.
+    {"ucomisd xmm0, xmm0; push rax; push rcx; lahf; add rsi, 1; ret", {0x66, 0x0F, 0x2E, 0xC0, 0x50, 0x51, 0x9F, 0x48, 0x83, 0xC6, 0x01, 0xC3}, {0, 0}},
+    // The SETP uses the value that the LAHF made.
+    {"ucomisd xmm0, xmm0; lahf; test ah, 0x44; push rax; push rcx; setp dl; add rsi, 1; ret",
+     {0x66, 0x0F, 0x2E, 0xC0, 0x9F, 0xF6, 0xC4, 0x44, 0x50, 0x51, 0x0F, 0x9A, 0xC2, 0x48, 0x83, 0xC6, 0x01, 0xC3},
+     {0, 0}},
+  };
 
   for (const bool APFLG : {false, true}) {
-    for (const bool WithSAHF : {false, true}) {
-      DYNAMIC_SECTION("SupportsAPFLG=" << APFLG << " WithSAHF=" << WithSAHF) {
+    for (const auto& Test : Tests) {
+      DYNAMIC_SECTION("SupportsAPFLG=" << APFLG << ": " << Test.Name) {
         FEXCore::HostFeatures Features {};
         Features.SupportsFlagM = true;
         Features.SupportsAPFLG = APFLG;
         OpDispatchTestEnv Env(Features);
-        std::memcpy(Env.CodeBuf, Code, sizeof(Code));
+        std::memcpy(Env.CodeBuf, Test.Code.data(), Test.Code.size());
 
-        const uint64_t RIP = reinterpret_cast<uint64_t>(Env.CodeBuf) + (WithSAHF ? 0 : 1);
-        const int64_t SecondPush = WithSAHF ? 2 : 1;
+        const uint64_t RIP = reinterpret_cast<uint64_t>(Env.CodeBuf);
+        const int64_t SecondPush = std::ranges::find(Test.Code, 0x51) - Test.Code.begin();
         Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, RIP, 0);
         auto Res = static_cast<FEXCore::Context::ContextImpl*>(Env.CTX.get())->GenerateIR(Env.Thread, RIP, false, 0);
         REQUIRE(Res.IRView.has_value());
@@ -372,8 +389,7 @@ TEST_CASE("OpDispatchBuilder - a pair of pushes is not marked while PF is forwar
           }
         }
         CHECK(Pairs == 1);
-        // With APFLG, the setp uses the value from the sahf, and nothing puts it into NZCV. Without it, PF is in its register.
-        CHECK(Marked == (APFLG && WithSAHF ? 0 : 1));
+        CHECK(Marked == Test.Marked[APFLG]);
 
         Env.Thread->OpDispatcher->DelayedDisownBuffer();
       }

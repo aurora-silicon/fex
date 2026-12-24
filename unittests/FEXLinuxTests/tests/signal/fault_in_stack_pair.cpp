@@ -154,8 +154,11 @@ PAIR(pair_push_unordered, "pcmpeqd xmm0, xmm0; ucomisd xmm0, xmm0", "push " A, "
 // The same for a float compare whose result goes through AH
 PAIR(pair_push_equal_lahf, "pxor xmm0, xmm0; ucomisd xmm0, xmm0", "push " A, "push " C,
      "mov esi, eax; lahf; movzx edx, ah; shr edx, 2; and edx, 1; mov eax, esi");
-PAIR(pair_push_equal_test, "pxor xmm0, xmm0; ucomisd xmm0, xmm0; lahf; test ah, 0x44", "push " A, "push " C, "setp dl; add " SI ", 1");
-PAIR(pair_push_unordered_test, "pcmpeqd xmm0, xmm0; ucomisd xmm0, xmm0; lahf; test ah, 0x44", "push " A, "push " C, "setp dl; add " SI ", 1");
+// PF of the compare and of the test are the same here. So the cmp changes it in between, and the first setp keeps FEX from removing that.
+PAIR(pair_push_equal_test, "pxor xmm0, xmm0; ucomisd xmm0, xmm0; lahf; cmp ecx, 0; setp dh; test ah, 0x44", "push " A, "push " C,
+     "setp dl; add " SI ", 1");
+PAIR(pair_push_unordered_test, "pcmpeqd xmm0, xmm0; ucomisd xmm0, xmm0; lahf; cmp ecx, 2; setp dh; test ah, 0x44", "push " A, "push " C,
+     "setp dl; add " SI ", 1");
 PAIR(pair_store_x87, "fld1", "mov [" SP "], " A, "mov [" SP " + " WORD "], " C, "fistp dword ptr [" SP "]; mov edx, [" SP "]");
 PAIR(pair_store_x87_branch, "fld1", "mov [" SP "], " A, "mov [" SP " + " WORD "], " C, "jmp 2f; 2: fistp dword ptr [" SP "]; mov edx, [" SP "]");
 
