@@ -210,7 +210,7 @@ struct GuestToHostMap {
   // Set while the exits of the reuse blocks are still linked (see Retire): a copy would branch to a stale relative target.
   bool ReuseBlocksLinked {};
 
-  // The pages of all code that this generation had when it was retired, plus other pages of multi-page units dropped via InvalidateBlock,
+  // The pages of all code that this generation had when it was retired, plus all pages of multi-page units dropped via InvalidateBlock,
   // in ascending order. A thread can still be in that code or hold a return address into an unchecked page on its call-return stack, and
   // nothing else here knows it any more.
   fextl::vector<uint64_t> RetiredCodePages;
@@ -413,8 +413,6 @@ struct GuestToHostMap {
       }
     };
 
-    const uint64_t FailingPageIdx = FailingRIP >> 12;
-
     auto RecordRetiredPage = [&](uint64_t PageIdx) {
       const auto Pos = std::ranges::lower_bound(RetiredCodePages, PageIdx);
       if (Pos == RetiredCodePages.end() || *Pos != PageIdx) {
@@ -436,9 +434,10 @@ struct GuestToHostMap {
           }
           OutEntries.push_back(Entry);
         }
-        // If a dropped unit spanned multiple pages, another page may be write-trapped rather than inline-checked.
-        // Record those pages in RetiredCodePages so a subsequent write to any of them still counts as a code drop
-        // and clears threads' call-return stacks even if no live entries remain on that page.
+        // If a dropped unit spanned multiple pages, any of its pages (including FailingRIP's page when a
+        // basic block starts on a write-trapped page and runs into an inline-checked page) may be write-trapped.
+        // Record all pages of a multi-page unit in RetiredCodePages so a subsequent write to any of them still
+        // counts as a code drop and clears threads' call-return stacks even if no live entries remain on that page.
         const bool MultiPage = LocalPages.size() > 1;
         for (const auto PageIdx : LocalPages) {
           if (auto PageIt = PageMap.find(PageIdx); PageIt != PageMap.end()) {
@@ -450,7 +449,7 @@ struct GuestToHostMap {
               PageMap.erase(PageIt);
             }
           }
-          if (MultiPage && PageIdx != FailingPageIdx) {
+          if (MultiPage) {
             RecordRetiredPage(PageIdx);
           }
           OutPages.push_back(PageIdx);

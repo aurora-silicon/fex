@@ -625,13 +625,14 @@ TEST_CASE("GuestToHostMap - multi-page InvalidateBlock records other pages in Re
   fextl::vector<uint64_t> DroppedEntries;
   fextl::vector<uint64_t> DroppedPages;
 
-  // Failing check on Page1 drops U1 and records Page2 in RetiredCodePages.
+  // Failing check on Page1 drops U1 and records all pages of the multi-page unit (Page1 and Page2) in RetiredCodePages.
   CHECK(Map.InvalidateBlock(Page1 + 0x100, Page1 + 0x100, DroppedEntries, DroppedPages, 0x8000'0000ULL));
   {
     auto RLk = Map.AcquireReadLock();
     CHECK_FALSE(Map.HasCodePage(Page1, RLk));
     CHECK_FALSE(Map.HasCodePage(Page2, RLk));
   }
+  CHECK(Map.InvalidateRange(Page1, 0x1000));
   CHECK_FALSE(Map.InvalidateRange(Page1, 0x1000));
   CHECK(Map.InvalidateRange(Page2, 0x1000));
   CHECK_FALSE(Map.InvalidateRange(Page2, 0x1000));

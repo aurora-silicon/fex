@@ -2009,8 +2009,8 @@ void ContextImpl::InvalidateThreadCachedBlock(FEXCore::Core::InternalThreadState
   // and CALL always terminates its basic block (with tiny-leaf inlining and retpoline rewriting disabled
   // on inline-SMC ranges). Returning via CallRetStack into a modified block on the inline-checked page
   // therefore always executes ValidateCode first and exits cleanly without needing a per-thread
-  // VirtualDontNeed(CallRetStackBase). If a dropped unit also spanned another (possibly unchecked) page,
-  // InvalidateBlock records that page in RetiredCodePages so any later write to it still clears
+  // VirtualDontNeed(CallRetStackBase). If a dropped unit spanned multiple pages, InvalidateBlock records
+  // all of its pages in RetiredCodePages so any later write to a write-trapped page still clears
   // CallRetStackBase via InvalidateThreadCachedCodeRange.
   Thread->LookupCache->InvalidateCacheEntries(DroppedEntries, DroppedPages, ForceDropL1L2);
 }
