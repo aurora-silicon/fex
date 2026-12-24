@@ -137,6 +137,14 @@ function(AddTests Tests BinDirectory Bitness)
       set_property(TEST "${TEST_CASE}.jit.flt" APPEND PROPERTY ENVIRONMENT "FEX_DISABLEL2CACHE=0")
     endif()
 
+    if(TEST_NAME STREQUAL "x87_rounding_at_fault")
+      # With this option, x87 uses the rounding mode of the host
+      add_test(NAME "${TEST_CASE}.reduced_precision.jit.flt" COMMAND ${JIT_TEST_COMMAND})
+      set_property(TEST "${TEST_CASE}.reduced_precision.jit.flt" APPEND PROPERTY ENVIRONMENT
+        "${JIT_TEST_ENVIRONMENT};FEX_X87REDUCEDPRECISION=1")
+      set_property(TEST "${TEST_CASE}.reduced_precision.jit.flt" APPEND PROPERTY SKIP_RETURN_CODE 125)
+    endif()
+
     if(TEST_NAME STREQUAL "unaligned_atomic_faults")
       # The faults have to release the lock of this option
       add_test(NAME "${TEST_CASE}.strict_split_locks.jit.flt" COMMAND ${JIT_TEST_COMMAND})

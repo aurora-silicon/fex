@@ -454,25 +454,31 @@ Ref OpDispatchBuilder::ReconstructX87StateFromFSW_Helper(Ref FSW) {
   return Top;
 }
 
+void OpDispatchBuilder::SetX87ControlWord(Ref NewFCW) {
+  if (ReducedPrecisionMode) {
+    // ignore the rounding precision, we're always 64-bit in F64.
+    // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
+    Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
+    _SetRoundingMode(roundingMode, false, roundingMode);
+  }
+  _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
+}
+
 void OpDispatchBuilder::X87LDENV(OpcodeArgs) {
   _StackForceSlow();
 
   const auto Size = OpSizeFromSrc(Op);
-  Ref Mem = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.LoadData = false});
-  Mem = AppendSegmentOffset(Mem, Op->Flags);
+  Ref Mem = MakeSegmentAddress(Op, Op->Src[0]);
 
+  // Load all words that this uses first, so that nothing has changed if a load faults.
   auto NewFCW = _LoadMemGPR(OpSize::i16Bit, Mem, OpSize::i16Bit);
-  _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
+  auto NewFSW = _LoadMemGPR(Size, Mem, Constant(IR::OpSizeToSize(Size)), Size, MemOffsetType::SXTX, 1);
+  auto NewFTW = _LoadMemGPR(Size, Mem, Constant(IR::OpSizeToSize(Size) * 2), Size, MemOffsetType::SXTX, 1);
 
-  Ref MemLocation = Add(OpSize::i64Bit, Mem, IR::OpSizeToSize(Size) * 1);
-  auto NewFSW = _LoadMemGPR(Size, MemLocation, Size);
+  SetX87ControlWord(NewFCW);
+
   ReconstructX87StateFromFSW_Helper(NewFSW);
-
-  {
-    // FTW
-    Ref MemLocation = Add(OpSize::i64Bit, Mem, IR::OpSizeToSize(Size) * 2);
-    SetX87FTW(_LoadMemGPR(Size, MemLocation, Size));
-  }
+  SetX87FTW(NewFTW);
 }
 
 void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
@@ -568,13 +574,7 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
   Ref Mem = MakeSegmentAddress(Op, Op->Src[0]);
 
   auto NewFCW = _LoadMemGPR(OpSize::i16Bit, Mem, OpSize::i16Bit);
-  _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
-  if (ReducedPrecisionMode) {
-    // ignore the rounding precision, we're always 64-bit in F64.
-    // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
-    Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
-    _SetRoundingMode(roundingMode, false, roundingMode);
-  }
+  SetX87ControlWord(NewFCW);
 
   auto NewFSW = _LoadMemGPR(Size, Mem, Constant(IR::OpSizeToSize(Size) * 1), Size, MemOffsetType::SXTX, 1);
   Ref Top = ReconstructX87StateFromFSW_Helper(NewFSW);
@@ -632,7 +632,7 @@ void OpDispatchBuilder::X87FLDCW(OpcodeArgs) {
   // Values that were popped aren't written back, here as anywhere else. A CPU keeps them in the empty register, where MMX instructions
   // can read them. Getting that right would take a store for each pop.
   Ref NewFCW = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
-  _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
+  SetX87ControlWord(NewFCW);
 }
 
 void OpDispatchBuilder::FXCH(OpcodeArgs) {

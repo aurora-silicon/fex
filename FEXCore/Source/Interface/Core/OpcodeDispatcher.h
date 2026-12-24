@@ -834,9 +834,7 @@ public:
   void FMULF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpResult ResInST0);
   void FSUBF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpResult ResInST0);
   void FTSTF64(OpcodeArgs);
-  void X87FLDCWF64(OpcodeArgs);
   void X87FXTRACTF64(OpcodeArgs);
-  void X87LDENVF64(OpcodeArgs);
 
   void FXSaveOp(OpcodeArgs);
   void FXRStoreOp(OpcodeArgs);
@@ -3171,6 +3169,7 @@ private:
   /**  @} */
 
   Ref GetX87Top();
+  void SetX87ControlWord(Ref NewFCW);
   void SetX87FTW(Ref FTW);
   Ref GetX87FTW_Helper();
   void SetX87Top(Ref Value);
