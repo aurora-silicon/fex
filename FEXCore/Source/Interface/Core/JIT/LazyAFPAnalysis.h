@@ -26,6 +26,16 @@ struct LazyAFPAnalysis {
     Disables, ///< Calls out of the JIT, which disables AFP
   };
 
+  // Packed into IROp_CodeBlock::LazyAFPEffect by RegisterAllocationPass:
+  //   bits [1:0]: First non-None Effect
+  //   bits [3:2]: Last  non-None Effect
+  //   bit  7:     1 when populated by RA (0 falls back to scanning ops)
+  static constexpr uint8_t PopulatedBit = 0x80U;
+
+  static constexpr uint8_t PackBlockEffect(uint8_t First, uint8_t Last) {
+    return static_cast<uint8_t>(PopulatedBit | (First & 3U) | ((Last & 3U) << 2));
+  }
+
   struct BlockInfo {
     Effect First;
     Effect Last;
@@ -144,6 +154,11 @@ inline constexpr auto LazyAFPOps = [] {
 template<typename F>
 inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, LazyAFPAnalysis& Out) {
   using Effect = LazyAFPAnalysis::Effect;
+  if (!IR.GetHeader()->HasLazyAFPOps) {
+    Out.EnsuredAtEntry.clear();
+    return;
+  }
+
   const uint32_t BlockCount = IR.GetHeader()->BlockCount;
   auto& Blocks = Out.Blocks;
   Blocks.assign(BlockCount, LazyAFPAnalysis::BlockInfo {});
@@ -157,21 +172,40 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, LazyAFPAnaly
     auto& Block = Blocks[BlockOp->ID];
     Block.CanAssume = !BlockOp->EntryPoint && BlockOp->ID != 0 && CanAssume(BlockOp->ID);
     Block.NeededAtEntry = true;
-    for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
-      const auto Op = LazyAFPOps[IROp->Op];
-      if (Op.Effect != Effect::None) {
-        Block.First = Block.First == Effect::None ? Op.Effect : Block.First;
-        Block.Last = Op.Effect;
-      } else if (!Op.IsJump) {
-        continue;
-      } else if (IROp->Op == IR::OP_JUMP) {
-        Block.Succs[0] = BlockID(IROp->template C<IR::IROp_Jump>()->TargetBlock);
+
+    const uint8_t Packed = BlockOp->LazyAFPEffect;
+    if (Packed & LazyAFPAnalysis::PopulatedBit) {
+      Block.First = static_cast<Effect>(Packed & 3U);
+      Block.Last = static_cast<Effect>((Packed >> 2) & 3U);
+      auto CodeLast = IR.at(BlockOp->Last);
+      --CodeLast;
+      auto [ExitNode, ExitOp] = CodeLast();
+      if (ExitOp->Op == IR::OP_JUMP) {
+        Block.Succs[0] = BlockID(ExitOp->template C<IR::IROp_Jump>()->TargetBlock);
         Block.NumSuccs = 1;
-      } else {
-        const auto* Jump = IROp->template C<IR::IROp_CondJump>();
+      } else if (ExitOp->Op == IR::OP_CONDJUMP) {
+        const auto* Jump = ExitOp->template C<IR::IROp_CondJump>();
         Block.Succs[0] = BlockID(Jump->TrueBlock);
         Block.Succs[1] = BlockID(Jump->FalseBlock);
         Block.NumSuccs = 2;
+      }
+    } else {
+      for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+        const auto Op = LazyAFPOps[IROp->Op];
+        if (Op.Effect != Effect::None) {
+          Block.First = Block.First == Effect::None ? Op.Effect : Block.First;
+          Block.Last = Op.Effect;
+        } else if (!Op.IsJump) {
+          continue;
+        } else if (IROp->Op == IR::OP_JUMP) {
+          Block.Succs[0] = BlockID(IROp->template C<IR::IROp_Jump>()->TargetBlock);
+          Block.NumSuccs = 1;
+        } else {
+          const auto* Jump = IROp->template C<IR::IROp_CondJump>();
+          Block.Succs[0] = BlockID(Jump->TrueBlock);
+          Block.Succs[1] = BlockID(Jump->FalseBlock);
+          Block.NumSuccs = 2;
+        }
       }
     }
   }

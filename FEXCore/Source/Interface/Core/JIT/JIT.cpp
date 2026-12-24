@@ -1167,7 +1167,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // LazyAFP: find the blocks that every jump enters with AFP enabled, so that loops don't check it in each iteration.
   LazyAFP.EnsuredAtEntry.clear();
-  if (HostLazyAFP && IR->GetHeader()->BlockCount > 1) {
+  if (HostLazyAFP && IR->GetHeader()->HasLazyAFPOps && IR->GetHeader()->BlockCount > 1) {
     AnalyzeLazyAFP(
       *IR,
       [&](uint32_t ID) {
