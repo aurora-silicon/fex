@@ -94,10 +94,8 @@ struct alignas(64) CPUState {
   };
 
   // Cacheline: 0
-  // Reserved slot preserving 16-byte alignment of gregs[0], 64-byte alignment of avx_high,
-  // and fixed ARM64EC Module.S offsets (SuspendDoorbell / AFPActive).
-  // JITCodeHeader* is recovered lock-free from HostPC via CodeBuffer::BlockStartBitmap.
-  uint64_t _Reserved0 {};
+  // CPUID is default enabled.
+  CoreFlagsEnum CoreFlags {CoreFlagsEnum::CPUID_ENABLED};
   // Reference counter for FEX's per-thread deferred signals.
   // Counts the nesting depth of program sections that cause signals to be deferred.
   NonAtomicRefCounter<uint64_t> DeferredSignalRefCount;
@@ -116,9 +114,16 @@ struct alignas(64) CPUState {
   uint64_t L1Pointer {};
   uint64_t L1Mask {};
   uint64_t callret_sp {};
-
-  // CPUID is default enabled.
-  CoreFlagsEnum CoreFlags {CoreFlagsEnum::CPUID_ENABLED};
+  // Tells a thread that drops code whether this one can have anything on its call-return stack. Translated code writes it each time it
+  // moves callret_sp to or from its register, with one instruction for both when it leaves. So it has to follow callret_sp.
+  // It is one of these, or the address of the state while the thread is in translated code. See EmptyCallRetStack in Core.cpp.
+  uint64_t callret_use {};
+  // The thread has left translated code.
+  static constexpr uint64_t CALLRET_LEFT = 0;
+  // The stack was emptied after that, and the thread hasn't entered translated code since.
+  static constexpr uint64_t CALLRET_EMPTY = 1;
+  // For C++ code that can't tell. The stack is emptied each time.
+  static constexpr uint64_t CALLRET_IN_USE = 2;
 
   // Cacheline: 1,2,3,4
   // The high 128-bits of AVX registers when not being emulated by SVE256.
@@ -304,6 +309,7 @@ static_assert(offsetof(CPUState, gregs[15]) <= 504, "gregs maximum offset must b
 static_assert(offsetof(CPUState, DeferredSignalRefCount) % 8 == 0, "Needs to be 8-byte aligned");
 static_assert(offsetof(CPUState, L1Pointer) <= 504, "This needs to be <= 504 for ldp");
 static_assert(offsetof(CPUState, L1Mask) == (offsetof(CPUState, L1Pointer) + 8), "These two variables are paired");
+static_assert(offsetof(CPUState, callret_use) == (offsetof(CPUState, callret_sp) + 8), "These two variables are paired");
 static_assert(offsetof(CPUState, pf_raw) <= 252, "pf_raw must be within ldp imm offset range");
 static_assert((offsetof(CPUState, pf_raw) + 4) == offsetof(CPUState, af_raw), "pf_raw and af_raw must be sequential");
 

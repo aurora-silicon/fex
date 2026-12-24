@@ -14,7 +14,7 @@
   },
   "Instructions": {
     "xgetbv": {
-      "ExpectedInstructionCount": 52,
+      "ExpectedInstructionCount": 53,
       "Comment": "0xF 0x01 /2 RM-0",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0xf0 (240)",
@@ -26,7 +26,7 @@
         "stp x18, x30, [x3], #16",
         "mrs x3, nzcv",
         "str w3, [x28, #1032]",
-        "str x25, [x28, #176]",
+        "stp x25, xzr, [x28, #176]",
         "stp x4, x7, [x28, #32]",
         "stp x5, x6, [x28, #48]",
         "stp x8, x9, [x28, #64]",
@@ -46,6 +46,7 @@
         "ldr x2, [x28, #1376]",
         "blr x2",
         "ldr x25, [x28, #176]",
+        "str x28, [x28, #184]",
         "ldr w4, [x28, #1032]",
         "msr nzcv, x4",
         "add x4, x28, #0x1c0 (448)",

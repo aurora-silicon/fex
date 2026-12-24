@@ -1004,7 +1004,8 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
   Options.GPRSpillMask &= ~PFAFSpillMask;
 
   if (Options.GPRSpillMask != 0) {
-    str(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+    // This also sets callret_use to CALLRET_LEFT.
+    stp<ARMEmitter::IndexType::OFFSET>(REG_CALLRET_SP, ARMEmitter::XReg::zr, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
   }
 
   for (size_t i = 0; i < StaticRegisters.size(); i += 2) {
@@ -1115,6 +1116,8 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
 #endif
 
   ldr(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+  // From here on, the thread can push to the stack.
+  str(STATE, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_use));
 
   if (Options.NZCV) {
     // Regardless of what GPRs/FPRs we're filling, we need to fill NZCV since it

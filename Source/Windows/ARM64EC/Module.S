@@ -32,6 +32,7 @@ RetToEntryThunk:
   cbz x12, check_target_ec
 
   // HIT: CallRetStack holds only compiled JIT x86-64 return blocks.
+  str x16, [x16, #0xb8] // CpuStateFrame::State.callret_use: in translated code (verified by static_assert)
   // Load EmulatorStackBase before setting InSimulation = 1 so no memory access follows it.
   ldr x11, [x10, #0x8] // ChpeV2CpuAreaInfo->EmulatorStackBase
   mov w9, #1

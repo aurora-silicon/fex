@@ -44,6 +44,7 @@ inline constexpr Arm64ECFastLeafSitePlan PlanArm64ECFastLeafSite(FEXCore::HLE::A
 
 struct Arm64ECFastLeafOffsets {
   size_t SuspendDoorbell {};
+  // CPUState::callret_use follows it.
   size_t CallRetSP {};
   size_t StateRIP {};
   size_t ExitFunctionEC {};
@@ -52,6 +53,7 @@ struct Arm64ECFastLeafOffsets {
 };
 
 struct Arm64ECTrampolineIslandOffsets {
+  // CPUState::callret_use follows it.
   size_t CallRetSP {};
   size_t ExitFunctionEC {};
   size_t DirectCallECLeaf0Arg {};
@@ -114,7 +116,7 @@ inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64
   const uintptr_t Base = Emit.GetCursorAddress<uintptr_t>();
 
   // Offset 0 (20 bytes): standard ExitFunctionEC trampoline (spill CallRetSP, switch sp to guest RSP).
-  Emit.str(CallRetSP, StateReg, Offsets.CallRetSP);
+  Emit.stp<IndexType::OFFSET>(CallRetSP, XReg::zr, StateReg, Offsets.CallRetSP);
   Emit.add(Size::i64Bit, Reg::rsp, GuestRSP.R(), 0);
   Emit.mov(XReg::x9, XReg::x10);
   Emit.ldr(XReg::x11, StateReg, Offsets.ExitFunctionEC);
@@ -191,7 +193,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   AlignCode16();
   (void)Emit.Bind(&l_LeafFallbackEC);
   Addrs.LeafFallbackEC = Emit.GetCursorAddress<uint64_t>();
-  Emit.str(CallRetSP, StateReg, Offsets.CallRetSP);
+  Emit.stp<IndexType::OFFSET>(CallRetSP, XReg::zr, StateReg, Offsets.CallRetSP);
   Emit.add(Size::i64Bit, Reg::rsp, GuestRSP.R(), 0);
   Emit.ldr(XReg::x11, StateReg, Offsets.ExitFunctionEC);
   Emit.br(XReg::x11);
@@ -226,6 +228,7 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
 
   (void)Emit.Bind(&l_LeafExec);
+  // The leaf returns to here, so callret_use stays as it is.
   Emit.str(CallRetSP, StateReg, Offsets.CallRetSP);
   Emit.mov(XReg::x13, XReg::x0); // ARM64EC-disallowed: preserved across leaf for fault replay
   Emit.mov(XReg::x14, XReg::x9); // ARM64EC-disallowed: preserved across leaf for fault replay

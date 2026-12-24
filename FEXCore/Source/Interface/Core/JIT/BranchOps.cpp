@@ -210,7 +210,7 @@ DEF_OP(ExitFunction) {
           br(TMP2);
         }
       } else {
-        str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+        stp<ARMEmitter::IndexType::OFFSET>(REG_CALLRET_SP, ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.callret_sp));
         add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
         if (Op->PatchSiteAddress) {
           InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,

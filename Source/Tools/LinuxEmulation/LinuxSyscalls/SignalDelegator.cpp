@@ -359,6 +359,9 @@ SignalDelegator::StoreThreadState(FEXCore::Core::InternalThreadState* Thread, in
   // We can't guarantee if registers are in context or host GPRs
   // So we need to save everything
   memcpy(&Context->GuestState, &Thread->CurrentFrame->State, sizeof(FEXCore::Core::CPUState));
+  // The handler uses the call-return stack, so that it is empty now says nothing about when this gets restored. The interrupted code can
+  // also be translated code, which goes on without entering it again.
+  Context->GuestState.callret_use = FEXCore::Core::CPUState::CALLRET_IN_USE;
 
   // Set the new SP
   ArchHelpers::Context::SetSp(ucontext, NewSP);

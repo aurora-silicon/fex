@@ -92,6 +92,12 @@ struct ParkedThreadEnv {
     Thread->LookupCache->AddBlockMapping(Thread, Address, Pages, reinterpret_cast<void*>(HostCode));
   }
 
+  // Makes the thread have a return address on its call-return stack, as if it had run code with a call
+  void Push(uint64_t Address) {
+    CallRetStack[0] = Address;
+    Thread->CurrentFrame->State.callret_use = FEXCore::Core::CPUState::CALLRET_LEFT;
+  }
+
   auto& L1SetOf(uint64_t Address) {
     using L1Set = FEXCore::LookupCache::L1Set;
     const auto Mask = Thread->LookupCache->GetScaledL1PointerMask() / sizeof(L1Set);
@@ -114,7 +120,7 @@ TEST_CASE("ParkedThread - invalidated code is gone, other code stays") {
   ParkedThreadEnv Env;
   Env.AddBlock(0x10010, 0x5000'0000);
   Env.AddBlock(0x20020, 0x5000'1000);
-  Env.CallRetStack[0] = 0x10010;
+  Env.Push(0x10010);
 
   REQUIRE(Env.CTX->ParkThread(Env.Thread));
 
@@ -134,7 +140,7 @@ TEST_CASE("ParkedThread - invalidated code is gone, other code stays") {
   CHECK(Env.CallRetStack[0] == 0);
 
   // It is a normal thread again.
-  Env.CallRetStack[0] = 0x20020;
+  Env.Push(0x20020);
   Env.Invalidate(0x20000, 0x1000);
   CHECK(Env.Thread->LookupCache->FindBlock(Env.Thread, 0x20020) == 0);
   CHECK(Env.CallRetStack[0] == 0);
@@ -169,7 +175,7 @@ TEST_CASE("ParkedThread - code that the old thread was still in when it was drop
 
   // The dispatcher had already read the entry from L2 and now writes it to L1. The dropped code then makes a call.
   Set = Before;
-  Env.CallRetStack[0] = 0x10010;
+  Env.Push(0x10010);
   REQUIRE(Cache.FindBlock(Env.Thread, 0x10010) == 0x5000'0000);
 
   REQUIRE(Env.CTX->ParkThread(Env.Thread));
@@ -200,7 +206,7 @@ TEST_CASE("ParkedThread - nothing leads to a code buffer that the old thread kep
 
   // The signal had interrupted the dispatcher, which had read the entry from L2 and now writes it to L1. The old code then makes a call.
   Set = Before;
-  Env.CallRetStack[0] = 0x10010;
+  Env.Push(0x10010);
 
   REQUIRE(Env.CTX->ParkThread(Env.Thread));
   Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
@@ -270,7 +276,7 @@ TEST_CASE("ParkedThread - code of the first step that gets replaced") {
   }
   SECTION("first other code changes, then this one") {
     Env.Invalidate(0x11000, 0x1000);
-    Env.CallRetStack[0] = 0x10010;
+    Env.Push(0x10010);
     Env.Invalidate(0x10000, 0x1000);
     StartNewThread();
     CheckIsGone();
@@ -429,6 +435,29 @@ TEST_CASE("ParkedThread - gets the same state as a new thread") {
   CHECK(Frame->UnlinkedExit == UnlinkedExit);
   CHECK(Env.Thread->ExclusiveStore.Size == New->ExclusiveStore.Size);
 
+  Env.CTX->DestroyThread(New);
+}
+
+TEST_CASE("ParkedThread - the call-return stack isn't taken for empty because the one of the creator is") {
+  using FEXCore::Core::CPUState;
+  ParkedThreadEnv Env;
+  Env.Push(0x10010);
+  CPUState Creator {};
+  Creator.callret_use = CPUState::CALLRET_EMPTY;
+
+  REQUIRE(Env.CTX->ParkThread(Env.Thread));
+  Env.CTX->ResetParkedThread(Env.Thread, Creator);
+  Env.CTX->UnparkThread(Env.Thread);
+  CHECK(Env.Thread->CurrentFrame->State.callret_use == CPUState::CALLRET_LEFT);
+
+  // No code was dropped, so the new thread has what the old one left.
+  REQUIRE(Env.CallRetStack[0] == 0x10010);
+  Env.AddBlock(0x10010, 0x5000'0000);
+  Env.Invalidate(0x10000, 0x1000);
+  CHECK(Env.CallRetStack[0] == 0);
+
+  auto New = Env.CTX->CreateThread(&Creator);
+  CHECK(New->CurrentFrame->State.callret_use == CPUState::CALLRET_LEFT);
   Env.CTX->DestroyThread(New);
 }
 

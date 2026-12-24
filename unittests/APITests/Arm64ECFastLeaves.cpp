@@ -23,11 +23,14 @@ struct MockFastLeafFrame {
   uint32_t SuspendDoorbell {};
   uint32_t Pad0 {};
   uint64_t CallRetSP {};
+  uint64_t CallRetUse {};
   uint64_t StateRIP {};
   uint64_t ExitFunctionEC {};
   uint64_t DispatcherLoopTop {};
   uint64_t WineQpcArm64Info {};
 };
+// What the thread has in CPUState::callret_use while it is in translated code
+constexpr uint64_t InTranslatedCode = 0x5000;
 
 struct MockCriticalSection {
   uint64_t DebugInfo {};      // +0x00
@@ -217,6 +220,7 @@ struct FastLeafSimHarness {
     CallRetStack[16] = CallRetMatch ? GuestReturnRIP : (GuestReturnRIP + 0x100);
     CallRetStack[17] = HostReturnSentinelPC;
     Frame.CallRetSP = InitialX17;
+    Frame.CallRetUse = InTranslatedCode;
 
     vixl::aarch64::Decoder Decoder;
     FastLeafSimulator Sim(&Decoder);
@@ -339,6 +343,7 @@ TEST_CASE("Arm64ECFastLeaves - Hint==Call without CallReturnBlock never pops out
     CHECK(Res.X9 == Env.TargetECAddr);
     CHECK(Res.X17 == Res.InitialX17);
     CHECK(Env.Frame.CallRetSP == Res.InitialX17);
+    CHECK(Env.Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
     CHECK(Env.CallRetStack[16] == FastLeafSimHarness::GuestReturnRIP);
     CHECK(Env.CallRetStack[17] == Env.HostReturnSentinelPC);
     CHECK(Res.SP == Res.InitialX23);
@@ -416,6 +421,7 @@ TEST_CASE("Arm64ECFastLeaves - FastLeaf_QPC math, fallbacks, and NULL fault repl
       CHECK(Res.X9 == Env.TargetECAddr);
       CHECK(Res.SP == Res.InitialX23);
       CHECK(Env.Frame.CallRetSP == Res.InitialX17);
+      CHECK(Env.Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
     }
   }
 
@@ -474,6 +480,7 @@ TEST_CASE("Arm64ECFastLeaves - FastLeaf_QPC math, fallbacks, and NULL fault repl
     CHECK(Res.X23 == Res.InitialX23);
     CHECK(Res.SP == Res.InitialX23);
     CHECK(Env.Frame.CallRetSP == Res.InitialX17);
+    CHECK(Env.Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
   }
 }
 
@@ -487,6 +494,7 @@ TEST_CASE("Arm64ECFastLeaves - DirectCallECLeaf0Arg and DirectCallECLeaf1Arg exe
     CHECK(Res.X23 == Res.InitialX23 + 8);
     CHECK(Res.X17 == Res.InitialX17 + 16);
     CHECK(Res.X30 == 0);
+    CHECK(Env.Frame.CallRetUse == InTranslatedCode);
   }
 
   SECTION("DirectCallECLeaf1Arg invokes native leaf on non-straddling pointer and falls back on page straddle") {
@@ -559,6 +567,7 @@ TEST_CASE("Arm64ECFastLeaves - DirectCallECLeaf0Arg and DirectCallECLeaf1Arg exe
     CHECK(Res.X9 == Env.NativeLeafFaultingPC);
     CHECK(Res.X17 == Res.InitialX17);
     CHECK(Env.Frame.CallRetSP == Res.InitialX17);
+    CHECK(Env.Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
     CHECK(Res.SP == Res.InitialX23);
   }
 
@@ -894,6 +903,7 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
     uint32_t SuspendDoorbell {};
     uint32_t Pad0 {};
     uint64_t CallRetSP {};
+    uint64_t CallRetUse {};
     uint64_t StateRIP {};
     uint64_t ExitFunctionEC {};
     uint64_t DispatcherLoopTop {};
@@ -1040,6 +1050,7 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
     CallRetStack[16] = CallRetMatch ? GuestReturnRIP : (GuestReturnRIP + 0x100);
     CallRetStack[17] = HostReturnSentinelPC;
     Frame.CallRetSP = InitialX17;
+    Frame.CallRetUse = InTranslatedCode;
 
     vixl::aarch64::Decoder Decoder;
     FastLeafSimulator Sim(&Decoder);
@@ -1141,6 +1152,7 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
     CHECK(Res.X9 == TargetECAddr);
     CHECK(Res.SP == Res.InitialX23);
     CHECK(Frame.CallRetSP == Res.InitialX17 - 16);
+    CHECK(Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
     CHECK(Counter == 0xDEADBEEFULL);
 
     // Restore active state, test SuspendDoorbell != 0
@@ -1245,6 +1257,7 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
 
   struct TrampMockFrame {
     uint64_t CallRetSP {};
+    uint64_t CallRetUse {};
     uint64_t ExitFunctionEC {};
     uint64_t DirectCallECLeaf0Arg {};
     uint64_t DirectCallECLeaf1Arg {};
@@ -1322,6 +1335,7 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
 
   for (const auto& C : Cases) {
     Frame.CallRetSP = 0;
+    Frame.CallRetUse = InTranslatedCode;
     vixl::aarch64::Decoder Decoder;
     FastLeafSimulator Sim(&Decoder);
     const uint64_t InitialSP = static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer));
@@ -1343,9 +1357,11 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     if (C.SwitchesSP) {
       CHECK(static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)) == GuestSP);
       CHECK(Frame.CallRetSP == CallRetSP);
+      CHECK(Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
     } else {
       CHECK(static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)) == InitialSP);
       CHECK(Frame.CallRetSP == 0);
+      CHECK(Frame.CallRetUse == InTranslatedCode);
     }
   }
 

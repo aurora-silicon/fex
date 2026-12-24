@@ -509,6 +509,8 @@ static void InitializeThreadState(FEXCore::Core::InternalThreadState* Thread) {
   State.L1Pointer = Thread->LookupCache->GetL1Pointer();
   State.L1Mask = Thread->LookupCache->GetScaledL1PointerMask();
   State.DeferredSignalRefCount.Store(0);
+  // That the stack of the creator is empty says nothing about this one, which can be from a parked thread.
+  State.callret_use = FEXCore::Core::CPUState::CALLRET_LEFT;
 }
 
 FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Core::CPUState* NewThreadState) {
@@ -1939,6 +1941,43 @@ bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
   return Invalidated;
 }
 
+// Empties the call-return stack of any thread after code was dropped. A process can have a hundred threads that all wait for something, and
+// a JIT that drops code thousands of times, so this leaves out the system call for a stack that is still empty.
+//
+// CPUState::callret_use tells that. If it is CALLRET_EMPTY, this function has emptied the stack while the thread was outside of translated
+// code, and the thread hasn't entered it since:
+// - Only translated code pushes to the stack, and entering it always replaces the mark before. All happens to one variable, so whatever
+//   order other writes become visible in, CALLRET_EMPTY is never seen together with an entry from before it.
+// - The mark only replaces CALLRET_LEFT, which the thread writes after its last push. The push itself can still be on its way then. But
+//   the system call waits for writes to the old pages before it returns, so none gets to the new ones.
+// - The mark comes before the system call. If the thread enters translated code meanwhile, the mark is gone, and the next drop doesn't
+//   trust the stack.
+//
+// That leaves a thread that is just entering, whose write isn't visible here yet. All it can have pushed is from after that. The fence
+// makes sure that its caches were clear before this looks at the mark. So if it still found the dropped code, it was in there during the
+// drop. SerializeThread is for these threads. Emptying the stack here mostly doesn't help them either, as they can push the next entry
+// right after it.
+//
+// One case isn't covered: such a thread makes a call, does a guest store that isn't ordered, and waits. With TSOEnabled=0 that can be any
+// store. If TSO is emulated in software, it takes a vector store, REP STOS or REP MOVS. Hardware TSO orders all normal stores. If another
+// thread sees that store before the mark is gone, and drops code because of it, this skips a stack that would have been worth emptying. The
+// thread can then run the dropped code once more.
+static void EmptyCallRetStack(FEXCore::Core::InternalThreadState* Thread) {
+  using FEXCore::Core::CPUState;
+  std::atomic_ref<uint64_t> Use(Thread->CurrentFrame->State.callret_use);
+
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  uint64_t Previous = CPUState::CALLRET_LEFT;
+  if (!Use.compare_exchange_strong(Previous, CPUState::CALLRET_EMPTY, std::memory_order_acquire) && Previous == CPUState::CALLRET_EMPTY) {
+    return;
+  }
+
+  FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
+
+  // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
+  Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+}
+
 void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped) {
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
@@ -1957,10 +1996,7 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
       return;
     }
 
-    FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
-
-    // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
-    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+    EmptyCallRetStack(Thread);
   }
 }
 

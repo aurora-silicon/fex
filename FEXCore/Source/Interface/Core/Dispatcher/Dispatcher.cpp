@@ -145,6 +145,7 @@ void Dispatcher::EmitDispatcher() {
   add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, TMP1, 0);
 
   ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+  str(STATE, STATE_PTR(CpuStateFrame, State.callret_use));
 
   FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
 
@@ -193,7 +194,7 @@ void Dispatcher::EmitDispatcher() {
   lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
   (void)tbz(TMP1, 0, &l_NotECCode);
 
-  str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+  stp<ARMEmitter::IndexType::OFFSET>(REG_CALLRET_SP, ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.callret_sp));
 
   add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
   mov(EC_CALL_CHECKER_PC_REG, RipReg);
@@ -1312,6 +1313,7 @@ void Dispatcher::EmitDispatcher() {
   static_assert(CPU_AREA_EMULATOR_STACK_BASE_OFFSET == 0x8, "Module.S EmulatorStackBase offset mismatch");
   static_assert(CPU_AREA_EMULATOR_DATA_OFFSET == 0x30, "Module.S EmulatorData offset mismatch");
   static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp) == 0xb0, "Module.S callret_sp offset mismatch");
+  static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.callret_use) == 0xb8, "Module.S callret_use offset mismatch");
   LOGMAN_THROW_A_FMT(StaticRegisters[X86State::REG_RSP] == ARMEmitter::Reg::r23,
                      "Module.S / Arm64ECFastLeaves StaticRegisters[REG_RSP] register mismatch");
   {
