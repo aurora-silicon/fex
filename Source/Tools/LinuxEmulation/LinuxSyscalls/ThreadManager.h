@@ -321,6 +321,37 @@ public:
     });
   }
 
+  void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                uint64_t HostBlockBegin = 0) {
+    auto ThreadCreationlk = FEXCore::GuardSignalDeferringSectionWithFallback(ThreadCreationMutex, CallingThread);
+    std::lock_guard CodeInvalidationlk(CTX->GetCodeInvalidationMutex());
+    fextl::vector<uint64_t> DroppedEntries;
+    fextl::vector<uint64_t> DroppedPages;
+    const bool Invalidated = CTX->InvalidateCodeBuffersBlock(EntryRIP, FailingRIP, DroppedEntries, DroppedPages, HostBlockBegin);
+    if (!Invalidated) {
+      DroppedEntries.push_back(EntryRIP);
+      DroppedPages.push_back(EntryRIP >> 12);
+      if (FailingRIP != EntryRIP) {
+        DroppedEntries.push_back(FailingRIP);
+        if ((FailingRIP >> 12) != (EntryRIP >> 12)) {
+          DroppedPages.push_back(FailingRIP >> 12);
+        }
+      }
+    }
+    for (auto& Thread : Threads) {
+      const bool ForceDropL1L2 = !Invalidated || Thread->Thread == CallingThread;
+      CTX->InvalidateThreadCachedBlock(Thread->Thread, DroppedEntries, DroppedPages, ForceDropL1L2);
+    }
+    for (auto& Parked : ParkedThreads) {
+      if (Parked.Thread) {
+        CTX->InvalidateThreadCachedBlock(Parked.Thread, DroppedEntries, DroppedPages, !Invalidated);
+      }
+    }
+    if (Invalidated) {
+      CTX->CountCodeDrop();
+    }
+  }
+
   const fextl::vector<FEX::HLE::ThreadStateObject*>* GetThreads() const {
     return &Threads;
   }

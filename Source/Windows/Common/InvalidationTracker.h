@@ -41,6 +41,8 @@ public:
   InvalidateContainingSectionResult InvalidateContainingSection(uint64_t Address, bool Free);
   void EndSectionUnmap();
   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
+  void InvalidateBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
+                       uint64_t HostBlockBegin = 0);
   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
 

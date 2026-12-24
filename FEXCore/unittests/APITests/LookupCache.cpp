@@ -422,3 +422,159 @@ TEST_CASE("LookupCache - concurrent multi-thread invalidation under CodeInvalida
   CTX.reset();
   FEXCore::Config::Shutdown();
 }
+
+TEST_CASE("LookupCache - single-block invalidation preserves sibling blocks on the same page") {
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
+  auto CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+  OvercommitHandler Handler;
+  CTX->SetSyscallHandler(&Handler);
+
+  FEXCore::GuestToHostMap Map;
+  auto CacheA = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+  auto CacheB = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+  CacheA->Shared = &Map;
+  CacheB->Shared = &Map;
+
+  constexpr uint64_t Page1 = 0x0500'0000ULL;
+  constexpr uint64_t Page2 = 0x0500'1000ULL;
+
+  // Multi-entry unit U1 spanning Page1 + Page2 with 3 entries, plus sibling unit S1 on Page1
+  // and counted unit C1 on Page1.
+  constexpr uint64_t U1E0 = Page1 + 0x10;
+  constexpr uint64_t U1E1 = Page1 + 0x30;
+  constexpr uint64_t U1E2 = Page2 + 0x50;
+  constexpr uint64_t U1Begin = 0x7100'0000ULL;
+
+  constexpr uint64_t Sibling1 = Page1 + 0x120;
+  constexpr uint64_t Sibling2 = Page1 + 0x240;
+  constexpr uint64_t SibBegin = 0x7200'0000ULL;
+
+  constexpr uint64_t CountedRIP = Page1 + 0x360;
+
+  FEXCore::Context::ExitFunctionLinkData LinkDataU1 {.GuestRIP = 0};
+  FEXCore::Context::ExitFunctionLinkData LinkDataSib {.GuestRIP = 0};
+  const auto CountDelinker = +[](FEXCore::Context::ExitFunctionLinkData* Data, bool) -> void* {
+    ++Data->GuestRIP;
+    return nullptr;
+  };
+
+  {
+    auto Snap = fextl::make_unique<FEXCore::GuestToHostMap::CarriedSnapshot>();
+    auto WLk = Map.AcquireWriteLock();
+
+    const std::array<uint64_t, 2> U1Pages {Page1, Page2};
+    const std::array<uint64_t, 3> U1Entries {U1E0, U1E1, U1E2};
+    Map.AddBlockExecutableRange(U1Entries, Page1, 0x1000, WLk);
+    Map.AddBlockExecutableRange(U1Entries, Page2, 0x1000, WLk);
+    Map.AddBlockMapping(U1E0, U1Pages, reinterpret_cast<void*>(U1Begin), WLk, U1Begin);
+    Map.AddBlockMapping(U1E1, U1Pages, reinterpret_cast<void*>(U1Begin + 0x20), WLk, U1Begin);
+    Map.AddBlockMapping(U1E2, U1Pages, reinterpret_cast<void*>(U1Begin + 0x40), WLk, U1Begin);
+    Map.AddBlockRecord(U1Begin, 0x80, U1Entries, WLk);
+    Map.FunctionStarts.emplace(U1E1, U1E0);
+    Map.AddBlockLink(U1E1, &LinkDataU1, CountDelinker, WLk);
+
+    const std::array<uint64_t, 1> SibPages {Page1};
+    const std::array<uint64_t, 2> SibEntries {Sibling1, Sibling2};
+    FEXCore::GuestToHostMap::ReusableBlock SibBlock {
+      SibBegin,
+      0x60,
+      {{Sibling1, SibBegin}, {Sibling2, SibBegin + 0x20}},
+      {Page1},
+    };
+    Map.AddCarriedBlock(SibBlock, SibBegin, WLk, Snap.get());
+    Map.AddBlockLink(Sibling1, &LinkDataSib, CountDelinker, WLk);
+
+    const std::array<uint64_t, 1> CountedEntries {CountedRIP};
+    Map.AddBlockExecutableRange(CountedEntries, Page1, 0x1000, WLk);
+    Map.AddBlockMapping(CountedRIP, SibPages, reinterpret_cast<void*>(0x7300'0000ULL), WLk, 0, true);
+
+    Map.PublishCarriedSnapshot(std::move(Snap), WLk);
+
+    // Cache all entries on CacheA, and only siblings on CacheB.
+    for (uint64_t E : U1Entries) {
+      CacheA->CacheBlockMappingNoLock(E, U1Pages, U1Begin + (E & 0xFF), true);
+    }
+    for (uint64_t E : SibEntries) {
+      CacheA->CacheBlockMappingNoLock(E, SibPages, SibBegin + (E & 0xFF), true);
+      CacheB->CacheBlockMappingNoLock(E, SibPages, SibBegin + (E & 0xFF), true);
+    }
+    CacheA->CacheBlockMappingNoLock(CountedRIP, SibPages, 0x7300'0000ULL, true);
+  }
+
+  // Drop only U1 (multi-entry unit) -> all 3 U1 entries drop & links sever; siblings & counted stay intact.
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  CHECK(Map.InvalidateBlock(U1E0, U1E2, DroppedEntries, DroppedPages, U1Begin));
+  CHECK(LinkDataU1.GuestRIP == 1);
+  CHECK(LinkDataSib.GuestRIP == 0);
+  CHECK(CacheA->InvalidateCacheEntries(DroppedEntries, DroppedPages));
+  CHECK_FALSE(CacheB->InvalidateCacheEntries(DroppedEntries, DroppedPages));
+
+  {
+    auto RLk = Map.AcquireReadLock();
+    CHECK(Map.FindBlock(U1E0, RLk) == nullptr);
+    CHECK(Map.FindBlock(U1E1, RLk) == nullptr);
+    CHECK(Map.FindBlock(U1E2, RLk) == nullptr);
+    CHECK(Map.FindBlock(Sibling1, RLk) != nullptr);
+    CHECK(Map.FindBlock(Sibling2, RLk) != nullptr);
+    CHECK(Map.FindBlock(CountedRIP, RLk) != nullptr);
+    CHECK(Map.HasCodePage(Page1, RLk));
+    CHECK_FALSE(Map.HasCodePage(Page2, RLk));
+    CHECK(Map.FunctionStartOf(U1E1) == U1E1);
+  }
+
+  CHECK_FALSE(L1Contains(*CacheA, U1E0));
+  CHECK_FALSE(L1Contains(*CacheA, U1E1));
+  CHECK_FALSE(L1Contains(*CacheA, U1E2));
+  CHECK(L1Contains(*CacheA, Sibling1));
+  CHECK(L1Contains(*CacheA, Sibling2));
+  CHECK(L1Contains(*CacheA, CountedRIP));
+  CHECK(L1Contains(*CacheB, Sibling1));
+  CHECK(L1Contains(*CacheB, Sibling2));
+
+  // Drop Counted unit (BlockBegin == 0) -> only CountedRIP drops, siblings remain intact.
+  DroppedEntries.clear();
+  DroppedPages.clear();
+  CHECK(Map.InvalidateBlock(CountedRIP, CountedRIP, DroppedEntries, DroppedPages));
+  CHECK(CacheA->InvalidateCacheEntries(DroppedEntries, DroppedPages));
+  CHECK_FALSE(L1Contains(*CacheA, CountedRIP));
+  CHECK(L1Contains(*CacheA, Sibling1));
+  CHECK(L1Contains(*CacheA, Sibling2));
+
+  // Retire with KeepForReuse = true and verify single-block invalidation on Reuse tables
+  // drops only the targeted reusable unit while preserving sibling reusable units on the same page.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    const std::array<uint64_t, 1> ExtraEntries {Page1 + 0x480};
+    const std::array<uint64_t, 1> ExtraPages {Page1};
+    Map.AddBlockExecutableRange(ExtraEntries, Page1, 0x1000, WLk);
+    Map.AddBlockMapping(Page1 + 0x480, ExtraPages, reinterpret_cast<void*>(0x7400'0000ULL), WLk, 0x7400'0000ULL);
+    Map.AddBlockRecord(0x7400'0000ULL, 0x40, ExtraEntries, WLk);
+    (void)Map.Retire(WLk, true);
+    Map.LinksSevered(WLk);
+  }
+
+  DroppedEntries.clear();
+  DroppedPages.clear();
+  CHECK(Map.InvalidateBlock(Page1 + 0x480, Page1 + 0x480, DroppedEntries, DroppedPages));
+  {
+    auto WLk = Map.AcquireWriteLock();
+    CHECK_FALSE(Map.TakeReusableBlock(Page1 + 0x480, WLk).has_value());
+    auto TakenSib = Map.TakeReusableBlock(Sibling1, WLk);
+    REQUIRE(TakenSib.has_value());
+    CHECK(TakenSib->Entries.size() == 2);
+  }
+
+  // ForceDropL1L2 clears an entry from L1/L2 even when its page is no longer in CachedCodePages.
+  CHECK(CacheB->InvalidateCacheEntries(std::array<uint64_t, 1> {Sibling1}, std::array<uint64_t, 1> {Page1 >> 12}, false));
+  CHECK_FALSE(L1Contains(*CacheB, Sibling1));
+  CHECK(L1Contains(*CacheB, Sibling2));
+  CacheB->InvalidateCacheEntries(std::array<uint64_t, 1> {Sibling2}, std::array<uint64_t, 1> {Page2 >> 12}, true);
+  CHECK_FALSE(L1Contains(*CacheB, Sibling2));
+
+  CacheA.reset();
+  CacheB.reset();
+  CTX.reset();
+  FEXCore::Config::Shutdown();
+}

@@ -50,12 +50,16 @@ static uint64_t GetSMCFaultClockTicks() {
 #endif
 }
 
+// Keep a 10-second promotion window so large active RWX code pools (thousands of hot pages
+// faulting at ~0.5-2 Hz per page) reach PROMOTION_THRESHOLD instead of resetting every second.
+static constexpr uint64_t SMC_FAULT_WINDOW_SECONDS = 10;
+
 static uint64_t GetSMCFaultWindowTicks() {
 #ifdef ARCHITECTURE_arm64
   const uint64_t Freq = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
-  return Freq ? Freq : 1'000'000'000ULL;
+  return (Freq ? Freq : 1'000'000'000ULL) * SMC_FAULT_WINDOW_SECONDS;
 #else
-  return 1'000'000'000ULL;
+  return 1'000'000'000ULL * SMC_FAULT_WINDOW_SECONDS;
 #endif
 }
 
@@ -115,9 +119,11 @@ bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_
     LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", ProtInterval.Offset, ProtInterval.End);
     RWXIntervals.Insert(ProtInterval);
   } else {
+    // Preserve InlineSMCIntervals and SMCFaultTracker across RWX <-> RX protection toggles:
+    // non-writable ranges ignore InlineSMCIntervals in ClipToInlineSMCIntervals and
+    // ProtectRWXIntervalsInternal, while toggling back to RWX avoids re-trapping hot SMC pages.
+    // Both are still cleared on free/unmap and DEP re-enable.
     RWXIntervals.Remove(ProtInterval);
-    InlineSMCIntervals.Remove(ProtInterval);
-    SMCFaultTracker.ClearRange(ProtInterval.Offset, ProtInterval.End);
   }
   if (DEPDisabled && !HasExec) {
     DEPPromotedIntervals.Insert(ProtInterval);
@@ -163,8 +169,6 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     } else if (XIntervals.Intersect(ProtInterval)) {
       XIntervals.Remove(ProtInterval);
       RWXIntervals.Remove(ProtInterval);
-      InlineSMCIntervals.Remove(ProtInterval);
-      SMCFaultTracker.ClearRange(ProtInterval.Offset, ProtInterval.End);
       if (DEPDisabled) {
         DEPPromotedIntervals.Remove(ProtInterval);
       }
@@ -403,6 +407,31 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
   InvalidateIntervalInternalLocked(Range.Offset, Range.End - Range.Offset);
 }
 
+void InvalidationTracker::InvalidateBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                          uint64_t HostBlockBegin) {
+  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  const bool Invalidated = CTX.InvalidateCodeBuffersBlock(EntryRIP, FailingRIP, DroppedEntries, DroppedPages, HostBlockBegin);
+  if (!Invalidated) {
+    DroppedEntries.push_back(EntryRIP);
+    DroppedPages.push_back(EntryRIP >> 12);
+    if (FailingRIP != EntryRIP) {
+      DroppedEntries.push_back(FailingRIP);
+      if ((FailingRIP >> 12) != (EntryRIP >> 12)) {
+        DroppedPages.push_back(FailingRIP >> 12);
+      }
+    }
+  }
+  for (auto Thread : Threads) {
+    const bool ForceDropL1L2 = !Invalidated || Thread.second == CallingThread;
+    CTX.InvalidateThreadCachedBlock(Thread.second, DroppedEntries, DroppedPages, ForceDropL1L2);
+  }
+  if (Invalidated) {
+    CTX.CountCodeDrop();
+  }
+}
+
 void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
   // The decoder protects a page before it reads it, so before it asks whether the page is executable. If this is the first code of a
   // view, its writable pages have to be learnt now. They would stay unprotected otherwise, and writes to this code go unnoticed.
@@ -561,21 +590,21 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocke
 
 FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::ClipToInlineSMCIntervals(uint64_t Address, FEXCore::HLE::ExecutableRangeInfo Range) const {
   const auto End = Range.Base + Range.Size;
-  if (SMCDetectionDisabled || !InlineSMCIntervals.Intersect({Range.Base, End})) {
+  if (!Range.Writable || SMCDetectionDisabled || !InlineSMCIntervals.Intersect({Range.Base, End})) {
     return Range;
   }
 
   // The decoder applies the result to the whole range, so it must either need inline checks throughout or nowhere.
   const auto InlineResult = InlineSMCIntervals.Query(Address);
-  if (InlineResult.Enclosed && Range.Writable) {
+  if (InlineResult.Enclosed) {
     const auto ClippedBase = std::max(Range.Base, InlineResult.Interval.Offset);
     const auto ClippedEnd = std::min(End, InlineResult.Interval.End);
     return {ClippedBase, ClippedEnd - ClippedBase, true, true};
   }
 
-  // A non-writable range may begin below writable pages that precede Address, so start at Address.
-  const auto ClippedEnd = (!InlineResult.Enclosed && InlineResult.Size) ? std::min(End, Address + InlineResult.Size) : End;
-  return {Address, ClippedEnd - Address, Range.Writable};
+  // Do not extend below any preceding inline interval (start at Address) or past the next inline interval.
+  const auto ClippedEnd = InlineResult.Size ? std::min(End, Address + InlineResult.Size) : End;
+  return {Address, ClippedEnd - Address, true};
 }
 
 void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc) {

@@ -160,6 +160,7 @@ public:
   struct GuestInstructionInfo {
     // Null if HostPC isn't in a block.
     const CPU::CPUBackend::JITCodeTail* InlineTail {};
+    uint64_t BlockBegin {};
     uint64_t RIP {};
     // The host carry is the inverse of CF.
     bool CarryInverted {true};
@@ -256,7 +257,11 @@ public:
   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
   bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+  bool InvalidateCodeBuffersBlock(uint64_t EntryRIP, uint64_t FailingRIP, fextl::vector<uint64_t>& DroppedEntries,
+                                  fextl::vector<uint64_t>& DroppedPages, uint64_t HostBlockBegin = 0) override;
   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped = true) override;
+  void InvalidateThreadCachedBlock(FEXCore::Core::InternalThreadState* Thread, std::span<const uint64_t> DroppedEntries,
+                                   std::span<const uint64_t> DroppedPages, bool ForceDropL1L2 = false) override;
   void CountCodeDrop() override;
   bool SerializeThread(FEXCore::Core::InternalThreadState* Thread, uint64_t SeenCodeDrops) override;
   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {

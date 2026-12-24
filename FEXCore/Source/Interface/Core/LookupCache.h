@@ -361,6 +361,231 @@ struct GuestToHostMap {
     return HadEntries;
   }
 
+  // Invalidates only the compiled unit(s) matching EntryRIP / FailingRIP (and HostBlockBegin if known),
+  // leaving unrelated sibling blocks on the same 4 KiB page intact.
+  // Appends every invalidated guest entry RIP to OutEntries and every affected page index (addr >> 12)
+  // to OutPages. Returns true if any live or reusable block entry was dropped.
+  bool InvalidateBlock(uint64_t EntryRIP, uint64_t FailingRIP, fextl::vector<uint64_t>& OutEntries, fextl::vector<uint64_t>& OutPages,
+                       uint64_t HostBlockBegin = 0) {
+    auto lk = AcquireWriteLock();
+    bool Invalidated = false;
+    auto* Snap = CarriedStorage.get();
+
+    auto AppendUnique = [](fextl::vector<uint64_t>& Vec, uint64_t Val) {
+      if (std::ranges::find(Vec, Val) == Vec.end()) {
+        Vec.push_back(Val);
+      }
+    };
+
+    auto PruneFromVector = [](fextl::vector<uint64_t>& Vec, const fextl::vector<uint64_t>& Dropped) {
+      if (Dropped.size() <= 8) {
+        size_t i = 0;
+        while (i < Vec.size()) {
+          if (std::ranges::find(Dropped, Vec[i]) != Dropped.end()) {
+            Vec[i] = Vec.back();
+            Vec.pop_back();
+          } else {
+            ++i;
+          }
+        }
+      } else {
+        fextl::robin_set<uint64_t> DroppedSet(Dropped.begin(), Dropped.end());
+        size_t i = 0;
+        while (i < Vec.size()) {
+          if (DroppedSet.contains(Vec[i])) {
+            Vec[i] = Vec.back();
+            Vec.pop_back();
+          } else {
+            ++i;
+          }
+        }
+      }
+    };
+
+    auto CollectPages = [&](uint64_t Addr, std::span<const uint64_t> Pages, fextl::vector<uint64_t>& LocalPages) {
+      if (Pages.empty()) {
+        AppendUnique(LocalPages, Addr >> 12);
+      } else {
+        for (const auto CodePage : Pages) {
+          AppendUnique(LocalPages, CodePage >> 12);
+        }
+      }
+    };
+
+    auto InvalidateLiveEntries = [&](const fextl::vector<uint64_t>& LocalEntries, const fextl::vector<uint64_t>& LocalPages) {
+      if (LocalEntries.empty()) {
+        return;
+      }
+      Invalidated = true;
+      for (const auto Entry : LocalEntries) {
+        Erase(Entry, lk);
+        OutEntries.push_back(Entry);
+      }
+      for (const auto PageIdx : LocalPages) {
+        if (auto PageIt = CodePages.find(PageIdx); PageIt != CodePages.end()) {
+          PruneFromVector(PageIt->second, LocalEntries);
+          if (PageIt->second.empty()) {
+            if (Snap) {
+              Snap->Pages.erase(PageIdx);
+            }
+            CodePages.erase(PageIt);
+          }
+        }
+        OutPages.push_back(PageIdx);
+      }
+    };
+
+    auto InvalidateLiveByBlockBegin = [&](uint64_t BlockBegin) {
+      if (!BlockBegin) {
+        return;
+      }
+      auto RecordIt = Blocks.find(BlockBegin);
+      if (RecordIt == Blocks.end()) {
+        return;
+      }
+      fextl::vector<uint64_t> LocalEntries;
+      fextl::vector<uint64_t> LocalPages;
+      LocalEntries.reserve(RecordIt->second.Entries.size());
+      for (const auto Entry : RecordIt->second.Entries) {
+        if (auto EntryIt = BlockList.find(Entry); EntryIt != BlockList.end() && EntryIt->second.BlockBegin == BlockBegin) {
+          LocalEntries.push_back(Entry);
+          CollectPages(Entry, EntryIt->second.CodePages(), LocalPages);
+        }
+      }
+      Blocks.erase(RecordIt);
+      InvalidateLiveEntries(LocalEntries, LocalPages);
+    };
+
+    auto InvalidateLiveByRIP = [&](uint64_t TargetRIP) {
+      auto It = BlockList.find(TargetRIP);
+      if (It == BlockList.end()) {
+        if (!FunctionStarts.empty()) {
+          FunctionStarts.erase(TargetRIP);
+        }
+        return;
+      }
+
+      const uint64_t BlockBegin = It->second.BlockBegin;
+      if (BlockBegin != 0) {
+        if (auto RecordIt = Blocks.find(BlockBegin); RecordIt != Blocks.end()) {
+          fextl::vector<uint64_t> LocalEntries;
+          fextl::vector<uint64_t> LocalPages;
+          LocalEntries.reserve(RecordIt->second.Entries.size());
+          for (const auto Entry : RecordIt->second.Entries) {
+            if (auto EntryIt = BlockList.find(Entry); EntryIt != BlockList.end() && EntryIt->second.BlockBegin == BlockBegin) {
+              LocalEntries.push_back(Entry);
+              CollectPages(Entry, EntryIt->second.CodePages(), LocalPages);
+            }
+          }
+          if (std::ranges::find(LocalEntries, TargetRIP) == LocalEntries.end()) {
+            LocalEntries.push_back(TargetRIP);
+            CollectPages(TargetRIP, It->second.CodePages(), LocalPages);
+          }
+          Blocks.erase(RecordIt);
+          InvalidateLiveEntries(LocalEntries, LocalPages);
+          return;
+        }
+      }
+
+      fextl::vector<uint64_t> LocalEntries {TargetRIP};
+      fextl::vector<uint64_t> LocalPages;
+      CollectPages(TargetRIP, It->second.CodePages(), LocalPages);
+      InvalidateLiveEntries(LocalEntries, LocalPages);
+    };
+
+    auto InvalidateReuseEntries = [&](const fextl::vector<uint64_t>& LocalEntries, const fextl::vector<uint64_t>& LocalPages) {
+      if (LocalEntries.empty()) {
+        return;
+      }
+      Invalidated = true;
+      for (const auto Entry : LocalEntries) {
+        ReuseBlockList.erase(Entry);
+        OutEntries.push_back(Entry);
+      }
+      for (const auto PageIdx : LocalPages) {
+        if (auto PageIt = ReuseCodePages.find(PageIdx); PageIt != ReuseCodePages.end()) {
+          PruneFromVector(PageIt->second, LocalEntries);
+          if (PageIt->second.empty()) {
+            ReuseCodePages.erase(PageIt);
+          }
+        }
+        OutPages.push_back(PageIdx);
+      }
+    };
+
+    auto InvalidateReuseByBlockBegin = [&](uint64_t BlockBegin) {
+      if (!BlockBegin || ReuseBlocks.empty()) {
+        return;
+      }
+      auto RecordIt = ReuseBlocks.find(BlockBegin);
+      if (RecordIt == ReuseBlocks.end()) {
+        return;
+      }
+      fextl::vector<uint64_t> LocalEntries;
+      fextl::vector<uint64_t> LocalPages;
+      LocalEntries.reserve(RecordIt->second.Entries.size());
+      for (const auto Entry : RecordIt->second.Entries) {
+        if (auto EntryIt = ReuseBlockList.find(Entry); EntryIt != ReuseBlockList.end() && EntryIt->second.BlockBegin == BlockBegin) {
+          LocalEntries.push_back(Entry);
+          CollectPages(Entry, EntryIt->second.CodePages(), LocalPages);
+        }
+      }
+      ReuseBlocks.erase(RecordIt);
+      InvalidateReuseEntries(LocalEntries, LocalPages);
+    };
+
+    auto InvalidateReuseByRIP = [&](uint64_t TargetRIP) {
+      if (ReuseBlockList.empty()) {
+        return;
+      }
+      auto It = ReuseBlockList.find(TargetRIP);
+      if (It == ReuseBlockList.end()) {
+        return;
+      }
+
+      const uint64_t BlockBegin = It->second.BlockBegin;
+      if (BlockBegin != 0) {
+        if (auto RecordIt = ReuseBlocks.find(BlockBegin); RecordIt != ReuseBlocks.end()) {
+          fextl::vector<uint64_t> LocalEntries;
+          fextl::vector<uint64_t> LocalPages;
+          LocalEntries.reserve(RecordIt->second.Entries.size());
+          for (const auto Entry : RecordIt->second.Entries) {
+            if (auto EntryIt = ReuseBlockList.find(Entry); EntryIt != ReuseBlockList.end() && EntryIt->second.BlockBegin == BlockBegin) {
+              LocalEntries.push_back(Entry);
+              CollectPages(Entry, EntryIt->second.CodePages(), LocalPages);
+            }
+          }
+          if (std::ranges::find(LocalEntries, TargetRIP) == LocalEntries.end()) {
+            LocalEntries.push_back(TargetRIP);
+            CollectPages(TargetRIP, It->second.CodePages(), LocalPages);
+          }
+          ReuseBlocks.erase(RecordIt);
+          InvalidateReuseEntries(LocalEntries, LocalPages);
+          return;
+        }
+      }
+
+      fextl::vector<uint64_t> LocalEntries {TargetRIP};
+      fextl::vector<uint64_t> LocalPages;
+      CollectPages(TargetRIP, It->second.CodePages(), LocalPages);
+      InvalidateReuseEntries(LocalEntries, LocalPages);
+    };
+
+    if (HostBlockBegin != 0) {
+      InvalidateLiveByBlockBegin(HostBlockBegin);
+      InvalidateReuseByBlockBegin(HostBlockBegin);
+    }
+
+    InvalidateLiveByRIP(EntryRIP);
+    InvalidateReuseByRIP(EntryRIP);
+    if (FailingRIP != EntryRIP) {
+      InvalidateLiveByRIP(FailingRIP);
+      InvalidateReuseByRIP(FailingRIP);
+    }
+
+    return Invalidated;
+  }
+
   void AddBlockRecord(uint64_t Begin, uint64_t Size, std::span<const uint64_t> Entries, const LookupCacheWriteLockToken&,
                       BlockOrigin Origin = BlockOrigin::New) {
     Blocks.insert_or_assign(Begin, BlockRecord {Size, fextl::vector<uint64_t>(Entries.begin(), Entries.end()), Origin});
@@ -1367,6 +1592,50 @@ public:
       return true;
     }
     return false;
+  }
+
+  // Invalidates only the specified guest block entries on the specified pages from L1, L2, and CachedCodePages,
+  // leaving unrelated sibling blocks on the same pages intact.
+  // Requires CodeInvalidationMutex to be held exclusively (no GuestToHostMap::Lock needed).
+  bool InvalidateCacheEntries(std::span<const uint64_t> Entries, std::span<const uint64_t> Pages, bool ForceDropL1L2 = false) {
+    if (Entries.empty()) {
+      return false;
+    }
+
+    bool Dropped = false;
+    if (!CachedCodePages.empty()) {
+      size_t ErasedPages = 0;
+      for (const auto Page : Pages) {
+        if (!MayHaveCachedPage(Page)) {
+          continue;
+        }
+        auto It = CachedCodePages.find(Page);
+        if (It == CachedCodePages.end()) {
+          continue;
+        }
+        auto& PageEntries = It->second;
+        for (const auto Entry : Entries) {
+          if (PageEntries.erase(Entry) != 0) {
+            DropCacheEntry(Entry);
+            Dropped = true;
+          }
+        }
+        if (PageEntries.empty()) {
+          CachedCodePages.erase(It);
+          ++ErasedPages;
+        }
+      }
+      if (ErasedPages != 0) {
+        NoteCachedPageErased(ErasedPages);
+      }
+    }
+
+    if (ForceDropL1L2) {
+      for (const auto Entry : Entries) {
+        DropCacheEntry(Entry);
+      }
+    }
+    return Dropped;
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,

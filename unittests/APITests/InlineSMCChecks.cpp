@@ -172,3 +172,67 @@ TEST_CASE("InlineSMCChecks - a failed check drops the code and goes on at the ch
   CHECK(Frame->State.rip == RIP + 2);
   CHECK(P.SyscallHandler.Dropped == std::vector<uint64_t> {RIP});
 }
+
+TEST_CASE("InlineSMCChecks - block invalidation drops only the modified block and preserves siblings on the same page") {
+  class BlockInvalidatingSyscallHandler final : public FEXCore::HLE::SyscallHandler {
+  public:
+    FEXCore::Context::Context* CTX {};
+    FEXCore::Core::InternalThreadState* Thread {};
+    size_t BlockInvalidations {};
+
+    void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
+    std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+      return std::nullopt;
+    }
+    FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
+      return {0, UINT64_MAX, true, true};
+    }
+    void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                  uint64_t HostBlockBegin) override {
+      ++BlockInvalidations;
+      std::scoped_lock lk(CTX->GetCodeInvalidationMutex());
+      fextl::vector<uint64_t> DroppedEntries;
+      fextl::vector<uint64_t> DroppedPages;
+      const bool Invalidated = CTX->InvalidateCodeBuffersBlock(EntryRIP, FailingRIP, DroppedEntries, DroppedPages, HostBlockBegin);
+      if (!Invalidated) {
+        DroppedEntries.push_back(EntryRIP);
+        DroppedPages.push_back(EntryRIP >> 12);
+      }
+      CTX->InvalidateThreadCachedBlock(Thread, DroppedEntries, DroppedPages, !Invalidated || Thread == CallingThread);
+      if (Invalidated) {
+        CTX->CountCodeDrop();
+      }
+    }
+  };
+
+  Process P;
+  BlockInvalidatingSyscallHandler BlockHandler;
+  BlockHandler.CTX = P.CTX.get();
+  BlockHandler.Thread = P.Thread;
+  P.CTX->SetSyscallHandler(&BlockHandler);
+
+  const auto RIPA = P.WriteFunction(0);
+  const auto RIPB = P.WriteFunction(0x100);
+  const auto HostA = P.Compile(RIPA);
+  const auto HostB = P.Compile(RIPB);
+  REQUIRE(HostA != 0);
+  REQUIRE(HostB != 0);
+  REQUIRE(HostA != HostB);
+
+  const auto BranchesA = P.FindLeavingBranches(HostA);
+  REQUIRE(BranchesA.size() == 3);
+
+  auto* Frame = P.Thread->CurrentFrame;
+  Frame->State.rip = 0x1234;
+  FEXCore::Context::ContextImpl::ThreadRemoveCodeEntryFromJit(Frame, BranchesA[1] + 4);
+  CHECK(BlockHandler.BlockInvalidations == 1);
+  CHECK(Frame->State.rip == RIPA + 2);
+  CHECK(P.Find(RIPA) == 0);
+  // Sibling function on the same 4 KiB page stays cached with the exact same HostCode.
+  CHECK(P.Find(RIPB) == HostB);
+
+  // Recompiling function A succeeds and still leaves sibling function B untouched.
+  const auto RecompiledA = P.Compile(RIPA);
+  CHECK(RecompiledA != 0);
+  CHECK(P.Find(RIPB) == HostB);
+}

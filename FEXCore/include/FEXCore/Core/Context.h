@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <functional>
+#include <span>
 #include <stdint.h>
 
 #include <FEXCore/Core/SignalDelegator.h>
@@ -203,9 +204,20 @@ public:
 
   FEX_DEFAULT_VISIBILITY virtual void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) = 0;
   FEX_DEFAULT_VISIBILITY virtual bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+  // Invalidates only the compiled unit(s) matching EntryRIP / FailingRIP (and HostBlockBegin if known),
+  // leaving unrelated sibling blocks on the same page intact. Appends invalidated guest entry RIPs to
+  // DroppedEntries and affected page indices (addr >> 12) to DroppedPages.
+  FEX_DEFAULT_VISIBILITY virtual bool InvalidateCodeBuffersBlock(uint64_t EntryRIP, uint64_t FailingRIP,
+                                                                 fextl::vector<uint64_t>& DroppedEntries,
+                                                                 fextl::vector<uint64_t>& DroppedPages, uint64_t HostBlockBegin = 0) = 0;
   // To be called for every thread after InvalidateCodeBuffersCodeRange, with what that returned.
   FEX_DEFAULT_VISIBILITY virtual void
   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped = true) = 0;
+  // To be called for every thread after InvalidateCodeBuffersBlock. Drops only the invalidated block
+  // entries from the thread's caches without flushing unrelated sibling blocks or the call-return stack.
+  FEX_DEFAULT_VISIBILITY virtual void InvalidateThreadCachedBlock(FEXCore::Core::InternalThreadState* Thread,
+                                                                  std::span<const uint64_t> DroppedEntries,
+                                                                  std::span<const uint64_t> DroppedPages, bool ForceDropL1L2 = false) = 0;
   // To be called after that, if InvalidateCodeBuffersCodeRange returned true, and before the guest code can change. Threads that serialize
   // compare this count with the one they saw last. When they see the new one, they must not find the dropped code in their caches anymore.
   FEX_DEFAULT_VISIBILITY virtual void CountCodeDrop() = 0;

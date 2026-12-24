@@ -323,6 +323,8 @@ public:
     ::mprotect(Page, PageSize, HostProtection((Prot.Readable ? PROT_READ : PROT_NONE) | (Prot.Executable ? PROT_EXEC : PROT_NONE)));
   }
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+  void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                uint64_t HostBlockBegin = 0) override;
   // Prepares guest memory for a system call that a guest signal handler had interrupted, and that goes on now. Runs in a signal handler.
   void ResumeSyscallAfterSignal(FEXCore::Core::CpuStateFrame* Frame);
   std::optional<FEXCore::ExecutableFileSectionInfo>
