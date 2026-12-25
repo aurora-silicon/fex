@@ -8808,7 +8808,7 @@
     },
     "Block10": {
       "x86InstructionCount": 420,
-      "ExpectedInstructionCount": 583,
+      "ExpectedInstructionCount": 582,
       "x86Insts": [
         "push ebp",
         "mov ebp,esp",
@@ -9748,9 +9748,8 @@
         "fcvt s2, d2",
         "stur s2, [x9, #-4]",
         "ldr w4, [x9, #8]",
-        "mov x21, x4",
         "add w5, w4, #0x40 (64)",
-        "add w4, w21, #0x40 (64)",
+        "add w4, w4, #0x40 (64)",
         "ldr s2, [x4]",
         "fcvt d2, s2",
         "ldr w4, [x9, #8]",
