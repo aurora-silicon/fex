@@ -6,6 +6,7 @@
 #include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/Core/LookupCache.h"
 #include "Interface/Core/OpcodeDispatcher.h"
+#include "Interface/Core/SwitchProfile.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -22,6 +23,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -29,6 +31,7 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 class EmptyLayer final : public FEXCore::Config::Layer {
@@ -44,6 +47,7 @@ class BoundedSyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
   uint64_t ExecBase {};
   uint64_t ExecSize {};
+  std::vector<FEXCore::Core::InternalThreadState*> OtherThreads;
 
   void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
 
@@ -56,6 +60,16 @@ public:
       return {ExecBase, ExecSize, false, false};
     }
     return {0, 0, false, false};
+  }
+
+  void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    auto* CTX = static_cast<FEXCore::Context::ContextImpl*>(Thread->CTX);
+    auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection(CTX->CodeInvalidationMutex, Thread);
+    CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    CTX->InvalidateThreadCachedCodeRange(Thread, Start, Length);
+    for (auto* Other : OtherThreads) {
+      CTX->InvalidateThreadCachedCodeRange(Other, Start, Length);
+    }
   }
 };
 
@@ -70,7 +84,7 @@ struct CallReturnNopTestEnv {
   size_t TotalMapSize {};
   DisasmCapture Capture;
 
-  CallReturnNopTestEnv() {
+  explicit CallReturnNopTestEnv(size_t MinCodeSize = 0) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -86,7 +100,7 @@ struct CallReturnNopTestEnv {
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
 
-    PageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    PageSize = std::max(static_cast<size_t>(sysconf(_SC_PAGESIZE)), MinCodeSize);
     REQUIRE(PageSize >= 4096);
     TotalMapSize = PageSize * 2;
 
@@ -113,6 +127,9 @@ struct CallReturnNopTestEnv {
   }
 
   ~CallReturnNopTestEnv() {
+    for (auto* Other : SyscallHandler.OtherThreads) {
+      CTX->DestroyThread(Other);
+    }
     if (Thread) {
       CTX->DestroyThread(Thread);
     }
@@ -143,6 +160,17 @@ struct CallReturnNopTestEnv {
     const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
     Capture.Compile(*CTX, Thread, GuestRIP);
     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  }
+
+  // For an address that can end up in the middle of a unit. Capture only knows units that start with their entry point.
+  uintptr_t CompileWithoutCapture(size_t Offset) {
+    const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
+    CTX->CompileRIPCount(Thread, GuestRIP, 0);
+    return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  }
+
+  FEXCore::Core::InternalThreadState* AddThread() {
+    return SyscallHandler.OtherThreads.emplace_back(CTX->CreateThread(&Thread->CurrentFrame->State));
   }
 
   bool HasBlockAt(uint64_t GuestRIP) const {
@@ -279,7 +307,9 @@ TEST_CASE("CallReturnNopPadding - lone unaligned 0x90 after CALL keeps CallRetur
 TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment, and INT3 stop decoding") {
   CallReturnNopTestEnv Env;
 
-  auto ExpectStopsAfterIndirectCall = [&](size_t CallOffset, std::initializer_list<uint8_t> TailBytes) {
+  // The decoder stops after the call. Unless nothing but a trap follows, the call may still return, so it pushes the address of a linked
+  // branch to its return address.
+  auto ExpectStopsAfterIndirectCall = [&](size_t CallOffset, std::initializer_list<uint8_t> TailBytes, bool MayReturn = true) {
     Env.ResetCodeBuffer();
     Env.WriteBytes(CallOffset, {0xFF, 0xD0});
     Env.WriteBytes(CallOffset + 2, TailBytes);
@@ -290,17 +320,29 @@ TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment
     CHECK_FALSE(Env.HasBlockAt(InstEnd));
 
 #ifdef VIXL_DISASSEMBLER
+    const auto& Lines = Env.Capture.Lines;
     const auto PushZeroIdx = Env.FindDisasm("stp xzr, xzr, [x25, #-16]!");
-    REQUIRE(PushZeroIdx.has_value());
-    REQUIRE(*PushZeroIdx + 1 < Env.Capture.Lines.size());
-    CHECK(Env.Capture.Lines[*PushZeroIdx + 1] == "br x1");
-    CHECK_FALSE(Env.HasDisasm("blr "));
+    if (MayReturn) {
+      CHECK_FALSE(PushZeroIdx.has_value());
+      const auto CallIdx = Env.FindDisasm("blr x1");
+      REQUIRE(CallIdx.has_value());
+      REQUIRE(*CallIdx >= 2);
+      REQUIRE(*CallIdx + 1 < Lines.size());
+      CHECK(Lines[*CallIdx - 2].find("adr x0, #+0xc") == 0);
+      CHECK(Lines[*CallIdx - 1].find("stp ") == 0);
+      CHECK(Lines[*CallIdx + 1].find("b #+") == 0);
+    } else {
+      REQUIRE(PushZeroIdx.has_value());
+      REQUIRE(*PushZeroIdx + 1 < Lines.size());
+      CHECK(Lines[*PushZeroIdx + 1] == "br x1");
+      CHECK_FALSE(Env.HasDisasm("blr x1"));
+    }
 #endif
     CHECK(Env.CountCallReturnBlocks(CallOffset) == 0);
   };
 
   SECTION("call rax; 0xCC stops") {
-    ExpectStopsAfterIndirectCall(0x000, {0xCC, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+    ExpectStopsAfterIndirectCall(0x000, {0xCC, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}, /*MayReturn=*/false);
   }
 
   SECTION("call rax; 0x90; 0x90 stops") {
@@ -338,7 +380,7 @@ TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment
     ExpectStopsAfterIndirectCall(0x00D, {0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
   }
 
-  SECTION("Direct call; 0x90 padding to 16-byte boundary stops and emits b (not bl)") {
+  SECTION("Direct call; 0x90 padding to 16-byte boundary stops and links the return address") {
     // Call at +0x00A (5 bytes) -> InstEnd = +0x00F, InstEnd + 1 = +0x010 (16-byte aligned).
     Env.ResetCodeBuffer();
     Env.WriteBytes(0x00A, {
@@ -353,17 +395,29 @@ TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment
     CHECK_FALSE(Env.HasBlockAt(InstEnd));
 
 #ifdef VIXL_DISASSEMBLER
-    const auto PushZeroIdx = Env.FindDisasm("stp xzr, xzr, [x25, #-16]!");
-    REQUIRE(PushZeroIdx.has_value());
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
     const auto& Lines = Env.Capture.Lines;
-    const size_t BranchIdx = *PushZeroIdx + 1;
-    REQUIRE(BranchIdx < Lines.size());
-    CHECK(Lines[BranchIdx].find("b #+") == 0);
-    // VIXL also decodes the address literals after the branch. A literal can look like a linked call.
-    CHECK(std::none_of(Lines.begin(), Lines.begin() + BranchIdx, [](const auto& Line) { return Line.starts_with("bl "); }));
+    const auto CallIdx = Env.FindDisasm("bl #+");
+    REQUIRE(CallIdx.has_value());
+    REQUIRE(*CallIdx + 1 < Lines.size());
+    CHECK(Lines[*CallIdx + 1].find("b #+") == 0);
 #endif
     CHECK(Env.CountCallReturnBlocks(0x00A) == 0);
   }
+}
+
+TEST_CASE("CallReturnNopPadding - padding inside of a function doesn't stop decoding") {
+  CallReturnNopTestEnv Env;
+
+  // test edi, edi; jz +0x20 (beyond the call); call rax; nop dword [rax]; mov eax, 1; ret
+  Env.ResetCodeBuffer();
+  Env.WriteBytes(0x000, {0x85, 0xFF, 0x74, 0x20, 0xFF, 0xD0, 0x0F, 0x1F, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});
+  Env.WriteBytes(0x024, {0xC3});
+  REQUIRE(Env.CompileAt(0x000) != 0);
+  const uint64_t InstEnd = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x006);
+  CHECK(Env.HasEntryPointAt(InstEnd));
+  CHECK(Env.HasBlockAt(InstEnd));
+  CHECK(Env.CountCallReturnBlocks(0x000) == 1);
 }
 
 TEST_CASE("CallReturnNopPadding - page boundary and unreadable memory after CALL + 0x90 stop safely") {
@@ -379,7 +433,7 @@ TEST_CASE("CallReturnNopPadding - page boundary and unreadable memory after CALL
     CHECK_FALSE(Env.HasEntryPointAt(InstEnd));
     CHECK_FALSE(Env.HasBlockAt(InstEnd));
 #ifdef VIXL_DISASSEMBLER
-    CHECK(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
 #endif
     CHECK(Env.CountCallReturnBlocks(CallOffset) == 0);
   }
@@ -410,8 +464,130 @@ TEST_CASE("CallReturnNopPadding - page boundary and unreadable memory after CALL
     CHECK_FALSE(Env.HasEntryPointAt(InstEnd));
     CHECK_FALSE(Env.HasBlockAt(InstEnd));
 #ifdef VIXL_DISASSEMBLER
-    CHECK(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
+    CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
 #endif
     CHECK(Env.CountCallReturnBlocks(0x104) == 0);
   }
+}
+
+TEST_CASE("CallReturnNopPadding - the cases of a switch join the multiblock once they were entered") {
+  CallReturnNopTestEnv Env;
+  Env.ResetCodeBuffer();
+  // cmp eax, 2; ja +0x3b (0x040); lea rcx, [rip + 0x54] (0x060); movsxd rax, dword [rcx + rax*4]; add rax, rcx; jmp rax
+  Env.WriteBytes(
+    0x000, {0x83, 0xF8, 0x02, 0x77, 0x3B, 0x48, 0x8D, 0x0D, 0x54, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xC8, 0xFF, 0xE0});
+  Env.WriteBytes(0x020, {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}); // case 0
+  Env.WriteBytes(0x030, {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3}); // case 2
+  Env.WriteBytes(0x040, {0xC3});                               // default
+  Env.WriteBytes(0x050, {0xC3});                               // Belongs to the entry behind the end of the table
+  Env.WriteBytes(0x060, {0xC0, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x80, 0xD0, 0xFF, 0xFF, 0xFF, 0xF0, 0xFF, 0xFF, 0xFF});
+  REQUIRE(Env.CompileAt(0x000) != 0);
+
+  const uint64_t Base = reinterpret_cast<uint64_t>(Env.CodeBuf);
+  for (const uint64_t Case : {0x020, 0x030}) {
+    CHECK_FALSE(Env.HasBlockAt(Base + Case));
+  }
+  CHECK(Env.HasBlockAt(Base + 0x040));
+
+  // Entering the last case translates the function again.
+  REQUIRE(Env.CompileAt(0x020) != 0);
+  CHECK_FALSE(Env.HasBlockAt(Base));
+  REQUIRE(Env.CompileWithoutCapture(0x030) != 0);
+  CHECK(Env.HasBlockAt(Base));
+  for (const uint64_t Case : {0x020, 0x030}) {
+    CHECK(Env.HasEntryPointAt(Base + Case));
+    CHECK(Env.HasBlockAt(Base + Case));
+  }
+  CHECK(Env.HasBlockAt(Base + 0x040));
+  CHECK_FALSE(Env.HasBlockAt(Base + 0x050));
+}
+
+TEST_CASE("CallReturnNopPadding - all threads leave the old code of a case once it is part of the multiblock") {
+  constexpr size_t OTHER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE;
+  CallReturnNopTestEnv Env {OTHER_PAGE * 2};
+  Env.ResetCodeBuffer();
+  // cmp eax, 1; ja +0x3b (0x040); lea rcx, [rip + 0x54] (0x060); movsxd rax, dword [rcx + rax*4]; add rax, rcx; jmp rax
+  Env.WriteBytes(
+    0x000, {0x83, 0xF8, 0x01, 0x77, 0x3B, 0x48, 0x8D, 0x0D, 0x54, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xC8, 0xFF, 0xE0});
+  Env.WriteBytes(0x020, {0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});      // case 0
+  Env.WriteBytes(OTHER_PAGE, {0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3}); // case 1, on another page than the switch
+  Env.WriteBytes(0x040, {0xC3});                                    // default
+  Env.WriteBytes(0x060, {0xC0, 0xFF, 0xFF, 0xFF, 0xA0, 0x0F, 0x00, 0x00});
+  REQUIRE(Env.CompileAt(0x000) != 0);
+
+  // The other thread enters case 1 first and gets code for it.
+  const uint64_t Case = reinterpret_cast<uint64_t>(Env.CodeBuf + OTHER_PAGE);
+  auto* Other = Env.AddThread();
+  Env.CTX->CompileRIPCount(Other, Case, 0);
+  const auto OldCode = Other->LookupCache->FindBlock(Other, Case);
+  REQUIRE(OldCode != 0);
+
+  // This one enters the last case that is left, which translates the function again.
+  REQUIRE(Env.CompileWithoutCapture(0x020) != 0);
+  REQUIRE(Env.HasEntryPointAt(Case));
+
+  const auto NewCode = Env.Thread->LookupCache->FindBlock(Env.Thread, Case);
+  CHECK(NewCode != 0);
+  CHECK(NewCode != OldCode);
+  CHECK(Other->LookupCache->FindBlock(Other, Case) == NewCode);
+}
+
+TEST_CASE("SwitchProfile - a switch gets hot once several different cases were entered") {
+  using FEXCore::Frontend::SwitchProfile;
+  using State = SwitchProfile::State;
+  SwitchProfile Profile;
+  std::vector<uint64_t> Cases;
+  for (uint64_t i = 0; i < SwitchProfile::HOT_CASES + 3; ++i) {
+    Cases.push_back(0x1000 + i * 0x10);
+    Cases.push_back(0x1000); // Entries can lead to the same case
+  }
+  CHECK(Profile.Find(0x8000) == State::Unknown);
+  Profile.Add(0x8000, 0x500, 0x520, Cases);
+  CHECK(Profile.Find(0x8000) == State::Cold);
+
+  CHECK_FALSE(Profile.Enter(0x0FF0));
+  for (uint64_t i = 0; i + 1 < SwitchProfile::HOT_CASES; ++i) {
+    CHECK_FALSE(Profile.Enter(0x1000 + i * 0x10));
+    CHECK_FALSE(Profile.Enter(0x1000 + i * 0x10)); // Counts once
+  }
+  CHECK(Profile.Find(0x8000) == State::Cold);
+  const auto Hot = Profile.Enter(0x1000 + SwitchProfile::HOT_CASES * 0x10);
+  REQUIRE(Hot);
+  CHECK(Hot->Entry == 0x500);
+  CHECK(Hot->Begin == 0x520);
+  CHECK(Hot->End == 0x1000 + (SwitchProfile::HOT_CASES + 2) * 0x10 + 1);
+  CHECK(Profile.Find(0x8000) == State::Hot);
+  // Only once
+  CHECK_FALSE(Profile.Enter(0x1000 + (SwitchProfile::HOT_CASES + 1) * 0x10));
+
+  // A switch with fewer cases gets hot when all of them were entered.
+  Profile.Add(0x9000, 0x600, 0x620, std::array<uint64_t, 3> {0x3000, 0x3010, 0x3000});
+  CHECK_FALSE(Profile.Enter(0x3010));
+  CHECK(Profile.Enter(0x3000));
+
+  // Compilers also put cases in front of the jump.
+  Profile.Add(0xB000, 0x3F00, 0x4020, std::array<uint64_t, 2> {0x4010, 0x4000});
+  CHECK_FALSE(Profile.Enter(0x4000));
+  const auto Before = Profile.Enter(0x4010);
+  REQUIRE(Before);
+  CHECK(Before->Begin == 0x4000);
+  CHECK(Before->End == 0x4021);
+
+  // Without cases in reach there is nothing to wait for.
+  Profile.Add(0xA000, 0x700, 0x720, {});
+  CHECK(Profile.Find(0xA000) == State::Unknown);
+
+  // Full: start again instead of growing.
+  Cases.clear();
+  for (uint64_t i = 0; i < 0x1000; ++i) {
+    Cases.push_back(0x100000 + i);
+  }
+  for (uint64_t i = 0; i <= SwitchProfile::MAX_CASES / Cases.size(); ++i) {
+    Profile.Add(0x100000 + i, 0x700, 0x720, Cases);
+    for (auto& Case : Cases) {
+      Case += Cases.size();
+    }
+  }
+  CHECK(Profile.Find(0x8000) == State::Unknown);
+  CHECK(Profile.Find(0x100000 + SwitchProfile::MAX_CASES / Cases.size()) == State::Cold);
 }

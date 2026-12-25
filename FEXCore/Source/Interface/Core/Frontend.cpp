@@ -1787,6 +1787,232 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   return true;
 }
 
+bool Decoder::IsValidMultiblockTarget(uint64_t TargetRIP) const {
+  // If the target RIP is x86 code within the symbol ranges then we are golden
+  // Forbid distant branches to have the cost code better match the guest code layout, avoiding massive (range-wise) code
+  // blocks in highly fragmented guest code. Such branches are often not-taken branches to garbage in obfuscated code.
+  const uint64_t InstEnd = DecodeInst->PC + DecodeInst->InstSize;
+  bool Valid = TargetRIP >= EntryPoint && TargetRIP < std::min(InstEnd + MAX_FORWARD_BRANCH_DIST, SectionMaxAddress);
+#ifdef ARCHITECTURE_arm64ec
+  Valid = Valid && !RtlIsEcCode(TargetRIP);
+#endif
+  return Valid;
+}
+
+void Decoder::AddJumpTableTargets() {
+  // Finds the cases of a switch statement, so that they and the loop around them become one multiblock. Otherwise each case is a
+  // multiblock of its own: it has to write every flag before it goes back to the top of the loop, and the top is translated apart
+  // from the rest. That is the hot path of most interpreters and parsers.
+  //
+  // What this finds is only a hint. The cases become entry points, and the jump still loads its target from guest memory and looks
+  // it up, so a table that changes or was misread is harmless. The code of each case belongs to the multiblock like any other block,
+  // and is protected and invalidated the same way.
+  if (Kind == UnitKind::Counted) {
+    // Only has the block with the jump. The second step finds the cases.
+    return;
+  }
+  if (CTX->GetCodeCache().IsGeneratingCache || Relocations || (ExecutableRangeWritable && CTX->AreMonoHacksActive())) {
+    // The table may not be mapped where the code expects it, or it changes all the time.
+    return;
+  }
+
+  using X86Tables::DecodedInst;
+  constexpr ptrdiff_t MAX_NEAR_DISTANCE = 16;  // Between the bounds check and the jump
+  constexpr ptrdiff_t MAX_BASE_DISTANCE = 512; // Compilers move the address of the table out of loops
+  constexpr uint64_t MAX_ENTRIES = 1024;
+  const auto* const Jump = DecodeInst;
+  // Blocks are decoded in address order, so what comes before the jump in the buffer mostly is what comes before it in memory.
+  const auto Limit = [&](ptrdiff_t Distance) {
+    return Jump - std::min<ptrdiff_t>(Distance, Jump - DecodedBuffer);
+  };
+
+  const auto IsCompare = [&](const DecodedInst* Inst) {
+    const auto Raw = Inst->OPRaw;
+    return (Raw >= 0x38 && Raw <= 0x3D && Inst->TableInfo == &X86Tables::BaseOps[Raw]) ||
+           ((Raw == 0x80 || Raw == 0x81 || Raw == 0x83) && ((Inst->ModRM >> 3) & 7) == 7 && Inst->Src[1].IsLiteral());
+  };
+  const auto IsAdd = [&](const DecodedInst* Inst) {
+    return Inst->TableInfo == &X86Tables::BaseOps[0x01] || Inst->TableInfo == &X86Tables::BaseOps[0x03];
+  };
+  const auto FindWrite = [&](const DecodedInst* From, uint8_t GPR) -> const DecodedInst* {
+    for (const auto* Inst = From; Inst-- > Limit(MAX_NEAR_DISTANCE);) {
+      if (Inst->Dest.IsGPR() && Inst->Dest.Data.GPR.GPR == GPR && !IsCompare(Inst)) {
+        return Inst;
+      }
+    }
+    return nullptr;
+  };
+  const auto FindBase = [&](const DecodedInst* From, uint8_t GPR) -> std::optional<uint64_t> {
+    for (const auto* Inst = From; Inst-- > Limit(MAX_BASE_DISTANCE);) {
+      if (Inst->TableInfo == &X86Tables::BaseOps[0x8D] && Inst->Src[0].IsRIPRelative() && Inst->Dest.IsGPR() && Inst->Dest.Data.GPR.GPR == GPR) {
+        return Inst->PC + Inst->InstSize + static_cast<int64_t>(static_cast<int32_t>(Inst->Src[0].Data.RIPLiteral.Value));
+      }
+    }
+    return std::nullopt;
+  };
+
+  const uint64_t PointerSize = BlockInfo.Is64BitMode ? 8 : 4;
+  const auto* Load = Jump;
+  uint64_t Base {};
+  uint64_t EntrySize = PointerSize;
+  bool SignExtend {};
+
+  if (Jump->Src[0].IsGPR()) {
+    Load = FindWrite(Jump, Jump->Src[0].Data.GPR.GPR);
+    if (Load && IsAdd(Load) && Load->Src[0].IsGPR()) {
+      // Position-independent: the table holds 32-bit distances from a base. Either register of the add can be the loaded one.
+      const auto* Add = Load;
+      EntrySize = 4;
+      uint8_t BaseGPR = Add->Src[0].Data.GPR.GPR;
+      Load = FindWrite(Add, Add->Dest.Data.GPR.GPR);
+      if (!Load || !Load->Src[0].IsSIB()) {
+        BaseGPR = Add->Dest.Data.GPR.GPR;
+        Load = FindWrite(Add, Add->Src[0].Data.GPR.GPR);
+      }
+      const auto FoundBase = FindBase(Add, BaseGPR);
+      if (!Load || !FoundBase) {
+        return;
+      }
+      Base = *FoundBase;
+      SignExtend = Load->TableInfo == X86Tables::BaseOps[0x63].OpcodeDispatcher.Indirect + 1;
+      if (!SignExtend && (Load->TableInfo != &X86Tables::BaseOps[0x8B] || DecodeFlags::GetSizeSrcFlags(Load->Flags) != DecodeFlags::SIZE_32BIT)) {
+        return;
+      }
+    } else if (!Load || Load->TableInfo != &X86Tables::BaseOps[0x8B]) {
+      return;
+    }
+  }
+
+  const auto& Operand = Load->Src[0];
+  if (!Operand.IsSIB() || Operand.Data.SIB.Scale != EntrySize || Operand.Data.SIB.Index == FEXCore::X86State::REG_INVALID ||
+      (Load->Flags & (DecodeFlags::FLAG_ADDRESS_SIZE | DecodeFlags::FLAG_OPERAND_SIZE)) != 0) {
+    return;
+  }
+
+  uint64_t Table = Operand.Data.SIB.Offset;
+  if (Operand.Data.SIB.Base != FEXCore::X86State::REG_INVALID) {
+    const auto TableBase = FindBase(Load, Operand.Data.SIB.Base);
+    if (!TableBase) {
+      return;
+    }
+    Table += *TableBase;
+  }
+
+  // The bounds check tells the number of entries. Without one, the index has to be a masked value or a byte. Compilers put the tables of
+  // all functions next to each other, so reading on until an entry looks wrong would translate the switches of other functions as well.
+  uint64_t Entries {};
+  bool Bounded {};
+  for (const auto* Inst = Jump; Inst-- > Limit(MAX_NEAR_DISTANCE);) {
+    if (Inst->TableInfo == &X86Tables::BaseOps[0x77] || Inst->TableInfo == &X86Tables::SecondBaseOps[0x87]) { // JA
+      if (Inst > DecodedBuffer && IsCompare(Inst - 1)) {
+        for (const auto& Src : Inst[-1].Src) {
+          if (Src.IsLiteral()) {
+            Entries = std::min(Src.Literal(), MAX_ENTRIES - 1) + 1;
+            Bounded = true;
+          }
+        }
+      }
+      break;
+    }
+  }
+
+  if (!Bounded) {
+    const auto* Index = FindWrite(Load, Operand.Data.SIB.Index);
+    if (!Index) {
+      return;
+    }
+    const auto Raw = Index->OPRaw;
+    if (Index->TableInfo == &X86Tables::SecondBaseOps[0xB6]) { // MOVZX from a byte
+      Entries = 256;
+    } else if ((Raw == 0x25 && Index->TableInfo == &X86Tables::BaseOps[Raw]) ||
+               ((Raw == 0x81 || Raw == 0x83) && ((Index->ModRM >> 3) & 7) == 4)) { // AND
+      for (const auto& Src : Index->Src) {
+        if (Src.IsLiteral() && Src.Literal() < MAX_ENTRIES) {
+          Entries = Src.Literal() + 1;
+        }
+      }
+    }
+    if (!Entries) {
+      return;
+    }
+  }
+
+  const uint64_t JumpEnd = Jump->PC + Jump->InstSize;
+  const JumpTable Seen {Table, JumpEnd + FEXCore::Utils::FEX_PAGE_SIZE};
+  if (const auto It = std::ranges::find(JumpTables, Table, &JumpTable::Address); It == JumpTables.end()) {
+    JumpTables.push_back(Seen);
+  } else if (JumpEnd < It->End) {
+    // Interpreters repeat the jump after each case.
+    return;
+  } else {
+    *It = Seen;
+  }
+
+  // Most switches run once or never, so wait until several cases were entered. Not in the second step, as this code runs often. Not with
+  // the disk cache: there every case is only translated once for all runs, and a function that is loaded from it doesn't get here to add
+  // its switches to the profile. Nor where this code can't be replaced later: in a code cache for other runs, and without SMC checks,
+  // which also turn off the invalidation.
+  const bool FollowNow = Kind == UnitKind::Hot || CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache() ||
+                         CTX->GetCodeCache().IsGeneratingCache || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_NONE;
+  const auto SwitchState = FollowNow ? SwitchProfile::State::Hot : CTX->SwitchProfile.Find(Table);
+  if (SwitchState == SwitchProfile::State::Cold) {
+    return;
+  }
+
+  constexpr int64_t MAX_CASE_DISTANCE = 0x10000;
+  const uint64_t AddressMask = BlockInfo.Is64BitMode ? ~0ULL : 0xFFFFFFFFULL;
+  const auto* HostTable =
+    reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(InstStream.AdjustedInstStream) - Jump->PC + (Table & AddressMask));
+  fextl::vector<uint64_t> Cases;
+  uint64_t CaseBeforeEntry {};
+  std::array<uint8_t, 512> Buffer;
+  const uint64_t EntriesPerRead = Buffer.size() / EntrySize;
+  uint64_t EntriesRead {};
+  for (uint64_t i = 0; i < Entries; ++i) {
+    if (i == EntriesRead) {
+      const uint64_t Count = std::min(Entries - i, EntriesPerRead);
+      const uint64_t Copied = FaultSafeGuestRead::CopyGuestBytes(Buffer.data(), HostTable + i * EntrySize, Count * EntrySize) / EntrySize;
+      if (Copied < Count) {
+        // The memory behind the table isn't mapped.
+        Entries = i + Copied;
+        if (!Copied) {
+          break;
+        }
+      }
+      EntriesRead += Count;
+    }
+    uint64_t Entry {};
+    memcpy(&Entry, &Buffer[(i % EntriesPerRead) * EntrySize], EntrySize);
+    if (SignExtend) {
+      Entry = static_cast<int64_t>(static_cast<int32_t>(Entry));
+    }
+    const uint64_t Target = (Base + Entry) & AddressMask;
+    if (IsValidMultiblockTarget(Target)) {
+      Cases.push_back(Target);
+    } else if (const auto Distance = static_cast<int64_t>(Target - EntryPoint); Distance < 0 && Distance > -MAX_CASE_DISTANCE) {
+      if (CaseBeforeEntry && CaseBeforeEntry != Target) {
+        // This multiblock starts at one of the cases, because the one with the whole switch reached its size limit. Following the table
+        // from every such case would translate the same code again and again. One case may be apart, in the function's cold part.
+        return;
+      }
+      CaseBeforeEntry = Target;
+    } else if (!Bounded && (Distance < 0 || Distance > static_cast<int64_t>(JumpEnd - EntryPoint) + MAX_CASE_DISTANCE)) {
+      break; // The end of a table without a bounds check
+    }
+  }
+
+  if (SwitchState == SwitchProfile::State::Unknown) {
+    CTX->SwitchProfile.Add(Table, EntryPoint, Jump->PC, Cases);
+    return;
+  }
+
+  for (const auto Case : Cases) {
+    if (BlockInfo.EntryPoints.emplace(Case).second) {
+      AddBranchTarget(Case);
+    }
+  }
+}
+
 void Decoder::BranchTargetInMultiblockRange() {
   if (!CTX->Config.Multiblock) {
     return;
@@ -1799,6 +2025,13 @@ void Decoder::BranchTargetInMultiblockRange() {
   const auto InstEnd = DecodeInst->PC + DecodeInst->InstSize;
 
   if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
+    const auto FirstByte = PeekByte(0);
+    if (FirstByte.value_or(0) != 0 && FirstByte != 0xCC) {
+      // If the return address does not become part of this multiblock, the call still gets a host return address there: a linked
+      // branch to that guest address. Only a call that is followed by a trap or by nothing surely doesn't return.
+      DecodeInst->Flags |= DecodeFlags::FLAG_CALL_MAY_RETURN;
+    }
+
     if (ExecutableRangeWritable && CTX->AreMonoHacksActive()) {
       // Mono generated code often contains noreturn calls with garbage following them, and calls are always backpatched
       // after CIL compilation leading to n recompiles for a multiblock with n calls. Choose to minimize stutters over
@@ -1813,10 +2046,10 @@ void Decoder::BranchTargetInMultiblockRange() {
 
     // Compilers pad after a call that doesn't return, because the next function starts there. A third of the functions in optimised
     // C++ end this way (_Unwind_Resume, __assert_fail, __stack_chk_fail). Going on would translate the next function, and from there
-    // the one after it, up to MaxInst. Getting this wrong for a call that does return only costs a compile when it returns.
-    auto PeekAfterNopPrefixes = [this](uint8_t StartOffset, uint8_t& PrefixCount) {
+    // the one after it, up to MaxInst. Compilers also pad after a call that returns, to align a loop that follows. Getting this wrong
+    // for such a call costs a compile when it returns, and a direct branch each time after that (see FLAG_CALL_MAY_RETURN).
+    auto PeekAfterNopPrefixes = [this](uint8_t StartOffset, std::optional<uint8_t> Byte, uint8_t& PrefixCount) {
       PrefixCount = 0;
-      auto Byte = PeekByte(StartOffset);
       while ((Byte == 0x66 || Byte == 0x2E) && PrefixCount < MAX_INST_SIZE) {
         Byte = PeekByte(static_cast<uint8_t>(StartOffset + (++PrefixCount)));
       }
@@ -1824,11 +2057,16 @@ void Decoder::BranchTargetInMultiblockRange() {
     };
 
     uint8_t PrefixBytes = 0;
-    const auto NextByte = PeekAfterNopPrefixes(0, PrefixBytes);
-    if (!NextByte || NextByte == 0xCC || (NextByte == 0x0F && PeekByte(static_cast<uint8_t>(PrefixBytes + 1)) == 0x1F)) {
+    const auto NextByte = PeekAfterNopPrefixes(0, FirstByte, PrefixBytes);
+    if (!NextByte || NextByte == 0xCC) {
       return;
     }
-    if (NextByte == 0x90) {
+    // Padding inside of a function aligns a loop. A conditional branch from before the call to beyond it shows that the function goes on.
+    const bool FunctionGoesOn = MaxCondBranchForward > InstEnd;
+    if (!FunctionGoesOn && NextByte == 0x0F && PeekByte(static_cast<uint8_t>(PrefixBytes + 1)) == 0x1F) {
+      return;
+    }
+    if (!FunctionGoesOn && NextByte == 0x90) {
       // Only treat a plain 0x90 as inter-function alignment padding when it has NOP prefixes (e.g. 66 90),
       // pads to a 16-byte boundary, or is followed by more padding/unreadable memory. .NET CoreCLR emits a
       // lone unaligned 0x90 after returning calls; stopping there drops CallReturnBlock and breaks CallRetStack.
@@ -1836,7 +2074,7 @@ void Decoder::BranchTargetInMultiblockRange() {
         return;
       }
       uint8_t AfterPrefixes = 0;
-      const auto AfterNop = PeekAfterNopPrefixes(1, AfterPrefixes);
+      const auto AfterNop = PeekAfterNopPrefixes(1, PeekByte(1), AfterPrefixes);
       if (!AfterNop || AfterNop == 0x90 || AfterNop == 0xCC ||
           (AfterNop == 0x0F && PeekByte(static_cast<uint8_t>(1 + AfterPrefixes + 1)) == 0x1F)) {
         return;
@@ -1845,6 +2083,13 @@ void Decoder::BranchTargetInMultiblockRange() {
 
     AddBranchTarget(InstEnd);
     BlockInfo.EntryPoints.emplace(InstEnd);
+    return;
+  }
+
+  if (DecodeInst->OPRaw == 0xFF) {
+    if (((DecodeInst->ModRM >> 3) & 7) == 4) { // JMP r/m
+      AddJumpTableTargets();
+    }
     return;
   }
 
@@ -1887,17 +2132,8 @@ void Decoder::BranchTargetInMultiblockRange() {
     AddBranchTarget(InstEnd);
   }
 
-  // If the target RIP is x86 code within the symbol ranges then we are golden
-  // Forbid distant branches to have the cost code better match the guest code layout, avoiding massive (range-wise) code
-  // blocks in highly fragmented guest code. Such branches are often not-taken branches to garbage in obfuscated code.
-  bool ValidMultiblockMember = TargetRIP >= EntryPoint && TargetRIP < std::min(InstEnd + MAX_FORWARD_BRANCH_DIST, SectionMaxAddress);
-
-#ifdef ARCHITECTURE_arm64ec
-  ValidMultiblockMember = ValidMultiblockMember && !RtlIsEcCode(TargetRIP);
-#endif
-
   // How far a counted unit can go back depends on where its function starts, see ForEachSuccessor.
-  if (Kind == UnitKind::Counted || ValidMultiblockMember) {
+  if (Kind == UnitKind::Counted || IsValidMultiblockTarget(TargetRIP)) {
     // Update our conditional branch ranges before we return
     if (Conditional) {
       MaxCondBranchForward = std::max(MaxCondBranchForward, TargetRIP);
@@ -2594,6 +2830,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   }
   this->MaxInst = MaxInst;
   MaxCondBranchForward = 0;
+  JumpTables.clear();
   MaxCondBranchBackwards = ~0ULL;
   DecodedBuffer = PoolObject.ReownOrClaimBuffer();
   DecodedBufferWritable = PoolObject.GetWritableSize(0) / sizeof(FEXCore::X86Tables::DecodedInst);

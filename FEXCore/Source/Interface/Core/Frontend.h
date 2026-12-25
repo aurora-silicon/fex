@@ -342,6 +342,8 @@ private:
   DecodedBlockStatus DecodeInstructionImpl(uint64_t PC);
   DecodedBlockStatus DecodeInstruction(uint64_t PC);
 
+  bool IsValidMultiblockTarget(uint64_t TargetRIP) const;
+  void AddJumpTableTargets();
   void BranchTargetInMultiblockRange();
   bool TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall,
                            bool WantsDataMasks, bool BlockForceFullSMC, DecodedBlocks& Block);
@@ -450,6 +452,11 @@ private:
   // This is for multiblock data tracking
   uint64_t EntryPoint {};
   uint64_t MaxCondBranchForward {};
+  struct JumpTable {
+    uint64_t Address;
+    uint64_t End; // Jumps through it below this address add no cases
+  };
+  fextl::vector<JumpTable> JumpTables;
   uint64_t MaxCondBranchBackwards {~0ULL};
   uint64_t SectionMaxAddress {~0ULL};
   uint64_t SectionMinAddress {};

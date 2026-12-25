@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -163,6 +164,36 @@ TEST_CASE("TwoSteps - a block that is entered often is translated again with the
   // A thread that still had the old code gets here later. Nothing is translated once more.
   CHECK(T.CompileHot(Zero) == HotZero);
   CHECK(T.CompileHot(Start) == T.Find(Start).HostCode);
+}
+
+TEST_CASE("TwoSteps - only the second step has the cases of a switch") {
+  // cmp edi, 3; ja Default; lea rax, [rip + Table]; movsxd rdx, [rax + rdi * 4]; add rax, rdx; jmp rax
+  // Four cases: mov eax, IMM; ret
+  // Default: ret
+  constexpr uint8_t Function[] = {0x83, 0xFF, 0x03, 0x77, 0x28, 0x48, 0x8D, 0x05, 0x24, 0, 0,    0, 0x48, 0x63, 0x14, 0xB8,
+                                  0x48, 0x01, 0xD0, 0xFF, 0xE0, 0xB8, 0,    0,    0,    0, 0xC3, 0xB8, 1,    0,    0,    0,
+                                  0xC3, 0xB8, 2,    0,    0,    0,    0xC3, 0xB8, 3,    0, 0,    0, 0xC3, 0xC3};
+  constexpr int32_t Jump = 5, Cases = 21, CaseSize = 6, Table = 48;
+  constexpr int32_t Distances[] = {Cases - Table, Cases + CaseSize - Table, Cases + 2 * CaseSize - Table, Cases + 3 * CaseSize - Table};
+  Process P;
+  Process::GuestThread T {P.CTX.get()};
+  const auto Start = P.RIP(0);
+  memcpy(reinterpret_cast<void*>(Start), Function, sizeof(Function));
+  memcpy(reinterpret_cast<void*>(Start + Table), Distances, sizeof(Distances));
+
+  CHECK(T.CompilesCounted(Start));
+  CHECK(T.CompilesCounted(Start + Jump));
+  for (uint64_t i = 0; i < std::size(Distances); ++i) {
+    CHECK(T.Find(Start + Cases + i * CaseSize).HostCode == 0);
+  }
+
+  CHECK(T.CompileHot(Start + Jump) != 0);
+  CHECK_FALSE(T.Find(Start).Counted);
+  for (uint64_t i = 0; i < std::size(Distances); ++i) {
+    const auto Case = T.Find(Start + Cases + i * CaseSize);
+    CHECK(Case.HostCode != 0);
+    CHECK_FALSE(Case.Counted);
+  }
 }
 
 TEST_CASE("TwoSteps - the second step replaces code in L2, but adds none") {

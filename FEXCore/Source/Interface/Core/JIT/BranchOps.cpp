@@ -60,6 +60,22 @@ DEF_OP(CallbackReturn) {
   ret();
 }
 
+bool Arm64JITCore::HasLinkedCallReturn(const IR::IROp_ExitFunction* Op) const {
+  // The code a linked branch reaches may not check the trap flag, so a block that has to check it leaves through the dispatcher.
+  return Op->Hint == IR::BranchHint::Call && Op->CallReturnBlock.IsInvalid() && Op->CallReturnRIP != 0 && !CompilingCheckTF;
+}
+
+void Arm64JITCore::EmitLinkedCallReturn(uint64_t ReturnRIP) {
+  // A call with a return address that isn't part of this multiblock, for example because padding follows the call. The callee returns
+  // to this branch rather than missing the call-return stack, and the CPU's return predictor stays balanced.
+  // This is as safe as a return to a block of this multiblock: the callee has compared the guest return address, invalidating this
+  // multiblock or moving to a new code buffer clears the call-return stack, and the branch is an ordinary exit, which gets unlinked
+  // when the code at the return address is invalidated.
+  // A signal that arrives here must see the call as finished.
+  DebugData->GuestOpcodes.push_back({ReturnRIP - Entry, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+  EmitLinkedBranch(ReturnRIP, false);
+}
+
 DEF_OP(ExitFunction) {
   auto Op = IROp->C<IR::IROp_ExitFunction>();
 
@@ -360,11 +376,14 @@ DEF_OP(ExitFunction) {
         (void)Bind(&TFUnset);
       }
 
-      const bool KnownCallReturn = Op->Hint == IR::BranchHint::Call && !Op->CallReturnBlock.IsInvalid();
+      const bool LinkedCallReturn = HasLinkedCallReturn(Op);
+      const bool KnownCallReturn = Op->Hint == IR::BranchHint::Call && (LinkedCallReturn || !Op->CallReturnBlock.IsInvalid());
       if (Op->Hint == IR::BranchHint::Call) {
         if (KnownCallReturn) {
           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+          if (!LinkedCallReturn) {
+            PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+          }
           (void)adr(TMP1, &l_CallReturn);
           stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
         } else {
@@ -372,12 +391,15 @@ DEF_OP(ExitFunction) {
         }
       }
 
-      // Only emit `bl` when a valid `l_CallReturn` follows; truncated/Mono calls without a
-      // return block use `b` (matching ExitFunctionLink) so we never push a bogus address
+      // Only emit `bl` when a valid `l_CallReturn` follows; calls that surely don't return
+      // use `b` (matching ExitFunctionLink) so we never push a bogus address
       // onto the CPU hardware return address stack.
       EmitLinkedBranch(NewRIP, KnownCallReturn, Op->PatchSiteAddress, Op->PatchSiteSize);
       if (KnownCallReturn) {
         (void)Bind(&l_CallReturn);
+      }
+      if (LinkedCallReturn) {
+        EmitLinkedCallReturn(Op->CallReturnRIP);
       }
 #ifdef ARCHITECTURE_arm64ec
     }
@@ -442,14 +464,20 @@ DEF_OP(ExitFunction) {
 
     if (IsCall) {
       BindOrRestart(&Stub.ResumeLabel);
-      if (!Op->CallReturnBlock.IsInvalid()) {
+      const bool LinkedCallReturn = HasLinkedCallReturn(Op);
+      if (LinkedCallReturn || !Op->CallReturnBlock.IsInvalid()) {
         ARMEmitter::ForwardLabel l_CallReturn;
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
-        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        if (!LinkedCallReturn) {
+          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        }
         (void)adr(TMP1, &l_CallReturn);
         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
         blr(TMP2);
         (void)Bind(&l_CallReturn);
+        if (LinkedCallReturn) {
+          EmitLinkedCallReturn(Op->CallReturnRIP);
+        }
       } else {
         stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
         // No valid l_CallReturn follows; use br (not blr) so we never push a bogus address onto HW RAS.

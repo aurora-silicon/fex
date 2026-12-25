@@ -533,15 +533,8 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
 
   if (TargetOffset != 0) {
     // Store the RIP
-    const uint64_t NextRIP = Op->PC + Op->InstSize;
-
-    ExitRelocatedPC(Op, TargetOffset, BranchHint::Call, ConstantPC, [&]() {
-      auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
-      if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
-        return CallReturnJumpTarget->second.BlockEntry;
-      }
-      return InvalidNode;
-    }());
+    const auto [ReturnBlock, ReturnRIP] = GetCallReturnTarget(Op);
+    ExitRelocatedPC(Op, TargetOffset, BranchHint::Call, ConstantPC, ReturnBlock, ReturnRIP);
   } else {
     NeedsBlockEnd = true;
   }
@@ -558,14 +551,8 @@ void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
   Push(Size, ConstantPC);
 
   // Store the RIP
-  const uint64_t NextRIP = Op->PC + Op->InstSize;
-  ExitFunction(JMPPCOffset, BranchHint::Call, ConstantPC, [&]() {
-    auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
-    if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
-      return CallReturnJumpTarget->second.BlockEntry;
-    }
-    return InvalidNode;
-  }());
+  const auto [ReturnBlock, ReturnRIP] = GetCallReturnTarget(Op);
+  ExitFunction(JMPPCOffset, BranchHint::Call, ConstantPC, ReturnBlock, 0, 0, ReturnRIP);
 }
 
 std::optional<CondClass> OpDispatchBuilder::DecodeNZCVCondition(uint8_t OP) {

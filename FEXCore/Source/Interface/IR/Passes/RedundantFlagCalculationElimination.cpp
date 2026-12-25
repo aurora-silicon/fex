@@ -199,10 +199,13 @@ struct ControlFlowGraph {
 
   fextl::vector<BlockInfo> BlockMap;
   fextl::vector<PredEdge> PredEdges;
+  // Without one there is no loop.
+  bool HasBackwardEdge = false;
 
   void Init(WorklistRing& Worklist, uint32_t BlockCount) {
     BlockMap.resize(BlockCount);
     PredEdges.clear();
+    HasBackwardEdge = false;
     Worklist.Clear();
     Worklist.Reserve(BlockCount);
 
@@ -223,6 +226,7 @@ struct ControlFlowGraph {
   void InitSingleBlock(Ref BlockNode) {
     BlockMap.resize(1);
     PredEdges.clear();
+    HasBackwardEdge = false;
     BlockMap[0] = {
       .Node = BlockNode,
       .PredHead = InvalidEdge,
@@ -252,7 +256,9 @@ struct ControlFlowGraph {
     PredEdges.push_back({.Pred = From, .Next = Info->PredHead});
     Info->PredHead = EdgeIdx;
     ++Info->PredCount;
-    Info->JumpedBackTo |= Info->Node != nullptr;
+    const bool Backward = Info->Node != nullptr;
+    Info->JumpedBackTo |= Backward;
+    HasBackwardEdge |= Backward;
   }
 
   template<typename Fn>
@@ -6760,6 +6766,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       if (Block->ID == 0 && ExitOp->Op != IR::OP_CONDJUMP && ExitOp->Op != IR::OP_JUMP) {
         SingleBlockNoSelfEdge = true;
         CFG.InitSingleBlock(BlockNode);
+        CurrentIR.GetHeader()->HasBackwardJump = false;
         if (CurrentIR.GetHeader()->NarrowFlags) {
           InitNarrowRegisters(CurrentIR);
         }
@@ -6793,6 +6800,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
         CFG.RecordEdge(CurrentIR, Block->ID, ExitOp->Args[0]);
       }
     }
+    CurrentIR.GetHeader()->HasBackwardJump = CFG.HasBackwardEdge;
 
     if (CurrentIR.GetHeader()->NarrowFlags) {
       InitNarrowRegisters(CurrentIR);

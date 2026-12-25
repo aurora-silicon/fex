@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/JIT/DebugData.h"
+#include "Interface/Core/JIT/LoopHeaderAnalysis.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include "Interface/Core/JIT/SuspendAnalysis.h"
@@ -125,17 +126,11 @@ private:
   CPUBackend::CompiledCode CodeData {};
 
   fextl::vector<ARMEmitter::BiDirectionalLabel> JumpTargets;
-  fextl::vector<uint32_t> BlockOrder;
-  fextl::vector<uint8_t> IsBackEdgeTarget;
 
-  // Blocks the decoder made for a guest address start a guest instruction: they carry its offset, or are the entry block.
-  // Emit the pending interrupt check at every entry point (covering inter-multiblock edges and call returns) and at every
-  // intra-multiblock back-edge target (covering all loops, including self-loops and irreducible loops), while skipping
-  // forward-only internal blocks where execution reaches an exit or back-edge in bounded instructions. Blocks inside an
-  // instruction, like a REP loop, have neither, so that loop finishes first.
-  bool StartsWithInterruptCheck(const IR::IROp_CodeBlock* Block) const {
-    return Block->EntryPoint || (Block->GuestEntryOffset != 0 && IsBackEdgeTarget[Block->ID]);
-  }
+  // Where to look for pending signals, see FindPendingInterruptChecks.
+  LoopHeaderAnalysis LoopHeaders;
+  bool HasLoopHeaders {};
+  bool ReturnsSkipCheck {};
 
   // Used by ClearPendingStateBeforeStores
   fextl::vector<const IR::IROp_CodeBlock*> OrderedBlocks;
@@ -241,13 +236,16 @@ private:
   };
   fextl::vector<PendingFloatFlagsStub> PendingFloatFlagsStubs;
 
-#ifdef _WIN32
   struct PendingExternalEntryStub {
     uint64_t GuestRIP;
     uint32_t GuestEntryOffset;
     ARMEmitter::BiDirectionalLabel* InternalTarget;
   };
   fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
+
+#ifdef _WIN32
+  fextl::vector<uint32_t> BlockOrder;
+
   struct PendingSuspendStub {
     ARMEmitter::ForwardLabel ColdLabel;
     uint32_t GuestEntryOffset;
@@ -520,6 +518,9 @@ private:
       b_OrRestart(&Thunk.Label);
     }
   }
+
+  bool HasLinkedCallReturn(const IR::IROp_ExitFunction* Op) const;
+  void EmitLinkedCallReturn(uint64_t ReturnRIP);
 
   // Restart helpers
   template<ARMEmitter::IsLabel T>
@@ -823,6 +824,16 @@ private:
   void EmitCodeChangedStubs();
   // Turns the raw flags of an FCMP into those of a COMISS. Cond is a condition that is known to hold for the raw flags.
   void EmitFloatFlags(IR::CondClass Cond, uint8_t Flags);
+
+  void FindPendingInterruptChecks(bool CheckTF);
+  [[nodiscard]]
+  bool HasCheckAtEntry(const IR::IROp_CodeBlock* Block) const {
+    return Block->EntryPoint && !(ReturnsSkipCheck && Block->ReturnTarget && Block->GuestEntryOffset != 0);
+  }
+  [[nodiscard]]
+  bool NeedsPendingInterruptCheck(const IR::IROp_CodeBlock* Block) const {
+    return HasCheckAtEntry(Block) || (HasLoopHeaders && Block->GuestEntryOffset != 0 && LoopHeaders.IsLoopHeader(Block->ID));
+  }
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck(uint32_t GuestEntryOffset);

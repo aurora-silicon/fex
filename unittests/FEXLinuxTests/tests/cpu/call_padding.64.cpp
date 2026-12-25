@@ -1,5 +1,6 @@
 // A call followed by padding usually doesn't return: the next function starts after the padding, so FEX shouldn't translate it with the
 // caller. If the call does return, the padding and what follows it still have to run. They just need their own translation then.
+// It is different if a branch from before the call goes beyond it: then the padding is in the middle of the function.
 //
 // The difference is invisible to the guest other than in speed, so the test reads FEX's own compile count.
 
@@ -24,17 +25,18 @@ call_padding_callee:
 )");
 
 // With 0 this takes the path around the call and returns 0. With 1 it makes the call and returns 1 from what follows it.
+// That path is in front of the function, so nothing says that the function goes on after the call.
 // Aligned so the call ends at offset 10: a single NOP there doesn't pad to a 16-byte boundary.
 #define CALL_THEN(Name, Bytes)                      \
   extern "C" uint64_t Name(uint64_t);               \
-  __asm__(".text\n.balign 16\n" #Name ":\n"         \
+  __asm__(".text\n"                                 \
+          "2:\n"                                    \
+          "  xor eax, eax\n"                        \
+          "  ret\n.balign 16\n" #Name ":\n"         \
           "  test rdi, rdi\n"                       \
-          "  jz 1f\n"                               \
+          "  jz 2b\n"                               \
           "  call call_padding_callee\n" Bytes "\n" \
           "  mov eax, 1\n"                          \
-          "  ret\n"                                 \
-          "1:\n"                                    \
-          "  xor eax, eax\n"                        \
           "  ret\n")
 
 CALL_THEN(call_then_code, "  mov ecx, 1\n");
@@ -45,6 +47,23 @@ CALL_THEN(call_then_long_nop, ".byte 0x0F, 0x1F, 0x00\n");
 CALL_THEN(call_then_prefixed_nop, ".byte 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00\n");
 CALL_THEN(call_then_segment_nop, ".byte 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00\n");
 CALL_THEN(call_then_int3, ".byte 0xCC\n");
+
+// The path around the call is behind the padding here, so the padding is inside the function.
+extern "C" uint64_t call_then_nops_inside(uint64_t);
+__asm__(R"(
+.text
+.balign 16
+call_then_nops_inside:
+  test rdi, rdi
+  jz 2f
+  call call_padding_callee
+  .byte 0x90, 0x90
+  mov eax, 1
+  ret
+2:
+  xor eax, eax
+  ret
+)");
 
 // From FEXCore/Utils/SHMStats.h, which only ever appends to these. A guest can't include it, it would need FEX's arch defines.
 struct StatsHeader {
@@ -107,11 +126,11 @@ TEST_CASE("What follows padding is translated when a call returns to it") {
   (void)Measure(Stats, call_padding_callee);
   (void)Measure(Stats, call_padding_callee);
   for (auto Function : {call_then_code, call_then_lone_nop, call_then_nops, call_then_long_nop, call_then_prefixed_nop,
-                        call_then_segment_nop, call_then_int3}) {
+                        call_then_segment_nop, call_then_int3, call_then_nops_inside}) {
     REQUIRE(Function(0) == 0);
   }
 
-  for (auto Function : {call_then_code, call_then_lone_nop}) {
+  for (auto Function : {call_then_code, call_then_lone_nop, call_then_nops_inside}) {
     const auto Code = Measure(Stats, Function);
     CHECK(Code.Returned == 1);
     if (Stats) {

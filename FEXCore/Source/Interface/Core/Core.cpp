@@ -1226,7 +1226,17 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 }
 
 uintptr_t ContextImpl::CompileUnit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason) {
-  auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, Reason, false);
+  std::optional<Frontend::SwitchProfile::HotSwitch> HotSwitch;
+  auto HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, Reason, false, &HotSwitch);
+  if (HotSwitch) [[unlikely]] {
+    // GuestRIP is one of the cases. Drop the code around the switch, also for threads that run in it, and translate it again from where
+    // it started before. This includes the cases that were translated on their own up to now, on whichever page they are. A thread that
+    // has run one of them would keep that code otherwise, and go through the lookup cache twice each time, there and back to the switch.
+    // It has been a whole unit already, so it doesn't start with a counted one again.
+    SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, HotSwitch->Begin, HotSwitch->End - HotSwitch->Begin);
+    CompileBlockLocked(Frame, HotSwitch->Entry, 0, CompileReason::Request, false);
+    HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, Reason, false);
+  }
   if (!HostCode && Reason != CompileReason::Request) {
     // The unit of the function got too long before it came to this code.
     HostCode = CompileBlockLocked(Frame, GuestRIP, MaxInst, Reason, true);
@@ -1241,8 +1251,8 @@ uintptr_t ContextImpl::CompileUnit(FEXCore::Core::CpuStateFrame* Frame, uint64_t
   return HostCode;
 }
 
-uintptr_t
-ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason, bool Alone) {
+uintptr_t ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason,
+                                          bool Alone, std::optional<Frontend::SwitchProfile::HotSwitch>* HotSwitch) {
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.
     // Force MaxInst to only be one in this case.
@@ -1307,6 +1317,16 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     EntryCompileLock.lock();
     if (auto HostCode = Find()) {
       return HostCode;
+    }
+  }
+
+  // A case counts when it is entered first, not again in its second step.
+  if (HotSwitch && MaxInst == 0 && Reason != CompileReason::Hot) {
+    // If the function was dropped meanwhile, there is nothing to replace.
+    const auto Switch = SwitchProfile.Enter(GuestRIP);
+    if (Switch && Thread->LookupCache->HasFinalBlock(Switch->Entry)) [[unlikely]] {
+      *HotSwitch = Switch;
+      return 0;
     }
   }
 

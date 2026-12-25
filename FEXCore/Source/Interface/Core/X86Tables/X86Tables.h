@@ -60,6 +60,9 @@ namespace DecodeFlags {
   constexpr uint32_t SIZE_128BIT = 0b101;
   constexpr uint32_t SIZE_256BIT = 0b110;
 
+  // A call after which the guest may go on, although the decoder stopped there.
+  constexpr uint32_t FLAG_CALL_MAY_RETURN = (1 << 29);
+
   constexpr uint32_t FLAG_OPADDR_OFF = (FLAG_SIZE_SRC_OFF + 3);
   constexpr uint32_t FLAG_OPADDR_STACKSIZE = 4; // Two level deep stack
   constexpr uint32_t FLAG_OPADDR_FLAG_SIZE = 2;

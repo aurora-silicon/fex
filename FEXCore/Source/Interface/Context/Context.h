@@ -6,6 +6,7 @@
 #include "Interface/Core/CPUID.h"
 #include "Interface/Core/DiskCache.h"
 #include "Interface/Core/SharedCodeBufferManager.h"
+#include "Interface/Core/SwitchProfile.h"
 #include <Interface/IR/IntrusiveIRList.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -439,6 +440,8 @@ public:
   DiskCache::DiskCache DiskCache;
   CodeCache CodeCache;
   fextl::unique_ptr<CodeMapWriter> CodeMapWriter;
+  // Only used while CodeInvalidationMutex is held, so a fork never sees it locked.
+  Frontend::SwitchProfile SwitchProfile;
 
   SignalDelegator* SignalDelegation {};
 
@@ -646,7 +649,9 @@ private:
 
   uintptr_t CompileUnit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason);
   // Alone: don't look for the function around the code.
-  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason, bool Alone);
+  // With HotSwitch, this can return without translating anything: the switch it stores there needs its function translated first.
+  uintptr_t CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst, CompileReason Reason, bool Alone,
+                               std::optional<Frontend::SwitchProfile::HotSwitch>* HotSwitch = nullptr);
 
   // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover, and again at the next one after PrepareForRightsChange.
   // Last, so that it finishes its work before anything it uses is destroyed.

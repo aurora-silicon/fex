@@ -217,9 +217,13 @@ public:
     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode);
   }
   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
-                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0) {
+                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0, uint64_t CallReturnRIP = 0) {
     FlushRegisterCache();
-    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize);
+    if (Hint == BranchHint::Call && CallReturnBlock != InvalidNode) {
+      // Tells the JIT where returns come in, see FindPendingInterruptChecks.
+      CallReturnBlock->Op(DualListData.DataBegin())->CW<IROp_CodeBlock>()->ReturnTarget = true;
+    }
+    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize, CallReturnRIP);
   }
   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
     FlushRegisterCache();
@@ -236,6 +240,17 @@ public:
   bool FinishOp(uint64_t NextRIP, bool LastOp) {
     ++RegCache.Index;
 
+    if (LastOp && !BlockSetRIP) [[unlikely]] {
+      return LeaveToNextBlock(NextRIP);
+    }
+
+    BlockSetRIP = false;
+
+    return false;
+  }
+
+  // Apart from FinishOp, which runs for every instruction and stays small this way.
+  [[gnu::noinline]] bool LeaveToNextBlock(uint64_t NextRIP) {
     // If we are switching to a new block and this current block has yet to set a RIP
     // Then we need to insert an unconditional jump from the current block to the one we are going to
     // This happens most frequently when an instruction jumps backwards to another location
@@ -246,22 +261,16 @@ public:
     //  rdi, 0x8
     //  cmp qword [rdi-8], 0
     //  jne .label
-    if (LastOp && !BlockSetRIP) {
-      auto it = JumpTargets.find(NextRIP);
-      if (it == JumpTargets.end()) {
-
-        const auto GPRSize = GetGPROpSize();
-        // If we don't have a jump target to a new block then we have to leave
-        // Set the RIP to the next instruction and leave
-        ExitFunction(_InlineEntrypointOffset(GPRSize, NextRIP - Entry));
-      } else if (it != JumpTargets.end()) {
-        Jump(it->second.BlockEntry);
-        return true;
-      }
+    auto it = JumpTargets.find(NextRIP);
+    if (it != JumpTargets.end()) {
+      Jump(it->second.BlockEntry);
+      return true;
     }
 
-    BlockSetRIP = false;
-
+    const auto GPRSize = GetGPROpSize();
+    // If we don't have a jump target to a new block then we have to leave
+    // Set the RIP to the next instruction and leave
+    ExitFunction(_InlineEntrypointOffset(GPRSize, NextRIP - Entry));
     return false;
   }
 
@@ -1852,14 +1861,32 @@ private:
     return _GetRelocatedPC(Op, Offset, false);
   }
 
-  void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock) {
+  // Where a call returns to: the block in this multiblock, or the guest address if the decoder stopped after the call.
+  struct CallReturnTarget {
+    Ref Block;
+    uint64_t RIP;
+  };
+  CallReturnTarget GetCallReturnTarget(const FEXCore::X86Tables::DecodedOp& Op) {
+    uint64_t NextRIP = Op->PC + Op->InstSize;
+    if (const auto It = JumpTargets.find(NextRIP); It != JumpTargets.end() && It->second.IsEntryPoint) {
+      return {It->second.BlockEntry, 0};
+    }
+    if (!Is64BitMode) {
+      NextRIP &= 0xFFFFFFFFU;
+    }
+    return {InvalidNode, Op->Flags & X86Tables::DecodeFlags::FLAG_CALL_MAY_RETURN ? NextRIP : 0};
+  }
+
+  void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
+                       uint64_t CallReturnRIP = 0) {
     uint64_t PatchOffset = 0;
     uint64_t PatchSize = 0;
     if (Op->Src[0].IsLiteralPatchable() && Offset && Offset == (int64_t)Op->Src[0].Literal()) {
       PatchOffset = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
       PatchSize = Op->Src[0].Data.LiteralPatchable.Width;
     }
-    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize);
+    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize,
+                 CallReturnRIP);
   }
 
   void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset = 0) {
