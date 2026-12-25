@@ -372,8 +372,8 @@ namespace {
           return Read;
         }
 
-        if (Header->Op == OP_CONDJUMP || Header->Op == OP_EXITFUNCTION || Header->Op == OP_SYSCALL || Header->Op == OP_THUNK ||
-            Header->Op == OP_BREAK || Header->Op == OP_CALLBACKRETURN) {
+        if (Header->Op == OP_CONDJUMP || Header->Op == OP_SWITCHJUMP || Header->Op == OP_EXITFUNCTION || Header->Op == OP_SYSCALL ||
+            Header->Op == OP_THUNK || Header->Op == OP_BREAK || Header->Op == OP_CALLBACKRETURN) {
           return Read | (FLAG_ALL & ~Written);
         }
       }
@@ -851,6 +851,16 @@ namespace {
                 ++ExitPredCount;
               }
               if (!CJ->FalseBlock.IsInvalid() && CurrentIR.GetNode(CJ->FalseBlock) == ExitBlockNode) {
+                ++ExitPredCount;
+              }
+            } else if (TermHdr->Op == OP_SWITCHJUMP) {
+              const auto* SwitchOp = TermHdr->C<IROp_SwitchJump>();
+              for (const auto Target : CurrentIR.GetSwitchJumpTargets(SwitchOp)) {
+                if (!Target.IsInvalid() && CurrentIR.GetNode(Target) == ExitBlockNode) {
+                  ++ExitPredCount;
+                }
+              }
+              if (!SwitchOp->FallbackBlock.IsInvalid() && CurrentIR.GetNode(SwitchOp->FallbackBlock) == ExitBlockNode) {
                 ++ExitPredCount;
               }
             }
@@ -1512,6 +1522,20 @@ namespace {
         if (CurrentIR.GetNode(CJ->TrueBlock) == Cand.LoopBlockNode || CurrentIR.GetNode(CJ->FalseBlock) == Cand.LoopBlockNode) {
           ExternalPreds.push_back(TermNode);
         }
+      } else if (TermHeader->Op == OP_SWITCHJUMP) {
+        const auto* SwitchOp = TermHeader->C<IROp_SwitchJump>();
+        bool HitsLoop = (!SwitchOp->FallbackBlock.IsInvalid() && CurrentIR.GetNode(SwitchOp->FallbackBlock) == Cand.LoopBlockNode);
+        if (!HitsLoop) {
+          for (const auto Target : CurrentIR.GetSwitchJumpTargets(SwitchOp)) {
+            if (!Target.IsInvalid() && CurrentIR.GetNode(Target) == Cand.LoopBlockNode) {
+              HitsLoop = true;
+              break;
+            }
+          }
+        }
+        if (HitsLoop) {
+          ExternalPreds.push_back(TermNode);
+        }
       }
     }
 
@@ -1560,6 +1584,17 @@ namespace {
         }
         if (CurrentIR.GetNode(CondOp->FalseBlock) == Cand.LoopBlockNode) {
           IREmit->SetFalseJumpTarget(CondOp, Guard.Node);
+        }
+      } else if (TermHeader->Op == OP_SWITCHJUMP) {
+        auto* SwitchOp = TermHeader->CW<IROp_SwitchJump>();
+        const auto Targets = CurrentIR.GetSwitchJumpTargets(SwitchOp);
+        for (uint16_t i = 0; i < SwitchOp->Count; ++i) {
+          if (!Targets[i].IsInvalid() && CurrentIR.GetNode(Targets[i]) == Cand.LoopBlockNode) {
+            IREmit->SetSwitchJumpTarget(SwitchOp, i, Guard.Node);
+          }
+        }
+        if (!SwitchOp->FallbackBlock.IsInvalid() && CurrentIR.GetNode(SwitchOp->FallbackBlock) == Cand.LoopBlockNode) {
+          IREmit->SetSwitchJumpFallbackTarget(SwitchOp, Guard.Node);
         }
       }
     }

@@ -278,6 +278,27 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
             break;
           }
         }
+      } else if (ExitOp->Op == OP_SWITCHJUMP) {
+        const auto* SwitchOp = ExitOp->C<IROp_SwitchJump>();
+        for (const auto Target : View.GetSwitchJumpTargets(SwitchOp)) {
+          if (!Target.IsInvalid()) {
+            const uint32_t Dst = View.GetOp<IROp_CodeBlock>(Target)->ID;
+            if (Dst < 64 && (SeenMask & (1ULL << Dst))) {
+              FoundBackEdge = true;
+              break;
+            }
+          }
+        }
+        if (!FoundBackEdge && !SwitchOp->FallbackBlock.IsInvalid()) {
+          const uint32_t Dst = View.GetOp<IROp_CodeBlock>(SwitchOp->FallbackBlock)->ID;
+          if (Dst < 64 && (SeenMask & (1ULL << Dst))) {
+            FoundBackEdge = true;
+            break;
+          }
+        }
+        if (FoundBackEdge) {
+          break;
+        }
       }
     }
     if (!FoundBackEdge) {
@@ -296,7 +317,8 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     BlockOrder.assign(BlockCount, ~0U);
     BlockEntryPoint.assign(BlockCount, 0);
     IsCallReturnBlock.assign(BlockCount, 0);
-    Succs.assign(BlockCount, EdgePair {});
+    SuccHead.assign(BlockCount, ~0U);
+    SuccEdges.clear();
     PredHead.assign(BlockCount, ~0U);
     PredEdges.clear();
     BackEdges.clear();
@@ -317,13 +339,14 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       if (Dst >= BlockCount || BlockNodes[Dst] == nullptr) {
         return;
       }
-      auto& S = Succs[Src];
-      if ((S.Count == 1 && S.Dst[0] == Dst) || (S.Count == 2 && (S.Dst[0] == Dst || S.Dst[1] == Dst))) {
-        return;
+      for (uint32_t Edge = SuccHead[Src]; Edge != ~0U; Edge = SuccEdges[Edge].Next) {
+        if (SuccEdges[Edge].Dst == Dst) {
+          return;
+        }
       }
-      if (S.Count < 2) {
-        S.Dst[S.Count++] = Dst;
-      }
+      const uint32_t SuccIdx = static_cast<uint32_t>(SuccEdges.size());
+      SuccEdges.push_back({Dst, SuccHead[Src]});
+      SuccHead[Src] = SuccIdx;
       const uint32_t EdgeIdx = static_cast<uint32_t>(PredEdges.size());
       PredEdges.push_back({Src, PredHead[Dst]});
       PredHead[Dst] = EdgeIdx;
@@ -363,6 +386,16 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         }
         if (!CondJump->FalseBlock.IsInvalid()) {
           AddEdge(ID, View.GetOp<IROp_CodeBlock>(CondJump->FalseBlock)->ID);
+        }
+      } else if (ExitOp->Op == OP_SWITCHJUMP) {
+        const auto* SwitchOp = ExitOp->C<IROp_SwitchJump>();
+        for (const auto Target : View.GetSwitchJumpTargets(SwitchOp)) {
+          if (!Target.IsInvalid()) {
+            AddEdge(ID, View.GetOp<IROp_CodeBlock>(Target)->ID);
+          }
+        }
+        if (!SwitchOp->FallbackBlock.IsInvalid()) {
+          AddEdge(ID, View.GetOp<IROp_CodeBlock>(SwitchOp->FallbackBlock)->ID);
         }
       } else if (ExitOp->Op == OP_EXITFUNCTION) {
         const auto* ExitFn = ExitOp->C<IROp_ExitFunction>();
@@ -447,6 +480,43 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           return false;
         }
       }
+    }
+
+    // Verify HeaderID actually reaches every block in LoopBlocks inside LoopBlocks (and stays
+    // inside LoopBlocks on at least one outgoing edge). Without this, an acyclic backward branch
+    // from an unreachable or disconnected subgraph could pass the single-entry pred check even
+    // though HeaderID never reaches it.
+    if (ReachStamp.size() < BlockCount) {
+      ReachStamp.resize(BlockCount, 0U);
+    }
+    ++CurrentReachStamp;
+    if (CurrentReachStamp == 0) {
+      std::fill(ReachStamp.begin(), ReachStamp.end(), 0U);
+      CurrentReachStamp = 1;
+    }
+    WorkQueue.clear();
+    ReachStamp[HeaderID] = CurrentReachStamp;
+    WorkQueue.push_back(HeaderID);
+    bool HeaderHasInLoopSucc = false;
+    size_t ReachHead = 0;
+    while (ReachHead < WorkQueue.size()) {
+      const uint32_t Cur = WorkQueue[ReachHead++];
+      for (uint32_t Edge = SuccHead[Cur]; Edge != ~0U; Edge = SuccEdges[Edge].Next) {
+        const uint32_t Dst = SuccEdges[Edge].Dst;
+        if (InLoopStamp[Dst] != CurrentLoopStamp) {
+          continue;
+        }
+        if (Cur == HeaderID) {
+          HeaderHasInLoopSucc = true;
+        }
+        if (ReachStamp[Dst] != CurrentReachStamp) {
+          ReachStamp[Dst] = CurrentReachStamp;
+          WorkQueue.push_back(Dst);
+        }
+      }
+    }
+    if (!HeaderHasInLoopSucc || WorkQueue.size() != LoopBlocks.size()) {
+      return false;
     }
 
     for (uint32_t Edge = PredHead[HeaderID]; Edge != ~0U; Edge = PredEdges[Edge].Next) {
@@ -1308,6 +1378,17 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           }
           if (View.GetOp<IROp_CodeBlock>(CJ->FalseBlock)->ID == HeaderID) {
             IREmit->SetFalseJumpTarget(CJ, NewBlock.Node);
+          }
+        } else if (TermOp->Op == OP_SWITCHJUMP) {
+          auto* SwitchOp = TermOp->CW<IROp_SwitchJump>();
+          const auto Targets = View.GetSwitchJumpTargets(SwitchOp);
+          for (uint16_t i = 0; i < SwitchOp->Count; ++i) {
+            if (!Targets[i].IsInvalid() && View.GetOp<IROp_CodeBlock>(Targets[i])->ID == HeaderID) {
+              IREmit->SetSwitchJumpTarget(SwitchOp, i, NewBlock.Node);
+            }
+          }
+          if (!SwitchOp->FallbackBlock.IsInvalid() && View.GetOp<IROp_CodeBlock>(SwitchOp->FallbackBlock)->ID == HeaderID) {
+            IREmit->SetSwitchJumpFallbackTarget(SwitchOp, NewBlock.Node);
           }
         }
       }
