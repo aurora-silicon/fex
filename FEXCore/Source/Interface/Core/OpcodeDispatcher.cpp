@@ -4408,26 +4408,6 @@ void OpDispatchBuilder::Finalize() {
   }
 }
 
-uint8_t OpDispatchBuilder::GetDstSize(X86Tables::DecodedOp Op) const {
-  const uint32_t DstSizeFlag = X86Tables::DecodeFlags::GetSizeDstFlags(Op->Flags);
-  LOGMAN_THROW_A_FMT(DstSizeFlag != 0 && DstSizeFlag != X86Tables::DecodeFlags::SIZE_MASK, "Invalid destination size for op");
-  return 1u << (DstSizeFlag - 1);
-}
-
-uint8_t OpDispatchBuilder::GetSrcSize(X86Tables::DecodedOp Op) const {
-  const uint32_t SrcSizeFlag = X86Tables::DecodeFlags::GetSizeSrcFlags(Op->Flags);
-  LOGMAN_THROW_A_FMT(SrcSizeFlag != 0 && SrcSizeFlag != X86Tables::DecodeFlags::SIZE_MASK, "Invalid destination size for op");
-  return 1u << (SrcSizeFlag - 1);
-}
-
-uint32_t OpDispatchBuilder::GetSrcBitSize(X86Tables::DecodedOp Op) const {
-  return GetSrcSize(Op) * 8;
-}
-
-uint32_t OpDispatchBuilder::GetDstBitSize(X86Tables::DecodedOp Op) const {
-  return GetDstSize(Op) * 8;
-}
-
 Ref OpDispatchBuilder::GetSegment(uint32_t Flags, uint32_t DefaultPrefix, bool Override) {
   const auto GPRSize = GetGPROpSize();
   uint32_t Prefix = Flags & FEXCore::X86Tables::DecodeFlags::FLAG_SEGMENTS;
@@ -4843,13 +4823,14 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
 }
 
 
-Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
-                                             IR::OpSize OpSize, uint32_t Flags, const LoadSourceOptions& Options) {
+Ref OpDispatchBuilder::LoadSource_WithOpSize_Slow(RegClass Class, const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
+                                                  IR::OpSize OpSize, uint32_t Flags, const LoadSourceOptions& Options) {
   auto [Align, LoadData, ForceLoad, AccessType, AllowUpperGarbage] = Options;
-  auto LoadRegister = [&]() -> Ref {
-    const auto gpr = Operand.Data.GPR.GPR;
-    const auto highIndex = Operand.Data.GPR.HighBits ? 1 : 0;
+  const bool HasPrefix = (Op->Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) != 0;
 
+  Ref GPRBase {};
+  if (Operand.IsGPR()) {
+    const auto gpr = Operand.Data.GPR.GPR;
     if (gpr >= FEXCore::X86State::REG_MM_0) {
       LOGMAN_THROW_A_FMT(OpSize == OpSize::i64Bit, "full");
 
@@ -4857,7 +4838,7 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::De
         ChgStateX87_MMX();
       }
 
-      return LoadContext(OpSize::i64Bit, MM0Index + gpr - FEXCore::X86State::REG_MM_0);
+      GPRBase = LoadContext(OpSize::i64Bit, MM0Index + gpr - FEXCore::X86State::REG_MM_0);
     } else if (gpr >= FEXCore::X86State::REG_XMM_0) {
       const auto gprIndex = gpr - X86State::REG_XMM_0;
 
@@ -4870,29 +4851,75 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::De
       if (!AllowUpperGarbage && OpSize < OpSize::i128Bit) {
         Reg = _VMov(OpSize, Reg);
       }
-      return Reg;
+      GPRBase = Reg;
     } else {
-      return LoadGPRRegister(gpr, OpSize, highIndex ? 8 : 0, AllowUpperGarbage);
+      GPRBase = LoadGPRRegister(gpr, OpSize, Operand.Data.GPR.HighBits ? 8 : 0, AllowUpperGarbage);
     }
-  };
 
-  // Most sources are registers and immediates, which don't need the way through the address code. It still handles the prefixes for them.
-  if (!ForceLoad && !(Op->Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE))) {
-    if (Operand.IsGPR()) {
-      return LoadRegister();
+    if (!ForceLoad && !HasPrefix) {
+      return GPRBase;
     }
+  } else if (!ForceLoad && !HasPrefix) {
     if (Operand.IsLiteral()) {
       // zero extend
       const uint64_t Width = Operand.Data.Literal.Size * 8;
       return Constant(Width == 64 ? Operand.Literal() : Operand.Literal() & ((1ULL << Width) - 1));
+    }
+
+    if constexpr (!Context::BLOCK_DEBUGGING) {
+      // Fast path for the most common direct memory loads ([reg], [reg + disp], [rsp + disp])
+      // whose displacement folds directly into the ARM64 load instruction.
+      if (LoadData && OpSize != OpSize::f80Bit && OpSize != OpSize::iInvalid) [[likely]] {
+        uint8_t BaseGPR = X86State::REG_INVALID;
+        int64_t Offset = 0;
+        if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp) {
+          BaseGPR = Operand.Data.GPRIndirect.GPR;
+          Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
+        } else if (Operand.IsGPRDirect()) {
+          BaseGPR = Operand.Data.GPR.GPR;
+        } else if (Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && Operand.Data.SIB.Base != X86State::REG_INVALID &&
+                   Operand.Data.SIB.Index == X86State::REG_INVALID && !(Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE)) {
+          BaseGPR = Operand.Data.SIB.Base;
+          Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
+        }
+
+        if (BaseGPR != X86State::REG_INVALID) {
+          const bool NonTSO =
+            AccessType == MemoryAccessType::NONTSO || AccessType == MemoryAccessType::STREAM || IsNonTSOReg(AccessType, BaseGPR);
+          const bool AtomicTSO = IsTSOEnabled(Class) && !NonTSO;
+          const bool Is32Bit = !Is64BitMode;
+          if (!Is32Bit || (Offset > -16384 && Offset < 16384)) {
+            bool CanFold = Offset == 0;
+            if (!CanFold) {
+              const bool IsSIMM9 = Offset >= -256 && Offset <= 255;
+              if (AtomicTSO) {
+                CanFold = (Class == RegClass::GPR) && CTX->HostFeatures.SupportsTSOImm9 && IsSIMM9;
+              } else {
+                const auto AccessSizeAsImm = OpSizeToSize(OpSize);
+                const uint64_t MaxUnsignedScaledOffset = static_cast<uint64_t>(AccessSizeAsImm) * 4095ULL;
+                const bool IsUnsignedScaled =
+                  Offset > 0 && (Offset & (AccessSizeAsImm - 1)) == 0 && static_cast<uint64_t>(Offset) <= MaxUnsignedScaledOffset;
+                CanFold = IsSIMM9 || IsUnsignedScaled;
+              }
+            }
+            if (CanFold) [[likely]] {
+              Ref Base = LoadGPR(BaseGPR);
+              Ref Index = Offset != 0 ? Ref(_InlineConstant(Offset)) : Invalid();
+              const IR::OpSize ActualAlign = Align == OpSize::iInvalid ? OpSize : Align;
+              return AtomicTSO ? _LoadMemTSO(Class, OpSize, Base, Index, ActualAlign, MemOffsetType::SXTX, 1) :
+                                 _LoadMem(Class, OpSize, Base, Index, ActualAlign, MemOffsetType::SXTX, 1);
+            }
+          }
+        }
+      }
     }
   }
 
   AddressMode A = DecodeAddress(Op, Operand, AccessType, true /* IsLoad */);
 
   Ref Result {};
-  if (Operand.IsGPR()) {
-    A.Base = LoadRegister();
+  if (GPRBase) {
+    A.Base = GPRBase;
   }
 
   const bool ShouldLoad = (IsOperandMem(Operand, true) && LoadData) || ForceLoad;
@@ -4926,26 +4953,15 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::De
   return Result;
 }
 
-Ref OpDispatchBuilder::LoadGPRRegister(uint32_t GPR, IR::OpSize Size, uint8_t Offset, bool AllowUpperGarbage) {
-  const auto GPRSize = GetGPROpSize();
-  if (Size == OpSize::iInvalid) {
-    Size = GPRSize;
+Ref OpDispatchBuilder::ExtractGPRSubreg(Ref Reg, IR::OpSize Size, uint8_t Offset, bool AllowUpperGarbage) {
+  const auto OpSize = std::max(OpSize::i32Bit, Size);
+  if (AllowUpperGarbage) {
+    return _Lshr(OpSize, Reg, Constant(Offset));
   }
-  Ref Reg = LoadGPR(GPR);
-
-  if ((!AllowUpperGarbage && (Size != GPRSize)) || Offset != 0) {
-    // Extract the subregister if requested.
-    const auto OpSize = std::max(OpSize::i32Bit, Size);
-    if (AllowUpperGarbage) {
-      Reg = _Lshr(OpSize, Reg, Constant(Offset));
-    } else {
-      Reg = _Bfe(OpSize, IR::OpSizeAsBits(Size), Offset, Reg);
-    }
-  }
-  return Reg;
+  return _Bfe(OpSize, IR::OpSizeAsBits(Size), Offset, Reg);
 }
 
-void OpDispatchBuilder::StoreGPRRegister(uint32_t GPR, const Ref Src, IR::OpSize Size, uint8_t Offset) {
+void OpDispatchBuilder::StoreGPRRegisterPartial(uint32_t GPR, const Ref Src, IR::OpSize Size, uint8_t Offset) {
   const auto GPRSize = GetGPROpSize();
   if (Size == OpSize::iInvalid) {
     Size = GPRSize;
@@ -4954,18 +4970,18 @@ void OpDispatchBuilder::StoreGPRRegister(uint32_t GPR, const Ref Src, IR::OpSize
   Ref Reg = Src;
   if (Size != GPRSize || Offset != 0) {
     // Need to do an insert if not automatic size or zero offset.
-    Reg = ARef(Reg).BfiInto(LoadGPRRegister(GPR), Offset, IR::OpSizeAsBits(Size));
+    Reg = ARef(Reg).BfiInto(LoadGPR(GPR), Offset, IR::OpSizeAsBits(Size));
   }
 
   StoreGPRDirect(GPR, Reg);
 }
 
-void OpDispatchBuilder::StoreXMMRegister(uint32_t XMM, const Ref Src) {
-  StoreRegister(XMM, true, Src);
+Ref OpDispatchBuilder::ZExt32To64(Ref Src) {
+  return ARef(Src).Bfe(0, 32).Ref();
 }
 
-void OpDispatchBuilder::StoreResult_WithOpSize(RegClass Class, FEXCore::X86Tables::DecodedOp Op, const X86Tables::DecodedOperand& Operand,
-                                               Ref Src, IR::OpSize OpSize, IR::OpSize Align, MemoryAccessType AccessType) {
+void OpDispatchBuilder::StoreResult_WithOpSize_Slow(RegClass Class, FEXCore::X86Tables::DecodedOp Op, const X86Tables::DecodedOperand& Operand,
+                                                    Ref Src, IR::OpSize OpSize, IR::OpSize Align, MemoryAccessType AccessType) {
   if (Operand.IsGPR()) {
     // 8Bit and 16bit destination types store their result without effecting the upper bits
     // 32bit ops ZEXT the result to 64bit
@@ -5028,6 +5044,58 @@ void OpDispatchBuilder::StoreResult_WithOpSize(RegClass Class, FEXCore::X86Table
     return;
   }
 
+  if constexpr (!Context::BLOCK_DEBUGGING) {
+    // Fast path for direct memory stores ([reg], [reg + disp], [rsp + disp]) whose displacement folds.
+    if (!(Op->Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) && OpSize != OpSize::f80Bit &&
+        OpSize != OpSize::iInvalid) [[likely]] {
+      uint8_t BaseGPR = X86State::REG_INVALID;
+      int64_t Offset = 0;
+      if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp) {
+        BaseGPR = Operand.Data.GPRIndirect.GPR;
+        Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
+      } else if (Operand.IsGPRDirect()) {
+        BaseGPR = Operand.Data.GPR.GPR;
+      } else if (Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && Operand.Data.SIB.Base != X86State::REG_INVALID &&
+                 Operand.Data.SIB.Index == X86State::REG_INVALID) {
+        BaseGPR = Operand.Data.SIB.Base;
+        Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
+      }
+
+      if (BaseGPR != X86State::REG_INVALID) {
+        const bool NonTSO =
+          AccessType == MemoryAccessType::NONTSO || AccessType == MemoryAccessType::STREAM || IsNonTSOReg(AccessType, BaseGPR);
+        const bool AtomicTSO = IsTSOEnabled(Class) && !NonTSO;
+        const bool Is32Bit = !Is64BitMode;
+        if (!Is32Bit || (Offset > -16384 && Offset < 16384)) {
+          bool CanFold = Offset == 0;
+          if (!CanFold) {
+            const bool IsSIMM9 = Offset >= -256 && Offset <= 255;
+            if (AtomicTSO) {
+              CanFold = (Class == RegClass::GPR) && CTX->HostFeatures.SupportsTSOImm9 && IsSIMM9;
+            } else {
+              const auto AccessSizeAsImm = OpSizeToSize(OpSize);
+              const uint64_t MaxUnsignedScaledOffset = static_cast<uint64_t>(AccessSizeAsImm) * 4095ULL;
+              const bool IsUnsignedScaled =
+                Offset > 0 && (Offset & (AccessSizeAsImm - 1)) == 0 && static_cast<uint64_t>(Offset) <= MaxUnsignedScaledOffset;
+              CanFold = IsSIMM9 || IsUnsignedScaled;
+            }
+          }
+          if (CanFold) [[likely]] {
+            Ref Base = LoadGPR(BaseGPR);
+            Ref Index = Offset != 0 ? Ref(_InlineConstant(Offset)) : Invalid();
+            const IR::OpSize ActualAlign = Align == OpSize::iInvalid ? OpSize : Align;
+            if (AtomicTSO) {
+              _StoreMemTSO(Class, OpSize, Src, Base, Index, ActualAlign, MemOffsetType::SXTX, 1);
+            } else {
+              _StoreMem(Class, OpSize, Src, Base, Index, ActualAlign, MemOffsetType::SXTX, 1);
+            }
+            return;
+          }
+        }
+      }
+    }
+  }
+
   AddressMode A = DecodeAddress(Op, Operand, AccessType, false /* IsLoad */);
 
   if (OpSize == OpSize::f80Bit) {
@@ -5053,10 +5121,6 @@ void OpDispatchBuilder::StoreResult_WithOpSize(RegClass Class, FEXCore::X86Table
       }
     }
   }
-}
-
-void OpDispatchBuilder::StoreResult(RegClass Class, X86Tables::DecodedOp Op, Ref Src, IR::OpSize Align, MemoryAccessType AccessType) {
-  StoreResult(Class, Op, Op->Dest, Src, Align, AccessType);
 }
 
 OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread)

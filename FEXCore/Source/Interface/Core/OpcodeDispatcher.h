@@ -233,6 +233,11 @@ public:
     return _Thunk(ArgPtr, ThunkNameHash);
   }
 
+  [[gnu::always_inline]] void FinishNonLastOp() {
+    ++RegCache.Index;
+    BlockSetRIP = false;
+  }
+
   bool FinishOp(uint64_t NextRIP, bool LastOp) {
     ++RegCache.Index;
 
@@ -344,6 +349,13 @@ public:
 
   // Should only be called at the start of IR Emission.
   void ResetWorkingList();
+
+  void ResetPerInstructionFlags() {
+    HandledLock = false;
+    MayHaveChangedCode = false;
+    DecodeFailure = false;
+    NeedsBlockEnd = false;
+  }
 
   void ResetDecodeFailure() {
     NeedsBlockEnd = DecodeFailure = false;
@@ -1247,10 +1259,15 @@ public:
   void StartGuestInstruction(uint64_t Offset, bool Mark, bool LeaveAtOnce = false) {
     GuestInstruction.Offset = Offset;
     GuestInstruction.LeaveAtOnce = LeaveAtOnce;
-    GuestInstruction.Op = nullptr;
     if (Mark) {
-      MarkGuestInstruction();
+      GuestInstruction.Mark = CarryMark();
+      const bool PendingState = !LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
+      if (PendingState) [[unlikely]] {
+        CurrentHeader->HasPendingState = true;
+      }
+      GuestInstruction.Op = _GuestOpcode(Offset, CFInverted, PendingState, LeaveAtOnce).first;
     } else {
+      GuestInstruction.Op = nullptr;
       GuestInstruction.Mark = InstructionMark::None;
     }
   }
@@ -1264,6 +1281,40 @@ public:
       GuestInstruction.Op->LeaveAtOnce = true;
       GuestInstruction.Op->PendingState = false;
     }
+  }
+
+  // Specialized fast path for the per-instruction partial register cache flush
+  // (equivalent to FlushRegisterCache(true, false, KeepLazyPFAF)).
+  [[gnu::always_inline]] void FlushRegisterCachePerInst(bool KeepLazyPFAF) {
+    LOGMAN_THROW_A_FMT(!NZCVDirty || CachedNZCV != nullptr, "NZCVDirty without CachedNZCV");
+    if (CachedNZCV) [[unlikely]] {
+      if (NZCVDirty) {
+        _StoreNZCV(CachedNZCV);
+      }
+      CachedNZCV = nullptr;
+      NZCVDirty = false;
+    }
+
+    if (!KeepLazyPFAF && (LazyPFDirty || LazyAFDirty)) [[unlikely]] {
+      StoreLazyPFAFSlow();
+    }
+
+    const uint64_t Mask = StaticRegisterMask();
+    const uint64_t WriteMask = Mask | (1ull << DFIndex);
+    const uint64_t Bits = RegCache.Written & WriteMask;
+    if (Bits != 0) {
+      static_assert(GPR0Index == 0 && GPR15Index == 15);
+      if ((Bits & ~0xFFFFULL) == 0 && (Bits & (Bits - 1)) == 0) [[likely]] {
+        RegCache.Written &= ~Bits;
+        const uint32_t Index = std::countr_zero(Bits);
+        Ref R = _StoreRegister(RegCache.Value[Index], GetGPROpSize());
+        R->Reg = PhysicalRegister(RegClass::GPRFixed, Index).Raw;
+      } else {
+        WriteRegisterCache(Bits);
+      }
+    }
+
+    RegCache.Cached &= ~Mask;
   }
 
   // KeepLazyPFAF: see CalculateDeferredFlags.
@@ -1490,7 +1541,9 @@ private:
     // Upper halves of YMM registers, MMX registers and FS and GS bases stay in the cache until the end of the block. X87StackOptimization
     // does the same with the x87 stack, and adds that to the mark.
     const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
-    CurrentHeader->HasPendingState |= PendingState;
+    if (PendingState) [[unlikely]] {
+      CurrentHeader->HasPendingState = true;
+    }
     GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce).first;
   }
 
@@ -1607,7 +1660,7 @@ private:
   FlatJumpTargetMap JumpTargets;
   // Every branch leaves the unit, so JumpTargets is empty.
   bool AlwaysLeave {};
-  bool HandledLock {false};
+  alignas(4) bool HandledLock {false};
   bool MayHaveChangedCode {false};
   bool DecodeFailure {false};
   bool NeedsBlockEnd {false};
@@ -1793,9 +1846,37 @@ private:
 
   void UpdatePrefixFromSegment(Ref Segment, uint32_t SegmentReg);
 
-  Ref LoadGPRRegister(uint32_t GPR, IR::OpSize Size = OpSize::iInvalid, uint8_t Offset = 0, bool AllowUpperGarbage = false);
-  void StoreGPRRegister(uint32_t GPR, const Ref Src, IR::OpSize Size = OpSize::iInvalid, uint8_t Offset = 0);
-  void StoreXMMRegister(uint32_t XMM, const Ref Src);
+  [[gnu::noinline]] Ref ExtractGPRSubreg(Ref Reg, IR::OpSize Size, uint8_t Offset, bool AllowUpperGarbage);
+  [[gnu::noinline]] void StoreGPRRegisterPartial(uint32_t GPR, const Ref Src, IR::OpSize Size, uint8_t Offset);
+  [[gnu::noinline]] Ref ZExt32To64(Ref Src);
+
+  Ref LoadGPRRegister(uint32_t GPR, IR::OpSize Size = OpSize::iInvalid, uint8_t Offset = 0, bool AllowUpperGarbage = false) {
+    const auto GPRSize = GetGPROpSize();
+    if (Size == OpSize::iInvalid) {
+      Size = GPRSize;
+    }
+    Ref Reg = LoadGPR(GPR);
+    if ((!AllowUpperGarbage && (Size != GPRSize)) || Offset != 0) [[unlikely]] {
+      return ExtractGPRSubreg(Reg, Size, Offset, AllowUpperGarbage);
+    }
+    return Reg;
+  }
+
+  void StoreGPRRegister(uint32_t GPR, const Ref Src, IR::OpSize Size = OpSize::iInvalid, uint8_t Offset = 0) {
+    const auto GPRSize = GetGPROpSize();
+    if (Size == OpSize::iInvalid) {
+      Size = GPRSize;
+    }
+    if (Size != GPRSize || Offset != 0) [[unlikely]] {
+      StoreGPRRegisterPartial(GPR, Src, Size, Offset);
+      return;
+    }
+    StoreGPRDirect(GPR, Src);
+  }
+
+  void StoreXMMRegister(uint32_t XMM, const Ref Src) {
+    StoreRegister(XMM, true, Src);
+  }
 
   // Matches semantics around GPR storing that matches `StoreResult_WithOpSize` behaviour.
   void StoreGPRResultWithZExtSemantics(uint32_t GPR, Ref Src, IR::OpSize OpSize) {
@@ -1875,8 +1956,34 @@ private:
     return LoadSource(RegClass::FPR, Op, Operand, Flags, Options);
   }
 
+  [[gnu::noinline]] Ref LoadSource_WithOpSize_Slow(RegClass Class, const X86Tables::DecodedOp& Op,
+                                                   const X86Tables::DecodedOperand& Operand, IR::OpSize OpSize, uint32_t Flags,
+                                                   const LoadSourceOptions& Options);
   Ref LoadSource_WithOpSize(RegClass Class, const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, IR::OpSize OpSize,
-                            uint32_t Flags, const LoadSourceOptions& Options = {});
+                            uint32_t Flags, const LoadSourceOptions& Options = {}) {
+    if (!Options.ForceLoad && !(Op->Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE))) [[likely]] {
+      if (Operand.IsGPR()) {
+        const auto gpr = Operand.Data.GPR.GPR;
+        if (Class == RegClass::GPR) {
+          if (gpr < FEXCore::X86State::REG_XMM_0) [[likely]] {
+            return LoadGPRRegister(gpr, OpSize, Operand.Data.GPR.HighBits ? 8 : 0, Options.AllowUpperGarbage);
+          }
+        } else {
+          if (gpr >= FEXCore::X86State::REG_XMM_0 && gpr < FEXCore::X86State::REG_MM_0) [[likely]] {
+            Ref Reg = LoadXMMRegister(gpr - X86State::REG_XMM_0);
+            if (!Options.AllowUpperGarbage && OpSize < OpSize::i128Bit) {
+              Reg = _VMov(OpSize, Reg);
+            }
+            return Reg;
+          }
+        }
+      } else if (Class == RegClass::GPR && Operand.IsLiteral()) {
+        const uint64_t Width = Operand.Data.Literal.Size * 8;
+        return Constant(Width == 64 ? Operand.Literal() : Operand.Literal() & ((1ULL << Width) - 1));
+      }
+    }
+    return LoadSource_WithOpSize_Slow(Class, Op, Operand, OpSize, Flags, Options);
+  }
   Ref LoadSourceGPR_WithOpSize(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, IR::OpSize OpSize, uint32_t Flags,
                                const LoadSourceOptions& Options = {}) {
     return LoadSource_WithOpSize(RegClass::GPR, Op, Operand, OpSize, Flags, Options);
@@ -1886,8 +1993,41 @@ private:
     return LoadSource_WithOpSize(RegClass::FPR, Op, Operand, OpSize, Flags, Options);
   }
 
+  [[gnu::noinline]] void StoreResult_WithOpSize_Slow(RegClass Class, X86Tables::DecodedOp Op, const X86Tables::DecodedOperand& Operand,
+                                                     Ref Src, IR::OpSize OpSize, IR::OpSize Align, MemoryAccessType AccessType);
   void StoreResult_WithOpSize(RegClass Class, X86Tables::DecodedOp Op, const X86Tables::DecodedOperand& Operand, Ref Src, IR::OpSize OpSize,
-                              IR::OpSize Align, MemoryAccessType AccessType = MemoryAccessType::DEFAULT);
+                              IR::OpSize Align, MemoryAccessType AccessType = MemoryAccessType::DEFAULT) {
+    if (Operand.IsGPR()) [[likely]] {
+      const auto gpr = Operand.Data.GPR.GPR;
+      if (Class == RegClass::GPR) {
+        if (gpr < FEXCore::X86State::REG_XMM_0) [[likely]] {
+          const auto GPRSize = GetGPROpSize();
+          if (GPRSize == OpSize) {
+            StoreGPRDirect(gpr, Src);
+          } else if (GPRSize == OpSize::i64Bit && OpSize == OpSize::i32Bit) {
+            LOGMAN_THROW_A_FMT(!Operand.Data.GPR.HighBits, "Can't handle 32bit store to high 8bit register");
+            if (GetOpSize(Src) == OpSize::i64Bit) {
+              Src = ZExt32To64(Src);
+            }
+            StoreGPRDirect(gpr, Src);
+          } else {
+            LOGMAN_THROW_A_FMT(!(GPRSize == OpSize::i32Bit && OpSize > OpSize::i32Bit), "Oops had a {} GPR load", OpSize);
+            StoreGPRRegisterPartial(gpr, Src, OpSize, Operand.Data.GPR.HighBits * 8);
+          }
+          return;
+        }
+      } else {
+        if (gpr >= FEXCore::X86State::REG_XMM_0 && gpr < FEXCore::X86State::REG_MM_0) [[likely]] {
+          const auto VectorSize = GetGuestVectorLength();
+          if (OpSize == VectorSize || (VectorSize == OpSize::i256Bit && OpSize == OpSize::i128Bit)) [[likely]] {
+            StoreXMMRegister(gpr - X86State::REG_XMM_0, Src);
+            return;
+          }
+        }
+      }
+    }
+    StoreResult_WithOpSize_Slow(Class, Op, Operand, Src, OpSize, Align, AccessType);
+  }
   void StoreResultGPR_WithOpSize(X86Tables::DecodedOp Op, const X86Tables::DecodedOperand& Operand, Ref Src, IR::OpSize OpSize,
                                  IR::OpSize Align = IR::OpSize::iInvalid, MemoryAccessType AccessType = MemoryAccessType::DEFAULT) {
     StoreResult_WithOpSize(RegClass::GPR, Op, Operand, Src, OpSize, Align, AccessType);
@@ -1910,7 +2050,9 @@ private:
     StoreResult(RegClass::FPR, Op, Operand, Src, Align, AccessType);
   }
 
-  void StoreResult(RegClass Class, X86Tables::DecodedOp Op, Ref Src, OpSize Align, MemoryAccessType AccessType = MemoryAccessType::DEFAULT);
+  void StoreResult(RegClass Class, X86Tables::DecodedOp Op, Ref Src, OpSize Align, MemoryAccessType AccessType = MemoryAccessType::DEFAULT) {
+    StoreResult(Class, Op, Op->Dest, Src, Align, AccessType);
+  }
   void StoreResultGPR(X86Tables::DecodedOp Op, Ref Src, OpSize Align = OpSize::iInvalid, MemoryAccessType AccessType = MemoryAccessType::DEFAULT) {
     StoreResult(RegClass::GPR, Op, Src, Align, AccessType);
   }
@@ -1959,13 +2101,25 @@ private:
   }
 
   [[nodiscard]]
-  uint8_t GetDstSize(X86Tables::DecodedOp Op) const;
+  uint8_t GetDstSize(X86Tables::DecodedOp Op) const {
+    const uint32_t DstSizeFlag = X86Tables::DecodeFlags::GetSizeDstFlags(Op->Flags);
+    LOGMAN_THROW_A_FMT(DstSizeFlag != 0 && DstSizeFlag != X86Tables::DecodeFlags::SIZE_MASK, "Invalid destination size for op");
+    return 1u << (DstSizeFlag - 1);
+  }
   [[nodiscard]]
-  uint8_t GetSrcSize(X86Tables::DecodedOp Op) const;
+  uint8_t GetSrcSize(X86Tables::DecodedOp Op) const {
+    const uint32_t SrcSizeFlag = X86Tables::DecodeFlags::GetSizeSrcFlags(Op->Flags);
+    LOGMAN_THROW_A_FMT(SrcSizeFlag != 0 && SrcSizeFlag != X86Tables::DecodeFlags::SIZE_MASK, "Invalid destination size for op");
+    return 1u << (SrcSizeFlag - 1);
+  }
   [[nodiscard]]
-  uint32_t GetDstBitSize(X86Tables::DecodedOp Op) const;
+  uint32_t GetDstBitSize(X86Tables::DecodedOp Op) const {
+    return GetDstSize(Op) * 8;
+  }
   [[nodiscard]]
-  uint32_t GetSrcBitSize(X86Tables::DecodedOp Op) const;
+  uint32_t GetSrcBitSize(X86Tables::DecodedOp Op) const {
+    return GetSrcSize(Op) * 8;
+  }
   [[nodiscard]]
   IR::OpSize OpSizeFromDst(X86Tables::DecodedOp Op) const {
     return IR::SizeToOpSize(GetDstSize(Op));
@@ -2097,17 +2251,21 @@ private:
   }
 
   // Put dirty PF/AF into host NZCV; the host copy of NZCV is current.
+  [[gnu::noinline]] void StoreLazyPFAFSlow() {
+    uint64_t AF {};
+    if (LazyPFDirty && LazyAFDirty && IsValueConstant(WrapNode(LazyAF), &AF) && AF == 0) {
+      // COMISS and friends: with AF = 0 the host needs !PF, which the producer often has.
+      _StoreAPFLG(LazyPFInv ? LazyPFInv : LazyPF, _InlineConstant(0), LazyPFInv ? 7 : 3);
+    } else {
+      _StoreAPFLG(LazyPFDirty ? LazyPF : Invalid(), LazyAFDirty ? LazyAF : Invalid(), (LazyPFDirty ? 1 : 0) | (LazyAFDirty ? 2 : 0));
+    }
+    LazyPFDirty = false;
+    LazyAFDirty = false;
+  }
+
   void StoreLazyPFAF() {
-    if (LazyPFDirty || LazyAFDirty) {
-      uint64_t AF {};
-      if (LazyPFDirty && LazyAFDirty && IsValueConstant(WrapNode(LazyAF), &AF) && AF == 0) {
-        // COMISS and friends: with AF = 0 the host needs !PF, which the producer often has.
-        _StoreAPFLG(LazyPFInv ? LazyPFInv : LazyPF, _InlineConstant(0), LazyPFInv ? 7 : 3);
-      } else {
-        _StoreAPFLG(LazyPFDirty ? LazyPF : Invalid(), LazyAFDirty ? LazyAF : Invalid(), (LazyPFDirty ? 1 : 0) | (LazyAFDirty ? 2 : 0));
-      }
-      LazyPFDirty = false;
-      LazyAFDirty = false;
+    if (LazyPFDirty || LazyAFDirty) [[unlikely]] {
+      StoreLazyPFAFSlow();
     }
   }
 
@@ -2670,7 +2828,7 @@ private:
     }
   }
 
-  Ref LoadRegCache(uint64_t Offset, uint8_t Index, RegClass Class, IR::OpSize Size) {
+  [[gnu::noinline]] Ref LoadRegCache(uint64_t Offset, uint8_t Index, RegClass Class, IR::OpSize Size) {
     LOGMAN_THROW_A_FMT(Index < 64, "valid index");
     uint64_t Bit = (1ull << (uint64_t)Index);
 
@@ -3119,12 +3277,15 @@ private:
   // KeepLazyPFAF: the caller only needs host N/Z/C/V, so pending APFLG PF/AF
   // may stay out of NZCV.
   void CalculateDeferredFlags(bool KeepLazyPFAF = false) {
-    if (NZCVDirty && CachedNZCV) {
-      _StoreNZCV(CachedNZCV);
-    }
+    LOGMAN_THROW_A_FMT(!NZCVDirty || CachedNZCV != nullptr, "NZCVDirty without CachedNZCV");
+    if (CachedNZCV) [[unlikely]] {
+      if (NZCVDirty) {
+        _StoreNZCV(CachedNZCV);
+      }
 
-    CachedNZCV = nullptr;
-    NZCVDirty = false;
+      CachedNZCV = nullptr;
+      NZCVDirty = false;
+    }
 
     if (!KeepLazyPFAF) {
       StoreLazyPFAF();

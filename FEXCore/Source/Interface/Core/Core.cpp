@@ -796,10 +796,19 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         return {std::nullopt, 0, 0, 0, 0};
       }
 
-      Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
-                                          AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP, Counted);
+      auto* OpDisp = Thread->OpDispatcher.get();
+      OpDisp->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
+                            AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP, Counted);
 
-      const auto GPRSize = Thread->OpDispatcher->GetGPROpSize();
+      const auto GPRSize = OpDisp->GetGPROpSize();
+      const bool FullSMCChecks = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL;
+      const bool HasInlinedLeaves = !BlockInfo->InlinedLeaves.empty();
+      const uint64_t LastFoldedBranch = BlockInfo->LastFoldedBranch;
+      const bool HardwareTSO = SupportsHardwareTSO;
+      const bool HasForceTSOInsts = !HardwareTSO && !ForceTSOInstructions.empty();
+      if (HardwareTSO) {
+        OpDisp->SetForceTSO(IR::ForceTSOMode::NoOverride);
+      }
 
 #ifdef ZYDIS_DISASSEMBLER
       const auto ZydisMachineMode = Config.Is64BitMode ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
@@ -813,276 +822,284 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       for (size_t j = 0; j < CodeBlocks.size() && !RetryWithoutTinyLeafInline; ++j) {
         const auto& Block = CodeBlocks[j];
 
-      // Dispatch failures and invalid instructions terminate only the decoded
-      // block that contains them. Other block targets in the same multiblock
-      // compilation unit are independent entry paths.
-      bool HadDispatchError {false};
-      bool HadInvalidInst {false};
+        // Dispatch failures and invalid instructions terminate only the decoded
+        // block that contains them. Other block targets in the same multiblock
+        // compilation unit are independent entry paths.
+        bool HadDispatchError {false};
+        bool HadInvalidInst {false};
 
 #ifdef ZYDIS_DISASSEMBLER
-      if (FEXCore::Config::Get_X86DISASSEMBLE() && CodeBlocks.size() > 1) {
-        LogMan::Msg::IFmt("  Block {} Entry={:#x} NumInsts={}", j, Block.Entry, Block.NumInstructions);
-      }
-#endif
-
-      bool BlockInForceTSOValidRange = false;
-      auto InstForceTSOIt = ForceTSOInstructions.end();
-      if (!SupportsHardwareTSO && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
-        if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
-          InstForceTSOIt = It;
-          BlockInForceTSOValidRange = true;
-        }
-      }
-
-      // Set the block entry point
-      Thread->OpDispatcher->SetNewBlockIfChanged(Block.Entry);
-
-      // Reset any block-specific state
-      Thread->OpDispatcher->StartNewBlock();
-      Thread->OpDispatcher->SetGuestBlock({Block.DecodedInstructions, Block.NumInstructions});
-
-      const uint64_t InstsInBlock = Block.NumInstructions;
-      if (InstsInBlock == 0) {
-        // Special case for an empty instruction block.
-        Thread->OpDispatcher->ExitFunction(Thread->OpDispatcher->_InlineEntrypointOffset(GPRSize, Block.Entry - GuestRIP));
-      }
-
-      // Inline SMC checks: a page that keeps faulting on writes to its code stays writable and its code checks itself instead.
-      // Checking every instruction before it runs costs a CRC and an exit path per instruction, which made such code about 30
-      // times its normal size. Here one check covers a range of instructions: from the start of the block or the instruction
-      // after one that can change code, up to and including the next one that can. That is an instruction that can write guest
-      // memory, or a fence. So this thread's own changes are seen before the next instruction runs, as before, and other threads'
-      // changes at the next range. Serializing instructions end the block, so there is always a new range behind them.
-      // The range grows as instructions are dispatched, so its check is patched with the size and CRC as it goes.
-      IR::IROp_ValidateCode* InlineCheck {};
-
-      uint64_t BlockInstructionsLength {};
-      for (size_t i = 0; i < InstsInBlock; ++i) {
-        uint64_t InstAddress = Block.Entry + BlockInstructionsLength;
-        const FEXCore::X86Tables::X86InstInfo* TableInfo {nullptr};
-        const FEXCore::X86Tables::DecodedInst* DecodedInfo {nullptr};
-
-        TableInfo = Block.DecodedInstructions[i].TableInfo;
-        DecodedInfo = &Block.DecodedInstructions[i];
-
-#ifdef ZYDIS_DISASSEMBLER
-        if (FEXCore::Config::Get_X86DISASSEMBLE()) {
-          const uint8_t* InstBytes = reinterpret_cast<const uint8_t*>(InstAddress);
-          ZydisDisassembledInstruction ZydisInst;
-          if (ZYAN_SUCCESS(ZydisDisassembleIntel(ZydisMachineMode, InstAddress, InstBytes, DecodedInfo->InstSize, &ZydisInst))) {
-            LogMan::Msg::IFmt("    {:#x}: {}", InstAddress, ZydisInst.text);
-          } else {
-            LogMan::Msg::IFmt("    {:#x}: (decode failed, {} bytes)", InstAddress, DecodedInfo->InstSize);
-          }
+        if (FEXCore::Config::Get_X86DISASSEMBLE() && CodeBlocks.size() > 1) {
+          LogMan::Msg::IFmt("  Block {} Entry={:#x} NumInsts={}", j, Block.Entry, Block.NumInstructions);
         }
 #endif
 
-        bool IsLocked = DecodedInfo->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_LOCK;
-
-        // Do a partial register cache flush before every instruction. This
-        // prevents cross-instruction static register caching, while allowing
-        // context load/stores to be optimized within a block. Theoretically,
-        // this flush is not required for correctness, all mandatory flushes are
-        // included in instruction-specific handlers. Instead, this is a blunt
-        // heuristic to make the register cache less aggressive, as the current
-        // RA generates bad code in common cases with tied registers otherwise.
-        //
-        // However, it makes our exception handling behaviour more predictable.
-        // It is potentially correctness bearing in that sense, but that is a
-        // side effect here and (if that behaviour is required) we should handle
-        // that more explicitly later.
-        // Pending APFLG PF/AF may stay out of NZCV across an instruction that
-        // cannot fault or leave the block; anything else sees them in NZCV.
-        const bool SideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
-        const uint8_t ValidateSize = DecodedInfo->ValidateSize;
-        const bool CheckInstruction = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection;
-        const bool NewCheck = CheckInstruction && ValidateSize != 0 && !InlineCheck;
-        if (NewCheck) {
-          Thread->OpDispatcher->StoreStateForCodeCheck();
-        } else {
-          Thread->OpDispatcher->FlushRegisterCache(true, false, !SideEffects);
-        }
-
-        Thread->OpDispatcher->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects || NewCheck,
-                                                    InstAddress <= BlockInfo->LastFoldedBranch);
-
-        auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
-        if (CheckInstruction && ValidateSize != 0 && InlineCheck) {
-          // Covered by the open range
-          InlineCheck->CRC = FEXCore::Utils::crc32_append(
-            InlineCheck->CRC, FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr), ValidateSize);
-          InlineCheck->CodeLength += ValidateSize;
-        } else if (NewCheck) {
-          const uint32_t CRC = FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr);
-          IR::Ref PatchableCRC = Thread->OpDispatcher->Invalid();
-          if (!Block.ForceFullSMCDetection && WantsDiskCachePatching) {
-            PatchableCRC = Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, CRC, (int64_t)ExistingCodePtr, ValidateSize);
-          }
-          auto Check = Thread->OpDispatcher->_ValidateCode(InstAddress - GuestRIP, ValidateSize, CRC, PatchableCRC);
-          if (Block.ForceFullSMCDetection) {
-            InlineCheck = Check.first;
+        bool BlockInForceTSOValidRange = false;
+        auto InstForceTSOIt = ForceTSOInstructions.end();
+        if (HasForceTSOInsts && ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) [[unlikely]] {
+          if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
+            InstForceTSOIt = It;
+            BlockInForceTSOValidRange = true;
           }
         }
 
-        if (TableInfo && TableInfo->OpcodeDispatcher.OpDispatch) {
-          auto LeafIt = (DecodedInfo->OP == 0xE8 && (TableInfo->Flags & X86Tables::InstFlags::FLAGS_CALL) && !BlockInfo->InlinedLeaves.empty()) ?
-                          BlockInfo->InlinedLeaves.find(InstAddress) :
-                          BlockInfo->InlinedLeaves.end();
-          if (LeafIt != BlockInfo->InlinedLeaves.end()) {
-            const auto& Leaf = LeafIt->second;
-            if (Leaf.HasMemoryAccess) {
-              // Preserve exact architectural guest RSP and [RSP] = NextRIP before executing any
-              // potentially-faulting memory load so SEH/VEH/SIGSEGV unwinding sees exact callee state.
-              Thread->OpDispatcher->EmitInlinedLeafPushReturn(DecodedInfo);
+        // Set the block entry point
+        OpDisp->SetNewBlockIfChanged(Block.Entry);
+
+        // Reset any block-specific state
+        OpDisp->StartNewBlock();
+        OpDisp->SetGuestBlock({Block.DecodedInstructions, Block.NumInstructions});
+
+        const uint64_t InstsInBlock = Block.NumInstructions;
+        if (InstsInBlock == 0) [[unlikely]] {
+          // Special case for an empty instruction block.
+          OpDisp->ExitFunction(OpDisp->_InlineEntrypointOffset(GPRSize, Block.Entry - GuestRIP));
+          continue;
+        }
+
+        // Inline SMC checks: a page that keeps faulting on writes to its code stays writable and its code checks itself instead.
+        // Checking every instruction before it runs costs a CRC and an exit path per instruction, which made such code about 30
+        // times its normal size. Here one check covers a range of instructions: from the start of the block or the instruction
+        // after one that can change code, up to and including the next one that can. That is an instruction that can write guest
+        // memory, or a fence. So this thread's own changes are seen before the next instruction runs, as before, and other threads'
+        // changes at the next range. Serializing instructions end the block, so there is always a new range behind them.
+        // The range grows as instructions are dispatched, so its check is patched with the size and CRC as it goes.
+        IR::IROp_ValidateCode* InlineCheck {};
+        const bool CheckInstruction = FullSMCChecks || Block.ForceFullSMCDetection;
+        const auto* DecodedInsts = Block.DecodedInstructions;
+        const uint64_t BlockEntry = Block.Entry;
+        const size_t LastInstIdx = InstsInBlock - 1;
+
+        uint64_t BlockInstructionsLength {};
+        for (size_t i = 0; i < InstsInBlock; ++i) {
+          const uint64_t InstAddress = BlockEntry + BlockInstructionsLength;
+          const FEXCore::X86Tables::DecodedInst* DecodedInfo = &DecodedInsts[i];
+          const FEXCore::X86Tables::X86InstInfo* TableInfo = DecodedInfo->TableInfo;
+
+#ifdef ZYDIS_DISASSEMBLER
+          if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+            const uint8_t* InstBytes = reinterpret_cast<const uint8_t*>(InstAddress);
+            ZydisDisassembledInstruction ZydisInst;
+            if (ZYAN_SUCCESS(ZydisDisassembleIntel(ZydisMachineMode, InstAddress, InstBytes, DecodedInfo->InstSize, &ZydisInst))) {
+              LogMan::Msg::IFmt("    {:#x}: {}", InstAddress, ZydisInst.text);
             } else {
-              // Preserve architectural x86 CALL return-address write to [RSP - 8] without
-              // adjusting RSP twice; a fault on [RSP - 8] attributes to the CALL RIP.
-              Thread->OpDispatcher->EmitInlinedLeafWriteReturn(DecodedInfo);
+              LogMan::Msg::IFmt("    {:#x}: (decode failed, {} bytes)", InstAddress, DecodedInfo->InstSize);
             }
+          }
+#endif
 
-            for (uint8_t k = 0; k < Leaf.NumBodyInstructions; ++k) {
-              const auto* LeafInst = &Leaf.BodyInstructions[k];
-              const auto* LeafTableInfo = LeafInst->TableInfo;
-              const bool LeafSideEffects = Leaf.HasMemoryAccess || Thread->OpDispatcher->CanHaveSideEffects(LeafTableInfo, LeafInst);
-              Thread->OpDispatcher->FlushRegisterCache(true, false, !LeafSideEffects);
-              Thread->OpDispatcher->StartGuestInstruction(LeafInst->PC - GuestRIP, ExtendedDebugInfo || LeafSideEffects);
-
-              Thread->OpDispatcher->ResetHandledLock();
-              Thread->OpDispatcher->ResetDecodeFailure();
-              Thread->OpDispatcher->ResetCodeMayChange();
-
-              IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
-              if (!SupportsHardwareTSO) {
-                if (ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
-                  LeafForceTSO = ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
-                } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
-                  LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
-                }
-              }
-
-              Thread->OpDispatcher->SetForceTSO(LeafForceTSO);
-              std::invoke(LeafTableInfo->OpcodeDispatcher.OpDispatch, Thread->OpDispatcher, LeafInst);
-              if (Thread->OpDispatcher->HadDecodeFailure()) {
-                RetryWithoutTinyLeafInline = true;
-                break;
-              }
-              ++TotalInstructions;
-            }
-
-            if (RetryWithoutTinyLeafInline) {
-              // Abort this compile pass without committing partial leaf IR or Push(NextRIP)
-              // and re-compile cleanly with tiny-leaf inlining disabled.
-              break;
-            }
-
-            if (Leaf.HasMemoryAccess) {
-              // Leaf is verified read-only (no memory writes), so [RSP] cannot have been modified.
-              Thread->OpDispatcher->EmitInlinedLeafPopReturn();
-            }
-            BlockInstructionsLength += DecodedInfo->InstSize;
-            TotalInstructionsLength += DecodedInfo->InstSize;
-            ++TotalInstructions;
-
-            if (BlockInForceTSOValidRange) {
-              InstForceTSOIt =
-                std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
-            }
+          // Do a partial register cache flush before every instruction. This
+          // prevents cross-instruction static register caching, while allowing
+          // context load/stores to be optimized within a block. Theoretically,
+          // this flush is not required for correctness, all mandatory flushes are
+          // included in instruction-specific handlers. Instead, this is a blunt
+          // heuristic to make the register cache less aggressive, as the current
+          // RA generates bad code in common cases with tied registers otherwise.
+          //
+          // However, it makes our exception handling behaviour more predictable.
+          // It is potentially correctness bearing in that sense, but that is a
+          // side effect here and (if that behaviour is required) we should handle
+          // that more explicitly later.
+          // Pending APFLG PF/AF may stay out of NZCV across an instruction that
+          // cannot fault or leave the block; anything else sees them in NZCV.
+          const bool SideEffects = OpDisp->CanHaveSideEffects(TableInfo, DecodedInfo);
+          if (!CheckInstruction) [[likely]] {
+            OpDisp->FlushRegisterCachePerInst(!SideEffects);
+            OpDisp->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects, InstAddress <= LastFoldedBranch);
           } else {
-            auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
-            Thread->OpDispatcher->ResetHandledLock();
-            Thread->OpDispatcher->ResetDecodeFailure();
-            Thread->OpDispatcher->ResetCodeMayChange();
-            IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
-            if (!SupportsHardwareTSO) {
-              if (BlockInForceTSOValidRange) {
-                if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
-                  ForceTSO = IR::ForceTSOMode::ForceEnabled;
+            const uint8_t ValidateSize = DecodedInfo->ValidateSize;
+            const bool NewCheck = ValidateSize != 0 && !InlineCheck;
+            if (NewCheck) {
+              OpDisp->StoreStateForCodeCheck();
+            } else {
+              OpDisp->FlushRegisterCachePerInst(!SideEffects);
+            }
+
+            OpDisp->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects || NewCheck,
+                                          InstAddress <= LastFoldedBranch);
+
+            auto ExistingCodePtr = reinterpret_cast<uint8_t*>(InstAddress);
+            if (ValidateSize != 0 && InlineCheck) {
+              // Covered by the open range
+              InlineCheck->CRC = FEXCore::Utils::crc32_append(
+                InlineCheck->CRC, FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr), ValidateSize);
+              InlineCheck->CodeLength += ValidateSize;
+            } else if (NewCheck) {
+              const uint32_t CRC = FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr);
+              IR::Ref PatchableCRC = OpDisp->Invalid();
+              if (!Block.ForceFullSMCDetection && WantsDiskCachePatching) {
+                PatchableCRC = OpDisp->_PatchableGuestCRC(IR::OpSize::i64Bit, CRC, (int64_t)ExistingCodePtr, ValidateSize);
+              }
+              auto Check = OpDisp->_ValidateCode(InstAddress - GuestRIP, ValidateSize, CRC, PatchableCRC);
+              if (Block.ForceFullSMCDetection) {
+                InlineCheck = Check.first;
+              }
+            }
+          }
+
+          if (TableInfo && TableInfo->OpcodeDispatcher.OpDispatch) [[likely]] {
+            bool HandledInlinedLeaf = false;
+            if (HasInlinedLeaves && DecodedInfo->OP == 0xE8 && (TableInfo->Flags & X86Tables::InstFlags::FLAGS_CALL)) [[unlikely]] {
+              if (auto LeafIt = BlockInfo->InlinedLeaves.find(InstAddress); LeafIt != BlockInfo->InlinedLeaves.end()) {
+                HandledInlinedLeaf = true;
+                const auto& Leaf = LeafIt->second;
+                if (Leaf.HasMemoryAccess) {
+                  // Preserve exact architectural guest RSP and [RSP] = NextRIP before executing any
+                  // potentially-faulting memory load so SEH/VEH/SIGSEGV unwinding sees exact callee state.
+                  OpDisp->EmitInlinedLeafPushReturn(DecodedInfo);
                 } else {
-                  ForceTSO = IR::ForceTSOMode::ForceDisabled;
+                  // Preserve architectural x86 CALL return-address write to [RSP - 8] without
+                  // adjusting RSP twice; a fault on [RSP - 8] attributes to the CALL RIP.
+                  OpDisp->EmitInlinedLeafWriteReturn(DecodedInfo);
                 }
-              } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
-                ForceTSO = IR::ForceTSOMode::ForceEnabled;
+
+                for (uint8_t k = 0; k < Leaf.NumBodyInstructions; ++k) {
+                  const auto* LeafInst = &Leaf.BodyInstructions[k];
+                  const auto* LeafTableInfo = LeafInst->TableInfo;
+                  const bool LeafSideEffects = Leaf.HasMemoryAccess || OpDisp->CanHaveSideEffects(LeafTableInfo, LeafInst);
+                  OpDisp->FlushRegisterCachePerInst(!LeafSideEffects);
+                  OpDisp->StartGuestInstruction(LeafInst->PC - GuestRIP, ExtendedDebugInfo || LeafSideEffects);
+
+                  OpDisp->ResetPerInstructionFlags();
+
+                  if (!HardwareTSO) {
+                    IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
+                    if (HasForceTSOInsts && ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
+                      LeafForceTSO =
+                        ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
+                    } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+                      LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
+                    }
+                    OpDisp->SetForceTSO(LeafForceTSO);
+                  }
+
+                  std::invoke(LeafTableInfo->OpcodeDispatcher.OpDispatch, OpDisp, LeafInst);
+                  if (OpDisp->HadDecodeFailure()) {
+                    RetryWithoutTinyLeafInline = true;
+                    break;
+                  }
+                  ++TotalInstructions;
+                }
+
+                if (RetryWithoutTinyLeafInline) {
+                  // Abort this compile pass without committing partial leaf IR or Push(NextRIP)
+                  // and re-compile cleanly with tiny-leaf inlining disabled.
+                  break;
+                }
+
+                if (Leaf.HasMemoryAccess) {
+                  // Leaf is verified read-only (no memory writes), so [RSP] cannot have been modified.
+                  OpDisp->EmitInlinedLeafPopReturn();
+                }
+                BlockInstructionsLength += DecodedInfo->InstSize;
+                TotalInstructionsLength += DecodedInfo->InstSize;
+                ++TotalInstructions;
+
+                if (BlockInForceTSOValidRange) {
+                  InstForceTSOIt = std::find_if(InstForceTSOIt, ForceTSOInstructions.end(),
+                                                [&](auto Val) { return Val >= BlockEntry + BlockInstructionsLength; });
+                }
               }
             }
 
-            Thread->OpDispatcher->SetForceTSO(ForceTSO);
-            std::invoke(Fn, Thread->OpDispatcher, DecodedInfo);
-            if (Thread->OpDispatcher->HadDecodeFailure()) {
-              HadDispatchError = true;
-            } else {
-              if (Thread->OpDispatcher->HasHandledLock() != IsLocked) {
+            if (!HandledInlinedLeaf) [[likely]] {
+              auto Fn = TableInfo->OpcodeDispatcher.OpDispatch;
+              OpDisp->ResetPerInstructionFlags();
+              if (!HardwareTSO) {
+                IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
+                if (BlockInForceTSOValidRange) [[unlikely]] {
+                  if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
+                    ForceTSO = IR::ForceTSOMode::ForceEnabled;
+                  } else {
+                    ForceTSO = IR::ForceTSOMode::ForceDisabled;
+                  }
+                } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) [[unlikely]] {
+                  ForceTSO = IR::ForceTSOMode::ForceEnabled;
+                }
+                OpDisp->SetForceTSO(ForceTSO);
+              }
+
+              std::invoke(Fn, OpDisp, DecodedInfo);
+              const bool IsLocked = (DecodedInfo->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_LOCK) != 0;
+              if (!OpDisp->HadDecodeFailure() && OpDisp->HasHandledLock() == IsLocked) [[likely]] {
+                const uint8_t InstSize = DecodedInfo->InstSize;
+                BlockInstructionsLength += InstSize;
+                TotalInstructionsLength += InstSize;
+                ++TotalInstructions;
+
+                // The instructions after one that can change code need a check of their own, as do the ones after bytes that were not
+                // all checked.
+                if (InlineCheck && (OpDisp->CodeMayHaveChanged() || DecodedInfo->ValidateSize != InstSize)) [[unlikely]] {
+                  InlineCheck = nullptr;
+                }
+
+                if (BlockInForceTSOValidRange) [[unlikely]] {
+                  // Walk InstForceTSOIt forward past the handled instruction
+                  InstForceTSOIt = std::find_if(InstForceTSOIt, ForceTSOInstructions.end(),
+                                                [&](auto Val) { return Val >= BlockEntry + BlockInstructionsLength; });
+                }
+
+                if (i != LastInstIdx) [[likely]] {
+                  OpDisp->FinishNonLastOp();
+                  continue;
+                }
+              } else {
+                if (!OpDisp->HadDecodeFailure()) {
+                  LogMan::Msg::EFmt("Missing LOCK HANDLER at 0x{:x}{{'{}'}}", InstAddress, TableInfo->Name ?: "UND");
+                }
                 HadDispatchError = true;
-                LogMan::Msg::EFmt("Missing LOCK HANDLER at 0x{:x}{{'{}'}}", InstAddress, TableInfo->Name ?: "UND");
-              }
-              BlockInstructionsLength += DecodedInfo->InstSize;
-              TotalInstructionsLength += DecodedInfo->InstSize;
-              ++TotalInstructions;
-
-              // The instructions after one that can change code need a check of their own, as do the ones after bytes that were not
-              // all checked.
-              if (Thread->OpDispatcher->CodeMayHaveChanged() || ValidateSize != DecodedInfo->InstSize) {
-                InlineCheck = nullptr;
-              }
-
-              if (BlockInForceTSOValidRange) {
-                // Walk InstForceTSOIt forward past the handled instruction
-                InstForceTSOIt =
-                  std::find_if(InstForceTSOIt, ForceTSOInstructions.end(), [&](auto Val) { return Val >= Block.Entry + BlockInstructionsLength; });
               }
             }
-          }
-        } else {
-          // Invalid instruction
-          if (!BlockInstructionsLength) {
-            // SMC can modify block contents and patch invalid instructions to valid ones inline.
-            // End blocks upon encountering them and only emit an invalid opcode exception if there are no prior instructions in the block (that could have modified it to be valid).
+          } else {
+            // Invalid instruction
+            if (!BlockInstructionsLength) {
+              // SMC can modify block contents and patch invalid instructions to valid ones inline.
+              // End blocks upon encountering them and only emit an invalid opcode exception if there are no prior instructions in the block (that could have modified it to be valid).
 
-            if (TableInfo) {
-              LogMan::Msg::EFmt("Invalid or Unknown instruction: {} 0x{:x}", TableInfo->Name ?: "UND", Block.Entry - GuestRIP);
+              if (TableInfo) {
+                LogMan::Msg::EFmt("Invalid or Unknown instruction: {} 0x{:x}", TableInfo->Name ?: "UND", BlockEntry - GuestRIP);
+              }
+
+              if (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_0 ||
+                  Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_1 ||
+                  Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_2 ||
+                  Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_3) {
+                OpDisp->BreakpointOp(DecodedInfo, FEXCore::ToUnderlying(Block.BlockStatus) -
+                                                    FEXCore::ToUnderlying(Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_0));
+              } else if (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::INVALID_INST ||
+                         Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BAD_RELOCATION) {
+                OpDisp->InvalidOp(DecodedInfo);
+              } else if (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST) {
+                OpDisp->UnimplementedOp(DecodedInfo);
+              } else {
+                OpDisp->NoExecOrPartialOp(DecodedInfo);
+              }
             }
 
-            if (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_0 ||
-                Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_1 ||
-                Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_2 ||
-                Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_3) {
-              Thread->OpDispatcher->BreakpointOp(DecodedInfo, FEXCore::ToUnderlying(Block.BlockStatus) -
-                                                                FEXCore::ToUnderlying(Frontend::Decoder::DecodedBlockStatus::BREAKPOINT_0));
-            } else if (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::INVALID_INST ||
-                       Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BAD_RELOCATION) {
-              Thread->OpDispatcher->InvalidOp(DecodedInfo);
-            } else if (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST) {
-              Thread->OpDispatcher->UnimplementedOp(DecodedInfo);
-            } else {
-              Thread->OpDispatcher->NoExecOrPartialOp(DecodedInfo);
-            }
+            HadInvalidInst = true;
           }
 
-          HadInvalidInst = true;
-        }
+          const bool NeedsBlockEnd = (HadDispatchError && TotalInstructions > 0) ||
+                                     (OpDisp->NeedsBlockEnder() && i == LastInstIdx) || HadInvalidInst;
 
-        const bool NeedsBlockEnd = (HadDispatchError && TotalInstructions > 0) ||
-                                   (Thread->OpDispatcher->NeedsBlockEnder() && i + 1 == InstsInBlock) || HadInvalidInst;
+          // If we had a dispatch error then leave early
+          if (HadDispatchError && TotalInstructions == 0) {
+            // Couldn't handle any instruction in op dispatcher
+            OpDisp->DelayedDisownBuffer();
+            return {std::nullopt, 0, 0, 0, 0};
+          }
 
-        // If we had a dispatch error then leave early
-        if (HadDispatchError && TotalInstructions == 0) {
-          // Couldn't handle any instruction in op dispatcher
-          Thread->OpDispatcher->DelayedDisownBuffer();
-          return {std::nullopt, 0, 0, 0, 0};
-        }
+          if (NeedsBlockEnd) {
+            // We had some instructions. Early exit
+            OpDisp->ExitFunction(OpDisp->_InlineEntrypointOffset(GPRSize, BlockEntry + BlockInstructionsLength - GuestRIP));
+            break;
+          }
 
-        if (NeedsBlockEnd) {
-          // We had some instructions. Early exit
-          Thread->OpDispatcher->ExitFunction(
-            Thread->OpDispatcher->_InlineEntrypointOffset(GPRSize, Block.Entry + BlockInstructionsLength - GuestRIP));
-          break;
-        }
-
-
-        if (Thread->OpDispatcher->FinishOp(DecodedInfo->PC + DecodedInfo->InstSize, i + 1 == InstsInBlock)) {
-          break;
+          if (OpDisp->FinishOp(DecodedInfo->PC + DecodedInfo->InstSize, i == LastInstIdx)) {
+            break;
+          }
         }
       }
-    }
 
       if (RetryWithoutTinyLeafInline) {
         const bool Protect = Thread->FrontendDecoder->IsProtectingCodePages();
