@@ -287,6 +287,9 @@ public:
    * Registers cached blocks for the given file section to the LookupCache.
    *
    * Also runs extended cache validation if enabled.
+   *
+   * The caller has to hold CodeInvalidationMutex, shared is enough, and guest signals have to wait meanwhile: this locks the LookupCache.
+   * A child that was forked then would never get that lock, and neither would a signal handler on the same thread.
    */
   virtual bool EnableLoadedSection(Core::InternalThreadState*, MappedCodeCacheFile&, const ExecutableFileSectionInfo&) = 0;
 
