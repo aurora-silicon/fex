@@ -544,6 +544,36 @@ constexpr size_t MAX_FUSED_TRACKED_PAGES = 4096;
 std::array<FusedTrackedPage, MAX_FUSED_TRACKED_PAGES> FusedTrackedPages {};
 size_t FusedTrackedPageCount {0}; // Guarded by ThreadCreationMutex
 std::atomic<bool> FusedEntryGloballyRevoked {false};
+// Lock-free pre-filter for non-executable fused GOT pages (`.rdata` / `.data`) so
+// NotifyMemoryProtect / FlushInstructionCache fast paths catch protection changes on
+// non-executable GOT slots without taking ThreadCreationMutex on unrelated heap/stack ranges.
+std::array<std::atomic<uint64_t>, 4> FusedNonExecPageBloom {};
+std::atomic<size_t> FusedNonExecPageCount {0};
+
+uint32_t FusedPageBloomBit(uint64_t Page) {
+  const uint64_t H = (Page >> 12) ^ (Page >> 20);
+  return static_cast<uint32_t>(H & 255U);
+}
+
+bool MayOverlapFusedNonExecPages(uint64_t Address, uint64_t Size) {
+  if (FusedEntryGloballyRevoked.load(std::memory_order_acquire) || FusedNonExecPageCount.load(std::memory_order_acquire) == 0 || Size == 0) {
+    return false;
+  }
+  const PageInterval Range = PageIntervalFor(Address, Size);
+  if (Range.End <= Range.Start) {
+    return false;
+  }
+  if ((Range.End - Range.Start) > 64ULL * FEXCore::Utils::FEX_PAGE_SIZE) {
+    return true;
+  }
+  for (uint64_t Page = Range.Start; Page < Range.End; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+    const uint32_t Bit = FusedPageBloomBit(Page);
+    if ((FusedNonExecPageBloom[Bit >> 6].load(std::memory_order_acquire) & (1ULL << (Bit & 63U))) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // Verifies via fault-safe guest reads that `SlotAddr` is the PE32+ CHPE
 // `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_ret` slot of the image at `ImageBase`.
@@ -581,9 +611,11 @@ void ApplyFusedEntryPointersToThread(FEXCore::Core::InternalThreadState* Thread)
   }
 }
 
+bool IsPageExecuteRead(uintptr_t Addr, size_t* AvailRegionBytes = nullptr);
+
 bool TryTrackFusedEntryPagesLocked(uint64_t AllocBase, uint64_t NativeECAddr, uint64_t EntryThunk, uint32_t VerifiedBytes,
                                    uint64_t GotSlotAddress, uint32_t GotProt) {
-  if (FusedEntryGloballyRevoked.load(std::memory_order_acquire)) {
+  if (RetToEntryFastReturnEnabled == 0 || FusedEntryGloballyRevoked.load(std::memory_order_acquire)) {
     return false;
   }
 
@@ -644,11 +676,39 @@ bool TryTrackFusedEntryPagesLocked(uint64_t AllocBase, uint64_t NativeECAddr, ui
   if (FusedTrackedPageCount + InsertCount > MAX_FUSED_TRACKED_PAGES) {
     return false;
   }
+
+  // Re-verify newly tracked pages under ThreadCreationMutex so a VirtualProtect that completed
+  // before we acquired the lock (while these pages were not yet in FusedTrackedPages) cannot slip by.
+  if (InsertCount > 0) {
+    size_t ThunkAvailBytes = 0;
+    MEMORY_BASIC_INFORMATION GotInfo {};
+    uint64_t GotTarget {};
+    if (!IsPageExecuteRead(NativeECAddr - 4) || !IsPageExecuteRead(EntryThunk, &ThunkAvailBytes) || ThunkAvailBytes < VerifiedBytes ||
+        !::VirtualQuery(reinterpret_cast<LPCVOID>(GotSlotAddress), &GotInfo, sizeof(GotInfo)) || GotInfo.State != MEM_COMMIT ||
+        GotInfo.Type != MEM_IMAGE || reinterpret_cast<uint64_t>(GotInfo.AllocationBase) != AllocBase || GotInfo.Protect != GotProt ||
+        FEXCore::FaultSafeGuestRead::CopyGuestBytes(&GotTarget, reinterpret_cast<const void*>(GotSlotAddress), sizeof(GotTarget)) != sizeof(GotTarget) ||
+        GotTarget != reinterpret_cast<uint64_t>(&RetToEntryThunk)) {
+      return false;
+    }
+  }
+
   for (size_t i = 0; i < PromoteCount; ++i) {
-    FusedTrackedPages[ToPromote[i]].ExpectedProt = PAGE_READWRITE;
+    auto& Entry = FusedTrackedPages[ToPromote[i]];
+    const bool WasExec = (Entry.ExpectedProt == PAGE_EXECUTE_READ);
+    Entry.ExpectedProt = PAGE_READWRITE;
+    if (WasExec) {
+      const uint32_t Bit = FusedPageBloomBit(Entry.Page);
+      FusedNonExecPageBloom[Bit >> 6].fetch_or(1ULL << (Bit & 63U), std::memory_order_release);
+      FusedNonExecPageCount.fetch_add(1, std::memory_order_release);
+    }
   }
   for (size_t i = 0; i < InsertCount; ++i) {
     FusedTrackedPages[FusedTrackedPageCount++] = ToInsert[i];
+    if (ToInsert[i].ExpectedProt != PAGE_EXECUTE_READ) {
+      const uint32_t Bit = FusedPageBloomBit(ToInsert[i].Page);
+      FusedNonExecPageBloom[Bit >> 6].fetch_or(1ULL << (Bit & 63U), std::memory_order_release);
+      FusedNonExecPageCount.fetch_add(1, std::memory_order_release);
+    }
   }
   return true;
 }
@@ -665,6 +725,9 @@ void RevokeFusedEntriesInRangeLocked(uint64_t Address, uint64_t Size, uint32_t N
       for (auto& [TID, Thread] : Threads) {
         ApplyFusedEntryPointersToThread(Thread);
       }
+      if (InvalidationTracker) {
+        InvalidationTracker->InvalidateAlignedInterval(Address, Size, false);
+      }
       LogMan::Msg::IFmt("FEX: Revoked ARM64EC fused entry stubs (range {:X}..{:X}, prot {:X})", Range.Start, Range.End, NewProt);
       return;
     }
@@ -678,15 +741,26 @@ void PruneUnmappedArm64ECStateLocked(uint64_t Address, uint64_t Size) {
   const PageInterval Range = PageIntervalFor(Address, Size);
 
   size_t WriteIdx = 0;
+  std::array<uint64_t, 4> NewNonExecBloom {};
+  size_t NewNonExecCount = 0;
   for (size_t i = 0; i < FusedTrackedPageCount; ++i) {
     const auto& Entry = FusedTrackedPages[i];
     const bool PageHit = IntervalsOverlap({Entry.Page, Entry.Page + FEXCore::Utils::FEX_PAGE_SIZE}, Range);
     const bool BaseHit = Entry.AllocBase >= Range.Start && Entry.AllocBase < Range.End;
     if (!PageHit && !BaseHit) {
       FusedTrackedPages[WriteIdx++] = Entry;
+      if (Entry.ExpectedProt != PAGE_EXECUTE_READ) {
+        const uint32_t Bit = FusedPageBloomBit(Entry.Page);
+        NewNonExecBloom[Bit >> 6] |= (1ULL << (Bit & 63U));
+        ++NewNonExecCount;
+      }
     }
   }
   FusedTrackedPageCount = WriteIdx;
+  for (size_t k = 0; k < FusedNonExecPageBloom.size(); ++k) {
+    FusedNonExecPageBloom[k].store(NewNonExecBloom[k], std::memory_order_release);
+  }
+  FusedNonExecPageCount.store(NewNonExecCount, std::memory_order_release);
 
   const size_t LeafCount = FastLeafCount.load(std::memory_order_acquire);
   bool NeedFullCodeDrop = false;
@@ -738,7 +812,7 @@ uint64_t MatchFastQPCNativeECAddr(uint64_t RestoredGuestRIP) {
   return 0;
 }
 
-bool IsPageExecuteRead(uintptr_t Addr, size_t* AvailRegionBytes = nullptr) {
+bool IsPageExecuteRead(uintptr_t Addr, size_t* AvailRegionBytes) {
   MEMORY_BASIC_INFORMATION Info {};
   if (!::VirtualQuery(reinterpret_cast<LPCVOID>(Addr), &Info, sizeof(Info))) {
     return false;
@@ -1209,7 +1283,7 @@ FEXCore::HLE::Arm64ECFastLeafKind TryRegisterAutoDirectLeafLocked(uint64_t Block
   uint64_t RecordedFFS = 0;
   uint64_t RecordedHash = 0;
   size_t FFSAvailBytes = 0;
-  if (IsImagePageExecuteRead(static_cast<uintptr_t>(BlockEntry), &FFSAvailBytes) && FFSAvailBytes >= FastLeafFFSLength) {
+  if (BlockEntry != 0 && IsImagePageExecuteRead(static_cast<uintptr_t>(BlockEntry), &FFSAvailBytes) && FFSAvailBytes >= FastLeafFFSLength) {
     uint8_t FFSBytes[FastLeafFFSLength];
     uint64_t FFSTarget {};
     if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(FFSBytes, reinterpret_cast<const void*>(BlockEntry), FastLeafFFSLength) == FastLeafFFSLength &&
@@ -2304,6 +2378,30 @@ public:
     }
     Result.EntryThunk = EntryThunk;
 
+    const auto Analysis = AnalyzeEntryThunkTarget(BlockEntry, NativeECAddress, EntryThunk, TargetInfo, ThunkInfo,
+                                                  /*TrackIndirectExecPages=*/false);
+    Result.AutoLeafKind = Analysis.AutoLeafKind;
+    Result.FusedKind = Analysis.FusedKind;
+    Result.CrossDllResolved = Analysis.CrossDllResolved;
+    return Result;
+  }
+
+private:
+  struct EntryThunkAnalysis {
+    FEXCore::Arm64ECStandardEntryThunkKind FusedKind {FEXCore::Arm64ECStandardEntryThunkKind::None};
+    FEXCore::HLE::Arm64ECFastLeafKind AutoLeafKind {FEXCore::HLE::Arm64ECFastLeafKind::None};
+    uint32_t AutoLeafBodySize {};
+    uint32_t EntryThunkVerifiedBytes {};
+    uint64_t GotSlotAddress {};
+    bool CrossDllResolved {false};
+    bool LockContended {false};
+  };
+
+  static EntryThunkAnalysis AnalyzeEntryThunkTarget(uint64_t BlockEntry, uint64_t NativeECAddress, uint64_t EntryThunk,
+                                                    const MEMORY_BASIC_INFORMATION& TargetInfo,
+                                                    const MEMORY_BASIC_INFORMATION& ThunkInfo, bool TrackIndirectExecPages) {
+    EntryThunkAnalysis Result {};
+
     const uintptr_t ThunkRegionEnd = reinterpret_cast<uintptr_t>(ThunkInfo.BaseAddress) + ThunkInfo.RegionSize;
     const size_t ThunkAvailBytes = ThunkRegionEnd > EntryThunk ? (ThunkRegionEnd - EntryThunk) : 0;
     constexpr size_t MaxThunkWords = 32;
@@ -2351,6 +2449,14 @@ public:
       return Result;
     }
 
+    const auto EnsureTrackedReadOnlyExec = [](uint64_t Addr) -> bool {
+      if (!InvalidationTracker) {
+        return false;
+      }
+      const auto Range = InvalidationTracker->QueryExecutableRange(Addr);
+      return Range.Size != 0 && !Range.Writable;
+    };
+
     // Step 1: Check lock-free if a 0..4 arg standard integer/void target (directly or through up to
     // 2 bounded `b` / `PAGE_READONLY` IAT tail-jump hops) is a verified pure DAG leaf (zero
     // FP/SP/calls/loops, memory strictly TEB/PC-rel or single-page x0 + [0, 32) with <= 1 write).
@@ -2376,14 +2482,33 @@ public:
       }
     }
 
-    const bool WantAutoLeaf = LeafSafety.Safety != FEXCore::Arm64ECPureLeafSafety::Unsafe;
-    const bool WantFused = RetToEntryFastReturnEnabled != 0 && !FusedEntryGloballyRevoked.load(std::memory_order_acquire);
+    bool WantAutoLeaf = LeafSafety.Safety != FEXCore::Arm64ECPureLeafSafety::Unsafe;
+    if (WantAutoLeaf && TrackIndirectExecPages) {
+      // Caller already ensured NativeECAddress's start page is tracked RX; verify end page if straddling.
+      const uint32_t WrapperBytes =
+        LeafHopChain.HopCount > 0 ? (LeafHopChain.HopSiteBytes[0] ? LeafHopChain.HopSiteBytes[0] : 4U) : LeafSafety.VerifiedBytes;
+      if (WrapperBytes > 1 && (((NativeECAddress + (WrapperBytes - 1)) >> 12) != (NativeECAddress >> 12)) &&
+          !EnsureTrackedReadOnlyExec(NativeECAddress + (WrapperBytes - 1))) {
+        WantAutoLeaf = false;
+      }
+    }
+
+    bool WantFused = RetToEntryFastReturnEnabled != 0 && !FusedEntryGloballyRevoked.load(std::memory_order_acquire);
+    if (WantFused && TrackIndirectExecPages) {
+      // Caller already ensured EntryThunk's start page is tracked RX; verify end page if straddling.
+      if (Ver.VerifiedBytes > 1 && (((EntryThunk + (Ver.VerifiedBytes - 1)) >> 12) != (EntryThunk >> 12)) &&
+          !EnsureTrackedReadOnlyExec(EntryThunk + (Ver.VerifiedBytes - 1))) {
+        WantFused = false;
+      }
+    }
+
     if (!WantAutoLeaf && !WantFused) {
       return Result;
     }
 
     std::unique_lock Lock(ThreadCreationMutex, std::defer_lock);
     if (!TryLockThreadCreationMutexFromJIT(Lock)) {
+      Result.LockContended = true;
       if (WantAutoLeaf) {
         Result.AutoLeafKind = FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable;
       }
@@ -2396,6 +2521,7 @@ public:
       if (AutoKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || AutoKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) {
         Result.AutoLeafKind = AutoKind;
         Result.CrossDllResolved = RegisteredCrossDll;
+        Result.AutoLeafBodySize = ::LookupArm64ECFastLeafBodySize(NativeECAddress);
         return Result;
       }
       if (AutoKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
@@ -2406,12 +2532,12 @@ public:
     if (WantFused && TryTrackFusedEntryPagesLocked(reinterpret_cast<uint64_t>(TargetInfo.AllocationBase), NativeECAddress, EntryThunk,
                                                    Ver.VerifiedBytes, Ver.GotSlotAddress, GotInfo.Protect)) {
       Result.FusedKind = Ver.Kind;
+      Result.EntryThunkVerifiedBytes = Ver.VerifiedBytes;
+      Result.GotSlotAddress = Ver.GotSlotAddress;
     }
 
     return Result;
   }
-
-private:
   static uint64_t ResolveValidatedEntryThunk(uint64_t BlockEntry, uint64_t NativeECAddress, MEMORY_BASIC_INFORMATION& TargetInfo,
                                              MEMORY_BASIC_INFORMATION& ThunkInfo) {
     if ((NativeECAddress & 3ULL) != 0 || NativeECAddress < 4 || NativeECAddress >= (1ULL << 47) || !RtlIsEcCode(NativeECAddress)) {
@@ -2570,6 +2696,34 @@ private:
 
     if (!EnsureTrackedReadOnlyExec(EntryThunk)) {
       return {Kind::Uncacheable};
+    }
+
+    // Attempt AutoDirectLeaf promotion (routes through CallRetStack-popping DirectCallECLeaf0/1Arg)
+    // and ExitFunctionECFused promotion (routes through fused `.seh_proc` bridge) for verified
+    // standard integer/void `$ientry_thunk`s (e.g. DX12/COM vtable methods).
+    const auto Analysis = AnalyzeEntryThunkTarget(/*BlockEntry=*/0, NativeECAddress, EntryThunk, TargetInfo, ThunkInfo,
+                                                  /*TrackIndirectExecPages=*/true);
+    if (Analysis.LockContended) {
+      return {Kind::Deferred};
+    }
+    if (Analysis.AutoLeafKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg ||
+        Analysis.AutoLeafKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) {
+      const uint32_t BodySize = Analysis.AutoLeafBodySize ? Analysis.AutoLeafBodySize : 4U;
+      if (BodySize <= 1 || (((NativeECAddress + (BodySize - 1)) >> 12) == (NativeECAddress >> 12)) ||
+          EnsureTrackedReadOnlyExec(NativeECAddress + (BodySize - 1))) {
+        return {Kind::FastLeaf, Analysis.AutoLeafKind, 0, BodySize};
+      }
+    }
+    if (Analysis.FusedKind != FEXCore::Arm64ECStandardEntryThunkKind::None) {
+      return {
+        .Kind = Kind::DirectEntryThunk,
+        .FastLeafKind = FEXCore::HLE::Arm64ECFastLeafKind::None,
+        .EntryThunk = EntryThunk,
+        .NativeBodySize = 4,
+        .FusedKind = Analysis.FusedKind,
+        .EntryThunkVerifiedBytes = Analysis.EntryThunkVerifiedBytes,
+        .GotSlotAddress = Analysis.GotSlotAddress,
+      };
     }
 
     return {Kind::DirectEntryThunk, FEXCore::HLE::Arm64ECFastLeafKind::None, EntryThunk, 4};
@@ -3028,7 +3182,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
   const auto Len = static_cast<uint64_t>(Size);
   auto& Mode = GetFrontendThreadData(ThreadState)->ProtectNotifyMode;
   if (!After) {
-    if (Addr && Len && HasTrackedFastLeafIatOverlap(Addr, Len)) {
+    if (Addr && Len && (HasTrackedFastLeafIatOverlap(Addr, Len) || MayOverlapFusedNonExecPages(Addr, Len))) {
       MemoryNotify.LockExclusive();
       Mode = FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode::Exclusive;
     } else {
@@ -3036,7 +3190,9 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
     }
   } else {
     const bool WasShared = (Mode == FEX::Windows::MemoryNotifyLock<std::recursive_mutex>::Mode::Shared);
+    bool RanOnApply = false;
     MemoryNotify.EndProtect(*InvalidationTracker, Mode, Addr, Len, NewProt, !Status, [&] {
+      RanOnApply = true;
       if (NewProt == PAGE_EXECUTE_READ) {
         ReviveArm64ECFastLeavesInRangeLocked(Addr, Len);
       } else {
@@ -3044,12 +3200,21 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
       }
       RevokeFusedEntriesInRangeLocked(Addr, Len, NewProt);
     });
-    if (WasShared && !Status && Addr && Len && HasTrackedFastLeafIatOverlap(Addr, Len)) {
-      std::scoped_lock Lock(ThreadCreationMutex);
-      if (NewProt == PAGE_EXECUTE_READ) {
-        ReviveArm64ECFastLeavesInRangeLocked(Addr, Len);
-      } else {
-        RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
+    if (!Status && Addr && Len) {
+      const bool IatHit = WasShared && HasTrackedFastLeafIatOverlap(Addr, Len);
+      const bool FusedHit = !RanOnApply && MayOverlapFusedNonExecPages(Addr, Len);
+      if (IatHit || FusedHit) {
+        std::scoped_lock Lock(ThreadCreationMutex);
+        if (IatHit) {
+          if (NewProt == PAGE_EXECUTE_READ) {
+            ReviveArm64ECFastLeavesInRangeLocked(Addr, Len);
+          } else {
+            RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
+          }
+        }
+        if (FusedHit) {
+          RevokeFusedEntriesInRangeLocked(Addr, Len, NewProt);
+        }
       }
     }
   }
@@ -3094,7 +3259,8 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
   }
   const auto Addr = reinterpret_cast<uint64_t>(Address);
   const auto Len = static_cast<uint64_t>(Size);
-  if (Addr && Len && !InvalidationTracker->IntersectsExecutable(Addr, Len) && !HasTrackedFastLeafIatOverlap(Addr, Len)) {
+  if (Addr && Len && !InvalidationTracker->IntersectsExecutable(Addr, Len) && !HasTrackedFastLeafIatOverlap(Addr, Len) &&
+      !MayOverlapFusedNonExecPages(Addr, Len)) {
     return;
   }
 
@@ -3110,7 +3276,8 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
   }
   const auto Addr = reinterpret_cast<uint64_t>(Address);
   const auto Len = static_cast<uint64_t>(Size);
-  if (Addr && Len && !InvalidationTracker->IntersectsExecutable(Addr, Len) && !HasTrackedFastLeafIatOverlap(Addr, Len)) {
+  if (Addr && Len && !InvalidationTracker->IntersectsExecutable(Addr, Len) && !HasTrackedFastLeafIatOverlap(Addr, Len) &&
+      !MayOverlapFusedNonExecPages(Addr, Len)) {
     return;
   }
 
@@ -3126,7 +3293,8 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
   }
   const auto Addr = reinterpret_cast<uint64_t>(Address);
   const auto Len = static_cast<uint64_t>(Size);
-  if (Addr && Len && !InvalidationTracker->IntersectsExecutable(Addr, Len) && !HasTrackedFastLeafIatOverlap(Addr, Len)) {
+  if (Addr && Len && !InvalidationTracker->IntersectsExecutable(Addr, Len) && !HasTrackedFastLeafIatOverlap(Addr, Len) &&
+      !MayOverlapFusedNonExecPages(Addr, Len)) {
     return;
   }
 
