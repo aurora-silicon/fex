@@ -43,16 +43,18 @@ struct CheckedMutex {
 struct Tracker {
   std::shared_mutex Lock;
   FEXCore::IntervalList<uint64_t> X;
-  bool DEPDisabled = false;
+  FEXCore::IntervalList<uint64_t> Refused;
+  std::atomic<bool> DEPDisabled {false};
   std::atomic<uint64_t> Invalidations {};
   std::atomic<uint64_t> UnlockedUpdates {};
 
   bool IsExecutableProt(uint32_t Prot) const {
-    return Prot >= ExecuteRead || (DEPDisabled && Prot != NoAccess);
+    return Prot >= ExecuteRead || (DEPDisabled.load(std::memory_order_acquire) && Prot != NoAccess);
   }
   bool IntersectsExecutable(uint64_t Address, uint64_t Size) {
     std::shared_lock L(Lock);
-    return X.Intersect({Address, Address + Size});
+    const FEXCore::IntervalList<uint64_t>::Interval Range {Address, Address + Size};
+    return X.Intersect(Range) || Refused.Intersect(Range);
   }
   void HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, uint32_t Prot) {
     UnlockedUpdates += CheckedMutex::Depth == 0;
@@ -63,6 +65,7 @@ struct Tracker {
       } else {
         X.Remove({Address, Address + Size});
       }
+      Refused.Remove({Address, Address + Size});
     }
     ++Invalidations;
   }
@@ -87,6 +90,7 @@ struct Tracker {
     if (Free) {
       std::unique_lock L(Lock);
       X.Remove({Address, Address + Size});
+      Refused.Remove({Address, Address + Size});
     }
     ++Invalidations;
   }
@@ -173,6 +177,28 @@ struct Process {
       T.UnlockedUpdates += CheckedMutex::Depth == 0;
       ++ProtectCallbacks;
     });
+  }
+
+  void SetDEPDisabled(bool Disabled) {
+    // Models WOW64 BTCpuNotifyProcessExecuteFlagsChange: changes to IsExecutableProt must run under LockExclusive.
+    Lock.LockExclusive();
+    T.UnlockedUpdates += CheckedMutex::Depth == 0;
+    {
+      std::scoped_lock KernelLock(K.M);
+      std::unique_lock TrackerLock(T.Lock);
+      T.DEPDisabled.store(Disabled, std::memory_order_release);
+      T.Refused.Clear();
+      for (size_t i = 0; i < PageCount; ++i) {
+        const uint64_t Addr = Base + i * PageSize;
+        if (T.IsExecutableProt(K.Pages[i])) {
+          T.X.Insert({Addr, Addr + PageSize});
+        } else {
+          T.X.Remove({Addr, Addr + PageSize});
+        }
+      }
+    }
+    ++T.Invalidations;
+    Lock.UnlockExclusive();
   }
 
   // Number of pages whose tracked executability differs from the memory's.
@@ -350,5 +376,160 @@ TEST_CASE("MemoryNotifyLock - non-executable section unmap skips exclusive threa
   CHECK(P.ThreadMutex.Acquisitions == 2);
   P.Lock.EndUnmap(P.T, Mode);
   CHECK(P.T.EndUnmaps == 2);
+  CHECK(P.T.UnlockedUpdates == 0);
+}
+
+TEST_CASE("MemoryNotifyLock - concurrent dynamic DEP toggles preserve tracking invariants") {
+  Process P;
+  std::atomic<size_t> MismatchedRounds {};
+
+  for (int Round = 0; Round < 50; ++Round) {
+    std::vector<std::thread> Workers;
+    for (unsigned Seed = 0; Seed < 8; ++Seed) {
+      Workers.emplace_back([&P, Seed, Round] {
+        std::mt19937 Rand(Round * 8 + Seed);
+        for (int i = 0; i < 250; ++i) {
+          const uint64_t Pages = 1 + Rand() % 3;
+          const uint64_t Address = Base + (Rand() % (PageCount - Pages + 1)) * PageSize;
+          const uint32_t Prot = 1 + Rand() % 3;
+          switch (Rand() % 5) {
+          case 0: P.Alloc(Address, Pages * PageSize, Prot); break;
+          case 1: P.Alloc(0, Pages * PageSize, Prot); break;
+          case 2: P.Free(Address, Pages * PageSize); break;
+          case 3: P.Protect(Address, Pages * PageSize, Rand() % 4); break;
+          case 4:
+            if ((Rand() % 8) == 0) {
+              P.SetDEPDisabled((Rand() & 1) != 0);
+            } else {
+              P.Lock.NotifyWritten(P.T, Address, Pages * PageSize);
+            }
+            break;
+          }
+        }
+      });
+    }
+    for (auto& Worker : Workers) {
+      Worker.join();
+    }
+    MismatchedRounds += P.Mismatches() != 0;
+  }
+
+  CHECK(MismatchedRounds == 0);
+  CHECK(P.T.UnlockedUpdates == 0);
+}
+
+TEST_CASE("MemoryNotifyLock - image map LockExclusive orders after in-flight Free EndFree") {
+  Process P;
+  P.Alloc(Base, PageSize, ExecuteRead);
+  REQUIRE(P.T.X.Query(Base).Enclosed);
+
+  std::atomic<bool> KernelFreed {false};
+  std::atomic<bool> ImageMapStarted {false};
+  std::atomic<bool> ImageMapAcquiredLock {false};
+
+  std::thread Freer([&] {
+    P.Lock.BeginFree();
+    P.K.Set(Base, PageSize, NoAccess);
+    KernelFreed.store(true, std::memory_order_release);
+    while (!ImageMapStarted.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    // Give the mapper a window to attempt LockExclusive; it must block until EndFree finishes.
+    for (int i = 0; i < 64; ++i) {
+      std::this_thread::yield();
+    }
+    CHECK_FALSE(ImageMapAcquiredLock.load(std::memory_order_acquire));
+    P.Lock.EndFree(P.T, Base, PageSize, true);
+  });
+
+  std::thread Mapper([&] {
+    while (!KernelFreed.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    // Kernel immediately reuses the freed VA for a newly mapped PE image before BTCpuNotifyMapViewOfSection runs.
+    P.K.Set(Base, PageSize, ExecuteRead);
+    ImageMapStarted.store(true, std::memory_order_release);
+    P.Lock.LockExclusive();
+    ImageMapAcquiredLock.store(true, std::memory_order_release);
+    P.T.HandleMemoryProtectionNotification(Base, PageSize, ExecuteRead);
+    P.Lock.UnlockExclusive();
+  });
+
+  Freer.join();
+  Mapper.join();
+
+  CHECK(P.T.X.Query(Base).Enclosed);
+  CHECK(P.T.UnlockedUpdates == 0);
+  CHECK(P.Mismatches() == 0);
+}
+
+TEST_CASE("MemoryNotifyLock - NotifyWritten dispatches InvalidateDataWriteInterval and works with std::mutex") {
+  struct DataWriteTracker {
+    FEXCore::IntervalList<uint64_t> X;
+    bool DEPDisabled {false};
+    std::atomic<uint64_t> DataWriteInvalidations {};
+    std::atomic<uint64_t> AlignedInvalidations {};
+
+    bool IsExecutableProt(uint32_t Prot) const {
+      return Prot >= ExecuteRead || (DEPDisabled && Prot != NoAccess);
+    }
+    bool IntersectsExecutable(uint64_t Address, uint64_t Size) const {
+      return X.Intersect({Address, Address + Size});
+    }
+    void InvalidateDataWriteInterval(uint64_t, uint64_t) {
+      ++DataWriteInvalidations;
+    }
+    void InvalidateAlignedInterval(uint64_t, uint64_t, bool) {
+      ++AlignedInvalidations;
+    }
+  };
+
+  std::mutex PlainThreadMutex;
+  FEX::Windows::MemoryNotifyLock<std::mutex> Lock {PlainThreadMutex};
+  DataWriteTracker T;
+
+  // Non-executable write is a no-op.
+  Lock.NotifyWritten(T, Base, PageSize);
+  CHECK(T.DataWriteInvalidations == 0);
+  CHECK(T.AlignedInvalidations == 0);
+
+  // Executable write uses InvalidateDataWriteInterval instead of InvalidateAlignedInterval.
+  T.X.Insert({Base, Base + PageSize});
+  Lock.NotifyWritten(T, Base, 64);
+  CHECK(T.DataWriteInvalidations == 1);
+  CHECK(T.AlignedInvalidations == 0);
+}
+
+TEST_CASE("MemoryNotifyLock - RefusedIntervals forces invalidation on non-exec free, alloc, protect, and unmap") {
+  Process P;
+
+  // Freeing a non-executable page with a RefusedIntervals entry (cached NoExec block) takes ThreadMutex and drops it.
+  P.T.Refused.Insert({Base, Base + PageSize});
+  P.Free(Base, PageSize);
+  CHECK_FALSE(P.T.Refused.Intersect({Base, Base + PageSize}));
+  CHECK(P.ThreadMutex.Acquisitions == 1);
+  CHECK(P.T.Invalidations == 1);
+
+  // Protecting a non-executable page with a RefusedIntervals entry stays exclusive and drops it.
+  P.K.Set(Base, PageSize, ReadWrite);
+  P.T.Refused.Insert({Base, Base + PageSize});
+  P.Protect(Base, PageSize, ReadWrite);
+  CHECK_FALSE(P.T.Refused.Intersect({Base, Base + PageSize}));
+  CHECK(P.ThreadMutex.Acquisitions == 2);
+  CHECK(P.T.Invalidations == 2);
+
+  // Unmapping a non-executable section overlapping RefusedIntervals upgrades to exclusive.
+  P.T.Refused.Insert({Base, Base + PageSize});
+  P.T.QueryContainingSectionResult = {Base, PageSize, false};
+  uint64_t ExclusiveUnmaps = 0;
+  const auto Mode = P.Lock.BeginUnmap(P.T, Base, [&] {
+    CHECK(CheckedMutex::Depth > 0);
+    P.T.Refused.Remove({Base, Base + PageSize});
+    ++ExclusiveUnmaps;
+  });
+  CHECK(Mode == decltype(P.Lock)::Mode::Exclusive);
+  CHECK(ExclusiveUnmaps == 1);
+  P.Lock.EndUnmap(P.T, Mode);
+  CHECK_FALSE(P.T.Refused.Intersect({Base, Base + PageSize}));
   CHECK(P.T.UnlockedUpdates == 0);
 }
