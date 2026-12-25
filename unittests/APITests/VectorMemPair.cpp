@@ -138,8 +138,8 @@ void AppendMovGpr64ToMem(fextl::vector<uint8_t>& Out, uint8_t BaseReg, int32_t D
 QMemCounts CountQMemInsns(const FEXCore::CPU::CPUBackend::CompiledCode& Code, uint64_t GuestRIP) {
   QMemCounts Res {};
   for (const uint32_t W : InstructionsUntilExit(Code, GuestRIP)) {
-    if ((W & 0xFFC00000U) == 0xAD400000U) {
-      ++Res.LdpQ; // ldp qT1, qT2, [Xn, #simm7*16]
+    if ((W & 0xFFC00000U) == 0xAD400000U || (W & 0xFFC00000U) == 0xACC00000U) {
+      ++Res.LdpQ; // ldp qT1, qT2, [Xn, #simm7*16] / ldp qT1, qT2, [Xn], #simm7*16
     } else if ((W & 0xFFC00000U) == 0xAD000000U) {
       ++Res.StpQ; // stp qT1, qT2, [Xn, #simm7*16]
     } else if ((W & 0xFFE00C00U) == 0x3CC00000U || (W & 0xFFC00000U) == 0x3DC00000U) {
@@ -212,7 +212,7 @@ struct VectorMemPairEnv {
   static constexpr size_t TotalMemSize = PageSize * 4; // Page0: code, Page1-2: data buffer, Page3: stack
   static constexpr uint64_t SentinelStopRIP = 0x0000'7FFF'DEAD'0000ULL;
 
-  explicit VectorMemPairEnv(bool EnableVectorTSO = false) {
+  explicit VectorMemPairEnv(bool EnableVectorTSO = false, bool SlowVectorPairLoads = false) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -230,6 +230,7 @@ struct VectorMemPairEnv {
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
+    HostFeatures.HasSlowVectorPairLoads = SlowVectorPairLoads;
     // Target 128-bit ASIMD + AVX128 (matching Apple Silicon M4 Max / ARM64EC without SVE256).
     HostFeatures.ProcessFeatures.SupportsSVE128 = false;
     HostFeatures.ProcessFeatures.SupportsSVE256 = false;
@@ -443,6 +444,50 @@ TEST_CASE("VectorMemPair - Ascending RSP xmm accesses pair into ldp/stp q; desce
       CHECK(Env.Thread->CurrentFrame->State.xmm.sse.data[i][1] == ExpectedHi[i]);
     }
 #endif
+  }
+}
+
+TEST_CASE("VectorMemPair - The loop of rep movsb uses ldp q") {
+  VectorMemPairEnv Env;
+  const fextl::vector<uint8_t> Code {0xF3, 0xA4, 0xC3}; // rep movsb; ret
+  CHECK(Env.CompileAndCount(Code).LdpQ > 0);
+}
+
+TEST_CASE("VectorMemPair - CPUs with slow ldp q get two loads") {
+  VectorMemPairEnv Env {/*EnableVectorTSO=*/false, /*SlowVectorPairLoads=*/true};
+
+  SECTION("Two xmm loads from the stack") {
+    fextl::vector<uint8_t> Code;
+    AppendMovupsMemToXmm(Code, 0, /*rsp=*/4, 32);
+    AppendMovupsMemToXmm(Code, 1, /*rsp=*/4, 48);
+    Code.push_back(0xC3); // ret
+
+    const auto Counts = Env.CompileAndCount(Code);
+    CHECK(Counts.LdpQ == 0);
+    CHECK(Counts.SingleLoadQ == 2);
+  }
+
+  SECTION("One ymm load") {
+    for (const int32_t Offset : {-1024, -256, -16, 0, 1008}) {
+      CAPTURE(Offset);
+      // vmovups ymm0, [rdi + Offset]; ret
+      fextl::vector<uint8_t> Code {0xC5, 0xFC, 0x10, 0x87};
+      for (int i = 0; i < 4; ++i) {
+        Code.push_back(static_cast<uint8_t>(static_cast<uint32_t>(Offset) >> (i * 8)));
+      }
+      Code.push_back(0xC3);
+
+      const auto Counts = Env.CompileAndCount(Code);
+      CHECK(Counts.LdpQ == 0);
+      CHECK(Counts.SingleLoadQ == 2);
+    }
+  }
+
+  SECTION("The loop of rep movsb") {
+    const fextl::vector<uint8_t> Code {0xF3, 0xA4, 0xC3}; // rep movsb; ret
+    const auto Counts = Env.CompileAndCount(Code);
+    CHECK(Counts.LdpQ == 0);
+    CHECK(Counts.SingleLoadQ > 0);
   }
 }
 

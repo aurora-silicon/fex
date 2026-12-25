@@ -3,6 +3,9 @@
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/WritePriorityMutex.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -284,4 +287,182 @@ TEST_CASE("WritePriorityMutex - UnlockSharedNoFPNeedsWake defers writer wakeup c
 
   Writer.join();
   CHECK(WriterAcquired.load(std::memory_order_acquire));
+}
+
+TEST_CASE("WritePriorityMutex - TryLockSharedNoFP deferred wake stress under concurrent readers and writers") {
+  FEXCore::Utils::WritePriorityMutex::Mutex Mutex;
+  std::atomic<int> ActiveReaders {0};
+  std::atomic<int> ActiveWriters {0};
+  std::atomic<uint64_t> Violations {0};
+  std::atomic<uint64_t> SharedData {0};
+  std::atomic<uint64_t> DeferredUndoWakes {0};
+  std::atomic<bool> Start {false};
+
+  constexpr unsigned NumReaders = 6;
+  constexpr unsigned NumWriters = 2;
+  constexpr uint64_t ReaderIters = 25000;
+  constexpr uint64_t WriterIters = 2500;
+
+  std::vector<std::thread> Threads;
+  for (unsigned r = 0; r < NumReaders; ++r) {
+    Threads.emplace_back([&, r] {
+      while (!Start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (uint64_t i = 0; i < ReaderIters; ++i) {
+        if ((i + r) % 2 == 0) {
+          bool WakeOnUndo = false;
+          if (Mutex.TryLockSharedNoFP(&WakeOnUndo)) {
+            ActiveReaders.fetch_add(1, std::memory_order_acq_rel);
+            if (ActiveWriters.load(std::memory_order_acquire) != 0) {
+              Violations.fetch_add(1, std::memory_order_relaxed);
+            }
+            (void)SharedData.load(std::memory_order_relaxed);
+            ActiveReaders.fetch_sub(1, std::memory_order_acq_rel);
+            if (Mutex.UnlockSharedNoFPNeedsWake()) {
+              Mutex.WakeWriterAfterNoFP();
+            }
+          } else if (WakeOnUndo) {
+            DeferredUndoWakes.fetch_add(1, std::memory_order_relaxed);
+            Mutex.WakeWriterAfterNoFP();
+          }
+        } else if (Mutex.try_lock_shared()) {
+          ActiveReaders.fetch_add(1, std::memory_order_acq_rel);
+          if (ActiveWriters.load(std::memory_order_acquire) != 0) {
+            Violations.fetch_add(1, std::memory_order_relaxed);
+          }
+          (void)SharedData.load(std::memory_order_relaxed);
+          ActiveReaders.fetch_sub(1, std::memory_order_acq_rel);
+          Mutex.unlock_shared();
+        } else {
+          Mutex.lock_shared();
+          ActiveReaders.fetch_add(1, std::memory_order_acq_rel);
+          if (ActiveWriters.load(std::memory_order_acquire) != 0) {
+            Violations.fetch_add(1, std::memory_order_relaxed);
+          }
+          (void)SharedData.load(std::memory_order_relaxed);
+          ActiveReaders.fetch_sub(1, std::memory_order_acq_rel);
+          Mutex.unlock_shared();
+        }
+      }
+    });
+  }
+
+  for (unsigned w = 0; w < NumWriters; ++w) {
+    Threads.emplace_back([&] {
+      while (!Start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (uint64_t i = 0; i < WriterIters; ++i) {
+        Mutex.lock();
+        const int PrevWriters = ActiveWriters.fetch_add(1, std::memory_order_acq_rel);
+        if (PrevWriters != 0 || ActiveReaders.load(std::memory_order_acquire) != 0) {
+          Violations.fetch_add(1, std::memory_order_relaxed);
+        }
+        SharedData.fetch_add(1, std::memory_order_relaxed);
+        ActiveWriters.fetch_sub(1, std::memory_order_acq_rel);
+        Mutex.unlock();
+      }
+    });
+  }
+
+  Start.store(true, std::memory_order_release);
+  for (auto& Thread : Threads) {
+    Thread.join();
+  }
+
+  CHECK(Violations.load() == 0);
+  CHECK(SharedData.load() == NumWriters * WriterIters);
+  CHECK(ActiveReaders.load() == 0);
+  CHECK(ActiveWriters.load() == 0);
+}
+
+TEST_CASE("LookupCache - TryFindBlockNoFP validates inline and multi-page blocks without leaking lock") {
+  class DummySignalDelegator final : public FEXCore::SignalDelegator {};
+  class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
+  public:
+    void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
+    FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
+      return {0, 0, false};
+    }
+    std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+      return std::nullopt;
+    }
+  };
+
+  FEXCore::Config::Shutdown();
+  FEXCore::Config::Initialize();
+  FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
+  FEXCore::Config::ReloadMetaLayer();
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "0");
+
+  DummySignalDelegator SignalDelegation;
+  DummySyscallHandler SyscallHandler;
+  auto Ctx = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures(true));
+  Ctx->SetSignalDelegator(&SignalDelegation);
+  Ctx->SetSyscallHandler(&SyscallHandler);
+  REQUIRE(Ctx->InitCore());
+
+  auto* Thread = Ctx->CreateThread();
+  REQUIRE(Thread != nullptr);
+  auto& Cache = *Thread->LookupCache;
+  auto& Map = *Cache.Shared;
+
+  // Register a 2-page block (<= 4 inline copy fast path) and a 5-page block (> 4 overflow path).
+  const std::array<uint64_t, 2> SmallPages {0x400000, 0x401000};
+  const std::array<uint64_t, 5> LargePages {0x500000, 0x501000, 0x502000, 0x503000, 0x504000};
+  constexpr uint64_t SmallGuest = 0x400010;
+  constexpr uint64_t SmallHost = 0x7000'1000;
+  constexpr uint64_t LargeGuest = 0x500020;
+  constexpr uint64_t LargeHost = 0x7000'2000;
+
+  {
+    auto WriteLk = Map.AcquireWriteLock();
+    Map.AddBlockMapping(SmallGuest, SmallPages, reinterpret_cast<void*>(SmallHost), WriteLk, SmallHost);
+    Map.AddBlockMapping(LargeGuest, LargePages, reinterpret_cast<void*>(LargeHost), WriteLk, LargeHost);
+  }
+
+  // First-time blocks not yet in thread-local CachedCodePages must return 0 (no heap alloc in NoFP)
+  // and must release Map.Lock cleanly.
+  bool WakeLock = false;
+  CHECK(Cache.LookupL1(SmallGuest) == 0);
+  CHECK(Cache.TryFindBlockNoFP(Thread, SmallGuest, &WakeLock) == 0);
+  CHECK_FALSE(WakeLock);
+  CHECK(Cache.TryFindBlockNoFP(Thread, LargeGuest, &WakeLock) == 0);
+  CHECK_FALSE(WakeLock);
+
+  // Verify Map.Lock is not leaked by acquiring exclusive write lock.
+  {
+    auto WriteLk = Map.AcquireWriteLock();
+  }
+
+  // Populate thread-local CachedCodePages via FindBlock, then clear L1 and test TryFindBlockNoFP L3 hit + L1 refill.
+  CHECK(Cache.FindBlock(Thread, SmallGuest) == SmallHost);
+  CHECK(Cache.FindBlock(Thread, LargeGuest) == LargeHost);
+  CHECK(Cache.LookupL1(SmallGuest) == SmallHost);
+  CHECK(Cache.LookupL1(LargeGuest) == LargeHost);
+
+  const size_t NumL1Sets = Cache.GetScaledL1PointerMask() / sizeof(FEXCore::LookupCache::L1Set) + 1;
+  FEXCore::LookupCache::ClearL1Table(reinterpret_cast<FEXCore::LookupCache::L1Set*>(Cache.GetL1Pointer()), NumL1Sets);
+  CHECK(Cache.LookupL1(SmallGuest) == 0);
+  CHECK(Cache.LookupL1(LargeGuest) == 0);
+
+  CHECK(Cache.TryFindBlockNoFP(Thread, SmallGuest, &WakeLock) == SmallHost);
+  CHECK_FALSE(WakeLock);
+  CHECK(Cache.LookupL1(SmallGuest) == SmallHost);
+
+  CHECK(Cache.TryFindBlockNoFP(Thread, LargeGuest, &WakeLock) == LargeHost);
+  CHECK_FALSE(WakeLock);
+  CHECK(Cache.LookupL1(LargeGuest) == LargeHost);
+
+  // Verify Map.Lock is cleanly unlocked after both inline and >4-page hits.
+  {
+    auto WriteLk = Map.AcquireWriteLock();
+  }
+
+  Ctx->DestroyThread(Thread);
+  Ctx.reset();
+  FEXCore::Config::Shutdown();
 }

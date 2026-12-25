@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
 
+#include "Utils/Allocator.h"
 #include "Utils/Allocator/HostAllocator.h"
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
@@ -9,6 +10,7 @@
 #include <FEXCore/Utils/TypeDefines.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -311,4 +313,127 @@ TEST_CASE("Allocator - uses a large region in parts") {
 
   Alloc::OSAllocator::ReleaseAllocatorWorkaround(std::move(Allocator));
   REQUIRE(munmap(Region, RegionSize) == 0);
+}
+
+TEST_CASE("Allocator - VirtualDontNeed clears locked memory") {
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  auto* const Memory = static_cast<uint8_t*>(::mmap(nullptr, PageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Memory != MAP_FAILED);
+
+  auto* const Page = Memory + PageSize;
+  if (::mlock(Page, PageSize) != 0) {
+    ::munmap(Memory, PageSize * 3);
+    SKIP("Not allowed to lock memory");
+  }
+  REQUIRE(::madvise(Page, PageSize, MADV_DONTNEED) == -1);
+  const bool KeepsLock = ::madvise(Page, PageSize, MADV_DONTNEED_LOCKED) == 0;
+
+  memset(Memory, 0xCC, PageSize * 3);
+  FEXCore::Allocator::VirtualDontNeed(Page, PageSize);
+  CHECK(std::all_of(Page, Page + PageSize, [](uint8_t Byte) { return Byte == 0; }));
+  CHECK(Page[-1] == 0xCC);
+  CHECK(Page[PageSize] == 0xCC);
+  if (KeepsLock) {
+    // It stays locked, like the guest asked for.
+    CHECK(::madvise(Page, PageSize, MADV_DONTNEED) == -1);
+  }
+
+  ::munmap(Memory, PageSize * 3);
+}
+
+TEST_CASE("Allocator - VirtualDontNeed without an address leaves low memory alone") {
+  // A thread without a call-return stack, and a guest with something at 1 MB
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  auto* const Low = reinterpret_cast<uint8_t*>(1024 * 1024);
+  auto* const Memory = ::mmap(Low, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (Memory != Low) {
+    if (Memory != MAP_FAILED) {
+      ::munmap(Memory, PageSize);
+    }
+    SKIP("Can't map this address");
+  }
+  *Low = 0xCC;
+  FEXCore::Allocator::VirtualDontNeed(nullptr, 4 * 1024 * 1024);
+  CHECK(*Low == 0xCC);
+  ::munmap(Memory, PageSize);
+}
+
+TEST_CASE("Allocator - VirtualDontNeed ignores memory that isn't mapped") {
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  auto* const Memory = static_cast<uint8_t*>(::mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Memory != MAP_FAILED);
+  REQUIRE(::munmap(Memory, PageSize) == 0);
+  FEXCore::Allocator::VirtualDontNeed(Memory, PageSize);
+}
+
+TEST_CASE("Allocator - gives back a locked page that was only used at its start") {
+  // Blocks of this size come from pages of 4 MB, and only the part of a page that has been in use is writable. Before Linux 5.18, the
+  // kernel can't clear locked memory. Writing zeros to all of the page would crash.
+  constexpr size_t BlockSize = 40 * 1024, AllocatorPageSize = 4 * 1024 * 1024;
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  FEXCore::Allocator::InitializeAllocator(PageSize);
+
+  auto* Block = static_cast<uint8_t*>(FEXCore::Allocator::malloc(BlockSize));
+  REQUIRE(Block != nullptr);
+  memset(Block, 0xCC, BlockSize);
+  // The first host page is never given back.
+  auto* const LockedPage = reinterpret_cast<uint8_t*>(FEXCore::AlignDown(reinterpret_cast<uintptr_t>(Block), AllocatorPageSize)) + PageSize;
+  const bool Locked = ::mlock(LockedPage, PageSize) == 0;
+  FEXCore::Allocator::free(Block);
+
+  Block = static_cast<uint8_t*>(FEXCore::Allocator::malloc(BlockSize));
+  REQUIRE(Block != nullptr);
+  memset(Block, 0xCC, BlockSize);
+  ::munlock(LockedPage, PageSize);
+  FEXCore::Allocator::free(Block);
+  if (!Locked) {
+    SKIP("Not allowed to lock memory");
+  }
+}
+
+TEST_CASE("Allocator - calloc clears memory that was locked when it was freed") {
+  // calloc always clears larger blocks. These come from pages of 64 KB, and the allocator gives back each page that gets empty, except for
+  // its first host page.
+  constexpr size_t NumBlocks = 240, BlockSize = 4096, AllocatorPageSize = 64 * 1024;
+  const size_t PageSize = sysconf(_SC_PAGESIZE);
+  if (PageSize >= AllocatorPageSize) {
+    SKIP("Nothing of such a page is given back");
+  }
+  // Like at the start of FEX. Without this, rpmalloc gives memory back with a function of its own.
+  FEXCore::Allocator::InitializeAllocator(PageSize);
+  std::array<uint8_t*, NumBlocks> Blocks {};
+  // The first part of the allocator's page that it gives back. The kernel stops there, so all behind it stays as it is.
+  const auto LockedPage = [&](uint8_t* Block) {
+    return reinterpret_cast<uint8_t*>(FEXCore::AlignDown(reinterpret_cast<uintptr_t>(Block), AllocatorPageSize)) + PageSize;
+  };
+
+  size_t NumLocked = 0;
+  for (auto& Block : Blocks) {
+    Block = static_cast<uint8_t*>(FEXCore::Allocator::malloc(BlockSize));
+    REQUIRE(Block != nullptr);
+    memset(Block, 0xCC, BlockSize);
+    NumLocked += ::mlock(LockedPage(Block), PageSize) == 0;
+  }
+  const auto Locked = Blocks;
+  for (auto* Block : Blocks) {
+    FEXCore::Allocator::free(Block);
+  }
+
+  size_t NumDirty = 0;
+  for (auto& Block : Blocks) {
+    Block = static_cast<uint8_t*>(FEXCore::Allocator::calloc(1, BlockSize));
+    REQUIRE(Block != nullptr);
+    NumDirty += !std::all_of(Block, Block + BlockSize, [](uint8_t Byte) { return Byte == 0; });
+  }
+  CHECK(NumDirty == 0);
+
+  for (auto* Block : Locked) {
+    ::munlock(LockedPage(Block), PageSize);
+  }
+  for (auto* Block : Blocks) {
+    FEXCore::Allocator::free(Block);
+  }
+  if (NumLocked != NumBlocks) {
+    SKIP("Not allowed to lock that much memory");
+  }
 }

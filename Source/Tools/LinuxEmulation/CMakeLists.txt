@@ -21,6 +21,7 @@ add_library(LinuxEmulation STATIC
   LinuxSyscalls/SyscallsVMATracking.cpp
   LinuxSyscalls/ThreadManager.cpp
   LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+  LinuxSyscalls/SignalDelegator/UnalignedAccess.cpp
   LinuxSyscalls/Utils/Threads.cpp
   LinuxSyscalls/x32/Syscalls.cpp
   LinuxSyscalls/x32/EPoll.cpp

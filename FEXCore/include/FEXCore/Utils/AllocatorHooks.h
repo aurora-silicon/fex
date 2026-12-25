@@ -9,14 +9,19 @@
 #include <stdlib.h>
 #include <malloc.h>
 #include <sys/mman.h>
+#ifndef MADV_DONTNEED_LOCKED
+#define MADV_DONTNEED_LOCKED 24
+#endif
 #else
 #define NTDDI_VERSION 0x0A000005
 #include <memoryapi.h>
 #endif
 
 #include <new>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <sys/types.h>
 
 namespace FEXCore::Allocator {
@@ -206,8 +211,34 @@ inline void* VirtualAllocAligned(size_t Size, size_t Alignment, bool Execute = f
 inline void VirtualFree(void* Ptr, size_t Size) {
   FEXCore::Allocator::munmap(Ptr, Size);
 }
+// Clears private anonymous memory and gives it back to the OS. Callers rely on the zeros.
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
-  ::madvise(reinterpret_cast<void*>(Ptr), Size, MADV_DONTNEED);
+  // Threads that no frontend has created have no call-return stack. The kernel would skip the part without a mapping, and then clear what
+  // the guest has at a low address.
+  if (!Ptr) {
+    return;
+  }
+
+  if (::madvise(Ptr, Size, MADV_DONTNEED) == 0) [[likely]] {
+    return;
+  }
+
+  // Only locked memory gives EINVAL. ENOMEM means that some of the range isn't mapped. The rest is cleared then.
+  if (errno != EINVAL) {
+    return;
+  }
+
+  // If the guest has called mlockall, FEX's memory is locked too, and MADV_DONTNEED fails. This one also clears locked memory, and what the
+  // range gets again later is locked. Only Linux 5.18 and later have it.
+  if (::madvise(Ptr, Size, MADV_DONTNEED_LOCKED) == 0) {
+    return;
+  }
+
+  // On older kernels, the memory loses its lock. Writing zeros instead is the last resort. Other threads can read the range meanwhile, and
+  // could find an entry of which only one half is cleared. And it's a crash if a part isn't writable, as in the lookup tables.
+  if (::munlock(Ptr, Size) != 0 || ::madvise(Ptr, Size, MADV_DONTNEED) != 0) {
+    memset(Ptr, 0, Size);
+  }
 }
 inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
   int prot {PROT_NONE};

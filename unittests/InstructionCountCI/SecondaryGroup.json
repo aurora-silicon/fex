@@ -1602,7 +1602,7 @@
       ]
     },
     "fxrstor [rax]": {
-      "ExpectedInstructionCount": 109,
+      "ExpectedInstructionCount": 111,
       "Comment": "GROUP15 0x0F 0xAE /1",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -1692,9 +1692,11 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x21, #22, #3",
         "bfi x0, x1, #22, #2",
-        "msr fpcr, x0",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x58",
         "mov v31.16b, v3.16b",
         "mov v30.16b, v2.16b",
         "mov v29.16b, v15.16b",
@@ -1731,7 +1733,7 @@
       ]
     },
     "ldmxcsr [rax]": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 12,
       "Comment": "GROUP15 0x0F 0xAE /2",
       "ExpectedArm64ASM": [
         "ldr w20, [x4]",
@@ -1741,9 +1743,11 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x21, #22, #3",
         "bfi x0, x1, #22, #2",
-        "msr fpcr, x0"
+        "eor x2, x2, x0",
+        "cbnz x2, #+0xc"
       ]
     },
     "wrfsbase eax": {
@@ -1896,7 +1900,7 @@
       ]
     },
     "xrstor [rax]": {
-      "ExpectedInstructionCount": 184,
+      "ExpectedInstructionCount": 186,
       "Comment": "GROUP15 0x0F 0xAE /5",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -2070,7 +2074,7 @@
         "ldr x20, [x4, #512]",
         "ubfx x20, x20, #1, #2",
         "cbnz x20, #+0x8",
-        "b #+0x30",
+        "b #+0x38",
         "ldr w20, [x4, #24]",
         "and w20, w20, #0xffff",
         "str w20, [x28, #972]",
@@ -2078,9 +2082,11 @@
         "rbit w1, w21",
         "lsr w1, w1, #30",
         "mrs x0, fpcr",
+        "mov x2, x0",
         "bfi x0, x21, #22, #3",
         "bfi x0, x1, #22, #2",
-        "msr fpcr, x0",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x14",
         "b #+0x4",
         "add sp, sp, #0x20 (32)"
       ]

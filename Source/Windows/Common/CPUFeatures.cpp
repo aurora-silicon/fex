@@ -5,6 +5,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
+#include <FEXCore/Utils/WritePriorityMutex.h>
 #include <FEXCore/fextl/fmt.h>
 
 #include <atomic>
@@ -108,6 +109,11 @@ CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum 
   }
 
   CPUFeaturesFromRegistry Features(Key);
+#ifdef ARCHITECTURE_arm64
+  if (Features.Supports(FEX::CPUFeatures::Feature::LSE)) {
+    FEXCore::Utils::WritePriorityMutex::SupportsLSEAtomics = true;
+  }
+#endif
 
   uint64_t CTR = ReadRegU64(Key, "CP 5801");
   uint64_t MIDR = ReadRegU64(Key, "CP 4000");

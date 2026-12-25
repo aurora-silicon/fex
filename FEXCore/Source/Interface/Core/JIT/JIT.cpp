@@ -654,38 +654,113 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   // EmitPendingInterruptFaultCheck sees the exact target RIP rather than a stale earlier RIP.
   Frame->State.rip = GuestRip;
 
+#ifdef ARCHITECTURE_arm64ec
+  if (GuestRip < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(GuestRip)) {
+    // The target was x86 code when this exit was made, and has been replaced by native code. Leave it to the dispatcher, which runs that.
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+#endif
+
   if (TFSet) {
     // If TF is set, the cache must be skipped as different code needs to be generated.
     return Frame->Pointers.DispatcherLoopTop;
-  } else {
-    {
-      // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
-      auto lk_inval =
-        GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+  }
+
+  auto* CTXImpl = static_cast<Context::ContextImpl*>(Thread->CTX);
+  auto* Backend = static_cast<Arm64JITCore*>(Thread->CPUBackend.get());
+  const auto RecordAddress = reinterpret_cast<uintptr_t>(Record);
+
+  // Fast path: keep a single shared hold of CodeInvalidationMutex and GuestToHostMap::Lock
+  // across target lookup and exit linking whenever the target block already exists in L3.
+  {
+    auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(CTXImpl->CodeInvalidationMutex, Thread);
+    const bool CanLink =
+      Backend->IsAddressInCurrentCodeBuffer(RecordAddress) || Thread->CTX->GetCodeCache().IsAddressInMappedCodeBuffer(RecordAddress);
+
+    if (!CanLink) {
       HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip);
-    }
-    if (!HostCode) {
-      // Hold a reference to the code buffer, to avoid linking unmapped code if compilation triggers a recreation.
-      auto CodeBuffer = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
-      HostCode = static_cast<Context::ContextImpl*>(Thread->CTX)->CompileBlock(Frame, GuestRip, 0);
-      if (Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
+      if (HostCode) {
         return HostCode;
       }
+    } else {
+      void* ClearICacheAddr = nullptr;
+      bool NeedsLocalCacheUpdate = false;
+      uint64_t InlineCodePages[4];
+      size_t InlineCodePageCount = 0;
+      fextl::vector<uint64_t> OverflowCodePages;
+
+      {
+        auto* SharedMap = Thread->LookupCache->Shared;
+        auto ReadLk = SharedMap->AcquireReadLock();
+        const auto* Entry = SharedMap->FindBlock(GuestRip, ReadLk);
+        if (Entry && Entry->HostCode) {
+          if (Backend->CurrentCodeBuffer->Retired) {
+            return Frame->Pointers.DispatcherLoopTop;
+          }
+
+          Entry->MarkUsed();
+          HostCode = Entry->HostCode;
+
+          if (!Entry->Counted) {
+            std::lock_guard LinksLk(SharedMap->BlockLinksLock);
+            // The blocks of this generation are being copied into the next one (see ContextImpl::CarrySurvivingBlocks), which needs to know
+            // every link they have. Run the target unlinked; this thread leaves the generation soon.
+            if (!SharedMap->LinksFrozen) {
+              // Patched and recorded under one hold of BlockLinksLock, so that whoever freezes the links knows of every patched exit.
+              const auto Patch = PatchBlockLink(Record, HostCode);
+              SharedMap->AddBlockLinkLocked(GuestRip, Record, Patch.Delinker);
+              ClearICacheAddr = Patch.Address;
+            }
+          }
+
+          if (Thread->LookupCache->LookupL1(GuestRip) != HostCode) {
+            NeedsLocalCacheUpdate = true;
+            const auto Pages = Entry->CodePages();
+            if (Pages.size() <= std::size(InlineCodePages)) {
+              InlineCodePageCount = Pages.size();
+              std::copy(Pages.begin(), Pages.end(), InlineCodePages);
+            } else {
+              OverflowCodePages.assign(Pages.begin(), Pages.end());
+            }
+          }
+        }
+      }
+
+      if (HostCode) {
+        if (NeedsLocalCacheUpdate) {
+          const std::span<const uint64_t> Pages = OverflowCodePages.empty() ? std::span<const uint64_t>(InlineCodePages, InlineCodePageCount) :
+                                                                              std::span<const uint64_t>(OverflowCodePages);
+          Thread->LookupCache->CacheBlockMappingNoLock(GuestRip, Pages, HostCode, false);
+        }
+        if (ClearICacheAddr) {
+          // Flush icache outside BlockLinksLock and GuestToHostMap::Lock while still protected by CodeInvalidationMutex shared.
+          ARMEmitter::Emitter::ClearICache(ClearICacheAddr, 4);
+        }
+        return HostCode;
+      }
+    }
+  }
+
+  // Slow path: target block not yet compiled.
+  // Hold a reference to the code buffer, to avoid linking unmapped code if compilation triggers a recreation.
+  {
+    auto CodeBuffer = Backend->CurrentCodeBuffer;
+    HostCode = CTXImpl->CompileBlock(Frame, GuestRip, 0);
+    if (Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
+      return HostCode;
     }
   }
 
   // Only record links for callsites that live in the generation currently being written to or in a mapped code
   // cache file. A block of an older generation may still execute (e.g. after returning from a signal handler);
   // linking it would store a delinker for a callsite that outlives the generation's lookup data and its memory.
-  const auto RecordAddress = reinterpret_cast<uintptr_t>(Record);
-  if (!static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->IsAddressInCurrentCodeBuffer(RecordAddress) &&
-      !Thread->CTX->GetCodeCache().IsAddressInMappedCodeBuffer(RecordAddress)) {
+  if (!Backend->IsAddressInCurrentCodeBuffer(RecordAddress) && !Thread->CTX->GetCodeCache().IsAddressInMappedCodeBuffer(RecordAddress)) {
     return HostCode;
   }
 
   // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
   // and to prevent concurrent invalidation/retirement (which take CodeInvalidationMutex exclusively).
-  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(CTXImpl->CodeInvalidationMutex, Thread);
 
   void* ClearICacheAddr = nullptr;
   {
@@ -694,13 +769,12 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     auto* SharedMap = Thread->LookupCache->Shared;
     auto ReadLk = SharedMap->AcquireReadLock();
 
-    // CodeInvalidationMutex was dropped since HostCode was looked up. If RetireOldCodeBuffers ran meanwhile, this generation's
+    // CodeInvalidationMutex was dropped during CompileBlock. If RetireOldCodeBuffers ran meanwhile, this generation's
     // links get severed and its blocks copied elsewhere by ReuseRetiredBlock, so a branch patched in now would land
     // at a stale relative target in the copy. If invalidation ran, HostCode is gone. Either way, look the target up again.
     const auto& BlockList = SharedMap->BlockList;
     auto BlockIt = BlockList.find(GuestRip);
-    if (static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() ||
-        BlockIt->second.HostCode != HostCode) {
+    if (Backend->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() || BlockIt->second.HostCode != HostCode) {
       return Frame->Pointers.DispatcherLoopTop;
     }
     // The code of the second step replaces it soon, and is linked then.
@@ -1052,6 +1126,10 @@ void Arm64JITCore::ClearPendingStateBeforeStores() {
   }
 }
 
+Arm64JITCore::PendingOpStub& Arm64JITCore::AddOpStub(OpType Emit, const IR::IROp_Header* IROp, IR::Ref Node) {
+  return PendingOpStubs.emplace_back(PendingOpStub {.Emit = Emit, .IROp = IROp, .Node = Node, .GuestOpcode = DebugData->GuestOpcodes.back()});
+}
+
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF, uint32_t HotCount) {
   FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
@@ -1150,6 +1228,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
+  PendingOpStubs.clear();
   PendingDivideErrorStubs.clear();
   PendingCodeChangedStubs.clear();
   PendingFloatFlagsStubs.clear();
@@ -1523,6 +1602,22 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
   }
 
+  if (!PendingOpStubs.empty()) {
+    const auto LastGuestOpcode = DebugData->GuestOpcodes.back();
+    const auto AddGuestOpcode = [this, DebugData](FEXCore::Core::DebugDataGuestOpcode GuestOpcode) {
+      GuestOpcode.HostEntryOffset = GetCursorAddress<uint8_t*>() - CodeData.BlockBegin;
+      DebugData->GuestOpcodes.push_back(GuestOpcode);
+    };
+    for (auto& Stub : PendingOpStubs) {
+      BindOrRestart(&Stub.ColdLabel);
+      AddGuestOpcode(Stub.GuestOpcode);
+      (this->*Stub.Emit)(Stub.IROp, Stub.Node);
+      b_OrRestart(&Stub.ResumeLabel);
+    }
+    // The code after the stubs keeps the guest instruction that it had without them.
+    AddGuestOpcode(LastGuestOpcode);
+  }
+
   for (auto& Stub : PendingFloatFlagsStubs) {
     BindOrRestart(&Stub.Label);
     EmitFloatFlags(Stub.Cond, Stub.Flags);
@@ -1638,7 +1733,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   //   FEXCore::Utils::vl64 GuestRIPOffset;
   // };
   //
-  // The bits at OffsetToCarryNotInverted and OffsetToPendingState follow.
+  // The bits at OffsetToCarryNotInverted, OffsetToPendingState and OffsetToRoundingInFCW follow.
 
   const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
   auto JITRIPEntriesLocation = JITRIPEntriesBegin;
@@ -1684,6 +1779,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     };
     JITBlockTail.OffsetToCarryNotInverted = StoreBits([](const auto& GuestOpcode) -> bool { return !GuestOpcode.CarryInverted; });
     JITBlockTail.OffsetToPendingState = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.PendingState; });
+    JITBlockTail.OffsetToRoundingInFCW = StoreBits([](const auto& GuestOpcode) -> bool { return GuestOpcode.RoundingInFCW; });
   }
 
   SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);

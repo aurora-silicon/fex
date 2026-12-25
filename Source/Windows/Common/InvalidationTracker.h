@@ -50,6 +50,11 @@ public:
 
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
 
+  // Call this before the program gets an execute fault from a NoExec block. If memory that is executable was mapped there since the
+  // block was compiled, this drops the block and returns true, and the program has to go on at the same address.
+  // NOTE: As for all invalidation, Threads must not change meanwhile.
+  bool HandleStaleExecuteFault(FEXCore::Core::CpuStateFrame* Frame);
+
   // Whether memory with protection Prot is executable to the decoder (any readable memory with DEP disabled).
   bool IsExecutableProt(ULONG Prot);
   // Whether any part of the range is executable to the decoder or was refused to it, and so may have translated code,
@@ -62,6 +67,10 @@ private:
 
   // QueryExecutableRange with IntervalsLock held.
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRangeLocked(uint64_t Address);
+
+  // Whether Address is executable to the decoder. Learns the view around it if nothing has announced that one.
+  // NOTE: Must be called with IntervalsLock held.
+  bool LearnExecutableViewLocked(uint64_t Address);
 
   // Inserts Interval with the protection Prot if that makes it executable, returns false otherwise.
   // NOTE: Must be called with IntervalsLock held.
@@ -98,7 +107,8 @@ private:
   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
   bool DEPDisabled {false};                             // Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
-  // Pages QueryExecutableRange refused, which may hold NoExec blocks until freed. Protected by IntervalsLock
+  // Pages QueryExecutableRange refused. They may hold NoExec blocks until their code is invalidated, also if the page is executable
+  // by now, so only remove a page together with that. Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t> RefusedIntervals;
   // The section an in-flight NtUnmapViewOfSection removes; callers serialise unmaps. Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t>::Interval UnmappingSection {};

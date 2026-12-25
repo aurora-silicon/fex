@@ -7,6 +7,9 @@
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/WinInvalidationHelpers.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Core/SignalDelegator.h>
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include "InvalidationTracker.h"
@@ -108,7 +111,6 @@ bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_
   }
 
   XIntervals.Insert(ProtInterval);
-  RefusedIntervals.Remove(ProtInterval);
   if (EffectiveRWX) {
     LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", ProtInterval.Offset, ProtInterval.End);
     RWXIntervals.Insert(ProtInterval);
@@ -156,6 +158,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     }
 
     if (InsertIfExecutableLocked(ProtInterval, Prot)) {
+      RefusedIntervals.Remove(ProtInterval);
       return true;
     } else if (XIntervals.Intersect(ProtInterval)) {
       XIntervals.Remove(ProtInterval);
@@ -253,7 +256,6 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
       }
 
       XIntervals.Insert(Track.Range);
-      RefusedIntervals.Remove(Track.Range);
       if (HasExec) {
         LastExecutableSectionEnd = std::max(LastExecutableSectionEnd, Track.Range.End);
       }
@@ -402,6 +404,16 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
 }
 
 void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
+  // The decoder protects a page before it reads it, so before it asks whether the page is executable. If this is the first code of a
+  // view, its writable pages have to be learnt now. They would stay unprotected otherwise, and writes to this code go unnoticed.
+  const bool Known = [&]() {
+    std::shared_lock Lock(IntervalsLock);
+    return XIntervals.Query(Address).Enclosed;
+  }();
+  if (!Known) {
+    std::unique_lock Lock(IntervalsLock);
+    LearnExecutableViewLocked(Address);
+  }
   ProtectRWXIntervalsInternal(Address, Size, false);
 }
 
@@ -466,38 +478,71 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
     }
   }
 
+  std::unique_lock Lock(IntervalsLock);
+  if (LearnExecutableViewLocked(Address)) {
+    return QueryExecutableRangeLocked(Address);
+  }
+  // The decoder caches a NoExec block for a refused address. Mapping a view raises no notification to drop it,
+  // so it must be dropped when the memory is freed or unmapped, even on the fast paths for non-executable memory.
+  // If nothing was mapped here, HandleStaleExecuteFault drops it once something is.
+  // EndSectionUnmap drops those of a view that is being unmapped.
+  if (Address < UnmappingSection.Offset || Address >= UnmappingSection.End) {
+    const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+    RefusedIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
+  }
+  return {};
+}
+
+bool InvalidationTracker::HandleStaleExecuteFault(FEXCore::Core::CpuStateFrame* Frame) {
+  auto& Fault = Frame->SynchronousFaultData;
+  if (!Fault.FaultToTopAndGeneratedException || Fault.Signal != FEXCore::Core::FAULT_SIGSEGV || Fault.TrapNo != FEXCore::X86State::X86_TRAPNO_PF) {
+    return false;
+  }
+
+  // The first byte that the decoder was refused, and so in the page that QueryExecutableRange remembered.
+  const auto Page = (Fault.FaultAddress ? Fault.FaultAddress : Frame->State.rip) & FEXCore::Utils::FEX_PAGE_MASK;
+  {
+    // Most of these faults are right, so find that out without stopping the threads that compile.
+    std::unique_lock Lock(IntervalsLock);
+    if (!RefusedIntervals.Query(Page).Enclosed || !LearnExecutableViewLocked(Page)) {
+      return false;
+    }
+  }
+
+  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
+  {
+    // This also makes sure that a block which faults for another reason isn't tried forever.
+    std::unique_lock Lock(IntervalsLock);
+    RefusedIntervals.Remove({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
+  }
+  InvalidateIntervalInternalLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
+  Fault.FaultToTopAndGeneratedException = false;
+  return true;
+}
+
+bool InvalidationTracker::LearnExecutableViewLocked(uint64_t Address) {
+  if (XIntervals.Query(Address).Enclosed) {
+    return true;
+  }
   // Mapping a view of a non-image section raises no protection notification, so an executable view (for example
   // code written through a second, writable view of the same section) is learnt from its page protection here.
+  // So is an image that the program maps itself: Wine only announces those that the loader maps.
   // Query under the lock: a protection change notifies under it after changing the pages, so it can't be lost in between.
   // A view that is being unmapped is still visible here, so it is refused until EndSectionUnmap.
   // A guard page is refused so the decoder never trips the guard itself; the guest's fetch faults instead.
   // Writes through another, non-executable view of the section are not seen by SMC detection.
-  std::unique_lock Lock(IntervalsLock);
-  if (XIntervals.Query(Address).Enclosed) {
-    return QueryExecutableRangeLocked(Address);
-  }
   if (Address >= UnmappingSection.Offset && Address < UnmappingSection.End) {
-    return {};
+    return false;
   }
-  // The decoder caches a NoExec block for a refused address. Mapping a view raises no notification to drop it,
-  // so it must be dropped when the memory is freed or unmapped, even on the fast paths for non-executable memory.
-  const auto Refuse = [&]() -> FEXCore::HLE::ExecutableRangeInfo {
-    const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
-    RefusedIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
-    return {};
-  };
   MEMORY_BASIC_INFORMATION Info;
-  if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info)) || Info.State != MEM_COMMIT || Info.Type != MEM_MAPPED ||
-      (Info.Protect & PAGE_GUARD)) {
-    return Refuse();
+  if (!VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info)) || Info.State != MEM_COMMIT ||
+      (Info.Type != MEM_MAPPED && Info.Type != MEM_IMAGE) || (Info.Protect & PAGE_GUARD)) {
+    return false;
   }
 
   const auto Base = reinterpret_cast<uint64_t>(Info.BaseAddress);
   const auto MappedInterval = FEXCore::WinInvalidation::AlignPageRange(Base, Info.RegionSize);
-  if (MappedInterval.Offset == MappedInterval.End || !InsertIfExecutableLocked(MappedInterval, Info.Protect)) {
-    return Refuse();
-  }
-  return QueryExecutableRangeLocked(Address);
+  return MappedInterval.Offset != MappedInterval.End && InsertIfExecutableLocked(MappedInterval, Info.Protect);
 }
 
 FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocked(uint64_t Address) {

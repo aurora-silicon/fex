@@ -59,9 +59,9 @@ constexpr std::array<DispatchTableEntry, 140> X87F64OpTable = {{
 
   {OPDReg(0xD9, 3) | 0x00, 8, &OpDispatchBuilder::Bind<&OpDispatchBuilder::FST, OpSize::i32Bit>},
 
-  {OPDReg(0xD9, 4) | 0x00, 8, &OpDispatchBuilder::X87LDENVF64},
+  {OPDReg(0xD9, 4) | 0x00, 8, &OpDispatchBuilder::X87LDENV},
 
-  {OPDReg(0xD9, 5) | 0x00, 8, &OpDispatchBuilder::X87FLDCWF64},
+  {OPDReg(0xD9, 5) | 0x00, 8, &OpDispatchBuilder::X87FLDCW},
 
   {OPDReg(0xD9, 6) | 0x00, 8, &OpDispatchBuilder::X87FNSTENV},
 
@@ -333,7 +333,7 @@ constexpr std::array<DispatchTableEntry, 140> X87F80OpTable = {{
 
   {OPDReg(0xD9, 4) | 0x00, 8, &OpDispatchBuilder::X87LDENV},
 
-  {OPDReg(0xD9, 5) | 0x00, 8, &OpDispatchBuilder::X87FLDCW}, // XXX: stubbed FLDCW
+  {OPDReg(0xD9, 5) | 0x00, 8, &OpDispatchBuilder::X87FLDCW},
 
   {OPDReg(0xD9, 6) | 0x00, 8, &OpDispatchBuilder::X87FNSTENV},
 

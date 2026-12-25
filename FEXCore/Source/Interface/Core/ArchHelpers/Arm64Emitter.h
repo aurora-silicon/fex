@@ -79,8 +79,6 @@ constexpr auto VTMP2 = ARMEmitter::VReg::v17;
 // Entry/Exit ABI
 constexpr auto EC_CALL_CHECKER_PC_REG = ARMEmitter::XReg::x9;
 constexpr auto EC_ENTRY_CPUAREA_REG = ARMEmitter::XReg::x17;
-// Nonzero if native code calls guest code, zero if it returns to it.
-constexpr auto EC_ENTRY_IS_CALL_REG = ARMEmitter::XReg::x12;
 
 // Predicate register for X87 SVE Optimization
 constexpr auto SVE_OPT_PRED = ARMEmitter::PReg::p2;
@@ -206,6 +204,12 @@ protected:
   // This isn't technically true because the lower 64-bits of v8..v15 are callee saved
   // We can't guarantee only the lower 64bits are used so flush everything
   static constexpr uint32_t CALLER_FPR_MASK = ~0U;
+
+  // Loads two 128-bit registers from consecutive memory, with LDP or with two LDRs if that is faster.
+  // Takes the offsets of LDP. Clobbers TMP1 if the offset is below -256.
+  void LoadVectorPair(ARMEmitter::VRegister Reg1, ARMEmitter::VRegister Reg2, ARMEmitter::Register Base, int32_t Offset);
+  // The same for post-index: loads from Base, then adds Offset to it.
+  void LoadVectorPairPostIndex(ARMEmitter::VRegister Reg1, ARMEmitter::VRegister Reg2, ARMEmitter::Register Base, int32_t Offset);
 
   // Generic push and pop vector registers.
   void PushVectorRegisters(ARMEmitter::Register TmpReg, bool SVERegs, std::span<const ARMEmitter::VRegister> VRegs);

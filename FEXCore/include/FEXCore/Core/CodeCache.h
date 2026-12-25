@@ -54,6 +54,7 @@ struct ExecutableFileInfo {
   uint64_t FileId = 0;
   fextl::string Filename;
   fextl::robin_map<uint32_t, GuestRelocationType> Relocations;
+  // Size of the file's segments in memory, with zeroed data and gaps. 0 if unknown.
   uint64_t MappedSize = 0;
 };
 

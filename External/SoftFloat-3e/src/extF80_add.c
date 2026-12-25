@@ -51,9 +51,11 @@ extFloat80_t extF80_add( struct softfloat_state *state, extFloat80_t a, extFloat
     uint_fast16_t uiB64;
     uint_fast64_t uiB0;
     bool signB;
+#if ! defined INLINE_LEVEL || (INLINE_LEVEL < 2)
     extFloat80_t
         (*magsFuncPtr)(
             struct softfloat_state *, uint_fast16_t, uint_fast64_t, uint_fast16_t, uint_fast64_t, bool );
+#endif
 
     uA.f = a;
     uiA64 = uA.s.signExp;
@@ -63,8 +65,16 @@ extFloat80_t extF80_add( struct softfloat_state *state, extFloat80_t a, extFloat
     uiB64 = uB.s.signExp;
     uiB0  = uB.s.signif;
     signB = signExtF80UI64( uiB64 );
+#if defined INLINE_LEVEL && (2 <= INLINE_LEVEL)
+    if ( signA == signB ) {
+        return softfloat_addMagsExtF80( state, uiA64, uiA0, uiB64, uiB0, signA );
+    } else {
+        return softfloat_subMagsExtF80( state, uiA64, uiA0, uiB64, uiB0, signA );
+    }
+#else
     magsFuncPtr =
         (signA == signB) ? softfloat_addMagsExtF80 : softfloat_subMagsExtF80;
     return (*magsFuncPtr)( state, uiA64, uiA0, uiB64, uiB0, signA );
+#endif
 }
 
