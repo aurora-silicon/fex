@@ -59,6 +59,10 @@ DLLEXPORT_FUNC(WINBOOL, QueryPerformanceFrequency, (LARGE_INTEGER * lpFrequency)
   return RtlQueryPerformanceFrequency(lpFrequency);
 }
 
+DLLEXPORT_FUNC(WINBOOL, IsProcessorFeaturePresent, (DWORD ProcessorFeature)) {
+  return RtlIsProcessorFeaturePresent(ProcessorFeature);
+}
+
 DLLEXPORT_FUNC(void, GetSystemInfo, (LPSYSTEM_INFO lpSystemInfo)) {
   SYSTEM_BASIC_INFORMATION Info;
 

@@ -17,6 +17,7 @@ $end_info$
 #include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <utility>
@@ -128,6 +129,14 @@ namespace CPU {
       uint32_t OffsetToRoundingInFCW;
     };
 
+    // The lock in the block's tail. ArchHelpers::Arm64::HandleUnalignedAccess holds it while it patches an access and the barrier next
+    // to it, one after the other. Threads can still run a block while it's copied, so that needs the lock as well. Otherwise the copy
+    // could get the new access without its barrier. The copy is locked at first, like the original, and has to be unlocked, too.
+    // Don't wait for it: a thread that holds it may be suspended, or only exist in the process that this one was forked from.
+    [[nodiscard]]
+    static bool TryLockBlock(uint64_t BlockBegin);
+    static void UnlockBlock(uint64_t BlockBegin);
+
     /**
      * @brief Tells this CPUBackend to compile code for the provided IR and DebugData
      *
@@ -190,6 +199,24 @@ namespace CPU {
     [[nodiscard]]
     uintptr_t FindBlockHeader(uintptr_t HostPC) const;
 
+    // Holds the lock in a block's tail for as long as this thread patches an access in the block.
+    // A fork doesn't wait for it, and the child doesn't have the thread that would release it. So the thread notes the block here, for
+    // FreePatchedBlockAfterFork.
+    class PatchLock final {
+    public:
+      PatchLock(CPUBackend& Backend, JITCodeHeader* Block, uintptr_t Access);
+      ~PatchLock();
+      PatchLock(const PatchLock&) = delete;
+      PatchLock& operator=(const PatchLock&) = delete;
+
+    private:
+      CPUBackend& Backend;
+      uint32_t* Futex;
+    };
+
+    // For the threads that a forked child doesn't have: releases the block that the thread was patching, if there is one.
+    void FreePatchedBlockAfterFork();
+
     // Updates the CodeBuffer if needed and returns a reference to the old one.
     // The returned reference should be kept alive carefully to avoid early deletion of resources.
     [[nodiscard]]
@@ -241,6 +268,11 @@ namespace CPU {
 
   private:
     void RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer>);
+
+    // The block that this thread patches, or waits to patch
+    std::atomic<JITCodeHeader*> PatchedBlock {};
+    // The access in it. Only valid as long as there is a block.
+    std::atomic<uintptr_t> PatchedAccess {};
   };
 
 } // namespace CPU

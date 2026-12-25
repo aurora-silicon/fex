@@ -177,3 +177,248 @@ TEST_CASE("LookupCache - 2-way L1 retains colliding pair and invalidates matchin
   CTX.reset();
   FEXCore::Config::Shutdown();
 }
+
+namespace {
+bool L1Contains(const FEXCore::LookupCache& Cache, uint64_t GuestAddr, uint64_t ExpectedHost = 0) {
+  const uint64_t SetMask = Cache.GetScaledL1PointerMask() >> FEXCore::ilog2(sizeof(FEXCore::LookupCache::L1Set));
+  const auto& Set = reinterpret_cast<const FEXCore::LookupCache::L1Set*>(Cache.GetL1Pointer())[FEXCore::LookupCache::HashL1Index(GuestAddr) & SetMask];
+  for (const auto& Way : Set.Ways) {
+    if (Way.GuestCode == GuestAddr && (ExpectedHost == 0 || Way.HostCode == ExpectedHost)) {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
+TEST_CASE("LookupCache - InvalidateCacheRange and InvalidateAllCachedCode do not acquire Shared->Lock") {
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
+  auto CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+  OvercommitHandler Handler;
+  CTX->SetSyscallHandler(&Handler);
+
+  FEXCore::GuestToHostMap Map;
+  auto Cache = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+  Cache->Shared = &Map;
+
+  // Hold Map.Lock exclusively across InvalidateCacheRange and InvalidateAllCachedCode.
+  // Either call acquiring Shared->AcquireWriteLock() would immediately self-deadlock.
+  {
+    auto WLk = Map.AcquireWriteLock();
+
+    CHECK_FALSE(Cache->InvalidateCacheRange(0x10000, 0x1000));
+    CHECK_FALSE(Cache->InvalidateCacheRange(0x10000, 0));
+
+    constexpr uint64_t Base = 0x0100'0000ULL;
+    const auto AddrOf = [&](uint64_t p) { return Base + (p << 12) + ((p & 0x7FU) << 4); };
+    for (uint64_t p = 0; p < 96; ++p) {
+      const uint64_t Page = Base + (p << 12);
+      const uint64_t Addr = AddrOf(p);
+      const std::array<uint64_t, 1> Pages {Page};
+      Cache->AddBlockMapping(Addr, Pages, reinterpret_cast<void*>(0x2000'0000ULL + (p << 8)), WLk);
+    }
+
+    // Single-page miss on an unrelated page
+    CHECK_FALSE(Cache->InvalidateCacheRange(Base + (200ULL << 12), 0x1000));
+
+    // Single-page hit clears only that page
+    CHECK(Cache->InvalidateCacheRange(Base + (10ULL << 12), 0x1000));
+    CHECK_FALSE(L1Contains(*Cache, AddrOf(10)));
+    CHECK(L1Contains(*Cache, AddrOf(11)));
+    CHECK_FALSE(Cache->InvalidateCacheRange(Base + (10ULL << 12), 0x1000));
+
+    // Small multi-page invalidation (<= 16 pages)
+    CHECK(Cache->InvalidateCacheRange(Base + (20ULL << 12), 8 * 0x1000));
+    for (uint64_t p = 20; p < 28; ++p) {
+      CHECK_FALSE(L1Contains(*Cache, AddrOf(p)));
+    }
+    CHECK(L1Contains(*Cache, AddrOf(19)));
+    CHECK(L1Contains(*Cache, AddrOf(28)));
+
+    // Large multi-page invalidation (> 16 pages) plus >64 total erases to exercise Bloom rebuild
+    CHECK(Cache->InvalidateCacheRange(Base + (30ULL << 12), 60 * 0x1000));
+    for (uint64_t p = 30; p < 90; ++p) {
+      CHECK_FALSE(L1Contains(*Cache, AddrOf(p)));
+    }
+    // Surviving pages before and after must still be found and invalidated without false negatives
+    CHECK(L1Contains(*Cache, AddrOf(90)));
+    CHECK(Cache->InvalidateCacheRange(Base + (90ULL << 12), 0x1000));
+    CHECK_FALSE(L1Contains(*Cache, AddrOf(90)));
+
+    // Re-insert a previously erased page and verify Bloom tracks it cleanly
+    const uint64_t ReinsertPage = Base + (10ULL << 12);
+    const std::array<uint64_t, 1> ReinsertPages {ReinsertPage};
+    Cache->AddBlockMapping(ReinsertPage + 0x20, ReinsertPages, reinterpret_cast<void*>(0x3000'0000ULL), WLk);
+    CHECK(L1Contains(*Cache, ReinsertPage + 0x20));
+    CHECK(Cache->InvalidateCacheRange(ReinsertPage, 0x1000));
+    CHECK_FALSE(L1Contains(*Cache, ReinsertPage + 0x20));
+
+    // Overflow-safe length near UINT64_MAX must not wrap
+    CHECK_FALSE(Cache->InvalidateCacheRange(std::numeric_limits<uint64_t>::max() - 0x400, 0x2000));
+
+    // InvalidateAllCachedCode drops remaining L1 entries without acquiring Shared->Lock
+    REQUIRE(L1Contains(*Cache, AddrOf(95)));
+    Cache->InvalidateAllCachedCode();
+    CHECK_FALSE(L1Contains(*Cache, AddrOf(95)));
+
+    // Full-range invalidation clears listed pages cleanly
+    CHECK(Cache->InvalidateCacheRange(0, ~0ULL));
+    CHECK_FALSE(Cache->InvalidateCacheRange(0, ~0ULL));
+  }
+
+  Cache.reset();
+  CTX.reset();
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("LookupCache - MoveToGuestToHostMap cross-page expansion updates Bloom without invalidating iteration") {
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
+  auto CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+  OvercommitHandler Handler;
+  CTX->SetSyscallHandler(&Handler);
+
+  FEXCore::GuestToHostMap OldMap;
+  FEXCore::GuestToHostMap NewMap;
+  auto Cache = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+  Cache->Shared = &OldMap;
+
+  constexpr uint64_t Base = 0x0200'0000ULL;
+  const auto AddrOf = [&](uint64_t i) { return Base + (i << 12) + 0x800 + ((i & 0x3FU) << 4); };
+  // Seed 64 pages in OldMap, then carry them into NewMap with each block expanded to a new second page
+  // (forcing robin_map growth/rehash if cross-page insertion happened mid-iteration).
+  {
+    auto Snap = fextl::make_unique<FEXCore::GuestToHostMap::CarriedSnapshot>();
+    auto OldWLk = OldMap.AcquireWriteLock();
+    auto NewWLk = NewMap.AcquireWriteLock();
+    for (uint64_t i = 0; i < 64; ++i) {
+      const uint64_t PageA = Base + (i << 12);
+      const uint64_t PageB = Base + ((i + 1000) << 12);
+      const uint64_t Addr = AddrOf(i);
+      const std::array<uint64_t, 1> OldPages {PageA};
+      Cache->AddBlockMapping(Addr, OldPages, reinterpret_cast<void*>(0x4000'0000ULL + (i << 8)), OldWLk);
+      FEXCore::GuestToHostMap::ReusableBlock Block {
+        0x4000'0000ULL + (i << 8),
+        64,
+        {{Addr, 0x4000'0000ULL + (i << 8)}},
+        {PageA, PageB},
+      };
+      NewMap.AddCarriedBlock(Block, 0x5000'0000ULL + (i << 8), NewWLk, Snap.get());
+    }
+    NewMap.PublishCarriedSnapshot(std::move(Snap), NewWLk);
+  }
+
+  // CarriedSnapshot path
+  Cache->MoveToGuestToHostMap(NewMap);
+  for (uint64_t i = 0; i < 64; ++i) {
+    CHECK(L1Contains(*Cache, AddrOf(i), 0x5000'0000ULL + (i << 8)));
+  }
+
+  // Invalidating any expanded second page must find and drop the cross-page block
+  CHECK(Cache->InvalidateCacheRange(Base + (1032ULL << 12), 0x1000));
+  CHECK_FALSE(L1Contains(*Cache, AddrOf(32)));
+
+  // Fallback path (no CarriedSnapshot)
+  FEXCore::GuestToHostMap ThirdMap;
+  {
+    auto ThirdWLk = ThirdMap.AcquireWriteLock();
+    for (uint64_t i = 0; i < 64; ++i) {
+      if (i == 32) {
+        continue;
+      }
+      const uint64_t PageA = Base + (i << 12);
+      const uint64_t PageC = Base + ((i + 2000) << 12);
+      const uint64_t Addr = AddrOf(i);
+      const std::array<uint64_t, 2> ThirdPages {PageA, PageC};
+      ThirdMap.AddBlockMapping(Addr, ThirdPages, reinterpret_cast<void*>(0x6000'0000ULL + (i << 8)), ThirdWLk);
+      std::array<uint64_t, 1> Entries {Addr};
+      ThirdMap.AddBlockExecutableRange(Entries, PageA, 0x1000, ThirdWLk);
+      ThirdMap.AddBlockExecutableRange(Entries, PageC, 0x1000, ThirdWLk);
+    }
+  }
+  Cache->MoveToGuestToHostMap(ThirdMap);
+  CHECK(L1Contains(*Cache, AddrOf(10), 0x6000'0000ULL + (10ULL << 8)));
+  CHECK(Cache->InvalidateCacheRange(Base + (2010ULL << 12), 0x1000));
+  CHECK_FALSE(L1Contains(*Cache, AddrOf(10)));
+
+  Cache.reset();
+  CTX.reset();
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("LookupCache - concurrent multi-thread invalidation under CodeInvalidationMutex") {
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
+  auto CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+  OvercommitHandler Handler;
+  CTX->SetSyscallHandler(&Handler);
+
+  constexpr size_t NumWorkers = 16;
+  constexpr uint64_t Base = 0x0400'0000ULL;
+  constexpr uint64_t HotPage = Base + (3ULL << 12);
+
+  FEXCore::GuestToHostMap Map;
+  FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex;
+  std::vector<std::unique_ptr<FEXCore::LookupCache>> Caches;
+  Caches.reserve(NumWorkers);
+  for (size_t i = 0; i < NumWorkers; ++i) {
+    auto Cache = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+    Cache->Shared = &Map;
+    Caches.push_back(std::move(Cache));
+  }
+
+  std::atomic<bool> Stop {false};
+  std::atomic<uint64_t> Invalidations {0};
+  std::latch WorkersReady {static_cast<ptrdiff_t>(NumWorkers)};
+  std::vector<std::thread> Workers;
+  Workers.reserve(NumWorkers);
+
+  for (size_t w = 0; w < NumWorkers; ++w) {
+    Workers.emplace_back([&, w]() {
+      auto& Cache = *Caches[w];
+      WorkersReady.count_down();
+      uint64_t Iter = 0;
+      while (!Stop.load(std::memory_order_relaxed)) {
+        std::shared_lock CodeLk(CodeInvalidationMutex);
+        const uint64_t Page = (w < 2) ? HotPage : (Base + ((16 + w * 4 + (Iter & 3)) << 12));
+        const uint64_t Addr = Page + ((Iter & 7) << 4);
+        const std::array<uint64_t, 1> Pages {Page};
+        {
+          auto WLk = Map.AcquireWriteLock();
+          std::array<uint64_t, 1> Entries {Addr};
+          Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+          Map.AddBlockMapping(Addr, Pages, reinterpret_cast<void*>(0x7000'0000ULL + (w << 12) + ((Iter & 7) << 4)), WLk);
+        }
+        Cache.CacheBlockMappingNoLock(Addr, Pages, 0x7000'0000ULL + (w << 12) + ((Iter & 7) << 4), true);
+        ++Iter;
+      }
+    });
+  }
+
+  WorkersReady.wait();
+  for (uint64_t Round = 0; Round < 200; ++Round) {
+    std::lock_guard CodeLk(CodeInvalidationMutex);
+    if (Map.InvalidateRange(HotPage, 0x1000)) {
+      for (auto& Cache : Caches) {
+        Cache->InvalidateCacheRange(HotPage, 0x1000);
+      }
+      for (size_t w = 0; w < 2; ++w) {
+        for (uint64_t k = 0; k < 8; ++k) {
+          CHECK_FALSE(L1Contains(*Caches[w], HotPage + (k << 4)));
+        }
+      }
+      Invalidations.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  Stop.store(true, std::memory_order_relaxed);
+  for (auto& Worker : Workers) {
+    Worker.join();
+  }
+  CHECK(Invalidations.load() > 0);
+
+  Caches.clear();
+  CTX.reset();
+  FEXCore::Config::Shutdown();
+}

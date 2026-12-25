@@ -502,6 +502,12 @@ struct JITPointers {
   // RestoreRIPFromHostPC returns Frame->State.rip = RipReg with post-RET RSP intact).
   uint64_t SuspendTrapHandler {};
 #endif
+
+#ifdef ARCHITECTURE_arm64ec
+  // Direct entry-thunk exit handler (placed after SuspendTrapHandler to fill existing
+  // 16-byte struct tail padding without growing CpuStateFrame past the DiskCache layout).
+  uint64_t ExitFunctionECDirect {};
+#endif
 };
 
 // Each guest JIT frame has one of these

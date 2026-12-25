@@ -8,6 +8,7 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/PrctlUtils.h>
+#include <FEXCore/Utils/SpinWaitLock.h>
 
 #include <cstdint>
 
@@ -324,6 +325,19 @@ namespace CPU {
     }
   }
 
+  static uint32_t* LockOfBlock(uint64_t BlockBegin) {
+    const auto Header = reinterpret_cast<const CPUBackend::JITCodeHeader*>(BlockBegin);
+    return &reinterpret_cast<CPUBackend::JITCodeTail*>(BlockBegin + Header->OffsetToBlockTail)->SpinLockFutex;
+  }
+
+  bool CPUBackend::TryLockBlock(uint64_t BlockBegin) {
+    return FEXCore::Utils::SpinWaitLock::try_lock(LockOfBlock(BlockBegin));
+  }
+
+  void CPUBackend::UnlockBlock(uint64_t BlockBegin) {
+    FEXCore::Utils::SpinWaitLock::unlock(LockOfBlock(BlockBegin));
+  }
+
   fextl::shared_ptr<CodeBuffer> CPUBackend::CheckCodeBufferUpdate() {
     auto NewCodeBuffer = SharedCodeBuffers.GetLatest();
     if (CurrentCodeBuffer != NewCodeBuffer) {
@@ -371,6 +385,37 @@ namespace CPU {
       return Buffer->FindBlockStart(HostPC);
     }
     return 0;
+  }
+
+  static CPUBackend::JITCodeTail* GetTail(CPUBackend::JITCodeHeader* Block) {
+    return reinterpret_cast<CPUBackend::JITCodeTail*>(reinterpret_cast<uintptr_t>(Block) + Block->OffsetToBlockTail);
+  }
+
+  CPUBackend::PatchLock::PatchLock(CPUBackend& Backend, JITCodeHeader* Block, uintptr_t Access)
+    : Backend {Backend}
+    , Futex {&GetTail(Block)->SpinLockFutex} {
+    // First the note and then the lock, and the other way round at the end. So there is no moment with a lock that a child can't find.
+    Backend.PatchedAccess.store(Access);
+    Backend.PatchedBlock.store(Block);
+    FEXCore::Utils::SpinWaitLock::lock(Futex);
+  }
+
+  CPUBackend::PatchLock::~PatchLock() {
+    FEXCore::Utils::SpinWaitLock::unlock(Futex);
+    Backend.PatchedBlock.store(nullptr);
+  }
+
+  void CPUBackend::FreePatchedBlockAfterFork() {
+    const auto Block = PatchedBlock.exchange(nullptr);
+    if (!Block) {
+      return;
+    }
+
+    // Maybe the thread only waited for the lock. But then the one that held it is gone as well.
+    FEXCore::Utils::SpinWaitLock::unlock(&GetTail(Block)->SpinLockFutex);
+    // Each step of a patch leaves code that is right. But if the thread has replaced the access, it may not have got to this one.
+    // Don't clear more: other pages of a block from a code cache may not be loaded yet, and a fault would end the child here.
+    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(PatchedAccess.load()), sizeof(uint32_t));
   }
 
 } // namespace CPU

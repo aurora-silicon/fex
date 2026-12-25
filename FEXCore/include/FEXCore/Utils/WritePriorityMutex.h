@@ -16,11 +16,16 @@
 #endif
 #endif
 
+#include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/LogManager.h>
 
 #include <FEXCore/Utils/SpinWaitLock.h>
 
 namespace FEXCore::Utils::WritePriorityMutex {
+
+#ifdef ARCHITECTURE_arm64
+FEX_DEFAULT_VISIBILITY extern bool SupportsLSEAtomics;
+#endif
 
 // A custom mutex that prioritizes exclusive locks.
 // In highly contested scenarios, this can help minimize overall contention time.
@@ -204,10 +209,9 @@ public:
   }
 
   void unlock_shared() {
-    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-
     uint32_t Desired {};
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
     do {
       LOGMAN_THROW_A_FMT((Expected & WRITE_OWNED_BIT) != WRITE_OWNED_BIT, "Trying to read-unlock something write-locked!");
@@ -217,7 +221,7 @@ public:
       Desired = Expected - READ_OWNER_INCREMENT;
     } while (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire) == false);
 #else
-    Desired = AtomicFutex.fetch_sub(READ_OWNER_INCREMENT) - READ_OWNER_INCREMENT;
+    Desired = FetchSubRelease(&Futex, READ_OWNER_INCREMENT) - READ_OWNER_INCREMENT;
 #endif
 
     // Handle read->write handoff if there are any waiting writers, and no readers left.
@@ -245,46 +249,99 @@ public:
 
   // Fails only if a writer owns the lock or is waiting for it.
   bool try_lock_shared() {
+#ifdef ARCHITECTURE_arm64
+    if (HasLSEAtomics()) [[likely]] {
+      bool NeedsWake = false;
+      if (TryLockSharedSpeculativeLSE(&NeedsWake)) [[likely]] {
+        return true;
+      }
+      if (NeedsWake) [[unlikely]] {
+        FutexWakeWriter();
+      }
+      return false;
+    }
+#else
+    bool NeedsWake = false;
+    if (TryLockSharedSpeculative(&NeedsWake)) [[likely]] {
+      return true;
+    }
+    if (NeedsWake) [[unlikely]] {
+      FutexWakeWriter();
+    }
+    return false;
+#endif
+
+#ifdef ARCHITECTURE_arm64
     auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
     uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
 
     // A failed CAS reloads Expected. Retry until a writer shows up: a CAS that lost only to another reader
     // must not fail the lock. Lock-free, since every failed CAS means another thread's update succeeded.
-    while ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0) {
+    while ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK | READ_OWNER_OVERFLOW_GUARD)) == 0) {
       // Try to add reader.
       uint32_t Desired = Expected + READ_OWNER_INCREMENT;
       LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
 
-      if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acquire, std::memory_order_relaxed)) {
         return true;
       }
     }
 
     // Exclusively owned or has a list of waiting owners. Can't pass.
     return false;
+#endif
   }
 
   // Non-blocking shared lock without assertions or logging, safe to call from NoFP/NoSIMD code.
+  // If OutWakeOnUndo is non-null, any writer wake needed when undoing a speculative acquisition
+  // that raced with an arriving writer is reported in *OutWakeOnUndo instead of waking inline.
 #if defined(__clang__) || defined(__GNUC__)
   __attribute__((always_inline))
 #endif
-  bool TryLockSharedNoFP() {
-    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-    uint32_t Expected = AtomicFutex.load(std::memory_order_relaxed);
-
-    // Same retry rule as try_lock_shared.
-    while ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0) {
-      uint32_t Desired = Expected + READ_OWNER_INCREMENT;
-      if ((Desired & READ_OWNER_COUNT_MASK) == 0) {
-        return false;
+  bool TryLockSharedNoFP(bool* OutWakeOnUndo = nullptr) {
+#ifdef ARCHITECTURE_arm64
+    if (HasLSEAtomics()) [[likely]] {
+      bool NeedsWake = false;
+      if (TryLockSharedSpeculativeLSE(&NeedsWake)) [[likely]] {
+        return true;
       }
+      if (NeedsWake) [[unlikely]] {
+        if (OutWakeOnUndo) {
+          *OutWakeOnUndo = true;
+        } else {
+          FutexWakeWriterNoFP();
+        }
+      }
+      return false;
+    }
 
-      if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    uint32_t Expected = __atomic_load_n(&Futex, __ATOMIC_RELAXED);
+
+    // Same retry rule as try_lock_shared. Use compiler builtins directly so NoFP
+    // callers never emit a call to an out-of-line std::atomic_ref COMDAT instantiation.
+    while ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK | READ_OWNER_OVERFLOW_GUARD)) == 0) {
+      uint32_t Desired = Expected + READ_OWNER_INCREMENT;
+
+      if (__atomic_compare_exchange_n(&Futex, &Expected, Desired, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         return true;
       }
     }
 
     return false;
+#else
+    bool NeedsWake = false;
+    if (TryLockSharedSpeculative(&NeedsWake)) [[likely]] {
+      return true;
+    }
+    if (NeedsWake) [[unlikely]] {
+      if (OutWakeOnUndo) {
+        *OutWakeOnUndo = true;
+      } else {
+        FutexWakeWriterNoFP();
+      }
+    }
+    return false;
+#endif
   }
 
   // Shared unlock without assertions, logging, or external calls, safe to call from NoFP/NoSIMD code.
@@ -293,12 +350,7 @@ public:
   __attribute__((always_inline))
 #endif
   bool UnlockSharedNoFPNeedsWake() {
-#if defined(__clang__) || defined(__GNUC__)
-    const uint32_t Desired = __atomic_sub_fetch(&Futex, READ_OWNER_INCREMENT, __ATOMIC_SEQ_CST);
-#else
-    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
-    const uint32_t Desired = AtomicFutex.fetch_sub(READ_OWNER_INCREMENT) - READ_OWNER_INCREMENT;
-#endif
+    const uint32_t Desired = FetchSubRelease(&Futex, READ_OWNER_INCREMENT) - READ_OWNER_INCREMENT;
     return (Desired & WRITE_WAITER_COUNT_MASK) && (Desired & READ_OWNER_COUNT_MASK) == 0;
   }
 
@@ -326,6 +378,118 @@ public:
 
 private:
 
+#ifdef ARCHITECTURE_arm64
+  static inline bool HasLSEAtomics() {
+#if defined(__ARM_FEATURE_ATOMICS)
+    return true;
+#else
+    return SupportsLSEAtomics;
+#endif
+  }
+
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  static uint32_t LSEFetchAddAcquire(uint32_t* Addr, uint32_t Inc) {
+#if defined(__ARM_FEATURE_ATOMICS)
+    return __atomic_fetch_add(Addr, Inc, __ATOMIC_ACQUIRE);
+#else
+    uint32_t Old;
+    __asm__ volatile(
+      ".arch_extension lse\n\t"
+      "ldadda %w[Inc], %w[Old], [%[Addr]]\n\t"
+      ".arch_extension nolse\n\t"
+      : [Old] "=&r"(Old)
+      : [Inc] "r"(Inc), [Addr] "r"(Addr)
+      : "memory");
+    return Old;
+#endif
+  }
+
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  static uint32_t LSEFetchAddRelease(uint32_t* Addr, uint32_t Inc) {
+#if defined(__ARM_FEATURE_ATOMICS)
+    return __atomic_fetch_add(Addr, Inc, __ATOMIC_RELEASE);
+#else
+    uint32_t Old;
+    __asm__ volatile(
+      ".arch_extension lse\n\t"
+      "ldaddl %w[Inc], %w[Old], [%[Addr]]\n\t"
+      ".arch_extension nolse\n\t"
+      : [Old] "=&r"(Old)
+      : [Inc] "r"(Inc), [Addr] "r"(Addr)
+      : "memory");
+    return Old;
+#endif
+  }
+
+  // Wait-free speculative shared lock using ARMv8.1 LSE ldadda.
+  // Fails without modifying Futex if a writer is already observed; on a rare race where a writer
+  // arrives between the relaxed check and ldadda, undoes the increment via ldaddl and reports
+  // whether a waiting writer must be woken.
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  bool TryLockSharedSpeculativeLSE(bool* OutNeedsWake) {
+    const uint32_t Pre = __atomic_load_n(&Futex, __ATOMIC_RELAXED);
+    if ((Pre & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK | READ_OWNER_OVERFLOW_GUARD)) != 0) [[unlikely]] {
+      return false;
+    }
+
+    const uint32_t Old = LSEFetchAddAcquire(&Futex, READ_OWNER_INCREMENT);
+    if ((Old & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK | READ_OWNER_OVERFLOW_GUARD)) == 0) [[likely]] {
+      return true;
+    }
+
+    const uint32_t UndoNew = LSEFetchAddRelease(&Futex, static_cast<uint32_t>(-READ_OWNER_INCREMENT)) - READ_OWNER_INCREMENT;
+    if ((UndoNew & WRITE_WAITER_COUNT_MASK) && (UndoNew & (WRITE_OWNED_BIT | READ_OWNER_COUNT_MASK)) == 0) {
+      *OutNeedsWake = true;
+    }
+    return false;
+  }
+#else
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  bool TryLockSharedSpeculative(bool* OutNeedsWake) {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+    const uint32_t Pre = AtomicFutex.load(std::memory_order_relaxed);
+    if ((Pre & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK | READ_OWNER_OVERFLOW_GUARD)) != 0) [[unlikely]] {
+      return false;
+    }
+
+    const uint32_t Old = AtomicFutex.fetch_add(READ_OWNER_INCREMENT, std::memory_order_acquire);
+    if ((Old & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK | READ_OWNER_OVERFLOW_GUARD)) == 0) [[likely]] {
+      return true;
+    }
+
+    const uint32_t UndoNew = AtomicFutex.fetch_sub(READ_OWNER_INCREMENT, std::memory_order_release) - READ_OWNER_INCREMENT;
+    if ((UndoNew & WRITE_WAITER_COUNT_MASK) && (UndoNew & (WRITE_OWNED_BIT | READ_OWNER_COUNT_MASK)) == 0) {
+      *OutNeedsWake = true;
+    }
+    return false;
+  }
+#endif
+
+#if defined(__clang__) || defined(__GNUC__)
+  __attribute__((always_inline))
+#endif
+  static uint32_t FetchSubRelease(uint32_t* Addr, uint32_t Dec) {
+#ifdef ARCHITECTURE_arm64
+    if (HasLSEAtomics()) [[likely]] {
+      return LSEFetchAddRelease(Addr, static_cast<uint32_t>(-Dec));
+    }
+    return __atomic_fetch_sub(Addr, Dec, __ATOMIC_RELEASE);
+#elif defined(__clang__) || defined(__GNUC__)
+    return __atomic_fetch_sub(Addr, Dec, __ATOMIC_RELEASE);
+#else
+    auto AtomicAddr = std::atomic_ref<uint32_t>(*Addr);
+    return AtomicAddr.fetch_sub(Dec, std::memory_order_release);
+#endif
+  }
+
 #if !defined(_WIN32)
   void FutexWaitForWriteAvailable(uint32_t Expected) {
     ::syscall(SYS_futex, &Futex, FUTEX_PRIVATE_FLAG | FUTEX_WAIT_BITSET, Expected, nullptr, nullptr, FUTEX_BITSET_WAIT_WRITERS);
@@ -340,6 +504,7 @@ private:
   // - Read->Write handoff.
   // - Write->Write handoff.
   void FutexWakeWriter() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     ::syscall(SYS_futex, &Futex, FUTEX_PRIVATE_FLAG | FUTEX_WAKE_BITSET, 1, nullptr, nullptr, FUTEX_BITSET_WAIT_WRITERS);
   }
 
@@ -380,6 +545,7 @@ private:
   }
 
   void FutexWakeWriter() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     WakeByAddressSingle(&Futex);
   }
 
@@ -453,13 +619,11 @@ private:
       // One-shot attempt to wait for mask to be zero.
       uint32_t Expected = FEXCore::Utils::SpinWaitLock::OneShotWFEBitComparison(&Futex, WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK, 0U);
 
-      // Retry reader-vs-reader CAS races until acquired or a writer shows up, same as try_lock_shared.
-      while ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0) {
-        uint32_t Desired = Expected + READ_OWNER_INCREMENT;
-        LOGMAN_THROW_A_FMT((Desired & READ_OWNER_COUNT_MASK) != 0, "Overflow in read-owners!");
-        if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      if ((Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0) {
+        if (try_lock_shared()) {
           return true;
         }
+        Expected = AtomicFutex.load(std::memory_order_relaxed);
       }
 
       if ((Expected & READ_WAITER_BIT) != 0 && (Expected & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) != 0) {
@@ -485,6 +649,9 @@ private:
   // Count masks
   constexpr static uint32_t WRITE_WAITER_COUNT_MASK = 0x3FFFU << WRITE_WAITER_OFFSET;
   constexpr static uint32_t READ_OWNER_COUNT_MASK = 0xFFFFU;
+  // Bit 15 guards against speculative fetch_add overflowing READ_OWNER_COUNT_MASK into WRITE_WAITER_COUNT_MASK
+  // (up to 32767 active readers plus 32767 concurrent speculative readers remain strictly within bits [15:0]).
+  constexpr static uint32_t READ_OWNER_OVERFLOW_GUARD = 0x8000U;
 
   // Independent futex bit-set masks.
   // Wait for readers to drain.

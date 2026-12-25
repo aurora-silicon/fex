@@ -79,6 +79,45 @@ TEST_CASE("lock add across 16 bytes, while another thread changes the bytes besi
   CHECK(WrongValues == 0);
 }
 
+// Only the main thread changes the operand's lower half. So whatever the other thread does, that has to be right after each addition.
+TEST_CASE("lock add across 16 bytes, while another thread changes the byte before it and its upper half") {
+  alignas(64) static uint8_t Memory[32];
+  auto Value = reinterpret_cast<uint32_t*>(Memory + 14);
+  *Value = 0;
+
+  uint16_t Expected {};
+  int WrongValues {};
+  {
+    const BusyBytes Busy(Memory + 13, Memory + 16);
+    for (int i = 0; i < 200'000; ++i) {
+      __asm__ volatile("lock add dword ptr [%0], 0x01010101;" : : "r"(Value) : "memory", "cc");
+      Expected += 0x0101;
+      const uint16_t Actual = *reinterpret_cast<const volatile uint16_t*>(Memory + 14);
+      WrongValues += Actual != Expected;
+      Expected = Actual;
+    }
+  }
+  CHECK(WrongValues == 0);
+}
+
+TEST_CASE("lock add across 16 bytes by two threads") {
+  alignas(64) static uint8_t Memory[32];
+  auto Value = reinterpret_cast<uint32_t*>(Memory + 14);
+  *Value = 0;
+
+  // Few enough that the upper half never changes. If it does, two threads can still use half of each other's result.
+  constexpr uint32_t Additions = 30'000;
+  const auto Add = [&] {
+    for (uint32_t i = 0; i < Additions; ++i) {
+      __asm__ volatile("lock add dword ptr [%0], 1;" : : "r"(Value) : "memory", "cc");
+    }
+  };
+  std::thread Other {Add};
+  Add();
+  Other.join();
+  CHECK(*Value == 2 * Additions);
+}
+
 template<typename T>
 static void CompareExchangeBesideBusyBytes(size_t Offset) {
   alignas(64) static uint8_t Memory[32];

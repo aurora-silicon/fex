@@ -149,14 +149,24 @@ void Dispatcher::EmitDispatcher() {
 
   FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
 
-  // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
-  // using the call-ret stack to avoid unbalancing it.
+  // ExitToX64 passes w12 = 1 (with lr = ExitThunkReturnPC) so we push {lr, l_ExitReturnToEC}
+  // onto CallRetStack and enter the x64 callback via blr (keeping both CallRetStack and HW RAS
+  // balanced on callback return). enter_jit (RetToEntryThunk / DispatchJump) passes w12 = 0.
   ARMEmitter::ForwardLabel LoopTopECCheck;
+  ARMEmitter::ForwardLabel l_ExitToNativeEC;
+  ARMEmitter::ForwardLabel l_AfterTFCheck;
   ARMEmitter::ForwardLabel l_CallRetMiss;
+  ARMEmitter::ForwardLabel l_EnterECFromCall;
+  (void)cbnz(ARMEmitter::Size::i32Bit, TMP3, &l_EnterECFromCall);
+
+  // As ARM64EC uses enter_jit for host returns and tail jumps, opportunistically try to return
+  // using the call-ret stack to avoid unbalancing it. Preserve TMP1 (x10) == GuestReturnRIP
+  // on hit for l_ExitReturnToEC.
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
-  sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_CallRetMiss);
+  sub(ARMEmitter::Size::i64Bit, TMP3, EC_CALL_CHECKER_PC_REG, TMP1);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &l_CallRetMiss);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_CallRetMiss);
 
   // If the entry at the TOS is for the target address, pop it and return to the JIT code
   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
@@ -164,9 +174,69 @@ void Dispatcher::EmitDispatcher() {
 
   (void)Bind(&l_CallRetMiss);
   // State.rip was just stored from EC_CALL_CHECKER_PC_REG; move directly into RipReg while
-  // keeping the PEB->EcCodeBitMap check because ExitToX64 enters without check_target_ec.
+  // keeping the PEB->EcCodeBitMap check.
   mov(RipReg, EC_CALL_CHECKER_PC_REG);
   (void)b(&LoopTopECCheck);
+
+  // ExitToX64 fast entry: check EcCodeBitMap and TF first, then push {lr, l_ExitReturnToEC}
+  // onto CallRetStack and dispatch via 2-way L1 + `blr` so the returning x64 callback hits
+  // both CallRetStack and CPU HW RAS instead of popping an outer caller's CallRetStack entry.
+  Align16B();
+  (void)Bind(&l_EnterECFromCall);
+  mov(RipReg, EC_CALL_CHECKER_PC_REG);
+  ldr(TMP1, ARMEmitter::XReg::x18, TEB_PEB_OFFSET);
+  ldr(TMP1, TMP1, PEB_EC_CODE_BITMAP_OFFSET);
+  lsr(ARMEmitter::Size::i64Bit, TMP2, RipReg, 18);
+  ldr(TMP1, TMP1, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
+  lsr(ARMEmitter::Size::i64Bit, TMP2, RipReg, 12);
+  lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+  (void)tbnz(TMP1, 0, &l_ExitToNativeEC);
+
+  ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+  (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &CompileSingleStep);
+
+  ARMEmitter::ForwardLabel l_ExitReturnToEC;
+  (void)adr(TMP1, &l_ExitReturnToEC);
+  stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, TMP1, REG_CALLRET_SP, -0x10);
+
+  if constexpr (!FEXCore::Context::BLOCK_DEBUGGING) {
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    eor(ARMEmitter::Size::i64Bit, TMP4, RipReg.R(), RipReg.R(), ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
+    add(TMP1, TMP1, TMP2);
+
+    ARMEmitter::ForwardLabel l_CallTryWay1;
+    ARMEmitter::ForwardLabel l_CallL1Hit;
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
+    sub(TMP2, TMP2, RipReg);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_CallTryWay1);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &l_CallL1Hit);
+
+    (void)Bind(&l_CallTryWay1);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, sizeof(LookupCache::LookupCacheEntry));
+    sub(TMP2, TMP2, RipReg);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_AfterTFCheck);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &l_AfterTFCheck);
+
+    (void)Bind(&l_CallL1Hit);
+    // `blr` pushes l_ExitReturnToEC onto the CPU HW RAS to match the callback's `ret TMP2`.
+    blr(TMP4);
+  } else {
+    (void)b(&l_AfterTFCheck);
+  }
+
+  (void)Bind(&l_ExitReturnToEC);
+  // Reached via CallRetStack hit (`ret TMP2`) when an x64 callback invoked through ExitToX64 returns.
+  // All CallRetStack returners preserve TMP1 (x10) == GuestReturnRIP (= ExitThunkReturnPC), so this
+  // path never reloads from CallRetStack memory (immune to concurrent VirtualDontNeed wipes).
+  mov(EC_CALL_CHECKER_PC_REG, TMP1);
+  stp<ARMEmitter::IndexType::OFFSET>(REG_CALLRET_SP, ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.callret_sp));
+  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+  constexpr size_t ExitECReturnOffset =
+    offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECReturn) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  static_assert(ExitECReturnOffset % 8 == 0 && ExitECReturnOffset <= 32760, "ExitFunctionECReturn offset must fit scaled ldr immediate");
+  ldr(TMP2, STATE, ExitECReturnOffset);
+  br(TMP2);
 
   // Enter JIT
 #endif
@@ -194,6 +264,7 @@ void Dispatcher::EmitDispatcher() {
   lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
   (void)tbz(TMP1, 0, &l_NotECCode);
 
+  (void)Bind(&l_ExitToNativeEC);
   stp<ARMEmitter::IndexType::OFFSET>(REG_CALLRET_SP, ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.callret_sp));
 
   add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
@@ -210,8 +281,40 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::ForwardLabel NoBlock;
 
   if (DisableL2Cache()) {
+    if constexpr (!FEXCore::Context::BLOCK_DEBUGGING) {
+      // Probe the per-thread 2-way L1 cache locklessly before spilling static GPRs into
+      // LookupBlockNoFP / CompileBlock. Covers DispatcherLoopTop entries that did not already
+      // probe L1 (e.g. ExitToX64, DispatchJump, RetToEntryThunk miss, Syscall, ResumeSimulation).
+      // Uses sub+cbnz rather than cmp+b.ne to preserve live guest NZCV flags.
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+      eor(ARMEmitter::Size::i64Bit, TMP4, RipReg.R(), RipReg.R(), ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
+      add(TMP1, TMP1, TMP2);
+
+      // Way 0
+      ARMEmitter::ForwardLabel l_TryWay1;
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
+      sub(TMP2, TMP2, RipReg);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_TryWay1);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &l_TryWay1);
+      br(TMP4);
+
+      // Way 1
+      (void)Bind(&l_TryWay1);
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, sizeof(LookupCache::LookupCacheEntry));
+      sub(TMP2, TMP2, RipReg);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NoBlock);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &NoBlock);
+      br(TMP4);
+    }
+#ifdef ARCHITECTURE_arm64ec
+    (void)Bind(&l_AfterTFCheck);
+#endif
     (void)b(&NoBlock);
   } else {
+#ifdef ARCHITECTURE_arm64ec
+    (void)Bind(&l_AfterTFCheck);
+#endif
     // This is the block cache lookup routine
     // It matches what is going on it LookupCache.h::FindBlock
     ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.L2Pointer));
