@@ -809,14 +809,49 @@ void Arm64Emitter::PushCalleeSavedRegisters() {
   }
 }
 
+void Arm64Emitter::LoadVectorPair(ARMEmitter::VRegister Reg1, ARMEmitter::VRegister Reg2, ARMEmitter::Register Base, int32_t Offset) {
+  if (!EmitterCTX->HostFeatures.HasSlowVectorPairLoads) {
+    ldp<ARMEmitter::IndexType::OFFSET>(Reg1.Q(), Reg2.Q(), Base, Offset);
+    return;
+  }
+
+  if (Offset < -256) {
+    // LDUR doesn't reach this.
+    sub(ARMEmitter::Size::i64Bit, TMP1, Base, -Offset);
+    Base = TMP1;
+    Offset = 0;
+  }
+  ldr(Reg1.Q(), ARMEmitter::ExtendedMemOperand(Base.X(), ARMEmitter::IndexType::OFFSET, Offset));
+  ldr(Reg2.Q(), ARMEmitter::ExtendedMemOperand(Base.X(), ARMEmitter::IndexType::OFFSET, Offset + 16));
+}
+
+void Arm64Emitter::LoadVectorPairPostIndex(ARMEmitter::VRegister Reg1, ARMEmitter::VRegister Reg2, ARMEmitter::Register Base, int32_t Offset) {
+  if (!EmitterCTX->HostFeatures.HasSlowVectorPairLoads) {
+    ldp<ARMEmitter::IndexType::POST>(Reg1.Q(), Reg2.Q(), Base, Offset);
+    return;
+  }
+
+  // Base can be the stack pointer. A signal handler can overwrite the memory below that, so load everything before the change.
+  // Reg1 comes first, as with LDP, so that a fault in rep movs reports the same address.
+  LoadVectorPair(Reg1, Reg2, Base, 0);
+  if (Offset < 0) {
+    sub(ARMEmitter::Size::i64Bit, Base, Base, -Offset);
+  } else {
+    add(ARMEmitter::Size::i64Bit, Base, Base, Offset);
+  }
+}
+
 void Arm64Emitter::PopCalleeSavedRegisters() {
-  constexpr static std::array< std::tuple<ARMEmitter::DRegister, ARMEmitter::DRegister, ARMEmitter::DRegister, ARMEmitter::DRegister>, 2> FPRs = {{
-    {ARMEmitter::DReg::d8, ARMEmitter::DReg::d9, ARMEmitter::DReg::d10, ARMEmitter::DReg::d11},
-    {ARMEmitter::DReg::d12, ARMEmitter::DReg::d13, ARMEmitter::DReg::d14, ARMEmitter::DReg::d15},
+  // Not with LD4, because an M1 takes many times longer for vector loads of more than 16 bytes. See HasSlowVectorPairLoads.
+  constexpr static std::array<std::pair<ARMEmitter::DRegister, ARMEmitter::DRegister>, 4> FPRs = {{
+    {ARMEmitter::DReg::d8, ARMEmitter::DReg::d9},
+    {ARMEmitter::DReg::d10, ARMEmitter::DReg::d11},
+    {ARMEmitter::DReg::d12, ARMEmitter::DReg::d13},
+    {ARMEmitter::DReg::d14, ARMEmitter::DReg::d15},
   }};
 
-  for (const auto& [rt, rt2, rt3, rt4] : FPRs) {
-    ld4(ARMEmitter::SubRegSize::i64Bit, rt, rt2, rt3, rt4, 0, ARMEmitter::Reg::rsp, 32);
+  for (const auto& [rt, rt2] : FPRs) {
+    ldp<ARMEmitter::IndexType::POST>(rt, rt2, ARMEmitter::Reg::rsp, 16);
   }
 
   constexpr static std::array<std::pair<ARMEmitter::XRegister, ARMEmitter::XRegister>, 6> CalleeSaved = {{
@@ -1103,7 +1138,7 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
         }
       }
     } else {
-      if (Options.GPRFillMask && Options.FPRFillMask == ~0U) {
+      if (Options.GPRFillMask && Options.FPRFillMask == ~0U && !EmitterCTX->HostFeatures.HasSlowVectorPairLoads) {
         // Optimize the common case where we can fill four registers per instruction.
         // Use one of the filling static registers before we fill it.
         // Load the sse offset in to the temporary register
@@ -1121,7 +1156,7 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
           const auto Reg2 = StaticFPRegisters[i + 1];
 
           if (((1U << Reg1.Idx()) & Options.FPRFillMask) && ((1U << Reg2.Idx()) & Options.FPRFillMask)) {
-            ldp<ARMEmitter::IndexType::OFFSET>(Reg1.Q(), Reg2.Q(), STATE.R(), ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.xmm.sse.data, i));
+            LoadVectorPair(Reg1, Reg2, STATE.R(), ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.xmm.sse.data, i));
           } else if (((1U << Reg1.Idx()) & Options.FPRFillMask)) {
             ldr(Reg1.Q(), STATE.R(), ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.xmm.sse.data, i));
           } else if (((1U << Reg2.Idx()) & Options.FPRFillMask)) {
@@ -1228,10 +1263,11 @@ void Arm64Emitter::PopVectorRegisters(bool SVE256Regs, std::span<const ARMEmitte
     }
   } else {
     size_t i = 0;
-    for (; i < (VRegs.size() % 4); i += 2) {
+    const size_t PairEnd = EmitterCTX->HostFeatures.HasSlowVectorPairLoads ? VRegs.size() : VRegs.size() % 4;
+    for (; i < PairEnd; i += 2) {
       const auto Reg1 = VRegs[i];
       const auto Reg2 = VRegs[i + 1];
-      ld1<ARMEmitter::SubRegSize::i64Bit>(Reg1.Q(), Reg2.Q(), ARMEmitter::Reg::rsp, 32);
+      LoadVectorPairPostIndex(Reg1, Reg2, ARMEmitter::Reg::rsp, 32);
     }
 
     for (; i < VRegs.size(); i += 4) {

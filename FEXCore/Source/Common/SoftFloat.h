@@ -143,167 +143,12 @@ struct FEX_PACKED X80SoftFloat {
 #endif
   }
 
-  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FREM(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {
-#if defined(DEBUG_X86_FLOAT)
-    BIGFLOAT Result;
-    asm(R"(
-    fninit;
-    fldt %[rhs]; # st1
-    fldt %[lhs]; # st0
-    fprem;
-    fstpt %[result];
-    ffreep %%st(0);
-    )"
-        : [result] "=m"(Result)
-        : [lhs] "m"(lhs), [rhs] "m"(rhs)
-        : "st", "st(1)");
-
-    return Result;
-#else
-    /*
-     * Check for invalid operation cases first - Intel FPREM sets Invalid Operation
-     * for several cases including infinity dividend and zero divisor.
-     */
-    X80SoftFloat result = 0;
-    if (HandleInfinityOp(state, lhs, result)) {
-      return result;
-    } else if (lhs.Top.Exponent == 0x7FFF && (lhs.Significand & 0x7FFFFFFFFFFFFFFFULL)) { // NaN
-      // propagate NaN
-      state->exceptionFlags |= softfloat_flag_invalid;
-      return lhs;
-    }
-
-    // Check for zero divisor - fprem(x, 0) is invalid operation
-    if (rhs.Top.Exponent == 0 && rhs.Significand == 0) {
-      state->exceptionFlags |= softfloat_flag_invalid;
-      // Return QNaN
-      result.Top.Sign = 0;
-      result.Top.Exponent = 0x7FFF;
-      result.Significand = 0xC000000000000000ULL;
-      return result;
-    }
-
-    /*
-     * FPREM is not an IEEE-754 remainder.  From the Intel spec:
-     *
-     *    Computes the remainder obtained from dividing the value in the ST(0)
-     *    register (the dividend) by the value in the ST(1) register (the divisor
-     *    or modulus), and stores the result in ST(0). The remainder represents the
-     *    following value:
-     *
-     *    Remainder := ST(0) − (Q * ST(1))
-     *
-     *    Here, Q is an integer value that is obtained by truncating the
-     *    floating-point number quotient of [ST(0) / ST(1)] toward zero.
-     *
-     * We implement this sequence literally. softfloat_round_minMag means
-     * "truncate towards zero".
-     */
-    extFloat80_t quotient = extF80_div(state, lhs, rhs);
-    extFloat80_t Q = extF80_roundToInt(state, quotient, softfloat_round_minMag, true);
-    bool Q_zero = Q.signif == 0 && (Q.signExp & ~(1 << 15)) == 0;
-
-    if (Q_zero) {
-      return lhs;
-    } else {
-      return extF80_sub(state, lhs, extF80_mul(state, Q, rhs));
-    }
-#endif
-  }
-
-  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FREM1(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {
-#if defined(DEBUG_X86_FLOAT)
-    BIGFLOAT Result;
-    asm(R"(
-    fninit;
-    fldt %[rhs]; # st1
-    fldt %[lhs]; # st0
-    fprem1;
-    fstpt %[result];
-    ffreep %%st(0);
-    )"
-        : [result] "=m"(Result)
-        : [lhs] "m"(lhs), [rhs] "m"(rhs)
-        : "st", "st(1)");
-
-    return Result;
-#else
-    return extF80_rem(state, lhs, rhs);
-#endif
-  }
-
   FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FRNDINT(softfloat_state* state, const X80SoftFloat& lhs) {
     return extF80_roundToInt(state, lhs, state->roundingMode, false);
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FRNDINT(softfloat_state* state, const X80SoftFloat& lhs, uint_fast8_t RoundMode) {
     return extF80_roundToInt(state, lhs, RoundMode, false);
-  }
-
-  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FXTRACT_SIG(const X80SoftFloat& lhs) {
-#if defined(DEBUG_X86_FLOAT)
-    BIGFLOAT Result;
-    asm(R"(
-    fninit;
-    fldt %[lhs]; # st0
-    fxtract;
-    fstpt %[result];
-    ffreep %%st(0);
-    )"
-        : [result] "=m"(Result)
-        : [lhs] "m"(lhs)
-        : "st", "st(1)");
-
-    return Result;
-#else
-    // Zero is a special case, the significand for +/- 0 is +/- zero.
-    if (lhs.Top.Exponent == 0x0 && lhs.Significand == 0x0) {
-      return lhs;
-    }
-    // Inf/NaN pass through unchanged in the significand slot.
-    if (lhs.Top.Exponent == 0x7FFF) {
-      return lhs;
-    }
-    X80SoftFloat Tmp = lhs;
-    Tmp.Top.Exponent = 0x3FFF;
-    Tmp.Top.Sign = lhs.Top.Sign;
-    return Tmp;
-#endif
-  }
-
-  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FXTRACT_EXP(const X80SoftFloat& lhs) {
-#if defined(DEBUG_X86_FLOAT)
-    BIGFLOAT Result;
-    asm(R"(
-    fninit;
-    fldt %[lhs]; # st0
-    fxtract;
-    ffreep %%st(0);
-    fstpt %[result];
-    )"
-        : [result] "=m"(Result)
-        : [lhs] "m"(lhs)
-        : "st", "st(1)");
-
-    return Result;
-#else
-    // Zero is a special case, the exponent is always -inf
-    if (lhs.Top.Exponent == 0x0 && lhs.Significand == 0x0) {
-      X80SoftFloat Result(1, 0x7FFFUL, 0x8000'0000'0000'0000UL);
-      return Result;
-    }
-    // +/-Inf returns +Inf in the exponent slot; NaN propagates.
-    if (lhs.Top.Exponent == 0x7FFF) {
-      if ((lhs.Significand & 0x7FFFFFFFFFFFFFFFULL) == 0) {
-        X80SoftFloat Result(0, 0x7FFFUL, 0x8000'0000'0000'0000UL);
-        return Result;
-      }
-      return lhs;
-    }
-
-    int32_t TrueExp = lhs.Top.Exponent - ExponentBias;
-    return i32_to_extF80(TrueExp);
-#endif
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static void
@@ -315,43 +160,6 @@ struct FEX_PACKED X80SoftFloat {
     // This is more reliable than custom NaN detection
     bool gt = !(*eq) && !(*lt) && extF80_le(state, rhs, lhs);
     *nan = !(*eq) && !(*lt) && !gt;
-  }
-
-  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FSCALE(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {
-#ifdef DEBUG_X86_FLOAT
-    BIGFLOAT Result;
-    asm(R"(
-    fninit;
-    fldt %[rhs]; # st1
-    fldt %[lhs]; # st0
-    fscale; # st0 = st0 * 2^(rdint(st1))
-    fstpt %[result];
-    ffreep %%st(0);
-    )"
-        : [result] "=m"(Result)
-        : [lhs] "m"(lhs), [rhs] "m"(rhs)
-        : "st", "st(1)");
-
-    return Result;
-#else
-    extFloat80_t Zero {0, 0};
-    if (extF80_eq(state, lhs, Zero)) {
-      // FSCALE(0, +Inf) is 0 * Inf, which is invalid. FSCALE(0, anything
-      // else) is still 0.
-      if (rhs.Top.Exponent == 0x7FFF && rhs.Top.Sign == 0 && (rhs.Significand & 0x7FFFFFFFFFFFFFFFULL) == 0) {
-        state->exceptionFlags |= softfloat_flag_invalid;
-        X80SoftFloat QNaN(0, 0x7FFFUL, 0xC000000000000000ULL);
-        return QNaN;
-      }
-      return lhs;
-    }
-    X80SoftFloat Int = FRNDINT(state, rhs, softfloat_round_minMag);
-    BIGFLOAT Src2_d = Int.ToFMax(state);
-    Src2_d = FEXCore::cephes_128bit::exp2l(Src2_d);
-    X80SoftFloat Src2_X80(state, Src2_d);
-    X80SoftFloat Result = extF80_mul(state, lhs, Src2_X80);
-    return Result;
-#endif
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat F2XM1(softfloat_state* state, const X80SoftFloat& lhs) {
@@ -398,6 +206,17 @@ struct FEX_PACKED X80SoftFloat {
 
     auto Tmp = f128_mul(state, Src2_d, FEXCore::cephes_128bit::log2l(Src1_d));
     return X80SoftFloat(state, Tmp);
+#endif
+  }
+
+  FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat FYL2XP1(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs) {
+#ifdef DEBUG_X86_FLOAT
+    return FYL2X(state, FADD(state, lhs, i32_to_extF80(1)), rhs);
+#else
+    // The sum has more than the 64 bits of an x87 register.
+    static const float128_t one {0x0ULL, 0x3fff000000000000ULL};
+    auto Sum = f128_add(state, lhs.ToFMax(state), one);
+    return X80SoftFloat(state, f128_mul(state, rhs.ToFMax(state), FEXCore::cephes_128bit::log2l(Sum)));
 #endif
   }
 
@@ -540,7 +359,12 @@ struct FEX_PACKED X80SoftFloat {
 
   BIGFLOAT ToFMax(softfloat_state* state) const {
 #if BIGFLOATSIZE == 16
-    const float128_t Result = extF80_to_f128(state, *this);
+    extFloat80_t Value = *this;
+    if (Top.Exponent == 0 && (Significand & IntegerBit)) {
+      // Denormal numbers have the same exponent as the smallest normal ones, and may have the integer bit too. SoftFloat doesn't expect that.
+      Value.signExp |= 1;
+    }
+    const float128_t Result = extF80_to_f128(state, Value);
     return std::bit_cast<BIGFLOAT>(Result);
 #else
     BIGFLOAT result {};
@@ -653,7 +477,6 @@ struct FEX_PACKED X80SoftFloat {
 private:
   static constexpr uint64_t IntegerBit = (1ULL << 63);
   static constexpr uint64_t Bottom62Significand = ((1ULL << 62) - 1);
-  static constexpr uint32_t ExponentBias = 16383;
 
   // Helper function to check for infinity and set invalid operation flag.
   // Returns true if infinity is dealt with, false otherwise.

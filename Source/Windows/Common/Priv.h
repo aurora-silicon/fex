@@ -12,11 +12,15 @@ static inline __PEB* GetCurrentPEB() {
   return GetCurrentTEB()->Peb;
 }
 
+namespace FEX::Windows {
+void SetFEXLastError(ULONG Error);
+} // namespace FEX::Windows
+
 static inline bool WinAPIReturn(NTSTATUS Status) {
   if (!Status) {
     return true;
   }
-  GetCurrentTEB()->LastErrorValue = RtlNtStatusToDosError(Status);
+  FEX::Windows::SetFEXLastError(RtlNtStatusToDosError(Status));
   return false;
 }
 

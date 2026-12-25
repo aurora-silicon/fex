@@ -189,8 +189,14 @@ static void FEX_rp_memory_decommit(void* address, size_t size) {
     return;
   }
 
-  if (madvise(address, size, MADV_DONTNEED)) {
-    fprintf(stderr, "Failed to decommit VMA region.");
+  // rpmalloc expects zeros when it commits a page of 64 KB again. The first call fails for locked memory, see VirtualDontNeed.
+#ifndef MADV_DONTNEED_LOCKED
+  constexpr int MADV_DONTNEED_LOCKED = 24;
+#endif
+  if (madvise(address, size, MADV_DONTNEED) && madvise(address, size, MADV_DONTNEED_LOCKED) &&
+      (munlock(address, size) || madvise(address, size, MADV_DONTNEED))) {
+    // Larger pages are often only writable at their start, see FEX_rp_memory_commit. They don't need zeros: FEX_rpcalloc clears their blocks.
+    memset(address, 0, std::min<size_t>(size, 64 * 1024 - global_config.page_size));
   }
 
   // Drop the protections back to PROT_NONE so the pages are no longer charged towards VmData.

@@ -211,6 +211,67 @@ TEST_CASE("Signals: Fields of the last fault") {
   CHECK(Result.CR2 == Unmapped);
 }
 
+// Runs an instruction while the stack pointer has the given value.
+static void RunOnStack(uintptr_t Stack, uintptr_t ReadFrom) {
+#ifdef __x86_64__
+#define RUN_ON_STACK(Instruction)                                                                                       \
+  __asm volatile("mov rbx, rsp\n mov rsp, %[Stack]\n" Instruction "\n mov rsp, rbx" ::[Stack] "S"(Stack), "D"(ReadFrom) \
+                 : "rax", "rbx", "memory")
+#define READ_INSTRUCTION "mov al, byte ptr [rdi]"
+#else
+#define RUN_ON_STACK(Instruction)                                                                                       \
+  __asm volatile("mov ebx, esp\n mov esp, %[Stack]\n" Instruction "\n mov esp, ebx" ::[Stack] "S"(Stack), "D"(ReadFrom) \
+                 : "eax", "ebx", "memory")
+#define READ_INSTRUCTION "mov al, byte ptr [edi]"
+#endif
+  if (ReadFrom) {
+    RUN_ON_STACK(READ_INSTRUCTION);
+  } else {
+    RUN_ON_STACK("int3");
+  }
+#undef READ_INSTRUCTION
+#undef RUN_ON_STACK
+}
+
+TEST_CASE("Signals: Fields of a fault without a place for its signal frame") {
+  SetHandlers();
+
+  alignas(16) static uint8_t AltStack[64 * 1024];
+  stack_t Stack {};
+  Stack.ss_sp = AltStack;
+  Stack.ss_size = sizeof(AltStack);
+  REQUIRE(sigaltstack(&Stack, nullptr) == 0);
+  struct sigaction Action {};
+  Action.sa_sigaction = LeavingHandler;
+  Action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  REQUIRE(sigaction(SIGSEGV, &Action, nullptr) == 0);
+
+  const auto PageSize = sysconf(_SC_PAGESIZE);
+  Page None {PROT_NONE};
+  const auto NoStack = None.Address + PageSize;
+
+  // Linux drops the signal and raises a SIGSEGV. That has the trap number, the error code, and CR2 of the fault.
+  const auto Unmapped = UnmappedAddress();
+  CheckPageFault(Write(Unmapped), SEGV_MAPERR, Unmapped, PF_USER | PF_WRITE);
+  CheckNoAddress(CatchFault([=] { RunOnStack(NoStack, 0); }), SIGSEGV, TRAP_BP, Unmapped);
+
+  // Behind the end of a file, which is a SIGBUS
+  const int File = memfd_create("empty", 0);
+  REQUIRE(File != -1);
+  void* Empty = mmap(nullptr, PageSize, PROT_READ, MAP_SHARED, File, 0);
+  REQUIRE(Empty != MAP_FAILED);
+  const auto Address = reinterpret_cast<uintptr_t>(Empty) + 8;
+  const auto Result = CatchFault([=] { RunOnStack(NoStack, Address); });
+  CHECK(Result.Signal == SIGSEGV);
+  CHECK(Result.Code == SI_KERNEL);
+  CHECK(Result.Address == 0);
+  CHECK(Result.TrapNo == TRAP_PF);
+  CHECK(Result.Error == PF_USER);
+  CHECK(Result.CR2 == Address);
+  munmap(Empty, PageSize);
+  close(File);
+}
+
 #ifdef __x86_64__
 TEST_CASE("Signals: Fields for an address that isn't canonical") {
   SetHandlers();

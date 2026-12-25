@@ -779,6 +779,32 @@
         "subs w26, w4, w6",
         "cset x4, eq"
       ]
+    },
+    "Float == in code from MSVC": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "lahf",
+        "test ah, 0x44",
+        "jp .t",
+        "mov ebx, 1",
+        ".t: cmp ecx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "axflag",
+        "mrs x20, nzcv",
+        "lsr w20, w20, #26",
+        "mov w21, #0x203",
+        "movk w21, #0x4247, lsl #16",
+        "lsr w20, w21, w20",
+        "bfi x4, x20, #8, #8",
+        "tbnz w20, #9, #+0x8",
+        "mov w6, #0x1",
+        "eor x27, x7, x5",
+        "subs w26, w7, w5"
+      ]
     }
   }
 }

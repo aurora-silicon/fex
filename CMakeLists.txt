@@ -363,6 +363,18 @@ if (ENABLE_COVERAGE)
   link_libraries(-fprofile-instr-generate -fcoverage-mapping)
 endif()
 
+if (ARCHITECTURE_arm64 AND MINGW)
+  # MinGW/Clang defaults -moutline-atomics off for arm64ec/aarch64 Windows targets,
+  # emitting LL/SC ldaxr/stlxr loops under -march=armv8-a+crc. Enable runtime-dispatched
+  # LSE outline atomics globally (including rpmalloc, FEXCore, and Windows loaders),
+  # backed by IsProcessorFeaturePresent -> RtlIsProcessorFeaturePresent.
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-moutline-atomics" COMPILER_SUPPORTS_OUTLINE_ATOMICS)
+  if (COMPILER_SUPPORTS_OUTLINE_ATOMICS)
+    add_compile_options($<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-moutline-atomics>)
+  endif()
+endif()
+
 if (ENABLE_JEMALLOC_GLIBC_ALLOC)
   # The glibc jemalloc subproject which hooks the glibc allocator.
   # Required for thunks to work.

@@ -49,6 +49,8 @@ enum class SignalEvent : uint32_t {
   ReturnRT,
 };
 
+struct UnalignedAccess;
+
 struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   struct DeferredSignalState {
     siginfo_t Info;
@@ -101,6 +103,20 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
 
     // The guest code of the block that this thread is in may have changed. The next check for signals in JIT code leaves the block.
     bool LeaveBlock {};
+
+    // FEX's handlers need SIGSEGV and SIGBUS for faults, but the guest can also send these at any time. One that interrupts another handler
+    // has to wait for the end of that, unless this is set. It's set while a handler accesses the guest's memory, and while guest code runs
+    // on the stack for signals, which it does after a fault in a handler.
+    bool SentFaultsAllowed {};
+    // The same for the code that the current handler has interrupted. The handler changes it if the thread goes on with other code.
+    bool InterruptedSentFaultsAllowed {};
+    // Which of SIGSEGV and SIGBUS are blocked in the current handler, as a signal mask. The kernel blocks the handler's own signal, and the
+    // other one is blocked once the guest has sent one that has to wait. This can have too many, but not too few. Only this thread uses it,
+    // but its signals can arrive while it's changed.
+    std::atomic<uint64_t> BlockedFaults {};
+
+    // Set while SignalDelegator::HandleUnalignedAccess accesses the guest's memory.
+    std::atomic<UnalignedAccess*> CurrentUnalignedAccess {};
   } SignalInfo {};
 
   // Seccomp thread specific data.
@@ -225,6 +241,7 @@ public:
     // TrackThread is called from the parent thread in CreateNewThread and before RegisterTLSState.
     auto lk = FEXCore::MaskSignalsAndLockMutex(ThreadCreationMutex);
     Threads.emplace_back(Thread);
+    NumThreads = Threads.size();
     for (auto& Parked : ParkedThreads) {
       if (Parked.Thread == Thread->Thread) {
         Parked.Thread = nullptr;
@@ -308,6 +325,11 @@ public:
     return &Threads;
   }
 
+  // Unlike with GetThreads, no lock is needed.
+  bool HasSeveralThreads() const {
+    return NumThreads.load(std::memory_order_relaxed) > 1;
+  }
+
 private:
   StatAlloc Stat;
   FEXCore::Context::Context* CTX;
@@ -316,6 +338,7 @@ private:
   FEXCore::ForkableUniqueMutex ThreadCreationMutex;
   FEXCore::ForkableUniqueMutex LDTMutex;
   fextl::vector<FEX::HLE::ThreadStateObject*> Threads;
+  std::atomic<size_t> NumThreads {};
 
   // FEXCore's states and the call-ret stacks of threads that ended. New threads use them, as it takes long to set these up, and as their
   // caches have the code that threads run when they start and end. That code must stay valid, so invalidation can't skip them.

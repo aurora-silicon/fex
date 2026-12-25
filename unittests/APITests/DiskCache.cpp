@@ -25,6 +25,7 @@
 #include <FEXCore/Utils/Threads.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
@@ -88,8 +89,10 @@ public:
 
 // Exercise the mapped read path too. Closing an fd alone leaves its mapped file alive.
 struct MapCacheFiles {
+  // Live and Peak only count the files with the blocks, one for each database.
   static inline unsigned Live {};
   static inline unsigned Peak {};
+  static inline std::set<void*> Indexes;
   MapCacheFiles() {
     Peak = 0;
     FEXCore::DiskCache::SetFileMapper(
@@ -98,16 +101,22 @@ struct MapCacheFiles {
         if (Base == MAP_FAILED) {
           return nullptr;
         }
-        Peak = std::max(Peak, ++Live);
+        std::error_code Error;
+        if (std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(FD), Error).string().ends_with("_idx.foz")) {
+          Indexes.insert(Base);
+        } else {
+          Peak = std::max(Peak, ++Live);
+        }
         return Base;
       },
       [](void* Address, uint64_t Size) {
-        if (munmap(Address, Size) == 0) {
+        if (munmap(Address, Size) == 0 && Indexes.erase(Address) == 0) {
           --Live;
         }
       });
   }
   ~MapCacheFiles() {
+    CHECK(Indexes.empty());
     FEXCore::DiskCache::SetFileMapper(nullptr, nullptr);
   }
 };
@@ -118,6 +127,8 @@ public:
   // Inspect the cache after the last queued write, before Shutdown clears the index.
   static inline std::filesystem::path InspectBucket;
   static inline std::optional<unsigned> DeletedHandles;
+  static inline unsigned Created {};
+  static inline unsigned Joined {};
 
   pthread_t Handle {};
   bool Joinable = true;
@@ -129,6 +140,7 @@ public:
     if (pthread_join(Handle, Ret) != 0) {
       return false;
     }
+    ++Joined;
     if (!InspectBucket.empty()) {
       unsigned Count = 0;
       for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
@@ -155,6 +167,7 @@ public:
 fextl::unique_ptr<FEXCore::Threads::Thread> CreatePThread(FEXCore::Threads::ThreadFunc Func, void* Arg, FEXCore::Threads::Flags, const char*) {
   auto T = fextl::make_unique<PThread>();
   REQUIRE(pthread_create(&T->Handle, nullptr, Func, Arg) == 0);
+  ++PThread::Created;
   return T;
 }
 
@@ -173,6 +186,14 @@ struct TempDir {
     std::filesystem::remove_all(Path);
   }
 };
+
+// The entries of every record in the index file, while the cache itself only loads the ones it looks up.
+void LoadIndex(FEXCore::DiskCache::IndexedDB& DB, FEXCore::DiskCache::Index& Index, bool& FoundMetadata) {
+  DB.ReadIndex(FoundMetadata);
+  for (const uint64_t LookupKey : DB.GetIndexedKeys()) {
+    DB.LoadEntries(Index, LookupKey);
+  }
+}
 
 void SetupConfig(const TempDir& Dir, uint64_t MaxFileSize) {
   SetThreadPointers();
@@ -436,7 +457,7 @@ TEST_CASE("DiskCache - duplicate writes to one file replay from memory") {
     REQUIRE(Reader.Open(Path.replace_extension().c_str(), true));
     FEXCore::DiskCache::Index Index;
     bool FoundMetadata {};
-    Reader.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Reader, Index, FoundMetadata);
     REQUIRE(FoundMetadata);
     REQUIRE(Index.size() == 1);
     CHECK_FALSE(Index.begin()->second.MoreEntries);
@@ -446,7 +467,7 @@ TEST_CASE("DiskCache - duplicate writes to one file replay from memory") {
     // A separate database with matching records still needs its own entries.
     FEXCore::DiskCache::IndexedDB Other;
     REQUIRE(Other.Open(Path.c_str(), true));
-    Other.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Other, Index, FoundMetadata);
     REQUIRE(Index.begin()->second.MoreEntries);
     REQUIRE(Index.begin()->second.MoreEntries->size() == 2);
     CHECK(Index.begin()->second.MoreEntries->begin()->second.DB == &Other);
@@ -920,6 +941,48 @@ TEST_CASE("DiskCache - the guest can't close the files of the cache") {
   FEXCore::Config::Shutdown();
 }
 
+// Windows programs set breakpoints with SetThreadContext. The frontend ends a block at them, but a stored block goes on.
+TEST_CASE("DiskCache - a thread with an instruction breakpoint compiles its own code") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    auto& State = P.Thread->CurrentFrame->State;
+    P.Compile(0);
+    P.Reopen();
+    REQUIRE(P.Hits(0));
+
+    for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_DEBUG_ADDRESSES; ++i) {
+      State.Dr[i] = P.RIP(0);
+      // Local or global enable, one byte, stops at instructions
+      for (const uint64_t Enable : {1, 2}) {
+        State.Dr7 = Enable << (2 * i);
+        CHECK_FALSE(P.Hits(0));
+      }
+      // Stops at writes, which the frontend doesn't look at
+      State.Dr7 = (1ULL << (2 * i)) | (1ULL << (16 + 4 * i));
+      CHECK(P.Hits(0));
+      // Has an address, but isn't enabled
+      State.Dr7 = 0x400;
+      CHECK(P.Hits(0));
+      State.Dr[i] = 0;
+    }
+
+    // Nothing compiled with a breakpoint is stored.
+    State.Dr[0] = P.RIP(1);
+    State.Dr7 = 1;
+    P.Compile(1);
+    P.Compile(2);
+    State.Dr[0] = 0;
+    State.Dr7 = 0;
+    P.Reopen();
+    CHECK(P.Hits(0));
+    CHECK_FALSE(P.Hits(1));
+    CHECK_FALSE(P.Hits(2));
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - a small current generation loads alongside a larger previous one") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);
@@ -1000,7 +1063,7 @@ TEST_CASE("DiskCache - index reads can split a record or span a large extent lis
 
     Index Entries;
     bool FoundMetadata {};
-    DB.PopulateIndex(Entries, FoundMetadata);
+    LoadIndex(DB, Entries, FoundMetadata);
     REQUIRE(Entries.size() == 3);
     CHECK(Entries.at(1).MainEntry.SparseGuestExtents.size() == 2);
     const auto& Large = Entries.at(2).MainEntry.SparseGuestExtents;
@@ -1009,6 +1072,45 @@ TEST_CASE("DiskCache - index reads can split a record or span a large extent lis
     CHECK(Entries.at(3).MainEntry.Offset > Entries.at(2).MainEntry.Offset);
     CHECK_FALSE(Entries.contains(4));
     CHECK_FALSE(FoundMetadata);
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - an entry is loaded once, when its key is looked up") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    for (uint32_t i = 0; i < 3; ++i) {
+      P.Compile(i);
+    }
+    P.Reopen();
+
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+    auto Path = BucketDir(Dir) / *Files.begin();
+    FEXCore::DiskCache::IndexedDB Reader;
+    REQUIRE(Reader.Open(Path.replace_extension().c_str(), true));
+    bool FoundMetadata {};
+    Reader.ReadIndex(FoundMetadata);
+    CHECK(FoundMetadata);
+    const auto Keys = Reader.GetIndexedKeys();
+    REQUIRE(Keys.size() == 3);
+
+    FEXCore::DiskCache::Index Index;
+    Reader.LoadEntries(Index, Keys[1]);
+    Reader.LoadEntries(Index, Keys[1]);
+    Reader.LoadEntries(Index, Keys[1] + 1);
+    REQUIRE(Index.size() == 1);
+    CHECK(Index.contains(Keys[1]));
+    CHECK_FALSE(Index.begin()->second.MoreEntries);
+
+    // An entry that was loaded and dropped does not come back.
+    Index.clear();
+    Reader.LoadEntries(Index, Keys[1]);
+    CHECK(Index.empty());
+    Reader.LoadEntries(Index, Keys[2]);
+    CHECK(Index.contains(Keys[2]));
   }
   FEXCore::Config::Shutdown();
 }
@@ -1074,7 +1176,7 @@ TEST_CASE("DiskCache - index key validation skips malformed records and keeps th
       REQUIRE(Out.write(reinterpret_cast<const char*>(Key.bytes), sizeof(Key.bytes)).flush());
       FEXCore::DiskCache::Index Index;
       bool FoundMetadata {};
-      Reader.PopulateIndex(Index, FoundMetadata);
+      LoadIndex(Reader, Index, FoundMetadata);
       CHECK(FoundMetadata);
       CHECK(Index.size() == Expected);
     };
@@ -1678,7 +1780,7 @@ TEST_CASE("DiskCache - a mapped reader can load a block appended before it reads
       INFO("Read-only mapping = " << (Reader == &ReadOnly));
       FEXCore::DiskCache::Index Index;
       bool FoundMetadata {};
-      Reader->PopulateIndex(Index, FoundMetadata);
+      LoadIndex(*Reader, Index, FoundMetadata);
       REQUIRE(FoundMetadata);
       REQUIRE(Index.size() == 1);
       const auto& Entry = Index.begin()->second.MainEntry;
@@ -1715,7 +1817,7 @@ TEST_CASE("DiskCache - rejects blob headers whose section counts overflow 32-bit
     REQUIRE(Reader.Open(BasePath, true));
     FEXCore::DiskCache::Index Index;
     bool FoundMetadata {};
-    Reader.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Reader, Index, FoundMetadata);
     REQUIRE(FoundMetadata);
     REQUIRE(Index.size() == 1);
     const uint64_t BlobOffset = Index.begin()->second.MainEntry.Offset;
@@ -1756,11 +1858,11 @@ TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing 
     REQUIRE(Reader.Open(BasePath, true));
     FEXCore::DiskCache::Index InitialIndex;
     bool FoundMetadata {};
-    Reader.PopulateIndex(InitialIndex, FoundMetadata);
+    LoadIndex(Reader, InitialIndex, FoundMetadata);
     REQUIRE(InitialIndex.size() == 1);
     const auto& ValidEntry = InitialIndex.begin()->second.MainEntry;
 
-    // (a) Append a syntactically well-formed index record with GuestSize == 0; PopulateIndex must reject it.
+    // (a) Append a syntactically well-formed index record with GuestSize == 0; LoadEntries must reject it.
     struct __attribute__((packed)) IndexExtra {
       XXH128_hash_t GuestHash;
       uint64_t GuestFootprint;
@@ -1801,7 +1903,7 @@ TEST_CASE("DiskCache - rejects empty GuestSize and handles zero-length trailing 
 
     FEXCore::DiskCache::Index Index;
     FoundMetadata = false;
-    Reader.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Reader, Index, FoundMetadata);
     CHECK(FoundMetadata);
     CHECK(Index.size() == 1);
 
@@ -1922,7 +2024,7 @@ TEST_CASE("DiskCache - concurrent MoreEntries store and lookup with zero memory 
   FEXCore::Config::Shutdown();
 }
 
-TEST_CASE("DiskCache - PopulateIndex recognizes short metadata blobs without duplicating them") {
+TEST_CASE("DiskCache - ReadIndex recognizes short metadata blobs without duplicating them") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);
   FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEFILEMAPPING, "0");
@@ -1943,7 +2045,7 @@ TEST_CASE("DiskCache - PopulateIndex recognizes short metadata blobs without dup
     REQUIRE(Reader.Open(DBBase, true));
     FEXCore::DiskCache::Index Index;
     bool FoundMetadata = false;
-    Reader.PopulateIndex(Index, FoundMetadata);
+    LoadIndex(Reader, Index, FoundMetadata);
     CHECK(FoundMetadata);
     CHECK(Index.empty());
   }
@@ -2250,6 +2352,132 @@ TEST_CASE("DiskCache - a fork that has to retry its locks does not let another s
   FEXCore::Config::Shutdown();
 }
 
+// On Windows, the last thread of a process ends the others and then still runs code.
+TEST_CASE("DiskCache - before a process ends everything is stored, and no thread comes back") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    const unsigned Created = PThread::Created;
+    const unsigned Joined = PThread::Joined;
+    P.Compile(0);
+    P.CTX->PrepareForProcessEnd();
+    CHECK(PThread::Joined == Joined + 1);
+
+    // It can still compile. That isn't stored.
+    P.Compile(1);
+    P.CTX->PrepareForProcessEnd();
+    CHECK(PThread::Created == Created);
+    CHECK(PThread::Joined == Joined + 1);
+
+    // The first process still exists, so its destructor hasn't stored anything.
+    Process Next;
+    CHECK(Next.Hits(0));
+    CHECK_FALSE(Next.Hits(1));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - the end of a process doesn't open another cache file") {
+  TempDir Dir;
+  SetupConfig(Dir, 32 * 1024);
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+
+    // Hold the writer back in its first batch until the end has begun. There is more to store than the file can take.
+    FEXCore::File::File Locker((BucketDir(Dir) / *Files.begin()).c_str(), FEXCore::File::FileModes::READ | FEXCore::File::FileModes::WRITE, false);
+    REQUIRE(Locker.IsValid());
+    REQUIRE(Locker.Lock(1000));
+    constexpr uint32_t Blocks = Process::CodeSize / Process::BlockStride;
+    P.CTX->PauseBeforeFork();
+    for (uint32_t Index = 0; Index < Blocks; ++Index) {
+      P.Compile(Index);
+    }
+    P.CTX->ResumeAfterFork(false);
+
+    const unsigned Joined = PThread::Joined;
+    {
+      std::jthread Unlocker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds {100});
+        Locker.Unlock();
+      });
+      P.CTX->PrepareForProcessEnd();
+    }
+    CHECK(PThread::Joined == Joined + 1);
+    CHECK(CacheFiles(Dir) == Files);
+    CHECK(P.Hits(0));
+
+    Process Next;
+    CHECK(Next.Hits(0));
+    CHECK_FALSE(Next.Hits(Blocks - 1));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - the end of a process doesn't wait long for the writer") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    const auto Files = CacheFiles(Dir);
+    REQUIRE(Files.size() == 1);
+
+    // Each store gives up after a second, so all of them take much longer than the end of the process may.
+    FEXCore::File::File Locker((BucketDir(Dir) / *Files.begin()).c_str(), FEXCore::File::FileModes::READ | FEXCore::File::FileModes::WRITE, false);
+    REQUIRE(Locker.IsValid());
+    REQUIRE(Locker.Lock(1000));
+    constexpr uint32_t Count = 20;
+    P.CTX->PauseBeforeFork();
+    for (uint32_t Index = 0; Index < Count; ++Index) {
+      P.Compile(Index);
+    }
+    P.CTX->ResumeAfterFork(false);
+    CHECK(P.Hits(Count - 1));
+
+    const unsigned Joined = PThread::Joined;
+    const auto Start = std::chrono::steady_clock::now();
+    P.CTX->PrepareForProcessEnd();
+    CHECK(std::chrono::steady_clock::now() - Start < std::chrono::seconds {10});
+    CHECK(PThread::Joined == Joined);
+
+    // The writer could hold a lock when it gets killed, so the cache isn't used any more. The last thread can still compile.
+    CHECK_FALSE(P.Hits(Count - 1));
+    P.Compile(Count);
+    CHECK_FALSE(P.Hits(Count));
+    REQUIRE(Locker.Unlock());
+  }
+  FEXCore::Config::Shutdown();
+}
+
+// On Windows, a thread can start while the process ends.
+TEST_CASE("DiskCache - a thread can compile while the process ends") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    constexpr uint32_t Blocks = Process::CodeSize / Process::BlockStride;
+    std::atomic<uint32_t> Compiled {};
+    {
+      std::jthread Compiler([&] {
+        for (uint32_t Index = 0; Index < Blocks && P.Impl->CompileBlock(P.Thread->CurrentFrame, P.RIP(Index)) != 0; ++Index) {
+          ++Compiled;
+        }
+      });
+      while (Compiled < Blocks / 4) {
+        std::this_thread::yield();
+      }
+      P.CTX->PrepareForProcessEnd();
+    }
+    CHECK(Compiled == Blocks);
+
+    Process Next;
+    CHECK(Next.Hits(0));
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - code that the cache can store is translated as a whole at once") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);
@@ -2298,6 +2526,41 @@ TEST_CASE("DiskCache - a forked child can compile new blocks and reopen the cach
     P.Reopen();
     CHECK(P.Hits(0));
     CHECK(P.Hits(2));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a cache with a damaged header starts anew") {
+  const std::string Ending = GENERATE(".foz", "_idx.foz");
+  // The header is cut off, or something else is there.
+  const bool Cut = GENERATE(false, true);
+  CAPTURE(Ending, Cut);
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Reopen();
+    REQUIRE(P.Hits(0));
+
+    const auto Name = CacheFiles(Dir).begin()->substr(0, CacheFiles(Dir).begin()->size() - 4);
+    const auto File = BucketDir(Dir) / (Name + Ending);
+    const auto IndexFile = BucketDir(Dir) / (Name + "_idx.foz");
+    const auto IndexSize = std::filesystem::file_size(IndexFile);
+    if (Cut) {
+      std::filesystem::resize_file(File, 5);
+    } else {
+      std::fstream(File, std::ios::binary | std::ios::in | std::ios::out).write("damaged", 7);
+    }
+    P.Reopen();
+    CHECK(P.Impl->DiskCache.IsWritingDiskCache());
+    CHECK_FALSE(P.Hits(0));
+    P.Compile(1);
+    P.Reopen();
+    CHECK(P.Hits(1));
+    CHECK(CacheFiles(Dir).size() == 1);
+    // Nothing in the index refers to what was in the old file.
+    CHECK(std::filesystem::file_size(IndexFile) == IndexSize);
   }
   FEXCore::Config::Shutdown();
 }

@@ -218,7 +218,54 @@ DEF_OP(ExitFunction) {
         } else {
           InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
         }
-        ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+
+        // For non-patchable intra-image constant ARM64EC exits, resolve the immutable entry thunk
+        // at JIT compile time so ExitFunctionECDirect can branch directly without loading [x9, #-4].
+        uint64_t ResolvedEntryThunk = 0;
+        if (!Op->PatchSiteAddress && !CTX->CodeCache.IsGeneratingCache && CTX->SyscallHandler) {
+          ResolvedEntryThunk = CTX->SyscallHandler->ResolveArm64ECEntryThunk(Entry, NewRIP);
+        }
+
+        bool UseDirectExit = false;
+        if (ResolvedEntryThunk != 0) {
+          const int64_t Delta = static_cast<int64_t>(ResolvedEntryThunk - NewRIP);
+          const uint64_t AbsDelta = Delta >= 0 ? static_cast<uint64_t>(Delta) : static_cast<uint64_t>(-Delta);
+          if (AbsDelta < (1ULL << 24)) {
+            // Image-relative delta from x9 (relocatable across ASLR / DiskCache): 1-2 ALU ops, 0 memory loads.
+            const uint32_t Hi12 = static_cast<uint32_t>((AbsDelta >> 12) & 0xFFFU);
+            const uint32_t Lo12 = static_cast<uint32_t>(AbsDelta & 0xFFFU);
+            if (Delta >= 0) {
+              if (Hi12 != 0 && Lo12 != 0) {
+                add(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
+                add(ARMEmitter::Size::i64Bit, TMP1.R(), TMP1.R(), Lo12);
+              } else if (Hi12 != 0) {
+                add(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
+              } else {
+                add(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Lo12);
+              }
+            } else {
+              if (Hi12 != 0 && Lo12 != 0) {
+                sub(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
+                sub(ARMEmitter::Size::i64Bit, TMP1.R(), TMP1.R(), Lo12);
+              } else if (Hi12 != 0) {
+                sub(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Hi12, /*LSL12=*/true);
+              } else {
+                sub(ARMEmitter::Size::i64Bit, TMP1.R(), EC_CALL_CHECKER_PC_REG.R(), Lo12);
+              }
+            }
+            UseDirectExit = true;
+          } else if (!CTX->RequiresRelocatableConstants()) {
+            LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ResolvedEntryThunk);
+            BlockSkipDiskCache = true;
+            UseDirectExit = true;
+          }
+        }
+
+        if (UseDirectExit) {
+          ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionECDirect));
+        } else {
+          ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+        }
         if (PushCallRet) {
           // Direct CALL to EC export: blr keeps CPU HW RAS matched to RetToEntryThunk / DispatcherLoopTopEnterEC `ret`.
           blr(TMP2);
@@ -355,8 +402,14 @@ DEF_OP(ExitFunction) {
       PendingRetMissStubs.emplace_back(PendingRetMissStub {.RipReg = RipReg});
       auto& Stub = PendingRetMissStubs.back();
       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+#ifdef ARCHITECTURE_arm64ec
+      // Preserve TMP1 (x10) == GuestReturnRIP on hit for Dispatcher::l_ExitReturnToEC.
+      sub(TMP3, TMP1, RipReg.X());
+      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP3, &Stub.ColdLabel);
+#else
       sub(TMP1, TMP1, RipReg.X());
       cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.ColdLabel);
+#endif
       ret(TMP2);
       return;
     }

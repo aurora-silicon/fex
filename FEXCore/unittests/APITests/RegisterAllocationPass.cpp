@@ -475,6 +475,39 @@ TEST_CASE("ConstrainedRAPass - inline constants leave the list, and what is on b
   CHECK(Add->Reg == PhysicalRegister(RegClass::GPRFixed, 1).Raw);
 }
 
+TEST_CASE("ConstrainedRAPass - two loads of vectors merge unless the CPU is slow with pairs") {
+  const auto CountOps = [](bool SlowVectorPairLoads, IROps Op) {
+    auto PassOwner = CreateRegisterAllocationPass(nullptr, SlowVectorPairLoads);
+    auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+    ConfigureRA(Pass, /*NumGPR=*/4, /*NumFPR=*/4, /*PairRegs=*/2);
+
+    FEXCore::Utils::PooledAllocatorMalloc Alloc;
+    IREmitter E(Alloc, false);
+    E.ReownOrClaimBuffer();
+    auto Header = E._IRHeader(E.Invalid(), 0x45000, 0, 1, 0, 0);
+    OrderedNode* Block = E.CreateCodeNode(true, 0);
+    Header.first->Blocks = E.WrapNode(Block);
+    E.SetCurrentCodeBlock(Block);
+
+    Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref Loaded0 = E._LoadMem(RegClass::FPR, OpSize::i128Bit, Base, E._InlineConstant(16), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref Loaded1 = E._LoadMem(RegClass::FPR, OpSize::i128Bit, Base, E._InlineConstant(32), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref St = E._StoreRegister(E._VAdd(OpSize::i128Bit, OpSize::i64Bit, Loaded0, Loaded1), OpSize::i128Bit);
+    St->Reg = PhysicalRegister(RegClass::FPRFixed, 1).Raw;
+    E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+
+    Pass->Run(&E);
+    const auto Snap = CaptureSnapshot(E.ViewIR());
+    return std::ranges::count(Snap.Blocks.at(0).Ops, Op, &OpSnapshot::Op);
+  };
+
+  CHECK(CountOps(false, OP_LOADMEM) == 0);
+  CHECK(CountOps(false, OP_LOADMEMPAIR) == 1);
+  // Each load keeps its own guest instruction if it faults.
+  CHECK(CountOps(true, OP_LOADMEM) == 2);
+  CHECK(CountOps(true, OP_LOADMEMPAIR) == 0);
+}
+
 TEST_CASE("ConstrainedRAPass - the op after a compare of two inline constants stays the same") {
   constexpr uint32_t NumGPR = 4;
   constexpr uint32_t NumFPR = 4;

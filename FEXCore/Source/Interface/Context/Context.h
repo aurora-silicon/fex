@@ -165,6 +165,8 @@ public:
     bool CarryInverted {true};
     // Some guest state is only stored at the end of the block.
     bool PendingState {false};
+    // The last FLDCW left the rounding mode of the host as it was.
+    bool RoundingInFCW {false};
   };
   [[nodiscard]]
   GuestInstructionInfo GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const;
@@ -176,6 +178,7 @@ public:
   bool HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+  uint32_t RestoreFPCRFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint32_t FPCR) override;
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const uint64_t* HostGPRs, uint64_t PSTATE) override;
   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
   uint64_t FlipHostEFLAGS(uint32_t ChangedEFLAGS, uint64_t* HostGPRs, uint64_t PSTATE) override;
@@ -225,6 +228,7 @@ public:
   void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) override;
   bool PrepareForRightsChange() override;
 #endif
+  void PrepareForProcessEnd() override;
   void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) override;
   void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) override;
   void SetThunkHandler(FEXCore::ThunkHandler* Handler) override;
@@ -647,6 +651,7 @@ private:
   // See QueueRetireOldCodeBuffers. Started at the first code buffer turnover, and again at the next one after PrepareForRightsChange.
   // Last, so that it finishes its work before anything it uses is destroyed.
   FEXCore::ForkableUniqueMutex CodeBufferRetirerLock;
+  bool ProcessEnds {};
   fextl::unique_ptr<WorkQueueThread> CodeBufferRetirer;
 };
 } // namespace FEXCore::Context

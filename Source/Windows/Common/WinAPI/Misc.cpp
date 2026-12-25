@@ -3,6 +3,7 @@
 #define WINAPI
 #define WINBASEAPI
 
+#include <atomic>
 #include <cstdlib>
 #include <cstdio>
 #include <cstdint>
@@ -56,6 +57,10 @@ DLLEXPORT_FUNC(WINBOOL, QueryPerformanceCounter, (LARGE_INTEGER * lpPerformanceC
 
 DLLEXPORT_FUNC(WINBOOL, QueryPerformanceFrequency, (LARGE_INTEGER * lpFrequency)) {
   return RtlQueryPerformanceFrequency(lpFrequency);
+}
+
+DLLEXPORT_FUNC(WINBOOL, IsProcessorFeaturePresent, (DWORD ProcessorFeature)) {
+  return RtlIsProcessorFeaturePresent(ProcessorFeature);
 }
 
 DLLEXPORT_FUNC(void, GetSystemInfo, (LPSYSTEM_INFO lpSystemInfo)) {
@@ -161,12 +166,81 @@ DLLEXPORT_FUNC(DWORD, FormatMessageW,
   UNIMPLEMENTED();
 }
 
+namespace {
+// Keep FEX's internal WinAPI last-error state in a dedicated direct TEB TLS slot
+// instead of TEB->LastErrorValue ([x18, #0x68]), which is shared with guest code
+// on ARM64EC.
+//
+// Sentinel states:
+// - LAST_ERROR_SLOT_UNINIT: not yet allocated (e.g. before .CRT$FEXH runs).
+// - LAST_ERROR_SLOT_UNAVAILABLE: direct slot allocation failed; latched so later
+//   error paths never re-acquire PebLock or touch guest TEB->LastErrorValue.
+constexpr DWORD LAST_ERROR_SLOT_UNINIT = TLS_OUT_OF_INDEXES;
+constexpr DWORD LAST_ERROR_SLOT_UNAVAILABLE = TLS_OUT_OF_INDEXES - 1;
+static_assert(!FEXCore::WinRuntime::IsValidTlsSlot(LAST_ERROR_SLOT_UNINIT));
+static_assert(!FEXCore::WinRuntime::IsValidTlsSlot(LAST_ERROR_SLOT_UNAVAILABLE));
+static_assert(sizeof(void*) >= sizeof(DWORD));
+
+std::atomic<DWORD> LastErrorTlsSlot {LAST_ERROR_SLOT_UNINIT};
+
+// Allocate directly from PEB->TlsBitmap (direct slots 0..63) rather than calling TlsAlloc():
+// - avoids recursive SetLastError(ERROR_NO_MORE_ITEMS) if direct slots are exhausted;
+// - never uses TLS expansion slots (>= 64), which are torn down before FEX thread cleanup.
+[[gnu::noinline]] DWORD AllocLastErrorTlsSlot() {
+  RtlAcquirePebLock();
+  DWORD Slot = LastErrorTlsSlot.load(std::memory_order_relaxed);
+  if (Slot == LAST_ERROR_SLOT_UNINIT) {
+    DWORD NewSlot = TLS_OUT_OF_INDEXES;
+    auto* Peb = GetCurrentPEB();
+    if (Peb && Peb->TlsBitmap) {
+      NewSlot = RtlFindClearBitsAndSet(Peb->TlsBitmap, 1, 1);
+    }
+    if (FEXCore::WinRuntime::IsValidTlsSlot(NewSlot)) {
+      GetCurrentTEB()->TlsSlots[NewSlot] = nullptr;
+      Slot = NewSlot;
+    } else {
+      if (NewSlot != TLS_OUT_OF_INDEXES && Peb && Peb->TlsBitmap) {
+        RtlClearBits(Peb->TlsBitmap, NewSlot, 1);
+      }
+      Slot = LAST_ERROR_SLOT_UNAVAILABLE;
+    }
+    LastErrorTlsSlot.store(Slot, std::memory_order_release);
+  }
+  RtlReleasePebLock();
+  return Slot;
+}
+
+void InitLastErrorTlsSlot() {
+  if (LastErrorTlsSlot.load(std::memory_order_acquire) == LAST_ERROR_SLOT_UNINIT) {
+    (void)AllocLastErrorTlsSlot();
+  }
+}
+
+__attribute__((used, section(".CRT$FEXH"))) void (*_InitLastErrorTlsSlot)(void) = InitLastErrorTlsSlot;
+} // namespace
+
+namespace FEX::Windows {
+void SetFEXLastError(ULONG Error) {
+  DWORD Slot = LastErrorTlsSlot.load(std::memory_order_acquire);
+  if (Slot == LAST_ERROR_SLOT_UNINIT) [[unlikely]] {
+    Slot = AllocLastErrorTlsSlot();
+  }
+  if (FEXCore::WinRuntime::IsValidTlsSlot(Slot)) [[likely]] {
+    GetCurrentTEB()->TlsSlots[Slot] = reinterpret_cast<void*>(static_cast<uintptr_t>(Error));
+  }
+}
+} // namespace FEX::Windows
+
 DLLEXPORT_FUNC(DWORD, GetLastError, ()) {
-  return GetCurrentTEB()->LastErrorValue;
+  const DWORD Slot = LastErrorTlsSlot.load(std::memory_order_acquire);
+  if (!FEXCore::WinRuntime::IsValidTlsSlot(Slot)) [[unlikely]] {
+    return ERROR_SUCCESS;
+  }
+  return static_cast<DWORD>(reinterpret_cast<uintptr_t>(GetCurrentTEB()->TlsSlots[Slot]));
 }
 
 DLLEXPORT_FUNC(void, SetLastError, (DWORD dwErrCode)) {
-  GetCurrentTEB()->LastErrorValue = dwErrCode;
+  FEX::Windows::SetFEXLastError(dwErrCode);
 }
 
 DLLEXPORT_FUNC(LONG, RegOpenKeyExA, (HKEY hKey, LPCSTR lpSubKey, DWORD ulOptions, REGSAM samDesired, PHKEY phkResult)) {

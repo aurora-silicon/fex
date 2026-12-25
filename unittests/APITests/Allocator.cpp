@@ -261,25 +261,26 @@ TEST_CASE("CollectMemoryGaps handles overlong lines without hanging") {
   REQUIRE(pipe(PipeFDs) == 0);
 
   // Two lines exceeding the 2048-byte internal buffer (up to Linux PATH_MAX),
-  // including a final line without a trailing newline. Total size (~9.8 KiB) fits
-  // inside the default 64 KiB Linux pipe buffer without needing a writer thread.
+  // including a final line without a trailing newline.
   const std::string MapsData = "00100000-00102000 r--p 00000000 00:00 0 /" + std::string(2500, 'a') + "\n" +
                                "00200000-00204000 r-xp 00000000 00:00 0 /" + std::string(4500, 'b') + "\n" +
                                "00280000-00290000 rw-p 00000000 00:00 0 /" + std::string(2600, 'c');
 
-  REQUIRE(write(PipeFDs[1], MapsData.data(), MapsData.size()) == static_cast<ssize_t>(MapsData.size()));
-  close(PipeFDs[1]);
-
+  // The reader has to run before the write. If the user has many pipes open, Linux gives new ones only 8 KiB or less, and MapsData doesn't fit.
   pid_t Pid = fork();
   REQUIRE(Pid >= 0);
   if (Pid == 0) {
     alarm(5);
+    close(PipeFDs[1]);
     auto Mappings = FEXCore::Allocator::CollectMemoryGaps(0x0, 0x300000, PipeFDs[0]);
     const bool Ok = Mappings.size() == 4 && Mappings[0] == FromTo(0x0, 0x100000) && Mappings[1] == FromTo(0x102000, 0x200000) &&
                     Mappings[2] == FromTo(0x204000, 0x280000) && Mappings[3] == FromTo(0x290000, 0x300000);
     _exit(Ok ? 0 : 1);
   }
   close(PipeFDs[0]);
+
+  CHECK(write(PipeFDs[1], MapsData.data(), MapsData.size()) == static_cast<ssize_t>(MapsData.size()));
+  close(PipeFDs[1]);
 
   int Status = 0;
   REQUIRE(waitpid(Pid, &Status, 0) == Pid);

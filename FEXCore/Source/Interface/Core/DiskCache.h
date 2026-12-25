@@ -141,6 +141,10 @@ namespace DiskCache {
   class FOZFile {
   public:
     bool Open(const fextl::string& CacheFileName, bool ReadOnly);
+    // Whether the last Open failed because the start of the file isn't what FEX writes there.
+    bool IsDamaged() const {
+      return Damaged;
+    }
     bool Lock(uint32_t TimeoutMS) {
       if (!FD) {
         return false;
@@ -169,6 +173,7 @@ namespace DiskCache {
     fextl::string FileName;
     fextl::unique_ptr<File::File> FD;
     bool ReadOnly = false;
+    bool Damaged = false;
   };
 
   // A block for IndexedDB::StoreCacheBlobs, which fills in IndexEntry and Stored.
@@ -185,7 +190,15 @@ namespace DiskCache {
   public:
     ~IndexedDB();
     bool Open(const fextl::string& CacheDBName, bool ReadOnly, bool AllowMapping = true);
-    void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
+    // Whether Open failed because one of the files is damaged. No process can use them again then.
+    bool IsDamaged() const {
+      return CacheFOZ.IsDamaged() || IndexFOZ.IsDamaged() || OnlyIndex;
+    }
+    // Finds the records of the index file. LoadEntries has to be called for a key before looking it up in CacheIndex.
+    void ReadIndex(bool& FoundMetadata);
+    void LoadEntries(Index& CacheIndex, uint64_t LookupKey);
+    // One for each record that isn't loaded yet.
+    fextl::vector<uint64_t> GetIndexedKeys() const;
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
                         MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
@@ -208,6 +221,23 @@ namespace DiskCache {
     void (*Unmap)(void*, uint64_t) {};
     std::atomic<uint64_t> CacheFileSize;
     FOZFile IndexFOZ;
+
+    // The file has the blocks of every program that shares the cache, and most programs use few of them.
+    // So only this is kept for a record until its key is looked up.
+    struct IndexRecord {
+      uint64_t LookupKey;
+      uint64_t Offset; // in IndexData
+    };
+    static constexpr uint64_t LOADED_RECORD = ~0ULL;
+    fextl::vector<IndexRecord> IndexRecords; // sorted by key, then in the order of the file
+    uint64_t IndexedCacheSize {};
+    std::span<const uint8_t> IndexData; // the records of the index file, in IndexFileMapping or IndexCopy
+    uint8_t* IndexFileMapping = nullptr;
+    uint64_t IndexMappingSize {};
+    fextl::vector<uint8_t> IndexCopy;
+    bool AllowMapping = false;
+
+    bool OnlyIndex = false;
     bool ReadOnly = false;
     bool MaxSizeReached = false;
 
@@ -222,6 +252,9 @@ namespace DiskCache {
 
     void PauseBeforeFork();
     void ResumeAfterFork(bool Child);
+    // Does the stores that wait for the Writer and ends it. Later ones are dropped. Doesn't open another file, so stores that don't fit
+    // the current one are dropped too. If the Writer hasn't ended at Deadline, lookups find nothing any more. Else they still work.
+    void StopStoring(std::chrono::steady_clock::time_point Deadline);
 
     // Callers hold the code invalidation mutex shared until the last use of the cached entry.
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
@@ -278,15 +311,17 @@ namespace DiskCache {
     void StoreToRWCacheDB(std::span<PendingStore> Stores);
     void PublishStores(std::span<PendingStore> Stores, std::span<const StoreRequest> Requests);
     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
+    Index::iterator FindLocked(uint64_t LookupKey);
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
 
     bool Initialized {};
-    bool ReadingDiskCache {};
+    std::atomic<bool> ReadingDiskCache {};
     bool WritingDiskCache {};
+    std::atomic<bool> StoringStopped {};
     FEXCore::Context::ContextImpl* CTX;
     XXH128_hash_t BucketHash;
     fextl::vector<fextl::unique_ptr<IndexedDB>> ROCacheDBs;
-    // After Init, RWCacheDB and RWGeneration are only used by the Writer.
+    // After Init, only the Writer changes these, and the pointers only while it holds IndexLock: FindLocked uses them.
     fextl::unique_ptr<IndexedDB> RWCacheDB;
     fextl::unique_ptr<IndexedDB> PreviousRWCacheDB;
     uint32_t RWGeneration {};

@@ -246,7 +246,6 @@ constexpr bool IsNonBarrierOp(IROps Op) {
 constexpr bool IsNonBarrierVectorOp(IROps Op) {
   switch (Op) {
   case OP_VEXTRACTTOGPR:
-  case OP_FLOAT_TOGPR_S:
   case OP_FLOAT_TOGPR_ZS:
   case OP_VFADDSCALARINSERT:
   case OP_VFSUBSCALARINSERT:
@@ -361,7 +360,6 @@ constexpr bool IsNonBarrierVectorOp(IROps Op) {
   case OP_FLOAT_FROMGPR_S:
   case OP_FLOAT_FTOF:
   case OP_VECTOR_STOF:
-  case OP_VECTOR_FTOS:
   case OP_VECTOR_FTOZS:
   case OP_VECTOR_FTOF:
   case OP_VECTOR_FTOI:

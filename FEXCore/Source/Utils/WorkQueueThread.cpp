@@ -43,6 +43,27 @@ void WorkQueueThread::Resume() {
   CV.notify_one();
 }
 
+bool WorkQueueThread::Finish(std::chrono::steady_clock::time_point Deadline) {
+  if (!Thread || !Thread->joinable()) {
+    return true;
+  }
+  {
+    auto lk = TryLockUntil(Mutex, Deadline);
+    if (!lk) {
+      return false;
+    }
+    Stop = true;
+    CV.notify_one();
+    if (!IdleCV.wait_until(lk, Deadline, [this] { return Ended; })) {
+      return false;
+    }
+  }
+  // It has left its loop, so this doesn't take long.
+  Thread->join(nullptr);
+  Thread.reset();
+  return true;
+}
+
 void WorkQueueThread::ThreadProc() {
   std::unique_lock lk {Mutex};
   while (true) {
@@ -50,6 +71,8 @@ void WorkQueueThread::ThreadProc() {
     if (Queue.empty()) {
       // nothing to do? must be stopping
       LOGMAN_THROW_A_FMT(Stop, "WorkQueueThread wakes up empty but no Stop?");
+      Ended = true;
+      IdleCV.notify_all();
       return;
     }
 

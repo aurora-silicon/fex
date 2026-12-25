@@ -207,6 +207,11 @@ void OpDispatchBuilder::CalculateOF(IR::OpSize SrcSize, Ref Res, Ref Src1, Ref S
 }
 
 Ref OpDispatchBuilder::LoadPFRaw(bool Mask, bool Invert) {
+  if (FloatComparePF) {
+    Ref PF = _Bfe(OpSize::i32Bit, 1, 9, FloatComparePF);
+    return Invert ? PF : _Xor(OpSize::i32Bit, PF, _InlineConstant(1));
+  }
+
   // Most blocks do not read parity, so PF optimization is gated on this flag.
   CurrentHeader->ReadsParity = true;
 

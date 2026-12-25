@@ -199,6 +199,25 @@ private:
   };
   fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
 
+  using OpType = void (Arm64JITCore::*)(const IR::IROp_Header* IROp, IR::Ref Node);
+
+  // The rare case of an operation that checks for it with a branch, behind the code of the block.
+  struct PendingOpStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel ResumeLabel;
+    OpType Emit;
+    const IR::IROp_Header* IROp;
+    IR::Ref Node;
+    // The guest instruction that the stub belongs to, for signals.
+    FEXCore::Core::DebugDataGuestOpcode GuestOpcode;
+  };
+  fextl::vector<PendingOpStub> PendingOpStubs;
+  // The reference is valid until the next stub is added.
+  PendingOpStub& AddOpStub(OpType Emit, const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitVMAddUBSStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitVMAddUBSWDStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitSetRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node);
+
   // Raises #DE for one division.
   struct PendingDivideErrorStub {
     ARMEmitter::ForwardLabel Label;
@@ -763,7 +782,6 @@ private:
     // halving spill-stack L1D footprint while preserving 16-byte SP alignment.
     return HostSupportsSVE256 ? 32U : 16U;
   }
-  using OpType = void (Arm64JITCore::*)(const IR::IROp_Header* IROp, IR::Ref Node);
 
   using ScalarFMAOpCaller =
     std::function<void(ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src1, ARMEmitter::VRegister Src2, ARMEmitter::VRegister Src3)>;

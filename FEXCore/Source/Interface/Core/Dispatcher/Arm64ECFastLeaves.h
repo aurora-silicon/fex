@@ -4,10 +4,7 @@
 #include <CodeEmitter/Emitter.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
-#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/HLE/SyscallHandler.h>
-#include <FEXCore/Utils/MathUtils.h>
-#include "Interface/Core/LookupCache.h"
 #include "Interface/IR/IR.h"
 
 #include <cstddef>
@@ -146,62 +143,6 @@ inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64
   return Emit.GetCursorAddress<uintptr_t>() - Base;
 }
 
-// Emit the part of DispatcherLoopTopEnterEC that tells a native call to guest code from a native return to it.
-//   x9  = guest target (EC_CALL_CHECKER_PC_REG)
-//   x12 = nonzero for a call, zero for a return (EC_ENTRY_IS_CALL_REG)
-//   x17 = REG_CALLRET_SP
-//   x28 = STATE (CpuStateFrame*)
-// Leaves to translated code if it can, and falls through with x9, x17 and x28 live otherwise. Clobbers x10, x11 and x13.
-inline void EmitArm64ECGuestEntry(ARMEmitter::Emitter& Emit) {
-  using namespace ARMEmitter;
-
-  constexpr auto Target = XReg::x9;
-  constexpr auto IsCall = Reg::r12;
-  constexpr auto CallRetSP = XReg::x17;
-  constexpr auto StateReg = XReg::x28;
-  ForwardLabel l_Return;
-  ForwardLabel l_Hit;
-  ForwardLabel l_Miss;
-
-  (void)Emit.cbz(Size::i32Bit, IsCall, &l_Return);
-
-  // The guest function's RET pops one call-ret stack entry. Without an entry of its own it would pop the one of the guest code
-  // that called the native code. That would make the return to that code miss, and as that entry holds a host address, RET
-  // would leave through the CPU's return predictor to the wrong address, which also spoils the prediction of all outer returns.
-  // An empty entry never matches, and RET then leaves with BR, so the CPU's entry for the native call stays for the native return.
-  Emit.stp<IndexType::PRE>(XReg::zr, XReg::zr, CallRetSP, -0x10);
-
-  // Look in the L1 cache first, as calls in translated code do. It only holds translated guest code, so a hit needs neither the
-  // EC bitmap nor the L2 cache. Single-stepping has to take the slow path, which checks TF as well.
-  // Unused and erased entries have a guest address of zero, so a call to address zero must not use the L1 cache.
-  Emit.ldrb(WReg::w10, StateReg, offsetof(Core::CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
-  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_Miss);
-  (void)Emit.cbz(Size::i64Bit, Target.R(), &l_Miss);
-  Emit.ldp<IndexType::OFFSET>(XReg::x10, XReg::x11, StateReg, offsetof(Core::CpuStateFrame, State.L1Pointer));
-  Emit.eor(Size::i64Bit, Reg::r13, Target.R(), Target.R(), ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
-  Emit.and_(Size::i64Bit, Reg::r11, Reg::r11, Reg::r13, ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
-  Emit.add(Size::i64Bit, Reg::r10, Reg::r10, Reg::r11);
-  static_assert(LookupCache::L1_WAYS == 2);
-  Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x13, XReg::x10);
-  Emit.sub(Size::i64Bit, Reg::r13, Reg::r13, Target.R());
-  (void)Emit.cbz(Size::i64Bit, Reg::r13, &l_Hit);
-  Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x13, XReg::x10, sizeof(LookupCache::LookupCacheEntry));
-  Emit.sub(Size::i64Bit, Reg::r13, Reg::r13, Target.R());
-  (void)Emit.cbnz(Size::i64Bit, Reg::r13, &l_Miss);
-  (void)Emit.Bind(&l_Hit);
-  Emit.br(XReg::x11);
-
-  // Try to return with the call-ret stack, which also keeps it balanced.
-  (void)Emit.Bind(&l_Return);
-  Emit.ldp<IndexType::OFFSET>(XReg::x10, XReg::x11, CallRetSP);
-  Emit.sub(Size::i64Bit, Reg::r10, Target.R(), Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_Miss);
-  Emit.add(Size::i64Bit, CallRetSP.R(), CallRetSP.R(), 0x10);
-  Emit.ret(XReg::x11);
-
-  (void)Emit.Bind(&l_Miss);
-}
-
 // Emit the ARM64EC direct-JIT fast-leaf stubs (DirectCallECLeaf0Arg/1Arg, FastLeaf_QPC,
 // FastLeaf_EnterCS, FastLeaf_LeaveCS) using the exact ARM64EC register ABI:
 //   x0  = guest RCX (arg0)
@@ -295,8 +236,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldr(CallRetSP, StateReg, Offsets.CallRetSP);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   // ---------------------------------------------------------------------------
@@ -341,8 +282,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.movz(WReg::w8, 1); // x64 RAX = TRUE (zero-extended to x8)
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_QpcShift32);
@@ -395,8 +336,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_EcsContended);
@@ -445,8 +386,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_LcsRecursive);
@@ -496,8 +437,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   AlignCode16();
@@ -522,8 +463,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.b(Condition::CC_NE, &l_SrwAcqShRetry);
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_SrwAcqShRetry);
@@ -554,8 +495,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.b(Condition::CC_NE, &l_SrwRelShRetry);
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   (void)Emit.Bind(&l_SrwRelShRetry);
@@ -581,8 +522,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
   Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
   Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_CallRetMiss);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
   Emit.ret(XReg::x11);
 
   return Addrs;
@@ -659,8 +600,8 @@ inline uint64_t EmitArm64ECInlineQPCFastPath(ARMEmitter::Emitter& Emit, const Ar
     // Tail JMP (e.g. ntdll .hexpthk FFS): pop guest return RIP and verify CallRetStack.
     Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
     Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-    Emit.sub(Size::i64Bit, Reg::r10, Reg::r9, Reg::r10);
-    (void)Emit.cbnz(Size::i64Bit, Reg::r10, RetMissColdStub);
+    Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+    (void)Emit.cbnz(Size::i64Bit, Reg::r12, RetMissColdStub);
     Emit.ret(XReg::x11);
   }
 

@@ -1902,22 +1902,6 @@ DEF_OP(Float_ToGPR_ZS) {
   }
 }
 
-DEF_OP(Float_ToGPR_S) {
-  EnsureAFPActive();
-  auto Op = IROp->C<IR::IROp_Float_ToGPR_S>();
-
-  ARMEmitter::Register Dst = GetReg(Node);
-  ARMEmitter::VRegister Src = GetVReg(Op->Scalar);
-
-  if (Op->SrcElementSize == IR::OpSize::i64Bit) {
-    frinti(VTMP1.D(), Src.D());
-    fcvtzs(ConvertSize(IROp), Dst, VTMP1.D());
-  } else {
-    frinti(VTMP1.S(), Src.S());
-    fcvtzs(ConvertSize(IROp), Dst, VTMP1.S());
-  }
-}
-
 DEF_OP(FCmp) {
   EnsureAFPActive();
   auto Op = IROp->C<IR::IROp_FCmp>();

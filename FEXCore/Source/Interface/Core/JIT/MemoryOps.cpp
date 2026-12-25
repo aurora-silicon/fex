@@ -68,7 +68,7 @@ DEF_OP(LoadContextPair) {
     switch (IROp->Size) {
     case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.S(), Dst2.S(), STATE, Op->Offset); break;
     case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.D(), Dst2.D(), STATE, Op->Offset); break;
-    case IR::OpSize::i128Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), STATE, Op->Offset); break;
+    case IR::OpSize::i128Bit: LoadVectorPair(Dst1, Dst2, STATE.R(), Op->Offset); break;
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemPair size: {}", IROp->Size); break;
     }
   }
@@ -846,7 +846,7 @@ DEF_OP(LoadMemPair) {
     switch (IROp->Size) {
     case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.S(), Dst2.S(), Addr, Op->Offset); break;
     case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.D(), Dst2.D(), Addr, Op->Offset); break;
-    case IR::OpSize::i128Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), Addr, Op->Offset); break;
+    case IR::OpSize::i128Bit: LoadVectorPair(Dst1, Dst2, Addr, Op->Offset); break;
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemPair size: {}", IROp->Size); break;
     }
   }
@@ -2343,7 +2343,14 @@ DEF_OP(MemCpy) {
       str<Index>(VTMP1.Q(), TMP2, Offset);
       break;
     case 32:
-      ldp<Index>(VTMP1.Q(), VTMP2.Q(), TMP3, Offset);
+      if constexpr (Index == ARMEmitter::IndexType::POST) {
+        LoadVectorPairPostIndex(VTMP1, VTMP2, TMP3.R(), Offset);
+      } else if (!CTX->HostFeatures.HasSlowVectorPairLoads) {
+        ldp<Index>(VTMP1.Q(), VTMP2.Q(), TMP3, Offset);
+      } else {
+        sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, Bytes);
+        LoadVectorPair(VTMP1, VTMP2, TMP3.R(), 0);
+      }
       stp<Index>(VTMP1.Q(), VTMP2.Q(), TMP2, Offset);
       break;
     default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Bytes); break;
@@ -2374,7 +2381,7 @@ DEF_OP(MemCpy) {
       str(VTMP1.Q(), MemRegDest, Offset);
       break;
     case 32:
-      ldp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP2.Q(), MemRegSrc, Offset);
+      LoadVectorPair(VTMP1, VTMP2, MemRegSrc, Offset);
       stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP2.Q(), MemRegDest, Offset);
       break;
     default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, Bytes); break;

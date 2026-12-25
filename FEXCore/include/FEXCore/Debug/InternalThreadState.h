@@ -126,6 +126,12 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
 
   // Can be reprotected as RO to trigger an interrupt at generated code block entrypoints
   alignas(FEXCore::Utils::FEX_PAGE_SIZE) uint8_t InterruptFaultPage[FEXCore::Utils::FEX_PAGE_SIZE];
+
+#ifdef ARCHITECTURE_arm64ec
+  // Direct exit-thunk return handler used by Dispatcher::l_ExitReturnToEC (placed after
+  // InterruptFaultPage so BaseFrameState -> InterruptFaultPage offset stays 3776 bytes).
+  uint64_t ExitFunctionECReturn {};
+#endif
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
 // Maximum unsigned-offset store range for fault page.
