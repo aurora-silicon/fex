@@ -130,12 +130,11 @@
       ]
     },
     "add al, 1": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": "0x04",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "lsl w0, w4, #24",
-        "cmn w0, w20, lsl #24",
+        "mov w0, #0x1000000",
+        "cmn w0, w4, lsl #24",
         "add w26, w4, #0x1 (1)",
         "mov x20, x4",
         "bfxil x20, x26, #0, #8",
@@ -147,12 +146,11 @@
       ]
     },
     "add ax, 1": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": "0x05",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "lsl w0, w4, #16",
-        "cmn w0, w20, lsl #16",
+        "mov w0, #0x10000",
+        "cmn w0, w4, lsl #16",
         "add w26, w4, #0x1 (1)",
         "mov x20, x4",
         "bfxil x20, x26, #0, #16",
@@ -188,13 +186,12 @@
       ]
     },
     "add al, -1": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": "0x04",
       "ExpectedArm64ASM": [
-        "mov w20, #0xff",
         "mvn w27, w4",
-        "lsl w0, w4, #24",
-        "cmn w0, w20, lsl #24",
+        "mov w0, #0xff000000",
+        "cmn w0, w4, lsl #24",
         "add w26, w4, #0xff (255)",
         "bfxil x4, x26, #0, #8",
         "mrs x20, nzcv",
@@ -208,8 +205,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0xffff",
         "mvn w27, w4",
-        "lsl w0, w4, #16",
-        "cmn w0, w20, lsl #16",
+        "mov w0, #0xffff0000",
+        "cmn w0, w4, lsl #16",
         "add w26, w4, w20",
         "bfxil x4, x26, #0, #16",
         "mrs x20, nzcv",
@@ -1300,12 +1297,11 @@
       ]
     },
     "sub al, 1": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "0x2C",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "lsl w0, w4, #24",
-        "cmp w0, w20, lsl #24",
+        "mov w0, #0xff000000",
+        "cmn w0, w4, lsl #24",
         "sub w26, w4, #0x1 (1)",
         "mov x20, x4",
         "bfxil x20, x26, #0, #8",
@@ -1314,12 +1310,11 @@
       ]
     },
     "sub ax, 1": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "0x2D",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "lsl w0, w4, #16",
-        "cmp w0, w20, lsl #16",
+        "mov w0, #0xffff0000",
+        "cmn w0, w4, lsl #16",
         "sub w26, w4, #0x1 (1)",
         "mov x20, x4",
         "bfxil x20, x26, #0, #16",
@@ -1346,13 +1341,12 @@
       ]
     },
     "sub al, -1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": "0x2C",
       "ExpectedArm64ASM": [
-        "mov w20, #0xff",
         "mvn w27, w4",
-        "lsl w0, w4, #24",
-        "cmp w0, w20, lsl #24",
+        "mov w0, #0x1000000",
+        "cmn w0, w4, lsl #24",
         "sub w26, w4, #0xff (255)",
         "bfxil x4, x26, #0, #8"
       ]
@@ -1363,8 +1357,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0xffff",
         "mvn w27, w4",
-        "lsl w0, w4, #16",
-        "cmp w0, w20, lsl #16",
+        "mov w0, #0x10000",
+        "cmn w0, w4, lsl #16",
         "sub w26, w4, w20",
         "bfxil x4, x26, #0, #16"
       ]
@@ -1644,23 +1638,21 @@
       ]
     },
     "cmp al, 1": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x3C",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "lsl w0, w4, #24",
-        "cmp w0, w20, lsl #24",
+        "mov w0, #0xff000000",
+        "cmn w0, w4, lsl #24",
         "sub w26, w4, #0x1 (1)",
         "mov x27, x4"
       ]
     },
     "cmp ax, 1": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x3D",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "lsl w0, w4, #16",
-        "cmp w0, w20, lsl #16",
+        "mov w0, #0xffff0000",
+        "cmn w0, w4, lsl #16",
         "sub w26, w4, #0x1 (1)",
         "mov x27, x4"
       ]
@@ -1682,13 +1674,12 @@
       ]
     },
     "cmp al, -1": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x3C",
       "ExpectedArm64ASM": [
-        "mov w20, #0xff",
         "mvn w27, w4",
-        "lsl w0, w4, #24",
-        "cmp w0, w20, lsl #24",
+        "mov w0, #0x1000000",
+        "cmn w0, w4, lsl #24",
         "sub w26, w4, #0xff (255)"
       ]
     },
@@ -1698,8 +1689,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0xffff",
         "mvn w27, w4",
-        "lsl w0, w4, #16",
-        "cmp w0, w20, lsl #16",
+        "mov w0, #0x10000",
+        "cmn w0, w4, lsl #16",
         "sub w26, w4, w20"
       ]
     },

@@ -466,7 +466,7 @@
     },
     "Narrow cmp reg 0x7f (signed jl - must not promote)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "cmp cl, 0x7f",
         "jl .t",
@@ -474,9 +474,8 @@
         ".t: xor eax, eax"
       ],
       "ExpectedArm64ASM": [
-        "mov w20, #0x7f",
-        "lsl w0, w7, #24",
-        "cmp w0, w20, lsl #24",
+        "mov w0, #0x81000000",
+        "cmn w0, w7, lsl #24",
         "b.lt #+0x4",
         "negs w26, wzr",
         "mov w4, #0x0"
@@ -503,19 +502,18 @@
     },
     "Narrow cmp byte mem 0x31 + lahf (must not promote)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 20,
       "x86Insts": [
         "cmp byte [rdi], 0x31",
         "lahf",
         "test eax, eax"
       ],
       "ExpectedArm64ASM": [
-        "mov w20, #0x31",
-        "ldrb w21, [x11]",
-        "mvn w27, w21",
-        "lsl w0, w21, #24",
-        "cmp w0, w20, lsl #24",
-        "sub w26, w21, #0x31 (49)",
+        "ldrb w20, [x11]",
+        "mvn w27, w20",
+        "mov w0, #0xcf000000",
+        "cmn w0, w20, lsl #24",
+        "sub w26, w20, #0x31 (49)",
         "cset x20, lo",
         "eor x21, x27, x26",
         "ubfx w21, w21, #4, #1",
@@ -588,7 +586,7 @@
         "subs w26, w7, #0x0 (0)"
       ]
     },
-    "Narrow cmp byte mem vs reg (reg unextended - must not promote)": {
+    "Narrow cmp byte mem vs reg (reg zero-extended)": {
       "x86InstructionCount": 4,
       "ExpectedInstructionCount": 7,
       "x86Insts": [
@@ -609,7 +607,7 @@
     },
     "Narrow cmp reg imm8 (unsigned setbe after and)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "and ecx, 0x7f",
         "cmp cl, 0x3f",
@@ -618,8 +616,7 @@
       ],
       "ExpectedArm64ASM": [
         "and w7, w7, #0x7f",
-        "uxtb w20, w7",
-        "cmp w20, #0x3f (63)",
+        "cmp w7, #0x3f (63)",
         "cset x20, ls",
         "bfxil x4, x20, #0, #8",
         "subs w26, w4, #0x0 (0)"
@@ -643,18 +640,17 @@
         "subs w26, w4, #0x0 (0)"
       ]
     },
-    "Narrow add reg 0x80 (unsigned setb - must not promote)": {
+    "Narrow add reg 0x80 (unsigned setb)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "x86Insts": [
         "add cl, 0x80",
         "setb al",
         "test eax, eax"
       ],
       "ExpectedArm64ASM": [
-        "mov w20, #0x80",
-        "lsl w0, w7, #24",
-        "cmn w0, w20, lsl #24",
+        "uxtb w20, w7",
+        "cmp w20, #0x80 (128)",
         "add w20, w7, #0x80 (128)",
         "bfxil x7, x20, #0, #8",
         "cset x20, hs",
@@ -689,6 +685,99 @@
         "cset x20, lt",
         "bfxil x4, x20, #0, #8",
         "subs w26, w4, #0x0 (0)"
+      ]
+    },
+    "BT and JC": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "bt eax, 5",
+        "jc .t",
+        "nop",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "tbnz w4, #5, #+0x4",
+        "negs w26, wzr",
+        "mov w7, #0x0"
+      ]
+    },
+    "BT and JNC": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "bt rax, 45",
+        "jnc .t",
+        "nop",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "tbz x4, #45, #+0x4",
+        "negs w26, wzr",
+        "mov w7, #0x0"
+      ]
+    },
+    "SHR and JC": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "mov ecx, eax",
+        "shr ecx, 3",
+        "jc .t",
+        "nop",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x7, x4",
+        "lsr w20, w7, #3",
+        "mov x21, x7",
+        "mov x7, x20",
+        "tbnz w21, #2, #+0x4",
+        "negs w26, wzr",
+        "mov w7, #0x0"
+      ]
+    },
+    "ADC with zero after an add": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "add rax, rbx",
+        "adc rcx, 0"
+      ],
+      "ExpectedArm64ASM": [
+        "adds x4, x4, x6",
+        "adcs x26, xzr, x7",
+        "cfinv",
+        "mov x27, x7",
+        "mov x7, x26"
+      ]
+    },
+    "SBB with zero after a sub": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "sub rax, rbx",
+        "sbb rcx, 0"
+      ],
+      "ExpectedArm64ASM": [
+        "subs x4, x4, x6",
+        "sbcs x26, x7, xzr",
+        "mov x27, x7",
+        "mov x7, x26"
+      ]
+    },
+    "SETcc and MOVZX": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cmp eax, ebx",
+        "sete al",
+        "movzx eax, al"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x4, x6",
+        "subs w26, w4, w6",
+        "cset x4, eq"
       ]
     },
     "Float == in code from MSVC": {

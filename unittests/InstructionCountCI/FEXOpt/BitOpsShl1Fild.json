@@ -87,7 +87,7 @@
     },
     "shl rax, 1 + adc rdx, 0 (dead flags after)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "shl rax, 1",
         "adc rdx, 0",
@@ -96,8 +96,7 @@
       "ExpectedArm64ASM": [
         "adds x4, x4, x4",
         "mov w7, #0x0",
-        "cfinv",
-        "cinc x5, x5, lo",
+        "adc x5, xzr, x5",
         "negs w26, wzr"
       ]
     },

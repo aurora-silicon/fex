@@ -155,7 +155,7 @@
     },
     "bytemark data xor loop": {
       "x86InstructionCount": 9,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "Saw this in bytemark"
       ],
@@ -173,11 +173,10 @@
       "ExpectedArm64ASM": [
         "mov x5, x4",
         "mov x7, x4",
-        "mov x19, x10",
         "add x4, x4, #0x1 (1)",
         "lsr x5, x5, #6",
         "and w7, w7, #0x3f",
-        "lsl x19, x19, x7",
+        "lsl x19, x10, x7",
         "ldr x20, [x6, x5, sxtx #3]",
         "eor x20, x20, x19",
         "str x20, [x6, x5, sxtx #3]",
@@ -821,7 +820,7 @@
     },
     "Factorio drawSprite+0x520": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "x86Insts": [
         "sub    ecx,0x9",
         "xor    r11d,r11d",
@@ -831,9 +830,8 @@
       "ExpectedArm64ASM": [
         "sub w7, w7, #0x9 (9)",
         "mov w15, #0x0",
-        "mov w20, #0x1",
-        "lsl w0, w7, #24",
-        "cmp w0, w20, lsl #24",
+        "mov w0, #0xff000000",
+        "cmn w0, w7, lsl #24",
         "sub w26, w7, #0x1 (1)",
         "mov x27, x7",
         "csel x15, x10, x15, ls"

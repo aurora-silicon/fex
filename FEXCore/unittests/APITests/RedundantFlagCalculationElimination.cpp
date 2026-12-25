@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <catch2/catch_test_macros.hpp>
 
+#include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/IR/IREmitter.h"
 #include "Interface/IR/PassManager.h"
 #include "Interface/IR/Passes.h"
@@ -797,7 +798,7 @@ TEST_CASE("RFCE - narrow compare with zero keeps all live flags") {
     Result Out {};
     auto IR = IREmit.ViewIR();
     for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
-      if (IROp->Op == OP_SUBNZCV) {
+      if (IROp->Op == OP_SUBNZCV || IROp->Op == OP_SUBWITHFLAGS) {
         const auto* Src2 = IR.GetOp<IROp_Header>(IROp->Args[1]);
         Out.CmpSize = IROp->Size;
         Out.InlineZero = Src2->Op == OP_INLINECONSTANT && Src2->C<IROp_InlineConstant>()->Constant == 0;
@@ -831,11 +832,12 @@ TEST_CASE("RFCE - narrow compare with zero keeps all live flags") {
       CHECK(NoAPFLG.InlineZero);
       CHECK(NoAPFLG.NumRmif == 0);
 
-      // N and V of a compare with anything else need the narrow compare.
+      // N and V of a compare with anything else need the narrow compare, unless
+      // the operand is zero-extended. Then both come from the 32-bit difference.
       const auto NonZero = Run(true, Size, FromMemory, 1);
-      CHECK(NonZero.CmpSize == Size);
-      CHECK(NonZero.HasAPFLGFromCompare);
-      CHECK(NonZero.NumRmif == 0);
+      CHECK(NonZero.CmpSize == (FromMemory ? OpSize::i32Bit : Size));
+      CHECK(NonZero.HasAPFLGFromCompare == !FromMemory);
+      CHECK(NonZero.NumRmif == (FromMemory ? 2 : 0));
     }
   }
 }
@@ -1129,6 +1131,108 @@ TEST_CASE("RFCE FoldVectorBitwise - a deferred dead load that is also a dead sel
   CHECK(Forward == Backward);
 }
 
+TEST_CASE("RFCE - flags don't move into a block that a later one jumps back to") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+
+  enum class Producer { Compare, NarrowCompare, CarryInvert };
+
+  struct Result {
+    // Operations in the block that needs the flags, and in the one that sets them.
+    bool Moved = false;
+    bool Kept = false;
+    // A suspend check on Windows, or a check for signals on Linux without the analysis of loops.
+    bool Checked = false;
+  };
+
+  // The loop tests its condition in Tail. Head needs the flags of the last test, Exit doesn't.
+  auto Run = [&](Producer Kind, bool HeadFirst, bool APFLG) {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 8, 0, 0);
+    auto Entry = IREmit.CreateCodeNode(true, 0);
+    auto Second = IREmit.CreateCodeNode(false, 0x10);
+    auto Third = IREmit.CreateCodeNode(false, 0x20);
+    auto Exit = IREmit.CreateCodeNode(false, 0x30);
+    Header.first->Blocks = IREmit.WrapNode(Entry);
+    IREmit.LinkCodeBlocks(Entry, Second);
+    IREmit.LinkCodeBlocks(Second, Third);
+    IREmit.LinkCodeBlocks(Third, Exit);
+    const Ref Head = HeadFirst ? Second : Third;
+    const Ref Tail = HeadFirst ? Third : Second;
+
+    IREmit.SetCurrentCodeBlock(Entry);
+    IREmit._Jump(Tail);
+
+    IREmit.SetCurrentCodeBlock(Head);
+    // The PAUSE makes a suspend request wait for this loop.
+    IREmit._Yield();
+    Ref Store = IREmit._StoreRegister(IREmit._LoadNZCV(), OpSize::i32Bit);
+    Store->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._Jump(Tail);
+
+    IREmit.SetCurrentCodeBlock(Tail);
+    Ref Src = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i32Bit);
+    CondClass Cond = CondClass::EQ;
+    if (Kind == Producer::Compare) {
+      IREmit._SubNZCV(OpSize::i32Bit, Src, IREmit._InlineConstant(0));
+    } else if (Kind == Producer::NarrowCompare) {
+      // A byte in a register, compared with a constant. The flags are needed if it isn't equal.
+      Ref Imm = IREmit._InlineConstant(5);
+      Ref Sub = IREmit._SubWithFlags(OpSize::i32Bit, Src, Imm);
+      IREmit._RmifNZCV(Sub, 4, 0x8);
+      IREmit._RmifNZCV(IREmit._Andn(OpSize::i32Bit, Src, Sub), 7, 0x1);
+      Cond = CondClass::NEQ;
+    } else {
+      IREmit._AddNZCV(OpSize::i32Bit, Src, IREmit._InlineConstant(1));
+      IREmit._CarryInvert();
+    }
+    IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Head, Exit, Cond, OpSize::i32Bit, true);
+
+    IREmit.SetCurrentCodeBlock(Exit);
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(APFLG)->Run(&IREmit);
+
+    const IROps Op = Kind == Producer::Compare ? OP_SUBNZCV : Kind == Producer::NarrowCompare ? OP_RMIFNZCV : OP_CARRYINVERT;
+    auto IR = IREmit.ViewIR();
+    auto Has = [&](Ref Block) {
+      bool Found = false;
+      for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+        Found |= IROp->Op == Op;
+      }
+      return Found;
+    };
+
+    FEXCore::CPU::MultiblockSuspendAnalysis Suspend;
+    fextl::vector<uint32_t> BlockOrder;
+    FEXCore::CPU::AnalyzeMultiblockSuspend(&IR, 0x10000, false, false, false, [](uint64_t) { return false; }, BlockOrder, Suspend);
+
+    const Result Out {
+      .Moved = Has(Head),
+      .Kept = Has(Tail),
+      .Checked = Suspend.IsCallLoopBackEdgeTarget[IR.GetOp<IROp_CodeBlock>(Head)->ID] != 0,
+    };
+    IREmit.DelayedDisownBuffer();
+    return Out;
+  };
+
+  for (auto Kind : {Producer::Compare, Producer::NarrowCompare, Producer::CarryInvert}) {
+    CAPTURE(static_cast<int>(Kind));
+    const auto Back = Run(Kind, true, false);
+    CHECK(Back.Checked);
+    CHECK_FALSE(Back.Moved);
+    CHECK(Back.Kept);
+
+    // Nothing stops at the start of the block if it comes after the other one.
+    const auto Forward = Run(Kind, false, false);
+    CHECK_FALSE(Forward.Checked);
+    CHECK(Forward.Moved);
+    CHECK_FALSE(Forward.Kept);
+  }
+}
+
 TEST_CASE("RFCE - FoldShiftedALU finds an addition that only gets there by dropping dead flags") {
   FEXCore::Utils::PooledAllocatorMalloc Allocator;
   IREmitter IREmit(Allocator, false);
@@ -1381,6 +1485,49 @@ TEST_CASE("RFCE - FoldVectorBitwise finds a widening multiply of the upper halve
     HasProduct |= IROp->Op == OP_VSMULL2;
   }
   CHECK(HasProduct);
+}
+
+TEST_CASE("RFCE - marks the blocks that PartialRegisterBfiElimination has to look at") {
+  const auto Load = [](IREmitter& IREmit, uint8_t Reg) -> Ref {
+    return IREmit._LoadRegister(Reg, RegClass::GPR, OpSize::i64Bit);
+  };
+  const auto Store = [](IREmitter& IREmit, uint8_t Reg, Ref Value) {
+    Ref Node = IREmit._StoreRegister(Value, OpSize::i64Bit);
+    Node->Reg = PhysicalRegister(RegClass::GPRFixed, Reg).Raw;
+  };
+  const auto IsMarked = [](auto&& Build, bool OverwritesCopy = false) -> bool {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x6a000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Block.first->OverwritesCopy = OverwritesCopy;
+    Build(IREmit);
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+    return IREmit.ViewIR().GetOp<IROp_CodeBlock>(Block)->MayHavePartials;
+  };
+
+  CHECK_FALSE(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, IREmit._Add(OpSize::i64Bit, Load(IREmit, 0), Load(IREmit, 1))); }));
+  CHECK(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, Load(IREmit, 0))); }));
+  CHECK(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, IREmit._Bfi(OpSize::i64Bit, 8, 0, Load(IREmit, 2), Load(IREmit, 0))); }));
+
+  // The flag pass itself makes a bitfield extract from this later.
+  CHECK(IsMarked([&](IREmitter& IREmit) {
+    Ref Shifted = IREmit._Lshl(OpSize::i64Bit, Load(IREmit, 0), IREmit._InlineConstant(40));
+    Store(IREmit, 2, IREmit._Lshr(OpSize::i64Bit, Shifted, IREmit._InlineConstant(56)));
+  }));
+
+  // The translator notes the copies that a block overwrites.
+  CHECK_FALSE(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, Load(IREmit, 0)); }));
+  CHECK(IsMarked([&](IREmitter& IREmit) { Store(IREmit, 2, Load(IREmit, 0)); }, /*OverwritesCopy=*/true));
 }
 
 TEST_CASE("RFCE - FoldScalarZeroInsert knows nothing about a value that FoldVectorBitwise adds") {

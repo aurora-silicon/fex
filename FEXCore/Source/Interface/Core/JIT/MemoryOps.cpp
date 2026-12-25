@@ -557,6 +557,20 @@ DEF_OP(LoadNZCV) {
 DEF_OP(APFLGFromCompare) {
   auto Op = IROp->C<IR::IROp_APFLGFromCompare>();
 
+  uint64_t Const;
+  if (IsInlineConstant(Op->Src2, &Const)) {
+    // PF and AF only depend on the low byte.
+    const auto Src1 = GetReg(Op->Src1);
+    mrs(TMP2, ARMEmitter::SystemRegister::NZCV);
+    if (Op->IsAdd) {
+      cmn(ARMEmitter::Size::i32Bit, Src1, Const & 0xFF);
+    } else {
+      cmp(ARMEmitter::Size::i32Bit, Src1, Const & 0xFF);
+    }
+    rmif(TMP2, 28, 0xf /* NZCV */);
+    return;
+  }
+
   APFLGFixNarrowCompare(Op->IsAdd, GetZeroableReg(Op->Src1), GetReg(Op->Src2));
 }
 

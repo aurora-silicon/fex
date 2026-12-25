@@ -127,7 +127,7 @@ TEST_CASE("PartialRegisterBfi - dead code goes away together with what only it u
     CHECK(Result.After.size() + 3 == Result.Before.size());
   }
 
-  SECTION("Not in a block without extensions, masks or insertions") {
+  SECTION("Not in a block without extensions, masks, insertions or overwritten copies") {
     const auto Result = RunPass([&](IREmitter& IREmit) {
       Ref Value = LoadGPR(IREmit, 0);
       BuildDeadCode(IREmit, Value);
@@ -195,5 +195,256 @@ TEST_CASE("PartialRegisterBfi - a byte that is written twice is only inserted on
 
     CHECK(Result.Before == Result.After);
     CHECK(Result.Count(OP_BFI) == 2);
+  }
+}
+
+TEST_CASE("PartialRegisterBfi - a copy goes away if the same region overwrites it") {
+  SECTION("In one region") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 1);
+    CHECK(Result.Count(OP_LOADREGISTER) == 1);
+    CHECK(Result.Count(OP_NOT) == 1);
+  }
+
+  SECTION("Not if nothing overwrites it") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 2, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
+
+  SECTION("Not across an op that can fault") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      Ref Address = LoadGPR(IREmit, 3);
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      IREmit._StoreMemGPR(OpSize::i64Bit, Address, Address);
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
+
+  SECTION("In each region on its own") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      Ref Address = LoadGPR(IREmit, 3);
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+      IREmit._StoreMemGPR(OpSize::i64Bit, Address, Address);
+      StoreGPR(IREmit, 2, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 2, IREmit._Neg(OpSize::i64Bit, LoadGPR(IREmit, 2)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_LOADREGISTER) == 3);
+    CHECK(Result.Count(OP_NOT) == 1);
+    CHECK(Result.Count(OP_NEG) == 1);
+  }
+
+  SECTION("Not if the original is overwritten before the last use") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 0, IREmit._Neg(OpSize::i64Bit, LoadGPR(IREmit, 2)));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
+
+  SECTION("Not if the value is still used after that") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      Ref Address = LoadGPR(IREmit, 3);
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      Ref Value = LoadGPR(IREmit, 1);
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, Value));
+      IREmit._StoreMemGPR(OpSize::i64Bit, Address, Value);
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
+
+  SECTION("A copy of a copy") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 2, LoadGPR(IREmit, 1));
+      StoreGPR(IREmit, 2, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 2)));
+      StoreGPR(IREmit, 1, IREmit._Neg(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_LOADREGISTER) == 2);
+  }
+
+  SECTION("Next to a load of the original") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      Ref Original = LoadGPR(IREmit, 0);
+      StoreGPR(IREmit, 1, IREmit._Mul(OpSize::i64Bit, Original, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 1);
+    CHECK(Result.Count(OP_LOADREGISTER) == 1);
+  }
+
+  SECTION("In front of an extension that stays") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      Ref Address = LoadGPR(IREmit, 3);
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+      IREmit._StoreMemGPR(OpSize::i64Bit, Address, Address);
+      StoreGPR(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, LoadGPR(IREmit, 4)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_LOADREGISTER) == 3);
+    CHECK(Result.Count(OP_BFE) == 1);
+  }
+
+  SECTION("With an extension that stays in between") {
+    const auto Result = RunPass([](IREmitter& IREmit) {
+      StoreGPR(IREmit, 1, LoadGPR(IREmit, 0));
+      StoreGPR(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, LoadGPR(IREmit, 4)));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_LOADREGISTER) == 2);
+    CHECK(Result.Count(OP_BFE) == 1);
+  }
+}
+
+TEST_CASE("PartialRegisterBfi - an extension goes away if the stored value is that narrow already") {
+  const auto Result = RunPass([](IREmitter& IREmit) {
+    StoreGPR(IREmit, 1, IREmit._Lshr(OpSize::i32Bit, LoadGPR(IREmit, 0), IREmit._InlineConstant(24)));
+    StoreGPR(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, LoadGPR(IREmit, 1)));
+  });
+
+  CHECK(Result.Count(OP_BFE) == 0);
+  CHECK(Result.Count(OP_LSHR) == 1);
+  CHECK(Result.Count(OP_STOREREGISTER) == 2);
+}
+
+TEST_CASE("PartialRegisterBfi - a 32-bit copy only goes away if nothing reads its upper half") {
+  const auto BuildCopy = [](IREmitter& IREmit) {
+    StoreGPR(IREmit, 1, IREmit._Bfe(OpSize::i64Bit, 32, 0, LoadGPR(IREmit, 0)));
+  };
+
+  SECTION("32-bit reader") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      BuildCopy(IREmit);
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i32Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Count(OP_BFE) == 0);
+    CHECK(Result.Count(OP_STOREREGISTER) == 1);
+    CHECK(Result.Count(OP_LOADREGISTER) == 1);
+  }
+
+  SECTION("64-bit reader") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      BuildCopy(IREmit);
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
+}
+
+TEST_CASE("PartialRegisterBfi - a store goes away if nothing reads it before the next one") {
+  // The extension has to stay. It is only here because the pass skips blocks without one.
+  const auto BuildExtension = [](IREmitter& IREmit) {
+    StoreGPR(IREmit, 2, IREmit._Bfe(OpSize::i64Bit, 8, 0, LoadGPR(IREmit, 0)));
+  };
+
+  SECTION("No reader") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      BuildExtension(IREmit);
+      StoreGPR(IREmit, 1, IREmit._Constant(LargeConstant));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 0)));
+    });
+
+    CHECK(Result.Count(OP_CONSTANT) == 0);
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_BFE) == 1);
+  }
+
+  SECTION("The only reader is dead code") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      BuildExtension(IREmit);
+      StoreGPR(IREmit, 1, IREmit._Constant(LargeConstant));
+      IREmit._Neg(OpSize::i64Bit, LoadGPR(IREmit, 1));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 0)));
+    });
+
+    CHECK(Result.Count(OP_NEG) == 0);
+    CHECK(Result.Count(OP_CONSTANT) == 0);
+    CHECK(Result.Count(OP_STOREREGISTER) == 2);
+    CHECK(Result.Count(OP_BFE) == 1);
+  }
+
+  SECTION("Not with a reader") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      BuildExtension(IREmit);
+      StoreGPR(IREmit, 1, IREmit._Constant(LargeConstant));
+      StoreGPR(IREmit, 1, IREmit._Not(OpSize::i64Bit, LoadGPR(IREmit, 1)));
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
+}
+
+TEST_CASE("PartialRegisterBfi - a zero extension goes away if the register has a narrow value") {
+  const auto BuildNarrow = [](IREmitter& IREmit, uint8_t Reg) {
+    StoreGPR(IREmit, Reg, IREmit._Add(OpSize::i32Bit, LoadGPR(IREmit, 0), LoadGPR(IREmit, 2)));
+  };
+  const auto BuildExtension = [](IREmitter& IREmit, uint8_t Source) {
+    StoreGPR(IREmit, 3, IREmit._Bfe(OpSize::i64Bit, 32, 0, LoadGPR(IREmit, Source)));
+  };
+
+  SECTION("Straight from the register") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      BuildNarrow(IREmit, 1);
+      BuildExtension(IREmit, 1);
+    });
+
+    CHECK(Result.Count(OP_BFE) == 0);
+    CHECK(Result.After.size() + 1 == Result.Before.size());
+  }
+
+  SECTION("Through another register") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      BuildNarrow(IREmit, 1);
+      StoreGPR(IREmit, 4, LoadGPR(IREmit, 1));
+      BuildExtension(IREmit, 4);
+    });
+
+    CHECK(Result.Count(OP_BFE) == 0);
+    CHECK(Result.After.size() + 1 == Result.Before.size());
+  }
+
+  SECTION("Not across an op that can fault") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      Ref Address = LoadGPR(IREmit, 5);
+      BuildNarrow(IREmit, 1);
+      IREmit._StoreMemGPR(OpSize::i64Bit, Address, Address);
+      BuildExtension(IREmit, 1);
+    });
+
+    CHECK(Result.Before == Result.After);
+  }
+
+  SECTION("Not if the register was read before that") {
+    const auto Result = RunPass([&](IREmitter& IREmit) {
+      Ref Old = LoadGPR(IREmit, 1);
+      BuildNarrow(IREmit, 1);
+      StoreGPR(IREmit, 3, IREmit._Bfe(OpSize::i64Bit, 32, 0, Old));
+    });
+
+    CHECK(Result.Before == Result.After);
   }
 }
