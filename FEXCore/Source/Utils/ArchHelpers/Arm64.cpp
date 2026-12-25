@@ -372,6 +372,7 @@ public:
   SplitAtomic(EmulatedAtomicState& State, uint64_t Addr, Wide Mask)
     : State {State}
     , Addr {Addr}
+    , LowerMask {static_cast<T>(Mask)}
     , UpperMask {static_cast<T>(Mask >> Bits)}
     , Lower {*reinterpret_cast<T*>(Addr)}
     , Upper {*reinterpret_cast<T*>(Addr + sizeof(T))} {
@@ -398,7 +399,7 @@ public:
   }
 
   // Stores the upper half, then the lower one. If one of them isn't the expected one, its value goes to Expected, and the upper half is
-  // taken back.
+  // taken back. Bytes beside the operand may have changed in the lower half.
   SplitResult CompareExchange(Wide& Expected, Wide Desired) {
     T ExpectedLower = Expected;
     T ExpectedUpper = Expected >> Bits;
@@ -413,7 +414,14 @@ public:
     State.Half = {.Address = Addr + sizeof(T), .Old = ExpectedUpper, .New = DesiredUpper, .Mask = UpperMask, .Size = sizeof(T)};
     std::atomic_signal_fence(std::memory_order_seq_cst);
     auto Result = SplitResult::Stored;
-    if (!Lower.compare_exchange_strong(ExpectedLower, DesiredLower)) {
+    const T OldLower = ExpectedLower;
+    bool IsStored = Lower.compare_exchange_strong(ExpectedLower, DesiredLower);
+    while (!IsStored && ((ExpectedLower ^ OldLower) & LowerMask) == 0) {
+      // Only bytes beside the operand have changed, so the upper half can stay. Taking it back fails if another thread has changed it
+      // since, and then the lower half would never be stored.
+      IsStored = Lower.compare_exchange_strong(ExpectedLower, (DesiredLower & LowerMask) | (ExpectedLower & ~LowerMask));
+    }
+    if (!IsStored) {
       uint64_t ActualUpper;
       Result = State.Half.TakeBack(ActualUpper) ? SplitResult::Failed : SplitResult::Torn;
       ExpectedUpper = ActualUpper;
@@ -432,6 +440,7 @@ private:
 
   EmulatedAtomicState& State;
   const uint64_t Addr;
+  const T LowerMask;
   const T UpperMask;
   const std::atomic_ref<T> Lower;
   const std::atomic_ref<T> Upper;
@@ -1830,12 +1839,19 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   // Lock code mutex during any SIGBUS handling that potentially changes code.
   // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
-  auto [_, InlineTail] = static_cast<Context::ContextImpl*>(Thread->CTX)->GetBlockInfoFromHostPC(Thread, ProgramCounter);
+  auto [InlineHeader, InlineTail] = static_cast<Context::ContextImpl*>(Thread->CTX)->GetBlockInfoFromHostPC(Thread, ProgramCounter);
   if (!InlineTail) {
     LogMan::Msg::EFmt("Unhandled JIT SIGBUS (missing block tail): PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
     return std::nullopt;
   }
-  FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
+  CPU::CPUBackend::PatchLock lk(*Thread->CPUBackend, InlineHeader, ProgramCounter);
+
+  // Writes one instruction and clears the instruction cache for it. If another thread forks, the patch can end at any point in the child.
+  // There, FreePatchedBlockAfterFork only cares for the access, so the barrier has to be finished before the access changes.
+  const auto Patch = [](uint32_t& Place, uint32_t NewInstr) {
+    std::atomic_ref<uint32_t>(Place).store(NewInstr, std::memory_order_release);
+    ClearICache(&Place, sizeof(NewInstr));
+  };
 
   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
       (Instr & LDAXR_MASK) == LDAPR_INST) { // LDAPR*
@@ -1845,10 +1861,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     LDR |= DataReg;
     if (HandleType != UnalignedHandlerType::NonAtomic) {
       // Ordering matters with cross-thread visibility!
-      std::atomic_ref<uint32_t>(PC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
+      Patch(PC[1], DMB_LD); // Back-patch the half-barrier.
     }
-    std::atomic_ref<uint32_t>(PC[0]).store(LDR, std::memory_order_release);
-    ClearICache(&PC[0], 8);
+    Patch(PC[0], LDR);
     // With the instruction modified, now execute again.
     return 0;
   } else if ((Instr & LDAXR_MASK) == STLR_INST) { // STLR*
@@ -1857,10 +1872,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     STR |= AddrReg << 5;
     STR |= DataReg;
     if (HandleType != UnalignedHandlerType::NonAtomic) {
-      std::atomic_ref<uint32_t>(PC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
+      Patch(PC[-1], DMB); // Back-patch the half-barrier.
     }
-    std::atomic_ref<uint32_t>(PC[0]).store(STR, std::memory_order_release);
-    ClearICache(&PC[-1], 8);
+    Patch(PC[0], STR);
     // Back up one instruction and have another go
     return -4;
   } else if ((Instr & RCPC2_MASK) == LDAPUR_INST) { // LDAPUR*
@@ -1872,10 +1886,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     LDUR |= Instr & (0b1'1111'1111 << 12);
     if (HandleType != UnalignedHandlerType::NonAtomic) {
       // Ordering matters with cross-thread visibility!
-      std::atomic_ref<uint32_t>(PC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
+      Patch(PC[1], DMB_LD); // Back-patch the half-barrier.
     }
-    std::atomic_ref<uint32_t>(PC[0]).store(LDUR, std::memory_order_release);
-    ClearICache(&PC[0], 8);
+    Patch(PC[0], LDUR);
     // With the instruction modified, now execute again.
     return 0;
   } else if ((Instr & RCPC2_MASK) == STLUR_INST) { // STLUR*
@@ -1885,11 +1898,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
     STUR |= DataReg;
     STUR |= Instr & (0b1'1111'1111 << 12);
     if (HandleType != UnalignedHandlerType::NonAtomic) {
-      std::atomic_ref<uint32_t>(PC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
+      Patch(PC[-1], DMB); // Back-patch the half-barrier.
     }
-    std::atomic_ref<uint32_t>(PC[0]).store(STUR, std::memory_order_release);
-
-    ClearICache(&PC[-1], 8);
+    Patch(PC[0], STUR);
     // Back up one instruction and have another go
     return -4;
   }

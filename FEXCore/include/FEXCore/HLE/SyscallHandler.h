@@ -82,5 +82,11 @@ public:
   virtual Arm64ECFastLeafKind ClassifyArm64ECFastLeaf(uint64_t NativeECAddress) const {
     return Arm64ECFastLeafKind::None;
   }
+
+  // Resolves the immutable ARM64EC entry thunk for a constant native EC target within
+  // the same PE image as BlockEntry, or returns 0 if dynamic resolution is required.
+  virtual uint64_t ResolveArm64ECEntryThunk(uint64_t BlockEntry, uint64_t NativeECAddress) const {
+    return 0;
+  }
 };
 } // namespace FEXCore::HLE

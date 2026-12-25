@@ -664,6 +664,9 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
     (void)CodeBufferRetirer.release();
     CustomIRMutex.StealAndDropActiveLocks();
     ThreadListLock.StealAndDropActiveLocks();
+    for (auto* Thread : ThreadList) {
+      Thread->CPUBackend->FreePatchedBlockAfterFork();
+    }
     std::erase_if(ThreadList, [LiveThread](const auto* Thread) { return Thread != LiveThread && !Thread->Parked; });
   } else {
     CustomIRMutex.unlock();
@@ -1546,9 +1549,15 @@ uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thr
     return 0;
   }
 
+  // If another thread is patching the block right now, translate it again.
+  if (!CPU::CPUBackend::TryLockBlock(Block->Begin)) {
+    return 0;
+  }
   // Allocations are 16-byte aligned, so the padding up to that is part of the block's allocation.
   auto LoadedCode = Thread->CPUBackend->LoadCachedCode({reinterpret_cast<const uint8_t*>(Block->Begin), AlignUp(Block->Size, 16)});
   const auto Begin = reinterpret_cast<uint64_t>(LoadedCode.BlockBegin);
+  CPU::CPUBackend::UnlockBlock(Block->Begin);
+  CPU::CPUBackend::UnlockBlock(Begin);
 
   fextl::vector<uint64_t> EntryRIPs;
   EntryRIPs.reserve(Block->Entries.size());
@@ -1832,14 +1841,23 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
     return;
   }
 
-  // The copies, and the host code of their entry points
+  // The copies, and the host code of their entry points. A block that another thread is patching right now is left out, with 0 for its
+  // copy. If it runs again, ReuseRetiredBlock can still copy it.
+  size_t NumCopied = 0;
   auto Dest = Allocation.BufferAllocationOffset;
   fextl::vector<uint64_t> NewBegins;
   NewBegins.reserve(Survivors.Blocks.size());
   fextl::robin_map<uint64_t, uint64_t> NewHostCode;
   NewHostCode.reserve(Survivors.Blocks.size());
   for (const auto& Block : Survivors.Blocks) {
+    if (!CPU::CPUBackend::TryLockBlock(Block.Begin)) {
+      NewBegins.push_back(0);
+      continue;
+    }
     memcpy(Dest, reinterpret_cast<const void*>(Block.Begin), AlignUp(Block.Size, 16));
+    CPU::CPUBackend::UnlockBlock(Block.Begin);
+    CPU::CPUBackend::UnlockBlock(reinterpret_cast<uint64_t>(Dest));
+    ++NumCopied;
     NewBegins.push_back(reinterpret_cast<uint64_t>(Dest));
     for (auto [Entry, OldHost] : Block.Entries) {
       NewHostCode.emplace(Entry, reinterpret_cast<uint64_t>(Dest) + (OldHost - Block.Begin));
@@ -1856,6 +1874,9 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   {
     auto lk = Map.AcquireReadLock();
     for (const auto& [OldRecord, Block, Delinker] : Survivors.Links) {
+      if (!NewBegins[Block]) {
+        continue;
+      }
       auto Record = reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(
         NewBegins[Block] + (reinterpret_cast<uint64_t>(OldRecord) - Survivors.Blocks[Block].Begin));
       uint64_t Target {};
@@ -1875,7 +1896,9 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   ARMEmitter::Emitter::ClearICache(Allocation.BufferAllocationOffset, Size);
   // Before anything can run them: signal handling finds the block of a host PC through these
   for (auto Begin : NewBegins) {
-    Latest.MarkBlockStart(reinterpret_cast<const void*>(Begin));
+    if (Begin) {
+      Latest.MarkBlockStart(reinterpret_cast<const void*>(Begin));
+    }
   }
 
   // Record the links before anything can find the copies: once found, they could be carried on themselves.
@@ -1909,13 +1932,15 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
     const size_t BatchEnd = std::min(Batch + PublishBatch, Survivors.Blocks.size());
     auto lk = Map.AcquireWriteLock();
     for (size_t i = Batch; i < BatchEnd; ++i) {
-      Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], lk, Snapshot.get());
+      if (NewBegins[i]) {
+        Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], lk, Snapshot.get());
+      }
     }
     if (BatchEnd == Survivors.Blocks.size()) {
       Map.PublishCarriedSnapshot(std::move(Snapshot), lk);
     }
   }
-  CarriedBlocksToCount.fetch_add(Survivors.Blocks.size(), std::memory_order_relaxed);
+  CarriedBlocksToCount.fetch_add(NumCopied, std::memory_order_relaxed);
 }
 
 bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {

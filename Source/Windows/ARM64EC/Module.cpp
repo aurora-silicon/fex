@@ -78,6 +78,8 @@ extern "C" {
 extern IMAGE_DOS_HEADER __ImageBase; // Provided by the linker
 
 extern void* ExitFunctionEC;
+extern void* ExitFunctionECDirect;
+extern void* ExitFunctionECReturn;
 extern void* CheckCall;
 extern void* ExitFunctionSuspendPoint;
 extern void* ExitFunctionSuspendResumePoint;
@@ -1586,6 +1588,59 @@ public:
   FEXCore::HLE::Arm64ECFastLeafKind ClassifyArm64ECFastLeaf(uint64_t NativeECAddress) const override {
     return ::ClassifyArm64ECFastLeaf(NativeECAddress);
   }
+
+  uint64_t ResolveArm64ECEntryThunk(uint64_t BlockEntry, uint64_t NativeECAddress) const override {
+    if ((NativeECAddress & 3ULL) != 0 || NativeECAddress < 4 || NativeECAddress >= (1ULL << 47) || !RtlIsEcCode(NativeECAddress)) {
+      return 0;
+    }
+
+    // Require NativeECAddress - 4 and NativeECAddress to lie in a committed PAGE_EXECUTE_READ
+    // MEM_IMAGE region (exact equality rejects PAGE_GUARD and writable/JIT pages).
+    MEMORY_BASIC_INFORMATION TargetInfo {};
+    if (!::VirtualQuery(reinterpret_cast<LPCVOID>(NativeECAddress - 4), &TargetInfo, sizeof(TargetInfo)) ||
+        TargetInfo.State != MEM_COMMIT || TargetInfo.Type != MEM_IMAGE || TargetInfo.Protect != PAGE_EXECUTE_READ ||
+        !TargetInfo.AllocationBase) {
+      return 0;
+    }
+    const uintptr_t TargetRegionEnd = reinterpret_cast<uintptr_t>(TargetInfo.BaseAddress) + TargetInfo.RegionSize;
+    if (NativeECAddress > TargetRegionEnd || (TargetRegionEnd - (NativeECAddress - 4)) < 4) {
+      return 0;
+    }
+
+    // Require BlockEntry (e.g. intra-DLL .hexpthk FFS stub) to share AllocationBase so image
+    // unload invalidates the JIT block simultaneously with the native target and entry thunk.
+    MEMORY_BASIC_INFORMATION BlockInfo {};
+    if (!::VirtualQuery(reinterpret_cast<LPCVOID>(BlockEntry), &BlockInfo, sizeof(BlockInfo)) || BlockInfo.State != MEM_COMMIT ||
+        BlockInfo.Type != MEM_IMAGE || BlockInfo.AllocationBase != TargetInfo.AllocationBase) {
+      return 0;
+    }
+
+    int32_t RawWord {};
+    if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(&RawWord, reinterpret_cast<const void*>(NativeECAddress - 4), sizeof(RawWord)) !=
+        sizeof(RawWord)) {
+      return 0;
+    }
+
+    // Reject zero and `blr x16` (0xd63f0200, exit-thunk return marker).
+    if (RawWord == 0 || static_cast<uint32_t>(RawWord) == 0xd63f0200U) {
+      return 0;
+    }
+
+    // Match ExitFunctionSuspendResumePoint: sign-extend 32-bit word, clear bits [1:0], add to NativeECAddress.
+    const int64_t Offset = static_cast<int64_t>(RawWord) & ~int64_t {3};
+    const uint64_t EntryThunk = NativeECAddress + static_cast<uint64_t>(Offset);
+    if (EntryThunk == NativeECAddress || (EntryThunk & 3ULL) != 0 || EntryThunk >= (1ULL << 47) || !RtlIsEcCode(EntryThunk)) {
+      return 0;
+    }
+
+    MEMORY_BASIC_INFORMATION ThunkInfo {};
+    if (!::VirtualQuery(reinterpret_cast<LPCVOID>(EntryThunk), &ThunkInfo, sizeof(ThunkInfo)) || ThunkInfo.State != MEM_COMMIT ||
+        ThunkInfo.Type != MEM_IMAGE || ThunkInfo.Protect != PAGE_EXECUTE_READ || ThunkInfo.AllocationBase != TargetInfo.AllocationBase) {
+      return 0;
+    }
+
+    return EntryThunk;
+  }
 };
 } // namespace Exception
 
@@ -2197,6 +2252,8 @@ NTSTATUS ThreadInit() {
 
   FEX::Windows::CallRetStack::InitializeThread(Thread);
   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
+  Thread->CurrentFrame->Pointers.ExitFunctionECDirect = reinterpret_cast<uintptr_t>(&ExitFunctionECDirect);
+  Thread->ExitFunctionECReturn = reinterpret_cast<uintptr_t>(&ExitFunctionECReturn);
   Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
   CPUArea.StateFrame() = Thread->CurrentFrame;
 

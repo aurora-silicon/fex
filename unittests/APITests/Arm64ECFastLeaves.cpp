@@ -195,6 +195,7 @@ struct FastLeafSimHarness {
     uint64_t X0 {};
     uint64_t X8 {};
     uint64_t X9 {};
+    uint64_t X10 {};
     uint64_t X17 {};
     uint64_t X23 {};
     uint64_t X30 {};
@@ -244,6 +245,7 @@ struct FastLeafSimHarness {
       .X0 = static_cast<uint64_t>(Sim.ReadXRegister(0)),
       .X8 = static_cast<uint64_t>(Sim.ReadXRegister(8)),
       .X9 = static_cast<uint64_t>(Sim.ReadXRegister(9)),
+      .X10 = static_cast<uint64_t>(Sim.ReadXRegister(10)),
       .X17 = static_cast<uint64_t>(Sim.ReadXRegister(17)),
       .X23 = static_cast<uint64_t>(Sim.ReadXRegister(23)),
       .X30 = static_cast<uint64_t>(Sim.ReadXRegister(30)),
@@ -1026,6 +1028,7 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
     uint64_t X0 {};
     uint64_t X8 {};
     uint64_t X9 {};
+    uint64_t X10 {};
     uint64_t X17 {};
     uint64_t X23 {};
     uint64_t SP {};
@@ -1073,6 +1076,7 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
       .X0 = static_cast<uint64_t>(Sim.ReadXRegister(0)),
       .X8 = static_cast<uint64_t>(Sim.ReadXRegister(8)),
       .X9 = static_cast<uint64_t>(Sim.ReadXRegister(9)),
+      .X10 = static_cast<uint64_t>(Sim.ReadXRegister(10)),
       .X17 = static_cast<uint64_t>(Sim.ReadXRegister(17)),
       .X23 = static_cast<uint64_t>(Sim.ReadXRegister(23)),
       .SP = static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)),
@@ -1194,6 +1198,7 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
     CHECK(Res.Kind == Outcome::HostReturn);
     CHECK(Res.UsedCNTVCTSS);
     CHECK(Res.X8 == 1);
+    CHECK(Res.X10 == GuestReturnRIP);
     CHECK(Res.X23 == Res.InitialX23 + 8);
     CHECK(Res.X17 == Res.InitialX17 + 16);
     CHECK(Counter == Expected);
@@ -1782,5 +1787,60 @@ TEST_CASE("Arm64ECFastLeaves - VerifyWineReleaseSRWExBody accepts 64-bit shared_
     IndirectBr[0] = 0xD61F0200U; // br x16 hook
     CHECK(FEXCore::VerifyWineReleaseSRWExBody(IndirectBr, std::size(IndirectBr), 0x1800D1720ULL, 0x1800D0C08ULL, 0x1800D1818ULL) == 0);
   }
+}
+
+TEST_CASE("Arm64ECFastLeaves - CallRetStack hits preserve X10 == GuestReturnRIP for ExitFunctionECReturn") {
+  FastLeafSimHarness Env(/*SupportsAtomics=*/true);
+  Env.TEB.UniqueThread = 0x1A2B;
+
+  FEXCore::Core::WineQpcArm64Info QpcInfo {};
+  QpcInfo.version = FEXCore::Core::WineQpcArm64Info::EXPECTED_VERSION;
+  QpcInfo.state = FEXCore::Core::WineQpcArm64Info::STATE_READY;
+  QpcInfo.use_ecv = 1;
+  QpcInfo.shift64 = 1;
+  QpcInfo.mult = static_cast<uint64_t>((static_cast<unsigned __int128>(10'000'000ULL) << 64) / 24'000'000ULL);
+  QpcInfo.base_cnt = 1'000ULL;
+  QpcInfo.base_qpc = 50'000LL;
+  Env.Frame.WineQpcArm64Info = reinterpret_cast<uint64_t>(&QpcInfo);
+
+  alignas(16) int64_t OutQpc = 0;
+  auto Res = Env.Run(Env.Addrs.FastLeafQPC, reinterpret_cast<uint64_t>(&OutQpc), Env.TargetECAddr, true, QpcInfo.base_cnt + 24'000ULL);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
+
+  Res = Env.Run(Env.Addrs.DirectCallECLeaf0Arg, 0, Env.NativeLeaf0ArgPC);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
+
+  alignas(16) uint64_t OutLeaf1 = 0;
+  Res = Env.Run(Env.Addrs.DirectCallECLeaf1Arg, reinterpret_cast<uint64_t>(&OutLeaf1), Env.NativeLeaf1ArgPC);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
+
+  alignas(64) MockCriticalSection CS {};
+  Res = Env.Run(Env.Addrs.FastLeafEnterCS, reinterpret_cast<uint64_t>(&CS), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
+
+  Res = Env.Run(Env.Addrs.FastLeafLeaveCS, reinterpret_cast<uint64_t>(&CS), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
+
+  alignas(8) uint64_t SRWLock = 0;
+  Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&SRWLock), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
+
+  Res = Env.Run(Env.Addrs.FastLeafReleaseSRWEx, reinterpret_cast<uint64_t>(&SRWLock), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
+
+  Res = Env.Run(Env.Addrs.FastLeafAcquireSRWSh, reinterpret_cast<uint64_t>(&SRWLock), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
+
+  Res = Env.Run(Env.Addrs.FastLeafReleaseSRWSh, reinterpret_cast<uint64_t>(&SRWLock), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 }
 #endif

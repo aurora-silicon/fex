@@ -14,34 +14,36 @@ DispatchJump:
 RetToEntryThunk:
   mov x9, lr
   // Fast return to x86-64 JIT via CallRetStack[0] when FillSpecialRegs is a no-op
-  // (non-SVE + LazyAFP/no-AFP, enabled at ProcessInit). Uses only volatile registers
-  // (x9, x10, x11, x12, x16, x17) before setting InSimulation = 1, with CallRetSP in
-  // x17 so CallRetStack::HandleAccessViolation resets the exact base register on guard fault.
+  // (non-SVE + LazyAFP/no-AFP, enabled at ProcessInit). Uses only volatile ARM64EC registers
+  // (x9..x12, x15..x17) before setting InSimulation = 1, with CallRetSP in x17 so
+  // CallRetStack::HandleAccessViolation resets the exact base register on guard fault.
+  // Hoist TEB->ChpeV2CpuAreaInfo and EmulatorStackBase loads to hide dependent L1 latency.
+  ldr x15, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   adrp x10, RetToEntryFastReturnEnabled
   ldr w10, [x10, #:lo12:RetToEntryFastReturnEnabled]
   cbz w10, check_target_ec
 
-  ldr x10, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
-  cbz x10, check_target_ec
-  ldr x16, [x10, #0x30] // EmulatorData[0] = CpuStateFrame* (STATE)
+  cbz x15, check_target_ec
+  ldr x16, [x15, #0x30] // EmulatorData[0] = CpuStateFrame* (STATE)
+  ldr x10, [x15, #0x8]  // ChpeV2CpuAreaInfo->EmulatorStackBase (hoisted before InSimulation = 1)
   cbz x16, check_target_ec
   ldr x17, [x16, #0xb0] // CpuStateFrame::State.callret_sp (verified by static_assert)
-  ldp x11, x12, [x17] // x11 = CallRetStack[0].GuestRIP, x12 = HostRetPC
+  ldp x11, x12, [x17]   // x11 = CallRetStack[0].GuestRIP, x12 = HostRetPC
   sub x11, x11, x9
   cbnz x11, check_target_ec
   cbz x12, check_target_ec
 
-  // HIT: CallRetStack holds only compiled JIT x86-64 return blocks.
+  // HIT: CallRetStack holds only compiled JIT x86-64 return blocks or Dispatcher::l_ExitReturnToEC.
+  // Preserve x10 = GuestReturnRIP (= x9) for l_ExitReturnToEC; no memory accesses follow InSimulation = 1.
   str x16, [x16, #0xb8] // CpuStateFrame::State.callret_use: in translated code (verified by static_assert)
-  // Load EmulatorStackBase before setting InSimulation = 1 so no memory access follows it.
-  ldr x11, [x10, #0x8] // ChpeV2CpuAreaInfo->EmulatorStackBase
-  mov w9, #1
-  strb w9, [x10, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 1
+  mov w11, #1
+  strb w11, [x15, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 1
   mov x28, x16 // STATE = CpuStateFrame*
   mov x23, sp // StaticRegisters[REG_RSP] = guest RSP
-  mov sp, x11 // sp = EmulatorStackBase
+  mov sp, x10 // sp = EmulatorStackBase
+  mov x10, x9 // TMP1 = GuestReturnRIP (preserved for l_ExitReturnToEC)
   add x17, x17, #0x10 // Pop REG_CALLRET_SP
-  ret x12 // HW-RAS-matched return to l_CallReturn
+  ret x12 // HW-RAS-matched return to l_CallReturn / l_ExitReturnToEC
 
 check_target_ec:
   // Check if target is in fact x86 code
@@ -59,13 +61,17 @@ check_target_ec:
 .globl ExitToX64
 ExitToX64:
   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
+  mov w12, #1 // Inform DispatcherLoopTopEnterEC to push {lr, l_ExitReturnToEC} onto CallRetStack.
+  b enter_jit_with_flag
 
 enter_jit:
+  mov w12, #0
+enter_jit_with_flag:
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   mov w16, #1
   strb w16, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr x16, [x17, #0x40] // ChpeV2CpuAreaInfo->EmulatorData[2] - DispatcherLoopTopEnterEC
-  br x16 // DispatcherLoopTopEnterEC(RIP:x9, CPUArea:x17)
+  br x16 // DispatcherLoopTopEnterEC(RIP:x9, FromExitToX64:w12, LR:lr, CPUArea:x17)
 
   // Invoked by KiUserEmulationDispatcher after e.g. an NtContinue to x86 code
 .global BeginSimulation
@@ -147,6 +153,54 @@ ret_sp_misaligned:
 ExitFunctionSuspendPoint:
   brk #0xCAFE
   // Resume will jump back to `ExitFunctionSuspendResumePoint`
+
+  // Direct entry-thunk dispatch for constant ARM64EC targets whose immutable entry thunk
+  // was resolved at JIT compile time. Avoids reading [x9, #-4] and the blr x16 check.
+  // Expects x9 = native ARM64EC target address, x10 = resolved entry thunk address.
+.balign 16
+.global ExitFunctionECDirect
+ExitFunctionECDirect:
+  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  cbz w17, 1f
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+1:
+  strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
+  ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
+  cbnz w17, ExitFunctionSuspendPoint
+
+  mov x4, sp
+  tbz x4, #3, direct_sp_misaligned
+  ldr lr, [x4], #0x8 // Pop the return address into lr.
+  mov sp, x4
+  br x10
+
+direct_sp_misaligned:
+  adrp lr, X64ReturnInstr
+  ldr lr, [lr, #:lo12:X64ReturnInstr]
+  br x10
+
+  // Direct return to an ARM64EC exit thunk (immediately after `blr x16` / ExitToX64).
+  // Reached via Dispatcher::l_ExitReturnToEC on a CallRetStack hit.
+  // Expects x9 = ExitThunkReturnPC.
+.balign 16
+.global ExitFunctionECReturn
+ExitFunctionECReturn:
+  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive (verified by static_assert in Module.cpp)
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  cbz w17, 1f
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+1:
+  strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
+  ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
+  cbnz w17, ExitFunctionSuspendPoint
+  ret x9
 
   // This table will contain all of the possible SVC #x instructions that we might need.
   // We index into this table in DIRECT_SYSCALL_WRAPPER based on the syscall number we find

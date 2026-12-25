@@ -8,7 +8,8 @@ set(FEXCORE_BASE_SRCS
   Utils/ForcedAssert.cpp
   Utils/LogManager.cpp
   Utils/SpinWaitLock.cpp
-  Utils/WildcardMatcher.cpp)
+  Utils/WildcardMatcher.cpp
+  Utils/WritePriorityMutex.cpp)
 
 if (NOT MINGW)
   list(APPEND FEXCORE_BASE_SRCS
