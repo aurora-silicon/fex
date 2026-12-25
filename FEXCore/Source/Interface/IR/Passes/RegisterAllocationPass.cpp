@@ -1479,6 +1479,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       .NumPairGPRs = PairRegs,
       .FirstFlagReg = FirstFlagReg,
       .AllRegisters = AllRegisters,
+      .ReadOnlyQuery = ReadOnlyQuery,
     };
     HasHoisted = Hoister.Run(IREmit, LICMConfig);
     if (HasHoisted) {

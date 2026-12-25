@@ -23,6 +23,8 @@ class ContextImpl;
 namespace FEXCore::IR {
 class PassManager;
 class IREmitter;
+class RegisterAllocationPass;
+struct LoopInvariantReadOnlyQuery;
 
 class Pass {
 public:
@@ -51,7 +53,7 @@ public:
   // Executes all of the passes added to the manager.
   // If assertions are enabled, this will also run all validation passes.
   // Quick leaves out the passes, and the parts of passes, that take longer than they save in code that runs only a few times.
-  void Run(IREmitter* IREmit, bool Quick = false);
+  void Run(IREmitter* IREmit, bool Quick = false, const LoopInvariantReadOnlyQuery* ReadOnlyQuery = nullptr);
   bool IsQuick() const {
     return Quick;
   }
@@ -90,6 +92,7 @@ private:
   PassArrayType::iterator InsertAt(PassArrayType::iterator pos, fextl::unique_ptr<Pass> Pass);
 
   bool Quick {};
+  RegisterAllocationPass* RAPass {};
   PassArrayType Passes;
   fextl::unordered_map<fextl::string, Pass*> NameToPassMaping;
 

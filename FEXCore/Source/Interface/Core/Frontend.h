@@ -329,6 +329,13 @@ public:
   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
   // If SetupDecodeInstructionsAtEntry got Protect: write-protects the page, unless that has happened since then or it has code.
   void ProtectCodePage(uint64_t Page);
+  // Records a proven read-only data page referenced by hoisted loads without write-protecting non-exec memory.
+  void RecordReadOnlyDataPage(uint64_t Page) {
+    RecordCodePage(Page);
+  }
+  void MarkNonDiskCacheable() {
+    BlockInfo.HasNonDiskCacheableInline = true;
+  }
 
   const DecodedBlockInformation* GetDecodedBlockInfo() const {
     return &BlockInfo;

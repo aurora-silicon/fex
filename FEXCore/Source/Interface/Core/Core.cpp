@@ -25,6 +25,7 @@ $end_info$
 #include <Interface/GDBJIT/GDBJIT.h>
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IREmitter.h"
+#include "Interface/IR/Passes/LoopInvariantHoist.h"
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/IR/PassManager.h"
@@ -838,7 +839,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         LogMan::Msg::EFmt("The unit for {:#x} has no block at its start", GuestRIP);
         Thread->FrontendDecoder->DelayedDisownBuffer();
         Thread->OpDispatcher->DelayedDisownBuffer();
-        return {std::nullopt, 0, 0, 0, 0, false, {}, false};
+        return {std::nullopt, 0, 0, 0, 0, false, {}, false, false};
       }
 
       // Track inline ValidateCode spans only for single-entry, single-page inline-SMC units.
@@ -1176,7 +1177,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           if (HadDispatchError && TotalInstructions == 0) {
             // Couldn't handle any instruction in op dispatcher
             OpDisp->DelayedDisownBuffer();
-            return {std::nullopt, 0, 0, 0, 0, false, {}, false};
+            return {std::nullopt, 0, 0, 0, 0, false, {}, false, false};
           }
 
           if (NeedsBlockEnd) {
@@ -1234,7 +1235,35 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
   }
 
   // Run the passmanager over the IR from the dispatcher
-  Thread->PassManager->Run(IREmitter, Counted);
+  bool HasCrossImageROPage = false;
+  if (!HasCustomIR && !Counted && SyscallHandler != nullptr) {
+    struct ROQueryCtx {
+      HLE::SyscallHandler* Handler;
+      FEXCore::Core::InternalThreadState* Thread;
+    } ROCtx {SyscallHandler, Thread};
+    fextl::vector<uint64_t> ROCodePages;
+    const IR::LoopInvariantReadOnlyQuery ROQuery {
+      .IsRangeReadOnly = [](void* UserData, uint64_t Address, uint64_t Size, uint64_t GuestEntry, bool* SameImageSection) -> bool {
+        auto* Ctx = static_cast<ROQueryCtx*>(UserData);
+        return Ctx->Handler->IsGuestRangeReadOnly(Ctx->Thread, Address, Size, GuestEntry, SameImageSection);
+      },
+      .UserData = &ROCtx,
+      .GuestEntry = GuestRIP,
+      .OutROCodePages = &ROCodePages,
+      .OutHasCrossImageROPage = &HasCrossImageROPage,
+    };
+    Thread->PassManager->Run(IREmitter, Counted, &ROQuery);
+    if (!ROCodePages.empty()) {
+      for (const uint64_t Page : ROCodePages) {
+        Thread->FrontendDecoder->RecordReadOnlyDataPage(Page);
+      }
+      if (HasCrossImageROPage) {
+        Thread->FrontendDecoder->MarkNonDiskCacheable();
+      }
+    }
+  } else {
+    Thread->PassManager->Run(IREmitter, Counted);
+  }
 
   // Debug
   if (ShouldDump) {
@@ -1250,6 +1279,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     .NeedsAddGuestCodeRanges = !HasCustomIR,
     .ValidateSpans = std::move(ValidateSpans),
     .HasLiveSMCCandidate = HasLiveSMCCandidate,
+    .HasCrossImageROPage = HasCrossImageROPage,
   };
 }
 
@@ -1263,8 +1293,8 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   }
 
   // Generate IR + Meta Info
-  auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges, ValidateSpans, HasLiveSMCCandidate] =
-    GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
+  auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges, ValidateSpans, HasLiveSMCCandidate,
+        HasCrossImageROPage] = GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
   if (!IRView) {
     Thread->FrontendDecoder->ValidateDisownedOrFree();
     Thread->OpDispatcher->ValidateDisownedOrFree();
@@ -1303,6 +1333,9 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
 
   auto CompiledCode = Thread->CPUBackend->EmitJITCode(GuestRIP, Length, TotalInstructions == 1, &*IRView, &DebugData, TFSet,
                                                       Kind == Frontend::Decoder::UnitKind::Counted ? Config.HotCount() : 0);
+  if (HasCrossImageROPage) {
+    CompiledCode.SkipDiskCache = true;
+  }
 
   // Release the IR
   Thread->OpDispatcher->DelayedDisownBuffer();

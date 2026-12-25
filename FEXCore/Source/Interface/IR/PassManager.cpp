@@ -93,7 +93,8 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     }
   }
 
-  InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID, ctx->HostFeatures.HasSlowVectorPairLoads, !DisablePasses()), "RA");
+  RAPass = static_cast<RegisterAllocationPass*>(
+    InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID, ctx->HostFeatures.HasSlowVectorPairLoads, !DisablePasses()), "RA"));
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
   InsertValidationPass(Validation::CreateIRValidation(), "IRValidation");
@@ -119,14 +120,22 @@ void PassManager::InsertValidationPass(fextl::unique_ptr<Pass> Pass, const fextl
 }
 #endif
 
-void PassManager::Run(IREmitter* IREmit, bool Quick) {
+void PassManager::Run(IREmitter* IREmit, bool Quick, const LoopInvariantReadOnlyQuery* ReadOnlyQuery) {
   FEXCORE_PROFILE_SCOPED("PassManager::Run");
   this->Quick = Quick;
+
+  if (RAPass) {
+    RAPass->SetReadOnlyMemoryQuery(ReadOnlyQuery);
+  }
 
   for (const auto& Pass : Passes) {
     if (!Quick || !Pass->SkipIfQuick) {
       Pass->Run(IREmit);
     }
+  }
+
+  if (RAPass) {
+    RAPass->SetReadOnlyMemoryQuery(nullptr);
   }
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
