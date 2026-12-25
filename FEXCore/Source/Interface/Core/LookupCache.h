@@ -13,6 +13,7 @@
 #include <FEXCore/fextl/memory_resource.h>
 #include <FEXCore/fextl/robin_map.h>
 #include <FEXCore/fextl/robin_set.h>
+#include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/memory_resource.h>
 
@@ -353,10 +354,13 @@ struct GuestToHostMap {
                                  std::ranges::lower_bound(*LinkedExits, Begin + Size, {}, &LinkedExit::Address));
   }
 
-  // CodePages of when this generation was retired, plus sentinel pages for multi-page units dropped via InvalidateBlock.
-  // A thread can be in a loop in that code (or hold a return address into an unchecked page on its call-return stack) for as long
-  // as this generation exists, and its links stay until they are severed. Nothing else here knows that code any more.
+  // CodePages when this generation was retired. A thread can be in a loop in that code for as long as this generation exists,
+  // and its links stay until they are severed.
   fextl::map<uint64_t, fextl::vector<uint64_t>> RetiredCodePages;
+
+  // A thread can still return to an unchecked page of a multi-page unit dropped by InvalidateBlock. Keep those pages across
+  // retirement, separately from the entry lists so Retire can move the whole CodePages tree under the exclusive lock.
+  fextl::set<uint64_t> DroppedCodePages;
 
   struct ReusableBlock {
     uint64_t Begin;
@@ -455,6 +459,15 @@ struct GuestToHostMap {
       auto lk = AcquireWriteLock();
       auto* Snap = CarriedStorage.get();
 
+      // A page can have both a dropped unit and live or reusable entries. Consume all of them on the same write.
+      if (!DroppedCodePages.empty()) {
+        auto It = DroppedCodePages.lower_bound(StartPage);
+        while (It != DroppedCodePages.end() && *It <= EndPage) {
+          HadEntries = true;
+          It = DroppedCodePages.erase(It);
+        }
+      }
+
       if (StartPage == EndPage) {
         if (auto it = CodePages.find(StartPage); it != CodePages.end()) {
           HadEntries = true;
@@ -483,7 +496,7 @@ struct GuestToHostMap {
       } else {
         auto lower = CodePages.lower_bound(StartPage);
         auto upper = CodePages.upper_bound(EndPage);
-        HadEntries = lower != upper;
+        HadEntries |= lower != upper;
 
         for (auto it = lower; it != upper; it++) {
           if (Snap) {
@@ -587,10 +600,6 @@ struct GuestToHostMap {
         }
       };
 
-      auto RecordRetiredPage = [&](uint64_t PageIdx) {
-        RetiredCodePages.try_emplace(PageIdx);
-      };
-
       auto InvalidateTable = [&](auto& EntryMap, auto& RecordMap, auto& PageMap, bool IsLive) {
         auto DropEntries = [&](const fextl::vector<uint64_t>& LocalEntries, const fextl::vector<uint64_t>& LocalPages) {
           if (LocalEntries.empty()) {
@@ -608,7 +617,7 @@ struct GuestToHostMap {
           }
           // If a dropped unit spanned multiple pages, any of its pages (including FailingRIP's page when a
           // basic block starts on a write-trapped page and runs into an inline-checked page) may be write-trapped.
-          // Record all pages of a multi-page unit in RetiredCodePages so a subsequent write to any of them still
+          // Record all pages of a multi-page unit so a subsequent write to any of them still
           // counts as a code drop and clears threads' call-return stacks even if no live entries remain on that page.
           const bool MultiPage = LocalPages.size() > 1;
           for (const auto PageIdx : LocalPages) {
@@ -622,7 +631,7 @@ struct GuestToHostMap {
               }
             }
             if (MultiPage) {
-              RecordRetiredPage(PageIdx);
+              DroppedCodePages.emplace(PageIdx);
             }
             OutPages.push_back(PageIdx);
           }

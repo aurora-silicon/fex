@@ -465,7 +465,7 @@ TEST_CASE("InlineSMCChecks - block starting on trapped page and running into inl
   CHECK(P.Find(EntryRIP) == 0);
   CHECK(*StackSlot == Sentinel);
 
-  // Subsequent write to TrappedPage must still see TrappedPage in RetiredCodePages and flush CallRetStackBase.
+  // A subsequent write to TrappedPage must still count as a code drop and flush CallRetStackBase.
   {
     std::scoped_lock lk(P.CTX->GetCodeInvalidationMutex());
     const bool CodeDropped = P.CTX->InvalidateCodeBuffersCodeRange(TrappedPage, 4096);

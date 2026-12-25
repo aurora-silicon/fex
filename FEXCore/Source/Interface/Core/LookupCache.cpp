@@ -653,18 +653,7 @@ GuestToHostMap::RetiredTables GuestToHostMap::Retire(const LookupCacheWriteLockT
   // No block of this generation may be found through L3 anymore. Its blocks can still be copied elsewhere.
   ReuseBlockList = std::move(BlockList);
   ReuseBlocks = std::move(Blocks);
-  if (RetiredCodePages.empty()) {
-    RetiredCodePages = std::move(CodePages);
-  } else {
-    for (auto& [Page, Entries] : CodePages) {
-      auto& Dst = RetiredCodePages[Page];
-      if (Dst.empty()) {
-        Dst = std::move(Entries);
-      } else {
-        Dst.insert(Dst.end(), Entries.begin(), Entries.end());
-      }
-    }
-  }
+  RetiredCodePages = std::move(CodePages);
   BlockList.clear();
   Blocks.clear();
   CodePages.clear();
