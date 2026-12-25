@@ -27,7 +27,7 @@ $end_info$
 namespace FEXCore::IR {
 namespace {
   // Maximum expression depth hoisted into a preheader.
-  constexpr uint8_t MaxExprDepth = 4;
+  constexpr uint8_t MaxExprDepth = 16;
   // Cap per-loop pinned dynamic registers so preheaders stay compact and never starve inner/outer loops.
   constexpr uint32_t MaxPinnedGPRsPerLoop = 4;
   constexpr uint32_t MaxPinnedFPRsPerLoop = 8;
@@ -202,6 +202,19 @@ namespace {
     case OP_VANDN:
     case OP_VORN:
     case OP_VNOT: return true;
+    case OP_VBSL: return IROp->Size == OpSize::i64Bit || IROp->Size == OpSize::i128Bit;
+    case OP_ABS:
+    case OP_UMIN: return IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit;
+    case OP_VCMPEQZ:
+    case OP_VCMPEQ:
+    case OP_VCMPGT:
+    case OP_VCMPLTZ:
+    case OP_VZIP:
+      // 256-bit SVE integer comparisons touch NZCV; <= 128-bit AdvSIMD ops are pure.
+      return IROp->Size != OpSize::i256Bit;
+    case OP_VSHLI: return IROp->Size != OpSize::i256Bit && IROp->C<IROp_VShlI>()->BitShift > 0;
+    case OP_VUSHRNI: return IROp->Size != OpSize::i256Bit && IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i32Bit;
+    case OP_VSXTL: return IROp->Size != OpSize::i256Bit && IROp->ElementSize >= OpSize::i16Bit && IROp->ElementSize <= OpSize::i64Bit;
     case OP_NEG:
       // Conditional OP_NEG reads NZCV; only unconditional Neg is pure.
       return IROp->C<IROp_Neg>()->Cond == CondClass::AL;
@@ -971,7 +984,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
         if (IsPureHoistableOp(IROp)) {
           const int NumArgs = IR::GetRAArgs(Op);
-          if (NumArgs < 1 || NumArgs > 2) {
+          if (NumArgs < 1 || NumArgs > 3) {
             continue;
           }
           const int32_t C0 = InternArg(IROp->Args[0]);
@@ -979,13 +992,21 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
             continue;
           }
           int32_t C1 = -1;
-          if (NumArgs == 2) {
+          if (NumArgs >= 2) {
             C1 = InternArg(IROp->Args[1]);
             if (C1 < 0) {
               continue;
             }
           }
-          const uint8_t ChildDepth = std::max(ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0});
+          int32_t C2 = -1;
+          if (NumArgs == 3) {
+            C2 = InternArg(IROp->Args[2]);
+            if (C2 < 0) {
+              continue;
+            }
+          }
+          const uint8_t ChildDepth =
+            std::max({ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0}, C2 >= 0 ? ExprTable[C2].Depth : uint8_t {0}});
           if (ChildDepth + 1 > MaxExprDepth) {
             continue;
           }
@@ -1003,8 +1024,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           E.Class = Class;
           E.Child0 = C0;
           E.Child1 = C1;
+          E.Child2 = C2;
           E.Depth = static_cast<uint8_t>(ChildDepth + 1);
-          E.Cost = PureOpCost(Op) + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U);
+          E.Cost = PureOpCost(Op) + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U) + (C2 >= 0 ? ExprTable[C2].Cost : 0U);
           E.StandaloneEligible = true;
 
           switch (Op) {
@@ -1044,6 +1066,8 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           case OP_VINSGPR: E.Aux0 = IROp->C<IROp_VInsGPR>()->DestIdx; break;
           case OP_VEXTRACTTOGPR: E.Aux0 = IROp->C<IROp_VExtractToGPR>()->Index; break;
           case OP_VDUPELEMENT: E.Aux0 = IROp->C<IROp_VDupElement>()->Index; break;
+          case OP_VSHLI: E.Aux0 = IROp->C<IROp_VShlI>()->BitShift; break;
+          case OP_VUSHRNI: E.Aux0 = IROp->C<IROp_VUShrNI>()->BitShift; break;
           default: break;
           }
 
@@ -1208,6 +1232,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       };
       ExposeChild(E.Child0);
       ExposeChild(E.Child1);
+      ExposeChild(E.Child2);
     }
     if (ExposedChild) {
       AdmitFrontierRound();
@@ -1342,6 +1367,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
       OrderedNode* C0 = (E.Child0 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child0)) : nullptr;
       OrderedNode* C1 = (E.Child1 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child1)) : nullptr;
+      OrderedNode* C2 = (E.Child2 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child2)) : nullptr;
 
       OrderedNode* Result = nullptr;
 
@@ -1422,6 +1448,17 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         case OP_VANDN: Result = IREmit->_VAndn(E.Size, C0, C1).Node; break;
         case OP_VORN: Result = IREmit->_VOrn(E.Size, C0, C1).Node; break;
         case OP_VNOT: Result = IREmit->_VNot(E.Size, C0).Node; break;
+        case OP_VBSL: Result = IREmit->_VBSL(E.Size, C0, C1, C2).Node; break;
+        case OP_ABS: Result = IREmit->_Abs(E.Size, C0).Node; break;
+        case OP_UMIN: Result = IREmit->_UMin(E.Size, C0, C1).Node; break;
+        case OP_VCMPEQZ: Result = IREmit->_VCMPEQZ(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VCMPEQ: Result = IREmit->_VCMPEQ(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VCMPGT: Result = IREmit->_VCMPGT(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VCMPLTZ: Result = IREmit->_VCMPLTZ(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VSHLI: Result = IREmit->_VShlI(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
+        case OP_VUSHRNI: Result = IREmit->_VUShrNI(E.Size, E.ElementSize << 1, C0, E.Aux0).Node; break;
+        case OP_VZIP: Result = IREmit->_VZip(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VSXTL: Result = IREmit->_VSXTL(E.Size, E.ElementSize >> 1, C0).Node; break;
         default: LOGMAN_MSG_A_FMT("Unhandled pure LICM op {}", IR::GetName(E.Op)); break;
         }
         break;
@@ -1430,6 +1467,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
       CleanupUnusedTempConst(E.Child0, C0);
       CleanupUnusedTempConst(E.Child1, C1);
+      CleanupUnusedTempConst(E.Child2, C2);
 
       E.EmittedRef = Result;
 

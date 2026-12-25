@@ -2307,6 +2307,41 @@
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize >> 1"
       },
+      "FPR:$Matches, FPR:$Temp = VStringEqualAny OpSize:#ElementSize, FPR:$Src1, FPR:$Src2, GPR:$Inv1": {
+        "Desc": ["SSE4.2 PCMP*STR* EqualAny aggregation (i8).",
+                 "Compares each valid byte of sanitized Src1 (invalid lanes duplicate Src1[0]) against all bytes of Src2,",
+                 "using Inv1 for coarse early exit and producing a 128-bit 0x00/0xFF match vector in Matches."
+                ],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize",
+        "HasSideEffects": true,
+        "EmitValidation": [
+          "ElementSize == FEXCore::IR::OpSize::i8Bit"
+        ]
+      },
+      "FPR:$Matches, FPR:$Temp = VStringRanges OpSize:#ElementSize, FPR:$Src1, FPR:$Src2, GPR:$Inv1, i1:$IsSigned": {
+        "Desc": ["SSE4.2 PCMP*STR* Ranges aggregation.",
+                 "Checks each complete [lower, upper] pair in Src1 (both valid per Inv1) against all elements of Src2,",
+                 "producing a 128-bit per-lane match mask in Matches."
+                ],
+        "DestSize": "OpSize::i128Bit",
+        "ElementSize": "ElementSize",
+        "HasSideEffects": true,
+        "EmitValidation": [
+          "ElementSize == FEXCore::IR::OpSize::i8Bit || ElementSize == FEXCore::IR::OpSize::i16Bit"
+        ]
+      },
+      "GPR = VStringEqualOrdered OpSize:#ElementSize, FPR:$Src1, FPR:$Src2, GPR:$Inv1, GPR:$Inv2": {
+        "Desc": ["SSE4.2 PCMP*STR* EqualOrdered aggregation.",
+                 "Computes the 64-bit packed IntRes1 match mask (4 bits/lane for i8, 8 bits/lane for i16) for finding",
+                 "ordered occurrences of Src1 in Src2 given invalid-lane prefix masks Inv1 and Inv2."
+                ],
+        "DestSize": "OpSize::i64Bit",
+        "ElementSize": "ElementSize",
+        "EmitValidation": [
+          "ElementSize == FEXCore::IR::OpSize::i8Bit || ElementSize == FEXCore::IR::OpSize::i16Bit"
+        ]
+      },
       "FPR = VSQXTNPair OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$VectorLower, FPR:$VectorUpper": {
         "Desc": ["Does both VSQXTN and VSQXTN2 in a combined operation."
                 ],

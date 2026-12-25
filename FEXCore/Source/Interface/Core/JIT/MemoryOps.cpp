@@ -578,8 +578,21 @@ DEF_OP(StoreAPFLG) {
   // low byte of even parity exactly when PF is set.
   mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
 
-  if ((Op->Mask & 2) && IsInlineConstant(Op->AF)) {
+  uint64_t AFConst {};
+  if ((Op->Mask & 2) && IsInlineConstant(Op->AF, &AFConst) && AFConst == 0) {
     // AF = 0: a compare of !PF with zero borrows nothing, and 0/1 has even/odd parity.
+    uint64_t PFConst {};
+    if ((Op->Mask & 1) && IsInlineConstant(Op->PF, &PFConst)) {
+      const bool PFIsZero = (Op->Mask & 4) ? (PFConst != 0) : (PFConst == 0);
+      if (PFIsZero) {
+        movz(ARMEmitter::Size::i32Bit, TMP2, 1);
+        cmp(ARMEmitter::Size::i32Bit, TMP2, 0);
+      } else {
+        cmp(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::zr, ARMEmitter::Reg::zr);
+      }
+      rmif(TMP1, 28, 0xf);
+      return;
+    }
     auto PFInv = GetReg(Op->PF);
     if (!(Op->Mask & 4)) {
       eor(ARMEmitter::Size::i32Bit, TMP2, PFInv, 1);

@@ -94,7 +94,9 @@ namespace {
     case OP_SHIFTFLAGS:
     case OP_ROTATEFLAGS:
     case OP_FCMP:
-    case OP_F64SINCOS: return true;
+    case OP_F64SINCOS:
+    case OP_VSTRINGEQUALANY:
+    case OP_VSTRINGRANGES: return true;
     default: return false;
     }
   }

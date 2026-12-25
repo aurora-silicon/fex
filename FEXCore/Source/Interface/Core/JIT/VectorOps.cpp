@@ -5743,5 +5743,162 @@ DEF_OP(F64F2XM1) {
   InvalidateBlockAFPEnsured();
 }
 
+DEF_OP(VStringEqualAny) {
+  const auto Op = IROp->C<IR::IROp_VStringEqualAny>();
+  const auto Acc = GetVReg(Op->OutMatches);
+  const auto Tmp = GetVReg(Op->OutTemp);
+  const auto Src1 = GetVReg(Op->Src1);
+  const auto Src2 = GetVReg(Op->Src2);
+  const auto Inv1 = GetReg(Op->Inv1);
+
+  constexpr auto Byte = ARMEmitter::SubRegSize::i8Bit;
+
+  ARMEmitter::ForwardLabel Done;
+
+  // Src1 is sanitized so invalid lanes duplicate Src1[0], making extra lanes within a chunk
+  // idempotent under OR. Inv1 has 4 identical bits per byte lane, so bit 4*k is 1 iff len <= k.
+  movi(ARMEmitter::SubRegSize::i64Bit, Acc.Q(), 0);
+  (void)tbnz(Inv1, 0, &Done);
+
+  // Lanes 0..1
+  dup(Byte, VTMP1.Q(), Src1.Q(), 0);
+  dup(Byte, VTMP2.Q(), Src1.Q(), 1);
+  cmeq(Byte, VTMP1.Q(), Src2.Q(), VTMP1.Q());
+  cmeq(Byte, VTMP2.Q(), Src2.Q(), VTMP2.Q());
+  orr(Acc.Q(), VTMP1.Q(), VTMP2.Q());
+  (void)tbnz(Inv1, 8, &Done);
+
+  // Lanes 2..3
+  dup(Byte, VTMP1.Q(), Src1.Q(), 2);
+  dup(Byte, VTMP2.Q(), Src1.Q(), 3);
+  cmeq(Byte, VTMP1.Q(), Src2.Q(), VTMP1.Q());
+  cmeq(Byte, VTMP2.Q(), Src2.Q(), VTMP2.Q());
+  orr(Tmp.Q(), VTMP1.Q(), VTMP2.Q());
+  orr(Acc.Q(), Acc.Q(), Tmp.Q());
+  (void)tbnz(Inv1, 16, &Done);
+
+  auto EmitQuad = [&](uint32_t Base) {
+    dup(Byte, VTMP1.Q(), Src1.Q(), Base + 0);
+    dup(Byte, VTMP2.Q(), Src1.Q(), Base + 1);
+    cmeq(Byte, VTMP1.Q(), Src2.Q(), VTMP1.Q());
+    cmeq(Byte, VTMP2.Q(), Src2.Q(), VTMP2.Q());
+    orr(Tmp.Q(), VTMP1.Q(), VTMP2.Q());
+
+    dup(Byte, VTMP1.Q(), Src1.Q(), Base + 2);
+    dup(Byte, VTMP2.Q(), Src1.Q(), Base + 3);
+    cmeq(Byte, VTMP1.Q(), Src2.Q(), VTMP1.Q());
+    cmeq(Byte, VTMP2.Q(), Src2.Q(), VTMP2.Q());
+    orr(VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+
+    orr(Tmp.Q(), Tmp.Q(), VTMP1.Q());
+    orr(Acc.Q(), Acc.Q(), Tmp.Q());
+  };
+
+  // Lanes 4..7
+  EmitQuad(4);
+  (void)tbnz(Inv1, 32, &Done);
+
+  // Lanes 8..11
+  EmitQuad(8);
+  (void)tbnz(Inv1, 48, &Done);
+
+  // Lanes 12..15
+  EmitQuad(12);
+
+  (void)Bind(&Done);
+}
+
+DEF_OP(VStringRanges) {
+  const auto Op = IROp->C<IR::IROp_VStringRanges>();
+  const auto ElementSize = Op->Header.ElementSize;
+  const bool IsWords = ElementSize == IR::OpSize::i16Bit;
+  const auto SubRegSize = IsWords ? ARMEmitter::SubRegSize::i16Bit : ARMEmitter::SubRegSize::i8Bit;
+  const uint32_t ShiftStep = IsWords ? 8 : 4;
+  const uint32_t NumRanges = IsWords ? 4 : 8;
+
+  const auto Acc = GetVReg(Op->OutMatches);
+  const auto Tmp = GetVReg(Op->OutTemp);
+  const auto Src1 = GetVReg(Op->Src1);
+  const auto Src2 = GetVReg(Op->Src2);
+  const auto Inv1 = GetReg(Op->Inv1);
+
+  ARMEmitter::ForwardLabel Done;
+
+  // Range k = [Src1[2k], Src1[2k+1]] is valid iff lane (2k+1) is valid, i.e.,
+  // bit ShiftStep * (2k+1) of Inv1 is 0.
+  movi(ARMEmitter::SubRegSize::i64Bit, Acc.Q(), 0);
+  for (uint32_t k = 0; k < NumRanges; ++k) {
+    (void)tbnz(Inv1, ShiftStep * (2 * k + 1), &Done);
+    dup(SubRegSize, VTMP1.Q(), Src1.Q(), 2 * k);
+    dup(SubRegSize, VTMP2.Q(), Src1.Q(), 2 * k + 1);
+    if (Op->IsSigned) {
+      cmge(SubRegSize, VTMP1.Q(), Src2.Q(), VTMP1.Q());
+      cmge(SubRegSize, VTMP2.Q(), VTMP2.Q(), Src2.Q());
+    } else {
+      cmhs(SubRegSize, VTMP1.Q(), Src2.Q(), VTMP1.Q());
+      cmhs(SubRegSize, VTMP2.Q(), VTMP2.Q(), Src2.Q());
+    }
+    if (k == 0) {
+      and_(Acc.Q(), VTMP1.Q(), VTMP2.Q());
+    } else {
+      and_(Tmp.Q(), VTMP1.Q(), VTMP2.Q());
+      orr(Acc.Q(), Acc.Q(), Tmp.Q());
+    }
+  }
+
+  (void)Bind(&Done);
+}
+
+DEF_OP(VStringEqualOrdered) {
+  const auto Op = IROp->C<IR::IROp_VStringEqualOrdered>();
+  const auto ElementSize = Op->Header.ElementSize;
+  const bool IsWords = ElementSize == IR::OpSize::i16Bit;
+  const auto SubRegSize = IsWords ? ARMEmitter::SubRegSize::i16Bit : ARMEmitter::SubRegSize::i8Bit;
+  const uint32_t ElemBytes = IsWords ? 2 : 1;
+  const uint32_t ShiftStep = IsWords ? 8 : 4;
+
+  const auto Dst = GetReg(Node);
+  const auto Src1 = GetVReg(Op->Src1);
+  const auto Src2 = GetVReg(Op->Src2);
+  const auto Inv1 = GetReg(Op->Inv1);
+  const auto Inv2 = GetReg(Op->Inv2);
+
+  // Dst may alias Inv1 or Inv2. Read Inv1 before writing Acc, and keep Acc
+  // in TMP4 when Dst == Inv2 so Inv2 remains intact across the loop.
+  const auto Acc = (Dst == Inv2) ? TMP4 : Dst;
+
+  ARMEmitter::ForwardLabel Done;
+  ARMEmitter::BackwardLabel Loop;
+
+  mvn(ARMEmitter::Size::i64Bit, TMP2, Inv1);
+  mvn(ARMEmitter::Size::i64Bit, Acc, ARMEmitter::Reg::zr);
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Done);
+
+  mov(VTMP2.Q(), Src1.Q());
+  mov(ARMEmitter::Size::i64Bit, TMP1, 0);
+
+  (void)Bind(&Loop);
+  dup(SubRegSize, VTMP1.Q(), VTMP2.Q(), 0);
+  ext(VTMP2.Q(), VTMP2.Q(), VTMP2.Q(), ElemBytes);
+  cmeq(SubRegSize, VTMP1.Q(), Src2.Q(), VTMP1.Q());
+  if (IsWords) {
+    xtn(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
+  } else {
+    shrn(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D(), 4);
+  }
+  fmov(ARMEmitter::Size::i64Bit, TMP3, VTMP1.D());
+  orn(ARMEmitter::Size::i64Bit, TMP3, Inv2, TMP3);
+  lsrv(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, ShiftStep);
+  bic(ARMEmitter::Size::i64Bit, Acc, Acc, TMP3);
+  lsr(ARMEmitter::Size::i64Bit, TMP2, TMP2, ShiftStep);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &Loop);
+
+  (void)Bind(&Done);
+  if (Acc != Dst) {
+    mov(ARMEmitter::Size::i64Bit, Dst, Acc);
+  }
+}
+
 
 } // namespace FEXCore::CPU

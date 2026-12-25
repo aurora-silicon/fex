@@ -396,7 +396,7 @@
     },
     "Narrow cmp byte mem zero (unsigned je)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "cmp byte [rdi], 0",
         "je .t",
@@ -405,8 +405,7 @@
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x11]",
-        "cmp w20, #0x0 (0)",
-        "b.eq #+0x4",
+        "cbz w20, #+0x4",
         "negs w26, wzr",
         "mov w7, #0x0"
       ]
@@ -432,7 +431,7 @@
     },
     "Narrow cmp reg zero (unsigned je)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "cmp cl, 0",
         "je .t",
@@ -441,8 +440,7 @@
       ],
       "ExpectedArm64ASM": [
         "uxtb w20, w7",
-        "cmp w20, #0x0 (0)",
-        "b.eq #+0x4",
+        "cbz w20, #+0x4",
         "negs w26, wzr",
         "mov w4, #0x0"
       ]

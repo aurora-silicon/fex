@@ -119,6 +119,7 @@ private:
     uint64_t Imm1 {};
     int32_t Child0 {-1};
     int32_t Child1 {-1};
+    int32_t Child2 {-1};
 
     // Per-loop statistics reset per loop.
     uint32_t Cost {};
@@ -134,7 +135,7 @@ private:
     bool MatchesKey(const ExprEntry& Other) const {
       return ExprKind == Other.ExprKind && Op == Other.Op && Size == Other.Size && ElementSize == Other.ElementSize &&
              Class == Other.Class && Aux0 == Other.Aux0 && Aux1 == Other.Aux1 && Imm0 == Other.Imm0 && Imm1 == Other.Imm1 &&
-             Child0 == Other.Child0 && Child1 == Other.Child1;
+             Child0 == Other.Child0 && Child1 == Other.Child1 && Child2 == Other.Child2;
     }
   };
 
