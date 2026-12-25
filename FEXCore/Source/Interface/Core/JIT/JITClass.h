@@ -72,6 +72,10 @@ public:
   // Patches the exit of Record, in a copy of its block that hasn't run yet, to branch to HostCode, as linking it on its first run
   // would, and returns its delinker. The caller clears the instruction cache of the patched code and records the link.
   static FEXCore::Context::BlockDelinkerFunc LinkBlockExit(FEXCore::Context::ExitFunctionLinkData* Record, uintptr_t HostCode);
+  static bool IsIndirectBranchPicDelinker(FEXCore::Context::BlockDelinkerFunc Delinker);
+  static uint64_t GetCarriedExitGuestRIP(FEXCore::Context::ExitFunctionLinkData* Record, FEXCore::Context::BlockDelinkerFunc Delinker);
+  static FEXCore::Context::BlockDelinkerFunc LinkCarriedExit(FEXCore::Context::ExitFunctionLinkData* Record,
+                                                             FEXCore::Context::BlockDelinkerFunc Delinker, uintptr_t HostCode);
 
   void ClearCache() override;
 
@@ -199,6 +203,20 @@ private:
   };
   fextl::vector<PendingL1ColdStub> PendingL1ColdStubs;
 
+  struct PendingIndirectPicStub {
+    ARMEmitter::ForwardLabel PicLink0Label;
+    ARMEmitter::ForwardLabel PicMiss0Label;
+    ARMEmitter::ForwardLabel PicRelink0Label;
+    ARMEmitter::ForwardLabel Pic0RecordLabel;
+    ARMEmitter::BackwardLabel CallReturnLabel;
+    uint64_t HotSiteAddress {};
+    uint64_t Branch0Address {};
+    ARMEmitter::Register RipReg;
+    ARMEmitter::Register CallReturnAddressReg;
+    bool KnownCallReturn {};
+  };
+  fextl::vector<PendingIndirectPicStub> PendingIndirectPicStubs;
+
   using OpType = void (Arm64JITCore::*)(const IR::IROp_Header* IROp, IR::Ref Node);
 
   // The rare case of an operation that checks for it with a branch, behind the code of the block.
@@ -254,6 +272,7 @@ private:
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+  static uint64_t IndirectBranchLink(FEXCore::Core::CpuStateFrame* Frame, uintptr_t TaggedRecord, uint64_t GuestRip);
 
   [[nodiscard]]
   ARMEmitter::Register GetReg(IR::PhysicalRegister Reg) const {

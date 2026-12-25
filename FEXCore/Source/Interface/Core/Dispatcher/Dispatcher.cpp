@@ -486,6 +486,39 @@ void Dispatcher::EmitDispatcher() {
     br(TMP1);
   }
 
+  {
+    IndirectBranchLinkerAddress = GetCursorAddress<uint64_t>();
+    // Preserve TMP1 (TaggedRecord) and TMP2 (GuestRip) in TMP3/TMP4 across
+    // EmitSignalGuardedRegion and SpillStaticRegs (which only clobber TMP1/TMP2),
+    // leaving the host/emulator stack pointer untouched.
+    mov(ARMEmitter::Size::i64Bit, TMP3, TMP1);
+    mov(ARMEmitter::Size::i64Bit, TMP4, TMP2);
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+
+      mov(ARMEmitter::XReg::x0, STATE);
+      mov(ARMEmitter::XReg::x1, TMP3);
+      mov(ARMEmitter::XReg::x2, TMP4);
+
+      constexpr size_t IndirectBranchLinkOffset =
+        offsetof(FEXCore::Core::InternalThreadState, IndirectBranchLink) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+      ldr(ARMEmitter::XReg::x3, STATE, IndirectBranchLinkOffset);
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<uintptr_t, void*, uintptr_t, uint64_t>(ARMEmitter::Reg::r3);
+      } else {
+        blr(ARMEmitter::Reg::r3);
+      }
+
+      if (!TMP_ABIARGS) {
+        mov(TMP1, ARMEmitter::XReg::x0);
+      }
+
+      FillStaticRegs();
+    });
+
+    br(TMP1);
+  }
+
   // Need to create the block
   {
     (void)Bind(&NoBlock);
@@ -3508,6 +3541,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.DispatcherLoopTopEnterEC = AbsoluteLoopTopAddressEnterEC;
     Ptrs.DispatcherLoopTopEnterECFillSRA = AbsoluteLoopTopAddressEnterECFillSRA;
     Ptrs.ExitFunctionLinker = ExitFunctionLinkerAddress;
+    Thread->IndirectBranchLinker = IndirectBranchLinkerAddress;
     Thread->CurrentFrame->CompileHotBlock = CompileHotBlockAddress;
     Thread->CurrentFrame->UnlinkedExit = UnlinkedExitAddress;
     Ptrs.ThreadStopHandlerSpillSRA = ThreadStopHandlerAddressSpillSRA;
