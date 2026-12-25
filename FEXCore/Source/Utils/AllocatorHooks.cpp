@@ -6,12 +6,15 @@
 #ifndef _WIN32
 #include <sys/prctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #else
 #define NTDDI_VERSION 0x0A000005
 #include <memoryapi.h>
 #endif
 #endif
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <malloc.h>
 #include <stdlib.h>
@@ -37,6 +40,10 @@ extern "C" rp_mdecommit_hook_type rp_mdecommit_hook;
 extern "C" vma_name_hook_type rp_name_hook;
 extern "C" void FEX_rpmalloc_lock_heaps();
 extern "C" void FEX_rpmalloc_unlock_heaps();
+extern "C" void* FEX_rpmalloc(size_t size);
+extern "C" void* FEX_rpcalloc(size_t n, size_t size);
+extern "C" void* FEX_rprealloc(void* ptr, size_t size);
+extern "C" void* FEX_rpmemalign(size_t align, size_t size);
 
 #ifndef _WIN32
 mmap_hook_type fex_mmap_hook = ::mmap;
@@ -68,25 +75,23 @@ static rpmalloc_config_t global_config {
 };
 
 void* malloc(size_t size) {
-  return ::rpmalloc(size);
+  return FEX_rpmalloc(size);
 }
 void* calloc(size_t n, size_t size) {
-  return ::rpcalloc(n, size);
+  return FEX_rpcalloc(n, size);
 }
 void* memalign(size_t align, size_t s) {
-  return ::rpmemalign(align, s);
+  return FEX_rpmemalign(align, s);
 }
 void* valloc(size_t size) {
-  return ::rpaligned_alloc(global_config.page_size, size);
+  return FEX_rpmemalign(global_config.page_size, size);
 }
 int posix_memalign(void** r, size_t a, size_t s) {
-  void* ptr;
-  auto res = ::rpposix_memalign(&ptr, a, s);
-  *r = ptr;
-  return res;
+  *r = FEX_rpmemalign(a, s);
+  return *r ? 0 : ENOMEM;
 }
 void* realloc(void* ptr, size_t size) {
-  return ::rprealloc(ptr, size);
+  return FEX_rprealloc(ptr, size);
 }
 void free(void* ptr) {
   return ::rpfree(ptr);
@@ -95,7 +100,7 @@ size_t malloc_usable_size(void* ptr) {
   return ::rpmalloc_usable_size(ptr);
 }
 void* aligned_alloc(size_t a, size_t s) {
-  return ::rpaligned_alloc(a, s);
+  return FEX_rpmemalign(a, s);
 }
 void aligned_free(void* ptr) {
   return ::rpfree(ptr);
@@ -157,10 +162,26 @@ static void* FEX_rp_mmap(size_t size, size_t alignment, size_t* offset, size_t* 
   return ptr;
 }
 
-static void FEX_rp_memory_commit(void* address, size_t size) {
-  if (mprotect(address, size, PROT_READ | PROT_WRITE)) {
-    fprintf(stderr, "Failed to commit VMA region.");
+// Makes a part of the heap writable. RPMalloc.c calls this too.
+extern "C" void FEX_rpmalloc_commit(void* address, size_t size) {
+  if (mprotect(address, size, PROT_READ | PROT_WRITE) == 0) {
+    return;
   }
+
+  // Going on would only lead to a crash that doesn't tell anybody why.
+  const int Error = errno;
+  rlimit Limit {};
+  getrlimit(RLIMIT_DATA, &Limit);
+  fprintf(stderr,
+          "FEX: Couldn't make %zu KB of the heap writable: %s. The process may have %llu MB of private writable memory (RLIMIT_DATA), "
+          "see VmData in /proc/%d/status, and a limited number of mappings (vm.max_map_count).\n",
+          size / 1024, strerror(Error), static_cast<unsigned long long>(Limit.rlim_cur / 1024 / 1024), getpid());
+  abort();
+}
+
+static void FEX_rp_memory_commit(void* address, size_t size) {
+  // rpmalloc wants to have a whole page of its own, with up to 64 MB. RPMalloc.c makes the rest writable once there are blocks in it.
+  FEX_rpmalloc_commit(address, std::min<size_t>(size, 64 * 1024));
 }
 
 static void FEX_rp_memory_decommit(void* address, size_t size) {
@@ -168,8 +189,14 @@ static void FEX_rp_memory_decommit(void* address, size_t size) {
     return;
   }
 
-  if (madvise(address, size, MADV_DONTNEED)) {
-    fprintf(stderr, "Failed to decommit VMA region.");
+  // rpmalloc expects zeros when it commits a page of 64 KB again. The first call fails for locked memory, see VirtualDontNeed.
+#ifndef MADV_DONTNEED_LOCKED
+  constexpr int MADV_DONTNEED_LOCKED = 24;
+#endif
+  if (madvise(address, size, MADV_DONTNEED) && madvise(address, size, MADV_DONTNEED_LOCKED) &&
+      (munlock(address, size) || madvise(address, size, MADV_DONTNEED))) {
+    // Larger pages are often only writable at their start, see FEX_rp_memory_commit. They don't need zeros: FEX_rpcalloc clears their blocks.
+    memset(address, 0, std::min<size_t>(size, 64 * 1024 - global_config.page_size));
   }
 
   // Drop the protections back to PROT_NONE so the pages are no longer charged towards VmData.
@@ -185,6 +212,15 @@ static void FEX_rp_memory_unmap(void* address, size_t offset, size_t mapped_size
     fprintf(stderr, "Failed to unmap VMA region.");
   }
 #undef pointer_offset
+}
+
+// Static constructors already allocate memory, long before InitializeAllocator. Without these hooks rpmalloc would then make the 512 MB
+// that it maps for each kind of page writable as a whole. The kernel counts that against RLIMIT_DATA, touched or not.
+__attribute__((constructor(101))) static void SetupHeapHooks() {
+  rp_mmap_hook = FEX_rp_mmap;
+  rp_munmap_hook = FEX_rp_memory_unmap;
+  rp_mcommit_hook = FEX_rp_memory_commit;
+  rp_mdecommit_hook = FEX_rp_memory_decommit;
 }
 
 void SetupAllocatorHooks(mmap_hook_type MMapHook, munmap_hook_type MunmapHook) {
@@ -204,10 +240,6 @@ static rpmalloc_interface_t global_interface {
 void InitializeAllocator(size_t PageSize) {
   global_config.page_size = PageSize;
   rpmalloc_initialize_config(&global_interface, &global_config);
-  rp_mmap_hook = FEX_rp_mmap;
-  rp_munmap_hook = FEX_rp_memory_unmap;
-  rp_mcommit_hook = FEX_rp_memory_commit;
-  rp_mdecommit_hook = FEX_rp_memory_decommit;
   rp_name_hook = LocalVirtualName;
 }
 

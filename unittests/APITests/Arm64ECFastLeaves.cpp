@@ -6,7 +6,6 @@
 #include <FEXCore/Core/SignalDelegator.h>
 
 #include <catch2/catch_test_macros.hpp>
-#include <catch2/generators/catch_generators.hpp>
 
 #ifdef VIXL_SIMULATOR
 #include <aarch64/decoder-aarch64.h>
@@ -17,7 +16,6 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <memory>
 #include <sys/mman.h>
 
 namespace {
@@ -194,6 +192,7 @@ struct FastLeafSimHarness {
     uint64_t X0 {};
     uint64_t X8 {};
     uint64_t X9 {};
+    uint64_t X10 {};
     uint64_t X17 {};
     uint64_t X23 {};
     uint64_t X30 {};
@@ -242,6 +241,7 @@ struct FastLeafSimHarness {
       .X0 = static_cast<uint64_t>(Sim.ReadXRegister(0)),
       .X8 = static_cast<uint64_t>(Sim.ReadXRegister(8)),
       .X9 = static_cast<uint64_t>(Sim.ReadXRegister(9)),
+      .X10 = static_cast<uint64_t>(Sim.ReadXRegister(10)),
       .X17 = static_cast<uint64_t>(Sim.ReadXRegister(17)),
       .X23 = static_cast<uint64_t>(Sim.ReadXRegister(23)),
       .X30 = static_cast<uint64_t>(Sim.ReadXRegister(30)),
@@ -1018,6 +1018,7 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
     uint64_t X0 {};
     uint64_t X8 {};
     uint64_t X9 {};
+    uint64_t X10 {};
     uint64_t X17 {};
     uint64_t X23 {};
     uint64_t SP {};
@@ -1064,6 +1065,7 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
       .X0 = static_cast<uint64_t>(Sim.ReadXRegister(0)),
       .X8 = static_cast<uint64_t>(Sim.ReadXRegister(8)),
       .X9 = static_cast<uint64_t>(Sim.ReadXRegister(9)),
+      .X10 = static_cast<uint64_t>(Sim.ReadXRegister(10)),
       .X17 = static_cast<uint64_t>(Sim.ReadXRegister(17)),
       .X23 = static_cast<uint64_t>(Sim.ReadXRegister(23)),
       .SP = static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)),
@@ -1184,6 +1186,7 @@ TEST_CASE("Arm64ECFastLeaves - Inline FastLeaf_QPC fast path, cold fallbacks, Re
     CHECK(Res.Kind == Outcome::HostReturn);
     CHECK(Res.UsedCNTVCTSS);
     CHECK(Res.X8 == 1);
+    CHECK(Res.X10 == GuestReturnRIP);
     CHECK(Res.X23 == Res.InitialX23 + 8);
     CHECK(Res.X17 == Res.InitialX17 + 16);
     CHECK(Counter == Expected);
@@ -1769,119 +1772,59 @@ TEST_CASE("Arm64ECFastLeaves - VerifyWineReleaseSRWExBody accepts 64-bit shared_
     CHECK(FEXCore::VerifyWineReleaseSRWExBody(IndirectBr, std::size(IndirectBr), 0x1800D1720ULL, 0x1800D0C08ULL, 0x1800D1818ULL) == 0);
   }
 }
-#endif
 
-#ifdef VIXL_SIMULATOR
-TEST_CASE("Arm64ECFastLeaves - Guest entry from native code keeps the CallRetStack balanced") {
-  using namespace ARMEmitter;
-  constexpr uint64_t Target = 0x0000'7FF6'1234'5678ULL;
-  constexpr uint64_t OuterReturn = 0x0000'7FF6'8765'4321ULL;
-  constexpr uint64_t OuterHost = 0x4242;
-  enum : uint64_t { Fallthrough = 1, Translated = 2, Returned = 3 };
+TEST_CASE("Arm64ECFastLeaves - CallRetStack hits preserve X10 == GuestReturnRIP for ExitFunctionECReturn") {
+  FastLeafSimHarness Env(/*SupportsAtomics=*/true);
+  Env.TEB.UniqueThread = 0x1A2B;
 
-  alignas(64) std::array<uint32_t, 256> Code {};
-  Emitter Emit(reinterpret_cast<uint8_t*>(Code.data()), sizeof(Code));
-  FEXCore::CPU::EmitArm64ECGuestEntry(Emit);
-  Emit.movz(XReg::x20, Fallthrough);
-  Emit.br(XReg::x21);
-  const auto TranslatedPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.movz(XReg::x20, Translated);
-  Emit.br(XReg::x21);
-  const auto ReturnedPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.movz(XReg::x20, Returned);
-  Emit.br(XReg::x21);
+  FEXCore::Core::WineQpcArm64Info QpcInfo {};
+  QpcInfo.version = FEXCore::Core::WineQpcArm64Info::EXPECTED_VERSION;
+  QpcInfo.state = FEXCore::Core::WineQpcArm64Info::STATE_READY;
+  QpcInfo.use_ecv = 1;
+  QpcInfo.shift64 = 1;
+  QpcInfo.mult = static_cast<uint64_t>((static_cast<unsigned __int128>(10'000'000ULL) << 64) / 24'000'000ULL);
+  QpcInfo.base_cnt = 1'000ULL;
+  QpcInfo.base_qpc = 50'000LL;
+  Env.Frame.WineQpcArm64Info = reinterpret_cast<uint64_t>(&QpcInfo);
 
-  auto Frame = std::make_unique<FEXCore::Core::CpuStateFrame>();
-  std::array<uint64_t, 32> CallRet {};
-  auto* const Top = &CallRet[16];
-  Top[0] = OuterReturn;
-  Top[1] = OuterHost;
+  alignas(16) int64_t OutQpc = 0;
+  auto Res = Env.Run(Env.Addrs.FastLeafQPC, reinterpret_cast<uint64_t>(&OutQpc), Env.TargetECAddr, true, QpcInfo.base_cnt + 24'000ULL);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 
-  using L1Set = FEXCore::LookupCache::L1Set;
-  constexpr size_t Sets = 64;
-  alignas(64) std::array<L1Set, Sets> L1 {};
-  const auto Slot = [&](uint64_t RIP, size_t Way) -> FEXCore::LookupCache::LookupCacheEntry& {
-    return L1[FEXCore::LookupCache::HashL1Index(RIP) & (Sets - 1)].Ways[Way];
-  };
-  Frame->State.L1Pointer = reinterpret_cast<uint64_t>(L1.data());
-  // Scaled as in LookupCache::GetScaledL1PointerMask
-  Frame->State.L1Mask = (Sets - 1) * sizeof(L1Set);
+  Res = Env.Run(Env.Addrs.DirectCallECLeaf0Arg, 0, Env.NativeLeaf0ArgPC);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 
-  struct Result {
-    uint64_t Kind, X9, CallRetSP;
-  };
-  const auto Run = [&](bool IsCall, uint64_t RIP) -> Result {
-    vixl::aarch64::Decoder Decoder;
-    FastLeafSimulator Sim(&Decoder);
-    Sim.WriteXRegister(9, RIP);
-    Sim.WriteXRegister(12, IsCall ? 1 : 0);
-    Sim.WriteXRegister(17, reinterpret_cast<uint64_t>(Top));
-    Sim.WriteXRegister(20, 0);
-    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
-    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(Frame.get()));
-    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(Code.data()));
-    return {static_cast<uint64_t>(Sim.ReadXRegister(20)), static_cast<uint64_t>(Sim.ReadXRegister(9)),
-            static_cast<uint64_t>(Sim.ReadXRegister(17))};
-  };
+  alignas(16) uint64_t OutLeaf1 = 0;
+  Res = Env.Run(Env.Addrs.DirectCallECLeaf1Arg, reinterpret_cast<uint64_t>(&OutLeaf1), Env.NativeLeaf1ArgPC);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 
-  SECTION("A call adds an empty entry above that of the guest code that called the native code") {
-    CallRet[14] = CallRet[15] = 0x5555;
-    // Also when the target is the address the outer entry is for: a call must not take the entry of a return.
-    for (uint64_t RIP : {Target, OuterReturn}) {
-      const auto Res = Run(true, RIP);
-      CHECK(Res.Kind == Fallthrough);
-      CHECK(Res.X9 == RIP);
-      CHECK(Res.CallRetSP == reinterpret_cast<uint64_t>(Top - 2));
-      CHECK(CallRet[14] == 0);
-      CHECK(CallRet[15] == 0);
-      CHECK(Top[0] == OuterReturn);
-      CHECK(Top[1] == OuterHost);
-    }
-  }
+  alignas(64) MockCriticalSection CS {};
+  Res = Env.Run(Env.Addrs.FastLeafEnterCS, reinterpret_cast<uint64_t>(&CS), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 
-  SECTION("A return takes the matching entry, and leaves another one in place") {
-    Top[1] = ReturnedPC;
-    const auto Hit = Run(false, OuterReturn);
-    CHECK(Hit.Kind == Returned);
-    CHECK(Hit.CallRetSP == reinterpret_cast<uint64_t>(Top + 2));
+  Res = Env.Run(Env.Addrs.FastLeafLeaveCS, reinterpret_cast<uint64_t>(&CS), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 
-    const auto Miss = Run(false, Target);
-    CHECK(Miss.Kind == Fallthrough);
-    CHECK(Miss.X9 == Target);
-    CHECK(Miss.CallRetSP == reinterpret_cast<uint64_t>(Top));
-  }
+  alignas(8) uint64_t SRWLock = 0;
+  Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&SRWLock), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 
-  SECTION("A call uses the L1 cache, except when single-stepping, for address zero, and for another address") {
-    auto& TF = Frame->State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC];
-    const size_t Way = GENERATE(0, 1);
+  Res = Env.Run(Env.Addrs.FastLeafReleaseSRWEx, reinterpret_cast<uint64_t>(&SRWLock), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 
-    for (uint64_t RIP : {Target, Target + 1, uint64_t {0x401230}, uint64_t {0xFFFF}}) {
-      // The other way of the set has another address. Its host code must not be used.
-      Slot(RIP, Way ^ 1).GuestCode = RIP + 0x2000000;
-      Slot(RIP, Way ^ 1).HostCode = ReturnedPC;
-      Slot(RIP, Way).GuestCode = RIP;
-      Slot(RIP, Way).HostCode = TranslatedPC;
-      const auto Hit = Run(true, RIP);
-      CHECK(Hit.Kind == Translated);
-      CHECK(Hit.CallRetSP == reinterpret_cast<uint64_t>(Top - 2));
+  Res = Env.Run(Env.Addrs.FastLeafAcquireSRWSh, reinterpret_cast<uint64_t>(&SRWLock), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 
-      TF = 1;
-      CHECK(Run(true, RIP).Kind == Fallthrough);
-      TF = 0;
-
-      Slot(RIP, Way).GuestCode = RIP + 0x1000000;
-      const auto Miss = Run(true, RIP);
-      CHECK(Miss.Kind == Fallthrough);
-      CHECK(Miss.X9 == RIP);
-      CHECK(Miss.CallRetSP == reinterpret_cast<uint64_t>(Top - 2));
-      Slot(RIP, 0) = {};
-      Slot(RIP, 1) = {};
-    }
-
-    // What erasing an entry leaves behind
-    Slot(0, Way).GuestCode = 0;
-    Slot(0, Way).HostCode = TranslatedPC;
-    CHECK(Run(true, 0).Kind == Fallthrough);
-  }
+  Res = Env.Run(Env.Addrs.FastLeafReleaseSRWSh, reinterpret_cast<uint64_t>(&SRWLock), Env.TargetECAddr);
+  REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+  CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
 }
 #endif

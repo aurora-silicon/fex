@@ -154,3 +154,17 @@ TEST_CASE("SMC return: another thread writes code while this one is in front of 
   CHECK(Result == 2);
   munmap(Page, PAGE);
 }
+
+TEST_CASE("SMC return: a function writes the code it returns to after the program has locked its memory") {
+  // This also locks FEX's memory, which FEX then can't clear with MADV_DONTNEED. MCL_ONFAULT, because FEX reserves a lot that it doesn't use.
+  Code Test;
+  Test.RunElsewhere();
+  if (mlockall(MCL_CURRENT | MCL_ONFAULT) != 0) {
+    SKIP("Not allowed to lock all memory");
+  }
+  auto Result = Test.Run([](Code* Self) { Self->Write(2); });
+  CHECK(Result == 2);
+  Result = Test.Run([](Code* Self) { Self->Write(3); });
+  CHECK(Result == 3);
+  munlockall();
+}

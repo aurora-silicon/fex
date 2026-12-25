@@ -173,9 +173,11 @@ extFloat80_t
  softfloat_normRoundPackToExtF80(
      struct softfloat_state *, bool, int_fast32_t, uint_fast64_t, uint_fast64_t, uint_fast8_t );
 
+FEXCORE_PRESERVE_ALL_ATTR
 extFloat80_t
  softfloat_addMagsExtF80(
      struct softfloat_state *, uint_fast16_t, uint_fast64_t, uint_fast16_t, uint_fast64_t, bool );
+FEXCORE_PRESERVE_ALL_ATTR
 extFloat80_t
  softfloat_subMagsExtF80(
      struct softfloat_state *, uint_fast16_t, uint_fast64_t, uint_fast16_t, uint_fast64_t, bool );

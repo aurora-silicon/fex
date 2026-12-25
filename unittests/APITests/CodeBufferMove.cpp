@@ -1,26 +1,35 @@
 // SPDX-License-Identifier: MIT
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
+#include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/LookupCache.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/vector.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <span>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 #include <utility>
 
 using FEXCore::GuestToHostMap;
@@ -82,12 +91,12 @@ struct MoveEnv {
     FEXCore::Config::Shutdown();
   }
 
-  static void Add(GuestToHostMap& Map, uint64_t Guest, uint64_t Host) {
+  static void Add(GuestToHostMap& Map, uint64_t Guest, uint64_t Host, uint64_t CodePage = Page) {
     auto lk = Map.AcquireWriteLock();
-    const std::array Pages {Page};
+    const std::array Pages {CodePage};
     const std::array Entries {Guest};
     Map.AddBlockMapping(Guest, Pages, reinterpret_cast<void*>(Host), lk);
-    Map.AddBlockExecutableRange(Entries, Page, 0x1000, lk);
+    Map.AddBlockExecutableRange(Entries, CodePage, 0x1000, lk);
   }
 
   auto SharedLock() {
@@ -145,6 +154,114 @@ TEST_CASE("CodeBufferMove - mappings own their pages across growth, replacement 
   const auto Block = Map.TakeReusableBlock(Guest, Lock);
   REQUIRE(Block);
   CHECK(std::ranges::equal(Block->CodePages, std::span {Pages}.first(2)));
+}
+
+TEST_CASE("CodeBufferMove - code for a thunk moves like any other") {
+  // It isn't made from guest code, so it has no pages.
+  MoveEnv Env;
+  auto& Cache = *Env.Thread->LookupCache;
+  GuestToHostMap Old, New;
+  const auto AddThunk = [](GuestToHostMap& Map, uint64_t Host) {
+    Map.AddBlockMapping(MoveEnv::A, {}, reinterpret_cast<void*>(Host), Map.AcquireWriteLock());
+  };
+  AddThunk(Old, 0x1000);
+  constexpr uint64_t OtherPage = MoveEnv::Page + 0x5000;
+  // As CarrySurvivingBlocks does
+  const auto Carry = [&New](uint64_t Guest, uint64_t Host, fextl::vector<uint64_t> Pages) {
+    auto Snapshot = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+    const GuestToHostMap::ReusableBlock Block {0x1000, 64, {{Guest, 0x1000}}, std::move(Pages)};
+    auto lk = New.AcquireWriteLock();
+    New.AddCarriedBlock(Block, Host, lk, Snapshot.get());
+    New.PublishCarriedSnapshot(std::move(Snapshot), lk);
+  };
+
+  SECTION("a fast lookup only finds what the thread has listed") {
+    Cache.Shared = &Old;
+    auto lk = Env.SharedLock();
+    CHECK(Cache.TryFindBlockNoFP(Env.Thread, MoveEnv::A) == 0);
+    REQUIRE(Cache.FindBlock(Env.Thread, MoveEnv::A) == 0x1000);
+    Cache.InvalidateCache(MoveEnv::A, Old.AcquireWriteLock());
+    CHECK(Cache.TryFindBlockNoFP(Env.Thread, MoveEnv::A) == 0x1000);
+  }
+  SECTION("another thread retires the old buffer") {
+    Env.Run(Old, MoveEnv::A);
+    {
+      auto lk = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      Cache.InvalidateAllCachedCode();
+    }
+    CHECK(Env.Cached(MoveEnv::A) == 0);
+  }
+  SECTION("the thread moves") {
+    Env.Run(Old, MoveEnv::A);
+    SECTION("the new buffer is empty") {}
+    SECTION("the new buffer has code from another page") {
+      MoveEnv::Add(New, OtherPage, 0x3000, OtherPage);
+    }
+    SECTION("the new buffer has code from the same page") {
+      MoveEnv::Add(New, MoveEnv::B, 0x3000);
+    }
+    SECTION("code from another page was carried over") {
+      Carry(OtherPage, 0x3000, {OtherPage});
+    }
+    SECTION("code from the same page was carried over") {
+      Carry(MoveEnv::B, 0x3000, {MoveEnv::Page});
+    }
+    Env.Move(New);
+    CHECK(Env.Cached(MoveEnv::A) == 0);
+  }
+  SECTION("the thread moves to a buffer that has it") {
+    Env.Run(Old, MoveEnv::A);
+    SECTION("and nothing else") {
+      AddThunk(New, 0x2000);
+    }
+    SECTION("and code from the same page") {
+      AddThunk(New, 0x2000);
+      MoveEnv::Add(New, MoveEnv::B, 0x3000);
+    }
+    SECTION("because it was carried over") {
+      Carry(MoveEnv::A, 0x2000, {});
+    }
+    Env.Move(New);
+    auto lk = Env.SharedLock();
+    CHECK(Cache.FindBlock(Env.Thread, MoveEnv::A) == 0x2000);
+  }
+}
+
+TEST_CASE("CodeBufferMove - a thunk isn't looked up in a buffer that was freed") {
+  MoveEnv Env;
+  auto* Impl = static_cast<FEXCore::Context::ContextImpl*>(Env.CTX.get());
+  auto* Frame = Env.Thread->CurrentFrame;
+  FEXCore::Core::CPUState::gdt_segment GDT[32] {};
+  GDT[FEXCore::Core::CPUState::DEFAULT_USER_CS].L = 1;
+  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &GDT[0];
+  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &GDT[0];
+  Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+
+  // Calls to this host function go to the guest function at B.
+  static const uint8_t HostFunction[16] {};
+  const auto Address = reinterpret_cast<uint64_t>(HostFunction);
+  Env.CTX->AddThunkTrampolineIRHandler(Address, MoveEnv::B);
+
+  const auto IsInNewest = [&](uint64_t Host) {
+    const auto Newest = Impl->GetLatest();
+    const auto Base = reinterpret_cast<uint64_t>(Newest->GetBufferBase());
+    return Host >= Base && Host < Base + Newest->UsableSize();
+  };
+  REQUIRE(IsInNewest(Impl->CompileBlock(Frame, Address)));
+
+  const std::weak_ptr First = Impl->GetLatest();
+  // The buffer before the newest one is kept, as blocks are copied from there.
+  for (int i = 0; i < 2; ++i) {
+    (void)Impl->StartLargerCodeBuffer(Impl->GetLatest());
+    // Otherwise the next compile starts a thread for what the next line does.
+    Impl->RetirePending = false;
+    Impl->RetireOldCodeBuffers();
+    auto lk = Env.SharedLock();
+    Env.Thread->CPUBackend->LeaveRetiredCodeBuffer();
+  }
+  Env.OrigShared = Env.Thread->LookupCache->Shared;
+  REQUIRE(First.expired());
+  CHECK(IsInNewest(Impl->CompileBlock(Frame, Address)));
 }
 
 TEST_CASE("CodeBufferMove - a lookup tracks every page before a fast hit") {
@@ -386,4 +503,235 @@ TEST_CASE("CodeBufferMove - CarriedSnapshot repopulates lock-free while write lo
   }
   CHECK(Env.Cached(MoveEnv::A) == 0);
   CHECK(Env.Cached(B2) == 0x6000);
+}
+
+// The size of the L1 cache with lookups like those of translated code. The blocks are Distance bytes apart, so that some share a set.
+struct GrowEnv : MoveEnv {
+  using LookupCache = FEXCore::LookupCache;
+  static constexpr size_t Min = LookupCache::MIN_L1_SETS, Max = LookupCache::MAX_L1_SETS;
+  // The sets of the smallest table start again after this many bytes, those of the largest one after 128 times as many.
+  static constexpr uint64_t Span = Min << LookupCache::L1_HASH_SHIFT;
+  GuestToHostMap Map;
+  LookupCache& Cache = *Thread->LookupCache;
+  uint64_t Distance;
+
+  explicit GrowEnv(size_t NumBlocks, uint64_t Distance = Span)
+    : Distance {Distance} {
+    Cache.Shared = &Map;
+    for (size_t i = 0; i < NumBlocks; ++i) {
+      Add(Map, Guest(i), Host(i));
+    }
+  }
+
+  uint64_t Guest(size_t i) const {
+    return 0x40'1230 + i * Distance;
+  }
+  uint64_t Host(size_t i) const {
+    return Guest(i) + (1ULL << 40);
+  }
+  size_t NumSets() const {
+    return Thread->CurrentFrame->State.L1Mask / sizeof(LookupCache::L1Set) + 1;
+  }
+
+  uint64_t Lookup(size_t i) {
+    auto lk = SharedLock();
+    const auto Host = Cache.TryFindBlockNoFP(Thread, Guest(i));
+    return Host ? Host : Cache.FindBlock(Thread, Guest(i));
+  }
+  // Looks up the first NumBlocks blocks in turn, until the size changes. Returns the number of lookups, without the last one.
+  size_t LookupsUntilResize(size_t NumBlocks, size_t MaxLookups) {
+    const auto Before = NumSets();
+    size_t Wrong = 0, Count = 0;
+    for (; Count < MaxLookups; ++Count) {
+      Wrong += Lookup(Count % NumBlocks) != Host(Count % NumBlocks);
+      if (NumSets() != Before) {
+        break;
+      }
+    }
+    CHECK(Wrong == 0);
+    return Count;
+  }
+  void Invalidate(uint64_t Page) {
+    auto lk = FEXCore::GuardSignalDeferringSection(CTX->GetCodeInvalidationMutex(), Thread);
+    Map.InvalidateRange(Page, 0x1000);
+    Cache.InvalidateCacheRange(Page, 0x1000);
+  }
+};
+
+TEST_CASE("CodeBufferMove - the L1 cache grows as soon as enough blocks were missing again") {
+  // They share a set in the smallest table. In one twice as large, there are two in each of two sets.
+  constexpr size_t NumBlocks = 4;
+  GrowEnv Env {NumBlocks};
+  REQUIRE(Env.NumSets() == Env.Min);
+
+  // The first time, no block was in the table before. From then on, each lookup finds two others in the set.
+  CHECK(Env.LookupsUntilResize(NumBlocks, 100'000) == NumBlocks + Env.Min / 8 - 1);
+  CHECK(Env.NumSets() == Env.Min * 2);
+
+  // The set had the last two of them, which moved to the larger table.
+  for (size_t i = 0; i < NumBlocks; ++i) {
+    CHECK(Env.Cached(Env.Guest(i)) == (i < NumBlocks - 2 ? 0 : Env.Host(i)));
+  }
+
+  // All have a way now, and keep it.
+  CHECK(Env.LookupsUntilResize(NumBlocks, 10'000) == 10'000);
+  for (size_t i = 0; i < NumBlocks; ++i) {
+    CHECK(Env.Cached(Env.Guest(i)) == Env.Host(i));
+  }
+
+  // The code changes: no entry stays behind, neither in a set of the old size nor in one of the new size.
+  Env.Invalidate(MoveEnv::Page);
+  for (const auto NumSets : {Env.Min * 2, Env.Min}) {
+    {
+      auto lk = Env.SharedLock();
+      Env.Cache.ResizeL1(Env.Thread, NumSets);
+    }
+    for (size_t i = 0; i < NumBlocks; ++i) {
+      CHECK(Env.Cached(Env.Guest(i)) == 0);
+      CHECK(Env.Lookup(i) == 0);
+    }
+  }
+}
+
+TEST_CASE("CodeBufferMove - the L1 cache doesn't grow for blocks that a larger one wouldn't have either") {
+  constexpr size_t NumBlocks = 2000;
+  GrowEnv Env {NumBlocks};
+
+  // New blocks, although they all share a set
+  CHECK(Env.LookupsUntilResize(NumBlocks, NumBlocks) == NumBlocks);
+
+  // A block that is invalidated again and again. It leaves a free way.
+  size_t Wrong = 0;
+  for (size_t i = 0; i < Env.Min; ++i) {
+    {
+      auto lk = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      Env.Cache.InvalidateCache(Env.Guest(NumBlocks - 1), Env.Map.AcquireWriteLock());
+    }
+    Wrong += Env.Lookup(NumBlocks - 1) != Env.Host(NumBlocks - 1);
+  }
+  CHECK(Wrong == 0);
+  CHECK(Env.NumSets() == Env.Min);
+
+  // But for old ones that share a set
+  CHECK(Env.LookupsUntilResize(NumBlocks, NumBlocks) < NumBlocks);
+  CHECK(Env.NumSets() == Env.Min * 2);
+}
+
+TEST_CASE("CodeBufferMove - the L1 cache stops to grow when that doesn't help") {
+  // These share a set in a table of any size.
+  constexpr size_t NumBlocks = 3;
+  GrowEnv Env {NumBlocks, GrowEnv::Span * (GrowEnv::Max / GrowEnv::Min)};
+  for (const auto Factor : {2, 4, 8}) {
+    CHECK(Env.LookupsUntilResize(NumBlocks, 100'000) < 100'000);
+    CHECK(Env.NumSets() == Env.Min * Factor);
+  }
+  CHECK(Env.LookupsUntilResize(NumBlocks, 100'000) == 100'000);
+}
+
+TEST_CASE("CodeBufferMove - the L1 cache gets the size for all blocks at once, and only gets smaller when they are gone") {
+  // 16 for each set of the smallest table
+  constexpr size_t NumBlocks = 16 * GrowEnv::Min;
+  constexpr size_t NumLookups = 2'000'000;
+  GrowEnv Env {NumBlocks, 0x20};
+  CHECK(Env.LookupsUntilResize(NumBlocks, NumLookups) == NumBlocks + Env.Min / 8 - 1);
+  CHECK(Env.NumSets() == NumBlocks);
+
+  // In any order, all have a way now.
+  CHECK(Env.LookupsUntilResize(NumBlocks, NumBlocks * 4) == NumBlocks * 4);
+
+  // Three more that share a set in a table of any size
+  std::array<uint64_t, 3> Unlucky {};
+  for (size_t i = 0; i < Unlucky.size(); ++i) {
+    Unlucky[i] = Env.Guest(NumBlocks - 1) + (((i + 1) * Env.Max) << FEXCore::LookupCache::L1_HASH_SHIFT);
+  }
+  constexpr uint64_t OtherPage = MoveEnv::Page + 0x1000;
+  {
+    auto Lock = Env.Map.AcquireWriteLock();
+    const std::array Pages {OtherPage};
+    for (const auto Guest : Unlucky) {
+      Env.Map.AddBlockMapping(Guest, Pages, reinterpret_cast<void*>(Guest + (1ULL << 40)), Lock);
+    }
+  }
+  const auto LookupUnlucky = [&](size_t Count) {
+    size_t Wrong = 0;
+    for (size_t i = 0; i < Count; ++i) {
+      auto lk = Env.SharedLock();
+      const auto Guest = Unlucky[i % Unlucky.size()];
+      auto Host = Env.Cache.TryFindBlockNoFP(Env.Thread, Guest);
+      if (!Host) {
+        Host = Env.Cache.FindBlock(Env.Thread, Guest);
+      }
+      Wrong += Host != Guest + (1ULL << 40);
+    }
+    CHECK(Wrong == 0);
+  };
+  LookupUnlucky(Env.Max);
+  CHECK(Env.NumSets() == Env.Max);
+  LookupUnlucky(Env.Max);
+  CHECK(Env.NumSets() == Env.Max);
+
+  // One or two blocks have lost their place to them.
+  const auto NumCached = [&]() {
+    GuestToHostMap Empty;
+    auto lk = Env.SharedLock();
+    auto* Prev = std::exchange(Env.Cache.Shared, &Empty);
+    size_t Count = 0;
+    for (size_t i = 0; i < NumBlocks; ++i) {
+      Count += Env.Cache.FindBlock(Env.Thread, Env.Guest(i)) == Env.Host(i);
+    }
+    Env.Cache.Shared = Prev;
+    return Count;
+  };
+  CHECK(NumCached() >= NumBlocks - 2);
+
+  // A period with many lookups, and one with less than 50 per second
+  const auto QuietPeriods = [&]() {
+    for (size_t i = 0; i < 2; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+      LookupUnlucky(32);
+    }
+  };
+  QuietPeriods();
+  CHECK(Env.NumSets() == Env.Max);
+  CHECK(NumCached() >= NumBlocks - 2);
+
+  Env.Invalidate(MoveEnv::Page);
+  QuietPeriods();
+  CHECK(Env.NumSets() < Env.Max);
+  CHECK(NumCached() == 0);
+}
+
+TEST_CASE("CodeBufferMove - the L1 cache grows in a forked child on its own") {
+  constexpr size_t NumBlocks = 4;
+  GrowEnv Env {NumBlocks};
+  // Halfway
+  CHECK(Env.LookupsUntilResize(NumBlocks, Env.Min / 16) == Env.Min / 16);
+
+  const auto Grows = [&]() {
+    bool Good = Env.LookupsUntilResize(NumBlocks, 100'000) == NumBlocks + Env.Min / 16 - 1 && Env.NumSets() == Env.Min * 2;
+    // Now all have a way.
+    for (size_t i = 0; i < NumBlocks; ++i) {
+      Good &= Env.Lookup(i) == Env.Host(i);
+    }
+    for (size_t i = 0; i < NumBlocks; ++i) {
+      Good &= Env.Cached(Env.Guest(i)) == Env.Host(i);
+    }
+    Env.Invalidate(MoveEnv::Page);
+    for (size_t i = 0; i < NumBlocks; ++i) {
+      Good &= Env.Lookup(i) == 0;
+    }
+    return Good;
+  };
+  const auto Child = ::fork();
+  REQUIRE(Child != -1);
+  if (Child == 0) {
+    ::_exit(Grows() ? 0 : 1);
+  }
+  int Status {};
+  REQUIRE(::waitpid(Child, &Status, 0) == Child);
+  CHECK(WIFEXITED(Status));
+  CHECK(WEXITSTATUS(Status) == 0);
+
+  CHECK(Env.NumSets() == Env.Min);
+  CHECK(Grows());
 }

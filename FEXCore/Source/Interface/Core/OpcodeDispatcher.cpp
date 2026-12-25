@@ -682,6 +682,8 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+  const Ref FloatPF = FloatComparePF;
+
   // Calculate flags early.
   CalculateDeferredFlags();
 
@@ -728,7 +730,7 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
       CondJump_ = CondJumpNZCV(*Cond);
     } else {
       LOGMAN_THROW_A_FMT(OP == 0xA || OP == 0xB, "only PF left");
-      CondJump_ = CondJumpBit(LoadPFRaw(false, false), 0, OP == 0xB);
+      CondJump_ = FloatPF ? CondJumpBit(FloatPF, 9, OP == 0xA) : CondJumpBit(LoadPFRaw(false, false), 0, OP == 0xB);
     }
 
     // Taking branch block
@@ -1064,6 +1066,12 @@ void OpDispatchBuilder::TESTOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
 
   InvalidateAF();
   AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
+
+  if (FloatCompareAH && RegCache.LastDef[GPR0Index + X86State::REG_RAX] == FloatCompareRAX && !DestRAX && Size == OpSize::i8Bit &&
+      Op->Dest.IsGPR() && Op->Dest.Data.GPR.HighBits && Op->Dest.Data.GPR.GPR == X86State::REG_RAX &&
+      IsValueConstant(WrapNode(Src), &Const) && Const == 0x44) {
+    FloatComparePF = FloatCompareAH;
+  }
 }
 
 void OpDispatchBuilder::ARPLOp(OpcodeArgs) {
@@ -1248,6 +1256,28 @@ void OpDispatchBuilder::SAHFOp(OpcodeArgs) {
   SetPackedRFLAG(true, Src);
 }
 void OpDispatchBuilder::LAHFOp(OpcodeArgs) {
+  if (FloatCompareFlags) {
+    // How 32-bit code from MSVC starts a float `==`: ucomiss; lahf; test ah, 0x44; jp.
+    // AH has one of four values, and ZF and the inverted CF choose it. All of them have bit 1 set, so bit 9 of the shifted table says
+    // whether another value follows. Only the one for equal operands is last, so that bit is the PF of the TEST.
+    constexpr uint32_t Less = 0x03, Greater = 0x02, Unordered = 0x47, Equal = 0x42;
+    constexpr uint32_t Table = Less | (Greater << 8) | (Unordered << 16) | (Equal << 24);
+
+    RectifyCarryInvert(true);
+    // Z is bit 30 and C bit 29, so this is the index times eight.
+    Ref Shift = _Lshr(OpSize::i32Bit, CachedNZCV ? CachedNZCV : _LoadNZCVOnly(), Constant(26));
+    if (APFLG()) {
+      // PF and AF are in bits 26 and 27.
+      Shift = _And(OpSize::i32Bit, Shift, _InlineConstant(0b11000));
+    }
+    Ref AH = _Lshr(OpSize::i32Bit, Constant(Table), Shift);
+    StoreGPRRegister(X86State::REG_RAX, AH, OpSize::i8Bit, 8);
+
+    FloatCompareRAX = RegCache.LastDef[GPR0Index + X86State::REG_RAX];
+    FloatCompareAH = AH;
+    return;
+  }
+
   // Load the lower 8 bits of the Rflags register
   auto RFLAG = GetPackedRFLAG(0xFF);
 

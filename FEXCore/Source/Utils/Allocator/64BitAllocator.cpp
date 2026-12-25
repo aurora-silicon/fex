@@ -81,17 +81,10 @@ private:
     uint64_t RegionSize;
   };
 
-  bool MergeReservedRegionIfPossible(ReservedVMARegion* Region, uintptr_t NextPtr, uint64_t NextSize) {
-    constexpr uint64_t MaxReservedRegionSize = 64ULL * 1024 * 1024 * 1024; // 64GB
-    uintptr_t RegionEnd = Region->Base + Region->RegionSize;
-    uint64_t NewRegionSize = Region->RegionSize + NextSize;
-    if (RegionEnd == NextPtr && NewRegionSize <= MaxReservedRegionSize) {
-      // Append the contiguous region
-      Region->RegionSize = NewRegionSize;
-      return true;
-    }
-    return false;
-  }
+  // How much of a reserved region gets active at once, unless a single allocation needs more. The bitmap of a live region is writable
+  // as a whole, and the kernel counts all of it against RLIMIT_DATA, touched or not. With 4 KB pages this is 8 MB, but it would be 1.3 GB
+  // for the 47 TB between the upper half of the address space and FEX itself.
+  constexpr static uint64_t LiveRegionGranularity = 256ULL * 1024 * 1024 * 1024;
 
   struct LiveVMARegion {
     ReservedVMARegion* SlabInfo;
@@ -154,17 +147,35 @@ private:
   FEXCore::ForkableUniqueMutex AllocationMutex;
   void DetermineVASize();
 
-  LiveVMARegion* MakeRegionActive(ReservedRegionListType::iterator ReservedIterator) {
-    ReservedVMARegion* ReservedRegion = *ReservedIterator;
+  ReservedVMARegion* NewRegion(uintptr_t Base, uint64_t RegionSize) {
+    auto Region = ObjectAlloc->new_construct<ReservedVMARegion>();
+    Region->Base = Base;
+    Region->RegionSize = RegionSize;
+    return Region;
+  }
 
-    ReservedRegions->erase(ReservedIterator);
-
+  // Makes the part [Begin, End) of a reserved region active. Returns nullptr if the kernel doesn't give us memory for its bitmap.
+  LiveVMARegion* MakeRegionActive(ReservedRegionListType::iterator ReservedIterator, uintptr_t Begin, uintptr_t End) {
     // mprotect the new region we've allocated
-    const size_t SizeOfLiveRegion = LiveVMARegion::GetAlignedManagedVMARegionSize(ReservedRegion->RegionSize);
+    const size_t SizeOfLiveRegion = LiveVMARegion::GetAlignedManagedVMARegionSize(End - Begin);
 
-    auto Res = mprotect(reinterpret_cast<void*>(ReservedRegion->Base), SizeOfLiveRegion, PROT_READ | PROT_WRITE);
-    LOGMAN_THROW_A_FMT(Res != -1, "Couldn't mprotect region: {} '{}' Likely occurs when running out of memory or Maximum VMAs", errno,
-                       strerror(errno));
+    if (mprotect(reinterpret_cast<void*>(Begin), SizeOfLiveRegion, PROT_READ | PROT_WRITE) == -1) {
+      return nullptr;
+    }
+
+    // The rest stays reserved.
+    ReservedVMARegion* ReservedRegion = *ReservedIterator;
+    const uintptr_t ReservedEnd = ReservedRegion->Base + ReservedRegion->RegionSize;
+    if (End != ReservedEnd) {
+      ReservedRegions->insert(std::next(ReservedIterator), NewRegion(End, ReservedEnd - End));
+    }
+    if (Begin != ReservedRegion->Base) {
+      ReservedRegion->RegionSize = Begin - ReservedRegion->Base;
+      ReservedRegion = NewRegion(Begin, End - Begin);
+    } else {
+      ReservedRegion->RegionSize = End - Begin;
+      ReservedRegions->erase(ReservedIterator);
+    }
 
     FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(ReservedRegion->Base), SizeOfLiveRegion);
     LiveVMARegion* LiveRange = new (reinterpret_cast<void*>(ReservedRegion->Base)) LiveVMARegion();
@@ -221,8 +232,15 @@ OSAllocator_64Bit::LiveVMARegion* OSAllocator_64Bit::FindLiveRegionForAddress(ui
       ReservedVMARegion* ReservedRegion = *it;
       uintptr_t RegionEnd = ReservedRegion->Base + ReservedRegion->RegionSize;
       if (Addr >= ReservedRegion->Base && AddrEnd <= RegionEnd) {
-        // Found one, let's make it active
-        LiveRegion = MakeRegionActive(it);
+        // Found one, let's make the part around this range active
+        uintptr_t Begin = ReservedRegion->Base + FEXCore::AlignDown(Addr - ReservedRegion->Base, LiveRegionGranularity);
+        const uintptr_t End =
+          std::min<uintptr_t>(ReservedRegion->Base + FEXCore::AlignUp(AddrEnd - ReservedRegion->Base, LiveRegionGranularity), RegionEnd);
+        if (Begin != ReservedRegion->Base && Addr - Begin < LiveVMARegion::GetAlignedManagedVMARegionSize(End - Begin)) {
+          // The bitmap would be in the way.
+          Begin -= LiveRegionGranularity;
+        }
+        LiveRegion = MakeRegionActive(it, Begin, End);
         break;
       }
     }
@@ -422,9 +440,19 @@ again:
       // Couldn't find a fit in the live regions
       // Allocate a new reserved region
       for (auto it = ReservedRegions->begin(); it != ReservedRegions->end(); ++it) {
-        const size_t ManagedSize = LiveVMARegion::GetAlignedManagedVMARegionSize((*it)->RegionSize);
-        if ((*it)->RegionSize >= ManagedSize && ((*it)->RegionSize - ManagedSize) >= length) {
-          MakeRegionActive(it);
+        const auto [Base, RegionSize] = **it;
+        const auto Fits = [length](uint64_t Size) {
+          const size_t ManagedSize = LiveVMARegion::GetAlignedManagedVMARegionSize(Size);
+          return Size >= ManagedSize && (Size - ManagedSize) >= length;
+        };
+        if (Fits(RegionSize)) {
+          uint64_t LiveSize = LiveRegionGranularity;
+          while (LiveSize < RegionSize && !Fits(LiveSize)) {
+            LiveSize *= 2;
+          }
+          if (!MakeRegionActive(it, Base, Base + std::min(LiveSize, RegionSize))) {
+            return reinterpret_cast<void*>(-ENOMEM);
+          }
           goto again;
         }
       }
@@ -523,20 +551,23 @@ void OSAllocator_64Bit::AllocateMemoryRegions(fextl::vector<FEXCore::Allocator::
   // Need to allocate the ObjectAlloc up front. Find a region that is larger than our minimum size first.
   const size_t ObjectAllocSize = 64 * 1024 * 1024;
 
+  // The lists get one entry for each region and a few more for each one that gets active, so they never come close to using all of it.
+  // Make only a part writable, as the kernel counts that against RLIMIT_DATA.
+  const size_t ObjectAllocUsableSize = 1024 * 1024;
+
   for (auto& it : Ranges) {
     if (ObjectAllocSize > it.Size) {
       continue;
     }
 
     // Allocate up to 64 MiB the first allocation for an intrusive allocator
-    mprotect(it.Ptr, ObjectAllocSize, PROT_READ | PROT_WRITE);
+    if (mprotect(it.Ptr, ObjectAllocUsableSize, PROT_READ | PROT_WRITE) == -1) {
+      ERROR_AND_DIE_FMT("Couldn't allocate object allocator: {}", strerror(errno));
+    }
 
-    // This enables the kernel to use transparent large pages in the allocator which can reduce memory pressure
-    ::madvise(it.Ptr, ObjectAllocSize, MADV_HUGEPAGE);
+    FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(it.Ptr), ObjectAllocUsableSize);
 
-    FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(it.Ptr), ObjectAllocSize);
-
-    ObjectAlloc = new (it.Ptr) Alloc::ForwardOnlyIntrusiveArenaAllocator(it.Ptr, ObjectAllocSize);
+    ObjectAlloc = new (it.Ptr) Alloc::ForwardOnlyIntrusiveArenaAllocator(it.Ptr, ObjectAllocUsableSize);
     ReservedRegions = ObjectAlloc->new_construct(ReservedRegions, ObjectAlloc);
     LiveRegions = ObjectAlloc->new_construct(LiveRegions, ObjectAlloc);
 
@@ -560,10 +591,7 @@ void OSAllocator_64Bit::AllocateMemoryRegions(fextl::vector<FEXCore::Allocator::
       continue;
     }
 
-    ReservedVMARegion* Region = ObjectAlloc->new_construct<ReservedVMARegion>();
-    Region->Base = reinterpret_cast<uint64_t>(Ptr);
-    Region->RegionSize = AllocationSize;
-    ReservedRegions->emplace_back(Region);
+    ReservedRegions->emplace_back(NewRegion(reinterpret_cast<uint64_t>(Ptr), AllocationSize));
   }
 }
 

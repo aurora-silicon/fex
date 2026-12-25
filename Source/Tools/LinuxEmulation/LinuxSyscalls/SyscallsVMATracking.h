@@ -226,6 +226,17 @@ struct VMATracking {
     return MappedResources.equal_range(mrid);
   }
 
+  // Calls Callback for each VMA with offsets in the range [OffsetBase, OffsetTop) of the memory that Resource maps.
+  // This includes the VMAs of other MappedResources of the same file.
+  // - Mutex must be at least shared_locked before calling
+  template<typename Fn>
+  void ForEachMirror(const MappedResource& Resource, uint64_t OffsetBase, uint64_t OffsetTop, Fn&& Callback) {
+    auto [It, End] = FindResources(Resource.Iterator->first);
+    for (; It != End; ++It) {
+      It->second.ForEachOverlappingOffset(OffsetBase, OffsetTop, Callback);
+    }
+  }
+
   // Find any MappedCodeCacheFile that contains the given host code address.
   // - Mutex must be shared_locked before calling
   FEXCore::MappedCodeCacheFile* FindMappedCodeCacheByHostAddress(uintptr_t HostAddr) const;

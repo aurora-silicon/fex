@@ -431,6 +431,11 @@ static void HandleErrata(FEXCore::HostFeatures* HostFeatures, uint64_t MIDR) {
 
   constexpr uint32_t Implementer_Ampere = 0xc0;
 
+  // All cores of the M1 family, M1 to M1 Ultra
+  constexpr uint32_t Implementer_Apple = 0x61;
+  constexpr uint32_t PartNum_M1_First = 0x022;
+  constexpr uint32_t PartNum_M1_Last = 0x029;
+
   auto GetMIDRImplementer = [](uint32_t MIDR) -> uint32_t {
     return (MIDR >> 24) & 0xFF;
   };
@@ -483,6 +488,11 @@ static void HandleErrata(FEXCore::HostFeatures* HostFeatures, uint64_t MIDR) {
       break;
     }
   }
+
+  // With hardware TSO, LDP of Q registers, LD1 of several registers and the like take 7 to 31 times longer on the fast cores of an M1. Two
+  // LDRs with TSO take as long as one LDP without TSO. Measured on an M1 Pro. The A14, M2 and M3 weren't measured, so they keep LDP.
+  HostFeatures->HasSlowVectorPairLoads =
+    MIDR_Implementer == Implementer_Apple && MIDR_PartNum >= PartNum_M1_First && MIDR_PartNum <= PartNum_M1_Last;
 
   if (MIDR_Implementer == Implementer_Ampere) {
     // Ampere Computing CPUs that support CLZero should prefer using `dc zva` for vzero{upper,all} as its faster there.

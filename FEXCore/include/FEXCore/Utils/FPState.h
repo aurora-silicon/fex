@@ -4,6 +4,16 @@
 #include <cstdint>
 
 namespace FEXCore::FPState {
+/// Returns the Arm64 FPCR with the rounding mode from the lowest two bits of RC, the rounding control of MXCSR and the x87 control word.
+static inline uint32_t SetFPCRRounding(uint32_t FPCR, uint32_t RC) {
+  constexpr uint32_t RModeMinus = 1U << 23, RModePlus = 1U << 22;
+  FPCR &= ~(RModeMinus | RModePlus);
+  // The bits for down and up are in the other order.
+  FPCR |= (RC & 0b01) ? RModeMinus : 0;
+  FPCR |= (RC & 0b10) ? RModePlus : 0;
+  return FPCR;
+}
+
 enum class X87Tag : uint8_t { Valid = 0b00, Zero = 0b01, Special = 0b10, Empty = 0b11 };
 
 static inline X87Tag GetX87Tag(uint64_t (&Reg)[2], bool Valid) {

@@ -23,38 +23,6 @@ class OrderedNode;
 
 #define OpcodeArgs [[maybe_unused]] FEXCore::X86Tables::DecodedOp Op
 
-void OpDispatchBuilder::X87LDENVF64(OpcodeArgs) {
-  _StackForceSlow();
-
-  const auto Size = OpSizeFromSrc(Op);
-  Ref Mem = MakeSegmentAddress(Op, Op->Src[0]);
-
-  auto NewFCW = _LoadMemGPR(OpSize::i16Bit, Mem, OpSize::i16Bit);
-  // ignore the rounding precision, we're always 64-bit in F64.
-  // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
-  Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
-  _SetRoundingMode(roundingMode, false, roundingMode);
-  _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
-
-  auto NewFSW = _LoadMemGPR(Size, Mem, Constant(IR::OpSizeToSize(Size)), Size, MemOffsetType::SXTX, 1);
-  ReconstructX87StateFromFSW_Helper(NewFSW);
-
-  {
-    // FTW
-    SetX87FTW(_LoadMemGPR(Size, Mem, Constant(IR::OpSizeToSize(Size) * 2), Size, MemOffsetType::SXTX, 1));
-  }
-}
-
-void OpDispatchBuilder::X87FLDCWF64(OpcodeArgs) {
-  // As in X87FLDCW, values on the virtual x87 stack don't depend on the new rounding mode.
-  Ref NewFCW = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
-  // ignore the rounding precision, we're always 64-bit in F64.
-  // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
-  Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
-  _SetRoundingMode(roundingMode, false, roundingMode);
-  _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
-}
-
 // F64 ops
 // Float load op with memory operand
 void OpDispatchBuilder::FLDF64(OpcodeArgs, IR::OpSize Width) {
@@ -111,21 +79,16 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
   const auto Size = OpSizeFromSrc(Op);
 
   Ref data = _ReadStackValue(0);
-  bool CanUseFloatReg = Size == OpSize::i64Bit;
-  if (CanUseFloatReg) {
+  if (!Truncate) {
+    data = _Vector_FToI(OpSize::i64Bit, OpSize::i64Bit, data, RoundMode::Host);
+  }
+
+  if (Size == OpSize::i64Bit) {
     // If possible, it's faster to keep the data in an FPR than doing a GPR transfer.
-    if (Truncate) {
-      data = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, data);
-    } else {
-      data = _Vector_FToS(OpSize::i128Bit, OpSize::i64Bit, data);
-    }
+    data = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, data);
     StoreResultFPR_WithOpSize(Op, Op->Dest, data, OpSize::i64Bit, OpSize::i8Bit);
   } else {
-    if (Truncate) {
-      data = _Float_ToGPR_ZS(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
-    } else {
-      data = _Float_ToGPR_S(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
-    }
+    data = _Float_ToGPR_ZS(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
     StoreResultGPR_WithOpSize(Op, Op->Dest, data, Size, OpSize::i8Bit,
                               CTX->IsVectorAtomicTSOEnabled() ? MemoryAccessType::DEFAULT : MemoryAccessType::NONTSO);
   }

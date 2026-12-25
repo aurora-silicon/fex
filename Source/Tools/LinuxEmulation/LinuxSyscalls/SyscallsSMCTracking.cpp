@@ -58,11 +58,13 @@ struct procmap_query {
 #endif
 
 #include "LinuxSyscalls/Syscalls.h"
+#include "LinuxSyscalls/SyscallOutputs.h"
 #include "LinuxSyscalls/SignalDelegator.h"
 
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
+#include <FEXCore/Utils/ELFLoaderHelpers.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/OwnFDs.h>
@@ -109,13 +111,26 @@ static void HandleSegfaultForCodeCacheFinalization(FEXCore::Core::InternalThread
 }
 
 void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* Thread, uintptr_t MappingBase,
-                                            const VMATracking::VMAEntry& VMAEntry, uintptr_t FaultAddress) {
+                                            const VMATracking::VMAEntry& VMAEntry, uintptr_t FaultAddress, bool BySyscall) {
   const size_t SMCPageSize = GetSMCPageSize();
   const auto FaultBase = FEXCore::Utils::AlignDownSMCPage(FaultAddress, SMCPageSize);
 
-  auto UnprotectRegionCallback = [](uintptr_t Start, uintptr_t Length) {
+  // The kernel can write long after this, for example once data arrive. If another thread runs code from the page meanwhile, FEX would
+  // protect it again and the system call would fail. So the page has to stay writable, which it does with inline SMC checks.
+  // Only called with the locks of InvalidateGuestCodeRanges. They also guard the list of threads, and no code is compiled meanwhile.
+  auto MustStayWritable = [&] {
+    return BySyscall && TM.GetThreads()->size() > 1;
+  };
+
+  auto UnprotectRegionCallback = [this](uintptr_t Start, uintptr_t Length) {
     auto rv = mprotect((void*)Start, Length, PROT_READ | PROT_WRITE);
     LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", Start, Length);
+    // Only now, or a system call could take the page as writable too early.
+    std::unique_lock InlineLock(InlineSMCMutex);
+    TrappedPages.Remove({Start, Start + Length});
+    if (InlineSMCIntervals.Query(Start).Enclosed) {
+      PagesWithCode.Remove({Start, Start + Length});
+    }
   };
 
   if (VMAEntry.Flags.Shared) {
@@ -148,7 +163,7 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
       bool OverflowedMirrors = false;
 
       bool Invalidated = false;
-      VMAEntry.Resource->ForEachOverlappingOffset(Offset, OffsetEnd, [&](VMATracking::VMAEntry* VMA) {
+      VMATracking.ForEachMirror(*VMAEntry.Resource, Offset, OffsetEnd, [&](VMATracking::VMAEntry* VMA) {
         if (NumMirrors < std::size(Mirrors)) {
           Mirrors[NumMirrors++] = VMA;
         } else {
@@ -166,7 +181,7 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
             Fn(Mirrors[i]);
           }
         } else {
-          VMAEntry.Resource->ForEachOverlappingOffset(Offset, OffsetEnd, Fn);
+          VMATracking.ForEachMirror(*VMAEntry.Resource, Offset, OffsetEnd, Fn);
         }
       };
 
@@ -174,7 +189,7 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
         const uint64_t NowTicks = GetSMCFaultClockTicks();
         const uint64_t WindowTicks = GetSMCFaultWindowTicks();
         std::unique_lock InlineLock(InlineSMCMutex);
-        bool Promote = InlineSMCIntervals.Query(FaultBase).Enclosed;
+        bool Promote = MustStayWritable() || InlineSMCIntervals.Query(FaultBase).Enclosed;
         if (!Promote && Invalidated) {
           Promote = RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks);
         }
@@ -205,13 +220,15 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
     // Pass nullptr for CallingThread for the same reason as above (inside SIGSEGV handler with signals masked).
     TM.InvalidateGuestCodeRanges(nullptr, [&](auto&& Invalidate) {
       const bool Invalidated = Invalidate(FaultBase, SMCPageSize);
+      const bool Promote = MustStayWritable();
 
-      if (Invalidated && SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+      if ((Invalidated || Promote) && SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
         const uint64_t NowTicks = GetSMCFaultClockTicks();
         const uint64_t WindowTicks = GetSMCFaultWindowTicks();
         std::unique_lock InlineLock(InlineSMCMutex);
-        if (RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks)) {
+        if (Promote || RecordSMCFaultLocked(FaultBase, NowTicks, WindowTicks)) {
           InlineSMCIntervals.Insert({FaultBase, FaultBase + SMCPageSize});
+          EraseSMCFaultPageLocked(FaultBase);
         }
       }
 
@@ -222,7 +239,7 @@ void SyscallHandler::UnprotectSMCPageLocked(FEXCore::Core::InternalThreadState* 
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
 }
 
-bool SyscallHandler::TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress) {
+bool SyscallHandler::TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* Thread, uintptr_t FaultAddress, bool BySyscall) {
   const auto InterruptFaultPage = reinterpret_cast<uintptr_t>(&Thread->InterruptFaultPage);
   if (FaultAddress >= InterruptFaultPage && FaultAddress < InterruptFaultPage + sizeof(Thread->InterruptFaultPage)) {
     return false;
@@ -234,7 +251,7 @@ bool SyscallHandler::TryHandleSMCWriteFault(FEXCore::Core::InternalThreadState* 
     return false;
   }
 
-  UnprotectSMCPageLocked(Thread, Entry->first, Entry->second, FaultAddress);
+  UnprotectSMCPageLocked(Thread, Entry->first, Entry->second, FaultAddress, BySyscall);
   return true;
 }
 
@@ -424,13 +441,37 @@ SyscallHandler::ClipToInlineSMCIntervalsLocked(uint64_t Address, FEXCore::HLE::E
   return {Address, ClippedEnd - Address, Range.Writable, false};
 }
 
-void SyscallHandler::ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size) const {
+void SyscallHandler::AddTrappedPagesLocked(uint64_t Begin, uint64_t End) {
+  // The lists don't join neighbours by themselves, and guest JITs have code on many pages in a row.
+  auto Insert = [](FEXCore::IntervalList<uint64_t>& Pages, uint64_t Begin, uint64_t End) {
+    if (const auto Before = Pages.Query(Begin - 1); Before.Enclosed) {
+      Begin = Before.Interval.Offset;
+    }
+    if (const auto After = Pages.Query(End); After.Enclosed) {
+      End = After.Interval.End;
+    }
+    Pages.Insert({Begin, End});
+  };
+  Insert(TrappedPages, Begin, End);
+  Insert(PagesWithCode, Begin, End);
+
+  const bool First = TrappedPagesEnd == 0;
+  TrappedPagesBegin = std::min(TrappedPagesBegin.load(), Begin);
+  TrappedPagesEnd = std::max(TrappedPagesEnd.load(), End);
+  if (First) {
+    StopDirectSyscallsWithOutputs();
+  }
+}
+
+void SyscallHandler::ProtectNonInlineRangeLocked(uintptr_t ExecBase, uintptr_t ProtBase, uintptr_t Size) {
   const size_t SMCPageSize = GetSMCPageSize();
-  FEXCore::Utils::ForEachNonInlineSMCProtectSpan(
-    ExecBase, ProtBase, Size, SMCPageSize, InlineSMCIntervals, [](uintptr_t SpanProtBase, uintptr_t SpanSize) {
-      int rv = mprotect(reinterpret_cast<void*>(SpanProtBase), SpanSize, PROT_READ);
-      LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", SpanProtBase, SpanSize);
-    });
+  auto Protect = [this](uintptr_t SpanProtBase, uintptr_t SpanSize) {
+    // First, so that no system call can miss a page that is protected already.
+    AddTrappedPagesLocked(SpanProtBase, SpanProtBase + SpanSize);
+    int rv = mprotect(reinterpret_cast<void*>(SpanProtBase), SpanSize, PROT_READ);
+    LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", SpanProtBase, SpanSize);
+  };
+  FEXCore::Utils::ForEachNonInlineSMCProtectSpan(ExecBase, ProtBase, Size, SMCPageSize, InlineSMCIntervals, Protect);
 }
 
 void SyscallHandler::ClearInlineSMCState(uintptr_t Base, uintptr_t Size) {
@@ -443,6 +484,10 @@ void SyscallHandler::ClearInlineSMCState(uintptr_t Base, uintptr_t Size) {
   std::unique_lock InlineLock(InlineSMCMutex);
   if (!InlineSMCIntervals.Empty()) {
     InlineSMCIntervals.Remove({Range.Base, Range.End});
+  }
+  if (!PagesWithCode.Empty()) {
+    TrappedPages.Remove({Range.Base, Range.End});
+    PagesWithCode.Remove({Range.Base, Range.End});
   }
   if (ActiveSMCFaultEntries != 0) {
     const uint64_t NumPages = Range.Size() / SMCPageSize;
@@ -478,7 +523,14 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
     }
 
     auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(VMATracking.Mutex, Thread);
-    std::shared_lock InlineLock(InlineSMCMutex);
+    // Only locked once there is something to protect. Most code isn't writable.
+    std::unique_lock InlineLock(InlineSMCMutex, std::defer_lock);
+    auto Protect = [&](uint64_t ExecBase, uint64_t ProtBase, uint64_t Size) {
+      if (!InlineLock.owns_lock()) {
+        InlineLock.lock();
+      }
+      ProtectNonInlineRangeLocked(ExecBase, ProtBase, Size);
+    };
     const bool ReadImpliesExec = Thread && (FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->persona & READ_IMPLIES_EXEC);
 
     // Find the first mapping at or after the range ends, or ::end().
@@ -511,7 +563,7 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
 
           LOGMAN_THROW_A_FMT(Mapping->second.Resource->VMARoot, "VMA tracking error");
 
-          Mapping->second.Resource->ForEachOverlappingOffset(OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
+          VMATracking.ForEachMirror(*Mapping->second.Resource, OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
             if (!VMA->Prot.Writable) {
               return;
             }
@@ -522,11 +574,11 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
             const auto ExecBase = MirroredBase - Mapping->second.Offset + Mapping->first;
             const auto ProtBase = MirroredBase - VMAOffsetBase + VMA->Base;
 
-            ProtectNonInlineRangeLocked(ExecBase, ProtBase, MirroredSize);
+            Protect(ExecBase, ProtBase, MirroredSize);
           });
 
         } else if (Mapping->second.Prot.Writable) {
-          ProtectNonInlineRangeLocked(ProtectBase, ProtectBase, ProtectSize);
+          Protect(ProtectBase, ProtectBase, ProtectSize);
         }
       }
     }
@@ -545,7 +597,7 @@ void SyscallHandler::ProtectNewWritableAliases(FEXCore::Core::InternalThreadStat
   Start = Range.Base;
   const auto Top = Range.End;
 
-  std::shared_lock InlineLock(InlineSMCMutex);
+  std::unique_lock InlineLock(InlineSMCMutex);
   const bool ReadImpliesExec = Thread && (FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->persona & READ_IMPLIES_EXEC);
 
   for (auto Mapping = VMATracking.VMAs.lower_bound(Top); Mapping != VMATracking.VMAs.begin();) {
@@ -564,7 +616,7 @@ void SyscallHandler::ProtectNewWritableAliases(FEXCore::Core::InternalThreadStat
     const auto OffsetTop = OffsetBase + (std::min(View.Base + View.Length, Top) - ViewBase);
 
     // The view's own code (if it is also executable) was invalidated by the mmap or mprotect that made it writable
-    View.Resource->ForEachOverlappingOffset(OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
+    VMATracking.ForEachMirror(*View.Resource, OffsetBase, OffsetTop, [&](VMATracking::VMAEntry* VMA) {
       const bool Decodable = VMA->Prot.Executable || (ReadImpliesExec && VMA->Prot.Readable);
       if (VMA == &View || !Decodable) {
         return;
@@ -576,6 +628,141 @@ void SyscallHandler::ProtectNewWritableAliases(FEXCore::Core::InternalThreadStat
       const auto ProtectBase = ProtectOffset - View.Offset + View.Base;
       ProtectNonInlineRangeLocked(ExecBase, ProtectBase, ProtectSize);
     });
+  }
+}
+
+// The first page from Begin on that is trapped, or Begin itself if it is on such a page. If a system call is known to write there, and
+// another thread can run code meanwhile, this also finds pages that are writable only until their code runs.
+std::optional<uint64_t> SyscallHandler::FindTrappedPageLocked(uint64_t Begin, uint64_t End, bool EndKnown) const {
+  if (Begin >= End) {
+    return std::nullopt;
+  }
+  const auto Trapped = (EndKnown && TM.HasSeveralThreads() ? PagesWithCode : TrappedPages).Query(Begin);
+  if (Trapped.Enclosed) {
+    return Begin;
+  }
+  if (Trapped.Size == 0 || Trapped.Interval.Offset >= End) {
+    return std::nullopt;
+  }
+  return Trapped.Interval.Offset;
+}
+
+// Up to where the guest can write without a gap from Begin on, or up to the end of the first mapping. Not more than End.
+// Without a thread, the lock masks signals instead of deferring them.
+uint64_t SyscallHandler::FindEndOfWritableMemory(FEXCore::Core::InternalThreadState* Thread, uint64_t Begin, uint64_t End, bool FirstMappingOnly) {
+  auto lk = FEXCore::GuardSignalDeferringSectionWithFallback<std::shared_lock>(VMATracking.Mutex, Thread);
+  uint64_t Top = Begin;
+  for (auto Mapping = VMATracking.FindVMAEntry(Begin); Mapping != VMATracking.VMAs.end(); ++Mapping) {
+    if (Mapping->first > Top || !Mapping->second.Prot.Writable) {
+      break;
+    }
+    Top = Mapping->first + Mapping->second.Length;
+    if (FirstMappingOnly || Top >= End) {
+      break;
+    }
+  }
+  return std::min(Top, End);
+}
+
+// Fn gets the address and the end of each part of guest memory that the system call of this thread can have the kernel write, and if the
+// end is known. Otherwise the kernel can write as much as that.
+void SyscallHandler::ForEachSyscallOutput(FEXCore::Core::CpuStateFrame* Frame, auto&& Fn) const {
+  const bool Is64Bit = Is64BitMode();
+  std::array<uint64_t, 7> Args;
+  for (size_t i = 0; i < Args.size(); ++i) {
+    Args[i] = GetArg(Is64Bit, Frame, i);
+  }
+
+  auto Visit = [&](uint64_t Address, uint64_t Size, bool SizeKnown) {
+    Fn(Address, Size > ~0ULL - Address ? ~0ULL : Address + Size, SizeKnown);
+  };
+  if (Is64Bit) {
+    ForEachOutputOfSyscall<true>(Args, Visit);
+  } else {
+    ForEachOutputOfSyscall<false>(Args, Visit);
+  }
+}
+
+// The kernel can't write to a protected page: the system call fails with EFAULT or does less than it was asked for. Repeating it after that
+// isn't possible in general. A datagram is lost by then, an eventfd is reset, a child is reaped, and a short count can also mean that there
+// is no more data. So do here what a store by the guest would do, before the call.
+//
+// If there are other threads, the pages get inline SMC checks, so they stay writable while the call waits. That is also done for pages that
+// aren't protected now because the guest has stored something there since their code ran. It doesn't help a page that has run no code yet.
+// If another thread runs code from it while the call waits, FEX protects it and the call still fails.
+//
+// Pages that the guest can't write stay as they are, so the results are those of Linux for them.
+void SyscallHandler::MakeSyscallOutputsWritable(FEXCore::Core::CpuStateFrame* Frame, bool InSignalHandler) {
+  const auto Thread = Frame->Thread;
+  // A deferred guest signal would be delivered as soon as the lock is free, but a signal handler of FEX has to end first.
+  const auto LockingThread = InSignalHandler ? nullptr : Thread;
+  const uint64_t PagesBegin = TrappedPagesBegin.load(std::memory_order_relaxed);
+  const uint64_t PagesEnd = TrappedPagesEnd.load(std::memory_order_relaxed);
+
+  struct Output {
+    uint64_t Address;
+    uint64_t End;
+    bool EndKnown;
+  };
+  // A call with vectors can have more than a thousand. All threads share the lock, so take it once for many of them.
+  std::array<Output, 64> Outputs;
+  size_t NumOutputs {};
+
+  auto MakeWritable = [&](const Output& Entry) {
+    auto FindTrappedPage = [&](uint64_t Begin, uint64_t End) {
+      auto InlineLock = FEXCore::GuardSignalDeferringSectionWithFallback<std::shared_lock>(InlineSMCMutex, LockingThread);
+      return FindTrappedPageLocked(Begin, End, Entry.EndKnown);
+    };
+
+    // The kernel stops at the first page that it can't write, and programs can pass a size that is much larger than the buffer. If the end
+    // isn't known, take only the mapping of the address. What follows can be code that has nothing to do with this.
+    const uint64_t End = FindEndOfWritableMemory(LockingThread, Entry.Address, Entry.End, !Entry.EndKnown);
+    const size_t SMCPageSize = GetSMCPageSize();
+    auto Page = FindTrappedPage(std::max(Entry.Address, PagesBegin), End);
+    while (Page) {
+      // Does nothing if another thread was faster, or if the guest can't write the page.
+      // Without a known end most of these pages aren't written. That is no reason to give them inline checks for good.
+      TryHandleSMCWriteFault(Thread, *Page, Entry.EndKnown);
+      Page = FindTrappedPage(FEXCore::Utils::AlignDownSMCPage(*Page, SMCPageSize) + SMCPageSize, End);
+    }
+  };
+
+  auto HandleOutputs = [&] {
+    // Most have no trapped page. Keep only the others.
+    size_t NumTrapped {};
+    if (NumOutputs != 0) {
+      auto InlineLock = FEXCore::GuardSignalDeferringSectionWithFallback<std::shared_lock>(InlineSMCMutex, LockingThread);
+      for (size_t i = 0; i < NumOutputs; ++i) {
+        if (FindTrappedPageLocked(std::max(Outputs[i].Address, PagesBegin), Outputs[i].End, Outputs[i].EndKnown)) {
+          Outputs[NumTrapped++] = Outputs[i];
+        }
+      }
+    }
+    for (size_t i = 0; i < NumTrapped; ++i) {
+      MakeWritable(Outputs[i]);
+    }
+    NumOutputs = 0;
+  };
+
+  ForEachSyscallOutput(Frame, [&](uint64_t Address, uint64_t End, bool EndKnown) {
+    End = std::min(End, PagesEnd);
+    if (std::max(Address, PagesBegin) >= End) {
+      return;
+    }
+    if (NumOutputs == Outputs.size()) {
+      HandleOutputs();
+    }
+    Outputs[NumOutputs++] = {Address, End, EndKnown};
+  });
+  HandleOutputs();
+}
+
+// The handler can have run code from a page that the system call writes to, and FEX protected the page again. The kernel goes on with the
+// call without a return to FEX.
+void SyscallHandler::ResumeSyscallAfterSignal(FEXCore::Core::CpuStateFrame* Frame) {
+  const bool InThunkCall = (Frame->InSyscallInfo & FEXCore::Core::CpuStateFrame::IN_THUNK_CALL) != 0;
+  if (!InThunkCall && TrappedPagesEnd.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+    MakeSyscallOutputsWritable(Frame, true);
   }
 }
 
@@ -626,7 +813,8 @@ struct ReadELFHeadersResult {
   bool HasCodeRelocations;
 };
 
-static ReadELFHeadersResult ReadELFHeaders(int FD) {
+// Only the code cache needs the relocations. Large files have many, so callers can leave them out.
+static ReadELFHeadersResult ReadELFHeaders(int FD, bool WithRelocations) {
   char Magic[SELFMAG];
   if (!ELFParser::PreadExact(FD, Magic, sizeof(Magic), 0) || std::memcmp(ELFMAG, Magic, sizeof(Magic)) != 0) {
     // Not an ELF file. ReadElf below would log an error for it.
@@ -642,8 +830,12 @@ static ReadELFHeadersResult ReadELFHeaders(int FD) {
     return {};
   }
 
-  auto Relocations = Parser.PopulateRelocations();
-  auto HasCodeRelocations = Parser.HasCodeRelocations();
+  fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations;
+  bool HasCodeRelocations = false;
+  if (WithRelocations) {
+    Relocations = Parser.PopulateRelocations();
+    HasCodeRelocations = Parser.HasCodeRelocations();
+  }
   auto buildid = Parser.GetBuildID();
   return ReadELFHeadersResult {std::move(Parser.phdrs), std::move(Relocations), buildid, HasCodeRelocations};
 }
@@ -691,7 +883,7 @@ LoadCodeCache(FEXCore::Core::InternalThreadState& Thread, VMATracking::VMATracki
 // The emulated CPU has no protection keys, and on such x86 CPUs Linux makes PROT_EXEC memory readable. Arm64 with EPAN maps
 // PROT_EXEC alone as execute-only, where the frontend could not read the guest code it translates: a decode fault there
 // holds the code invalidation lock into the guest's SIGSEGV handler. So exec implies read on the host, as on that x86.
-static int HostProtection(int prot) {
+int SyscallHandler::HostProtection(int prot) {
   return (prot & PROT_EXEC) ? (prot | PROT_READ) : prot;
 }
 
@@ -1356,20 +1548,21 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
         Resource->MappedFile = fextl::make_unique<VMATracking::ExecutableFileState>();
         Resource->MappedFile->Filename = fextl::string(Tmp, PathLength);
 
-        // Read ELF headers if applicable and needed for code caching.
-        // For performance, skip ELF checks if we're not mapping the file header
-        bool CheckForElfFile = (offset == 0) && EnableCodeCaching;
-        bool CheckForElfFileDiskCache = (offset == 0) && EnableDiskCache;
-
+        // Read ELF headers if applicable and needed for the code cache or the disk cache.
+        bool ForCodeCache = EnableCodeCaching;
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
-        CheckForElfFile = offset == 0;
+        // Always read what the code cache needs, to test that code.
+        ForCodeCache = true;
 #endif
-        if (CheckForElfFile) {
-          auto ELFResult = ReadELFHeaders(fd);
+        // For performance, skip ELF checks if we're not mapping the file header
+        if (offset == 0 && (ForCodeCache || EnableDiskCache)) {
+          auto ELFResult = ReadELFHeaders(fd, ForCodeCache);
           Resource->ProgramHeaders = std::move(ELFResult.ProgramHeaders);
           Resource->MappedFile->Relocations = std::move(ELFResult.Relocations);
           Resource->RequiresDelayedCacheLoad = ELFResult.HasCodeRelocations;
           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename, &ELFResult.BuildID);
+          Resource->MappedFile->MappedSize =
+            FEXCore::Utils::ELFLoader::CalculateDynElfSpan(Resource->ProgramHeaders, FEXCore::Utils::FEX_PAGE_SIZE).value_or(0);
 
           // GuestRelocationType::Skip indicates to FEXOfflineCompiler that
           // any blocks covered by the relocation may not be cached.
@@ -1381,25 +1574,6 @@ SyscallHandler::TrackMmap(FEXCore::Core::InternalThreadState* Thread, uint64_t a
               ++it;
             }
           }
-
-          uint64_t MinAddress = 0;
-          uint64_t MaxAddress = 0;
-          for (auto& ProgramHeader : Resource->ProgramHeaders) {
-            if (ProgramHeader.p_type == PT_LOAD) {
-              if (!MinAddress && !MaxAddress) {
-                MinAddress = ProgramHeader.p_vaddr;
-                MaxAddress = ProgramHeader.p_vaddr + ProgramHeader.p_memsz;
-              }
-              MinAddress = std::min(MinAddress, ProgramHeader.p_vaddr);
-              MaxAddress = std::max(MaxAddress, ProgramHeader.p_vaddr + ProgramHeader.p_memsz);
-            }
-          }
-          if (MaxAddress > MinAddress) {
-            Resource->MappedFile->MappedSize = MaxAddress - MinAddress;
-          }
-        } else if (CheckForElfFileDiskCache) {
-          auto ELFResult = ReadELFHeaders(fd);
-          Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename, &ELFResult.BuildID);
         } else {
           Resource->MappedFile->FileId = ComputeCodeMapId(Resource->MappedFile->Filename);
         }
@@ -1504,6 +1678,11 @@ void SyscallHandler::TrackMprotect(FEXCore::Core::InternalThreadState* Thread, v
   const auto Prot = VMATracking::VMAProt::fromProt(prot);
 
   VMATracking.ChangeProtectionFlags(reinterpret_cast<uintptr_t>(addr), Size, Prot);
+  {
+    // This was undone by the guest's mprotect, also if the memory stays writable and executable.
+    std::unique_lock InlineLock(InlineSMCMutex);
+    TrappedPages.Remove({reinterpret_cast<uintptr_t>(addr), reinterpret_cast<uintptr_t>(addr) + Size});
+  }
 
   const bool ReadImpliesExec = Thread && (FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->persona & READ_IMPLIES_EXEC);
   const bool EffectiveExec = Prot.Executable || (ReadImpliesExec && Prot.Readable);
@@ -1517,6 +1696,12 @@ void SyscallHandler::TrackMremap(FEXCore::Core::InternalThreadState* Thread, uin
   const size_t SMCPageSize = GetSMCPageSize();
   OldSize = FEXCore::Utils::AlignUpSMCPageSize(OldSize, SMCPageSize);
   NewSize = FEXCore::Utils::AlignUpSMCPageSize(NewSize, SMCPageSize);
+
+  // The memory keeps the host's protection at its new address, and what is added to it gets the same.
+  const bool KeepsProtection = [&] {
+    std::shared_lock InlineLock(InlineSMCMutex);
+    return TrappedPages.Intersect({OldAddress, OldAddress + std::max(OldSize, SMCPageSize)});
+  }();
 
   const auto OldVMA = VMATracking.FindVMAEntry(OldAddress);
   LOGMAN_THROW_A_FMT(OldVMA != VMATracking.VMAs.end(), "VMA Tracking corruption");
@@ -1556,6 +1741,11 @@ void SyscallHandler::TrackMremap(FEXCore::Core::InternalThreadState* Thread, uin
     } else if (NewSize > OldSize) {
       ClearInlineSMCState(OldAddress + OldSize, NewSize - OldSize);
     }
+  }
+
+  if (KeepsProtection) {
+    std::unique_lock InlineLock(InlineSMCMutex);
+    AddTrappedPagesLocked(NewAddress, NewAddress + NewSize);
   }
 }
 

@@ -70,6 +70,59 @@ TEST_CASE("Code written through a writable view runs from an executable view") {
   CloseHandle(Section);
 }
 
+TEST_CASE("Writes to code in an executable view") {
+  HANDLE Section = NewSection();
+  REQUIRE(Section);
+  // Each view is new to FEX, so the first call is what has to protect it.
+  for (uint32_t i = 0; i < 8; i++) {
+    auto* RWX = MapViewOfFile(Section, FILE_MAP_WRITE | FILE_MAP_EXECUTE, 0, 0, 0);
+    REQUIRE(RWX);
+    for (uint32_t Value = 1; Value <= 4; Value++) {
+      WriteReturn(RWX, Value);
+      CHECK(reinterpret_cast<Fn>(RWX)() == Value);
+    }
+    UnmapViewOfFile(RWX);
+  }
+  CloseHandle(Section);
+}
+
+// Doesn't depend on its address, so it runs in a copy of the image that wasn't relocated.
+__attribute__((naked, noinline)) static uint32_t ReturnInImage() {
+  asm(R"(
+    mov eax, 77
+    ret
+  )");
+}
+
+TEST_CASE("Code of an image that the program maps itself") {
+  auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
+  wchar_t Path[MAX_PATH];
+  const auto Length = GetModuleFileNameW(nullptr, Path, MAX_PATH);
+  REQUIRE(Length > 0);
+  REQUIRE(Length < MAX_PATH);
+  HANDLE File = CreateFileW(Path, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  REQUIRE(File != INVALID_HANDLE_VALUE);
+  HANDLE Section = CreateFileMappingW(File, nullptr, PAGE_EXECUTE_READ | SEC_IMAGE, 0, 0, nullptr);
+  REQUIRE(Section);
+
+  const auto Offset = reinterpret_cast<uintptr_t>(&ReturnInImage) - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+  for (uint32_t i = 0; i < 4; i++) {
+    auto* Image = static_cast<uint8_t*>(MapViewOfFile(Section, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0));
+    REQUIRE(Image);
+    FaultAddress = Image + Offset;
+    CHECK(reinterpret_cast<Fn>(Image + Offset)() == 77);
+    // The header isn't executable.
+    FaultAddress = Image;
+    CHECK(reinterpret_cast<Fn>(Image)() == Faulted);
+    UnmapViewOfFile(Image);
+    FaultAddress = Image + Offset;
+    CHECK(reinterpret_cast<Fn>(Image + Offset)() == Faulted);
+  }
+  CloseHandle(Section);
+  CloseHandle(File);
+  RemoveVectoredExceptionHandler(Handler);
+}
+
 TEST_CASE("An unmapped executable view leaves nothing behind at its address") {
   auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
   HANDLE Section = NewSection();
@@ -120,6 +173,35 @@ TEST_CASE("An executable view runs where freed memory faulted") {
   REQUIRE(MapViewOfFileEx(Section, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, X) == X);
   CHECK(reinterpret_cast<Fn>(X)() == 2);
   UnmapViewOfFile(X);
+
+  UnmapViewOfFile(RW);
+  CloseHandle(Section);
+  RemoveVectoredExceptionHandler(Handler);
+}
+
+TEST_CASE("An executable view runs where an earlier call found no memory") {
+  auto* Handler = AddVectoredExceptionHandler(1, ReturnOnExecuteFault);
+  HANDLE Section = NewSection();
+  REQUIRE(Section);
+  auto* RW = static_cast<uint8_t*>(MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, 0));
+  REQUIRE(RW);
+  WriteReturn(RW, 1);
+  WriteReturn(RW + 0x1000, 2);
+
+  auto* X = static_cast<uint8_t*>(PlaceholderViews::Reserve(ViewSize));
+  REQUIRE(X);
+  FaultAddress = X;
+  CHECK(reinterpret_cast<Fn>(X)() == Faulted);
+  FaultAddress = X + 0x1000;
+  CHECK(reinterpret_cast<Fn>(X + 0x1000)() == Faulted);
+
+  // The first call learns the whole view. FEX still has to remember that the second page faulted as well.
+  REQUIRE(PlaceholderViews::Map(Section, X, ViewSize, PAGE_EXECUTE_READ));
+  FaultAddress = X;
+  CHECK(reinterpret_cast<Fn>(X)() == 1);
+  FaultAddress = X + 0x1000;
+  CHECK(reinterpret_cast<Fn>(X + 0x1000)() == 2);
+  PlaceholderViews::Release(X);
 
   UnmapViewOfFile(RW);
   CloseHandle(Section);

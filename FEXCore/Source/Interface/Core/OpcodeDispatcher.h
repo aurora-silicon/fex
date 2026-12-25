@@ -23,6 +23,7 @@
 #include <bit>
 #include <cstdint>
 #include <fmt/format.h>
+#include <span>
 #include <stddef.h>
 #include <utility>
 
@@ -153,6 +154,8 @@ public:
     DropLazyPFAF();
     CachedNZCV = nullptr;
     CFInverted = CFInvertedABI;
+    FloatCompareRAX = nullptr;
+    FloatCompareAH = nullptr;
 
     FlushRegisterCache();
     if (GuestInstruction.Mark != InstructionMark::NoInstruction) {
@@ -171,6 +174,11 @@ public:
 
     // Need to clear any named constants that were cached.
     ClearCachedNamedConstants();
+  }
+
+  // The guest instructions of the block that is dispatched next, for decisions that depend on what follows.
+  void SetGuestBlock(std::span<const X86Tables::DecodedInst> Instructions) {
+    GuestBlock = Instructions;
   }
 
   IRPair<IROp_Jump> Jump() {
@@ -826,9 +834,7 @@ public:
   void FMULF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpResult ResInST0);
   void FSUBF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpResult ResInST0);
   void FTSTF64(OpcodeArgs);
-  void X87FLDCWF64(OpcodeArgs);
   void X87FXTRACTF64(OpcodeArgs);
-  void X87LDENVF64(OpcodeArgs);
 
   void FXSaveOp(OpcodeArgs);
   void FXRStoreOp(OpcodeArgs);
@@ -1670,6 +1676,26 @@ private:
 
   Ref PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2);
 
+  // PMADDWD of Products and Words, if PMADDUBSW wrote Products and the block does this often enough for a check if both are together a
+  // dot product of bytes. Returns false without emitting anything otherwise. Removes the result of PMADDUBSW, so the caller has to
+  // write Result to Products.
+  bool PMADDWDAsDotProduct(OpcodeArgs, const X86Tables::DecodedOperand& Products, const X86Tables::DecodedOperand& Words, bool Is256Bit,
+                           RefPair* Result);
+
+  // True if at least three PMADDWDs from this one on multiply Words by the result of a PMADDUBSW with these Bytes, before something
+  // writes to one of the two registers. HasProducts is a bitmask of the XMM registers that have such results now.
+  bool HasManyDotProducts(OpcodeArgs, int32_t Bytes, int32_t Words, uint32_t HasProducts) const;
+
+  // For an instruction that writes to an XMM register and can't fault: removes the block's only store of a value to that register, if
+  // nothing read the register since and no signal frame could show it. Returns false otherwise.
+  bool RemoveOverwrittenStore(Ref Value, int32_t XMM);
+
+  // Checks once per block if the signed bytes of a register can make PMADDUBSW saturate, if the block uses the register often enough.
+  void CheckPMADDUBSWCoefficients(OpcodeArgs, const X86Tables::DecodedOperand& Coefficients, bool Is256Bit);
+
+  // Sets VectorPart::MaySaturate for the halves of an XMM or YMM register that don't have it. CheckHigh is for the upper half.
+  void CheckPMADDUBSWSaturation(int32_t LowIndex, bool CheckHigh);
+
   // Src1Index and Src2Index: see VectorPart.
   Ref PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int32_t Src1Index, int32_t Src2Index);
 
@@ -2026,7 +2052,21 @@ private:
   bool LazyPFDirty {};
   bool LazyAFDirty {};
 
+  // COMISS and similar clear SF, OF and AF, and set PF = ZF & CF. True behind them until any flag is written.
+  bool FloatCompareFlags {};
+  // LAHF behind such a compare: the new RAX, and a value with AH in bits 0 to 7 that has the PF of `test ah, 0x44` in bit 9.
+  Ref FloatCompareRAX {};
+  Ref FloatCompareAH {};
+  // The same value behind that TEST, until any flag is written.
+  Ref FloatComparePF {};
+
+  void DropFloatCompareFlags() {
+    FloatCompareFlags = false;
+    FloatComparePF = nullptr;
+  }
+
   void DropLazyPFAF() {
+    DropFloatCompareFlags();
     LazyPF = nullptr;
     LazyAF = nullptr;
     LazyPFInv = nullptr;
@@ -2036,6 +2076,7 @@ private:
 
   // APFLG: set 0/1 values of PF and/or AF (nullptr keeps the flag).
   void SetAPFLGBits(Ref PF, Ref AF, Ref PFInv = nullptr) {
+    DropFloatCompareFlags();
     if (PF) {
       LazyPF = PF;
       LazyPFInv = PFInv;
@@ -2165,6 +2206,7 @@ private:
   }
 
   void CarryInvert() {
+    DropFloatCompareFlags();
     CFInverted ^= true;
   }
 
@@ -2202,6 +2244,8 @@ private:
   }
 
   void SetRFLAG(Ref Value, unsigned BitOffset, unsigned ValueOffset = 0, bool MustMask = false) {
+    DropFloatCompareFlags();
+
     if (IsNZCV(BitOffset)) {
       InsertNZCV(BitOffset, Value, ValueOffset, MustMask);
       return;
@@ -2466,18 +2510,26 @@ private:
     OddS8,  // The odd bytes, sign-extended to 16 bits.
     EvenU8, // The even bytes, zero-extended to 16 bits, << 7.
     EvenS8, // The even bytes << 8.
+    // For VMAddUBS:
+    EvenS8Extended, // The even bytes, sign-extended to 16 bits.
+    OddMinusEvenS8, // OddS8 - EvenS8
+    MaySaturate,    // A GPR. Zero if PMADDUBSW can't saturate with these signed bytes.
+    // For PMADDUBSW and then PMADDWD:
+    ProductSum, // The value of the register, if it is the result of PMADDUBSWOpImpl.
+    NotOnes,    // A GPR. Zero if all 16-bit elements are one.
     Count,
   };
 
   struct {
     // Bitmasks of VectorPart for XMM0-15 and then for the upper halves of YMM0-15.
-    uint8_t Valid[32];
+    uint16_t Valid[32];
     Ref Value[32][static_cast<size_t>(VectorPart::Count)];
   } VectorParts {};
-  static_assert(static_cast<size_t>(VectorPart::Count) <= 8);
+  static_assert(static_cast<size_t>(VectorPart::Count) <= 16);
 
   void ClearVectorParts() {
     std::fill(std::begin(VectorParts.Valid), std::end(VectorParts.Valid), 0);
+    DotProductCheck = {};
   }
 
   void InvalidateVectorParts(uint8_t Index) {
@@ -2493,6 +2545,35 @@ private:
     return (High ? AVXHigh0Index : FPR0Index) + Operand.Data.GPR.GPR - X86State::REG_XMM_0;
   }
 
+  // Returns a part if the block has it and nothing wrote to the register since, or null.
+  Ref FindVectorPart(int32_t Index, VectorPart Part) const {
+    if (Index < 0 || ((VectorParts.Valid[Index - FPR0Index] >> static_cast<uint8_t>(Part)) & 1) == 0) {
+      return nullptr;
+    }
+    return VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)];
+  }
+
+  void SetVectorPart(int32_t Index, VectorPart Part, Ref Value) {
+    VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)] = Value;
+    VectorParts.Valid[Index - FPR0Index] |= 1U << static_cast<uint8_t>(Part);
+  }
+
+  // For PMADDUBSW after it wrote its result
+  void SetProductSum(const X86Tables::DecodedOperand& Dest, bool High) {
+    const int32_t Index = VectorOperandIndex(Dest, High);
+    if (Index >= 0) {
+      SetVectorPart(Index, VectorPart::ProductSum, RegCache.LastDef[Index]);
+    }
+  }
+
+  // The operands of PMADDUBSW, from the result of PMADDUBSWOpImpl. Bytes is one of the parts of the register with the signed bytes.
+  struct ProductOperands {
+    Ref Vector;
+    Ref Bytes;
+    VectorPart Part;
+  };
+  ProductOperands GetProductOperands(Ref ProductSum);
+
   // Returns a part of the vector register with this index in the register cache, and computes it if the block hasn't needed it since
   // the last write to the register. An index of -1 always computes it.
   template<typename F>
@@ -2502,13 +2583,22 @@ private:
     }
     auto& Valid = VectorParts.Valid[Index - FPR0Index];
     auto& Value = VectorParts.Value[Index - FPR0Index][static_cast<size_t>(Part)];
-    const uint8_t Bit = 1U << static_cast<uint8_t>(Part);
+    const uint16_t Bit = 1U << static_cast<uint8_t>(Part);
     if ((Valid & Bit) == 0) {
       Value = Compute();
       Valid |= Bit;
     }
     return Value;
   }
+
+  // The last combination of two checks for PMADDUBSW and then PMADDWD
+  struct {
+    Ref MaySaturate;
+    Ref NotOnes;
+    Ref Either;
+  } DotProductCheck {};
+
+  std::span<const X86Tables::DecodedInst> GuestBlock {};
 
   AddrBaseCache AddrCache {};
 
@@ -2800,6 +2890,7 @@ private:
       _AXFlag(CTX->HostFeatures.SupportsFlagM2 ? Invalid() : V_inv);
       CFInverted = true;
       SetAPFLGBits(Unordered, Constant(0), V_inv);
+      FloatCompareFlags = true;
       return;
     }
     SetRFLAG<FEXCore::X86State::RFLAG_PF_RAW_LOC>(V_inv);
@@ -2820,6 +2911,7 @@ private:
     // Our AXFlag emulation on FlagM2-less systems needs V_inv passed.
     _AXFlag(CTX->HostFeatures.SupportsFlagM2 ? Invalid() : V_inv);
     CFInverted = true;
+    FloatCompareFlags = true;
   }
 
   // Set x87 comparison flags based on the result set by Arm FCMP. Clobbers
@@ -3077,6 +3169,7 @@ private:
   /**  @} */
 
   Ref GetX87Top();
+  void SetX87ControlWord(Ref NewFCW);
   void SetX87FTW(Ref FTW);
   Ref GetX87FTW_Helper();
   void SetX87Top(Ref Value);
