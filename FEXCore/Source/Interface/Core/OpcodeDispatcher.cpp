@@ -569,7 +569,8 @@ void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
   BlockSetRIP = true;
 
   const auto Size = OpSizeFromSrc(Op);
-  Ref JMPPCOffset = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
+  const bool IsDevirtualized = HasBlockDevirtualizedBranch && BlockDevirtualizedPC == Op->PC;
+  Ref JMPPCOffset = IsDevirtualized ? _InlineConstant(BlockDevirtualizedTarget) : LoadSourceGPR(Op, Op->Src[0], Op->Flags);
 
   // Push the return address.
   auto ConstantPC = GetRelocatedPC(Op);
@@ -1015,6 +1016,11 @@ void OpDispatchBuilder::JUMPAbsoluteOp(OpcodeArgs) {
       }
       return;
     }
+  }
+
+  if (HasBlockDevirtualizedBranch && BlockDevirtualizedPC == Op->PC) {
+    ExitFunction(_InlineConstant(BlockDevirtualizedTarget));
+    return;
   }
 
   // This is just an unconditional jump

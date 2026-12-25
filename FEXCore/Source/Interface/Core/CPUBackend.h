@@ -77,6 +77,10 @@ namespace CPU {
       uint64_t HostCodeOffset;
       // Do not persist this block in DiskCache (e.g., process-specific ARM64EC fast-leaf exits).
       bool SkipDiskCache {false};
+      // Additional 4 KiB guest pages (beyond Frontend::Decoder::BlockInfo::CodePages) whose
+      // protection change or unmap must invalidate this compiled block (e.g., cross-DLL ARM64EC
+      // target / entry-thunk / hop-chain pages).
+      fextl::vector<uint64_t> ExtraCodePages;
     };
 
     // Header that can live at the start of a JIT block.

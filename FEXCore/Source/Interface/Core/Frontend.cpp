@@ -3296,6 +3296,148 @@ bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
   return true;
 }
 
+bool Decoder::TryDevirtualizeIndirectBranch(const uint8_t* BaseInstStream) {
+  if (!CTX->SyscallHandler || CTX->Config.SingleStepConfig || MaxInst == 1 || Thread->CurrentFrame->State.Dr7 ||
+      CTX->GetCodeCache().IsGeneratingCache || Relocations || HitBadRelocation || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL) {
+    return false;
+  }
+
+  // Only handle identity-mapped guest streams (matches TryDiscoverSwitchJumpTable).
+  if (reinterpret_cast<uintptr_t>(BaseInstStream) != EntryPoint) {
+    return false;
+  }
+
+  const auto* TableInfo = DecodeInst->TableInfo;
+  if (!TableInfo) {
+    return false;
+  }
+  const auto OpDisp = TableInfo->OpcodeDispatcher.OpDispatch;
+  if (OpDisp != &IR::OpDispatchBuilder::CALLAbsoluteOp && OpDisp != &IR::OpDispatchBuilder::JUMPAbsoluteOp) {
+    return false;
+  }
+
+  // Reject segment overrides, operand-size overrides (16-bit), address-size overrides, and LOCK.
+  if ((DecodeInst->Flags &
+       (DecodeFlags::FLAG_SEGMENTS | DecodeFlags::FLAG_OPERAND_SIZE | DecodeFlags::FLAG_ADDRESS_SIZE | DecodeFlags::FLAG_LOCK)) != 0) {
+    return false;
+  }
+
+  const bool Is64Bit = BlockInfo.Is64BitMode;
+  const uint8_t ExpectedSize = Is64Bit ? DecodeFlags::SIZE_64BIT : DecodeFlags::SIZE_32BIT;
+  if (DecodeFlags::GetSizeSrcFlags(DecodeInst->Flags) != ExpectedSize) {
+    return false;
+  }
+
+  const auto& Src = DecodeInst->Src[0];
+  uint64_t SlotAddr = 0;
+  if (Src.IsRIPRelative()) {
+    if (Src.IsRIPRelativeRelocation() || Src.Data.RIPLiteral.PatchableDisp) {
+      return false;
+    }
+    if (Is64Bit) {
+      SlotAddr = DecodeInst->PC + DecodeInst->InstSize + static_cast<int64_t>(static_cast<int32_t>(Src.Data.RIPLiteral.Value));
+    } else {
+      SlotAddr = static_cast<uint32_t>(Src.Data.RIPLiteral.Value);
+    }
+  } else if (Src.IsSIB()) {
+    if (Src.Data.SIB.PatchableDisp || Src.Data.SIB.Base != X86State::REG_INVALID || Src.Data.SIB.Index != X86State::REG_INVALID) {
+      return false;
+    }
+    if (Is64Bit) {
+      SlotAddr = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(Src.Data.SIB.Offset)));
+    } else {
+      SlotAddr = static_cast<uint32_t>(Src.Data.SIB.Offset);
+    }
+  } else {
+    return false;
+  }
+
+  const size_t PtrSize = Is64Bit ? sizeof(uint64_t) : sizeof(uint32_t);
+  if (SlotAddr == 0 || SlotAddr + PtrSize < SlotAddr) {
+    return false;
+  }
+  if (Is64Bit) {
+    constexpr uint64_t MaxUserAddr = 1ULL << 47;
+    if (SlotAddr >= MaxUserAddr || (MaxUserAddr - SlotAddr) < PtrSize) {
+      return false;
+    }
+  } else if (SlotAddr > 0xFFFF'FFFFULL - PtrSize + 1ULL) {
+    return false;
+  }
+
+  // Prove the IAT/GOT slot is read-only and tracked for invalidation on protection/unmap changes.
+  if (!CTX->SyscallHandler->IsGuestRangeReadOnly(Thread, SlotAddr, PtrSize, DecodeInst->PC)) {
+    return false;
+  }
+
+  uint64_t TargetRIP = 0;
+  if (Is64Bit) {
+    if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(&TargetRIP, reinterpret_cast<const void*>(SlotAddr), sizeof(uint64_t)) != sizeof(uint64_t)) {
+      return false;
+    }
+    if (TargetRIP == 0 || TargetRIP >= (1ULL << 47)) {
+      return false;
+    }
+  } else {
+    uint32_t Target32 = 0;
+    if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(&Target32, reinterpret_cast<const void*>(SlotAddr), sizeof(uint32_t)) != sizeof(uint32_t)) {
+      return false;
+    }
+    if (Target32 == 0) {
+      return false;
+    }
+    TargetRIP = Target32;
+  }
+
+  const auto RecordRangePages = [this](uint64_t Addr, size_t Size) {
+    const uint64_t StartPage = Addr & FEXCore::Utils::FEX_PAGE_MASK;
+    const uint64_t EndPage = (Addr + Size - 1ULL) & FEXCore::Utils::FEX_PAGE_MASK;
+    for (uint64_t Page = StartPage;; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+      RecordCodePage(Page);
+      if (Page == EndPage) {
+        break;
+      }
+    }
+  };
+  RecordRangePages(SlotAddr, PtrSize);
+
+#ifdef ARCHITECTURE_arm64ec
+  // 1-hop ARM64EC `.hexpthk` FFS collapse: if the read-only IAT slot targets an unmodified
+  // 16B-aligned 14-byte `.hexpthk` fast-forward sequence on a read-only executable page, collapse
+  // directly to NativeEC so the callsite becomes a direct-CALL exit (`PushCallRet == true`).
+  if (Is64Bit) {
+    uint64_t NativeEC = 0;
+    const auto IsEcCode = [](uint64_t Addr) -> bool {
+      return Addr < (1ULL << 47) && RtlIsEcCode(Addr);
+    };
+    const auto IsReadOnlyExec = [this](uint64_t Addr, size_t Len) -> bool {
+      if (!CTX->SyscallHandler->IsGuestRangeReadOnly(Thread, Addr, Len, DecodeInst->PC)) {
+        return false;
+      }
+      const auto ExecRange = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Addr);
+      if (ExecRange.Size == 0 || ExecRange.Writable || ExecRange.NeedsInlineSMCChecks) {
+        return false;
+      }
+      const uint64_t ExecEnd = ExecRange.Base + ExecRange.Size;
+      return Addr >= ExecRange.Base && ExecEnd > Addr && (ExecEnd - Addr) >= Len;
+    };
+    const auto ReadBytes = [](uint64_t Addr, uint8_t* Dst, size_t Len) -> bool {
+      return FEXCore::FaultSafeGuestRead::CopyGuestBytes(Dst, reinterpret_cast<const void*>(Addr), Len) == Len;
+    };
+    if (FEXCore::TryCollapseArm64ECFfsHop(TargetRIP, IsEcCode, IsReadOnlyExec, ReadBytes, NativeEC)) {
+      RecordRangePages(TargetRIP, 14);
+      TargetRIP = NativeEC;
+    }
+  }
+#endif
+
+  // Always disable DiskCache: IAT/GOT slots contain ASLR-dependent runtime target addresses.
+  BlockInfo.HasNonDiskCacheableInline = true;
+  BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, DecodeInst->PC);
+  BlockInfo.DevirtualizedBranches.emplace(DecodeInst->PC, TargetRIP);
+  return true;
+}
+
 void Decoder::BranchTargetInMultiblockRange(const uint8_t* BaseInstStream) {
   if (!CTX->Config.Multiblock) {
     return;
@@ -4083,6 +4225,13 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
               ++It;
             }
           }
+          for (auto It = BlockInfo.DevirtualizedBranches.begin(); It != BlockInfo.DevirtualizedBranches.end();) {
+            if (It->first >= BlockIt->Entry && It->first < BlockIt->Entry + BlockIt->Size) {
+              It = BlockInfo.DevirtualizedBranches.erase(It);
+            } else {
+              ++It;
+            }
+          }
           TotalInstructions -= BlockIt->NumInstructions;
           DecodedSize = BlockStartOffset;
           InstStream -= PCOffset;
@@ -4141,6 +4290,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
           const uint64_t TargetRIP = OpEndAddress + DecodeInst->Src[0].Literal();
           InlinedTinyLeafCall =
             TryInlineTinyLeafCall(_InstStream, OpAddress, OpEndAddress, TargetRIP, WantsDataMasks, BlockIt->ForceFullSMCDetection);
+        }
+
+        if (!RewrittenRetpoline && !InlinedTinyLeafCall) {
+          TryDevirtualizeIndirectBranch(_InstStream);
         }
       }
 
@@ -4267,6 +4420,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.InlinedLeaves.clear();
   BlockInfo.InlinedLeafInstructions.clear();
   BlockInfo.SwitchTables.clear();
+  BlockInfo.DevirtualizedBranches.clear();
   BlockInfo.LastFoldedBranch = 0;
   VisitedBlocks.clear();
   SwitchCaseTargets.clear();

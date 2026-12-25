@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <utility>
 
 namespace FEXCore {
@@ -1080,6 +1081,127 @@ inline bool IsPcInArm64ECFastLeafChain(uint64_t Pc, uint64_t EntryAddr, uint64_t
     return true;
   }
   return false;
+}
+
+// Attempts a 1-hop ARM64EC `.hexpthk` fast-forward sequence collapse for an already-devirtualized
+// read-only IAT/GOT target. Verifies that `TargetRIP` is 16-byte aligned, in canonical 47-bit user
+// space, not already ARM64EC code, resides in a read-only non-writable executable range, and holds
+// an unmodified 14-byte `.hexpthk` FFS jumping to a canonical ARM64EC target.
+template<typename IsEcCodeFn, typename IsReadOnlyExecFn, typename ReadBytesFn>
+inline bool TryCollapseArm64ECFfsHop(uint64_t TargetRIP, IsEcCodeFn&& IsEcCode, IsReadOnlyExecFn&& IsReadOnlyExec, ReadBytesFn&& ReadBytes,
+                                     uint64_t& OutNativeEC) {
+  constexpr size_t FFSLength = 14;
+  constexpr uint64_t MaxUserAddr = 1ULL << 47;
+  if (TargetRIP == 0 || (TargetRIP & 0xFULL) != 0 || TargetRIP >= MaxUserAddr || MaxUserAddr - TargetRIP < FFSLength) {
+    return false;
+  }
+  if (IsEcCode(TargetRIP)) {
+    return false;
+  }
+  if (!IsReadOnlyExec(TargetRIP, FFSLength)) {
+    return false;
+  }
+  uint8_t FFSBytes[FFSLength];
+  if (!ReadBytes(TargetRIP, FFSBytes, FFSLength)) {
+    return false;
+  }
+  uint64_t NativeEC {};
+  if (!IsUnmodifiedArm64ECFfs(TargetRIP, FFSBytes, NativeEC) || NativeEC == 0 || NativeEC >= MaxUserAddr || !IsEcCode(NativeEC)) {
+    return false;
+  }
+  OutNativeEC = NativeEC;
+  return true;
+}
+
+// Appends every deduplicated page start covering `[Addr, Addr + Size)` into `Pages[0..Count)`.
+// Returns false if `Pages` lacks capacity (callers must fail closed when tracking overflows).
+inline bool AddArm64ECTrackedPageRange(uint64_t Addr, uint64_t Size, std::span<uint64_t> Pages, size_t& Count, uint64_t PageSize = 4096) {
+  if (Size == 0 || PageSize == 0 || (PageSize & (PageSize - 1ULL)) != 0) {
+    return false;
+  }
+  const uint64_t LastByte = Addr + (Size - 1ULL);
+  if (LastByte < Addr) {
+    return false;
+  }
+  const uint64_t PageMask = ~(PageSize - 1ULL);
+  const uint64_t StartPage = Addr & PageMask;
+  const uint64_t EndPage = LastByte & PageMask;
+  for (uint64_t Page = StartPage;; Page += PageSize) {
+    bool Seen = false;
+    for (size_t i = 0; i < Count; ++i) {
+      if (Pages[i] == Page) {
+        Seen = true;
+        break;
+      }
+    }
+    if (!Seen) {
+      if (Count >= Pages.size()) {
+        return false;
+      }
+      Pages[Count++] = Page;
+    }
+    if (Page == EndPage) {
+      break;
+    }
+  }
+  return true;
+}
+
+// Collects every deduplicated page start owned by a (0..2)-hop fast-leaf entry (optional FFS,
+// wrapper entry site, intermediate hop sites, RO IAT slots, and verified resolved target body).
+inline bool CollectArm64ECFastLeafChainPages(uint64_t FFSAddr, uint64_t EntryAddr, uint64_t ResolvedAddr, uint32_t ResolvedBodyBytes,
+                                             uint8_t HopCount, const std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopTargetAddr,
+                                             const std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS>& IatSlotAddr,
+                                             const std::array<uint8_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopSiteBytes,
+                                             std::span<uint64_t> OutPages, size_t& OutCount, uint64_t PageSize = 4096) {
+  const uint32_t BodyLen = ResolvedBodyBytes ? ResolvedBodyBytes : 4U;
+  if (FFSAddr != 0 && !AddArm64ECTrackedPageRange(FFSAddr, 14, OutPages, OutCount, PageSize)) {
+    return false;
+  }
+  if (HopCount == 0) {
+    if (EntryAddr != 0 && !AddArm64ECTrackedPageRange(EntryAddr, BodyLen, OutPages, OutCount, PageSize)) {
+      return false;
+    }
+    return true;
+  }
+
+  const uint8_t ClampedHops = HopCount > ARM64EC_FAST_LEAF_MAX_HOPS ? static_cast<uint8_t>(ARM64EC_FAST_LEAF_MAX_HOPS) : HopCount;
+  if (EntryAddr != 0 && !AddArm64ECTrackedPageRange(EntryAddr, HopSiteBytes[0] ? HopSiteBytes[0] : 4U, OutPages, OutCount, PageSize)) {
+    return false;
+  }
+  for (uint8_t h = 0; h < ClampedHops; ++h) {
+    if (IatSlotAddr[h] != 0 && !AddArm64ECTrackedPageRange(IatSlotAddr[h], sizeof(uint64_t), OutPages, OutCount, PageSize)) {
+      return false;
+    }
+    if (h + 1 < ClampedHops && HopTargetAddr[h] != 0 &&
+        !AddArm64ECTrackedPageRange(HopTargetAddr[h], HopSiteBytes[h + 1] ? HopSiteBytes[h + 1] : 4U, OutPages, OutCount, PageSize)) {
+      return false;
+    }
+  }
+  if (ResolvedAddr != 0 && !AddArm64ECTrackedPageRange(ResolvedAddr, BodyLen, OutPages, OutCount, PageSize)) {
+    return false;
+  }
+  return true;
+}
+
+// Collects every deduplicated page start required for cross-image ARM64EC entry-thunk validation:
+// `[NativeECAddr - 4, NativeECAddr + 4)`, `[EntryThunk, EntryThunk + EntryThunkBytes)`, and
+// optionally `[GotSlotAddr, GotSlotAddr + 8)` when `GotSlotAddr != 0`.
+inline bool CollectArm64ECEntryThunkPages(uint64_t NativeECAddr, uint64_t EntryThunk, uint32_t EntryThunkBytes, uint64_t GotSlotAddr,
+                                          std::span<uint64_t> OutPages, size_t& OutCount, uint64_t PageSize = 4096) {
+  if (NativeECAddr < 4) {
+    return false;
+  }
+  if (!AddArm64ECTrackedPageRange(NativeECAddr - 4, 8, OutPages, OutCount, PageSize)) {
+    return false;
+  }
+  if (EntryThunk != 0 && !AddArm64ECTrackedPageRange(EntryThunk, EntryThunkBytes ? EntryThunkBytes : 4U, OutPages, OutCount, PageSize)) {
+    return false;
+  }
+  if (GotSlotAddr != 0 && !AddArm64ECTrackedPageRange(GotSlotAddr, sizeof(uint64_t), OutPages, OutCount, PageSize)) {
+    return false;
+  }
+  return true;
 }
 
 } // namespace FEXCore

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -126,15 +127,36 @@ public:
   }
 
   struct Arm64ECEntryThunkInfo {
+    static constexpr size_t MAX_TRACKED_PAGES = 12;
+
     uint64_t EntryThunk {};
     FEXCore::Arm64ECStandardEntryThunkKind FusedKind {FEXCore::Arm64ECStandardEntryThunkKind::None};
     Arm64ECFastLeafKind AutoLeafKind {Arm64ECFastLeafKind::None};
     bool CrossDllResolved {false};
+    uint8_t TrackedPageCount {};
+    std::array<uint64_t, MAX_TRACKED_PAGES> TrackedPages {};
+
+    bool AddTrackedRange(uint64_t Addr, uint64_t Size) {
+      size_t Count = TrackedPageCount;
+      if (!FEXCore::AddArm64ECTrackedPageRange(Addr, Size, TrackedPages, Count)) {
+        return false;
+      }
+      TrackedPageCount = static_cast<uint8_t>(Count);
+      return true;
+    }
   };
+
+  // Collects every deduplicated 4 KiB page owned by a pre-registered ARM64EC fast leaf at
+  // `NativeECAddress` (FFS, wrapper, hop targets, RO IAT slots, and resolved body) so cross-DLL
+  // callers track invalidation across DLL unmap and VirtualProtect.
+  virtual size_t CollectArm64ECFastLeafPages(uint64_t NativeECAddress, std::span<uint64_t> OutPages) const {
+    return 0;
+  }
 
   // Extended ARM64EC entry-thunk resolution: classifies standard integer/void `$ientry_thunk`s
   // for FEX's fused `.seh_proc` entry/return bridges and auto-discovers verified pure leaves
-  // across arbitrary MEM_IMAGE DLLs.
+  // across arbitrary MEM_IMAGE DLLs (including cross-image targets when all dependent pages
+  // are tracked in `TrackedPages` and DiskCache persistence is disabled).
   virtual Arm64ECEntryThunkInfo ResolveArm64ECEntryThunkInfo(uint64_t BlockEntry, uint64_t NativeECAddress) const {
     return {ResolveArm64ECEntryThunk(BlockEntry, NativeECAddress)};
   }
