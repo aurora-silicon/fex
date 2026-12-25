@@ -259,7 +259,7 @@
     },
     "APFLG cmp8 byte mem 0 (unsigned je)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "x86Insts": [
         "cmp byte [rdi], 0",
         "je .t",
@@ -268,14 +268,13 @@
       ],
       "ExpectedArm64ASM": [
         "ldrb w20, [x11]",
-        "cmp w20, #0x0 (0)",
-        "b.eq #+0x4",
+        "cbz w20, #+0x4",
         "negs w7, wzr"
       ]
     },
     "APFLG cmp8 reg 0 (unsigned je)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "x86Insts": [
         "cmp cl, 0",
         "je .t",
@@ -284,8 +283,7 @@
       ],
       "ExpectedArm64ASM": [
         "uxtb w20, w7",
-        "cmp w20, #0x0 (0)",
-        "b.eq #+0x4",
+        "cbz w20, #+0x4",
         "negs w4, wzr"
       ]
     },

@@ -189,7 +189,9 @@ struct BlockInfo {
   uint32_t PredCount;
   uint8_t Flags;
   bool InWorklist;
-  bool Seen; ///< SinkCarryInvert has reached this block
+  bool Seen;              ///< SinkCarryInvert has reached this block
+  bool SeenAPFLG;         ///< SinkStoreAPFLG has reached this block
+  bool IsCallReturnBlock; ///< Target of an in-unit CallReturnBlock
 };
 
 struct ControlFlowGraph {
@@ -213,6 +215,8 @@ struct ControlFlowGraph {
         .Flags = FLAG_ALL,
         .InWorklist = true,
         .Seen = false,
+        .SeenAPFLG = false,
+        .IsCallReturnBlock = false,
       };
       Worklist.PushBack(ID);
     }
@@ -228,6 +232,8 @@ struct ControlFlowGraph {
       .Flags = FLAG_ALL,
       .InWorklist = false,
       .Seen = false,
+      .SeenAPFLG = false,
+      .IsCallReturnBlock = false,
     };
   }
 
@@ -304,6 +310,7 @@ private:
   template<bool kAPFLG>
   void FoldNegImmAddSub(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint32_t LiveFlags);
   void SinkCarryInvert(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
+  void SinkStoreAPFLG(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void FoldCSSC(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
   void EliminateRedundantMaskShifts(IREmitter* IREmit, IRListView& CurrentIR, const ControlFlowGraph* CFG);
   void FoldVectorBitwise(IREmitter* IREmit, IRListView& CurrentIR);
@@ -737,6 +744,8 @@ static constexpr bool PreservesFPRRegs(IROps Op) {
   case OP_CARRYINVERT:
   case OP_RMIFNZCV:
   case OP_FCMP:
+  case OP_VSTRINGEQUALANY:
+  case OP_VSTRINGRANGES:
   case OP_JUMP:
   case OP_CONDJUMP:
   case OP_SWITCHJUMP:
@@ -828,6 +837,8 @@ enum OpKind : uint32_t {
   KIND_NZCV_SELECT = 1U << 23,
   // PartialRegisterBfiElimination: a Bfi/Bfxil/And or zero-offset Bfe/Sbfe candidate.
   KIND_PARTIAL_REG = 1U << 24,
+  // SinkStoreAPFLG.
+  KIND_COND_JUMP_APFLG = 1U << 25,
 };
 
 // What the ops of a block say about it: the kinds that it has in the lower half, and in the upper half the kinds that come after an op that
@@ -851,6 +862,7 @@ constexpr BlockKinds FOLD_SHIFTED_ALU = Wanted(KIND_SHIFT_USER);
 constexpr BlockKinds FOLD_CARRY_INVERT = Wanted(KIND_COND_JUMP);
 constexpr BlockKinds FOLD_CSSC = KIND_SELECT | Wanted(KIND_NZCV_SELECT);
 constexpr BlockKinds FOLD_BFE = KIND_BFE;
+constexpr BlockKinds FOLD_STORE_APFLG = Wanted(KIND_COND_JUMP_APFLG);
 // High bit in OpKinds signals that ProcessBlock should call ComputeCustomKind out-of-line.
 constexpr BlockKinds KIND_CUSTOM = 1ULL << 63;
 
@@ -909,8 +921,9 @@ constexpr auto OpKinds = [] {
   // Shift ops are gated on constant shift amounts via TRAIT_CUSTOM_KIND.
   Are({OP_ADD, OP_SUB, OP_AND, OP_OR, OP_XOR, OP_ORNROR, OP_XORNSHIFT}, KIND_SHIFT_USER);
 
-  Are({OP_CONDJUMP}, KIND_COND_JUMP);
+  Are({OP_CONDJUMP}, KIND_COND_JUMP | KIND_COND_JUMP_APFLG);
   Want({OP_CARRYINVERT}, KIND_COND_JUMP);
+  Want({OP_STOREAPFLG}, KIND_COND_JUMP_APFLG);
 
   // FoldCSSC NZCVSelect needs a preceding flag producer in the same block.
   Want({OP_SUBNZCV, OP_ADDNZCV, OP_TESTNZ, OP_SUBWITHFLAGS}, KIND_NZCV_SELECT);
@@ -1586,6 +1599,164 @@ static bool IsNonFaultingForDeadStore(IROps Op) {
   }
 }
 
+void DeadFlagCalculationEliminination::SinkStoreAPFLG(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG) {
+  // When an op with constant PF/AF (such as PCMP*STR*) feeds a CondJump whose
+  // PF/AF are live on only ONE outgoing edge (e.g. cold exit to ret, while the
+  // hot loop backedge overwrites all flags), sink StoreAPFLG out of the hot block
+  // so the loop avoids `mrs nzcv; cmn/cmp; rmif` on every iteration.
+  const uint32_t OrigBlockCount = static_cast<uint32_t>(CFG.BlockMap.size());
+  Ref LastBlockNode = nullptr;
+  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    LastBlockNode = Block;
+  }
+  if (!LastBlockNode) {
+    return;
+  }
+
+  auto IsConstArg = [&](OrderedNodeWrapper Wrap, bool& IsInline, uint64_t& Val) -> bool {
+    const auto* H = CurrentIR.GetOp<IR::IROp_Header>(Wrap);
+    if (H->Op == OP_INLINECONSTANT) {
+      IsInline = true;
+      Val = H->C<IR::IROp_InlineConstant>()->Constant;
+      return true;
+    }
+    if (H->Op == OP_CONSTANT) {
+      IsInline = false;
+      Val = H->C<IR::IROp_Constant>()->Constant;
+      return true;
+    }
+    return false;
+  };
+
+  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    if (BlockIROp->ID >= OrigBlockCount) {
+      continue;
+    }
+    CFG.Get(BlockIROp)->SeenAPFLG = true;
+    if (!(BlockCandidates[BlockIROp->ID] & FOLD_STORE_APFLG)) {
+      continue;
+    }
+
+    auto CodeLast = CurrentIR.at(BlockIROp->Last);
+    --CodeLast;
+
+    auto [ExitNode, ExitOp] = CodeLast();
+    if (ExitOp->Op != IR::OP_CONDJUMP) {
+      continue;
+    }
+
+    auto* CondOp = ExitOp->CW<IR::IROp_CondJump>();
+    if (CondOp->TrueFloatFlags || CondOp->FalseFloatFlags) {
+      continue;
+    }
+
+    auto PrevWrap = ExitNode->Header.Previous;
+    Ref StoreNode = nullptr;
+    while (!PrevWrap.IsInvalid()) {
+      Ref Node = CurrentIR.GetNode(PrevWrap);
+      const auto PrevOp = CurrentIR.GetOp<IR::IROp_Header>(Node)->Op;
+      if (PrevOp == OP_STOREAPFLG) {
+        StoreNode = Node;
+        break;
+      }
+      if (PrevOp == OP_BEGINBLOCK) {
+        break;
+      }
+      if (PrevOp == OP_GUESTOPCODE || PrevOp == OP_INLINECONSTANT || PrevOp == OP_CONSTANT || PrevOp == OP_INVALIDATEFLAGS ||
+          (IsNonFaultingForDeadStore(PrevOp) && !IR::ImplicitFlagClobber(PrevOp) && FlagInfos[PrevOp].Trivial())) {
+        PrevWrap = Node->Header.Previous;
+        continue;
+      }
+      break;
+    }
+
+    if (!StoreNode) {
+      continue;
+    }
+
+    const auto* StoreOp = CurrentIR.GetOp<IR::IROp_StoreAPFLG>(StoreNode);
+    if ((StoreOp->Mask & ~3U) != 0 || StoreOp->Mask == 0) {
+      continue;
+    }
+
+    const uint8_t WritePA = ((StoreOp->Mask & 1) ? FLAG_P : 0U) | ((StoreOp->Mask & 2) ? FLAG_A : 0U);
+    const bool TrueLivePA = (CFG.Get(CurrentIR, CondOp->TrueBlock)->Flags & WritePA) != 0;
+    const bool FalseLivePA = (CFG.Get(CurrentIR, CondOp->FalseBlock)->Flags & WritePA) != 0;
+    if (TrueLivePA == FalseLivePA) {
+      continue;
+    }
+
+    bool PFInline = false;
+    uint64_t PFVal = 0;
+    if ((StoreOp->Mask & 1) && !IsConstArg(StoreOp->PF, PFInline, PFVal)) {
+      continue;
+    }
+    bool AFInline = false;
+    uint64_t AFVal = 0;
+    if ((StoreOp->Mask & 2) && !IsConstArg(StoreOp->AF, AFInline, AFVal)) {
+      continue;
+    }
+
+    const bool LiveIsTrue = TrueLivePA;
+    const OrderedNodeWrapper LiveTargetWrap = LiveIsTrue ? CondOp->TrueBlock : CondOp->FalseBlock;
+    auto* LiveTargetInfo = CFG.Get(CurrentIR, LiveTargetWrap);
+    const auto* LiveTargetBlock = CurrentIR.GetOp<IR::IROp_CodeBlock>(LiveTargetWrap);
+    if (LiveTargetBlock->ID == BlockIROp->ID || LiveTargetBlock->EntryPoint || LiveTargetInfo->IsCallReturnBlock || LiveTargetInfo->SeenAPFLG) {
+      continue;
+    }
+
+    const bool DirectSink = (LiveTargetInfo->PredCount == 1);
+    const bool SplitColdTaken = !DirectSink && LiveIsTrue;
+    const bool SplitColdLoopExit = !DirectSink && !LiveIsTrue && CFG.Get(CurrentIR, CondOp->TrueBlock)->SeenAPFLG;
+    if (!DirectSink && !SplitColdTaken && !SplitColdLoopExit) {
+      continue;
+    }
+
+    const uint8_t Mask = StoreOp->Mask;
+    Ref OldPFNode = (Mask & 1) ? CurrentIR.GetNode(StoreOp->PF) : nullptr;
+    Ref OldAFNode = (Mask & 2) ? CurrentIR.GetNode(StoreOp->AF) : nullptr;
+
+    auto EmitSunkStore = [&]() {
+      Ref NewPF = (Mask & 1) ? (PFInline ? IREmit->_InlineConstant(PFVal) : IREmit->_Constant(PFVal)) : IREmit->Invalid();
+      Ref NewAF = (Mask & 2) ? (AFInline ? IREmit->_InlineConstant(AFVal) : IREmit->_Constant(AFVal)) : IREmit->Invalid();
+      IREmit->_StoreAPFLG(NewPF, NewAF, Mask);
+    };
+
+    auto OldCursor = IREmit->GetWriteCursor();
+    if (DirectSink) {
+      IREmit->SetWriteCursor(CurrentIR.GetNode(LiveTargetBlock->Begin));
+      EmitSunkStore();
+      BlockCandidates[LiveTargetBlock->ID] |= FOLD_STORE_APFLG;
+    } else {
+      auto NewBlock = IREmit->CreateNewCodeBlockAfter(LastBlockNode);
+      NewBlock.first->GuestEntryOffset = LiveTargetBlock->GuestEntryOffset;
+      NewBlock.first->NumPinnedFPRs = LiveTargetBlock->NumPinnedFPRs;
+      NewBlock.first->PinnedFPRSlots = LiveTargetBlock->PinnedFPRSlots;
+      LastBlockNode = NewBlock.Node;
+
+      IREmit->SetWriteCursor(IREmit->UnwrapNode(NewBlock.first->Begin));
+      EmitSunkStore();
+      IREmit->_Jump(CurrentIR.GetNode(LiveTargetWrap));
+
+      if (LiveIsTrue) {
+        IREmit->SetTrueJumpTarget(CondOp, NewBlock.Node);
+      } else {
+        IREmit->SetFalseJumpTarget(CondOp, NewBlock.Node);
+      }
+    }
+    IREmit->SetWriteCursor(OldCursor);
+
+    IREmit->Remove(StoreNode);
+    if (OldPFNode && OldPFNode->GetUses() == 0) {
+      IREmit->Remove(OldPFNode);
+    }
+    if (OldAFNode && OldAFNode != OldPFNode && OldAFNode->GetUses() == 0) {
+      IREmit->Remove(OldAFNode);
+    }
+  }
+}
+
 // Compilers schedule register copies and arithmetic between a floating-point compare and its branch. AXFLAG can go if they leave
 // the flags alone. They must not fault either, because the guest would see the flags as they are without AXFLAG.
 //
@@ -1691,7 +1862,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
   while (true) {
     const auto PrevOp = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op;
     if (PrevOp == OP_STOREREGISTER || PrevOp == OP_STORECONTEXT || PrevOp == OP_STORECONTEXTPAIR || PrevOp == OP_STOREPF ||
-        PrevOp == OP_STOREAF || PrevOp == OP_GUESTOPCODE || PrevOp == OP_INVALIDATEFLAGS) {
+        PrevOp == OP_STOREAF || PrevOp == OP_GUESTOPCODE || PrevOp == OP_INVALIDATEFLAGS || PrevOp == OP_INLINECONSTANT) {
       PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
       continue;
     }
@@ -2084,6 +2255,105 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     } else {
       return;
     }
+  } else if (Prev->Op == OP_RMIFNZCV) {
+    const auto* Rmif = Prev->C<IR::IROp_RmifNZCV>();
+    if (!IsGPRNode(Rmif->Src)) {
+      return;
+    }
+
+    uint32_t FlagBit {};
+    bool BranchIfSet {};
+    switch (Op->Cond) {
+    case CondClass::EQ:
+      FlagBit = 2;
+      BranchIfSet = true;
+      break;
+    case CondClass::NEQ:
+      FlagBit = 2;
+      BranchIfSet = false;
+      break;
+    case CondClass::MI:
+      FlagBit = 3;
+      BranchIfSet = true;
+      break;
+    case CondClass::PL:
+      FlagBit = 3;
+      BranchIfSet = false;
+      break;
+    case CondClass::UGE:
+      FlagBit = 1;
+      BranchIfSet = true;
+      break;
+    case CondClass::ULT:
+      FlagBit = 1;
+      BranchIfSet = false;
+      break;
+    case CondClass::VS:
+      FlagBit = 0;
+      BranchIfSet = true;
+      break;
+    case CondClass::VC:
+      FlagBit = 0;
+      BranchIfSet = false;
+      break;
+    default: return;
+    }
+
+    if ((Rmif->Mask & (1U << FlagBit)) == 0) {
+      return;
+    }
+
+    Ref ValNode = CurrentIR.GetNode(Rmif->Src);
+    uint32_t Bit = (Rmif->Rotate + FlagBit) & 63U;
+    PeelBitTestSource(ValNode, Bit);
+
+    // Bit 63 of ((-X) | X) is 1 iff X != 0; fold `rmif` + `b.eq/b.ne` into `cbnz/cbz X`.
+    bool FoldedZeroTest = false;
+    if (Bit == 63) {
+      const auto* ValOp = CurrentIR.GetOp<IR::IROp_Header>(ValNode);
+      if (ValOp->Op == OP_OR && ValOp->Size == OpSize::i64Bit) {
+        auto MatchNegSelf = [&](OrderedNodeWrapper NegWrap, OrderedNodeWrapper SelfWrap) -> Ref {
+          if (!IsGPRNode(NegWrap) || !IsGPRNode(SelfWrap)) {
+            return nullptr;
+          }
+          const auto* NegOp = CurrentIR.GetOp<IR::IROp_Header>(NegWrap);
+          if (NegOp->Op == OP_NEG && NegOp->Size == OpSize::i64Bit && NegOp->C<IR::IROp_Neg>()->Cond == CondClass::AL && NegOp->Args[0] == SelfWrap) {
+            return CurrentIR.GetNode(SelfWrap);
+          }
+          return nullptr;
+        };
+        Ref NegNode = nullptr;
+        Ref XNode = MatchNegSelf(ValOp->Args[0], ValOp->Args[1]);
+        if (XNode) {
+          NegNode = CurrentIR.GetNode(ValOp->Args[0]);
+        } else {
+          XNode = MatchNegSelf(ValOp->Args[1], ValOp->Args[0]);
+          if (XNode) {
+            NegNode = CurrentIR.GetNode(ValOp->Args[1]);
+          }
+        }
+        if (XNode) {
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref ZeroConst = IREmit->_InlineConstant(0);
+          IREmit->ReplaceNodeArgument(CodeNode, 0, XNode);
+          IREmit->ReplaceNodeArgument(CodeNode, 1, ZeroConst);
+          Op->FromNZCV = false;
+          Op->Cond = BranchIfSet ? CondClass::NEQ : CondClass::EQ;
+          Op->CompareSize = OpSize::i64Bit;
+          if (ValNode->GetUses() == 1 && DeadNodeCount < DeadNodes.size()) {
+            PushDeadNode(ValNode);
+            if (NegNode->GetUses() == 1 && DeadNodeCount < DeadNodes.size()) {
+              PushDeadNode(NegNode);
+            }
+          }
+          FoldedZeroTest = true;
+        }
+      }
+    }
+
+    if (!FoldedZeroTest) {
+      FoldToBitTest(ValNode, Bit, BranchIfSet);
+    }
   } else if (Prev->Op == OP_SUBNZCV) {
     if (Prev->Size < OpSize::i32Bit || Prev->Size > OpSize::i64Bit) {
       return;
@@ -2091,38 +2361,57 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
 
     auto FirstArg = CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[0]);
     auto SecondArg = CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[1]);
-    if (FirstArg->Op == OP_INLINECONSTANT || SecondArg->Op != OP_INLINECONSTANT || SecondArg->C<IR::IROp_InlineConstant>()->Constant != 0) {
-      return;
-    }
-
-    if (!IsGPRNode(Prev->Args[0])) {
-      return;
-    }
-
-    if (Op->Cond == CondClass::NEQ || Op->Cond == CondClass::EQ) {
-      Ref FirstNode = CurrentIR.GetNode(Prev->Args[0]);
+    if (FirstArg->Op == OP_INLINECONSTANT && FirstArg->C<IR::IROp_InlineConstant>()->Constant == 0 && IsGPRNode(Prev->Args[1])) {
+      // 0 - x sets Z iff x == 0 and C iff x == 0 (no borrow).
+      if (Op->Cond != CondClass::NEQ && Op->Cond != CondClass::EQ && Op->Cond != CondClass::ULT && Op->Cond != CondClass::UGE) {
+        return;
+      }
+      const bool BranchIfNonZero = (Op->Cond == CondClass::NEQ || Op->Cond == CondClass::ULT);
+      Ref ValArgNode = CurrentIR.GetNode(Prev->Args[1]);
       Ref ValNode {};
       Ref ConstNode {};
       uint32_t Bit {};
-      if (TryMatchZeroCompareBitExtract(FirstNode, IR::OpSizeAsBits(Prev->Size), ValNode, ConstNode, Bit)) {
-        PushDeadNode(FirstNode);
+      if (TryMatchZeroCompareBitExtract(ValArgNode, IR::OpSizeAsBits(Prev->Size), ValNode, ConstNode, Bit)) {
+        PushDeadNode(ValArgNode);
         PushDeadConst(ConstNode);
         PeelBitTestSource(ValNode, Bit);
-        FoldToBitTest(ValNode, Bit, Op->Cond == CondClass::NEQ);
+        FoldToBitTest(ValNode, Bit, BranchIfNonZero);
       } else {
-        // We've matched. Fold the compare into branch.
-        IREmit->ReplaceNodeArgument(CodeNode, 0, FirstNode);
-        IREmit->ReplaceNodeArgument(CodeNode, 1, CurrentIR.GetNode(Prev->Args[1]));
+        IREmit->ReplaceNodeArgument(CodeNode, 0, ValArgNode);
+        IREmit->ReplaceNodeArgument(CodeNode, 1, CurrentIR.GetNode(Prev->Args[0]));
         Op->FromNZCV = false;
+        Op->Cond = BranchIfNonZero ? CondClass::NEQ : CondClass::EQ;
         Op->CompareSize = Prev->Size;
       }
-    } else if (Op->Cond == CondClass::MI || Op->Cond == CondClass::PL || Op->Cond == CondClass::SLT || Op->Cond == CondClass::SGE) {
-      // x - 0 sets N to bit (Width - 1) of x and clears V.
-      Ref ValNode = CurrentIR.GetNode(Prev->Args[0]);
-      uint32_t Bit = IR::OpSizeAsBits(Prev->Size) - 1;
-      PeelBitTestSource(ValNode, Bit);
-      const bool BranchIfSet = Op->Cond == CondClass::MI || Op->Cond == CondClass::SLT;
-      FoldToBitTest(ValNode, Bit, BranchIfSet);
+    } else if (FirstArg->Op != OP_INLINECONSTANT && SecondArg->Op == OP_INLINECONSTANT &&
+               SecondArg->C<IR::IROp_InlineConstant>()->Constant == 0 && IsGPRNode(Prev->Args[0])) {
+      if (Op->Cond == CondClass::NEQ || Op->Cond == CondClass::EQ) {
+        Ref FirstNode = CurrentIR.GetNode(Prev->Args[0]);
+        Ref ValNode {};
+        Ref ConstNode {};
+        uint32_t Bit {};
+        if (TryMatchZeroCompareBitExtract(FirstNode, IR::OpSizeAsBits(Prev->Size), ValNode, ConstNode, Bit)) {
+          PushDeadNode(FirstNode);
+          PushDeadConst(ConstNode);
+          PeelBitTestSource(ValNode, Bit);
+          FoldToBitTest(ValNode, Bit, Op->Cond == CondClass::NEQ);
+        } else {
+          // We've matched. Fold the compare into branch.
+          IREmit->ReplaceNodeArgument(CodeNode, 0, FirstNode);
+          IREmit->ReplaceNodeArgument(CodeNode, 1, CurrentIR.GetNode(Prev->Args[1]));
+          Op->FromNZCV = false;
+          Op->CompareSize = Prev->Size;
+        }
+      } else if (Op->Cond == CondClass::MI || Op->Cond == CondClass::PL || Op->Cond == CondClass::SLT || Op->Cond == CondClass::SGE) {
+        // x - 0 sets N to bit (Width - 1) of x and clears V.
+        Ref ValNode = CurrentIR.GetNode(Prev->Args[0]);
+        uint32_t Bit = IR::OpSizeAsBits(Prev->Size) - 1;
+        PeelBitTestSource(ValNode, Bit);
+        const bool BranchIfSet = Op->Cond == CondClass::MI || Op->Cond == CondClass::SLT;
+        FoldToBitTest(ValNode, Bit, BranchIfSet);
+      } else {
+        return;
+      }
     } else {
       return;
     }
@@ -3058,7 +3347,9 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     case OP_SBBNZCV:
     case OP_CARRYINVERT:
     case OP_AXFLAG:
-    case OP_RMIFNZCV: return true;
+    case OP_RMIFNZCV:
+    case OP_VSTRINGEQUALANY:
+    case OP_VSTRINGRANGES: return true;
     case OP_STORECONTEXT: {
       const auto* CtxOp = IROp->C<IROp_StoreContext>();
       return IsAvxHighOffset(CtxOp->Offset, IR::OpSizeAsBits(IROp->Size) / 8);
@@ -4878,7 +5169,9 @@ bool DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
     case OP_CARRYINVERT:
     case OP_RMIFNZCV:
     case OP_STORENZCV:
-    case OP_STOREAPFLG: return true;
+    case OP_STOREAPFLG:
+    case OP_VSTRINGEQUALANY:
+    case OP_VSTRINGRANGES: return true;
     default: return false;
     }
   };
@@ -6924,6 +7217,11 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
         for (const auto Target : CurrentIR.GetSwitchJumpTargets(Op)) {
           RecordUniqueEdge(Target);
         }
+      } else if (ExitOp->Op == IR::OP_EXITFUNCTION) {
+        auto* ExitFn = ExitOp->C<IR::IROp_ExitFunction>();
+        if (!ExitFn->CallReturnBlock.IsInvalid()) {
+          CFG.Get(CurrentIR, ExitFn->CallReturnBlock)->IsCallReturnBlock = true;
+        }
       }
 
       CFG.Get(Block->ID)->Node = BlockNode;
@@ -7032,11 +7330,16 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
     LowerZeroAVXHighStores(IREmit);
   }
 
+  if (!SingleBlockNoSelfEdge && APFLG && (AllCandidates & FOLD_STORE_APFLG)) {
+    CurrentIR = IREmit->ViewIR();
+    SinkStoreAPFLG(IREmit, CurrentIR, CFG);
+  }
+
   CurrentIR = IREmit->ViewIR();
   bool AnyPartialReg = false;
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
     auto* Block = BlockHeader->CW<IROp_CodeBlock>();
-    const bool HasCand = (BlockCandidates[Block->ID] & KIND_PARTIAL_REG) != 0;
+    const bool HasCand = Block->ID < BlockCandidates.size() && (BlockCandidates[Block->ID] & KIND_PARTIAL_REG) != 0;
     Block->PartialRegFlags = HasCand ? 0x81U : 0x80U;
     AnyPartialReg |= HasCand;
   }

@@ -1775,11 +1775,13 @@ private:
                     const X86Tables::DecodedOperand& Imm, bool IsAVX);
 
   void PCMPXSTRXOpImpl(OpcodeArgs, bool IsExplicit, bool IsMask, bool IsAVX);
-  Ref PCMPXSTRXSaturateExplicitLength(IR::OpSize ElementSize, IR::OpSize LengthSize, Ref RawLength);
-  Ref PCMPXSTRXEqualAny(IR::OpSize ElementSize, Ref Src1, Ref Src2, Ref Src1ValidElements, Ref Src2ValidElements);
-  Ref PCMPXSTRXRanges(IR::OpSize ElementSize, Ref Src1, Ref Src2, Ref Src1ValidElements, Ref Src2ValidElements, bool IsSigned);
-  Ref PCMPXSTRXEqualEach(IR::OpSize ElementSize, Ref Src1, Ref Src2, Ref Src1ValidElements, Ref Src2ValidElements);
-  Ref PCMPXSTRXEqualOrdered(IR::OpSize ElementSize, Ref Src1, Ref Src2, Ref Src1Length, Ref Src2Length, Ref Src1ValidElements, Ref Indices);
+  Ref PCMPXSTRXPackMask(IR::OpSize ElementSize, Ref VectorMask);
+  Ref PCMPXSTRXExpandMask(IR::OpSize ElementSize, Ref PackedMask);
+  Ref PCMPXSTRXImplicitInvalidMask(IR::OpSize ElementSize, Ref Src);
+  Ref PCMPXSTRXExplicitInvalidMask(IR::OpSize ElementSize, IR::OpSize LengthSize, Ref RawLength);
+  Ref PCMPXSTRXImplicitValidVec(IR::OpSize ElementSize, Ref Src, Ref Indices, Ref& OutFlagWord, bool& OutAllInvalid);
+  Ref PCMPXSTRXExplicitValidVec(IR::OpSize ElementSize, IR::OpSize LengthSize, Ref RawLength, Ref Indices, Ref& OutFlagWord,
+                                bool& OutAllValid, bool& OutAllInvalid);
 
   Ref PHADDSOpImpl(OpSize Size, Ref Src1, Ref Src2);
 
@@ -2330,7 +2332,12 @@ private:
     uint64_t AF {};
     if (LazyPFDirty && LazyAFDirty && IsValueConstant(WrapNode(LazyAF), &AF) && AF == 0) {
       // COMISS and friends: with AF = 0 the host needs !PF, which the producer often has.
-      _StoreAPFLG(LazyPFInv ? LazyPFInv : LazyPF, _InlineConstant(0), LazyPFInv ? 7 : 3);
+      uint64_t PF {};
+      if (!LazyPFInv && IsValueConstant(WrapNode(LazyPF), &PF)) {
+        _StoreAPFLG(_InlineConstant(PF ? 1 : 0), _InlineConstant(0), 3);
+      } else {
+        _StoreAPFLG(LazyPFInv ? LazyPFInv : LazyPF, _InlineConstant(0), LazyPFInv ? 7 : 3);
+      }
     } else {
       _StoreAPFLG(LazyPFDirty ? LazyPF : Invalid(), LazyAFDirty ? LazyAF : Invalid(), (LazyPFDirty ? 1 : 0) | (LazyAFDirty ? 2 : 0));
     }
