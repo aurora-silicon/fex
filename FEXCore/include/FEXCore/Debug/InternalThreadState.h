@@ -162,6 +162,8 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   uint64_t FastLeafGetCurrentThread {};
   uint64_t FastLeafGetCurrentProcess {};
   uint64_t FastLeafGetProcessHeap {};
+  uint64_t FastLeafMemMove {};
+  uint64_t FastLeafMemSet {};
 #endif
 
   // Shared BMI2 PDEP/PEXT dispatcher helpers for non-SVE_BitPerm hosts (placed after

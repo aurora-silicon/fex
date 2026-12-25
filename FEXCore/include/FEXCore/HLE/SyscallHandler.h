@@ -43,6 +43,8 @@ enum class Arm64ECFastLeafKind : uint8_t {
   FastGetCurrentThread,    // GetCurrentThread (verified (HANDLE)-2)
   FastGetCurrentProcess,   // GetCurrentProcess (verified (HANDLE)-1)
   FastGetProcessHeap,      // GetProcessHeap (verified TEB->Peb->ProcessHeap)
+  FastMemMove,             // memcpy/memmove (overlap-safe single-4K-page NEON/GPR fast leaf)
+  FastMemSet,              // memset (single-4K-page NEON/GPR fast leaf)
   // Not a fast leaf yet, but it may become one later in this process (registration was deferred):
   // compile the normal ExitFunctionEC path and keep the block out of the DiskCache.
   NoneUncacheable,

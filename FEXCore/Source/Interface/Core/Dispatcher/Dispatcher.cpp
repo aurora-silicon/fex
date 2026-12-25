@@ -40,7 +40,7 @@ static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuSt
   CTX->SyscallHandler->SleepThread(CTX, Frame);
 }
 
-constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 8;
+constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 10;
 
 Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
   : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
@@ -3673,6 +3673,8 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Thread->FastLeafGetCurrentThread = Arm64ECFastLeaves.FastLeafGetCurrentThread;
     Thread->FastLeafGetCurrentProcess = Arm64ECFastLeaves.FastLeafGetCurrentProcess;
     Thread->FastLeafGetProcessHeap = Arm64ECFastLeaves.FastLeafGetProcessHeap;
+    Thread->FastLeafMemMove = Arm64ECFastLeaves.FastLeafMemMove;
+    Thread->FastLeafMemSet = Arm64ECFastLeaves.FastLeafMemSet;
 #endif
 #ifdef _WIN32
     Ptrs.SuspendTrapHandler = SuspendTrapHandlerAddress;

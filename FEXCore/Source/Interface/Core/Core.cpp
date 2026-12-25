@@ -2120,6 +2120,10 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
     offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentProcess) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   constexpr size_t FastLeafGetProcessHeapOffset =
     offsetof(FEXCore::Core::InternalThreadState, FastLeafGetProcessHeap) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafMemMoveOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafMemMove) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafMemSetOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafMemSet) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   static_assert(ExitECReturnOffset % 8 == 0 && ExitECReturnOffset <= 32760, "ExitFunctionECReturn offset must fit scaled ldr immediate");
   static_assert(FastLeafTlsSetValueOffset % 8 == 0 && FastLeafTlsSetValueOffset <= 32760 && FastLeafTlsGetValueOffset % 8 == 0 &&
                   FastLeafTlsGetValueOffset <= 32760 && FastLeafGetCurrentThreadIdOffset % 8 == 0 &&
@@ -2129,6 +2133,9 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
                   FastLeafGetCurrentThreadOffset <= 32760 && FastLeafGetCurrentProcessOffset % 8 == 0 &&
                   FastLeafGetCurrentProcessOffset <= 32760 && FastLeafGetProcessHeapOffset % 8 == 0 && FastLeafGetProcessHeapOffset <= 32760,
                 "FastLeaf TEB/TLS offsets must fit scaled ldr immediate");
+  static_assert(FastLeafMemMoveOffset % 8 == 0 && FastLeafMemMoveOffset <= 32760 && FastLeafMemSetOffset % 8 == 0 &&
+                  FastLeafMemSetOffset <= 32760,
+                "FastLeafMemMove/MemSet offsets must fit scaled ldr immediate");
   constexpr size_t ExitECFusedBaseOffset =
     offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECFused) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   static_assert(ExitECFusedBaseOffset % 8 == 0 && (ExitECFusedBaseOffset + (FEXCore::ARM64EC_FUSED_ENTRY_COUNT - 1) * sizeof(uint64_t)) <= 32760,
@@ -2168,6 +2175,8 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
     .FastLeafGetCurrentThread = FastLeafGetCurrentThreadOffset,
     .FastLeafGetCurrentProcess = FastLeafGetCurrentProcessOffset,
     .FastLeafGetProcessHeap = FastLeafGetProcessHeapOffset,
+    .FastLeafMemMove = FastLeafMemMoveOffset,
+    .FastLeafMemSet = FastLeafMemSetOffset,
   };
   return CacheArm64ECNativeTrampolineWithOffsets(Frame, NativeECAddr, Offsets, &Frame->Thread->LastUncacheableNativeEC);
 }
