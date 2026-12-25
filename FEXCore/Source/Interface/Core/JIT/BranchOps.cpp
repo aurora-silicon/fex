@@ -408,13 +408,6 @@ DEF_OP(ExitFunction) {
   }
 }
 
-DEF_OP(Jump) {
-  const auto Op = IROp->C<IR::IROp_Jump>();
-
-  EnsureAFPForTarget(Op->TargetBlock);
-  PendingTargetLabel = JumpTarget(Op->TargetBlock);
-}
-
 void Arm64JITCore::EmitFloatFlags(IR::CondClass Cond, uint8_t Flags) {
   if (Flags == 1) {
     axflag();

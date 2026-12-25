@@ -559,6 +559,12 @@ struct ForwardLabel {
 struct BiDirectionalLabel {
   BackwardLabel Backward;
   ForwardLabel Forward;
+
+  void Reset() {
+    Backward.Location = nullptr;
+    Forward.FirstInst = {};
+    Forward.Insts.clear();
+  }
 };
 
 static inline void AddLocationToLabel(ForwardLabel* Label, ForwardLabel::Reference&& Location) {

@@ -113,14 +113,6 @@ DEF_OP(PatchableGuestCRC) {
   InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_CRC_MOVE, GetReg(Node), Op->Value, Op->SiteAddress, (uint8_t)Op->SiteSize);
 }
 
-DEF_OP(InlineConstant) {
-  // nop
-}
-
-DEF_OP(InlineEntrypointOffset) {
-  // nop
-}
-
 DEF_OP(CycleCounter) {
   auto Op = IROp->C<IR::IROp_CycleCounter>();
   if (CTX->HostFeatures.SupportsECV && Op->SelfSynchronizingLoads) {

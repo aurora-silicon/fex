@@ -3,6 +3,7 @@
 
 #include <FEXCore/Utils/CompilerDefs.h>
 
+#include <bit>
 #include <cstdio>
 #include <cstdint>
 #include <cstddef>
@@ -227,12 +228,23 @@ public:
   }
 
   static size_t Encode(uint8_t* dst, uint64_t data_arm, uint64_t data_rip) {
-    auto vl8_type = reinterpret_cast<vl8_enc*>(dst);
-    auto vl16_type = reinterpret_cast<vl16_enc*>(dst);
-    auto vl32_type = reinterpret_cast<vl32_enc*>(dst);
-    auto vl64_type = reinterpret_cast<vl64_enc*>(dst);
+    if constexpr (std::endian::native == std::endian::little) {
+      const uint64_t ArmOff = data_arm - 4ULL;
+      const uint64_t RipOff = data_rip - 1ULL;
+      if (((ArmOff & ~0x3CULL) | (RipOff & ~7ULL)) == 0ULL) [[likely]] {
+        *dst = static_cast<uint8_t>((ArmOff >> 2) | (RipOff << 4));
+        return sizeof(vl8_enc);
+      }
 
-    if (can_encode_vl8(data_arm, data_rip)) {
+      const uint64_t Arm16 = data_arm + 512ULL;
+      const uint64_t Rip16 = data_rip + 32ULL;
+      if (((Arm16 & ~0x3FCULL) | (Rip16 & ~0x3FULL)) == 0ULL) [[likely]] {
+        dst[0] = static_cast<uint8_t>(0x80U | (data_rip & 0x3FU));
+        dst[1] = static_cast<uint8_t>(static_cast<int64_t>(data_arm) >> vl16_arm_align_bits);
+        return sizeof(vl16_enc);
+      }
+    } else if (can_encode_vl8(data_arm, data_rip)) {
+      auto vl8_type = reinterpret_cast<vl8_enc*>(dst);
       *vl8_type = {
         .IntegerARMPC = static_cast<uint8_t>((data_arm - 1) >> vl8_arm_align_bits),
         .IntegerX86RIP = static_cast<uint8_t>(data_rip - 1),
@@ -240,6 +252,7 @@ public:
       };
       return sizeof(vl8_enc);
     } else if (can_encode_vl16(data_arm, data_rip)) {
+      auto vl16_type = reinterpret_cast<vl16_enc*>(dst);
       *vl16_type = {
         .HighBits {
           .IntegerX86RIP = static_cast<int8_t>(static_cast<int64_t>(data_rip)),
@@ -248,7 +261,10 @@ public:
         .IntegerARMPC = static_cast<int8_t>(static_cast<int64_t>(data_arm) >> vl8_arm_align_bits),
       };
       return sizeof(vl16_enc);
-    } else if (can_encode_vl32(data_arm, data_rip)) {
+    }
+
+    if (can_encode_vl32(data_arm, data_rip)) {
+      auto vl32_type = reinterpret_cast<vl32_enc*>(dst);
       *vl32_type = {
         .Type = vl32_type_header,
         .IntegerARMPC = static_cast<int32_t>(data_arm),
@@ -257,6 +273,7 @@ public:
       return sizeof(vl32_enc);
     }
 
+    auto vl64_type = reinterpret_cast<vl64_enc*>(dst);
     *vl64_type = {
       .Type = vl64_type_header,
       .IntegerARMPC = data_arm,

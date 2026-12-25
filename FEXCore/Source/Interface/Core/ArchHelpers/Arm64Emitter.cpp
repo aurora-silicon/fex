@@ -22,6 +22,7 @@
 #endif
 
 #include <array>
+#include <bit>
 #include <tuple>
 #include <utility>
 
@@ -450,13 +451,51 @@ namespace {
   // Finds a 2-instruction `orr + movk` materialization for a 64-bit constant by testing
   // whether replacing one 16-bit chunk with 0x0000, 0xFFFF, or its opposite 32-bit lane
   // chunk produces a valid 64-bit ARM64 logical bitmask immediate.
+  // Caller guarantees Value itself is not already a valid 64-bit logical immediate.
   bool FindLogicalImmPlus1Movk(uint64_t Value, uint64_t& BaseImm, int& PatchChunk) {
+    const uint16_t Parts[4] = {
+      static_cast<uint16_t>(Value),
+      static_cast<uint16_t>(Value >> 16),
+      static_cast<uint16_t>(Value >> 32),
+      static_cast<uint16_t>(Value >> 48),
+    };
+    const bool PairEq[2] = {Parts[1] == Parts[3], Parts[0] == Parts[2]};
+    // Any E=64 logical immediate has exactly 2 bit transitions on the 64-bit ring, hence <= 2
+    // internal transitions across the four 16-bit chunks. Any E<=32 immediate repeats across
+    // both 32-bit halves, so the untouched opposite pair must already match and Cand == OppPart.
+    const uint64_t IntTrans = (Value ^ (Value >> 1)) & 0x7FFF'7FFF'7FFF'7FFFULL;
+    const uint32_t t[4] = {
+      static_cast<uint32_t>(std::popcount(static_cast<uint16_t>(IntTrans))),
+      static_cast<uint32_t>(std::popcount(static_cast<uint16_t>(IntTrans >> 16))),
+      static_cast<uint32_t>(std::popcount(static_cast<uint16_t>(IntTrans >> 32))),
+      static_cast<uint32_t>(std::popcount(static_cast<uint16_t>(IntTrans >> 48))),
+    };
+    const uint32_t TotalT = t[0] + t[1] + t[2] + t[3];
+
     for (int i = 0; i < 4; ++i) {
+      const uint32_t OtherT = TotalT - t[i];
+      const bool CanE32 = PairEq[i & 1];
+      if (OtherT > 2 && !CanE32) {
+        continue;
+      }
+      const uint16_t CurPart = Parts[i];
+      const uint16_t OppPart = Parts[i ^ 2];
       const uint64_t Mask = 0xFFFFULL << (i * 16);
-      const uint16_t OppPart = static_cast<uint16_t>(Value >> ((i ^ 2) * 16));
+      const uint64_t Base = Value & ~Mask;
       const uint16_t Candidates[3] = {0x0000, 0xFFFF, OppPart};
-      for (uint16_t Cand : Candidates) {
-        const uint64_t Candidate = (Value & ~Mask) | (static_cast<uint64_t>(Cand) << (i * 16));
+      for (int c = 0; c < 3; ++c) {
+        const uint16_t Cand = Candidates[c];
+        if (Cand == CurPart) {
+          continue;
+        }
+        if (c == 2 && (Cand == 0x0000 || Cand == 0xFFFF)) {
+          continue;
+        }
+        const uint32_t CandT = (c == 2) ? t[i ^ 2] : 0U;
+        if (OtherT + CandT > 2 && !(CanE32 && Cand == OppPart)) {
+          continue;
+        }
+        const uint64_t Candidate = Base | (static_cast<uint64_t>(Cand) << (i * 16));
         if (ARMEmitter::Emitter::IsImmLogical(Candidate, 64)) {
           BaseImm = Candidate;
           PatchChunk = i;
@@ -470,10 +509,33 @@ namespace {
   // Finds a 3-instruction `orr + movk + movk` materialization for a 64-bit constant whose
   // four 16-bit chunks are all neither 0x0000 nor 0xFFFF.
   bool FindLogicalImmPlus2Movk(uint64_t Value, uint64_t& BaseImm, int& PatchChunk0, int& PatchChunk1) {
+    const uint16_t Parts[4] = {
+      static_cast<uint16_t>(Value),
+      static_cast<uint16_t>(Value >> 16),
+      static_cast<uint16_t>(Value >> 32),
+      static_cast<uint16_t>(Value >> 48),
+    };
+    const bool PairEq[2] = {Parts[1] == Parts[3], Parts[0] == Parts[2]};
+    const uint64_t IntTrans = (Value ^ (Value >> 1)) & 0x7FFF'7FFF'7FFF'7FFFULL;
+    const uint32_t t[4] = {
+      static_cast<uint32_t>(std::popcount(static_cast<uint16_t>(IntTrans))),
+      static_cast<uint32_t>(std::popcount(static_cast<uint16_t>(IntTrans >> 16))),
+      static_cast<uint32_t>(std::popcount(static_cast<uint16_t>(IntTrans >> 32))),
+      static_cast<uint32_t>(std::popcount(static_cast<uint16_t>(IntTrans >> 48))),
+    };
+    const uint32_t TotalT = t[0] + t[1] + t[2] + t[3];
+
     // 1) Try clearing or filling any pair of chunks to 0x0000 / 0xFFFF.
     for (int i = 0; i < 4; ++i) {
       const uint64_t MaskI = 0xFFFFULL << (i * 16);
       for (int j = i + 1; j < 4; ++j) {
+        const uint32_t RemT = TotalT - t[i] - t[j];
+        const bool PairedSame = (j == i + 2) && PairEq[i & 1];
+        const bool OppAreZeroOrOnes =
+          (j != i + 2) && (Parts[i ^ 2] == 0x0000 || Parts[i ^ 2] == 0xFFFF) && (Parts[j ^ 2] == 0x0000 || Parts[j ^ 2] == 0xFFFF);
+        if (RemT > 2 && !PairedSame && !OppAreZeroOrOnes) {
+          continue;
+        }
         const uint64_t MaskJ = 0xFFFFULL << (j * 16);
         const uint64_t Cleared = Value & ~(MaskI | MaskJ);
         const uint64_t Candidates[4] = {
@@ -482,7 +544,16 @@ namespace {
           Cleared | MaskI,
           Cleared | MaskJ,
         };
-        for (uint64_t Candidate : Candidates) {
+        for (int c = 0; c < 4; ++c) {
+          if (RemT > 2) {
+            if (PairedSame && c >= 2) {
+              continue;
+            }
+            if (!PairedSame && !OppAreZeroOrOnes) {
+              continue;
+            }
+          }
+          const uint64_t Candidate = Candidates[c];
           if (ARMEmitter::Emitter::IsImmLogical(Candidate, 64)) {
             BaseImm = Candidate;
             PatchChunk0 = i;
@@ -513,10 +584,9 @@ namespace {
 
     // 3) If two chunks already match a repeatable 16-bit logical pattern, replicate it and patch the other two.
     for (int a = 0; a < 4; ++a) {
-      const uint16_t PartA = static_cast<uint16_t>(Value >> (a * 16));
+      const uint16_t PartA = Parts[a];
       for (int b = a + 1; b < 4; ++b) {
-        const uint16_t PartB = static_cast<uint16_t>(Value >> (b * 16));
-        if (PartA != PartB) {
+        if (PartA != Parts[b]) {
           continue;
         }
         const uint64_t Rep = static_cast<uint64_t>(PartA) * 0x0001'0001'0001'0001ULL;
@@ -594,6 +664,16 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
   }
 
   const uint64_t EffConstant = Is64Bit ? Constant : (Constant & 0xFFFF'FFFFULL);
+  if (EffConstant <= 0xFFFFULL) [[likely]] {
+    movz(s, Reg, static_cast<uint16_t>(EffConstant), 0);
+    if (NOPPad) {
+      for (int i = 1; i < Segments; ++i) {
+        nop();
+      }
+    }
+    return;
+  }
+
   const auto [NonZero, NonOnes] = CountConstantChunks(EffConstant, UpperBound);
   int NumMoves = 0;
 

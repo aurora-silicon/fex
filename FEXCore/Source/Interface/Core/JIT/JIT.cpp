@@ -705,6 +705,24 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
 
 void Arm64JITCore::Op_NoOp(const IR::IROp_Header* IROp, IR::Ref Node) {}
 
+void Arm64JITCore::Op_InlineConstant(const IR::IROp_Header* IROp, IR::Ref Node) {}
+
+void Arm64JITCore::Op_InlineEntrypointOffset(const IR::IROp_Header* IROp, IR::Ref Node) {}
+
+void Arm64JITCore::Op_GuestOpcode(const IR::IROp_Header* IROp, IR::Ref Node) {
+  auto Op = IROp->C<IR::IROp_GuestOpcode>();
+  // metadata
+  DebugData->GuestOpcodes.push_back({static_cast<uint64_t>(Op->GuestEntryOffset), GetCursorAddress<uint8_t*>() - CodeData.BlockBegin,
+                                     Op->CarryInverted, Op->PendingState, Op->RoundingInFCW});
+}
+
+void Arm64JITCore::Op_Jump(const IR::IROp_Header* IROp, IR::Ref Node) {
+  const auto Op = IROp->C<IR::IROp_Jump>();
+
+  EnsureAFPForTarget(Op->TargetBlock);
+  PendingTargetLabel = JumpTarget(Op->TargetBlock);
+}
+
 Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread)
   : CPUBackend(*ctx, Thread)
   , Arm64Emitter(ctx)
@@ -1005,40 +1023,45 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     const uint32_t BlockCount = IR->GetHeader()->BlockCount;
-    BlockOrder.assign(BlockCount, ~0U);
-    IsBackEdgeTarget.assign(BlockCount, 0);
+    if (BlockCount == 1) {
+      BlockOrder.assign(1, 0);
+      IsBackEdgeTarget.assign(1, 0);
+    } else {
+      BlockOrder.assign(BlockCount, ~0U);
+      IsBackEdgeTarget.assign(BlockCount, 0);
 
-    uint32_t Order = 0;
-    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
-      BlockOrder[BlockIROp->ID] = Order++;
-    }
+      uint32_t Order = 0;
+      for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+        auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+        BlockOrder[BlockIROp->ID] = Order++;
+      }
 
-    auto MarkIfBackEdge = [&](IR::OrderedNodeWrapper DstWrapper, uint32_t SrcOrder) {
-      auto DstBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(DstWrapper);
-      if (BlockOrder[DstBlock->ID] <= SrcOrder) {
-        IsBackEdgeTarget[DstBlock->ID] = 1;
-      }
-    };
+      auto MarkIfBackEdge = [&](IR::OrderedNodeWrapper DstWrapper, uint32_t SrcOrder) {
+        auto DstBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(DstWrapper);
+        if (BlockOrder[DstBlock->ID] <= SrcOrder) {
+          IsBackEdgeTarget[DstBlock->ID] = 1;
+        }
+      };
 
-    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
-      const uint32_t SrcOrder = BlockOrder[BlockIROp->ID];
-      if (BlockIROp->Last == BlockIROp->Begin) {
-        continue;
-      }
-      auto CodeLast = IR->at(BlockIROp->Last);
-      auto [LastNode, LastOp] = CodeLast();
-      if (LastOp->Op == IR::OP_ENDBLOCK) {
-        --CodeLast;
-      }
-      auto [ExitNode, ExitOp] = CodeLast();
-      if (ExitOp->Op == IR::OP_JUMP) {
-        MarkIfBackEdge(ExitOp->C<IR::IROp_Jump>()->TargetBlock, SrcOrder);
-      } else if (ExitOp->Op == IR::OP_CONDJUMP) {
-        auto CondJumpOp = ExitOp->C<IR::IROp_CondJump>();
-        MarkIfBackEdge(CondJumpOp->TrueBlock, SrcOrder);
-        MarkIfBackEdge(CondJumpOp->FalseBlock, SrcOrder);
+      for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+        auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+        const uint32_t SrcOrder = BlockOrder[BlockIROp->ID];
+        if (BlockIROp->Last == BlockIROp->Begin) {
+          continue;
+        }
+        auto CodeLast = IR->at(BlockIROp->Last);
+        auto [LastNode, LastOp] = CodeLast();
+        if (LastOp->Op == IR::OP_ENDBLOCK) {
+          --CodeLast;
+        }
+        auto [ExitNode, ExitOp] = CodeLast();
+        if (ExitOp->Op == IR::OP_JUMP) {
+          MarkIfBackEdge(ExitOp->C<IR::IROp_Jump>()->TargetBlock, SrcOrder);
+        } else if (ExitOp->Op == IR::OP_CONDJUMP) {
+          auto CondJumpOp = ExitOp->C<IR::IROp_CondJump>();
+          MarkIfBackEdge(CondJumpOp->TrueBlock, SrcOrder);
+          MarkIfBackEdge(CondJumpOp->FalseBlock, SrcOrder);
+        }
       }
     }
 
@@ -1078,9 +1101,22 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   uint32_t SSACount = IR->GetSSACount();
   const uint32_t BlockCount = IR->GetHeader()->BlockCount;
-  JumpTargets.assign(BlockCount, {});
-  CallReturnTargets.assign(BlockCount > 1 ? BlockCount : 0, {});
-  OnlyBlockReturnTarget = {};
+  if (JumpTargets.size() < BlockCount) {
+    JumpTargets.resize(BlockCount);
+  }
+  for (uint32_t i = 0; i < BlockCount; ++i) {
+    JumpTargets[i].Reset();
+  }
+  HasMultipleBlocks = BlockCount > 1;
+  if (HasMultipleBlocks) {
+    if (CallReturnTargets.size() < BlockCount) {
+      CallReturnTargets.resize(BlockCount);
+    }
+    for (uint32_t i = 0; i < BlockCount; ++i) {
+      CallReturnTargets[i].Reset();
+    }
+  }
+  OnlyBlockReturnTarget.Reset();
   PendingJumpThunks.clear();
   PendingAFPColdStubs.clear();
 #ifdef ARCHITECTURE_arm64ec
@@ -1211,7 +1247,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         const bool WillEmitEntryPoint = CheckTF || SpillSlots != 0;
 #endif
 
-        auto* ReturnTarget = CallReturnTargets.empty() ? &OnlyBlockReturnTarget : &CallReturnTargets[BlockIROp->ID];
+        auto* ReturnTarget = HasMultipleBlocks ? &CallReturnTargets[BlockIROp->ID] : &OnlyBlockReturnTarget;
         if (PendingTargetLabel) {
           // If there is a fallthrough branch to this block, skip over the entrypoint code
           // (no branch needed when EmitEntryPoint emits 0 bytes).
@@ -1287,7 +1323,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       }
     }
 
-    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+    const uintptr_t ListBase = IR->GetListData();
+    const uintptr_t DataBase = IR->GetData();
+    for (IR::OrderedNodeWrapper CurWrap = BlockIROp->Begin; !CurWrap.IsInvalid();) {
+      IR::Ref CodeNode = CurWrap.GetNode(ListBase);
+      CurWrap = CodeNode->Header.Next;
+      const auto* IROp = CodeNode->Op(DataBase);
       switch (IROp->Op) {
 #define REGISTER_OP(op, x) \
   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
