@@ -340,3 +340,55 @@ TEST_CASE("OpDispatchBuilder - CachedIndexedNamedVectorConstants flat cache key 
 
   D->DelayedDisownBuffer();
 }
+
+
+TEST_CASE("GenerateIR advances past missing LOCK handler on second instruction", "[OpDispatch]") {
+  OpDispatchTestEnv Env;
+  auto* CTXImpl = static_cast<FEXCore::Context::ContextImpl*>(Env.CTX.get());
+  const uint64_t Base = reinterpret_cast<uint64_t>(Env.CodeBuf);
+
+  // Case 1: nop; lock cmp dword [rax], 0; nop; ret
+  {
+    const uint8_t Code[] = {0x90, 0xF0, 0x83, 0x38, 0x00, 0x90, 0xC3};
+    std::memcpy(Env.CodeBuf, Code, sizeof(Code));
+    Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, Base, 0);
+    auto Res = CTXImpl->GenerateIR(Env.Thread, Base, false, 0);
+    REQUIRE(Res.IRView.has_value());
+    CHECK(Res.TotalInstructions == 2);
+    CHECK(Res.TotalInstructionsLength == 5);
+
+    // Verify the early-exit target advances past `lock cmp` (offset 5), not back to offset 1.
+    bool FoundExitOffset5 = false;
+    for (auto [BlockNode, BlockHeader] : Res.IRView->GetBlocks()) {
+      for (auto [CodeNode, IROp] : Res.IRView->GetCode(BlockNode)) {
+        if (IROp->Op == FEXCore::IR::OP_INLINEENTRYPOINTOFFSET) {
+          auto* OffsetOp = IROp->C<FEXCore::IR::IROp_InlineEntrypointOffset>();
+          if (OffsetOp->Offset == 5) {
+            FoundExitOffset5 = true;
+          }
+        }
+      }
+    }
+    CHECK(FoundExitOffset5);
+
+    Env.Thread->OpDispatcher->DelayedDisownBuffer();
+    Env.Thread->FrontendDecoder->ValidateDisownedOrFree();
+    Env.Thread->OpDispatcher->ValidateDisownedOrFree();
+  }
+
+  // Case 2: lock cmp dword [rax], 0; ret as the first instruction of a block
+  {
+    const uint64_t RIP2 = Base + 64;
+    const uint8_t Code[] = {0xF0, 0x83, 0x38, 0x00, 0xC3};
+    std::memcpy(Env.CodeBuf + 64, Code, sizeof(Code));
+    Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, RIP2, 0);
+    auto Res = CTXImpl->GenerateIR(Env.Thread, RIP2, false, 0);
+    REQUIRE(Res.IRView.has_value());
+    CHECK(Res.TotalInstructions == 1);
+    CHECK(Res.TotalInstructionsLength == 4);
+
+    Env.Thread->OpDispatcher->DelayedDisownBuffer();
+    Env.Thread->FrontendDecoder->ValidateDisownedOrFree();
+    Env.Thread->OpDispatcher->ValidateDisownedOrFree();
+  }
+}

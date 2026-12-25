@@ -1046,6 +1046,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               } else {
                 if (!OpDisp->HadDecodeFailure()) {
                   LogMan::Msg::EFmt("Missing LOCK HANDLER at 0x{:x}{{'{}'}}", InstAddress, TableInfo->Name ?: "UND");
+                  const uint8_t InstSize = DecodedInfo->InstSize;
+                  BlockInstructionsLength += InstSize;
+                  TotalInstructionsLength += InstSize;
+                  ++TotalInstructions;
                 }
                 HadDispatchError = true;
               }
