@@ -2113,6 +2113,7 @@ void ContextImpl::AddForceTSOInformation(const IntervalList<uint64_t>& ValidRang
 #endif
   ForceTSOValidRanges.Insert(ValidRanges);
   ForceTSOInstructions.merge(std::move(Instructions));
+  HasForceTSOInfo.store(!ForceTSOValidRanges.Empty() || !ForceTSOInstructions.empty(), std::memory_order_relaxed);
 }
 
 void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
@@ -2122,6 +2123,7 @@ void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
 
   ForceTSOValidRanges.Remove({Address, Address + Size});
   ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
+  HasForceTSOInfo.store(!ForceTSOValidRanges.Empty() || !ForceTSOInstructions.empty(), std::memory_order_relaxed);
 }
 
 void ContextImpl::MarkMonoBackpatcherBlock(uint64_t BlockEntry) {

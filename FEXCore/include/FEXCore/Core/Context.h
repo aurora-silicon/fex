@@ -263,6 +263,12 @@ public:
 
   FEX_DEFAULT_VISIBILITY virtual void RemoveForceTSOInformation(uint64_t Address, uint64_t Size) = 0;
 
+  /**
+   * @brief Whether any AddForceTSOInformation is left to remove. Needs no lock, so that unmapping memory needn't stop all compiling
+   * threads when there is nothing to remove.
+   */
+  FEX_DEFAULT_VISIBILITY virtual bool HasForceTSOInformation() const = 0;
+
   FEX_DEFAULT_VISIBILITY virtual void MarkMonoDetected() = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void MarkMonoBackpatcherBlock(uint64_t BlockEntry) = 0;

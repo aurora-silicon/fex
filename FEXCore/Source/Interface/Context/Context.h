@@ -277,6 +277,10 @@ public:
 
   void RemoveForceTSOInformation(uint64_t Address, uint64_t Size) override;
 
+  bool HasForceTSOInformation() const override {
+    return HasForceTSOInfo.load(std::memory_order_relaxed);
+  }
+
   void MarkMonoDetected() override {
     MonoDetected = true;
   }
@@ -615,6 +619,7 @@ private:
   fextl::unordered_map<uint64_t, CustomIRHandlerEntry> CustomIRHandlers;
   IntervalList<uint64_t> ForceTSOValidRanges; // The ranges for which ForceTSOInstructions has populated data
   fextl::set<uint64_t> ForceTSOInstructions;
+  std::atomic<bool> HasForceTSOInfo {}; // Whether either of the two has data. Written with CodeInvalidationMutex held.
 
   bool MonoDetected = false;
   std::atomic<uint64_t> MonoBackpatcherBlock;

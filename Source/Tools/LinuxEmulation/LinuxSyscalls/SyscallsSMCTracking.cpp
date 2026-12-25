@@ -887,6 +887,19 @@ int SyscallHandler::HostProtection(int prot) {
   return (prot & PROT_EXEC) ? (prot | PROT_READ) : prot;
 }
 
+bool SyscallHandler::IsAnyDecodable(uint64_t Base, uint64_t Length) const {
+  for (auto It = VMATracking.VMAs.lower_bound(Base + Length); It != VMATracking.VMAs.begin();) {
+    --It;
+    if (It->first + It->second.Length <= Base) {
+      break;
+    }
+    if (IsDecodable(It->second.Prot)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState* Thread, void* addr, size_t length, int prot, int flags,
                                 int fd, off_t offset) {
   LOGMAN_THROW_A_FMT(Is64Bit || (length >> 32) == 0, "values must fit to 32 bits");
@@ -898,6 +911,9 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
 
   std::optional<FEXCore::ExecutableFileSectionInfo> CachedSection;
   bool PendingResourceDeletion;
+  // Mapping data needs no invalidation unless it replaces code (see IsDecodable). Invalidation stops all compiling threads, and
+  // guest allocators map and unmap data all the time.
+  bool Invalidate = EnableCodeCaching || IsDecodable(VMATracking::VMAProt::fromProt(prot));
 
   {
     // NOTE: Frontend calls this with a nullptr Thread during initialization, but
@@ -919,12 +935,15 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
       }
     }
 
+    // Look at the mappings that this one replaces before their tracking is gone.
+    Invalidate = Invalidate || IsAnyDecodable(Result, Size);
+
     LateMetadata = TrackMmap(Thread, Result, length, prot, flags, fd, offset, CachedSection);
     ProtectNewWritableAliases(Thread, Result, Size);
     PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
   }
 
-  InvalidateCodeRangeIfNecessary(Thread, Result, Size, PendingResourceDeletion);
+  InvalidateCodeRangeIfNecessary(Thread, Result, Invalidate ? Size : 0, PendingResourceDeletion);
 
   if (LateMetadata) {
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
@@ -946,6 +965,7 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
   uint64_t Result;
   const uint64_t Size = FEXCore::Utils::AlignUpSMCPageSize(length, GetSMCPageSize());
   bool PendingResourceDeletion;
+  bool Invalidate;
 
   {
     // Frontend calls this with nullptr Thread during initialization.
@@ -969,12 +989,15 @@ uint64_t SyscallHandler::GuestMunmap(bool Is64Bit, FEXCore::Core::InternalThread
         return Result;
       }
     }
+    // Code can only have come from pages that could be decoded until now, as in GuestMmap.
+    Invalidate = EnableCodeCaching || IsAnyDecodable(reinterpret_cast<uint64_t>(addr), Size);
     TrackMunmap(Thread, addr, length);
     PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
   }
-  InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), Size, PendingResourceDeletion);
+  InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), Invalidate ? Size : 0, PendingResourceDeletion);
 
-  if (length) {
+  // The information in this range, if any, was added by an mmap that the guest has seen return.
+  if (length && CTX->HasForceTSOInformation()) {
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), Thread);
     CTX->RemoveForceTSOInformation(reinterpret_cast<uint64_t>(addr), length);
   }
@@ -989,6 +1012,8 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
   const size_t SMCPageSize = GetSMCPageSize();
   const uint64_t AlignedOldSize = FEXCore::Utils::AlignUpSMCPageSize(old_size, SMCPageSize);
   const uint64_t AlignedNewSize = FEXCore::Utils::AlignUpSMCPageSize(new_size, SMCPageSize);
+  bool InvalidateOld;
+  bool InvalidateNew;
 
   {
     auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
@@ -1003,11 +1028,16 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
         return Result;
       }
     }
+    // The pages at the new address have the protection of the old ones. An old size of zero mirrors the page at the old address.
+    InvalidateOld =
+      EnableCodeCaching || IsAnyDecodable(reinterpret_cast<uint64_t>(old_address), std::max<uint64_t>(AlignedOldSize, SMCPageSize));
+    InvalidateNew = InvalidateOld || IsAnyDecodable(Result, AlignedNewSize);
     TrackMremap(Thread, reinterpret_cast<uint64_t>(old_address), old_size, new_size, flags, Result);
     ProtectNewWritableAliases(Thread, Result, AlignedNewSize);
   }
 
-  InvalidateCodeRangeIfNecessaryOnRemap(Thread, reinterpret_cast<uint64_t>(old_address), Result, AlignedOldSize, AlignedNewSize);
+  InvalidateCodeRangeIfNecessaryOnRemap(Thread, reinterpret_cast<uint64_t>(old_address), Result, InvalidateOld ? AlignedOldSize : 0,
+                                        InvalidateNew ? AlignedNewSize : 0);
   return Result;
 }
 
@@ -1326,15 +1356,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
   const auto Base = reinterpret_cast<uint64_t>(addr);
   const int HostProt = HostProtection(prot);
 
-  // The decoder reads guest code only from pages QueryGuestExecutableRange allows. A block covering any other page depends on
-  // that page only being unable to run: an entry there raises SIGSEGV, and an instruction stops before it. So invalidation
-  // changes nothing unless a page in the range could be decoded before or after this mprotect. Cached code is loaded per
-  // file section, without that check.
-  const bool ReadImpliesExec = ReadImpliesExecPersona;
-  const auto Decodable = [ReadImpliesExec](VMATracking::VMAProt Prot) {
-    return Prot.Executable || (ReadImpliesExec && Prot.Readable);
-  };
-  bool Invalidate = EnableCodeCaching || Decodable(VMATracking::VMAProt::fromProt(prot));
+  bool Invalidate = EnableCodeCaching || IsDecodable(VMATracking::VMAProt::fromProt(prot));
 
   int Err = 0;
   uint64_t ChangedLen = 0;
@@ -1359,7 +1381,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
         const bool ThreadReadImpliesExec =
           Thread && (FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->persona & READ_IMPLIES_EXEC);
         const uint64_t ChangedEnd =
-          FindPartialMprotectChangedEnd(VMATracking, Base, End, TrackedEnd, HostProt, Err, ThreadReadImpliesExec, ReadImpliesExec);
+          FindPartialMprotectChangedEnd(VMATracking, Base, End, TrackedEnd, HostProt, Err, ThreadReadImpliesExec, ReadImpliesExecPersona);
         ChangedLen = ChangedEnd - Base;
       }
     }
@@ -1368,13 +1390,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
       return Err ? -Err : 0;
     }
 
-    for (auto It = VMATracking.VMAs.lower_bound(Base + ChangedLen); !Invalidate && It != VMATracking.VMAs.begin();) {
-      --It;
-      if (It->first + It->second.Length <= Base) {
-        break;
-      }
-      Invalidate = Decodable(It->second.Prot);
-    }
+    Invalidate = Invalidate || IsAnyDecodable(Base, ChangedLen);
 
     TrackMprotect(Thread, addr, ChangedLen, prot);
     if (prot & PROT_WRITE) {

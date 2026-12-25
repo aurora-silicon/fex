@@ -3646,6 +3646,10 @@ IR::OpSize OpDispatchBuilder::GetStringOpSize(X86Tables::DecodedOp Op) const {
   return !Is64BitMode || (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE) ? OpSize::i32Bit : OpSize::i64Bit;
 }
 
+void OpDispatchBuilder::SkipStringElements(uint32_t GPR, Ref Address, Ref Elements, OpSize Size) {
+  StoreGPRRegister(GPR, _AddShift(GetGPROpSize(), Address, Elements, ShiftType::LSL, FEXCore::ilog2(IR::OpSizeToSize(Size))));
+}
+
 void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
   if (!Is64BitMode && (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) {
     LogMan::Msg::EFmt("CMPSOp: Address size override (0x67) not supported in 32-bit mode (OP: 0x{:04X}).", Op->OP);
@@ -3703,12 +3707,38 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
     ForeachDirection([this, Op, Size, AddrSize, REPE](int32_t PtrDir) {
       IRPair<IROp_CondJump> InnerJump;
       auto JumpIntoLoop = Jump();
+      Ref SkipBlock {};
+      IRPair<IROp_Jump> JumpFromSkip;
+
+      // Vector loads have no order between elements without hardware TSO.
+      // With a smaller address size and a segment base, the address can wrap around in the middle of a page.
+      if (PtrDir > 0 && !IsTSOEnabled(RegClass::GPR) && AddrSize == GetGPROpSize()) {
+        // Runs after an element that did not end the loop, so strings that differ in the first element do not pay for it.
+        SkipBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
+        SetCurrentCodeBlock(SkipBlock);
+        StartNewBlock();
+
+        Ref Src_RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
+        Ref Src_RDI = LoadGPRRegister(X86State::REG_RDI, AddrSize);
+        Ref Dest_RSI = AppendSegmentOffset(Src_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+        Ref Dest_RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+
+        Ref Counter = LoadGPRRegister(X86State::REG_RCX);
+        Ref Skip = _StringSkip(Size, Dest_RSI, Dest_RDI, Invalid(), Counter, !REPE);
+        StoreGPRRegister(X86State::REG_RCX, Sub(OpSize::i64Bit, Counter, Skip));
+        SkipStringElements(X86State::REG_RSI, Src_RSI, Skip, Size);
+        SkipStringElements(X86State::REG_RDI, Src_RDI, Skip, Size);
+        JumpFromSkip = Jump();
+      }
 
       // Setup for the loop
       auto LoopHeader = CreateNewCodeBlockAfter(GetCurrentBlock());
       SetCurrentCodeBlock(LoopHeader);
       StartNewBlock();
       SetJumpTarget(JumpIntoLoop, LoopHeader);
+      if (SkipBlock) {
+        SetJumpTarget(JumpFromSkip, LoopHeader);
+      }
 
       // Working loop
       {
@@ -3764,7 +3794,7 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
         InnerJump = CondJumpNZCV(REPE ? CondClass::EQ : CondClass::NEQ);
 
         // Jump back to the start if we have more work to do
-        SetTrueJumpTarget(InnerJump, LoopHeader);
+        SetTrueJumpTarget(InnerJump, SkipBlock ? SkipBlock : LoopHeader);
       }
 
       // Make sure to start a new block after ending this one
@@ -3928,11 +3958,23 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
 
     ForeachDirection([this, Op, Size, AddrSize](int32_t Dir) {
       bool REPE = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX;
+      // Vector loads have no order between elements without hardware TSO.
+      // With a smaller address size and a segment base, the address can wrap around in the middle of a page.
+      const bool CanSkip = Dir > 0 && !IsTSOEnabled(RegClass::GPR) && AddrSize == GetGPROpSize();
 
-      auto JumpStart = Jump();
+      IRPair<IROp_Jump> JumpStart;
+      IRPair<IROp_CondJump> EntryJump;
+      if (CanSkip) {
+        // The first element goes around the skip, so strings that end there do not pay for it.
+        EntryJump = CondJump(LoadGPRRegister(X86State::REG_RCX), CondClass::EQ);
+      } else {
+        JumpStart = Jump();
+      }
       // Make sure to start a new block after ending this one
       auto LoopStart = CreateNewCodeBlockAfter(GetCurrentBlock());
-      SetJumpTarget(JumpStart, LoopStart);
+      if (!CanSkip) {
+        SetJumpTarget(JumpStart, LoopStart);
+      }
       SetCurrentCodeBlock(LoopStart);
       StartNewBlock();
 
@@ -3944,8 +3986,29 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
       auto CondJump_ = CondJump(Counter, CondClass::EQ);
       IRPair<IROp_CondJump> InternalCondJump;
 
-      auto LoopTail = CreateNewCodeBlockAfter(LoopStart);
-      SetFalseJumpTarget(CondJump_, LoopTail);
+      IRPair<IROp_Jump> SkipJump;
+      if (CanSkip) {
+        auto SkipBlock = CreateNewCodeBlockAfter(LoopStart);
+        SetFalseJumpTarget(CondJump_, SkipBlock);
+        SetCurrentCodeBlock(SkipBlock);
+        StartNewBlock();
+
+        Ref Src_RDI = LoadGPRRegister(X86State::REG_RDI, AddrSize);
+        Ref Dest_RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+        Ref SkipCounter = LoadGPRRegister(X86State::REG_RCX);
+        Ref Skip = _StringSkip(Size, Dest_RDI, Invalid(), LoadGPRRegister(X86State::REG_RAX, Size, 0, true), SkipCounter, !REPE);
+        StoreGPRRegister(X86State::REG_RCX, Sub(OpSize::i64Bit, SkipCounter, Skip));
+        SkipStringElements(X86State::REG_RDI, Src_RDI, Skip, Size);
+        SkipJump = Jump();
+      }
+
+      auto LoopTail = CreateNewCodeBlockAfter(GetCurrentBlock());
+      if (CanSkip) {
+        SetJumpTarget(SkipJump, LoopTail);
+        SetFalseJumpTarget(EntryJump, LoopTail);
+      } else {
+        SetFalseJumpTarget(CondJump_, LoopTail);
+      }
       SetCurrentCodeBlock(LoopTail);
       StartNewBlock();
 
@@ -3955,6 +4018,7 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
         Ref Dest_RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
 
         auto Src1 = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
+
         auto Src2 = _LoadMemGPRAutoTSO(Size, Dest_RDI, Size);
 
         CalculateFlags_SUB(OpSizeFromSrc(Op), Src1, Src2);
@@ -3988,6 +4052,9 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
       // Make sure to start a new block after ending this one
       auto LoopEnd = CreateNewCodeBlockAfter(LoopTail);
       SetTrueJumpTarget(CondJump_, LoopEnd);
+      if (CanSkip) {
+        SetTrueJumpTarget(EntryJump, LoopEnd);
+      }
 
       SetFalseJumpTarget(InternalCondJump, LoopEnd);
 

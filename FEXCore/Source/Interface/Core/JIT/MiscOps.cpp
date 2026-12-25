@@ -255,6 +255,31 @@ DEF_OP(ProcessorID) {
     ERROR_AND_DIE_FMT("Unsupported");
   }
 #else
+  ARMEmitter::ForwardLabel UseSyscall;
+  ARMEmitter::ForwardLabel Done;
+
+  // The kernel updates cpu_id and node_id in the thread's rseq area before it returns to user space on another CPU, so they are as
+  // recent as what getcpu returns. The guest can't tell the difference, and RDTSCP is common in timers.
+  // The offset comes from the state and not from a constant because cached code may run with another libc.
+  constexpr uint32_t RseqCPUID = 4;
+  constexpr uint32_t RseqNodeID = 20;
+  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.RseqOffset));
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &UseSyscall);
+  mrs(TMP2, ARMEmitter::SystemRegister::TPIDR_EL0);
+  add(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+  ldr(TMP2.W(), TMP1, RseqCPUID);
+  ldr(TMP3.W(), TMP1, RseqNodeID);
+  ldr(TMP1.W(), TMP1, RseqCPUID);
+  // Negative in a thread for which registration failed.
+  (void)tbnz(TMP2, 31, &UseSyscall);
+  // If the thread moved between the loads, CPU and node might not belong together.
+  sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+  (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &UseSyscall);
+  // uint32_t Res = (node << 12) | cpu;
+  orr(ARMEmitter::Size::i64Bit, GetReg(Node), TMP2, TMP3, ARMEmitter::ShiftType::LSL, 12);
+  (void)b(&Done);
+
+  (void)Bind(&UseSyscall);
   // We always need to spill x8 since we can't know if it is live at this SSA location
   uint32_t SpillMask = 1U << 8;
 
@@ -319,6 +344,7 @@ DEF_OP(ProcessorID) {
   // CPU is in w0
   // Node is in w1
   orr(ARMEmitter::Size::i64Bit, GetReg(Node), ARMEmitter::Reg::r0, ARMEmitter::Reg::r1, ARMEmitter::ShiftType::LSL, 12);
+  (void)Bind(&Done);
 #endif
 }
 

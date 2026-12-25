@@ -776,7 +776,7 @@
         "Desc": ["Duplicates behaviour of x86 STOS repeat",
                  "Returns the final address that gets generated without the prefix appended."
                 ],
-        "Inline": ["", "", "Zero", "", "Any"],
+        "Inline": ["", "", "Zero", "Any", "Any"],
         "HasSideEffects": true,
         "CodeMayChange": true,
         "DestSize": "OpSize::i64Bit"
@@ -786,9 +786,19 @@
         "Desc": ["Duplicates behaviour of x86 MOVS repeat",
                  "Returns the final addresses after they have been incremented or decremented"
                 ],
-        "Inline": ["", "", "", "Any"],
+        "Inline": ["", "", "Any", "Any"],
         "HasSideEffects": true,
         "CodeMayChange": true,
+        "DestSize": "OpSize::i64Bit"
+      },
+      "GPR = StringSkip OpSize:$Size, GPR:$Addr1, GPR:$Addr2, GPR:$Value, GPR:$Count, i1:$StopOnEqual": {
+        "CanFault": true,
+        "Desc": ["Returns how many elements a forward x86 SCAS or CMPS repeat can skip, because they do not end the loop",
+                 "Compares [Addr1] with [Addr2], or with Value if Addr2 is invalid",
+                 "Never skips the last element, so the loop always has an element left to set the flags with",
+                 "May return less than possible, even zero. Count must not be zero"
+                ],
+        "HasSideEffects": true,
         "DestSize": "OpSize::i64Bit"
       },
       "CacheLineClear GPR:$Addr, i1:$Serialize": {

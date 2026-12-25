@@ -236,6 +236,7 @@ private:
   FEXCore::ArchHelpers::Arm64::UnalignedHandlerType UnalignedHandlerType {FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier};
 
   std::array<SignalHandler, MAX_SIGNALS + 1> HostHandlers {};
+  std::atomic<uint64_t> RequiredSignals {}; // The Required flag of each signal, where bit 0 is signal 1
 
   FEX::VDSO::VDSOEntrypoints VDSOPointers {};
 
@@ -375,6 +376,9 @@ private:
   uint64_t GetDeferredSignalsMask(const FEX::HLE::ThreadStateObject* ThreadObject) const;
   bool HasDeliverableDeferredSignal(const FEX::HLE::ThreadStateObject* ThreadObject) const;
   bool IsSyscallFinished(const FEXCore::Core::InternalThreadState* Thread, uint64_t PC) const;
+
+  // Runs the guest handlers of queued signals that the guest does not block. Not in a signal-deferring section or with SIGSEGV masked.
+  void DeliverDeferredSignals(FEX::HLE::ThreadStateObject* Thread) const;
 };
 
 fextl::unique_ptr<FEX::HLE::SignalDelegator>

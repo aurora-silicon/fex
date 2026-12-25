@@ -265,8 +265,19 @@ public:
   void TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
   void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
 
+  // The decoder reads guest code only from pages QueryGuestExecutableRange allows. A block covering any other page depends on
+  // that page only being unable to run: an entry there raises SIGSEGV, and an instruction stops before it. So changing a mapping
+  // needs no invalidation unless a page in the range could be decoded before or after the change. Cached code is loaded per file
+  // section, without that check, so EnableCodeCaching always invalidates.
+  bool IsDecodable(VMATracking::VMAProt Prot) const {
+    return Prot.Executable || (ReadImpliesExecPersona && Prot.Readable);
+  }
+  // Whether any tracked page in the range can be decoded. Call with VMATracking.Mutex held.
+  bool IsAnyDecodable(uint64_t Base, uint64_t Length) const;
+
+  // A Length of 0 only flushes the pending resource deletions.
   void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length, bool CheckPendingVMAResources) {
-    if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
+    if (Length != 0 && SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
       TM.InvalidateGuestCodeRange(Thread, Base, Length);
     }
     if (CheckPendingVMAResources && Thread) {
@@ -275,25 +286,28 @@ public:
     }
   }
 
+  // A size of 0 means that no page on that side was or is decodable.
   void InvalidateCodeRangeIfNecessaryOnRemap(FEXCore::Core::InternalThreadState* Thread, uint64_t OldAddress, uint64_t NewAddress,
                                              size_t OldSize, size_t NewSize) {
-    if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
-      if (OldAddress != NewAddress) {
-        TM.InvalidateGuestCodeRanges(Thread, [&](auto&& Invalidate) {
-          if (OldSize != 0) {
-            // This also handles the MREMAP_DONTUNMAP case
-            Invalidate(OldAddress, OldSize);
-          }
-          // MREMAP_FIXED replaces what was there, which can have been code.
-          Invalidate(NewAddress, NewSize);
-        });
-      } else {
-        // If mapping shrunk, flush the unmapped region
-        if (OldSize > NewSize) {
-          TM.InvalidateGuestCodeRange(Thread, OldAddress + NewSize, OldSize - NewSize);
-        }
-      }
+    if (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE || (OldSize == NewSize && (OldSize == 0 || OldAddress == NewAddress))) {
+      return;
     }
+    TM.InvalidateGuestCodeRanges(Thread, [&](auto&& Invalidate) {
+      if (OldAddress != NewAddress) {
+        // This also handles the MREMAP_DONTUNMAP case
+        if (OldSize != 0) {
+          Invalidate(OldAddress, OldSize);
+        }
+        // MREMAP_FIXED replaces what was mapped at the new address, which may have been code.
+        if (NewSize != 0) {
+          Invalidate(NewAddress, NewSize);
+        }
+      } else {
+        // The pages that a shrunk mapping lost, or those that a grown one gained: an entry there raised SIGSEGV until now.
+        const auto [Smaller, Larger] = std::minmax(OldSize, NewSize);
+        Invalidate(OldAddress + Smaller, Larger - Smaller);
+      }
+    });
   }
 
 

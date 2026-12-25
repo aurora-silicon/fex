@@ -47,7 +47,7 @@
         "addss xmm0, xmm1"
       ],
       "ExpectedArm64ASM": [
-        "ldrb w0, [x28, #3616]",
+        "ldrb w0, [x28, #3632]",
         "cbz w0, #+0x10",
         "fadd s16, s16, s17"
       ]
@@ -59,7 +59,7 @@
         "minss xmm0, xmm1"
       ],
       "ExpectedArm64ASM": [
-        "ldrb w0, [x28, #3616]",
+        "ldrb w0, [x28, #3632]",
         "cbz w0, #+0x10",
         "fmin s16, s16, s17"
       ]
@@ -71,7 +71,7 @@
         "rcpss xmm0, xmm1"
       ],
       "ExpectedArm64ASM": [
-        "ldrb w0, [x28, #3616]",
+        "ldrb w0, [x28, #3632]",
         "cbz w0, #+0x10",
         "frecpe s16, s17"
       ]
@@ -83,7 +83,7 @@
         "ucomiss xmm0, xmm1"
       ],
       "ExpectedArm64ASM": [
-        "ldrb w0, [x28, #3616]",
+        "ldrb w0, [x28, #3632]",
         "cbz w0, #+0x1c",
         "fcmp s16, s17",
         "cset x26, vc",
@@ -98,7 +98,7 @@
         "vfmadd231ss xmm0, xmm1, xmm2"
       ],
       "ExpectedArm64ASM": [
-        "ldrb w0, [x28, #3616]",
+        "ldrb w0, [x28, #3632]",
         "cbz w0, #+0x14",
         "fmadd s16, s17, s18, s16",
         "stp xzr, xzr, [x28, #192]"
@@ -113,7 +113,7 @@
         "minss xmm0, xmm3"
       ],
       "ExpectedArm64ASM": [
-        "ldrb w0, [x28, #3616]",
+        "ldrb w0, [x28, #3632]",
         "cbz w0, #+0x18",
         "fadd s16, s16, s17",
         "fmul s16, s16, s18",
@@ -128,7 +128,7 @@
         "vmulps xmm0, xmm2, xmm0"
       ],
       "ExpectedArm64ASM": [
-        "ldrb w0, [x28, #3616]",
+        "ldrb w0, [x28, #3632]",
         "cbz w0, #+0x14",
         "fmul v16.4s, v18.4s, v17.s[1]",
         "stp xzr, xzr, [x28, #192]"
@@ -142,7 +142,7 @@
         "vfmadd213ps xmm2, xmm5, xmm3"
       ],
       "ExpectedArm64ASM": [
-        "ldrb w0, [x28, #3616]",
+        "ldrb w0, [x28, #3632]",
         "cbz w0, #+0x18",
         "mov v18.16b, v19.16b",
         "fmla v18.4s, v21.4s, v17.s[3]",
