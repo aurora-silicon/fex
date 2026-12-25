@@ -1260,11 +1260,16 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
 }
 
 bool Decoder::TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall,
-                                  bool WantsDataMasks, bool BlockForceFullSMC, DecodedBlocks& Block) {
+                                  bool BlockForceFullSMC, DecodedBlocks& Block) {
   // Lower 64-bit LLVM/GCC retpoline thunks (`[endbr64;] call +disp; ...; mov [rsp], reg64; ret`)
   // to native indirect CALL/JMP (`ff /2` or `ff /4`) so retpolines don't force a CallRetStack
   // mismatch and hardware RAS misprediction on every indirect jump.
-  if (!BlockInfo.Is64BitMode || CTX->Config.SingleStepConfig) {
+  // A guest that single-steps (MaxInst is 1 then) has to get a trap for each instruction of the thunk.
+  if (!BlockInfo.Is64BitMode || MaxInst <= 1 || CTX->Config.SingleStepConfig) {
+    return false;
+  }
+  // Nothing here looks for a breakpoint on the thunk. The low byte of DR7 enables them.
+  if (Thread->CurrentFrame->State.Dr7 & 0xFF) [[unlikely]] {
     return false;
   }
   if ((DecodeInst->Flags & (X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK)) != 0) {
@@ -1273,7 +1278,8 @@ bool Decoder::TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t Branch
   if (CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || BlockForceFullSMC || ExecutableRangeNeedsInlineSMCChecks) {
     return false;
   }
-  if (ExecutableRangeWritable && (WantsDataMasks || CTX->AreMonoHacksActive())) {
+  // The code that calls the thunk goes on after a store to it, unless they are on the same page. It would still use the old register.
+  if (ExecutableRangeWritable) {
     return false;
   }
   if (CTX->GetCodeCache().IsGeneratingCache || Relocations) {
@@ -2477,7 +2483,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
           const bool IsCall = DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8];
           const uint64_t TargetRIP = OpEndAddress + LiteralOff;
           RewrittenRetpoline =
-            TryRewriteRetpoline(_InstStream, OpAddress, TargetRIP, IsCall, WantsDataMasks, BlockIt->ForceFullSMCDetection, *BlockIt);
+            TryRewriteRetpoline(_InstStream, OpAddress, TargetRIP, IsCall, BlockIt->ForceFullSMCDetection, *BlockIt);
         }
       }
 
