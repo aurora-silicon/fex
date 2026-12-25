@@ -49,6 +49,9 @@ struct Arm64ECIndirectTarget {
   Arm64ECFastLeafKind FastLeafKind {Arm64ECFastLeafKind::None};
   uint64_t EntryThunk {};
   uint32_t NativeBodySize {4};
+  FEXCore::Arm64ECStandardEntryThunkKind FusedKind {FEXCore::Arm64ECStandardEntryThunkKind::None};
+  uint32_t EntryThunkVerifiedBytes {};
+  uint64_t GotSlotAddress {};
 };
 
 struct ExecutableRangeInfo {

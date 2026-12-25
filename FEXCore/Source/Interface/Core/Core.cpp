@@ -1780,10 +1780,10 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::Cp
       return 0;
     }
 
-    // Collect every deduplicated 4 KiB native code page referenced by this trampoline so
+    // Collect every deduplicated 4 KiB native code/GOT page referenced by this trampoline so
     // NtUnmapViewOfSection / NtProtectVirtualMemory / FlushInstructionCache on any of them
     // immediately purges the trampoline from L3, L2, and every thread's L1 cache.
-    std::array<uint64_t, 4> UniquePages {};
+    std::array<uint64_t, 6> UniquePages {};
     size_t UniquePageCount = 0;
     const auto AddUniquePage = [&](uint64_t Addr) {
       const uint64_t Page = Addr & FEXCore::Utils::FEX_PAGE_MASK;
@@ -1800,8 +1800,16 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::Cp
     AddUniquePage(NativeECAddr);
     if (Target.Kind == HLE::Arm64ECIndirectTargetKind::DirectEntryThunk || Target.Kind == HLE::Arm64ECIndirectTargetKind::ExitThunkReturn) {
       AddUniquePage(NativeECAddr - 4);
-      if (Target.Kind == HLE::Arm64ECIndirectTargetKind::DirectEntryThunk && Target.EntryThunk != 0) {
-        AddUniquePage(Target.EntryThunk);
+      if (Target.Kind == HLE::Arm64ECIndirectTargetKind::DirectEntryThunk) {
+        if (Target.EntryThunk != 0) {
+          AddUniquePage(Target.EntryThunk);
+          if (Target.EntryThunkVerifiedBytes > 1) {
+            AddUniquePage(Target.EntryThunk + (Target.EntryThunkVerifiedBytes - 1));
+          }
+        }
+        if (Target.GotSlotAddress != 0) {
+          AddUniquePage(Target.GotSlotAddress);
+        }
       }
     } else if (Target.Kind == HLE::Arm64ECIndirectTargetKind::FastLeaf && Target.NativeBodySize > 1) {
       AddUniquePage(NativeECAddr + (Target.NativeBodySize - 1));
@@ -1834,6 +1842,9 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::Cp
 
 #ifdef ARCHITECTURE_arm64ec
 uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame* Frame, uint64_t NativeECAddr) {
+  static_assert(
+    offsetof(FEXCore::Core::CpuStateFrame, State.callret_use) == offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp) + sizeof(uint64_t),
+    "callret_use must follow callret_sp for stp");
   constexpr size_t ExitECReturnOffset =
     offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECReturn) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   constexpr size_t FastLeafTlsSetValueOffset =
@@ -1841,10 +1852,15 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
   static_assert(ExitECReturnOffset % 8 == 0 && ExitECReturnOffset <= 32760, "ExitFunctionECReturn offset must fit scaled ldr immediate");
   static_assert(FastLeafTlsSetValueOffset % 8 == 0 && FastLeafTlsSetValueOffset <= 32760, "FastLeafTlsSetValue offset must fit scaled ldr "
                                                                                           "immediate");
+  constexpr size_t ExitECFusedBaseOffset =
+    offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECFused) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  static_assert(ExitECFusedBaseOffset % 8 == 0 && (ExitECFusedBaseOffset + (FEXCore::ARM64EC_FUSED_ENTRY_COUNT - 1) * sizeof(uint64_t)) <= 32760,
+                "ExitFunctionECFused offsets must fit scaled ldr immediate");
   constexpr CPU::Arm64ECIndirectTrampolineOffsets Offsets {
     .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
     .ExitFunctionECDirect = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionECDirect),
     .ExitFunctionECReturn = ExitECReturnOffset,
+    .ExitFunctionECFusedBase = ExitECFusedBaseOffset,
     .DirectCallECLeaf0Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf0Arg),
     .DirectCallECLeaf1Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg),
     .FastLeafQPC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC),

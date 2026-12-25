@@ -7,6 +7,7 @@
 
 #include <CodeEmitter/Emitter.h>
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Core/Arm64ECEntryThunk.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/HostFeatures.h>
@@ -42,14 +43,13 @@ namespace {
 // Mock frame/TEB/PEB layout for VIXL simulator tests & COM vtable benchmark
 // ---------------------------------------------------------------------------
 struct alignas(64) MockIndirectFrame {
-  // Match Arm64ECFastLeafOffsets + Arm64ECIndirectTrampolineOffsets + L1 lookup fields
+  // Match Arm64ECFastLeafOffsets + Arm64ECIndirectTrampolineOffsets + L1 lookup fields,
+  // and place CallRetSP (+0xb0), CallRetUse (+0xb8), SuspendDoorbell (+0x530), and
+  // AFPActive (+0x534) at exact Module.S offsets so real ExitFunctionECFused_<Kind>
+  // stubs execute identically under VIXL.
   uint64_t L1Pointer {};
   uint64_t L1Mask {};
-  uint64_t CallRetSP {};
   uint64_t StateRIP {};
-  uint32_t SuspendDoorbell {};
-  uint8_t AFPActive {};
-  uint8_t Pad0[3] {};
   uint64_t ExitFunctionEC {};
   uint64_t ExitFunctionECDirect {};
   uint64_t ExitFunctionECReturn {};
@@ -64,7 +64,19 @@ struct alignas(64) MockIndirectFrame {
   uint64_t FastLeafAcquireSRWSh {};
   uint64_t FastLeafReleaseSRWSh {};
   uint64_t FastLeafReleaseSRWEx {};
+  uint8_t PadToCallRet[0xB0 - 17 * sizeof(uint64_t)] {};
+  uint64_t CallRetSP {};  // +0xB0
+  uint64_t CallRetUse {}; // +0xB8 (follows CallRetSP for stp)
+  uint64_t ExitFunctionECFused[FEXCore::ARM64EC_FUSED_ENTRY_COUNT] {};
+  uint8_t PadToDoorbell[0x530 - (0xC0 + FEXCore::ARM64EC_FUSED_ENTRY_COUNT * sizeof(uint64_t))] {};
+  uint32_t SuspendDoorbell {}; // +0x530
+  uint8_t AFPActive {};        // +0x534
+  uint8_t PadEnd[3] {};
 };
+static_assert(offsetof(MockIndirectFrame, CallRetSP) == 0xB0);
+static_assert(offsetof(MockIndirectFrame, CallRetUse) == 0xB8);
+static_assert(offsetof(MockIndirectFrame, SuspendDoorbell) == 0x530);
+static_assert(offsetof(MockIndirectFrame, AFPActive) == 0x534);
 
 struct alignas(64) MockPEB {
   uint8_t Pad[0x368] {};
@@ -76,9 +88,12 @@ struct alignas(64) MockCPUArea {
   uint8_t InSimulation {}; // +0x00
   uint8_t Pad0[7] {};
   uint64_t EmulatorStackBase {}; // +0x08
+  uint8_t Pad1[0x30 - 0x10] {};
+  uint64_t EmulatorData0 {}; // +0x30 = CpuStateFrame* (STATE)
 };
 static_assert(offsetof(MockCPUArea, InSimulation) == 0x00);
 static_assert(offsetof(MockCPUArea, EmulatorStackBase) == 0x08);
+static_assert(offsetof(MockCPUArea, EmulatorData0) == 0x30);
 
 struct alignas(64) MockTEB {
   uint8_t Pad0[0x48] {};
@@ -117,6 +132,7 @@ FEXCore::CPU::Arm64ECIndirectTrampolineOffsets MakeMockTrampolineOffsets() {
     .CallRetSP = offsetof(MockIndirectFrame, CallRetSP),
     .ExitFunctionECDirect = offsetof(MockIndirectFrame, ExitFunctionECDirect),
     .ExitFunctionECReturn = offsetof(MockIndirectFrame, ExitFunctionECReturn),
+    .ExitFunctionECFusedBase = offsetof(MockIndirectFrame, ExitFunctionECFused),
     .DirectCallECLeaf0Arg = offsetof(MockIndirectFrame, DirectCallECLeaf0Arg),
     .DirectCallECLeaf1Arg = offsetof(MockIndirectFrame, DirectCallECLeaf1Arg),
     .FastLeafQPC = offsetof(MockIndirectFrame, FastLeafQPC),
@@ -138,11 +154,16 @@ public:
   }
 
   uint64_t InsnCount {0};
+  uint64_t IndirectBranches {0};
   uint64_t SimulatedCNTVCT {0};
 
   void Visit(vixl::aarch64::Metadata* metadata, const vixl::aarch64::Instruction* instr) override {
     ++InsnCount;
     const uint32_t Bits = instr->GetInstructionBits();
+    const uint32_t BrOp = Bits & 0xFFFFFC1FU;
+    if (BrOp == 0xD61F0000U || BrOp == 0xD63F0000U || BrOp == 0xD65F0000U) {
+      ++IndirectBranches;
+    }
     if ((Bits & 0xFFFFFFE0U) == 0xD53BE0C0U) {
       WriteXRegister(Bits & 0x1FU, SimulatedCNTVCT);
       return;
@@ -156,7 +177,7 @@ public:
 };
 
 struct TrampolineSimHarness {
-  static constexpr size_t CodeBufSize = 32768;
+  static constexpr size_t CodeBufSize = 65536;
   static constexpr uint64_t GuestReturnRIP = 0x0000'7FF6'1234'5678ULL;
 
   uint8_t* CodeBuf {};
@@ -166,13 +187,20 @@ struct TrampolineSimHarness {
   uint64_t ExitECReturnSentinelPC {};
   uint64_t HostReturnSentinelPC {};
   uint64_t DispatcherLoopTopSentinelPC {};
+  uint64_t SuspendPointSentinelPC {};
+  uint64_t SuspendResumePointSentinelPC {};
+  uint64_t CheckTargetECSentinelPC {};
   uint64_t NativeLeaf0ArgPC {};
+  uint64_t NativeAutoLeafAddRefPC {};
+  uint64_t NativeFusedSum4ArgsPC {};
+  uint64_t NativeFusedSumArgsPC {};
+  std::array<uint64_t, FEXCore::ARM64EC_FUSED_ENTRY_COUNT> FusedStubPC {};
   uint64_t TrampolineRegionOffset {};
 
   MockIndirectFrame Frame {};
   MockTEB TEB {};
   MockCPUArea CpuArea {};
-  std::array<uint64_t, 32> GuestStack {};
+  std::array<uint64_t, 64> GuestStack {};
   std::array<uint64_t, 32> CallRetStack {};
 
   enum class Outcome : uint64_t {
@@ -182,6 +210,9 @@ struct TrampolineSimHarness {
     ExitECReturn = 3,
     HostReturn = 4,
     DispatcherLoopTop = 5,
+    SuspendPoint = 6,
+    SuspendResumePoint = 7,
+    CheckTargetEC = 8,
   };
 
   TrampolineSimHarness() {
@@ -195,6 +226,11 @@ struct TrampolineSimHarness {
       while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
         Emit.nop();
       }
+    };
+
+    const auto EmitBranchTo = [&](uint64_t TargetPC) {
+      FEXCore::CPU::EmitArm64ECMovImm64(Emit, ARMEmitter::XReg::x16, TargetPC);
+      Emit.br(ARMEmitter::XReg::x16);
     };
 
     AlignCode16();
@@ -223,9 +259,145 @@ struct TrampolineSimHarness {
     Emit.br(ARMEmitter::XReg::x21);
 
     AlignCode16();
+    SuspendPointSentinelPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::SuspendPoint));
+    Emit.br(ARMEmitter::XReg::x21);
+
+    AlignCode16();
+    SuspendResumePointSentinelPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::SuspendResumePoint));
+    Emit.br(ARMEmitter::XReg::x21);
+
+    AlignCode16();
+    CheckTargetECSentinelPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::CheckTargetEC));
+    Emit.br(ARMEmitter::XReg::x21);
+
+    AlignCode16();
     NativeLeaf0ArgPC = Emit.GetCursorAddress<uint64_t>();
     Emit.movz(ARMEmitter::XReg::x0, 0x5A5A);
     Emit.ret();
+
+    // Exact #d3d12_device_factory_AddRef machine code (5 instructions, PureSinglePtrX0 AutoDirectLeaf).
+    AlignCode16();
+    NativeAutoLeafAddRefPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.dc32(0x91004008U); // add x8, x0, #0x10
+    Emit.dc32(0x52800029U); // mov w9, #1
+    Emit.dc32(0xB8E90108U); // ldaddal w9, w8, [x8]
+    Emit.dc32(0x11000500U); // add w0, w8, #1
+    Emit.dc32(0xD65F03C0U); // ret
+
+    // Native 4-arg COM method that sums x0..x3 into x0 and clobbers q6 (x4 is scratch for Void4/Int4).
+    AlignCode16();
+    NativeFusedSum4ArgsPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r1);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r2);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r3);
+    Emit.fmov(ARMEmitter::Size::i64Bit, ARMEmitter::VReg::v6.D(), ARMEmitter::Reg::r0);
+    Emit.ret();
+
+    // Native 5..8-arg COM method that sums x0..x7 into x0 and clobbers q6 (verifying fused prologue/epilogue).
+    AlignCode16();
+    NativeFusedSumArgsPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r1);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r2);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r3);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r4);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r5);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r6);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::r0, ARMEmitter::Reg::r7);
+    Emit.fmov(ARMEmitter::Size::i64Bit, ARMEmitter::VReg::v6.D(), ARMEmitter::Reg::r0);
+    Emit.ret();
+
+    // Emit ExitFunctionECFusedFastReturn + all 10 ExitFunctionECFused_<Kind> stubs matching Module.S.
+    AlignCode16();
+    ARMEmitter::BiDirectionalLabel l_FusedFastReturn;
+    ARMEmitter::ForwardLabel l_FusedRetSlow;
+    (void)Emit.Bind(&l_FusedFastReturn);
+    Emit.ldr(ARMEmitter::XReg::x15, ARMEmitter::XReg::x18, 0x1788);
+    (void)Emit.cbz(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r15, &l_FusedRetSlow);
+    Emit.ldr(ARMEmitter::XReg::x16, ARMEmitter::XReg::x15, 0x30);
+    Emit.ldr(ARMEmitter::XReg::x10, ARMEmitter::XReg::x15, 0x8);
+    (void)Emit.cbz(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r16, &l_FusedRetSlow);
+    Emit.ldr(ARMEmitter::XReg::x17, ARMEmitter::XReg::x16, 0xB0);
+    Emit.ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x11, ARMEmitter::XReg::x12, ARMEmitter::XReg::x17, 0);
+    Emit.sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r11, ARMEmitter::Reg::r11, ARMEmitter::Reg::r30);
+    (void)Emit.cbnz(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r11, &l_FusedRetSlow);
+    (void)Emit.cbz(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r12, &l_FusedRetSlow);
+    Emit.str(ARMEmitter::XReg::x16, ARMEmitter::XReg::x16, 0xB8);
+    Emit.movz(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r11, 1);
+    Emit.strb(ARMEmitter::WReg::w11, ARMEmitter::XReg::x15, 0);
+    Emit.mov(ARMEmitter::XReg::x28, ARMEmitter::XReg::x16);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r23, ARMEmitter::Reg::rsp, 0);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r10, 0);
+    Emit.mov(ARMEmitter::XReg::x10, ARMEmitter::XReg::x30);
+    Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r17, ARMEmitter::Reg::r17, 0x10);
+    Emit.ret(ARMEmitter::XReg::x12);
+    (void)Emit.Bind(&l_FusedRetSlow);
+    Emit.mov(ARMEmitter::XReg::x9, ARMEmitter::XReg::x30);
+    EmitBranchTo(CheckTargetECSentinelPC);
+
+    for (size_t Idx = 0; Idx < FEXCore::ARM64EC_FUSED_ENTRY_COUNT; ++Idx) {
+      const uint32_t Arity = 4U + static_cast<uint32_t>(Idx / 2U);
+      const bool CopyRet = (Idx & 1U) != 0;
+      AlignCode16();
+      FusedStubPC[Idx] = Emit.GetCursorAddress<uint64_t>();
+      ARMEmitter::ForwardLabel l_NoAFP;
+      Emit.ldrb(ARMEmitter::WReg::w17, ARMEmitter::XReg::x28, 0x534);
+      Emit.ldr(ARMEmitter::XReg::x16, ARMEmitter::XReg::x18, 0x1788);
+      (void)Emit.cbz(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r17, &l_NoAFP);
+      Emit.mrs(ARMEmitter::Reg::r17, ARMEmitter::SystemRegister::FPCR);
+      Emit.and_(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r17, ARMEmitter::Reg::r17, ~uint64_t {6});
+      Emit.msr(ARMEmitter::SystemRegister::FPCR, ARMEmitter::Reg::r17);
+      Emit.strb(ARMEmitter::WReg::zr, ARMEmitter::XReg::x28, 0x534);
+      (void)Emit.Bind(&l_NoAFP);
+      Emit.strb(ARMEmitter::WReg::zr, ARMEmitter::XReg::x16, 0);
+      Emit.ldr(ARMEmitter::WReg::w17, ARMEmitter::XReg::x28, 0x530);
+      {
+        ARMEmitter::ForwardLabel l_NoSusp;
+        (void)Emit.cbz(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r17, &l_NoSusp);
+        EmitBranchTo(SuspendPointSentinelPC);
+        (void)Emit.Bind(&l_NoSusp);
+      }
+      Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r4, ARMEmitter::Reg::rsp, 0);
+      {
+        ARMEmitter::ForwardLabel l_Aligned;
+        (void)Emit.tbnz(ARMEmitter::Reg::r4, 3, &l_Aligned);
+        EmitBranchTo(SuspendResumePointSentinelPC);
+        (void)Emit.Bind(&l_Aligned);
+      }
+      Emit.ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::x30, ARMEmitter::XReg::x4, 8);
+      Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r4, 0);
+      Emit.dc32(0xADBA9FE6U); // stp q6,  q7,  [sp, #-176]!
+      Emit.dc32(0xAD0127E8U); // stp q8,  q9,  [sp, #32]
+      Emit.dc32(0xAD022FEAU); // stp q10, q11, [sp, #64]
+      Emit.dc32(0xAD0337ECU); // stp q12, q13, [sp, #96]
+      Emit.dc32(0xAD043FEEU); // stp q14, q15, [sp, #128]
+      Emit.dc32(0xA90A7BFDU); // stp x29, x30, [sp, #160]
+      Emit.dc32(0x910283FDU); // add x29, sp, #160
+      if (Arity == 5) {
+        Emit.ldr(ARMEmitter::XReg::x4, ARMEmitter::XReg::x4, 0x20);
+      } else if (Arity == 6) {
+        Emit.ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::XReg::x4, 0x20);
+      } else if (Arity == 7) {
+        Emit.ldr(ARMEmitter::XReg::x6, ARMEmitter::XReg::x4, 0x30);
+        Emit.ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::XReg::x4, 0x20);
+      } else if (Arity == 8) {
+        Emit.ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x6, ARMEmitter::XReg::x7, ARMEmitter::XReg::x4, 0x30);
+        Emit.ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x4, ARMEmitter::XReg::x5, ARMEmitter::XReg::x4, 0x20);
+      }
+      Emit.blr(ARMEmitter::XReg::x9);
+      if (CopyRet) {
+        Emit.mov(ARMEmitter::XReg::x8, ARMEmitter::XReg::x0);
+      }
+      Emit.dc32(0xA94A7BFDU); // ldp x29, x30, [sp, #160]
+      Emit.dc32(0xAD443FEEU); // ldp q14, q15, [sp, #128]
+      Emit.dc32(0xAD4337ECU); // ldp q12, q13, [sp, #96]
+      Emit.dc32(0xAD422FEAU); // ldp q10, q11, [sp, #64]
+      Emit.dc32(0xAD4127E8U); // ldp q8,  q9,  [sp, #32]
+      Emit.dc32(0xACC59FE6U); // ldp q6,  q7,  [sp], #176
+      (void)Emit.b(&l_FusedFastReturn);
+    }
 
     AlignCode16();
     TrampolineRegionOffset = Emit.GetCursorAddress<uintptr_t>() - reinterpret_cast<uintptr_t>(CodeBuf);
@@ -243,10 +415,14 @@ struct TrampolineSimHarness {
     Frame.FastLeafAcquireSRWSh = Addrs.FastLeafAcquireSRWSh;
     Frame.FastLeafReleaseSRWSh = Addrs.FastLeafReleaseSRWSh;
     Frame.FastLeafReleaseSRWEx = Addrs.FastLeafReleaseSRWEx;
+    for (size_t i = 0; i < FEXCore::ARM64EC_FUSED_ENTRY_COUNT; ++i) {
+      Frame.ExitFunctionECFused[i] = FusedStubPC[i];
+    }
 
     TEB.UniqueThread = 0x1337;
     TEB.CpuArea = &CpuArea;
     CpuArea.InSimulation = 1;
+    CpuArea.EmulatorData0 = reinterpret_cast<uint64_t>(&Frame);
   }
 
   ~TrampolineSimHarness() {
@@ -266,34 +442,61 @@ struct TrampolineSimHarness {
     uint64_t X23 {};
     uint64_t SP {};
     uint64_t SavedCallRetSP {};
+    uint64_t SavedCallRetUse {};
     uint64_t SavedRIP {};
+    uint64_t Q6Low {};
+    uint64_t Q6High {};
+    uint8_t InSimulation {};
     uint64_t InitialX23 {};
     uint64_t InitialX17 {};
     uint64_t InitialSP {};
     uint64_t InsnCount {};
   };
 
-  RunResult RunTrampoline(uint64_t TrampolinePC, uint64_t Arg0 = 0x1111, uint64_t Arg1 = 0x2222,
-                          uint64_t GuestRet = GuestReturnRIP, uint64_t CallRetGuest = GuestReturnRIP,
-                          uint64_t CallRetHost = ~0ULL) {
+  static constexpr uint64_t Q6SeedLow = 0x1122334455667788ULL;
+  static constexpr uint64_t Q6SeedHigh = 0x99AABBCCDDEEFF00ULL;
+
+  RunResult RunTrampoline(uint64_t TrampolinePC, uint64_t Arg0 = 0x1111, uint64_t Arg1 = 0x2222, uint64_t GuestRet = GuestReturnRIP,
+                          uint64_t CallRetGuest = GuestReturnRIP, uint64_t CallRetHost = ~0ULL, uint64_t Arg2 = 0, uint64_t Arg3 = 0,
+                          std::array<uint64_t, 4> StackArgs = {0, 0, 0, 0}, bool MisalignedRSP = false) {
     vixl::aarch64::Decoder Decoder;
     CountingSimulator Sim(&Decoder);
 
     GuestStack.fill(0);
     CallRetStack.fill(0);
-    const uint64_t InitialX23 = reinterpret_cast<uint64_t>(&GuestStack[16]);
-    GuestStack[16] = GuestRet;
+    // Align initial GuestStack[StackIdx] to 8 mod 16 (post-x86 CALL RSP) unless MisalignedRSP is set.
+    size_t StackIdx = 32;
+    const bool BaseAligned16 = (reinterpret_cast<uintptr_t>(&GuestStack[StackIdx]) & 0xFU) == 0;
+    if (BaseAligned16 != MisalignedRSP) {
+      ++StackIdx;
+    }
+    const uint64_t InitialX23 = reinterpret_cast<uint64_t>(&GuestStack[StackIdx]);
+    GuestStack[StackIdx] = GuestRet;
+    // Shadow space is [InitialX23 + 0x08 .. +0x28), stack args 5..8 at [InitialX23 + 0x28 .. +0x40].
+    GuestStack[StackIdx + 5] = StackArgs[0];
+    GuestStack[StackIdx + 6] = StackArgs[1];
+    GuestStack[StackIdx + 7] = StackArgs[2];
+    GuestStack[StackIdx + 8] = StackArgs[3];
 
     const uint64_t InitialX17 = reinterpret_cast<uint64_t>(&CallRetStack[16]);
     CallRetStack[16] = CallRetGuest;
     CallRetStack[17] = (CallRetHost == ~0ULL) ? HostReturnSentinelPC : CallRetHost;
 
     Frame.CallRetSP = 0;
+    Frame.CallRetUse = reinterpret_cast<uint64_t>(&Frame);
     Frame.StateRIP = 0;
+    CpuArea.InSimulation = 1;
 
     const uint64_t InitialSP = static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer));
+    CpuArea.EmulatorStackBase = InitialSP;
     Sim.WriteXRegister(0, Arg0);
     Sim.WriteXRegister(1, Arg1);
+    Sim.WriteXRegister(2, Arg2);
+    Sim.WriteXRegister(3, Arg3);
+    Sim.WriteXRegister(4, 0);
+    Sim.WriteXRegister(5, 0);
+    Sim.WriteXRegister(6, 0);
+    Sim.WriteXRegister(7, 0);
     Sim.WriteXRegister(8, 0xCAFE);
     Sim.WriteXRegister(9, 0xBAD0);
     Sim.WriteXRegister(10, 0xBAD1);
@@ -303,9 +506,23 @@ struct TrampolineSimHarness {
     Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
     Sim.WriteXRegister(23, InitialX23);
     Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+    {
+      vixl::aarch64::Simulator::qreg_t Q {};
+      std::memcpy(&Q.val[0], &Q6SeedLow, sizeof(Q6SeedLow));
+      std::memcpy(&Q.val[8], &Q6SeedHigh, sizeof(Q6SeedHigh));
+      Sim.WriteQRegister(6, Q);
+    }
     Sim.WriteLr(HostReturnSentinelPC);
 
     Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(TrampolinePC));
+
+    uint64_t Q6LowOut {};
+    uint64_t Q6HighOut {};
+    {
+      const auto Q = Sim.ReadQRegister(6);
+      std::memcpy(&Q6LowOut, &Q.val[0], sizeof(Q6LowOut));
+      std::memcpy(&Q6HighOut, &Q.val[8], sizeof(Q6HighOut));
+    }
 
     return {
       .Out = static_cast<Outcome>(Sim.ReadXRegister(20)),
@@ -318,7 +535,11 @@ struct TrampolineSimHarness {
       .X23 = static_cast<uint64_t>(Sim.ReadXRegister(23)),
       .SP = static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)),
       .SavedCallRetSP = Frame.CallRetSP,
+      .SavedCallRetUse = Frame.CallRetUse,
       .SavedRIP = Frame.StateRIP,
+      .Q6Low = Q6LowOut,
+      .Q6High = Q6HighOut,
+      .InSimulation = CpuArea.InSimulation,
       .InitialX23 = InitialX23,
       .InitialX17 = InitialX17,
       .InitialSP = InitialSP,
@@ -449,6 +670,120 @@ struct IndirectCacheEnv {
 
 } // namespace
 
+TEST_CASE("ARM64EC indirect trampoline exact instruction encoding and size bounds", "[Arm64ECIndirectTrampoline]") {
+  const auto Offsets = MakeMockTrampolineOffsets();
+  constexpr uint64_t NativePC48 = 0x0000'7FF8'1234'5670ULL;
+  constexpr uint64_t NativePC32 = 0x0000'0000'1234'5670ULL;
+  constexpr uint64_t NativePC16 = 0x0000'0000'0000'5670ULL;
+
+  const auto EncodeLdrX11FromState = [](size_t ByteOff) -> uint32_t {
+    return 0xF940038BU | (static_cast<uint32_t>(ByteOff / 8U) << 10U);
+  };
+  const auto EncodeStpX17XzrToState = [](size_t ByteOff) -> uint32_t {
+    return 0xA9007F91U | ((static_cast<uint32_t>(ByteOff / 8U) & 0x7FU) << 15U);
+  };
+  constexpr uint32_t AddSpX23Insn = 0x910002FFU; // add sp, x23, #0
+  constexpr uint32_t BrX11Insn = 0xD61F0160U;    // br x11
+
+  SECTION("Fused DirectEntryThunk emits 5-7 insns (20-28B) for all 10 Void4..Int8 kinds") {
+    for (size_t Idx = 0; Idx < FEXCore::ARM64EC_FUSED_ENTRY_COUNT; ++Idx) {
+      const auto Kind = static_cast<FEXCore::Arm64ECStandardEntryThunkKind>(Idx + 1U);
+      const FEXCore::HLE::Arm64ECIndirectTarget Target {
+        .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+        .EntryThunk = NativePC48 + 0x4000,
+        .NativeBodySize = 4,
+        .FusedKind = Kind,
+        .EntryThunkVerifiedBytes = 72,
+        .GotSlotAddress = NativePC48 + 0x90'0000,
+      };
+
+      std::array<uint32_t, 16> Words {};
+      ARMEmitter::Emitter Emit(reinterpret_cast<uint8_t*>(Words.data()), Words.size() * sizeof(uint32_t));
+      const size_t Bytes = FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, Offsets, NativePC48, Target);
+      REQUIRE(Bytes == 28); // ldr + stp + add sp + movz + movk + movk + br
+
+      const size_t ExpectedFusedOff = Offsets.ExitFunctionECFusedBase + Idx * sizeof(uint64_t);
+      CHECK(Words[0] == EncodeLdrX11FromState(ExpectedFusedOff));
+      CHECK(Words[1] == EncodeStpX17XzrToState(Offsets.CallRetSP));
+      CHECK(Words[2] == AddSpX23Insn);
+      CHECK(Words[3] == (0xD2800009U | (0x5670U << 5U))); // movz x9, #0x5670
+      CHECK(Words[4] == (0xF2A00009U | (0x1234U << 5U))); // movk x9, #0x1234, lsl #16
+      CHECK(Words[5] == (0xF2C00009U | (0x7FF8U << 5U))); // movk x9, #0x7ff8, lsl #32
+      CHECK(Words[6] == BrX11Insn);
+
+      // Verify compact 20B (16-bit addr) and 24B (32-bit addr) sequences.
+      ARMEmitter::Emitter Emit16(reinterpret_cast<uint8_t*>(Words.data()), Words.size() * sizeof(uint32_t));
+      CHECK(FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit16, Offsets, NativePC16, Target) == 20);
+      ARMEmitter::Emitter Emit32(reinterpret_cast<uint8_t*>(Words.data()), Words.size() * sizeof(uint32_t));
+      CHECK(FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit32, Offsets, NativePC32, Target) == 24);
+    }
+
+    // Reject missing ExitFunctionECFusedBase or out-of-range FusedKind cleanly.
+    std::array<uint32_t, 16> Words {};
+    auto ZeroFusedOffsets = Offsets;
+    ZeroFusedOffsets.ExitFunctionECFusedBase = 0;
+    ARMEmitter::Emitter EmitZero(reinterpret_cast<uint8_t*>(Words.data()), Words.size() * sizeof(uint32_t));
+    CHECK(FEXCore::CPU::EmitArm64ECIndirectTrampoline(EmitZero, ZeroFusedOffsets, NativePC48,
+                                                      {.Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+                                                       .EntryThunk = NativePC48 + 0x1000,
+                                                       .FusedKind = FEXCore::Arm64ECStandardEntryThunkKind::Void6}) == 0);
+
+    ARMEmitter::Emitter EmitBadKind(reinterpret_cast<uint8_t*>(Words.data()), Words.size() * sizeof(uint32_t));
+    CHECK(FEXCore::CPU::EmitArm64ECIndirectTrampoline(EmitBadKind, Offsets, NativePC48,
+                                                      {.Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+                                                       .EntryThunk = NativePC48 + 0x1000,
+                                                       .FusedKind = static_cast<FEXCore::Arm64ECStandardEntryThunkKind>(99)}) == 0);
+  }
+
+  SECTION("Fallback DirectEntryThunk and ExitThunkReturn clear callret_use via stp x17, xzr") {
+    std::array<uint32_t, 16> Words {};
+    ARMEmitter::Emitter EmitA(reinterpret_cast<uint8_t*>(Words.data()), Words.size() * sizeof(uint32_t));
+    const size_t BytesA = FEXCore::CPU::EmitArm64ECIndirectTrampoline(
+      EmitA, Offsets, NativePC48, {.Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk, .EntryThunk = NativePC48 + 0x3C0});
+    REQUIRE(BytesA == 32);
+    CHECK(Words[0] == EncodeLdrX11FromState(Offsets.ExitFunctionECDirect));
+    CHECK(Words[1] == EncodeStpX17XzrToState(Offsets.CallRetSP));
+    CHECK(Words[2] == AddSpX23Insn);
+
+    Words.fill(0);
+    ARMEmitter::Emitter EmitC(reinterpret_cast<uint8_t*>(Words.data()), Words.size() * sizeof(uint32_t));
+    const size_t BytesC = FEXCore::CPU::EmitArm64ECIndirectTrampoline(EmitC, Offsets, NativePC48,
+                                                                      {.Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::ExitThunkReturn});
+    REQUIRE(BytesC == 28);
+    CHECK(Words[0] == EncodeLdrX11FromState(Offsets.ExitFunctionECReturn));
+    CHECK(Words[1] == EncodeStpX17XzrToState(Offsets.CallRetSP));
+    CHECK(Words[2] == AddSpX23Insn);
+    CHECK(Words[6] == BrX11Insn);
+  }
+
+  SECTION("AutoDirectLeaf uses CallRetStack-popping DirectCallECLeaf0Arg/1Arg (5 insns / 20B)") {
+    for (const auto LeafKind : {FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg, FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg}) {
+      std::array<uint32_t, 16> Words {};
+      ARMEmitter::Emitter Emit(reinterpret_cast<uint8_t*>(Words.data()), Words.size() * sizeof(uint32_t));
+      const size_t Bytes = FEXCore::CPU::EmitArm64ECIndirectTrampoline(
+        Emit, Offsets, NativePC48, {.Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::FastLeaf, .FastLeafKind = LeafKind, .NativeBodySize = 20});
+      REQUIRE(Bytes == 20);
+      const size_t ExpectedOff =
+        (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg) ? Offsets.DirectCallECLeaf0Arg : Offsets.DirectCallECLeaf1Arg;
+      CHECK(Words[0] == EncodeLdrX11FromState(ExpectedOff));
+      CHECK(Words[1] == (0xD2800009U | (0x5670U << 5U)));
+      CHECK(Words[2] == (0xF2A00009U | (0x1234U << 5U)));
+      CHECK(Words[3] == (0xF2C00009U | (0x7FF8U << 5U)));
+      CHECK(Words[4] == BrX11Insn);
+    }
+
+    // BuildArm64ECIndirectTrampolineBlock packages fused and AutoDirectLeaf targets cleanly.
+    std::array<uint8_t, FEXCore::CPU::Arm64ECIndirectTrampolineBlock::MaxBufferSize> BlockBuf {};
+    const auto FusedBlock = FEXCore::CPU::BuildArm64ECIndirectTrampolineBlock(BlockBuf, Offsets, NativePC48,
+                                                                              {.Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+                                                                               .EntryThunk = NativePC48 + 0x1000,
+                                                                               .NativeBodySize = 4,
+                                                                               .FusedKind = FEXCore::Arm64ECStandardEntryThunkKind::Int6});
+    CHECK(FusedBlock.CodeSize == 28);
+    CHECK((FusedBlock.TotalAlignedSize & 0xFU) == 0);
+  }
+}
+
 #ifdef VIXL_SIMULATOR
 TEST_CASE("ARM64EC indirect trampoline Case A/B/C codegen and execution", "[Arm64ECIndirectTrampoline]") {
   TrampolineSimHarness Env;
@@ -480,13 +815,111 @@ TEST_CASE("ARM64EC indirect trampoline Case A/B/C codegen and execution", "[Arm6
       CHECK(Res.X10 == ThunkAddr);
       CHECK(Res.SP == Res.InitialX23);
       CHECK(Res.SavedCallRetSP == Res.InitialX17);
+      CHECK(Res.SavedCallRetUse == 0);
       // Guest argument registers preserved untouched
       CHECK(Res.X0 == 0x1111);
       CHECK(Res.X1 == 0x2222);
     }
   }
 
-  SECTION("Case B FastLeaf: Direct0Arg & EnterCS fast path, revocation, and {0,0} CallRetStack guard") {
+  SECTION("Case A Fused DirectEntryThunk: all 10 Void4..Int8 kinds, misaligned RSP, {0,0} guard, and dynamic revocation") {
+    constexpr uint64_t Arg0 = 0x101ULL;
+    constexpr uint64_t Arg1 = 0x202ULL;
+    constexpr uint64_t Arg2 = 0x303ULL;
+    constexpr uint64_t Arg3 = 0x404ULL;
+    constexpr std::array<uint64_t, 4> StackArgs {0x505ULL, 0x606ULL, 0x707ULL, 0x808ULL};
+
+    for (size_t Idx = 0; Idx < FEXCore::ARM64EC_FUSED_ENTRY_COUNT; ++Idx) {
+      const auto Kind = static_cast<FEXCore::Arm64ECStandardEntryThunkKind>(Idx + 1U);
+      const uint32_t Arity = 4U + static_cast<uint32_t>(Idx / 2U);
+      const bool CopyRet = (Idx & 1U) != 0;
+      const uint64_t CalleePC = (Arity == 4U) ? Env.NativeFusedSum4ArgsPC : Env.NativeFusedSumArgsPC;
+
+      FEXCore::HLE::Arm64ECIndirectTarget Target {
+        .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+        .EntryThunk = CalleePC + 0x2000,
+        .NativeBodySize = 4,
+        .FusedKind = Kind,
+        .EntryThunkVerifiedBytes = 72,
+        .GotSlotAddress = CalleePC + 0x9000,
+      };
+      ARMEmitter::Emitter Emit(Env.CodeBuf + Env.TrampolineRegionOffset, 128);
+      const size_t CodeBytes = FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, Offsets, CalleePC, Target);
+      REQUIRE(CodeBytes >= 20);
+      REQUIRE(CodeBytes <= 28);
+
+      const auto Res = Env.RunTrampoline(reinterpret_cast<uint64_t>(Env.CodeBuf + Env.TrampolineRegionOffset), Arg0, Arg1,
+                                         TrampolineSimHarness::GuestReturnRIP, TrampolineSimHarness::GuestReturnRIP, ~0ULL, Arg2, Arg3, StackArgs);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.InSimulation == 1);
+      CHECK(Res.X23 == Res.InitialX23 + 8);
+      CHECK(Res.X17 == Res.InitialX17 + 16);
+      CHECK(Res.SP == Res.InitialSP);
+      CHECK(Res.SavedCallRetSP == Res.InitialX17);
+      CHECK(Res.SavedCallRetUse == reinterpret_cast<uint64_t>(&Env.Frame));
+      CHECK(Res.Q6Low == TrampolineSimHarness::Q6SeedLow);
+      CHECK(Res.Q6High == TrampolineSimHarness::Q6SeedHigh);
+
+      uint64_t ExpectedSum = Arg0 + Arg1 + Arg2 + Arg3;
+      for (uint32_t s = 4; s < Arity; ++s) {
+        ExpectedSum += StackArgs[s - 4];
+      }
+      if (CopyRet) {
+        CHECK(Res.X8 == ExpectedSum);
+      } else {
+        CHECK(Res.X8 == 0xCAFE);
+      }
+    }
+
+    // Re-emit Void6 fused trampoline for edge-case checks: misaligned RSP, {0,0} guard, dynamic revocation.
+    {
+      constexpr auto Kind = FEXCore::Arm64ECStandardEntryThunkKind::Void6;
+      constexpr size_t FusedIdx = static_cast<size_t>(Kind) - 1U;
+      FEXCore::HLE::Arm64ECIndirectTarget Target {
+        .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+        .EntryThunk = Env.NativeFusedSumArgsPC + 0x2000,
+        .FusedKind = Kind,
+      };
+      ARMEmitter::Emitter Emit(Env.CodeBuf + Env.TrampolineRegionOffset, 128);
+      REQUIRE(FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, Offsets, Env.NativeFusedSumArgsPC, Target) >= 20);
+      const uint64_t TrampPC = reinterpret_cast<uint64_t>(Env.CodeBuf + Env.TrampolineRegionOffset);
+
+      // Misaligned guest SP (0 mod 16 instead of Win64 post-CALL 8 mod 16) falls back cleanly.
+      const auto MisalignedRes = Env.RunTrampoline(TrampPC, Arg0, Arg1, TrampolineSimHarness::GuestReturnRIP,
+                                                   TrampolineSimHarness::GuestReturnRIP, ~0ULL, Arg2, Arg3, StackArgs,
+                                                   /*MisalignedRSP=*/true);
+      CHECK(MisalignedRes.Out == TrampolineSimHarness::Outcome::SuspendResumePoint);
+      CHECK(MisalignedRes.InSimulation == 0);
+      CHECK(MisalignedRes.X9 == Env.NativeFusedSumArgsPC);
+      CHECK(MisalignedRes.SP == MisalignedRes.InitialX23);
+      CHECK(MisalignedRes.SavedCallRetSP == MisalignedRes.InitialX17);
+      CHECK(MisalignedRes.SavedCallRetUse == 0);
+
+      // Truncated CALL / {0, 0} CallRetStack routes cleanly to check_target_ec (never `ret 0`).
+      const auto TruncRes = Env.RunTrampoline(TrampPC, Arg0, Arg1, TrampolineSimHarness::GuestReturnRIP,
+                                              /*CallRetGuest=*/0, /*CallRetHost=*/0, Arg2, Arg3, StackArgs);
+      CHECK(TruncRes.Out == TrampolineSimHarness::Outcome::CheckTargetEC);
+      CHECK(TruncRes.InSimulation == 0);
+      CHECK(TruncRes.X9 == TrampolineSimHarness::GuestReturnRIP);
+      CHECK(TruncRes.SavedCallRetUse == 0);
+
+      // Dynamic revocation (ApplyFusedEntryPointersToThread -> &ExitFunctionEC) redirects the
+      // already-cached fused trampoline straight to ExitFunctionEC with identical entry ABI.
+      Env.Frame.ExitFunctionECFused[FusedIdx] = Env.ExitECSentinelPC;
+      const auto RevokedRes = Env.RunTrampoline(TrampPC, Arg0, Arg1, TrampolineSimHarness::GuestReturnRIP,
+                                                TrampolineSimHarness::GuestReturnRIP, ~0ULL, Arg2, Arg3, StackArgs);
+      Env.Frame.ExitFunctionECFused[FusedIdx] = Env.FusedStubPC[FusedIdx];
+      CHECK(RevokedRes.Out == TrampolineSimHarness::Outcome::ExitEC);
+      CHECK(RevokedRes.X9 == Env.NativeFusedSumArgsPC);
+      CHECK(RevokedRes.SP == RevokedRes.InitialX23);
+      CHECK(RevokedRes.SavedCallRetSP == RevokedRes.InitialX17);
+      CHECK(RevokedRes.SavedCallRetUse == 0);
+      CHECK(RevokedRes.X0 == Arg0);
+      CHECK(RevokedRes.X1 == Arg1);
+    }
+  }
+
+  SECTION("Case B FastLeaf: Direct0Arg, AutoDirectLeaf1Arg (COM AddRef), EnterCS, revocation, and {0,0} CallRetStack guard") {
     // Direct0Arg via Case B trampoline
     {
       FEXCore::HLE::Arm64ECIndirectTarget Target {
@@ -505,6 +938,69 @@ TEST_CASE("ARM64EC indirect trampoline Case A/B/C codegen and execution", "[Arm6
       CHECK(Res.X23 == Res.InitialX23 + 8);
       CHECK(Res.X17 == Res.InitialX17 + 16);
       CHECK(Res.SP == Res.InitialSP); // Stayed in InSimulation == 1 on EmulatorStackBase!
+      CHECK(Res.SavedCallRetUse == reinterpret_cast<uint64_t>(&Env.Frame));
+    }
+
+    // AutoDirectLeaf1Arg (#d3d12_device_factory_AddRef) via Case B trampoline
+    {
+      struct alignas(64) MockComObject {
+        uint64_t Vtable {};
+        uint64_t Pad {};
+        uint32_t RefCount {41};
+        uint32_t Pad2 {};
+      };
+      MockComObject ComObj {};
+      REQUIRE((reinterpret_cast<uintptr_t>(&ComObj) & 0xFFFU) <= 0xFE0U);
+
+      FEXCore::HLE::Arm64ECIndirectTarget Target {
+        .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::FastLeaf,
+        .FastLeafKind = FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg,
+        .NativeBodySize = 20,
+      };
+      ARMEmitter::Emitter Emit(Env.CodeBuf + Env.TrampolineRegionOffset, 128);
+      const size_t CodeBytes = FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, Offsets, Env.NativeAutoLeafAddRefPC, Target);
+      REQUIRE(CodeBytes >= 16);
+      REQUIRE(CodeBytes <= 20);
+      const uint64_t TrampPC = reinterpret_cast<uint64_t>(Env.CodeBuf + Env.TrampolineRegionOffset);
+
+      // Fast path: atomic refcount increment while staying in InSimulation == 1.
+      const auto Res = Env.RunTrampoline(TrampPC, reinterpret_cast<uint64_t>(&ComObj));
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 42);
+      CHECK(ComObj.RefCount == 42);
+      CHECK(Res.X23 == Res.InitialX23 + 8);
+      CHECK(Res.X17 == Res.InitialX17 + 16);
+      CHECK(Res.SP == Res.InitialSP);
+      CHECK(Res.InSimulation == 1);
+      CHECK(Res.SavedCallRetUse == reinterpret_cast<uint64_t>(&Env.Frame));
+
+      // Page-straddle guard: (x0 & 0xfff) > 0xfe0 falls back to ExitFunctionEC cleanly.
+      const auto StraddleRes = Env.RunTrampoline(TrampPC, 0x0000'7FF8'0000'0FE8ULL);
+      CHECK(StraddleRes.Out == TrampolineSimHarness::Outcome::ExitEC);
+      CHECK(StraddleRes.X9 == Env.NativeAutoLeafAddRefPC);
+      CHECK(StraddleRes.SP == StraddleRes.InitialX23);
+      CHECK(StraddleRes.SavedCallRetSP == StraddleRes.InitialX17);
+      CHECK(StraddleRes.SavedCallRetUse == 0);
+      CHECK(ComObj.RefCount == 42);
+
+      // Truncated indirect CALL guard: CallRetStack {0, 0} routes to DispatcherLoopTop (never `ret 0`).
+      const auto TruncRes =
+        Env.RunTrampoline(TrampPC, reinterpret_cast<uint64_t>(&ComObj), 0, /*GuestRet=*/0, /*CallRetGuest=*/0, /*CallRetHost=*/0);
+      CHECK(TruncRes.Out == TrampolineSimHarness::Outcome::DispatcherLoopTop);
+      CHECK(TruncRes.SavedRIP == 0);
+      CHECK(TruncRes.X8 == 43);
+      CHECK(ComObj.RefCount == 43);
+
+      // Dynamic revocation (DirectCallECLeaf1Arg -> LeafFallbackEC) redirects cached trampoline immediately.
+      Env.Frame.DirectCallECLeaf1Arg = Env.Addrs.LeafFallbackEC;
+      const auto RevokedRes = Env.RunTrampoline(TrampPC, reinterpret_cast<uint64_t>(&ComObj));
+      Env.Frame.DirectCallECLeaf1Arg = Env.Addrs.DirectCallECLeaf1Arg;
+      CHECK(RevokedRes.Out == TrampolineSimHarness::Outcome::ExitEC);
+      CHECK(RevokedRes.X9 == Env.NativeAutoLeafAddRefPC);
+      CHECK(RevokedRes.SP == RevokedRes.InitialX23);
+      CHECK(RevokedRes.SavedCallRetSP == RevokedRes.InitialX17);
+      CHECK(RevokedRes.SavedCallRetUse == 0);
+      CHECK(ComObj.RefCount == 43); // Untouched before fallback!
     }
 
     // FastEnterCS via Case B trampoline + dynamic revocation via Frame pointer update
@@ -527,6 +1023,7 @@ TEST_CASE("ARM64EC indirect trampoline Case A/B/C codegen and execution", "[Arm6
       CHECK(CS.LockCount == 0);
       CHECK(CS.RecursionCount == 1);
       CHECK(CS.OwningThread == 0x1337);
+      CHECK(Res.SavedCallRetUse == reinterpret_cast<uint64_t>(&Env.Frame));
 
       // Truncated indirect CALL guard: CallRetStack has {0, 0} sentinel AND forged guest ret RIP == 0.
       // Must route to DispatcherLoopTop via l_CallRetMiss, NEVER executing `ret 0`!
@@ -547,6 +1044,7 @@ TEST_CASE("ARM64EC indirect trampoline Case A/B/C codegen and execution", "[Arm6
       CHECK(RevokedRes.X9 == NativeEnterCS);
       CHECK(RevokedRes.SP == RevokedRes.InitialX23);
       CHECK(RevokedRes.SavedCallRetSP == RevokedRes.InitialX17);
+      CHECK(RevokedRes.SavedCallRetUse == 0);
       CHECK(CS3.LockCount == -1); // Untouched before fallback!
     }
   }
@@ -558,13 +1056,14 @@ TEST_CASE("ARM64EC indirect trampoline Case A/B/C codegen and execution", "[Arm6
     };
     ARMEmitter::Emitter Emit(Env.CodeBuf + Env.TrampolineRegionOffset, 128);
     const size_t CodeBytes = FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, Offsets, ExitThunkRetPC, Target);
-    REQUIRE(CodeBytes == 28); // ldr + str + add sp + movz + movk + movk + br
+    REQUIRE(CodeBytes == 28); // ldr + stp + add sp + movz + movk + movk + br
 
     const auto Res = Env.RunTrampoline(reinterpret_cast<uint64_t>(Env.CodeBuf + Env.TrampolineRegionOffset));
     CHECK(Res.Out == TrampolineSimHarness::Outcome::ExitECReturn);
     CHECK(Res.X9 == ExitThunkRetPC);
     CHECK(Res.SP == Res.InitialX23);
     CHECK(Res.SavedCallRetSP == Res.InitialX17);
+    CHECK(Res.SavedCallRetUse == 0);
   }
 }
 #endif
@@ -672,6 +1171,52 @@ TEST_CASE("ARM64EC indirect trampoline ContextImpl caching, BlockStartBitmap, in
     CHECK(Env.Thread1->LookupCache->FindBlock(Env.Thread1, FastLeafPC) == 0);
   }
 
+  SECTION("Fused DirectEntryThunk invalidation covers all 5 tracked pages (NativePC-4, NativePC, EntryThunk start/end, GotSlot)") {
+    // Place NativePC at page boundary so NativePC - 4 is on a distinct page, EntryThunk straddles
+    // two pages (76 verified bytes), and GotSlotAddress lives on a fifth (.rdata) page.
+    constexpr uint64_t FusedPrevPage = 0x0000'7FF8'4000'0000ULL;
+    constexpr uint64_t FusedNativePC = 0x0000'7FF8'4000'1000ULL;
+    constexpr uint64_t FusedThunkPC = 0x0000'7FF8'4000'5FE0ULL;
+    constexpr uint64_t FusedThunkEndPage = 0x0000'7FF8'4000'6000ULL;
+    constexpr uint64_t FusedGotSlotAddr = 0x0000'7FF8'4090'D458ULL;
+    constexpr uint64_t UnrelatedPage = 0x0000'7FF8'40AA'0000ULL;
+
+    Env.SyscallHandler.Targets[FusedNativePC] = {
+      .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+      .EntryThunk = FusedThunkPC,
+      .NativeBodySize = 4,
+      .FusedKind = FEXCore::Arm64ECStandardEntryThunkKind::Void6,
+      .EntryThunkVerifiedBytes = 76,
+      .GotSlotAddress = FusedGotSlotAddr,
+    };
+
+    const uintptr_t HostInitial = Env.CTX->CacheArm64ECNativeTrampolineWithOffsets(Env.Thread1->CurrentFrame, FusedNativePC, Offsets);
+    REQUIRE(HostInitial != 0);
+    REQUIRE(Env.CTX->CacheArm64ECNativeTrampolineWithOffsets(Env.Thread2->CurrentFrame, FusedNativePC, Offsets) == HostInitial);
+
+    // Invalidating an unrelated 6th page must leave the fused trampoline cached in both threads and L3.
+    Env.InvalidateRangeAllThreads(UnrelatedPage, FEXCore::Utils::FEX_PAGE_SIZE);
+    CHECK(Env.Thread1->LookupCache->LookupL1(FusedNativePC) == HostInitial);
+    CHECK(Env.Thread2->LookupCache->LookupL1(FusedNativePC) == HostInitial);
+    CHECK(Env.Thread1->LookupCache->FindBlock(Env.Thread1, FusedNativePC) == HostInitial);
+
+    // Invalidating ANY of the 5 tracked pages individually must purge Thread1 L1, Thread2 L1, and L3.
+    const std::array<uint64_t, 5> TrackedPages {
+      FusedPrevPage,     FusedNativePC & FEXCore::Utils::FEX_PAGE_MASK,    FusedThunkPC & FEXCore::Utils::FEX_PAGE_MASK,
+      FusedThunkEndPage, FusedGotSlotAddr & FEXCore::Utils::FEX_PAGE_MASK,
+    };
+    for (uint64_t Page : TrackedPages) {
+      const uintptr_t CachedHost = Env.CTX->CacheArm64ECNativeTrampolineWithOffsets(Env.Thread1->CurrentFrame, FusedNativePC, Offsets);
+      REQUIRE(CachedHost != 0);
+      REQUIRE(Env.CTX->CacheArm64ECNativeTrampolineWithOffsets(Env.Thread2->CurrentFrame, FusedNativePC, Offsets) == CachedHost);
+
+      Env.InvalidateRangeAllThreads(Page, FEXCore::Utils::FEX_PAGE_SIZE);
+      CHECK(Env.Thread1->LookupCache->LookupL1(FusedNativePC) == 0);
+      CHECK(Env.Thread2->LookupCache->LookupL1(FusedNativePC) == 0);
+      CHECK(Env.Thread1->LookupCache->FindBlock(Env.Thread1, FusedNativePC) == 0);
+    }
+  }
+
   SECTION("Uncacheable sets LastUncacheableOut; Deferred stays retryable without caching") {
     uint64_t LastUncacheable = 0;
     CHECK(Env.CTX->CacheArm64ECNativeTrampolineWithOffsets(Env.Thread1->CurrentFrame, UncacheablePC, Offsets, &LastUncacheable) == 0);
@@ -774,10 +1319,11 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
   Teb.Peb = &Peb;
   Teb.CpuArea = &CpuArea;
 
-  std::array<uint64_t, 64> GuestStack {};
-  std::array<uint64_t, 64> CallRetStack {};
-  std::array<uint64_t, 64> EmulatorStack {};
+  alignas(16) std::array<uint64_t, 64> GuestStack {};
+  alignas(16) std::array<uint64_t, 64> CallRetStack {};
+  alignas(16) std::array<uint64_t, 64> EmulatorStack {};
   CpuArea.EmulatorStackBase = reinterpret_cast<uint64_t>(&EmulatorStack[48]);
+  CpuArea.EmulatorData0 = reinterpret_cast<uint64_t>(&Frame);
   CpuArea.InSimulation = 1;
 
   Frame.L1Pointer = reinterpret_cast<uint64_t>(L1Sets.data());
@@ -790,14 +1336,18 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
     }
   };
 
-  // Emit real FastLeaf stubs too for Case B comparison.
+  // Emit real FastLeaf stubs too for Case B / AutoDirectLeaf1Arg comparison.
   const auto FastAddrs = FEXCore::CPU::EmitArm64ECFastLeaves(Emit, MakeMockFastLeafOffsets(), true);
+  Frame.DirectCallECLeaf0Arg = FastAddrs.DirectCallECLeaf0Arg;
+  Frame.DirectCallECLeaf1Arg = FastAddrs.DirectCallECLeaf1Arg;
   Frame.FastLeafEnterCS = FastAddrs.FastLeafEnterCS;
   Frame.FastLeafLeaveCS = FastAddrs.FastLeafLeaveCS;
 
-  // Emit exact Module.S-equivalent ExitFunctionEC, ExitFunctionECDirect, and RetToEntryThunk->DispatcherLoopTopEnterEC.
+  // Emit exact Module.S-equivalent ExitFunctionEC, ExitFunctionECDirect, ExitFunctionECFused_Int6,
+  // and RetToEntryThunk->DispatcherLoopTopEnterEC.
   Align16();
-  const uint64_t DispatcherEnterECPC = Emit.GetCursorAddress<uint64_t>();
+  BackwardLabel l_DispatcherEnterEC;
+  (void)Emit.Bind(&l_DispatcherEnterEC);
   {
     // Exact hot path of DispatcherLoopTopEnterEC (CallRetStack hit -> ret TMP2):
     // Entry: x9 = GuestReturnRIP, x17 = CpuArea, sp = GuestRSP
@@ -811,6 +1361,22 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
     Emit.add(Size::i64Bit, Reg::r17, Reg::r17, 0x10);
     Emit.ret(XReg::x11);
   }
+
+  Align16();
+  const uint64_t RetToEntryThunkPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    // Exact hot path of Module.S RetToEntryThunk -> DispatcherLoopTopEnterEC:
+    Emit.ldr(XReg::x17, XReg::x18, offsetof(MockTEB, CpuArea));
+    Emit.movz(WReg::w16, 1);
+    Emit.strb(WReg::w16, XReg::x17, offsetof(MockCPUArea, InSimulation));
+    Emit.mov(XReg::x9, XReg::lr);
+    (void)Emit.b(&l_DispatcherEnterEC);
+  }
+
+  // Reserve a mock DLL .rdata GOT slot pointing to RetToEntryThunkPC inside CodeBuf.
+  Align16();
+  const uint64_t GotSlotAddr = Emit.GetCursorAddress<uint64_t>();
+  Emit.dc64(RetToEntryThunkPC);
 
   Align16();
   const uint64_t ExitFunctionECPC = Emit.GetCursorAddress<uint64_t>();
@@ -857,6 +1423,58 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
   }
 
   Align16();
+  const uint64_t ExitFunctionECFusedInt6PC = Emit.GetCursorAddress<uint64_t>();
+  {
+    // Exact Module.S ExitFunctionECFused_Int6 + ExitFunctionECFusedFastReturn hot path:
+    ForwardLabel l_NoAfp;
+    ForwardLabel l_Aligned;
+    Emit.ldrb(WReg::w17, XReg::x28, offsetof(MockIndirectFrame, AFPActive));
+    Emit.ldr(XReg::x16, XReg::x18, offsetof(MockTEB, CpuArea));
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_NoAfp);
+    Emit.strb(WReg::zr, XReg::x28, offsetof(MockIndirectFrame, AFPActive));
+    (void)Emit.Bind(&l_NoAfp);
+    Emit.strb(WReg::zr, XReg::x16, offsetof(MockCPUArea, InSimulation));
+    Emit.ldr(WReg::w17, XReg::x28, offsetof(MockIndirectFrame, SuspendDoorbell));
+    Emit.add(Size::i64Bit, Reg::r4, Reg::rsp, 0);
+    (void)Emit.tbnz(Reg::r4, 3, &l_Aligned);
+    (void)Emit.Bind(&l_Aligned);
+    Emit.ldr<IndexType::POST>(XReg::x30, XReg::x4, 8);
+    Emit.add(Size::i64Bit, Reg::rsp, Reg::r4, 0);
+    Emit.dc32(0xADBA9FE6U); // stp q6,  q7,  [sp, #-176]!
+    Emit.dc32(0xAD0127E8U); // stp q8,  q9,  [sp, #32]
+    Emit.dc32(0xAD022FEAU); // stp q10, q11, [sp, #64]
+    Emit.dc32(0xAD0337ECU); // stp q12, q13, [sp, #96]
+    Emit.dc32(0xAD043FEEU); // stp q14, q15, [sp, #128]
+    Emit.dc32(0xA90A7BFDU); // stp x29, x30, [sp, #160]
+    Emit.dc32(0x910283FDU); // add x29, sp, #160
+    Emit.ldp<IndexType::OFFSET>(XReg::x4, XReg::x5, XReg::x4, 0x20);
+    Emit.blr(XReg::x9);
+    Emit.mov(XReg::x8, XReg::x0);
+    Emit.dc32(0xA94A7BFDU); // ldp x29, x30, [sp, #160]
+    Emit.dc32(0xAD443FEEU); // ldp q14, q15, [sp, #128]
+    Emit.dc32(0xAD4337ECU); // ldp q12, q13, [sp, #96]
+    Emit.dc32(0xAD422FEAU); // ldp q10, q11, [sp, #64]
+    Emit.dc32(0xAD4127E8U); // ldp q8,  q9,  [sp, #32]
+    Emit.dc32(0xACC59FE6U); // ldp q6,  q7,  [sp], #176
+    // ExitFunctionECFusedFastReturn:
+    Emit.ldr(XReg::x15, XReg::x18, offsetof(MockTEB, CpuArea));
+    Emit.ldr(XReg::x16, XReg::x15, offsetof(MockCPUArea, EmulatorData0));
+    Emit.ldr(XReg::x10, XReg::x15, offsetof(MockCPUArea, EmulatorStackBase));
+    Emit.ldr(XReg::x17, XReg::x16, offsetof(MockIndirectFrame, CallRetSP));
+    Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x12, XReg::x17, 0);
+    Emit.sub(Size::i64Bit, Reg::r11, Reg::r11, Reg::r30);
+    Emit.str(XReg::x16, XReg::x16, offsetof(MockIndirectFrame, CallRetUse));
+    Emit.movz(WReg::w11, 1);
+    Emit.strb(WReg::w11, XReg::x15, offsetof(MockCPUArea, InSimulation));
+    Emit.mov(XReg::x28, XReg::x16);
+    Emit.add(Size::i64Bit, Reg::r23, Reg::rsp, 0);
+    Emit.add(Size::i64Bit, Reg::rsp, Reg::r10, 0);
+    Emit.mov(XReg::x10, XReg::x30);
+    Emit.add(Size::i64Bit, Reg::r17, Reg::r17, 0x10);
+    Emit.ret(XReg::x12);
+  }
+
+  Align16();
   const uint64_t DispatcherLoopTopPC = Emit.GetCursorAddress<uint64_t>();
   {
     // Exact DispatcherLoopTop + LoopTopECCheck + l_ExitToNativeEC hot path (baseline #370):
@@ -867,7 +1485,7 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
     Emit.ldr(XReg::x10, XReg::x10, XReg::x11, ExtendedType::LSL_64, 3);
     Emit.lsr(Size::i64Bit, Reg::r11, Reg::r12, 12);
     Emit.lsrv(Size::i64Bit, Reg::r10, Reg::r10, Reg::r11);
-    Emit.str(XReg::x17, XReg::x28, offsetof(MockIndirectFrame, CallRetSP));
+    Emit.stp<IndexType::OFFSET>(XReg::x17, XReg::zr, XReg::x28, offsetof(MockIndirectFrame, CallRetSP));
     Emit.add(Size::i64Bit, Reg::rsp, Reg::r23, 0);
     Emit.mov(XReg::x9, XReg::x12);
     Emit.ldr(XReg::x11, XReg::x28, offsetof(MockIndirectFrame, ExitFunctionEC));
@@ -876,42 +1494,66 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
 
   Frame.ExitFunctionEC = ExitFunctionECPC;
   Frame.ExitFunctionECDirect = ExitFunctionECDirectPC;
+  Frame.ExitFunctionECFused[static_cast<size_t>(FEXCore::Arm64ECStandardEntryThunkKind::Int6) - 1U] = ExitFunctionECFusedInt6PC;
   Frame.DispatcherLoopTop = DispatcherLoopTopPC;
 
-  // Emit 32 mock native ARM64EC COM methods + their $ientry_thunks (returning via DispatcherEnterECPC).
+  // Emit 32 realistic LLVM ARM64EC Int6 $ientry_thunks + exact 5-insn COM AddRef bodies
+  // so Baseline #370, Unfused Case A, Fused Case A, and AutoDirectLeaf1Arg run the exact same method body.
   std::array<uint64_t, NumMethods> Vtable {};
   std::array<uint64_t, NumMethods> EntryThunks {};
 
   for (size_t i = 0; i < NumMethods; ++i) {
     Align16();
-    // Entry thunk: minimal stub simulating $ientry_thunk + 1-insn COM method + RetToEntryThunk -> DispatcherEnterECPC.
     EntryThunks[i] = Emit.GetCursorAddress<uint64_t>();
-    Emit.add(Size::i64Bit, Reg::r8, Reg::r8, 1); // Simulated method work (increment RAX)
-    // RetToEntryThunk fast return to x64 (re-enter simulation via DispatcherEnterECPC):
-    Emit.ldr(XReg::x17, XReg::x18, offsetof(MockTEB, CpuArea));
-    Emit.movz(WReg::w16, 1);
-    Emit.strb(WReg::w16, XReg::x17, offsetof(MockCPUArea, InSimulation));
-    Emit.mov(XReg::x9, XReg::lr);
-    FEXCore::CPU::EmitArm64ECMovImm64(Emit, XReg::x16, DispatcherEnterECPC);
-    Emit.br(XReg::x16);
+    Emit.dc32(0xADBA9FE6U); // stp q6,  q7,  [sp, #-176]!
+    Emit.dc32(0xAD0127E8U); // stp q8,  q9,  [sp, #32]
+    Emit.dc32(0xAD022FEAU); // stp q10, q11, [sp, #64]
+    Emit.dc32(0xAD0337ECU); // stp q12, q13, [sp, #96]
+    Emit.dc32(0xAD043FEEU); // stp q14, q15, [sp, #128]
+    Emit.dc32(0xA90A7BFDU); // stp x29, x30, [sp, #160]
+    Emit.dc32(0x910283FDU); // add x29, sp, #160
+    Emit.ldp<IndexType::OFFSET>(XReg::x8, XReg::x5, XReg::x4, 0x20);
+    Emit.mov(XReg::x4, XReg::x8);
+    Emit.blr(XReg::x9);
+    Emit.mov(XReg::x8, XReg::x0);
+    {
+      const uint64_t AdrpPC = Emit.GetCursorAddress<uint64_t>();
+      const int64_t PageDelta = static_cast<int64_t>((GotSlotAddr & ~0xFFFULL) - (AdrpPC & ~0xFFFULL));
+      const int64_t Imm21 = PageDelta >> 12;
+      const uint32_t Immlo = static_cast<uint32_t>(Imm21 & 3);
+      const uint32_t Immhi = static_cast<uint32_t>((Imm21 >> 2) & 0x7FFFF);
+      Emit.dc32(0x90000001U | (Immlo << 29U) | (Immhi << 5U)); // adrp x1, GotSlotPage
+      Emit.ldr(XReg::x1, XReg::x1, static_cast<uint32_t>(GotSlotAddr & 0xFFFULL));
+    }
+    Emit.dc32(0xA94A7BFDU); // ldp x29, x30, [sp, #160]
+    Emit.dc32(0xAD443FEEU); // ldp q14, q15, [sp, #128]
+    Emit.dc32(0xAD4337ECU); // ldp q12, q13, [sp, #96]
+    Emit.dc32(0xAD422FEAU); // ldp q10, q11, [sp, #64]
+    Emit.dc32(0xAD4127E8U); // ldp q8,  q9,  [sp, #32]
+    Emit.dc32(0xACC59FE6U); // ldp q6,  q7,  [sp], #176
+    Emit.br(XReg::x1);
 
     Align16();
-    // Place 4-byte entry-thunk offset at [NativePC - 4], followed by NativePC.
+    // Place 4-byte entry-thunk offset at [NativePC - 4], followed by exact 5-insn COM AddRef body.
     const uintptr_t HeaderAddr = Emit.GetCursorAddress<uintptr_t>();
     const uint64_t NativePC = HeaderAddr + 4;
     const int32_t OffsetWord = static_cast<int32_t>(static_cast<int64_t>(EntryThunks[i]) - static_cast<int64_t>(NativePC));
     Emit.dc32(static_cast<uint32_t>(OffsetWord));
     Vtable[i] = Emit.GetCursorAddress<uint64_t>();
     REQUIRE(Vtable[i] == NativePC);
-    Emit.ret();
+    Emit.dc32(0x91004008U); // add x8, x0, #0x10
+    Emit.dc32(0x52800029U); // mov w9, #1
+    Emit.dc32(0xB8E90108U); // ldaddal w9, w8, [x8]
+    Emit.dc32(0x11000500U); // add w0, w8, #1
+    Emit.dc32(0xD65F03C0U); // ret
   }
 
   // Emit a real BranchOps.cpp-identical indirect CALL loop over the 32-entry vtable:
   //   for (iter = 0; iter < IterationsPerMethod; ++iter)
   //     for (m = 0; m < NumMethods; ++m)
-  //       indirect_call(vtable[m])
+  //       indirect_call(vtable[m], x25)
   // Registers: x19 = vtable base, x20 = outer iter count, x22 = inner idx, x24 = guest ret rip,
-  // x21 = end-of-sim address.
+  // x25 = Arg0 (`this` pointer), x21 = end-of-sim address.
   Align16();
   const uint64_t LoopEntryPC = Emit.GetCursorAddress<uint64_t>();
   {
@@ -925,6 +1567,7 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
     (void)Emit.cbz(Size::i64Bit, Reg::r20, &l_Done);
     Emit.and_(Size::i64Bit, Reg::r22, Reg::r20, NumMethods - 1);
     Emit.ldr(XReg::x1, XReg::x19, XReg::x22, ExtendedType::LSL_64, 3); // x1 = RipReg = vtable[m]
+    Emit.mov(XReg::x0, XReg::x25);                                     // x0 = Arg0 (`this`)
 
     // Push guest return RIP on guest stack (x86 CALL semantics)
     Emit.str<IndexType::PRE>(XReg::x24, XReg::x23, -8);
@@ -960,11 +1603,13 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
     Emit.br(XReg::x21);
   }
 
-  const auto RunBench = [&](const std::array<uint64_t, NumMethods>& Table, uint64_t Arg0 = 0) {
+  const auto RunBench = [&](const std::array<uint64_t, NumMethods>& Table, uint64_t Arg0) {
     vixl::aarch64::Decoder Decoder;
     CountingSimulator Sim(&Decoder);
     GuestStack.fill(0);
     CallRetStack.fill(0);
+    Frame.CallRetUse = reinterpret_cast<uint64_t>(&Frame);
+    CpuArea.InSimulation = 1;
     Sim.WriteXRegister(0, Arg0);
     Sim.WriteXRegister(8, 0);
     Sim.WriteXRegister(17, reinterpret_cast<uint64_t>(&CallRetStack[32]));
@@ -974,21 +1619,45 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
     Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
     Sim.WriteXRegister(23, reinterpret_cast<uint64_t>(&GuestStack[32]));
     Sim.WriteXRegister(24, 0x0000'7FF6'0001'0000ULL);
+    Sim.WriteXRegister(25, Arg0);
     Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+    Sim.WriteSp(CpuArea.EmulatorStackBase);
 
     const auto T0 = std::chrono::steady_clock::now();
     Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(LoopEntryPC));
     const auto T1 = std::chrono::steady_clock::now();
     const double Ms = std::chrono::duration<double, std::milli>(T1 - T0).count();
-    return std::tuple {Sim.InsnCount, Sim.ReadXRegister(8), Ms};
+    return std::tuple {Sim.InsnCount, Sim.IndirectBranches, Sim.ReadXRegister(8), Ms};
   };
 
-  // 1. Baseline (#370): L1 empty for native EC targets -> 100% miss -> DispatcherLoopTop -> ExitFunctionEC.
-  const auto [BaseInsns, BaseCalls, BaseMs] = RunBench(Vtable);
-  REQUIRE(BaseCalls == TotalCalls);
+  struct alignas(64) BenchComObject {
+    uint64_t Vtable {};
+    uint64_t Pad {};
+    uint32_t RefCount {0};
+    uint32_t Pad2 {};
+  };
+  BenchComObject ComObj {};
+  REQUIRE((reinterpret_cast<uintptr_t>(&ComObj) & 0xFFFU) <= 0xFE0U);
 
-  // 2. Lane F Case A: populate L1 with per-target Case A (DirectEntryThunk) trampolines for all 32 COM methods!
   const auto TrampOffsets = MakeMockTrampolineOffsets();
+  const auto InsertL1 = [&](uint64_t GuestPC, uint64_t HostTrampPC) {
+    const size_t SetIdx = FEXCore::LookupCache::HashL1Index(GuestPC) & (L1NumSets - 1);
+    auto& Set = L1Sets[SetIdx];
+    if (Set.Ways[0].GuestCode == 0) {
+      Set.Ways[0] = {HostTrampPC, GuestPC};
+    } else {
+      Set.Ways[1] = {HostTrampPC, GuestPC};
+    }
+  };
+
+  // 1. Baseline (#370): L1 empty for native EC targets -> 100% miss -> DispatcherLoopTop -> ExitFunctionEC -> $ientry_thunk.
+  ComObj.RefCount = 0;
+  const auto [BaseInsns, BaseIndBr, BaseCalls, BaseMs] = RunBench(Vtable, reinterpret_cast<uint64_t>(&ComObj));
+  REQUIRE(BaseCalls == TotalCalls);
+  REQUIRE(ComObj.RefCount == TotalCalls);
+
+  // 2. Unfused Case A: L1 hit -> DirectEntryThunk trampoline -> ExitFunctionECDirect -> $ientry_thunk.
+  std::memset(L1Sets.data(), 0, L1Sets.size() * sizeof(FEXCore::LookupCache::L1Set));
   for (size_t i = 0; i < NumMethods; ++i) {
     Align16();
     const uint64_t TrampPC = Emit.GetCursorAddress<uint64_t>();
@@ -996,21 +1665,51 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
       .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
       .EntryThunk = EntryThunks[i],
     };
-    const size_t Bytes = FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, TrampOffsets, Vtable[i], Target);
-    REQUIRE(Bytes > 0);
-    const size_t SetIdx = FEXCore::LookupCache::HashL1Index(Vtable[i]) & (L1NumSets - 1);
-    auto& Set = L1Sets[SetIdx];
-    if (Set.Ways[0].GuestCode == 0) {
-      Set.Ways[0] = {TrampPC, Vtable[i]};
-    } else {
-      Set.Ways[1] = {TrampPC, Vtable[i]};
-    }
+    REQUIRE(FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, TrampOffsets, Vtable[i], Target) > 0);
+    InsertL1(Vtable[i], TrampPC);
   }
-
-  const auto [FastAInsns, FastACalls, FastAMs] = RunBench(Vtable);
+  ComObj.RefCount = 0;
+  const auto [FastAInsns, FastAIndBr, FastACalls, FastAMs] = RunBench(Vtable, reinterpret_cast<uint64_t>(&ComObj));
   REQUIRE(FastACalls == TotalCalls);
+  REQUIRE(ComObj.RefCount == TotalCalls);
 
-  // 3. Lane F Case B: indirect EnterCS + LeaveCS alternating through L1 FastLeaf trampolines!
+  // 3. Fused Case A (Lane 30): L1 hit -> fused trampoline -> ExitFunctionECFused_Int6 -> ExitFunctionECFusedFastReturn.
+  std::memset(L1Sets.data(), 0, L1Sets.size() * sizeof(FEXCore::LookupCache::L1Set));
+  for (size_t i = 0; i < NumMethods; ++i) {
+    Align16();
+    const uint64_t TrampPC = Emit.GetCursorAddress<uint64_t>();
+    FEXCore::HLE::Arm64ECIndirectTarget Target {
+      .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+      .EntryThunk = EntryThunks[i],
+      .FusedKind = FEXCore::Arm64ECStandardEntryThunkKind::Int6,
+    };
+    REQUIRE(FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, TrampOffsets, Vtable[i], Target) > 0);
+    InsertL1(Vtable[i], TrampPC);
+  }
+  ComObj.RefCount = 0;
+  const auto [FusedAInsns, FusedAIndBr, FusedACalls, FusedAMs] = RunBench(Vtable, reinterpret_cast<uint64_t>(&ComObj));
+  REQUIRE(FusedACalls == TotalCalls);
+  REQUIRE(ComObj.RefCount == TotalCalls);
+
+  // 4. AutoDirectLeaf1Arg (Lane 30): L1 hit -> DirectCallECLeaf1Arg -> direct blr x9 (InSimulation == 1).
+  std::memset(L1Sets.data(), 0, L1Sets.size() * sizeof(FEXCore::LookupCache::L1Set));
+  for (size_t i = 0; i < NumMethods; ++i) {
+    Align16();
+    const uint64_t TrampPC = Emit.GetCursorAddress<uint64_t>();
+    FEXCore::HLE::Arm64ECIndirectTarget Target {
+      .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::FastLeaf,
+      .FastLeafKind = FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg,
+      .NativeBodySize = 20,
+    };
+    REQUIRE(FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, TrampOffsets, Vtable[i], Target) > 0);
+    InsertL1(Vtable[i], TrampPC);
+  }
+  ComObj.RefCount = 0;
+  const auto [AutoLeafInsns, AutoLeafIndBr, AutoLeafCalls, AutoLeafMs] = RunBench(Vtable, reinterpret_cast<uint64_t>(&ComObj));
+  REQUIRE(AutoLeafCalls == TotalCalls);
+  REQUIRE(ComObj.RefCount == TotalCalls);
+
+  // 5. Case B FastLeaf: indirect EnterCS + LeaveCS alternating through L1 FastLeaf trampolines!
   std::memset(L1Sets.data(), 0, L1Sets.size() * sizeof(FEXCore::LookupCache::L1Set));
   constexpr uint64_t MockEnterCSAddr = 0x0000'7FF8'9000'1000ULL;
   constexpr uint64_t MockLeaveCSAddr = 0x0000'7FF8'9000'2000ULL;
@@ -1026,8 +1725,8 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
             Emit, TrampOffsets, MockLeaveCSAddr,
             {.Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::FastLeaf, .FastLeafKind = FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS}) ==
           20);
-  L1Sets[FEXCore::LookupCache::HashL1Index(MockEnterCSAddr) & (L1NumSets - 1)].Ways[0] = {EnterTrampPC, MockEnterCSAddr};
-  L1Sets[FEXCore::LookupCache::HashL1Index(MockLeaveCSAddr) & (L1NumSets - 1)].Ways[0] = {LeaveTrampPC, MockLeaveCSAddr};
+  InsertL1(MockEnterCSAddr, EnterTrampPC);
+  InsertL1(MockLeaveCSAddr, LeaveTrampPC);
 
   // Loop decrements x20 from TotalCalls down to 1, indexing (x20 & 31): odd -> Enter, even -> Leave.
   std::array<uint64_t, NumMethods> FastLeafTable {};
@@ -1036,26 +1735,44 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
   }
   // Because TotalCalls is even, first call has (x20 & 1) == 0 -> Enter, next (x20 & 1) == 1 -> Leave.
   MockCriticalSection BenchCS {};
-  const auto [FastBInsns, FastBRax, FastBMs] = RunBench(FastLeafTable, reinterpret_cast<uint64_t>(&BenchCS));
+  const auto [FastBInsns, FastBIndBr, FastBRax, FastBMs] = RunBench(FastLeafTable, reinterpret_cast<uint64_t>(&BenchCS));
   CHECK(FastBRax == 0);
   CHECK(BenchCS.LockCount == -1);
   CHECK(BenchCS.RecursionCount == 0);
 
   const double BasePerCall = static_cast<double>(BaseInsns) / static_cast<double>(TotalCalls);
   const double FastAPerCall = static_cast<double>(FastAInsns) / static_cast<double>(TotalCalls);
+  const double FusedAPerCall = static_cast<double>(FusedAInsns) / static_cast<double>(TotalCalls);
+  const double AutoLeafPerCall = static_cast<double>(AutoLeafInsns) / static_cast<double>(TotalCalls);
   const double FastBPerCall = static_cast<double>(FastBInsns) / static_cast<double>(TotalCalls);
+  const double BaseBrPerCall = static_cast<double>(BaseIndBr) / static_cast<double>(TotalCalls);
+  const double FastABrPerCall = static_cast<double>(FastAIndBr) / static_cast<double>(TotalCalls);
+  const double FusedABrPerCall = static_cast<double>(FusedAIndBr) / static_cast<double>(TotalCalls);
+  const double AutoLeafBrPerCall = static_cast<double>(AutoLeafIndBr) / static_cast<double>(TotalCalls);
+  const double FastBBrPerCall = static_cast<double>(FastBIndBr) / static_cast<double>(TotalCalls);
 
-  std::fprintf(stderr,
-               "\n[Arm64ECIndirectTrampoline Bench] 32-method COM vtable x %zu calls:\n"
-               "  Baseline #370 (L1 miss -> ColdStub -> Dispatcher -> EcCodeBitMap -> ExitEC): %.2f ARM64 insns/call (%.2f ms VIXL)\n"
-               "  Lane F Case A (L1 hit -> DirectEntryThunk trampoline -> ExitECDirect):       %.2f ARM64 insns/call (%.2f ms VIXL, -%.1f%% insns)\n"
-               "  Lane F Case B (L1 hit -> FastLeaf trampoline -> inline EnterCS/LeaveCS):     %.2f ARM64 insns/call (%.2f ms VIXL, -%.1f%% insns)\n",
-               TotalCalls, BasePerCall, BaseMs, FastAPerCall, FastAMs, 100.0 * (1.0 - FastAPerCall / BasePerCall), FastBPerCall, FastBMs,
-               100.0 * (1.0 - FastBPerCall / BasePerCall));
+  std::fprintf(
+    stderr,
+    "\n[Arm64ECIndirectTrampoline Bench] 32-method COM vtable x %zu calls (real Int6 $ientry_thunk + 5-insn AddRef):\n"
+    "  Baseline #370 (L1 miss -> Dispatcher -> EcCodeBitMap -> ExitEC -> thunk):  %.2f insns, %.2f ind-br/call (%.2f ms)\n"
+    "  Unfused Case A (L1 hit -> trampoline -> ExitECDirect -> thunk -> RetTo):   %.2f insns, %.2f ind-br/call (%.2f ms, -%.1f%% insns)\n"
+    "  Fused Case A   (L1 hit -> trampoline -> ExitFunctionECFused_Int6):         %.2f insns, %.2f ind-br/call (%.2f ms, -%.1f%% vs "
+    "un-fused)\n"
+    "  AutoDirectLeaf (L1 hit -> trampoline -> DirectCallECLeaf1Arg):             %.2f insns, %.2f ind-br/call (%.2f ms, -%.1f%% vs "
+    "un-fused)\n"
+    "  FastLeaf CS    (L1 hit -> trampoline -> inline EnterCS/LeaveCS):           %.2f insns, %.2f ind-br/call (%.2f ms, -%.1f%% vs "
+    "base)\n",
+    TotalCalls, BasePerCall, BaseBrPerCall, BaseMs, FastAPerCall, FastABrPerCall, FastAMs, 100.0 * (1.0 - FastAPerCall / BasePerCall),
+    FusedAPerCall, FusedABrPerCall, FusedAMs, 100.0 * (1.0 - FusedAPerCall / FastAPerCall), AutoLeafPerCall, AutoLeafBrPerCall, AutoLeafMs,
+    100.0 * (1.0 - AutoLeafPerCall / FastAPerCall), FastBPerCall, FastBBrPerCall, FastBMs, 100.0 * (1.0 - FastBPerCall / BasePerCall));
 
-  // Verify material instruction reduction (>= 25% fewer total ARM64 instructions including the mock thunk & return!).
+  // Verify material instruction and indirect-branch reductions at every tier:
   CHECK(FastAInsns < BaseInsns);
   CHECK(FastAPerCall <= BasePerCall - 15.0);
+  CHECK(FusedAInsns < FastAInsns);
+  CHECK(FusedABrPerCall <= FastABrPerCall - 2.0);
+  CHECK(AutoLeafInsns < FusedAInsns);
+  CHECK(AutoLeafPerCall <= FastAPerCall - 25.0);
   CHECK(FastBPerCall < FastAPerCall);
 
   munmap(CodeBuf, CodeBufSize);

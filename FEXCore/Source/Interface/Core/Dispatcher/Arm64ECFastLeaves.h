@@ -2,6 +2,7 @@
 #pragma once
 
 #include <CodeEmitter/Emitter.h>
+#include <FEXCore/Core/Arm64ECEntryThunk.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -734,9 +735,11 @@ inline void EmitArm64ECInlineTlsSetValueFastPath(ARMEmitter::Emitter& Emit, cons
 }
 
 struct Arm64ECIndirectTrampolineOffsets {
+  // CPUState::callret_use follows it.
   size_t CallRetSP {};
   size_t ExitFunctionECDirect {};
   size_t ExitFunctionECReturn {};
+  size_t ExitFunctionECFusedBase {};
   size_t DirectCallECLeaf0Arg {};
   size_t DirectCallECLeaf1Arg {};
   size_t FastLeafQPC {};
@@ -762,6 +765,14 @@ struct Arm64ECIndirectTrampolineOffsets {
     case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue: return FastLeafTlsSetValue;
     default: return 0;
     }
+  }
+
+  constexpr size_t OffsetOfFusedEntry(FEXCore::Arm64ECStandardEntryThunkKind Kind) const {
+    const size_t Raw = static_cast<size_t>(Kind);
+    if (!ExitFunctionECFusedBase || Raw == 0 || Raw > FEXCore::ARM64EC_FUSED_ENTRY_COUNT) {
+      return 0;
+    }
+    return ExitFunctionECFusedBase + (Raw - 1) * sizeof(uint64_t);
   }
 };
 
@@ -804,12 +815,28 @@ inline size_t EmitArm64ECIndirectTrampoline(ARMEmitter::Emitter& Emit, const Arm
 
   switch (Target.Kind) {
   case FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk: {
+    if (Target.FusedKind != FEXCore::Arm64ECStandardEntryThunkKind::None) {
+      const size_t FusedOffset = Offsets.OffsetOfFusedEntry(Target.FusedKind);
+      if (!FusedOffset) {
+        return 0;
+      }
+      // Hoist the STATE pointer load before the ALU setup to hide L1D load-use latency.
+      // Dynamic load from Thread->ExitFunctionECFused[idx] means fused-entry revocation
+      // (overwriting the table with &ExitFunctionEC) redirects cached trampolines immediately.
+      Emit.ldr(XReg::x11, StateReg, FusedOffset);
+      Emit.stp<IndexType::OFFSET>(CallRetSP, XReg::zr, StateReg, Offsets.CallRetSP);
+      Emit.add(Size::i64Bit, Reg::rsp, GuestRSP.R(), 0);
+      EmitArm64ECMovImm64(Emit, XReg::x9, NativeECAddr);
+      Emit.br(XReg::x11);
+      break;
+    }
+
     if (!Target.EntryThunk || !Offsets.ExitFunctionECDirect) {
       return 0;
     }
     // Hoist the STATE pointer load before the ALU setup to hide L1D load-use latency.
     Emit.ldr(XReg::x11, StateReg, Offsets.ExitFunctionECDirect);
-    Emit.str(CallRetSP, StateReg, Offsets.CallRetSP);
+    Emit.stp<IndexType::OFFSET>(CallRetSP, XReg::zr, StateReg, Offsets.CallRetSP);
     Emit.add(Size::i64Bit, Reg::rsp, GuestRSP.R(), 0);
     EmitArm64ECMovImm64(Emit, XReg::x9, NativeECAddr);
 
@@ -863,7 +890,7 @@ inline size_t EmitArm64ECIndirectTrampoline(ARMEmitter::Emitter& Emit, const Arm
       return 0;
     }
     Emit.ldr(XReg::x11, StateReg, Offsets.ExitFunctionECReturn);
-    Emit.str(CallRetSP, StateReg, Offsets.CallRetSP);
+    Emit.stp<IndexType::OFFSET>(CallRetSP, XReg::zr, StateReg, Offsets.CallRetSP);
     Emit.add(Size::i64Bit, Reg::rsp, GuestRSP.R(), 0);
     EmitArm64ECMovImm64(Emit, XReg::x9, NativeECAddr);
     Emit.br(XReg::x11);
