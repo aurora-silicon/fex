@@ -97,6 +97,7 @@ private:
   uint64_t ThreadDispatchRemoveCodeEntry {};
   uint64_t SerializeHandlerAddress {};
   uint64_t ExitFunctionLinkerAddress {};
+  uint64_t IndirectBranchLinkerAddress {};
   uint64_t CompileHotBlockAddress {};
   uint64_t UnlinkedExitAddress {};
   uint64_t SignalHandlerReturnAddress {};

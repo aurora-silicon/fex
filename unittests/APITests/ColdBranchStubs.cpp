@@ -196,57 +196,58 @@ TEST_CASE("ColdBranchStubs - RET falls straight through into ret and cold miss s
   CHECK(Lines[*GuardIdx + 2] == "br x1");
 }
 
-TEST_CASE("ColdBranchStubs - Indirect JMP and CALL invert L1 hit to fall-through cbnz") {
+TEST_CASE("ColdBranchStubs - Indirect JMP and CALL emit 2-entry inline PIC with out-of-line L1 fallback") {
   RequireDisassembly();
   JITTestEnv Env;
 
-  SECTION("Indirect JMP falls through into br x1 with out-of-line Way-1 + Dispatcher stub") {
+  SECTION("Indirect JMP emits 5-insn inline PIC Slot 0 check and out-of-line Slot 1 + 2-way L1 fallback") {
     // jmp rax
     const auto Lines = Env.CompileBytes({0xFF, 0xE0});
 
-    const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0]");
-    REQUIRE(L1Idx.has_value());
-    REQUIRE(*L1Idx + 3 < Lines.size());
-    CHECK(Lines[*L1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 2].find("cbnz x2, #+") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 3] == "br x1");
+    // Hot path: b PicLink0 (gate), ldr x0, pc+# (Slot 0 GuestRIP), sub x0, x0, x4, cbnz x0, PicMiss0, b PicRelink0.
+    const auto SubIdx = FindFirstContaining(Lines, "sub x0, x0, x4");
+    REQUIRE(SubIdx.has_value());
+    REQUIRE(*SubIdx >= 2);
+    REQUIRE(*SubIdx + 2 < Lines.size());
+    CHECK(Lines[*SubIdx - 2].find("b #+") == 0);
+    CHECK(Lines[*SubIdx - 1].find("ldr x0, pc+") == 0);
+    CHECK(Lines[*SubIdx + 1].find("cbnz x0, #+") == 0);
+    CHECK(Lines[*SubIdx + 2].find("b #+") == 0);
 
-    // Out-of-line cold stub after hot `br x1` probes Way 1 at [x0, #16], dispatches on hit,
-    // and otherwise loads DispatcherLoopTop and ends in `br x1`.
-    const auto Way1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0, #16]", *L1Idx + 4);
+    // Out-of-line PicL1Direct probes Way 0 and Way 1 before DispatcherLoopTop and ends in `br x1`.
+    const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0]", *SubIdx + 3);
+    REQUIRE(L1Idx.has_value());
+    const auto Way1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0, #16]", *L1Idx + 1);
     REQUIRE(Way1Idx.has_value());
-    REQUIRE(*Way1Idx + 6 < Lines.size());
-    CHECK(Lines[*Way1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
-    CHECK(Lines[*Way1Idx + 2].find("cbnz x2, #+") != fextl::string::npos);
-    CHECK(Lines[*Way1Idx + 3] == "br x1");
-    CHECK(Lines[*Way1Idx + 4].find("ldr x1, [x28") != fextl::string::npos);
-    CHECK(Lines[*Way1Idx + 5].find("str ") != fextl::string::npos);
-    CHECK(Lines[*Way1Idx + 6] == "br x1");
+    const auto BrIdx = FindFirstContaining(Lines, "br x1", *Way1Idx + 1);
+    REQUIRE(BrIdx.has_value());
   }
 
-  SECTION("Indirect CALL with known return block falls through into adr+stp+blr x1") {
+  SECTION("Indirect CALL with known return block emits 7-insn inline PIC ending in direct bl") {
     // call rax; mov eax, 1; ud2 (avoid 0x90 nop after call, which Frontend treats as noreturn padding)
     const auto Lines = Env.CompileBytes({0xFF, 0xD0, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x0B});
 
-    const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0]");
-    REQUIRE(L1Idx.has_value());
-    REQUIRE(*L1Idx + 5 < Lines.size());
-    CHECK(Lines[*L1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 2].find("cbnz x2, #+") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 3].find("adr x0, #+0xc") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 4].find("stp ") != fextl::string::npos);
-    CHECK(Lines[*L1Idx + 5] == "blr x1");
+    // Hot path: b PicLink0, ldr x0, pc+#, sub x0, x0, x4, cbnz x0, PicMiss0, adr x0, #+0xc, stp, bl PicRelink0.
+    const auto SubIdx = FindFirstContaining(Lines, "sub x0, x0, x4");
+    REQUIRE(SubIdx.has_value());
+    REQUIRE(*SubIdx >= 2);
+    REQUIRE(*SubIdx + 4 < Lines.size());
+    CHECK(Lines[*SubIdx - 2].find("b #+") == 0);
+    CHECK(Lines[*SubIdx - 1].find("ldr x0, pc+") == 0);
+    CHECK(Lines[*SubIdx + 1].find("cbnz x0, #+") == 0);
+    CHECK(Lines[*SubIdx + 2].find("adr x0, #+0xc") == 0);
+    CHECK(Lines[*SubIdx + 3].find("stp ") == 0);
+    CHECK(Lines[*SubIdx + 4].find("bl #+") == 0);
 
-    // Out-of-line cold stub after hot `blr x1` probes Way 1 at [x0, #16] and branches back
-    // to `adr x0, #+0xc` on either Way-1 hit (cbz) or DispatcherLoopTop fallback (b).
-    const auto Way1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0, #16]", *L1Idx + 6);
+    // Out-of-line PicL1Direct probes Way 0 and Way 1 and uses `blr x1` followed by `b #-` to CallReturnLabel.
+    const auto L1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0]", *SubIdx + 5);
+    REQUIRE(L1Idx.has_value());
+    const auto Way1Idx = FindFirstContaining(Lines, "ldp x1, x2, [x0, #16]", *L1Idx + 1);
     REQUIRE(Way1Idx.has_value());
-    REQUIRE(*Way1Idx + 5 < Lines.size());
-    CHECK(Lines[*Way1Idx + 1].find("sub x2, x2,") != fextl::string::npos);
-    CHECK(Lines[*Way1Idx + 2].find("cbz x2, #-") != fextl::string::npos);
-    CHECK(Lines[*Way1Idx + 3].find("ldr x1, [x28") != fextl::string::npos);
-    CHECK(Lines[*Way1Idx + 4].find("str ") != fextl::string::npos);
-    CHECK(Lines[*Way1Idx + 5].find("b #-") != fextl::string::npos);
+    const auto BlrIdx = FindFirstContaining(Lines, "blr x1", *Way1Idx + 1);
+    REQUIRE(BlrIdx.has_value());
+    REQUIRE(*BlrIdx + 1 < Lines.size());
+    CHECK(Lines[*BlrIdx + 1].find("b #-") == 0);
   }
 }
 
@@ -265,14 +266,17 @@ TEST_CASE("ColdBranchStubs - Truncated CALL (invalid CallReturnBlock) uses b/br 
     CHECK(Lines[*PushZeroIdx + 1].find("bl ") == fextl::string::npos);
   }
 
-  SECTION("Indirect CALL followed by INT3 padding emits br (not blr)") {
+  SECTION("Indirect CALL followed by INT3 padding emits jump-form PIC with b/br (not bl/blr)") {
     // call rax; int3
     const auto Lines = Env.CompileBytes({0xFF, 0xD0, 0xCC});
 
     const auto PushZeroIdx = FindFirstContaining(Lines, "stp xzr, xzr, [x25, #-16]!");
     REQUIRE(PushZeroIdx.has_value());
-    REQUIRE(*PushZeroIdx + 1 < Lines.size());
-    CHECK(Lines[*PushZeroIdx + 1] == "br x1");
+    REQUIRE(*PushZeroIdx + 5 < Lines.size());
+    CHECK(Lines[*PushZeroIdx + 1].find("b #+") == 0);
+    CHECK(Lines[*PushZeroIdx + 5].find("b #+") == 0);
+    CHECK(FindFirstContaining(Lines, "br x1", *PushZeroIdx + 6).has_value());
+    CHECK(CountContaining(Lines, "bl ") == 0);
     CHECK(CountContaining(Lines, "blr ") == 0);
   }
 }

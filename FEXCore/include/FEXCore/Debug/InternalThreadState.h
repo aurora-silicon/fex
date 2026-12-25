@@ -127,6 +127,12 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // Can be reprotected as RO to trigger an interrupt at generated code block entrypoints
   alignas(FEXCore::Utils::FEX_PAGE_SIZE) uint8_t InterruptFaultPage[FEXCore::Utils::FEX_PAGE_SIZE];
 
+  // Dispatcher trampoline and JIT callback for indirect-branch inline PIC linking/latching.
+  // Placed after InterruptFaultPage so BaseFrameState -> InterruptFaultPage stays 3776 bytes
+  // on every platform (Linux, ARM64EC, WOW64) without altering DiskCache's fault-page offset.
+  uint64_t IndirectBranchLinker {};
+  uint64_t IndirectBranchLink {};
+
 #ifdef ARCHITECTURE_arm64ec
   // Direct exit-thunk return handler used by Dispatcher::l_ExitReturnToEC (placed after
   // InterruptFaultPage so BaseFrameState -> InterruptFaultPage offset stays 3776 bytes).
@@ -134,6 +140,20 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
 #endif
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
+static_assert((offsetof(FEXCore::Core::InternalThreadState, IndirectBranchLinker) -
+               offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) %
+                  8 ==
+                0 &&
+              (offsetof(FEXCore::Core::InternalThreadState, IndirectBranchLinker) -
+               offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) <= 32760,
+              "IndirectBranchLinker offset from BaseFrameState must fit scaled ldr immediate");
+static_assert((offsetof(FEXCore::Core::InternalThreadState, IndirectBranchLink) -
+               offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) %
+                  8 ==
+                0 &&
+              (offsetof(FEXCore::Core::InternalThreadState, IndirectBranchLink) -
+               offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) <= 32760,
+              "IndirectBranchLink offset from BaseFrameState must fit scaled ldr immediate");
 // Maximum unsigned-offset store range for fault page.
 static_assert(
   (offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) <= 65520,

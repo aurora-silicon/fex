@@ -420,6 +420,45 @@ DEF_OP(ExitFunction) {
       return;
     }
 
+    const bool IsCall = Op->Hint == IR::BranchHint::Call;
+    const bool KnownCallReturn = IsCall && !Op->CallReturnBlock.IsInvalid();
+
+    if (!HotCount && !RequiresFarARM64Jumps) {
+      // 2-entry CMODX-safe direct-branch inline PIC with megamorphic L1 latch.
+      // Only B, BL, and NOP instructions are ever patched at runtime.
+      if (IsCall && !KnownCallReturn) {
+        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+      }
+
+      PendingIndirectPicStubs.emplace_back(PendingIndirectPicStub {
+        .RipReg = RipReg,
+        .CallReturnAddressReg = KnownCallReturn ? GetReg(Op->CallReturnAddress) : ARMEmitter::Reg::zr,
+        .KnownCallReturn = KnownCallReturn,
+      });
+      auto& Stub = PendingIndirectPicStubs.back();
+
+      Stub.HotSiteAddress = GetCursorAddress<uint64_t>();
+      b_OrRestart(&Stub.PicLink0Label);
+      ldr(TMP1, &Stub.Pic0RecordLabel);
+      sub(TMP1, TMP1, RipReg.X());
+      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Stub.PicMiss0Label);
+
+      if (KnownCallReturn) {
+        ARMEmitter::ForwardLabel l_CallReturn;
+        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        (void)adr(TMP1, &l_CallReturn);
+        stp<ARMEmitter::IndexType::PRE>(Stub.CallReturnAddressReg.X(), TMP1, REG_CALLRET_SP, -0x10);
+        Stub.Branch0Address = GetCursorAddress<uint64_t>();
+        bl_OrRestart(&Stub.PicRelink0Label);
+        (void)Bind(&l_CallReturn);
+        (void)Bind(&Stub.CallReturnLabel);
+      } else {
+        Stub.Branch0Address = GetCursorAddress<uint64_t>();
+        b_OrRestart(&Stub.PicRelink0Label);
+      }
+      return;
+    }
+
     // 2-way set-associative L1 Cache: probe Way 0 inline and fall straight through on hit.
     // Way 1 probe and DispatcherLoopTop miss fallback live out-of-line in PendingL1ColdStubs.
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
@@ -435,7 +474,6 @@ DEF_OP(ExitFunction) {
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
     sub(TMP3, TMP3, RipReg.X());
 
-    const bool IsCall = Op->Hint == IR::BranchHint::Call;
     PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});
     auto& Stub = PendingL1ColdStubs.back();
     cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP3, &Stub.ColdLabel);

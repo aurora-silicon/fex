@@ -205,13 +205,14 @@ TEST_CASE("CallReturnNopPadding - lone unaligned 0x90 after CALL keeps CallRetur
     CHECK(Env.HasBlockAt(InstEnd));
 
 #ifdef VIXL_DISASSEMBLER
-    // Must emit CallRetStack push + blr x1 (NOT zeroed stp xzr, xzr + br x1).
-    const auto L1Idx = Env.FindDisasm("ldp x1, x2, [x0]");
-    REQUIRE(L1Idx.has_value());
-    REQUIRE(*L1Idx + 5 < Env.Capture.Lines.size());
-    CHECK(Env.Capture.Lines[*L1Idx + 3].find("adr x0, #+0xc") != fextl::string::npos);
-    CHECK(Env.Capture.Lines[*L1Idx + 4].find("stp ") != fextl::string::npos);
-    CHECK(Env.Capture.Lines[*L1Idx + 5] == "blr x1");
+    // Must emit CallRetStack push + direct bl (inline PIC) and blr x1 (out-of-line L1 fallback),
+    // NOT zeroed stp xzr, xzr + br x1.
+    const auto AdrIdx = Env.FindDisasm("adr x0, #+0xc");
+    REQUIRE(AdrIdx.has_value());
+    REQUIRE(*AdrIdx + 2 < Env.Capture.Lines.size());
+    CHECK(Env.Capture.Lines[*AdrIdx + 1].find("stp ") != fextl::string::npos);
+    CHECK(Env.Capture.Lines[*AdrIdx + 2].find("bl #+") == 0);
+    CHECK(Env.HasDisasm("blr x1"));
     CHECK_FALSE(Env.HasDisasm("stp xzr, xzr, [x25, #-16]!"));
 #endif
     CHECK(Env.CountCallReturnBlocks(0x000) == 1);
@@ -292,8 +293,11 @@ TEST_CASE("CallReturnNopPadding - padding runs, prefixed NOPs, 16-byte alignment
 #ifdef VIXL_DISASSEMBLER
     const auto PushZeroIdx = Env.FindDisasm("stp xzr, xzr, [x25, #-16]!");
     REQUIRE(PushZeroIdx.has_value());
-    REQUIRE(*PushZeroIdx + 1 < Env.Capture.Lines.size());
-    CHECK(Env.Capture.Lines[*PushZeroIdx + 1] == "br x1");
+    REQUIRE(*PushZeroIdx + 5 < Env.Capture.Lines.size());
+    CHECK(Env.Capture.Lines[*PushZeroIdx + 1].find("b #+") == 0);
+    CHECK(Env.Capture.Lines[*PushZeroIdx + 5].find("b #+") == 0);
+    CHECK(Env.HasDisasm("br x1"));
+    CHECK_FALSE(Env.HasDisasm("bl "));
     CHECK_FALSE(Env.HasDisasm("blr "));
 #endif
     CHECK(Env.CountCallReturnBlocks(CallOffset) == 0);

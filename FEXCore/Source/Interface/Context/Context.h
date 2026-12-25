@@ -56,6 +56,33 @@ struct FEX_PACKED ExitFunctionLinkData {
   int64_t CallerOffset;
 };
 
+struct FEX_PACKED IndirectBranchPicData {
+  static constexpr uint8_t FLAG_IS_CALL = 1U << 0;
+  static constexpr uint8_t FLAG_SLOT1 = 1U << 1;
+
+  static constexpr uint8_t STATE_EMPTY = 0;
+  static constexpr uint8_t STATE_BOUND = 1;
+  static constexpr uint8_t STATE_DISABLED = 2;
+
+  static constexpr uint32_t DEFAULT_MEGA_MISS_THRESHOLD = 16;
+
+  // Bound guest RIP (write-once under BlockLinksLock before the gate opens; 0 while STATE_EMPTY).
+  uint64_t GuestRIP;
+  // Signed byte offsets relative to `this` (position-independent across CodeCache/DiskCache/carried blocks).
+  int32_t GateOffset;
+  int32_t BranchOffset;
+  int32_t RelinkOffset;
+  int32_t L1DirectOffset;
+  // Remaining misses past both PIC slots before latching the site directly to PicL1Direct (Slot 0 record).
+  uint32_t MissCountdown;
+  uint8_t Flags;
+  uint8_t State;
+  uint16_t Reserved;
+};
+static_assert(sizeof(IndirectBranchPicData) == 32);
+static_assert(offsetof(IndirectBranchPicData, GuestRIP) == 0);
+static_assert(offsetof(IndirectBranchPicData, MissCountdown) == 24);
+
 struct CustomIRResult {
   void* Creator;
   void* Data;
