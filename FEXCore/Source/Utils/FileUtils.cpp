@@ -38,7 +38,24 @@ FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& 
             S_ISDIR(Stat.st_mode) ? PathInfo::PathType::Directory :
                                     PathInfo::PathType::Other,
     .SecondsSinceWrite = static_cast<int64_t>(::time(nullptr)) - static_cast<int64_t>(Stat.st_mtime),
+    .Size = static_cast<uint64_t>(Stat.st_size),
+    .BelongsToUser = Stat.st_uid == ::geteuid(),
   };
+}
+
+FEX_DEFAULT_VISIBILITY bool IsRootInFolderOfUser(fextl::string Path) {
+  if (::geteuid() != 0) {
+    return false;
+  }
+  while (!Path.empty()) {
+    struct stat Stat {};
+    if (::stat(Path.c_str(), &Stat) == 0 && Stat.st_uid != 0) {
+      return true;
+    }
+    const auto Separator = Path.rfind('/');
+    Path.resize(Separator == fextl::string::npos ? 0 : Separator);
+  }
+  return false;
 }
 
 FEX_DEFAULT_VISIBILITY bool SetWriteTimeToNow(const fextl::string& Path) {
@@ -272,7 +289,13 @@ FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& 
             (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)                               ? PathInfo::PathType::Directory :
                                                                                                PathInfo::PathType::Regular,
     .SecondsSinceWrite = static_cast<int64_t>(ToTicks(Now) - ToTicks(Data.ftLastWriteTime)) / TICKS_PER_SECOND,
+    .Size = (uint64_t {Data.nFileSizeHigh} << 32) | Data.nFileSizeLow,
+    .BelongsToUser = true,
   };
+}
+
+FEX_DEFAULT_VISIBILITY bool IsRootInFolderOfUser(fextl::string) {
+  return false;
 }
 
 FEX_DEFAULT_VISIBILITY bool SetWriteTimeToNow(const fextl::string& Path) {

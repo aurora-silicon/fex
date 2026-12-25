@@ -17,14 +17,25 @@ struct PathInfo {
   } Type;
   // Negative if the time of the last write is in the future.
   int64_t SecondsSinceWrite;
+  // In bytes, for a regular file
+  uint64_t Size;
+  // Always true on Windows
+  bool BelongsToUser;
 };
 
 /**
- * @brief Returns the type and the age of what is at the path. Links aren't followed, they are of the type Other.
+ * @brief Returns the type, the age, the size and the owner of what is at the path. Links aren't followed, they are of the type Other.
  *
  * Path must not end with a separator, or a link to a directory would be followed.
  */
 FEX_DEFAULT_VISIBILITY std::optional<PathInfo> GetPathInfo(const fextl::string& Path);
+
+/**
+ * @brief Returns if this process runs as root and the path is in a folder of another user, who can't access what root creates there.
+ *
+ * All folders on the path count: one of root in there is from an earlier program that ran as root. Always false on Windows.
+ */
+FEX_DEFAULT_VISIBILITY bool IsRootInFolderOfUser(fextl::string Path);
 
 /**
  * @brief Sets the time of the last write to the current time. Changes nothing else.

@@ -268,12 +268,22 @@
           "Once a generation is full, stores go to the next one, and the generations before the previous one are deleted."
         ]
       },
+      "DiskCacheMaxTotalSize": {
+        "Type": "uint64",
+        "Default": "4294967296",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Size limit on all disk caches together, with those of other FEX versions and settings. Default 4G, 0 for no limit",
+          "The caches that weren't used for the longest time are deleted first. The one of the program that does this stays,",
+          "and so do the ones in its DiskCacheRODBNames."
+        ]
+      },
       "DiskCachePruneStaleEntries": {
         "Type": "bool",
         "Default": "true",
         "AffectsCodeGen": "false",
         "Desc": [
-          "Allows FEX to prune stale disk cache entries on startup.",
+          "Allows FEX to prune stale disk cache entries.",
           "Frees space by removing the caches of other FEX versions that weren't used for two weeks."
         ]
       }
