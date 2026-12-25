@@ -27,6 +27,7 @@ set(TESTS
   LookupCacheL1
   MemoryNotifyLock
   MissingBlocks
+  OldCodeBufferUse
   PageSizeExec
   PatchableDataMasks
   RegisterAllocationSpillSlots
@@ -136,6 +137,7 @@ target_include_directories(InlineSMCChecks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/
 target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(MissingBlocks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(OldCodeBufferUse PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RetpolineLowering PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -148,6 +150,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(CallRetStackUse PRIVATE vixl::vixl)
   target_link_libraries(ColdBranchStubs PRIVATE vixl::vixl)
+  target_link_libraries(OldCodeBufferUse PRIVATE vixl::vixl)
   target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
 endif()

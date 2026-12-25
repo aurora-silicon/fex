@@ -448,7 +448,7 @@ TEST_CASE("ParkedThread - the call-return stack isn't taken for empty because th
   REQUIRE(Env.CTX->ParkThread(Env.Thread));
   Env.CTX->ResetParkedThread(Env.Thread, Creator);
   Env.CTX->UnparkThread(Env.Thread);
-  CHECK(Env.Thread->CurrentFrame->State.callret_use == CPUState::CALLRET_LEFT);
+  CHECK(Env.Thread->CurrentFrame->State.callret_use == CPUState::CALLRET_OUTSIDE);
 
   // No code was dropped, so the new thread has what the old one left.
   REQUIRE(Env.CallRetStack[0] == 0x10010);
@@ -457,7 +457,7 @@ TEST_CASE("ParkedThread - the call-return stack isn't taken for empty because th
   CHECK(Env.CallRetStack[0] == 0);
 
   auto New = Env.CTX->CreateThread(&Creator);
-  CHECK(New->CurrentFrame->State.callret_use == CPUState::CALLRET_LEFT);
+  CHECK(New->CurrentFrame->State.callret_use == CPUState::CALLRET_OUTSIDE);
   Env.CTX->DestroyThread(New);
 }
 

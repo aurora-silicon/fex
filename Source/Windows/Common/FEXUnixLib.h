@@ -40,6 +40,8 @@ bool SetKernelUnalignedAtomicControl(uint64_t Flags);
 void VirtualTHPControl(const void* Ptr, size_t Size, FEXCore::Allocator::THPControl Control);
 void VirtualAdviseCold(const void* Ptr, size_t Size);
 bool VirtualMadviseDontNeed(const void* Ptr, size_t Size);
+// See FEXCore::Allocator::ProcessBarrier. Wine's NtFlushProcessWriteBuffers does the same, but doesn't tell if it failed.
+bool ProcessBarrier();
 void VirtualName(const char* Name, const void* Ptr, size_t Size);
 
 struct SHMSlotResult {

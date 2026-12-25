@@ -121,6 +121,10 @@ struct CodeBuffer {
   // (see ContextImpl::RetireOldCodeBuffers). The memory stays valid while any thread still references it.
   bool Retired {false};
 
+  // Set when the memory of this generation goes back to the system while threads still reference it (see
+  // ContextImpl::GiveBackOldCodeBuffers). Nothing else gets its addresses until the last one has left.
+  bool GivenBack {false};
+
   CodeBuffer(size_t Size, bool ShouldBeNamed);
   CodeBuffer(const CodeBuffer&) = delete;
   CodeBuffer& operator=(const CodeBuffer&) = delete;

@@ -228,6 +228,11 @@ public:
    */
   FEX_DEFAULT_VISIBILITY virtual bool IsAddressInCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const = 0;
 
+  // Whether the address is in a code buffer whose memory went back to the system because the thread was outside of translated code. The
+  // thread must never run there. If it does, it has found a way back that ContextImpl::GiveBackOldCodeBuffers doesn't know. This only
+  // tells such a crash from one of the guest.
+  FEX_DEFAULT_VISIBILITY virtual bool IsAddressInGivenBackCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const = 0;
+
   /**
    * @brief Informs the context if hardware TSO is supported.
    * Once hardware TSO is enabled, then TSO emulation through atomics is disabled and relies on the hardware.

@@ -1007,6 +1007,12 @@ void Dispatcher::EmitDispatcher() {
     // spilling/filling static FPRs (v16..v31) and serializing FPCR updates.
     ThreadDispatchSyscallHandler = GetCursorAddress<uint64_t>();
 
+    // The block doesn't get control back, so its code buffer isn't needed while the thread waits in the system call.
+    const auto MarkOutside = [this]() {
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, FEXCore::Core::CPUState::CALLRET_OUTSIDE);
+      str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_use));
+    };
+
     if (EnableDirectPassthrough) {
       constexpr uint64_t X64_IOCTL_TYPE_UFFDIO = 0xAA;
       constexpr uint64_t ARM64_SYS_IOCTL = 29;
@@ -1021,6 +1027,7 @@ void Dispatcher::EmitDispatcher() {
                               .FPRs = false,
                               .FPCR = false,
                             });
+      MarkOutside();
 
       // Mark InSyscallInfo with 0xFFFF (all static GPRs spilled) | SRA_FPR_UNSPILLED
       // (static FPRs v16..v31 live in hardware regs / ucontext) before checking pending signals
@@ -1177,6 +1184,7 @@ void Dispatcher::EmitDispatcher() {
       }
     } else {
       SpillStaticRegs(TMP1);
+      MarkOutside();
 
       // Store in the state that we are in a syscall
       // 16bit LoadConstant to be a single instruction

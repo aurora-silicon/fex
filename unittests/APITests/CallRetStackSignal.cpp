@@ -116,7 +116,7 @@ TEST_CASE("CallRetStackSignal - a stack that a signal handler has used isn't emp
   HostContext::SetSp(&Context, reinterpret_cast<uint64_t>(HostStack.data() + HostStack.size()));
 
   Drop();
-  REQUIRE(State.callret_use == CPUState::CALLRET_EMPTY);
+  REQUIRE(State.callret_use == (CPUState::CALLRET_OUTSIDE | CPUState::CALLRET_EMPTY));
 
   // The signal arrives before the drop is counted. If it was counted, rt_sigreturn would empty the stack.
   SendSignal(SIGUSR1, SI_USER, &Context);

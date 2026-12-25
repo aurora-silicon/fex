@@ -509,8 +509,9 @@ static void InitializeThreadState(FEXCore::Core::InternalThreadState* Thread) {
   State.L1Pointer = Thread->LookupCache->GetL1Pointer();
   State.L1Mask = Thread->LookupCache->GetScaledL1PointerMask();
   State.DeferredSignalRefCount.Store(0);
-  // That the stack of the creator is empty says nothing about this one, which can be from a parked thread.
-  State.callret_use = FEXCore::Core::CPUState::CALLRET_LEFT;
+  // That the stack of the creator is empty says nothing about this one, which can be from a parked thread. The thread hasn't run anything
+  // yet. Under Wine, some never do.
+  State.callret_use = FEXCore::Core::CPUState::CALLRET_OUTSIDE;
 }
 
 FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Core::CPUState* NewThreadState) {
@@ -1636,6 +1637,7 @@ void ContextImpl::QueueRetireOldCodeBuffers() {
       : CTX {CTX} {}
     void Run() override {
       CTX->RetireOldCodeBuffers();
+      CTX->GiveBackOldCodeBuffers();
     }
     ContextImpl* CTX;
   };
@@ -1766,13 +1768,150 @@ void ContextImpl::RetireOldCodeBuffers() {
     SeverRetiredLinks();
   }
 
-  // 5. Nothing can look these generations up anymore. Any thread still inside one leaves at its next block exit
-  //    (or when it returns from a blocking syscall / signal handler). Tell the kernel to reclaim these pages first
-  //    under memory pressure (MADV_COLD on Linux and via FEXUnixLib::Madvise on Win32/ARM64EC).
-  for (auto& Buffer : Retired) {
-    // Except the one whose blocks are copied out next.
-    if (Buffer != ReuseSource) {
-      Allocator::VirtualAdviseCold(Buffer->GetBufferBase(), Buffer->TotalAllocationSize());
+  // 5. Nothing can look up or copy the blocks of the last ReuseSource anymore. Any thread still inside leaves at its next block exit (or
+  //    when it returns from a blocking syscall / signal handler). Tell the kernel to reclaim these pages first under memory pressure
+  //    (MADV_COLD on Linux and via FEXUnixLib::Madvise on Win32/ARM64EC), unless GiveBackOldCodeBuffers finds that no thread needs them.
+  if (PrevReuseSource) {
+    Allocator::VirtualAdviseCold(PrevReuseSource->GetBufferBase(), PrevReuseSource->TotalAllocationSize());
+  }
+}
+
+// A thread keeps its generation until it needs code that it doesn't have. One that waits for something doesn't get there. A process can
+// have hundreds of these, so each generation has some, and none of them would ever be freed.
+//
+// A thread with CALLRET_OUTSIDE in CPUState::callret_use has only two things that lead to its generation: its L1 cache and its call-return
+// stack. RetireOldCodeBuffers has cleared both, the L2 cache and the lookup data of the generation. After that, the thread can only have
+// pushed new entries on its stack, and with an L2 cache it can have copied an entry from there to L1 at the same time. So once both are
+// empty again, the thread can come back at any time without the memory: it finds nothing, goes to CompileBlock and moves to the newest
+// generation. This thread and the one that comes back do this:
+//
+//   This thread                                          The other thread
+//   1. Add CALLRET_EMPTY to CALLRET_OUTSIDE              a. Replace callret_use
+//   2. Barrier on all threads                            b. Look at the L1 cache or the call-return stack
+//   3. Empty the stack. With an L2 cache, clear L1       c. Jump to what was there
+//   4. Barrier on all threads
+//   5. Is callret_use still the same?
+//
+// The barrier in 4 runs on the other thread as well, or that one isn't running, which has the same effect. It gets there before or after a:
+// - Before a: b comes after the barrier, so it sees what 3 did and finds nothing.
+// - After a: 5 sees that callret_use has changed. The generation keeps its memory.
+// Without that barrier, the store of a can still wait in the CPU while b reads an old entry, and 5 would see no change. Without 5, the
+// other thread could have been at b before 3. RetToEntryThunk of ARM64EC looks at the stack before a, but only uses what it finds after a.
+//
+// The barrier in 2 is for what the other thread wrote before it left: an entry that it copied from its L2 to its L1 cache can still be on
+// its way when CALLRET_OUTSIDE is visible. After the barrier it isn't, so 3 removes it.
+//
+// On Linux, a signal handler of the guest can wait in a system call as well. The code that the signal interrupted then goes on with the
+// address that it had. SignalHandlerRefCounter tells that. The thread raises it before the handler runs, so before CALLRET_OUTSIDE, and it
+// is visible after 2. When the handler returns, the thread first replaces callret_use and then lowers it. So if the lowered one is visible
+// here before 4, then 5 sees that callret_use has changed. Thunks that call back into the guest count there, too.
+//
+// The address range stays reserved until the last thread has moved. A jump there would run into zeros, which are undefined instructions.
+// Nothing here changes CurrentCodeBuffer of another thread: that one can read it without a lock when it handles a fault.
+void ContextImpl::GiveBackOldCodeBuffers() {
+  FEXCORE_PROFILE_SCOPED("GiveBackOldCodeBuffers");
+  using FEXCore::Core::CPUState;
+
+  struct OldBuffer {
+    fextl::shared_ptr<CPU::CodeBuffer> Buffer;
+    // The threads that have it and don't need its memory
+    long Outside {};
+  };
+  fextl::vector<OldBuffer> Old;
+
+  // See first if there is such a barrier. Marking a thread means that its stack has to be emptied. No thread has to wait for this one: the
+  // first of all takes longer, as the kernel prepares for them.
+  if (!ProcessBarrier()) {
+    return;
+  }
+
+  {
+    auto lk = GuardSignalDeferringSectionWithFallback(CodeInvalidationMutex, nullptr);
+    {
+      std::scoped_lock lk2 {CodeBufferListLock};
+      for (auto& Weak : CodeBufferList) {
+        if (auto Strong = Weak.lock(); Strong && Strong->Retired && !Strong->GivenBack && Strong != ReuseSource) {
+          Old.push_back({std::move(Strong)});
+        }
+      }
+    }
+    if (Old.empty()) {
+      return;
+    }
+
+    struct WaitingThread {
+      FEXCore::Core::InternalThreadState* Thread;
+      OldBuffer* Has;
+    };
+    fextl::vector<WaitingThread> Waiting;
+
+    std::lock_guard lk3(ThreadListLock);
+    for (auto* T : ThreadList) {
+      const auto Has = std::find_if(Old.begin(), Old.end(), [T](const auto& It) { return T->CPUBackend->IsCurrentCodeBuffer(*It.Buffer); });
+      if (Has == Old.end()) {
+        continue;
+      }
+      // Only CALLRET_OUTSIDE gets the mark. A thread with CALLRET_LEFT can still go on in its block, so its stack isn't emptied here.
+      std::atomic_ref<uint64_t> CallRetUse(T->CurrentFrame->State.callret_use);
+      uint64_t Use = CPUState::CALLRET_OUTSIDE;
+      CallRetUse.compare_exchange_strong(Use, Use | CPUState::CALLRET_EMPTY, std::memory_order_acquire);
+      if ((Use & ~CPUState::CALLRET_EMPTY) == CPUState::CALLRET_OUTSIDE) {
+        Waiting.push_back({T, &*Has});
+      }
+    }
+
+    if (Waiting.empty()) {
+      return;
+    }
+
+    bool HasBarrier = ProcessBarrier();
+    std::erase_if(Waiting, [HasBarrier](const auto& It) {
+      constexpr auto StackSize = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+      auto* T = It.Thread;
+      // In any case, as the mark tells others that this was done. Also if the mark was there before: this fails if the stack's memory is
+      // locked, and the generation is mostly locked as well then.
+      if (T->CallRetStackBase && !Allocator::VirtualGiveBack(T->CallRetStackBase, StackSize)) {
+        Allocator::VirtualDontNeed(T->CallRetStackBase, StackSize);
+        return true;
+      }
+      if (!HasBarrier || std::atomic_ref(T->CurrentFrame->SignalHandlerRefCounter).load(std::memory_order_relaxed) != 0) {
+        return true;
+      }
+      T->LookupCache->DropUnlockedL1Entries();
+      T->LookupCache->CheckL1IsEmpty();
+      return false;
+    });
+
+    HasBarrier = HasBarrier && ProcessBarrier();
+    if (!HasBarrier) {
+      return;
+    }
+
+    for (const auto& It : Waiting) {
+      const auto Use = std::atomic_ref(It.Thread->CurrentFrame->State.callret_use).load(std::memory_order_acquire);
+      if (Use == (CPUState::CALLRET_OUTSIDE | CPUState::CALLRET_EMPTY)) {
+        ++It.Has->Outside;
+      }
+    }
+
+    // Anything else that has a generation counts as well, also what isn't known here, like the ones that a thread keeps for a signal
+    // handler. No new reference can come up, as CodeInvalidationMutex is held. The 1 is the one in Old.
+    std::erase_if(Old, [](const auto& It) { return It.Buffer.use_count() != It.Outside + 1; });
+    for (auto& It : Old) {
+      It.Buffer->GivenBack = true;
+    }
+  }
+
+  // This takes a while for a whole generation, and nothing needs to wait for it. In steps, as it can keep other threads from mapping memory.
+  constexpr size_t Step = 32 * 1024 * 1024;
+  for (auto& It : Old) {
+    const auto Base = It.Buffer->GetBufferBase();
+    const auto Size = It.Buffer->UsableSize();
+    for (size_t Offset = 0; Offset < Size; Offset += Step) {
+      if (!Allocator::VirtualGiveBack(Base + Offset, std::min(Step, Size - Offset))) {
+        LogMan::Msg::DFmt("Couldn't give back the memory of an old code buffer");
+        break;
+      }
     }
   }
 }
@@ -1969,12 +2108,12 @@ bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
 // Empties the call-return stack of any thread after code was dropped. A process can have a hundred threads that all wait for something, and
 // a JIT that drops code thousands of times, so this leaves out the system call for a stack that is still empty.
 //
-// CPUState::callret_use tells that. If it is CALLRET_EMPTY, this function has emptied the stack while the thread was outside of translated
+// CPUState::callret_use tells that. If it has CALLRET_EMPTY, this function has emptied the stack while the thread was outside of translated
 // code, and the thread hasn't entered it since:
 // - Only translated code pushes to the stack, and entering it always replaces the mark before. All happens to one variable, so whatever
 //   order other writes become visible in, CALLRET_EMPTY is never seen together with an entry from before it.
-// - The mark only replaces CALLRET_LEFT, which the thread writes after its last push. The push itself can still be on its way then. But
-//   the system call waits for writes to the old pages before it returns, so none gets to the new ones.
+// - The mark only gets added to CALLRET_LEFT or CALLRET_OUTSIDE, which the thread writes after its last push. The push itself can still be
+//   on its way then. But the system call waits for writes to the old pages before it returns, so none gets to the new ones.
 // - The mark comes before the system call. If the thread enters translated code meanwhile, the mark is gone, and the next drop doesn't
 //   trust the stack.
 //
@@ -1992,8 +2131,13 @@ static void EmptyCallRetStack(FEXCore::Core::InternalThreadState* Thread) {
   std::atomic_ref<uint64_t> Use(Thread->CurrentFrame->State.callret_use);
 
   std::atomic_thread_fence(std::memory_order_seq_cst);
-  uint64_t Previous = CPUState::CALLRET_LEFT;
-  if (!Use.compare_exchange_strong(Previous, CPUState::CALLRET_EMPTY, std::memory_order_acquire) && Previous == CPUState::CALLRET_EMPTY) {
+  auto Previous = Use.load(std::memory_order_acquire);
+  while (Previous == CPUState::CALLRET_LEFT || Previous == CPUState::CALLRET_OUTSIDE) {
+    if (Use.compare_exchange_weak(Previous, Previous | CPUState::CALLRET_EMPTY, std::memory_order_acquire)) {
+      break;
+    }
+  }
+  if (Previous == CPUState::CALLRET_EMPTY || Previous == (CPUState::CALLRET_OUTSIDE | CPUState::CALLRET_EMPTY)) {
     return;
   }
 

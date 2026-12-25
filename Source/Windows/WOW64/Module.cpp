@@ -865,7 +865,19 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   auto* Context = Ptrs->ContextRecord;
   auto* Exception = Ptrs->ExceptionRecord;
   auto Thread = GetTLS().ThreadState();
+  if (!Thread) {
+    // One of FEX's own threads. It can be the first one to use memory of another thread that is only reserved.
+    if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && OvercommitTracker &&
+        OvercommitTracker->HandleAccessViolation(static_cast<uint64_t>(Exception->ExceptionInformation[1]))) {
+      return true;
+    }
+    return FEXCore::FaultSafeGuestRead::TryHandleFault(Context->Pc, Context->X0, Context->Lr);
+  }
   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+
+  if (CTX->IsAddressInGivenBackCodeBuffer(Thread, Context->Pc)) {
+    ERROR_AND_DIE_FMT("Thread {:X} is in a code buffer that was given back: pc: {:X}", GetCurrentThreadId(), Context->Pc);
+  }
 
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);

@@ -22,6 +22,7 @@ void SetupHooks(HMODULE ntdll) {
     .VirtualTHPControl = UnixLib::VirtualTHPControl,
     .VirtualAdviseCold = UnixLib::VirtualAdviseCold,
     .VirtualMadviseDontNeed = UnixLib::VirtualMadviseDontNeed,
+    .ProcessBarrier = UnixLib::ProcessBarrier,
   };
 
   SYSTEM_INFO system_info {};

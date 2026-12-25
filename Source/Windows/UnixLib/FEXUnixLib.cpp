@@ -9,6 +9,8 @@
 #include <sys/auxv.h>
 #endif
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/membarrier.h>
 #include <unistd.h>
 
 #include "FEXUnixLib.h"
@@ -85,6 +87,14 @@ static NTSTATUS FEXUnixLib_SetKernelUnalignedAtomicControlHandler(void* _Args) {
 static NTSTATUS FEXUnixLib_MadviseHandler(void* _Args) {
   auto Args = reinterpret_cast<const FEXUnixLib_Madvise*>(_Args);
   return madvise(const_cast<void*>(Args->Addr), Args->Size, Args->Advise) == 0 ? STATUS_SUCCESS : STATUS_INTERNAL_ERROR;
+}
+
+static NTSTATUS FEXUnixLib_ProcessBarrierHandler(void*) {
+  // Registering does nothing if the process has done it before.
+  return syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0 &&
+             syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0 ?
+           STATUS_SUCCESS :
+           STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS FEXUnixLib_SetVMANameHandler(void* _Args) {
@@ -264,6 +274,7 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_EnableAPFLGHandler,
   FEXUnixLib_SetAPFLGControlHandler,
   FEXUnixLib_UnmapFileHandler,
+  FEXUnixLib_ProcessBarrierHandler,
 };
 
 static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));

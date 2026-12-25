@@ -266,6 +266,7 @@ public:
   void ConfigureAOTGen(FEXCore::Core::InternalThreadState* Thread, fextl::set<uint64_t>* ExternalBranches, uint64_t SectionMaxAddress) override;
 
   bool IsAddressInCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const override;
+  bool IsAddressInGivenBackCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const override;
 
   // returns false if a handler was already registered
   std::optional<CustomIRResult>
@@ -497,7 +498,15 @@ public:
   // the block links of those generations. Runs on CodeBufferRetirer, without the CodeInvalidationMutex held; takes it exclusively,
   // and shared around the parts that don't need it exclusively.
   void RetireOldCodeBuffers();
-  // Has CodeBufferRetirer run RetireOldCodeBuffers, so that the thread whose compile started a new generation doesn't wait for it.
+  // Gives the memory of retired generations back to the system if all threads that still have them wait or run native code. These threads
+  // leave a generation only when they need code again, and that can take as long as the process runs. ReuseSource keeps its memory.
+  // Runs on CodeBufferRetirer after RetireOldCodeBuffers, and takes the CodeInvalidationMutex exclusively.
+  void GiveBackOldCodeBuffers();
+  // What GiveBackOldCodeBuffers uses. Tests replace it to act at the points where another thread can be faster.
+  bool (*ProcessBarrier)() = [] {
+    return Allocator::ProcessBarrier();
+  };
+  // Has CodeBufferRetirer run both, so that the thread whose compile started a new generation doesn't wait for it.
   void QueueRetireOldCodeBuffers();
 
   // The newest retired generation, kept with its blocks so that ReuseRetiredBlock can copy the ones that still run into the

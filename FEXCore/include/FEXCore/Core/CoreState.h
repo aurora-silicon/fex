@@ -124,6 +124,12 @@ struct alignas(64) CPUState {
   static constexpr uint64_t CALLRET_EMPTY = 1;
   // For C++ code that can't tell. The stack is emptied each time.
   static constexpr uint64_t CALLRET_IN_USE = 2;
+  // Like CALLRET_LEFT, and the thread doesn't return to the block that it came from: it waits in a system call or runs native code. Neither
+  // its registers nor its host stack lead to a block. It comes back through its lookup caches or its call-return stack, and replaces this
+  // before it looks at them.
+  // Only code outside of the code buffers may write this, as a block that has written it would still run. Other threads add CALLRET_EMPTY.
+  // See ContextImpl::GiveBackOldCodeBuffers.
+  static constexpr uint64_t CALLRET_OUTSIDE = 4;
 
   // Cacheline: 1,2,3,4
   // The high 128-bits of AVX registers when not being emulated by SVE256.

@@ -184,6 +184,12 @@ namespace CPU {
     // Block links must only be recorded for callsites inside this generation.
     bool IsAddressInCurrentCodeBuffer(uintptr_t Address) const;
 
+    // Whether this is the code buffer that the thread keeps until it looks up or compiles code. Requires CodeInvalidationMutex to be held.
+    [[nodiscard]]
+    bool IsCurrentCodeBuffer(const CodeBuffer& Buffer) const {
+      return CurrentCodeBuffer.get() == &Buffer;
+    }
+
     // Lock-free, async-signal-safe lookup of the CodeBuffer containing Address (current or signal-handler retained).
     [[nodiscard]]
     const CodeBuffer* FindCodeBuffer(uintptr_t Address) const;

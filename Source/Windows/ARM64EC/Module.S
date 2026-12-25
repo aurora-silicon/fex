@@ -36,6 +36,12 @@ RetToEntryThunk:
   // HIT: CallRetStack holds only compiled JIT x86-64 return blocks or Dispatcher::l_ExitReturnToEC.
   // Preserve x10 = GuestReturnRIP (= x9) for l_ExitReturnToEC; no memory accesses follow InSimulation = 1.
   str x16, [x16, #0xb8] // CpuStateFrame::State.callret_use: in translated code (verified by static_assert)
+  // Until that store, another thread can empty the stack and give the memory of the block back. So only what is there now counts, see
+  // ContextImpl::GiveBackOldCodeBuffers.
+  ldp x11, x12, [x17]
+  sub x11, x11, x9
+  cbnz x11, check_target_ec
+  cbz x12, check_target_ec
   mov w11, #1
   strb w11, [x15, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 1
   mov x28, x16 // STATE = CpuStateFrame*
@@ -109,6 +115,9 @@ ExitFunctionEC:
   msr fpcr, x17
   strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
 1:
+  // The block that came here has set callret_use to CALLRET_LEFT, but was still running then.
+  mov w17, #4 // CPUState::CALLRET_OUTSIDE (verified by static_assert in Module.cpp)
+  str x17, [x28, #0xb8] // CpuStateFrame::State.callret_use
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
   cbnz w17, ExitFunctionSuspendPoint
@@ -168,6 +177,9 @@ ExitFunctionECDirect:
   msr fpcr, x17
   strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
 1:
+  // The block that came here has set callret_use to CALLRET_LEFT, but was still running then.
+  mov w17, #4 // CPUState::CALLRET_OUTSIDE (verified by static_assert in Module.cpp)
+  str x17, [x28, #0xb8] // CpuStateFrame::State.callret_use
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
   cbnz w17, ExitFunctionSuspendPoint
@@ -197,6 +209,9 @@ ExitFunctionECReturn:
   msr fpcr, x17
   strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
 1:
+  // The block that came here has set callret_use to CALLRET_LEFT, but was still running then.
+  mov w17, #4 // CPUState::CALLRET_OUTSIDE (verified by static_assert in Module.cpp)
+  str x17, [x28, #0xb8] // CpuStateFrame::State.callret_use
   strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
   ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell (verified by static_assert in Module.cpp)
   cbnz w17, ExitFunctionSuspendPoint

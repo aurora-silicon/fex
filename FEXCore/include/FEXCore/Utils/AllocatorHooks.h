@@ -45,11 +45,13 @@ using VirtualNamePtr = void (*)(const char*, const void*, size_t);
 using VirtualTHPPtr = void (*)(const void*, size_t, THPControl);
 using VirtualAdviseColdPtr = void (*)(const void*, size_t);
 using VirtualMadviseDontNeedPtr = bool (*)(const void*, size_t);
+using ProcessBarrierPtr = bool (*)();
 struct HookPtrs {
   VirtualNamePtr VirtualName;
   VirtualTHPPtr VirtualTHPControl;
   VirtualAdviseColdPtr VirtualAdviseCold;
   VirtualMadviseDontNeedPtr VirtualMadviseDontNeed;
+  ProcessBarrierPtr ProcessBarrier;
 };
 FEX_DEFAULT_VISIBILITY void SetupHooks(size_t PageSize, HookPtrs Ptrs);
 #endif
@@ -128,6 +130,15 @@ FEX_DEFAULT_VISIBILITY extern VirtualNamePtr VirtualName;
 FEX_DEFAULT_VISIBILITY extern VirtualTHPPtr VirtualTHPControl;
 FEX_DEFAULT_VISIBILITY extern VirtualAdviseColdPtr VirtualAdviseCold;
 FEX_DEFAULT_VISIBILITY extern VirtualMadviseDontNeedPtr VirtualMadviseDontNeed;
+
+// Has every running thread of the process execute a full memory barrier before this returns. Returns false if the system can't do that.
+FEX_DEFAULT_VISIBILITY extern ProcessBarrierPtr ProcessBarrier;
+
+// Gives the memory of a range back to the system and keeps the range: it reads as zeros, and gets new memory when it's written to.
+// Returns false if it still has its memory.
+inline bool VirtualGiveBack(void* Ptr, size_t Size) {
+  return IsMadviseDontNeedRangeAligned(Ptr, Size) && VirtualMadviseDontNeed(Ptr, Size);
+}
 
 inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
   // When keeping the mapping committed (e.g. CallRetStack SMC reset), prefer atomic MADV_DONTNEED
@@ -239,6 +250,15 @@ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
   if (::munlock(Ptr, Size) != 0 || ::madvise(Ptr, Size, MADV_DONTNEED) != 0) {
     memset(Ptr, 0, Size);
   }
+}
+
+// Has every running thread of the process execute a full memory barrier before this returns. Returns false if the system can't do that.
+FEX_DEFAULT_VISIBILITY bool ProcessBarrier();
+
+// Gives the memory of a range back to the system and keeps the range: it reads as zeros, and gets new memory when it's written to.
+// Returns false if it still has its memory, for example because the process has locked it.
+inline bool VirtualGiveBack(void* Ptr, size_t Size) {
+  return ::madvise(Ptr, Size, MADV_DONTNEED) == 0;
 }
 inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
   int prot {PROT_NONE};

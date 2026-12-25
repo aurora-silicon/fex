@@ -88,6 +88,7 @@ extern uint64_t SyscallTableEnd[];
 
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp) == 0xb0, "Module.S RetToEntryThunk callret_sp offset mismatch");
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, State.callret_use) == 0xb8, "Module.S RetToEntryThunk callret_use offset mismatch");
+static_assert(FEXCore::Core::CPUState::CALLRET_OUTSIDE == 4, "Module.S ExitFunctionEC CALLRET_OUTSIDE mismatch");
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530, "Module.S ExitFunctionEC SuspendDoorbell offset mismatch");
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, AFPActive) == 0x534, "Module.S ExitFunctionEC AFPActive offset mismatch");
 static_assert(offsetof(CHPE_V2_CPU_AREA_INFO, InSimulation) == 0x0, "Module.S InSimulation offset mismatch");
@@ -1830,6 +1831,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     NativeContext->Pc = reinterpret_cast<uintptr_t>(&ExitFunctionSuspendResumePoint); // Jump to the suspend resume point.
     *CPUArea.Area->SuspendDoorbell = 0;
     return true;
+  }
+
+  if (CTX->IsAddressInGivenBackCodeBuffer(Thread, NativeContext->Pc)) {
+    ERROR_AND_DIE_FMT("Thread {:X} is in a code buffer that was given back: pc: {:X}", GetCurrentThreadId(), NativeContext->Pc);
   }
 
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
