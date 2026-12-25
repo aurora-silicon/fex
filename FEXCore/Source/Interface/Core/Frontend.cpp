@@ -1714,6 +1714,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
                              X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) == 0;
     if (IsNearRet) {
       if (BodyCount >= 1 && BodyCount <= MAX_INLINED_LEAF_BODY_INSNS) {
+        Leaf.BodyInstructions[BodyCount] = *DecodeInst;
         Leaf.Size = LeafEnd - TargetRIP;
         Leaf.NumBodyInstructions = BodyCount;
         Matched = true;
@@ -2106,6 +2107,40 @@ bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const
   bool Uncacheable = HitBadRelocation;
   DelayedDisownBuffer();
   return !Uncacheable;
+}
+
+void Decoder::CopyGuestCode() {
+  BlockInfo.GuestCode.clear();
+  if (!CTX->DiskCache.IsWritingDiskCache() || BlockInfo.HasNonDiskCacheableInline) {
+    return;
+  }
+
+  // Bytes that no instruction was decoded from stay 0.
+  BlockInfo.GuestCode.resize(DecodedMaxAddress - DecodedMinAddress);
+  auto Copy = [this](uint64_t Address, uint64_t Size, const FEXCore::X86Tables::DecodedInst* Instructions, size_t Count) {
+    if (Address < DecodedMinAddress || Address + Size > DecodedMaxAddress) {
+      return false;
+    }
+    auto* Code = BlockInfo.GuestCode.data() + (Address - DecodedMinAddress);
+    if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(Code, reinterpret_cast<const uint8_t*>(Address), Size) != Size) {
+      return false;
+    }
+    // For FEX's thunk instruction, which is too long for the decoder's copy, this is always true.
+    return std::all_of(Instructions, Instructions + Count, [&](const auto& Inst) {
+      const auto* InstCode = Code + (Inst.PC - Address);
+      return FEXCore::Utils::crc32(InstCode, Inst.ValidateSize) == InstructionCRC(Inst, InstCode);
+    });
+  };
+
+  bool IsSame = std::ranges::all_of(BlockInfo.Blocks, [&](const auto& Block) {
+    return Block.BlockStatus == DecodedBlockStatus::SUCCESS && Copy(Block.Entry, Block.Size, Block.DecodedInstructions, Block.NumInstructions);
+  });
+  for (const auto& [CallPC, Leaf] : BlockInfo.InlinedLeaves) {
+    IsSame = IsSame && Copy(Leaf.TargetRIP, Leaf.Size, Leaf.BodyInstructions.data(), Leaf.NumBodyInstructions + 1);
+  }
+  if (!IsSame) {
+    BlockInfo.GuestCode.clear();
+  }
 }
 
 void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
@@ -2582,6 +2617,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.HasNonDiskCacheableInline = false;
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
+  BlockInfo.GuestCode.clear();
   BlockInfo.LastFoldedBranch = 0;
   VisitedBlocks.clear();
   CurrentBlockTargets.clear();

@@ -245,7 +245,8 @@ public:
     uint8_t NumBodyInstructions {};
     bool HasMemoryAccess {};
     bool IsDiskCacheWindowed {};
-    std::array<FEXCore::X86Tables::DecodedInst, MAX_INLINED_LEAF_BODY_INSNS> BodyInstructions {};
+    // The ret follows the body.
+    std::array<FEXCore::X86Tables::DecodedInst, MAX_INLINED_LEAF_BODY_INSNS + 1> BodyInstructions {};
   };
 
   struct DecodedBlockInformation final {
@@ -256,6 +257,7 @@ public:
     fextl::set<uint64_t> EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
+    fextl::vector<uint8_t> GuestCode; // From DecodedMinAddress on, see CopyGuestCode
     // The last call or jump that is translated together with code that isn't between it and the end of the block's address range: a small
     // function or a retpoline. 0 if there is none. If an instruction changes such code, its address doesn't show that this code runs next,
     // so all instructions up to here have to leave the block at once if they change code.
@@ -301,6 +303,12 @@ public:
   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
   // If SetupDecodeInstructionsAtEntry got Protect: write-protects the page, unless that has happened since then or it has code.
   void ProtectCodePage(uint64_t Page);
+
+  // Copies the decoded code for the disk cache, and nothing if it isn't what was decoded any more. The protection of the pages doesn't
+  // stop every write while the code is translated: another thread can make a page writable, and only its invalidation waits for the
+  // translation. Writes through a second mapping of the memory or from another process don't fault at all. The cache would then have the
+  // translation of the old code under the hash of the new one, and keep it. Has to come before DelayedDisownBuffer.
+  void CopyGuestCode();
 
   const DecodedBlockInformation* GetDecodedBlockInfo() const {
     return &BlockInfo;

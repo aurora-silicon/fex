@@ -1704,6 +1704,49 @@ TEST_CASE("DiskCache - all pages of a block are protected before they are compar
   FEXCore::Config::Shutdown();
 }
 
+TEST_CASE("DiskCache - code that changes while it's translated isn't stored") {
+  constexpr uint64_t PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  // Four times mov eax, imm32 at the end of a page, and the ret on the next one. That page gets protected before the third mov is read,
+  // so the first one has been decoded by then.
+  constexpr uint8_t GuestCode[] = {0xB8, 1, 0, 0, 0, 0xB8, 2, 0, 0, 0, 0xB8, 3, 0, 0, 0, 0xB8, 4, 0, 0, 0, 0xC3};
+  constexpr uint64_t Start = PageSize - 20;
+  const bool FromFile = GENERATE(false, true);
+  CAPTURE(FromFile);
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::ExecutableFileInfo File;
+  File.FileId = 0x1234;
+  // The second process has the changed code from the beginning. It must not find a block for that, and stores its own.
+  for (const bool Changes : {true, false}) {
+    CAPTURE(Changes);
+    Process P;
+    if (FromFile) {
+      P.SyscallHandler.File = &File;
+      P.SyscallHandler.FileBegin = P.RIP(0);
+      P.SyscallHandler.FileEnd = P.RIP(0) + Process::CodeSize;
+    }
+    memcpy(&P.Code[Start], GuestCode, sizeof(GuestCode));
+    const auto Change = [&] {
+      P.Code[Start + 1] = 7;
+    };
+    if (Changes) {
+      // As another process could do it through shared memory, without a fault
+      P.SyscallHandler.OnProtect = [&](uint64_t Base, uint64_t) {
+        if (Base == P.RIP(0) + PageSize) {
+          Change();
+        }
+      };
+    } else {
+      Change();
+    }
+    REQUIRE(P.Impl->CompileBlock(P.Thread->CurrentFrame, P.RIP(0) + Start) != 0);
+    CHECK(P.Code[Start + 1] == 7);
+    P.Impl->DiskCache.Flush();
+    CHECK(P.Impl->DiskCache.GetStoreBatchCount() == (Changes ? 0 : 1));
+  }
+  FEXCore::Config::Shutdown();
+}
+
 TEST_CASE("DiskCache - alternating writers append small and large records at the current file end") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 20);

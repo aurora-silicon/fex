@@ -1112,6 +1112,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     }
   }
 
+  if (WantsDiskCachePatching && !HasCustomIR) {
+    Thread->FrontendDecoder->CopyGuestCode();
+  }
   Thread->FrontendDecoder->DelayedDisownBuffer();
 
   IR::IREmitter* IREmitter = Thread->OpDispatcher.get();
@@ -1449,13 +1452,12 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
 
   // Disk Cache
   if (!CodeCache.IsGeneratingCache) {
-    if (DiskCacheGuestCodeKey && !CompiledCode.SkipDiskCache) {
+    if (DiskCacheGuestCodeKey && BlockInfo && !BlockInfo->GuestCode.empty() && !CompiledCode.SkipDiskCache) {
       std::span<const FEXCore::CPU::Relocation> Relocations;
       if (DebugData && DebugData->Relocations) {
         Relocations = *DebugData->Relocations;
       }
-      std::span<const uint8_t> GuestCode = {reinterpret_cast<const uint8_t*>(StartAddr), Length};
-      DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
+      DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, BlockInfo->GuestCode, CompiledCode, Relocations, BlockInfo);
     }
 
     if (CodeMapWriter && Region && Region->FileStartVA != 0) {
