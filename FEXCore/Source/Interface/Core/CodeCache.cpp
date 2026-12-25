@@ -331,7 +331,8 @@ struct CodeCacheHeader {
   // 8: Add the offset to the pending state bits to JITCodeTail
   // 9: A failed check of guest code calls the dispatcher with its own address in the link register
   // 10: Add the offset to the bits for the x87 rounding mode to JITCodeTail
-  static constexpr uint32_t CurrentFormatVersion = 10;
+  // 11: Add the offset to the bits for the second instruction of a pair to JITCodeTail
+  static constexpr uint32_t CurrentFormatVersion = 11;
   uint32_t FormatVersion = CurrentFormatVersion;
   uint8_t FEXVersion[20] = {};
   uint32_t NumBlocks;

@@ -33,6 +33,7 @@ $end_info$
 #include <csignal>
 #include <cstddef>
 #include <cstring>
+#include <fcntl.h>
 #include <functional>
 #include <linux/futex.h>
 #include <syscall.h>
@@ -498,11 +499,13 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     // byte that is zero-extended. After a change by the handler it must not go on with that, so enter it again, like after a change of
     // RIP. The same goes if it can be old. After a fault of a memory access in the middle of a block that isn't possible, because x87
     // values and upper halves of YMM registers can still be missing in the context. A division stores them before it raises its error, so
-    // that error can enter the code again.
+    // that error can enter the code again. After the first half of a pair of accesses, only the second instruction is left to do.
     const bool ExactState = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_EXACT_STATE) && Context->InSyscallInfo == 0;
     // The dispatcher takes signals between two blocks, when it has already looked up or translated the next one. That can be old, too.
     const bool BetweenBlocks = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER) && Context->InSyscallInfo == 0;
-    const bool EnterAgain = (ExactState && (CodeDropped || HandlerChangedRegisters(Thread, Context, ucontext))) || (BetweenBlocks && CodeDropped);
+    const bool EnterAgain = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_ENTER_AGAIN) ||
+                            (ExactState && (CodeDropped || HandlerChangedRegisters(Thread, Context, ucontext))) ||
+                            (BetweenBlocks && CodeDropped);
     const bool LookUpBlock =
       !IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || EnterAgain);
     if (!LookUpBlock) {
@@ -552,6 +555,83 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
 
 static bool IsAsyncSignal(const siginfo_t* Info, int Signal);
 
+#ifdef ARCHITECTURE_arm64
+// Copies up to 16 bytes, and returns false if one side isn't accessible. A signal in here would be fatal, but the kernel returns EFAULT.
+static bool TryCopy(void* Dst, const void* Src, size_t Size) {
+  const int SavedErrno = errno;
+  int Pipe[2];
+  bool Copied = false;
+  if (::syscall(SYS_pipe2, Pipe, O_CLOEXEC) == 0) {
+    const auto Expected = static_cast<ssize_t>(Size);
+    Copied = ::write(Pipe[1], Src, Size) == Expected && ::read(Pipe[0], Dst, Size) == Expected;
+    ::close(Pipe[0]);
+    ::close(Pipe[1]);
+  }
+  errno = SavedErrno;
+  return Copied;
+}
+
+// The JIT uses one LDP or STP for some loads, stores, pushes and pops of two guest instructions. On x86 the first one is done when the
+// second one faults. If that's the case, do the first one here, so that the handler sees the state between the two.
+static bool FinishFirstOfPair(void* ucontext, siginfo_t* Info) {
+  const uint32_t Inst = *reinterpret_cast<const uint32_t*>(ArchHelpers::Context::GetPc(ucontext));
+  const uint32_t Opc = Inst >> 30;
+  const uint32_t Mode = (Inst >> 23) & 3; // 1: post-index, 2: offset, 3: pre-index
+  const bool Vector = Inst & (1U << 26);
+  const bool Load = Inst & (1U << 22);
+  const bool Push = Mode == 3;
+  const uint32_t Base = (Inst >> 5) & 31;
+  if ((Inst & 0x3A00'0000) != 0x2800'0000 || Mode == 0 || Opc == 3 || (!Vector && Opc == 1) || (Push && Load) || Base == 31) {
+    return false;
+  }
+
+  const uint64_t Size = Vector ? 4ULL << Opc : 4ULL << (Opc / 2);
+  const int64_t Offset = static_cast<int64_t>(static_cast<uint64_t>(Inst) << 42) >> 57;
+  const uint64_t BaseValue = ArchHelpers::Context::GetArmReg(ucontext, Base);
+  const uint64_t Address = BaseValue + (Mode == 1 ? 0 : Offset * Size);
+  // The first push has the higher address and the second register.
+  const uint64_t First = Push ? Address + Size : Address;
+  const uint64_t Second = Push ? Address : Address + Size;
+  // Two pops to the same register discard the first value with XZR.
+  const uint32_t Register = Push || (Mode == 1 && !Vector && (Inst & 31) == 31) ? (Inst >> 10) & 31 : Inst & 31;
+
+  const auto FaultAddress = reinterpret_cast<uint64_t>(Info->si_addr);
+  // Without a fault of the host, a program has sent the signal, and neither of the two has run.
+  if (!ArchHelpers::Context::IsFaultAt(ucontext, FaultAddress) || FaultAddress - Second >= Size) {
+    return false;
+  }
+  if (((First ^ FaultAddress) & FEXCore::Utils::FEX_PAGE_MASK) == 0) {
+    // The same page, so the first one faults as well, and for the same reason. The CPU can report either. SetFaultFields takes the address
+    // from the siginfo, and it has to be the one in the context for that.
+    Info->si_addr = reinterpret_cast<void*>(First);
+    ArchHelpers::Context::SetFaultAddress(ucontext, First);
+    return false;
+  }
+
+  auto* FPRs = ArchHelpers::Context::GetArmFPRs(ucontext);
+  __uint128_t Value {};
+  if (Load) {
+    if (!TryCopy(&Value, reinterpret_cast<const void*>(First), Size)) {
+      return false;
+    }
+    if (Vector) {
+      FPRs[Register] = Value;
+    } else if (Register != 31) {
+      ArchHelpers::Context::SetArmReg(ucontext, Register, static_cast<uint64_t>(Value));
+    }
+  } else {
+    Value = Vector ? FPRs[Register] : Register == 31 ? 0 : ArchHelpers::Context::GetArmReg(ucontext, Register);
+    if (!TryCopy(reinterpret_cast<void*>(First), &Value, Size)) {
+      return false;
+    }
+  }
+  if (Mode != 2) {
+    ArchHelpers::Context::SetArmReg(ucontext, Base, Push ? BaseValue - Size : BaseValue + Size);
+  }
+  return true;
+}
+#endif
+
 bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext,
                                                   GuestSigAction* GuestAction, stack_t* GuestStack) {
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
@@ -596,8 +676,25 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     }
 #endif
 
+    FEXCore::Context::Context::FaultInfo FaultInfo {};
+#ifdef ARCHITECTURE_arm64
+    if (Frame->InSyscallInfo == 0 && (Signal == SIGSEGV || Signal == SIGBUS) && !IsAsyncSignal(static_cast<const siginfo_t*>(info), Signal)) {
+      FaultInfo = CTX->GetFaultInfo(Thread, OldPC);
+      FaultInfo.IsPair = FaultInfo.IsPair && FinishFirstOfPair(ucontext, static_cast<siginfo_t*>(info));
+    }
+#endif
+
     // We are in jit, SRA must be spilled
     SpillSRA(Thread, ucontext, IgnoreMask);
+    if (FaultInfo.IsPair) {
+      // The registers are those after the first instruction, and the pair must not run again.
+      Frame->State.rip = FaultInfo.SecondRIP;
+      ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_ENTER_AGAIN;
+      if (FaultInfo.SecondFlipsCarry) {
+        const uint32_t EFLAGS = CTX->ReconstructCompactedEFLAGS(Thread, 0, nullptr, 0);
+        CTX->SetFlagsFromCompactedEFLAGS(Thread, EFLAGS ^ (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC));
+      }
+    }
 
     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT;
     ContextBackup->BlockStackSize = CTX->GetBlockStackSize(Thread, OldPC);

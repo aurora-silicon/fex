@@ -262,6 +262,12 @@ public:
            ((Traits & TRAIT_MERGES_WITH_SAME) && IR.GetOp<IROp_Header>(LastNode)->Op == IROp->Op);
   }
 
+  // Whether these two, which were merged, both access guest memory.
+  static bool IsPairOfAccesses(const IRListView& IR, Ref LastNode, const IROp_Header* IROp) {
+    return IR.GetOp<IROp_Header>(LastNode)->Op == IROp->Op &&
+           (IROp->Op == OP_PUSH || IROp->Op == OP_POP || IROp->Op == OP_LOADMEM || IROp->Op == OP_STOREMEM);
+  }
+
   void SetSpillSlotsGenerationForTest(uint32_t SpillSlotsGenVal) {
     CurrentSpillSlotsGenTag = (SpillSlotsGenVal & 0x0FFFu) << SpillGenShift;
   }
@@ -1484,6 +1490,15 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
       } else if (MayPostRAMerge(View, LastNode, LastTraits, CodeNode, IROp, Traits) &&
                  TryPostRAMerge(LastNode, CodeNode, IROp, LastNodeSameGuestOpcode)) {
         // Merge adjacent instructions
+        if (!LastNodeSameGuestOpcode && IsPairOfAccesses(View, LastNode, IROp)) {
+          // If only the second access faults, the signal handler has to get the address of the second instruction.
+          Ref Marker = CodeNode;
+          while (View.GetOp<IROp_Header>(Marker)->Op != OP_GUESTOPCODE) {
+            Marker = View.GetNode(Marker->Header.Previous);
+          }
+          auto* Op = View.GetOp<IROp_Header>(Marker)->CW<IROp_GuestOpcode>();
+          Op->SecondOfPair = !Op->PendingState && !Op->ForwardedPFAF;
+        }
         IREmit->RemovePostRA(LastNode);
         ForgetLastNode();
       } else {

@@ -127,6 +127,10 @@ namespace CPU {
 
       // The same for instructions that run after an FLDCW that left the rounding mode of the host as it was.
       uint32_t OffsetToRoundingInFCW;
+
+      // The same for instructions whose load or store is the second half of the LDP or STP right before the entry. Between the two halves,
+      // all guest state is in the static registers and the context.
+      uint32_t OffsetToSecondOfPair;
     };
 
     // The lock in the block's tail. ArchHelpers::Arm64::HandleUnalignedAccess holds it while it patches an access and the barrier next

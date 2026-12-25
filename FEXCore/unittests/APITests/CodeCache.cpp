@@ -22,7 +22,7 @@
 namespace {
 struct TestCodeCacheHeader {
   std::array<char, 4> Magic {'F', 'X', 'C', 'C'};
-  uint32_t FormatVersion = 10;
+  uint32_t FormatVersion = 11;
   uint8_t FEXVersion[20] {};
   uint32_t NumBlocks {};
   uint32_t NumCodePages {};

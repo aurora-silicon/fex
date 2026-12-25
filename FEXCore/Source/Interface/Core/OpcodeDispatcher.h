@@ -1271,7 +1271,6 @@ public:
     GuestInstruction.LeaveAtOnce = true;
     if (GuestInstruction.Op) {
       GuestInstruction.Op->LeaveAtOnce = true;
-      GuestInstruction.Op->PendingState = false;
     }
   }
 
@@ -1498,9 +1497,13 @@ private:
     GuestInstruction.Mark = CarryMark();
     // Upper halves of YMM registers, MMX registers and FS and GS bases stay in the cache until the end of the block. X87StackOptimization
     // does the same with the x87 stack, and adds that to the mark.
-    const bool PendingState = !GuestInstruction.LeaveAtOnce && (RegCache.Written & ~StaticRegisterMask()) != 0;
-    CurrentHeader->HasPendingState |= PendingState;
-    GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce).first;
+    const bool PendingState = (RegCache.Written & ~StaticRegisterMask()) != 0;
+    CurrentHeader->HasPendingState |= PendingState && !GuestInstruction.LeaveAtOnce;
+    // Later readers of a known PF or AF use the value, and then the store of the flag is removed if nothing else needs it. Code that is
+    // entered again at this instruction would read an older flag there. This is not a part of PendingState, which decides when a block that
+    // changes its own code can be left.
+    const bool ForwardedPFAF = LazyPF || LazyAF || FloatCompareFlags || FloatComparePF;
+    GuestInstruction.Op = _GuestOpcode(GuestInstruction.Offset, CFInverted, PendingState, GuestInstruction.LeaveAtOnce, ForwardedPFAF).first;
   }
 
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);

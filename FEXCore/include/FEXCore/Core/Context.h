@@ -92,6 +92,17 @@ public:
   ///< memory before the block gets to its next check for signals.
   FEX_DEFAULT_VISIBILITY virtual bool HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
 
+  ///< What to know about the instruction at HostPC when a guest signal handler runs for its fault.
+  struct FaultInfo {
+    ///< An LDP or STP that does the accesses of two guest instructions, the second one at SecondRIP. All guest state is in its registers
+    ///< and the context, so the second instruction can be entered separately.
+    bool IsPair;
+    ///< The host carry has the other form there than at the first instruction.
+    bool SecondFlipsCarry;
+    uint64_t SecondRIP;
+  };
+  FEX_DEFAULT_VISIBILITY virtual FaultInfo GetFaultInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+
   ///< State reconstruction helpers
   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
   FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;

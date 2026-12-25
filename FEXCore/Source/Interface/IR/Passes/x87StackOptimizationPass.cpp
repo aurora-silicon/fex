@@ -714,8 +714,8 @@ void X87StackOptimization::Run(IREmitter* Emit) {
           Reset();
         } else if (IROp->Op == OP_GUESTOPCODE && HasPendingState()) {
           auto* Op = IROp->CW<IROp_GuestOpcode>();
-          Op->PendingState = !Op->LeaveAtOnce;
-          HeaderOp->HasPendingState |= Op->PendingState;
+          Op->PendingState = true;
+          HeaderOp->HasPendingState |= !Op->LeaveAtOnce;
         }
         continue;
       }
