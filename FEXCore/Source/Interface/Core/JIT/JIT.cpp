@@ -1119,43 +1119,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   SSANodeMultiplier = 24;
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
-    const uint32_t BlockCount = IR->GetHeader()->BlockCount;
-    BlockOrder.assign(BlockCount, ~0U);
-    IsBackEdgeTarget.assign(BlockCount, 0);
-
-    uint32_t Order = 0;
-    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
-      BlockOrder[BlockIROp->ID] = Order++;
-    }
-
-    auto MarkIfBackEdge = [&](IR::OrderedNodeWrapper DstWrapper, uint32_t SrcOrder) {
-      auto DstBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(DstWrapper);
-      if (BlockOrder[DstBlock->ID] <= SrcOrder) {
-        IsBackEdgeTarget[DstBlock->ID] = 1;
-      }
-    };
-
-    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-      auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
-      const uint32_t SrcOrder = BlockOrder[BlockIROp->ID];
-      if (BlockIROp->Last == BlockIROp->Begin) {
-        continue;
-      }
-      auto CodeLast = IR->at(BlockIROp->Last);
-      auto [LastNode, LastOp] = CodeLast();
-      if (LastOp->Op == IR::OP_ENDBLOCK) {
-        --CodeLast;
-      }
-      auto [ExitNode, ExitOp] = CodeLast();
-      if (ExitOp->Op == IR::OP_JUMP) {
-        MarkIfBackEdge(ExitOp->C<IR::IROp_Jump>()->TargetBlock, SrcOrder);
-      } else if (ExitOp->Op == IR::OP_CONDJUMP) {
-        auto CondJumpOp = ExitOp->C<IR::IROp_CondJump>();
-        MarkIfBackEdge(CondJumpOp->TrueBlock, SrcOrder);
-        MarkIfBackEdge(CondJumpOp->FalseBlock, SrcOrder);
-      }
-    }
+    AnalyzeBackEdges(*IR, BackEdges);
 
     if (IR->GetHeader()->HasPendingState) {
       ClearPendingStateBeforeStores();

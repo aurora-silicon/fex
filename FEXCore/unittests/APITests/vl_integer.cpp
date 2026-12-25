@@ -5,6 +5,8 @@
 
 #include "Utils/variable_length_integer.h"
 
+#include <algorithm>
+#include <iterator>
 #include <limits>
 
 TEST_CASE("vl-size") {
@@ -290,6 +292,35 @@ TEST_CASE("vl16pair - in memory - encode/decode") {
   CHECK(Dec.Size == 2);
   CHECK(Dec.IntegerARMPC == (127 * 4));
   CHECK(Dec.IntegerX86RIP == -32);
+}
+
+TEST_CASE("vl64pair - all pairs around the 8-bit and 16-bit ranges") {
+  size_t Wrong = 0;
+  for (int64_t ARM = -600; ARM <= 600; ++ARM) {
+    for (int64_t RIP = -40; RIP <= 40; ++RIP) {
+      const bool Aligned = (ARM & 3) == 0;
+      const size_t Size = Aligned && ARM >= 4 && ARM <= 64 && RIP >= 1 && RIP <= 8        ? 1 :
+                          Aligned && ARM >= -512 && ARM <= 508 && RIP >= -32 && RIP <= 31 ? 2 :
+                                                                                            9;
+      // Doesn't write more bytes than it says.
+      uint8_t data[17];
+      std::fill(std::begin(data), std::end(data), 0xA5);
+      const bool SizeMatches = FEXCore::Utils::vl64pair::Encode(data, ARM, RIP) == Size && FEXCore::Utils::vl64pair::EncodedSize(ARM, RIP) == Size;
+      const bool RestUnchanged = std::all_of(std::begin(data) + Size, std::end(data), [](uint8_t Byte) { return Byte == 0xA5; });
+
+      const auto Dec = FEXCore::Utils::vl64pair::Decode(data);
+      const bool SameValues =
+        Dec.Size == Size && Dec.IntegerARMPC == static_cast<uint64_t>(ARM) && Dec.IntegerX86RIP == static_cast<uint64_t>(RIP);
+      Wrong += !SizeMatches || !RestUnchanged || !SameValues;
+    }
+  }
+  CHECK(Wrong == 0);
+
+  // Far away from the ranges, but with the same low bits.
+  for (int Bit = 32; Bit < 64; ++Bit) {
+    CHECK(FEXCore::Utils::vl64pair::EncodedSize(4 + (1ULL << Bit), 1) == 17);
+    CHECK(FEXCore::Utils::vl64pair::EncodedSize(4, 1 + (1ULL << Bit)) == 17);
+  }
 }
 
 TEST_CASE("vl32pair - in memory - encode/decode") {

@@ -22,6 +22,7 @@
 #endif
 
 #include <array>
+#include <bit>
 #include <tuple>
 #include <utility>
 
@@ -451,7 +452,20 @@ namespace {
   // whether replacing one 16-bit chunk with 0x0000, 0xFFFF, or its opposite 32-bit lane
   // chunk produces a valid 64-bit ARM64 logical bitmask immediate.
   bool FindLogicalImmPlus1Movk(uint64_t Value, uint64_t& BaseImm, int& PatchChunk) {
+    // The bits that differ from the next higher one, and for the highest bit from the lowest one.
+    const uint64_t Edges = Value ^ std::rotr(Value, 1);
+
     for (int i = 0; i < 4; ++i) {
+      // Replacing chunk i keeps all edges that it isn't part of. A logical immediate has either only two edges, or two equal 32-bit
+      // halves. Addresses and most other values have more edges than that and no equal chunks, so there is nothing to try for them.
+      uint64_t KeptEdges = Edges & ~std::rotl(uint64_t {0x1'FFFF}, i * 16 - 1);
+      KeptEdges &= KeptEdges - 1;
+      KeptEdges &= KeptEdges - 1;
+      const bool KeepsEqualChunks = static_cast<uint16_t>(Value >> ((i ^ 1) * 16)) == static_cast<uint16_t>(Value >> ((i ^ 3) * 16));
+      if (KeptEdges != 0 && !KeepsEqualChunks) {
+        continue;
+      }
+
       const uint64_t Mask = 0xFFFFULL << (i * 16);
       const uint16_t OppPart = static_cast<uint16_t>(Value >> ((i ^ 2) * 16));
       const uint16_t Candidates[3] = {0x0000, 0xFFFF, OppPart};

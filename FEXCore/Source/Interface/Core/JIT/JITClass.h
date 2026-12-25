@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
+#include "Interface/Core/JIT/BackEdgeAnalysis.h"
 #include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
@@ -125,8 +126,7 @@ private:
   CPUBackend::CompiledCode CodeData {};
 
   fextl::vector<ARMEmitter::BiDirectionalLabel> JumpTargets;
-  fextl::vector<uint32_t> BlockOrder;
-  fextl::vector<uint8_t> IsBackEdgeTarget;
+  BackEdgeAnalysis BackEdges;
 
   // Blocks the decoder made for a guest address start a guest instruction: they carry its offset, or are the entry block.
   // Emit the pending interrupt check at every entry point (covering inter-multiblock edges and call returns) and at every
@@ -134,7 +134,7 @@ private:
   // forward-only internal blocks where execution reaches an exit or back-edge in bounded instructions. Blocks inside an
   // instruction, like a REP loop, have neither, so that loop finishes first.
   bool StartsWithInterruptCheck(const IR::IROp_CodeBlock* Block) const {
-    return Block->EntryPoint || (Block->GuestEntryOffset != 0 && IsBackEdgeTarget[Block->ID]);
+    return Block->EntryPoint || (Block->GuestEntryOffset != 0 && BackEdges.IsTarget(Block->ID));
   }
 
   // Used by ClearPendingStateBeforeStores
@@ -249,6 +249,7 @@ private:
   };
   fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
   MultiblockSuspendAnalysis SuspendAnalysis;
+  fextl::vector<uint32_t> BlockOrder;
 #endif
 
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
