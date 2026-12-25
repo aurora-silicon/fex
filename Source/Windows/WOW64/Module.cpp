@@ -53,6 +53,7 @@ $end_info$
 #include "BTInterface.h"
 #include "Windows/Common/SHMStats.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 #include <atomic>
@@ -495,6 +496,16 @@ void UnlockJITContext() {
   }
 }
 
+// Makes the thread go on in the dispatcher, which reloads the guest registers from the thread state.
+void ReturnToDispatcher(CONTEXT* Context, bool SingleInst) {
+  Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+  Context->X1 = SingleInst; // ENTRY_FILL_SRA_SINGLE_INST_REG
+
+  // Code with spill slots has moved SP down and doesn't get to its end. Otherwise the slots would stay allocated each time. The stored
+  // location can be one of a nested call that has returned, which is further down.
+  Context->Sp = std::max<uint64_t>(Context->Sp, GetTLS().ThreadState()->CurrentFrame->ReturningStackLocation);
+}
+
 bool HandleSuspendInterrupt(CONTEXT* Context) {
   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
   if (*reinterpret_cast<uint32_t*>(Context->Pc) != SuspendTrapMagic) {
@@ -509,10 +520,7 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
   UnlockJITContext();
   LockJITContext();
 
-  // Adjust context to return to the dispatcher, reloading SRA from thread state
-  const auto& Config = SignalDelegator->GetConfig();
-  Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
-  Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
+  ReturnToDispatcher(Context, false);
   return true;
 }
 
@@ -1092,10 +1100,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                             Thread->CurrentFrame->State.rip, FaultAddress);
 
-          // Adjust context to return to the dispatcher, reloading SRA from thread state
-          const auto& Config = SignalDelegator->GetConfig();
-          Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
-          Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+          Context::ReturnToDispatcher(Context, true);
         } else {
           LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
         }
@@ -1177,19 +1182,31 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
   return STATUS_SUCCESS;
 }
 
-void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
+// Invalidates translated code after memory was written behind the JIT's back.
+static void NotifyWritten(const void* Address, SIZE_T Size) {
+  const auto Start = reinterpret_cast<uint64_t>(Address);
+  const auto Length = static_cast<uint64_t>(Size);
+  // Invalidation takes CodeInvalidationMutex exclusively, so it waits for every block that is being compiled and stops all other
+  // threads from compiling. Only memory that is executable to the decoder, or was refused to it, can have translated code. This needs
+  // no ordering against the check: code decoded from the range once it is tracked as executable sees the data written before it.
+  if (!InvalidationTracker->IntersectsExecutable(Start, Length)) {
+    return;
+  }
+
   std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+}
+
+void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
+  NotifyWritten(Address, Size);
 }
 
 void BTCpuFlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
-  std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  NotifyWritten(Address, Size);
 }
 
 void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
-  std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  NotifyWritten(Address, Size);
 }
 
 void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
@@ -1219,7 +1236,9 @@ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL Afte
   if (!After) {
     ThreadCreationMutex.lock();
   } else {
-    if (!Status) {
+    // ThreadCreationMutex was held across the free, so memory that isn't tracked as executable now wasn't before the free either and
+    // has no translated code.
+    if (!Status && InvalidationTracker->IntersectsExecutable(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
     }
     ThreadCreationMutex.unlock();
@@ -1253,8 +1272,7 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, 
 
   // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
   if (After && Status == STATUS_SUCCESS) {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+    NotifyWritten(Address, Size);
   }
 }
 

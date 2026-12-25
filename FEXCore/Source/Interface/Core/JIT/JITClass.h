@@ -257,6 +257,11 @@ private:
     ARMEmitter::BiDirectionalLabel* InternalTarget;
   };
   fextl::vector<PendingExternalEntryStub> PendingExternalEntryStubs;
+  struct PendingSuspendStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    uint32_t GuestEntryOffset;
+  };
+  fextl::vector<PendingSuspendStub> PendingSuspendStubs;
   MultiblockSuspendAnalysis SuspendAnalysis;
 #endif
 
@@ -832,7 +837,7 @@ private:
   void EmitFloatFlags(IR::CondClass Cond, uint8_t Flags);
 
   void EmitPendingInterruptFaultCheck();
-  void EmitSuspendInterruptCheck();
+  void EmitSuspendInterruptCheck(uint32_t GuestEntryOffset);
 
   // Not 0 while a unit is compiled that counts its entries. The count is in front of its code.
   uint32_t HotCount {};
@@ -855,7 +860,7 @@ private:
 
   [[nodiscard]] bool HasLiveCallerSavedDynamicRegsAfter(IR::Ref Node) const;
 
-  void EmitEntryPoint(bool CheckTF, bool EmitSuspendCheck = true);
+  void EmitEntryPoint(uint32_t GuestEntryOffset, bool CheckTF, bool EmitSuspendCheck = true);
 
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
 

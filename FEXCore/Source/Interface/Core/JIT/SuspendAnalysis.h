@@ -24,7 +24,8 @@ struct MultiblockSuspendAnalysis {
   fextl::vector<uint8_t> IsBackEdgeTarget;
   fextl::vector<uint8_t> IsCallReturnBlock;
   // Back-edge targets that lie on an intra-multiblock cycle containing a CALL, so loops
-  // calling pure leaf-RET DAGs still check SuspendDoorbell once per iteration.
+  // calling pure leaf-RET DAGs still check SuspendDoorbell once per iteration, or a PAUSE,
+  // so a thread that spins until another thread changes memory can be suspended.
   fextl::vector<uint8_t> IsCallLoopBackEdgeTarget;
 
 private:
@@ -240,6 +241,21 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
 
   Out.IsPureLeafRetDAG = AllBlocksLeafEligible && !HasAnyBackEdge && HasIndirectReturn;
 
+  if (HasAnyBackEdge) {
+    // Nothing else stops a thread in a loop without a CALL. A compute loop ends by itself, but a loop with a PAUSE waits for
+    // another thread. If that thread wants to suspend this one first, as a garbage collector does, both would wait forever.
+    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+      const uint32_t ID = BlockHeader->C<IR::IROp_CodeBlock>()->ID;
+      for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+        if (IROp->Op == IR::OP_YIELD) {
+          Out.IsCallBlock[ID] = 1;
+          HasAnyCall = true;
+          break;
+        }
+      }
+    }
+  }
+
   if (!CheckTF && !BlockDebugging && HasAnyBackEdge && HasAnyCall) {
     Out.PredHead.assign(BlockCount, ~0U);
     Out.PredEdges.clear();
@@ -310,10 +326,10 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
         if (Out.HasGuestOffsetOrEntry[DstID]) {
           Out.IsCallLoopBackEdgeTarget[DstID] = 1;
         } else {
-          // Defensive fallback: if a cycle back-edge target has no guest instruction offset,
-          // keep inline suspend checks on post-CALL returns in this multiblock.
+          // The target is a loop inside one guest instruction, such as REPE CMPS, where the guest can't be stopped.
+          // Defensive fallback: keep inline suspend checks on post-CALL returns in this multiblock.
+          // Go on with the other back-edges: the guest loop around the instruction has its own, to a guest instruction.
           Out.IsCallReturnBlock.assign(BlockCount, 0);
-          break;
         }
       }
     }
