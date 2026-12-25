@@ -33,6 +33,8 @@ $end_info$
 #include "Windows/Common/Allocator.h"
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
+#include "Windows/Common/MemoryNotifyLock.h"
+#include "Windows/Common/SuspendAllThreads.h"
 #include "Common/CallRetStack.h"
 #include "Common/JITGuardPage.h"
 #include "Common/Config.h"
@@ -126,6 +128,11 @@ struct FrontendThreadData {
   FEX::Windows::ScopedHandle ThreadHandle;
   bool InLockedRWXRead {};
   CHPE_V2_CPU_AREA_INFO CpuArea {};
+  uint32_t SyscallCallbackDepth {};
+  // Passed from the BTCpuNotifyMemoryAlloc / BTCpuNotifyMemoryProtect / BTCpuNotifyUnmapViewOfSection before-hooks to their after-hooks.
+  FEX::Windows::MemoryNotifyLock<std::mutex>::Mode AllocNotifyMode {};
+  FEX::Windows::MemoryNotifyLock<std::mutex>::Mode ProtectNotifyMode {};
+  FEX::Windows::MemoryNotifyLock<std::mutex>::Mode UnmapNotifyMode {};
   FEX::Windows::Wow64ThreadContextCache ContextCache {};
 
   FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
@@ -186,6 +193,8 @@ std::optional<FEX::Windows::ImageTracker> ImageTracker;
 std::mutex ThreadCreationMutex;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+// Orders the memory notifications, see MemoryNotifyLock.h. Taken before ThreadCreationMutex.
+FEX::Windows::MemoryNotifyLock<std::mutex> MemoryNotify {ThreadCreationMutex};
 
 decltype(__wine_unix_call_dispatcher) WineUnixCall;
 bool IsWineProcess {};
@@ -203,6 +212,75 @@ TLS GetTLS() {
 
 FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+}
+
+FrontendThreadData* GetCurrentFrontendThreadData() {
+  auto* Thread = GetTLS().ThreadState();
+  return Thread ? GetFrontendThreadData(Thread) : nullptr;
+}
+
+void EnterSyscallCallback(FrontendThreadData* FrontendData) {
+  if (!FrontendData) {
+    return;
+  }
+  if (FrontendData->SyscallCallbackDepth++ == 0) {
+    FrontendData->CpuArea.InSyscallCallback = 1;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+  }
+}
+
+void LeaveSyscallCallback(FrontendThreadData* FrontendData, bool YieldIfSuspended = true) {
+  if (!FrontendData || FrontendData->SyscallCallbackDepth == 0) {
+    return;
+  }
+  if (--FrontendData->SyscallCallbackDepth == 0) {
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    auto& CpuArea = FrontendData->CpuArea;
+    CpuArea.InSyscallCallback = 0;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    if (YieldIfSuspended && !CpuArea.InSimulation && CpuArea.SuspendDoorbell && __atomic_load_n(CpuArea.SuspendDoorbell, __ATOMIC_ACQUIRE)) {
+      CONTEXT ResumeContext;
+      RtlCaptureContext(&ResumeContext);
+      if (__atomic_load_n(CpuArea.SuspendDoorbell, __ATOMIC_ACQUIRE)) {
+        NtContinue(&ResumeContext, FALSE);
+      }
+    }
+  }
+}
+
+class ScopedSyscallCallback {
+public:
+  explicit ScopedSyscallCallback(FrontendThreadData* FrontendData, bool YieldIfSuspended = true)
+    : FrontendData {FrontendData}
+    , YieldIfSuspended {YieldIfSuspended} {
+    EnterSyscallCallback(FrontendData);
+  }
+
+  ~ScopedSyscallCallback() {
+    LeaveSyscallCallback(FrontendData, YieldIfSuspended);
+  }
+
+  ScopedSyscallCallback(const ScopedSyscallCallback&) = delete;
+  ScopedSyscallCallback& operator=(const ScopedSyscallCallback&) = delete;
+
+private:
+  FrontendThreadData* FrontendData;
+  bool YieldIfSuspended;
+};
+
+void InvalidateMemoryWriteRange(const void* Address, SIZE_T Size) {
+  if (!InvalidationTracker) {
+    return;
+  }
+  const auto Addr = reinterpret_cast<uint64_t>(Address);
+  const auto Len = static_cast<uint64_t>(Size);
+  ScopedSyscallCallback CallbackGuard(GetCurrentFrontendThreadData());
+  if (Addr && !InvalidationTracker->IntersectsExecutable(Addr, Len)) {
+    return;
+  }
+
+  std::scoped_lock Lock(ThreadCreationMutex);
+  InvalidationTracker->InvalidateDataWriteInterval(Addr, Len);
 }
 
 bool IsDispatcherAddress(uint64_t Address) {
@@ -597,8 +675,12 @@ bool TryDirectDispatchWow64GuestException(FEXCore::Core::InternalThreadState* Th
   const auto& Config = SignalDelegator->GetConfig();
 
   if (Fault.Signal == FEXCore::Core::FAULT_SIGSEGV) {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    if (InvalidationTracker && InvalidationTracker->HandleStaleExecuteFault(Frame)) {
+    bool DroppedStale = false;
+    {
+      std::scoped_lock Lock(ThreadCreationMutex);
+      DroppedStale = InvalidationTracker && InvalidationTracker->HandleStaleExecuteFault(Frame);
+    }
+    if (DroppedStale) {
       LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Frame->State.rip);
       JumpToDispatcherFillSRA(Config.AbsoluteLoopTopAddressFillSRA, Frame->ReturningStackLocation, Frame);
     }
@@ -855,46 +937,25 @@ void BTCpuProcessInit() {
 }
 
 static void SuspendAllThreads() {
-  // Pulse suspending with lock to ensure threads exit.
-
-  const auto CurrentThread = GetCurrentThreadId();
-  while (true) {
-    bool AllSuspended = true;
-    {
-      // Hold the thread creation mutex so none are created while we're suspending.
-      std::scoped_lock Lock(ThreadCreationMutex);
-      for (auto& Thread : Threads) {
-        bool Self = Thread.first == CurrentThread;
-        if (Self) {
-          // Don't suspend self.
-          continue;
-        }
-
-        auto FrontendData = GetFrontendThreadData(Thread.second);
-        ULONG SuspendCount {};
-        RtlWow64SuspendThread(*FrontendData->ThreadHandle, &SuspendCount);
-
-        if (SuspendCount != 0) {
-          // This will wait for the thread to be suspended. Only execute if we know the thread /should/ be suspended.
-          // SuspendCount may saturate to max, but we don't care here.
-          CONTEXT TmpContext;
-          TmpContext.ContextFlags = CONTEXT_CONTROL;
-          NtGetContextThread(*FrontendData->ThreadHandle, &TmpContext);
-        } else {
-          // Wasn't suspended.
-          AllSuspended = false;
-        }
+  FEX::Windows::SuspendAllThreads(
+    ThreadCreationMutex, Threads, GetCurrentThreadId(),
+    [](FEXCore::Core::InternalThreadState* Thread) -> std::optional<FEX::Windows::ScopedHandle> {
+      const auto& ThreadHandle = GetFrontendThreadData(Thread)->ThreadHandle;
+      ULONG SuspendCount {};
+      RtlWow64SuspendThread(*ThreadHandle, &SuspendCount);
+      if (SuspendCount == 0) {
+        // Wasn't suspended.
+        return std::nullopt;
       }
-    }
-
-    if (AllSuspended) {
-      // All threads suspended, free to continue.
-      break;
-    }
-
-    // Wait a second to let threads catch up.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+      // Waited on with the lock released, when the thread may already have freed its FrontendThreadData in BTCpuThreadTerm.
+      return FEX::Windows::DupHandle(*ThreadHandle, THREAD_GET_CONTEXT);
+    },
+    [](const FEX::Windows::ScopedHandle& ThreadHandle) {
+      // This will wait for the thread to be suspended. SuspendCount may saturate to max, but we don't care here.
+      CONTEXT TmpContext;
+      TmpContext.ContextFlags = CONTEXT_CONTROL;
+      NtGetContextThread(*ThreadHandle, &TmpContext);
+    });
 }
 
 void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
@@ -998,7 +1059,8 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
     }
   }
   auto ThreadState = TLS.ThreadState();
-
+  // Memory hooks or exceptions run by the teardown below must not use the state it frees.
+  TLS.ThreadState() = nullptr;
   TLS.CpuArea() = nullptr;
   delete GetFrontendThreadData(ThreadState);
 
@@ -1077,8 +1139,11 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
       return true;
     }
 
-    if (OvercommitTracker && OvercommitTracker->HandleAccessViolation(FaultAddress)) {
-      return true;
+    if (OvercommitTracker) {
+      ScopedSyscallCallback CallbackGuard(Thread ? GetFrontendThreadData(Thread) : nullptr, false);
+      if (OvercommitTracker->HandleAccessViolation(FaultAddress)) {
+        return true;
+      }
     }
   }
 
@@ -1096,6 +1161,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     }
 
     if (Thread && InvalidationTracker) {
+      ScopedSyscallCallback CallbackGuard(GetFrontendThreadData(Thread), false);
       if (InvalidationTracker->MayBeRWXFault(FaultAddress)) {
         std::scoped_lock Lock(ThreadCreationMutex);
         if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
@@ -1198,70 +1264,114 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
 }
 
 void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
-  std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateDataWriteInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+  InvalidateMemoryWriteRange(Address, Size);
 }
 
 void BTCpuFlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
-  std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateDataWriteInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+  InvalidateMemoryWriteRange(Address, Size);
 }
 
 void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
-  std::scoped_lock Lock(ThreadCreationMutex);
-  InvalidationTracker->InvalidateDataWriteInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+  InvalidateMemoryWriteRange(Address, Size);
 }
 
 void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
+  if (!InvalidationTracker) {
+    return;
+  }
+
+  // MEM_RESET(_UNDO) ignores the passed permissions
+  const bool ProtIgnored = (Type & (MEM_RESET | MEM_RESET_UNDO)) != 0;
+  auto* FrontendData = GetCurrentFrontendThreadData();
   if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
-    // MEM_RESET(_UNDO) ignores the passed permissions
-    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO))) {
-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
+    if (FrontendData) {
+      EnterSyscallCallback(FrontendData);
+      FrontendData->AllocNotifyMode =
+        MemoryNotify.BeginAlloc(*InvalidationTracker, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, ProtIgnored);
+    } else {
+      MemoryNotify.LockExclusive();
     }
-    ThreadCreationMutex.unlock();
+  } else {
+    const auto Mode = FrontendData ? FrontendData->AllocNotifyMode : FEX::Windows::MemoryNotifyLock<std::mutex>::Mode::Exclusive;
+    MemoryNotify.EndAlloc(*InvalidationTracker, Mode, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot,
+                          !Status && !ProtIgnored);
+    LeaveSyscallCallback(FrontendData);
   }
 }
 
 void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, ULONG Status) {
+  if (!InvalidationTracker) {
+    return;
+  }
+
+  auto* FrontendData = GetCurrentFrontendThreadData();
   if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
-    if (!Status) {
-      InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+    if (FrontendData) {
+      EnterSyscallCallback(FrontendData);
+      FrontendData->ProtectNotifyMode =
+        MemoryNotify.BeginProtect(*InvalidationTracker, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+    } else {
+      MemoryNotify.LockExclusive();
     }
-    ThreadCreationMutex.unlock();
+  } else {
+    const auto Mode = FrontendData ? FrontendData->ProtectNotifyMode : FEX::Windows::MemoryNotifyLock<std::mutex>::Mode::Exclusive;
+    MemoryNotify.EndProtect(*InvalidationTracker, Mode, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt, !Status);
+    LeaveSyscallCallback(FrontendData);
   }
 }
 
 void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, ULONG Status) {
+  if (!InvalidationTracker) {
+    return;
+  }
+
+  auto* FrontendData = GetCurrentFrontendThreadData();
   if (!After) {
-    ThreadCreationMutex.lock();
+    EnterSyscallCallback(FrontendData);
+    MemoryNotify.BeginFree();
   } else {
-    if (!Status) {
-      InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
-    }
-    ThreadCreationMutex.unlock();
+    MemoryNotify.EndFree(*InvalidationTracker, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), !Status);
+    LeaveSyscallCallback(FrontendData);
   }
 }
 
 NTSTATUS BTCpuNotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Size, ULONG AllocType, ULONG Prot) {
-  std::scoped_lock Lock(ThreadCreationMutex);
+  if (!InvalidationTracker) {
+    return STATUS_SUCCESS;
+  }
+
+  ScopedSyscallCallback CallbackGuard(GetCurrentFrontendThreadData());
+  // Exclusive: a free's after-hook for this range may still be pending.
+  MemoryNotify.LockExclusive();
   HandleImageMap(reinterpret_cast<uint64_t>(Address));
+  MemoryNotify.UnlockExclusive();
   return STATUS_SUCCESS;
 }
 
 void BTCpuNotifyUnmapViewOfSection(void* Address, BOOL After, ULONG Status) {
+  if (!InvalidationTracker) {
+    return;
+  }
+
+  auto* FrontendData = GetCurrentFrontendThreadData();
   if (!After) {
-    ThreadCreationMutex.lock();
-    auto [Start, Size] = InvalidationTracker->InvalidateContainingSection(reinterpret_cast<uint64_t>(Address), true);
-    if (Size) {
-      HandleImageUnmap(Start, Size);
+    const auto UnmapLocked = [&] {
+      auto [Start, Size] = InvalidationTracker->InvalidateContainingSection(reinterpret_cast<uint64_t>(Address), true);
+      if (Size) {
+        HandleImageUnmap(Start, Size);
+      }
+    };
+    if (FrontendData) {
+      EnterSyscallCallback(FrontendData);
+      FrontendData->UnmapNotifyMode = MemoryNotify.BeginUnmap(*InvalidationTracker, reinterpret_cast<uint64_t>(Address), UnmapLocked);
+    } else {
+      MemoryNotify.LockExclusive();
+      UnmapLocked();
     }
   } else {
-    InvalidationTracker->EndSectionUnmap();
-    ThreadCreationMutex.unlock();
+    const auto Mode = FrontendData ? FrontendData->UnmapNotifyMode : FEX::Windows::MemoryNotifyLock<std::mutex>::Mode::Exclusive;
+    MemoryNotify.EndUnmap(*InvalidationTracker, Mode);
+    LeaveSyscallCallback(FrontendData);
   }
 }
 
@@ -1271,16 +1381,23 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, 
     return;
   }
 
-  // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
-  if (After && Status == STATUS_SUCCESS) {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    InvalidationTracker->InvalidateDataWriteInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+  // See arm64ec `BTCpu64NotifyReadFile` for why this is like this.
+  if (After && Status == STATUS_SUCCESS && Size) {
+    ScopedSyscallCallback CallbackGuard(GetFrontendThreadData(ThreadState));
+    MemoryNotify.NotifyWritten(*InvalidationTracker, reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
   }
 }
 
 void BTCpuNotifyProcessExecuteFlagsChange(ULONG Flags) {
-  std::scoped_lock Lock(ThreadCreationMutex);
+  if (!InvalidationTracker) {
+    return;
+  }
+
+  ScopedSyscallCallback CallbackGuard(GetCurrentFrontendThreadData());
+  // Changes to what IsExecutableProt returns must be made under LockExclusive.
+  MemoryNotify.LockExclusive();
   InvalidationTracker->HandleProcessExecuteFlagsChange(Flags);
+  MemoryNotify.UnlockExclusive();
 }
 
 BOOLEAN WINAPI BTCpuIsProcessorFeaturePresent(UINT Feature) {
