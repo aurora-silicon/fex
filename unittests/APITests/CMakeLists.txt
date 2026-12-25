@@ -112,6 +112,7 @@ set(TESTS
   TwoSteps
   Vector128FrontendOpt
   VectorFlagsDispatcherOpt
+  VectorFoldsAndVZeroUpper
   VectorMaskAddressing
   VectorMemPair
   VectorOpsArm64Opt
