@@ -1418,4 +1418,242 @@ TEST_CASE("SwitchJumpTable - VIXL dynamic ARM64 instruction count benchmark (8-c
   RunSwitchLoopBench(/*NumCases=*/8, /*Iterations=*/256);
   RunSwitchLoopBench(/*NumCases=*/16, /*Iterations=*/256);
 }
+
+TEST_CASE("SwitchJumpTable: backward-ordered shared merge block does not trigger false LICM preheader", "[SwitchJumpTable][LICM]") {
+  // Reproduces a real multiblock SIGSEGV where a SwitchJump jumps to cases whose IR block order
+  // follows a shared merge block: without OP_SWITCHJUMP CFG edges and forward-reachability
+  // verification in LoopInvariantHoist, cases jumping backward to the merge block look like
+  // zero-predecessor loop latches and hoist merge/case constants into a single-edge preheader.
+  SwitchTestEnv Env(/*Is64Bit=*/true, /*Combined=*/true);
+
+  const size_t Case0Off = 0x080;
+  const size_t MergeOff = 0x0C0;
+  const size_t Case1Off = 0x100;
+  const size_t Case2Off = 0x140;
+  const size_t Case3Off = 0x180;
+  const size_t RetZeroOff = 0x1C0;
+  const size_t FallbackOff = 0x200;
+  const size_t ByteTableOff = 0x400; // inside TableBuf
+
+  // ByteTable in read-only TableBuf
+  Env.TableBuf[ByteTableOff + 0] = 0x11;
+  Env.TableBuf[ByteTableOff + 1] = 0x22;
+  Env.TableBuf[ByteTableOff + 2] = 0x33;
+  Env.TableBuf[ByteTableOff + 3] = 0x44;
+
+  // 4-entry PC-relative i32 jump table at TableBuf + 0x000
+  const uint64_t TableBaseAddr = Env.TableAddr(0);
+  const std::array<size_t, 4> Targets {Case0Off, Case1Off, Case2Off, Case3Off};
+  int32_t RelEntries[4];
+  for (size_t i = 0; i < 4; ++i) {
+    RelEntries[i] = static_cast<int32_t>(static_cast<int64_t>(Env.CodeAddr(Targets[i])) - static_cast<int64_t>(TableBaseAddr));
+  }
+  std::memcpy(Env.TableBuf, RelEntries, sizeof(RelEntries));
+
+  // Entry at 0x000:
+  //   cmp eax, 3; ja Fallback
+  //   lea rbx, [rip + TableBaseAddr]
+  //   mov eax, eax
+  //   movsxd rcx, dword [rbx + rax*4]
+  //   add rcx, rbx
+  //   jmp rcx
+  std::vector<uint8_t> Entry;
+  Entry.insert(Entry.end(), {0x83, 0xF8, 0x03}); // cmp eax, 3
+  Entry.insert(Entry.end(), {0x0F, 0x87});       // ja rel32
+  const size_t JaDisp = Entry.size();
+  EmitI32(Entry, 0);
+  const size_t AfterJa = Entry.size();
+  Entry.insert(Entry.end(), {0x48, 0x8D, 0x1D}); // lea rbx, [rip + disp32]
+  const size_t LeaDisp = Entry.size();
+  EmitI32(Entry, 0);
+  const size_t AfterLea = Entry.size();
+  Entry.insert(Entry.end(), {0x89, 0xC0});             // mov eax, eax
+  Entry.insert(Entry.end(), {0x48, 0x63, 0x0C, 0x83}); // movsxd rcx, dword [rbx + rax*4]
+  Entry.insert(Entry.end(), {0x48, 0x01, 0xD9});       // add rcx, rbx
+  const size_t JmpOff = Entry.size();
+  Entry.insert(Entry.end(), {0xFF, 0xE1}); // jmp rcx
+  Env.WriteCodeVec(0x000, Entry);
+  EmitRel32At(Env.CodeBuf, JaDisp, AfterJa, FallbackOff);
+  const int32_t TableRipDisp = static_cast<int32_t>(static_cast<int64_t>(TableBaseAddr) - static_cast<int64_t>(Env.CodeAddr(AfterLea)));
+  std::memcpy(Env.CodeBuf + LeaDisp, &TableRipDisp, 4);
+
+  // Case0 at 0x080: cmp esi, 0x3fffff; jbe RetZero; jmp Merge
+  {
+    std::vector<uint8_t> Code;
+    Code.insert(Code.end(), {0x81, 0xFE, 0xFF, 0xFF, 0x3F, 0x00}); // cmp esi, 0x3fffff
+    Code.insert(Code.end(), {0x0F, 0x86});                         // jbe RetZero
+    const size_t JbeDisp = Code.size();
+    EmitI32(Code, 0);
+    const size_t AfterJbe = Code.size();
+    Code.push_back(0xE9); // jmp Merge
+    const size_t JmpMergeDisp = Code.size();
+    EmitI32(Code, 0);
+    const size_t AfterJmpMerge = Code.size();
+    Env.WriteCodeVec(Case0Off, Code);
+    EmitRel32At(Env.CodeBuf, Case0Off + JbeDisp, Case0Off + AfterJbe, RetZeroOff);
+    EmitRel32At(Env.CodeBuf, Case0Off + JmpMergeDisp, Case0Off + AfterJmpMerge, MergeOff);
+  }
+
+  // Merge at 0x0C0 (earlier address/block order than Cases 1..3):
+  //   lea rcx, [rip + ByteTableAddr]; movzx eax, byte [rcx + rax]; ret
+  {
+    std::vector<uint8_t> Code;
+    Code.insert(Code.end(), {0x48, 0x8D, 0x0D}); // lea rcx, [rip + disp32]
+    const size_t ByteLeaDisp = Code.size();
+    EmitI32(Code, 0);
+    const size_t AfterByteLea = Code.size();
+    Code.insert(Code.end(), {0x0F, 0xB6, 0x04, 0x01}); // movzx eax, byte [rcx + rax]
+    Code.push_back(0xC3);                              // ret
+    Env.WriteCodeVec(MergeOff, Code);
+    const int32_t ByteDisp =
+      static_cast<int32_t>(static_cast<int64_t>(Env.TableAddr(ByteTableOff)) - static_cast<int64_t>(Env.CodeAddr(MergeOff + AfterByteLea)));
+    std::memcpy(Env.CodeBuf + MergeOff + ByteLeaDisp, &ByteDisp, 4);
+  }
+
+  // Case1 at 0x100: cmp esi, 0x400fff; ja Merge; jmp RetZero
+  {
+    std::vector<uint8_t> Code;
+    Code.insert(Code.end(), {0x81, 0xFE, 0xFF, 0x0F, 0x40, 0x00}); // cmp esi, 0x400fff
+    Code.insert(Code.end(), {0x0F, 0x87});                         // ja Merge
+    const size_t JaMergeDisp = Code.size();
+    EmitI32(Code, 0);
+    const size_t AfterJaMerge = Code.size();
+    Code.push_back(0xE9); // jmp RetZero
+    const size_t JmpZeroDisp = Code.size();
+    EmitI32(Code, 0);
+    const size_t AfterJmpZero = Code.size();
+    Env.WriteCodeVec(Case1Off, Code);
+    EmitRel32At(Env.CodeBuf, Case1Off + JaMergeDisp, Case1Off + AfterJaMerge, MergeOff);
+    EmitRel32At(Env.CodeBuf, Case1Off + JmpZeroDisp, Case1Off + AfterJmpZero, RetZeroOff);
+  }
+
+  // Case2 at 0x140: test edx, edx; jne Merge; jmp RetZero
+  {
+    std::vector<uint8_t> Code;
+    Code.insert(Code.end(), {0x85, 0xD2}); // test edx, edx
+    Code.insert(Code.end(), {0x0F, 0x85}); // jne Merge
+    const size_t JneDisp = Code.size();
+    EmitI32(Code, 0);
+    const size_t AfterJne = Code.size();
+    Code.push_back(0xE9); // jmp RetZero
+    const size_t JmpZeroDisp = Code.size();
+    EmitI32(Code, 0);
+    const size_t AfterJmpZero = Code.size();
+    Env.WriteCodeVec(Case2Off, Code);
+    EmitRel32At(Env.CodeBuf, Case2Off + JneDisp, Case2Off + AfterJne, MergeOff);
+    EmitRel32At(Env.CodeBuf, Case2Off + JmpZeroDisp, Case2Off + AfterJmpZero, RetZeroOff);
+  }
+
+  // Case3 at 0x180: jmp Merge
+  {
+    std::vector<uint8_t> Code;
+    Code.push_back(0xE9);
+    EmitI32(Code, 0);
+    Env.WriteCodeVec(Case3Off, Code);
+    EmitRel32At(Env.CodeBuf, Case3Off + 1, Case3Off + 5, MergeOff);
+  }
+
+  // RetZero at 0x1C0: xor eax, eax; ret
+  Env.WriteCode(RetZeroOff, {0x31, 0xC0, 0xC3});
+  // Fallback at 0x200: mov eax, 0x99; ret
+  Env.WriteCode(FallbackOff, {0xB8, 0x99, 0x00, 0x00, 0x00, 0xC3});
+
+  REQUIRE(Env.CompileAt(0x000) != 0);
+  REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->SwitchTables.contains(Env.CodeAddr(JmpOff)));
+
+  // Case 0: taken & not taken
+  CHECK(Env.RunGuest(0x000, /*RAX=*/0, 0, 0, 0, 0, 0, /*RSI=*/0x400000).RAX == 0x11);
+  CHECK(Env.RunGuest(0x000, /*RAX=*/0, 0, 0, 0, 0, 0, /*RSI=*/0x3fffff).RAX == 0x00);
+  // Case 1: compares against 0x400fff and branches backward to Merge
+  CHECK(Env.RunGuest(0x000, /*RAX=*/1, 0, 0, 0, 0, 0, /*RSI=*/0x401000).RAX == 0x22);
+  CHECK(Env.RunGuest(0x000, /*RAX=*/1, 0, 0, 0, 0, 0, /*RSI=*/0x400fff).RAX == 0x00);
+  // Case 2: branches backward to Merge without touching Case 0
+  CHECK(Env.RunGuest(0x000, /*RAX=*/2, 0, /*RDX=*/1).RAX == 0x33);
+  CHECK(Env.RunGuest(0x000, /*RAX=*/2, 0, /*RDX=*/0).RAX == 0x00);
+  // Case 3: unconditional backward branch to Merge
+  CHECK(Env.RunGuest(0x000, /*RAX=*/3).RAX == 0x44);
+  // Fallback
+  CHECK(Env.RunGuest(0x000, /*RAX=*/4).RAX == 0x99);
+}
+
+TEST_CASE("SwitchJumpTable: natural loop entered directly from SwitchJump redirects to LICM preheader", "[SwitchJumpTable][LICM]") {
+  SwitchTestEnv Env(/*Is64Bit=*/true, /*Combined=*/true);
+
+  const size_t RetZeroOff = 0x080;
+  const size_t LoopOff = 0x0C0;
+  const size_t FallbackOff = 0x140;
+
+  const uint64_t TableBaseAddr = Env.TableAddr(0);
+  const std::array<size_t, 4> Targets {RetZeroOff, LoopOff, RetZeroOff, LoopOff};
+  int32_t RelEntries[4];
+  for (size_t i = 0; i < 4; ++i) {
+    RelEntries[i] = static_cast<int32_t>(static_cast<int64_t>(Env.CodeAddr(Targets[i])) - static_cast<int64_t>(TableBaseAddr));
+  }
+  std::memcpy(Env.TableBuf, RelEntries, sizeof(RelEntries));
+
+  // Entry at 0x000: SwitchJump on eax in [0, 3], ecx holds iteration count
+  std::vector<uint8_t> Entry;
+  Entry.insert(Entry.end(), {0x83, 0xF8, 0x03}); // cmp eax, 3
+  Entry.insert(Entry.end(), {0x0F, 0x87});       // ja Fallback
+  const size_t JaDisp = Entry.size();
+  EmitI32(Entry, 0);
+  const size_t AfterJa = Entry.size();
+  Entry.insert(Entry.end(), {0x48, 0x8D, 0x1D}); // lea rbx, [rip + Table]
+  const size_t LeaDisp = Entry.size();
+  EmitI32(Entry, 0);
+  const size_t AfterLea = Entry.size();
+  Entry.insert(Entry.end(), {0x89, 0xC0});             // mov eax, eax
+  Entry.insert(Entry.end(), {0x48, 0x63, 0x14, 0x83}); // movsxd rdx, dword [rbx + rax*4]
+  Entry.insert(Entry.end(), {0x48, 0x01, 0xDA});       // add rdx, rbx
+  const size_t JmpOff = Entry.size();
+  Entry.insert(Entry.end(), {0xFF, 0xE2}); // jmp rdx
+  Env.WriteCodeVec(0x000, Entry);
+  EmitRel32At(Env.CodeBuf, JaDisp, AfterJa, FallbackOff);
+  const int32_t TableRipDisp = static_cast<int32_t>(static_cast<int64_t>(TableBaseAddr) - static_cast<int64_t>(Env.CodeAddr(AfterLea)));
+  std::memcpy(Env.CodeBuf + LeaDisp, &TableRipDisp, 4);
+
+  // RetZero at 0x080
+  Env.WriteCode(RetZeroOff, {0x31, 0xC0, 0xC3});
+
+  // Loop at 0x0C0:
+  //   add eax, 0x12345678
+  //   xor eax, 0x0badc0de
+  //   dec ecx
+  //   jnz LoopOff
+  //   ret
+  {
+    std::vector<uint8_t> Code;
+    Code.insert(Code.end(), {0x05, 0x78, 0x56, 0x34, 0x12}); // add eax, 0x12345678
+    Code.insert(Code.end(), {0x35, 0xDE, 0xC0, 0xAD, 0x0B}); // xor eax, 0x0badc0de
+    Code.insert(Code.end(), {0xFF, 0xC9});                   // dec ecx
+    Code.insert(Code.end(), {0x0F, 0x85});                   // jnz LoopOff
+    const size_t JnzDisp = Code.size();
+    EmitI32(Code, 0);
+    const size_t AfterJnz = Code.size();
+    Code.push_back(0xC3); // ret
+    Env.WriteCodeVec(LoopOff, Code);
+    EmitRel32At(Env.CodeBuf, LoopOff + JnzDisp, LoopOff + AfterJnz, LoopOff);
+  }
+
+  // Fallback at 0x140: mov eax, 0x77; ret
+  Env.WriteCode(FallbackOff, {0xB8, 0x77, 0x00, 0x00, 0x00, 0xC3});
+
+  REQUIRE(Env.CompileAt(0x000) != 0);
+  REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->SwitchTables.contains(Env.CodeAddr(JmpOff)));
+
+  auto ExpectedLoop = [](uint32_t Init, uint32_t Iters) {
+    uint32_t A = Init;
+    for (uint32_t i = 0; i < Iters; ++i) {
+      A += 0x12345678U;
+      A ^= 0x0badc0deU;
+    }
+    return static_cast<uint64_t>(A);
+  };
+
+  CHECK(Env.RunGuest(0x000, /*RAX=*/0, /*RCX=*/12).RAX == 0);
+  CHECK(Env.RunGuest(0x000, /*RAX=*/1, /*RCX=*/12).RAX == ExpectedLoop(1, 12));
+  CHECK(Env.RunGuest(0x000, /*RAX=*/2, /*RCX=*/12).RAX == 0);
+  CHECK(Env.RunGuest(0x000, /*RAX=*/3, /*RCX=*/12).RAX == ExpectedLoop(3, 12));
+  CHECK(Env.RunGuest(0x000, /*RAX=*/9, /*RCX=*/12).RAX == 0x77);
+}
 #endif

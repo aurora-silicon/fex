@@ -146,6 +146,12 @@ public:
     Table[Index] = WrapNode(Target);
   }
 
+  void SetSwitchJumpFallbackTarget(IROp_SwitchJump* Op, Ref Target) {
+    LOGMAN_THROW_A_FMT(Target->Op(DualListData.DataBegin())->Op == OP_CODEBLOCK, "Tried setting SwitchJump fallback target to %{} {}",
+                       Target->Wrapped(DualListData.ListBegin()).ID(), IR::GetName(Target->Op(DualListData.DataBegin())->Op));
+    Op->FallbackBlock.NodeOffset = Target->Wrapped(DualListData.ListBegin()).NodeOffset;
+  }
+
   IRPair<IROp_LoadContext> _LoadContextGPR(OpSize ByteSize, uint32_t Offset) {
     return _LoadContext(ByteSize, RegClass::GPR, Offset);
   }

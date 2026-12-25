@@ -80,9 +80,9 @@ public:
   }
 
 private:
-  struct EdgePair {
-    uint32_t Count {};
-    uint32_t Dst[2] {};
+  struct SuccEdge {
+    uint32_t Dst {};
+    uint32_t Next {};
   };
 
   struct PredEdge {
@@ -156,7 +156,8 @@ private:
   fextl::vector<uint32_t> BlockOrder;
   fextl::vector<uint8_t> BlockEntryPoint;
   fextl::vector<uint8_t> IsCallReturnBlock;
-  fextl::vector<EdgePair> Succs;
+  fextl::vector<uint32_t> SuccHead;
+  fextl::vector<SuccEdge> SuccEdges;
   fextl::vector<uint32_t> PredHead;
   fextl::vector<PredEdge> PredEdges;
   fextl::vector<std::pair<uint32_t, uint32_t>> BackEdges;
@@ -164,6 +165,8 @@ private:
   fextl::vector<std::pair<uint32_t, uint32_t>> RankedHeaders; // (InitialLoopSize, HeaderID)
   fextl::vector<uint32_t> InLoopStamp;
   uint32_t CurrentLoopStamp {};
+  fextl::vector<uint32_t> ReachStamp;
+  uint32_t CurrentReachStamp {};
   fextl::vector<uint32_t> LoopBlocks;
   fextl::vector<uint32_t> OutsidePreds;
   fextl::vector<uint32_t> WorkQueue;
