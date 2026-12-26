@@ -148,9 +148,12 @@ void OpDispatchBuilder::FST(OpcodeArgs, IR::OpSize Width) {
 
 void OpDispatchBuilder::FSTToStack(OpcodeArgs) {
   const uint8_t Offset = Op->OP & 7;
-  _StoreStackToStack(Offset);
+  const bool Pop = (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) != 0;
+  if (Offset != 0 || !Pop) {
+    _StoreStackToStack(Offset);
+  }
 
-  if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
+  if (Pop) {
     _PopStackDestroy();
   }
   StoreX87FIP(Op);
