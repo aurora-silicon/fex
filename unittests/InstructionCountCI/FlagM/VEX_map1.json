@@ -78,7 +78,7 @@
       ]
     },
     "vpmovmskb rax, ymm0": {
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 14,
       "Comment": [
         "Map 1 0b01 0xd7 256-bit"
       ],
@@ -86,10 +86,8 @@
         "ldr x0, [x28, #2352]",
         "ld1b {z2.b}, p7/z, [x0]",
         "mrs x0, nzcv",
-        "mov z3.d, #0",
         "cmplt p0.b, p7/z, z16.b, #0",
-        "not z3.b, p0/m, z16.b",
-        "orr z3.b, p0/m, z3.b, z16.b",
+        "mov z3.b, p0/z, #-1",
         "msr nzcv, x0",
         "and z2.d, z3.d, z2.d",
         "addp z2.b, p7/m, z2.b, z2.b",

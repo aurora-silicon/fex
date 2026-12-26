@@ -2313,15 +2313,17 @@ void OpDispatchBuilder::VHADDPOp(OpcodeArgs, IROps IROp, IR::OpSize ElementSize)
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
-  DeriveOp(Res, IROp, _VFAddP(SrcSize, ElementSize, Src1, Src2));
-
-  Ref Dest = Res;
   if (Is256Bit) {
-    auto Shuffle = LoadAndCacheNamedVectorConstant(SrcSize, NamedVectorConstant::NAMED_VECTOR_256_MID_ELEMENT_SWAP);
-    Dest = _VTBL1(SrcSize, Dest, Shuffle);
+    Ref Even = _VUnZip(SrcSize, ElementSize, Src1, Src2);
+    Ref Odd = _VUnZip2(SrcSize, ElementSize, Src1, Src2);
+    Ref Res = IROp == IROps::OP_VFADDP ? _VFAdd(SrcSize, ElementSize, Even, Odd) : _VAdd(SrcSize, ElementSize, Even, Odd);
+    Ref High = Src1 == Src2 ? Res : _VDupElement(SrcSize, OpSize::i128Bit, Res, 1);
+    StoreResultFPR(Op, _VZip(SrcSize, OpSize::i64Bit, Res, High));
+    return;
   }
 
-  StoreResultFPR(Op, Dest);
+  DeriveOp(Res, IROp, _VFAddP(SrcSize, ElementSize, Src1, Src2));
+  StoreResultFPR(Op, Res);
 }
 
 void OpDispatchBuilder::VBROADCASTOp(OpcodeArgs, IR::OpSize ElementSize) {
@@ -2381,41 +2383,80 @@ Ref OpDispatchBuilder::InsertPSOpImpl(OpcodeArgs, const X86Tables::DecodedOperan
                                       const X86Tables::DecodedOperand& Imm) {
   const uint8_t ImmValue = Imm.Literal();
   uint8_t CountS = (ImmValue >> 6);
-  uint8_t CountD = (ImmValue >> 4) & 0b11;
+  const uint8_t CountD = (ImmValue >> 4) & 0b11;
   const uint8_t ZMask = ImmValue & 0xF;
 
   const auto DstSize = OpSizeFromDst(Op);
 
-  Ref Dest {};
-  if (ZMask != 0xF) {
-    // Only need to load destination if it isn't a full zero
-    Dest = LoadSourceFPR_WithOpSize(Op, Src1, DstSize, Op->Flags);
-  }
-
-  if ((ZMask & (1 << CountD)) == 0) {
-    // In the case that ZMask overwrites the destination element, then don't even insert
-    Ref Src {};
-    if (Src2.IsGPR()) {
-      Src = LoadSourceFPR(Op, Src2, Op->Flags);
-    } else {
-      // If loading from memory then CountS is forced to zero
-      CountS = 0;
-      Src = LoadSourceFPR_WithOpSize(Op, Src2, OpSize::i32Bit, Op->Flags);
-    }
-
-    Dest = _VInsElement(DstSize, OpSize::i32Bit, CountD, CountS, Dest, Src);
-  }
-
-  // ZMask happens after insert
   if (ZMask == 0xF) {
     return LoadZeroVector(DstSize);
   }
 
+  const uint8_t KeepMask = (~ZMask) & 0xF;
+  const bool DoInsert = (ZMask & (1 << CountD)) == 0;
+
+  auto LoadSrc2 = [&]() -> Ref {
+    if (Src2.IsGPR()) {
+      return LoadSourceFPR(Op, Src2, Op->Flags);
+    }
+    // If loading from memory then CountS is forced to zero.
+    CountS = 0;
+    return LoadSourceFPR_WithOpSize(Op, Src2, OpSize::i32Bit, Op->Flags);
+  };
+
+  // Single surviving lane: avoid loading Src1 when CountD is that lane, and avoid per-lane zeroing.
+  if (std::has_single_bit(KeepMask)) {
+    const uint8_t Survive = std::countr_zero(KeepMask);
+    if (Survive == CountD) {
+      Ref Src = LoadSrc2();
+      if (CountD == 0) {
+        if (!Src2.IsGPR()) {
+          // 32-bit memory load already zero-extends upper bits to 128-bit (and VL on SVE).
+          return Src;
+        }
+        return _VDupElement(OpSize::i32Bit, OpSize::i32Bit, Src, CountS);
+      }
+      return _VInsElement(DstSize, OpSize::i32Bit, CountD, CountS, LoadZeroVector(DstSize), Src);
+    }
+    Ref Src1Node = LoadSourceFPR_WithOpSize(Op, Src1, DstSize, Op->Flags);
+    if (Survive == 0) {
+      return _VMov(OpSize::i32Bit, Src1Node);
+    }
+    return _VInsElement(DstSize, OpSize::i32Bit, Survive, Survive, LoadZeroVector(DstSize), Src1Node);
+  }
+
+  Ref Dest = LoadSourceFPR_WithOpSize(Op, Src1, DstSize, Op->Flags);
+
+  // Upper 64 bits zeroed: handle via 64-bit AdvSIMD ops (unconditionally zero-extends [127:64]).
+  if (ZMask == 0b1100) {
+    if (!DoInsert) {
+      return _VMov(OpSize::i64Bit, Dest);
+    }
+    Ref Src = LoadSrc2();
+    if (CountD == 1 && CountS == 0) {
+      return _VZip(OpSize::i64Bit, OpSize::i32Bit, Dest, Src);
+    }
+    if (CountD == 0 && CountS == 1) {
+      return _VZip2(OpSize::i64Bit, OpSize::i32Bit, Src, Dest);
+    }
+    Dest = _VMov(OpSize::i64Bit, Dest);
+    return _VInsElement(DstSize, OpSize::i32Bit, CountD, CountS, Dest, Src);
+  }
+
+  if (DoInsert) {
+    Ref Src = LoadSrc2();
+    Dest = _VInsElement(DstSize, OpSize::i32Bit, CountD, CountS, Dest, Src);
+  }
+
+  if (ZMask == 0b0011) {
+    return _VInsGPR(DstSize, OpSize::i64Bit, 0, Dest, _InlineConstant(0));
+  }
+
   if (ZMask) {
-    auto Zero = LoadZeroVector(DstSize);
+    auto Zero = _InlineConstant(0);
     for (size_t i = 0; i < 4; ++i) {
       if ((ZMask & (1 << i)) != 0) {
-        Dest = _VInsElement(DstSize, OpSize::i32Bit, i, 0, Dest, Zero);
+        Dest = _VInsGPR(DstSize, OpSize::i32Bit, i, Dest, Zero);
       }
     }
   }
@@ -2489,6 +2530,11 @@ void OpDispatchBuilder::VEXTRACT128Op(OpcodeArgs) {
 
 Ref OpDispatchBuilder::PSIGNImpl(OpcodeArgs, IR::OpSize ElementSize, Ref Src1, Ref Src2) {
   const auto Size = OpSizeFromSrc(Op);
+  if (Src1 == Src2) {
+    // PSIGN(x, x) negates strictly negative lanes and preserves zero/positive lanes,
+    // which is bit-identical to two's-complement ABS (including INT_MIN -> INT_MIN).
+    return _VAbs(Size, ElementSize, Src1);
+  }
 
   Ref Control = _VSQSHL(Size, ElementSize, Src2, IR::OpSizeAsBits(ElementSize) - 1);
   Control = _VSRSHR(Size, ElementSize, Control, IR::OpSizeAsBits(ElementSize) - 1);
@@ -3760,6 +3806,7 @@ Ref OpDispatchBuilder::PALIGNROpImpl(OpcodeArgs, const X86Tables::DecodedOperand
   // For the 256-bit case we handle it as pairs of 128-bit halves.
   const auto DstSize = OpSizeFromDst(Op);
   const auto SanitizedDstSize = std::min(DstSize, OpSize::i128Bit);
+  const auto LaneBytes = IR::OpSizeToSize(SanitizedDstSize);
 
   const auto Is256Bit = DstSize == OpSize::i256Bit;
   const auto Index = Imm.Literal();
@@ -3775,9 +3822,17 @@ Ref OpDispatchBuilder::PALIGNROpImpl(OpcodeArgs, const X86Tables::DecodedOperand
   }
   Ref Src1Node = LoadSourceFPR(Op, Src1, Op->Flags);
 
-  if (Index >= (IR::OpSizeToSize(SanitizedDstSize) * 2)) {
+  if (Index >= (LaneBytes * 2)) {
     // If the immediate is greater than both vectors combined then it zeroes the vector
     return LoadZeroVector(DstSize);
+  }
+
+  if (Index == LaneBytes) {
+    if (IsAVX && !Is256Bit) {
+      return _VMov(OpSize::i128Bit, Src1Node);
+    } else {
+      return Src1Node;
+    }
   }
 
   Ref Low = _VExtr(SanitizedDstSize, OpSize::i8Bit, Src1Node, Src2Node, Index);
@@ -3786,7 +3841,7 @@ Ref OpDispatchBuilder::PALIGNROpImpl(OpcodeArgs, const X86Tables::DecodedOperand
   }
 
   Ref HighSrc1 = _VDupElement(DstSize, OpSize::i128Bit, Src1Node, 1);
-  Ref HighSrc2 = _VDupElement(DstSize, OpSize::i128Bit, Src2Node, 1);
+  Ref HighSrc2 = Index > LaneBytes ? HighSrc1 : _VDupElement(DstSize, OpSize::i128Bit, Src2Node, 1);
   Ref High = _VExtr(SanitizedDstSize, OpSize::i8Bit, HighSrc1, HighSrc2, Index);
   return _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Low, High);
 }
@@ -3832,13 +3887,15 @@ void OpDispatchBuilder::VPACKUSOp(OpcodeArgs, IR::OpSize ElementSize) {
 
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
-  Ref Result = _VSQXTUNPair(OpSizeFromSrc(Op), ElementSize, Src1, Src2);
 
   if (Is256Bit) {
-    // We do a little cheeky 64-bit swapping to interleave the result.
-    auto Shuffle = LoadAndCacheNamedVectorConstant(DstSize, NamedVectorConstant::NAMED_VECTOR_256_MID_ELEMENT_SWAP);
-    Result = _VTBL1(DstSize, Result, Shuffle);
+    Ref Low = _VSQXTUN(DstSize, ElementSize, Src1);
+    Ref High = Src1 == Src2 ? Low : _VSQXTUN(DstSize, ElementSize, Src2);
+    StoreResultFPR(Op, _VZip(DstSize, OpSize::i64Bit, Low, High));
+    return;
   }
+
+  Ref Result = _VSQXTUNPair(OpSizeFromSrc(Op), ElementSize, Src1, Src2);
   StoreResultFPR(Op, Result);
 }
 
@@ -3856,13 +3913,15 @@ void OpDispatchBuilder::VPACKSSOp(OpcodeArgs, IR::OpSize ElementSize) {
 
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
-  Ref Result = _VSQXTNPair(OpSizeFromSrc(Op), ElementSize, Src1, Src2);
 
   if (Is256Bit) {
-    // We do a little cheeky 64-bit swapping to interleave the result.
-    auto Shuffle = LoadAndCacheNamedVectorConstant(DstSize, NamedVectorConstant::NAMED_VECTOR_256_MID_ELEMENT_SWAP);
-    Result = _VTBL1(DstSize, Result, Shuffle);
+    Ref Low = _VSQXTN(DstSize, ElementSize, Src1);
+    Ref High = Src1 == Src2 ? Low : _VSQXTN(DstSize, ElementSize, Src2);
+    StoreResultFPR(Op, _VZip(DstSize, OpSize::i64Bit, Low, High));
+    return;
   }
+
+  Ref Result = _VSQXTNPair(OpSizeFromSrc(Op), ElementSize, Src1, Src2);
   StoreResultFPR(Op, Result);
 }
 
@@ -4635,13 +4694,12 @@ void OpDispatchBuilder::VHSUBPOp(OpcodeArgs, IR::OpSize ElementSize) {
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
   Ref Result = HSUBPOpImpl(OpSizeFromSrc(Op), ElementSize, Src1, Src2);
-  Ref Dest = Result;
   if (Is256Bit) {
-    auto Shuffle = LoadAndCacheNamedVectorConstant(DstSize, NamedVectorConstant::NAMED_VECTOR_256_MID_ELEMENT_SWAP);
-    Dest = _VTBL1(DstSize, Dest, Shuffle);
+    Ref High = Src1 == Src2 ? Result : _VDupElement(DstSize, OpSize::i128Bit, Result, 1);
+    Result = _VZip(DstSize, OpSize::i64Bit, Result, High);
   }
 
-  StoreResultFPR(Op, Dest);
+  StoreResultFPR(Op, Result);
 }
 
 Ref OpDispatchBuilder::PHSUBOpImpl(OpSize Size, Ref Src1, Ref Src2, IR::OpSize ElementSize) {
@@ -4666,8 +4724,8 @@ void OpDispatchBuilder::VPHSUBOp(OpcodeArgs, IR::OpSize ElementSize) {
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
   Ref Result = PHSUBOpImpl(OpSizeFromSrc(Op), Src1, Src2, ElementSize);
   if (Is256Bit) {
-    auto Shuffle = LoadAndCacheNamedVectorConstant(DstSize, NamedVectorConstant::NAMED_VECTOR_256_MID_ELEMENT_SWAP);
-    Result = _VTBL1(DstSize, Result, Shuffle);
+    Ref High = Src1 == Src2 ? Result : _VDupElement(DstSize, OpSize::i128Bit, Result, 1);
+    Result = _VZip(DstSize, OpSize::i64Bit, Result, High);
   }
   StoreResultFPR(Op, Result);
 }
@@ -4698,14 +4756,12 @@ void OpDispatchBuilder::VPHADDSWOp(OpcodeArgs) {
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
   Ref Result = PHADDSOpImpl(OpSizeFromSrc(Op), Src1, Src2);
-  Ref Dest = Result;
-
   if (Is256Bit) {
-    auto Shuffle = LoadAndCacheNamedVectorConstant(SrcSize, NamedVectorConstant::NAMED_VECTOR_256_MID_ELEMENT_SWAP);
-    Dest = _VTBL1(SrcSize, Dest, Shuffle);
+    Ref High = Src1 == Src2 ? Result : _VDupElement(SrcSize, OpSize::i128Bit, Result, 1);
+    Result = _VZip(SrcSize, OpSize::i64Bit, Result, High);
   }
 
-  StoreResultFPR(Op, Dest);
+  StoreResultFPR(Op, Result);
 }
 
 Ref OpDispatchBuilder::PHSUBSOpImpl(OpSize Size, Ref Src1, Ref Src2) {
@@ -4734,13 +4790,12 @@ void OpDispatchBuilder::VPHSUBSWOp(OpcodeArgs) {
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
   Ref Result = PHSUBSOpImpl(OpSizeFromSrc(Op), Src1, Src2);
 
-  Ref Dest = Result;
   if (Is256Bit) {
-    auto Shuffle = LoadAndCacheNamedVectorConstant(DstSize, NamedVectorConstant::NAMED_VECTOR_256_MID_ELEMENT_SWAP);
-    Dest = _VTBL1(DstSize, Dest, Shuffle);
+    Ref High = Src1 == Src2 ? Result : _VDupElement(DstSize, OpSize::i128Bit, Result, 1);
+    Result = _VZip(DstSize, OpSize::i64Bit, Result, High);
   }
 
-  StoreResultFPR(Op, Dest);
+  StoreResultFPR(Op, Result);
 }
 
 Ref OpDispatchBuilder::PSADBWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
@@ -5352,10 +5407,19 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
 
   // First step is to do an FMUL and zero any lanes excluded by SrcMask.
   Ref Temp {};
+  bool SingleLaneReduction = false;
   if (DstSize == OpSize::i128Bit && ElementSize == OpSize::i32Bit) {
     if (SrcMask == 0b0011) {
-      // 2D dot product: 64-bit fmul v.2s computes lanes 0..1 and architecturally zeroes lanes 2..3.
+      // 2D dot product: 64-bit fmul v.2s computes lanes 0..1 and architecturally zeroes lanes 2..3
+      // (even under FEAT_AFP, where 64-bit AdvSIMD ops still zero [127:64]).
       Temp = _VFMul(OpSize::i64Bit, OpSize::i32Bit, Src1, Src2);
+    } else if (std::has_single_bit(SrcMask)) {
+      // Single active lane: extract to lane 0 with zeroed upper lanes, then add +0.0f via scalar faddp
+      // to preserve exact IEEE-754 -0.0 / NaN semantics across all rounding modes in 1 reduction insn.
+      const uint32_t ActiveLane = std::countr_zero(SrcMask);
+      Temp = _VFMul(ActiveLane < 2 ? OpSize::i64Bit : OpSize::i128Bit, OpSize::i32Bit, Src1, Src2);
+      Temp = _VDupElement(OpSize::i32Bit, OpSize::i32Bit, Temp, ActiveLane);
+      SingleLaneReduction = true;
     } else {
       Temp = _VFMul(OpSize::i128Bit, OpSize::i32Bit, Src1, Src2);
       switch (SrcMask) {
@@ -5368,7 +5432,7 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
         Temp = _VInsGPR(OpSize::i128Bit, OpSize::i32Bit, ExcludedLane, Temp, _InlineConstant(0));
         break;
       }
-      case 0b1100: Temp = _VZip2(OpSize::i128Bit, OpSize::i64Bit, GetZeroVec(), Temp); break;
+      case 0b1100: Temp = _VInsGPR(OpSize::i128Bit, OpSize::i64Bit, 0, Temp, _InlineConstant(0)); break;
       case 0b0101: Temp = _VTrn(OpSize::i128Bit, OpSize::i32Bit, Temp, GetZeroVec()); break;
       case 0b1010: Temp = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, GetZeroVec(), Temp); break;
       case 0b0110:
@@ -5379,15 +5443,6 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
         Temp = _VInsGPR(OpSize::i128Bit, OpSize::i32Bit, 1, Temp, _InlineConstant(0));
         Temp = _VInsGPR(OpSize::i128Bit, OpSize::i32Bit, 2, Temp, _InlineConstant(0));
         break;
-      // 64-bit ASIMD zip1/trn2 architecturally zero bits 127:64 before feeding 128-bit _VFAddV.
-      case 0b0001: Temp = _VZip(OpSize::i64Bit, OpSize::i32Bit, Temp, GetZeroVec()); break;
-      case 0b0010: Temp = _VTrn2(OpSize::i64Bit, OpSize::i32Bit, GetZeroVec(), Temp); break;
-      case 0b0100:
-      case 0b1000: {
-        const uint32_t ActiveLane = std::countr_zero(SrcMask);
-        Temp = _VInsElement(OpSize::i128Bit, OpSize::i32Bit, ActiveLane, ActiveLane, GetZeroVec(), Temp);
-        break;
-      }
       default: FEX_UNREACHABLE;
       }
     }
@@ -5395,8 +5450,8 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
     Temp = _VFMul(OpSize::i128Bit, OpSize::i64Bit, Src1, Src2);
     switch (SrcMask) {
     case 0b11: break;
-    case 0b01: Temp = _VZip(OpSize::i128Bit, OpSize::i64Bit, Temp, GetZeroVec()); break;
-    case 0b10: Temp = _VZip2(OpSize::i128Bit, OpSize::i64Bit, GetZeroVec(), Temp); break;
+    case 0b01: Temp = _VInsGPR(OpSize::i128Bit, OpSize::i64Bit, 1, Temp, _InlineConstant(0)); break;
+    case 0b10: Temp = _VInsGPR(OpSize::i128Bit, OpSize::i64Bit, 0, Temp, _InlineConstant(0)); break;
     default: FEX_UNREACHABLE;
     }
   } else {
@@ -5418,7 +5473,7 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
   }
 
   // Now do a float reduction (also preserves IEEE-754 +0.0 / NaN semantics across all masks).
-  Temp = _VFAddV(DstSize, ElementSize, Temp);
+  Temp = _VFAddV(SingleLaneReduction ? OpSize::i64Bit : DstSize, ElementSize, Temp);
 
   // Now using the destination mask we choose where the result ends up
   // It can duplicate and zero results
@@ -5435,6 +5490,9 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
     case 0b10:
       // Dest[63:0] = Zero
       // Dest[127:64] = Result
+      if (DstSize == OpSize::i128Bit) {
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Temp, Temp, 8);
+      }
       return _VZip(DstSize, ElementSize, GetZeroVec(), Temp);
     case 0b11:
       // Broadcast
@@ -5474,6 +5532,9 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       // Dest[63:32]  = Result
       // Dest[95:64]  = Zero
       // Dest[127:96] = Zero
+      if (DstSize == OpSize::i128Bit) {
+        return _VRev64(OpSize::i128Bit, OpSize::i32Bit, Temp);
+      }
       return _VZip(DstSize >> 1, ElementSize, GetZeroVec(), Temp);
     case 0b0011:
       // Dest[31:0]   = Result
@@ -5486,6 +5547,9 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       // Dest[63:32]  = Zero
       // Dest[95:64]  = Result
       // Dest[127:96] = Zero
+      if (DstSize == OpSize::i128Bit) {
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Temp, Temp, 8);
+      }
       return _VZip(DstSize, OpSize::i64Bit, GetZeroVec(), Temp);
     case 0b0101:
       // Dest[31:0]   = Result
@@ -5498,6 +5562,10 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       // Dest[63:32]  = Result
       // Dest[95:64]  = Result
       // Dest[127:96] = Zero
+      if (DstSize == OpSize::i128Bit) {
+        Ref Pair = _VDupElement(OpSize::i64Bit, ElementSize, Temp, 0);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Pair, Pair, 12);
+      }
       return BadPath();
     case 0b0111:
       // Dest[31:0]   = Result
@@ -5512,18 +5580,28 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       // Dest[63:32]  = Zero
       // Dest[95:64]  = Zero
       // Dest[127:96] = Result
+      if (DstSize == OpSize::i128Bit) {
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Temp, Temp, 4);
+      }
       return _VExtr(DstSize, OpSize::i8Bit, Temp, GetZeroVec(), 4);
     case 0b1001:
       // Dest[31:0]   = Result
       // Dest[63:32]  = Zero
       // Dest[95:64]  = Zero
       // Dest[127:96] = Result
+      if (DstSize == OpSize::i128Bit) {
+        return _VInsElement(OpSize::i128Bit, ElementSize, 3, 0, Temp, Temp);
+      }
       return BadPath();
     case 0b1010:
       // Dest[31:0]   = Zero
       // Dest[63:32]  = Result
       // Dest[95:64]  = Zero
       // Dest[127:96] = Result
+      if (DstSize == OpSize::i128Bit) {
+        Ref Rev = _VRev64(OpSize::i128Bit, OpSize::i32Bit, Temp);
+        return _VZip(OpSize::i128Bit, OpSize::i64Bit, Rev, Rev);
+      }
       Temp = _VDupElement(DstSize, ElementSize, Temp, 0);
       return _VZip(DstSize, OpSize::i32Bit, GetZeroVec(), Temp);
     case 0b1011:
@@ -5539,6 +5617,10 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
       // Dest[63:32]  = Zero
       // Dest[95:64]  = Result
       // Dest[127:96] = Result
+      if (DstSize == OpSize::i128Bit) {
+        Ref Pair = _VDupElement(OpSize::i64Bit, ElementSize, Temp, 0);
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Pair, Pair, 8);
+      }
       Temp = _VDupElement(DstSize, ElementSize, Temp, 0);
       return _VZip(DstSize, OpSize::i64Bit, GetZeroVec(), Temp);
     case 0b1101:
@@ -5560,9 +5642,9 @@ Ref OpDispatchBuilder::DPPOpImpl(IR::OpSize DstSize, Ref Src1, Ref Src2, uint8_t
     case 0b1111:
       // Broadcast
       // Dest[31:0]   = Result
-      // Dest[63:32]  = Zero
-      // Dest[95:64]  = Zero
-      // Dest[127:96] = Zero
+      // Dest[63:32]  = Result
+      // Dest[95:64]  = Result
+      // Dest[127:96] = Result
       return _VDupElement(DstSize, ElementSize, Temp, 0);
     case 0:
     default: LOGMAN_MSG_A_FMT("Unsupported");
@@ -5587,51 +5669,109 @@ Ref OpDispatchBuilder::VDPPSOpImpl(OpcodeArgs, const X86Tables::DecodedOperand& 
   const uint8_t DstMask = Mask & 0xF;
 
   const auto DstSize = OpSizeFromDst(Op);
-  Ref ZeroVec = LoadZeroVector(DstSize);
   if (SrcMask == 0 || DstMask == 0) {
-    return ZeroVec;
+    return LoadZeroVector(DstSize);
   }
 
   Ref Src1V = LoadSourceFPR(Op, Src1, Op->Flags);
   Ref Src2V = LoadSourceFPR(Op, Src2, Op->Flags);
 
-  // First step is to do an FMUL
-  Ref Temp = _VFMul(DstSize, ElementSize, Src1V, Src2V);
+  // Compute both 128-bit lanes' elementwise products in a single 256-bit fmul, then
+  // independently mask, reduce, and scatter each 128-bit lane.
+  Ref Prod = _VFMul(DstSize, ElementSize, Src1V, Src2V);
+  Ref HighProd = _VDupElement(DstSize, OpSize::i128Bit, Prod, 1);
 
-  // Now we zero out elements based on src mask
-  for (size_t i = 0; i < IR::NumElements(DstSize, ElementSize); ++i) {
-    const auto Bit = 1U << (i % 4);
-
-    if ((SrcMask & Bit) == 0) {
-      Temp = _VInsElement(DstSize, ElementSize, i, 0, Temp, ZeroVec);
+  Ref ZeroVec128 {};
+  auto GetZeroVec128 = [&]() {
+    if (!ZeroVec128) {
+      ZeroVec128 = LoadZeroVector(OpSize::i128Bit);
     }
-  }
+    return ZeroVec128;
+  };
 
-  // Now we need to do a horizontal add of the elements
-  // We only have pairwise float add so this needs to be done in steps
-  Temp = _VFAddP(DstSize, ElementSize, Temp, ZeroVec);
-
-  if (ElementSize == OpSize::i32Bit) {
-    // For 32-bit float we need one more step to add all four results together
-    Temp = _VFAddP(DstSize, ElementSize, Temp, ZeroVec);
-  }
-
-  // Now using the destination mask we choose where the result ends up
-  // It can duplicate and zero results
-  if (DstMask == 0b1111) {
-    // Full broadcast
-    return _VDupElement(DstSize, ElementSize, Temp, 0);
-  }
-
-  Ref Result = ZeroVec;
-  for (size_t i = 0; i < IR::NumElements(DstSize, ElementSize); ++i) {
-    const auto Bit = 1U << (i % 4);
-
-    if ((DstMask & Bit) != 0) {
-      Result = _VInsElement(DstSize, ElementSize, i, 0, Result, Temp);
+  auto ReduceLane = [&](Ref LaneProd) -> Ref {
+    Ref Masked = LaneProd;
+    switch (SrcMask) {
+    case 0b1111: break;
+    case 0b0111:
+    case 0b1011:
+    case 0b1101:
+    case 0b1110: {
+      const uint32_t ExcludedLane = std::countr_zero(static_cast<uint8_t>(~SrcMask));
+      Masked = _VInsGPR(OpSize::i128Bit, ElementSize, ExcludedLane, Masked, _InlineConstant(0));
+      break;
     }
-  }
-  return Result;
+    case 0b0011: Masked = _VInsGPR(OpSize::i128Bit, OpSize::i64Bit, 1, Masked, _InlineConstant(0)); break;
+    case 0b1100: Masked = _VInsGPR(OpSize::i128Bit, OpSize::i64Bit, 0, Masked, _InlineConstant(0)); break;
+    case 0b0101: Masked = _VTrn(OpSize::i128Bit, ElementSize, Masked, GetZeroVec128()); break;
+    case 0b1010: Masked = _VTrn2(OpSize::i128Bit, ElementSize, GetZeroVec128(), Masked); break;
+    case 0b0110:
+      Masked = _VInsGPR(OpSize::i128Bit, ElementSize, 0, Masked, _InlineConstant(0));
+      Masked = _VInsGPR(OpSize::i128Bit, ElementSize, 3, Masked, _InlineConstant(0));
+      break;
+    case 0b1001:
+      Masked = _VInsGPR(OpSize::i128Bit, ElementSize, 1, Masked, _InlineConstant(0));
+      Masked = _VInsGPR(OpSize::i128Bit, ElementSize, 2, Masked, _InlineConstant(0));
+      break;
+    case 0b0001:
+    case 0b0010:
+    case 0b0100:
+    case 0b1000: {
+      const uint32_t ActiveLane = std::countr_zero(SrcMask);
+      Masked = _VDupElement(OpSize::i32Bit, ElementSize, Masked, ActiveLane);
+      return _VFAddV(OpSize::i64Bit, ElementSize, Masked);
+    }
+    default: FEX_UNREACHABLE;
+    }
+    return _VFAddV(OpSize::i128Bit, ElementSize, Masked);
+  };
+
+  auto ScatterLane = [&](Ref Sum, bool BroadcastFull256) -> Ref {
+    switch (DstMask) {
+    case 0b0001: return Sum;
+    case 0b0010: return _VRev64(OpSize::i128Bit, ElementSize, Sum);
+    case 0b0011: return _VDupElement(OpSize::i64Bit, ElementSize, Sum, 0);
+    case 0b0100: return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Sum, Sum, 8);
+    case 0b0101: return _VZip(OpSize::i128Bit, OpSize::i64Bit, Sum, Sum);
+    case 0b0110: {
+      Ref Pair = _VDupElement(OpSize::i64Bit, ElementSize, Sum, 0);
+      return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Pair, Pair, 12);
+    }
+    case 0b0111: {
+      Ref Dup = _VDupElement(OpSize::i128Bit, ElementSize, Sum, 0);
+      return _VInsGPR(OpSize::i128Bit, ElementSize, 3, Dup, _InlineConstant(0));
+    }
+    case 0b1000: return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Sum, Sum, 4);
+    case 0b1001: return _VInsElement(OpSize::i128Bit, ElementSize, 3, 0, Sum, Sum);
+    case 0b1010: {
+      Ref Rev = _VRev64(OpSize::i128Bit, ElementSize, Sum);
+      return _VZip(OpSize::i128Bit, OpSize::i64Bit, Rev, Rev);
+    }
+    case 0b1011: {
+      Ref Dup = _VDupElement(OpSize::i128Bit, ElementSize, Sum, 0);
+      return _VInsGPR(OpSize::i128Bit, ElementSize, 2, Dup, _InlineConstant(0));
+    }
+    case 0b1100: {
+      Ref Pair = _VDupElement(OpSize::i64Bit, ElementSize, Sum, 0);
+      return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Pair, Pair, 8);
+    }
+    case 0b1101: {
+      Ref Dup = _VDupElement(OpSize::i128Bit, ElementSize, Sum, 0);
+      return _VInsGPR(OpSize::i128Bit, ElementSize, 1, Dup, _InlineConstant(0));
+    }
+    case 0b1110: {
+      Ref Dup = _VDupElement(OpSize::i128Bit, ElementSize, Sum, 0);
+      return _VInsGPR(OpSize::i128Bit, ElementSize, 0, Dup, _InlineConstant(0));
+    }
+    case 0b1111: return _VDupElement(BroadcastFull256 ? DstSize : OpSize::i128Bit, ElementSize, Sum, 0);
+    default: FEX_UNREACHABLE;
+    }
+  };
+
+  Ref Low = ScatterLane(ReduceLane(Prod), false);
+  Ref High = ScatterLane(ReduceLane(HighProd), true);
+  // For DstMask == 0b1111, High is already broadcast across all 256 bits so lane 1 matches directly (single sel).
+  return _VInsElement(DstSize, OpSize::i128Bit, 1, DstMask == 0b1111 ? 1 : 0, Low, High);
 }
 
 void OpDispatchBuilder::VDPPOp(OpcodeArgs, IR::OpSize ElementSize) {
@@ -5781,23 +5921,48 @@ void OpDispatchBuilder::VPERM2Op(OpcodeArgs) {
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
   const auto Selector = Op->Src[2].Literal();
-  Ref Result = LoadZeroVector(DstSize);
+  const bool LowZero = (Selector & 0b00001000) != 0;
+  const bool HighZero = (Selector & 0b10000000) != 0;
+  const uint8_t LowSel = Selector & 0b11;
+  const uint8_t HighSel = (Selector >> 4) & 0b11;
 
-  const auto SelectElement = [&](uint64_t Index, uint64_t SelectorIdx) {
-    switch (SelectorIdx) {
-    case 0:
-    case 1: return _VInsElement(DstSize, OpSize::i128Bit, Index, SelectorIdx, Result, Src1);
-    case 2:
-    case 3:
-    default: return _VInsElement(DstSize, OpSize::i128Bit, Index, SelectorIdx - 2, Result, Src2);
+  Ref Result {};
+  if (LowZero && HighZero) {
+    Result = LoadZeroVector(DstSize);
+  } else if (HighZero) {
+    Ref LowSrc = LowSel < 2 ? Src1 : Src2;
+    if ((LowSel & 1) == 0) {
+      Result = _VMov(OpSize::i128Bit, LowSrc);
+    } else {
+      Result = _VMov(OpSize::i128Bit, _VDupElement(DstSize, OpSize::i128Bit, LowSrc, 1));
     }
-  };
+  } else if (LowZero) {
+    Ref Zero = LoadZeroVector(DstSize);
+    Ref HighSrc = HighSel < 2 ? Src1 : Src2;
+    Result = _VInsElement(DstSize, OpSize::i128Bit, 1, HighSel & 1, Zero, HighSrc);
+  } else {
+    Ref LowSrc = LowSel < 2 ? Src1 : Src2;
+    Ref HighSrc = HighSel < 2 ? Src1 : Src2;
+    const uint32_t LowIdx = LowSel & 1;
+    const uint32_t HighIdx = HighSel & 1;
 
-  if ((Selector & 0b00001000) == 0) {
-    Result = SelectElement(0, Selector & 0b11);
-  }
-  if ((Selector & 0b10000000) == 0) {
-    Result = SelectElement(1, (Selector >> 4) & 0b11);
+    if (LowSrc == HighSrc && LowIdx == HighIdx) {
+      Result = _VDupElement(DstSize, OpSize::i128Bit, LowSrc, LowIdx);
+    } else if (LowSrc == HighSrc && LowIdx == 0 && HighIdx == 1) {
+      Result = LowSrc;
+    } else if (LowIdx == 0 && HighIdx == 1) {
+      // Low lane already in position 0, high lane already in position 1 -> single SVE sel.
+      Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 1, LowSrc, HighSrc);
+    } else if (LowIdx == 1 && HighIdx == 0) {
+      // Swap/cross lanes via 16-byte SVE ext ([HighSrc[0], LowSrc[1]]).
+      Result = _VExtr(DstSize, OpSize::i8Bit, HighSrc, LowSrc, 16);
+    } else if (LowIdx == 0) {
+      // HighIdx == 0: keep LowSrc[0] in lane 0, insert HighSrc[0] into lane 1.
+      Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, LowSrc, HighSrc);
+    } else {
+      // LowIdx == 1 && HighIdx == 1: keep HighSrc[1] in lane 1, insert LowSrc[1] into lane 0.
+      Result = _VInsElement(DstSize, OpSize::i128Bit, 0, 1, HighSrc, LowSrc);
+    }
   }
 
   StoreResultFPR(Op, Result);

@@ -252,23 +252,20 @@ namespace {
       AddConflictArg(1);
       break;
     case IR::OP_VRSHRNPAIR:
-    case IR::OP_VSQXTNPAIR:
-    case IR::OP_VSQXTUNPAIR:
       if (IROp->Size == OpSize::i128Bit) {
         // Lower-half narrow writes Dst before reading VectorUpper.
         AddConflictArg(1);
       }
       break;
-    case IR::OP_VSADDLP:
-    case IR::OP_VCMPEQZ:
-    case IR::OP_VCMPGTZ:
-    case IR::OP_VCMPLTZ:
-      if (IROp->Size == OpSize::i256Bit) {
-        AddConflictArg(0);
+    case IR::OP_VSQXTNPAIR:
+    case IR::OP_VSQXTUNPAIR:
+      if (IROp->Size == OpSize::i128Bit && IROp->Args[0].NodeOffset != IROp->Args[1].NodeOffset) {
+        // Lower-half narrow writes Dst before reading VectorUpper.
+        AddConflictArg(1);
       }
       break;
-    case IR::OP_VMOV:
-      if (IROp->Size < OpSize::i64Bit) {
+    case IR::OP_VSADDLP:
+      if (IROp->Size == OpSize::i256Bit) {
         AddConflictArg(0);
       }
       break;
