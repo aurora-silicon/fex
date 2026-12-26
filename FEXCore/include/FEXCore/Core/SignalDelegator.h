@@ -1832,24 +1832,29 @@ inline bool TryReplayArm64ECFastLeafFault(const Arm64ECFastLeafAddresses& Addrs,
   return false;
 }
 
-// Replay a fault on the single `str x11, [x0]` instruction of an inlined JIT FastLeaf_QPC site.
-// Inline QPC emits a GuestOpcodes marker mapping that exact 4-byte store instruction to
-// FastQPCNativeECAddr (which is native ARM64EC code, never a JIT-translated x86 RIP). At that
-// instruction x0, x23 (guest RSP with NextRIP at [x23]), x17 (CallRetSP), x8 (RAX), and sp
-// (EmulatorStackBase) are all untouched, so redirecting to LeafFallbackEC with x9 = FastQPCNativeECAddr
-// replays cleanly into real #RtlQueryPerformanceCounter with exact Windows SEH/VEH semantics.
-inline bool TryReplayArm64ECInlineQPCFault(const Arm64ECFastLeafAddresses& Addrs, uint64_t& Pc, uint64_t& X9,
-                                           uint64_t RestoredGuestRIP, uint64_t FastQPCNativeECAddr, bool InSimulation,
-                                           bool IsInCodeBuffer) {
-  if (!InSimulation || !IsInCodeBuffer || !Addrs.LeafFallbackEC || !FastQPCNativeECAddr) {
+// Replay a fault inside a zero-prior-mutation faultable instruction of an inlined JIT
+// ARM64EC fast leaf (InlineQPC or InlineLock). The JIT emits a GuestOpcodes marker mapping
+// the faultable instruction window to the native ARM64EC target address (never a JIT-translated
+// x86 RIP). At every instruction inside that window x0, x23 (guest RSP with NextRIP at [x23]),
+// x17 (CallRetSP), x8 (RAX), and sp (EmulatorStackBase) are untouched and no guest memory has
+// been modified, so redirecting to LeafFallbackEC with x9 = NativeECAddr replays cleanly into
+// the real native ARM64EC export with exact Windows SEH/VEH semantics.
+inline bool TryReplayArm64ECInlineFastLeafFault(const Arm64ECFastLeafAddresses& Addrs, uint64_t& Pc, uint64_t& X9,
+                                                uint64_t RestoredGuestRIP, uint64_t NativeECAddr, bool InSimulation, bool IsInCodeBuffer) {
+  if (!InSimulation || !IsInCodeBuffer || !Addrs.LeafFallbackEC || !NativeECAddr) {
     return false;
   }
-  if (RestoredGuestRIP != FastQPCNativeECAddr) {
+  if (RestoredGuestRIP != NativeECAddr) {
     return false;
   }
-  X9 = FastQPCNativeECAddr;
+  X9 = NativeECAddr;
   Pc = Addrs.LeafFallbackEC;
   return true;
+}
+
+inline bool TryReplayArm64ECInlineQPCFault(const Arm64ECFastLeafAddresses& Addrs, uint64_t& Pc, uint64_t& X9, uint64_t RestoredGuestRIP,
+                                           uint64_t FastQPCNativeECAddr, bool InSimulation, bool IsInCodeBuffer) {
+  return TryReplayArm64ECInlineFastLeafFault(Addrs, Pc, X9, RestoredGuestRIP, FastQPCNativeECAddr, InSimulation, IsInCodeBuffer);
 }
 
 struct SignalDelegatorConfig {

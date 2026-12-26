@@ -553,9 +553,9 @@ std::array<FastLeafEntry, MAX_ARM64EC_FAST_LEAVES> FastLeafEntries {};
 std::atomic<size_t> FastLeafCount {0};
 std::atomic<size_t> FastLeafIatEntryCount {0};
 std::atomic<uint64_t> WineQpcArm64InfoPtr {0};
-constexpr size_t MAX_FAST_QPC_TARGETS = 4;
-std::array<std::atomic<uint64_t>, MAX_FAST_QPC_TARGETS> FastQPCNativeECAddrs {};
-std::atomic<size_t> FastQPCNativeECAddrCount {0};
+constexpr size_t MAX_INLINE_FAULTABLE_FAST_LEAF_TARGETS = 16;
+std::array<std::atomic<uint64_t>, MAX_INLINE_FAULTABLE_FAST_LEAF_TARGETS> InlineFaultableFastLeafNativeECAddrs {};
+std::atomic<size_t> InlineFaultableFastLeafNativeECAddrCount {0};
 std::atomic<uint32_t> RevokedFastLeafMask {0};
 static_assert(FEXCore::ToUnderlying(FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) < 32, "RevokedFastLeafMask is a uint32_t bitmask "
                                                                                               "over Arm64ECFastLeafKind");
@@ -949,17 +949,18 @@ void PruneUnmappedArm64ECStateLocked(uint64_t Address, uint64_t Size) {
       if (HadIat) {
         FastLeafIatEntryCount.fetch_sub(1, std::memory_order_release);
       }
-      if (Entry.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastQPC) {
-        const size_t QpcCount = FastQPCNativeECAddrCount.load(std::memory_order_acquire);
-        for (size_t q = 0; q < QpcCount; ++q) {
-          if (FastQPCNativeECAddrs[q].load(std::memory_order_acquire) == Entry.NativeECAddr) {
-            FastQPCNativeECAddrs[q].store(0, std::memory_order_release);
+      if (Entry.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastQPC || FEXCore::HLE::IsArm64ECInlineLockLeafKind(Entry.Kind)) {
+        const size_t TargetCount = InlineFaultableFastLeafNativeECAddrCount.load(std::memory_order_acquire);
+        for (size_t q = 0; q < TargetCount; ++q) {
+          if (InlineFaultableFastLeafNativeECAddrs[q].load(std::memory_order_acquire) == Entry.NativeECAddr) {
+            InlineFaultableFastLeafNativeECAddrs[q].store(0, std::memory_order_release);
           }
         }
       }
       // If a cross-DLL target/IAT unmapped while the wrapper DLL remained mapped, or an inline
-      // TEB/TLS fast leaf entry was unmapped, drop JIT code so surviving callers recompile cleanly.
-      if ((Entry.HopCount > 0 && !Match.WrapperHit) || FEXCore::HLE::IsArm64ECInlineTEBLeafKind(Entry.Kind)) {
+      // TEB/TLS or lock fast leaf entry was unmapped, drop JIT code so surviving callers recompile cleanly.
+      if ((Entry.HopCount > 0 && !Match.WrapperHit) || FEXCore::HLE::IsArm64ECInlineTEBLeafKind(Entry.Kind) ||
+          FEXCore::HLE::IsArm64ECInlineLockLeafKind(Entry.Kind)) {
         NeedFullCodeDrop = true;
       }
     }
@@ -969,10 +970,10 @@ void PruneUnmappedArm64ECStateLocked(uint64_t Address, uint64_t Size) {
   }
 }
 
-uint64_t MatchFastQPCNativeECAddr(uint64_t RestoredGuestRIP) {
-  const size_t Count = FastQPCNativeECAddrCount.load(std::memory_order_acquire);
+uint64_t MatchInlineFaultableFastLeafNativeECAddr(uint64_t RestoredGuestRIP) {
+  const size_t Count = InlineFaultableFastLeafNativeECAddrCount.load(std::memory_order_acquire);
   for (size_t i = 0; i < Count; ++i) {
-    const uint64_t Addr = FastQPCNativeECAddrs[i].load(std::memory_order_acquire);
+    const uint64_t Addr = InlineFaultableFastLeafNativeECAddrs[i].load(std::memory_order_acquire);
     if (Addr != 0 && Addr == RestoredGuestRIP) {
       return Addr;
     }
@@ -1378,11 +1379,11 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
     FastLeafIatEntryCount.fetch_add(1, std::memory_order_release);
   }
   FastLeafCount.store(Idx + 1, std::memory_order_release);
-  if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastQPC) {
-    const size_t QpcIdx = FastQPCNativeECAddrCount.load(std::memory_order_relaxed);
-    if (QpcIdx < MAX_FAST_QPC_TARGETS) {
-      FastQPCNativeECAddrs[QpcIdx].store(NativeEC, std::memory_order_release);
-      FastQPCNativeECAddrCount.store(QpcIdx + 1, std::memory_order_release);
+  if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastQPC || FEXCore::HLE::IsArm64ECInlineLockLeafKind(Kind)) {
+    const size_t TargetIdx = InlineFaultableFastLeafNativeECAddrCount.load(std::memory_order_relaxed);
+    if (TargetIdx < MAX_INLINE_FAULTABLE_FAST_LEAF_TARGETS) {
+      InlineFaultableFastLeafNativeECAddrs[TargetIdx].store(NativeEC, std::memory_order_release);
+      InlineFaultableFastLeafNativeECAddrCount.store(TargetIdx + 1, std::memory_order_release);
     }
   }
   return true;
@@ -2093,10 +2094,11 @@ void RevokeArm64ECFastLeavesInRangeLocked(uint64_t Address, uint64_t Size) {
       RevokedFastLeafMask.fetch_or(1U << FEXCore::ToUnderlying(Entry.Kind), std::memory_order_release);
       AnyRevoked = true;
     }
-    // Inline TEB/TLS leaves do not load a revocable pointer on their hot path; drop JIT blocks
-    // globally whenever native/hop/IAT code is modified (or no FFS page exists) so all inline
+    // Inline TEB/TLS and lock leaves do not load a revocable pointer on their hot path; drop JIT
+    // blocks globally whenever native/hop/IAT code is modified (or no FFS page exists) so all inline
     // callers recompile.
-    if (FEXCore::HLE::IsArm64ECInlineTEBLeafKind(Entry.Kind) && (NewNativeRevoke || !HasFFS)) {
+    if ((FEXCore::HLE::IsArm64ECInlineTEBLeafKind(Entry.Kind) || FEXCore::HLE::IsArm64ECInlineLockLeafKind(Entry.Kind)) &&
+        (NewNativeRevoke || !HasFFS)) {
       NeedFullCodeDrop = true;
     }
     if (InvalidationTracker && !NeedFullCodeDrop) {
@@ -3458,13 +3460,13 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
       return true;
     }
 
-    if (FastQPCNativeECAddrCount.load(std::memory_order_acquire) != 0 && CPUArea.Area->InSimulation != 0 &&
+    if (InlineFaultableFastLeafNativeECAddrCount.load(std::memory_order_acquire) != 0 && CPUArea.Area->InSimulation != 0 &&
         CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc)) {
       const uint64_t RestoredRIP = CTX->RestoreRIPFromHostPC(Thread, NativeContext->Pc);
-      if (const uint64_t QpcNativeAddr = MatchFastQPCNativeECAddr(RestoredRIP);
-          QpcNativeAddr != 0 &&
-          FEXCore::TryReplayArm64ECInlineQPCFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->X9,
-                                                  RestoredRIP, QpcNativeAddr, true, true)) {
+      if (const uint64_t InlineLeafNativeAddr = MatchInlineFaultableFastLeafNativeECAddr(RestoredRIP);
+          InlineLeafNativeAddr != 0 &&
+          FEXCore::TryReplayArm64ECInlineFastLeafFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->X9,
+                                                       RestoredRIP, InlineLeafNativeAddr, true, true)) {
         return true;
       }
     }

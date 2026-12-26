@@ -13,6 +13,7 @@ $end_info$
 
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
+#include "Interface/Core/Dispatcher/Arm64ECFastLeaves.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/Interpreter/InterpreterOps.h"
 #include "Interface/Core/JIT/DebugData.h"
@@ -1645,6 +1646,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #ifdef ARCHITECTURE_arm64ec
   PendingQPCFallbackStubs.clear();
   PendingInlineFastLeafFallbackStubs.clear();
+  PendingInlineLockFallbackStubs.clear();
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
@@ -1995,6 +1997,88 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, State.rip));
       ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.DispatcherLoopTop));
       br(TMP2);
+    }
+  }
+
+  for (auto& Stub : PendingInlineLockFallbackStubs) {
+    if (Stub.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS || Stub.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS) {
+      BindOrRestart(&Stub.RecursiveLabel);
+      EmitArm64ECInlineLockRecursiveCSStub(
+        *this, Stub.Kind, &Stub.ColdLabel, Stub.PushCallRet, Stub.PushCallRet ? &Stub.CallReturnLabel : nullptr,
+        Stub.PushCallRet ? nullptr : &Stub.RetMissLabel,
+        [&]() { DebugData->GuestOpcodes.push_back({Stub.NewRIP - Entry, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin}); },
+        [&]() { DebugData->GuestOpcodes.push_back({Stub.PrevGuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin}); });
+    }
+    if (Stub.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS) {
+      // Waiter raced on final casal after RecursionCount/OwningThread were cleared:
+      // restore OwningThread (x13) and RecursionCount=1 before falling back to wake waiters.
+      BindOrRestart(&Stub.RaceRestoreLabel);
+      str(TMP4, ARMEmitter::XReg::x0, 0x10);
+      movz(TMP3.W(), 1);
+      str(TMP3.W(), ARMEmitter::XReg::x0, 0x0c);
+    }
+    BindOrRestart(&Stub.ColdLabel);
+    size_t DelegateOffset = 0;
+    switch (Stub.Kind) {
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh:
+      DelegateOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafAcquireSRWSh);
+      break;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh:
+      DelegateOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh);
+      break;
+    default: break;
+    }
+
+    if (DelegateOffset != 0) {
+      // Reader-reader SRW contention stays in fast ARM64 4-retry stubs
+      // (while revoked/contended calls route through FastLeaf* -> LeafFallbackEC -> ExitFunctionEC).
+      if (Stub.PushCallRet) {
+        ARMEmitter::ForwardLabel l_StubReturn;
+        ldr(TMP1, StaticRegisters[X86State::REG_RSP].X(), 0);
+        (void)adr(TMP2, &l_StubReturn);
+        stp<ARMEmitter::IndexType::PRE>(TMP1, TMP2, REG_CALLRET_SP, -0x10);
+        InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+        ldr(TMP2, STATE.R(), DelegateOffset);
+        blr(TMP2);
+        (void)Bind(&l_StubReturn);
+        b_OrRestart(&Stub.CallReturnLabel);
+      } else {
+        InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+        ldr(TMP2, STATE.R(), DelegateOffset);
+        br(TMP2);
+
+        BindOrRestart(&Stub.RetMissLabel);
+        str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, State.rip));
+        ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.DispatcherLoopTop));
+        br(TMP2);
+      }
+    } else {
+      // FastAcquireSRWEx / FastReleaseSRWEx: every cold branch (contended, waiters,
+      // SuspendDoorbell, or misaligned) needs ExitFunctionEC directly without re-running casal.
+      if (Stub.PushCallRet) {
+        ARMEmitter::ForwardLabel l_StubReturn;
+        ldr(TMP1, StaticRegisters[X86State::REG_RSP].X(), 0);
+        (void)adr(TMP2, &l_StubReturn);
+        stp<ARMEmitter::IndexType::PRE>(TMP1, TMP2, REG_CALLRET_SP, -0x10);
+        stp<ARMEmitter::IndexType::OFFSET>(REG_CALLRET_SP, ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.callret_sp));
+        add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+        InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+        ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+        blr(TMP2);
+        (void)Bind(&l_StubReturn);
+        b_OrRestart(&Stub.CallReturnLabel);
+      } else {
+        stp<ARMEmitter::IndexType::OFFSET>(REG_CALLRET_SP, ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.callret_sp));
+        add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+        InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+        ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+        br(TMP2);
+
+        BindOrRestart(&Stub.RetMissLabel);
+        str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, State.rip));
+        ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.DispatcherLoopTop));
+        br(TMP2);
+      }
     }
   }
 #endif

@@ -524,16 +524,23 @@ TEST_CASE("Arm64ECFastLeaves - Hint==Call without CallReturnBlock never pops out
     }
     for (Kind LockKind : {Kind::FastEnterCS, Kind::FastLeaveCS, Kind::FastAcquireSRWEx, Kind::FastAcquireSRWSh, Kind::FastReleaseSRWSh,
                           Kind::FastReleaseSRWEx}) {
-      for (bool Far : {false, true}) {
-        for (bool Patch : {false, true}) {
-          const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(LockKind, Hint::Call, /*HasCallReturnBlock=*/true, Far, Patch);
-          CHECK(Plan.Dispatch == Dispatch::FastLeafStub);
-          CHECK(Plan.PushCallRet);
+      CHECK(FEXCore::HLE::IsArm64ECInlineLockLeafKind(LockKind));
+      for (bool SupportsAtomics : {false, true}) {
+        for (bool Far : {false, true}) {
+          for (bool Patch : {false, true}) {
+            const auto Expected = (SupportsAtomics && !Far && !Patch) ? Dispatch::InlineLock : Dispatch::FastLeafStub;
+            const auto Plan =
+              FEXCore::CPU::PlanArm64ECFastLeafSite(LockKind, Hint::Call, /*HasCallReturnBlock=*/true, Far, Patch, SupportsAtomics);
+            CHECK(Plan.Dispatch == Expected);
+            CHECK(Plan.PushCallRet);
+
+            const auto TailPlan =
+              FEXCore::CPU::PlanArm64ECFastLeafSite(LockKind, Hint::None, /*HasCallReturnBlock=*/false, Far, Patch, SupportsAtomics);
+            CHECK(TailPlan.Dispatch == Expected);
+            CHECK_FALSE(TailPlan.PushCallRet);
+          }
         }
       }
-      const auto TailPlan = FEXCore::CPU::PlanArm64ECFastLeafSite(LockKind, Hint::None, /*HasCallReturnBlock=*/false, false, false);
-      CHECK(TailPlan.Dispatch == Dispatch::FastLeafStub);
-      CHECK_FALSE(TailPlan.PushCallRet);
     }
     for (Kind DirectKind : {Kind::Direct0Arg, Kind::Direct1Arg, Kind::DirectSafe, Kind::DirectWriteX0, Kind::DirectWriteX1}) {
       for (bool Far : {false, true}) {
@@ -1662,29 +1669,34 @@ TEST_CASE("Arm64ECFastLeaves - Wine SRWLock fast leaves uncontended, contended, 
   FastLeafSimHarness Env(/*SupportsAtomics=*/true);
 
   SECTION("Uncontended AcquireSRWEx transitions 0x00000000 -> 0x00010001; contended falls back") {
-    alignas(8) uint32_t Lock = 0x00000000U;
+    alignas(8) uint64_t Lock = 0x00000000ULL;
     auto Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
     CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
     CHECK(Res.X23 == Res.InitialX23 + 8);
     CHECK(Res.X17 == Res.InitialX17 + 16);
-    CHECK(Lock == 0x00010001U);
+    CHECK(Lock == 0x00010001ULL);
 
     // Already exclusive-held -> fallback without mutating Lock
     Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
     CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
-    CHECK(Lock == 0x00010001U);
+    CHECK(Lock == 0x00010001ULL);
     CHECK(Res.SP == Res.InitialX23);
 
-    // Shared-held (owners=1) or waiter present (exclusive_waiters=2) -> fallback
-    Lock = 0x00010000U;
+    // Shared-held (owners=1), exclusive waiter (exclusive_waiters=2), or shared waiter (upper32!=0) -> fallback
+    Lock = 0x00010000ULL;
     Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
     CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
-    CHECK(Lock == 0x00010000U);
+    CHECK(Lock == 0x00010000ULL);
 
-    Lock = 0x00000002U;
+    Lock = 0x00000002ULL;
     Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
     CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
-    CHECK(Lock == 0x00000002U);
+    CHECK(Lock == 0x00000002ULL);
+
+    Lock = 0x0000000100000000ULL;
+    Res = Env.Run(Env.Addrs.FastLeafAcquireSRWEx, reinterpret_cast<uint64_t>(&Lock), Env.TargetECAddr);
+    CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Lock == 0x0000000100000000ULL);
   }
 
   SECTION("Uncontended AcquireSRWSh / ReleaseSRWSh multi-reader round-trip") {
@@ -1709,7 +1721,7 @@ TEST_CASE("Arm64ECFastLeaves - Wine SRWLock fast leaves uncontended, contended, 
   }
 
   SECTION("SRWLock shared guards: exclusive lock/waiter, 16-bit owners overflow, underflow, unaligned, SuspendDoorbell") {
-    alignas(8) uint32_t Lock = 0;
+    alignas(8) uint64_t Lock = 0;
 
     // Exclusive held -> AcquireSh and ReleaseSh both fall back
     Lock = 0x00010001U;
@@ -4108,3 +4120,439 @@ TEST_CASE("Arm64ECFastLeaves - Bounded 1..3-hop IAT, direct-branch, and LLD __ic
     CHECK_FALSE(FEXCore::IsPcInArm64ECFastLeafChain(LeafC + 16, EntryA, LeafC, 16, 3, HopTargets, HopBytes));
   }
 }
+
+#ifdef VIXL_SIMULATOR
+TEST_CASE("Arm64ECFastLeaves - Inline Win32 CS/SRWLock fast paths, cold/recursive fallbacks, race restore, RetMiss, and fault replay") {
+  static constexpr size_t InlineBufSize = 32768;
+  static constexpr uint64_t GuestReturnRIP = 0x0000'7FF6'5544'3322ULL;
+  static constexpr uint64_t TargetECAddr = 0x0000'7FF8'0077'8800ULL;
+
+  struct InlineLockMockFrame {
+    uint32_t SuspendDoorbell {};
+    uint32_t Pad0 {};
+    uint64_t CallRetSP {};
+    uint64_t CallRetUse {};
+    uint64_t StateRIP {};
+    uint64_t ExitFunctionEC {};
+    uint64_t DispatcherLoopTop {};
+    uint64_t WineQpcArm64Info {};
+    uint64_t FastLeafEnterCS {};
+    uint64_t FastLeafLeaveCS {};
+    uint64_t FastLeafAcquireSRWSh {};
+    uint64_t FastLeafReleaseSRWSh {};
+  };
+
+  enum class Outcome : uint64_t {
+    None = 0,
+    CallReturnBlock = 1,
+    HostReturn = 2,
+    ExitFunctionEC = 3,
+    RetMissStub = 4,
+    DispatcherLoopTop = 5,
+  };
+
+  uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, InlineBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(CodeBuf != MAP_FAILED);
+
+  ARMEmitter::Emitter Emit(CodeBuf, InlineBufSize);
+  const FEXCore::CPU::Arm64ECFastLeafOffsets Offsets {
+    .SuspendDoorbell = offsetof(InlineLockMockFrame, SuspendDoorbell),
+    .CallRetSP = offsetof(InlineLockMockFrame, CallRetSP),
+    .StateRIP = offsetof(InlineLockMockFrame, StateRIP),
+    .ExitFunctionEC = offsetof(InlineLockMockFrame, ExitFunctionEC),
+    .DispatcherLoopTop = offsetof(InlineLockMockFrame, DispatcherLoopTop),
+    .WineQpcArm64Info = offsetof(InlineLockMockFrame, WineQpcArm64Info),
+  };
+
+  const auto Align16 = [&]() {
+    while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
+      Emit.nop();
+    }
+  };
+
+  const auto Addrs = FEXCore::CPU::EmitArm64ECFastLeaves(Emit, Offsets, /*SupportsAtomics=*/true);
+
+  Align16();
+  const uint64_t HostReturnSentinelPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::HostReturn));
+  Emit.br(ARMEmitter::XReg::x21);
+
+  Align16();
+  const uint64_t ExitSentinelPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::ExitFunctionEC));
+  Emit.br(ARMEmitter::XReg::x21);
+
+  Align16();
+  const uint64_t DispatcherLoopTopSentinelPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::DispatcherLoopTop));
+  Emit.br(ARMEmitter::XReg::x21);
+
+  struct EmittedLockSite {
+    FEXCore::HLE::Arm64ECFastLeafKind Kind;
+    uint64_t DirectEntryPC {};
+    uint64_t DirectFaultBegin {};
+    uint64_t DirectFaultEnd {};
+    uint64_t TailEntryPC {};
+    uint64_t TailFaultBegin {};
+    uint64_t TailFaultEnd {};
+  };
+
+  std::array<EmittedLockSite, 6> Sites {{
+    {FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS},
+    {FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS},
+    {FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx},
+    {FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh},
+    {FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh},
+    {FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx},
+  }};
+
+  const auto DelegateOffsetFor = [](FEXCore::HLE::Arm64ECFastLeafKind Kind) -> size_t {
+    switch (Kind) {
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh: return offsetof(InlineLockMockFrame, FastLeafAcquireSRWSh);
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh: return offsetof(InlineLockMockFrame, FastLeafReleaseSRWSh);
+    default: return 0;
+    }
+  };
+
+  for (auto& S : Sites) {
+    const size_t DelegateOff = DelegateOffsetFor(S.Kind);
+    const bool HasRecStub = S.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS || S.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS;
+
+    // 1. Direct CALL site (PushCallRet == true).
+    ARMEmitter::ForwardLabel DirectCold;
+    ARMEmitter::ForwardLabel DirectRecursive;
+    ARMEmitter::ForwardLabel DirectRaceRestore;
+    ARMEmitter::BackwardLabel DirectCallRet;
+    Align16();
+    S.DirectEntryPC = Emit.GetCursorAddress<uint64_t>();
+    FEXCore::CPU::EmitArm64ECInlineLockFastPath(
+      Emit, Offsets, S.Kind, &DirectCold, HasRecStub ? &DirectRecursive : nullptr,
+      S.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS ? &DirectRaceRestore : nullptr, /*PushCallRet=*/true, nullptr,
+      [&]() { S.DirectFaultBegin = Emit.GetCursorAddress<uint64_t>(); }, [&]() { S.DirectFaultEnd = Emit.GetCursorAddress<uint64_t>(); });
+    (void)Emit.Bind(&DirectCallRet);
+    Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::CallReturnBlock));
+    Emit.br(ARMEmitter::XReg::x21);
+
+    Align16();
+    if (HasRecStub) {
+      (void)Emit.Bind(&DirectRecursive);
+      FEXCore::CPU::EmitArm64ECInlineLockRecursiveCSStub(
+        Emit, S.Kind, &DirectCold, /*PushCallRet=*/true, &DirectCallRet, nullptr, []() { }, []() { });
+    }
+    if (S.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS) {
+      (void)Emit.Bind(&DirectRaceRestore);
+      Emit.str(ARMEmitter::XReg::x13, ARMEmitter::XReg::x0, 0x10);
+      Emit.movz(ARMEmitter::WReg::w12, 1);
+      Emit.str(ARMEmitter::WReg::w12, ARMEmitter::XReg::x0, 0x0c);
+    }
+    (void)Emit.Bind(&DirectCold);
+    {
+      ARMEmitter::ForwardLabel StubRet;
+      Emit.ldr(ARMEmitter::XReg::x10, ARMEmitter::XReg::x23, 0);
+      (void)Emit.adr(ARMEmitter::XReg::x11, &StubRet);
+      Emit.stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x10, ARMEmitter::XReg::x11, ARMEmitter::XReg::x17, -0x10);
+      if (DelegateOff != 0) {
+        FEXCore::CPU::EmitArm64ECMovImm64(Emit, ARMEmitter::XReg::x9, TargetECAddr);
+        Emit.ldr(ARMEmitter::XReg::x11, ARMEmitter::XReg::x28, DelegateOff);
+      } else {
+        Emit.stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x17, ARMEmitter::XReg::zr, ARMEmitter::XReg::x28, Offsets.CallRetSP);
+        Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r23, 0);
+        FEXCore::CPU::EmitArm64ECMovImm64(Emit, ARMEmitter::XReg::x9, TargetECAddr);
+        Emit.ldr(ARMEmitter::XReg::x11, ARMEmitter::XReg::x28, Offsets.ExitFunctionEC);
+      }
+      Emit.blr(ARMEmitter::XReg::x11);
+      (void)Emit.Bind(&StubRet);
+      (void)Emit.b(&DirectCallRet);
+    }
+
+    // 2. Tail JMP FFS site (PushCallRet == false).
+    ARMEmitter::ForwardLabel TailCold;
+    ARMEmitter::ForwardLabel TailRecursive;
+    ARMEmitter::ForwardLabel TailRaceRestore;
+    ARMEmitter::ForwardLabel TailRetMiss;
+    Align16();
+    S.TailEntryPC = Emit.GetCursorAddress<uint64_t>();
+    FEXCore::CPU::EmitArm64ECInlineLockFastPath(
+      Emit, Offsets, S.Kind, &TailCold, HasRecStub ? &TailRecursive : nullptr,
+      S.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS ? &TailRaceRestore : nullptr, /*PushCallRet=*/false, &TailRetMiss,
+      [&]() { S.TailFaultBegin = Emit.GetCursorAddress<uint64_t>(); }, [&]() { S.TailFaultEnd = Emit.GetCursorAddress<uint64_t>(); });
+
+    Align16();
+    if (HasRecStub) {
+      (void)Emit.Bind(&TailRecursive);
+      FEXCore::CPU::EmitArm64ECInlineLockRecursiveCSStub(Emit, S.Kind, &TailCold, /*PushCallRet=*/false, nullptr, &TailRetMiss, []() { }, []() { });
+    }
+    if (S.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS) {
+      (void)Emit.Bind(&TailRaceRestore);
+      Emit.str(ARMEmitter::XReg::x13, ARMEmitter::XReg::x0, 0x10);
+      Emit.movz(ARMEmitter::WReg::w12, 1);
+      Emit.str(ARMEmitter::WReg::w12, ARMEmitter::XReg::x0, 0x0c);
+    }
+    (void)Emit.Bind(&TailCold);
+    if (DelegateOff != 0) {
+      FEXCore::CPU::EmitArm64ECMovImm64(Emit, ARMEmitter::XReg::x9, TargetECAddr);
+      Emit.ldr(ARMEmitter::XReg::x11, ARMEmitter::XReg::x28, DelegateOff);
+      Emit.br(ARMEmitter::XReg::x11);
+    } else {
+      Emit.stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x17, ARMEmitter::XReg::zr, ARMEmitter::XReg::x28, Offsets.CallRetSP);
+      Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r23, 0);
+      FEXCore::CPU::EmitArm64ECMovImm64(Emit, ARMEmitter::XReg::x9, TargetECAddr);
+      Emit.ldr(ARMEmitter::XReg::x11, ARMEmitter::XReg::x28, Offsets.ExitFunctionEC);
+      Emit.br(ARMEmitter::XReg::x11);
+    }
+
+    Align16();
+    (void)Emit.Bind(&TailRetMiss);
+    Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::RetMissStub));
+    Emit.br(ARMEmitter::XReg::x21);
+
+    CHECK(S.DirectFaultEnd > S.DirectFaultBegin);
+    CHECK(S.TailFaultEnd > S.TailFaultBegin);
+  }
+
+  InlineLockMockFrame Frame {};
+  MockTEB TEB {};
+  TEB.UniqueThread = 0x3C4D;
+  std::array<uint64_t, 32> GuestStack {};
+  std::array<uint64_t, 32> CallRetStack {};
+
+  struct LockRunResult {
+    Outcome Kind {Outcome::None};
+    uint64_t X8 {};
+    uint64_t X9 {};
+    uint64_t X17 {};
+    uint64_t X23 {};
+    uint64_t SP {};
+    uint64_t InitialX17 {};
+    uint64_t InitialX23 {};
+  };
+
+  const auto RunSite = [&](uint64_t EntryPC, uint64_t Arg0, bool CallRetMatch = true, bool ZeroCallRetHostPC = false,
+                           std::function<bool(FastLeafSimulator&, uint64_t, uint32_t)> Hook = {}) -> LockRunResult {
+    Frame.ExitFunctionEC = ExitSentinelPC;
+    Frame.DispatcherLoopTop = DispatcherLoopTopSentinelPC;
+    Frame.FastLeafEnterCS = Addrs.FastLeafEnterCS;
+    Frame.FastLeafLeaveCS = Addrs.FastLeafLeaveCS;
+    Frame.FastLeafAcquireSRWSh = Addrs.FastLeafAcquireSRWSh;
+    Frame.FastLeafReleaseSRWSh = Addrs.FastLeafReleaseSRWSh;
+    Frame.StateRIP = 0;
+
+    GuestStack.fill(0);
+    CallRetStack.fill(0);
+    const uint64_t InitialX23 = reinterpret_cast<uint64_t>(&GuestStack[16]);
+    GuestStack[16] = GuestReturnRIP;
+    const uint64_t InitialX17 = reinterpret_cast<uint64_t>(&CallRetStack[16]);
+    CallRetStack[16] = CallRetMatch ? GuestReturnRIP : (GuestReturnRIP + 0x100);
+    CallRetStack[17] = ZeroCallRetHostPC ? 0 : HostReturnSentinelPC;
+    Frame.CallRetSP = InitialX17;
+    Frame.CallRetUse = InTranslatedCode;
+
+    vixl::aarch64::Decoder Decoder;
+    FastLeafSimulator Sim(&Decoder);
+    Sim.OnBeforeInsn = std::move(Hook);
+    Sim.WriteXRegister(0, Arg0);
+    Sim.WriteXRegister(8, 0xCAFEBABEULL);
+    Sim.WriteXRegister(9, 0x11223344ULL);
+    Sim.WriteXRegister(17, InitialX17);
+    Sim.WriteXRegister(18, reinterpret_cast<uint64_t>(&TEB));
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+    Sim.WriteXRegister(23, InitialX23);
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(EntryPC));
+
+    return {
+      .Kind = static_cast<Outcome>(Sim.ReadXRegister(20)),
+      .X8 = Sim.ReadXRegister(8),
+      .X9 = Sim.ReadXRegister(9),
+      .X17 = Sim.ReadXRegister(17),
+      .X23 = Sim.ReadXRegister(23),
+      .SP = Sim.ReadXRegister(31),
+      .InitialX17 = InitialX17,
+      .InitialX23 = InitialX23,
+    };
+  };
+
+  const auto& EnterCS = Sites[0];
+  const auto& LeaveCS = Sites[1];
+  const auto& AcqEx = Sites[2];
+  const auto& AcqSh = Sites[3];
+  const auto& RelSh = Sites[4];
+  const auto& RelEx = Sites[5];
+
+  SECTION("Direct CALL & Tail JMP uncontended CS acquire/release + recursive cold delegation + waiter race restore") {
+    alignas(64) MockCriticalSection CS {};
+    for (bool Direct : {true, false}) {
+      CS = {};
+      const auto ExpectedOk = Direct ? Outcome::CallReturnBlock : Outcome::HostReturn;
+      const auto Enter = RunSite(Direct ? EnterCS.DirectEntryPC : EnterCS.TailEntryPC, reinterpret_cast<uint64_t>(&CS));
+      CHECK(Enter.Kind == ExpectedOk);
+      CHECK(Enter.X8 == 0);
+      CHECK(Enter.X23 == Enter.InitialX23 + 8);
+      CHECK(Enter.X17 == (Direct ? Enter.InitialX17 : Enter.InitialX17 + 16));
+      CHECK(CS.LockCount == 0);
+      CHECK(CS.RecursionCount == 1);
+      CHECK(CS.OwningThread == TEB.UniqueThread);
+
+      // Recursive EnterCS falls back to FastLeafEnterCS stub (stays in simulation without ExitFunctionEC!).
+      const auto RecEnter = RunSite(Direct ? EnterCS.DirectEntryPC : EnterCS.TailEntryPC, reinterpret_cast<uint64_t>(&CS));
+      CHECK(RecEnter.Kind == ExpectedOk);
+      CHECK(RecEnter.X8 == 0);
+      CHECK(RecEnter.X23 == RecEnter.InitialX23 + 8);
+      CHECK(CS.LockCount == 1);
+      CHECK(CS.RecursionCount == 2);
+
+      // Recursive LeaveCS falls back to FastLeafLeaveCS stub (stays in simulation without ExitFunctionEC!).
+      const auto RecLeave = RunSite(Direct ? LeaveCS.DirectEntryPC : LeaveCS.TailEntryPC, reinterpret_cast<uint64_t>(&CS));
+      CHECK(RecLeave.Kind == ExpectedOk);
+      CHECK(RecLeave.X8 == 0);
+      CHECK(RecLeave.X23 == RecLeave.InitialX23 + 8);
+      CHECK(CS.LockCount == 0);
+      CHECK(CS.RecursionCount == 1);
+
+      // Final uncontended LeaveCS stays inline.
+      const auto Leave = RunSite(Direct ? LeaveCS.DirectEntryPC : LeaveCS.TailEntryPC, reinterpret_cast<uint64_t>(&CS));
+      CHECK(Leave.Kind == ExpectedOk);
+      CHECK(Leave.X8 == 0);
+      CHECK(Leave.X23 == Leave.InitialX23 + 8);
+      CHECK(Leave.X17 == (Direct ? Leave.InitialX17 : Leave.InitialX17 + 16));
+      CHECK(CS.LockCount == -1);
+      CHECK(CS.RecursionCount == 0);
+      CHECK(CS.OwningThread == 0);
+
+      // Waiter race on LeaveCS casal: RaceRestoreLabel restores OwningThread & RecursionCount=1 before ExitFunctionEC.
+      CS.LockCount = 0;
+      CS.RecursionCount = 1;
+      CS.OwningThread = TEB.UniqueThread;
+      bool InjectedRace = false;
+      const auto Race = RunSite(Direct ? LeaveCS.DirectEntryPC : LeaveCS.TailEntryPC, reinterpret_cast<uint64_t>(&CS), true, false,
+                                [&](FastLeafSimulator&, uint64_t, uint32_t Bits) -> bool {
+                                  if (!InjectedRace && (Bits & 0xFFE0FC00U) == 0x88E0FC00U) {
+                                    InjectedRace = true;
+                                    CS.LockCount = 1;
+                                  }
+                                  return false;
+                                });
+      CHECK(InjectedRace);
+      CHECK(Race.Kind == Outcome::ExitFunctionEC);
+      CHECK(Race.X9 == TargetECAddr);
+      CHECK(Race.SP == Race.InitialX23);
+      CHECK(CS.LockCount == 1);
+      CHECK(CS.RecursionCount == 1);
+      CHECK(CS.OwningThread == TEB.UniqueThread);
+    }
+  }
+
+  SECTION("Direct CALL & Tail JMP uncontended SRWLock Ex/Sh roundtrips + reader CAS retry + contention/alignment/doorbell fallbacks") {
+    alignas(64) uint64_t SRW = 0;
+    for (bool Direct : {true, false}) {
+      const auto ExpectedOk = Direct ? Outcome::CallReturnBlock : Outcome::HostReturn;
+      SRW = 0;
+
+      // Exclusive acquire & release roundtrip.
+      const auto ExA = RunSite(Direct ? AcqEx.DirectEntryPC : AcqEx.TailEntryPC, reinterpret_cast<uint64_t>(&SRW));
+      CHECK(ExA.Kind == ExpectedOk);
+      CHECK(ExA.X8 == 0xCAFEBABEULL);
+      CHECK(ExA.X23 == ExA.InitialX23 + 8);
+      CHECK(ExA.X17 == (Direct ? ExA.InitialX17 : ExA.InitialX17 + 16));
+      CHECK(SRW == 0x00010001ULL);
+
+      // Contended exclusive acquire falls back cleanly to ExitFunctionEC without mutating lock.
+      const auto ExCont = RunSite(Direct ? AcqEx.DirectEntryPC : AcqEx.TailEntryPC, reinterpret_cast<uint64_t>(&SRW));
+      CHECK(ExCont.Kind == Outcome::ExitFunctionEC);
+      CHECK(ExCont.X9 == TargetECAddr);
+      CHECK(ExCont.SP == ExCont.InitialX23);
+      CHECK(SRW == 0x00010001ULL);
+
+      // Exclusive release with shared_waiters != 0 falls back cleanly to ExitFunctionEC.
+      SRW = (1ULL << 32) | 0x00010001ULL;
+      const auto ExRelWaiters = RunSite(Direct ? RelEx.DirectEntryPC : RelEx.TailEntryPC, reinterpret_cast<uint64_t>(&SRW));
+      CHECK(ExRelWaiters.Kind == Outcome::ExitFunctionEC);
+      CHECK(SRW == ((1ULL << 32) | 0x00010001ULL));
+
+      // Uncontended exclusive release clears lock inline.
+      SRW = 0x00010001ULL;
+      const auto ExR = RunSite(Direct ? RelEx.DirectEntryPC : RelEx.TailEntryPC, reinterpret_cast<uint64_t>(&SRW));
+      CHECK(ExR.Kind == ExpectedOk);
+      CHECK(ExR.X23 == ExR.InitialX23 + 8);
+      CHECK(SRW == 0);
+
+      // Shared acquire (2 readers) & release roundtrip.
+      const auto ShA1 = RunSite(Direct ? AcqSh.DirectEntryPC : AcqSh.TailEntryPC, reinterpret_cast<uint64_t>(&SRW));
+      CHECK(ShA1.Kind == ExpectedOk);
+      CHECK(SRW == 0x00010000ULL);
+      const auto ShA2 = RunSite(Direct ? AcqSh.DirectEntryPC : AcqSh.TailEntryPC, reinterpret_cast<uint64_t>(&SRW));
+      CHECK(ShA2.Kind == ExpectedOk);
+      CHECK(SRW == 0x00020000ULL);
+
+      // Reader-reader CAS race on AcquireSRWSh falls back to FastLeafAcquireSRWSh retry stub and succeeds!
+      bool InjectedShRace = false;
+      const auto ShRace = RunSite(Direct ? AcqSh.DirectEntryPC : AcqSh.TailEntryPC, reinterpret_cast<uint64_t>(&SRW), true, false,
+                                  [&](FastLeafSimulator&, uint64_t, uint32_t Bits) -> bool {
+                                    if (!InjectedShRace && (Bits & 0xFFE0FC00U) == 0x88E0FC00U) {
+                                      InjectedShRace = true;
+                                      SRW = 0x00030000ULL;
+                                    }
+                                    return false;
+                                  });
+      CHECK(InjectedShRace);
+      CHECK(ShRace.Kind == ExpectedOk);
+      CHECK(SRW == 0x00040000ULL);
+
+      const auto ShR1 = RunSite(Direct ? RelSh.DirectEntryPC : RelSh.TailEntryPC, reinterpret_cast<uint64_t>(&SRW));
+      CHECK(ShR1.Kind == ExpectedOk);
+      CHECK(SRW == 0x00030000ULL);
+
+      // Misaligned pointers fall back cleanly on all 6 locks with zero mutation.
+      alignas(64) uint8_t Buf[128] {};
+      for (const auto& S : Sites) {
+        const uint64_t Misaligned = reinterpret_cast<uint64_t>(Buf) + (S.Kind == FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx ? 4U : 2U);
+        const auto MisRes = RunSite(Direct ? S.DirectEntryPC : S.TailEntryPC, Misaligned);
+        CHECK(MisRes.Kind == Outcome::ExitFunctionEC);
+        CHECK(MisRes.X9 == TargetECAddr);
+        CHECK(MisRes.SP == MisRes.InitialX23);
+      }
+
+      // SuspendDoorbell != 0 falls back cleanly on all 6 locks.
+      Frame.SuspendDoorbell = 1;
+      for (const auto& S : Sites) {
+        const auto Susp = RunSite(Direct ? S.DirectEntryPC : S.TailEntryPC, reinterpret_cast<uint64_t>(&SRW));
+        CHECK(Susp.Kind == Outcome::ExitFunctionEC);
+        CHECK(Susp.X9 == TargetECAddr);
+        CHECK(Susp.SP == Susp.InitialX23);
+      }
+      Frame.SuspendDoorbell = 0;
+    }
+
+    // Tail-JMP CallRetStack mismatch and zero host PC both route to RetMissStub.
+    SRW = 0;
+    const auto Miss = RunSite(AcqEx.TailEntryPC, reinterpret_cast<uint64_t>(&SRW), /*CallRetMatch=*/false);
+    CHECK(Miss.Kind == Outcome::RetMissStub);
+    CHECK(SRW == 0x00010001ULL);
+
+    SRW = 0x00010001ULL;
+    const auto ZeroHost = RunSite(RelEx.TailEntryPC, reinterpret_cast<uint64_t>(&SRW), /*CallRetMatch=*/true, /*ZeroCallRetHostPC=*/true);
+    CHECK(ZeroHost.Kind == Outcome::RetMissStub);
+    CHECK(SRW == 0);
+  }
+
+  SECTION("Inline fault replay helper redirects faultable window PCs cleanly to LeafFallbackEC") {
+    for (const auto& S : Sites) {
+      uint64_t Pc = S.DirectFaultBegin;
+      uint64_t X9 = 0x1234;
+      CHECK(FEXCore::TryReplayArm64ECInlineFastLeafFault(Addrs, Pc, X9, TargetECAddr, TargetECAddr, true, true));
+      CHECK(Pc == Addrs.LeafFallbackEC);
+      CHECK(X9 == TargetECAddr);
+
+      uint64_t DummyPc = S.TailFaultBegin;
+      uint64_t DummyX9 = 0;
+      CHECK_FALSE(FEXCore::TryReplayArm64ECInlineFastLeafFault(Addrs, DummyPc, DummyX9, TargetECAddr + 4, TargetECAddr, true, true));
+      CHECK_FALSE(FEXCore::TryReplayArm64ECInlineFastLeafFault(Addrs, DummyPc, DummyX9, TargetECAddr, TargetECAddr, false, true));
+      CHECK_FALSE(FEXCore::TryReplayArm64ECInlineFastLeafFault(Addrs, DummyPc, DummyX9, TargetECAddr, TargetECAddr, true, false));
+    }
+  }
+
+  munmap(CodeBuf, InlineBufSize);
+}
+#endif
