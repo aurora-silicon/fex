@@ -5676,7 +5676,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
             //    NZCVSelect(i64Bit, NEQ, T, F) -> T  and BOTH T and F are known zero in [63:32].
             //    Eliminates redundant upper-32-bit-preserving csels on 64-bit guest 32-bit CMPXCHG
             //    and CMPXCHG8B when RAX/RDX are already known zero-extended.
-            if (!Eliminated && IROp->Size == OpSize::i64Bit && (Sel->Cond == CondClass::EQ || Sel->Cond == CondClass::NEQ)) {
+            if (!Eliminated && !IsIncrement && IROp->Size == OpSize::i64Bit && (SelCond == CondClass::EQ || SelCond == CondClass::NEQ)) {
               const OrderedNodeWrapper TrueWrap = IROp->Args[0];
               const OrderedNodeWrapper FalseWrap = IROp->Args[1];
               if (IsGPRWrap(TrueWrap) && IsGPRWrap(FalseWrap)) {
@@ -5855,7 +5855,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
                     if (IsKnownZeroUpper32(TrueWrap, WNode, FromCmpPairZ) && IsKnownZeroUpper32(FalseWrap, WNode, FromCmpPairZ)) {
                       // When ZF==1, TrueVal and FalseVal match in [31:0] and both are 0 in [63:32],
                       // so TrueVal == FalseVal as full 64-bit values; the select always produces the non-EQ arm.
-                      Ref Replacement = CurrentIR.GetNode(Sel->Cond == CondClass::EQ ? FalseWrap : TrueWrap);
+                      Ref Replacement = CurrentIR.GetNode(SelCond == CondClass::EQ ? FalseWrap : TrueWrap);
                       IREmit->ReplaceUsesWithAfter(CodeNode, Replacement, CurrentIR.at(CodeNode));
                       RemoveNode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp);
                       Eliminated = true;
