@@ -12,6 +12,7 @@ $end_info$
 #include "Interface/IR/Passes.h"
 #include "Interface/IR/RegisterAllocationData.h"
 
+#include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/fextl/vector.h>
@@ -46,7 +47,111 @@ namespace {
     TRAIT_PURE = 1U << 2,
     TRAIT_CACHE_PRESERVING = 1U << 3,
     TRAIT_SRA = 1U << 4,
+    TRAIT_DSE_PRESERVING = 1U << 5,
   };
+
+  // Pure-marked ops that still lower to host runtime calls or non-trivial state reads and
+  // therefore must conservatively break pending dead-store / ProvenWritable windows.
+  constexpr bool IsNonDSEPureOp(IROps Op) {
+    switch (Op) {
+    case OP_PROCESSORID:
+    case OP_F64ATAN:
+    case OP_F64FPREM:
+    case OP_F64FPREM1:
+    case OP_F64SCALE:
+    case OP_F64F2XM1:
+    case OP_F64FYL2X:
+    case OP_F64FYL2XP1:
+    case OP_F64TAN:
+    case OP_F64SIN:
+    case OP_F64COS:
+    case OP_READSTACKVALUE:
+    case OP_STACKVALIDTAG:
+    case OP_F80ADD:
+    case OP_F80SUB:
+    case OP_F80MUL:
+    case OP_F80DIV:
+    case OP_F80ATAN:
+    case OP_F80SCALE:
+    case OP_F80CVT:
+    case OP_F80CVTINT:
+    case OP_F80CVTTO:
+    case OP_F80CVTTOINT:
+    case OP_F80ROUND:
+    case OP_F80F2XM1:
+    case OP_F80TAN:
+    case OP_F80SIN:
+    case OP_F80COS:
+    case OP_F80SQRT:
+    case OP_F80XTRACT_EXP:
+    case OP_F80XTRACT_SIG:
+    case OP_F80STACKTEST:
+    case OP_F80CMPSTACK:
+    case OP_F80CMP:
+    case OP_F80BCDLOAD:
+    case OP_F80BCDSTORE:
+    case OP_F80FYL2X:
+    case OP_F80FYL2XP1: return true;
+    default: return false;
+    }
+  }
+
+  // Side-effecting ops that neither fault, touch guest memory, transfer control, nor invoke
+  // host runtime helpers, so an in-block pending store / ProvenWritable window remains unobservable.
+  constexpr bool IsDSEPreservingSideEffectOp(IROps Op) {
+    switch (Op) {
+    case OP_DUMMY:
+    case OP_BEGINBLOCK:
+    case OP_GUESTOPCODE:
+    case OP_INVALIDATEFLAGS:
+    case OP_INLINECONSTANT:
+    case OP_INLINEENTRYPOINTOFFSET:
+    case OP_STOREREGISTER:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_LOADCONTEXTPAIR:
+    case OP_STORECONTEXT:
+    case OP_STORECONTEXTPAIR:
+    case OP_STORECONTEXTINDEXED:
+    case OP_CONTEXTCLEAR:
+    case OP_SPILLREGISTER:
+    case OP_APFLGFROMCOMPARE:
+    case OP_STORENZCV:
+    case OP_STOREAPFLG:
+    case OP_RMWHANDLE:
+    case OP_SETROUNDINGMODE:
+    case OP_PUSHROUNDINGMODE:
+    case OP_POPROUNDINGMODE:
+    case OP_ADDWITHFLAGS:
+    case OP_ADDNZCV:
+    case OP_SETSMALLNZV:
+    case OP_CARRYINVERT:
+    case OP_AXFLAG:
+    case OP_RMIFNZCV:
+    case OP_CONDADDNZCV:
+    case OP_CONDSUBNZCV:
+    case OP_ADCWITHFLAGS:
+    case OP_ADCZEROWITHFLAGS:
+    case OP_SBBWITHFLAGS:
+    case OP_ADCNZCV:
+    case OP_SBBNZCV:
+    case OP_SUBWITHFLAGS:
+    case OP_CMPPAIRZ:
+    case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
+    case OP_ANDWITHFLAGS:
+    case OP_ANDNWITHFLAGS:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_SHIFTFLAGS:
+    case OP_ROTATEFLAGS:
+    case OP_FCMP:
+    case OP_VSTRINGEQUALANY:
+    case OP_VSTRINGRANGES: return true;
+    default: return false;
+    }
+  }
 
   constexpr bool IsCachePreservingSideEffectOp(IROps Op) {
     switch (Op) {
@@ -151,6 +256,12 @@ namespace {
       if (!CanFlt && !CodeChg && (!HasSE || IsCachePreservingSideEffectOp(IROp))) {
         Ret[Op] |= TRAIT_CACHE_PRESERVING;
       }
+
+      // Stricter subset for pending-store DSE & ProvenWritable windows: excludes control flow,
+      // prefetch/telemetry, and host-call softfloat/math helpers.
+      if (!CanFlt && !CodeChg && !IsNonDSEPureOp(IROp) && (!HasSE || IsDSEPreservingSideEffectOp(IROp))) {
+        Ret[Op] |= TRAIT_DSE_PRESERVING;
+      }
     }
 
     for (auto Op : {OP_LOADMEM, OP_LOADMEMTSO, OP_LOADMEMSIGNED, OP_LOADMEMPAIR}) {
@@ -193,6 +304,13 @@ namespace {
     const uint64_t SignBit = 1ULL << (FromBits - 1);
     const uint64_t Extended64 = (Masked ^ SignBit) - SignBit;
     return (DestSize == OpSize::i32Bit) ? static_cast<uint64_t>(static_cast<uint32_t>(Extended64)) : Extended64;
+  }
+
+  constexpr bool IsValidLoadMemImmOffset(int64_t Off, uint32_t ElemBytes) {
+    if (Off >= -256 && Off <= 255) {
+      return true;
+    }
+    return Off >= 0 && ElemBytes > 0 && (Off % static_cast<int64_t>(ElemBytes)) == 0 && (Off / static_cast<int64_t>(ElemBytes)) <= 4095;
   }
 
   bool IsValidMemAccessSize(RegClass Class, OpSize Size, bool SupportsSVE256) {
@@ -408,6 +526,7 @@ namespace {
     bool Is32BitWrap {false};
     bool HasDynamicOffset {false};
     uint32_t DynOffsetID {0};
+    uint32_t DynOffsetSRAVersion {0};
     MemOffsetType DynOffsetType {MemOffsetType::SXTX};
     uint8_t DynOffsetScale {1};
 
@@ -420,7 +539,27 @@ namespace {
     bool SameBase(const MemAddr& Other) const {
       return Kind == Other.Kind && BaseKey == Other.BaseKey && SRAVersion == Other.SRAVersion && Is32BitWrap == Other.Is32BitWrap;
     }
+
+    [[nodiscard]]
+    bool SameDynOffset(const MemAddr& Other) const {
+      if (HasDynamicOffset != Other.HasDynamicOffset) {
+        return false;
+      }
+      if (!HasDynamicOffset) {
+        return true;
+      }
+      return DynOffsetID == Other.DynOffsetID && DynOffsetSRAVersion == Other.DynOffsetSRAVersion && DynOffsetType == Other.DynOffsetType &&
+             DynOffsetScale == Other.DynOffsetScale;
+    }
   };
+
+  bool SameExactAddr(const MemAddr& A, const MemAddr& B) {
+    return A.IsValid() && B.IsValid() && A.SameBase(B) && A.Disp == B.Disp && A.SameDynOffset(B);
+  }
+
+  bool IsStackAddr(const MemAddr& Addr) {
+    return Addr.IsValid() && Addr.Kind == BaseKind::SRAGPR && Addr.BaseKey == X86State::REG_RSP && !Addr.HasDynamicOffset && !Addr.Is32BitWrap;
+  }
 
   struct CacheEntry {
     MemAddr Addr {};
@@ -429,6 +568,7 @@ namespace {
     Ref ValueNode {nullptr};
     uint32_t ValueNodeID {0};
     bool IsTSO {false};
+    bool ProvenWritable {false};
     bool IsConst {false};
     bool IsInlineConst {false};
     bool IsEntrypointOffset {false};
@@ -444,6 +584,26 @@ namespace {
     OpSize ValueSRASize {OpSize::iInvalid};
     // True when ValueNode was resolved from a StoreRegister backing an SRA LoadRegister.
     bool WasResolvedFromSRA {false};
+  };
+
+  struct PendingStoreEntry {
+    Ref StoreNode {nullptr};
+    MemAddr Addr {};
+    uint32_t Bytes {0};
+    uint32_t ProvenWritableBytes {0};
+  };
+
+  constexpr size_t MaxPendingSRACopyReads = 8;
+
+  struct PendingSRACopyEntry {
+    Ref StoreNode {nullptr};
+    Ref SrcLoadNode {nullptr};
+    Ref PreStoreSrcLoad {nullptr};
+    uint32_t SrcReg {0};
+    uint32_t SrcVersion {0};
+    OpSize Size {OpSize::iInvalid};
+    uint8_t NumReads {0};
+    std::array<Ref, MaxPendingSRACopyReads> Reads {};
   };
 
   // Returns true if two memory accesses are PROVABLY non-overlapping.
@@ -529,9 +689,11 @@ namespace {
     uint32_t EmittedSRAGPRMask {0};
     uint32_t EmittedSRAFPRMask {0};
     std::array<Ref, MaxSRAGPRs> GPRCurrentValNode {};
+    std::array<Ref, MaxSRAGPRs> GPRCurrentRawValNode {};
     std::array<uint32_t, MaxSRAGPRs> GPRCurrentValID {};
     std::array<OpSize, MaxSRAGPRs> GPRCurrentValSize {};
     std::array<Ref, MaxSRAFPRs> FPRCurrentValNode {};
+    std::array<Ref, MaxSRAFPRs> FPRCurrentRawValNode {};
     std::array<uint32_t, MaxSRAFPRs> FPRCurrentValID {};
     std::array<OpSize, MaxSRAFPRs> FPRCurrentValSize {};
     uint32_t PFCurrentValID {0};
@@ -543,6 +705,9 @@ namespace {
 
     std::array<CacheEntry, MaxCacheEntries> Cache {};
     uint8_t NumCacheEntries {0};
+    PendingStoreEntry PendingStore {};
+    std::array<PendingSRACopyEntry, MaxSRAGPRs> PendingSRACopies {};
+    uint32_t PendingSRACopyMask {0};
 
     uint32_t CurrentBlockStartOpIdx {0};
     uint32_t CurrentBlockOpCount {0};
@@ -595,15 +760,18 @@ namespace {
       EmittedSRAGPRMask = 0;
       EmittedSRAFPRMask = 0;
       GPRCurrentValNode.fill(nullptr);
+      GPRCurrentRawValNode.fill(nullptr);
       GPRCurrentValID.fill(0);
       GPRCurrentValSize.fill(OpSize::iInvalid);
       FPRCurrentValNode.fill(nullptr);
+      FPRCurrentRawValNode.fill(nullptr);
       FPRCurrentValID.fill(0);
       FPRCurrentValSize.fill(OpSize::iInvalid);
       PFCurrentValID = 0;
       PFCurrentStoreOpIdx = 0;
       AFCurrentValID = 0;
       AFCurrentStoreOpIdx = 0;
+      ClearAllPendingSRACopies();
     }
 
     bool IsValueLiveInPFAF(const IRListView& CurrentIR, Ref ValNode, uint32_t ValID, uint32_t TargetEndOpIdx) const {
@@ -691,6 +859,49 @@ namespace {
       NumCacheEntries = 0;
     }
 
+    void ClearPendingSRACopy(uint32_t Reg) {
+      if ((PendingSRACopyMask & (1U << Reg)) != 0) {
+        PendingSRACopyMask &= ~(1U << Reg);
+        PendingSRACopies[Reg] = {};
+      }
+    }
+
+    void ClearAllPendingSRACopies() {
+      if (PendingSRACopyMask == 0) {
+        return;
+      }
+      uint32_t Mask = PendingSRACopyMask;
+      while (Mask != 0) {
+        const uint32_t Reg = static_cast<uint32_t>(std::countr_zero(Mask));
+        PendingSRACopies[Reg] = {};
+        Mask &= Mask - 1;
+      }
+      PendingSRACopyMask = 0;
+    }
+
+    void ClearPendingSRACopiesReading(uint32_t SrcReg) {
+      uint32_t Mask = PendingSRACopyMask;
+      while (Mask != 0) {
+        const uint32_t Reg = static_cast<uint32_t>(std::countr_zero(Mask));
+        if (PendingSRACopies[Reg].SrcReg == SrcReg) {
+          PendingSRACopyMask &= ~(1U << Reg);
+          PendingSRACopies[Reg] = {};
+        }
+        Mask &= Mask - 1;
+      }
+    }
+
+    void ClearPendingStore() {
+      PendingStore = {};
+      ClearAllPendingSRACopies();
+    }
+
+    void ClearProvenWritable() {
+      for (uint8_t i = 0; i < NumCacheEntries; ++i) {
+        Cache[i].ProvenWritable = false;
+      }
+    }
+
     // Intervening hardware loads invalidate all shared-memory x86-TSO entries while preserving
     // thread-private CALL return-address pushes (OP_PUSH of OP_ENTRYPOINTOFFSET), which are still
     // evicted by any potentially-aliasing store or memory barrier.
@@ -701,6 +912,7 @@ namespace {
           if (WriteIdx != i) {
             Cache[WriteIdx] = Cache[i];
           }
+          Cache[WriteIdx].ProvenWritable = false;
           ++WriteIdx;
         }
       }
@@ -1044,6 +1256,14 @@ namespace {
           }
           Result.HasDynamicOffset = true;
           Result.DynOffsetID = OffsetWrap.ID().Value;
+          Result.DynOffsetSRAVersion = 0;
+          uint32_t OffReg = 0;
+          if (IsSRAGPRLoad(OffH, OffReg) && (OffH->Size == OpSize::i64Bit || OffsetType != MemOffsetType::SXTX)) {
+            if (const auto* M = GetSRALoadMeta(OffsetWrap.ID().Value); M && M->Version != 0) {
+              Result.DynOffsetID = OffReg;
+              Result.DynOffsetSRAVersion = M->Version;
+            }
+          }
           Result.DynOffsetType = OffsetType;
           Result.DynOffsetScale = OffsetScale;
         }
@@ -1563,9 +1783,7 @@ namespace {
         const uint32_t EntryBytes = IR::OpSizeToSize(E.Size);
         uint32_t ByteDelta = 0;
         if (LoadAddr.HasDynamicOffset || E.Addr.HasDynamicOffset) {
-          if (!LoadAddr.HasDynamicOffset || !E.Addr.HasDynamicOffset || LoadAddr.DynOffsetID != E.Addr.DynOffsetID ||
-              LoadAddr.DynOffsetType != E.Addr.DynOffsetType || LoadAddr.DynOffsetScale != E.Addr.DynOffsetScale ||
-              LoadAddr.Disp != E.Addr.Disp || E.Size != LoadSize) {
+          if (!LoadAddr.SameDynOffset(E.Addr) || LoadAddr.Disp != E.Addr.Disp || E.Size != LoadSize) {
             continue;
           }
         } else if (LoadAddr.Is32BitWrap) {
@@ -1866,6 +2084,12 @@ namespace {
       const OpSize RegSize = E.ValueSRASize;
       const uint32_t CurVer = (Class == RegClass::GPR) ? GPRVersion[Reg] : FPRVersion[Reg];
 
+      if (Class == RegClass::GPR) {
+        // Forwarding emits or extends a read of Reg outside the linear TRAIT_SRA scan;
+        // fail closed so no pending dead-copy elimination can bypass this read.
+        ClearPendingSRACopy(Reg);
+      }
+
       // Reuse an already-live LoadRegister in this block at the same SRA version & size
       // so RegisterAllocationPass does not emit a redundant EvictSRAReg copy.
       Ref Existing = (Class == RegClass::GPR) ? CurrentBlockSRAGPRNode[Reg] : CurrentBlockSRAFPRNode[Reg];
@@ -2066,7 +2290,220 @@ namespace {
       }
     }
 
-    CacheEntry MakeValueCacheEntry(const IRListView& CurrentIR, const MemAddr& Addr, OpSize Size, RegClass Class, Ref ValNode, bool IsTSO) const {
+    struct CanonValue {
+      RegClass Class {RegClass::Invalid};
+      uint32_t NodeID {0};
+      bool IsConst {false};
+      uint64_t ConstVal {0};
+      uint16_t KnownZeroAboveBits {256};
+      bool IsEntrypointOffset {false};
+      uint64_t EntrypointOffset {0};
+      RegClass SRAClass {RegClass::Invalid};
+      uint32_t SRAReg {0};
+      uint32_t SRAVersion {0};
+      OpSize SRASize {OpSize::iInvalid};
+    };
+
+    CanonValue CanonicalizeStoreValue(const IRListView& CurrentIR, RegClass Class, OpSize StoreSize, Ref ValNode) const {
+      CanonValue Res {};
+      if (!ValNode) {
+        return Res;
+      }
+
+      const uint32_t StoreBits = IR::OpSizeAsBits(StoreSize);
+      RegClass CurClass = Class;
+      Ref Cur = ValNode;
+      Res.KnownZeroAboveBits =
+        (CurClass == RegClass::GPR) ? ComputeGPRKnownZeroAboveBits(CurrentIR, Cur) : ComputeFPRKnownZeroAboveBits(CurrentIR, Cur);
+
+      for (unsigned Depth = 0; Depth < 6; ++Depth) {
+        const auto* H = CurrentIR.GetOp<IROp_Header>(Cur);
+        const uint32_t CurID = CurrentIR.GetID(Cur).Value;
+        const uint16_t CurZero =
+          (CurClass == RegClass::GPR) ? ComputeGPRKnownZeroAboveBits(CurrentIR, Cur) : ComputeFPRKnownZeroAboveBits(CurrentIR, Cur);
+        Res.KnownZeroAboveBits = std::min(Res.KnownZeroAboveBits, CurZero);
+
+        if (CurClass == RegClass::GPR) {
+          uint64_t CVal = 0;
+          if (TryGetAnyConst(CurrentIR, CurrentIR.WrapNode(Cur), CVal)) {
+            Res.Class = CurClass;
+            Res.NodeID = CurID;
+            Res.IsConst = true;
+            Res.ConstVal = CVal;
+            return Res;
+          }
+          if (H->Op == OP_ENTRYPOINTOFFSET && H->Size == OpSize::i64Bit && StoreSize == OpSize::i64Bit) {
+            Res.Class = CurClass;
+            Res.NodeID = CurID;
+            Res.IsEntrypointOffset = true;
+            Res.EntrypointOffset = H->C<IROp_EntrypointOffset>()->Offset;
+            return Res;
+          }
+        }
+
+        if (H->Op == OP_COPY && H->Size >= StoreSize) {
+          const auto Src = H->C<IROp_Copy>()->Source;
+          if (!Src.IsInvalid() && !Src.IsImmediate()) {
+            Cur = CurrentIR.GetNode(Src);
+            continue;
+          }
+        } else if (CurClass == RegClass::GPR && (H->Op == OP_BFE || H->Op == OP_SBFE)) {
+          const uint8_t Lsb = (H->Op == OP_BFE) ? H->C<IROp_Bfe>()->lsb : H->C<IROp_Sbfe>()->lsb;
+          const uint8_t Width = (H->Op == OP_BFE) ? H->C<IROp_Bfe>()->Width : H->C<IROp_Sbfe>()->Width;
+          const auto Src = (H->Op == OP_BFE) ? H->C<IROp_Bfe>()->Src : H->C<IROp_Sbfe>()->Src;
+          if (Lsb == 0 && Width >= StoreBits && IR::OpSizeAsBits(H->Size) >= StoreBits && !Src.IsInvalid() && !Src.IsImmediate()) {
+            Cur = CurrentIR.GetNode(Src);
+            continue;
+          }
+        } else if (CurClass == RegClass::FPR && H->Op == OP_VMOV && H->Size >= StoreSize) {
+          const auto Src = H->C<IROp_VMov>()->Source;
+          if (!Src.IsInvalid() && !Src.IsImmediate()) {
+            Cur = CurrentIR.GetNode(Src);
+            continue;
+          }
+        } else if (CurClass == RegClass::FPR && H->Op == OP_VCASTFROMGPR && H->ElementSize >= StoreSize && H->Size >= StoreSize) {
+          const auto Src = H->C<IROp_VCastFromGPR>()->Src;
+          if (!Src.IsInvalid() && !Src.IsImmediate()) {
+            Cur = CurrentIR.GetNode(Src);
+            CurClass = RegClass::GPR;
+            continue;
+          }
+        } else if (CurClass == RegClass::GPR && H->Op == OP_VEXTRACTTOGPR) {
+          const auto* Ext = H->C<IROp_VExtractToGPR>();
+          if (Ext->Index == 0 && H->ElementSize >= StoreSize && !Ext->Vector.IsInvalid() && !Ext->Vector.IsImmediate()) {
+            Cur = CurrentIR.GetNode(Ext->Vector);
+            CurClass = RegClass::FPR;
+            continue;
+          }
+        } else if (H->Op == OP_LOADREGISTER && H->Size >= StoreSize) {
+          uint32_t Reg = 0;
+          if (CurClass == RegClass::GPR && IsSRAGPRLoad(H, Reg)) {
+            if (const auto* M = GetSRALoadMeta(CurID); M && M->Version != 0) {
+              Res.SRAClass = RegClass::GPR;
+              Res.SRAReg = Reg;
+              Res.SRAVersion = M->Version;
+              Res.SRASize = H->Size;
+              if (M->Version == GPRVersion[Reg]) {
+                if (GPRCurrentValNode[Reg] != nullptr && GPRCurrentValSize[Reg] >= StoreSize) {
+                  Cur = GPRCurrentValNode[Reg];
+                  continue;
+                }
+                if (GPRCurrentRawValNode[Reg] != nullptr && GPRCurrentValSize[Reg] >= StoreSize) {
+                  Cur = GPRCurrentRawValNode[Reg];
+                  continue;
+                }
+                if (GPRCurrentValID[Reg] != 0 && GPRCurrentValSize[Reg] >= StoreSize) {
+                  Res.Class = CurClass;
+                  Res.NodeID = GPRCurrentValID[Reg];
+                  return Res;
+                }
+              }
+            }
+          } else if (CurClass == RegClass::FPR && IsSRAFPRLoad(H, Reg)) {
+            if (const auto* M = GetSRALoadMeta(CurID); M && M->Version != 0) {
+              Res.SRAClass = RegClass::FPR;
+              Res.SRAReg = Reg;
+              Res.SRAVersion = M->Version;
+              Res.SRASize = H->Size;
+              if (M->Version == FPRVersion[Reg]) {
+                if (FPRCurrentValNode[Reg] != nullptr && FPRCurrentValSize[Reg] >= StoreSize) {
+                  Cur = FPRCurrentValNode[Reg];
+                  continue;
+                }
+                if (FPRCurrentRawValNode[Reg] != nullptr && FPRCurrentValSize[Reg] >= StoreSize) {
+                  Cur = FPRCurrentRawValNode[Reg];
+                  continue;
+                }
+                if (FPRCurrentValID[Reg] != 0 && FPRCurrentValSize[Reg] >= StoreSize) {
+                  Res.Class = CurClass;
+                  Res.NodeID = FPRCurrentValID[Reg];
+                  return Res;
+                }
+              }
+            }
+          }
+        }
+        break;
+      }
+
+      Res.Class = CurClass;
+      Res.NodeID = CurrentIR.GetID(Cur).Value;
+      return Res;
+    }
+
+    bool ExactSameBits(const IRListView& CurrentIR, const CacheEntry& E, OpSize StoreSize, RegClass StoreClass, Ref StoreValNode) const {
+      const uint32_t StoreBits = IR::OpSizeAsBits(StoreSize);
+      const uint64_t Mask = LowBitsMask(StoreBits);
+
+      const CanonValue StoreCanon = CanonicalizeStoreValue(CurrentIR, StoreClass, StoreSize, StoreValNode);
+      CanonValue EntryCanon = E.ValueNode ? CanonicalizeStoreValue(CurrentIR, E.Class, StoreSize, E.ValueNode) : CanonValue {};
+      EntryCanon.KnownZeroAboveBits = std::min(EntryCanon.KnownZeroAboveBits, E.KnownZeroAboveBits);
+      if (E.IsConst && !EntryCanon.IsConst) {
+        EntryCanon.IsConst = true;
+        EntryCanon.ConstVal = E.ConstVal;
+      }
+      if (E.IsEntrypointOffset && !EntryCanon.IsEntrypointOffset && StoreSize == OpSize::i64Bit) {
+        EntryCanon.IsEntrypointOffset = true;
+        EntryCanon.EntrypointOffset = E.ConstVal;
+      }
+
+      const bool EntryIsZero =
+        (EntryCanon.KnownZeroAboveBits == 0) || (EntryCanon.IsConst && StoreBits <= 64 && (EntryCanon.ConstVal & Mask) == 0);
+      const bool StoreIsZero =
+        (StoreCanon.KnownZeroAboveBits == 0) || (StoreCanon.IsConst && StoreBits <= 64 && (StoreCanon.ConstVal & Mask) == 0);
+      if (EntryIsZero && StoreIsZero) {
+        return true;
+      }
+
+      if (StoreBits <= 64 && EntryCanon.IsConst && StoreCanon.IsConst && ((EntryCanon.ConstVal & Mask) == (StoreCanon.ConstVal & Mask))) {
+        return true;
+      }
+
+      if (StoreSize == OpSize::i64Bit && EntryCanon.IsEntrypointOffset && StoreCanon.IsEntrypointOffset &&
+          EntryCanon.EntrypointOffset == StoreCanon.EntrypointOffset) {
+        return true;
+      }
+
+      if (HasLiveValueSRA(E) && E.ValueSRASize >= StoreSize && StoreCanon.SRAClass == E.ValueSRAClass &&
+          StoreCanon.SRAReg == E.ValueSRAReg && StoreCanon.SRAVersion == E.ValueSRAVersion && StoreCanon.SRASize >= StoreSize) {
+        return true;
+      }
+
+      if (EntryCanon.SRAClass != RegClass::Invalid && EntryCanon.SRASize >= StoreSize && StoreCanon.SRAClass == EntryCanon.SRAClass &&
+          StoreCanon.SRAReg == EntryCanon.SRAReg && StoreCanon.SRAVersion == EntryCanon.SRAVersion && StoreCanon.SRASize >= StoreSize) {
+        return true;
+      }
+
+      if (EntryCanon.Class == StoreCanon.Class && EntryCanon.NodeID != 0 && EntryCanon.NodeID == StoreCanon.NodeID) {
+        return true;
+      }
+
+      return false;
+    }
+
+    bool HasRedundantWritableStore(const IRListView& CurrentIR, const MemAddr& StoreAddr, OpSize StoreSize, RegClass StoreClass,
+                                   Ref StoreValNode) const {
+      if (!StoreAddr.IsValid() || !StoreValNode) {
+        return false;
+      }
+      const uint32_t StoreBytes = IR::OpSizeToSize(StoreSize);
+      for (int i = static_cast<int>(NumCacheEntries) - 1; i >= 0; --i) {
+        const CacheEntry& E = Cache[i];
+        if (!E.ProvenWritable || E.IsTSO) {
+          continue;
+        }
+        if (!SameExactAddr(StoreAddr, E.Addr) || IR::OpSizeToSize(E.Size) < StoreBytes) {
+          continue;
+        }
+        if (ExactSameBits(CurrentIR, E, StoreSize, StoreClass, StoreValNode)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    CacheEntry MakeValueCacheEntry(const IRListView& CurrentIR, const MemAddr& Addr, OpSize Size, RegClass Class, Ref ValNode, bool IsTSO,
+                                   bool ProvenWritable = false) const {
       CacheEntry Entry {};
       Entry.Addr = Addr;
       Entry.Size = Size;
@@ -2074,6 +2511,7 @@ namespace {
       Entry.ValueNode = ValNode;
       Entry.ValueNodeID = CurrentIR.GetID(ValNode).Value;
       Entry.IsTSO = IsTSO;
+      Entry.ProvenWritable = ProvenWritable && !IsTSO;
 
       const auto* ValH = CurrentIR.GetOp<IROp_Header>(ValNode);
       if (Class == RegClass::GPR) {
@@ -2219,6 +2657,7 @@ namespace {
         NumCacheEntries = std::min<uint8_t>(PredExit.CacheCount, MaxCacheEntries);
         for (uint8_t i = 0; i < NumCacheEntries; ++i) {
           Cache[i] = ExitCacheEntries[PredExit.CacheBegin + i];
+          Cache[i].ProvenWritable = false;
         }
         return;
       }
@@ -2332,6 +2771,7 @@ namespace {
           Merged.ValueNodeID = 0;
           Merged.IsInlineConst = false;
           Merged.IsTSO = MergedIsTSO;
+          Merged.ProvenWritable = false;
           Merged.IsConst = MergedIsConst;
           Merged.IsEntrypointOffset = MergedIsEntrypointOffset;
           Merged.IsPrivatePush = MergedIsPrivatePush;
@@ -2469,6 +2909,7 @@ namespace {
         Saved.ValueNode = nullptr;
         Saved.ValueNodeID = 0;
         Saved.IsInlineConst = false;
+        Saved.ProvenWritable = false;
         if (!LiveSRA) {
           Saved.ValueSRAClass = RegClass::Invalid;
           Saved.ValueSRAReg = 0;
@@ -2484,6 +2925,9 @@ namespace {
     void ProcessBlock(IREmitter* IREmit, Ref BlockNode, IROp_Header* BlockHeader, uint32_t BlockOpCount, bool NeedsFullForwarding,
                       uint16_t FullFPRBits) {
       auto CurrentIR = IREmit->ViewIR();
+
+      ClearPendingStore();
+      ClearProvenWritable();
 
       ++BlockStamp;
       const uint32_t BlockStartOpIdx = GlobalOpIdx;
@@ -2626,6 +3070,18 @@ namespace {
                 EmittedSRAGPRMask &= ~(1U << Reg);
               }
             }
+            if (NeedsFullForwarding && (PendingSRACopyMask & (1U << Reg)) != 0) {
+              auto& Copy = PendingSRACopies[Reg];
+              const uint32_t TotalUses = CodeNode->GetUses();
+              const bool UsesAllInBlock =
+                (TotalUses == 0) || (ID < Nodes.size() && Nodes[ID].UseStamp == BlockStamp && Nodes[ID].UseCount == TotalUses);
+              if (UsesAllInBlock && ID < Nodes.size() && IsValidSRARegSize(RegClass::GPR, IROp->Size) && IROp->Size <= Copy.Size &&
+                  GPRVersion[Copy.SrcReg] == Copy.SrcVersion && Copy.NumReads < MaxPendingSRACopyReads) {
+                Copy.Reads[Copy.NumReads++] = CodeNode;
+              } else {
+                ClearPendingSRACopy(Reg);
+              }
+            }
           } else if (IsSRAFPRLoad(IROp, Reg)) {
             const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
             if (NeedsFullForwarding && (EmittedSRAFPRMask & (1U << Reg)) != 0 && CurrentBlockSRAFPRNode[Reg] != nullptr &&
@@ -2673,9 +3129,9 @@ namespace {
             }
           } else if (IsSRAGPRStore(CodeNode, IROp, Reg)) {
             const auto* StoreOp = IROp->C<IROp_StoreRegister>();
-            const bool ValidVal = !StoreOp->Value.IsInvalid() && !StoreOp->Value.IsImmediate();
-            const uint32_t ValID = ValidVal ? StoreOp->Value.ID().Value : 0;
-            const Ref ValNode = ValidVal ? CurrentIR.GetNode(StoreOp->Value) : nullptr;
+            bool ValidVal = !StoreOp->Value.IsInvalid() && !StoreOp->Value.IsImmediate();
+            uint32_t ValID = ValidVal ? StoreOp->Value.ID().Value : 0;
+            Ref ValNode = ValidVal ? CurrentIR.GetNode(StoreOp->Value) : nullptr;
             const IROp_Header* ValH = ValNode ? CurrentIR.GetOp<IROp_Header>(ValNode) : nullptr;
             const bool ValidStoreSize = IsValidSRARegSize(RegClass::GPR, IROp->Size);
 
@@ -2687,7 +3143,132 @@ namespace {
               }
             }
 
-            if (!IsNoOpSelfStore) {
+            if (IsNoOpSelfStore) {
+              ClearPendingSRACopy(Reg);
+            } else {
+              // If Reg holds an intra-block SRA GPR copy (`Reg = SrcReg`) that is fully overwritten
+              // here with zero intervening faulting/memory/side-effecting ops and every read of Reg
+              // ends by this op, redirect those reads to SrcReg and delete the dead copy store.
+              if (NeedsFullForwarding && (PendingSRACopyMask & (1U << Reg)) != 0) {
+                const auto Copy = PendingSRACopies[Reg];
+                ClearPendingSRACopy(Reg);
+
+                bool CanEliminateCopy = ValidStoreSize && IROp->Size >= Copy.Size && Copy.StoreNode != nullptr &&
+                                        Copy.StoreNode->GetUses() == 0 && Copy.SrcReg != Reg && GPRVersion[Copy.SrcReg] == Copy.SrcVersion;
+                for (uint8_t i = 0; CanEliminateCopy && i < Copy.NumReads; ++i) {
+                  const Ref ReadNode = Copy.Reads[i];
+                  const uint32_t ReadID = CurrentIR.GetID(ReadNode).Value;
+                  if (ReadID >= Nodes.size() || Nodes[ReadID].LastUseOpIdx > OpIdx) {
+                    CanEliminateCopy = false;
+                  }
+                }
+
+                if (CanEliminateCopy) {
+                  auto AfterStoreIt = CurrentIR.at(CurrentIR.WrapNode(Copy.StoreNode));
+                  ++AfterStoreIt;
+
+                  for (uint8_t i = 0; i < Copy.NumReads; ++i) {
+                    const Ref ReadNode = Copy.Reads[i];
+                    const uint32_t ReadID = CurrentIR.GetID(ReadNode).Value;
+                    auto* ReadH = CurrentIR.GetOp<IROp_Header>(ReadNode);
+                    ReadH->CW<IROp_LoadRegister>()->Reg = Copy.SrcReg;
+                    if (Nodes[ReadID].SRAInfoIdx != InvalidSRAIdx) {
+                      SRALoads[Nodes[ReadID].SRAInfoIdx] = SRALoadMeta {
+                        .Version = GPRVersion[Copy.SrcReg],
+                        .KnownZeroAboveBits = GPRKnownZeroAboveBits[Copy.SrcReg],
+                        .Base = GPRLinearBase[Copy.SrcReg],
+                      };
+                    }
+                  }
+                  if (Copy.NumReads > 0) {
+                    ClearPendingSRACopy(Copy.SrcReg);
+                  }
+                  IREmit->Remove(Copy.StoreNode);
+                  if (Copy.SrcLoadNode != nullptr && CurrentBlockSRAGPRNode[Copy.SrcReg] == Copy.SrcLoadNode && Copy.SrcLoadNode->GetUses() == 0) {
+                    CurrentBlockSRAGPRNode[Copy.SrcReg] = nullptr;
+                    CurrentBlockSRAGPRVersion[Copy.SrcReg] = 0;
+                    CurrentBlockSRAGPRSize[Copy.SrcReg] = OpSize::iInvalid;
+                    EmittedSRAGPRMask &= ~(1U << Copy.SrcReg);
+                  }
+
+                  // Coalesce overlapping LoadRegister(Copy.SrcReg) nodes across the copy window
+                  // so RegisterAllocationPass does not emit an EvictSRAReg copy when a rewritten
+                  // read overlaps an existing LoadRegister of Copy.SrcReg.
+                  if (Copy.NumReads > 0) {
+                    Ref LiveAnchor = nullptr;
+                    uint32_t LiveAnchorID = 0;
+                    if (Copy.PreStoreSrcLoad != nullptr && Copy.PreStoreSrcLoad->GetUses() > 0) {
+                      const uint32_t PreID = CurrentIR.GetID(Copy.PreStoreSrcLoad).Value;
+                      if (PreID < Nodes.size() && Nodes[PreID].DefOpIdx >= CurrentBlockStartOpIdx) {
+                        LiveAnchor = Copy.PreStoreSrcLoad;
+                        LiveAnchorID = PreID;
+                      }
+                    }
+
+                    for (auto WalkIt = AfterStoreIt; WalkIt != CurrentIR.end();) {
+                      auto WalkNext = WalkIt;
+                      ++WalkNext;
+                      auto [WalkNode, WalkOp] = WalkIt();
+                      if (WalkNode == CodeNode) {
+                        break;
+                      }
+                      uint32_t WalkReg = 0;
+                      if (IsSRAGPRLoad(WalkOp, WalkReg) && WalkReg == Copy.SrcReg && WalkOp->Size == Copy.Size) {
+                        const uint32_t WalkID = CurrentIR.GetID(WalkNode).Value;
+                        if (WalkID < Nodes.size() && Nodes[WalkID].DefOpIdx >= CurrentBlockStartOpIdx) {
+                          if (LiveAnchor != nullptr && Nodes[LiveAnchorID].LastUseOpIdx >= Nodes[WalkID].DefOpIdx) {
+                            if (AllUsesInBlock(CurrentIR, WalkNode, WalkNode->GetUses(), WalkNext)) {
+                              if (WalkNode->GetUses() > 0) {
+                                ReplaceUsesInBlock(IREmit, CurrentIR, WalkNode, LiveAnchor, WalkNext);
+                                Nodes[LiveAnchorID].LastUseOpIdx = std::max(Nodes[LiveAnchorID].LastUseOpIdx, Nodes[WalkID].LastUseOpIdx);
+                              }
+                              if (CurrentBlockSRAGPRNode[Copy.SrcReg] == WalkNode) {
+                                CurrentBlockSRAGPRNode[Copy.SrcReg] = LiveAnchor;
+                                EmittedSRAGPRMask &= ~(1U << Copy.SrcReg);
+                              }
+                              for (uint32_t r = 0; r < MaxSRAGPRs; ++r) {
+                                if (GPRCurrentRawValNode[r] == WalkNode) {
+                                  GPRCurrentRawValNode[r] = LiveAnchor;
+                                  if (GPRCurrentValNode[r] == nullptr && GPRCurrentValID[r] == WalkID) {
+                                    GPRCurrentValID[r] = LiveAnchorID;
+                                  }
+                                }
+                                if ((PendingSRACopyMask & (1U << r)) != 0) {
+                                  if (PendingSRACopies[r].SrcLoadNode == WalkNode) {
+                                    PendingSRACopies[r].SrcLoadNode = LiveAnchor;
+                                  }
+                                  if (PendingSRACopies[r].PreStoreSrcLoad == WalkNode) {
+                                    PendingSRACopies[r].PreStoreSrcLoad = LiveAnchor;
+                                  }
+                                }
+                              }
+                              IREmit->Remove(WalkNode);
+                              WalkIt = WalkNext;
+                              continue;
+                            }
+                          }
+                          if (WalkNode->GetUses() > 0) {
+                            LiveAnchor = WalkNode;
+                            LiveAnchorID = WalkID;
+                          }
+                        }
+                      }
+                      WalkIt = WalkNext;
+                    }
+
+                    // Re-read StoreOp->Value in case coalescing replaced it.
+                    ValidVal = !StoreOp->Value.IsInvalid() && !StoreOp->Value.IsImmediate();
+                    ValID = ValidVal ? StoreOp->Value.ID().Value : 0;
+                    ValNode = ValidVal ? CurrentIR.GetNode(StoreOp->Value) : nullptr;
+                    ValH = ValNode ? CurrentIR.GetOp<IROp_Header>(ValNode) : nullptr;
+                  }
+
+                  BlockModified = true;
+                }
+              }
+
+              ClearPendingSRACopiesReading(Reg);
+
               LinearBase NewBase = ResolveLinearBase64(CurrentIR, StoreOp->Value);
               uint16_t NewKnownZero = 64;
               if (ValNode) {
@@ -2721,6 +3302,7 @@ namespace {
               CurrentBlockSRAGPRSize[Reg] = OpSize::iInvalid;
               EmittedSRAGPRMask &= ~(1U << Reg);
               GPRCurrentValNode[Reg] = BackingNode;
+              GPRCurrentRawValNode[Reg] = (ValidVal && ValidStoreSize) ? ValNode : nullptr;
               GPRCurrentValID[Reg] = BackingNode ? BackingID : ((ValidVal && ValidStoreSize) ? ValID : 0);
               GPRCurrentValSize[Reg] = BackingNode ? BackingSize : ((ValidVal && ValidStoreSize) ? IROp->Size : OpSize::iInvalid);
               if (NewBase.Kind != BaseKind::Invalid) {
@@ -2762,6 +3344,35 @@ namespace {
                       E.ValueSRASize = GPRCurrentValSize[r];
                       break;
                     }
+                  }
+                }
+              }
+
+              if (NeedsFullForwarding && ValidVal && ValidStoreSize && CodeNode->GetUses() == 0) {
+                uint32_t SrcReg = 0;
+                if (IsSRAGPRLoad(ValH, SrcReg) && SrcReg != Reg && ValH->Size == IROp->Size) {
+                  if (const auto* M = GetSRALoadMeta(ValID); M && M->Version != 0 && M->Version == GPRVersion[SrcReg]) {
+                    Ref PreStoreSrcLoad = nullptr;
+                    if (CurrentBlockSRAGPRNode[SrcReg] != nullptr && CurrentBlockSRAGPRVersion[SrcReg] == GPRVersion[SrcReg] &&
+                        CurrentBlockSRAGPRSize[SrcReg] == IROp->Size) {
+                      const uint32_t PreID = CurrentIR.GetID(CurrentBlockSRAGPRNode[SrcReg]).Value;
+                      if (PreID < Nodes.size() && Nodes[PreID].LastUseOpIdx > OpIdx) {
+                        PreStoreSrcLoad = CurrentBlockSRAGPRNode[SrcReg];
+                      }
+                    }
+                    if (PreStoreSrcLoad == nullptr && ValID < Nodes.size() && Nodes[ValID].LastUseOpIdx > OpIdx) {
+                      PreStoreSrcLoad = ValNode;
+                    }
+                    PendingSRACopies[Reg] = PendingSRACopyEntry {
+                      .StoreNode = CodeNode,
+                      .SrcLoadNode = ValNode,
+                      .PreStoreSrcLoad = PreStoreSrcLoad,
+                      .SrcReg = SrcReg,
+                      .SrcVersion = M->Version,
+                      .Size = IROp->Size,
+                      .NumReads = 0,
+                    };
+                    PendingSRACopyMask |= (1U << Reg);
                   }
                 }
               }
@@ -2814,6 +3425,7 @@ namespace {
               CurrentBlockSRAFPRSize[Reg] = OpSize::iInvalid;
               EmittedSRAFPRMask &= ~(1U << Reg);
               FPRCurrentValNode[Reg] = BackingNode;
+              FPRCurrentRawValNode[Reg] = (ValidVal && ValidStoreSize) ? ValNode : nullptr;
               FPRCurrentValID[Reg] = BackingNode ? BackingID : ((ValidVal && ValidStoreSize) ? ValID : 0);
               FPRCurrentValSize[Reg] = BackingNode ? BackingSize : ((ValidVal && ValidStoreSize) ? IROp->Size : OpSize::iInvalid);
 
@@ -2882,6 +3494,7 @@ namespace {
             }
 
             if (ToContext || !IsValidMemAccessSize(Class, IROp->Size, SupportsSVE256)) {
+              ClearPendingStore();
               ClearCache();
               It = NextIt;
               continue;
@@ -2889,14 +3502,82 @@ namespace {
 
             const MemAddr StoreAddr = ResolveAddress(CurrentIR, AddrWrap, OffsetWrap, OffsetType, OffsetScale);
             const uint32_t StoreBytes = IR::OpSizeToSize(IROp->Size);
+            Ref ValNode = (!ValueWrap.IsInvalid() && !ValueWrap.IsImmediate()) ? CurrentIR.GetNode(ValueWrap) : nullptr;
+            uint32_t NewPendingProvenBytes = 0;
+
+            if (!IsTSO && NeedsFullForwarding && StoreAddr.IsValid() && ValNode != nullptr) {
+              // Redundant same-value re-store elimination: only when an earlier intra-block non-TSO
+              // store already proved write permission and zero intervening memory/faulting ops occurred.
+              if (HasRedundantWritableStore(CurrentIR, StoreAddr, IROp->Size, Class, ValNode)) {
+                IREmit->Remove(CodeNode);
+                BlockModified = true;
+                It = NextIt;
+                continue;
+              }
+
+              // Compute the maximum width at StoreAddr already proven writable by a surviving
+              // non-TSO store in the current uninterrupted window.
+              uint32_t PriorProvenBytes = 0;
+              for (uint8_t i = 0; i < NumCacheEntries; ++i) {
+                const CacheEntry& E = Cache[i];
+                if (E.ProvenWritable && !E.IsTSO && SameExactAddr(StoreAddr, E.Addr)) {
+                  PriorProvenBytes = std::max<uint32_t>(PriorProvenBytes, IR::OpSizeToSize(E.Size));
+                }
+              }
+
+              // Intra-block overwritten-store DSE: delete an immediately preceding non-TSO StoreMem
+              // at the exact same address when this store completely overwrites every byte it wrote
+              // with zero intervening faulting, memory, barrier, or side-effecting ops.
+              // To preserve exact SEH/SIGSEGV fault order and pre-fault memory bytes on non-stack
+              // addresses (and across widening stores), require either an earlier surviving store
+              // in this window that already proved write permission for all StoreBytes, or a
+              // same-width RSP-based stack store.
+              bool EliminatedPending = false;
+              const uint32_t EliminatedPendingProvenBytes = PendingStore.ProvenWritableBytes;
+              if (PendingStore.StoreNode != nullptr && SameExactAddr(StoreAddr, PendingStore.Addr) && StoreBytes >= PendingStore.Bytes &&
+                  (StoreBytes == PendingStore.Bytes || !StoreAddr.Is32BitWrap)) {
+                const bool CanEliminatePending =
+                  (PendingStore.ProvenWritableBytes >= StoreBytes) || (IsStackAddr(StoreAddr) && StoreBytes == PendingStore.Bytes);
+                if (CanEliminatePending) {
+                  IREmit->Remove(PendingStore.StoreNode);
+                  EliminatedPending = true;
+                  BlockModified = true;
+                }
+              }
+
+              // If PendingStore was eliminated, it did not survive to prove write permission;
+              // inherit only the proof from surviving stores that preceded it. Otherwise
+              // PendingStore (or an earlier StoreMemPair) survived, so PriorProvenBytes comes
+              // strictly from surviving stores in this window.
+              if (EliminatedPending) {
+                NewPendingProvenBytes = EliminatedPendingProvenBytes;
+              } else {
+                NewPendingProvenBytes = PriorProvenBytes;
+                if (PendingStore.StoreNode != nullptr && SameExactAddr(StoreAddr, PendingStore.Addr)) {
+                  NewPendingProvenBytes = std::max(NewPendingProvenBytes, PendingStore.ProvenWritableBytes);
+                }
+              }
+            }
+
+            ClearPendingStore();
+            ClearProvenWritable();
             InvalidateAliasingEntries(StoreAddr, StoreBytes);
 
-            if (StoreAddr.IsValid() && !ValueWrap.IsInvalid() && !ValueWrap.IsImmediate()) {
-              Ref ValNode = CurrentIR.GetNode(ValueWrap);
-              InsertCacheEntry(MakeValueCacheEntry(CurrentIR, StoreAddr, IROp->Size, Class, ValNode, IsTSO));
+            if (StoreAddr.IsValid() && ValNode != nullptr) {
+              InsertCacheEntry(MakeValueCacheEntry(CurrentIR, StoreAddr, IROp->Size, Class, ValNode, IsTSO, /*ProvenWritable=*/!IsTSO));
+            }
+            if (!IsTSO && NeedsFullForwarding && StoreAddr.IsValid()) {
+              PendingStore = PendingStoreEntry {
+                .StoreNode = CodeNode,
+                .Addr = StoreAddr,
+                .Bytes = StoreBytes,
+                .ProvenWritableBytes = NewPendingProvenBytes,
+              };
             }
           } else if (OpCode == OP_STOREMEMPAIR) {
             const auto* Op = IROp->C<IROp_StoreMemPair>();
+            ClearPendingStore();
+            ClearProvenWritable();
             if (!IsValidMemAccessSize(Op->Class, IROp->Size, SupportsSVE256)) {
               ClearCache();
               It = NextIt;
@@ -2913,14 +3594,18 @@ namespace {
             } else {
               InvalidateAliasingEntries(Addr1, ElemBytes * 2);
               if (!Op->Value1.IsInvalid() && !Op->Value1.IsImmediate()) {
-                InsertCacheEntry(MakeValueCacheEntry(CurrentIR, Addr1, IROp->Size, Op->Class, CurrentIR.GetNode(Op->Value1), false));
+                InsertCacheEntry(MakeValueCacheEntry(CurrentIR, Addr1, IROp->Size, Op->Class, CurrentIR.GetNode(Op->Value1), false,
+                                                     /*ProvenWritable=*/true));
               }
               if (!Op->Value2.IsInvalid() && !Op->Value2.IsImmediate()) {
-                InsertCacheEntry(MakeValueCacheEntry(CurrentIR, Addr2, IROp->Size, Op->Class, CurrentIR.GetNode(Op->Value2), false));
+                InsertCacheEntry(MakeValueCacheEntry(CurrentIR, Addr2, IROp->Size, Op->Class, CurrentIR.GetNode(Op->Value2), false,
+                                                     /*ProvenWritable=*/true));
               }
             }
           } else if (OpCode == OP_PUSH) {
             const auto* Op = IROp->C<IROp_Push>();
+            ClearPendingStore();
+            ClearProvenWritable();
             if ((IROp->Size != OpSize::i64Bit && IROp->Size != OpSize::i32Bit) ||
                 !IsValidMemAccessSize(RegClass::GPR, Op->ValueSize, SupportsSVE256)) {
               ClearCache();
@@ -2932,14 +3617,15 @@ namespace {
               ResolveAddress(CurrentIR, Op->Addr, OrderedNodeWrapper {}, MemOffsetType::SXTX, 1, -static_cast<int64_t>(ValueBytes));
             InvalidateAliasingEntries(StoreAddr, ValueBytes);
             if (StoreAddr.IsValid() && !Op->Value.IsInvalid() && !Op->Value.IsImmediate()) {
-              CacheEntry PushEntry =
-                MakeValueCacheEntry(CurrentIR, StoreAddr, Op->ValueSize, RegClass::GPR, CurrentIR.GetNode(Op->Value), false);
+              CacheEntry PushEntry = MakeValueCacheEntry(CurrentIR, StoreAddr, Op->ValueSize, RegClass::GPR, CurrentIR.GetNode(Op->Value), false,
+                                                         /*ProvenWritable=*/false);
               if (PushEntry.IsEntrypointOffset) {
                 PushEntry.IsPrivatePush = true;
               }
               InsertCacheEntry(PushEntry);
             }
           } else {
+            ClearPendingStore();
             ClearCache();
           }
 
@@ -2985,6 +3671,7 @@ namespace {
             }
 
             if (!IsValidMemAccessSize(Class, LoadSize, SupportsSVE256)) {
+              ClearPendingStore();
               ClearCache();
               It = NextIt;
               continue;
@@ -3019,14 +3706,16 @@ namespace {
               // Intervening non-matching hardware load MUST invalidate all prior shared-memory entries
               // under x86-TSO (prevents seqlock / CoRR / W->R->R ordering violations), while keeping
               // thread-private CALL return-address pushes intact until an aliasing store or barrier.
+              ClearPendingStore();
+              ClearProvenWritable();
               ClearCacheForInterveningLoad();
               if (LoadAddr.IsValid()) {
-                InsertCacheEntry(MakeValueCacheEntry(CurrentIR, LoadAddr, LoadSize, Class, CodeNode, IsTSO));
+                InsertCacheEntry(MakeValueCacheEntry(CurrentIR, LoadAddr, LoadSize, Class, CodeNode, IsTSO, /*ProvenWritable=*/false));
               }
             }
           } else if (OpCode == OP_LOADMEMPAIR) {
             const auto* Op = IROp->C<IROp_LoadMemPair>();
-            bool EliminatedPair = false;
+            bool HandledPair = false;
             if (NeedsFullForwarding && IsValidMemAccessSize(Op->Class, IROp->Size, SupportsSVE256) && !Op->OutValue1.IsInvalid() &&
                 !Op->OutValue2.IsInvalid() && Op->OutValue1.ID() != Op->OutValue2.ID()) {
               Ref Out1 = CurrentIR.GetNode(Op->OutValue1);
@@ -3082,16 +3771,80 @@ namespace {
                   }
                   IREmit->Remove(CodeNode);
                   BlockModified = true;
-                  EliminatedPair = true;
+                  HandledPair = true;
+                } else if (((Plan1.Action != ForwardAction::None) != (Plan2.Action != ForwardAction::None)) && IROp->Size >= OpSize::i32Bit &&
+                           IROp->Size <= OpSize::i128Bit && !Op->Addr.IsInvalid() && !Op->Addr.IsImmediate()) {
+                  // Single-half LoadMemPair forwarding: replace LoadMemPair with 1 forwarded half
+                  // (requiring zero extra ops) + 1 single LoadMem for the uncached half when its
+                  // byte offset encodes cleanly into ARM64 ldr/ldur.
+                  const bool FirstCached = (Plan1.Action != ForwardAction::None);
+                  const ForwardPlan& FwdPlan = FirstCached ? Plan1 : Plan2;
+                  Ref FwdOut = FirstCached ? Out1 : Out2;
+                  Ref UncachedOut = FirstCached ? Out2 : Out1;
+                  const uint32_t FwdLastUse = FirstCached ? Out1LastUse : Out2LastUse;
+                  const uint32_t UncachedLastUse = FirstCached ? Out2LastUse : Out1LastUse;
+                  const int64_t UncachedOff = FirstCached ? (PairOff + static_cast<int64_t>(ElemBytes)) : PairOff;
+                  const MemAddr& UncachedAddr = FirstCached ? Addr2 : Addr1;
+                  const bool FwdHalfDead = (FwdOut->GetUses() == 1);
+                  const bool FwdZeroExtra = (FwdPlan.Action == ForwardAction::DirectValue);
+
+                  if ((FwdHalfDead || FwdZeroExtra) && IsValidLoadMemImmOffset(UncachedOff, ElemBytes)) {
+                    bool SplitOK = true;
+                    if (!FwdHalfDead) {
+                      std::array<LiveRangeExt, 2> Exts {};
+                      size_t NumExts = 0;
+                      uint16_t TempGPR = 0;
+                      CollectPlanPressureExts(FwdPlan, OpIdx, FwdLastUse, Exts.data(), NumExts, Exts.size(), TempGPR);
+                      SplitOK = CheckCombinedPressure(Exts.data(), NumExts, OpIdx, TempGPR);
+                    }
+                    if (SplitOK) {
+                      auto* BlockOp = BlockHeader->CW<IROp_CodeBlock>();
+                      if (!FwdHalfDead) {
+                        Ref Rep = MaterializeForward(IREmit, CurrentIR, BlockOp, FwdPlan, CodeNode, OpIdx, FwdLastUse);
+                        ReplaceUsesInBlock(IREmit, CurrentIR, FwdOut, Rep, NextIt);
+                      }
+                      IREmit->SetWriteCursorBefore(CodeNode);
+                      Ref OffNode = IREmit->Invalid();
+                      if (UncachedOff != 0) {
+                        OffNode = IREmit->_InlineConstant(UncachedOff).Node;
+                        const uint32_t OffID = CurrentIR.GetID(OffNode).Value;
+                        EnsureNodeTables(OffID + 1);
+                        Nodes[OffID] =
+                          NodeMeta {.DefOpIdx = OpIdx, .LastUseOpIdx = OpIdx, .UseStamp = 0, .UseCount = 0, .SRAInfoIdx = InvalidSRAIdx};
+                      }
+                      Ref NewLoad =
+                        IREmit->_LoadMem(Op->Class, IROp->Size, CurrentIR.GetNode(Op->Addr), OffNode, OpSize::i8Bit, MemOffsetType::SXTX, 1).Node;
+                      const uint32_t NewLoadID = CurrentIR.GetID(NewLoad).Value;
+                      EnsureNodeTables(NewLoadID + 1);
+                      Nodes[NewLoadID] = NodeMeta {
+                        .DefOpIdx = OpIdx, .LastUseOpIdx = std::max(OpIdx, UncachedLastUse), .UseStamp = 0, .UseCount = 0, .SRAInfoIdx = InvalidSRAIdx};
+                      if (UncachedOut->GetUses() > 1) {
+                        ReplaceUsesInBlock(IREmit, CurrentIR, UncachedOut, NewLoad, NextIt);
+                      }
+                      IREmit->Remove(CodeNode);
+                      BlockModified = true;
+                      HandledPair = true;
+                      ClearPendingStore();
+                      ClearProvenWritable();
+                      ClearCacheForInterveningLoad();
+                      if (UncachedAddr.IsValid()) {
+                        InsertCacheEntry(
+                          MakeValueCacheEntry(CurrentIR, UncachedAddr, IROp->Size, Op->Class, NewLoad, false, /*ProvenWritable=*/false));
+                      }
+                    }
+                  }
                 }
               }
             }
 
-            if (!EliminatedPair) {
+            if (!HandledPair) {
               // ARM64 ldp does not order its two halves relative to each other: invalidate and do not cache either half.
+              ClearPendingStore();
+              ClearProvenWritable();
               ClearCacheForInterveningLoad();
             }
           } else {
+            ClearPendingStore();
             ClearCache();
           }
 
@@ -3173,12 +3926,43 @@ namespace {
                     }
                   }
                 }
+                ClearPendingStore();
+                ClearProvenWritable();
                 BlockModified = true;
                 It = NextIt;
                 continue;
               }
             }
           }
+        }
+
+        if (PendingSRACopyMask != 0) {
+          // Preserve in-place tied-source coalescing (e.g. Bfi/RMWHandle) when a pending
+          // copy destination feeds a destructive tied operand.
+          const int TiedIdx = (OpCode == OP_RMWHANDLE) ? 0 : IR::TiedSource_[OpCode];
+          if (TiedIdx >= 0 && TiedIdx < IR::GetArgs(OpCode)) {
+            const auto TiedArg = IROp->Args[TiedIdx];
+            if (!TiedArg.IsInvalid() && !TiedArg.IsImmediate()) {
+              const Ref TiedNode = CurrentIR.GetNode(TiedArg);
+              uint32_t Mask = PendingSRACopyMask;
+              while (Mask != 0) {
+                const uint32_t Reg = static_cast<uint32_t>(std::countr_zero(Mask));
+                const auto& Copy = PendingSRACopies[Reg];
+                for (uint8_t i = 0; i < Copy.NumReads; ++i) {
+                  if (Copy.Reads[i] == TiedNode) {
+                    ClearPendingSRACopy(Reg);
+                    break;
+                  }
+                }
+                Mask &= Mask - 1;
+              }
+            }
+          }
+        }
+
+        if (!(Trait & TRAIT_DSE_PRESERVING)) {
+          ClearPendingStore();
+          ClearProvenWritable();
         }
 
         // Any op not explicitly proven cache-preserving (fences, atomics, syscalls, thunks,
@@ -3250,7 +4034,7 @@ namespace {
         NumStores += (Trait & TRAIT_STORE) != 0;
         ++BlockOpCount;
       }
-      if (NumLoads == 0 || (NumLoads + NumStores) < 2) {
+      if ((NumLoads + NumStores) < 2) {
         return;
       }
       InitFreshEntryState(FullFPRBits);
@@ -3272,7 +4056,7 @@ namespace {
           NumStores += (Trait & TRAIT_STORE) != 0;
           ++BlockOpCount;
         }
-        if (NumLoads == 0 || (NumLoads + NumStores) < 2) {
+        if ((NumLoads + NumStores) < 2) {
           continue;
         }
         InitFreshEntryState(FullFPRBits);
@@ -3463,7 +4247,7 @@ namespace {
       }
 
       const bool EntryCacheEmpty = (NumCacheEntries == 0);
-      const bool NeedsFullForwarding = (NumLoads > 0) && (!EntryCacheEmpty || (NumLoads + NumStores) >= 2);
+      const bool NeedsFullForwarding = ((NumLoads + NumStores) >= 2) || (NumLoads > 0 && !EntryCacheEmpty);
       const bool HasSuccessors = (B.SuccCount > 0);
 
       if (NeedsFullForwarding || HasSuccessors) {
