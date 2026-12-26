@@ -3996,7 +3996,7 @@
       ]
     },
     "fild dword [rax]": {
-      "ExpectedInstructionCount": 26,
+      "ExpectedInstructionCount": 25,
       "Comment": [
         "0xdf !11b /5"
       ],
@@ -4004,15 +4004,14 @@
         "ldrsw x20, [x4]",
         "mrs x21, nzcv",
         "cmp x20, #0x0 (0)",
-        "mov w22, #0x8000",
-        "csel x22, x22, xzr, lt",
+        "mov w22, #0xc03e",
+        "mov w23, #0x403e",
+        "csel x22, x22, x23, lt",
         "cneg x20, x20, mi",
         "clz x23, x20",
         "lsl x20, x20, x23",
-        "mov w24, #0x403e",
-        "sub x23, x24, x23",
-        "csel x23, x23, xzr, ne",
-        "orr x22, x22, x23",
+        "sub x22, x22, x23",
+        "csel x22, x22, xzr, ne",
         "fmov d2, x20",
         "fmov v2.D[1], x22",
         "msr nzcv, x21",
@@ -9862,7 +9861,7 @@
       ]
     },
     "fild word [rax]": {
-      "ExpectedInstructionCount": 26,
+      "ExpectedInstructionCount": 25,
       "Comment": [
         "0xdf !11b /0"
       ],
@@ -9870,15 +9869,14 @@
         "ldrsh x20, [x4]",
         "mrs x21, nzcv",
         "cmp x20, #0x0 (0)",
-        "mov w22, #0x8000",
-        "csel x22, x22, xzr, lt",
+        "mov w22, #0xc03e",
+        "mov w23, #0x403e",
+        "csel x22, x22, x23, lt",
         "cneg x20, x20, mi",
         "clz x23, x20",
         "lsl x20, x20, x23",
-        "mov w24, #0x403e",
-        "sub x23, x24, x23",
-        "csel x23, x23, xzr, ne",
-        "orr x22, x22, x23",
+        "sub x22, x22, x23",
+        "csel x22, x22, xzr, ne",
         "fmov d2, x20",
         "fmov v2.D[1], x22",
         "msr nzcv, x21",

@@ -111,20 +111,21 @@ void OpDispatchBuilder::FILD(OpcodeArgs) {
   // We're about to clobber flags to grab the sign, so save NZCV.
   SaveNZCV();
 
-  // Extract sign and make integer absolute
+  // Extract sign+bias base and make integer absolute
   auto zero = _InlineConstant(0);
   _SubNZCV(OpSize::i64Bit, Data, zero);
-  auto sign = _NZCVSelect(OpSize::i64Bit, CondClass::SLT, Constant(0x8000), zero);
+  auto sign_bias = _NZCVSelect(OpSize::i64Bit, CondClass::SLT, Constant(0x8000 | (0x3fff + 63)), Constant(0x3fff + 63));
   auto absolute = _Neg(OpSize::i64Bit, Data, CondClass::MI);
 
   // left justify the absolute integer
   auto shift = _CountLeadingZeroes(OpSize::i64Bit, absolute);
   auto shifted = _Lshl(OpSize::i64Bit, absolute, shift);
 
-  auto adjusted_exponent = Sub(OpSize::i64Bit, Constant(0x3fff + 63), shift);
+  // Since shift is in [0, 63] for non-zero Data, subtracting shift from (sign | 0x403E)
+  // never borrows across bit 15, yielding (sign | (0x403E - shift)) directly.
   // Data == 0 iff absolute == 0, so reuse the NZCV flags already set by _SubNZCV above.
-  auto zeroed_exponent = _NZCVSelect(OpSize::i64Bit, CondClass::NEQ, adjusted_exponent, zero);
-  auto upper = _Or(OpSize::i64Bit, sign, zeroed_exponent);
+  auto adjusted_upper = Sub(OpSize::i64Bit, sign_bias, shift);
+  auto upper = _NZCVSelect(OpSize::i64Bit, CondClass::NEQ, adjusted_upper, zero);
 
   Ref ConvertedData = _VLoadTwoGPRs(shifted, upper);
   _PushStack(ConvertedData, Invalid(), OpSize::iInvalid);

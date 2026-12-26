@@ -370,11 +370,9 @@ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
   Ref Gpr = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Node, 0);
 
   // Inf/NaN and zero cases: derive -Inf from +Inf via scalar fneg.
-  Ref ExpInfOnlyV = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(0x7ff0'0000'0000'0000UL));
+  Ref InfBits = Constant(0x7ff0'0000'0000'0000ULL);
+  Ref ExpInfOnlyV = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, InfBits);
   Ref ExpZV = _VFNeg(OpSize::i64Bit, OpSize::i64Bit, ExpInfOnlyV);
-  Ref SigZV = Node;
-  Ref ExpNanV = Node;
-  Ref SigInfV = Node;
 
   // non zero case
   Ref BiasedExp = _Bfe(OpSize::i64Bit, 11, 52, Gpr);
@@ -387,19 +385,20 @@ void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
 
   SaveNZCV();
 
-  // Mantissa non-zero => NaN (exp result = input); else Inf (exp result = +Inf)
-  _TestNZ(OpSize::i64Bit, Gpr, Constant(0x000f'ffff'ffff'ffffULL));
-  Ref ExpInfV = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, ExpInfOnlyV, ExpNanV);
+  // Classify via unsigned magnitude NoSign = Gpr[62:0] against InfBits (0x7ff0...):
+  //   NoSign >  InfBits => NaN:         Exp = Node,  Sig = Node
+  //   NoSign == InfBits => +/-Inf:      Exp = +Inf,  Sig = Node
+  //   0 < NoSign < Inf  => finite NZ:   Exp = ExpNZ, Sig = SigNZ
+  //   NoSign == 0       => +/-0.0:      Exp = -Inf,  Sig = Node
+  Ref NoSign = _Bfe(OpSize::i64Bit, 63, 0, Gpr);
+  _SubNZCV(OpSize::i64Bit, NoSign, InfBits);
+  Ref ExpInfV = _NZCVSelectV(OpSize::i64Bit, CondClass::UGT, Node, ExpInfOnlyV);
+  Ref ExpNZOrInf = _NZCVSelectV(OpSize::i64Bit, CondClass::UGE, ExpInfV, ExpNZV);
 
-  // Biased exponent == 0x7ff => Inf/NaN path, else non-zero-case.
-  SubWithFlags(OpSize::i64Bit, BiasedExp, 0x7ff);
-  Ref ExpNZOrInf = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, ExpInfV, ExpNZV);
-  Ref SigNZOrInf = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, SigInfV, SigNZV);
-
-  // Zero folds on top.
-  _TestNZ(OpSize::i64Bit, Gpr, Constant(0x7fff'ffff'ffff'ffffUL));
-
-  Ref Sig = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, SigZV, SigNZOrInf);
+  // If finite (ULT), compare NoSign against 0 (SGT iff finite non-zero, EQ iff zero);
+  // otherwise (Inf/NaN) force N=1,Z=0,V=0 so both SGT and EQ are false.
+  _CondSubNZCV(OpSize::i64Bit, NoSign, _InlineConstant(0), CondClass::ULT, 0x8 /* Nzcv */);
+  Ref Sig = _NZCVSelectV(OpSize::i64Bit, CondClass::SGT, SigNZV, Node);
   Ref Exp = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, ExpZV, ExpNZOrInf);
 
   _PopStackDestroy();
