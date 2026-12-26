@@ -45,6 +45,9 @@ namespace {
   constexpr uint32_t MaxEffectiveBodyOps = 40;
   constexpr uint32_t MaxRawBodyOps = 96;
   constexpr uint32_t MaxGuestOpcodes = 16;
+  constexpr uint32_t MaxUnroll4EffectiveBodyOps = 16;
+  constexpr uint32_t MaxUnroll4RawBodyOps = 44;
+  constexpr uint32_t MaxUnroll4GuestOpcodes = 8;
   constexpr uint64_t MaxStep = 1ULL << 28; // Guarantees 4 * Step never overflows signed 32-bit.
 
   constexpr uint32_t NumGuestGPRs = 16;
@@ -87,7 +90,9 @@ namespace {
     case CondClass::SLT:
     case CondClass::SLE:
     case CondClass::SGT:
-    case CondClass::SGE: return true;
+    case CondClass::SGE:
+    case CondClass::MI:
+    case CondClass::PL: return true;
     default: return false;
     }
   }
@@ -104,6 +109,8 @@ namespace {
     case CondClass::SGE: return CondClass::SLT;
     case CondClass::SLE: return CondClass::SGT;
     case CondClass::SGT: return CondClass::SLE;
+    case CondClass::MI: return CondClass::PL;
+    case CondClass::PL: return CondClass::MI;
     default: return CondClass::AL;
     }
   }
@@ -164,9 +171,7 @@ namespace {
       RW.Read = FLAG_ZCV;
       RW.Write = FLAG_NZCV;
       break;
-    case OP_CMPPAIRZ:
-      RW.Write = IROp->C<IROp_CmpPairZ>()->PreserveOtherFlags ? FLAG_Z : FLAG_NZCV;
-      break;
+    case OP_CMPPAIRZ: RW.Write = IROp->C<IROp_CmpPairZ>()->PreserveOtherFlags ? FLAG_Z : FLAG_NZCV; break;
     case OP_CARRYINVERT:
       RW.Read = FLAG_C;
       RW.Write = FLAG_C;
@@ -404,6 +409,7 @@ namespace {
     // Control flow, calls, exits, traps, inline SMC checks, CPUID/XGETBV.
     case OP_JUMP:
     case OP_CONDJUMP:
+    case OP_SWITCHJUMP:
     case OP_EXITFUNCTION:
     case OP_BREAK:
     case OP_CALLBACKRETURN:
@@ -455,25 +461,25 @@ namespace {
     // High-latency division ops (no benefit from unrolling and may trap #DE).
     case OP_DIV:
     case OP_UDIV:
-    // Special RA/pair/indexed-context ops not produced in ordinary scalar/vector loop bodies.
-    case OP_ALLOCATEGPR:
-    case OP_ALLOCATEFPR:
+    // Special RA/indexed-context ops not produced in ordinary scalar/vector loop bodies.
     case OP_ALLOCATEGPRAFTER:
     case OP_LOADCONTEXTPAIR:
-    case OP_STORECONTEXTPAIR:
     case OP_LOADCONTEXTINDEXED:
     case OP_STORECONTEXTINDEXED:
     case OP_FORMCONTEXTADDRESS:
     case OP_SPILLREGISTER:
     case OP_FILLREGISTER:
-    case OP_LOADMEMPAIR:
-    case OP_STOREMEMPAIR:
     case OP_STOREMEMX87SVEOPTPREDICATE:
     case OP_LOADMEMX87SVEOPTPREDICATE:
     case OP_CONTEXTCLEAR: return true;
+    case OP_ALLOCATEGPR: return IROp->C<IROp_AllocateGPR>()->ForPair;
     case OP_GUESTOPCODE: return IROp->C<IROp_GuestOpcode>()->LeaveAtOnce;
     case OP_STORECONTEXT: {
       const auto* Ctx = IROp->C<IROp_StoreContext>();
+      return Ctx->Offset < offsetof(Core::CPUState, gregs) + sizeof(Core::CPUState::gregs);
+    }
+    case OP_STORECONTEXTPAIR: {
+      const auto* Ctx = IROp->C<IROp_StoreContextPair>();
       return Ctx->Offset < offsetof(Core::CPUState, gregs) + sizeof(Core::CPUState::gregs);
     }
     default: return false;
@@ -485,6 +491,10 @@ namespace {
     case OP_GUESTOPCODE:
     case OP_INLINECONSTANT:
     case OP_INLINEENTRYPOINTOFFSET:
+    case OP_LOADREGISTER:
+    case OP_STOREREGISTER:
+    case OP_ALLOCATEGPR:
+    case OP_ALLOCATEFPR:
     case OP_INVALIDATEFLAGS:
     case OP_STOREPF:
     case OP_STOREAF:
@@ -535,6 +545,7 @@ namespace {
     Ref LoopBlockNode = nullptr;
     Ref CondJumpNode = nullptr;
     uint32_t GuestEntryOffset = 0;
+    uint32_t UnrollFactor = 2;
 
     OpSize Width = OpSize::iInvalid;
     OpSize GPRLoadSize = OpSize::iInvalid;
@@ -562,12 +573,12 @@ namespace {
 
   private:
     bool AnalyzeLoop(const IRListView& CurrentIR, Ref LoopBlockNode, const IROp_CodeBlock* BlockOp, LoopCandidate& Out);
-    bool ComputeConstantRelationalLimit(LoopCandidate& Cand) const;
+    bool ComputeConstantRelationalLimit(LoopCandidate& Cand, uint32_t UnrollFactor) const;
     void TransformLoop(IREmitter* IREmit, const LoopCandidate& Cand);
     void EmitRangeCheck(IREmitter* IREmit, const LoopCandidate& Cand, bool IsGuard, Ref UnrolledNode, Ref EpilogueNode) const;
     void EmitSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref LHS, uint64_t ConstVal) const;
     void EmitAddNZCVConst(IREmitter* IREmit, OpSize Width, Ref LHS, uint64_t ConstVal) const;
-    void EmitCondSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref Diff, uint64_t Step2, CondClass Cond) const;
+    void EmitCondSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref Diff, uint64_t StepN, CondClass Cond) const;
     Ref EmitConstMinusVal(IREmitter* IREmit, OpSize Width, uint64_t ConstVal, Ref Val) const;
     Ref EmitValMinusConst(IREmitter* IREmit, OpSize Width, Ref Val, uint64_t ConstVal) const;
 
@@ -586,32 +597,34 @@ namespace {
     uint32_t CurrentRemapGen = 0;
   };
 
-  bool LoopUnrollPass::ComputeConstantRelationalLimit(LoopCandidate& Cand) const {
-    const uint64_t Step2 = Cand.Step * 2ULL;
+  bool LoopUnrollPass::ComputeConstantRelationalLimit(LoopCandidate& Cand, uint32_t UnrollFactor) const {
+    const uint64_t StepN = Cand.Step * static_cast<uint64_t>(UnrollFactor);
     const bool Is32 = Cand.Width == OpSize::i32Bit;
     const bool IsStrict =
       (Cand.RelCond == CondClass::ULT || Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::UGT || Cand.RelCond == CondClass::SGT);
     const bool IsSigned =
       (Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::SLE || Cand.RelCond == CondClass::SGT || Cand.RelCond == CondClass::SGE);
 
+    Cand.ConstLimit = 0;
+    Cand.ConstLimitNeg = 0;
     Cand.UseAddNZCVForNegLimit = false;
 
     if (!IsSigned) {
       const uint64_t BoundU = MaskToWidth(Cand.BoundConst, Cand.Width);
       const uint64_t MaxU = Is32 ? std::numeric_limits<uint32_t>::max() : std::numeric_limits<uint64_t>::max();
       if (Cand.IsCountUp) {
-        // Need IV + 2*Step < Bound (strict) or <= Bound (non-strict) without unsigned wrap.
-        if (IsStrict ? (BoundU <= Step2) : (BoundU < Step2)) {
+        // Need IV + UnrollFactor*Step < Bound (strict) or <= Bound (non-strict) without unsigned wrap.
+        if (IsStrict ? (BoundU <= StepN) : (BoundU < StepN)) {
           return false;
         }
-        Cand.ConstLimit = BoundU - Step2;
+        Cand.ConstLimit = BoundU - StepN;
       } else {
-        // Need IV - 2*Step > Bound (strict) or >= Bound (non-strict) without unsigned underflow.
+        // Need IV - UnrollFactor*Step > Bound (strict) or >= Bound (non-strict) without unsigned underflow.
         const uint64_t DistToMax = MaxU - BoundU;
-        if (IsStrict ? (DistToMax <= Step2) : (DistToMax < Step2)) {
+        if (IsStrict ? (DistToMax <= StepN) : (DistToMax < StepN)) {
           return false;
         }
-        Cand.ConstLimit = BoundU + Step2;
+        Cand.ConstLimit = BoundU + StepN;
       }
       return true;
     }
@@ -627,17 +640,17 @@ namespace {
     if (Cand.IsCountUp) {
       // Distance from MinS up to BoundS in unsigned 64-bit arithmetic (exact even for full 64-bit range).
       const uint64_t DistFromMin = static_cast<uint64_t>(BoundS) - MinSU;
-      if (IsStrict ? (DistFromMin <= Step2) : (DistFromMin < Step2)) {
+      if (IsStrict ? (DistFromMin <= StepN) : (DistFromMin < StepN)) {
         return false;
       }
-      LimitS = static_cast<int64_t>(static_cast<uint64_t>(BoundS) - Step2);
+      LimitS = static_cast<int64_t>(static_cast<uint64_t>(BoundS) - StepN);
     } else {
       // Distance from BoundS up to MaxS in unsigned 64-bit arithmetic.
       const uint64_t DistToMax = MaxSU - static_cast<uint64_t>(BoundS);
-      if (IsStrict ? (DistToMax <= Step2) : (DistToMax < Step2)) {
+      if (IsStrict ? (DistToMax <= StepN) : (DistToMax < StepN)) {
         return false;
       }
-      LimitS = static_cast<int64_t>(static_cast<uint64_t>(BoundS) + Step2);
+      LimitS = static_cast<int64_t>(static_cast<uint64_t>(BoundS) + StepN);
     }
 
     Cand.ConstLimit = MaskToWidth(static_cast<uint64_t>(LimitS), Cand.Width);
@@ -963,28 +976,32 @@ namespace {
       return false;
     }
 
-    // 2. Profitability: unrolling cannot eliminate serial per-iteration IV/accumulator updates
-    // (exact guest state must be preserved across memory ops for SEH/SIGSEGV). On already-fused
-    // cmp/sub/add loops where RFCE leaves no partial-flag preservation in the original loop
-    // (including single-exit `add rcx, 1; jnz` whose trailing CarryInvert is already sunk out
-    // by RFCE::SinkCarryInvert), adding a Guard/Epilogue and duplicating the body adds code size
-    // and fetch/branch overhead with zero per-iteration uop savings. Unroll only when exiting
-    // Unrolled exclusively to Epilogue lets RFCE eliminate live partial-flag / un-sinkable
-    // carry-fixup ops (e.g. dec/inc CF rmif) that remain live in the single-block loop.
-    const unsigned LiveOutOnExit = ComputeExitLiveIn(CurrentIR, ExitBlockNode, APFLG);
-    uint32_t MainFixups = 0;
-    const unsigned LoopLiveIn = ComputeLoopFixedPoint(LiveOutOnExit, MainFixups);
-    if (MainFixups == 0) {
-      return false;
-    }
+    // 2. Profitability & unroll-factor tiering:
+    // - Tiny loops (<= 16 effective ops, <= 44 raw ops, <= 8 guest opcodes) are eligible for 4x
+    //   unrolling, which eliminates 3/4 taken branches, 3/4 backedge compares, and 3/4 lazy
+    //   PF/AF updates (plus 100% of live flag-preservation fixups inside Unrolled).
+    // - Medium loops (up to 40 effective ops / 96 raw ops / 16 guest opcodes) unroll 2x only when
+    //   exiting Unrolled exclusively to Epilogue lets RFCE eliminate live partial-flag or
+    //   un-sinkable carry-fixup ops (e.g. dec/inc CF rmif) that remain live in the single-block loop.
+    const bool IsTinyBody =
+      (EffectiveOpCount <= MaxUnroll4EffectiveBodyOps && RawOpCount <= MaxUnroll4RawBodyOps && GuestOpcodeCount <= MaxUnroll4GuestOpcodes);
 
-    const unsigned LiveAtEndOfIter2 = LoopLiveIn & ~GuardClobberFlags;
-    uint32_t Iter2Fixups = 0;
-    const unsigned LiveInIter2 = RunBackwardPass(LiveAtEndOfIter2, /*SeedCondJumpArgs=*/false, Iter2Fixups);
-    uint32_t Iter1Fixups = 0;
-    RunBackwardPass(LiveInIter2, /*SeedCondJumpArgs=*/false, Iter1Fixups);
-    if (Iter1Fixups + Iter2Fixups >= MainFixups * 2U) {
-      return false;
+    if (!IsTinyBody) {
+      const unsigned LiveOutOnExit = ComputeExitLiveIn(CurrentIR, ExitBlockNode, APFLG);
+      uint32_t MainFixups = 0;
+      const unsigned LoopLiveIn = ComputeLoopFixedPoint(LiveOutOnExit, MainFixups);
+      if (MainFixups == 0) {
+        return false;
+      }
+
+      const unsigned LiveAtEndOfIter2 = LoopLiveIn & ~GuardClobberFlags;
+      uint32_t Iter2Fixups = 0;
+      const unsigned LiveInIter2 = RunBackwardPass(LiveAtEndOfIter2, /*SeedCondJumpArgs=*/false, Iter2Fixups);
+      uint32_t Iter1Fixups = 0;
+      RunBackwardPass(LiveInIter2, /*SeedCondJumpArgs=*/false, Iter1Fixups);
+      if (Iter1Fixups + Iter2Fixups >= MainFixups * 2U) {
+        return false;
+      }
     }
 
     // Peel trivial Copy and width-32 zero-extract Bfe wrappers.
@@ -1032,6 +1049,7 @@ namespace {
       Ref UpdateNode = nullptr;
       OpSize Width = OpSize::iInvalid;
       bool IsCountUp = false;
+      bool IsDirectSubPos = false;
       uint64_t Step = 0;
     };
 
@@ -1054,9 +1072,15 @@ namespace {
       if (UpdWidth != OpSize::i32Bit && UpdWidth != OpSize::i64Bit) {
         return false;
       }
+      // A 32-bit IV update cannot feed a 64-bit compare (32-bit wrap clears upper 32 bits),
+      // whereas a 64-bit add/sub (e.g. `lea eax, [rax + 1]` lowered as `Bfe32(Add64(rax, 1))`)
+      // advances the low 32 bits identically to a 32-bit add/sub.
       if (ExpectedWidth != OpSize::iInvalid && UpdWidth != ExpectedWidth) {
-        return false;
+        if (!(ExpectedWidth == OpSize::i32Bit && UpdWidth == OpSize::i64Bit)) {
+          return false;
+        }
       }
+      const OpSize EffectiveWidth = (ExpectedWidth != OpSize::iInvalid) ? ExpectedWidth : UpdWidth;
 
       const OrderedNodeWrapper Src1W = UpdHdr->Args[0];
       const OrderedNodeWrapper Src2W = UpdHdr->Args[1];
@@ -1064,9 +1088,9 @@ namespace {
       uint64_t ConstRaw = 0;
       Ref BaseNode = nullptr;
       if (TryGetConstant(CurrentIR, Src2W, ConstRaw)) {
-        BaseNode = PeelNode(Src1W, UpdWidth);
+        BaseNode = PeelNode(Src1W, EffectiveWidth);
       } else if (IsAdd && TryGetConstant(CurrentIR, Src1W, ConstRaw)) {
-        BaseNode = PeelNode(Src2W, UpdWidth);
+        BaseNode = PeelNode(Src2W, EffectiveWidth);
       } else {
         return false;
       }
@@ -1076,16 +1100,24 @@ namespace {
         return false;
       }
 
-      const int64_t SignedConst = SignExtendToWidth(ConstRaw, UpdWidth);
+      if (UpdWidth == OpSize::i64Bit && EffectiveWidth == OpSize::i32Bit) {
+        // Require the 64-bit displacement/step to be a sign-extended 32-bit offset.
+        if (SignExtendToWidth(ConstRaw, OpSize::i32Bit) != static_cast<int64_t>(ConstRaw)) {
+          return false;
+        }
+      }
+
+      const int64_t SignedConst = SignExtendToWidth(ConstRaw, EffectiveWidth);
+      const uint64_t NegSignedConst = 0ULL - static_cast<uint64_t>(SignedConst);
       bool IsCountUp = false;
       uint64_t Step = 0;
       if (IsAdd) {
         if (SignedConst >= 1 && static_cast<uint64_t>(SignedConst) <= MaxStep) {
           IsCountUp = true;
           Step = static_cast<uint64_t>(SignedConst);
-        } else if (SignedConst <= -1 && static_cast<uint64_t>(-SignedConst) <= MaxStep) {
+        } else if (SignedConst <= -1 && NegSignedConst <= MaxStep) {
           IsCountUp = false;
-          Step = static_cast<uint64_t>(-SignedConst);
+          Step = NegSignedConst;
         } else {
           return false;
         }
@@ -1093,9 +1125,9 @@ namespace {
         if (SignedConst >= 1 && static_cast<uint64_t>(SignedConst) <= MaxStep) {
           IsCountUp = false;
           Step = static_cast<uint64_t>(SignedConst);
-        } else if (SignedConst <= -1 && static_cast<uint64_t>(-SignedConst) <= MaxStep) {
+        } else if (SignedConst <= -1 && NegSignedConst <= MaxStep) {
           IsCountUp = true;
-          Step = static_cast<uint64_t>(-SignedConst);
+          Step = NegSignedConst;
         } else {
           return false;
         }
@@ -1104,8 +1136,9 @@ namespace {
       Match = {
         .Reg = Reg,
         .UpdateNode = UpdateNode,
-        .Width = UpdWidth,
+        .Width = EffectiveWidth,
         .IsCountUp = IsCountUp,
+        .IsDirectSubPos = (IsSub && SignedConst >= 1),
         .Step = Step,
       };
       return true;
@@ -1237,17 +1270,40 @@ namespace {
         return false;
       }
 
-      // Pattern B1: Flag producer is the IV update itself (dec/sub #1/add #-1/inc/add #1; jnz L).
-      // Only ZF (NEQ 0) reflects NewIV == 0; relational flags on sub/add compare OldIV vs Step.
+      // Pattern B1: Flag producer is the IV update itself:
+      // - `dec/inc/sub/add reg, imm; jnz L` -> NewIV != 0 (NEQ 0).
+      // - `sub reg, +imm; ja/jae L` -> OldIV >u/<=u imm across K iterations iff IV >u/>=u K*imm (UGT/UGE 0).
+      // - `sub/dec/add reg, -imm; jg/jge/jns L` -> OldIV >s/>=s imm (or NewIV >=s 0) across K iterations (SGT/SGE 0).
+      // - `add/inc reg, +imm; jl/jle/js L` -> OldIV + imm <s/<=s 0 across K iterations (SLT/SLE 0).
       bool MatchedAsIVUpdate = false;
       if (ProdHdr->Op == OP_SUBWITHFLAGS || ProdHdr->Op == OP_ADDWITHFLAGS) {
         for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
           if (GPRWriteCount[Reg] == 1 && PeelNode(GPRStoreVal[Reg], CmpWidth) == FlagProdNode) {
             MatchedAsIVUpdate = true;
-            if (BackedgeCond != CondClass::NEQ || !TryMatchIVForReg(Reg, CmpWidth, IV)) {
+            if (!TryMatchIVForReg(Reg, CmpWidth, IV)) {
               return false;
             }
-            RelCond = CondClass::NEQ;
+            if (BackedgeCond == CondClass::NEQ) {
+              RelCond = CondClass::NEQ;
+            } else if (!IV.IsCountUp) {
+              if ((BackedgeCond == CondClass::UGT || BackedgeCond == CondClass::UGE) && IV.IsDirectSubPos) {
+                RelCond = BackedgeCond;
+              } else if (BackedgeCond == CondClass::SGT || BackedgeCond == CondClass::SGE) {
+                RelCond = BackedgeCond;
+              } else if (BackedgeCond == CondClass::PL) {
+                RelCond = CondClass::SGE;
+              } else {
+                return false;
+              }
+            } else {
+              if (BackedgeCond == CondClass::SLT || BackedgeCond == CondClass::SLE) {
+                RelCond = BackedgeCond;
+              } else if (BackedgeCond == CondClass::MI) {
+                RelCond = CondClass::SLT;
+              } else {
+                return false;
+              }
+            }
             BoundIsConst = true;
             BoundConst = 0;
             break;
@@ -1257,11 +1313,16 @@ namespace {
 
       if (!MatchedAsIVUpdate) {
         if (ProdHdr->Op == OP_SUBWITHFLAGS || ProdHdr->Op == OP_SUBNZCV) {
-          // Pattern B2: `cmp iv, Bound` or swapped `cmp Bound, iv`.
+          // Pattern B2: `cmp iv, Bound` (or `test iv, iv` lowered to `SubWithFlags(iv, 0)`) or swapped `cmp Bound, iv`.
           const OrderedNodeWrapper LHS = ProdHdr->Args[0];
           const OrderedNodeWrapper RHS = ProdHdr->Args[1];
           if (TryMatchPostUpdateIV(LHS, CmpWidth, IV) && TryMatchBound(RHS, CmpWidth, IV.Reg, BoundIsConst, BoundConst, BoundReg)) {
-            RelCond = BackedgeCond;
+            if ((BackedgeCond == CondClass::PL || BackedgeCond == CondClass::MI) && BoundIsConst && BoundConst == 0) {
+              // Subtracting 0 sets OF=0, so SF==0 <=> NewIV >=s 0 and SF==1 <=> NewIV <s 0.
+              RelCond = (BackedgeCond == CondClass::PL) ? CondClass::SGE : CondClass::SLT;
+            } else {
+              RelCond = BackedgeCond;
+            }
           } else if (TryMatchPostUpdateIV(RHS, CmpWidth, IV) && TryMatchBound(LHS, CmpWidth, IV.Reg, BoundIsConst, BoundConst, BoundReg)) {
             RelCond = SwapCompareCond(BackedgeCond);
           } else {
@@ -1270,6 +1331,9 @@ namespace {
         } else if (ProdHdr->Op == OP_ADDWITHFLAGS || ProdHdr->Op == OP_ADDNZCV) {
           // Pattern B3: `cmp iv, -K` lowered to `AddWithFlags(iv, +K)` (result unused except by
           // dead flag-materialization ops like StorePF/StoreAF/StoreAPFLG, and no CarryInvert).
+          if (BackedgeCond == CondClass::MI || BackedgeCond == CondClass::PL) {
+            return false;
+          }
           if (ProdHdr->Op == OP_ADDWITHFLAGS && FlagProdNode->NumUses != 0) {
             const NodeID ProdID = CurrentIR.GetID(FlagProdNode);
             bool OnlyFlagUses = true;
@@ -1308,9 +1372,9 @@ namespace {
           BoundIsConst = true;
           BoundConst = MaskToWidth(0ULL - MaskedK, CmpWidth);
         } else if (ProdHdr->Op == OP_ANDWITHFLAGS || ProdHdr->Op == OP_TESTNZ) {
-          // Pattern B4: `test iv, iv; jnz/jg/jge/jl/jle L` (CF=0, OF=0 -> only NEQ and signed compares).
+          // Pattern B4: `test iv, iv; jnz/jg/jge/jl/jle/jns/js L` (CF=0, OF=0 -> NEQ and signed compares).
           if (BackedgeCond != CondClass::NEQ && BackedgeCond != CondClass::SGT && BackedgeCond != CondClass::SGE &&
-              BackedgeCond != CondClass::SLT && BackedgeCond != CondClass::SLE) {
+              BackedgeCond != CondClass::SLT && BackedgeCond != CondClass::SLE && BackedgeCond != CondClass::PL && BackedgeCond != CondClass::MI) {
             return false;
           }
           const OrderedNodeWrapper LHS = ProdHdr->Args[0];
@@ -1319,7 +1383,13 @@ namespace {
           if (!TryMatchPostUpdateIV(LHS, CmpWidth, IV) || !TryMatchPostUpdateIV(RHS, CmpWidth, IV2) || IV.Reg != IV2.Reg) {
             return false;
           }
-          RelCond = BackedgeCond;
+          if (BackedgeCond == CondClass::PL) {
+            RelCond = CondClass::SGE;
+          } else if (BackedgeCond == CondClass::MI) {
+            RelCond = CondClass::SLT;
+          } else {
+            RelCond = BackedgeCond;
+          }
           BoundIsConst = true;
           BoundConst = 0;
         } else {
@@ -1330,10 +1400,8 @@ namespace {
 
     // Validate direction and step constraints.
     if (RelCond == CondClass::NEQ) {
-      // Require |Step| == 1 so Iteration 1 cannot step over Bound.
-      if (IV.Step != 1) {
-        return false;
-      }
+      // Dist >u UnrollFactor * Step is exact for any 1 <= Step <= MaxStep (since UnrollFactor * Step < 2^32):
+      // none of IV +/- j*Step for 1 <= j <= UnrollFactor can equal Bound mod 2^W.
     } else if (RelCond == CondClass::ULT || RelCond == CondClass::ULE || RelCond == CondClass::SLT || RelCond == CondClass::SLE) {
       if (!IV.IsCountUp) {
         return false;
@@ -1346,10 +1414,13 @@ namespace {
       return false;
     }
 
+    uint32_t SelectedFactor = IsTinyBody ? 4U : 2U;
+
     Out = {
       .LoopBlockNode = LoopBlockNode,
       .CondJumpNode = CondJumpNode,
       .GuestEntryOffset = BlockOp->GuestEntryOffset,
+      .UnrollFactor = SelectedFactor,
       .Width = IV.Width,
       .GPRLoadSize = ObservedGPRSize,
       .IVReg = IV.Reg,
@@ -1362,14 +1433,26 @@ namespace {
     };
 
     if (Out.BoundIsConst && Out.RelCond != CondClass::NEQ) {
-      if (!ComputeConstantRelationalLimit(Out)) {
-        return false;
-      }
-      if (!Out.UseAddNZCVForNegLimit && !ARMEmitter::IsImmAddSub(MaskToWidth(Out.ConstLimit, Out.Width))) {
-        return false;
+      if (SelectedFactor == 4U) {
+        if (!ComputeConstantRelationalLimit(Out, 4U)) {
+          // Tiny constant-bound loop doesn't have enough range for 4 * Step (e.g. Bound = 3, Step = 1):
+          // fall back cleanly to 2x.
+          SelectedFactor = 2U;
+          if (!ComputeConstantRelationalLimit(Out, 2U)) {
+            return false;
+          }
+        }
+      } else {
+        if (!ComputeConstantRelationalLimit(Out, 2U)) {
+          return false;
+        }
+        if (!Out.UseAddNZCVForNegLimit && !ARMEmitter::IsImmAddSub(MaskToWidth(Out.ConstLimit, Out.Width))) {
+          return false;
+        }
       }
     }
 
+    Out.UnrollFactor = SelectedFactor;
     return true;
   }
 
@@ -1389,9 +1472,9 @@ namespace {
     IREmit->_AddNZCV(Width, IREmit->WrapNode(LHS), IREmit->WrapNode(RHS));
   }
 
-  void LoopUnrollPass::EmitCondSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref Diff, uint64_t Step2, CondClass Cond) const {
+  void LoopUnrollPass::EmitCondSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref Diff, uint64_t StepN, CondClass Cond) const {
     // ARM64 `ccmp` immediate encoding only accepts 5-bit [0..31]; keep larger values in a register.
-    Ref RHS = (Step2 <= 31ULL) ? IREmit->_InlineConstant(Step2).Node : IREmit->_Constant(Step2).Node;
+    Ref RHS = (StepN <= 31ULL) ? IREmit->_InlineConstant(StepN).Node : IREmit->_Constant(StepN).Node;
     Diff->AddUse();
     RHS->AddUse();
     IREmit->_CondSubNZCV(Width, IREmit->WrapNode(Diff), IREmit->WrapNode(RHS), Cond, 0);
@@ -1421,6 +1504,7 @@ namespace {
     // Unrolled backedge branches to Unrolled (TrueBlock) and falls through to Epilogue (FalseBlock).
     Ref TrueTarget = IsGuard ? EpilogueNode : UnrolledNode;
     Ref FalseTarget = IsGuard ? UnrolledNode : EpilogueNode;
+    const uint64_t StepN = Cand.Step * static_cast<uint64_t>(Cand.UnrollFactor);
 
     auto EmitCondJumpNZCV = [&](CondClass BackedgeCond) {
       const CondClass FinalCond = IsGuard ? InvertCond(BackedgeCond) : BackedgeCond;
@@ -1430,21 +1514,23 @@ namespace {
     Ref IV = IREmit->_LoadRegister(Cand.IVReg, RegClass::GPR, Cand.GPRLoadSize).Node;
 
     if (Cand.RelCond == CondClass::NEQ) {
-      // Guaranteed Cand.Step == 1 and all GuardClobberFlags are killed before live read.
+      // All GuardClobberFlags are killed before live read, and StepN <= 4 * MaxStep < 2^32.
       if (Cand.BoundIsConst && Cand.BoundConst == 0) {
         if (!Cand.IsCountUp) {
-          // Countdown to zero: unsigned IV >= 3 guarantees IV-1 != 0 and IV-2 != 0.
-          EmitSubNZCVConst(IREmit, Cand.Width, IV, 3);
-          EmitCondJumpNZCV(CondClass::UGE);
+          // Countdown to zero: unsigned IV > StepN guarantees IV - j*Step != 0 for all 1 <= j <= UnrollFactor.
+          EmitSubNZCVConst(IREmit, Cand.Width, IV, StepN);
+          EmitCondJumpNZCV(CondClass::UGT);
         } else {
-          // Count-up to zero: unsigned IV + 2 does not carry iff IV != -1 && IV != -2.
-          EmitAddNZCVConst(IREmit, Cand.Width, IV, 2);
+          // Count-up to zero: unsigned IV + StepN does not carry iff IV is not in [-StepN .. -1],
+          // guaranteeing IV + j*Step != 0 for all 1 <= j <= UnrollFactor (including IV == 0 wraparound).
+          EmitAddNZCVConst(IREmit, Cand.Width, IV, StepN);
           EmitCondJumpNZCV(CondClass::ULT);
         }
         return;
       }
 
-      // Distance D = (Bound - IV) for +1, or (IV - Bound) for -1.
+      // Modular distance Dist = (Bound - IV) for count-up, or (IV - Bound) for count-down.
+      // Unsigned Dist > StepN guarantees Dist != j*Step (mod 2^W) for all 1 <= j <= UnrollFactor.
       Ref Dist = nullptr;
       if (Cand.IsCountUp) {
         if (Cand.BoundIsConst) {
@@ -1466,8 +1552,8 @@ namespace {
         }
       }
 
-      EmitSubNZCVConst(IREmit, Cand.Width, Dist, 3);
-      EmitCondJumpNZCV(CondClass::UGE);
+      EmitSubNZCVConst(IREmit, Cand.Width, Dist, StepN);
+      EmitCondJumpNZCV(CondClass::UGT);
       return;
     }
 
@@ -1484,7 +1570,7 @@ namespace {
 
     // Register bound: Diff = (Bound - IV) for count-up, (IV - Bound) for count-down.
     // If Hi >= Lo (unsigned or signed), u(Diff) is the exact mathematical distance Hi - Lo in [0, 2^W - 1].
-    // `ccmp Diff, #(2*Step), #0, {hs|ge}` followed by `b.{hi|hs}` proves Hi - Lo {>|>=} 2*Step with zero wraparound.
+    // `ccmp Diff, #(UnrollFactor*Step), #0, {hs|ge}` followed by `b.{hi|hs}` proves Hi - Lo {>|>=} StepN with zero wraparound.
     Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.GPRLoadSize).Node;
     Ref Hi = Cand.IsCountUp ? Bound : IV;
     Ref Lo = Cand.IsCountUp ? IV : Bound;
@@ -1496,7 +1582,7 @@ namespace {
       (Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::SLE || Cand.RelCond == CondClass::SGT || Cand.RelCond == CondClass::SGE);
     const bool IsStrict =
       (Cand.RelCond == CondClass::ULT || Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::UGT || Cand.RelCond == CondClass::SGT);
-    EmitCondSubNZCVConst(IREmit, Cand.Width, Diff, Cand.Step * 2ULL, IsSigned ? CondClass::SGE : CondClass::UGE);
+    EmitCondSubNZCVConst(IREmit, Cand.Width, Diff, StepN, IsSigned ? CondClass::SGE : CondClass::UGE);
     EmitCondJumpNZCV(IsStrict ? CondClass::UGT : CondClass::UGE);
   }
 
@@ -1613,12 +1699,12 @@ namespace {
     IREmit->_GuestOpcode(Cand.GuestEntryOffset);
     EmitRangeCheck(IREmit, Cand, /*IsGuard=*/true, Unrolled.Node, Cand.LoopBlockNode);
 
-    // Populate Unrolled: clone loop body verbatim twice (Iter 1, Iter 2) preserving every
+    // Populate Unrolled: clone loop body verbatim UnrollFactor times preserving every
     // GuestOpcode, StoreRegister, and LoadMem/StoreMem in exact guest order, then emit backedge check.
     IREmit->SetCurrentCodeBlock(Unrolled.Node);
     IREmit->SetWriteCursor(CurrentIR.GetNode(Unrolled.first->Begin));
 
-    for (uint32_t Iter = 0; Iter < 2; ++Iter) {
+    for (uint32_t Iter = 0; Iter < Cand.UnrollFactor; ++Iter) {
       if (++CurrentRemapGen == 0) {
         std::fill(RemapGen.begin(), RemapGen.end(), 0);
         CurrentRemapGen = 1;
