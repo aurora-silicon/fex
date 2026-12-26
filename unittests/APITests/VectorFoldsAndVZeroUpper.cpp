@@ -693,4 +693,91 @@ TEST_CASE("LazyAvxHighDirtyMask - Fused StoreContextPair marks AvxHighDirtyMask"
     }
   }
 }
+
+TEST_CASE("FPRStoreForwarding - Eliminates overwritten XMM moves and VTMP1 FMA bounces") {
+  JITCompileEnv Env;
+
+  SECTION("Live-Addend vfmadd213ps overwritten before fault avoids VTMP1 bounce") {
+    // Models a hot vector FMA loop:
+    //   vsubps xmm6, xmm3, xmm4
+    //   vfmadd213ps xmm6, xmm5, xmm4  (xmm6 overwritten by vshufps before any faulting op)
+    //   vshufps xmm6, xmm6, xmm6, 0
+    //   vaddps xmm0, xmm6, xmm4       (keeps xmm4 live)
+    //   ud2
+    const auto Lines = Env.CompileBytes({
+      0xc5, 0xe0, 0x5c, 0xf4,       // vsubps xmm6, xmm3, xmm4
+      0xc4, 0xe2, 0x51, 0xa8, 0xf4, // vfmadd213ps xmm6, xmm5, xmm4
+      0xc5, 0xc8, 0xc6, 0xf6, 0x00, // vshufps xmm6, xmm6, xmm6, 0
+      0xc5, 0xc8, 0x58, 0xc4,       // vaddps xmm0, xmm6, xmm4
+      0x0f, 0x0b,                   // ud2
+    });
+    // Without FPRStoreForwarding + ChooseReg non-aliasing, fmla bounces through VTMP1 (v0 on Linux, v16 on ARM64EC).
+    CHECK(CountContaining(Lines, "fmla v0.") == 0);
+    CHECK(CountContaining(Lines, "fmla v16.") == 0);
+    CHECK(CountContaining(Lines, "fmla ") == 1);
+  }
+
+  SECTION("Faulting memory op between stores preserves StoreRegister barrier") {
+    // vmovaps xmm6, xmm1; vmovups xmm2, [rax]; vaddps xmm6, xmm6, xmm2; ud2
+    // The faulting load at [rax] must preserve xmm6 (v22 on Linux, v6 on ARM64EC) before the load.
+    const auto Lines = Env.CompileBytes({
+      0xc5, 0xf8, 0x28, 0xf1, // vmovaps xmm6, xmm1
+      0xc5, 0xf8, 0x10, 0x10, // vmovups xmm2, [rax]
+      0xc5, 0xc8, 0x58, 0xf2, // vaddps xmm6, xmm6, xmm2
+      0x0f, 0x0b,             // ud2
+    });
+    CHECK(CountContaining(Lines, "mov v22.16b, v17.16b") + CountContaining(Lines, "mov v6.16b, v1.16b") == 1);
+  }
+}
+
+TEST_CASE("FPRStoreForwarding - Functional execution preserves exact XMM values across copies and FMAs") {
+  AvxHighExecEnv Env;
+  auto* Frame = Env.Thread->CurrentFrame;
+
+  auto SetXmmF32x4 = [&](size_t Idx, float a, float b, float c, float d) {
+    float V[4] = {a, b, c, d};
+    std::memcpy(Frame->State.xmm.sse.data[Idx], V, sizeof(V));
+  };
+  auto GetXmmF32 = [&](size_t Idx, size_t Lane) -> float {
+    float V[4] {};
+    std::memcpy(V, Frame->State.xmm.sse.data[Idx], sizeof(V));
+    return V[Lane];
+  };
+
+  // Exercises vmovaps -> vfmadd231ss + swap-like overwrite (xmm5 = xmm7; xmm7 = xmm10*xmm0; xmm5 -= xmm10*xmm4; xmm7 = ...),
+  // plus vector vfmadd213ps with live Addend (xmm4) and overwritten destination (xmm6).
+  SetXmmF32x4(0, 2.0f, 0.0f, 0.0f, 0.0f);
+  SetXmmF32x4(1, 3.0f, 1.0f, 2.0f, 3.0f);
+  SetXmmF32x4(3, 10.0f, 20.0f, 30.0f, 40.0f);
+  SetXmmF32x4(4, 1.5f, 2.5f, 3.5f, 4.5f);
+  SetXmmF32x4(5, 5.0f, 6.0f, 7.0f, 8.0f);
+  SetXmmF32x4(7, 9.0f, 11.0f, 12.0f, 13.0f);
+  SetXmmF32x4(9, 4.0f, 0.0f, 0.0f, 0.0f);
+
+  Env.RunGuest({
+    0xc5, 0x78, 0x28, 0xd5,       // vmovaps xmm10, xmm5
+    0xc4, 0x62, 0x31, 0xb9, 0xd1, // vfmadd231ss xmm10, xmm9, xmm1  -> xmm10[0] = 4*3 + 5 = 17, [1..3] = 6,7,8
+    0xc5, 0xf8, 0x28, 0xef,       // vmovaps xmm5, xmm7             -> old xmm7 = (9,11,12,13)
+    0xc5, 0xaa, 0x59, 0xf8,       // vmulss xmm7, xmm10, xmm0       -> xmm7[0] = 17*2 = 34, [1..3] = 6,7,8
+    0xc4, 0xe2, 0x29, 0xbd, 0xec, // vfnmadd231ss xmm5, xmm10, xmm4 -> xmm5[0] = -17*1.5 + 9 = -16.5, [1..3] = 11,12,13
+    0xc5, 0xe0, 0x5c, 0xf4,       // vsubps xmm6, xmm3, xmm4        -> (8.5, 17.5, 26.5, 35.5)
+    0xc4, 0xe2, 0x51, 0xa8, 0xf4, // vfmadd213ps xmm6, xmm5, xmm4   -> xmm6 = xmm5 * xmm6 + xmm4
+    0xc5, 0xc8, 0xc6, 0xf6, 0x00, // vshufps xmm6, xmm6, xmm6, 0    -> broadcast lane 0 of xmm6
+    0xc5, 0xc8, 0x58, 0xc4,       // vaddps xmm0, xmm6, xmm4        -> lane0 + xmm4
+    0xc3,                         // ret
+  });
+
+  CHECK(GetXmmF32(10, 0) == 17.0f);
+  CHECK(GetXmmF32(10, 1) == 6.0f);
+  CHECK(GetXmmF32(10, 2) == 7.0f);
+  CHECK(GetXmmF32(10, 3) == 8.0f);
+  CHECK(GetXmmF32(7, 0) == 34.0f);
+  CHECK(GetXmmF32(5, 0) == -16.5f);
+  CHECK(GetXmmF32(5, 1) == 11.0f);
+  const float ExpectedLane0 = (-16.5f) * 8.5f + 1.5f;
+  CHECK(GetXmmF32(6, 0) == ExpectedLane0);
+  CHECK(GetXmmF32(6, 3) == ExpectedLane0);
+  CHECK(GetXmmF32(0, 0) == ExpectedLane0 + 1.5f);
+  CHECK(GetXmmF32(0, 1) == ExpectedLane0 + 2.5f);
+}
 #endif

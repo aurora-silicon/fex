@@ -70,6 +70,7 @@ set(SRCS
   Interface/IR/Passes/AVXHighPromotion.cpp
   Interface/IR/Passes/AvxHighDirtyMaskPass.cpp
   Interface/IR/Passes/ConstPropAndDeadStorePass.cpp
+  Interface/IR/Passes/FPRStoreForwardingPass.cpp
   Interface/IR/Passes/IRDumperPass.cpp
   Interface/IR/Passes/IRValidation.cpp
   Interface/IR/Passes/LocalMemoryForwarding.cpp

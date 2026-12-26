@@ -169,6 +169,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
       InsertPass(CreateAvxHighDirtyMaskPass())->Requirements = Pass::ReqNonEmpty | Pass::ReqHasAVXHigh;
     }
     InsertPass(CreateConstPropAndDeadStorePass(ctx->HostFeatures.SupportsAPFLG))->SkipIfQuick = true;
+    InsertPass(CreateFPRStoreForwardingPass());
   }
 
   RAPass = static_cast<RegisterAllocationPass*>(InsertPass(
