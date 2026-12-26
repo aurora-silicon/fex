@@ -3295,17 +3295,25 @@ DEF_OP(VInsElement) {
       msr(ARMEmitter::SystemRegister::NZCV, TMP1);
     }
   } else {
-    if (ElementSize == IR::OpSize::i64Bit && Dst != Reg) {
-      if (DestIdx == 1 && SrcIdx == 0) {
-        zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), Reg.Q(), SrcVector.Q());
-        return;
-      }
-      if (DestIdx == 0 && SrcIdx == 1) {
-        zip2(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), SrcVector.Q(), Reg.Q());
-        return;
-      }
-      if (Dst == SrcVector) {
-        ins(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), DestIdx ^ 1, Reg.Q(), DestIdx ^ 1);
+    if (OpSize == IR::OpSize::i128Bit && Dst != Reg) {
+      if (ElementSize == IR::OpSize::i64Bit) {
+        if (DestIdx == 1 && SrcIdx == 0) {
+          zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), Reg.Q(), SrcVector.Q());
+          return;
+        }
+        if (DestIdx == 0 && SrcIdx == 1) {
+          zip2(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), SrcVector.Q(), Reg.Q());
+          return;
+        }
+        if (Dst == SrcVector && DestIdx == SrcIdx) {
+          ins(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), DestIdx ^ 1, Reg.Q(), DestIdx ^ 1);
+          return;
+        }
+      } else if (ElementSize == IR::OpSize::i32Bit && Dst == SrcVector && DestIdx == SrcIdx) {
+        // Dst already holds the selected 32-bit element; copy the other 64-bit half and sibling lane from Reg.
+        const uint32_t OtherHalf = DestIdx < 2 ? 1 : 0;
+        ins(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), OtherHalf, Reg.Q(), OtherHalf);
+        ins(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), DestIdx ^ 1, Reg.Q(), DestIdx ^ 1);
         return;
       }
     }
@@ -4593,6 +4601,27 @@ DEF_OP(VUABDL) {
     zip1(SubRegSize, Dst.Z(), VTMP1.Z(), VTMP2.Z());
   } else {
     uabdl(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
+  }
+}
+
+DEF_OP(VUABAL) {
+  const auto Op = IROp->C<IR::IROp_VUABAL>();
+  const auto SubRegSize = ConvertSubRegSize248(IROp);
+
+  const auto Dst = GetVReg(Node);
+  const auto Acc = GetVReg(Op->Acc);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+
+  if (Dst == Acc) {
+    uabal(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
+  } else if (Dst != Vector1 && Dst != Vector2) {
+    mov(Dst.Q(), Acc.Q());
+    uabal(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
+  } else {
+    mov(VTMP1.Q(), Acc.Q());
+    uabal(SubRegSize, VTMP1.D(), Vector1.D(), Vector2.D());
+    mov(Dst.Q(), VTMP1.Q());
   }
 }
 

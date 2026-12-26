@@ -1806,7 +1806,7 @@
     },
     "vpdpbusd xmm0, xmm1, xmm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "Map 2 0b01 0x50 128-bit",
         "vpdpbusd xmm0, xmm1, xmm2",
@@ -1824,15 +1824,14 @@
         "uxtl v4.8h, v3.8b",
         "sxtl2 v3.8h, v3.16b",
         "mul v3.8h, v4.8h, v3.8h",
-        "saddlp v2.4s, v2.8h",
-        "sadalp v2.4s, v3.8h",
-        "add v16.4s, v16.4s, v2.4s",
+        "sadalp v16.4s, v2.8h",
+        "sadalp v16.4s, v3.8h",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vpdpbusd ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 25,
+      "ExpectedInstructionCount": 23,
       "Comment": [
         "Map 2 0b01 0x50 256-bit",
         "vpdpbusd ymm0, ymm1, ymm2",
@@ -1852,9 +1851,8 @@
         "uxtl v7.8h, v6.8b",
         "sxtl2 v6.8h, v6.16b",
         "mul v6.8h, v7.8h, v6.8h",
-        "saddlp v5.4s, v5.8h",
-        "sadalp v5.4s, v6.8h",
-        "add v16.4s, v16.4s, v5.4s",
+        "sadalp v16.4s, v5.8h",
+        "sadalp v16.4s, v6.8h",
         "uzp1 v5.8h, v3.8h, v4.8h",
         "uxtl v6.8h, v5.8b",
         "sxtl2 v5.8h, v5.16b",
@@ -1863,9 +1861,8 @@
         "uxtl v4.8h, v3.8b",
         "sxtl2 v3.8h, v3.16b",
         "mul v3.8h, v4.8h, v3.8h",
-        "saddlp v4.4s, v5.8h",
-        "sadalp v4.4s, v3.8h",
-        "add v2.4s, v2.4s, v4.4s",
+        "sadalp v2.4s, v5.8h",
+        "sadalp v2.4s, v3.8h",
         "str q2, [x28, #192]"
       ]
     },
