@@ -4249,10 +4249,21 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
                      (DecodeInst->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) == 0 &&
                      (LastFieldReadSize == 1 || LastFieldReadSize == 4) &&
                      Info->OpcodeDispatcher.OpDispatch != &IR::OpDispatchBuilder::NOPOp) {
+            constexpr uint16_t Group2D2RCLIdx =
+              ((X86Tables::TYPE_GROUP_2 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xD2) << 3) | 2;
+            constexpr uint16_t Group2D2RCRIdx = Group2D2RCLIdx + 1;
+            constexpr uint16_t Group2D3RCLIdx =
+              ((X86Tables::TYPE_GROUP_2 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xD3) << 3) | 2;
+            constexpr uint16_t Group2D3RCRIdx = Group2D3RCLIdx + 1;
+            // RCL/RCR by CL emit their rotate body in a new IR block via Calculate_ShiftVariable(),
+            // so a live displacement loaded before ValidateCode cannot stay live across blocks.
+            const bool IsSplitBlockShift =
+              Info == &X86Tables::PrimaryInstGroupOps[Group2D2RCLIdx] || Info == &X86Tables::PrimaryInstGroupOps[Group2D2RCRIdx] ||
+              Info == &X86Tables::PrimaryInstGroupOps[Group2D3RCLIdx] || Info == &X86Tables::PrimaryInstGroupOps[Group2D3RCRIdx];
             const bool InLegacyDispTable =
               (Info >= X86Tables::BaseOps.data() && Info < X86Tables::BaseOps.data() + X86Tables::BaseOps.size()) ||
               (Info >= X86Tables::PrimaryInstGroupOps.data() &&
-               Info < X86Tables::PrimaryInstGroupOps.data() + X86Tables::PrimaryInstGroupOps.size()) ||
+               Info < X86Tables::PrimaryInstGroupOps.data() + X86Tables::PrimaryInstGroupOps.size() && !IsSplitBlockShift) ||
               (Info >= X86Tables::SecondBaseOps.data() && Info < X86Tables::SecondBaseOps.data() + X86Tables::SecondBaseOps.size());
             if (InLegacyDispTable) {
               bool HasAnyLiteral = IsLiveSMCLiteral(DecodeInst->Dest);

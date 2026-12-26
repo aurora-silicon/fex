@@ -2247,4 +2247,264 @@ TEST_CASE("InlineSMCChecks - LiveSMCDisp covers RIP-relative JMP/CALL/LEA/MOV, G
     CHECK(Env.Find(Env.RIP(StubDisp8)) != PreOpcodeHost);
   }
 }
+
+TEST_CASE("InlineSMCChecks - RCL/RCR by CL on memory operands stay static and compile cleanly when displacements mutate") {
+  LiveSMCExecEnv Env;
+  auto* DataBase = Env.Mem + LiveSMCExecEnv::CodePages * LiveSMCExecEnv::PageSize;
+  uint8_t* Buf = DataBase + 0x400; // Room for negative and positive displacements around Buf.
+
+  const auto ExpectedRotateCarry = [](uint64_t Val, uint8_t WidthBits, uint8_t CountByte, bool IsRight, bool CFIn) -> std::pair<uint64_t, bool> {
+    const uint64_t Mask = WidthBits == 64 ? ~0ULL : ((1ULL << WidthBits) - 1ULL);
+    Val &= Mask;
+    const uint32_t CountMask = WidthBits == 64 ? 0x3FU : 0x1FU;
+    const uint32_t Eff = (CountByte & CountMask) % (WidthBits + 1U);
+    bool CF = CFIn;
+    for (uint32_t i = 0; i < Eff; ++i) {
+      if (IsRight) {
+        const bool NewCF = (Val & 1ULL) != 0;
+        Val = (Val >> 1) | (static_cast<uint64_t>(CF ? 1ULL : 0ULL) << (WidthBits - 1U));
+        CF = NewCF;
+      } else {
+        const bool NewCF = ((Val >> (WidthBits - 1U)) & 1ULL) != 0;
+        Val = ((Val << 1) | (CF ? 1ULL : 0ULL)) & Mask;
+        CF = NewCF;
+      }
+    }
+    return {Val, CF};
+  };
+
+  struct Case {
+    const char* Name;
+    std::vector<uint8_t> Inst;
+    size_t DispOffset;
+    uint8_t DispWidth;
+    uint8_t WidthBits;
+    bool IsRight;
+    bool UsesSIB;
+    bool IsRIPRel;
+  };
+
+  const auto RunCases = [&](const std::vector<Case>& Cases) {
+    constexpr std::array<int32_t, 5> Disps8 {0, 8, -8, 16, 24};
+    constexpr std::array<int32_t, 5> Disps32 {0, 0x180, -0x180, 0x100, 0x200};
+    constexpr std::array<uint8_t, 5> Counts {1, 3, 5, 0, 11};
+    constexpr std::array<uint64_t, 5> Seeds {
+      0x1234'5678'9ABC'DEF1ULL, 0xFEDC'BA98'7654'3210ULL, 0x8000'0001'8000'0001ULL, 0x55AA'33CC'0F0F'F0F0ULL, 0x0123'4567'89AB'CDEFULL,
+    };
+
+    for (size_t CaseIdx = 0; CaseIdx < Cases.size(); ++CaseIdx) {
+      const auto& C = Cases[CaseIdx];
+      CAPTURE(C.Name);
+      const size_t Off = 0x100 + CaseIdx * 0x40;
+
+      // Emit: bt rsi, 0 (48 0F BA E6 00); <RCL/RCR>; pushfq; pop rdx; ret
+      constexpr std::array<uint8_t, 5> Prefix {0x48, 0x0F, 0xBA, 0xE6, 0x00};
+      constexpr std::array<uint8_t, 3> Suffix {0x9C, 0x5A, 0xC3};
+      std::memcpy(Env.Mem + Off, Prefix.data(), Prefix.size());
+      std::memcpy(Env.Mem + Off + Prefix.size(), C.Inst.data(), C.Inst.size());
+      std::memcpy(Env.Mem + Off + Prefix.size() + C.Inst.size(), Suffix.data(), Suffix.size());
+
+      const size_t DispPos = Off + Prefix.size() + C.DispOffset;
+      const uint64_t InstNextRIP = Env.RIP(Off + Prefix.size() + C.Inst.size());
+
+      auto RunIteration = [&](size_t i) {
+        const int32_t Disp = C.DispWidth == 4 ? Disps32[i] : Disps8[i];
+        const int32_t RelDisp = C.IsRIPRel ? static_cast<int32_t>(reinterpret_cast<int64_t>(Buf + Disp) - static_cast<int64_t>(InstNextRIP)) : Disp;
+        if (C.DispWidth == 1) {
+          Env.Mem[DispPos] = static_cast<uint8_t>(static_cast<int8_t>(RelDisp));
+        } else {
+          Env.WriteI32(DispPos, RelDisp);
+        }
+
+        const uint8_t CL = Counts[i];
+        const bool CFIn = (i & 1U) != 0;
+        uint8_t* TargetPtr = C.IsRIPRel ? (Buf + Disp) : (Buf + (C.UsesSIB ? static_cast<ptrdiff_t>(CL) * 8 : 0) + Disp);
+
+        const uint64_t Seed = Seeds[i];
+        const uint8_t WidthBytes = C.WidthBits / 8;
+        std::memcpy(TargetPtr, &Seed, WidthBytes);
+
+        auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+        Regs[FEXCore::X86State::REG_RBX] = reinterpret_cast<uint64_t>(Buf);
+        Regs[FEXCore::X86State::REG_RCX] = CL;
+        Regs[FEXCore::X86State::REG_RSI] = CFIn ? 1ULL : 0ULL;
+        Regs[FEXCore::X86State::REG_RDX] = 0;
+
+        Env.RunAt(Off);
+
+        uint64_t Actual = 0;
+        std::memcpy(&Actual, TargetPtr, WidthBytes);
+        const auto [ExpectedVal, ExpectedCF] = ExpectedRotateCarry(Seed, C.WidthBits, CL, C.IsRight, CFIn);
+        CHECK(Actual == ExpectedVal);
+        CHECK((Regs[FEXCore::X86State::REG_RDX] & 1ULL) == (ExpectedCF ? 1ULL : 0ULL));
+      };
+
+      // 1) Mutate displacement repeatedly without MarkHot: RIP becomes hot-mutated naturally,
+      //    yet RCL/RCR by CL must stay static and never crash in ConstrainedRAPass.
+      for (size_t i = 0; i < Counts.size(); ++i) {
+        RunIteration(i);
+      }
+      CHECK(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(Off)));
+
+      // 2) Even if the RIP is already marked hot (e.g. another live instruction in the same block),
+      //    GenerateIR must not mark RCL/RCR by CL as live, and compiling + executing must succeed.
+      Env.MarkHot(Off);
+      Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, Env.RIP(Off), 0);
+      auto IRRes = Env.Impl()->GenerateIR(Env.Thread, Env.RIP(Off), false, 0);
+      REQUIRE(IRRes.IRView.has_value());
+      CHECK_FALSE(IRRes.HasLiveSMCCandidate);
+      CHECK_FALSE(IRRes.UsedLiveSMC);
+      Env.Thread->OpDispatcher->DelayedDisownBuffer();
+
+      // Force a fresh compile at the now-hot RIP and execute again.
+      Env.SyscallHandler.InvalidateGuestCodeRange(Env.Thread, Env.RIP(Off) & FEXCore::Utils::FEX_PAGE_MASK, LiveSMCExecEnv::PageSize);
+      Env.MarkHot(Off);
+      RunIteration(1);
+      RunIteration(4);
+    }
+  };
+
+  SECTION("D2 /2") {
+    RunCases({
+      {"D2 /2 disp8 [rbx+disp8]", {0xD2, 0x53, 0x00}, 2, 1, 8, false, false, false},
+      {"D2 /2 SIB disp8 [rbx+rcx*8+disp8]", {0xD2, 0x54, 0xCB, 0x00}, 3, 1, 8, false, true, false},
+      {"D2 /2 disp32 [rbx+disp32]", {0xD2, 0x93, 0, 0, 0, 0}, 2, 4, 8, false, false, false},
+    });
+  }
+
+  SECTION("D2 /3") {
+    RunCases({
+      {"D2 /3 disp8 [rbx+disp8]", {0xD2, 0x5B, 0x00}, 2, 1, 8, true, false, false},
+      {"D2 /3 SIB disp8 [rbx+rcx*8+disp8]", {0xD2, 0x5C, 0xCB, 0x00}, 3, 1, 8, true, true, false},
+      {"D2 /3 SIB disp32 [rbx+rcx*8+disp32]", {0xD2, 0x9C, 0xCB, 0, 0, 0, 0}, 3, 4, 8, true, true, false},
+    });
+  }
+
+  SECTION("D3 /2") {
+    RunCases({
+      {"D3 /2 disp8 [rbx+disp8] (d3 53 00)", {0xD3, 0x53, 0x00}, 2, 1, 32, false, false, false},
+      {"D3 /2 SIB disp8 [rbx+rcx*8+disp8]", {0xD3, 0x54, 0xCB, 0x00}, 3, 1, 32, false, true, false},
+      {"D3 /2 disp32 [rbx+disp32]", {0xD3, 0x93, 0, 0, 0, 0}, 2, 4, 32, false, false, false},
+      {"REX.W D3 /2 disp32 [rbx+disp32]", {0x48, 0xD3, 0x93, 0, 0, 0, 0}, 3, 4, 64, false, false, false},
+    });
+  }
+
+  SECTION("D3 /3") {
+    RunCases({
+      {"D3 /3 SIB disp8 [rbx+rcx*8+disp8] (d3 5c cb 00)", {0xD3, 0x5C, 0xCB, 0x00}, 3, 1, 32, true, true, false},
+      {"D3 /3 disp8 [rbx+disp8]", {0xD3, 0x5B, 0x00}, 2, 1, 32, true, false, false},
+      {"D3 /3 SIB disp32 [rbx+rcx*8+disp32]", {0xD3, 0x9C, 0xCB, 0, 0, 0, 0}, 3, 4, 32, true, true, false},
+      {"REX.W D3 /3 RIP disp32 [rip+disp32]", {0x48, 0xD3, 0x1D, 0, 0, 0, 0}, 3, 4, 64, true, false, true},
+    });
+  }
+
+  // Direct standalone reproducers from review at block entry: d3 5c cb 00 and d3 53 00.
+  SECTION("standalone d3 5c cb 00 and d3 53 00") {
+    constexpr size_t OffCaller = 0x4E0;
+    // bt rsi, 0; call r8; pushfq; pop rdx; ret
+    Env.WriteBytes(OffCaller, {0x48, 0x0F, 0xBA, 0xE6, 0x00, 0x41, 0xFF, 0xD0, 0x9C, 0x5A, 0xC3});
+
+    constexpr size_t OffRcr = 0x500;
+    Env.WriteBytes(OffRcr, {0xD3, 0x5C, 0xCB, 0x00, 0xC3}); // rcr dword [rbx+rcx*8+disp8], cl; ret
+    for (size_t i = 0; i < 4; ++i) {
+      const int8_t D = static_cast<int8_t>(i * 4);
+      Env.Mem[OffRcr + 3] = static_cast<uint8_t>(D);
+      uint32_t* Slot = reinterpret_cast<uint32_t*>(Buf + 2 * 8 + D);
+      const uint32_t Seed = 0x12345678U + static_cast<uint32_t>(i);
+      *Slot = Seed;
+      auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+      Regs[FEXCore::X86State::REG_RBX] = reinterpret_cast<uint64_t>(Buf);
+      Regs[FEXCore::X86State::REG_RCX] = 2;
+      Regs[FEXCore::X86State::REG_RSI] = 1;
+      Regs[FEXCore::X86State::REG_RDX] = 0;
+      Regs[FEXCore::X86State::REG_R8] = Env.RIP(OffRcr);
+      Env.RunAt(OffCaller);
+      const auto [ExpectedVal, ExpectedCF] = ExpectedRotateCarry(Seed, 32, 2, true, true);
+      CHECK(*Slot == static_cast<uint32_t>(ExpectedVal));
+      CHECK((Regs[FEXCore::X86State::REG_RDX] & 1ULL) == (ExpectedCF ? 1ULL : 0ULL));
+    }
+    CHECK(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(OffRcr)));
+    Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, Env.RIP(OffRcr), 0);
+    auto RcrIR = Env.Impl()->GenerateIR(Env.Thread, Env.RIP(OffRcr), false, 0);
+    REQUIRE(RcrIR.IRView.has_value());
+    CHECK_FALSE(RcrIR.HasLiveSMCCandidate);
+    CHECK_FALSE(RcrIR.UsedLiveSMC);
+    Env.Thread->OpDispatcher->DelayedDisownBuffer();
+
+    constexpr size_t OffRcl = 0x520;
+    Env.WriteBytes(OffRcl, {0xD3, 0x53, 0x00, 0xC3}); // rcl dword [rbx+disp8], cl; ret
+    for (size_t i = 0; i < 4; ++i) {
+      const int8_t D = static_cast<int8_t>(i * 4);
+      Env.Mem[OffRcl + 2] = static_cast<uint8_t>(D);
+      uint32_t* Slot = reinterpret_cast<uint32_t*>(Buf + D);
+      const uint32_t Seed = 0x87654321U + static_cast<uint32_t>(i);
+      *Slot = Seed;
+      auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+      Regs[FEXCore::X86State::REG_RBX] = reinterpret_cast<uint64_t>(Buf);
+      Regs[FEXCore::X86State::REG_RCX] = 3;
+      Regs[FEXCore::X86State::REG_RSI] = 1;
+      Regs[FEXCore::X86State::REG_RDX] = 0;
+      Regs[FEXCore::X86State::REG_R8] = Env.RIP(OffRcl);
+      Env.RunAt(OffCaller);
+      const auto [ExpectedVal, ExpectedCF] = ExpectedRotateCarry(Seed, 32, 3, false, true);
+      CHECK(*Slot == static_cast<uint32_t>(ExpectedVal));
+      CHECK((Regs[FEXCore::X86State::REG_RDX] & 1ULL) == (ExpectedCF ? 1ULL : 0ULL));
+    }
+    CHECK(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(Env.RIP(OffRcl)));
+    Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, Env.RIP(OffRcl), 0);
+    auto RclIR = Env.Impl()->GenerateIR(Env.Thread, Env.RIP(OffRcl), false, 0);
+    REQUIRE(RclIR.IRView.has_value());
+    CHECK_FALSE(RclIR.HasLiveSMCCandidate);
+    CHECK_FALSE(RclIR.UsedLiveSMC);
+    Env.Thread->OpDispatcher->DelayedDisownBuffer();
+  }
+
+  // Mixed hot block: live-SMC add eax, imm8 followed by static rcr dword [rbx+rcx*8+disp8], cl.
+  SECTION("mixed hot block") {
+    constexpr size_t OffMix = 0x540;
+    // add eax, imm8 (83 C0 01); bt rsi, 0 (48 0F BA E6 00); rcr dword [rbx+rcx*8+4], cl (D3 5C CB 04); pushfq; pop rdx; ret
+    Env.WriteBytes(OffMix, {0x83, 0xC0, 0x01, 0x48, 0x0F, 0xBA, 0xE6, 0x00, 0xD3, 0x5C, 0xCB, 0x04, 0x9C, 0x5A, 0xC3});
+    Env.MarkHot(OffMix);
+
+    uint32_t* Slot = reinterpret_cast<uint32_t*>(Buf + 3 * 8 + 4);
+    *Slot = 0xCAFEBABEU;
+    auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+    Regs[FEXCore::X86State::REG_RAX] = 10;
+    Regs[FEXCore::X86State::REG_RBX] = reinterpret_cast<uint64_t>(Buf);
+    Regs[FEXCore::X86State::REG_RCX] = 3;
+    Regs[FEXCore::X86State::REG_RSI] = 1;
+    Env.RunAt(OffMix);
+    const uintptr_t MixHost = Env.Find(Env.RIP(OffMix));
+    REQUIRE(MixHost != 0);
+    CHECK(Regs[FEXCore::X86State::REG_RAX] == 11);
+    const auto [Exp1, ExpCF1] = ExpectedRotateCarry(0xCAFEBABEU, 32, 3, true, true);
+    CHECK(*Slot == static_cast<uint32_t>(Exp1));
+    CHECK((Regs[FEXCore::X86State::REG_RDX] & 1ULL) == (ExpCF1 ? 1ULL : 0ULL));
+
+    // Mutate only the live imm8 of `add eax, imm8`: reuses MixHost with zero invalidation.
+    Env.Mem[OffMix + 2] = 0x07;
+    *Slot = 0x13579BDFU;
+    Regs[FEXCore::X86State::REG_RAX] = 20;
+    Regs[FEXCore::X86State::REG_RSI] = 0;
+    Env.RunAt(OffMix);
+    CHECK(Env.Find(Env.RIP(OffMix)) == MixHost);
+    CHECK(Regs[FEXCore::X86State::REG_RAX] == 27);
+    const auto [Exp2, ExpCF2] = ExpectedRotateCarry(0x13579BDFU, 32, 3, true, false);
+    CHECK(*Slot == static_cast<uint32_t>(Exp2));
+    CHECK((Regs[FEXCore::X86State::REG_RDX] & 1ULL) == (ExpCF2 ? 1ULL : 0ULL));
+
+    // Mutate the static RCR disp8 (4 -> 8): triggers validation failure and clean recompile.
+    Env.Mem[OffMix + 11] = 0x08;
+    uint32_t* Slot2 = reinterpret_cast<uint32_t*>(Buf + 3 * 8 + 8);
+    *Slot2 = 0x2468ACE0U;
+    Regs[FEXCore::X86State::REG_RAX] = 30;
+    Regs[FEXCore::X86State::REG_RSI] = 1;
+    Env.RunAt(OffMix);
+    CHECK(Env.Find(Env.RIP(OffMix)) != MixHost);
+    CHECK(Regs[FEXCore::X86State::REG_RAX] == 37);
+    const auto [Exp3, ExpCF3] = ExpectedRotateCarry(0x2468ACE0U, 32, 3, true, true);
+    CHECK(*Slot2 == static_cast<uint32_t>(Exp3));
+    CHECK((Regs[FEXCore::X86State::REG_RDX] & 1ULL) == (ExpCF3 ? 1ULL : 0ULL));
+  }
+}
 #endif
