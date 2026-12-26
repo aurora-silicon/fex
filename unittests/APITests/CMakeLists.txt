@@ -82,6 +82,7 @@ set(TESTS
   TPauseAndHBC
   TwoSteps
   VectorMemPair
+  VectorOpsConstCmpExtr
   WildcardMatcher
   WinSyncPrimitives
   Wow64ExceptionDispatch
@@ -240,6 +241,7 @@ target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/S
 target_include_directories(TPauseAndHBC PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TwoSteps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(VectorOpsConstCmpExtr PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(WinSyncPrimitives PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(Wow64ExceptionDispatch PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -293,6 +295,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(SwitchJumpTable PRIVATE vixl::vixl)
   target_link_libraries(TinyLeafInline PRIVATE vixl::vixl)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
+  target_link_libraries(VectorOpsConstCmpExtr PRIVATE vixl::vixl)
   target_link_libraries(X87CompareOpt PRIVATE vixl::vixl)
   target_link_libraries(X87F80FastHandlers PRIVATE vixl::vixl)
   target_link_libraries(X87StackOptCrossBlock PRIVATE vixl::vixl)
@@ -341,6 +344,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(StringCryptoArm64 PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(SwitchJumpTable PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(TinyLeafInline PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(VectorOpsConstCmpExtr PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(X87CompareOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(X87F80FastHandlers PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(X87StackOptCrossBlock PRIVATE VIXL_SIMULATOR=1)

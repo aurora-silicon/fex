@@ -2930,10 +2930,15 @@ void OpDispatchBuilder::PSRLDQ(OpcodeArgs) {
   const auto Size = OpSizeFromDst(Op);
 
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
-  Ref Result = LoadZeroVector(Size);
+  Ref Result {};
 
-  if (Shift < IR::OpSizeToSize(Size)) {
-    Result = _VExtr(Size, OpSize::i8Bit, Result, Dest, Shift);
+  if (Size == OpSize::i128Bit && (Shift == 8 || Shift == 12 || Shift == 14 || Shift == 15)) {
+    Result = _VExtr(Size, OpSize::i8Bit, Dest, Dest, 16 + Shift);
+  } else {
+    Result = LoadZeroVector(Size);
+    if (Shift < IR::OpSizeToSize(Size)) {
+      Result = _VExtr(Size, OpSize::i8Bit, Result, Dest, Shift);
+    }
   }
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -2953,13 +2958,17 @@ void OpDispatchBuilder::VPSRLDQOp(OpcodeArgs) {
       Result = Src;
     }
   } else {
-    Result = LoadZeroVector(DstSize);
-
     if (Is128Bit) {
-      if (Shift < IR::OpSizeToSize(DstSize)) {
-        Result = _VExtr(DstSize, OpSize::i8Bit, Result, Src, Shift);
+      if (Shift == 8 || Shift == 12 || Shift == 14 || Shift == 15) {
+        Result = _VExtr(DstSize, OpSize::i8Bit, Src, Src, 16 + Shift);
+      } else {
+        Result = LoadZeroVector(DstSize);
+        if (Shift < IR::OpSizeToSize(DstSize)) {
+          Result = _VExtr(DstSize, OpSize::i8Bit, Result, Src, Shift);
+        }
       }
     } else {
+      Result = LoadZeroVector(DstSize);
       if (Shift < Core::CPUState::XMM_SSE_REG_SIZE) {
         Ref ResultBottom = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Result, Src, Shift);
         Ref ResultTop = _VExtr(DstSize, OpSize::i8Bit, Result, Src, 16 + Shift);

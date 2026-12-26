@@ -884,6 +884,7 @@ DEF_OP(VFCMPScalarInsert) {
   const auto Is256Bit = IROp->Size == IR::OpSize::i256Bit;
   const auto IsScalar = IROp->Size == ElementSize;
   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
+  LOGMAN_THROW_A_FMT(Is256Bit || !ZeroUpperBits, "128-bit operation doesn't support ZeroUpperBits in {}", __func__);
 
   auto ScalarEmitEQ = [this, SubRegSize](ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src1, ARMEmitter::VRegister Src2) {
     switch (SubRegSize.Scalar) {
@@ -1054,11 +1055,46 @@ DEF_OP(VFCMPScalarInsert) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
-  // EQ/LT/LE emit a single scalar FCMEQ/FCMGT/FCMGE with Src1 as Vm, which copies upper bits
-  // [127:esize] from Vm under FPCR.NEP == 1. UNO/NEQ/ORD compute into VTMP1/VTMP2 and insert.
-  const bool HardwareMergesUpper = Op->Op == IR::FloatCompareOp::EQ || Op->Op == IR::FloatCompareOp::LT || Op->Op == IR::FloatCompareOp::LE;
+  // Self-compare fast paths: x is ordered with itself iff x == x (not NaN),
+  // and unordered with itself iff !(x == x).
+  const auto EffectiveOp = (Vector1 == Vector2 && Op->Op == IR::FloatCompareOp::ORD) ? IR::FloatCompareOp::EQ :
+                           (Vector1 == Vector2 && Op->Op == IR::FloatCompareOp::UNO) ? IR::FloatCompareOp::NEQ :
+                                                                                       Op->Op;
 
-  VFScalarOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, Funcs[FEXCore::ToUnderlying(Op->Op)], Dst, Vector1, Vector2, HardwareMergesUpper);
+  if (!IsScalar && ElementSize == IR::OpSize::i64Bit && Dst != Vector1 && (!Is256Bit || ZeroUpperBits)) {
+    if (EffectiveOp == IR::FloatCompareOp::NEQ) {
+      EnsureAFPActive();
+      fcmeq(SubRegSize.Scalar, Dst, Vector2, Vector1);
+      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.D(), Dst.D());
+      ins(SubRegSize.Vector, Dst.Q(), 1, Vector1.Q(), 1);
+      return;
+    }
+    if (EffectiveOp == IR::FloatCompareOp::ORD) {
+      EnsureAFPActive();
+      fcmge(SubRegSize.Scalar, VTMP1, Vector1, Vector2);
+      fcmgt(SubRegSize.Scalar, VTMP2, Vector2, Vector1);
+      orr(Dst.D(), VTMP1.D(), VTMP2.D());
+      ins(SubRegSize.Vector, Dst.Q(), 1, Vector1.Q(), 1);
+      return;
+    }
+    if (EffectiveOp == IR::FloatCompareOp::UNO) {
+      EnsureAFPActive();
+      fcmge(SubRegSize.Scalar, VTMP1, Vector1, Vector2);
+      fcmgt(SubRegSize.Scalar, VTMP2, Vector2, Vector1);
+      orr(VTMP1.D(), VTMP1.D(), VTMP2.D());
+      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.D(), VTMP1.D());
+      ins(SubRegSize.Vector, Dst.Q(), 1, Vector1.Q(), 1);
+      return;
+    }
+  }
+
+  // EQ/LT/LE (and self-ORD mapped to EQ) emit a single scalar FCMEQ/FCMGT/FCMGE with Src1 as Vm,
+  // which copies upper bits [127:esize] from Vm under FPCR.NEP == 1. UNO/NEQ/ORD compute into VTMP1/VTMP2 and insert.
+  const bool HardwareMergesUpper =
+    EffectiveOp == IR::FloatCompareOp::EQ || EffectiveOp == IR::FloatCompareOp::LT || EffectiveOp == IR::FloatCompareOp::LE;
+
+  VFScalarOperation(IROp->Size, ElementSize, Op->ZeroUpperBits, Funcs[FEXCore::ToUnderlying(EffectiveOp)], Dst, Vector1, Vector2,
+                    HardwareMergesUpper);
 }
 
 DEF_OP(VectorImm) {
@@ -1110,6 +1146,9 @@ DEF_OP(LoadNamedVectorConstant) {
   const auto OpSize = IROp->Size;
 
   const auto Dst = GetVReg(Node);
+  const bool CanUseSVEFullWidth =
+    (OpSize == IR::OpSize::i256Bit && HostSupportsSVE256) || (OpSize == IR::OpSize::i128Bit && HostSupportsSVE128 && !HostSupportsSVE256);
+
   switch (Op->Constant) {
   case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_ZERO: movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0); return;
   case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_I32:
@@ -1125,8 +1164,32 @@ DEF_OP(LoadNamedVectorConstant) {
     }
     break;
   case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_I64:
-    if ((OpSize == IR::OpSize::i256Bit && HostSupportsSVE256) || (OpSize == IR::OpSize::i128Bit && HostSupportsSVE128 && !HostSupportsSVE256)) {
+    if (CanUseSVEFullWidth) {
       dupm(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), 0x8000'0000'0000'0000ULL);
+      return;
+    }
+    break;
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_PADDSUBPS_INVERT:
+    if (CanUseSVEFullWidth) {
+      dupm(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), 0x0000'0000'8000'0000ULL);
+      return;
+    }
+    break;
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_PSUBADDPS_INVERT:
+    if (CanUseSVEFullWidth) {
+      dupm(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), 0x8000'0000'0000'0000ULL);
+      return;
+    }
+    break;
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_INCREMENTAL_U16_INDEX:
+    if (CanUseSVEFullWidth) {
+      index(ARMEmitter::SubRegSize::i16Bit, Dst.Z(), 0, 1);
+      return;
+    }
+    break;
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_INCREMENTAL_U8_INDEX:
+    if (OpSize == IR::OpSize::i128Bit && HostSupportsSVE128 && !HostSupportsSVE256) {
+      index(ARMEmitter::SubRegSize::i8Bit, Dst.Z(), 0, 1);
       return;
     }
     break;
@@ -1197,6 +1260,80 @@ DEF_OP(LoadNamedVectorIndexedConstant) {
   const auto OpSize = IROp->Size;
 
   const auto Dst = GetVReg(Node);
+
+  // Materialize 64-bit / 128-bit word-mask LUT entries (DPPS_MASK, DPPD_MASK, PBLENDW) without
+  // the 2-load pointer chase (ldr ptr + ldr q). Symmetric and low-half masks take 1 movi;
+  // asymmetric 128-bit masks take 2 pure-SIMD instructions (movi d + zip1 .16b) with 0 loads.
+  if ((OpSize == IR::OpSize::i128Bit || OpSize == IR::OpSize::i64Bit) && (Op->Index & 0xF) == 0) {
+    const uint32_t Entry = Op->Index >> 4;
+    uint8_t WordMask = 0;
+    bool HasWordMask = false;
+
+    switch (Op->Constant) {
+    case FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_DPPS_MASK:
+      if (Entry < 16) {
+        WordMask = static_cast<uint8_t>(
+          ((Entry & 0x1U) ? 0x03U : 0U) | ((Entry & 0x2U) ? 0x0CU : 0U) | ((Entry & 0x4U) ? 0x30U : 0U) | ((Entry & 0x8U) ? 0xC0U : 0U));
+        HasWordMask = true;
+      }
+      break;
+    case FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_DPPD_MASK:
+      if (Entry < 4) {
+        WordMask = static_cast<uint8_t>(((Entry & 0x1U) ? 0x0FU : 0U) | ((Entry & 0x2U) ? 0xF0U : 0U));
+        HasWordMask = true;
+      }
+      break;
+    case FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PBLENDW:
+      if (Entry < 256) {
+        WordMask = static_cast<uint8_t>(Entry);
+        HasWordMask = true;
+      }
+      break;
+    default: break;
+    }
+
+    if (HasWordMask) {
+      constexpr auto ExpandWordMask64 = [](uint8_t Nibble) -> uint64_t {
+        uint64_t Mask = 0;
+        for (size_t i = 0; i < 4; ++i) {
+          if (Nibble & (1U << i)) {
+            Mask |= 0xFFFFULL << (i * 16);
+          }
+        }
+        return Mask;
+      };
+      constexpr auto ExpandByteMask64 = [](uint8_t ByteBits) -> uint64_t {
+        uint64_t Mask = 0;
+        for (size_t i = 0; i < 8; ++i) {
+          if (ByteBits & (1U << i)) {
+            Mask |= 0xFFULL << (i * 8);
+          }
+        }
+        return Mask;
+      };
+
+      const uint8_t Lo4 = WordMask & 0xFU;
+      const uint8_t Hi4 = (WordMask >> 4) & 0xFU;
+
+      if (OpSize == IR::OpSize::i64Bit) {
+        movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), ExpandWordMask64(Lo4));
+        return;
+      }
+
+      if (Lo4 == Hi4) {
+        movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), ExpandWordMask64(Lo4));
+        return;
+      }
+      if (Hi4 == 0) {
+        movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), ExpandWordMask64(Lo4));
+        return;
+      }
+
+      movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), ExpandByteMask64(WordMask));
+      zip1(ARMEmitter::SubRegSize::i8Bit, Dst.Q(), Dst.Q(), Dst.Q());
+      return;
+    }
+  }
 
   // Load the pointer.
   ldr(TMP1, STATE_PTR_IDX(CpuStateFrame, Pointers.IndexedNamedVectorConstantPointers, Op->Constant));
@@ -3418,10 +3555,31 @@ DEF_OP(VExtr) {
         }
       } else if (OpSize == IR::OpSize::i64Bit) {
         mov(Dst.D(), LowerBits.D());
-      } else {
+      } else if (HostSupportsSVE256 || Dst != LowerBits) {
         mov(Dst.Q(), LowerBits.Q());
       }
       return;
+    }
+
+    const auto CopyFromByte = Index * IR::OpSizeToSize(ElementSize);
+    if (!Is256Bit) {
+      // Scalar element DUP copies the trailing element into lane 0 and architecturally zeroes all upper bits.
+      if (OpSize == IR::OpSize::i128Bit) {
+        switch (CopyFromByte) {
+        case 8: dup(ARMEmitter::ScalarRegSize::i64Bit, Dst, LowerBits, 1); return;
+        case 12: dup(ARMEmitter::ScalarRegSize::i32Bit, Dst, LowerBits, 3); return;
+        case 14: dup(ARMEmitter::ScalarRegSize::i16Bit, Dst, LowerBits, 7); return;
+        case 15: dup(ARMEmitter::ScalarRegSize::i8Bit, Dst, LowerBits, 15); return;
+        default: break;
+        }
+      } else if (OpSize == IR::OpSize::i64Bit) {
+        switch (CopyFromByte) {
+        case 4: dup(ARMEmitter::ScalarRegSize::i32Bit, Dst, LowerBits, 1); return;
+        case 6: dup(ARMEmitter::ScalarRegSize::i16Bit, Dst, LowerBits, 3); return;
+        case 7: dup(ARMEmitter::ScalarRegSize::i8Bit, Dst, LowerBits, 7); return;
+        default: break;
+        }
+      }
     }
 
     // Upper bits are all now zero
@@ -3430,6 +3588,19 @@ DEF_OP(VExtr) {
   }
 
   const auto CopyFromByte = Index * IR::OpSizeToSize(ElementSize);
+
+  if (CopyFromByte == 0) {
+    if (HostSupportsSVE256 && Is256Bit) {
+      if (Dst != LowerBits) {
+        mov(Dst.Z(), LowerBits.Z());
+      }
+    } else if (OpSize == IR::OpSize::i64Bit) {
+      mov(Dst.D(), LowerBits.D());
+    } else if (HostSupportsSVE256 || Dst != LowerBits) {
+      mov(Dst.Q(), LowerBits.Q());
+    }
+    return;
+  }
 
   if (HostSupportsSVE256 && Is256Bit) {
     if (Dst == LowerBits) {

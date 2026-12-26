@@ -176,29 +176,27 @@
       ]
     },
     "vcmpsd xmm0, xmm1, xmm2, 0x03": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 1 0b11 0xC2 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
         "fcmge d0, d17, d18",
         "fcmgt d1, d18, d17",
         "orr v0.8b, v0.8b, v1.8b",
-        "mvn v0.8b, v0.8b",
-        "mov v16.d[0], v0.d[0]"
+        "mvn v16.8b, v0.8b",
+        "mov v16.d[1], v17.d[1]"
       ]
     },
     "vcmpsd xmm0, xmm1, xmm2, 0x04": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b11 0xC2 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
-        "fcmeq d0, d18, d17",
-        "mvn v0.8b, v0.8b",
-        "mov v16.d[0], v0.d[0]"
+        "fcmeq d16, d18, d17",
+        "mvn v16.8b, v16.8b",
+        "mov v16.d[1], v17.d[1]"
       ]
     },
     "vcmpsd xmm0, xmm1, xmm2, 0x05": {
@@ -224,16 +222,15 @@
       ]
     },
     "vcmpsd xmm0, xmm1, xmm2, 0x07": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 1 0b11 0xC2 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
         "fcmge d0, d17, d18",
         "fcmgt d1, d18, d17",
-        "orr v0.8b, v0.8b, v1.8b",
-        "mov v16.d[0], v0.d[0]"
+        "orr v16.8b, v0.8b, v1.8b",
+        "mov v16.d[1], v17.d[1]"
       ]
     },
     "vcvtsi2ss xmm0, xmm1, eax": {
@@ -648,7 +645,7 @@
       ]
     },
     "vcmpsd xmm0, xmm1, xmm0, 0x03": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 1 0b11 0xC2 128-bit Dst == Vector2"
       ],
@@ -656,21 +653,19 @@
         "fcmge d0, d17, d16",
         "fcmgt d1, d16, d17",
         "orr v0.8b, v0.8b, v1.8b",
-        "mvn v0.8b, v0.8b",
-        "mov v16.16b, v17.16b",
-        "mov v16.d[0], v0.d[0]"
+        "mvn v16.8b, v0.8b",
+        "mov v16.d[1], v17.d[1]"
       ]
     },
     "vcmpsd xmm0, xmm1, xmm0, 0x04": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b11 0xC2 128-bit Dst == Vector2"
       ],
       "ExpectedArm64ASM": [
-        "fcmeq d0, d16, d17",
-        "mvn v0.8b, v0.8b",
-        "mov v16.16b, v17.16b",
-        "mov v16.d[0], v0.d[0]"
+        "fcmeq d16, d16, d17",
+        "mvn v16.8b, v16.8b",
+        "mov v16.d[1], v17.d[1]"
       ]
     },
     "vcmpsd xmm0, xmm1, xmm0, 0x05": {
@@ -696,16 +691,15 @@
       ]
     },
     "vcmpsd xmm0, xmm1, xmm0, 0x07": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 1 0b11 0xC2 128-bit Dst == Vector2"
       ],
       "ExpectedArm64ASM": [
         "fcmge d0, d17, d16",
         "fcmgt d1, d16, d17",
-        "orr v0.8b, v0.8b, v1.8b",
-        "mov v16.16b, v17.16b",
-        "mov v16.d[0], v0.d[0]"
+        "orr v16.8b, v0.8b, v1.8b",
+        "mov v16.d[1], v17.d[1]"
       ]
     },
     "vminps xmm0, xmm1, xmm2": {

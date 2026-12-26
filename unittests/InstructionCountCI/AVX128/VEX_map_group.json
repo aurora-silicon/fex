@@ -477,13 +477,12 @@
       ]
     },
     "vpsrldq xmm0, xmm1, 15": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Map group 14 0b011 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "ext v16.16b, v17.16b, v2.16b, #15",
+        "mov b16, v17.b[15]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -509,15 +508,14 @@
       ]
     },
     "vpsrldq ymm0, ymm1, 15": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map group 14 0b011 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "movi v3.2d, #0x0",
-        "ext v16.16b, v17.16b, v3.16b, #15",
-        "ext v2.16b, v2.16b, v3.16b, #15",
+        "mov b16, v17.b[15]",
+        "mov b2, v2.b[15]",
         "str q2, [x28, #192]"
       ]
     },

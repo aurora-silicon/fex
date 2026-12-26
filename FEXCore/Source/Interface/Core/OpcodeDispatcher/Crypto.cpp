@@ -634,7 +634,8 @@ void OpDispatchBuilder::SHA256RNDS2Op(OpcodeArgs) {
       if (KeyShift->Op == OP_VEXTR) {
         const auto* ExtrOp = KeyShift->C<IR::IROp_VExtr>();
         const auto ShiftInBytes = ExtrOp->Index * IR::OpSizeToSize(KeyShift->ElementSize);
-        IsKeyShift = ShiftInBytes == 8 && IsValueLoadRegister(ExtrOp->VectorUpper, RegClass::FPR, 0);
+        IsKeyShift = (ShiftInBytes == 8 && IsValueLoadRegister(ExtrOp->VectorUpper, RegClass::FPR, 0)) ||
+                     (ShiftInBytes == 24 && IsValueLoadRegister(ExtrOp->VectorLower, RegClass::FPR, 0));
       } else if (KeyShift->Op == OP_VDUPELEMENT && KeyShift->ElementSize == OpSize::i64Bit) {
         const auto* DupOp = KeyShift->C<IR::IROp_VDupElement>();
         IsKeyShift = DupOp->Index == 1 && IsValueLoadRegister(DupOp->Vector, RegClass::FPR, 0);

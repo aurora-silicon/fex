@@ -1158,12 +1158,11 @@
       "ExpectedArm64ASM": []
     },
     "psrldq xmm0, 15": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Type": "SSE",
       "Comment": "GROUP14 0x0F 0xC7 /3",
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "ext v16.16b, v16.16b, v2.16b, #15"
+        "mov b16, v16.b[15]"
       ]
     },
     "psrldq xmm0, 16": {

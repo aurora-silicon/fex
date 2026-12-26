@@ -1180,6 +1180,11 @@ void OpDispatchBuilder::AVX128_ShiftDoubleImm(OpcodeArgs, ShiftDirection Dir) {
   } else if (Shift >= Core::CPUState::XMM_SSE_REG_SIZE) {
     Result.Low = LoadZeroVector(OpSize::i128Bit);
     Result.High = Result.Low;
+  } else if (Right && (Shift == 8 || Shift == 12 || Shift == 14 || Shift == 15)) {
+    Result.Low = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src.Low, Src.Low, 16 + Shift);
+    if (!Is128Bit) {
+      Result.High = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src.High, Src.High, 16 + Shift);
+    }
   } else {
     Ref ZeroVector = LoadZeroVector(OpSize::i128Bit);
     RefPair Zero {ZeroVector, ZeroVector};
@@ -1931,6 +1936,9 @@ void OpDispatchBuilder::AVX128_VPALIGNR(OpcodeArgs) {
       return LowSrc;
     }
     if (Index > 16) {
+      if (Index == 24 || Index == 28 || Index == 30 || Index == 31) {
+        return _VExtr(OpSize::i128Bit, OpSize::i8Bit, LowSrc, LowSrc, Index);
+      }
       return _VExtr(OpSize::i128Bit, OpSize::i8Bit, LoadZeroVector(OpSize::i128Bit), LowSrc, Index - 16);
     }
     return _VExtr(OpSize::i128Bit, OpSize::i8Bit, LowSrc, HighSrc, Index);
