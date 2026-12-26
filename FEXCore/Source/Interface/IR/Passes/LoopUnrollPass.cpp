@@ -528,6 +528,26 @@ namespace {
     }
   }
 
+  bool IsAvxHighContextOp(const IROp_Header* IROp) {
+    constexpr uint32_t AvxHighBegin = offsetof(Core::CPUState, avx_high);
+    constexpr uint32_t AvxHighEnd = AvxHighBegin + sizeof(Core::CPUState::avx_high);
+    if (IROp->Op == OP_LOADCONTEXT) {
+      const uint32_t Off = IROp->C<IROp_LoadContext>()->Offset;
+      const uint32_t End = Off + IR::OpSizeToSize(IROp->Size);
+      return Off >= AvxHighBegin && End <= AvxHighEnd;
+    }
+    if (IROp->Op == OP_STORECONTEXT) {
+      const uint32_t Off = IROp->C<IROp_StoreContext>()->Offset;
+      const uint32_t End = Off + IR::OpSizeToSize(IROp->Size);
+      return Off >= AvxHighBegin && End <= AvxHighEnd;
+    }
+    return false;
+  }
+
+  bool MayFaultInBody(IROps Op) {
+    return IR::CanFault(Op) || Op == OP_VBROADCASTFROMMEM || Op == OP_LOADMEMX87SVEOPTPREDICATE || Op == OP_PREFETCH;
+  }
+
   uint64_t MaskToWidth(uint64_t Val, OpSize Width) {
     return Width == OpSize::i32Bit ? (Val & 0xFFFF'FFFFULL) : Val;
   }
@@ -563,6 +583,19 @@ namespace {
     uint8_t Reg = 0;
   };
 
+  struct FoldedIVInfo {
+    bool Active = false;
+    bool ReadByBody = false;
+    bool IsCountUp = false;
+    OpSize UpdWidth = OpSize::iInvalid;
+    OpSize StoreSize = OpSize::iInvalid;
+    uint8_t StoreRegRaw = 0;
+    uint64_t Step = 0;
+    Ref UpdateNode = nullptr;
+    Ref WrapNode = nullptr;
+    Ref StoreNode = nullptr;
+  };
+
   struct LoopCandidate {
     Ref LoopBlockNode = nullptr;
     Ref CondJumpNode = nullptr;
@@ -573,6 +606,7 @@ namespace {
     OpSize GPRLoadSize = OpSize::iInvalid;
     uint8_t IVReg = 0;
     bool IsCountUp = false;
+    bool IsPreUpdateCmp = false;
     uint64_t Step = 0;
 
     CondClass RelCond = CondClass::AL;
@@ -584,6 +618,12 @@ namespace {
     uint64_t ConstLimit = 0;
     uint64_t ConstLimitNeg = 0;
     bool UseAddNZCVForNegLimit = false;
+
+    // Fault-free unrolled linear IV folding / parallel fan-out metadata.
+    bool AnyFoldedIV = false;
+    uint64_t InvalidateFlagsInUnrolled = 0;
+    std::array<uint64_t, 2> DeadInUnrolledMask {};
+    std::array<FoldedIVInfo, NumGuestGPRs> FoldedIVs {};
   };
 
   class LoopUnrollPass final : public Pass {
@@ -620,7 +660,7 @@ namespace {
   };
 
   bool LoopUnrollPass::ComputeConstantRelationalLimit(LoopCandidate& Cand, uint32_t UnrollFactor) const {
-    const uint64_t StepN = Cand.Step * static_cast<uint64_t>(UnrollFactor);
+    const uint64_t StepN = Cand.Step * static_cast<uint64_t>(Cand.IsPreUpdateCmp ? (UnrollFactor - 1U) : UnrollFactor);
     const bool Is32 = Cand.Width == OpSize::i32Bit;
     const bool IsStrict =
       (Cand.RelCond == CondClass::ULT || Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::UGT || Cand.RelCond == CondClass::SGT);
@@ -739,11 +779,14 @@ namespace {
 
     std::array<uint32_t, NumGuestGPRs> GPRWriteCount {};
     std::array<OrderedNodeWrapper, NumGuestGPRs> GPRStoreVal;
+    std::array<Ref, NumGuestGPRs> GPRStoreNode {};
     OpSize ObservedGPRSize = OpSize::iInvalid;
 
     uint32_t RawOpCount = 0;
+    uint32_t AvxHighCtxOpCount = 0;
     uint32_t EffectiveOpCount = 0;
     uint32_t GuestOpcodeCount = 0;
+    bool BodyHasCanFault = false;
     uint64_t LastGuestEntryOffset = std::numeric_limits<uint64_t>::max();
 
     auto It = CurrentIR.at(BlockOp->Begin);
@@ -758,6 +801,10 @@ namespace {
         return false;
       }
 
+      if (MayFaultInBody(Header->Op)) {
+        BodyHasCanFault = true;
+      }
+
       if (Header->Op == OP_GUESTOPCODE) {
         const uint64_t GuestOff = static_cast<uint64_t>(Header->C<IROp_GuestOpcode>()->GuestEntryOffset);
         if (GuestOff != LastGuestEntryOffset) {
@@ -766,6 +813,9 @@ namespace {
             return false;
           }
         }
+      } else if (IsAvxHighContextOp(Header)) {
+        // AVXHighPromotion eliminates avx_high context loads/stores across the loop.
+        ++AvxHighCtxOpCount;
       } else if (!IsMetadataOrFlagOverheadOp(Header->Op)) {
         if (++EffectiveOpCount > MaxEffectiveBodyOps) {
           return false;
@@ -830,6 +880,7 @@ namespace {
           ++GPRWriteCount[Reg];
           if (GPRWriteCount[Reg] == 1) {
             GPRStoreVal[Reg] = Header->C<IROp_StoreRegister>()->Value;
+            GPRStoreNode[Reg] = Node;
           }
         }
       }
@@ -1005,8 +1056,8 @@ namespace {
     // - Medium loops (up to 40 effective ops / 96 raw ops / 16 guest opcodes) unroll 2x only when
     //   exiting Unrolled exclusively to Epilogue lets RFCE eliminate live partial-flag or
     //   un-sinkable carry-fixup ops (e.g. dec/inc CF rmif) that remain live in the single-block loop.
-    const bool IsTinyBody =
-      (EffectiveOpCount <= MaxUnroll4EffectiveBodyOps && RawOpCount <= MaxUnroll4RawBodyOps && GuestOpcodeCount <= MaxUnroll4GuestOpcodes);
+    const bool IsTinyBody = (EffectiveOpCount <= MaxUnroll4EffectiveBodyOps && (RawOpCount - AvxHighCtxOpCount) <= MaxUnroll4RawBodyOps &&
+                             GuestOpcodeCount <= MaxUnroll4GuestOpcodes);
 
     if (!IsTinyBody) {
       const unsigned LiveOutOnExit = ComputeExitLiveIn(CurrentIR, ExitBlockNode, APFLG);
@@ -1188,6 +1239,19 @@ namespace {
       return false;
     };
 
+    // Identify an IV candidate compared before its linear update (e.g. `cmp iv, bound; lea iv, [iv+step]; jb`).
+    auto TryMatchPreUpdateIV = [&](OrderedNodeWrapper ValW, OpSize ExpectedWidth, IVMatch& Match) -> bool {
+      Ref Val = PeelNode(ValW, ExpectedWidth);
+      if (!Val) {
+        return false;
+      }
+      const NodeOrigin Orig = GetOrigin(Val);
+      if (Orig.Kind == NodeOriginKind::PreUpdateGPR) {
+        return TryMatchIVForReg(Orig.Reg, ExpectedWidth, Match);
+      }
+      return false;
+    };
+
     auto TryMatchBound = [&](OrderedNodeWrapper BoundW, OpSize Width, uint8_t IVReg, bool& OutIsConst, uint64_t& OutConst, uint8_t& OutReg) -> bool {
       uint64_t C = 0;
       if (TryGetConstant(CurrentIR, BoundW, C)) {
@@ -1209,13 +1273,14 @@ namespace {
     };
 
     IVMatch IV {};
+    bool IsPreUpdateCmp = false;
     CondClass RelCond = CondClass::AL;
     bool BoundIsConst = false;
     uint64_t BoundConst = 0;
     uint8_t BoundReg = 0;
 
     if (!CondOp->FromNZCV) {
-      // Direct CondJump(NewIV, 0, NEQ) form (e.g. post-folded or synthetic IR).
+      // Direct CondJump(IV, 0, NEQ) form (e.g. post-folded or synthetic IR).
       if (BackedgeCond != CondClass::NEQ) {
         return false;
       }
@@ -1228,7 +1293,10 @@ namespace {
         return false;
       }
       if (!TryMatchPostUpdateIV(CondOp->Cmp1, CmpWidth, IV)) {
-        return false;
+        if (!TryMatchPreUpdateIV(CondOp->Cmp1, CmpWidth, IV)) {
+          return false;
+        }
+        IsPreUpdateCmp = true;
       }
       RelCond = CondClass::NEQ;
       BoundIsConst = true;
@@ -1335,19 +1403,34 @@ namespace {
 
       if (!MatchedAsIVUpdate) {
         if (ProdHdr->Op == OP_SUBWITHFLAGS || ProdHdr->Op == OP_SUBNZCV) {
-          // Pattern B2: `cmp iv, Bound` (or `test iv, iv` lowered to `SubWithFlags(iv, 0)`) or swapped `cmp Bound, iv`.
+          // Pattern B2: `cmp iv, Bound` (or `test iv, iv` lowered to `SubWithFlags(iv, 0)`) or swapped `cmp Bound, iv`,
+          // matching either post-update IV or pre-update IV (e.g. `cmp iv, bound; lea iv, [iv+step]; jb`).
           const OrderedNodeWrapper LHS = ProdHdr->Args[0];
           const OrderedNodeWrapper RHS = ProdHdr->Args[1];
-          if (TryMatchPostUpdateIV(LHS, CmpWidth, IV) && TryMatchBound(RHS, CmpWidth, IV.Reg, BoundIsConst, BoundConst, BoundReg)) {
-            if ((BackedgeCond == CondClass::PL || BackedgeCond == CondClass::MI) && BoundIsConst && BoundConst == 0) {
-              // Subtracting 0 sets OF=0, so SF==0 <=> NewIV >=s 0 and SF==1 <=> NewIV <s 0.
-              RelCond = (BackedgeCond == CondClass::PL) ? CondClass::SGE : CondClass::SLT;
-            } else {
-              RelCond = BackedgeCond;
+          bool MatchedSub = false;
+          for (bool PreUpd : {false, true}) {
+            auto MatchIV = [&](OrderedNodeWrapper W, IVMatch& M) {
+              return PreUpd ? TryMatchPreUpdateIV(W, CmpWidth, M) : TryMatchPostUpdateIV(W, CmpWidth, M);
+            };
+            if (MatchIV(LHS, IV) && TryMatchBound(RHS, CmpWidth, IV.Reg, BoundIsConst, BoundConst, BoundReg)) {
+              if ((BackedgeCond == CondClass::PL || BackedgeCond == CondClass::MI) && BoundIsConst && BoundConst == 0) {
+                // Subtracting 0 sets OF=0, so SF==0 <=> IV >=s 0 and SF==1 <=> IV <s 0.
+                RelCond = (BackedgeCond == CondClass::PL) ? CondClass::SGE : CondClass::SLT;
+              } else {
+                RelCond = BackedgeCond;
+              }
+              IsPreUpdateCmp = PreUpd;
+              MatchedSub = true;
+              break;
             }
-          } else if (TryMatchPostUpdateIV(RHS, CmpWidth, IV) && TryMatchBound(LHS, CmpWidth, IV.Reg, BoundIsConst, BoundConst, BoundReg)) {
-            RelCond = SwapCompareCond(BackedgeCond);
-          } else {
+            if (MatchIV(RHS, IV) && TryMatchBound(LHS, CmpWidth, IV.Reg, BoundIsConst, BoundConst, BoundReg)) {
+              RelCond = SwapCompareCond(BackedgeCond);
+              IsPreUpdateCmp = PreUpd;
+              MatchedSub = true;
+              break;
+            }
+          }
+          if (!MatchedSub) {
             return false;
           }
         } else if (ProdHdr->Op == OP_ADDWITHFLAGS || ProdHdr->Op == OP_ADDNZCV) {
@@ -1381,7 +1464,18 @@ namespace {
           uint64_t K = 0;
           const OrderedNodeWrapper LHS = ProdHdr->Args[0];
           const OrderedNodeWrapper RHS = ProdHdr->Args[1];
-          if (!TryGetConstant(CurrentIR, RHS, K) || !TryMatchPostUpdateIV(LHS, CmpWidth, IV)) {
+          bool MatchedAdd = false;
+          for (bool PreUpd : {false, true}) {
+            auto MatchIV = [&](OrderedNodeWrapper W, IVMatch& M) {
+              return PreUpd ? TryMatchPreUpdateIV(W, CmpWidth, M) : TryMatchPostUpdateIV(W, CmpWidth, M);
+            };
+            if ((TryGetConstant(CurrentIR, RHS, K) && MatchIV(LHS, IV)) || (TryGetConstant(CurrentIR, LHS, K) && MatchIV(RHS, IV))) {
+              IsPreUpdateCmp = PreUpd;
+              MatchedAdd = true;
+              break;
+            }
+          }
+          if (!MatchedAdd) {
             return false;
           }
           const uint64_t MaskedK = MaskToWidth(K, CmpWidth);
@@ -1402,7 +1496,11 @@ namespace {
           const OrderedNodeWrapper LHS = ProdHdr->Args[0];
           const OrderedNodeWrapper RHS = ProdHdr->Args[1];
           IVMatch IV2 {};
-          if (!TryMatchPostUpdateIV(LHS, CmpWidth, IV) || !TryMatchPostUpdateIV(RHS, CmpWidth, IV2) || IV.Reg != IV2.Reg) {
+          if (TryMatchPostUpdateIV(LHS, CmpWidth, IV) && TryMatchPostUpdateIV(RHS, CmpWidth, IV2) && IV.Reg == IV2.Reg) {
+            IsPreUpdateCmp = false;
+          } else if (TryMatchPreUpdateIV(LHS, CmpWidth, IV) && TryMatchPreUpdateIV(RHS, CmpWidth, IV2) && IV.Reg == IV2.Reg) {
+            IsPreUpdateCmp = true;
+          } else {
             return false;
           }
           if (BackedgeCond == CondClass::PL) {
@@ -1447,6 +1545,7 @@ namespace {
       .GPRLoadSize = ObservedGPRSize,
       .IVReg = IV.Reg,
       .IsCountUp = IV.IsCountUp,
+      .IsPreUpdateCmp = IsPreUpdateCmp,
       .Step = IV.Step,
       .RelCond = RelCond,
       .BoundIsConst = BoundIsConst,
@@ -1475,6 +1574,270 @@ namespace {
     }
 
     Out.UnrollFactor = SelectedFactor;
+
+    // Fault-free unrolled linear IV folding & parallel fan-out:
+    // When the loop body contains zero faulting ops, mid-loop guest RIP/register reconstruction
+    // on synchronous traps cannot fire, so linear IVs whose update flags are dead inside Unrolled
+    // can fold K sequential updates into a single final `R +/- K*Step` (and emit parallel
+    // `R_j = R_0 +/- j*Step` from the unmodified SRA register if read by live body ops).
+    if (!BodyHasCanFault && BodyNodes.size() <= 128) {
+      if (++CurrentNeededGen == 0) {
+        std::fill(NeededGen.begin(), NeededGen.end(), 0);
+        CurrentNeededGen = 1;
+      }
+
+      std::array<uint64_t, 2> DeadMask {};
+      std::array<unsigned, MaxRawBodyOps> FlagsLiveAfter {};
+      auto SetDeadBit = [&](size_t Idx) {
+        DeadMask[Idx >> 6] |= (1ULL << (Idx & 63));
+      };
+      auto IsDeadBit = [&](size_t Idx) {
+        return (DeadMask[Idx >> 6] & (1ULL << (Idx & 63))) != 0;
+      };
+
+      unsigned Live = LoopLiveInConservative & ~GuardClobberFlags;
+      for (size_t Idx = BodyNodes.size(); Idx-- > 0;) {
+        Ref Node = BodyNodes[Idx];
+        const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+        const FlagRW RW = ClassifyFlags(H, APFLG);
+        FlagsLiveAfter[Idx] = Live;
+
+        const uint32_t NodeIDVal = CurrentIR.GetID(Node).Value;
+        bool IsLive = true;
+        if (IsPureFlagWriter(H->Op)) {
+          IsLive = (Live & RW.Write) != 0;
+        } else if (IsDeadEliminableFlagValueOp(H->Op) || (IR::GetHasDest(H->Op) && !IR::HasSideEffects(H->Op) && !IR::KeepUnused_[H->Op] &&
+                                                          H->Op != OP_INLINECONSTANT && H->Op != OP_INLINEENTRYPOINTOFFSET && RW.Write == 0)) {
+          IsLive = (NodeIDVal < SSACount && NeededGen[NodeIDVal] == CurrentNeededGen);
+        } else if (H->Op == OP_ADDWITHFLAGS || H->Op == OP_SUBWITHFLAGS || H->Op == OP_ANDWITHFLAGS) {
+          IsLive = ((Live & RW.Write) != 0) || (NodeIDVal < SSACount && NeededGen[NodeIDVal] == CurrentNeededGen);
+        }
+
+        if (!IsLive) {
+          SetDeadBit(Idx);
+          continue;
+        }
+
+        const uint8_t NumArgs = IR::GetArgs(H->Op);
+        for (uint8_t a = 0; a < NumArgs; ++a) {
+          const OrderedNodeWrapper Arg = H->Args[a];
+          if (!Arg.IsImmediate() && Arg.ID().IsValid()) {
+            const uint32_t ArgID = Arg.ID().Value;
+            if (ArgID < SSACount) {
+              NeededGen[ArgID] = CurrentNeededGen;
+            }
+          }
+        }
+        Live = (Live & ~RW.Write) | RW.Read;
+      }
+
+      for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
+        if (GPRWriteCount[Reg] != 1 || !GPRStoreNode[Reg]) {
+          continue;
+        }
+        IVMatch RegIV {};
+        if (!TryMatchIVForReg(Reg, OpSize::iInvalid, RegIV)) {
+          continue;
+        }
+
+        // Verify the store value is directly UpdateNode or a single Bfe32/Copy wrapper around it.
+        const OrderedNodeWrapper StoreValW = GPRStoreVal[Reg];
+        if (StoreValW.IsImmediate() || !StoreValW.ID().IsValid()) {
+          continue;
+        }
+        Ref StoreValNode = CurrentIR.GetNode(StoreValW);
+        Ref WrapNode = nullptr;
+        OpSize EffectiveUpdWidth = RegIV.Width;
+        if (StoreValNode != RegIV.UpdateNode) {
+          const auto* WrapHdr = CurrentIR.GetOp<IROp_Header>(StoreValNode);
+          if (WrapHdr->Op == OP_BFE) {
+            const auto* Bfe = WrapHdr->C<IROp_Bfe>();
+            if (Bfe->Width == 32 && Bfe->lsb == 0 && !Bfe->Src.IsImmediate() && Bfe->Src.ID().IsValid() &&
+                CurrentIR.GetNode(Bfe->Src) == RegIV.UpdateNode) {
+              WrapNode = StoreValNode;
+              EffectiveUpdWidth = OpSize::i32Bit;
+            } else {
+              continue;
+            }
+          } else if (WrapHdr->Op == OP_COPY && !WrapHdr->Args[0].IsImmediate() && WrapHdr->Args[0].ID().IsValid() &&
+                     CurrentIR.GetNode(WrapHdr->Args[0]) == RegIV.UpdateNode) {
+            WrapNode = StoreValNode;
+          } else {
+            continue;
+          }
+        }
+
+        // Require the update's non-constant base operand to directly be a PreUpdate LoadRegister(Reg)
+        // so omitting UpdateNode never leaves orphaned intermediate wrappers.
+        const auto* UpdHdr = CurrentIR.GetOp<IROp_Header>(RegIV.UpdateNode);
+        uint64_t DummyC = 0;
+        OrderedNodeWrapper RawBaseW = TryGetConstant(CurrentIR, UpdHdr->Args[1], DummyC) ? UpdHdr->Args[0] : UpdHdr->Args[1];
+        if (RawBaseW.IsImmediate() || !RawBaseW.ID().IsValid()) {
+          continue;
+        }
+        const NodeOrigin RawBaseOrig = GetOrigin(CurrentIR.GetNode(RawBaseW));
+        if (RawBaseOrig.Kind != NodeOriginKind::PreUpdateGPR || RawBaseOrig.Reg != Reg) {
+          continue;
+        }
+
+        // Locate UpdateNode index and ensure its flags are completely dead in Unrolled.
+        size_t UpdIdx = BodyNodes.size();
+        for (size_t Idx = 0; Idx < BodyNodes.size(); ++Idx) {
+          if (BodyNodes[Idx] == RegIV.UpdateNode) {
+            UpdIdx = Idx;
+            break;
+          }
+        }
+        if (UpdIdx == BodyNodes.size()) {
+          continue;
+        }
+        const FlagRW UpdRW = ClassifyFlags(UpdHdr, APFLG);
+        if ((FlagsLiveAfter[UpdIdx] & UpdRW.Write) != 0) {
+          continue;
+        }
+
+        // Check all live body ops (excluding UpdateNode, WrapNode, StoreNode) for uses of Reg.
+        bool UnsafeUse = false;
+        bool ReadByBody = false;
+        for (size_t Idx = 0; Idx < BodyNodes.size(); ++Idx) {
+          if (IsDeadBit(Idx)) {
+            continue;
+          }
+          Ref Node = BodyNodes[Idx];
+          if (Node == RegIV.UpdateNode || Node == WrapNode || Node == GPRStoreNode[Reg]) {
+            continue;
+          }
+          const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+          const uint8_t NumArgs = IR::GetArgs(H->Op);
+          for (uint8_t a = 0; a < NumArgs; ++a) {
+            const OrderedNodeWrapper Arg = H->Args[a];
+            if (Arg.IsImmediate() || !Arg.ID().IsValid()) {
+              continue;
+            }
+            Ref ArgNode = CurrentIR.GetNode(Arg);
+            if (ArgNode == RegIV.UpdateNode || (WrapNode && ArgNode == WrapNode)) {
+              UnsafeUse = true;
+              break;
+            }
+            const NodeOrigin ArgOrig = GetOrigin(ArgNode);
+            if (ArgOrig.Reg == Reg) {
+              if (ArgOrig.Kind == NodeOriginKind::PostUpdateGPR) {
+                UnsafeUse = true;
+                break;
+              }
+              if (ArgOrig.Kind == NodeOriginKind::PreUpdateGPR) {
+                ReadByBody = true;
+              }
+            }
+          }
+          if (UnsafeUse) {
+            break;
+          }
+        }
+        if (UnsafeUse) {
+          continue;
+        }
+
+        // Require immediate add/sub encoding for every emitted offset so instruction count never increases.
+        bool AllImmsFit = ARMEmitter::IsImmAddSub(RegIV.Step * static_cast<uint64_t>(SelectedFactor));
+        if (AllImmsFit && ReadByBody) {
+          for (uint32_t j = 1; j < SelectedFactor; ++j) {
+            if (!ARMEmitter::IsImmAddSub(RegIV.Step * static_cast<uint64_t>(j))) {
+              AllImmsFit = false;
+              break;
+            }
+          }
+        }
+        if (!AllImmsFit) {
+          continue;
+        }
+
+        Out.FoldedIVs[Reg] = {
+          .Active = true,
+          .ReadByBody = ReadByBody,
+          .IsCountUp = RegIV.IsCountUp,
+          .UpdWidth = EffectiveUpdWidth,
+          .StoreSize = CurrentIR.GetOp<IROp_Header>(GPRStoreNode[Reg])->Size,
+          .StoreRegRaw = GPRStoreNode[Reg]->Reg,
+          .Step = RegIV.Step,
+          .UpdateNode = RegIV.UpdateNode,
+          .WrapNode = WrapNode,
+          .StoreNode = GPRStoreNode[Reg],
+        };
+        Out.AnyFoldedIV = true;
+      }
+
+      if (Out.AnyFoldedIV) {
+        // Re-run dead pure op cleanup treating folded IV Update/Wrap/Store ops as skipped so no
+        // orphaned Bfe/Copy/Constant/LoadRegister producers remain inside Unrolled.
+        if (++CurrentNeededGen == 0) {
+          std::fill(NeededGen.begin(), NeededGen.end(), 0);
+          CurrentNeededGen = 1;
+        }
+        std::array<uint64_t, 2> CleanDeadMask {};
+        auto SetCleanDead = [&](size_t Idx) {
+          CleanDeadMask[Idx >> 6] |= (1ULL << (Idx & 63));
+        };
+        auto IsFoldedSkipped = [&](Ref Node) -> bool {
+          for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
+            const auto& Info = Out.FoldedIVs[Reg];
+            if (Info.Active && (Node == Info.UpdateNode || Node == Info.WrapNode || Node == Info.StoreNode)) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        unsigned CleanLive = LoopLiveInConservative & ~GuardClobberFlags;
+        for (size_t Idx = BodyNodes.size(); Idx-- > 0;) {
+          Ref Node = BodyNodes[Idx];
+          if (IsDeadBit(Idx) || IsFoldedSkipped(Node)) {
+            SetCleanDead(Idx);
+            continue;
+          }
+          const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+          const FlagRW RW = ClassifyFlags(H, APFLG);
+          const uint32_t NodeIDVal = CurrentIR.GetID(Node).Value;
+          bool IsLive = true;
+          if (IsPureFlagWriter(H->Op)) {
+            IsLive = (CleanLive & RW.Write) != 0;
+          } else if (IsDeadEliminableFlagValueOp(H->Op) || (IR::GetHasDest(H->Op) && !IR::HasSideEffects(H->Op) && !IR::KeepUnused_[H->Op] &&
+                                                            H->Op != OP_INLINECONSTANT && H->Op != OP_INLINEENTRYPOINTOFFSET && RW.Write == 0)) {
+            IsLive = (NodeIDVal < SSACount && NeededGen[NodeIDVal] == CurrentNeededGen);
+          } else if (H->Op == OP_ADDWITHFLAGS || H->Op == OP_SUBWITHFLAGS || H->Op == OP_ANDWITHFLAGS) {
+            IsLive = ((CleanLive & RW.Write) != 0) || (NodeIDVal < SSACount && NeededGen[NodeIDVal] == CurrentNeededGen);
+          }
+          if (!IsLive) {
+            SetCleanDead(Idx);
+            continue;
+          }
+          const uint8_t NumArgs = IR::GetArgs(H->Op);
+          for (uint8_t a = 0; a < NumArgs; ++a) {
+            const OrderedNodeWrapper Arg = H->Args[a];
+            if (!Arg.IsImmediate() && Arg.ID().IsValid()) {
+              const uint32_t ArgID = Arg.ID().Value;
+              if (ArgID < SSACount) {
+                NeededGen[ArgID] = CurrentNeededGen;
+              }
+            }
+          }
+          CleanLive = (CleanLive & ~RW.Write) | RW.Read;
+        }
+        Out.DeadInUnrolledMask = CleanDeadMask;
+        // Preserve RFCE's cross-block PF/AF kill visibility for Unrolled when dead PF/AF stores were
+        // stripped: InvalidateFlags is a JIT NoOp and RFCE eliminates it while propagating the kill
+        // backward into Preheader/Guard (avoiding live-in fixed-point retention on Unrolled's self-edge).
+        if (!APFLG) {
+          if ((LoopLiveInConservative & FLAG_P) == 0) {
+            Out.InvalidateFlagsInUnrolled |= (1ULL << X86State::RFLAG_PF_RAW_LOC);
+          }
+          if ((LoopLiveInConservative & FLAG_A) == 0) {
+            Out.InvalidateFlagsInUnrolled |= (1ULL << X86State::RFLAG_AF_RAW_LOC);
+          }
+        }
+      }
+    }
+
     return true;
   }
 
@@ -1526,7 +1889,7 @@ namespace {
     // Unrolled backedge branches to Unrolled (TrueBlock) and falls through to Epilogue (FalseBlock).
     Ref TrueTarget = IsGuard ? EpilogueNode : UnrolledNode;
     Ref FalseTarget = IsGuard ? UnrolledNode : EpilogueNode;
-    const uint64_t StepN = Cand.Step * static_cast<uint64_t>(Cand.UnrollFactor);
+    const uint64_t StepN = Cand.Step * static_cast<uint64_t>(Cand.IsPreUpdateCmp ? (Cand.UnrollFactor - 1U) : Cand.UnrollFactor);
 
     auto EmitCondJumpNZCV = [&](CondClass BackedgeCond) {
       const CondClass FinalCond = IsGuard ? InvertCond(BackedgeCond) : BackedgeCond;
@@ -1539,20 +1902,25 @@ namespace {
       // All GuardClobberFlags are killed before live read, and StepN <= 4 * MaxStep < 2^32.
       if (Cand.BoundIsConst && Cand.BoundConst == 0) {
         if (!Cand.IsCountUp) {
-          // Countdown to zero: unsigned IV > StepN guarantees IV - j*Step != 0 for all 1 <= j <= UnrollFactor.
+          // Countdown to zero: unsigned IV > StepN guarantees none of the K unrolled compares equal 0.
           EmitSubNZCVConst(IREmit, Cand.Width, IV, StepN);
           EmitCondJumpNZCV(CondClass::UGT);
-        } else {
-          // Count-up to zero: unsigned IV + StepN does not carry iff IV is not in [-StepN .. -1],
+        } else if (!Cand.IsPreUpdateCmp) {
+          // Post-update count-up to zero: unsigned IV + StepN does not carry iff IV is not in [-StepN .. -1],
           // guaranteeing IV + j*Step != 0 for all 1 <= j <= UnrollFactor (including IV == 0 wraparound).
           EmitAddNZCVConst(IREmit, Cand.Width, IV, StepN);
           EmitCondJumpNZCV(CondClass::ULT);
+        } else {
+          // Pre-update count-up to zero: IV == 0 exits on Iter 1, so check modular distance (0 - IV) > StepN.
+          Ref Dist = EmitConstMinusVal(IREmit, Cand.Width, 0, IV);
+          EmitSubNZCVConst(IREmit, Cand.Width, Dist, StepN);
+          EmitCondJumpNZCV(CondClass::UGT);
         }
         return;
       }
 
       // Modular distance Dist = (Bound - IV) for count-up, or (IV - Bound) for count-down.
-      // Unsigned Dist > StepN guarantees Dist != j*Step (mod 2^W) for all 1 <= j <= UnrollFactor.
+      // Unsigned Dist > StepN guarantees none of the K unrolled compares equal Bound (mod 2^W).
       Ref Dist = nullptr;
       if (Cand.IsCountUp) {
         if (Cand.BoundIsConst) {
@@ -1590,10 +1958,26 @@ namespace {
       return;
     }
 
-    // Register bound: Diff = (Bound - IV) for count-up, (IV - Bound) for count-down.
-    // If Hi >= Lo (unsigned or signed), u(Diff) is the exact mathematical distance Hi - Lo in [0, 2^W - 1].
-    // `ccmp Diff, #(UnrollFactor*Step), #0, {hs|ge}` followed by `b.{hi|hs}` proves Hi - Lo {>|>=} StepN with zero wraparound.
+    // Register bound:
+    // - Guard strictly dominates Unrolled and proves Hi - Lo {>|>=} StepN with zero wraparound,
+    //   which also guarantees Limit = Bound -/+ StepN cannot underflow/overflow in Cand.Width.
+    // - Inside Unrolled (!IsGuard), emit pure `Limit = Bound -/+ StepN; SubNZCV(IV, Limit); b.cc`
+    //   so LoopInvariantHoist hoists Limit into Unrolled's fallthrough preheader and turns the hot
+    //   backedge into a 2-instruction macro-fused `cmp + b.cc` (zero serial `subs -> ccmp`).
     Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.GPRLoadSize).Node;
+    if (!IsGuard) {
+      Ref StepNode = ARMEmitter::IsImmAddSub(StepN) ? IREmit->_InlineConstant(StepN).Node : IREmit->_Constant(StepN).Node;
+      Bound->AddUse();
+      StepNode->AddUse();
+      Ref Limit = Cand.IsCountUp ? IREmit->_Sub(Cand.Width, IREmit->WrapNode(Bound), IREmit->WrapNode(StepNode)).Node :
+                                   IREmit->_Add(Cand.Width, IREmit->WrapNode(Bound), IREmit->WrapNode(StepNode)).Node;
+      IV->AddUse();
+      Limit->AddUse();
+      IREmit->_SubNZCV(Cand.Width, IREmit->WrapNode(IV), IREmit->WrapNode(Limit));
+      EmitCondJumpNZCV(Cand.RelCond);
+      return;
+    }
+
     Ref Hi = Cand.IsCountUp ? Bound : IV;
     Ref Lo = Cand.IsCountUp ? IV : Bound;
     Hi->AddUse();
@@ -1729,10 +2113,37 @@ namespace {
     IREmit->_GuestOpcode(Cand.GuestEntryOffset);
     EmitRangeCheck(IREmit, Cand, /*IsGuard=*/true, Unrolled.Node, Cand.LoopBlockNode);
 
-    // Populate Unrolled: clone loop body verbatim UnrollFactor times preserving every
-    // GuestOpcode, StoreRegister, and LoadMem/StoreMem in exact guest order, then emit backedge check.
+    // Populate Unrolled: clone loop body UnrollFactor times preserving every GuestOpcode,
+    // StoreRegister, and LoadMem/StoreMem in exact guest order (and folding linear IV updates
+    // into parallel fan-out + single final update when the body has zero faulting ops), then
+    // emit backedge check.
     IREmit->SetCurrentCodeBlock(Unrolled.Node);
     IREmit->SetWriteCursor(CurrentIR.GetNode(Unrolled.first->Begin));
+
+    std::array<Ref, NumGuestGPRs> BaseFoldedIV {};
+    if (Cand.AnyFoldedIV) {
+      for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
+        if (Cand.FoldedIVs[Reg].Active && Cand.FoldedIVs[Reg].ReadByBody) {
+          BaseFoldedIV[Reg] = IREmit->_LoadRegister(Reg, RegClass::GPR, Cand.GPRLoadSize).Node;
+        }
+      }
+    }
+
+    auto IsSkippedFoldedOp = [&](Ref OldNode) -> bool {
+      if (!Cand.AnyFoldedIV) {
+        return false;
+      }
+      for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
+        const auto& Info = Cand.FoldedIVs[Reg];
+        if (!Info.Active) {
+          continue;
+        }
+        if (OldNode == Info.UpdateNode || OldNode == Info.WrapNode || OldNode == Info.StoreNode) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     for (uint32_t Iter = 0; Iter < Cand.UnrollFactor; ++Iter) {
       if (++CurrentRemapGen == 0) {
@@ -1740,8 +2151,46 @@ namespace {
         CurrentRemapGen = 1;
       }
 
-      for (Ref OldNode : BodyNodes) {
+      std::array<Ref, NumGuestGPRs> IterFoldedIV {};
+      for (size_t Idx = 0; Idx < BodyNodes.size(); ++Idx) {
+        if (Cand.AnyFoldedIV && ((Cand.DeadInUnrolledMask[Idx >> 6] & (1ULL << (Idx & 63))) != 0)) {
+          continue;
+        }
+        Ref OldNode = BodyNodes[Idx];
+        if (IsSkippedFoldedOp(OldNode)) {
+          continue;
+        }
+
         const auto* OldOp = CurrentIR.GetOp<IROp_Header>(OldNode);
+        if (Cand.AnyFoldedIV && OldOp->Op == OP_LOADREGISTER) {
+          const auto* Load = OldOp->C<IROp_LoadRegister>();
+          if (Load->Class == RegClass::GPR && Load->Reg < NumGuestGPRs && Cand.FoldedIVs[Load->Reg].Active) {
+            const auto& Info = Cand.FoldedIVs[Load->Reg];
+            if (!Info.ReadByBody) {
+              continue;
+            }
+            Ref MappedVal = nullptr;
+            if (Iter == 0) {
+              MappedVal = BaseFoldedIV[Load->Reg];
+            } else {
+              if (!IterFoldedIV[Load->Reg]) {
+                const uint64_t Delta = Info.Step * static_cast<uint64_t>(Iter);
+                Ref StepNode = ARMEmitter::IsImmAddSub(Delta) ? IREmit->_InlineConstant(Delta).Node : IREmit->_Constant(Delta).Node;
+                BaseFoldedIV[Load->Reg]->AddUse();
+                StepNode->AddUse();
+                IterFoldedIV[Load->Reg] =
+                  Info.IsCountUp ? IREmit->_Add(Info.UpdWidth, IREmit->WrapNode(BaseFoldedIV[Load->Reg]), IREmit->WrapNode(StepNode)).Node :
+                                   IREmit->_Sub(Info.UpdWidth, IREmit->WrapNode(BaseFoldedIV[Load->Reg]), IREmit->WrapNode(StepNode)).Node;
+              }
+              MappedVal = IterFoldedIV[Load->Reg];
+            }
+            const uint32_t OldID = CurrentIR.GetID(OldNode).Value;
+            Remap[OldID] = MappedVal;
+            RemapGen[OldID] = CurrentRemapGen;
+            continue;
+          }
+        }
+
         const size_t OpBytes = FEXCore::IR::GetSize(OldOp->Op);
         auto NewPair = IREmit->AllocateRawOp(OpBytes);
         std::memcpy(NewPair.first, OldOp, OpBytes);
@@ -1777,6 +2226,28 @@ namespace {
         Remap[OldID] = NewPair.Node;
         RemapGen[OldID] = CurrentRemapGen;
       }
+    }
+
+    if (Cand.AnyFoldedIV) {
+      for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
+        const auto& Info = Cand.FoldedIVs[Reg];
+        if (!Info.Active) {
+          continue;
+        }
+        Ref BaseR = Info.ReadByBody ? BaseFoldedIV[Reg] : IREmit->_LoadRegister(Reg, RegClass::GPR, Cand.GPRLoadSize).Node;
+        const uint64_t FinalDelta = Info.Step * static_cast<uint64_t>(Cand.UnrollFactor);
+        Ref StepNode = ARMEmitter::IsImmAddSub(FinalDelta) ? IREmit->_InlineConstant(FinalDelta).Node : IREmit->_Constant(FinalDelta).Node;
+        BaseR->AddUse();
+        StepNode->AddUse();
+        Ref FinalR = Info.IsCountUp ? IREmit->_Add(Info.UpdWidth, IREmit->WrapNode(BaseR), IREmit->WrapNode(StepNode)).Node :
+                                      IREmit->_Sub(Info.UpdWidth, IREmit->WrapNode(BaseR), IREmit->WrapNode(StepNode)).Node;
+        auto Store = IREmit->_StoreRegister(FinalR, Info.StoreSize);
+        Store.Node->Reg = Info.StoreRegRaw;
+      }
+    }
+
+    if (Cand.InvalidateFlagsInUnrolled != 0) {
+      IREmit->_InvalidateFlags(Cand.InvalidateFlagsInUnrolled);
     }
 
     EmitRangeCheck(IREmit, Cand, /*IsGuard=*/false, Unrolled.Node, Cand.LoopBlockNode);

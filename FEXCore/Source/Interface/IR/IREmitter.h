@@ -101,8 +101,8 @@ public:
   DEF_INLINE(UnsignedMinMax, X, (Size == OpSize::i32Bit ? static_cast<uint32_t>(X) : X) <= 255);
 
   Ref InlineSubtractZero(OpSize Size, Ref Src1, Ref Src2) {
-    // Only inline a zero if we won't inline the other source.
-    return IsValueConstant(WrapNode(Src2)) ? Src1 : InlineZero(Size, Src1);
+    // Only inline a zero if the other source is neither a foldable constant nor already an inline constant.
+    return (IsValueConstant(WrapNode(Src2)) || IsValueInlineConstant(WrapNode(Src2))) ? Src1 : InlineZero(Size, Src1);
   }
 #undef DEF_INLINE
 

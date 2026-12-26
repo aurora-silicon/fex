@@ -135,6 +135,116 @@ namespace {
     }
   }
 
+  // True if Op cannot fault, cannot exit the block, and cannot observe or clobber
+  // guest SRA registers (OP_LOADREGISTER / OP_STOREREGISTER / OP_*PF / OP_*AF are
+  // handled explicitly by callers).
+  bool IsNonFaultingSRAPreservingOp(IROps Op) {
+    if (IR::CanFault(Op) || IsDisqualifyingClobberOp(Op)) {
+      return false;
+    }
+    if (!IR::HasSideEffects(Op)) {
+      return true;
+    }
+    switch (Op) {
+    case OP_DUMMY:
+    case OP_BEGINBLOCK:
+    case OP_ENDBLOCK:
+    case OP_GUESTOPCODE:
+    case OP_INLINECONSTANT:
+    case OP_INLINEENTRYPOINTOFFSET:
+    case OP_LOADREGISTER:
+    case OP_STOREREGISTER:
+    case OP_LOADPF:
+    case OP_LOADAF:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_INVALIDATEFLAGS:
+    case OP_STORENZCV:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE:
+    case OP_ADDWITHFLAGS:
+    case OP_SUBWITHFLAGS:
+    case OP_ANDWITHFLAGS:
+    case OP_ANDNWITHFLAGS:
+    case OP_ADCWITHFLAGS:
+    case OP_ADCZEROWITHFLAGS:
+    case OP_SBBWITHFLAGS:
+    case OP_ADDNZCV:
+    case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
+    case OP_ADCNZCV:
+    case OP_SBBNZCV:
+    case OP_CONDADDNZCV:
+    case OP_CONDSUBNZCV:
+    case OP_SETSMALLNZV:
+    case OP_AXFLAG:
+    case OP_CARRYINVERT:
+    case OP_RMIFNZCV:
+    case OP_CMPPAIRZ:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_SHIFTFLAGS:
+    case OP_ROTATEFLAGS:
+    case OP_FCMP:
+    case OP_LOADCONTEXT:
+    case OP_LOADCONTEXTPAIR:
+    case OP_STORECONTEXT:
+    case OP_STORECONTEXTPAIR:
+    case OP_PREFETCH:
+    case OP_SETROUNDINGMODE:
+    case OP_PUSHROUNDINGMODE:
+    case OP_POPROUNDINGMODE: return true;
+    default: return false;
+    }
+  }
+
+  // True if Op preserves all guest SRA registers when it completes normally (used
+  // only for forward intra-block SRA value tracking; faulting ops still act as
+  // barriers against backward dead-store elimination).
+  bool IsSRAPreservingForForwarding(IROps Op) {
+    if (IsNonFaultingSRAPreservingOp(Op)) {
+      return true;
+    }
+    if (IsDisqualifyingClobberOp(Op)) {
+      return false;
+    }
+    if (!IR::HasSideEffects(Op)) {
+      return true;
+    }
+    switch (Op) {
+    case OP_LOADMEM:
+    case OP_LOADMEMTSO:
+    case OP_LOADMEMSIGNED:
+    case OP_LOADMEMPAIR:
+    case OP_STOREMEM:
+    case OP_STOREMEMTSO:
+    case OP_STOREMEMPAIR:
+    case OP_VBROADCASTFROMMEM:
+    case OP_VLOADNONTEMPORAL:
+    case OP_VSTORENONTEMPORAL:
+    case OP_VSTORENONTEMPORALPAIR:
+    case OP_PUSH:
+    case OP_POP:
+    case OP_POPTWO:
+    case OP_FENCE:
+    case OP_CAS:
+    case OP_CASPAIR:
+    case OP_ATOMICSWAP:
+    case OP_ATOMICFETCHADD:
+    case OP_ATOMICFETCHSUB:
+    case OP_ATOMICFETCHAND:
+    case OP_ATOMICFETCHCLR:
+    case OP_ATOMICFETCHOR:
+    case OP_ATOMICFETCHXOR:
+    case OP_ATOMICFETCHNEG:
+    case OP_JUMP:
+    case OP_CONDJUMP:
+    case OP_SWITCHJUMP: return true;
+    default: return false;
+    }
+  }
+
   // Strict allowlist of non-volatile guest context fields eligible for read-only LICM.
   // Explicitly excludes CPUState::avx_high (handled by AVXHighPromotion).
   bool IsSafeHoistableContextRange(uint32_t Offset, uint32_t ByteSize) {
@@ -211,20 +321,77 @@ namespace {
     case OP_VANDN:
     case OP_VORN:
     case OP_VNOT: return true;
-    case OP_VBSL: return IROp->Size == OpSize::i64Bit || IROp->Size == OpSize::i128Bit;
-    case OP_VMLA: return IROp->Size == OpSize::i128Bit;
+    case OP_POPCOUNT:
+      return IROp->Size == OpSize::i8Bit || IROp->Size == OpSize::i16Bit || IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit;
+    case OP_FINDTRAILINGZEROES:
+    case OP_COUNTLEADINGZEROES:
+    case OP_REV: return IROp->Size == OpSize::i16Bit || IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit;
+    case OP_RBIT:
+    case OP_MULH:
+    case OP_UMULH:
     case OP_ABS:
-    case OP_UMIN: return IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit;
+    case OP_SMIN:
+    case OP_SMAX:
+    case OP_UMIN:
+    case OP_UMAX:
+    case OP_BFI:
+    case OP_BFXIL:
+    case OP_EXTR: return IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit;
+    case OP_VBSL:
+    case OP_VTBL1:
+    case OP_VTBL2:
+    case OP_VTBX1:
+    case OP_VFCOPYSIGN: return IROp->Size == OpSize::i64Bit || IROp->Size == OpSize::i128Bit;
+    case OP_VMLA: return IROp->Size == OpSize::i128Bit;
+    case OP_VMLS: return IROp->Size == OpSize::i128Bit && IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i32Bit;
+    case OP_VBLENDMASK:
+    case OP_VEOR3:
+    case OP_VBCAX: return IROp->Size == OpSize::i128Bit;
+    case OP_VMOV:
+    case OP_VNEG:
+    case OP_VABS:
+    case OP_VADD:
+    case OP_VSUB:
+    case OP_VMUL:
+    case OP_VADDP:
+    case OP_VUMIN:
+    case OP_VUMAX:
+    case OP_VSMIN:
+    case OP_VSMAX:
     case OP_VCMPEQZ:
     case OP_VCMPEQ:
     case OP_VCMPGT:
+    case OP_VCMPGTZ:
     case OP_VCMPLTZ:
+    case OP_VUCMPGT:
+    case OP_VCMPTST:
     case OP_VZIP:
-      // 256-bit SVE integer comparisons touch NZCV; <= 128-bit AdvSIMD ops are pure.
+    case OP_VZIP2:
+    case OP_VUNZIP:
+    case OP_VUNZIP2:
+    case OP_VTRN:
+    case OP_VTRN2:
+    case OP_VREV32:
+    case OP_VREV64:
+    case OP_VINSELEMENT:
+    case OP_VEXTR:
+    case OP_VANDIMM:
+      // 256-bit SVE integer comparisons and VInsElement touch NZCV/predicates; <= 128-bit AdvSIMD ops are pure.
       return IROp->Size != OpSize::i256Bit;
     case OP_VSHLI: return IROp->Size != OpSize::i256Bit && IROp->C<IROp_VShlI>()->BitShift > 0;
+    case OP_VUSHRI:
+      return IROp->Size != OpSize::i256Bit && IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i64Bit &&
+             IROp->C<IROp_VUShrI>()->BitShift > 0;
+    case OP_VSSHRI:
+      return IROp->Size != OpSize::i256Bit && IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i64Bit &&
+             IROp->C<IROp_VSShrI>()->BitShift > 0;
     case OP_VUSHRNI: return IROp->Size != OpSize::i256Bit && IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i32Bit;
-    case OP_VSXTL: return IROp->Size != OpSize::i256Bit && IROp->ElementSize >= OpSize::i16Bit && IROp->ElementSize <= OpSize::i64Bit;
+    case OP_VSXTL:
+    case OP_VSXTL2:
+    case OP_VUXTL:
+    case OP_VUXTL2:
+    case OP_VSSHLL:
+    case OP_VSSHLL2: return IROp->Size != OpSize::i256Bit && IROp->ElementSize >= OpSize::i16Bit && IROp->ElementSize <= OpSize::i64Bit;
     case OP_NEG:
       // Conditional OP_NEG reads NZCV; only unconditional Neg is pure.
       return IROp->C<IROp_Neg>()->Cond == CondClass::AL;
@@ -236,6 +403,8 @@ namespace {
     switch (Op) {
     case OP_VLOADTWOGPRS:
     case OP_VMLA:
+    case OP_VMLS:
+    case OP_VMUL:
     case OP_MUL:
     case OP_UMUL:
     case OP_SMULL:
@@ -245,7 +414,20 @@ namespace {
     case OP_SMULADDL:
     case OP_SMULSUBL:
     case OP_UMULADDL:
-    case OP_UMULSUBL: return 2;
+    case OP_UMULSUBL:
+    case OP_MULH:
+    case OP_UMULH:
+    case OP_POPCOUNT:
+    case OP_FINDTRAILINGZEROES:
+    case OP_COUNTLEADINGZEROES:
+    case OP_BFI:
+    case OP_BFXIL:
+    case OP_VINSELEMENT:
+    case OP_VTBL1:
+    case OP_VTBL2:
+    case OP_VTBX1:
+    case OP_VBLENDMASK:
+    case OP_VFCOPYSIGN: return 2;
     default: return 1;
     }
   }
@@ -661,56 +843,28 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     }
   };
 
-  bool CFGDirty = false;
-
-  for (const auto& [InitialSize, HeaderID] : RankedHeaders) {
-    if (CFGDirty) {
-      BuildCFG();
-      CFGDirty = false;
-      if (BlockReservedRegs.size() < BlockCount) {
-        BlockReservedRegs.resize(BlockCount, 0ULL);
-        BlockPrePinnedOutMask.resize(BlockCount, 0ULL);
-      }
-    }
-
-    if (!DiscoverNaturalLoop(HeaderID)) {
-      continue;
-    }
-
-    // Deterministic order for loop blocks: Header first, then sorted by BlockOrder.
-    std::sort(LoopBlocks.begin(), LoopBlocks.end(), [&](uint32_t A, uint32_t B) {
-      if (A == HeaderID) {
-        return true;
-      }
-      if (B == HeaderID) {
-        return false;
-      }
-      return BlockOrder[A] < BlockOrder[B];
-    });
-
-    View = IREmit->ViewIR();
-    const uint32_t OldSSACount = static_cast<uint32_t>(View.GetSSACount());
-
-    // Step 1: Scan all ops in the loop for disqualifying clobbers, SRA/context writes,
-    // pair allocations, and already-reserved registers from nested inner loops.
-    bool Disqualified = false;
-    bool AllContextWritten = false;
-    bool HasPairAllocGPR = false;
-    uint64_t AlreadyReservedMask = 0ULL;
-    uint32_t MaxLoopPinnedFPRs = 0;
+  // Step 1 helper: Scan all ops in a region for disqualifying clobbers, SRA/context writes,
+  // pair allocations, and already-reserved registers from inner loops / shared diamonds.
+  auto ScanRegionState = [&](const fextl::vector<uint32_t>& Blocks, bool& OutDisqualified, bool& OutAllContextWritten,
+                             bool& OutHasPairAllocGPR, uint64_t& OutAlreadyReservedMask, uint32_t& OutMaxPinnedFPRs) {
+    OutDisqualified = false;
+    OutAllContextWritten = false;
+    OutHasPairAllocGPR = false;
+    OutAlreadyReservedMask = 0ULL;
+    OutMaxPinnedFPRs = 0U;
 
     SRAWritesGPR.assign(32, 0);
     SRAWritesFPR.assign(32, 0);
     WrittenContextRanges.clear();
 
-    for (uint32_t B : LoopBlocks) {
-      AlreadyReservedMask |= BlockReservedRegs[B] | BlockPrePinnedOutMask[B];
-      MaxLoopPinnedFPRs = std::max<uint32_t>(MaxLoopPinnedFPRs, View.GetOp<IROp_CodeBlock>(BlockNodes[B])->NumPinnedFPRs);
+    for (uint32_t B : Blocks) {
+      OutAlreadyReservedMask |= BlockReservedRegs[B] | BlockPrePinnedOutMask[B];
+      OutMaxPinnedFPRs = std::max<uint32_t>(OutMaxPinnedFPRs, View.GetOp<IROp_CodeBlock>(BlockNodes[B])->NumPinnedFPRs);
       for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
         const IROps Op = IROp->Op;
         if (IsDisqualifyingClobberOp(Op)) {
-          Disqualified = true;
-          break;
+          OutDisqualified = true;
+          return;
         }
         switch (Op) {
         case OP_STOREREGISTER: {
@@ -746,40 +900,38 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         }
         case OP_STORECONTEXTINDEXED:
         case OP_CONTEXTCLEAR:
-        case OP_FORMCONTEXTADDRESS: AllContextWritten = true; break;
+        case OP_FORMCONTEXTADDRESS: OutAllContextWritten = true; break;
         case OP_ALLOCATEGPR:
           if (IROp->C<IROp_AllocateGPR>()->ForPair) {
-            HasPairAllocGPR = true;
+            OutHasPairAllocGPR = true;
           }
           break;
-        case OP_ALLOCATEGPRAFTER: HasPairAllocGPR = true; break;
+        case OP_ALLOCATEGPRAFTER: OutHasPairAllocGPR = true; break;
         default: break;
         }
       }
-      if (Disqualified) {
-        break;
-      }
     }
-    if (Disqualified) {
-      continue;
-    }
+  };
 
-    // Step 2: Compute exact peak dynamic GPR and FPR pressure across every block in the loop,
-    // including SRA eviction copies, 0-use dests, and already-reserved registers.
+  // Step 2 helper: Compute exact peak dynamic GPR and FPR pressure across every block in Blocks,
+  // accounting for SRA eviction copies, 0-use dests, and guaranteed immediate SRA coalescing.
+  auto ComputePeakPressure = [&](const fextl::vector<uint32_t>& Blocks, uint32_t OldSSACount, uint32_t& OutMaxPeakGPR, uint32_t& OutMaxPeakFPR) {
     if (LastUseIP.size() < OldSSACount) {
       LastUseIP.resize(OldSSACount, 0U);
     }
+    if (RemovedMark.size() < OldSSACount) {
+      RemovedMark.resize(OldSSACount, 0);
+    }
 
-    uint32_t MaxFullPeakGPR = 0;
-    uint32_t MaxFullPeakFPR = 0;
+    OutMaxPeakGPR = 0U;
+    OutMaxPeakFPR = 0U;
 
-    for (uint32_t B : LoopBlocks) {
+    for (uint32_t B : Blocks) {
       BlockOps.clear();
       for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
         BlockOps.push_back(CodeNode);
       }
 
-      // Record last-use IP (1-based) for every operand used in block B.
       for (uint32_t IP = 1; IP <= BlockOps.size(); ++IP) {
         OrderedNode* CodeNode = BlockOps[IP - 1];
         const auto* IROp = View.GetOp<IROp_Header>(CodeNode);
@@ -797,16 +949,10 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
       std::array<uint32_t, 32> LiveSRAGPR {};
       std::array<uint32_t, 32> LiveSRAFPR {};
-
       uint32_t LiveGPR = 0;
       uint32_t LiveFPR = 0;
       uint32_t PeakGPR = 0;
       uint32_t PeakFPR = 0;
-
-      // Track nodes that currently occupy a dynamic register in B (including evicted SRA loads).
-      if (RemovedMark.size() < OldSSACount) {
-        RemovedMark.resize(OldSSACount, 0);
-      }
 
       for (uint32_t IP = 1; IP <= BlockOps.size(); ++IP) {
         OrderedNode* CodeNode = BlockOps[IP - 1];
@@ -889,30 +1035,50 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           }
         }
 
-        // Destination allocation (conservative: ignores SRA coalescing).
+        // Destination allocation (accounts for guaranteed immediate SRA coalescing).
         if (IR::GetHasDest(Op) && PhysicalRegister(CodeNode).IsInvalid()) {
           const RegClass Class = GetNodeRegClass(IROp);
-          if (Class == RegClass::GPR) {
-            ++LiveGPR;
-            PeakGPR = std::max(PeakGPR, LiveGPR);
-            if (LastUseIP[NodeID] > IP) {
-              RemovedMark[NodeID] = 1;
-            } else if (CodeNode->GetUses() > 0) {
-              // Used only inside this instruction or already dead; immediately freed.
-              --LiveGPR;
-            } else {
-              // 0-use destination leaks its dynamic register for the rest of the block.
-              RemovedMark[NodeID] = 1;
+          if (Class == RegClass::GPR || Class == RegClass::FPR) {
+            bool GuaranteedSRACoalesced = false;
+            if (IR::TiedSource_[Op] < 0 && !IR::CanFault(Op) && !IR::KeepUnused_[Op] && Op != OP_ALLOCATEGPR && Op != OP_ALLOCATEFPR &&
+                Op != OP_ALLOCATEGPRAFTER && CodeNode->GetUses() == 1 && LastUseIP[NodeID] == IP + 1 && IP < BlockOps.size()) {
+              OrderedNode* NextNode = BlockOps[IP];
+              const auto* NextOp = View.GetOp<IROp_Header>(NextNode);
+              if (NextOp->Op == OP_STOREREGISTER) {
+                const PhysicalRegister NextReg(NextNode);
+                const bool ClassMatch =
+                  (Class == RegClass::GPR) ? (NextReg.AsRegClass() == RegClass::GPRFixed) : (NextReg.AsRegClass() == RegClass::FPRFixed);
+                if (ClassMatch && NextReg.Reg < 32) {
+                  const uint32_t Slot = (Class == RegClass::FPR) ? LiveSRAFPR[NextReg.Reg] : LiveSRAGPR[NextReg.Reg];
+                  if (Slot == 0 || LastUseIP[Slot] == 0) {
+                    GuaranteedSRACoalesced = true;
+                  }
+                }
+              }
             }
-          } else if (Class == RegClass::FPR) {
-            ++LiveFPR;
-            PeakFPR = std::max(PeakFPR, LiveFPR);
-            if (LastUseIP[NodeID] > IP) {
-              RemovedMark[NodeID] = 2;
-            } else if (CodeNode->GetUses() > 0) {
-              --LiveFPR;
-            } else {
-              RemovedMark[NodeID] = 2;
+
+            if (!GuaranteedSRACoalesced) {
+              if (Class == RegClass::GPR) {
+                ++LiveGPR;
+                PeakGPR = std::max(PeakGPR, LiveGPR);
+                if (LastUseIP[NodeID] > IP) {
+                  RemovedMark[NodeID] = 1;
+                } else if (CodeNode->GetUses() > 0) {
+                  --LiveGPR;
+                } else {
+                  RemovedMark[NodeID] = 1;
+                }
+              } else {
+                ++LiveFPR;
+                PeakFPR = std::max(PeakFPR, LiveFPR);
+                if (LastUseIP[NodeID] > IP) {
+                  RemovedMark[NodeID] = 2;
+                } else if (CodeNode->GetUses() > 0) {
+                  --LiveFPR;
+                } else {
+                  RemovedMark[NodeID] = 2;
+                }
+              }
             }
           }
         }
@@ -939,9 +1105,1816 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         }
       }
 
-      MaxFullPeakGPR = std::max(MaxFullPeakGPR, PeakGPR);
-      MaxFullPeakFPR = std::max(MaxFullPeakFPR, PeakFPR);
+      OutMaxPeakGPR = std::max(OutMaxPeakGPR, PeakGPR);
+      OutMaxPeakFPR = std::max(OutMaxPeakFPR, PeakFPR);
     }
+  };
+
+  // Shared Step 3 expression table helpers.
+  auto InternExpr = [&](const ExprEntry& Key) -> int32_t {
+    for (size_t i = 0; i < ExprTable.size(); ++i) {
+      if (ExprTable[i].MatchesKey(Key)) {
+        return static_cast<int32_t>(i);
+      }
+    }
+    ExprTable.push_back(Key);
+    return static_cast<int32_t>(ExprTable.size() - 1);
+  };
+
+  auto InternArg = [&](OrderedNodeWrapper Arg, uint32_t OldSSACount) -> int32_t {
+    if (Arg.IsInvalid() || Arg.IsImmediate()) {
+      return -1;
+    }
+    const uint32_t ArgID = Arg.ID().Value;
+    const auto* ArgOp = View.GetOp<IROp_Header>(Arg);
+    if (ArgOp->Op == OP_INLINECONSTANT) {
+      ExprEntry E {};
+      E.ExprKind = ExprEntry::Kind::InlineConst;
+      E.Op = OP_INLINECONSTANT;
+      E.Size = ArgOp->Size;
+      E.ElementSize = ArgOp->ElementSize;
+      E.Class = RegClass::Invalid;
+      E.Imm0 = static_cast<uint64_t>(ArgOp->C<IROp_InlineConstant>()->Constant);
+      E.Depth = 0;
+      return InternExpr(E);
+    }
+    if (ArgID < OldSSACount) {
+      return NodeToExpr[ArgID];
+    }
+    return -1;
+  };
+
+  auto ContextOverlapsWrite = [&](bool AllContextWritten, uint32_t Offset, uint32_t ByteSize) -> bool {
+    if (AllContextWritten) {
+      return true;
+    }
+    const uint32_t End = Offset + ByteSize;
+    for (const auto& R : WrittenContextRanges) {
+      if (Offset < R.End && R.Begin < End) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto TryEvalConstAddr = [&](auto& Self, int32_t ExprIdx, uint64_t& OutAddr) -> bool {
+    if (ExprIdx < 0) {
+      return false;
+    }
+    const auto& E = ExprTable[ExprIdx];
+    switch (E.ExprKind) {
+    case ExprEntry::Kind::InlineConst:
+    case ExprEntry::Kind::Constant: OutAddr = E.Imm0; return true;
+    case ExprEntry::Kind::EntrypointOffset: {
+      uint64_t Val = GuestEntry + static_cast<uint64_t>(static_cast<int64_t>(E.Imm0));
+      if (E.Size == OpSize::i32Bit) {
+        Val &= 0xFFFF'FFFFULL;
+      }
+      OutAddr = Val;
+      return true;
+    }
+    case ExprEntry::Kind::PureOp: {
+      if (E.Size != OpSize::i32Bit && E.Size != OpSize::i64Bit) {
+        return false;
+      }
+      const bool Is32 = (E.Size == OpSize::i32Bit);
+      const uint32_t Bits = Is32 ? 32U : 64U;
+      auto Trunc = [&](uint64_t V) -> uint64_t {
+        return Is32 ? (V & 0xFFFF'FFFFULL) : V;
+      };
+
+      if (E.Op == OP_BFE || E.Op == OP_SBFE) {
+        uint64_t A = 0;
+        if (!Self(Self, E.Child0, A) || E.Aux0 == 0 || static_cast<uint32_t>(E.Aux0) + E.Aux1 > 64U) {
+          return false;
+        }
+        if (E.Op == OP_BFE) {
+          const uint64_t Mask = (E.Aux0 >= 64) ? ~0ULL : ((1ULL << E.Aux0) - 1ULL);
+          OutAddr = Trunc((A >> E.Aux1) & Mask);
+        } else {
+          const uint32_t ShiftLeft = 64U - E.Aux0 - E.Aux1;
+          const int64_t Signed = static_cast<int64_t>(A << ShiftLeft) >> (64U - E.Aux0);
+          OutAddr = Trunc(static_cast<uint64_t>(Signed));
+        }
+        return true;
+      }
+
+      uint64_t A = 0;
+      uint64_t B = 0;
+      if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B)) {
+        return false;
+      }
+      if (E.Op == OP_ADD) {
+        OutAddr = Trunc(A + B);
+        return true;
+      }
+      if (E.Op == OP_SUB) {
+        OutAddr = Trunc(A - B);
+        return true;
+      }
+      if (E.Op == OP_ADDSHIFT || E.Op == OP_SUBSHIFT) {
+        const uint32_t Amt = E.Aux1 & (Bits - 1U);
+        uint64_t Shifted = 0;
+        switch (static_cast<ShiftType>(E.Aux0)) {
+        case ShiftType::LSL: Shifted = Trunc(B) << Amt; break;
+        case ShiftType::LSR: Shifted = Trunc(B) >> Amt; break;
+        case ShiftType::ASR:
+          Shifted = Is32 ? static_cast<uint64_t>(static_cast<int32_t>(B) >> Amt) : static_cast<uint64_t>(static_cast<int64_t>(B) >> Amt);
+          break;
+        case ShiftType::ROR:
+          Shifted =
+            Is32 ? static_cast<uint64_t>(std::rotr(static_cast<uint32_t>(B), static_cast<int>(Amt))) : std::rotr(B, static_cast<int>(Amt));
+          break;
+        default: return false;
+        }
+        OutAddr = Trunc((E.Op == OP_ADDSHIFT) ? (A + Shifted) : (A - Shifted));
+        return true;
+      }
+      if (E.Op == OP_LSHL) {
+        OutAddr = Trunc(Trunc(A) << (B & (Bits - 1U)));
+        return true;
+      }
+      if (E.Op == OP_LSHR) {
+        OutAddr = Trunc(Trunc(A) >> (B & (Bits - 1U)));
+        return true;
+      }
+      if (E.Op == OP_AND) {
+        OutAddr = Trunc(A & B);
+        return true;
+      }
+      if (E.Op == OP_OR) {
+        OutAddr = Trunc(A | B);
+        return true;
+      }
+      if (E.Op == OP_XOR) {
+        OutAddr = Trunc(A ^ B);
+        return true;
+      }
+      return false;
+    }
+    default: return false;
+    }
+  };
+
+  auto AddSignedOffsetChecked = [](uint64_t Base, int64_t SignedOff, uint64_t& OutAddr) -> bool {
+    if (SignedOff >= 0) {
+      const uint64_t Pos = static_cast<uint64_t>(SignedOff);
+      if (Base > UINT64_MAX - Pos) {
+        return false;
+      }
+      OutAddr = Base + Pos;
+      return true;
+    }
+    const uint64_t Neg = 0ULL - static_cast<uint64_t>(SignedOff);
+    if (Base < Neg) {
+      return false;
+    }
+    OutAddr = Base - Neg;
+    return true;
+  };
+
+  auto TryEvalLoadGuestAddr = [&](int32_t AddrExpr, int32_t OffsetExpr, MemOffsetType OffsetType, uint8_t OffsetScale, uint8_t ByteSize,
+                                  bool IsSVE256, uint64_t& OutGuestAddr) -> bool {
+    uint64_t BaseAddr = 0;
+    if (!TryEvalConstAddr(TryEvalConstAddr, AddrExpr, BaseAddr)) {
+      return false;
+    }
+    if (OffsetExpr < 0) {
+      OutGuestAddr = BaseAddr;
+      return true;
+    }
+    uint64_t OffsetVal = 0;
+    if (!TryEvalConstAddr(TryEvalConstAddr, OffsetExpr, OffsetVal)) {
+      return false;
+    }
+    const bool IsInlineOffset = ExprTable[OffsetExpr].ExprKind == ExprEntry::Kind::InlineConst;
+    if (IsInlineOffset) {
+      // GenerateMemOperand adds inline offsets directly without multiplying by OffsetScale.
+      if (OffsetScale != 1) {
+        return false;
+      }
+      return AddSignedOffsetChecked(BaseAddr, static_cast<int64_t>(OffsetVal), OutGuestAddr);
+    }
+
+    if (IsSVE256) {
+      if (OffsetScale != 1 || OffsetType != MemOffsetType::SXTX) {
+        return false;
+      }
+    } else if (OffsetScale != 1 && OffsetScale != ByteSize) {
+      return false;
+    }
+
+    const uint32_t Shift = std::countr_zero(static_cast<uint32_t>(OffsetScale));
+    switch (OffsetType) {
+    case MemOffsetType::UXTW: {
+      const uint64_t Scaled = static_cast<uint64_t>(static_cast<uint32_t>(OffsetVal)) << Shift;
+      if (BaseAddr > UINT64_MAX - Scaled) {
+        return false;
+      }
+      OutGuestAddr = BaseAddr + Scaled;
+      return true;
+    }
+    case MemOffsetType::SXTW: {
+      const int64_t Ext = static_cast<int64_t>(static_cast<int32_t>(OffsetVal));
+      const int64_t Scaled = static_cast<int64_t>(static_cast<uint64_t>(Ext) << Shift);
+      if ((Scaled >> Shift) != Ext) {
+        return false;
+      }
+      return AddSignedOffsetChecked(BaseAddr, Scaled, OutGuestAddr);
+    }
+    case MemOffsetType::SXTX: {
+      const int64_t Ext = static_cast<int64_t>(OffsetVal);
+      const int64_t Scaled = static_cast<int64_t>(static_cast<uint64_t>(Ext) << Shift);
+      if ((Scaled >> Shift) != Ext) {
+        return false;
+      }
+      return AddSignedOffsetChecked(BaseAddr, Scaled, OutGuestAddr);
+    }
+    default: return false;
+    }
+  };
+
+  auto TryInternNode = [&](OrderedNode* CodeNode, const IROp_Header* IROp, uint32_t OldSSACount, bool AllContextWritten,
+                           bool AllowPrePinned, const std::array<int32_t, 32>* LocalGPRVal, const std::array<int32_t, 32>* LocalFPRVal,
+                           const std::array<OpSize, 32>* LocalFPRSize) -> int32_t {
+    const IROps Op = IROp->Op;
+    if (!IR::GetHasDest(Op) || (!AllowPrePinned && !PhysicalRegister(CodeNode).IsInvalid())) {
+      return -1;
+    }
+
+    if (Op == OP_COPY) {
+      const int32_t C0 = InternArg(IROp->Args[0], OldSSACount);
+      if (C0 >= 0 && ExprTable[C0].Class == RegClass::GPR) {
+        return C0;
+      }
+      return -1;
+    }
+
+    if (Op == OP_LOADREGISTER) {
+      const auto* Load = IROp->C<IROp_LoadRegister>();
+      if (Load->Reg < 32 && (Load->Class == RegClass::GPR || Load->Class == RegClass::FPR)) {
+        if (Load->Class == RegClass::GPR && LocalGPRVal != nullptr) {
+          const int32_t LocalVal = (*LocalGPRVal)[Load->Reg];
+          if (LocalVal >= 0) {
+            return LocalVal;
+          }
+          if (LocalVal == -2) {
+            return -1;
+          }
+        } else if (Load->Class == RegClass::FPR && LocalFPRVal != nullptr && LocalFPRSize != nullptr) {
+          const int32_t LocalVal = (*LocalFPRVal)[Load->Reg];
+          if (LocalVal >= 0) {
+            if (IROp->Size != OpSize::iInvalid && IROp->Size == (*LocalFPRSize)[Load->Reg]) {
+              return LocalVal;
+            }
+            return -1;
+          }
+          if (LocalVal == -2) {
+            return -1;
+          }
+        }
+        const bool Written = (Load->Class == RegClass::FPR) ? (SRAWritesFPR[Load->Reg] != 0) : (SRAWritesGPR[Load->Reg] != 0);
+        if (!Written) {
+          ExprEntry E {};
+          E.ExprKind = ExprEntry::Kind::SRALoad;
+          E.Op = OP_LOADREGISTER;
+          E.Size = IROp->Size;
+          E.ElementSize = IROp->ElementSize;
+          E.Class = Load->Class;
+          E.Imm0 = Load->Reg;
+          E.Depth = 0;
+          E.Cost = 0;
+          E.StandaloneEligible = false;
+          return InternExpr(E);
+        }
+      }
+      return -1;
+    }
+
+    if (Op == OP_ENTRYPOINTOFFSET) {
+      const auto* EO = IROp->C<IROp_EntrypointOffset>();
+      ExprEntry E {};
+      E.ExprKind = ExprEntry::Kind::EntrypointOffset;
+      E.Op = OP_ENTRYPOINTOFFSET;
+      E.Size = IROp->Size;
+      E.ElementSize = IROp->ElementSize;
+      E.Class = RegClass::GPR;
+      E.Imm0 = static_cast<uint64_t>(EO->Offset);
+      E.Depth = 0;
+      E.Cost = (IROp->Size == OpSize::i32Bit) ? 2U : 3U;
+      E.StandaloneEligible = true;
+      return InternExpr(E);
+    }
+
+    if (Op == OP_CONSTANT) {
+      const auto* C = IROp->C<IROp_Constant>();
+      if (C->Pad != ConstPad::NoPad) {
+        return -1;
+      }
+      const uint32_t Insns = EstimateLoadConstantInsns(static_cast<uint64_t>(C->Constant));
+      ExprEntry E {};
+      E.ExprKind = ExprEntry::Kind::Constant;
+      E.Op = OP_CONSTANT;
+      E.Size = IROp->Size;
+      E.ElementSize = IROp->ElementSize;
+      E.Class = RegClass::GPR;
+      E.Imm0 = static_cast<uint64_t>(C->Constant);
+      E.Imm1 = static_cast<uint64_t>(static_cast<uint32_t>(C->MaxBytes));
+      E.Depth = 0;
+      E.Cost = Insns;
+      E.StandaloneEligible = (Insns >= 2U);
+      return InternExpr(E);
+    }
+
+    if (Op == OP_VECTORIMM) {
+      if (IROp->Size != OpSize::i256Bit) {
+        const auto* VI = IROp->C<IROp_VectorImm>();
+        ExprEntry E {};
+        E.ExprKind = ExprEntry::Kind::VectorImm;
+        E.Op = OP_VECTORIMM;
+        E.Size = IROp->Size;
+        E.ElementSize = IROp->ElementSize;
+        E.Class = RegClass::FPR;
+        E.Imm0 = VI->Immediate;
+        E.Aux0 = VI->ShiftAmount;
+        E.Aux1 = VI->Do64BitExpansion ? 1U : 0U;
+        E.Depth = 0;
+        E.Cost = 1U;
+        E.StandaloneEligible = false;
+        return InternExpr(E);
+      }
+      return -1;
+    }
+
+    if (Op == OP_LOADNAMEDVECTORCONSTANT) {
+      const auto* NVC = IROp->C<IROp_LoadNamedVectorConstant>();
+      if (NVC->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO) {
+        return -1;
+      }
+      ExprEntry E {};
+      E.ExprKind = ExprEntry::Kind::NamedVectorConst;
+      E.Op = OP_LOADNAMEDVECTORCONSTANT;
+      E.Size = IROp->Size;
+      E.ElementSize = IROp->ElementSize;
+      E.Class = RegClass::FPR;
+      E.Imm0 = static_cast<uint64_t>(NVC->Constant);
+      E.Depth = 0;
+      E.Cost = 3U; // Literal-pool memory load; pinning eliminates L1 load every iter.
+      E.StandaloneEligible = true;
+      return InternExpr(E);
+    }
+
+    if (Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+      const auto* NVIC = IROp->C<IROp_LoadNamedVectorIndexedConstant>();
+      ExprEntry E {};
+      E.ExprKind = ExprEntry::Kind::NamedVectorIndexedConst;
+      E.Op = OP_LOADNAMEDVECTORINDEXEDCONSTANT;
+      E.Size = IROp->Size;
+      E.ElementSize = IROp->ElementSize;
+      E.Class = RegClass::FPR;
+      E.Imm0 = static_cast<uint64_t>(NVIC->Constant);
+      E.Imm1 = NVIC->Index;
+      E.Depth = 0;
+      E.Cost = 4U; // 2-insn dependent pointer chase (ldr ptr; ldr q, [ptr, #idx]).
+      E.StandaloneEligible = true;
+      return InternExpr(E);
+    }
+
+    if (Op == OP_LOADCONTEXT) {
+      const auto* LC = IROp->C<IROp_LoadContext>();
+      const uint32_t ByteSize = IR::OpSizeToSize(IROp->Size);
+      if ((LC->Class == RegClass::GPR || LC->Class == RegClass::FPR) && IsSafeHoistableContextRange(LC->Offset, ByteSize) &&
+          !ContextOverlapsWrite(AllContextWritten, LC->Offset, ByteSize)) {
+        ExprEntry E {};
+        E.ExprKind = ExprEntry::Kind::LoadContext;
+        E.Op = OP_LOADCONTEXT;
+        E.Size = IROp->Size;
+        E.ElementSize = IROp->ElementSize;
+        E.Class = LC->Class;
+        E.Imm0 = LC->Offset;
+        E.Depth = 0;
+        E.Cost = 2U; // Context memory load from STATE.
+        E.StandaloneEligible = true;
+        return InternExpr(E);
+      }
+      return -1;
+    }
+
+    if (Op == OP_LOADMEM && ROQuery != nullptr) {
+      const auto* LM = IROp->C<IROp_LoadMem>();
+      const RegClass Class = LM->Class;
+      const OpSize Size = IROp->Size;
+      const bool ValidSize =
+        (Class == RegClass::GPR && (Size == OpSize::i8Bit || Size == OpSize::i16Bit || Size == OpSize::i32Bit || Size == OpSize::i64Bit)) ||
+        (Class == RegClass::FPR && (Size == OpSize::i8Bit || Size == OpSize::i16Bit || Size == OpSize::i32Bit || Size == OpSize::i64Bit ||
+                                    Size == OpSize::i128Bit || Size == OpSize::i256Bit));
+      if (ValidSize && LM->Align != OpSize::iInvalid) {
+        const int32_t C0 = InternArg(LM->Addr, OldSSACount);
+        const bool HasOffset = !LM->Offset.IsInvalid();
+        const int32_t C1 = HasOffset ? InternArg(LM->Offset, OldSSACount) : -1;
+        if (C0 >= 0 && (!HasOffset || C1 >= 0)) {
+          const uint8_t ChildDepth = std::max(ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0});
+          const uint8_t ByteSize = static_cast<uint8_t>(IR::OpSizeToSize(Size));
+          uint64_t GuestAddr = 0;
+          bool SameImageSection = false;
+          if (ChildDepth + 1 <= MaxExprDepth &&
+              TryEvalLoadGuestAddr(C0, C1, LM->OffsetType, LM->OffsetScale, ByteSize, Size == OpSize::i256Bit, GuestAddr) &&
+              QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
+            ExprEntry E {};
+            E.ExprKind = ExprEntry::Kind::ReadOnlyLoadMem;
+            E.Op = OP_LOADMEM;
+            E.Size = Size;
+            E.ElementSize = IROp->ElementSize;
+            E.Class = Class;
+            E.Aux0 = static_cast<uint8_t>(LM->Align);
+            E.Aux1 = static_cast<uint8_t>(LM->OffsetType);
+            E.Imm0 = LM->OffsetScale;
+            E.Child0 = C0;
+            E.Child1 = C1;
+            E.Depth = static_cast<uint8_t>(ChildDepth + 1);
+            E.ROGuestAddr = GuestAddr;
+            E.ROByteSize = ByteSize;
+            E.ROSameImageSection = SameImageSection;
+            E.Cost = 4U + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U);
+            E.StandaloneEligible = true;
+            return InternExpr(E);
+          }
+        }
+      }
+      return -1;
+    }
+
+    if (Op == OP_LOADMEMSIGNED && ROQuery != nullptr) {
+      const auto* LMS = IROp->C<IROp_LoadMemSigned>();
+      const OpSize DestSize = IROp->Size;
+      const OpSize LoadSize = LMS->LoadSize;
+      const bool ValidDest = (DestSize == OpSize::i16Bit || DestSize == OpSize::i32Bit || DestSize == OpSize::i64Bit);
+      const bool ValidLoad = (LoadSize == OpSize::i8Bit || LoadSize == OpSize::i16Bit || LoadSize == OpSize::i32Bit);
+      if (ValidDest && ValidLoad && LMS->Align != OpSize::iInvalid) {
+        const int32_t C0 = InternArg(LMS->Addr, OldSSACount);
+        const bool HasOffset = !LMS->Offset.IsInvalid();
+        const int32_t C1 = HasOffset ? InternArg(LMS->Offset, OldSSACount) : -1;
+        if (C0 >= 0 && (!HasOffset || C1 >= 0)) {
+          const uint8_t ChildDepth = std::max(ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0});
+          const uint8_t ByteSize = static_cast<uint8_t>(IR::OpSizeToSize(LoadSize));
+          uint64_t GuestAddr = 0;
+          bool SameImageSection = false;
+          if (ChildDepth + 1 <= MaxExprDepth && TryEvalLoadGuestAddr(C0, C1, LMS->OffsetType, LMS->OffsetScale, ByteSize, false, GuestAddr) &&
+              QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
+            ExprEntry E {};
+            E.ExprKind = ExprEntry::Kind::ReadOnlyLoadMemSigned;
+            E.Op = OP_LOADMEMSIGNED;
+            E.Size = DestSize;
+            E.ElementSize = IROp->ElementSize;
+            E.Class = RegClass::GPR;
+            E.Aux0 = static_cast<uint8_t>(LMS->Align);
+            E.Aux1 = static_cast<uint8_t>(LMS->OffsetType);
+            E.Imm0 = LMS->OffsetScale;
+            E.Imm1 = static_cast<uint64_t>(LoadSize);
+            E.Child0 = C0;
+            E.Child1 = C1;
+            E.Depth = static_cast<uint8_t>(ChildDepth + 1);
+            E.ROGuestAddr = GuestAddr;
+            E.ROByteSize = ByteSize;
+            E.ROSameImageSection = SameImageSection;
+            E.Cost = 4U + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U);
+            E.StandaloneEligible = true;
+            return InternExpr(E);
+          }
+        }
+      }
+      return -1;
+    }
+
+    if (IsPureHoistableOp(IROp)) {
+      const int NumArgs = IR::GetRAArgs(Op);
+      if (NumArgs < 1 || NumArgs > 3) {
+        return -1;
+      }
+      const int32_t C0 = InternArg(IROp->Args[0], OldSSACount);
+      if (C0 < 0) {
+        return -1;
+      }
+      int32_t C1 = -1;
+      if (NumArgs >= 2) {
+        C1 = InternArg(IROp->Args[1], OldSSACount);
+        if (C1 < 0) {
+          return -1;
+        }
+      }
+      int32_t C2 = -1;
+      if (NumArgs == 3) {
+        C2 = InternArg(IROp->Args[2], OldSSACount);
+        if (C2 < 0) {
+          return -1;
+        }
+      }
+      const uint8_t ChildDepth =
+        std::max({ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0}, C2 >= 0 ? ExprTable[C2].Depth : uint8_t {0}});
+      if (ChildDepth + 1 > MaxExprDepth) {
+        return -1;
+      }
+
+      const RegClass Class = GetNodeRegClass(IROp);
+      if (Class != RegClass::GPR && Class != RegClass::FPR) {
+        return -1;
+      }
+
+      ExprEntry E {};
+      E.ExprKind = ExprEntry::Kind::PureOp;
+      E.Op = Op;
+      E.Size = IROp->Size;
+      E.ElementSize = IROp->ElementSize;
+      E.Class = Class;
+      E.Child0 = C0;
+      E.Child1 = C1;
+      E.Child2 = C2;
+      E.Depth = static_cast<uint8_t>(ChildDepth + 1);
+      E.Cost = PureOpCost(Op) + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U) + (C2 >= 0 ? ExprTable[C2].Cost : 0U);
+      E.StandaloneEligible = true;
+
+      switch (Op) {
+      case OP_BFE: {
+        const auto* Bfe = IROp->C<IROp_Bfe>();
+        E.Aux0 = Bfe->Width;
+        E.Aux1 = Bfe->lsb;
+        // 32-bit zero-extending Bfe of an SRA register is folded away for free by KillMove.
+        if (Bfe->Width == 32 && Bfe->lsb == 0 && ExprTable[C0].ExprKind == ExprEntry::Kind::SRALoad) {
+          E.StandaloneEligible = false;
+        }
+        break;
+      }
+      case OP_SBFE: {
+        const auto* Sbfe = IROp->C<IROp_Sbfe>();
+        E.Aux0 = Sbfe->Width;
+        E.Aux1 = Sbfe->lsb;
+        break;
+      }
+      case OP_BFI: {
+        const auto* Bfi = IROp->C<IROp_Bfi>();
+        E.Aux0 = Bfi->Width;
+        E.Aux1 = Bfi->lsb;
+        break;
+      }
+      case OP_BFXIL: {
+        const auto* Bfxil = IROp->C<IROp_Bfxil>();
+        E.Aux0 = Bfxil->Width;
+        E.Aux1 = Bfxil->lsb;
+        break;
+      }
+      case OP_EXTR: E.Aux0 = IROp->C<IROp_Extr>()->LSB; break;
+      case OP_ADDSHIFT:
+      case OP_SUBSHIFT:
+      case OP_ANDSHIFT:
+      case OP_XORSHIFT:
+      case OP_XORNSHIFT: {
+        const auto* Sh = IROp->C<IROp_AddShift>();
+        E.Aux0 = static_cast<uint8_t>(Sh->Shift);
+        E.Aux1 = Sh->ShiftAmount;
+        break;
+      }
+      case OP_ORLSHL:
+      case OP_ORLSHR:
+      case OP_ORNROR: {
+        const auto* OrSh = IROp->C<IROp_Orlshl>();
+        E.Aux0 = OrSh->BitShift;
+        break;
+      }
+      case OP_VMOV:
+        if (IROp->Size == OpSize::i128Bit && ExprTable[C0].ExprKind == ExprEntry::Kind::SRALoad) {
+          E.StandaloneEligible = false;
+        }
+        break;
+      case OP_VINSGPR: E.Aux0 = IROp->C<IROp_VInsGPR>()->DestIdx; break;
+      case OP_VEXTRACTTOGPR: E.Aux0 = IROp->C<IROp_VExtractToGPR>()->Index; break;
+      case OP_VDUPELEMENT: E.Aux0 = IROp->C<IROp_VDupElement>()->Index; break;
+      case OP_VSHLI: E.Aux0 = IROp->C<IROp_VShlI>()->BitShift; break;
+      case OP_VUSHRI: E.Aux0 = IROp->C<IROp_VUShrI>()->BitShift; break;
+      case OP_VSSHRI: E.Aux0 = IROp->C<IROp_VSShrI>()->BitShift; break;
+      case OP_VUSHRNI: E.Aux0 = IROp->C<IROp_VUShrNI>()->BitShift; break;
+      case OP_VSSHLL: E.Aux0 = IROp->C<IROp_VSSHLL>()->BitShift; break;
+      case OP_VSSHLL2: E.Aux0 = IROp->C<IROp_VSSHLL2>()->BitShift; break;
+      case OP_VINSELEMENT: {
+        const auto* Ins = IROp->C<IROp_VInsElement>();
+        E.Aux0 = Ins->DestIdx;
+        E.Aux1 = Ins->SrcIdx;
+        break;
+      }
+      case OP_VEXTR: E.Aux0 = IROp->C<IROp_VExtr>()->Index; break;
+      case OP_VANDIMM: E.Imm0 = IROp->C<IROp_VAndImm>()->Immediate; break;
+      default: break;
+      }
+
+      return InternExpr(E);
+    }
+
+    return -1;
+  };
+
+  // Step 3 helper: Value-number invariant expressions in block B with intra-block SRA
+  // StoreRegister -> LoadRegister value forwarding, and mark strictly shadowed
+  // StoreRegister nodes overwritten later in the same block with no intervening faults.
+  auto ScanBlockExpressionsAndShadowedStores = [&](uint32_t B, uint32_t OldSSACount, bool AllContextWritten) {
+    std::array<int32_t, 32> LocalGPRVal;
+    std::array<int32_t, 32> LocalFPRVal;
+    std::array<OpSize, 32> LocalFPRSize;
+    LocalGPRVal.fill(-1);
+    LocalFPRVal.fill(-1);
+    LocalFPRSize.fill(OpSize::iInvalid);
+
+    BlockOps.clear();
+    for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
+      BlockOps.push_back(CodeNode);
+      const uint32_t NodeID = View.GetID(CodeNode).Value;
+      const IROps Op = IROp->Op;
+
+      if (Op == OP_STOREREGISTER) {
+        const PhysicalRegister Reg(CodeNode);
+        const auto* StoreOp = IROp->C<IROp_StoreRegister>();
+        const int32_t ValExpr = IsValidDynamicArg(View, StoreOp->Value) ? InternArg(StoreOp->Value, OldSSACount) : -1;
+        if (Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < 32) {
+          LocalGPRVal[Reg.Reg] = (ValExpr >= 0 && ExprTable[ValExpr].Class == RegClass::GPR) ? ValExpr : -2;
+        } else if (Reg.AsRegClass() == RegClass::FPRFixed && Reg.Reg < 32) {
+          if (ValExpr >= 0 && ExprTable[ValExpr].Class == RegClass::FPR && IROp->Size != OpSize::iInvalid) {
+            LocalFPRVal[Reg.Reg] = ValExpr;
+            LocalFPRSize[Reg.Reg] = IROp->Size;
+          } else {
+            LocalFPRVal[Reg.Reg] = -2;
+            LocalFPRSize[Reg.Reg] = OpSize::iInvalid;
+          }
+        }
+        continue;
+      }
+
+      if (Op == OP_STOREPF) {
+        if (Config.FirstFlagReg < 32) {
+          LocalGPRVal[Config.FirstFlagReg] = -2;
+        }
+        continue;
+      }
+      if (Op == OP_STOREAF) {
+        if (Config.FirstFlagReg + 1 < 32) {
+          LocalGPRVal[Config.FirstFlagReg + 1] = -2;
+        }
+        continue;
+      }
+
+      const int32_t ExprIdx =
+        TryInternNode(CodeNode, IROp, OldSSACount, AllContextWritten, /*AllowPrePinned=*/false, &LocalGPRVal, &LocalFPRVal, &LocalFPRSize);
+      if (ExprIdx >= 0) {
+        NodeToExpr[NodeID] = ExprIdx;
+        if (Op != OP_COPY && Op != OP_LOADREGISTER) {
+          ++ExprTable[ExprIdx].DefCount;
+        }
+      } else if (!IsSRAPreservingForForwarding(Op)) {
+        LocalGPRVal.fill(-2);
+        LocalFPRVal.fill(-2);
+        LocalFPRSize.fill(OpSize::iInvalid);
+      }
+    }
+
+    // Backward pass: mark StoreRegister ops strictly overwritten later in this block with
+    // no intervening potentially-faulting or side-effecting barrier.
+    uint32_t SeenStoreGPR = 0U;
+    uint32_t SeenStoreFPR = 0U;
+    std::array<OpSize, 32> SeenStoreFPRSize;
+    SeenStoreFPRSize.fill(OpSize::iInvalid);
+
+    for (size_t idx = BlockOps.size(); idx-- > 0;) {
+      OrderedNode* CodeNode = BlockOps[idx];
+      const uint32_t NodeID = View.GetID(CodeNode).Value;
+      const auto* IROp = View.GetOp<IROp_Header>(CodeNode);
+      const IROps Op = IROp->Op;
+
+      if (Op == OP_STOREREGISTER) {
+        const PhysicalRegister Reg(CodeNode);
+        if (Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < 32) {
+          const uint32_t Bit = 1U << Reg.Reg;
+          if ((SeenStoreGPR & Bit) != 0U) {
+            if (NodeID < OldSSACount) {
+              ShadowedStoreMark[NodeID] = 1;
+            }
+          } else {
+            SeenStoreGPR |= Bit;
+          }
+        } else if (Reg.AsRegClass() == RegClass::FPRFixed && Reg.Reg < 32) {
+          const uint32_t Bit = 1U << Reg.Reg;
+          if ((SeenStoreFPR & Bit) != 0U && IROp->Size != OpSize::iInvalid && IROp->Size == SeenStoreFPRSize[Reg.Reg]) {
+            if (NodeID < OldSSACount) {
+              ShadowedStoreMark[NodeID] = 1;
+            }
+          } else if (IROp->Size != OpSize::iInvalid) {
+            SeenStoreFPR |= Bit;
+            SeenStoreFPRSize[Reg.Reg] = IROp->Size;
+          } else {
+            SeenStoreFPR &= ~Bit;
+            SeenStoreFPRSize[Reg.Reg] = OpSize::iInvalid;
+          }
+        }
+      } else if (Op == OP_STOREPF) {
+        if (Config.FirstFlagReg < 32) {
+          SeenStoreGPR &= ~(1U << Config.FirstFlagReg);
+        }
+      } else if (Op == OP_STOREAF) {
+        if (Config.FirstFlagReg + 1 < 32) {
+          SeenStoreGPR &= ~(1U << (Config.FirstFlagReg + 1));
+        }
+      } else if (!IsNonFaultingSRAPreservingOp(Op)) {
+        SeenStoreGPR = 0U;
+        SeenStoreFPR = 0U;
+      }
+    }
+  };
+
+  auto ExprUsesHighSRAFPR = [&](auto& Self, int32_t ExprIdx) -> bool {
+    if (ExprIdx < 0) {
+      return false;
+    }
+    const auto& E = ExprTable[ExprIdx];
+    if (E.ExprKind == ExprEntry::Kind::SRALoad && E.Class == RegClass::FPR && E.Imm0 >= 8U) {
+      return true;
+    }
+    return Self(Self, E.Child0) || Self(Self, E.Child1) || Self(Self, E.Child2);
+  };
+
+  bool CFGDirty = false;
+
+  // Step 7 helper: Select or synthesize a dedicated preheader before TargetHeaderID,
+  // preserving fallthrough layout and propagating InheritedReserved pins into new preheaders.
+  auto EmitPreheaderAndRedirect = [&](uint32_t TargetHeaderID, const fextl::vector<uint32_t>& TargetOutsidePreds, uint64_t NewPinnedMask,
+                                      uint32_t& OutPreheaderID, OrderedNode*& OutPreheaderTerminator) {
+    OutPreheaderID = ~0U;
+    OutPreheaderTerminator = nullptr;
+
+    auto CanReusePreheader = [&](uint32_t PredID) -> bool {
+      if (TargetOutsidePreds.size() != 1 || PredID >= BlockCount || BlockNodes[PredID] == nullptr || BlockTerminators[PredID] == nullptr) {
+        return false;
+      }
+      if (BlockReservedRegs[PredID] != 0ULL || BlockPrePinnedOutMask[PredID] != 0ULL) {
+        return false;
+      }
+      const auto* PredBlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[PredID]);
+      const auto* HeaderBlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[TargetHeaderID]);
+      if (PredBlockOp->NumPinnedFPRs != HeaderBlockOp->NumPinnedFPRs ||
+          (PredBlockOp->PinnedFPRSlots != 0 && PredBlockOp->PinnedFPRSlots != HeaderBlockOp->PinnedFPRSlots)) {
+        return false;
+      }
+      const auto* TermOp = View.GetOp<IROp_Header>(BlockTerminators[PredID]);
+      if (TermOp->Op != OP_JUMP) {
+        return false;
+      }
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[PredID])) {
+        if (IR::GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid() && CodeNode->GetUses() == 0) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (CanReusePreheader(TargetOutsidePreds[0])) {
+      OutPreheaderID = TargetOutsidePreds[0];
+      OutPreheaderTerminator = BlockTerminators[OutPreheaderID];
+      return;
+    }
+
+    // Create a fresh preheader block. If there is a single outside predecessor whose fallthrough
+    // is TargetHeaderID immediately following it in block order, insert the preheader between
+    // Pred and TargetHeaderID to preserve zero-branch fallthrough.
+    OrderedNode* InsertAfterNode = LastBlockNode;
+    if (TargetOutsidePreds.size() == 1) {
+      const uint32_t PredID = TargetOutsidePreds[0];
+      if (PredID < BlockCount && BlockTerminators[PredID] != nullptr && BlockOrder[TargetHeaderID] == BlockOrder[PredID] + 1U) {
+        const auto* TermOp = View.GetOp<IROp_Header>(BlockTerminators[PredID]);
+        if (TermOp->Op == OP_CONDJUMP) {
+          const auto* CJ = TermOp->C<IROp_CondJump>();
+          const uint32_t FalseID = View.GetOp<IROp_CodeBlock>(CJ->FalseBlock)->ID;
+          if (FalseID == TargetHeaderID) {
+            InsertAfterNode = BlockNodes[PredID];
+          }
+        } else if (TermOp->Op == OP_JUMP) {
+          const uint32_t TargetID = View.GetOp<IROp_CodeBlock>(TermOp->C<IROp_Jump>()->TargetBlock)->ID;
+          if (TargetID == TargetHeaderID) {
+            InsertAfterNode = BlockNodes[PredID];
+          }
+        }
+      }
+    }
+
+    auto NewBlock = IREmit->CreateNewCodeBlockAfter(InsertAfterNode);
+    const auto* HeaderBlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[TargetHeaderID]);
+    NewBlock.first->GuestEntryOffset = HeaderBlockOp->GuestEntryOffset;
+    NewBlock.first->NumPinnedFPRs = HeaderBlockOp->NumPinnedFPRs;
+    NewBlock.first->PinnedFPRSlots = HeaderBlockOp->PinnedFPRSlots;
+    OutPreheaderID = NewBlock.first->ID;
+
+    if (InsertAfterNode == LastBlockNode) {
+      LastBlockNode = NewBlock.Node;
+    }
+
+    auto OldCursor = IREmit->GetWriteCursor();
+    IREmit->SetWriteCursor(IREmit->UnwrapNode(NewBlock.first->Begin));
+    auto Jump = IREmit->_Jump(BlockNodes[TargetHeaderID]);
+    OutPreheaderTerminator = Jump.Node;
+    IREmit->SetWriteCursor(OldCursor);
+
+    View = IREmit->ViewIR();
+
+    for (uint32_t PredID : TargetOutsidePreds) {
+      OrderedNode* PredTerm = BlockTerminators[PredID];
+      if (PredTerm == nullptr) {
+        continue;
+      }
+      auto* TermOp = View.GetOp<IROp_Header>(PredTerm);
+      if (TermOp->Op == OP_JUMP) {
+        auto* JumpOp = TermOp->CW<IROp_Jump>();
+        if (View.GetOp<IROp_CodeBlock>(JumpOp->TargetBlock)->ID == TargetHeaderID) {
+          IREmit->SetJumpTarget(JumpOp, NewBlock.Node);
+        }
+      } else if (TermOp->Op == OP_CONDJUMP) {
+        auto* CJ = TermOp->CW<IROp_CondJump>();
+        if (View.GetOp<IROp_CodeBlock>(CJ->TrueBlock)->ID == TargetHeaderID) {
+          IREmit->SetTrueJumpTarget(CJ, NewBlock.Node);
+        }
+        if (View.GetOp<IROp_CodeBlock>(CJ->FalseBlock)->ID == TargetHeaderID) {
+          IREmit->SetFalseJumpTarget(CJ, NewBlock.Node);
+        }
+      } else if (TermOp->Op == OP_SWITCHJUMP) {
+        auto* SwitchOp = TermOp->CW<IROp_SwitchJump>();
+        const auto Targets = View.GetSwitchJumpTargets(SwitchOp);
+        for (uint16_t i = 0; i < SwitchOp->Count; ++i) {
+          if (!Targets[i].IsInvalid() && View.GetOp<IROp_CodeBlock>(Targets[i])->ID == TargetHeaderID) {
+            IREmit->SetSwitchJumpTarget(SwitchOp, i, NewBlock.Node);
+          }
+        }
+        if (!SwitchOp->FallbackBlock.IsInvalid() && View.GetOp<IROp_CodeBlock>(SwitchOp->FallbackBlock)->ID == TargetHeaderID) {
+          IREmit->SetSwitchJumpFallbackTarget(SwitchOp, NewBlock.Node);
+        }
+      }
+    }
+
+    if (BlockReservedRegs.size() <= OutPreheaderID) {
+      BlockReservedRegs.resize(OutPreheaderID + 1, 0ULL);
+      BlockPrePinnedOutMask.resize(OutPreheaderID + 1, 0ULL);
+    }
+
+    // Propagate any already-live pinned registers across TargetOutsidePreds -> NewBlock -> TargetHeaderID
+    // so ConstrainedRAPass preserves outer/diamond pins across newly synthesized inner preheaders.
+    uint64_t InheritedMask = BlockReservedRegs[TargetHeaderID];
+    for (uint32_t PredID : TargetOutsidePreds) {
+      const uint64_t PredLive = (PredID < BlockReservedRegs.size()) ? (BlockReservedRegs[PredID] | BlockPrePinnedOutMask[PredID]) : 0ULL;
+      InheritedMask &= PredLive;
+    }
+    InheritedMask &= ~NewPinnedMask;
+    if (InheritedMask != 0ULL) {
+      BlockReservedRegs[OutPreheaderID] |= InheritedMask;
+      const size_t PinSnapshotSize = RawBlockPins.size();
+      for (size_t i = 0; i < PinSnapshotSize; ++i) {
+        if (RawBlockPins[i].BlockID == TargetHeaderID && (InheritedMask & GetRegBit(RawBlockPins[i].Entry.Reg)) != 0ULL) {
+          RawBlockPins.push_back({OutPreheaderID, RawBlockPins[i].Entry});
+        }
+      }
+    }
+
+    CFGDirty = true;
+  };
+
+  // Step 8 helper: Emit admitted expressions (and invariant dependencies) before PreheaderTerminator.
+  auto EmitAdmittedInPreheader = [&](uint32_t PreheaderID, OrderedNode* PreheaderTerminator) {
+    auto SavedCursor = IREmit->GetWriteCursor();
+    IREmit->SetWriteCursorBefore(PreheaderTerminator);
+
+    fextl::vector<uint32_t> TempConstExprs;
+
+    auto EmitExpr = [&](auto& Self, uint32_t Idx) -> OrderedNode* {
+      auto& E = ExprTable[Idx];
+      if (E.EmittedRef != nullptr) {
+        return E.EmittedRef;
+      }
+
+      OrderedNode* C0 = (E.Child0 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child0)) : nullptr;
+      OrderedNode* C1 = (E.Child1 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child1)) : nullptr;
+      OrderedNode* C2 = (E.Child2 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child2)) : nullptr;
+
+      OrderedNode* Result = nullptr;
+
+      switch (E.ExprKind) {
+      case ExprEntry::Kind::InlineConst: Result = IREmit->_InlineConstant(static_cast<int64_t>(E.Imm0)).Node; break;
+      case ExprEntry::Kind::SRALoad: {
+        auto Pair = IREmit->_LoadRegister(static_cast<uint32_t>(E.Imm0), E.Class, E.Size);
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        break;
+      }
+      case ExprEntry::Kind::EntrypointOffset: {
+        auto Pair = IREmit->_EntrypointOffset(E.Size, static_cast<int64_t>(E.Imm0));
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        break;
+      }
+      case ExprEntry::Kind::Constant: {
+        auto Pair = IREmit->_Constant(static_cast<int64_t>(E.Imm0), ConstPad::NoPad, static_cast<int32_t>(static_cast<uint32_t>(E.Imm1)));
+        Pair.first->Header.Size = E.Size;
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        if (!E.Admitted) {
+          TempConstExprs.push_back(Idx);
+        }
+        break;
+      }
+      case ExprEntry::Kind::VectorImm: {
+        auto Pair = IREmit->_VectorImm(E.Size, E.ElementSize, static_cast<uint8_t>(E.Imm0), E.Aux0, E.Aux1 != 0);
+        Result = Pair.Node;
+        break;
+      }
+      case ExprEntry::Kind::NamedVectorConst: {
+        auto Pair = IREmit->_LoadNamedVectorConstant(E.Size, static_cast<NamedVectorConstant>(E.Imm0));
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        break;
+      }
+      case ExprEntry::Kind::NamedVectorIndexedConst: {
+        auto Pair = IREmit->_LoadNamedVectorIndexedConstant(E.Size, static_cast<IndexNamedVectorConstant>(E.Imm0), static_cast<uint32_t>(E.Imm1));
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        break;
+      }
+      case ExprEntry::Kind::LoadContext: {
+        auto Pair = IREmit->_LoadContext(E.Size, E.Class, static_cast<uint32_t>(E.Imm0));
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        break;
+      }
+      case ExprEntry::Kind::ReadOnlyLoadMem: {
+        auto Pair = IREmit->_LoadMem(E.Class, E.Size, C0, C1 ? C1 : IREmit->Invalid(), static_cast<OpSize>(E.Aux0),
+                                     static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        RecordEmittedROPages(E.ROGuestAddr, E.ROByteSize, E.ROSameImageSection);
+        break;
+      }
+      case ExprEntry::Kind::ReadOnlyLoadMemSigned: {
+        auto Pair = IREmit->_LoadMemSigned(E.Size, static_cast<OpSize>(E.Imm1), C0, C1 ? C1 : IREmit->Invalid(),
+                                           static_cast<OpSize>(E.Aux0), static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        RecordEmittedROPages(E.ROGuestAddr, E.ROByteSize, E.ROSameImageSection);
+        break;
+      }
+      case ExprEntry::Kind::PureOp: {
+        switch (E.Op) {
+        case OP_ADD: Result = IREmit->_Add(E.Size, C0, C1).Node; break;
+        case OP_SUB: Result = IREmit->_Sub(E.Size, C0, C1).Node; break;
+        case OP_AND: Result = IREmit->_And(E.Size, C0, C1).Node; break;
+        case OP_OR: Result = IREmit->_Or(E.Size, C0, C1).Node; break;
+        case OP_XOR: Result = IREmit->_Xor(E.Size, C0, C1).Node; break;
+        case OP_ANDN: Result = IREmit->_Andn(E.Size, C0, C1).Node; break;
+        case OP_LSHL: Result = IREmit->_Lshl(E.Size, C0, C1).Node; break;
+        case OP_LSHR: Result = IREmit->_Lshr(E.Size, C0, C1).Node; break;
+        case OP_ASHR: Result = IREmit->_Ashr(E.Size, C0, C1).Node; break;
+        case OP_ROR: Result = IREmit->_Ror(E.Size, C0, C1).Node; break;
+        case OP_MUL: Result = IREmit->_Mul(E.Size, C0, C1).Node; break;
+        case OP_UMUL: Result = IREmit->_UMul(E.Size, C0, C1).Node; break;
+        case OP_SMULL: Result = IREmit->_SMull(C0, C1).Node; break;
+        case OP_UMULL: Result = IREmit->_UMull(C0, C1).Node; break;
+        case OP_MULADD: Result = IREmit->_MulAdd(E.Size, C0, C1, C2).Node; break;
+        case OP_MULSUB: Result = IREmit->_MulSub(E.Size, C0, C1, C2).Node; break;
+        case OP_SMULADDL: Result = IREmit->_SMulAddL(C0, C1, C2).Node; break;
+        case OP_SMULSUBL: Result = IREmit->_SMulSubL(C0, C1, C2).Node; break;
+        case OP_UMULADDL: Result = IREmit->_UMulAddL(C0, C1, C2).Node; break;
+        case OP_UMULSUBL: Result = IREmit->_UMulSubL(C0, C1, C2).Node; break;
+        case OP_MULH: Result = IREmit->_MulH(E.Size, C0, C1).Node; break;
+        case OP_UMULH: Result = IREmit->_UMulH(E.Size, C0, C1).Node; break;
+        case OP_NEG: Result = IREmit->_Neg(E.Size, C0, CondClass::AL).Node; break;
+        case OP_NOT: Result = IREmit->_Not(E.Size, C0).Node; break;
+        case OP_BFE: Result = IREmit->_Bfe(E.Size, E.Aux0, E.Aux1, C0).Node; break;
+        case OP_SBFE: Result = IREmit->_Sbfe(E.Size, E.Aux0, E.Aux1, C0).Node; break;
+        case OP_BFI: Result = IREmit->_Bfi(E.Size, E.Aux0, E.Aux1, C0, C1).Node; break;
+        case OP_BFXIL: Result = IREmit->_Bfxil(E.Size, E.Aux0, E.Aux1, C0, C1).Node; break;
+        case OP_EXTR: Result = IREmit->_Extr(E.Size, C0, C1, E.Aux0).Node; break;
+        case OP_POPCOUNT: Result = IREmit->_Popcount(E.Size, C0).Node; break;
+        case OP_FINDTRAILINGZEROES: Result = IREmit->_FindTrailingZeroes(E.Size, C0).Node; break;
+        case OP_COUNTLEADINGZEROES: Result = IREmit->_CountLeadingZeroes(E.Size, C0).Node; break;
+        case OP_REV: Result = IREmit->_Rev(E.Size, C0).Node; break;
+        case OP_RBIT: Result = IREmit->_Rbit(E.Size, C0).Node; break;
+        case OP_ADDSHIFT: Result = IREmit->_AddShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_SUBSHIFT: Result = IREmit->_SubShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_ANDSHIFT: Result = IREmit->_AndShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_XORSHIFT: Result = IREmit->_XorShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_XORNSHIFT: Result = IREmit->_XornShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_ORLSHL: Result = IREmit->_Orlshl(E.Size, C0, C1, E.Aux0).Node; break;
+        case OP_ORLSHR: Result = IREmit->_Orlshr(E.Size, C0, C1, E.Aux0).Node; break;
+        case OP_ORNROR: Result = IREmit->_Ornror(E.Size, C0, C1, E.Aux0).Node; break;
+        case OP_ABS: Result = IREmit->_Abs(E.Size, C0).Node; break;
+        case OP_SMIN: Result = IREmit->_SMin(E.Size, C0, C1).Node; break;
+        case OP_SMAX: Result = IREmit->_SMax(E.Size, C0, C1).Node; break;
+        case OP_UMIN: Result = IREmit->_UMin(E.Size, C0, C1).Node; break;
+        case OP_UMAX: Result = IREmit->_UMax(E.Size, C0, C1).Node; break;
+        case OP_VDUPFROMGPR: Result = IREmit->_VDupFromGPR(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VCASTFROMGPR: Result = IREmit->_VCastFromGPR(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VLOADTWOGPRS: Result = IREmit->_VLoadTwoGPRs(C0, C1).Node; break;
+        case OP_VINSGPR: Result = IREmit->_VInsGPR(E.Size, E.ElementSize, E.Aux0, C0, C1).Node; break;
+        case OP_VEXTRACTTOGPR: Result = IREmit->_VExtractToGPR(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
+        case OP_VDUPELEMENT: Result = IREmit->_VDupElement(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
+        case OP_VMOV: Result = IREmit->_VMov(E.Size, C0).Node; break;
+        case OP_VNEG: Result = IREmit->_VNeg(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VABS: Result = IREmit->_VAbs(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VADD: Result = IREmit->_VAdd(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VSUB: Result = IREmit->_VSub(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VMUL: Result = IREmit->_VMul(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VADDP: Result = IREmit->_VAddP(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VUMIN: Result = IREmit->_VUMin(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VUMAX: Result = IREmit->_VUMax(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VSMIN: Result = IREmit->_VSMin(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VSMAX: Result = IREmit->_VSMax(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VAND: Result = IREmit->_VAnd(E.Size, C0, C1).Node; break;
+        case OP_VOR: Result = IREmit->_VOr(E.Size, C0, C1).Node; break;
+        case OP_VXOR: Result = IREmit->_VXor(E.Size, C0, C1).Node; break;
+        case OP_VANDN: Result = IREmit->_VAndn(E.Size, C0, C1).Node; break;
+        case OP_VORN: Result = IREmit->_VOrn(E.Size, C0, C1).Node; break;
+        case OP_VNOT: Result = IREmit->_VNot(E.Size, C0).Node; break;
+        case OP_VANDIMM: Result = IREmit->_VAndImm(E.Size, E.ElementSize, C0, E.Imm0).Node; break;
+        case OP_VEOR3: Result = IREmit->_VEor3(E.Size, C0, C1, C2).Node; break;
+        case OP_VBCAX: Result = IREmit->_VBcax(E.Size, C0, C1, C2).Node; break;
+        case OP_VBSL: Result = IREmit->_VBSL(E.Size, C0, C1, C2).Node; break;
+        case OP_VBLENDMASK: Result = IREmit->_VBlendMask(E.Size, C0, C1, C2).Node; break;
+        case OP_VFCOPYSIGN: Result = IREmit->_VFCopySign(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VMLA: Result = IREmit->_VMLA(E.ElementSize, C0, C1, C2).Node; break;
+        case OP_VMLS: Result = IREmit->_VMLS(E.ElementSize, C0, C1, C2).Node; break;
+        case OP_VCMPEQZ: Result = IREmit->_VCMPEQZ(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VCMPEQ: Result = IREmit->_VCMPEQ(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VCMPGT: Result = IREmit->_VCMPGT(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VCMPGTZ: Result = IREmit->_VCMPGTZ(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VCMPLTZ: Result = IREmit->_VCMPLTZ(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VUCMPGT: Result = IREmit->_VUCMPGT(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VCMPTST: Result = IREmit->_VCMPTST(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VSHLI: Result = IREmit->_VShlI(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
+        case OP_VUSHRI: Result = IREmit->_VUShrI(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
+        case OP_VSSHRI: Result = IREmit->_VSShrI(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
+        case OP_VUSHRNI: Result = IREmit->_VUShrNI(E.Size, E.ElementSize << 1, C0, E.Aux0).Node; break;
+        case OP_VSXTL: Result = IREmit->_VSXTL(E.Size, E.ElementSize >> 1, C0).Node; break;
+        case OP_VSXTL2: Result = IREmit->_VSXTL2(E.Size, E.ElementSize >> 1, C0).Node; break;
+        case OP_VUXTL: Result = IREmit->_VUXTL(E.Size, E.ElementSize >> 1, C0).Node; break;
+        case OP_VUXTL2: Result = IREmit->_VUXTL2(E.Size, E.ElementSize >> 1, C0).Node; break;
+        case OP_VSSHLL: Result = IREmit->_VSSHLL(E.Size, E.ElementSize >> 1, C0, E.Aux0).Node; break;
+        case OP_VSSHLL2: Result = IREmit->_VSSHLL2(E.Size, E.ElementSize >> 1, C0, E.Aux0).Node; break;
+        case OP_VZIP: Result = IREmit->_VZip(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VZIP2: Result = IREmit->_VZip2(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VUNZIP: Result = IREmit->_VUnZip(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VUNZIP2: Result = IREmit->_VUnZip2(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VTRN: Result = IREmit->_VTrn(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VTRN2: Result = IREmit->_VTrn2(E.Size, E.ElementSize, C0, C1).Node; break;
+        case OP_VREV32: Result = IREmit->_VRev32(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VREV64: Result = IREmit->_VRev64(E.Size, E.ElementSize, C0).Node; break;
+        case OP_VINSELEMENT: Result = IREmit->_VInsElement(E.Size, E.ElementSize, E.Aux0, E.Aux1, C0, C1).Node; break;
+        case OP_VEXTR: Result = IREmit->_VExtr(E.Size, E.ElementSize, C0, C1, E.Aux0).Node; break;
+        case OP_VTBL1: Result = IREmit->_VTBL1(E.Size, C0, C1).Node; break;
+        case OP_VTBL2: Result = IREmit->_VTBL2(E.Size, C0, C1, C2).Node; break;
+        case OP_VTBX1: Result = IREmit->_VTBX1(E.Size, C0, C1, C2).Node; break;
+        default: LOGMAN_MSG_A_FMT("Unhandled pure LICM op {}", IR::GetName(E.Op)); break;
+        }
+        break;
+      }
+      }
+
+      E.EmittedRef = Result;
+
+      if (Result != nullptr && E.ExprKind != ExprEntry::Kind::InlineConst) {
+        const uint32_t NewID = IREmit->ViewIR().GetID(Result).Value;
+        if (PrePinnedDefs.size() <= NewID) {
+          PrePinnedDefs.resize(NewID + 1, 0);
+        }
+        if (E.Admitted) {
+          Result->Reg = E.AssignedReg.Raw;
+          Result->CurrentReg = E.AssignedReg.Raw;
+          Result->FoundLastUse = 1;
+          PrePinnedDefs[NewID] = 1;
+          BlockPrePinnedOutMask[PreheaderID] |= GetRegBit(E.AssignedReg);
+        } else {
+          PrePinnedDefs[NewID] = 2;
+        }
+      }
+
+      return Result;
+    };
+
+    for (uint32_t Idx : AdmittedExprs) {
+      EmitExpr(EmitExpr, Idx);
+    }
+    IREmit->SetWriteCursor(SavedCursor);
+
+    // Clean up non-admitted temporary constants only after all admitted expressions have been
+    // emitted, so a constant shared by an enclosing or sibling expression cannot be deleted
+    // before all of its consumers have attached their arguments.
+    for (uint32_t ConstIdx : TempConstExprs) {
+      auto& ConstEntry = ExprTable[ConstIdx];
+      if (!ConstEntry.Admitted && ConstEntry.EmittedRef != nullptr && ConstEntry.EmittedRef->GetUses() == 0) {
+        const uint32_t ConstID = IREmit->ViewIR().GetID(ConstEntry.EmittedRef).Value;
+        IREmit->Remove(ConstEntry.EmittedRef);
+        ConstEntry.EmittedRef = nullptr;
+        if (ConstID < PrePinnedDefs.size()) {
+          PrePinnedDefs[ConstID] = 0;
+        }
+      }
+    }
+  };
+
+  // Step 9 helper: Two-pass cross-block rewrite and unified dead worklist DCE across Blocks.
+  auto RewriteAndDCEBlocks = [&](const fextl::vector<uint32_t>& Blocks, uint32_t OldSSACount) {
+    View = IREmit->ViewIR();
+    RemovedMark.assign(OldSSACount, 0);
+    DeadWorklist.clear();
+
+    // Pass 9a: Rewrite all non-admitted consumer arguments across every block in Blocks first,
+    // so cross-block uses of promoted inner preheader defs drop to 0 before Pass 9b deletes them.
+    for (uint32_t B : Blocks) {
+      BlockOps.clear();
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
+        BlockOps.push_back(CodeNode);
+      }
+
+      for (OrderedNode* CodeNode : BlockOps) {
+        const uint32_t NodeID = View.GetID(CodeNode).Value;
+        if (NodeID < OldSSACount && NodeToExpr[NodeID] >= 0 && ExprTable[NodeToExpr[NodeID]].Admitted) {
+          continue;
+        }
+        const auto* IROp = View.GetOp<IROp_Header>(CodeNode);
+        const int NumArgs = IR::GetRAArgs(IROp->Op);
+        for (int s = 0; s < NumArgs; ++s) {
+          const auto Arg = IROp->Args[s];
+          if (!IsValidDynamicArg(View, Arg)) {
+            continue;
+          }
+          const uint32_t ArgID = Arg.ID().Value;
+          if (ArgID < OldSSACount && NodeToExpr[ArgID] >= 0 && ExprTable[NodeToExpr[ArgID]].Admitted) {
+            IREmit->ReplaceNodeArgument(CodeNode, static_cast<uint8_t>(s), ExprTable[NodeToExpr[ArgID]].EmittedRef);
+          }
+        }
+      }
+
+      for (size_t idx = BlockOps.size(); idx-- > 0;) {
+        OrderedNode* CodeNode = BlockOps[idx];
+        const uint32_t NodeID = View.GetID(CodeNode).Value;
+        if (NodeID < OldSSACount && NodeToExpr[NodeID] >= 0 && ExprTable[NodeToExpr[NodeID]].Admitted) {
+          DeadWorklist.push_back(CodeNode);
+        }
+      }
+    }
+
+    // Pass 9b: Drain unified dead worklist (handles intra-block and cross-block promoted chains),
+    // then eliminate now-dead overwritten invariant StoreRegister ops in straight-line segments
+    // without crossing any potentially-faulting or side-effecting barrier.
+    auto DrainDeadWorklist = [&]() {
+      while (!DeadWorklist.empty()) {
+        OrderedNode* DeadNode = DeadWorklist.back();
+        DeadWorklist.pop_back();
+
+        const uint32_t DeadID = View.GetID(DeadNode).Value;
+        if (DeadID >= OldSSACount || RemovedMark[DeadID] || DeadNode->GetUses() != 0) {
+          continue;
+        }
+
+        const auto* DeadOp = View.GetOp<IROp_Header>(DeadNode);
+        const int NumArgs = IR::GetRAArgs(DeadOp->Op);
+        OrderedNode* SavedArgs[4] {};
+        uint8_t HadUses[4] {};
+        int SavedCount = 0;
+        for (int s = 0; s < NumArgs && s < 4; ++s) {
+          const auto Arg = DeadOp->Args[s];
+          if (!IsValidDynamicArg(View, Arg)) {
+            continue;
+          }
+          const uint32_t ArgID = Arg.ID().Value;
+          if (ArgID < OldSSACount && NodeToExpr[ArgID] >= 0 && ExprTable[NodeToExpr[ArgID]].ExprKind != ExprEntry::Kind::InlineConst &&
+              !RemovedMark[ArgID]) {
+            OrderedNode* ArgNode = View.GetNode(Arg);
+            SavedArgs[SavedCount] = ArgNode;
+            HadUses[SavedCount] = ArgNode->GetUses() > 0 ? 1 : 0;
+            ++SavedCount;
+          }
+        }
+
+        RemovedMark[DeadID] = 1;
+        if (DeadID < PrePinnedDefs.size()) {
+          PrePinnedDefs[DeadID] = 0;
+        }
+        IREmit->Remove(DeadNode);
+
+        for (int s = 0; s < SavedCount; ++s) {
+          if (HadUses[s] && SavedArgs[s]->GetUses() == 0) {
+            const uint32_t ArgID = View.GetID(SavedArgs[s]).Value;
+            if (!RemovedMark[ArgID]) {
+              DeadWorklist.push_back(SavedArgs[s]);
+            }
+          }
+        }
+      }
+    };
+
+    DrainDeadWorklist();
+
+    for (uint32_t B : Blocks) {
+      BlockOps.clear();
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
+        BlockOps.push_back(CodeNode);
+      }
+
+      uint32_t DeadGPRMask = 0U;
+      uint32_t DeadFPRMask = 0U;
+      std::array<OpSize, 32> DeadFPRSize;
+      DeadFPRSize.fill(OpSize::iInvalid);
+
+      for (size_t idx = BlockOps.size(); idx-- > 0;) {
+        OrderedNode* CodeNode = BlockOps[idx];
+        const uint32_t NodeID = View.GetID(CodeNode).Value;
+        if (NodeID < OldSSACount && RemovedMark[NodeID]) {
+          continue;
+        }
+
+        const auto* IROp = View.GetOp<IROp_Header>(CodeNode);
+        const IROps Op = IROp->Op;
+
+        if (Op == OP_STOREREGISTER) {
+          const PhysicalRegister Reg(CodeNode);
+          const auto* StoreOp = IROp->C<IROp_StoreRegister>();
+          const bool IsGPR = (Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < 32);
+          const bool IsFPR = (Reg.AsRegClass() == RegClass::FPRFixed && Reg.Reg < 32);
+          const uint32_t Bit = (IsGPR || IsFPR) ? (1U << Reg.Reg) : 0U;
+          const bool Overwritten = (IsGPR && (DeadGPRMask & Bit) != 0U) ||
+                                   (IsFPR && (DeadFPRMask & Bit) != 0U && IROp->Size != OpSize::iInvalid && IROp->Size == DeadFPRSize[Reg.Reg]);
+
+          if (Overwritten && IsValidDynamicArg(View, StoreOp->Value)) {
+            const uint32_t ValID = StoreOp->Value.ID().Value;
+            const bool ValIsInvariant = (ValID >= OldSSACount) || (NodeToExpr[ValID] >= 0);
+            if (ValIsInvariant) {
+              OrderedNode* ValNode = View.GetNode(StoreOp->Value);
+              const bool ValHadUses = ValNode->GetUses() > 0;
+              if (NodeID < OldSSACount) {
+                RemovedMark[NodeID] = 1;
+              }
+              IREmit->Remove(CodeNode);
+              if (ValHadUses && ValNode->GetUses() == 0 && ValID < OldSSACount && NodeToExpr[ValID] >= 0 && !RemovedMark[ValID]) {
+                DeadWorklist.push_back(ValNode);
+                DrainDeadWorklist();
+              }
+              continue;
+            }
+          }
+
+          if (IsGPR) {
+            DeadGPRMask |= Bit;
+          } else if (IsFPR) {
+            if (IROp->Size != OpSize::iInvalid) {
+              DeadFPRMask |= Bit;
+              DeadFPRSize[Reg.Reg] = IROp->Size;
+            } else {
+              DeadFPRMask &= ~Bit;
+              DeadFPRSize[Reg.Reg] = OpSize::iInvalid;
+            }
+          }
+        } else if (Op == OP_LOADREGISTER) {
+          if (CodeNode->GetUses() == 0) {
+            if (NodeID < OldSSACount && NodeToExpr[NodeID] >= 0 && !RemovedMark[NodeID]) {
+              RemovedMark[NodeID] = 1;
+              IREmit->Remove(CodeNode);
+            }
+          } else {
+            const auto* Load = IROp->C<IROp_LoadRegister>();
+            if (Load->Reg < 32) {
+              if (Load->Class == RegClass::GPR) {
+                DeadGPRMask &= ~(1U << Load->Reg);
+              } else if (Load->Class == RegClass::FPR) {
+                DeadFPRMask &= ~(1U << Load->Reg);
+              }
+            }
+          }
+        } else if (Op == OP_LOADPF || Op == OP_STOREPF) {
+          if (Config.FirstFlagReg < 32) {
+            DeadGPRMask &= ~(1U << Config.FirstFlagReg);
+          }
+        } else if (Op == OP_LOADAF || Op == OP_STOREAF) {
+          if (Config.FirstFlagReg + 1 < 32) {
+            DeadGPRMask &= ~(1U << (Config.FirstFlagReg + 1));
+          }
+        } else if (!IsNonFaultingSRAPreservingOp(Op)) {
+          DeadGPRMask = 0U;
+          DeadFPRMask = 0U;
+        }
+      }
+    }
+  };
+
+  // Phase 1: Guarded {Guard, L1, L2} Diamond Shared-Preheader Hoisting.
+  // When a guard CondJump dominates an unrolled/epilogue loop pair (L1, L2) such that all entries
+  // to L1 and L2 pass through Guard, hoist invariants shared by BOTH L1 and L2 once before Guard
+  // instead of emitting duplicate preheaders for L1 and L2.
+  if (RankedHeaders.size() >= 2) {
+    const uint32_t InitialBlockCount = BlockCount;
+    for (uint32_t G = 1; G < InitialBlockCount; ++G) {
+      if (CFGDirty) {
+        BuildCFG();
+        CFGDirty = false;
+        if (BlockReservedRegs.size() < BlockCount) {
+          BlockReservedRegs.resize(BlockCount, 0ULL);
+          BlockPrePinnedOutMask.resize(BlockCount, 0ULL);
+        }
+      }
+
+      if (G >= BlockCount || BlockNodes[G] == nullptr || BlockEntryPoint[G] || IsCallReturnBlock[G] || BlockTerminators[G] == nullptr) {
+        continue;
+      }
+      if (BlockReservedRegs[G] != 0ULL || BlockPrePinnedOutMask[G] != 0ULL) {
+        continue;
+      }
+
+      const auto* TermOp = View.GetOp<IROp_Header>(BlockTerminators[G]);
+      if (TermOp->Op != OP_CONDJUMP) {
+        continue;
+      }
+      const auto* CJ = TermOp->C<IROp_CondJump>();
+      if (CJ->TrueBlock.IsInvalid() || CJ->FalseBlock.IsInvalid()) {
+        continue;
+      }
+      const uint32_t TrueID = View.GetOp<IROp_CodeBlock>(CJ->TrueBlock)->ID;
+      const uint32_t FalseID = View.GetOp<IROp_CodeBlock>(CJ->FalseBlock)->ID;
+      if (TrueID == FalseID || TrueID == G || FalseID == G) {
+        continue;
+      }
+
+      uint32_t H1 = ~0U;
+      uint32_t H2 = ~0U;
+      bool FoundDiamond = false;
+
+      // Prefer LoopUnrollPass orientation (False = Unrolled L1, True = Epilogue L2), then reversed.
+      const std::array<std::pair<uint32_t, uint32_t>, 2> Orientations = {{{FalseID, TrueID}, {TrueID, FalseID}}};
+      for (const auto& [CandH1, CandH2] : Orientations) {
+        if (!DiscoverNaturalLoop(CandH1)) {
+          continue;
+        }
+        if (OutsidePreds.size() != 1 || OutsidePreds[0] != G || InLoopStamp[G] == CurrentLoopStamp) {
+          continue;
+        }
+        DiamondL1Blocks = LoopBlocks;
+
+        if (!DiscoverNaturalLoop(CandH2)) {
+          continue;
+        }
+        if (InLoopStamp[G] == CurrentLoopStamp) {
+          continue;
+        }
+
+        // Verify L1 and L2 are disjoint.
+        bool Disjoint = true;
+        for (uint32_t B1 : DiamondL1Blocks) {
+          if (InLoopStamp[B1] == CurrentLoopStamp) {
+            Disjoint = false;
+            break;
+          }
+        }
+        if (!Disjoint) {
+          continue;
+        }
+
+        // Verify every external predecessor of H2 is either G or inside L1, and G is one of them.
+        bool HasGPred = false;
+        bool ValidH2Preds = true;
+        for (uint32_t P : OutsidePreds) {
+          if (P == G) {
+            HasGPred = true;
+            continue;
+          }
+          if (std::find(DiamondL1Blocks.begin(), DiamondL1Blocks.end(), P) == DiamondL1Blocks.end()) {
+            ValidH2Preds = false;
+            break;
+          }
+        }
+        if (!HasGPred || !ValidH2Preds) {
+          continue;
+        }
+
+        DiamondL2Blocks = LoopBlocks;
+        H1 = CandH1;
+        H2 = CandH2;
+        FoundDiamond = true;
+        break;
+      }
+
+      if (!FoundDiamond) {
+        continue;
+      }
+
+      // Collect Guard's predecessors and ensure none come from {G} U L1 U L2.
+      BlockRegionTag.assign(BlockCount, 0);
+      BlockRegionTag[G] = 3;
+      for (uint32_t B : DiamondL1Blocks) {
+        BlockRegionTag[B] = 1;
+      }
+      for (uint32_t B : DiamondL2Blocks) {
+        BlockRegionTag[B] = 2;
+      }
+
+      GuardOutsidePreds.clear();
+      bool GuardHasInternalPred = false;
+      for (uint32_t Edge = PredHead[G]; Edge != ~0U; Edge = PredEdges[Edge].Next) {
+        const uint32_t Pred = PredEdges[Edge].Pred;
+        if (Pred < BlockCount && BlockRegionTag[Pred] != 0) {
+          GuardHasInternalPred = true;
+          break;
+        }
+        if (std::find(GuardOutsidePreds.begin(), GuardOutsidePreds.end(), Pred) == GuardOutsidePreds.end()) {
+          GuardOutsidePreds.push_back(Pred);
+        }
+      }
+      if (GuardHasInternalPred || GuardOutsidePreds.empty()) {
+        continue;
+      }
+
+      // Require matching AVXHighPromotion pinned FPR layout across Guard, H1, and H2.
+      const auto* GBlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[G]);
+      const auto* H1BlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[H1]);
+      const auto* H2BlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[H2]);
+      if (GBlockOp->NumPinnedFPRs != H1BlockOp->NumPinnedFPRs || GBlockOp->NumPinnedFPRs != H2BlockOp->NumPinnedFPRs ||
+          GBlockOp->PinnedFPRSlots != H1BlockOp->PinnedFPRSlots || GBlockOp->PinnedFPRSlots != H2BlockOp->PinnedFPRSlots) {
+        continue;
+      }
+
+      // Build unified region {G} U L1 U L2 (deterministic order).
+      LoopBlocks.clear();
+      LoopBlocks.push_back(G);
+      for (uint32_t B : DiamondL1Blocks) {
+        LoopBlocks.push_back(B);
+      }
+      for (uint32_t B : DiamondL2Blocks) {
+        LoopBlocks.push_back(B);
+      }
+
+      View = IREmit->ViewIR();
+      const uint32_t OldSSACount = static_cast<uint32_t>(View.GetSSACount());
+
+      bool Disqualified = false;
+      bool AllContextWritten = false;
+      bool HasPairAllocGPR = false;
+      uint64_t AlreadyReservedMask = 0ULL;
+      uint32_t MaxRegionPinnedFPRs = 0U;
+      ScanRegionState(LoopBlocks, Disqualified, AllContextWritten, HasPairAllocGPR, AlreadyReservedMask, MaxRegionPinnedFPRs);
+      if (Disqualified) {
+        continue;
+      }
+
+      uint32_t MaxFullPeakGPR = 0U;
+      uint32_t MaxFullPeakFPR = 0U;
+      ComputePeakPressure(LoopBlocks, OldSSACount, MaxFullPeakGPR, MaxFullPeakFPR);
+
+      const uint32_t EffectiveDynamicFPRs = Config.NumDynamicFPRs > MaxRegionPinnedFPRs ? (Config.NumDynamicFPRs - MaxRegionPinnedFPRs) : 0U;
+      const uint32_t UsedGPRMask = static_cast<uint32_t>(AlreadyReservedMask & ((1ULL << Config.NumDynamicGPRs) - 1ULL));
+      const uint32_t UsedFPRMask = static_cast<uint32_t>((AlreadyReservedMask >> 32) & ((1ULL << EffectiveDynamicFPRs) - 1ULL));
+      const uint32_t UsedGPRCount = static_cast<uint32_t>(std::popcount(UsedGPRMask));
+      const uint32_t UsedFPRCount = static_cast<uint32_t>(std::popcount(UsedFPRMask));
+
+      const uint32_t MinFreeGPRs = HasPairAllocGPR ? std::max(2U, Config.NumPairGPRs) : 2U;
+      const uint32_t MinFreeFPRs = 2U;
+      const uint32_t NeededGPRs = std::max(MaxFullPeakGPR + 1U, MinFreeGPRs) + UsedGPRCount;
+      const uint32_t NeededFPRs = std::max(MaxFullPeakFPR + 1U, MinFreeFPRs) + UsedFPRCount;
+
+      uint32_t FreeSlotsGPR = Config.NumDynamicGPRs > NeededGPRs ? std::min(Config.NumDynamicGPRs - NeededGPRs, MaxPinnedGPRsPerLoop) : 0U;
+      uint32_t FreeSlotsFPR = EffectiveDynamicFPRs > NeededFPRs ? std::min(EffectiveDynamicFPRs - NeededFPRs, MaxPinnedFPRsPerLoop) : 0U;
+      if (FreeSlotsGPR == 0 && FreeSlotsFPR == 0) {
+        continue;
+      }
+
+      // Value-number invariant expressions across L1 U L2.
+      ExprTable.clear();
+      NodeToExpr.assign(OldSSACount, -1);
+      ShadowedStoreMark.assign(OldSSACount, 0);
+
+      for (uint32_t B : LoopBlocks) {
+        if (B == G) {
+          continue;
+        }
+        ScanBlockExpressionsAndShadowedStores(B, OldSSACount, AllContextWritten);
+      }
+      if (ExprTable.empty()) {
+        continue;
+      }
+
+      // Count frontier consumers separately for L1 and L2.
+      for (uint32_t B : LoopBlocks) {
+        if (B == G) {
+          continue;
+        }
+        const bool IsL1 = (BlockRegionTag[B] == 1);
+        const bool IsHeader = (B == H1 || B == H2);
+        for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
+          const uint32_t UserID = View.GetID(CodeNode).Value;
+          const int32_t UserExpr = NodeToExpr[UserID];
+          const bool UserIsStandalone = (UserExpr >= 0 && ExprTable[UserExpr].StandaloneEligible);
+          if (UserIsStandalone) {
+            continue;
+          }
+          const bool IsStoreReg = (IROp->Op == OP_STOREREGISTER);
+          if (IsStoreReg && UserID < OldSSACount && ShadowedStoreMark[UserID]) {
+            continue;
+          }
+          const int NumArgs = IR::GetRAArgs(IROp->Op);
+          for (int s = 0; s < NumArgs; ++s) {
+            const auto Arg = IROp->Args[s];
+            if (!IsValidDynamicArg(View, Arg)) {
+              continue;
+            }
+            const uint32_t ArgID = Arg.ID().Value;
+            if (ArgID >= OldSSACount) {
+              continue;
+            }
+            const int32_t ArgExpr = NodeToExpr[ArgID];
+            if (ArgExpr < 0) {
+              continue;
+            }
+            auto& E = ExprTable[ArgExpr];
+            E.HasExternalConsumer = true;
+            if (IsL1) {
+              ++E.L1Uses;
+            } else {
+              ++E.L2Uses;
+            }
+            if (IsHeader) {
+              ++E.HeaderUses;
+            } else {
+              ++E.BodyUses;
+            }
+            if (IsStoreReg) {
+              ++E.StoreRegUses;
+            } else {
+              ++E.NonStoreRegUses;
+            }
+          }
+        }
+      }
+
+      uint32_t AvailGPRMask = static_cast<uint32_t>(((1ULL << Config.NumDynamicGPRs) - 1ULL)) & ~UsedGPRMask;
+      uint32_t AvailFPRMask = static_cast<uint32_t>(((1ULL << EffectiveDynamicFPRs) - 1ULL)) & ~UsedFPRMask;
+      if (HasPairAllocGPR && Config.NumPairGPRs < 32) {
+        AvailGPRMask &= ~((1U << Config.NumPairGPRs) - 1U);
+      }
+
+      auto AllocTopReg = [&](RegClass Class) -> PhysicalRegister {
+        if (Class == RegClass::GPR) {
+          if (FreeSlotsGPR == 0 || AvailGPRMask == 0) {
+            return PhysicalRegister::Invalid();
+          }
+          const uint32_t TopBit = 31U - static_cast<uint32_t>(std::countl_zero(AvailGPRMask));
+          AvailGPRMask &= ~(1U << TopBit);
+          --FreeSlotsGPR;
+          return PhysicalRegister(RegClass::GPR, static_cast<uint8_t>(TopBit));
+        }
+        if (Class == RegClass::FPR) {
+          if (FreeSlotsFPR == 0 || AvailFPRMask == 0) {
+            return PhysicalRegister::Invalid();
+          }
+          const uint32_t TopBit = 31U - static_cast<uint32_t>(std::countl_zero(AvailFPRMask));
+          AvailFPRMask &= ~(1U << TopBit);
+          --FreeSlotsFPR;
+          return PhysicalRegister(RegClass::FPR, static_cast<uint8_t>(TopBit));
+        }
+        return PhysicalRegister::Invalid();
+      };
+
+      // Only hoist expressions shared by BOTH L1 and L2 before Guard so L1-only setup (e.g.
+      // unrolled Limit = Bound - StepN) stays off the short-trip G -> L2 path.
+      auto ScoreSharedExpr = [&](const ExprEntry& E) -> uint32_t {
+        if (E.L1Uses == 0 || E.L2Uses == 0 || !E.StandaloneEligible || !E.HasExternalConsumer) {
+          return 0;
+        }
+        if (E.Cost < 2 && (E.NonStoreRegUses == 0 || E.StoreRegUses >= E.DefCount)) {
+          return 0;
+        }
+        const uint32_t WeightedUses = E.HeaderUses * 2U + E.BodyUses;
+        const uint32_t EffectiveCost = (E.NonStoreRegUses == 0 || E.StoreRegUses >= E.DefCount) ? (E.Cost - 1U) : E.Cost;
+        return EffectiveCost * WeightedUses + (E.Depth > 0 ? 1U : 0U);
+      };
+
+      AdmittedExprs.clear();
+
+      auto AdmitSharedRound = [&]() {
+        CandidateIndices.clear();
+        for (uint32_t i = 0; i < ExprTable.size(); ++i) {
+          const auto& E = ExprTable[i];
+          if (!E.Admitted && ScoreSharedExpr(E) > 0) {
+            CandidateIndices.push_back(i);
+          }
+        }
+        if (CandidateIndices.empty()) {
+          return;
+        }
+
+        std::sort(CandidateIndices.begin(), CandidateIndices.end(), [&](uint32_t A, uint32_t B) {
+          const uint32_t SA = ScoreSharedExpr(ExprTable[A]);
+          const uint32_t SB = ScoreSharedExpr(ExprTable[B]);
+          if (SA != SB) {
+            return SA > SB;
+          }
+          if (ExprTable[A].Depth != ExprTable[B].Depth) {
+            return ExprTable[A].Depth > ExprTable[B].Depth;
+          }
+          return A < B;
+        });
+
+        auto RemainingSlotsForClass = [&](RegClass Class) -> uint32_t {
+          if (Class == RegClass::GPR) {
+            return std::min(FreeSlotsGPR, static_cast<uint32_t>(std::popcount(AvailGPRMask)));
+          }
+          if (Class == RegClass::FPR) {
+            return std::min(FreeSlotsFPR, static_cast<uint32_t>(std::popcount(AvailFPRMask)));
+          }
+          return 0U;
+        };
+
+        for (size_t Pos = 0; Pos < CandidateIndices.size(); ++Pos) {
+          const uint32_t Idx = CandidateIndices[Pos];
+          auto& E = ExprTable[Idx];
+          if (E.Admitted) {
+            continue;
+          }
+          if (RemainingSlotsForClass(E.Class) == 1U) {
+            int32_t BestSharedChild = -1;
+            uint32_t BestSharedBenefit = 0;
+            auto CheckSharedChild = [&](int32_t ChildIdx) {
+              if (ChildIdx < 0) {
+                return;
+              }
+              const auto& C = ExprTable[ChildIdx];
+              if (C.Admitted || !C.StandaloneEligible || C.Class != E.Class || C.Cost < 2) {
+                return;
+              }
+              uint32_t SharedParents = 0;
+              uint32_t SharedHeaderParents = 0;
+              uint32_t SharedBodyParents = 0;
+              for (size_t j = Pos; j < CandidateIndices.size(); ++j) {
+                const auto& P = ExprTable[CandidateIndices[j]];
+                if (P.Admitted || P.Class != E.Class) {
+                  continue;
+                }
+                if (P.Child0 == ChildIdx || P.Child1 == ChildIdx || P.Child2 == ChildIdx) {
+                  ++SharedParents;
+                  if (P.HeaderUses > 0) {
+                    ++SharedHeaderParents;
+                  }
+                  if (P.BodyUses > 0) {
+                    ++SharedBodyParents;
+                  }
+                }
+              }
+              if (SharedParents < 2U) {
+                return;
+              }
+              const uint32_t CBlocksWeighted = (SharedHeaderParents > 0 ? 2U : 0U) + SharedBodyParents;
+              const uint32_t Benefit = C.Cost * CBlocksWeighted;
+              if (Benefit > BestSharedBenefit) {
+                BestSharedBenefit = Benefit;
+                BestSharedChild = ChildIdx;
+              }
+            };
+            for (size_t j = Pos; j < CandidateIndices.size(); ++j) {
+              const auto& P = ExprTable[CandidateIndices[j]];
+              if (P.Admitted || P.Class != E.Class) {
+                continue;
+              }
+              CheckSharedChild(P.Child0);
+              CheckSharedChild(P.Child1);
+              CheckSharedChild(P.Child2);
+            }
+            if (BestSharedChild >= 0) {
+              const uint32_t EWeightedUses = E.HeaderUses * 2U + E.BodyUses;
+              const uint32_t EOwnInsts = (E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMem || E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMemSigned) ?
+                                           1U :
+                                           (E.Cost > ExprTable[BestSharedChild].Cost ? (E.Cost - ExprTable[BestSharedChild].Cost) : 1U);
+              if (BestSharedBenefit >= EOwnInsts * EWeightedUses) {
+                auto& C = ExprTable[BestSharedChild];
+                const PhysicalRegister Reg = AllocTopReg(C.Class);
+                if (!Reg.IsInvalid()) {
+                  C.Admitted = true;
+                  C.AssignedReg = Reg;
+                  AdmittedExprs.push_back(static_cast<uint32_t>(BestSharedChild));
+                  continue;
+                }
+              }
+            }
+          }
+          const PhysicalRegister Reg = AllocTopReg(E.Class);
+          if (!Reg.IsInvalid()) {
+            E.Admitted = true;
+            E.AssignedReg = Reg;
+            AdmittedExprs.push_back(Idx);
+          }
+        }
+      };
+
+      AdmitSharedRound();
+
+      bool ExposedChild = false;
+      for (size_t i = ExprTable.size(); i-- > 0;) {
+        const auto& E = ExprTable[i];
+        if (!E.StandaloneEligible || !E.HasExternalConsumer || E.Admitted || E.L1Uses == 0 || E.L2Uses == 0) {
+          continue;
+        }
+        auto ExposeChild = [&](int32_t ChildIdx) {
+          if (ChildIdx < 0) {
+            return;
+          }
+          auto& C = ExprTable[ChildIdx];
+          if (C.Admitted) {
+            return;
+          }
+          C.HasExternalConsumer = true;
+          C.L1Uses += E.L1Uses;
+          C.L2Uses += E.L2Uses;
+          C.HeaderUses += E.HeaderUses;
+          C.BodyUses += E.BodyUses;
+          C.NonStoreRegUses += E.HeaderUses + E.BodyUses;
+          if (C.StandaloneEligible) {
+            ExposedChild = true;
+          }
+        };
+        ExposeChild(E.Child0);
+        ExposeChild(E.Child1);
+        ExposeChild(E.Child2);
+      }
+      if (ExposedChild) {
+        AdmitSharedRound();
+      }
+
+      if (AdmittedExprs.empty()) {
+        continue;
+      }
+
+      uint64_t DiamondPinnedMask = 0ULL;
+      for (uint32_t Idx : AdmittedExprs) {
+        DiamondPinnedMask |= GetRegBit(ExprTable[Idx].AssignedReg);
+      }
+
+      uint32_t PreheaderID = ~0U;
+      OrderedNode* PreheaderTerminator = nullptr;
+      EmitPreheaderAndRedirect(G, GuardOutsidePreds, DiamondPinnedMask, PreheaderID, PreheaderTerminator);
+      EmitAdmittedInPreheader(PreheaderID, PreheaderTerminator);
+
+      // Rewrite and DCE dead ops across L1 U L2 (leaving Guard untouched).
+      DiamondL1Blocks.insert(DiamondL1Blocks.end(), DiamondL2Blocks.begin(), DiamondL2Blocks.end());
+      RewriteAndDCEBlocks(DiamondL1Blocks, OldSSACount);
+
+      // Reserve and bind pinned regs across the full diamond {G} U L1 U L2.
+      for (uint32_t B : LoopBlocks) {
+        BlockReservedRegs[B] |= DiamondPinnedMask;
+        for (uint32_t Idx : AdmittedExprs) {
+          RawBlockPins.push_back({B, {ExprTable[Idx].AssignedReg, ExprTable[Idx].EmittedRef}});
+        }
+      }
+
+      AnyHoisted = true;
+    }
+  }
+
+  // Phase 2: Per-loop LICM (innermost-first) with nested-loop outer-hoist promotion.
+  for (const auto& [InitialSize, HeaderID] : RankedHeaders) {
+    if (CFGDirty) {
+      BuildCFG();
+      CFGDirty = false;
+      if (BlockReservedRegs.size() < BlockCount) {
+        BlockReservedRegs.resize(BlockCount, 0ULL);
+        BlockPrePinnedOutMask.resize(BlockCount, 0ULL);
+      }
+    }
+
+    if (!DiscoverNaturalLoop(HeaderID)) {
+      continue;
+    }
+
+    // Deterministic order for loop blocks: Header first, then sorted by BlockOrder.
+    std::sort(LoopBlocks.begin(), LoopBlocks.end(), [&](uint32_t A, uint32_t B) {
+      if (A == HeaderID) {
+        return true;
+      }
+      if (B == HeaderID) {
+        return false;
+      }
+      return BlockOrder[A] < BlockOrder[B];
+    });
+
+    View = IREmit->ViewIR();
+    const uint32_t OldSSACount = static_cast<uint32_t>(View.GetSSACount());
+
+    // Step 1: Scan loop blocks for clobbers, SRA/context writes, pair allocs, and reserved regs.
+    bool Disqualified = false;
+    bool AllContextWritten = false;
+    bool HasPairAllocGPR = false;
+    uint64_t AlreadyReservedMask = 0ULL;
+    uint32_t MaxLoopPinnedFPRs = 0U;
+    ScanRegionState(LoopBlocks, Disqualified, AllContextWritten, HasPairAllocGPR, AlreadyReservedMask, MaxLoopPinnedFPRs);
+    if (Disqualified) {
+      continue;
+    }
+
+    // Step 2: Compute peak dynamic GPR and FPR pressure across every block in the loop.
+    uint32_t MaxFullPeakGPR = 0U;
+    uint32_t MaxFullPeakFPR = 0U;
+    ComputePeakPressure(LoopBlocks, OldSSACount, MaxFullPeakGPR, MaxFullPeakFPR);
 
     // Dynamic FPRs [NumDynamicFPRs - MaxLoopPinnedFPRs, NumDynamicFPRs) are pinned by AVXHighPromotion.
     const uint32_t EffectiveDynamicFPRs = Config.NumDynamicFPRs > MaxLoopPinnedFPRs ? (Config.NumDynamicFPRs - MaxLoopPinnedFPRs) : 0U;
@@ -958,500 +2931,114 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
     uint32_t FreeSlotsGPR = Config.NumDynamicGPRs > NeededGPRs ? std::min(Config.NumDynamicGPRs - NeededGPRs, MaxPinnedGPRsPerLoop) : 0U;
     uint32_t FreeSlotsFPR = EffectiveDynamicFPRs > NeededFPRs ? std::min(EffectiveDynamicFPRs - NeededFPRs, MaxPinnedFPRsPerLoop) : 0U;
+    const bool CanPromoteGPR = (UsedGPRCount > 0U && NeededGPRs <= Config.NumDynamicGPRs);
+    const bool CanPromoteFPR = (UsedFPRCount > 0U && NeededFPRs <= EffectiveDynamicFPRs);
 
-    if (FreeSlotsGPR == 0 && FreeSlotsFPR == 0) {
+    if (FreeSlotsGPR == 0 && FreeSlotsFPR == 0 && !CanPromoteGPR && !CanPromoteFPR) {
       continue;
     }
 
     // Step 3: Value-number loop-invariant expressions across all blocks in the loop.
-    // Guest memory loads (OP_LOADMEM / OP_LOADMEMSIGNED, never OP_LOADMEMTSO) are hoisted
-    // only when their exact guest byte range is provably backed by mapped read-only pages
-    // via ReadOnlyQuery (e.g. .rdata/.rodata constants and 32-bit absolute constants).
     ExprTable.clear();
     NodeToExpr.assign(OldSSACount, -1);
-
-    auto InternExpr = [&](const ExprEntry& Key) -> int32_t {
-      for (size_t i = 0; i < ExprTable.size(); ++i) {
-        if (ExprTable[i].MatchesKey(Key)) {
-          return static_cast<int32_t>(i);
-        }
-      }
-      ExprTable.push_back(Key);
-      return static_cast<int32_t>(ExprTable.size() - 1);
-    };
-
-    auto InternArg = [&](OrderedNodeWrapper Arg) -> int32_t {
-      if (Arg.IsInvalid() || Arg.IsImmediate()) {
-        return -1;
-      }
-      const uint32_t ArgID = Arg.ID().Value;
-      const auto* ArgOp = View.GetOp<IROp_Header>(Arg);
-      if (ArgOp->Op == OP_INLINECONSTANT) {
-        ExprEntry E {};
-        E.ExprKind = ExprEntry::Kind::InlineConst;
-        E.Op = OP_INLINECONSTANT;
-        E.Size = ArgOp->Size;
-        E.ElementSize = ArgOp->ElementSize;
-        E.Class = RegClass::Invalid;
-        E.Imm0 = static_cast<uint64_t>(ArgOp->C<IROp_InlineConstant>()->Constant);
-        E.Depth = 0;
-        return InternExpr(E);
-      }
-      if (ArgID < OldSSACount) {
-        return NodeToExpr[ArgID];
-      }
-      return -1;
-    };
-
-    auto ContextOverlapsWrite = [&](uint32_t Offset, uint32_t ByteSize) -> bool {
-      if (AllContextWritten) {
-        return true;
-      }
-      const uint32_t End = Offset + ByteSize;
-      for (const auto& R : WrittenContextRanges) {
-        if (Offset < R.End && R.Begin < End) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    auto TryEvalConstAddr = [&](auto& Self, int32_t ExprIdx, uint64_t& OutAddr) -> bool {
-      if (ExprIdx < 0) {
-        return false;
-      }
-      const auto& E = ExprTable[ExprIdx];
-      switch (E.ExprKind) {
-      case ExprEntry::Kind::InlineConst:
-      case ExprEntry::Kind::Constant: OutAddr = E.Imm0; return true;
-      case ExprEntry::Kind::EntrypointOffset: {
-        uint64_t Val = GuestEntry + static_cast<uint64_t>(static_cast<int64_t>(E.Imm0));
-        if (E.Size == OpSize::i32Bit) {
-          Val &= 0xFFFF'FFFFULL;
-        }
-        OutAddr = Val;
-        return true;
-      }
-      case ExprEntry::Kind::PureOp: {
-        if (E.Op == OP_ADD || E.Op == OP_SUB) {
-          uint64_t A = 0;
-          uint64_t B = 0;
-          if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B)) {
-            return false;
-          }
-          uint64_t Res = (E.Op == OP_ADD) ? (A + B) : (A - B);
-          if (E.Size == OpSize::i32Bit) {
-            Res &= 0xFFFF'FFFFULL;
-          } else if (E.Size != OpSize::i64Bit) {
-            return false;
-          }
-          OutAddr = Res;
-          return true;
-        }
-        return false;
-      }
-      default: return false;
-      }
-    };
-
-    auto AddSignedOffsetChecked = [](uint64_t Base, int64_t SignedOff, uint64_t& OutAddr) -> bool {
-      if (SignedOff >= 0) {
-        const uint64_t Pos = static_cast<uint64_t>(SignedOff);
-        if (Base > UINT64_MAX - Pos) {
-          return false;
-        }
-        OutAddr = Base + Pos;
-        return true;
-      }
-      const uint64_t Neg = 0ULL - static_cast<uint64_t>(SignedOff);
-      if (Base < Neg) {
-        return false;
-      }
-      OutAddr = Base - Neg;
-      return true;
-    };
-
-    auto TryEvalLoadGuestAddr = [&](int32_t AddrExpr, int32_t OffsetExpr, MemOffsetType OffsetType, uint8_t OffsetScale, uint8_t ByteSize,
-                                    bool IsSVE256, uint64_t& OutGuestAddr) -> bool {
-      uint64_t BaseAddr = 0;
-      if (!TryEvalConstAddr(TryEvalConstAddr, AddrExpr, BaseAddr)) {
-        return false;
-      }
-      if (OffsetExpr < 0) {
-        OutGuestAddr = BaseAddr;
-        return true;
-      }
-      uint64_t OffsetVal = 0;
-      if (!TryEvalConstAddr(TryEvalConstAddr, OffsetExpr, OffsetVal)) {
-        return false;
-      }
-      const bool IsInlineOffset = ExprTable[OffsetExpr].ExprKind == ExprEntry::Kind::InlineConst;
-      if (IsInlineOffset) {
-        // GenerateMemOperand adds inline offsets directly without multiplying by OffsetScale.
-        if (OffsetScale != 1) {
-          return false;
-        }
-        return AddSignedOffsetChecked(BaseAddr, static_cast<int64_t>(OffsetVal), OutGuestAddr);
-      }
-
-      if (IsSVE256) {
-        if (OffsetScale != 1 || OffsetType != MemOffsetType::SXTX) {
-          return false;
-        }
-      } else if (OffsetScale != 1 && OffsetScale != ByteSize) {
-        return false;
-      }
-
-      const uint32_t Shift = std::countr_zero(static_cast<uint32_t>(OffsetScale));
-      switch (OffsetType) {
-      case MemOffsetType::UXTW: {
-        const uint64_t Scaled = static_cast<uint64_t>(static_cast<uint32_t>(OffsetVal)) << Shift;
-        if (BaseAddr > UINT64_MAX - Scaled) {
-          return false;
-        }
-        OutGuestAddr = BaseAddr + Scaled;
-        return true;
-      }
-      case MemOffsetType::SXTW: {
-        const int64_t Ext = static_cast<int64_t>(static_cast<int32_t>(OffsetVal));
-        const int64_t Scaled = static_cast<int64_t>(static_cast<uint64_t>(Ext) << Shift);
-        if ((Scaled >> Shift) != Ext) {
-          return false;
-        }
-        return AddSignedOffsetChecked(BaseAddr, Scaled, OutGuestAddr);
-      }
-      case MemOffsetType::SXTX: {
-        const int64_t Ext = static_cast<int64_t>(OffsetVal);
-        const int64_t Scaled = static_cast<int64_t>(static_cast<uint64_t>(Ext) << Shift);
-        if ((Scaled >> Shift) != Ext) {
-          return false;
-        }
-        return AddSignedOffsetChecked(BaseAddr, Scaled, OutGuestAddr);
-      }
-      default: return false;
-      }
-    };
+    ShadowedStoreMark.assign(OldSSACount, 0);
 
     for (uint32_t B : LoopBlocks) {
-      for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
-        const uint32_t NodeID = View.GetID(CodeNode).Value;
-        const IROps Op = IROp->Op;
+      ScanBlockExpressionsAndShadowedStores(B, OldSSACount, AllContextWritten);
+    }
 
-        // Skip ops that already have a pre-assigned register or no dest.
-        if (!IR::GetHasDest(Op) || !PhysicalRegister(CodeNode).IsInvalid()) {
+    // Step 3.5: Nested-loop outer-hoist promotion.
+    // Promote outer-invariant pre-pinned definitions from inner preheaders inside LoopBlocks
+    // up into this outer loop's preheader while keeping their exact assigned register (zero
+    // extra register pressure and automatic deduplication against outer-loop invariants).
+    AdmittedExprs.clear();
+    PromotedExprs.clear();
+
+    if (CanPromoteGPR || CanPromoteFPR) {
+      const auto* OuterHeaderOp = View.GetOp<IROp_CodeBlock>(BlockNodes[HeaderID]);
+      for (uint32_t P : LoopBlocks) {
+        if (BlockPrePinnedOutMask[P] == 0ULL) {
           continue;
         }
+        const auto* PBlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[P]);
+        const bool PinnedFPRDiffers =
+          (PBlockOp->NumPinnedFPRs != OuterHeaderOp->NumPinnedFPRs || PBlockOp->PinnedFPRSlots != OuterHeaderOp->PinnedFPRSlots);
 
-        if (Op == OP_LOADREGISTER) {
-          const auto* Load = IROp->C<IROp_LoadRegister>();
-          if (Load->Reg < 32) {
-            const bool Written = (Load->Class == RegClass::FPR) ? (SRAWritesFPR[Load->Reg] != 0) : (SRAWritesGPR[Load->Reg] != 0);
-            if (!Written && (Load->Class == RegClass::GPR || Load->Class == RegClass::FPR)) {
-              ExprEntry E {};
-              E.ExprKind = ExprEntry::Kind::SRALoad;
-              E.Op = OP_LOADREGISTER;
-              E.Size = IROp->Size;
-              E.ElementSize = IROp->ElementSize;
-              E.Class = Load->Class;
-              E.Imm0 = Load->Reg;
-              E.Depth = 0;
-              E.Cost = 0;
-              E.StandaloneEligible = false;
-              NodeToExpr[NodeID] = InternExpr(E);
-            }
-          }
-          continue;
-        }
-
-        if (Op == OP_ENTRYPOINTOFFSET) {
-          const auto* EO = IROp->C<IROp_EntrypointOffset>();
-          ExprEntry E {};
-          E.ExprKind = ExprEntry::Kind::EntrypointOffset;
-          E.Op = OP_ENTRYPOINTOFFSET;
-          E.Size = IROp->Size;
-          E.ElementSize = IROp->ElementSize;
-          E.Class = RegClass::GPR;
-          E.Imm0 = static_cast<uint64_t>(EO->Offset);
-          E.Depth = 0;
-          E.Cost = (IROp->Size == OpSize::i32Bit) ? 2U : 3U;
-          E.StandaloneEligible = true;
-          NodeToExpr[NodeID] = InternExpr(E);
-          continue;
-        }
-
-        if (Op == OP_CONSTANT) {
-          const auto* C = IROp->C<IROp_Constant>();
-          if (C->Pad != ConstPad::NoPad) {
+        for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[P])) {
+          const uint32_t NodeID = View.GetID(CodeNode).Value;
+          if (!IsPrePinnedDef(NodeID)) {
             continue;
           }
-          const uint32_t Insns = EstimateLoadConstantInsns(static_cast<uint64_t>(C->Constant));
-          ExprEntry E {};
-          E.ExprKind = ExprEntry::Kind::Constant;
-          E.Op = OP_CONSTANT;
-          E.Size = IROp->Size;
-          E.ElementSize = IROp->ElementSize;
-          E.Class = RegClass::GPR;
-          E.Imm0 = static_cast<uint64_t>(C->Constant);
-          E.Imm1 = static_cast<uint64_t>(static_cast<uint32_t>(C->MaxBytes));
-          E.Depth = 0;
-          E.Cost = Insns;
-          E.StandaloneEligible = (Insns >= 2U);
-          NodeToExpr[NodeID] = InternExpr(E);
-          continue;
-        }
-
-        if (Op == OP_VECTORIMM) {
-          if (IROp->Size != OpSize::i256Bit) {
-            const auto* VI = IROp->C<IROp_VectorImm>();
-            ExprEntry E {};
-            E.ExprKind = ExprEntry::Kind::VectorImm;
-            E.Op = OP_VECTORIMM;
-            E.Size = IROp->Size;
-            E.ElementSize = IROp->ElementSize;
-            E.Class = RegClass::FPR;
-            E.Imm0 = VI->Immediate;
-            E.Aux0 = VI->ShiftAmount;
-            E.Aux1 = VI->Do64BitExpansion ? 1U : 0U;
-            E.Depth = 0;
-            E.Cost = 1U;
-            E.StandaloneEligible = false;
-            NodeToExpr[NodeID] = InternExpr(E);
-          }
-          continue;
-        }
-
-        if (Op == OP_LOADNAMEDVECTORCONSTANT) {
-          const auto* NVC = IROp->C<IROp_LoadNamedVectorConstant>();
-          if (NVC->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO) {
+          const PhysicalRegister Reg(CodeNode);
+          const RegClass Class = Reg.AsRegClass();
+          const uint64_t Bit = GetRegBit(Reg);
+          if (Bit == 0ULL || (BlockPrePinnedOutMask[P] & Bit) == 0ULL || (BlockReservedRegs[P] & Bit) != 0ULL) {
             continue;
           }
-          ExprEntry E {};
-          E.ExprKind = ExprEntry::Kind::NamedVectorConst;
-          E.Op = OP_LOADNAMEDVECTORCONSTANT;
-          E.Size = IROp->Size;
-          E.ElementSize = IROp->ElementSize;
-          E.Class = RegClass::FPR;
-          E.Imm0 = static_cast<uint64_t>(NVC->Constant);
-          E.Depth = 0;
-          E.Cost = 3U; // Literal-pool memory load; pinning eliminates L1 load every iter.
-          E.StandaloneEligible = true;
-          NodeToExpr[NodeID] = InternExpr(E);
-          continue;
-        }
 
-        if (Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
-          const auto* NVIC = IROp->C<IROp_LoadNamedVectorIndexedConstant>();
-          ExprEntry E {};
-          E.ExprKind = ExprEntry::Kind::NamedVectorIndexedConst;
-          E.Op = OP_LOADNAMEDVECTORINDEXEDCONSTANT;
-          E.Size = IROp->Size;
-          E.ElementSize = IROp->ElementSize;
-          E.Class = RegClass::FPR;
-          E.Imm0 = static_cast<uint64_t>(NVIC->Constant);
-          E.Imm1 = NVIC->Index;
-          E.Depth = 0;
-          E.Cost = 4U; // 2-insn dependent pointer chase (ldr ptr; ldr q, [ptr, #idx]).
-          E.StandaloneEligible = true;
-          NodeToExpr[NodeID] = InternExpr(E);
-          continue;
-        }
-
-        if (Op == OP_LOADCONTEXT) {
-          const auto* LC = IROp->C<IROp_LoadContext>();
-          const uint32_t ByteSize = IR::OpSizeToSize(IROp->Size);
-          if ((LC->Class == RegClass::GPR || LC->Class == RegClass::FPR) && IsSafeHoistableContextRange(LC->Offset, ByteSize) &&
-              !ContextOverlapsWrite(LC->Offset, ByteSize)) {
-            ExprEntry E {};
-            E.ExprKind = ExprEntry::Kind::LoadContext;
-            E.Op = OP_LOADCONTEXT;
-            E.Size = IROp->Size;
-            E.ElementSize = IROp->ElementSize;
-            E.Class = LC->Class;
-            E.Imm0 = LC->Offset;
-            E.Depth = 0;
-            E.Cost = 2U; // Context memory load from STATE.
-            E.StandaloneEligible = true;
-            NodeToExpr[NodeID] = InternExpr(E);
-          }
-          continue;
-        }
-
-        if (Op == OP_LOADMEM && ROQuery != nullptr) {
-          const auto* LM = IROp->C<IROp_LoadMem>();
-          const RegClass Class = LM->Class;
-          const OpSize Size = IROp->Size;
-          const bool ValidSize =
-            (Class == RegClass::GPR && (Size == OpSize::i8Bit || Size == OpSize::i16Bit || Size == OpSize::i32Bit || Size == OpSize::i64Bit)) ||
-            (Class == RegClass::FPR && (Size == OpSize::i8Bit || Size == OpSize::i16Bit || Size == OpSize::i32Bit ||
-                                        Size == OpSize::i64Bit || Size == OpSize::i128Bit || Size == OpSize::i256Bit));
-          if (ValidSize && LM->Align != OpSize::iInvalid) {
-            const int32_t C0 = InternArg(LM->Addr);
-            const bool HasOffset = !LM->Offset.IsInvalid();
-            const int32_t C1 = HasOffset ? InternArg(LM->Offset) : -1;
-            if (C0 >= 0 && (!HasOffset || C1 >= 0)) {
-              const uint8_t ChildDepth = std::max(ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0});
-              const uint8_t ByteSize = static_cast<uint8_t>(IR::OpSizeToSize(Size));
-              uint64_t GuestAddr = 0;
-              bool SameImageSection = false;
-              if (ChildDepth + 1 <= MaxExprDepth &&
-                  TryEvalLoadGuestAddr(C0, C1, LM->OffsetType, LM->OffsetScale, ByteSize, Size == OpSize::i256Bit, GuestAddr) &&
-                  QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
-                ExprEntry E {};
-                E.ExprKind = ExprEntry::Kind::ReadOnlyLoadMem;
-                E.Op = OP_LOADMEM;
-                E.Size = Size;
-                E.ElementSize = IROp->ElementSize;
-                E.Class = Class;
-                E.Aux0 = static_cast<uint8_t>(LM->Align);
-                E.Aux1 = static_cast<uint8_t>(LM->OffsetType);
-                E.Imm0 = LM->OffsetScale;
-                E.Child0 = C0;
-                E.Child1 = C1;
-                E.Depth = static_cast<uint8_t>(ChildDepth + 1);
-                E.ROGuestAddr = GuestAddr;
-                E.ROByteSize = ByteSize;
-                E.ROSameImageSection = SameImageSection;
-                E.Cost = 4U + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U);
-                E.StandaloneEligible = true;
-                NodeToExpr[NodeID] = InternExpr(E);
-              }
-            }
-          }
-          continue;
-        }
-
-        if (Op == OP_LOADMEMSIGNED && ROQuery != nullptr) {
-          const auto* LMS = IROp->C<IROp_LoadMemSigned>();
-          const OpSize DestSize = IROp->Size;
-          const OpSize LoadSize = LMS->LoadSize;
-          const bool ValidDest = (DestSize == OpSize::i16Bit || DestSize == OpSize::i32Bit || DestSize == OpSize::i64Bit);
-          const bool ValidLoad = (LoadSize == OpSize::i8Bit || LoadSize == OpSize::i16Bit || LoadSize == OpSize::i32Bit);
-          if (ValidDest && ValidLoad && LMS->Align != OpSize::iInvalid) {
-            const int32_t C0 = InternArg(LMS->Addr);
-            const bool HasOffset = !LMS->Offset.IsInvalid();
-            const int32_t C1 = HasOffset ? InternArg(LMS->Offset) : -1;
-            if (C0 >= 0 && (!HasOffset || C1 >= 0)) {
-              const uint8_t ChildDepth = std::max(ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0});
-              const uint8_t ByteSize = static_cast<uint8_t>(IR::OpSizeToSize(LoadSize));
-              uint64_t GuestAddr = 0;
-              bool SameImageSection = false;
-              if (ChildDepth + 1 <= MaxExprDepth && TryEvalLoadGuestAddr(C0, C1, LMS->OffsetType, LMS->OffsetScale, ByteSize, false, GuestAddr) &&
-                  QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
-                ExprEntry E {};
-                E.ExprKind = ExprEntry::Kind::ReadOnlyLoadMemSigned;
-                E.Op = OP_LOADMEMSIGNED;
-                E.Size = DestSize;
-                E.ElementSize = IROp->ElementSize;
-                E.Class = RegClass::GPR;
-                E.Aux0 = static_cast<uint8_t>(LMS->Align);
-                E.Aux1 = static_cast<uint8_t>(LMS->OffsetType);
-                E.Imm0 = LMS->OffsetScale;
-                E.Imm1 = static_cast<uint64_t>(LoadSize);
-                E.Child0 = C0;
-                E.Child1 = C1;
-                E.Depth = static_cast<uint8_t>(ChildDepth + 1);
-                E.ROGuestAddr = GuestAddr;
-                E.ROByteSize = ByteSize;
-                E.ROSameImageSection = SameImageSection;
-                E.Cost = 4U + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U);
-                E.StandaloneEligible = true;
-                NodeToExpr[NodeID] = InternExpr(E);
-              }
-            }
-          }
-          continue;
-        }
-
-        if (IsPureHoistableOp(IROp)) {
-          const int NumArgs = IR::GetRAArgs(Op);
-          if (NumArgs < 1 || NumArgs > 3) {
-            continue;
-          }
-          const int32_t C0 = InternArg(IROp->Args[0]);
-          if (C0 < 0) {
-            continue;
-          }
-          int32_t C1 = -1;
-          if (NumArgs >= 2) {
-            C1 = InternArg(IROp->Args[1]);
-            if (C1 < 0) {
+          if (Class == RegClass::GPR) {
+            if (!CanPromoteGPR || Reg.Reg >= Config.NumDynamicGPRs || (HasPairAllocGPR && Reg.Reg < Config.NumPairGPRs)) {
               continue;
             }
-          }
-          int32_t C2 = -1;
-          if (NumArgs == 3) {
-            C2 = InternArg(IROp->Args[2]);
-            if (C2 < 0) {
+          } else if (Class == RegClass::FPR) {
+            if (!CanPromoteFPR || Reg.Reg >= EffectiveDynamicFPRs) {
               continue;
             }
-          }
-          const uint8_t ChildDepth =
-            std::max({ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0}, C2 >= 0 ? ExprTable[C2].Depth : uint8_t {0}});
-          if (ChildDepth + 1 > MaxExprDepth) {
+          } else {
             continue;
           }
 
-          const RegClass Class = GetNodeRegClass(IROp);
-          if (Class != RegClass::GPR && Class != RegClass::FPR) {
-            continue;
-          }
-
-          ExprEntry E {};
-          E.ExprKind = ExprEntry::Kind::PureOp;
-          E.Op = Op;
-          E.Size = IROp->Size;
-          E.ElementSize = IROp->ElementSize;
-          E.Class = Class;
-          E.Child0 = C0;
-          E.Child1 = C1;
-          E.Child2 = C2;
-          E.Depth = static_cast<uint8_t>(ChildDepth + 1);
-          E.Cost = PureOpCost(Op) + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U) + (C2 >= 0 ? ExprTable[C2].Cost : 0U);
-          E.StandaloneEligible = true;
-
-          switch (Op) {
-          case OP_BFE: {
-            const auto* Bfe = IROp->C<IROp_Bfe>();
-            E.Aux0 = Bfe->Width;
-            E.Aux1 = Bfe->lsb;
-            // 32-bit zero-extending Bfe of an SRA register is folded away for free by KillMove.
-            if (Bfe->Width == 32 && Bfe->lsb == 0 && ExprTable[C0].ExprKind == ExprEntry::Kind::SRALoad) {
-              E.StandaloneEligible = false;
+          // Require Reg to have no conflicting PrePinnedOut def in any other block of this outer loop.
+          bool RegConflict = false;
+          for (uint32_t B : LoopBlocks) {
+            if (B != P && (BlockPrePinnedOutMask[B] & Bit) != 0ULL) {
+              RegConflict = true;
+              break;
             }
-            break;
           }
-          case OP_SBFE: {
-            const auto* Sbfe = IROp->C<IROp_Sbfe>();
-            E.Aux0 = Sbfe->Width;
-            E.Aux1 = Sbfe->lsb;
-            break;
-          }
-          case OP_ADDSHIFT:
-          case OP_SUBSHIFT:
-          case OP_ANDSHIFT:
-          case OP_XORSHIFT:
-          case OP_XORNSHIFT: {
-            const auto* Sh = IROp->C<IROp_AddShift>();
-            E.Aux0 = static_cast<uint8_t>(Sh->Shift);
-            E.Aux1 = Sh->ShiftAmount;
-            break;
-          }
-          case OP_ORLSHL:
-          case OP_ORLSHR:
-          case OP_ORNROR: {
-            const auto* OrSh = IROp->C<IROp_Orlshl>();
-            E.Aux0 = OrSh->BitShift;
-            break;
-          }
-          case OP_VINSGPR: E.Aux0 = IROp->C<IROp_VInsGPR>()->DestIdx; break;
-          case OP_VEXTRACTTOGPR: E.Aux0 = IROp->C<IROp_VExtractToGPR>()->Index; break;
-          case OP_VDUPELEMENT: E.Aux0 = IROp->C<IROp_VDupElement>()->Index; break;
-          case OP_VSHLI: E.Aux0 = IROp->C<IROp_VShlI>()->BitShift; break;
-          case OP_VUSHRNI: E.Aux0 = IROp->C<IROp_VUShrNI>()->BitShift; break;
-          default: break;
+          if (RegConflict) {
+            continue;
           }
 
-          NodeToExpr[NodeID] = InternExpr(E);
+          // Verify every block using CodeNode is inside this outer loop, and no pin in this loop
+          // maps Reg to a different node.
+          bool ValidPins = true;
+          for (const auto& Pin : RawBlockPins) {
+            const bool PinInOuter = (Pin.BlockID < BlockCount && InLoopStamp[Pin.BlockID] == CurrentLoopStamp);
+            if (Pin.Entry.Node == CodeNode && !PinInOuter) {
+              ValidPins = false;
+              break;
+            }
+            if (PinInOuter && Pin.Entry.Reg == Reg && Pin.Entry.Node != CodeNode) {
+              ValidPins = false;
+              break;
+            }
+          }
+          if (!ValidPins) {
+            continue;
+          }
+
+          const int32_t ExprIdx =
+            TryInternNode(CodeNode, IROp, OldSSACount, AllContextWritten, /*AllowPrePinned=*/true, nullptr, nullptr, nullptr);
+          if (ExprIdx < 0) {
+            continue;
+          }
+          auto& E = ExprTable[ExprIdx];
+          if (!E.StandaloneEligible || E.Class != Class || E.PromotedFromInner || E.Admitted) {
+            continue;
+          }
+          if (PinnedFPRDiffers && ExprUsesHighSRAFPR(ExprUsesHighSRAFPR, ExprIdx)) {
+            continue;
+          }
+
+          NodeToExpr[NodeID] = ExprIdx;
+          E.Admitted = true;
+          E.PromotedFromInner = true;
+          E.PromotedSourceBlockID = P;
+          E.PromotedSourceNode = CodeNode;
+          E.AssignedReg = Reg;
+          AdmittedExprs.push_back(static_cast<uint32_t>(ExprIdx));
+          PromotedExprs.push_back(static_cast<uint32_t>(ExprIdx));
         }
       }
     }
@@ -1471,6 +3058,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           continue;
         }
         const bool IsStoreReg = (IROp->Op == OP_STOREREGISTER);
+        if (IsStoreReg && UserID < OldSSACount && ShadowedStoreMark[UserID]) {
+          continue;
+        }
         const int NumArgs = IR::GetRAArgs(IROp->Op);
         for (int s = 0; s < NumArgs; ++s) {
           const auto Arg = IROp->Args[s];
@@ -1492,7 +3082,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           } else {
             ++E.BodyUses;
           }
-          if (!IsStoreReg) {
+          if (IsStoreReg) {
+            ++E.StoreRegUses;
+          } else {
             ++E.NonStoreRegUses;
           }
         }
@@ -1534,20 +3126,16 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       if (TotalUses == 0 || !E.StandaloneEligible || !E.HasExternalConsumer) {
         return 0;
       }
-      if (E.NonStoreRegUses == 0) {
-        // Every use is StoreRegister: hoisting replaces Cost insns with a 1-insn mov per use.
-        // Only hoist if Cost >= 2 (multi-insn constants, EntrypointOffset, memory/context loads,
+      if (E.Cost < 2 && (E.NonStoreRegUses == 0 || E.StoreRegUses >= E.DefCount)) {
+        // Every loop computation still needs a non-shadowed StoreRegister mov in the loop:
+        // only hoist if Cost >= 2 (multi-insn constants, EntrypointOffset, memory/context loads,
         // or multi-op pure chains).
-        if (E.Cost < 2) {
-          return 0;
-        }
+        return 0;
       }
       const uint32_t WeightedUses = E.HeaderUses * 2U + E.BodyUses;
-      const uint32_t EffectiveCost = (E.NonStoreRegUses == 0) ? (E.Cost - 1U) : E.Cost;
+      const uint32_t EffectiveCost = (E.NonStoreRegUses == 0 || E.StoreRegUses >= E.DefCount) ? (E.Cost - 1U) : E.Cost;
       return EffectiveCost * WeightedUses + (E.Depth > 0 ? 1U : 0U);
     };
-
-    AdmittedExprs.clear();
 
     auto AdmitFrontierRound = [&]() {
       CandidateIndices.clear();
@@ -1590,10 +3178,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           continue;
         }
         if (RemainingSlotsForClass(E.Class) == 1U) {
-          // Before spending the final slot of E.Class on a single frontier expression, check
-          // whether a non-trivial shared child of the same register class (e.g. a shared
-          // EntrypointOffset RIP anchor beneath >= 2 remaining unadmitted ReadOnlyLoadMems)
-          // would otherwise be forced back inside the loop across remaining unhoisted loads.
           int32_t BestSharedChild = -1;
           uint32_t BestSharedBenefit = 0;
           auto CheckSharedChild = [&](int32_t ChildIdx) {
@@ -1705,391 +3289,40 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       continue;
     }
 
-    // Step 7: Select or synthesize a dedicated loop preheader.
-    // Reuse a single outside predecessor directly only when it unconditionally jumps to Header,
-    // has no prior reserved/pre-pinned registers, and has no 0-use register-allocating dest ops.
-    uint32_t PreheaderID = ~0U;
-    OrderedNode* PreheaderTerminator = nullptr;
-
-    auto CanReusePreheader = [&](uint32_t PredID) -> bool {
-      if (OutsidePreds.size() != 1 || PredID >= BlockCount || BlockNodes[PredID] == nullptr || BlockTerminators[PredID] == nullptr) {
-        return false;
-      }
-      if (BlockReservedRegs[PredID] != 0ULL || BlockPrePinnedOutMask[PredID] != 0ULL) {
-        return false;
-      }
-      const auto* PredBlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[PredID]);
-      const auto* HeaderBlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[HeaderID]);
-      if (PredBlockOp->NumPinnedFPRs != HeaderBlockOp->NumPinnedFPRs ||
-          (PredBlockOp->PinnedFPRSlots != 0 && PredBlockOp->PinnedFPRSlots != HeaderBlockOp->PinnedFPRSlots)) {
-        return false;
-      }
-      const auto* TermOp = View.GetOp<IROp_Header>(BlockTerminators[PredID]);
-      if (TermOp->Op != OP_JUMP) {
-        return false;
-      }
-      for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[PredID])) {
-        if (IR::GetHasDest(IROp->Op) && PhysicalRegister(CodeNode).IsInvalid() && CodeNode->GetUses() == 0) {
-          return false;
-        }
-      }
-      return true;
-    };
-
-    if (CanReusePreheader(OutsidePreds[0])) {
-      PreheaderID = OutsidePreds[0];
-      PreheaderTerminator = BlockTerminators[PreheaderID];
-    } else {
-      // Create a fresh preheader block. If there is a single outside CondJump predecessor whose
-      // fallthrough (FalseBlock) is Header immediately following it in block order, insert the
-      // preheader between Pred and Header to preserve zero-branch fallthrough.
-      OrderedNode* InsertAfterNode = LastBlockNode;
-      if (OutsidePreds.size() == 1) {
-        const uint32_t PredID = OutsidePreds[0];
-        if (PredID < BlockCount && BlockTerminators[PredID] != nullptr) {
-          const auto* TermOp = View.GetOp<IROp_Header>(BlockTerminators[PredID]);
-          if (TermOp->Op == OP_CONDJUMP) {
-            const auto* CJ = TermOp->C<IROp_CondJump>();
-            const uint32_t FalseID = View.GetOp<IROp_CodeBlock>(CJ->FalseBlock)->ID;
-            if (FalseID == HeaderID && BlockOrder[HeaderID] == BlockOrder[PredID] + 1U) {
-              InsertAfterNode = BlockNodes[PredID];
-            }
-          }
-        }
-      }
-
-      auto NewBlock = IREmit->CreateNewCodeBlockAfter(InsertAfterNode);
-      const auto* HeaderBlockOp = View.GetOp<IROp_CodeBlock>(BlockNodes[HeaderID]);
-      NewBlock.first->GuestEntryOffset = HeaderBlockOp->GuestEntryOffset;
-      NewBlock.first->NumPinnedFPRs = HeaderBlockOp->NumPinnedFPRs;
-      NewBlock.first->PinnedFPRSlots = HeaderBlockOp->PinnedFPRSlots;
-      PreheaderID = NewBlock.first->ID;
-
-      // Update LastBlockNode if we appended at the end.
-      if (InsertAfterNode == LastBlockNode) {
-        LastBlockNode = NewBlock.Node;
-      }
-
-      // Emit unconditional Jump(Header) inside NewBlock.
-      auto OldCursor = IREmit->GetWriteCursor();
-      IREmit->SetWriteCursor(IREmit->UnwrapNode(NewBlock.first->Begin));
-      auto Jump = IREmit->_Jump(BlockNodes[HeaderID]);
-      PreheaderTerminator = Jump.Node;
-      IREmit->SetWriteCursor(OldCursor);
-
-      View = IREmit->ViewIR();
-
-      // Redirect every outside predecessor's edge to HeaderID -> NewBlock.
-      for (uint32_t PredID : OutsidePreds) {
-        OrderedNode* PredTerm = BlockTerminators[PredID];
-        if (PredTerm == nullptr) {
-          continue;
-        }
-        auto* TermOp = View.GetOp<IROp_Header>(PredTerm);
-        if (TermOp->Op == OP_JUMP) {
-          auto* JumpOp = TermOp->CW<IROp_Jump>();
-          if (View.GetOp<IROp_CodeBlock>(JumpOp->TargetBlock)->ID == HeaderID) {
-            IREmit->SetJumpTarget(JumpOp, NewBlock.Node);
-          }
-        } else if (TermOp->Op == OP_CONDJUMP) {
-          auto* CJ = TermOp->CW<IROp_CondJump>();
-          if (View.GetOp<IROp_CodeBlock>(CJ->TrueBlock)->ID == HeaderID) {
-            IREmit->SetTrueJumpTarget(CJ, NewBlock.Node);
-          }
-          if (View.GetOp<IROp_CodeBlock>(CJ->FalseBlock)->ID == HeaderID) {
-            IREmit->SetFalseJumpTarget(CJ, NewBlock.Node);
-          }
-        } else if (TermOp->Op == OP_SWITCHJUMP) {
-          auto* SwitchOp = TermOp->CW<IROp_SwitchJump>();
-          const auto Targets = View.GetSwitchJumpTargets(SwitchOp);
-          for (uint16_t i = 0; i < SwitchOp->Count; ++i) {
-            if (!Targets[i].IsInvalid() && View.GetOp<IROp_CodeBlock>(Targets[i])->ID == HeaderID) {
-              IREmit->SetSwitchJumpTarget(SwitchOp, i, NewBlock.Node);
-            }
-          }
-          if (!SwitchOp->FallbackBlock.IsInvalid() && View.GetOp<IROp_CodeBlock>(SwitchOp->FallbackBlock)->ID == HeaderID) {
-            IREmit->SetSwitchJumpFallbackTarget(SwitchOp, NewBlock.Node);
-          }
-        }
-      }
-
-      if (BlockReservedRegs.size() <= PreheaderID) {
-        BlockReservedRegs.resize(PreheaderID + 1, 0ULL);
-        BlockPrePinnedOutMask.resize(PreheaderID + 1, 0ULL);
-      }
-      CFGDirty = true;
-    }
-
-    // Step 8: Emit admitted expressions (and any invariant dependencies) in Preheader right before PreheaderTerminator.
-    auto SavedCursor = IREmit->GetWriteCursor();
-    IREmit->SetWriteCursorBefore(PreheaderTerminator);
-
-    auto CleanupUnusedTempConst = [&](int32_t ChildIdx, OrderedNode* ChildRef) {
-      if (ChildIdx < 0 || !ChildRef) {
-        return;
-      }
-      auto& Child = ExprTable[ChildIdx];
-      if (!Child.Admitted && Child.ExprKind == ExprEntry::Kind::Constant && ChildRef->GetUses() == 0) {
-        IREmit->Remove(ChildRef);
-        Child.EmittedRef = nullptr;
-      }
-    };
-
-    auto EmitExpr = [&](auto& Self, uint32_t Idx) -> OrderedNode* {
-      auto& E = ExprTable[Idx];
-      if (E.EmittedRef != nullptr) {
-        return E.EmittedRef;
-      }
-
-      OrderedNode* C0 = (E.Child0 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child0)) : nullptr;
-      OrderedNode* C1 = (E.Child1 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child1)) : nullptr;
-      OrderedNode* C2 = (E.Child2 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child2)) : nullptr;
-
-      OrderedNode* Result = nullptr;
-
-      switch (E.ExprKind) {
-      case ExprEntry::Kind::InlineConst: Result = IREmit->_InlineConstant(static_cast<int64_t>(E.Imm0)).Node; break;
-      case ExprEntry::Kind::SRALoad: {
-        auto Pair = IREmit->_LoadRegister(static_cast<uint32_t>(E.Imm0), E.Class, E.Size);
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        break;
-      }
-      case ExprEntry::Kind::EntrypointOffset: {
-        auto Pair = IREmit->_EntrypointOffset(E.Size, static_cast<int64_t>(E.Imm0));
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        break;
-      }
-      case ExprEntry::Kind::Constant: {
-        auto Pair = IREmit->_Constant(static_cast<int64_t>(E.Imm0), ConstPad::NoPad, static_cast<int32_t>(static_cast<uint32_t>(E.Imm1)));
-        Pair.first->Header.Size = E.Size;
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        break;
-      }
-      case ExprEntry::Kind::VectorImm: {
-        auto Pair = IREmit->_VectorImm(E.Size, E.ElementSize, static_cast<uint8_t>(E.Imm0), E.Aux0, E.Aux1 != 0);
-        Result = Pair.Node;
-        break;
-      }
-      case ExprEntry::Kind::NamedVectorConst: {
-        auto Pair = IREmit->_LoadNamedVectorConstant(E.Size, static_cast<NamedVectorConstant>(E.Imm0));
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        break;
-      }
-      case ExprEntry::Kind::NamedVectorIndexedConst: {
-        auto Pair = IREmit->_LoadNamedVectorIndexedConstant(E.Size, static_cast<IndexNamedVectorConstant>(E.Imm0), static_cast<uint32_t>(E.Imm1));
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        break;
-      }
-      case ExprEntry::Kind::LoadContext: {
-        auto Pair = IREmit->_LoadContext(E.Size, E.Class, static_cast<uint32_t>(E.Imm0));
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        break;
-      }
-      case ExprEntry::Kind::ReadOnlyLoadMem: {
-        auto Pair = IREmit->_LoadMem(E.Class, E.Size, C0, C1 ? C1 : IREmit->Invalid(), static_cast<OpSize>(E.Aux0),
-                                     static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        RecordEmittedROPages(E.ROGuestAddr, E.ROByteSize, E.ROSameImageSection);
-        break;
-      }
-      case ExprEntry::Kind::ReadOnlyLoadMemSigned: {
-        auto Pair = IREmit->_LoadMemSigned(E.Size, static_cast<OpSize>(E.Imm1), C0, C1 ? C1 : IREmit->Invalid(),
-                                           static_cast<OpSize>(E.Aux0), static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
-        Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        RecordEmittedROPages(E.ROGuestAddr, E.ROByteSize, E.ROSameImageSection);
-        break;
-      }
-      case ExprEntry::Kind::PureOp: {
-        switch (E.Op) {
-        case OP_ADD: Result = IREmit->_Add(E.Size, C0, C1).Node; break;
-        case OP_SUB: Result = IREmit->_Sub(E.Size, C0, C1).Node; break;
-        case OP_AND: Result = IREmit->_And(E.Size, C0, C1).Node; break;
-        case OP_OR: Result = IREmit->_Or(E.Size, C0, C1).Node; break;
-        case OP_XOR: Result = IREmit->_Xor(E.Size, C0, C1).Node; break;
-        case OP_ANDN: Result = IREmit->_Andn(E.Size, C0, C1).Node; break;
-        case OP_LSHL: Result = IREmit->_Lshl(E.Size, C0, C1).Node; break;
-        case OP_LSHR: Result = IREmit->_Lshr(E.Size, C0, C1).Node; break;
-        case OP_ASHR: Result = IREmit->_Ashr(E.Size, C0, C1).Node; break;
-        case OP_ROR: Result = IREmit->_Ror(E.Size, C0, C1).Node; break;
-        case OP_MUL: Result = IREmit->_Mul(E.Size, C0, C1).Node; break;
-        case OP_UMUL: Result = IREmit->_UMul(E.Size, C0, C1).Node; break;
-        case OP_SMULL: Result = IREmit->_SMull(C0, C1).Node; break;
-        case OP_UMULL: Result = IREmit->_UMull(C0, C1).Node; break;
-        case OP_MULADD: Result = IREmit->_MulAdd(E.Size, C0, C1, C2).Node; break;
-        case OP_MULSUB: Result = IREmit->_MulSub(E.Size, C0, C1, C2).Node; break;
-        case OP_SMULADDL: Result = IREmit->_SMulAddL(C0, C1, C2).Node; break;
-        case OP_SMULSUBL: Result = IREmit->_SMulSubL(C0, C1, C2).Node; break;
-        case OP_UMULADDL: Result = IREmit->_UMulAddL(C0, C1, C2).Node; break;
-        case OP_UMULSUBL: Result = IREmit->_UMulSubL(C0, C1, C2).Node; break;
-        case OP_NEG: Result = IREmit->_Neg(E.Size, C0, CondClass::AL).Node; break;
-        case OP_NOT: Result = IREmit->_Not(E.Size, C0).Node; break;
-        case OP_BFE: Result = IREmit->_Bfe(E.Size, E.Aux0, E.Aux1, C0).Node; break;
-        case OP_SBFE: Result = IREmit->_Sbfe(E.Size, E.Aux0, E.Aux1, C0).Node; break;
-        case OP_ADDSHIFT: Result = IREmit->_AddShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_SUBSHIFT: Result = IREmit->_SubShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_ANDSHIFT: Result = IREmit->_AndShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_XORSHIFT: Result = IREmit->_XorShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_XORNSHIFT: Result = IREmit->_XornShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_ORLSHL: Result = IREmit->_Orlshl(E.Size, C0, C1, E.Aux0).Node; break;
-        case OP_ORLSHR: Result = IREmit->_Orlshr(E.Size, C0, C1, E.Aux0).Node; break;
-        case OP_ORNROR: Result = IREmit->_Ornror(E.Size, C0, C1, E.Aux0).Node; break;
-        case OP_VDUPFROMGPR: Result = IREmit->_VDupFromGPR(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VCASTFROMGPR: Result = IREmit->_VCastFromGPR(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VLOADTWOGPRS: Result = IREmit->_VLoadTwoGPRs(C0, C1).Node; break;
-        case OP_VINSGPR: Result = IREmit->_VInsGPR(E.Size, E.ElementSize, E.Aux0, C0, C1).Node; break;
-        case OP_VEXTRACTTOGPR: Result = IREmit->_VExtractToGPR(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
-        case OP_VDUPELEMENT: Result = IREmit->_VDupElement(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
-        case OP_VAND: Result = IREmit->_VAnd(E.Size, C0, C1).Node; break;
-        case OP_VOR: Result = IREmit->_VOr(E.Size, C0, C1).Node; break;
-        case OP_VXOR: Result = IREmit->_VXor(E.Size, C0, C1).Node; break;
-        case OP_VANDN: Result = IREmit->_VAndn(E.Size, C0, C1).Node; break;
-        case OP_VORN: Result = IREmit->_VOrn(E.Size, C0, C1).Node; break;
-        case OP_VNOT: Result = IREmit->_VNot(E.Size, C0).Node; break;
-        case OP_VBSL: Result = IREmit->_VBSL(E.Size, C0, C1, C2).Node; break;
-        case OP_VMLA: Result = IREmit->_VMLA(E.ElementSize, C0, C1, C2).Node; break;
-        case OP_ABS: Result = IREmit->_Abs(E.Size, C0).Node; break;
-        case OP_UMIN: Result = IREmit->_UMin(E.Size, C0, C1).Node; break;
-        case OP_VCMPEQZ: Result = IREmit->_VCMPEQZ(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VCMPEQ: Result = IREmit->_VCMPEQ(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VCMPGT: Result = IREmit->_VCMPGT(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VCMPLTZ: Result = IREmit->_VCMPLTZ(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VSHLI: Result = IREmit->_VShlI(E.Size, E.ElementSize, C0, E.Aux0).Node; break;
-        case OP_VUSHRNI: Result = IREmit->_VUShrNI(E.Size, E.ElementSize << 1, C0, E.Aux0).Node; break;
-        case OP_VZIP: Result = IREmit->_VZip(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VSXTL: Result = IREmit->_VSXTL(E.Size, E.ElementSize >> 1, C0).Node; break;
-        default: LOGMAN_MSG_A_FMT("Unhandled pure LICM op {}", IR::GetName(E.Op)); break;
-        }
-        break;
-      }
-      }
-
-      CleanupUnusedTempConst(E.Child0, C0);
-      CleanupUnusedTempConst(E.Child1, C1);
-      CleanupUnusedTempConst(E.Child2, C2);
-
-      E.EmittedRef = Result;
-
-      if (Result != nullptr && E.ExprKind != ExprEntry::Kind::InlineConst) {
-        const uint32_t NewID = IREmit->ViewIR().GetID(Result).Value;
-        if (PrePinnedDefs.size() <= NewID) {
-          PrePinnedDefs.resize(NewID + 1, 0);
-        }
-        if (E.Admitted) {
-          Result->Reg = E.AssignedReg.Raw;
-          Result->CurrentReg = E.AssignedReg.Raw;
-          Result->FoundLastUse = 1;
-          PrePinnedDefs[NewID] = 1;
-          BlockPrePinnedOutMask[PreheaderID] |= GetRegBit(E.AssignedReg);
-        } else {
-          PrePinnedDefs[NewID] = 2;
-        }
-      }
-
-      return Result;
-    };
-
-    for (uint32_t Idx : AdmittedExprs) {
-      EmitExpr(EmitExpr, Idx);
-    }
-    IREmit->SetWriteCursor(SavedCursor);
-
-    // Step 9: Rewrite loop uses to canonical pre-pinned defs and worklist-DCE dead ops in each loop block.
-    View = IREmit->ViewIR();
-    RemovedMark.assign(OldSSACount, 0);
-
-    for (uint32_t B : LoopBlocks) {
-      BlockOps.clear();
-      for (auto [CodeNode, IROp] : View.GetCode(BlockNodes[B])) {
-        BlockOps.push_back(CodeNode);
-      }
-
-      for (OrderedNode* CodeNode : BlockOps) {
-        const uint32_t NodeID = View.GetID(CodeNode).Value;
-        if (NodeID < OldSSACount && NodeToExpr[NodeID] >= 0 && ExprTable[NodeToExpr[NodeID]].Admitted) {
-          continue;
-        }
-        const auto* IROp = View.GetOp<IROp_Header>(CodeNode);
-        const int NumArgs = IR::GetRAArgs(IROp->Op);
-        for (int s = 0; s < NumArgs; ++s) {
-          const auto Arg = IROp->Args[s];
-          if (!IsValidDynamicArg(View, Arg)) {
-            continue;
-          }
-          const uint32_t ArgID = Arg.ID().Value;
-          if (ArgID < OldSSACount && NodeToExpr[ArgID] >= 0 && ExprTable[NodeToExpr[ArgID]].Admitted) {
-            IREmit->ReplaceNodeArgument(CodeNode, static_cast<uint8_t>(s), ExprTable[NodeToExpr[ArgID]].EmittedRef);
-          }
-        }
-      }
-
-      // Seed DeadWorklist in reverse order so consumers are deleted before their producers.
-      DeadWorklist.clear();
-      for (size_t idx = BlockOps.size(); idx-- > 0;) {
-        OrderedNode* CodeNode = BlockOps[idx];
-        const uint32_t NodeID = View.GetID(CodeNode).Value;
-        if (NodeID < OldSSACount && NodeToExpr[NodeID] >= 0 && ExprTable[NodeToExpr[NodeID]].Admitted) {
-          DeadWorklist.push_back(CodeNode);
-        }
-      }
-
-      while (!DeadWorklist.empty()) {
-        OrderedNode* DeadNode = DeadWorklist.back();
-        DeadWorklist.pop_back();
-
-        const uint32_t DeadID = View.GetID(DeadNode).Value;
-        if (DeadID >= OldSSACount || RemovedMark[DeadID] || DeadNode->GetUses() != 0) {
-          continue;
-        }
-
-        // Snapshot operand nodes before Remove decrements their use counts.
-        const auto* DeadOp = View.GetOp<IROp_Header>(DeadNode);
-        const int NumArgs = IR::GetRAArgs(DeadOp->Op);
-        OrderedNode* SavedArgs[4] {};
-        uint8_t HadUses[4] {};
-        int SavedCount = 0;
-        for (int s = 0; s < NumArgs && s < 4; ++s) {
-          const auto Arg = DeadOp->Args[s];
-          if (!IsValidDynamicArg(View, Arg)) {
-            continue;
-          }
-          const uint32_t ArgID = Arg.ID().Value;
-          if (ArgID < OldSSACount && NodeToExpr[ArgID] >= 0 && ExprTable[NodeToExpr[ArgID]].ExprKind != ExprEntry::Kind::InlineConst &&
-              !RemovedMark[ArgID]) {
-            OrderedNode* ArgNode = View.GetNode(Arg);
-            SavedArgs[SavedCount] = ArgNode;
-            HadUses[SavedCount] = ArgNode->GetUses() > 0 ? 1 : 0;
-            ++SavedCount;
-          }
-        }
-
-        RemovedMark[DeadID] = 1;
-        IREmit->Remove(DeadNode);
-
-        for (int s = 0; s < SavedCount; ++s) {
-          if (HadUses[s] && SavedArgs[s]->GetUses() == 0) {
-            const uint32_t ArgID = View.GetID(SavedArgs[s]).Value;
-            if (!RemovedMark[ArgID]) {
-              DeadWorklist.push_back(SavedArgs[s]);
-            }
-          }
-        }
-      }
-    }
-
-    // Step 10: Record per-block reserved masks and pinned register bindings for every block in this loop.
     uint64_t LoopPinnedMask = 0ULL;
     for (uint32_t Idx : AdmittedExprs) {
       LoopPinnedMask |= GetRegBit(ExprTable[Idx].AssignedReg);
     }
 
+    // Step 7 & 8: Select or synthesize preheader and emit admitted expressions.
+    uint32_t PreheaderID = ~0U;
+    OrderedNode* PreheaderTerminator = nullptr;
+    EmitPreheaderAndRedirect(HeaderID, OutsidePreds, LoopPinnedMask, PreheaderID, PreheaderTerminator);
+    EmitAdmittedInPreheader(PreheaderID, PreheaderTerminator);
+
+    // Step 9: Rewrite loop uses to canonical pre-pinned defs and worklist-DCE dead ops.
+    RewriteAndDCEBlocks(LoopBlocks, OldSSACount);
+
+    // Finalize promoted inner defs: clear their old PrePinnedOut bits and erase stale pins
+    // before Step 10 records the unified outer-loop pins across all of LoopBlocks.
+    if (!PromotedExprs.empty()) {
+      for (uint32_t Idx : PromotedExprs) {
+        const auto& E = ExprTable[Idx];
+        BlockPrePinnedOutMask[E.PromotedSourceBlockID] &= ~GetRegBit(E.AssignedReg);
+      }
+      RawBlockPins.erase(std::remove_if(RawBlockPins.begin(), RawBlockPins.end(),
+                                        [&](const BlockPinEntry& Pin) {
+                                          for (uint32_t Idx : PromotedExprs) {
+                                            if (Pin.Entry.Node == ExprTable[Idx].PromotedSourceNode) {
+                                              return true;
+                                            }
+                                          }
+                                          return false;
+                                        }),
+                         RawBlockPins.end());
+    }
+
+    // Step 10: Record per-block reserved masks and pinned register bindings for every block in this loop.
     for (uint32_t B : LoopBlocks) {
       BlockReservedRegs[B] |= LoopPinnedMask;
       for (uint32_t Idx : AdmittedExprs) {
