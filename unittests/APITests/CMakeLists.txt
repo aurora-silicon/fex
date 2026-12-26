@@ -16,6 +16,7 @@ set(TESTS
   CodeBufferTurnover
   CompactedEFLAGS
   CompatTool
+  DivColdStub
   ELFLoadLayout
   ExtendedVolatileMetadata
   FaultSafeGuestRead
@@ -148,6 +149,7 @@ target_include_directories(CodeBufferTurnover PRIVATE "${CMAKE_SOURCE_DIR}/FEXCo
 target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(DivColdStub PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(GatherMaskMovBMI2 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(InlineSMCChecks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -176,6 +178,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(BlockLayout PRIVATE vixl::vixl)
   target_link_libraries(CallRetStackUse PRIVATE vixl::vixl)
   target_link_libraries(ColdBranchStubs PRIVATE vixl::vixl)
+  target_link_libraries(DivColdStub PRIVATE vixl::vixl)
   target_link_libraries(GatherMaskMovBMI2 PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwarding PRIVATE vixl::vixl)
   target_link_libraries(LoopUnroll PRIVATE vixl::vixl)
@@ -189,6 +192,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(Arm64ECIndirectTrampoline PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(BlockLayout PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ColdBranchStubs PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(DivColdStub PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(GatherMaskMovBMI2 PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopUnroll PRIVATE VIXL_SIMULATOR=1)

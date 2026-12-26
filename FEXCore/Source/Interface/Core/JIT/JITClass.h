@@ -240,10 +240,14 @@ private:
     // The guest instruction that the stub belongs to, for signals.
     FEXCore::Core::DebugDataGuestOpcode GuestOpcode;
     uint64_t PinnedFPRSlots {};
+    bool CustomResume {};
   };
   fextl::vector<PendingOpStub> PendingOpStubs;
+  PendingOpStub* CurrentOpStub {};
   // The reference is valid until the next stub is added.
   PendingOpStub& AddOpStub(OpType Emit, const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitDiv128Stub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitUDiv128Stub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVMAddUBSStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVMAddUBSWDStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitSetRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node);

@@ -4167,8 +4167,30 @@ void OpDispatchBuilder::DIVOp(OpcodeArgs) {
     if (Size >= OpSize::i32Bit) {
       uint64_t RDXConst {};
       const Ref RDXDef = RegCache.LastDef[GPR0Index + X86State::REG_RDX];
-      if (RDXDef && IsValueConstant(WrapNode(RDXDef), &RDXConst) && RDXConst == 0) {
-        NarrowUpper = true;
+      if (RDXDef) {
+        if (IsValueConstant(WrapNode(RDXDef), &RDXConst) && RDXConst == 0) {
+          NarrowUpper = true;
+        } else {
+          const auto* Header = GetOpHeader(WrapNode(RDXDef));
+          if ((Header->Op == OP_SUB || Header->Op == OP_SUBWITHFLAGS) && Header->Size >= OpSize::i32Bit &&
+              Header->Args[0] == Header->Args[1]) {
+            NarrowUpper = true;
+          } else if ((Header->Op == OP_AND || Header->Op == OP_ANDWITHFLAGS) && Header->Size >= OpSize::i32Bit) {
+            const auto IsZeroConst = [&](IR::OrderedNodeWrapper Value) {
+              const auto* H = GetOpHeader(Value);
+              if (H->Op == OP_CONSTANT) {
+                return H->C<IR::IROp_Constant>()->Constant == 0;
+              }
+              if (H->Op == OP_INLINECONSTANT) {
+                return H->C<IR::IROp_InlineConstant>()->Constant == 0;
+              }
+              return false;
+            };
+            if (IsZeroConst(Header->Args[0]) || IsZeroConst(Header->Args[1])) {
+              NarrowUpper = true;
+            }
+          }
+        }
       }
     }
 
@@ -4223,12 +4245,96 @@ void OpDispatchBuilder::IDIVOp(OpcodeArgs) {
       const Ref RDXDef = RegCache.LastDef[RDXIndex];
       const bool RAXUnchanged = !RegCache.LastDef[RAXIndex] || RegCache.LastDefIndex[RAXIndex] < RegCache.LastDefIndex[RDXIndex];
       if (RDXDef && RAXUnchanged) {
+        const auto ListBegin = DualListData.ListBegin();
+        const auto DataBegin = DualListData.DataBegin();
+        const auto NoGPRStoreBetween = [&](const IR::OrderedNode* Start, const IR::OrderedNode* End, uint32_t Reg) {
+          if (!Start || !End || Start == InvalidNode || End == InvalidNode) {
+            return false;
+          }
+          const uint8_t TargetReg = PhysicalRegister(RegClass::GPRFixed, Reg).Raw;
+          const IR::OrderedNode* Cur = Start;
+          for (uint32_t Steps = 0; Steps < 64; ++Steps) {
+            if (Cur->Header.Next.IsInvalid()) {
+              return false;
+            }
+            Cur = Cur->Header.Next.GetNode(ListBegin);
+            if (Cur == End) {
+              return true;
+            }
+            const auto* CurOp = Cur->Op(DataBegin);
+            if (CurOp->Op == OP_CODEBLOCK || (CurOp->Op == OP_STOREREGISTER && Cur->Reg == TargetReg)) {
+              return false;
+            }
+          }
+          return false;
+        };
+        const auto IsLoadOfDef = [&](Ref DefNode, const IR::OrderedNode* LoadNode, uint32_t Reg) {
+          if (!DefNode || !LoadNode || DefNode == InvalidNode || LoadNode == InvalidNode) {
+            return false;
+          }
+          const uint8_t TargetReg = PhysicalRegister(RegClass::GPRFixed, Reg).Raw;
+          const auto WrappedDef = WrapNode(DefNode);
+          bool SawDefStore = false;
+          const IR::OrderedNode* Cur = DefNode;
+          for (uint32_t Steps = 0; Steps < 64; ++Steps) {
+            if (Cur->Header.Next.IsInvalid()) {
+              return false;
+            }
+            Cur = Cur->Header.Next.GetNode(ListBegin);
+            if (Cur == LoadNode) {
+              return SawDefStore;
+            }
+            const auto* CurOp = Cur->Op(DataBegin);
+            if (CurOp->Op == OP_CODEBLOCK) {
+              return false;
+            }
+            if (CurOp->Op == OP_STOREREGISTER && Cur->Reg == TargetReg) {
+              if (CurOp->C<IR::IROp_StoreRegister>()->Value == WrappedDef) {
+                SawDefStore = true;
+              } else {
+                return false;
+              }
+            }
+          }
+          return false;
+        };
+        const auto MatchesRAX = [&](IR::OrderedNodeWrapper Value) {
+          if (Value == WrapNode(Src1)) {
+            return true;
+          }
+          if (!IsValueLoadRegister(Value, RegClass::GPR, X86State::REG_RAX)) {
+            return false;
+          }
+          return !RegCache.LastDef[RAXIndex] || NoGPRStoreBetween(Value.GetNode(ListBegin), Src1, X86State::REG_RAX);
+        };
         const auto* Header = GetOpHeader(WrapNode(RDXDef));
         if (Header->Op == OP_SBFE && Header->Size == Size) {
           const auto* Sbfe = Header->C<IR::IROp_Sbfe>();
-          if (Sbfe->Width == 1 && Sbfe->lsb == IR::OpSizeAsBits(Size) - 1 &&
-              (Sbfe->Src == WrapNode(Src1) || IsValueLoadRegister(Sbfe->Src, RegClass::GPR, X86State::REG_RAX))) {
+          if (Sbfe->Width == 1 && Sbfe->lsb == IR::OpSizeAsBits(Size) - 1 && MatchesRAX(Sbfe->Src)) {
             NarrowUpper = true;
+          }
+        } else if (Header->Op == OP_ASHR && Header->Size == Size) {
+          const auto* Ashr = Header->C<IR::IROp_Ashr>();
+          const auto* ShiftHeader = GetOpHeader(Ashr->Src2);
+          uint64_t ShiftConst {};
+          bool IsShiftConst = false;
+          if (ShiftHeader->Op == OP_CONSTANT) {
+            ShiftConst = ShiftHeader->C<IR::IROp_Constant>()->Constant;
+            IsShiftConst = true;
+          } else if (ShiftHeader->Op == OP_INLINECONSTANT) {
+            ShiftConst = ShiftHeader->C<IR::IROp_InlineConstant>()->Constant;
+            IsShiftConst = true;
+          }
+          if (IsShiftConst && ShiftConst == IR::OpSizeAsBits(Size) - 1) {
+            const bool AshrSrcMatchesRAX =
+              MatchesRAX(Ashr->Src1) ||
+              (IsValueLoadRegister(Ashr->Src1, RegClass::GPR, X86State::REG_RDX) && RegCache.PrevDef[RDXIndex] &&
+               (!RegCache.LastDef[RAXIndex] || RegCache.LastDefIndex[RAXIndex] < RegCache.PrevDefIndex[RDXIndex]) &&
+               IsLoadOfDef(RegCache.PrevDef[RDXIndex], Ashr->Src1.GetNode(ListBegin), X86State::REG_RDX) &&
+               MatchesRAX(WrapNode(RegCache.PrevDef[RDXIndex])));
+            if (AshrSrcMatchesRAX) {
+              NarrowUpper = true;
+            }
           }
         }
       }
