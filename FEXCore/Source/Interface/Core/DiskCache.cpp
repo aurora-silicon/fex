@@ -71,10 +71,14 @@ namespace DiskCache {
 
     File::FileModes Modes = File::FileModes::READ;
     if (!ReadOnly) {
-      Modes = Modes | File::FileModes::WRITE | File::FileModes::CREATE;
+      Modes = Modes | File::FileModes::WRITE | File::FileModes::CREATE | File::FileModes::PRIVATE;
     }
     FD = fextl::make_unique<File::File>(FileName.c_str(), Modes, false);
-    if (!FD->IsValid()) {
+    // The host code in it runs with the rights of this process.
+    if (!FD->IsTrusted()) {
+      if (FD->IsValid()) {
+        LogMan::Msg::IFmt("Disk Cache: not using {}, as another user can write to it", FileName);
+      }
       FD.reset();
       return false;
     }
@@ -1062,18 +1066,23 @@ namespace DiskCache {
     }
 
     const auto MachineBucketHashAsString = fextl::fmt::format("{:016x}", MachineBucketHash);
-    PruneStaleEntries(BasePath, MachineBucketHashAsString);
-
+    const auto AllBucketsPath = BasePath;
     BasePath += MachineBucketHashAsString + "/";
-    FHU::Filesystem::CreateDirectories(BasePath);
+    if (FEXCore::FileUtils::IsRootInFolderOfUser(BasePath)) {
+      // For example with sudo -E. The user couldn't read files of root, and their programs would run without a cache from then on.
+      LogMan::Msg::IFmt("Disk Cache: root doesn't use the cache of another user");
+    } else {
+      PruneStaleEntries(AllBucketsPath, MachineBucketHashAsString);
+      FHU::Filesystem::CreateDirectories(BasePath);
 
-    RWDBBasePath = fextl::fmt::format("{}RWCacheDB_{:016x}", BasePath, ProcessBucketHash);
-    MetadataBlob = std::move(BucketBytes);
-    const auto Newest = NewestRWGeneration(RWDBBasePath);
-    OpenRWGeneration(Newest);
-    MarkUsed(RWGenerationPath(RWDBBasePath, Newest) + "_idx.foz");
-    if (Newest > 0) {
-      OpenCacheDB(RWGenerationPath(RWDBBasePath, Newest - 1), true);
+      RWDBBasePath = fextl::fmt::format("{}RWCacheDB_{:016x}", BasePath, ProcessBucketHash);
+      MetadataBlob = std::move(BucketBytes);
+      const auto Newest = NewestRWGeneration(RWDBBasePath);
+      OpenRWGeneration(Newest);
+      MarkUsed(RWGenerationPath(RWDBBasePath, Newest) + "_idx.foz");
+      if (Newest > 0) {
+        OpenCacheDB(RWGenerationPath(RWDBBasePath, Newest - 1), true);
+      }
     }
 
     std::string_view RONames = RODBNames();
