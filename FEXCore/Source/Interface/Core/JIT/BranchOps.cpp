@@ -672,9 +672,26 @@ DEF_OP(SwitchJump) {
 
   const auto IdxReg = GetReg(Op->Index);
   const auto EmitSize = Op->Header.Size == IR::OpSize::i32Bit ? ARMEmitter::Size::i32Bit : ARMEmitter::Size::i64Bit;
+  auto* const FallbackLabel = JumpTarget(Op->FallbackBlock);
+
+  // For tiny switches (2..3 cases), flag-preserving direct branches eliminate the indirect `br`,
+  // trampoline table, and bounds-shift, reducing both static size and dynamic path length.
+  if (Op->Count <= 3) {
+    cbz_OrRestart(EmitSize, IdxReg, JumpTarget(Targets[0]));
+    if (Op->Count >= 2) {
+      sub(EmitSize, TMP1, IdxReg, 1);
+      cbz_OrRestart(EmitSize, TMP1, JumpTarget(Targets[1]));
+    }
+    if (Op->Count == 3) {
+      sub(EmitSize, TMP1, IdxReg, 2);
+      cbz_OrRestart(EmitSize, TMP1, JumpTarget(Targets[2]));
+    }
+    PendingTargetLabel = FallbackLabel;
+    return;
+  }
+
   const uint32_t Pow2 = std::bit_ceil<uint32_t>(Op->Count);
   const uint32_t Shift = std::countr_zero(Pow2);
-  auto* const FallbackLabel = JumpTarget(Op->FallbackBlock);
 
   // Flag-preserving bounds guard: any index >= Pow2 branches to FallbackBlock.
   lsr(EmitSize, TMP1, IdxReg, Shift);

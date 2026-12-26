@@ -674,14 +674,250 @@ void OpDispatchBuilder::SETccOp(OpcodeArgs) {
 void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
   const auto GPRSize = GetGPROpSize();
   const auto OP = Op->OP & 0xF;
-  const auto ResultSize = std::max(OpSize::i32Bit, OpSizeFromSrc(Op));
+  const auto SrcSize = OpSizeFromSrc(Op);
+  const auto ResultSize = std::max(OpSize::i32Bit, SrcSize);
+
+  // Self-CMOV (`cmovcc r, r`) with a register source never faults and never changes the low bits.
+  // In 64-bit mode, 32-bit `cmovcc r32, r32` still unconditionally zero-extends to 64 bits.
+  if (Op->Src[0].IsGPR() && Op->Dest.IsGPR() && Op->Src[0].Data.GPR == Op->Dest.Data.GPR) {
+    if (GPRSize == OpSize::i64Bit && SrcSize == OpSize::i32Bit) {
+      Ref Dest = LoadSourceGPR_WithOpSize(Op, Op->Dest, GPRSize, Op->Flags, {.AllowUpperGarbage = true});
+      StoreResultGPR(Op, Dest);
+    }
+    return;
+  }
 
   CalculateDeferredFlags(true);
 
+  const uint64_t SrcMask = SrcSize == OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(SrcSize)) - 1);
+  const uint64_t AllOnes = ResultSize == OpSize::i64Bit ? ~0ULL : 0xFFFF'FFFFULL;
+
+  // Check whether a GPR operand holds an intra-block constant that folds directly into
+  // ARM64 conditional select / increment / invert with xzr/wzr (0, 1, or all-ones).
+  auto TryInlineSelectConst = [&](const X86Tables::DecodedOperand& Operand, uint64_t& OutVal) -> bool {
+    if (!Operand.IsGPR() || Operand.Data.GPR.GPR >= 16) {
+      return false;
+    }
+    Ref Def = RegCache.LastDef[GPR0Index + Operand.Data.GPR.GPR];
+    if (!Def) {
+      return false;
+    }
+    const auto* DefHeader = GetOpHeader(WrapNode(Def));
+    if (DefHeader->Op != OP_CONSTANT) {
+      return false;
+    }
+    const auto* ConstOp = DefHeader->C<IR::IROp_Constant>();
+    if (ConstOp->Pad != ConstPad::NoPad) {
+      return false;
+    }
+    const uint64_t Masked = ConstOp->Constant & SrcMask;
+    if (Masked == 0) {
+      OutVal = 0;
+      return true;
+    }
+    if (Masked == 1) {
+      OutVal = 1;
+      return true;
+    }
+    if (Masked == SrcMask) {
+      OutVal = AllOnes;
+      return true;
+    }
+    return false;
+  };
+
+  uint64_t DestConst {}, SrcConst {};
+  uint64_t DestRawConst {};
+  bool DestIsConst = TryInlineSelectConst(Op->Dest, DestConst);
+  bool SrcIsConst = TryInlineSelectConst(Op->Src[0], SrcConst);
+  if (DestIsConst) {
+    DestRawConst = GetOpHeader(WrapNode(RegCache.LastDef[GPR0Index + Op->Dest.Data.GPR.GPR]))->C<IR::IROp_Constant>()->Constant;
+  }
+
+  if (DestIsConst && SrcIsConst) {
+    if (DestConst == SrcConst) {
+      if (GPRSize == OpSize::i64Bit && SrcSize == OpSize::i32Bit && (DestRawConst >> 32) != 0) {
+        StoreResultGPR(Op, Constant(DestConst & SrcMask));
+      }
+      return;
+    }
+    // Single-instruction cset/csetm requires one operand to be 0.
+    // For (1, -1) or (-1, 1), keep Src in a register and inline Dest so dead Dest setup can be eliminated.
+    if (DestConst != 0 && SrcConst != 0) {
+      SrcIsConst = false;
+    }
+  }
+
+  // If Dest was materialized as an inlineable constant (0, 1, or -1) earlier in this block
+  // and this 32/64-bit register-source CMOV unconditionally overwrites Dest without reading it,
+  // remove the now-dead prior StoreRegister (and unused Constant) when nothing in between can
+  // read/write Dest or fault.
+  if (DestIsConst && SrcSize >= OpSize::i32Bit && Op->Src[0].IsGPR() && Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR < 16) {
+    const uint8_t DestGPR = Op->Dest.Data.GPR.GPR;
+    const Ref DeadDestConst = RegCache.LastDef[GPR0Index + DestGPR];
+    if (DeadDestConst && ((RegCache.Written | RegCache.Cached) & (1ULL << DestGPR)) == 0) {
+      auto IsNonFaultingGPRFlagOp = [](IROps CheckOp) -> bool {
+        switch (CheckOp) {
+        case OP_GUESTOPCODE:
+        case OP_LOADREGISTER:
+        case OP_STOREREGISTER:
+        case OP_LOADPF:
+        case OP_LOADAF:
+        case OP_STOREPF:
+        case OP_STOREAF:
+        case OP_STOREAPFLG:
+        case OP_INVALIDATEFLAGS:
+        case OP_CONSTANT:
+        case OP_INLINECONSTANT:
+        case OP_ALLOCATEGPR:
+        case OP_ALLOCATEFPR:
+        case OP_ALLOCATEGPRAFTER:
+        case OP_SUBNZCV:
+        case OP_ADDNZCV:
+        case OP_ADCNZCV:
+        case OP_SBBNZCV:
+        case OP_TESTNZ:
+        case OP_TESTZ:
+        case OP_CMPPAIRZ:
+        case OP_CONDADDNZCV:
+        case OP_CONDSUBNZCV:
+        case OP_RMIFNZCV:
+        case OP_CARRYINVERT:
+        case OP_SETSMALLNZV:
+        case OP_AXFLAG:
+        case OP_PARITY:
+        case OP_LOADNZCV:
+        case OP_LOADNZCVONLY:
+        case OP_STORENZCV:
+        case OP_ADD:
+        case OP_SUB:
+        case OP_ADDWITHFLAGS:
+        case OP_SUBWITHFLAGS:
+        case OP_ADDSHIFT:
+        case OP_SUBSHIFT:
+        case OP_ADC:
+        case OP_ADCWITHFLAGS:
+        case OP_ADCZERO:
+        case OP_ADCZEROWITHFLAGS:
+        case OP_SBB:
+        case OP_SBBWITHFLAGS:
+        case OP_NEG:
+        case OP_NOT:
+        case OP_AND:
+        case OP_ANDWITHFLAGS:
+        case OP_ANDN:
+        case OP_ANDSHIFT:
+        case OP_OR:
+        case OP_ORLSHL:
+        case OP_ORLSHR:
+        case OP_ORNROR:
+        case OP_XOR:
+        case OP_XORSHIFT:
+        case OP_XORNSHIFT:
+        case OP_LSHL:
+        case OP_LSHR:
+        case OP_ASHR:
+        case OP_ROR:
+        case OP_EXTR:
+        case OP_BFE:
+        case OP_SBFE:
+        case OP_BFI:
+        case OP_BFXIL:
+        case OP_MUL:
+        case OP_UMUL:
+        case OP_MULADD:
+        case OP_MULSUB:
+        case OP_MULH:
+        case OP_UMULH:
+        case OP_SELECT:
+        case OP_NZCVSELECT:
+        case OP_NZCVSELECTINCREMENT:
+        case OP_COPY: return true;
+        default: return false;
+        }
+      };
+
+      const Ref End = GetWriteCursor();
+      const uint8_t DestPhysRaw = PhysicalRegister(RegClass::GPRFixed, DestGPR).Raw;
+      Ref StoreNode = nullptr;
+      Ref Cursor = End;
+      for (uint32_t Steps = 0; Steps < 64 && Cursor; ++Steps) {
+        const auto* Hdr = GetOpHeader(WrapNode(Cursor));
+        if (Hdr->Op == OP_STOREREGISTER && Cursor->Reg == DestPhysRaw) {
+          if (Hdr->C<IR::IROp_StoreRegister>()->Value == WrapNode(DeadDestConst) && Cursor->GetUses() == 0) {
+            StoreNode = Cursor;
+          }
+          break;
+        }
+        if (!IsNonFaultingGPRFlagOp(Hdr->Op)) {
+          break;
+        }
+        if (Hdr->Op == OP_LOADREGISTER) {
+          const auto* LoadOp = Hdr->C<IR::IROp_LoadRegister>();
+          if ((LoadOp->Class == RegClass::GPR || LoadOp->Class == RegClass::GPRFixed) && LoadOp->Reg == DestGPR) {
+            break;
+          }
+        }
+        if (Cursor == DeadDestConst || Cursor->Header.Previous.IsInvalid()) {
+          break;
+        }
+        Cursor = UnwrapNode(Cursor->Header.Previous);
+      }
+
+      if (StoreNode) {
+        if (GetWriteCursor() == StoreNode) {
+          SetWriteCursor(UnwrapNode(StoreNode->Header.Previous));
+        }
+        Remove(StoreNode);
+        if (DeadDestConst->GetUses() == 0) {
+          bool HeldElsewhere = CachedNZCV == DeadDestConst || PendingAF.Src1 == DeadDestConst || PendingAF.Src2 == DeadDestConst ||
+                               LazyPF == DeadDestConst || LazyAF == DeadDestConst || LazyPFInv == DeadDestConst ||
+                               FloatCompareRAX == DeadDestConst || FloatCompareAH == DeadDestConst || FloatComparePF == DeadDestConst ||
+                               CapturedSwitchIndex == DeadDestConst || CapturedSwitchBase == DeadDestConst;
+          if (!HeldElsewhere) {
+            uint64_t CachedMask = RegCache.Cached & ~(1ULL << DestGPR);
+            while (CachedMask != 0) {
+              const uint32_t Idx = std::countr_zero(CachedMask);
+              CachedMask &= CachedMask - 1;
+              if (RegCache.Value[Idx] == DeadDestConst) {
+                HeldElsewhere = true;
+                break;
+              }
+            }
+          }
+          if (!HeldElsewhere) {
+            for (const Ref FlagVal : X87FlagCache.Value) {
+              if (FlagVal == DeadDestConst) {
+                HeldElsewhere = true;
+                break;
+              }
+            }
+          }
+          if (!HeldElsewhere) {
+            const unsigned Limit = std::min(NrConstants, 32u);
+            for (unsigned i = 0; i < Limit; ++i) {
+              if (ConstantRefs[i] == DeadDestConst) {
+                ConstantMetas[i].MaxBytes = -1;
+                ConstantRefs[i] = nullptr;
+              }
+            }
+            ClearRegCacheDefReferences(DeadDestConst);
+            if (GetWriteCursor() == DeadDestConst) {
+              SetWriteCursor(UnwrapNode(DeadDestConst->Header.Previous));
+            }
+            Remove(DeadDestConst);
+          }
+        }
+      }
+    }
+  }
+
   // Destination is always a GPR.
-  Ref Dest = LoadSourceGPR_WithOpSize(Op, Op->Dest, GPRSize, Op->Flags);
+  Ref Dest = DestIsConst ? Ref(_InlineConstant(DestConst)) : LoadSourceGPR_WithOpSize(Op, Op->Dest, GPRSize, Op->Flags);
   Ref Src {}, SrcCond {};
-  if (Op->Src[0].IsGPR()) {
+  if (SrcIsConst) {
+    Src = _InlineConstant(SrcConst);
+  } else if (Op->Src[0].IsGPR()) {
     Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], GPRSize, Op->Flags);
   } else {
     Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
@@ -841,7 +1077,8 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
 
   uint64_t Target = Op->PC + Op->InstSize + Op->Src[0].Literal();
 
-  Ref CondReg = LoadGPRRegister(X86State::REG_RCX, JcxGPRSize);
+  const bool Is32BitIn64Bit = (JcxGPRSize == OpSize::i32Bit && GetGPROpSize() == OpSize::i64Bit);
+  Ref CondReg = Is32BitIn64Bit ? LoadGPRRegister(X86State::REG_RCX, OpSize::i64Bit, 0, true) : LoadGPRRegister(X86State::REG_RCX, JcxGPRSize);
 
   auto TrueBlock = JumpTargets.find(Target);
   auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
@@ -849,7 +1086,8 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
   auto CurrentBlock = GetCurrentBlock();
 
   {
-    auto CondJump_ = CondJump(CondReg, CondClass::EQ);
+    auto CondJump_ = Is32BitIn64Bit ? CondJump(CondReg, Constant(0), InvalidNode, InvalidNode, CondClass::EQ, OpSize::i32Bit) :
+                                      CondJump(CondReg, CondClass::EQ);
 
     // Taking branch block
     if (TrueBlock != JumpTargets.end()) {
@@ -891,7 +1129,7 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
 
   uint64_t Target = Op->PC + Op->InstSize + Op->Src[0].Literal();
 
-  Ref CondReg = LoadGPRRegister(X86State::REG_RCX, SrcSize);
+  Ref CondReg = LoadGPRRegister(X86State::REG_RCX, SrcSize, 0, SrcSize == OpSize);
   CondReg = Sub(OpSize, CondReg, 1);
   // With the address size prefix in 64-bit mode, this is a write to ECX, which clears the upper half of RCX.
   StoreGPRResultWithZExtSemantics(X86State::REG_RCX, CondReg, SrcSize);
@@ -1204,7 +1442,7 @@ void OpDispatchBuilder::ARPLOp(OpcodeArgs) {
   Ref SrcRPL = _Bfe(OpSize::i32Bit, 2, 0, Src);
 
   // NeedUpdate is 1 when DestRPL < SrcRPL, else 0.
-  Ref NeedUpdate = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::ULT, DestRPL, SrcRPL, Constant(1), Constant(0));
+  Ref NeedUpdate = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::ULT, DestRPL, SrcRPL, _InlineConstant(1), _InlineConstant(0));
   SetRFLAG<FEXCore::X86State::RFLAG_ZF_RAW_LOC>(NeedUpdate);
 
   // Compute adjusted destination selector: (Dest & ~3) | SrcRPL.
@@ -1228,7 +1466,7 @@ void OpDispatchBuilder::MOVSXDOp(OpcodeArgs) {
   auto Size = std::min<IR::OpSize>(OpSize::i32Bit, OpSizeFromSrc(Op));
   bool Sext = (Size != OpSize::i16Bit) && Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REX_WIDENING;
 
-  Ref Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], Size, Op->Flags, {.AllowUpperGarbage = Sext});
+  Ref Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], Size, Op->Flags, {.AllowUpperGarbage = Size == OpSize::i32Bit});
   if (Size == OpSize::i16Bit) {
     // This'll make sure to insert in to the lower 16bits without modifying upper bits
     StoreResultGPR_WithOpSize(Op, Op->Dest, Src, Size);
@@ -1238,7 +1476,7 @@ void OpDispatchBuilder::MOVSXDOp(OpcodeArgs) {
     StoreResultGPR(Op, Src);
   } else {
     // Without REX.W then Zext (store result implicitly zero extends)
-    StoreResultGPR(Op, Src);
+    StoreResultGPR_WithOpSize(Op, Op->Dest, Src, Size);
   }
 }
 
@@ -5128,13 +5366,66 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
     const bool CanCacheSIB = Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && !IsVSIB && SegCacheable;
 
     if (CanCacheSIB) {
-      A.BaseGPR = Operand.Data.SIB.Base;
-      if (Operand.Data.SIB.Index != FEXCore::X86State::REG_INVALID) {
-        A.IndexGPR = Operand.Data.SIB.Index;
-        A.IndexScale = Operand.Data.SIB.Scale;
+      auto GetConstGPR = [&](uint8_t GPR, uint64_t& Out) -> bool {
+        if (GPR >= 16) {
+          return false;
+        }
+        Ref Def = RegCache.LastDef[GPR0Index + GPR];
+        if (!Def) {
+          return false;
+        }
+        const auto* DefHeader = GetOpHeader(WrapNode(Def));
+        if (DefHeader->Op != OP_CONSTANT) {
+          return false;
+        }
+        const auto* ConstOp = DefHeader->C<IR::IROp_Constant>();
+        if (ConstOp->Pad != ConstPad::NoPad) {
+          return false;
+        }
+        Out = ConstOp->Constant;
+        return true;
+      };
+
+      uint8_t BaseGPR = Operand.Data.SIB.Base;
+      uint8_t IndexGPR = Operand.Data.SIB.Index;
+      const uint8_t Scale = Operand.Data.SIB.Scale;
+      int64_t Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
+
+      if (IndexGPR != FEXCore::X86State::REG_INVALID) {
+        uint64_t IndexConst {};
+        if (GetConstGPR(IndexGPR, IndexConst)) {
+          const uint64_t MaskedConst = A.AddrSize == OpSize::i64Bit ? IndexConst : static_cast<uint32_t>(IndexConst);
+          if (MaskedConst == 0) {
+            IndexGPR = FEXCore::X86State::REG_INVALID;
+          } else if (A.AddrSize == OpSize::i64Bit) {
+            const int64_t NewOffset = static_cast<int64_t>(static_cast<uint64_t>(Offset) + MaskedConst * Scale);
+            if (NewOffset >= -4095 && NewOffset <= 4095) {
+              Offset = NewOffset;
+              IndexGPR = FEXCore::X86State::REG_INVALID;
+            }
+          }
+        }
       }
-      A.Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
+
+      if (BaseGPR != FEXCore::X86State::REG_INVALID && IndexGPR != FEXCore::X86State::REG_INVALID && Scale == 1) {
+        uint64_t BaseConst {};
+        if (GetConstGPR(BaseGPR, BaseConst)) {
+          const uint64_t MaskedConst = A.AddrSize == OpSize::i64Bit ? BaseConst : static_cast<uint32_t>(BaseConst);
+          if (MaskedConst == 0) {
+            BaseGPR = IndexGPR;
+            IndexGPR = FEXCore::X86State::REG_INVALID;
+          }
+        }
+      }
+
+      A.BaseGPR = BaseGPR;
+      if (IndexGPR != FEXCore::X86State::REG_INVALID) {
+        A.IndexGPR = IndexGPR;
+        A.IndexScale = Scale;
+      }
+      A.Offset = Offset;
       A.Cacheable = true;
+      A.NonTSO |= IsNonTSOReg(AccessType, BaseGPR) || IsNonTSOReg(AccessType, IndexGPR);
     } else {
       if (Operand.Data.SIB.Base != FEXCore::X86State::REG_INVALID) {
         A.Base = LoadGPRRegister(Operand.Data.SIB.Base, GPRSize);
@@ -5155,9 +5446,9 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       } else {
         A.Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
       }
-    }
 
-    A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.SIB.Base) || IsNonTSOReg(AccessType, Operand.Data.SIB.Index);
+      A.NonTSO |= IsNonTSOReg(AccessType, Operand.Data.SIB.Base) || IsNonTSOReg(AccessType, Operand.Data.SIB.Index);
+    }
     break;
   }
   case X86Tables::DecodedOperand::OpType::RIPRelative:
@@ -5388,6 +5679,7 @@ void OpDispatchBuilder::StoreGPRRegisterPartial(uint32_t GPR, const Ref Src, IR:
     Size = GPRSize;
   }
 
+  const bool WasUpper32Zero = Is64BitMode && GPR < 16 && ((RegCache.Upper32Zero >> GPR) & 1U) != 0;
   Ref Reg = Src;
   if (Size != GPRSize || Offset != 0) {
     // Need to do an insert if not automatic size or zero offset.
@@ -5402,6 +5694,10 @@ void OpDispatchBuilder::StoreGPRRegisterPartial(uint32_t GPR, const Ref Src, IR:
   }
 
   StoreGPRDirect(GPR, Reg);
+  if (WasUpper32Zero && (Offset + IR::OpSizeAsBits(Size)) <= 32) {
+    RegCache.Upper32Zero |= static_cast<uint16_t>(1U << GPR);
+    RegCache.Upper32ZeroSince[GPR] = DualListData.ListSize() / sizeof(OrderedNode);
+  }
 }
 
 Ref OpDispatchBuilder::ZExt32To64(Ref Src) {
@@ -5448,9 +5744,9 @@ void OpDispatchBuilder::StoreResult_WithOpSize_Slow(RegClass Class, FEXCore::X86
       StoreXMMRegister(gprIndex, Result);
     } else {
       if (GPRSize == OpSize::i64Bit && OpSize == OpSize::i32Bit) {
-        // If the Source IR op is 64 bits, we need to zext the upper bits
-        // For all other sizes, the upper bits are guaranteed to already be zero
-        Ref Value = GetOpSize(Src) == OpSize::i64Bit ? ARef(Src).Bfe(0, 32).Ref() : Src;
+        // If the Source IR op is 64 bits, we need to zext the upper bits unless already known zero.
+        // For all other sizes, the upper bits are guaranteed to already be zero.
+        Ref Value = (GetOpSize(Src) == OpSize::i64Bit && !IsValueUpper32Zero(Src)) ? ARef(Src).Bfe(0, 32).Ref() : Src;
         StoreGPRRegister(gpr, Value, GPRSize);
 
         LOGMAN_THROW_A_FMT(!Operand.Data.GPR.HighBits, "Can't handle 32bit store to high 8bit register");
