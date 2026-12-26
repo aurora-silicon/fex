@@ -149,7 +149,7 @@ struct CoalesceExecEnv {
   bool UseSVE256 {};
   size_t PageSize {};
   size_t TotalMemSize {};
-  static constexpr uint64_t SentinelStopRIP = 0x0000'7FFF'DEAD'0000ULL;
+  uint64_t StopRIP {};
 
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   DummySignalDelegator SignalDelegation;
@@ -186,13 +186,15 @@ struct CoalesceExecEnv {
     HostFeatures.IsInstCountCI = false;
     HostFeatures.ProcessFeatures.SupportsSVE128 = EnableSVE256;
     HostFeatures.ProcessFeatures.SupportsSVE256 = EnableSVE256;
+    if (!EnableSVE256) {
+      HostFeatures.SVEVectorLengthInBytes = 0;
+    }
     HostFeatures.ProcessFeatures.SupportsAVX = true;
 
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
     REQUIRE(CTX->InitCore());
-    CTX->SetHardwareTSOSupport(true);
 
     Thread = CTX->CreateThread();
     REQUIRE(Thread != nullptr);
@@ -221,9 +223,10 @@ struct CoalesceExecEnv {
     std::memset(Mem, 0xCC, PageSize);
     std::memset(Mem + PageSize, 0, PageSize * 2);
     REQUIRE(::mprotect(Mem + PageSize * 3, PageSize, PROT_NONE) == 0);
+    StopRIP = reinterpret_cast<uint64_t>(Mem + PageSize + PageSize - 64);
 
     const auto SigCfg = Impl()->Dispatcher->MakeSignalDelegatorConfig();
-    Thread->LookupCache->AddBlockMapping(Thread, SentinelStopRIP, {}, reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+    Thread->LookupCache->AddBlockMapping(Thread, StopRIP, {}, reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
   }
 
   ~CoalesceExecEnv() {
@@ -231,6 +234,9 @@ struct CoalesceExecEnv {
       FEXCore::Allocator::munmap(Mem, TotalMemSize);
     }
     if (Thread) {
+      if (OwnedCallRetStack && Thread->CallRetStackBase == OwnedCallRetStack) {
+        Thread->CallRetStackBase = nullptr;
+      }
       CTX->DestroyThread(Thread);
     }
     if (OwnedCallRetStack && OwnedCallRetStack != MAP_FAILED) {
@@ -261,7 +267,7 @@ struct CoalesceExecEnv {
     if (CodeCursor + 128 > PageSize) {
       CTX->ClearCodeCache(Thread);
       const auto SigCfg = Impl()->Dispatcher->MakeSignalDelegatorConfig();
-      Thread->LookupCache->AddBlockMapping(Thread, SentinelStopRIP, {}, reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+      Thread->LookupCache->AddBlockMapping(Thread, StopRIP, {}, reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
       CodeCursor = 0;
       std::memset(Mem, 0xCC, PageSize);
     }
@@ -288,7 +294,7 @@ struct CoalesceExecEnv {
     std::memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
 
     const uint64_t SP = StackPtr();
-    *reinterpret_cast<uint64_t*>(SP) = SentinelStopRIP;
+    *reinterpret_cast<uint64_t*>(SP) = StopRIP;
     Frame->State.gregs[FEXCore::X86State::REG_RSP] = SP;
     Frame->State.gregs[FEXCore::X86State::REG_RAX] = In.RAX;
     Frame->State.gregs[FEXCore::X86State::REG_RCX] = In.RCX;
@@ -409,7 +415,13 @@ bool CanExecuteSVE256() {
 #ifdef VIXL_SIMULATOR
   return true;
 #else
-  return FEX::FetchHostFeatures(true).ProcessFeatures.SupportsSVE256;
+  FEXCore::Config::Shutdown();
+  FEXCore::Config::Initialize();
+  FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
+  FEXCore::Config::ReloadMetaLayer();
+  const bool Supported = FEX::FetchHostFeatures(true).ProcessFeatures.SupportsSVE256;
+  FEXCore::Config::Shutdown();
+  return Supported;
 #endif
 }
 
