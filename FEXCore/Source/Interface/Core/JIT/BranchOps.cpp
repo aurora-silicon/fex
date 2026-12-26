@@ -583,7 +583,7 @@ DEF_OP(ExitFunction) {
     const bool KnownCallReturn = IsCall && !Op->CallReturnBlock.IsInvalid();
     LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
 
-    // 1-slot monomorphic direct-branch PIC with adjacent inline L1 fallback.
+    // 2-slot mono/bimo direct-branch PIC (Slot 0 inline, Slot 1 out-of-line) with adjacent inline L1 fallback.
     // Skip for counted tier-1 units, far-jump restarts (ldr literal is +-1 MiB), and
     // truncated indirect CALLs without a known return block (cold noreturn paths).
     if (!HotCount && !RequiresFarARM64Jumps && (!IsCall || KnownCallReturn)) {
@@ -594,8 +594,8 @@ DEF_OP(ExitFunction) {
         .IsCall = IsCall,
       });
 
-      // Gate: starts as `b PicLink`; patched to `nop` once bound monomorphically, or
-      // `b InlineL1` once misses exceed DEFAULT_MEGA_MISS_THRESHOLD (bimo/mega).
+      // Gate: starts as `b PicLink0`; patched to `nop` once Slot 0 is bound, or
+      // `b InlineL1` once Slot 1 misses exceed DEFAULT_MEGA_MISS_THRESHOLD (mega).
       PicStub.GateAddress = GetCursorAddress<uint64_t>();
       b_OrRestart(&PicStub.LinkLabel);
 

@@ -68,6 +68,7 @@ struct FEX_PACKED ExitFunctionLinkData {
 struct FEX_PACKED IndirectBranchPicData {
   static constexpr uint32_t DEFAULT_MEGA_MISS_THRESHOLD = 4;
   static constexpr uint8_t FLAG_IS_CALL = 1U << 0;
+  static constexpr uint8_t FLAG_HAS_SECOND_SLOT = 1U << 1;
 
   static constexpr uint8_t STATE_EMPTY = 0;
   static constexpr uint8_t STATE_BOUND = 1;

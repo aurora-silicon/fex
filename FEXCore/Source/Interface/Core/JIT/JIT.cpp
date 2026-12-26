@@ -733,6 +733,11 @@ uint64_t Arm64JITCore::IndirectBranchLink(FEXCore::Core::CpuStateFrame* Frame, u
     const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddress) + Record->BranchOffset);
     (void)*reinterpret_cast<const volatile uint32_t*>(GateAddr);
     (void)*reinterpret_cast<const volatile uint32_t*>(BranchAddr);
+    if (Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_HAS_SECOND_SLOT) {
+      const auto* SecondBytes = reinterpret_cast<const volatile uint8_t*>(Record + 1);
+      (void)SecondBytes[0];
+      (void)SecondBytes[sizeof(FEXCore::Context::IndirectBranchPicData) - 1];
+    }
   }
 
   auto* CTXImpl = static_cast<Context::ContextImpl*>(Thread->CTX);
@@ -749,6 +754,9 @@ uint64_t Arm64JITCore::IndirectBranchLink(FEXCore::Core::CpuStateFrame* Frame, u
       return nullptr;
     }
     StateRef.store(FEXCore::Context::IndirectBranchPicData::STATE_DISABLED, std::memory_order::release);
+    if (Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_HAS_SECOND_SLOT) {
+      std::atomic_ref<uint8_t>((Record + 1)->State).store(FEXCore::Context::IndirectBranchPicData::STATE_DISABLED, std::memory_order::release);
+    }
     return PatchPicGateToL1(Record);
   };
 
@@ -2082,26 +2090,62 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
                                                                                               "ldr immediate");
 
     for (auto& Stub : PendingIndirectPicStubs) {
+      ARMEmitter::ForwardLabel l_Slot1Link;
+      ARMEmitter::ForwardLabel l_Slot1Miss;
+      ARMEmitter::ForwardLabel l_Slot1Relink;
+      ARMEmitter::ForwardLabel l_Slot1Record;
       ARMEmitter::ForwardLabel l_LatchMega;
       ARMEmitter::ForwardLabel l_LinkCommon;
 
-      // PicMiss: decrement MissCountdown (preserving NZCV/PF/AF); jump to adjacent InlineL1
-      // while > 0, or fall through to PicLatchMega once threshold hits 0.
+      // Slot 1 out-of-line bimorphic check (reached on Slot 0 miss).
+      // Gate1 starts as `b l_Slot1Link`; patched to `nop` once Slot 1 is bound, or `b InlineL1`
+      // if Slot 1's target is out of +-128 MiB branch range (keeping Slot 0 active).
+      const uint64_t Slot1GateAddress = GetCursorAddress<uint64_t>();
       BindOrRestart(&Stub.MissLabel);
-      adr_OrRestart(TMP1, &Stub.PicRecordLabel);
+      b_OrRestart(&l_Slot1Link);
+
+      ldr(TMP1, &l_Slot1Record);
+      sub(TMP1, TMP1, Stub.RipReg.X());
+      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &l_Slot1Miss);
+
+      uint64_t Slot1BranchAddress = 0;
+      if (Stub.IsCall) {
+        ARMEmitter::ForwardLabel l_BimoRet;
+        (void)adr(TMP1, &l_BimoRet);
+        stp<ARMEmitter::IndexType::PRE>(Stub.CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+        Slot1BranchAddress = GetCursorAddress<uint64_t>();
+        bl_OrRestart(&l_Slot1Relink);
+        (void)Bind(&l_BimoRet);
+        b_OrRestart(Stub.CallReturnTarget);
+      } else {
+        Slot1BranchAddress = GetCursorAddress<uint64_t>();
+        b_OrRestart(&l_Slot1Relink);
+      }
+
+      // Slot 1 miss (3rd+ target): decrement Slot 1's MissCountdown (preserving NZCV/PF/AF);
+      // jump to adjacent InlineL1 while > 0, or fall through to PicLatchMega once threshold hits 0.
+      BindOrRestart(&l_Slot1Miss);
+      adr_OrRestart(TMP1, &l_Slot1Record);
       ldr(TMP2.W(), TMP1, offsetof(FEXCore::Context::IndirectBranchPicData, MissCountdown));
       (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_LatchMega);
       sub(ARMEmitter::Size::i32Bit, TMP2, TMP2, 1);
       str(TMP2.W(), TMP1, offsetof(FEXCore::Context::IndirectBranchPicData, MissCountdown));
       b_OrRestart(&Stub.InlineL1Label);
 
-      // PicLink: first execution at this site (Gate == `b PicLink`).
+      // PicLink0: first execution at this site (Gate0 == `b PicLink0`).
       BindOrRestart(&Stub.LinkLabel);
       adr_OrRestart(TMP1, &Stub.PicRecordLabel);
       (void)b(&l_LinkCommon);
 
-      // PicLatchMega: TMP1 already holds &PicRecord; set bit 0 to latch Gate -> `b InlineL1`.
+      // PicLink1: first distinct second target (Gate1 == `b l_Slot1Link`).
+      BindOrRestart(&l_Slot1Link);
+      adr_OrRestart(TMP1, &l_Slot1Record);
+      (void)b(&l_LinkCommon);
+
+      // PicLatchMega: 3+ targets exhausted MissCountdown; pass &PicRecord0 | 1 to latch
+      // Gate0 -> `b InlineL1` and disable both slots.
       (void)Bind(&l_LatchMega);
+      adr_OrRestart(TMP1, &Stub.PicRecordLabel);
       add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
 
       (void)Bind(&l_LinkCommon);
@@ -2120,33 +2164,60 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         br(TMP3);
       }
 
-      // PicRelink: reached after PicDelinker resets PatchBranch on invalidation/turnover.
-      // Reloads GuestRIP from PicRecord because `bl PicRelink` clobbers LR (which may alias RipReg).
+      // PicRelink0: reached after PicDelinker resets Branch0 on invalidation/turnover.
+      // Reloads GuestRIP from PicRecord0 because `bl PicRelink0` clobbers LR (which may alias RipReg).
       // Tail-branches via `br` so CallRetStack and HW RAS remain balanced.
-      const uint64_t RelinkAddress = GetCursorAddress<uint64_t>();
+      const uint64_t Relink0Address = GetCursorAddress<uint64_t>();
       BindOrRestart(&Stub.RelinkLabel);
       adr_OrRestart(TMP1, &Stub.PicRecordLabel);
       ldr(TMP2, TMP1, offsetof(FEXCore::Context::IndirectBranchPicData, GuestRIP));
       ldr(TMP3, STATE, IndirectBranchLinkerOffset);
       br(TMP3);
 
-      // 8-byte aligned 32-byte position-independent IndirectBranchPicData record.
+      // PicRelink1: reached after PicDelinker resets Branch1 on invalidation/turnover.
+      const uint64_t Relink1Address = GetCursorAddress<uint64_t>();
+      BindOrRestart(&l_Slot1Relink);
+      adr_OrRestart(TMP1, &l_Slot1Record);
+      ldr(TMP2, TMP1, offsetof(FEXCore::Context::IndirectBranchPicData, GuestRIP));
+      ldr(TMP3, STATE, IndirectBranchLinkerOffset);
+      br(TMP3);
+
+      // Two adjacent 8-byte aligned 32-byte position-independent IndirectBranchPicData records (Slot 0, Slot 1).
       Align(8);
-      const uint64_t RecordAddress = GetCursorAddress<uint64_t>();
+      const uint64_t Record0Address = GetCursorAddress<uint64_t>();
       BindOrRestart(&Stub.PicRecordLabel);
 
-      const int64_t GateOffset = static_cast<int64_t>(Stub.GateAddress) - static_cast<int64_t>(RecordAddress);
-      const int64_t BranchOffset = static_cast<int64_t>(Stub.BranchAddress) - static_cast<int64_t>(RecordAddress);
-      const int64_t RelinkOffset = static_cast<int64_t>(RelinkAddress) - static_cast<int64_t>(RecordAddress);
-      const int64_t InlineL1Offset = static_cast<int64_t>(Stub.InlineL1Address) - static_cast<int64_t>(RecordAddress);
+      const int64_t Gate0Offset = static_cast<int64_t>(Stub.GateAddress) - static_cast<int64_t>(Record0Address);
+      const int64_t Branch0Offset = static_cast<int64_t>(Stub.BranchAddress) - static_cast<int64_t>(Record0Address);
+      const int64_t Relink0Offset = static_cast<int64_t>(Relink0Address) - static_cast<int64_t>(Record0Address);
+      const int64_t InlineL1Offset0 = static_cast<int64_t>(Stub.InlineL1Address) - static_cast<int64_t>(Record0Address);
+      const uint8_t BaseFlags = Stub.IsCall ? FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL : 0;
 
       dc64(0); // GuestRIP
-      dc32(static_cast<uint32_t>(static_cast<int32_t>(GateOffset)));
-      dc32(static_cast<uint32_t>(static_cast<int32_t>(BranchOffset)));
-      dc32(static_cast<uint32_t>(static_cast<int32_t>(RelinkOffset)));
-      dc32(static_cast<uint32_t>(static_cast<int32_t>(InlineL1Offset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(Gate0Offset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(Branch0Offset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(Relink0Offset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(InlineL1Offset0)));
       dc32(FEXCore::Context::IndirectBranchPicData::DEFAULT_MEGA_MISS_THRESHOLD);
-      dc8(Stub.IsCall ? FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL : 0);
+      dc8(static_cast<uint8_t>(BaseFlags | FEXCore::Context::IndirectBranchPicData::FLAG_HAS_SECOND_SLOT));
+      dc8(FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
+      dc16(0);
+
+      const uint64_t Record1Address = GetCursorAddress<uint64_t>();
+      BindOrRestart(&l_Slot1Record);
+
+      const int64_t Gate1Offset = static_cast<int64_t>(Slot1GateAddress) - static_cast<int64_t>(Record1Address);
+      const int64_t Branch1Offset = static_cast<int64_t>(Slot1BranchAddress) - static_cast<int64_t>(Record1Address);
+      const int64_t Relink1Offset = static_cast<int64_t>(Relink1Address) - static_cast<int64_t>(Record1Address);
+      const int64_t InlineL1Offset1 = static_cast<int64_t>(Stub.InlineL1Address) - static_cast<int64_t>(Record1Address);
+
+      dc64(0); // GuestRIP
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(Gate1Offset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(Branch1Offset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(Relink1Offset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(InlineL1Offset1)));
+      dc32(FEXCore::Context::IndirectBranchPicData::DEFAULT_MEGA_MISS_THRESHOLD);
+      dc8(BaseFlags);
       dc8(FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
       dc16(0);
     }

@@ -259,11 +259,11 @@ struct PicTestEnv {
 };
 } // namespace
 
-TEST_CASE("IndirectBranchPIC - Disassembly emits 1-slot Mono PIC directly before adjacent InlineL1") {
+TEST_CASE("IndirectBranchPIC - Disassembly emits 2-slot Mono/Bimo PIC with Slot 0 directly before adjacent InlineL1") {
   RequireDisassembly();
   PicTestEnv Env(/*EnableVixlExec=*/false, /*EnableDisasm=*/true);
 
-  SECTION("Indirect JMP emits 5-insn Mono PIC directly adjacent to InlineL1") {
+  SECTION("Indirect JMP emits 5-insn Slot 0 PIC directly adjacent to InlineL1 plus out-of-line Slot 1") {
     // jmp rax
     Env.WriteAt(0x000, {0xFF, 0xE0});
     Env.Capture.Compile(*Env.CTX, Env.Thread, Env.Addr(0x000));
@@ -274,7 +274,7 @@ TEST_CASE("IndirectBranchPIC - Disassembly emits 1-slot Mono PIC directly before
     REQUIRE(*LdrIdx >= 1);
     REQUIRE(*LdrIdx + 8 < Lines.size());
 
-    // Gate (`b PicLink`), ldr, sub, cbnz (`PicMiss`), `b PicRelink`
+    // Gate (`b PicLink0`), ldr, sub, cbnz (`Slot1Gate`), `b PicRelink0`
     CHECK(Lines[*LdrIdx - 1].find("b #+") == 0);
     CHECK(Lines[*LdrIdx + 1].find("sub x0, x0,") != fextl::string::npos);
     CHECK(Lines[*LdrIdx + 2].find("cbnz x0, #+") != fextl::string::npos);
@@ -290,12 +290,21 @@ TEST_CASE("IndirectBranchPIC - Disassembly emits 1-slot Mono PIC directly before
     CHECK(Record->GuestRIP == 0);
     CHECK(Record->MissCountdown == FEXCore::Context::IndirectBranchPicData::DEFAULT_MEGA_MISS_THRESHOLD);
     CHECK((Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) == 0);
+    CHECK((Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_HAS_SECOND_SLOT) != 0);
     CHECK(Record->State == FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
     CHECK(Record->InlineL1Offset - Record->GateOffset == 20);
     CHECK(Record->BranchOffset - Record->GateOffset == 16);
+
+    auto* Record1 = Record + 1;
+    CHECK(Record1->GuestRIP == 0);
+    CHECK(Record1->MissCountdown == FEXCore::Context::IndirectBranchPicData::DEFAULT_MEGA_MISS_THRESHOLD);
+    CHECK((Record1->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) == 0);
+    CHECK((Record1->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_HAS_SECOND_SLOT) == 0);
+    CHECK(Record1->State == FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
+    CHECK(Record1->BranchOffset - Record1->GateOffset == 16);
   }
 
-  SECTION("Indirect CALL with known return block emits 8-insn Mono PIC directly adjacent to InlineL1") {
+  SECTION("Indirect CALL with known return block emits 8-insn Slot 0 PIC directly adjacent to InlineL1 plus out-of-line Slot 1") {
     // call rax; mov eax, 1; ud2
     Env.WriteAt(0x100, {0xFF, 0xD0, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x0B});
     Env.Capture.Compile(*Env.CTX, Env.Thread, Env.Addr(0x100));
@@ -306,7 +315,7 @@ TEST_CASE("IndirectBranchPIC - Disassembly emits 1-slot Mono PIC directly before
     REQUIRE(*LdrIdx >= 1);
     REQUIRE(*LdrIdx + 10 < Lines.size());
 
-    // Gate (`b PicLink`), ldr, sub, cbnz, adr x0 #+0xc, stp, bl PicRelink, b CallReturnTarget
+    // Gate (`b PicLink0`), ldr, sub, cbnz, adr x0 #+0xc, stp, bl PicRelink0, b CallReturnTarget
     CHECK(Lines[*LdrIdx - 1].find("b #+") == 0);
     CHECK(Lines[*LdrIdx + 1].find("sub x0, x0,") != fextl::string::npos);
     CHECK(Lines[*LdrIdx + 2].find("cbnz x0, #+") != fextl::string::npos);
@@ -321,9 +330,16 @@ TEST_CASE("IndirectBranchPIC - Disassembly emits 1-slot Mono PIC directly before
     auto* Record = FindPicRecordInBlock(HostEntry);
     REQUIRE(Record != nullptr);
     CHECK((Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) != 0);
+    CHECK((Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_HAS_SECOND_SLOT) != 0);
     CHECK(Record->State == FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
     CHECK(Record->InlineL1Offset - Record->GateOffset == 32);
     CHECK(Record->BranchOffset - Record->GateOffset == 24);
+
+    auto* Record1 = Record + 1;
+    CHECK((Record1->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) != 0);
+    CHECK((Record1->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_HAS_SECOND_SLOT) == 0);
+    CHECK(Record1->State == FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
+    CHECK(Record1->BranchOffset - Record1->GateOffset == 24);
   }
 
   SECTION("Truncated indirect CALL (invalid CallReturnBlock) skips PIC and emits plain InlineL1") {
@@ -496,7 +512,7 @@ TEST_CASE("IndirectBranchPIC - VIXL execution covers MONO, BIMO, MEGA, flags, in
     CHECK(DecodeArm64BranchTarget(BranchAddr, *reinterpret_cast<const uint32_t*>(BranchAddr)) == TargetHost);
   }
 
-  SECTION("BIMO and MEGA sites latch Gate directly to adjacent InlineL1 with zero further linker trips") {
+  SECTION("BIMO binds both Slot 0 and Slot 1 to direct BL/B; MEGA (3+ targets) latches Gate0 directly to InlineL1") {
     PicTestEnv Env(/*EnableVixlExec=*/true);
     Env.InstallLinkCounter();
 
@@ -508,7 +524,7 @@ TEST_CASE("IndirectBranchPIC - VIXL execution covers MONO, BIMO, MEGA, flags, in
       Table[k] = Env.Addr(Off);
     }
 
-    // BIMO caller at +0x0000
+    // BIMO/MEGA callers at +0x0000 and +0x0200
     const std::initializer_list<uint8_t> LoopCode = {
       0x31, 0xDB,             // xor ebx, ebx
       0x31, 0xC9,             // xor ecx, ecx
@@ -527,44 +543,102 @@ TEST_CASE("IndirectBranchPIC - VIXL execution covers MONO, BIMO, MEGA, flags, in
 
     // BIMO: alternating Target0 (+1) and Target1 (+2) for 200 iterations -> sum = 300.
     CHECK(Env.RunAt(0x0000, reinterpret_cast<uint64_t>(Table), 200, 1) == 300);
-    // Exactly 2 linker calls: initial bind (Target0) + LatchMega (5th mismatch on Target1).
+    // Exactly 2 linker calls: Slot 0 bind (Target0) + Slot 1 bind (Target1), zero latches!
     CHECK(g_LinkCalls.load() == 2);
-    CHECK(g_LatchCalls.load() == 1);
+    CHECK(g_LatchCalls.load() == 0);
 
     const uintptr_t BimoHost = Env.Thread->LookupCache->FindBlock(Env.Thread, Env.Addr(0x0000));
-    auto* BimoRec = FindPicRecordInBlock(BimoHost);
-    REQUIRE(BimoRec != nullptr);
-    CHECK(BimoRec->State == FEXCore::Context::IndirectBranchPicData::STATE_DISABLED);
-    CHECK(BimoRec->MissCountdown == 0);
-    {
-      const uintptr_t RecAddr = reinterpret_cast<uintptr_t>(BimoRec);
-      const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + BimoRec->GateOffset);
-      const uintptr_t InlineL1Addr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + BimoRec->InlineL1Offset);
-      const uint32_t GateInst = *reinterpret_cast<const uint32_t*>(GateAddr);
-      CHECK(IsArm64B(GateInst));
-      CHECK(DecodeArm64BranchTarget(GateAddr, GateInst) == InlineL1Addr);
+    const uintptr_t Target0Host = Env.Thread->LookupCache->FindBlock(Env.Thread, Table[0]);
+    const uintptr_t Target1Host = Env.Thread->LookupCache->FindBlock(Env.Thread, Table[1]);
+    REQUIRE(BimoHost != 0);
+    REQUIRE(Target0Host != 0);
+    REQUIRE(Target1Host != 0);
+
+    auto* BimoRec0 = FindPicRecordInBlock(BimoHost);
+    REQUIRE(BimoRec0 != nullptr);
+    auto* BimoRec1 = BimoRec0 + 1;
+    CHECK(BimoRec0->State == FEXCore::Context::IndirectBranchPicData::STATE_BOUND);
+    CHECK(BimoRec0->GuestRIP == Table[0]);
+    CHECK(BimoRec1->State == FEXCore::Context::IndirectBranchPicData::STATE_BOUND);
+    CHECK(BimoRec1->GuestRIP == Table[1]);
+    CHECK(BimoRec1->MissCountdown == FEXCore::Context::IndirectBranchPicData::DEFAULT_MEGA_MISS_THRESHOLD);
+
+    for (auto [Rec, ExpectedHost] :
+         std::array<std::pair<FEXCore::Context::IndirectBranchPicData*, uintptr_t>, 2> {{{BimoRec0, Target0Host}, {BimoRec1, Target1Host}}}) {
+      const uintptr_t RecAddr = reinterpret_cast<uintptr_t>(Rec);
+      const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + Rec->GateOffset);
+      const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + Rec->BranchOffset);
+      CHECK(*reinterpret_cast<const uint32_t*>(GateAddr) == ARM64_NOP);
+      CHECK(IsArm64BL(*reinterpret_cast<const uint32_t*>(BranchAddr)));
+      CHECK(DecodeArm64BranchTarget(BranchAddr, *reinterpret_cast<const uint32_t*>(BranchAddr)) == ExpectedHost);
     }
 
-    // Re-run BIMO: zero additional linker calls!
+    {
+      auto* Shared = Env.Thread->LookupCache->Shared;
+      std::lock_guard LinksLk(Shared->BlockLinksLock);
+      CHECK(Shared->BlockLinks->contains({Table[0], reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(BimoRec0)}));
+      CHECK(Shared->BlockLinks->contains({Table[1], reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(BimoRec1)}));
+    }
+
+    // Re-run BIMO: both Slot 0 and Slot 1 hit directly with zero additional linker calls!
     CHECK(Env.RunAt(0x0000, reinterpret_cast<uint64_t>(Table), 200, 1) == 300);
     CHECK(g_LinkCalls.load() == 2);
+
+    // BIMO indirect JMP (tail-call): alternating Target0 (+1) and Target1 (+2) via jmp rax at +0x0800.
+    Env.WriteAt(0x0800, {0xFF, 0xE0}); // jmp rax
+    Env.WriteAt(0x0400, {
+                          0x31, 0xDB,                   // +0: xor ebx, ebx (2)
+                          0x31, 0xC9,                   // +2: xor ecx, ecx (2)
+                          0x49, 0x89, 0xC8,             // +4: mov r8, rcx (3)
+                          0x49, 0x21, 0xD0,             // +7: and r8, rdx (3)
+                          0x4A, 0x8B, 0x04, 0xC7,       // +10: mov rax, [rdi + r8*8] (4)
+                          0xE8, 0xED, 0x03, 0x00, 0x00, // +14: call +0x03ED -> 0x0800 (5, next=0x13)
+                          0x48, 0xFF, 0xC1,             // +19: inc rcx (3)
+                          0x48, 0x39, 0xF1,             // +22: cmp rcx, rsi (3)
+                          0x72, 0xE9,                   // +25: jb +4 (-23) (2, next=0x1B)
+                          0x48, 0x89, 0xD8,             // +27: mov rax, rbx
+                          0xC3,                         // +30: ret
+                        });
+    g_LinkCalls.store(0);
+    g_LatchCalls.store(0);
+    CHECK(Env.RunAt(0x0400, reinterpret_cast<uint64_t>(Table), 100, 1) == 150);
+    CHECK(g_LinkCalls.load() == 2);
+    CHECK(g_LatchCalls.load() == 0);
+    const uintptr_t BimoJmpHost = Env.Thread->LookupCache->FindBlock(Env.Thread, Env.Addr(0x0800));
+    auto* BimoJmpRec0 = FindPicRecordInBlock(BimoJmpHost);
+    REQUIRE(BimoJmpRec0 != nullptr);
+    auto* BimoJmpRec1 = BimoJmpRec0 + 1;
+    CHECK(BimoJmpRec0->State == FEXCore::Context::IndirectBranchPicData::STATE_BOUND);
+    CHECK(BimoJmpRec1->State == FEXCore::Context::IndirectBranchPicData::STATE_BOUND);
+    for (auto [Rec, ExpectedHost] : std::array<std::pair<FEXCore::Context::IndirectBranchPicData*, uintptr_t>, 2> {
+           {{BimoJmpRec0, Target0Host}, {BimoJmpRec1, Target1Host}}}) {
+      const uintptr_t RecAddr = reinterpret_cast<uintptr_t>(Rec);
+      const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + Rec->GateOffset);
+      const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + Rec->BranchOffset);
+      CHECK(*reinterpret_cast<const uint32_t*>(GateAddr) == ARM64_NOP);
+      CHECK(IsArm64B(*reinterpret_cast<const uint32_t*>(BranchAddr)));
+      CHECK(DecodeArm64BranchTarget(BranchAddr, *reinterpret_cast<const uint32_t*>(BranchAddr)) == ExpectedHost);
+    }
 
     // MEGA: cycling 8 targets (+1..+8, avg 4.5 -> 200 iters = 900) at separate site +0x0200.
     g_LinkCalls.store(0);
     g_LatchCalls.store(0);
     CHECK(Env.RunAt(0x0200, reinterpret_cast<uint64_t>(Table), 200, 7) == 900);
-    CHECK(g_LinkCalls.load() == 2);
+    // Exactly 3 linker calls: Slot 0 bind + Slot 1 bind + LatchMega on 5th Slot 1 miss.
+    CHECK(g_LinkCalls.load() == 3);
     CHECK(g_LatchCalls.load() == 1);
 
     const uintptr_t MegaHost = Env.Thread->LookupCache->FindBlock(Env.Thread, Env.Addr(0x0200));
-    auto* MegaRec = FindPicRecordInBlock(MegaHost);
-    REQUIRE(MegaRec != nullptr);
-    CHECK(MegaRec->State == FEXCore::Context::IndirectBranchPicData::STATE_DISABLED);
-    CHECK(MegaRec->MissCountdown == 0);
+    auto* MegaRec0 = FindPicRecordInBlock(MegaHost);
+    REQUIRE(MegaRec0 != nullptr);
+    auto* MegaRec1 = MegaRec0 + 1;
+    CHECK(MegaRec0->State == FEXCore::Context::IndirectBranchPicData::STATE_DISABLED);
+    CHECK(MegaRec1->State == FEXCore::Context::IndirectBranchPicData::STATE_DISABLED);
+    CHECK(MegaRec1->MissCountdown == 0);
     {
-      const uintptr_t RecAddr = reinterpret_cast<uintptr_t>(MegaRec);
-      const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + MegaRec->GateOffset);
-      const uintptr_t InlineL1Addr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + MegaRec->InlineL1Offset);
+      const uintptr_t RecAddr = reinterpret_cast<uintptr_t>(MegaRec0);
+      const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + MegaRec0->GateOffset);
+      const uintptr_t InlineL1Addr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + MegaRec0->InlineL1Offset);
       const uint32_t GateInst = *reinterpret_cast<const uint32_t*>(GateAddr);
       CHECK(IsArm64B(GateInst));
       CHECK(DecodeArm64BranchTarget(GateAddr, GateInst) == InlineL1Addr);
@@ -572,13 +646,13 @@ TEST_CASE("IndirectBranchPIC - VIXL execution covers MONO, BIMO, MEGA, flags, in
 
     // Re-run MEGA: zero additional linker calls!
     CHECK(Env.RunAt(0x0200, reinterpret_cast<uint64_t>(Table), 200, 7) == 900);
-    CHECK(g_LinkCalls.load() == 2);
+    CHECK(g_LinkCalls.load() == 3);
   }
 
-  SECTION("Flags (CF/ZF/SF/OF/PF/AF) are preserved across link, mono hit, miss countdown, latch, and InlineL1") {
+  SECTION("Flags (CF/ZF/SF/OF/PF/AF) are preserved across Slot 0/1 link, mono/bimo hits, miss countdown, latch, and InlineL1") {
     PicTestEnv Env(/*EnableVixlExec=*/true);
 
-    // Target0 at +0x1000 & Target1 at +0x1100: pushfq; pop rax; and eax, 0x8D5 (CF|PF|AF|ZF|SF|OF); ret
+    // Target0..Target2: pushfq; pop rax; and eax, 0x8D5 (CF|PF|AF|ZF|SF|OF); ret
     const std::initializer_list<uint8_t> ReadFlagsCallee = {
       0x9C,                         // pushfq
       0x58,                         // pop rax
@@ -587,6 +661,7 @@ TEST_CASE("IndirectBranchPIC - VIXL execution covers MONO, BIMO, MEGA, flags, in
     };
     Env.WriteAt(0x1000, ReadFlagsCallee);
     Env.WriteAt(0x1100, ReadFlagsCallee);
+    Env.WriteAt(0x1200, ReadFlagsCallee);
 
     // Caller at +0x0000: rdi = target, rsi = desired flags (subset of 0x8D5).
     //   push rsi; popfq; call rdi; ret
@@ -611,20 +686,25 @@ TEST_CASE("IndirectBranchPIC - VIXL execution covers MONO, BIMO, MEGA, flags, in
       0x0084, // PF|SF
     };
 
-    // 1) Initial PicLink -> Target0
+    // 1) Initial PicLink0 -> Target0, then Slot 0 mono hits across all patterns
     CHECK(Env.RunAt(0x0000, Env.Addr(0x1000), Patterns[7]) == Patterns[7]);
-    // 2) Mono hits -> Target0 across all patterns
     for (uint64_t Pat : Patterns) {
       CHECK(Env.RunAt(0x0000, Env.Addr(0x1000), Pat) == Pat);
     }
-    // 3) 4 misses (PicMiss countdown 4->3->2->1->0 -> InlineL1) + 5th miss (PicLatchMega) + post-latch InlineL1 hits
-    for (int i = 0; i < 10; ++i) {
-      const uint64_t Pat = Patterns[i % std::size(Patterns)];
+    // 2) Initial PicLink1 -> Target1, then Slot 1 bimo hits across all patterns
+    CHECK(Env.RunAt(0x0000, Env.Addr(0x1100), Patterns[8]) == Patterns[8]);
+    for (uint64_t Pat : Patterns) {
       CHECK(Env.RunAt(0x0000, Env.Addr(0x1100), Pat) == Pat);
     }
-    // Verify latched and still preserving flags for Target0 via InlineL1
+    // 3) 4 misses on Target2 (Slot 1 countdown 4->0 -> InlineL1) + 5th miss (PicLatchMega) + post-latch InlineL1 hits
+    for (int i = 0; i < 10; ++i) {
+      const uint64_t Pat = Patterns[i % std::size(Patterns)];
+      CHECK(Env.RunAt(0x0000, Env.Addr(0x1200), Pat) == Pat);
+    }
+    // Verify latched and still preserving flags for Target0 and Target1 via InlineL1
     for (uint64_t Pat : Patterns) {
       CHECK(Env.RunAt(0x0000, Env.Addr(0x1000), Pat) == Pat);
+      CHECK(Env.RunAt(0x0000, Env.Addr(0x1100), Pat) == Pat);
     }
   }
 
@@ -806,6 +886,101 @@ TEST_CASE("IndirectBranchPIC - VIXL execution covers MONO, BIMO, MEGA, flags, in
     // Run again in generation 2: carried PIC hits directly with zero additional linker calls.
     CHECK(Env.RunAt(0x0000, reinterpret_cast<uint64_t>(Table), 50) == 200);
     CHECK(g_LinkCalls.load() == 1);
+  }
+
+  SECTION("BIMO Slot 1 invalidation/relink and CodeBuffer carry preserve both slots independently") {
+    PicTestEnv Env(/*EnableVixlExec=*/true);
+    Env.InstallLinkCounter();
+
+    // Target0 at +0x1000 (page 1): add rbx, 2; ret
+    // Target1 at +0x2000 (page 2): add rbx, 5; ret
+    Env.WriteAt(0x1000, {0x48, 0x83, 0xC3, 0x02, 0xC3});
+    Env.WriteAt(0x2000, {0x48, 0x83, 0xC3, 0x05, 0xC3});
+    Env.WriteAt(0x0000, {
+                          0x31, 0xDB,             // xor ebx, ebx
+                          0x31, 0xC9,             // xor ecx, ecx
+                          0x49, 0x89, 0xC8,       // mov r8, rcx
+                          0x49, 0x21, 0xD0,       // and r8, rdx
+                          0x4A, 0x8B, 0x04, 0xC7, // mov rax, [rdi + r8*8]
+                          0xFF, 0xD0,             // call rax
+                          0x48, 0xFF, 0xC1,       // inc rcx
+                          0x48, 0x39, 0xF1,       // cmp rcx, rsi
+                          0x72, 0xEC,             // jb loop
+                          0x48, 0x89, 0xD8,       // mov rax, rbx
+                          0xC3,                   // ret
+                        });
+
+    alignas(16) uint64_t Table[2] = {Env.Addr(0x1000), Env.Addr(0x2000)};
+    CHECK(Env.RunAt(0x0000, reinterpret_cast<uint64_t>(Table), 40, 1) == 140);
+    CHECK(g_LinkCalls.load() == 2);
+
+    const uintptr_t CallerHost = Env.Thread->LookupCache->FindBlock(Env.Thread, Env.Addr(0x0000));
+    const uintptr_t Target0Host = Env.Thread->LookupCache->FindBlock(Env.Thread, Table[0]);
+    auto* Rec0 = FindPicRecordInBlock(CallerHost);
+    REQUIRE(Rec0 != nullptr);
+    auto* Rec1 = Rec0 + 1;
+    const uintptr_t Branch0Addr = static_cast<uintptr_t>(static_cast<int64_t>(reinterpret_cast<uintptr_t>(Rec0)) + Rec0->BranchOffset);
+    const uintptr_t Branch1Addr = static_cast<uintptr_t>(static_cast<int64_t>(reinterpret_cast<uintptr_t>(Rec1)) + Rec1->BranchOffset);
+    const uintptr_t Relink1Addr = static_cast<uintptr_t>(static_cast<int64_t>(reinterpret_cast<uintptr_t>(Rec1)) + Rec1->RelinkOffset);
+
+    // Mutate ONLY Target1 (page 2) to `add rbx, 11; ret` and invalidate page 2.
+    Env.WriteAt(0x2000, {0x48, 0x83, 0xC3, 0x0B, 0xC3});
+    Env.InvalidateRange(0x2000, 0x1000);
+
+    // Slot 0 stays linked to Target0; ONLY Slot 1 delinks to Relink1.
+    CHECK(DecodeArm64BranchTarget(Branch0Addr, *reinterpret_cast<const uint32_t*>(Branch0Addr)) == Target0Host);
+    CHECK(DecodeArm64BranchTarget(Branch1Addr, *reinterpret_cast<const uint32_t*>(Branch1Addr)) == Relink1Addr);
+
+    // Re-run: Slot 1 relinks once (`g_LinkCalls == 3`), returns 20*(2+11) = 260.
+    CHECK(Env.RunAt(0x0000, reinterpret_cast<uint64_t>(Table), 40, 1) == 260);
+    CHECK(g_LinkCalls.load() == 3);
+
+    // Force CodeBuffer turnover marking ONLY the caller block used: SurvivorSearch must carry
+    // and re-link BOTH Slot 0 and Slot 1 targets in generation 2!
+    auto OldBuf = Env.Impl()->GetLatest();
+    REQUIRE(OldBuf != nullptr);
+    {
+      auto ReadLk = OldBuf->LookupCache->AcquireReadLock();
+      const auto* CallerEntry = OldBuf->LookupCache->FindBlock(Env.Addr(0x0000), ReadLk);
+      REQUIRE(CallerEntry != nullptr);
+      CallerEntry->MarkUsed();
+    }
+    const size_t FillBytes = OldBuf->UsableSize() / 8 * 7 - OldBuf->AllocatedSpaceUsed();
+    REQUIRE(OldBuf->AtomicAllocateBuffer(FillBytes).BufferAllocationOffset != nullptr);
+    Env.Impl()->RequestNextIfNearlyFull(*OldBuf);
+    REQUIRE(Env.Impl()->RetirePending.exchange(false));
+    Env.Impl()->RetireOldCodeBuffers();
+    auto NewBuf = Env.Impl()->GetLatest();
+    REQUIRE(NewBuf != OldBuf);
+
+    Env.Thread->CPUBackend->UpdateCodeBuffer();
+    const auto SigCfg = Env.Impl()->Dispatcher->MakeSignalDelegatorConfig();
+    Env.Thread->LookupCache->AddBlockMapping(Env.Thread, PicTestEnv::SentinelStopRIP, {},
+                                             reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+
+    const uintptr_t NewCallerHost = Env.Thread->LookupCache->FindBlock(Env.Thread, Env.Addr(0x0000));
+    const uintptr_t NewT0Host = Env.Thread->LookupCache->FindBlock(Env.Thread, Table[0]);
+    const uintptr_t NewT1Host = Env.Thread->LookupCache->FindBlock(Env.Thread, Table[1]);
+    REQUIRE(NewCallerHost != 0);
+    REQUIRE(NewT0Host != 0);
+    REQUIRE(NewT1Host != 0);
+
+    auto* NewRec0 = FindPicRecordInBlock(NewCallerHost);
+    REQUIRE(NewRec0 != nullptr);
+    auto* NewRec1 = NewRec0 + 1;
+    for (auto [Rec, ExpectedHost] :
+         std::array<std::pair<FEXCore::Context::IndirectBranchPicData*, uintptr_t>, 2> {{{NewRec0, NewT0Host}, {NewRec1, NewT1Host}}}) {
+      const uintptr_t RecAddr = reinterpret_cast<uintptr_t>(Rec);
+      const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + Rec->GateOffset);
+      const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecAddr) + Rec->BranchOffset);
+      CHECK(*reinterpret_cast<const uint32_t*>(GateAddr) == ARM64_NOP);
+      CHECK(IsArm64BL(*reinterpret_cast<const uint32_t*>(BranchAddr)));
+      CHECK(DecodeArm64BranchTarget(BranchAddr, *reinterpret_cast<const uint32_t*>(BranchAddr)) == ExpectedHost);
+    }
+
+    // Re-run in generation 2: both carried slots hit directly with zero additional linker calls!
+    CHECK(Env.RunAt(0x0000, reinterpret_cast<uint64_t>(Table), 40, 1) == 260);
+    CHECK(g_LinkCalls.load() == 3);
   }
 }
 #endif
