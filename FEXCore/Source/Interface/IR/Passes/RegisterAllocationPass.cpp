@@ -62,22 +62,6 @@ namespace {
     }
   }
 
-  // Index of the source that an op overwrites with its result, or -1.
-  constexpr int GetTiedSourceForCoalesce(IR::IROps Op) {
-    if (int TiedIdx = IR::TiedSource_[Op]; TiedIdx >= 0) {
-      return TiedIdx;
-    }
-    switch (Op) {
-    case IR::OP_VAESENC:
-    case IR::OP_VAESENCLAST:
-    case IR::OP_VAESDEC:
-    case IR::OP_VAESDECLAST:
-    case IR::OP_VAESKEYGENASSIST:
-    case IR::OP_VSHA256U1: return 0;
-    default: return -1;
-    }
-  }
-
   // Returns the tied source index for ops whose ARM64 codegen is strictly destructive on
   // the tied operand and must copy through a scratch temp (2 moves) if Dst != TiedSrc
   // and Dst aliases another source. Choosing a free non-fixed TiedSrc instead eliminates
@@ -86,36 +70,269 @@ namespace {
     switch (IROp->Op) {
     case IR::OP_VFMLA:
     case IR::OP_VFNMLA:
-      // Scalar fmadd/fmsub are 4-operand and non-destructive.
+    case IR::OP_VFMLS:
+    case IR::OP_VFNMLS:
+      // Scalar fmadd/fmsub/fnmsub/fnmadd are 4-operand and non-destructive.
       return IROp->ElementSize == IROp->Size ? -1 : 2;
     case IR::OP_VFMLAELEMENT:
     case IR::OP_VFNMLAELEMENT:
+    case IR::OP_VFMLSELEMENT:
+    case IR::OP_VFNMLSELEMENT:
     case IR::OP_VSQRDMLAH:
     case IR::OP_VSMLAL:
     case IR::OP_VSMLAL2:
     case IR::OP_VMLAELEMENT:
     case IR::OP_VMLSELEMENT: return 2;
+    case IR::OP_VINSELEMENT:
+      // 256-bit SVE uses non-destructive SEL; 128-bit 64-bit element uses ZIP1/ZIP2 or opposite-lane INS.
+      return (IROp->Size == OpSize::i256Bit || IROp->ElementSize == OpSize::i64Bit) ? -1 : 0;
+    case IR::OP_VBSL:
+      // 256-bit SVE BSL is destructive on VectorTrue (Args[1]); <=128-bit BSL/BIT/BIF handles all operands.
+      return IROp->Size == OpSize::i256Bit ? 1 : -1;
+    case IR::OP_VFCADD:
+    case IR::OP_VFDIV: return IROp->Size == OpSize::i256Bit ? 0 : -1;
+    case IR::OP_VEXTR:
+      if (IROp->Size == OpSize::i256Bit) {
+        const auto* Extr = IROp->C<IR::IROp_VExtr>();
+        return Extr->Index < IR::OpSizeToSize(IROp->Size) ? 1 : -1;
+      }
+      return -1;
+    case IR::OP_VUSHL: return (IROp->Size == OpSize::i256Bit && !IROp->C<IR::IROp_VUShl>()->RangeCheck) ? 0 : -1;
+    case IR::OP_VUSHR: return (IROp->Size == OpSize::i256Bit && !IROp->C<IR::IROp_VUShr>()->RangeCheck) ? 0 : -1;
+    case IR::OP_VSSHR: return (IROp->Size == OpSize::i256Bit && !IROp->C<IR::IROp_VSShr>()->RangeCheck) ? 0 : -1;
     case IR::OP_VUSDOT:
     case IR::OP_VSDOT:
     case IR::OP_VSADALP:
-    case IR::OP_VINSELEMENT:
     case IR::OP_VFCVTN2:
     case IR::OP_VBFCVTN2:
     case IR::OP_VSQXTN2:
+    case IR::OP_VSQXTUN2:
     case IR::OP_VUSHRNI2:
     case IR::OP_VTBX1:
     case IR::OP_BFI:
     case IR::OP_BFXIL:
+    case IR::OP_VXAR:
+    case IR::OP_VSHA1C:
+    case IR::OP_VSHA1M:
+    case IR::OP_VSHA1P:
+    case IR::OP_VSHA1SU1:
+    case IR::OP_VSHA256H:
+    case IR::OP_VSHA256H2:
+    case IR::OP_VSHA256U0: return 0;
+    default: return -1;
+    }
+  }
+
+  // Returns up to 3 candidate tied source indices whose coalescing with Dst eliminates
+  // a move (in preference order). For ops that are non-destructive for the given size,
+  // returns 0.
+  static int GetTiedCandidates(const IROp_Header* IROp, int (&Out)[3]) {
+    switch (IROp->Op) {
+    case IR::OP_VBSL:
+      if (IROp->Size == OpSize::i256Bit) {
+        Out[0] = 1; // SVE256 BSL is destructive on VectorTrue.
+        return 1;
+      }
+      Out[0] = 0; // VectorMask (bsl)
+      Out[1] = 1; // VectorTrue (bif)
+      Out[2] = 2; // VectorFalse (bit)
+      return 3;
+    case IR::OP_VBLENDMASK:
+      Out[0] = 0; // VectorFalse (bit)
+      Out[1] = 1; // VectorTrue (bif)
+      Out[2] = 2; // VectorMask (bsl)
+      return 3;
+    case IR::OP_VBLENDIMM:
+      // SVE SEL handles distinct destinations in a single instruction.
+      return 0;
+    case IR::OP_VFMIN:
+    case IR::OP_VFMAX:
+      if (IROp->Size == OpSize::i256Bit) {
+        // SVE256 uses non-destructive FCMGT + SEL.
+        return 0;
+      }
+      Out[0] = 0;
+      Out[1] = 1;
+      return 2;
     case IR::OP_VAESENC:
     case IR::OP_VAESENCLAST:
     case IR::OP_VAESDEC:
     case IR::OP_VAESDECLAST:
-    case IR::OP_VSHA1C:
-    case IR::OP_VSHA1M:
-    case IR::OP_VSHA1P:
-    case IR::OP_VSHA256H:
-    case IR::OP_VSHA256H2: return 0;
-    default: return -1;
+    case IR::OP_VAESKEYGENASSIST:
+      Out[0] = 0; // State / Src
+      Out[1] = 2; // ZeroReg / PreXor (AESE/AESD is commutative in Args[0], Args[2])
+      return 2;
+    case IR::OP_VINSELEMENT:
+      if (IROp->Size == OpSize::i256Bit) {
+        // SVE256 uses non-destructive SEL.
+        return 0;
+      }
+      if (IROp->ElementSize == OpSize::i64Bit) {
+        const auto* Ins = IROp->C<IR::IROp_VInsElement>();
+        if (Ins->DestIdx != Ins->SrcIdx) {
+          // ZIP1 / ZIP2 is non-destructive for any Dst.
+          return 0;
+        }
+        Out[0] = 0;
+        Out[1] = 1;
+        return 2;
+      }
+      Out[0] = 0;
+      return 1;
+    case IR::OP_VINSGPR:
+      // 256-bit VInsGPR !InUpperLane uses AdvSIMD INS on Dst before SPLICE from DestVector,
+      // so Dst must not alias DestVector on 256-bit.
+      if (IROp->Size == OpSize::i256Bit) {
+        return 0;
+      }
+      Out[0] = 0;
+      return 1;
+    case IR::OP_VFCADD:
+    case IR::OP_VFDIV:
+      if (IROp->Size == OpSize::i256Bit) {
+        Out[0] = 0;
+        return 1;
+      }
+      return 0;
+    case IR::OP_VEXTR:
+      if (IROp->Size == OpSize::i256Bit) {
+        const auto* Extr = IROp->C<IR::IROp_VExtr>();
+        Out[0] = Extr->Index < IR::OpSizeToSize(IROp->Size) ? 1 : 0;
+        return 1;
+      }
+      return 0;
+    default:
+      if (const int TiedIdx = IR::TiedSource_[IROp->Op]; TiedIdx >= 0) {
+        Out[0] = TiedIdx;
+        return 1;
+      }
+      return 0;
+    }
+  }
+
+  // Returns the bitmask of dynamic registers of Class that should be avoided when picking
+  // a fallback register in ChooseReg to prevent unnecessary scratch-temp (VTMP1/VTMP2) bounces.
+  static uint32_t GetAliasingConflictMask(const IROp_Header* IROp, int NumArgs, RegClass Class) {
+    uint32_t ConflictMask = 0;
+    const auto AddConflictArg = [&](int ArgIdx) {
+      if (IROp->Args[ArgIdx].IsImmediate()) {
+        const auto SrcReg = PhysicalRegister(IROp->Args[ArgIdx]);
+        if (SrcReg.AsRegClass() == Class) {
+          ConflictMask |= 1U << SrcReg.Reg;
+        }
+      }
+    };
+
+    if (const int TiedIdx = GetDestructiveTiedSource(IROp); TiedIdx >= 0) {
+      for (int s = 0; s < NumArgs; ++s) {
+        if (s != TiedIdx) {
+          AddConflictArg(s);
+        }
+      }
+      return ConflictMask;
+    }
+
+    switch (IROp->Op) {
+    case IR::OP_VAESENC:
+    case IR::OP_VAESENCLAST:
+    case IR::OP_VAESDEC:
+    case IR::OP_VAESDECLAST:
+    case IR::OP_VAESKEYGENASSIST:
+      // Only Args[1] (Key / KeyGenTBLSwizzle) causes a scratch move; Args[0] and Args[2] are commutative.
+      AddConflictArg(1);
+      break;
+    case IR::OP_VRSHRNPAIR:
+    case IR::OP_VSQXTNPAIR:
+    case IR::OP_VSQXTUNPAIR:
+      if (IROp->Size == OpSize::i128Bit) {
+        // Lower-half narrow writes Dst before reading VectorUpper.
+        AddConflictArg(1);
+      }
+      break;
+    case IR::OP_VSADDLP:
+    case IR::OP_VCMPEQZ:
+    case IR::OP_VCMPGTZ:
+    case IR::OP_VCMPLTZ:
+      if (IROp->Size == OpSize::i256Bit) {
+        AddConflictArg(0);
+      }
+      break;
+    case IR::OP_VMOV:
+      if (IROp->Size < OpSize::i64Bit) {
+        AddConflictArg(0);
+      }
+      break;
+    case IR::OP_VINSGPR:
+      if (IROp->Size == OpSize::i256Bit) {
+        AddConflictArg(0);
+      }
+      break;
+    case IR::OP_CAS:
+      AddConflictArg(1);
+      AddConflictArg(2);
+      break;
+    default: break;
+    }
+    return ConflictMask;
+  }
+
+  // If Reg (the SRA PreferredReg) aliases a non-tied source of a destructive op and
+  // a free non-fixed tied source is available, redirect Dst to that tied source to
+  // eliminate a 2-move VTMP1 scratch bounce.
+  static PhysicalRegister GetDestructiveTiedRedirect(const IROp_Header* IROp, int NumArgs, PhysicalRegister Reg, uint64_t FreeRegs) {
+    const int TiedIdx = GetDestructiveTiedSource(IROp);
+    if (TiedIdx < 0) {
+      return PhysicalRegister::Invalid();
+    }
+
+    const auto IsFreeDynamic = [&](PhysicalRegister Cand) {
+      return !Cand.IsInvalid() && Cand != Reg && Cand.AsRegClass() != RegClass::GPRFixed && Cand.AsRegClass() != RegClass::FPRFixed &&
+             (FreeRegs & RegisterBits[Cand.Raw]) != 0;
+    };
+
+    switch (IROp->Op) {
+    case IR::OP_VFMLS:
+    case IR::OP_VFNMLS:
+    case IR::OP_VFMLSELEMENT:
+    case IR::OP_VFNMLSELEMENT: {
+      if (!IROp->Args[TiedIdx].IsImmediate()) {
+        return PhysicalRegister::Invalid();
+      }
+      const auto TiedReg = PhysicalRegister(IROp->Args[TiedIdx]);
+      if (!IsFreeDynamic(TiedReg)) {
+        return PhysicalRegister::Invalid();
+      }
+      // On non-SVE AdvSIMD, fneg(Addend) writes Dst before fmla/fmls reads Vector1/Vector2,
+      // so redirecting to TiedReg is only safe/profitable when TiedReg does not alias Vector1/Vector2.
+      bool RegAliasesOther = false;
+      for (int s = 0; s < 2; ++s) {
+        if (IROp->Args[s].IsImmediate()) {
+          const auto Other = PhysicalRegister(IROp->Args[s]);
+          if (Other == TiedReg) {
+            return PhysicalRegister::Invalid();
+          }
+          if (Other == Reg) {
+            RegAliasesOther = true;
+          }
+        }
+      }
+      return RegAliasesOther ? TiedReg : PhysicalRegister::Invalid();
+    }
+    default: {
+      if (!IROp->Args[TiedIdx].IsImmediate()) {
+        return PhysicalRegister::Invalid();
+      }
+      const auto TiedReg = PhysicalRegister(IROp->Args[TiedIdx]);
+      if (!IsFreeDynamic(TiedReg)) {
+        return PhysicalRegister::Invalid();
+      }
+      for (int s = 0; s < NumArgs; ++s) {
+        if (s != TiedIdx && IROp->Args[s].IsImmediate() && PhysicalRegister(IROp->Args[s]) == Reg) {
+          return TiedReg;
+        }
+      }
+      return PhysicalRegister::Invalid();
+    }
     }
   }
 
@@ -176,13 +393,13 @@ namespace {
       if (IR::IRDest[Op]) {
         Traits[Op] |= TRAIT_HAS_DEST;
       }
-      const int TiedIdx = GetTiedSourceForCoalesce(IR::IROps(Op));
+      const int TiedIdx = IR::TiedSource_[Op];
       if (TiedIdx >= 0) {
         if (TiedIdx + 1 > int(TRAIT_TIED_MASK)) {
           std::abort();
         }
         Traits[Op] |= uint32_t(TiedIdx + 1) << TRAIT_TIED_SHIFT;
-        if (TiedIdx < int(NumArgs) && !IR::HasSideEffects_[Op]) {
+        if (TiedIdx < int(NumArgs) && !IR::HasSideEffects_[Op] && !IR::CanFault_[Op]) {
           Traits[Op] |= TRAIT_PROPAGATES;
         }
       }
@@ -195,13 +412,23 @@ namespace {
       const uint32_t LazyAFP = FEXCore::ToUnderlying(CPU::ClassifyLazyAFP(IR::IROps(Op)));
       Traits[Op] |= (LazyAFP & TRAIT_LAZY_AFP_MASK) << TRAIT_LAZY_AFP_SHIFT;
     }
+    // 256-bit SVE destructive ops that are non-destructive on <=128-bit AdvSIMD.
+    for (auto Op : {IR::OP_VFCADD, IR::OP_VFDIV}) {
+      Traits[Op] |= TRAIT_PROPAGATES;
+    }
     for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_VLOADVECTORMASKEDPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_REPSCAS,
                     IR::OP_REPCMPS, IR::OP_CASPAIR, IR::OP_DIV, IR::OP_UDIV}) {
       Traits[Op] |= TRAIT_WRITES_ARGUMENTS;
     }
-    for (auto Op : {IR::OP_GUESTOPCODE, IR::OP_LOADMEM, IR::OP_LOADMEMTSO, IR::OP_STOREMEM, IR::OP_STOREMEMTSO, IR::OP_VBROADCASTFROMMEM,
-                    IR::OP_LOADMEMX87SVEOPTPREDICATE}) {
+    for (auto Op : {IR::OP_GUESTOPCODE, IR::OP_STOREMEM, IR::OP_STOREMEMTSO}) {
       Traits[Op] |= TRAIT_ENDS_CHAINS;
+    }
+    // Pure single-instruction loads do not write Dst before faulting, so they may
+    // consume a chained SRA preference (if no later op in the guest instruction can
+    // fault) while TRAIT_CAN_FAULT still clears ChainedPreferences immediately after
+    // validating the load so nothing earlier can coalesce across it.
+    for (auto Op : {IR::OP_LOADMEM, IR::OP_LOADMEMTSO, IR::OP_LOADMEMSIGNED}) {
+      Traits[Op] &= ~TRAIT_ENDS_CHAINS;
     }
     for (auto Op : {IR::OP_LOADREGISTER, IR::OP_LOADPF, IR::OP_LOADAF}) {
       Traits[Op] |= TRAIT_SRA_LOAD | TRAIT_MAYBE_TRIVIAL;
@@ -926,22 +1153,24 @@ private:
     RecordReg(Node, Reg);
   }
 
-  // Returns the tied source index for destructive <=128-bit read-modify-write ops
-  // where propagating an SRA preference backward within the same guest instruction
-  // eliminates a register-to-register move before the destructive ARM64 instruction.
-  // Only for ops with TRAIT_PROPAGATES, which leaves out those that can't.
-  static int GetPropagatableTiedSource(const IROp_Header* IROp) {
-    return IROp->Size == OpSize::i256Bit ? -1 : GetTiedSourceForCoalesce(IROp->Op);
-  }
-
   // The register that the result of an op should get. Invalid if there is none left.
   PhysicalRegister ChooseReg(const IROp_Header* IROp, uint32_t Traits, uint64_t FreeRegs) const {
     // Try to handle tied registers. This can fail, the JIT will insert moves.
-    if (const uint32_t TiedPlusOne = (Traits >> TRAIT_TIED_SHIFT) & TRAIT_TIED_MASK; TiedPlusOne != 0) {
-      auto Reg = PhysicalRegister(IROp->Args[TiedPlusOne - 1]);
-
-      if (Reg.AsRegClass() != RegClass::GPRFixed && Reg.AsRegClass() != RegClass::FPRFixed && (FreeRegs & GetRegBit(Reg))) {
-        return Reg;
+    int TiedCandidates[3];
+    const int NumTied = GetTiedCandidates(IROp, TiedCandidates);
+    if (NumTied > 0) {
+      const bool IsAES = IROp->Op == OP_VAESENC || IROp->Op == OP_VAESENCLAST || IROp->Op == OP_VAESDEC || IROp->Op == OP_VAESDECLAST ||
+                         IROp->Op == OP_VAESKEYGENASSIST;
+      const PhysicalRegister AESConflict = (IsAES && IROp->Args[1].IsImmediate()) ? PhysicalRegister(IROp->Args[1]) : PhysicalRegister::Invalid();
+      for (int i = 0; i < NumTied; ++i) {
+        const auto Arg = IROp->Args[TiedCandidates[i]];
+        if (!Arg.IsImmediate()) {
+          continue;
+        }
+        const auto Reg = PhysicalRegister(Arg);
+        if (Reg != AESConflict && Reg.AsRegClass() != RegClass::GPRFixed && Reg.AsRegClass() != RegClass::FPRFixed && (FreeRegs & GetRegBit(Reg))) {
+          return Reg;
+        }
       }
     }
 
@@ -949,7 +1178,7 @@ private:
     if (Class == RegClass::Complex) {
       Class = GetRegClassFromNode(IROp);
     }
-    const uint32_t Free = GetRegsOfClass(FreeRegs, Class);
+    uint32_t Free = GetRegsOfClass(FreeRegs, Class);
 
     // Try to coalesce reserved pairs. Just a heuristic to remove some moves.
     if (Traits & TRAIT_IS_ALLOCATE) [[unlikely]] {
@@ -972,7 +1201,16 @@ private:
       }
     }
 
-    return Free ? PhysicalRegister(Class, std::countr_zero(Free)) : PhysicalRegister::Invalid();
+    if (Free) {
+      if (const uint32_t ConflictMask = GetAliasingConflictMask(IROp, Traits >> TRAIT_ARGS_SHIFT, Class); ConflictMask) {
+        if (const uint32_t NonConflicting = Free & ~ConflictMask; NonConflicting) {
+          Free = NonConflicting;
+        }
+      }
+      return PhysicalRegister(Class, std::countr_zero(Free));
+    }
+
+    return PhysicalRegister::Invalid();
   }
 
   // Assign a register for a node that this pass adds, spilling if necessary.
@@ -1052,43 +1290,72 @@ private:
   }
 
   // Propagate a valid SRA preference backward through a killed TiedSource operand.
+  // When an op has multiple equivalent tied candidates (e.g. VBSL, VBlendMask,
+  // VFMin/VFMax, VAES*), pick the candidate produced latest in the block (highest SSA ID)
+  // to minimize live-range extension and avoid colliding with live SRA inputs.
   [[gnu::noinline]] void PropagateTiedPreference(const IRListView& View, const IROp_Header* IROp, int NumArgs, PhysicalRegister ValidPref,
                                                  uint64_t& ChainedPreferences) {
-    const int TiedIdx = GetPropagatableTiedSource(IROp);
-    if (TiedIdx < 0) {
+    int Candidates[3];
+    const int NumCandidates = GetTiedCandidates(IROp, Candidates);
+    if (NumCandidates == 0) {
       return;
     }
-    const auto TiedArg = IROp->Args[TiedIdx];
-    if (TiedArg.IsInvalid() || TiedArg.IsImmediate() || !TiedArg.HasKill()) {
-      return;
-    }
-    auto TiedArgUnmarked = TiedArg;
-    TiedArgUnmarked.ClearKill();
-    if (!IsValidArg(TiedArgUnmarked)) {
-      return;
-    }
-    const uint32_t TiedID = TiedArgUnmarked.ID().Value;
-    for (int i = 0; i < NumArgs; ++i) {
-      if (i == TiedIdx || IROp->Args[i].IsInvalid() || IROp->Args[i].IsImmediate()) {
+
+    // VInsElement with DestVector == SrcVector still executes in place via single INS.
+    const bool AllowSelfAlias = IROp->Op == OP_VINSELEMENT;
+
+    Ref BestNode = nullptr;
+    uint32_t BestID = 0;
+
+    for (int c = 0; c < NumCandidates; ++c) {
+      const int TiedIdx = Candidates[c];
+      if (TiedIdx < 0 || TiedIdx >= NumArgs) {
         continue;
       }
-      if (IROp->Args[i].ID().Value == TiedID) {
-        return;
+      const auto TiedArg = IROp->Args[TiedIdx];
+      if (TiedArg.IsInvalid() || TiedArg.IsImmediate() || !TiedArg.HasKill()) {
+        continue;
+      }
+      auto TiedArgUnmarked = TiedArg;
+      TiedArgUnmarked.ClearKill();
+      if (!IsValidArg(TiedArgUnmarked)) {
+        continue;
+      }
+      const uint32_t TiedID = TiedArgUnmarked.ID().Value;
+      if (!AllowSelfAlias) {
+        bool AliasesOther = false;
+        for (int i = 0; i < NumArgs; ++i) {
+          if (i == TiedIdx || IROp->Args[i].IsInvalid() || IROp->Args[i].IsImmediate()) {
+            continue;
+          }
+          if (IROp->Args[i].ID().Value == TiedID) {
+            AliasesOther = true;
+            break;
+          }
+        }
+        if (AliasesOther) {
+          continue;
+        }
+      }
+      Ref TiedNode = View.GetNode(TiedArgUnmarked);
+      if (!PreferredReg(TiedNode).IsInvalid()) {
+        continue;
+      }
+      const IROp_Header* TiedOp = IR->GetOp<IROp_Header>(TiedNode);
+      const auto TiedClass = GetRegClassFromNode(TiedOp);
+      const bool ClassMatches = (ValidPref.AsRegClass() == RegClass::GPRFixed && TiedClass == RegClass::GPR) ||
+                                (ValidPref.AsRegClass() == RegClass::FPRFixed && TiedClass == RegClass::FPR);
+      const bool IsSRAOp = TiedOp->Op == OP_LOADREGISTER || TiedOp->Op == OP_LOADPF || TiedOp->Op == OP_LOADAF ||
+                           TiedOp->Op == OP_ALLOCATEGPR || TiedOp->Op == OP_ALLOCATEGPRAFTER || TiedOp->Op == OP_ALLOCATEFPR;
+      if (ClassMatches && !IsSRAOp && (!BestNode || TiedID > BestID)) {
+        BestNode = TiedNode;
+        BestID = TiedID;
       }
     }
-    Ref TiedNode = View.GetNode(TiedArgUnmarked);
-    if (!PreferredReg(TiedNode).IsInvalid()) {
-      return;
-    }
-    const IROp_Header* TiedOp = IR->GetOp<IROp_Header>(TiedNode);
-    const auto TiedClass = GetRegClassFromNode(TiedOp);
-    const bool ClassMatches = (ValidPref.AsRegClass() == RegClass::GPRFixed && TiedClass == RegClass::GPR) ||
-                              (ValidPref.AsRegClass() == RegClass::FPRFixed && TiedClass == RegClass::FPR);
-    const bool IsSRAOp = TiedOp->Op == OP_LOADREGISTER || TiedOp->Op == OP_LOADPF || TiedOp->Op == OP_LOADAF ||
-                         TiedOp->Op == OP_ALLOCATEGPR || TiedOp->Op == OP_ALLOCATEGPRAFTER || TiedOp->Op == OP_ALLOCATEFPR;
-    if (ClassMatches && !IsSRAOp) {
-      TiedNode->PreferredReg = ValidPref.Raw;
-      RegToSSA[ValidPref.Raw] = TiedNode;
+
+    if (BestNode) {
+      BestNode->PreferredReg = ValidPref.Raw;
+      RegToSSA[ValidPref.Raw] = BestNode;
       ChainedPreferences |= GetRegBit(ValidPref);
     }
   }
@@ -1581,16 +1848,15 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             continue;
           }
 
-          if (ChainedPreferences) {
-            ClearPreferences(ChainedPreferences);
-            ChainedPreferences = 0;
-          }
-
           // Inline constants are data of the ops that use them, which don't need the list to find them. So nothing after this has to go
-          // past them.
+          // past them. They emit no code, cannot fault, and do not mark guest instruction boundaries, so keep ChainedPreferences intact.
           if (Traits & TRAIT_INLINE_CONSTANT) {
             UnlinkDirect(PrevWrap, CodeNode->Header.Next);
             NextInlineConstant = CodeNode;
+          } else if (ChainedPreferences) {
+            // TRAIT_GUEST_OPCODE marks a guest instruction boundary.
+            ClearPreferences(ChainedPreferences);
+            ChainedPreferences = 0;
           }
           CurWrap = PrevWrap;
           continue;
@@ -1631,6 +1897,10 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           if (IROp->Op == OP_VALIDATECODE) {
             // If the guest code has changed, what comes instead of it can read PF and AF.
             HoistableStores = 0;
+          }
+          if (ChainedPreferences) {
+            ClearPreferences(ChainedPreferences);
+            ChainedPreferences = 0;
           }
         }
 
@@ -1842,17 +2112,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           // Prioritize preferred registers. Without one the bit is 0.
           PhysicalRegister Reg = PreferredReg(CodeNode);
           if (FreeRegs & GetRegBit(Reg)) {
-            if (const int TiedIdx = GetDestructiveTiedSource(IROp); TiedIdx >= 0 && IROp->Args[TiedIdx].IsImmediate()) {
-              const auto TiedReg = PhysicalRegister(IROp->Args[TiedIdx]);
-              if (!TiedReg.IsInvalid() && TiedReg != Reg && TiedReg.AsRegClass() != RegClass::GPRFixed &&
-                  TiedReg.AsRegClass() != RegClass::FPRFixed && (FreeRegs & GetRegBit(TiedReg))) {
-                for (int s = 0; s < NumArgs; ++s) {
-                  if (s != TiedIdx && IROp->Args[s].IsImmediate() && PhysicalRegister(IROp->Args[s]) == Reg) {
-                    Reg = TiedReg;
-                    break;
-                  }
-                }
-              }
+            if (const auto Redirect = GetDestructiveTiedRedirect(IROp, NumArgs, Reg, FreeRegs); !Redirect.IsInvalid()) {
+              Reg = Redirect;
             }
           } else {
             Reg = ChooseReg(IROp, Traits, FreeRegs);

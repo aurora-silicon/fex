@@ -427,20 +427,17 @@
       ]
     },
     "vpsrldq ymm0, ymm1, 15": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Map group 14 0b011 256-bit"
       ],
       "ExpectedArm64ASM": [
         "movi v2.2d, #0x0",
         "ext v3.16b, v17.16b, v2.16b, #15",
-        "movprfx z1, z17",
-        "ext z1.b, z1.b, z2.b, #31",
-        "mov z2.d, z1.d",
-        "mov z1.q, q2",
-        "mov z16.d, z3.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b"
+        "movprfx z4, z17",
+        "ext z4.b, z4.b, z2.b, #31",
+        "mov z1.q, q4",
+        "sel z16.b, p6, z3.b, z1.b"
       ]
     },
     "vpsrldq ymm0, ymm1, 16": {
@@ -521,8 +518,8 @@
         "Map group 14 0b111 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v16.2d, #0x0",
-        "ext v16.16b, v16.16b, v17.16b, #1"
+        "movi v2.2d, #0x0",
+        "ext v16.16b, v2.16b, v17.16b, #1"
       ]
     },
     "vpslldq xmm0, xmm1, 16": {
@@ -544,7 +541,7 @@
       ]
     },
     "vpslldq ymm0, ymm1, 15": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map group 14 0b111 256-bit"
       ],
@@ -553,9 +550,7 @@
         "ext v3.16b, v2.16b, v17.16b, #1",
         "ext z2.b, z2.b, z17.b, #17",
         "mov z1.q, q2",
-        "mov z16.d, z3.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b"
+        "sel z16.b, p6, z3.b, z1.b"
       ]
     },
     "vpslldq ymm0, ymm1, 16": {

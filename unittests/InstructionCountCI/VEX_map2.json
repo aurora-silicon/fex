@@ -29,7 +29,7 @@
       ]
     },
     "vpshufb ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 2 0b01 0x00 256-bit"
       ],
@@ -40,9 +40,7 @@
         "mov z4.q, z17.q[1]",
         "tbl v2.16b, {v4.16b}, v2.16b",
         "mov z1.q, q2",
-        "mov z16.d, z3.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b"
+        "sel z16.b, p6, z3.b, z1.b"
       ]
     },
     "vphaddw xmm0, xmm1, xmm2": {
@@ -345,7 +343,7 @@
       ]
     },
     "vpermilps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x0c 256-bit"
       ],
@@ -361,8 +359,7 @@
         "movi v4.2d, #0x0",
         "mov z5.b, #16",
         "mov z1.q, q5",
-        "not p0.b, p7/z, p6.b",
-        "mov z4.b, p0/m, z1.b",
+        "sel z4.b, p6, z4.b, z1.b",
         "add z3.b, z3.b, z4.b",
         "add z2.b, z3.b, z2.b",
         "tbl z16.b, {z17.b}, z2.b"
@@ -392,7 +389,7 @@
       ]
     },
     "vpermilpd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 19,
       "Comment": [
         "Map 2 0b01 0x0d 256-bit"
       ],
@@ -412,8 +409,7 @@
         "movi v4.2d, #0x0",
         "mov z5.b, #16",
         "mov z1.q, q5",
-        "not p0.b, p7/z, p6.b",
-        "mov z4.b, p0/m, z1.b",
+        "sel z4.b, p6, z4.b, z1.b",
         "add z3.b, z3.b, z4.b",
         "add z2.b, z3.b, z2.b",
         "tbl z16.b, {z17.b}, z2.b"
@@ -1663,7 +1659,7 @@
     },
     "vpdpbusd ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "Comment": [
         "Map 2 0b01 0x50 256-bit",
         "vpdpbusd ymm0, ymm1, ymm2",
@@ -1681,11 +1677,10 @@
         "uunpklo z4.h, z3.b",
         "sunpkhi z3.h, z3.b",
         "mul z3.h, z4.h, z3.h",
-        "mov z0.s, #0",
-        "sadalp z0.s, p7/m, z2.h",
-        "mov z2.d, z0.d",
-        "sadalp z2.s, p7/m, z3.h",
-        "add z16.s, z16.s, z2.s"
+        "mov z4.s, #0",
+        "sadalp z4.s, p7/m, z2.h",
+        "sadalp z4.s, p7/m, z3.h",
+        "add z16.s, z16.s, z4.s"
       ]
     },
     "vpdpbusds xmm0, xmm1, xmm2": {
@@ -1715,7 +1710,7 @@
     },
     "vpdpbusds ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "Comment": [
         "Map 2 0b01 0x51 256-bit",
         "vpdpbusds ymm0, ymm1, ymm2",
@@ -1733,11 +1728,10 @@
         "uunpklo z4.h, z3.b",
         "sunpkhi z3.h, z3.b",
         "mul z3.h, z4.h, z3.h",
-        "mov z0.s, #0",
-        "sadalp z0.s, p7/m, z2.h",
-        "mov z2.d, z0.d",
-        "sadalp z2.s, p7/m, z3.h",
-        "sqadd z16.s, z16.s, z2.s"
+        "mov z4.s, #0",
+        "sadalp z4.s, p7/m, z2.h",
+        "sadalp z4.s, p7/m, z3.h",
+        "sqadd z16.s, z16.s, z4.s"
       ]
     },
     "db 0xc4, 0xe2, 0x73, 0x50, 0xc2; {vex} vpdpbssd xmm0, xmm1, xmm2": {
@@ -2334,7 +2328,7 @@
       ]
     },
     "vpgatherdd xmm0, [xmm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 26,
+      "ExpectedInstructionCount": 25,
       "Comment": [
         "Map 2 0b01 0x90 128-bit"
       ],
@@ -2342,7 +2336,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x64",
+        "tbz w0, #31, #+0x60",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -2361,8 +2355,7 @@
         "fmov v2.D[1], x2",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
@@ -2383,7 +2376,7 @@
       ]
     },
     "vpgatherdd xmm0, [xmm1*8 + rax], xmm2": {
-      "ExpectedInstructionCount": 26,
+      "ExpectedInstructionCount": 25,
       "Comment": [
         "Map 2 0b01 0x90 128-bit"
       ],
@@ -2391,7 +2384,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x64",
+        "tbz w0, #31, #+0x60",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -2410,8 +2403,7 @@
         "fmov v2.D[1], x2",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
@@ -2431,7 +2423,7 @@
       ]
     },
     "vpgatherdd ymm0, [ymm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 48,
+      "ExpectedInstructionCount": 46,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
@@ -2442,7 +2434,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0xb0",
+        "tbz w0, #31, #+0xa8",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -2461,7 +2453,7 @@
         "fmov v5.D[1], x2",
         "smaxv s0, v3.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0xd4",
+        "tbz w0, #31, #+0xcc",
         "fmov x0, d4",
         "fmov x2, v4.D[1]",
         "lsr x1, x0, #32",
@@ -2479,9 +2471,7 @@
         "fmov d2, x0",
         "fmov v2.D[1], x2",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
@@ -2501,7 +2491,7 @@
       ]
     },
     "vpgatherdd ymm0, [ymm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 48,
+      "ExpectedInstructionCount": 46,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
@@ -2512,7 +2502,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0xb0",
+        "tbz w0, #31, #+0xa8",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -2531,7 +2521,7 @@
         "fmov v5.D[1], x2",
         "smaxv s0, v3.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0xd4",
+        "tbz w0, #31, #+0xcc",
         "fmov x0, d4",
         "fmov x2, v4.D[1]",
         "lsr x1, x0, #32",
@@ -2549,15 +2539,13 @@
         "fmov d2, x0",
         "fmov v2.D[1], x2",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vpgatherdq xmm0, [xmm1*1 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x90 128-bit"
       ],
@@ -2569,14 +2557,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vpgatherdq xmm0, [xmm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x90 128-bit"
       ],
@@ -2588,14 +2575,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vpgatherdq xmm0, [xmm1*4 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x90 128-bit"
       ],
@@ -2607,14 +2593,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vpgatherdq xmm0, [xmm1*8 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x90 128-bit"
       ],
@@ -2626,14 +2611,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vpgatherdq ymm0, [xmm1*1 + rax], ymm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
@@ -2650,15 +2634,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vpgatherdq ymm0, [xmm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
@@ -2675,15 +2657,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vpgatherdq ymm0, [xmm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
@@ -2700,15 +2680,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vpgatherdq ymm0, [xmm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x90 256-bit"
       ],
@@ -2725,15 +2703,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqd xmm0, [xmm1*1 + rax], xmm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x91 128-bit"
       ],
@@ -2741,7 +2717,7 @@
         "mrs x20, nzcv",
         "fmov x2, d18",
         "and x0, x2, x2, lsr #32",
-        "tbz w0, #31, #+0x40",
+        "tbz w0, #31, #+0x3c",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "ldr w0, [x4, x0]",
@@ -2751,14 +2727,13 @@
         "movi v18.2d, #0x0",
         "zip1 v2.2d, v2.2d, v18.2d",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.8b, v2.8b",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqd xmm0, [xmm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 18,
       "Comment": [
         "Map 2 0b01 0x91 128-bit"
       ],
@@ -2766,7 +2741,7 @@
         "mrs x20, nzcv",
         "fmov x2, d18",
         "and x0, x2, x2, lsr #32",
-        "tbz w0, #31, #+0x48",
+        "tbz w0, #31, #+0x44",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "add x0, x4, x0, lsl #1",
@@ -2778,14 +2753,13 @@
         "movi v18.2d, #0x0",
         "zip1 v2.2d, v2.2d, v18.2d",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.8b, v2.8b",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqd xmm0, [xmm1*4 + rax], xmm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x91 128-bit"
       ],
@@ -2793,7 +2767,7 @@
         "mrs x20, nzcv",
         "fmov x2, d18",
         "and x0, x2, x2, lsr #32",
-        "tbz w0, #31, #+0x40",
+        "tbz w0, #31, #+0x3c",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "ldr w0, [x4, x0, lsl #2]",
@@ -2803,14 +2777,13 @@
         "movi v18.2d, #0x0",
         "zip1 v2.2d, v2.2d, v18.2d",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.8b, v2.8b",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqd xmm0, [xmm1*8 + rax], xmm2": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 18,
       "Comment": [
         "Map 2 0b01 0x91 128-bit"
       ],
@@ -2818,7 +2791,7 @@
         "mrs x20, nzcv",
         "fmov x2, d18",
         "and x0, x2, x2, lsr #32",
-        "tbz w0, #31, #+0x48",
+        "tbz w0, #31, #+0x44",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "add x0, x4, x0, lsl #3",
@@ -2830,14 +2803,13 @@
         "movi v18.2d, #0x0",
         "zip1 v2.2d, v2.2d, v18.2d",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.8b, v2.8b",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqd xmm0, [ymm1*1 + rax], xmm2": {
-      "ExpectedInstructionCount": 24,
+      "ExpectedInstructionCount": 23,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
@@ -2846,7 +2818,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x58",
+        "tbz w0, #31, #+0x54",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "fmov x2, d2",
@@ -2861,15 +2833,14 @@
         "fmov v3.D[1], x2",
         "movi v2.2d, #0x0",
         "mov z1.q, q2",
-        "not p0.b, p7/z, p6.b",
-        "mov z3.b, p0/m, z1.b",
-        "mov v16.16b, v3.16b",
+        "sel z2.b, p6, z3.b, z1.b",
+        "mov v16.16b, v2.16b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqd xmm0, [ymm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 28,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
@@ -2878,7 +2849,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x68",
+        "tbz w0, #31, #+0x64",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "fmov x2, d2",
@@ -2897,15 +2868,14 @@
         "fmov v3.D[1], x2",
         "movi v2.2d, #0x0",
         "mov z1.q, q2",
-        "not p0.b, p7/z, p6.b",
-        "mov z3.b, p0/m, z1.b",
-        "mov v16.16b, v3.16b",
+        "sel z2.b, p6, z3.b, z1.b",
+        "mov v16.16b, v2.16b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqd xmm0, [ymm1*4 + rax], xmm2": {
-      "ExpectedInstructionCount": 24,
+      "ExpectedInstructionCount": 23,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
@@ -2914,7 +2884,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x58",
+        "tbz w0, #31, #+0x54",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "fmov x2, d2",
@@ -2929,15 +2899,14 @@
         "fmov v3.D[1], x2",
         "movi v2.2d, #0x0",
         "mov z1.q, q2",
-        "not p0.b, p7/z, p6.b",
-        "mov z3.b, p0/m, z1.b",
-        "mov v16.16b, v3.16b",
+        "sel z2.b, p6, z3.b, z1.b",
+        "mov v16.16b, v2.16b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqd xmm0, [ymm1*8 + rax], xmm2": {
-      "ExpectedInstructionCount": 28,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
@@ -2946,7 +2915,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x68",
+        "tbz w0, #31, #+0x64",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "fmov x2, d2",
@@ -2965,9 +2934,8 @@
         "fmov v3.D[1], x2",
         "movi v2.2d, #0x0",
         "mov z1.q, q2",
-        "not p0.b, p7/z, p6.b",
-        "mov z3.b, p0/m, z1.b",
-        "mov v16.16b, v3.16b",
+        "sel z2.b, p6, z3.b, z1.b",
+        "mov v16.16b, v2.16b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
@@ -2988,7 +2956,7 @@
       ]
     },
     "vpgatherqq xmm0, [xmm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x91 128-bit"
       ],
@@ -3000,14 +2968,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqq xmm0, [xmm1*4 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x91 128-bit"
       ],
@@ -3019,8 +2986,7 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
@@ -3055,7 +3021,7 @@
       ]
     },
     "vpgatherqq ymm0, [ymm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
@@ -3073,15 +3039,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vpgatherqq ymm0, [ymm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x91 256-bit"
       ],
@@ -3099,9 +3063,7 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
@@ -3136,7 +3098,7 @@
       ]
     },
     "vgatherdps xmm0, [xmm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 26,
+      "ExpectedInstructionCount": 25,
       "Comment": [
         "Map 2 0b01 0x92 128-bit"
       ],
@@ -3144,7 +3106,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x64",
+        "tbz w0, #31, #+0x60",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -3163,8 +3125,7 @@
         "fmov v2.D[1], x2",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
@@ -3185,7 +3146,7 @@
       ]
     },
     "vgatherdps xmm0, [xmm1*8 + rax], xmm2": {
-      "ExpectedInstructionCount": 26,
+      "ExpectedInstructionCount": 25,
       "Comment": [
         "Map 2 0b01 0x92 128-bit"
       ],
@@ -3193,7 +3154,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x64",
+        "tbz w0, #31, #+0x60",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -3212,8 +3173,7 @@
         "fmov v2.D[1], x2",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
@@ -3233,7 +3193,7 @@
       ]
     },
     "vgatherdps ymm0, [ymm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 48,
+      "ExpectedInstructionCount": 46,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
@@ -3244,7 +3204,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0xb0",
+        "tbz w0, #31, #+0xa8",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -3263,7 +3223,7 @@
         "fmov v5.D[1], x2",
         "smaxv s0, v3.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0xd4",
+        "tbz w0, #31, #+0xcc",
         "fmov x0, d4",
         "fmov x2, v4.D[1]",
         "lsr x1, x0, #32",
@@ -3281,9 +3241,7 @@
         "fmov d2, x0",
         "fmov v2.D[1], x2",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
@@ -3303,7 +3261,7 @@
       ]
     },
     "vgatherdps ymm0, [ymm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 48,
+      "ExpectedInstructionCount": 46,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
@@ -3314,7 +3272,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0xb0",
+        "tbz w0, #31, #+0xa8",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -3333,7 +3291,7 @@
         "fmov v5.D[1], x2",
         "smaxv s0, v3.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0xd4",
+        "tbz w0, #31, #+0xcc",
         "fmov x0, d4",
         "fmov x2, v4.D[1]",
         "lsr x1, x0, #32",
@@ -3351,15 +3309,13 @@
         "fmov d2, x0",
         "fmov v2.D[1], x2",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vgatherdpd xmm0, [xmm1*1 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x92 128-bit"
       ],
@@ -3371,14 +3327,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vgatherdpd xmm0, [xmm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x92 128-bit"
       ],
@@ -3390,14 +3345,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vgatherdpd xmm0, [xmm1*4 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x92 128-bit"
       ],
@@ -3409,14 +3363,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vgatherdpd xmm0, [xmm1*8 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x92 128-bit"
       ],
@@ -3428,14 +3381,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vgatherdpd ymm0, [xmm1*1 + rax], ymm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
@@ -3452,15 +3404,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vgatherdpd ymm0, [xmm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
@@ -3477,15 +3427,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vgatherdpd ymm0, [xmm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
@@ -3502,15 +3450,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vgatherdpd ymm0, [xmm1*8 + rax], ymm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 2 0b01 0x92 256-bit"
       ],
@@ -3527,15 +3473,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vgatherqps xmm0, [xmm1*1 + rax], xmm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x93 128-bit"
       ],
@@ -3543,7 +3487,7 @@
         "mrs x20, nzcv",
         "fmov x2, d18",
         "and x0, x2, x2, lsr #32",
-        "tbz w0, #31, #+0x40",
+        "tbz w0, #31, #+0x3c",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "ldr w0, [x4, x0]",
@@ -3553,14 +3497,13 @@
         "movi v18.2d, #0x0",
         "zip1 v2.2d, v2.2d, v18.2d",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.8b, v2.8b",
         "msr nzcv, x20"
       ]
     },
     "vgatherqps xmm0, [xmm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 18,
       "Comment": [
         "Map 2 0b01 0x93 128-bit"
       ],
@@ -3568,7 +3511,7 @@
         "mrs x20, nzcv",
         "fmov x2, d18",
         "and x0, x2, x2, lsr #32",
-        "tbz w0, #31, #+0x48",
+        "tbz w0, #31, #+0x44",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "add x0, x4, x0, lsl #1",
@@ -3580,14 +3523,13 @@
         "movi v18.2d, #0x0",
         "zip1 v2.2d, v2.2d, v18.2d",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.8b, v2.8b",
         "msr nzcv, x20"
       ]
     },
     "vgatherqps xmm0, [xmm1*4 + rax], xmm2": {
-      "ExpectedInstructionCount": 17,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x93 128-bit"
       ],
@@ -3595,7 +3537,7 @@
         "mrs x20, nzcv",
         "fmov x2, d18",
         "and x0, x2, x2, lsr #32",
-        "tbz w0, #31, #+0x40",
+        "tbz w0, #31, #+0x3c",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "ldr w0, [x4, x0, lsl #2]",
@@ -3605,14 +3547,13 @@
         "movi v18.2d, #0x0",
         "zip1 v2.2d, v2.2d, v18.2d",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.8b, v2.8b",
         "msr nzcv, x20"
       ]
     },
     "vgatherqps xmm0, [xmm1*8 + rax], xmm2": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 18,
       "Comment": [
         "Map 2 0b01 0x93 128-bit"
       ],
@@ -3620,7 +3561,7 @@
         "mrs x20, nzcv",
         "fmov x2, d18",
         "and x0, x2, x2, lsr #32",
-        "tbz w0, #31, #+0x48",
+        "tbz w0, #31, #+0x44",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "add x0, x4, x0, lsl #3",
@@ -3632,14 +3573,13 @@
         "movi v18.2d, #0x0",
         "zip1 v2.2d, v2.2d, v18.2d",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.8b, v2.8b",
         "msr nzcv, x20"
       ]
     },
     "vgatherqps xmm0, [ymm1*1 + rax], xmm2": {
-      "ExpectedInstructionCount": 24,
+      "ExpectedInstructionCount": 23,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
@@ -3648,7 +3588,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x58",
+        "tbz w0, #31, #+0x54",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "fmov x2, d2",
@@ -3663,15 +3603,14 @@
         "fmov v3.D[1], x2",
         "movi v2.2d, #0x0",
         "mov z1.q, q2",
-        "not p0.b, p7/z, p6.b",
-        "mov z3.b, p0/m, z1.b",
-        "mov v16.16b, v3.16b",
+        "sel z2.b, p6, z3.b, z1.b",
+        "mov v16.16b, v2.16b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vgatherqps xmm0, [ymm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 28,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
@@ -3680,7 +3619,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x68",
+        "tbz w0, #31, #+0x64",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "fmov x2, d2",
@@ -3699,15 +3638,14 @@
         "fmov v3.D[1], x2",
         "movi v2.2d, #0x0",
         "mov z1.q, q2",
-        "not p0.b, p7/z, p6.b",
-        "mov z3.b, p0/m, z1.b",
-        "mov v16.16b, v3.16b",
+        "sel z2.b, p6, z3.b, z1.b",
+        "mov v16.16b, v2.16b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vgatherqps xmm0, [ymm1*4 + rax], xmm2": {
-      "ExpectedInstructionCount": 24,
+      "ExpectedInstructionCount": 23,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
@@ -3716,7 +3654,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x58",
+        "tbz w0, #31, #+0x54",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "fmov x2, d2",
@@ -3731,15 +3669,14 @@
         "fmov v3.D[1], x2",
         "movi v2.2d, #0x0",
         "mov z1.q, q2",
-        "not p0.b, p7/z, p6.b",
-        "mov z3.b, p0/m, z1.b",
-        "mov v16.16b, v3.16b",
+        "sel z2.b, p6, z3.b, z1.b",
+        "mov v16.16b, v2.16b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vgatherqps xmm0, [ymm1*8 + rax], xmm2": {
-      "ExpectedInstructionCount": 28,
+      "ExpectedInstructionCount": 27,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
@@ -3748,7 +3685,7 @@
         "mrs x20, nzcv",
         "smaxv s0, v18.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x68",
+        "tbz w0, #31, #+0x64",
         "fmov x0, d17",
         "fmov x1, v17.D[1]",
         "fmov x2, d2",
@@ -3767,9 +3704,8 @@
         "fmov v3.D[1], x2",
         "movi v2.2d, #0x0",
         "mov z1.q, q2",
-        "not p0.b, p7/z, p6.b",
-        "mov z3.b, p0/m, z1.b",
-        "mov v16.16b, v3.16b",
+        "sel z2.b, p6, z3.b, z1.b",
+        "mov v16.16b, v2.16b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
@@ -3790,7 +3726,7 @@
       ]
     },
     "vgatherqpd xmm0, [xmm1*2 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x93 128-bit"
       ],
@@ -3802,14 +3738,13 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
     },
     "vgatherqpd xmm0, [xmm1*4 + rax], xmm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x93 128-bit"
       ],
@@ -3821,8 +3756,7 @@
         "sel z2.d, p0, z0.d, z16.d",
         "movi v18.2d, #0x0",
         "mov z1.q, q18",
-        "not p0.b, p7/z, p6.b",
-        "mov z2.b, p0/m, z1.b",
+        "sel z2.b, p6, z2.b, z1.b",
         "mov v16.16b, v2.16b",
         "msr nzcv, x20"
       ]
@@ -3857,7 +3791,7 @@
       ]
     },
     "vgatherqpd ymm0, [ymm1*2 + rax], ymm2": {
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
@@ -3875,15 +3809,13 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
     },
     "vgatherqpd ymm0, [ymm1*4 + rax], ymm2": {
-      "ExpectedInstructionCount": 18,
+      "ExpectedInstructionCount": 16,
       "Comment": [
         "Map 2 0b01 0x93 256-bit"
       ],
@@ -3901,9 +3833,7 @@
         "ld1d {z0.d}, p0/z, [x4, z4.d]",
         "mov z2.d, p0/m, z0.d",
         "mov z1.q, q2",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b",
+        "sel z16.b, p6, z5.b, z1.b",
         "movi v18.2d, #0x0",
         "msr nzcv, x20"
       ]
@@ -4067,30 +3997,27 @@
       ]
     },
     "vfmadd132ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0x99 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v17.16b",
         "fmla v2.4s, v16.4s, v18.4s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfmadd132sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x99 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v17.16b",
         "fmla v2.2d, v16.2d, v18.2d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4139,30 +4066,27 @@
       ]
     },
     "vfmsub132ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0x9b 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z17.d",
         "fnmls z2.s, p6/m, z16.s, z18.s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfmsub132sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x9b 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z17.d",
         "fnmls z2.d, p6/m, z16.d, z18.d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4211,30 +4135,27 @@
       ]
     },
     "vfnmadd132ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0x9d 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v17.16b",
         "fmls v2.4s, v16.4s, v18.4s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfnmadd132sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x9d 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v17.16b",
         "fmls v2.2d, v16.2d, v18.2d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4283,30 +4204,27 @@
       ]
     },
     "vfnmsub132ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0x9f 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z17.d",
         "fnmla z2.s, p6/m, z16.s, z18.s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfnmsub132sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x9f 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z17.d",
         "fnmla z2.d, p6/m, z16.d, z18.d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4355,30 +4273,27 @@
       ]
     },
     "vfmadd213ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xa9 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v18.16b",
         "fmla v2.4s, v17.4s, v16.4s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfmadd213sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xa9 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v18.16b",
         "fmla v2.2d, v17.2d, v16.2d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4427,30 +4342,27 @@
       ]
     },
     "vfmsub213ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xab 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z18.d",
         "fnmls z2.s, p6/m, z17.s, z16.s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfmsub213sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xab 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z18.d",
         "fnmls z2.d, p6/m, z17.d, z16.d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4499,30 +4411,27 @@
       ]
     },
     "vfnmadd213ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xad 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v18.16b",
         "fmls v2.4s, v17.4s, v16.4s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfnmadd213sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xad 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v18.16b",
         "fmls v2.2d, v17.2d, v16.2d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4571,30 +4480,27 @@
       ]
     },
     "vfnmsub213ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xaf 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z18.d",
         "fnmla z2.s, p6/m, z17.s, z16.s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfnmsub213sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xaf 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z18.d",
         "fnmla z2.d, p6/m, z17.d, z16.d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4639,30 +4545,27 @@
       ]
     },
     "vfmadd231ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xb9 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v16.16b",
         "fmla v2.4s, v17.4s, v18.4s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfmadd231sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xb9 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v16.16b",
         "fmla v2.2d, v17.2d, v18.2d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4707,30 +4610,27 @@
       ]
     },
     "vfmsub231ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xbb 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z16.d",
         "fnmls z2.s, p6/m, z17.s, z18.s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfmsub231sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xbb 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z16.d",
         "fnmls z2.d, p6/m, z17.d, z18.d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4775,30 +4675,27 @@
       ]
     },
     "vfnmadd231ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xbd 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v16.16b",
         "fmls v2.4s, v17.4s, v18.4s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfnmadd231sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xbd 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov v2.16b, v16.16b",
         "fmls v2.2d, v17.2d, v18.2d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -4843,30 +4740,27 @@
       ]
     },
     "vfnmsub231ss xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xbf 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z16.d",
         "fnmla z2.s, p6/m, z17.s, z18.s",
-        "mov v0.16b, v16.16b",
-        "mov v0.s[0], v2.s[0]",
-        "mov v2.16b, v0.16b",
-        "mov v16.16b, v2.16b"
+        "mov v3.16b, v16.16b",
+        "mov v3.s[0], v2.s[0]",
+        "mov v16.16b, v3.16b"
       ]
     },
     "vfnmsub231sd xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xbf 128-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, z16.d",
         "fnmla z2.d, p6/m, z17.d, z18.d",
-        "mov v0.16b, v16.16b",
-        "mov v0.d[0], v2.d[0]",
-        "mov v2.16b, v0.16b",
+        "mov v2.d[1], v16.d[1]",
         "mov v16.16b, v2.16b"
       ]
     },
@@ -5022,8 +4916,8 @@
         "Map 2 0b10 0xb0 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x4]",
-        "ushr v16.4s, v2.4s, #16",
+        "ldr q16, [x4]",
+        "ushr v16.4s, v16.4s, #16",
         "shl v16.4s, v16.4s, #16"
       ]
     },
@@ -5033,9 +4927,9 @@
         "Map 2 0b10 0xb0 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ld1b {z2.b}, p7/z, [x4]",
-        "lsr z2.s, z2.s, #16",
-        "lsl z16.s, z2.s, #16"
+        "ld1b {z16.b}, p7/z, [x4]",
+        "lsr z16.s, z16.s, #16",
+        "lsl z16.s, z16.s, #16"
       ]
     },
     "db 0xc4, 0xe2, 0x7a, 0xb0, 0x00 ; vcvtneebf162ps xmm0, [rax]": {
@@ -5044,8 +4938,8 @@
         "Map 2 0b11 0xb0 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x4]",
-        "shl v16.4s, v2.4s, #16"
+        "ldr q16, [x4]",
+        "shl v16.4s, v16.4s, #16"
       ]
     },
     "db 0xc4, 0xe2, 0x7e, 0xb0, 0x00 ; vcvtneebf162ps ymm0, [rax]": {
@@ -5054,8 +4948,8 @@
         "Map 2 0b11 0xb0 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ld1b {z2.b}, p7/z, [x4]",
-        "lsl z16.s, z2.s, #16"
+        "ld1b {z16.b}, p7/z, [x4]",
+        "lsl z16.s, z16.s, #16"
       ]
     },
     "db 0xc4, 0xe2, 0x79, 0xb1, 0x00 ; vbcstnesh2ps xmm0, [rax]": {
@@ -5183,15 +5077,14 @@
       ]
     },
     "vfmaddsub231ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xb6 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr x0, [x28, #2224]",
         "ld1b {z2.b}, p7/z, [x0]",
-        "eor z2.d, z16.d, z2.d",
-        "mov z16.d, z2.d",
+        "eor z16.d, z16.d, z2.d",
         "fmla z16.s, p7/m, z17.s, z18.s"
       ]
     },
@@ -5208,15 +5101,14 @@
       ]
     },
     "vfmaddsub231pd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xb6 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr x0, [x28, #2240]",
         "ld1b {z2.b}, p7/z, [x0]",
-        "eor z2.d, z16.d, z2.d",
-        "mov z16.d, z2.d",
+        "eor z16.d, z16.d, z2.d",
         "fmla z16.d, p7/m, z17.d, z18.d"
       ]
     },
@@ -5233,15 +5125,14 @@
       ]
     },
     "vfmsubadd231ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xb7 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr x0, [x28, #2256]",
         "ld1b {z2.b}, p7/z, [x0]",
-        "eor z2.d, z16.d, z2.d",
-        "mov z16.d, z2.d",
+        "eor z16.d, z16.d, z2.d",
         "fmla z16.s, p7/m, z17.s, z18.s"
       ]
     },
@@ -5258,15 +5149,14 @@
       ]
     },
     "vfmsubadd231pd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xb7 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr x0, [x28, #2272]",
         "ld1b {z2.b}, p7/z, [x0]",
-        "eor z2.d, z16.d, z2.d",
-        "mov z16.d, z2.d",
+        "eor z16.d, z16.d, z2.d",
         "fmla z16.d, p7/m, z17.d, z18.d"
       ]
     },
@@ -5496,20 +5386,19 @@
       ]
     },
     "vaesenc xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xdc 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "mov v0.16b, v17.16b",
-        "aese v0.16b, v2.16b",
-        "aesmc v0.16b, v0.16b",
-        "eor v16.16b, v0.16b, v18.16b"
+        "movi v16.2d, #0x0",
+        "aese v16.16b, v17.16b",
+        "aesmc v16.16b, v16.16b",
+        "eor v16.16b, v16.16b, v18.16b"
       ]
     },
     "vaesenc ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 12,
       "Comment": [
         "Map 2 0b01 0xdc 256-bit"
       ],
@@ -5525,25 +5414,22 @@
         "aesmc v3.16b, v3.16b",
         "eor v3.16b, v3.16b, v4.16b",
         "mov z1.q, q3",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b"
+        "sel z16.b, p6, z5.b, z1.b"
       ]
     },
     "vaesenclast xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0xdd 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "mov v0.16b, v17.16b",
-        "aese v0.16b, v2.16b",
-        "eor v16.16b, v0.16b, v18.16b"
+        "movi v16.2d, #0x0",
+        "aese v16.16b, v17.16b",
+        "eor v16.16b, v16.16b, v18.16b"
       ]
     },
     "vaesenclast ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0xdd 256-bit"
       ],
@@ -5557,26 +5443,23 @@
         "aese v3.16b, v2.16b",
         "eor v3.16b, v3.16b, v4.16b",
         "mov z1.q, q3",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b"
+        "sel z16.b, p6, z5.b, z1.b"
       ]
     },
     "vaesdec xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xde 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "mov v0.16b, v17.16b",
-        "aesd v0.16b, v2.16b",
-        "aesimc v0.16b, v0.16b",
-        "eor v16.16b, v0.16b, v18.16b"
+        "movi v16.2d, #0x0",
+        "aesd v16.16b, v17.16b",
+        "aesimc v16.16b, v16.16b",
+        "eor v16.16b, v16.16b, v18.16b"
       ]
     },
     "vaesdec ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 12,
       "Comment": [
         "Map 2 0b01 0xde 256-bit"
       ],
@@ -5592,25 +5475,22 @@
         "aesimc v3.16b, v3.16b",
         "eor v3.16b, v3.16b, v4.16b",
         "mov z1.q, q3",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b"
+        "sel z16.b, p6, z5.b, z1.b"
       ]
     },
     "vaesdeclast xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0xdf 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "mov v0.16b, v17.16b",
-        "aesd v0.16b, v2.16b",
-        "eor v16.16b, v0.16b, v18.16b"
+        "movi v16.2d, #0x0",
+        "aesd v16.16b, v17.16b",
+        "eor v16.16b, v16.16b, v18.16b"
       ]
     },
     "vaesdeclast ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0xdf 256-bit"
       ],
@@ -5624,9 +5504,7 @@
         "aesd v3.16b, v2.16b",
         "eor v3.16b, v3.16b, v4.16b",
         "mov z1.q, q3",
-        "mov z16.d, z5.d",
-        "not p0.b, p7/z, p6.b",
-        "mov z16.b, p0/m, z1.b"
+        "sel z16.b, p6, z5.b, z1.b"
       ]
     },
     "andn eax, ebx, ecx": {

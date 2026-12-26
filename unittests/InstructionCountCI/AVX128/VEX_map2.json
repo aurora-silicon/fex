@@ -340,7 +340,7 @@
       ]
     },
     "vpmulhrsw ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 2 0b01 0x0b 256-bit"
       ],
@@ -352,10 +352,9 @@
         "rshrn2 v16.8h, v5.4s, #15",
         "smull v4.4s, v2.4h, v3.4h",
         "smull2 v2.4s, v2.8h, v3.8h",
-        "mov v0.16b, v2.16b",
-        "rshrn v2.4h, v4.4s, #15",
-        "rshrn2 v2.8h, v0.4s, #15",
-        "str q2, [x28, #192]"
+        "rshrn v3.4h, v4.4s, #15",
+        "rshrn2 v3.8h, v2.4s, #15",
+        "str q3, [x28, #192]"
       ]
     },
     "vpermilps xmm0, xmm1, xmm2": {
@@ -400,10 +399,10 @@
       ],
       "ExpectedArm64ASM": [
         "shl v2.2d, v18.2d, #62",
-        "cmlt v16.2d, v2.2d, #0",
-        "dup v2.2d, v17.d[0]",
-        "dup v3.2d, v17.d[1]",
-        "bsl v16.16b, v3.16b, v2.16b",
+        "cmlt v2.2d, v2.2d, #0",
+        "dup v3.2d, v17.d[0]",
+        "dup v16.2d, v17.d[1]",
+        "bif v16.16b, v3.16b, v2.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -415,10 +414,10 @@
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #208]",
         "shl v4.2d, v18.2d, #62",
-        "cmlt v16.2d, v4.2d, #0",
-        "dup v4.2d, v17.d[0]",
-        "dup v5.2d, v17.d[1]",
-        "bsl v16.16b, v5.16b, v4.16b",
+        "cmlt v4.2d, v4.2d, #0",
+        "dup v5.2d, v17.d[0]",
+        "dup v16.2d, v17.d[1]",
+        "bif v16.16b, v5.16b, v4.16b",
         "shl v3.2d, v3.2d, #62",
         "cmlt v3.2d, v3.2d, #0",
         "dup v4.2d, v2.d[0]",
@@ -5691,8 +5690,8 @@
         "Map 2 0b10 0xb0 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x4]",
-        "ushr v16.4s, v2.4s, #16",
+        "ldr q16, [x4]",
+        "ushr v16.4s, v16.4s, #16",
         "shl v16.4s, v16.4s, #16",
         "stp xzr, xzr, [x28, #192]"
       ]
@@ -5717,8 +5716,8 @@
         "Map 2 0b11 0xb0 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x4]",
-        "shl v16.4s, v2.4s, #16",
+        "ldr q16, [x4]",
+        "shl v16.4s, v16.4s, #16",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -6189,16 +6188,15 @@
       ]
     },
     "vaesenc xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xdc 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "mov v0.16b, v17.16b",
-        "aese v0.16b, v2.16b",
-        "aesmc v0.16b, v0.16b",
-        "eor v16.16b, v0.16b, v18.16b",
+        "movi v16.2d, #0x0",
+        "aese v16.16b, v17.16b",
+        "aesmc v16.16b, v16.16b",
+        "eor v16.16b, v16.16b, v18.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -6221,15 +6219,14 @@
       ]
     },
     "vaesenclast xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xdd 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "mov v0.16b, v17.16b",
-        "aese v0.16b, v2.16b",
-        "eor v16.16b, v0.16b, v18.16b",
+        "movi v16.2d, #0x0",
+        "aese v16.16b, v17.16b",
+        "eor v16.16b, v16.16b, v18.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -6250,16 +6247,15 @@
       ]
     },
     "vaesdec xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xde 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "mov v0.16b, v17.16b",
-        "aesd v0.16b, v2.16b",
-        "aesimc v0.16b, v0.16b",
-        "eor v16.16b, v0.16b, v18.16b",
+        "movi v16.2d, #0x0",
+        "aesd v16.16b, v17.16b",
+        "aesimc v16.16b, v16.16b",
+        "eor v16.16b, v16.16b, v18.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -6282,15 +6278,14 @@
       ]
     },
     "vaesdeclast xmm0, xmm1, xmm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xdf 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "mov v0.16b, v17.16b",
-        "aesd v0.16b, v2.16b",
-        "eor v16.16b, v0.16b, v18.16b",
+        "movi v16.2d, #0x0",
+        "aesd v16.16b, v17.16b",
+        "eor v16.16b, v16.16b, v18.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },

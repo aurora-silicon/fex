@@ -2395,7 +2395,8 @@
       },
       "FPR = VSQXTUN2 OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$VectorLower, FPR:$VectorUpper": {
         "DestSize": "RegisterSize",
-        "ElementSize": "ElementSize >> 1"
+        "ElementSize": "ElementSize >> 1",
+        "TiedSource": 0
       },
       "FPR = VSQXTUNPair OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$VectorLower, FPR:$VectorUpper": {
         "Desc": ["Does both VSQXTUN and VSQXTUN2 in a combined operation."
@@ -2517,6 +2518,7 @@
         ],
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize",
+        "TiedSource": 0,
         "EmitValidation": [
           "RegisterSize == IR::OpSize::i256Bit || RegisterSize == IR::OpSize::i128Bit"
         ]
@@ -3282,23 +3284,28 @@
       },
       "FPR = VAESEnc OpSize:#RegisterSize, FPR:$State, FPR:$Key, FPR:$ZeroReg": {
         "Desc": ["Does a step of AES encryption"],
-        "DestSize": "RegisterSize"
+        "DestSize": "RegisterSize",
+        "TiedSource": 0
       },
       "FPR = VAESEncLast OpSize:#RegisterSize, FPR:$State, FPR:$Key, FPR:$ZeroReg": {
         "Desc": ["Does the last step of AES encryption"],
-        "DestSize": "RegisterSize"
+        "DestSize": "RegisterSize",
+        "TiedSource": 0
       },
       "FPR = VAESDec OpSize:#RegisterSize, FPR:$State, FPR:$Key, FPR:$ZeroReg": {
         "Desc": ["Does a step of AES decryption"],
-        "DestSize": "RegisterSize"
+        "DestSize": "RegisterSize",
+        "TiedSource": 0
       },
       "FPR = VAESDecLast OpSize:#RegisterSize, FPR:$State, FPR:$Key, FPR:$ZeroReg": {
         "Desc": ["Does the last step of AES decryption"],
-        "DestSize": "RegisterSize"
+        "DestSize": "RegisterSize",
+        "TiedSource": 0
       },
       "FPR = VAESKeyGenAssist FPR:$Src, FPR:$KeyGenTBLSwizzle, FPR:$ZeroReg, u8:$RCON": {
         "Desc": ["Assists in key generation"],
-        "DestSize": "OpSize::i128Bit"
+        "DestSize": "OpSize::i128Bit",
+        "TiedSource": 0
       },
       "FPR = VSha1H FPR:$Src": {
         "Desc": ["Does vector scalar SHA1H instruction"],
@@ -3331,7 +3338,8 @@
       },
       "FPR = VSha256U1 FPR:$Src1, FPR:$Src2": {
         "Desc": ["Does vector scalar VSha256U1 instruction"],
-        "DestSize": "FEXCore::IR::OpSize::i128Bit"
+        "DestSize": "FEXCore::IR::OpSize::i128Bit",
+        "TiedSource": 0
       },
       "FPR = VSha256H FPR:$Src1, FPR:$Src2, FPR:$Src3": {
         "Desc": ["Does vector scalar VSha256H instruction"],

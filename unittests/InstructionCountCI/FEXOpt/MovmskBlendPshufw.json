@@ -165,12 +165,11 @@
       ]
     },
     "vpshufhw ymm0, ymm1, 0xB1": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "rev32 v3.8h, v17.8h",
-        "mov v16.16b, v17.16b",
-        "mov v16.d[1], v3.d[1]",
+        "rev32 v16.8h, v17.8h",
+        "mov v16.d[0], v17.d[0]",
         "rev32 v3.8h, v2.8h",
         "mov v2.d[1], v3.d[1]",
         "str q2, [x28, #192]"
