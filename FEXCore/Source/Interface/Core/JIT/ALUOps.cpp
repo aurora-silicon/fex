@@ -708,105 +708,201 @@ DEF_OP(ShiftFlags) {
   const auto OpSize = Op->Size;
   const auto EmitSize = OpSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
 
-  const auto PFOutput = GetReg(Node);
-  const auto PFInput = GetReg(Op->PFInput);
+  constexpr uint8_t FlagV = 1U << 0;
+  constexpr uint8_t FlagC = 1U << 1;
+  constexpr uint8_t FlagZ = 1U << 2;
+  constexpr uint8_t FlagN = 1U << 3;
+  constexpr uint8_t FlagP = 1U << 4;
+
+  const uint8_t LiveFlags = Op->LiveFlags;
+  const bool NeedNZ = (LiveFlags & (FlagN | FlagZ)) != 0;
+  const bool NeedC = (LiveFlags & FlagC) != 0;
+  const bool NeedV = (LiveFlags & FlagV) != 0;
+  const bool NeedPF = (LiveFlags & FlagP) != 0;
+  const bool NeedPFGPR = !HostSupportsAPFLG && NeedPF;
+  const bool NeedTest = NeedNZ || (HostSupportsAPFLG && NeedPF);
+
+  if (!NeedTest && !NeedC && !NeedV && !NeedPFGPR) {
+    return;
+  }
+
   const auto Dst = GetReg(Op->Result);
   const auto Src1 = GetReg(Op->Src1);
   const auto Src2 = GetReg(Op->Src2);
 
-  bool PFBlocked = (PFOutput == Dst) || (PFOutput == Src1) || (PFOutput == Src2);
-  const auto PFTemp = PFBlocked ? TMP4 : PFOutput;
+  ARMEmitter::Register PFOutput = ARMEmitter::Reg::r0;
+  ARMEmitter::Register PFTemp = ARMEmitter::Reg::r0;
+  if (NeedPFGPR) {
+    PFOutput = GetReg(Node);
+    const auto PFInput = GetReg(Op->PFInput);
+    const bool PFBlocked = (PFOutput == Dst) || (PFOutput == Src1) || (PFOutput == Src2);
+    PFTemp = PFBlocked ? TMP4.R() : PFOutput;
 
-  // Set the output outside the branch to avoid needing an extra leg of the
-  // branch. We specifically do not hardcode the PF register anywhere (relying
-  // on a tied SRA register instead) to avoid fighting with RA.
-  if (PFTemp != PFInput) {
-    mov(ARMEmitter::Size::i64Bit, PFTemp, PFInput);
+    // Set the output outside the branch to avoid needing an extra leg of the
+    // branch. We specifically do not hardcode the PF register anywhere (relying
+    // on a tied SRA register instead) to avoid fighting with RA.
+    if (PFTemp != PFInput) {
+      mov(ARMEmitter::Size::i64Bit, PFTemp, PFInput);
+    }
   }
 
-  // We need to mask the source before comparing it. We don't just skip flag
-  // updates for Src2=0 but anything that masks to zero.
-  and_(ARMEmitter::Size::i32Bit, TMP1, Src2, OpSize == IR::OpSize::i64Bit ? 0x3f : 0x1f);
+  // Mask the shift count before testing for zero unless RFCE already proved Src2 fits in ShiftMask.
+  const uint64_t ShiftMask = OpSize == IR::OpSize::i64Bit ? 0x3f : 0x1f;
+  ARMEmitter::Register ShiftTestReg = Src2;
+  if (Op->NeedMask) {
+    and_(ARMEmitter::Size::i32Bit, TMP1, Src2, ShiftMask);
+    ShiftTestReg = TMP1.R();
+  }
 
   ARMEmitter::ForwardLabel Done;
-  (void)cbz(EmitSize, TMP1, &Done);
+  (void)cbz(EmitSize, ShiftTestReg, &Done);
   {
+    const unsigned Bits = IR::OpSizeToSize(OpSize) * 8;
+
     // PF/SF/ZF/OF
-    if (OpSize >= IR::OpSize::i32Bit) {
-      ands(EmitSize, PFTemp, Dst, Dst);
-    } else {
-      if (HostSupportsAPFLG) {
-        APFLGTestNarrow(OpSize, Dst);
+    if (NeedTest) {
+      if (OpSize >= IR::OpSize::i32Bit) {
+        if (NeedPFGPR) {
+          ands(EmitSize, PFTemp, Dst, Dst);
+        } else {
+          tst(EmitSize, Dst, Dst);
+        }
       } else {
-        unsigned Shift = 32 - (IR::OpSizeToSize(OpSize) * 8);
-        cmn(EmitSize, ARMEmitter::Reg::zr, Dst, ARMEmitter::ShiftType::LSL, Shift);
+        if (HostSupportsAPFLG) {
+          APFLGTestNarrow(OpSize, Dst);
+        } else {
+          unsigned Shift = 32 - Bits;
+          cmn(EmitSize, ARMEmitter::Reg::zr, Dst, ARMEmitter::ShiftType::LSL, Shift);
+        }
+        if (NeedPFGPR) {
+          mov(ARMEmitter::Size::i64Bit, PFTemp, Dst);
+        }
       }
+    } else if (NeedPFGPR) {
       mov(ARMEmitter::Size::i64Bit, PFTemp, Dst);
     }
 
-    auto CFWord = TMP1;
-    unsigned CFBit = 0;
+    // NeedTest already clears C and V, so ASR (which sets OF=0 on shift=1) only
+    // needs an explicit V clear when NeedTest is skipped.
+    const bool EmitOF = NeedV && (Op->Shift != IR::ShiftType::ASR || !NeedTest);
+    if (NeedC || EmitOF) {
+      auto CFWord = TMP1;
+      unsigned CFBit = 0;
 
-    // Extract the last bit shifted in to CF
-    if (Op->Shift == IR::ShiftType::LSL) {
-      if (OpSize >= IR::OpSize::i32Bit) {
-        neg(EmitSize, CFWord, Src2);
-        lsrv(EmitSize, CFWord, Src1, CFWord);
+      if (NeedC) {
+        // Extract the last bit shifted in to CF
+        if (Op->Shift == IR::ShiftType::LSL) {
+          if (OpSize >= IR::OpSize::i32Bit) {
+            neg(EmitSize, CFWord, Src2);
+            lsrv(EmitSize, CFWord, Src1, CFWord);
+          } else {
+            CFWord = Dst.X();
+            CFBit = Bits;
+          }
+        } else {
+          sub(ARMEmitter::Size::i64Bit, CFWord, Src2, 1);
+          lsrv(EmitSize, CFWord, Src1, CFWord);
+        }
+      }
+
+      const bool ComputeOFXor = EmitOF && Op->Shift != IR::ShiftType::ASR;
+      if (ComputeOFXor) {
+        // Only defined when Shift is 1 else undefined
+        // OF flag is set if a sign change occurred
+        eor(EmitSize, TMP3, Src1, Dst);
+      }
+
+      if (CTX->HostFeatures.SupportsFlagM) {
+        if (NeedC) {
+          if (Op->InvertCF) {
+            mvn(ARMEmitter::Size::i64Bit, TMP1, CFWord);
+            CFWord = TMP1;
+          }
+          rmif(CFWord, (CFBit - 1) % 64, (1 << 1) /* C */);
+        }
+
+        if (EmitOF) {
+          if (ComputeOFXor) {
+            rmif(TMP3, Bits - 1, (1 << 0) /* V */);
+          } else {
+            rmif(ARMEmitter::Reg::zr.X(), 0, (1 << 0) /* V */);
+          }
+        }
+      } else if (!NeedTest && !HostSupportsAPFLG && NeedC && !EmitOF) {
+        // Non-FlagM C-only path (N/Z/V dead): set C without mrs/msr nzcv.
+        if (CFBit != 0) {
+          ubfx(ARMEmitter::Size::i64Bit, TMP1, CFWord, CFBit, 1);
+        } else {
+          and_(ARMEmitter::Size::i32Bit, TMP1, CFWord, 1);
+        }
+        if (Op->InvertCF) {
+          cmp(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::zr, TMP1);
+        } else {
+          cmp(ARMEmitter::Size::i32Bit, TMP1, 1);
+        }
+      } else if (!NeedTest && !HostSupportsAPFLG && EmitOF && !NeedC) {
+        // Non-FlagM V-only path (N/Z/C dead): set V without mrs/msr nzcv.
+        if (ComputeOFXor) {
+          if (OpSize >= IR::OpSize::i32Bit) {
+            and_(EmitSize, TMP3, TMP3, 1ULL << (Bits - 1));
+            adds(EmitSize, TMP3, TMP3, TMP3);
+          } else {
+            ubfx(ARMEmitter::Size::i32Bit, TMP3, TMP3, Bits - 1, 1);
+            lsl(ARMEmitter::Size::i32Bit, TMP3, TMP3, 31);
+            adds(ARMEmitter::Size::i32Bit, TMP3, TMP3, TMP3);
+          }
+        } else {
+          tst(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::zr, ARMEmitter::Reg::zr);
+        }
       } else {
-        CFWord = Dst.X();
-        CFBit = IR::OpSizeToSize(OpSize) * 8;
+        if (NeedTest || HostSupportsAPFLG) {
+          mrs(TMP2, ARMEmitter::SystemRegister::NZCV);
+        } else {
+          movz(ARMEmitter::Size::i32Bit, TMP2, 0);
+        }
+
+        if (NeedC) {
+          if (Op->InvertCF) {
+            mvn(ARMEmitter::Size::i64Bit, TMP1, CFWord);
+            CFWord = TMP1;
+          }
+          if (CFBit != 0) {
+            lsr(ARMEmitter::Size::i64Bit, TMP1, CFWord, CFBit);
+            CFWord = TMP1;
+          }
+          bfi(ARMEmitter::Size::i32Bit, TMP2, CFWord, 29 /* C */, 1);
+        }
+
+        if (EmitOF) {
+          if (ComputeOFXor) {
+            lsr(EmitSize, TMP3, TMP3, Bits - 1);
+            bfi(ARMEmitter::Size::i32Bit, TMP2, TMP3, 28 /* V */, 1);
+          } else {
+            bfi(ARMEmitter::Size::i32Bit, TMP2, ARMEmitter::Reg::zr, 28 /* V */, 1);
+          }
+        }
+
+        msr(ARMEmitter::SystemRegister::NZCV, TMP2);
       }
-    } else {
-      sub(ARMEmitter::Size::i64Bit, CFWord, Src2, 1);
-      lsrv(EmitSize, CFWord, Src1, CFWord);
-    }
-
-    if (Op->InvertCF) {
-      mvn(ARMEmitter::Size::i64Bit, TMP1, CFWord);
-      CFWord = TMP1;
-    }
-
-    bool SetOF = Op->Shift != IR::ShiftType::ASR;
-    if (SetOF) {
-      // Only defined when Shift is 1 else undefined
-      // OF flag is set if a sign change occurred
-      eor(EmitSize, TMP3, Src1, Dst);
-    }
-
-    if (CTX->HostFeatures.SupportsFlagM) {
-      rmif(CFWord, (CFBit - 1) % 64, (1 << 1) /* C */);
-
-      if (SetOF) {
-        rmif(TMP3, IR::OpSizeToSize(OpSize) * 8 - 1, (1 << 0) /* V */);
-      }
-    } else {
-      mrs(TMP2, ARMEmitter::SystemRegister::NZCV);
-
-      if (CFBit != 0) {
-        lsr(ARMEmitter::Size::i64Bit, TMP1, CFWord, CFBit);
-        CFWord = TMP1;
-      }
-
-      bfi(ARMEmitter::Size::i32Bit, TMP2, CFWord, 29 /* C */, 1);
-
-      if (SetOF) {
-        lsr(EmitSize, TMP3, TMP3, IR::OpSizeToSize(OpSize) * 8 - 1);
-        bfi(ARMEmitter::Size::i32Bit, TMP2, TMP3, 28 /* V */, 1);
-      }
-
-      msr(ARMEmitter::SystemRegister::NZCV, TMP2);
     }
   }
   (void)Bind(&Done);
 
   // TODO: Make RA less dumb so this can't happen (e.g. with late-kill).
-  if (PFOutput != PFTemp) {
+  if (NeedPFGPR && PFOutput != PFTemp) {
     mov(ARMEmitter::Size::i64Bit, PFOutput, PFTemp);
   }
 }
 
 DEF_OP(RotateFlags) {
   auto Op = IROp->C<IR::IROp_RotateFlags>();
+  const uint8_t LiveFlags = Op->LiveFlags;
+  const bool NeedV = (LiveFlags & (1U << 0)) != 0;
+  const bool NeedC = (LiveFlags & (1U << 1)) != 0;
+  if (!NeedC && !NeedV) {
+    return;
+  }
+
   const auto Result = GetReg(Op->Result);
   const auto Shift = GetReg(Op->Shift);
   const bool Left = Op->Left;
@@ -818,31 +914,62 @@ DEF_OP(RotateFlags) {
   {
     // Extract the last bit shifted in to CF
     const auto BitSize = IR::OpSizeToSize(Op->Size) * 8;
-    unsigned CFBit = Left ? 0 : BitSize - 1;
+    const unsigned CFBit = Left ? 0 : BitSize - 1;
+    const unsigned OFBit = Left ? 0 : BitSize - 2;
 
     // For ROR, OF is the XOR of the new CF bit and the most significant bit of the result.
     // For ROL, OF is the LSB and MSB XOR'd together.
     // OF is architecturally only defined for 1-bit rotate.
-    eor(ARMEmitter::Size::i64Bit, TMP1, Result, Result, ARMEmitter::ShiftType::LSR, Left ? BitSize - 1 : 1);
-    unsigned OFBit = Left ? 0 : BitSize - 2;
-
-    // Invert result so we get inverted carry.
-    mvn(ARMEmitter::Size::i64Bit, TMP2, Result);
+    if (NeedV) {
+      eor(ARMEmitter::Size::i64Bit, TMP1, Result, Result, ARMEmitter::ShiftType::LSR, Left ? BitSize - 1 : 1);
+    }
 
     if (CTX->HostFeatures.SupportsFlagM) {
-      rmif(TMP2, (CFBit - 1) % 64, 1 << 1 /* nzCv */);
-      rmif(TMP1, OFBit, 1 << 0 /* nzcV */);
-    } else {
+      if (NeedC) {
+        // Invert result so we get inverted carry.
+        mvn(ARMEmitter::Size::i64Bit, TMP2, Result);
+        rmif(TMP2, (CFBit - 1) % 64, 1 << 1 /* nzCv */);
+      }
+      if (NeedV) {
+        rmif(TMP1, OFBit, 1 << 0 /* nzcV */);
+      }
+    } else if (!Op->PreserveOtherFlags && !HostSupportsAPFLG && NeedC && !NeedV) {
+      // Non-FlagM C-only path (other flags dead): set inverted C without mrs/msr nzcv.
+      if (CFBit != 0) {
+        ubfx(ARMEmitter::Size::i64Bit, TMP2, Result, CFBit, 1);
+      } else {
+        and_(ARMEmitter::Size::i32Bit, TMP2, Result, 1);
+      }
+      cmp(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::zr, TMP2);
+    } else if (!Op->PreserveOtherFlags && !HostSupportsAPFLG && NeedV && !NeedC) {
+      // Non-FlagM V-only path (other flags dead): set V without mrs/msr nzcv.
       if (OFBit != 0) {
+        ubfx(ARMEmitter::Size::i64Bit, TMP1, TMP1, OFBit, 1);
+      }
+      lsl(ARMEmitter::Size::i32Bit, TMP1, TMP1, 31);
+      adds(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP1);
+    } else {
+      if (NeedV && OFBit != 0) {
         lsr(EmitSize, TMP1, TMP1, OFBit);
       }
-      if (CFBit != 0) {
-        lsr(EmitSize, TMP2, TMP2, CFBit);
+      if (NeedC) {
+        mvn(ARMEmitter::Size::i64Bit, TMP2, Result);
+        if (CFBit != 0) {
+          lsr(EmitSize, TMP2, TMP2, CFBit);
+        }
       }
 
-      mrs(TMP3, ARMEmitter::SystemRegister::NZCV);
-      bfi(ARMEmitter::Size::i32Bit, TMP3, TMP1, 28 /* V */, 1);
-      bfi(ARMEmitter::Size::i32Bit, TMP3, TMP2, 29 /* C */, 1);
+      if (Op->PreserveOtherFlags) {
+        mrs(TMP3, ARMEmitter::SystemRegister::NZCV);
+      } else {
+        movz(ARMEmitter::Size::i32Bit, TMP3, 0);
+      }
+      if (NeedV) {
+        bfi(ARMEmitter::Size::i32Bit, TMP3, TMP1, 28 /* V */, 1);
+      }
+      if (NeedC) {
+        bfi(ARMEmitter::Size::i32Bit, TMP3, TMP2, 29 /* C */, 1);
+      }
       msr(ARMEmitter::SystemRegister::NZCV, TMP3);
     }
   }

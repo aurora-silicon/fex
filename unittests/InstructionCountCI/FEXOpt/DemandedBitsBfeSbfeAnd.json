@@ -52,17 +52,16 @@
     },
     "shld ax, bx, 16": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "shld ax, bx, 16"
       ],
       "ExpectedArm64ASM": [
-        "uxth w20, w4",
-        "orr x26, x6, x20, lsl #16",
-        "cmn wzr, w26, lsl #16",
-        "eor x20, x20, #0x1",
+        "cmn wzr, w6, lsl #16",
+        "eor x20, x4, #0x1",
         "rmif x20, #63, #nzCv",
-        "bfxil x4, x26, #0, #16"
+        "bfxil x4, x6, #0, #16",
+        "mov x26, x6"
       ]
     },
     "cmpxchg [rcx], bl": {

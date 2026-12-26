@@ -159,14 +159,20 @@ namespace {
     case OP_ADC:
     case OP_ADCZERO:
     case OP_SBB: RW.Read = FLAG_C; break;
-    case OP_SHIFTFLAGS:
-      RW.Read = FLAG_NZCV | FLAG_P;
-      RW.Write = FLAG_NZCV | FLAG_P;
+    case OP_SHIFTFLAGS: {
+      const auto* Op = IROp->C<IROp_ShiftFlags>();
+      const uint8_t Live = Op->LiveFlags & (FLAG_NZCV | FLAG_P);
+      RW.Read = Live;
+      RW.Write = ((Live & FLAG_NZCV) ? FLAG_NZCV : 0U) | (Live & FLAG_P);
       break;
-    case OP_ROTATEFLAGS:
-      RW.Read = FLAG_C | FLAG_V;
-      RW.Write = FLAG_C | FLAG_V;
+    }
+    case OP_ROTATEFLAGS: {
+      const auto* Op = IROp->C<IROp_RotateFlags>();
+      const uint8_t Live = Op->LiveFlags & (FLAG_C | FLAG_V);
+      RW.Read = Live;
+      RW.Write = Op->PreserveOtherFlags ? Live : FLAG_NZCV;
       break;
+    }
     case OP_AXFLAG:
       RW.Read = FLAG_ZCV;
       RW.Write = FLAG_NZCV;
@@ -257,8 +263,12 @@ namespace {
       switch (IROp->Op) {
       case OP_RMIFNZCV:
       case OP_CARRYINVERT:
-      case OP_ROTATEFLAGS:
       case OP_INVALIDATEFLAGS: break;
+      case OP_ROTATEFLAGS:
+        if (!IROp->C<IROp_RotateFlags>()->PreserveOtherFlags) {
+          RW.Write |= FLAG_P | FLAG_A;
+        }
+        break;
       case OP_CMPPAIRZ:
         if (!IROp->C<IROp_CmpPairZ>()->PreserveOtherFlags) {
           RW.Write |= FLAG_P | FLAG_A;
@@ -267,10 +277,17 @@ namespace {
       case OP_LOADNZCV: RW.Read |= FLAG_P | FLAG_A; break;
       case OP_CONDADDNZCV:
       case OP_CONDSUBNZCV:
-      case OP_SHIFTFLAGS:
         RW.Read |= FLAG_P | FLAG_A;
         RW.Write |= FLAG_P | FLAG_A;
         break;
+      case OP_SHIFTFLAGS: {
+        const auto* Op = IROp->C<IROp_ShiftFlags>();
+        if (Op->LiveFlags & (FLAG_N | FLAG_Z | FLAG_P)) {
+          RW.Read |= FLAG_P | FLAG_A;
+          RW.Write |= FLAG_NZCV | FLAG_P | FLAG_A;
+        }
+        break;
+      }
       default:
         if (RW.Write & FLAG_NZCV) {
           RW.Write |= FLAG_P | FLAG_A;
