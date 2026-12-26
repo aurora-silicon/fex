@@ -2229,12 +2229,8 @@ DEF_OP(VExtractToGPR) {
     LOGMAN_THROW_A_FMT(Is256Bit, "Can't perform 256-bit extraction with op side: {}", OpSize);
     LOGMAN_THROW_A_FMT(Offset < AVXRegBitSize, "Trying to extract element outside bounds of register. Offset={}, Index={}", Offset, Op->Index);
 
-    // We need to use the upper 128-bit lane, so lets move it down.
-    // Inverting our dedicated predicate for 128-bit operations selects
-    // all of the top lanes. We can then compact those into a temporary.
-    const auto CompactPred = ARMEmitter::PReg::p0;
-    not_(CompactPred, PRED_TMP_32B.Zeroing(), PRED_TMP_16B);
-    compact(ARMEmitter::SubRegSize::i64Bit, VTMP1.Z(), CompactPred, Vector.Z());
+    // Move the upper 128-bit lane down into VTMP1 in a single unpredicated instruction.
+    dup(ARMEmitter::SubRegSize::i128Bit, VTMP1.Z(), Vector.Z(), 1);
 
     // Sanitize the zero-based index to work on the now-moved
     // upper half of the vector.

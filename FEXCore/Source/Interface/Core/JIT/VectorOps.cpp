@@ -489,26 +489,22 @@ void Arm64JITCore::VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementS
     DstOverlapsVector2 = Dst == *Vector2Reg;
   }
 
-  if (!HostSupportsAFP && !Is256Bit && ElementSize == IR::OpSize::i64Bit && Dst != Vector1) {
+  if ((!Is256Bit || ZeroUpperBits) && ElementSize == IR::OpSize::i64Bit && Dst != Vector1 && (!HostSupportsAFP || DstOverlapsVector2)) {
     // One insert of the upper half replaces a move and an insert of the result.
     // ScalarEmit writes Dst last, so it may alias Vector2.
+    // On SVE256 with ZeroUpperBits, the AdvSIMD INS also zeroes Z[Dst][VL-1:128].
     ScalarEmit(Dst, Vector2);
     ins(SubRegSize.Vector, Dst.Q(), 1, Vector1.Q(), 1);
     return;
   }
 
   if (Dst == Vector1) {
-    if (ZeroUpperBits) {
-      // When zeroing the upper 128-bits we just use an ASIMD move.
-      mov(Dst.Q(), Vector1.Q());
-    }
-
     if (HostSupportsAFP) { // or Dst (here Dst == Vector1)
-      // If the host CPU supports AFP then scalar does an insert without modifying upper bits.
+      // Under FEAT_AFP, scalar writes V[Dst, 128] (preserving [127:esize] and zeroing [VL-1:128] on SVE).
       ScalarEmit(Dst, Vector2);
     } else {
       // If AFP is unsupported then the operation result goes in to a temporary.
-      // and then it gets inserted.
+      // and then it gets inserted (AdvSIMD INS also zeroes [VL-1:128] when ZeroUpperBits is true).
       ScalarEmit(VTMP1, Vector2);
       if (!ZeroUpperBits && Is256Bit) {
         ptrue(SubRegSize.Vector, Predicate, ARMEmitter::PredicatePattern::SVE_VL1);
@@ -1116,6 +1112,42 @@ DEF_OP(LoadNamedVectorConstant) {
   const auto Dst = GetVReg(Node);
   switch (Op->Constant) {
   case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_ZERO: movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0); return;
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_I32:
+    if (OpSize == IR::OpSize::i256Bit && HostSupportsSVE256) {
+      dupm(ARMEmitter::SubRegSize::i32Bit, Dst.Z(), 0x8000'0000U);
+      return;
+    } else if (OpSize == IR::OpSize::i128Bit) {
+      movi(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), 0x80, 24);
+      return;
+    } else if (OpSize == IR::OpSize::i64Bit || OpSize == IR::OpSize::i32Bit) {
+      movi(ARMEmitter::SubRegSize::i32Bit, Dst.D(), 0x80, 24);
+      return;
+    }
+    break;
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_I64:
+    if ((OpSize == IR::OpSize::i256Bit && HostSupportsSVE256) || (OpSize == IR::OpSize::i128Bit && HostSupportsSVE128 && !HostSupportsSVE256)) {
+      dupm(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), 0x8000'0000'0000'0000ULL);
+      return;
+    }
+    break;
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_F32_I32:
+    if (OpSize == IR::OpSize::i128Bit) {
+      movi(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), 0x4F, 24);
+      return;
+    } else if (OpSize == IR::OpSize::i64Bit || OpSize == IR::OpSize::i32Bit) {
+      movi(ARMEmitter::SubRegSize::i32Bit, Dst.D(), 0x4F, 24);
+      return;
+    }
+    break;
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_F32_I64:
+    if (OpSize == IR::OpSize::i128Bit) {
+      movi(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), 0x5F, 24);
+      return;
+    } else if (OpSize == IR::OpSize::i64Bit || OpSize == IR::OpSize::i32Bit) {
+      movi(ARMEmitter::SubRegSize::i32Bit, Dst.D(), 0x5F, 24);
+      return;
+    }
+    break;
   default:
     // Intentionally doing nothing.
     break;
@@ -5951,5 +5983,24 @@ DEF_OP(VStringEqualOrdered) {
   }
 }
 
+DEF_OP(VAndImm) {
+  const auto Op = IROp->C<IR::IROp_VAndImm>();
+  const auto OpSize = IROp->Size;
+  const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
+  LOGMAN_THROW_A_FMT(Is256Bit ? HostSupportsSVE256 : (HostSupportsSVE128 && !HostSupportsSVE256), "Need SVE support matching OpSize in {}", __func__);
+
+  const auto SubRegSize = ConvertSubRegSize8(IROp);
+  const auto Dst = GetVReg(Node);
+  const auto Vector = GetVReg(Op->Vector);
+
+  if (Dst != Vector) {
+    if (Is256Bit) {
+      mov(Dst.Z(), Vector.Z());
+    } else {
+      mov(Dst.Q(), Vector.Q());
+    }
+  }
+  and_imm(SubRegSize, Dst.Z(), Dst.Z(), Op->Immediate);
+}
 
 } // namespace FEXCore::CPU

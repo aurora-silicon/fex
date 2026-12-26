@@ -2961,8 +2961,19 @@ void OpDispatchBuilder::Vector_CVT_Int_To_Float(OpcodeArgs, IR::OpSize SrcElemen
 
 Ref OpDispatchBuilder::Vector_CVT_Float_To_Int32Impl(OpcodeArgs, IR::OpSize DstSize, Ref Src, IR::OpSize SrcSize, IR::OpSize SrcElementSize,
                                                      bool HostRoundingMode, bool ZeroUpperHalf) {
-  if (CTX->HostFeatures.SupportsFRINTTS && SrcSize != OpSize::i256Bit) {
-    // If we have FRINTS, this is the usual 2-step
+  if (CTX->HostFeatures.SupportsFRINTTS) {
+    if (SrcSize == OpSize::i256Bit && SrcElementSize == OpSize::i64Bit) {
+      // Extract the upper 128-bit lane first so low-half AdvSIMD ops can reuse Src in place.
+      // UZP1 packs all four 32-bit lanes into Dst[127:0] and zeroes [255:128].
+      Ref SrcHigh = _VDupElement(OpSize::i256Bit, OpSize::i128Bit, Src, 1);
+      Ref LowRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Src, HostRoundingMode, OpSize::i32Bit);
+      Ref LowInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, LowRounded);
+      Ref HighRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, SrcHigh, HostRoundingMode, OpSize::i32Bit);
+      Ref HighInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, HighRounded);
+      return _VUnZip(OpSize::i128Bit, OpSize::i32Bit, LowInt, HighInt);
+    }
+
+    // If we have FRINTTS, this is the usual 2-step
     Src = _Vector_FToISized(SrcSize, SrcElementSize, Src, HostRoundingMode, OpSize::i32Bit);
     Ref Dst = _Vector_FToZS(SrcSize, SrcElementSize, Src);
     if (SrcElementSize == OpSize::i32Bit) {
@@ -2983,6 +2994,15 @@ Ref OpDispatchBuilder::Vector_CVT_Float_To_Int32Impl(OpcodeArgs, IR::OpSize DstS
     Ref Converted {}, Cmp {};
     if (SrcElementSize == OpSize::i64Bit) {
       Ref MaxF = LoadAndCacheNamedVectorConstant(SrcSize, NAMED_VECTOR_CVTMAX_F64_I32);
+      if (SrcSize == OpSize::i256Bit) {
+        // 128-bit BSL below writes all 4 narrowed i32 lanes and zeroes [255:128], so
+        // Vector_F64ToI32 doesn't need an extra mov and Cmp can narrow with a single UZP1.
+        Converted = _Vector_F64ToI32(DstSize, Src, RoundMode::TowardsZero, false);
+        Cmp = _VFCMPGT(SrcSize, OpSize::i64Bit, MaxF, Src);
+        Cmp = _VUnZip(SrcSize, OpSize::i32Bit, Cmp, Cmp);
+        return _VBSL(OpSize::i128Bit, Cmp, Converted, MaxI);
+      }
+
       Converted = _Vector_F64ToI32(DstSize, Src, RoundMode::TowardsZero, ZeroUpperHalf);
 
       Cmp = _VFCMPGT(SrcSize, OpSize::i64Bit, MaxF, Src);
@@ -2998,9 +3018,21 @@ Ref OpDispatchBuilder::Vector_CVT_Float_To_Int32Impl(OpcodeArgs, IR::OpSize DstS
 
 void OpDispatchBuilder::Vector_CVT_Float_To_Int(OpcodeArgs, IR::OpSize SrcElementSize, bool HostRoundingMode, bool IsAVX) {
   const auto DstSize = OpSizeFromDst(Op);
+  const auto SrcSize = OpSizeFromSrc(Op);
+
+  if (IsAVX && SrcSize == OpSize::i256Bit && SrcElementSize == OpSize::i64Bit && CTX->HostFeatures.SupportsFRINTTS && !Op->Src[0].IsGPR()) {
+    const AddressMode A = DecodeAddress(Op, Op->Src[0], MemoryAccessType::DEFAULT, true /* IsLoad */);
+    auto Src = _LoadMemPairFPRAutoTSO(OpSize::i128Bit, A, OpSize::i8Bit);
+    Ref LowRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Src.Low, HostRoundingMode, OpSize::i32Bit);
+    Ref LowInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, LowRounded);
+    Ref HighRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Src.High, HostRoundingMode, OpSize::i32Bit);
+    Ref HighInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, HighRounded);
+    StoreResultFPR(Op, _VUnZip(OpSize::i128Bit, OpSize::i32Bit, LowInt, HighInt));
+    return;
+  }
 
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-  Ref Result = Vector_CVT_Float_To_Int32Impl(Op, DstSize, Src, OpSizeFromSrc(Op), SrcElementSize, HostRoundingMode, true);
+  Ref Result = Vector_CVT_Float_To_Int32Impl(Op, DstSize, Src, SrcSize, SrcElementSize, HostRoundingMode, true);
 
   if (IsAVX) {
     StoreResultFPR(Op, Result);
@@ -3029,6 +3061,17 @@ void OpDispatchBuilder::Vector_CVT_Float_To_Float(OpcodeArgs, IR::OpSize DstElem
 
   const auto IsFloatSrc = SrcElementSize == OpSize::i32Bit;
   const auto Is128Bit = SrcSize == OpSize::i128Bit;
+
+  if (IsAVX && !IsFloatSrc && !Is128Bit && !Op->Src[0].IsGPR()) {
+    // VCVTPD2PS xmm, m256: pair-load both 128-bit halves and narrow directly with FCVTN + FCVTN2
+    // (which also zeroes [255:128]).
+    const AddressMode A = DecodeAddress(Op, Op->Src[0], MemoryAccessType::DEFAULT, true /* IsLoad */);
+    auto Src = _LoadMemPairFPRAutoTSO(OpSize::i128Bit, A, OpSize::i8Bit);
+    Ref Result = _Vector_FToF(OpSize::i128Bit, OpSize::i32Bit, Src.Low, OpSize::i64Bit);
+    Result = _VFCVTN2(OpSize::i128Bit, OpSize::i64Bit, Result, Src.High);
+    StoreResultFPR(Op, Result);
+    return;
+  }
 
   const auto LoadSize = IsFloatSrc && !Op->Src[0].IsGPR() ? (SrcSize >> 1) : SrcSize;
 
@@ -7200,11 +7243,12 @@ void OpDispatchBuilder::Insertq(OpcodeArgs) {
 void OpDispatchBuilder::AVXVBCSTNEBF162PS(OpcodeArgs) {
   const auto DstSize = OpSizeFromDst(Op);
 
-  auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  // VBCSTNEBF162PS always takes a 16-bit memory source (m16).
+  auto Src = LoadSourceFPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags);
 
   // bfloat16 is converted to fp32 and broadcast through the vector.
   // bfloat16->float32 is left-shift by 16.
-  Src = _VShlI(DstSize, OpSize::i32Bit, Src, 16);
+  Src = _VShlI(OpSize::i128Bit, OpSize::i32Bit, Src, 16);
   Src = _VDupElement(DstSize, OpSize::i32Bit, Src, 0);
 
   StoreResultFPR(Op, Src);
@@ -7213,7 +7257,8 @@ void OpDispatchBuilder::AVXVBCSTNEBF162PS(OpcodeArgs) {
 void OpDispatchBuilder::AVXVBCSTNESH2PS(OpcodeArgs) {
   const auto DstSize = OpSizeFromDst(Op);
 
-  auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  // VBCSTNESH2PS always takes a 16-bit memory source (m16).
+  auto Src = LoadSourceFPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags);
 
   // float16 is converted to fp32 and broadcast through the vector.
   Src = _Float_FToF(OpSize::i32Bit, OpSize::i16Bit, Src);
@@ -7227,13 +7272,17 @@ void OpDispatchBuilder::AVXVCVTNEEPH2PS(OpcodeArgs, bool Even) {
 
   auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
-  // float16 is converted to fp32 and broadcast through the vector.
-  if (Even) {
-    Src = _VUnZip(DstSize, OpSize::i16Bit, Src, Src);
+  if (DstSize == OpSize::i256Bit && CTX->HostFeatures.SupportsSVE256()) {
+    // SVE FCVT (H->S) converts even halfword lanes directly; SVE2 FCVTLT converts odd halfword lanes directly.
+    Src = _Vector_FToFInterleaved(DstSize, OpSize::i32Bit, Src, OpSize::i16Bit, !Even);
   } else {
-    Src = _VUnZip2(DstSize, OpSize::i16Bit, Src, Src);
+    if (Even) {
+      Src = _VUnZip(DstSize, OpSize::i16Bit, Src, Src);
+    } else {
+      Src = _VUnZip2(DstSize, OpSize::i16Bit, Src, Src);
+    }
+    Src = _Vector_FToF(DstSize, OpSize::i32Bit, Src, OpSize::i16Bit);
   }
-  Src = _Vector_FToF(DstSize, OpSize::i32Bit, Src, OpSize::i16Bit);
 
   StoreResultFPR(Op, Src);
 }
@@ -7242,34 +7291,40 @@ void OpDispatchBuilder::AVXVCVTNEEBF162PS(OpcodeArgs, bool Even) {
   const auto DstSize = OpSizeFromDst(Op);
   auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
-  auto Convert = [&](auto Src, bool Even) -> Ref {
-    // Even or odd elements of each 128-bit register is converted from bfloat16 to float32.
-    // For even, just left shift the elements.
-    if (Even) {
-      return _VShlI(DstSize, OpSize::i32Bit, Src, 16);
-    }
+  Ref Result {};
+  if (Even) {
+    // For even lanes, left shift each 32-bit element by 16.
+    Result = _VShlI(DstSize, OpSize::i32Bit, Src, 16);
+  } else if (DstSize == OpSize::i256Bit && CTX->HostFeatures.SupportsSVE256()) {
+    // For odd lanes on SVE256, mask off the lower 16 bits of each 32-bit element in one SVE immediate AND.
+    Result = _VAndImm(DstSize, OpSize::i32Bit, Src, 0xFFFF'0000U);
+  } else {
+    // 128-bit AdvSIMD path: mask off the lower 16 bits with a parallel movi + and (zeroes [VL-1:128]).
+    Ref Mask = _VectorImm(OpSize::i128Bit, OpSize::i64Bit, 0b1100'1100, 0, true);
+    Result = _VAnd(OpSize::i128Bit, Src, Mask);
+  }
 
-    // For Odds, we just need to mask off the lower 16-bits of each 32-bit element.
-    // Can't do the same movi+vbsl instruction as ASIMD. Just use shifts instead.
-    auto Tmp = _VUShrI(DstSize, OpSize::i32Bit, Src, 16);
-    return _VShlI(DstSize, OpSize::i32Bit, Tmp, 16);
-  };
-  StoreResultFPR(Op, Convert(Src, Even));
+  StoreResultFPR(Op, Result);
 }
 
 void OpDispatchBuilder::AVXVCVTNEPS2BF16(OpcodeArgs) {
   const auto DstSize = OpSizeFromDst(Op);
   const auto Is128Bit = DstSize == OpSize::i128Bit;
 
-  auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-
-  // Convert 4 or 8 32-bits floats in to bfloat16.
+  // Convert 4 or 8 32-bit floats in to bfloat16.
   // This instruction only operates with rounding mode set to `Rounds to Nearest (even)`.
   Ref Result {};
   if (Is128Bit) {
+    auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
     // Just do the operation in the lower half of the register.
     Result = _VBFCVTN(OpSize::i128Bit, Src);
+  } else if (!Op->Src[0].IsGPR()) {
+    const AddressMode A = DecodeAddress(Op, Op->Src[0], MemoryAccessType::DEFAULT, true /* IsLoad */);
+    auto Src = _LoadMemPairFPRAutoTSO(OpSize::i128Bit, A, OpSize::i8Bit);
+    auto ResultLow = _VBFCVTN(OpSize::i128Bit, Src.Low);
+    Result = _VBFCVTN2(OpSize::i128Bit, ResultLow, Src.High);
   } else {
+    auto Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
     // Split the operation in to two and recombine.
     Ref UpperLane = _VDupElement(OpSize::i256Bit, OpSize::i128Bit, Src, 1);
     auto ResultLow = _VBFCVTN(OpSize::i128Bit, Src);

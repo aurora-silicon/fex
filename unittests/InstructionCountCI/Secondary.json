@@ -181,7 +181,7 @@
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
         "ldr d2, [x4]",
-        "frint32z v2.4s, v2.4s",
+        "frint32z v2.2s, v2.2s",
         "fcvtzs v2.2s, v2.2s",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
@@ -208,7 +208,7 @@
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
         "ldr d2, [x4]",
-        "frint32x v2.4s, v2.4s",
+        "frint32x v2.2s, v2.2s",
         "fcvtzs v2.2s, v2.2s",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"

@@ -48,32 +48,21 @@ DEF_OP(VInsGPR) {
     // In the case of the lower lane, insert and then recombine with
     // the upper lane.
 
+    // Extract the upper 128-bit lane first so Dst == DestVector is safe in both branches.
+    dup(ARMEmitter::SubRegSize::i128Bit, VTMP1.Z(), DestVector.Z(), 1);
+
     if (InUpperLane) {
-      // Move the upper lane down for the insertion.
-      const auto CompactPred = ARMEmitter::PReg::p0;
-      not_(CompactPred, PRED_TMP_32B.Zeroing(), PRED_TMP_16B);
-      compact(ARMEmitter::SubRegSize::i64Bit, VTMP1.Z(), CompactPred, DestVector.Z());
-    }
-
-    // Put data in place for destructive SPLICE below.
-    mov(Dst.Z(), DestVector.Z());
-
-    // Inserts the GPR value into the given V register.
-    // Also automatically adjusts the index in the case of using the
-    // moved upper lane.
-    const auto Insert = [&](const ARMEmitter::VRegister& reg, int index) {
-      if (InUpperLane) {
-        index -= ElementsPer128Bit;
+      if (Dst != DestVector) {
+        mov(Dst.Z(), DestVector.Z());
       }
-      ins(SubEmitSize, reg, index, Src);
-    };
-
-    if (InUpperLane) {
-      Insert(VTMP1, DestIdx);
+      ins(SubEmitSize, VTMP1, DestIdx - ElementsPer128Bit, Src);
       splice<ARMEmitter::OpType::Destructive>(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), PRED_TMP_16B, Dst.Z(), VTMP1.Z());
     } else {
-      Insert(Dst, DestIdx);
-      splice<ARMEmitter::OpType::Destructive>(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), PRED_TMP_16B, Dst.Z(), DestVector.Z());
+      if (Dst != DestVector) {
+        mov(Dst.Q(), DestVector.Q());
+      }
+      ins(SubEmitSize, Dst, DestIdx, Src);
+      splice<ARMEmitter::OpType::Destructive>(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), PRED_TMP_16B, Dst.Z(), VTMP1.Z());
     }
   } else {
     // No need to move if Dst and DestVector alias one another.
@@ -378,6 +367,24 @@ DEF_OP(Vector_FToF) {
   }
 }
 
+DEF_OP(Vector_FToFInterleaved) {
+  EnsureAFPActive();
+  const auto Op = IROp->C<IR::IROp_Vector_FToFInterleaved>();
+  const auto OpSize = IROp->Size;
+  const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
+  LOGMAN_THROW_A_FMT(Is256Bit ? HostSupportsSVE256 : (HostSupportsSVE128 && !HostSupportsSVE256), "Need SVE support matching OpSize in {}", __func__);
+  LOGMAN_THROW_A_FMT(Op->Header.ElementSize == IR::OpSize::i32Bit && Op->SrcElementSize == IR::OpSize::i16Bit, "Unsupported sizes in {}", __func__);
+
+  const auto Dst = GetVReg(Node);
+  const auto Vector = GetVReg(Op->Vector);
+  const auto Mask = Is256Bit ? PRED_TMP_32B.Merging() : PRED_TMP_16B.Merging();
+  if (Op->Odd) {
+    fcvtlt(ARMEmitter::SubRegSize::i32Bit, Dst.Z(), Mask, Vector.Z());
+  } else {
+    fcvt(ARMEmitter::SubRegSize::i32Bit, ARMEmitter::SubRegSize::i16Bit, Dst.Z(), Mask, Vector.Z());
+  }
+}
+
 DEF_OP(VFCVTL2) {
   EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_VFCVTL2>();
@@ -510,16 +517,40 @@ DEF_OP(Vector_FToI) {
 DEF_OP(Vector_FToISized) {
   EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Vector_FToISized>();
+  const auto OpSize = IROp->Size;
+  const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
 
   const auto ElementSize = Op->Header.ElementSize;
   const auto SubEmitSize = ConvertSubRegSize248(IROp);
-  LOGMAN_THROW_A_FMT(IROp->Size != IR::OpSize::i256Bit, "256-bit not wired up, though we could change that");
+  LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
   LOGMAN_THROW_A_FMT(CTX->HostFeatures.SupportsFRINTTS, "Need FRINTTS for Vector_FToISized");
 
   const auto Dst = GetVReg(Node);
   const auto Vector = GetVReg(Op->Vector);
 
-  if (ElementSize == IROp->Size) {
+  if (Is256Bit) {
+    // FRINT32/64 has no SVE form, so round each 128-bit half with AdvSIMD and recombine.
+    // Extract the upper half first so Dst == Vector is safe.
+    dup(ARMEmitter::SubRegSize::i128Bit, VTMP1.Z(), Vector.Z(), 1);
+    if (Op->IntSize == IR::OpSize::i64Bit) {
+      if (Op->HostRound) {
+        frint64x(SubEmitSize, Dst.Q(), Vector.Q());
+        frint64x(SubEmitSize, VTMP1.Q(), VTMP1.Q());
+      } else {
+        frint64z(SubEmitSize, Dst.Q(), Vector.Q());
+        frint64z(SubEmitSize, VTMP1.Q(), VTMP1.Q());
+      }
+    } else {
+      if (Op->HostRound) {
+        frint32x(SubEmitSize, Dst.Q(), Vector.Q());
+        frint32x(SubEmitSize, VTMP1.Q(), VTMP1.Q());
+      } else {
+        frint32z(SubEmitSize, Dst.Q(), Vector.Q());
+        frint32z(SubEmitSize, VTMP1.Q(), VTMP1.Q());
+      }
+    }
+    splice<ARMEmitter::OpType::Destructive>(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), PRED_TMP_16B, Dst.Z(), VTMP1.Z());
+  } else if (ElementSize == OpSize) {
 // See above
 #define ROUNDING_FN(name)                         \
   if (ElementSize == IR::OpSize::i32Bit) {        \
@@ -545,6 +576,20 @@ DEF_OP(Vector_FToISized) {
     }
 
 #undef ROUNDING_FN
+  } else if (OpSize == IR::OpSize::i64Bit) {
+    if (Op->IntSize == IR::OpSize::i64Bit) {
+      if (Op->HostRound) {
+        frint64x(SubEmitSize, Dst.D(), Vector.D());
+      } else {
+        frint64z(SubEmitSize, Dst.D(), Vector.D());
+      }
+    } else {
+      if (Op->HostRound) {
+        frint32x(SubEmitSize, Dst.D(), Vector.D());
+      } else {
+        frint32z(SubEmitSize, Dst.D(), Vector.D());
+      }
+    }
   } else {
     if (Op->IntSize == IR::OpSize::i64Bit) {
       if (Op->HostRound) {
@@ -573,8 +618,8 @@ DEF_OP(Vector_F64ToI32) {
 
   const auto Dst = GetVReg(Node);
   const auto Vector = GetVReg(Op->Vector);
-  if (HostSupportsSVE128 || HostSupportsSVE256) {
-    const auto Mask = Is256Bit ? PRED_TMP_32B.Merging() : PRED_TMP_16B.Merging();
+  if (HostSupportsSVE256 && Is256Bit) {
+    const auto Mask = PRED_TMP_32B.Merging();
     // First step is to round the f64 values to integrals (frint*)
     // Then convert to integers using fcvtzs.
     auto CVTReg = Dst.Z();

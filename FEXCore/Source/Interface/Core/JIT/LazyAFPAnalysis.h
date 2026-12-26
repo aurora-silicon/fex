@@ -65,6 +65,7 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_VBFCVTN2:
   case OP_VECTOR_F64TOI32:
   case OP_VECTOR_FTOF:
+  case OP_VECTOR_FTOFINTERLEAVED:
   case OP_VECTOR_FTOI:
   case OP_VECTOR_FTOISIZED:
   case OP_VECTOR_FTOZS:

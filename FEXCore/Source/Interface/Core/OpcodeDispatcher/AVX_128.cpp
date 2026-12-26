@@ -1251,14 +1251,30 @@ void OpDispatchBuilder::AVX128_Vector_CVT_Float_To_Int(OpcodeArgs, IR::OpSize Sr
   auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128BitSrc);
   RefPair Result {};
 
-  if (!Is128BitSrc && SrcElementSize == OpSize::i64Bit && CTX->HostFeatures.SupportsFRINTTS) {
-    // Both halves convert f64 -> i64 in [INT32_MIN, INT32_MAX] via frint32{x,z} + fcvtzs.
-    // Pack all four 32-bit lanes in one UZP1 instead of XTN + XTN + ZIP1.
-    Ref LowRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Src.Low, HostRoundingMode, OpSize::i32Bit);
-    Ref LowInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, LowRounded);
-    Ref HighRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Src.High, HostRoundingMode, OpSize::i32Bit);
-    Ref HighInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, HighRounded);
-    Result = AVX128_Zext(_VUnZip(OpSize::i128Bit, OpSize::i32Bit, LowInt, HighInt));
+  if (!Is128BitSrc && SrcElementSize == OpSize::i64Bit) {
+    if (CTX->HostFeatures.SupportsFRINTTS) {
+      // Both halves convert f64 -> i64 in [INT32_MIN, INT32_MAX] via frint32{x,z} + fcvtzs.
+      // Pack all four 32-bit lanes in one UZP1 instead of XTN + XTN + ZIP1.
+      Ref LowRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Src.Low, HostRoundingMode, OpSize::i32Bit);
+      Ref LowInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, LowRounded);
+      Ref HighRounded = _Vector_FToISized(OpSize::i128Bit, OpSize::i64Bit, Src.High, HostRoundingMode, OpSize::i32Bit);
+      Ref HighInt = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, HighRounded);
+      Result = AVX128_Zext(_VUnZip(OpSize::i128Bit, OpSize::i32Bit, LowInt, HighInt));
+    } else {
+      // Non-FRINTTS 256-bit f64 -> i32x4: narrow both halves in one SQXTN+SQXTN2 pair,
+      // pack both 64-bit comparison masks in one UZP1, and run a single 128-bit BSL.
+      Ref LowSrc = HostRoundingMode ? _Vector_FToI(OpSize::i128Bit, OpSize::i64Bit, Src.Low, RoundMode::Host) : Src.Low;
+      Ref HighSrc = HostRoundingMode ? _Vector_FToI(OpSize::i128Bit, OpSize::i64Bit, Src.High, RoundMode::Host) : Src.High;
+      Ref MaxI = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_CVTMAX_I32);
+      Ref MaxF = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_CVTMAX_F64_I32);
+      Ref LowInt64 = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, LowSrc);
+      Ref HighInt64 = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, HighSrc);
+      Ref Converted = _VSQXTNPair(OpSize::i128Bit, OpSize::i64Bit, LowInt64, HighInt64);
+      Ref CmpLow = _VFCMPGT(OpSize::i128Bit, OpSize::i64Bit, MaxF, LowSrc);
+      Ref CmpHigh = _VFCMPGT(OpSize::i128Bit, OpSize::i64Bit, MaxF, HighSrc);
+      Ref Cmp = _VUnZip(OpSize::i128Bit, OpSize::i32Bit, CmpLow, CmpHigh);
+      Result = AVX128_Zext(_VBSL(OpSize::i128Bit, Cmp, Converted, MaxI));
+    }
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
     return;
   }
@@ -2614,26 +2630,21 @@ void OpDispatchBuilder::AVX128_VCVTNEEBF162PS(OpcodeArgs, bool Even) {
 
   RefPair Result {};
 
-  auto Convert = [&](auto Src, bool Even) -> Ref {
-    // Even or odd elements of each 128-bit register is converted from bfloat16 to float32.
-    // For even, just left shift the elements.
-    if (Even) {
-      return _VShlI(OpSize::i128Bit, OpSize::i32Bit, Src, 16);
-    }
-
-    // For Odds, we just need to mask off the lower 16-bits of each 32-bit element.
-    // Easiest way to do this is with a right then left shift.
-    auto Tmp = _VUShrI(OpSize::i128Bit, OpSize::i32Bit, Src, 16);
-    return _VShlI(OpSize::i128Bit, OpSize::i32Bit, Tmp, 16);
-  };
-
-  Result.Low = Convert(Src.Low, Even);
-
-  if (Is128Bit) {
-    Result.High = LoadZeroVector(OpSize::i128Bit);
+  if (Even) {
+    // Even elements: left shift each 32-bit lane by 16.
+    Result.Low = _VShlI(OpSize::i128Bit, OpSize::i32Bit, Src.Low, 16);
+    Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : _VShlI(OpSize::i128Bit, OpSize::i32Bit, Src.High, 16);
+  } else if (CTX->HostFeatures.SupportsSVE128()) {
+    // Odd elements on SVE128: mask off lower 16 bits in one immediate AND.
+    Result.Low = _VAndImm(OpSize::i128Bit, OpSize::i32Bit, Src.Low, 0xFFFF'0000U);
+    Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : _VAndImm(OpSize::i128Bit, OpSize::i32Bit, Src.High, 0xFFFF'0000U);
   } else {
-    Result.High = Convert(Src.High, Even);
+    // Odd elements on AdvSIMD: share one movi mask across both halves and AND in parallel with loads.
+    Ref Mask = _VectorImm(OpSize::i128Bit, OpSize::i64Bit, 0b1100'1100, 0, true);
+    Result.Low = _VAnd(OpSize::i128Bit, Src.Low, Mask);
+    Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : _VAnd(OpSize::i128Bit, Src.High, Mask);
   }
+
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
@@ -2645,23 +2656,22 @@ void OpDispatchBuilder::AVX128_VCVTNEEPH2PS(OpcodeArgs, bool Even) {
 
   RefPair Result {};
 
-  auto Convert = [&](auto Src, bool Even) -> Ref {
-    // Transpose even or odd elements and then fcvtl.
-    if (Even) {
-      Src = _VUnZip(OpSize::i128Bit, OpSize::i16Bit, Src, Src);
-    } else {
-      Src = _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src, Src);
-    }
-    return _Vector_FToF(OpSize::i128Bit, OpSize::i32Bit, Src, OpSize::i16Bit);
-  };
-
-  Result.Low = Convert(Src.Low, Even);
-
-  if (Is128Bit) {
+  if (CTX->HostFeatures.SupportsSVE128()) {
+    Result.Low = _Vector_FToFInterleaved(OpSize::i128Bit, OpSize::i32Bit, Src.Low, OpSize::i16Bit, !Even);
+    Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) :
+                             _Vector_FToFInterleaved(OpSize::i128Bit, OpSize::i32Bit, Src.High, OpSize::i16Bit, !Even);
+  } else if (Is128Bit) {
+    Ref Packed = Even ? _VUnZip(OpSize::i128Bit, OpSize::i16Bit, Src.Low, Src.Low) : _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src.Low, Src.Low);
+    Result.Low = _Vector_FToF(OpSize::i128Bit, OpSize::i32Bit, Packed, OpSize::i16Bit);
     Result.High = LoadZeroVector(OpSize::i128Bit);
   } else {
-    Result.High = Convert(Src.High, Even);
+    // Pack even or odd halfwords from both 128-bit halves into one register, then widen both halves in parallel.
+    Ref Packed =
+      Even ? _VUnZip(OpSize::i128Bit, OpSize::i16Bit, Src.Low, Src.High) : _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src.Low, Src.High);
+    Result.High = _VFCVTL2(OpSize::i128Bit, OpSize::i16Bit, Packed);
+    Result.Low = _Vector_FToF(OpSize::i128Bit, OpSize::i32Bit, Packed, OpSize::i16Bit);
   }
+
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
