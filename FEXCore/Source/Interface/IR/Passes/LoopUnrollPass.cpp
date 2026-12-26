@@ -19,6 +19,7 @@ $end_info$
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -44,10 +45,15 @@ namespace {
   constexpr uint32_t MaxUnrolledLoopsPerFunction = 8;
   constexpr uint32_t MaxEffectiveBodyOps = 40;
   constexpr uint32_t MaxRawBodyOps = 96;
+  constexpr uint32_t MaxTotalRawBodyOps = 160;
   constexpr uint32_t MaxGuestOpcodes = 16;
   constexpr uint32_t MaxUnroll4EffectiveBodyOps = 16;
   constexpr uint32_t MaxUnroll4RawBodyOps = 44;
   constexpr uint32_t MaxUnroll4GuestOpcodes = 8;
+  constexpr uint32_t MaxUnroll2EffectiveBodyOps = 32;
+  constexpr uint32_t MaxUnroll2RawBodyOps = 72;
+  constexpr uint32_t MaxUnroll2GuestOpcodes = 14;
+  constexpr size_t MaxFoldableBodyNodes = 128;
   constexpr uint64_t MaxStep = 1ULL << 28; // Guarantees 4 * Step never overflows signed 32-bit.
 
   constexpr uint32_t NumGuestGPRs = 16;
@@ -508,6 +514,16 @@ namespace {
     }
   }
 
+  bool IsLazyFlagOverheadOp(IROps Op) {
+    switch (Op) {
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_STOREAPFLG:
+    case OP_INVALIDATEFLAGS: return true;
+    default: return false;
+    }
+  }
+
   bool IsMetadataOrFlagOverheadOp(IROps Op) {
     switch (Op) {
     case OP_GUESTOPCODE:
@@ -528,18 +544,81 @@ namespace {
     }
   }
 
-  bool IsAvxHighContextOp(const IROp_Header* IROp) {
-    constexpr uint32_t AvxHighBegin = offsetof(Core::CPUState, avx_high);
-    constexpr uint32_t AvxHighEnd = AvxHighBegin + sizeof(Core::CPUState::avx_high);
-    if (IROp->Op == OP_LOADCONTEXT) {
-      const uint32_t Off = IROp->C<IROp_LoadContext>()->Offset;
-      const uint32_t End = Off + IR::OpSizeToSize(IROp->Size);
-      return Off >= AvxHighBegin && End <= AvxHighEnd;
+  bool IsZeroValueNode(const IRListView& IR, OrderedNodeWrapper W) {
+    if (W.IsImmediate() || !W.ID().IsValid()) {
+      return false;
     }
-    if (IROp->Op == OP_STORECONTEXT) {
-      const uint32_t Off = IROp->C<IROp_StoreContext>()->Offset;
-      const uint32_t End = Off + IR::OpSizeToSize(IROp->Size);
-      return Off >= AvxHighBegin && End <= AvxHighEnd;
+    const auto* H = IR.GetOp<IROp_Header>(W);
+    switch (H->Op) {
+    case OP_LOADNAMEDVECTORCONSTANT: return H->C<IROp_LoadNamedVectorConstant>()->Constant == IR::NamedVectorConstant::NAMED_VECTOR_ZERO;
+    case OP_VECTORIMM: return H->C<IROp_VectorImm>()->Immediate == 0;
+    case OP_INLINECONSTANT: return H->C<IROp_InlineConstant>()->Constant == 0;
+    case OP_CONSTANT: return H->C<IROp_Constant>()->Constant == 0;
+    default: return false;
+    }
+  }
+
+  uint16_t GetAvxHighSlotsMask(const IRListView& IR, const IROp_Header* IROp, bool& OutIsZeroStore) {
+    constexpr uint32_t AvxHighBegin = offsetof(Core::CPUState, avx_high);
+    constexpr uint32_t AvxHighSlotSize = sizeof(Core::CPUState::avx_high[0]);
+    constexpr uint32_t AvxHighEnd = AvxHighBegin + sizeof(Core::CPUState::avx_high);
+    static_assert(AvxHighSlotSize == 16 && sizeof(Core::CPUState::avx_high) / AvxHighSlotSize == 16);
+
+    OutIsZeroStore = false;
+    uint32_t Off = 0;
+    uint32_t ByteSize = 0;
+    if (IROp->Op == OP_LOADCONTEXT) {
+      Off = IROp->C<IROp_LoadContext>()->Offset;
+      ByteSize = IR::OpSizeToSize(IROp->Size);
+    } else if (IROp->Op == OP_STORECONTEXT) {
+      const auto* Store = IROp->C<IROp_StoreContext>();
+      Off = Store->Offset;
+      ByteSize = IR::OpSizeToSize(IROp->Size);
+      OutIsZeroStore = IsZeroValueNode(IR, Store->Value);
+    } else if (IROp->Op == OP_STORECONTEXTPAIR) {
+      const auto* Store = IROp->C<IROp_StoreContextPair>();
+      Off = Store->Offset;
+      ByteSize = IR::OpSizeToSize(IROp->Size) * 2U;
+      OutIsZeroStore = IsZeroValueNode(IR, Store->Value1) && IsZeroValueNode(IR, Store->Value2);
+    } else {
+      return 0;
+    }
+
+    if (ByteSize == 0 || Off < AvxHighBegin || Off + ByteSize > AvxHighEnd) {
+      return 0;
+    }
+    const uint32_t FirstSlot = (Off - AvxHighBegin) / AvxHighSlotSize;
+    const uint32_t LastSlot = (Off + ByteSize - 1U - AvxHighBegin) / AvxHighSlotSize;
+    uint16_t Mask = 0;
+    for (uint32_t S = FirstSlot; S <= LastSlot; ++S) {
+      Mask |= static_cast<uint16_t>(1U << S);
+    }
+    return Mask;
+  }
+
+  bool IsMemoryBodyOp(IROps Op) {
+    switch (Op) {
+    case OP_LOADMEM:
+    case OP_LOADMEMSIGNED:
+    case OP_LOADMEMTSO:
+    case OP_LOADMEMPAIR:
+    case OP_STOREMEM:
+    case OP_STOREMEMTSO:
+    case OP_STOREMEMPAIR:
+    case OP_VBROADCASTFROMMEM: return true;
+    default: return false;
+    }
+  }
+
+  bool IsVectorOrFPBodyOp(Ref Node, const IROp_Header* IROp) {
+    if (IR::GetRegClass(IROp->Op) == RegClass::FPR || IROp->Op == OP_FCMP) {
+      return true;
+    }
+    if (IROp->Op == OP_LOADREGISTER && IROp->C<IROp_LoadRegister>()->Class == RegClass::FPR) {
+      return true;
+    }
+    if (IROp->Op == OP_STOREREGISTER && PhysicalRegister(Node).AsRegClass() == RegClass::FPRFixed) {
+      return true;
     }
     return false;
   }
@@ -588,6 +667,7 @@ namespace {
     bool ReadByBody = false;
     bool IsCountUp = false;
     OpSize UpdWidth = OpSize::iInvalid;
+    OpSize LoadSize = OpSize::iInvalid;
     OpSize StoreSize = OpSize::iInvalid;
     uint8_t StoreRegRaw = 0;
     uint64_t Step = 0;
@@ -603,7 +683,8 @@ namespace {
     uint32_t UnrollFactor = 2;
 
     OpSize Width = OpSize::iInvalid;
-    OpSize GPRLoadSize = OpSize::iInvalid;
+    OpSize IVLoadSize = OpSize::iInvalid;
+    OpSize BoundLoadSize = OpSize::iInvalid;
     uint8_t IVReg = 0;
     bool IsCountUp = false;
     bool IsPreUpdateCmp = false;
@@ -780,12 +861,21 @@ namespace {
     std::array<uint32_t, NumGuestGPRs> GPRWriteCount {};
     std::array<OrderedNodeWrapper, NumGuestGPRs> GPRStoreVal;
     std::array<Ref, NumGuestGPRs> GPRStoreNode {};
-    OpSize ObservedGPRSize = OpSize::iInvalid;
+    std::array<OpSize, NumGuestGPRs> GPRRegLoadSize {};
+    GPRRegLoadSize.fill(OpSize::iInvalid);
+    std::array<bool, NumGuestGPRs> GPRRegSizeConflict {};
+    std::array<OpSize, NumGuestGPRs> GPRStoreSize {};
+    GPRStoreSize.fill(OpSize::iInvalid);
+    bool SawAnyGPR = false;
 
     uint32_t RawOpCount = 0;
     uint32_t AvxHighCtxOpCount = 0;
+    uint32_t LazyFlagOpCount = 0;
+    uint16_t ActiveAvxHighSlotsMask = 0;
     uint32_t EffectiveOpCount = 0;
     uint32_t GuestOpcodeCount = 0;
+    bool HasMemOp = false;
+    bool HasVectorOrFPOp = false;
     bool BodyHasCanFault = false;
     uint64_t LastGuestEntryOffset = std::numeric_limits<uint64_t>::max();
 
@@ -793,7 +883,7 @@ namespace {
     ++It; // Skip BeginBlock.
     for (; It != CodeIt; ++It) {
       auto [Node, Header] = It();
-      if (++RawOpCount > MaxRawBodyOps) {
+      if (++RawOpCount > MaxTotalRawBodyOps) {
         return false;
       }
 
@@ -805,6 +895,19 @@ namespace {
         BodyHasCanFault = true;
       }
 
+      if (IsMemoryBodyOp(Header->Op)) {
+        HasMemOp = true;
+      }
+      if (IsVectorOrFPBodyOp(Node, Header)) {
+        HasVectorOrFPOp = true;
+      }
+
+      if (IsLazyFlagOverheadOp(Header->Op)) {
+        ++LazyFlagOpCount;
+      }
+
+      bool IsZeroAvxHighStore = false;
+      const uint16_t AvxHighMask = GetAvxHighSlotsMask(CurrentIR, Header, IsZeroAvxHighStore);
       if (Header->Op == OP_GUESTOPCODE) {
         const uint64_t GuestOff = static_cast<uint64_t>(Header->C<IROp_GuestOpcode>()->GuestEntryOffset);
         if (GuestOff != LastGuestEntryOffset) {
@@ -813,13 +916,21 @@ namespace {
             return false;
           }
         }
-      } else if (IsAvxHighContextOp(Header)) {
+      } else if (AvxHighMask != 0) {
         // AVXHighPromotion eliminates avx_high context loads/stores across the loop.
         ++AvxHighCtxOpCount;
+        HasVectorOrFPOp = true;
+        if (!IsZeroAvxHighStore) {
+          ActiveAvxHighSlotsMask |= AvxHighMask;
+        }
       } else if (!IsMetadataOrFlagOverheadOp(Header->Op)) {
         if (++EffectiveOpCount > MaxEffectiveBodyOps) {
           return false;
         }
+      }
+
+      if (RawOpCount - AvxHighCtxOpCount > MaxRawBodyOps) {
+        return false;
       }
 
       // Verify all SSA arguments are block-local or globally pooled constants before any IR mutation.
@@ -854,15 +965,17 @@ namespace {
           if (Load->Header.Size != OpSize::i32Bit && Load->Header.Size != OpSize::i64Bit) {
             return false;
           }
-          if (ObservedGPRSize == OpSize::iInvalid) {
-            ObservedGPRSize = Load->Header.Size;
-          } else if (ObservedGPRSize != Load->Header.Size) {
-            return false;
+          SawAnyGPR = true;
+          const uint8_t Reg = static_cast<uint8_t>(Load->Reg);
+          if (GPRRegLoadSize[Reg] == OpSize::iInvalid) {
+            GPRRegLoadSize[Reg] = Load->Header.Size;
+          } else if (GPRRegLoadSize[Reg] != Load->Header.Size) {
+            GPRRegSizeConflict[Reg] = true;
           }
-          if (GPRWriteCount[Load->Reg] == 0) {
-            Origins[NodeIDVal] = {NodeOriginKind::PreUpdateGPR, static_cast<uint8_t>(Load->Reg)};
-          } else if (GPRWriteCount[Load->Reg] == 1) {
-            Origins[NodeIDVal] = {NodeOriginKind::PostUpdateGPR, static_cast<uint8_t>(Load->Reg)};
+          if (GPRWriteCount[Reg] == 0) {
+            Origins[NodeIDVal] = {NodeOriginKind::PreUpdateGPR, Reg};
+          } else if (GPRWriteCount[Reg] == 1) {
+            Origins[NodeIDVal] = {NodeOriginKind::PostUpdateGPR, Reg};
           }
         }
       } else if (Header->Op == OP_STOREREGISTER) {
@@ -871,16 +984,13 @@ namespace {
           if (Header->Size != OpSize::i32Bit && Header->Size != OpSize::i64Bit) {
             return false;
           }
-          if (ObservedGPRSize == OpSize::iInvalid) {
-            ObservedGPRSize = Header->Size;
-          } else if (ObservedGPRSize != Header->Size) {
-            return false;
-          }
+          SawAnyGPR = true;
           const uint8_t Reg = PhyReg.Reg;
           ++GPRWriteCount[Reg];
           if (GPRWriteCount[Reg] == 1) {
             GPRStoreVal[Reg] = Header->C<IROp_StoreRegister>()->Value;
             GPRStoreNode[Reg] = Node;
+            GPRStoreSize[Reg] = Header->Size;
           }
         }
       }
@@ -888,7 +998,7 @@ namespace {
       BodyNodes.push_back(Node);
     }
 
-    if (BodyNodes.empty() || ObservedGPRSize == OpSize::iInvalid) {
+    if (BodyNodes.empty() || !SawAnyGPR) {
       return false;
     }
 
@@ -1050,16 +1160,25 @@ namespace {
     }
 
     // 2. Profitability & unroll-factor tiering:
-    // - Tiny loops (<= 16 effective ops, <= 44 raw ops, <= 8 guest opcodes) are eligible for 4x
-    //   unrolling, which eliminates 3/4 taken branches, 3/4 backedge compares, and 3/4 lazy
-    //   PF/AF updates (plus 100% of live flag-preservation fixups inside Unrolled).
-    // - Medium loops (up to 40 effective ops / 96 raw ops / 16 guest opcodes) unroll 2x only when
-    //   exiting Unrolled exclusively to Epilogue lets RFCE eliminate live partial-flag or
-    //   un-sinkable carry-fixup ops (e.g. dec/inc CF rmif) that remain live in the single-block loop.
-    const bool IsTinyBody = (EffectiveOpCount <= MaxUnroll4EffectiveBodyOps && (RawOpCount - AvxHighCtxOpCount) <= MaxUnroll4RawBodyOps &&
+    // - Tier 1 (Tiny, 4x): <= 16 effective ops, <= 44 non-avx_high raw ops, <= 8 guest opcodes.
+    //   Eliminates 3/4 taken branches, backedge compares, and lazy PF/AF updates.
+    // - Tier 2 (Medium/AVX2 with memory or FP/SIMD work, 2x): <= 32 effective ops, <= 72
+    //   non-avx_high raw ops, <= 14 guest opcodes, and <= MaxPinnedFPRs distinct non-zero YMM
+    //   upper halves. Unrolls 2x even when MainFixups == 0 (e.g. modern add/sub+cmp+jcc SSE/AVX2
+    //   and scalar memory loops) to halve branch/compare overhead and unlock 2x cross-iteration
+    //   ILP/MLP and load/store pairing without register-pressure spills or I-cache bloat.
+    // - Tier 3 (Larger/pure-GPR medium, 2x): up to 40 effective / 96 non-avx_high raw / 16 guest
+    //   opcodes, unrolling 2x only when exiting Unrolled exclusively to Epilogue lets RFCE
+    //   eliminate live partial-flag or un-sinkable carry-fixup ops (e.g. dec/inc CF rmif).
+    const uint32_t NonAvxRawOpCount = RawOpCount - AvxHighCtxOpCount;
+    const uint32_t MediumRawOpCount = NonAvxRawOpCount - LazyFlagOpCount;
+    const bool IsTinyBody = (EffectiveOpCount <= MaxUnroll4EffectiveBodyOps && NonAvxRawOpCount <= MaxUnroll4RawBodyOps &&
                              GuestOpcodeCount <= MaxUnroll4GuestOpcodes);
+    const bool IsMediumUnroll2Body = (!IsTinyBody && EffectiveOpCount <= MaxUnroll2EffectiveBodyOps && MediumRawOpCount <= MaxUnroll2RawBodyOps &&
+                                      GuestOpcodeCount <= MaxUnroll2GuestOpcodes && (HasMemOp || HasVectorOrFPOp) &&
+                                      static_cast<uint32_t>(std::popcount(ActiveAvxHighSlotsMask)) <= MaxPinnedFPRs);
 
-    if (!IsTinyBody) {
+    if (!IsTinyBody && !IsMediumUnroll2Body) {
       const unsigned LiveOutOnExit = ComputeExitLiveIn(CurrentIR, ExitBlockNode, APFLG);
       uint32_t MainFixups = 0;
       const unsigned LoopLiveIn = ComputeLoopFixedPoint(LiveOutOnExit, MainFixups);
@@ -1077,7 +1196,18 @@ namespace {
       }
     }
 
-    // Peel trivial Copy and width-32 zero-extract Bfe wrappers.
+    auto GetOrigin = [&](Ref Node) -> NodeOrigin {
+      if (!Node) {
+        return {};
+      }
+      const uint32_t ID = CurrentIR.GetID(Node).Value;
+      if (ID < SSACount && OriginGen[ID] == CurrentOriginGen) {
+        return Origins[ID];
+      }
+      return {};
+    };
+
+    // Peel trivial Copy, width-32 zero-extract Bfe, and single-write PostUpdateGPR copies.
     auto PeelNode = [&](OrderedNodeWrapper W, OpSize TargetWidth) -> Ref {
       if (W.IsImmediate() || !W.ID().IsValid()) {
         return nullptr;
@@ -1100,23 +1230,44 @@ namespace {
             continue;
           }
         }
+        if (H->Op == OP_LOADREGISTER) {
+          const NodeOrigin Orig = GetOrigin(Cur);
+          if (Orig.Kind == NodeOriginKind::PostUpdateGPR && Orig.Reg < NumGuestGPRs && GPRWriteCount[Orig.Reg] == 1) {
+            const OpSize StoreSz = GPRStoreSize[Orig.Reg];
+            const bool WidthSafe = (TargetWidth == OpSize::i32Bit) ? (H->Size == OpSize::i32Bit || H->Size == OpSize::i64Bit) :
+                                   (TargetWidth == OpSize::i64Bit) ? (H->Size == OpSize::i64Bit && StoreSz == OpSize::i64Bit) :
+                                                                     (H->Size == StoreSz);
+            const OrderedNodeWrapper Stored = GPRStoreVal[Orig.Reg];
+            if (WidthSafe && !Stored.IsImmediate() && Stored.ID().IsValid()) {
+              Cur = CurrentIR.GetNode(Stored);
+              continue;
+            }
+          }
+        }
         break;
       }
       return Cur;
     };
 
-    auto GetOrigin = [&](Ref Node) -> NodeOrigin {
-      if (!Node) {
-        return {};
+    auto ResolveGPRLoadSize = [&](uint8_t Reg, OpSize RequiredWidth, OpSize& OutSize) -> bool {
+      if (Reg >= NumGuestGPRs || GPRRegSizeConflict[Reg]) {
+        return false;
       }
-      const uint32_t ID = CurrentIR.GetID(Node).Value;
-      if (ID < SSACount && OriginGen[ID] == CurrentOriginGen) {
-        return Origins[ID];
+      OpSize S = GPRRegLoadSize[Reg];
+      if (S == OpSize::iInvalid) {
+        S = GPRStoreSize[Reg];
       }
-      return {};
+      if (S != OpSize::i32Bit && S != OpSize::i64Bit) {
+        return false;
+      }
+      if (S == OpSize::i32Bit && RequiredWidth == OpSize::i64Bit) {
+        return false;
+      }
+      OutSize = S;
+      return true;
     };
 
-    // Match an induction variable written once as IV = Add/Sub(OldIV, ConstStep).
+    // Match an induction variable written once as IV = Add/Sub/AddShift/SubShift(OldIV, ConstStep).
     struct IVMatch {
       uint8_t Reg = 0;
       Ref UpdateNode = nullptr;
@@ -1137,7 +1288,9 @@ namespace {
       const auto* UpdHdr = CurrentIR.GetOp<IROp_Header>(UpdateNode);
       const bool IsAdd = (UpdHdr->Op == OP_ADD || UpdHdr->Op == OP_ADDWITHFLAGS);
       const bool IsSub = (UpdHdr->Op == OP_SUB || UpdHdr->Op == OP_SUBWITHFLAGS);
-      if (!IsAdd && !IsSub) {
+      const bool IsAddShift = (UpdHdr->Op == OP_ADDSHIFT);
+      const bool IsSubShift = (UpdHdr->Op == OP_SUBSHIFT);
+      if (!IsAdd && !IsSub && !IsAddShift && !IsSubShift) {
         return false;
       }
 
@@ -1154,13 +1307,24 @@ namespace {
         }
       }
       const OpSize EffectiveWidth = (ExpectedWidth != OpSize::iInvalid) ? ExpectedWidth : UpdWidth;
+      if (GPRStoreSize[Reg] == OpSize::i32Bit && EffectiveWidth == OpSize::i64Bit) {
+        return false;
+      }
 
       const OrderedNodeWrapper Src1W = UpdHdr->Args[0];
       const OrderedNodeWrapper Src2W = UpdHdr->Args[1];
 
       uint64_t ConstRaw = 0;
       Ref BaseNode = nullptr;
-      if (TryGetConstant(CurrentIR, Src2W, ConstRaw)) {
+      if (IsAddShift || IsSubShift) {
+        const ShiftType Shift = IsAddShift ? UpdHdr->C<IROp_AddShift>()->Shift : UpdHdr->C<IROp_SubShift>()->Shift;
+        const uint8_t ShiftAmt = IsAddShift ? UpdHdr->C<IROp_AddShift>()->ShiftAmount : UpdHdr->C<IROp_SubShift>()->ShiftAmount;
+        if (Shift != ShiftType::LSL || ShiftAmt >= IR::OpSizeAsBits(UpdWidth) || !TryGetConstant(CurrentIR, Src2W, ConstRaw)) {
+          return false;
+        }
+        ConstRaw = MaskToWidth(ConstRaw << ShiftAmt, UpdWidth);
+        BaseNode = PeelNode(Src1W, EffectiveWidth);
+      } else if (TryGetConstant(CurrentIR, Src2W, ConstRaw)) {
         BaseNode = PeelNode(Src1W, EffectiveWidth);
       } else if (IsAdd && TryGetConstant(CurrentIR, Src1W, ConstRaw)) {
         BaseNode = PeelNode(Src2W, EffectiveWidth);
@@ -1184,7 +1348,7 @@ namespace {
       const uint64_t NegSignedConst = 0ULL - static_cast<uint64_t>(SignedConst);
       bool IsCountUp = false;
       uint64_t Step = 0;
-      if (IsAdd) {
+      if (IsAdd || IsAddShift) {
         if (SignedConst >= 1 && static_cast<uint64_t>(SignedConst) <= MaxStep) {
           IsCountUp = true;
           Step = static_cast<uint64_t>(SignedConst);
@@ -1230,10 +1394,12 @@ namespace {
         return TryMatchIVForReg(Orig.Reg, ExpectedWidth, Match);
       }
 
-      // Case 2: Value is directly the SSA update node stored to some GPR R.
+      // Case 2: Value is directly the SSA update node stored to some GPR R (possibly via a single copy).
       for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
         if (GPRWriteCount[Reg] == 1 && PeelNode(GPRStoreVal[Reg], ExpectedWidth) == Val) {
-          return TryMatchIVForReg(Reg, ExpectedWidth, Match);
+          if (TryMatchIVForReg(Reg, ExpectedWidth, Match)) {
+            return true;
+          }
         }
       }
       return false;
@@ -1368,11 +1534,8 @@ namespace {
       bool MatchedAsIVUpdate = false;
       if (ProdHdr->Op == OP_SUBWITHFLAGS || ProdHdr->Op == OP_ADDWITHFLAGS) {
         for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
-          if (GPRWriteCount[Reg] == 1 && PeelNode(GPRStoreVal[Reg], CmpWidth) == FlagProdNode) {
+          if (GPRWriteCount[Reg] == 1 && PeelNode(GPRStoreVal[Reg], CmpWidth) == FlagProdNode && TryMatchIVForReg(Reg, CmpWidth, IV)) {
             MatchedAsIVUpdate = true;
-            if (!TryMatchIVForReg(Reg, CmpWidth, IV)) {
-              return false;
-            }
             if (BackedgeCond == CondClass::NEQ) {
               RelCond = CondClass::NEQ;
             } else if (!IV.IsCountUp) {
@@ -1534,6 +1697,15 @@ namespace {
       return false;
     }
 
+    OpSize IVLoadSize = OpSize::iInvalid;
+    if (!ResolveGPRLoadSize(IV.Reg, IV.Width, IVLoadSize)) {
+      return false;
+    }
+    OpSize BoundLoadSize = IVLoadSize;
+    if (!BoundIsConst && !ResolveGPRLoadSize(BoundReg, IV.Width, BoundLoadSize)) {
+      return false;
+    }
+
     uint32_t SelectedFactor = IsTinyBody ? 4U : 2U;
 
     Out = {
@@ -1542,7 +1714,8 @@ namespace {
       .GuestEntryOffset = BlockOp->GuestEntryOffset,
       .UnrollFactor = SelectedFactor,
       .Width = IV.Width,
-      .GPRLoadSize = ObservedGPRSize,
+      .IVLoadSize = IVLoadSize,
+      .BoundLoadSize = BoundLoadSize,
       .IVReg = IV.Reg,
       .IsCountUp = IV.IsCountUp,
       .IsPreUpdateCmp = IsPreUpdateCmp,
@@ -1567,7 +1740,7 @@ namespace {
         if (!ComputeConstantRelationalLimit(Out, 2U)) {
           return false;
         }
-        if (!Out.UseAddNZCVForNegLimit && !ARMEmitter::IsImmAddSub(MaskToWidth(Out.ConstLimit, Out.Width))) {
+        if (!IsMediumUnroll2Body && !Out.UseAddNZCVForNegLimit && !ARMEmitter::IsImmAddSub(MaskToWidth(Out.ConstLimit, Out.Width))) {
           return false;
         }
       }
@@ -1580,14 +1753,14 @@ namespace {
     // on synchronous traps cannot fire, so linear IVs whose update flags are dead inside Unrolled
     // can fold K sequential updates into a single final `R +/- K*Step` (and emit parallel
     // `R_j = R_0 +/- j*Step` from the unmodified SRA register if read by live body ops).
-    if (!BodyHasCanFault && BodyNodes.size() <= 128) {
+    if (!BodyHasCanFault && BodyNodes.size() <= MaxFoldableBodyNodes) {
       if (++CurrentNeededGen == 0) {
         std::fill(NeededGen.begin(), NeededGen.end(), 0);
         CurrentNeededGen = 1;
       }
 
       std::array<uint64_t, 2> DeadMask {};
-      std::array<unsigned, MaxRawBodyOps> FlagsLiveAfter {};
+      std::array<unsigned, MaxFoldableBodyNodes> FlagsLiveAfter {};
       auto SetDeadBit = [&](size_t Idx) {
         DeadMask[Idx >> 6] |= (1ULL << (Idx & 63));
       };
@@ -1670,6 +1843,13 @@ namespace {
         // Require the update's non-constant base operand to directly be a PreUpdate LoadRegister(Reg)
         // so omitting UpdateNode never leaves orphaned intermediate wrappers.
         const auto* UpdHdr = CurrentIR.GetOp<IROp_Header>(RegIV.UpdateNode);
+        if (UpdHdr->Op != OP_ADD && UpdHdr->Op != OP_ADDWITHFLAGS && UpdHdr->Op != OP_SUB && UpdHdr->Op != OP_SUBWITHFLAGS) {
+          continue;
+        }
+        OpSize FoldLoadSize = OpSize::iInvalid;
+        if (!ResolveGPRLoadSize(Reg, EffectiveUpdWidth, FoldLoadSize)) {
+          continue;
+        }
         uint64_t DummyC = 0;
         OrderedNodeWrapper RawBaseW = TryGetConstant(CurrentIR, UpdHdr->Args[1], DummyC) ? UpdHdr->Args[0] : UpdHdr->Args[1];
         if (RawBaseW.IsImmediate() || !RawBaseW.ID().IsValid()) {
@@ -1757,6 +1937,7 @@ namespace {
           .ReadByBody = ReadByBody,
           .IsCountUp = RegIV.IsCountUp,
           .UpdWidth = EffectiveUpdWidth,
+          .LoadSize = FoldLoadSize,
           .StoreSize = CurrentIR.GetOp<IROp_Header>(GPRStoreNode[Reg])->Size,
           .StoreRegRaw = GPRStoreNode[Reg]->Reg,
           .Step = RegIV.Step,
@@ -1896,7 +2077,7 @@ namespace {
       IREmit->_CondJump(IREmit->Invalid(), IREmit->Invalid(), TrueTarget, FalseTarget, FinalCond, Cand.Width, true);
     };
 
-    Ref IV = IREmit->_LoadRegister(Cand.IVReg, RegClass::GPR, Cand.GPRLoadSize).Node;
+    Ref IV = IREmit->_LoadRegister(Cand.IVReg, RegClass::GPR, Cand.IVLoadSize).Node;
 
     if (Cand.RelCond == CondClass::NEQ) {
       // All GuardClobberFlags are killed before live read, and StepN <= 4 * MaxStep < 2^32.
@@ -1926,7 +2107,7 @@ namespace {
         if (Cand.BoundIsConst) {
           Dist = EmitConstMinusVal(IREmit, Cand.Width, Cand.BoundConst, IV);
         } else {
-          Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.GPRLoadSize).Node;
+          Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.BoundLoadSize).Node;
           Bound->AddUse();
           IV->AddUse();
           Dist = IREmit->_Sub(Cand.Width, IREmit->WrapNode(Bound), IREmit->WrapNode(IV)).Node;
@@ -1935,7 +2116,7 @@ namespace {
         if (Cand.BoundIsConst) {
           Dist = EmitValMinusConst(IREmit, Cand.Width, IV, Cand.BoundConst);
         } else {
-          Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.GPRLoadSize).Node;
+          Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.BoundLoadSize).Node;
           IV->AddUse();
           Bound->AddUse();
           Dist = IREmit->_Sub(Cand.Width, IREmit->WrapNode(IV), IREmit->WrapNode(Bound)).Node;
@@ -1964,7 +2145,7 @@ namespace {
     // - Inside Unrolled (!IsGuard), emit pure `Limit = Bound -/+ StepN; SubNZCV(IV, Limit); b.cc`
     //   so LoopInvariantHoist hoists Limit into Unrolled's fallthrough preheader and turns the hot
     //   backedge into a 2-instruction macro-fused `cmp + b.cc` (zero serial `subs -> ccmp`).
-    Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.GPRLoadSize).Node;
+    Ref Bound = IREmit->_LoadRegister(Cand.BoundReg, RegClass::GPR, Cand.BoundLoadSize).Node;
     if (!IsGuard) {
       Ref StepNode = ARMEmitter::IsImmAddSub(StepN) ? IREmit->_InlineConstant(StepN).Node : IREmit->_Constant(StepN).Node;
       Bound->AddUse();
@@ -2124,7 +2305,7 @@ namespace {
     if (Cand.AnyFoldedIV) {
       for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
         if (Cand.FoldedIVs[Reg].Active && Cand.FoldedIVs[Reg].ReadByBody) {
-          BaseFoldedIV[Reg] = IREmit->_LoadRegister(Reg, RegClass::GPR, Cand.GPRLoadSize).Node;
+          BaseFoldedIV[Reg] = IREmit->_LoadRegister(Reg, RegClass::GPR, Cand.FoldedIVs[Reg].LoadSize).Node;
         }
       }
     }
@@ -2234,7 +2415,7 @@ namespace {
         if (!Info.Active) {
           continue;
         }
-        Ref BaseR = Info.ReadByBody ? BaseFoldedIV[Reg] : IREmit->_LoadRegister(Reg, RegClass::GPR, Cand.GPRLoadSize).Node;
+        Ref BaseR = Info.ReadByBody ? BaseFoldedIV[Reg] : IREmit->_LoadRegister(Reg, RegClass::GPR, Info.LoadSize).Node;
         const uint64_t FinalDelta = Info.Step * static_cast<uint64_t>(Cand.UnrollFactor);
         Ref StepNode = ARMEmitter::IsImmAddSub(FinalDelta) ? IREmit->_InlineConstant(FinalDelta).Node : IREmit->_Constant(FinalDelta).Node;
         BaseR->AddUse();
