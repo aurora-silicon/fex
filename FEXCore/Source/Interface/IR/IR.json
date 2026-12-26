@@ -713,6 +713,23 @@
           "$VectorIndexElementSize == OpSize::i32Bit || $VectorIndexElementSize == OpSize::i64Bit"
         ]
       },
+      "FPR:$Value1, FPR:$Value2 = VLoadVectorGatherMaskedPair OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Incoming1, FPR:$Incoming2, FPR:$Mask1, FPR:$Mask2, GPR:$AddrBase, FPR:$VectorIndexLow, FPR:$VectorIndexHigh, OpSize:$VectorIndexElementSize, u8:$OffsetScale, OpSize:$AddrSize, i1:$MaskAllOnes": {
+        "CanFault": true,
+        "HasSideEffects": true,
+        "Desc": [
+          "Does a 256-bit paired masked gather (two 128-bit halves) for non-SVE hosts",
+          "similar to 256-bit VPGATHER*/VGATHER* where the upper bit of each element",
+          "determines whether or not that element will be loaded from memory.",
+          "MaskAllOnes is set when every mask element in both halves is provably all ones."
+        ],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize",
+        "EmitValidation": [
+          "RegisterSize == OpSize::i128Bit",
+          "ElementSize == OpSize::i32Bit || ElementSize == OpSize::i64Bit",
+          "$VectorIndexElementSize == OpSize::i32Bit || $VectorIndexElementSize == OpSize::i64Bit"
+        ]
+      },
       "FPR = VLoadVectorGatherMaskedQPS OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Incoming, FPR:$MaskReg, GPR:$AddrBase, FPR:$VectorIndexLow, FPR:$VectorIndexHigh, u8:$OffsetScale, OpSize:$AddrSize, i1:$MaskAllOnes{false}": {
         "CanFault": true,
         "HasSideEffects": true,

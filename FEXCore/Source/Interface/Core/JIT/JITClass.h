@@ -258,6 +258,7 @@ private:
   void EmitVStoreVectorMaskedStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVStoreVectorMaskedPairStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVLoadVectorGatherMaskedStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitVLoadVectorGatherMaskedPairStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVLoadVectorGatherMaskedQPSStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int32_t Direction);
   void EmitMemSetBackwardStub(const IR::IROp_Header* IROp, IR::Ref Node);
@@ -896,13 +897,13 @@ private:
                          std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister VectorIndexLow,
                          std::optional<ARMEmitter::VRegister> VectorIndexHigh, ARMEmitter::VRegister MaskReg, IR::OpSize VectorIndexSize,
                          size_t IndexElementOffsetStart, uint8_t OffsetScale, IR::OpSize AddrSize, size_t NumDataElements,
-                         bool MaskPrepackedInTMP3);
+                         bool MaskPrepackedInTMP3, bool CheckHalfAllOnes, bool ZeroUpper64);
 
-  void Emulate128BitGather(IR::OpSize Size, IR::OpSize ElementSize, ARMEmitter::VRegister Dst, ARMEmitter::VRegister IncomingDst,
-                           std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister VectorIndexLow,
-                           std::optional<ARMEmitter::VRegister> VectorIndexHigh, ARMEmitter::VRegister MaskReg, IR::OpSize VectorIndexSize,
-                           size_t DataElementOffsetStart, size_t IndexElementOffsetStart, uint8_t OffsetScale, IR::OpSize AddrSize,
-                           bool MaskAllOnes);
+  void Emulate128BitGather(IR::OpSize Size, IR::OpSize ElementSize, ARMEmitter::VRegister Dst,
+                           std::optional<ARMEmitter::VRegister> IncomingDst, std::optional<ARMEmitter::Register> BaseAddr,
+                           ARMEmitter::VRegister VectorIndexLow, std::optional<ARMEmitter::VRegister> VectorIndexHigh,
+                           std::optional<ARMEmitter::VRegister> MaskReg, IR::OpSize VectorIndexSize, size_t DataElementOffsetStart,
+                           size_t IndexElementOffsetStart, uint8_t OffsetScale, IR::OpSize AddrSize, bool MaskAllOnes);
 
   void EmitTFCheck();
   bool CompilingCheckTF {};
