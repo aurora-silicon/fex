@@ -2249,8 +2249,21 @@ public:
     ASIMDModifiedImm(op, cmode, o2, Imm, rd);
   }
   // XXX: MVNI - Shifted immediate
-  // XXX: BIC
-  // void ASIMDModifiedImm(uint32_t Op, uint32_t op, uint32_t cmode, uint32_t o2, uint32_t imm, T rd) {
+  template<IsQOrDRegister T>
+  void bic(SubRegSize size, T rd, uint8_t Imm, uint16_t Shift = 0) {
+    LOGMAN_THROW_A_FMT(size == SubRegSize::i16Bit || size == SubRegSize::i32Bit, "Unsupported bic immediate size");
+
+    uint32_t cmode;
+    if (size == SubRegSize::i16Bit) {
+      LOGMAN_THROW_A_FMT(Shift == 0 || Shift == 8, "Shift by invalid amount");
+      cmode = 0b1001 | (Shift ? 0b10 : 0b00);
+    } else {
+      LOGMAN_THROW_A_FMT(Shift == 0 || Shift == 8 || Shift == 16 || Shift == 24, "Shift by invalid amount");
+      cmode = 0b0001 | ((Shift >> 3) << 1);
+    }
+
+    ASIMDModifiedImm(1, cmode, 0, Imm, rd);
+  }
 
   template<IsQOrDRegister T>
   void movi(SubRegSize size, T rd, uint64_t Imm, uint16_t Shift = 0) {

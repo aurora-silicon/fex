@@ -35,15 +35,12 @@
       ]
     },
     "vmovups ymm0, ymm0": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 0,
       "Comment": [
         "Spurious moves",
         "Map 1 0b00 0x10 256-bit"
       ],
-      "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "str q2, [x28, #192]"
-      ]
+      "ExpectedArm64ASM": []
     },
     "vmovups ymm0, [rax]": {
       "ExpectedInstructionCount": 2,
@@ -75,15 +72,12 @@
       ]
     },
     "vmovupd ymm0, ymm0": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 0,
       "Comment": [
         "Spurious moves",
         "Map 1 0b01 0x10 256-bit"
       ],
-      "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
-        "str q2, [x28, #192]"
-      ]
+      "ExpectedArm64ASM": []
     },
     "vmovupd ymm0, [rax]": {
       "ExpectedInstructionCount": 2,
@@ -228,8 +222,8 @@
         "Map 1 0b00 0x12 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ld1r {v0.2d}, [x4]",
-        "zip2 v16.2d, v0.2d, v17.2d",
+        "ldr d16, [x4]",
+        "mov v16.d[1], v17.d[1]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -240,8 +234,8 @@
         "Map 1 0b01 0x12 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ld1r {v0.2d}, [x4]",
-        "zip2 v16.2d, v0.2d, v17.2d",
+        "ldr d16, [x4]",
+        "mov v16.d[1], v17.d[1]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -269,13 +263,12 @@
       ]
     },
     "vmovddup xmm0, [rax]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Map 1 0b11 0x12 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr d2, [x4]",
-        "dup v16.2d, v2.d[0]",
+        "ld1r {v16.2d}, [x4]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -411,8 +404,8 @@
         "Map 1 0b00 0x16 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr d0, [x4]",
-        "zip1 v16.2d, v17.2d, v0.2d",
+        "ldr d2, [x4]",
+        "zip1 v16.2d, v17.2d, v2.2d",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -422,8 +415,8 @@
         "Map 1 0b01 0x16 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr d0, [x4]",
-        "zip1 v16.2d, v17.2d, v0.2d",
+        "ldr d2, [x4]",
+        "zip1 v16.2d, v17.2d, v2.2d",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -2189,7 +2182,7 @@
         "Map 1 0b01 0xC5 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "st1 {v16.h}[0], [x4]"
+        "str h16, [x4]"
       ]
     },
     "vpextrw [rax], xmm0, 001b": {

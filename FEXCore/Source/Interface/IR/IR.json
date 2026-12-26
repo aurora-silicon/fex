@@ -768,9 +768,16 @@
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },
-      "FPR = VBroadcastFromMem OpSize:#RegisterSize, OpSize:#ElementSize, GPR:$Address": {
+      "FPR = VBroadcastFromMem OpSize:#RegisterSize, OpSize:#ElementSize, GPR:$Address, i16:$Offset{0}": {
         "CanFault": true,
         "Desc": ["Broadcasts an ElementSize value from memory into each element of a vector."],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize"
+      },
+      "FPR = VLoadVectorExtend OpSize:#RegisterSize, OpSize:#ElementSize, OpSize:$DstElementSize, i1:$Signed, GPR:$Addr, GPR:$Offset, MemOffsetType:$OffsetType, u8:$OffsetScale": {
+        "CanFault": true,
+        "HasSideEffects": true,
+        "Desc": ["Loads packed narrow integer elements from memory and sign- or zero-extends them into DstElementSize lanes."],
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize"
       },
@@ -904,7 +911,7 @@
         "HasSideEffects": true,
         "DestSize": "OpSize::i64Bit"
       },
-      "VStoreNonTemporal OpSize:#RegisterSize, FPR:$Value, GPR:$Addr, i8:$Offset": {
+      "VStoreNonTemporal OpSize:#RegisterSize, FPR:$Value, GPR:$Addr, i16:$Offset": {
         "CanFault": true,
         "Desc": ["Does a non-temporal memory store of a vector.",
                  "Matches arm64 SVE stnt1b semantics.",
@@ -918,7 +925,7 @@
           "Offset % IR::OpSizeToSize(RegisterSize) == 0"
         ]
       },
-      "VStoreNonTemporalPair OpSize:#RegisterSize, FPR:$ValueLow, FPR:$ValueHigh, GPR:$Addr, i8:$Offset": {
+      "VStoreNonTemporalPair OpSize:#RegisterSize, FPR:$ValueLow, FPR:$ValueHigh, GPR:$Addr, i16:$Offset": {
         "CanFault": true,
         "Desc": ["Does a non-temporal memory store of two vector registers.",
                  "Matches arm64 stnp semantics.",
@@ -929,10 +936,11 @@
         "DestSize": "RegisterSize",
         "EmitValidation": [
           "RegisterSize == FEXCore::IR::OpSize::i128Bit",
-          "Offset % IR::OpSizeToSize(RegisterSize) == 0"
+          "Offset % IR::OpSizeToSize(RegisterSize) == 0",
+          "Offset >= -1024 && Offset <= 1008"
         ]
       },
-      "FPR = VLoadNonTemporal OpSize:#RegisterSize, GPR:$Addr, i8:$Offset": {
+      "FPR = VLoadNonTemporal OpSize:#RegisterSize, GPR:$Addr, i16:$Offset": {
         "CanFault": true,
         "HasSideEffects": true,
         "Desc": ["Does a non-temporal memory load of a vector.",

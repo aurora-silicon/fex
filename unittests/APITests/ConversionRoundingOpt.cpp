@@ -419,10 +419,10 @@ TEST_CASE("ConversionRoundingOpt - Disassembly verifies scalar AFP/SVE, 256-bit 
       CHECK(CountContaining(Body, "ld1b ") == 0);
     }
 
-    // vbcstnebf162ps ymm0, word [rax]; ret -> exact 16-bit ldr h (not 32-byte ld1b)
+    // vbcstnebf162ps ymm0, word [rax]; ret -> exact 16-bit ld1rh broadcast (not 32-byte ld1b)
     {
       const auto Body = BodyBeforeRet(Env.CompileBytes({0xC4, 0xE2, 0x7E, 0xB1, 0x00, 0xC3}));
-      CHECK(CountContaining(Body, "ldr h") == 1);
+      CHECK(CountContaining(Body, "ld1rh ") == 1);
       CHECK(CountContaining(Body, "ld1b ") == 0);
     }
   }

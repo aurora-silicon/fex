@@ -211,7 +211,7 @@
         "Map 1 0b00 0x12 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q16, [x4]",
+        "ldr d16, [x4]",
         "mov v16.d[1], v17.d[1]"
       ]
     },
@@ -221,7 +221,7 @@
         "Map 1 0b01 0x12 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q16, [x4]",
+        "ldr d16, [x4]",
         "mov v16.d[1], v17.d[1]"
       ]
     },
@@ -250,13 +250,12 @@
       ]
     },
     "vmovddup xmm0, [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "Map 1 0b11 0x12 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr d2, [x4]",
-        "dup v16.2d, v2.d[0]"
+        "ld1r {v16.2d}, [x4]"
       ]
     },
     "vmovddup ymm0, [rax]": {
@@ -433,23 +432,21 @@
       ]
     },
     "vmovhps [rax], xmm0": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "Map 1 0b00 0x17 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "zip2 v2.2d, v16.2d, v16.2d",
-        "str d2, [x4]"
+        "st1 {v16.d}[1], [x4]"
       ]
     },
     "vmovhpd [rax], xmm0": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "Map 1 0b01 0x17 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "zip2 v2.2d, v16.2d, v16.2d",
-        "str d2, [x4]"
+        "st1 {v16.d}[1], [x4]"
       ]
     },
     "vmovmskps rax, xmm0": {
@@ -2314,7 +2311,7 @@
         "Map 1 0b01 0xC5 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "st1 {v16.h}[0], [x4]"
+        "str h16, [x4]"
       ]
     },
     "vpextrw [rax], xmm0, 001b": {
@@ -4036,13 +4033,12 @@
       ]
     },
     "vmovd dword [rax], xmm0": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "Map 1 0b01 0x7e 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov s2, v16.s[0]",
-        "str s2, [x4]"
+        "str s16, [x4]"
       ]
     },
     "vmovq qword [rax], xmm0": {

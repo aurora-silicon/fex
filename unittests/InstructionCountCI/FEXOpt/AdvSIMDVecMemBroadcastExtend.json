@@ -1,0 +1,263 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify AdvSIMD / AVX-128 codegen optimizations for extending memory loads,",
+    "non-temporal loads/stores, pair anchor caching, partial-vector loads/stores,",
+    "broadcasts, lane insert/extract memory forms, and 256-bit self-move NOPs."
+  ],
+  "Instructions": {
+    "pmovzxbq xmm0, word [rax]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr h16, [x4]",
+        "mov v16.b[8], v16.b[1]",
+        "bic v16.8h, #0xff, lsl #8"
+      ]
+    },
+    "pmovzxbq xmm0, word [rax + 16]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr h16, [x4, #16]",
+        "mov v16.b[8], v16.b[1]",
+        "bic v16.8h, #0xff, lsl #8"
+      ]
+    },
+    "pmovzxbq xmm0, word [rax + rcx*2]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr h16, [x4, x7, sxtx #1]",
+        "mov v16.b[8], v16.b[1]",
+        "bic v16.8h, #0xff, lsl #8"
+      ]
+    },
+    "vpmovzxbq xmm0, word [rax]": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "ldr h16, [x4]",
+        "mov v16.b[8], v16.b[1]",
+        "bic v16.8h, #0xff, lsl #8",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vpmovzxbq xmm0, word [rax + 16]": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "ldr h16, [x4, #16]",
+        "mov v16.b[8], v16.b[1]",
+        "bic v16.8h, #0xff, lsl #8",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vmovntdqa ymm0, [rax]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ldp q16, q2, [x4]",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "vmovntdqa ymm0, [rax + 32]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ldp q16, q2, [x4, #32]",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "vmovntps [rax + 32], ymm0": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "stnp q16, q2, [x4, #32]"
+      ]
+    },
+    "vmovntdq [rax + 32], xmm0": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "str q16, [x4, #32]"
+      ]
+    },
+    "Unaligned 256-bit pair anchor stream": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "vmovdqu ymm0, [rdi + 8]",
+        "vmovdqu ymm1, [rdi + 40]",
+        "vmovdqu ymm2, [rdi + 72]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x11, #0x8 (8)",
+        "ldp q16, q2, [x20]",
+        "ldp q17, q3, [x20, #32]",
+        "ldp q18, q4, [x20, #64]",
+        "stp q3, q4, [x28, #208]",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "RIP-relative 256-bit pair anchor stream (aligned)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vmovdqu ymm0, [rel $ + 0x100]",
+        "vmovdqu ymm1, [rel $ + 0x118]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x10000",
+        "ldp q16, q2, [x20, #256]",
+        "ldp q17, q3, [x20, #288]",
+        "stp q2, q3, [x28, #192]"
+      ]
+    },
+    "RIP-relative 256-bit pair anchor stream (unaligned)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vmovdqu ymm0, [rel $ + 0x108]",
+        "vmovdqu ymm1, [rel $ + 0x120]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x108",
+        "movk w20, #0x1, lsl #16",
+        "ldp q16, q2, [x20]",
+        "ldp q17, q3, [x20, #32]",
+        "stp q2, q3, [x28, #192]"
+      ]
+    },
+    "vmovlps xmm0, xmm1, [rax + 16]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr d16, [x4, #16]",
+        "mov v16.d[1], v17.d[1]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vmovlps xmm0, xmm0, [rax + 16]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr d2, [x4, #16]",
+        "mov v16.d[0], v2.d[0]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vmovhps xmm0, xmm1, [rax + 16]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr d2, [x4, #16]",
+        "zip1 v16.2d, v17.2d, v2.2d",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "movlps xmm0, [rax + 16]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ldr d2, [x4, #16]",
+        "mov v16.d[0], v2.d[0]"
+      ]
+    },
+    "movhps xmm0, [rax + 16]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ldr d2, [x4, #16]",
+        "mov v16.d[1], v2.d[0]"
+      ]
+    },
+    "movddup xmm0, [rax]": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "ld1r {v16.2d}, [x4]"
+      ]
+    },
+    "vmovddup xmm0, [rax]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ld1r {v16.2d}, [x4]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vbroadcastf128 ymm0, [rax + 32]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ldr q16, [x4, #32]",
+        "str q16, [x28, #192]"
+      ]
+    },
+    "vbroadcasti128 ymm0, [rax + 32]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ldr q16, [x4, #32]",
+        "str q16, [x28, #192]"
+      ]
+    },
+    "vpinsrd xmm0, xmm0, [rax + 16], 2": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4, #16]",
+        "mov v16.s[2], v2.s[0]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vpinsrq xmm0, xmm1, [rax + 16], 1": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr d2, [x4, #16]",
+        "zip1 v16.2d, v17.2d, v2.2d",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vpinsrd xmm0, xmm1, [rax], 2": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "ldr s0, [x4]",
+        "mov v16.16b, v17.16b",
+        "mov v16.s[2], v0.s[0]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "pinsrd xmm0, [rax + 16], 2": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4, #16]",
+        "mov v16.s[2], v2.s[0]"
+      ]
+    },
+    "pextrd [rax + 16], xmm0, 0": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "str s16, [x4, #16]"
+      ]
+    },
+    "vpextrd [rax + 16], xmm0, 0": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "str s16, [x4, #16]"
+      ]
+    },
+    "vmovd [rax + 16], xmm0": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "str s16, [x4, #16]"
+      ]
+    },
+    "vmovq [rax + 16], xmm0": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "str d16, [x4, #16]"
+      ]
+    },
+    "vmovaps ymm0, ymm0": {
+      "ExpectedInstructionCount": 0,
+      "ExpectedArm64ASM": []
+    },
+    "vmovdqa ymm0, ymm0": {
+      "ExpectedInstructionCount": 0,
+      "ExpectedArm64ASM": []
+    }
+  }
+}

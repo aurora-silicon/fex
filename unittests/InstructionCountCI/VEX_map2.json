@@ -4893,25 +4893,23 @@
       ]
     },
     "db 0xc4, 0xe2, 0x7a, 0xb1, 0x00 ; vbcstnebf162ps xmm0, [rax]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Map 2 0b10 0xb1 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr h2, [x4]",
-        "shl v2.4s, v2.4s, #16",
-        "dup v16.4s, v2.s[0]"
+        "ld1r {v16.8h}, [x4]",
+        "shl v16.4s, v16.4s, #16"
       ]
     },
     "db 0xc4, 0xe2, 0x7e, 0xb1, 0x00 ; vbcstnebf162ps ymm0, [rax]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Map 2 0b10 0xb1 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr h2, [x4]",
-        "shl v2.4s, v2.4s, #16",
-        "mov z16.s, s2"
+        "ld1rh {z16.h}, p7/z, [x4]",
+        "lsl z16.s, z16.s, #16"
       ]
     },
     "vpmadd52luq xmm0, xmm1, xmm2": {
