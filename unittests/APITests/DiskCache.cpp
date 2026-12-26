@@ -305,6 +305,18 @@ std::set<std::string> CacheFiles(const TempDir& Dir) {
   return Files;
 }
 
+// The descriptors of all files of the cache that are open.
+std::vector<int> CacheFDs(const TempDir& Dir) {
+  std::vector<int> FDs;
+  for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
+    std::error_code Error;
+    if (std::filesystem::read_symlink(FD.path(), Error).parent_path() == BucketDir(Dir)) {
+      FDs.push_back(std::stoi(FD.path().filename().string()));
+    }
+  }
+  return FDs;
+}
+
 // The Linux frontend's syscall handler, for its fork locks.
 struct Frontend {
   fextl::unique_ptr<FEX::LinuxEmulation::Threads::StackTracker> StackTracker {FEX::LinuxEmulation::Threads::SetupThreadHandlers()};
@@ -911,24 +923,13 @@ TEST_CASE("DiskCache - a cache of another version isn't used") {
 TEST_CASE("DiskCache - the guest can't close the files of the cache") {
   TempDir Dir;
   SetupConfig(Dir, 1ULL << 30);
-  const auto CacheFDs = [&] {
-    std::vector<int> FDs;
-    for (const auto& FD : std::filesystem::directory_iterator("/proc/self/fd")) {
-      std::error_code Error;
-      if (std::filesystem::read_symlink(FD.path(), Error).parent_path() == BucketDir(Dir)) {
-        FDs.push_back(std::stoi(FD.path().filename().string()));
-      }
-    }
-    return FDs;
-  };
-
   {
     Process P;
     P.Compile(0);
     P.Reopen();
     CHECK(P.Hits(0));
 
-    const auto FDs = CacheFDs();
+    const auto FDs = CacheFDs(Dir);
     CHECK(FDs.size() >= 2);
     for (const int FD : FDs) {
       CHECK(FEXCore::Utils::OwnFDs::Contains(FD));
@@ -936,7 +937,7 @@ TEST_CASE("DiskCache - the guest can't close the files of the cache") {
   }
 
   // Nothing stays reserved for closed files.
-  CHECK(CacheFDs().empty());
+  CHECK(CacheFDs(Dir).empty());
   CHECK(FEXCore::Utils::OwnFDs::FirstIn(0, ~0U) == -1);
   FEXCore::Config::Shutdown();
 }
@@ -979,6 +980,48 @@ TEST_CASE("DiskCache - a thread with an instruction breakpoint compiles its own 
     CHECK(P.Hits(0));
     CHECK_FALSE(P.Hits(1));
     CHECK_FALSE(P.Hits(2));
+  }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - a file that the guest could close isn't used") {
+  namespace OwnFDs = FEXCore::Utils::OwnFDs;
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  {
+    Process P;
+    P.Compile(0);
+    P.Impl->DiskCache.Shutdown();
+
+    // FEX has as many files open as it can protect, and one more.
+    std::vector<int> Others;
+    do {
+      Others.push_back(OwnFDs::Adopt(dup(STDERR_FILENO)));
+      REQUIRE(Others.back() != -1);
+    } while (OwnFDs::Contains(Others.back()));
+
+    // The cache has two files. So one free place isn't enough either.
+    for (int Free = 0; Free < 2; ++Free) {
+      INFO(Free);
+      P.Impl->DiskCache.Init(P.Impl);
+      CHECK(CacheFDs(Dir).empty());
+      CHECK_FALSE(P.Impl->DiskCache.IsWritingDiskCache());
+      CHECK_FALSE(P.Impl->DiskCache.IsReadingDiskCache());
+      P.Impl->DiskCache.Shutdown();
+      OwnFDs::Release(Others.front());
+      close(Others.front());
+      Others.erase(Others.begin());
+    }
+
+    P.Impl->DiskCache.Init(P.Impl);
+    CHECK(P.Impl->DiskCache.IsWritingDiskCache());
+    CHECK(CacheFDs(Dir).size() == 2);
+    CHECK(P.Hits(0));
+
+    for (const int FD : Others) {
+      OwnFDs::Release(FD);
+      close(FD);
+    }
   }
   FEXCore::Config::Shutdown();
 }

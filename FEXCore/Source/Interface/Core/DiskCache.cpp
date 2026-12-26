@@ -78,7 +78,13 @@ namespace DiskCache {
       FD.reset();
       return false;
     }
-    FD->KeepFromGuest();
+    // Until here, another thread of the guest could close the file and open one of its own with the same number. The blocks must not go
+    // into that one.
+    if (!FD->KeepFromGuest() || !FD->IsFileAt(FileName.c_str())) {
+      LogMan::Msg::IFmt("Disk Cache: not using {}, as the guest could put a file of its own in its place", FileName);
+      FD.reset();
+      return false;
+    }
 
     bool Valid = false;
     bool TookLock = false;
