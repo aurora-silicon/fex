@@ -122,30 +122,41 @@ void OpDispatchBuilder::SetPackedRFLAG(bool Lower8, Ref Src, bool PreserveUpper1
   // into the 4-byte-aligned 32-bit slot at CPUState::flags[RFLAG_MISC_LOC].
   if (PreserveUpper16) {
     // 16-bit POPF preserves upper bits 16..21 (RF, VM, AC, VIF, VIP, ID).
-    constexpr uint32_t Low16NoIF = FEXCore::X86State::RFLAG_MISC_LOW16_MASK & ~(1U << FEXCore::X86State::RFLAG_IF_LOC);
-    static_assert(Low16NoIF == 0x00007000U, "Single ARM64 logical immediate");
     Ref OldMisc = _LoadContextGPR(OpSize::i32Bit, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::RFLAG_MISC_LOC));
-    Ref LowMisc = _And(OpSize::i32Bit, Src, _InlineConstant(Low16NoIF));
+    Ref LowMisc;
     if (ForceIF) {
+      constexpr uint32_t Low16NoIF = FEXCore::X86State::RFLAG_MISC_LOW16_MASK & ~(1U << FEXCore::X86State::RFLAG_IF_LOC);
+      static_assert(Low16NoIF == 0x00007000U, "Single ARM64 logical immediate");
+      LowMisc = _And(OpSize::i32Bit, Src, _InlineConstant(Low16NoIF));
       LowMisc = _Or(OpSize::i32Bit, LowMisc, _InlineConstant(1U << FEXCore::X86State::RFLAG_IF_LOC));
     } else {
-      Ref IF = _And(OpSize::i32Bit, Src, _InlineConstant(1U << FEXCore::X86State::RFLAG_IF_LOC));
-      LowMisc = _Or(OpSize::i32Bit, LowMisc, IF);
+      // Keep bits 14..9 and clear DF(10)/OF(11) with two single-instruction logical immediates.
+      constexpr uint32_t Low16Span = 0x00007E00U;
+      constexpr uint32_t ClearDFOF = ~0x00000C00U;
+      static_assert((Low16Span & ClearDFOF) == FEXCore::X86State::RFLAG_MISC_LOW16_MASK);
+      LowMisc = _And(OpSize::i32Bit, Src, _InlineConstant(Low16Span));
+      LowMisc = _And(OpSize::i32Bit, LowMisc, _InlineConstant(ClearDFOF));
     }
     Ref Misc = _Bfxil(OpSize::i32Bit, 16, 0, OldMisc, LowMisc);
     _StoreContextGPR(OpSize::i32Bit, Misc, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::RFLAG_MISC_LOC));
   } else {
-    // Keep bits 21..12 and clear reserved bit 15 using two single-instruction logical immediates.
-    constexpr uint32_t MiscHighMask = 0x003FF000U;
     constexpr uint32_t ClearBit15 = ~0x00008000U;
-    static_assert((MiscHighMask & ClearBit15) == (FEXCore::X86State::RFLAG_MISC_MASK & ~(1U << FEXCore::X86State::RFLAG_IF_LOC)));
-    Ref Misc = _And(OpSize::i32Bit, Src, _InlineConstant(MiscHighMask));
-    Misc = _And(OpSize::i32Bit, Misc, _InlineConstant(ClearBit15));
+    Ref Misc;
     if (ForceIF) {
+      // Keep bits 21..12, clear reserved bit 15, and force IF using single-instruction logical immediates.
+      constexpr uint32_t MiscHighMask = 0x003FF000U;
+      static_assert((MiscHighMask & ClearBit15) == (FEXCore::X86State::RFLAG_MISC_MASK & ~(1U << FEXCore::X86State::RFLAG_IF_LOC)));
+      Misc = _And(OpSize::i32Bit, Src, _InlineConstant(MiscHighMask));
+      Misc = _And(OpSize::i32Bit, Misc, _InlineConstant(ClearBit15));
       Misc = _Or(OpSize::i32Bit, Misc, _InlineConstant(1U << FEXCore::X86State::RFLAG_IF_LOC));
     } else {
-      Ref IF = _And(OpSize::i32Bit, Src, _InlineConstant(1U << FEXCore::X86State::RFLAG_IF_LOC));
-      Misc = _Or(OpSize::i32Bit, Misc, IF);
+      // Keep bits 21..9 and clear reserved bit 15 and DF(10)/OF(11) using three single-instruction logical immediates.
+      constexpr uint32_t MiscFullSpan = 0x003FFE00U;
+      constexpr uint32_t ClearDFOF = ~0x00000C00U;
+      static_assert((MiscFullSpan & ClearBit15 & ClearDFOF) == FEXCore::X86State::RFLAG_MISC_MASK);
+      Misc = _And(OpSize::i32Bit, Src, _InlineConstant(MiscFullSpan));
+      Misc = _And(OpSize::i32Bit, Misc, _InlineConstant(ClearBit15));
+      Misc = _And(OpSize::i32Bit, Misc, _InlineConstant(ClearDFOF));
     }
     _StoreContextGPR(OpSize::i32Bit, Misc, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::RFLAG_MISC_LOC));
   }
@@ -168,6 +179,9 @@ Ref OpDispatchBuilder::GetPackedRFLAG(uint32_t FlagsMask) {
   static_assert(FEXCore::X86State::RFLAG_CF_RAW_LOC == 0);
 
   const uint32_t WantedMiscMask = FlagsMask & FEXCore::X86State::RFLAG_MISC_MASK;
+  // When no misc EFLAGS bits are requested (e.g. LAHF) under APFLG+FlagM, NZCV[25:24] is
+  // guaranteed 0, so extract SF(7)/ZF(6)/PF(2) via (NZCV >> 24) & ~0x38 and fold CF with CINC.
+  const bool FoldAPFLGIntoOriginal = (WantedMiscMask == 0) && CombineAPFLGPF && CTX->HostFeatures.SupportsFlagM;
   Ref Original;
   if (WantedMiscMask != 0) {
     // Load all packed misc EFLAGS bits in one 32-bit load. Bit 0 of packed misc is always 0,
@@ -176,6 +190,14 @@ Ref OpDispatchBuilder::GetPackedRFLAG(uint32_t FlagsMask) {
     if (WantedMiscMask != FEXCore::X86State::RFLAG_MISC_MASK) {
       Original = _And(OpSize::i32Bit, Original, Constant(WantedMiscMask));
     }
+    Original = IncrementByCarry(OpSize::i64Bit, Original);
+  } else if (FoldAPFLGIntoOriginal) {
+    static_assert(APFLG_PF_BIT == 26);
+    static_assert(FEXCore::X86State::RFLAG_PF_RAW_LOC == 2);
+    static_assert(FEXCore::X86State::RFLAG_ZF_RAW_LOC == 6);
+    static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == 7);
+    Ref Shifted = _Bfe(OpSize::i32Bit, 8, 24, GetNZCV());
+    Original = _And(OpSize::i32Bit, Shifted, _InlineConstant(static_cast<uint32_t>(~0x38U)));
     Original = IncrementByCarry(OpSize::i64Bit, Original);
   } else {
     Original = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
@@ -229,7 +251,7 @@ Ref OpDispatchBuilder::GetPackedRFLAG(uint32_t FlagsMask) {
   }
 
   // OR in the SF/ZF (and under APFLG, PF) flags at the end, allowing the shift to fold with the OR.
-  if (GetNZ) {
+  if (GetNZ && !FoldAPFLGIntoOriginal) {
     static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == (FEXCore::X86State::RFLAG_ZF_RAW_LOC + 1));
     auto NZCV = GetNZCV();
     if (CombineAPFLGPF) {
@@ -271,7 +293,13 @@ void OpDispatchBuilder::CalculateOF(IR::OpSize SrcSize, Ref Res, Ref Src1, Ref S
   // sign matches the second source. If source 2 is known positive, set iff
   // source 1 negative and source 2 positive.
   uint64_t Const;
-  if (IsValueConstant(WrapNode(Src2), &Const)) {
+  if (Src1 == Src2) {
+    if (Sub) {
+      SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(Constant(0));
+      return;
+    }
+    Anded = _Xor(OpSize, Res, Src1);
+  } else if (IsValueConstant(WrapNode(Src2), &Const)) {
     bool Negative = (Const & (1ull << SignBit)) != 0;
 
     if (Negative ^ Sub) {
@@ -544,25 +572,52 @@ Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2
     }
     return Res;
   } else {
+    // Top-align narrow operands into bits [31:Shift] of a 32-bit word:
+    //   A_filled = (a << Shift) | Fill,  B_with_cf = (b << Shift) + cf
+    // Then 32-bit ADDS produces exact Res = Sum >> Shift, N (= SF), C (= CF_out),
+    // and V (= OF) for all (a, b, cf). Only Z needs fixup when cf == 0 and Res == 0.
+    // When Src2 is a constant c != Mask and c != (Mask >> 1), ((c << Shift) | Fill) + cf
+    // cannot cross 0x7FFFFFFF or 0xFFFFFFFF, so Fill folds into the constant (single movn).
     CalculateAF(Src1, Src2);
 
-    // Need to zero-extend for correct comparisons below
-    Src2 = ARef(Src2).Bfe(0, IR::OpSizeAsBits(SrcSize)).Ref();
+    const unsigned Bits = IR::OpSizeAsBits(SrcSize);
+    const unsigned Shift = 32 - Bits;
+    const uint32_t Mask = (1U << Bits) - 1U;
+    const uint32_t Fill = (1U << Shift) - 1U;
+    const bool SameSrc = (Src1 == Src2);
+    uint64_t Const = 0;
+    const bool IsConst = !SameSrc && IsValueConstant(WrapNode(Src2), &Const);
+    const uint32_t C = static_cast<uint32_t>(Const) & Mask;
+    const bool FoldFillIntoConst = IsConst && C != Mask && C != (Mask >> 1);
 
-    // Note that we do not extend Src2PlusCF, since we depend on proper
-    // 32-bit arithmetic to correctly handle the Src2 = 0xffff case.
-    Ref Src2PlusCF = IncrementByCarry(OpSize, Src2);
+    Ref AShifted = _Lshl(OpSize::i32Bit, Src1, Constant(Shift));
+    Ref AOp;
+    Ref BOp;
+    if (FoldFillIntoConst) {
+      AOp = AShifted;
+      BOp = Constant((C << Shift) | Fill);
+    } else {
+      AOp = _Or(OpSize::i32Bit, AShifted, _InlineConstant(Fill));
+      if (SameSrc) {
+        BOp = AShifted;
+      } else if (IsConst) {
+        BOp = Constant(C << Shift);
+      } else {
+        BOp = _Lshl(OpSize::i32Bit, Src2, Constant(Shift));
+      }
+    }
 
-    // Need to zero-extend for the comparison.
-    Res = Add(OpSize, Src1, Src2PlusCF);
-    Res = _Bfe(OpSize, IR::OpSizeAsBits(SrcSize), 0, Res);
+    HandleNZCV_RMW();
+    Ref BWithCF = IncrementByCarry(OpSize::i32Bit, BOp);
+    Ref Sum = _AddWithFlags(OpSize::i32Bit, AOp, BWithCF);
+    Ref SavedNZCV = GetNZCV();
+    Res = _Lshr(OpSize::i32Bit, Sum, Constant(Shift));
 
-    // TODO: We can fold that second Bfe in (cmp uxth).
-    auto SelectCFInv = Select01(OpSize, CondClass::UGE, Res, Src2PlusCF);
-
-    SetNZ_ZeroCV(SrcSize, Res);
-    SetCFInverted(SelectCFInv);
-    CalculateOF(SrcSize, Res, Src1, Src2, false);
+    HandleNZCVWrite();
+    _SubNZCV(OpSize::i32Bit, Res, Constant(0));
+    Ref ZeroFlag = _NZCVSelect01(CondClass::EQ);
+    SetNZCV(_Bfi(OpSize::i32Bit, 1, 30, SavedNZCV, ZeroFlag));
+    CFInverted = false;
   }
 
   if (PFAFFromHost) {
@@ -681,20 +736,49 @@ Ref OpDispatchBuilder::CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2
   } else {
     CalculateAF(Src1, Src2);
 
-    // Zero extend for correct comparison behaviour with Src1 = 0xffff.
-    Src1 = _Bfe(OpSize, IR::OpSizeAsBits(SrcSize), 0, Src1);
-    Src2 = ARef(Src2).Bfe(0, IR::OpSizeAsBits(SrcSize)).Ref();
+    const unsigned Bits = IR::OpSizeAsBits(SrcSize);
+    const unsigned Shift = 32 - Bits;
+    const uint32_t Mask = (1U << Bits) - 1U;
+    const bool SameSrc = (Src1 == Src2);
+    uint64_t Const = 0;
+    const bool IsConst = !SameSrc && IsValueConstant(WrapNode(Src2), &Const);
 
-    auto Src2PlusCF = IncrementByCarry(OpSize, Src2);
+    if (SameSrc) {
+      // a - a - CF = -CF (0x00/0x0000 or 0xFF/0xFFFF). 32-bit SBCS(Src1, Src1) sets exact
+      // N, Z, C (= !CF_in), V (= 0), and its low byte matches narrow PF and AF.
+      RectifyCarryInvert(true);
+      HandleNZCV_RMW();
+      Res = _SbbWithFlags(OpSize::i32Bit, Src1, Src1);
+      CFInverted = true;
+    } else {
+      // Top-align narrow operands into bits [31:Shift] of a 32-bit word:
+      //   A_shifted = a << Shift,  B_with_cf = (b << Shift) + cf
+      // Then 32-bit SUBS produces exact Res = Diff >> Shift, N (= SF), C (= !CF_out),
+      // and V (= OF) for all (a, b, cf). Only Z needs fixup when cf == 1 and Res == 0.
+      Ref AShifted = _Lshl(OpSize::i32Bit, Src1, Constant(Shift));
+      HandleNZCV_RMW();
+      Ref BWithCF;
+      if (IsConst) {
+        const uint32_t C = static_cast<uint32_t>(Const) & Mask;
+        if (C == 0) {
+          BWithCF = _NZCVSelect(OpSize::i32Bit, CFInverted ? CondClass::ULT : CondClass::UGE, _InlineConstant(1), _InlineConstant(0));
+        } else {
+          BWithCF = IncrementByCarry(OpSize::i32Bit, Constant(C << Shift));
+        }
+      } else {
+        BWithCF = IncrementByCarry(OpSize::i32Bit, _Lshl(OpSize::i32Bit, Src2, Constant(Shift)));
+      }
 
-    Res = Sub(OpSize, Src1, Src2PlusCF);
-    Res = _Bfe(OpSize, IR::OpSizeAsBits(SrcSize), 0, Res);
+      Ref Diff = _SubWithFlags(OpSize::i32Bit, AShifted, BWithCF);
+      Ref SavedNZCV = GetNZCV();
+      Res = _Lshr(OpSize::i32Bit, Diff, Constant(Shift));
 
-    auto SelectCFInv = Select01(OpSize, CondClass::UGE, Src1, Src2PlusCF);
-
-    SetNZ_ZeroCV(SrcSize, Res);
-    SetCFInverted(SelectCFInv);
-    CalculateOF(SrcSize, Res, Src1, Src2, true);
+      HandleNZCVWrite();
+      _SubNZCV(OpSize::i32Bit, Res, Constant(0));
+      Ref ZeroFlag = _NZCVSelect01(CondClass::EQ);
+      SetNZCV(_Bfi(OpSize::i32Bit, 1, 30, SavedNZCV, ZeroFlag));
+      CFInverted = true;
+    }
   }
 
   if (PFAFFromHost) {
@@ -939,6 +1023,24 @@ void OpDispatchBuilder::CalculateFlags_ShiftRightImmediateCommon(IR::OpSize SrcS
 void OpDispatchBuilder::CalculateFlags_ShiftRightImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift, Ref InvertedCF) {
   // No flags changed if shift is zero
   if (Shift == 0) {
+    return;
+  }
+
+  if (Shift == 1 && SrcSize == OpSize::i64Bit && CTX->HostFeatures.SupportsFlagM) {
+    // For 64-bit shr by 1, bit 0 is shifted into CF (inverted in CFSource = Src1 ^ 1)
+    // and bit 63 is shifted into OF (unchanged in CFSource). Rotating right by 63
+    // aligns bit 0 -> C (bit 1) and bit 63 -> V (bit 0), setting both in a single RMIF.
+    SetNZ_ZeroCV(SrcSize, Res);
+    Ref CFSource = InvertedCF ? InvertedCF : _Xor(OpSize::i64Bit, Src1, _InlineConstant(1));
+    if (NZCVDirty && CachedNZCV) {
+      _StoreNZCV(CachedNZCV);
+    }
+    CachedNZCV = nullptr;
+    NZCVDirty = false;
+    _RmifNZCV(CFSource, 63, 0b0011 /* nzCV */);
+    CFInverted = true;
+    CalculatePFAFFromHost(Res);
+    InvalidateAF();
     return;
   }
 
