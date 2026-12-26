@@ -417,6 +417,7 @@ struct OptTestEnv {
     std::memset(Frame->State.flags, 0, sizeof(Frame->State.flags));
     std::memset(Frame->State.xmm.avx.data, 0, sizeof(Frame->State.xmm.avx.data));
     std::memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
+    Frame->AvxHighDirtyMask = 0xFFFFU;
 
     const uint64_t SP = StackPtr();
     if (Is64Bit) {
@@ -1118,7 +1119,7 @@ TEST_CASE("LoopLicmUnrollOpt - A4 AVX-256 loop with avx_high context ops unrolls
     CHECK_FALSE(HasStackSpill(Lines));
 
     const auto Loops = FindBackwardLoops(Lines);
-    REQUIRE(Loops.size() == 2); // Unrolled + Epilogue
+    REQUIRE(Loops.size() >= 2); // Unrolled + Epilogue (plus optional trailing ClearAvxHigh cold-stub return branch)
     const auto& Unr = Loops[0];
     // 4x unrolled * 2 halves (128-bit pairs) = 8 fadd + 8 fmul inside Unrolled.
     CHECK(CountInRange(Lines, Unr.StartIdx, Unr.BranchIdx, "fadd ") == 8);

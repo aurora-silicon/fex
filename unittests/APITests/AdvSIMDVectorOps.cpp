@@ -332,6 +332,7 @@ struct VectorTestEnv {
     } else {
       std::memcpy(State.xmm.sse.data[Reg], V.data(), 16);
       std::memcpy(State.avx_high[Reg], V.data() + 16, 16);
+      Thread->CurrentFrame->AvxHighDirtyMask |= static_cast<uint16_t>(1U << Reg);
     }
   }
 

@@ -224,6 +224,16 @@ private:
   };
   fextl::vector<PendingAFPColdStub> PendingAFPColdStubs;
 
+  struct PendingAvxHighClearStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::BackwardLabel ResumeLabel;
+    uint16_t Mask {};
+    uint64_t PinnedFPRSlots {};
+  };
+  fextl::vector<PendingAvxHighClearStub> PendingAvxHighClearStubs;
+  uint16_t BlockAvxHighDirtyMask {};
+  uint16_t BlockAvxHighCleanMask {};
+
 #ifdef ARCHITECTURE_arm64ec
   struct PendingQPCFallbackStub {
     ARMEmitter::ForwardLabel ColdLabel;
@@ -1009,7 +1019,14 @@ private:
   void EnsureAFPActive();
   void InvalidateBlockAFPEnsured() {
     BlockAFPEnsured = false;
+    BlockAvxHighDirtyMask = 0;
+    BlockAvxHighCleanMask = 0;
   }
+  void MarkAvxHighDirty(uint16_t Mask);
+  void EmitAvxHighZeroStores(uint16_t Mask);
+  void EmitClearAvxHighDirtyMaskBits(uint16_t Mask);
+  void EmitClearAvxHigh(uint16_t Mask);
+  void EmitContextClearStores(uint32_t Offset, uint32_t Size);
   bool IsAFPEnsuredAtEntry(uint32_t BlockID) const {
     return !LazyAFP.EnsuredAtEntry.empty() && LazyAFP.EnsuredAtEntry[BlockID] != 0;
   }

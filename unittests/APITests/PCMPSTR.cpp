@@ -530,6 +530,7 @@ void RunExhaustiveSuite(bool EnableFlagM, bool EnableCSSC) {
         Frame->State.xmm.sse.data[0][1] = kInitialXMM0[1];
         Frame->State.avx_high[0][0] = kInitialYMM0Hi[0];
         Frame->State.avx_high[0][1] = kInitialYMM0Hi[1];
+        Frame->AvxHighDirtyMask |= 1U;
 
         if (Form.Src1InXmm0) {
           std::memcpy(Frame->State.xmm.sse.data[0], Src1Bytes.data(), 16);

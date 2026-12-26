@@ -288,6 +288,7 @@ struct TestEnv {
   void SetYMM(unsigned Idx, std::array<uint8_t, 32> Val) {
     std::memcpy(Thread->CurrentFrame->State.xmm.sse.data[Idx], Val.data(), 16);
     std::memcpy(Thread->CurrentFrame->State.avx_high[Idx], Val.data() + 16, 16);
+    Thread->CurrentFrame->AvxHighDirtyMask |= static_cast<uint16_t>(1U << Idx);
   }
 
   std::array<uint8_t, 32> GetYMM(unsigned Idx) const {
@@ -877,7 +878,19 @@ TEST_CASE("Crypto: AVX128 128-bit and 256-bit VAES round fusion disassembly", "[
     CHECK(CountContaining(Lines, "aese ") == 2);
     CHECK(CountContaining(Lines, "aesmc ") == 1);
     CHECK(CountContaining(Lines, "eor ") == 1);
-    CHECK(CountContaining(Lines, "movi ") == 0);
+    // Out-of-line ClearAvxHigh cold stub uses `movi vN.2d, #0x0; str/stp qN, [x28, #avx_high]`.
+    size_t HotMovi = 0;
+    for (size_t i = 0; i < Lines.size(); ++i) {
+      if (Lines[i].find("movi ") != fextl::string::npos) {
+        const bool IsAvxHighColdStub = i + 1 < Lines.size() &&
+                                       (Lines[i + 1].find("str q") != fextl::string::npos || Lines[i + 1].find("stp q") != fextl::string::npos) &&
+                                       Lines[i + 1].find("[x28, #") != fextl::string::npos;
+        if (!IsAvxHighColdStub) {
+          ++HotMovi;
+        }
+      }
+    }
+    CHECK(HotMovi == 0);
   }
 
   SECTION("256-bit vpxor + vaesenc + vaesenclast fuses both low and high 128-bit halves") {

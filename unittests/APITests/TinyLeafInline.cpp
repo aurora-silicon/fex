@@ -882,6 +882,7 @@ TEST_CASE("TinyLeafInline - SSE/SSE2/SSE3/SSSE3/SSE4.1 math leaves inline cleanl
     constexpr uint64_t UpperSentinel1 = 0x1122'3344'5566'7788ULL;
     State.avx_high[0][0] = UpperSentinel0;
     State.avx_high[0][1] = UpperSentinel1;
+    Env.Thread->CurrentFrame->AvxHighDirtyMask |= 1U;
 
     const uint64_t InitialRSP = Env.StackTop();
     Env.RunGuestAt(0x000, InitialRSP);

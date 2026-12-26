@@ -238,6 +238,7 @@ struct JITTestEnv {
     } else {
       std::memcpy(State->xmm.sse.data[Reg], Val.data(), 16);
       std::memcpy(State->avx_high[Reg], Val.data() + 2, 16);
+      Thread->CurrentFrame->AvxHighDirtyMask |= static_cast<uint16_t>(1U << Reg);
     }
   }
 

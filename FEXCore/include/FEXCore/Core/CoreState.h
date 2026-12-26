@@ -578,6 +578,12 @@ struct CpuStateFrame {
   // Non-zero when ARM64EC lazy FEAT_AFP has enabled FPCR.NEP|AH in hardware.
   // Always 0 when FPCR.NEP|AH are clear (including when AFP is unsupported/disabled).
   uint8_t AFPActive {};
+  uint8_t _pad_avx_high {};
+  // Bitmask (bit i = State.avx_high[i]) of high 128-bit YMM halves that may contain
+  // non-zero bytes when !HostSupportsSVE256. A clear bit guarantees State.avx_high[i]
+  // is all-zero in memory, allowing both 128-bit VEX register-cache zero-flushes and
+  // vzeroupper/vzeroall to elide redundant stores to State.avx_high.
+  uint16_t AvxHighDirtyMask {0xFFFF};
 #endif
 
   // Pointers that the JIT needs to load to remove relocations
@@ -588,6 +594,7 @@ struct CpuStateFrame {
   // while allowing host unit tests and InstructionCountCI to exercise lazy FEAT_AFP codegen.
   uint8_t AFPActive {};
   uint8_t SUDMode {};
+  uint16_t AvxHighDirtyMask {0xFFFF};
   uint64_t SUDOffset {};
   uint64_t SUDLength {};
 #endif
@@ -609,6 +616,10 @@ struct CpuStateFrame {
   uint64_t UnlinkedExit {};
 };
 static_assert(offsetof(CpuStateFrame, AFPActive) <= 4095, "AFPActive must fit 12-bit unsigned byte offset");
+static_assert(offsetof(CpuStateFrame, AvxHighDirtyMask) % 2 == 0 && offsetof(CpuStateFrame, AvxHighDirtyMask) <= 8190,
+              "AvxHighDirtyMask must fit 12-bit unsigned 2-byte scaled offset");
+static_assert(offsetof(CPUState, avx_high) + sizeof(CPUState::avx_high) - 16 <= 504,
+              "avx_high slots must fit 64-bit and 128-bit stp signed immediate offset");
 static_assert(offsetof(CpuStateFrame, L1VictimOffset) <= 4095, "L1VictimOffset must fit 12-bit unsigned byte offset");
 #ifndef _WIN32
 static_assert(offsetof(CpuStateFrame, SUDMode) <= 4095, "SUDMode must fit 12-bit unsigned byte offset");

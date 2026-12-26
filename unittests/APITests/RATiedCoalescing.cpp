@@ -292,6 +292,7 @@ struct CoalesceExecEnv {
     std::memset(Frame->State.flags, 0, sizeof(Frame->State.flags));
     std::memset(&Frame->State.xmm, 0, sizeof(Frame->State.xmm));
     std::memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
+    Frame->AvxHighDirtyMask = 0xFFFFU;
 
     const uint64_t SP = StackPtr();
     *reinterpret_cast<uint64_t*>(SP) = StopRIP;
@@ -712,7 +713,8 @@ TEST_CASE("RATiedCoalescing: vcvtps2ph 128-bit and 256-bit reg, alias, and mem f
   const auto RunSuite = [](bool EnableSVE256) {
     CoalesceExecEnv Env(EnableSVE256);
 
-    CHECK(Env.CompileAndCountInsns(VCVTPS2PH_128_DISTINCT) <= 10);
+    // Non-SVE256 emits a 2-insn AvxHighDirtyMask guard (ldrh+tbnz) instead of a 1-insn unconditional stp xzr, xzr.
+    CHECK(Env.CompileAndCountInsns(VCVTPS2PH_128_DISTINCT) <= (EnableSVE256 ? 10U : 11U));
     CHECK(Env.CompileAndCountInsns(VCVTPS2PH_256_DISTINCT) <= 14);
 
     if (EnableSVE256 && !CanExecuteSVE256()) {

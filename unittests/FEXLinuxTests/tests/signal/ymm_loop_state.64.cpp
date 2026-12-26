@@ -248,3 +248,71 @@ TEST_CASE("Signals: rt_sigreturn applies changes to YMM state in a loop") {
   CHECK(Edited.Value[2] % 0x100 == 0);
   CHECK(Edited.Value[3] == 0);
 }
+
+static std::atomic<int> StripYmmSignalSeen;
+
+static void StripYmmXStateHandler(int, siginfo_t*, void* Context) {
+  // Clear FP_XSTATE_MAGIC_1 so rt_sigreturn restores only the legacy FXSAVE XMM state
+  // (HasYmm == false) after RestoreThreadState has restored Context->GuestState.
+  if (auto* State = XState(Context)) {
+    State->fpstate.sw_reserved.magic1 = 0;
+  }
+  StripYmmSignalSeen.fetch_add(1, std::memory_order_relaxed);
+}
+
+__attribute__((noinline, naked, nocf_check)) static void DoVex128Xmm0() {
+  __asm volatile(R"(
+    vmovaps xmm0, xmm0
+    ret
+  )");
+}
+
+__attribute__((noinline, naked, nocf_check)) static void DoVZeroUpper() {
+  __asm volatile(R"(
+    vzeroupper
+    ret
+  )");
+}
+
+TEST_CASE("Signals: rt_sigreturn without YMM xstate keeps VEX.128 and vzeroupper zeroing intact") {
+  if (!__builtin_cpu_supports("avx2")) {
+    SKIP("Needs AVX2");
+  }
+
+  struct sigaction act {}, old {};
+  act.sa_sigaction = StripYmmXStateHandler;
+  act.sa_flags = SA_SIGINFO;
+  REQUIRE(sigaction(SIGUSR1, &act, &old) == 0);
+
+  StripYmmSignalSeen = 0;
+  const long Pid = ::getpid();
+  const long Tid = ::gettid();
+  YMM AfterVex128 {};
+  YMM AfterVZeroUpper {};
+  void (*volatile CallVex128)() = DoVex128Xmm0;
+  void (*volatile CallVZeroUpper)() = DoVZeroUpper;
+
+  __asm volatile(R"(
+    vpcmpeqd ymm0, ymm0, ymm0
+    vpcmpeqd ymm2, ymm2, ymm2
+    mov rax, 234 # SYS_tgkill
+    syscall
+    # Separate blocks via indirect calls so RegCache cannot forward in-block zeros:
+    # ClearAvxHigh must observe AvxHighDirtyMask dirty and zero State.avx_high in memory.
+    call %[CallVex128]
+    vmovdqu %[AfterVex128], ymm0
+    call %[CallVZeroUpper]
+    vmovdqu %[AfterVZeroUpper], ymm2
+  )"
+                 : [AfterVex128] "=m"(AfterVex128), [AfterVZeroUpper] "=m"(AfterVZeroUpper)
+                 : "D"(Pid), "S"(Tid), "d"(static_cast<long>(SIGUSR1)), [CallVex128] "r"(CallVex128), [CallVZeroUpper] "r"(CallVZeroUpper)
+                 : "rax", "rcx", "r11", "cc", "memory", "xmm0", "xmm2");
+
+  REQUIRE(sigaction(SIGUSR1, &old, nullptr) == 0);
+
+  CHECK(StripYmmSignalSeen.load() == 1);
+  CHECK(AfterVex128.Value[2] == 0);
+  CHECK(AfterVex128.Value[3] == 0);
+  CHECK(AfterVZeroUpper.Value[2] == 0);
+  CHECK(AfterVZeroUpper.Value[3] == 0);
+}

@@ -307,6 +307,7 @@ target_include_directories(TPauseAndHBC PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Sou
 target_include_directories(TwoSteps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Vector128FrontendOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorFlagsDispatcherOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(VectorFoldsAndVZeroUpper PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorMaskAddressing PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorOpsArm64Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

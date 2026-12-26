@@ -276,6 +276,7 @@ struct VecOpsEnv {
     std::memset(Frame->State.flags, 0, sizeof(Frame->State.flags));
     std::memset(&Frame->State.xmm, 0, sizeof(Frame->State.xmm));
     std::memset(Frame->State.avx_high, 0, sizeof(Frame->State.avx_high));
+    Frame->AvxHighDirtyMask = 0xFFFFU;
 
     const uint64_t SP = StackPtr();
     *reinterpret_cast<uint64_t*>(SP) = StopRIP;
@@ -1247,6 +1248,22 @@ TEST_CASE("VExtr: disassembly confirms single scalar DUP and self-mov elision", 
   RequireDisassembly();
   VecOpsEnv Env(false, false, false, true);
 
+  // Exclude the out-of-line ClearAvxHigh cold stub (`movi vN.2d, #0x0; str/stp qN, [x28, #avx_high]`).
+  auto CountHotMovi = [](const fextl::vector<fextl::string>& Lines) -> size_t {
+    size_t Count = 0;
+    for (size_t i = 0; i < Lines.size(); ++i) {
+      if (Lines[i].find("movi ") != fextl::string::npos) {
+        const bool IsAvxHighColdStub = i + 1 < Lines.size() &&
+                                       (Lines[i + 1].find("str q") != fextl::string::npos || Lines[i + 1].find("stp q") != fextl::string::npos) &&
+                                       Lines[i + 1].find("[x28, #") != fextl::string::npos;
+        if (!IsAvxHighColdStub) {
+          ++Count;
+        }
+      }
+    }
+    return Count;
+  };
+
   // palignr xmm0, xmm1, 24 -> single scalar DUP (disassembled as `mov dD, vS.d[1]`), 0 movi, 0 ext
   {
     const auto Lines = Env.CompileX86Disasm({0x66, 0x0F, 0x3A, 0x0F, 0xC1, 24, 0xC3});
@@ -1254,14 +1271,14 @@ TEST_CASE("VExtr: disassembly confirms single scalar DUP and self-mov elision", 
     CHECK(CountContaining(Lines, "movi ") == 0);
     CHECK(CountContaining(Lines, "ext ") == 0);
   }
-  // vpalignr xmm2, xmm0, xmm1, 24 -> single scalar DUP `mov dD, vS.d[1]`, 0 movi, 0 ext
+  // vpalignr xmm2, xmm0, xmm1, 24 -> single scalar DUP `mov dD, vS.d[1]`, 0 hot movi, 0 ext
   {
     const auto Lines = Env.CompileX86Disasm({0xC4, 0xE3, 0x79, 0x0F, 0xD1, 24, 0xC3});
     CHECK(CountContaining(Lines, ".d[1]") == 1);
-    CHECK(CountContaining(Lines, "movi ") == 0);
+    CHECK(CountHotMovi(Lines) == 0);
     CHECK(CountContaining(Lines, "ext ") == 0);
   }
-  // psrldq xmm0, 8 / 12 / 14 / 15 and vpsrldq xmm2, xmm0, 8 / 15 -> single scalar DUP, 0 movi, 0 ext
+  // psrldq xmm0, 8 / 12 / 14 / 15 and vpsrldq xmm2, xmm0, 8 / 15 -> single scalar DUP, 0 hot movi, 0 ext
   {
     const auto Lines8 = Env.CompileX86Disasm({0x66, 0x0F, 0x73, 0xD8, 8, 0xC3});
     CHECK(CountContaining(Lines8, ".d[1]") == 1);
@@ -1275,12 +1292,12 @@ TEST_CASE("VExtr: disassembly confirms single scalar DUP and self-mov elision", 
 
     const auto AvxLines8 = Env.CompileX86Disasm({0xC5, 0xE9, 0x73, 0xD8, 8, 0xC3});
     CHECK(CountContaining(AvxLines8, ".d[1]") == 1);
-    CHECK(CountContaining(AvxLines8, "movi ") == 0);
+    CHECK(CountHotMovi(AvxLines8) == 0);
     CHECK(CountContaining(AvxLines8, "ext ") == 0);
 
     const auto AvxLines15 = Env.CompileX86Disasm({0xC5, 0xE9, 0x73, 0xD8, 15, 0xC3});
     CHECK(CountContaining(AvxLines15, ".b[15]") == 1);
-    CHECK(CountContaining(AvxLines15, "movi ") == 0);
+    CHECK(CountHotMovi(AvxLines15) == 0);
     CHECK(CountContaining(AvxLines15, "ext ") == 0);
   }
   // palignr xmm0, xmm1, 28 / 30 / 31 -> .s[3] / .h[7] / .b[15], 0 movi, 0 ext
