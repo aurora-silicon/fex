@@ -1168,7 +1168,8 @@ TEST_CASE("AdvSIMDVPermVTest - LICM hoists invariant VPERMD/VPERMPS/VPERMILPS/VP
       CHECK(CountInRange(Env.Capture.Lines, Range.Start, Range.End, "mla ") == 0);
       CHECK(CountInRange(Env.Capture.Lines, Range.Start, Range.End, "mul ") == 0);
       CHECK(CountInRange(Env.Capture.Lines, Range.Start, Range.End, "and ") == 0);
-      CHECK(CountInRange(Env.Capture.Lines, Range.Start, Range.End, "tbl ") == 2);
+      // 2x unrolled medium AVX2 loop emits 2 tbl instructions per iteration (4 total).
+      CHECK(CountInRange(Env.Capture.Lines, Range.Start, Range.End, "tbl ") == 4);
     }
 
     {
