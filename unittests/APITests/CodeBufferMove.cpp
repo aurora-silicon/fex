@@ -552,6 +552,55 @@ TEST_CASE("CodeBufferMove - CarriedSnapshot repopulates lock-free while write lo
   CHECK(Env.Cached(B2) == 0x6000);
 }
 
+TEST_CASE("CodeBufferMove - a dense L1 moves from a live generation with partially surviving pages") {
+  MoveEnv Env;
+  auto& Cache = *Env.Thread->LookupCache;
+  constexpr uint64_t Page = MoveEnv::Page;
+  constexpr uint64_t NextPage = Page + 0x1000;
+  constexpr uint64_t ExtraPage = Page + 0x20000;
+  constexpr size_t Count = FEXCore::LookupCache::MIN_L1_SETS;
+  {
+    auto lk = Env.SharedLock();
+    Cache.ResizeL1(Env.Thread, Count);
+    for (size_t i = 0; i < Count; ++i) {
+      const auto Address = Page + i * 16;
+      const std::array Pages {Address & ~uint64_t {0xfff}};
+      Cache.CacheBlockMappingNoLock(Address, Pages, 0x100000 + i * 16, false);
+    }
+  }
+  REQUIRE(Cache.LookupL1(Page) != 0);
+  REQUIRE(Cache.LookupL1(NextPage) != 0);
+
+  GuestToHostMap New;
+  {
+    auto lk = New.AcquireWriteLock();
+    New.CarriedStorage = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+    const GuestToHostMap::ReusableBlock A {0x1000, 64, {{Page, 0x1000}}, {Page, ExtraPage}};
+    const GuestToHostMap::ReusableBlock B {0x2000, 64, {{Page + 32, 0x2000}}, {Page}};
+    New.AddCarriedBlock(A, 0x5000, lk, New.CarriedStorage.get());
+    New.AddCarriedBlock(B, 0x6000, lk, New.CarriedStorage.get());
+    New.PublishCarriedSnapshot(lk);
+    Env.Move(New);
+  }
+
+  CHECK(Cache.LookupL1(Page) == 0x5000);
+  CHECK(Cache.LookupL1(Page + 32) == 0x6000);
+  for (size_t i = 0; i < Count; ++i) {
+    if (i != 0 && i != 2) {
+      REQUIRE(Cache.LookupL1(Page + i * 16) == 0);
+    }
+  }
+  {
+    auto lk = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+    CHECK_FALSE(Cache.InvalidateCacheRange(NextPage, 1));
+    CHECK(Cache.InvalidateCacheRange(ExtraPage, 1));
+    CHECK(Cache.LookupL1(Page) == 0);
+    CHECK(Cache.LookupL1(Page + 32) == 0x6000);
+    CHECK(Cache.InvalidateCacheRange(Page, 1));
+    CHECK(Cache.LookupL1(Page + 32) == 0);
+  }
+}
+
 // The size of the L1 cache with lookups like those of translated code. The blocks are Distance bytes apart, so that some share a set.
 struct GrowEnv : MoveEnv {
   using LookupCache = FEXCore::LookupCache;
