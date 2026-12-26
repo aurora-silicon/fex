@@ -52,6 +52,56 @@ uint32_t EncodeBr(uint32_t Rn) {
   return 0xD61F0000U | ((Rn & 0x1FU) << 5U);
 }
 
+uint32_t EncodeFmovS(uint32_t Rd, uint32_t Rn) {
+  return 0x1E204000U | ((Rn & 0x1FU) << 5U) | (Rd & 0x1FU);
+}
+
+uint32_t EncodeFmovD(uint32_t Rd, uint32_t Rn) {
+  return 0x1E604000U | ((Rn & 0x1FU) << 5U) | (Rd & 0x1FU);
+}
+
+std::vector<uint32_t> BuildSretEntryThunk(uint64_t ThunkAddr, uint64_t GotSlotAddr, const std::vector<uint32_t>& PreMoves, uint32_t AdrpReg,
+                                          uint32_t DstReg, int MovRetPos = 2) {
+  std::vector<uint32_t> Code = {
+    0xADBA1FE6U, // stp q6,  q7,  [sp, #-192]!
+    0xAD0127E8U, // stp q8,  q9,  [sp, #32]
+    0xAD022FEAU, // stp q10, q11, [sp, #64]
+    0xAD0337ECU, // stp q12, q13, [sp, #96]
+    0xAD043FEEU, // stp q14, q15, [sp, #128]
+    0xF90053F3U, // str x19,      [sp, #160]
+    0xA90AFBFDU, // stp x29, x30, [sp, #168]
+    0x9102A3FDU, // add x29, sp, #168
+  };
+  for (uint32_t W : PreMoves) {
+    Code.push_back(W);
+  }
+  Code.push_back(0xD63F0120U); // blr x9
+
+  if (MovRetPos == 0) {
+    Code.push_back(0xAA1303E8U); // mov x8, x19
+  }
+  const uint64_t AdrpPC = ThunkAddr + Code.size() * 4ULL;
+  const int64_t PageDelta = static_cast<int64_t>((GotSlotAddr & ~0xFFFULL) - (AdrpPC & ~0xFFFULL));
+  Code.push_back(EncodeAdrp(AdrpReg, PageDelta));
+  if (MovRetPos == 1) {
+    Code.push_back(0xAA1303E8U); // mov x8, x19
+  }
+  Code.push_back(EncodeLdrUImm64(DstReg, AdrpReg, static_cast<uint32_t>(GotSlotAddr & 0xFFFULL)));
+  if (MovRetPos == 2) {
+    Code.push_back(0xAA1303E8U); // mov x8, x19
+  }
+
+  Code.push_back(0xA94AFBFDU); // ldp x29, x30, [sp, #168]
+  Code.push_back(0xF94053F3U); // ldr x19,      [sp, #160]
+  Code.push_back(0xAD443FEEU); // ldp q14, q15, [sp, #128]
+  Code.push_back(0xAD4337ECU); // ldp q12, q13, [sp, #96]
+  Code.push_back(0xAD422FEAU); // ldp q10, q11, [sp, #64]
+  Code.push_back(0xAD4127E8U); // ldp q8,  q9,  [sp, #32]
+  Code.push_back(0xACC61FE6U); // ldp q6,  q7,  [sp], #192
+  Code.push_back(EncodeBr(DstReg));
+  return Code;
+}
+
 std::vector<uint32_t> BuildStandardEntryThunk(uint64_t ThunkAddr, uint64_t GotSlotAddr, const std::vector<uint32_t>& ArgLoads, bool CopyRet,
                                               uint32_t AdrpReg, uint32_t DstReg, int MovRetPos = 0) {
   std::vector<uint32_t> Code = {
@@ -204,6 +254,99 @@ TEST_CASE("Arm64ECEntryThunk - Reject non-standard, float, sret, clobbered, and 
     CHECK(VerifyArm64ECEntryThunk(Code.data(), Code.size(), ThunkAddr + 2).Kind == Arm64ECStandardEntryThunkKind::None);
     Code[0] ^= 1U;
     CHECK(VerifyArm64ECEntryThunk(Code.data(), Code.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
+  }
+}
+
+TEST_CASE("Arm64ECEntryThunk - Verify all 16 mixed Int+FP and 4 Sret0..3 entry thunk shapes") {
+  constexpr uint64_t ThunkAddr = 0x0000'0001'8003'1000ULL;
+  constexpr uint64_t GotSlot = 0x0000'0001'8090'D458ULL;
+
+  struct FpCase {
+    Arm64ECStandardEntryThunkKind Expected;
+    std::vector<uint32_t> Moves;
+    bool CopyRet;
+  };
+  const std::vector<FpCase> FpCases = {
+    {Arm64ECStandardEntryThunkKind::VoidFmovS0S1, {EncodeFmovS(0, 1)}, false},
+    {Arm64ECStandardEntryThunkKind::IntFmovS0S1, {EncodeFmovS(0, 1)}, true},
+    {Arm64ECStandardEntryThunkKind::VoidFmovS0S1_S1S2, {EncodeFmovS(0, 1), EncodeFmovS(1, 2)}, false},
+    {Arm64ECStandardEntryThunkKind::IntFmovS0S1_S1S2, {EncodeFmovS(0, 1), EncodeFmovS(1, 2)}, true},
+    {Arm64ECStandardEntryThunkKind::VoidFmovS0S1_S1S2_S2S3, {EncodeFmovS(0, 1), EncodeFmovS(1, 2), EncodeFmovS(2, 3)}, false},
+    {Arm64ECStandardEntryThunkKind::IntFmovS0S1_S1S2_S2S3, {EncodeFmovS(0, 1), EncodeFmovS(1, 2), EncodeFmovS(2, 3)}, true},
+    {Arm64ECStandardEntryThunkKind::VoidFmovS0S2, {EncodeFmovS(0, 2)}, false},
+    {Arm64ECStandardEntryThunkKind::IntFmovS0S2, {EncodeFmovS(0, 2)}, true},
+    // Both forward and reverse emit orders observed from arm64ec-w64-mingw32-clang -O2:
+    {Arm64ECStandardEntryThunkKind::VoidFmovS0S2_S1S3, {EncodeFmovS(0, 2), EncodeFmovS(1, 3)}, false},
+    {Arm64ECStandardEntryThunkKind::VoidFmovS0S2_S1S3, {EncodeFmovS(1, 3), EncodeFmovS(0, 2)}, false},
+    {Arm64ECStandardEntryThunkKind::IntFmovS0S2_S1S3, {EncodeFmovS(1, 3), EncodeFmovS(0, 2)}, true},
+    {Arm64ECStandardEntryThunkKind::VoidFmovS0S3, {EncodeFmovS(0, 3)}, false},
+    {Arm64ECStandardEntryThunkKind::IntFmovS0S3, {EncodeFmovS(0, 3)}, true},
+    {Arm64ECStandardEntryThunkKind::VoidFmovD0D1, {EncodeFmovD(0, 1)}, false},
+    {Arm64ECStandardEntryThunkKind::IntFmovD0D1, {EncodeFmovD(0, 1)}, true},
+    {Arm64ECStandardEntryThunkKind::VoidFmovD0D1_D1D2, {EncodeFmovD(0, 1), EncodeFmovD(1, 2)}, false},
+    {Arm64ECStandardEntryThunkKind::VoidFmovD0D2, {EncodeFmovD(0, 2)}, false},
+  };
+  for (const auto& C : FpCases) {
+    const auto Code = BuildStandardEntryThunk(ThunkAddr, GotSlot, C.Moves, C.CopyRet, 8, C.CopyRet ? 1U : 0U, C.CopyRet ? 2 : 0);
+    const auto Res = VerifyArm64ECEntryThunk(Code.data(), Code.size(), ThunkAddr);
+    CHECK(Res.Kind == C.Expected);
+    CHECK(Res.GotSlotAddress == GotSlot);
+    CHECK(Res.VerifiedBytes == Code.size() * sizeof(uint32_t));
+  }
+
+  // Reject mixed S+D widths, mixed stack arg + fmov, unmapped fmov sets, and unsupported IntFmovD0D2.
+  {
+    auto MixedWidth = BuildStandardEntryThunk(ThunkAddr, GotSlot, {EncodeFmovS(0, 1), EncodeFmovD(1, 2)}, false, 8, 0);
+    CHECK(VerifyArm64ECEntryThunk(MixedWidth.data(), MixedWidth.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
+    auto MixedStackFp = BuildStandardEntryThunk(ThunkAddr, GotSlot, {EncodeLdrUImm64(4, 4, 0x20), EncodeFmovS(0, 1)}, false, 8, 0);
+    CHECK(VerifyArm64ECEntryThunk(MixedStackFp.data(), MixedStackFp.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
+    auto BadOrder = BuildStandardEntryThunk(ThunkAddr, GotSlot, {EncodeFmovS(1, 2), EncodeFmovS(0, 1)}, false, 8, 0);
+    CHECK(VerifyArm64ECEntryThunk(BadOrder.data(), BadOrder.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
+    auto UnsupportedIntD0D2 = BuildStandardEntryThunk(ThunkAddr, GotSlot, {EncodeFmovD(0, 2)}, true, 8, 1, 2);
+    CHECK(VerifyArm64ECEntryThunk(UnsupportedIntD0D2.data(), UnsupportedIntD0D2.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
+  }
+
+  // All 4 hidden sret shapes matching real arm64ec-w64-mingw32-clang -O2 `.wowthk$aa` output:
+  struct SretCase {
+    Arm64ECStandardEntryThunkKind Expected;
+    std::vector<uint32_t> Moves;
+    int MovRetPos;
+  };
+  const std::vector<SretCase> SretCases = {
+    {Arm64ECStandardEntryThunkKind::Sret0, {EncodeMovReg64(8, 0), EncodeMovReg64(19, 0)}, 2},
+    {Arm64ECStandardEntryThunkKind::Sret0, {EncodeMovReg64(19, 0), EncodeMovReg64(8, 0)}, 0},
+    {Arm64ECStandardEntryThunkKind::Sret1, {EncodeMovReg64(19, 0), EncodeMovReg64(8, 0), EncodeMovReg64(0, 1)}, 2},
+    {Arm64ECStandardEntryThunkKind::Sret2, {EncodeMovReg64(19, 0), EncodeMovReg64(8, 0), EncodeMovReg64(0, 1), EncodeMovReg64(1, 2)}, 2},
+    {Arm64ECStandardEntryThunkKind::Sret3,
+     {EncodeMovReg64(19, 0), EncodeMovReg64(8, 0), EncodeMovReg64(0, 1), EncodeMovReg64(1, 2), EncodeMovReg64(2, 3)},
+     2},
+  };
+  for (const auto& C : SretCases) {
+    const auto Code = BuildSretEntryThunk(ThunkAddr, GotSlot, C.Moves, 8, 0, C.MovRetPos);
+    const auto Res = VerifyArm64ECEntryThunk(Code.data(), Code.size(), ThunkAddr);
+    CHECK(Res.Kind == C.Expected);
+    CHECK(Res.GotSlotAddress == GotSlot);
+    CHECK(Res.VerifiedBytes == Code.size() * sizeof(uint32_t));
+  }
+
+  // Reject malformed sret thunks: skipped arg shift, missing x19 save, missing `mov x8, x19`,
+  // clobbered `x8` by `ldr x8` after `mov x8, x19`, or broken prologue.
+  {
+    auto SkippedShift = BuildSretEntryThunk(ThunkAddr, GotSlot, {EncodeMovReg64(19, 0), EncodeMovReg64(8, 0), EncodeMovReg64(1, 2)}, 8, 0);
+    CHECK(VerifyArm64ECEntryThunk(SkippedShift.data(), SkippedShift.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
+
+    auto NoX19 = BuildSretEntryThunk(ThunkAddr, GotSlot, {EncodeMovReg64(8, 0), EncodeMovReg64(0, 1)}, 8, 0);
+    CHECK(VerifyArm64ECEntryThunk(NoX19.data(), NoX19.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
+
+    auto NoMovRet = BuildSretEntryThunk(ThunkAddr, GotSlot, {EncodeMovReg64(19, 0), EncodeMovReg64(8, 0), EncodeMovReg64(0, 1)}, 8, 0, -1);
+    CHECK(VerifyArm64ECEntryThunk(NoMovRet.data(), NoMovRet.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
+
+    auto ClobberX8After = BuildSretEntryThunk(ThunkAddr, GotSlot, {EncodeMovReg64(19, 0), EncodeMovReg64(8, 0), EncodeMovReg64(0, 1)}, 1, 8, 0);
+    CHECK(VerifyArm64ECEntryThunk(ClobberX8After.data(), ClobberX8After.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
+
+    auto BadPrologue = BuildSretEntryThunk(ThunkAddr, GotSlot, {EncodeMovReg64(19, 0), EncodeMovReg64(8, 0)}, 8, 0);
+    BadPrologue[5] ^= 1U; // Corrupt `str x19, [sp, #160]`
+    CHECK(VerifyArm64ECEntryThunk(BadPrologue.data(), BadPrologue.size(), ThunkAddr).Kind == Arm64ECStandardEntryThunkKind::None);
   }
 }
 
@@ -474,54 +617,160 @@ TEST_CASE("Arm64ECEntryThunk - VerifyArm64ECPureLeafSafety memory provenance") {
     const auto Res = VerifyArm64ECPureLeafSafety(Code, 3);
     CHECK(Res.Safety == Arm64ECPureLeafSafety::PureSinglePtrX0);
   }
-  // 7. Reject: offset > 0x1f (`add x8, x0, #0x30; mov w9, #1; ldaddal w9, w8, [x8]; add w0, w8, #1; ret`)
+  // 7. Extended PureReadOnlyOrAtomic: wide-offset LSE atomic (`add x8, x0, #0x30; ldaddal w9, w8, [x8]; ret`)
   {
     const uint32_t Code[] = {0x9100C008U, 0x52800029U, 0xB8E90108U, 0x11000500U, 0xD65F03C0U};
-    CHECK(VerifyArm64ECPureLeafSafety(Code, 5).Safety == Arm64ECPureLeafSafety::Unsafe);
+    CHECK(VerifyArm64ECPureLeafSafety(Code, 5).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
   }
-  // 8. Reject: 8-byte load straddling 32B span (`ldr x0, [x0, #0x18]` ok vs `[x0, #0x1c]` / `ldur x0, [x0, #0x1c]` unsafe)
+  // 8. 8-byte load in [24, 32) stays legacy PureSinglePtrX0; unaligned wide read (`ldur x0, [x0, #0x1c]`) upgrades to PureReadOnlyOrAtomic;
+  //    unaligned 8-byte store (`stur x1, [x0, #0x1c]`) stays Unsafe.
   {
-    const uint32_t OkCode[] = {0xF9400C00U, 0xD65F03C0U};  // ldr x0, [x0, #0x18] -> [24, 32)
-    const uint32_t BadCode[] = {0xF841C000U, 0xD65F03C0U}; // ldur x0, [x0, #0x1c] -> [28, 36)
+    const uint32_t OkCode[] = {0xF9400C00U, 0xD65F03C0U};   // ldr x0, [x0, #0x18] -> [24, 32)
+    const uint32_t ReadWide[] = {0xF841C000U, 0xD65F03C0U}; // ldur x0, [x0, #0x1c] -> read-only
+    const uint32_t BadStore[] = {0xF801C001U, 0xD65F03C0U}; // stur x1, [x0, #0x1c] -> misaligned store!
     CHECK(VerifyArm64ECPureLeafSafety(OkCode, 2).Safety == Arm64ECPureLeafSafety::PureSinglePtrX0);
-    CHECK(VerifyArm64ECPureLeafSafety(BadCode, 2).Safety == Arm64ECPureLeafSafety::Unsafe);
+    CHECK(VerifyArm64ECPureLeafSafety(ReadWide, 2).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
+    CHECK(VerifyArm64ECPureLeafSafety(BadStore, 2).Safety == Arm64ECPureLeafSafety::Unsafe);
   }
-  // 9. Reject: dereferencing x1 (`ldr w0, [x1, #0x04]; ret`)
+  // 9. Extended PureReadOnlyOrAtomic: dereferencing x1 read-only (`ldr w0, [x1, #0x04]; ret`)
   {
     const uint32_t Code[] = {0xB9400420U, 0xD65F03C0U};
-    CHECK(VerifyArm64ECPureLeafSafety(Code, 2).Safety == Arm64ECPureLeafSafety::Unsafe);
+    CHECK(VerifyArm64ECPureLeafSafety(Code, 2).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
   }
-  // 10. Reject: pointer chasing from x0 (`ldr x8, [x0]; ldr w0, [x8]; ret`) or TEB (`ldr x8, [x18, #0x60]; ldr w0, [x8]; ret`)
+  // 10. Extended PureReadOnlyOrAtomic: pointer chasing from x0 or TEB (`ldr x8, [x0]; ldr w0, [x8]; ret`)
   {
     const uint32_t ChaseX0[] = {0xF9400008U, 0xB9400100U, 0xD65F03C0U};
     const uint32_t ChaseTeb[] = {0xF9403248U, 0xB9400100U, 0xD65F03C0U};
-    CHECK(VerifyArm64ECPureLeafSafety(ChaseX0, 3).Safety == Arm64ECPureLeafSafety::Unsafe);
-    CHECK(VerifyArm64ECPureLeafSafety(ChaseTeb, 3).Safety == Arm64ECPureLeafSafety::Unsafe);
+    CHECK(VerifyArm64ECPureLeafSafety(ChaseX0, 3).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
+    CHECK(VerifyArm64ECPureLeafSafety(ChaseTeb, 3).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
   }
   // 11. Reject: two stores on same path (`str w1, [x0, #0x08]; str w2, [x0, #0x10]; ret`)
   {
     const uint32_t Code[] = {0xB9000801U, 0xB9001002U, 0xD65F03C0U};
     CHECK(VerifyArm64ECPureLeafSafety(Code, 3).Safety == Arm64ECPureLeafSafety::Unsafe);
   }
-  // 12. Reject: clobbering x1 before faulting x0 load (`mov w1, #1; ldr w0, [x0, #0x04]; ret`)
+  // 12. Extended PureReadOnlyOrAtomic: clobbering x1 before faulting x0 read (spilled x0..x3 restores x1 cleanly!)
   {
     const uint32_t Code[] = {0x52800021U, 0xB9400400U, 0xD65F03C0U};
-    CHECK(VerifyArm64ECPureLeafSafety(Code, 3).Safety == Arm64ECPureLeafSafety::Unsafe);
+    CHECK(VerifyArm64ECPureLeafSafety(Code, 3).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
   }
-  // 13. Reject: unaligned atomic (`add x8, x0, #0x02; ldaddal w9, w8, [x8]; ret`)
+  // 13. Reject: provably misaligned atomic (`add x8, x0, #0x02; ldaddal w9, w8, [x8]; ret`)
   {
     const uint32_t Code[] = {0x91000808U, 0xB8E90108U, 0xD65F03C0U};
     CHECK(VerifyArm64ECPureLeafSafety(Code, 3).Safety == Arm64ECPureLeafSafety::Unsafe);
   }
-  // 14. Reject: backward branch / spin loop (`ldaxr w8, [x0]; add w8, w8, #1; stlxr w9, w8, [x0]; cbnz w9, -12; ret`)
+  // 14. Extended PureReadOnlyOrAtomic: real arm64ec-w64-mingw32-clang -O2 LL/SC AddRef loop (+0x48)
   {
-    const uint32_t Code[] = {0x885FFC08U, 0x11000508U, 0x8809FC08U, 0x35FFFFA9U, 0xD65F03C0U};
-    CHECK(VerifyArm64ECPureLeafSafety(Code, 5).Safety == Arm64ECPureLeafSafety::Unsafe);
+    const uint32_t Code[] = {0x91012008U, 0x885FFD09U, 0x11000520U, 0x8809FD00U, 0x35FFFFA9U, 0xD65F03C0U};
+    CHECK(VerifyArm64ECPureLeafSafety(Code, 6).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
   }
-  // 15. Reject: register-offset load (`ldr w0, [x0, x1, lsl #2]; ret`)
+  // 15. Extended PureReadOnlyOrAtomic: register-offset read-only table load (`ldr w0, [x0, x1, lsl #2]; ret`) & LDAPR
   {
-    const uint32_t Code[] = {0xB8617800U, 0xD65F03C0U};
-    CHECK(VerifyArm64ECPureLeafSafety(Code, 2).Safety == Arm64ECPureLeafSafety::Unsafe);
+    const uint32_t RegOffLoad[] = {0xB8617800U, 0xD65F03C0U};
+    const uint32_t LdapRX0[] = {0xB8BFC000U, 0xD65F03C0U}; // ldapr w0, [x0] -> fits [0, 32) single-ptr tier
+    const uint32_t LdapRX1[] = {0xB8BFC020U, 0xD65F03C0U}; // ldapr w0, [x1] -> extended read-only tier
+    CHECK(VerifyArm64ECPureLeafSafety(RegOffLoad, 2).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
+    CHECK(VerifyArm64ECPureLeafSafety(LdapRX0, 2).Safety == Arm64ECPureLeafSafety::PureSinglePtrX0);
+    CHECK(VerifyArm64ECPureLeafSafety(LdapRX1, 2).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
+  }
+  // 16. Real arm64ec-w64-mingw32-clang -O2 COM methods: PureAlignedWriteX0, PureAlignedWriteX1, 1B STRB, 8B STP w, and 96-insn DAG.
+  {
+    // com_set_flags: str w1, [x0, #0x4c]; ret -> PureAlignedWriteX0
+    const uint32_t SetFlags[] = {0xB9004C01U, 0xD65F03C0U};
+    CHECK(VerifyArm64ECPureLeafSafety(SetFlags, 2).Safety == Arm64ECPureLeafSafety::PureAlignedWriteX0);
+
+    // com_get_cpu_handle: ldr x8, [x0, #0x58]; mov x0, x1; str x8, [x1]; ret -> PureAlignedWriteX1
+    const uint32_t GetCpuHandle[] = {0xF9402C08U, 0xAA0103E0U, 0xF9000028U, 0xD65F03C0U};
+    CHECK(VerifyArm64ECPureLeafSafety(GetCpuHandle, 4).Safety == Arm64ECPureLeafSafety::PureAlignedWriteX1);
+
+    // 1-byte store to unknown/pointer-chased base never straddles a page -> PureReadOnlyOrAtomic
+    const uint32_t StrbChase[] = {0xF9403008U, 0x39000101U, 0xD65F03C0U}; // ldr x8, [x0, #0x60]; strb w1, [x8]; ret
+    CHECK(VerifyArm64ECPureLeafSafety(StrbChase, 3).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
+
+    // 8-byte aligned STP of two 32-bit regs to x0 + 0x40 -> PureAlignedWriteX0 (single 8B atomic-aligned span)
+    const uint32_t StpW[] = {0x29080C02U, 0xD65F03C0U}; // stp w2, w3, [x0, #0x40]; ret
+    CHECK(VerifyArm64ECPureLeafSafety(StpW, 2).Safety == Arm64ECPureLeafSafety::PureAlignedWriteX0);
+
+    // 96-insn read-only DAG (> 64, <= 128) accepted as PureReadOnlyOrAtomic; 129-insn leaf rejected.
+    std::vector<uint32_t> LongDag(96, 0xD503201FU); // nops
+    LongDag[0] = 0xF9402800U;                       // ldr x0, [x0, #0x50]
+    LongDag.back() = 0xD65F03C0U;                   // ret
+    CHECK(VerifyArm64ECPureLeafSafety(LongDag.data(), LongDag.size()).Safety == Arm64ECPureLeafSafety::PureReadOnlyOrAtomic);
+
+    std::vector<uint32_t> TooLong(129, 0xD503201FU);
+    TooLong.back() = 0xD65F03C0U;
+    CHECK(VerifyArm64ECPureLeafSafety(TooLong.data(), TooLong.size()).Safety == Arm64ECPureLeafSafety::Unsafe);
+  }
+  // 17. Adversarial negatives: MUST all stay Unsafe.
+  {
+    // 16-byte STP x2, x3, [x0, #0x40] can straddle a 4 KB page even when x0 is 8-byte aligned!
+    const uint32_t StpX[] = {0xA9040C02U, 0xD65F03C0U};
+    CHECK(VerifyArm64ECPureLeafSafety(StpX, 2).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // Memory load AFTER a store on extended tier (post-write fault would double-commit!)
+    const uint32_t LoadAfterStore[] = {0xB9004001U, 0xB9404800U, 0xD65F03C0U}; // str w1, [x0, #0x40]; ldr w0, [x0, #0x48]; ret
+    CHECK(VerifyArm64ECPureLeafSafety(LoadAfterStore, 3).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // 4-byte store to pointer-chased base (unknown runtime alignment)
+    const uint32_t ChaseStore4B[] = {0xF9402008U, 0xB9000101U, 0xD65F03C0U};
+    CHECK(VerifyArm64ECPureLeafSafety(ChaseStore4B, 3).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // 4-byte register-offset store
+    const uint32_t RegOffStore4B[] = {0xB8217802U, 0xD65F03C0U}; // str w2, [x0, x1, lsl #2]; ret
+    CHECK(VerifyArm64ECPureLeafSafety(RegOffStore4B, 2).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // Dual X0Const + X1Const aligned write diamond (cannot guard both x0 and x1 in a single tier)
+    const uint32_t DualX0X1[] = {
+      0x34000062U, // cbz w2, +3 (idx 3)
+      0xB9004003U, // str w3, [x0, #0x40]
+      0xD65F03C0U, // ret
+      0xB9004023U, // str w3, [x1, #0x40]
+      0xD65F03C0U, // ret
+    };
+    CHECK(VerifyArm64ECPureLeafSafety(DualX0X1, 5).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // Unallocated LSE atomic (opc > 8)
+    const uint32_t BadLse[] = {0xB8E9A108U, 0xD65F03C0U};
+    CHECK(VerifyArm64ECPureLeafSafety(BadLse, 2).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // Non-LL/SC backward loop (`subs w0, w0, #1; b.ne -4; ret`)
+    const uint32_t PlainLoop[] = {0x71000400U, 0x54FFFFE1U, 0xD65F03C0U};
+    CHECK(VerifyArm64ECPureLeafSafety(PlainLoop, 3).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // LL/SC loop modifying Rn (`add x8, x8, #4` inside loop)
+    const uint32_t MutateRnLoop[] = {0x91012008U, 0x885FFD09U, 0x91001108U, 0x8809FD00U, 0x35FFFFA9U, 0xD65F03C0U};
+    CHECK(VerifyArm64ECPureLeafSafety(MutateRnLoop, 6).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // LL/SC loop with interior memory load
+    const uint32_t InteriorLoadLoop[] = {0x91012008U, 0x885FFD09U, 0xB940000AU, 0x8809FD0AU, 0x35FFFFA9U, 0xD65F03C0U};
+    CHECK(VerifyArm64ECPureLeafSafety(InteriorLoadLoop, 6).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // External branch jumping into LL/SC loop interior
+    const uint32_t MidEntryLoop[] = {
+      0x34000062U, // cbz w2, +3 (lands on add w0 inside loop!)
+      0x91012008U, // add x8, x0, #0x48
+      0x885FFD09U, // ldaxr w9, [x8]
+      0x11000520U, // add w0, w9, #1
+      0x8809FD00U, // stlxr w9, w0, [x8]
+      0x35FFFFA9U, // cbnz w9, -12
+      0xD65F03C0U, // ret
+    };
+    CHECK(VerifyArm64ECPureLeafSafety(MidEntryLoop, 7).Safety == Arm64ECPureLeafSafety::Unsafe);
+
+    // Adversarial LL/SC loop that modifies x1 AFTER an early-exit branch to `str x9, [x1]`:
+    // pre-widening LoopClobberMask at Header must widen x1 to Unknown before the early exit!
+    const uint32_t ClobberBeforeEarlyExit[] = {
+      0x885FFC09U, // 0: ldaxr w9, [x0]
+      0x350000C9U, // 1: cbnz w9, +6 (idx 7)
+      0x91000421U, // 2: add x1, x1, #1 (misaligns x1 on retry iteration!)
+      0x880AFC02U, // 3: stlxr w10, w2, [x0]
+      0x35FFFF8AU, // 4: cbnz w10, -16 (idx 0)
+      0xD65F03C0U, // 5: ret
+      0xD503201FU, // 6: nop
+      0xF9000029U, // 7: str x9, [x1]  <-- MUST be rejected because x1 is widened at Header!
+      0xD65F03C0U, // 8: ret
+    };
+    CHECK(VerifyArm64ECPureLeafSafety(ClobberBeforeEarlyExit, 9).Safety == Arm64ECPureLeafSafety::Unsafe);
   }
 }
 
@@ -1455,5 +1704,585 @@ TEST_CASE("Arm64ECFusedEntry - VIXL instruction-count microbenchmark (before vs 
   CHECK(AutoLeafOvh <= Base4Ovh / 2);
   CHECK(OptCbRet.Insns < BaseCbRet.Insns);
   CHECK(OptCbRet.IndBranches == BaseCbRet.IndBranches - 1);
+}
+
+TEST_CASE("Arm64ECFusedEntry - Expanded zero-FPCR leaves & Mixed-FP / Sret fused bridges (VIXL correctness & AFP benchmark)") {
+  // End-to-end VIXL functional verification + quantitative benchmark with AFPActive == 1 (active x86 FP state)
+  // using real arm64ec-w64-mingw32-clang -O2 compiled COM/DX12 leaf bodies and mixed-FP/sret entry thunks.
+  using namespace ARMEmitter;
+  constexpr size_t BufSize = 32768;
+  uint8_t* Buf = static_cast<uint8_t*>(mmap(nullptr, BufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Buf != MAP_FAILED);
+
+  struct alignas(64) BenchComObj {
+    uint64_t Vtbl {};
+    uint8_t Pad[0x40] {};
+    uint32_t RefCount {10};                        // +0x48
+    uint32_t Flags {0};                            // +0x4c
+    uint64_t GpuVa {0x0000'DEAD'BEEF'0000ULL};     // +0x50
+    uint64_t CpuHandle {0x0000'CAFE'BABE'1234ULL}; // +0x58
+  };
+  static_assert(offsetof(BenchComObj, RefCount) == 0x48);
+  static_assert(offsetof(BenchComObj, GpuVa) == 0x50);
+  static_assert(offsetof(BenchComObj, CpuHandle) == 0x58);
+
+  MockStateFrame Frame {};
+  MockCpuArea CpuArea {};
+  MockEC_TEB Teb {};
+  std::array<uint64_t, 64> GuestStack {};
+  std::array<uint64_t, 64> EmuStack {};
+  std::array<uint64_t, 32> CallRetStack {};
+  uint64_t OutHandle {};
+  std::array<uint64_t, 4> OutDesc {};
+  float ObservedFloat0 {};
+  float ObservedFloat1 {};
+  double ObservedDouble0 {};
+
+  ARMEmitter::Emitter Emit(Buf, BufSize);
+  const auto Align16 = [&]() {
+    while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
+      Emit.nop();
+    }
+  };
+  const auto EmitMov64 = [&](XRegister Dst, uint64_t Val) {
+    Emit.movz(Size::i64Bit, Dst.R(), static_cast<uint16_t>(Val & 0xFFFF));
+    Emit.movk(Size::i64Bit, Dst.R(), static_cast<uint16_t>((Val >> 16) & 0xFFFF), 16);
+    Emit.movk(Size::i64Bit, Dst.R(), static_cast<uint16_t>((Val >> 32) & 0xFFFF), 32);
+    Emit.movk(Size::i64Bit, Dst.R(), static_cast<uint16_t>((Val >> 48) & 0xFFFF), 48);
+  };
+
+  Align16();
+  const uint64_t SentinelDonePC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(Size::i64Bit, Reg::r20, 1);
+  Emit.br(XReg::x21);
+
+  Align16();
+  const uint64_t SentinelMissPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.movz(Size::i64Bit, Reg::r20, 2);
+  Emit.br(XReg::x21);
+
+  // Real FastLeaf stubs from Arm64ECFastLeaves.h:
+  const FEXCore::CPU::Arm64ECFastLeafOffsets LeafOffsets {
+    .SuspendDoorbell = offsetof(MockStateFrame, SuspendDoorbell),
+    .CallRetSP = offsetof(MockStateFrame, CallRetSP),
+    .StateRIP = offsetof(MockStateFrame, StateRIP),
+    .ExitFunctionEC = offsetof(MockStateFrame, ExitFunctionEC),
+    .DispatcherLoopTop = offsetof(MockStateFrame, DispatcherLoopTop),
+    .WineQpcArm64Info = 0,
+  };
+  const auto LeafAddrs = FEXCore::CPU::EmitArm64ECFastLeaves(Emit, LeafOffsets, /*SupportsAtomics=*/true);
+
+  // Real clang -O2 COM leaf #1: com_addref (+0x48 LL/SC) -> PureReadOnlyOrAtomic
+  Align16();
+  const uint64_t ComAddRefPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.dc32(0x91012008U); // add x8, x0, #0x48
+  Emit.dc32(0x885FFD09U); // ldaxr w9, [x8]
+  Emit.dc32(0x11000520U); // add w0, w9, #1
+  Emit.dc32(0x8809FD00U); // stlxr w9, w0, [x8]
+  Emit.dc32(0x35FFFFA9U); // cbnz w9, -12
+  Emit.dc32(0xD65F03C0U); // ret
+
+  // Real clang -O2 COM leaf #2: com_get_gpu_va (+0x50) -> PureReadOnlyOrAtomic
+  Align16();
+  const uint64_t ComGetGpuVaPC = Emit.GetCursorAddress<uint64_t>();
+  Emit.dc32(0xF9402800U); // ldr x0, [x0, #0x50]
+  Emit.dc32(0xD65F03C0U); // ret
+
+  // Real clang -O2 COM leaf #3: com_get_cpu_handle (+0x58 -> [x1]) -> PureAlignedWriteX1
+  Align16();
+  const uint64_t ComGetCpuHandlePC = Emit.GetCursorAddress<uint64_t>();
+  Emit.dc32(0xF9402C08U); // ldr x8, [x0, #0x58]
+  Emit.dc32(0xAA0103E0U); // mov x0, x1
+  Emit.dc32(0xF9000028U); // str x8, [x1]
+  Emit.dc32(0xD65F03C0U); // ret
+
+  // Mixed Int+FP callee: stores s0, s1 into ObservedFloat0/1, clobbers q6, returns (x0 + x1) in x0.
+  Align16();
+  const uint64_t MixedFpCalleePC = Emit.GetCursorAddress<uint64_t>();
+  EmitMov64(XReg::x10, reinterpret_cast<uint64_t>(&ObservedFloat0));
+  Emit.str(VReg::v0.S(), XReg::x10, 0);
+  EmitMov64(XReg::x10, reinterpret_cast<uint64_t>(&ObservedFloat1));
+  Emit.str(VReg::v1.S(), XReg::x10, 0);
+  Emit.movi(SubRegSize::i8Bit, VReg::v6.Q(), 0xEE);
+  Emit.add(Size::i64Bit, Reg::r0, Reg::r0, Reg::r1);
+  Emit.ret();
+
+  // Double mixed Int+FP callee: stores d0 into ObservedDouble0, clobbers q6.
+  Align16();
+  const uint64_t MixedDoubleCalleePC = Emit.GetCursorAddress<uint64_t>();
+  EmitMov64(XReg::x10, reinterpret_cast<uint64_t>(&ObservedDouble0));
+  Emit.str(VReg::v0.D(), XReg::x10, 0);
+  Emit.movi(SubRegSize::i8Bit, VReg::v6.Q(), 0xDD);
+  Emit.ret();
+
+  // Sret3 callee: writes {x0, x1, x2, 0x9999} into [x8], clobbers x0..x3, q6, x28.
+  Align16();
+  const uint64_t SretCalleePC = Emit.GetCursorAddress<uint64_t>();
+  Emit.stp<IndexType::OFFSET>(XReg::x0, XReg::x1, XReg::x8, 0);
+  Emit.movz(Size::i64Bit, Reg::r10, 0x9999);
+  Emit.stp<IndexType::OFFSET>(XReg::x2, XReg::x10, XReg::x8, 16);
+  Emit.movz(Size::i64Bit, Reg::r0, 0xBAD0);
+  Emit.movz(Size::i64Bit, Reg::r1, 0xBAD1);
+  Emit.movz(Size::i64Bit, Reg::r2, 0xBAD2);
+  Emit.movz(Size::i64Bit, Reg::r28, 0xDEAD);
+  Emit.movi(SubRegSize::i8Bit, VReg::v6.Q(), 0xCC);
+  Emit.ret();
+
+  // Shared ExitFunctionECFusedFastReturn matching Module.S:
+  Align16();
+  BiDirectionalLabel l_FusedRet;
+  ForwardLabel l_FusedRetMiss;
+  (void)Emit.Bind(&l_FusedRet);
+  Emit.ldr(XReg::x15, XReg::x18, 0x1788);
+  (void)Emit.cbz(Size::i64Bit, Reg::r15, &l_FusedRetMiss);
+  Emit.ldr(XReg::x16, XReg::x15, 0x30);
+  Emit.ldr(XReg::x10, XReg::x15, 0x8);
+  (void)Emit.cbz(Size::i64Bit, Reg::r16, &l_FusedRetMiss);
+  Emit.ldr(XReg::x17, XReg::x16, 0xB0);
+  Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x12, XReg::x17, 0);
+  Emit.sub(Size::i64Bit, Reg::r11, Reg::r11, Reg::r30);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r11, &l_FusedRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r12, &l_FusedRetMiss);
+  Emit.movz(Size::i32Bit, Reg::r11, 1);
+  Emit.strb(WReg::w11, XReg::x15, 0);
+  Emit.mov(XReg::x28, XReg::x16);
+  Emit.add(Size::i64Bit, Reg::r23, Reg::rsp, 0);
+  Emit.add(Size::i64Bit, Reg::rsp, Reg::r10, 0);
+  Emit.mov(XReg::x10, XReg::x30);
+  Emit.add(Size::i64Bit, Reg::r17, Reg::r17, 0x10);
+  Emit.ret(XReg::x12);
+  (void)Emit.Bind(&l_FusedRetMiss);
+  EmitMov64(XReg::x16, SentinelMissPC);
+  Emit.br(XReg::x16);
+
+  // Baseline RetToEntryThunk + GOT slot + ExitFunctionECDirect for apples-to-apples mixed-FP / sret comparison:
+  Align16();
+  const uint64_t RetToEntryPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    Emit.mov(XReg::x9, XReg::x30);
+    Emit.ldr(XReg::x15, XReg::x18, 0x1788);
+    ForwardLabel l_Flag;
+    (void)Emit.adr(XReg::x10, &l_Flag);
+    Emit.ldr(WReg::w10, XReg::x10, 0);
+    Emit.ldr(XReg::x16, XReg::x15, 0x30);
+    Emit.ldr(XReg::x10, XReg::x15, 0x8);
+    Emit.ldr(XReg::x17, XReg::x16, 0xB0);
+    Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x12, XReg::x17, 0);
+    Emit.sub(Size::i64Bit, Reg::r11, Reg::r11, Reg::r9);
+    Emit.movz(Size::i32Bit, Reg::r11, 1);
+    Emit.strb(WReg::w11, XReg::x15, 0);
+    Emit.mov(XReg::x28, XReg::x16);
+    Emit.add(Size::i64Bit, Reg::r23, Reg::rsp, 0);
+    Emit.add(Size::i64Bit, Reg::rsp, Reg::r10, 0);
+    Emit.mov(XReg::x10, XReg::x9);
+    Emit.add(Size::i64Bit, Reg::r17, Reg::r17, 0x10);
+    Emit.ret(XReg::x12);
+    (void)Emit.Bind(&l_Flag);
+    Emit.dc32(1);
+  }
+  Align16();
+  const uint64_t GotSlotInBuf = Emit.GetCursorAddress<uint64_t>();
+  Emit.dc64(RetToEntryPC);
+
+  Align16();
+  const uint64_t ExitDirectPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    ForwardLabel l_NoAFP;
+    Emit.ldrb(WReg::w17, XReg::x28, 0x534);
+    Emit.ldr(XReg::x16, XReg::x18, 0x1788);
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_NoAFP);
+    Emit.mrs(Reg::r17, SystemRegister::FPCR);
+    Emit.and_(Size::i64Bit, Reg::r17, Reg::r17, ~uint64_t {6});
+    Emit.msr(SystemRegister::FPCR, Reg::r17);
+    Emit.strb(WReg::zr, XReg::x28, 0x534);
+    (void)Emit.Bind(&l_NoAFP);
+    Emit.strb(WReg::zr, XReg::x16, 0);
+    Emit.ldr(WReg::w17, XReg::x28, 0x530);
+    Emit.add(Size::i64Bit, Reg::r4, Reg::rsp, 0);
+    Emit.ldr<IndexType::POST>(XReg::x30, XReg::x4, 8);
+    Emit.add(Size::i64Bit, Reg::rsp, Reg::r4, 0);
+    Emit.br(XReg::x10);
+  }
+
+  // Emit baseline unfused $ientry_thunks (Mixed Int+FP IntFmovS0S2_S1S3 & Sret3)
+  Align16();
+  const uint64_t BaselineMixedFpThunkPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    Emit.dc32(0xADBA9FE6U);
+    Emit.dc32(0xAD0127E8U);
+    Emit.dc32(0xAD022FEAU);
+    Emit.dc32(0xAD0337ECU);
+    Emit.dc32(0xAD043FEEU);
+    Emit.dc32(0xA90A7BFDU);
+    Emit.dc32(0x910283FDU);
+    Emit.dc32(EncodeFmovS(1, 3));
+    Emit.dc32(EncodeFmovS(0, 2));
+    Emit.blr(XReg::x9);
+    const int64_t GotRel = static_cast<int64_t>(GotSlotInBuf) - Emit.GetCursorAddress<int64_t>();
+    Emit.dc32(0x10000001U | ((static_cast<uint32_t>(GotRel) & 3U) << 29U) | (((static_cast<uint32_t>(GotRel >> 2) & 0x7FFFFU)) << 5U));
+    Emit.mov(XReg::x8, XReg::x0);
+    Emit.ldr(XReg::x1, XReg::x1, 0);
+    Emit.dc32(0xA94A7BFDU);
+    Emit.dc32(0xAD443FEEU);
+    Emit.dc32(0xAD4337ECU);
+    Emit.dc32(0xAD422FEAU);
+    Emit.dc32(0xAD4127E8U);
+    Emit.dc32(0xACC59FE6U);
+    Emit.br(XReg::x1);
+  }
+
+  Align16();
+  const uint64_t BaselineSret3ThunkPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    Emit.dc32(0xADBA1FE6U);
+    Emit.dc32(0xAD0127E8U);
+    Emit.dc32(0xAD022FEAU);
+    Emit.dc32(0xAD0337ECU);
+    Emit.dc32(0xAD043FEEU);
+    Emit.dc32(0xF90053F3U);
+    Emit.dc32(0xA90AFBFDU);
+    Emit.dc32(0x9102A3FDU);
+    Emit.mov(XReg::x19, XReg::x0);
+    Emit.mov(XReg::x8, XReg::x0);
+    Emit.mov(XReg::x0, XReg::x1);
+    Emit.mov(XReg::x1, XReg::x2);
+    Emit.mov(XReg::x2, XReg::x3);
+    Emit.blr(XReg::x9);
+    const int64_t GotRel = static_cast<int64_t>(GotSlotInBuf) - Emit.GetCursorAddress<int64_t>();
+    Emit.dc32(0x10000001U | ((static_cast<uint32_t>(GotRel) & 3U) << 29U) | (((static_cast<uint32_t>(GotRel >> 2) & 0x7FFFFU)) << 5U));
+    Emit.ldr(XReg::x0, XReg::x1, 0);
+    Emit.mov(XReg::x8, XReg::x19);
+    Emit.dc32(0xA94AFBFDU);
+    Emit.dc32(0xF94053F3U);
+    Emit.dc32(0xAD443FEEU);
+    Emit.dc32(0xAD4337ECU);
+    Emit.dc32(0xAD422FEAU);
+    Emit.dc32(0xAD4127E8U);
+    Emit.dc32(0xACC61FE6U);
+    Emit.br(XReg::x0);
+  }
+
+  // Emit fused stubs matching Module.S for Int4, IntFmovS0S2_S1S3, VoidFmovD0D1, and Sret3:
+  auto EmitFused176Stub = [&](const std::vector<uint32_t>& PreInsns, bool CopyRet) -> uint64_t {
+    Align16();
+    const uint64_t PC = Emit.GetCursorAddress<uint64_t>();
+    ForwardLabel l_NoAFP;
+    Emit.ldrb(WReg::w17, XReg::x28, 0x534);
+    Emit.ldr(XReg::x16, XReg::x18, 0x1788);
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_NoAFP);
+    Emit.mrs(Reg::r17, SystemRegister::FPCR);
+    Emit.and_(Size::i64Bit, Reg::r17, Reg::r17, ~uint64_t {6});
+    Emit.msr(SystemRegister::FPCR, Reg::r17);
+    Emit.strb(WReg::zr, XReg::x28, 0x534);
+    (void)Emit.Bind(&l_NoAFP);
+    Emit.strb(WReg::zr, XReg::x16, 0);
+    Emit.ldr(WReg::w17, XReg::x28, 0x530);
+    Emit.add(Size::i64Bit, Reg::r4, Reg::rsp, 0);
+    Emit.ldr<IndexType::POST>(XReg::x30, XReg::x4, 8);
+    Emit.add(Size::i64Bit, Reg::rsp, Reg::r4, 0);
+    Emit.dc32(0xADBA9FE6U);
+    Emit.dc32(0xAD0127E8U);
+    Emit.dc32(0xAD022FEAU);
+    Emit.dc32(0xAD0337ECU);
+    Emit.dc32(0xAD043FEEU);
+    Emit.dc32(0xA90A7BFDU);
+    Emit.dc32(0x910283FDU);
+    for (uint32_t W : PreInsns) {
+      Emit.dc32(W);
+    }
+    Emit.blr(XReg::x9);
+    if (CopyRet) {
+      Emit.mov(XReg::x8, XReg::x0);
+    }
+    Emit.dc32(0xA94A7BFDU);
+    Emit.dc32(0xAD443FEEU);
+    Emit.dc32(0xAD4337ECU);
+    Emit.dc32(0xAD422FEAU);
+    Emit.dc32(0xAD4127E8U);
+    Emit.dc32(0xACC59FE6U);
+    (void)Emit.b(&l_FusedRet);
+    return PC;
+  };
+
+  auto EmitFusedSretStub = [&](uint32_t RegArgs) -> uint64_t {
+    Align16();
+    const uint64_t PC = Emit.GetCursorAddress<uint64_t>();
+    ForwardLabel l_NoAFP;
+    Emit.ldrb(WReg::w17, XReg::x28, 0x534);
+    Emit.ldr(XReg::x16, XReg::x18, 0x1788);
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_NoAFP);
+    Emit.mrs(Reg::r17, SystemRegister::FPCR);
+    Emit.and_(Size::i64Bit, Reg::r17, Reg::r17, ~uint64_t {6});
+    Emit.msr(SystemRegister::FPCR, Reg::r17);
+    Emit.strb(WReg::zr, XReg::x28, 0x534);
+    (void)Emit.Bind(&l_NoAFP);
+    Emit.strb(WReg::zr, XReg::x16, 0);
+    Emit.ldr(WReg::w17, XReg::x28, 0x530);
+    Emit.add(Size::i64Bit, Reg::r4, Reg::rsp, 0);
+    Emit.ldr<IndexType::POST>(XReg::x30, XReg::x4, 8);
+    Emit.add(Size::i64Bit, Reg::rsp, Reg::r4, 0);
+    Emit.dc32(0xADBA1FE6U);
+    Emit.dc32(0xAD0127E8U);
+    Emit.dc32(0xAD022FEAU);
+    Emit.dc32(0xAD0337ECU);
+    Emit.dc32(0xAD043FEEU);
+    Emit.dc32(0xF90053F3U);
+    Emit.dc32(0xA90AFBFDU);
+    Emit.dc32(0x9102A3FDU);
+    Emit.mov(XReg::x19, XReg::x0);
+    Emit.mov(XReg::x8, XReg::x0);
+    if (RegArgs >= 1) {
+      Emit.mov(XReg::x0, XReg::x1);
+    }
+    if (RegArgs >= 2) {
+      Emit.mov(XReg::x1, XReg::x2);
+    }
+    if (RegArgs >= 3) {
+      Emit.mov(XReg::x2, XReg::x3);
+    }
+    Emit.blr(XReg::x9);
+    Emit.mov(XReg::x8, XReg::x19);
+    Emit.dc32(0xA94AFBFDU);
+    Emit.dc32(0xF94053F3U);
+    Emit.dc32(0xAD443FEEU);
+    Emit.dc32(0xAD4337ECU);
+    Emit.dc32(0xAD422FEAU);
+    Emit.dc32(0xAD4127E8U);
+    Emit.dc32(0xACC61FE6U);
+    (void)Emit.b(&l_FusedRet);
+    return PC;
+  };
+
+  const uint64_t FusedInt4PC = EmitFused176Stub({}, true);
+  const uint64_t FusedIntFmovS0S2_S1S3PC = EmitFused176Stub({EncodeFmovS(0, 2), EncodeFmovS(1, 3)}, true);
+  const uint64_t FusedVoidFmovD0D1PC = EmitFused176Stub({EncodeFmovD(0, 1)}, false);
+  const uint64_t FusedSret3PC = EmitFusedSretStub(3);
+
+  // Direct-call site helper for DirectCallECLeaf*Direct benchmarking:
+  Align16();
+  const uint64_t DirectCallBenchSitePC = Emit.GetCursorAddress<uint64_t>();
+  Emit.blr(XReg::x11);
+  Emit.movz(Size::i64Bit, Reg::r20, 1);
+  Emit.br(XReg::x21);
+
+  vixl::aarch64::Decoder Dec;
+  CountingECSimulator Sim(&Dec);
+
+  auto InitSim = [&](bool OnGuestStack, bool WithAFP) {
+    CpuArea = {};
+    CpuArea.InSimulation = 1;
+    CpuArea.EmulatorStackBase = reinterpret_cast<uint64_t>(&EmuStack[EmuStack.size() - 8]);
+    CpuArea.EmulatorData0 = reinterpret_cast<uint64_t>(&Frame);
+    Teb = {};
+    Teb.ChpeV2CpuAreaInfo = reinterpret_cast<uint64_t>(&CpuArea);
+
+    Frame = {};
+    Frame.AFPActive = WithAFP ? 1 : 0;
+    CallRetStack.fill(0);
+    CallRetStack[8] = FusedBoundaryHarness::GuestReturnRIP;
+    CallRetStack[9] = SentinelDonePC;
+    Frame.CallRetSP = reinterpret_cast<uint64_t>(&CallRetStack[8]);
+
+    GuestStack.fill(0);
+    size_t Idx = 40;
+    if ((reinterpret_cast<uintptr_t>(&GuestStack[Idx]) & 0xFU) != 8U) {
+      ++Idx;
+    }
+    GuestStack[Idx] = FusedBoundaryHarness::GuestReturnRIP;
+
+    Sim.ResetState();
+    Sim.ResetCounters();
+    Sim.SimulatedFPCR = WithAFP ? 0x00C0'0007ULL : 0x0040'0001ULL;
+    Sim.WatchAreaAddr = reinterpret_cast<uint64_t>(&CpuArea);
+    Sim.WatchStateAddr = reinterpret_cast<uint64_t>(&Frame);
+    Sim.WriteXRegister(17, Frame.CallRetSP);
+    Sim.WriteXRegister(18, reinterpret_cast<uint64_t>(&Teb));
+    Sim.WriteXRegister(19, 0x1919'1919'1919'1919ULL);
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+    Sim.WriteXRegister(23, reinterpret_cast<uint64_t>(&GuestStack[Idx]));
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+    Sim.WriteSp(OnGuestStack ? reinterpret_cast<uint64_t>(&GuestStack[Idx]) : CpuArea.EmulatorStackBase);
+
+    vixl::aarch64::Simulator::qreg_t Q {};
+    const uint64_t Lo = 0x1122334455667788ULL;
+    const uint64_t Hi = 0x99AABBCCDDEEFF00ULL;
+    std::memcpy(&Q.val[0], &Lo, 8);
+    std::memcpy(&Q.val[8], &Hi, 8);
+    Sim.WriteQRegister(6, Q);
+  };
+
+  // 1. Functional + AFP verification of Mixed Int+FP fused stubs (`IntFmovS0S2_S1S3`, `VoidFmovD0D1`)
+  {
+    InitSim(/*OnGuestStack=*/true, /*WithAFP=*/true);
+    Sim.WriteXRegister(0, 100);
+    Sim.WriteXRegister(1, 200);
+    Sim.WriteXRegister(9, MixedFpCalleePC);
+    Sim.WriteSRegister(2, 3.5f);
+    Sim.WriteSRegister(3, -7.25f);
+    ObservedFloat0 = 0.0f;
+    ObservedFloat1 = 0.0f;
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(FusedIntFmovS0S2_S1S3PC));
+    CHECK(Sim.ReadXRegister(20) == 1);
+    CHECK(Sim.ReadXRegister(8) == 300);
+    CHECK(ObservedFloat0 == 3.5f);
+    CHECK(ObservedFloat1 == -7.25f);
+    CHECK(ReadQRegLane64(Sim, 6, 0) == 0x1122334455667788ULL);
+    CHECK(ReadQRegLane64(Sim, 6, 1) == 0x99AABBCCDDEEFF00ULL);
+    CHECK(Frame.AFPActive == 0);
+    CHECK(Sim.SimulatedFPCR == 0x00C0'0001ULL);
+    CHECK(Sim.FpcrWrites == 1);
+    CHECK(Sim.SawAFPActiveClearedBeforeInSimZero);
+
+    InitSim(/*OnGuestStack=*/true, /*WithAFP=*/false);
+    Sim.WriteXRegister(8, 0x5555'6666ULL);
+    Sim.WriteXRegister(9, MixedDoubleCalleePC);
+    Sim.WriteDRegister(1, 42.125);
+    ObservedDouble0 = 0.0;
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(FusedVoidFmovD0D1PC));
+    CHECK(Sim.ReadXRegister(20) == 1);
+    CHECK(Sim.ReadXRegister(8) == 0x5555'6666ULL); // Void return preserves RAX!
+    CHECK(ObservedDouble0 == 42.125);
+    CHECK(ReadQRegLane64(Sim, 6, 0) == 0x1122334455667788ULL);
+    CHECK(Sim.FpcrWrites == 0);
+  }
+
+  // 2. Functional + AFP verification of Sret3 fused stub (192B frame, x19 preserved, x8 returns sret ptr)
+  {
+    InitSim(/*OnGuestStack=*/true, /*WithAFP=*/true);
+    OutDesc.fill(0);
+    Sim.WriteXRegister(0, reinterpret_cast<uint64_t>(OutDesc.data()));
+    Sim.WriteXRegister(1, 0xAAA1ULL);
+    Sim.WriteXRegister(2, 0xBBB2ULL);
+    Sim.WriteXRegister(3, 0xCCC3ULL);
+    Sim.WriteXRegister(9, SretCalleePC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(FusedSret3PC));
+    CHECK(Sim.ReadXRegister(20) == 1);
+    CHECK(Sim.ReadXRegister(8) == reinterpret_cast<uint64_t>(OutDesc.data()));
+    CHECK(Sim.ReadXRegister(19) == 0x1919'1919'1919'1919ULL); // Callee-saved x19 preserved!
+    CHECK(OutDesc[0] == 0xAAA1ULL);
+    CHECK(OutDesc[1] == 0xBBB2ULL);
+    CHECK(OutDesc[2] == 0xCCC3ULL);
+    CHECK(OutDesc[3] == 0x9999ULL);
+    CHECK(ReadQRegLane64(Sim, 6, 0) == 0x1122334455667788ULL);
+    CHECK(Frame.AFPActive == 0);
+    CHECK(Sim.FpcrWrites == 1);
+    CHECK(Sim.SawAFPActiveClearedBeforeInSimZero);
+  }
+
+  // 3. Quantitative VIXL Microbenchmark (with AFPActive == 1 active x86 FP state!)
+  BenchComObj Obj {};
+  struct BenchRow {
+    uint64_t Insns {};
+    uint64_t IndBr {};
+    uint64_t Fpcr {};
+  };
+
+  auto BenchFusedOrBase = [&](uint64_t EntryPC, uint64_t CalleePC, uint64_t ThunkPC, uint64_t A0, uint64_t A1, uint64_t A2 = 0,
+                              uint64_t A3 = 0) -> BenchRow {
+    InitSim(/*OnGuestStack=*/true, /*WithAFP=*/true);
+    Sim.WriteXRegister(0, A0);
+    Sim.WriteXRegister(1, A1);
+    Sim.WriteXRegister(2, A2);
+    Sim.WriteXRegister(3, A3);
+    Sim.WriteXRegister(9, CalleePC);
+    Sim.WriteXRegister(10, ThunkPC);
+    Sim.WriteSRegister(2, 1.5f);
+    Sim.WriteSRegister(3, 2.5f);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(EntryPC));
+    REQUIRE(Sim.ReadXRegister(20) == 1);
+    return {Sim.ExecutedInsns - 2, Sim.IndirectBranches - 1, Sim.FpcrWrites};
+  };
+
+  auto BenchLeaf = [&](uint64_t StubPC, uint64_t CalleePC, uint64_t A0, uint64_t A1, bool IsDirect) -> BenchRow {
+    InitSim(/*OnGuestStack=*/false, /*WithAFP=*/true);
+    Sim.WriteXRegister(0, A0);
+    Sim.WriteXRegister(1, A1);
+    Sim.WriteXRegister(9, CalleePC);
+    Sim.WriteXRegister(11, StubPC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(IsDirect ? DirectCallBenchSitePC : StubPC));
+    REQUIRE(Sim.ReadXRegister(20) == 1);
+    // DirectCallBenchSitePC adds 1 `blr x11` + 2 sentinel insns (2 ind-br incl. sentinel); indirect adds 2 sentinel insns (1 ind-br).
+    const uint64_t SubInsns = IsDirect ? 3 : 2;
+    const uint64_t SubBr = IsDirect ? 2 : 1;
+    CHECK(Frame.AFPActive == 1); // Zero AFP teardown!
+    return {Sim.ExecutedInsns - SubInsns, Sim.IndirectBranches - SubBr, Sim.FpcrWrites};
+  };
+
+  const auto BaseAddRef = BenchFusedOrBase(FusedInt4PC, ComAddRefPC, 0, reinterpret_cast<uint64_t>(&Obj), 0);
+  const auto SafeAddRefInd = BenchLeaf(LeafAddrs.DirectCallECLeafSafe, ComAddRefPC, reinterpret_cast<uint64_t>(&Obj), 0, false);
+  const auto SafeAddRefDir = BenchLeaf(LeafAddrs.DirectCallECLeafSafeDirect, ComAddRefPC, reinterpret_cast<uint64_t>(&Obj), 0, true);
+
+  const auto BaseGpuVa = BenchFusedOrBase(FusedInt4PC, ComGetGpuVaPC, 0, reinterpret_cast<uint64_t>(&Obj), 0);
+  const auto SafeGpuVaInd = BenchLeaf(LeafAddrs.DirectCallECLeafSafe, ComGetGpuVaPC, reinterpret_cast<uint64_t>(&Obj), 0, false);
+  const auto SafeGpuVaDir = BenchLeaf(LeafAddrs.DirectCallECLeafSafeDirect, ComGetGpuVaPC, reinterpret_cast<uint64_t>(&Obj), 0, true);
+
+  const auto BaseCpuHdl =
+    BenchFusedOrBase(FusedInt4PC, ComGetCpuHandlePC, 0, reinterpret_cast<uint64_t>(&Obj), reinterpret_cast<uint64_t>(&OutHandle));
+  const auto WriteX1Ind = BenchLeaf(LeafAddrs.DirectCallECLeafWriteX1, ComGetCpuHandlePC, reinterpret_cast<uint64_t>(&Obj),
+                                    reinterpret_cast<uint64_t>(&OutHandle), false);
+  const auto WriteX1Dir = BenchLeaf(LeafAddrs.DirectCallECLeafWriteX1Direct, ComGetCpuHandlePC, reinterpret_cast<uint64_t>(&Obj),
+                                    reinterpret_cast<uint64_t>(&OutHandle), true);
+
+  const auto BaseMixedFp = BenchFusedOrBase(ExitDirectPC, MixedFpCalleePC, BaselineMixedFpThunkPC, 10, 20);
+  const auto OptMixedFp = BenchFusedOrBase(FusedIntFmovS0S2_S1S3PC, MixedFpCalleePC, 0, 10, 20);
+
+  const auto BaseSret3 = BenchFusedOrBase(ExitDirectPC, SretCalleePC, BaselineSret3ThunkPC, reinterpret_cast<uint64_t>(OutDesc.data()), 1, 2, 3);
+  const auto OptSret3 = BenchFusedOrBase(FusedSret3PC, SretCalleePC, 0, reinterpret_cast<uint64_t>(OutDesc.data()), 1, 2, 3);
+
+  std::fprintf(
+    stderr,
+    "\n[Arm64EC Expanded Zero-FPCR Leaves & Mixed-FP / Sret Bridges VIXL Benchmark (AFPActive=1)]\n"
+    "  COM AddRef (+0x48 LL/SC) indirect:   %2llu -> %2llu insns (%+.1f%%), %llu -> %llu ind-br, %llu -> %llu msr fpcr\n"
+    "  COM AddRef (+0x48 LL/SC) direct:     %2llu -> %2llu insns (%+.1f%%), %llu -> %llu ind-br, %llu -> %llu msr fpcr\n"
+    "  COM GetGPUVirtualAddress (+0x50):    %2llu -> %2llu insns (%+.1f%%), %llu -> %llu ind-br, %llu -> %llu msr fpcr (direct: %2llu)\n"
+    "  COM GetCPUDescHandle (+0x58->[x1]):  %2llu -> %2llu insns (%+.1f%%), %llu -> %llu ind-br, %llu -> %llu msr fpcr (direct: %2llu)\n"
+    "  Mixed Int+FP (IntFmovS0S2_S1S3):     %2llu -> %2llu insns (%+.1f%%), %llu -> %llu ind-br\n"
+    "  Hidden sret (Sret3, 192B frame):     %2llu -> %2llu insns (%+.1f%%), %llu -> %llu ind-br\n",
+    static_cast<unsigned long long>(BaseAddRef.Insns), static_cast<unsigned long long>(SafeAddRefInd.Insns),
+    (static_cast<double>(SafeAddRefInd.Insns) - static_cast<double>(BaseAddRef.Insns)) * 100.0 / static_cast<double>(BaseAddRef.Insns),
+    static_cast<unsigned long long>(BaseAddRef.IndBr), static_cast<unsigned long long>(SafeAddRefInd.IndBr),
+    static_cast<unsigned long long>(BaseAddRef.Fpcr), static_cast<unsigned long long>(SafeAddRefInd.Fpcr),
+    static_cast<unsigned long long>(BaseAddRef.Insns), static_cast<unsigned long long>(SafeAddRefDir.Insns),
+    (static_cast<double>(SafeAddRefDir.Insns) - static_cast<double>(BaseAddRef.Insns)) * 100.0 / static_cast<double>(BaseAddRef.Insns),
+    static_cast<unsigned long long>(BaseAddRef.IndBr), static_cast<unsigned long long>(SafeAddRefDir.IndBr),
+    static_cast<unsigned long long>(BaseAddRef.Fpcr), static_cast<unsigned long long>(SafeAddRefDir.Fpcr),
+    static_cast<unsigned long long>(BaseGpuVa.Insns), static_cast<unsigned long long>(SafeGpuVaInd.Insns),
+    (static_cast<double>(SafeGpuVaInd.Insns) - static_cast<double>(BaseGpuVa.Insns)) * 100.0 / static_cast<double>(BaseGpuVa.Insns),
+    static_cast<unsigned long long>(BaseGpuVa.IndBr), static_cast<unsigned long long>(SafeGpuVaInd.IndBr),
+    static_cast<unsigned long long>(BaseGpuVa.Fpcr), static_cast<unsigned long long>(SafeGpuVaInd.Fpcr),
+    static_cast<unsigned long long>(SafeGpuVaDir.Insns), static_cast<unsigned long long>(BaseCpuHdl.Insns),
+    static_cast<unsigned long long>(WriteX1Ind.Insns),
+    (static_cast<double>(WriteX1Ind.Insns) - static_cast<double>(BaseCpuHdl.Insns)) * 100.0 / static_cast<double>(BaseCpuHdl.Insns),
+    static_cast<unsigned long long>(BaseCpuHdl.IndBr), static_cast<unsigned long long>(WriteX1Ind.IndBr),
+    static_cast<unsigned long long>(BaseCpuHdl.Fpcr), static_cast<unsigned long long>(WriteX1Ind.Fpcr),
+    static_cast<unsigned long long>(WriteX1Dir.Insns), static_cast<unsigned long long>(BaseMixedFp.Insns),
+    static_cast<unsigned long long>(OptMixedFp.Insns),
+    (static_cast<double>(OptMixedFp.Insns) - static_cast<double>(BaseMixedFp.Insns)) * 100.0 / static_cast<double>(BaseMixedFp.Insns),
+    static_cast<unsigned long long>(BaseMixedFp.IndBr), static_cast<unsigned long long>(OptMixedFp.IndBr),
+    static_cast<unsigned long long>(BaseSret3.Insns), static_cast<unsigned long long>(OptSret3.Insns),
+    (static_cast<double>(OptSret3.Insns) - static_cast<double>(BaseSret3.Insns)) * 100.0 / static_cast<double>(BaseSret3.Insns),
+    static_cast<unsigned long long>(BaseSret3.IndBr), static_cast<unsigned long long>(OptSret3.IndBr));
+
+  CHECK(BaseAddRef.Fpcr == 1);
+  CHECK(SafeAddRefInd.Fpcr == 0);
+  CHECK(SafeAddRefDir.Fpcr == 0);
+  CHECK(SafeAddRefInd.Insns <= BaseAddRef.Insns - 25);
+  CHECK(SafeAddRefDir.Insns <= BaseAddRef.Insns - 30);
+
+  CHECK(SafeGpuVaInd.Fpcr == 0);
+  CHECK(SafeGpuVaDir.Fpcr == 0);
+  CHECK(SafeGpuVaInd.Insns <= BaseGpuVa.Insns - 25);
+
+  CHECK(WriteX1Ind.Fpcr == 0);
+  CHECK(WriteX1Dir.Fpcr == 0);
+  CHECK(WriteX1Ind.Insns <= BaseCpuHdl.Insns - 24);
+
+  CHECK(OptMixedFp.Insns < BaseMixedFp.Insns);
+  CHECK(OptMixedFp.IndBr == BaseMixedFp.IndBr - 2);
+  CHECK(OptSret3.Insns < BaseSret3.Insns);
+  CHECK(OptSret3.IndBr == BaseSret3.IndBr - 2);
+
+  munmap(Buf, BufSize);
 }
 #endif

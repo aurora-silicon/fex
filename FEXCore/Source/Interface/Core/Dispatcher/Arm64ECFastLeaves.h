@@ -48,7 +48,7 @@ inline constexpr Arm64ECFastLeafSitePlan PlanArm64ECFastLeafSite(FEXCore::HLE::A
   if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue && PushCallRet && !RequiresFarARM64Jumps && !HasPatchSite) {
     return {Arm64ECFastLeafDispatch::InlineTlsSetValue, PushCallRet};
   }
-  if (PushCallRet && (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg)) {
+  if (PushCallRet && FEXCore::HLE::IsDirectArm64ECFastLeafKind(LeafKind)) {
     return {Arm64ECFastLeafDispatch::DirectCallLeafStub, PushCallRet};
   }
   return {Arm64ECFastLeafDispatch::FastLeafStub, PushCallRet};
@@ -70,6 +70,9 @@ struct Arm64ECTrampolineIslandOffsets {
   size_t ExitFunctionEC {};
   size_t DirectCallECLeaf0Arg {};
   size_t DirectCallECLeaf1Arg {};
+  size_t DirectCallECLeafSafe {};
+  size_t DirectCallECLeafWriteX0 {};
+  size_t DirectCallECLeafWriteX1 {};
   size_t FastLeafQPC {};
   size_t FastLeafEnterCS {};
   size_t FastLeafLeaveCS {};
@@ -87,7 +90,10 @@ struct Arm64ECTrampolineLayout {
 
   static constexpr size_t Direct0ArgOffset = ExitTrampolineOffset + ExitTrampolineSize;
   static constexpr size_t Direct1ArgOffset = Direct0ArgOffset + LeafTrampolineSize;
-  static constexpr size_t FastQPCOffset = Direct1ArgOffset + LeafTrampolineSize;
+  static constexpr size_t DirectSafeOffset = Direct1ArgOffset + LeafTrampolineSize;
+  static constexpr size_t DirectWriteX0Offset = DirectSafeOffset + LeafTrampolineSize;
+  static constexpr size_t DirectWriteX1Offset = DirectWriteX0Offset + LeafTrampolineSize;
+  static constexpr size_t FastQPCOffset = DirectWriteX1Offset + LeafTrampolineSize;
   static constexpr size_t FastEnterCSOffset = FastQPCOffset + LeafTrampolineSize;
   static constexpr size_t FastLeaveCSOffset = FastEnterCSOffset + LeafTrampolineSize;
   static constexpr size_t FastAcquireSRWExOffset = FastLeaveCSOffset + LeafTrampolineSize;
@@ -102,6 +108,9 @@ struct Arm64ECTrampolineLayout {
     switch (Kind) {
     case FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg: return Direct0ArgOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg: return Direct1ArgOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::DirectSafe: return DirectSafeOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX0: return DirectWriteX0Offset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX1: return DirectWriteX1Offset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastQPC: return FastQPCOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS: return FastEnterCSOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS: return FastLeaveCSOffset;
@@ -145,6 +154,9 @@ inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64
 
   EmitLeafTramp(Offsets.DirectCallECLeaf0Arg);
   EmitLeafTramp(Offsets.DirectCallECLeaf1Arg);
+  EmitLeafTramp(Offsets.DirectCallECLeafSafe);
+  EmitLeafTramp(Offsets.DirectCallECLeafWriteX0);
+  EmitLeafTramp(Offsets.DirectCallECLeafWriteX1);
   EmitLeafTramp(Offsets.FastLeafQPC);
   EmitLeafTramp(Offsets.FastLeafEnterCS);
   EmitLeafTramp(Offsets.FastLeafLeaveCS);
@@ -181,6 +193,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   BiDirectionalLabel l_DirectLeafFallbackEC;
   BiDirectionalLabel l_CallRetMiss;
   ForwardLabel l_LeafExec;
+  ForwardLabel l_LeafSafeEntry;
+  ForwardLabel l_LeafSafeDirectEntry;
   BackwardLabel l_QpcHaveCnt;
   BackwardLabel l_QpcStore;
   ForwardLabel l_QpcShift32;
@@ -230,6 +244,24 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ldr(XReg::x10, GuestRSP, 0);
   Emit.stp<IndexType::PRE>(XReg::x10, XReg::lr, CallRetSP, -0x10);
   (void)Emit.b(&l_LeafFallbackEC);
+
+  // Fault-replay preambles for DirectCallECLeafSafe/WriteX0/WriteX1 (indirect/tail-JMP and
+  // direct-CALL): restore saved {x0..x3} (and caller LR for direct-CALL) from EmulatorStackBase
+  // before replaying identically through ExitFunctionEC.
+  AlignCode16();
+  Addrs.LeafSavedArgsFaultFallbackEC = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldp<IndexType::OFFSET>(XReg::x0, XReg::x1, Reg::rsp, 0);
+  Emit.ldp<IndexType::OFFSET>(XReg::x2, XReg::x3, Reg::rsp, 16);
+  Emit.add(Size::i64Bit, Reg::rsp, Reg::rsp, 32);
+  (void)Emit.b(&l_LeafFallbackEC);
+
+  AlignCode16();
+  Addrs.DirectLeafSavedArgsFaultFallbackEC = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldp<IndexType::OFFSET>(XReg::x0, XReg::x1, Reg::rsp, 0);
+  Emit.ldp<IndexType::OFFSET>(XReg::x2, XReg::x3, Reg::rsp, 16);
+  Emit.ldr(XReg::lr, Reg::rsp, 32);
+  Emit.add(Size::i64Bit, Reg::rsp, Reg::rsp, 48);
+  (void)Emit.b(&l_DirectLeafFallbackEC);
 
   // Shared CallRetStack miss exit (GuestReturnRIP in x9, guest RSP already popped, x8 holds RAX).
   // Uses `br` (never `ret`) so CallRetStack misses never poison the CPU HW RAS.
@@ -311,6 +343,78 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Addrs.DirectCallECLeaf1ArgDirectAfterCall = Emit.GetCursorAddress<uint64_t>();
   Emit.ldr<IndexType::POST>(XReg::lr, Reg::rsp, 16); // Restores caller LR (also clears AfterCall from lr)
   Emit.mov(XReg::x8, XReg::x0);                      // ARM64 x0 -> x64 RAX (x8)
+  Emit.add(Size::i64Bit, GuestRSP.R(), GuestRSP.R(), 8);
+  Emit.ret();
+
+  // ---------------------------------------------------------------------------
+  // DirectCallECLeafWriteX0 / DirectCallECLeafWriteX1 / DirectCallECLeafSafe
+  // Expanded zero-FPCR stubs for verified pure leaves with arbitrary read-only loads,
+  // LSE atomics, bounded LL/SC retry loops, 1-byte stores, or single naturally aligned
+  // 2/4/8-byte stores to x0/x1 + const offset (zero memory accesses after any write).
+  // Spills x0..x3 on EmulatorStackBase so any pre-write access/misalignment fault replays
+  // cleanly via LeafSavedArgsFaultFallbackEC -> ExitFunctionEC with exact input arguments.
+  // ---------------------------------------------------------------------------
+  AlignCode16();
+  Addrs.DirectCallECLeafWriteX0 = Emit.GetCursorAddress<uint64_t>();
+  Emit.tst(Size::i64Bit, Reg::r0, 7);
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  (void)Emit.b(&l_LeafSafeEntry);
+
+  AlignCode16();
+  Addrs.DirectCallECLeafWriteX1 = Emit.GetCursorAddress<uint64_t>();
+  Emit.tst(Size::i64Bit, Reg::r1, 7);
+  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+  (void)Emit.b(&l_LeafSafeEntry);
+
+  AlignCode16();
+  (void)Emit.Bind(&l_LeafSafeEntry);
+  Addrs.DirectCallECLeafSafe = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.str(CallRetSP, StateReg, Offsets.CallRetSP);
+  Emit.stp<IndexType::PRE>(XReg::x0, XReg::x1, Reg::rsp, -32);
+  Emit.stp<IndexType::OFFSET>(XReg::x2, XReg::x3, Reg::rsp, 16);
+  Emit.mov(XReg::x14, XReg::x9); // ARM64EC-disallowed: preserved across leaf for fault replay
+  Emit.blr(XReg::x9);
+  Addrs.DirectCallECLeafSafeAfterCall = Emit.GetCursorAddress<uint64_t>();
+  Emit.mov(XReg::lr, XReg::zr); // Clear stale LR before restoring sp / returning
+  Emit.add(Size::i64Bit, Reg::rsp, Reg::rsp, 32);
+  Emit.mov(XReg::x8, XReg::x0); // ARM64 x0 -> x64 RAX (x8)
+  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+  Emit.ldr(CallRetSP, StateReg, Offsets.CallRetSP);
+  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
+  Emit.ret(XReg::x11);
+
+  // Direct-CALL (PushCallRet == true) variants eliding CallRetStack push/pop/verify.
+  AlignCode16();
+  Addrs.DirectCallECLeafWriteX0Direct = Emit.GetCursorAddress<uint64_t>();
+  Emit.tst(Size::i64Bit, Reg::r0, 7);
+  (void)Emit.b(Condition::CC_NE, &l_DirectLeafFallbackEC);
+  (void)Emit.b(&l_LeafSafeDirectEntry);
+
+  AlignCode16();
+  Addrs.DirectCallECLeafWriteX1Direct = Emit.GetCursorAddress<uint64_t>();
+  Emit.tst(Size::i64Bit, Reg::r1, 7);
+  (void)Emit.b(Condition::CC_NE, &l_DirectLeafFallbackEC);
+  (void)Emit.b(&l_LeafSafeDirectEntry);
+
+  AlignCode16();
+  (void)Emit.Bind(&l_LeafSafeDirectEntry);
+  Addrs.DirectCallECLeafSafeDirect = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_DirectLeafFallbackEC);
+  Emit.stp<IndexType::PRE>(XReg::x0, XReg::x1, Reg::rsp, -48);
+  Emit.stp<IndexType::OFFSET>(XReg::x2, XReg::x3, Reg::rsp, 16);
+  Emit.str(XReg::lr, Reg::rsp, 32);
+  Emit.mov(XReg::x14, XReg::x9); // ARM64EC-disallowed: preserved across leaf for fault replay
+  Emit.blr(XReg::x9);
+  Addrs.DirectCallECLeafSafeDirectAfterCall = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(XReg::lr, Reg::rsp, 32); // Restores caller LR (also clears AfterCall from lr)
+  Emit.add(Size::i64Bit, Reg::rsp, Reg::rsp, 48);
+  Emit.mov(XReg::x8, XReg::x0); // ARM64 x0 -> x64 RAX (x8)
   Emit.add(Size::i64Bit, GuestRSP.R(), GuestRSP.R(), 8);
   Emit.ret();
 
@@ -742,6 +846,9 @@ struct Arm64ECIndirectTrampolineOffsets {
   size_t ExitFunctionECFusedBase {};
   size_t DirectCallECLeaf0Arg {};
   size_t DirectCallECLeaf1Arg {};
+  size_t DirectCallECLeafSafe {};
+  size_t DirectCallECLeafWriteX0 {};
+  size_t DirectCallECLeafWriteX1 {};
   size_t FastLeafQPC {};
   size_t FastLeafEnterCS {};
   size_t FastLeafLeaveCS {};
@@ -755,6 +862,9 @@ struct Arm64ECIndirectTrampolineOffsets {
     switch (Kind) {
     case FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg: return DirectCallECLeaf0Arg;
     case FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg: return DirectCallECLeaf1Arg;
+    case FEXCore::HLE::Arm64ECFastLeafKind::DirectSafe: return DirectCallECLeafSafe;
+    case FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX0: return DirectCallECLeafWriteX0;
+    case FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX1: return DirectCallECLeafWriteX1;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastQPC: return FastLeafQPC;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS: return FastLeafEnterCS;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS: return FastLeafLeaveCS;

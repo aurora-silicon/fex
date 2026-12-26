@@ -1897,6 +1897,15 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
     offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECFused) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   static_assert(ExitECFusedBaseOffset % 8 == 0 && (ExitECFusedBaseOffset + (FEXCore::ARM64EC_FUSED_ENTRY_COUNT - 1) * sizeof(uint64_t)) <= 32760,
                 "ExitFunctionECFused offsets must fit scaled ldr immediate");
+  constexpr size_t DirectSafeOffset =
+    offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafSafe) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t DirectWriteX0Offset =
+    offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafWriteX0) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t DirectWriteX1Offset =
+    offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafWriteX1) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  static_assert(DirectSafeOffset % 8 == 0 && DirectSafeOffset <= 32760 && DirectWriteX0Offset % 8 == 0 && DirectWriteX0Offset <= 32760 &&
+                  DirectWriteX1Offset % 8 == 0 && DirectWriteX1Offset <= 32760,
+                "DirectCallECLeafSafe/WriteX0/WriteX1 offsets must fit scaled ldr immediate");
   constexpr CPU::Arm64ECIndirectTrampolineOffsets Offsets {
     .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
     .ExitFunctionECDirect = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionECDirect),
@@ -1904,6 +1913,9 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
     .ExitFunctionECFusedBase = ExitECFusedBaseOffset,
     .DirectCallECLeaf0Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf0Arg),
     .DirectCallECLeaf1Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg),
+    .DirectCallECLeafSafe = DirectSafeOffset,
+    .DirectCallECLeafWriteX0 = DirectWriteX0Offset,
+    .DirectCallECLeafWriteX1 = DirectWriteX1Offset,
     .FastLeafQPC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC),
     .FastLeafEnterCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafEnterCS),
     .FastLeafLeaveCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS),

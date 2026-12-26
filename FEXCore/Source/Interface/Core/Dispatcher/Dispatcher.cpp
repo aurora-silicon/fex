@@ -3854,6 +3854,12 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Thread->FastLeafTlsSetValue = Arm64ECFastLeaves.FastLeafTlsSetValue;
     Thread->DirectCallECLeaf0ArgDirect = Arm64ECFastLeaves.DirectCallECLeaf0ArgDirect;
     Thread->DirectCallECLeaf1ArgDirect = Arm64ECFastLeaves.DirectCallECLeaf1ArgDirect;
+    Thread->DirectCallECLeafSafe = Arm64ECFastLeaves.DirectCallECLeafSafe;
+    Thread->DirectCallECLeafWriteX0 = Arm64ECFastLeaves.DirectCallECLeafWriteX0;
+    Thread->DirectCallECLeafWriteX1 = Arm64ECFastLeaves.DirectCallECLeafWriteX1;
+    Thread->DirectCallECLeafSafeDirect = Arm64ECFastLeaves.DirectCallECLeafSafeDirect;
+    Thread->DirectCallECLeafWriteX0Direct = Arm64ECFastLeaves.DirectCallECLeafWriteX0Direct;
+    Thread->DirectCallECLeafWriteX1Direct = Arm64ECFastLeaves.DirectCallECLeafWriteX1Direct;
 #endif
 #ifdef _WIN32
     Ptrs.SuspendTrapHandler = SuspendTrapHandlerAddress;

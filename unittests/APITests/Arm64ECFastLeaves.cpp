@@ -123,6 +123,11 @@ struct FastLeafSimHarness {
   uint64_t PureLeaf1ArgPC {};
   uint64_t PureLeafFaultingPC {};
   uint64_t PureLeafFaultSitePC {};
+  uint64_t SafeLeafAddRefPC {};
+  uint64_t SafeLeafWriteX0PC {};
+  uint64_t SafeLeafWriteX1PC {};
+  uint64_t SafeLeafClobberFaultPC {};
+  uint64_t SafeLeafClobberFaultSitePC {};
   uint64_t DirectCallSitePC {};
   uint64_t DirectCallAfterBlrPC {};
 
@@ -216,6 +221,43 @@ struct FastLeafSimHarness {
     Emit.ldr(ARMEmitter::XReg::x0, ARMEmitter::XReg::x10, 0);
     Emit.ret();
 
+    // Real arm64ec-w64-mingw32-clang -O2 output: COM AddRef with wide offset (+0x48) + LL/SC retry loop.
+    AlignCode16();
+    SafeLeafAddRefPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.dc32(0x91012008U); // add x8, x0, #0x48
+    Emit.dc32(0x885FFD09U); // ldaxr w9, [x8]
+    Emit.dc32(0x11000520U); // add w0, w9, #1
+    Emit.dc32(0x8809FD00U); // stlxr w9, w0, [x8]
+    Emit.dc32(0x35FFFFA9U); // cbnz w9, -12
+    Emit.dc32(0xD65F03C0U); // ret
+
+    // Real arm64ec-w64-mingw32-clang -O2 output: COM setter writing [x0, #0x4c] (PureAlignedWriteX0).
+    AlignCode16();
+    SafeLeafWriteX0PC = Emit.GetCursorAddress<uint64_t>();
+    Emit.dc32(0xB9004C01U); // str w1, [x0, #0x4c]
+    Emit.dc32(0xD65F03C0U); // ret
+
+    // Real arm64ec-w64-mingw32-clang -O2 output: COM GetCPUDescriptorHandleForHeapStart (PureAlignedWriteX1).
+    AlignCode16();
+    SafeLeafWriteX1PC = Emit.GetCursorAddress<uint64_t>();
+    Emit.dc32(0xF9402C08U); // ldr x8, [x0, #0x58]
+    Emit.dc32(0xAA0103E0U); // mov x0, x1
+    Emit.dc32(0xF9000028U); // str x8, [x1]
+    Emit.dc32(0xD65F03C0U); // ret
+
+    // Pure leaf that clobbers ALL four Win64 arg regs (x0..x3) and x9 before faulting on [x10].
+    AlignCode16();
+    SafeLeafClobberFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.mov(ARMEmitter::XReg::x10, ARMEmitter::XReg::x0);
+    Emit.movz(ARMEmitter::XReg::x0, 0x1111);
+    Emit.movz(ARMEmitter::XReg::x1, 0x2222);
+    Emit.movz(ARMEmitter::XReg::x2, 0x3333);
+    Emit.movz(ARMEmitter::XReg::x3, 0x4444);
+    Emit.movz(ARMEmitter::XReg::x9, 0x5555);
+    SafeLeafClobberFaultSitePC = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(ARMEmitter::XReg::x0, ARMEmitter::XReg::x10, 0);
+    Emit.ret();
+
     // Direct-CALL wrapper site: `blr x11` (x11 = stub), followed by HostReturn sentinel.
     AlignCode16();
     DirectCallSitePC = Emit.GetCursorAddress<uint64_t>();
@@ -235,6 +277,8 @@ struct FastLeafSimHarness {
     Outcome Kind {Outcome::None};
     uint64_t X0 {};
     uint64_t X1 {};
+    uint64_t X2 {};
+    uint64_t X3 {};
     uint64_t X8 {};
     uint64_t X9 {};
     uint64_t X10 {};
@@ -250,7 +294,7 @@ struct FastLeafSimHarness {
   };
 
   RunResult Run(uint64_t EntryPC, uint64_t Arg0, uint64_t TargetEC, bool CallRetMatch = true, uint64_t SimCNTVCT = 0,
-                std::function<bool(FastLeafSimulator&, uint64_t, uint32_t)> Hook = {}, uint64_t Arg1 = 0) {
+                std::function<bool(FastLeafSimulator&, uint64_t, uint32_t)> Hook = {}, uint64_t Arg1 = 0, uint64_t Arg2 = 0, uint64_t Arg3 = 0) {
     Frame.ExitFunctionEC = ExitFunctionECSentinelPC;
     Frame.DispatcherLoopTop = DispatcherLoopTopSentinelPC;
     Frame.StateRIP = 0;
@@ -274,6 +318,8 @@ struct FastLeafSimHarness {
 
     Sim.WriteXRegister(0, Arg0);
     Sim.WriteXRegister(1, Arg1);
+    Sim.WriteXRegister(2, Arg2);
+    Sim.WriteXRegister(3, Arg3);
     Sim.WriteXRegister(8, 0xCAFEBABEULL);
     Sim.WriteXRegister(9, TargetEC);
     Sim.WriteXRegister(17, InitialX17);
@@ -289,6 +335,8 @@ struct FastLeafSimHarness {
       .Kind = static_cast<Outcome>(Sim.ReadXRegister(20)),
       .X0 = static_cast<uint64_t>(Sim.ReadXRegister(0)),
       .X1 = static_cast<uint64_t>(Sim.ReadXRegister(1)),
+      .X2 = static_cast<uint64_t>(Sim.ReadXRegister(2)),
+      .X3 = static_cast<uint64_t>(Sim.ReadXRegister(3)),
       .X8 = static_cast<uint64_t>(Sim.ReadXRegister(8)),
       .X9 = static_cast<uint64_t>(Sim.ReadXRegister(9)),
       .X10 = static_cast<uint64_t>(Sim.ReadXRegister(10)),
@@ -305,7 +353,8 @@ struct FastLeafSimHarness {
   }
 
   RunResult RunDirectCall(uint64_t StubPC, uint64_t Arg0, uint64_t TargetEC,
-                          std::function<bool(FastLeafSimulator&, uint64_t, uint32_t)> Hook = {}, uint64_t Arg1 = 0) {
+                          std::function<bool(FastLeafSimulator&, uint64_t, uint32_t)> Hook = {}, uint64_t Arg1 = 0, uint64_t Arg2 = 0,
+                          uint64_t Arg3 = 0) {
     Frame.ExitFunctionEC = ExitFunctionECSentinelPC;
     Frame.DispatcherLoopTop = DispatcherLoopTopSentinelPC;
     Frame.StateRIP = 0;
@@ -328,6 +377,8 @@ struct FastLeafSimHarness {
 
     Sim.WriteXRegister(0, Arg0);
     Sim.WriteXRegister(1, Arg1);
+    Sim.WriteXRegister(2, Arg2);
+    Sim.WriteXRegister(3, Arg3);
     Sim.WriteXRegister(8, 0xCAFEBABEULL);
     Sim.WriteXRegister(9, TargetEC);
     Sim.WriteXRegister(11, StubPC);
@@ -344,6 +395,8 @@ struct FastLeafSimHarness {
       .Kind = static_cast<Outcome>(Sim.ReadXRegister(20)),
       .X0 = static_cast<uint64_t>(Sim.ReadXRegister(0)),
       .X1 = static_cast<uint64_t>(Sim.ReadXRegister(1)),
+      .X2 = static_cast<uint64_t>(Sim.ReadXRegister(2)),
+      .X3 = static_cast<uint64_t>(Sim.ReadXRegister(3)),
       .X8 = static_cast<uint64_t>(Sim.ReadXRegister(8)),
       .X9 = static_cast<uint64_t>(Sim.ReadXRegister(9)),
       .X10 = static_cast<uint64_t>(Sim.ReadXRegister(10)),
@@ -381,8 +434,8 @@ TEST_CASE("Arm64ECFastLeaves - Hint==Call without CallReturnBlock never pops out
   using Dispatch = FEXCore::CPU::Arm64ECFastLeafDispatch;
 
   SECTION("PlanArm64ECFastLeafSite routes truncated CALL (no CallReturnBlock) to ExitFunctionEC") {
-    for (Kind LeafKind :
-         {Kind::FastQPC, Kind::FastTlsSetValue, Kind::Direct0Arg, Kind::Direct1Arg, Kind::FastEnterCS, Kind::FastLeaveCS, Kind::None}) {
+    for (Kind LeafKind : {Kind::FastQPC, Kind::FastTlsSetValue, Kind::Direct0Arg, Kind::Direct1Arg, Kind::DirectSafe, Kind::DirectWriteX0,
+                          Kind::DirectWriteX1, Kind::FastEnterCS, Kind::FastLeaveCS, Kind::None}) {
       const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(LeafKind, Hint::Call, /*HasCallReturnBlock=*/false,
                                                               /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
       CHECK(Plan.Dispatch == Dispatch::ExitFunctionEC);
@@ -419,7 +472,7 @@ TEST_CASE("Arm64ECFastLeaves - Hint==Call without CallReturnBlock never pops out
       CHECK(PlanPatch.Dispatch == Dispatch::FastLeafStub);
       CHECK(PlanPatch.PushCallRet);
     }
-    for (Kind DirectKind : {Kind::Direct0Arg, Kind::Direct1Arg}) {
+    for (Kind DirectKind : {Kind::Direct0Arg, Kind::Direct1Arg, Kind::DirectSafe, Kind::DirectWriteX0, Kind::DirectWriteX1}) {
       for (bool Far : {false, true}) {
         for (bool Patch : {false, true}) {
           const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(DirectKind, Hint::Call, /*HasCallReturnBlock=*/true, Far, Patch);
@@ -1404,6 +1457,9 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     uint64_t ExitFunctionEC {};
     uint64_t DirectCallECLeaf0Arg {};
     uint64_t DirectCallECLeaf1Arg {};
+    uint64_t DirectCallECLeafSafe {};
+    uint64_t DirectCallECLeafWriteX0 {};
+    uint64_t DirectCallECLeafWriteX1 {};
     uint64_t FastLeafQPC {};
     uint64_t FastLeafEnterCS {};
     uint64_t FastLeafLeaveCS {};
@@ -1423,6 +1479,9 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     .ExitFunctionEC = offsetof(TrampMockFrame, ExitFunctionEC),
     .DirectCallECLeaf0Arg = offsetof(TrampMockFrame, DirectCallECLeaf0Arg),
     .DirectCallECLeaf1Arg = offsetof(TrampMockFrame, DirectCallECLeaf1Arg),
+    .DirectCallECLeafSafe = offsetof(TrampMockFrame, DirectCallECLeafSafe),
+    .DirectCallECLeafWriteX0 = offsetof(TrampMockFrame, DirectCallECLeafWriteX0),
+    .DirectCallECLeafWriteX1 = offsetof(TrampMockFrame, DirectCallECLeafWriteX1),
     .FastLeafQPC = offsetof(TrampMockFrame, FastLeafQPC),
     .FastLeafEnterCS = offsetof(TrampMockFrame, FastLeafEnterCS),
     .FastLeafLeaveCS = offsetof(TrampMockFrame, FastLeafLeaveCS),
@@ -1447,6 +1506,9 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
   Frame.ExitFunctionEC = EmitSentinel(1);
   Frame.DirectCallECLeaf0Arg = EmitSentinel(2);
   Frame.DirectCallECLeaf1Arg = EmitSentinel(3);
+  Frame.DirectCallECLeafSafe = EmitSentinel(12);
+  Frame.DirectCallECLeafWriteX0 = EmitSentinel(13);
+  Frame.DirectCallECLeafWriteX1 = EmitSentinel(14);
   Frame.FastLeafQPC = EmitSentinel(4);
   Frame.FastLeafEnterCS = EmitSentinel(5);
   Frame.FastLeafLeaveCS = EmitSentinel(6);
@@ -1467,6 +1529,9 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     {Kind::NoneUncacheable, 1, true},
     {Kind::Direct0Arg, 2, false},
     {Kind::Direct1Arg, 3, false},
+    {Kind::DirectSafe, 12, false},
+    {Kind::DirectWriteX0, 13, false},
+    {Kind::DirectWriteX1, 14, false},
     {Kind::FastQPC, 4, false},
     {Kind::FastEnterCS, 5, false},
     {Kind::FastLeaveCS, 6, false},
@@ -2334,6 +2399,254 @@ TEST_CASE("Arm64ECFastLeaves - DirectCallECLeaf0ArgDirect / 1ArgDirect elide Cal
     CHECK_FALSE(FEXCore::TryReplayArm64ECFastLeafFault(Env.Addrs, Pc, Env.Addrs.DirectCallECLeaf1ArgDirectAfterCall, X0, X9, X17, 0x1000,
                                                        Env.PureLeafFaultingPC, 0xDEAD,
                                                        /*InSimulation=*/false, [](uint64_t, uint64_t) { return true; }));
+  }
+}
+
+TEST_CASE("Arm64ECFastLeaves - DirectCallECLeafSafe / WriteX0 / WriteX1 and *Direct execution, guards, and saved-args replay") {
+  FastLeafSimHarness Env(/*SupportsAtomics=*/true);
+
+  REQUIRE(Env.Addrs.DirectCallECLeafSafe != 0);
+  REQUIRE(Env.Addrs.DirectCallECLeafWriteX0 != 0);
+  REQUIRE(Env.Addrs.DirectCallECLeafWriteX1 != 0);
+  REQUIRE(Env.Addrs.DirectCallECLeafSafeAfterCall != 0);
+  REQUIRE(Env.Addrs.DirectCallECLeafSafeDirect != 0);
+  REQUIRE(Env.Addrs.DirectCallECLeafWriteX0Direct != 0);
+  REQUIRE(Env.Addrs.DirectCallECLeafWriteX1Direct != 0);
+  REQUIRE(Env.Addrs.DirectCallECLeafSafeDirectAfterCall != 0);
+  REQUIRE(Env.Addrs.LeafSavedArgsFaultFallbackEC != 0);
+  REQUIRE(Env.Addrs.DirectLeafSavedArgsFaultFallbackEC != 0);
+
+  struct alignas(64) MockWideComObj {
+    uint64_t Vtbl {};
+    uint8_t Pad[0x40] {};
+    uint32_t RefCount {41};                     // +0x48
+    uint32_t Flags {0};                         // +0x4c
+    uint64_t GpuVa {0xABCDEF};                  // +0x50
+    uint64_t CpuHandle {0x1122334455667788ULL}; // +0x58
+  };
+  static_assert(offsetof(MockWideComObj, RefCount) == 0x48);
+  static_assert(offsetof(MockWideComObj, Flags) == 0x4c);
+  static_assert(offsetof(MockWideComObj, CpuHandle) == 0x58);
+
+  SECTION("DirectCallECLeafSafe / SafeDirect execute clang -O2 LL/SC AddRef (+0x48) and guard SuspendDoorbell") {
+    MockWideComObj Obj {};
+    const auto Res = Env.Run(Env.Addrs.DirectCallECLeafSafe, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafAddRefPC);
+    CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+    CHECK(Res.X8 == 42);
+    CHECK(Obj.RefCount == 42);
+    CHECK(Res.X23 == Res.InitialX23 + 8);
+    CHECK(Res.X17 == Res.InitialX17 + 16);
+    CHECK(Res.SP == Res.InitialSP);
+    CHECK(Res.X30 == 0);
+
+    // CallRetStack miss balances CallRetSP and routes to DispatcherLoopTop.
+    const auto MissRes = Env.Run(Env.Addrs.DirectCallECLeafSafe, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafAddRefPC, false);
+    CHECK(MissRes.Kind == FastLeafSimHarness::Outcome::DispatcherLoopTop);
+    CHECK(MissRes.X8 == 43);
+    CHECK(Obj.RefCount == 43);
+    CHECK(MissRes.SP == MissRes.InitialSP);
+    CHECK(Env.Frame.StateRIP == FastLeafSimHarness::GuestReturnRIP);
+
+    // DirectCallECLeafSafeDirect elides CallRetStack completely and restores caller LR.
+    const auto DirRes = Env.RunDirectCall(Env.Addrs.DirectCallECLeafSafeDirect, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafAddRefPC);
+    CHECK(DirRes.Kind == FastLeafSimHarness::Outcome::HostReturn);
+    CHECK(DirRes.X8 == 44);
+    CHECK(Obj.RefCount == 44);
+    CHECK(DirRes.X23 == DirRes.InitialX23 + 8);
+    CHECK(DirRes.X17 == DirRes.InitialX17);
+    CHECK(DirRes.SP == DirRes.InitialSP);
+    CHECK(DirRes.X30 == Env.DirectCallAfterBlrPC);
+
+    // SuspendDoorbell != 0 takes fallback cleanly before touching Obj.
+    Env.Frame.SuspendDoorbell = 1;
+    const auto Susp = Env.Run(Env.Addrs.DirectCallECLeafSafe, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafAddRefPC);
+    CHECK(Susp.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Obj.RefCount == 44);
+    CHECK(Susp.SP == Susp.InitialX23);
+    const auto SuspDir = Env.RunDirectCall(Env.Addrs.DirectCallECLeafSafeDirect, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafAddRefPC);
+    CHECK(SuspDir.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(Obj.RefCount == 44);
+    CHECK(SuspDir.SP == SuspDir.InitialX23);
+    CHECK(Env.Frame.CallRetSP == SuspDir.InitialX17 - 16);
+    Env.Frame.SuspendDoorbell = 0;
+  }
+
+  SECTION("DirectCallECLeafWriteX0 / WriteX1 (and *Direct) enforce 8-byte alignment and execute aligned writes") {
+    MockWideComObj Obj {};
+
+    // WriteX0 aligned succeeds; misaligned falls back cleanly without mutating Flags.
+    const auto W0 = Env.Run(Env.Addrs.DirectCallECLeafWriteX0, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafWriteX0PC, true, 0, {}, 0x5A5AU);
+    CHECK(W0.Kind == FastLeafSimHarness::Outcome::HostReturn);
+    CHECK(Obj.Flags == 0x5A5AU);
+    CHECK(W0.SP == W0.InitialSP);
+
+    const auto W0Dir =
+      Env.RunDirectCall(Env.Addrs.DirectCallECLeafWriteX0Direct, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafWriteX0PC, {}, 0x7B7BU);
+    CHECK(W0Dir.Kind == FastLeafSimHarness::Outcome::HostReturn);
+    CHECK(Obj.Flags == 0x7B7BU);
+    CHECK(W0Dir.X17 == W0Dir.InitialX17);
+    CHECK(W0Dir.SP == W0Dir.InitialSP);
+
+    const uint64_t MisalignedObj = reinterpret_cast<uint64_t>(&Obj) | 4ULL;
+    const auto W0Bad = Env.Run(Env.Addrs.DirectCallECLeafWriteX0, MisalignedObj, Env.SafeLeafWriteX0PC, true, 0, {}, 0xDEADU);
+    CHECK(W0Bad.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(W0Bad.X0 == MisalignedObj);
+    CHECK(W0Bad.X1 == 0xDEADU);
+    CHECK(W0Bad.X9 == Env.SafeLeafWriteX0PC);
+    CHECK(W0Bad.SP == W0Bad.InitialX23);
+    CHECK(Obj.Flags == 0x7B7BU);
+
+    const auto W0BadDir = Env.RunDirectCall(Env.Addrs.DirectCallECLeafWriteX0Direct, MisalignedObj, Env.SafeLeafWriteX0PC, {}, 0xDEADU);
+    CHECK(W0BadDir.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(W0BadDir.X0 == MisalignedObj);
+    CHECK(W0BadDir.X1 == 0xDEADU);
+    CHECK(W0BadDir.X9 == Env.SafeLeafWriteX0PC);
+    CHECK(W0BadDir.SP == W0BadDir.InitialX23);
+    CHECK(Env.Frame.CallRetSP == W0BadDir.InitialX17 - 16);
+
+    // WriteX1 aligned executes GetCPUDescriptorHandleForHeapStart ([x1] = [x0 + 0x58], returns x1 in x8).
+    alignas(16) uint64_t OutHandle = 0;
+    const auto W1 = Env.Run(Env.Addrs.DirectCallECLeafWriteX1, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafWriteX1PC, true, 0, {},
+                            reinterpret_cast<uint64_t>(&OutHandle));
+    CHECK(W1.Kind == FastLeafSimHarness::Outcome::HostReturn);
+    CHECK(OutHandle == Obj.CpuHandle);
+    CHECK(W1.X8 == reinterpret_cast<uint64_t>(&OutHandle));
+    CHECK(W1.SP == W1.InitialSP);
+
+    OutHandle = 0;
+    const auto W1Dir = Env.RunDirectCall(Env.Addrs.DirectCallECLeafWriteX1Direct, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafWriteX1PC,
+                                         {}, reinterpret_cast<uint64_t>(&OutHandle));
+    CHECK(W1Dir.Kind == FastLeafSimHarness::Outcome::HostReturn);
+    CHECK(OutHandle == Obj.CpuHandle);
+    CHECK(W1Dir.X8 == reinterpret_cast<uint64_t>(&OutHandle));
+    CHECK(W1Dir.X17 == W1Dir.InitialX17);
+    CHECK(W1Dir.SP == W1Dir.InitialSP);
+
+    // Misaligned x1 (e.g. +2 or +4) takes safe fallback without modifying memory.
+    const uint64_t MisalignedOut = reinterpret_cast<uint64_t>(&OutHandle) | 4ULL;
+    OutHandle = 0x12345678ULL;
+    const auto W1Bad =
+      Env.Run(Env.Addrs.DirectCallECLeafWriteX1, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafWriteX1PC, true, 0, {}, MisalignedOut);
+    CHECK(W1Bad.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(W1Bad.X0 == reinterpret_cast<uint64_t>(&Obj));
+    CHECK(W1Bad.X1 == MisalignedOut);
+    CHECK(W1Bad.X9 == Env.SafeLeafWriteX1PC);
+    CHECK(W1Bad.SP == W1Bad.InitialX23);
+    CHECK(OutHandle == 0x12345678ULL);
+
+    const auto W1BadDir =
+      Env.RunDirectCall(Env.Addrs.DirectCallECLeafWriteX1Direct, reinterpret_cast<uint64_t>(&Obj), Env.SafeLeafWriteX1PC, {}, MisalignedOut);
+    CHECK(W1BadDir.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+    CHECK(W1BadDir.X1 == MisalignedOut);
+    CHECK(W1BadDir.SP == W1BadDir.InitialX23);
+    CHECK(Env.Frame.CallRetSP == W1BadDir.InitialX17 - 16);
+  }
+
+  SECTION("Fault inside Safe/WriteX0/WriteX1 restores clobbered x0..x3, x9, x17, and sp via saved-args replay") {
+    constexpr uint64_t OrigX0 = 0x0000'0000'0000'1000ULL;
+    constexpr uint64_t OrigX1 = 0x0000'0000'0000'2000ULL;
+    constexpr uint64_t OrigX2 = 0xAAAA'BBBB'CCCC'DDDDULL;
+    constexpr uint64_t OrigX3 = 0x1111'2222'3333'4444ULL;
+
+    const auto IsInClobberLeaf = [&](uint64_t FaultPc, uint64_t Target) {
+      return FaultPc == Env.SafeLeafClobberFaultSitePC && Target == Env.SafeLeafClobberFaultPC;
+    };
+
+    // Indirect/Tail-JMP saved-args stubs (DirectCallECLeafSafe / WriteX0 / WriteX1) -> LeafSavedArgsFaultFallbackEC.
+    for (uint64_t StubPC : {Env.Addrs.DirectCallECLeafSafe, Env.Addrs.DirectCallECLeafWriteX0, Env.Addrs.DirectCallECLeafWriteX1}) {
+      bool Triggered = false;
+      const auto Res = Env.Run(
+        StubPC, OrigX0, Env.SafeLeafClobberFaultPC, true, 0,
+        [&](FastLeafSimulator& Sim, uint64_t Pc, uint32_t) -> bool {
+          if (Pc == Env.SafeLeafClobberFaultSitePC) {
+            CHECK(Sim.ReadXRegister(0) == 0x1111);
+            CHECK(Sim.ReadXRegister(1) == 0x2222);
+            CHECK(Sim.ReadXRegister(2) == 0x3333);
+            CHECK(Sim.ReadXRegister(3) == 0x4444);
+            CHECK(Sim.ReadXRegister(9) == 0x5555);
+            uint64_t CurPc = Pc;
+            uint64_t CurX0 = static_cast<uint64_t>(Sim.ReadXRegister(0));
+            uint64_t CurX9 = static_cast<uint64_t>(Sim.ReadXRegister(9));
+            uint64_t CurX17 = static_cast<uint64_t>(Sim.ReadXRegister(17));
+            REQUIRE(FEXCore::TryReplayArm64ECFastLeafFault(Env.Addrs, CurPc, Sim.ReadXRegister(30), CurX0, CurX9, CurX17,
+                                                           Sim.ReadXRegister(13), Sim.ReadXRegister(14), Env.Frame.CallRetSP,
+                                                           /*InSimulation=*/true, IsInClobberLeaf));
+            CHECK(CurPc == Env.Addrs.LeafSavedArgsFaultFallbackEC);
+            Triggered = true;
+            Sim.WriteXRegister(0, CurX0);
+            Sim.WriteXRegister(9, CurX9);
+            Sim.WriteXRegister(17, CurX17);
+            Sim.WritePc(reinterpret_cast<const vixl::aarch64::Instruction*>(CurPc));
+            return true;
+          }
+          return false;
+        },
+        OrigX1, OrigX2, OrigX3);
+      CHECK(Triggered);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Res.X0 == OrigX0);
+      CHECK(Res.X1 == OrigX1);
+      CHECK(Res.X2 == OrigX2);
+      CHECK(Res.X3 == OrigX3);
+      CHECK(Res.X8 == 0xCAFEBABEULL);
+      CHECK(Res.X9 == Env.SafeLeafClobberFaultPC);
+      CHECK(Res.X17 == Res.InitialX17);
+      CHECK(Res.SP == Res.InitialX23);
+      CHECK(Env.Frame.CallRetSP == Res.InitialX17);
+      CHECK(Env.Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
+    }
+
+    // Direct-CALL saved-args stubs (DirectCallECLeaf*Direct) -> DirectLeafSavedArgsFaultFallbackEC (preserves live X17 & pushes CallRetStack).
+    for (uint64_t StubPC :
+         {Env.Addrs.DirectCallECLeafSafeDirect, Env.Addrs.DirectCallECLeafWriteX0Direct, Env.Addrs.DirectCallECLeafWriteX1Direct}) {
+      bool Triggered = false;
+      const auto Res = Env.RunDirectCall(
+        StubPC, OrigX0, Env.SafeLeafClobberFaultPC,
+        [&](FastLeafSimulator& Sim, uint64_t Pc, uint32_t) -> bool {
+          if (Pc == Env.SafeLeafClobberFaultSitePC) {
+            uint64_t CurPc = Pc;
+            uint64_t CurX0 = static_cast<uint64_t>(Sim.ReadXRegister(0));
+            uint64_t CurX9 = static_cast<uint64_t>(Sim.ReadXRegister(9));
+            uint64_t CurX17 = static_cast<uint64_t>(Sim.ReadXRegister(17));
+            const uint64_t LiveX17 = CurX17;
+            REQUIRE(FEXCore::TryReplayArm64ECFastLeafFault(Env.Addrs, CurPc, Sim.ReadXRegister(30), CurX0, CurX9, CurX17,
+                                                           Sim.ReadXRegister(13), Sim.ReadXRegister(14), Env.Frame.CallRetSP /* stale */,
+                                                           /*InSimulation=*/true, IsInClobberLeaf));
+            CHECK(CurPc == Env.Addrs.DirectLeafSavedArgsFaultFallbackEC);
+            CHECK(CurX17 == LiveX17); // Must NOT clobber live X17 with stale Frame.CallRetSP!
+            Triggered = true;
+            Sim.WriteXRegister(0, CurX0);
+            Sim.WriteXRegister(9, CurX9);
+            Sim.WriteXRegister(17, CurX17);
+            Sim.WritePc(reinterpret_cast<const vixl::aarch64::Instruction*>(CurPc));
+            return true;
+          }
+          return false;
+        },
+        OrigX1, OrigX2, OrigX3);
+      CHECK(Triggered);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Res.X0 == OrigX0);
+      CHECK(Res.X1 == OrigX1);
+      CHECK(Res.X2 == OrigX2);
+      CHECK(Res.X3 == OrigX3);
+      CHECK(Res.X8 == 0xCAFEBABEULL);
+      CHECK(Res.X9 == Env.SafeLeafClobberFaultPC);
+      CHECK(Res.SP == Res.InitialX23);
+      CHECK(Env.Frame.CallRetSP == Res.InitialX17 - 16);
+      CHECK(Env.CallRetStack[14] == FastLeafSimHarness::GuestReturnRIP);
+      CHECK(Env.CallRetStack[15] == Env.DirectCallAfterBlrPC);
+    }
+
+    // Stale-LR / !InSimulation guards reject replay on both new *AfterCall PCs.
+    for (uint64_t AfterLr : {Env.Addrs.DirectCallECLeafSafeAfterCall, Env.Addrs.DirectCallECLeafSafeDirectAfterCall}) {
+      uint64_t Pc = Env.SafeLeafClobberFaultSitePC;
+      uint64_t X0 = 0, X9 = 0, X17 = 0x9000;
+      CHECK_FALSE(FEXCore::TryReplayArm64ECFastLeafFault(Env.Addrs, Pc, AfterLr, X0, X9, X17, 0, Env.SafeLeafClobberFaultPC, 0xDEAD, true,
+                                                         [](uint64_t, uint64_t) { return false; }));
+      CHECK_FALSE(FEXCore::TryReplayArm64ECFastLeafFault(Env.Addrs, Pc, AfterLr, X0, X9, X17, 0, Env.SafeLeafClobberFaultPC, 0xDEAD, false,
+                                                         [](uint64_t, uint64_t) { return true; }));
+    }
   }
 }
 #endif
