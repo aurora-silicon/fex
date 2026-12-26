@@ -517,7 +517,14 @@ void OpDispatchBuilder::SHA256MSG2Op(OpcodeArgs) {
                         Ref Msg3 = LoadXMMRegister(SrcXMM);
                         Ref Msg2 = LoadXMMRegister(Msg2XMM);
                         auto Result = _VSha256U1(Base, Msg3, Msg2);
-                        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
+                        if (GetGuestVectorLength() == OpSize::i256Bit) {
+                          // On SVE256 hosts, matching a direct 128-bit OP_VADD -> OP_STOREREGISTER means
+                          // the elided add was a 128-bit VEX vpaddd that zeroed ymm[255:128]. Store via
+                          // StoreResultFPR instead of StoreResult_WithAVXInsert(SSE) to preserve zeroing.
+                          StoreResultFPR(Op, Result);
+                        } else {
+                          StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
+                        }
                         return;
                       }
                     }
