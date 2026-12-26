@@ -726,6 +726,8 @@ namespace {
       case OP_NEG:
       case OP_MUL:
       case OP_UMUL:
+      case OP_MULADD:
+      case OP_MULSUB:
       case OP_LSHL:
       case OP_LSHR:
       case OP_ASHR:

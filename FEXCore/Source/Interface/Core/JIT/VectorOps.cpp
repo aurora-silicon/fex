@@ -5031,15 +5031,12 @@ DEF_OP(VMLA) {
   const auto Vector2 = GetVReg(Op->Vector2);
   const auto Addend = GetVReg(Op->Addend);
 
-  if (Dst != Addend && (Dst == Vector1 || Dst == Vector2)) {
+  if (Dst != Addend) {
     mul(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
     add(SubRegSize, Dst.Q(), Dst.Q(), Addend.Q());
     return;
   }
 
-  if (Dst != Addend) {
-    mov(Dst.Q(), Addend.Q());
-  }
   mla(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
 }
 
@@ -5051,15 +5048,12 @@ DEF_OP(VMLS) {
   const auto Vector2 = GetVReg(Op->Vector2);
   const auto Addend = GetVReg(Op->Addend);
 
-  if (Dst != Addend && (Dst == Vector1 || Dst == Vector2)) {
+  if (Dst != Addend) {
     mul(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
     sub(SubRegSize, Dst.Q(), Addend.Q(), Dst.Q());
     return;
   }
 
-  if (Dst != Addend) {
-    mov(Dst.Q(), Addend.Q());
-  }
   mls(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
 }
 

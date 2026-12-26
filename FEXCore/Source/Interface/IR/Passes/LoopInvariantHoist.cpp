@@ -179,6 +179,14 @@ namespace {
     case OP_ROR:
     case OP_MUL:
     case OP_UMUL:
+    case OP_SMULL:
+    case OP_UMULL:
+    case OP_MULADD:
+    case OP_MULSUB:
+    case OP_SMULADDL:
+    case OP_SMULSUBL:
+    case OP_UMULADDL:
+    case OP_UMULSUBL:
     case OP_NOT:
     case OP_BFE:
     case OP_SBFE:
@@ -226,7 +234,15 @@ namespace {
     switch (Op) {
     case OP_VLOADTWOGPRS:
     case OP_MUL:
-    case OP_UMUL: return 2;
+    case OP_UMUL:
+    case OP_SMULL:
+    case OP_UMULL:
+    case OP_MULADD:
+    case OP_MULSUB:
+    case OP_SMULADDL:
+    case OP_SMULSUBL:
+    case OP_UMULADDL:
+    case OP_UMULSUBL: return 2;
     default: return 1;
     }
   }
@@ -1505,6 +1521,14 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         case OP_ROR: Result = IREmit->_Ror(E.Size, C0, C1).Node; break;
         case OP_MUL: Result = IREmit->_Mul(E.Size, C0, C1).Node; break;
         case OP_UMUL: Result = IREmit->_UMul(E.Size, C0, C1).Node; break;
+        case OP_SMULL: Result = IREmit->_SMull(C0, C1).Node; break;
+        case OP_UMULL: Result = IREmit->_UMull(C0, C1).Node; break;
+        case OP_MULADD: Result = IREmit->_MulAdd(E.Size, C0, C1, C2).Node; break;
+        case OP_MULSUB: Result = IREmit->_MulSub(E.Size, C0, C1, C2).Node; break;
+        case OP_SMULADDL: Result = IREmit->_SMulAddL(C0, C1, C2).Node; break;
+        case OP_SMULSUBL: Result = IREmit->_SMulSubL(C0, C1, C2).Node; break;
+        case OP_UMULADDL: Result = IREmit->_UMulAddL(C0, C1, C2).Node; break;
+        case OP_UMULSUBL: Result = IREmit->_UMulSubL(C0, C1, C2).Node; break;
         case OP_NEG: Result = IREmit->_Neg(E.Size, C0, CondClass::AL).Node; break;
         case OP_NOT: Result = IREmit->_Not(E.Size, C0).Node; break;
         case OP_BFE: Result = IREmit->_Bfe(E.Size, E.Aux0, E.Aux1, C0).Node; break;

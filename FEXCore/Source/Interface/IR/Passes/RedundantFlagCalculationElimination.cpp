@@ -321,6 +321,7 @@ private:
   bool FoldBitwiseExtrAndBitfield(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldShiftedALU(IREmitter* IREmit, IRListView& CurrentIR);
   void FoldSignExtendAndNarrowBfe(IREmitter* IREmit, IRListView& CurrentIR);
+  void FoldIntMulAdd(IREmitter* IREmit, IRListView& CurrentIR);
   CondClass X86ToArmFloatCond(CondClass X86);
   // kSolve: SolveFromNothingLive, which also narrows LoadNZCV reads and, with
   // kDryRun, computes the result without changing the IR (APFLG only).
@@ -357,13 +358,29 @@ private:
     fextl::vector<uint32_t> RemovedStamp;
     fextl::vector<uint8_t> StoreKilled;
     fextl::vector<uint32_t> StoreReads;
+    fextl::vector<Ref> DeadZeroReadStore;
+    fextl::vector<uint32_t> DeadZeroReadStoreGen;
     fextl::vector<Ref> CanonOf;
     fextl::vector<Ref> LoadVal;
     fextl::vector<Ref> LoadStore;
+    fextl::vector<uint32_t> LoadWriteCount;
     fextl::vector<Ref> DeferredDeadLoads;
     uint32_t Gen = 0;
   };
   VecBitwiseScratch VecScratch;
+  struct IntMulScratchData {
+    fextl::vector<uint32_t> Stamp;
+    fextl::vector<uint32_t> RemovedStamp;
+    fextl::vector<uint8_t> StoreKilled;
+    fextl::vector<uint32_t> StoreReads;
+    fextl::vector<Ref> DeadZeroReadStore;
+    fextl::vector<uint32_t> DeadZeroReadStoreGen;
+    fextl::vector<Ref> LoadVal;
+    fextl::vector<Ref> LoadStore;
+    fextl::vector<uint32_t> LoadWriteCount;
+    uint32_t Gen = 0;
+  };
+  IntMulScratchData IntMulScratch;
   struct ScalarZeroScratchData {
     fextl::vector<uint32_t> Stamp;
     fextl::vector<uint8_t> ZeroAbove;
@@ -837,6 +854,8 @@ enum OpKind : uint32_t {
   KIND_PARTIAL_REG = 1U << 24,
   // SinkStoreAPFLG.
   KIND_COND_JUMP_APFLG = 1U << 25,
+  // FoldIntMulAdd: scalar integer multiply-accumulate / widening multiply.
+  KIND_INT_MUL = 1U << 26,
 };
 
 // What the ops of a block say about it: the kinds that it has in the lower half, and in the upper half the kinds that come after an op that
@@ -861,6 +880,7 @@ constexpr BlockKinds FOLD_CARRY_INVERT = Wanted(KIND_COND_JUMP);
 constexpr BlockKinds FOLD_CSSC = KIND_SELECT | Wanted(KIND_NZCV_SELECT);
 constexpr BlockKinds FOLD_BFE = KIND_BFE;
 constexpr BlockKinds FOLD_STORE_APFLG = Wanted(KIND_COND_JUMP_APFLG);
+constexpr BlockKinds FOLD_INT_MUL = KIND_INT_MUL;
 // High bit in OpKinds signals that ProcessBlock should call ComputeCustomKind out-of-line.
 constexpr BlockKinds KIND_CUSTOM = 1ULL << 63;
 
@@ -930,6 +950,7 @@ constexpr auto OpKinds = [] {
       KIND_ATOMIC_FETCH);
 
   Are({OP_BFI, OP_BFXIL, OP_AND}, KIND_PARTIAL_REG);
+  Are({OP_MUL, OP_UMUL, OP_SMULL, OP_UMULL}, KIND_INT_MUL);
 
   for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT,
                   OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT, OP_VFDIVSCALARINSERT, OP_VFSQRTSCALARINSERT,
@@ -3311,18 +3332,43 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     VecScratch.Stamp.resize(OrigSSACount, 0);
     VecScratch.StoreKilled.resize(OrigSSACount, 0);
     VecScratch.StoreReads.resize(OrigSSACount, 0);
+    VecScratch.DeadZeroReadStore.resize(OrigSSACount, nullptr);
+    VecScratch.DeadZeroReadStoreGen.resize(OrigSSACount, 0);
     VecScratch.CanonOf.resize(OrigSSACount, nullptr);
     VecScratch.LoadVal.resize(OrigSSACount, nullptr);
     VecScratch.LoadStore.resize(OrigSSACount, nullptr);
+    VecScratch.LoadWriteCount.resize(OrigSSACount, 0);
   }
   if (VecScratch.RemovedStamp.size() < OrigSSACount) {
     VecScratch.RemovedStamp.resize(OrigSSACount, 0);
   }
 
+  constexpr uint32_t AvxHighStart = offsetof(Core::CPUState, avx_high);
+  constexpr uint32_t AvxHighEnd = AvxHighStart + sizeof(Core::CPUState::avx_high);
+
   auto IsAvxHighOffset = [](uint32_t Offset, uint32_t Bytes) -> bool {
-    constexpr uint32_t AvxHighStart = offsetof(Core::CPUState, avx_high);
-    constexpr uint32_t AvxHighEnd = AvxHighStart + sizeof(Core::CPUState::avx_high);
     return Offset >= AvxHighStart && Offset < AvxHighEnd && Bytes <= AvxHighEnd - Offset;
+  };
+
+  auto GetAvxHighSlot = [](uint32_t Offset, OpSize Size, RegClass Class) -> uint32_t {
+    if (Size == OpSize::i128Bit && (Class == RegClass::FPR || Class == RegClass::FPRFixed) && Offset >= AvxHighStart &&
+        Offset + 16U <= AvxHighEnd && ((Offset - AvxHighStart) % 16U) == 0) {
+      return 32U + (Offset - AvxHighStart) / 16U;
+    }
+    return 48U;
+  };
+
+  auto AvxHighOverlapMask = [](uint32_t Offset, uint32_t Bytes) -> uint64_t {
+    if (Bytes == 0 || Offset >= AvxHighEnd || Offset + Bytes <= AvxHighStart) {
+      return 0;
+    }
+    const uint32_t Start = Offset > AvxHighStart ? (Offset - AvxHighStart) / 16U : 0U;
+    const uint32_t End = std::min<uint32_t>(16U, (Offset + Bytes - AvxHighStart + 15U) / 16U);
+    uint64_t Mask = 0;
+    for (uint32_t s = Start; s < End; ++s) {
+      Mask |= 1ULL << (32U + s);
+    }
+    return Mask;
   };
 
   // True if IROp cannot fault, exit the block, or read/write architectural FPRFixed regs
@@ -3388,13 +3434,14 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     if (++VecScratch.Gen == 0) {
       std::fill(VecScratch.Stamp.begin(), VecScratch.Stamp.end(), 0);
       std::fill(VecScratch.RemovedStamp.begin(), VecScratch.RemovedStamp.end(), 0);
+      std::fill(VecScratch.DeadZeroReadStoreGen.begin(), VecScratch.DeadZeroReadStoreGen.end(), 0);
       VecScratch.Gen = 1;
     }
     const uint32_t Gen = VecScratch.Gen;
 
     // Step 1: Backward scan to check if this block has any vector candidates
-    // and to mark FPR StoreRegister nodes that are overwritten before any fault
-    // or block exit along with their exact intra-block LoadRegister read count.
+    // and to mark FPR StoreRegister / avx_high StoreContext nodes that are overwritten
+    // before any fault or block exit along with their exact intra-block read count.
     bool HasCandidate = false;
     bool HasMultiply = false;
     bool HasIntAddSub = false;
@@ -3405,9 +3452,25 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     bool HasExtractConsumer = false;
     uint32_t NumHalfZips = 0;
     bool HasWordZip = false;
-    uint32_t KilledMask = 0;
-    std::array<OpSize, 32> KilledSize {};
-    std::array<uint32_t, 32> ReadsAfter {};
+    uint64_t KilledMask = 0;
+    std::array<OpSize, 48> KilledSize {};
+    std::array<uint32_t, 48> ReadsAfter {};
+
+    auto RecordDeadZeroReadStore = [&](OrderedNodeWrapper ValWrap, Ref StoreNode) {
+      if (ValWrap.IsInvalid() || ValWrap.IsImmediate()) {
+        return;
+      }
+      const uint32_t ValID = ValWrap.ID().Value;
+      if (ValID >= OrigSSACount) {
+        return;
+      }
+      if (VecScratch.DeadZeroReadStoreGen[ValID] != Gen) {
+        VecScratch.DeadZeroReadStoreGen[ValID] = Gen;
+        VecScratch.DeadZeroReadStore[ValID] = StoreNode;
+      } else {
+        VecScratch.DeadZeroReadStore[ValID] = nullptr;
+      }
+    };
 
     auto IsZeroVectorProducer = [](const IROp_Header* H) -> bool {
       if (H->Op == OP_LOADNAMEDVECTORCONSTANT) {
@@ -3450,12 +3513,16 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       if (OpCode == OP_STOREREGISTER) {
         const auto Phys = PhysicalRegister(CodeNode);
         if ((Phys.AsRegClass() == RegClass::FPRFixed || Phys.AsRegClass() == RegClass::FPR) && Phys.Reg < 32) {
+          const bool Killed = (KilledMask & (1ULL << Phys.Reg)) != 0 && IROp->Size <= KilledSize[Phys.Reg];
+          const uint32_t Reads = ReadsAfter[Phys.Reg];
           if (ID < OrigSSACount) {
-            const bool Killed = (KilledMask & (1U << Phys.Reg)) != 0 && IROp->Size <= KilledSize[Phys.Reg];
             VecScratch.StoreKilled[ID] = Killed ? 1 : 0;
-            VecScratch.StoreReads[ID] = ReadsAfter[Phys.Reg];
+            VecScratch.StoreReads[ID] = Reads;
           }
-          KilledMask |= (1U << Phys.Reg);
+          if (Killed && Reads == 0) {
+            RecordDeadZeroReadStore(IROp->Args[0], CodeNode);
+          }
+          KilledMask |= (1ULL << Phys.Reg);
           KilledSize[Phys.Reg] = IROp->Size;
           ReadsAfter[Phys.Reg] = 0;
         }
@@ -3463,6 +3530,76 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         const auto* LoadOp = IROp->C<IROp_LoadRegister>();
         if ((LoadOp->Class == RegClass::FPRFixed || LoadOp->Class == RegClass::FPR) && LoadOp->Reg < 32) {
           ++ReadsAfter[LoadOp->Reg];
+        }
+      } else if (OpCode == OP_STORECONTEXT) {
+        const auto* CtxOp = IROp->C<IROp_StoreContext>();
+        const uint32_t Slot = GetAvxHighSlot(CtxOp->Offset, IROp->Size, CtxOp->Class);
+        if (Slot < 48) {
+          const bool Killed = (KilledMask & (1ULL << Slot)) != 0 && IROp->Size <= KilledSize[Slot];
+          const uint32_t Reads = ReadsAfter[Slot];
+          if (ID < OrigSSACount) {
+            VecScratch.StoreKilled[ID] = Killed ? 1 : 0;
+            VecScratch.StoreReads[ID] = Reads;
+          }
+          if (Killed && Reads == 0) {
+            RecordDeadZeroReadStore(CtxOp->Value, CodeNode);
+          }
+          KilledMask |= (1ULL << Slot);
+          KilledSize[Slot] = IROp->Size;
+          ReadsAfter[Slot] = 0;
+        } else if (IsSafeIntervening(IROp)) {
+          KilledMask &= ~AvxHighOverlapMask(CtxOp->Offset, IR::OpSizeAsBits(IROp->Size) / 8);
+        } else {
+          KilledMask = 0;
+          ReadsAfter.fill(0);
+        }
+      } else if (OpCode == OP_STORECONTEXTPAIR) {
+        const auto* CtxOp = IROp->C<IROp_StoreContextPair>();
+        const uint32_t Bytes = 2U * (IR::OpSizeAsBits(IROp->Size) / 8U);
+        if (IsAvxHighOffset(CtxOp->Offset, Bytes)) {
+          if (((CtxOp->Offset - AvxHighStart) % 16U) == 0 && (Bytes % 16U) == 0) {
+            const uint32_t First = 32U + (CtxOp->Offset - AvxHighStart) / 16U;
+            const uint32_t Count = Bytes / 16U;
+            for (uint32_t s = First; s < First + Count && s < 48U; ++s) {
+              KilledMask |= (1ULL << s);
+              KilledSize[s] = OpSize::i128Bit;
+              ReadsAfter[s] = 0;
+            }
+          } else {
+            KilledMask &= ~AvxHighOverlapMask(CtxOp->Offset, Bytes);
+          }
+        } else {
+          KilledMask = 0;
+          ReadsAfter.fill(0);
+        }
+      } else if (OpCode == OP_LOADCONTEXT) {
+        const auto* LoadOp = IROp->C<IROp_LoadContext>();
+        const uint32_t Slot = GetAvxHighSlot(LoadOp->Offset, IROp->Size, LoadOp->Class);
+        if (Slot < 48) {
+          ++ReadsAfter[Slot];
+        } else {
+          uint64_t Overlap = AvxHighOverlapMask(LoadOp->Offset, IR::OpSizeAsBits(IROp->Size) / 8);
+          while (Overlap) {
+            const uint32_t s = std::countr_zero(Overlap);
+            ReadsAfter[s] += 2;
+            Overlap &= Overlap - 1;
+          }
+        }
+      } else if (OpCode == OP_LOADCONTEXTPAIR) {
+        const auto* LoadOp = IROp->C<IROp_LoadContextPair>();
+        uint64_t Overlap = AvxHighOverlapMask(LoadOp->Offset, 2U * (IR::OpSizeAsBits(IROp->Size) / 8U));
+        while (Overlap) {
+          const uint32_t s = std::countr_zero(Overlap);
+          ReadsAfter[s] += 2;
+          Overlap &= Overlap - 1;
+        }
+      } else if (OpCode == OP_LOADCONTEXTINDEXED) {
+        const auto* LoadOp = IROp->C<IROp_LoadContextIndexed>();
+        if (LoadOp->BaseOffset >= AvxHighStart && LoadOp->BaseOffset < AvxHighEnd) {
+          KilledMask &= ~(((1ULL << 16) - 1ULL) << 32);
+          for (uint32_t s = 32; s < 48; ++s) {
+            ReadsAfter[s] += 2;
+          }
         }
       } else if (!IsSafeIntervening(IROp)) {
         KilledMask = 0;
@@ -3479,14 +3616,33 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       continue;
     }
 
-    // Step 2: Forward scan tracking local FPR values and canonical equivalences,
-    // folding both direct-SSA and killed-FPR-register chains.
+    // Step 2: Forward scan tracking local FPR / avx_high values and canonical equivalences,
+    // folding both direct-SSA and killed-FPR/avx_high-register chains.
     struct FPRSlot {
       Ref Val = nullptr;
       Ref Store = nullptr;
       OpSize Size = OpSize::iInvalid;
     };
-    std::array<FPRSlot, 32> Slots {};
+    std::array<FPRSlot, 48> Slots {};
+    std::array<uint32_t, 32> RegWriteCount {};
+    std::array<Ref, 32> LastRegStore {};
+    const auto End = CurrentIR.at(BlockIROp->Last);
+    auto Next = CodeBegin;
+
+    auto BumpAllRegWrites = [&]() {
+      for (uint32_t r = 0; r < 32; ++r) {
+        RegWriteCount[r] += 2;
+        LastRegStore[r] = nullptr;
+      }
+    };
+
+    auto IsRemoved = [&](Ref Node) -> bool {
+      if (!Node) {
+        return false;
+      }
+      const uint32_t NodeID = CurrentIR.GetID(Node).Value;
+      return NodeID < VecScratch.RemovedStamp.size() && VecScratch.RemovedStamp[NodeID] == Gen;
+    };
 
     auto MarkLocal = [&](Ref Node) {
       const uint32_t NodeID = CurrentIR.GetID(Node).Value;
@@ -3495,14 +3651,41 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         VecScratch.Stamp.resize(NewSize, 0);
         VecScratch.StoreKilled.resize(NewSize, 0);
         VecScratch.StoreReads.resize(NewSize, 0);
+        VecScratch.DeadZeroReadStore.resize(NewSize, nullptr);
+        VecScratch.DeadZeroReadStoreGen.resize(NewSize, 0);
         VecScratch.CanonOf.resize(NewSize, nullptr);
         VecScratch.LoadVal.resize(NewSize, nullptr);
         VecScratch.LoadStore.resize(NewSize, nullptr);
+        VecScratch.LoadWriteCount.resize(NewSize, 0);
       }
       VecScratch.Stamp[NodeID] = Gen;
       VecScratch.CanonOf[NodeID] = Node;
       VecScratch.LoadVal[NodeID] = nullptr;
       VecScratch.LoadStore[NodeID] = nullptr;
+    };
+
+    auto IsClobberedFPRSRAInput = [&](Ref Node, Ref AllowedStore) -> bool {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op != OP_LOADREGISTER) {
+        return false;
+      }
+      const auto* LoadOp = H->C<IROp_LoadRegister>();
+      if ((LoadOp->Class != RegClass::FPRFixed && LoadOp->Class != RegClass::FPR) || LoadOp->Reg >= 32) {
+        return false;
+      }
+      const uint32_t NID = CurrentIR.GetID(Node).Value;
+      if (NID >= VecScratch.Stamp.size() || VecScratch.Stamp[NID] != Gen) {
+        return true;
+      }
+      const uint32_t CurWC = RegWriteCount[LoadOp->Reg];
+      const uint32_t LoadWC = VecScratch.LoadWriteCount[NID];
+      if (CurWC == LoadWC) {
+        return false;
+      }
+      if (CurWC == LoadWC + 1 && AllowedStore != nullptr && LastRegStore[LoadOp->Reg] == AllowedStore) {
+        return false;
+      }
+      return true;
     };
 
     auto LookupCanon = [&](Ref Node) -> Ref {
@@ -3539,21 +3722,29 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         return false;
       }
       Ref Node = CurrentIR.GetNode(Wrap);
+      IROp_Header* Header = CurrentIR.GetOp<IROp_Header>(Wrap);
+      if (Header->Op == ExpectedOp && Header->Size == Size) {
+        if (Node->GetUses() == 1) {
+          Out = {.OpNode = Node, .Op = Header, .LoadNode = nullptr, .StoreNode = nullptr};
+          return true;
+        }
+        if (Node->GetUses() == 2 && ID < VecScratch.DeadZeroReadStoreGen.size() && VecScratch.DeadZeroReadStoreGen[ID] == Gen &&
+            VecScratch.DeadZeroReadStore[ID] != nullptr && !IsRemoved(VecScratch.DeadZeroReadStore[ID])) {
+          Out = {.OpNode = Node, .Op = Header, .LoadNode = nullptr, .StoreNode = VecScratch.DeadZeroReadStore[ID]};
+          return true;
+        }
+        return false;
+      }
       if (Node->GetUses() != 1) {
         return false;
       }
-      IROp_Header* Header = CurrentIR.GetOp<IROp_Header>(Wrap);
-      if (Header->Op == ExpectedOp && Header->Size == Size) {
-        Out = {.OpNode = Node, .Op = Header, .LoadNode = nullptr, .StoreNode = nullptr};
-        return true;
-      }
-      if (Header->Op == OP_LOADREGISTER && Header->Size == Size && VecScratch.LoadStore[ID] != nullptr) {
+      if ((Header->Op == OP_LOADREGISTER || Header->Op == OP_LOADCONTEXT) && Header->Size == Size && VecScratch.LoadStore[ID] != nullptr) {
         Ref StoreNode = VecScratch.LoadStore[ID];
         Ref ValNode = VecScratch.LoadVal[ID];
         const uint32_t SID = CurrentIR.GetID(StoreNode).Value;
         const uint32_t VID = CurrentIR.GetID(ValNode).Value;
-        if (SID < VecScratch.StoreKilled.size() && VecScratch.StoreKilled[SID] == 1 && VecScratch.StoreReads[SID] == 1 &&
-            VID < VecScratch.Stamp.size() && VecScratch.Stamp[VID] == Gen && ValNode->GetUses() == 1) {
+        if (!IsRemoved(StoreNode) && !IsRemoved(ValNode) && SID < VecScratch.StoreKilled.size() && VecScratch.StoreKilled[SID] == 1 &&
+            VecScratch.StoreReads[SID] == 1 && VID < VecScratch.Stamp.size() && VecScratch.Stamp[VID] == Gen && ValNode->GetUses() == 1) {
           IROp_Header* ValOp = CurrentIR.GetOp<IROp_Header>(ValNode);
           if (ValOp->Op == ExpectedOp && ValOp->Size == Size) {
             Out = {.OpNode = ValNode, .Op = ValOp, .LoadNode = Node, .StoreNode = StoreNode};
@@ -3575,6 +3766,12 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       if (VecScratch.RemovedStamp[NodeID] == Gen) {
         return false;
       }
+      if (Next != End) {
+        auto [NextNode, _] = Next();
+        if (NextNode == Node) {
+          ++Next;
+        }
+      }
       VecScratch.RemovedStamp[NodeID] = Gen;
       IREmit->Remove(Node);
       return true;
@@ -3590,6 +3787,12 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       for (auto& Slot : Slots) {
         if (Slot.Store == StoreNode) {
           Slot = {};
+        }
+      }
+      for (uint32_t r = 0; r < 32; ++r) {
+        if (LastRegStore[r] == StoreNode) {
+          --RegWriteCount[r];
+          LastRegStore[r] = nullptr;
         }
       }
       RemoveOnce(StoreNode);
@@ -3622,7 +3825,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         OutSingleUse = Node->GetUses() == 1;
         return true;
       }
-      if (Header->Op == OP_LOADREGISTER && Header->Size == Size && VecScratch.LoadVal[ID] != nullptr) {
+      if ((Header->Op == OP_LOADREGISTER || Header->Op == OP_LOADCONTEXT) && Header->Size == Size && VecScratch.LoadVal[ID] != nullptr) {
         Ref ValNode = VecScratch.LoadVal[ID];
         const uint32_t VID = CurrentIR.GetID(ValNode).Value;
         if (VID < VecScratch.Stamp.size() && VecScratch.Stamp[VID] == Gen) {
@@ -3630,7 +3833,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           if (ValOp->Size == Size && IsZeroVectorProducer(ValOp)) {
             Ref StoreNode = VecScratch.LoadStore[ID];
             Out = {.OpNode = ValNode, .Op = ValOp, .LoadNode = Node, .StoreNode = StoreNode};
-            if (StoreNode != nullptr && Node->GetUses() == 1 && ValNode->GetUses() == 1) {
+            if (StoreNode != nullptr && !IsRemoved(StoreNode) && Node->GetUses() == 1 && ValNode->GetUses() == 1) {
               const uint32_t SID = CurrentIR.GetID(StoreNode).Value;
               OutSingleUse = SID < VecScratch.StoreKilled.size() && VecScratch.StoreKilled[SID] == 1 && VecScratch.StoreReads[SID] == 1;
             }
@@ -3652,9 +3855,9 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         if (NID < VecScratch.RemovedStamp.size() && VecScratch.RemovedStamp[NID] == Gen) {
           return;
         }
-        if (CurrentIR.GetOp<IROp_Header>(N)->Op == OP_LOADREGISTER &&
-            std::find(VecScratch.DeferredDeadLoads.begin(), VecScratch.DeferredDeadLoads.end(), N) ==
-              VecScratch.DeferredDeadLoads.end()) {
+        const IROps NOp = CurrentIR.GetOp<IROp_Header>(N)->Op;
+        if ((NOp == OP_LOADREGISTER || NOp == OP_LOADCONTEXT) &&
+            std::find(VecScratch.DeferredDeadLoads.begin(), VecScratch.DeferredDeadLoads.end(), N) == VecScratch.DeferredDeadLoads.end()) {
           VecScratch.DeferredDeadLoads.push_back(N);
         }
       };
@@ -3674,7 +3877,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       }
       const auto* Header = CurrentIR.GetOp<IROp_Header>(Node);
       switch (Header->Op) {
-      case OP_LOADREGISTER: {
+      case OP_LOADREGISTER:
+      case OP_LOADCONTEXT: {
         VecScratch.DeferredDeadLoads.push_back(Node);
         // Every load gives up its read of the store only once.
         Ref Store = std::exchange(VecScratch.LoadStore[NodeID], nullptr);
@@ -3739,7 +3943,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       if (Node->GetUses() != 1) {
         return false;
       }
-      if (CurrentIR.GetOp<IROp_Header>(Node)->Op != OP_LOADREGISTER) {
+      const IROps NodeOp = CurrentIR.GetOp<IROp_Header>(Node)->Op;
+      if (NodeOp != OP_LOADREGISTER && NodeOp != OP_LOADCONTEXT) {
         return true;
       }
       const uint32_t NodeID = CurrentIR.GetID(Node).Value;
@@ -3754,7 +3959,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     // The same for the operation behind it. A copy in another register can go away while the original stays.
     auto SourceDiesWithReader = [&](Ref Node) -> bool {
       while (DiesWithReader(Node)) {
-        if (CurrentIR.GetOp<IROp_Header>(Node)->Op != OP_LOADREGISTER) {
+        const IROps NodeOp = CurrentIR.GetOp<IROp_Header>(Node)->Op;
+        if (NodeOp != OP_LOADREGISTER && NodeOp != OP_LOADCONTEXT) {
           return true;
         }
         Node = VecScratch.LoadVal[CurrentIR.GetID(Node).Value];
@@ -3816,13 +4022,16 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     };
 
     auto It = CodeBegin;
-    const auto End = CurrentIR.at(BlockIROp->Last);
 
     while (It != End) {
-      auto Next = It;
+      Next = It;
       ++Next;
 
       auto [CodeNode, IROp] = It();
+      if (IsRemoved(CodeNode)) {
+        It = Next;
+        continue;
+      }
       const IROps OpCode = IROp->Op;
       const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
 
@@ -3830,6 +4039,7 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         const auto* LoadOp = IROp->C<IROp_LoadRegister>();
         if ((LoadOp->Class == RegClass::FPRFixed || LoadOp->Class == RegClass::FPR) && LoadOp->Reg < 32 && ID < OrigSSACount) {
           VecScratch.Stamp[ID] = Gen;
+          VecScratch.LoadWriteCount[ID] = RegWriteCount[LoadOp->Reg];
           const auto& Slot = Slots[LoadOp->Reg];
           if (Slot.Val != nullptr && Slot.Size == IROp->Size) {
             VecScratch.CanonOf[ID] = LookupCanon(Slot.Val);
@@ -3849,6 +4059,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
       if (OpCode == OP_STOREREGISTER) {
         const auto Phys = PhysicalRegister(CodeNode);
         if ((Phys.AsRegClass() == RegClass::FPRFixed || Phys.AsRegClass() == RegClass::FPR) && Phys.Reg < 32) {
+          ++RegWriteCount[Phys.Reg];
+          LastRegStore[Phys.Reg] = CodeNode;
           Ref Stored = CurrentIR.GetNode(IROp->Args[0]);
           Slots[Phys.Reg] = {.Val = Stored, .Store = CodeNode, .Size = IROp->Size};
         }
@@ -3856,8 +4068,66 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
         continue;
       }
 
+      if (OpCode == OP_LOADCONTEXT) {
+        const auto* LoadOp = IROp->C<IROp_LoadContext>();
+        const uint32_t SlotIdx = GetAvxHighSlot(LoadOp->Offset, IROp->Size, LoadOp->Class);
+        if (SlotIdx < 48 && ID < OrigSSACount) {
+          VecScratch.Stamp[ID] = Gen;
+          const auto& Slot = Slots[SlotIdx];
+          if (Slot.Val != nullptr && Slot.Size == IROp->Size) {
+            VecScratch.CanonOf[ID] = LookupCanon(Slot.Val);
+            VecScratch.LoadVal[ID] = Slot.Val;
+            VecScratch.LoadStore[ID] = Slot.Store;
+          } else {
+            Slots[SlotIdx] = {.Val = CodeNode, .Store = nullptr, .Size = IROp->Size};
+            VecScratch.CanonOf[ID] = CodeNode;
+            VecScratch.LoadVal[ID] = nullptr;
+            VecScratch.LoadStore[ID] = nullptr;
+          }
+        }
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_STORECONTEXT) {
+        const auto* CtxOp = IROp->C<IROp_StoreContext>();
+        const uint32_t SlotIdx = GetAvxHighSlot(CtxOp->Offset, IROp->Size, CtxOp->Class);
+        if (SlotIdx < 48) {
+          Ref Stored = CurrentIR.GetNode(CtxOp->Value);
+          Slots[SlotIdx] = {.Val = Stored, .Store = CodeNode, .Size = IROp->Size};
+        } else if (IsSafeIntervening(IROp)) {
+          uint64_t Overlap = AvxHighOverlapMask(CtxOp->Offset, IR::OpSizeAsBits(IROp->Size) / 8);
+          while (Overlap) {
+            Slots[std::countr_zero(Overlap)] = {};
+            Overlap &= Overlap - 1;
+          }
+        } else {
+          Slots.fill({});
+          BumpAllRegWrites();
+        }
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_STORECONTEXTPAIR) {
+        const auto* CtxOp = IROp->C<IROp_StoreContextPair>();
+        if (IsSafeIntervening(IROp)) {
+          uint64_t Overlap = AvxHighOverlapMask(CtxOp->Offset, 2U * (IR::OpSizeAsBits(IROp->Size) / 8U));
+          while (Overlap) {
+            Slots[std::countr_zero(Overlap)] = {};
+            Overlap &= Overlap - 1;
+          }
+        } else {
+          Slots.fill({});
+          BumpAllRegWrites();
+        }
+        It = Next;
+        continue;
+      }
+
       if (!IsSafeIntervening(IROp)) {
         Slots.fill({});
+        BumpAllRegWrites();
         It = Next;
         continue;
       }
@@ -4192,18 +4462,25 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
           }
 
           Ref Addend = CurrentIR.GetNode(IROp->Args[1 - MulArg]);
-          IREmit->SetWriteCursorBefore(CodeNode);
           Ref Result;
           if (IsElem) {
             const auto* MulElem = Mul.Op->C<IROp_VMulElement>();
             Ref Vector1 = CurrentIR.GetNode(MulElem->Vector1);
             Ref Vector2 = CurrentIR.GetNode(MulElem->Vector2);
+            if (IsClobberedFPRSRAInput(Vector1, Mul.StoreNode) || IsClobberedFPRSRAInput(Vector2, Mul.StoreNode)) {
+              return false;
+            }
+            IREmit->SetWriteCursorBefore(CodeNode);
             Result = OpCode == OP_VADD ? IREmit->_VMLAElement(Vector1, Vector2, Addend, MulElem->Index) :
                                          IREmit->_VMLSElement(Vector1, Vector2, Addend, MulElem->Index);
           } else {
             const auto* MulOp = Mul.Op->C<IROp_VMul>();
             Ref Vector1 = CurrentIR.GetNode(MulOp->Vector1);
             Ref Vector2 = CurrentIR.GetNode(MulOp->Vector2);
+            if (IsClobberedFPRSRAInput(Vector1, Mul.StoreNode) || IsClobberedFPRSRAInput(Vector2, Mul.StoreNode)) {
+              return false;
+            }
+            IREmit->SetWriteCursorBefore(CodeNode);
             Result = OpCode == OP_VADD ? IREmit->_VMLA(IROp->ElementSize, Vector1, Vector2, Addend) :
                                          IREmit->_VMLS(IROp->ElementSize, Vector1, Vector2, Addend);
           }
@@ -6975,69 +7252,71 @@ void DeadFlagCalculationEliminination::FoldShiftedALU(IREmitter* IREmit, IRListV
   }
 }
 
+static bool AlreadyZeroExtends32Bit(const IROp_Header* SrcOp) {
+  if (SrcOp->Op == OP_LOADMEM || SrcOp->Op == OP_LOADMEMTSO) {
+    const auto Class = SrcOp->Op == OP_LOADMEM ? SrcOp->C<IROp_LoadMem>()->Class : SrcOp->C<IROp_LoadMemTSO>()->Class;
+    return Class == RegClass::GPR && SrcOp->Size <= OpSize::i32Bit;
+  }
+  if (SrcOp->Size != OpSize::i32Bit) {
+    return false;
+  }
+  switch (SrcOp->Op) {
+  case OP_ADD:
+  case OP_ADDWITHFLAGS:
+  case OP_SUB:
+  case OP_SUBWITHFLAGS:
+  case OP_MUL:
+  case OP_UMUL:
+  case OP_MULADD:
+  case OP_MULSUB:
+  case OP_NEG:
+  case OP_NOT:
+  case OP_AND:
+  case OP_ANDWITHFLAGS:
+  case OP_OR:
+  case OP_XOR:
+  case OP_ANDN:
+  case OP_ADDSHIFT:
+  case OP_SUBSHIFT:
+  case OP_ANDSHIFT:
+  case OP_XORSHIFT:
+  case OP_XORNSHIFT:
+  case OP_ORLSHL:
+  case OP_ORLSHR:
+  case OP_ORNROR:
+  case OP_LSHL:
+  case OP_LSHR:
+  case OP_ASHR:
+  case OP_ROR:
+  case OP_EXTR:
+  case OP_REV:
+  case OP_RBIT:
+  case OP_COUNTLEADINGZEROES:
+  case OP_FINDTRAILINGZEROES:
+  case OP_FINDLSB:
+  case OP_POPCOUNT:
+  case OP_SMIN:
+  case OP_SMAX:
+  case OP_UMIN:
+  case OP_UMAX:
+  case OP_ABS:
+  case OP_ADC:
+  case OP_ADCWITHFLAGS:
+  case OP_ADCZERO:
+  case OP_ADCZEROWITHFLAGS:
+  case OP_SBB:
+  case OP_SBBWITHFLAGS:
+  case OP_NZCVSELECT:
+  case OP_NZCVSELECTINCREMENT:
+  case OP_BFE:
+  case OP_SBFE: return true;
+  default: return false;
+  }
+}
+
 void DeadFlagCalculationEliminination::FoldSignExtendAndNarrowBfe(IREmitter* IREmit, IRListView& CurrentIR) {
   auto IsInlineConst = [&](OrderedNodeWrapper Arg) -> bool {
     return !Arg.IsInvalid() && CurrentIR.GetOp<IROp_Header>(Arg)->Op == OP_INLINECONSTANT;
-  };
-
-  auto AlreadyZeroExtends32Bit = [&](const IROp_Header* SrcOp) -> bool {
-    if (SrcOp->Op == OP_LOADMEM || SrcOp->Op == OP_LOADMEMTSO) {
-      const auto Class = SrcOp->Op == OP_LOADMEM ? SrcOp->C<IROp_LoadMem>()->Class : SrcOp->C<IROp_LoadMemTSO>()->Class;
-      return Class == RegClass::GPR && SrcOp->Size <= OpSize::i32Bit;
-    }
-    if (SrcOp->Size != OpSize::i32Bit) {
-      return false;
-    }
-    switch (SrcOp->Op) {
-    case OP_ADD:
-    case OP_ADDWITHFLAGS:
-    case OP_SUB:
-    case OP_SUBWITHFLAGS:
-    case OP_MUL:
-    case OP_UMUL:
-    case OP_NEG:
-    case OP_NOT:
-    case OP_AND:
-    case OP_ANDWITHFLAGS:
-    case OP_OR:
-    case OP_XOR:
-    case OP_ANDN:
-    case OP_ADDSHIFT:
-    case OP_SUBSHIFT:
-    case OP_ANDSHIFT:
-    case OP_XORSHIFT:
-    case OP_XORNSHIFT:
-    case OP_ORLSHL:
-    case OP_ORLSHR:
-    case OP_ORNROR:
-    case OP_LSHL:
-    case OP_LSHR:
-    case OP_ASHR:
-    case OP_ROR:
-    case OP_EXTR:
-    case OP_REV:
-    case OP_RBIT:
-    case OP_COUNTLEADINGZEROES:
-    case OP_FINDTRAILINGZEROES:
-    case OP_FINDLSB:
-    case OP_POPCOUNT:
-    case OP_SMIN:
-    case OP_SMAX:
-    case OP_UMIN:
-    case OP_UMAX:
-    case OP_ABS:
-    case OP_ADC:
-    case OP_ADCWITHFLAGS:
-    case OP_ADCZERO:
-    case OP_ADCZEROWITHFLAGS:
-    case OP_SBB:
-    case OP_SBBWITHFLAGS:
-    case OP_NZCVSELECT:
-    case OP_NZCVSELECTINCREMENT:
-    case OP_BFE:
-    case OP_SBFE: return true;
-    default: return false;
-    }
   };
 
   auto CanNarrowTo32Bit = [&](const IROp_Header* SrcOp) -> bool {
@@ -7046,6 +7325,8 @@ void DeadFlagCalculationEliminination::FoldSignExtendAndNarrowBfe(IREmitter* IRE
     case OP_SUB:
     case OP_MUL:
     case OP_UMUL:
+    case OP_MULADD:
+    case OP_MULSUB:
     case OP_NEG:
     case OP_NOT:
       // 12-bit add/sub immediates, multiplies, and unary neg/not have identical encodings
@@ -7162,6 +7443,678 @@ void DeadFlagCalculationEliminination::FoldSignExtendAndNarrowBfe(IREmitter* IRE
         IREmit->ReplaceUsesWithAfter(CodeNode, SrcNode, CurrentIR.at(CodeNode));
         IREmit->Remove(CodeNode);
       }
+    }
+  }
+}
+
+void DeadFlagCalculationEliminination::FoldIntMulAdd(IREmitter* IREmit, IRListView& CurrentIR) {
+  const uint32_t OrigSSACount = CurrentIR.GetSSACount();
+  auto EnsureScratchSize = [&](uint32_t MinSize) {
+    if (MinSize <= IntMulScratch.Stamp.size()) {
+      return;
+    }
+    const size_t NewSize = std::max<size_t>(IntMulScratch.Stamp.size() * 2, static_cast<size_t>(MinSize) + 16);
+    IntMulScratch.Stamp.resize(NewSize, 0);
+    IntMulScratch.StoreKilled.resize(NewSize, 0);
+    IntMulScratch.StoreReads.resize(NewSize, 0);
+    IntMulScratch.DeadZeroReadStore.resize(NewSize, nullptr);
+    IntMulScratch.DeadZeroReadStoreGen.resize(NewSize, 0);
+    IntMulScratch.LoadVal.resize(NewSize, nullptr);
+    IntMulScratch.LoadStore.resize(NewSize, nullptr);
+    IntMulScratch.LoadWriteCount.resize(NewSize, 0);
+  };
+  EnsureScratchSize(OrigSSACount);
+  if (IntMulScratch.RemovedStamp.size() < OrigSSACount) {
+    IntMulScratch.RemovedStamp.resize(OrigSSACount, 0);
+  }
+
+  auto IsGPRClass = [](RegClass Class) -> bool {
+    return Class == RegClass::GPRFixed || Class == RegClass::GPR;
+  };
+
+  auto IsGPRNode = [&](OrderedNodeWrapper Wrap) -> bool {
+    if (Wrap.IsInvalid() || Wrap.IsImmediate()) {
+      return false;
+    }
+    const auto ArgOp = CurrentIR.GetOp<IROp_Header>(Wrap)->Op;
+    return ArgOp != OP_INLINECONSTANT && ArgOp != OP_INLINEENTRYPOINTOFFSET;
+  };
+
+  auto IsInlineZero = [&](OrderedNodeWrapper Wrap) -> bool {
+    if (Wrap.IsInvalid() || Wrap.IsImmediate()) {
+      return false;
+    }
+    const auto* H = CurrentIR.GetOp<IROp_Header>(Wrap);
+    return H->Op == OP_INLINECONSTANT && H->C<IROp_InlineConstant>()->Constant == 0;
+  };
+
+  auto IsSafeInterveningGPR = [](IROp_Header* IROp) -> bool {
+    const IROps Op = IROp->Op;
+    if (Op == OP_GUESTOPCODE) {
+      // GuestOpcode is zero-instruction metadata (e.g. emitted before LEA because of its
+      // SIB operand). Any actual faulting or exiting op still acts as a barrier below.
+      return !IROp->C<IROp_GuestOpcode>()->LeaveAtOnce;
+    }
+    if (Op == OP_VBROADCASTFROMMEM || Op == OP_LOADMEMX87SVEOPTPREDICATE || IR::CanFault_[Op]) {
+      return false;
+    }
+    if (!IR::HasSideEffects(Op)) {
+      return true;
+    }
+    switch (Op) {
+    case OP_LOADREGISTER:
+    case OP_STOREREGISTER:
+    case OP_INLINECONSTANT:
+    case OP_INLINEENTRYPOINTOFFSET:
+    case OP_INVALIDATEFLAGS:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE:
+    case OP_ADDNZCV:
+    case OP_SUBNZCV:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_SUBWITHFLAGS:
+    case OP_ADDWITHFLAGS:
+    case OP_ANDWITHFLAGS:
+    case OP_ADCWITHFLAGS:
+    case OP_SBBWITHFLAGS:
+    case OP_ADCNZCV:
+    case OP_SBBNZCV:
+    case OP_CARRYINVERT:
+    case OP_AXFLAG:
+    case OP_RMIFNZCV:
+    case OP_VSTRINGEQUALANY:
+    case OP_VSTRINGRANGES:
+    case OP_STORECONTEXT: {
+      constexpr uint32_t GregsStart = offsetof(Core::CPUState, gregs);
+      constexpr uint32_t GregsEnd = GregsStart + sizeof(Core::CPUState::gregs);
+      const auto* CtxOp = IROp->C<IROp_StoreContext>();
+      const uint32_t Bytes = IR::OpSizeAsBits(IROp->Size) / 8U;
+      return CtxOp->Offset >= GregsEnd || CtxOp->Offset + Bytes <= GregsStart;
+    }
+    case OP_STORECONTEXTPAIR: {
+      constexpr uint32_t GregsStart = offsetof(Core::CPUState, gregs);
+      constexpr uint32_t GregsEnd = GregsStart + sizeof(Core::CPUState::gregs);
+      const auto* CtxOp = IROp->C<IROp_StoreContextPair>();
+      const uint32_t Bytes = 2U * (IR::OpSizeAsBits(IROp->Size) / 8U);
+      return CtxOp->Offset >= GregsEnd || CtxOp->Offset + Bytes <= GregsStart;
+    }
+    default: return false;
+    }
+  };
+
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    auto BlockIROp = BlockHeader->C<IROp_CodeBlock>();
+    if (!(BlockCandidates[BlockIROp->ID] & FOLD_INT_MUL)) {
+      continue;
+    }
+
+    auto CodeBegin = CurrentIR.at(BlockIROp->Begin);
+    auto CodeLast = CurrentIR.at(BlockIROp->Last);
+    --CodeLast;
+
+    if (++IntMulScratch.Gen == 0) {
+      std::fill(IntMulScratch.Stamp.begin(), IntMulScratch.Stamp.end(), 0);
+      std::fill(IntMulScratch.RemovedStamp.begin(), IntMulScratch.RemovedStamp.end(), 0);
+      std::fill(IntMulScratch.DeadZeroReadStoreGen.begin(), IntMulScratch.DeadZeroReadStoreGen.end(), 0);
+      IntMulScratch.Gen = 1;
+    }
+    const uint32_t Gen = IntMulScratch.Gen;
+
+    // Step 1: Backward scan to confirm an integer multiply exists in this block
+    // and mark GPR StoreRegister nodes that are overwritten before any fault or
+    // block exit along with their exact intra-block LoadRegister read count.
+    bool HasCandidate = false;
+    uint32_t KilledMask = 0;
+    std::array<OpSize, 32> KilledSize {};
+    std::array<uint32_t, 32> ReadsAfter {};
+
+    auto Scan = CodeLast;
+    while (true) {
+      auto [CodeNode, IROp] = Scan();
+      const IROps OpCode = IROp->Op;
+      const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
+
+      if ((OpCode == OP_MUL || OpCode == OP_UMUL || OpCode == OP_SMULL || OpCode == OP_UMULL) &&
+          (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
+        HasCandidate = true;
+      }
+
+      if (OpCode == OP_STOREREGISTER) {
+        const auto Phys = PhysicalRegister(CodeNode);
+        if (IsGPRClass(Phys.AsRegClass()) && Phys.Reg < 32) {
+          const bool Killed = (KilledMask & (1U << Phys.Reg)) != 0 && IROp->Size <= KilledSize[Phys.Reg];
+          const uint32_t Reads = ReadsAfter[Phys.Reg];
+          if (ID < OrigSSACount) {
+            IntMulScratch.StoreKilled[ID] = Killed ? 1 : 0;
+            IntMulScratch.StoreReads[ID] = Reads;
+          }
+          if (Killed && Reads == 0 && !IROp->Args[0].IsInvalid() && !IROp->Args[0].IsImmediate()) {
+            const uint32_t ValID = IROp->Args[0].ID().Value;
+            if (ValID < OrigSSACount) {
+              if (IntMulScratch.DeadZeroReadStoreGen[ValID] != Gen) {
+                IntMulScratch.DeadZeroReadStoreGen[ValID] = Gen;
+                IntMulScratch.DeadZeroReadStore[ValID] = CodeNode;
+              } else {
+                IntMulScratch.DeadZeroReadStore[ValID] = nullptr;
+              }
+            }
+          }
+          KilledMask |= (1U << Phys.Reg);
+          KilledSize[Phys.Reg] = IROp->Size;
+          ReadsAfter[Phys.Reg] = 0;
+        }
+      } else if (OpCode == OP_LOADREGISTER) {
+        const auto* LoadOp = IROp->C<IROp_LoadRegister>();
+        if (IsGPRClass(LoadOp->Class) && LoadOp->Reg < 32) {
+          ++ReadsAfter[LoadOp->Reg];
+        }
+      } else if (!IsSafeInterveningGPR(IROp)) {
+        KilledMask = 0;
+        ReadsAfter.fill(0);
+      }
+
+      if (Scan == CodeBegin) {
+        break;
+      }
+      --Scan;
+    }
+
+    if (!HasCandidate) {
+      continue;
+    }
+
+    // Step 2: Forward scan upgrading widening 32->64 multiplies to SMull/UMull
+    // and folding single-use / killed-store multiplies into MulAdd/MulSub/SMulAddL/SMulSubL/UMulAddL/UMulSubL.
+    struct GPRSlot {
+      Ref Val = nullptr;
+      Ref Store = nullptr;
+      OpSize Size = OpSize::iInvalid;
+    };
+    std::array<GPRSlot, 32> Slots {};
+    std::array<uint32_t, 32> RegWriteCount {};
+    std::array<Ref, 32> LastRegStore {};
+    const auto End = CurrentIR.at(BlockIROp->Last);
+    auto Next = CodeBegin;
+
+    auto BumpAllRegWrites = [&]() {
+      for (uint32_t r = 0; r < 32; ++r) {
+        RegWriteCount[r] += 2;
+        LastRegStore[r] = nullptr;
+      }
+    };
+
+    auto IsRemoved = [&](Ref Node) -> bool {
+      if (!Node) {
+        return false;
+      }
+      const uint32_t NodeID = CurrentIR.GetID(Node).Value;
+      return NodeID < IntMulScratch.RemovedStamp.size() && IntMulScratch.RemovedStamp[NodeID] == Gen;
+    };
+
+    auto MarkLocal = [&](Ref Node) {
+      const uint32_t NodeID = CurrentIR.GetID(Node).Value;
+      EnsureScratchSize(NodeID + 1);
+      IntMulScratch.Stamp[NodeID] = Gen;
+      IntMulScratch.LoadVal[NodeID] = nullptr;
+      IntMulScratch.LoadStore[NodeID] = nullptr;
+    };
+
+    auto RemoveOnce = [&](Ref Node) -> bool {
+      if (!Node) {
+        return false;
+      }
+      const uint32_t NodeID = CurrentIR.GetID(Node).Value;
+      if (NodeID >= IntMulScratch.RemovedStamp.size()) {
+        IntMulScratch.RemovedStamp.resize(std::max<size_t>(IntMulScratch.RemovedStamp.size() * 2, static_cast<size_t>(NodeID) + 16), 0);
+      }
+      if (IntMulScratch.RemovedStamp[NodeID] == Gen) {
+        return false;
+      }
+      if (Next != End) {
+        auto [NextNode, _] = Next();
+        if (NextNode == Node) {
+          ++Next;
+        }
+      }
+      IntMulScratch.RemovedStamp[NodeID] = Gen;
+      IREmit->Remove(Node);
+      return true;
+    };
+
+    auto TryRemoveDead = [&](Ref Node) {
+      if (Node && Node->GetUses() == 0) {
+        RemoveOnce(Node);
+      }
+    };
+
+    auto RemoveStore = [&](Ref StoreNode) {
+      if (!StoreNode) {
+        return;
+      }
+      for (auto& Slot : Slots) {
+        if (Slot.Store == StoreNode) {
+          Slot = {};
+        }
+      }
+      for (uint32_t r = 0; r < 32; ++r) {
+        if (LastRegStore[r] == StoreNode) {
+          // StoreNode had no surviving reads after it and was the last write to r,
+          // so removing it restores r's effective write count to before StoreNode.
+          --RegWriteCount[r];
+          LastRegStore[r] = nullptr;
+        }
+      }
+      RemoveOnce(StoreNode);
+    };
+
+    auto IsClobberedSRAInput = [&](Ref Node, Ref AllowedStore) -> bool {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op != OP_LOADREGISTER) {
+        return false;
+      }
+      const auto* LoadOp = H->C<IROp_LoadRegister>();
+      if (!IsGPRClass(LoadOp->Class) || LoadOp->Reg >= 32) {
+        return false;
+      }
+      const uint32_t NID = CurrentIR.GetID(Node).Value;
+      if (NID >= IntMulScratch.Stamp.size() || IntMulScratch.Stamp[NID] != Gen) {
+        return true;
+      }
+      const uint32_t CurWC = RegWriteCount[LoadOp->Reg];
+      const uint32_t LoadWC = IntMulScratch.LoadWriteCount[NID];
+      if (CurWC == LoadWC) {
+        return false;
+      }
+      if (CurWC == LoadWC + 1 && AllowedStore != nullptr && LastRegStore[LoadOp->Reg] == AllowedStore) {
+        return false;
+      }
+      return true;
+    };
+
+    auto IsInherentExt32 = [](const IROp_Header* H, bool Signed) -> bool {
+      if (Signed) {
+        if (H->Op == OP_LOADMEMSIGNED && H->Size == OpSize::i64Bit && H->C<IROp_LoadMemSigned>()->LoadSize <= OpSize::i32Bit) {
+          return true;
+        }
+        if (H->Op == OP_SBFE && H->Size == OpSize::i64Bit && H->C<IROp_Sbfe>()->Width <= 32) {
+          return true;
+        }
+        if (H->Op == OP_CONSTANT) {
+          const uint64_t Val = H->C<IROp_Constant>()->Constant;
+          return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(Val))) == Val;
+        }
+        return false;
+      }
+      if (AlreadyZeroExtends32Bit(H)) {
+        return true;
+      }
+      if (H->Op == OP_BFE && H->Size == OpSize::i64Bit && H->C<IROp_Bfe>()->Width <= 32) {
+        return true;
+      }
+      if (H->Op == OP_CONSTANT) {
+        return (H->C<IROp_Constant>()->Constant >> 32) == 0;
+      }
+      return false;
+    };
+
+    struct Ext32Info {
+      bool Valid = false;
+      bool HasExplicitExt = false;
+      bool CanUnwrap = false;
+      Ref Arg = nullptr;
+      Ref ExtNode = nullptr;
+      Ref LoadNode = nullptr;
+      Ref StoreNode = nullptr;
+    };
+
+    auto InspectExt32 = [&](OrderedNodeWrapper Wrap, bool Signed, uint32_t SameArgUses) -> Ext32Info {
+      Ext32Info Info {};
+      if (!IsGPRNode(Wrap)) {
+        return Info;
+      }
+      Ref Node = CurrentIR.GetNode(Wrap);
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Wrap);
+      const uint32_t ID = Wrap.ID().Value;
+
+      auto MatchExplicitExt = [&](const IROp_Header* ExtH, OrderedNodeWrapper& OutInner) -> bool {
+        if (Signed && ExtH->Op == OP_SBFE && ExtH->Size == OpSize::i64Bit) {
+          const auto* Sbfe = ExtH->C<IROp_Sbfe>();
+          if (Sbfe->lsb == 0 && Sbfe->Width == 32 && IsGPRNode(Sbfe->Src)) {
+            OutInner = Sbfe->Src;
+            return true;
+          }
+        } else if (!Signed && ExtH->Op == OP_BFE && ExtH->Size == OpSize::i64Bit) {
+          const auto* Bfe = ExtH->C<IROp_Bfe>();
+          if (Bfe->lsb == 0 && Bfe->Width == 32 && IsGPRNode(Bfe->Src)) {
+            OutInner = Bfe->Src;
+            return true;
+          }
+        }
+        return false;
+      };
+
+      OrderedNodeWrapper InnerWrap {};
+      if (MatchExplicitExt(H, InnerWrap)) {
+        Info.Valid = true;
+        Info.HasExplicitExt = true;
+        Info.Arg = Node;
+        Ref SrcNode = CurrentIR.GetNode(InnerWrap);
+        if (Node->GetUses() == SameArgUses && !IsClobberedSRAInput(SrcNode, nullptr)) {
+          Info.CanUnwrap = true;
+          Info.Arg = SrcNode;
+          Info.ExtNode = Node;
+        } else if (Node->GetUses() == SameArgUses + 1 && ID < IntMulScratch.DeadZeroReadStoreGen.size() &&
+                   IntMulScratch.DeadZeroReadStoreGen[ID] == Gen && IntMulScratch.DeadZeroReadStore[ID] != nullptr &&
+                   !IsRemoved(IntMulScratch.DeadZeroReadStore[ID]) && !IsClobberedSRAInput(SrcNode, IntMulScratch.DeadZeroReadStore[ID])) {
+          Info.CanUnwrap = true;
+          Info.Arg = SrcNode;
+          Info.ExtNode = Node;
+          Info.StoreNode = IntMulScratch.DeadZeroReadStore[ID];
+        }
+        return Info;
+      }
+
+      if (H->Op == OP_LOADREGISTER && H->Size == OpSize::i64Bit && ID < IntMulScratch.Stamp.size() && IntMulScratch.Stamp[ID] == Gen &&
+          IntMulScratch.LoadVal[ID] != nullptr) {
+        Ref ValNode = IntMulScratch.LoadVal[ID];
+        Ref StoreNode = IntMulScratch.LoadStore[ID];
+        if (!IsRemoved(ValNode)) {
+          const auto* ValH = CurrentIR.GetOp<IROp_Header>(ValNode);
+          if (MatchExplicitExt(ValH, InnerWrap)) {
+            Info.Valid = true;
+            Info.HasExplicitExt = true;
+            Info.Arg = Node;
+            Ref SrcNode = CurrentIR.GetNode(InnerWrap);
+            if (StoreNode != nullptr && !IsRemoved(StoreNode)) {
+              const uint32_t SID = CurrentIR.GetID(StoreNode).Value;
+              if (SID < OrigSSACount && IntMulScratch.StoreKilled[SID] == 1 && IntMulScratch.StoreReads[SID] == 1 &&
+                  Node->GetUses() == SameArgUses && ValNode->GetUses() == 1 && !IsClobberedSRAInput(SrcNode, StoreNode)) {
+                Info.CanUnwrap = true;
+                Info.Arg = SrcNode;
+                Info.ExtNode = ValNode;
+                Info.LoadNode = Node;
+                Info.StoreNode = StoreNode;
+              }
+            }
+            return Info;
+          }
+          if (IsInherentExt32(ValH, Signed)) {
+            Info.Valid = true;
+            Info.Arg = Node;
+            return Info;
+          }
+        }
+      }
+
+      if (IsInherentExt32(H, Signed)) {
+        Info.Valid = true;
+        Info.Arg = Node;
+      }
+      return Info;
+    };
+
+    struct MatchedMul {
+      Ref OpNode = nullptr;
+      IROp_Header* Op = nullptr;
+      Ref LoadNode = nullptr;
+      Ref StoreNode = nullptr;
+    };
+
+    auto MatchMulOperand = [&](OrderedNodeWrapper Wrap, OpSize ConsumerSize, MatchedMul& Out) -> bool {
+      if (Wrap.IsInvalid() || Wrap.IsImmediate()) {
+        return false;
+      }
+      const uint32_t ID = Wrap.ID().Value;
+      if (ID >= IntMulScratch.Stamp.size() || IntMulScratch.Stamp[ID] != Gen) {
+        return false;
+      }
+      Ref Node = CurrentIR.GetNode(Wrap);
+      IROp_Header* Header = CurrentIR.GetOp<IROp_Header>(Wrap);
+
+      auto IsValidMulOp = [&](const IROp_Header* H) -> bool {
+        if (H->Op != OP_MUL && H->Op != OP_UMUL && H->Op != OP_SMULL && H->Op != OP_UMULL) {
+          return false;
+        }
+        if (ConsumerSize == OpSize::i64Bit) {
+          if (H->Size != OpSize::i64Bit) {
+            return false;
+          }
+        } else if (H->Size != OpSize::i32Bit && H->Size != OpSize::i64Bit) {
+          return false;
+        }
+        return IsGPRNode(H->Args[0]) && IsGPRNode(H->Args[1]);
+      };
+
+      if (IsValidMulOp(Header)) {
+        if (Node->GetUses() == 1) {
+          if (IsClobberedSRAInput(CurrentIR.GetNode(Header->Args[0]), nullptr) || IsClobberedSRAInput(CurrentIR.GetNode(Header->Args[1]), nullptr)) {
+            return false;
+          }
+          Out = {.OpNode = Node, .Op = Header, .LoadNode = nullptr, .StoreNode = nullptr};
+          return true;
+        }
+        if (Node->GetUses() == 2 && ID < IntMulScratch.DeadZeroReadStoreGen.size() && IntMulScratch.DeadZeroReadStoreGen[ID] == Gen &&
+            IntMulScratch.DeadZeroReadStore[ID] != nullptr && !IsRemoved(IntMulScratch.DeadZeroReadStore[ID])) {
+          Ref DeadStore = IntMulScratch.DeadZeroReadStore[ID];
+          if (IsClobberedSRAInput(CurrentIR.GetNode(Header->Args[0]), DeadStore) ||
+              IsClobberedSRAInput(CurrentIR.GetNode(Header->Args[1]), DeadStore)) {
+            return false;
+          }
+          Out = {.OpNode = Node, .Op = Header, .LoadNode = nullptr, .StoreNode = DeadStore};
+          return true;
+        }
+        return false;
+      }
+
+      if (Header->Op == OP_LOADREGISTER && Header->Size >= ConsumerSize && Node->GetUses() == 1 && IntMulScratch.LoadStore[ID] != nullptr) {
+        Ref StoreNode = IntMulScratch.LoadStore[ID];
+        Ref ValNode = IntMulScratch.LoadVal[ID];
+        if (IsRemoved(StoreNode) || IsRemoved(ValNode)) {
+          return false;
+        }
+        const uint32_t SID = CurrentIR.GetID(StoreNode).Value;
+        const uint32_t VID = CurrentIR.GetID(ValNode).Value;
+        if (SID < OrigSSACount && IntMulScratch.StoreKilled[SID] == 1 && IntMulScratch.StoreReads[SID] == 1 &&
+            VID < IntMulScratch.Stamp.size() && IntMulScratch.Stamp[VID] == Gen && ValNode->GetUses() == 1) {
+          IROp_Header* ValOp = CurrentIR.GetOp<IROp_Header>(ValNode);
+          if (IsValidMulOp(ValOp) && !IsClobberedSRAInput(CurrentIR.GetNode(ValOp->Args[0]), StoreNode) &&
+              !IsClobberedSRAInput(CurrentIR.GetNode(ValOp->Args[1]), StoreNode)) {
+            Out = {.OpNode = ValNode, .Op = ValOp, .LoadNode = Node, .StoreNode = StoreNode};
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    auto It = CodeBegin;
+    while (It != End) {
+      Next = It;
+      ++Next;
+
+      auto [CodeNode, IROp] = It();
+      if (IsRemoved(CodeNode)) {
+        It = Next;
+        continue;
+      }
+
+      const IROps OpCode = IROp->Op;
+      const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
+
+      if (OpCode == OP_LOADREGISTER) {
+        const auto* LoadOp = IROp->C<IROp_LoadRegister>();
+        if (IsGPRClass(LoadOp->Class) && LoadOp->Reg < 32 && ID < OrigSSACount) {
+          IntMulScratch.Stamp[ID] = Gen;
+          IntMulScratch.LoadWriteCount[ID] = RegWriteCount[LoadOp->Reg];
+          const auto& Slot = Slots[LoadOp->Reg];
+          if (Slot.Val != nullptr && IROp->Size <= Slot.Size) {
+            IntMulScratch.LoadVal[ID] = Slot.Val;
+            IntMulScratch.LoadStore[ID] = Slot.Store;
+          } else {
+            IntMulScratch.LoadVal[ID] = nullptr;
+            IntMulScratch.LoadStore[ID] = nullptr;
+          }
+        }
+        It = Next;
+        continue;
+      }
+
+      if (OpCode == OP_STOREREGISTER) {
+        const auto Phys = PhysicalRegister(CodeNode);
+        if (IsGPRClass(Phys.AsRegClass()) && Phys.Reg < 32) {
+          ++RegWriteCount[Phys.Reg];
+          LastRegStore[Phys.Reg] = CodeNode;
+          Ref Stored = CurrentIR.GetNode(IROp->Args[0]);
+          Slots[Phys.Reg] = {.Val = Stored, .Store = CodeNode, .Size = IROp->Size};
+        }
+        It = Next;
+        continue;
+      }
+
+      if (!IsSafeInterveningGPR(IROp)) {
+        Slots.fill({});
+        BumpAllRegWrites();
+        It = Next;
+        continue;
+      }
+
+      if ((OpCode == OP_MUL || OpCode == OP_UMUL) && IROp->Size == OpSize::i64Bit) {
+        const uint32_t SameUses = IROp->Args[0] == IROp->Args[1] ? 2U : 1U;
+        auto TryUpgradeWidening = [&](bool Signed) -> bool {
+          Ext32Info E0 = InspectExt32(IROp->Args[0], Signed, SameUses);
+          if (!E0.Valid) {
+            return false;
+          }
+          Ext32Info E1 = InspectExt32(IROp->Args[1], Signed, SameUses);
+          if (!E1.Valid || (!E0.HasExplicitExt && !E1.HasExplicitExt)) {
+            return false;
+          }
+
+          IREmit->SetWriteCursorBefore(CodeNode);
+          Ref NewMul = Signed ? IREmit->_SMull(E0.Arg, E1.Arg) : IREmit->_UMull(E0.Arg, E1.Arg);
+          IREmit->ReplaceUsesWithAfter(CodeNode, NewMul, CurrentIR.at(CodeNode));
+          const uint32_t NewID = CurrentIR.GetID(NewMul).Value;
+          MarkLocal(NewMul);
+          if (ID < IntMulScratch.DeadZeroReadStoreGen.size() && IntMulScratch.DeadZeroReadStoreGen[ID] == Gen &&
+              IntMulScratch.DeadZeroReadStore[ID] != nullptr) {
+            IntMulScratch.DeadZeroReadStoreGen[NewID] = Gen;
+            IntMulScratch.DeadZeroReadStore[NewID] = IntMulScratch.DeadZeroReadStore[ID];
+          }
+          RemoveOnce(CodeNode);
+
+          auto CleanupExt = [&](const Ext32Info& E) {
+            if (!E.CanUnwrap) {
+              return;
+            }
+            if (E.LoadNode) {
+              TryRemoveDead(E.LoadNode);
+            }
+            if (E.StoreNode) {
+              RemoveStore(E.StoreNode);
+            }
+            TryRemoveDead(E.ExtNode);
+          };
+          CleanupExt(E0);
+          if (E1.ExtNode != E0.ExtNode || E1.StoreNode != E0.StoreNode || E1.LoadNode != E0.LoadNode) {
+            CleanupExt(E1);
+          }
+          return true;
+        };
+
+        if (!TryUpgradeWidening(true) && !TryUpgradeWidening(false)) {
+          MarkLocal(CodeNode);
+        }
+        It = Next;
+        continue;
+      }
+
+      if ((OpCode == OP_MUL || OpCode == OP_UMUL || OpCode == OP_SMULL || OpCode == OP_UMULL) &&
+          (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
+        MarkLocal(CodeNode);
+        It = Next;
+        continue;
+      }
+
+      const bool IsAdd = OpCode == OP_ADD;
+      const bool IsSub = OpCode == OP_SUB;
+      const bool IsUncondNeg = OpCode == OP_NEG && IROp->C<IROp_Neg>()->Cond == CondClass::AL;
+
+      if ((IsAdd || IsSub || IsUncondNeg) && (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
+        const OpSize Size = IROp->Size;
+        auto EmitFused = [&](const MatchedMul& M, Ref AccNode, bool IsSubtract, Ref OldZeroConst) {
+          Ref Src1 = CurrentIR.GetNode(M.Op->Args[0]);
+          Ref Src2 = CurrentIR.GetNode(M.Op->Args[1]);
+          IREmit->SetWriteCursorBefore(CodeNode);
+          if (!AccNode) {
+            AccNode = IREmit->_InlineConstant(0);
+          }
+          Ref Result;
+          if (Size == OpSize::i64Bit && M.Op->Op == OP_SMULL) {
+            Result = IsSubtract ? IREmit->_SMulSubL(Src1, Src2, AccNode) : IREmit->_SMulAddL(Src1, Src2, AccNode);
+          } else if (Size == OpSize::i64Bit && M.Op->Op == OP_UMULL) {
+            Result = IsSubtract ? IREmit->_UMulSubL(Src1, Src2, AccNode) : IREmit->_UMulAddL(Src1, Src2, AccNode);
+          } else {
+            Result = IsSubtract ? IREmit->_MulSub(Size, Src1, Src2, AccNode) : IREmit->_MulAdd(Size, Src1, Src2, AccNode);
+          }
+          IREmit->ReplaceUsesWithAfter(CodeNode, Result, CurrentIR.at(CodeNode));
+          RemoveOnce(CodeNode);
+          if (M.LoadNode) {
+            TryRemoveDead(M.LoadNode);
+          }
+          if (M.StoreNode) {
+            RemoveStore(M.StoreNode);
+          }
+          TryRemoveDead(M.OpNode);
+          if (OldZeroConst) {
+            TryRemoveDead(OldZeroConst);
+          }
+        };
+
+        if (IsUncondNeg) {
+          MatchedMul M {};
+          if (MatchMulOperand(IROp->Args[0], Size, M)) {
+            EmitFused(M, nullptr, true, nullptr);
+          }
+        } else if (IsSub) {
+          // Sub(Minuend, Product) = Minuend - Product is non-commutative: only Args[1] can be the product.
+          const OrderedNodeWrapper MinuendWrap = IROp->Args[0];
+          const bool ValidMinuend = IsGPRNode(MinuendWrap) || IsInlineZero(MinuendWrap);
+          MatchedMul M {};
+          if (ValidMinuend && MatchMulOperand(IROp->Args[1], Size, M)) {
+            Ref MinuendNode = CurrentIR.GetNode(MinuendWrap);
+            Ref OldZeroConst = nullptr;
+            const auto* MinuendH = CurrentIR.GetOp<IROp_Header>(MinuendWrap);
+            if (MinuendH->Op == OP_CONSTANT && MinuendH->C<IROp_Constant>()->Constant == 0) {
+              OldZeroConst = MinuendNode;
+              MinuendNode = nullptr;
+            }
+            EmitFused(M, MinuendNode, true, OldZeroConst);
+          }
+        } else {
+          auto TryAddOperand = [&](unsigned MulArg) -> bool {
+            const OrderedNodeWrapper AccWrap = IROp->Args[1 - MulArg];
+            if (!IsGPRNode(AccWrap)) {
+              return false;
+            }
+            MatchedMul M {};
+            if (!MatchMulOperand(IROp->Args[MulArg], Size, M)) {
+              return false;
+            }
+            EmitFused(M, CurrentIR.GetNode(AccWrap), false, nullptr);
+            return true;
+          };
+          if (!TryAddOperand(1)) {
+            TryAddOperand(0);
+          }
+        }
+        It = Next;
+        continue;
+      }
+
+      It = Next;
     }
   }
 }
@@ -7338,6 +8291,10 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   }
   if (AllCandidates & FOLD_BFE) {
     FoldSignExtendAndNarrowBfe(IREmit, CurrentIR);
+  }
+  if (AllCandidates & FOLD_INT_MUL) {
+    CurrentIR = IREmit->ViewIR();
+    FoldIntMulAdd(IREmit, CurrentIR);
   }
 
   // The parity optimization works on the deferred raw PF, which APFLG

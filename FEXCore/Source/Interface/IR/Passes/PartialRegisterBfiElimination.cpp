@@ -201,6 +201,12 @@ constexpr bool IsNonBarrierOp(IROps Op) {
   case OP_UMUL:
   case OP_UMULL:
   case OP_SMULL:
+  case OP_MULADD:
+  case OP_MULSUB:
+  case OP_SMULADDL:
+  case OP_SMULSUBL:
+  case OP_UMULADDL:
+  case OP_UMULSUBL:
   case OP_MULH:
   case OP_UMULH:
   case OP_BFI:
@@ -274,13 +280,13 @@ constexpr auto OpTraits = [] {
     Ret[Op] |= TRAIT_PATTERN;
   }
   for (auto Op :
-       {OP_COPY,     OP_BFE,        OP_SBFE,     OP_BFI,        OP_BFXIL,        OP_AND,          OP_OR,           OP_ANDN,
-        OP_XOR,      OP_NOT,        OP_ADD,      OP_SUB,        OP_MUL,          OP_UMUL,         OP_NEG,          OP_ADDSHIFT,
-        OP_SUBSHIFT, OP_ANDSHIFT,   OP_XORSHIFT, OP_XORNSHIFT,  OP_ORLSHL,       OP_ORLSHR,       OP_LSHL,         OP_LSHR,
-        OP_ASHR,     OP_ROR,        OP_EXTR,     OP_SHIFTFLAGS, OP_UMULL,        OP_SMULL,        OP_VCASTFROMGPR, OP_VINSGPR,
-        OP_STOREPF,  OP_STOREAF,    OP_CONDJUMP, OP_SWITCHJUMP, OP_STORECONTEXT, OP_NZCVSELECT,   OP_SELECT,       OP_PARITY,
-        OP_ADDNZCV,  OP_SUBNZCV,    OP_TESTNZ,   OP_TESTZ,      OP_SETSMALLNZV,  OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS,
-        OP_STOREMEM, OP_STOREMEMTSO}) {
+       {OP_COPY,     OP_BFE,        OP_SBFE,         OP_BFI,          OP_BFXIL,        OP_AND,          OP_OR,       OP_ANDN,
+        OP_XOR,      OP_NOT,        OP_ADD,          OP_SUB,          OP_MUL,          OP_UMUL,         OP_MULADD,   OP_MULSUB,
+        OP_NEG,      OP_ADDSHIFT,   OP_SUBSHIFT,     OP_ANDSHIFT,     OP_XORSHIFT,     OP_XORNSHIFT,    OP_ORLSHL,   OP_ORLSHR,
+        OP_LSHL,     OP_LSHR,       OP_ASHR,         OP_ROR,          OP_EXTR,         OP_SHIFTFLAGS,   OP_UMULL,    OP_SMULL,
+        OP_SMULADDL, OP_SMULSUBL,   OP_UMULADDL,     OP_UMULSUBL,     OP_VCASTFROMGPR, OP_VINSGPR,      OP_STOREPF,  OP_STOREAF,
+        OP_CONDJUMP, OP_SWITCHJUMP, OP_STORECONTEXT, OP_NZCVSELECT,   OP_SELECT,       OP_PARITY,       OP_ADDNZCV,  OP_SUBNZCV,
+        OP_TESTNZ,   OP_TESTZ,      OP_SETSMALLNZV,  OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS, OP_STOREMEM, OP_STOREMEMTSO}) {
     Ret[Op] |= TRAIT_DEMAND;
   }
   for (size_t Op = 0; Op < Ret.size(); ++Op) {
@@ -529,6 +535,8 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
   case OP_SUB:
   case OP_MUL:
   case OP_UMUL:
+  case OP_MULADD:
+  case OP_MULSUB:
   case OP_NEG: return LowBitsClosure(OutMask & EmitMask);
 
   case OP_ADDSHIFT:
@@ -718,6 +726,15 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
 
   case OP_UMULL:
   case OP_SMULL: return (ArgIdx == 0 || ArgIdx == 1) ? 0xFFFFFFFFULL : ~0ULL;
+
+  case OP_SMULADDL:
+  case OP_SMULSUBL:
+  case OP_UMULADDL:
+  case OP_UMULSUBL:
+    if (ArgIdx == 0 || ArgIdx == 1) {
+      return 0xFFFFFFFFULL;
+    }
+    return LowBitsClosure(OutMask & EmitMask);
 
   case OP_VCASTFROMGPR:
     return (ArgIdx == 0) ? SizeMask(Op->ElementSize) : ~0ULL;
@@ -1101,6 +1118,8 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
           case OP_SUB:
           case OP_MUL:
           case OP_UMUL:
+          case OP_MULADD:
+          case OP_MULSUB:
           case OP_NEG: {
             const uint64_t Masked = Need & EmitMask;
             const uint64_t D = (Masked == ~0ULL) ? ~0ULL : LowBitsClosure(Masked);

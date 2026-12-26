@@ -2603,12 +2603,10 @@
       ]
     },
     "mul ebx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 5,
       "Comment": "GROUP2 0xf7 /3",
       "ExpectedArm64ASM": [
-        "mov w20, w6",
-        "mov w21, w4",
-        "mul x20, x20, x21",
+        "umull x20, w6, w4",
         "mov w4, w20",
         "lsr x5, x20, #32",
         "cmp x5, #0x0 (0)",
@@ -2641,12 +2639,10 @@
       ]
     },
     "imul ebx": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": "GROUP2 0xf7 /5",
       "ExpectedArm64ASM": [
-        "sxtw x20, w6",
-        "sxtw x21, w4",
-        "mul x20, x20, x21",
+        "smull x20, w6, w4",
         "mov w4, w20",
         "lsr x5, x20, #32",
         "asr x21, x20, #32",

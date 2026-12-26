@@ -1,0 +1,433 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "CSSC",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify scalar integer MulAdd/MulSub/SMulAddL/SMulSubL/UMulAddL/UMulSubL fusion",
+    "and AdvSIMD 128/256-bit MLA/MLS fusion (including non-foldable cases and zero-mov fallback)."
+  ],
+  "Instructions": {
+    "madd32 (imul + add in-place)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "imul eax, ecx",
+        "add eax, edx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "madd w4, w4, w7, w5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "madd64 (imul + add in-place)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "imul rax, rcx",
+        "add rax, rdx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "madd x4, x4, x7, x5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "madd32 via lea (imul + lea [eax + edx])": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "imul eax, ecx",
+        "lea eax, [eax + edx]",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "madd w4, w4, w7, w5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "madd32 via lea64-addr (imul eax, ecx + lea eax, [rax + rdx])": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "imul eax, ecx",
+        "lea eax, [rax + rdx]",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "madd w4, w4, w7, w5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "madd64 via lea (imul rax, rcx + lea rax, [rax + rdx])": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "imul rax, rcx",
+        "lea rax, [rax + rdx]",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "madd x4, x4, x7, x5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "msub32 (imul + sub with killed intermediate)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "imul eax, ecx",
+        "sub edx, eax",
+        "mov eax, ebx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "msub w5, w4, w7, w5",
+        "mov w4, w6",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "msub64 (imul + sub with killed intermediate)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "imul rax, rcx",
+        "sub rdx, rax",
+        "mov rax, rbx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "msub x5, x4, x7, x5",
+        "mov x4, x6",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "msub non-commutative guard (a*b - acc must not become msub)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "imul eax, ecx",
+        "sub eax, edx",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mul w4, w4, w7",
+        "sub w4, w4, w5",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "mneg32 (imul + neg)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "imul eax, ecx",
+        "neg eax",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mneg w4, w4, w7",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "mneg64 (imul + neg)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "imul rax, rcx",
+        "neg rax",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mneg x4, x4, x7",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "smaddl (movsxd + movsxd + imul + add)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movsxd rax, ecx",
+        "movsxd rdx, ebx",
+        "imul rax, rdx",
+        "add r8, rax",
+        "xor edx, edx",
+        "mov eax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "smaddl x12, w7, w6, x12",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "mov w4, #0x1"
+      ]
+    },
+    "smsubl (movsxd + movsxd + imul + sub)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movsxd rax, ecx",
+        "movsxd rdx, ebx",
+        "imul rax, rdx",
+        "sub r8, rax",
+        "xor edx, edx",
+        "mov eax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "smsubl x12, w7, w6, x12",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "mov w4, #0x1"
+      ]
+    },
+    "smnegl (movsxd + movsxd + imul + neg)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movsxd rax, ecx",
+        "movsxd rdx, ebx",
+        "imul rax, rdx",
+        "neg rax",
+        "xor edx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w5, #0x0",
+        "smnegl x4, w7, w6",
+        "negs w26, wzr"
+      ]
+    },
+    "umaddl (mov32 + mov32 + imul + add)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov eax, ecx",
+        "mov edx, ebx",
+        "imul rax, rdx",
+        "add r8, rax",
+        "xor edx, edx",
+        "mov eax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "umaddl x12, w7, w6, x12",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "mov w4, #0x1"
+      ]
+    },
+    "umsubl (mov32 + mov32 + imul + sub)": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov eax, ecx",
+        "mov edx, ebx",
+        "imul rax, rdx",
+        "sub r8, rax",
+        "xor edx, edx",
+        "mov eax, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "umsubl x12, w7, w6, x12",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "mov w4, #0x1"
+      ]
+    },
+    "umnegl (mov32 + mov32 + imul + neg)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov eax, ecx",
+        "mov edx, ebx",
+        "imul rax, rdx",
+        "neg rax",
+        "xor edx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w5, #0x0",
+        "umnegl x4, w7, w6",
+        "negs w26, wzr"
+      ]
+    },
+    "sxtw(mul32) negative guard (must not become smaddl)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "imul eax, ecx",
+        "movsxd rax, eax",
+        "add r8, rax",
+        "xor eax, eax",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mul w4, w4, w7",
+        "sxtw x4, w4",
+        "add x12, x12, x4",
+        "mov w4, #0x0",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "uxtw(mul32) negative guard (must not become umaddl)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "imul eax, ecx",
+        "add r8, rax",
+        "xor eax, eax",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mul w4, w4, w7",
+        "add x12, x12, x4",
+        "mov w4, #0x0",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "live imul flags + lea guard (must not fuse when imul flags live)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "imul eax, ecx",
+        "lea eax, [eax + edx]"
+      ],
+      "ExpectedArm64ASM": [
+        "smull x20, w4, w7",
+        "asr x20, x20, #32",
+        "mul w4, w4, w7",
+        "sbfx x21, x4, #31, #1",
+        "cmp x20, x21",
+        "ccmp xzr, #0, #nzcV, eq",
+        "add w4, w4, w5"
+      ]
+    },
+    "faulting load boundary guard (must not fuse across memory load)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "imul eax, ecx",
+        "add eax, dword [rbx]",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mul w4, w4, w7",
+        "ldr w20, [x6]",
+        "add w4, w4, w20",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "live-intermediate guard (product stays live)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "imul eax, ecx",
+        "add edx, eax",
+        "test rsi, rdi"
+      ],
+      "ExpectedArm64ASM": [
+        "mul w4, w4, w7",
+        "add w5, w5, w4",
+        "ands x26, x10, x11",
+        "cfinv"
+      ]
+    },
+    "live-flags guard (add flags live-out must not fuse)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "imul eax, ecx",
+        "add eax, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "mul w4, w4, w7",
+        "eor x27, x4, x5",
+        "adds w26, w4, w5",
+        "cfinv",
+        "mov x4, x26"
+      ]
+    },
+    "AVX2 256-bit vpmulld + vpaddd folds both halves to mla": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "vpmulld ymm0, ymm1, ymm2",
+        "vpaddd ymm3, ymm3, ymm0",
+        "vpxor ymm0, ymm0, ymm0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "ldr q4, [x28, #240]",
+        "mla v19.4s, v17.4s, v18.4s",
+        "mla v4.4s, v2.4s, v3.4s",
+        "movi v16.2d, #0x0",
+        "str q4, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "AVX2 256-bit vpmulld + vpsubd folds both halves to mls": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "vpmulld ymm0, ymm1, ymm2",
+        "vpsubd ymm3, ymm3, ymm0",
+        "vpxor ymm0, ymm0, ymm0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "ldr q4, [x28, #240]",
+        "mls v19.4s, v17.4s, v18.4s",
+        "mls v4.4s, v2.4s, v3.4s",
+        "movi v16.2d, #0x0",
+        "str q4, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "AVX 128-bit vpmulld + vpaddd with live addend avoids mov+mla": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "vpmulld xmm0, xmm1, xmm2",
+        "vpaddd xmm0, xmm0, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "mul v16.4s, v17.4s, v18.4s",
+        "add v16.4s, v16.4s, v19.4s",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "AVX 128-bit vpmulld + vpsubd with live minuend avoids mov+mls": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "vpmulld xmm0, xmm1, xmm2",
+        "vpsubd xmm0, xmm3, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "mul v16.4s, v17.4s, v18.4s",
+        "sub v16.4s, v19.4s, v16.4s",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    }
+  }
+}

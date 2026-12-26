@@ -1250,7 +1250,7 @@
     },
     "Sekiro spill block": {
       "x86InstructionCount": 119,
-      "ExpectedInstructionCount": 105,
+      "ExpectedInstructionCount": 104,
       "Comment": [
         "This block of code came from the settings screen when it loaded",
         "It was originally at RIP: 0x14232cca0 and has been deobfuscated"
@@ -1409,8 +1409,7 @@
         "add w4, w11, w4, asr #25",
         "add w4, w7, w4, asr #26",
         "asr w4, w4, #25",
-        "mul w4, w4, w20",
-        "add w10, w10, w4",
+        "madd w10, w4, w20, w10",
         "asr w4, w10, #26",
         "add w9, w9, w4",
         "lsl w4, w4, #26",
