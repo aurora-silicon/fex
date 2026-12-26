@@ -15,6 +15,7 @@ $end_info$
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Core/Thunks.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/fextl/fmt.h>
@@ -144,6 +145,9 @@ struct ThunkHandler_impl final : public FEX::HLE::ThunkHandler {
       ThreadObject->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RCX] = (uintptr_t)arg0;
       ThreadObject->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] = (uintptr_t)arg1;
     }
+
+    // The host library can have used any amount of the stack
+    FEXCore::Allocator::ReserveMainThreadStack(reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
 
     CTX->HandleCallback(ThreadObject->Thread, (uintptr_t)callback);
   }
