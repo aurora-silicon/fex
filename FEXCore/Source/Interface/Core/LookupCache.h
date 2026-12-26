@@ -987,6 +987,51 @@ struct GuestToHostMap {
     }
   }
 
+  // The blocks carried now are only part of what the next generation will compile or reuse. Growing either dense table later
+  // would move all its values or rebuild its buckets while every other lookup waits for the writer.
+  void PrepareForCarry(GuestToHostMap& Source, size_t NumFound, auto&& RunStep) {
+    auto Snapshot = fextl::make_unique<CarriedSnapshot>();
+    Snapshot->Entries.reserve(NumFound);
+
+    // StartLargerCodeBuffer can make this generation current before the move is complete. Avoid preparing a second set of
+    // tables if a compiler has already added code.
+    const bool Empty = RunStep([&] {
+      auto lk = AcquireReadLock();
+      return BlockList.empty() && Blocks.empty();
+    });
+
+    decltype(BlockList) Entries;
+    decltype(Blocks) Records;
+    if (Empty) {
+      size_t NumEntries {}, NumRecords {};
+      RunStep([&] {
+        auto lk = Source.AcquireReadLock();
+        // RequestNextIfNearlyFull starts the move at 7/8 full. Allow for the last eighth at the same density. Use live
+        // sizes so the estimate shrinks again when a generation needs fewer mappings.
+        NumEntries = Source.BlockList.size();
+        NumRecords = Source.Blocks.size();
+        return false;
+      });
+      // Allocating and clearing the buckets can itself take milliseconds. Hold neither the map nor the invalidation lock.
+      Entries.reserve(std::max(NumEntries + NumEntries / 7, NumFound));
+      Records.reserve(std::max(NumRecords + NumRecords / 7, NumFound));
+    }
+
+    RunStep([&] {
+      auto lk = AcquireWriteLock();
+      if (Empty && BlockList.empty() && Blocks.empty()) {
+        BlockList.swap(Entries);
+        Blocks.swap(Records);
+      } else {
+        // A compiler won the race. Keep its work and reserve only for the copies, as for an already active generation.
+        BlockList.reserve(BlockList.size() + NumFound);
+        Blocks.reserve(Blocks.size() + NumFound);
+      }
+      CarriedStorage = std::move(Snapshot);
+      return false;
+    });
+  }
+
   // Adds a block copied to NewBegin, see SurvivorSearch. Entry points this generation already has keep their code, unless that
   // counts its entries: the copy is what the second step would make once more. They are
   // still recorded and listed on all pages of the copy, as carried exits are linked to it: whatever drops the copy has to sever those

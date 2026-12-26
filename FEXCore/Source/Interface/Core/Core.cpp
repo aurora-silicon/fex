@@ -2152,15 +2152,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   // The kernel clears new memory at the first access, and large tables take a while to grow. Do that now rather than while threads wait
   // for a step.
   Latest.TouchNext(Search.FoundBytes());
-  auto Snapshot = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
-  Snapshot->Entries.reserve(Search.NumFound());
-  RunRetireStep([&] {
-    auto WriteLock = Map.AcquireWriteLock();
-    Map.BlockList.reserve(Map.BlockList.size() + Search.NumFound());
-    Map.Blocks.reserve(Map.Blocks.size() + Search.NumFound());
-    Map.CarriedStorage = std::move(Snapshot);
-    return false;
-  });
+  Map.PrepareForCarry(SourceMap, Search.NumFound(), [this](auto&& Step) { return RunRetireStep(Step); });
 
   // Copy the blocks. The copies of linked exits branch relative to where their source was. With the links frozen, every one of them is
   // known, so undo these links in the copies. After each step, the new blocks are like any others: threads can find and run them, and
