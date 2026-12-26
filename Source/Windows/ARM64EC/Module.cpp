@@ -93,6 +93,26 @@ extern void* ExitFunctionECFused_Void7;
 extern void* ExitFunctionECFused_Int7;
 extern void* ExitFunctionECFused_Void8;
 extern void* ExitFunctionECFused_Int8;
+extern void* ExitFunctionECFused_VoidFmovS0S1;
+extern void* ExitFunctionECFused_IntFmovS0S1;
+extern void* ExitFunctionECFused_VoidFmovS0S1_S1S2;
+extern void* ExitFunctionECFused_IntFmovS0S1_S1S2;
+extern void* ExitFunctionECFused_VoidFmovS0S1_S1S2_S2S3;
+extern void* ExitFunctionECFused_IntFmovS0S1_S1S2_S2S3;
+extern void* ExitFunctionECFused_VoidFmovS0S2;
+extern void* ExitFunctionECFused_IntFmovS0S2;
+extern void* ExitFunctionECFused_VoidFmovS0S2_S1S3;
+extern void* ExitFunctionECFused_IntFmovS0S2_S1S3;
+extern void* ExitFunctionECFused_VoidFmovS0S3;
+extern void* ExitFunctionECFused_IntFmovS0S3;
+extern void* ExitFunctionECFused_VoidFmovD0D1;
+extern void* ExitFunctionECFused_IntFmovD0D1;
+extern void* ExitFunctionECFused_VoidFmovD0D1_D1D2;
+extern void* ExitFunctionECFused_VoidFmovD0D2;
+extern void* ExitFunctionECFused_Sret0;
+extern void* ExitFunctionECFused_Sret1;
+extern void* ExitFunctionECFused_Sret2;
+extern void* ExitFunctionECFused_Sret3;
 extern void* CheckCall;
 extern void* ExitFunctionSuspendPoint;
 extern void* ExitFunctionSuspendResumePoint;
@@ -458,7 +478,7 @@ bool IntervalsOverlap(PageInterval A, PageInterval B) {
 }
 
 constexpr bool IsDirectLeafKind(FEXCore::HLE::Arm64ECFastLeafKind Kind) {
-  return Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg;
+  return FEXCore::HLE::IsDirectArm64ECFastLeafKind(Kind);
 }
 
 uint64_t HashLeafCode(uintptr_t FFS, const FEXCore::Arm64ECFastLeafHopChain& Chain, uint32_t ResolvedLen) {
@@ -496,7 +516,7 @@ FEXCore::Arm64ECFastLeafHopChain MakeHopChainFromEntry(const FastLeafEntry& Entr
   return Chain;
 }
 
-constexpr size_t MAX_ARM64EC_FAST_LEAVES = 640;
+constexpr size_t MAX_ARM64EC_FAST_LEAVES = 2048;
 std::array<FastLeafEntry, MAX_ARM64EC_FAST_LEAVES> FastLeafEntries {};
 std::atomic<size_t> FastLeafCount {0};
 std::atomic<size_t> FastLeafIatEntryCount {0};
@@ -597,12 +617,39 @@ void ApplyFusedEntryPointersToThread(FEXCore::Core::InternalThreadState* Thread)
     return;
   }
   const std::array<void*, FEXCore::ARM64EC_FUSED_ENTRY_COUNT> FusedStubs = {
-    &ExitFunctionECFused_Void4, &ExitFunctionECFused_Int4, &ExitFunctionECFused_Void5, &ExitFunctionECFused_Int5,
-    &ExitFunctionECFused_Void6, &ExitFunctionECFused_Int6, &ExitFunctionECFused_Void7, &ExitFunctionECFused_Int7,
-    &ExitFunctionECFused_Void8, &ExitFunctionECFused_Int8,
+    &ExitFunctionECFused_Void4,
+    &ExitFunctionECFused_Int4,
+    &ExitFunctionECFused_Void5,
+    &ExitFunctionECFused_Int5,
+    &ExitFunctionECFused_Void6,
+    &ExitFunctionECFused_Int6,
+    &ExitFunctionECFused_Void7,
+    &ExitFunctionECFused_Int7,
+    &ExitFunctionECFused_Void8,
+    &ExitFunctionECFused_Int8,
+    &ExitFunctionECFused_VoidFmovS0S1,
+    &ExitFunctionECFused_IntFmovS0S1,
+    &ExitFunctionECFused_VoidFmovS0S1_S1S2,
+    &ExitFunctionECFused_IntFmovS0S1_S1S2,
+    &ExitFunctionECFused_VoidFmovS0S1_S1S2_S2S3,
+    &ExitFunctionECFused_IntFmovS0S1_S1S2_S2S3,
+    &ExitFunctionECFused_VoidFmovS0S2,
+    &ExitFunctionECFused_IntFmovS0S2,
+    &ExitFunctionECFused_VoidFmovS0S2_S1S3,
+    &ExitFunctionECFused_IntFmovS0S2_S1S3,
+    &ExitFunctionECFused_VoidFmovS0S3,
+    &ExitFunctionECFused_IntFmovS0S3,
+    &ExitFunctionECFused_VoidFmovD0D1,
+    &ExitFunctionECFused_IntFmovD0D1,
+    &ExitFunctionECFused_VoidFmovD0D1_D1D2,
+    &ExitFunctionECFused_VoidFmovD0D2,
+    &ExitFunctionECFused_Sret0,
+    &ExitFunctionECFused_Sret1,
+    &ExitFunctionECFused_Sret2,
+    &ExitFunctionECFused_Sret3,
   };
   static_assert(static_cast<size_t>(FEXCore::Arm64ECStandardEntryThunkKind::Void4) == 1);
-  static_assert(static_cast<size_t>(FEXCore::Arm64ECStandardEntryThunkKind::Int8) == FEXCore::ARM64EC_FUSED_ENTRY_COUNT);
+  static_assert(static_cast<size_t>(FEXCore::Arm64ECStandardEntryThunkKind::Sret3) == FEXCore::ARM64EC_FUSED_ENTRY_COUNT);
 
   const bool Enabled = RetToEntryFastReturnEnabled != 0 && !FusedEntryGloballyRevoked.load(std::memory_order_acquire);
   const uintptr_t Fallback = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
@@ -949,9 +996,7 @@ bool IsPcInRegisteredDirectLeaf(uint64_t Pc, uint64_t TargetNativeECAddr) {
   const size_t Count = FastLeafCount.load(std::memory_order_acquire);
   for (size_t i = 0; i < Count; ++i) {
     const auto& Entry = FastLeafEntries[i];
-    if (!Entry.Unmapped.load(std::memory_order_acquire) &&
-        (Entry.Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Entry.Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) &&
-        Entry.NativeECAddr == TargetNativeECAddr) {
+    if (!Entry.Unmapped.load(std::memory_order_acquire) && IsDirectLeafKind(Entry.Kind) && Entry.NativeECAddr == TargetNativeECAddr) {
       const uint64_t ResolvedAddr = Entry.ResolvedNativeECAddr ? Entry.ResolvedNativeECAddr : Entry.NativeECAddr;
       if (FEXCore::IsPcInArm64ECFastLeafChain(Pc, Entry.NativeECAddr, ResolvedAddr, Entry.VerifiedBodySize, Entry.HopCount,
                                               Entry.HopTargetAddr, Entry.HopSiteBytes)) {
@@ -995,8 +1040,7 @@ size_t VerifyWineReleaseSRWExBody(HMODULE NtDll, uintptr_t NativeEC, size_t Nati
 // held so that RevokeArm64ECFastLeavesInRangeLocked cannot run in between).
 bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, FEXCore::HLE::Arm64ECFastLeafKind Kind,
                            HMODULE NtDll = nullptr) {
-  const bool IsDirectLeaf =
-    Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg;
+  const bool IsDirectLeaf = IsDirectLeafKind(Kind);
   if (NativeEC >= (1ULL << 47) || !RtlIsEcCode(NativeEC)) {
     return false;
   }
@@ -1042,7 +1086,11 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
     if ((Chain.ClobberedRegMask & ((1U << 0) | (1U << 1))) != 0) {
       return false;
     }
-  } else if (Kind != FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg) {
+  } else if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX1) {
+    if ((Chain.ClobberedRegMask & (1U << 1)) != 0) {
+      return false;
+    }
+  } else if (Kind != FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg && Kind != FEXCore::HLE::Arm64ECFastLeafKind::DirectSafe) {
     if (Chain.ClobbersX0) {
       return false;
     }
@@ -1050,8 +1098,8 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
 
   uint32_t VerifiedBodySize = 0;
   if (IsDirectLeaf) {
-    const size_t MaxInsns = std::min<size_t>(64, ResolvedAvailBytes / sizeof(uint32_t));
-    uint32_t Insns[64];
+    const size_t MaxInsns = std::min<size_t>(128, ResolvedAvailBytes / sizeof(uint32_t));
+    uint32_t Insns[128];
     const size_t Copied =
       FEXCore::FaultSafeGuestRead::CopyGuestBytes(Insns, reinterpret_cast<const void*>(Chain.ResolvedAddr), MaxInsns * sizeof(uint32_t));
     const size_t BodyBytes = FEXCore::VerifyArm64ECPureLeaf(Insns, Copied / sizeof(uint32_t));
@@ -1116,8 +1164,7 @@ bool RegisterFastLeafAtFFS(uintptr_t FFS, uintptr_t NativeEC, const char* Name, 
 
 
 bool RegisterNtDllFastLeaf(HMODULE NtDll, const char* Name, FEXCore::HLE::Arm64ECFastLeafKind Kind) {
-  const bool IsDirectLeaf =
-    Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg;
+  const bool IsDirectLeaf = IsDirectLeafKind(Kind);
   const auto FailRegistration = [&]() {
     if (!IsDirectLeaf) {
       RevokedFastLeafMask.fetch_or(1U << FEXCore::ToUnderlying(Kind), std::memory_order_release);
@@ -1237,10 +1284,26 @@ FEXCore::HLE::Arm64ECFastLeafKind TryRegisterAutoDirectLeafLocked(uint64_t Block
     return FEXCore::HLE::Arm64ECFastLeafKind::None;
   }
 
-  const auto CandidateKind = (SafetyResult.Safety == FEXCore::Arm64ECPureLeafSafety::PureNoUserMem) ?
-                               FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg :
-                               FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg;
-  if (CandidateKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg && ExpectedChain.ClobbersX0) {
+  FEXCore::HLE::Arm64ECFastLeafKind CandidateKind = FEXCore::HLE::Arm64ECFastLeafKind::None;
+  switch (SafetyResult.Safety) {
+  case FEXCore::Arm64ECPureLeafSafety::PureNoUserMem: CandidateKind = FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg; break;
+  case FEXCore::Arm64ECPureLeafSafety::PureSinglePtrX0: CandidateKind = FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg; break;
+  case FEXCore::Arm64ECPureLeafSafety::PureReadOnlyOrAtomic: CandidateKind = FEXCore::HLE::Arm64ECFastLeafKind::DirectSafe; break;
+  case FEXCore::Arm64ECPureLeafSafety::PureAlignedWriteX0: CandidateKind = FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX0; break;
+  case FEXCore::Arm64ECPureLeafSafety::PureAlignedWriteX1: CandidateKind = FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX1; break;
+  default: return FEXCore::HLE::Arm64ECFastLeafKind::None;
+  }
+
+  auto HopClobbersRequiredGuardArg = [](FEXCore::HLE::Arm64ECFastLeafKind Kind, const FEXCore::Arm64ECFastLeafHopChain& Chain) -> bool {
+    if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg || Kind == FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX0) {
+      return Chain.ClobbersX0;
+    }
+    if (Kind == FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX1) {
+      return (Chain.ClobberedRegMask & (1U << 1)) != 0;
+    }
+    return false;
+  };
+  if (HopClobbersRequiredGuardArg(CandidateKind, ExpectedChain)) {
     return FEXCore::HLE::Arm64ECFastLeafKind::None;
   }
   const uint32_t KindBit = 1U << FEXCore::ToUnderlying(CandidateKind);
@@ -1276,7 +1339,7 @@ FEXCore::HLE::Arm64ECFastLeafKind TryRegisterAutoDirectLeafLocked(uint64_t Block
       LockedChain.HopSiteBytes != ExpectedChain.HopSiteBytes || ResolvedAvailBytes < SafetyResult.VerifiedBytes) {
     return FEXCore::HLE::Arm64ECFastLeafKind::None;
   }
-  if (CandidateKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg && LockedChain.ClobbersX0) {
+  if (HopClobbersRequiredGuardArg(CandidateKind, LockedChain)) {
     return FEXCore::HLE::Arm64ECFastLeafKind::None;
   }
 
@@ -1690,11 +1753,20 @@ void ApplyFastLeafPointersToFrame(FEXCore::Core::CpuStateFrame* Frame) {
     Frame->Pointers.FastLeafReleaseSRWEx =
       IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx) ? Addrs.LeafFallbackEC : Addrs.FastLeafReleaseSRWEx;
     if (Frame->Thread) {
+      const bool RevokedDirectSafe = IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::DirectSafe);
+      const bool RevokedDirectWriteX0 = IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX0);
+      const bool RevokedDirectWriteX1 = IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX1);
       Frame->Thread->FastLeafTlsSetValue =
         IsRevoked(FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue) ? Addrs.LeafFallbackEC : Addrs.FastLeafTlsSetValue;
       const uint64_t DirectFallback = Addrs.DirectLeafFallbackEC ? Addrs.DirectLeafFallbackEC : Addrs.LeafFallbackEC;
       Frame->Thread->DirectCallECLeaf0ArgDirect = RevokedDirect0 ? DirectFallback : Addrs.DirectCallECLeaf0ArgDirect;
       Frame->Thread->DirectCallECLeaf1ArgDirect = RevokedDirect1 ? DirectFallback : Addrs.DirectCallECLeaf1ArgDirect;
+      Frame->Thread->DirectCallECLeafSafe = RevokedDirectSafe ? Addrs.LeafFallbackEC : Addrs.DirectCallECLeafSafe;
+      Frame->Thread->DirectCallECLeafWriteX0 = RevokedDirectWriteX0 ? Addrs.LeafFallbackEC : Addrs.DirectCallECLeafWriteX0;
+      Frame->Thread->DirectCallECLeafWriteX1 = RevokedDirectWriteX1 ? Addrs.LeafFallbackEC : Addrs.DirectCallECLeafWriteX1;
+      Frame->Thread->DirectCallECLeafSafeDirect = RevokedDirectSafe ? DirectFallback : Addrs.DirectCallECLeafSafeDirect;
+      Frame->Thread->DirectCallECLeafWriteX0Direct = RevokedDirectWriteX0 ? DirectFallback : Addrs.DirectCallECLeafWriteX0Direct;
+      Frame->Thread->DirectCallECLeafWriteX1Direct = RevokedDirectWriteX1 ? DirectFallback : Addrs.DirectCallECLeafWriteX1Direct;
     }
   }
 }
@@ -2508,14 +2580,17 @@ private:
     if (EligibleForAutoLeaf) {
       size_t ResolvedAvailBytes = 0;
       if (ResolveFastLeafHopsInProcess(static_cast<uintptr_t>(NativeECAddress), LeafHopChain, ResolvedAvailBytes, LeafCrossDll)) {
-        constexpr size_t MaxLeafWords = 64;
+        constexpr size_t MaxLeafWords = 128;
         const size_t LeafReadBytes = std::min<size_t>(MaxLeafWords * sizeof(uint32_t), ResolvedAvailBytes);
         if (LeafReadBytes >= sizeof(uint32_t)) {
           uint32_t LeafWords[MaxLeafWords];
           const size_t CopiedLeaf =
             FEXCore::FaultSafeGuestRead::CopyGuestBytes(LeafWords, reinterpret_cast<const void*>(LeafHopChain.ResolvedAddr), LeafReadBytes);
           LeafSafety = FEXCore::VerifyArm64ECPureLeafSafety(LeafWords, CopiedLeaf / sizeof(uint32_t));
-          if (LeafSafety.Safety == FEXCore::Arm64ECPureLeafSafety::PureSinglePtrX0 && LeafHopChain.ClobbersX0) {
+          if (((LeafSafety.Safety == FEXCore::Arm64ECPureLeafSafety::PureSinglePtrX0 ||
+                LeafSafety.Safety == FEXCore::Arm64ECPureLeafSafety::PureAlignedWriteX0) &&
+               LeafHopChain.ClobbersX0) ||
+              (LeafSafety.Safety == FEXCore::Arm64ECPureLeafSafety::PureAlignedWriteX1 && (LeafHopChain.ClobberedRegMask & (1U << 1)) != 0)) {
             LeafSafety = {};
           }
         }
@@ -2596,7 +2671,7 @@ private:
     if (WantAutoLeaf) {
       bool RegisteredCrossDll = LeafCrossDll;
       const auto AutoKind = TryRegisterAutoDirectLeafLocked(BlockEntry, NativeECAddress, LeafSafety, LeafHopChain, RegisteredCrossDll);
-      if (AutoKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || AutoKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) {
+      if (IsDirectLeafKind(AutoKind)) {
         if (!TrackIndirectExecPages && (CrossImage || RegisteredCrossDll)) {
           std::array<uint64_t, Arm64ECEntryThunkInfo::MAX_TRACKED_PAGES> LeafPages {};
           const size_t LeafPageCount = CollectArm64ECFastLeafPages(NativeECAddress, LeafPages);
@@ -2842,8 +2917,7 @@ private:
     if (Analysis.LockContended) {
       return {Kind::Deferred};
     }
-    if (Analysis.AutoLeafKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg ||
-        Analysis.AutoLeafKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) {
+    if (IsDirectLeafKind(Analysis.AutoLeafKind)) {
       const uint32_t BodySize = Analysis.AutoLeafBodySize ? Analysis.AutoLeafBodySize : 4U;
       if (BodySize <= 1 || (((NativeECAddress + (BodySize - 1)) >> 12) == (NativeECAddress >> 12)) ||
           EnsureTrackedReadOnlyExec(NativeECAddress + (BodySize - 1))) {
@@ -3114,6 +3188,13 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
         return true;
       }
     }
+  }
+
+  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT &&
+      FEXCore::TryReplayArm64ECFastLeafFault(SignalDelegator->GetConfig().Arm64ECFastLeaves, NativeContext->Pc, NativeContext->Lr,
+                                             NativeContext->X0, NativeContext->X9, NativeContext->X17, NativeContext->X13, NativeContext->X14,
+                                             Thread->CurrentFrame->State.callret_sp, CPUArea.Area->InSimulation != 0, IsPcInRegisteredDirectLeaf)) {
+    return true;
   }
 
   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);

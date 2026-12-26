@@ -24,6 +24,9 @@ enum class Arm64ECFastLeafKind : uint8_t {
   None = 0,
   Direct0Arg,       // 0-arg or non-pointer 1-arg zero-SP pure-integer native EC leaf
   Direct1Arg,       // 1-arg pointer deref (<= 32B span) zero-SP pure-integer native EC leaf
+  DirectSafe,       // Zero-SP pure-integer leaf: arbitrary reads and/or <= 1 1B/LSE/LL-SC atomic write (saves x0..x3)
+  DirectWriteX0,    // Zero-SP pure-integer leaf: arbitrary reads + <= 1 aligned 2/4/8B store to x0 + const (guards x0 & 7)
+  DirectWriteX1,    // Zero-SP pure-integer leaf: arbitrary reads + <= 1 aligned 2/4/8B store to x1 + const (guards x1 & 7)
   FastQPC,          // RtlQueryPerformanceCounter (inline via __wine_qpc_arm64_info)
   FastEnterCS,      // RtlEnterCriticalSection (uncontended inline acquire)
   FastLeaveCS,      // RtlLeaveCriticalSection (uncontended inline release)
@@ -36,6 +39,11 @@ enum class Arm64ECFastLeafKind : uint8_t {
   // compile the normal ExitFunctionEC path and keep the block out of the DiskCache.
   NoneUncacheable,
 };
+
+inline constexpr bool IsDirectArm64ECFastLeafKind(Arm64ECFastLeafKind Kind) {
+  return Kind == Arm64ECFastLeafKind::Direct0Arg || Kind == Arm64ECFastLeafKind::Direct1Arg || Kind == Arm64ECFastLeafKind::DirectSafe ||
+         Kind == Arm64ECFastLeafKind::DirectWriteX0 || Kind == Arm64ECFastLeafKind::DirectWriteX1;
+}
 
 enum class Arm64ECIndirectTargetKind : uint8_t {
   Uncacheable = 0,  // Permanently uncacheable (RWX, non-MEM_IMAGE, [pc-4]==0, etc.)

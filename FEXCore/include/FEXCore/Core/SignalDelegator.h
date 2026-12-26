@@ -176,7 +176,14 @@ constexpr bool VerifyArm64ECPureLeafNonBranchInsn(uint32_t Insn) {
         return IsStoreOrPrfm || IsAllowedDirectLeafWriteReg(Rt, true);
       }
       if (Sub == 0U) {
-        return IsAllowedDirectLeafWriteReg(Rt, true); // LSE atomic
+        if ((Insn & 0x3FFFFC00U) == 0x38BFC000U) {
+          return IsAllowedDirectLeafWriteReg(Rt, true); // LDAPR (read-only load-acquireRCpc)
+        }
+        const uint32_t AtomicOpc = (Insn >> 12U) & 0xFU;
+        if (AtomicOpc <= 8U) {
+          return IsAllowedDirectLeafWriteReg(Rt, true); // LSE atomic (LDADD..LDUMIN, SWP)
+        }
+        return false;
       }
       return false;
     }
@@ -907,6 +914,14 @@ struct Arm64ECFastLeafAddresses {
   uint64_t DirectCallECLeaf1ArgDirect {};
   uint64_t DirectCallECLeaf0ArgDirectAfterCall {};
   uint64_t DirectCallECLeaf1ArgDirectAfterCall {};
+  uint64_t DirectCallECLeafSafe {};
+  uint64_t DirectCallECLeafWriteX0 {};
+  uint64_t DirectCallECLeafWriteX1 {};
+  uint64_t DirectCallECLeafSafeAfterCall {};
+  uint64_t DirectCallECLeafSafeDirect {};
+  uint64_t DirectCallECLeafWriteX0Direct {};
+  uint64_t DirectCallECLeafWriteX1Direct {};
+  uint64_t DirectCallECLeafSafeDirectAfterCall {};
   uint64_t FastLeafQPC {};
   uint64_t FastLeafQPCFaultPC {};
   uint64_t FastLeafEnterCS {};
@@ -927,8 +942,10 @@ struct Arm64ECFastLeafAddresses {
   uint64_t FastLeafReleaseSRWExFaultPC {};
   uint64_t FastLeafTlsSetValue {};
   uint64_t LeafFallbackEC {};
+  uint64_t LeafSavedArgsFaultFallbackEC {};
   uint64_t DirectLeafFallbackEC {};
   uint64_t DirectLeafFaultFallbackEC {};
+  uint64_t DirectLeafSavedArgsFaultFallbackEC {};
 };
 
 template<typename DirectLeafLookupFn>
@@ -956,6 +973,16 @@ inline bool TryReplayArm64ECFastLeafFault(const Arm64ECFastLeafAddresses& Addrs,
     return true;
   }
 
+  if (InSimulation && Addrs.DirectCallECLeafSafeAfterCall && Addrs.LeafSavedArgsFaultFallbackEC &&
+      Lr == Addrs.DirectCallECLeafSafeAfterCall && X14 != 0 && IsPcInRegisteredDirectLeaf(Pc, X14)) {
+    X9 = X14;
+    X17 = SavedCallRetSP;
+    // LeafSavedArgsFaultFallbackEC pops saved {x0, x1, x2, x3} from EmulatorStackBase (+32)
+    // and replays via LeafFallbackEC -> ExitFunctionEC.
+    Pc = Addrs.LeafSavedArgsFaultFallbackEC;
+    return true;
+  }
+
   if (InSimulation && Addrs.DirectLeafFaultFallbackEC && X14 != 0 &&
       ((Addrs.DirectCallECLeaf0ArgDirectAfterCall && Lr == Addrs.DirectCallECLeaf0ArgDirectAfterCall) ||
        (Addrs.DirectCallECLeaf1ArgDirectAfterCall && Lr == Addrs.DirectCallECLeaf1ArgDirectAfterCall)) &&
@@ -966,6 +993,16 @@ inline bool TryReplayArm64ECFastLeafFault(const Arm64ECFastLeafAddresses& Addrs,
     // State.callret_sp on the hot path); DirectLeafFaultFallbackEC pops caller LR from sp,
     // pushes {GuestReturnRIP, CallerLR} onto X17, and replays through LeafFallbackEC -> ExitFunctionEC.
     Pc = Addrs.DirectLeafFaultFallbackEC;
+    return true;
+  }
+
+  if (InSimulation && Addrs.DirectCallECLeafSafeDirectAfterCall && Addrs.DirectLeafSavedArgsFaultFallbackEC &&
+      Lr == Addrs.DirectCallECLeafSafeDirectAfterCall && X14 != 0 && IsPcInRegisteredDirectLeaf(Pc, X14)) {
+    X9 = X14;
+    // DirectCallECLeafSafeDirect keeps live REG_CALLRET_SP untouched in X17;
+    // DirectLeafSavedArgsFaultFallbackEC pops saved {x0, x1, x2, x3, caller LR} from
+    // EmulatorStackBase (+48), pushes {GuestReturnRIP, CallerLR} onto X17, and replays via ExitFunctionEC.
+    Pc = Addrs.DirectLeafSavedArgsFaultFallbackEC;
     return true;
   }
 

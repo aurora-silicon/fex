@@ -217,13 +217,24 @@ DEF_OP(ExitFunction) {
                                          offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
         constexpr size_t Direct1Offset = offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeaf1ArgDirect) -
                                          offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
-        static_assert(Direct0Offset % 8 == 0 && Direct0Offset <= 32760 && Direct1Offset % 8 == 0 && Direct1Offset <= 32760, "DirectCallECLe"
-                                                                                                                            "af*Direct "
-                                                                                                                            "offsets must "
-                                                                                                                            "fit scaled "
-                                                                                                                            "ldr "
-                                                                                                                            "immediate");
-        const size_t PtrOffset = (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) ? Direct1Offset : Direct0Offset;
+        constexpr size_t DirectSafeOffset = offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafSafeDirect) -
+                                            offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t DirectWriteX0Offset = offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafWriteX0Direct) -
+                                               offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t DirectWriteX1Offset = offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafWriteX1Direct) -
+                                               offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        static_assert(Direct0Offset % 8 == 0 && Direct0Offset <= 32760 && Direct1Offset % 8 == 0 && Direct1Offset <= 32760 &&
+                        DirectSafeOffset % 8 == 0 && DirectSafeOffset <= 32760 && DirectWriteX0Offset % 8 == 0 &&
+                        DirectWriteX0Offset <= 32760 && DirectWriteX1Offset % 8 == 0 && DirectWriteX1Offset <= 32760,
+                      "DirectCallECLeaf*Direct offsets must fit scaled ldr immediate");
+        size_t PtrOffset = Direct0Offset;
+        switch (LeafKind) {
+        case FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg: PtrOffset = Direct1Offset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::DirectSafe: PtrOffset = DirectSafeOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX0: PtrOffset = DirectWriteX0Offset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX1: PtrOffset = DirectWriteX1Offset; break;
+        default: PtrOffset = Direct0Offset; break;
+        }
         ldr(TMP2, STATE.R(), PtrOffset);
         blr(TMP2);
         return;
@@ -255,6 +266,27 @@ DEF_OP(ExitFunction) {
         case FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg);
           break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::DirectSafe: {
+          constexpr size_t Offset =
+            offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafSafe) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          static_assert(Offset % 8 == 0 && Offset <= 32760, "DirectCallECLeafSafe offset must fit scaled ldr immediate");
+          PtrOffset = Offset;
+          break;
+        }
+        case FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX0: {
+          constexpr size_t Offset = offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafWriteX0) -
+                                    offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          static_assert(Offset % 8 == 0 && Offset <= 32760, "DirectCallECLeafWriteX0 offset must fit scaled ldr immediate");
+          PtrOffset = Offset;
+          break;
+        }
+        case FEXCore::HLE::Arm64ECFastLeafKind::DirectWriteX1: {
+          constexpr size_t Offset = offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafWriteX1) -
+                                    offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+          static_assert(Offset % 8 == 0 && Offset <= 32760, "DirectCallECLeafWriteX1 offset must fit scaled ldr immediate");
+          PtrOffset = Offset;
+          break;
+        }
         case FEXCore::HLE::Arm64ECFastLeafKind::FastQPC:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC);
           break;

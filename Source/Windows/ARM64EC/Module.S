@@ -250,6 +250,61 @@ fused_ret_slow:
   ldp x6, x7, [x4, #0x30]
   ldp x4, x5, [x4, #0x20]
 .endm
+.macro FUSED_LOAD_ARGS_FmovS0S1
+  fmov s0, s1
+.endm
+.macro FUSED_LOAD_ARGS_FmovS0S1_S1S2
+  fmov s0, s1
+  fmov s1, s2
+.endm
+.macro FUSED_LOAD_ARGS_FmovS0S1_S1S2_S2S3
+  fmov s0, s1
+  fmov s1, s2
+  fmov s2, s3
+.endm
+.macro FUSED_LOAD_ARGS_FmovS0S2
+  fmov s0, s2
+.endm
+.macro FUSED_LOAD_ARGS_FmovS0S2_S1S3
+  fmov s0, s2
+  fmov s1, s3
+.endm
+.macro FUSED_LOAD_ARGS_FmovS0S3
+  fmov s0, s3
+.endm
+.macro FUSED_LOAD_ARGS_FmovD0D1
+  fmov d0, d1
+.endm
+.macro FUSED_LOAD_ARGS_FmovD0D1_D1D2
+  fmov d0, d1
+  fmov d1, d2
+.endm
+.macro FUSED_LOAD_ARGS_FmovD0D2
+  fmov d0, d2
+.endm
+
+.macro FUSED_SRET_ARGS_0
+  mov x19, x0
+  mov x8, x0
+.endm
+.macro FUSED_SRET_ARGS_1
+  mov x19, x0
+  mov x8, x0
+  mov x0, x1
+.endm
+.macro FUSED_SRET_ARGS_2
+  mov x19, x0
+  mov x8, x0
+  mov x0, x1
+  mov x1, x2
+.endm
+.macro FUSED_SRET_ARGS_3
+  mov x19, x0
+  mov x8, x0
+  mov x0, x1
+  mov x1, x2
+  mov x2, x3
+.endm
 
   // Fused ARM64EC entry + call + fast-return bridge for verified standard integer/void `$ientry_thunk`s.
   // Eliminates the indirect jump into the DLL's `$ientry_thunk`, its GOT load of __os_arm64x_dispatch_ret,
@@ -328,6 +383,94 @@ DEFINE_EXIT_FUNCTION_EC_FUSED Void7, 7, 0
 DEFINE_EXIT_FUNCTION_EC_FUSED Int7,  7, 1
 DEFINE_EXIT_FUNCTION_EC_FUSED Void8, 8, 0
 DEFINE_EXIT_FUNCTION_EC_FUSED Int8,  8, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovS0S1,           FmovS0S1,           0
+DEFINE_EXIT_FUNCTION_EC_FUSED IntFmovS0S1,            FmovS0S1,           1
+DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovS0S1_S1S2,      FmovS0S1_S1S2,      0
+DEFINE_EXIT_FUNCTION_EC_FUSED IntFmovS0S1_S1S2,       FmovS0S1_S1S2,      1
+DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovS0S1_S1S2_S2S3, FmovS0S1_S1S2_S2S3, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED IntFmovS0S1_S1S2_S2S3,  FmovS0S1_S1S2_S2S3, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovS0S2,           FmovS0S2,           0
+DEFINE_EXIT_FUNCTION_EC_FUSED IntFmovS0S2,            FmovS0S2,           1
+DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovS0S2_S1S3,      FmovS0S2_S1S3,      0
+DEFINE_EXIT_FUNCTION_EC_FUSED IntFmovS0S2_S1S3,       FmovS0S2_S1S3,      1
+DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovS0S3,           FmovS0S3,           0
+DEFINE_EXIT_FUNCTION_EC_FUSED IntFmovS0S3,            FmovS0S3,           1
+DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovD0D1,           FmovD0D1,           0
+DEFINE_EXIT_FUNCTION_EC_FUSED IntFmovD0D1,            FmovD0D1,           1
+DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovD0D1_D1D2,      FmovD0D1_D1D2,      0
+DEFINE_EXIT_FUNCTION_EC_FUSED VoidFmovD0D2,           FmovD0D2,           0
+
+  // Fused ARM64EC entry + call + fast-return bridge for hidden `sret` `$ientry_thunk`s
+  // (192-byte frame saving q6..q15, x19, fp/lr; moves x64 RCX/x0 -> x8 & x19, shifts 0..3
+  // integer args x0..x2 <- x1..x3, restores x8 = x19 after `blr x9`).
+.macro DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Name, ShiftCount
+.balign 16
+.global ExitFunctionECFused_\Name
+ExitFunctionECFused_\Name:
+  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  cbz w17, 1f
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+1:
+  strb wzr, [x16, #0x0] // ChpeV2CpuAreaInfo->InSimulation = 0
+  ldr w17, [x28, #0x530] // CpuStateFrame::SuspendDoorbell
+  cbnz w17, ExitFunctionSuspendPoint
+
+  mov x4, sp
+  tbz x4, #3, ExitFunctionSuspendResumePoint
+  ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
+  mov sp, x4
+
+.global ExitFunctionECFused_\Name\()_Body
+ExitFunctionECFused_\Name\()_Body:
+.seh_proc ExitFunctionECFused_\Name\()_Body
+  stp q6, q7, [sp, #-192]!
+  .seh_save_any_reg_px q6, 192
+  stp q8, q9, [sp, #32]
+  .seh_save_any_reg_p q8, 32
+  stp q10, q11, [sp, #64]
+  .seh_save_any_reg_p q10, 64
+  stp q12, q13, [sp, #96]
+  .seh_save_any_reg_p q12, 96
+  stp q14, q15, [sp, #128]
+  .seh_save_any_reg_p q14, 128
+  str x19, [sp, #160]
+  .seh_save_reg x19, 160
+  stp x29, x30, [sp, #168]
+  .seh_save_fplr 168
+  add x29, sp, #168
+  .seh_add_fp 168
+  .seh_endprologue
+  FUSED_SRET_ARGS_\ShiftCount
+  blr x9
+  mov x8, x19
+  .seh_startepilogue
+  ldp x29, x30, [sp, #168]
+  .seh_save_fplr 168
+  ldr x19, [sp, #160]
+  .seh_save_reg x19, 160
+  ldp q14, q15, [sp, #128]
+  .seh_save_any_reg_p q14, 128
+  ldp q12, q13, [sp, #96]
+  .seh_save_any_reg_p q12, 96
+  ldp q10, q11, [sp, #64]
+  .seh_save_any_reg_p q10, 64
+  ldp q8, q9, [sp, #32]
+  .seh_save_any_reg_p q8, 32
+  ldp q6, q7, [sp], #192
+  .seh_save_any_reg_px q6, 192
+  .seh_endepilogue
+  b ExitFunctionECFusedFastReturn
+.seh_endproc
+.endm
+
+DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret0, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret1, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret2, 2
+DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret3, 3
 
   // This table will contain all of the possible SVC #x instructions that we might need.
   // We index into this table in DIRECT_SYSCALL_WRAPPER based on the syscall number we find

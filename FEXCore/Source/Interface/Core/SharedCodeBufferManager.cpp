@@ -142,6 +142,12 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
       .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
       .DirectCallECLeaf0Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf0Arg),
       .DirectCallECLeaf1Arg = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DirectCallECLeaf1Arg),
+      .DirectCallECLeafSafe =
+        offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafSafe) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .DirectCallECLeafWriteX0 =
+        offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafWriteX0) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .DirectCallECLeafWriteX1 =
+        offsetof(FEXCore::Core::InternalThreadState, DirectCallECLeafWriteX1) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
       .FastLeafQPC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafQPC),
       .FastLeafEnterCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafEnterCS),
       .FastLeafLeaveCS = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafLeaveCS),
