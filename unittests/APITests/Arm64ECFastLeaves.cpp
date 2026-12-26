@@ -47,13 +47,27 @@ static_assert(offsetof(MockCriticalSection, LockCount) == 0x08);
 static_assert(offsetof(MockCriticalSection, RecursionCount) == 0x0c);
 static_assert(offsetof(MockCriticalSection, OwningThread) == 0x10);
 
+struct alignas(64) MockPEB {
+  uint8_t Pad0[0x30] {};
+  uint64_t ProcessHeap {}; // +0x30: PEB->ProcessHeap
+};
+static_assert(offsetof(MockPEB, ProcessHeap) == 0x30);
+
 struct alignas(64) MockTEB {
-  uint8_t Pad0[0x48] {};
+  uint8_t Pad0[0x40] {};
+  uint32_t UniqueProcess {}; // +0x40: TEB->ClientId.UniqueProcess
+  uint32_t PadProcess {};
   uint32_t UniqueThread {}; // +0x48: TEB->ClientId.UniqueThread
-  uint8_t Pad1[0x1480 - 0x4C] {};
+  uint8_t Pad1[0x60 - 0x4C] {};
+  uint64_t Peb {};            // +0x60: TEB->Peb
+  uint32_t LastErrorValue {}; // +0x68: TEB->LastErrorValue
+  uint8_t Pad2[0x1480 - 0x6C] {};
   uint64_t TlsSlots[64] {}; // +0x1480: TEB->TlsSlots[0..63]
 };
+static_assert(offsetof(MockTEB, UniqueProcess) == 0x40);
 static_assert(offsetof(MockTEB, UniqueThread) == 0x48);
+static_assert(offsetof(MockTEB, Peb) == 0x60);
+static_assert(offsetof(MockTEB, LastErrorValue) == 0x68);
 static_assert(offsetof(MockTEB, TlsSlots) == 0x1480);
 
 FEXCore::CPU::Arm64ECFastLeafOffsets MakeMockOffsets() {
@@ -434,16 +448,39 @@ TEST_CASE("Arm64ECFastLeaves - Hint==Call without CallReturnBlock never pops out
   using Dispatch = FEXCore::CPU::Arm64ECFastLeafDispatch;
 
   SECTION("PlanArm64ECFastLeafSite routes truncated CALL (no CallReturnBlock) to ExitFunctionEC") {
-    for (Kind LeafKind : {Kind::FastQPC, Kind::FastTlsSetValue, Kind::Direct0Arg, Kind::Direct1Arg, Kind::DirectSafe, Kind::DirectWriteX0,
-                          Kind::DirectWriteX1, Kind::FastEnterCS, Kind::FastLeaveCS, Kind::None}) {
+    for (Kind LeafKind : {Kind::FastQPC,
+                          Kind::FastTlsSetValue,
+                          Kind::FastTlsGetValue,
+                          Kind::FastGetCurrentThreadId,
+                          Kind::FastGetCurrentProcessId,
+                          Kind::FastGetLastError,
+                          Kind::FastSetLastError,
+                          Kind::FastGetCurrentThread,
+                          Kind::FastGetCurrentProcess,
+                          Kind::FastGetProcessHeap,
+                          Kind::Direct0Arg,
+                          Kind::Direct1Arg,
+                          Kind::DirectSafe,
+                          Kind::DirectWriteX0,
+                          Kind::DirectWriteX1,
+                          Kind::FastEnterCS,
+                          Kind::FastLeaveCS,
+                          Kind::FastAcquireSRWEx,
+                          Kind::FastAcquireSRWSh,
+                          Kind::FastReleaseSRWSh,
+                          Kind::FastReleaseSRWEx,
+                          Kind::None}) {
       const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(LeafKind, Hint::Call, /*HasCallReturnBlock=*/false,
                                                               /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
       CHECK(Plan.Dispatch == Dispatch::ExitFunctionEC);
       CHECK_FALSE(Plan.PushCallRet);
     }
 
-    // Direct CALL with a valid CallReturnBlock uses InlineQPC for FastQPC, InlineTlsSetValue for
-    // FastTlsSetValue, DirectCallLeafStub for Direct0Arg/Direct1Arg, and FastLeafStub for other leaves.
+    // Direct CALL with a valid CallReturnBlock uses InlineQPC for FastQPC, InlineFastLeaf for
+    // inline TEB/TLS leaves, FastLeafStub for CS/SRW locks, and DirectCallLeafStub for
+    // Direct0Arg/Direct1Arg/DirectSafe/DirectWriteX0/DirectWriteX1. Tail-JMP (Hint::None) also
+    // uses InlineQPC / InlineFastLeaf when !RequiresFarARM64Jumps && !HasPatchSite, and
+    // FastLeafStub otherwise.
     {
       const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastQPC, Hint::Call, /*HasCallReturnBlock=*/true,
                                                               /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
@@ -456,21 +493,47 @@ TEST_CASE("Arm64ECFastLeaves - Hint==Call without CallReturnBlock never pops out
       CHECK(Plan.Dispatch == Dispatch::FastLeafStub);
       CHECK(Plan.PushCallRet);
     }
-    {
-      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastTlsSetValue, Hint::Call, /*HasCallReturnBlock=*/true,
+    for (Kind InlineTebKind :
+         {Kind::FastTlsSetValue, Kind::FastTlsGetValue, Kind::FastGetCurrentThreadId, Kind::FastGetCurrentProcessId, Kind::FastGetLastError,
+          Kind::FastSetLastError, Kind::FastGetCurrentThread, Kind::FastGetCurrentProcess, Kind::FastGetProcessHeap}) {
+      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(InlineTebKind, Hint::Call, /*HasCallReturnBlock=*/true,
                                                               /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
-      CHECK(Plan.Dispatch == Dispatch::InlineTlsSetValue);
+      CHECK(Plan.Dispatch == Dispatch::InlineFastLeaf);
       CHECK(Plan.PushCallRet);
-    }
-    {
-      const auto PlanFar = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastTlsSetValue, Hint::Call, /*HasCallReturnBlock=*/true,
+      const auto PlanFar = FEXCore::CPU::PlanArm64ECFastLeafSite(InlineTebKind, Hint::Call, /*HasCallReturnBlock=*/true,
                                                                  /*RequiresFarARM64Jumps=*/true, /*HasPatchSite=*/false);
       CHECK(PlanFar.Dispatch == Dispatch::FastLeafStub);
       CHECK(PlanFar.PushCallRet);
-      const auto PlanPatch = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastTlsSetValue, Hint::Call, /*HasCallReturnBlock=*/true,
+      const auto PlanPatch = FEXCore::CPU::PlanArm64ECFastLeafSite(InlineTebKind, Hint::Call, /*HasCallReturnBlock=*/true,
                                                                    /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/true);
       CHECK(PlanPatch.Dispatch == Dispatch::FastLeafStub);
       CHECK(PlanPatch.PushCallRet);
+
+      const auto TailPlan = FEXCore::CPU::PlanArm64ECFastLeafSite(InlineTebKind, Hint::None, /*HasCallReturnBlock=*/false,
+                                                                  /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
+      CHECK(TailPlan.Dispatch == Dispatch::InlineFastLeaf);
+      CHECK_FALSE(TailPlan.PushCallRet);
+      const auto TailFar = FEXCore::CPU::PlanArm64ECFastLeafSite(InlineTebKind, Hint::None, /*HasCallReturnBlock=*/false,
+                                                                 /*RequiresFarARM64Jumps=*/true, /*HasPatchSite=*/false);
+      CHECK(TailFar.Dispatch == Dispatch::FastLeafStub);
+      CHECK_FALSE(TailFar.PushCallRet);
+      const auto TailPatch = FEXCore::CPU::PlanArm64ECFastLeafSite(InlineTebKind, Hint::None, /*HasCallReturnBlock=*/false,
+                                                                   /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/true);
+      CHECK(TailPatch.Dispatch == Dispatch::FastLeafStub);
+      CHECK_FALSE(TailPatch.PushCallRet);
+    }
+    for (Kind LockKind : {Kind::FastEnterCS, Kind::FastLeaveCS, Kind::FastAcquireSRWEx, Kind::FastAcquireSRWSh, Kind::FastReleaseSRWSh,
+                          Kind::FastReleaseSRWEx}) {
+      for (bool Far : {false, true}) {
+        for (bool Patch : {false, true}) {
+          const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(LockKind, Hint::Call, /*HasCallReturnBlock=*/true, Far, Patch);
+          CHECK(Plan.Dispatch == Dispatch::FastLeafStub);
+          CHECK(Plan.PushCallRet);
+        }
+      }
+      const auto TailPlan = FEXCore::CPU::PlanArm64ECFastLeafSite(LockKind, Hint::None, /*HasCallReturnBlock=*/false, false, false);
+      CHECK(TailPlan.Dispatch == Dispatch::FastLeafStub);
+      CHECK_FALSE(TailPlan.PushCallRet);
     }
     for (Kind DirectKind : {Kind::Direct0Arg, Kind::Direct1Arg, Kind::DirectSafe, Kind::DirectWriteX0, Kind::DirectWriteX1}) {
       for (bool Far : {false, true}) {
@@ -484,30 +547,12 @@ TEST_CASE("Arm64ECFastLeaves - Hint==Call without CallReturnBlock never pops out
       CHECK(TailPlan.Dispatch == Dispatch::FastLeafStub);
       CHECK_FALSE(TailPlan.PushCallRet);
     }
-    {
-      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastEnterCS, Hint::Call, /*HasCallReturnBlock=*/true,
-                                                              /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
-      CHECK(Plan.Dispatch == Dispatch::FastLeafStub);
-      CHECK(Plan.PushCallRet);
-    }
 
-    // Tail JMP (Hint == None) uses InlineQPC / FastLeafStub with PushCallRet == false.
+    // Tail JMP (Hint == None) uses InlineQPC for FastQPC with PushCallRet == false.
     {
       const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastQPC, Hint::None, /*HasCallReturnBlock=*/false,
                                                               /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
       CHECK(Plan.Dispatch == Dispatch::InlineQPC);
-      CHECK_FALSE(Plan.PushCallRet);
-    }
-    {
-      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastTlsSetValue, Hint::None, /*HasCallReturnBlock=*/false,
-                                                              /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
-      CHECK(Plan.Dispatch == Dispatch::FastLeafStub);
-      CHECK_FALSE(Plan.PushCallRet);
-    }
-    {
-      const auto Plan = FEXCore::CPU::PlanArm64ECFastLeafSite(Kind::FastEnterCS, Hint::None, /*HasCallReturnBlock=*/false,
-                                                              /*RequiresFarARM64Jumps=*/false, /*HasPatchSite=*/false);
-      CHECK(Plan.Dispatch == Dispatch::FastLeafStub);
       CHECK_FALSE(Plan.PushCallRet);
     }
 
@@ -1468,6 +1513,14 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     uint64_t FastLeafReleaseSRWSh {};
     uint64_t FastLeafReleaseSRWEx {};
     uint64_t FastLeafTlsSetValue {};
+    uint64_t FastLeafTlsGetValue {};
+    uint64_t FastLeafGetCurrentThreadId {};
+    uint64_t FastLeafGetCurrentProcessId {};
+    uint64_t FastLeafGetLastError {};
+    uint64_t FastLeafSetLastError {};
+    uint64_t FastLeafGetCurrentThread {};
+    uint64_t FastLeafGetCurrentProcess {};
+    uint64_t FastLeafGetProcessHeap {};
   };
 
   uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, BufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -1490,9 +1543,18 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     .FastLeafReleaseSRWSh = offsetof(TrampMockFrame, FastLeafReleaseSRWSh),
     .FastLeafReleaseSRWEx = offsetof(TrampMockFrame, FastLeafReleaseSRWEx),
     .FastLeafTlsSetValue = offsetof(TrampMockFrame, FastLeafTlsSetValue),
+    .FastLeafTlsGetValue = offsetof(TrampMockFrame, FastLeafTlsGetValue),
+    .FastLeafGetCurrentThreadId = offsetof(TrampMockFrame, FastLeafGetCurrentThreadId),
+    .FastLeafGetCurrentProcessId = offsetof(TrampMockFrame, FastLeafGetCurrentProcessId),
+    .FastLeafGetLastError = offsetof(TrampMockFrame, FastLeafGetLastError),
+    .FastLeafSetLastError = offsetof(TrampMockFrame, FastLeafSetLastError),
+    .FastLeafGetCurrentThread = offsetof(TrampMockFrame, FastLeafGetCurrentThread),
+    .FastLeafGetCurrentProcess = offsetof(TrampMockFrame, FastLeafGetCurrentProcess),
+    .FastLeafGetProcessHeap = offsetof(TrampMockFrame, FastLeafGetProcessHeap),
   };
   const size_t IslandSize = FEXCore::CPU::EmitArm64ECTrampolineIsland(Emit, Offsets);
   REQUIRE(IslandSize == FEXCore::CPU::Arm64ECTrampolineLayout::TotalAlignedSize);
+  REQUIRE(IslandSize == 272);
   REQUIRE((IslandSize & 15U) == 0);
 
   auto EmitSentinel = [&](uint32_t Tag) -> uint64_t {
@@ -1517,6 +1579,14 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
   Frame.FastLeafReleaseSRWSh = EmitSentinel(9);
   Frame.FastLeafReleaseSRWEx = EmitSentinel(10);
   Frame.FastLeafTlsSetValue = EmitSentinel(11);
+  Frame.FastLeafTlsGetValue = EmitSentinel(15);
+  Frame.FastLeafGetCurrentThreadId = EmitSentinel(16);
+  Frame.FastLeafGetCurrentProcessId = EmitSentinel(17);
+  Frame.FastLeafGetLastError = EmitSentinel(18);
+  Frame.FastLeafSetLastError = EmitSentinel(19);
+  Frame.FastLeafGetCurrentThread = EmitSentinel(20);
+  Frame.FastLeafGetCurrentProcess = EmitSentinel(21);
+  Frame.FastLeafGetProcessHeap = EmitSentinel(22);
 
   using Kind = FEXCore::HLE::Arm64ECFastLeafKind;
   struct Case {
@@ -1540,6 +1610,14 @@ TEST_CASE("Arm64ECFastLeaves - Per-CodeBuffer trampoline island routes ExitFunct
     {Kind::FastReleaseSRWSh, 9, false},
     {Kind::FastReleaseSRWEx, 10, false},
     {Kind::FastTlsSetValue, 11, false},
+    {Kind::FastTlsGetValue, 15, false},
+    {Kind::FastGetCurrentThreadId, 16, false},
+    {Kind::FastGetCurrentProcessId, 17, false},
+    {Kind::FastGetLastError, 18, false},
+    {Kind::FastSetLastError, 19, false},
+    {Kind::FastGetCurrentThread, 20, false},
+    {Kind::FastGetCurrentProcess, 21, false},
+    {Kind::FastGetProcessHeap, 22, false},
   };
 
   const uint64_t GuestSP = 0x0000'0000'5555'1000ULL;
@@ -2054,6 +2132,17 @@ TEST_CASE("Arm64ECFastLeaves - CallRetStack hits preserve X10 == GuestReturnRIP 
   REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
   CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
   CHECK(Env.TEB.TlsSlots[7] == 0x1122334455667788ULL);
+
+  MockPEB PEB {};
+  PEB.ProcessHeap = 0x1234'8000ULL;
+  Env.TEB.Peb = reinterpret_cast<uint64_t>(&PEB);
+  for (uint64_t TebStub : {Env.Addrs.FastLeafTlsGetValue, Env.Addrs.FastLeafGetCurrentThreadId, Env.Addrs.FastLeafGetCurrentProcessId,
+                           Env.Addrs.FastLeafGetLastError, Env.Addrs.FastLeafSetLastError, Env.Addrs.FastLeafGetCurrentThread,
+                           Env.Addrs.FastLeafGetCurrentProcess, Env.Addrs.FastLeafGetProcessHeap}) {
+    Res = Env.Run(TebStub, 7, Env.TargetECAddr);
+    REQUIRE(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+    CHECK(Res.X10 == FastLeafSimHarness::GuestReturnRIP);
+  }
 }
 
 TEST_CASE("Arm64ECFastLeaves - FastLeaf_TlsSetValue inline (8 insns) and stub paths") {
@@ -2649,7 +2738,777 @@ TEST_CASE("Arm64ECFastLeaves - DirectCallECLeafSafe / WriteX0 / WriteX1 and *Dir
     }
   }
 }
+
+TEST_CASE("Arm64ECFastLeaves - Inline Win32 TEB/TLS fast paths and FastLeafTlsGetValue stub") {
+  SECTION("Inline fast paths emit minimal instruction counts and handle hits + ExitFunctionEC cold fallbacks") {
+    static constexpr size_t InlineBufSize = 8192;
+    static constexpr uint64_t GuestReturnRIP = 0x0000'7FF6'ABCD'4321ULL;
+    static constexpr uint64_t TargetECAddr = 0x0000'7FF8'0033'5500ULL;
+
+    struct InlineLeafCase {
+      FEXCore::HLE::Arm64ECFastLeafKind Kind;
+      size_t ExpectedInsns;
+      uint64_t EntryPC {};
+    };
+
+    std::array<InlineLeafCase, 8> Cases {{
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastTlsGetValue, 8},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThreadId, 4},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcessId, 4},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetLastError, 4},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastSetLastError, 4},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread, 4},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess, 4},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap, 6},
+    }};
+
+    uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, InlineBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(CodeBuf != MAP_FAILED);
+
+    ARMEmitter::Emitter Emit(CodeBuf, InlineBufSize);
+    const auto Offsets = MakeMockOffsets();
+
+    enum class Outcome : uint64_t { None = 0, HostReturn = 1, ExitFunctionEC = 2 };
+
+    const auto Align16 = [&]() {
+      while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
+        Emit.nop();
+      }
+    };
+
+    Align16();
+    const uint64_t ExitSentinelPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::ExitFunctionEC));
+    Emit.br(ARMEmitter::XReg::x21);
+
+    for (auto& C : Cases) {
+      ARMEmitter::ForwardLabel ColdLabel;
+      ARMEmitter::BackwardLabel ReturnLabel;
+      Align16();
+      C.EntryPC = Emit.GetCursorAddress<uint64_t>();
+      FEXCore::CPU::EmitArm64ECInlineFastLeafFastPath(Emit, Offsets, C.Kind, &ColdLabel);
+      const uint64_t EndPC = Emit.GetCursorAddress<uint64_t>();
+      CHECK((EndPC - C.EntryPC) == C.ExpectedInsns * sizeof(uint32_t));
+
+      (void)Emit.Bind(&ReturnLabel);
+      Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::HostReturn));
+      Emit.br(ARMEmitter::XReg::x21);
+
+      // Unified cold fallback stub matching JIT.cpp PendingInlineFastLeafFallbackStub.
+      Align16();
+      (void)Emit.Bind(&ColdLabel);
+      ARMEmitter::ForwardLabel StubRet;
+      Emit.ldr(ARMEmitter::XReg::x10, ARMEmitter::XReg::x23, 0);
+      (void)Emit.adr(ARMEmitter::XReg::x11, &StubRet);
+      Emit.stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::x10, ARMEmitter::XReg::x11, ARMEmitter::XReg::x17, -0x10);
+      Emit.stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x17, ARMEmitter::XReg::zr, ARMEmitter::XReg::x28, Offsets.CallRetSP);
+      Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r23, 0);
+      FEXCore::CPU::EmitArm64ECMovImm64(Emit, ARMEmitter::XReg::x9, TargetECAddr);
+      Emit.ldr(ARMEmitter::XReg::x11, ARMEmitter::XReg::x28, Offsets.ExitFunctionEC);
+      Emit.blr(ARMEmitter::XReg::x11);
+      (void)Emit.Bind(&StubRet);
+      (void)Emit.b(&ReturnLabel);
+    }
+
+    MockFastLeafFrame Frame {};
+    Frame.ExitFunctionEC = ExitSentinelPC;
+    MockPEB PEB {};
+    PEB.ProcessHeap = 0x0000'0000'1234'8000ULL;
+    MockTEB TEB {};
+    TEB.UniqueProcess = 0x11223344U;
+    TEB.UniqueThread = 0x55667788U;
+    TEB.Peb = reinterpret_cast<uint64_t>(&PEB);
+    TEB.LastErrorValue = 0x0000'007AU;
+    TEB.TlsSlots[0] = 0x1111'2222'3333'4444ULL;
+    TEB.TlsSlots[63] = 0xABCD'EF01'2345'6789ULL;
+
+    std::array<uint64_t, 32> GuestStack {};
+    std::array<uint64_t, 32> CallRetStack {};
+
+    auto RunEntry = [&](uint64_t EntryPC, uint64_t Arg0 = 0) {
+      GuestStack.fill(0);
+      CallRetStack.fill(0);
+      const uint64_t InitX23 = reinterpret_cast<uint64_t>(&GuestStack[16]);
+      const uint64_t InitX17 = reinterpret_cast<uint64_t>(&CallRetStack[16]);
+      GuestStack[16] = GuestReturnRIP;
+      Frame.CallRetSP = 0;
+      Frame.CallRetUse = InTranslatedCode;
+
+      vixl::aarch64::Decoder Decoder;
+      FastLeafSimulator Sim(&Decoder);
+      Sim.WriteXRegister(0, Arg0);
+      Sim.WriteXRegister(8, 0xCAFEBABEULL);
+      Sim.WriteXRegister(17, InitX17);
+      Sim.WriteXRegister(18, reinterpret_cast<uint64_t>(&TEB));
+      Sim.WriteXRegister(20, 0);
+      Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+      Sim.WriteXRegister(23, InitX23);
+      Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+      Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(EntryPC));
+
+      return std::tuple {
+        static_cast<Outcome>(Sim.ReadXRegister(20)),
+        static_cast<uint64_t>(Sim.ReadXRegister(8)),
+        static_cast<uint64_t>(Sim.ReadXRegister(9)),
+        static_cast<uint64_t>(Sim.ReadXRegister(17)),
+        static_cast<uint64_t>(Sim.ReadXRegister(23)),
+        static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)),
+        InitX17,
+        InitX23,
+      };
+    };
+
+    // FastTlsGetValue: idx 0 (with upper 32 garbage bits) and idx 63 hit and clear LastErrorValue.
+    {
+      TEB.LastErrorValue = 0x77U;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[0].EntryPC, 0xDEAD'BEEF'0000'0000ULL);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == TEB.TlsSlots[0]);
+      CHECK(TEB.LastErrorValue == 0);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17);
+    }
+    {
+      TEB.LastErrorValue = 0x99U;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[0].EntryPC, 63);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == TEB.TlsSlots[63]);
+      CHECK(TEB.LastErrorValue == 0);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17);
+    }
+    // FastTlsGetValue cold fallback: idx == 64 and 0xFFFFFFFF preserve LastErrorValue, X8, X23.
+    for (uint64_t BadIdx : {uint64_t {64}, uint64_t {0xFFFFFFFFULL}}) {
+      TEB.LastErrorValue = 0x55U;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[0].EntryPC, BadIdx);
+      CHECK(Res == Outcome::ExitFunctionEC);
+      CHECK(TEB.LastErrorValue == 0x55U);
+      CHECK(X8 == 0xCAFEBABEULL);
+      CHECK(X9 == TargetECAddr);
+      CHECK(SP == InitX23);
+      CHECK(Frame.CallRetSP == InitX17 - 16);
+      CHECK(Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
+      CHECK(CallRetStack[14] == GuestReturnRIP);
+    }
+
+    // GetCurrentThreadId / GetCurrentProcessId / GetLastError.
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[1].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == 0x55667788ULL);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17);
+    }
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[2].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == 0x11223344ULL);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17);
+    }
+    {
+      TEB.LastErrorValue = 0x0000'007AU;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[3].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == 0x7AULL);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17);
+    }
+
+    // SetLastError: stores low 32 bits of x0 into TEB->LastErrorValue.
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[4].EntryPC, 0xFFFF'0000'0000'0456ULL);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(TEB.LastErrorValue == 0x456U);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17);
+    }
+
+    // GetCurrentThread (-2) and GetCurrentProcess (-1).
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[5].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == ~uint64_t {1});
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17);
+    }
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[6].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == ~uint64_t {0});
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17);
+    }
+
+    // GetProcessHeap: valid PEB returns ProcessHeap; null PEB takes ColdFallback.
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[7].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == PEB.ProcessHeap);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17);
+    }
+    {
+      const uint64_t SavedPeb = TEB.Peb;
+      TEB.Peb = 0;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(Cases[7].EntryPC);
+      CHECK(Res == Outcome::ExitFunctionEC);
+      CHECK(X8 == 0xCAFEBABEULL);
+      CHECK(X9 == TargetECAddr);
+      CHECK(SP == InitX23);
+      CHECK(Frame.CallRetSP == InitX17 - 16);
+      TEB.Peb = SavedPeb;
+    }
+
+    // SuspendDoorbell != 0 forces ColdFallback before any side effects on all 8 inline leaves.
+    Frame.SuspendDoorbell = 1;
+    for (const auto& C : Cases) {
+      TEB.LastErrorValue = 0x333U;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunEntry(C.EntryPC, 0);
+      CHECK(Res == Outcome::ExitFunctionEC);
+      CHECK(TEB.LastErrorValue == 0x333U);
+      CHECK(X8 == 0xCAFEBABEULL);
+      CHECK(X9 == TargetECAddr);
+      CHECK(SP == InitX23);
+      CHECK(Frame.CallRetSP == InitX17 - 16);
+      CHECK(Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
+    }
+    Frame.SuspendDoorbell = 0;
+
+    munmap(CodeBuf, InlineBufSize);
+  }
+
+  SECTION("Inline tail-JMP (PushCallRet == false) fast paths handle hits, CallRetStack misses, and cold fallbacks") {
+    static constexpr size_t InlineBufSize = 16384;
+    static constexpr uint64_t GuestReturnRIP = 0x0000'7FF6'ABCD'9876ULL;
+    static constexpr uint64_t TargetECAddr = 0x0000'7FF8'0044'6600ULL;
+
+    struct TailInlineCase {
+      FEXCore::HLE::Arm64ECFastLeafKind Kind;
+      size_t ExpectedInsns;
+      uint64_t EntryPC {};
+    };
+
+    std::array<TailInlineCase, 9> Cases {{
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue, 13},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastTlsGetValue, 13},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThreadId, 9},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcessId, 9},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetLastError, 9},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastSetLastError, 9},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread, 9},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess, 9},
+      {FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap, 11},
+    }};
+
+    uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, InlineBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(CodeBuf != MAP_FAILED);
+
+    ARMEmitter::Emitter Emit(CodeBuf, InlineBufSize);
+    const auto Offsets = MakeMockOffsets();
+
+    enum class Outcome : uint64_t { None = 0, HostReturn = 1, ExitFunctionEC = 2, DispatcherLoopTop = 3 };
+
+    const auto Align16 = [&]() {
+      while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
+        Emit.nop();
+      }
+    };
+
+    Align16();
+    const uint64_t HostReturnSentinelPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::HostReturn));
+    Emit.br(ARMEmitter::XReg::x21);
+
+    Align16();
+    const uint64_t ExitSentinelPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::ExitFunctionEC));
+    Emit.br(ARMEmitter::XReg::x21);
+
+    Align16();
+    const uint64_t DispatcherSentinelPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(ARMEmitter::XReg::x20, static_cast<uint32_t>(Outcome::DispatcherLoopTop));
+    Emit.br(ARMEmitter::XReg::x21);
+
+    for (auto& C : Cases) {
+      ARMEmitter::ForwardLabel ColdLabel;
+      ARMEmitter::ForwardLabel RetMissLabel;
+      Align16();
+      C.EntryPC = Emit.GetCursorAddress<uint64_t>();
+      FEXCore::CPU::EmitArm64ECInlineFastLeafFastPath(Emit, Offsets, C.Kind, &ColdLabel, /*PushCallRet=*/false, &RetMissLabel);
+      const uint64_t EndPC = Emit.GetCursorAddress<uint64_t>();
+      CHECK((EndPC - C.EntryPC) == C.ExpectedInsns * sizeof(uint32_t));
+
+      // Tail-JMP cold fallback matching JIT.cpp PendingInlineFastLeafFallbackStub (PushCallRet == false).
+      Align16();
+      (void)Emit.Bind(&ColdLabel);
+      Emit.stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x17, ARMEmitter::XReg::zr, ARMEmitter::XReg::x28, Offsets.CallRetSP);
+      Emit.add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r23, 0);
+      FEXCore::CPU::EmitArm64ECMovImm64(Emit, ARMEmitter::XReg::x9, TargetECAddr);
+      Emit.ldr(ARMEmitter::XReg::x11, ARMEmitter::XReg::x28, Offsets.ExitFunctionEC);
+      Emit.br(ARMEmitter::XReg::x11);
+
+      Align16();
+      (void)Emit.Bind(&RetMissLabel);
+      Emit.str(ARMEmitter::XReg::x9, ARMEmitter::XReg::x28, Offsets.StateRIP);
+      Emit.ldr(ARMEmitter::XReg::x11, ARMEmitter::XReg::x28, Offsets.DispatcherLoopTop);
+      Emit.br(ARMEmitter::XReg::x11);
+    }
+
+    MockFastLeafFrame Frame {};
+    Frame.ExitFunctionEC = ExitSentinelPC;
+    Frame.DispatcherLoopTop = DispatcherSentinelPC;
+    MockPEB PEB {};
+    PEB.ProcessHeap = 0x0000'0000'5678'4000ULL;
+    MockTEB TEB {};
+    TEB.UniqueProcess = 0x22334455U;
+    TEB.UniqueThread = 0x66778899U;
+    TEB.Peb = reinterpret_cast<uint64_t>(&PEB);
+    TEB.LastErrorValue = 0x0000'009CU;
+    TEB.TlsSlots[5] = 0xAABB'CCDD'EEFF'1122ULL;
+
+    std::array<uint64_t, 32> GuestStack {};
+    std::array<uint64_t, 32> CallRetStack {};
+
+    auto RunTail = [&](uint64_t EntryPC, uint64_t Arg0 = 0, uint64_t Arg1 = 0, uint64_t CallRetGuest = GuestReturnRIP,
+                       uint64_t CallRetHost = ~0ULL) {
+      if (CallRetHost == ~0ULL) {
+        CallRetHost = HostReturnSentinelPC;
+      }
+      GuestStack.fill(0);
+      CallRetStack.fill(0);
+      const uint64_t InitX23 = reinterpret_cast<uint64_t>(&GuestStack[16]);
+      const uint64_t InitX17 = reinterpret_cast<uint64_t>(&CallRetStack[16]);
+      GuestStack[16] = GuestReturnRIP;
+      CallRetStack[16] = CallRetGuest;
+      CallRetStack[17] = CallRetHost;
+      Frame.CallRetSP = 0;
+      Frame.CallRetUse = InTranslatedCode;
+      Frame.StateRIP = 0;
+
+      vixl::aarch64::Decoder Decoder;
+      FastLeafSimulator Sim(&Decoder);
+      Sim.WriteXRegister(0, Arg0);
+      Sim.WriteXRegister(1, Arg1);
+      Sim.WriteXRegister(8, 0xCAFEBABEULL);
+      Sim.WriteXRegister(17, InitX17);
+      Sim.WriteXRegister(18, reinterpret_cast<uint64_t>(&TEB));
+      Sim.WriteXRegister(20, 0);
+      Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+      Sim.WriteXRegister(23, InitX23);
+      Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+      Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(EntryPC));
+
+      return std::tuple {
+        static_cast<Outcome>(Sim.ReadXRegister(20)),
+        static_cast<uint64_t>(Sim.ReadXRegister(8)),
+        static_cast<uint64_t>(Sim.ReadXRegister(9)),
+        static_cast<uint64_t>(Sim.ReadXRegister(17)),
+        static_cast<uint64_t>(Sim.ReadXRegister(23)),
+        static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)),
+        InitX17,
+        InitX23,
+      };
+    };
+
+    // Hits on all 9 leaves pop GuestRSP (+8) and CallRetStack (+16) and return to HostReturnSentinelPC.
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[0].EntryPC, 4, 0x1020304050607080ULL);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == 1);
+      CHECK(TEB.TlsSlots[4] == 0x1020304050607080ULL);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17 + 16);
+    }
+    {
+      TEB.LastErrorValue = 0x99U;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[1].EntryPC, 5);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == TEB.TlsSlots[5]);
+      CHECK(TEB.LastErrorValue == 0);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17 + 16);
+    }
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[2].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == TEB.UniqueThread);
+      CHECK(X17 == InitX17 + 16);
+    }
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[3].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == TEB.UniqueProcess);
+      CHECK(X17 == InitX17 + 16);
+    }
+    {
+      TEB.LastErrorValue = 0x321U;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[4].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == 0x321ULL);
+      CHECK(X17 == InitX17 + 16);
+    }
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[5].EntryPC, 0xFFFF'0000'0000'0789ULL);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(TEB.LastErrorValue == 0x789U);
+      CHECK(X17 == InitX17 + 16);
+    }
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[6].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == ~uint64_t {1});
+    }
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[7].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == ~uint64_t {0});
+    }
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[8].EntryPC);
+      CHECK(Res == Outcome::HostReturn);
+      CHECK(X8 == PEB.ProcessHeap);
+    }
+
+    // CallRetStack guest-RIP mismatch and zero host-PC guard both route to DispatcherLoopTop with StateRIP == GuestReturnRIP.
+    for (const auto [BadGuest, BadHost] :
+         std::array<std::pair<uint64_t, uint64_t>, 2> {{{GuestReturnRIP + 0x10, HostReturnSentinelPC}, {GuestReturnRIP, 0ULL}}}) {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[2].EntryPC, 0, 0, BadGuest, BadHost);
+      CHECK(Res == Outcome::DispatcherLoopTop);
+      CHECK(X8 == TEB.UniqueThread);
+      CHECK(Frame.StateRIP == GuestReturnRIP);
+      CHECK(X23 == InitX23 + 8);
+      CHECK(X17 == InitX17 + 16);
+    }
+
+    // Cold fallback (idx == 64, null PEB, SuspendDoorbell != 0) jumps straight to ExitFunctionEC without touching CallRetStack or X23.
+    {
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[1].EntryPC, 64);
+      CHECK(Res == Outcome::ExitFunctionEC);
+      CHECK(X8 == 0xCAFEBABEULL);
+      CHECK(X9 == TargetECAddr);
+      CHECK(SP == InitX23);
+      CHECK(Frame.CallRetSP == InitX17);
+      CHECK(Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
+    }
+    {
+      const uint64_t SavedPeb = TEB.Peb;
+      TEB.Peb = 0;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(Cases[8].EntryPC);
+      CHECK(Res == Outcome::ExitFunctionEC);
+      CHECK(X8 == 0xCAFEBABEULL);
+      CHECK(X9 == TargetECAddr);
+      CHECK(SP == InitX23);
+      CHECK(Frame.CallRetSP == InitX17);
+      TEB.Peb = SavedPeb;
+    }
+    Frame.SuspendDoorbell = 1;
+    for (const auto& C : Cases) {
+      TEB.LastErrorValue = 0x555U;
+      const auto [Res, X8, X9, X17, X23, SP, InitX17, InitX23] = RunTail(C.EntryPC, 0, 0x9999ULL);
+      CHECK(Res == Outcome::ExitFunctionEC);
+      CHECK(TEB.LastErrorValue == 0x555U);
+      CHECK(X8 == 0xCAFEBABEULL);
+      CHECK(X9 == TargetECAddr);
+      CHECK(SP == InitX23);
+      CHECK(Frame.CallRetSP == InitX17);
+      CHECK(Frame.CallRetUse == FEXCore::Core::CPUState::CALLRET_LEFT);
+    }
+    Frame.SuspendDoorbell = 0;
+
+    munmap(CodeBuf, InlineBufSize);
+  }
+
+  SECTION("All 8 pure-ARM64 TEB/TLS Dispatcher stubs work with and without LSE atomics and preserve prior stub layout") {
+    for (bool SupportsAtomics : {false, true}) {
+      FastLeafSimHarness Env(SupportsAtomics);
+      const std::array<uint64_t, 8> PureTebStubs = {
+        Env.Addrs.FastLeafTlsGetValue,       Env.Addrs.FastLeafGetCurrentThreadId, Env.Addrs.FastLeafGetCurrentProcessId,
+        Env.Addrs.FastLeafGetLastError,      Env.Addrs.FastLeafSetLastError,       Env.Addrs.FastLeafGetCurrentThread,
+        Env.Addrs.FastLeafGetCurrentProcess, Env.Addrs.FastLeafGetProcessHeap,
+      };
+      for (uint64_t Stub : PureTebStubs) {
+        REQUIRE(Stub != 0);
+        REQUIRE(Stub != Env.Addrs.LeafFallbackEC);
+      }
+      // Every new TEB/TLS stub is emitted strictly AFTER FastLeafReleaseSRWEx (and in ascending order),
+      // so zero pre-existing lock/QPC/DirectCall stub addresses shift.
+      if (SupportsAtomics) {
+        CHECK(Env.Addrs.FastLeafReleaseSRWEx < Env.Addrs.FastLeafTlsGetValue);
+      }
+      for (size_t i = 1; i < PureTebStubs.size(); ++i) {
+        CHECK(PureTebStubs[i - 1] < PureTebStubs[i]);
+      }
+
+      MockPEB PEB {};
+      PEB.ProcessHeap = 0x0000'0000'8765'4000ULL;
+      Env.TEB.UniqueProcess = 0x10203040U;
+      Env.TEB.UniqueThread = 0x50607080U;
+      Env.TEB.Peb = reinterpret_cast<uint64_t>(&PEB);
+      Env.TEB.TlsSlots[0] = 0x1122334455667788ULL;
+      Env.TEB.TlsSlots[63] = 0x99AABBCCDDEEFF00ULL;
+      Env.TEB.TlsSlots[12] = 0xFACEB00C12345678ULL;
+
+      Env.TEB.LastErrorValue = 0x42U;
+      auto Res = Env.Run(Env.Addrs.FastLeafTlsGetValue, 0xFFFF'0000'0000'0000ULL, Env.TargetECAddr, /*CallRetMatch=*/true);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 0x1122334455667788ULL);
+      CHECK(Env.TEB.LastErrorValue == 0);
+      CHECK(Res.X23 == Res.InitialX23 + 8);
+      CHECK(Res.X17 == Res.InitialX17 + 16);
+
+      Env.TEB.LastErrorValue = 0x43U;
+      Res = Env.Run(Env.Addrs.FastLeafTlsGetValue, 63, Env.TargetECAddr, /*CallRetMatch=*/true);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 0x99AABBCCDDEEFF00ULL);
+      CHECK(Env.TEB.LastErrorValue == 0);
+
+      Env.TEB.LastErrorValue = 0x44U;
+      Res = Env.Run(Env.Addrs.FastLeafTlsGetValue, 12, Env.TargetECAddr, /*CallRetMatch=*/false);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::DispatcherLoopTop);
+      CHECK(Res.X8 == 0xFACEB00C12345678ULL);
+      CHECK(Env.TEB.LastErrorValue == 0);
+      CHECK(Env.Frame.StateRIP == FastLeafSimHarness::GuestReturnRIP);
+
+      for (uint64_t BadIdx : {uint64_t {64}, uint64_t {0xFFFFFFFFULL}}) {
+        Env.TEB.LastErrorValue = 0x77U;
+        Res = Env.Run(Env.Addrs.FastLeafTlsGetValue, BadIdx, Env.TargetECAddr, /*CallRetMatch=*/true);
+        CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+        CHECK(Env.TEB.LastErrorValue == 0x77U);
+        CHECK(Res.X8 == 0xCAFEBABEULL);
+        CHECK(Res.X9 == Env.TargetECAddr);
+        CHECK(Res.SP == Res.InitialX23);
+        CHECK(Env.Frame.CallRetSP == Res.InitialX17);
+      }
+
+      Res = Env.Run(Env.Addrs.FastLeafGetCurrentThreadId, 0, Env.TargetECAddr, true);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 0x50607080ULL);
+      CHECK(Res.X23 == Res.InitialX23 + 8);
+      CHECK(Res.X17 == Res.InitialX17 + 16);
+
+      Res = Env.Run(Env.Addrs.FastLeafGetCurrentProcessId, 0, Env.TargetECAddr, false);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::DispatcherLoopTop);
+      CHECK(Res.X8 == 0x10203040ULL);
+      CHECK(Env.Frame.StateRIP == FastLeafSimHarness::GuestReturnRIP);
+
+      Env.TEB.LastErrorValue = 0x1234U;
+      Res = Env.Run(Env.Addrs.FastLeafGetLastError, 0, Env.TargetECAddr, true);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 0x1234ULL);
+
+      Res = Env.Run(Env.Addrs.FastLeafSetLastError, 0xABCD'0000'0000'0567ULL, Env.TargetECAddr, true);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Env.TEB.LastErrorValue == 0x567U);
+
+      Res = Env.Run(Env.Addrs.FastLeafGetCurrentThread, 0, Env.TargetECAddr, true);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == ~uint64_t {1});
+
+      Res = Env.Run(Env.Addrs.FastLeafGetCurrentProcess, 0, Env.TargetECAddr, true);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == ~uint64_t {0});
+
+      Res = Env.Run(Env.Addrs.FastLeafGetProcessHeap, 0, Env.TargetECAddr, true);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == PEB.ProcessHeap);
+
+      Env.TEB.Peb = 0;
+      Res = Env.Run(Env.Addrs.FastLeafGetProcessHeap, 0, Env.TargetECAddr, true);
+      CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+      CHECK(Res.X8 == 0xCAFEBABEULL);
+      CHECK(Res.X9 == Env.TargetECAddr);
+      CHECK(Res.SP == Res.InitialX23);
+      CHECK(Env.Frame.CallRetSP == Res.InitialX17);
+      Env.TEB.Peb = reinterpret_cast<uint64_t>(&PEB);
+
+      Env.Frame.SuspendDoorbell = 1;
+      for (uint64_t Stub : PureTebStubs) {
+        Env.TEB.LastErrorValue = 0x88U;
+        Res = Env.Run(Stub, 0, Env.TargetECAddr, /*CallRetMatch=*/true);
+        CHECK(Res.Kind == FastLeafSimHarness::Outcome::ExitFunctionEC);
+        CHECK(Env.TEB.LastErrorValue == 0x88U);
+        CHECK(Res.X8 == 0xCAFEBABEULL);
+        CHECK(Res.X9 == Env.TargetECAddr);
+        CHECK(Res.SP == Res.InitialX23);
+        CHECK(Env.Frame.CallRetSP == Res.InitialX17);
+      }
+      Env.Frame.SuspendDoorbell = 0;
+    }
+  }
+}
 #endif
+
+TEST_CASE("Arm64ECFastLeaves - Semantic verifiers for Win32 TEB/TLS inline leaves") {
+  SECTION("VerifyWineTlsGetValueBody accepts valid Wine/llvm-mingw bodies and rejects mutations") {
+    // Real arm64ec-w64-mingw32-clang -O2 output for Wine TlsGetValue:
+    //   cmp w0, #0x3f; mov x8, x18; str wzr, [x8, #0x68]; b.hi slow;
+    //   add x8, x8, w0, uxtw #3; ldr x0, [x8, #0x1480]; ret; slow: ...
+    static constexpr uint32_t ClangO2TlsGetValue[] = {
+      0x7100FC1FU, // cmp w0, #0x3f
+      0xAA1203E8U, // mov x8, x18
+      0xB900691FU, // str wzr, [x8, #0x68]
+      0x54000088U, // b.hi +4 (slow @ idx 7)
+      0x8B204D08U, // add x8, x8, w0, uxtw #3
+      0xF94A4100U, // ldr x0, [x8, #0x1480]
+      0xD65F03C0U, // ret
+      0x51010009U, // slow: sub w9, w0, #64
+    };
+    CHECK(FEXCore::VerifyWineTlsGetValueBody(ClangO2TlsGetValue, std::size(ClangO2TlsGetValue)) == 7 * sizeof(uint32_t));
+
+    // Variant: LastError clear AFTER bounds check, reg-offset load, cmp w0, #64; b.hs slow, prologue/epilogue.
+    static constexpr uint32_t AfterBranchRegOff[] = {
+      0xA9BF7BFDU, // stp x29, x30, [sp, #-16]!
+      0x7101001FU, // cmp w0, #64
+      0x54000102U, // b.hs +8 (slow @ idx 10)
+      0xB9006A5FU, // str wzr, [x18, #0x68]
+      0x91400648U, // add x8, x18, #0x1000
+      0x91120108U, // add x8, x8, #0x480
+      0xF8605909U, // ldr x9, [x8, w0, uxtw #3]
+      0xAA0903E0U, // mov x0, x9
+      0xA8C17BFDU, // ldp x29, x30, [sp], #16
+      0xD65F03C0U, // ret
+      0x94000000U, // slow: bl 0
+    };
+    CHECK(FEXCore::VerifyWineTlsGetValueBody(AfterBranchRegOff, std::size(AfterBranchRegOff)) == 10 * sizeof(uint32_t));
+
+    // Variant: mov w9, #0; str w9, [x18, #0x68]; inverted branch `b.ls fast`.
+    static constexpr uint32_t ZeroRegInverted[] = {
+      0x7100FC1FU, // cmp w0, #63
+      0x54000049U, // b.ls +2 (fast @ idx 3)
+      0x94000000U, // slow: bl 0
+      0x52800009U, // fast: mov w9, #0
+      0xB9006A49U, // str w9, [x18, #0x68]
+      0x8B204E48U, // add x8, x18, w0, uxtw #3
+      0xF94A4100U, // ldr x0, [x8, #0x1480]
+      0xD65F03C0U, // ret
+    };
+    CHECK(FEXCore::VerifyWineTlsGetValueBody(ZeroRegInverted, std::size(ZeroRegInverted)) == sizeof(ZeroRegInverted));
+
+    // Reject missing LastError clear.
+    {
+      uint32_t Bad[std::size(ClangO2TlsGetValue)];
+      std::memcpy(Bad, ClangO2TlsGetValue, sizeof(Bad));
+      Bad[2] = 0xD503201FU; // nop out str wzr, [x8, #0x68]
+      CHECK(FEXCore::VerifyWineTlsGetValueBody(Bad, std::size(Bad)) == 0);
+    }
+    // Reject wrong LastError offset (+0x64) or 64-bit zero store or non-zero store.
+    {
+      uint32_t Bad[std::size(ClangO2TlsGetValue)];
+      std::memcpy(Bad, ClangO2TlsGetValue, sizeof(Bad));
+      Bad[2] = 0xB900651FU; // str wzr, [x8, #0x64]
+      CHECK(FEXCore::VerifyWineTlsGetValueBody(Bad, std::size(Bad)) == 0);
+      Bad[2] = 0xF900351FU; // str xzr, [x8, #0x68] (64-bit store!)
+      CHECK(FEXCore::VerifyWineTlsGetValueBody(Bad, std::size(Bad)) == 0);
+      Bad[2] = 0xB9006900U; // str w0, [x8, #0x68] (non-zero!)
+      CHECK(FEXCore::VerifyWineTlsGetValueBody(Bad, std::size(Bad)) == 0);
+    }
+    // Reject wrong TlsSlots offset (+0x1488), 32-bit slot load, or signed branch.
+    {
+      uint32_t Bad[std::size(ClangO2TlsGetValue)];
+      std::memcpy(Bad, ClangO2TlsGetValue, sizeof(Bad));
+      Bad[5] = 0xF94A4500U; // ldr x0, [x8, #0x1488]
+      CHECK(FEXCore::VerifyWineTlsGetValueBody(Bad, std::size(Bad)) == 0);
+      Bad[5] = 0xB9548100U; // ldr w0, [x8, #0x1480] (32-bit!)
+      CHECK(FEXCore::VerifyWineTlsGetValueBody(Bad, std::size(Bad)) == 0);
+      Bad[5] = ClangO2TlsGetValue[5];
+      Bad[3] = 0x5400008CU; // b.gt (signed!)
+      CHECK(FEXCore::VerifyWineTlsGetValueBody(Bad, std::size(Bad)) == 0);
+    }
+    // Reject TlsSlots load before bounds check.
+    {
+      static constexpr uint32_t LoadBeforeCheck[] = {
+        0xAA1203E8U, // mov x8, x18
+        0x8B204D09U, // add x9, x8, w0, uxtw #3
+        0xF94A4120U, // ldr x0, [x9, #0x1480] (before bounds check!)
+        0x7100FC1FU, // cmp w0, #63
+        0x54000068U, // b.hi +3
+        0xB900691FU, // str wzr, [x8, #0x68]
+        0xD65F03C0U, // ret
+        0x94000000U,
+      };
+      CHECK(FEXCore::VerifyWineTlsGetValueBody(LoadBeforeCheck, std::size(LoadBeforeCheck)) == 0);
+    }
+
+    // Accept leading BTI landing pad (`bti c` / `bti j` / `bti jc`).
+    for (uint32_t Bti : {0xD503245FU, 0xD503249FU, 0xD50324DFU}) {
+      uint32_t WithBti[1 + std::size(ClangO2TlsGetValue)];
+      WithBti[0] = Bti;
+      std::memcpy(WithBti + 1, ClangO2TlsGetValue, sizeof(ClangO2TlsGetValue));
+      CHECK(FEXCore::VerifyWineTlsGetValueBody(WithBti, std::size(WithBti)) == 8 * sizeof(uint32_t));
+    }
+  }
+
+  SECTION("VerifyArm64ECTebLoad32Leaf / Store32Leaf / ConstRet64Leaf / GetProcessHeapLeaf") {
+    // GetCurrentThreadId (+0x48), GetCurrentProcessId (+0x40), GetLastError (+0x68), including BTI + LDUR.
+    static constexpr uint32_t ClangGetTid[] = {0xAA1203E8U, 0xB9404900U, 0xD65F03C0U}; // mov x8,x18; ldr w0,[x8,#0x48]; ret
+    static constexpr uint32_t DirectGetPid[] = {0xB9404240U, 0xD65F03C0U};             // ldr w0,[x18,#0x40]; ret
+    static constexpr uint32_t ClangGetLastErr[] = {0xAA1203E8U, 0xB9406900U, 0xD65F03C0U};
+    static constexpr uint32_t BtiLdurGetTid[] = {0xD503245FU, 0xB8448240U, 0xD65F03C0U}; // bti c; ldur w0,[x18,#0x48]; ret
+    CHECK(FEXCore::VerifyArm64ECTebLoad32Leaf(ClangGetTid, std::size(ClangGetTid), 0x48) == 12);
+    CHECK(FEXCore::VerifyArm64ECTebLoad32Leaf(DirectGetPid, std::size(DirectGetPid), 0x40) == 8);
+    CHECK(FEXCore::VerifyArm64ECTebLoad32Leaf(ClangGetLastErr, std::size(ClangGetLastErr), 0x68) == 12);
+    CHECK(FEXCore::VerifyArm64ECTebLoad32Leaf(BtiLdurGetTid, std::size(BtiLdurGetTid), 0x48) == 12);
+    CHECK(FEXCore::VerifyArm64ECPureLeaf(BtiLdurGetTid, std::size(BtiLdurGetTid)) == 12);
+    CHECK(FEXCore::VerifyArm64ECPureLeafSafety(BtiLdurGetTid, std::size(BtiLdurGetTid)).Safety == FEXCore::Arm64ECPureLeafSafety::PureNoUserMem);
+    // Reject wrong offset, 64-bit load, sign-extending load, extra store, or clobbering x18/x19.
+    CHECK(FEXCore::VerifyArm64ECTebLoad32Leaf(ClangGetTid, std::size(ClangGetTid), 0x40) == 0);
+    static constexpr uint32_t BadLoad64[] = {0xF9402640U, 0xD65F03C0U};  // ldr x0, [x18, #0x48]
+    static constexpr uint32_t BadLoadS32[] = {0xB9804A40U, 0xD65F03C0U}; // ldrsw x0, [x18, #0x48]
+    static constexpr uint32_t BadExtraStore[] = {0xB9404A40U, 0xB9006A5FU, 0xD65F03C0U};
+    CHECK(FEXCore::VerifyArm64ECTebLoad32Leaf(BadLoad64, std::size(BadLoad64), 0x48) == 0);
+    CHECK(FEXCore::VerifyArm64ECTebLoad32Leaf(BadLoadS32, std::size(BadLoadS32), 0x48) == 0);
+    CHECK(FEXCore::VerifyArm64ECTebLoad32Leaf(BadExtraStore, std::size(BadExtraStore), 0x48) == 0);
+
+    // SetLastError (+0x68), including BTI + STUR.
+    static constexpr uint32_t ClangSetLastErr[] = {0xAA1203E8U, 0xB9006900U, 0xD65F03C0U};   // mov x8,x18; str w0,[x8,#0x68]; ret
+    static constexpr uint32_t DirectSetLastErr[] = {0xB9006A40U, 0xD65F03C0U};               // str w0,[x18,#0x68]; ret
+    static constexpr uint32_t BtiSturSetLastErr[] = {0xD50324DFU, 0xB8068240U, 0xD65F03C0U}; // bti jc; stur w0,[x18,#0x68]; ret
+    CHECK(FEXCore::VerifyArm64ECTebStore32Leaf(ClangSetLastErr, std::size(ClangSetLastErr), 0x68) == 12);
+    CHECK(FEXCore::VerifyArm64ECTebStore32Leaf(DirectSetLastErr, std::size(DirectSetLastErr), 0x68) == 8);
+    CHECK(FEXCore::VerifyArm64ECTebStore32Leaf(BtiSturSetLastErr, std::size(BtiSturSetLastErr), 0x68) == 12);
+    // Reject storing wzr, w1, 64-bit x0, wrong offset, or double store.
+    static constexpr uint32_t BadStoreZero[] = {0xB9006A5FU, 0xD65F03C0U};
+    static constexpr uint32_t BadStoreW1[] = {0xB9006A41U, 0xD65F03C0U};
+    static constexpr uint32_t BadStoreX0[] = {0xF9003640U, 0xD65F03C0U};
+    CHECK(FEXCore::VerifyArm64ECTebStore32Leaf(BadStoreZero, std::size(BadStoreZero), 0x68) == 0);
+    CHECK(FEXCore::VerifyArm64ECTebStore32Leaf(BadStoreW1, std::size(BadStoreW1), 0x68) == 0);
+    CHECK(FEXCore::VerifyArm64ECTebStore32Leaf(BadStoreX0, std::size(BadStoreX0), 0x68) == 0);
+    CHECK(FEXCore::VerifyArm64ECTebStore32Leaf(DirectSetLastErr, std::size(DirectSetLastErr), 0x64) == 0);
+
+    // GetCurrentThread (~1ULL) & GetCurrentProcess (~0ULL), including BTI.
+    static constexpr uint32_t ClangGetCurThread[] = {0x92800020U, 0xD65F03C0U};            // movn x0, #1; ret
+    static constexpr uint32_t BtiGetCurThread[] = {0xD503245FU, 0x92800020U, 0xD65F03C0U}; // bti c; movn x0, #1; ret
+    static constexpr uint32_t OrrGetCurThread[] = {0xB27FFBE0U, 0xD65F03C0U};              // orr x0, xzr, #-2; ret
+    static constexpr uint32_t ClangGetCurProc[] = {0x92800000U, 0xD65F03C0U};              // movn x0, #0; ret
+    static constexpr uint32_t MvnGetCurProc[] = {0xAA3F03E0U, 0xD65F03C0U};                // mvn x0, xzr; ret
+    CHECK(FEXCore::VerifyArm64ECConstRet64Leaf(ClangGetCurThread, std::size(ClangGetCurThread), ~uint64_t {1}) == 8);
+    CHECK(FEXCore::VerifyArm64ECConstRet64Leaf(BtiGetCurThread, std::size(BtiGetCurThread), ~uint64_t {1}) == 12);
+    CHECK(FEXCore::VerifyArm64ECConstRet64Leaf(OrrGetCurThread, std::size(OrrGetCurThread), ~uint64_t {1}) == 8);
+    CHECK(FEXCore::VerifyArm64ECConstRet64Leaf(ClangGetCurProc, std::size(ClangGetCurProc), ~uint64_t {0}) == 8);
+    CHECK(FEXCore::VerifyArm64ECConstRet64Leaf(MvnGetCurProc, std::size(MvnGetCurProc), ~uint64_t {0}) == 8);
+    // Reject swapped constant or 32-bit movn w0, #1 (returns 0x00000000FFFFFFFE instead of -2).
+    CHECK(FEXCore::VerifyArm64ECConstRet64Leaf(ClangGetCurThread, std::size(ClangGetCurThread), ~uint64_t {0}) == 0);
+    static constexpr uint32_t BadConst32[] = {0x12800020U, 0xD65F03C0U}; // movn w0, #1
+    CHECK(FEXCore::VerifyArm64ECConstRet64Leaf(BadConst32, std::size(BadConst32), ~uint64_t {1}) == 0);
+
+    // GetProcessHeap (TEB +0x60 -> PEB +0x30), including BTI + LDUR.
+    static constexpr uint32_t ClangGetProcHeap[] = {0xAA1203E8U, 0xF9403108U, 0xF9401900U, 0xD65F03C0U};
+    static constexpr uint32_t DirectGetProcHeap[] = {0xF9403248U, 0xF9401900U, 0xD65F03C0U};
+    static constexpr uint32_t BtiLdurGetProcHeap[] = {0xD503249FU, 0xF8460248U, 0xF8430100U,
+                                                      0xD65F03C0U}; // bti j; ldur x8,[x18,#0x60]; ldur x0,[x8,#0x30]; ret
+    CHECK(FEXCore::VerifyArm64ECGetProcessHeapLeaf(ClangGetProcHeap, std::size(ClangGetProcHeap)) == 16);
+    CHECK(FEXCore::VerifyArm64ECGetProcessHeapLeaf(DirectGetProcHeap, std::size(DirectGetProcHeap)) == 12);
+    CHECK(FEXCore::VerifyArm64ECGetProcessHeapLeaf(BtiLdurGetProcHeap, std::size(BtiLdurGetProcHeap)) == 16);
+    // Reject wrong PEB offset (+0x68), wrong ProcessHeap offset (+0x38), 32-bit load, or extra load.
+    static constexpr uint32_t BadPebOff[] = {0xF9403648U, 0xF9401900U, 0xD65F03C0U};
+    static constexpr uint32_t BadHeapOff[] = {0xF9403248U, 0xF9401D00U, 0xD65F03C0U};
+    static constexpr uint32_t BadHeap32[] = {0xF9403248U, 0xB9403100U, 0xD65F03C0U};
+    CHECK(FEXCore::VerifyArm64ECGetProcessHeapLeaf(BadPebOff, std::size(BadPebOff)) == 0);
+    CHECK(FEXCore::VerifyArm64ECGetProcessHeapLeaf(BadHeapOff, std::size(BadHeapOff)) == 0);
+    CHECK(FEXCore::VerifyArm64ECGetProcessHeapLeaf(BadHeap32, std::size(BadHeap32)) == 0);
+  }
+}
 
 TEST_CASE("Arm64ECFastLeaves - VerifyWineTlsSetValueBody accepts valid Wine/llvm-mingw bodies and rejects mutations") {
   // Real arm64ec-w64-mingw32-clang -O2 output for Wine TlsSetValue (stp x19, x20, [sp, #-0x20]!;
@@ -2707,10 +3566,11 @@ TEST_CASE("Arm64ECFastLeaves - VerifyWineTlsSetValueBody accepts valid Wine/llvm
   };
   CHECK(FEXCore::VerifyWineTlsSetValueBody(ShrinkWrappedRegOff, std::size(ShrinkWrappedRegOff)) == 7 * sizeof(uint32_t));
 
-  // Inverted fast-branch shape: cmp w0, #63; b.ls fast; bl slow; fast: ...
+  // Inverted fast-branch shape: cmp w0, #63; b.ls fast; bl slow; fast: ... (with leading bti c).
   static constexpr uint32_t InvertedBranch[] = {
+    0xD503245FU, // bti c
     0x7100FC1FU, // cmp w0, #63
-    0x54000049U, // b.ls +2 (fast @ idx 3)
+    0x54000049U, // b.ls +2 (fast @ idx 4)
     0x94000000U, // slow: bl 0
     0x8B204E48U, // fast: add x8, x18, w0, uxtw #3
     0xF90A4101U, // str x1, [x8, #0x1480]
@@ -2808,7 +3668,7 @@ TEST_CASE("Arm64ECFastLeaves - VerifyWineTlsSetValueBody accepts valid Wine/llvm
   }
 }
 
-TEST_CASE("Arm64ECFastLeaves - Bounded 1-hop/2-hop IAT and direct-branch fast-leaf resolution") {
+TEST_CASE("Arm64ECFastLeaves - Bounded 1..3-hop IAT, direct-branch, and LLD __icall_helper_arm64ec fast-leaf resolution") {
   const auto EncodeB = [](int32_t InsnDelta) -> uint32_t {
     return 0x14000000U | (static_cast<uint32_t>(InsnDelta) & 0x03FFFFFFU);
   };
@@ -2816,6 +3676,9 @@ TEST_CASE("Arm64ECFastLeaves - Bounded 1-hop/2-hop IAT and direct-branch fast-le
     const int64_t PageDelta = (static_cast<int64_t>(SlotAddr & ~0xFFFULL) - static_cast<int64_t>(Pc & ~0xFFFULL)) >> 12;
     const uint32_t Imm21 = static_cast<uint32_t>(PageDelta) & 0x1FFFFFU;
     return 0x90000000U | ((Imm21 & 3U) << 29U) | (((Imm21 >> 2U) & 0x7FFFFU) << 5U) | (Reg & 0x1FU);
+  };
+  const auto EncodeAddXImm12 = [](uint32_t Rd, uint32_t Rn, uint64_t ByteOff) -> uint32_t {
+    return 0x91000000U | (static_cast<uint32_t>(ByteOff & 0xFFFU) << 10U) | ((Rn & 0x1FU) << 5U) | (Rd & 0x1FU);
   };
   const auto EncodeLdrX = [](uint32_t Rt, uint32_t Rn, uint64_t ByteOff) -> uint32_t {
     return 0xF9400000U | (static_cast<uint32_t>((ByteOff >> 3U) & 0xFFFU) << 10U) | ((Rn & 0x1FU) << 5U) | (Rt & 0x1FU);
@@ -2829,8 +3692,14 @@ TEST_CASE("Arm64ECFastLeaves - Bounded 1-hop/2-hop IAT and direct-branch fast-le
   constexpr uint64_t HopB = Base + 0x2000;
   constexpr uint64_t LeafC = Base + 0x3000;
   constexpr uint64_t HopD = Base + 0x4000;
+  constexpr uint64_t HopE = Base + 0x5000;
   constexpr uint64_t IatSlot0 = Base + 0x10080;
   constexpr uint64_t IatSlot1 = Base + 0x20108;
+  constexpr uint64_t MainIatSlot = Base + 0x21040;
+  constexpr uint64_t ExitThunkAddr = Base + 0x28120;
+  constexpr uint64_t IcallHelperAddr = Base + 0x30000;
+  constexpr uint64_t IcallCheckSlot = Base + 0x40020;
+  constexpr uint64_t TargetFfsAddr = Base + 0x50000;
 
   SECTION("DecodeArm64ECFastLeafHop accepts valid b / IAT hops and rejects disallowed scratch regs") {
     const uint32_t DirectFwd[1] = {EncodeB(0x400)};
@@ -2864,7 +3733,7 @@ TEST_CASE("Arm64ECFastLeaves - Bounded 1-hop/2-hop IAT and direct-branch fast-le
     CHECK(FEXCore::DecodeArm64ECFastLeafHop(Mismatch, 3, EntryA).Kind == FEXCore::Arm64ECFastLeafHopKind::None);
   }
 
-  SECTION("ResolveArm64ECFastLeafHops handles 0/1/2 hops and rejects 3-hop, cycles, writable IAT, non-EC") {
+  SECTION("ResolveArm64ECFastLeafHops handles 0..3 hops and rejects 4-hop, cycles, writable IAT, non-EC") {
     struct CodeEntry {
       uint64_t Addr;
       std::array<uint32_t, 3> Insns;
@@ -2942,27 +3811,37 @@ TEST_CASE("Arm64ECFastLeaves - Bounded 1-hop/2-hop IAT and direct-branch fast-le
     CHECK_FALSE(Chain.ClobbersX0);
     CHECK((Chain.ClobberedRegMask & (1U << 1)) != 0);
 
-    // 2-hop `b` -> IAT and IAT -> `b` both succeed.
+    // 3-hop chain succeeds (EntryA -> HopB -> HopD -> LeafC).
     CHECK(RunResolve(EntryA,
                      {{EntryA, {EncodeB(static_cast<int32_t>((HopB - EntryA) / 4)), 0, 0}},
                       {HopB, {EncodeAdrp(16, HopB, IatSlot1), EncodeLdrX(16, 16, IatSlot1 & 0xFFFU), EncodeBr(16)}},
+                      {HopD, {EncodeB(static_cast<int32_t>((LeafC - HopD) / 4)), 0, 0}},
                       {LeafC, PureLeafBody}},
-                     {{IatSlot1, LeafC, true}}, 0, Chain));
-    CHECK(Chain.HopCount == 2);
+                     {{IatSlot1, HopD, true}}, 0, Chain));
+    CHECK(Chain.HopCount == 3);
     CHECK(Chain.ResolvedAddr == LeafC);
+    CHECK(Chain.HopTargetAddr[0] == HopB);
+    CHECK(Chain.HopTargetAddr[1] == HopD);
+    CHECK(Chain.HopTargetAddr[2] == LeafC);
 
-    // 3-hop chain rejected (EntryA -> HopB -> HopD -> LeafC).
+    // 4-hop chain rejected (EntryA -> HopB -> HopD -> HopE -> LeafC).
     CHECK_FALSE(RunResolve(EntryA,
                            {{EntryA, {EncodeB(static_cast<int32_t>((HopB - EntryA) / 4)), 0, 0}},
                             {HopB, {EncodeB(static_cast<int32_t>((HopD - HopB) / 4)), 0, 0}},
-                            {HopD, {EncodeB(static_cast<int32_t>((LeafC - HopD) / 4)), 0, 0}},
+                            {HopD, {EncodeB(static_cast<int32_t>((HopE - HopD) / 4)), 0, 0}},
+                            {HopE, {EncodeB(static_cast<int32_t>((LeafC - HopE) / 4)), 0, 0}},
                             {LeafC, PureLeafBody}},
                            {}, 0, Chain));
 
-    // 2-hop cycle rejected (EntryA -> HopB -> EntryA).
+    // 2-hop and 3-hop cycles rejected (EntryA -> HopB -> EntryA and EntryA -> HopB -> HopD -> HopB).
     CHECK_FALSE(RunResolve(EntryA,
                            {{EntryA, {EncodeB(static_cast<int32_t>((HopB - EntryA) / 4)), 0, 0}},
                             {HopB, {EncodeB(static_cast<int32_t>((EntryA - HopB) / 4)), 0, 0}}},
+                           {}, 0, Chain));
+    CHECK_FALSE(RunResolve(EntryA,
+                           {{EntryA, {EncodeB(static_cast<int32_t>((HopB - EntryA) / 4)), 0, 0}},
+                            {HopB, {EncodeB(static_cast<int32_t>((HopD - HopB) / 4)), 0, 0}},
+                            {HopD, {EncodeB(static_cast<int32_t>((HopB - HopD) / 4)), 0, 0}}},
                            {}, 0, Chain));
 
     // Writable IAT slot rejected.
@@ -2976,42 +3855,256 @@ TEST_CASE("Arm64ECFastLeaves - Bounded 1-hop/2-hop IAT and direct-branch fast-le
       {{IatSlot0, LeafC, true}}, /*NonEcAddr=*/LeafC, Chain));
   }
 
-  SECTION("MatchArm64ECFastLeafRanges and IsPcInArm64ECFastLeafChain cover FFS, wrappers, IATs, and target") {
-    constexpr uint64_t FFS = Base + 0x500;
-    const std::array<uint64_t, 2> HopTargets = {HopB, LeafC};
-    const std::array<uint64_t, 2> IatSlots = {IatSlot0, IatSlot1};
-    const std::array<uint8_t, 2> HopBytes = {12, 12};
+  SECTION("Wine kernel32 LLD __icall_helper_arm64ec 3-hop Main-IAT fallback resolution and CHPE metadata parser") {
+    const std::array<uint32_t, 5> IcallStub = {
+      EncodeAdrp(11, HopD, MainIatSlot),
+      EncodeLdrX(11, 11, MainIatSlot & 0xFFFU),
+      EncodeAdrp(10, HopD + 8, ExitThunkAddr),
+      EncodeAddXImm12(10, 10, ExitThunkAddr & 0xFFFU),
+      EncodeB(static_cast<int32_t>((IcallHelperAddr - (HopD + 16)) / 4)),
+    };
+    const std::array<uint32_t, 7> IcallHelper = {
+      0xA9BF7BFDU, // stp x29, x30, [sp, #-0x10]!
+      0x910003FDU, // mov x29, sp
+      EncodeAdrp(16, IcallHelperAddr + 8, IcallCheckSlot),
+      EncodeLdrX(16, 16, IcallCheckSlot & 0xFFFU),
+      0xD63F0200U, // blr x16
+      0xA8C17BFDU, // ldp x29, x30, [sp], #0x10
+      0xD61F0160U, // br  x11
+    };
 
-    auto M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 2, HopTargets, IatSlots, HopBytes, FFS & ~0xFFFULL, 4096);
+    // DecodeArm64ECIcallHelperFallback and VerifyArm64ECIcallHelper exact positive & negative checks.
+    auto Dec = FEXCore::DecodeArm64ECIcallHelperFallback(IcallStub.data(), IcallStub.size(), HopD);
+    CHECK(Dec.Kind == FEXCore::Arm64ECFastLeafHopKind::IcallHelperIatJump);
+    CHECK(Dec.IatSlotAddr == MainIatSlot);
+    CHECK(Dec.BranchTarget == IcallHelperAddr);
+    CHECK(Dec.WrapperBytes == 20);
+    // Regular DecodeArm64ECFastLeafHop must NOT decode __icall_helper_arm64ec (protects Direct0Arg/Direct1Arg).
+    CHECK(FEXCore::DecodeArm64ECFastLeafHop(IcallStub.data(), 3, HopD).Kind == FEXCore::Arm64ECFastLeafHopKind::None);
+
+    uint64_t DecodedCheckSlot = 0;
+    CHECK(FEXCore::VerifyArm64ECIcallHelper(IcallHelper.data(), IcallHelper.size(), IcallHelperAddr, DecodedCheckSlot));
+    CHECK(DecodedCheckSlot == IcallCheckSlot);
+
+    // Mutated helper instruction rejected.
+    {
+      auto BadHelper = IcallHelper;
+      BadHelper[4] = 0xD503201FU; // nop out blr x16
+      CHECK_FALSE(FEXCore::VerifyArm64ECIcallHelper(BadHelper.data(), BadHelper.size(), IcallHelperAddr, DecodedCheckSlot));
+    }
+
+    // Full Wine kernel32!GetLastError / SetLastError / GetProcessHeap 3-hop chain:
+    //   EntryA (`b HopB`) -> HopB (AuxIAT `adrp x16; ldr x16; br x16` -> HopD) ->
+    //   HopD (5-insn IcallHelperIatJump -> RO MainIatSlot -> TargetFfsAddr 14B FFS -> LeafC).
+    struct WordsEntry {
+      uint64_t Addr;
+      std::vector<uint32_t> Insns;
+    };
+    const std::vector<uint32_t> PureGetLastErr = {0xAA1203E8U, 0xB9406900U, 0xD65F03C0U};
+    const std::vector<WordsEntry> WineKernel32Code = {
+      {EntryA, {EncodeB(static_cast<int32_t>((HopB - EntryA) / 4))}},
+      {HopB, {EncodeAdrp(16, HopB, IatSlot0), EncodeLdrX(16, 16, IatSlot0 & 0xFFFU), EncodeBr(16)}},
+      {HopD, {IcallStub.begin(), IcallStub.end()}},
+      {IcallHelperAddr, {IcallHelper.begin(), IcallHelper.end()}},
+      {LeafC, PureGetLastErr},
+    };
+    auto ReadWords = [&](uint64_t Pc, uint32_t* Dst, size_t Max) -> size_t {
+      for (const auto& E : WineKernel32Code) {
+        if (E.Addr == Pc) {
+          const size_t N = std::min(Max, E.Insns.size());
+          std::memcpy(Dst, E.Insns.data(), N * sizeof(uint32_t));
+          return N;
+        }
+      }
+      return 0;
+    };
+    bool MainIatRo = true;
+    bool ValidCheckSlot = true;
+    bool ValidTargetFfs = true;
+    auto ReadIat = [&](uint64_t Slot, uint64_t& Target) -> bool {
+      if (Slot == IatSlot0) {
+        Target = HopD;
+        return true;
+      }
+      if (Slot == MainIatSlot && MainIatRo) {
+        Target = TargetFfsAddr;
+        return true;
+      }
+      return false;
+    };
+    auto IsEc = [&](uint64_t Addr) -> bool {
+      return Addr != TargetFfsAddr;
+    };
+    auto CheckSlot = [&](uint64_t Helper, uint64_t Slot) -> bool {
+      return ValidCheckSlot && Helper == IcallHelperAddr && Slot == IcallCheckSlot;
+    };
+    auto CollapseFfs = [&](uint64_t Ffs, uint64_t& OutNative) -> bool {
+      if (ValidTargetFfs && Ffs == TargetFfsAddr) {
+        OutNative = LeafC;
+        return true;
+      }
+      return false;
+    };
+
+    FEXCore::Arm64ECFastLeafHopChain Chain {};
+    CHECK(FEXCore::ResolveArm64ECFastLeafHopsWithIcallHelper(EntryA, ReadWords, ReadIat, IsEc, CheckSlot, CollapseFfs, Chain));
+    CHECK(Chain.HopCount == 3);
+    CHECK(Chain.ResolvedAddr == LeafC);
+    CHECK(Chain.HopTargetAddr[0] == HopB);
+    CHECK(Chain.HopTargetAddr[1] == HopD);
+    CHECK(Chain.HopTargetAddr[2] == LeafC);
+    CHECK(Chain.IatSlotAddr[0] == 0);
+    CHECK(Chain.IatSlotAddr[1] == IatSlot0);
+    CHECK(Chain.IatSlotAddr[2] == MainIatSlot);
+    CHECK(Chain.HopSiteBytes[0] == 4);
+    CHECK(Chain.HopSiteBytes[1] == 12);
+    CHECK(Chain.HopSiteBytes[2] == 20);
+    CHECK(Chain.TargetFfsAddr == TargetFfsAddr);
+    CHECK(Chain.IcallHelperAddr == IcallHelperAddr);
+    CHECK(Chain.IcallCheckSlotAddr == IcallCheckSlot);
+
+    // Negative guards: bad check slot, writable MainIAT, invalid/hooked target FFS all fail closed.
+    ValidCheckSlot = false;
+    CHECK_FALSE(FEXCore::ResolveArm64ECFastLeafHopsWithIcallHelper(EntryA, ReadWords, ReadIat, IsEc, CheckSlot, CollapseFfs, Chain));
+    ValidCheckSlot = true;
+
+    MainIatRo = false;
+    CHECK_FALSE(FEXCore::ResolveArm64ECFastLeafHopsWithIcallHelper(EntryA, ReadWords, ReadIat, IsEc, CheckSlot, CollapseFfs, Chain));
+    MainIatRo = true;
+
+    ValidTargetFfs = false;
+    CHECK_FALSE(FEXCore::ResolveArm64ECFastLeafHopsWithIcallHelper(EntryA, ReadWords, ReadIat, IsEc, CheckSlot, CollapseFfs, Chain));
+    ValidTargetFfs = true;
+
+    // ParsePeImageChpeDispatchICallRvas: synthetic PE32+ image with CHPE metadata offsets 0x20 & 0x24.
+    constexpr uint32_t PeOff = 0x80U;
+    constexpr uint32_t OptOff = PeOff + 0x18U;
+    constexpr uint32_t LoadCfgRva = 0x2000U;
+    constexpr uint32_t ChpeRva = 0x2200U;
+    constexpr uint32_t ImageSize = 0x8000U;
+    constexpr uint32_t DispatchICallRva = 0x5020U;
+    constexpr uint32_t DispatchICallCfgRva = 0x5028U;
+    auto WriteU16 = [](std::vector<uint8_t>& Buf, size_t Off, uint16_t Val) {
+      std::memcpy(Buf.data() + Off, &Val, sizeof(Val));
+    };
+    auto WriteU32 = [](std::vector<uint8_t>& Buf, size_t Off, uint32_t Val) {
+      std::memcpy(Buf.data() + Off, &Val, sizeof(Val));
+    };
+    auto WriteU64 = [](std::vector<uint8_t>& Buf, size_t Off, uint64_t Val) {
+      std::memcpy(Buf.data() + Off, &Val, sizeof(Val));
+    };
+
+    std::vector<uint8_t> Img(ImageSize, 0);
+    WriteU16(Img, 0x00, 0x5A4DU);
+    WriteU32(Img, 0x3C, PeOff);
+    WriteU32(Img, PeOff + 0x00, 0x00004550U);
+    WriteU16(Img, PeOff + 0x14, 0x00F0U);
+    WriteU16(Img, OptOff + 0x00, 0x020BU);
+    WriteU32(Img, OptOff + 0x38, ImageSize);
+    WriteU32(Img, OptOff + 0x6C, 16U);
+    WriteU32(Img, OptOff + 0x70 + 10U * 8U, LoadCfgRva);
+    WriteU32(Img, OptOff + 0x70 + 10U * 8U + 4U, 0x140U);
+    WriteU32(Img, LoadCfgRva + 0x00, 0x140U);
+    WriteU64(Img, LoadCfgRva + 0xC8, Base + ChpeRva);
+    WriteU32(Img, ChpeRva + 0x00, 2U);
+    WriteU32(Img, ChpeRva + 0x20, DispatchICallRva);
+    WriteU32(Img, ChpeRva + 0x24, DispatchICallCfgRva);
+
+    auto ReadImg = [&](uint64_t Addr, void* Dst, size_t Len) -> bool {
+      if (Addr < Base || Addr - Base + Len > Img.size()) {
+        return false;
+      }
+      std::memcpy(Dst, Img.data() + (Addr - Base), Len);
+      return true;
+    };
+    uint32_t OutICall = 0, OutICallCfg = 0;
+    CHECK(FEXCore::ParsePeImageChpeDispatchICallRvas(Base, ReadImg, OutICall, OutICallCfg));
+    CHECK(OutICall == DispatchICallRva);
+    CHECK(OutICallCfg == DispatchICallCfgRva);
+
+    // Malformed non-zero RVA (even when the sibling RVA is valid) or zero-both RVAs rejected;
+    // single valid RVA with zero sibling accepted.
+    WriteU32(Img, ChpeRva + 0x20, DispatchICallRva + 4U);
+    CHECK_FALSE(FEXCore::ParsePeImageChpeDispatchICallRvas(Base, ReadImg, OutICall, OutICallCfg));
+    CHECK(OutICall == 0);
+    CHECK(OutICallCfg == 0);
+    WriteU32(Img, ChpeRva + 0x20, 0U);
+    CHECK(FEXCore::ParsePeImageChpeDispatchICallRvas(Base, ReadImg, OutICall, OutICallCfg));
+    CHECK(OutICall == 0);
+    CHECK(OutICallCfg == DispatchICallCfgRva);
+    WriteU32(Img, ChpeRva + 0x20, DispatchICallRva);
+    WriteU32(Img, ChpeRva + 0x24, DispatchICallCfgRva + 4U);
+    CHECK_FALSE(FEXCore::ParsePeImageChpeDispatchICallRvas(Base, ReadImg, OutICall, OutICallCfg));
+    CHECK(OutICall == 0);
+    CHECK(OutICallCfg == 0);
+    WriteU32(Img, ChpeRva + 0x20, 0U);
+    WriteU32(Img, ChpeRva + 0x24, 0U);
+    CHECK_FALSE(FEXCore::ParsePeImageChpeDispatchICallRvas(Base, ReadImg, OutICall, OutICallCfg));
+  }
+
+  SECTION("MatchArm64ECFastLeafRanges, IsPcInArm64ECFastLeafChain, and CollectArm64ECFastLeafChainPages cover 3 hops + icall helper") {
+    constexpr uint64_t FFS = Base + 0x500;
+    const std::array<uint64_t, 3> HopTargets = {HopB, HopD, LeafC};
+    const std::array<uint64_t, 3> IatSlots = {0, IatSlot0, MainIatSlot};
+    const std::array<uint8_t, 3> HopBytes = {4, 12, 20};
+
+    auto M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, FFS & ~0xFFFULL, 4096, 4096,
+                                                 TargetFfsAddr, IcallHelperAddr, IcallCheckSlot);
     CHECK(M.FFSHit);
     CHECK_FALSE(M.AnyNativeOrHopHit());
 
-    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 2, HopTargets, IatSlots, HopBytes, EntryA, 4096);
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, EntryA, 4096, 4096, TargetFfsAddr,
+                                            IcallHelperAddr, IcallCheckSlot);
     CHECK(M.WrapperHit);
-    CHECK(M.AnyNativeOrHopHit());
 
-    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 2, HopTargets, IatSlots, HopBytes, IatSlot0 & ~0xFFFULL, 4096);
-    CHECK(M.IatHit);
-    CHECK(M.AnyNativeOrHopHit());
-
-    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 2, HopTargets, IatSlots, HopBytes, IatSlot1 & ~0xFFFULL, 4096);
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, IatSlot0 & ~0xFFFULL, 4096, 4096,
+                                            TargetFfsAddr, IcallHelperAddr, IcallCheckSlot);
     CHECK(M.IatHit);
 
-    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 2, HopTargets, IatSlots, HopBytes, HopB, 4096);
-    CHECK(M.TargetHit);
-    CHECK_FALSE(M.WrapperHit);
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, MainIatSlot & ~0xFFFULL, 4096, 4096,
+                                            TargetFfsAddr, IcallHelperAddr, IcallCheckSlot);
+    CHECK(M.IatHit);
 
-    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 2, HopTargets, IatSlots, HopBytes, LeafC, 4096);
-    CHECK(M.TargetHit);
-    CHECK_FALSE(M.WrapperHit);
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, IcallHelperAddr, 4096, 4096,
+                                            TargetFfsAddr, IcallHelperAddr, IcallCheckSlot);
+    CHECK(M.WrapperHit);
 
-    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 2, HopTargets, IatSlots, HopBytes, Base + 0x90000, 4096);
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, IcallCheckSlot & ~0xFFFULL, 4096,
+                                            4096, TargetFfsAddr, IcallHelperAddr, IcallCheckSlot);
+    CHECK(M.IatHit);
+
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, TargetFfsAddr, 4096, 4096,
+                                            TargetFfsAddr, IcallHelperAddr, IcallCheckSlot);
+    CHECK(M.TargetHit);
+
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, HopB, 4096, 4096, TargetFfsAddr,
+                                            IcallHelperAddr, IcallCheckSlot);
+    CHECK(M.TargetHit);
+
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, HopD, 4096, 4096, TargetFfsAddr,
+                                            IcallHelperAddr, IcallCheckSlot);
+    CHECK(M.TargetHit);
+
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, LeafC, 4096, 4096, TargetFfsAddr,
+                                            IcallHelperAddr, IcallCheckSlot);
+    CHECK(M.TargetHit);
+
+    M = FEXCore::MatchArm64ECFastLeafRanges(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, Base + 0x90000, 4096, 4096,
+                                            TargetFfsAddr, IcallHelperAddr, IcallCheckSlot);
     CHECK_FALSE(M.AnyHit());
 
-    CHECK(FEXCore::IsPcInArm64ECFastLeafChain(EntryA + 4, EntryA, LeafC, 16, 2, HopTargets, HopBytes));
-    CHECK(FEXCore::IsPcInArm64ECFastLeafChain(HopB + 8, EntryA, LeafC, 16, 2, HopTargets, HopBytes));
-    CHECK(FEXCore::IsPcInArm64ECFastLeafChain(LeafC + 12, EntryA, LeafC, 16, 2, HopTargets, HopBytes));
-    CHECK_FALSE(FEXCore::IsPcInArm64ECFastLeafChain(EntryA + 12, EntryA, LeafC, 16, 2, HopTargets, HopBytes));
-    CHECK_FALSE(FEXCore::IsPcInArm64ECFastLeafChain(LeafC + 16, EntryA, LeafC, 16, 2, HopTargets, HopBytes));
+    std::array<uint64_t, FEXCore::HLE::SyscallHandler::Arm64ECEntryThunkInfo::MAX_TRACKED_PAGES> Pages {};
+    size_t PageCount = 0;
+    REQUIRE(FEXCore::CollectArm64ECFastLeafChainPages(FFS, EntryA, LeafC, 16, 3, HopTargets, IatSlots, HopBytes, Pages, PageCount, 4096,
+                                                      TargetFfsAddr, IcallHelperAddr, IcallCheckSlot));
+    CHECK(PageCount == 10);
+
+    CHECK(FEXCore::IsPcInArm64ECFastLeafChain(EntryA, EntryA, LeafC, 16, 3, HopTargets, HopBytes));
+    CHECK(FEXCore::IsPcInArm64ECFastLeafChain(HopB + 8, EntryA, LeafC, 16, 3, HopTargets, HopBytes));
+    CHECK(FEXCore::IsPcInArm64ECFastLeafChain(HopD + 16, EntryA, LeafC, 16, 3, HopTargets, HopBytes));
+    CHECK(FEXCore::IsPcInArm64ECFastLeafChain(LeafC + 12, EntryA, LeafC, 16, 3, HopTargets, HopBytes));
+    CHECK_FALSE(FEXCore::IsPcInArm64ECFastLeafChain(EntryA + 4, EntryA, LeafC, 16, 3, HopTargets, HopBytes));
+    CHECK_FALSE(FEXCore::IsPcInArm64ECFastLeafChain(HopD + 20, EntryA, LeafC, 16, 3, HopTargets, HopBytes));
+    CHECK_FALSE(FEXCore::IsPcInArm64ECFastLeafChain(LeafC + 16, EntryA, LeafC, 16, 3, HopTargets, HopBytes));
   }
 }

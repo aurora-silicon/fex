@@ -1644,7 +1644,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingAFPColdStubs.clear();
 #ifdef ARCHITECTURE_arm64ec
   PendingQPCFallbackStubs.clear();
-  PendingTlsSetValueFallbackStubs.clear();
+  PendingInlineFastLeafFallbackStubs.clear();
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
@@ -1964,24 +1964,38 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
   }
 
-  for (auto& Stub : PendingTlsSetValueFallbackStubs) {
+  for (auto& Stub : PendingInlineFastLeafFallbackStubs) {
     BindOrRestart(&Stub.ColdLabel);
-    // Direct CALL site elided CallRetStack on the hot path; push it here before delegating
-    // to Thread->FastLeafTlsSetValue (handles idx >= 64 / SuspendDoorbell != 0 / revoked via
-    // LeafFallbackEC -> ExitFunctionEC). GuestReturnRIP is already on the guest stack at [RSP].
-    ARMEmitter::ForwardLabel l_StubReturn;
-    ldr(TMP1, StaticRegisters[X86State::REG_RSP].X(), 0);
-    (void)adr(TMP2, &l_StubReturn);
-    stp<ARMEmitter::IndexType::PRE>(TMP1, TMP2, REG_CALLRET_SP, -0x10);
-    InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
-    constexpr size_t FastLeafTlsSetValueOffset =
-      offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsSetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
-    static_assert(FastLeafTlsSetValueOffset % 8 == 0 && FastLeafTlsSetValueOffset <= 32760, "FastLeafTlsSetValue offset must fit scaled "
-                                                                                            "ldr immediate");
-    ldr(TMP2, STATE, FastLeafTlsSetValueOffset);
-    blr(TMP2);
-    (void)Bind(&l_StubReturn);
-    b_OrRestart(&Stub.CallReturnLabel);
+    if (Stub.PushCallRet) {
+      // Direct CALL site elided CallRetStack on the hot path; push {GuestReturnRIP, l_StubReturn}
+      // here, spill CallRetSP / clear callret_use, switch sp to guest RSP, and delegate directly
+      // to ExitFunctionEC with x9 = Stub.NewRIP. Works uniformly for all inline TEB/TLS leaves
+      // (SuspendDoorbell != 0, TlsSetValue/TlsGetValue idx >= 64, GetProcessHeap null PEB).
+      ARMEmitter::ForwardLabel l_StubReturn;
+      ldr(TMP1, StaticRegisters[X86State::REG_RSP].X(), 0);
+      (void)adr(TMP2, &l_StubReturn);
+      stp<ARMEmitter::IndexType::PRE>(TMP1, TMP2, REG_CALLRET_SP, -0x10);
+      stp<ARMEmitter::IndexType::OFFSET>(REG_CALLRET_SP, ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.callret_sp));
+      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+      InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+      blr(TMP2);
+      (void)Bind(&l_StubReturn);
+      b_OrRestart(&Stub.CallReturnLabel);
+    } else {
+      // Tail JMP site: caller already pushed HW RAS and CallRetStack.
+      stp<ARMEmitter::IndexType::OFFSET>(REG_CALLRET_SP, ARMEmitter::XReg::zr, STATE_PTR(CpuStateFrame, State.callret_sp));
+      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
+      InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, Stub.NewRIP);
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+      br(TMP2);
+
+      // CallRetStack mismatch or zero host PC on inline tail-JMP return: x9 holds popped GuestReturnRIP.
+      BindOrRestart(&Stub.RetMissLabel);
+      str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, State.rip));
+      ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.DispatcherLoopTop));
+      br(TMP2);
+    }
   }
 #endif
   for (auto& Stub : PendingRetMissStubs) {

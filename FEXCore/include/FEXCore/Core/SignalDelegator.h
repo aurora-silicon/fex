@@ -56,6 +56,7 @@ constexpr bool VerifyArm64ECPureLeafNonBranchInsn(uint32_t Insn) {
 
   // Safe hint / barrier instructions (no register writes, no SP access, no calls/traps).
   if (Insn == 0xD503201FU ||                 // nop
+      (Insn & 0xFFFFFF3FU) == 0xD503241FU || // bti / bti c / bti j / bti jc
       (Insn & 0xFFFFF0FFU) == 0xD503305FU || // clrex
       (Insn & 0xFFFFF0FFU) == 0xD503309FU || // dsb
       (Insn & 0xFFFFF0FFU) == 0xD50330BFU || // dmb
@@ -563,8 +564,8 @@ inline size_t VerifyWineTlsSetValueBody(const uint32_t* Insns, size_t MaxInsns =
     MaxVisitedIdx = std::max(MaxVisitedIdx, Idx);
     const uint32_t Insn = Insns[Idx];
 
-    if (Insn == 0xD503201FU) {
-      // nop
+    if (Insn == 0xD503201FU || (Insn & 0xFFFFFF3FU) == 0xD503241FU) {
+      // nop / bti
       ++Idx;
       continue;
     }
@@ -906,6 +907,820 @@ inline size_t VerifyWineTlsSetValueBody(const uint32_t* Insns, size_t MaxInsns =
   return 0;
 }
 
+// Verify that an ARM64EC TlsGetValue native body's fast path (`index < 64`) performs ONLY:
+//   - optional balanced callee-saved prologue/epilogue (`stp`/`ldp`/`str`/`ldr`/`sub`/`add` on sp)
+//   - unsigned `< 64` bounds check (`cmp w0, #63; b.hi slow` / `b.ls fast` or `cmp w0, #64; b.hs slow` / `b.lo fast`)
+//   - single 32-bit zero store to `TEB->LastErrorValue` (`[x18, #0x68]`), either before or after the bounds check
+//   - single 64-bit load of `TEB->TlsSlots[index]` (`[x18 + u32(w0)*8 + 0x1480]`) after the bounds check
+//   - returns that loaded slot in `x0` with balanced stack and preserved callee-saved registers.
+// Rejects any extra memory access, call, trap, second branch, wrong offset/limit/width, or signed compare
+// on the `index < 64` fast path. Returns `(MaxVisitedIdx + 1) * 4` on success, or 0 on rejection.
+inline size_t VerifyWineTlsGetValueBody(const uint32_t* Insns, size_t MaxInsns = 96) {
+  if (!Insns || MaxInsns < 5) {
+    return 0;
+  }
+
+  enum class ValKind : uint8_t {
+    Unknown = 0,
+    Arg0Idx,
+    Arg0IdxZeroExt,
+    Teb,
+    TebPlusIdx8,
+    Zero,
+    TlsSlotVal,
+    OrigCalleeSaved,
+  };
+
+  struct RegVal {
+    ValKind Kind {ValKind::Unknown};
+    int64_t Offset {};
+    uint8_t OrigReg {31};
+  };
+
+  enum class FlagsKind : uint8_t {
+    None = 0,
+    CmpIdx63,
+    CmpIdx64,
+  };
+
+  std::array<RegVal, 31> Regs {};
+  Regs[0] = {ValKind::Arg0Idx, 0, 31};
+  Regs[18] = {ValKind::Teb, 0, 18};
+  for (uint8_t r = 19; r <= 30; ++r) {
+    Regs[r] = {ValKind::OrigCalleeSaved, 0, r};
+  }
+
+  constexpr int64_t MaxFrameBytes = 256;
+  constexpr size_t NumStackSlots = static_cast<size_t>(MaxFrameBytes / 8);
+  std::array<RegVal, NumStackSlots> StackSlots {};
+  std::array<bool, NumStackSlots> StackSlotWritten {};
+
+  auto StoreSlot = [&](int64_t EntrySpRelOff, const RegVal& Val) -> bool {
+    if (EntrySpRelOff >= 0 || EntrySpRelOff < -MaxFrameBytes || (EntrySpRelOff & 7) != 0) {
+      return false;
+    }
+    const size_t Slot = static_cast<size_t>((EntrySpRelOff + MaxFrameBytes) / 8);
+    StackSlots[Slot] = Val;
+    StackSlotWritten[Slot] = true;
+    return true;
+  };
+  auto LoadSlot = [&](int64_t EntrySpRelOff, RegVal& OutVal) -> bool {
+    if (EntrySpRelOff >= 0 || EntrySpRelOff < -MaxFrameBytes || (EntrySpRelOff & 7) != 0) {
+      return false;
+    }
+    const size_t Slot = static_cast<size_t>((EntrySpRelOff + MaxFrameBytes) / 8);
+    if (!StackSlotWritten[Slot]) {
+      return false;
+    }
+    OutVal = StackSlots[Slot];
+    return true;
+  };
+
+  constexpr size_t MaxFastPathSteps = 64;
+  constexpr int64_t LastErrorTebOffset = 0x68;
+  constexpr int64_t TlsSlotsTebOffset = 0x1480;
+  std::array<bool, 128> Visited {};
+  const size_t TrackedLimit = std::min(MaxInsns, Visited.size());
+
+  int64_t FrameBytes = 0;
+  FlagsKind Flags = FlagsKind::None;
+  bool CheckedBounds = false;
+  bool ClearedLastError = false;
+  bool LoadedTlsSlot = false;
+  size_t Idx = 0;
+  size_t MaxVisitedIdx = 0;
+
+  for (size_t Step = 0; Step < MaxFastPathSteps && Idx < MaxInsns; ++Step) {
+    if (Idx < TrackedLimit) {
+      if (Visited[Idx]) {
+        return 0; // Cycle on fast path.
+      }
+      Visited[Idx] = true;
+    }
+    MaxVisitedIdx = std::max(MaxVisitedIdx, Idx);
+    const uint32_t Insn = Insns[Idx];
+
+    if (Insn == 0xD503201FU || (Insn & 0xFFFFFF3FU) == 0xD503241FU) {
+      // nop / bti
+      ++Idx;
+      continue;
+    }
+
+    if (Insn == 0xD65F03C0U) {
+      // ret
+      if (!CheckedBounds || !ClearedLastError || !LoadedTlsSlot || Regs[0].Kind != ValKind::TlsSlotVal || FrameBytes != 0) {
+        return 0;
+      }
+      if (Regs[18].Kind != ValKind::Teb || Regs[18].Offset != 0) {
+        return 0;
+      }
+      for (uint8_t r = 19; r <= 30; ++r) {
+        if (Regs[r].Kind != ValKind::OrigCalleeSaved || Regs[r].OrigReg != r) {
+          return 0;
+        }
+      }
+      return (MaxVisitedIdx + 1) * sizeof(uint32_t);
+    }
+
+    // Unconditional branch: b rel26
+    if ((Insn & 0xFC000000U) == 0x14000000U) {
+      const int32_t Off = Detail::SignExtendLeafOffset<26>(Insn & 0x03FFFFFFU);
+      const int64_t Target = static_cast<int64_t>(Idx) + Off;
+      if (Target < 0 || Target >= static_cast<int64_t>(MaxInsns)) {
+        return 0;
+      }
+      Idx = static_cast<size_t>(Target);
+      continue;
+    }
+
+    // Conditional branch: b.cond rel19 (only allowed once, for unsigned index < 64 check)
+    if ((Insn & 0xFF000010U) == 0x54000000U) {
+      if (CheckedBounds || Flags == FlagsKind::None) {
+        return 0;
+      }
+      const uint32_t Cond = Insn & 0xFU;
+      const int32_t Off = Detail::SignExtendLeafOffset<19>((Insn >> 5U) & 0x7FFFFU);
+      const int64_t Target = static_cast<int64_t>(Idx) + Off;
+      if (Target < 0 || Target >= static_cast<int64_t>(MaxInsns)) {
+        return 0;
+      }
+      int64_t FastNext = -1;
+      int64_t SlowTarget = -1;
+      if (Flags == FlagsKind::CmpIdx63) {
+        if (Cond == 0x8U) { // b.hi slow
+          SlowTarget = Target;
+          FastNext = static_cast<int64_t>(Idx) + 1;
+        } else if (Cond == 0x9U) { // b.ls fast
+          FastNext = Target;
+          SlowTarget = static_cast<int64_t>(Idx) + 1;
+        } else {
+          return 0;
+        }
+      } else {              // CmpIdx64
+        if (Cond == 0x2U) { // b.hs slow
+          SlowTarget = Target;
+          FastNext = static_cast<int64_t>(Idx) + 1;
+        } else if (Cond == 0x3U) { // b.lo fast
+          FastNext = Target;
+          SlowTarget = static_cast<int64_t>(Idx) + 1;
+        } else {
+          return 0;
+        }
+      }
+      if (SlowTarget < 0 || SlowTarget >= static_cast<int64_t>(MaxInsns) || FastNext < 0 || FastNext >= static_cast<int64_t>(MaxInsns) ||
+          SlowTarget == FastNext) {
+        return 0;
+      }
+      CheckedBounds = true;
+      Flags = FlagsKind::None;
+      Idx = static_cast<size_t>(FastNext);
+      continue;
+    }
+
+    // cmp wRn, #63 or #64 (subs wzr, wRn, #imm12, sh==0)
+    if ((Insn & 0xFFC0001FU) == 0x7100001FU) {
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Imm12 = (Insn >> 10U) & 0xFFFU;
+      if (Rn >= 31U || (Regs[Rn].Kind != ValKind::Arg0Idx && Regs[Rn].Kind != ValKind::Arg0IdxZeroExt)) {
+        return 0;
+      }
+      if (Imm12 == 63U) {
+        Flags = FlagsKind::CmpIdx63;
+      } else if (Imm12 == 64U) {
+        Flags = FlagsKind::CmpIdx64;
+      } else {
+        return 0;
+      }
+      ++Idx;
+      continue;
+    }
+
+    // 64-bit Add/Sub (immediate, S==0): sp adjustment, fp setup, reg copy, or TEB offset add.
+    if ((Insn & 0xBF800000U) == 0x91000000U) {
+      const bool IsSub = ((Insn >> 30U) & 1U) != 0;
+      const bool Shift12 = ((Insn >> 22U) & 1U) != 0;
+      const int64_t Imm = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) << (Shift12 ? 12U : 0U);
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rd = Insn & 0x1FU;
+      if (Rd == 31U && Rn == 31U) {
+        if ((Imm & 0xF) != 0) {
+          return 0;
+        }
+        FrameBytes += IsSub ? Imm : -Imm;
+        if (FrameBytes < 0 || FrameBytes > MaxFrameBytes) {
+          return 0;
+        }
+      } else if (Rd == 29U && Rn == 31U && !IsSub) {
+        Regs[29] = {ValKind::Unknown, 0, 31};
+      } else if (Rd < 31U && Rn < 31U && !IsSub) {
+        if (Imm == 0) {
+          Regs[Rd] = Regs[Rn];
+        } else if (Regs[Rn].Kind == ValKind::Teb || Regs[Rn].Kind == ValKind::TebPlusIdx8) {
+          Regs[Rd] = {Regs[Rn].Kind, Regs[Rn].Offset + Imm, 31};
+        } else {
+          return 0;
+        }
+      } else {
+        return 0;
+      }
+      ++Idx;
+      continue;
+    }
+
+    // 64-bit mov xRd, xRm (orr xRd, xzr, xRm)
+    if ((Insn & 0xFFE0FFE0U) == 0xAA0003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (Rd >= 31U) {
+        return 0;
+      }
+      Regs[Rd] = (Rm == 31U) ? RegVal {ValKind::Zero, 0, 31} : Regs[Rm];
+      ++Idx;
+      continue;
+    }
+
+    // 32-bit mov wRd, wRm (orr wRd, wzr, wRm)
+    if ((Insn & 0xFFE0FFE0U) == 0x2A0003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (Rd >= 31U) {
+        return 0;
+      }
+      if (Rm == 31U || Regs[Rm].Kind == ValKind::Zero) {
+        Regs[Rd] = {ValKind::Zero, 0, 31};
+      } else if (Regs[Rm].Kind == ValKind::Arg0Idx || Regs[Rm].Kind == ValKind::Arg0IdxZeroExt) {
+        Regs[Rd] = {ValKind::Arg0IdxZeroExt, 0, 31};
+      } else {
+        Regs[Rd] = {ValKind::Unknown, 0, 31};
+      }
+      ++Idx;
+      continue;
+    }
+
+    // movz wRd/xRd, #0
+    if ((Insn & 0xFFFFFFE0U) == 0x52800000U || (Insn & 0xFFFFFFE0U) == 0xD2800000U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      if (Rd >= 31U) {
+        return 0;
+      }
+      Regs[Rd] = {ValKind::Zero, 0, 31};
+      ++Idx;
+      continue;
+    }
+
+    // add xRd, xRn, wRm, uxtw #3
+    if ((Insn & 0xFFE0FC00U) == 0x8B204C00U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (Rd >= 31U || Rn >= 31U || Rm >= 31U || Regs[Rn].Kind != ValKind::Teb ||
+          (Regs[Rm].Kind != ValKind::Arg0Idx && Regs[Rm].Kind != ValKind::Arg0IdxZeroExt)) {
+        return 0;
+      }
+      Regs[Rd] = {ValKind::TebPlusIdx8, Regs[Rn].Offset, 31};
+      ++Idx;
+      continue;
+    }
+
+    // add xRd, xRn, xRm, lsl #3 (when Rm holds zero-extended 32-bit index)
+    if ((Insn & 0xFFE0FC00U) == 0x8B000C00U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (Rd >= 31U || Rn >= 31U || Rm >= 31U || Regs[Rn].Kind != ValKind::Teb || Regs[Rm].Kind != ValKind::Arg0IdxZeroExt) {
+        return 0;
+      }
+      Regs[Rd] = {ValKind::TebPlusIdx8, Regs[Rn].Offset, 31};
+      ++Idx;
+      continue;
+    }
+
+    // 64-bit GPR stp/ldp on sp (prologue/epilogue callee-saved register save/restore).
+    if ((Insn & 0xFFC003E0U) == 0xA98003E0U || (Insn & 0xFFC003E0U) == 0xA90003E0U || (Insn & 0xFFC003E0U) == 0xA94003E0U ||
+        (Insn & 0xFFC003E0U) == 0xA8C003E0U) {
+      const uint32_t Mode = (Insn >> 23U) & 3U;
+      const bool IsLoad = ((Insn >> 22U) & 1U) != 0;
+      const int64_t ScaledImm = static_cast<int64_t>(Detail::SignExtendLeafOffset<7>((Insn >> 15U) & 0x7FU)) * 8;
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rt2 = (Insn >> 10U) & 0x1FU;
+      if (Rt >= 31U || Rt2 >= 31U) {
+        return 0;
+      }
+      if (!IsLoad) {
+        if (Mode == 3U) { // pre-index stp
+          if (ScaledImm >= 0 || ((-ScaledImm) & 0xF) != 0) {
+            return 0;
+          }
+          FrameBytes += -ScaledImm;
+          if (FrameBytes > MaxFrameBytes) {
+            return 0;
+          }
+          if (!StoreSlot(-FrameBytes, Regs[Rt]) || !StoreSlot(-FrameBytes + 8, Regs[Rt2])) {
+            return 0;
+          }
+        } else { // signed-offset stp
+          if (ScaledImm < 0 || !StoreSlot(-FrameBytes + ScaledImm, Regs[Rt]) || !StoreSlot(-FrameBytes + ScaledImm + 8, Regs[Rt2])) {
+            return 0;
+          }
+        }
+      } else {
+        if (Mode == 1U) { // post-index ldp
+          if (ScaledImm <= 0 || (ScaledImm & 0xF) != 0 || ScaledImm > FrameBytes) {
+            return 0;
+          }
+          RegVal V1 {};
+          RegVal V2 {};
+          if (!LoadSlot(-FrameBytes, V1) || !LoadSlot(-FrameBytes + 8, V2)) {
+            return 0;
+          }
+          Regs[Rt] = V1;
+          Regs[Rt2] = V2;
+          FrameBytes -= ScaledImm;
+        } else { // signed-offset ldp
+          if (ScaledImm < 0) {
+            return 0;
+          }
+          RegVal V1 {};
+          RegVal V2 {};
+          if (!LoadSlot(-FrameBytes + ScaledImm, V1) || !LoadSlot(-FrameBytes + ScaledImm + 8, V2)) {
+            return 0;
+          }
+          Regs[Rt] = V1;
+          Regs[Rt2] = V2;
+        }
+      }
+      ++Idx;
+      continue;
+    }
+
+    // 64-bit single-reg str/ldr on sp (prologue/epilogue).
+    if ((Insn & 0xFFC003E0U) == 0xF90003E0U || (Insn & 0xFFC003E0U) == 0xF94003E0U) {
+      const bool IsLoad = ((Insn >> 22U) & 1U) != 0;
+      const int64_t Imm = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) * 8;
+      const uint32_t Rt = Insn & 0x1FU;
+      if (Rt >= 31U) {
+        return 0;
+      }
+      if (!IsLoad) {
+        if (!StoreSlot(-FrameBytes + Imm, Regs[Rt])) {
+          return 0;
+        }
+      } else {
+        RegVal V {};
+        if (!LoadSlot(-FrameBytes + Imm, V)) {
+          return 0;
+        }
+        Regs[Rt] = V;
+      }
+      ++Idx;
+      continue;
+    }
+    if ((Insn & 0xFFE00FE0U) == 0xF8000FE0U) {
+      // str xRt, [sp, #simm9]!
+      const int64_t Simm9 = Detail::SignExtendLeafOffset<9>((Insn >> 12U) & 0x1FFU);
+      const uint32_t Rt = Insn & 0x1FU;
+      if (Rt >= 31U || Simm9 >= 0 || ((-Simm9) & 0xF) != 0) {
+        return 0;
+      }
+      FrameBytes += -Simm9;
+      if (FrameBytes > MaxFrameBytes || !StoreSlot(-FrameBytes, Regs[Rt])) {
+        return 0;
+      }
+      ++Idx;
+      continue;
+    }
+    if ((Insn & 0xFFE00FE0U) == 0xF84007E0U) {
+      // ldr xRt, [sp], #simm9
+      const int64_t Simm9 = Detail::SignExtendLeafOffset<9>((Insn >> 12U) & 0x1FFU);
+      const uint32_t Rt = Insn & 0x1FU;
+      if (Rt >= 31U || Simm9 <= 0 || (Simm9 & 0xF) != 0 || Simm9 > FrameBytes) {
+        return 0;
+      }
+      RegVal V {};
+      if (!LoadSlot(-FrameBytes, V)) {
+        return 0;
+      }
+      Regs[Rt] = V;
+      FrameBytes -= Simm9;
+      ++Idx;
+      continue;
+    }
+
+    // Single allowed non-SP store: 32-bit zero store to TEB->LastErrorValue ([TEB + 0x68]).
+    if ((Insn & 0xFFC00000U) == 0xB9000000U) {
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const int64_t Imm = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) * 4;
+      if (ClearedLastError || Rn >= 31U || Regs[Rn].Kind != ValKind::Teb || (Regs[Rn].Offset + Imm) != LastErrorTebOffset ||
+          (Rt != 31U && Regs[Rt].Kind != ValKind::Zero)) {
+        return 0;
+      }
+      ClearedLastError = true;
+      ++Idx;
+      continue;
+    }
+
+    // Single allowed non-SP load: 64-bit ldr xRt, [xR, #off] reading TEB->TlsSlots[idx] at +0x1480.
+    if ((Insn & 0xFFC00000U) == 0xF9400000U) {
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const int64_t Imm = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) * 8;
+      if (!CheckedBounds || LoadedTlsSlot || Rt >= 31U || Rn >= 31U || Regs[Rn].Kind != ValKind::TebPlusIdx8 ||
+          (Regs[Rn].Offset + Imm) != TlsSlotsTebOffset) {
+        return 0;
+      }
+      Regs[Rt] = {ValKind::TlsSlotVal, 0, 31};
+      LoadedTlsSlot = true;
+      ++Idx;
+      continue;
+    }
+
+    // Alternative form: ldr xRt, [xR, wIdx, uxtw #3] where xR == TEB + 0x1480.
+    if ((Insn & 0xFFE0FC00U) == 0xF8605800U) {
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!CheckedBounds || LoadedTlsSlot || Rt >= 31U || Rn >= 31U || Rm >= 31U || Regs[Rn].Kind != ValKind::Teb ||
+          Regs[Rn].Offset != TlsSlotsTebOffset || (Regs[Rm].Kind != ValKind::Arg0Idx && Regs[Rm].Kind != ValKind::Arg0IdxZeroExt)) {
+        return 0;
+      }
+      Regs[Rt] = {ValKind::TlsSlotVal, 0, 31};
+      LoadedTlsSlot = true;
+      ++Idx;
+      continue;
+    }
+
+    // Alternative form: ldr xRt, [xR, xIdx, lsl #3] where xR == TEB + 0x1480 and xIdx is zero-extended.
+    if ((Insn & 0xFFE0FC00U) == 0xF8607800U) {
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!CheckedBounds || LoadedTlsSlot || Rt >= 31U || Rn >= 31U || Rm >= 31U || Regs[Rn].Kind != ValKind::Teb ||
+          Regs[Rn].Offset != TlsSlotsTebOffset || Regs[Rm].Kind != ValKind::Arg0IdxZeroExt) {
+        return 0;
+      }
+      Regs[Rt] = {ValKind::TlsSlotVal, 0, 31};
+      LoadedTlsSlot = true;
+      ++Idx;
+      continue;
+    }
+
+    // Reject any other instruction (calls, indirect branches, traps, FP/SIMD, extra loads/stores, etc.).
+    return 0;
+  }
+
+  return 0;
+}
+
+// Verify a straight-line zero-SP pure leaf that loads a single 32-bit unsigned field from
+// [TEB + ExpectedTebOffset] into w0 and returns (GetCurrentThreadId +0x48,
+// GetCurrentProcessId +0x40, GetLastError / RtlGetLastWin32Error +0x68).
+inline size_t VerifyArm64ECTebLoad32Leaf(const uint32_t* Insns, size_t MaxInsns, int64_t ExpectedTebOffset) {
+  if (!Insns || MaxInsns < 2 || ExpectedTebOffset < 0 || (ExpectedTebOffset & 3) != 0) {
+    return 0;
+  }
+
+  enum class ValKind : uint8_t {
+    Unknown = 0,
+    Teb,
+    LoadedVal,
+  };
+  struct RegVal {
+    ValKind Kind {ValKind::Unknown};
+    int64_t Offset {};
+  };
+
+  std::array<RegVal, 31> Regs {};
+  Regs[18] = {ValKind::Teb, 0};
+  bool DidLoad = false;
+  const size_t Limit = std::min<size_t>(MaxInsns, 16);
+
+  for (size_t Idx = 0; Idx < Limit; ++Idx) {
+    const uint32_t Insn = Insns[Idx];
+    if (Insn == 0xD503201FU || (Insn & 0xFFFFFF3FU) == 0xD503241FU) {
+      continue; // nop / bti
+    }
+    if (Insn == 0xD65F03C0U) {
+      return (DidLoad && Regs[0].Kind == ValKind::LoadedVal && Regs[18].Kind == ValKind::Teb && Regs[18].Offset == 0) ?
+               ((Idx + 1) * sizeof(uint32_t)) :
+               0;
+    }
+    // 64-bit mov xRd, xRm
+    if ((Insn & 0xFFE0FFE0U) == 0xAA0003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false) || Rm >= 31U) {
+        return 0;
+      }
+      Regs[Rd] = Regs[Rm];
+      continue;
+    }
+    // 32-bit mov wRd, wRm
+    if ((Insn & 0xFFE0FFE0U) == 0x2A0003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false) || Rm >= 31U) {
+        return 0;
+      }
+      Regs[Rd] = (Regs[Rm].Kind == ValKind::LoadedVal) ? RegVal {ValKind::LoadedVal, 0} : RegVal {};
+      continue;
+    }
+    // 64-bit add xRd, xRn, #imm (S==0)
+    if ((Insn & 0xFF800000U) == 0x91000000U) {
+      const bool Shift12 = ((Insn >> 22U) & 1U) != 0;
+      const int64_t Imm = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) << (Shift12 ? 12U : 0U);
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rd = Insn & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false) || Rn >= 31U || Regs[Rn].Kind != ValKind::Teb) {
+        return 0;
+      }
+      Regs[Rd] = {ValKind::Teb, Regs[Rn].Offset + Imm};
+      continue;
+    }
+    // Single 32-bit unsigned load: ldr wRt, [xRn, #imm] or ldur wRt, [xRn, #simm9]
+    if ((Insn & 0xFFC00000U) == 0xB9400000U || (Insn & 0xFFE00C00U) == 0xB8400000U) {
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const int64_t Imm = ((Insn & 0xFFC00000U) == 0xB9400000U) ? (static_cast<int64_t>((Insn >> 10U) & 0xFFFU) * 4) :
+                                                                  static_cast<int64_t>(Detail::SignExtendLeafOffset<9>((Insn >> 12U) & 0x1FFU));
+      if (DidLoad || !Detail::IsAllowedDirectLeafWriteReg(Rt, false) || Rn >= 31U || Regs[Rn].Kind != ValKind::Teb ||
+          (Regs[Rn].Offset + Imm) != ExpectedTebOffset) {
+        return 0;
+      }
+      Regs[Rt] = {ValKind::LoadedVal, 0};
+      DidLoad = true;
+      continue;
+    }
+    return 0;
+  }
+
+  return 0;
+}
+
+// Verify a straight-line zero-SP pure leaf that stores w0 (arg0) to a single 32-bit field at
+// [TEB + ExpectedTebOffset] and returns (SetLastError / RtlSetLastWin32Error +0x68).
+inline size_t VerifyArm64ECTebStore32Leaf(const uint32_t* Insns, size_t MaxInsns, int64_t ExpectedTebOffset) {
+  if (!Insns || MaxInsns < 2 || ExpectedTebOffset < 0 || (ExpectedTebOffset & 3) != 0) {
+    return 0;
+  }
+
+  enum class ValKind : uint8_t {
+    Unknown = 0,
+    Arg0Val,
+    Teb,
+  };
+  struct RegVal {
+    ValKind Kind {ValKind::Unknown};
+    int64_t Offset {};
+  };
+
+  std::array<RegVal, 31> Regs {};
+  Regs[0] = {ValKind::Arg0Val, 0};
+  Regs[18] = {ValKind::Teb, 0};
+  bool DidStore = false;
+  const size_t Limit = std::min<size_t>(MaxInsns, 16);
+
+  for (size_t Idx = 0; Idx < Limit; ++Idx) {
+    const uint32_t Insn = Insns[Idx];
+    if (Insn == 0xD503201FU || (Insn & 0xFFFFFF3FU) == 0xD503241FU) {
+      continue; // nop / bti
+    }
+    if (Insn == 0xD65F03C0U) {
+      return (DidStore && Regs[18].Kind == ValKind::Teb && Regs[18].Offset == 0) ? ((Idx + 1) * sizeof(uint32_t)) : 0;
+    }
+    // 64-bit mov xRd, xRm
+    if ((Insn & 0xFFE0FFE0U) == 0xAA0003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false) || Rm >= 31U) {
+        return 0;
+      }
+      Regs[Rd] = Regs[Rm];
+      continue;
+    }
+    // 32-bit mov wRd, wRm
+    if ((Insn & 0xFFE0FFE0U) == 0x2A0003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false) || Rm >= 31U) {
+        return 0;
+      }
+      Regs[Rd] = (Regs[Rm].Kind == ValKind::Arg0Val) ? RegVal {ValKind::Arg0Val, 0} : RegVal {};
+      continue;
+    }
+    // 64-bit add xRd, xRn, #imm (S==0)
+    if ((Insn & 0xFF800000U) == 0x91000000U) {
+      const bool Shift12 = ((Insn >> 22U) & 1U) != 0;
+      const int64_t Imm = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) << (Shift12 ? 12U : 0U);
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rd = Insn & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false) || Rn >= 31U || Regs[Rn].Kind != ValKind::Teb) {
+        return 0;
+      }
+      Regs[Rd] = {ValKind::Teb, Regs[Rn].Offset + Imm};
+      continue;
+    }
+    // Single 32-bit store: str wRt, [xRn, #imm] or stur wRt, [xRn, #simm9]
+    if ((Insn & 0xFFC00000U) == 0xB9000000U || (Insn & 0xFFE00C00U) == 0xB8000000U) {
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const int64_t Imm = ((Insn & 0xFFC00000U) == 0xB9000000U) ? (static_cast<int64_t>((Insn >> 10U) & 0xFFFU) * 4) :
+                                                                  static_cast<int64_t>(Detail::SignExtendLeafOffset<9>((Insn >> 12U) & 0x1FFU));
+      if (DidStore || Rt >= 31U || Rn >= 31U || Regs[Rt].Kind != ValKind::Arg0Val || Regs[Rn].Kind != ValKind::Teb ||
+          (Regs[Rn].Offset + Imm) != ExpectedTebOffset) {
+        return 0;
+      }
+      DidStore = true;
+      continue;
+    }
+    return 0;
+  }
+
+  return 0;
+}
+
+// Verify a straight-line zero-memory, zero-SP pure leaf that returns a constant 64-bit value in x0
+// (GetCurrentThread = ~1ULL, GetCurrentProcess = ~0ULL).
+inline size_t VerifyArm64ECConstRet64Leaf(const uint32_t* Insns, size_t MaxInsns, uint64_t ExpectedValue) {
+  if (!Insns || MaxInsns < 2) {
+    return 0;
+  }
+
+  struct ConstReg {
+    bool Known {false};
+    uint64_t Val {};
+  };
+
+  std::array<ConstReg, 31> Regs {};
+  const size_t Limit = std::min<size_t>(MaxInsns, 16);
+
+  for (size_t Idx = 0; Idx < Limit; ++Idx) {
+    const uint32_t Insn = Insns[Idx];
+    if (Insn == 0xD503201FU || (Insn & 0xFFFFFF3FU) == 0xD503241FU) {
+      continue; // nop / bti
+    }
+    if (Insn == 0xD65F03C0U) {
+      return (Regs[0].Known && Regs[0].Val == ExpectedValue) ? ((Idx + 1) * sizeof(uint32_t)) : 0;
+    }
+    // 64-bit movn xRd, #imm16, lsl #shift
+    if ((Insn & 0xFF800000U) == 0x92800000U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Hw = (Insn >> 21U) & 3U;
+      const uint64_t Imm16 = (Insn >> 5U) & 0xFFFFU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false)) {
+        return 0;
+      }
+      Regs[Rd] = {true, ~(Imm16 << (Hw * 16U))};
+      continue;
+    }
+    // 64-bit movz xRd, #imm16, lsl #shift
+    if ((Insn & 0xFF800000U) == 0xD2800000U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Hw = (Insn >> 21U) & 3U;
+      const uint64_t Imm16 = (Insn >> 5U) & 0xFFFFU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false)) {
+        return 0;
+      }
+      Regs[Rd] = {true, Imm16 << (Hw * 16U)};
+      continue;
+    }
+    // 64-bit movk xRd, #imm16, lsl #shift
+    if ((Insn & 0xFF800000U) == 0xF2800000U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Hw = (Insn >> 21U) & 3U;
+      const uint64_t Imm16 = (Insn >> 5U) & 0xFFFFU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false) || !Regs[Rd].Known) {
+        return 0;
+      }
+      const uint64_t Mask = uint64_t {0xFFFFU} << (Hw * 16U);
+      Regs[Rd].Val = (Regs[Rd].Val & ~Mask) | (Imm16 << (Hw * 16U));
+      continue;
+    }
+    // 64-bit orr xRd, xzr, #0xfffffffffffffffe (alternative encoding for -2)
+    if ((Insn & 0xFFFFFFE0U) == 0xB27FFBE0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false)) {
+        return 0;
+      }
+      Regs[Rd] = {true, ~uint64_t {1}};
+      continue;
+    }
+    // 64-bit mov xRd, xRm (orr xRd, xzr, xRm)
+    if ((Insn & 0xFFE0FFE0U) == 0xAA0003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false)) {
+        return 0;
+      }
+      Regs[Rd] = (Rm == 31U) ? ConstReg {true, 0} : Regs[Rm];
+      continue;
+    }
+    // 64-bit mvn xRd, xRm (orn xRd, xzr, xRm)
+    if ((Insn & 0xFFE0FFE0U) == 0xAA2003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false)) {
+        return 0;
+      }
+      if (Rm == 31U) {
+        Regs[Rd] = {true, ~uint64_t {0}};
+      } else if (Regs[Rm].Known) {
+        Regs[Rd] = {true, ~Regs[Rm].Val};
+      } else {
+        return 0;
+      }
+      continue;
+    }
+    return 0;
+  }
+
+  return 0;
+}
+
+// Verify a straight-line zero-SP pure leaf that reads TEB->Peb ([x18, #0x60]) then
+// PEB->ProcessHeap ([peb, #0x30]) into x0 and returns (GetProcessHeap).
+inline size_t VerifyArm64ECGetProcessHeapLeaf(const uint32_t* Insns, size_t MaxInsns = 16) {
+  if (!Insns || MaxInsns < 3) {
+    return 0;
+  }
+
+  enum class ValKind : uint8_t {
+    Unknown = 0,
+    Teb,
+    Peb,
+    ProcessHeap,
+  };
+  struct RegVal {
+    ValKind Kind {ValKind::Unknown};
+    int64_t Offset {};
+  };
+
+  std::array<RegVal, 31> Regs {};
+  Regs[18] = {ValKind::Teb, 0};
+  bool LoadedPeb = false;
+  bool LoadedHeap = false;
+  const size_t Limit = std::min<size_t>(MaxInsns, 16);
+
+  for (size_t Idx = 0; Idx < Limit; ++Idx) {
+    const uint32_t Insn = Insns[Idx];
+    if (Insn == 0xD503201FU || (Insn & 0xFFFFFF3FU) == 0xD503241FU) {
+      continue; // nop / bti
+    }
+    if (Insn == 0xD65F03C0U) {
+      return (LoadedPeb && LoadedHeap && Regs[0].Kind == ValKind::ProcessHeap && Regs[18].Kind == ValKind::Teb && Regs[18].Offset == 0) ?
+               ((Idx + 1) * sizeof(uint32_t)) :
+               0;
+    }
+    // 64-bit mov xRd, xRm
+    if ((Insn & 0xFFE0FFE0U) == 0xAA0003E0U) {
+      const uint32_t Rd = Insn & 0x1FU;
+      const uint32_t Rm = (Insn >> 16U) & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false) || Rm >= 31U) {
+        return 0;
+      }
+      Regs[Rd] = Regs[Rm];
+      continue;
+    }
+    // 64-bit add xRd, xRn, #imm (S==0)
+    if ((Insn & 0xFF800000U) == 0x91000000U) {
+      const bool Shift12 = ((Insn >> 22U) & 1U) != 0;
+      const int64_t Imm = static_cast<int64_t>((Insn >> 10U) & 0xFFFU) << (Shift12 ? 12U : 0U);
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const uint32_t Rd = Insn & 0x1FU;
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rd, false) || Rn >= 31U || (Regs[Rn].Kind != ValKind::Teb && Regs[Rn].Kind != ValKind::Peb)) {
+        return 0;
+      }
+      Regs[Rd] = {Regs[Rn].Kind, Regs[Rn].Offset + Imm};
+      continue;
+    }
+    // 64-bit unsigned load: ldr xRt, [xRn, #imm] or ldur xRt, [xRn, #simm9]
+    if ((Insn & 0xFFC00000U) == 0xF9400000U || (Insn & 0xFFE00C00U) == 0xF8400000U) {
+      const uint32_t Rt = Insn & 0x1FU;
+      const uint32_t Rn = (Insn >> 5U) & 0x1FU;
+      const int64_t Imm = ((Insn & 0xFFC00000U) == 0xF9400000U) ? (static_cast<int64_t>((Insn >> 10U) & 0xFFFU) * 8) :
+                                                                  static_cast<int64_t>(Detail::SignExtendLeafOffset<9>((Insn >> 12U) & 0x1FFU));
+      if (!Detail::IsAllowedDirectLeafWriteReg(Rt, false) || Rn >= 31U) {
+        return 0;
+      }
+      const int64_t EffectiveOff = Regs[Rn].Offset + Imm;
+      if (!LoadedPeb && Regs[Rn].Kind == ValKind::Teb && EffectiveOff == 0x60) {
+        Regs[Rt] = {ValKind::Peb, 0};
+        LoadedPeb = true;
+        continue;
+      }
+      if (LoadedPeb && !LoadedHeap && Regs[Rn].Kind == ValKind::Peb && EffectiveOff == 0x30) {
+        Regs[Rt] = {ValKind::ProcessHeap, 0};
+        LoadedHeap = true;
+        continue;
+      }
+      return 0;
+    }
+    return 0;
+  }
+
+  return 0;
+}
+
 struct Arm64ECFastLeafAddresses {
   uint64_t DirectCallECLeaf0Arg {};
   uint64_t DirectCallECLeaf1Arg {};
@@ -941,6 +1756,14 @@ struct Arm64ECFastLeafAddresses {
   uint64_t FastLeafReleaseSRWEx {};
   uint64_t FastLeafReleaseSRWExFaultPC {};
   uint64_t FastLeafTlsSetValue {};
+  uint64_t FastLeafTlsGetValue {};
+  uint64_t FastLeafGetCurrentThreadId {};
+  uint64_t FastLeafGetCurrentProcessId {};
+  uint64_t FastLeafGetLastError {};
+  uint64_t FastLeafSetLastError {};
+  uint64_t FastLeafGetCurrentThread {};
+  uint64_t FastLeafGetCurrentProcess {};
+  uint64_t FastLeafGetProcessHeap {};
   uint64_t LeafFallbackEC {};
   uint64_t LeafSavedArgsFaultFallbackEC {};
   uint64_t DirectLeafFallbackEC {};
