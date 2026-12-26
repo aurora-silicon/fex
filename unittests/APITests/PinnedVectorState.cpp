@@ -32,16 +32,16 @@ namespace {
 class EmptyLayer final : public FEXCore::Config::Layer {
 public:
   EmptyLayer()
-    : FEXCore::Config::Layer(FEXCore::Config::LayerType::LAYER_MAIN) {}
+    : FEXCore::Config::Layer(FEXCore::Config::LayerType::LAYER_MAIN) { }
 
-  void Load() override {}
+  void Load() override { }
 };
 
-class DummySignalDelegator final : public FEXCore::SignalDelegator {};
+class DummySignalDelegator final : public FEXCore::SignalDelegator { };
 
 class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
-  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
+  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override { }
 
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
     return std::nullopt;
@@ -224,29 +224,36 @@ TEST_CASE("PinnedVectorState - the upper halves come from host registers in the 
   std::array<int, 16> None;
   None.fill(-1);
 
-  uint32_t InLoop {}, Before {}, After {};
+  uint32_t InLoop {}, Before {}, After {}, PinnedRanges {};
+  bool PrevPinned = false;
   std::array<int, 16> LoopRegisters {};
   for (uint64_t PC = Host.Begin; PC < Host.End; PC += 4) {
     const auto Registers = Spill(Env, PC);
     // The offset of the last instruction that can fault.
     const auto Offset = Env.GuestOffset(PC);
-    CAPTURE(PC - Host.Begin, Offset, InLoop);
+    CAPTURE(PC - Host.Begin, Offset, InLoop, PinnedRanges);
 
     if (Registers == None) {
+      PrevPinned = false;
       if (InLoop) {
         // What the loop leaves behind is stored before the next instruction starts.
         CHECK(Offset >= 4);
         ++After;
       } else {
-        CHECK(Offset == 0);
+        // Preheader (offset 0) and any unroll guard (offset 4) precede the pinned loop body.
+        CHECK((Offset == 0 || Offset == 4));
         ++Before;
       }
       continue;
     }
 
     CHECK((Offset == 4 || Offset == 20));
-    // It is a single range.
-    CHECK(After == 0);
+    if (!PrevPinned) {
+      ++PinnedRanges;
+      PrevPinned = true;
+    }
+    // One pinned range (1x loop) or two (unrolled body + epilogue loop).
+    CHECK(PinnedRanges <= 2);
     if (InLoop++ == 0) {
       LoopRegisters = Registers;
     }
@@ -256,6 +263,7 @@ TEST_CASE("PinnedVectorState - the upper halves come from host registers in the 
   CHECK(Before > 0);
   CHECK(InLoop > 0);
   CHECK(After > 0);
+  CHECK(PinnedRanges >= 1);
 
   // Two different host registers that don't have a guest register's lower half in them.
   CHECK(LoopRegisters[0] != -1);
@@ -271,9 +279,13 @@ TEST_CASE("PinnedVectorState - the upper halves come from host registers in the 
 TEST_CASE("PinnedVectorState - filling writes back to the registers that spilling reads") {
   TestEnv Env;
   const auto Host = Env.Compile({
-    0xc5, 0xfd, 0xd4,
+    0xc5,
+    0xfd,
+    0xd4,
     0xc1, // 0: vpaddq ymm0, ymm0, ymm1
-    0xc5, 0xf5, 0xef,
+    0xc5,
+    0xf5,
+    0xef,
     0xc8, // 4: vpxor ymm1, ymm1, ymm0
     0xff,
     0xc9, // 8: dec ecx
@@ -314,12 +326,21 @@ TEST_CASE("PinnedVectorState - out-of-line divide-error stub inside a pinned loo
   TestEnv Env;
   // Loop accumulating ymm0 and executing idiv ecx (offset 8) which emits an out-of-line hlt #0 stub.
   const auto Host = Env.Compile({
-    0xc5, 0xfd, 0xd4, 0xc1, // 0:  vpaddq ymm0, ymm0, ymm1
-    0xc5, 0xf5, 0xef, 0xc8, // 4:  vpxor ymm1, ymm1, ymm0
-    0xf7, 0xf9,             // 8:  idiv ecx
-    0x85, 0xc0,             // 10: test eax, eax
-    0x75, 0xf2,             // 12: jne 0
-    0xc3,                   // 14: ret
+    0xc5,
+    0xfd,
+    0xd4,
+    0xc1, // 0:  vpaddq ymm0, ymm0, ymm1
+    0xc5,
+    0xf5,
+    0xef,
+    0xc8, // 4:  vpxor ymm1, ymm1, ymm0
+    0xf7,
+    0xf9, // 8:  idiv ecx
+    0x85,
+    0xc0, // 10: test eax, eax
+    0x75,
+    0xf2, // 12: jne 0
+    0xc3, // 14: ret
   });
 
   constexpr uint32_t Arm64Hlt0 = 0xD4400000U;
@@ -391,11 +412,18 @@ TEST_CASE("PinnedVectorState - cold AFP and op stubs inside a pinned loop preser
 TEST_CASE("PinnedVectorState - 32-bit mode pins upper halves into high dynamic FPRs cleanly") {
   TestEnv Env(/*Is64BitMode=*/false);
   const auto Host = Env.Compile({
-    0xc5, 0xfd, 0xd4, 0xc1, // 0:  vpaddq ymm0, ymm0, ymm1
-    0xc5, 0xf5, 0xef, 0xc8, // 4:  vpxor ymm1, ymm1, ymm0
-    0x49,                   // 8:  dec ecx (32-bit encoding)
-    0x75, 0xf5,             // 9:  jne 0
-    0xc3,                   // 11: ret
+    0xc5,
+    0xfd,
+    0xd4,
+    0xc1, // 0:  vpaddq ymm0, ymm0, ymm1
+    0xc5,
+    0xf5,
+    0xef,
+    0xc8, // 4:  vpxor ymm1, ymm1, ymm0
+    0x49, // 8:  dec ecx (32-bit encoding)
+    0x75,
+    0xf5, // 9:  jne 0
+    0xc3, // 11: ret
   });
 
   std::array<int, 16> None;

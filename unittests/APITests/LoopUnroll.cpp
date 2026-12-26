@@ -156,7 +156,7 @@ struct LoopExecEnv {
   size_t TotalMemSize = 0;
   size_t CodeCursor = 0;
 
-  explicit LoopExecEnv(bool Is64BitMode = true, bool O0 = false, bool SupportsAPFLG = false)
+  explicit LoopExecEnv(bool Is64BitMode = true, bool O0 = false, bool SupportsAPFLG = false, bool EnableAVX = false)
     : Is64Bit(Is64BitMode)
     , DisableOpts(O0) {
     PageSize = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
@@ -181,6 +181,11 @@ struct LoopExecEnv {
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
     HostFeatures.SupportsAPFLG = SupportsAPFLG;
+    if (EnableAVX) {
+      HostFeatures.ProcessFeatures.SupportsAVX = true;
+      HostFeatures.ProcessFeatures.SupportsSVE128 = false;
+      HostFeatures.ProcessFeatures.SupportsSVE256 = false;
+    }
 
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
@@ -282,6 +287,70 @@ struct LoopExecEnv {
     const uint32_t Blocks = Res.IRView->GetHeader()->BlockCount;
     Thread->OpDispatcher->DelayedDisownBuffer();
     return Blocks;
+  }
+
+  // Returns the detected unroll factor (1 = not unrolled, 2 = 2x, 4 = 4x) by comparing the
+  // guest-opcode / architectural-GPR-write counts of the Unrolled and Epilogue self-loop blocks
+  // sharing GuestEntryOffset.
+  uint32_t GetIRUnrollFactor(const fextl::vector<uint8_t>& Bytes) {
+    using namespace FEXCore::IR;
+    const uint64_t RIP = StageCode(Bytes);
+    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, RIP, 256, false, false);
+    auto Res = Impl()->GenerateIR(Thread, RIP, false, 256);
+    REQUIRE(Res.IRView.has_value());
+    const auto& IR = *Res.IRView;
+
+    struct SelfLoopInfo {
+      uint32_t GuestEntryOffset = 0;
+      uint32_t GuestOpcodes = 0;
+      uint32_t GPRFixedWrites = 0;
+    };
+    fextl::vector<SelfLoopInfo> SelfLoops;
+    for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+      const auto* BlockOp = BlockHeader->C<IROp_CodeBlock>();
+      if (BlockOp->Last == BlockOp->Begin) {
+        continue;
+      }
+      auto LastIt = IR.at(BlockOp->Last);
+      --LastIt;
+      auto [TermNode, TermHeader] = LastIt();
+      if (TermHeader->Op != OP_CONDJUMP) {
+        continue;
+      }
+      const auto* CJ = TermHeader->C<IROp_CondJump>();
+      const bool TrueSelf = !CJ->TrueBlock.IsInvalid() && IR.GetNode(CJ->TrueBlock) == BlockNode;
+      const bool FalseSelf = !CJ->FalseBlock.IsInvalid() && IR.GetNode(CJ->FalseBlock) == BlockNode;
+      if (TrueSelf == FalseSelf) {
+        continue;
+      }
+      uint32_t GuestOps = 0;
+      uint32_t GPRWrites = 0;
+      for (auto [Node, Header] : IR.GetCode(BlockNode)) {
+        if (Header->Op == OP_GUESTOPCODE) {
+          ++GuestOps;
+        } else if (Header->Op != OP_LOADREGISTER && PhysicalRegister(Node).AsRegClass() == RegClass::GPRFixed) {
+          ++GPRWrites;
+        }
+      }
+      SelfLoops.push_back({BlockOp->GuestEntryOffset, GuestOps, GPRWrites});
+    }
+
+    uint32_t Factor = 1;
+    for (size_t i = 0; i + 1 < SelfLoops.size(); ++i) {
+      if (SelfLoops[i].GuestEntryOffset != 0 && SelfLoops[i].GuestEntryOffset == SelfLoops[i + 1].GuestEntryOffset) {
+        if (SelfLoops[i + 1].GuestOpcodes > 0 && SelfLoops[i].GuestOpcodes % SelfLoops[i + 1].GuestOpcodes == 0) {
+          Factor = SelfLoops[i].GuestOpcodes / SelfLoops[i + 1].GuestOpcodes;
+          break;
+        }
+        if (SelfLoops[i + 1].GPRFixedWrites > 0 && SelfLoops[i].GPRFixedWrites % SelfLoops[i + 1].GPRFixedWrites == 0) {
+          Factor = SelfLoops[i].GPRFixedWrites / SelfLoops[i + 1].GPRFixedWrites;
+          break;
+        }
+      }
+    }
+
+    Thread->OpDispatcher->DelayedDisownBuffer();
+    return Factor;
   }
 
   RegState Execute(uint64_t GuestRIP, const RegState& In) {
@@ -472,7 +541,71 @@ void CheckEquivalence(const RegState& Opt, const RegState& Base, bool Is64Bit) {
   CHECK((Opt.RBX & EFLAGS_ARITH_MASK) == (Base.RBX & EFLAGS_ARITH_MASK));
 }
 
-// Assemble-verified x86-64 snippets (all start with 0xF8 `clc` as preheader).
+// Parametric x86 loop builders (assemble-verified with nasm).
+// Jcc opcodes: 0x72=jb(ULT), 0x73=jae(UGE), 0x75=jne(NEQ), 0x76=jbe(ULE),
+//              0x77=ja(UGT), 0x7C=jl(SLT), 0x7D=jge(SGE), 0x7E=jle(SLE), 0x7F=jg(SGT).
+fextl::vector<uint8_t> MakeRegBoundLoop64(bool IsCountUp, uint8_t Step, uint8_t JccOp) {
+  const uint8_t ModRM = IsCountUp ? 0xC1 : 0xE9; // add rcx, imm8 vs sub rcx, imm8
+  return {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, ModRM, Step, 0x48, 0x39, 0xD1, JccOp, 0xF4, 0x9C, 0x5B, 0xC3};
+}
+
+fextl::vector<uint8_t> MakeConstBoundLoop64(bool IsCountUp, uint8_t Step, int32_t Bound, uint8_t JccOp) {
+  const uint8_t ModRM = IsCountUp ? 0xC1 : 0xE9;
+  const uint32_t U = static_cast<uint32_t>(Bound);
+  return {0xF8,
+          0x48,
+          0x01,
+          0xC8,
+          0x48,
+          0x83,
+          ModRM,
+          Step,
+          0x48,
+          0x81,
+          0xF9,
+          static_cast<uint8_t>(U & 0xFF),
+          static_cast<uint8_t>((U >> 8) & 0xFF),
+          static_cast<uint8_t>((U >> 16) & 0xFF),
+          static_cast<uint8_t>((U >> 24) & 0xFF),
+          JccOp,
+          0xF0,
+          0x9C,
+          0x5B,
+          0xC3};
+}
+
+fextl::vector<uint8_t> MakeRegBoundLoop32(bool IsCountUp, uint8_t Step, uint8_t JccOp) {
+  const uint8_t ModRM = IsCountUp ? 0xC1 : 0xE9;
+  return {0xF8, 0x01, 0xC8, 0x83, ModRM, Step, 0x39, 0xD1, JccOp, 0xF7, 0x9C, 0x5B, 0xC3};
+}
+
+fextl::vector<uint8_t> MakeConstBoundLoop32(bool IsCountUp, uint8_t Step, int32_t Bound, uint8_t JccOp) {
+  const uint8_t ModRM = IsCountUp ? 0xC1 : 0xE9;
+  const uint32_t U = static_cast<uint32_t>(Bound);
+  return {0xF8,
+          0x01,
+          0xC8,
+          0x83,
+          ModRM,
+          Step,
+          0x81,
+          0xF9,
+          static_cast<uint8_t>(U & 0xFF),
+          static_cast<uint8_t>((U >> 8) & 0xFF),
+          static_cast<uint8_t>((U >> 16) & 0xFF),
+          static_cast<uint8_t>((U >> 24) & 0xFF),
+          JccOp,
+          0xF3,
+          0x9C,
+          0x5B,
+          0xC3};
+}
+
+// Preheader-guarded 0-trip-safe `for (rcx; rcx < rdx; rcx += 1)` loop.
+const fextl::vector<uint8_t> X64_GUARDED_FOR {0xF8, 0x48, 0x39, 0xD1, 0x73, 0x0C, 0x48, 0x01, 0xC8, 0x48, 0x83,
+                                              0xC1, 0x01, 0x48, 0x39, 0xD1, 0x72, 0xF4, 0x9C, 0x5B, 0xC3};
+
+// Assemble-verified x86-64 snippets (all start with a preheader op so the loop is not block 0).
 const fextl::vector<uint8_t> X64_DEC_JNZ {0xF8, 0x48, 0x03, 0x07, 0x48, 0x83, 0xC7, 0x08, 0x48, 0xFF, 0xC9, 0x75, 0xF4, 0x9C, 0x5B, 0xC3};
 const fextl::vector<uint8_t> X64_DEC_PRESERVE_CF {0xF8, 0x4C, 0x8B, 0x07, 0x4A, 0x8D, 0x04, 0x00, 0x48, 0x8D,
                                                   0x7F, 0x08, 0x48, 0xFF, 0xC9, 0x75, 0xF0, 0x9C, 0x5B, 0xC3};
@@ -487,16 +620,6 @@ const fextl::vector<uint8_t> X64_DEC2_LIVE_EXIT {0xF8, 0x48, 0x03, 0x07, 0x48, 0
                                                  0xC7, 0x10, 0x48, 0xFF, 0xC9, 0x75, 0xF0, 0x9C, 0x5B, 0xC3};
 const fextl::vector<uint8_t> X64_DEC2_KILL_EXIT {0xF8, 0x48, 0x03, 0x07, 0x48, 0x33, 0x57, 0x08, 0x48, 0x83, 0xC7, 0x10,
                                                  0x48, 0xFF, 0xC9, 0x75, 0xF0, 0x48, 0x31, 0xD0, 0x9C, 0x5B, 0xC3};
-const fextl::vector<uint8_t> X64_CPO2 {0xF8, 0x48, 0x03, 0x04, 0x0F, 0x48, 0x83, 0xC1, 0x08, 0x48, 0x81,
-                                       0xF9, 0x00, 0x40, 0x00, 0x00, 0x72, 0xEF, 0x9C, 0x5B, 0xC3};
-const fextl::vector<uint8_t> X64_CNP2 {0xF8, 0x48, 0x03, 0x04, 0x0F, 0x48, 0x83, 0xC1, 0x08, 0x48, 0x81,
-                                       0xF9, 0x80, 0x3E, 0x00, 0x00, 0x72, 0xEF, 0x9C, 0x5B, 0xC3};
-const fextl::vector<uint8_t> X64_CSM {0xF8, 0x48, 0x03, 0x04, 0xCF, 0x48, 0x83, 0xC1, 0x01, 0x48, 0x81,
-                                      0xF9, 0x00, 0x08, 0x00, 0x00, 0x72, 0xEF, 0x9C, 0x5B, 0xC3};
-const fextl::vector<uint8_t> X64_JB2 {0xF8, 0x48, 0x03, 0x04, 0xCF, 0x48, 0x33, 0x74, 0xCF, 0x08, 0x48,
-                                      0x83, 0xC1, 0x02, 0x48, 0x39, 0xD1, 0x72, 0xEE, 0x9C, 0x5B, 0xC3};
-const fextl::vector<uint8_t> X64_LICM_INC_CMP_JNE {0xF8, 0xF3, 0x0F, 0x10, 0x04, 0x8E, 0xF3, 0x0F, 0x58, 0xC1, 0xF3, 0x0F,
-                                                   0x11, 0x04, 0x8F, 0x48, 0xFF, 0xC1, 0x48, 0x39, 0xD1, 0x75, 0xEA, 0xC3};
 const fextl::vector<uint8_t> X64_ADD1_CMP_JB {0xF8, 0x48, 0x03, 0x04, 0xCF, 0x48, 0x83, 0xC1, 0x01,
                                               0x48, 0x39, 0xD1, 0x72, 0xF3, 0x9C, 0x5B, 0xC3};
 const fextl::vector<uint8_t> X64_SUB1_CMP_JA {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xE9, 0x01,
@@ -504,16 +627,57 @@ const fextl::vector<uint8_t> X64_SUB1_CMP_JA {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83
 const fextl::vector<uint8_t> X64_ADC_DEC_JNZ {0xF8, 0x48, 0x13, 0x07, 0x48, 0x83, 0xC7, 0x08,
                                               0x48, 0xFF, 0xC9, 0x75, 0xF4, 0x9C, 0x5B, 0xC3};
 
+// Tiny real-world FP/SIMD/AVX/LEA/stride/idiom 4x loops (assemble-verified with nasm).
+const fextl::vector<uint8_t> X64_FP_SUM {0x0F, 0x57, 0xC0, 0xF3, 0x0F, 0x58, 0x07, 0x48, 0x83, 0xC7, 0x04, 0x48,
+                                         0x39, 0xF7, 0x72, 0xF3, 0x66, 0x0F, 0x7E, 0xC0, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_DOT_PRODUCT {0x0F, 0x57, 0xC0, 0xF3, 0x0F, 0x10, 0x0C, 0x8F, 0xF3, 0x0F, 0x59,
+                                              0x0C, 0x8E, 0xF3, 0x0F, 0x58, 0xC1, 0x48, 0xFF, 0xC1, 0x48, 0x39,
+                                              0xD1, 0x72, 0xEA, 0x66, 0x0F, 0x7E, 0xC0, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_SIMD_SCALE {0xF3, 0x0F, 0x10, 0x08, 0x0F, 0xC6, 0xC9, 0x00, 0x0F, 0x10, 0x06, 0x0F, 0x59,
+                                             0xC1, 0x0F, 0x11, 0x07, 0x48, 0x83, 0xC6, 0x10, 0x48, 0x83, 0xC7, 0x10, 0x48,
+                                             0x39, 0xD6, 0x72, 0xEA, 0x66, 0x0F, 0x7E, 0xC0, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_PTR_STRIDE16_JB {0x0F, 0x57, 0xC0, 0x0F, 0x58, 0x06, 0x48, 0x83, 0xC6, 0x10, 0x48,
+                                                  0x39, 0xFE, 0x72, 0xF4, 0x66, 0x0F, 0x7E, 0xC0, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_PTR_STRIDE16_JNE {0x0F, 0x57, 0xC0, 0x0F, 0x58, 0x06, 0x48, 0x83, 0xC6, 0x10, 0x48,
+                                                   0x39, 0xFE, 0x75, 0xF4, 0x66, 0x0F, 0x7E, 0xC0, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_AVX_FMA_DOT {0xC5, 0xF8, 0x57, 0xC0, 0xC5, 0xFC, 0x10, 0x0C, 0x0F, 0xC4, 0xE2, 0x75, 0xB8, 0x04,
+                                              0x0E, 0x48, 0x83, 0xC1, 0x20, 0x48, 0x39, 0xD1, 0x72, 0xEC, 0xC4, 0xE3, 0x7D, 0x19,
+                                              0xC1, 0x01, 0xC5, 0xF8, 0x58, 0xC1, 0xC5, 0xF9, 0x7E, 0xC0, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_LEA64_CMP_JB {0xF8, 0x48, 0x03, 0x04, 0xCF, 0x48, 0x8D, 0x49, 0x01,
+                                               0x48, 0x39, 0xD1, 0x72, 0xF3, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_LEA32_CMP_JB {0xF8, 0x01, 0xC8, 0x8D, 0x49, 0x01, 0x39, 0xD1, 0x72, 0xF7, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_LEA_PTR_JNE {0xF8, 0x48, 0x03, 0x07, 0x48, 0x8D, 0x7F, 0x08,
+                                              0x48, 0x39, 0xF7, 0x75, 0xF4, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_ADD_NEG1_JNZ {0xF8, 0x48, 0x03, 0x07, 0x48, 0x83, 0xC7, 0x08, 0x48,
+                                               0x83, 0xC1, 0xFF, 0x75, 0xF3, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_SUB2_JA {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xE9, 0x02, 0x77, 0xF7, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_SUB2_JAE {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xE9, 0x02, 0x73, 0xF7, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_SUB2_JG {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xE9, 0x02, 0x7F, 0xF7, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_SUB2_JGE {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xE9, 0x02, 0x7D, 0xF7, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_SUB1_JNS {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xE9, 0x01, 0x79, 0xF7, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_DEC_JNS {0xF8, 0x48, 0x03, 0x07, 0x48, 0x83, 0xC7, 0x08, 0x48, 0xFF, 0xC9, 0x79, 0xF4, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_ADD1_JS {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xC1, 0x01, 0x78, 0xF7, 0x9C, 0x5B, 0xC3};
+
+// Medium 2x loop (9 guest ops, ~65 raw ops, live dec rmif fixup) and tiny constant-bound 4x->2x fallback.
+const fextl::vector<uint8_t> X64_MEDIUM_2X_DEC {0xF8, 0x48, 0x03, 0x07, 0x48, 0x33, 0x57, 0x08, 0x48, 0x03, 0x47, 0x10,
+                                                0x48, 0x33, 0x57, 0x18, 0x48, 0x03, 0x47, 0x20, 0x48, 0x33, 0x57, 0x28,
+                                                0x48, 0x83, 0xC7, 0x08, 0x48, 0xFF, 0xC9, 0x75, 0xE0, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_TINY_BOUND3_FALLBACK2X {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xC1, 0x01, 0x48,
+                                                         0x83, 0xF9, 0x03, 0x72, 0xF3, 0x9C, 0x5B, 0xC3};
+
 // Faulting loop: xor eax, eax (2B); .L: add rax, [rdi] (offset 2); add rdi, 8; dec rcx; jnz .L; ret
 const fextl::vector<uint8_t> X64_FAULT_LOOP {0x31, 0xC0, 0x48, 0x03, 0x07, 0x48, 0x83, 0xC7, 0x08, 0x48, 0xFF, 0xC9, 0x75, 0xF4, 0xC3};
 constexpr uint64_t X64_FAULT_LOAD_OFFSET = 2;
 
-// Negative filter snippets.
+// Negative safety filter snippets.
 const fextl::vector<uint8_t> X64_LOCK_ATOMIC {0xF8, 0xF0, 0x48, 0x83, 0x07, 0x01, 0x48, 0xFF, 0xC9, 0x75, 0xF6, 0xC3};
-const fextl::vector<uint8_t> X64_STEP2_JNE {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xC1, 0x02, 0x48, 0x39, 0xD1, 0x75, 0xF4, 0xC3};
 const fextl::vector<uint8_t> X64_MOD_BOUND {0xF8, 0x48, 0x01, 0xC8, 0x48, 0x83, 0xEA, 0x01, 0x48,
                                             0x83, 0xC1, 0x01, 0x48, 0x39, 0xD1, 0x72, 0xF0, 0xC3};
 const fextl::vector<uint8_t> X64_ENTRY_SELF {0x48, 0xFF, 0xC9, 0x75, 0xFB, 0xC3};
+const fextl::vector<uint8_t> X64_DEC_JA_REJECT {0xF8, 0x48, 0x03, 0x07, 0x48, 0x83, 0xC7, 0x08,
+                                                0x48, 0xFF, 0xC9, 0x77, 0xF4, 0x9C, 0x5B, 0xC3};
+const fextl::vector<uint8_t> X64_ADD_NEG1_JA_REJECT {0xF8, 0x48, 0x03, 0x07, 0x48, 0x83, 0xC7, 0x08, 0x48,
+                                                     0x83, 0xC1, 0xFF, 0x77, 0xF3, 0x9C, 0x5B, 0xC3};
 const fextl::vector<uint8_t> X64_BIG_BODY_18OPS {
   0xF8, 0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0,
   0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xC0, 0x48,
@@ -527,13 +691,13 @@ const fextl::vector<uint8_t> X32_ADD1_JNZ {0xF8, 0x03, 0x04, 0x8F, 0x83, 0xC1, 0
 const fextl::vector<uint8_t> X32_ADD1_CMP_JB {0xF8, 0x03, 0x04, 0x8F, 0x83, 0xC1, 0x01, 0x39, 0xD1, 0x72, 0xF6, 0x9C, 0x5B, 0xC3};
 const fextl::vector<uint8_t> X32_ADC_DEC_JNZ {0xF8, 0x13, 0x07, 0x83, 0xC7, 0x04, 0x49, 0x75, 0xF8, 0x9C, 0x5B, 0xC3};
 
-constexpr std::array<uint64_t, 8> TripCounts {1, 2, 3, 4, 5, 16, 17, 100};
+constexpr std::array<uint64_t, 16> ExhaustiveTripCounts {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64};
+constexpr std::array<uint64_t, 17> ExhaustiveTripCountsWithZero {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64};
 } // namespace
 
-TEST_CASE("LoopUnroll E2E - x86-64 counted loops match O0 registers and EFLAGS") {
-  auto RunPair = [](const fextl::vector<uint8_t>& Code, const fextl::vector<RegState>& Cases, bool ExpectUnrolled = true,
+TEST_CASE("LoopUnroll E2E - x86-64 4x tiny loops, 2x medium loops, and idioms match O0") {
+  auto RunPair = [](const fextl::vector<uint8_t>& Code, const fextl::vector<RegState>& Cases, uint32_t ExpectedFactor = 4,
                     bool SupportsAPFLG = false) {
-    uint32_t BaseBlocks = 0;
     fextl::vector<RegState> BaseResults;
     {
       LoopExecEnv BaseEnv(/*Is64Bit=*/true, /*O0=*/true, SupportsAPFLG);
@@ -541,7 +705,6 @@ TEST_CASE("LoopUnroll E2E - x86-64 counted loops match O0 registers and EFLAGS")
       for (size_t i = 0; i < 256; ++i) {
         Arr[i] = (i % 3 == 0) ? 0xFFFF'FFFF'FFFF'FFFFULL : (0x1000'0000'0000'0001ULL * (i + 1));
       }
-      BaseBlocks = BaseEnv.GetIRBlockCount(Code);
       const uint64_t RIP = BaseEnv.StageCode(Code);
       for (auto In : Cases) {
         if (In.RDI == 1) {
@@ -551,6 +714,8 @@ TEST_CASE("LoopUnroll E2E - x86-64 counted loops match O0 registers and EFLAGS")
         }
         if (In.RSI == 1) {
           In.RSI = reinterpret_cast<uint64_t>(Arr);
+        } else if (In.RSI >= 0x10000 && In.RSI < 0x20000) {
+          In.RSI = reinterpret_cast<uint64_t>(Arr) + (In.RSI - 0x10000);
         }
         BaseResults.push_back(BaseEnv.Execute(RIP, In));
       }
@@ -561,12 +726,7 @@ TEST_CASE("LoopUnroll E2E - x86-64 counted loops match O0 registers and EFLAGS")
       for (size_t i = 0; i < 256; ++i) {
         Arr[i] = (i % 3 == 0) ? 0xFFFF'FFFF'FFFF'FFFFULL : (0x1000'0000'0000'0001ULL * (i + 1));
       }
-      const uint32_t OptBlocks = OptEnv.GetIRBlockCount(Code);
-      if (ExpectUnrolled) {
-        REQUIRE(OptBlocks == BaseBlocks + 2);
-      } else {
-        REQUIRE(OptBlocks == BaseBlocks);
-      }
+      REQUIRE(OptEnv.GetIRUnrollFactor(Code) == ExpectedFactor);
       const uint64_t RIP = OptEnv.StageCode(Code);
       for (size_t i = 0; i < Cases.size(); ++i) {
         auto In = Cases[i];
@@ -577,6 +737,8 @@ TEST_CASE("LoopUnroll E2E - x86-64 counted loops match O0 registers and EFLAGS")
         }
         if (In.RSI == 1) {
           In.RSI = reinterpret_cast<uint64_t>(Arr);
+        } else if (In.RSI >= 0x10000 && In.RSI < 0x20000) {
+          In.RSI = reinterpret_cast<uint64_t>(Arr) + (In.RSI - 0x10000);
         }
         const auto OptOut = OptEnv.Execute(RIP, In);
         CheckEquivalence(OptOut, BaseResults[i], /*Is64Bit=*/true);
@@ -584,84 +746,492 @@ TEST_CASE("LoopUnroll E2E - x86-64 counted loops match O0 registers and EFLAGS")
     }
   };
 
-  SECTION("dec rcx; jnz (64-bit) with CF=0 and CF=1") {
+  SECTION("dec/sub/inc/add rcx; jnz (64-bit and 32-bit IV) unroll 4x") {
     fextl::vector<RegState> Cases;
-    for (uint64_t N : TripCounts) {
+    for (uint64_t N : ExhaustiveTripCounts) {
       Cases.push_back({.RAX = 7, .RCX = N, .RDI = 1});
     }
-    RunPair(WithInitialCF(X64_DEC_JNZ, false), Cases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/false);
-    RunPair(WithInitialCF(X64_DEC_JNZ, true), Cases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/false);
-    RunPair(WithInitialCF(X64_DEC_JNZ, true), Cases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/true);
-  }
+    RunPair(WithInitialCF(X64_DEC_JNZ, false), Cases, 4, false);
+    RunPair(WithInitialCF(X64_DEC_JNZ, true), Cases, 4, false);
+    RunPair(WithInitialCF(X64_DEC_JNZ, true), Cases, 4, true);
+    RunPair(X64_SUB1_JNZ, Cases, 4, false);
+    RunPair(X64_SUB1_JNZ, Cases, 4, true);
+    RunPair(X64_ADD_NEG1_JNZ, Cases, 4, false);
+    RunPair(X64_ADD_NEG1_JNZ, Cases, 4, true);
 
-  SECTION("dec ecx; jnz (32-bit IV in 64-bit mode with non-zero upper 32 bits)") {
-    fextl::vector<RegState> Cases;
-    for (uint64_t N : TripCounts) {
-      Cases.push_back({.RAX = 0, .RCX = 0xDEAD'BEEF'0000'0000ULL | N, .RDI = 1});
+    fextl::vector<RegState> Cases32;
+    for (uint64_t N : ExhaustiveTripCounts) {
+      Cases32.push_back({.RAX = 0, .RCX = 0xDEAD'BEEF'0000'0000ULL | N, .RDI = 1});
     }
-    RunPair(X64_DEC32_JNZ, Cases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/false);
-    RunPair(X64_DEC32_JNZ, Cases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/true);
-  }
+    RunPair(X64_DEC32_JNZ, Cases32, 4, false);
+    RunPair(X64_DEC32_JNZ, Cases32, 4, true);
 
-  SECTION("inc rcx; jnz unrolls while single-exit add rcx, 1; jnz stays compact (SinkCarryInvert)") {
-    fextl::vector<RegState> Cases;
-    for (uint64_t N : TripCounts) {
-      Cases.push_back({.RAX = 0, .RCX = static_cast<uint64_t>(-static_cast<int64_t>(N)), .RDI = 2});
+    fextl::vector<RegState> NegUpCases;
+    for (uint64_t N : ExhaustiveTripCounts) {
+      NegUpCases.push_back({.RAX = 0, .RCX = static_cast<uint64_t>(-static_cast<int64_t>(N)), .RDI = 2});
     }
-    RunPair(X64_INC_JNZ, Cases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/false);
-    RunPair(X64_INC_JNZ, Cases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/true);
-    RunPair(X64_ADD1_JNZ, Cases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/false);
-    RunPair(X64_ADD1_JNZ, Cases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/true);
+    RunPair(X64_INC_JNZ, NegUpCases, 4, false);
+    RunPair(X64_INC_JNZ, NegUpCases, 4, true);
+    RunPair(X64_ADD1_JNZ, NegUpCases, 4, false);
+    RunPair(X64_ADD1_JNZ, NegUpCases, 4, true);
   }
 
-  SECTION("mcpy dec rcx; jnz and 2-accumulator dec rcx; jnz with live exit flags") {
+  SECTION("mcpy, 2-accumulator dec, lea64/lea32/lea-ptr, cmp+jb/ja unroll 4x") {
     fextl::vector<RegState> CopyCases;
-    for (uint64_t N : TripCounts) {
+    for (uint64_t N : ExhaustiveTripCounts) {
       CopyCases.push_back({.RCX = N, .RDI = 2, .RSI = 1});
     }
-    RunPair(X64_MCPY_DEC_JNZ, CopyCases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/false);
-    RunPair(X64_MCPY_DEC_JNZ, CopyCases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/true);
+    RunPair(X64_MCPY_DEC_JNZ, CopyCases, 4, false);
+    RunPair(X64_MCPY_DEC_JNZ, CopyCases, 4, true);
 
     fextl::vector<RegState> Dec2Cases;
-    for (uint64_t N : TripCounts) {
+    for (uint64_t N : ExhaustiveTripCounts) {
       Dec2Cases.push_back({.RAX = 3, .RCX = N, .RDX = 11, .RDI = 1});
     }
-    RunPair(X64_DEC2_LIVE_EXIT, Dec2Cases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/false);
-    RunPair(X64_DEC2_LIVE_EXIT, Dec2Cases, /*ExpectUnrolled=*/true, /*SupportsAPFLG=*/true);
-  }
+    RunPair(X64_DEC2_LIVE_EXIT, Dec2Cases, 4, false);
+    RunPair(X64_DEC2_LIVE_EXIT, Dec2Cases, 4, true);
+    RunPair(X64_DEC2_KILL_EXIT, Dec2Cases, 4, false);
+    RunPair(X64_DEC2_KILL_EXIT, Dec2Cases, 4, true);
 
-  SECTION("Flag-preserving, already-fused relational, and flag-killing-exit loops stay untouched and match O0") {
-    fextl::vector<RegState> DecCases;
-    for (uint64_t N : TripCounts) {
-      DecCases.push_back({.RAX = 0x1234, .RCX = N, .RDX = 11, .RDI = 1});
+    fextl::vector<RegState> UpCases;
+    for (uint64_t N : ExhaustiveTripCounts) {
+      UpCases.push_back({.RAX = 0, .RCX = 0, .RDX = N, .RDI = 1});
     }
-    RunPair(WithInitialCF(X64_DEC_PRESERVE_CF, true), DecCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/false);
-    RunPair(WithInitialCF(X64_DEC_PRESERVE_CF, true), DecCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/true);
-    RunPair(WithInitialCF(X64_ADC_DEC_JNZ, true), DecCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/false);
-    RunPair(WithInitialCF(X64_ADC_DEC_JNZ, true), DecCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/true);
-    RunPair(X64_SUB1_JNZ, DecCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/false);
-    RunPair(X64_SUB1_JNZ, DecCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/true);
-    RunPair(X64_DEC2_KILL_EXIT, DecCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/false);
-    RunPair(X64_DEC2_KILL_EXIT, DecCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/true);
+    RunPair(X64_ADD1_CMP_JB, UpCases, 4, false);
+    RunPair(X64_ADD1_CMP_JB, UpCases, 4, true);
+    RunPair(X64_LEA64_CMP_JB, UpCases, 4, false);
+    RunPair(X64_LEA64_CMP_JB, UpCases, 4, true);
 
-    fextl::vector<RegState> JbCases;
-    for (uint64_t N : {2ULL, 4ULL, 6ULL, 16ULL, 100ULL}) {
-      JbCases.push_back({.RAX = 0, .RCX = 0, .RDX = N, .RDI = 1});
+    fextl::vector<RegState> Lea32Cases;
+    for (uint64_t N : ExhaustiveTripCounts) {
+      Lea32Cases.push_back({.RAX = 0, .RCX = 0x1234'5678'0000'0000ULL, .RDX = 0xABCD'0000'0000'0000ULL | N, .RDI = 1});
     }
-    RunPair(X64_ADD1_CMP_JB, JbCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/true);
-    RunPair(X64_JB2, JbCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/true);
+    RunPair(X64_LEA32_CMP_JB, Lea32Cases, 4, false);
+    RunPair(X64_LEA32_CMP_JB, Lea32Cases, 4, true);
+
+    fextl::vector<RegState> LeaPtrCases;
+    for (uint64_t N : ExhaustiveTripCounts) {
+      LeaPtrCases.push_back({.RAX = 0, .RDI = 1, .RSI = 0x10000 + N * 8});
+    }
+    RunPair(X64_LEA_PTR_JNE, LeaPtrCases, 4, false);
+    RunPair(X64_LEA_PTR_JNE, LeaPtrCases, 4, true);
 
     fextl::vector<RegState> JaCases;
-    for (uint64_t N : TripCounts) {
+    for (uint64_t N : ExhaustiveTripCounts) {
       JaCases.push_back({.RAX = 0, .RCX = N + 10, .RDX = 10});
     }
-    RunPair(X64_SUB1_CMP_JA, JaCases, /*ExpectUnrolled=*/false, /*SupportsAPFLG=*/true);
+    RunPair(X64_SUB1_CMP_JA, JaCases, 4, false);
+    RunPair(X64_SUB1_CMP_JA, JaCases, 4, true);
+  }
+
+  SECTION("Direct sub/dec/add + ja/jae/jg/jge/jns/js idioms unroll 4x and match O0") {
+    fextl::vector<RegState> Sub2Cases;
+    for (uint64_t N : ExhaustiveTripCountsWithZero) {
+      Sub2Cases.push_back({.RAX = 0, .RCX = N});
+    }
+    RunPair(X64_SUB2_JA, Sub2Cases, 4, false);
+    RunPair(X64_SUB2_JA, Sub2Cases, 4, true);
+    RunPair(X64_SUB2_JAE, Sub2Cases, 4, false);
+    RunPair(X64_SUB2_JAE, Sub2Cases, 4, true);
+    RunPair(X64_SUB2_JG, Sub2Cases, 4, false);
+    RunPair(X64_SUB2_JG, Sub2Cases, 4, true);
+    RunPair(X64_SUB2_JGE, Sub2Cases, 4, false);
+    RunPair(X64_SUB2_JGE, Sub2Cases, 4, true);
+    RunPair(X64_SUB1_JNS, Sub2Cases, 4, false);
+    RunPair(X64_SUB1_JNS, Sub2Cases, 4, true);
+
+    fextl::vector<RegState> DecJnsCases;
+    for (uint64_t N : ExhaustiveTripCountsWithZero) {
+      DecJnsCases.push_back({.RAX = 0, .RCX = N, .RDI = 1});
+    }
+    RunPair(X64_DEC_JNS, DecJnsCases, 4, false);
+    RunPair(X64_DEC_JNS, DecJnsCases, 4, true);
+
+    fextl::vector<RegState> AddJsCases;
+    for (uint64_t N : ExhaustiveTripCountsWithZero) {
+      AddJsCases.push_back({.RAX = 0, .RCX = static_cast<uint64_t>(-static_cast<int64_t>(N))});
+    }
+    RunPair(X64_ADD1_JS, AddJsCases, 4, false);
+    RunPair(X64_ADD1_JS, AddJsCases, 4, true);
+  }
+
+  SECTION("Medium loop (17..40 ops) and tiny Bound=3 fallback unroll 2x and match O0") {
+    fextl::vector<RegState> MedCases;
+    for (uint64_t N : ExhaustiveTripCounts) {
+      MedCases.push_back({.RAX = 5, .RCX = N, .RDX = 13, .RDI = 1});
+    }
+    RunPair(X64_MEDIUM_2X_DEC, MedCases, 2, false);
+    RunPair(X64_MEDIUM_2X_DEC, MedCases, 2, true);
+
+    fextl::vector<RegState> FallCases;
+    for (uint64_t Start : {0ULL, 1ULL, 2ULL, 3ULL, 4ULL}) {
+      FallCases.push_back({.RAX = 0, .RCX = Start});
+    }
+    RunPair(X64_TINY_BOUND3_FALLBACK2X, FallCases, 2, false);
+    RunPair(X64_TINY_BOUND3_FALLBACK2X, FallCases, 2, true);
+  }
+
+  SECTION("Flag-preserving, adc carry-chain, and unsafe CF-polarity idioms stay 1x and match O0") {
+    fextl::vector<RegState> DecCases;
+    for (uint64_t N : ExhaustiveTripCounts) {
+      DecCases.push_back({.RAX = 0x1234, .RCX = N, .RDX = 11, .RDI = 1});
+    }
+    RunPair(WithInitialCF(X64_DEC_PRESERVE_CF, true), DecCases, 1, false);
+    RunPair(WithInitialCF(X64_DEC_PRESERVE_CF, true), DecCases, 1, true);
+    RunPair(WithInitialCF(X64_ADC_DEC_JNZ, true), DecCases, 1, false);
+    RunPair(WithInitialCF(X64_ADC_DEC_JNZ, true), DecCases, 1, true);
+    RunPair(WithInitialCF(X64_DEC_JA_REJECT, false), DecCases, 1, false);
+    RunPair(WithInitialCF(X64_DEC_JA_REJECT, true), DecCases, 1, false);
+    RunPair(X64_ADD_NEG1_JA_REJECT, DecCases, 1, false);
+    RunPair(X64_ADD_NEG1_JA_REJECT, DecCases, 1, true);
+  }
+}
+
+TEST_CASE("LoopUnroll E2E - FP sum, dot product, SIMD scale, AVX FMA, and pointer-stride 16 unroll 4x") {
+  auto RunFloatLoop = [](const fextl::vector<uint8_t>& Code, auto MakeCase, uint32_t ExpectedFactor = 4, bool VerifyDst = false,
+                         bool EnableAVX = false) {
+    fextl::vector<RegState> BaseResults;
+    fextl::vector<float> BaseDst;
+    {
+      LoopExecEnv BaseEnv(/*Is64Bit=*/true, /*O0=*/true, /*SupportsAPFLG=*/false, EnableAVX);
+      auto* Arr = reinterpret_cast<float*>(BaseEnv.ArrayPage());
+      for (size_t i = 0; i < 1024; ++i) {
+        Arr[i] = static_cast<float>((static_cast<int>(i % 29) - 14)) * 0.25f + 0.125f;
+      }
+      const uint64_t RIP = BaseEnv.StageCode(Code);
+      for (uint64_t N : ExhaustiveTripCounts) {
+        const RegState In = MakeCase(Arr, N);
+        BaseResults.push_back(BaseEnv.Execute(RIP, In));
+      }
+      if (VerifyDst) {
+        BaseDst.assign(Arr + 512, Arr + 512 + 256);
+      }
+    }
+    {
+      LoopExecEnv OptEnv(/*Is64Bit=*/true, /*O0=*/false, /*SupportsAPFLG=*/false, EnableAVX);
+      auto* Arr = reinterpret_cast<float*>(OptEnv.ArrayPage());
+      for (size_t i = 0; i < 1024; ++i) {
+        Arr[i] = static_cast<float>((static_cast<int>(i % 29) - 14)) * 0.25f + 0.125f;
+      }
+      REQUIRE(OptEnv.GetIRUnrollFactor(Code) == ExpectedFactor);
+      const uint64_t RIP = OptEnv.StageCode(Code);
+      for (size_t i = 0; i < ExhaustiveTripCounts.size(); ++i) {
+        const RegState In = MakeCase(Arr, ExhaustiveTripCounts[i]);
+        const auto OptOut = OptEnv.Execute(RIP, In);
+        CheckEquivalence(OptOut, BaseResults[i], /*Is64Bit=*/true);
+      }
+      if (VerifyDst) {
+        for (size_t i = 0; i < 256; ++i) {
+          CHECK(std::memcmp(&Arr[512 + i], &BaseDst[i], sizeof(float)) == 0);
+        }
+      }
+    }
+  };
+
+  SECTION("FP sum (addss; add rdi, 4; cmp rdi, rsi; jb)") {
+    RunFloatLoop(X64_FP_SUM, [](float* Arr, uint64_t N) {
+      return RegState {.RDI = reinterpret_cast<uint64_t>(Arr), .RSI = reinterpret_cast<uint64_t>(Arr + N)};
+    });
+  }
+
+  SECTION("FP dot product (movss; mulss; addss; inc rcx; cmp rcx, rdx; jb)") {
+    RunFloatLoop(X64_DOT_PRODUCT, [](float* Arr, uint64_t N) {
+      return RegState {.RCX = 0, .RDX = N, .RDI = reinterpret_cast<uint64_t>(Arr), .RSI = reinterpret_cast<uint64_t>(Arr + 128)};
+    });
+  }
+
+  SECTION("SIMD array scale (movups; mulps; movups; add rsi/rdi, 16; cmp rsi, rdx; jb)") {
+    RunFloatLoop(
+      X64_SIMD_SCALE,
+      [](float* Arr, uint64_t N) {
+        return RegState {
+          .RAX = reinterpret_cast<uint64_t>(Arr + 1000),
+          .RDX = reinterpret_cast<uint64_t>(Arr) + N * 16,
+          .RDI = reinterpret_cast<uint64_t>(Arr + 512),
+          .RSI = reinterpret_cast<uint64_t>(Arr),
+        };
+      },
+      /*ExpectedFactor=*/4, /*VerifyDst=*/true);
+  }
+
+  SECTION("Pointer-stride 16 (addps; add rsi, 16; cmp rsi, rdi; jb and jne)") {
+    auto MakePtr16 = [](float* Arr, uint64_t N) {
+      return RegState {.RDI = reinterpret_cast<uint64_t>(Arr) + N * 16, .RSI = reinterpret_cast<uint64_t>(Arr)};
+    };
+    RunFloatLoop(X64_PTR_STRIDE16_JB, MakePtr16);
+    RunFloatLoop(X64_PTR_STRIDE16_JNE, MakePtr16);
+  }
+
+  SECTION("AVX 256-bit FMA dot product (vmovups ymm; vfmadd231ps ymm; add rcx, 32; cmp rcx, rdx; jb)") {
+    RunFloatLoop(
+      X64_AVX_FMA_DOT,
+      [](float* Arr, uint64_t N) {
+        return RegState {
+          .RCX = 0,
+          .RDX = N * 32,
+          .RDI = reinterpret_cast<uint64_t>(Arr),
+          .RSI = reinterpret_cast<uint64_t>(Arr + 512),
+        };
+      },
+      /*ExpectedFactor=*/4, /*VerifyDst=*/false, /*EnableAVX=*/true);
+  }
+}
+
+TEST_CASE("LoopUnroll E2E - exhaustive trip-count, condition, boundary, and wraparound NEQ oracle") {
+  auto RunOracleBatch = [](bool Is64Bit, const fextl::vector<uint8_t>& Code, const fextl::vector<RegState>& Cases,
+                           uint32_t ExpectedFactor = 4, bool SupportsAPFLG = false) {
+    fextl::vector<RegState> BaseResults;
+    {
+      LoopExecEnv BaseEnv(Is64Bit, /*O0=*/true, SupportsAPFLG);
+      const uint64_t RIP = BaseEnv.StageCode(Code);
+      for (const auto& In : Cases) {
+        BaseResults.push_back(BaseEnv.Execute(RIP, In));
+      }
+    }
+    {
+      LoopExecEnv OptEnv(Is64Bit, /*O0=*/false, SupportsAPFLG);
+      REQUIRE(OptEnv.GetIRUnrollFactor(Code) == ExpectedFactor);
+      const uint64_t RIP = OptEnv.StageCode(Code);
+      for (size_t i = 0; i < Cases.size(); ++i) {
+        const auto OptOut = OptEnv.Execute(RIP, Cases[i]);
+        CheckEquivalence(OptOut, BaseResults[i], Is64Bit);
+      }
+    }
+  };
+
+  SECTION("64-bit register-bound all 9 conditions (ULT/ULE/UGT/UGE/SLT/SLE/SGT/SGE/NEQ) + extremes") {
+    constexpr uint64_t I64Max = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    constexpr uint64_t I64Min = static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+    constexpr uint64_t U64Max = std::numeric_limits<uint64_t>::max();
+
+    struct RegSpec {
+      bool IsCountUp;
+      uint8_t Step;
+      uint8_t JccOp;
+      bool IsStrict;
+      bool IsSigned;
+      bool IsNEQ;
+    };
+
+    const std::array<RegSpec, 10> Specs {{
+      {true, 1, 0x72, true, false, false},   // ULT (jb)
+      {true, 1, 0x76, false, false, false},  // ULE (jbe)
+      {false, 1, 0x77, true, false, false},  // UGT (ja)
+      {false, 1, 0x73, false, false, false}, // UGE (jae)
+      {true, 1, 0x7C, true, true, false},    // SLT (jl)
+      {true, 1, 0x7E, false, true, false},   // SLE (jle)
+      {false, 1, 0x7F, true, true, false},   // SGT (jg)
+      {false, 1, 0x7D, false, true, false},  // SGE (jge)
+      {true, 1, 0x75, true, false, true},    // NEQ up Step=1
+      {true, 16, 0x75, true, false, true},   // NEQ up Step=16
+    }};
+
+    for (const auto& S : Specs) {
+      const auto Code = MakeRegBoundLoop64(S.IsCountUp, S.Step, S.JccOp);
+      fextl::vector<RegState> Cases;
+      for (uint64_t N : ExhaustiveTripCountsWithZero) {
+        if (S.IsNEQ && N == 0) {
+          continue; // Do-while NEQ with IV == Bound wraps 2^64.
+        }
+        if (S.IsCountUp) {
+          const uint64_t Base = S.IsSigned ? static_cast<uint64_t>(-10LL) : 0ULL;
+          Cases.push_back({.RAX = 3, .RCX = Base, .RDX = Base + N * S.Step});
+        } else {
+          const uint64_t Base = S.IsSigned ? static_cast<uint64_t>(-10LL) : 10ULL;
+          Cases.push_back({.RAX = 3, .RCX = Base + N * S.Step, .RDX = Base});
+        }
+      }
+      // Boundary values near INT64_MAX / INT64_MIN / UINT64_MAX / 0 (avoiding do-while 2^64 wrap).
+      if (!S.IsNEQ) {
+        if (S.IsCountUp && S.IsSigned) {
+          const uint64_t Bound = S.IsStrict ? I64Max : (I64Max - 1ULL);
+          for (uint64_t D : {0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 9ULL}) {
+            if (!S.IsStrict || D > 0) {
+              Cases.push_back({.RAX = 1, .RCX = Bound - D, .RDX = Bound});
+            }
+            Cases.push_back({.RAX = 1, .RCX = I64Min, .RDX = I64Min + D});
+          }
+          // Already past bound (IV > Bound, including cross-sign INT64_MAX vs INT64_MIN).
+          Cases.push_back({.RAX = 1, .RCX = I64Max - 2, .RDX = I64Min + 2});
+        } else if (!S.IsCountUp && S.IsSigned) {
+          const uint64_t Bound = S.IsStrict ? I64Min : (I64Min + 1ULL);
+          for (uint64_t D : {0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 9ULL}) {
+            if (!S.IsStrict || D > 0) {
+              Cases.push_back({.RAX = 1, .RCX = Bound + D, .RDX = Bound});
+            }
+            Cases.push_back({.RAX = 1, .RCX = I64Max, .RDX = I64Max - D});
+          }
+          Cases.push_back({.RAX = 1, .RCX = I64Min + 2, .RDX = I64Max - 2});
+        } else if (S.IsCountUp && !S.IsSigned) {
+          const uint64_t Bound = S.IsStrict ? U64Max : (U64Max - 1ULL);
+          for (uint64_t D : {0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 9ULL}) {
+            if (!S.IsStrict || D > 0) {
+              Cases.push_back({.RAX = 1, .RCX = Bound - D, .RDX = Bound});
+            }
+          }
+          Cases.push_back({.RAX = 1, .RCX = 10, .RDX = 2});
+        } else {
+          const uint64_t Bound = S.IsStrict ? 0ULL : 1ULL;
+          for (uint64_t D : {0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 9ULL}) {
+            if (!S.IsStrict || D > 0) {
+              Cases.push_back({.RAX = 1, .RCX = Bound + D, .RDX = Bound});
+            }
+          }
+          Cases.push_back({.RAX = 1, .RCX = 2, .RDX = 10});
+        }
+      } else if (S.Step == 1) {
+        // 64-bit wraparound NEQ across UINT64_MAX -> 0!
+        Cases.push_back({.RAX = 7, .RCX = U64Max - 1, .RDX = 2}); // 4 iterations
+        Cases.push_back({.RAX = 7, .RCX = U64Max - 2, .RDX = 2}); // 5 iterations
+        Cases.push_back({.RAX = 7, .RCX = U64Max - 5, .RDX = 3}); // 9 iterations
+      } else {
+        // 64-bit wraparound NEQ with Step=16!
+        Cases.push_back({.RAX = 7, .RCX = 0ULL - 0x40ULL, .RDX = 0x20ULL}); // 6 iterations
+        Cases.push_back({.RAX = 7, .RCX = 0ULL - 0x20ULL, .RDX = 0x10ULL}); // 3 iterations
+      }
+
+      RunOracleBatch(/*Is64Bit=*/true, Code, Cases, /*ExpectedFactor=*/4, /*SupportsAPFLG=*/false);
+    }
+
+    // Also test 0-trip preheader-guarded loop for N = 0..64 (both non-APFLG and APFLG).
+    fextl::vector<RegState> ForCases;
+    for (uint64_t N : ExhaustiveTripCountsWithZero) {
+      ForCases.push_back({.RAX = 11, .RCX = 0, .RDX = N});
+    }
+    RunOracleBatch(/*Is64Bit=*/true, X64_GUARDED_FOR, ForCases, 4, false);
+    RunOracleBatch(/*Is64Bit=*/true, X64_GUARDED_FOR, ForCases, 4, true);
+  }
+
+  SECTION("Constant-bound 64-bit and 32-bit relational & NEQ loops (positive, negative, extremes)") {
+    // 64-bit constant bounds: ULT (Bound=64), ULE (Bound=64), UGT (Bound=0), UGE (Bound=1),
+    // SLT (Bound=32 & Bound=-10), SLE (Bound=32), SGT (Bound=-10), SGE (Bound=0), NEQ (Bound=64).
+    auto TestConst64 = [&](bool Up, uint8_t Step, int32_t Bound, uint8_t JccOp, const fextl::vector<uint64_t>& Starts) {
+      fextl::vector<RegState> Cases;
+      for (uint64_t S : Starts) {
+        Cases.push_back({.RAX = 5, .RCX = S});
+      }
+      RunOracleBatch(/*Is64Bit=*/true, MakeConstBoundLoop64(Up, Step, Bound, JccOp), Cases, 4, false);
+    };
+
+    fextl::vector<uint64_t> UpStarts;
+    for (uint64_t N : ExhaustiveTripCountsWithZero) {
+      UpStarts.push_back(64ULL - N);
+    }
+    TestConst64(true, 1, 64, 0x72, UpStarts); // ULT
+    TestConst64(true, 1, 64, 0x76, UpStarts); // ULE
+    TestConst64(true, 1, 64, 0x7C, UpStarts); // SLT
+    TestConst64(true, 1, 64, 0x7E, UpStarts); // SLE
+
+    fextl::vector<uint64_t> UpStartsNoZero(UpStarts.begin() + 1, UpStarts.end());
+    TestConst64(true, 1, 64, 0x75, UpStartsNoZero); // NEQ const bound
+
+    fextl::vector<uint64_t> NegUpStarts;
+    for (uint64_t N : ExhaustiveTripCountsWithZero) {
+      NegUpStarts.push_back(static_cast<uint64_t>(-10LL - static_cast<int64_t>(N)));
+    }
+    TestConst64(true, 1, -10, 0x7C, NegUpStarts); // SLT negative const bound -> AddNZCV!
+
+    fextl::vector<uint64_t> DnStarts;
+    for (uint64_t N : ExhaustiveTripCountsWithZero) {
+      DnStarts.push_back(10ULL + N);
+    }
+    TestConst64(false, 1, 10, 0x77, DnStarts); // UGT
+    TestConst64(false, 1, 10, 0x73, DnStarts); // UGE
+    TestConst64(false, 1, 10, 0x7F, DnStarts); // SGT
+    TestConst64(false, 1, 10, 0x7D, DnStarts); // SGE
+
+    // 32-bit constant bound in 64-bit mode with non-zero upper 32 bits & signed/unsigned boundaries.
+    constexpr int32_t I32Max = std::numeric_limits<int32_t>::max();
+    constexpr int32_t I32Min = std::numeric_limits<int32_t>::min();
+    fextl::vector<RegState> C32SignedMaxCases;
+    for (uint32_t D : {1U, 2U, 3U, 4U, 5U, 8U, 9U, 17U}) {
+      C32SignedMaxCases.push_back({.RAX = 1, .RCX = 0xCAFE'0000'0000'0000ULL | static_cast<uint32_t>(I32Max - static_cast<int32_t>(D))});
+    }
+    RunOracleBatch(/*Is64Bit=*/true, MakeConstBoundLoop32(true, 1, I32Max, 0x7C), C32SignedMaxCases, 4, false);
+
+    fextl::vector<RegState> C32SignedMinCases;
+    for (uint32_t D : {1U, 2U, 3U, 4U, 5U, 8U, 9U, 17U}) {
+      C32SignedMinCases.push_back({.RAX = 1, .RCX = 0xCAFE'0000'0000'0000ULL | static_cast<uint32_t>(I32Min + static_cast<int32_t>(D))});
+    }
+    RunOracleBatch(/*Is64Bit=*/true, MakeConstBoundLoop32(false, 1, I32Min, 0x7F), C32SignedMinCases, 4, false);
+  }
+
+  SECTION("32-bit IV in x86-64 (non-zero upper bits) and x86-32: boundaries & wraparound NEQ") {
+    constexpr uint32_t I32Max = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+    constexpr uint32_t I32Min = static_cast<uint32_t>(std::numeric_limits<int32_t>::min());
+    constexpr uint32_t U32Max = std::numeric_limits<uint32_t>::max();
+
+    for (bool Is64Bit : {true, false}) {
+      const uint64_t Hi = Is64Bit ? 0xBEEF'0000'0000'0000ULL : 0ULL;
+
+      // Wraparound 32-bit NEQ: IV = 0xFFFFFFFE, Bound = 2, Step = 1 (and 5, 9, 17 iters + Step=16).
+      {
+        fextl::vector<RegState> WrapCases {
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFFEU, .RDX = Hi | 2U}, // 4 iters (Epilogue)
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFFDU, .RDX = Hi | 2U}, // 5 iters (4x Unrolled + 1 Epilogue)
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFFAU, .RDX = Hi | 3U}, // 9 iters (8x Unrolled + 1 Epilogue)
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFF0U, .RDX = Hi | 1U}, // 17 iters
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFFFU, .RDX = Hi | 0U}, // 1 iter
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFFEU, .RDX = Hi | 0U}, // 2 iters
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFFDU, .RDX = Hi | 0U}, // 3 iters
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFFCU, .RDX = Hi | 0U}, // 4 iters
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFFBU, .RDX = Hi | 0U}, // 5 iters
+        };
+        RunOracleBatch(Is64Bit, MakeRegBoundLoop32(true, 1, 0x75), WrapCases, 4, false);
+        RunOracleBatch(Is64Bit, MakeConstBoundLoop32(true, 1, 2, 0x75),
+                       {
+                         {.RAX = 1, .RCX = Hi | 0xFFFF'FFFEU},
+                         {.RAX = 1, .RCX = Hi | 0xFFFF'FFFDU},
+                         {.RAX = 1, .RCX = Hi | 0xFFFF'FFFAU},
+                       },
+                       4, false);
+
+        fextl::vector<RegState> Wrap16Cases {
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFF0U, .RDX = Hi | 0x20U}, // 3 iters
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFE0U, .RDX = Hi | 0x20U}, // 4 iters
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFD0U, .RDX = Hi | 0x20U}, // 5 iters
+          {.RAX = 1, .RCX = Hi | 0xFFFF'FFC0U, .RDX = Hi | 0x20U}, // 6 iters
+        };
+        RunOracleBatch(Is64Bit, MakeRegBoundLoop32(true, 16, 0x75), Wrap16Cases, 4, false);
+      }
+
+      // 32-bit unsigned & signed extremes: UINT32_MAX - 2, INT32_MAX - 2, INT32_MIN + 2, 0..4.
+      {
+        fextl::vector<RegState> UltCases;
+        for (uint32_t D : {0U, 1U, 2U, 3U, 4U, 5U, 9U, 17U}) {
+          if (D > 0) {
+            UltCases.push_back({.RAX = 1, .RCX = Hi | (U32Max - D), .RDX = Hi | U32Max});
+          }
+          UltCases.push_back({.RAX = 1, .RCX = Hi | 0U, .RDX = Hi | D});
+        }
+        RunOracleBatch(Is64Bit, MakeRegBoundLoop32(true, 1, 0x72), UltCases, 4, false);
+
+        fextl::vector<RegState> SltCases;
+        for (uint32_t D : {0U, 1U, 2U, 3U, 4U, 5U, 9U, 17U}) {
+          if (D > 0) {
+            SltCases.push_back({.RAX = 1, .RCX = Hi | (I32Max - D), .RDX = Hi | I32Max});
+          }
+          SltCases.push_back({.RAX = 1, .RCX = Hi | I32Min, .RDX = Hi | (I32Min + D)});
+        }
+        SltCases.push_back({.RAX = 1, .RCX = Hi | (I32Max - 2), .RDX = Hi | (I32Min + 2)});
+        RunOracleBatch(Is64Bit, MakeRegBoundLoop32(true, 1, 0x7C), SltCases, 4, false);
+
+        fextl::vector<RegState> SgtCases;
+        for (uint32_t D : {0U, 1U, 2U, 3U, 4U, 5U, 9U, 17U}) {
+          if (D > 0) {
+            SgtCases.push_back({.RAX = 1, .RCX = Hi | (I32Min + D), .RDX = Hi | I32Min});
+          }
+          SgtCases.push_back({.RAX = 1, .RCX = Hi | I32Max, .RDX = Hi | (I32Max - D)});
+        }
+        SgtCases.push_back({.RAX = 1, .RCX = Hi | (I32Min + 2), .RDX = Hi | (I32Max - 2)});
+        RunOracleBatch(Is64Bit, MakeRegBoundLoop32(false, 1, 0x7F), SgtCases, 4, false);
+      }
+    }
   }
 }
 
 TEST_CASE("LoopUnroll E2E - x86-32 counted loops match O0 registers and EFLAGS") {
-  auto RunPair32 = [](const fextl::vector<uint8_t>& Code, const fextl::vector<RegState>& Cases, bool ExpectUnrolled = true) {
-    uint32_t BaseBlocks = 0;
+  auto RunPair32 = [](const fextl::vector<uint8_t>& Code, const fextl::vector<RegState>& Cases, uint32_t ExpectedFactor = 4) {
     fextl::vector<RegState> BaseResults;
     {
       LoopExecEnv BaseEnv(/*Is64Bit=*/false, /*O0=*/true);
@@ -669,7 +1239,6 @@ TEST_CASE("LoopUnroll E2E - x86-32 counted loops match O0 registers and EFLAGS")
       for (size_t i = 0; i < 256; ++i) {
         Arr[i] = (i % 3 == 0) ? 0xFFFF'FFFFU : static_cast<uint32_t>(0x1234'0001U * (i + 1));
       }
-      BaseBlocks = BaseEnv.GetIRBlockCount(Code);
       const uint64_t RIP = BaseEnv.StageCode(Code);
       for (auto In : Cases) {
         if (In.RDI == 1) {
@@ -686,12 +1255,7 @@ TEST_CASE("LoopUnroll E2E - x86-32 counted loops match O0 registers and EFLAGS")
       for (size_t i = 0; i < 256; ++i) {
         Arr[i] = (i % 3 == 0) ? 0xFFFF'FFFFU : static_cast<uint32_t>(0x1234'0001U * (i + 1));
       }
-      const uint32_t OptBlocks = OptEnv.GetIRBlockCount(Code);
-      if (ExpectUnrolled) {
-        REQUIRE(OptBlocks == BaseBlocks + 2);
-      } else {
-        REQUIRE(OptBlocks == BaseBlocks);
-      }
+      REQUIRE(OptEnv.GetIRUnrollFactor(Code) == ExpectedFactor);
       const uint64_t RIP = OptEnv.StageCode(Code);
       for (size_t i = 0; i < Cases.size(); ++i) {
         auto In = Cases[i];
@@ -707,38 +1271,32 @@ TEST_CASE("LoopUnroll E2E - x86-32 counted loops match O0 registers and EFLAGS")
   };
 
   fextl::vector<RegState> DecCases;
-  for (uint64_t N : TripCounts) {
+  for (uint64_t N : ExhaustiveTripCounts) {
     DecCases.push_back({.RAX = 5, .RCX = N, .RDI = 1});
   }
-  RunPair32(WithInitialCF(X32_DEC_JNZ, false), DecCases, /*ExpectUnrolled=*/true);
-  RunPair32(WithInitialCF(X32_DEC_JNZ, true), DecCases, /*ExpectUnrolled=*/true);
-  RunPair32(WithInitialCF(X32_ADC_DEC_JNZ, false), DecCases, /*ExpectUnrolled=*/false);
-  RunPair32(WithInitialCF(X32_ADC_DEC_JNZ, true), DecCases, /*ExpectUnrolled=*/false);
+  RunPair32(WithInitialCF(X32_DEC_JNZ, false), DecCases, 4);
+  RunPair32(WithInitialCF(X32_DEC_JNZ, true), DecCases, 4);
+  RunPair32(WithInitialCF(X32_ADC_DEC_JNZ, false), DecCases, 1);
+  RunPair32(WithInitialCF(X32_ADC_DEC_JNZ, true), DecCases, 1);
 
   fextl::vector<RegState> NegUpCases;
-  for (uint64_t N : TripCounts) {
+  for (uint64_t N : ExhaustiveTripCounts) {
     NegUpCases.push_back({.RAX = 0, .RCX = static_cast<uint32_t>(-static_cast<int32_t>(N)), .RDI = 2});
   }
-  RunPair32(X32_INC_JNZ, NegUpCases, /*ExpectUnrolled=*/true);
-  RunPair32(X32_ADD1_JNZ, NegUpCases, /*ExpectUnrolled=*/false);
+  RunPair32(X32_INC_JNZ, NegUpCases, 4);
+  RunPair32(X32_ADD1_JNZ, NegUpCases, 4);
 
   fextl::vector<RegState> UpCases;
-  for (uint64_t N : TripCounts) {
+  for (uint64_t N : ExhaustiveTripCounts) {
     UpCases.push_back({.RAX = 0, .RCX = 0, .RDX = N, .RDI = 1});
   }
-  RunPair32(X32_ADD1_CMP_JB, UpCases, /*ExpectUnrolled=*/false);
+  RunPair32(X32_ADD1_CMP_JB, UpCases, 4);
 }
 
 #if defined(VIXL_SIMULATOR) || (defined(ARCHITECTURE_arm64) && defined(__linux__))
-TEST_CASE("LoopUnroll E2E - exact mid-loop SIGSEGV RIP and guest state in Iter 1, Iter 2, and Epilogue") {
-  uint32_t BaseBlocks = 0;
-  {
-    LoopExecEnv BaseEnv(/*Is64Bit=*/true, /*O0=*/true);
-    BaseBlocks = BaseEnv.GetIRBlockCount(X64_FAULT_LOOP);
-  }
-
+TEST_CASE("LoopUnroll E2E - exact mid-loop SIGSEGV RIP and guest state in Iter 1..4 and Epilogue") {
   LoopExecEnv OptEnv(/*Is64Bit=*/true, /*O0=*/false);
-  REQUIRE(OptEnv.GetIRBlockCount(X64_FAULT_LOOP) == BaseBlocks + 2);
+  REQUIRE(OptEnv.GetIRUnrollFactor(X64_FAULT_LOOP) == 4);
   const uint64_t GuestRIP = OptEnv.StageCode(X64_FAULT_LOOP);
   const uint64_t ExpectedFaultRIP = GuestRIP + X64_FAULT_LOAD_OFFSET;
   const uint64_t GuardAddr = reinterpret_cast<uint64_t>(OptEnv.GuardPage());
@@ -751,37 +1309,31 @@ TEST_CASE("LoopUnroll E2E - exact mid-loop SIGSEGV RIP and guest state in Iter 1
     return OptEnv.ExecuteExpectingSegfault(GuestRIP, {.RCX = TotalIters, .RDI = reinterpret_cast<uint64_t>(StartPtr)});
   };
 
-  // TotalIters = 10 -> Guard takes Unrolled (pairs (0,1), (2,3), (4,5), (6,7)), then Epilogue (8, 9).
-  // Element 4 faults in Iteration 1 of Unrolled.
-  const auto Iter1 = RunFaultAtElement(/*ValidCount=*/4, /*TotalIters=*/10);
-  REQUIRE(Iter1.Faulted);
-  CHECK(Iter1.RestoredRIP == ExpectedFaultRIP);
-  CHECK(Iter1.RAX == 10 + 20 + 30 + 40);
-  CHECK(Iter1.RCX == 6);
-  CHECK(Iter1.RDI == GuardAddr);
+  // TotalIters = 10 -> Guard enters 4x Unrolled: pass 1 covers (0,1,2,3), pass 2 covers (4,5,6,7),
+  // then Epilogue covers (8, 9). Verify exact restored RIP & guest GPRs and 5 distinct ARM64 fault PCs.
+  const std::array<size_t, 5> FaultPositions {4, 5, 6, 7, 9};
+  std::array<FaultCaptureResult, 5> Captures {};
 
-  // Element 5 faults in Iteration 2 of Unrolled (must be a distinct ARM64 PC from Iter 1!).
-  const auto Iter2 = RunFaultAtElement(/*ValidCount=*/5, /*TotalIters=*/10);
-  REQUIRE(Iter2.Faulted);
-  CHECK(Iter2.RestoredRIP == ExpectedFaultRIP);
-  CHECK(Iter2.FaultHostPC != Iter1.FaultHostPC);
-  CHECK(Iter2.RAX == 10 + 20 + 30 + 40 + 50);
-  CHECK(Iter2.RCX == 5);
-  CHECK(Iter2.RDI == GuardAddr);
+  for (size_t idx = 0; idx < FaultPositions.size(); ++idx) {
+    const size_t ValidCount = FaultPositions[idx];
+    const uint64_t ExpectedSum = static_cast<uint64_t>(ValidCount * (ValidCount + 1) / 2) * 10ULL;
+    Captures[idx] = RunFaultAtElement(ValidCount, /*TotalIters=*/10);
+    REQUIRE(Captures[idx].Faulted);
+    CHECK(Captures[idx].RestoredRIP == ExpectedFaultRIP);
+    CHECK(Captures[idx].RAX == ExpectedSum);
+    CHECK(Captures[idx].RCX == 10 - ValidCount);
+    CHECK(Captures[idx].RDI == GuardAddr);
+  }
 
-  // Element 9 faults in Epilogue (must be a distinct ARM64 PC from both Iter 1 and Iter 2!).
-  const auto Epilogue = RunFaultAtElement(/*ValidCount=*/9, /*TotalIters=*/10);
-  REQUIRE(Epilogue.Faulted);
-  CHECK(Epilogue.RestoredRIP == ExpectedFaultRIP);
-  CHECK(Epilogue.FaultHostPC != Iter1.FaultHostPC);
-  CHECK(Epilogue.FaultHostPC != Iter2.FaultHostPC);
-  CHECK(Epilogue.RAX == 450);
-  CHECK(Epilogue.RCX == 1);
-  CHECK(Epilogue.RDI == GuardAddr);
+  for (size_t i = 0; i < Captures.size(); ++i) {
+    for (size_t j = i + 1; j < Captures.size(); ++j) {
+      CHECK(Captures[i].FaultHostPC != Captures[j].FaultHostPC);
+    }
+  }
 }
 #endif
 
-TEST_CASE("LoopUnroll E2E - negative safety/profitability filters and SkipIfQuick") {
+TEST_CASE("LoopUnroll E2E - negative safety filters and SkipIfQuick") {
   auto CheckNotUnrolled = [](const fextl::vector<uint8_t>& Code, bool SupportsAPFLG = false) {
     uint32_t BaseBlocks = 0;
     {
@@ -794,22 +1346,12 @@ TEST_CASE("LoopUnroll E2E - negative safety/profitability filters and SkipIfQuic
     }
   };
 
-  // Safety filters
   CheckNotUnrolled(X64_LOCK_ATOMIC);
-  CheckNotUnrolled(X64_STEP2_JNE);
   CheckNotUnrolled(X64_MOD_BOUND);
   CheckNotUnrolled(X64_ENTRY_SELF);
   CheckNotUnrolled(X64_BIG_BODY_18OPS);
-
-  // Profitability filters: constant-bound cmp+jb, register-bound cmp+jb, flag-killing exit, LICM shape
-  for (bool APFLG : {false, true}) {
-    CheckNotUnrolled(X64_CPO2, APFLG);
-    CheckNotUnrolled(X64_CNP2, APFLG);
-    CheckNotUnrolled(X64_CSM, APFLG);
-    CheckNotUnrolled(X64_JB2, APFLG);
-    CheckNotUnrolled(X64_DEC2_KILL_EXIT, APFLG);
-    CheckNotUnrolled(X64_LICM_INC_CMP_JNE, APFLG);
-  }
+  CheckNotUnrolled(X64_DEC_JA_REJECT);
+  CheckNotUnrolled(X64_ADD_NEG1_JA_REJECT);
 
   SECTION("Production PassManager skips LoopUnrollPass when Quick=true") {
     LoopExecEnv OptEnv(/*Is64Bit=*/true, /*O0=*/false);
@@ -867,7 +1409,7 @@ TEST_CASE("LoopUnroll E2E - negative safety/profitability filters and SkipIfQuic
 }
 
 #ifdef VIXL_SIMULATOR
-TEST_CASE("LoopUnroll E2E - dynamic ARM64 instruction and taken-branch reduction") {
+TEST_CASE("LoopUnroll E2E - 4x dynamic ARM64 instruction and taken-branch reduction") {
   LoopExecEnv OptEnv(/*Is64Bit=*/true, /*O0=*/false);
   auto* Arr = reinterpret_cast<uint64_t*>(OptEnv.ArrayPage());
   uint64_t ExpectedSum = 0;
@@ -876,30 +1418,53 @@ TEST_CASE("LoopUnroll E2E - dynamic ARM64 instruction and taken-branch reduction
     ExpectedSum += Arr[i];
   }
 
-  SECTION("dec rcx; jnz (N=100) cuts taken branches roughly in half") {
+  SECTION("dec rcx; jnz (N=100) cuts taken branches by ~75% (4x)") {
     RegState Out {};
     const auto Stats = OptEnv.ExecuteAndCountSim(X64_DEC_JNZ, {.RAX = 0, .RCX = 100, .RDI = reinterpret_cast<uint64_t>(Arr)}, Out);
     CHECK(Out.RAX == ExpectedSum);
     CHECK(Out.RCX == 0);
-    // 100 iterations -> ~50 backedges in Unrolled + 1-2 epilogue branches (vs 100 taken branches without unrolling).
-    CHECK(Stats.TakenBranches <= 55);
+    // 100 iterations -> 24 taken backedges in 4x Unrolled + 3 epilogue backedges (vs ~50 at 2x, ~100 at 1x).
+    CHECK(Stats.TakenBranches <= 30);
   }
 
-  SECTION("inc rcx; jnz (N=100) cuts taken branches roughly in half") {
+  SECTION("inc rcx; jnz (N=100) cuts taken branches by ~75% (4x)") {
     RegState Out {};
     const auto Stats = OptEnv.ExecuteAndCountSim(
       X64_INC_JNZ, {.RAX = 0, .RCX = static_cast<uint64_t>(-100LL), .RDI = reinterpret_cast<uint64_t>(Arr + 100)}, Out);
     CHECK(Out.RAX == ExpectedSum);
     CHECK(Out.RCX == 0);
-    CHECK(Stats.TakenBranches <= 55);
+    CHECK(Stats.TakenBranches <= 30);
   }
 
-  SECTION("mcpy dec rcx; jnz (N=100) cuts taken branches roughly in half") {
+  SECTION("mcpy dec rcx; jnz (N=100) cuts taken branches by ~75% (4x)") {
     RegState Out {};
     const auto Stats = OptEnv.ExecuteAndCountSim(
       X64_MCPY_DEC_JNZ, {.RCX = 100, .RDI = reinterpret_cast<uint64_t>(Arr + 128), .RSI = reinterpret_cast<uint64_t>(Arr)}, Out);
     CHECK(Out.RCX == 0);
-    CHECK(Stats.TakenBranches <= 55);
+    CHECK(Stats.TakenBranches <= 30);
+  }
+
+  SECTION("FP sum, dot product, and lea64 cmp+jb (N=100) cut taken branches by ~75% (4x)") {
+    RegState LeaOut {};
+    const auto LeaStats =
+      OptEnv.ExecuteAndCountSim(X64_LEA64_CMP_JB, {.RAX = 0, .RCX = 0, .RDX = 100, .RDI = reinterpret_cast<uint64_t>(Arr)}, LeaOut);
+    CHECK(LeaOut.RAX == ExpectedSum);
+    CHECK(LeaOut.RCX == 100);
+    CHECK(LeaStats.TakenBranches <= 30);
+
+    auto* FArr = reinterpret_cast<float*>(OptEnv.ArrayPage());
+    for (size_t i = 0; i < 256; ++i) {
+      FArr[i] = static_cast<float>(i + 1) * 0.5f;
+    }
+    RegState FpOut {};
+    const auto FpStats =
+      OptEnv.ExecuteAndCountSim(X64_FP_SUM, {.RDI = reinterpret_cast<uint64_t>(FArr), .RSI = reinterpret_cast<uint64_t>(FArr + 100)}, FpOut);
+    CHECK(FpStats.TakenBranches <= 30);
+
+    RegState DotOut {};
+    const auto DotStats = OptEnv.ExecuteAndCountSim(
+      X64_DOT_PRODUCT, {.RCX = 0, .RDX = 100, .RDI = reinterpret_cast<uint64_t>(FArr), .RSI = reinterpret_cast<uint64_t>(FArr + 128)}, DotOut);
+    CHECK(DotStats.TakenBranches <= 30);
   }
 }
 #endif
