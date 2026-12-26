@@ -2419,12 +2419,12 @@ void OpDispatchBuilder::RCROp(OpcodeArgs, bool UseRCX) {
       //
       //  -(x & Mask) & Mask = (-x) & Mask
       Ref NegSrc = _Neg(OpSize, Src);
-      Res = _Orlshl(OpSize, Res, _Lshl(OpSize, Dest, NegSrc), 1);
+      Ref Shifted = _Lshl(OpSize, Dest, NegSrc);
+      Res = _Orlshl(OpSize, Res, Shifted, 1);
 
-      // Our new CF will be bit (Shift - 1) of the source. this is hoisted up to
-      // avoid the need to copy the source. Again, the Lshr absorbs the masking.
-      auto NewCF = _Lshr(OpSize, Dest, Sub(OpSize, Src, 1));
-      SetCFDirect(NewCF, 0, true);
+      // Our new CF is bit (Shift - 1) of Dest, which is bit (Size - 1) of
+      // Shifted = Dest << (Size - Shift) for all Shift in [1, Size - 1].
+      SetCFDirect(Shifted, Size - 1, true);
 
       // Since shift != 0 we can inject the CF
       Res = _Or(OpSize, Res, _Lshl(OpSize, CF, NegSrc));
@@ -2573,19 +2573,55 @@ void OpDispatchBuilder::RCLOp1Bit(OpcodeArgs) {
   Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   const auto Size = GetSrcBitSize(Op);
   const auto OpSize = Size == 64 ? OpSize::i64Bit : OpSize::i32Bit;
+
+  if (CTX->HostFeatures.SupportsFlagM) {
+    if (Size == 32 || Size == 64) {
+      // With LSR 1, CV[Size-1] == Dest[Size-1] == NewCF and
+      // CV[Size-2] == Dest[Size-1] ^ Dest[Size-2] == NewOF, so one RMIF updates
+      // both C and V. RFCE fuses Adc+RmifNZCV into AdcWithFlags when N/Z (and
+      // APFLG P/A) are dead.
+      Ref CV = _XorShift(OpSize, Dest, Dest, ShiftType::LSR, 1);
+      RectifyCarryInvert(false);
+      if (NZCVDirty && CachedNZCV) {
+        _StoreNZCV(CachedNZCV);
+      }
+      CachedNZCV = nullptr;
+      NZCVDirty = false;
+      Ref Res = _Adc(OpSize, Dest, Dest);
+      DropFloatCompareFlags();
+      _RmifNZCV(CV, Size - 2, 0b0011 /* nzCV */);
+      CFInverted = false;
+      StoreResultGPR(Op, Res);
+      return;
+    }
+
+    // For 8/16-bit, forcing bit Size to 1 before XorShift(LSR, 1) yields:
+    //   CV[Size-1] = Dest[Size-1] ^ 1 = !NewCF (canonical CFInverted = true)
+    //   CV[Size-2] = Dest[Size-2] ^ Dest[Size-1] = NewOF
+    auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
+    Ref Res = _Orlshl(OpSize, CF, Dest, 1);
+    Ref Forced = _Or(OpSize::i32Bit, Dest, _InlineConstant(1u << Size));
+    Ref CV = _XorShift(OpSize::i32Bit, Forced, Forced, ShiftType::LSR, 1);
+    DropFloatCompareFlags();
+    if (NZCVDirty && CachedNZCV) {
+      _StoreNZCV(CachedNZCV);
+    }
+    CachedNZCV = nullptr;
+    NZCVDirty = false;
+    _RmifNZCV(CV, Size - 2, 0b0011 /* nzCV */);
+    CFInverted = true;
+    StoreResultGPR(Op, Res);
+    return;
+  }
+
   auto CF = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
 
-  // Rotate left and insert CF in to lowest bit
-  // TODO: Use `adc Res, xzr, Dest, lsl 1` to save an instruction
-  Ref Res = _Orlshl(OpSize, CF, Dest, 1);
-
-  // Our new CF will be the top bit of the source
+  // Set CF and OF from Dest before writing Res so 32/64-bit Res can overwrite Dest in place.
   SetCFDirect(Dest, Size - 1, true);
+  SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(_XorShift(OpSize, Dest, Dest, ShiftType::LSR, 1), Size - 2, true);
 
-  // OF is the top two MSBs XOR'd together
-  // Top two MSBs is CF and top bit of result
-  SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(_Xor(OpSize, Res, Dest), Size - 1, true);
-
+  // Rotate left and insert CF in to lowest bit
+  Ref Res = _Orlshl(OpSize, CF, Dest, 1);
   StoreResultGPR(Op, Res);
 }
 
@@ -3583,35 +3619,42 @@ void OpDispatchBuilder::INCOp(OpcodeArgs) {
   Ref Result;
   const auto Size = GetSrcBitSize(Op);
   const bool IsLocked = DestIsLockedMem(Op);
+  const bool NarrowFlagM = Size < 32 && CTX->HostFeatures.SupportsFlagM;
 
   if (IsLocked) {
     HandledLock = true;
 
     Ref DestAddress = MakeSegmentAddress(Op, Op->Dest);
     Dest = _AtomicFetchAdd(OpSizeFromSrc(Op), Constant(1), DestAddress);
+    if (NarrowFlagM) {
+      Dest = _Sbfe(OpSize::i32Bit, Size, 0, Dest);
+    }
+  } else if (NarrowFlagM && Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR < X86State::REG_XMM_0) {
+    Ref RawDest = LoadGPRRegister(Op->Dest.Data.GPR.GPR);
+    Dest = _Sbfe(OpSize::i32Bit, Size, Op->Dest.Data.GPR.HighBits ? 8 : 0, RawDest);
   } else {
     Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= 32});
+    if (NarrowFlagM) {
+      Dest = _Sbfe(OpSize::i32Bit, Size, 0, Dest);
+    }
   }
 
   CalculateDeferredFlags();
 
-  if (Size < 32 && CTX->HostFeatures.SupportsFlagM) {
-    // Addition producing upper garbage
+  if (NarrowFlagM) {
+    // Sign-extended input ensures Result is in [-127, 128] / [-32767, 32768],
+    // so SETF8/SETF16 sets exact N, Z, and V (= Result[Size] ^ Result[Size-1])
+    // while preserving C.
     Result = Add(OpSize::i32Bit, Dest, 1);
     if (!APFLG()) {
       CalculatePF(Result);
       CalculateAF(Dest, Constant(1));
     }
 
-    // Correctly set NZ flags, preserving C
     HandleNZCV_RMW();
     _SetSmallNZV(OpSizeFromSrc(Op), Result);
 
-    // Fix up V flag. INC overflows only when incrementing a positive and
-    // getting a negative. So compare the sign bits to calculate V.
-    _RmifNZCV(_Andn(OpSize::i32Bit, Result, Dest), Size - 1, 1);
-
-    // SETF8/SETF16 clobber PF under APFLG, so insert PF/AF afterwards.
+    // SETF8/SETF16 clobber PF/AF under APFLG, so insert PF/AF afterwards.
     if (APFLG()) {
       CalculateAF(Dest, Constant(1));
       CalculatePF(Result);
@@ -3630,6 +3673,7 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
   Ref Result;
   const auto Size = GetSrcBitSize(Op);
   const bool IsLocked = DestIsLockedMem(Op);
+  const bool NarrowFlagM = Size < 32 && CTX->HostFeatures.SupportsFlagM;
 
   if (IsLocked) {
     HandledLock = true;
@@ -3638,29 +3682,35 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
 
     // Use Add instead of Sub to avoid a NEG
     Dest = _AtomicFetchAdd(OpSizeFromSrc(Op), Constant(Size == 64 ? -1 : ((1ULL << Size) - 1)), DestAddress);
+    if (NarrowFlagM) {
+      Dest = _Sbfe(OpSize::i32Bit, Size, 0, Dest);
+    }
+  } else if (NarrowFlagM && Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR < X86State::REG_XMM_0) {
+    Ref RawDest = LoadGPRRegister(Op->Dest.Data.GPR.GPR);
+    Dest = _Sbfe(OpSize::i32Bit, Size, Op->Dest.Data.GPR.HighBits ? 8 : 0, RawDest);
   } else {
     Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= 32});
+    if (NarrowFlagM) {
+      Dest = _Sbfe(OpSize::i32Bit, Size, 0, Dest);
+    }
   }
 
   CalculateDeferredFlags();
 
-  if (Size < 32 && CTX->HostFeatures.SupportsFlagM) {
-    // Subtraction producing upper garbage
+  if (NarrowFlagM) {
+    // Sign-extended input ensures Result is in [-129, 126] / [-32769, 32766],
+    // so SETF8/SETF16 sets exact N, Z, and V (= Result[Size] ^ Result[Size-1])
+    // while preserving C.
     Result = Sub(OpSize::i32Bit, Dest, 1);
     if (!APFLG()) {
       CalculatePF(Result);
       CalculateAF(Dest, Constant(1));
     }
 
-    // Correctly set NZ flags, preserving C
     HandleNZCV_RMW();
     _SetSmallNZV(OpSizeFromSrc(Op), Result);
 
-    // Fix up V flag. DEC overflows only when decrementing a negative and
-    // getting a positive. So compare the sign bits to calculate V.
-    _RmifNZCV(_Andn(OpSize::i32Bit, Dest, Result), Size - 1, 1);
-
-    // SETF8/SETF16 clobber PF under APFLG, so insert PF/AF afterwards.
+    // SETF8/SETF16 clobber PF/AF under APFLG, so insert PF/AF afterwards.
     if (APFLG()) {
       CalculateAF(Dest, Constant(1));
       CalculatePF(Result);
@@ -5341,7 +5391,14 @@ void OpDispatchBuilder::StoreGPRRegisterPartial(uint32_t GPR, const Ref Src, IR:
   Ref Reg = Src;
   if (Size != GPRSize || Offset != 0) {
     // Need to do an insert if not automatic size or zero offset.
-    Reg = ARef(Reg).BfiInto(LoadGPR(GPR), Offset, IR::OpSizeAsBits(Size));
+    Ref OldReg = LoadGPR(GPR);
+    // Flush a pending AF copy of OldReg before inserting in place so OldReg is
+    // not kept live past Bfi/Bfxil (which would otherwise force a scratch copy).
+    if ((RegCache.Written & (1ull << AFIndex)) && RegCache.Value[AFIndex] == OldReg) {
+      RegCache.Written &= ~(1ull << AFIndex);
+      _StoreAF(OldReg, GPRSize);
+    }
+    Reg = ARef(Reg).BfiInto(OldReg, Offset, IR::OpSizeAsBits(Size));
   }
 
   StoreGPRDirect(GPR, Reg);

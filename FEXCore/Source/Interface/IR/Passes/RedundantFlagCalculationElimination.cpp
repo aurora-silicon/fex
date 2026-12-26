@@ -5889,9 +5889,44 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           }
         }
 
+        if constexpr (!kDryRun) {
+          // Fuse 32/64-bit 1-bit RCL pattern:
+          //   CV  = XorShift(OpSize, D, D, LSR, 1)
+          //   Res = Adc(OpSize, D, D)
+          //   RmifNZCV(CV, Bits - 2, FLAG_C | FLAG_V)
+          // into AdcWithFlags(OpSize, D, D) when N, Z (and APFLG P/A) are dead.
+          // Setting Eliminated = true preserves FlagsRead unchanged so the preceding
+          // AdcWithFlags sees the live C/V on the next step.
+          if (!Eliminated && IROp->Op == OP_RMIFNZCV) {
+            constexpr uint32_t ClobberedFlags = FLAG_N | FLAG_Z | (kAPFLG ? (FLAG_P | FLAG_A) : 0);
+            const auto* Rmif = IROp->C<IR::IROp_RmifNZCV>();
+            if (Rmif->Mask != 0 && (Rmif->Mask & ~(FLAG_C | FLAG_V)) == 0 && (PreFlagsRead & ClobberedFlags) == 0 &&
+                !CodeNode->Header.Previous.IsInvalid()) {
+              const auto* SrcOp = CurrentIR.GetOp<IR::IROp_Header>(Rmif->Src);
+              if (SrcOp->Op == OP_XORSHIFT && (SrcOp->Size == OpSize::i32Bit || SrcOp->Size == OpSize::i64Bit)) {
+                const auto* XorShift = SrcOp->C<IR::IROp_XorShift>();
+                const uint32_t Bits = IR::OpSizeAsBits(SrcOp->Size);
+                if (XorShift->Shift == ShiftType::LSR && XorShift->ShiftAmount == 1 && XorShift->Src1 == XorShift->Src2 &&
+                    Rmif->Rotate == Bits - 2) {
+                  Ref PrevNode = CurrentIR.GetNode(CodeNode->Header.Previous);
+                  auto* PrevOp = CurrentIR.GetOp<IR::IROp_Header>(PrevNode);
+                  if (PrevOp->Op == OP_ADC && PrevOp->Size == SrcOp->Size) {
+                    const auto* AdcOp = PrevOp->C<IR::IROp_Adc>();
+                    if (AdcOp->Src1 == XorShift->Src1 && AdcOp->Src2 == XorShift->Src1) {
+                      PrevOp->Op = OP_ADCWITHFLAGS;
+                      RemoveNode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp);
+                      Eliminated = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
         // If we eliminated the instruction, preserve FlagsRead unchanged (for
         // dead writes, FlagsRead & Info.Write() is already 0; for flag-save/restore
-        // elision on ADCX/ADOX, live flags now pass through untouched).
+        // elision on ADCX/ADOX and 1-bit RCL adcs fusion, live flags pass through).
         if (!Eliminated) {
           FlagsRead &= ~Info.Write();
           FlagsRead |= Info.Read();

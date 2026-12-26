@@ -284,15 +284,68 @@ constexpr auto OpTraits = [] {
   for (auto Op : {OP_BFI, OP_BFXIL, OP_BFE, OP_SBFE, OP_AND}) {
     Ret[Op] |= TRAIT_PATTERN;
   }
-  for (auto Op :
-       {OP_COPY,         OP_BFE,          OP_SBFE,         OP_BFI,        OP_BFXIL,        OP_AND,        OP_OR,           OP_ANDN,
-        OP_XOR,          OP_NOT,          OP_ADD,          OP_SUB,        OP_MUL,          OP_UMUL,       OP_MULADD,       OP_MULSUB,
-        OP_NEG,          OP_ADDSHIFT,     OP_SUBSHIFT,     OP_ANDSHIFT,   OP_XORSHIFT,     OP_XORNSHIFT,  OP_ORLSHL,       OP_ORLSHR,
-        OP_LSHL,         OP_LSHR,         OP_ASHR,         OP_ROR,        OP_EXTR,         OP_SHIFTFLAGS, OP_UMULL,        OP_SMULL,
-        OP_SMULADDL,     OP_SMULSUBL,     OP_UMULADDL,     OP_UMULSUBL,   OP_VCASTFROMGPR, OP_VINSGPR,    OP_STOREPF,      OP_STOREAF,
-        OP_CONDJUMP,     OP_SWITCHJUMP,   OP_STORECONTEXT, OP_NZCVSELECT, OP_SELECT,       OP_PARITY,     OP_ADDNZCV,      OP_SUBNZCV,
-        OP_SUBSHIFTNZCV, OP_SUBEXTNZCV,   OP_TESTNZ,       OP_TESTZ,      OP_SETSMALLNZV,  OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS,
-        OP_STOREMEM,     OP_STOREMEMTSO}) {
+  for (auto Op : {OP_COPY,
+                  OP_BFE,
+                  OP_SBFE,
+                  OP_BFI,
+                  OP_BFXIL,
+                  OP_AND,
+                  OP_OR,
+                  OP_ANDN,
+                  OP_XOR,
+                  OP_NOT,
+                  OP_ADD,
+                  OP_SUB,
+                  OP_ADC,
+                  OP_SBB,
+                  OP_ADCZERO,
+                  OP_MUL,
+                  OP_UMUL,
+                  OP_MULADD,
+                  OP_MULSUB,
+                  OP_NEG,
+                  OP_ADDSHIFT,
+                  OP_SUBSHIFT,
+                  OP_ANDSHIFT,
+                  OP_XORSHIFT,
+                  OP_XORNSHIFT,
+                  OP_ORLSHL,
+                  OP_ORLSHR,
+                  OP_LSHL,
+                  OP_LSHR,
+                  OP_ASHR,
+                  OP_ROR,
+                  OP_EXTR,
+                  OP_SHIFTFLAGS,
+                  OP_UMULL,
+                  OP_SMULL,
+                  OP_SMULADDL,
+                  OP_SMULSUBL,
+                  OP_UMULADDL,
+                  OP_UMULSUBL,
+                  OP_VCASTFROMGPR,
+                  OP_VINSGPR,
+                  OP_STOREPF,
+                  OP_STOREAF,
+                  OP_CONDJUMP,
+                  OP_SWITCHJUMP,
+                  OP_STORECONTEXT,
+                  OP_NZCVSELECT,
+                  OP_NZCVSELECTINCREMENT,
+                  OP_SELECT,
+                  OP_PARITY,
+                  OP_ADDNZCV,
+                  OP_SUBNZCV,
+                  OP_SUBSHIFTNZCV,
+                  OP_SUBEXTNZCV,
+                  OP_TESTNZ,
+                  OP_TESTZ,
+                  OP_SETSMALLNZV,
+                  OP_ADDWITHFLAGS,
+                  OP_SUBWITHFLAGS,
+                  OP_ANDWITHFLAGS,
+                  OP_STOREMEM,
+                  OP_STOREMEMTSO}) {
     Ret[Op] |= TRAIT_DEMAND;
   }
   for (size_t Op = 0; Op < Ret.size(); ++Op) {
@@ -539,6 +592,9 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
 
   case OP_ADD:
   case OP_SUB:
+  case OP_ADC:
+  case OP_SBB:
+  case OP_ADCZERO:
   case OP_MUL:
   case OP_UMUL:
   case OP_MULADD:
@@ -783,6 +839,15 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
   }
 
   case OP_NZCVSELECT: return OutMask & EmitMask;
+
+  case OP_NZCVSELECTINCREMENT:
+    if (ArgIdx == IROp_NZCVSelectIncrement::TrueVal_Index) {
+      return OutMask & EmitMask;
+    }
+    if (ArgIdx == IROp_NZCVSelectIncrement::FalseVal_Index) {
+      return LowBitsClosure(OutMask & EmitMask);
+    }
+    return ~0ULL;
 
   case OP_SELECT: {
     const auto* Sel = Op->C<IROp_Select>();
@@ -1129,6 +1194,9 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
           }
           case OP_ADD:
           case OP_SUB:
+          case OP_ADC:
+          case OP_SBB:
+          case OP_ADCZERO:
           case OP_MUL:
           case OP_UMUL:
           case OP_MULADD:

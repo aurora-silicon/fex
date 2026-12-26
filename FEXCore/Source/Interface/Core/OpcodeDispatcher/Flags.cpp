@@ -439,15 +439,113 @@ Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2
   Ref Res;
   bool PFAFFromHost = false;
 
-  CalculateAF(Src1, Src2);
-
   if (SrcSize >= OpSize::i32Bit) {
+    CalculateAF(Src1, Src2);
     RectifyCarryInvert(false);
     HandleNZCV_RMW();
     Res = _AdcWithFlags(OpSize, Src1, Src2);
     CFInverted = false;
     PFAFFromHost = true;
+  } else if (CTX->HostFeatures.SupportsFlagM) {
+    // Sign-extend narrow operands to 32-bit so Res = S1 + S2 + CF fits in
+    // [-256, 255] (8-bit) or [-65536, 65535] (16-bit). Then:
+    //  - Res[Bits-1:0] is the exact unshifted result.
+    //  - SETF8/SETF16 sets exact N, Z, and V (= Res[Bits] ^ Res[Bits-1]).
+    //  - Unsigned carry out is a[SignBit] ^ b[SignBit] ^ Res[Bits], so
+    //    inverted ARM C is ~(a[SignBit] ^ b[SignBit] ^ Res[Bits]).
+    const unsigned Bits = IR::OpSizeAsBits(SrcSize);
+    const unsigned SignBit = Bits - 1;
+    const bool SameSrc = (Src1 == Src2);
+    uint64_t Const = 0;
+    const bool IsConst = !SameSrc && IsValueConstant(WrapNode(Src2), &Const);
+    const int64_t S2Const = IsConst ? (Bits == 8 ? static_cast<int8_t>(Const) : static_cast<int16_t>(Const)) : 0;
+
+    Ref S1 = _Sbfe(OpSize::i32Bit, Bits, 0, Src1);
+    Ref S2 = nullptr;
+    Ref XorSrc = nullptr;
+
+    if (SameSrc) {
+      if (!APFLG()) {
+        CalculateAF(S1, S1);
+      }
+      HandleNZCV_RMW();
+      if (!CFInverted) {
+        Res = _Adc(OpSize::i32Bit, S1, S1);
+      } else {
+        Res = _Add(OpSize::i32Bit, IncrementByCarry(OpSize::i32Bit, S1), S1);
+      }
+    } else if (IsConst) {
+      if (!APFLG()) {
+        CalculateAF(S1, Src2);
+      }
+      HandleNZCV_RMW();
+      if (S2Const == 0) {
+        Res = IncrementByCarry(OpSize::i32Bit, S1);
+      } else if (S2Const == -1) {
+        if (!CFInverted) {
+          // When C_arm == CF_x86: sbc(S1, 0) = S1 - 0 - (1 - CF_x86) = S1 - 1 + CF_x86.
+          Res = _Sbb(OpSize::i32Bit, S1, _InlineConstant(0));
+        } else {
+          // When C_arm == !CF_x86: csetm(UGE) yields -1 when CF==0 and 0 when CF==1,
+          // executing in parallel with S1 sign-extension.
+          Ref Delta = _NZCVSelect(OpSize::i32Bit, CondClass::UGE, _InlineConstant(0xFFFF'FFFFULL), _InlineConstant(0));
+          Res = _Add(OpSize::i32Bit, S1, Delta);
+        }
+      } else {
+        S2 = Constant(static_cast<uint32_t>(static_cast<int32_t>(S2Const)));
+        if (!CFInverted) {
+          Res = _Adc(OpSize::i32Bit, S1, S2);
+        } else {
+          // Compute S2 + CF in parallel with S1 sign-extension so S1 -> Res is 1 cycle.
+          Res = _Add(OpSize::i32Bit, S1, IncrementByCarry(OpSize::i32Bit, S2));
+        }
+      }
+    } else {
+      S2 = _Sbfe(OpSize::i32Bit, Bits, 0, Src2);
+      XorSrc = _Xor(OpSize::i32Bit, S1, S2);
+      if (!APFLG()) {
+        SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(XorSrc);
+      }
+      HandleNZCV_RMW();
+      if (!CFInverted) {
+        Res = _Adc(OpSize::i32Bit, S1, S2);
+      } else {
+        Res = _Add(OpSize::i32Bit, IncrementByCarry(OpSize::i32Bit, S1), S2);
+      }
+    }
+
+    if (!APFLG()) {
+      CalculatePF(Res);
+    }
+
+    _SetSmallNZV(SrcSize, Res);
+
+    if (SameSrc) {
+      SetCFInverted(_Not(OpSize::i32Bit, Res), Bits, true);
+    } else if (IsConst) {
+      Ref CFInv = S2Const < 0 ? _XorShift(OpSize::i32Bit, S1, Res, ShiftType::LSR, 1) : _XornShift(OpSize::i32Bit, S1, Res, ShiftType::LSR, 1);
+      SetCFInverted(CFInv, SignBit, true);
+    } else {
+      Ref CFInv = _XornShift(OpSize::i32Bit, XorSrc, Res, ShiftType::LSR, 1);
+      SetCFInverted(CFInv, SignBit, true);
+    }
+
+    if (APFLG()) {
+      Ref AF;
+      if (SameSrc) {
+        AF = _Bfe(OpSize::i32Bit, 1, 4, Res);
+      } else if (IsConst) {
+        Ref X = (Const & (1u << 4)) ? _XornShift(OpSize::i32Bit, S1, Res, ShiftType::LSL, 0) : _Xor(OpSize::i32Bit, S1, Res);
+        AF = _Bfe(OpSize::i32Bit, 1, 4, X);
+      } else {
+        AF = _Bfe(OpSize::i32Bit, 1, 4, _Xor(OpSize::i32Bit, XorSrc, Res));
+      }
+      SetAPFLGBits(_Parity(Res, true, true), AF);
+    }
+    return Res;
   } else {
+    CalculateAF(Src1, Src2);
+
     // Need to zero-extend for correct comparisons below
     Src2 = ARef(Src2).Bfe(0, IR::OpSizeAsBits(SrcSize)).Ref();
 
@@ -478,11 +576,10 @@ Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2
 Ref OpDispatchBuilder::CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2) {
   auto OpSize = SrcSize == OpSize::i64Bit ? OpSize::i64Bit : OpSize::i32Bit;
 
-  CalculateAF(Src1, Src2);
-
   Ref Res;
   bool PFAFFromHost = false;
   if (SrcSize >= OpSize::i32Bit) {
+    CalculateAF(Src1, Src2);
     // Arm's subtraction has inverted CF from x86, so rectify the input and
     // invert the output.
     RectifyCarryInvert(true);
@@ -490,7 +587,100 @@ Ref OpDispatchBuilder::CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2
     Res = _SbbWithFlags(OpSize, Src1, Src2);
     PFAFFromHost = true;
     CFInverted = true;
+  } else if (CTX->HostFeatures.SupportsFlagM) {
+    // Sign-extend narrow operands to 32-bit so Res = S1 - S2 - CF fits in
+    // [-256, 255] (8-bit) or [-65536, 65535] (16-bit). Then:
+    //  - Res[Bits-1:0] is the exact unshifted result.
+    //  - SETF8/SETF16 sets exact N, Z, and V (= Res[Bits] ^ Res[Bits-1]).
+    //  - Unsigned borrow out is a[SignBit] ^ b[SignBit] ^ Res[Bits], so
+    //    inverted ARM C is ~(a[SignBit] ^ b[SignBit] ^ Res[Bits]).
+    const unsigned Bits = IR::OpSizeAsBits(SrcSize);
+    const unsigned SignBit = Bits - 1;
+    const bool SameSrc = (Src1 == Src2);
+    uint64_t Const = 0;
+    const bool IsConst = !SameSrc && IsValueConstant(WrapNode(Src2), &Const);
+    const int64_t S2Const = IsConst ? (Bits == 8 ? static_cast<int8_t>(Const) : static_cast<int16_t>(Const)) : 0;
+
+    Ref S1 = nullptr;
+    Ref S2 = nullptr;
+    Ref XorSrc = nullptr;
+
+    if (SameSrc) {
+      if (!APFLG()) {
+        CalculateAF(Src1, Src2);
+      }
+      RectifyCarryInvert(true);
+      HandleNZCV_RMW();
+      // a - a - CF = -CF (0 or -1); SETF preserves C, which is already !CF_out.
+      Res = _Sbb(OpSize::i32Bit, _InlineConstant(0), _InlineConstant(0));
+    } else if (IsConst) {
+      S1 = _Sbfe(OpSize::i32Bit, Bits, 0, Src1);
+      if (!APFLG()) {
+        CalculateAF(S1, Src2);
+      }
+      if (S2Const == 0) {
+        RectifyCarryInvert(true);
+        HandleNZCV_RMW();
+        Res = _Sbb(OpSize::i32Bit, S1, _InlineConstant(0));
+      } else if (S2Const == -1) {
+        // S1 - (-1) - CF_x86 = S1 + (1 - CF_x86) = S1 + C_arm (when CFInverted).
+        HandleNZCV_RMW();
+        Res = _NZCVSelectIncrement(OpSize::i32Bit, CFInverted ? CondClass::ULT : CondClass::UGE, S1, S1);
+      } else {
+        // Materialize S2 in parallel with S1 sign-extension so S1/CF -> sbc is 1 cycle.
+        S2 = Constant(static_cast<uint32_t>(static_cast<int32_t>(S2Const)));
+        RectifyCarryInvert(true);
+        HandleNZCV_RMW();
+        Res = _Sbb(OpSize::i32Bit, S1, S2);
+      }
+    } else {
+      S1 = _Sbfe(OpSize::i32Bit, Bits, 0, Src1);
+      S2 = _Sbfe(OpSize::i32Bit, Bits, 0, Src2);
+      XorSrc = _Xor(OpSize::i32Bit, S1, S2);
+      if (!APFLG()) {
+        SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(XorSrc);
+      }
+      RectifyCarryInvert(true);
+      HandleNZCV_RMW();
+      Res = _Sbb(OpSize::i32Bit, S1, S2);
+    }
+
+    if (!APFLG()) {
+      CalculatePF(Res);
+    }
+
+    _SetSmallNZV(SrcSize, Res);
+
+    if (SameSrc) {
+      // Carry is unchanged from input (already rectified to CFInverted = true).
+      CFInverted = true;
+    } else if (IsConst) {
+      Ref CFInv = S2Const < 0 ? _XorShift(OpSize::i32Bit, S1, Res, ShiftType::LSR, 1) : _XornShift(OpSize::i32Bit, S1, Res, ShiftType::LSR, 1);
+      SetCFInverted(CFInv, SignBit, true);
+    } else {
+      Ref CFInv = _XornShift(OpSize::i32Bit, XorSrc, Res, ShiftType::LSR, 1);
+      SetCFInverted(CFInv, SignBit, true);
+    }
+
+    if (APFLG()) {
+      if (SameSrc) {
+        // Result low byte is 0x00 or 0xFF, both of which have even parity (PF = 1).
+        SetAPFLGBits(Constant(1), _Bfe(OpSize::i32Bit, 1, 4, Res));
+      } else {
+        Ref AF;
+        if (IsConst) {
+          Ref X = (Const & (1u << 4)) ? _XornShift(OpSize::i32Bit, S1, Res, ShiftType::LSL, 0) : _Xor(OpSize::i32Bit, S1, Res);
+          AF = _Bfe(OpSize::i32Bit, 1, 4, X);
+        } else {
+          AF = _Bfe(OpSize::i32Bit, 1, 4, _Xor(OpSize::i32Bit, XorSrc, Res));
+        }
+        SetAPFLGBits(_Parity(Res, true, true), AF);
+      }
+    }
+    return Res;
   } else {
+    CalculateAF(Src1, Src2);
+
     // Zero extend for correct comparison behaviour with Src1 = 0xffff.
     Src1 = _Bfe(OpSize, IR::OpSizeAsBits(SrcSize), 0, Src1);
     Src2 = ARef(Src2).Bfe(0, IR::OpSizeAsBits(SrcSize)).Ref();
