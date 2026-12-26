@@ -43,6 +43,7 @@ namespace CodeSerialize {
   struct CodeObjectFileSection;
 }
 
+struct DeferredLookupCacheCleanup;
 struct GuestToHostMap;
 
 namespace CPU {
@@ -241,14 +242,19 @@ namespace CPU {
 
     // Moves this thread to the newest generation and its lookup data, if there is a newer one, keeping what its caches hold there.
     // Requires CodeInvalidationMutex to be held.
-    void UpdateCodeBuffer();
+    void UpdateCodeBuffer(DeferredLookupCacheCleanup* Cleanup = nullptr);
+
+    // Moves a parked thread to the newest generation without repopulating its thread-local caches under an exclusive lock.
+    // Clears any stale entries and defers cache repopulation until the thread is unparked and calls RetargetCarriedCode().
+    // Requires CodeInvalidationMutex to be held exclusively.
+    void DeferCodeBufferUpdate();
 
     // Moves this thread to the newest generation if its current one was retired, so that it looks code up where the newest one has
     // it (including what RetireOldCodeBuffers carried over) instead of copying or compiling it again. Requires CodeInvalidationMutex
     // to be held.
-    void LeaveRetiredCodeBuffer() {
+    void LeaveRetiredCodeBuffer(DeferredLookupCacheCleanup* Cleanup = nullptr) {
       if (CurrentCodeBuffer->Retired) {
-        UpdateCodeBuffer();
+        UpdateCodeBuffer(Cleanup);
       }
     }
 
@@ -256,9 +262,9 @@ namespace CPU {
     // Returns whether there were any from before a signal handler. The thread can have gone on in one of them after the handler. Then its
     // call-return stack, and with an L2 cache its L1, can still lead there.
     [[nodiscard]]
-    bool ReleaseOldCodeBuffers() {
+    bool ReleaseOldCodeBuffers(DeferredLookupCacheCleanup* Cleanup = nullptr) {
       const bool HadOld = !SignalHandlerCodeBuffers.empty();
-      LeaveRetiredCodeBuffer();
+      LeaveRetiredCodeBuffer(Cleanup);
       SignalHandlerCodeBuffers.clear();
       return HadOld;
     }

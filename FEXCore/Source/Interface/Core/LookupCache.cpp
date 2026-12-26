@@ -207,6 +207,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
   }
   PageMemoryCommitted = MIN_PAGE_MEMORY_COMMIT;
   L1Committed = L1Size;
+  L1Cleared = DisableL2Cache();
   PagePointerCommitted.resize(FEXCore::AlignUp(PageMemory - PagePointer, PAGE_POINTER_COMMIT) / PAGE_POINTER_COMMIT);
 
 #ifdef ARCHITECTURE_arm64
@@ -300,13 +301,28 @@ void LookupCache::ShrinkL1Table(L1Set* Sets, size_t NumSets) {
 }
 
 void LookupCache::ClearL1Table(L1Set* Sets, size_t NumSets) {
-  for (size_t i = 0; i < NumSets; ++i) {
-    for (auto& Way : Sets[i].Ways) {
-      // Most of a large table was never used. Writing to it would allocate its memory.
-      if (Way.GuestCode) {
-        Way.GuestCode = 0;
+  // Process one 4 KiB page (128 L1Sets) at a time. Most pages of a large dynamic L1 table were
+  // never touched; checking whether any GuestCode in the page is non-zero with a branchless
+  // OR-reduction keeps untouched pages read-only (never allocating physical memory) while
+  // eliminating per-way branch mispredictions on sparse dirty pages. HostCode stays intact, as
+  // in DropCacheEntry, so concurrent lock-free L1 readers never observe a null host pointer.
+  constexpr size_t SetsPerChunk = 4096 / sizeof(L1Set);
+  static_assert(4096 % sizeof(L1Set) == 0);
+
+  size_t i = 0;
+  while (i < NumSets) {
+    const size_t ChunkEnd = std::min(i + SetsPerChunk, NumSets);
+    uintptr_t AnyGuest = 0;
+    for (size_t j = i; j < ChunkEnd; ++j) {
+      AnyGuest |= Sets[j].Ways[0].GuestCode | Sets[j].Ways[1].GuestCode;
+    }
+    if (AnyGuest != 0) {
+      for (size_t j = i; j < ChunkEnd; ++j) {
+        std::atomic_ref(Sets[j].Ways[0].GuestCode).store(0, std::memory_order_relaxed);
+        std::atomic_ref(Sets[j].Ways[1].GuestCode).store(0, std::memory_order_relaxed);
       }
     }
+    i = ChunkEnd;
   }
 }
 
@@ -448,6 +464,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();
   ClearCachedPageBloom();
+  L1Cleared = DisableL2Cache();
 }
 
 void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {
@@ -962,13 +979,25 @@ bool GuestToHostMap::SurvivorSearch::FindUsedBlocks() {
   }
 
   const auto* Snap = Map.GetCarriedSnapshot();
-  return Snap && LookAtNext(Snap->Entries, NumCarriedSeen, [this](const auto& Entry) {
-           if (std::atomic_ref(Entry.second.Used).load(std::memory_order_relaxed)) {
-             if (auto It = Map.BlockList.find(Entry.first); It != Map.BlockList.end() && !It->second.Counted && It->second.BlockBegin) {
-               Select(It->second.BlockBegin);
-             }
-           }
-         });
+  if (!Snap) {
+    return false;
+  }
+  if (LookAtNext(Snap->Entries, NumCarriedSeen, [this](const auto& Entry) {
+        if (std::atomic_ref(Entry.second.Used).load(std::memory_order_relaxed)) {
+          if (auto It = Map.BlockList.find(Entry.first); It != Map.BlockList.end() && !It->second.Counted && It->second.BlockBegin) {
+            Select(It->second.BlockBegin);
+          }
+        }
+      })) {
+    return true;
+  }
+  return LookAtNext(Snap->PageEntries, NumCarriedPageSeen, [this](const auto& Entry) {
+    if (Entry.HostCode != 0 && std::atomic_ref(Entry.Used).load(std::memory_order_relaxed)) {
+      if (auto It = Map.BlockList.find(Entry.Address); It != Map.BlockList.end() && !It->second.Counted && It->second.BlockBegin) {
+        Select(It->second.BlockBegin);
+      }
+    }
+  });
 }
 
 bool GuestToHostMap::SurvivorSearch::FollowExits() {

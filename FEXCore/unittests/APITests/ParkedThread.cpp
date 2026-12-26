@@ -488,3 +488,92 @@ TEST_CASE("ParkedThread - a thread that ended in a signal handler isn't kept") {
   CHECK(!Env.CTX->ParkThread(Env.Thread));
   CHECK(!Env.Thread->Parked);
 }
+
+TEST_CASE("ParkedThread - defers cache repopulation across turnovers and respects invalidation while parked") {
+  ParkedThreadEnv Env;
+  auto& Cache = *Env.Thread->LookupCache;
+  constexpr uint64_t PageA = 0x20000;
+  constexpr uint64_t PageB = 0x21000;
+  constexpr uint64_t GuestA = PageA + 0x10;
+  constexpr uint64_t GuestB = PageB + 0x10;
+
+  Env.AddBlock(GuestA, 0x5000'0000);
+  Env.AddBlock(GuestB, 0x5000'1000);
+  REQUIRE(Cache.LookupL1(GuestA) == 0x5000'0000);
+  REQUIRE(Cache.LookupL1(GuestB) == 0x5000'1000);
+
+  auto Gen0 = Env.Impl()->GetLatest();
+  std::weak_ptr<FEXCore::CPU::CodeBuffer> WeakGen0 = Gen0;
+
+  REQUIRE(Env.CTX->ParkThread(Env.Thread));
+
+  // Turnover 1 while parked: Gen0 -> Gen1. Publish carried entries backed by real headers in Gen1
+  // so Turnover 2's CarrySurvivingBlocks can lock and copy GuestA into Gen2.
+  auto Gen1 = Env.Impl()->StartLargerCodeBuffer(Gen0);
+  const auto AllocDummyBlock = [](FEXCore::CPU::CodeBuffer& Buf, uint64_t GuestRIP) -> uint64_t {
+    using HeaderT = FEXCore::CPU::CPUBackend::JITCodeHeader;
+    using TailT = FEXCore::CPU::CPUBackend::JITCodeTail;
+    const size_t BlockSize = FEXCore::AlignUp(sizeof(HeaderT) + sizeof(TailT), 16);
+    auto Alloc = Buf.AtomicAllocateBuffer(BlockSize);
+    REQUIRE(Alloc.BufferAllocationOffset != nullptr);
+    memset(Alloc.BufferAllocationOffset, 0, BlockSize);
+    auto* Header = reinterpret_cast<HeaderT*>(Alloc.BufferAllocationOffset);
+    Header->OffsetToBlockTail = sizeof(HeaderT);
+    auto* Tail = reinterpret_cast<TailT*>(Alloc.BufferAllocationOffset + sizeof(HeaderT));
+    Tail->Size = BlockSize;
+    Tail->RIP = GuestRIP;
+    return reinterpret_cast<uint64_t>(Alloc.BufferAllocationOffset);
+  };
+  const size_t DummySize = FEXCore::AlignUp(sizeof(FEXCore::CPU::CPUBackend::JITCodeHeader) + sizeof(FEXCore::CPU::CPUBackend::JITCodeTail), 16);
+  const uint64_t Gen1HostA = AllocDummyBlock(*Gen1, GuestA);
+  const uint64_t Gen1HostB = AllocDummyBlock(*Gen1, GuestB);
+  {
+    auto& NewMap = *Gen1->LookupCache;
+    auto lk = NewMap.AcquireWriteLock();
+    NewMap.CarriedStorage = fextl::make_unique<FEXCore::GuestToHostMap::CarriedSnapshot>();
+    NewMap.AddCarriedBlock({0x1000, DummySize, {{GuestA, 0x1000}}, {PageA}}, Gen1HostA, lk, NewMap.CarriedStorage.get());
+    NewMap.AddCarriedBlock({0x2000, DummySize, {{GuestB, 0x2000}}, {PageB}}, Gen1HostB, lk, NewMap.CarriedStorage.get());
+    NewMap.PublishCarriedSnapshot(lk);
+  }
+  Gen0.reset();
+  Env.Impl()->RetireOldCodeBuffers();
+
+  // Parked thread released Gen0 and switched Shared to Gen1, but deferred L1 repopulation.
+  CHECK(Cache.Shared == Gen1->LookupCache.get());
+  CHECK(Cache.LookupL1(GuestA) == 0);
+  CHECK(Cache.LookupL1(GuestB) == 0);
+
+  // Invalidate GuestB while still parked.
+  Env.Invalidate(PageB, 0x1000);
+
+  // Unpark and run RetargetCarriedCode under shared CodeInvalidationMutex (as CompileBlockLocked does).
+  Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+  Env.CTX->UnparkThread(Env.Thread);
+  {
+    FEXCore::LookupCache::DeferredCacheCleanup Cleanup;
+    std::shared_lock lk(Env.CTX->GetCodeInvalidationMutex());
+    Cache.RetargetCarriedCode(&Cleanup);
+  }
+  CHECK(Cache.LookupL1(GuestA) == Gen1HostA);
+  CHECK(Cache.LookupL1(GuestB) == 0);
+
+  // A second turnover while parked drops WeakGen0 (Gen0 is no longer ReuseSource either)
+  // and carries GuestA into Gen2 because RetargetCarriedCode marked it used in Gen1's snapshot.
+  REQUIRE(Env.CTX->ParkThread(Env.Thread));
+  auto Gen2 = Env.Impl()->StartLargerCodeBuffer(Gen1);
+  Gen1.reset();
+  Env.Impl()->RetireOldCodeBuffers();
+  CHECK(Cache.Shared == Gen2->LookupCache.get());
+  CHECK(WeakGen0.expired());
+  Env.CTX->ResetParkedThread(Env.Thread, FEXCore::Core::CPUState {});
+  Env.CTX->UnparkThread(Env.Thread);
+  {
+    FEXCore::LookupCache::DeferredCacheCleanup Cleanup;
+    std::shared_lock lk(Env.CTX->GetCodeInvalidationMutex());
+    Cache.RetargetCarriedCode(&Cleanup);
+  }
+  const uint64_t Gen2HostA = Cache.LookupL1(GuestA);
+  CHECK(Gen2HostA != 0);
+  CHECK(Gen2HostA != Gen1HostA);
+  CHECK(Cache.LookupL1(GuestB) == 0);
+}
