@@ -549,6 +549,12 @@ public:
   IRPair<IROp_CodeBlock> CreateNewCodeBlockAfter(Ref insertAfter);
   void SetCurrentCodeBlock(Ref Node);
 
+  void MarkCurrentBlockHasInlinedCall() {
+    if (CurrentCodeBlock) {
+      CurrentCodeBlock->Op(DualListData.DataBegin())->CW<IROp_CodeBlock>()->HasInlinedCall = true;
+    }
+  }
+
   // Unlinks an unreachable non-entry CodeBlock that has no remaining external references
   // (NumUses == 2 for its own BeginBlock/EndBlock). Caller must invoke CompactCodeBlockIDs()
   // after unlinking one or more blocks so BlockCount and IROp_CodeBlock::ID remain dense.

@@ -5,7 +5,9 @@
 #include "Interface/Context/Context.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/Frontend.h"
+#include "Interface/Core/JIT/SuspendAnalysis.h"
 #include "Interface/Core/LookupCache.h"
+#include "Interface/Core/OpcodeDispatcher.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -238,6 +240,19 @@ struct InlineExpansionTestEnv {
       CTX->CompileRIPCount(Thread, GuestRIP, MaxInst);
     }
     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  }
+
+  FEXCore::CPU::MultiblockSuspendAnalysis AnalyzeSuspendAt(size_t Offset) {
+    const uint64_t Entry = reinterpret_cast<uint64_t>(CodeBuf + Offset);
+    Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, Entry, 0);
+    auto IRRes = Impl()->GenerateIR(Thread, Entry, /*ExtendedDebugInfo=*/false, 0);
+    REQUIRE(IRRes.IRView.has_value());
+    fextl::vector<uint32_t> BlockOrder;
+    FEXCore::CPU::MultiblockSuspendAnalysis Out;
+    FEXCore::CPU::AnalyzeMultiblockSuspend(
+      &*IRRes.IRView, Entry, /*SingleInst=*/false, /*CheckTF=*/false, /*BlockDebugging=*/false, [](uint64_t) { return false; }, BlockOrder, Out);
+    Thread->OpDispatcher->DelayedDisownBuffer();
+    return Out;
   }
 
   bool HasDisasm(std::string_view Needle) const {
@@ -1130,6 +1145,94 @@ TEST_CASE("InlineCalleeExpansion - audited safe opcodes and multi-page SMC track
     CHECK(Env.SyscallHandler.ProtectedPages.contains(Page0));
     CHECK(Env.SyscallHandler.ProtectedPages.contains(Page1));
     CHECK(Env.SyscallHandler.ProtectedPages.contains(Page2));
+  }
+}
+
+TEST_CASE("InlineCalleeExpansion - loops calling inlined callees retain SuspendAnalysis back-edge checks") {
+  auto CountNonZero = [](const fextl::vector<uint8_t>& Vec) {
+    size_t Count = 0;
+    for (uint8_t V : Vec) {
+      Count += (V != 0);
+    }
+    return Count;
+  };
+
+  // 1) Single-block wait loop calling straight-line leaf: do { ok = IsDone(&job); } while (!ok);
+  {
+    InlineExpansionTestEnv Env;
+    // Caller (+0x000): .loop: call IsDone (+0x100); test eax, eax; jz .loop; ret
+    Env.WriteCallRel32(0x000, 0x100);
+    Env.WriteBytes(0x005, {0x85, 0xC0, 0x74, 0xF7, 0xC3});
+    // IsDone (+0x100): mov eax, [rcx]; ret
+    Env.WriteBytes(0x100, {0x8B, 0x01, 0xC3});
+
+    auto Out = Env.AnalyzeSuspendAt(0x000);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.contains(reinterpret_cast<uint64_t>(Env.CodeBuf + 0x000)));
+    CHECK(CountNonZero(Out.IsCallLoopBackEdgeTarget) >= 1);
+    CHECK(!Out.IsPureLeafRetDAG);
+  }
+
+  // 2) Wait loop calling a Win64 stack-frame callee (multi-block IR when NeedsReturnAddrCheck or branchy)
+  {
+    InlineExpansionTestEnv Env;
+    // Caller (+0x000): .loop: call Check (+0x100); test eax, eax; jz .loop; ret
+    Env.WriteCallRel32(0x000, 0x100);
+    Env.WriteBytes(0x005, {0x85, 0xC0, 0x74, 0xF7, 0xC3});
+    // Check (+0x100): push rbx; sub rsp, 0x20; mov ebx, [rcx]; mov eax, ebx; add rsp, 0x20; pop rbx; ret
+    Env.WriteBytes(0x100, {0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x19, 0x89, 0xD8, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3});
+
+    auto Out = Env.AnalyzeSuspendAt(0x000);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.contains(reinterpret_cast<uint64_t>(Env.CodeBuf + 0x000)));
+    CHECK(CountNonZero(Out.IsCallLoopBackEdgeTarget) >= 1);
+    CHECK(!Out.IsPureLeafRetDAG);
+  }
+
+  // 3) Wait loop calling a depth-2 nested callee (A loop -> B -> C)
+  {
+    InlineExpansionTestEnv Env;
+    // Caller (+0x000): xor eax, eax; .loop: call B (+0x100); test eax, eax; jz .loop; ret
+    Env.WriteBytes(0x000, {0x31, 0xC0});
+    Env.WriteCallRel32(0x002, 0x100);
+    Env.WriteBytes(0x007, {0x85, 0xC0, 0x74, 0xF7, 0xC3});
+    // B (+0x100): push rbx; call C (+0x200); pop rbx; ret
+    Env.WriteBytes(0x100, {0x53});
+    Env.WriteCallRel32(0x101, 0x200);
+    Env.WriteBytes(0x106, {0x5B, 0xC3});
+    // C (+0x200): mov eax, [rcx]; ret
+    Env.WriteBytes(0x200, {0x8B, 0x01, 0xC3});
+
+    auto Out = Env.AnalyzeSuspendAt(0x000);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.contains(reinterpret_cast<uint64_t>(Env.CodeBuf + 0x002)));
+    CHECK(CountNonZero(Out.IsCallLoopBackEdgeTarget) >= 1);
+    CHECK(!Out.IsPureLeafRetDAG);
+  }
+
+  // 4) Non-looping caller of an inlined leaf keeps zero back-edge targets and remains a pure leaf-RET DAG
+  {
+    InlineExpansionTestEnv Env;
+    Env.WriteCallRel32(0x000, 0x100);
+    Env.WriteBytes(0x005, {0x83, 0xC0, 0x01, 0xC3}); // add eax, 1; ret
+    Env.WriteBytes(0x100, {0x8B, 0x01, 0xC3});       // mov eax, [rcx]; ret
+
+    auto Out = Env.AnalyzeSuspendAt(0x000);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.contains(reinterpret_cast<uint64_t>(Env.CodeBuf + 0x000)));
+    CHECK(CountNonZero(Out.IsCallLoopBackEdgeTarget) == 0);
+    CHECK(Out.IsPureLeafRetDAG);
+  }
+
+  // 5) Outer callee with BOTH its own internal loop AND a depth-2 nested call is rejected
+  {
+    InlineExpansionTestEnv Env;
+    Env.WriteCallRel32(0x000, 0x100);
+    Env.WriteBytes(0x005, {0xC3});
+    // B (+0x100): .loop: call C (+0x200); test eax, eax; jz .loop; ret
+    Env.WriteCallRel32(0x100, 0x200);
+    Env.WriteBytes(0x105, {0x85, 0xC0, 0x74, 0xF7, 0xC3});
+    // C (+0x200): mov eax, [rcx]; ret
+    Env.WriteBytes(0x200, {0x8B, 0x01, 0xC3});
+
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
   }
 }
 

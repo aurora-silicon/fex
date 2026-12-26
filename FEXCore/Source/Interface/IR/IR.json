@@ -171,7 +171,7 @@
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
-      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, u32:$GuestEntryOffset{0}, i1:$StartsInstruction{false}, u8:$NumPinnedFPRs{0}, u8:$LazyAFPEffect{0}, u8:$PartialRegFlags{0}, u64:$PinnedFPRSlots{0}": {
+      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, u32:$GuestEntryOffset{0}, i1:$StartsInstruction{false}, i1:$HasInlinedCall{false}, u8:$NumPinnedFPRs{0}, u8:$LazyAFPEffect{0}, u8:$PartialRegFlags{0}, u64:$PinnedFPRSlots{0}": {
         "SwitchGen": false,
         "RAOverride": "0",
         "JITDispatchOverride": "NoOp"

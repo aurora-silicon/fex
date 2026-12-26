@@ -195,6 +195,10 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     const auto* BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
     const uint32_t SrcID = BlockIROp->ID;
+    if (BlockIROp->HasInlinedCall) {
+      HasAnyCall = true;
+      Out.IsCallBlock[SrcID] = 1;
+    }
     if (BlockIROp->Last == BlockIROp->Begin) {
       AllBlocksLeafEligible = false;
       continue;
