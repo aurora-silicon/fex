@@ -2177,6 +2177,9 @@ DEF_OP(VBSL) {
     if (Dst == VectorTrue) {
       // Trivial case where we can perform the operation in place.
       bsl(Dst.Z(), Dst.Z(), VectorFalse.Z(), VectorMask.Z());
+    } else if (Dst != VectorFalse && Dst != VectorMask) {
+      movprfx(Dst.Z(), VectorTrue.Z());
+      bsl(Dst.Z(), Dst.Z(), VectorFalse.Z(), VectorMask.Z());
     } else {
       movprfx(VTMP1.Z(), VectorTrue.Z());
       bsl(VTMP1.Z(), VTMP1.Z(), VectorFalse.Z(), VectorMask.Z());

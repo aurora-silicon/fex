@@ -1460,10 +1460,12 @@ void OpDispatchBuilder::AVX128_VPERMQ(OpcodeArgs) {
 
   RefPair Result {};
 
+  const bool IsDstEqSrc = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
+
   // Crack the operation in to two halves and implement per half
   uint8_t SelectorLow = Selector & 0b1111;
   uint8_t SelectorHigh = (Selector >> 4) & 0b1111;
-  auto SelectLane = [this](uint8_t Selector, RefPair Src) -> Ref {
+  auto SelectLane = [this](uint8_t Selector, RefPair Src, bool PreferSrcLowBase) -> Ref {
     LOGMAN_THROW_A_FMT(Selector < 16, "Selector too large!");
 
     switch (Selector) {
@@ -1473,13 +1475,17 @@ void OpDispatchBuilder::AVX128_VPERMQ(OpcodeArgs) {
     case 0b00'11: return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src.Low, Src.High, 8);
     case 0b01'00: return Src.Low;
     case 0b01'01: return _VDupElement(OpSize::i128Bit, OpSize::i64Bit, Src.Low, 1);
-    case 0b01'10: return _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, Src.High, Src.Low);
+    case 0b01'10:
+      return PreferSrcLowBase ? _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 0, 0, Src.Low, Src.High) :
+                                _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, Src.High, Src.Low);
     case 0b01'11: return _VTrn2(OpSize::i128Bit, OpSize::i64Bit, Src.High, Src.Low);
     case 0b10'00: return _VZip(OpSize::i128Bit, OpSize::i64Bit, Src.Low, Src.High);
     case 0b10'01: return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src.High, Src.Low, 8);
     case 0b10'10: return _VDupElement(OpSize::i128Bit, OpSize::i64Bit, Src.High, 0);
     case 0b10'11: return _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src.High, Src.High, 8);
-    case 0b11'00: return _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, Src.Low, Src.High);
+    case 0b11'00:
+      return PreferSrcLowBase ? _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, Src.Low, Src.High) :
+                                _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 0, 0, Src.High, Src.Low);
     case 0b11'01: return _VTrn2(OpSize::i128Bit, OpSize::i64Bit, Src.Low, Src.High);
     case 0b11'10: return Src.High;
     case 0b11'11: return _VDupElement(OpSize::i128Bit, OpSize::i64Bit, Src.High, 1);
@@ -1489,8 +1495,8 @@ void OpDispatchBuilder::AVX128_VPERMQ(OpcodeArgs) {
 
   // The upper half comes first, so that the lower half can replace the source in place. "vpermq ymm0, ymm0, 0xd8"
   // after a pack is the usual form.
-  Result.High = SelectLane(SelectorHigh, Src);
-  Result.Low = SelectorLow == SelectorHigh ? Result.High : SelectLane(SelectorLow, Src);
+  Result.High = SelectLane(SelectorHigh, Src, false);
+  Result.Low = SelectorLow == SelectorHigh ? Result.High : SelectLane(SelectorLow, Src, IsDstEqSrc);
 
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
@@ -1902,20 +1908,23 @@ void OpDispatchBuilder::AVX128_VTESTP(OpcodeArgs, IR::OpSize ElementSize) {
   const bool SelfTest = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
 
-  // Unsigned 32-bit max preserves bit 31 as the logical OR of input sign bits:
-  // max_u32(a, b) >= 0x80000000 iff (a >= 0x80000000 || b >= 0x80000000).
-  // For 64-bit elements, unzipping the odd 32-bit halves brings each double's
-  // sign bit (bit 63) into bit 31 of a 32-bit lane.
+  if (Is128Bit) {
+    Ref Src2Low = SelfTest ? Src1.Low : AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, false).Low;
+    VTESTOpImpl(OpSize::i128Bit, ElementSize, Src1.Low, Src2Low);
+    return;
+  }
+
+  // Unsigned max preserves each lane's top bit as the logical OR of input sign bits.
   if (SelfTest) {
     // Self-test fast path: Dest & Dest == Dest, and ~Dest & Dest == 0 unconditionally -> CF = 1.
-    Ref Combined = Is128Bit ? Src1.Low : _VOr(OpSize::i128Bit, Src1.Low, Src1.High);
-    Ref Max {};
+    Ref Reduced {};
     if (ElementSize == OpSize::i32Bit) {
-      Max = _VUMaxV(OpSize::i128Bit, OpSize::i32Bit, Combined);
+      Reduced = _VOr(OpSize::i128Bit, Src1.Low, Src1.High);
     } else {
-      Ref Hi32 = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Combined, Combined);
-      Max = _VUMaxP(OpSize::i64Bit, OpSize::i32Bit, Hi32, Hi32);
+      // Pack all four doubles' high 32-bit halves into one 4x32-bit vector for a single umaxv.
+      Reduced = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src1.Low, Src1.High);
     }
+    Ref Max = _VUMaxV(OpSize::i128Bit, OpSize::i32Bit, Reduced);
     Ref GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Max, 0);
     // 64-bit tst against bit 31 clears bit 63 (N=0, SF=0), sets Z=(sign bits all 0),
     // and sets C=0 (with CFInverted=true -> x86 CF=1) and V=0 (OF=0) in one instruction.
@@ -1926,32 +1935,43 @@ void OpDispatchBuilder::AVX128_VTESTP(OpcodeArgs, IR::OpSize ElementSize) {
     return;
   }
 
-  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, true);
 
-  Ref ZfVec = _VAnd(OpSize::i128Bit, Src2.Low, Src1.Low);
-  Ref CfVec = _VAndn(OpSize::i128Bit, Src2.Low, Src1.Low);
-  if (!Is128Bit) {
-    // Merge both 128-bit halves with OR before sign-bit reduction so they share one reduction.
-    ZfVec = _VOr(OpSize::i128Bit, ZfVec, _VAnd(OpSize::i128Bit, Src2.High, Src1.High));
-    CfVec = _VOr(OpSize::i128Bit, CfVec, _VAndn(OpSize::i128Bit, Src2.High, Src1.High));
+  if (ElementSize == OpSize::i64Bit) {
+    // Pack all four doubles' high 32-bit halves into one 4x32-bit vector per source
+    // before AND/BIC, halving bitwise ops from 6 to 2 while keeping one SIMD->GPR crossing.
+    Ref S1Hi = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src1.Low, Src1.High);
+    Ref S2Hi = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src2.Low, Src2.High);
+    Ref ZfVec = _VAnd(OpSize::i128Bit, S2Hi, S1Hi);
+    Ref CfVec = _VAndn(OpSize::i128Bit, S2Hi, S1Hi);
+    Ref Pair = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec);
+    Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
+    Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Reduced, 0);
+
+    HandleNZCVWrite();
+    _TestNZ(OpSize::i64Bit, Both, _InlineConstant(1ull << 31));
+    SetCFInverted(Both, 63, true);
+    ZeroPF_AF();
+    return;
   }
 
-  // Pack ZfVec's reduced sign bit into lane 0 (bit 31) and CfVec's into lane 1 (bit 63)
-  // so both cross SIMD->GPR in a single 64-bit fmov.
-  Ref Pair {};
-  if (ElementSize == OpSize::i32Bit) {
-    Pair = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec);
-  } else {
-    Pair = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec);
-  }
-  Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
-  Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Reduced, 0);
+  // 256-bit VTESTPS: pack all eight floats' high 16-bit halves into one 8x16-bit vector per
+  // source so sign bits live in bit 15 of each halfword, then pairwise-reduce ZF and CF together.
+  Ref S1Hi = _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src1.Low, Src1.High);
+  Ref S2Hi = _VUnZip2(OpSize::i128Bit, OpSize::i16Bit, Src2.Low, Src2.High);
+  Ref ZfVec = _VAnd(OpSize::i128Bit, S2Hi, S1Hi);
+  Ref CfVec = _VAndn(OpSize::i128Bit, S2Hi, S1Hi);
+  Ref Pair1 = _VUMaxP(OpSize::i128Bit, OpSize::i16Bit, ZfVec, CfVec);
+  Ref Pair2 = _VUMaxP(OpSize::i128Bit, OpSize::i16Bit, Pair1, Pair1);
+  Ref Reduced = _VUMaxP(OpSize::i64Bit, OpSize::i16Bit, Pair2, Pair2);
+  Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Reduced, 0);
 
-  // 64-bit tst against bit 31 guarantees bit 63 is 0 (SF=0, OF=0) while setting ZF=(bit31 == 0)
-  // without shifting bit 31 down first.
+  // Both[15] holds the reduced ZF sign bit and Both[31] holds the reduced CF-inverted sign bit.
+  // 32-bit tst against bit 15 clears bit 31 (N=0, SF=0), sets Z=(ZF sign bits all 0),
+  // and zeroes C and V (OF=0).
   HandleNZCVWrite();
-  _TestNZ(OpSize::i64Bit, Both, _InlineConstant(1ull << 31));
-  SetCFInverted(Both, 63, true);
+  _TestNZ(OpSize::i32Bit, Both, _InlineConstant(1ull << 15));
+  SetCFInverted(Both, 31, true);
   ZeroPF_AF();
 }
 
@@ -2002,16 +2022,8 @@ void OpDispatchBuilder::AVX128_VPERMILReg(OpcodeArgs, IR::OpSize ElementSize) {
   RefPair Result {};
   if (ElementSize == OpSize::i64Bit) {
     // VPERMILPD selects lane 0 or 1 within each 128-bit half via bit 1 of each 64-bit control element.
-    // Shifting bit 1 to the sign bit and using CMLT #0 + DUP + BSL avoids constructing 16-byte TBL masks.
-    auto PermLanePD = [this](Ref SrcLane, Ref IdxLane) {
-      Ref Mask = _VCMPLTZ(OpSize::i128Bit, OpSize::i64Bit, _VShlI(OpSize::i128Bit, OpSize::i64Bit, IdxLane, 62));
-      Ref Lane0 = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, SrcLane, 0);
-      Ref Lane1 = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, SrcLane, 1);
-      return _VBSL(OpSize::i128Bit, Mask, Lane1, Lane0);
-    };
-
-    Result.Low = PermLanePD(Src.Low, Indices.Low);
-    Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : PermLanePD(Src.High, Indices.High);
+    Result.Low = VPERMILRegOpImpl(OpSize::i128Bit, OpSize::i64Bit, Src.Low, Indices.Low);
+    Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : VPERMILRegOpImpl(OpSize::i128Bit, OpSize::i64Bit, Src.High, Indices.High);
   } else {
     // VPERMILPS selects 32-bit lanes k in [0..3] via bits [1:0] of each control element.
     // Since 4*k + 3 <= 15 < 256, k * 0x04040404 + 0x03020100 builds all four byte indices
@@ -2055,9 +2067,12 @@ void OpDispatchBuilder::AVX128_VPERMD(OpcodeArgs) {
   Ref FinalLow = BuildIndices(Indices.Low);
   Ref FinalHigh = BuildIndices(Indices.High);
 
+  // Compute High before Low so that when Dst == Src, Src.Low dies at the second VTBL2
+  // and writes directly into Dst's SRA register without a trailing register move, while
+  // both VTBL2s remain adjacent and reuse the staged {Src.Low, Src.High} pair in {VTMP1, VTMP2}.
   RefPair Result {};
-  Result.Low = _VTBL2(OpSize::i128Bit, Src.Low, Src.High, FinalLow);
   Result.High = _VTBL2(OpSize::i128Bit, Src.Low, Src.High, FinalHigh);
+  Result.Low = _VTBL2(OpSize::i128Bit, Src.Low, Src.High, FinalLow);
 
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }

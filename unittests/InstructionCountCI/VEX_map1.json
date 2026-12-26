@@ -3610,7 +3610,7 @@
       ]
     },
     "vcvtps2dq ymm0, ymm1": {
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "Comment": [
         "Map 1 0b01 0x5b 256-bit"
       ],
@@ -3625,9 +3625,8 @@
         "not z0.s, p0/m, z4.s",
         "movprfx z2.s, p0/z, z4.s",
         "orr z2.s, p0/m, z2.s, z0.s",
-        "movprfx z0, z5",
-        "bsl z0.d, z0.d, z3.d, z2.d",
-        "mov z16.d, z0.d"
+        "movprfx z16, z5",
+        "bsl z16.d, z16.d, z3.d, z2.d"
       ]
     },
     "vcvttps2dq xmm0, xmm1": {
@@ -3644,7 +3643,7 @@
       ]
     },
     "vcvttps2dq ymm0, ymm1": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": [
         "Map 1 0b10 0x5b 256-bit"
       ],
@@ -3658,9 +3657,8 @@
         "not z0.s, p0/m, z3.s",
         "movprfx z3.s, p0/z, z3.s",
         "orr z3.s, p0/m, z3.s, z0.s",
-        "movprfx z0, z4",
-        "bsl z0.d, z0.d, z2.d, z3.d",
-        "mov z16.d, z0.d"
+        "movprfx z16, z4",
+        "bsl z16.d, z16.d, z2.d, z3.d"
       ]
     },
     "vsubps xmm0, xmm1, xmm2": {
@@ -4888,7 +4886,7 @@
       ]
     },
     "vcvttpd2dq xmm0, ymm1": {
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 14,
       "Comment": [
         "Map 1 0b01 0xe6 256-bit"
       ],
@@ -4905,9 +4903,8 @@
         "orr z3.d, p0/m, z3.d, z0.d",
         "shrnb z3.s, z3.d, #32",
         "uzp1 z3.s, z3.s, z3.s",
-        "movprfx z0, z4",
-        "bsl z0.d, z0.d, z2.d, z3.d",
-        "mov z16.d, z0.d"
+        "movprfx z16, z4",
+        "bsl z16.d, z16.d, z2.d, z3.d"
       ]
     },
     "vcvtdq2pd xmm0, xmm1": {
@@ -4948,7 +4945,7 @@
       ]
     },
     "vcvtpd2dq xmm0, ymm1": {
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 15,
       "Comment": [
         "Map 1 0b11 0xe6 256-bit"
       ],
@@ -4966,9 +4963,8 @@
         "orr z2.d, p0/m, z2.d, z0.d",
         "shrnb z2.s, z2.d, #32",
         "uzp1 z2.s, z2.s, z2.s",
-        "movprfx z0, z5",
-        "bsl z0.d, z0.d, z3.d, z2.d",
-        "mov z16.d, z0.d"
+        "movprfx z16, z5",
+        "bsl z16.d, z16.d, z3.d, z2.d"
       ]
     },
     "vmovntdq [rax], xmm0": {

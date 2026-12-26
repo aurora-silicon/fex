@@ -141,16 +141,15 @@
       ]
     },
     "vpermq ymm0, ymm1, 12": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x00 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #208]",
-        "dup v3.2d, v17.d[0]",
-        "mov v16.16b, v17.16b",
-        "mov v16.d[1], v2.d[1]",
-        "str q3, [x28, #192]"
+        "ldr q16, [x28, #208]",
+        "dup v2.2d, v17.d[0]",
+        "mov v16.d[0], v17.d[0]",
+        "str q2, [x28, #192]"
       ]
     },
     "vpermq ymm0, ymm1, 13": {
