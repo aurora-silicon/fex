@@ -255,6 +255,13 @@ private:
   void EmitVStoreVectorMaskedPairStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVLoadVectorGatherMaskedStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitVLoadVectorGatherMaskedQPSStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int32_t Direction);
+  void EmitMemSetBackwardStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int32_t Direction, bool OutlineOverlap);
+  void EmitMemCpyOverlapBody(uint32_t Size, int32_t Direction);
+  void EmitMemCpyBackwardStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitMemCpyForwardOverlapStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitMemCpyBackwardOverlapStub(const IR::IROp_Header* IROp, IR::Ref Node);
 
   // Raises #DE for one division.
   struct PendingDivideErrorStub {
