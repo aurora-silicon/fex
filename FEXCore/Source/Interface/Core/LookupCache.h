@@ -1615,24 +1615,34 @@ public:
       if (const auto* Snap = NewMap.GetCarriedSnapshot()) {
         fextl::vector<std::pair<uint64_t, uint64_t>> ExtraPageEntries;
         fextl::vector<std::pair<uint64_t, uint64_t>> AllResolved;
+        // A thread can also move before retirement, with live entries still in its L1. Once all tags have been cleared,
+        // only the addresses we resolve below need to be put back.
+        const bool Cleared = ClearDenseL1();
         bool AnyErased = false;
         for (auto PageIt = CachedCodePages.begin(); PageIt != CachedCodePages.end();) {
           const auto Page = PageIt->first;
           auto& Entries = PageIt->second;
           if (!Snap->Pages.contains(Page)) {
-            for (const auto Address : Entries) {
-              DropCacheEntry(Address);
+            if (!Cleared) {
+              for (const auto Address : Entries) {
+                DropCacheEntry(Address);
+              }
             }
             PageIt = CachedCodePages.erase(PageIt);
             AnyErased = true;
             continue;
           }
+          const auto First = AllResolved.size();
           for (auto It = Entries.begin(); It != Entries.end();) {
             const auto Address = *It;
             const auto Found = Snap->Entries.find(Address);
             if (Found == Snap->Entries.end()) {
-              DropCacheEntry(Address);
-              It = Entries.erase(It);
+              if (Cleared) {
+                ++It;
+              } else {
+                DropCacheEntry(Address);
+                It = Entries.erase(It);
+              }
               continue;
             }
             const auto& CE = Found->second;
@@ -1649,10 +1659,18 @@ public:
             AllResolved.emplace_back(Address, CE.HostCode);
             ++It;
           }
-          if (Entries.empty()) {
+          if (AllResolved.size() == First) {
             PageIt = CachedCodePages.erase(PageIt);
             AnyErased = true;
           } else {
+            // On a dense L1 we skipped erasing individual misses. Refill a partially surviving page from its slice of
+            // AllResolved, reusing its storage. Leave pages with no misses alone.
+            if (Cleared && AllResolved.size() - First != Entries.size()) {
+              Entries.clear();
+              for (size_t i = First; i < AllResolved.size(); ++i) {
+                Entries.insert(AllResolved[i].first);
+              }
+            }
             ++PageIt;
           }
         }
