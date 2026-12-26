@@ -231,8 +231,43 @@ ExitFunctionECFusedFastReturn:
   ret x12                 // HW-RAS-matched return to l_CallReturn / l_ExitReturnToEC
 
 fused_ret_slow:
+  // If returning via CallRetStack miss from a zero-FPCR NoFP fused leaf bridge, clear
+  // FPCR.NEP|AH and AFPActive before branching to check_target_ec (which may return to
+  // a native ARM64EC exit thunk expecting clean native FPCR).
+  cbz x15, 1f
+  cbz x16, 1f
+  ldrb w17, [x16, #0x534] // CpuStateFrame::AFPActive
+  cbz w17, 1f
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x16, #0x534] // CpuStateFrame::AFPActive = 0
+1:
   mov x9, x30
   b check_target_ec
+
+  // Cold suspend/misaligned-SP exits for ExitFunctionECFusedNoFP_* bridges: clear
+  // FPCR.NEP|AH and AFPActive before delegating to ExitFunctionSuspendPoint /
+  // ExitFunctionSuspendResumePoint (zero overhead on the hot NoFP call path).
+.balign 16
+ExitFunctionNoFPSuspendPoint:
+  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive
+  cbz w17, ExitFunctionSuspendPoint
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  b ExitFunctionSuspendPoint
+
+.balign 16
+ExitFunctionNoFPMisaligned:
+  ldrb w17, [x28, #0x534] // CpuStateFrame::AFPActive
+  cbz w17, ExitFunctionSuspendResumePoint
+  mrs x17, fpcr
+  and x17, x17, #~6 // NEP + AH (preserve FIZ = MXCSR.DAZ)
+  msr fpcr, x17
+  strb wzr, [x28, #0x534] // CpuStateFrame::AFPActive = 0
+  b ExitFunctionSuspendResumePoint
 
 .macro FUSED_LOAD_ARGS_4
 .endm
@@ -471,6 +506,100 @@ DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret0, 0
 DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret1, 1
 DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret2, 2
 DEFINE_EXIT_FUNCTION_EC_FUSED_SRET Sret3, 3
+
+  // Zero-FPCR, zero-QSave fused ARM64EC entry + call + fast-return bridges for verified
+  // NoFP native leaves (`VerifyArm64ECNoFPLeaf`): runs with InSimulation == 0 and a minimal
+  // 16-byte `.seh_proc` frame (full native SEH unwinding + cooperative suspend), skipping
+  // `mrs`/`msr fpcr` and all 10 `stp`/`ldp q6..q15` (320 bytes of stack traffic).
+.macro DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Name, Arity, CopyRet
+.balign 16
+.global ExitFunctionECFusedNoFP_\Name
+ExitFunctionECFusedNoFP_\Name:
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  strb wzr, [x16, #0x0]   // ChpeV2CpuAreaInfo->InSimulation = 0
+  ldr w17, [x28, #0x530]  // CpuStateFrame::SuspendDoorbell
+  cbnz w17, ExitFunctionNoFPSuspendPoint
+
+  mov x4, sp
+  tbz x4, #3, ExitFunctionNoFPMisaligned
+  ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
+  mov sp, x4
+
+.global ExitFunctionECFusedNoFP_\Name\()_Body
+ExitFunctionECFusedNoFP_\Name\()_Body:
+.seh_proc ExitFunctionECFusedNoFP_\Name\()_Body
+  stp x29, x30, [sp, #-16]!
+  .seh_save_fplr_x 16
+  mov x29, sp
+  .seh_set_fp
+  .seh_endprologue
+  FUSED_LOAD_ARGS_\Arity
+  blr x9
+  .if \CopyRet
+  mov x8, x0
+  .endif
+  .seh_startepilogue
+  ldp x29, x30, [sp], #16
+  .seh_save_fplr_x 16
+  .seh_endepilogue
+  b ExitFunctionECFusedFastReturn
+.seh_endproc
+.endm
+
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Void4, 4, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Int4,  4, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Void5, 5, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Int5,  5, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Void6, 6, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Int6,  6, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Void7, 7, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Int7,  7, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Void8, 8, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP Int8,  8, 1
+
+  // Zero-FPCR, zero-QSave fused ARM64EC hidden `sret` bridge (32-byte `.seh_proc` frame
+  // saving only x29, x30, and x19; elides `mrs`/`msr fpcr` and all 10 `stp`/`ldp q6..q15`).
+.macro DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP_SRET Name, ShiftCount
+.balign 16
+.global ExitFunctionECFusedNoFP_\Name
+ExitFunctionECFusedNoFP_\Name:
+  ldr x16, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  strb wzr, [x16, #0x0]   // ChpeV2CpuAreaInfo->InSimulation = 0
+  ldr w17, [x28, #0x530]  // CpuStateFrame::SuspendDoorbell
+  cbnz w17, ExitFunctionNoFPSuspendPoint
+
+  mov x4, sp
+  tbz x4, #3, ExitFunctionNoFPMisaligned
+  ldr lr, [x4], #0x8 // Pop x64 return address into lr (x30)
+  mov sp, x4
+
+.global ExitFunctionECFusedNoFP_\Name\()_Body
+ExitFunctionECFusedNoFP_\Name\()_Body:
+.seh_proc ExitFunctionECFusedNoFP_\Name\()_Body
+  stp x29, x30, [sp, #-32]!
+  .seh_save_fplr_x 32
+  str x19, [sp, #16]
+  .seh_save_reg x19, 16
+  mov x29, sp
+  .seh_set_fp
+  .seh_endprologue
+  FUSED_SRET_ARGS_\ShiftCount
+  blr x9
+  mov x8, x19
+  .seh_startepilogue
+  ldr x19, [sp, #16]
+  .seh_save_reg x19, 16
+  ldp x29, x30, [sp], #32
+  .seh_save_fplr_x 32
+  .seh_endepilogue
+  b ExitFunctionECFusedFastReturn
+.seh_endproc
+.endm
+
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP_SRET Sret0, 0
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP_SRET Sret1, 1
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP_SRET Sret2, 2
+DEFINE_EXIT_FUNCTION_EC_FUSED_NOFP_SRET Sret3, 3
 
   // This table will contain all of the possible SVC #x instructions that we might need.
   // We index into this table in DIRECT_SYSCALL_WRAPPER based on the syscall number we find
