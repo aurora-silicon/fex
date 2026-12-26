@@ -2078,32 +2078,34 @@
       ]
     },
     "vcvtps2ph xmm0, xmm1, 00000001b": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "-inf rounding",
         "Map 3 0b01 0x1D 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mrs x20, fpcr",
-        "tbz w20, #23, #+0x1c",
-        "tbnz w20, #22, #+0x18",
+        "mrs x0, fpcr",
+        "ubfx x20, x0, #22, #2",
+        "sub x20, x20, #0x2 (2)",
+        "cbnz x20, #+0x18",
         "fcvtn v16.4h, v17.4s",
-        "tbnz x20, #63, #+0x24",
+        "cbnz x20, #+0x24",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vcvtps2ph xmm0, xmm1, 00000010b": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "+inf rounding",
         "Map 3 0b01 0x1D 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mrs x20, fpcr",
-        "tbz w20, #22, #+0x1c",
-        "tbnz w20, #23, #+0x18",
+        "mrs x0, fpcr",
+        "ubfx x20, x0, #22, #2",
+        "sub x20, x20, #0x1 (1)",
+        "cbnz x20, #+0x18",
         "fcvtn v16.4h, v17.4s",
-        "tbnz x20, #63, #+0x24",
+        "cbnz x20, #+0x24",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -2151,36 +2153,38 @@
       ]
     },
     "vcvtps2ph xmm0, ymm1, 00000001b": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "-inf rounding",
         "Map 3 0b01 0x1D 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "mrs x20, fpcr",
-        "tbz w20, #23, #+0x20",
-        "tbnz w20, #22, #+0x1c",
+        "mrs x0, fpcr",
+        "ubfx x20, x0, #22, #2",
+        "sub x20, x20, #0x2 (2)",
+        "cbnz x20, #+0x1c",
         "fcvtn v16.4h, v17.4s",
         "fcvtn2 v16.8h, v2.4s",
-        "tbnz x20, #63, #+0x24",
+        "cbnz x20, #+0x24",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vcvtps2ph xmm0, ymm1, 00000010b": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "+inf rounding",
         "Map 3 0b01 0x1D 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #208]",
-        "mrs x20, fpcr",
-        "tbz w20, #22, #+0x20",
-        "tbnz w20, #23, #+0x1c",
+        "mrs x0, fpcr",
+        "ubfx x20, x0, #22, #2",
+        "sub x20, x20, #0x1 (1)",
+        "cbnz x20, #+0x1c",
         "fcvtn v16.4h, v17.4s",
         "fcvtn2 v16.8h, v2.4s",
-        "tbnz x20, #63, #+0x24",
+        "cbnz x20, #+0x24",
         "stp xzr, xzr, [x28, #192]"
       ]
     },

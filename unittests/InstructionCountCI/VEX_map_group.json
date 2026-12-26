@@ -563,7 +563,7 @@
       ]
     },
     "vldmxcsr [rax]": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 12,
       "Comment": [
         "Map group 15 0b010"
       ],
@@ -573,11 +573,13 @@
         "str w20, [x28, #972]",
         "ubfx w21, w20, #13, #3",
         "rbit w1, w21",
-        "bfxil w1, w21, #2, #1",
+        "lsr w1, w1, #30",
         "mrs x0, fpcr",
-        "eor w2, w0, w1, ror #8",
-        "and w2, w2, #0x1c00000",
-        "cbnz w2, #+0xc"
+        "mov x2, x0",
+        "bfi x0, x21, #22, #3",
+        "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0xc"
       ]
     },
     "vstmxcsr [rax]": {

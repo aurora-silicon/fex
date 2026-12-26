@@ -130,78 +130,56 @@ DEF_OP(Break) {
 
 DEF_OP(SetRoundingMode) {
   auto Op = IROp->C<IR::IROp_SetRoundingMode>();
+  auto Src = GetReg(Op->RoundMode);
+  auto MXCSR = GetReg(Op->MXCSR);
 
-  // Remap x86 rounding mode (RN=00, RM=01, RP=10, RZ=11) to ARM64 FPCR.RMode
-  // (RN=00, RP=01, RM=10, RZ=11) by swapping bits [1:0].
+  // Need to remap rounding mode from order nearest, neg inf, pos inf, toward
+  // zero. Just swapping 01 and 10. That's a bitfield reverse. Round mode is in
+  // bottom two bits. After reversing as a 32-bit operation, it'll be in [31:30]
   static_assert(FEXCore::ToUnderlying(IR::RoundMode::Nearest) == 0);
   static_assert(FEXCore::ToUnderlying(IR::RoundMode::NegInfinity) == 1);
   static_assert(FEXCore::ToUnderlying(IR::RoundMode::PosInfinity) == 2);
   static_assert(FEXCore::ToUnderlying(IR::RoundMode::TowardsZero) == 3);
 
-  // VIXL simulator doesn't support anything beyond ties-to-even rounding; without SetDAZ nothing in FPCR changes.
-  if (!Op->SetDAZ && !CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
-    return;
-  }
+  rbit(ARMEmitter::Size::i32Bit, TMP2, Src);
+  // and extract
+  lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 30);
 
-  // Compute TMP3 = (old_FPCR ^ new_FPCR) masked strictly to the updated FPCR bits (with upper 32 bits 0).
-  // Writing FPCR is expensive even when unchanged and most writes are no-ops, so EmitSetRoundingModeStub
-  // applies TMP1 ^= TMP3 and executes msr FPCR out of line. Do not touch NZCV because host flags may hold
-  // live guest flags here.
-  auto& Stub = AddOpStub(&Arm64JITCore::EmitSetRoundingModeStub, IROp, Node);
+  mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+  mov(ARMEmitter::Size::i64Bit, TMP3, TMP1);
 
   if (Op->SetDAZ) {
-    // Only MXCSR updates carry FTZ (FPCR.FZ, bit 24) and DAZ (FPCR.FIZ, bit 0); x87 control word
+    // Only MXCSR updates carry FTZ (FPCR.FZ) and DAZ (FPCR.FIZ); x87 control word
     // updates must only change FPCR.RMode and preserve existing FTZ/DAZ state.
-    auto Src = GetReg(Op->RoundMode);
-    auto MXCSR = GetReg(Op->MXCSR);
-
     if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
-      // rbit places {R0, R1} in TMP2[31:30]; bfxil places FTZ (Src[2]) in TMP2[0].
-      // ROR #8 aligns {FTZ, R0, R1} directly to FPCR[24:22].
-      rbit(ARMEmitter::Size::i32Bit, TMP2, Src);
-      bfxil(ARMEmitter::Size::i32Bit, TMP2, Src, 2, 1);
-      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
-      eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, TMP2, ARMEmitter::ShiftType::ROR, 8);
-      and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 7U << 22);
+      // Insert {FTZ, R1, R0} into FPCR[24:22], then overwrite [23:22] with bit-reversed {R0, R1}.
+      bfi(ARMEmitter::Size::i64Bit, TMP1, Src, 22, 3);
+      bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 22, 2);
     } else {
-      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
-      eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, Src, ARMEmitter::ShiftType::LSL, 22);
-      and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 1U << 24);
+      lsr(ARMEmitter::Size::i64Bit, TMP2, Src, 2);
+      bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 24, 1);
     }
 
     if (HostSupportsAFP) {
-      // Compare FPCR.FIZ (bit 0) against MXCSR.DAZ (bit 6) and insert diff into TMP3[0].
-      eor(ARMEmitter::Size::i32Bit, TMP2, TMP1, MXCSR, ARMEmitter::ShiftType::LSR, 6);
-      bfxil(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0, 1);
+      // Extract DAZ from MXCSR and insert into FPCR.FIZ
+      bfxil(ARMEmitter::Size::i64Bit, TMP1, MXCSR, 6, 1);
     }
-  } else {
-    uint64_t ConstRoundMode = 0;
-    if (IsInlineConstant(Op->RoundMode, &ConstRoundMode)) {
-      const uint32_t ArmRMode = static_cast<uint32_t>(((ConstRoundMode & 1ULL) << 1) | ((ConstRoundMode >> 1) & 1ULL));
-      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
-      if (ArmRMode == 0) {
-        and_(ARMEmitter::Size::i32Bit, TMP3, TMP1, 3U << 22);
-      } else {
-        eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, static_cast<uint64_t>(ArmRMode) << 22);
-        and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 3U << 22);
-      }
-    } else {
-      // rbit places {R0, R1} in TMP2[31:30]; LSR #8 aligns them to FPCR[23:22].
-      auto Src = GetReg(Op->RoundMode);
-      rbit(ARMEmitter::Size::i32Bit, TMP2, Src);
-      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
-      eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, TMP2, ARMEmitter::ShiftType::LSR, 8);
-      and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 3U << 22);
-    }
+  } else if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
+    // vixl simulator doesn't support anything beyond ties-to-even rounding
+    // Insert the rounding flags
+    bfi(ARMEmitter::Size::i64Bit, TMP1, TMP2, 22, 2);
   }
 
-  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP3, &Stub.ColdLabel);
+  // Now save the new FPCR. Writing it is expensive even when unchanged, and most writes don't change it. So the write is in a stub, which
+  // leaves the usual case without a taken branch. Compare with EOR and CBNZ, because the host flags hold guest flags here.
+  auto& Stub = AddOpStub(&Arm64JITCore::EmitSetRoundingModeStub, IROp, Node);
+  eor(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+  cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP3, &Stub.ColdLabel);
   BindOrRestart(&Stub.ResumeLabel);
 }
 
 void Arm64JITCore::EmitSetRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node) {
-  // TMP1 = current FPCR, TMP3 = differing bits (old ^ new) with upper 32 bits zero.
-  eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
+  // TMP1 = the new FPCR
   msr(ARMEmitter::SystemRegister::FPCR, TMP1);
 }
 
@@ -236,38 +214,28 @@ DEF_OP(PushRoundingMode) {
   }
 
   if (CanUseSkipStub) {
-    // Fast path when FPCR.RMode already matches Op->RoundMode: avoid both serializing msr FPCR writes
-    // and preserve host NZCV (live guest flags may cross vcvtps2ph).
-    // Mode 0 (RN) keeps Dest == 0 on match so PopRoundingMode uses cbnz (avoids Apple Silicon mrs->tbnz penalty).
-    // Modes 1/2 (RM/RP) test bits 22/23 directly with tbz/tbnz (-1 insn vs ubfx+sub+cbnz) and tag bit 63 (RES0) in the stub.
+    // Fast path when FPCR.RMode already matches the requested mode: avoid both serializing FPCR writes
+    // by encoding Dest == 0 (unchanged) and moving the msr FPCR write/restore into out-of-line stubs.
+    // Do not touch NZCV because host flags may hold live guest flags across vcvtps2ph.
     RoundingSkipStubReg = Dest;
-    RoundingSkipStubUsesBit63 = (Op->RoundMode != 0);
     auto& Stub = AddOpStub(&Arm64JITCore::EmitPushRoundingModeStub, IROp, Node);
+    mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
     if (Op->RoundMode == 0) {
-      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
       and_(ARMEmitter::Size::i64Bit, Dest, TMP1, 3ULL << 22);
-      cbnz_OrRestart(ARMEmitter::Size::i64Bit, Dest, &Stub.ColdLabel);
-    } else if (Op->RoundMode == 1) {
-      // NegInfinity (ARM RMode = 0b10: bit 23 = 1, bit 22 = 0)
-      mrs(Dest, ARMEmitter::SystemRegister::FPCR);
-      tbz_OrRestart(Dest, 23, &Stub.ColdLabel);
-      tbnz_OrRestart(Dest, 22, &Stub.ColdLabel);
     } else {
-      LOGMAN_THROW_A_FMT(Op->RoundMode == 2, "expect a valid round mode");
-      // PosInfinity (ARM RMode = 0b01: bit 23 = 0, bit 22 = 1)
-      mrs(Dest, ARMEmitter::SystemRegister::FPCR);
-      tbz_OrRestart(Dest, 22, &Stub.ColdLabel);
-      tbnz_OrRestart(Dest, 23, &Stub.ColdLabel);
+      LOGMAN_THROW_A_FMT(Op->RoundMode == 1 || Op->RoundMode == 2, "expect a valid round mode");
+      const uint64_t ArmRMode = (Op->RoundMode == 2 ? 1ULL : 2ULL);
+      ubfx(ARMEmitter::Size::i64Bit, Dest, TMP1, 22, 2);
+      sub(ARMEmitter::Size::i64Bit, Dest, Dest, ArmRMode);
     }
+    cbnz_OrRestart(ARMEmitter::Size::i64Bit, Dest, &Stub.ColdLabel);
     BindOrRestart(&Stub.ResumeLabel);
     return;
   }
 
   RoundingSkipStubReg = ARMEmitter::Reg::zr;
-  RoundingSkipStubUsesBit63 = false;
 
-  // Save the old rounding mode (Mode 3 / TowardsZero stays inline to avoid 4 taken cold-stub
-  // branches under default RN MXCSR).
+  // Save the old rounding mode
   mrs(Dest, ARMEmitter::SystemRegister::FPCR);
 
   // Insert the rounding flags, reversing the mode bits as above
@@ -287,23 +255,21 @@ DEF_OP(PushRoundingMode) {
 }
 
 void Arm64JITCore::EmitPushRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref Node) {
+  // TMP1 holds the original FPCR value read in PushRoundingMode.
   auto Op = IROp->C<IR::IROp_PushRoundingMode>();
   auto Dest = GetReg(Node);
   if (Op->RoundMode == 0) {
-    // TMP1 holds the original FPCR value read in PushRoundingMode (with non-zero RMode bits [23:22],
-    // so Dest = TMP1 is guaranteed non-zero).
+    // Original FPCR had non-zero RMode bits [23:22], so Dest = TMP1 is guaranteed non-zero.
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, ~(3ULL << 22));
     msr(ARMEmitter::SystemRegister::FPCR, TMP2);
     mov(ARMEmitter::Size::i64Bit, Dest, TMP1);
   } else {
-    // Dest holds the original FPCR value read in PushRoundingMode (with bit 63 == 0).
-    LOGMAN_THROW_A_FMT(Op->RoundMode == 1 || Op->RoundMode == 2, "expect a valid round mode");
     const uint64_t ArmRMode = (Op->RoundMode == 2 ? 1ULL : 2ULL);
-    and_(ARMEmitter::Size::i64Bit, TMP1, Dest, ~(3ULL << 22));
-    orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, ArmRMode << 22);
-    msr(ARMEmitter::SystemRegister::FPCR, TMP1);
-    // Tag bit 63 (RES0 in FPCR) so PopRoundingMode knows FPCR was modified.
-    orr(ARMEmitter::Size::i64Bit, Dest, Dest, 1ULL << 63);
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, ~(3ULL << 22));
+    orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, ArmRMode << 22);
+    msr(ARMEmitter::SystemRegister::FPCR, TMP2);
+    // Tag bit 63 (RES0 in FPCR) so Dest is guaranteed non-zero even when original FPCR == 0.
+    orr(ARMEmitter::Size::i64Bit, Dest, TMP1, 1ULL << 63);
   }
 }
 
@@ -315,15 +281,9 @@ DEF_OP(PopRoundingMode) {
   auto Op = IROp->C<IR::IROp_PopRoundingMode>();
   auto SavedFPCR = GetReg(Op->FPCR);
   if (SavedFPCR == RoundingSkipStubReg && RoundingSkipStubReg != ARMEmitter::Reg::zr) {
-    const bool UsesBit63 = RoundingSkipStubUsesBit63;
     RoundingSkipStubReg = ARMEmitter::Reg::zr;
-    RoundingSkipStubUsesBit63 = false;
     auto& Stub = AddOpStub(&Arm64JITCore::EmitPopRoundingModeStub, IROp, Node);
-    if (UsesBit63) {
-      tbnz_OrRestart(SavedFPCR, 63, &Stub.ColdLabel);
-    } else {
-      cbnz_OrRestart(ARMEmitter::Size::i64Bit, SavedFPCR, &Stub.ColdLabel);
-    }
+    cbnz_OrRestart(ARMEmitter::Size::i64Bit, SavedFPCR, &Stub.ColdLabel);
     BindOrRestart(&Stub.ResumeLabel);
     return;
   }
@@ -331,8 +291,6 @@ DEF_OP(PopRoundingMode) {
   if (HostLazyAFP) {
     // Set AFPActive non-zero before msr so hardware NEP|AH == 1 is never observed with AFPActive == 0,
     // then synchronize AFPActive with the restored FPCR's NEP|AH bits (bits [2:1]) without clobbering NZCV.
-    // PushRoundingMode calls EnsureAFPActive() before saving SavedFPCR, so NEP|AH stays enabled and
-    // BlockAFPEnsured remains valid (matching LazyAFPAnalysis::Effect::None for OP_POPROUNDINGMODE).
     movz(ARMEmitter::Size::i32Bit, TMP1, 1);
     strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
   }
@@ -340,6 +298,7 @@ DEF_OP(PopRoundingMode) {
   if (HostLazyAFP) {
     and_(ARMEmitter::Size::i64Bit, TMP1, SavedFPCR, (1U << 2) | (1U << 1));
     strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
+    InvalidateBlockAFPEnsured();
   }
 }
 
@@ -348,8 +307,6 @@ void Arm64JITCore::EmitPopRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref 
   auto SavedFPCR = GetReg(Op->FPCR);
   and_(ARMEmitter::Size::i64Bit, TMP1, SavedFPCR, ~(1ULL << 63));
   if (HostLazyAFP) {
-    // Keep AFPActive non-zero before msr so hardware NEP|AH == 1 is never observed with AFPActive == 0,
-    // then synchronize AFPActive with the restored FPCR's NEP|AH bits (bits [2:1]) without clobbering NZCV.
     movz(ARMEmitter::Size::i32Bit, TMP2, 1);
     strb(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
   }
