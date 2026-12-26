@@ -94,6 +94,8 @@ namespace {
     case OP_SUBWITHFLAGS:
     case OP_CMPPAIRZ:
     case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
     case OP_ANDWITHFLAGS:
     case OP_TESTNZ:
     case OP_TESTZ:

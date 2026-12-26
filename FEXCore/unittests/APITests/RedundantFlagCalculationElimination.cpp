@@ -1966,3 +1966,78 @@ TEST_CASE("RFCE - RmifNZCV mask narrowing, single-bit LoadNZCV cset, dead-CF ADC
     CHECK(HasSelect);
   }
 }
+
+TEST_CASE("RFCE - SubExtNZCV and SubShiftNZCV dead elimination") {
+  auto RunCompare = [](bool UseExt, bool LiveFlags, bool APFLG) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref A = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref B = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    Ref Prod = IREmit._SMull(A, B);
+    Ref Low = IREmit._Mul(OpSize::i32Bit, A, B);
+    Ref Store = IREmit._StoreRegister(Low, OpSize::i64Bit);
+    Store->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+
+    if (UseExt) {
+      IREmit._SubExtNZCV(OpSize::i64Bit, Prod, Prod, OpSize::i32Bit, true);
+    } else {
+      IREmit._SubShiftNZCV(OpSize::i64Bit, Prod, Low, ShiftType::ASR, 63);
+    }
+    Ref Zero = IREmit._InlineConstant(0);
+    IREmit._CondSubNZCV(OpSize::i64Bit, Zero, Zero, CondClass::EQ, 0x1);
+
+    if (!LiveFlags) {
+      IREmit._InvalidateFlags(~0U);
+    }
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(APFLG)->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    struct Result {
+      bool HasSubExt {};
+      bool HasSubShift {};
+      bool HasCondSub {};
+      uint32_t ProdUses {};
+    } Res;
+
+    Res.ProdUses = Prod->GetUses();
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      Res.HasSubExt |= IROp->Op == OP_SUBEXTNZCV;
+      Res.HasSubShift |= IROp->Op == OP_SUBSHIFTNZCV;
+      Res.HasCondSub |= IROp->Op == OP_CONDSUBNZCV;
+    }
+    return Res;
+  };
+
+  for (const bool APFLG : {false, true}) {
+    // Dead flags: SubExtNZCV/SubShiftNZCV + CondSubNZCV removed, leaving Prod unused for RA DCE.
+    const auto DeadExt = RunCompare(/*UseExt=*/true, /*LiveFlags=*/false, APFLG);
+    CHECK_FALSE(DeadExt.HasSubExt);
+    CHECK_FALSE(DeadExt.HasCondSub);
+    CHECK(DeadExt.ProdUses == 0);
+
+    const auto DeadShift = RunCompare(/*UseExt=*/false, /*LiveFlags=*/false, APFLG);
+    CHECK_FALSE(DeadShift.HasSubShift);
+    CHECK_FALSE(DeadShift.HasCondSub);
+    CHECK(DeadShift.ProdUses == 0);
+
+    // Live flags: keep SubExtNZCV/SubShiftNZCV and CondSubNZCV.
+    const auto LiveExt = RunCompare(/*UseExt=*/true, /*LiveFlags=*/true, APFLG);
+    CHECK(LiveExt.HasSubExt);
+    CHECK(LiveExt.HasCondSub);
+    CHECK(LiveExt.ProdUses == 2);
+
+    const auto LiveShift = RunCompare(/*UseExt=*/false, /*LiveFlags=*/true, APFLG);
+    CHECK(LiveShift.HasSubShift);
+    CHECK(LiveShift.HasCondSub);
+    CHECK(LiveShift.ProdUses == 1);
+  }
+}

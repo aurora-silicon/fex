@@ -178,6 +178,8 @@ constexpr bool IsNonBarrierOp(IROps Op) {
   case OP_SUBWITHFLAGS:
   case OP_CMPPAIRZ:
   case OP_SUBNZCV:
+  case OP_SUBSHIFTNZCV:
+  case OP_SUBEXTNZCV:
   case OP_OR:
   case OP_ORLSHL:
   case OP_ORLSHR:
@@ -280,13 +282,14 @@ constexpr auto OpTraits = [] {
     Ret[Op] |= TRAIT_PATTERN;
   }
   for (auto Op :
-       {OP_COPY,     OP_BFE,        OP_SBFE,         OP_BFI,          OP_BFXIL,        OP_AND,          OP_OR,       OP_ANDN,
-        OP_XOR,      OP_NOT,        OP_ADD,          OP_SUB,          OP_MUL,          OP_UMUL,         OP_MULADD,   OP_MULSUB,
-        OP_NEG,      OP_ADDSHIFT,   OP_SUBSHIFT,     OP_ANDSHIFT,     OP_XORSHIFT,     OP_XORNSHIFT,    OP_ORLSHL,   OP_ORLSHR,
-        OP_LSHL,     OP_LSHR,       OP_ASHR,         OP_ROR,          OP_EXTR,         OP_SHIFTFLAGS,   OP_UMULL,    OP_SMULL,
-        OP_SMULADDL, OP_SMULSUBL,   OP_UMULADDL,     OP_UMULSUBL,     OP_VCASTFROMGPR, OP_VINSGPR,      OP_STOREPF,  OP_STOREAF,
-        OP_CONDJUMP, OP_SWITCHJUMP, OP_STORECONTEXT, OP_NZCVSELECT,   OP_SELECT,       OP_PARITY,       OP_ADDNZCV,  OP_SUBNZCV,
-        OP_TESTNZ,   OP_TESTZ,      OP_SETSMALLNZV,  OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS, OP_STOREMEM, OP_STOREMEMTSO}) {
+       {OP_COPY,         OP_BFE,          OP_SBFE,         OP_BFI,        OP_BFXIL,        OP_AND,        OP_OR,           OP_ANDN,
+        OP_XOR,          OP_NOT,          OP_ADD,          OP_SUB,        OP_MUL,          OP_UMUL,       OP_MULADD,       OP_MULSUB,
+        OP_NEG,          OP_ADDSHIFT,     OP_SUBSHIFT,     OP_ANDSHIFT,   OP_XORSHIFT,     OP_XORNSHIFT,  OP_ORLSHL,       OP_ORLSHR,
+        OP_LSHL,         OP_LSHR,         OP_ASHR,         OP_ROR,        OP_EXTR,         OP_SHIFTFLAGS, OP_UMULL,        OP_SMULL,
+        OP_SMULADDL,     OP_SMULSUBL,     OP_UMULADDL,     OP_UMULSUBL,   OP_VCASTFROMGPR, OP_VINSGPR,    OP_STOREPF,      OP_STOREAF,
+        OP_CONDJUMP,     OP_SWITCHJUMP,   OP_STORECONTEXT, OP_NZCVSELECT, OP_SELECT,       OP_PARITY,     OP_ADDNZCV,      OP_SUBNZCV,
+        OP_SUBSHIFTNZCV, OP_SUBEXTNZCV,   OP_TESTNZ,       OP_TESTZ,      OP_SETSMALLNZV,  OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, OP_ANDWITHFLAGS,
+        OP_STOREMEM,     OP_STOREMEMTSO}) {
     Ret[Op] |= TRAIT_DEMAND;
   }
   for (size_t Op = 0; Op < Ret.size(); ++Op) {
@@ -798,8 +801,11 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
   // Flag-setting ops (side effects demand input bits regardless of OutMask).
   case OP_ADDNZCV:
   case OP_SUBNZCV:
+  case OP_SUBSHIFTNZCV:
   case OP_TESTNZ:
   case OP_TESTZ: return SizeMask(Op->Size);
+
+  case OP_SUBEXTNZCV: return ArgIdx == IROp_SubExtNZCV::Src2_Index ? SizeMask(Op->C<IROp_SubExtNZCV>()->ExtendSize) : SizeMask(Op->Size);
 
   // SETF8/SETF16 read the sign+1 bit to compute V = bit[N] ^ bit[N-1].
   case OP_SETSMALLNZV: return (SizeMask(Op->Size) << 1) | 1ULL;
@@ -1139,6 +1145,7 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
           }
           case OP_ADDNZCV:
           case OP_SUBNZCV:
+          case OP_SUBSHIFTNZCV:
           case OP_TESTNZ:
           case OP_TESTZ: {
             const uint64_t D = SizeMask(IROp->Size);
@@ -1147,6 +1154,16 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
               if (!Arg.IsInvalid()) {
                 MarkNeeded(Arg.ID().Value, D);
               }
+            }
+            break;
+          }
+          case OP_SUBEXTNZCV: {
+            const auto* Ext = IROp->C<IROp_SubExtNZCV>();
+            if (!Ext->Src1.IsInvalid()) {
+              MarkNeeded(Ext->Src1.ID().Value, SizeMask(IROp->Size));
+            }
+            if (!Ext->Src2.IsInvalid()) {
+              MarkNeeded(Ext->Src2.ID().Value, SizeMask(Ext->ExtendSize));
             }
             break;
           }

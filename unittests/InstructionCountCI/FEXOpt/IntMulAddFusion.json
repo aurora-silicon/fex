@@ -306,17 +306,15 @@
     },
     "live imul flags + lea guard (must not fuse when imul flags live)": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "imul eax, ecx",
         "lea eax, [eax + edx]"
       ],
       "ExpectedArm64ASM": [
         "smull x20, w4, w7",
-        "asr x20, x20, #32",
         "mul w4, w4, w7",
-        "sbfx x21, x4, #31, #1",
-        "cmp x20, x21",
+        "cmp x20, w20, sxtw",
         "ccmp xzr, #0, #nzcV, eq",
         "add w4, w4, w5"
       ]

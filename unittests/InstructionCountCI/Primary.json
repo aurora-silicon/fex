@@ -1772,41 +1772,36 @@
       ]
     },
     "imul ax, bx, 257": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": "0x69",
       "ExpectedArm64ASM": [
         "mov w20, #0x101",
-        "sxth x21, w6",
-        "mul x20, x21, x20",
-        "sbfx x21, x20, #16, #16",
+        "sxth w21, w6",
+        "mul w20, w21, w20",
         "bfxil x4, x20, #0, #16",
-        "sbfx x20, x20, #15, #1",
-        "cmp x21, x20",
+        "cmp w20, w20, sxth",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
     "imul eax, ebx, 257": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 5,
       "Comment": "0x69",
       "ExpectedArm64ASM": [
         "mov w20, #0x101",
         "smull x21, w6, w20",
-        "asr x21, x21, #32",
         "mul w4, w6, w20",
-        "sbfx x20, x4, #31, #1",
-        "cmp x21, x20",
+        "cmp x21, w21, sxtw",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
     "imul rax, rbx, 257": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": "0x69",
       "ExpectedArm64ASM": [
         "mov w20, #0x101",
         "smulh x21, x6, x20",
         "mul x4, x6, x20",
-        "asr x20, x4, #63",
-        "cmp x21, x20",
+        "cmp x21, x4, asr #63",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
@@ -1827,41 +1822,36 @@
       ]
     },
     "imul ax, bx, 3": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": "0x6b",
       "ExpectedArm64ASM": [
         "mov w20, #0x3",
-        "sxth x21, w6",
-        "mul x20, x21, x20",
-        "sbfx x21, x20, #16, #16",
+        "sxth w21, w6",
+        "mul w20, w21, w20",
         "bfxil x4, x20, #0, #16",
-        "sbfx x20, x20, #15, #1",
-        "cmp x21, x20",
+        "cmp w20, w20, sxth",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
     "imul eax, ebx, 3": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 5,
       "Comment": "0x6b",
       "ExpectedArm64ASM": [
         "mov w20, #0x3",
         "smull x21, w6, w20",
-        "asr x21, x21, #32",
         "mul w4, w6, w20",
-        "sbfx x20, x4, #31, #1",
-        "cmp x21, x20",
+        "cmp x21, w21, sxtw",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
     "imul rax, rbx, 3": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": "0x6b",
       "ExpectedArm64ASM": [
         "mov w20, #0x3",
         "smulh x21, x6, x20",
         "mul x4, x6, x20",
-        "asr x20, x4, #63",
-        "cmp x21, x20",
+        "cmp x21, x4, asr #63",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
