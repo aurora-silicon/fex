@@ -1935,11 +1935,12 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::Cp
       return 0;
     }
 
-    // Collect every deduplicated 4 KiB native code/GOT page referenced by this trampoline so
+    // Collect every deduplicated 4 KiB native code/GOT/NoFP-body page referenced by this trampoline so
     // NtUnmapViewOfSection / NtProtectVirtualMemory / FlushInstructionCache on any of them
     // immediately purges the trampoline from L3, L2, and every thread's L1 cache.
-    std::array<uint64_t, 6> UniquePages {};
+    std::array<uint64_t, 20> UniquePages {};
     size_t UniquePageCount = 0;
+    bool PagesOverflow = false;
     const auto AddUniquePage = [&](uint64_t Addr) {
       const uint64_t Page = Addr & FEXCore::Utils::FEX_PAGE_MASK;
       for (size_t i = 0; i < UniquePageCount; ++i) {
@@ -1949,6 +1950,8 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::Cp
       }
       if (UniquePageCount < UniquePages.size()) {
         UniquePages[UniquePageCount++] = Page;
+      } else {
+        PagesOverflow = true;
       }
     };
 
@@ -1965,9 +1968,20 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::Cp
         if (Target.GotSlotAddress != 0) {
           AddUniquePage(Target.GotSlotAddress);
         }
+        const size_t ExtraCount =
+          std::min<size_t>(Target.ExtraTrackedPageCount, HLE::Arm64ECIndirectTarget::MAX_EXTRA_TRACKED_PAGES);
+        for (size_t i = 0; i < ExtraCount; ++i) {
+          if (Target.ExtraTrackedPages[i] != 0) {
+            AddUniquePage(Target.ExtraTrackedPages[i]);
+          }
+        }
       }
     } else if (Target.Kind == HLE::Arm64ECIndirectTargetKind::FastLeaf && Target.NativeBodySize > 1) {
       AddUniquePage(NativeECAddr + (Target.NativeBodySize - 1));
+    }
+
+    if (PagesOverflow) {
+      return 0;
     }
 
     const std::span<const uint64_t> PagesSpan {UniquePages.data(), UniquePageCount};

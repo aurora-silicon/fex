@@ -113,6 +113,20 @@ extern void* ExitFunctionECFused_Sret0;
 extern void* ExitFunctionECFused_Sret1;
 extern void* ExitFunctionECFused_Sret2;
 extern void* ExitFunctionECFused_Sret3;
+extern void* ExitFunctionECFusedNoFP_Void4;
+extern void* ExitFunctionECFusedNoFP_Int4;
+extern void* ExitFunctionECFusedNoFP_Void5;
+extern void* ExitFunctionECFusedNoFP_Int5;
+extern void* ExitFunctionECFusedNoFP_Void6;
+extern void* ExitFunctionECFusedNoFP_Int6;
+extern void* ExitFunctionECFusedNoFP_Void7;
+extern void* ExitFunctionECFusedNoFP_Int7;
+extern void* ExitFunctionECFusedNoFP_Void8;
+extern void* ExitFunctionECFusedNoFP_Int8;
+extern void* ExitFunctionECFusedNoFP_Sret0;
+extern void* ExitFunctionECFusedNoFP_Sret1;
+extern void* ExitFunctionECFusedNoFP_Sret2;
+extern void* ExitFunctionECFusedNoFP_Sret3;
 extern void* CheckCall;
 extern void* ExitFunctionSuspendPoint;
 extern void* ExitFunctionSuspendResumePoint;
@@ -610,13 +624,30 @@ std::atomic<bool> FusedEntryGloballyRevoked {false};
 std::array<std::atomic<uint64_t>, 4> FusedNonExecPageBloom {};
 std::atomic<size_t> FusedNonExecPageCount {0};
 
+// Independent tracking table and revocation state for zero-FPCR, zero-QSave NoFP fused leaf
+// bridges (`ExitFunctionECFusedNoFP_*`). Revoking a NoFP body/hop/IAT/sub-target page degrades
+// NoFP entries cleanly to their regular `ExitFunctionECFused_<BaseKind>` bridges without
+// revoking standard fused entry thunks globally.
+std::array<FusedTrackedPage, MAX_FUSED_TRACKED_PAGES> FusedNoFPTrackedPages {};
+size_t FusedNoFPTrackedPageCount {0}; // Guarded by ThreadCreationMutex
+std::atomic<bool> FusedNoFPEntryGloballyRevoked {false};
+std::array<std::atomic<uint64_t>, 4> FusedNoFPNonExecPageBloom {};
+std::atomic<size_t> FusedNoFPNonExecPageCount {0};
+// Monotonic counter bumped on memory protection, unmap, free, or icache flush mutations so
+// lock-free NoFP verification fails closed if any RX -> RWX -> RX modification raced with it.
+std::atomic<uint64_t> NoFPMemoryMutationEpoch {0};
+
 uint32_t FusedPageBloomBit(uint64_t Page) {
   const uint64_t H = (Page >> 12) ^ (Page >> 20);
   return static_cast<uint32_t>(H & 255U);
 }
 
 bool MayOverlapFusedNonExecPages(uint64_t Address, uint64_t Size) {
-  if (FusedEntryGloballyRevoked.load(std::memory_order_acquire) || FusedNonExecPageCount.load(std::memory_order_acquire) == 0 || Size == 0) {
+  const bool CheckBase =
+    !FusedEntryGloballyRevoked.load(std::memory_order_acquire) && FusedNonExecPageCount.load(std::memory_order_acquire) != 0;
+  const bool CheckNoFP =
+    !FusedNoFPEntryGloballyRevoked.load(std::memory_order_acquire) && FusedNoFPNonExecPageCount.load(std::memory_order_acquire) != 0;
+  if ((!CheckBase && !CheckNoFP) || Size == 0) {
     return false;
   }
   const PageInterval Range = PageIntervalFor(Address, Size);
@@ -628,7 +659,11 @@ bool MayOverlapFusedNonExecPages(uint64_t Address, uint64_t Size) {
   }
   for (uint64_t Page = Range.Start; Page < Range.End; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
     const uint32_t Bit = FusedPageBloomBit(Page);
-    if ((FusedNonExecPageBloom[Bit >> 6].load(std::memory_order_acquire) & (1ULL << (Bit & 63U))) != 0) {
+    const uint64_t Mask = 1ULL << (Bit & 63U);
+    if (CheckBase && (FusedNonExecPageBloom[Bit >> 6].load(std::memory_order_acquire) & Mask) != 0) {
+      return true;
+    }
+    if (CheckNoFP && (FusedNoFPNonExecPageBloom[Bit >> 6].load(std::memory_order_acquire) & Mask) != 0) {
       return true;
     }
   }
@@ -767,14 +802,37 @@ void ApplyFusedEntryPointersToThread(FEXCore::Core::InternalThreadState* Thread)
     &ExitFunctionECFused_Sret1,
     &ExitFunctionECFused_Sret2,
     &ExitFunctionECFused_Sret3,
+    &ExitFunctionECFusedNoFP_Void4,
+    &ExitFunctionECFusedNoFP_Int4,
+    &ExitFunctionECFusedNoFP_Void5,
+    &ExitFunctionECFusedNoFP_Int5,
+    &ExitFunctionECFusedNoFP_Void6,
+    &ExitFunctionECFusedNoFP_Int6,
+    &ExitFunctionECFusedNoFP_Void7,
+    &ExitFunctionECFusedNoFP_Int7,
+    &ExitFunctionECFusedNoFP_Void8,
+    &ExitFunctionECFusedNoFP_Int8,
+    &ExitFunctionECFusedNoFP_Sret0,
+    &ExitFunctionECFusedNoFP_Sret1,
+    &ExitFunctionECFusedNoFP_Sret2,
+    &ExitFunctionECFusedNoFP_Sret3,
   };
   static_assert(static_cast<size_t>(FEXCore::Arm64ECStandardEntryThunkKind::Void4) == 1);
-  static_assert(static_cast<size_t>(FEXCore::Arm64ECStandardEntryThunkKind::Sret3) == FEXCore::ARM64EC_FUSED_ENTRY_COUNT);
+  static_assert(static_cast<size_t>(FEXCore::Arm64ECStandardEntryThunkKind::NoFPSret3) == FEXCore::ARM64EC_FUSED_ENTRY_COUNT);
 
-  const bool Enabled = RetToEntryFastReturnEnabled != 0 && !FusedEntryGloballyRevoked.load(std::memory_order_acquire);
+  const bool BaseEnabled = RetToEntryFastReturnEnabled != 0 && !FusedEntryGloballyRevoked.load(std::memory_order_acquire);
+  const bool NoFPEnabled = BaseEnabled && !FusedNoFPEntryGloballyRevoked.load(std::memory_order_acquire);
   const uintptr_t Fallback = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
   for (size_t i = 0; i < FEXCore::ARM64EC_FUSED_ENTRY_COUNT; ++i) {
-    Thread->ExitFunctionECFused[i] = Enabled ? reinterpret_cast<uintptr_t>(FusedStubs[i]) : Fallback;
+    const auto Kind = static_cast<FEXCore::Arm64ECStandardEntryThunkKind>(i + 1);
+    if (!BaseEnabled) {
+      Thread->ExitFunctionECFused[i] = Fallback;
+    } else if (FEXCore::IsNoFPFusedEntryKind(Kind) && !NoFPEnabled) {
+      const size_t BaseIdx = static_cast<size_t>(FEXCore::BaseFusedEntryKind(Kind)) - 1;
+      Thread->ExitFunctionECFused[i] = reinterpret_cast<uintptr_t>(FusedStubs[BaseIdx]);
+    } else {
+      Thread->ExitFunctionECFused[i] = reinterpret_cast<uintptr_t>(FusedStubs[i]);
+    }
   }
 }
 
@@ -901,6 +959,27 @@ void RevokeFusedEntriesInRangeLocked(uint64_t Address, uint64_t Size, uint32_t N
   }
 }
 
+void RevokeFusedNoFPEntriesInRangeLocked(uint64_t Address, uint64_t Size, uint32_t NewProt) {
+  if (FusedNoFPEntryGloballyRevoked.load(std::memory_order_acquire) || FusedNoFPTrackedPageCount == 0 || Size == 0) {
+    return;
+  }
+  const PageInterval Range = PageIntervalFor(Address, Size);
+  for (size_t i = 0; i < FusedNoFPTrackedPageCount; ++i) {
+    const auto& Entry = FusedNoFPTrackedPages[i];
+    if (IntervalsOverlap({Entry.Page, Entry.Page + FEXCore::Utils::FEX_PAGE_SIZE}, Range) && (NewProt == 0 || NewProt != Entry.ExpectedProt)) {
+      FusedNoFPEntryGloballyRevoked.store(true, std::memory_order_release);
+      for (auto& [TID, Thread] : Threads) {
+        ApplyFusedEntryPointersToThread(Thread);
+      }
+      if (InvalidationTracker) {
+        InvalidationTracker->InvalidateAlignedInterval(Address, Size, false);
+      }
+      LogMan::Msg::IFmt("FEX: Revoked ARM64EC NoFP fused leaf bridges (range {:X}..{:X}, prot {:X})", Range.Start, Range.End, NewProt);
+      return;
+    }
+  }
+}
+
 void PruneUnmappedArm64ECStateLocked(uint64_t Address, uint64_t Size) {
   if (Size == 0) {
     return;
@@ -928,6 +1007,29 @@ void PruneUnmappedArm64ECStateLocked(uint64_t Address, uint64_t Size) {
     FusedNonExecPageBloom[k].store(NewNonExecBloom[k], std::memory_order_release);
   }
   FusedNonExecPageCount.store(NewNonExecCount, std::memory_order_release);
+
+  size_t NoFPWriteIdx = 0;
+  std::array<uint64_t, 4> NewNoFPNonExecBloom {};
+  size_t NewNoFPNonExecCount = 0;
+  for (size_t i = 0; i < FusedNoFPTrackedPageCount; ++i) {
+    const auto& Entry = FusedNoFPTrackedPages[i];
+    const bool PageHit = IntervalsOverlap({Entry.Page, Entry.Page + FEXCore::Utils::FEX_PAGE_SIZE}, Range);
+    const bool BaseHit = Entry.AllocBase >= Range.Start && Entry.AllocBase < Range.End;
+    if (!PageHit && !BaseHit) {
+      FusedNoFPTrackedPages[NoFPWriteIdx++] = Entry;
+      if (Entry.ExpectedProt != PAGE_EXECUTE_READ) {
+        const uint32_t Bit = FusedPageBloomBit(Entry.Page);
+        NewNoFPNonExecBloom[Bit >> 6] |= (1ULL << (Bit & 63U));
+        ++NewNoFPNonExecCount;
+      }
+    }
+  }
+  FusedNoFPTrackedPageCount = NoFPWriteIdx;
+  for (size_t k = 0; k < FusedNoFPNonExecPageBloom.size(); ++k) {
+    FusedNoFPNonExecPageBloom[k].store(NewNoFPNonExecBloom[k], std::memory_order_release);
+  }
+  FusedNoFPNonExecPageCount.store(NewNoFPNonExecCount, std::memory_order_release);
+  NoFPMemoryMutationEpoch.fetch_add(1, std::memory_order_release);
 
   const size_t LeafCount = FastLeafCount.load(std::memory_order_acquire);
   bool NeedFullCodeDrop = false;
@@ -1159,6 +1261,213 @@ bool ResolveFastLeafHopsInProcess(uintptr_t EntryAddr, FEXCore::Arm64ECFastLeafH
   }
   if (FinalAllocBase != EntryAllocBase) {
     OutCrossDll = true;
+  }
+  return true;
+}
+
+struct NoFPLeafVerification {
+  static constexpr size_t MAX_PAGES = FEXCore::HLE::Arm64ECIndirectTarget::MAX_EXTRA_TRACKED_PAGES;
+
+  bool Valid {false};
+  bool CrossDll {false};
+  FEXCore::Arm64ECFastLeafHopChain HopChain {};
+  FEXCore::Arm64ECNoFPLeafResult Body {};
+  std::array<uint32_t, FEXCore::Arm64ECNoFPLeafResult::MAX_SUBTARGETS> SubTargetBytes {};
+  uint8_t PageCount {};
+  std::array<uint64_t, MAX_PAGES> Pages {};
+  std::array<FusedTrackedPage, MAX_PAGES> TrackedPageEntries {};
+};
+
+// Lock-free verifier for zero-FPCR, zero-QSave NoFP fused leaf chains (`ExitFunctionECFusedNoFP_*`).
+// Follows 0..3 direct/RO-IAT hops via `ResolveFastLeafHopsInProcess` (never `__icall_helper_arm64ec`),
+// verifies the resolved body (<= 256 insns) and up to 2 same-image depth-1 direct `bl`/tail-`b`
+// sub-targets via `VerifyArm64ECNoFPLeaf`, and records every deduplicated exec and RO-IAT page.
+bool VerifyNoFPLeafChainInProcess(uintptr_t EntryAddr, NoFPLeafVerification& Out) {
+  Out = {};
+
+  size_t ResolvedAvailBytes = 0;
+  if (!ResolveFastLeafHopsInProcess(EntryAddr, Out.HopChain, ResolvedAvailBytes, Out.CrossDll, /*AllowIcallHelper=*/false)) {
+    return false;
+  }
+
+  constexpr size_t MaxNoFPWords = 256;
+  const size_t BodyReadBytes = std::min<size_t>(MaxNoFPWords * sizeof(uint32_t), ResolvedAvailBytes);
+  if (BodyReadBytes < sizeof(uint32_t)) {
+    return false;
+  }
+  uint32_t BodyWords[MaxNoFPWords];
+  const size_t CopiedBody =
+    FEXCore::FaultSafeGuestRead::CopyGuestBytes(BodyWords, reinterpret_cast<const void*>(Out.HopChain.ResolvedAddr), BodyReadBytes);
+  Out.Body = FEXCore::VerifyArm64ECNoFPLeaf(BodyWords, CopiedBody / sizeof(uint32_t), Out.HopChain.ResolvedAddr, /*AllowSubTargets=*/true);
+  if (!Out.Body.Verified || Out.Body.VerifiedBytes == 0) {
+    return false;
+  }
+
+  uintptr_t ResolvedAllocBase = 0;
+  size_t CheckAvail = 0;
+  if (!IsImagePageExecuteRead(static_cast<uintptr_t>(Out.HopChain.ResolvedAddr), &CheckAvail, &ResolvedAllocBase) ||
+      CheckAvail < Out.Body.VerifiedBytes) {
+    return false;
+  }
+
+  // Verify every depth-1 direct `bl` / out-of-range tail `b` sub-target within the same image.
+  for (uint8_t i = 0; i < Out.Body.SubTargetCount; ++i) {
+    const uint64_t SubAddr = Out.Body.SubTargets[i];
+    if (SubAddr == 0 || (SubAddr & 3ULL) != 0 || SubAddr >= (1ULL << 47) || !RtlIsEcCode(SubAddr)) {
+      return false;
+    }
+    size_t SubAvailBytes = 0;
+    uintptr_t SubAllocBase = 0;
+    if (!IsImagePageExecuteRead(static_cast<uintptr_t>(SubAddr), &SubAvailBytes, &SubAllocBase) || SubAllocBase != ResolvedAllocBase ||
+        SubAvailBytes < sizeof(uint32_t)) {
+      return false;
+    }
+    const size_t SubReadBytes = std::min<size_t>(MaxNoFPWords * sizeof(uint32_t), SubAvailBytes);
+    uint32_t SubWords[MaxNoFPWords];
+    const size_t CopiedSub = FEXCore::FaultSafeGuestRead::CopyGuestBytes(SubWords, reinterpret_cast<const void*>(SubAddr), SubReadBytes);
+    const auto SubRes = FEXCore::VerifyArm64ECNoFPLeaf(SubWords, CopiedSub / sizeof(uint32_t), SubAddr, /*AllowSubTargets=*/false);
+    if (!SubRes.Verified || SubRes.VerifiedBytes == 0 || SubRes.SubTargetCount != 0 || SubAvailBytes < SubRes.VerifiedBytes) {
+      return false;
+    }
+    Out.SubTargetBytes[i] = SubRes.VerifiedBytes;
+  }
+
+  auto AddTrackedRange = [&](uint64_t Addr, uint64_t Len, uint64_t AllocBase, uint32_t ExpectedProt) -> bool {
+    if (Len == 0) {
+      return false;
+    }
+    const PageInterval IV = PageIntervalFor(Addr, Len);
+    for (uint64_t Page = IV.Start; Page < IV.End; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+      bool Seen = false;
+      for (uint8_t i = 0; i < Out.PageCount; ++i) {
+        if (Out.TrackedPageEntries[i].Page == Page) {
+          if (Out.TrackedPageEntries[i].ExpectedProt != ExpectedProt || Out.TrackedPageEntries[i].AllocBase != AllocBase) {
+            return false;
+          }
+          Seen = true;
+          break;
+        }
+      }
+      if (!Seen) {
+        if (Out.PageCount >= NoFPLeafVerification::MAX_PAGES) {
+          return false;
+        }
+        Out.Pages[Out.PageCount] = Page;
+        Out.TrackedPageEntries[Out.PageCount] = {Page, AllocBase, ExpectedProt};
+        ++Out.PageCount;
+      }
+    }
+    return true;
+  };
+
+  if (Out.HopChain.HopCount > 0) {
+    uintptr_t EntryAllocBase = 0;
+    size_t EntryAvail = 0;
+    const uint32_t EntryBytes = Out.HopChain.HopSiteBytes[0] ? Out.HopChain.HopSiteBytes[0] : 4U;
+    if (!IsImagePageExecuteRead(EntryAddr, &EntryAvail, &EntryAllocBase) || EntryAvail < EntryBytes ||
+        !AddTrackedRange(EntryAddr, EntryBytes, EntryAllocBase, PAGE_EXECUTE_READ)) {
+      return false;
+    }
+    for (uint8_t h = 0; h < Out.HopChain.HopCount && h < FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS; ++h) {
+      if (Out.HopChain.IatSlotAddr[h] != 0) {
+        uintptr_t SlotAllocBase = 0;
+        size_t SlotAvail = 0;
+        if (!IsImagePageReadOnly(static_cast<uintptr_t>(Out.HopChain.IatSlotAddr[h]), &SlotAvail, &SlotAllocBase) ||
+            SlotAvail < sizeof(uint64_t) || !AddTrackedRange(Out.HopChain.IatSlotAddr[h], sizeof(uint64_t), SlotAllocBase, PAGE_READONLY)) {
+          return false;
+        }
+      }
+      if (h + 1 < Out.HopChain.HopCount && Out.HopChain.HopTargetAddr[h] != 0) {
+        uintptr_t HopAllocBase = 0;
+        size_t HopAvail = 0;
+        const uint32_t HopBytes = Out.HopChain.HopSiteBytes[h + 1] ? Out.HopChain.HopSiteBytes[h + 1] : 4U;
+        if (!IsImagePageExecuteRead(static_cast<uintptr_t>(Out.HopChain.HopTargetAddr[h]), &HopAvail, &HopAllocBase) ||
+            HopAvail < HopBytes || !AddTrackedRange(Out.HopChain.HopTargetAddr[h], HopBytes, HopAllocBase, PAGE_EXECUTE_READ)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  if (!AddTrackedRange(Out.HopChain.ResolvedAddr, Out.Body.VerifiedBytes, ResolvedAllocBase, PAGE_EXECUTE_READ)) {
+    return false;
+  }
+  for (uint8_t i = 0; i < Out.Body.SubTargetCount; ++i) {
+    if (!AddTrackedRange(Out.Body.SubTargets[i], Out.SubTargetBytes[i], ResolvedAllocBase, PAGE_EXECUTE_READ)) {
+      return false;
+    }
+  }
+
+  Out.Valid = Out.PageCount != 0;
+  return Out.Valid;
+}
+
+bool TryTrackFusedNoFPEntryPagesLocked(const NoFPLeafVerification& Info, uint64_t ExpectedMutationEpoch) {
+  if (!Info.Valid || RetToEntryFastReturnEnabled == 0 || FusedEntryGloballyRevoked.load(std::memory_order_acquire) ||
+      FusedNoFPEntryGloballyRevoked.load(std::memory_order_acquire) ||
+      NoFPMemoryMutationEpoch.load(std::memory_order_acquire) != ExpectedMutationEpoch) {
+    return false;
+  }
+
+  std::array<FusedTrackedPage, NoFPLeafVerification::MAX_PAGES> ToInsert {};
+  size_t InsertCount = 0;
+  for (uint8_t i = 0; i < Info.PageCount; ++i) {
+    const auto& Needed = Info.TrackedPageEntries[i];
+    bool Exists = false;
+    for (size_t j = 0; j < FusedNoFPTrackedPageCount; ++j) {
+      if (FusedNoFPTrackedPages[j].Page == Needed.Page) {
+        if (FusedNoFPTrackedPages[j].ExpectedProt != Needed.ExpectedProt || FusedNoFPTrackedPages[j].AllocBase != Needed.AllocBase) {
+          return false;
+        }
+        Exists = true;
+        break;
+      }
+    }
+    if (!Exists) {
+      ToInsert[InsertCount++] = Needed;
+    }
+  }
+
+  if (FusedNoFPTrackedPageCount + InsertCount > MAX_FUSED_TRACKED_PAGES) {
+    return false;
+  }
+
+  // Re-verify newly inserted pages and RO IAT slots under ThreadCreationMutex so a VirtualProtect
+  // that completed before we acquired the lock cannot slip past revocation tracking.
+  if (InsertCount > 0) {
+    for (size_t i = 0; i < InsertCount; ++i) {
+      uintptr_t CurBase = 0;
+      if (ToInsert[i].ExpectedProt == PAGE_EXECUTE_READ) {
+        if (!IsImagePageExecuteRead(static_cast<uintptr_t>(ToInsert[i].Page), nullptr, &CurBase) || CurBase != ToInsert[i].AllocBase) {
+          return false;
+        }
+      } else if (ToInsert[i].ExpectedProt == PAGE_READONLY) {
+        if (!IsImagePageReadOnly(static_cast<uintptr_t>(ToInsert[i].Page), nullptr, &CurBase) || CurBase != ToInsert[i].AllocBase) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    for (uint8_t h = 0; h < Info.HopChain.HopCount && h < FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS; ++h) {
+      if (Info.HopChain.IatSlotAddr[h] != 0) {
+        uint64_t CurTarget = 0;
+        if (FEXCore::FaultSafeGuestRead::CopyGuestBytes(&CurTarget, reinterpret_cast<const void*>(Info.HopChain.IatSlotAddr[h]),
+                                                        sizeof(CurTarget)) != sizeof(CurTarget) ||
+            CurTarget != Info.HopChain.HopTargetAddr[h]) {
+          return false;
+        }
+      }
+    }
+  }
+
+  for (size_t i = 0; i < InsertCount; ++i) {
+    FusedNoFPTrackedPages[FusedNoFPTrackedPageCount++] = ToInsert[i];
+    if (ToInsert[i].ExpectedProt != PAGE_EXECUTE_READ) {
+      const uint32_t Bit = FusedPageBloomBit(ToInsert[i].Page);
+      FusedNoFPNonExecPageBloom[Bit >> 6].fetch_or(1ULL << (Bit & 63U), std::memory_order_release);
+      FusedNoFPNonExecPageCount.fetch_add(1, std::memory_order_release);
+    }
   }
   return true;
 }
@@ -2811,6 +3120,8 @@ private:
     bool LockContended {false};
     uint8_t TrackedPageCount {};
     std::array<uint64_t, Arm64ECEntryThunkInfo::MAX_TRACKED_PAGES> TrackedPages {};
+    uint8_t ExtraTrackedPageCount {};
+    std::array<uint64_t, FEXCore::HLE::Arm64ECIndirectTarget::MAX_EXTRA_TRACKED_PAGES> ExtraTrackedPages {};
   };
 
   EntryThunkAnalysis AnalyzeEntryThunkTarget(
@@ -2922,6 +3233,71 @@ private:
       }
     }
 
+    // Step 2: When not promoted to DirectCallECLeaf*, check lock-free if the target is a verified
+    // NoFP native leaf (zero FP insns, zero v6..v31 accesses; loops/stack/multi-writes/v0..v5
+    // AdvSIMD and up to 2 depth-1 same-image sub-targets allowed) eligible for the zero-FPCR,
+    // zero-QSave `ExitFunctionECFusedNoFP_*` bridges.
+    const auto NoFPKind = FEXCore::ToNoFPFusedEntryKind(Ver.Kind);
+    NoFPLeafVerification NoFPInfo {};
+    const uint64_t NoFPMutationEpoch = NoFPMemoryMutationEpoch.load(std::memory_order_acquire);
+    bool WantNoFP = WantFused && !WantAutoLeaf && NoFPKind != FEXCore::Arm64ECStandardEntryThunkKind::None &&
+                    !FusedNoFPEntryGloballyRevoked.load(std::memory_order_acquire);
+    if (WantNoFP && !VerifyNoFPLeafChainInProcess(static_cast<uintptr_t>(NativeECAddress), NoFPInfo)) {
+      WantNoFP = false;
+    }
+
+    // Ensure every NoFP body/hop/IAT/sub-target page is tracked in InvalidationTracker BEFORE
+    // taking ThreadCreationMutex (avoiding lock nesting).
+    if (WantNoFP && TrackIndirectExecPages) {
+      if (!InvalidationTracker) {
+        WantNoFP = false;
+      } else {
+        for (uint8_t i = 0; WantNoFP && i < NoFPInfo.PageCount; ++i) {
+          const auto& Entry = NoFPInfo.TrackedPageEntries[i];
+          if (Entry.ExpectedProt == PAGE_EXECUTE_READ) {
+            if (!EnsureTrackedReadOnlyExec(Entry.Page)) {
+              WantNoFP = false;
+            }
+          }
+        }
+        for (uint8_t h = 0; WantNoFP && h < NoFPInfo.HopChain.HopCount && h < FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS; ++h) {
+          if (NoFPInfo.HopChain.IatSlotAddr[h] != 0 &&
+              !InvalidationTracker->IsRangeReadOnly(NoFPInfo.HopChain.IatSlotAddr[h], sizeof(uint64_t))) {
+            WantNoFP = false;
+          }
+        }
+      }
+    } else if (WantNoFP && (CrossImage || NoFPInfo.CrossDll)) {
+      if (!InvalidationTracker) {
+        WantNoFP = false;
+      } else {
+        bool ChainTracked = true;
+        if (NoFPInfo.HopChain.HopCount > 0) {
+          ChainTracked = InvalidationTracker->IsRangeReadOnly(NativeECAddress,
+                                                              NoFPInfo.HopChain.HopSiteBytes[0] ? NoFPInfo.HopChain.HopSiteBytes[0] : 4U);
+          for (uint8_t h = 0; ChainTracked && h < NoFPInfo.HopChain.HopCount && h < FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS; ++h) {
+            if (NoFPInfo.HopChain.IatSlotAddr[h] != 0) {
+              ChainTracked = InvalidationTracker->IsRangeReadOnly(NoFPInfo.HopChain.IatSlotAddr[h], sizeof(uint64_t));
+            }
+            if (ChainTracked && h + 1 < NoFPInfo.HopChain.HopCount && NoFPInfo.HopChain.HopTargetAddr[h] != 0) {
+              ChainTracked = InvalidationTracker->IsRangeReadOnly(
+                NoFPInfo.HopChain.HopTargetAddr[h],
+                NoFPInfo.HopChain.HopSiteBytes[h + 1] ? NoFPInfo.HopChain.HopSiteBytes[h + 1] : 4U);
+            }
+          }
+        }
+        if (ChainTracked) {
+          ChainTracked = InvalidationTracker->IsRangeReadOnly(NoFPInfo.HopChain.ResolvedAddr, NoFPInfo.Body.VerifiedBytes);
+        }
+        for (uint8_t i = 0; ChainTracked && i < NoFPInfo.Body.SubTargetCount; ++i) {
+          ChainTracked = InvalidationTracker->IsRangeReadOnly(NoFPInfo.Body.SubTargets[i], NoFPInfo.SubTargetBytes[i]);
+        }
+        if (!ChainTracked) {
+          WantNoFP = false;
+        }
+      }
+    }
+
     // For cross-image targets, ensure every target/hop/IAT/thunk/RO-GOT page is tracked as
     // read-only in InvalidationTracker BEFORE taking ThreadCreationMutex (avoiding lock nesting).
     if (WantAutoLeaf && (CrossImage || LeafCrossDll)) {
@@ -3021,6 +3397,36 @@ private:
         Result.FusedKind = Ver.Kind;
         Result.EntryThunkVerifiedBytes = Ver.VerifiedBytes;
         Result.GotSlotAddress = Ver.GotSlotAddress;
+
+        if (WantNoFP) {
+          auto NoFPCandidatePages = CandidatePages;
+          size_t NoFPCandidateCount = CandidateCount;
+          bool NoFPPagesOk = true;
+          if (!TrackIndirectExecPages && (CrossImage || NoFPInfo.CrossDll)) {
+            if (!CrossImage) {
+              NoFPPagesOk = FEXCore::CollectArm64ECEntryThunkPages(NativeECAddress, EntryThunk, Ver.VerifiedBytes, Ver.GotSlotAddress,
+                                                                   NoFPCandidatePages, NoFPCandidateCount, FEXCore::Utils::FEX_PAGE_SIZE);
+            }
+            if (NoFPPagesOk) {
+              NoFPPagesOk = FEXCore::CollectArm64ECNoFPLeafPages(NoFPInfo.HopChain, NoFPInfo.Body.VerifiedBytes,
+                                                                 NoFPInfo.Body.SubTargetCount, NoFPInfo.Body.SubTargets,
+                                                                 NoFPInfo.SubTargetBytes, NoFPCandidatePages, NoFPCandidateCount,
+                                                                 FEXCore::Utils::FEX_PAGE_SIZE);
+            }
+          }
+          if (NoFPPagesOk && TryTrackFusedNoFPEntryPagesLocked(NoFPInfo, NoFPMutationEpoch)) {
+            Result.FusedKind = NoFPKind;
+            if (!TrackIndirectExecPages && (CrossImage || NoFPInfo.CrossDll)) {
+              Result.TrackedPages = NoFPCandidatePages;
+              Result.TrackedPageCount = static_cast<uint8_t>(NoFPCandidateCount);
+              Result.CrossDllResolved = true;
+            }
+            if (TrackIndirectExecPages) {
+              Result.ExtraTrackedPageCount = NoFPInfo.PageCount;
+              Result.ExtraTrackedPages = NoFPInfo.Pages;
+            }
+          }
+        }
       }
     }
 
@@ -3238,6 +3644,8 @@ private:
         .FusedKind = Analysis.FusedKind,
         .EntryThunkVerifiedBytes = Analysis.EntryThunkVerifiedBytes,
         .GotSlotAddress = Analysis.GotSlotAddress,
+        .ExtraTrackedPageCount = Analysis.ExtraTrackedPageCount,
+        .ExtraTrackedPages = Analysis.ExtraTrackedPages,
       };
     }
 
@@ -3249,7 +3657,10 @@ private:
 extern "C" void SyncThreadContext(CONTEXT* Context) {
   ProcessPendingCrossProcessEmulatorWork();
   auto* Thread = GetCPUArea().ThreadState();
-  Thread->CurrentFrame->AFPActive = 0;
+  if (Thread->CurrentFrame->AFPActive != 0) {
+    Thread->CurrentFrame->AFPActive = 0;
+    FEX::Windows::ARM64EC::ClearLiveHardwareAFPBits();
+  }
   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
   // This is advisable over dropping their values as thread suspend/resume uses this function, and that can happen at any point in guest code.
   static constexpr uint32_t ECValidEFlagsMask {(1U << FEXCore::X86State::RFLAG_OF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC) |
@@ -3514,6 +3925,11 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
   }
 
   if (!FEX::Windows::ARM64EC::ShouldClearLazyAFPOnExceptionExit(IsJIT, IsDispatcherAddress(NativeContext->Pc))) {
+    if (FEX::Windows::ARM64EC::ShouldClearLazyAFPOnNoFPLeafException(IsJIT, IsDispatcherAddress(NativeContext->Pc),
+                                                                      Thread->CurrentFrame->AFPActive)) {
+      FEX::Windows::ARM64EC::ClearLazyAFPStateOnJITExit(NativeContext->Fpcr, Thread->CurrentFrame->AFPActive);
+      FEX::Windows::ARM64EC::ClearLiveHardwareAFPBits();
+    }
     LogMan::Msg::DFmt("Passing through exception");
     return false;
   }
@@ -3689,8 +4105,10 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
     MemoryNotify.EndFree(*InvalidationTracker, Addr, Len, !Status);
     if (!Status && Addr && Len && (HasTrackedFastLeafIatOverlap(Addr, Len) || MayOverlapFusedNonExecPages(Addr, Len))) {
       std::scoped_lock Lock(ThreadCreationMutex);
+      NoFPMemoryMutationEpoch.fetch_add(1, std::memory_order_release);
       RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
       RevokeFusedEntriesInRangeLocked(Addr, Len, 0);
+      RevokeFusedNoFPEntriesInRangeLocked(Addr, Len, 0);
     }
   }
 }
@@ -3716,18 +4134,21 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
     bool RanOnApply = false;
     MemoryNotify.EndProtect(*InvalidationTracker, Mode, Addr, Len, NewProt, !Status, [&] {
       RanOnApply = true;
+      NoFPMemoryMutationEpoch.fetch_add(1, std::memory_order_release);
       if (NewProt == PAGE_EXECUTE_READ) {
         ReviveArm64ECFastLeavesInRangeLocked(Addr, Len);
       } else {
         RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
       }
       RevokeFusedEntriesInRangeLocked(Addr, Len, NewProt);
+      RevokeFusedNoFPEntriesInRangeLocked(Addr, Len, NewProt);
     });
     if (!Status && Addr && Len) {
       const bool IatHit = WasShared && HasTrackedFastLeafIatOverlap(Addr, Len);
       const bool FusedHit = !RanOnApply && MayOverlapFusedNonExecPages(Addr, Len);
       if (IatHit || FusedHit) {
         std::scoped_lock Lock(ThreadCreationMutex);
+        NoFPMemoryMutationEpoch.fetch_add(1, std::memory_order_release);
         if (IatHit) {
           if (NewProt == PAGE_EXECUTE_READ) {
             ReviveArm64ECFastLeavesInRangeLocked(Addr, Len);
@@ -3737,6 +4158,7 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
         }
         if (FusedHit) {
           RevokeFusedEntriesInRangeLocked(Addr, Len, NewProt);
+          RevokeFusedNoFPEntriesInRangeLocked(Addr, Len, NewProt);
         }
       }
     }
@@ -3788,8 +4210,10 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
+  NoFPMemoryMutationEpoch.fetch_add(1, std::memory_order_release);
   RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
   RevokeFusedEntriesInRangeLocked(Addr, Len, 0);
+  RevokeFusedNoFPEntriesInRangeLocked(Addr, Len, 0);
   InvalidationTracker->InvalidateDataWriteInterval(Addr, Len);
 }
 
@@ -3805,8 +4229,10 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
+  NoFPMemoryMutationEpoch.fetch_add(1, std::memory_order_release);
   RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
   RevokeFusedEntriesInRangeLocked(Addr, Len, 0);
+  RevokeFusedNoFPEntriesInRangeLocked(Addr, Len, 0);
   InvalidationTracker->InvalidateDataWriteInterval(Addr, Len);
 }
 
@@ -3822,8 +4248,10 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
+  NoFPMemoryMutationEpoch.fetch_add(1, std::memory_order_release);
   RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
   RevokeFusedEntriesInRangeLocked(Addr, Len, 0);
+  RevokeFusedNoFPEntriesInRangeLocked(Addr, Len, 0);
   InvalidationTracker->InvalidateDataWriteInterval(Addr, Len);
 }
 

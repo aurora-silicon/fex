@@ -102,6 +102,8 @@ enum class Arm64ECIndirectTargetKind : uint8_t {
 };
 
 struct Arm64ECIndirectTarget {
+  static constexpr size_t MAX_EXTRA_TRACKED_PAGES = 12;
+
   Arm64ECIndirectTargetKind Kind {Arm64ECIndirectTargetKind::Uncacheable};
   Arm64ECFastLeafKind FastLeafKind {Arm64ECFastLeafKind::None};
   uint64_t EntryThunk {};
@@ -109,6 +111,8 @@ struct Arm64ECIndirectTarget {
   FEXCore::Arm64ECStandardEntryThunkKind FusedKind {FEXCore::Arm64ECStandardEntryThunkKind::None};
   uint32_t EntryThunkVerifiedBytes {};
   uint64_t GotSlotAddress {};
+  uint8_t ExtraTrackedPageCount {};
+  std::array<uint64_t, MAX_EXTRA_TRACKED_PAGES> ExtraTrackedPages {};
 };
 
 struct ExecutableRangeInfo {

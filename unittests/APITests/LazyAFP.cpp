@@ -442,4 +442,26 @@ TEST_CASE("LazyAFP - ARM64EC native exception pass-through preserves FPCR and AF
     CHECK(ContextFPCR == ((1U << 24) | (3U << 22) | (1U << 0)));
     CHECK(AFPActive == 0);
   }
+
+  // Native exception inside a verified NoFP fused leaf bridge (AFPActive == 1) MUST clear
+  // FPCR.NEP|AH and AFPActive before passing to Windows VEH/SEH handlers, while ordinary
+  // native exceptions (AFPActive == 0) remain completely untouched.
+  {
+    uint32_t OrdinaryNativeFPCR = (1U << 24) | (2U << 22) | (1U << 2) | (1U << 1) | (1U << 0);
+    uint8_t OrdinaryAFP = 0;
+    CHECK_FALSE(ShouldClearLazyAFPOnNoFPLeafException(/*IsJIT=*/false, /*IsDispatcherAddress=*/false, OrdinaryAFP));
+    CHECK(OrdinaryNativeFPCR == ((1U << 24) | (2U << 22) | (1U << 2) | (1U << 1) | (1U << 0)));
+
+    uint32_t NoFPLeafFPCR = (1U << 24) | (2U << 22) | (1U << 2) | (1U << 1) | (1U << 0);
+    uint8_t NoFPLeafAFP = 1;
+    CHECK(ShouldClearLazyAFPOnNoFPLeafException(/*IsJIT=*/false, /*IsDispatcherAddress=*/false, NoFPLeafAFP));
+    ClearLazyAFPStateOnJITExit(NoFPLeafFPCR, NoFPLeafAFP);
+    CHECK((NoFPLeafFPCR & FPCR_AFP_MASK) == 0);
+    CHECK(NoFPLeafFPCR == ((1U << 24) | (2U << 22) | (1U << 0)));
+    CHECK(NoFPLeafAFP == 0);
+
+    // JIT/dispatcher exceptions are handled by ShouldClearLazyAFPOnExceptionExit, not NoFP path.
+    CHECK_FALSE(ShouldClearLazyAFPOnNoFPLeafException(/*IsJIT=*/true, /*IsDispatcherAddress=*/false, 1));
+    CHECK_FALSE(ShouldClearLazyAFPOnNoFPLeafException(/*IsJIT=*/false, /*IsDispatcherAddress=*/true, 1));
+  }
 }

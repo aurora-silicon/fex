@@ -2286,3 +2286,925 @@ TEST_CASE("Arm64ECFusedEntry - Expanded zero-FPCR leaves & Mixed-FP / Sret fused
   munmap(Buf, BufSize);
 }
 #endif
+
+TEST_CASE("Arm64EC NoFP fused leaf kind helpers & page collection") {
+  using FEXCore::Arm64ECStandardEntryThunkKind;
+  using FEXCore::BaseFusedEntryKind;
+  using FEXCore::IsNoFPFusedEntryKind;
+  using FEXCore::ToNoFPFusedEntryKind;
+
+  static_assert(FEXCore::ARM64EC_FUSED_ENTRY_COUNT == 44);
+
+  const std::pair<Arm64ECStandardEntryThunkKind, Arm64ECStandardEntryThunkKind> Pairs[] = {
+    {Arm64ECStandardEntryThunkKind::Void4, Arm64ECStandardEntryThunkKind::NoFPVoid4},
+    {Arm64ECStandardEntryThunkKind::Int4, Arm64ECStandardEntryThunkKind::NoFPInt4},
+    {Arm64ECStandardEntryThunkKind::Void5, Arm64ECStandardEntryThunkKind::NoFPVoid5},
+    {Arm64ECStandardEntryThunkKind::Int5, Arm64ECStandardEntryThunkKind::NoFPInt5},
+    {Arm64ECStandardEntryThunkKind::Void6, Arm64ECStandardEntryThunkKind::NoFPVoid6},
+    {Arm64ECStandardEntryThunkKind::Int6, Arm64ECStandardEntryThunkKind::NoFPInt6},
+    {Arm64ECStandardEntryThunkKind::Void7, Arm64ECStandardEntryThunkKind::NoFPVoid7},
+    {Arm64ECStandardEntryThunkKind::Int7, Arm64ECStandardEntryThunkKind::NoFPInt7},
+    {Arm64ECStandardEntryThunkKind::Void8, Arm64ECStandardEntryThunkKind::NoFPVoid8},
+    {Arm64ECStandardEntryThunkKind::Int8, Arm64ECStandardEntryThunkKind::NoFPInt8},
+    {Arm64ECStandardEntryThunkKind::Sret0, Arm64ECStandardEntryThunkKind::NoFPSret0},
+    {Arm64ECStandardEntryThunkKind::Sret1, Arm64ECStandardEntryThunkKind::NoFPSret1},
+    {Arm64ECStandardEntryThunkKind::Sret2, Arm64ECStandardEntryThunkKind::NoFPSret2},
+    {Arm64ECStandardEntryThunkKind::Sret3, Arm64ECStandardEntryThunkKind::NoFPSret3},
+  };
+  for (const auto [Base, NoFP] : Pairs) {
+    CHECK_FALSE(IsNoFPFusedEntryKind(Base));
+    CHECK(IsNoFPFusedEntryKind(NoFP));
+    CHECK(ToNoFPFusedEntryKind(Base) == NoFP);
+    CHECK(ToNoFPFusedEntryKind(NoFP) == Arm64ECStandardEntryThunkKind::None);
+    CHECK(BaseFusedEntryKind(NoFP) == Base);
+    CHECK(BaseFusedEntryKind(Base) == Base);
+  }
+
+  // Mixed Int+FP thunks and None must never promote to NoFP.
+  for (const auto FpKind : {
+         Arm64ECStandardEntryThunkKind::None,
+         Arm64ECStandardEntryThunkKind::VoidFmovS0S1,
+         Arm64ECStandardEntryThunkKind::IntFmovS0S1,
+         Arm64ECStandardEntryThunkKind::VoidFmovS0S1_S1S2_S2S3,
+         Arm64ECStandardEntryThunkKind::IntFmovS0S2_S1S3,
+         Arm64ECStandardEntryThunkKind::IntFmovD0D1,
+         Arm64ECStandardEntryThunkKind::VoidFmovD0D2,
+       }) {
+    CHECK_FALSE(IsNoFPFusedEntryKind(FpKind));
+    CHECK(ToNoFPFusedEntryKind(FpKind) == Arm64ECStandardEntryThunkKind::None);
+    CHECK(BaseFusedEntryKind(FpKind) == FpKind);
+  }
+
+  // Verify deduplicated page collection across hop wrapper, RO IAT, straddling body, and 2 sub-targets.
+  FEXCore::Arm64ECFastLeafHopChain Chain {};
+  Chain.EntryAddr = 0x1000'1000ULL;
+  Chain.HopCount = 1;
+  Chain.HopSiteBytes[0] = 12;
+  Chain.IatSlotAddr[0] = 0x1000'5008ULL;
+  Chain.HopTargetAddr[0] = 0x2000'1FF0ULL;
+  Chain.ResolvedAddr = 0x2000'1FF0ULL; // straddles 0x20001000 and 0x20002000
+  const std::array<uint64_t, 2> SubTargets {0x2000'4000ULL, 0x2000'6000ULL};
+  const std::array<uint32_t, 2> SubBytes {32U, 16U};
+  std::array<uint64_t, 12> Pages {};
+  size_t PageCount = 0;
+  REQUIRE(FEXCore::CollectArm64ECNoFPLeafPages(Chain, /*ResolvedBodyBytes=*/64U, 2, SubTargets, SubBytes, Pages, PageCount));
+  CHECK(PageCount == 6); // 0x10001000, 0x10005000, 0x20001000, 0x20002000, 0x20004000, 0x20006000
+
+  // Capacity overflow must fail closed.
+  std::array<uint64_t, 4> SmallPages {};
+  size_t SmallCount = 0;
+  CHECK_FALSE(FEXCore::CollectArm64ECNoFPLeafPages(Chain, 64U, 2, SubTargets, SubBytes, SmallPages, SmallCount));
+}
+
+TEST_CASE("Arm64EC VerifyArm64ECNoFPLeaf - positive & adversarial negative cases") {
+  constexpr uint64_t BasePc = 0x0000'7FF8'1000'4000ULL;
+  constexpr uint32_t kRet = 0xD65F03C0U;
+
+  SECTION("Accepts real memcpy/memset/strlen/memcmp AdvSIMD v0..v5 loops, DC ZVA, and stack frames") {
+    // memcpy loop using q0/q1 (rejected by VerifyArm64ECPureLeafSafety due to loops + AdvSIMD + multi-write).
+    const std::vector<uint32_t> MemcpyLoop {
+      0xF100405FU, // cmp x2, #16
+      0x540000C3U, // b.lo +24 -> idx 7 (ret)
+      0x3CC10420U, // ldr q0, [x1], #16
+      0x3C810400U, // str q0, [x0], #16
+      0xF1004042U, // subs x2, x2, #16
+      0xF100405FU, // cmp x2, #16
+      0x54FFFF82U, // b.hs -16 -> idx 2
+      kRet,        // ret
+    };
+    CHECK(FEXCore::VerifyArm64ECPureLeafSafety(MemcpyLoop.data(), MemcpyLoop.size()).Safety == FEXCore::Arm64ECPureLeafSafety::Unsafe);
+    const auto MemcpyRes = FEXCore::VerifyArm64ECNoFPLeaf(MemcpyLoop.data(), MemcpyLoop.size(), BasePc);
+    CHECK(MemcpyRes.Verified);
+    CHECK(MemcpyRes.VerifiedBytes == MemcpyLoop.size() * 4U);
+    CHECK(MemcpyRes.SubTargetCount == 0);
+
+    // memset with dup v0.16b, w8 + stp q0, q0 + dc zva + integer AdvSIMD ops strictly in v0..v5.
+    const std::vector<uint32_t> AdvSimdKitchenSink {
+      0xA9BE7BFDU, // stp x29, x30, [sp, #-32]!
+      0xA90153F3U, // stp x19, x20, [sp, #16]
+      0x910003FDU, // mov x29, sp
+      0xD50B7420U, // dc zva, x0
+      0x4E010D00U, // dup v0.16b, w8
+      0x4E010420U, // dup v0.16b, v1.b[0]
+      0x5E010420U, // mov b0, v1.b[0]
+      0x4E031C40U, // ins v0.b[1], w2
+      0x6E031420U, // ins v0.b[1], v1.b[2]
+      0x0E013C20U, // umov w0, v1.b[0]
+      0x4E022C20U, // smov x0, v1.h[0]
+      0x4F00E400U, // movi v0.16b, #0
+      0x6F00E400U, // movi v0.2d, #0
+      0x6F000400U, // mvni v0.4s, #0
+      0x1E270020U, // fmov s0, w1
+      0x1E260020U, // fmov w0, s1
+      0x9E670020U, // fmov d0, x1
+      0x9E660020U, // fmov x0, d1
+      0x9EAF0020U, // fmov v0.d[1], x1
+      0x9EAE0020U, // fmov x0, v1.d[1]
+      0x4E228420U, // add v0.16b, v1.16b, v2.16b
+      0x6EE28420U, // sub v0.2d, v1.2d, v2.2d
+      0x4E221C20U, // and v0.16b, v1.16b, v2.16b
+      0x4EA21C20U, // orr v0.16b, v1.16b, v2.16b
+      0x6E221C20U, // eor v0.16b, v1.16b, v2.16b
+      0x6E621C20U, // bsl v0.16b, v1.16b, v2.16b
+      0x6E228C20U, // cmeq v0.16b, v1.16b, v2.16b
+      0x4E209820U, // cmeq v0.16b, v1.16b, #0
+      0x4E208820U, // cmgt v0.16b, v1.16b, #0
+      0x6E208820U, // cmge v0.16b, v1.16b, #0
+      0x4E20A820U, // cmlt v0.16b, v1.16b, #0
+      0x6E209820U, // cmle v0.16b, v1.16b, #0
+      0x6E31A820U, // uminv b0, v1.16b
+      0x6E30A820U, // umaxv b0, v1.16b
+      0x4E31B820U, // addv b0, v1.16b
+      0x4EE2BC20U, // addp v0.2d, v1.2d, v2.2d
+      0x4F445420U, // shl v0.2d, v1.2d, #4
+      0x6F0D0420U, // ushr v0.16b, v1.16b, #3
+      0x0F0C8420U, // shrn v0.8b, v1.8h, #4
+      0x6E205820U, // mvn v0.16b, v1.16b
+      0x4E205820U, // cnt v0.16b, v1.16b
+      0x4E200820U, // rev64 v0.16b, v1.16b
+      0x0E212820U, // xtn v0.8b, v1.8h
+      0x4E021820U, // uzp1 v0.16b, v1.16b, v2.16b
+      0x4E027820U, // zip2 v0.16b, v1.16b, v2.16b
+      0x6E022020U, // ext v0.16b, v1.16b, v2.16b, #4
+      0x4E032020U, // tbl v0.16b, {v1.16b, v2.16b}, v3.16b
+      0x4CDFA000U, // ld1 {v0.16b, v1.16b}, [x0], #32
+      0x4C9FA000U, // st1 {v0.16b, v1.16b}, [x0], #32
+      0x4D40C000U, // ld1r {v0.16b}, [x0]
+      0x3DC00420U, // ldr q0, [x1, #16]
+      0x3C810400U, // str q0, [x0], #16
+      0xAD810400U, // stp q0, q1, [x0, #32]!
+      0x6CC107E0U, // ldp d0, d1, [sp], #16
+      0xA94153F3U, // ldp x19, x20, [sp, #16]
+      0xD10043FFU, // sub sp, sp, #16
+      0x910003BFU, // mov sp, x29
+      0xF94007BEU, // ldr x30, [x29, #8]
+      0xA8C27BFDU, // ldp x29, x30, [sp], #32
+      kRet,
+    };
+    const auto SinkRes = FEXCore::VerifyArm64ECNoFPLeaf(AdvSimdKitchenSink.data(), AdvSimdKitchenSink.size(), BasePc);
+    CHECK(SinkRes.Verified);
+    CHECK(SinkRes.VerifiedBytes == AdvSimdKitchenSink.size() * 4U);
+  }
+
+  SECTION("Tracks up to 2 deduplicated depth-1 direct bl / out-of-range tail b sub-targets") {
+    // bl +0x1000 (offset +1024 insns), bl +0x1000 (duplicate), b -0x800 (offset -512 insns).
+    const uint32_t BlHelperA = 0x94000000U | (1024U & 0x03FFFFFFU);
+    const uint32_t BlHelperA2 = 0x94000000U | (1023U & 0x03FFFFFFU); // same target from idx 1
+    const uint32_t TailBHelperB = 0x14000000U | (static_cast<uint32_t>(-512) & 0x03FFFFFFU);
+    const std::vector<uint32_t> WithSubTargets {BlHelperA, BlHelperA2, TailBHelperB};
+    const auto Res = FEXCore::VerifyArm64ECNoFPLeaf(WithSubTargets.data(), WithSubTargets.size(), BasePc, /*AllowSubTargets=*/true);
+    CHECK(Res.Verified);
+    CHECK(Res.VerifiedBytes == 12U);
+    CHECK(Res.SubTargetCount == 2);
+    CHECK(Res.SubTargets[0] == BasePc + 1024ULL * 4ULL);
+    CHECK(Res.SubTargets[1] == BasePc + 8ULL - 512ULL * 4ULL);
+
+    // Must reject sub-targets when AllowSubTargets == false (depth-1 verification).
+    CHECK_FALSE(FEXCore::VerifyArm64ECNoFPLeaf(WithSubTargets.data(), WithSubTargets.size(), BasePc, /*AllowSubTargets=*/false).Verified);
+
+    // Must reject > 2 distinct sub-targets.
+    const uint32_t BlHelperC = 0x94000000U | (2048U & 0x03FFFFFFU);
+    const std::vector<uint32_t> TooManySubs {BlHelperA, BlHelperC, TailBHelperB};
+    CHECK_FALSE(FEXCore::VerifyArm64ECNoFPLeaf(TooManySubs.data(), TooManySubs.size(), BasePc, /*AllowSubTargets=*/true).Verified);
+
+    // Must reject `bl` with no `ret` or tail `b` exit.
+    const std::vector<uint32_t> BlNoExit {BlHelperA, 0xD503201FU};
+    CHECK_FALSE(FEXCore::VerifyArm64ECNoFPLeaf(BlNoExit.data(), BlNoExit.size(), BasePc, /*AllowSubTargets=*/true).Verified);
+  }
+
+  SECTION("Rejects EVERY FP instruction, v6..v31 access, system/trap/indirect/SVE, and disallowed GPR write") {
+    struct BadInsnCase {
+      const char* Name;
+      uint32_t Insn;
+    };
+    const BadInsnCase Cases[] = {
+      {"fadd s0,s1,s2", 0x1E222820U},
+      {"fsub d0,d1,d2", 0x1E623820U},
+      {"fmul s0,s1,s2", 0x1E220820U},
+      {"fdiv s0,s1,s2", 0x1E221820U},
+      {"fmadd s0,s1,s2,s3", 0x1F020C20U},
+      {"fmin s0,s1,s2", 0x1E225820U},
+      {"fcmp s0,s1", 0x1E212000U},
+      {"scvtf s0,w0", 0x1E220000U},
+      {"ucvtf d0,x0", 0x9E630000U},
+      {"fcvtzs w0,s0", 0x1E380000U},
+      {"fcvt d0,s0", 0x1E22C000U},
+      {"frintn s0,s1", 0x1E244020U},
+      {"fsqrt s0,s1", 0x1E21C020U},
+      {"fabs s0,s1", 0x1E20C020U},
+      {"fneg d0,d1", 0x1E614020U},
+      {"fmov s0,s1", 0x1E204020U},
+      {"fmov d0,d1", 0x1E604020U},
+      {"fmov s0,#1.0", 0x1E2E1000U},
+      {"fadd v0.4s", 0x4E22D420U},
+      {"fmulx v0.4s", 0x4E22DC20U},
+      {"fcmeq v0.4s", 0x4E22E420U},
+      {"fmaxv s0,v1.4s", 0x6E30F820U},
+      {"fmov v0.4s,#1.0", 0x4F03F600U},
+      {"fmov v0.2d,#1.0", 0x6F03F600U},
+      {"scvtf v0.4s,#4", 0x4F3CE420U},
+      {"fcvtzs v0.4s,#4", 0x4F3CFC20U},
+      {"fcvtns v0.4s", 0x4E21A820U},
+      {"ldr q6,[x0]", 0x3DC00006U},
+      {"str q6,[x0]", 0x3D800006U},
+      {"stp q5,q6,[x0]", 0xAD001805U},
+      {"ldp q0,q6,[sp]", 0xAD401BE0U},
+      {"ld1 {v4..v6},[x0]", 0x4C406004U},
+      {"ld1r {v6},[x0]", 0x4D40C006U},
+      {"ld2r {v5,v6},[x0]", 0x4D60C005U},
+      {"ld3r {v5..v7},[x0]", 0x4D40E005U},
+      {"ld1r invalid S=1", 0x4D40D005U},
+      {"dup v6.16b,w0", 0x4E010C06U},
+      {"add v6,v0,v1", 0x4E218406U},
+      {"add v0,v6,v1", 0x4E2184C0U},
+      {"add v0,v0,v6", 0x4E268400U},
+      {"movi v6.16b,#0", 0x4F00E406U},
+      {"tbl v0,{v5,v6},v1", 0x4E0120A0U},
+      {"fmov d6,x0", 0x9E670006U},
+      {"fmov x0,d6", 0x9E6600C0U},
+      {"ldr q16,[x0]", 0x3DC00010U},
+      {"mrs x0,fpcr", 0xD53B4400U},
+      {"msr fpcr,x0", 0xD51B4400U},
+      {"svc #0", 0xD4000001U},
+      {"brk #0", 0xD4200000U},
+      {"hlt #0", 0xD4400000U},
+      {"udf #0", 0x00000000U},
+      {"br x16", 0xD61F0200U},
+      {"blr x16", 0xD63F0200U},
+      {"ret x1", 0xD65F0020U},
+      {"wfe", 0xD503205FU},
+      {"wfi", 0xD503207FU},
+      {"sve add z0,z1,z2", 0x04A20020U},
+      {"add x18,x0,#1", 0x91000412U},
+      {"add x13,x0,#1", 0x9100040DU},
+      {"add x14,x0,#1", 0x9100040EU},
+      {"add x23,x0,#1", 0x91000417U},
+      {"add x24,x0,#1", 0x91000418U},
+      {"add x28,x0,#1", 0x9100041CU},
+      {"ldr x18,[x0]", 0xF9400012U},
+      {"ldp x0,x23,[sp]", 0xA9405FE0U},
+      {"umov w18,v0.b[0]", 0x0E013C12U},
+      {"fmov x28,d0", 0x9E66001CU},
+      {"str x0,[x18],#8", 0xF8008640U},
+      {"ldr x30,[x0,#0x50]", 0xF940281EU},
+      {"adrp x30,#0", 0x9000001EU},
+      {"mov x30,x1", 0xAA0103FEU},
+      {"mov sp,x0", 0x9100001FU},
+      {"mov x29,x0", 0x9100001DU},
+      {"and sp,x0,#~15", 0x927CE01FU},
+      {"pacga x0,x1,x2", 0x9AC23020U},
+    };
+    for (const auto& Case : Cases) {
+      INFO("Must reject: " << Case.Name);
+      const uint32_t Seq[2] {Case.Insn, kRet};
+      CHECK_FALSE(FEXCore::VerifyArm64ECNoFPLeaf(Seq, 2, BasePc).Verified);
+    }
+
+    // Closed loop with zero exit must fail.
+    const uint32_t InfLoop[2] {0x91000400U, 0x17FFFFFFU}; // add x0,x0,#1; b -4
+    CHECK_FALSE(FEXCore::VerifyArm64ECNoFPLeaf(InfLoop, 2, BasePc).Verified);
+
+    // >256 instructions without ret must fail.
+    std::vector<uint32_t> TooLong(257, 0xD503201FU);
+    TooLong.back() = kRet;
+    CHECK_FALSE(FEXCore::VerifyArm64ECNoFPLeaf(TooLong.data(), TooLong.size(), BasePc).Verified);
+
+    // Conditional branch out of range must fail.
+    const uint32_t BadCond[2] {0xB4000200U, kRet}; // cbz x0, +64 (past end)
+    CHECK_FALSE(FEXCore::VerifyArm64ECNoFPLeaf(BadCond, 2, BasePc).Verified);
+  }
+}
+
+#ifdef VIXL_SIMULATOR
+TEST_CASE("Arm64EC ExitFunctionECFusedNoFP_* - VIXL functional, cold-path & benchmark verification") {
+  using namespace ARMEmitter;
+
+  constexpr size_t BufSize = 64 * 1024;
+  uint8_t* Buf = static_cast<uint8_t*>(mmap(nullptr, BufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Buf != MAP_FAILED);
+
+  ARMEmitter::Emitter Emit(Buf, BufSize);
+  const auto Align16 = [&]() {
+    while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
+      Emit.nop();
+    }
+  };
+  const auto EmitBranchTo = [&](uint64_t TargetPC) {
+    const int64_t Diff = static_cast<int64_t>(TargetPC) - Emit.GetCursorAddress<int64_t>();
+    Emit.b(static_cast<uint32_t>(Diff >> 2));
+  };
+  const auto EmitSentinel = [&](uint16_t Tag) -> uint64_t {
+    Align16();
+    const uint64_t PC = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(Size::i64Bit, Reg::r20, Tag);
+    Emit.br(XReg::x21);
+    return PC;
+  };
+
+  constexpr uint16_t kOutFastRet = 1;
+  constexpr uint16_t kOutSuspend = 2;
+  constexpr uint16_t kOutMisaligned = 3;
+  constexpr uint16_t kOutCheckTargetEC = 4;
+
+  const uint64_t SentinelFastRet = EmitSentinel(kOutFastRet);
+  const uint64_t SentinelSuspend = EmitSentinel(kOutSuspend);
+  const uint64_t SentinelMisaligned = EmitSentinel(kOutMisaligned);
+  const uint64_t SentinelCheckTargetEC = EmitSentinel(kOutCheckTargetEC);
+
+  // Shared ExitFunctionECFusedFastReturn matching Module.S (with AFP cleanup in fused_ret_slow).
+  Align16();
+  const uint64_t FusedFastRetPC = Emit.GetCursorAddress<uint64_t>();
+  BiDirectionalLabel l_FusedFastRet;
+  ForwardLabel l_FusedRetSlow;
+  (void)Emit.Bind(&l_FusedFastRet);
+  Emit.ldr(XReg::x15, XReg::x18, 0x1788);
+  (void)Emit.cbz(Size::i64Bit, Reg::r15, &l_FusedRetSlow);
+  Emit.ldr(XReg::x16, XReg::x15, 0x30);
+  Emit.ldr(XReg::x10, XReg::x15, 0x8);
+  (void)Emit.cbz(Size::i64Bit, Reg::r16, &l_FusedRetSlow);
+  Emit.ldr(XReg::x17, XReg::x16, 0xB0);
+  Emit.ldp<IndexType::OFFSET>(XReg::x11, XReg::x12, XReg::x17, 0);
+  Emit.sub(Size::i64Bit, Reg::r11, Reg::r11, Reg::r30);
+  (void)Emit.cbnz(Size::i64Bit, Reg::r11, &l_FusedRetSlow);
+  (void)Emit.cbz(Size::i64Bit, Reg::r12, &l_FusedRetSlow);
+  Emit.str(XReg::x16, XReg::x16, 0xB8);
+  Emit.movz(Size::i32Bit, Reg::r11, 1);
+  Emit.strb(WReg::w11, XReg::x15, 0);
+  Emit.mov(XReg::x28, XReg::x16);
+  Emit.add(Size::i64Bit, Reg::r23, Reg::rsp, 0);
+  Emit.add(Size::i64Bit, Reg::rsp, Reg::r10, 0);
+  Emit.mov(XReg::x10, XReg::x30);
+  Emit.add(Size::i64Bit, Reg::r17, Reg::r17, 0x10);
+  Emit.ret(XReg::x12);
+  (void)Emit.Bind(&l_FusedRetSlow);
+  {
+    ForwardLabel l_DoneSlowAFP;
+    (void)Emit.cbz(Size::i64Bit, Reg::r15, &l_DoneSlowAFP);
+    (void)Emit.cbz(Size::i64Bit, Reg::r16, &l_DoneSlowAFP);
+    Emit.ldrb(WReg::w17, XReg::x16, 0x534);
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_DoneSlowAFP);
+    Emit.mrs(Reg::r17, SystemRegister::FPCR);
+    Emit.and_(Size::i64Bit, Reg::r17, Reg::r17, ~uint64_t {6});
+    Emit.msr(SystemRegister::FPCR, Reg::r17);
+    Emit.strb(WReg::zr, XReg::x16, 0x534);
+    (void)Emit.Bind(&l_DoneSlowAFP);
+  }
+  Emit.mov(XReg::x9, XReg::x30);
+  EmitBranchTo(SentinelCheckTargetEC);
+
+  // Cold ExitFunctionNoFPSuspendPoint & ExitFunctionNoFPMisaligned matching Module.S.
+  Align16();
+  const uint64_t NoFPSuspendPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    ForwardLabel l_NoAFP;
+    Emit.ldrb(WReg::w17, XReg::x28, 0x534);
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_NoAFP);
+    Emit.mrs(Reg::r17, SystemRegister::FPCR);
+    Emit.and_(Size::i64Bit, Reg::r17, Reg::r17, ~uint64_t {6});
+    Emit.msr(SystemRegister::FPCR, Reg::r17);
+    Emit.strb(WReg::zr, XReg::x28, 0x534);
+    (void)Emit.Bind(&l_NoAFP);
+    EmitBranchTo(SentinelSuspend);
+  }
+
+  Align16();
+  const uint64_t NoFPMisalignedPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    ForwardLabel l_NoAFP;
+    Emit.ldrb(WReg::w17, XReg::x28, 0x534);
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_NoAFP);
+    Emit.mrs(Reg::r17, SystemRegister::FPCR);
+    Emit.and_(Size::i64Bit, Reg::r17, Reg::r17, ~uint64_t {6});
+    Emit.msr(SystemRegister::FPCR, Reg::r17);
+    Emit.strb(WReg::zr, XReg::x28, 0x534);
+    (void)Emit.Bind(&l_NoAFP);
+    EmitBranchTo(SentinelMisaligned);
+  }
+
+  auto EmitStdFused = [&](uint32_t Arity, bool CopyRet, bool IsSret, uint32_t SretShifts) -> uint64_t {
+    Align16();
+    const uint64_t PC = Emit.GetCursorAddress<uint64_t>();
+    ForwardLabel l_NoAFP, l_NoSusp, l_Aligned;
+    Emit.ldrb(WReg::w17, XReg::x28, 0x534);
+    Emit.ldr(XReg::x16, XReg::x18, 0x1788);
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_NoAFP);
+    Emit.mrs(Reg::r17, SystemRegister::FPCR);
+    Emit.and_(Size::i64Bit, Reg::r17, Reg::r17, ~uint64_t {6});
+    Emit.msr(SystemRegister::FPCR, Reg::r17);
+    Emit.strb(WReg::zr, XReg::x28, 0x534);
+    (void)Emit.Bind(&l_NoAFP);
+    Emit.strb(WReg::zr, XReg::x16, 0);
+    Emit.ldr(WReg::w17, XReg::x28, 0x530);
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_NoSusp);
+    EmitBranchTo(SentinelSuspend);
+    (void)Emit.Bind(&l_NoSusp);
+    Emit.add(Size::i64Bit, Reg::r4, Reg::rsp, 0);
+    (void)Emit.tbnz(Reg::r4, 3, &l_Aligned);
+    EmitBranchTo(SentinelMisaligned);
+    (void)Emit.Bind(&l_Aligned);
+    Emit.ldr<IndexType::POST>(XReg::x30, XReg::x4, 8);
+    Emit.add(Size::i64Bit, Reg::rsp, Reg::r4, 0);
+    if (IsSret) {
+      Emit.stp<IndexType::PRE>(QReg::q6, QReg::q7, XReg::rsp, -192);
+      Emit.stp<IndexType::OFFSET>(QReg::q8, QReg::q9, XReg::rsp, 32);
+      Emit.stp<IndexType::OFFSET>(QReg::q10, QReg::q11, XReg::rsp, 64);
+      Emit.stp<IndexType::OFFSET>(QReg::q12, QReg::q13, XReg::rsp, 96);
+      Emit.stp<IndexType::OFFSET>(QReg::q14, QReg::q15, XReg::rsp, 128);
+      Emit.str(XReg::x19, XReg::rsp, 160);
+      Emit.stp<IndexType::OFFSET>(XReg::x29, XReg::x30, XReg::rsp, 168);
+      Emit.add(Size::i64Bit, Reg::r29, Reg::rsp, 168);
+      Emit.mov(XReg::x19, XReg::x0);
+      Emit.mov(XReg::x8, XReg::x0);
+      if (SretShifts >= 1) {
+        Emit.mov(XReg::x0, XReg::x1);
+      }
+      if (SretShifts >= 2) {
+        Emit.mov(XReg::x1, XReg::x2);
+      }
+      if (SretShifts >= 3) {
+        Emit.mov(XReg::x2, XReg::x3);
+      }
+      Emit.blr(XReg::x9);
+      Emit.mov(XReg::x8, XReg::x19);
+      Emit.ldp<IndexType::OFFSET>(XReg::x29, XReg::x30, XReg::rsp, 168);
+      Emit.ldr(XReg::x19, XReg::rsp, 160);
+      Emit.ldp<IndexType::OFFSET>(QReg::q14, QReg::q15, XReg::rsp, 128);
+      Emit.ldp<IndexType::OFFSET>(QReg::q12, QReg::q13, XReg::rsp, 96);
+      Emit.ldp<IndexType::OFFSET>(QReg::q10, QReg::q11, XReg::rsp, 64);
+      Emit.ldp<IndexType::OFFSET>(QReg::q8, QReg::q9, XReg::rsp, 32);
+      Emit.ldp<IndexType::POST>(QReg::q6, QReg::q7, XReg::rsp, 192);
+    } else {
+      Emit.stp<IndexType::PRE>(QReg::q6, QReg::q7, XReg::rsp, -176);
+      Emit.stp<IndexType::OFFSET>(QReg::q8, QReg::q9, XReg::rsp, 32);
+      Emit.stp<IndexType::OFFSET>(QReg::q10, QReg::q11, XReg::rsp, 64);
+      Emit.stp<IndexType::OFFSET>(QReg::q12, QReg::q13, XReg::rsp, 96);
+      Emit.stp<IndexType::OFFSET>(QReg::q14, QReg::q15, XReg::rsp, 128);
+      Emit.stp<IndexType::OFFSET>(XReg::x29, XReg::x30, XReg::rsp, 160);
+      Emit.add(Size::i64Bit, Reg::r29, Reg::rsp, 160);
+      if (Arity == 6) {
+        Emit.ldp<IndexType::OFFSET>(XReg::x4, XReg::x5, XReg::x4, 0x20);
+      } else if (Arity == 8) {
+        Emit.ldp<IndexType::OFFSET>(XReg::x6, XReg::x7, XReg::x4, 0x30);
+        Emit.ldp<IndexType::OFFSET>(XReg::x4, XReg::x5, XReg::x4, 0x20);
+      }
+      Emit.blr(XReg::x9);
+      if (CopyRet) {
+        Emit.mov(XReg::x8, XReg::x0);
+      }
+      Emit.ldp<IndexType::OFFSET>(XReg::x29, XReg::x30, XReg::rsp, 160);
+      Emit.ldp<IndexType::OFFSET>(QReg::q14, QReg::q15, XReg::rsp, 128);
+      Emit.ldp<IndexType::OFFSET>(QReg::q12, QReg::q13, XReg::rsp, 96);
+      Emit.ldp<IndexType::OFFSET>(QReg::q10, QReg::q11, XReg::rsp, 64);
+      Emit.ldp<IndexType::OFFSET>(QReg::q8, QReg::q9, XReg::rsp, 32);
+      Emit.ldp<IndexType::POST>(QReg::q6, QReg::q7, XReg::rsp, 176);
+    }
+    (void)Emit.b(&l_FusedFastRet);
+    return PC;
+  };
+
+  auto EmitNoFPFused = [&](uint32_t Arity, bool CopyRet, bool IsSret, uint32_t SretShifts) -> uint64_t {
+    Align16();
+    const uint64_t PC = Emit.GetCursorAddress<uint64_t>();
+    ForwardLabel l_NoSusp, l_Aligned;
+    Emit.ldr(XReg::x16, XReg::x18, 0x1788);
+    Emit.strb(WReg::zr, XReg::x16, 0);
+    Emit.ldr(WReg::w17, XReg::x28, 0x530);
+    (void)Emit.cbz(Size::i32Bit, Reg::r17, &l_NoSusp);
+    EmitBranchTo(NoFPSuspendPC);
+    (void)Emit.Bind(&l_NoSusp);
+    Emit.add(Size::i64Bit, Reg::r4, Reg::rsp, 0);
+    (void)Emit.tbnz(Reg::r4, 3, &l_Aligned);
+    EmitBranchTo(NoFPMisalignedPC);
+    (void)Emit.Bind(&l_Aligned);
+    Emit.ldr<IndexType::POST>(XReg::x30, XReg::x4, 8);
+    Emit.add(Size::i64Bit, Reg::rsp, Reg::r4, 0);
+    if (IsSret) {
+      Emit.stp<IndexType::PRE>(XReg::x29, XReg::x30, XReg::rsp, -32);
+      Emit.str(XReg::x19, XReg::rsp, 16);
+      Emit.add(Size::i64Bit, Reg::r29, Reg::rsp, 0);
+      Emit.mov(XReg::x19, XReg::x0);
+      Emit.mov(XReg::x8, XReg::x0);
+      if (SretShifts >= 1) {
+        Emit.mov(XReg::x0, XReg::x1);
+      }
+      if (SretShifts >= 2) {
+        Emit.mov(XReg::x1, XReg::x2);
+      }
+      if (SretShifts >= 3) {
+        Emit.mov(XReg::x2, XReg::x3);
+      }
+      Emit.blr(XReg::x9);
+      Emit.mov(XReg::x8, XReg::x19);
+      Emit.ldr(XReg::x19, XReg::rsp, 16);
+      Emit.ldp<IndexType::POST>(XReg::x29, XReg::x30, XReg::rsp, 32);
+    } else {
+      Emit.stp<IndexType::PRE>(XReg::x29, XReg::x30, XReg::rsp, -16);
+      Emit.add(Size::i64Bit, Reg::r29, Reg::rsp, 0);
+      if (Arity == 6) {
+        Emit.ldp<IndexType::OFFSET>(XReg::x4, XReg::x5, XReg::x4, 0x20);
+      } else if (Arity == 8) {
+        Emit.ldp<IndexType::OFFSET>(XReg::x6, XReg::x7, XReg::x4, 0x30);
+        Emit.ldp<IndexType::OFFSET>(XReg::x4, XReg::x5, XReg::x4, 0x20);
+      }
+      Emit.blr(XReg::x9);
+      if (CopyRet) {
+        Emit.mov(XReg::x8, XReg::x0);
+      }
+      Emit.ldp<IndexType::POST>(XReg::x29, XReg::x30, XReg::rsp, 16);
+    }
+    (void)Emit.b(&l_FusedFastRet);
+    return PC;
+  };
+
+  const uint64_t StdInt4PC = EmitStdFused(4, true, false, 0);
+  const uint64_t NoFPInt4PC = EmitNoFPFused(4, true, false, 0);
+  const uint64_t StdVoid6PC = EmitStdFused(6, false, false, 0);
+  const uint64_t NoFPVoid6PC = EmitNoFPFused(6, false, false, 0);
+  const uint64_t StdInt8PC = EmitStdFused(8, true, false, 0);
+  const uint64_t NoFPInt8PC = EmitNoFPFused(8, true, false, 0);
+  const uint64_t StdSret1PC = EmitStdFused(4, false, true, 1);
+  const uint64_t NoFPSret1PC = EmitNoFPFused(4, false, true, 1);
+
+  // Representative real native callees (ALL rejected by VerifyArm64ECPureLeafSafety, ALL accepted by VerifyArm64ECNoFPLeaf!).
+  // 1) memcpy(dst, src, len): AdvSIMD 16B loop using q0, returning dst in x0.
+  Align16();
+  const uint64_t MemcpyPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    Emit.mov(XReg::x3, XReg::x0);
+    BiDirectionalLabel l_Loop;
+    ForwardLabel l_Done;
+    (void)Emit.cbz(Size::i64Bit, Reg::r2, &l_Done);
+    (void)Emit.Bind(&l_Loop);
+    Emit.ldr<IndexType::POST>(QReg::q0, XReg::x1, 16);
+    Emit.str<IndexType::POST>(QReg::q0, XReg::x3, 16);
+    Emit.subs(Size::i64Bit, Reg::r2, Reg::r2, 16);
+    (void)Emit.b(Condition::CC_NE, &l_Loop);
+    (void)Emit.Bind(&l_Done);
+    Emit.ret();
+  }
+  const size_t MemcpyWords = (Emit.GetCursorAddress<uint64_t>() - MemcpyPC) / 4;
+  CHECK(FEXCore::VerifyArm64ECPureLeafSafety(reinterpret_cast<const uint32_t*>(MemcpyPC), MemcpyWords).Safety ==
+        FEXCore::Arm64ECPureLeafSafety::Unsafe);
+  CHECK(FEXCore::VerifyArm64ECNoFPLeaf(reinterpret_cast<const uint32_t*>(MemcpyPC), MemcpyWords, MemcpyPC).Verified);
+
+  // 2) memset(dst, byte, len): dup v0.16b, w1 + stp q0, q0 32B loop, returning dst in x0.
+  Align16();
+  const uint64_t MemsetPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    Emit.mov(XReg::x3, XReg::x0);
+    Emit.dc32(0x4E010C20U); // dup v0.16b, w1
+    BiDirectionalLabel l_Loop;
+    ForwardLabel l_Done;
+    (void)Emit.cbz(Size::i64Bit, Reg::r2, &l_Done);
+    (void)Emit.Bind(&l_Loop);
+    Emit.stp<IndexType::POST>(QReg::q0, QReg::q0, XReg::x3, 32);
+    Emit.subs(Size::i64Bit, Reg::r2, Reg::r2, 32);
+    (void)Emit.b(Condition::CC_NE, &l_Loop);
+    (void)Emit.Bind(&l_Done);
+    Emit.ret();
+  }
+  const size_t MemsetWords = (Emit.GetCursorAddress<uint64_t>() - MemsetPC) / 4;
+  CHECK(FEXCore::VerifyArm64ECPureLeafSafety(reinterpret_cast<const uint32_t*>(MemsetPC), MemsetWords).Safety ==
+        FEXCore::Arm64ECPureLeafSafety::Unsafe);
+  CHECK(FEXCore::VerifyArm64ECNoFPLeaf(reinterpret_cast<const uint32_t*>(MemsetPC), MemsetWords, MemsetPC).Verified);
+
+  // 3) 6-arg DrawIndexedInstanced(cmdlist, idxCount, instCount, startIdx, baseVtx, startInst) with stack frame.
+  Align16();
+  const uint64_t Draw6PC = Emit.GetCursorAddress<uint64_t>();
+  {
+    Emit.stp<IndexType::PRE>(XReg::x29, XReg::x30, XReg::rsp, -32);
+    Emit.stp<IndexType::OFFSET>(XReg::x19, XReg::x20, XReg::rsp, 16);
+    Emit.add(Size::i64Bit, Reg::r29, Reg::rsp, 0);
+    Emit.mov(XReg::x19, XReg::x0);
+    Emit.ldr(XReg::x20, XReg::x19, 0); // cmdbuf write cursor
+    Emit.stp<IndexType::OFFSET>(XReg::x1, XReg::x2, XReg::x20, 0);
+    Emit.stp<IndexType::OFFSET>(XReg::x3, XReg::x4, XReg::x20, 16);
+    Emit.str(XReg::x5, XReg::x20, 32);
+    Emit.add(Size::i64Bit, Reg::r20, Reg::r20, 40);
+    Emit.str(XReg::x20, XReg::x19, 0);
+    Emit.ldp<IndexType::OFFSET>(XReg::x19, XReg::x20, XReg::rsp, 16);
+    Emit.ldp<IndexType::POST>(XReg::x29, XReg::x30, XReg::rsp, 32);
+    Emit.ret();
+  }
+  const size_t Draw6Words = (Emit.GetCursorAddress<uint64_t>() - Draw6PC) / 4;
+  CHECK(FEXCore::VerifyArm64ECPureLeafSafety(reinterpret_cast<const uint32_t*>(Draw6PC), Draw6Words).Safety ==
+        FEXCore::Arm64ECPureLeafSafety::Unsafe);
+  CHECK(FEXCore::VerifyArm64ECNoFPLeaf(reinterpret_cast<const uint32_t*>(Draw6PC), Draw6Words, Draw6PC).Verified);
+
+  // 4) Sret1 get_bounds(out_sret in x8, src_ptr in x0): loads 2x 16B vectors into v0/v1, adds in v2, stores to [x8].
+  Align16();
+  const uint64_t SretBoundsPC = Emit.GetCursorAddress<uint64_t>();
+  {
+    Emit.ldp<IndexType::OFFSET>(QReg::q0, QReg::q1, XReg::x0, 0);
+    Emit.dc32(0x4EE18402U); // add v2.2d, v0.2d, v1.2d
+    Emit.stp<IndexType::OFFSET>(QReg::q0, QReg::q2, XReg::x8, 0);
+    Emit.ret();
+  }
+  const size_t SretBoundsWords = (Emit.GetCursorAddress<uint64_t>() - SretBoundsPC) / 4;
+  CHECK(FEXCore::VerifyArm64ECPureLeafSafety(reinterpret_cast<const uint32_t*>(SretBoundsPC), SretBoundsWords).Safety ==
+        FEXCore::Arm64ECPureLeafSafety::Unsafe);
+  CHECK(FEXCore::VerifyArm64ECNoFPLeaf(reinterpret_cast<const uint32_t*>(SretBoundsPC), SretBoundsWords, SretBoundsPC).Verified);
+
+  // 5) 8-arg integer sum (uses x0..x7 + stack frame).
+  Align16();
+  const uint64_t Sum8PC = Emit.GetCursorAddress<uint64_t>();
+  {
+    Emit.add(Size::i64Bit, Reg::r0, Reg::r0, Reg::r1);
+    Emit.add(Size::i64Bit, Reg::r0, Reg::r0, Reg::r2);
+    Emit.add(Size::i64Bit, Reg::r0, Reg::r0, Reg::r3);
+    Emit.add(Size::i64Bit, Reg::r0, Reg::r0, Reg::r4);
+    Emit.add(Size::i64Bit, Reg::r0, Reg::r0, Reg::r5);
+    Emit.add(Size::i64Bit, Reg::r0, Reg::r0, Reg::r6);
+    Emit.add(Size::i64Bit, Reg::r0, Reg::r0, Reg::r7);
+    Emit.ret();
+  }
+  const size_t Sum8Words = (Emit.GetCursorAddress<uint64_t>() - Sum8PC) / 4;
+  CHECK(FEXCore::VerifyArm64ECNoFPLeaf(reinterpret_cast<const uint32_t*>(Sum8PC), Sum8Words, Sum8PC).Verified);
+
+  MockStateFrame Frame {};
+  MockCpuArea CpuArea {};
+  MockEC_TEB Teb {};
+  std::array<uint64_t, 64> GuestStack {};
+  std::array<uint64_t, 64> EmuStack {};
+  std::array<uint64_t, 32> CallRetStack {};
+
+  vixl::aarch64::Decoder Decoder;
+  CountingECSimulator Sim(&Decoder);
+
+  auto InitSim = [&](bool WithAFP, bool MisalignedSP = false, bool Suspend = false, bool CallRetMiss = false, bool NullCpuArea = false) {
+    CpuArea = {};
+    CpuArea.InSimulation = 1;
+    CpuArea.EmulatorStackBase = reinterpret_cast<uint64_t>(&EmuStack[48]);
+    CpuArea.EmulatorData0 = reinterpret_cast<uint64_t>(&Frame);
+    Teb = {};
+    Teb.ChpeV2CpuAreaInfo = NullCpuArea ? 0 : reinterpret_cast<uint64_t>(&CpuArea);
+
+    Frame = {};
+    Frame.SuspendDoorbell = Suspend ? 1 : 0;
+    Frame.AFPActive = WithAFP ? 1 : 0;
+    CallRetStack.fill(0);
+    CallRetStack[8] = CallRetMiss ? (FusedBoundaryHarness::GuestReturnRIP + 0x100) : FusedBoundaryHarness::GuestReturnRIP;
+    CallRetStack[9] = SentinelFastRet;
+    Frame.CallRetSP = reinterpret_cast<uint64_t>(&CallRetStack[8]);
+
+    GuestStack.fill(0);
+    size_t Idx = 40;
+    const uintptr_t WantMod = MisalignedSP ? 0U : 8U;
+    if ((reinterpret_cast<uintptr_t>(&GuestStack[Idx]) & 0xFU) != WantMod) {
+      ++Idx;
+    }
+    GuestStack[Idx] = FusedBoundaryHarness::GuestReturnRIP;
+    // Populate Win64 stack args at [x4 + 0x20..0x38] (after 8B retaddr pop -> [Idx+5..Idx+8]).
+    GuestStack[Idx + 5] = 50; // arg5 (x4)
+    GuestStack[Idx + 6] = 60; // arg6 (x5)
+    GuestStack[Idx + 7] = 70; // arg7 (x6)
+    GuestStack[Idx + 8] = 80; // arg8 (x7)
+
+    Sim.ResetState();
+    Sim.ResetCounters();
+    Sim.SimulatedFPCR = WithAFP ? 0x00C0'0007ULL : 0x0040'0001ULL;
+    Sim.WatchAreaAddr = reinterpret_cast<uint64_t>(&CpuArea);
+    Sim.WatchStateAddr = reinterpret_cast<uint64_t>(&Frame);
+    Sim.WriteXRegister(17, Frame.CallRetSP);
+    Sim.WriteXRegister(18, reinterpret_cast<uint64_t>(&Teb));
+    Sim.WriteXRegister(19, 0x1919'1919'1919'1919ULL);
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+    Sim.WriteXRegister(23, reinterpret_cast<uint64_t>(&GuestStack[Idx]));
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+    Sim.WriteSp(reinterpret_cast<uint64_t>(&GuestStack[Idx]));
+
+    for (unsigned q = 6; q <= 15; ++q) {
+      vixl::aarch64::Simulator::qreg_t Q {};
+      const uint64_t Lo = 0xAA00'0000'0000'0000ULL | q;
+      const uint64_t Hi = 0xBB00'0000'0000'0000ULL | (q * 17U);
+      std::memcpy(&Q.val[0], &Lo, 8);
+      std::memcpy(&Q.val[8], &Hi, 8);
+      Sim.WriteQRegister(q, Q);
+    }
+  };
+
+  auto CheckQ6ToQ15Preserved = [&]() {
+    for (unsigned q = 6; q <= 15; ++q) {
+      CHECK(ReadQRegLane64(Sim, q, 0) == (0xAA00'0000'0000'0000ULL | q));
+      CHECK(ReadQRegLane64(Sim, q, 1) == (0xBB00'0000'0000'0000ULL | (q * 17U)));
+    }
+  };
+
+  struct BenchRow {
+    uint64_t Insns {};
+    uint64_t Fpcr {};
+  };
+
+  // 1. Functional + BEFORE/AFTER benchmark: memcpy(64B)
+  alignas(16) std::array<uint8_t, 64> SrcBuf {};
+  alignas(16) std::array<uint8_t, 64> DstBuf {};
+  for (size_t i = 0; i < 64; ++i) {
+    SrcBuf[i] = static_cast<uint8_t>(0x30U + i);
+  }
+  auto RunMemcpy = [&](uint64_t BridgePC, bool ExpectAFPKept) -> BenchRow {
+    DstBuf.fill(0);
+    InitSim(/*WithAFP=*/true);
+    Sim.WriteXRegister(0, reinterpret_cast<uint64_t>(DstBuf.data()));
+    Sim.WriteXRegister(1, reinterpret_cast<uint64_t>(SrcBuf.data()));
+    Sim.WriteXRegister(2, 64);
+    Sim.WriteXRegister(9, MemcpyPC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(BridgePC));
+    REQUIRE(Sim.ReadXRegister(20) == kOutFastRet);
+    CHECK(Sim.ReadXRegister(8) == reinterpret_cast<uint64_t>(DstBuf.data()));
+    CHECK(DstBuf == SrcBuf);
+    CheckQ6ToQ15Preserved();
+    CHECK(Frame.AFPActive == (ExpectAFPKept ? 1 : 0));
+    CHECK(Sim.SimulatedFPCR == (ExpectAFPKept ? 0x00C0'0007ULL : 0x00C0'0001ULL));
+    return {Sim.ExecutedInsns - 2, Sim.FpcrWrites};
+  };
+  const auto BaseMemcpy = RunMemcpy(StdInt4PC, false);
+  const auto OptMemcpy = RunMemcpy(NoFPInt4PC, true);
+
+  // 2. Functional + BEFORE/AFTER benchmark: memset(64B)
+  auto RunMemset = [&](uint64_t BridgePC, bool ExpectAFPKept) -> BenchRow {
+    DstBuf.fill(0);
+    InitSim(/*WithAFP=*/true);
+    Sim.WriteXRegister(0, reinterpret_cast<uint64_t>(DstBuf.data()));
+    Sim.WriteXRegister(1, 0x5AU);
+    Sim.WriteXRegister(2, 64);
+    Sim.WriteXRegister(9, MemsetPC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(BridgePC));
+    REQUIRE(Sim.ReadXRegister(20) == kOutFastRet);
+    CHECK(Sim.ReadXRegister(8) == reinterpret_cast<uint64_t>(DstBuf.data()));
+    for (uint8_t B : DstBuf) {
+      CHECK(B == 0x5AU);
+    }
+    CheckQ6ToQ15Preserved();
+    CHECK(Frame.AFPActive == (ExpectAFPKept ? 1 : 0));
+    return {Sim.ExecutedInsns - 2, Sim.FpcrWrites};
+  };
+  const auto BaseMemset = RunMemset(StdInt4PC, false);
+  const auto OptMemset = RunMemset(NoFPInt4PC, true);
+
+  // 3. Functional + BEFORE/AFTER benchmark: 6-arg DrawIndexedInstanced (`Void6` -> `NoFPVoid6`)
+  alignas(16) std::array<uint64_t, 8> CmdStorage {};
+  struct CmdList {
+    uint64_t* Cursor {};
+  } List {};
+  auto RunDraw6 = [&](uint64_t BridgePC, bool ExpectAFPKept) -> BenchRow {
+    CmdStorage.fill(0);
+    List.Cursor = CmdStorage.data();
+    InitSim(/*WithAFP=*/true);
+    Sim.WriteXRegister(0, reinterpret_cast<uint64_t>(&List));
+    Sim.WriteXRegister(1, 100);
+    Sim.WriteXRegister(2, 2);
+    Sim.WriteXRegister(3, 300);
+    Sim.WriteXRegister(8, 0xDEAD'BEEFULL); // Void return must preserve RAX (x8)!
+    Sim.WriteXRegister(9, Draw6PC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(BridgePC));
+    REQUIRE(Sim.ReadXRegister(20) == kOutFastRet);
+    CHECK(Sim.ReadXRegister(8) == 0xDEAD'BEEFULL);
+    CHECK(Sim.ReadXRegister(19) == 0x1919'1919'1919'1919ULL);
+    CHECK(CmdStorage[0] == 100);
+    CHECK(CmdStorage[1] == 2);
+    CHECK(CmdStorage[2] == 300);
+    CHECK(CmdStorage[3] == 50); // stack arg 5
+    CHECK(CmdStorage[4] == 60); // stack arg 6
+    CHECK(List.Cursor == CmdStorage.data() + 5);
+    CheckQ6ToQ15Preserved();
+    CHECK(Frame.AFPActive == (ExpectAFPKept ? 1 : 0));
+    return {Sim.ExecutedInsns - 2, Sim.FpcrWrites};
+  };
+  const auto BaseDraw6 = RunDraw6(StdVoid6PC, false);
+  const auto OptDraw6 = RunDraw6(NoFPVoid6PC, true);
+
+  // 4. Functional + BEFORE/AFTER benchmark: Sret1 bounds (`Sret1` -> `NoFPSret1`)
+  alignas(16) std::array<uint64_t, 4> BoundsIn {10, 20, 30, 40};
+  alignas(16) std::array<uint64_t, 4> BoundsOut {};
+  auto RunSret1 = [&](uint64_t BridgePC, bool ExpectAFPKept) -> BenchRow {
+    BoundsOut.fill(0);
+    InitSim(/*WithAFP=*/true);
+    Sim.WriteXRegister(0, reinterpret_cast<uint64_t>(BoundsOut.data()));
+    Sim.WriteXRegister(1, reinterpret_cast<uint64_t>(BoundsIn.data()));
+    Sim.WriteXRegister(9, SretBoundsPC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(BridgePC));
+    REQUIRE(Sim.ReadXRegister(20) == kOutFastRet);
+    CHECK(Sim.ReadXRegister(8) == reinterpret_cast<uint64_t>(BoundsOut.data()));
+    CHECK(Sim.ReadXRegister(19) == 0x1919'1919'1919'1919ULL);
+    CHECK(BoundsOut[0] == 10);
+    CHECK(BoundsOut[1] == 20);
+    CHECK(BoundsOut[2] == 40);
+    CHECK(BoundsOut[3] == 60);
+    CheckQ6ToQ15Preserved();
+    CHECK(Frame.AFPActive == (ExpectAFPKept ? 1 : 0));
+    return {Sim.ExecutedInsns - 2, Sim.FpcrWrites};
+  };
+  const auto BaseSret1 = RunSret1(StdSret1PC, false);
+  const auto OptSret1 = RunSret1(NoFPSret1PC, true);
+
+  // 5. Functional + BEFORE/AFTER benchmark: 8-arg integer sum (`Int8` -> `NoFPInt8`)
+  auto RunSum8 = [&](uint64_t BridgePC, bool ExpectAFPKept) -> BenchRow {
+    InitSim(/*WithAFP=*/true);
+    Sim.WriteXRegister(0, 10);
+    Sim.WriteXRegister(1, 20);
+    Sim.WriteXRegister(2, 30);
+    Sim.WriteXRegister(3, 40);
+    Sim.WriteXRegister(9, Sum8PC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(BridgePC));
+    REQUIRE(Sim.ReadXRegister(20) == kOutFastRet);
+    CHECK(Sim.ReadXRegister(8) == 360); // 10+20+30+40+50+60+70+80
+    CheckQ6ToQ15Preserved();
+    CHECK(Frame.AFPActive == (ExpectAFPKept ? 1 : 0));
+    return {Sim.ExecutedInsns - 2, Sim.FpcrWrites};
+  };
+  const auto BaseSum8 = RunSum8(StdInt8PC, false);
+  const auto OptSum8 = RunSum8(NoFPInt8PC, true);
+
+  // 6. Cold-path FPCR sanitization checks (SuspendDoorbell, Misaligned SP, CallRetStack miss, NULL CpuArea)
+  {
+    // SuspendDoorbell == 1
+    InitSim(/*WithAFP=*/true, /*MisalignedSP=*/false, /*Suspend=*/true);
+    Sim.WriteXRegister(9, Sum8PC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(NoFPInt8PC));
+    CHECK(Sim.ReadXRegister(20) == kOutSuspend);
+    CHECK(CpuArea.InSimulation == 0);
+    CHECK(Frame.AFPActive == 0);
+    CHECK(Sim.SimulatedFPCR == 0x00C0'0001ULL);
+    CHECK(Sim.FpcrWrites == 1);
+
+    // Misaligned guest SP
+    InitSim(/*WithAFP=*/true, /*MisalignedSP=*/true, /*Suspend=*/false);
+    Sim.WriteXRegister(9, Sum8PC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(NoFPInt8PC));
+    CHECK(Sim.ReadXRegister(20) == kOutMisaligned);
+    CHECK(Frame.AFPActive == 0);
+    CHECK(Sim.SimulatedFPCR == 0x00C0'0001ULL);
+    CHECK(Sim.FpcrWrites == 1);
+
+    // CallRetStack miss -> fused_ret_slow clears FPCR.NEP|AH + AFPActive before check_target_ec!
+    InitSim(/*WithAFP=*/true, /*MisalignedSP=*/false, /*Suspend=*/false, /*CallRetMiss=*/true);
+    Sim.WriteXRegister(0, 1);
+    Sim.WriteXRegister(1, 2);
+    Sim.WriteXRegister(2, 3);
+    Sim.WriteXRegister(3, 4);
+    Sim.WriteXRegister(9, Sum8PC);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(NoFPInt8PC));
+    CHECK(Sim.ReadXRegister(20) == kOutCheckTargetEC);
+    CHECK(Sim.ReadXRegister(9) == FusedBoundaryHarness::GuestReturnRIP);
+    CHECK(Sim.ReadXRegister(8) == 270); // 1+2+3+4+50+60+70+80
+    CHECK(Frame.AFPActive == 0);
+    CHECK(Sim.SimulatedFPCR == 0x00C0'0001ULL);
+    CHECK(Sim.FpcrWrites == 1);
+
+    // CallRetStack miss with NULL CpuArea (x15 == 0) in ExitFunctionECFusedFastReturn must NOT crash.
+    InitSim(/*WithAFP=*/false, /*MisalignedSP=*/false, /*Suspend=*/false, /*CallRetMiss=*/true, /*NullCpuArea=*/true);
+    Sim.WriteXRegister(30, FusedBoundaryHarness::GuestReturnRIP);
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(FusedFastRetPC));
+    CHECK(Sim.ReadXRegister(20) == kOutCheckTargetEC);
+    CHECK(Sim.ReadXRegister(9) == FusedBoundaryHarness::GuestReturnRIP);
+  }
+
+  std::fprintf(
+    stderr,
+    "\n[Arm64EC Zero-FPCR, Zero-QSave NoFP Fused Bridges VIXL Benchmark (AFPActive=1)]\n"
+    "  memcpy(64B, AdvSIMD loop)     NoFPInt4:   %2llu -> %2llu insns (%+.1f%%), %llu -> %llu msr fpcr, 10 -> 0 Q-reg stack ops (-320B)\n"
+    "  memset(64B, dup+stp q0 loop)  NoFPInt4:   %2llu -> %2llu insns (%+.1f%%), %llu -> %llu msr fpcr, 10 -> 0 Q-reg stack ops (-320B)\n"
+    "  DrawIndexedInstanced (6 args) NoFPVoid6:  %2llu -> %2llu insns (%+.1f%%), %llu -> %llu msr fpcr, 10 -> 0 Q-reg stack ops (-320B)\n"
+    "  Sret1 GetBounds (AdvSIMD v2)  NoFPSret1:  %2llu -> %2llu insns (%+.1f%%), %llu -> %llu msr fpcr, 10 -> 0 Q-reg stack ops (-320B)\n"
+    "  8-arg integer sum             NoFPInt8:   %2llu -> %2llu insns (%+.1f%%), %llu -> %llu msr fpcr, 10 -> 0 Q-reg stack ops (-320B)\n",
+    static_cast<unsigned long long>(BaseMemcpy.Insns), static_cast<unsigned long long>(OptMemcpy.Insns),
+    (static_cast<double>(OptMemcpy.Insns) - static_cast<double>(BaseMemcpy.Insns)) * 100.0 / static_cast<double>(BaseMemcpy.Insns),
+    static_cast<unsigned long long>(BaseMemcpy.Fpcr), static_cast<unsigned long long>(OptMemcpy.Fpcr),
+    static_cast<unsigned long long>(BaseMemset.Insns), static_cast<unsigned long long>(OptMemset.Insns),
+    (static_cast<double>(OptMemset.Insns) - static_cast<double>(BaseMemset.Insns)) * 100.0 / static_cast<double>(BaseMemset.Insns),
+    static_cast<unsigned long long>(BaseMemset.Fpcr), static_cast<unsigned long long>(OptMemset.Fpcr),
+    static_cast<unsigned long long>(BaseDraw6.Insns), static_cast<unsigned long long>(OptDraw6.Insns),
+    (static_cast<double>(OptDraw6.Insns) - static_cast<double>(BaseDraw6.Insns)) * 100.0 / static_cast<double>(BaseDraw6.Insns),
+    static_cast<unsigned long long>(BaseDraw6.Fpcr), static_cast<unsigned long long>(OptDraw6.Fpcr),
+    static_cast<unsigned long long>(BaseSret1.Insns), static_cast<unsigned long long>(OptSret1.Insns),
+    (static_cast<double>(OptSret1.Insns) - static_cast<double>(BaseSret1.Insns)) * 100.0 / static_cast<double>(BaseSret1.Insns),
+    static_cast<unsigned long long>(BaseSret1.Fpcr), static_cast<unsigned long long>(OptSret1.Fpcr),
+    static_cast<unsigned long long>(BaseSum8.Insns), static_cast<unsigned long long>(OptSum8.Insns),
+    (static_cast<double>(OptSum8.Insns) - static_cast<double>(BaseSum8.Insns)) * 100.0 / static_cast<double>(BaseSum8.Insns),
+    static_cast<unsigned long long>(BaseSum8.Fpcr), static_cast<unsigned long long>(OptSum8.Fpcr));
+
+  // Every NoFP bridge must save >= 16 dynamic instructions AND drop msr fpcr 1 -> 0!
+  CHECK(BaseMemcpy.Fpcr == 1);
+  CHECK(OptMemcpy.Fpcr == 0);
+  CHECK(OptMemcpy.Insns <= BaseMemcpy.Insns - 16);
+
+  CHECK(BaseMemset.Fpcr == 1);
+  CHECK(OptMemset.Fpcr == 0);
+  CHECK(OptMemset.Insns <= BaseMemset.Insns - 16);
+
+  CHECK(BaseDraw6.Fpcr == 1);
+  CHECK(OptDraw6.Fpcr == 0);
+  CHECK(OptDraw6.Insns <= BaseDraw6.Insns - 16);
+
+  CHECK(BaseSret1.Fpcr == 1);
+  CHECK(OptSret1.Fpcr == 0);
+  CHECK(OptSret1.Insns <= BaseSret1.Insns - 16);
+
+  CHECK(BaseSum8.Fpcr == 1);
+  CHECK(OptSum8.Fpcr == 0);
+  CHECK(OptSum8.Insns <= BaseSum8.Insns - 16);
+
+  munmap(Buf, BufSize);
+}
+#endif
