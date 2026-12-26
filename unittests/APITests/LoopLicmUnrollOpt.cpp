@@ -275,6 +275,7 @@ struct OptTestEnv {
     FEXCore::Config::ReloadMetaLayer();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_O0, Opts.O0 ? "1" : "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
@@ -1692,6 +1693,77 @@ TEST_CASE("LoopLicmUnrollOpt - B5 nested 2D loop promotes outer-invariant values
         Exp.RSI = Exp.R11 = 0;
         CheckStatesMatch(Got, Exp);
       }
+    }
+  }
+}
+
+TEST_CASE("LoopLicmUnrollOpt - B3 regression: hoisted Sub(0, InlineConst) and shared temp constant across outer/inner ops") {
+  // Left loop: B3 register forwarding turns Sub(r9, InlineConstant(42)) into Sub(Constant(0), InlineConstant(42)).
+  // InlineSubtractZero must not inline Src1=0 when Src2 is already an InlineConstant.
+  //   xor r8d, r8d
+  // 1:
+  //   xor r9d, r9d
+  //   lea r9, [r9 - 42]
+  //   add r8, r9
+  //   dec ecx
+  //   jne 1b
+  //   ret
+  const fextl::vector<uint8_t> SubZeroInlineConstLoop {
+    0x45, 0x31, 0xC0,       // xor r8d, r8d
+    0x45, 0x31, 0xC9,       // xor r9d, r9d
+    0x4D, 0x8D, 0x49, 0xD6, // lea r9, [r9 - 42]
+    0x4D, 0x01, 0xC8,       // add r8, r9
+    0xFF, 0xC9,             // dec ecx
+    0x75, 0xF2,             // jne -14
+    0xC3,                   // ret
+  };
+
+  // Right loop: outer Or(C0=Const(1), Sub(r10, Const(1))) reuses Const(1) after the inner Sub inlines it.
+  // Deferred temporary-constant cleanup must keep Const(1) alive until all admitted expressions finish emitting.
+  //   xor eax, eax
+  // 1:
+  //   mov rbx, r10
+  //   mov rax, 1
+  //   sub rbx, rax
+  //   or eax, ebx
+  //   dec ecx
+  //   jne 1b
+  //   ret
+  const fextl::vector<uint8_t> ReusedTempConstLoop {
+    0x31, 0xC0,                               // xor eax, eax
+    0x4C, 0x89, 0xD3,                         // mov rbx, r10
+    0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, // mov rax, 1
+    0x48, 0x29, 0xC3,                         // sub rbx, rax
+    0x09, 0xD8,                               // or eax, ebx
+    0xFF, 0xC9,                               // dec ecx
+    0x75, 0xED,                               // jne -19
+    0xC3,                                     // ret
+  };
+
+  SECTION("VIXL execution oracle: Sub(0, InlineConst) and reused temp constant match O0") {
+    OptTestEnv Opt({.Is64Bit = true, .O0 = false});
+    OptTestEnv Ref({.Is64Bit = true, .O0 = true});
+
+    const uint64_t OptLeft = Opt.StageCode(SubZeroInlineConstLoop);
+    const uint64_t RefLeft = Ref.StageCode(SubZeroInlineConstLoop);
+    const uint64_t OptRight = Opt.StageCode(ReusedTempConstLoop);
+    const uint64_t RefRight = Ref.StageCode(ReusedTempConstLoop);
+
+    for (uint64_t Rounds : {uint64_t {1}, uint64_t {2}, uint64_t {3}, uint64_t {4}, uint64_t {5}, uint64_t {20}}) {
+      FullRegState InLeft {};
+      InLeft.RCX = Rounds;
+      const auto GotLeft = Opt.Execute(OptLeft, InLeft);
+      const auto ExpLeft = Ref.Execute(RefLeft, InLeft);
+      CheckStatesMatch(GotLeft, ExpLeft);
+      CHECK(GotLeft.R8 == static_cast<uint64_t>(-42LL * static_cast<int64_t>(Rounds)));
+
+      FullRegState InRight {};
+      InRight.RCX = Rounds;
+      InRight.R10 = 100;
+      const auto GotRight = Opt.Execute(OptRight, InRight);
+      const auto ExpRight = Ref.Execute(RefRight, InRight);
+      CheckStatesMatch(GotRight, ExpRight);
+      CHECK(GotRight.RAX == 99ULL);
     }
   }
 }

@@ -1983,16 +1983,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     auto SavedCursor = IREmit->GetWriteCursor();
     IREmit->SetWriteCursorBefore(PreheaderTerminator);
 
-    auto CleanupUnusedTempConst = [&](int32_t ChildIdx, OrderedNode* ChildRef) {
-      if (ChildIdx < 0 || !ChildRef) {
-        return;
-      }
-      auto& Child = ExprTable[ChildIdx];
-      if (!Child.Admitted && Child.ExprKind == ExprEntry::Kind::Constant && ChildRef->GetUses() == 0) {
-        IREmit->Remove(ChildRef);
-        Child.EmittedRef = nullptr;
-      }
-    };
+    fextl::vector<uint32_t> TempConstExprs;
 
     auto EmitExpr = [&](auto& Self, uint32_t Idx) -> OrderedNode* {
       auto& E = ExprTable[Idx];
@@ -2025,6 +2016,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         Pair.first->Header.Size = E.Size;
         Pair.first->Header.ElementSize = E.ElementSize;
         Result = Pair.Node;
+        if (!E.Admitted) {
+          TempConstExprs.push_back(Idx);
+        }
         break;
       }
       case ExprEntry::Kind::VectorImm: {
@@ -2182,10 +2176,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       }
       }
 
-      CleanupUnusedTempConst(E.Child0, C0);
-      CleanupUnusedTempConst(E.Child1, C1);
-      CleanupUnusedTempConst(E.Child2, C2);
-
       E.EmittedRef = Result;
 
       if (Result != nullptr && E.ExprKind != ExprEntry::Kind::InlineConst) {
@@ -2211,6 +2201,21 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       EmitExpr(EmitExpr, Idx);
     }
     IREmit->SetWriteCursor(SavedCursor);
+
+    // Clean up non-admitted temporary constants only after all admitted expressions have been
+    // emitted, so a constant shared by an enclosing or sibling expression cannot be deleted
+    // before all of its consumers have attached their arguments.
+    for (uint32_t ConstIdx : TempConstExprs) {
+      auto& ConstEntry = ExprTable[ConstIdx];
+      if (!ConstEntry.Admitted && ConstEntry.EmittedRef != nullptr && ConstEntry.EmittedRef->GetUses() == 0) {
+        const uint32_t ConstID = IREmit->ViewIR().GetID(ConstEntry.EmittedRef).Value;
+        IREmit->Remove(ConstEntry.EmittedRef);
+        ConstEntry.EmittedRef = nullptr;
+        if (ConstID < PrePinnedDefs.size()) {
+          PrePinnedDefs[ConstID] = 0;
+        }
+      }
+    }
   };
 
   // Step 9 helper: Two-pass cross-block rewrite and unified dead worklist DCE across Blocks.
