@@ -165,7 +165,11 @@ struct SwitchTestEnv {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISASSEMBLE,
                          fextl::fmt::format("{}", static_cast<uint64_t>(FEXCore::Config::Disassemble::BLOCKS)));
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+#ifdef VIXL_SIMULATOR
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "0");
+#else
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
+#endif
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
