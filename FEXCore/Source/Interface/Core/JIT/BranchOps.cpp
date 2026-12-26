@@ -516,6 +516,49 @@ DEF_OP(ExitFunction) {
       return;
     }
 
+    const bool IsCall = Op->Hint == IR::BranchHint::Call;
+    const bool KnownCallReturn = IsCall && !Op->CallReturnBlock.IsInvalid();
+    LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
+
+    // 1-slot monomorphic direct-branch PIC with adjacent inline L1 fallback.
+    // Skip for counted tier-1 units, far-jump restarts (ldr literal is +-1 MiB), and
+    // truncated indirect CALLs without a known return block (cold noreturn paths).
+    if (!HotCount && !RequiresFarARM64Jumps && (!IsCall || KnownCallReturn)) {
+      auto& PicStub = PendingIndirectPicStubs.emplace_back(PendingIndirectPicStub {
+        .RipReg = RipReg,
+        .CallReturnAddressReg = KnownCallReturn ? GetReg(Op->CallReturnAddress).X() : ARMEmitter::XReg::zr,
+        .CallReturnTarget = KnownCallReturn ? CallReturnTarget(Op->CallReturnBlock) : nullptr,
+        .IsCall = IsCall,
+      });
+
+      // Gate: starts as `b PicLink`; patched to `nop` once bound monomorphically, or
+      // `b InlineL1` once misses exceed DEFAULT_MEGA_MISS_THRESHOLD (bimo/mega).
+      PicStub.GateAddress = GetCursorAddress<uint64_t>();
+      b_OrRestart(&PicStub.LinkLabel);
+
+      // Monomorphic fast check: PC-relative literal load avoids STATE/L1 table dependency.
+      // sub+cbnz preserves NZCV, PF, and AF.
+      ldr(TMP1, &PicStub.PicRecordLabel);
+      sub(TMP1, TMP1, RipReg.X());
+      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &PicStub.MissLabel);
+
+      if (KnownCallReturn) {
+        ARMEmitter::ForwardLabel l_MonoRet;
+        (void)adr(TMP1, &l_MonoRet);
+        stp<ARMEmitter::IndexType::PRE>(PicStub.CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+        PicStub.BranchAddress = GetCursorAddress<uint64_t>();
+        bl_OrRestart(&PicStub.RelinkLabel);
+        (void)Bind(&l_MonoRet);
+        b_OrRestart(PicStub.CallReturnTarget);
+      } else {
+        PicStub.BranchAddress = GetCursorAddress<uint64_t>();
+        b_OrRestart(&PicStub.RelinkLabel);
+      }
+
+      PicStub.InlineL1Address = GetCursorAddress<uint64_t>();
+      BindOrRestart(&PicStub.InlineL1Label);
+    }
+
     // 2-way set-associative L1 Cache: probe Way 0 inline and fall straight through on hit.
     // Way 1 probe and DispatcherLoopTop miss fallback live out-of-line in PendingL1ColdStubs.
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
@@ -531,15 +574,13 @@ DEF_OP(ExitFunction) {
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
     sub(TMP3, TMP3, RipReg.X());
 
-    const bool IsCall = Op->Hint == IR::BranchHint::Call;
-    LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
     PendingL1ColdStubs.emplace_back(PendingL1ColdStub {.RipReg = RipReg, .IsCall = IsCall});
     auto& Stub = PendingL1ColdStubs.back();
     cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP3, &Stub.ColdLabel);
 
     if (IsCall) {
       BindOrRestart(&Stub.ResumeLabel);
-      if (!Op->CallReturnBlock.IsInvalid()) {
+      if (KnownCallReturn) {
         ARMEmitter::ForwardLabel l_CallReturn;
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
         PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);

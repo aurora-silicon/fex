@@ -154,6 +154,11 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   uint64_t PDep64Handler {};
   uint64_t PExt32Handler {};
   uint64_t PExt64Handler {};
+
+  // Indirect-branch monomorphic PIC linker dispatcher stub and C++ callback (placed after
+  // InterruptFaultPage so BaseFrameState -> InterruptFaultPage offset stays 3776 bytes).
+  uint64_t IndirectBranchLinker {};
+  uint64_t IndirectBranchLink {};
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
 // Maximum unsigned-offset store range for fault page.

@@ -2299,10 +2299,14 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   // CarriedStorage lets threads that move into Latest repopulate L1/L2 without touching Map.Lock.
   constexpr size_t BlocksPerStep = 64;
   constexpr size_t BytesPerStep = 256 * 1024;
+  struct CarriedExit {
+    ExitFunctionLinkData* Record;
+    BlockDelinkerFunc Delinker;
+  };
   struct CopiedBlocks {
     uint8_t* Begin;
     size_t Size;
-    fextl::vector<ExitFunctionLinkData*> Exits;
+    fextl::vector<CarriedExit> Exits;
   };
   fextl::vector<CopiedBlocks> Copies;
   size_t NumCopied = 0;
@@ -2347,7 +2351,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
         reinterpret_cast<ExitFunctionLinkData*>(NewBegins[Block] + (reinterpret_cast<uint64_t>(OldRecord) - Survivors.Blocks[Block].Begin));
       // Flushed once for the whole step below.
       Delinker(Record, false);
-      Copy.Exits.push_back(Record);
+      Copy.Exits.push_back({Record, Delinker});
     }
     ARMEmitter::Emitter::ClearICache(Copy.Begin, Copy.Size);
     // Before anything can run them: signal handling finds the block of a host PC through these
@@ -2373,11 +2377,14 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
       {
         auto ReadLock = Map.AcquireReadLock();
         std::lock_guard LinksLk(Map.BlockLinksLock);
-        for (auto Record : Copy.Exits) {
-          const auto Entry = Map.FindBlock(Record->GuestRIP, ReadLock);
+        for (const auto& [Record, Delinker] : Copy.Exits) {
+          const uint64_t GuestRIP = CPU::Arm64JITCore::GetCarriedExitGuestRIP(Record, Delinker);
+          const auto Entry = Map.FindBlock(GuestRIP, ReadLock);
           // A thread that has run the copy already can have linked it.
-          if (Entry && !Entry->Counted && !Map.BlockLinks->contains({Record->GuestRIP, Record})) {
-            Map.AddBlockLinkLocked(Record->GuestRIP, Record, CPU::Arm64JITCore::LinkBlockExit(Record, Entry->HostCode));
+          if (Entry && !Entry->Counted && !Map.BlockLinks->contains({GuestRIP, Record})) {
+            if (auto NewDelinker = CPU::Arm64JITCore::LinkCarriedExit(Record, Delinker, Entry->HostCode)) {
+              Map.AddBlockLinkLocked(GuestRIP, Record, NewDelinker);
+            }
           }
         }
       }

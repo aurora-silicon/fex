@@ -33,6 +33,7 @@ set(TESTS
   HostFeatures
   HotBlockBranchMove
   HotSMCPageTracker
+  IndirectBranchPIC
   InlineSMCChecks
   IntMulAddFusion
   InterruptableConditionVariable
@@ -183,6 +184,7 @@ target_include_directories(GatherMaskMovBMI2 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCor
 target_include_directories(AdvSIMDMaskedGather PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HotBlockBranchMove PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(IndirectBranchPIC PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(InlineSMCChecks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(IntMulAddFusion PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -230,6 +232,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(DivColdStub PRIVATE vixl::vixl)
   target_link_libraries(GatherMaskMovBMI2 PRIVATE vixl::vixl)
   target_link_libraries(HotBlockBranchMove PRIVATE vixl::vixl)
+  target_link_libraries(IndirectBranchPIC PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwarding PRIVATE vixl::vixl)
   target_link_libraries(LoopUnroll PRIVATE vixl::vixl)
   target_link_libraries(MulImulOpt PRIVATE vixl::vixl)
@@ -263,6 +266,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(DivColdStub PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(GatherMaskMovBMI2 PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(HotBlockBranchMove PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(IndirectBranchPIC PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(IntMulAddFusion PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopUnroll PRIVATE VIXL_SIMULATOR=1)
