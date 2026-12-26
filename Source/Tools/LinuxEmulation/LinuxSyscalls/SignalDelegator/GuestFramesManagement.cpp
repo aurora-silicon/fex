@@ -181,7 +181,7 @@ uint64_t SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* T
   Frame->State.rip = guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP];
 
   // Restore segments.
-  // FS and GS are explicitly ignored here, as WRFSGSbase is used instead.
+  // Linux writes 0 for FS and GS and ignores what the handler puts there.
   Frame->State.cs_idx = (guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_CSGSFS] >> 0) & 0xffff;
   Frame->State.ss_idx = (guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_CSGSFS] >> 48) & 0xffff;
 

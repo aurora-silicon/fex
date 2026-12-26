@@ -38,6 +38,7 @@ $end_info$
 #include <syscall.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 
@@ -224,6 +225,13 @@ void SignalDelegator::FillSRAFPRs(FEXCore::Core::InternalThreadState* Thread, vo
     memcpy(&FPRs[Config.SRAFPRMapping[i]], XMM, sizeof(__uint128_t));
   }
 #endif
+}
+
+// Translated code loads the bases of FS and GS once and keeps them in registers for the rest of a block. It loads the others each time, but
+// can use an address again that it has calculated with one of them.
+static bool HandlerChangedSegmentBases(const FEXCore::Core::CPUState& State, const FEXCore::Core::CPUState& Interrupted) {
+  return State.fs_cached != Interrupted.fs_cached || State.gs_cached != Interrupted.gs_cached || State.ds_cached != Interrupted.ds_cached ||
+         State.es_cached != Interrupted.es_cached || State.ss_cached != Interrupted.ss_cached || State.cs_cached != Interrupted.cs_cached;
 }
 
 // Compares the registers from the guest's signal frame with those that the interrupted JIT code had.
@@ -436,10 +444,18 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   const auto CoreFlags = State.CoreFlags;
   // The LDT, because modify_ldt replaces the table and unmaps the old one.
   auto* const LDT = State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT];
+  const std::tuple HandlerSegments {State.ds_idx, State.ds_cached, State.es_idx, State.es_cached,
+                                    State.fs_idx, State.fs_cached, State.gs_idx, State.gs_cached};
   memcpy(&State, &Context->GuestState, sizeof(State));
   State.L1Mask = L1Mask;
   State.CoreFlags = CoreFlags;
   State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = LDT;
+
+  if (Is64BitMode && Type != RestoreType::TYPE_PAUSE) {
+    // Of the segments, a 64-bit signal frame only has CS and SS. Linux leaves the others as the handler has set them.
+    std::tie(State.ds_idx, State.ds_cached, State.es_idx, State.es_cached, State.fs_idx, State.fs_cached, State.gs_idx, State.gs_cached) =
+      HandlerSegments;
+  }
 
   // Also whether the interrupted code was in a syscall. A guest handler returns through rt_sigreturn, a syscall the JIT
   // marks with every register spilled and never unmarks, because this restore resumes the interrupted code instead.
@@ -508,8 +524,12 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
     // The dispatcher takes signals between two blocks, when it has already looked up or translated the next one. That can be old, too.
     const bool BetweenBlocks = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INDISPATCHER) && Context->InSyscallInfo == 0;
     const bool EnterAgain = (ExactState && (CodeDropped || HandlerChangedRegisters(Thread, Context, ucontext))) || (BetweenBlocks && CodeDropped);
-    const bool LookUpBlock =
-      !IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException || EnterAgain);
+    // If the base of a segment has changed, enter it again even after a fault, and lose such values. The rest of the block would use the
+    // old base. If the fault came from an access through the base, it would even come again and again.
+    const bool ChangedSegmentBases = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT) &&
+                                     Context->InSyscallInfo == 0 && HandlerChangedSegmentBases(State, Context->GuestState);
+    const bool LookUpBlock = !IsSyscallTrap && (Context->OriginalRIP != Frame->State.rip || Context->FaultToTopAndGeneratedException ||
+                                                EnterAgain || ChangedSegmentBases);
     if (!LookUpBlock) {
       // The thread goes on where it was. That can be dropped code, so it has to notice the drop again the next time it serializes.
       Frame->SeenCodeDrops = Context->SeenCodeDrops;
