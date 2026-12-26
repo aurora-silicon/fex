@@ -42,6 +42,9 @@ void EmitLoadElemPrev(Arm64JITCore& JIT, uint32_t ElemBytes, ARMEmitter::Registe
 }
 
 ARMEmitter::Register EmitPrepareScasCmpVal(Arm64JITCore& JIT, uint32_t ElemBytes, ARMEmitter::Register Value) {
+  if (Value == ARMEmitter::Reg::zr) {
+    return ARMEmitter::Reg::zr;
+  }
   if (ElemBytes == 1) {
     JIT.uxtb(ARMEmitter::Size::i32Bit, TMP4, Value);
     return TMP4;
@@ -103,12 +106,16 @@ DEF_OP(RepScas) {
   const uint32_t Log2Lanes = 4 - Log2Size;
   const bool REPE = Op->REPE;
 
-  const auto Value = GetReg(Op->Value);
+  const auto Value = GetZeroableReg(Op->Value);
   const auto Addr = GetReg(Op->InoutAddr);
   const auto Length = GetReg(Op->InoutLength);
   const auto LastMem = GetReg(Op->OutLastMem);
 
-  LOGMAN_THROW_A_FMT(Addr != Length && Addr != LastMem && Length != LastMem && LastMem != Value, "RepScas register aliasing");
+  LOGMAN_THROW_A_FMT(Addr != Length && Addr != LastMem && Length != LastMem && (Value == ARMEmitter::Reg::zr || LastMem != Value), "RepScas"
+                                                                                                                                   " regist"
+                                                                                                                                   "er "
+                                                                                                                                   "aliasin"
+                                                                                                                                   "g");
 
   uint64_t DirConst {};
   const bool DirIsInline = IsInlineConstant(Op->Direction, &DirConst);
@@ -151,7 +158,7 @@ void Arm64JITCore::EmitRepScasBackwardStub(const IR::IROp_Header* IROp, IR::Ref 
   const auto Op = IROp->C<IR::IROp_RepScas>();
   const uint32_t ElemBytes = IR::OpSizeToSize(Op->Size);
 
-  EmitScasScalarLoop(*this, ElemBytes, Op->REPE, -static_cast<int32_t>(ElemBytes), GetReg(Op->Value), GetReg(Op->InoutAddr),
+  EmitScasScalarLoop(*this, ElemBytes, Op->REPE, -static_cast<int32_t>(ElemBytes), GetZeroableReg(Op->Value), GetReg(Op->InoutAddr),
                      GetReg(Op->InoutLength), GetReg(Op->OutLastMem));
 }
 
@@ -164,20 +171,29 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   const auto SubRegSize = OpSizeToSubRegSize(ElemBytes);
   const auto CmpSize = ElemBytes == 8 ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
 
-  const auto Value = GetReg(Op->Value);
+  const auto Value = GetZeroableReg(Op->Value);
+  const bool ZeroVal = Value == ARMEmitter::Reg::zr;
+  const bool Use32BZeroScan = ZeroVal && !REPE && ElemBytes <= 4;
   const auto Addr = GetReg(Op->InoutAddr);
   const auto Length = GetReg(Op->InoutLength);
   const auto LastMem = GetReg(Op->OutLastMem);
 
-  // Broadcast search element across VTMP1 without touching NZCV.
-  dup(SubRegSize, VTMP1.Q(), Value);
+  // Broadcast non-zero search element across VTMP1 without touching NZCV.
+  // ZeroVal uses zero-compare / umin+cmeq#0 / umaxp directly, freeing VTMP1.
+  if (!ZeroVal) {
+    dup(SubRegSize, VTMP1.Q(), Value);
+  }
 
   ARMEmitter::BiDirectionalLabel OuterLoop {};
   ARMEmitter::BackwardLabel VecLoop {};
+  ARMEmitter::ForwardLabel VecLoop16Only {};
+  ARMEmitter::ForwardLabel PageChunksDone {};
   ARMEmitter::ForwardLabel VecLoopReady {};
   ARMEmitter::ForwardLabel PageBridgeScalar {};
   ARMEmitter::ForwardLabel TailScalar {};
   ARMEmitter::ForwardLabel VecExhausted {};
+  ARMEmitter::ForwardLabel Found32 {};
+  ARMEmitter::ForwardLabel Found32Race {};
   ARMEmitter::ForwardLabel Found {};
   ARMEmitter::ForwardLabel Done {};
 
@@ -199,22 +215,61 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   mov(ARMEmitter::Size::i64Bit, TMP3, TMP1);
 
   (void)Bind(&VecLoopReady);
-  // Save VecChunks in TMP4 so VecLoop avoids decrementing Length every 16B chunk.
+  // Save VecChunks in TMP4 so VecLoop avoids decrementing Length every chunk.
   // Chunk 0 executes with Length untouched (fault-atomic); subsequent chunks stay within the same validated 4 KiB page.
   mov(ARMEmitter::Size::i64Bit, TMP4, TMP3);
-  (void)Bind(&VecLoop);
-  // 16B offset-0 load stays strictly inside the current 4 KiB page and never mutates Addr on fault.
-  ldr(VTMP2.Q(), Addr, 0);
-  cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q(), VTMP1.Q());
-  shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
-  fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
-  if (REPE) {
-    mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
+  if (Use32BZeroScan) {
+    // 32B/iter unrolled zero-scan (strlen/wcslen/dstrlen): split VecChunks into EvenChunks (TMP3) + OddChunk (TMP2).
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP3, 1);
+    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &VecLoop16Only);
+
+    (void)Bind(&VecLoop);
+    LoadVectorPair(VTMP1, VTMP2, Addr, 0);
+    umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+    cmeq(SubRegSize, VTMP1.Q(), VTMP1.Q());
+    shrn(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D(), 4);
+    fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP1.D());
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found32);
+    add(ARMEmitter::Size::i64Bit, Addr, Addr, 32);
+    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 2);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &VecLoop);
+
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &PageChunksDone);
+    (void)Bind(&VecLoop16Only);
+    movz(ARMEmitter::Size::i64Bit, TMP3, 1);
+    ldr(VTMP2.Q(), Addr, 0);
+    cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q());
+    shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
+    fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
+    add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
+    (void)Bind(&PageChunksDone);
+  } else {
+    (void)Bind(&VecLoop);
+    // 16B offset-0 load stays strictly inside the current 4 KiB page and never mutates Addr on fault.
+    ldr(VTMP2.Q(), Addr, 0);
+    if (ZeroVal && REPE) {
+      // Keep original 16B chunk in VTMP2 so Found never needs to reload; any non-zero bit triggers Found.
+      umaxp(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), VTMP2.Q(), VTMP2.Q());
+      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP1.D());
+    } else {
+      if (ZeroVal) {
+        cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q());
+      } else {
+        cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q(), VTMP1.Q());
+      }
+      shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
+      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
+      if (REPE) {
+        mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
+      }
+    }
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
+    add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
+    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &VecLoop);
   }
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
-  add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
-  sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &VecLoop);
 
   // Page/chunk run completed with no stop trigger: commit all completed chunks to Length once.
   sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
@@ -228,10 +283,42 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   EmitLoadElemPrev(*this, ElemBytes, LastMem, Addr);
   (void)b(&Done);
 
+  if (Use32BZeroScan) {
+    (void)Bind(&Found32);
+    // Restore total remaining 16B chunks (including this 32B pair) into TMP3.
+    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+    // Check first 16B half [Addr, #0] first; if none, scan second 16B half already in VTMP2.
+    ldr(VTMP1.Q(), Addr, 0);
+    cmeq(SubRegSize, VTMP1.Q(), VTMP1.Q());
+    shrn(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D(), 4);
+    fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP1.D());
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
+    cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q());
+    shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
+    fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Found32Race);
+    add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
+    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
+    (void)b(&Found);
+
+    (void)Bind(&Found32Race);
+    // Concurrent store cleared the zero in chunk 0; commit prior chunks and rescan from Addr.
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+    (void)b(&OuterLoop);
+  }
+
   (void)Bind(&Found);
   // Commit chunks completed prior to the matching chunk (TMP4 - TMP3) before subtracting intra-chunk lane index.
   sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
   sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+  if (ZeroVal && REPE) {
+    // Convert unmodified non-zero chunk in VTMP2 into an element-width mismatch nibble mask in TMP1.
+    cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q());
+    shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
+    fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
+    mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
+  }
   rbit(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   clz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 2 + Log2Size);
@@ -245,12 +332,16 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     // REPNZ matched Value: commit exact matched value without an extra reload.
     add(ARMEmitter::Size::i64Bit, Addr, Addr, ElemBytes);
     sub(ARMEmitter::Size::i64Bit, Length, Length, 1);
-    switch (ElemBytes) {
-    case 1: uxtb(ARMEmitter::Size::i32Bit, LastMem, Value); break;
-    case 2: uxth(ARMEmitter::Size::i32Bit, LastMem, Value); break;
-    case 4: mov(ARMEmitter::Size::i32Bit, LastMem, Value); break;
-    case 8: mov(ARMEmitter::Size::i64Bit, LastMem, Value); break;
-    default: FEX_UNREACHABLE;
+    if (ZeroVal) {
+      mov(ARMEmitter::Size::i64Bit, LastMem, ARMEmitter::Reg::zr);
+    } else {
+      switch (ElemBytes) {
+      case 1: uxtb(ARMEmitter::Size::i32Bit, LastMem, Value); break;
+      case 2: uxth(ARMEmitter::Size::i32Bit, LastMem, Value); break;
+      case 4: mov(ARMEmitter::Size::i32Bit, LastMem, Value); break;
+      case 8: mov(ARMEmitter::Size::i64Bit, LastMem, Value); break;
+      default: FEX_UNREACHABLE;
+      }
     }
   } else {
     EmitLoadElem(*this, ElemBytes, LastMem, Addr);

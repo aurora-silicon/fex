@@ -1,0 +1,432 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "CRYPTO"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify Apple Silicon non-SVE256 AdvSIMD optimizations across Crypto (AVX128 VAES,",
+    "AESKEYGENASSIST, SHA-256, SHA-1), SSE4.2 PCMP*STR*, and StringOps (const-len REP STOS/MOVS,",
+    "zero-value 32B/16B REP SCAS, and REP LODS)."
+  ],
+  "Instructions": {
+    "avx128 128-bit vaesenc chain (fused)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vpxor xmm0, xmm0, xmm1",
+        "vaesenc xmm0, xmm0, xmm2",
+        "vaesenclast xmm0, xmm0, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "aese v16.16b, v17.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v16.16b, v18.16b",
+        "eor v16.16b, v16.16b, v19.16b",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "avx128 256-bit vaesenc chain (fused both halves)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "vpxor ymm0, ymm0, ymm1",
+        "vaesenc ymm0, ymm0, ymm2",
+        "vaesenclast ymm0, ymm0, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #192]",
+        "ldr q4, [x28, #224]",
+        "aese v16.16b, v17.16b",
+        "aesmc v16.16b, v16.16b",
+        "aese v2.16b, v3.16b",
+        "aesmc v2.16b, v2.16b",
+        "ldr q3, [x28, #240]",
+        "aese v16.16b, v18.16b",
+        "eor v16.16b, v16.16b, v19.16b",
+        "aese v2.16b, v4.16b",
+        "eor v2.16b, v2.16b, v3.16b",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "avx128 256-bit vaesdec chain (fused both halves)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "vpxor ymm0, ymm0, ymm1",
+        "vaesdec ymm0, ymm0, ymm2",
+        "vaesdeclast ymm0, ymm0, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #192]",
+        "ldr q4, [x28, #224]",
+        "aesd v16.16b, v17.16b",
+        "aesimc v16.16b, v16.16b",
+        "aesd v2.16b, v3.16b",
+        "aesimc v2.16b, v2.16b",
+        "ldr q3, [x28, #240]",
+        "aesd v16.16b, v18.16b",
+        "eor v16.16b, v16.16b, v19.16b",
+        "aesd v2.16b, v4.16b",
+        "eor v2.16b, v2.16b, v3.16b",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "aeskeygenassist rcon 0x01 (pure AdvSIMD)": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "aeskeygenassist xmm0, xmm1, 0x01"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #3136]",
+        "movi v16.2d, #0x0",
+        "aese v16.16b, v17.16b",
+        "tbl v16.16b, {v16.16b}, v2.16b",
+        "movi v1.4s, #0x1",
+        "shl v1.2d, v1.2d, #32",
+        "eor v16.16b, v16.16b, v1.16b"
+      ]
+    },
+    "sha256msg2 fused palignr+paddd+sha256msg2": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movdqa xmm4, xmm3",
+        "palignr xmm4, xmm2, 4",
+        "paddd xmm0, xmm4",
+        "sha256msg2 xmm0, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ext v20.16b, v18.16b, v19.16b, #4",
+        "sha256su1 v16.4s, v18.4s, v19.4s"
+      ]
+    },
+    "sha256rnds2 key-shift fusion (pshufd 0xee)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "sha256rnds2 xmm1, xmm2",
+        "pshufd xmm0, xmm0, 0xee",
+        "sha256rnds2 xmm2, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "zip2 v2.2d, v18.2d, v17.2d",
+        "rev64 v2.4s, v2.4s",
+        "zip1 v3.2d, v18.2d, v17.2d",
+        "rev64 v3.4s, v3.4s",
+        "mov v4.16b, v2.16b",
+        "sha256h q4, q3, v16.4s",
+        "sha256h2 q3, q2, v16.4s",
+        "zip2 v2.2d, v3.2d, v4.2d",
+        "rev64 v17.4s, v2.4s",
+        "dup v16.2d, v16.d[1]",
+        "zip1 v2.2d, v3.2d, v4.2d",
+        "rev64 v18.4s, v2.4s"
+      ]
+    },
+    "sha256rnds2 key-shift fusion (punpckhqdq)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "sha256rnds2 xmm1, xmm2",
+        "punpckhqdq xmm0, xmm0",
+        "sha256rnds2 xmm2, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "zip2 v2.2d, v18.2d, v17.2d",
+        "rev64 v2.4s, v2.4s",
+        "zip1 v3.2d, v18.2d, v17.2d",
+        "rev64 v3.4s, v3.4s",
+        "mov v4.16b, v2.16b",
+        "sha256h q4, q3, v16.4s",
+        "sha256h2 q3, q2, v16.4s",
+        "zip2 v2.2d, v3.2d, v4.2d",
+        "rev64 v17.4s, v2.4s",
+        "zip2 v16.2d, v16.2d, v16.2d",
+        "zip1 v2.2d, v3.2d, v4.2d",
+        "rev64 v18.4s, v2.4s"
+      ]
+    },
+    "sha256rnds2 key-shift fusion (movhlps)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "sha256rnds2 xmm1, xmm2",
+        "movhlps xmm0, xmm0",
+        "sha256rnds2 xmm2, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "zip2 v2.2d, v18.2d, v17.2d",
+        "rev64 v2.4s, v2.4s",
+        "zip1 v3.2d, v18.2d, v17.2d",
+        "rev64 v3.4s, v3.4s",
+        "mov v4.16b, v2.16b",
+        "sha256h q4, q3, v16.4s",
+        "sha256h2 q3, q2, v16.4s",
+        "zip2 v2.2d, v3.2d, v4.2d",
+        "rev64 v17.4s, v2.4s",
+        "mov v16.d[0], v16.d[1]",
+        "zip1 v2.2d, v3.2d, v4.2d",
+        "rev64 v18.4s, v2.4s"
+      ]
+    },
+    "sha1nexte + sha1rnds4 Sn direct forward": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "sha1nexte xmm2, xmm3",
+        "sha1rnds4 xmm0, xmm2, 0"
+      ],
+      "ExpectedArm64ASM": [
+        "dup v2.4s, v18.s[3]",
+        "sha1h s2, s2",
+        "ext v3.16b, v2.16b, v2.16b, #4",
+        "add v18.4s, v19.4s, v3.4s",
+        "ldr q3, [x28, #3552]",
+        "ldr x0, [x28, #2552]",
+        "ldr q4, [x0, #432]",
+        "tbl v5.16b, {v19.16b}, v4.16b",
+        "tbl v6.16b, {v16.16b}, v4.16b",
+        "add v3.4s, v5.4s, v3.4s",
+        "sha1c q6, s2, v3.4s",
+        "tbl v16.16b, {v6.16b}, v4.16b"
+      ]
+    },
+    "sha1msg2 + sha1nexte + sha1rnds4 shuffle cancel": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 15,
+      "x86Insts": [
+        "sha1msg2 xmm3, xmm4",
+        "sha1nexte xmm2, xmm3",
+        "sha1rnds4 xmm0, xmm2, 1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr x0, [x28, #2552]",
+        "ldr q2, [x0, #432]",
+        "tbl v3.16b, {v20.16b}, v2.16b",
+        "tbl v4.16b, {v19.16b}, v2.16b",
+        "sha1su1 v4.4s, v3.4s",
+        "tbl v19.16b, {v4.16b}, v2.16b",
+        "dup v3.4s, v18.s[3]",
+        "sha1h s3, s3",
+        "ext v5.16b, v3.16b, v3.16b, #4",
+        "add v18.4s, v19.4s, v5.4s",
+        "ldr q5, [x28, #3568]",
+        "tbl v6.16b, {v16.16b}, v2.16b",
+        "add v4.4s, v4.4s, v5.4s",
+        "sha1p q6, s3, v4.4s",
+        "tbl v16.16b, {v6.16b}, v2.16b"
+      ]
+    },
+    "const-len zero rep stosq (0 insts body)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "cld",
+        "mov ecx, 0",
+        "rep stosq"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
+        "mov w7, #0x0"
+      ]
+    },
+    "const-len 32B zero rep stosq (zero-SIMD stp xzr)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "cld",
+        "xor eax, eax",
+        "mov ecx, 4",
+        "rep stosq"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
+        "negs w26, wzr",
+        "mov w4, #0x0",
+        "mov w7, #0x4",
+        "stp xzr, xzr, [x11]",
+        "stp xzr, xzr, [x11, #16]",
+        "add x11, x11, #0x20 (32)",
+        "mov x7, x4"
+      ]
+    },
+    "const-len 64B zero rep stosq (unrolled stp q)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "cld",
+        "xor eax, eax",
+        "mov ecx, 8",
+        "rep stosq"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
+        "negs w26, wzr",
+        "mov w4, #0x0",
+        "mov w7, #0x8",
+        "movi v1.2d, #0x0",
+        "stp q1, q1, [x11]",
+        "stp q1, q1, [x11, #32]",
+        "add x11, x11, #0x40 (64)",
+        "mov x7, x4"
+      ]
+    },
+    "const-len 64B rep movsq (unrolled ldp/stp q)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 15,
+      "x86Insts": [
+        "cld",
+        "mov ecx, 8",
+        "rep movsq"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
+        "mov w7, #0x8",
+        "sub x3, x11, x10",
+        "lsr x3, x3, #5",
+        "cbz x3, #+0x30",
+        "ldp q0, q1, [x10]",
+        "stp q0, q1, [x11]",
+        "ldp q0, q1, [x10, #32]",
+        "stp q0, q1, [x11, #32]",
+        "add x21, x11, #0x40 (64)",
+        "add x20, x10, #0x40 (64)",
+        "mov w7, #0x0",
+        "mov x11, x21",
+        "mov x10, x20"
+      ]
+    },
+    "const-len 1-qword rep movsq (branchless)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "cld",
+        "mov ecx, 1",
+        "rep movsq"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x1",
+        "strb w7, [x28, #1018]",
+        "ldr x3, [x10]",
+        "str x3, [x11]",
+        "add x21, x11, #0x8 (8)",
+        "add x20, x10, #0x8 (8)",
+        "mov w7, #0x0",
+        "mov x11, x21",
+        "mov x10, x20"
+      ]
+    },
+    "strlen pattern cld + mov rcx,-1 + xor eax,eax + repnz scasb": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 13,
+      "x86Insts": [
+        "cld",
+        "mov rcx, -1",
+        "xor eax, eax",
+        "repnz scasb"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
+        "mov x7, #0xffffffffffffffff",
+        "mov w4, #0x0",
+        "lsr x0, x7, #4",
+        "cbnz x0, #+0x28",
+        "ldrb w27, [x11]",
+        "add x11, x11, #0x1 (1)",
+        "subs x7, x7, #0x1 (1)",
+        "ccmp wzr, w27, #nZcv, ne",
+        "b.ne #-0x10",
+        "cmp wzr, w27, lsl #24",
+        "neg w26, w27"
+      ]
+    },
+    "zero-skip cld + mov rcx,-1 + xor eax,eax + repz scasb": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 13,
+      "x86Insts": [
+        "cld",
+        "mov rcx, -1",
+        "xor eax, eax",
+        "repz scasb"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
+        "mov x7, #0xffffffffffffffff",
+        "mov w4, #0x0",
+        "lsr x0, x7, #4",
+        "cbnz x0, #+0x28",
+        "ldrb w27, [x11]",
+        "add x11, x11, #0x1 (1)",
+        "subs x7, x7, #0x1 (1)",
+        "ccmp wzr, w27, #nzcv, ne",
+        "b.eq #-0x10",
+        "cmp wzr, w27, lsl #24",
+        "neg w26, w27"
+      ]
+    },
+    "pcmpestrm 64-bit explicit length EqualEach": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 39,
+      "x86Insts": [
+        "db 0x66, 0x48, 0x0f, 0x3a, 0x60, 0xc1, 0x08"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #2976]",
+        "eor x20, x5, x5, asr #63",
+        "sub x20, x20, x5, asr #63",
+        "lsr x21, x20, #4",
+        "sub x21, x21, #0x1 (1)",
+        "asr x22, x21, #63",
+        "orn x20, x20, x22",
+        "dup v3.16b, w20",
+        "cmhi v3.16b, v3.16b, v2.16b",
+        "eor x20, x4, x4, asr #63",
+        "sub x20, x20, x4, asr #63",
+        "lsr x22, x20, #4",
+        "sub x22, x22, #0x1 (1)",
+        "asr x23, x22, #63",
+        "orn x20, x20, x23",
+        "dup v4.16b, w20",
+        "cmhi v2.16b, v4.16b, v2.16b",
+        "cmeq v4.16b, v16.16b, v17.16b",
+        "orn v4.16b, v4.16b, v2.16b",
+        "eor v2.16b, v2.16b, v3.16b",
+        "bic v2.16b, v4.16b, v2.16b",
+        "ldr q3, [x28, #3248]",
+        "movi v4.2d, #0x0",
+        "and v2.16b, v2.16b, v3.16b",
+        "addp v2.16b, v2.16b, v4.16b",
+        "addp v2.16b, v2.16b, v4.16b",
+        "addp v16.16b, v2.16b, v4.16b",
+        "umov w20, v16.h[0]",
+        "mov w27, #0x0",
+        "cmp x20, #0x0 (0)",
+        "cset x23, eq",
+        "lsl x23, x23, #29",
+        "bfi x23, x20, #28, #1",
+        "lsr x20, x21, #63",
+        "lsr x21, x22, #63",
+        "orr x20, x23, x20, lsl #30",
+        "orr x20, x20, x21, lsl #31",
+        "mov w26, #0x1",
+        "msr nzcv, x20"
+      ]
+    }
+  }
+}

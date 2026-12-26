@@ -2813,11 +2813,22 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   const auto Shift = FEXCore::ilog2(Size);
   const auto MemReg = GetReg(Op->Addr);
   const auto Value = GetZeroableReg(Op->Value);
-  const auto Length = GetReg(Op->Length);
+  uint64_t ConstLen {};
+  const bool LengthIsInline = IsInlineConstant(Op->Length, &ConstLen);
+  const auto Length = LengthIsInline ? ARMEmitter::Reg::r0 : GetReg(Op->Length);
   const auto Dst = GetReg(Node);
 
   const int32_t SizeDirection = static_cast<int32_t>(Size) * Direction;
   const bool IsBackwards = Direction == -1;
+
+  auto SetupTMP2 = [&] {
+    if (Op->Prefix.IsInvalid()) {
+      mov(TMP2, MemReg.X());
+    } else {
+      const auto Prefix = GetReg(Op->Prefix);
+      add(TMP2, Prefix.X(), MemReg.X());
+    }
+  };
 
   auto MemStoreTSO = [this](auto ValueReg, uint32_t OpSize, int32_t Step) {
     if (OpSize == 1) {
@@ -2849,6 +2860,29 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   // Sets the result to the final address written depending on
   // whether or not the memset is forwards or backwards.
   const auto MakeFinalAddress = [&] {
+    if (LengthIsInline) {
+      const uint64_t ByteDelta = ConstLen << Shift;
+      if (ByteDelta == 0) {
+        if (Dst != MemReg) {
+          mov(Dst.X(), MemReg.X());
+        }
+      } else if (ByteDelta <= 4095) {
+        if (IsBackwards) {
+          sub(ARMEmitter::Size::i64Bit, Dst, MemReg, static_cast<uint32_t>(ByteDelta));
+        } else {
+          add(ARMEmitter::Size::i64Bit, Dst, MemReg, static_cast<uint32_t>(ByteDelta));
+        }
+      } else {
+        LoadConstant(ARMEmitter::Size::i64Bit, TMP3, ByteDelta);
+        if (IsBackwards) {
+          sub(Dst.X(), MemReg.X(), TMP3);
+        } else {
+          add(Dst.X(), MemReg.X(), TMP3);
+        }
+      }
+      return;
+    }
+
     if (IsBackwards) {
       switch (Size) {
       case 1: sub(Dst.X(), MemReg.X(), Length.X()); break;
@@ -2868,12 +2902,22 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     }
   };
 
+  if (LengthIsInline && ConstLen == 0) {
+    MakeFinalAddress();
+    return;
+  }
+
   ARMEmitter::ForwardLabel DoneInternal {};
 
-  // Early exit if zero count.
-  (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
-
   if (IsAtomic) {
+    SetupTMP2();
+    if (LengthIsInline) {
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ConstLen);
+    } else {
+      mov(TMP1, Length.X());
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
+    }
+
     ARMEmitter::BackwardLabel AgainInternal {};
     (void)Bind(&AgainInternal);
     MemStoreTSO(Value, Size, SizeDirection);
@@ -2884,6 +2928,259 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     MakeFinalAddress();
     return;
   }
+
+  const bool HasSmallConstLen = LengthIsInline && ConstLen <= (1ULL << 56);
+  if (HasSmallConstLen) {
+    const uint64_t TotalBytes = ConstLen * Size;
+
+    if (TotalBytes <= 128) {
+      const bool UseVec = Value == ARMEmitter::Reg::zr ? (TotalBytes >= 64) : (TotalBytes >= 64 || (Size < 8 && TotalBytes > Size));
+      if (UseVec) {
+        if (Value == ARMEmitter::Reg::zr) {
+          movi(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), 0);
+        } else {
+          dup(SubRegSize, VTMP2.Q(), Value);
+        }
+      }
+
+      uint32_t Rem = static_cast<uint32_t>(TotalBytes);
+      if (!IsBackwards) {
+        ARMEmitter::Register Base = MemReg;
+        if (!Op->Prefix.IsInvalid()) {
+          add(TMP2, GetReg(Op->Prefix).X(), MemReg.X());
+          Base = TMP2;
+        }
+        uint32_t Off = 0;
+        while (Rem >= 32) {
+          if (UseVec) {
+            stp<ARMEmitter::IndexType::OFFSET>(VTMP2.Q(), VTMP2.Q(), Base, Off);
+          } else {
+            stp<ARMEmitter::IndexType::OFFSET>(Value.X(), Value.X(), Base, Off);
+            stp<ARMEmitter::IndexType::OFFSET>(Value.X(), Value.X(), Base, Off + 16);
+          }
+          Off += 32;
+          Rem -= 32;
+        }
+        if (Rem >= 16) {
+          if (UseVec) {
+            str(VTMP2.Q(), Base, Off);
+          } else {
+            stp<ARMEmitter::IndexType::OFFSET>(Value.X(), Value.X(), Base, Off);
+          }
+          Off += 16;
+          Rem -= 16;
+        }
+        if (Rem >= 8) {
+          if (Size == 8 || Value == ARMEmitter::Reg::zr) {
+            str(Value.X(), Base, Off);
+          } else {
+            str(VTMP2.D(), Base, Off);
+          }
+          Off += 8;
+          Rem -= 8;
+        }
+        if (Rem >= 4) {
+          if (Size == 4 || Value == ARMEmitter::Reg::zr) {
+            str(Value.W(), Base, Off);
+          } else {
+            str(VTMP2.S(), Base, Off);
+          }
+          Off += 4;
+          Rem -= 4;
+        }
+        if (Rem >= 2) {
+          if (Size == 2 || Value == ARMEmitter::Reg::zr) {
+            strh(Value.W(), Base, Off);
+          } else {
+            strh(VTMP2, Base, Off);
+          }
+          Off += 2;
+          Rem -= 2;
+        }
+        if (Rem >= 1) {
+          strb(Value.W(), Base, Off);
+        }
+      } else {
+        SetupTMP2();
+        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+        while (Rem >= 32) {
+          if (UseVec) {
+            stp<ARMEmitter::IndexType::PRE>(VTMP2.Q(), VTMP2.Q(), TMP2, -32);
+          } else {
+            stp<ARMEmitter::IndexType::PRE>(Value.X(), Value.X(), TMP2, -16);
+            stp<ARMEmitter::IndexType::PRE>(Value.X(), Value.X(), TMP2, -16);
+          }
+          Rem -= 32;
+        }
+        if (Rem >= 16) {
+          if (UseVec) {
+            str<ARMEmitter::IndexType::PRE>(VTMP2.Q(), TMP2, -16);
+          } else {
+            stp<ARMEmitter::IndexType::PRE>(Value.X(), Value.X(), TMP2, -16);
+          }
+          Rem -= 16;
+        }
+        if (Rem >= 8) {
+          if (Size == 8 || Value == ARMEmitter::Reg::zr) {
+            str<ARMEmitter::IndexType::PRE>(Value.X(), TMP2, -8);
+          } else {
+            str<ARMEmitter::IndexType::PRE>(VTMP2.D(), TMP2, -8);
+          }
+          Rem -= 8;
+        }
+        if (Rem >= 4) {
+          if (Size == 4 || Value == ARMEmitter::Reg::zr) {
+            str<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -4);
+          } else {
+            str<ARMEmitter::IndexType::PRE>(VTMP2.S(), TMP2, -4);
+          }
+          Rem -= 4;
+        }
+        if (Rem >= 2) {
+          if (Size == 2 || Value == ARMEmitter::Reg::zr) {
+            strh<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -2);
+          } else {
+            strh<ARMEmitter::IndexType::PRE>(VTMP2, TMP2, -2);
+          }
+          Rem -= 2;
+        }
+        if (Rem >= 1) {
+          strb<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -1);
+        }
+      }
+
+      MakeFinalAddress();
+      return;
+    }
+
+    if (CTX->HostFeatures.SupportsMOPS && (SubRegSize == ARMEmitter::SubRegSize::i8Bit || Value == ARMEmitter::Reg::zr)) {
+      SetupTMP2();
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, TotalBytes);
+      if (IsBackwards) {
+        sub(TMP2, TMP2, TMP1);
+        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+      }
+      mrs(TMP3, ARMEmitter::SystemRegister::NZCV);
+      setp(TMP2, TMP1, Value.X());
+      setm(TMP2, TMP1, Value.X());
+      sete(TMP2, TMP1, Value.X());
+      msr(ARMEmitter::SystemRegister::NZCV, TMP3);
+      MakeFinalAddress();
+      return;
+    }
+
+    SetupTMP2();
+    if (IsBackwards) {
+      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+    }
+    if (Value == ARMEmitter::Reg::zr) {
+      movi(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), 0);
+    } else {
+      dup(SubRegSize, VTMP2.Q(), Value);
+    }
+
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP3, TotalBytes / 64);
+    ARMEmitter::BackwardLabel Loop64 {};
+    (void)Bind(&Loop64);
+    if (IsBackwards) {
+      stp<ARMEmitter::IndexType::PRE>(VTMP2.Q(), VTMP2.Q(), TMP2, -32);
+      stp<ARMEmitter::IndexType::PRE>(VTMP2.Q(), VTMP2.Q(), TMP2, -32);
+    } else {
+      stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32);
+      stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32);
+    }
+    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &Loop64);
+
+    const uint32_t Rem = static_cast<uint32_t>(TotalBytes % 64);
+    if (Rem & 32) {
+      if (IsBackwards) {
+        stp<ARMEmitter::IndexType::PRE>(VTMP2.Q(), VTMP2.Q(), TMP2, -32);
+      } else {
+        stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32);
+      }
+    }
+    if (Rem & 16) {
+      if (IsBackwards) {
+        str<ARMEmitter::IndexType::PRE>(VTMP2.Q(), TMP2, -16);
+      } else {
+        str<ARMEmitter::IndexType::POST>(VTMP2.Q(), TMP2, 16);
+      }
+    }
+    if (Rem & 8) {
+      if (IsBackwards) {
+        if (Size == 8 || Value == ARMEmitter::Reg::zr) {
+          str<ARMEmitter::IndexType::PRE>(Value.X(), TMP2, -8);
+        } else {
+          str<ARMEmitter::IndexType::PRE>(VTMP2.D(), TMP2, -8);
+        }
+      } else if ((Rem & 7) == 0) {
+        if (Size == 8 || Value == ARMEmitter::Reg::zr) {
+          str(Value.X(), TMP2, 0);
+        } else {
+          str(VTMP2.D(), TMP2, 0);
+        }
+      } else if (Size == 8 || Value == ARMEmitter::Reg::zr) {
+        str<ARMEmitter::IndexType::POST>(Value.X(), TMP2, 8);
+      } else {
+        str<ARMEmitter::IndexType::POST>(VTMP2.D(), TMP2, 8);
+      }
+    }
+    if (Rem & 4) {
+      if (IsBackwards) {
+        if (Size == 4 || Value == ARMEmitter::Reg::zr) {
+          str<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -4);
+        } else {
+          str<ARMEmitter::IndexType::PRE>(VTMP2.S(), TMP2, -4);
+        }
+      } else if ((Rem & 3) == 0) {
+        if (Size == 4 || Value == ARMEmitter::Reg::zr) {
+          str(Value.W(), TMP2, 0);
+        } else {
+          str(VTMP2.S(), TMP2, 0);
+        }
+      } else if (Size == 4 || Value == ARMEmitter::Reg::zr) {
+        str<ARMEmitter::IndexType::POST>(Value.W(), TMP2, 4);
+      } else {
+        str<ARMEmitter::IndexType::POST>(VTMP2.S(), TMP2, 4);
+      }
+    }
+    if (Rem & 2) {
+      if (IsBackwards) {
+        if (Size == 2 || Value == ARMEmitter::Reg::zr) {
+          strh<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -2);
+        } else {
+          strh<ARMEmitter::IndexType::PRE>(VTMP2, TMP2, -2);
+        }
+      } else if ((Rem & 1) == 0) {
+        if (Size == 2 || Value == ARMEmitter::Reg::zr) {
+          strh(Value.W(), TMP2, 0);
+        } else {
+          strh(VTMP2, TMP2, 0);
+        }
+      } else if (Size == 2 || Value == ARMEmitter::Reg::zr) {
+        strh<ARMEmitter::IndexType::POST>(Value.W(), TMP2, 2);
+      } else {
+        strh<ARMEmitter::IndexType::POST>(VTMP2, TMP2, 2);
+      }
+    }
+    if (Rem & 1) {
+      if (IsBackwards) {
+        strb<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -1);
+      } else {
+        strb(Value.W(), TMP2, 0);
+      }
+    }
+
+    MakeFinalAddress();
+    return;
+  }
+
+  // Early exit if zero count.
+  if (!LengthIsInline) {
+    (void)cbz(ARMEmitter::Size::i64Bit, Length, &DoneInternal);
+  }
+  SetupTMP2();
 
   if (CTX->HostFeatures.SupportsMOPS) {
     const bool Is8Bit = SubRegSize == ARMEmitter::SubRegSize::i8Bit;
@@ -2898,6 +3195,12 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     // we'd still need to emit the fallback in the event a value for a larger size
     // falls outside the range of a byte instead of only generating the MOPS code.
     if (Is8Bit || Value == ARMEmitter::Reg::zr) {
+      if (LengthIsInline) {
+        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ConstLen);
+      } else {
+        mov(TMP1, Length.X());
+      }
+
       // If we're performing a non-byte-sized zeroing operation then we need to
       // scale the counter accordingly. (e.g. a 64-bit memset of size 2 needs to
       // be turned into an 8-bit memset of size 16)
@@ -2929,6 +3232,12 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     }
   }
 
+  ARMEmitter::Register LenReg = Length;
+  if (LengthIsInline) {
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ConstLen);
+    LenReg = TMP1.R();
+  }
+
   if (IsBackwards) {
     // Advance TMP2 to the exclusive high end of the first element so pre-indexed stores
     // walk monotonically downward in exact x86 DF=1 order.
@@ -2945,7 +3254,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   // Main 64-byte loop.
   ARMEmitter::ForwardLabel Tail64 {};
   ARMEmitter::BackwardLabel Loop64 {};
-  lsr(ARMEmitter::Size::i64Bit, TMP3, TMP1, 6 - Shift);
+  lsr(ARMEmitter::Size::i64Bit, TMP3, LenReg, 6 - Shift);
   (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Tail64);
 
   (void)Bind(&Loop64);
@@ -2960,7 +3269,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &Loop64);
 
   // Fast exit for exact 64-byte multiples (skip all tail checks without touching NZCV).
-  and_(ARMEmitter::Size::i64Bit, TMP3, TMP1, (64 / Size) - 1);
+  and_(ARMEmitter::Size::i64Bit, TMP3, LenReg, (64 / Size) - 1);
   (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &DoneInternal);
 
   (void)Bind(&Tail64);
@@ -2969,7 +3278,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   // every byte is written exactly once in direction order with zero NZCV clobbers.
   {
     ARMEmitter::ForwardLabel Skip32 {};
-    (void)tbz(TMP1, 5 - Shift, &Skip32);
+    (void)tbz(LenReg, 5 - Shift, &Skip32);
     if (IsBackwards) {
       stp<ARMEmitter::IndexType::PRE>(VTMP2.Q(), VTMP2.Q(), TMP2, -32);
     } else {
@@ -2980,7 +3289,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
 
   {
     ARMEmitter::ForwardLabel Skip16 {};
-    (void)tbz(TMP1, 4 - Shift, &Skip16);
+    (void)tbz(LenReg, 4 - Shift, &Skip16);
     if (IsBackwards) {
       str<ARMEmitter::IndexType::PRE>(VTMP2.Q(), TMP2, -16);
     } else {
@@ -2991,7 +3300,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
 
   {
     ARMEmitter::ForwardLabel Skip8 {};
-    (void)tbz(TMP1, 3 - Shift, &Skip8);
+    (void)tbz(LenReg, 3 - Shift, &Skip8);
     if (IsBackwards) {
       if (Size == 8 || Value == ARMEmitter::Reg::zr) {
         str<ARMEmitter::IndexType::PRE>(Value.X(), TMP2, -8);
@@ -3010,7 +3319,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
 
   if (Size <= 4) {
     ARMEmitter::ForwardLabel Skip4 {};
-    (void)tbz(TMP1, 2 - Shift, &Skip4);
+    (void)tbz(LenReg, 2 - Shift, &Skip4);
     if (IsBackwards) {
       if (Size == 4 || Value == ARMEmitter::Reg::zr) {
         str<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -4);
@@ -3029,7 +3338,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
 
   if (Size <= 2) {
     ARMEmitter::ForwardLabel Skip2 {};
-    (void)tbz(TMP1, 1 - Shift, &Skip2);
+    (void)tbz(LenReg, 1 - Shift, &Skip2);
     if (IsBackwards) {
       if (Size == 2 || Value == ARMEmitter::Reg::zr) {
         strh<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -2);
@@ -3048,7 +3357,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
 
   if (Size == 1) {
     ARMEmitter::ForwardLabel Skip1 {};
-    (void)tbz(TMP1, 0, &Skip1);
+    (void)tbz(LenReg, 0, &Skip1);
     if (IsBackwards) {
       strb<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -1);
     } else {
@@ -3068,9 +3377,6 @@ void Arm64JITCore::EmitMemSetBackwardStub(const IR::IROp_Header* IROp, IR::Ref N
 DEF_OP(MemSet) {
   const auto Op = IROp->C<IR::IROp_MemSet>();
 
-  const auto MemReg = GetReg(Op->Addr);
-  const auto Length = GetReg(Op->Length);
-
   uint64_t DirectionConstant;
   const bool DirectionIsInline = IsInlineConstant(Op->Direction, &DirectionConstant);
   ARMEmitter::Register DirectionReg = ARMEmitter::Reg::r0;
@@ -3084,14 +3390,6 @@ DEF_OP(MemSet) {
   //   MemReg is decremented (by size)
   //
   // Counter is decremented regardless.
-
-  mov(TMP1, Length.X());
-  if (Op->Prefix.IsInvalid()) {
-    mov(TMP2, MemReg.X());
-  } else {
-    const auto Prefix = GetReg(Op->Prefix);
-    add(TMP2, Prefix.X(), MemReg.X());
-  }
 
   if (DirectionIsInline) {
     LOGMAN_THROW_A_FMT(DirectionConstant == 1 || DirectionConstant == -1, "unexpected direction");
@@ -3107,10 +3405,21 @@ DEF_OP(MemSet) {
   }
 }
 
-void Arm64JITCore::EmitMemCpyOverlapBody(uint32_t Size, int32_t Direction) {
+void Arm64JITCore::EmitMemCpyOverlapBody(const IR::IROp_Header* IROp, int32_t Direction) {
+  const auto Op = IROp->C<IR::IROp_MemCpy>();
+  const auto Size = IR::OpSizeToSize(Op->Size);
   const auto Shift = FEXCore::ilog2(Size);
   const bool IsBackwards = Direction == -1;
   const int32_t SizeDirection = static_cast<int32_t>(Size) * Direction;
+
+  uint64_t ConstLen {};
+  if (IsInlineConstant(Op->Length, &ConstLen)) {
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ConstLen);
+  } else {
+    mov(TMP1, GetReg(Op->Length).X());
+  }
+  mov(TMP2, GetReg(Op->Dest).X());
+  mov(TMP3, GetReg(Op->Src).X());
 
   auto CopyElem = [this](uint32_t OpSize, int32_t Step) {
     switch (OpSize) {
@@ -3287,7 +3596,9 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   const auto Shift = FEXCore::ilog2(Size);
   const auto MemRegDest = GetReg(Op->Dest);
   const auto MemRegSrc = GetReg(Op->Src);
-  const auto Length = GetReg(Op->Length);
+  uint64_t ConstLen {};
+  const bool LengthIsInline = IsInlineConstant(Op->Length, &ConstLen);
+  const auto Length = LengthIsInline ? ARMEmitter::Reg::r0 : GetReg(Op->Length);
   const auto Dst0 = GetReg(Op->OutDstAddress);
   const auto Dst1 = GetReg(Op->OutSrcAddress);
 
@@ -3375,6 +3686,45 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   };
 
   auto FinalizeAddresses = [&] {
+    if (LengthIsInline) {
+      const uint64_t ByteDelta = ConstLen << Shift;
+      auto EmitConstDelta = [&](ARMEmitter::Register Out, ARMEmitter::Register Base) {
+        if (ByteDelta == 0) {
+          if (Out != Base) {
+            mov(Out.X(), Base.X());
+          }
+        } else if (ByteDelta <= 4095) {
+          if (IsBackwards) {
+            sub(ARMEmitter::Size::i64Bit, Out, Base, static_cast<uint32_t>(ByteDelta));
+          } else {
+            add(ARMEmitter::Size::i64Bit, Out, Base, static_cast<uint32_t>(ByteDelta));
+          }
+        } else {
+          if (IsBackwards) {
+            sub(Out.X(), Base.X(), TMP4);
+          } else {
+            add(Out.X(), Base.X(), TMP4);
+          }
+        }
+      };
+      if (ByteDelta > 4095) {
+        LoadConstant(ARMEmitter::Size::i64Bit, TMP4, ByteDelta);
+      }
+      if (Dst0 != MemRegSrc) {
+        EmitConstDelta(Dst0, MemRegDest);
+        EmitConstDelta(Dst1, MemRegSrc);
+      } else if (Dst1 != MemRegDest && Dst0 != Dst1) {
+        EmitConstDelta(Dst1, MemRegSrc);
+        EmitConstDelta(Dst0, MemRegDest);
+      } else {
+        mov(TMP1, MemRegDest.X());
+        mov(TMP2, MemRegSrc.X());
+        EmitConstDelta(Dst0, TMP1.R());
+        EmitConstDelta(Dst1, TMP2.R());
+      }
+      return;
+    }
+
     if (Dst0 != MemRegSrc && Dst0 != Length) {
       EmitUpdateAddr(Dst0, MemRegDest, Length);
       EmitUpdateAddr(Dst1, MemRegSrc, Length);
@@ -3407,12 +3757,23 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     }
   };
 
+  if (LengthIsInline && ConstLen == 0) {
+    FinalizeAddresses();
+    return;
+  }
+
   ARMEmitter::ForwardLabel DoneInternal {};
 
-  // Early exit if zero count.
-  (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
-
   if (IsAtomic) {
+    if (LengthIsInline) {
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ConstLen);
+    } else {
+      mov(TMP1, Length.X());
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
+    }
+    mov(TMP2, MemRegDest.X());
+    mov(TMP3, MemRegSrc.X());
+
     ARMEmitter::BackwardLabel AgainInternal {};
     (void)Bind(&AgainInternal);
     MemCpyTSO(Size, SizeDirection);
@@ -3424,7 +3785,278 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     return;
   }
 
-  if (CTX->HostFeatures.SupportsMOPS) {
+  const bool HasSmallConstLen = LengthIsInline && ConstLen <= (1ULL << 56);
+  if (HasSmallConstLen) {
+    const uint64_t TotalBytes = ConstLen * Size;
+
+    // Single element: load-before-store preserves exact semantics even with overlapping addresses.
+    if (ConstLen == 1) {
+      switch (Size) {
+      case 1:
+        ldrb(TMP4.W(), MemRegSrc, 0);
+        strb(TMP4.W(), MemRegDest, 0);
+        break;
+      case 2:
+        ldrh(TMP4.W(), MemRegSrc, 0);
+        strh(TMP4.W(), MemRegDest, 0);
+        break;
+      case 4:
+        ldr(TMP4.W(), MemRegSrc, 0);
+        str(TMP4.W(), MemRegDest, 0);
+        break;
+      case 8:
+        ldr(TMP4, MemRegSrc, 0);
+        str(TMP4, MemRegDest, 0);
+        break;
+      default: LOGMAN_MSG_A_FMT("Unhandled MemCpy size: {}", Size); break;
+      }
+      FinalizeAddresses();
+      return;
+    }
+
+    if (TotalBytes <= 128) {
+      const uint32_t OverlapShift = TotalBytes >= 32 ? 5 : TotalBytes >= 16 ? 4 : TotalBytes >= 8 ? 3 : TotalBytes >= 4 ? 2 : 1;
+      if (IsBackwards) {
+        sub(ARMEmitter::Size::i64Bit, TMP4, MemRegSrc, MemRegDest);
+      } else {
+        sub(ARMEmitter::Size::i64Bit, TMP4, MemRegDest, MemRegSrc);
+      }
+      lsr(ARMEmitter::Size::i64Bit, TMP4, TMP4, OverlapShift);
+
+      ARMEmitter::ForwardLabel InlineOverlapLabel {};
+      size_t OverlapStubIdx = 0;
+      if (OutlineOverlap) {
+        OverlapStubIdx = PendingOpStubs.size();
+        AddOpStub(IsBackwards ? &Arm64JITCore::EmitMemCpyBackwardOverlapStub : &Arm64JITCore::EmitMemCpyForwardOverlapStub, IROp, Node);
+        cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP4, &PendingOpStubs[OverlapStubIdx].ColdLabel);
+      } else {
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &InlineOverlapLabel);
+      }
+
+      uint32_t Rem = static_cast<uint32_t>(TotalBytes);
+      if (!IsBackwards) {
+        uint32_t Off = 0;
+        while (Rem >= 32) {
+          LoadVectorPair(VTMP1, VTMP2, MemRegSrc, Off);
+          stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP2.Q(), MemRegDest, Off);
+          Off += 32;
+          Rem -= 32;
+        }
+        if (Rem >= 16) {
+          ldr(VTMP1.Q(), MemRegSrc, Off);
+          str(VTMP1.Q(), MemRegDest, Off);
+          Off += 16;
+          Rem -= 16;
+        }
+        if (Rem >= 8) {
+          ldr(TMP4, MemRegSrc, Off);
+          str(TMP4, MemRegDest, Off);
+          Off += 8;
+          Rem -= 8;
+        }
+        if (Rem >= 4) {
+          ldr(TMP4.W(), MemRegSrc, Off);
+          str(TMP4.W(), MemRegDest, Off);
+          Off += 4;
+          Rem -= 4;
+        }
+        if (Rem >= 2) {
+          ldrh(TMP4.W(), MemRegSrc, Off);
+          strh(TMP4.W(), MemRegDest, Off);
+          Off += 2;
+          Rem -= 2;
+        }
+        if (Rem >= 1) {
+          ldrb(TMP4.W(), MemRegSrc, Off);
+          strb(TMP4.W(), MemRegDest, Off);
+        }
+      } else {
+        add(ARMEmitter::Size::i64Bit, TMP2, MemRegDest.X(), Size);
+        add(ARMEmitter::Size::i64Bit, TMP3, MemRegSrc.X(), Size);
+        while (Rem >= 32) {
+          Copy32();
+          Rem -= 32;
+        }
+        if (Rem >= 16) {
+          ldr<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP3, -16);
+          str<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP2, -16);
+          Rem -= 16;
+        }
+        if (Rem >= 8) {
+          ldr<ARMEmitter::IndexType::PRE>(TMP4, TMP3, -8);
+          str<ARMEmitter::IndexType::PRE>(TMP4, TMP2, -8);
+          Rem -= 8;
+        }
+        if (Rem >= 4) {
+          ldr<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -4);
+          str<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -4);
+          Rem -= 4;
+        }
+        if (Rem >= 2) {
+          ldrh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -2);
+          strh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -2);
+          Rem -= 2;
+        }
+        if (Rem >= 1) {
+          ldrb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -1);
+          strb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -1);
+        }
+      }
+
+      if (!OutlineOverlap) {
+        (void)b(&DoneInternal);
+        (void)Bind(&InlineOverlapLabel);
+        EmitMemCpyOverlapBody(IROp, Direction);
+        (void)Bind(&DoneInternal);
+      } else {
+        BindOrRestart(&PendingOpStubs[OverlapStubIdx].ResumeLabel);
+      }
+      FinalizeAddresses();
+      return;
+    }
+
+    if (CTX->HostFeatures.SupportsMOPS && TotalBytes <= 4095) {
+      mov(TMP2, MemRegDest.X());
+      mov(TMP3, MemRegSrc.X());
+      ARMEmitter::ForwardLabel OverlapCase {};
+      mrs(TMP4, ARMEmitter::SystemRegister::NZCV);
+      sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP3);
+      cmp(ARMEmitter::Size::i64Bit, TMP1, TotalBytes);
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, TotalBytes);
+      if (CTX->HostFeatures.SupportsHBC) {
+        (void)bc(ARMEmitter::Condition::CC_LT, &OverlapCase);
+      } else {
+        (void)b(ARMEmitter::Condition::CC_LT, &OverlapCase);
+      }
+      if (IsBackwards) {
+        sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
+        sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+        add(ARMEmitter::Size::i64Bit, TMP3, TMP3, Size);
+      }
+      cpyfp(TMP2, TMP3, TMP1);
+      cpyfm(TMP2, TMP3, TMP1);
+      cpyfe(TMP2, TMP3, TMP1);
+      msr(ARMEmitter::SystemRegister::NZCV, TMP4);
+      (void)b(&DoneInternal);
+      (void)Bind(&OverlapCase);
+      msr(ARMEmitter::SystemRegister::NZCV, TMP4);
+    }
+
+    if (IsBackwards) {
+      sub(ARMEmitter::Size::i64Bit, TMP4, MemRegSrc, MemRegDest);
+    } else {
+      sub(ARMEmitter::Size::i64Bit, TMP4, MemRegDest, MemRegSrc);
+    }
+    lsr(ARMEmitter::Size::i64Bit, TMP4, TMP4, 5);
+
+    ARMEmitter::ForwardLabel InlineOverlapLabel {};
+    size_t OverlapStubIdx = 0;
+    if (OutlineOverlap) {
+      OverlapStubIdx = PendingOpStubs.size();
+      AddOpStub(IsBackwards ? &Arm64JITCore::EmitMemCpyBackwardOverlapStub : &Arm64JITCore::EmitMemCpyForwardOverlapStub, IROp, Node);
+      cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP4, &PendingOpStubs[OverlapStubIdx].ColdLabel);
+    } else {
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &InlineOverlapLabel);
+    }
+
+    if (IsBackwards) {
+      add(ARMEmitter::Size::i64Bit, TMP2, MemRegDest.X(), Size);
+      add(ARMEmitter::Size::i64Bit, TMP3, MemRegSrc.X(), Size);
+    } else {
+      mov(TMP2, MemRegDest.X());
+      mov(TMP3, MemRegSrc.X());
+    }
+
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, TotalBytes / 64);
+    ARMEmitter::BackwardLabel Loop64 {};
+    (void)Bind(&Loop64);
+    Copy32();
+    Copy32();
+    sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, 1);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &Loop64);
+
+    const uint32_t Rem = static_cast<uint32_t>(TotalBytes % 64);
+    if (Rem & 32) {
+      Copy32();
+    }
+    if (Rem & 16) {
+      if (IsBackwards) {
+        ldr<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP3, -16);
+        str<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP2, -16);
+      } else {
+        ldr<ARMEmitter::IndexType::POST>(VTMP1.Q(), TMP3, 16);
+        str<ARMEmitter::IndexType::POST>(VTMP1.Q(), TMP2, 16);
+      }
+    }
+    if (Rem & 8) {
+      if (IsBackwards) {
+        ldr<ARMEmitter::IndexType::PRE>(TMP4, TMP3, -8);
+        str<ARMEmitter::IndexType::PRE>(TMP4, TMP2, -8);
+      } else if ((Rem & 7) == 0) {
+        ldr(TMP4, TMP3, 0);
+        str(TMP4, TMP2, 0);
+      } else {
+        ldr<ARMEmitter::IndexType::POST>(TMP4, TMP3, 8);
+        str<ARMEmitter::IndexType::POST>(TMP4, TMP2, 8);
+      }
+    }
+    if (Rem & 4) {
+      if (IsBackwards) {
+        ldr<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -4);
+        str<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -4);
+      } else if ((Rem & 3) == 0) {
+        ldr(TMP4.W(), TMP3, 0);
+        str(TMP4.W(), TMP2, 0);
+      } else {
+        ldr<ARMEmitter::IndexType::POST>(TMP4.W(), TMP3, 4);
+        str<ARMEmitter::IndexType::POST>(TMP4.W(), TMP2, 4);
+      }
+    }
+    if (Rem & 2) {
+      if (IsBackwards) {
+        ldrh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -2);
+        strh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -2);
+      } else if ((Rem & 1) == 0) {
+        ldrh(TMP4.W(), TMP3, 0);
+        strh(TMP4.W(), TMP2, 0);
+      } else {
+        ldrh<ARMEmitter::IndexType::POST>(TMP4.W(), TMP3, 2);
+        strh<ARMEmitter::IndexType::POST>(TMP4.W(), TMP2, 2);
+      }
+    }
+    if (Rem & 1) {
+      if (IsBackwards) {
+        ldrb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -1);
+        strb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -1);
+      } else {
+        ldrb(TMP4.W(), TMP3, 0);
+        strb(TMP4.W(), TMP2, 0);
+      }
+    }
+
+    if (!OutlineOverlap) {
+      (void)b(&DoneInternal);
+      (void)Bind(&InlineOverlapLabel);
+      EmitMemCpyOverlapBody(IROp, Direction);
+    }
+
+    (void)Bind(&DoneInternal);
+    if (OutlineOverlap) {
+      BindOrRestart(&PendingOpStubs[OverlapStubIdx].ResumeLabel);
+    }
+    FinalizeAddresses();
+    return;
+  }
+
+  // Early exit if zero count.
+  if (!LengthIsInline) {
+    (void)cbz(ARMEmitter::Size::i64Bit, Length, &DoneInternal);
+  }
+  mov(TMP2, MemRegDest.X());
+  mov(TMP3, MemRegSrc.X());
+
+  if (CTX->HostFeatures.SupportsMOPS && !LengthIsInline) {
     // In the event we have an overlap (gross), we need to fall back
     // to the non-mops copy handler. Since the overlap check needs to
     // make use of NZCV, we need to save it. This can be avoided with
@@ -3491,6 +4123,12 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &InlineOverlapLabel);
   }
 
+  ARMEmitter::Register LenReg = Length;
+  if (LengthIsInline) {
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ConstLen);
+    LenReg = TMP1.R();
+  }
+
   if (IsBackwards) {
     add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
     add(ARMEmitter::Size::i64Bit, TMP3, TMP3, Size);
@@ -3499,7 +4137,7 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   // Main 64-byte loop (two 32-byte chunks; each 32-byte store completes before the next load).
   ARMEmitter::ForwardLabel Tail64 {};
   ARMEmitter::BackwardLabel Loop64 {};
-  lsr(ARMEmitter::Size::i64Bit, TMP4, TMP1, 6 - Shift);
+  lsr(ARMEmitter::Size::i64Bit, TMP4, LenReg, 6 - Shift);
   (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &Tail64);
 
   (void)Bind(&Loop64);
@@ -3509,7 +4147,7 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &Loop64);
 
   // Fast exit for exact 64-byte multiples (skip all tail checks without touching NZCV).
-  and_(ARMEmitter::Size::i64Bit, TMP4, TMP1, (64 / Size) - 1);
+  and_(ARMEmitter::Size::i64Bit, TMP4, LenReg, (64 / Size) - 1);
   (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &DoneInternal);
 
   (void)Bind(&Tail64);
@@ -3517,14 +4155,14 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   // Monotonic power-of-two tail decomposition for the remaining 0..(64 - Size) bytes.
   {
     ARMEmitter::ForwardLabel Skip32 {};
-    (void)tbz(TMP1, 5 - Shift, &Skip32);
+    (void)tbz(LenReg, 5 - Shift, &Skip32);
     Copy32();
     (void)Bind(&Skip32);
   }
 
   {
     ARMEmitter::ForwardLabel Skip16 {};
-    (void)tbz(TMP1, 4 - Shift, &Skip16);
+    (void)tbz(LenReg, 4 - Shift, &Skip16);
     if (IsBackwards) {
       ldr<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP3, -16);
       str<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP2, -16);
@@ -3537,7 +4175,7 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
 
   {
     ARMEmitter::ForwardLabel Skip8 {};
-    (void)tbz(TMP1, 3 - Shift, &Skip8);
+    (void)tbz(LenReg, 3 - Shift, &Skip8);
     if (IsBackwards) {
       ldr<ARMEmitter::IndexType::PRE>(TMP4, TMP3, -8);
       str<ARMEmitter::IndexType::PRE>(TMP4, TMP2, -8);
@@ -3553,7 +4191,7 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
 
   if (Size <= 4) {
     ARMEmitter::ForwardLabel Skip4 {};
-    (void)tbz(TMP1, 2 - Shift, &Skip4);
+    (void)tbz(LenReg, 2 - Shift, &Skip4);
     if (IsBackwards) {
       ldr<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -4);
       str<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -4);
@@ -3569,7 +4207,7 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
 
   if (Size <= 2) {
     ARMEmitter::ForwardLabel Skip2 {};
-    (void)tbz(TMP1, 1 - Shift, &Skip2);
+    (void)tbz(LenReg, 1 - Shift, &Skip2);
     if (IsBackwards) {
       ldrh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -2);
       strh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -2);
@@ -3585,7 +4223,7 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
 
   if (Size == 1) {
     ARMEmitter::ForwardLabel Skip1 {};
-    (void)tbz(TMP1, 0, &Skip1);
+    (void)tbz(LenReg, 0, &Skip1);
     if (IsBackwards) {
       ldrb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -1);
       strb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -1);
@@ -3599,7 +4237,7 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   if (!OutlineOverlap) {
     (void)b(&DoneInternal);
     (void)Bind(&InlineOverlapLabel);
-    EmitMemCpyOverlapBody(Size, Direction);
+    EmitMemCpyOverlapBody(IROp, Direction);
   }
 
   (void)Bind(&DoneInternal);
@@ -3615,21 +4253,15 @@ void Arm64JITCore::EmitMemCpyBackwardStub(const IR::IROp_Header* IROp, IR::Ref N
 }
 
 void Arm64JITCore::EmitMemCpyForwardOverlapStub(const IR::IROp_Header* IROp, IR::Ref Node) {
-  const auto Op = IROp->C<IR::IROp_MemCpy>();
-  EmitMemCpyOverlapBody(IR::OpSizeToSize(Op->Size), 1);
+  EmitMemCpyOverlapBody(IROp, 1);
 }
 
 void Arm64JITCore::EmitMemCpyBackwardOverlapStub(const IR::IROp_Header* IROp, IR::Ref Node) {
-  const auto Op = IROp->C<IR::IROp_MemCpy>();
-  EmitMemCpyOverlapBody(IR::OpSizeToSize(Op->Size), -1);
+  EmitMemCpyOverlapBody(IROp, -1);
 }
 
 DEF_OP(MemCpy) {
   const auto Op = IROp->C<IR::IROp_MemCpy>();
-
-  const auto MemRegDest = GetReg(Op->Dest);
-  const auto MemRegSrc = GetReg(Op->Src);
-  const auto Length = GetReg(Op->Length);
 
   uint64_t DirectionConstant;
   const bool DirectionIsInline = IsInlineConstant(Op->Direction, &DirectionConstant);
@@ -3646,15 +4278,6 @@ DEF_OP(MemCpy) {
   //   MemRegSrc is decremented (by size)
   //
   // Counter is decremented regardless.
-
-  mov(TMP1, Length.X());
-  mov(TMP2, MemRegDest.X());
-  mov(TMP3, MemRegSrc.X());
-
-  // TMP1 = Length
-  // TMP2 = Dest
-  // TMP3 = Src
-  // TMP4 = temp
 
   if (DirectionIsInline) {
     LOGMAN_THROW_A_FMT(DirectionConstant == 1 || DirectionConstant == -1, "unexpected direction");

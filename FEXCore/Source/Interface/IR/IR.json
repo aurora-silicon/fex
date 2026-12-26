@@ -824,7 +824,7 @@
         "Desc": ["Duplicates behaviour of x86 STOS repeat",
                  "Returns the final address that gets generated without the prefix appended."
                 ],
-        "Inline": ["", "", "Zero", "", "Any"],
+        "Inline": ["", "", "Zero", "Any", "Any"],
         "HasSideEffects": true,
         "CodeMayChange": true,
         "DestSize": "OpSize::i64Bit"
@@ -834,7 +834,7 @@
         "Desc": ["Duplicates behaviour of x86 MOVS repeat",
                  "Returns the final addresses after they have been incremented or decremented"
                 ],
-        "Inline": ["", "", "", "Any"],
+        "Inline": ["", "", "Any", "Any"],
         "HasSideEffects": true,
         "CodeMayChange": true,
         "DestSize": "OpSize::i64Bit"
@@ -844,7 +844,7 @@
         "Desc": ["Duplicates behaviour of x86 REPZ/REPNZ SCAS with non-zero initial Length.",
                  "Updates Addr and Length in place and returns the last loaded memory element in LastMem."
                 ],
-        "Inline": ["", "", "", "Any"],
+        "Inline": ["Zero", "", "", "Any"],
         "HasSideEffects": true,
         "ImplicitFlagClobber": true,
         "DestSize": "OpSize::i64Bit"
@@ -3445,7 +3445,7 @@
         "DestSize": "FEXCore::IR::OpSize::i128Bit",
         "TiedSource": 0
       },
-      "FPR = VSha256U1 FPR:$Src1, FPR:$Src2": {
+      "FPR = VSha256U1 FPR:$Src1, FPR:$Src2, FPR:$SrcPrev": {
         "Desc": ["Does vector scalar VSha256U1 instruction"],
         "DestSize": "FEXCore::IR::OpSize::i128Bit",
         "TiedSource": 0

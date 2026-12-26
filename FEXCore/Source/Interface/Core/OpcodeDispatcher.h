@@ -730,6 +730,7 @@ public:
 
   void ClearRegCacheDefReferences(Ref Node);
   Ref EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int DestXMM, bool IsVEX);
+  Ref EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int DestXMM);
 
   void VAESDecOp(OpcodeArgs);
   void VAESDecLastOp(OpcodeArgs);
@@ -1056,7 +1057,31 @@ public:
     return Pair;
   }
 
+  Ref UnwrapSHADataShuffle(Ref Src) {
+    if (!Src) {
+      return nullptr;
+    }
+    const auto* Hdr = GetOpHeader(WrapNode(Src));
+    if (Hdr->Op == OP_VTBL1 && Hdr->Size == OpSize::i128Bit) {
+      const auto* TblOp = Hdr->C<IR::IROp_VTBL1>();
+      const auto* IdxHdr = GetOpHeader(TblOp->VectorIndices);
+      if (IdxHdr->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+        const auto* ConstOp = IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>();
+        if (ConstOp->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD && ConstOp->Index == (0b00'01'10'11U * 16U)) {
+          Ref Inner = UnwrapNode(TblOp->VectorTable);
+          if (GetOpHeader(WrapNode(Inner))->Op != OP_LOADREGISTER) {
+            return Inner;
+          }
+        }
+      }
+    }
+    return nullptr;
+  }
+
   Ref SHADataShuffle(Ref Src) {
+    if (Ref Inner = UnwrapSHADataShuffle(Src)) {
+      return Inner;
+    }
     // SHA data shuffle matches PSHUFD shuffle where elements are inverted.
     // Because this shuffle mask gets reused multiple times per instruction, it's always a win to load the mask once and reuse it.
     const uint32_t Shuffle = 0b00'01'10'11;
