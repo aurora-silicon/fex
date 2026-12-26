@@ -151,9 +151,10 @@ void* MapLow32BitMemory(size_t Size, int Prot) {
 struct LoopBodyStats {
   size_t LoopInsns {};
   size_t LoopLoads {};
+  size_t LoopStores {};
 };
 
-// Finds the backward loop branch (e.g. `b.ne #-0x24`) and counts instructions & loads in the loop body.
+// Finds the backward loop branch (e.g. `b.ne #-0x24`) and counts instructions, loads, and stores in the loop body.
 LoopBodyStats MeasureLoopBody(const fextl::vector<fextl::string>& Lines) {
   for (size_t i = 0; i < Lines.size(); ++i) {
     const std::string_view Line = Lines[i];
@@ -185,10 +186,19 @@ LoopBodyStats MeasureLoopBody(const fextl::vector<fextl::string>& Lines) {
     Stats.LoopInsns = i - Start + 1;
     for (size_t j = Start; j <= i; ++j) {
       const std::string_view L = Lines[j];
-      if (L.find("ldr ") != std::string_view::npos || L.find("ldur ") != std::string_view::npos || L.find("ldrb ") != std::string_view::npos ||
-          L.find("ldrh ") != std::string_view::npos || L.find("ldrsb ") != std::string_view::npos || L.find("ldrsh ") != std::string_view::npos ||
-          L.find("ldrsw ") != std::string_view::npos || L.find("ldp ") != std::string_view::npos) {
+      if (L.find("ldp ") != std::string_view::npos) {
+        Stats.LoopLoads += 2;
+      } else if (L.find("ldr ") != std::string_view::npos || L.find("ldur ") != std::string_view::npos ||
+                 L.find("ldrb ") != std::string_view::npos || L.find("ldrh ") != std::string_view::npos ||
+                 L.find("ldrsb ") != std::string_view::npos || L.find("ldrsh ") != std::string_view::npos ||
+                 L.find("ldrsw ") != std::string_view::npos) {
         ++Stats.LoopLoads;
+      }
+      if (L.find("stp ") != std::string_view::npos) {
+        Stats.LoopStores += 2;
+      } else if (L.find("str ") != std::string_view::npos || L.find("stur ") != std::string_view::npos ||
+                 L.find("strb ") != std::string_view::npos || L.find("strh ") != std::string_view::npos) {
+        ++Stats.LoopStores;
       }
     }
     return Stats;
@@ -638,7 +648,8 @@ TEST_CASE("ReadOnlyLICM - 32-bit/WOW64 [abs32] .rdata load hoists across storing
 
 #ifdef VIXL_DISASSEMBLER
   const auto Stats = MeasureLoopBody(Env.Capture.Lines);
-  REQUIRE(Stats.LoopLoads == 1); // Only [edi + ecx*4]; both [abs32] .rdata loads hoisted!
+  REQUIRE(Stats.LoopStores >= 1);
+  REQUIRE(Stats.LoopLoads == Stats.LoopStores); // Only [edi + ecx*4] per iteration; both [abs32] .rdata loads hoisted!
 #endif
 
 #ifdef VIXL_SIMULATOR
@@ -683,7 +694,9 @@ TEST_CASE("ReadOnlyLICM - mprotect(RW) invalidates hoisted block and observes mu
   REQUIRE(FirstHostCode != 0);
   REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages.contains(Env.SyscallHandler.DataPage0));
 #ifdef VIXL_DISASSEMBLER
-  REQUIRE(MeasureLoopBody(Env.Capture.Lines).LoopLoads == 1);
+  const auto ROStats = MeasureLoopBody(Env.Capture.Lines);
+  REQUIRE(ROStats.LoopStores >= 1);
+  REQUIRE(ROStats.LoopLoads == ROStats.LoopStores);
 #endif
 #ifdef VIXL_SIMULATOR
   Env.RunGuest(0, Env.WorkAddr(0), Env.WorkAddr(256), Count);
@@ -709,7 +722,9 @@ TEST_CASE("ReadOnlyLICM - mprotect(RW) invalidates hoisted block and observes mu
   REQUIRE(Env.CompileAt(0) != 0);
   CHECK_FALSE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages.contains(Env.SyscallHandler.DataPage0));
 #ifdef VIXL_DISASSEMBLER
-  REQUIRE(MeasureLoopBody(Env.Capture.Lines).LoopLoads == 2);
+  const auto RWStats = MeasureLoopBody(Env.Capture.Lines);
+  REQUIRE(RWStats.LoopStores >= 1);
+  REQUIRE(RWStats.LoopLoads == 2 * RWStats.LoopStores);
 #endif
 #ifdef VIXL_SIMULATOR
   Env.RunGuest(0, Env.WorkAddr(0), Env.WorkAddr(256), Count);
@@ -756,7 +771,9 @@ TEST_CASE("ReadOnlyLICM - Page-straddling RO+RW load is never hoisted") {
   CHECK_FALSE(BlockInfo->CodePages.contains(Env.SyscallHandler.DataPage0));
   CHECK_FALSE(BlockInfo->CodePages.contains(Env.SyscallHandler.DataPage1));
 #ifdef VIXL_DISASSEMBLER
-  REQUIRE(MeasureLoopBody(Env.Capture.Lines).LoopLoads == 2); // Straddling load stays in loop!
+  const auto Stats = MeasureLoopBody(Env.Capture.Lines);
+  REQUIRE(Stats.LoopStores >= 1);
+  REQUIRE(Stats.LoopLoads == 2 * Stats.LoopStores); // Straddling load stays in loop!
 #endif
 #ifdef VIXL_SIMULATOR
   Env.RunGuest(0, Env.WorkAddr(0), Env.WorkAddr(256), Count);
