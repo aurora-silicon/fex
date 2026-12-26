@@ -122,6 +122,7 @@ private:
       SRALoad,
       EntrypointOffset,
       Constant,
+      VectorImm,
       NamedVectorConst,
       NamedVectorIndexedConst,
       LoadContext,
