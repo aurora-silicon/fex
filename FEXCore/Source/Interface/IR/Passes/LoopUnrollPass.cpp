@@ -164,7 +164,9 @@ namespace {
       RW.Read = FLAG_ZCV;
       RW.Write = FLAG_NZCV;
       break;
-    case OP_CMPPAIRZ: RW.Write = FLAG_Z; break;
+    case OP_CMPPAIRZ:
+      RW.Write = IROp->C<IROp_CmpPairZ>()->PreserveOtherFlags ? FLAG_Z : FLAG_NZCV;
+      break;
     case OP_CARRYINVERT:
       RW.Read = FLAG_C;
       RW.Write = FLAG_C;
@@ -251,8 +253,12 @@ namespace {
       case OP_RMIFNZCV:
       case OP_CARRYINVERT:
       case OP_ROTATEFLAGS:
-      case OP_CMPPAIRZ:
       case OP_INVALIDATEFLAGS: break;
+      case OP_CMPPAIRZ:
+        if (!IROp->C<IROp_CmpPairZ>()->PreserveOtherFlags) {
+          RW.Write |= FLAG_P | FLAG_A;
+        }
+        break;
       case OP_LOADNZCV: RW.Read |= FLAG_P | FLAG_A; break;
       case OP_CONDADDNZCV:
       case OP_CONDSUBNZCV:

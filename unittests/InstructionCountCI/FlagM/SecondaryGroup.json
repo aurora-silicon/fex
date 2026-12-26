@@ -693,8 +693,8 @@
         "cmp x20, x4",
         "ccmp x21, x5, #nzcv, eq",
         "rmif x0, #28, #NzCV",
-        "csel x4, x20, x4, ne",
-        "csel x5, x21, x5, ne"
+        "mov x5, x21",
+        "mov x4, x20"
       ]
     },
     "rdrand ax": {

@@ -62,6 +62,21 @@ public:
   }
 };
 
+void* AllocLow32(size_t Size) {
+  for (uint64_t Hint = 0x2000'0000ULL; Hint < 0x7000'0000ULL; Hint += 0x0100'0000ULL) {
+    void* Ptr = ::mmap(reinterpret_cast<void*>(Hint), Size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (Ptr == MAP_FAILED) {
+      continue;
+    }
+    const uint64_t Addr = reinterpret_cast<uint64_t>(Ptr);
+    if (Addr != 0 && Addr + Size <= 0xFFFF'0000ULL) {
+      return Ptr;
+    }
+    ::munmap(Ptr, Size);
+  }
+  return MAP_FAILED;
+}
+
 struct JITTestEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   DummySignalDelegator SignalDelegation;
@@ -70,19 +85,22 @@ struct JITTestEnv {
   FEXCore::Core::CPUState::gdt_segment GDT[32] {};
   void* CodeBuf {};
   DisasmCapture Capture;
+  bool Is64Bit {true};
   static constexpr size_t CodeBufSize = 4096;
 
-  explicit JITTestEnv(bool EnableL2Cache = false) {
+  explicit JITTestEnv(bool EnableL2Cache = false, bool EnableFlagM = true, bool EnableAPFLG = false, bool EnableAtomics = true,
+                      bool EnableVixlExec = false, bool Is64BitMode = true)
+    : Is64Bit(Is64BitMode) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
     FEXCore::Config::ReloadMetaLayer();
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, Is64Bit ? "1" : "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISASSEMBLE,
                          fextl::fmt::format("{}", static_cast<uint64_t>(FEXCore::Config::Disassemble::BLOCKS)));
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, EnableVixlExec ? "0" : "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
     if (EnableL2Cache) {
       FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLEL2CACHE, "0");
@@ -90,6 +108,9 @@ struct JITTestEnv {
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
+    HostFeatures.SupportsFlagM = EnableFlagM;
+    HostFeatures.SupportsAPFLG = EnableAPFLG;
+    HostFeatures.SupportsAtomics = EnableAtomics;
 
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
@@ -105,17 +126,22 @@ struct JITTestEnv {
     auto* CSGDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
     FEXCore::Core::CPUState::SetGDTBase(CSGDT, 0);
     FEXCore::Core::CPUState::SetGDTLimit(CSGDT, 0xF'FFFFU);
-    CSGDT->L = 1;
-    CSGDT->D = 0;
+    CSGDT->L = Is64Bit ? 1 : 0;
+    CSGDT->D = Is64Bit ? 0 : 1;
     Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(*CSGDT);
 
-    CodeBuf = FEXCore::Allocator::mmap(nullptr, CodeBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CodeBuf = Is64Bit ? FEXCore::Allocator::mmap(nullptr, CodeBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) :
+                        AllocLow32(CodeBufSize);
     REQUIRE(CodeBuf != MAP_FAILED);
   }
 
   ~JITTestEnv() {
     if (CodeBuf && CodeBuf != MAP_FAILED) {
-      FEXCore::Allocator::munmap(CodeBuf, CodeBufSize);
+      if (Is64Bit) {
+        FEXCore::Allocator::munmap(CodeBuf, CodeBufSize);
+      } else {
+        ::munmap(CodeBuf, CodeBufSize);
+      }
     }
     if (Thread) {
       CTX->DestroyThread(Thread);
@@ -373,6 +399,142 @@ TEST_CASE("ColdBranchStubs - Leaf-RET DAG, post-CALL return, and call-loop suspe
   }
 }
 
+TEST_CASE("CMPXCHG16B and CMPXCHG8B - dead flags, Z-only CmpPairZ, and contrasting live-flag preservation") {
+  RequireDisassembly();
+
+  SECTION("Dead-flag LOCK CMPXCHG16B eliminates CmpPairZ and both csels") {
+    for (const bool APFLG : {false, true}) {
+      JITTestEnv Env(false, /*EnableFlagM=*/true, /*EnableAPFLG=*/APFLG);
+      // lock cmpxchg16b [rdi]; xor r8d, r8d; ret
+      // (MSVC std::atomic<__m128i>::load() idiom: flags dead after cmpxchg16b)
+      const auto Lines = Env.CompileBytes({
+        0xF0, 0x48, 0x0F, 0xC7, 0x0F, // lock cmpxchg16b [rdi]
+        0x45, 0x31, 0xC0,             // xor r8d, r8d (clobbers all flags)
+        0xC3,                         // ret
+      });
+      CHECK(CountContaining(Lines, "caspal ") == 1);
+      CHECK(CountContaining(Lines, "mrs ") == 0);
+      CHECK(CountContaining(Lines, "msr nzcv") == 0);
+      CHECK(CountContaining(Lines, "rmif ") == 0);
+      CHECK(CountContaining(Lines, "ccmp ") == 0);
+      CHECK(CountContaining(Lines, "csel ") == 0);
+    }
+  }
+
+  SECTION("Live-ZF-only LOCK CMPXCHG16B drops mrs/rmif/msr NZCV and both csels under FlagM and APFLG") {
+    for (const bool APFLG : {false, true}) {
+      JITTestEnv Env(false, /*EnableFlagM=*/true, /*EnableAPFLG=*/APFLG);
+      // lock cmpxchg16b [rdi]; sete cl; xor r8d, r8d; ret
+      const auto Lines = Env.CompileBytes({
+        0xF0, 0x48, 0x0F, 0xC7, 0x0F, // lock cmpxchg16b [rdi]
+        0x0F, 0x94, 0xC1,             // sete cl (reads ZF only)
+        0x45, 0x31, 0xC0,             // xor r8d, r8d (kills all other flags)
+        0xC3,                         // ret
+      });
+      CHECK(CountContaining(Lines, "caspal ") == 1);
+      CHECK(CountContaining(Lines, "ccmp ") == 1);
+      CHECK(CountContaining(Lines, "mrs ") == 0);
+      CHECK(CountContaining(Lines, "msr nzcv") == 0);
+      CHECK(CountContaining(Lines, "rmif ") == 0);
+      CHECK(CountContaining(Lines, "csel ") == 0);
+    }
+  }
+
+  SECTION("Contrasting workload: live CF or APFLG PF after LOCK CMPXCHG16B preserves NZCV") {
+    // Live CF (setc dl) must preserve NZCV under both FlagM and APFLG.
+    for (const bool APFLG : {false, true}) {
+      JITTestEnv Env(false, /*EnableFlagM=*/true, /*EnableAPFLG=*/APFLG);
+      // lock cmpxchg16b [rdi]; setz cl; setc dl; xor r8d, r8d; ret
+      const auto Lines = Env.CompileBytes({
+        0xF0, 0x48, 0x0F, 0xC7, 0x0F, // lock cmpxchg16b [rdi]
+        0x0F, 0x94, 0xC1,             // sete cl
+        0x0F, 0x92, 0xC2,             // setc dl (reads CF!)
+        0x45, 0x31, 0xC0,             // xor r8d, r8d
+        0xC3,                         // ret
+      });
+      CHECK(CountContaining(Lines, "caspal ") == 1);
+      CHECK(CountContaining(Lines, "mrs ") >= 1);
+      if (APFLG) {
+        CHECK(CountContaining(Lines, "msr nzcv") >= 1);
+      } else {
+        CHECK(CountContaining(Lines, "rmif ") >= 1);
+      }
+      CHECK(CountContaining(Lines, "csel ") == 0);
+    }
+
+    // Live PF (setp dl): under APFLG, PF lives in NZCV[26], so mrs+msr MUST remain;
+    // without APFLG, PF lives in a separate GPR so mrs+rmif can be skipped.
+    for (const bool APFLG : {false, true}) {
+      JITTestEnv Env(false, /*EnableFlagM=*/true, /*EnableAPFLG=*/APFLG);
+      // lock cmpxchg16b [rdi]; setz cl; setp dl; xor r8d, r8d; ret
+      const auto Lines = Env.CompileBytes({
+        0xF0, 0x48, 0x0F, 0xC7, 0x0F, // lock cmpxchg16b [rdi]
+        0x0F, 0x94, 0xC1,             // sete cl
+        0x0F, 0x9A, 0xC2,             // setp dl (reads PF!)
+        0x45, 0x31, 0xC0,             // xor r8d, r8d
+        0xC3,                         // ret
+      });
+      CHECK(CountContaining(Lines, "caspal ") == 1);
+      CHECK(CountContaining(Lines, "ccmp ") == 1);
+      if (APFLG) {
+        CHECK(CountContaining(Lines, "mrs ") >= 1);
+        CHECK(CountContaining(Lines, "msr nzcv") >= 1);
+      } else {
+        CHECK(CountContaining(Lines, "mrs ") == 0);
+        CHECK(CountContaining(Lines, "rmif ") == 0);
+      }
+    }
+  }
+
+  SECTION("Contrasting workload: 64-bit guest CMPXCHG8B retains both csels while dropping mrs/rmif when other flags die") {
+    JITTestEnv Env(false, /*EnableFlagM=*/true, /*EnableAPFLG=*/false);
+    // cmpxchg8b [rdi]; xor r8d, r8d; ret
+    const auto Lines = Env.CompileBytes({
+      0x0F, 0xC7, 0x0F, // cmpxchg8b [rdi]
+      0x45, 0x31, 0xC0, // xor r8d, r8d
+      0xC3,             // ret
+    });
+    CHECK(CountContaining(Lines, "caspal ") == 1);
+    CHECK(CountContaining(Lines, "ccmp ") == 1);
+    CHECK(CountContaining(Lines, "csel ") == 2);
+    CHECK(CountContaining(Lines, "mrs ") == 0);
+    CHECK(CountContaining(Lines, "rmif ") == 0);
+  }
+
+  SECTION("32-bit guest CMPXCHG8B drops csels and tightens CmpPairZ under FlagM and APFLG") {
+    for (const bool APFLG : {false, true}) {
+      JITTestEnv Env(false, /*EnableFlagM=*/true, /*EnableAPFLG=*/APFLG, /*EnableAtomics=*/true, /*EnableVixlExec=*/false,
+                     /*Is64BitMode=*/false);
+      // Dead flags: lock cmpxchg8b [edi]; xor esi, esi; ret
+      const auto DeadLines = Env.CompileBytes({
+        0xF0, 0x0F, 0xC7, 0x0F, // lock cmpxchg8b [edi]
+        0x31, 0xF6,             // xor esi, esi
+        0xC3,                   // ret
+      });
+      CHECK(CountContaining(DeadLines, "caspal ") == 1);
+      CHECK(CountContaining(DeadLines, "mrs ") == 0);
+      CHECK(CountContaining(DeadLines, "msr nzcv") == 0);
+      CHECK(CountContaining(DeadLines, "rmif ") == 0);
+      CHECK(CountContaining(DeadLines, "ccmp ") == 0);
+      CHECK(CountContaining(DeadLines, "csel ") == 0);
+
+      // Live ZF only: lock cmpxchg8b [edi]; sete bl; xor esi, esi; ret
+      const auto ZOnlyLines = Env.CompileBytes({
+        0xF0, 0x0F, 0xC7, 0x0F, // lock cmpxchg8b [edi]
+        0x0F, 0x94, 0xC3,       // sete bl
+        0x31, 0xF6,             // xor esi, esi
+        0xC3,                   // ret
+      });
+      CHECK(CountContaining(ZOnlyLines, "caspal ") == 1);
+      CHECK(CountContaining(ZOnlyLines, "ccmp ") == 1);
+      CHECK(CountContaining(ZOnlyLines, "mrs ") == 0);
+      CHECK(CountContaining(ZOnlyLines, "msr nzcv") == 0);
+      CHECK(CountContaining(ZOnlyLines, "rmif ") == 0);
+      CHECK(CountContaining(ZOnlyLines, "csel ") == 0);
+    }
+  }
+}
+
 TEST_CASE("ColdBranchStubs - RestoreRIPFromHostPC returns Frame->State.rip for Dispatcher addresses") {
   JITTestEnv Env;
   // Compile a block; BlockStartBitmap automatically maps HostPC -> JITCodeHeader without
@@ -519,5 +681,252 @@ TEST_CASE("ColdBranchStubs - Dispatcher lockless L2->L1 fill uses empty-way-firs
   CHECK(Set->Ways[1].HostCode == Sentinels[2]);
 
   munmap(SentinelBuf, SentinelBufSize);
+}
+
+TEST_CASE("CMPXCHG16B and CMPXCHG8B - VIXL execution verifies registers, memory, and preserved flags (LSE and LL/SC, 64-bit and 32-bit)") {
+  SECTION("64-bit guest CMPXCHG16B and CMPXCHG8B across FlagM/non-FlagM and LSE/LL-SC") {
+    constexpr uint64_t SentinelStopRIP = 0x0000'DEAD'BEEF'0000ULL;
+
+    for (const bool EnableAtomics : {true, false}) {
+      for (const bool EnableFlagM : {true, false}) {
+        JITTestEnv Env(false, /*EnableFlagM=*/EnableFlagM, /*EnableAPFLG=*/false, /*EnableAtomics=*/EnableAtomics, /*EnableVixlExec=*/true);
+        void* OwnedCallRetStack = nullptr;
+        if (!Env.Thread->CallRetStackBase) {
+          OwnedCallRetStack = FEXCore::Allocator::mmap(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE,
+                                                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+          REQUIRE(OwnedCallRetStack != MAP_FAILED);
+          Env.Thread->CallRetStackBase = OwnedCallRetStack;
+        }
+        const auto SigCfg = Env.Impl()->Dispatcher->MakeSignalDelegatorConfig();
+        Env.Thread->LookupCache->AddBlockMapping(Env.Thread, SentinelStopRIP, {},
+                                                 reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+
+        alignas(16) uint64_t StackBuf[64] {};
+        alignas(16) uint64_t TargetMem[2] {};
+
+        auto RunBlock = [&](std::initializer_list<uint8_t> Code, uint64_t InRAX, uint64_t InRDX, uint64_t InRBX, uint64_t InRCX,
+                            uint64_t MemLo, uint64_t MemHi) {
+          TargetMem[0] = MemLo;
+          TargetMem[1] = MemHi;
+          Env.CompileBytes(Code);
+
+          auto* Frame = Env.Thread->CurrentFrame;
+          std::memset(Frame->State.gregs, 0, sizeof(Frame->State.gregs));
+          std::memset(Frame->State.flags, 0, sizeof(Frame->State.flags));
+          StackBuf[32] = SentinelStopRIP;
+          Frame->State.callret_sp =
+            reinterpret_cast<uint64_t>(Env.Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
+          Frame->State.gregs[FEXCore::X86State::REG_RSP] = reinterpret_cast<uint64_t>(&StackBuf[32]);
+          Frame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(TargetMem);
+          Frame->State.gregs[FEXCore::X86State::REG_RAX] = InRAX;
+          Frame->State.gregs[FEXCore::X86State::REG_RDX] = InRDX;
+          Frame->State.gregs[FEXCore::X86State::REG_RBX] = InRBX;
+          Frame->State.gregs[FEXCore::X86State::REG_RCX] = InRCX;
+          Frame->State.rip = reinterpret_cast<uint64_t>(Env.CodeBuf);
+          Env.CTX->ExecuteThread(Env.Thread);
+        };
+
+        // 1. Dead-flag LOCK CMPXCHG16B (128-bit atomic load / CAS with dead flags): match, lo-mismatch, hi-mismatch.
+        const std::initializer_list<uint8_t> DeadFlag16B = {
+          0xF0, 0x48, 0x0F, 0xC7, 0x0F, // lock cmpxchg16b [rdi]
+          0x45, 0x31, 0xC0,             // xor r8d, r8d
+          0xC3,                         // ret
+        };
+        RunBlock(DeadFlag16B, 0x1111'2222'3333'4444ULL, 0x5555'6666'7777'8888ULL, 0xAAAA'BBBB'CCCC'DDDDULL, 0xEEEE'FFFF'0000'1111ULL,
+                 0x1111'2222'3333'4444ULL, 0x5555'6666'7777'8888ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x1111'2222'3333'4444ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x5555'6666'7777'8888ULL);
+        CHECK(TargetMem[0] == 0xAAAA'BBBB'CCCC'DDDDULL);
+        CHECK(TargetMem[1] == 0xEEEE'FFFF'0000'1111ULL);
+
+        RunBlock(DeadFlag16B, 0x1111'2222'3333'4445ULL, 0x5555'6666'7777'8888ULL, 0xAAAA'BBBB'CCCC'DDDDULL, 0xEEEE'FFFF'0000'1111ULL,
+                 0x1111'2222'3333'4444ULL, 0x5555'6666'7777'8888ULL); // lo mismatch
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x1111'2222'3333'4444ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x5555'6666'7777'8888ULL);
+        CHECK(TargetMem[0] == 0x1111'2222'3333'4444ULL);
+        CHECK(TargetMem[1] == 0x5555'6666'7777'8888ULL);
+
+        RunBlock(DeadFlag16B, 0x1111'2222'3333'4444ULL, 0x5555'6666'7777'8889ULL, 0xAAAA'BBBB'CCCC'DDDDULL, 0xEEEE'FFFF'0000'1111ULL,
+                 0x1111'2222'3333'4444ULL, 0x5555'6666'7777'8888ULL); // hi mismatch
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x1111'2222'3333'4444ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x5555'6666'7777'8888ULL);
+        CHECK(TargetMem[0] == 0x1111'2222'3333'4444ULL);
+        CHECK(TargetMem[1] == 0x5555'6666'7777'8888ULL);
+
+        // 2. Live-ZF-only LOCK CMPXCHG16B: sets R9B = ZF (match=1, lo-mismatch=0, hi-mismatch=0).
+        const std::initializer_list<uint8_t> LiveZOnly16B = {
+          0xF0, 0x48, 0x0F, 0xC7, 0x0F, // lock cmpxchg16b [rdi]
+          0x41, 0x0F, 0x94, 0xC1,       // sete r9b
+          0x45, 0x31, 0xC0,             // xor r8d, r8d
+          0xC3,                         // ret
+        };
+        RunBlock(LiveZOnly16B, 0x10, 0x20, 0x30, 0x40, 0x10, 0x20);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R9] == 1);
+        CHECK(TargetMem[0] == 0x30);
+        CHECK(TargetMem[1] == 0x40);
+
+        RunBlock(LiveZOnly16B, 0x10, 0x21, 0x30, 0x40, 0x10, 0x20); // hi mismatch only
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R9] == 0);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x10);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x20);
+        CHECK(TargetMem[0] == 0x10);
+        CHECK(TargetMem[1] == 0x20);
+
+        RunBlock(LiveZOnly16B, 0x11, 0x20, 0x30, 0x40, 0x10, 0x20); // lo mismatch only
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R9] == 0);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x10);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x20);
+
+        // 3. Live CF preserved across LOCK CMPXCHG16B (stc; lock cmpxchg16b [rdi]; sete r9b; setc r10b; xor r8d, r8d; ret).
+        const std::initializer_list<uint8_t> LiveCF16B = {
+          0xF9,                         // stc (CF=1)
+          0xF0, 0x48, 0x0F, 0xC7, 0x0F, // lock cmpxchg16b [rdi]
+          0x41, 0x0F, 0x94, 0xC1,       // sete r9b
+          0x41, 0x0F, 0x92, 0xC2,       // setc r10b
+          0x45, 0x31, 0xC0,             // xor r8d, r8d
+          0xC3,                         // ret
+        };
+        RunBlock(LiveCF16B, 0x10, 0x20, 0x30, 0x40, 0x10, 0x20);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R9] == 1);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R10] == 1);
+        RunBlock(LiveCF16B, 0x11, 0x20, 0x30, 0x40, 0x10, 0x20);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R9] == 0);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R10] == 1);
+
+        // 4. 64-bit guest executing 32-bit CMPXCHG8B: match MUST preserve RAX/RDX[63:32]; mismatch MUST zero-extend.
+        const std::initializer_list<uint8_t> Cmpxchg8B64 = {
+          0x0F, 0xC7, 0x0F, // cmpxchg8b [rdi]
+          0x45, 0x31, 0xC0, // xor r8d, r8d
+          0xC3,             // ret
+        };
+        const uint64_t Packed8B = (0x2222'3333ULL << 32) | 0x1111'0000ULL;
+        RunBlock(Cmpxchg8B64, 0xDEAD'BEEF'1111'0000ULL, 0xCAFE'BABE'2222'3333ULL, 0x4444'5555ULL, 0x6666'7777ULL, Packed8B, 0);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0xDEAD'BEEF'1111'0000ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0xCAFE'BABE'2222'3333ULL);
+        CHECK(TargetMem[0] == ((0x6666'7777ULL << 32) | 0x4444'5555ULL));
+
+        RunBlock(Cmpxchg8B64, 0xDEAD'BEEF'9999'9999ULL, 0xCAFE'BABE'2222'3333ULL, 0x4444'5555ULL, 0x6666'7777ULL, Packed8B, 0);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x0000'0000'1111'0000ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x0000'0000'2222'3333ULL);
+        CHECK(TargetMem[0] == Packed8B);
+
+        if (OwnedCallRetStack && OwnedCallRetStack != MAP_FAILED) {
+          FEXCore::Allocator::munmap(OwnedCallRetStack, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+        }
+      }
+    }
+  }
+
+  SECTION("32-bit guest CMPXCHG8B across FlagM/non-FlagM and LSE/LL-SC") {
+    constexpr uint32_t SentinelStopEIP = 0x00FE'E000U;
+
+    for (const bool EnableAtomics : {true, false}) {
+      for (const bool EnableFlagM : {true, false}) {
+        JITTestEnv Env(false, /*EnableFlagM=*/EnableFlagM, /*EnableAPFLG=*/false, /*EnableAtomics=*/EnableAtomics,
+                       /*EnableVixlExec=*/true, /*Is64BitMode=*/false);
+        void* OwnedCallRetStack = nullptr;
+        if (!Env.Thread->CallRetStackBase) {
+          OwnedCallRetStack = FEXCore::Allocator::mmap(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE,
+                                                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+          REQUIRE(OwnedCallRetStack != MAP_FAILED);
+          Env.Thread->CallRetStackBase = OwnedCallRetStack;
+        }
+        const auto SigCfg = Env.Impl()->Dispatcher->MakeSignalDelegatorConfig();
+        Env.Thread->LookupCache->AddBlockMapping(Env.Thread, SentinelStopEIP, {},
+                                                 reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+
+        void* LowData = AllocLow32(4096);
+        REQUIRE(LowData != MAP_FAILED);
+        auto* StackBuf32 = reinterpret_cast<uint32_t*>(LowData);
+        auto* TargetMem64 = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(LowData) + 512);
+
+        auto RunBlock32 = [&](std::initializer_list<uint8_t> Code, uint32_t InEAX, uint32_t InEDX, uint32_t InEBX, uint32_t InECX,
+                              uint64_t MemVal) {
+          *TargetMem64 = MemVal;
+          Env.CompileBytes(Code);
+
+          auto* Frame = Env.Thread->CurrentFrame;
+          std::memset(Frame->State.gregs, 0, sizeof(Frame->State.gregs));
+          std::memset(Frame->State.flags, 0, sizeof(Frame->State.flags));
+          StackBuf32[32] = SentinelStopEIP;
+          Frame->State.callret_sp =
+            reinterpret_cast<uint64_t>(Env.Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
+          Frame->State.gregs[FEXCore::X86State::REG_RSP] = reinterpret_cast<uint64_t>(&StackBuf32[32]);
+          Frame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(TargetMem64);
+          Frame->State.gregs[FEXCore::X86State::REG_RAX] = InEAX;
+          Frame->State.gregs[FEXCore::X86State::REG_RDX] = InEDX;
+          Frame->State.gregs[FEXCore::X86State::REG_RBX] = InEBX;
+          Frame->State.gregs[FEXCore::X86State::REG_RCX] = InECX;
+          Frame->State.rip = reinterpret_cast<uint64_t>(Env.CodeBuf);
+          Env.CTX->ExecuteThread(Env.Thread);
+        };
+
+        const uint64_t InitVal = (0x5566'7788ULL << 32) | 0x1122'3344ULL;
+        const uint64_t NewVal = (0xCCDD'EEFFULL << 32) | 0x8899'AABBULL;
+
+        // 1. Dead-flag 32-bit LOCK CMPXCHG8B: match, lo-mismatch, hi-mismatch.
+        const std::initializer_list<uint8_t> DeadFlag8B32 = {
+          0xF0, 0x0F, 0xC7, 0x0F, // lock cmpxchg8b [edi]
+          0x31, 0xF6,             // xor esi, esi
+          0xC3,                   // ret
+        };
+        RunBlock32(DeadFlag8B32, 0x1122'3344U, 0x5566'7788U, 0x8899'AABBU, 0xCCDD'EEFFU, InitVal);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x1122'3344ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x5566'7788ULL);
+        CHECK(*TargetMem64 == NewVal);
+
+        RunBlock32(DeadFlag8B32, 0x1122'3345U, 0x5566'7788U, 0x8899'AABBU, 0xCCDD'EEFFU, InitVal); // lo mismatch
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x1122'3344ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x5566'7788ULL);
+        CHECK(*TargetMem64 == InitVal);
+
+        RunBlock32(DeadFlag8B32, 0x1122'3344U, 0x5566'7789U, 0x8899'AABBU, 0xCCDD'EEFFU, InitVal); // hi mismatch
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x1122'3344ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x5566'7788ULL);
+        CHECK(*TargetMem64 == InitVal);
+
+        // 2. Live-ZF-only 32-bit LOCK CMPXCHG8B: sets BL = ZF (match=1, lo-mismatch=0, hi-mismatch=0).
+        const std::initializer_list<uint8_t> LiveZOnly8B32 = {
+          0xF0, 0x0F, 0xC7, 0x0F, // lock cmpxchg8b [edi]
+          0x0F, 0x94, 0xC3,       // sete bl
+          0x31, 0xF6,             // xor esi, esi
+          0xC3,                   // ret
+        };
+        RunBlock32(LiveZOnly8B32, 0x1122'3344U, 0x5566'7788U, 0x8899'AABBU, 0xCCDD'EEFFU, InitVal);
+        CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RBX] & 0xFFU) == 1U);
+        CHECK(*TargetMem64 == NewVal);
+
+        RunBlock32(LiveZOnly8B32, 0x1122'3345U, 0x5566'7788U, 0x8899'AABBU, 0xCCDD'EEFFU, InitVal); // lo mismatch
+        CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RBX] & 0xFFU) == 0U);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x1122'3344ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x5566'7788ULL);
+
+        RunBlock32(LiveZOnly8B32, 0x1122'3344U, 0x5566'7789U, 0x8899'AABBU, 0xCCDD'EEFFU, InitVal); // hi mismatch
+        CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RBX] & 0xFFU) == 0U);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x1122'3344ULL);
+        CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDX] == 0x5566'7788ULL);
+
+        // 3. Live CF preserved across 32-bit LOCK CMPXCHG8B.
+        const std::initializer_list<uint8_t> LiveCF8B32 = {
+          0xF9,                   // stc (CF=1)
+          0xF0, 0x0F, 0xC7, 0x0F, // lock cmpxchg8b [edi]
+          0x0F, 0x94, 0xC3,       // sete bl
+          0x0F, 0x92, 0xC7,       // setc bh
+          0x31, 0xF6,             // xor esi, esi
+          0xC3,                   // ret
+        };
+        RunBlock32(LiveCF8B32, 0x1122'3344U, 0x5566'7788U, 0x8899'AABBU, 0xCCDD'EEFFU, InitVal);
+        CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RBX] & 0xFFFFU) == 0x0101U);
+
+        RunBlock32(LiveCF8B32, 0x1122'3345U, 0x5566'7788U, 0x8899'AABBU, 0xCCDD'EEFFU, InitVal);
+        CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RBX] & 0xFFFFU) == 0x0100U);
+
+        ::munmap(LowData, 4096);
+        if (OwnedCallRetStack && OwnedCallRetStack != MAP_FAILED) {
+          FEXCore::Allocator::munmap(OwnedCallRetStack, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+        }
+      }
+    }
+  }
 }
 #endif

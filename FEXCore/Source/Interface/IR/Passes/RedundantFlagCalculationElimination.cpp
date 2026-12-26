@@ -583,11 +583,7 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
       .CanEliminate = true,
     });
 
-  case OP_CMPPAIRZ:
-    return FlagInfo::Pack({
-      .Write = FLAG_Z,
-      .CanEliminate = true,
-    });
+  case OP_CMPPAIRZ: return FlagInfo::Pack({.Special = true});
 
   case OP_CARRYINVERT:
     return FlagInfo::Pack({
@@ -1044,9 +1040,16 @@ FlagInfo DeadFlagCalculationEliminination::ClassifyAPFLG(IROp_Header* IROp, Flag
   case OP_RMIFNZCV:
   case OP_CARRYINVERT:
   case OP_ROTATEFLAGS:
-  case OP_CMPPAIRZ:
-    // RMIF/CFINV keep bits 26/27; CmpPairZ restores them.
+    // RMIF/CFINV/ROTATEFLAGS keep bits 26/27.
     return Info;
+
+  case OP_CMPPAIRZ:
+    // When PreserveOtherFlags is set, CmpPairZ restores NZCV including APFLG bits 26/27.
+    if (IROp->C<IR::IROp_CmpPairZ>()->PreserveOtherFlags) {
+      return Info;
+    }
+    Write |= FLAG_P | FLAG_A;
+    break;
 
   case OP_LOADNZCV: Read |= FLAG_P | FLAG_A; break;
 
@@ -1122,6 +1125,14 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
     return FlagInfo::Pack({
       .Read = FlagsForCondClassType(Op->Cond),
       .Write = FLAG_NZCV,
+      .CanEliminate = true,
+    });
+  }
+
+  case OP_CMPPAIRZ: {
+    const auto* Op = IROp->C<IR::IROp_CmpPairZ>();
+    return FlagInfo::Pack({
+      .Write = Op->PreserveOtherFlags ? FLAG_Z : FLAG_NZCV,
       .CanEliminate = true,
     });
   }
@@ -4732,6 +4743,13 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         // iteration.
         if (IROp->Op == OP_TESTNZ && IROp->Size < OpSize::i32Bit && !(FlagsRead & (FLAG_N | FLAG_C)) && !kDryRun) {
           IROp->Op = OP_TESTZ;
+        }
+
+        if (IROp->Op == OP_CMPPAIRZ && !Eliminated && !kDryRun) {
+          constexpr uint32_t OtherHostFlags = (FLAG_N | FLAG_C | FLAG_V) | (kAPFLG ? (FLAG_P | FLAG_A) : 0);
+          if ((PreFlagsRead & OtherHostFlags) == 0) {
+            IROp->CW<IR::IROp_CmpPairZ>()->PreserveOtherFlags = false;
+          }
         }
 
         if constexpr (!kDryRun) {

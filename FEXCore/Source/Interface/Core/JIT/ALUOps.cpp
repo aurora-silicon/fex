@@ -353,6 +353,13 @@ DEF_OP(CmpPairZ) {
   auto Op = IROp->C<IR::IROp_CmpPairZ>();
   const auto EmitSize = ConvertSize(IROp);
 
+  if (!Op->PreserveOtherFlags) {
+    // Only Z is live afterwards; skip saving/restoring N/C/V (and APFLG P/A).
+    cmp(EmitSize, GetReg(Op->Src1Lo), GetReg(Op->Src2Lo));
+    ccmp(EmitSize, GetReg(Op->Src1Hi), GetReg(Op->Src2Hi), ARMEmitter::StatusFlags::None, ARMEmitter::Condition::CC_EQ);
+    return;
+  }
+
   // Save NZCV
   mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
 

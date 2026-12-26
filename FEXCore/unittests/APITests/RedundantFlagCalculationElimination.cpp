@@ -1534,3 +1534,107 @@ TEST_CASE("RFCE - a check of the guest code reads all flags") {
     CHECK(AF == Expected);
   }
 }
+
+TEST_CASE("RFCE - CmpPairZ dead elimination and PreserveOtherFlags tightening (FlagM and APFLG)") {
+  enum class LiveAfterKind {
+    None,     // All flags dead after CmpPairZ
+    OnlyZ,    // Only ZF live (e.g. sete/je followed by flag overwrite)
+    ZAndC,    // ZF and CF live (e.g. jbe or setc)
+    ZAndN,    // ZF and SF/N live
+    ZAndV,    // ZF and OF/V live
+    ZAndPF,   // ZF and PF live (must preserve under APFLG, can drop under non-APFLG)
+    ZAndAF,   // ZF and AF live (must preserve under APFLG, can drop under non-APFLG)
+    BlockEnd, // ExitFunction reads all flags
+  };
+
+  auto RunCase = [](bool APFLG, LiveAfterKind Kind) -> std::pair<bool, bool> {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x70000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    Ref R2 = IREmit._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
+    Ref R3 = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+    IREmit._CmpPairZ(OpSize::i64Bit, R0, R1, R2, R3, true);
+
+    auto EmitKeepGPR = [&](Ref Val) {
+      Ref Store = IREmit._StoreRegister(Val, OpSize::i64Bit);
+      Store->Reg = PhysicalRegister(RegClass::GPRFixed, 4).Raw;
+    };
+
+    if (Kind != LiveAfterKind::None && Kind != LiveAfterKind::BlockEnd) {
+      EmitKeepGPR(IREmit._NZCVSelect(OpSize::i64Bit, CondClass::EQ, R0, R1));
+    }
+
+    switch (Kind) {
+    case LiveAfterKind::None:
+    case LiveAfterKind::OnlyZ: break;
+    case LiveAfterKind::ZAndC: EmitKeepGPR(IREmit._NZCVSelect(OpSize::i64Bit, CondClass::ULT, R0, R1)); break;
+    case LiveAfterKind::ZAndN: EmitKeepGPR(IREmit._NZCVSelect(OpSize::i64Bit, CondClass::MI, R0, R1)); break;
+    case LiveAfterKind::ZAndV: EmitKeepGPR(IREmit._NZCVSelect(OpSize::i64Bit, CondClass::VS, R0, R1)); break;
+    case LiveAfterKind::ZAndPF: {
+      if (APFLG) {
+        Ref NZCV = IREmit._LoadNZCV();
+        EmitKeepGPR(IREmit._Bfe(OpSize::i32Bit, 1, 26, NZCV));
+      } else {
+        EmitKeepGPR(IREmit._LoadPF(OpSize::i64Bit));
+      }
+      break;
+    }
+    case LiveAfterKind::ZAndAF: {
+      if (APFLG) {
+        Ref NZCV = IREmit._LoadNZCV();
+        EmitKeepGPR(IREmit._Bfe(OpSize::i32Bit, 1, 27, NZCV));
+      } else {
+        EmitKeepGPR(IREmit._LoadAF(OpSize::i64Bit));
+      }
+      break;
+    }
+    case LiveAfterKind::BlockEnd: break;
+    }
+
+    if (Kind != LiveAfterKind::BlockEnd) {
+      IREmit._InvalidateFlags(~0U);
+    }
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(),
+                         IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(APFLG)->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasCmpPairZ = false;
+    bool PreserveOtherFlags = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      if (IROp->Op == OP_CMPPAIRZ) {
+        HasCmpPairZ = true;
+        PreserveOtherFlags = IROp->C<IROp_CmpPairZ>()->PreserveOtherFlags;
+      }
+    }
+    return {HasCmpPairZ, PreserveOtherFlags};
+  };
+
+  for (const bool APFLG : {false, true}) {
+    // All flags dead -> CmpPairZ eliminated completely.
+    CHECK(RunCase(APFLG, LiveAfterKind::None) == std::pair {false, false});
+
+    // Only Z live -> CmpPairZ kept, PreserveOtherFlags cleared (cmp+ccmp only, no mrs/rmif/msr).
+    CHECK(RunCase(APFLG, LiveAfterKind::OnlyZ) == std::pair {true, false});
+
+    // Any of C/N/V live or block exit -> PreserveOtherFlags MUST stay true.
+    CHECK(RunCase(APFLG, LiveAfterKind::ZAndC) == std::pair {true, true});
+    CHECK(RunCase(APFLG, LiveAfterKind::ZAndN) == std::pair {true, true});
+    CHECK(RunCase(APFLG, LiveAfterKind::ZAndV) == std::pair {true, true});
+    CHECK(RunCase(APFLG, LiveAfterKind::BlockEnd) == std::pair {true, true});
+
+    // PF/AF live: under APFLG bits 26/27 live in NZCV so PreserveOtherFlags MUST stay true;
+    // without APFLG PF/AF live in separate GPRs so cmp+ccmp does not clobber them.
+    CHECK(RunCase(APFLG, LiveAfterKind::ZAndPF) == std::pair {true, APFLG});
+    CHECK(RunCase(APFLG, LiveAfterKind::ZAndAF) == std::pair {true, APFLG});
+  }
+}
