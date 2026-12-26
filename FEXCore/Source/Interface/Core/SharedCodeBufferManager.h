@@ -22,6 +22,7 @@ $end_info$
 
 namespace FEXCore {
 struct GuestToHostMap;
+struct HotSMCMutationTracker;
 }
 
 namespace FEXCore::CPU {
@@ -124,7 +125,7 @@ struct CodeBuffer {
   // Set once the move to the next generation has been asked for, see SharedCodeBufferManager::RequestNextIfNearlyFull.
   std::atomic<bool> NearlyFull {};
 
-  CodeBuffer(size_t Size, bool ShouldBeNamed);
+  CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMCMutationTracker> HotSMC = nullptr);
   CodeBuffer(const CodeBuffer&) = delete;
   CodeBuffer& operator=(const CodeBuffer&) = delete;
   CodeBuffer(CodeBuffer&& oth) = delete;
@@ -257,7 +258,11 @@ public:
   static CodeBufferSizeLimits ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint64_t ConfiguredMax, size_t DefaultInitial, size_t GuardSize);
 
   SharedCodeBufferManager();
-  virtual ~SharedCodeBufferManager() = default;
+  virtual ~SharedCodeBufferManager();
+
+  HotSMCMutationTracker* GetHotSMCTracker() const {
+    return HotSMCTracker.get();
+  }
 
   size_t GetInitialCodeBufferSize() const {
     return InitialCodeSize;
@@ -315,6 +320,11 @@ public:
 #endif
 
 private:
+  // Process-wide hot-mutated inline-SMC tracker shared across all CodeBuffer generations so
+  // graduated RIPs persist across CodeBuffer turnovers. Declared before Latest/Next/Replaced so
+  // it outlives every generation's GuestToHostMap.
+  fextl::shared_ptr<HotSMCMutationTracker> HotSMCTracker;
+
   mutable FEXCore::ForkableUniqueMutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
   // See PrepareNextCodeBuffer

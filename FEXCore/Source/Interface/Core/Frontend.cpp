@@ -408,6 +408,7 @@ void Decoder::DecodeModRM_16(X86Tables::DecodedOperand* Operand, X86Tables::ModR
   Operand->Data.SIB.Scale = 1;
   Operand->Data.SIB.Offset = Literal;
   Operand->Data.SIB.PatchableDisp = false;
+  Operand->Data.SIB.LiveSMCDispWidth = 0;
 
   // Only called when ModRM.mod != 0b11
   struct Encodings {
@@ -484,6 +485,7 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
     Operand->Type = DecodedOperand::OpType::SIB;
     Operand->Data.SIB.Scale = 1 << SIB.scale;
     Operand->Data.SIB.PatchableDisp = false;
+    Operand->Data.SIB.LiveSMCDispWidth = 0;
 
     // The invalid encoding types are described at Table 1-12. "promoted nsigned is always non-zero"
     {
@@ -528,6 +530,7 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
       Operand->Type = IsRelocation ? DecodedOperand::OpType::RIPRelativeRelocation : DecodedOperand::OpType::RIPRelative;
       Operand->Data.RIPLiteral.Value = Literal;
       Operand->Data.RIPLiteral.PatchableDisp = false;
+      Operand->Data.RIPLiteral.LiveSMCDispWidth = 0;
     } else {
       // Register-direct addressing
       const uint8_t BaseREX = (DecodeInst->Flags & DecodeFlags::FLAG_REX_XGPR_B) != 0 ? 1 : 0;
@@ -547,6 +550,7 @@ void Decoder::DecodeModRM_64(X86Tables::DecodedOperand* Operand, X86Tables::ModR
     Operand->Data.GPRIndirect.GPR = static_cast<uint8_t>(FEXCore::X86State::REG_RAX + ((BaseREX << 3) | ModRM.rm));
     Operand->Data.GPRIndirect.Displacement = Literal;
     Operand->Data.GPRIndirect.PatchableDisp = false;
+    Operand->Data.GPRIndirect.LiveSMCDispWidth = 0;
   }
 }
 
@@ -2696,7 +2700,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 }
 
 bool Decoder::TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream) {
-  if (!CTX->Config.Multiblock || Kind == UnitKind::Counted || HitBadRelocation) {
+  if (!CTX->Config.Multiblock || Kind == UnitKind::Counted || HitBadRelocation || HotMutatedSMCRIP) {
     return false;
   }
 
@@ -3700,10 +3704,13 @@ bool Decoder::TryDevirtualizeIndirectBranch(const uint8_t* BaseInstStream) {
     return false;
   }
 
+  if (HotMutatedSMCRIP) {
+    return false;
+  }
   const auto& Src = DecodeInst->Src[0];
   uint64_t SlotAddr = 0;
   if (Src.IsRIPRelative()) {
-    if (Src.IsRIPRelativeRelocation() || Src.Data.RIPLiteral.PatchableDisp) {
+    if (Src.IsRIPRelativeRelocation() || Src.Data.RIPLiteral.PatchableDisp || Src.Data.RIPLiteral.LiveSMCDispWidth) {
       return false;
     }
     if (Is64Bit) {
@@ -3712,7 +3719,8 @@ bool Decoder::TryDevirtualizeIndirectBranch(const uint8_t* BaseInstStream) {
       SlotAddr = static_cast<uint32_t>(Src.Data.RIPLiteral.Value);
     }
   } else if (Src.IsSIB()) {
-    if (Src.Data.SIB.PatchableDisp || Src.Data.SIB.Base != X86State::REG_INVALID || Src.Data.SIB.Index != X86State::REG_INVALID) {
+    if (Src.Data.SIB.PatchableDisp || Src.Data.SIB.LiveSMCDispWidth || Src.Data.SIB.Base != X86State::REG_INVALID ||
+        Src.Data.SIB.Index != X86State::REG_INVALID) {
       return false;
     }
     if (Is64Bit) {
@@ -4520,9 +4528,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         DetectDataMasks(OpAddress, *BlockIt);
       }
 
-      // Hot-mutated inline-SMC stubs: when an inline-SMC unit repeatedly mutates immediates or
-      // relative branch/call displacements in place, validate only the immutable prefix/opcode
-      // (+ ModRM/SIB/disp) bytes and live-load the mutable literal from guest memory at runtime.
+      // Hot-mutated inline-SMC stubs: when an inline-SMC unit repeatedly mutates immediates,
+      // relative branch/call displacements, or trailing ModRM/SIB/RIP memory displacements in
+      // place, validate only the immutable prefix/opcode (+ ModRM/SIB) bytes and live-load the
+      // mutable field from guest memory at runtime.
       if (BlockIt->BlockStatus == DecodedBlockStatus::SUCCESS && BlockInfo.Is64BitMode && !Relocations &&
           !CTX->CodeCache.IsGeneratingCache && !CTX->Config.SingleStepConfig &&
           (BlockIt->ForceFullSMCDetection || CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL)) {
@@ -4531,22 +4540,43 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
           X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX | X86Tables::DecodeFlags::FLAG_SEGMENTS;
         if ((DecodeInst->Flags & DisallowedLiveSMCFlags) == 0 && LastFieldReadSize != 0 && LastFieldReadOffset > 0 &&
             LastFieldReadOffset + LastFieldReadSize == DecodeInst->InstSize && DecodeInst->InstSize <= MAX_INST_SIZE) {
+          constexpr uint16_t Group11C6MovIdx =
+            ((X86Tables::TYPE_GROUP_11 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xC6) << 3) | 0;
           constexpr uint16_t Group11C7MovIdx =
             ((X86Tables::TYPE_GROUP_11 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xC7) << 3) | 0;
+          constexpr uint16_t Group180AluFirstIdx =
+            ((X86Tables::TYPE_GROUP_1 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0x80) << 3) | 0;
+          constexpr uint16_t Group180AluLastIdx = Group180AluFirstIdx + 7;
           constexpr uint16_t Group181AluFirstIdx =
             ((X86Tables::TYPE_GROUP_1 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0x81) << 3) | 0;
           constexpr uint16_t Group181AluLastIdx = Group181AluFirstIdx + 7;
+          constexpr uint16_t Group183AluFirstIdx =
+            ((X86Tables::TYPE_GROUP_1 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0x83) << 3) | 0;
+          constexpr uint16_t Group183AluLastIdx = Group183AluFirstIdx + 7;
+          constexpr uint16_t Group3F6Test0Idx =
+            ((X86Tables::TYPE_GROUP_3 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xF6) << 3) | 0;
+          constexpr uint16_t Group3F6Test1Idx = Group3F6Test0Idx + 1;
+          constexpr uint16_t Group3F7Test0Idx =
+            ((X86Tables::TYPE_GROUP_3 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xF7) << 3) | 0;
+          constexpr uint16_t Group3F7Test1Idx = Group3F7Test0Idx + 1;
 
           const auto IsLiveSMCLiteral = [](const X86Tables::DecodedOperand& Operand) {
             return Operand.IsLiteral() || Operand.IsLiteralPatchable();
           };
           X86Tables::DecodedOperand* LiveOp = nullptr;
           const auto* Info = DecodeInst->TableInfo;
-          if ((Info == &X86Tables::BaseOps[0xE9] || Info == &X86Tables::BaseOps[0xE8] || Info == &X86Tables::BaseOps[0x68]) &&
+          const bool IsBaseAccImm8 = Info >= &X86Tables::BaseOps[0x04] && Info <= &X86Tables::BaseOps[0x3C] &&
+                                     (((Info - X86Tables::BaseOps.data()) & 0x7) == 4);
+          const bool IsBaseAccImm32 = Info >= &X86Tables::BaseOps[0x05] && Info <= &X86Tables::BaseOps[0x3D] &&
+                                      (((Info - X86Tables::BaseOps.data()) & 0x7) == 5);
+          if ((Info == &X86Tables::BaseOps[0xE9] || Info == &X86Tables::BaseOps[0xE8] || Info == &X86Tables::BaseOps[0x68] ||
+               Info == &X86Tables::BaseOps[0xA9] || IsBaseAccImm32) &&
               IsLiveSMCLiteral(DecodeInst->Src[0]) && LastFieldReadSize == 4 && DecodeInst->InstSize >= 5) {
             LiveOp = &DecodeInst->Src[0];
-          } else if (Info == &X86Tables::BaseOps[0xEB] && IsLiveSMCLiteral(DecodeInst->Src[0]) && LastFieldReadSize == 1 &&
-                     DecodeInst->InstSize >= 2) {
+          } else if ((Info == &X86Tables::BaseOps[0xEB] || Info == &X86Tables::BaseOps[0x6A] || Info == &X86Tables::BaseOps[0xA8] ||
+                      IsBaseAccImm8 || (Info >= &X86Tables::BaseOps[0x70] && Info <= &X86Tables::BaseOps[0x7F]) ||
+                      (Info >= &X86Tables::BaseOps[0xB0] && Info <= &X86Tables::BaseOps[0xB7])) &&
+                     IsLiveSMCLiteral(DecodeInst->Src[0]) && LastFieldReadSize == 1 && DecodeInst->InstSize >= 2) {
             LiveOp = &DecodeInst->Src[0];
           } else if (Info >= &X86Tables::SecondBaseOps[0x80] && Info <= &X86Tables::SecondBaseOps[0x8F] &&
                      IsLiveSMCLiteral(DecodeInst->Src[0]) && LastFieldReadSize == 4 && DecodeInst->InstSize >= 6) {
@@ -4556,20 +4586,113 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
             LiveOp = &DecodeInst->Src[0];
           } else if ((Info == &X86Tables::PrimaryInstGroupOps[Group11C7MovIdx] ||
                       (Info >= &X86Tables::PrimaryInstGroupOps[Group181AluFirstIdx] &&
-                       Info <= &X86Tables::PrimaryInstGroupOps[Group181AluLastIdx])) &&
+                       Info <= &X86Tables::PrimaryInstGroupOps[Group181AluLastIdx]) ||
+                      Info == &X86Tables::PrimaryInstGroupOps[Group3F7Test0Idx] ||
+                      Info == &X86Tables::PrimaryInstGroupOps[Group3F7Test1Idx] || Info == &X86Tables::BaseOps[0x69]) &&
                      IsLiveSMCLiteral(DecodeInst->Src[1]) && LastFieldReadSize == 4 && DecodeInst->InstSize >= 6) {
+            LiveOp = &DecodeInst->Src[1];
+          } else if ((Info == &X86Tables::PrimaryInstGroupOps[Group11C6MovIdx] ||
+                      (Info >= &X86Tables::PrimaryInstGroupOps[Group180AluFirstIdx] &&
+                       Info <= &X86Tables::PrimaryInstGroupOps[Group180AluLastIdx]) ||
+                      (Info >= &X86Tables::PrimaryInstGroupOps[Group183AluFirstIdx] &&
+                       Info <= &X86Tables::PrimaryInstGroupOps[Group183AluLastIdx]) ||
+                      Info == &X86Tables::PrimaryInstGroupOps[Group3F6Test0Idx] ||
+                      Info == &X86Tables::PrimaryInstGroupOps[Group3F6Test1Idx] || Info == &X86Tables::BaseOps[0x6B]) &&
+                     IsLiveSMCLiteral(DecodeInst->Src[1]) && LastFieldReadSize == 1 && DecodeInst->InstSize >= 3) {
             LiveOp = &DecodeInst->Src[1];
           }
 
+          const auto MarkLiveField = [&]() {
+            DecodeInst->Flags |= X86Tables::DecodeFlags::FLAG_LIVE_SMC;
+            DecodeInst->ValidateSize = LastFieldReadOffset;
+            DecodeInst->InstCRC = FEXCore::Utils::crc32(Instruction.data(), DecodeInst->ValidateSize);
+            BlockInfo.UsedLiveSMC = true;
+          };
           if (LiveOp) {
             if (HotMutatedSMCRIP) {
               LiveOp->Type = X86Tables::DecodedOperand::OpType::LiteralLiveSMC;
               LiveOp->Data.LiteralPatchable.FieldOffset = LastFieldReadOffset;
               LiveOp->Data.LiteralPatchable.Width = LastFieldReadSize;
-              DecodeInst->ValidateSize = LastFieldReadOffset;
-              DecodeInst->InstCRC = FEXCore::Utils::crc32(Instruction.data(), DecodeInst->ValidateSize);
+              MarkLiveField();
             } else {
               BlockInfo.HasLiveSMCCandidate = true;
+            }
+          } else if (Info->MoreBytes == 0 && (DecodeInst->Flags & X86Tables::DecodeFlags::FLAG_DECODED_MODRM) != 0 &&
+                     (DecodeInst->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) == 0 &&
+                     (LastFieldReadSize == 1 || LastFieldReadSize == 4) &&
+                     Info->OpcodeDispatcher.OpDispatch != &IR::OpDispatchBuilder::NOPOp) {
+            constexpr uint16_t Group2D2RCLIdx =
+              ((X86Tables::TYPE_GROUP_2 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xD2) << 3) | 2;
+            constexpr uint16_t Group2D2RCRIdx = Group2D2RCLIdx + 1;
+            constexpr uint16_t Group2D3RCLIdx =
+              ((X86Tables::TYPE_GROUP_2 - X86Tables::TYPE_GROUP_1) << 6) | (X86Tables::OpToIndex(0xD3) << 3) | 2;
+            constexpr uint16_t Group2D3RCRIdx = Group2D3RCLIdx + 1;
+            // RCL/RCR by CL emit their rotate body in a new IR block via Calculate_ShiftVariable(),
+            // so a live displacement loaded before ValidateCode cannot stay live across blocks.
+            const bool IsSplitBlockShift =
+              Info == &X86Tables::PrimaryInstGroupOps[Group2D2RCLIdx] || Info == &X86Tables::PrimaryInstGroupOps[Group2D2RCRIdx] ||
+              Info == &X86Tables::PrimaryInstGroupOps[Group2D3RCLIdx] || Info == &X86Tables::PrimaryInstGroupOps[Group2D3RCRIdx];
+            const bool InLegacyDispTable =
+              (Info >= X86Tables::BaseOps.data() && Info < X86Tables::BaseOps.data() + X86Tables::BaseOps.size()) ||
+              (Info >= X86Tables::PrimaryInstGroupOps.data() &&
+               Info < X86Tables::PrimaryInstGroupOps.data() + X86Tables::PrimaryInstGroupOps.size() && !IsSplitBlockShift) ||
+              (Info >= X86Tables::SecondBaseOps.data() && Info < X86Tables::SecondBaseOps.data() + X86Tables::SecondBaseOps.size());
+            if (InLegacyDispTable) {
+              bool HasAnyLiteral = IsLiveSMCLiteral(DecodeInst->Dest);
+              size_t MemOpCount = 0;
+              X86Tables::DecodedOperand* MemOp = nullptr;
+              auto InspectOperand = [&](X86Tables::DecodedOperand& Operand) {
+                if (IsLiveSMCLiteral(Operand)) {
+                  HasAnyLiteral = true;
+                }
+                if (Operand.IsRIPRelative() || Operand.IsGPRIndirect() || Operand.IsSIB()) {
+                  MemOp = &Operand;
+                  ++MemOpCount;
+                }
+              };
+              InspectOperand(DecodeInst->Dest);
+              for (auto& Src : DecodeInst->Src) {
+                InspectOperand(Src);
+              }
+              if (!HasAnyLiteral && MemOpCount == 1 && MemOp) {
+                const X86Tables::ModRMDecoded ModRM {.Hex = DecodeInst->ModRM};
+                uint8_t ExpectedDispWidth = 0;
+                if (MemOp->IsRIPRelative()) {
+                  if (ModRM.mod == 0 && ModRM.rm == 0b101) {
+                    ExpectedDispWidth = 4;
+                  }
+                } else if (MemOp->IsGPRIndirect()) {
+                  if (ModRM.mod == 0b01) {
+                    ExpectedDispWidth = 1;
+                  } else if (ModRM.mod == 0b10) {
+                    ExpectedDispWidth = 4;
+                  }
+                } else if (MemOp->IsSIB() && (DecodeInst->Flags & X86Tables::DecodeFlags::FLAG_DECODED_SIB) != 0) {
+                  const X86Tables::SIBDecoded SIB {.Hex = DecodeInst->SIB};
+                  if (ModRM.mod == 0b01) {
+                    ExpectedDispWidth = 1;
+                  } else if (ModRM.mod == 0b10 || (ModRM.mod == 0 && SIB.base == 0b101)) {
+                    ExpectedDispWidth = 4;
+                  }
+                }
+                if (ExpectedDispWidth != 0 && ExpectedDispWidth == LastFieldReadSize) {
+                  if (HotMutatedSMCRIP) {
+                    if (MemOp->IsRIPRelative()) {
+                      MemOp->Data.RIPLiteral.DispOffset = LastFieldReadOffset;
+                      MemOp->Data.RIPLiteral.LiveSMCDispWidth = ExpectedDispWidth;
+                    } else if (MemOp->IsGPRIndirect()) {
+                      MemOp->Data.GPRIndirect.DispOffset = LastFieldReadOffset;
+                      MemOp->Data.GPRIndirect.LiveSMCDispWidth = ExpectedDispWidth;
+                    } else {
+                      MemOp->Data.SIB.DispOffset = LastFieldReadOffset;
+                      MemOp->Data.SIB.LiveSMCDispWidth = ExpectedDispWidth;
+                    }
+                    MarkLiveField();
+                  } else {
+                    BlockInfo.HasLiveSMCCandidate = true;
+                  }
+                }
+              }
             }
           }
         }
@@ -4788,6 +4911,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.HasNonDiskCacheableInline = false;
   BlockInfo.HasLiveSMCCandidate = false;
+  BlockInfo.UsedLiveSMC = false;
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
   BlockInfo.InlinedLeafInstructions.clear();

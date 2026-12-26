@@ -958,7 +958,9 @@ TEST_CASE("GuestToHostMap - SMCVariants enforces bounds, InlineSMC/Used==0, sing
     CHECK(Map.SMCVariantCodePages.contains(Page2 >> 12));
   }
 
-  // 5) Retire() purges all remaining SMCVariants, SMCMutationCounts, Bloom filters, and atomic counters cleanly.
+  // 5) Retire() purges all per-generation SMCVariants, Bloom filter, and atomic counters cleanly,
+  //    while preserving the process-wide HotSMCMutationTracker across generations (which is purged
+  //    explicitly by InvalidateRange or ClearCache).
   {
     auto WLk = Map.AcquireWriteLock();
     auto Retired = Map.Retire(WLk);
@@ -967,8 +969,9 @@ TEST_CASE("GuestToHostMap - SMCVariants enforces bounds, InlineSMC/Used==0, sing
   CHECK(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == 0);
   CHECK_FALSE(Map.MayHaveSMCVariant(RIP1));
   CHECK_FALSE(Map.MayHaveSMCVariant(RIP2));
-  CHECK_FALSE(Map.IsHotMutatedSMCRIP(RIP1));
-  CHECK_FALSE(Map.IsHotMutatedSMCRIP(RIP2));
+  CHECK_FALSE(Map.IsHotMutatedSMCRIP(RIP1)); // Purged by InvalidateRange(Page1) above
+  CHECK_FALSE(Map.IsHotMutatedSMCRIP(RIP2)); // Only mutated once (< HOT_MUTATED_SMC_THRESHOLD)
+  CHECK(Map.GetSMCMutationCount(RIP2) == 1);
 
   // 6) ClearCache() also purges SMC state cleanly.
   InstallSingleInline(RIP2, Page2, 0x8400'0000ULL, 0x666);
@@ -1273,8 +1276,7 @@ TEST_CASE("GuestToHostMap - TryInvalidateSingleInlineSMCLocked enforces guards, 
     CHECK(Map.BlockList.contains(RIPB));
     CHECK(Map.BlockList.contains(RIPFail));
     CHECK(Map.TotalSMCVariants == 1);
-    REQUIRE(Map.SMCMutationCounts.contains(RIPA));
-    CHECK(Map.SMCMutationCounts.at(RIPA) == 1);
+    CHECK(Map.GetSMCMutationCount(RIPA) == 1);
     // Always record Page1 in DroppedCodePages even while siblings remain, so a subsequent
     // exclusive InvalidateBlock of those siblings cannot empty CodePages[Page1] and lose the drop record.
     CHECK(Map.DroppedCodePages.contains(Page1 >> 12));
@@ -1431,4 +1433,167 @@ TEST_CASE("LookupCache - mixed single-entry and multi-entry InlineSMC page prese
   CacheT2.reset();
   CTX.reset();
   FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("HotSMCMutationTracker - scales past 16K without Bloom saturation, persists across Retire(), and purges on InvalidateRange") {
+  auto SharedTracker = fextl::make_shared<FEXCore::HotSMCMutationTracker>();
+  FEXCore::GuestToHostMap Gen1 {SharedTracker};
+  FEXCore::GuestToHostMap Gen2 {SharedTracker};
+
+  constexpr uint64_t BaseAddr = 0x6000'0000ULL;
+  constexpr size_t NumRIPs = 24'000; // Exceeds legacy 16,384 lockout cap
+
+  // Mutate 24,000 distinct RIPs twice each: every single RIP (including >16,384) must graduate.
+  {
+    auto WLk = Gen1.AcquireWriteLock();
+    for (size_t i = 0; i < NumRIPs; ++i) {
+      const uint64_t RIP = BaseAddr + i * 0x10ULL;
+      Gen1.RecordSMCMutationLocked(RIP, WLk);
+      Gen1.RecordSMCMutationLocked(RIP, WLk);
+    }
+  }
+
+  CHECK(Gen1.IsHotMutatedSMCRIP(BaseAddr));
+  CHECK(Gen1.IsHotMutatedSMCRIP(BaseAddr + (NumRIPs - 1) * 0x10ULL));
+  CHECK(Gen2.IsHotMutatedSMCRIP(BaseAddr + (NumRIPs - 1) * 0x10ULL));
+
+  // Verify the 256 KiB HotSMCMutationTracker Bloom filter is NOT saturated after 24K hot RIPs.
+  // With 2,097,152 bits and k=2, expected FP rate at 24K entries is ~0.05%; assert < 2%.
+  size_t FalsePositives = 0;
+  constexpr size_t ProbeCount = 4096;
+  for (size_t i = 0; i < ProbeCount; ++i) {
+    const uint64_t UnrelatedRIP = 0x7000'0000ULL + i * 0x10ULL;
+    if (Gen1.MayHaveHotMutatedSMCRIP(UnrelatedRIP)) {
+      ++FalsePositives;
+    }
+    CHECK_FALSE(Gen1.IsHotMutatedSMCRIP(UnrelatedRIP));
+  }
+  CHECK(FalsePositives < ProbeCount / 50);
+
+  // Retiring Gen1 MUST NOT clear the process-wide HotSMCMutationTracker.
+  {
+    auto WLk = Gen1.AcquireWriteLock();
+    (void)Gen1.Retire(WLk);
+  }
+  CHECK(Gen2.IsHotMutatedSMCRIP(BaseAddr));
+  CHECK(Gen2.IsHotMutatedSMCRIP(BaseAddr + (NumRIPs - 1) * 0x10ULL));
+
+  // InvalidateRange must purge exact pages even when RIPs are not present in CodePages / SMCVariantCodePages.
+  const uint64_t FirstPage = BaseAddr;
+  const uint64_t SecondPage = BaseAddr + 0x1000ULL;
+  Gen2.InvalidateRange(FirstPage, 0x1000);
+  CHECK_FALSE(Gen2.IsHotMutatedSMCRIP(FirstPage));
+  CHECK_FALSE(Gen2.IsHotMutatedSMCRIP(FirstPage + 0xFF0ULL));
+  CHECK(Gen2.GetSMCMutationCount(FirstPage) == 0);
+  CHECK(Gen2.IsHotMutatedSMCRIP(SecondPage));
+
+  // ClearCache purges the entire tracker cleanly.
+  {
+    auto WLk = Gen2.AcquireWriteLock();
+    Gen2.ClearCache(WLk);
+  }
+  CHECK_FALSE(Gen2.IsHotMutatedSMCRIP(SecondPage));
+  CHECK_FALSE(Gen2.MayHaveHotMutatedSMCRIP(SecondPage));
+  CHECK(SharedTracker->TrackedCount.load(std::memory_order_acquire) == 0);
+}
+
+TEST_CASE("GuestToHostMap - SMCVariants scales past 16K with non-saturated Bloom and EraseSMCVariantsForRIPLocked prunes cleanly") {
+  FEXCore::GuestToHostMap Map;
+  constexpr uint64_t BasePage = 0x6400'0000ULL;
+  constexpr size_t NumRIPs = 20'000; // Exceeds legacy 16,384 cap
+
+  {
+    auto WLk = Map.AcquireWriteLock();
+    for (size_t i = 0; i < NumRIPs; ++i) {
+      const uint64_t Page = BasePage + (i / 16) * 0x1000ULL;
+      const uint64_t RIP = Page + (i % 16) * 0x10ULL;
+      const uint64_t Begin = 0xA000'0000ULL + i * 0x40ULL;
+      FEXCore::GuestToHostMap::BlockRecord Rec {
+        .Size = 0x20,
+        .Entries = {RIP},
+        .Origin = FEXCore::GuestToHostMap::BlockOrigin::InlineSMC,
+        .UnitEntryRIP = RIP,
+        .ValidateSpans = {{0, 4, static_cast<uint32_t>(i + 1)}},
+        .HasLiveSMCCandidate = true,
+      };
+      Map.ParkSMCVariantLocked(Begin, Rec, Begin, Page, WLk);
+    }
+  }
+
+  CHECK(Map.TotalSMCVariants == NumRIPs);
+  CHECK(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == NumRIPs);
+  CHECK(Map.MayHaveSMCVariant(BasePage));
+  CHECK(Map.MayHaveSMCVariant(BasePage + ((NumRIPs - 1) / 16) * 0x1000ULL + ((NumRIPs - 1) % 16) * 0x10ULL));
+
+  // With 64 KiB (524,288 bits) and k=2, expected FP rate at 20K RIPs is ~0.5%; assert < 5%.
+  size_t FalsePositives = 0;
+  constexpr size_t ProbeCount = 4096;
+  for (size_t i = 0; i < ProbeCount; ++i) {
+    const uint64_t UnrelatedRIP = 0x7800'0000ULL + i * 0x10ULL;
+    if (Map.MayHaveSMCVariant(UnrelatedRIP)) {
+      ++FalsePositives;
+    }
+  }
+  CHECK(FalsePositives < ProbeCount / 20);
+
+  // EraseSMCVariantsForRIPLocked removes a graduated RIP's parked variants and updates totals + page index.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    Map.EraseSMCVariantsForRIPLocked(BasePage, WLk);
+    CHECK_FALSE(Map.SMCVariants.contains(BasePage));
+    CHECK(Map.TotalSMCVariants == NumRIPs - 1);
+    CHECK(Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire) == NumRIPs - 1);
+    // Erasing the remaining 15 RIPs on BasePage should remove BasePage from SMCVariantCodePages.
+    for (size_t j = 1; j < 16; ++j) {
+      Map.EraseSMCVariantsForRIPLocked(BasePage + j * 0x10ULL, WLk);
+    }
+    CHECK_FALSE(Map.SMCVariantCodePages.contains(BasePage >> 12));
+    CHECK(Map.TotalSMCVariants == NumRIPs - 16);
+  }
+}
+
+TEST_CASE("HotSMCMutationTracker - concurrent mutations, range invalidations, and lock-free MayBeHot/IsHot queries") {
+  auto Tracker = fextl::make_shared<FEXCore::HotSMCMutationTracker>();
+  constexpr uint64_t BasePage = 0x6800'0000ULL;
+  constexpr size_t NumPages = 8;
+  constexpr size_t NumWorkers = 6;
+
+  std::atomic<bool> Stop {false};
+  std::latch Ready {static_cast<ptrdiff_t>(NumWorkers + 1)};
+  std::vector<std::thread> Threads;
+
+  for (size_t w = 0; w < NumWorkers; ++w) {
+    Threads.emplace_back([&, w]() {
+      Ready.count_down();
+      Ready.wait();
+      for (uint64_t iter = 0; iter < 500 && !Stop.load(std::memory_order_relaxed); ++iter) {
+        const uint64_t RIP = BasePage + ((w + iter) % NumPages) * 0x1000ULL + (w * 0x20ULL);
+        Tracker->RecordMutation(RIP);
+        (void)Tracker->MayBeHot(RIP);
+        (void)Tracker->IsHot(RIP);
+        (void)Tracker->GetMutationCount(RIP);
+      }
+    });
+  }
+
+  Threads.emplace_back([&]() {
+    Ready.count_down();
+    Ready.wait();
+    for (uint64_t round = 0; round < 80; ++round) {
+      const uint64_t Page = BasePage + (round % NumPages) * 0x1000ULL;
+      Tracker->InvalidateRange(Page, 0x1000);
+      if ((round % 25) == 24) {
+        Tracker->Clear();
+      }
+    }
+    Stop.store(true, std::memory_order_relaxed);
+  });
+
+  for (auto& T : Threads) {
+    T.join();
+  }
+
+  Tracker->Clear();
+  CHECK(Tracker->TrackedCount.load(std::memory_order_acquire) == 0);
+  CHECK_FALSE(Tracker->HasHotRIPs.load(std::memory_order_acquire));
 }

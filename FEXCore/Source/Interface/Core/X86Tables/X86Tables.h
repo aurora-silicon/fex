@@ -65,6 +65,8 @@ namespace DecodeFlags {
   constexpr uint32_t FLAG_OPADDR_FLAG_SIZE = 2;
   constexpr uint32_t FLAG_OPADDR_MASK = (((1 << FLAG_OPADDR_STACKSIZE) - 1) << FLAG_OPADDR_OFF);
 
+  constexpr uint32_t FLAG_LIVE_SMC = 1U << (FLAG_OPADDR_OFF + FLAG_OPADDR_STACKSIZE);
+
   // 00 = NONE
   constexpr uint32_t FLAG_OPERAND_SIZE_LAST = 0b01;
   constexpr uint32_t FLAG_WIDENING_SIZE_LAST = 0b10;
@@ -191,12 +193,14 @@ struct DecodedOperand {
       uint8_t GPR;
       bool PatchableDisp;
       uint8_t DispOffset;
+      uint8_t LiveSMCDispWidth;
     } GPRIndirect; // Shared with GPRIndirectRelocation
 
     struct {
       int64_t Value;
       bool PatchableDisp;
       uint8_t DispOffset;
+      uint8_t LiveSMCDispWidth;
     } RIPLiteral; // Shared with RIPLiteralRelocation
 
     struct LiteralType {
@@ -221,12 +225,14 @@ struct DecodedOperand {
       uint8_t Base;  // ~0 invalid
       bool PatchableDisp;
       uint8_t DispOffset;
+      uint8_t LiveSMCDispWidth;
     } SIB; // Shared with SIBRelocation
   };
 
   TypeUnion Data;
   OpType Type;
 };
+static_assert(sizeof(DecodedOperand) == 24, "LiveSMCDispWidth must fit inside existing DecodedOperand padding");
 
 struct DecodedInst {
   uint64_t PC;

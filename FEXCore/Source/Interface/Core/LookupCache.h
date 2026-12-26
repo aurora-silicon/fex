@@ -5,6 +5,7 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SHMStats.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/SpinWaitLock.h>
 #include <FEXCore/Utils/WritePriorityMutex.h>
 
@@ -53,6 +54,119 @@ private:
   LookupCacheReadLockToken(FEXCore::Utils::WritePriorityMutex::Mutex& Mutex)
     : Lock {Mutex} {}
   std::shared_lock<FEXCore::Utils::WritePriorityMutex::Mutex> Lock;
+};
+
+// Process-wide tracker for guest RIPs that repeatedly trigger inline-SMC invalidation.
+// Owned by SharedCodeBufferManager and shared across all CodeBuffer generations so hot-mutated
+// stubs remain graduated to LiteralLiveSMC/LiveSMCDisp across CodeBuffer turnovers, while still
+// being purged on range invalidation (munmap/mprotect/VirtualProtect/FlushInstructionCache) or
+// full code-cache clears.
+struct HotSMCMutationTracker {
+  static constexpr uint16_t HOT_THRESHOLD = 2;
+  static constexpr size_t MAX_ENTRIES = 1'048'576;
+  static constexpr size_t BLOOM_WORDS = 32768; // 256 KiB = 2,097,152 bits (2^15 words x 64 bits)
+  static_assert((BLOOM_WORDS & (BLOOM_WORDS - 1)) == 0, "BLOOM_WORDS must be a power of two");
+
+  static constexpr uint64_t HashRIP(uint64_t RIP) {
+    RIP ^= RIP >> 30;
+    RIP *= 0xbf58476d1ce4e5b9ULL;
+    RIP ^= RIP >> 27;
+    RIP *= 0x94d049bb133111ebULL;
+    RIP ^= RIP >> 31;
+    return RIP;
+  }
+
+  // Lock ordering: always acquire after CodeInvalidationMutex and GuestToHostMap::Lock (or after
+  // SharedCodeBufferManager::LatestMutex in LockBeforeFork). Never acquire any other lock inside.
+  mutable FEXCore::ForkableSharedMutex Mutex {};
+
+  // Bloom backing array is lazily allocated once on the first hot RIP and never freed until
+  // destruction (only zeroed in-place under unique Mutex), so lock-free MayBeHot() readers can
+  // safely dereference the acquire-loaded pointer without holding Mutex.
+  using BloomArray = std::array<std::atomic<uint64_t>, BLOOM_WORDS>;
+  fextl::unique_ptr<BloomArray> BloomStorage;
+  std::atomic<const std::atomic<uint64_t>*> BloomPtr {nullptr};
+  std::atomic<bool> HasHotRIPs {false};
+  std::atomic<uint32_t> TrackedCount {0};
+
+  fextl::robin_map<uint64_t, uint16_t> Counts;
+  fextl::map<uint64_t, fextl::vector<uint64_t>> PageToRIPs;
+  size_t HotCount {};
+  size_t EvictCursor {};
+
+  void EnsureBloomAllocatedLocked() {
+    if (!BloomStorage) {
+      auto Storage = fextl::make_unique<BloomArray>();
+      for (auto& Word : *Storage) {
+        Word.store(0, std::memory_order_relaxed);
+      }
+      BloomStorage = std::move(Storage);
+      BloomPtr.store(BloomStorage->data(), std::memory_order_release);
+    }
+  }
+
+  void MarkBloomLocked(uint64_t RIP) {
+    EnsureBloomAllocatedLocked();
+    const uint64_t H = HashRIP(RIP);
+    (*BloomStorage)[(H >> 6) & (BLOOM_WORDS - 1)].fetch_or(1ULL << (H & 63), std::memory_order_release);
+    (*BloomStorage)[(H >> 27) & (BLOOM_WORDS - 1)].fetch_or(1ULL << ((H >> 21) & 63), std::memory_order_release);
+  }
+
+  void ClearBloomLocked() {
+    if (BloomStorage) {
+      for (auto& Word : *BloomStorage) {
+        Word.store(0, std::memory_order_release);
+      }
+    }
+  }
+
+  bool MayBeHot(uint64_t RIP) const {
+    if (!HasHotRIPs.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const auto* Bloom = BloomPtr.load(std::memory_order_acquire);
+    if (!Bloom) {
+      return false;
+    }
+    const uint64_t H = HashRIP(RIP);
+    return ((Bloom[(H >> 6) & (BLOOM_WORDS - 1)].load(std::memory_order_acquire) & (1ULL << (H & 63))) != 0) &&
+           ((Bloom[(H >> 27) & (BLOOM_WORDS - 1)].load(std::memory_order_acquire) & (1ULL << ((H >> 21) & 63))) != 0);
+  }
+
+  bool IsHot(uint64_t RIP) const {
+    if (!MayBeHot(RIP)) {
+      return false;
+    }
+    std::shared_lock lk {Mutex};
+    auto It = Counts.find(RIP);
+    return It != Counts.end() && It->second >= HOT_THRESHOLD;
+  }
+
+  uint16_t GetMutationCount(uint64_t RIP) const {
+    if (TrackedCount.load(std::memory_order_acquire) == 0) {
+      return 0;
+    }
+    std::shared_lock lk {Mutex};
+    auto It = Counts.find(RIP);
+    return It != Counts.end() ? It->second : 0;
+  }
+
+  void RecordMutation(uint64_t EntryRIP);
+  void InvalidateRange(uint64_t Start, uint64_t Length);
+  void Clear();
+
+#ifndef _WIN32
+  void LockBeforeFork() {
+    Mutex.lock();
+  }
+  void UnlockAfterFork(bool Child) {
+    if (Child) {
+      Mutex.StealAndDropActiveLocks();
+    } else {
+      Mutex.unlock();
+    }
+  }
+#endif
 };
 
 struct GuestToHostMap {
@@ -205,11 +319,12 @@ struct GuestToHostMap {
   using GuestByteReaderFn = size_t (*)(void* Dst, const void* Src, size_t Size);
 
   static constexpr size_t MAX_SMC_VARIANTS_PER_RIP = 4;
-  static constexpr size_t MAX_TOTAL_SMC_VARIANTS = 16384;
+  static constexpr size_t MAX_TOTAL_SMC_VARIANTS = 131'072;
   static constexpr size_t MAX_SMC_VARIANT_SPANS = 8;
-  static constexpr uint16_t HOT_MUTATED_SMC_THRESHOLD = 2;
-  static constexpr size_t MAX_SMC_MUTATION_ENTRIES = 16384;
-  static constexpr size_t SMC_BLOOM_WORDS = 8; // 512 bits
+  static constexpr uint16_t HOT_MUTATED_SMC_THRESHOLD = HotSMCMutationTracker::HOT_THRESHOLD;
+  static constexpr size_t MAX_SMC_MUTATION_ENTRIES = HotSMCMutationTracker::MAX_ENTRIES;
+  static constexpr size_t SMC_VARIANT_BLOOM_WORDS = 8192; // 64 KiB = 524,288 bits (2^13 words x 64 bits)
+  static_assert((SMC_VARIANT_BLOOM_WORDS & (SMC_VARIANT_BLOOM_WORDS - 1)) == 0, "SMC_VARIANT_BLOOM_WORDS must be a power of two");
 
   // A compiled block: its host code [Begin, Begin + Size) and every guest entry point into it.
   struct BlockRecord {
@@ -244,22 +359,41 @@ struct GuestToHostMap {
   fextl::robin_map<uint64_t, fextl::vector<SMCVariant>> SMCVariants;
   fextl::map<uint64_t, fextl::robin_set<uint64_t>> SMCVariantCodePages;
   size_t TotalSMCVariants {};
+  size_t SMCVariantEvictCursor {};
   std::atomic<uint32_t> TotalSMCVariantsAtomic {};
-  std::array<std::atomic<uint64_t>, SMC_BLOOM_WORDS> SMCVariantBloom {};
+  // Lazily allocated once on first parked variant and never freed until ~GuestToHostMap()
+  // (zeroed in-place by ClearSMCVariantBloom) so lock-free MayHaveSMCVariant() readers are UAF-free.
+  using SMCVariantBloomArray = std::array<std::atomic<uint64_t>, SMC_VARIANT_BLOOM_WORDS>;
+  fextl::unique_ptr<SMCVariantBloomArray> SMCVariantBloomStorage;
+  std::atomic<const std::atomic<uint64_t>*> SMCVariantBloomPtr {nullptr};
 
-  fextl::robin_map<uint64_t, uint16_t> SMCMutationCounts;
-  std::atomic<bool> HasHotMutatedSMCRIPs {};
-  std::array<std::atomic<uint64_t>, SMC_BLOOM_WORDS> HotMutatedSMCBloom {};
+  // Process-wide hot-mutated inline-SMC tracker (shared across CodeBuffer generations when created
+  // by SharedCodeBufferManager, or private to this map in standalone tests).
+  fextl::shared_ptr<HotSMCMutationTracker> HotSMC;
+
+  void EnsureSMCVariantBloomAllocated() {
+    if (!SMCVariantBloomStorage) {
+      auto Storage = fextl::make_unique<SMCVariantBloomArray>();
+      for (auto& Word : *Storage) {
+        Word.store(0, std::memory_order_relaxed);
+      }
+      SMCVariantBloomStorage = std::move(Storage);
+      SMCVariantBloomPtr.store(SMCVariantBloomStorage->data(), std::memory_order_release);
+    }
+  }
 
   void MarkSMCVariantBloom(uint64_t RIP) {
+    EnsureSMCVariantBloomAllocated();
     const uint64_t H = HashSMCRIP(RIP);
-    SMCVariantBloom[(H >> 6) & (SMC_BLOOM_WORDS - 1)].fetch_or(1ULL << (H & 63), std::memory_order_release);
-    SMCVariantBloom[(H >> 15) & (SMC_BLOOM_WORDS - 1)].fetch_or(1ULL << ((H >> 9) & 63), std::memory_order_release);
+    (*SMCVariantBloomStorage)[(H >> 6) & (SMC_VARIANT_BLOOM_WORDS - 1)].fetch_or(1ULL << (H & 63), std::memory_order_release);
+    (*SMCVariantBloomStorage)[(H >> 25) & (SMC_VARIANT_BLOOM_WORDS - 1)].fetch_or(1ULL << ((H >> 19) & 63), std::memory_order_release);
   }
 
   void ClearSMCVariantBloom() {
-    for (auto& Word : SMCVariantBloom) {
-      Word.store(0, std::memory_order_release);
+    if (SMCVariantBloomStorage) {
+      for (auto& Word : *SMCVariantBloomStorage) {
+        Word.store(0, std::memory_order_release);
+      }
     }
   }
 
@@ -267,39 +401,25 @@ struct GuestToHostMap {
     if (TotalSMCVariantsAtomic.load(std::memory_order_acquire) == 0) {
       return false;
     }
-    const uint64_t H = HashSMCRIP(RIP);
-    return ((SMCVariantBloom[(H >> 6) & (SMC_BLOOM_WORDS - 1)].load(std::memory_order_acquire) & (1ULL << (H & 63))) != 0) &&
-           ((SMCVariantBloom[(H >> 15) & (SMC_BLOOM_WORDS - 1)].load(std::memory_order_acquire) & (1ULL << ((H >> 9) & 63))) != 0);
-  }
-
-  void MarkHotMutatedSMCBloom(uint64_t RIP) {
-    const uint64_t H = HashSMCRIP(RIP);
-    HotMutatedSMCBloom[(H >> 6) & (SMC_BLOOM_WORDS - 1)].fetch_or(1ULL << (H & 63), std::memory_order_release);
-    HotMutatedSMCBloom[(H >> 15) & (SMC_BLOOM_WORDS - 1)].fetch_or(1ULL << ((H >> 9) & 63), std::memory_order_release);
-  }
-
-  void ClearHotMutatedSMCBloom() {
-    for (auto& Word : HotMutatedSMCBloom) {
-      Word.store(0, std::memory_order_release);
+    const auto* Bloom = SMCVariantBloomPtr.load(std::memory_order_acquire);
+    if (!Bloom) {
+      return false;
     }
+    const uint64_t H = HashSMCRIP(RIP);
+    return ((Bloom[(H >> 6) & (SMC_VARIANT_BLOOM_WORDS - 1)].load(std::memory_order_acquire) & (1ULL << (H & 63))) != 0) &&
+           ((Bloom[(H >> 25) & (SMC_VARIANT_BLOOM_WORDS - 1)].load(std::memory_order_acquire) & (1ULL << ((H >> 19) & 63))) != 0);
   }
 
   bool MayHaveHotMutatedSMCRIP(uint64_t RIP) const {
-    if (!HasHotMutatedSMCRIPs.load(std::memory_order_acquire)) {
-      return false;
-    }
-    const uint64_t H = HashSMCRIP(RIP);
-    return ((HotMutatedSMCBloom[(H >> 6) & (SMC_BLOOM_WORDS - 1)].load(std::memory_order_acquire) & (1ULL << (H & 63))) != 0) &&
-           ((HotMutatedSMCBloom[(H >> 15) & (SMC_BLOOM_WORDS - 1)].load(std::memory_order_acquire) & (1ULL << ((H >> 9) & 63))) != 0);
+    return HotSMC && HotSMC->MayBeHot(RIP);
   }
 
-  bool IsHotMutatedSMCRIP(uint64_t RIP) {
-    if (!MayHaveHotMutatedSMCRIP(RIP)) {
-      return false;
-    }
-    auto lk = AcquireReadLock();
-    auto It = SMCMutationCounts.find(RIP);
-    return It != SMCMutationCounts.end() && It->second >= HOT_MUTATED_SMC_THRESHOLD;
+  bool IsHotMutatedSMCRIP(uint64_t RIP) const {
+    return HotSMC && HotSMC->IsHot(RIP);
+  }
+
+  uint16_t GetSMCMutationCount(uint64_t RIP) const {
+    return HotSMC ? HotSMC->GetMutationCount(RIP) : 0;
   }
 
   static bool MatchesLiveGuestBytes(uint64_t UnitEntryRIP, std::span<const ValidateSpan> Spans, bool Is64BitMode,
@@ -309,6 +429,7 @@ struct GuestToHostMap {
   void RecordSMCMutationLocked(uint64_t EntryRIP, const LookupCacheWriteLockToken&);
   void ParkSMCVariantLocked(uint64_t BlockBegin, BlockRecord& Record, uint64_t HostCode, uint64_t CodePage,
                             const LookupCacheWriteLockToken&);
+  void EraseSMCVariantsForRIPLocked(uint64_t UnitEntryRIP, const LookupCacheWriteLockToken&);
   void EraseSMCVariantsForPagesLocked(uint64_t StartPage, uint64_t EndPage, const LookupCacheWriteLockToken&);
   void ClearSMCVariantsLocked(const LookupCacheWriteLockToken&);
   bool TryActivateSpecificSMCVariantLocked(uint64_t EntryRIP, uint64_t MatchedBlockBegin, const LookupCacheWriteLockToken& lk,
@@ -386,7 +507,7 @@ struct GuestToHostMap {
     bool HasLiveSMCCandidate {};
   };
 
-  GuestToHostMap();
+  explicit GuestToHostMap(fextl::shared_ptr<HotSMCMutationTracker> SharedHotSMC = nullptr);
 
   // Adds to Guest -> Host code mapping
   const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken&,
@@ -486,9 +607,6 @@ struct GuestToHostMap {
           }
           for (const auto& Entry : it->second) {
             Erase(Entry, lk, true);
-            if (!SMCMutationCounts.empty()) {
-              SMCMutationCounts.erase(Entry);
-            }
           }
           CodePages.erase(it);
         }
@@ -514,9 +632,6 @@ struct GuestToHostMap {
           }
           for (const auto& Entry : it->second) {
             Erase(Entry, lk, true);
-            if (!SMCMutationCounts.empty()) {
-              SMCMutationCounts.erase(Entry);
-            }
           }
         }
         CodePages.erase(lower, upper);
@@ -538,10 +653,11 @@ struct GuestToHostMap {
 
       if (!SMCVariantCodePages.empty()) {
         EraseSMCVariantsForPagesLocked(StartPage, EndPage, lk);
-      } else if (SMCMutationCounts.empty() && HasHotMutatedSMCRIPs.load(std::memory_order_relaxed)) {
-        HasHotMutatedSMCRIPs.store(false, std::memory_order_release);
-        ClearHotMutatedSMCBloom();
       }
+    }
+
+    if (HotSMC) {
+      HotSMC->InvalidateRange(Start, Length);
     }
 
     return HadEntries;
@@ -840,6 +956,7 @@ struct GuestToHostMap {
     uint64_t UnitEntryRIP {};
     std::array<ValidateSpan, MAX_SMC_VARIANT_SPANS> Spans {};
     uint8_t SpanCount {};
+    bool HasLiveSMCCandidate {};
 
     std::span<const ValidateSpan> View() const {
       return {Spans.data(), SpanCount};
@@ -873,6 +990,7 @@ struct GuestToHostMap {
       .BlockBegin = It->second.BlockBegin,
       .UnitEntryRIP = Record->second.UnitEntryRIP,
       .SpanCount = static_cast<uint8_t>(Record->second.ValidateSpans.size()),
+      .HasLiveSMCCandidate = Record->second.HasLiveSMCCandidate,
     };
     std::copy(Record->second.ValidateSpans.begin(), Record->second.ValidateSpans.end(), Peek.Spans.begin());
     return Peek;
@@ -1201,7 +1319,6 @@ struct GuestToHostMap {
     fextl::unique_ptr<CarriedSnapshot> Carried;
     fextl::robin_map<uint64_t, fextl::vector<SMCVariant>> SMCVariants;
     fextl::map<uint64_t, fextl::robin_set<uint64_t>> SMCVariantCodePages;
-    fextl::robin_map<uint64_t, uint16_t> SMCMutationCounts;
   };
 
   // Drops every block mapping and code-page record of this (superseded) generation, so that no lookup finds its blocks any more. They

@@ -505,6 +505,7 @@ public:
     bool NeedsAddGuestCodeRanges;
     fextl::vector<ValidateSpan> ValidateSpans;
     bool HasLiveSMCCandidate;
+    bool UsedLiveSMC;
     bool HasCrossImageROPage;
   };
   [[nodiscard]]
@@ -519,6 +520,7 @@ public:
     bool NeedsAddGuestCodeRanges;
     fextl::vector<ValidateSpan> ValidateSpans;
     bool HasLiveSMCCandidate;
+    bool UsedLiveSMC;
   };
   [[nodiscard]]
   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);

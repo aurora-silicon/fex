@@ -301,6 +301,7 @@ public:
     bool Is64BitMode {};
     bool HasNonDiskCacheableInline {};
     bool HasLiveSMCCandidate {};
+    bool UsedLiveSMC {};
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
