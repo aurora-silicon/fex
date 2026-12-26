@@ -1767,3 +1767,206 @@ TEST_CASE("LoopLicmUnrollOpt - B3 regression: hoisted Sub(0, InlineConst) and sh
     }
   }
 }
+
+TEST_CASE("LoopLicmUnrollOpt - EmitExpr constant folding for forwarded InlineConst+Constant operands") {
+  // Forwarded constant into `neg rax` (`Sub(InlineConstant(0), Constant(42))`) after 4x unrolling:
+  //   xor r8d, r8d
+  // 1:
+  //   neg rax
+  //   add r8, rax
+  //   mov eax, 42
+  //   dec ecx
+  //   jne 1b
+  //   ret
+  const fextl::vector<uint8_t> NegRaxMovEax42 {
+    0x45, 0x31, 0xC0,             // xor r8d, r8d
+    0x48, 0xF7, 0xD8,             // neg rax
+    0x49, 0x01, 0xC0,             // add r8, rax
+    0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+    0xFF, 0xC9,                   // dec ecx
+    0x75, 0xF1,                   // jne 1b
+    0xC3,                         // ret
+  };
+
+  // 32-bit `neg eax` variant: folded 32-bit result must zero-extend into 64-bit RAX.
+  const fextl::vector<uint8_t> NegEaxMovEax42 {
+    0x45, 0x31, 0xC0,             // xor r8d, r8d
+    0xF7, 0xD8,                   // neg eax
+    0x49, 0x01, 0xC0,             // add r8, rax
+    0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+    0xFF, 0xC9,                   // dec ecx
+    0x75, 0xF2,                   // jne 1b
+    0xC3,                         // ret
+  };
+
+  // 64-bit `mov rax, 42` variant.
+  const fextl::vector<uint8_t> NegRaxMovRax42 {
+    0x45, 0x31, 0xC0,                         // xor r8d, r8d
+    0x48, 0xF7, 0xD8,                         // neg rax
+    0x49, 0x01, 0xC0,                         // add r8, rax
+    0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, // mov rax, 42
+    0xFF, 0xC9,                               // dec ecx
+    0x75, 0xEF,                               // jne 1b
+    0xC3,                                     // ret
+  };
+
+  // Shifted imm12 add/sub immediate (`0x5000 = 5 << 12`) forwarded into `neg rax`.
+  const fextl::vector<uint8_t> NegRaxMovEax5000 {
+    0x45, 0x31, 0xC0,             // xor r8d, r8d
+    0x48, 0xF7, 0xD8,             // neg rax
+    0x49, 0x01, 0xC0,             // add r8, rax
+    0xB8, 0x00, 0x50, 0x00, 0x00, // mov eax, 0x5000
+    0xFF, 0xC9,                   // dec ecx
+    0x75, 0xF1,                   // jne 1b
+    0xC3,                         // ret
+  };
+
+  // Non-inline large constant (`0x12345678`) forwarded into `neg rax`.
+  const fextl::vector<uint8_t> NegRaxMovEaxLarge {
+    0x45, 0x31, 0xC0,             // xor r8d, r8d
+    0x48, 0xF7, 0xD8,             // neg rax
+    0x49, 0x01, 0xC0,             // add r8, rax
+    0xB8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+    0xFF, 0xC9,                   // dec ecx
+    0x75, 0xF1,                   // jne 1b
+    0xC3,                         // ret
+  };
+
+  // Folded non-admitted constant (`neg(-42) == +42`) consumed and inlined by parent `Add(r10, 42)`.
+  const fextl::vector<uint8_t> FoldedTempInlinedByParent {
+    0x45, 0x31, 0xC0,                         // xor r8d, r8d
+    0x48, 0xF7, 0xD8,                         // neg rax
+    0x4D, 0x8D, 0x0C, 0x02,                   // lea r9, [r10 + rax]
+    0x4D, 0x01, 0xC8,                         // add r8, r9
+    0x48, 0xC7, 0xC0, 0xD6, 0xFF, 0xFF, 0xFF, // mov rax, -42
+    0xFF, 0xC9,                               // dec ecx
+    0x75, 0xEB,                               // jne 1b
+    0xC3,                                     // ret
+  };
+
+  // Multi-op chained pure ALU constant folding (`not` -> `xor imm` -> `and imm` -> `ror imm`).
+  const fextl::vector<uint8_t> ChainedPureAluFold {
+    0x45, 0x31, 0xC0,                         // xor r8d, r8d
+    0x48, 0x89, 0xC2,                         // mov rdx, rax
+    0x48, 0xF7, 0xD2,                         // not rdx
+    0x48, 0x83, 0xF2, 0x55,                   // xor rdx, 0x55
+    0x48, 0x81, 0xE2, 0x0F, 0x0F, 0x0F, 0x0F, // and rdx, 0x0f0f0f0f
+    0x48, 0xC1, 0xCA, 0x05,                   // ror rdx, 5
+    0x49, 0x01, 0xD0,                         // add r8, rdx
+    0xB8, 0x78, 0x56, 0x34, 0x12,             // mov eax, 0x12345678
+    0xFF, 0xC9,                               // dec ecx
+    0x75, 0xDF,                               // jne 1b
+    0xC3,                                     // ret
+  };
+
+  // Mul + Neg constant folding (`MulSub` / `Sub(0, Mul)`).
+  const fextl::vector<uint8_t> MulNegFold {
+    0x45, 0x31, 0xC0,             // xor r8d, r8d
+    0x48, 0x89, 0xC2,             // mov rdx, rax
+    0x48, 0x6B, 0xD2, 0x07,       // imul rdx, rdx, 7
+    0x48, 0xF7, 0xDA,             // neg rdx
+    0x49, 0x01, 0xD0,             // add r8, rdx
+    0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+    0xFF, 0xC9,                   // dec ecx
+    0x75, 0xEA,                   // jne 1b
+    0xC3,                         // ret
+  };
+
+  // Narrow 16-bit `neg ax` + bitfield / shift ops (`movsx`, `shl`, `shr`, `sar`) on forwarded constant.
+  const fextl::vector<uint8_t> NarrowNegAndShiftsFold {
+    0x45, 0x31, 0xC0,             // xor r8d, r8d
+    0x66, 0xF7, 0xD8,             // neg ax
+    0x48, 0x0F, 0xBF, 0xD0,       // movsx rdx, ax
+    0x48, 0xC1, 0xE2, 0x03,       // shl rdx, 3
+    0x48, 0xC1, 0xFA, 0x01,       // sar rdx, 1
+    0x48, 0xC1, 0xEA, 0x02,       // shr rdx, 2
+    0x49, 0x01, 0xD0,             // add r8, rdx
+    0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+    0xFF, 0xC9,                   // dec ecx
+    0x75, 0xE1,                   // jne 1b (-31: 3+4+4+4+4+3+5+2+2 = 31)
+    0xC3,                         // ret
+  };
+
+  SECTION("ARM64 disassembly: forwarded neg(42) and neg(0x5000) constant-fold into hoisted preheader constants") {
+    RequireDisassembly();
+    OptTestEnv Env({.Is64Bit = true, .Disassemble = true});
+
+    for (const auto& Code : {NegRaxMovEax42, NegRaxMovEax5000}) {
+      const auto& Lines = Env.CompileAndDisassemble(Code);
+      CHECK_FALSE(HasStackSpill(Lines));
+      const auto Loops = FindBackwardLoops(Lines);
+      REQUIRE(Loops.size() == 2); // Unrolled + Epilogue
+      const auto& Unr = Loops[0];
+      // Copy 1 negates live-in rax; copies 2..4 fold `Sub(InlineConst(0), Constant)` into a single hoisted constant.
+      CHECK(CountInRange(Lines, Unr.StartIdx, Unr.BranchIdx, "neg ") == 1);
+    }
+  }
+
+  SECTION("VIXL execution oracle: neg of forwarded constant and chained ALU folds match O0") {
+    OptTestEnv Opt({.Is64Bit = true, .O0 = false});
+    OptTestEnv Ref({.Is64Bit = true, .O0 = true});
+
+    const uint64_t OptNeg64 = Opt.StageCode(NegRaxMovEax42);
+    const uint64_t RefNeg64 = Ref.StageCode(NegRaxMovEax42);
+    const uint64_t OptNeg32 = Opt.StageCode(NegEaxMovEax42);
+    const uint64_t RefNeg32 = Ref.StageCode(NegEaxMovEax42);
+    const uint64_t OptNegMov64 = Opt.StageCode(NegRaxMovRax42);
+    const uint64_t RefNegMov64 = Ref.StageCode(NegRaxMovRax42);
+    const uint64_t OptNeg5000 = Opt.StageCode(NegRaxMovEax5000);
+    const uint64_t RefNeg5000 = Ref.StageCode(NegRaxMovEax5000);
+    const uint64_t OptNegLarge = Opt.StageCode(NegRaxMovEaxLarge);
+    const uint64_t RefNegLarge = Ref.StageCode(NegRaxMovEaxLarge);
+    const uint64_t OptFoldTemp = Opt.StageCode(FoldedTempInlinedByParent);
+    const uint64_t RefFoldTemp = Ref.StageCode(FoldedTempInlinedByParent);
+    const uint64_t OptChain = Opt.StageCode(ChainedPureAluFold);
+    const uint64_t RefChain = Ref.StageCode(ChainedPureAluFold);
+    const uint64_t OptMulNeg = Opt.StageCode(MulNegFold);
+    const uint64_t RefMulNeg = Ref.StageCode(MulNegFold);
+    const uint64_t OptNarrow = Opt.StageCode(NarrowNegAndShiftsFold);
+    const uint64_t RefNarrow = Ref.StageCode(NarrowNegAndShiftsFold);
+
+    constexpr std::array<uint64_t, 8> kRounds {1, 2, 3, 4, 5, 8, 20, 100};
+    for (uint64_t Rounds : kRounds) {
+      FullRegState In {};
+      In.RAX = 7;
+      In.RCX = Rounds;
+      In.R10 = 1000;
+
+      const auto Got64 = Opt.Execute(OptNeg64, In);
+      const auto Exp64 = Ref.Execute(RefNeg64, In);
+      CheckStatesMatch(Got64, Exp64);
+      CHECK(Got64.R8 == static_cast<uint64_t>(-7LL + -42LL * static_cast<int64_t>(Rounds - 1)));
+
+      const auto Got32 = Opt.Execute(OptNeg32, In);
+      const auto Exp32 = Ref.Execute(RefNeg32, In);
+      CheckStatesMatch(Got32, Exp32);
+      const uint64_t ExpNeg32Sum =
+        static_cast<uint64_t>(static_cast<uint32_t>(-7)) + static_cast<uint64_t>(static_cast<uint32_t>(-42)) * (Rounds - 1);
+      CHECK(Got32.R8 == ExpNeg32Sum);
+
+      const auto GotMov64 = Opt.Execute(OptNegMov64, In);
+      const auto ExpMov64 = Ref.Execute(RefNegMov64, In);
+      CheckStatesMatch(GotMov64, ExpMov64);
+      CHECK(GotMov64.R8 == static_cast<uint64_t>(-7LL + -42LL * static_cast<int64_t>(Rounds - 1)));
+
+      const auto Got5000 = Opt.Execute(OptNeg5000, In);
+      const auto Exp5000 = Ref.Execute(RefNeg5000, In);
+      CheckStatesMatch(Got5000, Exp5000);
+      CHECK(Got5000.R8 == static_cast<uint64_t>(-7LL + -0x5000LL * static_cast<int64_t>(Rounds - 1)));
+
+      const auto GotLarge = Opt.Execute(OptNegLarge, In);
+      const auto ExpLarge = Ref.Execute(RefNegLarge, In);
+      CheckStatesMatch(GotLarge, ExpLarge);
+      CHECK(GotLarge.R8 == static_cast<uint64_t>(-7LL + -0x12345678LL * static_cast<int64_t>(Rounds - 1)));
+
+      const auto GotTemp = Opt.Execute(OptFoldTemp, In);
+      const auto ExpTemp = Ref.Execute(RefFoldTemp, In);
+      CheckStatesMatch(GotTemp, ExpTemp);
+      CHECK(GotTemp.R8 == static_cast<uint64_t>((1000LL - 7LL) + (1000LL + 42LL) * static_cast<int64_t>(Rounds - 1)));
+
+      CheckStatesMatch(Opt.Execute(OptChain, In), Ref.Execute(RefChain, In));
+      CheckStatesMatch(Opt.Execute(OptMulNeg, In), Ref.Execute(RefMulNeg, In));
+      CheckStatesMatch(Opt.Execute(OptNarrow, In), Ref.Execute(RefNarrow, In));
+    }
+  }
+}
