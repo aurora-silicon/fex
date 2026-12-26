@@ -27,6 +27,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <thread>
 #include <cstring>
 
@@ -388,6 +389,10 @@ int StartServer(std::string_view InterpreterPath, int watch_fd) {
     } while (bytes_read == -1 && errno == EINTR);
     close(fds[0]);
     if (bytes_read > 0 && error != 0) {
+      // The child still prints its messages. If it exits after SIGCHLD is restored, it stays as a zombie and a wait() of the guest
+      // returns it. While SIGCHLD is ignored, waitpid fails with ECHILD once the child is gone.
+      while (waitpid(pid, nullptr, 0) == -1 && errno == EINTR)
+        ;
       sigaction(SIGCHLD, &action, nullptr);
       return -1;
     }
