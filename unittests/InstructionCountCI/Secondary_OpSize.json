@@ -834,7 +834,7 @@
       ]
     },
     "extrq xmm0, xmm1": {
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 13,
       "Comment": [
         "SSE4a",
         "0x66 0x0f 0x79"
@@ -848,13 +848,11 @@
         "neg v0.2d, v2.2d",
         "ushl v2.2d, v16.2d, v0.2d",
         "mov x20, v3.d[0]",
-        "mrs x21, nzcv",
         "mov x0, #0xffffffffffffffff",
         "neg x1, x20",
         "lsr x20, x0, x1",
         "fmov d3, x20",
-        "and v16.16b, v2.16b, v3.16b",
-        "msr nzcv, x21"
+        "and v16.16b, v2.16b, v3.16b"
       ]
     },
     "haddpd xmm0, xmm1": {

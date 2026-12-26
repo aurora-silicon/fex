@@ -1551,12 +1551,11 @@
       "ExpectedArm64ASM": []
     },
     "shld ax, bx, 1": {
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "Comment": "0x0f 0xac",
       "ExpectedArm64ASM": [
-        "uxth w20, w6",
-        "lsr w20, w20, #15",
-        "orr x26, x20, x4, lsl #1",
+        "ubfx w20, w6, #15, #1",
+        "orr w26, w20, w4, lsl #1",
         "cmn wzr, w26, lsl #16",
         "eor x20, x4, #0x8000",
         "ubfx x20, x20, #15, #1",
@@ -1570,12 +1569,11 @@
       ]
     },
     "shld ax, bx, 15": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": "0x0f 0xac",
       "ExpectedArm64ASM": [
-        "uxth w20, w6",
-        "lsr w20, w20, #1",
-        "orr x26, x20, x4, lsl #15",
+        "ubfx w20, w6, #1, #15",
+        "orr w26, w20, w4, lsl #15",
         "cmn wzr, w26, lsl #16",
         "eor x20, x4, #0x2",
         "ubfx x20, x20, #1, #1",
@@ -1589,13 +1587,13 @@
       "ExpectedInstructionCount": 7,
       "Comment": "0x0f 0xac",
       "ExpectedArm64ASM": [
-        "orr x26, x6, x4, lsl #16",
-        "cmn wzr, w26, lsl #16",
+        "cmn wzr, w6, lsl #16",
         "eor x20, x4, #0x1",
         "mrs x21, nzcv",
         "bfi w21, w20, #29, #1",
         "msr nzcv, x21",
-        "bfxil x4, x26, #0, #16"
+        "bfxil x4, x6, #0, #16",
+        "mov x26, x6"
       ]
     },
     "shld ax, bx, 31": {
@@ -1743,22 +1741,20 @@
       ]
     },
     "shld ax, bx, cl": {
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 17,
       "Comment": "0x0f 0xad",
       "ExpectedArm64ASM": [
         "uxth w20, w6",
-        "uxth w21, w4",
-        "and x22, x7, #0x1f",
-        "orr x20, x20, x21, lsl #16",
-        "lsl x20, x20, x22",
+        "and x21, x7, #0x1f",
+        "orr x20, x20, x4, lsl #16",
+        "lsl x20, x20, x21",
         "lsr x20, x20, #16",
-        "and w0, w22, #0x1f",
-        "cbz w0, #+0x2c",
+        "cbz w21, #+0x2c",
         "cmn wzr, w20, lsl #16",
         "mov x26, x20",
-        "mvn x0, x20",
-        "eor w2, w21, w20",
+        "eor w2, w4, w20",
         "mrs x1, nzcv",
+        "mvn x0, x20",
         "lsr x0, x0, #16",
         "bfi w1, w0, #29, #1",
         "lsr w2, w2, #15",
@@ -1781,9 +1777,9 @@
         "ands w26, w20, w20",
         "neg w0, w7",
         "lsr w0, w4, w0",
-        "mvn x0, x0",
         "eor w2, w4, w20",
         "mrs x1, nzcv",
+        "mvn x0, x0",
         "bfi w1, w0, #29, #1",
         "lsr w2, w2, #31",
         "bfi w1, w2, #28, #1",
@@ -1805,9 +1801,9 @@
         "ands x26, x20, x20",
         "neg x0, x7",
         "lsr x0, x4, x0",
-        "mvn x0, x0",
         "eor x2, x4, x20",
         "mrs x1, nzcv",
+        "mvn x0, x0",
         "bfi w1, w0, #29, #1",
         "lsr x2, x2, #63",
         "bfi w1, w2, #28, #1",

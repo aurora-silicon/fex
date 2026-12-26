@@ -48,6 +48,7 @@ set(TESTS
   RIPAnchorAndCfinv
   SecureExecution
   Shebang
+  ShldShrdNzcv
   StringUtils
   SuspendAllThreads
   SwitchJumpTable
@@ -178,6 +179,7 @@ target_include_directories(RepScanOps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Sourc
 target_include_directories(RepStringOps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RetpolineLowering PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(ShldShrdNzcv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(SwitchJumpTable PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TinyLeafInline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(TPauseAndHBC PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -204,6 +206,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(ReadOnlyIATDevirt PRIVATE vixl::vixl)
   target_link_libraries(RepScanOps PRIVATE vixl::vixl)
   target_link_libraries(RepStringOps PRIVATE vixl::vixl)
+  target_link_libraries(ShldShrdNzcv PRIVATE vixl::vixl)
   target_link_libraries(SwitchJumpTable PRIVATE vixl::vixl)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
 endif()
@@ -222,6 +225,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(ReadOnlyIATDevirt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RepScanOps PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RepStringOps PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(ShldShrdNzcv PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(SwitchJumpTable PRIVATE VIXL_SIMULATOR=1)
 endif()
 

@@ -543,23 +543,7 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
     });
 
   case OP_SHIFTFLAGS:
-    // _ShiftFlags conditionally sets NZCV+PF, which we model here as a
-    // read-modify-write. Logically, it also conditionally makes AF undefined,
-    // which we model by omitting AF from both Read and Write sets (since
-    // "cond ? AF : undef" may be optimized to "AF").
-    return FlagInfo::Pack({
-      .Read = FLAG_NZCV | FLAG_P,
-      .Write = FLAG_NZCV | FLAG_P,
-      .CanEliminate = true,
-    });
-
-  case OP_ROTATEFLAGS:
-    // _RotateFlags conditionally sets CV, again modeled as RMW.
-    return FlagInfo::Pack({
-      .Read = FLAG_C | FLAG_V,
-      .Write = FLAG_C | FLAG_V,
-      .CanEliminate = true,
-    });
+  case OP_ROTATEFLAGS: return FlagInfo::Pack({.Special = true});
 
   case OP_RDRAND: return FlagInfo::Pack({.Write = FLAG_NZCV});
   case OP_WFET: return FlagInfo::Pack({.Write = FLAG_ALL});
@@ -1041,9 +1025,16 @@ FlagInfo DeadFlagCalculationEliminination::ClassifyAPFLG(IROp_Header* IROp, Flag
   switch (IROp->Op) {
   case OP_RMIFNZCV:
   case OP_CARRYINVERT:
-  case OP_ROTATEFLAGS:
-    // RMIF/CFINV/ROTATEFLAGS keep bits 26/27.
+    // RMIF/CFINV keep bits 26/27.
     return Info;
+
+  case OP_ROTATEFLAGS:
+    // FlagM rmif keeps bits 26/27; PreserveOtherFlags is cleared only when P/A are dead.
+    if (IROp->C<IR::IROp_RotateFlags>()->PreserveOtherFlags) {
+      return Info;
+    }
+    Write |= FLAG_P | FLAG_A;
+    break;
 
   case OP_CMPPAIRZ:
     // When PreserveOtherFlags is set, CmpPairZ restores NZCV including APFLG bits 26/27.
@@ -1057,10 +1048,18 @@ FlagInfo DeadFlagCalculationEliminination::ClassifyAPFLG(IROp_Header* IROp, Flag
 
   case OP_CONDADDNZCV:
   case OP_CONDSUBNZCV:
-  case OP_SHIFTFLAGS:
     // Conditionally computes PF/AF, else keeps them.
     Read |= FLAG_P | FLAG_A;
     Write |= FLAG_P | FLAG_A;
+    break;
+
+  case OP_SHIFTFLAGS:
+    // Conditionally computes PF/AF via tst/APFLGTestNarrow when N/Z/P is live;
+    // otherwise emits only rmif, preserving bits 26/27.
+    if (IROp->C<IR::IROp_ShiftFlags>()->LiveFlags & (FLAG_N | FLAG_Z | FLAG_P)) {
+      Read |= FLAG_P | FLAG_A;
+      Write |= FLAG_NZCV | FLAG_P | FLAG_A;
+    }
     break;
 
   default:
@@ -1135,6 +1134,26 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
     const auto* Op = IROp->C<IR::IROp_CmpPairZ>();
     return FlagInfo::Pack({
       .Write = Op->PreserveOtherFlags ? FLAG_Z : FLAG_NZCV,
+      .CanEliminate = true,
+    });
+  }
+
+  case OP_SHIFTFLAGS: {
+    const auto* Op = IROp->C<IR::IROp_ShiftFlags>();
+    const unsigned Live = Op->LiveFlags & (FLAG_NZCV | FLAG_P);
+    return FlagInfo::Pack({
+      .Read = Live,
+      .Write = ((Live & FLAG_NZCV) ? FLAG_NZCV : 0U) | (Live & FLAG_P),
+      .CanEliminate = true,
+    });
+  }
+
+  case OP_ROTATEFLAGS: {
+    const auto* Op = IROp->C<IR::IROp_RotateFlags>();
+    const unsigned Live = Op->LiveFlags & (FLAG_C | FLAG_V);
+    return FlagInfo::Pack({
+      .Read = Live,
+      .Write = Op->PreserveOtherFlags ? Live : FLAG_NZCV,
       .CanEliminate = true,
     });
   }
@@ -1260,8 +1279,8 @@ void DeadFlagCalculationEliminination::RemoveNode(IREmitter* IREmit, IRListView&
   }
 }
 
-// PF/AF bits (FLAG_P/FLAG_A) of its source that an RMIF/BFE/SBFE reads.
-static unsigned APFLGBitsUsed(IROp_Header* User) {
+// PF/AF bits (FLAG_P/FLAG_A) of its source that an RMIF/BFE/SBFE/TESTNZ reads.
+static unsigned APFLGBitsUsed(IRListView& CurrentIR, IROp_Header* User) {
   constexpr unsigned PFBit = 26;
   constexpr unsigned AFBit = 27;
   auto Covers = [](unsigned Lo, unsigned Hi, unsigned Bit) {
@@ -1287,13 +1306,23 @@ static unsigned APFLGBitsUsed(IROp_Header* User) {
     const unsigned Lo = Op->lsb, Hi = Op->lsb + Op->Width;
     return (Covers(Lo, Hi, PFBit) ? FLAG_P : 0u) | (Covers(Lo, Hi, AFBit) ? FLAG_A : 0u);
   }
+  case OP_TESTNZ: {
+    if (User->Size >= OpSize::i32Bit) {
+      const auto* RHS = CurrentIR.GetOp<IROp_Header>(User->Args[1]);
+      if (RHS->Op == OP_INLINECONSTANT) {
+        const uint64_t C = RHS->C<IR::IROp_InlineConstant>()->Constant;
+        return ((C & (1ULL << PFBit)) ? FLAG_P : 0u) | ((C & (1ULL << AFBit)) ? FLAG_A : 0u);
+      }
+    }
+    return FLAG_P | FLAG_A;
+  }
   default: return FLAG_P | FLAG_A;
   }
 }
 
 void DeadFlagCalculationEliminination::NoteLoadNZCVUses(IRListView& CurrentIR, IROp_Header* IROp) {
-  // Called for RMIF/BFE/SBFE only. Any other user of a LoadNZCV leaves its use
-  // count above Seen, which keeps the PF/AF read.
+  // Called for RMIF/BFE/SBFE/TESTNZ only. Any other user of a LoadNZCV leaves
+  // its use count above Seen, which keeps the PF/AF read.
   auto Src = IROp->Args[0];
   if (CurrentIR.GetOp<IROp_Header>(Src)->Op != OP_LOADNZCV) {
     return;
@@ -1302,7 +1331,7 @@ void DeadFlagCalculationEliminination::NoteLoadNZCVUses(IRListView& CurrentIR, I
   const auto ID = Src.ID().Value;
   Touch(ID, CurrentIR.GetNode(Src));
   ++Scratch.Seen[ID];
-  Scratch.NeedPA[ID] |= APFLGBitsUsed(IROp);
+  Scratch.NeedPA[ID] |= APFLGBitsUsed(CurrentIR, IROp);
 }
 
 CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
@@ -4613,6 +4642,66 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   // About the ops that stay
   BlockKinds Candidates = 0;
 
+  // Track single-user RMIF/BFE/TESTNZ consumers of LoadNZCV/LoadNZCVOnly during
+  // the backwards walk so single-bit flag saves can be lowered to cset and
+  // APFLG bit-26/27 reads stay narrowed even with intervening inline constants.
+  struct TrackedLoadNZCV {
+    Ref LoadNode;
+    Ref UserNode;
+    uint8_t EffectiveMask;
+    uint8_t UserCount;
+  };
+  std::array<TrackedLoadNZCV, 8> LoadNZCVUsers {};
+  size_t NumTrackedLoads = 0;
+
+  auto RecordLoadNZCVUser = [&](Ref LoadNode, Ref UserNode, uint8_t EffectiveMask) {
+    for (size_t i = 0; i < NumTrackedLoads; ++i) {
+      if (LoadNZCVUsers[i].LoadNode == LoadNode) {
+        if (LoadNZCVUsers[i].UserCount < 2) {
+          ++LoadNZCVUsers[i].UserCount;
+        }
+        return;
+      }
+    }
+    if (NumTrackedLoads < LoadNZCVUsers.size()) {
+      LoadNZCVUsers[NumTrackedLoads++] = {
+        .LoadNode = LoadNode,
+        .UserNode = UserNode,
+        .EffectiveMask = EffectiveMask,
+        .UserCount = 1,
+      };
+    }
+  };
+
+  auto TakeTrackedLoadNZCV = [&](Ref LoadNode, TrackedLoadNZCV& Out) -> bool {
+    for (size_t i = 0; i < NumTrackedLoads; ++i) {
+      if (LoadNZCVUsers[i].LoadNode == LoadNode) {
+        Out = LoadNZCVUsers[i];
+        LoadNZCVUsers[i] = LoadNZCVUsers[--NumTrackedLoads];
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto IsGPRWrapLocal = [&](OrderedNodeWrapper W) -> bool {
+    const auto Op = CurrentIR.GetOp<IR::IROp_Header>(W)->Op;
+    return Op != OP_INLINECONSTANT && Op != OP_INLINEENTRYPOINTOFFSET;
+  };
+
+  auto TryInlineOrConstLocal = [&](OrderedNodeWrapper W, uint64_t& Out) -> bool {
+    const auto* H = CurrentIR.GetOp<IR::IROp_Header>(W);
+    if (H->Op == OP_INLINECONSTANT) {
+      Out = H->C<IR::IROp_InlineConstant>()->Constant;
+      return true;
+    }
+    if (H->Op == OP_CONSTANT) {
+      Out = H->C<IR::IROp_Constant>()->Constant;
+      return true;
+    }
+    return false;
+  };
+
   // Iterate the block in reverse
   while (true) {
     auto [CodeNode, IROp] = CodeLast();
@@ -4643,7 +4732,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
       // APFLG: these keep PF/AF when their condition fails, and PF/AF feed
       // only their own PF/AF, so they read PF/AF only if those are needed later.
-      if (kAPFLG && !(FlagsRead & (FLAG_P | FLAG_A)) && (IROp->Op == OP_CONDADDNZCV || IROp->Op == OP_CONDSUBNZCV || IROp->Op == OP_SHIFTFLAGS)) {
+      if (kAPFLG && !(FlagsRead & (FLAG_P | FLAG_A)) && (IROp->Op == OP_CONDADDNZCV || IROp->Op == OP_CONDSUBNZCV)) {
         Info = FlagInfo::Pack({
           .Read = Info.Read() & ~(FLAG_P | FLAG_A),
           .Write = Info.Write(),
@@ -4653,22 +4742,182 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         });
       }
 
-      // APFLG: a LoadNZCV whose sole live user is an immediate BFE extracting
-      // only bits 26/27 (PF/AF) does not read N/Z/C/V.
+      // Narrow ShiftFlags and RotateFlags to only the live output flags.
+      if (IROp->Op == OP_SHIFTFLAGS) {
+        auto* Op = IROp->CW<IR::IROp_ShiftFlags>();
+        uint32_t EffectiveLive = Op->LiveFlags & FlagsRead & (FLAG_NZCV | FLAG_P);
+        if (!kAPFLG && Uses<kDryRun>(CurrentIR, CodeNode) > 0) {
+          EffectiveLive |= FLAG_P;
+        }
+        if (EffectiveLive == 0) {
+          Info = FlagInfo::Pack({.Write = 0, .CanEliminate = true});
+        } else {
+          if constexpr (!kDryRun) {
+            Op->LiveFlags = static_cast<uint8_t>(EffectiveLive);
+            // Free dead Src1/PFInput live ranges so RA avoids copies and dead LoadPF.
+            if ((EffectiveLive & (FLAG_C | FLAG_V)) == 0 && Op->Src1 != Op->Result) {
+              IREmit->ReplaceNodeArgument(CodeNode, IR::IROp_ShiftFlags::Src1_Index, CurrentIR.GetNode(Op->Result));
+            }
+            if (!kAPFLG && (EffectiveLive & FLAG_P) == 0 && Op->PFInput != Op->Result) {
+              IREmit->ReplaceNodeArgument(CodeNode, IR::IROp_ShiftFlags::PFInput_Index, CurrentIR.GetNode(Op->Result));
+            }
+            // Skip redundant shift-count masking in ShiftFlags when Src2 is already known to fit in ShiftMask.
+            if (Op->NeedMask && !Op->Src2.IsInvalid()) {
+              const uint64_t ShiftMask = Op->Size == OpSize::i64Bit ? 0x3f : 0x1f;
+              const uint32_t ShiftMaskBits = Op->Size == OpSize::i64Bit ? 6 : 5;
+              const auto* Src2Op = CurrentIR.GetOp<IROp_Header>(Op->Src2);
+              if (Src2Op->Op == OP_BFE && Src2Op->Size >= OpSize::i32Bit && Src2Op->C<IR::IROp_Bfe>()->Width <= ShiftMaskBits) {
+                Op->NeedMask = false;
+              } else if ((Src2Op->Op == OP_AND || Src2Op->Op == OP_ANDWITHFLAGS) && Src2Op->Size >= OpSize::i32Bit) {
+                for (unsigned i = 0; i < 2; ++i) {
+                  const auto* Src = CurrentIR.GetOp<IROp_Header>(Src2Op->Args[i]);
+                  uint64_t MaskConst {};
+                  bool HasConst = false;
+                  if (Src->Op == OP_INLINECONSTANT) {
+                    MaskConst = Src->C<IR::IROp_InlineConstant>()->Constant;
+                    HasConst = true;
+                  } else if (Src->Op == OP_CONSTANT) {
+                    MaskConst = Src->C<IR::IROp_Constant>()->Constant;
+                    HasConst = true;
+                  }
+                  if (HasConst) {
+                    if (Src2Op->Size == OpSize::i32Bit) {
+                      MaskConst &= 0xFFFF'FFFFULL;
+                    }
+                    if ((MaskConst & ~ShiftMask) == 0) {
+                      Op->NeedMask = false;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          const bool NeedTest = (EffectiveLive & (FLAG_N | FLAG_Z)) != 0 || (kAPFLG && (EffectiveLive & FLAG_P) != 0);
+          unsigned Read = EffectiveLive;
+          unsigned Write = ((EffectiveLive & FLAG_NZCV) ? FLAG_NZCV : 0U) | (EffectiveLive & FLAG_P);
+          if (kAPFLG && NeedTest) {
+            Write |= FLAG_NZCV | FLAG_P | FLAG_A;
+            Read |= (FlagsRead & (FLAG_P | FLAG_A));
+          }
+          Info = FlagInfo::Pack({
+            .Read = Read,
+            .Write = Write,
+            .CanEliminate = true,
+          });
+        }
+      } else if (IROp->Op == OP_ROTATEFLAGS) {
+        auto* Op = IROp->CW<IR::IROp_RotateFlags>();
+        const uint32_t EffectiveLive = Op->LiveFlags & FlagsRead & (FLAG_C | FLAG_V);
+        if (EffectiveLive == 0) {
+          Info = FlagInfo::Pack({.Write = 0, .CanEliminate = true});
+        } else {
+          constexpr uint32_t HostFlags = FLAG_NZCV | (kAPFLG ? (FLAG_P | FLAG_A) : 0U);
+          const bool PreserveOther = (FlagsRead & (HostFlags & ~EffectiveLive)) != 0;
+          if constexpr (!kDryRun) {
+            Op->LiveFlags = static_cast<uint8_t>(EffectiveLive);
+            if (!PreserveOther) {
+              Op->PreserveOtherFlags = false;
+            }
+          }
+          Info = FlagInfo::Pack({
+            .Read = EffectiveLive,
+            .Write = PreserveOther ? EffectiveLive : HostFlags,
+            .CanEliminate = true,
+          });
+        }
+      }
+
+      // Single-bit LoadNZCV/LoadNZCVOnly lowering (cset) and APFLG bit-26/27 narrowing.
       bool NarrowedLoadNZCV = false;
-      if (kAPFLG && IROp->Op == OP_LOADNZCV && Uses<kDryRun>(CurrentIR, CodeNode) == 1) {
-        const auto NextWrap = CodeNode->Header.Next;
-        if (!NextWrap.IsInvalid()) {
-          Ref NextNode = CurrentIR.GetNode(NextWrap);
-          const auto* NextHeader = CurrentIR.GetOp<IROp_Header>(NextNode);
-          if (NextHeader->Op == OP_BFE && Uses<kDryRun>(CurrentIR, NextNode) > 0) {
-            const auto* Bfe = NextHeader->C<IR::IROp_Bfe>();
-            if (Bfe->Src.ID() == CurrentIR.GetID(CodeNode) && Bfe->lsb >= 26 && (Bfe->lsb + Bfe->Width) <= 28) {
+      if (IROp->Op == OP_LOADNZCV || IROp->Op == OP_LOADNZCVONLY) {
+        TrackedLoadNZCV Tracked {};
+        const bool HasTracked = TakeTrackedLoadNZCV(CodeNode, Tracked);
+        if (HasTracked && Tracked.UserCount == 1 && Uses<kDryRun>(CurrentIR, CodeNode) == 1) {
+          Ref UserNode = Tracked.UserNode;
+          auto* UserOp = CurrentIR.GetOp<IROp_Header>(UserNode);
+          auto MapNZCVBit = [](unsigned Bit, CondClass& OutCond, unsigned& OutFlag) -> bool {
+            switch (Bit) {
+            case 28:
+              OutCond = CondClass::VS;
+              OutFlag = FLAG_V;
+              return true;
+            case 29:
+              OutCond = CondClass::UGE;
+              OutFlag = FLAG_C;
+              return true;
+            case 30:
+              OutCond = CondClass::EQ;
+              OutFlag = FLAG_Z;
+              return true;
+            case 31:
+              OutCond = CondClass::MI;
+              OutFlag = FLAG_N;
+              return true;
+            default: return false;
+            }
+          };
+
+          if (UserOp->Op == OP_RMIFNZCV && std::has_single_bit(Tracked.EffectiveMask)) {
+            auto* Rmif = UserOp->CW<IR::IROp_RmifNZCV>();
+            const unsigned DestBit = std::countr_zero(Tracked.EffectiveMask);
+            const unsigned SrcBit = (Rmif->Rotate + DestBit) & 63U;
+            CondClass Cond {};
+            unsigned SingleFlag {};
+            if (MapNZCVBit(SrcBit, Cond, SingleFlag)) {
+              if constexpr (kDryRun) {
+                Info = FlagInfo::Pack({.Read = SingleFlag});
+                NarrowedLoadNZCV = true;
+              } else {
+                IREmit->SetWriteCursorBefore(CodeNode);
+                Ref One = IREmit->_InlineConstant(1);
+                Ref Zero = IREmit->_InlineConstant(0);
+                Ref NewSel = IREmit->_NZCVSelect(OpSize::i32Bit, Cond, One, Zero);
+                IREmit->ReplaceUsesWithAfter(CodeNode, NewSel, CurrentIR.at(CodeNode));
+                Rmif->Rotate = static_cast<uint8_t>((64U - DestBit) & 63U);
+                RemoveNode<false>(IREmit, CurrentIR, CodeNode, IROp);
+                Eliminated = true;
+                NarrowedLoadNZCV = true;
+              }
+            }
+          } else if (UserOp->Op == OP_BFE && Uses<kDryRun>(CurrentIR, UserNode) > 0) {
+            const auto* Bfe = UserOp->C<IR::IROp_Bfe>();
+            if (kAPFLG && Bfe->lsb >= 26 && (Bfe->lsb + Bfe->Width) <= 28) {
               const unsigned Lo = Bfe->lsb;
               const unsigned Hi = Bfe->lsb + Bfe->Width;
               const unsigned ReadPA = ((Lo <= 26 && 26 < Hi) ? FLAG_P : 0U) | ((Lo <= 27 && 27 < Hi) ? FLAG_A : 0U);
               Info = FlagInfo::Pack({.Read = ReadPA});
               NarrowedLoadNZCV = true;
+            } else if (Bfe->Width == 1 && Bfe->lsb >= 28 && Bfe->lsb <= 31) {
+              CondClass Cond {};
+              unsigned SingleFlag {};
+              if (MapNZCVBit(Bfe->lsb, Cond, SingleFlag)) {
+                if constexpr (kDryRun) {
+                  Info = FlagInfo::Pack({.Read = SingleFlag});
+                  NarrowedLoadNZCV = true;
+                } else {
+                  const OpSize SelSize = (UserOp->Size == OpSize::i64Bit) ? OpSize::i64Bit : OpSize::i32Bit;
+                  IREmit->SetWriteCursorBefore(CodeNode);
+                  Ref One = IREmit->_InlineConstant(1);
+                  Ref Zero = IREmit->_InlineConstant(0);
+                  Ref NewSel = IREmit->_NZCVSelect(SelSize, Cond, One, Zero);
+                  IREmit->ReplaceUsesWithAfter(UserNode, NewSel, CurrentIR.at(UserNode));
+                  IREmit->Remove(UserNode);
+                  RemoveNode<false>(IREmit, CurrentIR, CodeNode, IROp);
+                  Eliminated = true;
+                  NarrowedLoadNZCV = true;
+                }
+              }
+            }
+          } else if (kAPFLG && UserOp->Op == OP_TESTNZ && UserOp->Size >= OpSize::i32Bit) {
+            const auto* RHS = CurrentIR.GetOp<IROp_Header>(UserOp->Args[1]);
+            if (RHS->Op == OP_INLINECONSTANT) {
+              const uint64_t C = RHS->C<IR::IROp_InlineConstant>()->Constant;
+              if (C != 0 && (C & ~((1ULL << 26) | (1ULL << 27))) == 0) {
+                const unsigned ReadPA = ((C & (1ULL << 26)) ? FLAG_P : 0U) | ((C & (1ULL << 27)) ? FLAG_A : 0U);
+                Info = FlagInfo::Pack({.Read = ReadPA});
+                NarrowedLoadNZCV = true;
+              }
             }
           }
         }
@@ -4689,7 +4938,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
       const uint32_t PreFlagsRead = FlagsRead;
       uint32_t LiveFlags = PreFlagsRead;
-      if (!Info.Trivial()) {
+      if (!Eliminated && !Info.Trivial()) {
         if ((FlagsRead & Info.Write()) == 0) {
           if constexpr (kAPFLG && !kDryRun) {
             // If all NZCV flags are dead after a narrow compare/add but its
@@ -4751,6 +5000,121 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           constexpr uint32_t OtherHostFlags = (FLAG_N | FLAG_C | FLAG_V) | (kAPFLG ? (FLAG_P | FLAG_A) : 0);
           if ((PreFlagsRead & OtherHostFlags) == 0) {
             IROp->CW<IR::IROp_CmpPairZ>()->PreserveOtherFlags = false;
+          }
+        }
+
+        // RmifNZCV dead-CF ADCX / dead-OF ADOX elimination + live-mask narrowing.
+        if (IROp->Op == OP_RMIFNZCV && !Eliminated) {
+          auto* Rmif = IROp->CW<IR::IROp_RmifNZCV>();
+          const auto* RmifSrcH = CurrentIR.GetOp<IROp_Header>(Rmif->Src);
+          const bool SrcIsLoadNZCV = RmifSrcH->Op == OP_LOADNZCV || RmifSrcH->Op == OP_LOADNZCVONLY;
+
+          if constexpr (!kDryRun) {
+            // If RmifNZCV restores every live NZCV flag directly from LoadNZCV (Rotate == 28),
+            // try eliminating the entire flag-save/restore for dead-CF ADCX or dead-OF ADOX.
+            if (SrcIsLoadNZCV && Rmif->Rotate == 28 && (PreFlagsRead & FLAG_NZCV & ~Rmif->Mask) == 0 &&
+                (!kAPFLG || (PreFlagsRead & (FLAG_P | FLAG_A)) == 0)) {
+              Ref LoadNode = CurrentIR.GetNode(Rmif->Src);
+              Ref AdcNode = nullptr;
+              Ref CondSub1 = nullptr;
+              Ref CondSub2 = nullptr;
+              bool SawCarryInvert = false;
+              bool Safe = true;
+              bool ReachedLoad = false;
+
+              auto Walk = CodeNode->Header.Previous;
+              for (uint32_t Steps = 0; Steps < 16 && !Walk.IsInvalid(); ++Steps) {
+                Ref WNode = CurrentIR.GetNode(Walk);
+                if (WNode == LoadNode) {
+                  ReachedLoad = true;
+                  break;
+                }
+                const auto* WH = CurrentIR.GetOp<IROp_Header>(WNode);
+                if (WH->Op == OP_BEGINBLOCK || IR::ImplicitFlagClobber(WH->Op)) {
+                  Safe = false;
+                  break;
+                }
+                if (WH->Op == OP_ADCWITHFLAGS || WH->Op == OP_ADC) {
+                  if (AdcNode != nullptr || CondSub1 != nullptr) {
+                    Safe = false;
+                    break;
+                  }
+                  AdcNode = WNode;
+                } else if (WH->Op == OP_CARRYINVERT) {
+                  if (AdcNode == nullptr || CondSub1 != nullptr || (PreFlagsRead & FLAG_C) != 0) {
+                    Safe = false;
+                    break;
+                  }
+                  SawCarryInvert = true;
+                } else if (WH->Op == OP_CONDSUBNZCV) {
+                  if (AdcNode == nullptr) {
+                    if (CondSub2 != nullptr || WNode->GetUses() != 0) {
+                      Safe = false;
+                      break;
+                    }
+                    CondSub2 = WNode;
+                  } else {
+                    const auto* CS = WH->C<IR::IROp_CondSubNZCV>();
+                    uint64_t C0 {}, C1 {};
+                    if (CondSub1 != nullptr || SawCarryInvert || (CS->Cond != CondClass::FU && CS->Cond != CondClass::VS) || CS->FalseNZCV != 0 ||
+                        !TryInlineOrConstLocal(CS->Src1, C0) || C0 != 0 || !TryInlineOrConstLocal(CS->Src2, C1) || C1 != 0) {
+                      Safe = false;
+                      break;
+                    }
+                    CondSub1 = WNode;
+                  }
+                } else {
+                  const FlagInfo WInfo = Classify<kAPFLG>(const_cast<IROp_Header*>(WH));
+                  if (WInfo.Write() != 0 || WInfo.Read() != 0) {
+                    Safe = false;
+                    break;
+                  }
+                }
+                Walk = WNode->Header.Previous;
+              }
+
+              if (Safe && ReachedLoad && AdcNode != nullptr) {
+                auto* AdcH = CurrentIR.GetOp<IROp_Header>(AdcNode);
+                if (CondSub1 == nullptr && CondSub2 == nullptr && (PreFlagsRead & FLAG_C) == 0) {
+                  // Dead-CF ADCX with live preserved flags: downgrade AdcWithFlags -> Adc and drop RmifNZCV.
+                  if (AdcH->Op == OP_ADCWITHFLAGS) {
+                    AdcH->Op = OP_ADC;
+                  }
+                  RemoveNode<false>(IREmit, CurrentIR, CodeNode, IROp);
+                  Eliminated = true;
+                } else if (CondSub1 != nullptr && !SawCarryInvert && (PreFlagsRead & FLAG_V) == 0 &&
+                           (AdcH->Size == OpSize::i32Bit || AdcH->Size == OpSize::i64Bit) && IsGPRWrapLocal(AdcH->Args[0]) &&
+                           IsGPRWrapLocal(AdcH->Args[1])) {
+                  // Dead-OF ADOX with live preserved flags: lower to cinc(vs) + add and drop flag save/restore.
+                  Ref SrcNode = CurrentIR.GetNode(AdcH->Args[0]);
+                  Ref BeforeNode = CurrentIR.GetNode(AdcH->Args[1]);
+                  IREmit->SetWriteCursorBefore(AdcNode);
+                  Ref Inc = IREmit->_NZCVSelectIncrement(AdcH->Size, CondClass::FNU, BeforeNode, BeforeNode);
+                  Ref Sum = IREmit->_Add(AdcH->Size, SrcNode, Inc);
+                  IREmit->ReplaceUsesWithAfter(AdcNode, Sum, CurrentIR.at(AdcNode));
+                  IREmit->Remove(AdcNode);
+                  IREmit->Remove(CondSub1);
+                  if (CondSub2) {
+                    IREmit->Remove(CondSub2);
+                  }
+                  RemoveNode<false>(IREmit, CurrentIR, CodeNode, IROp);
+                  Eliminated = true;
+                }
+              }
+            }
+          }
+
+          if (!Eliminated) {
+            const uint8_t NeededMask = static_cast<uint8_t>(Rmif->Mask & PreFlagsRead);
+            if constexpr (!kDryRun) {
+              if (NeededMask != Rmif->Mask && NeededMask != 0) {
+                Rmif->Mask = NeededMask;
+                Info = Classify<kAPFLG>(IROp);
+              }
+            }
+            if (SrcIsLoadNZCV && NeededMask != 0) {
+              RecordLoadNZCVUser(CurrentIR.GetNode(Rmif->Src), CodeNode, NeededMask);
+            }
           }
         }
 
@@ -4949,12 +5313,11 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           }
         }
 
-        FlagsRead &= ~Info.Write();
-
-        // If we eliminated the instruction, we eliminate its read too. This
-        // check is required to ensure the pass converges locally in a single
-        // iteration.
+        // If we eliminated the instruction, preserve FlagsRead unchanged (for
+        // dead writes, FlagsRead & Info.Write() is already 0; for flag-save/restore
+        // elision on ADCX/ADOX, live flags now pass through untouched).
         if (!Eliminated) {
+          FlagsRead &= ~Info.Write();
           FlagsRead |= Info.Read();
         }
       }
@@ -4969,11 +5332,26 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         }
       }
 
-      if (kSolve && !Eliminated && (IROp->Op == OP_RMIFNZCV || IROp->Op == OP_BFE || IROp->Op == OP_SBFE)) {
+      if (kAPFLG && !Eliminated && IROp->Op == OP_TESTNZ && IROp->Size >= OpSize::i32Bit) {
+        const auto* Src1H = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
+        if (Src1H->Op == OP_LOADNZCV) {
+          RecordLoadNZCVUser(CurrentIR.GetNode(IROp->Args[0]), CodeNode, 0);
+        }
+      }
+
+      if (kSolve && !Eliminated && (IROp->Op == OP_RMIFNZCV || IROp->Op == OP_BFE || IROp->Op == OP_SBFE || IROp->Op == OP_TESTNZ)) {
         NoteLoadNZCVUses(CurrentIR, IROp);
       } else if (kAPFLG && !kSolve && !Eliminated && IROp->Op == OP_STOREAPFLG &&
                  (ExitOp->Op == OP_JUMP || ExitOp->Op == OP_CONDJUMP || ExitOp->Op == OP_SWITCHJUMP)) {
         Scratch.WriteBack |= IsPFAFWriteBack(CurrentIR, IROp);
+      }
+    }
+
+    // Track single-bit BFE users of LoadNZCV/LoadNZCVOnly even outside kSolve.
+    if (!Eliminated && IROp->Op == OP_BFE) {
+      const auto* BfeSrcH = CurrentIR.GetOp<IROp_Header>(IROp->Args[0]);
+      if (BfeSrcH->Op == OP_LOADNZCV || BfeSrcH->Op == OP_LOADNZCVONLY) {
+        RecordLoadNZCVUser(CurrentIR.GetNode(IROp->Args[0]), CodeNode, 0);
       }
     }
 

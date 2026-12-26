@@ -1582,6 +1582,13 @@ protected:
        * overwrites all flags; before the first memory load, NZCV is preserved.
        */
       return;
+
+    case OP_CAS:
+      /* On LSE platforms, casal preserves NZCV; LL/SC fallback uses cmp. */
+      if (CTX->HostFeatures.SupportsAtomics) {
+        return;
+      }
+      break;
     default: break;
     }
 
@@ -3324,9 +3331,10 @@ private:
   void HandleShift(X86Tables::DecodedOp Op, Ref Result, Ref Dest, ShiftType Shift, Ref Src) {
     if (APFLG()) {
       // The lowering leaves PF (and AF = 0) in NZCV, or keeps both for a zero
-      // shift. Its GPR result is unused.
+      // shift. Its GPR result is unused; pass Result as PFInput to avoid
+      // materializing a dummy constant.
       HandleNZCV_RMW();
-      _ShiftFlags(OpSizeFromSrc(Op), Result, Dest, Shift, Src, Constant(0), CFInverted);
+      _ShiftFlags(OpSizeFromSrc(Op), Result, Dest, Shift, Src, Result, CFInverted);
       StoreResultGPR(Op, Result);
       return;
     }

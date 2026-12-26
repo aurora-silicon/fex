@@ -711,6 +711,10 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
 
   case OP_SHIFTFLAGS: {
     if (ArgIdx == IROp_ShiftFlags::Src2_Index) {
+      const auto* SF = Op->C<IROp_ShiftFlags>();
+      if (!SF->NeedMask) {
+        return (Op->Size == OpSize::i64Bit) ? ~0ULL : 0xFFFF'FFFFULL;
+      }
       return (Op->Size == OpSize::i64Bit) ? 0x3FULL : 0x1FULL;
     }
     return ~0ULL;

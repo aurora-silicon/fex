@@ -1567,14 +1567,16 @@
           "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
         ]
       },
-      "GPR = ShiftFlags OpSize:$Size, GPR:$Result, GPR:$Src1, ShiftType:$Shift, GPR:$Src2, GPR:$PFInput, i1:$InvertCF": {
+      "GPR = ShiftFlags OpSize:$Size, GPR:$Result, GPR:$Src1, ShiftType:$Shift, GPR:$Src2, GPR:$PFInput, i1:$InvertCF, u8:$LiveFlags{0x3F}, i1:$NeedMask{true}": {
         "Desc": ["Set NZCV flags for specified variable integer shift with given result.",
-                 "Returns updated raw PF."],
+                 "Returns updated raw PF. LiveFlags bitmask (V=1, C=2, Z=4, N=8, P=16, A=32) restricts which flags are computed.",
+                 "NeedMask indicates whether Src2 must be masked to 5/6 bits before checking for zero."],
         "HasSideEffects": true,
         "DestSize": "OpSize::i64Bit"
       },
-      "RotateFlags OpSize:$Size, GPR:$Result, GPR:$Shift, i1:$Left": {
-        "Desc": ["Set NZCV flags for specified variable integer rotate with given result."],
+      "RotateFlags OpSize:$Size, GPR:$Result, GPR:$Shift, i1:$Left, u8:$LiveFlags{0x3}, i1:$PreserveOtherFlags{true}": {
+        "Desc": ["Set NZCV flags for specified variable integer rotate with given result.",
+                 "LiveFlags bitmask (V=1, C=2) restricts which flags are computed; PreserveOtherFlags preserves non-CV host flags."],
         "HasSideEffects": true
       },
       "GPR = Ror OpSize:#Size, GPR:$Src1, GPR:$Src2": {
@@ -1767,8 +1769,7 @@
                  "0 is special cased to full-mask",
                  "Special operation for SSE4a bitmask generation."
         ],
-        "DestSize": "FEXCore::IR::OpSize::i64Bit",
-        "ImplicitFlagClobber": true
+        "DestSize": "FEXCore::IR::OpSize::i64Bit"
       },
 
       "GPR = Extr OpSize:#Size, GPR:$Upper, GPR:$Lower, u8:$LSB": {

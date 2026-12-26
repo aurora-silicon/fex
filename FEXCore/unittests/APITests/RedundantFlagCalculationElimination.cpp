@@ -1638,3 +1638,331 @@ TEST_CASE("RFCE - CmpPairZ dead elimination and PreserveOtherFlags tightening (F
     CHECK(RunCase(APFLG, LiveAfterKind::ZAndAF) == std::pair {true, APFLG});
   }
 }
+
+TEST_CASE("RFCE - ShiftFlags and RotateFlags live-flag narrowing and elimination") {
+  for (const bool APFLG : {false, true}) {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    auto Pass = CreateDeadFlagCalculationEliminination(APFLG);
+
+    // 1. ShiftFlags with only ZF live narrows LiveFlags to FLAG_Z (4) and frees Src1 & PFInput.
+    {
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71000, 0, 1, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      Ref Dst = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Src = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      Ref OldPF = IREmit._LoadPF(OpSize::i64Bit);
+      Ref Res = IREmit._Lshl(OpSize::i64Bit, Dst, Src);
+      Ref SF = IREmit._ShiftFlags(OpSize::i64Bit, Res, Dst, ShiftType::LSL, Src, OldPF, true);
+      if (!APFLG) {
+        IREmit._StorePF(SF, OpSize::i64Bit);
+      }
+      Ref Sel = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::EQ, Res, Src);
+      Ref St = IREmit._StoreRegister(Sel, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+      IREmit._InvalidateFlags(~0U);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      Pass->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      bool FoundSF = false;
+      for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+        if (IROp->Op == OP_SHIFTFLAGS) {
+          FoundSF = true;
+          const auto* Op = IROp->C<IROp_ShiftFlags>();
+          CHECK(Op->LiveFlags == (1U << 2));
+          CHECK(Op->NeedMask);
+          CHECK(Op->Src1 == Op->Result);
+          if (!APFLG) {
+            CHECK(Op->PFInput == Op->Result);
+          }
+        }
+      }
+      CHECK(FoundSF);
+    }
+
+    // 1b. ShiftFlags clears NeedMask when Src2 is already masked within ShiftMask.
+    {
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71080, 0, 1, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      Ref Dst = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Src = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      Ref MaskedSrc = IREmit._And(OpSize::i64Bit, Src, IREmit._InlineConstant(0x1F));
+      Ref Res = IREmit._Lshl(OpSize::i32Bit, Dst, MaskedSrc);
+      IREmit._ShiftFlags(OpSize::i16Bit, Res, Dst, ShiftType::LSL, MaskedSrc, Res, true);
+      Ref Sel = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::EQ, Res, Src);
+      Ref St = IREmit._StoreRegister(Sel, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+      IREmit._InvalidateFlags(~0U);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      Pass->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      bool FoundSF = false;
+      for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+        if (IROp->Op == OP_SHIFTFLAGS) {
+          FoundSF = true;
+          const auto* Op = IROp->C<IROp_ShiftFlags>();
+          CHECK(Op->LiveFlags == (1U << 2));
+          CHECK_FALSE(Op->NeedMask);
+        }
+      }
+      CHECK(FoundSF);
+    }
+
+    // 2. ShiftFlags eliminated completely even when only APFLG AF is live (AF is undefined for shifts).
+    {
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71100, 0, 1, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      Ref Dst = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Src = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      Ref Res = IREmit._Lshl(OpSize::i64Bit, Dst, Src);
+      IREmit._ShiftFlags(OpSize::i64Bit, Res, Dst, ShiftType::LSL, Src, Res, true);
+      if (APFLG) {
+        Ref NZCV = IREmit._LoadNZCV();
+        Ref AFBit = IREmit._Bfe(OpSize::i32Bit, 1, 27, NZCV);
+        Ref St = IREmit._StoreRegister(AFBit, OpSize::i32Bit);
+        St->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+      } else {
+        Ref AF = IREmit._LoadAF(OpSize::i64Bit);
+        Ref St = IREmit._StoreRegister(AF, OpSize::i64Bit);
+        St->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+      }
+      IREmit._InvalidateFlags(~0U);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      Pass->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      bool FoundSF = false;
+      for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+        FoundSF |= IROp->Op == OP_SHIFTFLAGS;
+      }
+      CHECK_FALSE(FoundSF);
+    }
+
+    // 3. RotateFlags narrows LiveFlags to C-only and clears PreserveOtherFlags when non-CV flags are dead.
+    {
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71200, 0, 1, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      Ref Val = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Sh = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      Ref Rot = IREmit._Ror(OpSize::i64Bit, Val, Sh);
+      IREmit._RotateFlags(OpSize::i64Bit, Rot, Sh, false);
+      Ref Sel = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::ULT, Rot, Val);
+      Ref St = IREmit._StoreRegister(Sel, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+      IREmit._InvalidateFlags(~0U);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      Pass->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      bool FoundRF = false;
+      for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+        if (IROp->Op == OP_ROTATEFLAGS) {
+          FoundRF = true;
+          const auto* Op = IROp->C<IROp_RotateFlags>();
+          CHECK(Op->LiveFlags == (1U << 1));
+          CHECK_FALSE(Op->PreserveOtherFlags);
+        }
+      }
+      CHECK(FoundRF);
+    }
+  }
+}
+
+TEST_CASE("RFCE - RmifNZCV mask narrowing, single-bit LoadNZCV cset, dead-CF ADCX, dead-OF ADOX, and APFLG TestNZ narrowing") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  auto Pass = CreateDeadFlagCalculationEliminination(/*APFLG=*/false);
+
+  // 1. RmifNZCV narrowed to single live bit replaces sole-user LoadNZCV with NZCVSelect(cset) and updates Rotate.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x72000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    Ref OldNZCV = IREmit._LoadNZCV();
+    Ref Sum = IREmit._AdcWithFlags(OpSize::i64Bit, R0, R1);
+    IREmit._RmifNZCV(OldNZCV, 28, 0xD); // N, Z, V preserved; C from ADCX
+    Ref StSum = IREmit._StoreRegister(Sum, OpSize::i64Bit);
+    StSum->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+    // Only C and V are live (N and Z are dead) -> RmifNZCV narrows to V only -> LoadNZCV becomes cset vs!
+    Ref KeepC = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::UGE, R0, R1);
+    Ref KeepV = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::VS, R0, R1);
+    Ref StC = IREmit._StoreRegister(KeepC, OpSize::i64Bit);
+    StC->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+    Ref StV = IREmit._StoreRegister(KeepV, OpSize::i64Bit);
+    StV->Reg = PhysicalRegister(RegClass::GPRFixed, 3).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasLoadNZCV = false;
+    bool FoundRmif = false;
+    uint8_t RmifMask = 0;
+    uint8_t RmifRotate = 0;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      HasLoadNZCV |= (IROp->Op == OP_LOADNZCV || IROp->Op == OP_LOADNZCVONLY);
+      if (IROp->Op == OP_RMIFNZCV) {
+        FoundRmif = true;
+        RmifMask = IROp->C<IROp_RmifNZCV>()->Mask;
+        RmifRotate = IROp->C<IROp_RmifNZCV>()->Rotate;
+      }
+    }
+    CHECK_FALSE(HasLoadNZCV);
+    CHECK(FoundRmif);
+    CHECK(RmifMask == 0x1);
+    CHECK(RmifRotate == 0);
+  }
+
+  // 2. Dead-CF ADCX with live V/Z downgrades AdcWithFlags -> Adc and drops LoadNZCV + RmifNZCV.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x72100, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    Ref OldNZCV = IREmit._LoadNZCV();
+    Ref Sum = IREmit._AdcWithFlags(OpSize::i64Bit, R0, R1);
+    IREmit._RmifNZCV(OldNZCV, 28, 0xD);
+    Ref StSum = IREmit._StoreRegister(Sum, OpSize::i64Bit);
+    StSum->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+    Ref KeepZ = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::EQ, R0, R1);
+    Ref KeepV = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::VS, R0, R1);
+    Ref StZ = IREmit._StoreRegister(KeepZ, OpSize::i64Bit);
+    StZ->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+    Ref StV = IREmit._StoreRegister(KeepV, OpSize::i64Bit);
+    StV->Reg = PhysicalRegister(RegClass::GPRFixed, 3).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasLoadNZCV = false, HasRmif = false, HasAdcWithFlags = false, HasAdc = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      HasLoadNZCV |= (IROp->Op == OP_LOADNZCV || IROp->Op == OP_LOADNZCVONLY);
+      HasRmif |= (IROp->Op == OP_RMIFNZCV);
+      HasAdcWithFlags |= (IROp->Op == OP_ADCWITHFLAGS);
+      HasAdc |= (IROp->Op == OP_ADC);
+    }
+    CHECK_FALSE(HasLoadNZCV);
+    CHECK_FALSE(HasRmif);
+    CHECK_FALSE(HasAdcWithFlags);
+    CHECK(HasAdc);
+  }
+
+  // 3. Dead-OF ADOX with live C/Z rewrites to NZCVSelectIncrement(FNU) + Add and drops LoadNZCV/CondSubNZCV/RmifNZCV.
+  {
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x72200, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    Ref Zero = IREmit._Constant(0);
+    Ref OldNZCV = IREmit._LoadNZCV();
+    IREmit._CondSubNZCV(OpSize::i32Bit, Zero, Zero, CondClass::FU, 0x0);
+    Ref Sum = IREmit._AdcWithFlags(OpSize::i64Bit, R0, R1);
+    IREmit._CondSubNZCV(OpSize::i32Bit, Zero, Zero, CondClass::ULT, 0x1);
+    IREmit._RmifNZCV(OldNZCV, 28, 0xE);
+    Ref StSum = IREmit._StoreRegister(Sum, OpSize::i64Bit);
+    StSum->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+    Ref KeepC = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::UGE, R0, R1);
+    Ref KeepZ = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::EQ, R0, R1);
+    Ref StC = IREmit._StoreRegister(KeepC, OpSize::i64Bit);
+    StC->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+    Ref StZ = IREmit._StoreRegister(KeepZ, OpSize::i64Bit);
+    StZ->Reg = PhysicalRegister(RegClass::GPRFixed, 3).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    Pass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasLoadNZCV = false, HasRmif = false, HasCondSub = false, HasInc = false, HasAdd = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      HasLoadNZCV |= (IROp->Op == OP_LOADNZCV || IROp->Op == OP_LOADNZCVONLY);
+      HasRmif |= (IROp->Op == OP_RMIFNZCV);
+      HasCondSub |= (IROp->Op == OP_CONDSUBNZCV);
+      HasInc |= (IROp->Op == OP_NZCVSELECTINCREMENT);
+      HasAdd |= (IROp->Op == OP_ADD);
+    }
+    CHECK_FALSE(HasLoadNZCV);
+    CHECK_FALSE(HasRmif);
+    CHECK_FALSE(HasCondSub);
+    CHECK(HasInc);
+    CHECK(HasAdd);
+  }
+
+  // 4. APFLG: sole-user TestNZ(LoadNZCV, 1 << 26) narrows LoadNZCV to read only FLAG_P,
+  //    allowing a preceding dead-NZCV producer (like RmifNZCV on NZCV only) to be eliminated.
+  {
+    auto APFLGPass = CreateDeadFlagCalculationEliminination(/*APFLG=*/true);
+    IREmit.ReownOrClaimBuffer();
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x72300, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref R0 = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref R1 = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    Ref Sum = IREmit._AddWithFlags(OpSize::i64Bit, R0, R1);
+    IREmit._RmifNZCV(R0, 0, 0xF); // writes NZCV only, preserves APFLG PF/AF
+    Ref NZCV = IREmit._LoadNZCV();
+    IREmit._TestNZ(OpSize::i32Bit, NZCV, IREmit._InlineConstant(1ULL << 26));
+    Ref Sel = IREmit._NZCVSelect(OpSize::i64Bit, CondClass::NEQ, Sum, R1);
+    Ref St = IREmit._StoreRegister(Sel, OpSize::i64Bit);
+    St->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    APFLGPass->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool HasRmif = false, HasTestNZ = false, HasSelect = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      HasRmif |= (IROp->Op == OP_RMIFNZCV);
+      HasTestNZ |= (IROp->Op == OP_TESTNZ);
+      HasSelect |= (IROp->Op == OP_NZCVSELECT);
+    }
+    CHECK_FALSE(HasRmif);
+    CHECK(HasTestNZ);
+    CHECK(HasSelect);
+  }
+}
