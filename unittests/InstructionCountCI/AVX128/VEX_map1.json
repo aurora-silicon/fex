@@ -2204,30 +2204,27 @@
       ]
     },
     "vshufps xmm0, xmm1, xmm2, 00b": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 1 0b00 0xC6 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v17.s[0]",
-        "dup v3.4s, v18.s[0]",
-        "zip1 v16.2d, v2.2d, v3.2d",
+        "zip1 v2.4s, v17.4s, v18.4s",
+        "zip1 v16.4s, v2.4s, v2.4s",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vshufps ymm0, ymm1, ymm2, 00b": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Map 1 0b00 0xC6 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #208]",
-        "dup v4.4s, v17.s[0]",
-        "dup v5.4s, v18.s[0]",
-        "zip1 v16.2d, v4.2d, v5.2d",
-        "dup v2.4s, v2.s[0]",
-        "dup v3.4s, v3.s[0]",
-        "zip1 v2.2d, v2.2d, v3.2d",
+        "zip1 v4.4s, v17.4s, v18.4s",
+        "zip1 v16.4s, v4.4s, v4.4s",
+        "zip1 v2.4s, v2.4s, v3.4s",
+        "zip1 v2.4s, v2.4s, v2.4s",
         "str q2, [x28, #192]"
       ]
     },

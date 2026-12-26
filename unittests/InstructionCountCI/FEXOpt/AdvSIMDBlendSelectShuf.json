@@ -1,0 +1,265 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify AdvSIMD codegen improvements for:",
+    "1) Variable blend canonical-mask sshr elimination, negative width guards, mask shift reuse, and zero-source folding.",
+    "2) Bitwise select fusion (AND + ANDN + OR/XOR -> VBSL) for live-out intermediates, killed intermediates, and SSE2 copy-forwarding.",
+    "3) SHUFPS/VSHUFPS upgraded non-destructive two-step double-dup immediates.",
+    "4) VINSERTPS zero-extended lane 2/0, alternating zero-mask trn1/trn2, and zero-offset ld1 fast paths."
+  ],
+  "Instructions": {
+    "canonical vcmpps + vblendvps 256-bit (0 sshr)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "vcmpps ymm3, ymm6, ymm7, 1",
+        "vblendvps ymm0, ymm1, ymm2, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #288]",
+        "fcmgt v19.4s, v23.4s, v22.4s",
+        "fcmgt v2.4s, v3.4s, v2.4s",
+        "ldp q3, q4, [x28, #208]",
+        "mov v16.16b, v19.16b",
+        "bsl v16.16b, v18.16b, v17.16b",
+        "bif v4.16b, v3.16b, v2.16b",
+        "str q2, [x28, #240]",
+        "str q4, [x28, #192]"
+      ]
+    },
+    "canonical vcmppd + vblendvpd 256-bit (0 sshr)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "vcmppd ymm3, ymm6, ymm7, 1",
+        "vblendvpd ymm0, ymm1, ymm2, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #288]",
+        "fcmgt v19.2d, v23.2d, v22.2d",
+        "fcmgt v2.2d, v3.2d, v2.2d",
+        "ldp q3, q4, [x28, #208]",
+        "mov v16.16b, v19.16b",
+        "bsl v16.16b, v18.16b, v17.16b",
+        "bif v4.16b, v3.16b, v2.16b",
+        "str q2, [x28, #240]",
+        "str q4, [x28, #192]"
+      ]
+    },
+    "canonical vpcmpeqb + vpblendvb 256-bit (0 sshr)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "vpcmpeqb ymm3, ymm6, ymm7",
+        "vpblendvb ymm0, ymm1, ymm2, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #288]",
+        "cmeq v19.16b, v22.16b, v23.16b",
+        "cmeq v2.16b, v2.16b, v3.16b",
+        "ldp q3, q4, [x28, #208]",
+        "mov v16.16b, v19.16b",
+        "bsl v16.16b, v18.16b, v17.16b",
+        "bif v4.16b, v3.16b, v2.16b",
+        "str q2, [x28, #240]",
+        "str q4, [x28, #192]"
+      ]
+    },
+    "canonical sse cmpps + blendvps (0 sshr)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "cmpps xmm0, xmm6, 1",
+        "blendvps xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmgt v16.4s, v22.4s, v16.4s",
+        "bit v17.16b, v18.16b, v16.16b"
+      ]
+    },
+    "negative guard vpcmpeqb + vblendvps 256-bit (must emit sshr)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "vpcmpeqb ymm3, ymm6, ymm7",
+        "vblendvps ymm0, ymm1, ymm2, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #288]",
+        "cmeq v19.16b, v22.16b, v23.16b",
+        "cmeq v2.16b, v2.16b, v3.16b",
+        "ldp q3, q4, [x28, #208]",
+        "sshr v16.4s, v19.4s, #31",
+        "bsl v16.16b, v18.16b, v17.16b",
+        "sshr v5.4s, v2.4s, #31",
+        "bsl v5.16b, v4.16b, v3.16b",
+        "str q2, [x28, #240]",
+        "str q5, [x28, #192]"
+      ]
+    },
+    "reused non-canonical mask across two vblendvps 256-bit (2 sshr total)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "vblendvps ymm0, ymm1, ymm2, ymm3",
+        "vblendvps ymm4, ymm2, ymm1, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "ldr q4, [x28, #240]",
+        "sshr v20.4s, v19.4s, #31",
+        "mov v16.16b, v20.16b",
+        "bsl v16.16b, v18.16b, v17.16b",
+        "sshr v4.4s, v4.4s, #31",
+        "mov v5.16b, v4.16b",
+        "bsl v5.16b, v3.16b, v2.16b",
+        "bsl v20.16b, v17.16b, v18.16b",
+        "bsl v4.16b, v2.16b, v3.16b",
+        "str q4, [x28, #256]",
+        "str q5, [x28, #192]"
+      ]
+    },
+    "zero-source canonical vblendvps 256-bit (and instead of bsl)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "vpxor ymm1, ymm1, ymm1",
+        "vcmpps ymm3, ymm6, ymm7, 1",
+        "vblendvps ymm0, ymm1, ymm2, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v17.2d, #0x0",
+        "ldp q2, q3, [x28, #288]",
+        "fcmgt v19.4s, v23.4s, v22.4s",
+        "fcmgt v2.4s, v3.4s, v2.4s",
+        "ldr q3, [x28, #224]",
+        "and v16.16b, v18.16b, v19.16b",
+        "and v3.16b, v3.16b, v2.16b",
+        "str q2, [x28, #240]",
+        "stp q3, q17, [x28, #192]"
+      ]
+    },
+    "bitwise select 256-bit live-out intermediate (vandps + vandnps + vorps -> bsl/bif)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "vandps ymm2, ymm1, ymm2",
+        "vandnps ymm3, ymm1, ymm4",
+        "vorps ymm2, ymm2, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "ldr q4, [x28, #256]",
+        "bic v19.16b, v20.16b, v17.16b",
+        "bic v5.16b, v4.16b, v2.16b",
+        "bif v18.16b, v20.16b, v17.16b",
+        "bsl v2.16b, v3.16b, v4.16b",
+        "stp q2, q5, [x28, #224]"
+      ]
+    },
+    "bitwise select 256-bit killed intermediate (rfce low + ssa high -> 0 and/bic/eor)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "vandps ymm0, ymm1, ymm2",
+        "vandnps ymm3, ymm1, ymm4",
+        "vxorps ymm0, ymm0, ymm3",
+        "vpxor ymm3, ymm3, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x28, #208]",
+        "ldr q4, [x28, #256]",
+        "mov v16.16b, v17.16b",
+        "bsl v16.16b, v18.16b, v20.16b",
+        "bsl v2.16b, v3.16b, v4.16b",
+        "movi v19.2d, #0x0",
+        "stp xzr, xzr, [x28, #240]",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "bitwise select sse2 copy-forwarded (movaps + andps + andnps + orps)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movaps xmm3, xmm1",
+        "andps xmm2, xmm1",
+        "andnps xmm3, xmm4",
+        "orps xmm2, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "bic v19.16b, v20.16b, v17.16b",
+        "bif v18.16b, v20.16b, v17.16b"
+      ]
+    },
+    "shufps xmm0, xmm1, 0x00": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "zip1 v2.4s, v16.4s, v17.4s",
+        "zip1 v16.4s, v2.4s, v2.4s"
+      ]
+    },
+    "shufps xmm0, xmm1, 0x55": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "zip1 v2.4s, v16.4s, v17.4s",
+        "zip2 v16.4s, v2.4s, v2.4s"
+      ]
+    },
+    "shufps xmm0, xmm1, 0xAA": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "zip2 v2.4s, v16.4s, v17.4s",
+        "zip1 v16.4s, v2.4s, v2.4s"
+      ]
+    },
+    "shufps xmm0, xmm1, 0xFF": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "zip2 v2.4s, v16.4s, v17.4s",
+        "zip2 v16.4s, v2.4s, v2.4s"
+      ]
+    },
+    "vinsertps xmm0, xmm1, [rdi], 0x28": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr s2, [x11]",
+        "zip1 v16.2d, v17.2d, v2.2d",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vinsertps xmm0, xmm1, [rdi], 0x02": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr s16, [x11]",
+        "mov v16.d[1], v17.d[1]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vinsertps xmm0, xmm1, xmm2, 0x0A": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
+        "trn1 v16.4s, v17.4s, v2.4s",
+        "mov v16.s[0], v18.s[0]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vinsertps xmm0, xmm0, [rdi], 0x20": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ld1 {v16.s}[2], [x11]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    }
+  }
+}
