@@ -266,8 +266,8 @@ TEST_CASE("AVXHighPromotion - acyclic diamond promotes hot avx_high slot with cl
   CHECK(Res.SpillSlots == 0U);
   CHECK(Res.SpillOps == 0U);
 
-  // B0..B3 must be pinned to slot 0 with zero intra-region avx_high context ops.
-  for (uint32_t ID = 0; ID <= 3; ++ID) {
+  // B0..B4 (B4 split prefix) must be pinned to slot 0 with zero intra-region avx_high context ops.
+  for (uint32_t ID = 0; ID <= 4; ++ID) {
     const auto* B = Res.Find(ID);
     REQUIRE(B != nullptr);
     CHECK(B->NumPinnedFPRs == 1U);
@@ -277,14 +277,10 @@ TEST_CASE("AVXHighPromotion - acyclic diamond promotes hot avx_high slot with cl
     CHECK(!B->EntryPoint);
   }
 
-  // Exit target B4 remains unpinned.
-  const auto* B4 = Res.Find(4);
-  REQUIRE(B4 != nullptr);
-  CHECK(B4->NumPinnedFPRs == 0U);
-  CHECK(B4->PinnedFPRSlots == 0ULL);
-
-  // Verify synthesized Entry (EntryPoint=true, PinnedFPRSlots=0, 1 load) and Exit spill (PinnedFPRSlots=1, 1 store).
-  uint32_t EntryBlocks {}, ExitSpillBlocks {};
+  // Verify synthesized Entry (EntryPoint=true, PinnedFPRSlots=0, 1 load), unpinned Suffix (EmitExit),
+  // and Exit spill (PinnedFPRSlots=1, 1 store -> Suffix).
+  uint32_t EntryBlocks {}, ExitSpillBlocks {}, SuffixBlocks {};
+  uint32_t SuffixID = ~0U;
   for (const auto& B : Res.Blocks) {
     if (B.ID < 5) {
       continue;
@@ -295,6 +291,13 @@ TEST_CASE("AVXHighPromotion - acyclic diamond promotes hot avx_high slot with cl
       CHECK(B.PinnedFPRSlots == 0ULL);
       CHECK(B.HighLoads == 1U);
       CHECK(B.HighStores == 0U);
+    } else if (B.PinnedFPRSlots == 0ULL) {
+      ++SuffixBlocks;
+      SuffixID = B.ID;
+      CHECK(B.NumPinnedFPRs == 0U);
+      CHECK(B.HighLoads == 0U);
+      CHECK(B.HighStores == 0U);
+      CHECK(B.Succs.empty());
     } else {
       ++ExitSpillBlocks;
       CHECK(B.NumPinnedFPRs == 1U);
@@ -302,11 +305,19 @@ TEST_CASE("AVXHighPromotion - acyclic diamond promotes hot avx_high slot with cl
       CHECK(B.HighLoads == 0U);
       CHECK(B.HighStores == 1U);
       REQUIRE(B.Succs.size() == 1U);
-      CHECK(B.Succs[0] == 4U);
     }
   }
   CHECK(EntryBlocks == 1U);
+  CHECK(SuffixBlocks == 1U);
   CHECK(ExitSpillBlocks == 1U);
+  const auto* B4 = Res.Find(4);
+  REQUIRE(B4 != nullptr);
+  REQUIRE(B4->Succs.size() == 1U);
+  const auto* ExitSpill = Res.Find(B4->Succs[0]);
+  REQUIRE(ExitSpill != nullptr);
+  CHECK(ExitSpill->HighStores == 1U);
+  REQUIRE(ExitSpill->Succs.size() == 1U);
+  CHECK(ExitSpill->Succs[0] == SuffixID);
 
   // Quick mode must skip acyclic promotion completely.
   const auto QuickRes = RunAVXHighAndRA(BuildDiamond, /*Quick=*/true);
@@ -353,24 +364,44 @@ TEST_CASE("AVXHighPromotion - per-target dirty exits avoid spilling unmodified b
   CHECK(Res.SpillSlots == 0U);
   const auto* B1 = Res.Find(1);
   const auto* B3 = Res.Find(3);
+  const auto* B4 = Res.Find(4);
+  const auto* B5 = Res.Find(5);
   REQUIRE(B1 != nullptr);
   REQUIRE(B3 != nullptr);
+  REQUIRE(B4 != nullptr);
+  REQUIRE(B5 != nullptr);
   CHECK(B1->PinnedFPRSlots == 1ULL);
   CHECK(B3->PinnedFPRSlots == 1ULL);
+  CHECK(B4->PinnedFPRSlots == 1ULL);
+  CHECK(B5->PinnedFPRSlots == 1ULL);
+  CHECK(B4->HighLoads == 0U);
+  CHECK(B5->HighLoads == 0U);
 
-  // B1 never wrote slot 0 on any path reaching B4, so B1 jumps straight to B4 with zero spill block.
+  // Clean path B0 -> B1 -> B4 never wrote slot 0, so B4 falls straight into its unpinned exit suffix with zero spill block.
   REQUIRE(B1->Succs.size() == 1U);
   CHECK(B1->Succs[0] == 4U);
+  REQUIRE(B4->Succs.size() == 1U);
+  const auto* CleanSuffix = Res.Find(B4->Succs[0]);
+  REQUIRE(CleanSuffix != nullptr);
+  CHECK(CleanSuffix->ID >= 6U);
+  CHECK(CleanSuffix->PinnedFPRSlots == 0ULL);
+  CHECK(CleanSuffix->HighStores == 0U);
+  CHECK(CleanSuffix->Succs.empty());
 
-  // B3 wrote slot 0, so B3 routes through a synthesized spill block to B5.
+  // Dirty path B2 -> B3 -> B5 wrote slot 0, so B5 routes through a synthesized spill block to its unpinned exit suffix.
   REQUIRE(B3->Succs.size() == 1U);
-  CHECK(B3->Succs[0] >= 6U);
-  const auto* SpillB = Res.Find(B3->Succs[0]);
+  CHECK(B3->Succs[0] == 5U);
+  REQUIRE(B5->Succs.size() == 1U);
+  const auto* SpillB = Res.Find(B5->Succs[0]);
   REQUIRE(SpillB != nullptr);
+  CHECK(SpillB->ID >= 6U);
   CHECK(SpillB->PinnedFPRSlots == 1ULL);
   CHECK(SpillB->HighStores == 1U);
   REQUIRE(SpillB->Succs.size() == 1U);
-  CHECK(SpillB->Succs[0] == 5U);
+  const auto* DirtySuffix = Res.Find(SpillB->Succs[0]);
+  REQUIRE(DirtySuffix != nullptr);
+  CHECK(DirtySuffix->PinnedFPRSlots == 0ULL);
+  CHECK(DirtySuffix->Succs.empty());
 }
 
 TEST_CASE("AVXHighPromotion - respects vzeroupper boundaries and uses ZeroIn entry initialization") {
@@ -487,7 +518,6 @@ TEST_CASE("AVXHighPromotion - never pins across barriers or unprofitable/high-pr
       E._Jump(B[3]);
 
       E.SetCurrentCodeBlock(B[3]);
-      EmitHighRead(E, 0);
       EmitExit(E);
     });
 
@@ -495,6 +525,36 @@ TEST_CASE("AVXHighPromotion - never pins across barriers or unprofitable/high-pr
       CHECK(B.NumPinnedFPRs == 0U);
       CHECK(B.PinnedFPRSlots == 0ULL);
     }
+
+    // Even when the post-syscall exit block has a splittable avx_high prefix, the syscall block itself and pre-syscall block stay unpinned.
+    const auto SplitAfterSyscall = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 4);
+
+      E.SetCurrentCodeBlock(B[0]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[1]);
+
+      E.SetCurrentCodeBlock(B[1]);
+      E._Syscall();
+      E._Jump(B[2]);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[3]);
+
+      E.SetCurrentCodeBlock(B[3]);
+      EmitHighRead(E, 0);
+      EmitExit(E);
+    });
+
+    const auto* Pre = SplitAfterSyscall.Find(0);
+    const auto* Sys = SplitAfterSyscall.Find(1);
+    REQUIRE(Pre != nullptr);
+    REQUIRE(Sys != nullptr);
+    CHECK(Pre->NumPinnedFPRs == 0U);
+    CHECK(Pre->PinnedFPRSlots == 0ULL);
+    CHECK(Sys->NumPinnedFPRs == 0U);
+    CHECK(Sys->PinnedFPRSlots == 0ULL);
   }
 
   SECTION("Mutually exclusive single-read branches with zero dynamic path savings are rejected") {
@@ -616,5 +676,453 @@ TEST_CASE("AVXHighPromotion - convex-hull trimming excludes cold side guard touc
     CHECK(B->PinnedFPRSlots == 1ULL);
     CHECK(B->HighLoads == 0U);
     CHECK(B->HighStores == 0U);
+  }
+}
+
+TEST_CASE("AVXHighPromotion - epilogue splitting promotes 2-block if early-out and 4-block diamonds") {
+  auto EmitHighWrite = [](IREmitter& E, uint32_t Slot, uint32_t SrcFPR = 1) {
+    Ref A = E._LoadRegister(SrcFPR, RegClass::FPR, OpSize::i128Bit);
+    Ref B = E._LoadRegister(SrcFPR + 1, RegClass::FPR, OpSize::i128Bit);
+    Ref Res = E._VFAdd(OpSize::i128Bit, OpSize::i32Bit, A, B);
+    E._StoreContextFPR(OpSize::i128Bit, Res, SlotOffset(Slot));
+  };
+
+  SECTION("2-block if early-out ending in vzeroupper + ret pins both blocks with zero exit spills") {
+    const auto Res = RunAVXHighAndRA([&](IREmitter& E) {
+      auto B = CreateBlocks(E, 3);
+
+      E.SetCurrentCodeBlock(B[0]);
+      EmitHighWrite(E, 0);
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[2], B[1], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[1]);
+      E._ContextClear(HighBegin, sizeof(FEXCore::Core::CPUState::avx_high));
+      EmitExit(E);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRead(E, 0);
+      E._ContextClear(HighBegin, sizeof(FEXCore::Core::CPUState::avx_high));
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B0 = Res.Find(0);
+    const auto* B1 = Res.Find(1);
+    const auto* B2 = Res.Find(2);
+    REQUIRE(B0 != nullptr);
+    REQUIRE(B1 != nullptr);
+    REQUIRE(B2 != nullptr);
+
+    CHECK(B0->NumPinnedFPRs == 1U);
+    CHECK(B0->PinnedFPRSlots == 1ULL);
+    CHECK(B0->HighLoads == 0U);
+    CHECK(B0->HighStores == 0U);
+
+    CHECK(B1->NumPinnedFPRs == 0U);
+    CHECK(B1->PinnedFPRSlots == 0ULL);
+
+    CHECK(B2->NumPinnedFPRs == 1U);
+    CHECK(B2->PinnedFPRSlots == 1ULL);
+    CHECK(B2->HighLoads == 0U);
+    CHECK(B2->HighStores == 0U);
+    CHECK(B2->ContextClears == 0U);
+
+    // B2 falls straight into its unpinned vzeroupper+ret suffix with zero exit spills.
+    REQUIRE(B2->Succs.size() == 1U);
+    const auto* Suffix = Res.Find(B2->Succs[0]);
+    REQUIRE(Suffix != nullptr);
+    CHECK(Suffix->NumPinnedFPRs == 0U);
+    CHECK(Suffix->PinnedFPRSlots == 0ULL);
+    CHECK(Suffix->ContextClears == 1U);
+
+    uint32_t SynthStores {};
+    for (const auto& B : Res.Blocks) {
+      if (B.ID >= 3) {
+        SynthStores += B.HighStores;
+      }
+    }
+    CHECK(SynthStores == 0U);
+  }
+
+  SECTION("4-block diamond ending in Merge(AVX2 + vzeroupper + ret) avoids reloads and exit spills") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 4);
+
+      E.SetCurrentCodeBlock(B[0]);
+      EmitHighRMW(E, 0);
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[3]);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[3]);
+
+      E.SetCurrentCodeBlock(B[3]);
+      EmitHighRead(E, 0);
+      E._ContextClear(HighBegin, sizeof(FEXCore::Core::CPUState::avx_high));
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    for (uint32_t ID = 0; ID <= 3; ++ID) {
+      const auto* B = Res.Find(ID);
+      REQUIRE(B != nullptr);
+      CHECK(B->NumPinnedFPRs == 1U);
+      CHECK(B->PinnedFPRSlots == 1ULL);
+      CHECK(B->HighLoads == 0U);
+      CHECK(B->HighStores == 0U);
+    }
+
+    const auto* B3 = Res.Find(3);
+    REQUIRE(B3 != nullptr);
+    REQUIRE(B3->Succs.size() == 1U);
+    const auto* Suffix = Res.Find(B3->Succs[0]);
+    REQUIRE(Suffix != nullptr);
+    CHECK(Suffix->NumPinnedFPRs == 0U);
+    CHECK(Suffix->PinnedFPRSlots == 0ULL);
+    CHECK(Suffix->ContextClears == 1U);
+
+    uint32_t SynthStores {};
+    for (const auto& B : Res.Blocks) {
+      if (B.ID >= 4) {
+        SynthStores += B.HighStores;
+      }
+    }
+    CHECK(SynthStores == 0U);
+  }
+
+  SECTION("4-block diamond ending in Merge(AVX2 + ret) without vzeroupper spills dirty slots before ret") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 4);
+
+      E.SetCurrentCodeBlock(B[0]);
+      EmitHighRMW(E, 0);
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[3]);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[3]);
+
+      E.SetCurrentCodeBlock(B[3]);
+      EmitHighRead(E, 0);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    for (uint32_t ID = 0; ID <= 3; ++ID) {
+      const auto* B = Res.Find(ID);
+      REQUIRE(B != nullptr);
+      CHECK(B->NumPinnedFPRs == 1U);
+      CHECK(B->PinnedFPRSlots == 1ULL);
+      CHECK(B->HighLoads == 0U);
+      CHECK(B->HighStores == 0U);
+    }
+
+    const auto* B3 = Res.Find(3);
+    REQUIRE(B3 != nullptr);
+    REQUIRE(B3->Succs.size() == 1U);
+    const auto* ExitSpill = Res.Find(B3->Succs[0]);
+    REQUIRE(ExitSpill != nullptr);
+    CHECK(ExitSpill->PinnedFPRSlots == 1ULL);
+    CHECK(ExitSpill->HighStores == 1U);
+    REQUIRE(ExitSpill->Succs.size() == 1U);
+    const auto* Suffix = Res.Find(ExitSpill->Succs[0]);
+    REQUIRE(Suffix != nullptr);
+    CHECK(Suffix->NumPinnedFPRs == 0U);
+    CHECK(Suffix->PinnedFPRSlots == 0ULL);
+    CHECK(Suffix->Succs.empty());
+  }
+
+  SECTION("Epilogue block with SSA value crossing into ExitFunction is safely not split") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 4);
+
+      E.SetCurrentCodeBlock(B[0]);
+      EmitHighRMW(E, 0);
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[3]);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[3]);
+
+      E.SetCurrentCodeBlock(B[3]);
+      // Target is defined before EmitHighRead and consumed by ExitFunction: no SSA-clean split exists.
+      Ref Target = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      EmitHighRead(E, 0);
+      E._ExitFunction(OpSize::i64Bit, Target, BranchHint::None, E.Invalid(), E.Invalid());
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    for (uint32_t ID = 0; ID <= 2; ++ID) {
+      const auto* B = Res.Find(ID);
+      REQUIRE(B != nullptr);
+      CHECK(B->PinnedFPRSlots == 1ULL);
+    }
+    const auto* B3 = Res.Find(3);
+    REQUIRE(B3 != nullptr);
+    CHECK(B3->NumPinnedFPRs == 0U);
+    CHECK(B3->PinnedFPRSlots == 0ULL);
+    CHECK(B3->HighLoads == 1U);
+  }
+
+  SECTION("Unprofitable region with virtual tail-split candidate materializes zero dead split blocks") {
+    const auto Res = RunAVXHighAndRA([&](IREmitter& E) {
+      auto B = CreateBlocks(E, 3);
+
+      // B0 writes slot 0 -> {B1 (live-out Exit), B2 (read + vzeroupper + Exit)}.
+      // StaticSaved = 2 - 1 (entry) - 1 (spill to B1) = 0, MinPathSaved = -1 -> rejected without splitting B2.
+      E.SetCurrentCodeBlock(B[0]);
+      EmitHighWrite(E, 0);
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[2], B[1], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitExit(E);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRead(E, 0);
+      E._ContextClear(HighBegin, sizeof(FEXCore::Core::CPUState::avx_high));
+      EmitExit(E);
+    });
+
+    CHECK(Res.Blocks.size() == 3U);
+    for (const auto& B : Res.Blocks) {
+      CHECK(B.NumPinnedFPRs == 0U);
+      CHECK(B.PinnedFPRSlots == 0ULL);
+    }
+  }
+}
+
+TEST_CASE("AVXHighPromotion - loop-entry UseZeroIn uses external predecessor ZeroOut") {
+  auto EmitZeroStore = [](IREmitter& E, uint32_t Slot) {
+    Ref Zero = E._LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+    E._StoreContextFPR(OpSize::i128Bit, Zero, SlotOffset(Slot));
+  };
+
+  SECTION("Preheader zeroing ymm0..ymm3 initializes loop entry with zero constants despite non-zero back-edge") {
+    const auto Res = RunAVXHighAndRA([&](IREmitter& E) {
+      auto B = CreateBlocks(E, 3);
+
+      E.SetCurrentCodeBlock(B[0]);
+      for (uint32_t s = 0; s < 4; ++s) {
+        EmitZeroStore(E, s);
+      }
+      E._Jump(B[1]);
+
+      E.SetCurrentCodeBlock(B[1]);
+      for (uint32_t s = 0; s < 4; ++s) {
+        EmitHighRMW(E, s);
+      }
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B0 = Res.Find(0);
+    const auto* B1 = Res.Find(1);
+    REQUIRE(B0 != nullptr);
+    REQUIRE(B1 != nullptr);
+    CHECK(B1->NumPinnedFPRs == 4U);
+    CHECK(B1->HighLoads == 0U);
+    CHECK(B1->HighStores == 0U);
+
+    REQUIRE(B0->Succs.size() == 1U);
+    const auto* Entry = Res.Find(B0->Succs[0]);
+    REQUIRE(Entry != nullptr);
+    CHECK(Entry->ID >= 3U);
+    CHECK(Entry->NumPinnedFPRs == 4U);
+    CHECK(Entry->PinnedFPRSlots == 0ULL);
+    CHECK(Entry->HighLoads == 0U);
+    CHECK(Entry->ZeroConsts == 4U);
+  }
+
+  SECTION("Mixed external predecessors (one zero, one non-zero) still emit LoadContextFPR at loop entry") {
+    const auto Res = RunAVXHighAndRA([&](IREmitter& E) {
+      auto B = CreateBlocks(E, 5);
+
+      E.SetCurrentCodeBlock(B[0]);
+      Ref Cond0 = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond0, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitZeroStore(E, 0);
+      E._Jump(B[3]);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[3]);
+
+      E.SetCurrentCodeBlock(B[3]);
+      EmitHighRMW(E, 0);
+      Ref Cond1 = E._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond1, E._InlineConstant(0), B[3], B[4], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[4]);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B1 = Res.Find(1);
+    const auto* B3 = Res.Find(3);
+    REQUIRE(B1 != nullptr);
+    REQUIRE(B3 != nullptr);
+    CHECK(B3->PinnedFPRSlots == 1ULL);
+
+    REQUIRE(B1->Succs.size() == 1U);
+    const auto* Entry = Res.Find(B1->Succs[0]);
+    REQUIRE(Entry != nullptr);
+    CHECK(Entry->ID >= 5U);
+    CHECK(Entry->HighLoads == 1U);
+    CHECK(Entry->ZeroConsts == 0U);
+  }
+
+  SECTION("Loop header at EntryPoint always initializes pinned slots via LoadContextFPR") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 2);
+
+      E.SetCurrentCodeBlock(B[0]);
+      EmitHighRMW(E, 0);
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[0], B[1], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    uint32_t EntryBlocks {};
+    for (const auto& B : Res.Blocks) {
+      if (B.ID >= 2 && B.EntryPoint) {
+        ++EntryBlocks;
+        CHECK(B.HighLoads == 1U);
+        CHECK(B.ZeroConsts == 0U);
+      }
+    }
+    CHECK(EntryBlocks == 1U);
+  }
+}
+
+TEST_CASE("AVXHighPromotion - nested-loop residual pinning and spill-free inner fallback") {
+  SECTION("Outer loop exceeding budget pins all inner slots plus spill-free outer slots") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 5);
+
+      E.SetCurrentCodeBlock(B[0]);
+      E._Jump(B[1]);
+
+      // Outer header touches 9 outer-only slots (2..10); total candidates with inner (0..1) = 11 > MaxPinnedFPRs (8).
+      E.SetCurrentCodeBlock(B[1]);
+      for (uint32_t s = 2; s <= 10; ++s) {
+        EmitHighRMW(E, s);
+      }
+      E._Jump(B[2]);
+
+      // Inner loop touches slots 0 and 1.
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRMW(E, 0);
+      EmitHighRMW(E, 1);
+      Ref InnerCond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(InnerCond, E._InlineConstant(0), B[2], B[3], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[3]);
+      Ref OuterCond = E._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(OuterCond, E._InlineConstant(0), B[1], B[4], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[4]);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B1 = Res.Find(1);
+    const auto* B2 = Res.Find(2);
+    const auto* B3 = Res.Find(3);
+    REQUIRE(B1 != nullptr);
+    REQUIRE(B2 != nullptr);
+    REQUIRE(B3 != nullptr);
+
+    // Whole outer+inner nest shares one uniform pinned set containing inner slots 0 and 1 plus residual outer slots.
+    CHECK(B1->NumPinnedFPRs >= 3U);
+    CHECK(B1->NumPinnedFPRs == B2->NumPinnedFPRs);
+    CHECK(B1->PinnedFPRSlots == B2->PinnedFPRSlots);
+    CHECK(B1->PinnedFPRSlots == B3->PinnedFPRSlots);
+    CHECK(B2->HighLoads == 0U);
+    CHECK(B2->HighStores == 0U);
+    // Direct edge from outer header to inner loop (zero inner entry/exit overhead).
+    REQUIRE(B1->Succs.size() == 1U);
+    CHECK(B1->Succs[0] == 2U);
+  }
+
+  SECTION("High outer FPR pressure falls back cleanly to pinning the inner loop") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 5);
+
+      E.SetCurrentCodeBlock(B[0]);
+      E._Jump(B[1]);
+
+      // Outer header has 12 live non-avx-high dynamic FPRs (exceeds MinDynamicFPRs with inner pins) plus 9 slots.
+      E.SetCurrentCodeBlock(B[1]);
+      for (uint32_t s = 2; s <= 10; ++s) {
+        EmitHighRMW(E, s);
+      }
+      Ref Base = E._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref Inc = E._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      std::vector<Ref> Live;
+      for (uint32_t i = 0; i < 12; ++i) {
+        Live.push_back(E._VFAdd(OpSize::i128Bit, OpSize::i32Bit, Base, Inc));
+      }
+      Ref Acc = Live[0];
+      for (uint32_t i = 1; i < Live.size(); ++i) {
+        Acc = E._VFAdd(OpSize::i128Bit, OpSize::i32Bit, Acc, Live[i]);
+      }
+      Ref St = E._StoreRegister(Acc, OpSize::i128Bit);
+      St->Reg = PhysicalRegister(RegClass::FPRFixed, 3).Raw;
+      E._Jump(B[2]);
+
+      // Inner loop has low pressure and RMWs slots 0 and 1.
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRMW(E, 0);
+      EmitHighRMW(E, 1);
+      Ref InnerCond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(InnerCond, E._InlineConstant(0), B[2], B[3], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[3]);
+      Ref OuterCond = E._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(OuterCond, E._InlineConstant(0), B[1], B[4], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[4]);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B1 = Res.Find(1);
+    const auto* B2 = Res.Find(2);
+    const auto* B3 = Res.Find(3);
+    REQUIRE(B1 != nullptr);
+    REQUIRE(B2 != nullptr);
+    REQUIRE(B3 != nullptr);
+
+    CHECK(B1->NumPinnedFPRs == 0U);
+    CHECK(B3->NumPinnedFPRs == 0U);
+    CHECK(B2->NumPinnedFPRs == 2U);
+    CHECK(B2->HighLoads == 0U);
+    CHECK(B2->HighStores == 0U);
   }
 }

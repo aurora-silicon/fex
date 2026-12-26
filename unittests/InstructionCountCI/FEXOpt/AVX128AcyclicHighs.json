@@ -21,7 +21,7 @@
   "Instructions": {
     "Acyclic two-diamond AVX2 accumulation": {
       "x86InstructionCount": 13,
-      "ExpectedInstructionCount": 22,
+      "ExpectedInstructionCount": 21,
       "x86Insts": [
         "vpaddq ymm0, ymm0, ymm1",
         "test edi, edi",
@@ -58,9 +58,8 @@
         "add v15.2d, v15.2d, v14.2d",
         "eor v17.16b, v17.16b, v16.16b",
         "eor v14.16b, v14.16b, v15.16b",
+        "stp q16, q15, [x7]",
         "stp q15, q14, [x28, #192]",
-        "ldr q2, [x28, #192]",
-        "stp q16, q2, [x7]",
         "ldr x20, [x8], #8"
       ]
     },
@@ -111,7 +110,7 @@
     },
     "Post-vzeroupper acyclic diamond uses zero entry init": {
       "x86InstructionCount": 12,
-      "ExpectedInstructionCount": 33,
+      "ExpectedInstructionCount": 32,
       "x86Insts": [
         "vzeroupper",
         "test edi, edi",
@@ -159,15 +158,14 @@
         "ldp q2, q3, [x10]",
         "eor v16.16b, v16.16b, v2.16b",
         "eor v15.16b, v15.16b, v3.16b",
+        "stp q16, q15, [x7]",
         "str q15, [x28, #192]",
-        "ldr q2, [x28, #192]",
-        "stp q16, q2, [x7]",
         "ldr x20, [x8], #8"
       ]
     },
     "Acyclic guard chain with clean and dirty exits": {
       "x86InstructionCount": 12,
-      "ExpectedInstructionCount": 19,
+      "ExpectedInstructionCount": 16,
       "x86Insts": [
         "vpaddq ymm3, ymm0, ymm1",
         "test edi, edi",
@@ -185,24 +183,102 @@
         "ret"
       ],
       "ExpectedArm64ASM": [
-        "ldr q15, [x28, #192]",
-        "ldr q2, [x28, #208]",
+        "ldp q15, q14, [x28, #192]",
         "add v19.2d, v16.2d, v17.2d",
-        "add v2.2d, v15.2d, v2.2d",
+        "add v2.2d, v15.2d, v14.2d",
         "subs w26, w11, #0x0 (0)",
         "str q2, [x28, #240]",
-        "b.ne #+0x48",
-        "ldr q2, [x28, #208]",
+        "b.ne #+0x40",
         "add v16.2d, v16.2d, v17.2d",
-        "add v15.2d, v15.2d, v2.2d",
+        "add v15.2d, v15.2d, v14.2d",
         "subs w26, w5, #0x0 (0)",
         "b.eq #+0x10",
         "ldr q2, [x28, #224]",
         "add v16.2d, v16.2d, v18.2d",
         "add v15.2d, v15.2d, v2.2d",
+        "stp q16, q15, [x7]",
         "str q15, [x28, #192]",
-        "ldr q2, [x28, #192]",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Acyclic 2-block if early-out ending in vzeroupper + ret": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 18,
+      "x86Insts": [
+        "vmovdqu ymm0, [rsi]",
+        "test edi, edi",
+        "jnz .work",
+        "vzeroupper",
+        "ret",
+        ".work:",
+        "vpaddq ymm0, ymm0, [rdx]",
+        "vmovdqu [rcx], ymm0",
+        "vzeroupper",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q15, [x28, #192]",
+        "ldp q16, q15, [x10]",
+        "subs w26, w11, #0x0 (0)",
+        "b.eq #+0x50",
+        "ldp q2, q3, [x5]",
+        "add v16.2d, v16.2d, v2.2d",
+        "add v2.2d, v15.2d, v3.2d",
         "stp q16, q2, [x7]",
+        "movi v0.2d, #0x0",
+        "stp q0, q0, [x28, #192]",
+        "stp q0, q0, [x28, #224]",
+        "stp q0, q0, [x28, #256]",
+        "stp q0, q0, [x28, #288]",
+        "stp q0, q0, [x28, #320]",
+        "stp q0, q0, [x28, #352]",
+        "stp q0, q0, [x28, #384]",
+        "stp q0, q0, [x28, #416]",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Acyclic 4-block diamond ending in Merge(AVX2 + vzeroupper + ret)": {
+      "x86InstructionCount": 10,
+      "ExpectedInstructionCount": 25,
+      "x86Insts": [
+        "vpaddq ymm0, ymm0, ymm1",
+        "test edi, edi",
+        "jz .arm_b",
+        "vpaddq ymm0, ymm0, ymm2",
+        "jmp .merge",
+        ".arm_b:",
+        "vpxor ymm0, ymm0, ymm2",
+        ".merge:",
+        "vpaddq ymm0, ymm0, ymm1",
+        "vmovdqu [rcx], ymm0",
+        "vzeroupper",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "ldp q15, q14, [x28, #192]",
+        "add v16.2d, v16.2d, v17.2d",
+        "add v15.2d, v15.2d, v14.2d",
+        "subs w26, w11, #0x0 (0)",
+        "b.eq #+0x14",
+        "ldr q2, [x28, #224]",
+        "add v16.2d, v16.2d, v18.2d",
+        "add v15.2d, v15.2d, v2.2d",
+        "b #+0x10",
+        "ldr q2, [x28, #224]",
+        "eor v16.16b, v16.16b, v18.16b",
+        "eor v15.16b, v15.16b, v2.16b",
+        "add v16.2d, v16.2d, v17.2d",
+        "add v2.2d, v15.2d, v14.2d",
+        "stp q16, q2, [x7]",
+        "movi v0.2d, #0x0",
+        "stp q0, q0, [x28, #192]",
+        "stp q0, q0, [x28, #224]",
+        "stp q0, q0, [x28, #256]",
+        "stp q0, q0, [x28, #288]",
+        "stp q0, q0, [x28, #320]",
+        "stp q0, q0, [x28, #352]",
+        "stp q0, q0, [x28, #384]",
+        "stp q0, q0, [x28, #416]",
         "ldr x20, [x8], #8"
       ]
     }
