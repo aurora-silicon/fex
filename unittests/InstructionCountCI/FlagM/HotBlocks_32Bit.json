@@ -81,7 +81,7 @@
     },
     "dxvk hotblock from MGRR": {
       "x86InstructionCount": 14,
-      "ExpectedInstructionCount": 27,
+      "ExpectedInstructionCount": 25,
       "Comment": [
         "Hottest block in Metal Gear Rising: Revengeance render thread"
       ],
@@ -117,18 +117,16 @@
         "stur w6, [x9, #-44]",
         "mov x6, x7",
         "stur w7, [x9, #-48]",
-        "ldur w7, [x9, #-44]",
+        "mov x7, x26",
         "add w20, w10, #0x8 (8)",
         "mov x22, x4",
         "mov x23, x5",
-        "caspal w22, w23, w6, w7, [x20]",
+        "caspal w4, w5, w6, w7, [x20]",
         "mrs x0, nzcv",
-        "cmp w22, w4",
-        "ccmp w23, w5, #nzcv, eq",
+        "cmp w4, w22",
+        "ccmp w5, w23, #nzcv, eq",
         "rmif x0, #28, #NzCV",
-        "cfinv",
-        "mov x5, x23",
-        "mov x4, x22"
+        "cfinv"
       ]
     },
     "Psychonauts matrix swizzle": {

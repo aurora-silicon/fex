@@ -373,7 +373,10 @@ DEF_OP(CmpPairZ) {
   auto Op = IROp->C<IR::IROp_CmpPairZ>();
   const auto EmitSize = ConvertSize(IROp);
 
-  if (!Op->PreserveOtherFlags) {
+  const bool PreserveNCV = (Op->PreserveMask & 0x1U) != 0;
+  const bool PreservePA = HostSupportsAPFLG && ((Op->PreserveMask & 0x2U) != 0);
+
+  if (!PreserveNCV && !PreservePA) {
     // Only Z is live afterwards; skip saving/restoring N/C/V (and APFLG P/A).
     cmp(EmitSize, GetReg(Op->Src1Lo), GetReg(Op->Src2Lo));
     ccmp(EmitSize, GetReg(Op->Src1Hi), GetReg(Op->Src2Hi), ARMEmitter::StatusFlags::None, ARMEmitter::Condition::CC_EQ);
@@ -383,13 +386,14 @@ DEF_OP(CmpPairZ) {
   // Save NZCV
   mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
 
-  // Compare, setting Z and clobbering NzCV
+  // Compare, setting Z and clobbering NzCV (plus APFLG PF/AF).
   cmp(EmitSize, GetReg(Op->Src1Lo), GetReg(Op->Src2Lo));
   ccmp(EmitSize, GetReg(Op->Src1Hi), GetReg(Op->Src2Hi), ARMEmitter::StatusFlags::None, ARMEmitter::Condition::CC_EQ);
 
-  // Restore NzCV. Under APFLG the compares also clobbered PF/AF, which RMIF
-  // cannot restore, so take the MSR path.
-  if (CTX->HostFeatures.SupportsFlagM && !HostSupportsAPFLG) {
+  // Restore NzCV via single-instruction RMIF whenever APFLG PF/AF are dead
+  // (or absent). Only take the serializing MSR path when non-FlagM or when
+  // APFLG bits 26/27 must be preserved.
+  if (CTX->HostFeatures.SupportsFlagM && !PreservePA) {
     rmif(TMP1, 28, 0xb /* NzCV */);
   } else {
     cset(ARMEmitter::Size::i32Bit, TMP2, ARMEmitter::Condition::CC_EQ);

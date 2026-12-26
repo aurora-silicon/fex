@@ -827,6 +827,9 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
                      "Pinned registers don't fit");
   RAPass->AddRegisters(IR::RegClass::FPRFixed, StaticFPRegisters.size());
   RAPass->SetNumPairRegs(PairRegisters);
+  const bool PairedRAXRDX = StaticRegisters.size() > X86State::REG_RDX && (StaticRegisters[X86State::REG_RAX].Idx() & 1U) == 0 &&
+                            StaticRegisters[X86State::REG_RDX].Idx() == (StaticRegisters[X86State::REG_RAX].Idx() + 1U);
+  RAPass->SetHasPairedRAXRDX(PairedRAXRDX);
 
   {
     // Set up pointers that the JIT needs to load

@@ -179,7 +179,7 @@ namespace {
       RW.Read = FLAG_ZCV;
       RW.Write = FLAG_NZCV;
       break;
-    case OP_CMPPAIRZ: RW.Write = IROp->C<IROp_CmpPairZ>()->PreserveOtherFlags ? FLAG_Z : FLAG_NZCV; break;
+    case OP_CMPPAIRZ: RW.Write = (IROp->C<IROp_CmpPairZ>()->PreserveMask & 0x1U) ? FLAG_Z : FLAG_NZCV; break;
     case OP_CARRYINVERT:
       RW.Read = FLAG_C;
       RW.Write = FLAG_C;
@@ -272,7 +272,7 @@ namespace {
         }
         break;
       case OP_CMPPAIRZ:
-        if (!IROp->C<IROp_CmpPairZ>()->PreserveOtherFlags) {
+        if ((IROp->C<IROp_CmpPairZ>()->PreserveMask & 0x2U) == 0) {
           RW.Write |= FLAG_P | FLAG_A;
         }
         break;

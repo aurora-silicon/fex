@@ -1,0 +1,188 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "APFLG",
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify CMPXCHG16B / CMPXCHG8B / CMPXCHG optimizations: in-place RAX:RDX",
+    "CASPair coalescing, APFLG rmif fast-path when PF/AF are dead, and known-zero",
+    "upper-32-bit csel elimination."
+  ],
+  "Instructions": {
+    "cmpxchg16b dead flags in-place RAX:RDX": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "lock cmpxchg16b [rbp]",
+        "test rax, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "caspal x4, x5, x6, x7, [x9]",
+        "cmp x4, #0x0 (0)"
+      ]
+    },
+    "cmpxchg16b live ZF only": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "lock cmpxchg16b [rbp]",
+        "sete cl",
+        "test rax, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x20, x4",
+        "mov x21, x5",
+        "caspal x4, x5, x6, x7, [x9]",
+        "cmp x4, x20",
+        "ccmp x5, x21, #nzcv, eq",
+        "cset x20, eq",
+        "bfxil x7, x20, #0, #8",
+        "cmp x4, #0x0 (0)"
+      ]
+    },
+    "cmpxchg16b APFLG live CF+ZF dead PF uses rmif": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "lock cmpxchg16b [rbp]",
+        "sete cl",
+        "setc dl",
+        "test rax, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x20, x4",
+        "mov x21, x5",
+        "caspal x4, x5, x6, x7, [x9]",
+        "mrs x0, nzcv",
+        "cmp x4, x20",
+        "ccmp x5, x21, #nzcv, eq",
+        "rmif x0, #28, #NzCV",
+        "cset x20, eq",
+        "bfxil x7, x20, #0, #8",
+        "cset x20, lo",
+        "bfxil x5, x20, #0, #8",
+        "cmp x4, #0x0 (0)"
+      ]
+    },
+    "cmpxchg16b APFLG live PF+ZF preserves APFLG via msr nzcv": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 15,
+      "x86Insts": [
+        "lock cmpxchg16b [rbp]",
+        "sete cl",
+        "setp dl",
+        "test rax, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x20, x4",
+        "mov x21, x5",
+        "caspal x4, x5, x6, x7, [x9]",
+        "mrs x0, nzcv",
+        "cmp x4, x20",
+        "ccmp x5, x21, #nzcv, eq",
+        "cset w1, eq",
+        "bfi w0, w1, #30, #1",
+        "msr nzcv, x0",
+        "cset x20, eq",
+        "bfxil x7, x20, #0, #8",
+        "mrs x20, nzcv",
+        "ubfx w20, w20, #26, #1",
+        "bfxil x5, x20, #0, #8",
+        "cmp x4, #0x0 (0)"
+      ]
+    },
+    "cmpxchg8b 64-bit known-zero upper32 elides csel": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "mov eax, r8d",
+        "mov edx, r9d",
+        "lock cmpxchg8b [rbp]",
+        "sete cl",
+        "test rax, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, w12",
+        "mov w5, w13",
+        "mov x20, x4",
+        "mov x21, x5",
+        "caspal w4, w5, w6, w7, [x9]",
+        "cmp w4, w20",
+        "ccmp w5, w21, #nzcv, eq",
+        "cset x20, eq",
+        "bfxil x7, x20, #0, #8",
+        "cmp x4, #0x0 (0)"
+      ]
+    },
+    "cmpxchg8b 64-bit unknown upper32 keeps csel": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "lock cmpxchg8b [rbp]",
+        "sete cl",
+        "test rax, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x20, x4",
+        "mov x21, x5",
+        "caspal w20, w21, w6, w7, [x9]",
+        "cmp w20, w4",
+        "ccmp w21, w5, #nzcv, eq",
+        "csel x4, x20, x4, ne",
+        "csel x5, x21, x5, ne",
+        "cset x20, eq",
+        "bfxil x7, x20, #0, #8",
+        "cmp x4, #0x0 (0)"
+      ]
+    },
+    "cmpxchg 32-bit known-zero upper32 elides csel": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "mov eax, r8d",
+        "lock cmpxchg dword [rcx], ebx",
+        "sete dl",
+        "test rax, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, w12",
+        "mov x20, x4",
+        "casal w20, w6, [x7]",
+        "cmp w4, w20",
+        "mov x4, x20",
+        "cset x20, eq",
+        "bfxil x5, x20, #0, #8",
+        "cmp x4, #0x0 (0)"
+      ]
+    },
+    "cmpxchg 32-bit unknown upper32 keeps csel": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "lock cmpxchg dword [rcx], ebx",
+        "sete dl",
+        "test rax, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x20, x4",
+        "casal w20, w6, [x7]",
+        "cmp w4, w20",
+        "csel x4, x4, x20, eq",
+        "cset x20, eq",
+        "bfxil x5, x20, #0, #8",
+        "cmp x4, #0x0 (0)"
+      ]
+    }
+  }
+}

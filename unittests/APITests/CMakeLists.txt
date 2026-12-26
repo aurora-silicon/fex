@@ -10,6 +10,7 @@ set(TESTS
   BlockStartBitmap
   CallReturnNopPadding
   CallRetStackUse
+  CmpxchgAndLocalMemFwd32
   CodeBufferAlignment
   ColdBranchStubs
   CodeBufferCarry
@@ -160,6 +161,7 @@ target_include_directories(BlockLayout PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Sour
 target_include_directories(BlockStartBitmap PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CallReturnNopPadding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CallRetStackUse PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(CmpxchgAndLocalMemFwd32 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferAlignment PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferCarry PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CodeBufferMove PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -208,6 +210,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECIndirectTrampoline PRIVATE vixl::vixl)
   target_link_libraries(BlockLayout PRIVATE vixl::vixl)
   target_link_libraries(CallRetStackUse PRIVATE vixl::vixl)
+  target_link_libraries(CmpxchgAndLocalMemFwd32 PRIVATE vixl::vixl)
   target_link_libraries(ColdBranchStubs PRIVATE vixl::vixl)
   target_link_libraries(CompactedEFLAGS PRIVATE vixl::vixl)
   target_link_libraries(DivColdStub PRIVATE vixl::vixl)
@@ -233,6 +236,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(Arm64ECFusedEntry PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECIndirectTrampoline PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(BlockLayout PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(CmpxchgAndLocalMemFwd32 PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ColdBranchStubs PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(CompactedEFLAGS PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(DivColdStub PRIVATE VIXL_SIMULATOR=1)

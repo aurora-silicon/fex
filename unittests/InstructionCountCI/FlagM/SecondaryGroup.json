@@ -683,18 +683,16 @@
       ]
     },
     "cmpxchg16b [rbp]": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": "GROUP9 0x0F 0xC7 /1",
       "ExpectedArm64ASM": [
         "mov x20, x4",
         "mov x21, x5",
-        "caspal x20, x21, x6, x7, [x9]",
+        "caspal x4, x5, x6, x7, [x9]",
         "mrs x0, nzcv",
-        "cmp x20, x4",
-        "ccmp x21, x5, #nzcv, eq",
-        "rmif x0, #28, #NzCV",
-        "mov x5, x21",
-        "mov x4, x20"
+        "cmp x4, x20",
+        "ccmp x5, x21, #nzcv, eq",
+        "rmif x0, #28, #NzCV"
       ]
     },
     "rdrand ax": {

@@ -379,23 +379,19 @@
     },
     "Dead cmpxchg16b flags": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 2,
       "x86Insts": [
         "cmpxchg16b [rbp]",
         "test rax, rax"
       ],
       "ExpectedArm64ASM": [
-        "mov x20, x4",
-        "mov x21, x5",
-        "caspal x20, x21, x6, x7, [x9]",
-        "mov x5, x21",
-        "mov x4, x20",
+        "caspal x4, x5, x6, x7, [x9]",
         "subs x26, x4, #0x0 (0)"
       ]
     },
     "Live ZF only cmpxchg16b": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 8,
       "x86Insts": [
         "cmpxchg16b [rbp]",
         "sete cl",
@@ -404,11 +400,9 @@
       "ExpectedArm64ASM": [
         "mov x20, x4",
         "mov x21, x5",
-        "caspal x20, x21, x6, x7, [x9]",
-        "cmp x20, x4",
-        "ccmp x21, x5, #nzcv, eq",
-        "mov x5, x21",
-        "mov x4, x20",
+        "caspal x4, x5, x6, x7, [x9]",
+        "cmp x4, x20",
+        "ccmp x5, x21, #nzcv, eq",
         "cset x20, eq",
         "bfxil x7, x20, #0, #8",
         "subs x26, x4, #0x0 (0)"
