@@ -65,6 +65,8 @@ namespace DecodeFlags {
   constexpr uint32_t FLAG_OPADDR_FLAG_SIZE = 2;
   constexpr uint32_t FLAG_OPADDR_MASK = (((1 << FLAG_OPADDR_STACKSIZE) - 1) << FLAG_OPADDR_OFF);
 
+  constexpr uint32_t FLAG_LIVE_SMC = 1U << (FLAG_OPADDR_OFF + FLAG_OPADDR_STACKSIZE);
+
   // 00 = NONE
   constexpr uint32_t FLAG_OPERAND_SIZE_LAST = 0b01;
   constexpr uint32_t FLAG_WIDENING_SIZE_LAST = 0b10;

@@ -952,6 +952,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             OpDisp->StartGuestInstruction(InstAddress - GuestRIP, ExtendedDebugInfo || SideEffects, InstAddress <= LastFoldedBranch);
           } else {
             const uint8_t ValidateSize = DecodedInfo->ValidateSize;
+            const bool LiveField = DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_LIVE_SMC;
+            if (LiveField) {
+              // A check emitted for an earlier instruction would precede this field's acquire.
+              InlineCheck = nullptr;
+            }
             const bool NewCheck = ValidateSize != 0 && !InlineCheck;
             if (NewCheck) {
               OpDisp->StoreStateForCodeCheck();
@@ -969,6 +974,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
                 InlineCheck->CRC, FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr), ValidateSize);
               InlineCheck->CodeLength += ValidateSize;
             } else if (NewCheck) {
+              if (LiveField) {
+                OpDisp->LoadLiveSMCField(DecodedInfo);
+              }
               const uint32_t CRC = FEXCore::Frontend::Decoder::InstructionCRC(*DecodedInfo, ExistingCodePtr);
               IR::Ref PatchableCRC = OpDisp->Invalid();
               if (!Block.ForceFullSMCDetection && WantsDiskCachePatching) {

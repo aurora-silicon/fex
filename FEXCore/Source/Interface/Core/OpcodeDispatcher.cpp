@@ -523,11 +523,7 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
 
   if (Op->Src[0].IsLiteralLiveSMC()) {
     const uint64_t NextRIP = Op->PC + Op->InstSize;
-    const uint64_t FieldAddr = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
-    const uint8_t Width = Op->Src[0].Data.LiteralPatchable.Width;
-    const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
-    Ref Rel = _LoadMemGPRAutoTSO(LoadSize, Constant(FieldAddr), OpSize::i8Bit);
-    Ref RelExt = Width * 8 < IR::OpSizeAsBits(GPRSize) ? _Sbfe(GPRSize, Width * 8, 0, Rel) : Rel;
+    Ref RelExt = LiveSMCDisplacement(Op->Src[0].Data.LiteralPatchable.Width);
     Ref Target = Add(GPRSize, Constant(NextRIP), RelExt);
 
     // Push the return address after reading the guest displacement.
@@ -965,11 +961,7 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
   if (Op->Src[0].IsLiteralLiveSMC()) {
     const auto GPRSize = GetGPROpSize();
     const uint64_t NextRIP = Op->PC + Op->InstSize;
-    const uint64_t FieldAddr = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
-    const uint8_t Width = Op->Src[0].Data.LiteralPatchable.Width;
-    const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
-    Ref Rel = _LoadMemGPRAutoTSO(LoadSize, Constant(FieldAddr), OpSize::i8Bit);
-    Ref RelExt = Width * 8 < IR::OpSizeAsBits(GPRSize) ? _Sbfe(GPRSize, Width * 8, 0, Rel) : Rel;
+    Ref RelExt = LiveSMCDisplacement(Op->Src[0].Data.LiteralPatchable.Width);
     Ref NextPC = Constant(NextRIP);
     Ref TakenPC = Add(GPRSize, NextPC, RelExt);
     Ref TargetPC {};
@@ -1180,11 +1172,7 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
   if (Op->Src[0].IsLiteralLiveSMC()) {
     const auto GPRSize = GetGPROpSize();
     const uint64_t NextRIP = Op->PC + Op->InstSize;
-    const uint64_t FieldAddr = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
-    const uint8_t Width = Op->Src[0].Data.LiteralPatchable.Width;
-    const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
-    Ref Rel = _LoadMemGPRAutoTSO(LoadSize, Constant(FieldAddr), OpSize::i8Bit);
-    Ref RelExt = Width * 8 < IR::OpSizeAsBits(GPRSize) ? _Sbfe(GPRSize, Width * 8, 0, Rel) : Rel;
+    Ref RelExt = LiveSMCDisplacement(Op->Src[0].Data.LiteralPatchable.Width);
     ExitFunction(Add(GPRSize, Constant(NextRIP), RelExt));
     return;
   }
@@ -5455,6 +5443,23 @@ uint64_t OpDispatchBuilder::CalcAddress(const X86Tables::DecodedOp& Op, const X8
   return AppendSegment(Ptr, Op->Flags);
 };
 
+// An aligned patch can change the opcode and operand together. Acquire the trailing
+// field before ValidateCode reads the fixed bytes, regardless of the guest TSO policy.
+void OpDispatchBuilder::LoadLiveSMCField(X86Tables::DecodedOp Op) {
+  const uint8_t Width = Op->InstSize - Op->ValidateSize;
+  const auto Size = SizeToOpSize(Width);
+  const uint64_t Address = Op->PC + Op->ValidateSize;
+  GuestInstruction.LiveSMCBase = nullptr;
+  if (Address % Width == 0) {
+    GuestInstruction.LiveSMCField = _LoadMemTSO(RegClass::GPR, Size, Constant(Address), Invalid(), Size, MemOffsetType::SXTX, 1);
+  } else {
+    // An unaligned acquire can fault and be backpatched to a relaxed load. Keep
+    // the load barrier explicit in this case and read only the field's bytes.
+    GuestInstruction.LiveSMCField = _LoadMem(RegClass::GPR, Size, Constant(Address), Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    _Fence(FenceType::Load);
+  }
+}
+
 AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
                                              MemoryAccessType AccessType, bool IsLoad) {
   const auto GPRSize = GetGPROpSize();
@@ -5471,6 +5476,18 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
   const bool SegCacheable = (A.Segment == nullptr) || (Prefix == FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX) ||
                             (Prefix == FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX);
 
+  // Live displacements only occur on instructions with one memory operand. Keep
+  // its base and index identical across the read and write of an RMW instruction.
+  const auto ApplyLiveDisp = [&](uint8_t Width) {
+    if (!GuestInstruction.LiveSMCBase) {
+      Ref Disp = LiveSMCDisplacement(Width);
+      GuestInstruction.LiveSMCBase = A.Base ? Add(GPRSize, A.Base, Disp) : Disp;
+      GuestInstruction.LiveSMCIndex = A.Index;
+    }
+    A.Base = GuestInstruction.LiveSMCBase;
+    A.Index = GuestInstruction.LiveSMCIndex;
+  };
+
   switch (Operand.Type) {
   case X86Tables::DecodedOperand::OpType::GPRIndirect:
   case X86Tables::DecodedOperand::OpType::GPRIndirectRelocation: {
@@ -5484,13 +5501,7 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       if (Operand.IsGPRIndirectRelocation()) {
         A.Base = Add(GPRSize, _EntrypointOffset(GPRSize, Operand.Data.GPRIndirect.Displacement), A.Base);
       } else if (Operand.Data.GPRIndirect.LiveSMCDispWidth) {
-        const uint8_t Width = Operand.Data.GPRIndirect.LiveSMCDispWidth;
-        const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
-        Ref LiveDisp = _LoadMemGPRAutoTSO(LoadSize, Constant(Op->PC + Operand.Data.GPRIndirect.DispOffset), OpSize::i8Bit);
-        if (Width * 8 < IR::OpSizeAsBits(GPRSize)) {
-          LiveDisp = _Sbfe(GPRSize, Width * 8, 0, LiveDisp);
-        }
-        A.Base = Add(GPRSize, A.Base, LiveDisp);
+        ApplyLiveDisp(Operand.Data.GPRIndirect.LiveSMCDispWidth);
       } else if (Operand.Data.GPRIndirect.PatchableDisp) {
         A.Base = Add(GPRSize, A.Base,
                      _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement),
@@ -5582,13 +5593,7 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
         auto EPOffset = _EntrypointOffset(GPRSize, Operand.Data.SIB.Offset);
         A.Base = A.Base ? Add(GPRSize, EPOffset, A.Base) : EPOffset;
       } else if (Operand.Data.SIB.LiveSMCDispWidth) {
-        const uint8_t Width = Operand.Data.SIB.LiveSMCDispWidth;
-        const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
-        Ref LiveDisp = _LoadMemGPRAutoTSO(LoadSize, Constant(Op->PC + Operand.Data.SIB.DispOffset), OpSize::i8Bit);
-        if (Width * 8 < IR::OpSizeAsBits(GPRSize)) {
-          LiveDisp = _Sbfe(GPRSize, Width * 8, 0, LiveDisp);
-        }
-        A.Base = A.Base ? Add(GPRSize, A.Base, LiveDisp) : LiveDisp;
+        ApplyLiveDisp(Operand.Data.SIB.LiveSMCDispWidth);
       } else if (Operand.Data.SIB.PatchableDisp) {
         Ref PatchedDisp =
           _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.SIB.Offset), Op->PC + Operand.Data.SIB.DispOffset, 4);
@@ -5605,9 +5610,8 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
   case X86Tables::DecodedOperand::OpType::RIPRelativeRelocation: {
     if (Is64BitMode) {
       if (Operand.IsRIPRelative() && Operand.Data.RIPLiteral.LiveSMCDispWidth) {
-        Ref LiveDisp = _LoadMemGPRAutoTSO(OpSize::i32Bit, Constant(Op->PC + Operand.Data.RIPLiteral.DispOffset), OpSize::i8Bit);
-        LiveDisp = _Sbfe(OpSize::i64Bit, 32, 0, LiveDisp);
-        A.Base = Add(OpSize::i64Bit, Constant(Op->PC + Op->InstSize), LiveDisp);
+        A.Base = Constant(Op->PC + Op->InstSize);
+        ApplyLiveDisp(Operand.Data.RIPLiteral.LiveSMCDispWidth);
       } else if (Operand.IsRIPRelative() && Operand.Data.RIPLiteral.PatchableDisp) {
         A.Base = _PatchableGuestRIP(OpSize::i64Bit, Op->PC + Op->InstSize + static_cast<int32_t>(Operand.Data.RIPLiteral.Value),
                                     Op->PC + Operand.Data.RIPLiteral.DispOffset, 4);
@@ -5715,10 +5719,8 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize_Slow(RegClass Class, const X86Table
       return GPRBase;
     }
   } else if (!ForceLoad && Operand.IsLiteralLiveSMC()) {
-    const uint64_t FieldAddr = Op->PC + Operand.Data.LiteralPatchable.FieldOffset;
     const uint8_t Width = Operand.Data.LiteralPatchable.Width;
-    const auto LoadSize = Width == 8 ? OpSize::i64Bit : (Width == 4 ? OpSize::i32Bit : OpSize::i8Bit);
-    Ref Loaded = _LoadMemGPRAutoTSO(LoadSize, Constant(FieldAddr), OpSize::i8Bit);
+    Ref Loaded = GuestInstruction.LiveSMCField;
     const uint8_t LogicalSize = Operand.Data.LiteralPatchable.Size;
     if (Width < LogicalSize) {
       const auto ExtSize = LogicalSize == 8 ? OpSize::i64Bit : OpSize::i32Bit;

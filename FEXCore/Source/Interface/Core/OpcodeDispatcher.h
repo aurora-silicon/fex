@@ -1363,6 +1363,7 @@ public:
   // Call this before each guest instruction. Mark is false if the instruction can't fault. LeaveAtOnce: see LeaveBlockAtOnce.
   void StartGuestInstruction(uint64_t Offset, bool Mark, bool LeaveAtOnce = false) {
     GuestInstruction.Offset = Offset;
+    GuestInstruction.LiveSMCField = nullptr;
     GuestInstruction.LeaveAtOnce = LeaveAtOnce;
     if (Mark) {
       GuestInstruction.Mark = CarryMark();
@@ -1482,6 +1483,8 @@ public:
       _SyncStackToSlow();
     }
   }
+
+  void LoadLiveSMCField(X86Tables::DecodedOp Op);
 
   // Before a check of the guest code. If that fails, it leaves the block, and other code goes on with the guest's state. So everything has
   // to be where the end of a block leaves it.
@@ -1646,7 +1649,14 @@ private:
     bool LeaveAtOnce {};
     // The last IROp_GuestOpcode of the instruction
     IROp_GuestOpcode* Op {};
+    Ref LiveSMCField {};
+    Ref LiveSMCBase {};
+    Ref LiveSMCIndex {};
   } GuestInstruction;
+
+  Ref LiveSMCDisplacement(uint8_t Width) {
+    return _Sbfe(GetGPROpSize(), Width * 8, 0, GuestInstruction.LiveSMCField);
+  }
 
   InstructionMark CarryMark() const {
     return CFInverted ? InstructionMark::CarryInverted : InstructionMark::CarryNotInverted;

@@ -4230,14 +4230,18 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
             LiveOp = &DecodeInst->Src[1];
           }
 
+          const auto MarkLiveField = [&]() {
+            DecodeInst->Flags |= X86Tables::DecodeFlags::FLAG_LIVE_SMC;
+            DecodeInst->ValidateSize = LastFieldReadOffset;
+            DecodeInst->InstCRC = FEXCore::Utils::crc32(Instruction.data(), DecodeInst->ValidateSize);
+            BlockInfo.UsedLiveSMC = true;
+          };
           if (LiveOp) {
             if (HotMutatedSMCRIP) {
               LiveOp->Type = X86Tables::DecodedOperand::OpType::LiteralLiveSMC;
               LiveOp->Data.LiteralPatchable.FieldOffset = LastFieldReadOffset;
               LiveOp->Data.LiteralPatchable.Width = LastFieldReadSize;
-              DecodeInst->ValidateSize = LastFieldReadOffset;
-              DecodeInst->InstCRC = FEXCore::Utils::crc32(Instruction.data(), DecodeInst->ValidateSize);
-              BlockInfo.UsedLiveSMC = true;
+              MarkLiveField();
             } else {
               BlockInfo.HasLiveSMCCandidate = true;
             }
@@ -4300,9 +4304,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
                       MemOp->Data.SIB.DispOffset = LastFieldReadOffset;
                       MemOp->Data.SIB.LiveSMCDispWidth = ExpectedDispWidth;
                     }
-                    DecodeInst->ValidateSize = LastFieldReadOffset;
-                    DecodeInst->InstCRC = FEXCore::Utils::crc32(Instruction.data(), DecodeInst->ValidateSize);
-                    BlockInfo.UsedLiveSMC = true;
+                    MarkLiveField();
                   } else {
                     BlockInfo.HasLiveSMCCandidate = true;
                   }

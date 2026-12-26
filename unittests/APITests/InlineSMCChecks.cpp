@@ -5,6 +5,7 @@
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/LookupCache.h"
+#include "Interface/Core/OpcodeDispatcher.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -1488,6 +1489,133 @@ TEST_CASE("InlineSMCChecks - TryInvalidateInlineSMCBlockLocal runs under shared 
   Thread2->CallRetStackBase = nullptr;
   Env.CTX->DestroyThread(Thread2);
   FEXCore::Allocator::munmap(CallRetStack2, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+}
+
+TEST_CASE("InlineSMCChecks - acquire one live field before validating its instruction") {
+  using namespace FEXCore::IR;
+  LiveSMCExecEnv Env;
+  // Ordinary guest data loads can be relaxed here. Code fields still need an explicit acquire.
+  Env.CTX->SetHardwareTSOSupport(true);
+
+  constexpr size_t Off = 0x100;
+  Env.MarkHot(Off);
+  auto Check = [&](std::initializer_list<uint8_t> Bytes, uint8_t Width, bool RMW = false) {
+    CAPTURE(Bytes);
+    const auto RIP = Env.RIP(Off);
+    const bool Aligned = (RIP + 1 + Bytes.size() - Width) % Width == 0;
+    Env.WriteBytes(Off, {0x90}); // A preceding check must not absorb the live instruction.
+    Env.WriteBytes(Off + 1, Bytes);
+    Env.WriteBytes(Off + 1 + Bytes.size(), {0xC3});
+    Env.Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Env.Thread, RIP, 0);
+    auto Result = Env.Impl()->GenerateIR(Env.Thread, RIP, false, 0);
+    REQUIRE(Result.IRView.has_value());
+    REQUIRE(Result.UsedLiveSMC);
+    const auto& IR = *Result.IRView;
+    unsigned FieldLoads = 0, Acquires = 0, Checks = 0, DataLoads = 0, Stores = 0;
+    for (auto [Block, Header] : IR.GetBlocks()) {
+      for (auto [Node, Op] : IR.GetCode(Block)) {
+        if (Op->Op == OP_VALIDATECODE) {
+          const auto* Validate = Op->C<IROp_ValidateCode>();
+          if (Validate->GuestEntryOffset > 1) {
+            break; // RET
+          }
+          if (Validate->GuestEntryOffset == 1) {
+            CHECK(Acquires == 1);
+            CHECK(Validate->CodeLength == Bytes.size() - Width);
+            ++Checks;
+          }
+        } else if (Op->Op == OP_LOADMEMTSO || Op->Op == OP_LOADMEM || Op->Op == OP_LOADMEMSIGNED) {
+          if (Checks) {
+            ++DataLoads;
+            continue;
+          }
+          // The optimizer can fold the displacement's sign extension into the unaligned load.
+          const auto LoadSize = Op->Op == OP_LOADMEMSIGNED ? Op->C<IROp_LoadMemSigned>()->LoadSize : Op->Size;
+          CHECK(LoadSize == SizeToOpSize(Width));
+          CHECK((Op->Op == OP_LOADMEMTSO) == Aligned);
+          ++FieldLoads;
+          Acquires += Op->Op == OP_LOADMEMTSO;
+        } else if (Op->Op == OP_FENCE) {
+          CHECK(FieldLoads == 1);
+          CHECK(Checks == 0);
+          CHECK(Op->C<IROp_Fence>()->Fence == FenceType::Load);
+          ++Acquires;
+        } else if (Op->Op == OP_STOREMEM) {
+          CHECK(Checks == 1);
+          ++Stores;
+        }
+      }
+      break; // Only the entry block contains the instruction under test.
+    }
+    Env.Thread->OpDispatcher->DelayedDisownBuffer();
+    CHECK(FieldLoads == 1);
+    CHECK(Acquires == 1);
+    CHECK(Checks == 1);
+    CHECK(DataLoads == (RMW ? 1 : 0));
+    CHECK(Stores == (RMW ? 1 : 0));
+  };
+
+  SECTION("immediates and relative branches") {
+    Check({0x6A, 1}, 1);                            // push imm8
+    Check({0x68, 1, 0, 0, 0}, 4);                   // push imm32
+    Check({0xE8, 1, 0, 0, 0}, 4);                   // call rel32
+    Check({0xE9, 1, 0, 0, 0}, 4);                   // jmp rel32
+    Check({0xEB, 1}, 1);                            // jmp rel8
+    Check({0x0F, 0x85, 1, 0, 0, 0}, 4);             // jne rel32
+    Check({0x75, 0x10}, 1);                         // jne rel8
+    Check({0x80, 0xC0, 1}, 1);                      // add al, imm8
+    Check({0x83, 0xC0, 1}, 1);                      // add eax, imm8
+    Check({0x04, 1}, 1);                            // add al, imm8
+    Check({0x05, 1, 0, 0, 0}, 4);                   // add eax, imm32
+    Check({0xA8, 1}, 1);                            // test al, imm8
+    Check({0xA9, 1, 0, 0, 0}, 4);                   // test eax, imm32
+    Check({0xF6, 0xC0, 1}, 1);                      // test al, imm8
+    Check({0xF7, 0xC0, 1, 0, 0, 0}, 4);             // test eax, imm32
+    Check({0x81, 0xC0, 1, 0, 0, 0}, 4);             // add eax, imm32
+    Check({0xC7, 0xC0, 1, 0, 0, 0}, 4);             // mov eax, imm32
+    Check({0xB0, 1}, 1);                            // mov al, imm8
+    Check({0xC6, 0xC0, 1}, 1);                      // mov al, imm8
+    Check({0x6B, 0xC0, 1}, 1);                      // imul eax, eax, imm8
+    Check({0x69, 0xC0, 1, 0, 0, 0}, 4);             // imul eax, eax, imm32
+    Check({0x48, 0xB8, 1, 0, 0, 0, 0, 0, 0, 0}, 8); // mov rax, imm64
+  }
+  SECTION("read-modify-write uses the same displacement for the load and store") {
+    Check({0x01, 0x83, 0, 1, 0, 0}, 4, true);       // add [rbx+disp32], eax
+    Check({0x01, 0x43, 8}, 1, true);                // add [rbx+disp8], eax
+    Check({0x01, 0x84, 0x8B, 0, 1, 0, 0}, 4, true); // add [rbx+rcx*4+disp32], eax
+    Check({0x01, 0x44, 0x8B, 8}, 1, true);          // add [rbx+rcx*4+disp8], eax
+    Check({0x01, 0x05, 0, 1, 0, 0}, 4, true);       // add [rip+disp32], eax
+  }
+}
+
+TEST_CASE("InlineSMCChecks - adjacent live instructions keep separate values and addresses") {
+  LiveSMCExecEnv Env;
+  constexpr size_t Off = 0x100;
+  Env.MarkHot(Off);
+  // add eax, 1; add [rbx+disp32], eax; add [rbx+disp8], eax; ret
+  Env.WriteBytes(Off, {0x83, 0xC0, 1, 0x01, 0x83, 0, 1, 0, 0, 0x01, 0x43, 4, 0xC3});
+  auto* Data = reinterpret_cast<uint32_t*>(Env.ScratchData());
+  auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+  Regs[FEXCore::X86State::REG_RBX] = reinterpret_cast<uint64_t>(Data);
+  Regs[FEXCore::X86State::REG_RAX] = 10;
+  Data[0x100 / 4] = 100;
+  Data[0x200 / 4] = 200;
+  Env.RunAt(Off);
+  CHECK(Data[0x100 / 4] == 111);
+  CHECK(Data[1] == 11);
+  const auto Host = Env.Find(Env.RIP(Off));
+  REQUIRE(Host != 0);
+
+  Env.Mem[Off + 2] = 2;
+  Env.WriteI32(Off + 5, 0x200);
+  Env.Mem[Off + 11] = 8;
+  Regs[FEXCore::X86State::REG_RAX] = 10;
+  Env.RunAt(Off);
+  CHECK(Env.Find(Env.RIP(Off)) == Host);
+  CHECK(Data[0x100 / 4] == 111);
+  CHECK(Data[0x200 / 4] == 212);
+  CHECK(Data[1] == 11);
+  CHECK(Data[2] == 12);
 }
 
 TEST_CASE("InlineSMCChecks - full JIT buffer preserves hot RIPs until an explicit cache clear") {
