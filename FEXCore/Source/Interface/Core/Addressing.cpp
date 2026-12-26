@@ -155,8 +155,8 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
   const bool OffsetIsSIMM9 = A.Offset && A.Offset >= -256 && A.Offset <= 255;
   const bool OffsetIsUnsignedScaled = A.Offset > 0 && OffsetIn32BitGuardZone && (A.Offset & (AccessSizeAsImm - 1)) == 0 &&
                                       static_cast<uint64_t>(A.Offset) <= MaxUnsignedScaledOffset;
-  const bool OffsetFolds =
-    (AtomicTSO && !Vector && HostSupportsTSOImm9 && OffsetIsSIMM9) || (!AtomicTSO && (OffsetIsSIMM9 || OffsetIsUnsignedScaled));
+  const bool GPRAtomicTSO = AtomicTSO && !Vector;
+  const bool OffsetFolds = (GPRAtomicTSO && HostSupportsTSOImm9 && OffsetIsSIMM9) || (!GPRAtomicTSO && (OffsetIsSIMM9 || OffsetIsUnsignedScaled));
 
   auto MakeFoldedOffset = [&](int64_t Off) -> Ref {
     return AllowInlineOffset ? Ref(IREmit->_InlineConstant(Off)) : IREmit->Constant(Off);
@@ -215,8 +215,8 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
       return true;
     }
     const bool IsSIMM9 = Offset >= -256 && Offset <= 255;
-    if (AtomicTSO) {
-      return !Vector && HostSupportsTSOImm9 && IsSIMM9;
+    if (GPRAtomicTSO) {
+      return HostSupportsTSOImm9 && IsSIMM9;
     }
     const bool IsUnsignedScaled =
       Offset > 0 && (Offset & (AccessSizeAsImm - 1)) == 0 && static_cast<uint64_t>(Offset) <= MaxUnsignedScaledOffset;
@@ -228,7 +228,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     }
     return FitsRawMemImm(Offset);
   };
-  const bool CanUseAnchor = !AtomicTSO || (!Vector && HostSupportsTSOImm9 && AccessSize <= OpSize::i64Bit);
+  const bool CanUseAnchor = !GPRAtomicTSO || (HostSupportsTSOImm9 && AccessSize <= OpSize::i64Bit);
 
   // 32-bit constant absolute addressing (e.g. mov eax, [0x00481010]) anchor folding & caching.
   // Reuses the 2-entry static-anchor cache (unused for RIP-relative in 32-bit mode) so globals
@@ -280,7 +280,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
       // 1-insn hit for all subsequent accesses within the window).
       if (CanUseAnchor && CacheCtx && CacheCtx->Cache && A.Cacheable) {
         uint32_t WindowAnchor = 0;
-        if (!AtomicTSO && (Addr & (AccessSizeAsImm - 1)) == 0) {
+        if (!GPRAtomicTSO && (Addr & (AccessSizeAsImm - 1)) == 0) {
           const uint32_t WindowSize = static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(AccessSizeAsImm) * 4096ULL, 0x10000ULL));
           WindowAnchor = Addr & ~(WindowSize - 1U);
         } else {
@@ -375,8 +375,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
   // 3. 4 KiB page-boundary anchor + negative SIMM9 residual [-256, -1] for offsets just below
   //    a 4 KiB multiple (e.g. [rbp - 0x1008] or unaligned [rbx + 0x1FF4]) on both non-TSO and
   //    LRCPC2 TSO, reusing the same 4 KiB anchor across the page boundary.
-  const bool OffsetAlreadyFolds =
-    AtomicTSO ? (!Vector && HostSupportsTSOImm9 && OffsetIsSIMM9) : (OffsetIsSIMM9 || OffsetIsUnsignedScaled);
+  const bool OffsetAlreadyFolds = GPRAtomicTSO ? (HostSupportsTSOImm9 && OffsetIsSIMM9) : (OffsetIsSIMM9 || OffsetIsUnsignedScaled);
   const bool HasAnyComponent = A.HasBase() || A.HasIndex() || A.Segment != nullptr;
   if (CanUseAnchor && GPRSizeMatchesAddrSize && !OffsetAlreadyFolds && A.Offset != 0 && HasAnyComponent && AccessSize <= OpSize::i128Bit &&
       CacheCtx && CacheCtx->Cache && A.Cacheable) {
@@ -426,7 +425,7 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
       if (FitsImmAddSub(Anchor256)) {
         AnchorOffset = Anchor256;
         Residual = A.Offset - AnchorOffset;
-      } else if (!AtomicTSO && (A.Offset & (AccessSizeAsImm - 1)) == 0 && A.Offset >= -MaxPageAnchorOffset &&
+      } else if (!GPRAtomicTSO && (A.Offset & (AccessSizeAsImm - 1)) == 0 && A.Offset >= -MaxPageAnchorOffset &&
                  A.Offset <= (MaxPageAnchorOffset + MaxTier2Residual)) {
         // Tier 2: Access-size scaled-window anchor (4 KiB..64 KiB, clamped to 16 KiB on 32-bit)
         // with aligned unsigned-scaled residual, falling back to 4 KiB page alignment near +-16 MiB.
@@ -482,8 +481,8 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     }
   }
 
-  if (AtomicTSO) {
-    // TODO: LRCPC3 support for vector Imm9.
+  if (GPRAtomicTSO) {
+    // GPR atomic TSO only supports base-only or SIMM9 offsets.
   } else if (!Is32Bit && A.HasBase() && (A.HasIndex() || A.Segment) && !A.Offset && (A.IndexScale == 1 || A.IndexScale == AccessSizeAsImm)) {
     AddressMode B = A;
     if (!B.Base && B.BaseGPR != AddressMode::InvalidGPR) {
@@ -544,7 +543,54 @@ AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::O
     return OffsetEl >= -64 && OffsetEl < 64;
   };
 
-  if (FitsPairImm(A.Offset)) {
+  const bool Is32Bit = GPRSize == OpSize::i32Bit;
+
+  // 64-bit RIP-relative pair anchor caching: reuse live 4 KiB page anchors or prior
+  // RIP-relative pair targets within [-64*SizeInt, +63*SizeInt] so contiguous 256-bit
+  // constant/table loads share a single EntrypointOffset.
+  if (!A.Base && A.BaseGPR == AddressMode::RIPAnchorGPR && !Is32Bit && A.AddrSize == GPRSize && !A.HasIndex() && !A.Segment && CacheCtx &&
+      CacheCtx->Cache && A.Cacheable) {
+    const AddrBaseCache::AnchorKey PageKey {
+      .BaseVer = 0,
+      .BaseGPR = AddressMode::RIPAnchorGPR,
+      .GPRSize = GPRSize,
+      .AnchorOffset = A.RIPAnchorOffset,
+    };
+    const int64_t TargetOffset = A.RIPAnchorOffset + A.Offset;
+    int64_t HitResidual = 0;
+    if (Ref Anchor = CacheCtx->Cache->LookupRIPAnchorInRange(PageKey, TargetOffset, CacheCtx->InstIndex, FitsPairImm, HitResidual)) {
+      return {
+        .Base = Anchor,
+        .Offset = HitResidual,
+      };
+    }
+    if (FitsPairImm(A.Offset)) {
+      Ref Anchor = CacheCtx->Cache->LookupRIPAnchor(PageKey, CacheCtx->InstIndex);
+      if (!Anchor) {
+        Anchor = IREmit->_EntrypointOffset(GPRSize, A.RIPAnchorOffset);
+        CacheCtx->Cache->InsertRIPAnchor(PageKey, Anchor, CacheCtx->InstIndex);
+      }
+      return {
+        .Base = Anchor,
+        .Offset = A.Offset,
+      };
+    }
+    AddrBaseCache::AnchorKey TargetKey = PageKey;
+    TargetKey.AnchorOffset = TargetOffset;
+    Ref Anchor = CacheCtx->Cache->LookupRIPAnchor(PageKey, CacheCtx->InstIndex);
+    if (Anchor) {
+      Anchor = IREmit->Add(GPRSize, Anchor, static_cast<uint64_t>(A.Offset));
+    } else {
+      Anchor = IREmit->_EntrypointOffset(GPRSize, TargetOffset);
+    }
+    CacheCtx->Cache->InsertRIPAnchor(TargetKey, Anchor, CacheCtx->InstIndex);
+    return {
+      .Base = Anchor,
+      .Offset = 0,
+    };
+  }
+
+  if ((A.Offset == 0 || A.AddrSize == GPRSize) && FitsPairImm(A.Offset)) {
     AddressMode B = A;
     B.Offset = 0;
     return {
@@ -553,9 +599,8 @@ AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::O
     };
   }
 
-  const bool Is32Bit = GPRSize == OpSize::i32Bit;
-  if (!Is32Bit && A.AddrSize == GPRSize && A.Offset != 0 && (A.HasBase() || A.HasIndex()) && !A.Segment && CacheCtx &&
-      CacheCtx->Cache && A.Cacheable && (A.Offset % SizeInt) == 0) {
+  if (!Is32Bit && A.AddrSize == GPRSize && A.Offset != 0 && (A.HasBase() || A.HasIndex()) && !A.Segment && CacheCtx && CacheCtx->Cache &&
+      A.Cacheable) {
     const bool HasValidBase = !A.HasBase() || A.BaseGPR < CacheCtx->Cache->GPRVersion.size();
     const bool HasValidIndex = !A.HasIndex() || A.IndexGPR < CacheCtx->Cache->GPRVersion.size();
     if (HasValidBase && HasValidIndex) {
@@ -589,19 +634,26 @@ AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::O
 
       int64_t AnchorOffset = 0;
       int64_t Residual = 0;
-      const int64_t WindowAnchor = A.Offset & ~(64LL * SizeInt - 1);
-      if (FitsImmAddSub(WindowAnchor) && FitsPairImm(A.Offset - WindowAnchor)) {
-        AnchorOffset = WindowAnchor;
-        Residual = A.Offset - AnchorOffset;
+      if ((A.Offset % SizeInt) == 0) {
+        const int64_t WindowAnchor = A.Offset & ~(64LL * SizeInt - 1);
+        if (FitsImmAddSub(WindowAnchor) && FitsPairImm(A.Offset - WindowAnchor)) {
+          AnchorOffset = WindowAnchor;
+          Residual = A.Offset - AnchorOffset;
+        } else if (FitsImmAddSub(A.Offset)) {
+          AnchorOffset = A.Offset;
+          Residual = 0;
+        } else {
+          const int64_t PageAnchor = A.Offset & ~0xFFFLL;
+          if (FitsImmAddSub(PageAnchor) && FitsPairImm(A.Offset - PageAnchor)) {
+            AnchorOffset = PageAnchor;
+            Residual = A.Offset - AnchorOffset;
+          }
+        }
       } else if (FitsImmAddSub(A.Offset)) {
+        // Anchor directly at the unaligned offset so subsequent pair accesses at the same
+        // alignment residue within [-64*SizeInt, +63*SizeInt] reuse one shared base register.
         AnchorOffset = A.Offset;
         Residual = 0;
-      } else {
-        const int64_t PageAnchor = A.Offset & ~0xFFFLL;
-        if (FitsImmAddSub(PageAnchor) && FitsPairImm(A.Offset - PageAnchor)) {
-          AnchorOffset = PageAnchor;
-          Residual = A.Offset - AnchorOffset;
-        }
       }
 
       if (AnchorOffset != 0) {

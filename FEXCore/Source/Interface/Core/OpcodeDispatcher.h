@@ -3941,14 +3941,18 @@ private:
   RefPair _LoadMemPairAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, OpSize Align = OpSize::i8Bit) {
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
 
-    // Use ldp if possible, otherwise fallback on two loads.
-    if (!AtomicTSO && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit) {
+    // Use ldp if possible (including vector TSO with a single trailing dmb ishld), otherwise fallback on two loads.
+    if ((!AtomicTSO || Class == RegClass::FPR) && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit) {
       const auto B = SelectPairAddressMode(A, Size);
-      return LoadMemPair(Class, Size, B.Base, B.Offset);
+      auto Result = LoadMemPair(Class, Size, B.Base, B.Offset);
+      if (AtomicTSO) {
+        _Fence(IR::FenceType::Load);
+      }
+      return Result;
     }
 
     AddressMode HighA = A;
-    HighA.Offset += 16;
+    HighA.Offset += IR::OpSizeToSize(Size);
 
     return {
       .Low = _LoadMemAutoTSO(Class, Size, A, Align),
@@ -3981,9 +3985,12 @@ private:
     const auto SizeInt = IR::OpSizeToSize(Size);
     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
 
-    // Use stp if possible, otherwise fallback on two stores.
-    if (!AtomicTSO && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit) {
+    // Use stp if possible (including vector TSO with a single leading dmb ish), otherwise fallback on two stores.
+    if ((!AtomicTSO || Class == RegClass::FPR) && !A.Segment && Size >= OpSize::i32Bit && Size <= OpSize::i128Bit) {
       const auto B = SelectPairAddressMode(A, Size);
+      if (AtomicTSO) {
+        _Fence(IR::FenceType::LoadStore);
+      }
       _StoreMemPair(Class, Size, Value1, Value2, B.Base, B.Offset);
     } else {
       auto B = A;
@@ -4219,6 +4226,17 @@ private:
   ArithRef ARef(uint64_t K) {
     return ArithRef(this, K);
   }
+
+  [[nodiscard]]
+  bool IsZeroOffsetBaseOnlyMem(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand) const;
+  [[nodiscard]]
+  bool IsSVEBroadcastOffsetFoldable(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, IR::OpSize DstSize,
+                                    IR::OpSize ElementSize) const;
+  Ref EmitBroadcastFromMem(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, IR::OpSize DstSize, IR::OpSize ElementSize);
+  std::pair<Ref, int16_t>
+  SelectSVENonTemporalAddress(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, IR::OpSize AccessSize, bool IsLoad);
+  Ref TryEmitExtendVectorMemLoad(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, IR::OpSize DstSize,
+                                 IR::OpSize ElementSize, IR::OpSize DstElementSize, bool Signed);
 
   ///< Segment telemetry tracking
   uint32_t SegmentsNeedReadCheck {~0U};

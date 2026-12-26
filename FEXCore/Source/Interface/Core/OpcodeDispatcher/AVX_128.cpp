@@ -133,6 +133,11 @@ void OpDispatchBuilder::AVX128_VMOVAPS(OpcodeArgs) {
   const auto SrcSize = GetSrcSize(Op);
   const auto Is128Bit = SrcSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
+  if (!Is128Bit && Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR) {
+    // 256-bit self-move is a architectural no-op.
+    return;
+  }
+
   if (Is128Bit) {
     // Zero upper 128-bits
     auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, false);
@@ -406,26 +411,56 @@ void OpDispatchBuilder::AVX128_MOVVectorNT(OpcodeArgs) {
 
   if (Op->Dest.IsGPR()) {
     ///< MOVNTDQA load non-temporal comes from SSE4.1 and is extended by AVX/AVX2.
-    RefPair Src {};
-    Ref SrcAddr = MakeSegmentAddress(Op, Op->Src[0]);
-    Src.Low = _VLoadNonTemporal(OpSize::i128Bit, SrcAddr, 0);
-
-    if (Is128Bit) {
-      Src.High = LoadZeroVector(OpSize::i128Bit);
+    if (!CTX->HostFeatures.SupportsSVE128()) {
+      // Without SVE128 ldnt1b, VLoadNonTemporal lowers to ordinary ldr q; route through
+      // STREAM-typed AVX128_LoadSource_WithOpSize for full offset/index folding and ldp q pairing.
+      auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit, MemoryAccessType::STREAM);
+      if (Is128Bit) {
+        Src.High = LoadZeroVector(OpSize::i128Bit);
+      }
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, Src);
     } else {
-      Src.High = _VLoadNonTemporal(OpSize::i128Bit, SrcAddr, 16);
+      RefPair Src {};
+      if (Is128Bit) {
+        const auto [SrcAddr, Offset] = SelectSVENonTemporalAddress(Op, Op->Src[0], OpSize::i128Bit, true);
+        Src.Low = _VLoadNonTemporal(OpSize::i128Bit, SrcAddr, Offset);
+        Src.High = LoadZeroVector(OpSize::i128Bit);
+      } else {
+        const auto [SrcAddr, Offset] = SelectSVENonTemporalAddress(Op, Op->Src[0], OpSize::i128Bit, true);
+        const int64_t VL = static_cast<int64_t>(CTX->HostFeatures.SVEVectorLengthInBytes);
+        if (VL == 16 && (Offset + 16) <= 7 * VL) {
+          Src.Low = _VLoadNonTemporal(OpSize::i128Bit, SrcAddr, Offset);
+          Src.High = _VLoadNonTemporal(OpSize::i128Bit, SrcAddr, static_cast<int16_t>(Offset + 16));
+        } else {
+          Ref BaseAddr = Offset == 0 ? SrcAddr : MakeSegmentAddress(Op, Op->Src[0]);
+          Src.Low = _VLoadNonTemporal(OpSize::i128Bit, BaseAddr, 0);
+          Src.High = _VLoadNonTemporal(OpSize::i128Bit, BaseAddr, 16);
+        }
+      }
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, Src);
     }
-    AVX128_StoreResult_WithOpSize(Op, Op->Dest, Src);
   } else {
     auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit, MemoryAccessType::STREAM);
-    Ref Dest = MakeSegmentAddress(Op, Op->Dest);
 
     if (Is128Bit) {
-      // Single store non-temporal for 128-bit operations.
-      _VStoreNonTemporal(OpSize::i128Bit, Src.Low, Dest, 0);
+      if (!CTX->HostFeatures.SupportsSVE128()) {
+        // Without SVE128 stnt1b, VStoreNonTemporal lowers to ordinary str q; use STREAM store
+        // so displaced and indexed addressing fold directly.
+        AVX128_StoreResult_WithOpSize(Op, Op->Dest, Src, MemoryAccessType::STREAM);
+      } else {
+        const auto [Dest, Offset] = SelectSVENonTemporalAddress(Op, Op->Dest, OpSize::i128Bit, false);
+        _VStoreNonTemporal(OpSize::i128Bit, Src.Low, Dest, Offset);
+      }
     } else {
-      // For a 256-bit store, use a non-temporal store pair
-      _VStoreNonTemporalPair(OpSize::i128Bit, Src.Low, Src.High, Dest, 0);
+      // For a 256-bit store, use a non-temporal store pair (stnp q) with pair offset/anchor folding.
+      const AddressMode A = DecodeAddress(Op, Op->Dest, MemoryAccessType::STREAM, false);
+      if (!A.Segment) {
+        const auto B = SelectPairAddressMode(A, OpSize::i128Bit);
+        _VStoreNonTemporalPair(OpSize::i128Bit, Src.Low, Src.High, B.Base, static_cast<int16_t>(B.Offset));
+      } else {
+        Ref Dest = MakeSegmentAddress(Op, Op->Dest);
+        _VStoreNonTemporalPair(OpSize::i128Bit, Src.Low, Src.High, Dest, 0);
+      }
     }
   }
 }
@@ -460,8 +495,18 @@ void OpDispatchBuilder::AVX128_VMOVLP(OpcodeArgs) {
     ///< VMOVLPS/PD xmm1, xmm2, mem64
     // Bits[63:0] come from Src2[63:0]
     // Bits[127:64] come from Src1[127:64]
-    auto Src2 = MakeSegmentAddress(Op, Op->Src[1]);
-    Ref Result_Low = _VLoadVectorElement(OpSize::i128Bit, OpSize::i64Bit, Src1.Low, 0, Src2);
+    Ref Result_Low {};
+    if (Op->Dest.Data.GPR.GPR != Op->Src[0].Data.GPR.GPR) {
+      // 3-op non-destructive form: load m64 directly with full offset/index folding and insert Src1[127:64].
+      Ref Src2 = LoadSourceFPR_WithOpSize(Op, Op->Src[1], OpSize::i64Bit, Op->Flags);
+      Result_Low = _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, Src2, Src1.Low);
+    } else if (!IsZeroOffsetBaseOnlyMem(Op, Op->Src[1])) {
+      Ref Src2 = LoadSourceFPR_WithOpSize(Op, Op->Src[1], OpSize::i64Bit, Op->Flags);
+      Result_Low = _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 0, 0, Src1.Low, Src2);
+    } else {
+      auto Src2 = MakeSegmentAddress(Op, Op->Src[1]);
+      Result_Low = _VLoadVectorElement(OpSize::i128Bit, OpSize::i64Bit, Src1.Low, 0, Src2);
+    }
     Ref ZeroVector = LoadZeroVector(OpSize::i128Bit);
 
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Result_Low, .High = ZeroVector});
@@ -486,11 +531,16 @@ void OpDispatchBuilder::AVX128_VMOVHP(OpcodeArgs) {
     _VStoreVectorElement(OpSize::i128Bit, OpSize::i64Bit, Src1.Low, 1, Dest);
   } else if (!Op->Src[1].IsGPR()) {
     ///< VMOVHPS/PD xmm2, xmm1, mem64
-    auto Src2 = MakeSegmentAddress(Op, Op->Src[1]);
-
     // Bits[63:0] come from Src1[63:0]
     // Bits[127:64] come from Src2[63:0]
-    Ref Result_Low = _VLoadVectorElement(OpSize::i128Bit, OpSize::i64Bit, Src1.Low, 1, Src2);
+    Ref Result_Low {};
+    if (Op->Dest.Data.GPR.GPR != Op->Src[0].Data.GPR.GPR || !IsZeroOffsetBaseOnlyMem(Op, Op->Src[1])) {
+      Ref Src2 = LoadSourceFPR_WithOpSize(Op, Op->Src[1], OpSize::i64Bit, Op->Flags);
+      Result_Low = _VZip(OpSize::i128Bit, OpSize::i64Bit, Src1.Low, Src2);
+    } else {
+      auto Src2 = MakeSegmentAddress(Op, Op->Src[1]);
+      Result_Low = _VLoadVectorElement(OpSize::i128Bit, OpSize::i64Bit, Src1.Low, 1, Src2);
+    }
     Ref ZeroVector = LoadZeroVector(OpSize::i128Bit);
 
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Result_Low, .High = ZeroVector});
@@ -510,6 +560,14 @@ void OpDispatchBuilder::AVX128_VMOVDDUP(OpcodeArgs) {
   const auto Is128Bit = SrcSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
   const auto IsSrcGPR = Op->Src[0].IsGPR();
+
+  if (Is128Bit && !IsSrcGPR &&
+      (IsZeroOffsetBaseOnlyMem(Op, Op->Src[0]) || IsSVEBroadcastOffsetFoldable(Op, Op->Src[0], OpSize::i128Bit, OpSize::i64Bit))) {
+    Ref Result_Low = EmitBroadcastFromMem(Op, Op->Src[0], OpSize::i128Bit, OpSize::i64Bit);
+    Ref ZeroVector = LoadZeroVector(OpSize::i128Bit);
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Result_Low, .High = ZeroVector});
+    return;
+  }
 
   RefPair Src {};
   if (IsSrcGPR) {
@@ -561,10 +619,12 @@ void OpDispatchBuilder::AVX128_VBROADCAST(OpcodeArgs, IR::OpSize ElementSize) {
       // Only duplicate if not VBROADCASTF128.
       Src.Low = _VDupElement(OpSize::i128Bit, ElementSize, Src.Low, 0);
     }
+  } else if (ElementSize == OpSize::i128Bit) {
+    // 128-bit memory broadcast (VBROADCASTF128/VBROADCASTI128) loads one 128-bit vector
+    // and copies it to both halves; use normal FPR load for full offset/index folding.
+    Src.Low = LoadSourceFPR_WithOpSize(Op, Op->Src[0], OpSize::i128Bit, Op->Flags);
   } else {
-    // Get the address to broadcast from into a GPR.
-    Ref Address = MakeSegmentAddress(Op, Op->Src[0], GetGPROpSize());
-    Src.Low = _VBroadcastFromMem(OpSize::i128Bit, ElementSize, Address);
+    Src.Low = EmitBroadcastFromMem(Op, Op->Src[0], OpSize::i128Bit, ElementSize);
   }
 
   if (Is128Bit) {
@@ -790,9 +850,8 @@ void OpDispatchBuilder::AVX128_MOVBetweenGPR_FPR(OpcodeArgs) {
       Src.Low = _VExtractToGPR(OpSizeFromSrc(Op), ElementSize, Src.Low, 0);
       StoreResultGPR(Op, Op->Dest, Src.Low);
     } else {
-      // Storing first element to memory.
-      Ref Dest = MakeSegmentAddress(Op, Op->Dest);
-      _StoreMemFPR(OpSizeFromDst(Op), Dest, Src.Low, OpSize::i8Bit);
+      // Storing first element to memory with full offset/index folding and Vector TSO handling.
+      StoreResultFPR_WithOpSize(Op, Op->Dest, Src.Low, OpSizeFromDst(Op), OpSize::i8Bit);
     }
   }
 }
@@ -825,12 +884,24 @@ void OpDispatchBuilder::AVX128_PExtr(OpcodeArgs, IR::OpSize ElementSize) {
   }
 
   // If we are storing to memory then we store the size of the element extracted
+  if (Index == 0) {
+    StoreResultFPR_WithOpSize(Op, Op->Dest, Src.Low, OverridenElementSize, OpSize::i8Bit);
+    return;
+  }
+
   Ref Dest = MakeSegmentAddress(Op, Op->Dest);
   _VStoreVectorElement(OpSize::i128Bit, OverridenElementSize, Src.Low, Index, Dest);
 }
 
 void OpDispatchBuilder::AVX128_ExtendVectorElements(OpcodeArgs, IR::OpSize ElementSize, IR::OpSize DstElementSize, bool Signed) {
   const auto DstSize = OpSizeFromDst(Op);
+
+  if (!Op->Src[0].IsGPR() && DstSize == OpSize::i128Bit) {
+    if (Ref Fused = TryEmitExtendVectorMemLoad(Op, Op->Src[0], DstSize, ElementSize, DstElementSize, Signed)) {
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Fused, .High = LoadZeroVector(OpSize::i128Bit)});
+      return;
+    }
+  }
 
   const auto GetSrc = [&] {
     if (Op->Src[0].IsGPR()) {
@@ -994,6 +1065,22 @@ void OpDispatchBuilder::AVX128_PINSRImpl(OpcodeArgs, IR::OpSize ElementSize, con
     // If the source is a GPR then convert directly from the GPR.
     auto Src2 = LoadSourceGPR_WithOpSize(Op, Src2Op, GetGPROpSize(), Op->Flags);
     Result.Low = _VInsGPR(OpSize::i128Bit, ElementSize, Index, Src1.Low, Src2);
+  } else if (ElementSize == OpSize::i64Bit && Op->Dest.Data.GPR.GPR != Src1Op.Data.GPR.GPR) {
+    // 3-op 64-bit lane insert from memory: load m64 directly with offset/index folding.
+    Ref Loaded = LoadSourceFPR_WithOpSize(Op, Src2Op, OpSize::i64Bit, Op->Flags);
+    if (Index == 1) {
+      Result.Low = _VZip(OpSize::i128Bit, OpSize::i64Bit, Src1.Low, Loaded);
+    } else {
+      Result.Low = _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 1, 1, Loaded, Src1.Low);
+    }
+  } else if (!IsZeroOffsetBaseOnlyMem(Op, Src2Op)) {
+    // Displaced/indexed memory operand: fold addressing into scalar FPR load + lane insert.
+    Ref Loaded = LoadSourceFPR_WithOpSize(Op, Src2Op, ElementSize, Op->Flags);
+    if (ElementSize == OpSize::i64Bit && Index == 1) {
+      Result.Low = _VZip(OpSize::i128Bit, OpSize::i64Bit, Src1.Low, Loaded);
+    } else {
+      Result.Low = _VInsElement(OpSize::i128Bit, ElementSize, Index, 0, Src1.Low, Loaded);
+    }
   } else {
     // If loading from memory then we only load the element size
     auto Src2 = MakeSegmentAddress(Op, Src2Op);
@@ -2668,12 +2755,19 @@ void OpDispatchBuilder::AVX128_VBCSTNEBF162PS(OpcodeArgs) {
   const auto DstSize = GetDstSize(Op);
   const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
-  auto Src1 = LoadSourceFPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags);
-
-  // bfloat16 is converted to fp32 and broadcast through the vector.
-  // bfloat16->float32 is left-shift by 16.
-  Src1 = _VShlI(OpSize::i128Bit, OpSize::i32Bit, Src1, 16);
-  Src1 = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src1, 0);
+  Ref Src1 {};
+  if (IsZeroOffsetBaseOnlyMem(Op, Op->Src[0]) || IsSVEBroadcastOffsetFoldable(Op, Op->Src[0], OpSize::i128Bit, OpSize::i16Bit)) {
+    // Broadcast m16 directly into all 16-bit lanes then shift each 32-bit lane left by 16
+    // (moving the duplicated bfloat16 from [15:0] to [31:16] and zeroing [15:0]).
+    Src1 = EmitBroadcastFromMem(Op, Op->Src[0], OpSize::i128Bit, OpSize::i16Bit);
+    Src1 = _VShlI(OpSize::i128Bit, OpSize::i32Bit, Src1, 16);
+  } else {
+    Src1 = LoadSourceFPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags);
+    // bfloat16 is converted to fp32 and broadcast through the vector.
+    // bfloat16->float32 is left-shift by 16.
+    Src1 = _VShlI(OpSize::i128Bit, OpSize::i32Bit, Src1, 16);
+    Src1 = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src1, 0);
+  }
 
   RefPair Result {};
   Result.Low = Src1;

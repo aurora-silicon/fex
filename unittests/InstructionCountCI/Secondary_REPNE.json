@@ -41,11 +41,10 @@
       ]
     },
     "movddup xmm0, [rax]": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": "0xf2 0x0f 0x12",
       "ExpectedArm64ASM": [
-        "ldr d2, [x4]",
-        "dup v16.2d, v2.d[0]"
+        "ld1r {v16.2d}, [x4]"
       ]
     },
     "cvtsi2sd xmm0, eax": {

@@ -2321,10 +2321,27 @@ DEF_OP(VLoadVectorElement) {
       ldr(VTMP1.D(), MemReg);
       zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), DstSrc.Q(), VTMP1.Q());
     }
-  } else {
-    if (Dst != DstSrc && ElementSize != IR::OpSize::i128Bit) {
-      mov(Dst.Q(), DstSrc.Q());
+  } else if (Dst != DstSrc && ElementSize != IR::OpSize::i128Bit) {
+    // Load into VTMP1 before writing Dst so a faulting load preserves architectural Dst.
+    ARMEmitter::SubRegSize SubSize {};
+    switch (ElementSize) {
+    case IR::OpSize::i8Bit:
+      ldrb(VTMP1, MemReg);
+      SubSize = ARMEmitter::SubRegSize::i8Bit;
+      break;
+    case IR::OpSize::i16Bit:
+      ldrh(VTMP1, MemReg);
+      SubSize = ARMEmitter::SubRegSize::i16Bit;
+      break;
+    case IR::OpSize::i32Bit:
+      ldr(VTMP1.S(), MemReg);
+      SubSize = ARMEmitter::SubRegSize::i32Bit;
+      break;
+    default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, ElementSize); return;
     }
+    mov(Dst.Q(), DstSrc.Q());
+    ins(SubSize, Dst, Op->Index, VTMP1, 0);
+  } else {
     switch (ElementSize) {
     case IR::OpSize::i8Bit: ld1<ARMEmitter::SubRegSize::i8Bit>(Dst.Q(), Op->Index, MemReg); break;
     case IR::OpSize::i16Bit: ld1<ARMEmitter::SubRegSize::i16Bit>(Dst.Q(), Op->Index, MemReg); break;
@@ -2391,18 +2408,25 @@ DEF_OP(VBroadcastFromMem) {
                      "Invalid element "
                      "size");
 
-  if (Is256Bit && HostSupportsSVE256) {
-    const auto GoverningPredicate = PRED_TMP_32B.Zeroing();
+  if ((Is256Bit && HostSupportsSVE256) || (!Is256Bit && Op->Offset != 0 && HostSupportsSVE128)) {
+    const auto GoverningPredicate = Is256Bit ? PRED_TMP_32B.Zeroing() : PRED_TMP_16B.Zeroing();
 
     switch (ElementSize) {
-    case IR::OpSize::i8Bit: ld1rb(ARMEmitter::SubRegSize::i8Bit, Dst.Z(), GoverningPredicate, MemReg); break;
-    case IR::OpSize::i16Bit: ld1rh(ARMEmitter::SubRegSize::i16Bit, Dst.Z(), GoverningPredicate, MemReg); break;
-    case IR::OpSize::i32Bit: ld1rw(ARMEmitter::SubRegSize::i32Bit, Dst.Z(), GoverningPredicate, MemReg); break;
-    case IR::OpSize::i64Bit: ld1rd(Dst.Z(), GoverningPredicate, MemReg); break;
-    case IR::OpSize::i128Bit: ld1rqb(Dst.Z(), GoverningPredicate, MemReg); break;
+    case IR::OpSize::i8Bit:
+      ld1rb(ARMEmitter::SubRegSize::i8Bit, Dst.Z(), GoverningPredicate, MemReg, static_cast<uint32_t>(Op->Offset));
+      break;
+    case IR::OpSize::i16Bit:
+      ld1rh(ARMEmitter::SubRegSize::i16Bit, Dst.Z(), GoverningPredicate, MemReg, static_cast<uint32_t>(Op->Offset));
+      break;
+    case IR::OpSize::i32Bit:
+      ld1rw(ARMEmitter::SubRegSize::i32Bit, Dst.Z(), GoverningPredicate, MemReg, static_cast<uint32_t>(Op->Offset));
+      break;
+    case IR::OpSize::i64Bit: ld1rd(Dst.Z(), GoverningPredicate, MemReg, static_cast<uint32_t>(Op->Offset)); break;
+    case IR::OpSize::i128Bit: ld1rqb(Dst.Z(), GoverningPredicate, MemReg, Op->Offset); break;
     default: LOGMAN_MSG_A_FMT("Unhandled VBroadcastFromMem size: {}", ElementSize); return;
     }
   } else {
+    LOGMAN_THROW_A_FMT(Op->Offset == 0, "Non-SVE VBroadcastFromMem requires zero offset");
     switch (ElementSize) {
     case IR::OpSize::i8Bit: ld1r<ARMEmitter::SubRegSize::i8Bit>(Dst.Q(), MemReg); break;
     case IR::OpSize::i16Bit: ld1r<ARMEmitter::SubRegSize::i16Bit>(Dst.Q(), MemReg); break;
@@ -2414,6 +2438,74 @@ DEF_OP(VBroadcastFromMem) {
       break;
     default: LOGMAN_MSG_A_FMT("Unhandled VBroadcastFromMem size: {}", ElementSize); return;
     }
+  }
+
+  // Emit a half-barrier if TSO is enabled.
+  if (CTX->IsVectorAtomicTSOEnabled()) {
+    dmb(ARMEmitter::BarrierScope::ISHLD);
+  }
+}
+
+DEF_OP(VLoadVectorExtend) {
+  const auto Op = IROp->C<IR::IROp_VLoadVectorExtend>();
+  const auto OpSize = IROp->Size;
+  const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
+  const auto SrcElementSize = IROp->ElementSize;
+  const auto DstElementSize = Op->DstElementSize;
+
+  const auto Dst = GetVReg(Node);
+  const auto MemReg = GetReg(Op->Addr);
+
+  if ((Is256Bit && HostSupportsSVE256) || (!Is256Bit && HostSupportsSVE128)) {
+    LOGMAN_THROW_A_FMT(Op->Offset.IsInvalid(), "SVE VLoadVectorExtend expects pre-computed base address");
+    const auto GoverningPredicate = Is256Bit ? PRED_TMP_32B.Zeroing() : PRED_TMP_16B.Zeroing();
+
+    if (Op->Signed) {
+      if (SrcElementSize == IR::OpSize::i8Bit && DstElementSize == IR::OpSize::i16Bit) {
+        ld1sb<ARMEmitter::SubRegSize::i16Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i8Bit && DstElementSize == IR::OpSize::i32Bit) {
+        ld1sb<ARMEmitter::SubRegSize::i32Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i8Bit && DstElementSize == IR::OpSize::i64Bit) {
+        ld1sb<ARMEmitter::SubRegSize::i64Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i16Bit && DstElementSize == IR::OpSize::i32Bit) {
+        ld1sh<ARMEmitter::SubRegSize::i32Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i16Bit && DstElementSize == IR::OpSize::i64Bit) {
+        ld1sh<ARMEmitter::SubRegSize::i64Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i32Bit && DstElementSize == IR::OpSize::i64Bit) {
+        ld1sw(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else {
+        LOGMAN_MSG_A_FMT("Unhandled signed VLoadVectorExtend: {} -> {}", SrcElementSize, DstElementSize);
+        return;
+      }
+    } else {
+      if (SrcElementSize == IR::OpSize::i8Bit && DstElementSize == IR::OpSize::i16Bit) {
+        ld1b<ARMEmitter::SubRegSize::i16Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i8Bit && DstElementSize == IR::OpSize::i32Bit) {
+        ld1b<ARMEmitter::SubRegSize::i32Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i8Bit && DstElementSize == IR::OpSize::i64Bit) {
+        ld1b<ARMEmitter::SubRegSize::i64Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i16Bit && DstElementSize == IR::OpSize::i32Bit) {
+        ld1h<ARMEmitter::SubRegSize::i32Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i16Bit && DstElementSize == IR::OpSize::i64Bit) {
+        ld1h<ARMEmitter::SubRegSize::i64Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else if (SrcElementSize == IR::OpSize::i32Bit && DstElementSize == IR::OpSize::i64Bit) {
+        ld1w<ARMEmitter::SubRegSize::i64Bit>(Dst.Z(), GoverningPredicate, MemReg, 0);
+      } else {
+        LOGMAN_MSG_A_FMT("Unhandled unsigned VLoadVectorExtend: {} -> {}", SrcElementSize, DstElementSize);
+        return;
+      }
+    }
+  } else {
+    // AdvSIMD fast-path for 128-bit (V)PMOVZXBQ xmm, m16:
+    // ldrh zeroes [127:16], ins copies byte 1 to lane 1 (byte 8), bic clears byte 1.
+    LOGMAN_THROW_A_FMT(!Is256Bit && !Op->Signed && SrcElementSize == IR::OpSize::i8Bit && DstElementSize == IR::OpSize::i64Bit, "Unsupporte"
+                                                                                                                                "d AdvSIMD "
+                                                                                                                                "VLoadVecto"
+                                                                                                                                "rExtend");
+    const auto MemSrc = GenerateMemOperand(IR::OpSize::i16Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+    ldrh(Dst, MemSrc);
+    ins(ARMEmitter::SubRegSize::i8Bit, Dst, 8, Dst, 1);
+    bic(ARMEmitter::SubRegSize::i16Bit, Dst.Q(), 0xFF, 8);
   }
 
   // Emit a half-barrier if TSO is enabled.
@@ -4418,14 +4510,28 @@ DEF_OP(VStoreNonTemporal) {
   const auto MemReg = GetReg(Op->Addr);
   const auto Offset = Op->Offset;
 
+  auto EmitSVEStoreNT = [&](ARMEmitter::PRegisterZero GoverningPredicate) {
+    const int32_t VL = static_cast<int32_t>(CTX->HostFeatures.SVEVectorLengthInBytes);
+    if (Offset == 0 || (VL > 0 && (Offset % VL) == 0 && (Offset / VL) >= -8 && (Offset / VL) <= 7)) {
+      const auto OffsetScaled = Offset == 0 ? 0 : Offset / VL;
+      stnt1b(Value.Z(), GoverningPredicate, MemReg, OffsetScaled);
+    } else if (Offset > 0 && Offset < 4096) {
+      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(Offset));
+      stnt1b(Value.Z(), GoverningPredicate, TMP1, 0);
+    } else if (Offset < 0 && Offset > -4096) {
+      sub(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(-Offset));
+      stnt1b(Value.Z(), GoverningPredicate, TMP1, 0);
+    } else {
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<int64_t>(Offset));
+      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, TMP1);
+      stnt1b(Value.Z(), GoverningPredicate, TMP1, 0);
+    }
+  };
+
   if (Is256Bit) {
-    const auto GoverningPredicate = PRED_TMP_32B.Zeroing();
-    const auto OffsetScaled = Offset / 32;
-    stnt1b(Value.Z(), GoverningPredicate, MemReg, OffsetScaled);
+    EmitSVEStoreNT(PRED_TMP_32B.Zeroing());
   } else if (Is128Bit && HostSupportsSVE128) {
-    const auto GoverningPredicate = PRED_TMP_16B.Zeroing();
-    const auto OffsetScaled = Offset / 16;
-    stnt1b(Value.Z(), GoverningPredicate, MemReg, OffsetScaled);
+    EmitSVEStoreNT(PRED_TMP_16B.Zeroing());
   } else {
     // Treat the non-temporal store as a regular vector store in this case for compatibility
     str(Value.Q(), MemReg, Offset);
@@ -4460,14 +4566,28 @@ DEF_OP(VLoadNonTemporal) {
   const auto MemReg = GetReg(Op->Addr);
   const auto Offset = Op->Offset;
 
+  auto EmitSVELoadNT = [&](ARMEmitter::PRegisterZero GoverningPredicate) {
+    const int32_t VL = static_cast<int32_t>(CTX->HostFeatures.SVEVectorLengthInBytes);
+    if (Offset == 0 || (VL > 0 && (Offset % VL) == 0 && (Offset / VL) >= -8 && (Offset / VL) <= 7)) {
+      const auto OffsetScaled = Offset == 0 ? 0 : Offset / VL;
+      ldnt1b(Dst.Z(), GoverningPredicate, MemReg, OffsetScaled);
+    } else if (Offset > 0 && Offset < 4096) {
+      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(Offset));
+      ldnt1b(Dst.Z(), GoverningPredicate, TMP1, 0);
+    } else if (Offset < 0 && Offset > -4096) {
+      sub(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(-Offset));
+      ldnt1b(Dst.Z(), GoverningPredicate, TMP1, 0);
+    } else {
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<int64_t>(Offset));
+      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, TMP1);
+      ldnt1b(Dst.Z(), GoverningPredicate, TMP1, 0);
+    }
+  };
+
   if (Is256Bit) {
-    const auto GoverningPredicate = PRED_TMP_32B.Zeroing();
-    const auto OffsetScaled = Offset / 32;
-    ldnt1b(Dst.Z(), GoverningPredicate, MemReg, OffsetScaled);
+    EmitSVELoadNT(PRED_TMP_32B.Zeroing());
   } else if (Is128Bit && HostSupportsSVE128) {
-    const auto GoverningPredicate = PRED_TMP_16B.Zeroing();
-    const auto OffsetScaled = Offset / 16;
-    ldnt1b(Dst.Z(), GoverningPredicate, MemReg, OffsetScaled);
+    EmitSVELoadNT(PRED_TMP_16B.Zeroing());
   } else {
     // Treat the non-temporal store as a regular vector store in this case for compatibility
     ldr(Dst.Q(), MemReg, Offset);

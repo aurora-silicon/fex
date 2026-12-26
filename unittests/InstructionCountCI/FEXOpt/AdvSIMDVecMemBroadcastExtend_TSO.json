@@ -1,0 +1,90 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "TSO",
+      "LRCPC",
+      "LRCPC2",
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify Vector TSO codegen improvements: paired 256-bit ldp+dmb ishld and",
+    "dmb ish+stp, scaled/indexed vector TSO folding, anchor-cached vector TSO",
+    "loads, and TSO-ordered fused pmovzxbq."
+  ],
+  "Instructions": {
+    "vmovdqu ymm0, [rax]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldp q16, q2, [x4]",
+        "dmb ishld",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "vmovdqu ymm0, [rax + 32]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldp q16, q2, [x4, #32]",
+        "dmb ishld",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "vmovdqu [rax], ymm0": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "dmb ish",
+        "stp q16, q2, [x4]"
+      ]
+    },
+    "vmovdqu [rax + 32], ymm0": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "dmb ish",
+        "stp q16, q2, [x4, #32]"
+      ]
+    },
+    "vmovdqu xmm0, [rax + rcx]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr q16, [x4, x7, sxtx]",
+        "dmb ishld",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "Vector TSO anchor-cached unaligned XMM loads": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "movdqu xmm0, [rsi + 0x208]",
+        "movdqu xmm1, [rsi + 0x218]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x10, #0x200 (512)",
+        "ldur q16, [x20, #8]",
+        "dmb ishld",
+        "ldur q17, [x20, #24]",
+        "dmb ishld"
+      ]
+    },
+    "pmovzxbq xmm0, word [rax + 16]": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "ldr h16, [x4, #16]",
+        "mov v16.b[8], v16.b[1]",
+        "bic v16.8h, #0xff, lsl #8",
+        "dmb ishld"
+      ]
+    }
+  }
+}

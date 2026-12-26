@@ -2031,7 +2031,20 @@ TEST_CASE_METHOD(TestDisassembler, "Emitter: ASIMD: Advanced SIMD modified immed
   // TEST_SINGLE(fmov(SubRegSize::i64Bit, DReg::d30, 1.0), "fmov v30.1d, #0x70 (1.0000)");
 
   // XXX: MVNI - Shifted immediate
-  // XXX: BIC
+  TEST_SINGLE(bic(SubRegSize::i16Bit, QReg::q30, 0xFE, 0), "bic v30.8h, #0xfe");
+  TEST_SINGLE(bic(SubRegSize::i16Bit, QReg::q30, 0xFE, 8), "bic v30.8h, #0xfe, lsl #8");
+  TEST_SINGLE(bic(SubRegSize::i32Bit, QReg::q30, 0xFE, 0), "bic v30.4s, #0xfe");
+  TEST_SINGLE(bic(SubRegSize::i32Bit, QReg::q30, 0xFE, 8), "bic v30.4s, #0xfe, lsl #8");
+  TEST_SINGLE(bic(SubRegSize::i32Bit, QReg::q30, 0xFE, 16), "bic v30.4s, #0xfe, lsl #16");
+  TEST_SINGLE(bic(SubRegSize::i32Bit, QReg::q30, 0xFE, 24), "bic v30.4s, #0xfe, lsl #24");
+
+  TEST_SINGLE(bic(SubRegSize::i16Bit, DReg::d30, 0xFE, 0), "bic v30.4h, #0xfe");
+  TEST_SINGLE(bic(SubRegSize::i16Bit, DReg::d30, 0xFE, 8), "bic v30.4h, #0xfe, lsl #8");
+  TEST_SINGLE(bic(SubRegSize::i32Bit, DReg::d30, 0xFE, 0), "bic v30.2s, #0xfe");
+  TEST_SINGLE(bic(SubRegSize::i32Bit, DReg::d30, 0xFE, 8), "bic v30.2s, #0xfe, lsl #8");
+  TEST_SINGLE(bic(SubRegSize::i32Bit, DReg::d30, 0xFE, 16), "bic v30.2s, #0xfe, lsl #16");
+  TEST_SINGLE(bic(SubRegSize::i32Bit, DReg::d30, 0xFE, 24), "bic v30.2s, #0xfe, lsl #24");
+
   TEST_SINGLE(movi(SubRegSize::i8Bit, QReg::q30, 0xFE), "movi v30.16b, #0xfe");
   TEST_SINGLE(movi(SubRegSize::i16Bit, QReg::q30, 0xFE, 0), "movi v30.8h, #0xfe");
   TEST_SINGLE(movi(SubRegSize::i16Bit, QReg::q30, 0xFE, 8), "movi v30.8h, #0xfe, lsl #8");
