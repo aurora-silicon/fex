@@ -452,4 +452,19 @@ inline DataWriteInvalidationSubrange NextNonInlineInvalidationSubrange(uint64_t 
   return {Address, SubEnd, false};
 }
 
+// Windows reserves the 64 KiB slot [0x7FFE0000, 0x7FFF0000) for KUSER_SHARED_DATA (0x7FFE0000..0x7FFE0FFF)
+// and adjacent kernel/hypervisor shared data pages. Under Wine, KUSER_SHARED_DATA is allocated as
+// MEM_PRIVATE + PAGE_READONLY and overlaid with wineserver's shared mmap whose tick/time fields mutate
+// continuously without any guest protection change. Never classify overlapping ranges as immutable read-only.
+inline constexpr uint64_t KUserSharedDataBegin = 0x7FFE'0000ULL;
+inline constexpr uint64_t KUserSharedDataEnd = 0x7FFF'0000ULL;
+
+constexpr bool OverlapsKUserSharedData(uint64_t Address, uint64_t Size) {
+  if (Size == 0) {
+    return false;
+  }
+  const uint64_t End = SaturatingRangeEnd(Address, Size);
+  return Address < KUserSharedDataEnd && End > KUserSharedDataBegin;
+}
+
 } // namespace FEXCore::WinInvalidation

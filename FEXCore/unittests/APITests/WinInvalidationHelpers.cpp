@@ -713,3 +713,23 @@ TEST_CASE("WinInvalidation: NextNonInlineInvalidationSubrange skips RWX-inline s
   CHECK(FullSub.Start == 0x10000);
   CHECK(FullSub.End == 0x17000);
 }
+
+TEST_CASE("WinInvalidation: OverlapsKUserSharedData rejects KUSER_SHARED_DATA pages", "[WinInvalidation]") {
+  CHECK_FALSE(OverlapsKUserSharedData(0x7FFE'0320ULL, 0));
+  CHECK_FALSE(OverlapsKUserSharedData(0x7FFD'F000ULL, 0x1000ULL));
+  CHECK_FALSE(OverlapsKUserSharedData(0x7FFD'FFFCULL, 4));
+  CHECK_FALSE(OverlapsKUserSharedData(0x7FFF'0000ULL, 0x1000ULL));
+
+  // Direct loads inside KUSER_SHARED_DATA (e.g., TickCountLowDeprecated at 0x7FFE0320).
+  CHECK(OverlapsKUserSharedData(0x7FFE'0320ULL, 4));
+  CHECK(OverlapsKUserSharedData(0x7FFE'0008ULL, 8));
+  CHECK(OverlapsKUserSharedData(0x7FFE'0000ULL, 0x1000ULL));
+  CHECK(OverlapsKUserSharedData(0x7FFE'0FFFULL, 1));
+  CHECK(OverlapsKUserSharedData(0x7FFE'1000ULL, 0x1000ULL));
+
+  // Ranges straddling either boundary or saturating at UINT64_MAX.
+  CHECK(OverlapsKUserSharedData(0x7FFD'FFFCULL, 8));
+  CHECK(OverlapsKUserSharedData(0x7FFE'FFFCULL, 8));
+  CHECK(OverlapsKUserSharedData(0x7FFD'0000ULL, 0x3'0000ULL));
+  CHECK(OverlapsKUserSharedData(0x7FFE'0320ULL, std::numeric_limits<uint64_t>::max()));
+}
