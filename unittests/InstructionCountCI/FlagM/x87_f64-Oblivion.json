@@ -8980,7 +8980,7 @@
     },
     "Block8": {
       "x86InstructionCount": 229,
-      "ExpectedInstructionCount": 422,
+      "ExpectedInstructionCount": 421,
       "x86Insts": [
         "movzx eax,word [esi + edx*0x8]",
         "fld dword [esi + edx*0x8 + 0x4]",
@@ -9220,7 +9220,6 @@
         "ldr w10, [x8, #456]",
         "ldr s2, [x8, #156]",
         "fcvt d2, s2",
-        "uxth w4, w4",
         "mov x7, x4",
         "ldr w20, [x8, #484]",
         "mul w7, w7, w20",

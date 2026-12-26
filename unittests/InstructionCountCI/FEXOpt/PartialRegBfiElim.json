@@ -182,6 +182,61 @@
         "eor x27, x5, x10",
         "subs x26, x5, x10"
       ]
+    },
+    "known-zero 8-bit load overwrite (xor eax + mov al, [rsi])": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "xor eax, eax",
+        "mov al, byte [rsi]"
+      ],
+      "ExpectedArm64ASM": [
+        "negs w26, wzr",
+        "mov w4, #0x0",
+        "ldrb w4, [x10]"
+      ]
+    },
+    "known-zero 16-bit load overwrite (xor eax + mov ax, [rsi])": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "xor eax, eax",
+        "mov ax, word [rsi]"
+      ],
+      "ExpectedArm64ASM": [
+        "negs w26, wzr",
+        "mov w4, #0x0",
+        "ldrh w4, [x10]"
+      ]
+    },
+    "known-zero movsx/movzx elision after and 0x7f": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "and eax, 0x7f",
+        "movsx edx, al",
+        "movzx ecx, al"
+      ],
+      "ExpectedArm64ASM": [
+        "ands w26, w4, #0x7f",
+        "mov x4, x26",
+        "mov x5, x4",
+        "cfinv",
+        "mov x7, x4"
+      ]
+    },
+    "dirty upper 8-bit load (preserve bfxil)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rax, rbx",
+        "mov al, byte [rsi]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, x6",
+        "ldrb w20, [x10]",
+        "bfxil x4, x20, #0, #8"
+      ]
     }
   }
 }
