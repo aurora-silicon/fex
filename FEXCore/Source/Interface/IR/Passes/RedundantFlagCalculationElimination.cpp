@@ -2241,7 +2241,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     return true;
   };
 
-  auto PeelBitTestSource = [&](Ref& ValNode, uint32_t& Bit, bool& BranchIfSet) {
+  auto PeelBitTestSource = [&](Ref& ValNode, uint32_t& Bit, bool* BranchIfSet = nullptr) {
     while (DeadNodeCount < DeadNodes.size() && ValNode && ValNode->GetUses() == 1) {
       const auto* ValOp = CurrentIR.GetOp<IR::IROp_Header>(ValNode);
       if (ValOp->Size < OpSize::i32Bit || ValOp->Size > OpSize::i64Bit) {
@@ -2303,14 +2303,15 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
         }
       } else if (ValOp->Op == OP_XOR) {
         uint64_t MaskVal {};
-        if (Bit < ValWidth && IsGPRNode(ValOp->Args[0]) && TryGetConst(ValOp->Args[1], MaskVal)) {
+        if (Bit < ValWidth && IsGPRNode(ValOp->Args[0]) && TryGetConst(ValOp->Args[1], MaskVal) &&
+            (BranchIfSet != nullptr || (MaskVal & (1ULL << Bit)) == 0)) {
           Ref Inner = CurrentIR.GetNode(ValOp->Args[0]);
           if (!WouldEvictLoadReg(Inner, CodeNode)) {
             PushDeadNode(ValNode);
             PushDeadConst(CurrentIR.GetNode(ValOp->Args[1]));
             ValNode = Inner;
             if ((MaskVal & (1ULL << Bit)) != 0) {
-              BranchIfSet = !BranchIfSet;
+              *BranchIfSet = !*BranchIfSet;
             }
             continue;
           }
@@ -2333,7 +2334,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
           PushDeadConst(ConstNode);
           PushDeadConst(CurrentIR.GetNode(Op->Cmp2));
           bool BranchIfSet = Op->Cond == CondClass::NEQ;
-          PeelBitTestSource(ValNode, Bit, BranchIfSet);
+          PeelBitTestSource(ValNode, Bit, &BranchIfSet);
           FoldToBitTest(ValNode, Bit, BranchIfSet);
           for (uint32_t i = 0; i < DeadNodeCount; ++i) {
             IREmit->Remove(DeadNodes[i]);
@@ -2349,7 +2350,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
         Ref ValNode = CurrentIR.GetNode(Op->Cmp1);
         uint32_t Bit = static_cast<uint32_t>(BitVal);
         bool BranchIfSet = Op->Cond == CondClass::TSTNZ;
-        PeelBitTestSource(ValNode, Bit, BranchIfSet);
+        PeelBitTestSource(ValNode, Bit, &BranchIfSet);
         if (DeadNodeCount > 0) {
           FoldToBitTest(ValNode, Bit, BranchIfSet);
           for (uint32_t i = 0; i < DeadNodeCount; ++i) {
@@ -2420,7 +2421,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
   if (Prev->Op == OP_AXFLAG) {
     // Pattern match a branch fed by AXFLAG.
-    CondClass ArmCond = X86ToArmFloatCond(Op->Cond);
+    CondClass ArmCond = X86ToArmFloatCond(JumpCond);
     if (ArmCond == CondClass::AL) {
       return;
     }
@@ -2439,7 +2440,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
       if (TryMatchSingleBitConst(Prev->Args[0], Prev->Args[1], Width, ValNode, ConstNode, Bit)) {
         PushDeadConst(ConstNode);
         bool BranchIfSet = Op->Cond == CondClass::NEQ;
-        PeelBitTestSource(ValNode, Bit, BranchIfSet);
+        PeelBitTestSource(ValNode, Bit, &BranchIfSet);
         FoldToBitTest(ValNode, Bit, BranchIfSet);
       } else if (Prev->Args[0] == Prev->Args[1] && IsGPRNode(Prev->Args[0]) && (Prev->Size == OpSize::i32Bit || Prev->Size == OpSize::i64Bit)) {
         // 32/64-bit self-test (e.g. tst w, w; b.eq/b.ne from ptest self-test or bsf/bsr).
@@ -2448,7 +2449,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
           PushDeadNode(FirstNode);
           PushDeadConst(ConstNode);
           bool BranchIfSet = Op->Cond == CondClass::NEQ;
-          PeelBitTestSource(ValNode, Bit, BranchIfSet);
+          PeelBitTestSource(ValNode, Bit, &BranchIfSet);
           FoldToBitTest(ValNode, Bit, BranchIfSet);
         } else {
           IREmit->SetWriteCursorBefore(CodeNode);
@@ -2514,7 +2515,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
 
       uint32_t Bit = SignBit;
       bool BranchIfSet = Op->Cond == CondClass::MI || Op->Cond == CondClass::SLT;
-      PeelBitTestSource(ValNode, Bit, BranchIfSet);
+      PeelBitTestSource(ValNode, Bit, &BranchIfSet);
       FoldToBitTest(ValNode, Bit, BranchIfSet);
     } else {
       return;
@@ -2569,7 +2570,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
 
     Ref ValNode = CurrentIR.GetNode(Rmif->Src);
     uint32_t Bit = (Rmif->Rotate + FlagBit) & 63U;
-    PeelBitTestSource(ValNode, Bit, BranchIfSet);
+    PeelBitTestSource(ValNode, Bit, &BranchIfSet);
 
     // Bit 63 of ((-X) | X) is 1 iff X != 0; fold `rmif` + `b.eq/b.ne` into `cbnz/cbz X`.
     bool FoldedZeroTest = false;
@@ -2668,7 +2669,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     }
 
     uint32_t Bit = 0;
-    PeelBitTestSource(BitSrc, Bit, BranchIfSet);
+    PeelBitTestSource(BitSrc, Bit, &BranchIfSet);
     FoldToBitTest(BitSrc, Bit, BranchIfSet);
   } else if (Prev->Op == OP_CONDSUBNZCV && (JumpCond == CondClass::ULT || JumpCond == CondClass::UGE)) {
     // 16-bit (or Dst==Src) TZCNT/LZCNT carry-only branch:
@@ -2723,7 +2724,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
         PushDeadNode(ValArgNode);
         PushDeadConst(ConstNode);
         bool BranchIfSet = BranchIfNonZero;
-        PeelBitTestSource(ValNode, Bit, BranchIfSet);
+        PeelBitTestSource(ValNode, Bit, &BranchIfSet);
         FoldToBitTest(ValNode, Bit, BranchIfSet);
       } else {
         IREmit->ReplaceNodeArgument(CodeNode, 0, ValArgNode);
@@ -2745,7 +2746,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
         PushDeadNode(FirstNode);
         PushDeadConst(ConstNode);
         bool BranchIfSet = BranchIfNonZero;
-        PeelBitTestSource(ValNode, Bit, BranchIfSet);
+        PeelBitTestSource(ValNode, Bit, &BranchIfSet);
         FoldToBitTest(ValNode, Bit, BranchIfSet);
       } else {
         IREmit->SetWriteCursorBefore(CodeNode);
@@ -2774,13 +2775,13 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
           if (FirstNode->GetUses() == 1) {
             PushDeadNode(FirstNode);
           }
-          PeelBitTestSource(OrigSrc, TestBit, BranchIfSet);
+          PeelBitTestSource(OrigSrc, TestBit, &BranchIfSet);
           FoldToBitTest(OrigSrc, TestBit, BranchIfSet);
         } else if (TryMatchZeroCompareBitExtract(FirstNode, IR::OpSizeAsBits(Prev->Size), ValNode, ConstNode, Bit)) {
           PushDeadNode(FirstNode);
           PushDeadConst(ConstNode);
           bool BranchIfSet = EffectiveCond == CondClass::NEQ;
-          PeelBitTestSource(ValNode, Bit, BranchIfSet);
+          PeelBitTestSource(ValNode, Bit, &BranchIfSet);
           FoldToBitTest(ValNode, Bit, BranchIfSet);
         } else {
           // We've matched. Fold the compare into branch.
@@ -2795,7 +2796,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
         Ref ValNode = CurrentIR.GetNode(Prev->Args[0]);
         uint32_t Bit = IR::OpSizeAsBits(Prev->Size) - 1;
         bool BranchIfSet = Op->Cond == CondClass::MI || Op->Cond == CondClass::SLT;
-        PeelBitTestSource(ValNode, Bit, BranchIfSet);
+        PeelBitTestSource(ValNode, Bit, &BranchIfSet);
         FoldToBitTest(ValNode, Bit, BranchIfSet);
       } else {
         return;

@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <sys/mman.h>
 
@@ -975,6 +976,52 @@ TEST_CASE("BitOpsBTScanPopcntBMI - Execution exactness across BT*, BMI1/2, TZCNT
             CHECK(S.gregs[FEXCore::X86State::REG_RAX] == RefPExt<uint64_t>(Src, Mask));
             CHECK((S.gregs[FEXCore::X86State::REG_R9] & Seed) == Seed);
           }
+        }
+      }
+    }
+
+    SECTION("ucomisd + cmc + jc/jnc preserves inverted carry across <, >, ==, and NaN with dead flags") {
+      struct FloatPair {
+        double A;
+        double B;
+        bool JcTaken; // ucomisd a, b sets CF=(a<b || unordered); cmc inverts CF => jc taken iff !(a<b || unordered)
+      };
+      const double QNaN = std::numeric_limits<double>::quiet_NaN();
+      const FloatPair Cases[] = {
+        {1.0, 2.0, false},
+        {3.0, 2.0, true},
+        {2.0, 2.0, true},
+        {QNaN, 2.0, false},
+        {2.0, QNaN, false},
+      };
+
+      for (const uint8_t JccOp : {uint8_t {0x72}, uint8_t {0x73}}) { // jc (0x72) and jnc (0x73)
+        // movq xmm0, rax; movq xmm1, rbx; ucomisd xmm0, xmm1; cmc; jcc +10;
+        // not-taken: mov eax, 0x11; sub r8d, r8d; jmp +8;
+        // taken:     mov eax, 0x22; sub r8d, r8d;
+        // ret
+        Env.CompileBytes({
+          0x66, 0x48, 0x0F, 0x6E, 0xC0,
+          0x66, 0x48, 0x0F, 0x6E, 0xCB,
+          0x66, 0x0F, 0x2E, 0xC1,
+          0xF5,
+          JccOp, 0x0A,
+          0xB8, 0x11, 0x00, 0x00, 0x00,
+          0x45, 0x29, 0xC0,
+          0xEB, 0x08,
+          0xB8, 0x22, 0x00, 0x00, 0x00,
+          0x45, 0x29, 0xC0,
+          0xC3,
+        });
+
+        for (const auto& C : Cases) {
+          Env.ResetForExec();
+          auto* St = &Env.Thread->CurrentFrame->State;
+          St->gregs[FEXCore::X86State::REG_RAX] = std::bit_cast<uint64_t>(C.A);
+          St->gregs[FEXCore::X86State::REG_RBX] = std::bit_cast<uint64_t>(C.B);
+          Env.CTX->ExecuteThread(Env.Thread);
+          const bool ExpectTaken = (JccOp == 0x72) ? C.JcTaken : !C.JcTaken;
+          CHECK(St->gregs[FEXCore::X86State::REG_RAX] == (ExpectTaken ? 0x22ULL : 0x11ULL));
         }
       }
     }
