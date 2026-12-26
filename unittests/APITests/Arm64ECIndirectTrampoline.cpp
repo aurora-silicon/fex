@@ -2184,4 +2184,111 @@ TEST_CASE("ARM64EC indirect COM vtable microbenchmark (baseline #370 vs L1 tramp
 
   munmap(CodeBuf, CodeBufSize);
 }
+
+TEST_CASE("Arm64ECIndirectTrampoline - NoFP fused bridge offset & two-level dynamic revocation") {
+  using namespace ARMEmitter;
+
+  const auto Offsets = MakeMockTrampolineOffsets();
+  constexpr uint64_t NativeTarget = 0x0000'7FF8'5000'2000ULL;
+  constexpr uint64_t EntryThunk = 0x0000'7FF8'5000'2400ULL;
+
+  // Verify every NoFP kind resolves to its dedicated slot in MockIndirectFrame::ExitFunctionECFused
+  // and emits a compact 28-byte fused trampoline for a 48-bit NativeTarget (zero ExitFunctionECDirect thunk delta).
+  for (const auto NoFPKind : {
+         FEXCore::Arm64ECStandardEntryThunkKind::NoFPVoid4,
+         FEXCore::Arm64ECStandardEntryThunkKind::NoFPInt4,
+         FEXCore::Arm64ECStandardEntryThunkKind::NoFPVoid6,
+         FEXCore::Arm64ECStandardEntryThunkKind::NoFPInt6,
+         FEXCore::Arm64ECStandardEntryThunkKind::NoFPInt8,
+         FEXCore::Arm64ECStandardEntryThunkKind::NoFPSret0,
+         FEXCore::Arm64ECStandardEntryThunkKind::NoFPSret1,
+         FEXCore::Arm64ECStandardEntryThunkKind::NoFPSret3,
+       }) {
+    const size_t ExpectedOffset =
+      offsetof(MockIndirectFrame, ExitFunctionECFused) + (static_cast<size_t>(NoFPKind) - 1) * sizeof(uint64_t);
+    CHECK(Offsets.OffsetOfFusedEntry(NoFPKind) == ExpectedOffset);
+
+    alignas(16) std::array<uint8_t, FEXCore::CPU::Arm64ECIndirectTrampolineBlock::MaxBufferSize> TrampBuf {};
+    FEXCore::HLE::Arm64ECIndirectTarget Target {
+      .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+      .EntryThunk = EntryThunk,
+      .FusedKind = NoFPKind,
+      .ExtraTrackedPageCount = 2,
+      .ExtraTrackedPages = {0x0000'7FF8'5000'2000ULL, 0x0000'7FF8'5000'3000ULL},
+    };
+    const auto Built = FEXCore::CPU::BuildArm64ECIndirectTrampolineBlock(TrampBuf, Offsets, NativeTarget, Target);
+    CHECK(Built.TotalAlignedSize > 0);
+    CHECK(Built.CodeSize == 28);
+  }
+
+  // Execute a cached NoFPInt6 L1 trampoline under VIXL across all 3 dynamic pointer states:
+  //   1) Active NoFP bridge (`ExitFunctionECFusedNoFP_Int6`) -> hits NoFP sentinel (1)
+  //   2) NoFP revoked -> degrades to `ExitFunctionECFused_Int6` -> hits BaseFused sentinel (2)
+  //   3) Global fused revoked -> degrades to `ExitFunctionEC` -> hits Fallback sentinel (3)
+  constexpr size_t CodeBufSize = 4096;
+  uint8_t* CodeBuf = static_cast<uint8_t*>(mmap(nullptr, CodeBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(CodeBuf != MAP_FAILED);
+
+  ARMEmitter::Emitter Emit(CodeBuf, CodeBufSize);
+  const auto EmitSentinel = [&](uint16_t Tag) -> uint64_t {
+    while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
+      Emit.nop();
+    }
+    const uint64_t PC = Emit.GetCursorAddress<uint64_t>();
+    Emit.movz(Size::i64Bit, Reg::r20, Tag);
+    Emit.br(XReg::x21);
+    return PC;
+  };
+  const uint64_t SentinelNoFP = EmitSentinel(1);
+  const uint64_t SentinelBaseFused = EmitSentinel(2);
+  const uint64_t SentinelExitEC = EmitSentinel(3);
+
+  while ((Emit.GetCursorAddress<uintptr_t>() & 0xFU) != 0) {
+    Emit.nop();
+  }
+  const uint64_t TrampPC = Emit.GetCursorAddress<uint64_t>();
+  FEXCore::HLE::Arm64ECIndirectTarget Target {
+    .Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::DirectEntryThunk,
+    .EntryThunk = EntryThunk,
+    .FusedKind = FEXCore::Arm64ECStandardEntryThunkKind::NoFPInt6,
+  };
+  REQUIRE(FEXCore::CPU::EmitArm64ECIndirectTrampoline(Emit, Offsets, NativeTarget, Target) == 28);
+
+  MockIndirectFrame Frame {};
+  std::array<uint64_t, 16> GuestStack {};
+  std::array<uint64_t, 16> CallRetStack {};
+  const size_t NoFPIdx = static_cast<size_t>(FEXCore::Arm64ECStandardEntryThunkKind::NoFPInt6) - 1;
+  const size_t BaseIdx = static_cast<size_t>(FEXCore::Arm64ECStandardEntryThunkKind::Int6) - 1;
+
+  auto RunTramp = [&]() -> uint64_t {
+    vixl::aarch64::Decoder Decoder;
+    vixl::aarch64::Simulator Sim(&Decoder);
+    Sim.WriteXRegister(17, reinterpret_cast<uint64_t>(&CallRetStack[8]));
+    Sim.WriteXRegister(20, 0);
+    Sim.WriteXRegister(21, reinterpret_cast<uint64_t>(vixl::aarch64::Simulator::kEndOfSimAddress));
+    Sim.WriteXRegister(23, reinterpret_cast<uint64_t>(&GuestStack[8]));
+    Sim.WriteXRegister(28, reinterpret_cast<uint64_t>(&Frame));
+    Sim.WriteSp(reinterpret_cast<uint64_t>(&GuestStack[12]));
+    Sim.RunFrom(reinterpret_cast<const vixl::aarch64::Instruction*>(TrampPC));
+    CHECK(Sim.ReadXRegister(9) == NativeTarget);
+    CHECK(static_cast<uint64_t>(Sim.ReadXRegister(31, vixl::aarch64::Reg31IsStackPointer)) == reinterpret_cast<uint64_t>(&GuestStack[8]));
+    CHECK(Frame.CallRetSP == reinterpret_cast<uint64_t>(&CallRetStack[8]));
+    CHECK(Frame.CallRetUse == 0);
+    return Sim.ReadXRegister(20);
+  };
+
+  Frame.ExitFunctionECFused[BaseIdx] = SentinelBaseFused;
+  Frame.ExitFunctionECFused[NoFPIdx] = SentinelNoFP;
+  CHECK(RunTramp() == 1);
+
+  // Level-1 revoke: NoFP revoked -> slot degraded to standard fused bridge.
+  Frame.ExitFunctionECFused[NoFPIdx] = Frame.ExitFunctionECFused[BaseIdx];
+  CHECK(RunTramp() == 2);
+
+  // Level-2 revoke: global fused revoked -> all slots degraded to ExitFunctionEC.
+  Frame.ExitFunctionECFused[NoFPIdx] = SentinelExitEC;
+  CHECK(RunTramp() == 3);
+
+  munmap(CodeBuf, CodeBufSize);
+}
 #endif
