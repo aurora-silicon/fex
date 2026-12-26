@@ -377,8 +377,8 @@
         "Map 2 0b00 0xf2 32-bit"
       ],
       "ExpectedArm64ASM": [
-        "bic w4, w7, w6",
-        "subs w26, w4, #0x0 (0)"
+        "bics w4, w7, w6",
+        "cfinv"
       ]
     },
     "andn rax, rbx, rcx": {
@@ -387,40 +387,38 @@
         "Map 2 0b00 0xf2 64-bit"
       ],
       "ExpectedArm64ASM": [
-        "bic x4, x7, x6",
-        "subs x26, x4, #0x0 (0)"
+        "bics x4, x7, x6",
+        "cfinv"
       ]
     },
     "bzhi eax, ebx, ecx": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 2 0b00 0xf5 32-bit"
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "lsl w20, w20, w7",
-        "bic w20, w6, w20",
         "tst x7, #0xe0",
-        "csel w4, w6, w20, ne",
-        "cset x20, eq",
-        "cmp w4, #0x0 (0)",
-        "rmif x20, #63, #nzCv"
+        "csel w20, w20, wzr, eq",
+        "cset x21, eq",
+        "bics w4, w6, w20",
+        "rmif x21, #63, #nzCv"
       ]
     },
     "bzhi rax, rbx, rcx": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 2 0b00 0xf5 64-bit"
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "lsl x20, x20, x7",
-        "bic x20, x6, x20",
         "tst x7, #0xc0",
-        "csel x4, x6, x20, ne",
-        "cset x20, eq",
-        "cmp x4, #0x0 (0)",
-        "rmif x20, #63, #nzCv"
+        "csel x20, x20, xzr, eq",
+        "cset x21, eq",
+        "bics x4, x6, x20",
+        "rmif x21, #63, #nzCv"
       ]
     },
     "pdep eax, ebx, ecx": {
@@ -465,10 +463,10 @@
         "ubfx w21, w7, #8, #8",
         "mov x22, #0xffffffffffffffff",
         "lsl w21, w22, w21",
-        "bic w21, w20, w21",
         "tst x7, #0xe000",
-        "csel w4, w21, w20, eq",
-        "cmp w4, #0x0 (0)"
+        "csel w21, w21, wzr, eq",
+        "bics w4, w20, w21",
+        "cfinv"
       ]
     },
     "bextr rax, rbx, rcx": {
@@ -483,10 +481,10 @@
         "ubfx x21, x7, #8, #8",
         "mov x22, #0xffffffffffffffff",
         "lsl x21, x22, x21",
-        "bic x21, x20, x21",
         "tst x7, #0xc000",
-        "csel x4, x21, x20, eq",
-        "cmp x4, #0x0 (0)"
+        "csel x21, x21, xzr, eq",
+        "bics x4, x20, x21",
+        "cfinv"
       ]
     }
   }

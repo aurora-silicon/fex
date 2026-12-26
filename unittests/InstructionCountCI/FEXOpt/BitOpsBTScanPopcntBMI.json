@@ -1,0 +1,511 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "CSSC",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify ARM64 codegen for BT/BTS/BTR/BTC (16-bit reg, 32/64-bit word mem, 64-bit LOCK asr fold,",
+    "mem bit-test setc/jc fusion), ANDN/BZHI/BEXTR (bics, constant folding), TZCNT/LZCNT partial",
+    "dead-CF/CF-only/branch fusion, POPCNT flag-source bypass, and BSF/BSR known-nonzero elimination."
+  ],
+  "Instructions": {
+    "andn eax, ebx, ecx (CF dead)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "andn eax, ebx, ecx",
+        "cmovz esi, edi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "bics w4, w7, w6",
+        "csel w10, w11, w10, eq",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "andn rax, rbx, rcx (CF dead)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "andn rax, rbx, rcx",
+        "cmovz rsi, rdi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "bics x4, x7, x6",
+        "csel x10, x11, x10, eq",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bzhi eax, ebx, ecx (CF dead)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "bzhi eax, ebx, ecx",
+        "cmovz esi, edi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x20, #0xffffffffffffffff",
+        "lsl w20, w20, w7",
+        "tst x7, #0xe0",
+        "csel w20, w20, wzr, eq",
+        "bics w4, w6, w20",
+        "csel w10, w11, w10, eq",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bzhi rax, rbx, rcx (CF dead)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "bzhi rax, rbx, rcx",
+        "cmovz rsi, rdi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x20, #0xffffffffffffffff",
+        "lsl x20, x20, x7",
+        "tst x7, #0xc0",
+        "csel x20, x20, xzr, eq",
+        "bics x4, x6, x20",
+        "csel x10, x11, x10, eq",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bzhi eax, ebx, const 12 (CF dead)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov ecx, 12",
+        "bzhi eax, ebx, ecx",
+        "cmovz esi, edi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0xc",
+        "ands w4, w6, #0xfff",
+        "csel w10, w11, w10, eq",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bzhi rax, rbx, const 40 (CF dead)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov ecx, 40",
+        "bzhi rax, rbx, rcx",
+        "cmovz rsi, rdi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x28",
+        "ands x4, x6, #0xffffffffff",
+        "csel x10, x11, x10, eq",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bextr eax, ebx, const (start=4 len=8, CF dead)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov ecx, 0x0804",
+        "bextr eax, ebx, ecx",
+        "cmovz esi, edi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x804",
+        "ubfx w4, w6, #4, #8",
+        "mov w12, #0x0",
+        "cmp w4, #0x0 (0)",
+        "csel w10, w11, w10, eq",
+        "negs w26, wzr"
+      ]
+    },
+    "bextr rax, rbx, const (start=0 len=16, CF dead)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov ecx, 0x1000",
+        "bextr rax, rbx, rcx",
+        "cmovz rsi, rdi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w7, #0x1000",
+        "ands x4, x6, #0xffff",
+        "csel x10, x11, x10, eq",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bextr eax, ebx, ecx (dynamic, CF dead)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "bextr eax, ebx, ecx",
+        "cmovz esi, edi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "lsr w20, w6, w7",
+        "tst x7, #0xe0",
+        "csel w20, w20, wzr, eq",
+        "ubfx w21, w7, #8, #8",
+        "mov x22, #0xffffffffffffffff",
+        "lsl w21, w22, w21",
+        "tst x7, #0xe000",
+        "csel w21, w21, wzr, eq",
+        "bics w4, w20, w21",
+        "csel w10, w11, w10, eq",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bt qword [rax], rbx + setc dl": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "bt qword [rax], rbx",
+        "setc dl",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "asr x20, x6, #6",
+        "ldr x20, [x4, x20, sxtx #3]",
+        "lsr x20, x20, x6",
+        "and x20, x20, #0x1",
+        "bfxil x5, x20, #0, #8",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bt qword [rax], 0 + jc": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "bt qword [rax], 0",
+        "jc .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w20, [x4]",
+        "tbnz w20, #0, #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "btc qword [rax], 3 + jc": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "btc qword [rax], 3",
+        "jc .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "ldrb w20, [x4]",
+        "eor x20, x20, #0x8",
+        "strb w20, [x4]",
+        "tbz w20, #3, #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "lock bts qword [rax], rbx + jc": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "lock bts qword [rax], rbx",
+        "jc .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "ubfx x20, x6, #0, #3",
+        "mov w21, #0x1",
+        "lsl x21, x21, x20",
+        "add x22, x4, x6, asr #3",
+        "ldsetalb w21, w21, [x22]",
+        "lsr w20, w21, w20",
+        "tbnz w20, #0, #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "tzcnt eax, ebx + jz (dead CF)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "tzcnt eax, ebx",
+        "jz .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "rbit w4, w6",
+        "clz w4, w4",
+        "tbnz w6, #0, #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "lzcnt eax, ebx + jz (dead CF)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "lzcnt eax, ebx",
+        "jz .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "clz w4, w6",
+        "tbnz w6, #31, #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "tzcnt eax, ebx + cmovz (dead CF)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "tzcnt eax, ebx",
+        "cmovz ecx, edx",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "rbit w4, w6",
+        "clz w4, w4",
+        "cmp w4, #0x0 (0)",
+        "csel w7, w5, w7, eq",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "tzcnt eax, ebx + jc (CF-only)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "tzcnt eax, ebx",
+        "jc .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "rbit w4, w6",
+        "clz w4, w4",
+        "cbz w6, #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "tzcnt eax, eax + jc (Dst==Src, CF-only)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "tzcnt eax, eax",
+        "jc .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "rbit w20, w4",
+        "clz w20, w20",
+        "cmp w4, #0x1 (1)",
+        "mov x4, x20",
+        "b.lo #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "tzcnt ax, bx + jc (16-bit CF-only)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "tzcnt ax, bx",
+        "jc .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "rbit w20, w6",
+        "orr w20, w20, #0x8000",
+        "clz w20, w20",
+        "bfxil x4, x20, #0, #16",
+        "cmp w20, #0x10 (16)",
+        "b.eq #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "lzcnt rax, rbx + cmovc (CF-only)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "lzcnt rax, rbx",
+        "cmovc rcx, rdx",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "clz x4, x6",
+        "cmp x6, #0x1 (1)",
+        "csel x7, x5, x7, lo",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "popcnt eax, ebx + jz (ZF-only)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "popcnt eax, ebx",
+        "jz .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov s0, w6",
+        "cnt v0.8b, v0.8b",
+        "addv b0, v0.8b",
+        "umov w4, v0.b[0]",
+        "cbz w6, #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "popcnt rax, rax + cmovz (Dst==Src, ZF-only)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "popcnt rax, rax",
+        "cmovz rcx, rdx",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov d0, x4",
+        "cnt v0.8b, v0.8b",
+        "addv b0, v0.8b",
+        "umov w20, v0.b[0]",
+        "mov w12, #0x0",
+        "cmp x4, #0x0 (0)",
+        "mov x4, x20",
+        "csel x7, x5, x7, eq",
+        "negs w26, wzr"
+      ]
+    },
+    "popcnt eax, ebx + cmovz (ZF-only)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "popcnt eax, ebx",
+        "cmovz ecx, edx",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov s0, w6",
+        "cnt v0.8b, v0.8b",
+        "addv b0, v0.8b",
+        "umov w4, v0.b[0]",
+        "mov w12, #0x0",
+        "cmp w6, #0x0 (0)",
+        "csel w7, w5, w7, eq",
+        "negs w26, wzr"
+      ]
+    },
+    "popcnt eax, ebx + js (SF live, must test popcount)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "popcnt eax, ebx",
+        "js .taken",
+        "add edx, 1",
+        ".taken:",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov s0, w6",
+        "cnt v0.8b, v0.8b",
+        "addv b0, v0.8b",
+        "umov w4, v0.b[0]",
+        "tbnz w4, #31, #+0x8",
+        "add w5, w5, #0x1 (1)",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bsf eax, (1 << cl) (known non-zero)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov ebx, 1",
+        "shl ebx, cl",
+        "bsf eax, ebx",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w6, #0x1",
+        "lsl w6, w6, w7",
+        "rbit w0, w6",
+        "clz w4, w0",
+        "negs w26, wzr",
+        "mov w12, #0x0"
+      ]
+    },
+    "bsr eax, blsmsk(ebx) (known non-zero)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "blsmsk esi, ebx",
+        "bsr eax, esi",
+        "xor r8d, r8d"
+      ],
+      "ExpectedArm64ASM": [
+        "sub w20, w6, #0x1 (1)",
+        "eor w10, w20, w6",
+        "mov w12, #0x0",
+        "clz w4, w10",
+        "eor w4, w4, #0x1f",
+        "negs w26, wzr"
+      ]
+    }
+  }
+}

@@ -65,6 +65,7 @@ DEF_OP(SubWithFlags) {
 DEF_BINOP_WITH_CONSTANT(Or, orr, orr)
 DEF_BINOP_WITH_CONSTANT(And, and_, and_)
 DEF_BINOP_WITH_CONSTANT(Andn, bic, bic)
+DEF_BINOP_WITH_CONSTANT(AndnWithFlags, bics, bics)
 DEF_BINOP_WITH_CONSTANT(Xor, eor, eor)
 DEF_BINOP_WITH_CONSTANT(Lshl, lslv, lsl)
 DEF_BINOP_WITH_CONSTANT(Lshr, lsrv, lsr)

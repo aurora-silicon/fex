@@ -140,6 +140,7 @@ namespace {
     FlagRW RW {};
     switch (IROp->Op) {
     case OP_ANDWITHFLAGS:
+    case OP_ANDNWITHFLAGS:
     case OP_ADDWITHFLAGS:
     case OP_SUBWITHFLAGS:
     case OP_ADDNZCV:

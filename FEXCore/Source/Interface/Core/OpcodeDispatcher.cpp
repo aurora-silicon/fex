@@ -2172,13 +2172,24 @@ void OpDispatchBuilder::RotateOp(OpcodeArgs, bool Left, bool IsImmediate, bool I
 }
 
 void OpDispatchBuilder::ANDNBMIOp(OpcodeArgs) {
+  const auto Size = OpSizeFromSrc(Op);
   auto Src1 = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
   auto Src2 = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
 
-  auto Dest = _Andn(OpSizeFromSrc(Op), Src2, Src1);
-
-  StoreResultGPR(Op, Dest);
-  CalculateFlags_Logical(OpSizeFromSrc(Op), Dest);
+  if (CTX->HostFeatures.SupportsFlagM) {
+    // Fuse Src2 & ~Src1 with SF/ZF/OF/CF calculation into a single BICS.
+    // BICS sets host C = 0 (un-inverted x86 CF = 0); RFCE drops CFINV whenever CF is dead.
+    HandleNZ00Write();
+    auto Dest = _AndnWithFlags(Size, Src2, Src1);
+    StoreResultGPR(Op, Dest);
+    InvalidatePF_AF();
+    CFInverted = false;
+  } else {
+    auto Dest = _Andn(Size, Src2, Src1);
+    StoreResultGPR(Op, Dest);
+    SetNZ_ZeroCV(Size, Dest);
+    InvalidatePF_AF();
+  }
 
   AcidTestFlags(X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
 }
@@ -2189,10 +2200,48 @@ void OpDispatchBuilder::BEXTRBMIOp(OpcodeArgs) {
 
   LOGMAN_THROW_A_FMT(Op->InstSize >= 4, "No masking needed");
   auto Src1 = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
-  auto Src2 = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
 
   const auto Size = OpSizeFromSrc(Op);
   const auto SrcSize = IR::OpSizeAsBits(Size);
+
+  // Forward intra-block constant control words (bits [7:0] = Start, [15:8] = Length)
+  // so `mov reg, imm16; bextr dst, src, reg` lowers directly to UBFX/ANDS/LSR.
+  uint64_t ConstCtrl {};
+  if (Op->Src[1].IsGPR() && !Op->Src[1].Data.GPR.HighBits && Op->Src[1].Data.GPR.GPR < 16) {
+    if (const Ref LastDef = RegCache.LastDef[GPR0Index + Op->Src[1].Data.GPR.GPR]; LastDef && IsValueConstant(WrapNode(LastDef), &ConstCtrl)) {
+      const uint32_t Start = static_cast<uint32_t>(ConstCtrl & 0xFFU);
+      const uint32_t Length = static_cast<uint32_t>((ConstCtrl >> 8) & 0xFFU);
+
+      if (Start >= SrcSize || Length == 0) {
+        auto Dest = Constant(0);
+        StoreResultGPR(Op, Dest);
+        SetNZ_ZeroCV(Size, Dest);
+        InvalidatePF_AF();
+      } else if (Start == 0 && Length < SrcSize && CTX->HostFeatures.SupportsFlagM) {
+        const uint64_t Mask = (1ULL << Length) - 1;
+        HandleNZ00Write();
+        auto Dest = _AndWithFlags(Size, Src1, _InlineConstant(Mask));
+        StoreResultGPR(Op, Dest);
+        InvalidatePF_AF();
+        CFInverted = false;
+      } else {
+        Ref Dest;
+        if (Start + Length >= SrcSize) {
+          Dest = (Start == 0) ? Src1 : _Lshr(Size, Src1, _InlineConstant(Start));
+        } else {
+          Dest = _Bfe(Size, static_cast<uint8_t>(Length), static_cast<uint8_t>(Start), Src1);
+        }
+        StoreResultGPR(Op, Dest);
+        SetNZ_ZeroCV(Size, Dest);
+        InvalidatePF_AF();
+      }
+
+      AcidTestFlags(X86State::RFLAG_SF_RAW_LOC, X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
+      return;
+    }
+  }
+
+  auto Src2 = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
   const uint64_t OutOfRangeMask = 0xFFULL & ~(static_cast<uint64_t>(SrcSize) - 1);
 
   // We clobber NZCV internally via _TestNZ before setting the final flags below.
@@ -2207,20 +2256,51 @@ void OpDispatchBuilder::BEXTRBMIOp(OpcodeArgs) {
   // Extract Length (bits [15:8]) and build up the inverted mask ~((1 << Length) - 1) = (~0 << Length).
   auto Length = _Bfe(Size, 8, 8, Src2);
   auto AllOnes = Constant(~0ull);
-  auto InvertedMask = _Lshl(Size, AllOnes, Length);
-  auto Masked = _Andn(Size, SanitizedShifted, InvertedMask);
 
-  // If Length >= SrcSize, return SanitizedShifted unmasked.
-  _TestNZ(OpSize::i64Bit, Src2, Constant(OutOfRangeMask << 8));
-  auto Dest = _NZCVSelect(Size, CondClass::EQ, Masked, SanitizedShifted);
+  if (Size == OpSize::i32Bit && CTX->HostFeatures.SupportsCSSC) {
+    // Clamp Length to 32 via UMIN and shift -1 in 64-bit so Length >= 32 yields low 32 bits == 0,
+    // avoiding the second tst + csel completely.
+    auto ClampedLength = _UMin(OpSize::i32Bit, Length, _InlineConstant(32));
+    auto InvertedMask = _Lshl(OpSize::i64Bit, AllOnes, ClampedLength);
+    if (CTX->HostFeatures.SupportsFlagM) {
+      HandleNZ00Write();
+      auto Dest = _AndnWithFlags(Size, SanitizedShifted, InvertedMask);
+      StoreResultGPR(Op, Dest);
+      InvalidatePF_AF();
+      CFInverted = false;
+    } else {
+      auto Dest = _Andn(Size, SanitizedShifted, InvertedMask);
+      StoreResultGPR(Op, Dest);
+      SetNZ_ZeroCV(Size, Dest);
+      InvalidatePF_AF();
+    }
+  } else if (CTX->HostFeatures.SupportsFlagM) {
+    // Select 0 for InvertedMask when Length >= SrcSize, then fuse masking and ZF/CF/OF via BICS.
+    auto InvertedMask = _Lshl(Size, AllOnes, Length);
+    _TestNZ(OpSize::i64Bit, Src2, Constant(OutOfRangeMask << 8));
+    auto EffectiveMask = _NZCVSelect(Size, CondClass::EQ, InvertedMask, _InlineConstant(0));
 
-  // Finally store the result.
-  StoreResultGPR(Op, Dest);
+    HandleNZ00Write();
+    auto Dest = _AndnWithFlags(Size, SanitizedShifted, EffectiveMask);
+    StoreResultGPR(Op, Dest);
+    InvalidatePF_AF();
+    CFInverted = false;
+  } else {
+    auto InvertedMask = _Lshl(Size, AllOnes, Length);
+    auto Masked = _Andn(Size, SanitizedShifted, InvertedMask);
 
-  // ZF is set properly. CF and OF are defined as being set to zero. SF, PF, and
-  // AF are undefined.
-  SetNZ_ZeroCV(GetOpSize(Dest), Dest);
-  InvalidatePF_AF();
+    // If Length >= SrcSize, return SanitizedShifted unmasked.
+    _TestNZ(OpSize::i64Bit, Src2, Constant(OutOfRangeMask << 8));
+    auto Dest = _NZCVSelect(Size, CondClass::EQ, Masked, SanitizedShifted);
+
+    // Finally store the result.
+    StoreResultGPR(Op, Dest);
+
+    // ZF is set properly. CF and OF are defined as being set to zero. SF, PF, and
+    // AF are undefined.
+    SetNZ_ZeroCV(GetOpSize(Dest), Dest);
+    InvalidatePF_AF();
+  }
 
   AcidTestFlags(X86State::RFLAG_SF_RAW_LOC, X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
 }
@@ -2328,28 +2408,65 @@ void OpDispatchBuilder::BZHI(OpcodeArgs) {
   // need to zero-extend sources
   auto Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
 
+  // Forward intra-block constant index (bits [7:0]) so `mov reg, imm; bzhi dst, src, reg`
+  // lowers directly to ANDS/AND/MOV instead of dynamic shift + test + csel + rmif.
+  uint64_t ConstIndex {};
+  if (Op->Src[1].IsGPR() && !Op->Src[1].Data.GPR.HighBits && Op->Src[1].Data.GPR.GPR < 16) {
+    if (const Ref LastDef = RegCache.LastDef[GPR0Index + Op->Src[1].Data.GPR.GPR]; LastDef && IsValueConstant(WrapNode(LastDef), &ConstIndex)) {
+      const uint32_t K = static_cast<uint32_t>(ConstIndex & 0xFFU);
+      if (K == 0) {
+        auto Result = Constant(0);
+        StoreResultGPR(Op, Result);
+        SetNZ_ZeroCV(Size, Result);
+        InvalidatePF_AF();
+      } else if (K >= OperandSize) {
+        StoreResultGPR(Op, Src);
+        SetNZ_ZeroCV(Size, Src);
+        // SetNZ_ZeroCV leaves host C = 1 with CFInverted = true (x86 CF = 0);
+        // marking CFInverted = false records x86 CF = 1 directly.
+        CFInverted = false;
+        InvalidatePF_AF();
+      } else if (CTX->HostFeatures.SupportsFlagM) {
+        const uint64_t Mask = (1ULL << K) - 1;
+        HandleNZ00Write();
+        auto Result = _AndWithFlags(Size, Src, _InlineConstant(Mask));
+        StoreResultGPR(Op, Result);
+        InvalidatePF_AF();
+        CFInverted = false;
+      } else {
+        const uint64_t Mask = (1ULL << K) - 1;
+        auto Result = _And(Size, Src, _InlineConstant(Mask));
+        StoreResultGPR(Op, Result);
+        SetNZ_ZeroCV(Size, Result);
+        InvalidatePF_AF();
+      }
+
+      AcidTestFlags(X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
+      return;
+    }
+  }
+
   auto Index = LoadSourceGPR(Op, Op->Src[1], Op->Flags, {.AllowUpperGarbage = true});
 
   // Clear the high bits specified by the index. A64 only considers bottom bits
   // of the shift, so we don't need to mask bottom 8-bits ourselves.
-  // Out-of-bounds results ignored after.
+  // Out-of-bounds results are zeroed out on the mask via CSEL below.
   auto Mask = _Lshl(Size, Constant(-1), Index);
-  auto MaskResult = _Andn(Size, Src, Mask);
 
-  // If the index is above OperandSize, we don't clear anything. BZHI only
-  // considers the bottom 8-bits, so we really want to know if the bottom 8-bits
-  // have their top bits set. Test exactly that.
-  //
-  // Because we're clobbering flags internally we ignore all carry invert
-  // shenanigans and use the raw versions here.
+  // If the index is >= OperandSize, we don't clear anything (EffectiveMask = 0).
+  // BZHI only considers the bottom 8-bits, so test whether bits [7:log2(OperandSize)] are set.
+  HandleNZCVWrite();
   _TestNZ(OpSize::i64Bit, Index, Constant(0xFF & ~(OperandSize - 1)));
-  auto Result = _NZCVSelect(Size, CondClass::NEQ, Src, MaskResult);
-  StoreResultGPR(Op, Result);
-
+  auto EffectiveMask = _NZCVSelect(Size, CondClass::EQ, Mask, _InlineConstant(0));
   auto CFInv = _NZCVSelect01(CondClass::EQ);
 
+  // Fuse Src & ~EffectiveMask with SF/ZF/OF flag calculation into a single BICS,
+  // then insert inverted CF directly so CFInverted stays true without trailing CFINV.
+  HandleNZ00Write();
+  auto Result = _AndnWithFlags(Size, Src, EffectiveMask);
+  StoreResultGPR(Op, Result);
+
   InvalidatePF_AF();
-  SetNZ_ZeroCV(Size, Result);
   SetCFInverted(CFInv);
 
   AcidTestFlags(X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
@@ -3064,7 +3181,8 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
   if (Op->Dest.IsGPR()) {
     // When the destination is a GPR, we don't care about garbage in the upper bits.
     // Load the full register.
-    auto Dest = LoadSourceGPR_WithOpSize(Op, Op->Dest, GetGPROpSize(), Op->Flags);
+    const auto GPRSize = GetGPROpSize();
+    auto Dest = LoadSourceGPR_WithOpSize(Op, Op->Dest, GPRSize, Op->Flags);
     Value = Dest;
 
     // Get the bit selection from the src. We need to mask for 8/16-bit, but
@@ -3072,6 +3190,10 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
     unsigned LshrSize = std::max<uint8_t>(IR::OpSizeToSize(OpSize::i32Bit), Size / 8);
     auto BitSelect = (Size == (LshrSize * 8)) ? Src : Src.And(Mask);
     auto LshrOpSize = IR::SizeToOpSize(LshrSize);
+    // For 16-bit register BT*, BitSelect is masked to [0, 15], so operating in place
+    // at GPRSize preserves bits above 15 without a trailing BFXIL. 32-bit ops must
+    // stay at i32Bit so 64-bit destinations are zero-extended.
+    auto ModifyOpSize = (Size == 16) ? GPRSize : LshrOpSize;
 
     // AMD: OF/SF/ZF/AF/PF undefined.
     // Intel: OF/SF/AF/PF undefined. ZF must be preserved.
@@ -3082,7 +3204,7 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
     // can reuse the invert.
     if (Action != BTAction::BTComplement) {
       if (IsNonconstant) {
-        Value = _Lshr(IR::SizeToOpSize(LshrSize), Value, BitSelect.Ref());
+        Value = _Lshr(LshrOpSize, Value, BitSelect.Ref());
       }
 
       SetRFLAG(Value, X86State::RFLAG_CF_RAW_LOC, Src.IsConstant ? Src.C : 0, true);
@@ -3096,19 +3218,19 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
     }
 
     case BTAction::BTClear: {
-      Dest = _Andn(LshrOpSize, Dest, BitSelect.MaskBit(LshrOpSize).Ref());
-      StoreResultGPR(Op, Dest);
+      Dest = _Andn(ModifyOpSize, Dest, BitSelect.MaskBit(ModifyOpSize).Ref());
+      StoreResultGPR_WithOpSize(Op, Op->Dest, Dest, ModifyOpSize);
       break;
     }
 
     case BTAction::BTSet: {
-      Dest = _Or(LshrOpSize, Dest, BitSelect.MaskBit(LshrOpSize).Ref());
-      StoreResultGPR(Op, Dest);
+      Dest = _Or(ModifyOpSize, Dest, BitSelect.MaskBit(ModifyOpSize).Ref());
+      StoreResultGPR_WithOpSize(Op, Op->Dest, Dest, ModifyOpSize);
       break;
     }
 
     case BTAction::BTComplement: {
-      Dest = _Xor(LshrOpSize, Dest, BitSelect.MaskBit(LshrOpSize).Ref());
+      Dest = _Xor(ModifyOpSize, Dest, BitSelect.MaskBit(ModifyOpSize).Ref());
 
       if (IsNonconstant) {
         Value = _Lshr(LshrOpSize, Dest, BitSelect.Ref());
@@ -3119,17 +3241,30 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
       SetRFLAG(Value, X86State::RFLAG_CF_RAW_LOC, Src.IsConstant ? Src.C : 0, true);
       CFInverted = true;
 
-      StoreResultGPR(Op, Dest);
+      StoreResultGPR_WithOpSize(Op, Op->Dest, Dest, ModifyOpSize);
       break;
     }
     }
   } else {
-    // Get the bit selection from the src
-    auto BitSelect = Src.Bfe(0, 3);
+    // For 32/64-bit unlocked non-TSO variable bit indices, load/store the architectural
+    // 32/64-bit word directly so ARM64 shift instructions mask the bit index implicitly
+    // without a UBFX. Keep 8-bit accesses for constants, 16-bit, TSO, and LOCK atomics.
+    const bool UseWordAccess = IsNonconstant && !DestIsLockedMem(Op) && Size >= 32 && !IsTSOEnabled(RegClass::GPR);
+    const OpSize AccessOpSize = UseWordAccess ? IR::SizeToOpSize(Size / 8) : OpSize::i8Bit;
+    const uint32_t OffsetShift = UseWordAccess ? (Size == 64 ? 6U : 5U) : 3U;
+    const uint8_t AccessScale = static_cast<uint8_t>(IR::OpSizeToSize(AccessOpSize));
+    const OpSize BitOpSize = UseWordAccess ? AccessOpSize : OpSize::i64Bit;
 
-    // Address is provided as bits we want BYTE offsets
-    // Extract Signed offset
-    Src = Src.Sbfe(3, Size - 3);
+    // Get the bit selection from the src
+    auto BitSelect = UseWordAccess ? Src : Src.Bfe(0, 3);
+
+    // Extract signed word/byte offset. For 64-bit variable indices emit ASHR directly
+    // so FoldShiftedALU folds `add addr, base, idx, asr #3` on 64-bit LOCK BT*.
+    if (!Src.IsConstant && Size == 64) {
+      Src = ARef(_Ashr(OpSize::i64Bit, Src.Ref(), _InlineConstant(OffsetShift)));
+    } else {
+      Src = Src.Sbfe(OffsetShift, Size - OffsetShift);
+    }
 
     // Get the address offset by shifting out the size of the op (To shift out the bit selection)
     // Then use that to index in to the memory location by size of op
@@ -3140,56 +3275,57 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
       .Base = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false}),
       .Index = Src.IsConstant ? nullptr : Src.Ref(),
       .Offset = Src.IsConstant ? static_cast<int64_t>(Src.C) : 0,
+      .IndexScale = Src.IsConstant ? uint8_t {1} : AccessScale,
       .AddrSize = HasAddressSize ? GetAddressSize(Op->Flags) : OpSize::i64Bit,
     };
 
     switch (Action) {
     case BTAction::BTNone: {
-      Value = _LoadMemGPRAutoTSO(OpSize::i8Bit, Address, OpSize::i8Bit);
+      Value = _LoadMemGPRAutoTSO(AccessOpSize, Address, OpSize::i8Bit);
       break;
     }
 
     case BTAction::BTClear: {
-      Ref BitMask = BitSelect.MaskBit(OpSize::i64Bit).Ref();
+      Ref BitMask = BitSelect.MaskBit(BitOpSize).Ref();
 
       if (DestIsLockedMem(Op)) {
         HandledLock = true;
         Value = _AtomicFetchCLR(OpSize::i8Bit, BitMask, LoadEffectiveAddress(this, Address, GetGPROpSize(), true));
       } else {
-        Value = _LoadMemGPRAutoTSO(OpSize::i8Bit, Address, OpSize::i8Bit);
+        Value = _LoadMemGPRAutoTSO(AccessOpSize, Address, OpSize::i8Bit);
 
-        auto Modified = _Andn(OpSize::i64Bit, Value, BitMask);
-        _StoreMemGPRAutoTSO(OpSize::i8Bit, Address, Modified, OpSize::i8Bit);
+        auto Modified = _Andn(BitOpSize, Value, BitMask);
+        _StoreMemGPRAutoTSO(AccessOpSize, Address, Modified, OpSize::i8Bit);
       }
       break;
     }
 
     case BTAction::BTSet: {
-      Ref BitMask = BitSelect.MaskBit(OpSize::i64Bit).Ref();
+      Ref BitMask = BitSelect.MaskBit(BitOpSize).Ref();
 
       if (DestIsLockedMem(Op)) {
         HandledLock = true;
         Value = _AtomicFetchOr(OpSize::i8Bit, BitMask, LoadEffectiveAddress(this, Address, GetGPROpSize(), true));
       } else {
-        Value = _LoadMemGPRAutoTSO(OpSize::i8Bit, Address, OpSize::i8Bit);
+        Value = _LoadMemGPRAutoTSO(AccessOpSize, Address, OpSize::i8Bit);
 
-        auto Modified = _Or(OpSize::i64Bit, Value, BitMask);
-        _StoreMemGPRAutoTSO(OpSize::i8Bit, Address, Modified, OpSize::i8Bit);
+        auto Modified = _Or(BitOpSize, Value, BitMask);
+        _StoreMemGPRAutoTSO(AccessOpSize, Address, Modified, OpSize::i8Bit);
       }
       break;
     }
 
     case BTAction::BTComplement: {
-      Ref BitMask = BitSelect.MaskBit(OpSize::i64Bit).Ref();
+      Ref BitMask = BitSelect.MaskBit(BitOpSize).Ref();
 
       if (DestIsLockedMem(Op)) {
         HandledLock = true;
         Value = _AtomicFetchXor(OpSize::i8Bit, BitMask, LoadEffectiveAddress(this, Address, GetGPROpSize(), true));
       } else {
-        Value = _LoadMemGPRAutoTSO(OpSize::i8Bit, Address, OpSize::i8Bit);
+        Value = _LoadMemGPRAutoTSO(AccessOpSize, Address, OpSize::i8Bit);
 
-        auto Modified = _Xor(OpSize::i64Bit, Value, BitMask);
-        _StoreMemGPRAutoTSO(OpSize::i8Bit, Address, Modified, OpSize::i8Bit);
+        auto Modified = _Xor(BitOpSize, Value, BitMask);
+        _StoreMemGPRAutoTSO(AccessOpSize, Address, Modified, OpSize::i8Bit);
         Value = Modified;
       }
       break;
@@ -3213,7 +3349,17 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
       // matching FEX's inverted CF convention without an extra XOR.
       SetCFInverted(Value, CFBitOffset, true);
     } else {
-      SetCFDirect(Value, CFBitOffset, true);
+      if (!IsNonconstant) {
+        // Keep SetCFDirect for constant-index memory BT*: avoids emitting trailing CFINV
+        // and prevents loop-body unroll/STLF regressions on `bt [mem], imm; setc` loops,
+        // while `bt [mem], imm; jc/jnc` still folds to tbnz/tbz via OP_XOR peeling.
+        SetCFDirect(Value, CFBitOffset, true);
+      } else {
+        // Defer carry inversion for variable-index memory BT* so in-block setc/jc/jnc
+        // avoid a serialized XOR before RMIF/BFI.
+        SetRFLAG(Value, X86State::RFLAG_CF_RAW_LOC, CFBitOffset, true);
+        CFInverted = false;
+      }
     }
   }
 
