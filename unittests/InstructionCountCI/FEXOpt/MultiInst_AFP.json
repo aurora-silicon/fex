@@ -28,6 +28,210 @@
         "fadd s16, s16, s17",
         "fadd s16, s16, s18"
       ]
+    },
+    "vfmadd213ss dead upper eliminates merge": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "Comment": [
+        "Under FEAT_AFP, scalar FMA merges from Addend (Va), not Upper. When xmm0 upper bits are dead, narrow to 1 fmadd."
+      ],
+      "x86Insts": [
+        "vfmadd213ss xmm0, xmm1, xmm2",
+        "vaddss xmm3, xmm3, xmm0",
+        "vxorps xmm0, xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fmadd s2, s17, s16, s18",
+        "movi v16.2d, #0x0",
+        "fadd s19, s19, s2",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vfmadd213ss live chain splits intermediate merge": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "Comment": [
+        "Chained scalar FMA with live upper bits on FEAT_AFP defers the insert to the last FMA."
+      ],
+      "x86Insts": [
+        "vfmadd213ss xmm0, xmm1, xmm2",
+        "vfmadd213ss xmm0, xmm3, xmm4"
+      ],
+      "ExpectedArm64ASM": [
+        "fmadd s2, s17, s16, s18",
+        "fmadd s0, s19, s2, s20",
+        "mov v16.s[0], v0.s[0]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vfmadd132sd dead upper eliminates merge": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vfmadd132sd xmm0, xmm1, xmm2",
+        "vaddsd xmm3, xmm3, xmm0",
+        "vxorpd xmm0, xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fmadd d2, d16, d18, d17",
+        "movi v16.2d, #0x0",
+        "fadd d19, d19, d2",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vcvtsi2ss to vmulss dead upper chain": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "Comment": [
+        "Backward dead-upper propagation across non-own-upper AVX unary+binary scalar chain eliminates mov+ins on FEAT_AFP."
+      ],
+      "x86Insts": [
+        "vcvtsi2ss xmm0, xmm1, eax",
+        "vmulss xmm0, xmm0, xmm2",
+        "vaddss xmm3, xmm3, xmm0",
+        "vxorps xmm0, xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "scvtf s2, w4",
+        "movi v16.2d, #0x0",
+        "fmul s2, s2, s18",
+        "fadd s19, s19, s2",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vcvtss2sd dead upper eliminates upper copy": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vcvtss2sd xmm0, xmm1, xmm2",
+        "vaddsd xmm3, xmm3, xmm0",
+        "vxorpd xmm0, xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fcvt d2, s18",
+        "movi v16.2d, #0x0",
+        "fadd d19, d19, d2",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vsqrtss dead upper eliminates upper copy": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vsqrtss xmm0, xmm1, xmm2",
+        "vmulss xmm3, xmm3, xmm0",
+        "vxorps xmm0, xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fsqrt s2, s18",
+        "movi v16.2d, #0x0",
+        "fmul s19, s19, s2",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vsqrtss dst overlaps src2 dead upper cuts 3 to 1": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "Comment": [
+        "When Dst == Vector2 != Vector1 under FEAT_AFP, live vsqrtss emits fsqrt+mov+ins (3 insts); dead upper narrows to 1 fsqrt."
+      ],
+      "x86Insts": [
+        "vsqrtss xmm0, xmm1, xmm0",
+        "vmulss xmm3, xmm3, xmm0",
+        "vxorps xmm0, xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fsqrt s2, s16",
+        "movi v16.2d, #0x0",
+        "fmul s19, s19, s2",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vroundss dead upper eliminates upper copy": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "vroundss xmm0, xmm1, xmm2, 0",
+        "vaddss xmm3, xmm3, xmm0",
+        "vxorps xmm0, xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "frintn s2, s18",
+        "movi v16.2d, #0x0",
+        "fadd s19, s19, s2",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vxorps anti-dep before vcvtsi2ss dead upper": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "Comment": [
+        "Anti-dependency vxorps before vcvtsi2ss becomes dead once vcvtsi2ss drops its dead Upper operand."
+      ],
+      "x86Insts": [
+        "vxorps xmm0, xmm0, xmm0",
+        "vcvtsi2ss xmm0, xmm0, eax",
+        "vaddss xmm3, xmm3, xmm0",
+        "vmovaps xmm0, xmm4"
+      ],
+      "ExpectedArm64ASM": [
+        "scvtf s2, w4",
+        "fadd s19, s19, s2",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]",
+        "mov v16.16b, v20.16b"
+      ]
+    },
+    "cmpss NEQ dead upper emits direct fcmeq+mvn": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "cmpss xmm0, xmm1, 4",
+        "movd eax, xmm0",
+        "pxor xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmeq s2, s17, s16",
+        "mvn v2.8b, v2.8b",
+        "mov w4, v2.s[0]",
+        "movi v16.2d, #0x0"
+      ]
+    },
+    "rcpss non-RPRES dead upper emits direct fmov+fdiv": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "rcpss xmm0, xmm1",
+        "addss xmm2, xmm0",
+        "pxor xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov s0, #0x70 (1.0000)",
+        "fdiv s2, s0, s17",
+        "fadd s18, s18, s2",
+        "movi v16.2d, #0x0"
+      ]
+    },
+    "vfmadd231ss live upper keeps single fmadd": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "Comment": [
+        "Negative control: vfmadd231ss has Upper == Addend, already 1 fmadd under FEAT_AFP."
+      ],
+      "x86Insts": [
+        "vfmadd231ss xmm0, xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "fmadd s16, s17, s18, s16",
+        "stp xzr, xzr, [x28, #192]"
+      ]
     }
   }
 }

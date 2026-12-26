@@ -2054,3 +2054,262 @@ TEST_CASE("RFCE - SubExtNZCV and SubShiftNZCV dead elimination") {
     CHECK(LiveShift.ProdUses == 1);
   }
 }
+
+TEST_CASE("RFCE - ScalarFPUpperElim pure-SSA dead upper on !AFP, FEAT_AFP, and SVE256") {
+  struct Config {
+    bool AFP;
+    bool SVE256;
+  };
+  for (const auto Cfg : {Config {false, false}, Config {true, false}, Config {true, true}}) {
+    CAPTURE(Cfg.AFP, Cfg.SVE256);
+    const OpSize FullSize = Cfg.SVE256 ? OpSize::i256Bit : OpSize::i128Bit;
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71000, 0, 1, 0, 0);
+    auto Block = IREmit.CreateCodeNode();
+    IREmit.SetCurrentCodeBlock(Block);
+    Header.first->Blocks = IREmit.WrapNode(Block);
+
+    Ref Addr = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref SrcGPR = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i32Bit);
+    Ref Upper = IREmit._LoadRegister(1, RegClass::FPR, FullSize);
+    Ref X2 = IREmit._LoadRegister(2, RegClass::FPR, FullSize);
+    Ref X3 = IREmit._LoadRegister(3, RegClass::FPR, FullSize);
+
+    // Pure-SSA scalar inserts whose only consumers read bits [31:0] via 32-bit StoreMem.
+    Ref Cvt = IREmit._VSToFGPRInsert(FullSize, OpSize::i32Bit, OpSize::i32Bit, Upper, SrcGPR, Cfg.SVE256);
+    Ref Sqrt = IREmit._VFSqrtScalarInsert(FullSize, OpSize::i32Bit, Upper, Cvt, Cfg.SVE256);
+    Ref Fma = Cfg.SVE256 ? Sqrt : IREmit._VFMLAScalarInsert(FullSize, OpSize::i32Bit, Upper, Sqrt, X2, X3);
+    IREmit._StoreMem(RegClass::FPR, OpSize::i32Bit, Fma, Addr, IREmit.Invalid(), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+
+    IREmit._InvalidateFlags(~0U);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, Cfg.AFP, Cfg.SVE256)->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    bool SawFloatFromGPR = false;
+    bool SawNarrowSqrt = false;
+    bool SawNarrowFMA = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+      CHECK(IROp->Op != OP_VSTOFGPRINSERT);
+      CHECK(IROp->Op != OP_VINSELEMENT);
+      CHECK(CodeNode != Upper);
+      if (IROp->Op == OP_FLOAT_FROMGPR_S) {
+        SawFloatFromGPR = true;
+      } else if (IROp->Op == OP_VFSQRTSCALARINSERT) {
+        SawNarrowSqrt = (IROp->Size == OpSize::i32Bit);
+        CHECK_FALSE(IROp->C<IROp_VFSqrtScalarInsert>()->ZeroUpperBits);
+      } else if (IROp->Op == OP_VFMLASCALARINSERT) {
+        SawNarrowFMA = (IROp->Size == OpSize::i32Bit);
+      }
+    }
+    CHECK(SawFloatFromGPR);
+    CHECK(SawNarrowSqrt);
+    CHECK(SawNarrowFMA == !Cfg.SVE256);
+  }
+}
+
+TEST_CASE("RFCE - ScalarFPUpperElim backward TrulyDead, AFP vfmadd231 protection, mixed-width, and fault-safety") {
+  auto StoreFPR = [](IREmitter& E, Ref Val, uint8_t Reg) {
+    Ref S = E._StoreRegister(Val, OpSize::i128Bit);
+    S->Reg = PhysicalRegister(RegClass::FPRFixed, Reg).Raw;
+    return S;
+  };
+
+  SECTION("Backward TrulyDead across non-own-upper AVX chain on !AFP and FEAT_AFP") {
+    for (const bool AFP : {false, true}) {
+      CAPTURE(AFP);
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71100, 0, 1, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      Ref Upper1 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref SrcGPR = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i32Bit);
+      Ref Cvt = IREmit._VSToFGPRInsert(OpSize::i128Bit, OpSize::i32Bit, OpSize::i32Bit, Upper1, SrcGPR, false);
+      StoreFPR(IREmit, Cvt, 0);
+
+      Ref L0a = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      Ref X2 = IREmit._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      Ref Mul = IREmit._VFMulScalarInsert(OpSize::i128Bit, OpSize::i32Bit, L0a, X2, false);
+      StoreFPR(IREmit, Mul, 0);
+
+      Ref L0b = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      Ref X3 = IREmit._LoadRegister(3, RegClass::FPR, OpSize::i128Bit);
+      StoreFPR(IREmit, IREmit._VFAddScalarInsert(OpSize::i128Bit, OpSize::i32Bit, X3, L0b, false), 3);
+
+      // Non-faulting full overwrite kills XMM0 upper bits.
+      StoreFPR(IREmit, IREmit._VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0), 0);
+      IREmit._InvalidateFlags(~0U);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, AFP, /*SVE256=*/false)->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      bool SawFloatFromGPR = false;
+      bool SawNarrowMul = false;
+      uint32_t Xmm0Stores = 0;
+      for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+        CHECK(IROp->Op != OP_VSTOFGPRINSERT);
+        CHECK(CodeNode != Upper1);
+        if (IROp->Op == OP_FLOAT_FROMGPR_S) {
+          SawFloatFromGPR = true;
+        } else if (IROp->Op == OP_VFMULSCALARINSERT) {
+          SawNarrowMul = (IROp->Size == OpSize::i32Bit);
+        } else if (IROp->Op == OP_STOREREGISTER && PhysicalRegister(CodeNode).Reg == 0) {
+          ++Xmm0Stores;
+        }
+      }
+      CHECK(SawFloatFromGPR);
+      CHECK(SawNarrowMul);
+      CHECK(Xmm0Stores == 1); // Only the final zeroing overwrite remains.
+    }
+  }
+
+  SECTION("Live AFP vfmadd231 (Upper == Addend) is not broken, while TrulyDead vfmadd231 narrows") {
+    for (const bool KillXmm0 : {false, true}) {
+      CAPTURE(KillXmm0);
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71200, 0, 1, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      Ref X0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      Ref X1 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref X2 = IREmit._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      // vfmadd213ss xmm0, xmm1, xmm2 -> Store XMM0
+      Ref Fma1 = IREmit._VFMLAScalarInsert(OpSize::i128Bit, OpSize::i32Bit, X0, X0, X1, X2);
+      StoreFPR(IREmit, Fma1, 0);
+
+      // vfmadd231ss xmm0, xmm1, xmm2 (Upper == Addend == XMM0) -> Store XMM0
+      Ref L0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      Ref Fma2 = IREmit._VFMLAScalarInsert(OpSize::i128Bit, OpSize::i32Bit, L0, X1, X2, L0);
+      StoreFPR(IREmit, Fma2, 0);
+
+      if (KillXmm0) {
+        Ref L0b = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+        Ref X3 = IREmit._LoadRegister(3, RegClass::FPR, OpSize::i128Bit);
+        StoreFPR(IREmit, IREmit._VFAddScalarInsert(OpSize::i128Bit, OpSize::i32Bit, X3, L0b, false), 3);
+        StoreFPR(IREmit, IREmit._VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0), 0);
+      }
+
+      IREmit._InvalidateFlags(~0U);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, /*AFP=*/true, /*SVE256=*/false)->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      const auto* Fma1Op = IR.GetOp<IROp_Header>(Fma1);
+      const auto* Fma2Op = IR.GetOp<IROp_Header>(Fma2);
+      if (KillXmm0) {
+        CHECK(Fma1Op->Size == OpSize::i32Bit);
+        CHECK(Fma2Op->Size == OpSize::i32Bit);
+      } else {
+        // Live vfmadd231 MUST keep Upper == Addend (Args[0] == Args[3]) and full producer Fma1.
+        CHECK(Fma1Op->Size == OpSize::i128Bit);
+        CHECK(Fma2Op->Size == OpSize::i128Bit);
+        CHECK(Fma2Op->Args[0] == Fma2Op->Args[3]);
+      }
+    }
+  }
+
+  SECTION("Mixed-width 64-bit -> 32-bit live chain and faulting StoreMem preserve full 128-bit insert") {
+    for (const bool FaultingMem : {false, true}) {
+      CAPTURE(FaultingMem);
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71300, 0, 1, 0, 0);
+      auto Block = IREmit.CreateCodeNode();
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+
+      Ref X0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      Ref X1 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref X2 = IREmit._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      Ref Fma64 = IREmit._VFMLAScalarInsert(OpSize::i128Bit, OpSize::i64Bit, X0, X0, X1, X2);
+      Ref Store0 = StoreFPR(IREmit, Fma64, 0);
+
+      if (FaultingMem) {
+        Ref Addr = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+        Ref L0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+        IREmit._StoreMem(RegClass::FPR, OpSize::i32Bit, L0, Addr, IREmit.Invalid(), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+        StoreFPR(IREmit, IREmit._VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0), 0);
+      } else {
+        Ref L0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+        Ref Fma32 = IREmit._VFMLAScalarInsert(OpSize::i128Bit, OpSize::i32Bit, L0, L0, X1, X2);
+        StoreFPR(IREmit, Fma32, 0);
+      }
+
+      IREmit._InvalidateFlags(~0U);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, /*AFP=*/true, /*SVE256=*/false)->Run(&IREmit);
+
+      auto IR = IREmit.ViewIR();
+      bool SawStore0 = false;
+      for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+        SawStore0 |= (CodeNode == Store0);
+      }
+      CHECK(SawStore0);
+      const auto* StoredOp = IR.GetOp<IROp_Header>(IR.GetOp<IROp_Header>(Store0)->Args[0]);
+      // Store0 MUST still write a full 128-bit value to XMM0 (either unsplit Fma64 or VInsElement(i128Bit, i64Bit)).
+      CHECK(StoredOp->Size == OpSize::i128Bit);
+      if (StoredOp->Op == OP_VINSELEMENT) {
+        CHECK(StoredOp->ElementSize == OpSize::i64Bit);
+      } else {
+        CHECK(StoredOp == IR.GetOp<IROp_Header>(Fma64));
+      }
+    }
+  }
+}
+
+TEST_CASE("RFCE - FoldScalarZeroInsert propagates LoadContext, VInsGPR, and VAndN zero upper bits") {
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x71400, 0, 1, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+
+  Ref Ctx32 = IREmit._LoadContext(OpSize::i32Bit, RegClass::FPR, 16);
+  Ref Gpr = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i32Bit);
+  Ref InsGpr = IREmit._VInsGPR(OpSize::i128Bit, OpSize::i32Bit, 0, Ctx32, Gpr);
+  Ref Unknown = IREmit._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+  Ref Masked = IREmit._VAndn(OpSize::i128Bit, InsGpr, Unknown);
+  Ref Add = IREmit._VFAddScalarInsert(OpSize::i128Bit, OpSize::i32Bit, Masked, Unknown, false);
+  Ref Store = IREmit._StoreRegister(Add, OpSize::i128Bit);
+  Store->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+
+  IREmit._InvalidateFlags(~0U);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 8), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+  CreateDeadFlagCalculationEliminination(/*APFLG=*/false, /*CSSC=*/false, /*SHA3=*/false, /*AFP=*/false, /*SVE256=*/false)->Run(&IREmit);
+
+  auto IR = IREmit.ViewIR();
+  bool SawVFAdd = false;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    CHECK(IROp->Op != OP_VFADDSCALARINSERT);
+    if (IROp->Op == OP_VFADD && IROp->Size == OpSize::i32Bit) {
+      SawVFAdd = true;
+    }
+  }
+  CHECK(SawVFAdd);
+}

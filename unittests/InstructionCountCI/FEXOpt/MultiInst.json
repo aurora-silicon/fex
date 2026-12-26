@@ -1764,6 +1764,76 @@
         "str x7, [x4]",
         "str x5, [x4, #8]"
       ]
+    },
+    "cvtsi2ss to addss live chain splits insert": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "Comment": [
+        "ForwardScalarInserts splits VSToFGPRInsert into scalar scvtf, deferring the insert past addss."
+      ],
+      "x86Insts": [
+        "cvtsi2ss xmm0, eax",
+        "addss xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "scvtf s2, w4",
+        "fadd s2, s2, s17",
+        "mov v16.s[0], v2.s[0]"
+      ]
+    },
+    "vcvtsi2ss to vmulss dead upper chain": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 7,
+      "Comment": [
+        "Backward dead-upper propagation across non-own-upper AVX scalar chain eliminates all upper moves and inserts."
+      ],
+      "x86Insts": [
+        "vcvtsi2ss xmm0, xmm1, eax",
+        "vmulss xmm0, xmm0, xmm2",
+        "vaddss xmm3, xmm3, xmm0",
+        "vxorps xmm0, xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "scvtf s2, w4",
+        "movi v16.2d, #0x0",
+        "fmul s2, s2, s18",
+        "fadd s0, s19, s2",
+        "mov v19.s[0], v0.s[0]",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vfmadd213ss dead upper eliminates merge": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "vfmadd213ss xmm0, xmm1, xmm2",
+        "vaddss xmm3, xmm3, xmm0",
+        "vxorps xmm0, xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fmadd s2, s17, s16, s18",
+        "movi v16.2d, #0x0",
+        "fadd s0, s19, s2",
+        "mov v19.s[0], v0.s[0]",
+        "stp xzr, xzr, [x28, #240]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "cmpss NEQ dead upper emits direct fcmeq+mvn": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "cmpss xmm0, xmm1, 4",
+        "movd eax, xmm0",
+        "pxor xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmeq s2, s17, s16",
+        "mvn v2.8b, v2.8b",
+        "mov w4, v2.s[0]",
+        "movi v16.2d, #0x0"
+      ]
     }
   }
 }
