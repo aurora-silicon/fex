@@ -1459,13 +1459,14 @@
       ]
     },
     "shr rax, 1": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP2 0xd1 /5",
       "ExpectedArm64ASM": [
         "lsr x26, x4, #1",
         "cmp x26, #0x0 (0)",
         "eor x20, x4, #0x1",
-        "rmif x20, #63, #nzCV",
+        "rmif x20, #63, #nzCv",
+        "rmif x4, #63, #nzcV",
         "mov x4, x26"
       ]
     },

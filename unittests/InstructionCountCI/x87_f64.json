@@ -1442,7 +1442,7 @@
       ]
     },
     "fldenv [rax]": {
-      "ExpectedInstructionCount": 30,
+      "ExpectedInstructionCount": 32,
       "Comment": [
         "0xd9 !11b /4"
       ],
@@ -1451,10 +1451,12 @@
         "ldp w21, w22, [x4, #4]",
         "ubfx w23, w20, #10, #2",
         "rbit w1, w23",
+        "lsr w1, w1, #30",
         "mrs x0, fpcr",
-        "eor w2, w0, w1, lsr #8",
-        "and w2, w2, #0xc00000",
-        "cbnz w2, #+0x64",
+        "mov x2, x0",
+        "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x64",
         "strh w20, [x28, #1200]",
         "ubfx w20, w21, #11, #3",
         "strb w20, [x28, #1051]",
@@ -1480,7 +1482,7 @@
       ]
     },
     "fldcw [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "0xd9 !11b /5"
       ],
@@ -1488,10 +1490,12 @@
         "ldrh w20, [x4]",
         "ubfx w21, w20, #10, #2",
         "rbit w1, w21",
+        "lsr w1, w1, #30",
         "mrs x0, fpcr",
-        "eor w2, w0, w1, lsr #8",
-        "and w2, w2, #0xc00000",
-        "cbnz w2, #+0x10",
+        "mov x2, x0",
+        "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x10",
         "strh w20, [x28, #1200]"
       ]
     },
@@ -3965,17 +3969,19 @@
       ]
     },
     "fninit": {
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 17,
       "Comment": [
         "0xdb 11b 0xe3 /4"
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x0",
         "rbit w1, w20",
+        "lsr w1, w1, #30",
         "mrs x0, fpcr",
-        "eor w2, w0, w1, lsr #8",
-        "and w2, w2, #0xc00000",
-        "cbnz w2, #+0x30",
+        "mov x2, x0",
+        "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x30",
         "mov w20, #0x37f",
         "strh w20, [x28, #1200]",
         "strb wzr, [x28, #1051]",
@@ -5311,7 +5317,7 @@
       ]
     },
     "frstor [rax]": {
-      "ExpectedInstructionCount": 140,
+      "ExpectedInstructionCount": 142,
       "Comment": [
         "0xdd !11b /4"
       ],
@@ -5319,10 +5325,12 @@
         "ldrh w20, [x4]",
         "ubfx w21, w20, #10, #2",
         "rbit w1, w21",
+        "lsr w1, w1, #30",
         "mrs x0, fpcr",
-        "eor w2, w0, w1, lsr #8",
-        "and w2, w2, #0xc00000",
-        "cbnz w2, #+0x220",
+        "mov x2, x0",
+        "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x220",
         "strh w20, [x28, #1200]",
         "ldr w20, [x4, #4]",
         "ubfx w21, w20, #11, #3",
@@ -5459,7 +5467,7 @@
       ]
     },
     "fnsave [rax]": {
-      "ExpectedInstructionCount": 140,
+      "ExpectedInstructionCount": 142,
       "Comment": [
         "0xdd !11b /6"
       ],
@@ -5591,10 +5599,12 @@
         "dup v2.8h, v2.h[4]",
         "str h2, [x4, #106]",
         "rbit w1, w21",
+        "lsr w1, w1, #30",
         "mrs x0, fpcr",
-        "eor w2, w0, w1, lsr #8",
-        "and w2, w2, #0xc00000",
-        "cbnz w2, #+0x30",
+        "mov x2, x0",
+        "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x30",
         "mov w20, #0x37f",
         "strh w20, [x28, #1200]",
         "strb wzr, [x28, #1051]",
@@ -8726,7 +8736,7 @@
     },
     "Convert to integer with truncation": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 30,
+      "ExpectedInstructionCount": 32,
       "Comment": [
         "The first FLDCW doesn't write the rounding mode of the host"
       ],
@@ -8756,10 +8766,12 @@
         "ldrh w20, [x4, #2]",
         "ubfx w21, w20, #10, #2",
         "rbit w1, w21",
+        "lsr w1, w1, #30",
         "mrs x0, fpcr",
-        "eor w2, w0, w1, lsr #8",
-        "and w2, w2, #0xc00000",
-        "cbnz w2, #+0x28",
+        "mov x2, x0",
+        "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x28",
         "strh w20, [x28, #1200]",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
@@ -8771,7 +8783,7 @@
     },
     "Convert to 64-bit integer with truncation": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 30,
+      "ExpectedInstructionCount": 32,
       "Comment": [
         "The first FLDCW doesn't write the rounding mode of the host"
       ],
@@ -8801,10 +8813,12 @@
         "ldrh w20, [x4, #2]",
         "ubfx w21, w20, #10, #2",
         "rbit w1, w21",
+        "lsr w1, w1, #30",
         "mrs x0, fpcr",
-        "eor w2, w0, w1, lsr #8",
-        "and w2, w2, #0xc00000",
-        "cbnz w2, #+0x28",
+        "mov x2, x0",
+        "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x28",
         "strh w20, [x28, #1200]",
         "ldrb w20, [x28, #1051]",
         "ldrb w21, [x28, #1202]",
@@ -8816,7 +8830,7 @@
     },
     "FRNDINT with another rounding mode": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 33,
+      "ExpectedInstructionCount": 35,
       "Comment": [
         "The first FLDCW doesn't write the rounding mode of the host"
       ],
@@ -8844,10 +8858,12 @@
         "ldrh w20, [x4, #2]",
         "ubfx w21, w20, #10, #2",
         "rbit w1, w21",
+        "lsr w1, w1, #30",
         "mrs x0, fpcr",
-        "eor w2, w0, w1, lsr #8",
-        "and w2, w2, #0xc00000",
-        "cbnz w2, #+0x3c",
+        "mov x2, x0",
+        "bfi x0, x1, #22, #2",
+        "eor x2, x2, x0",
+        "cbnz x2, #+0x3c",
         "strh w20, [x28, #1200]",
         "ldrb w20, [x28, #1051]",
         "add w20, w20, #0x7 (7)",
