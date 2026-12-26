@@ -4473,11 +4473,11 @@ Ref OpDispatchBuilder::VPDPBUSDOpImpl(IR::OpSize Size, Ref Acc, Ref Src1, Ref Sr
   auto Odd2_16b = _VSXTL2(Size, OpSize::i8Bit, Odd);
   auto ResMul_Odd = _VMul(Size, OpSize::i16Bit, Odd1_16b, Odd2_16b);
 
-  auto DotProduct = _VSAdALP(Size, OpSize::i16Bit, _VSAddLP(Size, OpSize::i16Bit, ResMul_Even), ResMul_Odd);
   if (Saturating) {
+    auto DotProduct = _VSAdALP(Size, OpSize::i16Bit, _VSAddLP(Size, OpSize::i16Bit, ResMul_Even), ResMul_Odd);
     return _VSQAdd(Size, OpSize::i32Bit, Acc, DotProduct);
   }
-  return _VAdd(Size, OpSize::i32Bit, Acc, DotProduct);
+  return _VSAdALP(Size, OpSize::i16Bit, _VSAdALP(Size, OpSize::i16Bit, Acc, ResMul_Even), ResMul_Odd);
 }
 
 Ref OpDispatchBuilder::VPDPWSSDOpImpl(IR::OpSize Size, Ref Acc, Ref Src1, Ref Src2, bool Saturating) {
@@ -5560,70 +5560,27 @@ void OpDispatchBuilder::VDPPOp(OpcodeArgs, IR::OpSize ElementSize) {
 }
 
 Ref OpDispatchBuilder::MPSADBWOpImpl(IR::OpSize SrcSize, Ref Src1, Ref Src2, uint8_t Select) {
-  const auto LaneHelper = [&, this](uint32_t Selector_Src1, uint32_t Selector_Src2, Ref Src1, Ref Src2) {
-    // Src2 will grab a 32bit element and duplicate it across the 128bits
-    Ref DupSrc = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src2, Selector_Src2);
+  const auto LaneHelper = [this](uint32_t Selector_Src1, uint32_t Selector_Src2, Ref Src1, Ref Src2) {
+    // Lane i (0..7) computes sum_{j=0..3} |Src1.b[Selector_Src1 + i + j] - Src2.b[Selector_Src2*4 + j]|.
+    // Broadcast each of the 4 reference bytes into 8B and accumulate the 4 shifted
+    // windows in a 2-wide balanced UABDL+UABAL tree + VAdd (max sum = 4*255 = 1020),
+    // keeping critical-path depth to 2 UABDL/UABAL + 1 VAdd.
+    // Compute the shifted Src1 windows first so Src1 is dead at Acc0/Acc1 and Dst coalesces cleanly.
+    const uint8_t BBase = Selector_Src2 * 4;
+    Ref A0 = Selector_Src1 ? _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 0) : Src1;
+    Ref A1 = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 1);
+    Ref A2 = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 2);
+    Ref A3 = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 3);
 
-    // Src1/Dest needs a bunch of magic
-
-    // Shift right by selected bytes (skip no-op ext #0 when Selector_Src1 == 0).
-    // This will give us Dest[15:0], and Dest[79:64]
-    Ref Dest1 = Selector_Src1 ? _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 0) : Src1;
-    // This will give us Dest[31:16], and Dest[95:80]
-    Ref Dest2 = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 1);
-    // This will give us Dest[47:32], and Dest[111:96]
-    Ref Dest3 = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 2);
-    // This will give us Dest[63:48], and Dest[127:112]
-    Ref Dest4 = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src1, Src1, Selector_Src1 + 3);
-
-    // For each shifted section, we now have two 32-bit values per vector that can be used
-    // Dest1.S[0] and Dest1.S[1] = Bytes - 0,1,2,3:4,5,6,7
-    // Dest2.S[0] and Dest2.S[1] = Bytes - 1,2,3,4:5,6,7,8
-    // Dest3.S[0] and Dest3.S[1] = Bytes - 2,3,4,5:6,7,8,9
-    // Dest4.S[0] and Dest4.S[1] = Bytes - 3,4,5,6:7,8,9,10
-    Dest1 = _VUABDL(OpSize::i128Bit, OpSize::i8Bit, Dest1, DupSrc);
-    Dest2 = _VUABDL(OpSize::i128Bit, OpSize::i8Bit, Dest2, DupSrc);
-    Dest3 = _VUABDL(OpSize::i128Bit, OpSize::i8Bit, Dest3, DupSrc);
-    Dest4 = _VUABDL(OpSize::i128Bit, OpSize::i8Bit, Dest4, DupSrc);
-
-    // Dest[1,2,3,4] Now contains the data prior to combining
-    // Temp[0,1,2,3] for each step
-
-    // Each destination now has 16bit x 8 elements in it that were the absolute difference for each byte
-    // Needs each to be 16bit to store the next step
-    // Next stage is to sum pairwise
-    // Dest1:
-    //  ADDP Dest3, Dest1: TmpCombine1
-    //  ADDP Dest4, Dest2: TmpCombine2
-    //    TmpCombine1.8H[0] = Dest1.8H[0] + Dest1.8H[1];
-    //    TmpCombine1.8H[1] = Dest1.8H[2] + Dest1.8H[3];
-    //    TmpCombine1.8H[2] = Dest1.8H[4] + Dest1.8H[5];
-    //    TmpCombine1.8H[3] = Dest1.8H[6] + Dest1.8H[7];
-    //    TmpCombine1.8H[4] = Dest3.8H[0] + Dest3.8H[1];
-    //    TmpCombine1.8H[5] = Dest3.8H[2] + Dest3.8H[3];
-    //    TmpCombine1.8H[6] = Dest3.8H[4] + Dest3.8H[5];
-    //    TmpCombine1.8H[7] = Dest3.8H[6] + Dest3.8H[7];
-    //    <Repeat for Dest4 and Dest3>
-    auto TmpCombine1 = _VAddP(OpSize::i128Bit, OpSize::i16Bit, Dest1, Dest3);
-    auto TmpCombine2 = _VAddP(OpSize::i128Bit, OpSize::i16Bit, Dest2, Dest4);
-
-    // TmpTranspose1:
-    // VTrn TmpCombine1, TmpCombine2: TmpTranspose1
-    // Transposes Even and odd elements so we can use vaddp for final results.
-    auto TmpTranspose1 = _VTrn(OpSize::i128Bit, OpSize::i32Bit, TmpCombine1, TmpCombine2);
-    auto TmpTranspose2 = _VTrn2(OpSize::i128Bit, OpSize::i32Bit, TmpCombine1, TmpCombine2);
-
-    // ADDP TmpTranspose1, TmpTranspose2: FinalCombine
-    //    FinalCombine.8H[0] = TmpTranspose1.8H[0] + TmpTranspose1.8H[1]
-    //    FinalCombine.8H[1] = TmpTranspose1.8H[2] + TmpTranspose1.8H[3]
-    //    FinalCombine.8H[2] = TmpTranspose1.8H[4] + TmpTranspose1.8H[5]
-    //    FinalCombine.8H[3] = TmpTranspose1.8H[6] + TmpTranspose1.8H[7]
-    //    FinalCombine.8H[4] = TmpTranspose2.8H[0] + TmpTranspose2.8H[1]
-    //    FinalCombine.8H[5] = TmpTranspose2.8H[2] + TmpTranspose2.8H[3]
-    //    FinalCombine.8H[6] = TmpTranspose2.8H[4] + TmpTranspose2.8H[5]
-    //    FinalCombine.8H[7] = TmpTranspose2.8H[6] + TmpTranspose2.8H[7]
-
-    return _VAddP(OpSize::i128Bit, OpSize::i16Bit, TmpTranspose1, TmpTranspose2);
+    Ref B0 = _VDupElement(OpSize::i64Bit, OpSize::i8Bit, Src2, BBase + 0);
+    Ref Acc0 = _VUABDL(OpSize::i128Bit, OpSize::i8Bit, A0, B0);
+    Ref B1 = _VDupElement(OpSize::i64Bit, OpSize::i8Bit, Src2, BBase + 1);
+    Acc0 = _VUABAL(OpSize::i128Bit, OpSize::i8Bit, Acc0, A1, B1);
+    Ref B2 = _VDupElement(OpSize::i64Bit, OpSize::i8Bit, Src2, BBase + 2);
+    Ref Acc1 = _VUABDL(OpSize::i128Bit, OpSize::i8Bit, A2, B2);
+    Ref B3 = _VDupElement(OpSize::i64Bit, OpSize::i8Bit, Src2, BBase + 3);
+    Acc1 = _VUABAL(OpSize::i128Bit, OpSize::i8Bit, Acc1, A3, B3);
+    return _VAdd(OpSize::i128Bit, OpSize::i16Bit, Acc0, Acc1);
   };
 
   const auto Is128Bit = SrcSize == OpSize::i128Bit;

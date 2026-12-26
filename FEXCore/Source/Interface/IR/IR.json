@@ -2971,6 +2971,16 @@
         "DestSize": "RegisterSize",
         "ElementSize": "ElementSize << 1"
       },
+      "FPR = VUABAL OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Acc, FPR:$Vector1, FPR:$Vector2": {
+        "Desc": ["Unsigned Absolute Difference and Accumulate Long"],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize << 1",
+        "TiedSource": 0,
+        "EmitValidation": [
+          "RegisterSize == FEXCore::IR::OpSize::i128Bit",
+          "ElementSize >= FEXCore::IR::OpSize::i8Bit && ElementSize <= FEXCore::IR::OpSize::i32Bit"
+        ]
+      },
       "FPR = VUSAD8 OpSize:#RegisterSize, FPR:$Vector1, FPR:$Vector2": {
         "Desc": ["Sum the absolute differences of unsigned bytes independently in each 64-bit lane."],
         "DestSize": "RegisterSize",
