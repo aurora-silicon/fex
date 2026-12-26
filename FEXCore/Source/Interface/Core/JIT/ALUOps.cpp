@@ -1894,11 +1894,12 @@ DEF_OP(Bfi) {
   } else {
     // Destination didn't match the dst source register.
     // TODO: Inefficient until FEX can have RA constraints here.
-    mov(EmitSize, TMP1, SrcDst);
+    // Use 64-bit moves for 0-cycle register renaming; bfi with EmitSize already zeroes upper bits for i32Bit.
+    mov(ARMEmitter::Size::i64Bit, TMP1, SrcDst);
     bfi(EmitSize, TMP1, Src, Op->lsb, Op->Width);
 
     if (IROp->Size >= IR::OpSize::i32Bit) {
-      mov(EmitSize, Dst, TMP1.R());
+      mov(ARMEmitter::Size::i64Bit, Dst, TMP1.R());
     } else {
       ubfx(EmitSize, Dst, TMP1, 0, IR::OpSizeAsBits(IROp->Size));
     }
@@ -1918,14 +1919,15 @@ DEF_OP(Bfxil) {
     bfxil(EmitSize, Dst, Src, Op->lsb, Op->Width);
   } else if (Dst != Src) {
     // If the destination isn't the source then we can move the DstSrc and insert directly.
-    mov(EmitSize, Dst, SrcDst);
+    // The move is 64-bit for 0-cycle register renaming; bfxil with EmitSize ignores/zeroes upper bits for i32Bit.
+    mov(ARMEmitter::Size::i64Bit, Dst, SrcDst);
     bfxil(EmitSize, Dst, Src, Op->lsb, Op->Width);
   } else {
     // Destination didn't match the dst source register.
     // TODO: Inefficient until FEX can have RA constraints here.
-    mov(EmitSize, TMP1, SrcDst);
+    mov(ARMEmitter::Size::i64Bit, TMP1, SrcDst);
     bfxil(EmitSize, TMP1, Src, Op->lsb, Op->Width);
-    mov(EmitSize, Dst, TMP1.R());
+    mov(ARMEmitter::Size::i64Bit, Dst, TMP1.R());
   }
 }
 
@@ -2049,17 +2051,46 @@ DEF_OP(Select) {
     LOGMAN_MSG_A_FMT("Select: Expected GPR or FPR");
   }
 
-  uint64_t all_ones = OpSize == IR::OpSize::i64Bit ? 0xffff'ffff'ffff'ffffull : 0xffff'ffffull;
+  const uint64_t all_ones = OpSize == IR::OpSize::i64Bit ? 0xffff'ffff'ffff'ffffull : 0xffff'ffffull;
 
-  if (is_const_true || is_const_false) {
-    if (is_const_false != true || is_const_true != true || !(const_true == 1 || const_true == all_ones) || const_false != 0) {
+  if (is_const_true && is_const_false) {
+    const uint64_t ct = const_true & all_ones;
+    const uint64_t cf = const_false & all_ones;
+    if (cf == 0 && ct == 1) {
+      cset(EmitSize, Dst, cc);
+    } else if (cf == 0 && ct == all_ones) {
+      csetm(EmitSize, Dst, cc);
+    } else if (ct == 0 && cf == 1) {
+      cset(EmitSize, Dst, InvertCondition(cc));
+    } else if (ct == 0 && cf == all_ones) {
+      csetm(EmitSize, Dst, InvertCondition(cc));
+    } else {
       LOGMAN_MSG_A_FMT("Select: Unsupported compare inline parameters");
     }
-
-    if (const_true == all_ones) {
-      csetm(EmitSize, Dst, cc);
+  } else if (is_const_true) {
+    const uint64_t ct = const_true & all_ones;
+    const auto FalseReg = GetReg(Op->FalseVal);
+    const auto InvCC = InvertCondition(cc);
+    if (ct == 0) {
+      csel(EmitSize, Dst, FalseReg, ARMEmitter::Reg::zr, InvCC);
+    } else if (ct == 1) {
+      csinc(EmitSize, Dst, FalseReg, ARMEmitter::Reg::zr, InvCC);
+    } else if (ct == all_ones) {
+      csinv(EmitSize, Dst, FalseReg, ARMEmitter::Reg::zr, InvCC);
     } else {
-      cset(EmitSize, Dst, cc);
+      LOGMAN_MSG_A_FMT("Select: Unsupported compare inline parameters");
+    }
+  } else if (is_const_false) {
+    const uint64_t cf = const_false & all_ones;
+    const auto TrueReg = GetReg(Op->TrueVal);
+    if (cf == 0) {
+      csel(EmitSize, Dst, TrueReg, ARMEmitter::Reg::zr, cc);
+    } else if (cf == 1) {
+      csinc(EmitSize, Dst, TrueReg, ARMEmitter::Reg::zr, cc);
+    } else if (cf == all_ones) {
+      csinv(EmitSize, Dst, TrueReg, ARMEmitter::Reg::zr, cc);
+    } else {
+      LOGMAN_MSG_A_FMT("Select: Unsupported compare inline parameters");
     }
   } else {
     csel(EmitSize, Dst, GetReg(Op->TrueVal), GetReg(Op->FalseVal), cc);
@@ -2138,22 +2169,51 @@ DEF_OP(NZCVSelect) {
   bool is_const_true = IsInlineConstant(Op->TrueVal, &const_true);
   bool is_const_false = IsInlineConstant(Op->FalseVal, &const_false);
 
-  uint64_t all_ones = IROp->Size == IR::OpSize::i64Bit ? 0xffff'ffff'ffff'ffffull : 0xffff'ffffull;
+  const uint64_t all_ones = IROp->Size == IR::OpSize::i64Bit ? 0xffff'ffff'ffff'ffffull : 0xffff'ffffull;
 
   ARMEmitter::Register Dst = GetReg(Node);
 
-  if (is_const_true) {
-    if (is_const_false != true || !(const_true == 1 || const_true == all_ones) || const_false != 0) {
+  if (is_const_true && is_const_false) {
+    const uint64_t ct = const_true & all_ones;
+    const uint64_t cf = const_false & all_ones;
+    if (cf == 0 && ct == 1) {
+      cset(EmitSize, Dst, cc);
+    } else if (cf == 0 && ct == all_ones) {
+      csetm(EmitSize, Dst, cc);
+    } else if (ct == 0 && cf == 1) {
+      cset(EmitSize, Dst, InvertCondition(cc));
+    } else if (ct == 0 && cf == all_ones) {
+      csetm(EmitSize, Dst, InvertCondition(cc));
+    } else {
       LOGMAN_MSG_A_FMT("NZCVSelect: Unsupported constant");
     }
-
-    if (const_true == all_ones) {
-      csetm(EmitSize, Dst, cc);
+  } else if (is_const_true) {
+    const uint64_t ct = const_true & all_ones;
+    const auto FalseReg = GetReg(Op->FalseVal);
+    const auto InvCC = InvertCondition(cc);
+    if (ct == 0) {
+      csel(EmitSize, Dst, FalseReg, ARMEmitter::Reg::zr, InvCC);
+    } else if (ct == 1) {
+      csinc(EmitSize, Dst, FalseReg, ARMEmitter::Reg::zr, InvCC);
+    } else if (ct == all_ones) {
+      csinv(EmitSize, Dst, FalseReg, ARMEmitter::Reg::zr, InvCC);
     } else {
-      cset(EmitSize, Dst, cc);
+      LOGMAN_MSG_A_FMT("NZCVSelect: Unsupported constant");
+    }
+  } else if (is_const_false) {
+    const uint64_t cf = const_false & all_ones;
+    const auto TrueReg = GetReg(Op->TrueVal);
+    if (cf == 0) {
+      csel(EmitSize, Dst, TrueReg, ARMEmitter::Reg::zr, cc);
+    } else if (cf == 1) {
+      csinc(EmitSize, Dst, TrueReg, ARMEmitter::Reg::zr, cc);
+    } else if (cf == all_ones) {
+      csinv(EmitSize, Dst, TrueReg, ARMEmitter::Reg::zr, cc);
+    } else {
+      LOGMAN_MSG_A_FMT("NZCVSelect: Unsupported constant");
     }
   } else {
-    csel(EmitSize, Dst, GetReg(Op->TrueVal), GetZeroableReg(Op->FalseVal), cc);
+    csel(EmitSize, Dst, GetReg(Op->TrueVal), GetReg(Op->FalseVal), cc);
   }
 }
 

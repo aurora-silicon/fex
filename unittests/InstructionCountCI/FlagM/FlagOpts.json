@@ -447,7 +447,7 @@
     },
     "Narrow cmp reg imm8 (Factorio cmovbe)": {
       "x86InstructionCount": 5,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "sub ecx, 0x9",
         "xor r11d, r11d",
@@ -457,10 +457,9 @@
       ],
       "ExpectedArm64ASM": [
         "sub w7, w7, #0x9 (9)",
-        "mov w15, #0x0",
         "uxtb w20, w7",
         "cmp w20, #0x1 (1)",
-        "csel x15, x10, x15, ls",
+        "csel x15, x10, xzr, ls",
         "subs x26, x15, #0x0 (0)"
       ]
     },

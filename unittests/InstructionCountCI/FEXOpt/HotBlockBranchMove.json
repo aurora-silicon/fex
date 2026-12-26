@@ -1,0 +1,342 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "CSSC",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify 64-bit hot-block branch/select/move and address-gen ARM64 optimizations:",
+    "Upper32Zero 0-cycle mov x, CMOV constant folding and self-elision, jecxz/addr32 loop,",
+    "SIB intra-block constant folding, and 3-case direct SwitchJump."
+  ],
+  "Instructions": {
+    "Upper32Zero: 32-bit move chain uses 0-cycle mov x": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov eax, ecx",
+        "mov edx, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, w7",
+        "mov x5, x4"
+      ]
+    },
+    "Upper32Zero: move after 32-bit add uses 0-cycle mov x": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "add eax, ecx",
+        "mov edx, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x4, x7",
+        "adds w26, w4, w7",
+        "mov x4, x26",
+        "cfinv",
+        "mov x5, x4"
+      ]
+    },
+    "Upper32Zero: self-move after 32-bit add elided": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "add eax, ecx",
+        "mov eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x4, x7",
+        "adds w26, w4, w7",
+        "mov x4, x26",
+        "cfinv"
+      ]
+    },
+    "Upper32Zero: 8-bit partial write preserves zero upper 32": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov eax, ecx",
+        "mov al, dl",
+        "mov esi, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, w7",
+        "bfxil x4, x5, #0, #8",
+        "mov x10, x4"
+      ]
+    },
+    "Upper32Zero: negative guard after 64-bit move keeps mov w": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, rcx",
+        "mov edx, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x4, x7",
+        "mov w5, w4"
+      ]
+    },
+    "Upper32Zero: non-REX.W movsxd after 32-bit write uses 0-cycle mov x": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov eax, ecx",
+        "db 0x63, 0xd0"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, w7",
+        "mov x5, x4"
+      ]
+    },
+    "CMOV: dest=0 folds to csel xzr": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "xor eax, eax",
+        "cmp ecx, edx",
+        "cmovbe rax, rsi"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x7, x5",
+        "subs w26, w7, w5",
+        "csel x4, x10, xzr, ls"
+      ]
+    },
+    "CMOV: src=0 folds to csel xzr": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "xor esi, esi",
+        "cmp ecx, edx",
+        "cmove rax, rsi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w10, #0x0",
+        "eor x27, x7, x5",
+        "subs w26, w7, w5",
+        "csel x4, x4, xzr, ne"
+      ]
+    },
+    "CMOV: dest=1 folds to csinc xzr": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov eax, 1",
+        "cmp ecx, edx",
+        "cmovg rax, rsi"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x7, x5",
+        "subs w26, w7, w5",
+        "csinc x4, x10, xzr, gt"
+      ]
+    },
+    "CMOV: src=1 32-bit folds to csinc wzr": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov esi, 1",
+        "cmp ecx, edx",
+        "cmovl eax, esi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w10, #0x1",
+        "eor x27, x7, x5",
+        "subs w26, w7, w5",
+        "csinc w4, w4, wzr, ge"
+      ]
+    },
+    "CMOV: dest=-1 folds to csinv xzr": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rax, -1",
+        "cmp ecx, edx",
+        "cmovne rax, rsi"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x7, x5",
+        "subs w26, w7, w5",
+        "csinv x4, x10, xzr, ne"
+      ]
+    },
+    "CMOV: (0, 1) folds to cset": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "xor eax, eax",
+        "mov esi, 1",
+        "cmp ecx, edx",
+        "cmove rax, rsi",
+        "xor esi, esi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w10, #0x1",
+        "cmp w7, w5",
+        "cset x4, eq",
+        "negs w26, wzr",
+        "mov w10, #0x0"
+      ]
+    },
+    "CMOV: (1, 0) folds to cset inverted": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov eax, 1",
+        "xor esi, esi",
+        "cmp ecx, edx",
+        "cmove rax, rsi",
+        "mov esi, 2"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w10, #0x0",
+        "eor x27, x7, x5",
+        "subs w26, w7, w5",
+        "cset x4, ne",
+        "mov w10, #0x2"
+      ]
+    },
+    "CMOV: (0, -1) folds to csetm": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "xor eax, eax",
+        "mov rsi, -1",
+        "cmp ecx, edx",
+        "cmovl rax, rsi",
+        "xor esi, esi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x10, #0xffffffffffffffff",
+        "cmp w7, w5",
+        "csetm x4, lt",
+        "negs w26, wzr",
+        "mov w10, #0x0"
+      ]
+    },
+    "CMOV: self-cmov 64-bit elided": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "cmp ecx, edx",
+        "cmove rax, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x27, x7, x5",
+        "subs w26, w7, w5"
+      ]
+    },
+    "CMOV: self-cmov 32-bit after 32-bit add elided": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "add eax, ecx",
+        "cmp ecx, edx",
+        "cmove eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "add w4, w4, w7",
+        "eor x27, x7, x5",
+        "subs w26, w7, w5"
+      ]
+    },
+    "SIB: constant-zero index folds away shifted add": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "xor r8d, r8d",
+        "mov eax, [rbx + r8*8 + 0x10]"
+      ],
+      "ExpectedArm64ASM": [
+        "negs w26, wzr",
+        "mov w12, #0x0",
+        "ldr w4, [x6, #16]"
+      ]
+    },
+    "SIB: small-constant index folds into immediate offset": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov eax, 4",
+        "mov edx, [rbx + rax*8 + 0x10]"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x4",
+        "ldr w5, [x6, #48]"
+      ]
+    },
+    "SIB: constant-zero base with scale=1 promotes index": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "xor r8d, r8d",
+        "mov eax, [r8 + rbx*1 + 0x10]"
+      ],
+      "ExpectedArm64ASM": [
+        "negs w26, wzr",
+        "mov w12, #0x0",
+        "ldr w4, [x6, #16]"
+      ]
+    },
+    "SwitchJump: 3-case switch uses direct flag-preserving cbz chain": {
+      "x86InstructionCount": 18,
+      "ExpectedInstructionCount": 18,
+      "x86Insts": [
+        "cmp eax, 2",
+        "ja .def",
+        "lea rdx, [rel .tab]",
+        "movsxd rcx, dword [rdx + rax*4]",
+        "add rcx, rdx",
+        "jmp rcx",
+        ".c0:",
+        "mov eax, 100",
+        "ret",
+        ".c1:",
+        "mov eax, 200",
+        "ret",
+        ".c2:",
+        "mov eax, 300",
+        "ret",
+        ".def:",
+        "mov eax, 999",
+        "ret",
+        "align 4",
+        ".tab:",
+        "dd .c0 - .tab",
+        "dd .c1 - .tab",
+        "dd .c2 - .tab"
+      ],
+      "ExpectedArm64ASM": [
+        "subs w26, w4, #0x2 (2)",
+        "mov x27, x4",
+        "b.hi #+0x54",
+        "mov w5, #0x30",
+        "movk w5, #0x1, lsl #16",
+        "ldrsw x7, [x5, x4, sxtx #2]",
+        "eor x27, x7, x5",
+        "adds x26, x7, x5",
+        "mov x7, x26",
+        "cfinv",
+        "cbz x4, #+0x18",
+        "sub x0, x4, #0x1 (1)",
+        "cbz x0, #+0x48",
+        "sub x0, x4, #0x2 (2)",
+        "cbz x0, #+0x5c",
+        "b #+0x74",
+        "mov w4, #0x64",
+        "ldr x20, [x8], #8"
+      ]
+    }
+  }
+}

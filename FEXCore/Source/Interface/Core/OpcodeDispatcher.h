@@ -1963,6 +1963,9 @@ private:
     }
     Ref Reg = LoadGPR(GPR);
     if ((!AllowUpperGarbage && (Size != GPRSize)) || Offset != 0) [[unlikely]] {
+      if (Offset == 0 && GPRSize == OpSize::i64Bit && Size == OpSize::i32Bit && IsValueUpper32Zero(Reg)) {
+        return Reg;
+      }
       return ExtractGPRSubreg(Reg, Size, Offset, AllowUpperGarbage);
     }
     return Reg;
@@ -1989,9 +1992,11 @@ private:
     const auto GPRSize = GetGPROpSize();
 
     if (GPRSize == OpSize::i64Bit && OpSize == OpSize::i32Bit) {
-      // If the Source IR op is 64 bits, we need to zext the upper bits
-      // For all other sizes, the upper bits are guaranteed to already be zero
-      Src = GetOpSize(Src) == OpSize::i64Bit ? ARef(Src).Bfe(0, 32).Ref() : Src;
+      // If the Source IR op is 64 bits, we need to zext the upper bits unless already known zero.
+      // For all other sizes, the upper bits are guaranteed to already be zero.
+      if (GetOpSize(Src) == OpSize::i64Bit && !IsValueUpper32Zero(Src)) {
+        Src = ARef(Src).Bfe(0, 32).Ref();
+      }
       StoreGPRRegister(GPR, Src, GPRSize);
     } else {
       StoreGPRRegister(GPR, Src, std::min(GPRSize, OpSize));
@@ -2113,7 +2118,7 @@ private:
             StoreGPRDirect(gpr, Src);
           } else if (GPRSize == OpSize::i64Bit && OpSize == OpSize::i32Bit) {
             LOGMAN_THROW_A_FMT(!Operand.Data.GPR.HighBits, "Can't handle 32bit store to high 8bit register");
-            if (GetOpSize(Src) == OpSize::i64Bit) {
+            if (GetOpSize(Src) == OpSize::i64Bit && !IsValueUpper32Zero(Src)) {
               Src = ZExt32To64(Src);
             }
             StoreGPRDirect(gpr, Src);
@@ -2751,7 +2756,155 @@ private:
     // IR node after the write. An older LoadRegister node has read another value.
     uint16_t ByteMasks;
     uint32_t ByteMaskSince[16];
+
+    // GPRs (0..15) whose upper 32 bits [63:32] are known to be zero in the current block,
+    // and the ID of the first IR node after the write so older LoadRegister nodes are never misclassified.
+    uint16_t Upper32Zero;
+    uint32_t Upper32ZeroSince[16];
   } RegCache {};
+
+  bool IsValueUpper32Zero(Ref Node, uint32_t Depth = 0) {
+    if (!Is64BitMode || !Node || Node == InvalidNode) {
+      return false;
+    }
+    const auto Wrapped = WrapNode(Node);
+    const auto* Header = GetOpHeader(Wrapped);
+    switch (Header->Op) {
+    case OP_CONSTANT: {
+      const auto* ConstOp = Header->C<IR::IROp_Constant>();
+      return ConstOp->Pad == ConstPad::NoPad && (ConstOp->Constant >> 32) == 0;
+    }
+    case OP_INLINECONSTANT: return (Header->C<IR::IROp_InlineConstant>()->Constant >> 32) == 0;
+    case OP_LOADREGISTER: {
+      const auto* Load = Header->C<IR::IROp_LoadRegister>();
+      return Load->Class == RegClass::GPR && Load->Reg < 16 && ((RegCache.Upper32Zero >> Load->Reg) & 1U) != 0 &&
+             Wrapped.ID().Value >= RegCache.Upper32ZeroSince[Load->Reg];
+    }
+    case OP_COPY: return Depth < 4 && IsValueUpper32Zero(UnwrapNode(Header->Args[0]), Depth + 1);
+    case OP_BFE: return Header->C<IR::IROp_Bfe>()->Width <= 32;
+    case OP_BFI: {
+      if (Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit) {
+        return true;
+      }
+      const auto* Bfi = Header->C<IR::IROp_Bfi>();
+      return Depth < 4 && (Bfi->lsb + Bfi->Width) <= 32 && IsValueUpper32Zero(UnwrapNode(Bfi->Dest), Depth + 1);
+    }
+    case OP_BFXIL: {
+      if (Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit) {
+        return true;
+      }
+      const auto* Bfxil = Header->C<IR::IROp_Bfxil>();
+      return Depth < 4 && Bfxil->Width <= 32 && IsValueUpper32Zero(UnwrapNode(Bfxil->Dest), Depth + 1);
+    }
+    case OP_AND:
+      if (Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit) {
+        return true;
+      }
+      if (Header->Size == OpSize::i64Bit && Depth < 4) {
+        return IsValueUpper32Zero(UnwrapNode(Header->Args[0]), Depth + 1) || IsValueUpper32Zero(UnwrapNode(Header->Args[1]), Depth + 1);
+      }
+      return false;
+    case OP_LSHR:
+      if (Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit) {
+        return true;
+      }
+      if (Header->Size == OpSize::i64Bit) {
+        const auto* ShiftH = GetOpHeader(Header->Args[1]);
+        if (ShiftH->Op == OP_CONSTANT) {
+          const auto* ConstOp = ShiftH->C<IR::IROp_Constant>();
+          return ConstOp->Pad == ConstPad::NoPad && (ConstOp->Constant & 63U) >= 32U;
+        }
+        if (ShiftH->Op == OP_INLINECONSTANT) {
+          return (ShiftH->C<IR::IROp_InlineConstant>()->Constant & 63U) >= 32U;
+        }
+      }
+      return false;
+    case OP_NZCVSELECT: {
+      if (Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit) {
+        return true;
+      }
+      const auto* Sel = Header->C<IR::IROp_NZCVSelect>();
+      return Depth < 4 && IsValueUpper32Zero(UnwrapNode(Sel->TrueVal), Depth + 1) && IsValueUpper32Zero(UnwrapNode(Sel->FalseVal), Depth + 1);
+    }
+    case OP_SELECT: {
+      if (Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit) {
+        return true;
+      }
+      const auto* Sel = Header->C<IR::IROp_Select>();
+      return Depth < 4 && IsValueUpper32Zero(UnwrapNode(Sel->TrueVal), Depth + 1) && IsValueUpper32Zero(UnwrapNode(Sel->FalseVal), Depth + 1);
+    }
+    case OP_POPCOUNT:
+    case OP_FINDLSB:
+    case OP_FINDMSB:
+    case OP_FINDTRAILINGZEROES:
+    case OP_COUNTLEADINGZEROES: return true;
+    case OP_LOADMEM:
+      return Header->C<IR::IROp_LoadMem>()->Class == RegClass::GPR && Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit;
+    case OP_LOADMEMTSO:
+      return Header->C<IR::IROp_LoadMemTSO>()->Class == RegClass::GPR && Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit;
+    case OP_LOADCONTEXT:
+      return Header->C<IR::IROp_LoadContext>()->Class == RegClass::GPR && Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit;
+    case OP_LOADCONTEXTINDEXED:
+      return Header->C<IR::IROp_LoadContextIndexed>()->Class == RegClass::GPR && Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit;
+    case OP_ADD:
+    case OP_SUB:
+    case OP_ADDWITHFLAGS:
+    case OP_SUBWITHFLAGS:
+    case OP_ADDSHIFT:
+    case OP_SUBSHIFT:
+    case OP_ADC:
+    case OP_ADCWITHFLAGS:
+    case OP_ADCZERO:
+    case OP_ADCZEROWITHFLAGS:
+    case OP_SBB:
+    case OP_SBBWITHFLAGS:
+    case OP_NEG:
+    case OP_OR:
+    case OP_XOR:
+    case OP_ANDN:
+    case OP_NOT:
+    case OP_ORLSHL:
+    case OP_ORLSHR:
+    case OP_ORNROR:
+    case OP_ANDWITHFLAGS:
+    case OP_ANDSHIFT:
+    case OP_XORSHIFT:
+    case OP_XORNSHIFT:
+    case OP_LSHL:
+    case OP_ASHR:
+    case OP_ROR:
+    case OP_EXTR:
+    case OP_MUL:
+    case OP_UMUL:
+    case OP_MULADD:
+    case OP_MULSUB:
+    case OP_MULH:
+    case OP_UMULH:
+    case OP_SBFE:
+    case OP_REV:
+    case OP_RBIT:
+    case OP_SMIN:
+    case OP_SMAX:
+    case OP_UMIN:
+    case OP_UMAX:
+    case OP_ABS:
+    case OP_NZCVSELECTINCREMENT:
+    case OP_LOADMEMSIGNED:
+    case OP_VEXTRACTTOGPR:
+    case OP_FLOAT_TOGPR_ZS:
+    case OP_CAS:
+    case OP_ATOMICSWAP:
+    case OP_ATOMICFETCHADD:
+    case OP_ATOMICFETCHSUB:
+    case OP_ATOMICFETCHAND:
+    case OP_ATOMICFETCHCLR:
+    case OP_ATOMICFETCHOR:
+    case OP_ATOMICFETCHXOR:
+    case OP_ATOMICFETCHNEG:
+    case OP_PARITY: return Header->Size >= OpSize::i8Bit && Header->Size <= OpSize::i32Bit;
+    default: return false;
+    }
+  }
 
   // True if every byte of the vector is known to be 0 or 0xff: compare results and logic on them.
   bool IsByteMask(Ref Node, uint32_t Depth = 0) {
@@ -2802,6 +2955,7 @@ private:
     }
     RegCache.LastDefValid = 0;
     RegCache.ByteMasks = 0;
+    RegCache.Upper32Zero = 0;
     ClearVectorParts();
   }
 
@@ -2964,6 +3118,7 @@ private:
     RegCache.LastDef[Index] = nullptr;
     if (Index >= GPR0Index && Index <= GPR15Index) {
       AddrCache.InvalidateGPR(Index - GPR0Index);
+      RegCache.Upper32Zero &= ~(1U << (Index - GPR0Index));
     } else if (Index >= FPR0Index) {
       InvalidateVectorParts(Index);
       if (Index <= FPR15Index) {
@@ -3115,6 +3270,9 @@ private:
     RegCache.PrevDefIndex[GPR] = RegCache.LastDefIndex[GPR];
     RegCache.LastDef[GPR] = Value;
     RegCache.LastDefIndex[GPR] = RegCache.Index;
+    const bool UpperZero = IsValueUpper32Zero(Value);
+    RegCache.Upper32Zero = static_cast<uint16_t>((RegCache.Upper32Zero & ~(1U << GPR)) | (static_cast<uint32_t>(UpperZero) << GPR));
+    RegCache.Upper32ZeroSince[GPR] = DualListData.ListSize() / sizeof(OrderedNode);
     ++AddrCache.GPRVersion[GPR];
   }
 
@@ -3134,7 +3292,11 @@ private:
     RegCache.LastDef[Index] = Value;
     RegCache.LastDefIndex[Index] = RegCache.Index;
     if (Index >= GPR0Index && Index <= GPR15Index) {
-      AddrCache.InvalidateGPR(Index - GPR0Index);
+      const uint32_t GPR = Index - GPR0Index;
+      AddrCache.InvalidateGPR(GPR);
+      const bool UpperZero = IsValueUpper32Zero(Value);
+      RegCache.Upper32Zero = static_cast<uint16_t>((RegCache.Upper32Zero & ~(1U << GPR)) | (static_cast<uint32_t>(UpperZero) << GPR));
+      RegCache.Upper32ZeroSince[GPR] = DualListData.ListSize() / sizeof(OrderedNode);
     } else if (Index >= FPR0Index) {
       InvalidateVectorParts(Index);
       if (Index <= FPR15Index) {
