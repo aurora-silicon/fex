@@ -657,31 +657,36 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
     Res = _F80CmpValue(b);
   }
 
-  Ref HostFlag_CF = _Bfe(OpSize::i64Bit, 1, FCMP_FLAG_LT, Res);
-  Ref HostFlag_ZF = _Bfe(OpSize::i64Bit, 1, FCMP_FLAG_EQ, Res);
-  Ref HostFlag_Unordered = _Bfe(OpSize::i64Bit, 1, FCMP_FLAG_UNORDERED, Res);
-  HostFlag_CF = _Or(OpSize::i32Bit, HostFlag_CF, HostFlag_Unordered);
-  HostFlag_ZF = _Or(OpSize::i32Bit, HostFlag_ZF, HostFlag_Unordered);
+  Ref HostFlag_Unordered = _Bfe(OpSize::i32Bit, 1, FCMP_FLAG_UNORDERED, Res);
 
   if (WhichFlags == FCOMIFlags::FLAGS_X87) {
+    // EmitF80Cmp and OpHandlers<OP_F80CMP> already set LT and EQ on unordered,
+    // so the extracted bits directly yield C0, C2, and C3.
+    Ref HostFlag_CF = _Bfe(OpSize::i32Bit, 1, FCMP_FLAG_LT, Res);
+    Ref HostFlag_ZF = _Bfe(OpSize::i32Bit, 1, FCMP_FLAG_EQ, Res);
     SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(HostFlag_CF);
     SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(HostFlag_Unordered);
     SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(HostFlag_ZF);
   } else {
-    SetCFDirect(HostFlag_CF);
-    SetRFLAG<FEXCore::X86State::RFLAG_ZF_RAW_LOC>(HostFlag_ZF);
-
-    // Intel: OF, SF, and AF set to zero
-    // AMD:   no mention of OF, SF and AF but actual hardware seems to always zero
-    SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(Constant(0));
-    SetRFLAG<FEXCore::X86State::RFLAG_SF_RAW_LOC>(Constant(0));
+    // Res packs bits: [0]=CF, [1]=ZF, [2]=0 (SF), [3]=Unordered (PF), [63:4]=0.
+    // Inverting bit 0 matches the CFInverted ABI directly: [0]=!CF, [1]=ZF, [2]=0, [63]=0.
+    static_assert(FCMP_FLAG_LT == 0);
+    static_assert(FCMP_FLAG_EQ == 1);
+    static_assert(FCMP_FLAG_UNORDERED == 3);
+    HandleNZCVWrite();
+    Ref Inv = _Xor(OpSize::i32Bit, Res, _InlineConstant(1));
+    if (CTX->HostFeatures.SupportsFlagM) {
+      _RmifNZCV(Inv, 63, 0b1111 /* NZCV */);
+    } else {
+      SetNZCV(_Lshl(OpSize::i32Bit, Inv, Constant(29)));
+    }
+    CFInverted = true;
 
     if (APFLG()) {
       SetAPFLGBits(HostFlag_Unordered, Constant(0));
     } else {
       // PF is stored inverted, so invert from the host flag.
-      // TODO: This could perhaps be optimized?
       auto PF = _Xor(OpSize::i32Bit, HostFlag_Unordered, Constant(1));
       SetRFLAG<FEXCore::X86State::RFLAG_PF_RAW_LOC>(PF);
       SetRFLAG<FEXCore::X86State::RFLAG_AF_RAW_LOC>(Constant(0));
@@ -704,11 +709,9 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
 void OpDispatchBuilder::FTST(OpcodeArgs) {
   Ref Res = _F80StackTest(0);
 
-  Ref HostFlag_CF = _Bfe(OpSize::i64Bit, 1, FCMP_FLAG_LT, Res);
-  Ref HostFlag_ZF = _Bfe(OpSize::i64Bit, 1, FCMP_FLAG_EQ, Res);
-  Ref HostFlag_Unordered = _Bfe(OpSize::i64Bit, 1, FCMP_FLAG_UNORDERED, Res);
-  HostFlag_CF = _Or(OpSize::i32Bit, HostFlag_CF, HostFlag_Unordered);
-  HostFlag_ZF = _Or(OpSize::i32Bit, HostFlag_ZF, HostFlag_Unordered);
+  Ref HostFlag_CF = _Bfe(OpSize::i32Bit, 1, FCMP_FLAG_LT, Res);
+  Ref HostFlag_ZF = _Bfe(OpSize::i32Bit, 1, FCMP_FLAG_EQ, Res);
+  Ref HostFlag_Unordered = _Bfe(OpSize::i32Bit, 1, FCMP_FLAG_UNORDERED, Res);
 
   SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(HostFlag_CF);
   SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
@@ -920,49 +923,54 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
 
   if (ReducedPrecisionMode) {
     // 64-bit floats cannot represent x87 denormals or unsupported encodings.
-    // With NoSignBit = Value[62:0] and ExpMask = 0x7FF0_0000_0000_0000:
-    //   C0 = (NoSignBit >= ExpMask) | IsEmpty             (Inf, NaN, Empty)
-    //   C2 = ((NoSignBit - 1) < ExpMask) & NotEmpty       (Normal finite, Inf)
-    //   C3 = (NoSignBit == 0) | IsEmpty                   (Zero, Empty)
+    // With NoSignBit = Value[62:0] (non-negative in signed 64-bit) and ExpMask = 0x7FF0_0000_0000_0000:
+    //   Zero:   NoSignBit == 0              -> C3=1, C2=0, C0=0
+    //   Normal: 0 < NoSignBit < ExpMask     -> C3=0, C2=1, C0=0
+    //   Inf:    NoSignBit == ExpMask        -> C3=0, C2=1, C0=1
+    //   NaN:    NoSignBit > ExpMask         -> C3=0, C2=0, C0=1
+    SaveNZCV();
     constexpr uint64_t ExponentMask = 0x7FF0'0000'0000'0000ULL;
-    Ref ExpMaskConst = Constant(ExponentMask);
     Ref NoSignBit = _Bfe(OpSize::i64Bit, 63, 0, Value);
-    C0NoEmpty = Select01(OpSize::i64Bit, CondClass::UGE, NoSignBit, ExpMaskConst);
-    C3NoEmpty = Select01(OpSize::i64Bit, CondClass::EQ, NoSignBit, Constant(0));
-    Ref NoSignMinusOne = Sub(OpSize::i64Bit, NoSignBit, Constant(1));
-    C2IfValid = Select01(OpSize::i64Bit, CondClass::ULT, NoSignMinusOne, ExpMaskConst);
+    _SubNZCV(OpSize::i64Bit, NoSignBit, Constant(ExponentMask));
+    C0NoEmpty = _NZCVSelect01(CondClass::UGE);
+    // If NoSignBit <= ExpMask, compare against 0; otherwise (NaN) force N=1,Z=0,V=0 so EQ=0 and SGT=0.
+    _CondSubNZCV(OpSize::i64Bit, NoSignBit, _InlineConstant(0), CondClass::ULE, 0x8 /* Nzcv */);
+    C3NoEmpty = _NZCVSelect01(CondClass::EQ);
+    C2IfValid = _NZCVSelect01(CondClass::SGT);
   } else {
     // 80-bit extended precision:
     //   Zero | Denormal       <=> Exp == 0
-    //   Inf  | NaN            <=> Exp == 0x7FFF && JBit == 1
-    //   NaN                   <=> Exp == 0x7FFF && Mantissa > (1ULL << 63)
+    //   Inf  | NaN            <=> Exp == 0x7FFF && Mantissa >= (1ULL << 63)
+    //   NaN                   <=> Exp == 0x7FFF && Mantissa >  (1ULL << 63)
     //   Inf | Denorm | Normal <=> (Exp == 0 && Mantissa != 0) || (JBit && !NaN)
+    SaveNZCV();
     Ref Mantissa = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, a, 0);
     Ref JBit = _Bfe(OpSize::i64Bit, 1, 63, Mantissa);
-    Ref Exponent = _Bfe(OpSize::i64Bit, 15, 0, Value);
+    // Shifting Value[14:0] into bits [31:17] drops the sign bit and lets Exp == 0x7FFF
+    // be tested with a single shifted-immediate CMN (+0x20000 wraps to 0 iff Exp == 0x7FFF).
+    Ref ShiftedExp = _Lshl(OpSize::i32Bit, Value, Constant(17));
 
-    Ref IsExpZero = Select01(OpSize::i64Bit, CondClass::EQ, Exponent, Constant(0));
-    Ref IsExpMax = Select01(OpSize::i64Bit, CondClass::EQ, Exponent, Constant(0x7FFF));
-    Ref MantissaNonZero = Select01(OpSize::i64Bit, CondClass::NEQ, Mantissa, Constant(0));
-    Ref MantissaAboveJBit = Select01(OpSize::i64Bit, CondClass::UGT, Mantissa, Constant(1ULL << 63));
+    _SubNZCV(OpSize::i32Bit, ShiftedExp, _InlineConstant(0));
+    C3NoEmpty = _NZCVSelect01(CondClass::EQ);
+    // If Exp == 0, compare Mantissa with 0; else force Z=1 so C2PreNaN selects JBit.
+    // When Exp == 0 && Mantissa == 0, JBit is 0 so EQ selects 0; when Mantissa != 0, NEQ yields 0 + 1 = 1.
+    _CondSubNZCV(OpSize::i64Bit, Mantissa, _InlineConstant(0), CondClass::EQ, 0x4 /* nZcv */);
+    Ref C2PreNaN = _NZCVSelectIncrement(OpSize::i64Bit, CondClass::EQ, JBit, _InlineConstant(0));
 
-    Ref IsInfOrNaN = _And(OpSize::i64Bit, IsExpMax, JBit);
-    Ref IsNaN = _And(OpSize::i64Bit, IsExpMax, MantissaAboveJBit);
-    Ref IsDenormal = _And(OpSize::i64Bit, IsExpZero, MantissaNonZero);
-    Ref JBitNotNaN = _Andn(OpSize::i64Bit, JBit, IsNaN);
-
-    C0NoEmpty = IsInfOrNaN;
-    C2IfValid = _Or(OpSize::i64Bit, IsDenormal, JBitNotNaN);
-    C3NoEmpty = IsExpZero;
+    _AddNZCV(OpSize::i32Bit, ShiftedExp, Constant(0x20000));
+    // If Exp == 0x7FFF, compare Mantissa with (1ULL << 63); else force NZCV=0 (C=0,Z=0 -> UGE=0, ULE=1).
+    _CondSubNZCV(OpSize::i64Bit, Mantissa, Constant(1ULL << 63), CondClass::EQ, 0x0 /* nzcv */);
+    C0NoEmpty = _NZCVSelect01(CondClass::UGE);
+    C2IfValid = _NZCVSelect(OpSize::i64Bit, CondClass::ULE, C2PreNaN, _InlineConstant(0));
   }
 
   // Defer reading the stack valid tag until after the flag comparisons above so
-  // NotEmpty/IsEmpty do not stay live across peak GPR pressure.
+  // NotEmpty does not stay live across peak GPR pressure.
   Ref NotEmpty = _StackValidTag(0);
-  Ref IsEmpty = _Xor(OpSize::i64Bit, NotEmpty, Constant(1));
-  Ref C0 = _Or(OpSize::i64Bit, C0NoEmpty, IsEmpty);
-  Ref C2 = _And(OpSize::i64Bit, C2IfValid, NotEmpty);
-  Ref C3 = _Or(OpSize::i64Bit, C3NoEmpty, IsEmpty);
+  _TestNZ(OpSize::i32Bit, NotEmpty, _InlineConstant(1));
+  Ref C0 = _NZCVSelectIncrement(OpSize::i64Bit, CondClass::NEQ, C0NoEmpty, _InlineConstant(0));
+  Ref C2 = _NZCVSelect(OpSize::i64Bit, CondClass::NEQ, C2IfValid, _InlineConstant(0));
+  Ref C3 = _NZCVSelectIncrement(OpSize::i64Bit, CondClass::NEQ, C3NoEmpty, _InlineConstant(0));
 
   SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C0);
   SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);

@@ -459,7 +459,7 @@ TEST_CASE("x87 memory state stores flush virtual stack and cached C0-C3 before f
           }
           uint8_t FlagBit = 0;
           if (Offset == C0Offset) {
-            FlagBit = 1U << 0;
+            FlagBit = IROp->Size == FEXCore::IR::OpSize::i16Bit ? static_cast<uint8_t>((1U << 0) | (1U << 1)) : static_cast<uint8_t>(1U << 0);
           } else if (Offset == C1Offset) {
             FlagBit = 1U << 1;
           } else if (Offset == C2Offset) {

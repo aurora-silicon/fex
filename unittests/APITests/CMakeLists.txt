@@ -64,6 +64,7 @@ set(TESTS
   WinSyncPrimitives
   Wow64ExceptionDispatch
   WritePriorityMutex
+  X87CompareOpt
   X87Math)
 
 list(APPEND LIBS Common FEXCore FEXCore_Base JemallocLibs)
@@ -196,6 +197,7 @@ target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/So
 target_include_directories(WinSyncPrimitives PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(Wow64ExceptionDispatch PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(X87CompareOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(X87Math PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
@@ -220,6 +222,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(ShldShrdNzcv PRIVATE vixl::vixl)
   target_link_libraries(SwitchJumpTable PRIVATE vixl::vixl)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
+  target_link_libraries(X87CompareOpt PRIVATE vixl::vixl)
 endif()
 if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
@@ -242,6 +245,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(RepStringOps PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ShldShrdNzcv PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(SwitchJumpTable PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(X87CompareOpt PRIVATE VIXL_SIMULATOR=1)
 endif()
 
 add_custom_target(api_tests

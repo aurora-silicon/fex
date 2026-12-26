@@ -3249,6 +3249,11 @@ private:
   void Comiss(IR::OpSize ElementSize, Ref Src1, Ref Src2) {
     // First, set flags according to Arm FCMP.
     HandleNZCVWrite();
+    const auto* Src2Op = GetOpHeader(WrapNode(Src2));
+    if ((Src2Op->Op == OP_LOADNAMEDVECTORCONSTANT && Src2Op->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO) ||
+        (Src2Op->Op == OP_VECTORIMM && Src2Op->C<IROp_VectorImm>()->Immediate == 0)) {
+      Src2 = _InlineConstant(0);
+    }
     _FCmp(ElementSize, Src1, Src2);
     CFInverted = false;
     ComissFlags();
@@ -3299,31 +3304,25 @@ private:
     FloatCompareFlags = true;
   }
 
-  // Set x87 comparison flags based on the result set by Arm FCMP. Clobbers
-  // NZCV on flagm2 platforms.
+  // Set x87 comparison flags based on the result set by Arm FCMP:
+  //   == : N=0, Z=1, C=1, V=0 -> C0=0, C1=0, C2=0, C3=1
+  //   <  : N=1, Z=0, C=0, V=0 -> C0=1, C1=0, C2=0, C3=0
+  //   >  : N=0, Z=0, C=1, V=0 -> C0=0, C1=0, C2=0, C3=0
+  //   NaN: N=0, Z=0, C=1, V=1 -> C0=1, C1=0, C2=1, C3=1
   void ConvertNZCVToX87() {
     LOGMAN_THROW_A_FMT(NZCVDirty && CachedNZCV, "NZCV must be saved");
 
-    Ref V = _NZCVSelect01(CondForNZCVBit(FEXCore::X86State::RFLAG_OF_RAW_LOC, false));
+    // C2 = unordered (V == 1)
+    Ref C2 = _NZCVSelect01(CondClass::VS);
+    // C0 = less-than or unordered (N != V, i.e. LT / FLU)
+    Ref C0 = _NZCVSelect01(CondClass::FLU);
+    // C3 = equal or unordered: if EQ then 0 + 1 = 1 (EQ implies V == 0), else C2 (V)
+    Ref C3 = _NZCVSelectIncrement(OpSize::i32Bit, CondClass::NEQ, C2, _InlineConstant(0));
 
-    if (CTX->HostFeatures.SupportsFlagM2) {
-      // Convert to x86 flags, saves us from or'ing after.
-      _AXFlag(Invalid());
-    }
-
-    // CF is inverted after FCMP
-    Ref C = _NZCVSelect01(CondForNZCVBit(FEXCore::X86State::RFLAG_CF_RAW_LOC, true));
-    Ref Z = _NZCVSelect01(CondForNZCVBit(FEXCore::X86State::RFLAG_ZF_RAW_LOC, false));
-
-    if (!CTX->HostFeatures.SupportsFlagM2) {
-      C = _Or(OpSize::i32Bit, C, V);
-      Z = _Or(OpSize::i32Bit, Z, V);
-    }
-
-    SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C);
+    SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C0);
     SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
-    SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(V);
-    SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Z);
+    SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);
+    SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(C3);
   }
 
   // Helper to store a variable shift and calculate its flags for a variable
@@ -3817,6 +3816,14 @@ private:
   void FlushX87FlagCache(bool Invalidate) {
     uint8_t Dirty = X87FlagCache.DirtyMask;
     X87FlagCache.DirtyMask = 0;
+    static_assert(FEXCore::X86State::X87FLAG_C1_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 1);
+    static_assert((ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_C0_LOC) % 2) == 0);
+    if ((Dirty & 0b0011) == 0b0011 && (X87FlagCache.ConstZeroMask & 0b0010) != 0) {
+      // C0 is strictly 0/1 (upper byte 0) and C1 is known zero, so one 16-bit
+      // little-endian store writes C0 (low byte) and C1 = 0 (high byte).
+      _StoreContextGPR(OpSize::i16Bit, X87FlagCache.Value[0], ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_C0_LOC));
+      Dirty &= static_cast<uint8_t>(~0b0011);
+    }
     while (Dirty != 0) {
       const unsigned Idx = std::countr_zero(Dirty);
       Dirty &= static_cast<uint8_t>(Dirty - 1);

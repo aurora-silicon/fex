@@ -2269,9 +2269,19 @@ DEF_OP(FCmp) {
   const auto EmitSubSize = Op->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit;
 
   ARMEmitter::VRegister Scalar1 = GetVReg(Op->Scalar1);
-  ARMEmitter::VRegister Scalar2 = GetVReg(Op->Scalar2);
 
-  fcmp(EmitSubSize, Scalar1, Scalar2);
+  uint64_t Const {};
+  if (IsInlineConstant(Op->Scalar2, &Const)) {
+    LOGMAN_THROW_A_FMT(Const == 0, "FCmp only supports #0.0 inline constant");
+    if (Op->ElementSize == IR::OpSize::i64Bit) {
+      fcmp(Scalar1.D());
+    } else {
+      fcmp(Scalar1.S());
+    }
+  } else {
+    ARMEmitter::VRegister Scalar2 = GetVReg(Op->Scalar2);
+    fcmp(EmitSubSize, Scalar1, Scalar2);
+  }
 }
 
 } // namespace FEXCore::CPU

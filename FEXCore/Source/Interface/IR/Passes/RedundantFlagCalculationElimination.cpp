@@ -778,7 +778,7 @@ constexpr auto OpTraits = [] {
     }
   }
   for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER, OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_LOADMEM, OP_LOADMEMTSO, OP_VCASTFROMGPR,
-                  OP_VMOV, OP_VFADDV, OP_VAND, OP_VANDN, OP_VOR, OP_VXOR, OP_VINSELEMENT}) {
+                  OP_VMOV, OP_VFADDV, OP_VAND, OP_VANDN, OP_VOR, OP_VXOR, OP_VINSELEMENT, OP_FCMP}) {
     Ret[Op] |= TRAIT_ZERO_ABOVE;
   }
   for (auto Op : {OP_VSTOFVECTORINSERT, OP_VSTOFGPRINSERT, OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT,
@@ -939,6 +939,7 @@ constexpr auto OpKinds = [] {
 
   Are({OP_BFI, OP_BFXIL, OP_AND}, KIND_PARTIAL_REG);
   Are({OP_MUL, OP_UMUL, OP_SMULL, OP_UMULL}, KIND_INT_MUL);
+  Are({OP_FCMP}, KIND_SCALAR_ZERO_INSERT | KIND_SCALAR_INSERT);
 
   for (auto Op : {OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_VINSELEMENT, OP_VSTOFGPRINSERT, OP_VSTOFVECTORINSERT,
                   OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT, OP_VFDIVSCALARINSERT, OP_VFSQRTSCALARINSERT,
@@ -5416,8 +5417,44 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         }
 
         if constexpr (!kDryRun && !kSolve) {
-          if (!Eliminated && IROp->Op == OP_NZCVSELECT) {
-            const auto* Sel = IROp->C<IR::IROp_NZCVSelect>();
+          // Strip redundant masking before TestNZ/TestZ: ((x & M2) & M) == (x & M) when (M2 & M) == M.
+          if (!Eliminated && (IROp->Op == OP_TESTNZ || IROp->Op == OP_TESTZ) && (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
+            const uint64_t TestMask = IROp->Size == OpSize::i32Bit ? 0xFFFFFFFFULL : ~0ULL;
+            uint64_t M {};
+            bool HasM = false;
+            const auto* RhsH = CurrentIR.GetOp<IR::IROp_Header>(IROp->Args[1]);
+            if (RhsH->Op == OP_INLINECONSTANT) {
+              M = RhsH->C<IR::IROp_InlineConstant>()->Constant & TestMask;
+              HasM = true;
+            } else if (RhsH->Op == OP_CONSTANT) {
+              M = RhsH->C<IR::IROp_Constant>()->Constant & TestMask;
+              HasM = true;
+            }
+            if (HasM && M != 0) {
+              Ref LhsNode = CurrentIR.GetNode(IROp->Args[0]);
+              const auto* LhsH = CurrentIR.GetOp<IR::IROp_Header>(LhsNode);
+              if (LhsH->Op == OP_AND && LhsH->Size == IROp->Size) {
+                const auto* AndRhsH = CurrentIR.GetOp<IR::IROp_Header>(LhsH->Args[1]);
+                uint64_t M2 {};
+                bool HasM2 = false;
+                if (AndRhsH->Op == OP_INLINECONSTANT) {
+                  M2 = AndRhsH->C<IR::IROp_InlineConstant>()->Constant & TestMask;
+                  HasM2 = true;
+                } else if (AndRhsH->Op == OP_CONSTANT) {
+                  M2 = AndRhsH->C<IR::IROp_Constant>()->Constant & TestMask;
+                  HasM2 = true;
+                }
+                const auto* AndLhsH = CurrentIR.GetOp<IR::IROp_Header>(LhsH->Args[0]);
+                if (HasM2 && (M2 & M) == M && AndLhsH->Op != OP_INLINECONSTANT && AndLhsH->Op != OP_INLINEENTRYPOINTOFFSET) {
+                  IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(LhsH->Args[0]));
+                }
+              }
+            }
+          }
+
+          if (!Eliminated && (IROp->Op == OP_NZCVSELECT || IROp->Op == OP_NZCVSELECTINCREMENT)) {
+            const bool IsIncrement = IROp->Op == OP_NZCVSELECTINCREMENT;
+            const CondClass SelCond = IsIncrement ? IROp->C<IR::IROp_NZCVSelectIncrement>()->Cond : IROp->C<IR::IROp_NZCVSelect>()->Cond;
             auto IsGPRWrap = [&](OrderedNodeWrapper W) -> bool {
               const auto Op = CurrentIR.GetOp<IR::IROp_Header>(W)->Op;
               return Op != OP_INLINECONSTANT && Op != OP_INLINEENTRYPOINTOFFSET;
@@ -5436,11 +5473,11 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
             };
 
             // 1) Dead-flag RmifNZCV(Src, Rotate, Mask) + NZCVSelect(UGE/ULT, 1/0, 0/1) -> And(Src, 1) or Bfe(1, Bit, Src).
-            if ((Sel->Cond == CondClass::UGE || Sel->Cond == CondClass::ULT) &&
+            if (!IsIncrement && (SelCond == CondClass::UGE || SelCond == CondClass::ULT) &&
                 (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
               uint64_t C0 {}, C1 {};
               if (TryInlineOrConst(IROp->Args[0], C0) && TryInlineOrConst(IROp->Args[1], C1) &&
-                  ((Sel->Cond == CondClass::UGE && C0 == 1 && C1 == 0) || (Sel->Cond == CondClass::ULT && C0 == 0 && C1 == 1))) {
+                  ((SelCond == CondClass::UGE && C0 == 1 && C1 == 0) || (SelCond == CondClass::ULT && C0 == 0 && C1 == 1))) {
                 auto Walk = CodeNode->Header.Previous;
                 for (uint32_t Steps = 0; Steps < 8 && !Walk.IsInvalid(); ++Steps) {
                   Ref WNode = CurrentIR.GetNode(Walk);
@@ -5477,9 +5514,9 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
               }
             }
 
-            // 2) Known-non-zero self-test TestNZ/TestZ(Src, Src) + NZCVSelect(EQ/NEQ, TrueVal, FalseVal) -> Chosen.
-            // Eliminates the redundant tst + csel on BSR/BSF of (x | non_zero_const) and unlocks FindMSB^63 -> CLZ.
-            if (!Eliminated && (Sel->Cond == CondClass::EQ || Sel->Cond == CondClass::NEQ) &&
+            // 2) Known-constant or known-non-zero self-test TestNZ/TestZ + NZCVSelect/NZCVSelectIncrement(EQ/NEQ).
+            // Eliminates redundant tst + csel on BSR/BSF of (x | non_zero_const) and constant-tag FXAM checks.
+            if (!Eliminated && (SelCond == CondClass::EQ || SelCond == CondClass::NEQ) &&
                 (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit)) {
               auto IsKnownNonZero = [&](OrderedNodeWrapper Wrap, uint32_t TestBits) -> bool {
                 const uint64_t TestMask = TestBits >= 64 ? ~0ULL : ((1ULL << TestBits) - 1);
@@ -5544,28 +5581,63 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
                 const auto* WH = CurrentIR.GetOp<IR::IROp_Header>(WNode);
                 const IROps WOp = WH->Op;
                 if (WOp == OP_TESTNZ || WOp == OP_TESTZ) {
-                  if (WH->Args[0] == WH->Args[1] && WH->Size >= OpSize::i8Bit && WH->Size <= OpSize::i64Bit &&
-                      IsGPRWrap(WH->Args[0]) && IsKnownNonZero(WH->Args[0], IR::OpSizeAsBits(WH->Size))) {
-                    const OrderedNodeWrapper ChosenWrap = (Sel->Cond == CondClass::EQ) ? IROp->Args[1] : IROp->Args[0];
-                    if (IsGPRWrap(ChosenWrap)) {
-                      Ref ChosenNode = CurrentIR.GetNode(ChosenWrap);
-                      const auto* ChosenH = CurrentIR.GetOp<IR::IROp_Header>(ChosenNode);
-                      const bool WidthSafe =
-                        ChosenH->Size == IROp->Size ||
-                        (IROp->Size == OpSize::i64Bit &&
-                         (ChosenH->Op == OP_FINDMSB || ChosenH->Op == OP_FINDLSB || ChosenH->Op == OP_COUNTLEADINGZEROES ||
-                          ChosenH->Op == OP_FINDTRAILINGZEROES));
-                      if (WidthSafe) {
-                        IREmit->ReplaceUsesWithAfter(CodeNode, ChosenNode, CurrentIR.at(CodeNode));
-                        RemoveNode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp);
-                        Eliminated = true;
+                  if (WH->Size >= OpSize::i8Bit && WH->Size <= OpSize::i64Bit) {
+                    const uint32_t TestBits = IR::OpSizeAsBits(WH->Size);
+                    const uint64_t TestMask = TestBits >= 64 ? ~0ULL : ((1ULL << TestBits) - 1);
+                    bool KnownZ = false;
+                    bool ZVal = false;
+                    uint64_t A {}, B {};
+                    if (TryInlineOrConst(WH->Args[0], A) && TryInlineOrConst(WH->Args[1], B)) {
+                      KnownZ = true;
+                      ZVal = ((A & B) & TestMask) == 0;
+                    } else if (!IsIncrement && WH->Args[0] == WH->Args[1] && IsGPRWrap(WH->Args[0]) && IsKnownNonZero(WH->Args[0], TestBits)) {
+                      KnownZ = true;
+                      ZVal = false;
+                    }
+                    if (KnownZ) {
+                      const bool CondTrue = (SelCond == CondClass::EQ) ? ZVal : !ZVal;
+                      if (CondTrue || !IsIncrement) {
+                        const OrderedNodeWrapper ChosenWrap = CondTrue ? IROp->Args[0] : IROp->Args[1];
+                        if (IsGPRWrap(ChosenWrap)) {
+                          Ref ChosenNode = CurrentIR.GetNode(ChosenWrap);
+                          const auto* ChosenH = CurrentIR.GetOp<IR::IROp_Header>(ChosenNode);
+                          const bool WidthSafe =
+                            ChosenH->Size == IROp->Size ||
+                            (IROp->Size == OpSize::i64Bit && (ChosenH->Op == OP_FINDMSB || ChosenH->Op == OP_FINDLSB ||
+                                                              ChosenH->Op == OP_COUNTLEADINGZEROES || ChosenH->Op == OP_FINDTRAILINGZEROES));
+                          if (WidthSafe) {
+                            IREmit->ReplaceUsesWithAfter(CodeNode, ChosenNode, CurrentIR.at(CodeNode));
+                            RemoveNode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp);
+                            Eliminated = true;
+                          }
+                        } else {
+                          uint64_t ConstVal {};
+                          if (TryInlineOrConst(ChosenWrap, ConstVal)) {
+                            const uint64_t ResVal = (IROp->Size == OpSize::i32Bit) ? static_cast<uint32_t>(ConstVal) : ConstVal;
+                            IREmit->SetWriteCursorBefore(CodeNode);
+                            Ref NewNode = IREmit->_Constant(ResVal);
+                            IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+                            RemoveNode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp);
+                            Eliminated = true;
+                          }
+                        }
+                      } else {
+                        uint64_t ConstVal {};
+                        if (TryInlineOrConst(IROp->Args[1], ConstVal)) {
+                          const uint64_t ResVal = (IROp->Size == OpSize::i32Bit) ? static_cast<uint32_t>(ConstVal + 1) : (ConstVal + 1);
+                          IREmit->SetWriteCursorBefore(CodeNode);
+                          Ref NewNode = IREmit->_Constant(ResVal);
+                          IREmit->ReplaceUsesWithAfter(CodeNode, NewNode, CurrentIR.at(CodeNode));
+                          RemoveNode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp);
+                          Eliminated = true;
+                        }
                       }
                     }
                   }
                   break;
                 }
-                if (WOp == OP_INLINECONSTANT || WOp == OP_CONSTANT || WOp == OP_LOADREGISTER || WOp == OP_STOREPF ||
-                    WOp == OP_STOREAF || WOp == OP_STOREAPFLG || WOp == OP_GUESTOPCODE) {
+                if (WOp == OP_INLINECONSTANT || WOp == OP_CONSTANT || WOp == OP_LOADREGISTER || WOp == OP_STOREPF || WOp == OP_STOREAF ||
+                    WOp == OP_STOREAPFLG || WOp == OP_GUESTOPCODE || WOp == OP_NZCVSELECT || WOp == OP_NZCVSELECTINCREMENT) {
                   Walk = WNode->Header.Previous;
                   continue;
                 }
@@ -6475,6 +6547,7 @@ bool DeadFlagCalculationEliminination::SolveZeroAboveAcrossBlocks(IRListView& Cu
           Add(Kind::Max, 0, IR::OpSizeAsBits(IROp->ElementSize), Upper, Upper);
         }
         break;
+      case OP_FCMP: HasInsert = true; break;
       // Doesn't preserve the registers.
       default: Add(Kind::UnknownAll, 0, 0); break;
       }
@@ -6815,6 +6888,19 @@ bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
           (Op == OP_VXOR && IROp->Args[0] == IROp->Args[1]) ? 0 : std::max(GetZeroAbove(IROp->Args[0]), GetZeroAbove(IROp->Args[1]));
         if (Bits < 128) {
           SetZeroAbove(CodeNode, Bits);
+        }
+        continue;
+      }
+
+      if (Op == OP_FCMP) {
+        const auto* CmpOp = IROp->C<IROp_FCmp>();
+        if (CmpOp->ElementSize == OpSize::i32Bit || CmpOp->ElementSize == OpSize::i64Bit) {
+          Ref Scalar2Node = CurrentIR.GetNode(CmpOp->Scalar2);
+          if (CurrentIR.GetOp<IROp_Header>(Scalar2Node)->Op != OP_INLINECONSTANT && GetZeroAbove(CmpOp->Scalar2) == 0) {
+            IREmit->SetWriteCursorBefore(CodeNode);
+            IREmit->ReplaceNodeArgument(CodeNode, IROp_FCmp::Scalar2_Index, IREmit->_InlineConstant(0));
+            CleanupDeadLoadOrZero(Scalar2Node);
+          }
         }
         continue;
       }
