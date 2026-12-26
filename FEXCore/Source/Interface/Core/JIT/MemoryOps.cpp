@@ -2062,6 +2062,15 @@ DEF_OP(VLoadVectorElement) {
 
   if (Is256Bit) {
     LOGMAN_MSG_A_FMT("Unsupported 256-bit VLoadVectorElement");
+  } else if (Dst != DstSrc && ElementSize == IR::OpSize::i64Bit) {
+    // Load into VTMP1 before writing Dst so a faulting load preserves architectural Dst.
+    if (Op->Index == 0) {
+      ld1r<ARMEmitter::SubRegSize::i64Bit>(VTMP1.Q(), MemReg);
+      zip2(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VTMP1.Q(), DstSrc.Q());
+    } else {
+      ldr(VTMP1.D(), MemReg);
+      zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), DstSrc.Q(), VTMP1.Q());
+    }
   } else {
     if (Dst != DstSrc && ElementSize != IR::OpSize::i128Bit) {
       mov(Dst.Q(), DstSrc.Q());

@@ -50,28 +50,26 @@
       ]
     },
     "aeskeygenassist xmm0, xmm1, 0": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "0x66 0x0f 0x3a 0xdf"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3136]",
-        "movi v3.2d, #0x0",
-        "mov v16.16b, v17.16b",
-        "aese v16.16b, v3.16b",
+        "movi v16.2d, #0x0",
+        "aese v16.16b, v17.16b",
         "tbl v16.16b, {v16.16b}, v2.16b"
       ]
     },
     "aeskeygenassist xmm0, xmm1, 0xFF": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "0x66 0x0f 0x3a 0xdf"
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3136]",
-        "movi v3.2d, #0x0",
-        "mov v16.16b, v17.16b",
-        "aese v16.16b, v3.16b",
+        "movi v16.2d, #0x0",
+        "aese v16.16b, v17.16b",
         "tbl v16.16b, {v16.16b}, v2.16b",
         "mov x0, #0xff00000000",
         "dup v1.2d, x0",

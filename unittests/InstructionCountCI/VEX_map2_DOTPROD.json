@@ -37,7 +37,7 @@
     },
     "vpdpbusd ymm0, ymm1, ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "Map 2 0b01 0x50 256-bit",
         "vpdpbusd ymm0, ymm1, ymm2",
@@ -50,10 +50,8 @@
         "mov z2.b, #-128",
         "eor z2.d, z17.d, z2.d",
         "mov z3.b, #64",
-        "mov z4.d, z16.d",
-        "sdot z4.s, z18.b, z3.b",
-        "sdot z4.s, z18.b, z3.b",
-        "mov z16.d, z4.d",
+        "sdot z16.s, z18.b, z3.b",
+        "sdot z16.s, z18.b, z3.b",
         "sdot z16.s, z2.b, z18.b"
       ]
     },

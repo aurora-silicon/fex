@@ -228,8 +228,8 @@
         "Map 1 0b00 0x12 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
-        "ld1 {v16.d}[0], [x4]",
+        "ld1r {v0.2d}, [x4]",
+        "zip2 v16.2d, v0.2d, v17.2d",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -240,8 +240,8 @@
         "Map 1 0b01 0x12 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
-        "ld1 {v16.d}[0], [x4]",
+        "ld1r {v0.2d}, [x4]",
+        "zip2 v16.2d, v0.2d, v17.2d",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -411,8 +411,8 @@
         "Map 1 0b00 0x16 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
-        "ld1 {v16.d}[1], [x4]",
+        "ldr d0, [x4]",
+        "zip1 v16.2d, v17.2d, v0.2d",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -422,8 +422,8 @@
         "Map 1 0b01 0x16 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v16.16b, v17.16b",
-        "ld1 {v16.d}[1], [x4]",
+        "ldr d0, [x4]",
+        "zip1 v16.2d, v17.2d, v0.2d",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -2076,28 +2076,26 @@
       ]
     },
     "vcmpsd xmm0, xmm1, xmm2, 0x05": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 1 0b11 0xC2 128-bit"
       ],
       "ExpectedArm64ASM": [
         "fcmgt d2, d18, d17",
-        "mvn v2.16b, v2.16b",
-        "mov v16.16b, v17.16b",
-        "mov v16.d[0], v2.d[0]",
+        "mvn v16.16b, v2.16b",
+        "mov v16.d[1], v17.d[1]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vcmpsd xmm0, xmm1, xmm2, 0x06": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 1 0b11 0xC2 128-bit"
       ],
       "ExpectedArm64ASM": [
         "fcmge d2, d18, d17",
-        "mvn v2.16b, v2.16b",
-        "mov v16.16b, v17.16b",
-        "mov v16.d[0], v2.d[0]",
+        "mvn v16.16b, v2.16b",
+        "mov v16.d[1], v17.d[1]",
         "stp xzr, xzr, [x28, #192]"
       ]
     },

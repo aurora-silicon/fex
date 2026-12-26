@@ -40,10 +40,10 @@
         "Map 3 0b01 0x00 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q16, [x28, #208]",
-        "dup v2.2d, v17.d[0]",
-        "ext v16.16b, v16.16b, v17.16b, #8",
-        "str q2, [x28, #192]"
+        "ldr q2, [x28, #208]",
+        "dup v3.2d, v17.d[0]",
+        "ext v16.16b, v2.16b, v17.16b, #8",
+        "str q3, [x28, #192]"
       ]
     },
     "vpermq ymm0, ymm1, 4": {
@@ -141,16 +141,15 @@
       ]
     },
     "vpermq ymm0, ymm1, 12": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 3 0b01 0x00 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #208]",
-        "dup v3.2d, v17.d[0]",
-        "mov v16.16b, v17.16b",
-        "mov v16.d[1], v2.d[1]",
-        "str q3, [x28, #192]"
+        "ldr q16, [x28, #208]",
+        "dup v2.2d, v17.d[0]",
+        "mov v16.d[0], v17.d[0]",
+        "str q2, [x28, #192]"
       ]
     },
     "vpermq ymm0, ymm1, 13": {
@@ -1860,8 +1859,8 @@
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #208]",
         "ext v16.16b, v18.16b, v17.16b, #1",
-        "ext v3.16b, v3.16b, v2.16b, #1",
-        "str q3, [x28, #192]"
+        "ext v2.16b, v3.16b, v2.16b, #1",
+        "str q2, [x28, #192]"
       ]
     },
     "vpalignr ymm0, ymm1, ymm2, 15": {
@@ -1872,8 +1871,8 @@
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #208]",
         "ext v16.16b, v18.16b, v17.16b, #15",
-        "ext v3.16b, v3.16b, v2.16b, #15",
-        "str q3, [x28, #192]"
+        "ext v2.16b, v3.16b, v2.16b, #15",
+        "str q2, [x28, #192]"
       ]
     },
     "vpalignr ymm0, ymm1, ymm2, 16": {
@@ -3475,30 +3474,28 @@
       ]
     },
     "vaeskeygenassist xmm0, xmm1, 0": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 3 0b01 0xdf 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "ldr q3, [x28, #3136]",
-        "mov v16.16b, v17.16b",
-        "aese v16.16b, v2.16b",
-        "tbl v16.16b, {v16.16b}, v3.16b",
+        "movi v16.2d, #0x0",
+        "ldr q2, [x28, #3136]",
+        "aese v16.16b, v17.16b",
+        "tbl v16.16b, {v16.16b}, v2.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "vaeskeygenassist xmm0, xmm1, 0xFF": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 3 0b01 0xdf 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "movi v2.2d, #0x0",
-        "ldr q3, [x28, #3136]",
-        "mov v16.16b, v17.16b",
-        "aese v16.16b, v2.16b",
-        "tbl v16.16b, {v16.16b}, v3.16b",
+        "movi v16.2d, #0x0",
+        "ldr q2, [x28, #3136]",
+        "aese v16.16b, v17.16b",
+        "tbl v16.16b, {v16.16b}, v2.16b",
         "mov x0, #0xff00000000",
         "dup v1.2d, x0",
         "eor v16.16b, v16.16b, v1.16b",

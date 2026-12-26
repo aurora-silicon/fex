@@ -107,15 +107,14 @@
       ]
     },
     "dpps xmm0, xmm1, 11110111b": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
       "ExpectedArm64ASM": [
         "fmul v2.4s, v16.4s, v17.4s",
         "faddv s2, p6, z2.s",
-        "dup v2.4s, v2.s[0]",
-        "mov v16.16b, v2.16b",
+        "dup v16.4s, v2.s[0]",
         "mov v16.s[3], wzr"
       ]
     },
@@ -127,8 +126,8 @@
       "ExpectedArm64ASM": [
         "fmul v2.4s, v16.4s, v17.4s",
         "faddv s2, p6, z2.s",
-        "movi v16.2d, #0x0",
-        "ext v16.16b, v16.16b, v2.16b, #4"
+        "movi v3.2d, #0x0",
+        "ext v16.16b, v3.16b, v2.16b, #4"
       ]
     },
     "dpps xmm0, xmm1, 11111001b": {
@@ -157,15 +156,14 @@
       ]
     },
     "dpps xmm0, xmm1, 11111011b": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
       "ExpectedArm64ASM": [
         "fmul v2.4s, v16.4s, v17.4s",
         "faddv s2, p6, z2.s",
-        "dup v2.4s, v2.s[0]",
-        "mov v16.16b, v2.16b",
+        "dup v16.4s, v2.s[0]",
         "mov v16.s[2], wzr"
       ]
     },
@@ -183,28 +181,26 @@
       ]
     },
     "dpps xmm0, xmm1, 11111101b": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
       "ExpectedArm64ASM": [
         "fmul v2.4s, v16.4s, v17.4s",
         "faddv s2, p6, z2.s",
-        "dup v2.4s, v2.s[0]",
-        "mov v16.16b, v2.16b",
+        "dup v16.4s, v2.s[0]",
         "mov v16.s[1], wzr"
       ]
     },
     "dpps xmm0, xmm1, 11111110b": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "0x66 0x0f 0x3a 0x40"
       ],
       "ExpectedArm64ASM": [
         "fmul v2.4s, v16.4s, v17.4s",
         "faddv s2, p6, z2.s",
-        "dup v2.4s, v2.s[0]",
-        "mov v16.16b, v2.16b",
+        "dup v16.4s, v2.s[0]",
         "mov v16.s[0], wzr"
       ]
     },

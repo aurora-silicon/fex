@@ -1717,3 +1717,132 @@ TEST_CASE("ConstrainedRAPass - clobbered fs_cached or gs_cached spills instead o
     RunWithClobber([&](IREmitter& E, Ref Val) { E._Thunk(Val, FEXCore::IR::SHA256Sum {}); }, true, true);
   }
 }
+
+TEST_CASE("RegisterAllocationPass: tied coalescing chain safety and multi-candidate preference", "[RegisterAllocationPass]") {
+  const auto RunSingleBlock = [](auto&& Build) -> IRSnapshot {
+    FEXCore::Utils::PooledAllocatorMalloc Alloc;
+    IREmitter E(Alloc, false);
+    E.ReownOrClaimBuffer();
+    auto Header = E._IRHeader(E.Invalid(), 0x10000, 0, 1, 0, 0);
+    OrderedNode* Block = E.CreateCodeNode(true, 0);
+    Header.first->Blocks = E.WrapNode(Block);
+    E.SetCurrentCodeBlock(Block);
+    Build(E);
+    E._ExitFunction(OpSize::i64Bit, E._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, E.Invalid(), E.Invalid());
+
+    auto PassOwner = CreateRegisterAllocationPass(nullptr);
+    auto* Pass = static_cast<RegisterAllocationPass*>(PassOwner.get());
+    ConfigureRA(Pass, 8, 8, 4);
+    Pass->Run(&E);
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    auto Validator = Validation::CreateIRValidation();
+    Validator->Run(&E);
+#endif
+    return CaptureSnapshot(E.ViewIR());
+  };
+
+  SECTION("InlineConstant does not break ChainedPreferences across tied ops") {
+    const auto FixedDst = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    const auto Snap = RunSingleBlock([&](IREmitter& E) {
+      Ref A = E._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref B = E._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      Ref Prod = E._VFAdd(OpSize::i128Bit, OpSize::i32Bit, A, B);
+      Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Val = E._Add(OpSize::i64Bit, Base, E._InlineConstant(4));
+      Ref Ins = E._VInsGPR(OpSize::i128Bit, OpSize::i64Bit, 1, Prod, Val);
+      Ref St = E._StoreRegister(Ins, OpSize::i128Bit);
+      St->Reg = FixedDst;
+    });
+
+    bool FoundVFAdd = false;
+    bool FoundVIns = false;
+    for (const auto& Op : Snap.Blocks[0].Ops) {
+      if (Op.Op == OP_VFADD) {
+        FoundVFAdd = true;
+        CHECK(Op.Reg == FixedDst);
+      } else if (Op.Op == OP_VINSGPR) {
+        FoundVIns = true;
+        CHECK(Op.Reg == FixedDst);
+      }
+    }
+    CHECK(FoundVFAdd);
+    CHECK(FoundVIns);
+  }
+
+  SECTION("Single LoadMem coalesces with chained guest dest without hoisting earlier ops across it") {
+    const auto FixedDst = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    const auto Snap = RunSingleBlock([&](IREmitter& E) {
+      Ref Addr = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Early = E._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref Mem = E._LoadMem(RegClass::FPR, OpSize::i128Bit, Addr, E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      Ref Res = E._VInsElement(OpSize::i128Bit, OpSize::i32Bit, 1, 0, Mem, Early);
+      Ref St = E._StoreRegister(Res, OpSize::i128Bit);
+      St->Reg = FixedDst;
+    });
+
+    bool FoundLoadMem = false;
+    for (const auto& Op : Snap.Blocks[0].Ops) {
+      if (Op.Op == OP_LOADMEM) {
+        FoundLoadMem = true;
+        CHECK(Op.Reg == FixedDst);
+      }
+    }
+    CHECK(FoundLoadMem);
+  }
+
+  SECTION("Earlier op before faulting LoadMem does not coalesce into guest dest") {
+    const auto FixedDst = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    const auto Snap = RunSingleBlock([&](IREmitter& E) {
+      Ref Addr = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref A = E._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref B = E._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      Ref Early = E._VFAdd(OpSize::i128Bit, OpSize::i32Bit, A, B);
+      Ref Mem = E._LoadMem(RegClass::FPR, OpSize::i128Bit, Addr, E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      Ref Res = E._VInsElement(OpSize::i128Bit, OpSize::i32Bit, 1, 0, Early, Mem);
+      Ref St = E._StoreRegister(Res, OpSize::i128Bit);
+      St->Reg = FixedDst;
+    });
+
+    bool FoundVFAdd = false;
+    bool FoundVIns = false;
+    for (const auto& Op : Snap.Blocks[0].Ops) {
+      if (Op.Op == OP_VFADD) {
+        FoundVFAdd = true;
+        // Must NOT clobber FixedDst before the potentially faulting LoadMem.
+        CHECK(Op.Reg != FixedDst);
+      } else if (Op.Op == OP_VINSELEMENT) {
+        FoundVIns = true;
+        CHECK(Op.Reg == FixedDst);
+      }
+    }
+    CHECK(FoundVFAdd);
+    CHECK(FoundVIns);
+  }
+
+  SECTION("VBSL multi-candidate coalescing prefers latest producer among operands") {
+    const auto FixedDst = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    const auto Snap = RunSingleBlock([&](IREmitter& E) {
+      Ref A = E._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref B = E._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      Ref Mask = E._LoadRegister(3, RegClass::FPR, OpSize::i128Bit);
+      Ref ProdFalse = E._VFAdd(OpSize::i128Bit, OpSize::i32Bit, A, B);
+      Ref Bsl = E._VBSL(OpSize::i128Bit, Mask, B, ProdFalse);
+      Ref St = E._StoreRegister(Bsl, OpSize::i128Bit);
+      St->Reg = FixedDst;
+    });
+
+    bool FoundVFAdd = false;
+    bool FoundVBSL = false;
+    for (const auto& Op : Snap.Blocks[0].Ops) {
+      if (Op.Op == OP_VFADD) {
+        FoundVFAdd = true;
+        CHECK(Op.Reg == FixedDst);
+      } else if (Op.Op == OP_VBSL) {
+        FoundVBSL = true;
+        CHECK(Op.Reg == FixedDst);
+      }
+    }
+    CHECK(FoundVFAdd);
+    CHECK(FoundVBSL);
+  }
+}
