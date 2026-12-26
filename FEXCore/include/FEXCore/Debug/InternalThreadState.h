@@ -142,7 +142,9 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   // code invalidation so remapped/reprotected targets are re-evaluated.
   uint64_t LastUncacheableNativeEC {};
   // Additional ARM64EC fast-leaf pointers placed after InterruptFaultPage so
-  // BaseFrameState -> InterruptFaultPage offset stays 3776 bytes.
+  // BaseFrameState -> InterruptFaultPage offset stays 3776 bytes. Keep
+  // FastLeafTlsSetValue and DirectCallECLeaf0/1ArgDirect at their original offsets
+  // and append newer TEB/TLS leaf stub pointers below them.
   uint64_t FastLeafTlsSetValue {};
   uint64_t DirectCallECLeaf0ArgDirect {};
   uint64_t DirectCallECLeaf1ArgDirect {};
@@ -152,6 +154,14 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   uint64_t DirectCallECLeafSafeDirect {};
   uint64_t DirectCallECLeafWriteX0Direct {};
   uint64_t DirectCallECLeafWriteX1Direct {};
+  uint64_t FastLeafTlsGetValue {};
+  uint64_t FastLeafGetCurrentThreadId {};
+  uint64_t FastLeafGetCurrentProcessId {};
+  uint64_t FastLeafGetLastError {};
+  uint64_t FastLeafSetLastError {};
+  uint64_t FastLeafGetCurrentThread {};
+  uint64_t FastLeafGetCurrentProcess {};
+  uint64_t FastLeafGetProcessHeap {};
 #endif
 
   // Shared BMI2 PDEP/PEXT dispatcher helpers for non-SVE_BitPerm hosts (placed after

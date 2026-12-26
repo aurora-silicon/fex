@@ -1997,9 +1997,31 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
     offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECReturn) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   constexpr size_t FastLeafTlsSetValueOffset =
     offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsSetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafTlsGetValueOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsGetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafGetCurrentThreadIdOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentThreadId) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafGetCurrentProcessIdOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentProcessId) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafGetLastErrorOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafGetLastError) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafSetLastErrorOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafSetLastError) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafGetCurrentThreadOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentThread) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafGetCurrentProcessOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentProcess) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+  constexpr size_t FastLeafGetProcessHeapOffset =
+    offsetof(FEXCore::Core::InternalThreadState, FastLeafGetProcessHeap) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   static_assert(ExitECReturnOffset % 8 == 0 && ExitECReturnOffset <= 32760, "ExitFunctionECReturn offset must fit scaled ldr immediate");
-  static_assert(FastLeafTlsSetValueOffset % 8 == 0 && FastLeafTlsSetValueOffset <= 32760, "FastLeafTlsSetValue offset must fit scaled ldr "
-                                                                                          "immediate");
+  static_assert(FastLeafTlsSetValueOffset % 8 == 0 && FastLeafTlsSetValueOffset <= 32760 && FastLeafTlsGetValueOffset % 8 == 0 &&
+                  FastLeafTlsGetValueOffset <= 32760 && FastLeafGetCurrentThreadIdOffset % 8 == 0 &&
+                  FastLeafGetCurrentThreadIdOffset <= 32760 && FastLeafGetCurrentProcessIdOffset % 8 == 0 &&
+                  FastLeafGetCurrentProcessIdOffset <= 32760 && FastLeafGetLastErrorOffset % 8 == 0 && FastLeafGetLastErrorOffset <= 32760 &&
+                  FastLeafSetLastErrorOffset % 8 == 0 && FastLeafSetLastErrorOffset <= 32760 && FastLeafGetCurrentThreadOffset % 8 == 0 &&
+                  FastLeafGetCurrentThreadOffset <= 32760 && FastLeafGetCurrentProcessOffset % 8 == 0 &&
+                  FastLeafGetCurrentProcessOffset <= 32760 && FastLeafGetProcessHeapOffset % 8 == 0 && FastLeafGetProcessHeapOffset <= 32760,
+                "FastLeaf TEB/TLS offsets must fit scaled ldr immediate");
   constexpr size_t ExitECFusedBaseOffset =
     offsetof(FEXCore::Core::InternalThreadState, ExitFunctionECFused) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
   static_assert(ExitECFusedBaseOffset % 8 == 0 && (ExitECFusedBaseOffset + (FEXCore::ARM64EC_FUSED_ENTRY_COUNT - 1) * sizeof(uint64_t)) <= 32760,
@@ -2031,6 +2053,14 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampoline(FEXCore::Core::CpuStateFrame
     .FastLeafReleaseSRWSh = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWSh),
     .FastLeafReleaseSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWEx),
     .FastLeafTlsSetValue = FastLeafTlsSetValueOffset,
+    .FastLeafTlsGetValue = FastLeafTlsGetValueOffset,
+    .FastLeafGetCurrentThreadId = FastLeafGetCurrentThreadIdOffset,
+    .FastLeafGetCurrentProcessId = FastLeafGetCurrentProcessIdOffset,
+    .FastLeafGetLastError = FastLeafGetLastErrorOffset,
+    .FastLeafSetLastError = FastLeafSetLastErrorOffset,
+    .FastLeafGetCurrentThread = FastLeafGetCurrentThreadOffset,
+    .FastLeafGetCurrentProcess = FastLeafGetCurrentProcessOffset,
+    .FastLeafGetProcessHeap = FastLeafGetProcessHeapOffset,
   };
   return CacheArm64ECNativeTrampolineWithOffsets(Frame, NativeECAddr, Offsets, &Frame->Thread->LastUncacheableNativeEC);
 }

@@ -22,19 +22,27 @@ struct CpuStateFrame;
 namespace FEXCore::HLE {
 enum class Arm64ECFastLeafKind : uint8_t {
   None = 0,
-  Direct0Arg,       // 0-arg or non-pointer 1-arg zero-SP pure-integer native EC leaf
-  Direct1Arg,       // 1-arg pointer deref (<= 32B span) zero-SP pure-integer native EC leaf
-  DirectSafe,       // Zero-SP pure-integer leaf: arbitrary reads and/or <= 1 1B/LSE/LL-SC atomic write (saves x0..x3)
-  DirectWriteX0,    // Zero-SP pure-integer leaf: arbitrary reads + <= 1 aligned 2/4/8B store to x0 + const (guards x0 & 7)
-  DirectWriteX1,    // Zero-SP pure-integer leaf: arbitrary reads + <= 1 aligned 2/4/8B store to x1 + const (guards x1 & 7)
-  FastQPC,          // RtlQueryPerformanceCounter (inline via __wine_qpc_arm64_info)
-  FastEnterCS,      // RtlEnterCriticalSection (uncontended inline acquire)
-  FastLeaveCS,      // RtlLeaveCriticalSection (uncontended inline release)
-  FastAcquireSRWEx, // RtlAcquireSRWLockExclusive (Wine uncontended inline acquire)
-  FastAcquireSRWSh, // RtlAcquireSRWLockShared (Wine uncontended inline acquire)
-  FastReleaseSRWSh, // RtlReleaseSRWLockShared (Wine uncontended inline release)
-  FastReleaseSRWEx, // RtlReleaseSRWLockExclusive (Wine 64-bit shared_waiters uncontended inline release)
-  FastTlsSetValue,  // TlsSetValue (verified TEB->TlsSlots[idx] fast path for idx < 64)
+  Direct0Arg,              // 0-arg or non-pointer 1-arg zero-SP pure-integer native EC leaf
+  Direct1Arg,              // 1-arg pointer deref (<= 32B span) zero-SP pure-integer native EC leaf
+  DirectSafe,              // Zero-SP pure-integer leaf: arbitrary reads and/or <= 1 1B/LSE/LL-SC atomic write (saves x0..x3)
+  DirectWriteX0,           // Zero-SP pure-integer leaf: arbitrary reads + <= 1 aligned 2/4/8B store to x0 + const (guards x0 & 7)
+  DirectWriteX1,           // Zero-SP pure-integer leaf: arbitrary reads + <= 1 aligned 2/4/8B store to x1 + const (guards x1 & 7)
+  FastQPC,                 // RtlQueryPerformanceCounter (inline via __wine_qpc_arm64_info)
+  FastEnterCS,             // RtlEnterCriticalSection (uncontended inline acquire)
+  FastLeaveCS,             // RtlLeaveCriticalSection (uncontended inline release)
+  FastAcquireSRWEx,        // RtlAcquireSRWLockExclusive (Wine uncontended inline acquire)
+  FastAcquireSRWSh,        // RtlAcquireSRWLockShared (Wine uncontended inline acquire)
+  FastReleaseSRWSh,        // RtlReleaseSRWLockShared (Wine uncontended inline release)
+  FastReleaseSRWEx,        // RtlReleaseSRWLockExclusive (Wine 64-bit shared_waiters uncontended inline release)
+  FastTlsSetValue,         // TlsSetValue (verified TEB->TlsSlots[idx] fast path for idx < 64)
+  FastTlsGetValue,         // TlsGetValue (verified TEB->TlsSlots[idx] + LastError=0 fast path for idx < 64)
+  FastGetCurrentThreadId,  // GetCurrentThreadId (verified TEB->ClientId.UniqueThread)
+  FastGetCurrentProcessId, // GetCurrentProcessId (verified TEB->ClientId.UniqueProcess)
+  FastGetLastError,        // GetLastError / RtlGetLastWin32Error (verified TEB->LastErrorValue)
+  FastSetLastError,        // SetLastError / RtlSetLastWin32Error (verified TEB->LastErrorValue store)
+  FastGetCurrentThread,    // GetCurrentThread (verified (HANDLE)-2)
+  FastGetCurrentProcess,   // GetCurrentProcess (verified (HANDLE)-1)
+  FastGetProcessHeap,      // GetProcessHeap (verified TEB->Peb->ProcessHeap)
   // Not a fast leaf yet, but it may become one later in this process (registration was deferred):
   // compile the normal ExitFunctionEC path and keep the block out of the DiskCache.
   NoneUncacheable,
@@ -43,6 +51,46 @@ enum class Arm64ECFastLeafKind : uint8_t {
 inline constexpr bool IsDirectArm64ECFastLeafKind(Arm64ECFastLeafKind Kind) {
   return Kind == Arm64ECFastLeafKind::Direct0Arg || Kind == Arm64ECFastLeafKind::Direct1Arg || Kind == Arm64ECFastLeafKind::DirectSafe ||
          Kind == Arm64ECFastLeafKind::DirectWriteX0 || Kind == Arm64ECFastLeafKind::DirectWriteX1;
+}
+
+// True for verified Win32 TEB/TLS fast leaves that inline directly at ARM64EC direct-CALL
+// and tail-JMP sites (eliding stub call/ret and revocable pointer loads on the hot path;
+// revocation or unmap requires a full JIT code drop).
+constexpr bool IsArm64ECInlineTEBLeafKind(Arm64ECFastLeafKind Kind) {
+  switch (Kind) {
+  case Arm64ECFastLeafKind::FastTlsSetValue:
+  case Arm64ECFastLeafKind::FastTlsGetValue:
+  case Arm64ECFastLeafKind::FastGetCurrentThreadId:
+  case Arm64ECFastLeafKind::FastGetCurrentProcessId:
+  case Arm64ECFastLeafKind::FastGetLastError:
+  case Arm64ECFastLeafKind::FastSetLastError:
+  case Arm64ECFastLeafKind::FastGetCurrentThread:
+  case Arm64ECFastLeafKind::FastGetCurrentProcess:
+  case Arm64ECFastLeafKind::FastGetProcessHeap: return true;
+  default: return false;
+  }
+}
+
+// True for pure-integer TEB/PEB/constant leaves that pass both VerifyArm64ECPureLeaf and a
+// dedicated semantic verifier (distinct from FastTlsSetValue / FastTlsGetValue which have
+// >= 64 slow paths verified by VerifyWineTlsSetValueBody / VerifyWineTlsGetValueBody).
+constexpr bool IsArm64ECInlinePureTEBLeafKind(Arm64ECFastLeafKind Kind) {
+  switch (Kind) {
+  case Arm64ECFastLeafKind::FastGetCurrentThreadId:
+  case Arm64ECFastLeafKind::FastGetCurrentProcessId:
+  case Arm64ECFastLeafKind::FastGetLastError:
+  case Arm64ECFastLeafKind::FastSetLastError:
+  case Arm64ECFastLeafKind::FastGetCurrentThread:
+  case Arm64ECFastLeafKind::FastGetCurrentProcess:
+  case Arm64ECFastLeafKind::FastGetProcessHeap: return true;
+  default: return false;
+  }
+}
+
+// True for fast leaves that have a direct-CALL (PushCallRet == true) CallRetStack-eliding
+// Dispatcher stub (`*Direct`).
+constexpr bool HasArm64ECDirectCallLeafStub(Arm64ECFastLeafKind Kind) {
+  return IsDirectArm64ECFastLeafKind(Kind);
 }
 
 enum class Arm64ECIndirectTargetKind : uint8_t {
@@ -135,7 +183,7 @@ public:
   }
 
   struct Arm64ECEntryThunkInfo {
-    static constexpr size_t MAX_TRACKED_PAGES = 12;
+    static constexpr size_t MAX_TRACKED_PAGES = 16;
 
     uint64_t EntryThunk {};
     FEXCore::Arm64ECStandardEntryThunkKind FusedKind {FEXCore::Arm64ECStandardEntryThunkKind::None};

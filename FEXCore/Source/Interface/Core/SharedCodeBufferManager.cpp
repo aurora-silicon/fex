@@ -157,6 +157,22 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMC
       .FastLeafReleaseSRWEx = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWEx),
       .FastLeafTlsSetValue =
         offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsSetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafTlsGetValue =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsGetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafGetCurrentThreadId = offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentThreadId) -
+                                    offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafGetCurrentProcessId = offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentProcessId) -
+                                     offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafGetLastError =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafGetLastError) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafSetLastError =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafSetLastError) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafGetCurrentThread =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentThread) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafGetCurrentProcess = offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentProcess) -
+                                   offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
+      .FastLeafGetProcessHeap =
+        offsetof(FEXCore::Core::InternalThreadState, FastLeafGetProcessHeap) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState),
     };
     ARMEmitter::Emitter Emit(Ptr, Arm64ECTrampolineLayout::TotalAlignedSize);
     ReservedHeaderBytes = EmitArm64ECTrampolineIsland(Emit, Offsets);

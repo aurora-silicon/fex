@@ -179,14 +179,17 @@ DEF_OP(ExitFunction) {
         }
         return;
       }
-      if (Plan.Dispatch == Arm64ECFastLeafDispatch::InlineTlsSetValue) {
+      if (Plan.Dispatch == Arm64ECFastLeafDispatch::InlineFastLeaf) {
         BlockHasArm64ECFastLeaf = true;
-        PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
-        PendingTlsSetValueFallbackStubs.emplace_back(PendingTlsSetValueFallbackStub {
+        if (PushCallRet) {
+          PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
+        }
+        PendingInlineFastLeafFallbackStubs.emplace_back(PendingInlineFastLeafFallbackStub {
           .NewRIP = NewRIP,
+          .PushCallRet = PushCallRet,
         });
         LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
-        auto& TlsStub = PendingTlsSetValueFallbackStubs.back();
+        auto& InlineStub = PendingInlineFastLeafFallbackStubs.back();
         const Arm64ECFastLeafOffsets Offsets {
           .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
           .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
@@ -195,8 +198,11 @@ DEF_OP(ExitFunction) {
           .DispatcherLoopTop = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop),
           .WineQpcArm64Info = offsetof(FEXCore::Core::CpuStateFrame, Pointers.WineQpcArm64Info),
         };
-        EmitArm64ECInlineTlsSetValueFastPath(*this, Offsets, &TlsStub.ColdLabel);
-        BindOrRestart(&TlsStub.CallReturnLabel);
+        EmitArm64ECInlineFastLeafFastPath(*this, Offsets, LeafKind, &InlineStub.ColdLabel, PushCallRet,
+                                          PushCallRet ? nullptr : &InlineStub.RetMissLabel);
+        if (PushCallRet) {
+          BindOrRestart(&InlineStub.CallReturnLabel);
+        }
         return;
       }
       if (Plan.Dispatch == Arm64ECFastLeafDispatch::DirectCallLeafStub) {
@@ -204,9 +210,8 @@ DEF_OP(ExitFunction) {
         PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
         LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
         // Direct-CALL fast-leaf path elides CallRetStack push/pop on the hot path; the stub
-        // saves caller LR on EmulatorStackBase, invokes `blr x9`, restores LR, adds 8 to guest RSP,
-        // and returns directly here via `ret`. Fallback pushes {GuestReturnRIP, CallerLR} onto
-        // live CallRetStack before entering ExitFunctionEC.
+        // returns directly here via `ret` after advancing guest RSP by 8. Any fallback or fault
+        // replay pushes {GuestReturnRIP, CallerLR} onto live CallRetStack before entering ExitFunctionEC.
         if (Op->PatchSiteAddress) {
           InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
                                    Op->PatchSiteSize);
@@ -258,6 +263,31 @@ DEF_OP(ExitFunction) {
         } else {
           InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
         }
+        constexpr size_t FastTlsSetValueOffset =
+          offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsSetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t FastTlsGetValueOffset =
+          offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsGetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t FastGetCurrentThreadIdOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentThreadId) -
+                                                        offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t FastGetCurrentProcessIdOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentProcessId) -
+                                                         offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t FastGetLastErrorOffset =
+          offsetof(FEXCore::Core::InternalThreadState, FastLeafGetLastError) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t FastSetLastErrorOffset =
+          offsetof(FEXCore::Core::InternalThreadState, FastLeafSetLastError) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t FastGetCurrentThreadOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentThread) -
+                                                      offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t FastGetCurrentProcessOffset = offsetof(FEXCore::Core::InternalThreadState, FastLeafGetCurrentProcess) -
+                                                       offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        constexpr size_t FastGetProcessHeapOffset =
+          offsetof(FEXCore::Core::InternalThreadState, FastLeafGetProcessHeap) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+        static_assert(FastTlsSetValueOffset % 8 == 0 && FastTlsSetValueOffset <= 32760 && FastTlsGetValueOffset % 8 == 0 &&
+                        FastTlsGetValueOffset <= 32760 && FastGetCurrentThreadIdOffset % 8 == 0 && FastGetCurrentThreadIdOffset <= 32760 &&
+                        FastGetCurrentProcessIdOffset % 8 == 0 && FastGetCurrentProcessIdOffset <= 32760 && FastGetLastErrorOffset % 8 == 0 &&
+                        FastGetLastErrorOffset <= 32760 && FastSetLastErrorOffset % 8 == 0 && FastSetLastErrorOffset <= 32760 &&
+                        FastGetCurrentThreadOffset % 8 == 0 && FastGetCurrentThreadOffset <= 32760 && FastGetCurrentProcessOffset % 8 == 0 &&
+                        FastGetCurrentProcessOffset <= 32760 && FastGetProcessHeapOffset % 8 == 0 && FastGetProcessHeapOffset <= 32760,
+                      "FastLeaf TEB/TLS offsets must fit scaled ldr immediate");
         size_t PtrOffset {};
         switch (LeafKind) {
         case FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg:
@@ -308,14 +338,15 @@ DEF_OP(ExitFunction) {
         case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.FastLeafReleaseSRWEx);
           break;
-        case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue: {
-          constexpr size_t FastTlsSetValueOffset =
-            offsetof(FEXCore::Core::InternalThreadState, FastLeafTlsSetValue) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
-          static_assert(FastTlsSetValueOffset % 8 == 0 && FastTlsSetValueOffset <= 32760, "FastLeafTlsSetValue offset must fit scaled ldr "
-                                                                                          "immediate");
-          PtrOffset = FastTlsSetValueOffset;
-          break;
-        }
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue: PtrOffset = FastTlsSetValueOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsGetValue: PtrOffset = FastTlsGetValueOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThreadId: PtrOffset = FastGetCurrentThreadIdOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcessId: PtrOffset = FastGetCurrentProcessIdOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastGetLastError: PtrOffset = FastGetLastErrorOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastSetLastError: PtrOffset = FastSetLastErrorOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread: PtrOffset = FastGetCurrentThreadOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess: PtrOffset = FastGetCurrentProcessOffset; break;
+        case FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap: PtrOffset = FastGetProcessHeapOffset; break;
         default:
           PtrOffset = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC);
           break;

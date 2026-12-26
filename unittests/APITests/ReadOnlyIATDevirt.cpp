@@ -977,6 +977,107 @@ TEST_CASE("ReadOnlyIATDevirt - 1-hop ARM64EC .hexpthk FFS collapse verification"
   }
 }
 
+TEST_CASE("ReadOnlyIATDevirt - 2-hop x64 ff 25 import thunk -> RO IAT -> .hexpthk FFS collapse") {
+  constexpr uint64_t ThunkAddr = 0x0000'0001'8000'8100ULL;
+  constexpr uint64_t PosSlotAddr = 0x0000'0001'8002'4080ULL;
+  constexpr uint64_t NegSlotAddr = 0x0000'0001'7FFF'9080ULL;
+  constexpr uint64_t FfsAddr = 0x0000'0002'0001'0000ULL;
+  constexpr uint64_t NativeEC = 0x0000'0002'0005'2000ULL;
+
+  uint8_t ThunkBytes[6] {};
+  uint8_t FfsBytes[14] {};
+  uint64_t SlotTarget = FfsAddr;
+  uint64_t ActiveSlotAddr = PosSlotAddr;
+
+  auto BuildJmpRipRel = [&](uint64_t Thunk, uint64_t Slot) {
+    ThunkBytes[0] = 0xFFU;
+    ThunkBytes[1] = 0x25U;
+    const int32_t Disp32 = static_cast<int32_t>(static_cast<int64_t>(Slot) - static_cast<int64_t>(Thunk + 6ULL));
+    std::memcpy(ThunkBytes + 2, &Disp32, sizeof(Disp32));
+  };
+  BuildArm64ECFfs(FfsBytes, FfsAddr, NativeEC);
+
+  bool ThunkRoExec = true;
+  bool FfsRoExec = true;
+  bool SlotRoData = true;
+  auto IsEc = [&](uint64_t Addr) {
+    return Addr == NativeEC;
+  };
+  auto IsRoExec = [&](uint64_t Addr, size_t Len) {
+    if (Addr == ThunkAddr && Len == 6) {
+      return ThunkRoExec;
+    }
+    if (Addr == FfsAddr && Len == 14) {
+      return FfsRoExec;
+    }
+    return false;
+  };
+  auto IsRoData = [&](uint64_t Addr, size_t Len) {
+    return Addr == ActiveSlotAddr && Len == 8 && SlotRoData;
+  };
+  auto ReadMem = [&](uint64_t Addr, uint8_t* Dst, size_t Len) -> bool {
+    if (Addr == ThunkAddr && Len == 6) {
+      std::memcpy(Dst, ThunkBytes, 6);
+      return true;
+    }
+    if (Addr == ActiveSlotAddr && Len == 8) {
+      std::memcpy(Dst, &SlotTarget, 8);
+      return true;
+    }
+    if (Addr == FfsAddr && Len == 14) {
+      std::memcpy(Dst, FfsBytes, 14);
+      return true;
+    }
+    return false;
+  };
+
+  // Direct 14B FFS collapses with zero IatThunkAddr / IatSlotAddr.
+  {
+    FEXCore::Arm64ECFfsCollapseResult Res {};
+    CHECK(FEXCore::TryCollapseArm64ECFfsOrImportThunkHop(FfsAddr, IsEc, IsRoExec, IsRoData, ReadMem, Res));
+    CHECK(Res.NativeEC == NativeEC);
+    CHECK(Res.FfsAddr == FfsAddr);
+    CHECK(Res.IatThunkAddr == 0);
+    CHECK(Res.IatSlotAddr == 0);
+  }
+
+  // Positive and negative displacement x64 `ff 25 <rel32>` -> RO MainIAT -> 14B FFS -> NativeEC.
+  for (uint64_t Slot : {PosSlotAddr, NegSlotAddr}) {
+    ActiveSlotAddr = Slot;
+    BuildJmpRipRel(ThunkAddr, Slot);
+    FEXCore::Arm64ECFfsCollapseResult Res {};
+    CHECK(FEXCore::TryCollapseArm64ECFfsOrImportThunkHop(ThunkAddr, IsEc, IsRoExec, IsRoData, ReadMem, Res));
+    CHECK(Res.NativeEC == NativeEC);
+    CHECK(Res.FfsAddr == FfsAddr);
+    CHECK(Res.IatThunkAddr == ThunkAddr);
+    CHECK(Res.IatSlotAddr == Slot);
+  }
+
+  // Negative guards: writable thunk, writable IAT slot, non-`ff 25` opcode, patched FFS, misaligned FFS.
+  ActiveSlotAddr = PosSlotAddr;
+  BuildJmpRipRel(ThunkAddr, PosSlotAddr);
+  FEXCore::Arm64ECFfsCollapseResult Res {};
+
+  ThunkRoExec = false;
+  CHECK_FALSE(FEXCore::TryCollapseArm64ECFfsOrImportThunkHop(ThunkAddr, IsEc, IsRoExec, IsRoData, ReadMem, Res));
+  ThunkRoExec = true;
+
+  SlotRoData = false;
+  CHECK_FALSE(FEXCore::TryCollapseArm64ECFfsOrImportThunkHop(ThunkAddr, IsEc, IsRoExec, IsRoData, ReadMem, Res));
+  SlotRoData = true;
+
+  ThunkBytes[1] = 0x15U; // CALL [rip+disp32], not JMP
+  CHECK_FALSE(FEXCore::TryCollapseArm64ECFfsOrImportThunkHop(ThunkAddr, IsEc, IsRoExec, IsRoData, ReadMem, Res));
+  BuildJmpRipRel(ThunkAddr, PosSlotAddr);
+
+  FfsBytes[0] = 0xE9U; // Hooked FFS
+  CHECK_FALSE(FEXCore::TryCollapseArm64ECFfsOrImportThunkHop(ThunkAddr, IsEc, IsRoExec, IsRoData, ReadMem, Res));
+  BuildArm64ECFfs(FfsBytes, FfsAddr, NativeEC);
+
+  SlotTarget = FfsAddr + 4; // Misaligned FFS
+  CHECK_FALSE(FEXCore::TryCollapseArm64ECFfsOrImportThunkHop(ThunkAddr, IsEc, IsRoExec, IsRoData, ReadMem, Res));
+}
+
 TEST_CASE("ReadOnlyIATDevirt - Cross-image ARM64EC entry-thunk and hop-chain page tracking") {
   constexpr uint64_t PageMask = ~0xFFFULL;
 
@@ -1034,6 +1135,29 @@ TEST_CASE("ReadOnlyIATDevirt - Cross-image ARM64EC entry-thunk and hop-chain pag
     CHECK(HasPage(Iat1));
     CHECK(HasPage(ResolvedAddr));
     CHECK(HasPage(ResolvedAddr + 0x1F));
+  }
+
+  SECTION("3-hop cross-DLL fast leaf chain with __icall_helper_arm64ec fits within MAX_TRACKED_PAGES") {
+    constexpr uint64_t FfsAddr = 0x0000'0001'8001'0000ULL;
+    constexpr uint64_t WrapperAddr = 0x0000'0001'8002'0000ULL;
+    constexpr uint64_t Hop1Addr = 0x0000'0001'8003'0000ULL;
+    constexpr uint64_t Iat1 = 0x0000'0001'8004'0010ULL;
+    constexpr uint64_t Hop2Addr = 0x0000'0001'8005'0000ULL;
+    constexpr uint64_t MainIat = 0x0000'0001'8006'0020ULL;
+    constexpr uint64_t HelperAddr = 0x0000'0001'8007'0000ULL;
+    constexpr uint64_t CheckSlot = 0x0000'0001'8008'0020ULL;
+    constexpr uint64_t TargetFfs = 0x0000'0002'0001'0000ULL;
+    constexpr uint64_t ResolvedAddr = 0x0000'0002'0002'0000ULL;
+
+    std::array<uint64_t, FEXCore::HLE::SyscallHandler::Arm64ECEntryThunkInfo::MAX_TRACKED_PAGES> Pages {};
+    size_t Count = 0;
+    const std::array<uint64_t, FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS> HopTargets {Hop1Addr, Hop2Addr, ResolvedAddr};
+    const std::array<uint64_t, FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS> IatSlots {0, Iat1, MainIat};
+    const std::array<uint8_t, FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS> SiteBytes {4, 12, 20};
+
+    REQUIRE(FEXCore::CollectArm64ECFastLeafChainPages(FfsAddr, WrapperAddr, ResolvedAddr, 0x10, 3, HopTargets, IatSlots, SiteBytes, Pages,
+                                                      Count, 4096, TargetFfs, HelperAddr, CheckSlot));
+    REQUIRE(Count == 10);
   }
 
   SECTION("Page tracking fails closed on capacity overflow") {

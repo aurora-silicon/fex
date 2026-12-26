@@ -19,7 +19,7 @@ namespace FEXCore::CPU {
 enum class Arm64ECFastLeafDispatch : uint8_t {
   ExitFunctionEC,
   InlineQPC,
-  InlineTlsSetValue,
+  InlineFastLeaf,
   FastLeafStub,
   DirectCallLeafStub,
 };
@@ -30,7 +30,7 @@ struct Arm64ECFastLeafSitePlan {
 };
 
 // Decide how an ARM64EC ExitFunction targeting a native EC address should be lowered.
-// Fast-leaf paths (both inline QPC/TlsSetValue and Dispatcher stubs) pop CallRetStack on return when
+// Fast-leaf paths (both inline leaves and Dispatcher stubs) pop CallRetStack on return when
 // PushCallRet is false (tail-JMP FFS). Never enter them for a truncated CALL
 // (Hint == Call && !HasCallReturnBlock), which did not push CallRetStack and would
 // otherwise pop and desync an unrelated outer caller's CallRetStack entry.
@@ -45,10 +45,10 @@ inline constexpr Arm64ECFastLeafSitePlan PlanArm64ECFastLeafSite(FEXCore::HLE::A
   if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::FastQPC && !RequiresFarARM64Jumps && !HasPatchSite) {
     return {Arm64ECFastLeafDispatch::InlineQPC, PushCallRet};
   }
-  if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue && PushCallRet && !RequiresFarARM64Jumps && !HasPatchSite) {
-    return {Arm64ECFastLeafDispatch::InlineTlsSetValue, PushCallRet};
+  if (FEXCore::HLE::IsArm64ECInlineTEBLeafKind(LeafKind) && !RequiresFarARM64Jumps && !HasPatchSite) {
+    return {Arm64ECFastLeafDispatch::InlineFastLeaf, PushCallRet};
   }
-  if (PushCallRet && FEXCore::HLE::IsDirectArm64ECFastLeafKind(LeafKind)) {
+  if (PushCallRet && FEXCore::HLE::HasArm64ECDirectCallLeafStub(LeafKind)) {
     return {Arm64ECFastLeafDispatch::DirectCallLeafStub, PushCallRet};
   }
   return {Arm64ECFastLeafDispatch::FastLeafStub, PushCallRet};
@@ -81,6 +81,14 @@ struct Arm64ECTrampolineIslandOffsets {
   size_t FastLeafReleaseSRWSh {};
   size_t FastLeafReleaseSRWEx {};
   size_t FastLeafTlsSetValue {};
+  size_t FastLeafTlsGetValue {};
+  size_t FastLeafGetCurrentThreadId {};
+  size_t FastLeafGetCurrentProcessId {};
+  size_t FastLeafGetLastError {};
+  size_t FastLeafSetLastError {};
+  size_t FastLeafGetCurrentThread {};
+  size_t FastLeafGetCurrentProcess {};
+  size_t FastLeafGetProcessHeap {};
 };
 
 struct Arm64ECTrampolineLayout {
@@ -101,7 +109,15 @@ struct Arm64ECTrampolineLayout {
   static constexpr size_t FastReleaseSRWShOffset = FastAcquireSRWShOffset + LeafTrampolineSize;
   static constexpr size_t FastReleaseSRWExOffset = FastReleaseSRWShOffset + LeafTrampolineSize;
   static constexpr size_t FastTlsSetValueOffset = FastReleaseSRWExOffset + LeafTrampolineSize;
-  static constexpr size_t RawSize = FastTlsSetValueOffset + LeafTrampolineSize;
+  static constexpr size_t FastTlsGetValueOffset = FastTlsSetValueOffset + LeafTrampolineSize;
+  static constexpr size_t FastGetCurrentThreadIdOffset = FastTlsGetValueOffset + LeafTrampolineSize;
+  static constexpr size_t FastGetCurrentProcessIdOffset = FastGetCurrentThreadIdOffset + LeafTrampolineSize;
+  static constexpr size_t FastGetLastErrorOffset = FastGetCurrentProcessIdOffset + LeafTrampolineSize;
+  static constexpr size_t FastSetLastErrorOffset = FastGetLastErrorOffset + LeafTrampolineSize;
+  static constexpr size_t FastGetCurrentThreadOffset = FastSetLastErrorOffset + LeafTrampolineSize;
+  static constexpr size_t FastGetCurrentProcessOffset = FastGetCurrentThreadOffset + LeafTrampolineSize;
+  static constexpr size_t FastGetProcessHeapOffset = FastGetCurrentProcessOffset + LeafTrampolineSize;
+  static constexpr size_t RawSize = FastGetProcessHeapOffset + LeafTrampolineSize;
   static constexpr size_t TotalAlignedSize = (RawSize + 15U) & ~size_t {15U};
 
   static constexpr size_t OffsetOf(FEXCore::HLE::Arm64ECFastLeafKind Kind) {
@@ -119,6 +135,14 @@ struct Arm64ECTrampolineLayout {
     case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh: return FastReleaseSRWShOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx: return FastReleaseSRWExOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue: return FastTlsSetValueOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsGetValue: return FastTlsGetValueOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThreadId: return FastGetCurrentThreadIdOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcessId: return FastGetCurrentProcessIdOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetLastError: return FastGetLastErrorOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastSetLastError: return FastSetLastErrorOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread: return FastGetCurrentThreadOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess: return FastGetCurrentProcessOffset;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap: return FastGetProcessHeapOffset;
     case FEXCore::HLE::Arm64ECFastLeafKind::None:
     case FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable:
     default: return ExitTrampolineOffset;
@@ -165,6 +189,14 @@ inline size_t EmitArm64ECTrampolineIsland(ARMEmitter::Emitter& Emit, const Arm64
   EmitLeafTramp(Offsets.FastLeafReleaseSRWSh);
   EmitLeafTramp(Offsets.FastLeafReleaseSRWEx);
   EmitLeafTramp(Offsets.FastLeafTlsSetValue);
+  EmitLeafTramp(Offsets.FastLeafTlsGetValue);
+  EmitLeafTramp(Offsets.FastLeafGetCurrentThreadId);
+  EmitLeafTramp(Offsets.FastLeafGetCurrentProcessId);
+  EmitLeafTramp(Offsets.FastLeafGetLastError);
+  EmitLeafTramp(Offsets.FastLeafSetLastError);
+  EmitLeafTramp(Offsets.FastLeafGetCurrentThread);
+  EmitLeafTramp(Offsets.FastLeafGetCurrentProcess);
+  EmitLeafTramp(Offsets.FastLeafGetProcessHeap);
 
   while ((Emit.GetCursorAddress<uintptr_t>() - Base) < Arm64ECTrampolineLayout::TotalAlignedSize) {
     Emit.nop();
@@ -199,15 +231,6 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   BackwardLabel l_QpcStore;
   ForwardLabel l_QpcShift32;
   ForwardLabel l_QpcNoEcv;
-  ForwardLabel l_EcsContended;
-  BackwardLabel l_EcsReturn;
-  ForwardLabel l_LcsRecursive;
-  BackwardLabel l_LcsReturn;
-  ForwardLabel l_LcsRaceRestore;
-  BackwardLabel l_SrwAcqShLoop;
-  ForwardLabel l_SrwAcqShRetry;
-  BackwardLabel l_SrwRelShLoop;
-  ForwardLabel l_SrwRelShRetry;
 
   constexpr auto StateReg = XReg::x28;
   constexpr auto GuestRSP = XReg::x23;
@@ -499,12 +522,19 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
   Emit.ret(XReg::x11);
 
   // ---------------------------------------------------------------------------
-  // FastLeaf_EnterCS / FastLeaf_LeaveCS (requires FEAT_LSE `casal` / `ldaddal`)
-  // Uncontended and recursive RTL_CRITICAL_SECTION acquire/release:
-  //   +0x08: LONG LockCount (-1 = unlocked, 0 = locked uncontended, >0 = recursive/contended)
-  //   +0x0c: LONG RecursionCount
-  //   +0x10: HANDLE OwningThread (TEB->ClientId.UniqueThread at [x18, #0x48])
+  // FastLeaf_EnterCS / FastLeaf_LeaveCS / Wine SRWLock stubs (requires FEAT_LSE `casal` / `ldaddal`)
+  // Kept byte-for-byte in their exact pre-existing Dispatcher order and alignment; compact
+  // pure-ARM64 TEB/TLS stubs are appended after FastLeafReleaseSRWEx below.
   // ---------------------------------------------------------------------------
+  const auto EmitCallRetReturn = [&]() {
+    Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+    Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+    Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+    (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
+    (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
+    Emit.ret(XReg::x11);
+  };
+
   if (!SupportsAtomics) {
     Addrs.FastLeafEnterCS = Addrs.LeafFallbackEC;
     Addrs.FastLeafLeaveCS = Addrs.LeafFallbackEC;
@@ -512,226 +542,274 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
     Addrs.FastLeafAcquireSRWSh = Addrs.LeafFallbackEC;
     Addrs.FastLeafReleaseSRWSh = Addrs.LeafFallbackEC;
     Addrs.FastLeafReleaseSRWEx = Addrs.LeafFallbackEC;
-    return Addrs;
+  } else {
+    ForwardLabel l_EcsContended;
+    BackwardLabel l_EcsReturn;
+    ForwardLabel l_LcsRecursive;
+    BackwardLabel l_LcsReturn;
+    ForwardLabel l_LcsRaceRestore;
+    BackwardLabel l_SrwAcqShLoop;
+    ForwardLabel l_SrwAcqShRetry;
+    BackwardLabel l_SrwRelShLoop;
+    ForwardLabel l_SrwRelShRetry;
+
+    // Uncontended and recursive RTL_CRITICAL_SECTION acquire:
+    //   +0x08: LONG LockCount (-1 = unlocked, 0 = locked uncontended, >0 = recursive/contended)
+    //   +0x0c: LONG RecursionCount
+    //   +0x10: HANDLE OwningThread (TEB->ClientId.UniqueThread at [x18, #0x48])
+    AlignCode16();
+    Addrs.FastLeafEnterCS = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
+    Emit.cmp(Size::i64Bit, Reg::r10, 0xfe0);
+    (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+    Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08); // &crit->LockCount
+    Emit.movn(WReg::w11, 0);                         // expected = -1
+    Emit.movz(WReg::w12, 0);                         // desired  = 0
+    Addrs.FastLeafEnterCSFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.casal(WReg::w11, WReg::w12, Reg::r10);
+    Emit.cmn(Size::i32Bit, Reg::r11, 1);
+    (void)Emit.b(Condition::CC_NE, &l_EcsContended);
+    Emit.ldr(WReg::w11, TEBReg, 0x48); // TEB->ClientId.UniqueThread (zero-extended into x11)
+    Emit.str(XReg::x11, XReg::x0, 0x10);
+    Emit.movz(WReg::w12, 1);
+    Emit.str(WReg::w12, XReg::x0, 0x0c);
+    (void)Emit.Bind(&l_EcsReturn);
+    Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
+    EmitCallRetReturn();
+
+    (void)Emit.Bind(&l_EcsContended);
+    // LockCount != -1: handle recursive re-entry when the current thread already owns the CS.
+    // While we own the CS, no other thread can clear OwningThread or touch RecursionCount;
+    // LockCount is incremented atomically with ldaddal so concurrent waiters stay exact.
+    Emit.ldr(XReg::x11, XReg::x0, 0x10); // crit->OwningThread
+    Emit.ldr(WReg::w12, TEBReg, 0x48);   // TEB->ClientId.UniqueThread (zero-extended into x12)
+    (void)Emit.cbz(Size::i32Bit, Reg::r12, &l_LeafFallbackEC);
+    Emit.cmp(Size::i64Bit, Reg::r11, Reg::r12);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    Emit.ldr(WReg::w12, XReg::x0, 0x0c); // crit->RecursionCount
+    Emit.cmp(Size::i32Bit, Reg::r12, 1);
+    (void)Emit.b(Condition::CC_LT, &l_LeafFallbackEC);
+    Emit.adds(Size::i32Bit, Reg::r12, Reg::r12, 1);
+    (void)Emit.b(Condition::CC_VS, &l_LeafFallbackEC);
+    Emit.movz(WReg::w11, 1);
+    Emit.ldaddal(WReg::w11, WReg::w11, Reg::r10); // InterlockedIncrement(&crit->LockCount)
+    Emit.str(WReg::w12, XReg::x0, 0x0c);          // crit->RecursionCount++
+    (void)Emit.b(&l_EcsReturn);
+
+    // Uncontended and recursive RTL_CRITICAL_SECTION release.
+    AlignCode16();
+    Addrs.FastLeafLeaveCS = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
+    Emit.cmp(Size::i64Bit, Reg::r10, 0xfe0);
+    (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+    Addrs.FastLeafLeaveCSFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w11, XReg::x0, 0x0c); // crit->RecursionCount
+    Emit.cmp(Size::i32Bit, Reg::r11, 1);
+    (void)Emit.b(Condition::CC_GT, &l_LcsRecursive);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    Emit.ldr(WReg::w12, XReg::x0, 0x08); // crit->LockCount
+    (void)Emit.cbnz(Size::i32Bit, Reg::r12, &l_LeafFallbackEC);
+    Emit.ldr(XReg::x13, XReg::x0, 0x10); // save OwningThread for race restore
+    Addrs.FastLeafLeaveCSWriteFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.str(WReg::zr, XReg::x0, 0x0c); // crit->RecursionCount = 0
+    Emit.str(XReg::zr, XReg::x0, 0x10); // crit->OwningThread = 0
+    Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08);
+    Emit.movz(WReg::w11, 0); // expected = 0
+    Emit.movn(WReg::w12, 0); // desired  = -1
+    Emit.casal(WReg::w11, WReg::w12, Reg::r10);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r11, &l_LcsRaceRestore);
+    (void)Emit.Bind(&l_LcsReturn);
+    Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
+    EmitCallRetReturn();
+
+    (void)Emit.Bind(&l_LcsRecursive);
+    // RecursionCount > 1: verify ownership, decrement RecursionCount (stays >= 1), and
+    // atomically decrement LockCount. Because the current thread still owns the CS, no
+    // waiter needs waking even if LockCount remains >= 0.
+    Emit.ldr(XReg::x12, XReg::x0, 0x10); // crit->OwningThread
+    Emit.ldr(WReg::w13, TEBReg, 0x48);   // TEB->ClientId.UniqueThread (zero-extended into x13)
+    (void)Emit.cbz(Size::i32Bit, Reg::r13, &l_LeafFallbackEC);
+    Emit.cmp(Size::i64Bit, Reg::r12, Reg::r13);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    Emit.sub(Size::i32Bit, Reg::r11, Reg::r11, 1);
+    Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08);
+    Emit.movn(WReg::w12, 0); // -1
+    Addrs.FastLeafLeaveCSRecWriteFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.str(WReg::w11, XReg::x0, 0x0c);          // crit->RecursionCount--
+    Emit.ldaddal(WReg::w12, WReg::w12, Reg::r10); // InterlockedDecrement(&crit->LockCount)
+    (void)Emit.b(&l_LcsReturn);
+
+    (void)Emit.Bind(&l_LcsRaceRestore);
+    // A waiter incremented LockCount before our casal, so we still own the lock:
+    // restore OwningThread and RecursionCount=1 and delegate wake-up to real RtlLeaveCriticalSection.
+    Emit.str(XReg::x13, XReg::x0, 0x10);
+    Emit.movz(WReg::w12, 1);
+    Emit.str(WReg::w12, XReg::x0, 0x0c);
+    (void)Emit.b(&l_LeafFallbackEC);
+
+    // Wine SRWLock fast leaves (Wine struct srw_lock ABI):
+    //   [15:0]  short exclusive_waiters (bit 0 = exclusive_lock, bits [15:1] = waiters * 2)
+    //   [31:16] unsigned short owners   (0 = unlocked, 1..65535 = shared owners, or 1 if exclusive)
+    //   [63:32] uint32_t shared_waiters (checked by 64-bit casal in ReleaseSRWEx)
+    AlignCode16();
+    Addrs.FastLeafAcquireSRWEx = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    // 4-byte alignment check guarantees both natural alignment for 32-bit casal and (x0 & 0xfff) <= 0xffc.
+    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    Emit.movz(WReg::w10, 0); // expected = 0x00000000 (unlocked, 0 waiters)
+    Emit.movz(WReg::w11, 1); // desired  = 0x00010001 (exclusive_waiters=1, owners=1)
+    Emit.movk(WReg::w11, 1, 16);
+    Addrs.FastLeafAcquireSRWExFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.casal(WReg::w10, WReg::w11, Reg::r0);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    EmitCallRetReturn();
+
+    AlignCode16();
+    Addrs.FastLeafAcquireSRWSh = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    Emit.movz(WReg::w13, 4); // bounded up to 4 casal attempts on reader-reader contention
+    Addrs.FastLeafAcquireSRWShFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, XReg::x0, 0);
+    (void)Emit.Bind(&l_SrwAcqShLoop);
+    Emit.tst(Size::i32Bit, Reg::r10, 0xffff); // exclusive_waiters != 0 (exclusive holder or waiter)
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    Emit.add(Size::i32Bit, Reg::r11, Reg::r10, 0x10, /*LSL12=*/true); // owners + 1 (0x00010000)
+    // Because low16 == 0, w11 == 0 iff owners == 0xffff (16-bit overflow guard).
+    (void)Emit.cbz(Size::i32Bit, Reg::r11, &l_LeafFallbackEC);
+    Emit.mov(WReg::w12, WReg::w10);
+    Addrs.FastLeafAcquireSRWShCasFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.casal(WReg::w12, WReg::w11, Reg::r0);
+    Emit.cmp(Size::i32Bit, Reg::r12, Reg::r10);
+    (void)Emit.b(Condition::CC_NE, &l_SrwAcqShRetry);
+    EmitCallRetReturn();
+
+    (void)Emit.Bind(&l_SrwAcqShRetry);
+    Emit.mov(WReg::w10, WReg::w12); // reuse casal's observed value (zero extra loads)
+    Emit.subs(Size::i32Bit, Reg::r13, Reg::r13, 1);
+    (void)Emit.b(Condition::CC_NE, &l_SrwAcqShLoop);
+    (void)Emit.b(&l_LeafFallbackEC);
+
+    AlignCode16();
+    Addrs.FastLeafReleaseSRWSh = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    Emit.movz(WReg::w13, 4); // bounded up to 4 casal attempts on reader-reader contention
+    Addrs.FastLeafReleaseSRWShFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, XReg::x0, 0);
+    (void)Emit.Bind(&l_SrwRelShLoop);
+    Emit.tst(Size::i32Bit, Reg::r10, 0xffff); // exclusive waiter or invalid exclusive-owned lock
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    // With low16 == 0, w10 == 0 iff owners == 0 (underflow guard).
+    (void)Emit.cbz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    Emit.sub(Size::i32Bit, Reg::r11, Reg::r10, 0x10, /*LSL12=*/true); // owners - 1 (0x00010000)
+    Emit.mov(WReg::w12, WReg::w10);
+    Addrs.FastLeafReleaseSRWShCasFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.casal(WReg::w12, WReg::w11, Reg::r0);
+    Emit.cmp(Size::i32Bit, Reg::r12, Reg::r10);
+    (void)Emit.b(Condition::CC_NE, &l_SrwRelShRetry);
+    EmitCallRetReturn();
+
+    (void)Emit.Bind(&l_SrwRelShRetry);
+    Emit.mov(WReg::w10, WReg::w12); // reuse casal's observed value (zero extra loads)
+    Emit.subs(Size::i32Bit, Reg::r13, Reg::r13, 1);
+    (void)Emit.b(Condition::CC_NE, &l_SrwRelShLoop);
+    (void)Emit.b(&l_LeafFallbackEC);
+
+    AlignCode16();
+    Addrs.FastLeafReleaseSRWEx = Emit.GetCursorAddress<uint64_t>();
+    Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    // 8-byte alignment check guarantees both natural alignment for 64-bit casal and (x0 & 0xfff) <= 0xff8.
+    Emit.tst(Size::i64Bit, Reg::r0, 7);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    Emit.movz(XReg::x10, 1); // expected = 0x0000000000010001 (excl=1, owners=1, shared_waiters=0)
+    Emit.movk(XReg::x10, 1, 16);
+    Emit.mov(XReg::x12, XReg::x10); // preserve expected value for post-CAS compare
+    Emit.mov(XReg::x11, XReg::zr);  // desired  = 0x0000000000000000 (unlocked)
+    Addrs.FastLeafReleaseSRWExFaultPC = Emit.GetCursorAddress<uint64_t>();
+    Emit.casal(XReg::x10, XReg::x11, Reg::r0);
+    Emit.cmp(Size::i64Bit, Reg::r10, Reg::r12);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
+    EmitCallRetReturn();
   }
 
-  AlignCode16();
-  Addrs.FastLeafEnterCS = Emit.GetCursorAddress<uint64_t>();
-  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
-  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
-  Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
-  Emit.cmp(Size::i64Bit, Reg::r10, 0xfe0);
-  (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
-  Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08); // &crit->LockCount
-  Emit.movn(WReg::w11, 0);                         // expected = -1
-  Emit.movz(WReg::w12, 0);                         // desired  = 0
-  Addrs.FastLeafEnterCSFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.casal(WReg::w11, WReg::w12, Reg::r10);
-  Emit.cmn(Size::i32Bit, Reg::r11, 1);
-  (void)Emit.b(Condition::CC_NE, &l_EcsContended);
-  Emit.ldr(WReg::w11, TEBReg, 0x48); // TEB->ClientId.UniqueThread (zero-extended into x11)
-  Emit.str(XReg::x11, XReg::x0, 0x10);
-  Emit.movz(WReg::w12, 1);
-  Emit.str(WReg::w12, XReg::x0, 0x0c);
-  (void)Emit.Bind(&l_EcsReturn);
-  Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
-  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
-  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
-  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
-  Emit.ret(XReg::x11);
-
-  (void)Emit.Bind(&l_EcsContended);
-  // LockCount != -1: handle recursive re-entry when the current thread already owns the CS.
-  // While we own the CS, no other thread can clear OwningThread or touch RecursionCount;
-  // LockCount is incremented atomically with ldaddal so concurrent waiters stay exact.
-  Emit.ldr(XReg::x11, XReg::x0, 0x10); // crit->OwningThread
-  Emit.ldr(WReg::w12, TEBReg, 0x48);   // TEB->ClientId.UniqueThread (zero-extended into x12)
-  (void)Emit.cbz(Size::i32Bit, Reg::r12, &l_LeafFallbackEC);
-  Emit.cmp(Size::i64Bit, Reg::r11, Reg::r12);
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  Emit.ldr(WReg::w12, XReg::x0, 0x0c); // crit->RecursionCount
-  Emit.cmp(Size::i32Bit, Reg::r12, 1);
-  (void)Emit.b(Condition::CC_LT, &l_LeafFallbackEC);
-  Emit.adds(Size::i32Bit, Reg::r12, Reg::r12, 1);
-  (void)Emit.b(Condition::CC_VS, &l_LeafFallbackEC);
-  Emit.movz(WReg::w11, 1);
-  Emit.ldaddal(WReg::w11, WReg::w11, Reg::r10); // InterlockedIncrement(&crit->LockCount)
-  Emit.str(WReg::w12, XReg::x0, 0x0c);          // crit->RecursionCount++
-  (void)Emit.b(&l_EcsReturn);
-
-  AlignCode16();
-  Addrs.FastLeafLeaveCS = Emit.GetCursorAddress<uint64_t>();
-  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
-  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
-  Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
-  Emit.cmp(Size::i64Bit, Reg::r10, 0xfe0);
-  (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
-  Addrs.FastLeafLeaveCSFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.ldr(WReg::w11, XReg::x0, 0x0c); // crit->RecursionCount
-  Emit.cmp(Size::i32Bit, Reg::r11, 1);
-  (void)Emit.b(Condition::CC_GT, &l_LcsRecursive);
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  Emit.ldr(WReg::w12, XReg::x0, 0x08); // crit->LockCount
-  (void)Emit.cbnz(Size::i32Bit, Reg::r12, &l_LeafFallbackEC);
-  Emit.ldr(XReg::x13, XReg::x0, 0x10); // save OwningThread for race restore
-  Addrs.FastLeafLeaveCSWriteFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.str(WReg::zr, XReg::x0, 0x0c); // crit->RecursionCount = 0
-  Emit.str(XReg::zr, XReg::x0, 0x10); // crit->OwningThread = 0
-  Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08);
-  Emit.movz(WReg::w11, 0); // expected = 0
-  Emit.movn(WReg::w12, 0); // desired  = -1
-  Emit.casal(WReg::w11, WReg::w12, Reg::r10);
-  (void)Emit.cbnz(Size::i32Bit, Reg::r11, &l_LcsRaceRestore);
-  (void)Emit.Bind(&l_LcsReturn);
-  Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
-  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
-  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
-  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
-  Emit.ret(XReg::x11);
-
-  (void)Emit.Bind(&l_LcsRecursive);
-  // RecursionCount > 1: verify ownership, decrement RecursionCount (stays >= 1), and
-  // atomically decrement LockCount. Because the current thread still owns the CS, no
-  // waiter needs waking even if LockCount remains >= 0.
-  Emit.ldr(XReg::x12, XReg::x0, 0x10); // crit->OwningThread
-  Emit.ldr(WReg::w13, TEBReg, 0x48);   // TEB->ClientId.UniqueThread (zero-extended into x13)
-  (void)Emit.cbz(Size::i32Bit, Reg::r13, &l_LeafFallbackEC);
-  Emit.cmp(Size::i64Bit, Reg::r12, Reg::r13);
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  Emit.sub(Size::i32Bit, Reg::r11, Reg::r11, 1);
-  Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08);
-  Emit.movn(WReg::w12, 0); // -1
-  Addrs.FastLeafLeaveCSRecWriteFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.str(WReg::w11, XReg::x0, 0x0c);          // crit->RecursionCount--
-  Emit.ldaddal(WReg::w12, WReg::w12, Reg::r10); // InterlockedDecrement(&crit->LockCount)
-  (void)Emit.b(&l_LcsReturn);
-
-  (void)Emit.Bind(&l_LcsRaceRestore);
-  // A waiter incremented LockCount before our casal, so we still own the lock:
-  // restore OwningThread and RecursionCount=1 and delegate wake-up to real RtlLeaveCriticalSection.
-  Emit.str(XReg::x13, XReg::x0, 0x10);
-  Emit.movz(WReg::w12, 1);
-  Emit.str(WReg::w12, XReg::x0, 0x0c);
-  (void)Emit.b(&l_LeafFallbackEC);
-
   // ---------------------------------------------------------------------------
-  // Wine SRWLock fast leaves (requires FEAT_LSE `casal`, Wine struct srw_lock ABI):
-  //   [15:0]  short exclusive_waiters (bit 0 = exclusive_lock, bits [15:1] = waiters * 2)
-  //   [31:16] unsigned short owners   (0 = unlocked, 1..65535 = shared owners, or 1 if exclusive)
-  // Note: RtlReleaseSRWLockExclusive is intentionally NOT accelerated because Wine
-  // unconditionally invokes RtlWakeAddressAll when exclusive_waiters == 0.
+  // Pure-ARM64 TEB/TLS Dispatcher stubs (emitted after FastLeafReleaseSRWEx on
+  // all hosts, regardless of SupportsAtomics, so indirect/far/patch-site calls
+  // execute directly in ARM64 without `blr x9` or CallRetSP spill/reload).
   // ---------------------------------------------------------------------------
   AlignCode16();
-  Addrs.FastLeafAcquireSRWEx = Emit.GetCursorAddress<uint64_t>();
+  Addrs.FastLeafTlsGetValue = Emit.GetCursorAddress<uint64_t>();
   Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
   (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
-  // 4-byte alignment check guarantees both natural alignment for 32-bit casal and (x0 & 0xfff) <= 0xffc.
-  Emit.tst(Size::i64Bit, Reg::r0, 3);
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  Emit.movz(WReg::w10, 0);          // expected = 0x00000000 (unlocked, 0 waiters)
-  Emit.movz(WReg::w11, 1);          // desired  = 0x00010001 (exclusive_waiters=1, owners=1)
-  Emit.movk(WReg::w11, 1, 16);
-  Addrs.FastLeafAcquireSRWExFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.casal(WReg::w10, WReg::w11, Reg::r0);
-  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
-  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
-  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
-  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
-  Emit.ret(XReg::x11);
+  Emit.cmp(Size::i32Bit, Reg::r0, 63);
+  (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+  Emit.add(Size::i64Bit, Reg::r10, TEBReg.R(), Reg::r0, ExtendedType::UXTW, 3);
+  Emit.ldr(XReg::x8, XReg::x10, 0x1480);
+  Emit.str(WReg::zr, TEBReg, 0x68);
+  EmitCallRetReturn();
 
   AlignCode16();
-  Addrs.FastLeafAcquireSRWSh = Emit.GetCursorAddress<uint64_t>();
+  Addrs.FastLeafGetCurrentThreadId = Emit.GetCursorAddress<uint64_t>();
   Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
   (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
-  Emit.tst(Size::i64Bit, Reg::r0, 3);
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  Emit.movz(WReg::w13, 4); // bounded up to 4 casal attempts on reader-reader contention
-  Addrs.FastLeafAcquireSRWShFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.ldr(WReg::w10, XReg::x0, 0);
-  (void)Emit.Bind(&l_SrwAcqShLoop);
-  Emit.tst(Size::i32Bit, Reg::r10, 0xffff); // exclusive_waiters != 0 (exclusive holder or waiter)
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  Emit.add(Size::i32Bit, Reg::r11, Reg::r10, 0x10, /*LSL12=*/true); // owners + 1 (0x00010000)
-  // Because low16 == 0, w11 == 0 iff owners == 0xffff (16-bit overflow guard).
-  (void)Emit.cbz(Size::i32Bit, Reg::r11, &l_LeafFallbackEC);
-  Emit.mov(WReg::w12, WReg::w10);
-  Addrs.FastLeafAcquireSRWShCasFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.casal(WReg::w12, WReg::w11, Reg::r0);
-  Emit.cmp(Size::i32Bit, Reg::r12, Reg::r10);
-  (void)Emit.b(Condition::CC_NE, &l_SrwAcqShRetry);
-  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
-  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
-  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
-  Emit.ret(XReg::x11);
-
-  (void)Emit.Bind(&l_SrwAcqShRetry);
-  Emit.mov(WReg::w10, WReg::w12); // reuse casal's observed value (zero extra loads)
-  Emit.subs(Size::i32Bit, Reg::r13, Reg::r13, 1);
-  (void)Emit.b(Condition::CC_NE, &l_SrwAcqShLoop);
-  (void)Emit.b(&l_LeafFallbackEC);
+  Emit.ldr(WReg::w8, TEBReg, 0x48);
+  EmitCallRetReturn();
 
   AlignCode16();
-  Addrs.FastLeafReleaseSRWSh = Emit.GetCursorAddress<uint64_t>();
+  Addrs.FastLeafGetCurrentProcessId = Emit.GetCursorAddress<uint64_t>();
   Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
   (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
-  Emit.tst(Size::i64Bit, Reg::r0, 3);
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  Emit.movz(WReg::w13, 4); // bounded up to 4 casal attempts on reader-reader contention
-  Addrs.FastLeafReleaseSRWShFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.ldr(WReg::w10, XReg::x0, 0);
-  (void)Emit.Bind(&l_SrwRelShLoop);
-  Emit.tst(Size::i32Bit, Reg::r10, 0xffff); // exclusive waiter or invalid exclusive-owned lock
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  // With low16 == 0, w10 == 0 iff owners == 0 (underflow guard).
-  (void)Emit.cbz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
-  Emit.sub(Size::i32Bit, Reg::r11, Reg::r10, 0x10, /*LSL12=*/true); // owners - 1 (0x00010000)
-  Emit.mov(WReg::w12, WReg::w10);
-  Addrs.FastLeafReleaseSRWShCasFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.casal(WReg::w12, WReg::w11, Reg::r0);
-  Emit.cmp(Size::i32Bit, Reg::r12, Reg::r10);
-  (void)Emit.b(Condition::CC_NE, &l_SrwRelShRetry);
-  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
-  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
-  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
-  Emit.ret(XReg::x11);
-
-  (void)Emit.Bind(&l_SrwRelShRetry);
-  Emit.mov(WReg::w10, WReg::w12); // reuse casal's observed value (zero extra loads)
-  Emit.subs(Size::i32Bit, Reg::r13, Reg::r13, 1);
-  (void)Emit.b(Condition::CC_NE, &l_SrwRelShLoop);
-  (void)Emit.b(&l_LeafFallbackEC);
+  Emit.ldr(WReg::w8, TEBReg, 0x40);
+  EmitCallRetReturn();
 
   AlignCode16();
-  Addrs.FastLeafReleaseSRWEx = Emit.GetCursorAddress<uint64_t>();
+  Addrs.FastLeafGetLastError = Emit.GetCursorAddress<uint64_t>();
   Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
   (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
-  // 8-byte alignment check guarantees both natural alignment for 64-bit casal and (x0 & 0xfff) <= 0xff8.
-  Emit.tst(Size::i64Bit, Reg::r0, 7);
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  Emit.movz(XReg::x10, 1);        // expected = 0x0000000000010001 (excl=1, owners=1, shared_waiters=0)
-  Emit.movk(XReg::x10, 1, 16);
-  Emit.mov(XReg::x12, XReg::x10); // preserve expected value for post-CAS compare
-  Emit.mov(XReg::x11, XReg::zr);  // desired  = 0x0000000000000000 (unlocked)
-  Addrs.FastLeafReleaseSRWExFaultPC = Emit.GetCursorAddress<uint64_t>();
-  Emit.casal(XReg::x10, XReg::x11, Reg::r0);
-  Emit.cmp(Size::i64Bit, Reg::r10, Reg::r12);
-  (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-  Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
-  Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
-  Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
-  (void)Emit.cbnz(Size::i64Bit, Reg::r12, &l_CallRetMiss);
-  (void)Emit.cbz(Size::i64Bit, Reg::r11, &l_CallRetMiss);
-  Emit.ret(XReg::x11);
+  Emit.ldr(WReg::w8, TEBReg, 0x68);
+  EmitCallRetReturn();
+
+  AlignCode16();
+  Addrs.FastLeafSetLastError = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.str(WReg::w0, TEBReg, 0x68);
+  EmitCallRetReturn();
+
+  AlignCode16();
+  Addrs.FastLeafGetCurrentThread = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.movn(XReg::x8, 1);
+  EmitCallRetReturn();
+
+  AlignCode16();
+  Addrs.FastLeafGetCurrentProcess = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.movn(XReg::x8, 0);
+  EmitCallRetReturn();
+
+  AlignCode16();
+  Addrs.FastLeafGetProcessHeap = Emit.GetCursorAddress<uint64_t>();
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.ldr(XReg::x10, TEBReg, 0x60);
+  (void)Emit.cbz(Size::i64Bit, Reg::r10, &l_LeafFallbackEC);
+  Emit.ldr(XReg::x8, XReg::x10, 0x30);
+  EmitCallRetReturn();
 
   return Addrs;
 }
@@ -815,27 +893,72 @@ inline uint64_t EmitArm64ECInlineQPCFastPath(ARMEmitter::Emitter& Emit, const Ar
   return StorePC;
 }
 
-// Emit the 8-instruction hot inline FastLeaf_TlsSetValue sequence directly at an ARM64EC
-// direct-CALL JIT site (PushCallRet == true, !RequiresFarARM64Jumps && !HasPatchSite).
-// Expects x28 == STATE, x18 == TEB, w0 == index, x1 == value, x23 == guest RSP.
-// Clobbers TMP1 (x10) and NZCV; falls through with RAX (x8) = 1 and GuestRSP += 8 on hit,
-// or branches to ColdFallback (leaving x0, x1, x8, x23 untouched) on SuspendDoorbell != 0 or w0 > 63.
-inline void EmitArm64ECInlineTlsSetValueFastPath(ARMEmitter::Emitter& Emit, const Arm64ECFastLeafOffsets& Offsets,
-                                                 ARMEmitter::ForwardLabel* ColdFallback) {
+// Emit the hot inline sequence directly at an ARM64EC direct-CALL or tail-JMP JIT site
+// (!RequiresFarARM64Jumps && !HasPatchSite) for any verified TEB/TLS leaf
+// (IsArm64ECInlineTEBLeafKind). Expects x28 == STATE, x18 == TEB, x0 == arg0, x1 == arg1,
+// x23 == guest RSP, x17 == REG_CALLRET_SP. Clobbers TMP1 (x10) and NZCV (and x9..x12 on
+// PushCallRet == false epilogue). On PushCallRet == true, falls through with result in x64 RAX
+// (x8) and GuestRSP += 8; on PushCallRet == false (tail-JMP FFS), pops GuestReturnRIP, verifies
+// CallRetStack (branching to RetMissColdStub on mismatch or zero host PC), and executes `ret x11`.
+// Branches to ColdFallback before any side effect (leaving x0, x1, x8, x17, x23, and TEB
+// untouched) on SuspendDoorbell != 0, idx >= 64, or null PEB.
+inline void EmitArm64ECInlineFastLeafFastPath(ARMEmitter::Emitter& Emit, const Arm64ECFastLeafOffsets& Offsets,
+                                              FEXCore::HLE::Arm64ECFastLeafKind LeafKind, ARMEmitter::ForwardLabel* ColdFallback,
+                                              bool PushCallRet = true, ARMEmitter::ForwardLabel* RetMissColdStub = nullptr) {
   using namespace ARMEmitter;
 
   constexpr auto StateReg = XReg::x28;
   constexpr auto GuestRSP = XReg::x23;
+  constexpr auto CallRetSP = XReg::x17;
   constexpr auto TEBReg = XReg::x18;
 
   Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
   (void)Emit.cbnz(Size::i32Bit, Reg::r10, ColdFallback);
-  Emit.cmp(Size::i32Bit, Reg::r0, 63);
-  (void)Emit.b(Condition::CC_HI, ColdFallback);
-  Emit.add(Size::i64Bit, Reg::r10, TEBReg.R(), Reg::r0, ExtendedType::UXTW, 3);
-  Emit.str(XReg::x1, XReg::x10, 0x1480);
-  Emit.movz(WReg::w8, 1);
-  Emit.add(Size::i64Bit, GuestRSP.R(), GuestRSP.R(), 8);
+
+  switch (LeafKind) {
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue:
+    Emit.cmp(Size::i32Bit, Reg::r0, 63);
+    (void)Emit.b(Condition::CC_HI, ColdFallback);
+    Emit.add(Size::i64Bit, Reg::r10, TEBReg.R(), Reg::r0, ExtendedType::UXTW, 3);
+    Emit.str(XReg::x1, XReg::x10, 0x1480);
+    Emit.movz(WReg::w8, 1);
+    break;
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsGetValue:
+    Emit.cmp(Size::i32Bit, Reg::r0, 63);
+    (void)Emit.b(Condition::CC_HI, ColdFallback);
+    Emit.add(Size::i64Bit, Reg::r10, TEBReg.R(), Reg::r0, ExtendedType::UXTW, 3);
+    Emit.ldr(XReg::x8, XReg::x10, 0x1480);
+    Emit.str(WReg::zr, TEBReg, 0x68);
+    break;
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThreadId: Emit.ldr(WReg::w8, TEBReg, 0x48); break;
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcessId: Emit.ldr(WReg::w8, TEBReg, 0x40); break;
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastGetLastError: Emit.ldr(WReg::w8, TEBReg, 0x68); break;
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastSetLastError: Emit.str(WReg::w0, TEBReg, 0x68); break;
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread: Emit.movn(XReg::x8, 1); break;
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess: Emit.movn(XReg::x8, 0); break;
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap:
+    Emit.ldr(XReg::x10, TEBReg, 0x60);
+    (void)Emit.cbz(Size::i64Bit, Reg::r10, ColdFallback);
+    Emit.ldr(XReg::x8, XReg::x10, 0x30);
+    break;
+  default: (void)Emit.b(ColdFallback); return;
+  }
+
+  if (PushCallRet) {
+    Emit.add(Size::i64Bit, GuestRSP.R(), GuestRSP.R(), 8);
+  } else {
+    Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+    Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+    Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+    (void)Emit.cbnz(Size::i64Bit, Reg::r12, RetMissColdStub);
+    (void)Emit.cbz(Size::i64Bit, Reg::r11, RetMissColdStub);
+    Emit.ret(XReg::x11);
+  }
+}
+
+inline void EmitArm64ECInlineTlsSetValueFastPath(ARMEmitter::Emitter& Emit, const Arm64ECFastLeafOffsets& Offsets,
+                                                 ARMEmitter::ForwardLabel* ColdFallback) {
+  EmitArm64ECInlineFastLeafFastPath(Emit, Offsets, FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue, ColdFallback);
 }
 
 struct Arm64ECIndirectTrampolineOffsets {
@@ -857,6 +980,14 @@ struct Arm64ECIndirectTrampolineOffsets {
   size_t FastLeafReleaseSRWSh {};
   size_t FastLeafReleaseSRWEx {};
   size_t FastLeafTlsSetValue {};
+  size_t FastLeafTlsGetValue {};
+  size_t FastLeafGetCurrentThreadId {};
+  size_t FastLeafGetCurrentProcessId {};
+  size_t FastLeafGetLastError {};
+  size_t FastLeafSetLastError {};
+  size_t FastLeafGetCurrentThread {};
+  size_t FastLeafGetCurrentProcess {};
+  size_t FastLeafGetProcessHeap {};
 
   constexpr size_t OffsetOfFastLeaf(FEXCore::HLE::Arm64ECFastLeafKind Kind) const {
     switch (Kind) {
@@ -873,6 +1004,14 @@ struct Arm64ECIndirectTrampolineOffsets {
     case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh: return FastLeafReleaseSRWSh;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx: return FastLeafReleaseSRWEx;
     case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue: return FastLeafTlsSetValue;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastTlsGetValue: return FastLeafTlsGetValue;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThreadId: return FastLeafGetCurrentThreadId;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcessId: return FastLeafGetCurrentProcessId;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetLastError: return FastLeafGetLastError;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastSetLastError: return FastLeafSetLastError;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread: return FastLeafGetCurrentThread;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess: return FastLeafGetCurrentProcess;
+    case FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap: return FastLeafGetProcessHeap;
     default: return 0;
     }
   }

@@ -672,6 +672,121 @@ inline bool ParsePeImageChpeDispatchRetRva(uint64_t ImageBase, ReadBytesFn&& Rea
   return true;
 }
 
+// Parses a mapped PE32+ image at `ImageBase` and extracts the RVAs of
+// `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_icall` (offset 0x20) and
+// `IMAGE_ARM64EC_METADATA::__os_arm64x_dispatch_icall_cfg` (offset 0x24).
+template<typename ReadBytesFn>
+inline bool
+ParsePeImageChpeDispatchICallRvas(uint64_t ImageBase, ReadBytesFn&& ReadBytes, uint32_t& OutDispatchICallRva, uint32_t& OutDispatchICallCfgRva) {
+  OutDispatchICallRva = 0;
+  OutDispatchICallCfgRva = 0;
+  if (ImageBase == 0) {
+    return false;
+  }
+
+  constexpr uint32_t DosHeaderSize = 0x40U;
+  constexpr uint32_t NtFileHeaderSize = 0x18U;
+  constexpr uint32_t OptDataDirOffset = 0x70U;
+  constexpr uint32_t LoadConfigDirIdx = 10U;
+  constexpr uint32_t MinOptHeaderSize = OptDataDirOffset + (LoadConfigDirIdx + 1U) * 8U;
+  constexpr uint32_t NtHeadersPrefixSize = NtFileHeaderSize + MinOptHeaderSize;
+  constexpr uint32_t LoadConfigChpePtrOffset = 0xC8U;
+  constexpr uint32_t MinLoadConfigSize = LoadConfigChpePtrOffset + sizeof(uint64_t);
+  constexpr uint32_t ChpeDispatchICallOffset = 0x20U;
+  constexpr uint32_t ChpeDispatchICallCfgOffset = 0x24U;
+  constexpr uint32_t MinChpeMetaSize = ChpeDispatchICallCfgOffset + sizeof(uint32_t); // 0x28
+
+  uint8_t DosHdr[DosHeaderSize];
+  if (!ReadBytes(ImageBase, DosHdr, sizeof(DosHdr))) {
+    return false;
+  }
+
+  uint16_t DosMagic {};
+  uint32_t PeOffset {};
+  std::memcpy(&DosMagic, DosHdr + 0x00, sizeof(DosMagic));
+  std::memcpy(&PeOffset, DosHdr + 0x3C, sizeof(PeOffset));
+  if (DosMagic != 0x5A4DU || PeOffset < DosHeaderSize || PeOffset > (~uint32_t {0} - NtHeadersPrefixSize) ||
+      PeOffset > (~uint64_t {0} - ImageBase)) {
+    return false;
+  }
+
+  uint8_t NtHdr[NtHeadersPrefixSize];
+  if (!ReadBytes(ImageBase + PeOffset, NtHdr, sizeof(NtHdr))) {
+    return false;
+  }
+
+  uint32_t NtSig {};
+  uint16_t SizeOfOptHeader {};
+  std::memcpy(&NtSig, NtHdr + 0x00, sizeof(NtSig));
+  std::memcpy(&SizeOfOptHeader, NtHdr + 0x14, sizeof(SizeOfOptHeader));
+  if (NtSig != 0x00004550U || SizeOfOptHeader < MinOptHeaderSize) {
+    return false;
+  }
+
+  const uint8_t* OptHdr = NtHdr + NtFileHeaderSize;
+  uint16_t OptMagic {};
+  uint32_t SizeOfImage {};
+  uint32_t NumberOfRvaAndSizes {};
+  uint32_t LoadConfigRva {};
+  uint32_t LoadConfigDirSize {};
+  std::memcpy(&OptMagic, OptHdr + 0x00, sizeof(OptMagic));
+  std::memcpy(&SizeOfImage, OptHdr + 0x38, sizeof(SizeOfImage));
+  std::memcpy(&NumberOfRvaAndSizes, OptHdr + 0x6C, sizeof(NumberOfRvaAndSizes));
+  std::memcpy(&LoadConfigRva, OptHdr + OptDataDirOffset + LoadConfigDirIdx * 8U, sizeof(LoadConfigRva));
+  std::memcpy(&LoadConfigDirSize, OptHdr + OptDataDirOffset + LoadConfigDirIdx * 8U + 4U, sizeof(LoadConfigDirSize));
+
+  const uint64_t HeadersEnd = uint64_t {PeOffset} + NtFileHeaderSize + SizeOfOptHeader;
+  if (OptMagic != 0x020BU || SizeOfImage < HeadersEnd || SizeOfImage > (~uint64_t {0} - ImageBase) ||
+      NumberOfRvaAndSizes <= LoadConfigDirIdx || LoadConfigRva == 0 || LoadConfigDirSize < MinLoadConfigSize ||
+      LoadConfigRva >= SizeOfImage || (SizeOfImage - LoadConfigRva) < MinLoadConfigSize) {
+    return false;
+  }
+
+  uint8_t LoadConfig[MinLoadConfigSize];
+  if (!ReadBytes(ImageBase + LoadConfigRva, LoadConfig, sizeof(LoadConfig))) {
+    return false;
+  }
+
+  uint32_t LoadConfigStructSize {};
+  uint64_t ChpeMetadataPtr {};
+  std::memcpy(&LoadConfigStructSize, LoadConfig + 0x00, sizeof(LoadConfigStructSize));
+  std::memcpy(&ChpeMetadataPtr, LoadConfig + LoadConfigChpePtrOffset, sizeof(ChpeMetadataPtr));
+  if (LoadConfigStructSize < MinLoadConfigSize || ChpeMetadataPtr <= ImageBase) {
+    return false;
+  }
+
+  const uint64_t ChpeMetaRva = ChpeMetadataPtr - ImageBase;
+  if (ChpeMetaRva >= SizeOfImage || (SizeOfImage - ChpeMetaRva) < MinChpeMetaSize) {
+    return false;
+  }
+
+  uint8_t ChpeMeta[MinChpeMetaSize];
+  if (!ReadBytes(ChpeMetadataPtr, ChpeMeta, sizeof(ChpeMeta))) {
+    return false;
+  }
+
+  uint32_t ChpeVersion {};
+  uint32_t DispatchICallRva {};
+  uint32_t DispatchICallCfgRva {};
+  std::memcpy(&ChpeVersion, ChpeMeta + 0x00, sizeof(ChpeVersion));
+  std::memcpy(&DispatchICallRva, ChpeMeta + ChpeDispatchICallOffset, sizeof(DispatchICallRva));
+  std::memcpy(&DispatchICallCfgRva, ChpeMeta + ChpeDispatchICallCfgOffset, sizeof(DispatchICallCfgRva));
+  if (ChpeVersion < 1U) {
+    return false;
+  }
+
+  const auto ValidSlotRva = [SizeOfImage](uint32_t Rva) -> bool {
+    return (Rva & 7U) == 0 && Rva < SizeOfImage && (SizeOfImage - Rva) >= sizeof(uint64_t);
+  };
+  if ((DispatchICallRva != 0 && !ValidSlotRva(DispatchICallRva)) || (DispatchICallCfgRva != 0 && !ValidSlotRva(DispatchICallCfgRva)) ||
+      (DispatchICallRva == 0 && DispatchICallCfgRva == 0)) {
+    return false;
+  }
+  OutDispatchICallRva = DispatchICallRva;
+  OutDispatchICallCfgRva = DispatchICallCfgRva;
+  return true;
+}
+
 inline bool ParsePeImageChpeDispatchRetRva(const uint8_t* ImageBytes, size_t ImageSize, uint64_t ImageBase, uint32_t& OutDispatchRetRva) {
   OutDispatchRetRva = 0;
   if (!ImageBytes || ImageSize == 0 || ImageBase == 0) {
@@ -740,8 +855,8 @@ inline Arm64ECPureLeafSafetyResult VerifyArm64ECPureLeafSafety(const uint32_t* I
            (Insn & 0x3E000000U) == 0x28000000U || (Insn & 0x3F000000U) == 0x18000000U;
   };
   auto IsSafeHintOrBarrier = [](uint32_t Insn) -> bool {
-    return Insn == 0xD503201FU || (Insn & 0xFFFFF0FFU) == 0xD503305FU || (Insn & 0xFFFFF0FFU) == 0xD503309FU ||
-           (Insn & 0xFFFFF0FFU) == 0xD50330BFU || (Insn & 0xFFFFF0FFU) == 0xD50330DFU;
+    return Insn == 0xD503201FU || (Insn & 0xFFFFFF3FU) == 0xD503241FU || (Insn & 0xFFFFF0FFU) == 0xD503305FU ||
+           (Insn & 0xFFFFF0FFU) == 0xD503309FU || (Insn & 0xFFFFF0FFU) == 0xD50330BFU || (Insn & 0xFFFFF0FFU) == 0xD50330DFU;
   };
   auto IsCondCmpInsn = [](uint32_t Insn) -> bool {
     return (Insn & 0x1FE00C10U) == 0x1A400000U || (Insn & 0x1FE00C10U) == 0x1A400800U;
@@ -1398,22 +1513,24 @@ inline Arm64ECPureLeafSafetyResult VerifyArm64ECPureLeafSafety(const uint32_t* I
   };
 }
 
-// Maximum number of bounded tail-jump hops (1-insn `b rel26` or 3-insn `adrp+ldr+br` IAT jump)
-// followed when resolving ARM64EC fast leaves.
-constexpr size_t ARM64EC_FAST_LEAF_MAX_HOPS = 2;
+// Maximum number of bounded tail-jump hops (1-insn `b rel26`, 3-insn `adrp+ldr+br` IAT jump,
+// or 5-insn LLD `__icall_helper_arm64ec` Main-IAT fallback for synthetic fast leaves) followed
+// when resolving ARM64EC fast leaves.
+constexpr size_t ARM64EC_FAST_LEAF_MAX_HOPS = 3;
 
 enum class Arm64ECFastLeafHopKind : uint8_t {
   None = 0,
-  DirectBranch, // 1 insn (4 bytes): `b rel26`
-  IatJump,      // 3 insns (12 bytes): `adrp xR; ldr xR, [xR, #off]; br xR`
+  DirectBranch,       // 1 insn (4 bytes): `b rel26`
+  IatJump,            // 3 insns (12 bytes): `adrp xR; ldr xR, [xR, #off]; br xR`
+  IcallHelperIatJump, // 5 insns (20 bytes): `adrp x11; ldr x11; adrp x10; add x10; b __icall_helper_arm64ec`
 };
 
 struct Arm64ECFastLeafDecodedHop {
   Arm64ECFastLeafHopKind Kind {Arm64ECFastLeafHopKind::None};
-  uint64_t BranchTarget {}; // Resolved target for DirectBranch (0 for IatJump)
-  uint64_t IatSlotAddr {};  // Resolved 8-byte IAT slot address for IatJump (0 for DirectBranch)
-  uint8_t ScratchReg {31};  // Register clobbered by IatJump (31 for DirectBranch)
-  uint8_t WrapperBytes {};  // 4 for DirectBranch, 12 for IatJump
+  uint64_t BranchTarget {}; // Resolved target for DirectBranch or __icall_helper_arm64ec for IcallHelperIatJump
+  uint64_t IatSlotAddr {};  // Resolved 8-byte IAT slot address for IatJump / IcallHelperIatJump
+  uint8_t ScratchReg {31};  // Register clobbered by IatJump (31 for DirectBranch / IcallHelperIatJump)
+  uint8_t WrapperBytes {};  // 4 for DirectBranch, 12 for IatJump, 20 for IcallHelperIatJump
 };
 
 struct Arm64ECFastLeafHopChain {
@@ -1425,6 +1542,11 @@ struct Arm64ECFastLeafHopChain {
   std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS> HopTargetAddr {};
   std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS> IatSlotAddr {};
   std::array<uint8_t, ARM64EC_FAST_LEAF_MAX_HOPS> HopSiteBytes {};
+  // Populated when an IcallHelperIatJump hop resolves through LLD's __icall_helper_arm64ec
+  // Main-IAT fallback (e.g. Wine kernel32 -import stubs when AuxiliaryIAT is unpatched).
+  uint64_t TargetFfsAddr {};
+  uint64_t IcallHelperAddr {};
+  uint64_t IcallCheckSlotAddr {};
 };
 
 // Scratch registers safe for a 3-insn `adrp xR; ldr xR, [xR, #off]; br xR` IAT hop executed
@@ -1499,9 +1621,209 @@ inline Arm64ECFastLeafDecodedHop DecodeArm64ECFastLeafHop(const uint32_t* Insns,
   return None;
 }
 
-// Follows up to ARM64EC_FAST_LEAF_MAX_HOPS (2) tail-jump hops starting at `EntryAddr`.
+// Decodes LLD's 5-instruction ARM64EC Main-IAT fallback stub (reached when AuxiliaryIAT is
+// unpatched, e.g. Wine `kernel32.dll` `-import` exports):
+//   adrp x11, __imp_<Name>
+//   ldr  x11, [x11, #off]
+//   adrp x10, <exit_thunk_page>
+//   add  x10, x10, #imm12
+//   b    __icall_helper_arm64ec
+// Only used for synthetic/inline fast leaves (never for Direct0Arg/Direct1Arg).
+inline Arm64ECFastLeafDecodedHop DecodeArm64ECIcallHelperFallback(const uint32_t* Insns, size_t NumInsns, uint64_t Pc) {
+  Arm64ECFastLeafDecodedHop None {};
+  if (!Insns || NumInsns < 5 || (Pc & 3ULL) != 0) {
+    return None;
+  }
+  const uint32_t Insn0 = Insns[0];
+  const uint32_t Insn1 = Insns[1];
+  const uint32_t Insn2 = Insns[2];
+  const uint32_t Insn3 = Insns[3];
+  const uint32_t Insn4 = Insns[4];
+
+  if ((Insn0 & 0x9F00001FU) != 0x9000000BU || // adrp x11, #page
+      (Insn1 & 0xFFC003FFU) != 0xF940016BU || // ldr  x11, [x11, #imm12*8]
+      (Insn2 & 0x9F00001FU) != 0x9000000AU || // adrp x10, #page
+      (Insn3 & 0xFFC003FFU) != 0x9100014AU || // add  x10, x10, #imm12
+      (Insn4 & 0xFC000000U) != 0x14000000U) { // b    rel26
+    return None;
+  }
+
+  const uint64_t ImmLo = (Insn0 >> 29U) & 0x3U;
+  const uint64_t ImmHi = (Insn0 >> 5U) & 0x7FFFFU;
+  const int64_t PageOff = Detail::SignExtendEntryBits((ImmHi << 2U) | ImmLo, 21) << 12;
+  const uint64_t PageBase = (Pc & ~uint64_t {0xFFFULL}) + static_cast<uint64_t>(PageOff);
+  const uint64_t SlotOff = static_cast<uint64_t>((Insn1 >> 10U) & 0xFFFU) * 8ULL;
+  const uint64_t SlotAddr = PageBase + SlotOff;
+  if (SlotAddr == 0 || SlotAddr < PageBase || (SlotAddr & 7ULL) != 0) {
+    return None;
+  }
+
+  const int64_t Imm26 = Detail::SignExtendEntryBits(Insn4 & 0x03FFFFFFU, 26);
+  if (Imm26 == 0) {
+    return None;
+  }
+  const int64_t HelperTarget = static_cast<int64_t>(Pc + 16ULL) + Imm26 * 4;
+  if (HelperTarget <= 0) {
+    return None;
+  }
+
+  return Arm64ECFastLeafDecodedHop {
+    .Kind = Arm64ECFastLeafHopKind::IcallHelperIatJump,
+    .BranchTarget = static_cast<uint64_t>(HelperTarget),
+    .IatSlotAddr = SlotAddr,
+    .ScratchReg = 31,
+    .WrapperBytes = 20,
+  };
+}
+
+// Verifies the exact 7-instruction (28-byte) `__icall_helper_arm64ec` helper emitted by
+// Wine's libwinecrt0 and llvm-mingw:
+//   stp x29, x30, [sp, #-0x10]!
+//   mov x29, sp
+//   adrp x16, __os_arm64x_dispatch_icall
+//   ldr  x16, [x16, #off]
+//   blr  x16
+//   ldp x29, x30, [sp], #0x10
+//   br  x11
+// On match, writes the decoded `__os_arm64x_dispatch_icall` slot address to `OutCheckSlotAddr`.
+inline bool VerifyArm64ECIcallHelper(const uint32_t* Insns, size_t NumInsns, uint64_t HelperPc, uint64_t& OutCheckSlotAddr) {
+  OutCheckSlotAddr = 0;
+  if (!Insns || NumInsns < 7 || (HelperPc & 3ULL) != 0) {
+    return false;
+  }
+  if (Insns[0] != 0xA9BF7BFDU ||                 // stp x29, x30, [sp, #-0x10]!
+      Insns[1] != 0x910003FDU ||                 // mov x29, sp
+      (Insns[2] & 0x9F00001FU) != 0x90000010U || // adrp x16, #page
+      (Insns[3] & 0xFFC003FFU) != 0xF9400210U || // ldr  x16, [x16, #imm12*8]
+      Insns[4] != 0xD63F0200U ||                 // blr x16
+      Insns[5] != 0xA8C17BFDU ||                 // ldp x29, x30, [sp], #0x10
+      Insns[6] != 0xD61F0160U) {                 // br  x11
+    return false;
+  }
+
+  const uint64_t AdrpPc = HelperPc + 8ULL;
+  const uint64_t ImmLo = (Insns[2] >> 29U) & 0x3U;
+  const uint64_t ImmHi = (Insns[2] >> 5U) & 0x7FFFFU;
+  const int64_t PageOff = Detail::SignExtendEntryBits((ImmHi << 2U) | ImmLo, 21) << 12;
+  const uint64_t PageBase = (AdrpPc & ~uint64_t {0xFFFULL}) + static_cast<uint64_t>(PageOff);
+  const uint64_t SlotOff = static_cast<uint64_t>((Insns[3] >> 10U) & 0xFFFU) * 8ULL;
+  const uint64_t SlotAddr = PageBase + SlotOff;
+  if (SlotAddr == 0 || SlotAddr < PageBase || (SlotAddr & 7ULL) != 0) {
+    return false;
+  }
+  OutCheckSlotAddr = SlotAddr;
+  return true;
+}
+
+// Follows up to ARM64EC_FAST_LEAF_MAX_HOPS (3) tail-jump hops starting at `EntryAddr`,
+// supporting DirectBranch, IatJump, and (when used for synthetic/inline fast leaves)
+// LLD's `__icall_helper_arm64ec` Main-IAT fallback -> unmodified 14B `.hexpthk` FFS -> NativeEC.
+template<typename ReadExecWordsFn, typename ReadRoIatSlotFn, typename IsValidEcTargetFn, typename ValidateIcallCheckSlotFn, typename CollapseTargetFfsFn>
+inline bool ResolveArm64ECFastLeafHopsWithIcallHelper(uint64_t EntryAddr, ReadExecWordsFn&& ReadExecWords, ReadRoIatSlotFn&& ReadRoIatSlot,
+                                                      IsValidEcTargetFn&& IsValidEcTarget, ValidateIcallCheckSlotFn&& ValidateIcallCheckSlot,
+                                                      CollapseTargetFfsFn&& CollapseTargetFfs, Arm64ECFastLeafHopChain& OutChain) {
+  OutChain = {};
+  if ((EntryAddr & 3ULL) != 0 || !IsValidEcTarget(EntryAddr)) {
+    return false;
+  }
+  OutChain.EntryAddr = EntryAddr;
+  OutChain.ResolvedAddr = EntryAddr;
+
+  for (size_t Hop = 0; Hop < ARM64EC_FAST_LEAF_MAX_HOPS; ++Hop) {
+    uint32_t Insns[5] {};
+    const size_t Count = ReadExecWords(OutChain.ResolvedAddr, Insns, 5);
+    if (Count == 0) {
+      return false;
+    }
+
+    auto Decoded = DecodeArm64ECFastLeafHop(Insns, Count, OutChain.ResolvedAddr);
+    if (Decoded.Kind == Arm64ECFastLeafHopKind::None) {
+      Decoded = DecodeArm64ECIcallHelperFallback(Insns, Count, OutChain.ResolvedAddr);
+    }
+    if (Decoded.Kind == Arm64ECFastLeafHopKind::None) {
+      return true;
+    }
+
+    uint64_t NextTarget = 0;
+    if (Decoded.Kind == Arm64ECFastLeafHopKind::DirectBranch) {
+      NextTarget = Decoded.BranchTarget;
+    } else if (Decoded.Kind == Arm64ECFastLeafHopKind::IatJump) {
+      if (!ReadRoIatSlot(Decoded.IatSlotAddr, NextTarget)) {
+        return false;
+      }
+    } else {
+      // IcallHelperIatJump: allow at most one per chain so tracking fields stay exact.
+      if (OutChain.IcallHelperAddr != 0 || !IsValidEcTarget(Decoded.BranchTarget)) {
+        return false;
+      }
+      uint32_t HelperInsns[7] {};
+      const size_t HelperCount = ReadExecWords(Decoded.BranchTarget, HelperInsns, 7);
+      uint64_t CheckSlotAddr = 0;
+      if (!VerifyArm64ECIcallHelper(HelperInsns, HelperCount, Decoded.BranchTarget, CheckSlotAddr) ||
+          !ValidateIcallCheckSlot(Decoded.BranchTarget, CheckSlotAddr)) {
+        return false;
+      }
+      uint64_t RawTarget = 0;
+      if (!ReadRoIatSlot(Decoded.IatSlotAddr, RawTarget)) {
+        return false;
+      }
+      uint64_t TargetFfs = 0;
+      if (IsValidEcTarget(RawTarget)) {
+        NextTarget = RawTarget;
+      } else if (CollapseTargetFfs(RawTarget, NextTarget)) {
+        TargetFfs = RawTarget;
+      } else {
+        return false;
+      }
+      OutChain.IcallHelperAddr = Decoded.BranchTarget;
+      OutChain.IcallCheckSlotAddr = CheckSlotAddr;
+      OutChain.TargetFfsAddr = TargetFfs;
+      OutChain.ClobberedRegMask |= (1U << 10) | (1U << 11) | (1U << 16);
+    }
+
+    if (NextTarget == OutChain.EntryAddr) {
+      return false; // Reject cycle.
+    }
+    for (uint8_t prev = 0; prev < OutChain.HopCount; ++prev) {
+      if (NextTarget == OutChain.HopTargetAddr[prev]) {
+        return false; // Reject cycle.
+      }
+    }
+    if (!IsValidEcTarget(NextTarget)) {
+      return false;
+    }
+
+    OutChain.HopTargetAddr[Hop] = NextTarget;
+    OutChain.IatSlotAddr[Hop] = Decoded.IatSlotAddr;
+    OutChain.HopSiteBytes[Hop] = Decoded.WrapperBytes;
+    if (Decoded.Kind == Arm64ECFastLeafHopKind::IatJump) {
+      OutChain.ClobberedRegMask |= (1U << Decoded.ScratchReg);
+      if (Decoded.ScratchReg == 0) {
+        OutChain.ClobbersX0 = true;
+      }
+    }
+    OutChain.HopCount = static_cast<uint8_t>(Hop + 1);
+    OutChain.ResolvedAddr = NextTarget;
+  }
+
+  // After following ARM64EC_FAST_LEAF_MAX_HOPS hops, reject if the resolved address is still another hop.
+  uint32_t FinalInsns[5] {};
+  const size_t FinalCount = ReadExecWords(OutChain.ResolvedAddr, FinalInsns, 5);
+  if (FinalCount == 0) {
+    return false;
+  }
+  if (DecodeArm64ECFastLeafHop(FinalInsns, FinalCount, OutChain.ResolvedAddr).Kind != Arm64ECFastLeafHopKind::None ||
+      DecodeArm64ECIcallHelperFallback(FinalInsns, FinalCount, OutChain.ResolvedAddr).Kind != Arm64ECFastLeafHopKind::None) {
+    return false;
+  }
+  return true;
+}
+
+// Follows up to ARM64EC_FAST_LEAF_MAX_HOPS (3) direct tail-jump hops (`b` / `adrp+ldr+br`)
+// starting at `EntryAddr` (never accepts `__icall_helper_arm64ec` Main-IAT fallbacks; safe for
+// Direct0Arg/Direct1Arg leaves executed directly via `blr x9`).
 // Returns false if a decoded hop points to an invalid/writable IAT slot, an invalid/non-EC target,
-// a cycle, or exceeds the 2-hop bound (a 3rd hop at the resolved address).
+// a cycle, or exceeds the 3-hop bound (a 4th hop at the resolved address).
 // Returns true with `OutChain.HopCount == 0` when `EntryAddr` is already a non-hop body.
 template<typename ReadExecCodeFn, typename ReadRoIatSlotFn, typename IsValidEcTargetFn>
 inline bool ResolveArm64ECFastLeafHops(uint64_t EntryAddr, ReadExecCodeFn&& ReadExecCode, ReadRoIatSlotFn&& ReadRoIatSlot,
@@ -1533,8 +1855,13 @@ inline bool ResolveArm64ECFastLeafHops(uint64_t EntryAddr, ReadExecCodeFn&& Read
       }
     }
 
-    if (NextTarget == OutChain.EntryAddr || (OutChain.HopCount > 0 && NextTarget == OutChain.HopTargetAddr[0])) {
+    if (NextTarget == OutChain.EntryAddr) {
       return false; // Reject cycle.
+    }
+    for (uint8_t prev = 0; prev < OutChain.HopCount; ++prev) {
+      if (NextTarget == OutChain.HopTargetAddr[prev]) {
+        return false; // Reject cycle.
+      }
     }
     if (!IsValidEcTarget(NextTarget)) {
       return false;
@@ -1553,7 +1880,7 @@ inline bool ResolveArm64ECFastLeafHops(uint64_t EntryAddr, ReadExecCodeFn&& Read
     OutChain.ResolvedAddr = NextTarget;
   }
 
-  // After following 2 hops, reject if the resolved address is still another hop (3+ hop chain).
+  // After following ARM64EC_FAST_LEAF_MAX_HOPS hops, reject if the resolved address is still another hop.
   uint32_t FinalInsns[3] {};
   const size_t FinalCount = ReadExecCode(OutChain.ResolvedAddr, FinalInsns);
   if (FinalCount == 0) {
@@ -1579,13 +1906,15 @@ struct Arm64ECFastLeafRangeMatch {
   }
 };
 
-// Page-granularity overlap check across every code/IAT range owned by a (0..2)-hop fast-leaf entry:
-// FFS (14 bytes), entry wrapper site, intermediate hop site, IAT slot(s) (8 bytes each), and
+// Page-granularity overlap check across every code/IAT range owned by a (0..3)-hop fast-leaf entry:
+// FFS (14 bytes), entry wrapper site, intermediate hop sites, IAT slot(s) (8 bytes each), optional
+// `__icall_helper_arm64ec` (28 bytes), CHPE check slot (8 bytes), target FFS (14 bytes), and
 // resolved target body (`ResolvedBodyBytes`).
 inline Arm64ECFastLeafRangeMatch MatchArm64ECFastLeafRanges(
   uint64_t FFSAddr, uint64_t EntryAddr, uint64_t ResolvedAddr, uint32_t ResolvedBodyBytes, uint8_t HopCount,
   const std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopTargetAddr, const std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS>& IatSlotAddr,
-  const std::array<uint8_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopSiteBytes, uint64_t RangeStart, uint64_t RangeSize, uint64_t PageSize = 4096) {
+  const std::array<uint8_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopSiteBytes, uint64_t RangeStart, uint64_t RangeSize, uint64_t PageSize = 4096,
+  uint64_t TargetFfsAddr = 0, uint64_t IcallHelperAddr = 0, uint64_t IcallCheckSlotAddr = 0) {
   Arm64ECFastLeafRangeMatch Result {};
   if (RangeSize == 0 || PageSize == 0 || (PageSize & (PageSize - 1)) != 0) {
     return Result;
@@ -1633,6 +1962,15 @@ inline Arm64ECFastLeafRangeMatch MatchArm64ECFastLeafRanges(
       Result.TargetHit = true;
     }
   }
+  if (IcallHelperAddr != 0 && Overlaps(IcallHelperAddr, 28, QueryRange)) {
+    Result.WrapperHit = true;
+  }
+  if (IcallCheckSlotAddr != 0 && Overlaps(IcallCheckSlotAddr, sizeof(uint64_t), QueryRange)) {
+    Result.IatHit = true;
+  }
+  if (TargetFfsAddr != 0 && Overlaps(TargetFfsAddr, 14, QueryRange)) {
+    Result.TargetHit = true;
+  }
   if (ResolvedAddr != 0 && Overlaps(ResolvedAddr, BodyLen, QueryRange)) {
     Result.TargetHit = true;
   }
@@ -1640,7 +1978,7 @@ inline Arm64ECFastLeafRangeMatch MatchArm64ECFastLeafRanges(
 }
 
 // Checks whether a faulting `Pc` lies inside either the resolved direct-leaf body or any hop
-// wrapper instruction belonging to a registered (0..2)-hop direct leaf entry.
+// wrapper instruction belonging to a registered (0..3)-hop direct leaf entry.
 inline bool IsPcInArm64ECFastLeafChain(uint64_t Pc, uint64_t EntryAddr, uint64_t ResolvedAddr, uint32_t VerifiedBodySize, uint8_t HopCount,
                                        const std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopTargetAddr,
                                        const std::array<uint8_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopSiteBytes) {
@@ -1657,8 +1995,10 @@ inline bool IsPcInArm64ECFastLeafChain(uint64_t Pc, uint64_t EntryAddr, uint64_t
   if (HopSiteBytes[0] != 0 && Pc >= EntryAddr && Pc < EntryAddr + HopSiteBytes[0]) {
     return true;
   }
-  if (ClampedHops > 1 && HopSiteBytes[1] != 0 && Pc >= HopTargetAddr[0] && Pc < HopTargetAddr[0] + HopSiteBytes[1]) {
-    return true;
+  for (uint8_t h = 1; h < ClampedHops; ++h) {
+    if (HopSiteBytes[h] != 0 && Pc >= HopTargetAddr[h - 1] && Pc < HopTargetAddr[h - 1] + HopSiteBytes[h]) {
+      return true;
+    }
   }
   return false;
 }
@@ -1690,6 +2030,71 @@ inline bool TryCollapseArm64ECFfsHop(uint64_t TargetRIP, IsEcCodeFn&& IsEcCode, 
     return false;
   }
   OutNativeEC = NativeEC;
+  return true;
+}
+
+struct Arm64ECFfsCollapseResult {
+  uint64_t NativeEC {};
+  uint64_t FfsAddr {};
+  // Non-zero when collapsed through a 6-byte x64 `ff 25 <rel32>` (`jmpq *[RO IAT]`) thunk
+  // (e.g. Wine `kernel32!SetLastError` -> RO IAT -> `ntdll!RtlSetLastWin32Error` FFS).
+  uint64_t IatThunkAddr {};
+  uint64_t IatSlotAddr {};
+};
+
+// Collapses either:
+//  1. A direct 16B-aligned 14-byte `.hexpthk` FFS -> NativeEC, OR
+//  2. A 6-byte read-only x64 `ff 25 <rel32>` import thunk -> read-only 8-byte IAT slot ->
+//     16B-aligned 14-byte `.hexpthk` FFS -> NativeEC.
+// Returns every intermediate address in `OutResult` so callers record all touched pages in CodePages.
+template<typename IsEcCodeFn, typename IsReadOnlyExecFn, typename IsReadOnlyDataFn, typename ReadBytesFn>
+inline bool
+TryCollapseArm64ECFfsOrImportThunkHop(uint64_t TargetRIP, IsEcCodeFn&& IsEcCode, IsReadOnlyExecFn&& IsReadOnlyExec,
+                                      IsReadOnlyDataFn&& IsReadOnlyData, ReadBytesFn&& ReadBytes, Arm64ECFfsCollapseResult& OutResult) {
+  OutResult = {};
+  uint64_t NativeEC {};
+  if (TryCollapseArm64ECFfsHop(TargetRIP, IsEcCode, IsReadOnlyExec, ReadBytes, NativeEC)) {
+    OutResult.NativeEC = NativeEC;
+    OutResult.FfsAddr = TargetRIP;
+    return true;
+  }
+
+  constexpr size_t JmpThunkLen = 6;
+  constexpr uint64_t MaxUserAddr = 1ULL << 47;
+  if (TargetRIP == 0 || TargetRIP >= MaxUserAddr || (MaxUserAddr - TargetRIP) < JmpThunkLen) {
+    return false;
+  }
+  if (IsEcCode(TargetRIP) || !IsReadOnlyExec(TargetRIP, JmpThunkLen)) {
+    return false;
+  }
+  uint8_t ThunkBytes[JmpThunkLen];
+  if (!ReadBytes(TargetRIP, ThunkBytes, JmpThunkLen) || ThunkBytes[0] != 0xFFU || ThunkBytes[1] != 0x25U) {
+    return false;
+  }
+
+  int32_t Disp32 {};
+  std::memcpy(&Disp32, ThunkBytes + 2, sizeof(Disp32));
+  const int64_t SlotSigned = static_cast<int64_t>(TargetRIP + JmpThunkLen) + static_cast<int64_t>(Disp32);
+  if (SlotSigned <= 0) {
+    return false;
+  }
+  const uint64_t SlotAddr = static_cast<uint64_t>(SlotSigned);
+  if (SlotAddr >= MaxUserAddr || (MaxUserAddr - SlotAddr) < sizeof(uint64_t) || !IsReadOnlyData(SlotAddr, sizeof(uint64_t))) {
+    return false;
+  }
+
+  uint64_t FfsAddr {};
+  if (!ReadBytes(SlotAddr, reinterpret_cast<uint8_t*>(&FfsAddr), sizeof(FfsAddr))) {
+    return false;
+  }
+  if (!TryCollapseArm64ECFfsHop(FfsAddr, IsEcCode, IsReadOnlyExec, ReadBytes, NativeEC)) {
+    return false;
+  }
+
+  OutResult.NativeEC = NativeEC;
+  OutResult.FfsAddr = FfsAddr;
+  OutResult.IatThunkAddr = TargetRIP;
+  OutResult.IatSlotAddr = SlotAddr;
   return true;
 }
 
@@ -1727,13 +2132,14 @@ inline bool AddArm64ECTrackedPageRange(uint64_t Addr, uint64_t Size, std::span<u
   return true;
 }
 
-// Collects every deduplicated page start owned by a (0..2)-hop fast-leaf entry (optional FFS,
-// wrapper entry site, intermediate hop sites, RO IAT slots, and verified resolved target body).
-inline bool CollectArm64ECFastLeafChainPages(uint64_t FFSAddr, uint64_t EntryAddr, uint64_t ResolvedAddr, uint32_t ResolvedBodyBytes,
-                                             uint8_t HopCount, const std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopTargetAddr,
-                                             const std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS>& IatSlotAddr,
-                                             const std::array<uint8_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopSiteBytes,
-                                             std::span<uint64_t> OutPages, size_t& OutCount, uint64_t PageSize = 4096) {
+// Collects every deduplicated page start owned by a (0..3)-hop fast-leaf entry (optional FFS,
+// wrapper entry site, intermediate hop sites, RO IAT slots, optional `__icall_helper_arm64ec` /
+// CHPE check slot / target FFS, and verified resolved target body).
+inline bool CollectArm64ECFastLeafChainPages(
+  uint64_t FFSAddr, uint64_t EntryAddr, uint64_t ResolvedAddr, uint32_t ResolvedBodyBytes, uint8_t HopCount,
+  const std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopTargetAddr, const std::array<uint64_t, ARM64EC_FAST_LEAF_MAX_HOPS>& IatSlotAddr,
+  const std::array<uint8_t, ARM64EC_FAST_LEAF_MAX_HOPS>& HopSiteBytes, std::span<uint64_t> OutPages, size_t& OutCount,
+  uint64_t PageSize = 4096, uint64_t TargetFfsAddr = 0, uint64_t IcallHelperAddr = 0, uint64_t IcallCheckSlotAddr = 0) {
   const uint32_t BodyLen = ResolvedBodyBytes ? ResolvedBodyBytes : 4U;
   if (FFSAddr != 0 && !AddArm64ECTrackedPageRange(FFSAddr, 14, OutPages, OutCount, PageSize)) {
     return false;
@@ -1757,6 +2163,15 @@ inline bool CollectArm64ECFastLeafChainPages(uint64_t FFSAddr, uint64_t EntryAdd
         !AddArm64ECTrackedPageRange(HopTargetAddr[h], HopSiteBytes[h + 1] ? HopSiteBytes[h + 1] : 4U, OutPages, OutCount, PageSize)) {
       return false;
     }
+  }
+  if (IcallHelperAddr != 0 && !AddArm64ECTrackedPageRange(IcallHelperAddr, 28, OutPages, OutCount, PageSize)) {
+    return false;
+  }
+  if (IcallCheckSlotAddr != 0 && !AddArm64ECTrackedPageRange(IcallCheckSlotAddr, sizeof(uint64_t), OutPages, OutCount, PageSize)) {
+    return false;
+  }
+  if (TargetFfsAddr != 0 && !AddArm64ECTrackedPageRange(TargetFfsAddr, 14, OutPages, OutCount, PageSize)) {
+    return false;
   }
   if (ResolvedAddr != 0 && !AddArm64ECTrackedPageRange(ResolvedAddr, BodyLen, OutPages, OutCount, PageSize)) {
     return false;

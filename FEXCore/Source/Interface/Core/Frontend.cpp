@@ -3782,13 +3782,17 @@ bool Decoder::TryDevirtualizeIndirectBranch(const uint8_t* BaseInstStream) {
   RecordRangePages(SlotAddr, PtrSize);
 
 #ifdef ARCHITECTURE_arm64ec
-  // 1-hop ARM64EC `.hexpthk` FFS collapse: if the read-only IAT slot targets an unmodified
-  // 16B-aligned 14-byte `.hexpthk` fast-forward sequence on a read-only executable page, collapse
+  // 1-hop ARM64EC `.hexpthk` FFS collapse (or 2-hop x64 `ff 25 <rel32>` -> RO IAT -> `.hexpthk` FFS):
+  // if the read-only IAT slot targets an unmodified 16B-aligned 14-byte `.hexpthk` fast-forward
+  // sequence (directly or via a 6-byte x64 import thunk on a read-only executable page), collapse
   // directly to NativeEC so the callsite becomes a direct-CALL exit (`PushCallRet == true`).
   if (Is64Bit) {
-    uint64_t NativeEC = 0;
+    FEXCore::Arm64ECFfsCollapseResult Collapse {};
     const auto IsEcCode = [](uint64_t Addr) -> bool {
       return Addr < (1ULL << 47) && RtlIsEcCode(Addr);
+    };
+    const auto IsReadOnlyData = [this](uint64_t Addr, size_t Len) -> bool {
+      return CTX->SyscallHandler->IsGuestRangeReadOnly(Thread, Addr, Len, DecodeInst->PC);
     };
     const auto IsReadOnlyExec = [this](uint64_t Addr, size_t Len) -> bool {
       if (!CTX->SyscallHandler->IsGuestRangeReadOnly(Thread, Addr, Len, DecodeInst->PC)) {
@@ -3804,9 +3808,13 @@ bool Decoder::TryDevirtualizeIndirectBranch(const uint8_t* BaseInstStream) {
     const auto ReadBytes = [](uint64_t Addr, uint8_t* Dst, size_t Len) -> bool {
       return FEXCore::FaultSafeGuestRead::CopyGuestBytes(Dst, reinterpret_cast<const void*>(Addr), Len) == Len;
     };
-    if (FEXCore::TryCollapseArm64ECFfsHop(TargetRIP, IsEcCode, IsReadOnlyExec, ReadBytes, NativeEC)) {
-      RecordRangePages(TargetRIP, 14);
-      TargetRIP = NativeEC;
+    if (FEXCore::TryCollapseArm64ECFfsOrImportThunkHop(TargetRIP, IsEcCode, IsReadOnlyExec, IsReadOnlyData, ReadBytes, Collapse)) {
+      if (Collapse.IatThunkAddr != 0) {
+        RecordRangePages(Collapse.IatThunkAddr, 6);
+        RecordRangePages(Collapse.IatSlotAddr, sizeof(uint64_t));
+      }
+      RecordRangePages(Collapse.FfsAddr, 14);
+      TargetRIP = Collapse.NativeEC;
     }
   }
 #endif

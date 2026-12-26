@@ -71,7 +71,16 @@ struct alignas(64) MockIndirectFrame {
   uint64_t CallRetSP {};  // +0xB0
   uint64_t CallRetUse {}; // +0xB8 (follows CallRetSP for stp)
   uint64_t ExitFunctionECFused[FEXCore::ARM64EC_FUSED_ENTRY_COUNT] {};
-  uint8_t PadToDoorbell[0x530 - (0xC0 + FEXCore::ARM64EC_FUSED_ENTRY_COUNT * sizeof(uint64_t))] {};
+  uint64_t FastLeafTlsSetValue {};
+  uint64_t FastLeafTlsGetValue {};
+  uint64_t FastLeafGetCurrentThreadId {};
+  uint64_t FastLeafGetCurrentProcessId {};
+  uint64_t FastLeafGetLastError {};
+  uint64_t FastLeafSetLastError {};
+  uint64_t FastLeafGetCurrentThread {};
+  uint64_t FastLeafGetCurrentProcess {};
+  uint64_t FastLeafGetProcessHeap {};
+  uint8_t PadToDoorbell[0x530 - (0xC0 + (FEXCore::ARM64EC_FUSED_ENTRY_COUNT + 9) * sizeof(uint64_t))] {};
   uint32_t SuspendDoorbell {}; // +0x530
   uint8_t AFPActive {};        // +0x534
   uint8_t PadEnd[3] {};
@@ -82,9 +91,12 @@ static_assert(offsetof(MockIndirectFrame, SuspendDoorbell) == 0x530);
 static_assert(offsetof(MockIndirectFrame, AFPActive) == 0x534);
 
 struct alignas(64) MockPEB {
-  uint8_t Pad[0x368] {};
+  uint8_t Pad0[0x30] {};
+  uint64_t ProcessHeap {}; // +0x30
+  uint8_t Pad1[0x368 - 0x38] {};
   uint64_t* EcCodeBitMap {}; // +0x368
 };
+static_assert(offsetof(MockPEB, ProcessHeap) == 0x30);
 static_assert(offsetof(MockPEB, EcCodeBitMap) == 0x368);
 
 struct alignas(64) MockCPUArea {
@@ -99,15 +111,23 @@ static_assert(offsetof(MockCPUArea, EmulatorStackBase) == 0x08);
 static_assert(offsetof(MockCPUArea, EmulatorData0) == 0x30);
 
 struct alignas(64) MockTEB {
-  uint8_t Pad0[0x48] {};
+  uint8_t Pad0[0x40] {};
+  uint32_t UniqueProcess {}; // +0x40
+  uint32_t PadProcess {};
   uint32_t UniqueThread {}; // +0x48
   uint8_t Pad1[0x60 - 0x4C] {};
   MockPEB* Peb {}; // +0x60
-  uint8_t Pad2[0x1788 - 0x68] {};
+  uint32_t LastErrorValue {}; // +0x68
+  uint8_t Pad2[0x1480 - 0x6C] {};
+  uint64_t TlsSlots[64] {}; // +0x1480
+  uint8_t Pad3[0x1788 - 0x1680] {};
   MockCPUArea* CpuArea {}; // +0x1788
 };
+static_assert(offsetof(MockTEB, UniqueProcess) == 0x40);
 static_assert(offsetof(MockTEB, UniqueThread) == 0x48);
 static_assert(offsetof(MockTEB, Peb) == 0x60);
+static_assert(offsetof(MockTEB, LastErrorValue) == 0x68);
+static_assert(offsetof(MockTEB, TlsSlots) == 0x1480);
 static_assert(offsetof(MockTEB, CpuArea) == 0x1788);
 
 struct MockCriticalSection {
@@ -148,6 +168,15 @@ FEXCore::CPU::Arm64ECIndirectTrampolineOffsets MakeMockTrampolineOffsets() {
     .FastLeafAcquireSRWSh = offsetof(MockIndirectFrame, FastLeafAcquireSRWSh),
     .FastLeafReleaseSRWSh = offsetof(MockIndirectFrame, FastLeafReleaseSRWSh),
     .FastLeafReleaseSRWEx = offsetof(MockIndirectFrame, FastLeafReleaseSRWEx),
+    .FastLeafTlsSetValue = offsetof(MockIndirectFrame, FastLeafTlsSetValue),
+    .FastLeafTlsGetValue = offsetof(MockIndirectFrame, FastLeafTlsGetValue),
+    .FastLeafGetCurrentThreadId = offsetof(MockIndirectFrame, FastLeafGetCurrentThreadId),
+    .FastLeafGetCurrentProcessId = offsetof(MockIndirectFrame, FastLeafGetCurrentProcessId),
+    .FastLeafGetLastError = offsetof(MockIndirectFrame, FastLeafGetLastError),
+    .FastLeafSetLastError = offsetof(MockIndirectFrame, FastLeafSetLastError),
+    .FastLeafGetCurrentThread = offsetof(MockIndirectFrame, FastLeafGetCurrentThread),
+    .FastLeafGetCurrentProcess = offsetof(MockIndirectFrame, FastLeafGetCurrentProcess),
+    .FastLeafGetProcessHeap = offsetof(MockIndirectFrame, FastLeafGetProcessHeap),
   };
 }
 
@@ -209,6 +238,7 @@ struct TrampolineSimHarness {
   uint64_t TrampolineRegionOffset {};
 
   MockIndirectFrame Frame {};
+  MockPEB PEB {};
   MockTEB TEB {};
   MockCPUArea CpuArea {};
   std::array<uint64_t, 64> GuestStack {};
@@ -567,11 +597,23 @@ struct TrampolineSimHarness {
     Frame.FastLeafAcquireSRWSh = Addrs.FastLeafAcquireSRWSh;
     Frame.FastLeafReleaseSRWSh = Addrs.FastLeafReleaseSRWSh;
     Frame.FastLeafReleaseSRWEx = Addrs.FastLeafReleaseSRWEx;
+    Frame.FastLeafTlsSetValue = Addrs.FastLeafTlsSetValue;
+    Frame.FastLeafTlsGetValue = Addrs.FastLeafTlsGetValue;
+    Frame.FastLeafGetCurrentThreadId = Addrs.FastLeafGetCurrentThreadId;
+    Frame.FastLeafGetCurrentProcessId = Addrs.FastLeafGetCurrentProcessId;
+    Frame.FastLeafGetLastError = Addrs.FastLeafGetLastError;
+    Frame.FastLeafSetLastError = Addrs.FastLeafSetLastError;
+    Frame.FastLeafGetCurrentThread = Addrs.FastLeafGetCurrentThread;
+    Frame.FastLeafGetCurrentProcess = Addrs.FastLeafGetCurrentProcess;
+    Frame.FastLeafGetProcessHeap = Addrs.FastLeafGetProcessHeap;
     for (size_t i = 0; i < FEXCore::ARM64EC_FUSED_ENTRY_COUNT; ++i) {
       Frame.ExitFunctionECFused[i] = FusedStubPC[i];
     }
 
+    PEB.ProcessHeap = 0x0000'0000'2468'A000ULL;
+    TEB.UniqueProcess = 0x4242U;
     TEB.UniqueThread = 0x1337;
+    TEB.Peb = &PEB;
     TEB.CpuArea = &CpuArea;
     CpuArea.InSimulation = 1;
     CpuArea.EmulatorData0 = reinterpret_cast<uint64_t>(&Frame);
@@ -926,6 +968,21 @@ TEST_CASE("ARM64EC indirect trampoline exact instruction encoding and size bound
       CHECK(Words[1] == (0xD2800009U | (0x5670U << 5U)));
       CHECK(Words[2] == (0xF2A00009U | (0x1234U << 5U)));
       CHECK(Words[3] == (0xF2C00009U | (0x7FF8U << 5U)));
+      CHECK(Words[4] == BrX11Insn);
+    }
+
+    // Pure-ARM64 TEB/TLS FastLeaf kinds each load their dedicated Dispatcher stub pointer (5 insns / 20B).
+    for (const auto LeafKind : {FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue, FEXCore::HLE::Arm64ECFastLeafKind::FastTlsGetValue,
+                                FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThreadId,
+                                FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcessId, FEXCore::HLE::Arm64ECFastLeafKind::FastGetLastError,
+                                FEXCore::HLE::Arm64ECFastLeafKind::FastSetLastError, FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread,
+                                FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess, FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap}) {
+      std::array<uint32_t, 16> Words {};
+      ARMEmitter::Emitter Emit(reinterpret_cast<uint8_t*>(Words.data()), Words.size() * sizeof(uint32_t));
+      const size_t Bytes = FEXCore::CPU::EmitArm64ECIndirectTrampoline(
+        Emit, Offsets, NativePC48, {.Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::FastLeaf, .FastLeafKind = LeafKind, .NativeBodySize = 12});
+      REQUIRE(Bytes == 20);
+      CHECK(Words[0] == EncodeLdrX11FromState(Offsets.OffsetOfFastLeaf(LeafKind)));
       CHECK(Words[4] == BrX11Insn);
     }
 
@@ -1335,6 +1392,67 @@ TEST_CASE("ARM64EC indirect trampoline Case A/B/C codegen and execution", "[Arm6
       CHECK(RevokedRes.SavedCallRetSP == RevokedRes.InitialX17);
       CHECK(RevokedRes.SavedCallRetUse == 0);
       CHECK(CS3.LockCount == -1); // Untouched before fallback!
+    }
+
+    // Pure-ARM64 TEB/TLS FastLeaf kinds dispatch directly to dedicated Dispatcher stubs (zero native blr)
+    // and honor dynamic revocation to LeafFallbackEC.
+    {
+      constexpr uint64_t NativeTebLeaf = 0x0000'7FF8'000E'1230ULL;
+      const auto RunTebTramp = [&](FEXCore::HLE::Arm64ECFastLeafKind Kind, uint64_t Arg0 = 0, uint64_t Arg1 = 0) {
+        ARMEmitter::Emitter Emit(Env.CodeBuf + Env.TrampolineRegionOffset, 128);
+        const size_t CodeBytes = FEXCore::CPU::EmitArm64ECIndirectTrampoline(
+          Emit, Offsets, NativeTebLeaf, {.Kind = FEXCore::HLE::Arm64ECIndirectTargetKind::FastLeaf, .FastLeafKind = Kind, .NativeBodySize = 12});
+        REQUIRE(CodeBytes == 20);
+        return Env.RunTrampoline(reinterpret_cast<uint64_t>(Env.CodeBuf + Env.TrampolineRegionOffset), Arg0, Arg1);
+      };
+
+      auto Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue, 6, 0xCAFE1234567890ABULL);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 1);
+      CHECK(Env.TEB.TlsSlots[6] == 0xCAFE1234567890ABULL);
+      CHECK(Res.InSimulation == 1);
+
+      Env.TEB.LastErrorValue = 0x55U;
+      Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastTlsGetValue, 6);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 0xCAFE1234567890ABULL);
+      CHECK(Env.TEB.LastErrorValue == 0);
+
+      Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThreadId);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 0x1337ULL);
+
+      Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcessId);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 0x4242ULL);
+
+      Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastSetLastError, 0x777U);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Env.TEB.LastErrorValue == 0x777U);
+
+      Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastGetLastError);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == 0x777ULL);
+
+      Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentThread);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == ~uint64_t {1});
+
+      Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastGetCurrentProcess);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == ~uint64_t {0});
+
+      Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastGetProcessHeap);
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::HostReturn);
+      CHECK(Res.X8 == Env.PEB.ProcessHeap);
+
+      // Revocation of FastLeafGetLastError redirects cached trampoline to LeafFallbackEC -> ExitEC.
+      Env.Frame.FastLeafGetLastError = Env.Addrs.LeafFallbackEC;
+      Res = RunTebTramp(FEXCore::HLE::Arm64ECFastLeafKind::FastGetLastError);
+      Env.Frame.FastLeafGetLastError = Env.Addrs.FastLeafGetLastError;
+      CHECK(Res.Out == TrampolineSimHarness::Outcome::ExitEC);
+      CHECK(Res.X9 == NativeTebLeaf);
+      CHECK(Res.SP == Res.InitialX23);
     }
   }
 
