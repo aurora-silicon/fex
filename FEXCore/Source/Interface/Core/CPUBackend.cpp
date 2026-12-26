@@ -353,10 +353,17 @@ namespace CPU {
     return (Address >= BufferPtr && Address < LastPageAddr);
   }
 
-  void CPUBackend::UpdateCodeBuffer() {
+  void CPUBackend::UpdateCodeBuffer(DeferredLookupCacheCleanup* Cleanup) {
     if (CheckCodeBufferUpdate()) {
-      Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
-      ThreadState->LookupCache->MoveToGuestToHostMap(*CurrentCodeBuffer->LookupCache);
+      FEXCore::Context::ContextImpl::EmptyCallRetStack(ThreadState);
+      ThreadState->LookupCache->MoveToGuestToHostMap(*CurrentCodeBuffer->LookupCache, Cleanup);
+    }
+  }
+
+  void CPUBackend::DeferCodeBufferUpdate() {
+    if (CheckCodeBufferUpdate()) {
+      FEXCore::Context::ContextImpl::EmptyCallRetStack(ThreadState);
+      ThreadState->LookupCache->DeferMoveToGuestToHostMap(*CurrentCodeBuffer->LookupCache);
     }
   }
 

@@ -831,3 +831,312 @@ TEST_CASE("CodeBufferMove - the L1 cache grows in a forked child on its own") {
   CHECK(Env.NumSets() == Env.Min);
   CHECK(Grows());
 }
+
+TEST_CASE("CodeBufferMove - heavy and light CSR moves with DeferredCacheCleanup and SurvivorSearch") {
+  MoveEnv Env;
+  auto& Cache = *Env.Thread->LookupCache;
+  constexpr uint64_t Base = 0x3000'0000ULL;
+  constexpr uint64_t ExtraPage = 0x4000'0000ULL;
+
+  SECTION("heavy move (|Snap->PageIndex| < |CachedCodePages|) defers old map cleanup and expands cross-page blocks") {
+    constexpr size_t ThreadPages = 48;
+    constexpr size_t CarriedPages = 12;
+    {
+      auto lk = Env.SharedLock();
+      Cache.ResizeL1(Env.Thread, FEXCore::LookupCache::MIN_L1_SETS);
+      for (size_t p = 0; p < ThreadPages; ++p) {
+        const uint64_t PageAddr = Base + (p << 12);
+        const std::array<uint64_t, 1> Pages {PageAddr};
+        // Populate 80 blocks on page 0 (bloated partial survival), 4 on page 1 (full survival), 32 elsewhere.
+        const size_t Count = (p == 0) ? 80 : (p == 1 ? 4 : 32);
+        for (size_t e = 0; e < Count; ++e) {
+          const uint64_t Guest = PageAddr + (((p * 97 + e * 43) & 0xFFU) << 4);
+          Cache.CacheBlockMappingNoLock(Guest, Pages, 0x1000'0000ULL + (p << 12) + e * 16, false);
+        }
+      }
+      Cache.InvalidateAllCachedCode();
+    }
+
+    GuestToHostMap New;
+    fextl::vector<GuestToHostMap::CarriedPageBuildItem> Pending;
+    {
+      auto lk = New.AcquireWriteLock();
+      New.CarriedStorage = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+      for (size_t p = 0; p < CarriedPages; ++p) {
+        const uint64_t PageAddr = Base + (p << 12);
+        // Page 0: only 2 of 80 survive (shrinks bloated set); Page 1: all 4 survive (full move); others: 4 survive.
+        const size_t Keep = (p == 0) ? 2 : 4;
+        for (size_t e = 0; e < Keep; ++e) {
+          const uint64_t Guest = PageAddr + (((p * 97 + e * 43) & 0xFFU) << 4);
+          const uint64_t NewHost = 0x6000'0000ULL + (p << 12) + e * 64;
+          fextl::vector<uint64_t> Pages = (p == 0 && e == 0) ? fextl::vector<uint64_t> {PageAddr, ExtraPage} : fextl::vector<uint64_t> {PageAddr};
+          GuestToHostMap::ReusableBlock Block {NewHost, 64, {{Guest, NewHost}}, std::move(Pages)};
+          New.AddCarriedBlock(Block, NewHost, lk, New.CarriedStorage.get(), &Pending);
+        }
+      }
+      auto Built = GuestToHostMap::CarriedSnapshot::BuildPageIndexFromItems(std::move(Pending));
+      New.PublishCarriedSnapshot(lk, std::move(Built));
+    }
+
+    FEXCore::LookupCache::DeferredCacheCleanup Cleanup;
+    {
+      auto WriterHold = New.AcquireWriteLock();
+      auto lk = Env.SharedLock();
+      Cache.MoveToGuestToHostMap(New, &Cleanup);
+    }
+
+    CHECK(Cleanup.OldMaps.size() == 1);
+    CHECK(Cache.LookupL1(Base + (((0 * 97 + 0 * 43) & 0xFFU) << 4)) == 0x6000'0000ULL);
+    CHECK(Cache.LookupL1(Base + (1ULL << 12) + (((1 * 97 + 3 * 43) & 0xFFU) << 4)) == 0x6000'1000ULL + 3 * 64);
+    // Dead entry on page 0 and dead page 20 must remain absent.
+    CHECK(Cache.LookupL1(Base + (((0 * 97 + 50 * 43) & 0xFFU) << 4)) == 0);
+    CHECK(Cache.LookupL1(Base + (20ULL << 12) + (((20 * 97 + 0 * 43) & 0xFFU) << 4)) == 0);
+
+    // ExtraPage expansion updated CachedCodePages + Bloom.
+    {
+      auto lk = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+      CHECK_FALSE(Cache.InvalidateCacheRange(Base + (20ULL << 12), 1));
+      CHECK(Cache.InvalidateCacheRange(ExtraPage, 1));
+      CHECK(Cache.LookupL1(Base + (((0 * 97 + 0 * 43) & 0xFFU) << 4)) == 0);
+    }
+
+    // CarriedPageEntry::Used was marked lock-free so SurvivorSearch carries them forward.
+    GuestToHostMap::SurvivorSearch Search {New, 1024 * 1024};
+    Search.Run([](auto&& Step) { return Step(); });
+    CHECK(Search.NumFound() == 2 + (CarriedPages - 1) * 4);
+  }
+
+  SECTION("light move (|CachedCodePages| <= |Snap->PageIndex|) defers dead and bloated set cleanup") {
+    constexpr size_t ThreadPages = 6;
+    constexpr size_t CarriedPages = 24;
+    {
+      auto lk = Env.SharedLock();
+      Cache.ResizeL1(Env.Thread, FEXCore::LookupCache::MIN_L1_SETS);
+      // Populate 220 entries on page 0 (bucket_count=512 > 256, bloated partial survival), 4 on page 1 (full), 100 on dead pages 100..103.
+      for (size_t e = 0; e < 220; ++e) {
+        const uint64_t Guest = Base + (((e * 43) & 0xFFU) << 4);
+        Cache.CacheBlockMappingNoLock(Guest, std::array {Base}, 0x1000'0000ULL + e * 16, false);
+      }
+      for (size_t e = 0; e < 4; ++e) {
+        const uint64_t PageAddr = Base + (1ULL << 12);
+        const uint64_t Guest = PageAddr + (((97 + e * 43) & 0xFFU) << 4);
+        Cache.CacheBlockMappingNoLock(Guest, std::array {PageAddr}, 0x1001'0000ULL + e * 16, false);
+      }
+      for (size_t p = 100; p < 100 + ThreadPages - 2; ++p) {
+        const uint64_t PageAddr = Base + (p << 12);
+        for (size_t e = 0; e < 100; ++e) {
+          const uint64_t Guest = PageAddr + (((p * 97 + e * 43) & 0xFFU) << 4);
+          Cache.CacheBlockMappingNoLock(Guest, std::array {PageAddr}, 0x1002'0000ULL + (p << 8) + e * 16, false);
+        }
+      }
+      Cache.InvalidateAllCachedCode();
+    }
+
+    GuestToHostMap New;
+    {
+      auto lk = New.AcquireWriteLock();
+      New.CarriedStorage = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+      for (size_t p = 0; p < CarriedPages; ++p) {
+        const uint64_t PageAddr = Base + (p << 12);
+        const size_t Keep = (p == 0) ? 2 : 4;
+        for (size_t e = 0; e < Keep; ++e) {
+          const uint64_t Guest = PageAddr + (((p * 97 + e * 43) & 0xFFU) << 4);
+          const uint64_t NewHost = 0x7000'0000ULL + (p << 12) + e * 64;
+          GuestToHostMap::ReusableBlock Block {NewHost, 64, {{Guest, NewHost}}, {PageAddr}};
+          New.AddCarriedBlock(Block, NewHost, lk, New.CarriedStorage.get());
+        }
+      }
+      New.PublishCarriedSnapshot(lk);
+    }
+
+    FEXCore::LookupCache::DeferredCacheCleanup Cleanup;
+    {
+      auto WriterHold = New.AcquireWriteLock();
+      auto lk = Env.SharedLock();
+      Cache.MoveToGuestToHostMap(New, &Cleanup);
+    }
+
+    // 4 dead pages + 1 bloated page 0 set deferred to Cleanup.OldSets.
+    CHECK(Cleanup.OldSets.size() >= ThreadPages - 1);
+    CHECK(Cache.LookupL1(Base + (((0 * 43) & 0xFFU) << 4)) == 0x7000'0000ULL);
+    CHECK(Cache.LookupL1(Base + (((1 * 43) & 0xFFU) << 4)) == 0x7000'0040ULL);
+    CHECK(Cache.LookupL1(Base + (((50 * 43) & 0xFFU) << 4)) == 0);
+    CHECK(Cache.LookupL1(Base + (1ULL << 12) + (((97 + 3 * 43) & 0xFFU) << 4)) == 0x7000'1000ULL + 3 * 64);
+    CHECK(Cache.LookupL1(Base + (100ULL << 12) + (((100 * 97) & 0xFFU) << 4)) == 0);
+
+    GuestToHostMap::SurvivorSearch Search {New, 1024 * 1024};
+    Search.Run([](auto&& Step) { return Step(); });
+    CHECK(Search.NumFound() == 6);
+  }
+}
+
+TEST_CASE("CodeBufferMove - CarriedSnapshot tombstones and pre-publish invalidation never resurrect dropped blocks") {
+  MoveEnv Env;
+  auto& Cache = *Env.Thread->LookupCache;
+  constexpr uint64_t Page1 = 0x3100'0000ULL;
+  constexpr uint64_t Page2 = 0x3100'1000ULL;
+  constexpr uint64_t Page3 = 0x3100'2000ULL;
+  constexpr uint64_t DropSib = Page1 + 0x10;
+  constexpr uint64_t KeepSib = Page1 + 0x40;
+  constexpr uint64_t MultiPage = Page2 + 0x10;
+  constexpr uint64_t KeepOnPage3 = Page3 + 0x40;
+
+  SECTION("post-publish InvalidateBlock and multi-page InvalidateRange tombstone CSR slices") {
+    GuestToHostMap New;
+    fextl::vector<GuestToHostMap::CarriedPageBuildItem> Pending;
+    {
+      auto lk = New.AcquireWriteLock();
+      New.CarriedStorage = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+      New.AddCarriedBlock({0x1000, 64, {{DropSib, 0x1000}}, {Page1}}, 0x5000, lk, New.CarriedStorage.get(), &Pending);
+      New.AddCarriedBlock({0x2000, 64, {{KeepSib, 0x2000}}, {Page1}}, 0x6000, lk, New.CarriedStorage.get(), &Pending);
+      New.AddCarriedBlock({0x3000, 64, {{MultiPage, 0x3000}}, {Page2, Page3}}, 0x7000, lk, New.CarriedStorage.get(), &Pending);
+      New.AddCarriedBlock({0x4000, 64, {{KeepOnPage3, 0x4000}}, {Page3}}, 0x8000, lk, New.CarriedStorage.get(), &Pending);
+      New.PublishCarriedSnapshot(lk, GuestToHostMap::CarriedSnapshot::BuildPageIndexFromItems(std::move(Pending)));
+    }
+
+    // Invalidate DropSib on Page1 (KeepSib stays on Page1) and Page2 (MultiPage spans Page2+Page3, KeepOnPage3 stays on Page3).
+    fextl::vector<uint64_t> DroppedEntries, DroppedPages;
+    REQUIRE(New.InvalidateBlock(DropSib, DropSib, DroppedEntries, DroppedPages, 0x5000));
+    REQUIRE(New.InvalidateRange(Page2, 1));
+
+    // Seed thread with all four entries across extra dead pages so Case A (heavy) runs.
+    {
+      auto lk = Env.SharedLock();
+      Cache.CacheBlockMappingNoLock(DropSib, std::array {Page1}, 0x1000, false);
+      Cache.CacheBlockMappingNoLock(KeepSib, std::array {Page1}, 0x2000, false);
+      Cache.CacheBlockMappingNoLock(MultiPage, std::array {Page2, Page3}, 0x3000, false);
+      Cache.CacheBlockMappingNoLock(KeepOnPage3, std::array {Page3}, 0x4000, false);
+      for (size_t i = 0; i < 8; ++i) {
+        const uint64_t DeadPage = 0x3200'0000ULL + (i << 12);
+        Cache.CacheBlockMappingNoLock(DeadPage + 0x10, std::array {DeadPage}, 0x9000 + i * 16, false);
+      }
+      Cache.InvalidateAllCachedCode();
+    }
+
+    {
+      auto WriterHold = New.AcquireWriteLock();
+      auto lk = Env.SharedLock();
+      Cache.MoveToGuestToHostMap(New);
+    }
+
+    CHECK(Cache.LookupL1(DropSib) == 0);
+    CHECK(Cache.LookupL1(KeepSib) == 0x6000);
+    CHECK(Cache.LookupL1(MultiPage) == 0);
+    CHECK(Cache.LookupL1(KeepOnPage3) == 0x8000);
+
+    GuestToHostMap::SurvivorSearch Search {New, 1024 * 1024};
+    Search.Run([](auto&& Step) { return Step(); });
+    CHECK(Search.NumFound() == 2);
+  }
+
+  SECTION("pre-publish invalidation reconciles off-lock BuiltPageIndex via MutationGen") {
+    GuestToHostMap New;
+    fextl::vector<GuestToHostMap::CarriedPageBuildItem> Pending;
+    {
+      auto lk = New.AcquireWriteLock();
+      New.CarriedStorage = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+      New.AddCarriedBlock({0x1000, 64, {{DropSib, 0x1000}}, {Page1}}, 0x5000, lk, New.CarriedStorage.get(), &Pending);
+      New.AddCarriedBlock({0x2000, 64, {{KeepSib, 0x2000}}, {Page1}}, 0x6000, lk, New.CarriedStorage.get(), &Pending);
+      New.AddCarriedBlock({0x3000, 64, {{MultiPage, 0x3000}}, {Page2}}, 0x7000, lk, New.CarriedStorage.get(), &Pending);
+    }
+
+    // Build index off-lock, then invalidate DropSib and Page2 BEFORE PublishCarriedSnapshot.
+    auto Built = GuestToHostMap::CarriedSnapshot::BuildPageIndexFromItems(std::move(Pending));
+    fextl::vector<uint64_t> DroppedEntries, DroppedPages;
+    REQUIRE(New.InvalidateBlock(DropSib, DropSib, DroppedEntries, DroppedPages, 0x5000));
+    REQUIRE(New.InvalidateRange(Page2, 1));
+    New.PublishCarriedSnapshot(New.AcquireWriteLock(), std::move(Built));
+
+    {
+      auto lk = Env.SharedLock();
+      Cache.CacheBlockMappingNoLock(DropSib, std::array {Page1}, 0x1000, false);
+      Cache.CacheBlockMappingNoLock(KeepSib, std::array {Page1}, 0x2000, false);
+      Cache.CacheBlockMappingNoLock(MultiPage, std::array {Page2}, 0x3000, false);
+      Cache.InvalidateAllCachedCode();
+      Cache.MoveToGuestToHostMap(New);
+    }
+
+    CHECK(Cache.LookupL1(DropSib) == 0);
+    CHECK(Cache.LookupL1(KeepSib) == 0x6000);
+    CHECK(Cache.LookupL1(MultiPage) == 0);
+  }
+}
+
+TEST_CASE("CodeBufferMove - concurrent multi-thread CSR moves with waiting writer") {
+  MoveEnv Env;
+  constexpr uint64_t Base = 0x3300'0000ULL;
+  constexpr size_t CarriedPages = 32;
+  constexpr size_t EntriesPerPage = 16;
+
+  GuestToHostMap New;
+  fextl::vector<GuestToHostMap::CarriedPageBuildItem> Pending;
+  {
+    auto lk = New.AcquireWriteLock();
+    New.CarriedStorage = fextl::make_unique<GuestToHostMap::CarriedSnapshot>();
+    for (size_t p = 0; p < CarriedPages; ++p) {
+      const uint64_t PageAddr = Base + (p << 12);
+      for (size_t e = 0; e < EntriesPerPage; ++e) {
+        const uint64_t Guest = PageAddr + (((p * 97 + e * 43) & 0xFFU) << 4);
+        const uint64_t Host = 0x8000'0000ULL + (p << 12) + e * 64;
+        New.AddCarriedBlock({Host, 64, {{Guest, Host}}, {PageAddr}}, Host, lk, New.CarriedStorage.get(), &Pending);
+      }
+    }
+    New.PublishCarriedSnapshot(lk, GuestToHostMap::CarriedSnapshot::BuildPageIndexFromItems(std::move(Pending)));
+  }
+
+  constexpr size_t NumThreads = 4;
+  std::array<FEXCore::Core::InternalThreadState*, NumThreads> Threads {};
+  std::array<GuestToHostMap*, NumThreads> OrigShared {};
+  for (size_t t = 0; t < NumThreads; ++t) {
+    Threads[t] = Env.CTX->CreateThread();
+    OrigShared[t] = Threads[t]->LookupCache->Shared;
+    auto& Cache = *Threads[t]->LookupCache;
+    for (size_t p = 0; p < CarriedPages * 2; ++p) {
+      const uint64_t PageAddr = Base + (p << 12);
+      for (size_t e = 0; e < EntriesPerPage; ++e) {
+        const uint64_t Guest = PageAddr + (((p * 97 + e * 43) & 0xFFU) << 4);
+        Cache.CacheBlockMappingNoLock(Guest, std::array {PageAddr}, 0x2000'0000ULL + (p << 12) + e * 16, false);
+      }
+    }
+    Cache.InvalidateAllCachedCode();
+  }
+
+  // Hold New.AcquireWriteLock() across all concurrent moves to prove zero lock contention on New.Lock.
+  std::atomic<size_t> Mismatches {0};
+  {
+    auto WriterHold = New.AcquireWriteLock();
+    std::vector<std::thread> Workers;
+    Workers.reserve(NumThreads);
+    for (size_t t = 0; t < NumThreads; ++t) {
+      Workers.emplace_back([&, t] {
+        FEXCore::LookupCache::DeferredCacheCleanup Cleanup;
+        {
+          auto lk = FEXCore::GuardSignalDeferringSection<std::shared_lock>(Env.CTX->GetCodeInvalidationMutex(), Threads[t]);
+          Threads[t]->LookupCache->MoveToGuestToHostMap(New, &Cleanup);
+        }
+        for (size_t p = 0; p < CarriedPages; ++p) {
+          const uint64_t PageAddr = Base + (p << 12);
+          const uint64_t Guest = PageAddr + (((p * 97) & 0xFFU) << 4);
+          const uint64_t Expected = 0x8000'0000ULL + (p << 12);
+          if (Threads[t]->LookupCache->LookupL1(Guest) != Expected) {
+            Mismatches.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto& W : Workers) {
+      W.join();
+    }
+  }
+
+  CHECK(Mismatches.load() == 0);
+
+  GuestToHostMap::SurvivorSearch Search {New, 4 * 1024 * 1024};
+  Search.Run([](auto&& Step) { return Step(); });
+  CHECK(Search.NumFound() == CarriedPages * EntriesPerPage);
+
+  for (size_t t = 0; t < NumThreads; ++t) {
+    Threads[t]->LookupCache->Shared = OrigShared[t];
+    Env.CTX->DestroyThread(Threads[t]);
+  }
+}

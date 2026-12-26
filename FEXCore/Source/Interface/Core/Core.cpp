@@ -584,12 +584,14 @@ bool ContextImpl::ParkThread(FEXCore::Core::InternalThreadState* Thread) {
 
   TrimCallRetStack(Thread);
 
+  LookupCache::DeferredCacheCleanup CacheCleanup;
   {
     std::shared_lock lk(CodeInvalidationMutex);
+    LookupCache::DeferredCleanupGuard CleanupGuard(*Thread->LookupCache, CacheCleanup);
     if (!Thread->LookupCache->GiveBackGrownL1(Thread)) {
       return false;
     }
-    if (Thread->CPUBackend->ReleaseOldCodeBuffers()) {
+    if (Thread->CPUBackend->ReleaseOldCodeBuffers(&CacheCleanup)) {
       Thread->CurrentFrame->SeenCodeDrops = STALE_CACHES;
     }
 
@@ -1477,10 +1479,13 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
 
   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
 
-  // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+  // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled.
+  // Declare CacheCleanup before lk so displaced CachedCodePages hash tables are freed outside the lock.
+  LookupCache::DeferredCacheCleanup CacheCleanup;
   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
-  Thread->CPUBackend->LeaveRetiredCodeBuffer();
-  Thread->LookupCache->RetargetCarriedCode();
+  LookupCache::DeferredCleanupGuard CleanupGuard(*Thread->LookupCache, CacheCleanup);
+  Thread->CPUBackend->LeaveRetiredCodeBuffer(&CacheCleanup);
+  Thread->LookupCache->RetargetCarriedCode(&CacheCleanup);
 
   const auto Find = [&]() -> uintptr_t {
     if (Reason == CompileReason::Hot) {
@@ -1884,9 +1889,11 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::Cp
 
   uintptr_t CachedHostCode = 0;
   {
+    LookupCache::DeferredCacheCleanup CacheCleanup;
     auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
-    Thread->CPUBackend->LeaveRetiredCodeBuffer();
-    Thread->LookupCache->RetargetCarriedCode();
+    LookupCache::DeferredCleanupGuard CleanupGuard(*Thread->LookupCache, CacheCleanup);
+    Thread->CPUBackend->LeaveRetiredCodeBuffer(&CacheCleanup);
+    Thread->LookupCache->RetargetCarriedCode(&CacheCleanup);
 
     std::unique_lock EntryCompileLock(
       EntryCompileLocks[(NativeECAddr ^ (NativeECAddr >> 10) ^ (NativeECAddr >> 20)) % EntryCompileLocks.size()], std::try_to_lock);
@@ -2239,15 +2246,14 @@ void ContextImpl::RetireOldCodeBuffers() {
         continue;
       }
       if (T->Parked) {
-        // Nothing runs with this one, so it can move right away. It has to, as it would keep the retired generation's memory.
-        T->CPUBackend->UpdateCodeBuffer();
+        // Nothing runs with this one, so release the retired generation right away without
+        // repopulating its thread-local caches under the exclusive lock. RetargetCarriedCode()
+        // repopulates them on the unparked thread's shared lock.
+        T->CPUBackend->DeferCodeBufferUpdate();
         continue;
       }
       T->LookupCache->InvalidateAllCachedCode();
-      if (T->CallRetStackBase) {
-        // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
-        Allocator::VirtualDontNeed(T->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
-      }
+      EmptyCallRetStack(T);
     }
   }
 
@@ -2364,6 +2370,8 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
     fextl::vector<CarriedExit> Exits;
   };
   fextl::vector<CopiedBlocks> Copies;
+  fextl::vector<GuestToHostMap::CarriedPageBuildItem> PendingPageEntries;
+  PendingPageEntries.reserve(Search.NumFound() + Search.NumFound() / 4);
   size_t NumCopied = 0;
   const auto CopyNext = [&] {
     const auto Survivors = Search.Take(BlocksPerStep, BytesPerStep);
@@ -2419,7 +2427,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
     auto WriteLock = Map.AcquireWriteLock();
     for (size_t i = 0; i < Survivors.Blocks.size(); ++i) {
       if (NewBegins[i]) {
-        Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], WriteLock, Map.CarriedStorage.get());
+        Map.AddCarriedBlock(Survivors.Blocks[i], NewBegins[i], WriteLock, Map.CarriedStorage.get(), &PendingPageEntries);
       }
     }
     return Search.HasMore();
@@ -2448,8 +2456,11 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
     });
   }
 
+  // Build the page-contiguous CSR index completely outside all locks before publishing.
+  std::optional<GuestToHostMap::BuiltPageIndex> BuiltIndex =
+    GuestToHostMap::CarriedSnapshot::BuildPageIndexFromItems(std::move(PendingPageEntries));
   RunRetireStep([&] {
-    Map.PublishCarriedSnapshot(Map.AcquireWriteLock());
+    Map.PublishCarriedSnapshot(Map.AcquireWriteLock(), std::move(BuiltIndex));
     return false;
   });
   CarriedBlocksToCount.fetch_add(NumCopied, std::memory_order_relaxed);
@@ -2640,7 +2651,10 @@ bool ContextImpl::TryInvalidateInlineSMCBlockLocal(FEXCore::Core::InternalThread
 // store. If TSO is emulated in software, it takes a vector store, REP STOS or REP MOVS. Hardware TSO orders all normal stores. If another
 // thread sees that store before the mark is gone, and drops code because of it, this skips a stack that would have been worth emptying. The
 // thread can then run the dropped code once more.
-static void EmptyCallRetStack(FEXCore::Core::InternalThreadState* Thread) {
+void ContextImpl::EmptyCallRetStack(FEXCore::Core::InternalThreadState* Thread) {
+  if (!Thread->CallRetStackBase) {
+    return;
+  }
   using FEXCore::Core::CPUState;
   std::atomic_ref<uint64_t> Use(Thread->CurrentFrame->State.callret_use);
 

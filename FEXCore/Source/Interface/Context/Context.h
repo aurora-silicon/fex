@@ -486,6 +486,7 @@ public:
   // instruction to go on with, whose address this stores in State.rip.
   static void ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t ReturnAddress);
   static void SerializeThreadFromJit(FEXCore::Core::CpuStateFrame* Frame);
+  static void EmptyCallRetStack(FEXCore::Core::InternalThreadState* Thread);
 
   // This is used as a replacement for the SMC writes in the mono callsite backpatcher that avoids atomic operations
   // (safe as the invalidation mutex is locked) and manually invalidates the modified range. Allowing SMC to be detected

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 using L1Set = FEXCore::LookupCache::L1Set;
@@ -159,6 +161,62 @@ TEST_CASE("LookupCacheL1 - clearing removes every entry") {
       CHECK(Way.GuestCode == 0);
       // A lookup that has just read the old GuestCode must not get a null pointer
       CHECK(Way.HostCode != 0);
+    }
+  }
+}
+
+TEST_CASE("LookupCacheL1 - clearing skips untouched zero pages without writing them") {
+  const size_t PageSize = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  REQUIRE(PageSize >= 4096);
+  REQUIRE(PageSize % sizeof(L1Set) == 0);
+  const size_t SetsPerPage = PageSize / sizeof(L1Set);
+  constexpr size_t NumPages = 8;
+  const size_t NumSets = SetsPerPage * NumPages;
+  const size_t ByteSize = NumSets * sizeof(L1Set);
+
+  auto* Mem = static_cast<uint8_t*>(::mmap(nullptr, ByteSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  REQUIRE(Mem != MAP_FAILED);
+
+  auto* Table = reinterpret_cast<L1Set*>(Mem);
+  // Dirty pages 1 and 5 only; protect all other pages as read-only so any write faults immediately.
+  Table[SetsPerPage * 1 + 3].Ways[0] = {0x5000'0000ULL, 0x1000'0030ULL};
+  Table[SetsPerPage * 1 + 99].Ways[1] = {0x5000'1000ULL, 0x1000'0990ULL};
+  Table[SetsPerPage * 5 + 0].Ways[0] = {0x5000'2000ULL, 0x1000'5000ULL};
+  Table[SetsPerPage * 5 + SetsPerPage - 1].Ways[1] = {0x5000'3000ULL, 0x1000'5FF0ULL};
+
+  for (size_t p = 0; p < NumPages; ++p) {
+    if (p != 1 && p != 5) {
+      REQUIRE(::mprotect(Mem + p * PageSize, PageSize, PROT_READ) == 0);
+    }
+  }
+
+  LookupCache::ClearL1Table(Table, NumSets);
+
+  CHECK(Table[SetsPerPage * 1 + 3].Ways[0].GuestCode == 0);
+  CHECK(Table[SetsPerPage * 1 + 3].Ways[0].HostCode == 0x5000'0000ULL);
+  CHECK(Table[SetsPerPage * 1 + 99].Ways[1].GuestCode == 0);
+  CHECK(Table[SetsPerPage * 1 + 99].Ways[1].HostCode == 0x5000'1000ULL);
+  CHECK(Table[SetsPerPage * 5 + 0].Ways[0].GuestCode == 0);
+  CHECK(Table[SetsPerPage * 5 + 0].Ways[0].HostCode == 0x5000'2000ULL);
+  CHECK(Table[SetsPerPage * 5 + SetsPerPage - 1].Ways[1].GuestCode == 0);
+  CHECK(Table[SetsPerPage * 5 + SetsPerPage - 1].Ways[1].HostCode == 0x5000'3000ULL);
+
+  REQUIRE(::munmap(Mem, ByteSize) == 0);
+
+  // Also verify non-chunk-multiple tail counts (ClearL1Table scans 4 KiB chunks).
+  constexpr size_t SetsPerChunk = 4096 / sizeof(L1Set);
+  for (const size_t Count : {size_t {0}, size_t {1}, SetsPerChunk - 1, SetsPerChunk + 1, SetsPerChunk * 2 + 13}) {
+    std::vector<L1Set> Tail(Count);
+    if (Count != 0) {
+      Tail.front().Ways[0] = {0x7000'0000ULL, 0x2000'0000ULL};
+      Tail.back().Ways[1] = {0x7000'1000ULL, 0x2000'0010ULL};
+    }
+    LookupCache::ClearL1Table(Tail.data(), Tail.size());
+    if (Count != 0) {
+      CHECK(Tail.front().Ways[0].GuestCode == 0);
+      CHECK(Tail.front().Ways[0].HostCode == 0x7000'0000ULL);
+      CHECK(Tail.back().Ways[1].GuestCode == 0);
+      CHECK(Tail.back().Ways[1].HostCode == 0x7000'1000ULL);
     }
   }
 }

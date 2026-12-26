@@ -169,6 +169,11 @@ struct HotSMCMutationTracker {
 #endif
 };
 
+struct DeferredLookupCacheCleanup {
+  fextl::vector<fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>>> OldMaps;
+  fextl::vector<fextl::robin_set<uint64_t>> OldSets;
+};
+
 struct GuestToHostMap {
   // Isolate Lock on its own 128-byte cache line (Apple Silicon / ARM64) to avoid
   // false sharing with BlockLinks_mbr and lookup tables.
@@ -562,7 +567,11 @@ struct GuestToHostMap {
 
     // Remove from CarriedSnapshot if present (only under exclusive CodeInvalidationMutex).
     if (UpdateCarriedStorage && CarriedStorage) {
-      CarriedStorage->Entries.erase(Address);
+      if (auto It = CarriedStorage->Entries.find(Address); It != CarriedStorage->Entries.end()) {
+        CarriedStorage->TombstoneEntry(Address, It->second);
+        CarriedStorage->Entries.erase(It);
+        ++CarriedStorage->MutationGen;
+      }
     }
 
     if (!FunctionStarts.empty()) {
@@ -603,7 +612,7 @@ struct GuestToHostMap {
         if (auto it = CodePages.find(StartPage); it != CodePages.end()) {
           HadEntries = true;
           if (Snap) {
-            Snap->Pages.erase(StartPage);
+            Snap->ErasePage(StartPage);
           }
           for (const auto& Entry : it->second) {
             Erase(Entry, lk, true);
@@ -628,7 +637,7 @@ struct GuestToHostMap {
 
         for (auto it = lower; it != upper; it++) {
           if (Snap) {
-            Snap->Pages.erase(it->first);
+            Snap->ErasePage(it->first);
           }
           for (const auto& Entry : it->second) {
             Erase(Entry, lk, true);
@@ -751,7 +760,7 @@ struct GuestToHostMap {
               PruneFromVector(PageIt->second, LocalEntries);
               if (IsLive && PageIt->second.empty()) {
                 if (Snap) {
-                  Snap->Pages.erase(PageIdx);
+                  Snap->ErasePage(PageIdx);
                 }
                 PageMap.erase(PageIt);
               }
@@ -1136,7 +1145,7 @@ struct GuestToHostMap {
     std::optional<BlockLinkTag> LastExit;
 
     // How many entries of Blocks, BlockList and the carried blocks FindUsedBlocks has seen
-    size_t NumBlocksSeen {}, NumEntriesSeen {}, NumCarriedSeen {};
+    size_t NumBlocksSeen {}, NumEntriesSeen {}, NumCarriedSeen {}, NumCarriedPageSeen {};
 
     // Block start -> size, and the ones whose exits weren't followed yet
     fextl::robin_map<uint64_t, uint64_t> Selected;
@@ -1176,13 +1185,209 @@ struct GuestToHostMap {
     }
   };
 
+  struct CarriedPageEntry {
+    uint64_t Address;
+    uint64_t HostCode;
+    uint32_t CodePagesOffset;
+    uint16_t CodePagesCount;
+    // Set concurrently by threads whose CachedCodePages hit this carried entry via the
+    // page-contiguous index, so the next turnover's SurvivorSearch carries it forward.
+    mutable uint8_t Used {};
+    uint8_t Pad {};
+
+    void MarkUsed() const {
+      if (std::atomic_ref Flag(Used); !Flag.load(std::memory_order_relaxed)) {
+        Flag.store(1, std::memory_order_relaxed);
+      }
+    }
+  };
+  static_assert(sizeof(CarriedPageEntry) == 24);
+
+  struct CarriedPageRange {
+    uint32_t Offset;
+    uint32_t Count;
+  };
+
+  struct CarriedPageBuildItem {
+    uint64_t Page;
+    CarriedPageEntry Entry;
+  };
+
+  struct BuiltPageIndex {
+    fextl::robin_map<uint64_t, CarriedPageRange> PageIndex;
+    fextl::vector<CarriedPageEntry> PageEntries;
+  };
+
   struct CarriedSnapshot {
     fextl::robin_set<uint64_t> Pages;
     fextl::robin_map<uint64_t, CarriedEntry> Entries;
     fextl::vector<uint64_t> CodePagesPool;
 
+    // Page-contiguous flat CSR index built off-lock before PublishCarriedSnapshot.
+    // PageIndex maps a 4 KiB guest page index (addr >> 12) to its contiguous slice of
+    // CarriedPageEntry in PageEntries. HostCode == 0 marks an invalidated tombstone.
+    fextl::robin_map<uint64_t, CarriedPageRange> PageIndex;
+    fextl::vector<CarriedPageEntry> PageEntries;
+    // Incremented on any Erase / InvalidateRange / InvalidateBlock mutation to this snapshot.
+    uint64_t MutationGen {};
+    bool PageIndexBuilt {};
+
     std::span<const uint64_t> CodePagesOf(const CarriedEntry& E) const {
       return {CodePagesPool.data() + E.CodePagesOffset, E.CodePagesCount};
+    }
+
+    std::span<const uint64_t> CodePagesOf(const CarriedPageEntry& E) const {
+      return {CodePagesPool.data() + E.CodePagesOffset, E.CodePagesCount};
+    }
+
+    std::span<const CarriedPageEntry> EntriesForPage(const CarriedPageRange& Range) const {
+      return {PageEntries.data() + Range.Offset, Range.Count};
+    }
+
+    static BuiltPageIndex BuildPageIndexFromItems(fextl::vector<CarriedPageBuildItem> Items) {
+      BuiltPageIndex Built;
+      if (Items.empty()) {
+        return Built;
+      }
+
+      std::ranges::sort(Items, [](const CarriedPageBuildItem& A, const CarriedPageBuildItem& B) {
+        if (A.Page != B.Page) {
+          return A.Page < B.Page;
+        }
+        return A.Entry.Address < B.Entry.Address;
+      });
+
+      // Deduplicate (Page, Address) pairs (keep first, matching try_emplace semantics)
+      // and count distinct pages so PageIndex can be reserved once without rehashing.
+      size_t WriteIdx = 0;
+      size_t NumPages = 0;
+      uint64_t PrevPage = 0;
+      for (size_t i = 0; i < Items.size(); ++i) {
+        if (WriteIdx != 0 && Items[i].Page == Items[WriteIdx - 1].Page && Items[i].Entry.Address == Items[WriteIdx - 1].Entry.Address) {
+          continue;
+        }
+        if (WriteIdx == 0 || Items[i].Page != PrevPage) {
+          PrevPage = Items[i].Page;
+          ++NumPages;
+        }
+        if (WriteIdx != i) {
+          Items[WriteIdx] = Items[i];
+        }
+        ++WriteIdx;
+      }
+      Items.resize(WriteIdx);
+
+      Built.PageEntries.reserve(Items.size());
+      Built.PageIndex.reserve(NumPages);
+
+      size_t i = 0;
+      while (i < Items.size()) {
+        const uint64_t Page = Items[i].Page;
+        const uint32_t Offset = static_cast<uint32_t>(Built.PageEntries.size());
+        while (i < Items.size() && Items[i].Page == Page) {
+          Built.PageEntries.push_back(Items[i].Entry);
+          ++i;
+        }
+        const uint32_t Count = static_cast<uint32_t>(Built.PageEntries.size()) - Offset;
+        Built.PageIndex.emplace(Page, CarriedPageRange {Offset, Count});
+      }
+      return Built;
+    }
+
+    BuiltPageIndex BuildPageIndexFromEntries() const {
+      fextl::vector<CarriedPageBuildItem> Items;
+      Items.reserve(Entries.size() + Entries.size() / 8);
+      for (const auto& [Address, CE] : Entries) {
+        const uint16_t PageCount16 = static_cast<uint16_t>(std::min<uint32_t>(CE.CodePagesCount, std::numeric_limits<uint16_t>::max()));
+        for (const auto CodePage : CodePagesOf(CE)) {
+          const uint64_t Page = CodePage >> 12;
+          if (!Pages.contains(Page)) {
+            continue;
+          }
+          Items.push_back(CarriedPageBuildItem {
+            .Page = Page,
+            .Entry =
+              CarriedPageEntry {
+                .Address = Address,
+                .HostCode = CE.HostCode,
+                .CodePagesOffset = CE.CodePagesOffset,
+                .CodePagesCount = PageCount16,
+              },
+          });
+        }
+      }
+      return BuildPageIndexFromItems(std::move(Items));
+    }
+
+    void AttachBuiltPageIndex(BuiltPageIndex&& Built) {
+      PageIndex = std::move(Built.PageIndex);
+      PageEntries = std::move(Built.PageEntries);
+      if (MutationGen != 0) {
+        // An invalidation modified Pages or Entries while the page index was being built off-lock.
+        // Drop removed pages and tombstone removed or replaced entries.
+        for (auto It = PageIndex.begin(); It != PageIndex.end();) {
+          if (!Pages.contains(It->first)) {
+            const auto Range = It->second;
+            for (uint32_t i = 0; i < Range.Count; ++i) {
+              PageEntries[Range.Offset + i].HostCode = 0;
+            }
+            It = PageIndex.erase(It);
+            continue;
+          }
+          const auto Range = It->second;
+          bool AnyAlive = false;
+          for (uint32_t i = 0; i < Range.Count; ++i) {
+            auto& PE = PageEntries[Range.Offset + i];
+            const auto EntryIt = Entries.find(PE.Address);
+            if (EntryIt == Entries.end() || EntryIt->second.HostCode != PE.HostCode || EntryIt->second.CodePagesOffset != PE.CodePagesOffset) {
+              PE.HostCode = 0;
+            } else {
+              AnyAlive = true;
+            }
+          }
+          if (!AnyAlive) {
+            It = PageIndex.erase(It);
+          } else {
+            ++It;
+          }
+        }
+      }
+      PageIndexBuilt = true;
+    }
+
+    void TombstoneEntry(uint64_t Address, const CarriedEntry& CE) {
+      if (!PageIndexBuilt) {
+        return;
+      }
+      for (const auto CodePage : CodePagesOf(CE)) {
+        const uint64_t Page = CodePage >> 12;
+        const auto PageIt = PageIndex.find(Page);
+        if (PageIt == PageIndex.end()) {
+          continue;
+        }
+        const auto Range = PageIt->second;
+        for (uint32_t i = 0; i < Range.Count; ++i) {
+          auto& PE = PageEntries[Range.Offset + i];
+          if (PE.Address == Address) {
+            PE.HostCode = 0;
+            break;
+          }
+        }
+      }
+    }
+
+    void ErasePage(uint64_t Page) {
+      Pages.erase(Page);
+      if (PageIndexBuilt) {
+        if (auto PageIt = PageIndex.find(Page); PageIt != PageIndex.end()) {
+          const auto Range = PageIt->second;
+          for (uint32_t i = 0; i < Range.Count; ++i) {
+            PageEntries[Range.Offset + i].HostCode = 0;
+          }
+          PageIndex.erase(PageIt);
+        }
+      }
+      ++MutationGen;
     }
   };
 
@@ -1194,8 +1399,13 @@ struct GuestToHostMap {
     return Carried.load(std::memory_order_acquire);
   }
 
-  void PublishCarriedSnapshot(const LookupCacheWriteLockToken&) {
+  void PublishCarriedSnapshot(const LookupCacheWriteLockToken&, std::optional<BuiltPageIndex>&& Prebuilt = std::nullopt) {
     if (CarriedStorage && !CarriedStorage->Entries.empty()) {
+      if (Prebuilt.has_value()) {
+        CarriedStorage->AttachBuiltPageIndex(std::move(*Prebuilt));
+      } else {
+        CarriedStorage->AttachBuiltPageIndex(CarriedStorage->BuildPageIndexFromEntries());
+      }
       Carried.store(CarriedStorage.get(), std::memory_order_release);
     }
   }
@@ -1205,6 +1415,8 @@ struct GuestToHostMap {
   void PrepareForCarry(GuestToHostMap& Source, size_t NumFound, auto&& RunStep) {
     auto Snapshot = fextl::make_unique<CarriedSnapshot>();
     Snapshot->Entries.reserve(NumFound);
+    Snapshot->CodePagesPool.reserve(NumFound + NumFound / 4);
+    Snapshot->Pages.reserve(std::max<size_t>(NumFound / 8, 64));
 
     // StartLargerCodeBuffer can make this generation current before the move is complete. Avoid preparing a second set of
     // tables if a compiler has already added code.
@@ -1249,7 +1461,8 @@ struct GuestToHostMap {
   // counts its entries: the copy is what the second step would make once more. They are
   // still recorded and listed on all pages of the copy, as carried exits are linked to it: whatever drops the copy has to sever those
   // links too, also if the other block doesn't have code from the same pages.
-  void AddCarriedBlock(const ReusableBlock& Block, uint64_t NewBegin, const LookupCacheWriteLockToken& lk, CarriedSnapshot* Snapshot = nullptr) {
+  void AddCarriedBlock(const ReusableBlock& Block, uint64_t NewBegin, const LookupCacheWriteLockToken& lk,
+                       CarriedSnapshot* Snapshot = nullptr, fextl::vector<CarriedPageBuildItem>* PendingPageEntries = nullptr) {
     fextl::vector<uint64_t> Entries;
     Entries.reserve(Block.Entries.size());
     uint32_t CodePagesOffset = 0;
@@ -1262,24 +1475,41 @@ struct GuestToHostMap {
         Snapshot->Pages.insert(CodePage >> 12);
       }
     }
+    const uint16_t BlockPageCount16 = static_cast<uint16_t>(std::min<uint32_t>(CodePagesCount, std::numeric_limits<uint16_t>::max()));
     for (auto [Entry, OldHost] : Block.Entries) {
       Entries.push_back(Entry);
       if (auto Existing = BlockList.find(Entry); Existing == BlockList.end() || Existing->second.Counted) {
         const uint64_t NewHost = NewBegin + (OldHost - Block.Begin);
         AddBlockMapping(Entry, Block.CodePages, reinterpret_cast<void*>(NewHost), lk, NewBegin);
         if (Snapshot) {
-          Snapshot->Entries.emplace(Entry, CarriedEntry {NewHost, CodePagesOffset, CodePagesCount});
+          if (Snapshot->Entries.try_emplace(Entry, CarriedEntry {NewHost, CodePagesOffset, CodePagesCount}).second && PendingPageEntries) {
+            for (auto CodePage : Block.CodePages) {
+              PendingPageEntries->push_back(CarriedPageBuildItem {
+                .Page = CodePage >> 12,
+                .Entry = CarriedPageEntry {Entry, NewHost, CodePagesOffset, BlockPageCount16},
+              });
+            }
+          }
         }
       } else if (Snapshot) {
         const auto& ExistingEntry = Existing->second;
         const auto Pages = ExistingEntry.CodePages();
         const uint32_t ExistingOffset = static_cast<uint32_t>(Snapshot->CodePagesPool.size());
         const uint32_t ExistingCount = static_cast<uint32_t>(Pages.size());
-        Snapshot->CodePagesPool.insert(Snapshot->CodePagesPool.end(), Pages.begin(), Pages.end());
-        for (auto CodePage : Pages) {
-          Snapshot->Pages.insert(CodePage >> 12);
+        if (Snapshot->Entries.try_emplace(Entry, CarriedEntry {ExistingEntry.HostCode, ExistingOffset, ExistingCount}).second) {
+          Snapshot->CodePagesPool.insert(Snapshot->CodePagesPool.end(), Pages.begin(), Pages.end());
+          const uint16_t ExistingPageCount16 = static_cast<uint16_t>(std::min<uint32_t>(ExistingCount, std::numeric_limits<uint16_t>::max()));
+          for (auto CodePage : Pages) {
+            const uint64_t Page = CodePage >> 12;
+            Snapshot->Pages.insert(Page);
+            if (PendingPageEntries) {
+              PendingPageEntries->push_back(CarriedPageBuildItem {
+                .Page = Page,
+                .Entry = CarriedPageEntry {Entry, ExistingEntry.HostCode, ExistingOffset, ExistingPageCount16},
+              });
+            }
+          }
         }
-        Snapshot->Entries.emplace(Entry, CarriedEntry {ExistingEntry.HostCode, ExistingOffset, ExistingCount});
       }
     }
     for (auto CodePage : Block.CodePages) {
@@ -1845,6 +2075,27 @@ public:
     return IsNew;
   }
 
+  using DeferredCacheCleanup = DeferredLookupCacheCleanup;
+
+  // Attaches a stack-allocated DeferredCacheCleanup to this thread's LookupCache for the duration
+  // of a CodeInvalidationMutex shared section. Declare DeferredCacheCleanup BEFORE the lock so
+  // displaced CachedCodePages hash maps/sets are destroyed outside CodeInvalidationMutex.
+  class DeferredCleanupGuard {
+  public:
+    DeferredCleanupGuard(LookupCache& Cache, DeferredCacheCleanup& Cleanup)
+      : Cache {Cache}
+      , Prev {std::exchange(Cache.ActiveCleanup, &Cleanup)} { }
+    ~DeferredCleanupGuard() {
+      Cache.ActiveCleanup = Prev;
+    }
+    DeferredCleanupGuard(const DeferredCleanupGuard&) = delete;
+    DeferredCleanupGuard& operator=(const DeferredCleanupGuard&) = delete;
+
+  private:
+    LookupCache& Cache;
+    DeferredCacheCleanup* Prev;
+  };
+
   // Moves this thread to NewMap, like ChangeGuestToHostMapping, but keeps the L1/L2 entries that NewMap has code for, pointed at
   // that code. After a code buffer turnover, most of a thread's working set is in the newest generation already (carried over by
   // RetireOldCodeBuffers); finding it again one cache miss at a time would cost a lock round trip per entry, with every other thread
@@ -1855,26 +2106,255 @@ public:
   //
   // If NewMap is still waiting for those blocks, the entries it doesn't have yet stay listed, and the thread looks them up again once
   // the blocks are there (see RetargetCarriedCode).
-  void MoveToGuestToHostMap(GuestToHostMap& NewMap) {
+  void MoveToGuestToHostMap(GuestToHostMap& NewMap, DeferredCacheCleanup* Cleanup = nullptr) {
+    if (!Cleanup) {
+      Cleanup = ActiveCleanup;
+    }
     Shared = &NewMap;
     RetargetPending = NewMap.CarryPending.load(std::memory_order_acquire);
 
     if (!RetargetPending) {
       if (const auto* Snap = NewMap.GetCarriedSnapshot()) {
+        // A thread can also move before retirement, with live entries still in its L1. Once all tags have been cleared
+        // (or were already cleared by InvalidateAllCachedCode), only the addresses we resolve below need to be put back.
+        const bool Cleared = L1Cleared || ClearDenseL1();
+        if (Cleared && DisableL2Cache()) {
+          L1Cleared = true;
+        }
+
+        if (Snap->PageIndex.empty()) {
+          if (!Cleared) {
+            for (auto& [Page, Entries] : CachedCodePages) {
+              for (const auto Address : Entries) {
+                DropCacheEntry(Address);
+              }
+            }
+            if (DisableL2Cache()) {
+              L1Cleared = true;
+            }
+          }
+          if (Cleanup && !CachedCodePages.empty()) {
+            Cleanup->OldMaps.emplace_back(std::move(CachedCodePages));
+            CachedCodePages = {};
+          } else {
+            CachedCodePages.clear();
+          }
+          ClearCachedPageBloom();
+          return;
+        }
+
+        const auto L1Sets = reinterpret_cast<L1Set*>(L1Pointer);
+        const size_t L1Mask = L1PointerMask;
         fextl::vector<std::pair<uint64_t, uint64_t>> ExtraPageEntries;
+        fextl::vector<std::pair<uint64_t, uint64_t>> PageResolved;
+
+        // Resolves surviving entries on Page into PageResolved, choosing the smaller of the
+        // snapshot's contiguous page slice and the thread's per-page set.
+        const auto ResolvePage = [&](uint64_t Page, const GuestToHostMap::CarriedPageRange& Range, const fextl::robin_set<uint64_t>& Entries) {
+          PageResolved.clear();
+          if (Range.Count <= Entries.size()) {
+            const auto Slice = Snap->EntriesForPage(Range);
+            for (const auto& PE : Slice) {
+              if (PE.HostCode == 0 || !Entries.contains(PE.Address)) {
+                continue;
+              }
+              PE.MarkUsed();
+              if (PE.CodePagesCount > 1) {
+                for (const auto CodePage : Snap->CodePagesOf(PE)) {
+                  if ((CodePage >> 12) != Page) {
+                    ExtraPageEntries.emplace_back(CodePage >> 12, PE.Address);
+                  }
+                }
+              }
+              PageResolved.emplace_back(PE.Address, PE.HostCode);
+            }
+          } else {
+            for (const auto Address : Entries) {
+              const auto Found = Snap->Entries.find(Address);
+              if (Found == Snap->Entries.end()) {
+                continue;
+              }
+              const auto& CE = Found->second;
+              CE.MarkUsed();
+              for (const auto CodePage : Snap->CodePagesOf(CE)) {
+                if ((CodePage >> 12) != Page) {
+                  ExtraPageEntries.emplace_back(CodePage >> 12, Address);
+                }
+              }
+              PageResolved.emplace_back(Address, CE.HostCode);
+            }
+          }
+        };
+
+        if (Cleared && Snap->PageIndex.size() < CachedCodePages.size()) {
+          // Case A (heavy thread: |Snap->PageIndex| < |CachedCodePages|):
+          // Iterate the smaller snapshot page index, filter through the 512-bit Bloom filter,
+          // build a compact replacement CachedCodePages, and move the old oversized map out
+          // of the lock via DeferredCacheCleanup. Start at a per-thread phase offset so
+          // concurrent threads don't lock-step contend on CarriedPageEntry::Used cache lines.
+          fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> NewCachedCodePages;
+          NewCachedCodePages.reserve(Snap->PageIndex.size());
+          std::array<uint64_t, BLOOM_WORDS> NewBloom {};
+
+          const auto& SnapPages = Snap->PageIndex.values();
+          const size_t NumSnapPages = SnapPages.size();
+          const size_t StartIdx = (reinterpret_cast<uintptr_t>(this) >> 6) % NumSnapPages;
+          constexpr size_t PrefetchDist = 8;
+
+          for (size_t Step = 0; Step < NumSnapPages; ++Step) {
+            const size_t Idx = (StartIdx + Step < NumSnapPages) ? (StartIdx + Step) : (StartIdx + Step - NumSnapPages);
+            const auto& [Page, Range] = SnapPages[Idx];
+            if (!MayHaveCachedPage(Page)) {
+              continue;
+            }
+            auto PageIt = CachedCodePages.find(Page);
+            if (PageIt == CachedCodePages.end()) {
+              continue;
+            }
+
+            auto& Entries = PageIt->second;
+            ResolvePage(Page, Range, Entries);
+            if (PageResolved.empty()) {
+              continue;
+            }
+
+            const size_t Count = PageResolved.size();
+            const size_t InitialPrefetch = std::min(Count, PrefetchDist);
+            for (size_t i = 0; i < InitialPrefetch; ++i) {
+              __builtin_prefetch(&L1Sets[HashL1Index(PageResolved[i].first) & L1Mask], 1, 0);
+            }
+
+            if (Count == Entries.size()) {
+              NewCachedCodePages.emplace(Page, std::move(Entries));
+            } else if (Entries.bucket_count() <= std::max<size_t>(Count * 8, 256)) {
+              Entries.clear();
+              for (const auto& [Address, HostCode] : PageResolved) {
+                Entries.insert(Address);
+              }
+              NewCachedCodePages.emplace(Page, std::move(Entries));
+            } else {
+              // Build a right-sized set; the old oversized set stays in CachedCodePages and is freed off-lock.
+              fextl::robin_set<uint64_t> Compact;
+              Compact.reserve(Count);
+              for (const auto& [Address, HostCode] : PageResolved) {
+                Compact.insert(Address);
+              }
+              NewCachedCodePages.emplace(Page, std::move(Compact));
+            }
+
+            const uint64_t H = HashCachedPage(Page);
+            NewBloom[(H >> 6) & (BLOOM_WORDS - 1)] |= 1ULL << (H & 63);
+            NewBloom[(H >> 15) & (BLOOM_WORDS - 1)] |= 1ULL << ((H >> 9) & 63);
+
+            L1Cleared = false;
+            for (size_t i = 0; i < Count; ++i) {
+              if (i + PrefetchDist < Count) {
+                __builtin_prefetch(&L1Sets[HashL1Index(PageResolved[i + PrefetchDist].first) & L1Mask], 1, 0);
+              }
+              AddL1EntryToTable(L1Sets, L1Mask, PageResolved[i].first, PageResolved[i].second);
+            }
+          }
+
+          CachedCodePages.swap(NewCachedCodePages);
+          if (Cleanup) {
+            Cleanup->OldMaps.emplace_back(std::move(NewCachedCodePages));
+          }
+          CachedPageBloom = NewBloom;
+          CachedPageBloomErases = 0;
+
+          for (const auto& [OtherPage, Address] : ExtraPageEntries) {
+            InsertCachedCodePage(OtherPage, Address);
+          }
+          return;
+        }
+
+        if (Cleared) {
+          // Case B (light thread with cleared L1: |CachedCodePages| <= |Snap->PageIndex|):
+          // Iterate this thread's pages and probe Snap->PageIndex, deferring deallocation of
+          // dead or oversized per-page sets via DeferredCacheCleanup.
+          constexpr size_t PrefetchDist = 8;
+          bool AnyErased = false;
+          for (auto PageIt = CachedCodePages.begin(); PageIt != CachedCodePages.end();) {
+            const auto Page = PageIt->first;
+            auto& Entries = PageIt->second;
+            const auto RangeIt = Snap->PageIndex.find(Page);
+            if (RangeIt == Snap->PageIndex.end()) {
+              if (Cleanup) {
+                Cleanup->OldSets.emplace_back(std::move(Entries));
+              }
+              PageIt = CachedCodePages.erase(PageIt);
+              AnyErased = true;
+              continue;
+            }
+
+            ResolvePage(Page, RangeIt->second, Entries);
+            if (PageResolved.empty()) {
+              if (Cleanup) {
+                Cleanup->OldSets.emplace_back(std::move(Entries));
+              }
+              PageIt = CachedCodePages.erase(PageIt);
+              AnyErased = true;
+              continue;
+            }
+
+            const size_t Count = PageResolved.size();
+            const size_t InitialPrefetch = std::min(Count, PrefetchDist);
+            for (size_t i = 0; i < InitialPrefetch; ++i) {
+              __builtin_prefetch(&L1Sets[HashL1Index(PageResolved[i].first) & L1Mask], 1, 0);
+            }
+
+            if (Count != Entries.size()) {
+              if (Entries.bucket_count() <= std::max<size_t>(Count * 8, 256)) {
+                Entries.clear();
+                for (const auto& [Address, HostCode] : PageResolved) {
+                  Entries.insert(Address);
+                }
+              } else {
+                fextl::robin_set<uint64_t> Compact;
+                Compact.reserve(Count);
+                for (const auto& [Address, HostCode] : PageResolved) {
+                  Compact.insert(Address);
+                }
+                if (Cleanup) {
+                  Cleanup->OldSets.emplace_back(std::move(Entries));
+                }
+                Entries = std::move(Compact);
+              }
+            }
+
+            L1Cleared = false;
+            for (size_t i = 0; i < Count; ++i) {
+              if (i + PrefetchDist < Count) {
+                __builtin_prefetch(&L1Sets[HashL1Index(PageResolved[i + PrefetchDist].first) & L1Mask], 1, 0);
+              }
+              AddL1EntryToTable(L1Sets, L1Mask, PageResolved[i].first, PageResolved[i].second);
+            }
+            ++PageIt;
+          }
+
+          for (const auto& [OtherPage, Address] : ExtraPageEntries) {
+            InsertCachedCodePage(OtherPage, Address);
+          }
+          if (AnyErased) {
+            RebuildCachedPageBloom();
+          }
+          return;
+        }
+
+        // Case C (!Cleared: L2 enabled or sparse L1):
+        // Defer L1/L2 repopulation until after all drops so dropping an obsolete page of a
+        // multi-page block cannot clobber a surviving entry's new host code.
         fextl::vector<std::pair<uint64_t, uint64_t>> AllResolved;
-        // A thread can also move before retirement, with live entries still in its L1. Once all tags have been cleared,
-        // only the addresses we resolve below need to be put back.
-        const bool Cleared = ClearDenseL1();
         bool AnyErased = false;
         for (auto PageIt = CachedCodePages.begin(); PageIt != CachedCodePages.end();) {
           const auto Page = PageIt->first;
           auto& Entries = PageIt->second;
-          if (!Snap->Pages.contains(Page)) {
-            if (!Cleared) {
-              for (const auto Address : Entries) {
-                DropCacheEntry(Address);
-              }
+          if (!Snap->PageIndex.contains(Page)) {
+            for (const auto Address : Entries) {
+              DropCacheEntry(Address);
+            }
+            if (Cleanup) {
+              Cleanup->OldSets.emplace_back(std::move(Entries));
             }
             PageIt = CachedCodePages.erase(PageIt);
             AnyErased = true;
@@ -1885,20 +2365,12 @@ public:
             const auto Address = *It;
             const auto Found = Snap->Entries.find(Address);
             if (Found == Snap->Entries.end()) {
-              if (Cleared) {
-                ++It;
-              } else {
-                DropCacheEntry(Address);
-                It = Entries.erase(It);
-              }
+              DropCacheEntry(Address);
+              It = Entries.erase(It);
               continue;
             }
             const auto& CE = Found->second;
-            // This thread ran it, see FindBlock
             CE.MarkUsed();
-            // Listed on this page already. Its other pages, if any, may be listing it under other host code: list it there as well.
-            // Defer insertion and L1/L2 repopulation so robin_map rehashing cannot invalidate PageIt/Entries and
-            // dropping an obsolete page of a multi-page block cannot clobber a surviving entry's new host code.
             for (const auto CodePage : Snap->CodePagesOf(CE)) {
               if ((CodePage >> 12) != Page) {
                 ExtraPageEntries.emplace_back(CodePage >> 12, Address);
@@ -1908,19 +2380,17 @@ public:
             ++It;
           }
           if (AllResolved.size() == First) {
+            if (Cleanup) {
+              Cleanup->OldSets.emplace_back(std::move(Entries));
+            }
             PageIt = CachedCodePages.erase(PageIt);
             AnyErased = true;
           } else {
-            // On a dense L1 we skipped erasing individual misses. Refill a partially surviving page from its slice of
-            // AllResolved, reusing its storage. Leave pages with no misses alone.
-            if (Cleared && AllResolved.size() - First != Entries.size()) {
-              Entries.clear();
-              for (size_t i = First; i < AllResolved.size(); ++i) {
-                Entries.insert(AllResolved[i].first);
-              }
-            }
             ++PageIt;
           }
+        }
+        if (AllResolved.empty() && DisableL2Cache()) {
+          L1Cleared = true;
         }
         for (const auto& [OtherPage, Address] : ExtraPageEntries) {
           InsertCachedCodePage(OtherPage, Address);
@@ -1944,16 +2414,33 @@ public:
       NewMapEmpty = NewMap.CodePages.empty();
     }
     if (NewMapEmpty) {
-      for (auto& [Page, Entries] : CachedCodePages) {
-        for (const auto Address : Entries) {
-          DropCacheEntry(Address);
+      if (!L1Cleared) {
+        if (!ClearDenseL1()) {
+          for (auto& [Page, Entries] : CachedCodePages) {
+            for (const auto Address : Entries) {
+              DropCacheEntry(Address);
+            }
+          }
+        }
+        if (DisableL2Cache()) {
+          L1Cleared = true;
         }
       }
       if (!RetargetPending) {
-        CachedCodePages.clear();
+        if (Cleanup && !CachedCodePages.empty()) {
+          Cleanup->OldMaps.emplace_back(std::move(CachedCodePages));
+          CachedCodePages = {};
+        } else {
+          CachedCodePages.clear();
+        }
         ClearCachedPageBloom();
       }
       return;
+    }
+
+    const bool Cleared = L1Cleared || ClearDenseL1();
+    if (Cleared && DisableL2Cache()) {
+      L1Cleared = true;
     }
 
     struct ResolvedEntry {
@@ -1996,12 +2483,17 @@ public:
       }
 
       if (!PageInNewMap) {
-        for (const auto Address : Entries) {
-          DropCacheEntry(Address);
+        if (!Cleared) {
+          for (const auto Address : Entries) {
+            DropCacheEntry(Address);
+          }
         }
         if (RetargetPending) {
           ++PageIt;
         } else {
+          if (Cleanup) {
+            Cleanup->OldSets.emplace_back(std::move(Entries));
+          }
           PageIt = CachedCodePages.erase(PageIt);
           AnyErased = true;
         }
@@ -2009,7 +2501,9 @@ public:
       }
 
       for (const auto Address : BatchMissing) {
-        DropCacheEntry(Address);
+        if (!Cleared) {
+          DropCacheEntry(Address);
+        }
         if (!RetargetPending) {
           Entries.erase(Address);
         }
@@ -2023,6 +2517,9 @@ public:
         AllResolved.emplace_back(Resolved.Address, Resolved.HostCode);
       }
       if (Entries.empty()) {
+        if (Cleanup) {
+          Cleanup->OldSets.emplace_back(std::move(Entries));
+        }
         PageIt = CachedCodePages.erase(PageIt);
         AnyErased = true;
       } else {
@@ -2040,11 +2537,20 @@ public:
     }
   }
 
+  // Switches Shared to NewMap and drops all L1/L2 entries without repopulating them now.
+  // Used for parked threads during exclusive RetireOldCodeBuffers so repopulation runs on the
+  // unparked thread's shared lock via RetargetCarriedCode().
+  void DeferMoveToGuestToHostMap(GuestToHostMap& NewMap) {
+    InvalidateAllCachedCode();
+    Shared = &NewMap;
+    RetargetPending = true;
+  }
+
   // Looks up the entries MoveToGuestToHostMap couldn't find, once the blocks carried into this thread's generation are in place.
   // Requires CodeInvalidationMutex to be held.
-  void RetargetCarriedCode() {
+  void RetargetCarriedCode(DeferredCacheCleanup* Cleanup = nullptr) {
     if (RetargetPending && !Shared->CarryPending.load(std::memory_order_acquire)) {
-      MoveToGuestToHostMap(*Shared);
+      MoveToGuestToHostMap(*Shared, Cleanup);
     }
   }
 
@@ -2265,13 +2771,18 @@ public:
   // address, never a dangling host pointer. Requires the CodeInvalidationMutex to be held exclusively.
   // The entries stay listed, for MoveToGuestToHostMap to get them back from the generation the thread moves to.
   void InvalidateAllCachedCode() {
-    if (ClearDenseL1()) {
+    if (L1Cleared) {
       return;
     }
-    for (auto& [Page, Entries] : CachedCodePages) {
-      for (const auto Entry : Entries) {
-        DropCacheEntry(Entry);
+    if (!ClearDenseL1()) {
+      for (auto& [Page, Entries] : CachedCodePages) {
+        for (const auto Entry : Entries) {
+          DropCacheEntry(Entry);
+        }
       }
+    }
+    if (DisableL2Cache()) {
+      L1Cleared = true;
     }
   }
 
@@ -2340,20 +2851,22 @@ private:
     return Sum;
   }
 
-  // With at least one listed entry per set, walk L1 in order instead of probing both ways for every address, including
-  // evicted entries and entries listed on several pages. Keep the page lists for the move. A sparse L1 is cheaper to
-  // invalidate by address, as is required anyway when an address can also be cached in L2.
+  // With enough listed entries relative to L1 sets, walk L1 sequentially in 4 KiB page chunks
+  // instead of probing both ways randomly for every address, including evicted entries and entries
+  // listed on several pages. Keep the page lists for the move. A sparse L1 is cheaper to invalidate
+  // by address, as is required anyway when an address can also be cached in L2.
   bool ClearDenseL1() {
     const size_t NumSets = L1PointerMask + 1;
-    if (!DisableL2Cache() || NumCachedBlocks(NumSets) < NumSets) {
+    const size_t Threshold = NumSets / 8;
+    if (!DisableL2Cache() || NumCachedBlocks(Threshold) < Threshold) {
       return false;
     }
     ClearL1Table(reinterpret_cast<L1Set*>(L1Pointer), NumSets);
     return true;
   }
 
-  void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
-    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(GuestAddress) & L1PointerMask];
+  static void AddL1EntryToTable(L1Set* L1Sets, size_t L1Mask, uint64_t GuestAddress, uint64_t HostCode) {
+    auto& L1Bucket = L1Sets[HashL1Index(GuestAddress) & L1Mask];
     if (L1Bucket.Ways[0].GuestCode == GuestAddress) {
       L1Bucket.Ways[0].HostCode = HostCode;
       return;
@@ -2367,6 +2880,11 @@ private:
     }
     L1Bucket.Ways[0].HostCode = HostCode;
     L1Bucket.Ways[0].GuestCode = GuestAddress;
+  }
+
+  void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+    L1Cleared = false;
+    AddL1EntryToTable(reinterpret_cast<L1Set*>(L1Pointer), L1PointerMask, GuestAddress, HostCode);
   }
 
   void ClearL2CacheNoLock();
@@ -2508,6 +3026,11 @@ private:
   size_t CachedPageBloomErases {};
   // Some of CachedCodePages are only listed, to be looked up by RetargetCarriedCode
   bool RetargetPending {};
+  // True only when DisableL2Cache() is enabled and every GuestCode tag in L1 is known to be 0.
+  // Synchronized by CodeInvalidationMutex (shared for owning thread, exclusive for cross-thread).
+  bool L1Cleared {};
+  // Optional off-lock cleanup sink attached by DeferredCleanupGuard while holding CodeInvalidationMutex.
+  DeferredCacheCleanup* ActiveCleanup {};
 
   uintptr_t PagePointer;
   uintptr_t PageMemory;
