@@ -1993,12 +1993,15 @@ public:
     Shared->AddBlockLink(GuestDestination, HostLink, delinker, lk);
   }
 
-  // Invalidates every L1/L2 entry this thread has ever fetched, entry by entry.
+  // Invalidates every L1/L2 entry this thread has ever fetched.
   // Safe to call from another thread (cross-thread invalidation rules of ::InvalidateCache apply):
   // the owning thread may be executing JIT code concurrently and only ever observes a cleared guest
   // address, never a dangling host pointer. Requires the CodeInvalidationMutex to be held exclusively.
   // The entries stay listed, for MoveToGuestToHostMap to get them back from the generation the thread moves to.
   void InvalidateAllCachedCode() {
+    if (ClearDenseL1()) {
+      return;
+    }
     for (auto& [Page, Entries] : CachedCodePages) {
       for (const auto Entry : Entries) {
         DropCacheEntry(Entry);
@@ -2069,6 +2072,18 @@ private:
       }
     }
     return Sum;
+  }
+
+  // With at least one listed entry per set, walk L1 in order instead of probing both ways for every address, including
+  // evicted entries and entries listed on several pages. Keep the page lists for the move. A sparse L1 is cheaper to
+  // invalidate by address, as is required anyway when an address can also be cached in L2.
+  bool ClearDenseL1() {
+    const size_t NumSets = L1PointerMask + 1;
+    if (!DisableL2Cache() || NumCachedBlocks(NumSets) < NumSets) {
+      return false;
+    }
+    ClearL1Table(reinterpret_cast<L1Set*>(L1Pointer), NumSets);
+    return true;
   }
 
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {

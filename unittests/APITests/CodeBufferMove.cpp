@@ -421,6 +421,54 @@ TEST_CASE("CodeBufferMove - entries of a retired generation come back from the n
   CHECK(Env.Cached(MoveEnv::A) == 0x5000);
 }
 
+TEST_CASE("CodeBufferMove - retiring a full L1 clears both ways and keeps the entries for the move") {
+  bool EnableL2 = false;
+  SECTION("L1 only") { }
+  SECTION("L1 and L2") {
+    EnableL2 = true;
+  }
+  MoveEnv Env {EnableL2};
+  auto& Cache = *Env.Thread->LookupCache;
+  constexpr size_t Sets = FEXCore::LookupCache::MIN_L1_SETS;
+  constexpr size_t Count = Sets * FEXCore::LookupCache::L1_WAYS;
+  const auto Guest = [](size_t i) {
+    return MoveEnv::Page + i * 16;
+  };
+  {
+    auto lk = Env.SharedLock();
+    Cache.ResizeL1(Env.Thread, Sets);
+    for (size_t i = 0; i < Count; ++i) {
+      const std::array Pages {Guest(i) & ~uint64_t {0xfff}};
+      Cache.CacheBlockMappingNoLock(Guest(i), Pages, 0x100000 + i * 16, false);
+    }
+  }
+  const auto* Table = reinterpret_cast<const FEXCore::LookupCache::L1Set*>(Cache.GetL1Pointer());
+  for (size_t i = 0; i < Count; ++i) {
+    REQUIRE(Cache.LookupL1(Guest(i)) == 0x100000 + i * 16);
+  }
+  {
+    auto lk = FEXCore::GuardSignalDeferringSection(Env.CTX->GetCodeInvalidationMutex(), Env.Thread);
+    Cache.InvalidateAllCachedCode();
+  }
+  for (size_t i = 0; i < Sets; ++i) {
+    for (const auto& Way : Table[i].Ways) {
+      CHECK(Way.GuestCode == 0);
+      // The dispatcher can already have read the old guest address on another thread.
+      CHECK(Way.HostCode != 0);
+    }
+  }
+  CHECK(Env.Cached(Guest(0)) == 0);
+  CHECK(Env.Cached(Guest(Count - 1)) == 0);
+
+  GuestToHostMap New;
+  MoveEnv::Add(New, Guest(0), 0x5000);
+  MoveEnv::Add(New, Guest(Count - 1), 0x6000, Guest(Count - 1) & ~uint64_t {0xfff});
+  Env.Move(New);
+  CHECK(Cache.LookupL1(Guest(0)) == 0x5000);
+  CHECK(Cache.LookupL1(Guest(Count - 1)) == 0x6000);
+  CHECK(Cache.LookupL1(Guest(1)) == 0);
+}
+
 TEST_CASE("CodeBufferMove - entries waiting for carried blocks come back once they are there") {
   MoveEnv Env;
   GuestToHostMap Old, New;
