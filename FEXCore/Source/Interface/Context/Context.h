@@ -65,6 +65,28 @@ struct FEX_PACKED ExitFunctionLinkData {
   int64_t CallerOffset;
 };
 
+struct FEX_PACKED IndirectBranchPicData {
+  static constexpr uint32_t DEFAULT_MEGA_MISS_THRESHOLD = 4;
+  static constexpr uint8_t FLAG_IS_CALL = 1U << 0;
+
+  static constexpr uint8_t STATE_EMPTY = 0;
+  static constexpr uint8_t STATE_BOUND = 1;
+  static constexpr uint8_t STATE_DISABLED = 2;
+
+  uint64_t GuestRIP;
+  int32_t GateOffset;
+  int32_t BranchOffset;
+  int32_t RelinkOffset;
+  int32_t InlineL1Offset;
+  uint32_t MissCountdown;
+  uint8_t Flags;
+  uint8_t State;
+  uint16_t Reserved;
+};
+static_assert(sizeof(IndirectBranchPicData) == 32);
+static_assert(offsetof(IndirectBranchPicData, GuestRIP) == 0);
+static_assert(offsetof(IndirectBranchPicData, MissCountdown) == 24);
+
 struct CustomIRResult {
   void* Creator;
   void* Data;

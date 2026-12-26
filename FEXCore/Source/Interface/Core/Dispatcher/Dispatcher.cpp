@@ -521,6 +521,40 @@ void Dispatcher::EmitDispatcher() {
     br(TMP1);
   }
 
+  {
+    IndirectBranchLinkerAddress = GetCursorAddress<uint64_t>();
+    // Incoming: TMP1 = IndirectBranchPicData* (bit 0 = LatchMega), TMP2 = GuestRIP.
+    // EmitSignalGuardedRegion and SpillStaticRegs clobber TMP1/TMP2; preserve args in TMP3/TMP4.
+    mov(TMP3, TMP1);
+    mov(TMP4, TMP2);
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+
+      mov(ARMEmitter::XReg::x0, STATE);
+      mov(ARMEmitter::XReg::x1, TMP3);
+      mov(ARMEmitter::XReg::x2, TMP4);
+
+      constexpr size_t IndirectBranchLinkOffset =
+        offsetof(FEXCore::Core::InternalThreadState, IndirectBranchLink) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+      static_assert(IndirectBranchLinkOffset % 8 == 0 && IndirectBranchLinkOffset <= 32760, "IndirectBranchLink offset must fit scaled ldr "
+                                                                                            "immediate");
+      ldr(ARMEmitter::XReg::x3, STATE, IndirectBranchLinkOffset);
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<uintptr_t, void*, uintptr_t, uint64_t>(ARMEmitter::Reg::r3);
+      } else {
+        blr(ARMEmitter::Reg::r3);
+      }
+
+      if (!TMP_ABIARGS) {
+        mov(TMP1, ARMEmitter::XReg::x0);
+      }
+
+      FillStaticRegs();
+    });
+
+    br(TMP1);
+  }
+
   // Need to create the block
   {
     (void)Bind(&NoBlock);
@@ -3841,6 +3875,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Thread->PDep64Handler = PDep64HandlerAddress;
     Thread->PExt32Handler = PExt32HandlerAddress;
     Thread->PExt64Handler = PExt64HandlerAddress;
+    Thread->IndirectBranchLinker = IndirectBranchLinkerAddress;
 #ifdef ARCHITECTURE_arm64ec
     Ptrs.DirectCallECLeaf0Arg = Arm64ECFastLeaves.DirectCallECLeaf0Arg;
     Ptrs.DirectCallECLeaf1Arg = Arm64ECFastLeaves.DirectCallECLeaf1Arg;

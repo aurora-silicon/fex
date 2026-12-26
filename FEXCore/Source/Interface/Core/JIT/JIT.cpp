@@ -621,6 +621,371 @@ FEXCore::Context::BlockDelinkerFunc Arm64JITCore::LinkBlockExit(FEXCore::Context
   return PatchBlockLink(Record, HostCode, true).Delinker;
 }
 
+static void* PicDelinker(FEXCore::Context::ExitFunctionLinkData* RawRecord, bool Flush) {
+  auto* Record = reinterpret_cast<FEXCore::Context::IndirectBranchPicData*>(RawRecord);
+  const uintptr_t RecordAddr = reinterpret_cast<uintptr_t>(Record);
+  const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddr) + Record->BranchOffset);
+  const uintptr_t RelinkAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddr) + Record->RelinkOffset);
+  const int64_t BranchDelta = static_cast<int64_t>(RelinkAddr / 4) - static_cast<int64_t>(BranchAddr / 4);
+
+  uint32_t BranchInst = 0;
+  ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
+  if (Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) {
+    BranchEmit.bl(BranchDelta);
+  } else {
+    BranchEmit.b(BranchDelta);
+  }
+
+  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(BranchAddr)).store(BranchInst, std::memory_order::relaxed);
+  if (Flush) {
+    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(BranchAddr), 4);
+  }
+  return reinterpret_cast<void*>(BranchAddr);
+}
+
+static void* PatchPicBranch(FEXCore::Context::IndirectBranchPicData* Record, uintptr_t HostCode) {
+  const uintptr_t RecordAddr = reinterpret_cast<uintptr_t>(Record);
+  const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddr) + Record->BranchOffset);
+  const int64_t BranchDelta = static_cast<int64_t>(HostCode / 4) - static_cast<int64_t>(BranchAddr / 4);
+  if (!ARMEmitter::Emitter::IsInt26(BranchDelta)) {
+    return nullptr;
+  }
+
+  uint32_t BranchInst = 0;
+  ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
+  if (Record->Flags & FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL) {
+    BranchEmit.bl(BranchDelta);
+  } else {
+    BranchEmit.b(BranchDelta);
+  }
+
+  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(BranchAddr)).store(BranchInst, std::memory_order::relaxed);
+  return reinterpret_cast<void*>(BranchAddr);
+}
+
+static void* PatchPicGateToNop(FEXCore::Context::IndirectBranchPicData* Record) {
+  const uintptr_t RecordAddr = reinterpret_cast<uintptr_t>(Record);
+  const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddr) + Record->GateOffset);
+
+  uint32_t NopInst = 0;
+  ARMEmitter::Emitter Emit(reinterpret_cast<uint8_t*>(&NopInst), 4);
+  Emit.nop();
+
+  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(GateAddr)).store(NopInst, std::memory_order::relaxed);
+  return reinterpret_cast<void*>(GateAddr);
+}
+
+static void* PatchPicGateToL1(FEXCore::Context::IndirectBranchPicData* Record) {
+  const uintptr_t RecordAddr = reinterpret_cast<uintptr_t>(Record);
+  const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddr) + Record->GateOffset);
+  const uintptr_t InlineL1Addr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddr) + Record->InlineL1Offset);
+  const int64_t BranchDelta = static_cast<int64_t>(InlineL1Addr / 4) - static_cast<int64_t>(GateAddr / 4);
+
+  uint32_t BranchInst = 0;
+  ARMEmitter::Emitter Emit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
+  Emit.b(BranchDelta);
+
+  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(GateAddr)).store(BranchInst, std::memory_order::relaxed);
+  return reinterpret_cast<void*>(GateAddr);
+}
+
+bool Arm64JITCore::IsIndirectBranchPicDelinker(FEXCore::Context::BlockDelinkerFunc Delinker) {
+  return Delinker == &PicDelinker;
+}
+
+uint64_t Arm64JITCore::GetCarriedExitGuestRIP(FEXCore::Context::ExitFunctionLinkData* Record, FEXCore::Context::BlockDelinkerFunc Delinker) {
+  if (IsIndirectBranchPicDelinker(Delinker)) {
+    auto* Pic = reinterpret_cast<FEXCore::Context::IndirectBranchPicData*>(Record);
+    return std::atomic_ref<uint64_t>(Pic->GuestRIP).load(std::memory_order::acquire);
+  }
+  return Record->GuestRIP;
+}
+
+FEXCore::Context::BlockDelinkerFunc Arm64JITCore::LinkCarriedExit(FEXCore::Context::ExitFunctionLinkData* Record,
+                                                                  FEXCore::Context::BlockDelinkerFunc Delinker, uintptr_t HostCode) {
+  if (IsIndirectBranchPicDelinker(Delinker)) {
+    auto* Pic = reinterpret_cast<FEXCore::Context::IndirectBranchPicData*>(Record);
+    if (std::atomic_ref<uint8_t>(Pic->State).load(std::memory_order::acquire) != FEXCore::Context::IndirectBranchPicData::STATE_BOUND) {
+      return nullptr;
+    }
+    return PatchPicBranch(Pic, HostCode) ? &PicDelinker : nullptr;
+  }
+  return LinkBlockExit(Record, HostCode);
+}
+
+uint64_t Arm64JITCore::IndirectBranchLink(FEXCore::Core::CpuStateFrame* Frame, uintptr_t RecordWithFlags, uint64_t GuestRip) {
+  auto* Thread = Frame->Thread;
+  const bool LatchMega = (RecordWithFlags & 1U) != 0;
+  auto* Record = reinterpret_cast<FEXCore::Context::IndirectBranchPicData*>(RecordWithFlags & ~uintptr_t {1U});
+  const uintptr_t RecordAddress = reinterpret_cast<uintptr_t>(Record);
+
+  // Keep Frame->State.rip current so a deferred async signal fired at IndirectBranchLinkerAddress's
+  // EmitPendingInterruptFaultCheck sees the exact target RIP rather than a stale earlier RIP.
+  Frame->State.rip = GuestRip;
+
+  // Touch PIC record and patchable instructions BEFORE taking CodeInvalidationMutex so lazy
+  // MappedCodeCacheFile finalization never faults while holding the lock.
+  {
+    const auto* RecordBytes = reinterpret_cast<const volatile uint8_t*>(Record);
+    (void)RecordBytes[0];
+    (void)RecordBytes[sizeof(FEXCore::Context::IndirectBranchPicData) - 1];
+    const uintptr_t GateAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddress) + Record->GateOffset);
+    const uintptr_t BranchAddr = static_cast<uintptr_t>(static_cast<int64_t>(RecordAddress) + Record->BranchOffset);
+    (void)*reinterpret_cast<const volatile uint32_t*>(GateAddr);
+    (void)*reinterpret_cast<const volatile uint32_t*>(BranchAddr);
+  }
+
+  auto* CTXImpl = static_cast<Context::ContextImpl*>(Thread->CTX);
+  auto* Backend = static_cast<Arm64JITCore*>(Thread->CPUBackend.get());
+  const bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] != 0;
+
+  auto IsSiteLinkable = [&]() -> bool {
+    return Backend->IsAddressInCurrentCodeBuffer(RecordAddress) || Thread->CTX->GetCodeCache().IsAddressInMappedCodeBuffer(RecordAddress);
+  };
+
+  auto LatchRecordToL1Locked = [&]() -> void* {
+    std::atomic_ref<uint8_t> StateRef(Record->State);
+    if (StateRef.load(std::memory_order::acquire) == FEXCore::Context::IndirectBranchPicData::STATE_DISABLED) {
+      return nullptr;
+    }
+    StateRef.store(FEXCore::Context::IndirectBranchPicData::STATE_DISABLED, std::memory_order::release);
+    return PatchPicGateToL1(Record);
+  };
+
+  auto LatchSiteToL1 = [&]() {
+    void* ClearGateAddr = nullptr;
+    {
+      auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(CTXImpl->CodeInvalidationMutex, Thread);
+      if (IsSiteLinkable()) {
+        auto* SharedMap = Thread->LookupCache->Shared;
+        auto ReadLk = SharedMap->AcquireReadLock();
+        std::lock_guard LinksLk(SharedMap->BlockLinksLock);
+        ClearGateAddr = LatchRecordToL1Locked();
+      }
+    }
+    if (ClearGateAddr) {
+      ARMEmitter::Emitter::ClearICache(ClearGateAddr, 4);
+    }
+  };
+
+  // Publish or relink Record -> (GuestRip, HostCode) while CodeInvalidationMutex (shared) and
+  // SharedMap ReadLk are held. Releases BlockLinksLock around ClearICache(BranchAddr) before
+  // patching Gate -> nop so no core observes Gate == nop before GuestRIP and PatchBranch are visible.
+  auto TryPublishPicLink = [&](auto* SharedMap, uintptr_t HostCode, void*& OutClearGateAddr, void*& OutClearBranchAddr) {
+    if (SharedMap->LinksFrozen.load(std::memory_order::relaxed)) {
+      return;
+    }
+
+    auto* RawRecord = reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(Record);
+    bool NeedsGateNop = false;
+    void* BranchAddrToFlush = nullptr;
+    {
+      std::lock_guard LinksLk(SharedMap->BlockLinksLock);
+      std::atomic_ref<uint8_t> StateRef(Record->State);
+      const uint8_t CurState = StateRef.load(std::memory_order::acquire);
+      if (CurState == FEXCore::Context::IndirectBranchPicData::STATE_DISABLED) {
+        return;
+      }
+
+      if (CurState == FEXCore::Context::IndirectBranchPicData::STATE_EMPTY) {
+        BranchAddrToFlush = PatchPicBranch(Record, HostCode);
+        if (!BranchAddrToFlush) {
+          OutClearGateAddr = LatchRecordToL1Locked();
+          return;
+        }
+        std::atomic_ref<uint64_t>(Record->GuestRIP).store(GuestRip, std::memory_order::release);
+        SharedMap->AddBlockLinkLocked(GuestRip, RawRecord, &PicDelinker);
+        StateRef.store(FEXCore::Context::IndirectBranchPicData::STATE_BOUND, std::memory_order::release);
+        NeedsGateNop = true;
+      } else if (CurState == FEXCore::Context::IndirectBranchPicData::STATE_BOUND) {
+        const uint64_t BoundRIP = std::atomic_ref<uint64_t>(Record->GuestRIP).load(std::memory_order::acquire);
+        if (BoundRIP != GuestRip) {
+          return;
+        }
+        if (!SharedMap->BlockLinks->contains({GuestRip, RawRecord})) {
+          BranchAddrToFlush = PatchPicBranch(Record, HostCode);
+          if (!BranchAddrToFlush) {
+            OutClearGateAddr = LatchRecordToL1Locked();
+            return;
+          }
+          SharedMap->AddBlockLinkLocked(GuestRip, RawRecord, &PicDelinker);
+        }
+      }
+    }
+
+    if (NeedsGateNop) {
+      ARMEmitter::Emitter::ClearICache(BranchAddrToFlush, 4);
+      std::lock_guard LinksLk(SharedMap->BlockLinksLock);
+      if (std::atomic_ref<uint8_t>(Record->State).load(std::memory_order::acquire) == FEXCore::Context::IndirectBranchPicData::STATE_BOUND) {
+        OutClearGateAddr = PatchPicGateToNop(Record);
+      }
+    } else {
+      OutClearBranchAddr = BranchAddrToFlush;
+    }
+  };
+
+  if (LatchMega) {
+    LatchSiteToL1();
+    if (TFSet) {
+      return Frame->Pointers.DispatcherLoopTop;
+    }
+#ifdef ARCHITECTURE_arm64ec
+    if (GuestRip < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(GuestRip)) {
+      if (auto Existing = Thread->LookupCache->FindBlock(Thread, GuestRip)) {
+        return Existing;
+      }
+      if (Thread->LastUncacheableNativeEC == GuestRip) {
+        return Frame->Pointers.DispatcherLoopTop;
+      }
+      if (auto TrampHost = CTXImpl->CacheArm64ECNativeTrampoline(Frame, GuestRip)) {
+        return TrampHost;
+      }
+      return Frame->Pointers.DispatcherLoopTop;
+    }
+#endif
+    if (auto Existing = Thread->LookupCache->FindBlock(Thread, GuestRip)) {
+      return Existing;
+    }
+    auto HostCode = CTXImpl->CompileBlock(Frame, GuestRip, 0);
+    return HostCode ? HostCode : Frame->Pointers.DispatcherLoopTop;
+  }
+
+  if (TFSet) {
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+
+  // Fast path: keep a single shared hold of CodeInvalidationMutex and GuestToHostMap::Lock
+  // across target lookup (both x86 blocks and cached ARM64EC native trampolines) and PIC linking.
+  uintptr_t HostCode {};
+  {
+    auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(CTXImpl->CodeInvalidationMutex, Thread);
+    const bool CanLink = IsSiteLinkable();
+
+    if (!CanLink) {
+      HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip);
+      if (HostCode) {
+        return HostCode;
+      }
+    } else {
+      void* ClearGateAddr = nullptr;
+      void* ClearBranchAddr = nullptr;
+      bool NeedsLocalCacheUpdate = false;
+      uint64_t InlineCodePages[6];
+      size_t InlineCodePageCount = 0;
+      fextl::vector<uint64_t> OverflowCodePages;
+
+      {
+        auto* SharedMap = Thread->LookupCache->Shared;
+        auto ReadLk = SharedMap->AcquireReadLock();
+        const auto* Entry = SharedMap->FindBlock(GuestRip, ReadLk);
+        if (Entry && Entry->HostCode) {
+          if (Backend->CurrentCodeBuffer->Retired) {
+            return Frame->Pointers.DispatcherLoopTop;
+          }
+
+          Entry->MarkUsed();
+          HostCode = Entry->HostCode;
+
+          if (!Entry->Counted) {
+            TryPublishPicLink(SharedMap, HostCode, ClearGateAddr, ClearBranchAddr);
+          }
+
+          if (Thread->LookupCache->LookupL1(GuestRip) != HostCode) {
+            NeedsLocalCacheUpdate = true;
+            const auto Pages = Entry->CodePages();
+            if (Pages.size() <= std::size(InlineCodePages)) {
+              InlineCodePageCount = Pages.size();
+              std::copy(Pages.begin(), Pages.end(), InlineCodePages);
+            } else {
+              OverflowCodePages.assign(Pages.begin(), Pages.end());
+            }
+          }
+        }
+      }
+
+      if (HostCode) {
+        if (NeedsLocalCacheUpdate) {
+          const std::span<const uint64_t> Pages = OverflowCodePages.empty() ? std::span<const uint64_t>(InlineCodePages, InlineCodePageCount) :
+                                                                              std::span<const uint64_t>(OverflowCodePages);
+          Thread->LookupCache->CacheBlockMappingNoLock(GuestRip, Pages, HostCode, false);
+        }
+        if (ClearBranchAddr) {
+          ARMEmitter::Emitter::ClearICache(ClearBranchAddr, 4);
+        }
+        if (ClearGateAddr) {
+          ARMEmitter::Emitter::ClearICache(ClearGateAddr, 4);
+        }
+        return HostCode;
+      }
+    }
+  }
+
+  // Slow path: compile x86 target block or create ARM64EC native indirect trampoline.
+  {
+    auto CodeBuffer = Backend->CurrentCodeBuffer;
+#ifdef ARCHITECTURE_arm64ec
+    if (GuestRip < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(GuestRip)) {
+      if (Thread->LastUncacheableNativeEC == GuestRip) {
+        LatchSiteToL1();
+        return Frame->Pointers.DispatcherLoopTop;
+      }
+      HostCode = CTXImpl->CacheArm64ECNativeTrampoline(Frame, GuestRip);
+      if (!HostCode) {
+        if (Thread->LastUncacheableNativeEC == GuestRip) {
+          LatchSiteToL1();
+        }
+        return Frame->Pointers.DispatcherLoopTop;
+      }
+    } else
+#endif
+    {
+      HostCode = CTXImpl->CompileBlock(Frame, GuestRip, 0);
+      if (!HostCode) {
+        return Frame->Pointers.DispatcherLoopTop;
+      }
+    }
+    if (Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
+      return HostCode;
+    }
+  }
+
+  if (Thread->LookupCache->Shared->LinksFrozen.load(std::memory_order_relaxed)) {
+    return HostCode;
+  }
+
+  if (!IsSiteLinkable()) {
+    return HostCode;
+  }
+
+  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(CTXImpl->CodeInvalidationMutex, Thread);
+  void* ClearGateAddr = nullptr;
+  void* ClearBranchAddr = nullptr;
+  {
+    auto* SharedMap = Thread->LookupCache->Shared;
+    auto ReadLk = SharedMap->AcquireReadLock();
+
+    const auto& BlockList = SharedMap->BlockList;
+    auto BlockIt = BlockList.find(GuestRip);
+    if (Backend->CurrentCodeBuffer->Retired || BlockIt == BlockList.end() || BlockIt->second.HostCode != HostCode) {
+      return Frame->Pointers.DispatcherLoopTop;
+    }
+    if (BlockIt->second.Counted) {
+      return HostCode;
+    }
+
+    TryPublishPicLink(SharedMap, HostCode, ClearGateAddr, ClearBranchAddr);
+  }
+
+  if (ClearBranchAddr) {
+    ARMEmitter::Emitter::ClearICache(ClearBranchAddr, 4);
+  }
+  if (ClearGateAddr) {
+    ARMEmitter::Emitter::ClearICache(ClearGateAddr, 4);
+  }
+
+  return HostCode;
+}
+
 uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record) {
   auto Thread = Frame->Thread;
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
@@ -862,6 +1227,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     }
     Ptrs.ExitFunctionLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::ExitFunctionLink);
     Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
+    ThreadState->IndirectBranchLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::IndirectBranchLink);
   }
 
   CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
@@ -1282,6 +1648,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 #endif
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
+  PendingIndirectPicStubs.clear();
   PendingOpStubs.clear();
   CurrentOpStub = nullptr;
   PendingDivideErrorStubs.clear();
@@ -1691,6 +2058,83 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
       str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
       br(TMP2);
+    }
+  }
+
+  if (!PendingIndirectPicStubs.empty()) {
+    constexpr size_t IndirectBranchLinkerOffset =
+      offsetof(FEXCore::Core::InternalThreadState, IndirectBranchLinker) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+    static_assert(IndirectBranchLinkerOffset % 8 == 0 && IndirectBranchLinkerOffset <= 32760, "IndirectBranchLinker offset must fit scaled "
+                                                                                              "ldr immediate");
+
+    for (auto& Stub : PendingIndirectPicStubs) {
+      ARMEmitter::ForwardLabel l_LatchMega;
+      ARMEmitter::ForwardLabel l_LinkCommon;
+
+      // PicMiss: decrement MissCountdown (preserving NZCV/PF/AF); jump to adjacent InlineL1
+      // while > 0, or fall through to PicLatchMega once threshold hits 0.
+      BindOrRestart(&Stub.MissLabel);
+      adr_OrRestart(TMP1, &Stub.PicRecordLabel);
+      ldr(TMP2.W(), TMP1, offsetof(FEXCore::Context::IndirectBranchPicData, MissCountdown));
+      (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_LatchMega);
+      sub(ARMEmitter::Size::i32Bit, TMP2, TMP2, 1);
+      str(TMP2.W(), TMP1, offsetof(FEXCore::Context::IndirectBranchPicData, MissCountdown));
+      b_OrRestart(&Stub.InlineL1Label);
+
+      // PicLink: first execution at this site (Gate == `b PicLink`).
+      BindOrRestart(&Stub.LinkLabel);
+      adr_OrRestart(TMP1, &Stub.PicRecordLabel);
+      (void)b(&l_LinkCommon);
+
+      // PicLatchMega: TMP1 already holds &PicRecord; set bit 0 to latch Gate -> `b InlineL1`.
+      (void)Bind(&l_LatchMega);
+      add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+
+      (void)Bind(&l_LinkCommon);
+      if (Stub.IsCall) {
+        ARMEmitter::ForwardLabel l_ColdCallRet;
+        (void)adr(TMP3, &l_ColdCallRet);
+        stp<ARMEmitter::IndexType::PRE>(Stub.CallReturnAddressReg, TMP3, REG_CALLRET_SP, -0x10);
+        mov(TMP2, Stub.RipReg.X());
+        ldr(TMP3, STATE, IndirectBranchLinkerOffset);
+        blr(TMP3);
+        (void)Bind(&l_ColdCallRet);
+        b_OrRestart(Stub.CallReturnTarget);
+      } else {
+        mov(TMP2, Stub.RipReg.X());
+        ldr(TMP3, STATE, IndirectBranchLinkerOffset);
+        br(TMP3);
+      }
+
+      // PicRelink: reached after PicDelinker resets PatchBranch on invalidation/turnover.
+      // Reloads GuestRIP from PicRecord because `bl PicRelink` clobbers LR (which may alias RipReg).
+      // Tail-branches via `br` so CallRetStack and HW RAS remain balanced.
+      const uint64_t RelinkAddress = GetCursorAddress<uint64_t>();
+      BindOrRestart(&Stub.RelinkLabel);
+      adr_OrRestart(TMP1, &Stub.PicRecordLabel);
+      ldr(TMP2, TMP1, offsetof(FEXCore::Context::IndirectBranchPicData, GuestRIP));
+      ldr(TMP3, STATE, IndirectBranchLinkerOffset);
+      br(TMP3);
+
+      // 8-byte aligned 32-byte position-independent IndirectBranchPicData record.
+      Align(8);
+      const uint64_t RecordAddress = GetCursorAddress<uint64_t>();
+      BindOrRestart(&Stub.PicRecordLabel);
+
+      const int64_t GateOffset = static_cast<int64_t>(Stub.GateAddress) - static_cast<int64_t>(RecordAddress);
+      const int64_t BranchOffset = static_cast<int64_t>(Stub.BranchAddress) - static_cast<int64_t>(RecordAddress);
+      const int64_t RelinkOffset = static_cast<int64_t>(RelinkAddress) - static_cast<int64_t>(RecordAddress);
+      const int64_t InlineL1Offset = static_cast<int64_t>(Stub.InlineL1Address) - static_cast<int64_t>(RecordAddress);
+
+      dc64(0); // GuestRIP
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(GateOffset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(BranchOffset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(RelinkOffset)));
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(InlineL1Offset)));
+      dc32(FEXCore::Context::IndirectBranchPicData::DEFAULT_MEGA_MISS_THRESHOLD);
+      dc8(Stub.IsCall ? FEXCore::Context::IndirectBranchPicData::FLAG_IS_CALL : 0);
+      dc8(FEXCore::Context::IndirectBranchPicData::STATE_EMPTY);
+      dc16(0);
     }
   }
 
