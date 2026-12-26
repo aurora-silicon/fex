@@ -1074,7 +1074,7 @@
       "ExpectedInstructionCount": 7,
       "Comment": "0x0f 0xb0",
       "ExpectedArm64ASM": [
-        "mov w20, w4",
+        "mov x20, x4",
         "casalb w20, w6, [x7]",
         "eor x27, x4, x20",
         "lsl w0, w4, #24",
@@ -1098,7 +1098,7 @@
       "ExpectedInstructionCount": 7,
       "Comment": "0x0f 0xb1",
       "ExpectedArm64ASM": [
-        "mov w20, w4",
+        "mov x20, x4",
         "casalh w20, w6, [x7]",
         "eor x27, x4, x20",
         "lsl w0, w4, #16",
@@ -1120,7 +1120,7 @@
       "ExpectedInstructionCount": 5,
       "Comment": "0x0f 0xb1",
       "ExpectedArm64ASM": [
-        "mov w20, w4",
+        "mov x20, x4",
         "casal w20, w6, [x7]",
         "eor x27, x4, x20",
         "subs w26, w4, w20",

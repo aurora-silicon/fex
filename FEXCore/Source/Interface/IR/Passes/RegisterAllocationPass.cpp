@@ -2091,6 +2091,118 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         }
       }
 
+      // Coalesce CASPair outputs directly into SRA RAX:RDX when the host maps
+      // RAX/RDX to an aligned even/odd register pair (e.g. x4:x5). This executes
+      // caspal in place without copying OutLo/OutHi back to RAX:RDX, reusing the
+      // dynamic regs previously assigned to OutLo/OutHi to save ExpectedLo/ExpectedHi
+      // if they remain live after CASPair (e.g. for CmpPairZ).
+      if (IROp->Op == OP_CASPAIR && HasPairedRAXRDX) [[unlikely]] {
+        const PhysicalRegister FixedRAX {RegClass::GPRFixed, X86State::REG_RAX};
+        const PhysicalRegister FixedRDX {RegClass::GPRFixed, X86State::REG_RDX};
+
+        auto ArgExpLo = IROp->Args[IROp_CASPair::ExpectedLo_Index];
+        auto ArgExpHi = IROp->Args[IROp_CASPair::ExpectedHi_Index];
+        auto ArgDesLo = IROp->Args[IROp_CASPair::DesiredLo_Index];
+        auto ArgDesHi = IROp->Args[IROp_CASPair::DesiredHi_Index];
+        auto ArgAddr = IROp->Args[IROp_CASPair::Addr_Index];
+        auto ArgOutLo = IROp->Args[IROp_CASPair::OutLo_Index];
+        auto ArgOutHi = IROp->Args[IROp_CASPair::OutHi_Index];
+
+        const bool KillExpLo = ArgExpLo.HasKill();
+        const bool KillExpHi = ArgExpHi.HasKill();
+        const bool KillDesLo = ArgDesLo.HasKill();
+        const bool KillDesHi = ArgDesHi.HasKill();
+        const bool KillAddr = ArgAddr.HasKill();
+        const bool KillOutLo = ArgOutLo.HasKill();
+        const bool KillOutHi = ArgOutHi.HasKill();
+
+        ArgExpLo.ClearKill();
+        ArgExpHi.ClearKill();
+        ArgDesLo.ClearKill();
+        ArgDesHi.ClearKill();
+        ArgAddr.ClearKill();
+        ArgOutLo.ClearKill();
+        ArgOutHi.ClearKill();
+
+        if (!KillOutLo && !KillOutHi && IsValidArg(ArgExpLo) && IsValidArg(ArgExpHi) && IsValidArg(ArgDesLo) && IsValidArg(ArgDesHi) &&
+            IsValidArg(ArgAddr) && IsValidArg(ArgOutLo) && IsValidArg(ArgOutHi)) {
+          const Ref ExpLo = ArgExpLo.GetNode(ListBase);
+          const Ref ExpHi = ArgExpHi.GetNode(ListBase);
+          const Ref DesLo = ArgDesLo.GetNode(ListBase);
+          const Ref DesHi = ArgDesHi.GetNode(ListBase);
+          const Ref Addr = ArgAddr.GetNode(ListBase);
+          const Ref OutLo = ArgOutLo.GetNode(ListBase);
+          const Ref OutHi = ArgOutHi.GetNode(ListBase);
+
+          const auto OutLoOp = View.GetOp<IROp_Header>(OutLo)->Op;
+          const auto OutHiOp = View.GetOp<IROp_Header>(OutHi)->Op;
+          const PhysicalRegister OldOutLoReg = CurrentReg(OutLo);
+          const PhysicalRegister OldOutHiReg = CurrentReg(OutHi);
+          const PhysicalRegister DesLoReg = CurrentReg(DesLo);
+          const PhysicalRegister DesHiReg = CurrentReg(DesHi);
+          const PhysicalRegister AddrReg = CurrentReg(Addr);
+
+          const bool OutIsAlloc =
+            (OutLoOp == OP_ALLOCATEGPR || OutLoOp == OP_ALLOCATEGPRAFTER) && (OutHiOp == OP_ALLOCATEGPR || OutHiOp == OP_ALLOCATEGPRAFTER);
+          const bool DistinctDynamicOuts =
+            OldOutLoReg.AsRegClass() == RegClass::GPR && OldOutHiReg.AsRegClass() == RegClass::GPR && OldOutLoReg != OldOutHiReg;
+          const bool NoInputAlias = DesLoReg != FixedRAX && DesLoReg != FixedRDX && DesHiReg != FixedRAX && DesHiReg != FixedRDX &&
+                                    AddrReg != FixedRAX && AddrReg != FixedRDX && DesLoReg != OldOutLoReg && DesLoReg != OldOutHiReg &&
+                                    DesHiReg != OldOutLoReg && DesHiReg != OldOutHiReg && AddrReg != OldOutLoReg && AddrReg != OldOutHiReg;
+
+          if (OutIsAlloc && DistinctDynamicOuts && NoInputAlias && PreferredReg(OutLo) == FixedRAX && PreferredReg(OutHi) == FixedRDX &&
+              CurrentReg(ExpLo) == FixedRAX && CurrentReg(ExpHi) == FixedRDX) {
+            LOGMAN_THROW_A_FMT(IsInRegisterFile(ExpLo, FreeRegs) && IsInRegisterFile(ExpHi, FreeRegs) &&
+                                 IsInRegisterFile(DesLo, FreeRegs) && IsInRegisterFile(DesHi, FreeRegs) &&
+                                 IsInRegisterFile(Addr, FreeRegs) && IsInRegisterFile(OutLo, FreeRegs) && IsInRegisterFile(OutHi, FreeRegs),
+                               "CASPair sources in file");
+
+            if (!KillExpLo) {
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref CopyLo = IREmit->_Copy(OrderedNodeWrapper::FromImmediate(FixedRAX.Raw));
+              CopyLo->Reg = OldOutLoReg.Raw;
+              CopyLo->CurrentReg = OldOutLoReg.Raw;
+              RemapReg(ExpLo, OldOutLoReg);
+              ForgetLastNode();
+            } else {
+              FreeRegs |= GetRegBit(OldOutLoReg);
+            }
+
+            if (!KillExpHi) {
+              IREmit->SetWriteCursorBefore(CodeNode);
+              Ref CopyHi = IREmit->_Copy(OrderedNodeWrapper::FromImmediate(FixedRDX.Raw));
+              CopyHi->Reg = OldOutHiReg.Raw;
+              CopyHi->CurrentReg = OldOutHiReg.Raw;
+              RemapReg(ExpHi, OldOutHiReg);
+              ForgetLastNode();
+            } else {
+              FreeRegs |= GetRegBit(OldOutHiReg);
+            }
+
+            RemapReg(OutLo, FixedRAX);
+            RemapReg(OutHi, FixedRDX);
+
+            FreeRegs |= GetRegBit(DesLoReg) & (0 - uint64_t(KillDesLo));
+            FreeRegs |= GetRegBit(DesHiReg) & (0 - uint64_t(KillDesHi));
+            FreeRegs |= GetRegBit(AddrReg) & (0 - uint64_t(KillAddr));
+
+            IROp->Args[IROp_CASPair::ExpectedLo_Index] = OrderedNodeWrapper::FromImmediate(FixedRAX.Raw);
+            IROp->Args[IROp_CASPair::ExpectedHi_Index] = OrderedNodeWrapper::FromImmediate(FixedRDX.Raw);
+            IROp->Args[IROp_CASPair::DesiredLo_Index] = OrderedNodeWrapper::FromImmediate(DesLoReg.Raw);
+            IROp->Args[IROp_CASPair::DesiredHi_Index] = OrderedNodeWrapper::FromImmediate(DesHiReg.Raw);
+            IROp->Args[IROp_CASPair::Addr_Index] = OrderedNodeWrapper::FromImmediate(AddrReg.Raw);
+            IROp->Args[IROp_CASPair::OutLo_Index] = OrderedNodeWrapper::FromImmediate(FixedRAX.Raw);
+            IROp->Args[IROp_CASPair::OutHi_Index] = OrderedNodeWrapper::FromImmediate(FixedRDX.Raw);
+
+            LastNode = CodeNode;
+            LastTraits = Traits;
+            LastNodeSameGuestOpcode = true;
+            CurWrap = NextWrap;
+            continue;
+          }
+        }
+      }
+
       for (int s = 0; s < NumArgs; ++s) {
         auto Arg = IROp->Args[s];
         const bool Kill = Arg.HasKill();

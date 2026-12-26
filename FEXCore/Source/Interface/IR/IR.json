@@ -1432,8 +1432,8 @@
           "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
         ]
       },
-      "CmpPairZ OpSize:#Size, GPR:$Src1Lo, GPR:$Src1Hi, GPR:$Src2Lo, GPR:$Src2Hi, i1:$PreserveOtherFlags": {
-        "Desc": ["Compares register pairs and sets Z accordingly, preserving N/C/V (and P/A under APFLG) when PreserveOtherFlags is true.",
+      "CmpPairZ OpSize:#Size, GPR:$Src1Lo, GPR:$Src1Hi, GPR:$Src2Lo, GPR:$Src2Hi, u8:$PreserveMask": {
+        "Desc": ["Compares register pairs and sets Z accordingly. PreserveMask bit 0 preserves N/C/V; bit 1 preserves APFLG P/A (NZCV[26:27]).",
                  "This accelerates cmpxchg8b/cmpxchg16b."],
         "HasSideEffects": true,
         "DestSize": "Size"

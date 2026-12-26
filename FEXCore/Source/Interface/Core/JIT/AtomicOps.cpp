@@ -41,10 +41,21 @@ DEF_OP(CASPair) {
       CaspalDst1 = TMP4;
     }
 
-    // We can't clobber the source, these moves are inherently required due to
-    // ISA limitations. But by making them 64-bit, Firestorm can rename.
-    mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
-    mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
+    // Skip moves when RA already coalesced OutLo/OutHi in place with ExpectedLo/ExpectedHi
+    // (e.g. RAX:RDX -> x4:x5). Keep 64-bit moves for the Firestorm register renamer.
+    if (CaspalDst0 == Expected1) {
+      mov(ARMEmitter::Size::i64Bit, TMP3, Expected0);
+      mov(ARMEmitter::Size::i64Bit, TMP4, Expected1);
+      mov(ARMEmitter::Size::i64Bit, CaspalDst0, TMP3);
+      mov(ARMEmitter::Size::i64Bit, CaspalDst1, TMP4);
+    } else {
+      if (CaspalDst0 != Expected0) {
+        mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
+      }
+      if (CaspalDst1 != Expected1) {
+        mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
+      }
+    }
     caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, MemSrc);
 
     if (CaspalDst0 != Dst0) {
@@ -103,15 +114,17 @@ DEF_OP(CAS) {
   auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
+    // Use 64-bit moves for 0-cycle register renaming; casal ignores upper bits of Expected
+    // for 8/16/32-bit widths and zero-extends the loaded result into the full 64-bit register.
     if (Dst != MemSrc && Dst != Desired) {
       if (Dst != Expected) {
-        mov(EmitSize, Dst, Expected);
+        mov(ARMEmitter::Size::i64Bit, Dst, Expected);
       }
       casal(SubEmitSize, Dst, Desired, MemSrc);
     } else {
-      mov(EmitSize, TMP2, Expected);
+      mov(ARMEmitter::Size::i64Bit, TMP2, Expected);
       casal(SubEmitSize, TMP2, Desired, MemSrc);
-      mov(EmitSize, Dst, TMP2.R());
+      mov(ARMEmitter::Size::i64Bit, Dst, TMP2.R());
     }
   } else {
     ARMEmitter::BackwardLabel LoopTop;
@@ -129,7 +142,8 @@ DEF_OP(CAS) {
     (void)b(ARMEmitter::Condition::CC_NE, &LoopNotExpected);
     stlxr(SubEmitSize, TMP3, Desired, MemSrc);
     (void)cbnz(EmitSize, TMP3, &LoopTop);
-    mov(EmitSize, Dst, Expected);
+    // TMP2 holds the zero-extended value loaded by ldaxr (equal to Expected in the low bits).
+    mov(EmitSize, Dst, TMP2.R());
     (void)b(&LoopExpected);
 
     (void)Bind(&LoopNotExpected);

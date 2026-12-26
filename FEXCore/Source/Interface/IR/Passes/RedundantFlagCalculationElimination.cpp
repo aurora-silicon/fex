@@ -1058,8 +1058,9 @@ FlagInfo DeadFlagCalculationEliminination::ClassifyAPFLG(IROp_Header* IROp, Flag
     break;
 
   case OP_CMPPAIRZ:
-    // When PreserveOtherFlags is set, CmpPairZ restores NZCV including APFLG bits 26/27.
-    if (IROp->C<IR::IROp_CmpPairZ>()->PreserveOtherFlags) {
+    // Bit 1 preserves APFLG bits 26/27 via the MSR restore path.
+    // When bit 1 is clear, cmp+ccmp clobber P/A even when bit 0 restores N/C/V via RMIF.
+    if (IROp->C<IR::IROp_CmpPairZ>()->PreserveMask & 0x2U) {
       return Info;
     }
     Write |= FLAG_P | FLAG_A;
@@ -1154,7 +1155,7 @@ FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
   case OP_CMPPAIRZ: {
     const auto* Op = IROp->C<IR::IROp_CmpPairZ>();
     return FlagInfo::Pack({
-      .Write = Op->PreserveOtherFlags ? FLAG_Z : FLAG_NZCV,
+      .Write = (Op->PreserveMask & 0x1U) ? FLAG_Z : FLAG_NZCV,
       .CanEliminate = true,
     });
   }
@@ -1385,6 +1386,14 @@ static bool IsZeroExtendedTo(IRListView& CurrentIR, OrderedNodeWrapper Arg, uint
     const auto* Op = Header->C<IR::IROp_LoadMemTSO>();
     return Op->Class == RegClass::GPR && (Header->Size == OpSize::i8Bit || (Bits >= 16 && Header->Size == OpSize::i16Bit));
   }
+  case OP_CAS:
+  case OP_ATOMICSWAP:
+  case OP_ATOMICFETCHADD:
+  case OP_ATOMICFETCHSUB:
+  case OP_ATOMICFETCHAND:
+  case OP_ATOMICFETCHCLR:
+  case OP_ATOMICFETCHOR:
+  case OP_ATOMICFETCHXOR: return Header->Size == OpSize::i8Bit || (Bits >= 16 && Header->Size == OpSize::i16Bit);
   case OP_CONSTANT: return Header->C<IR::IROp_Constant>()->Constant <= Mask;
   case OP_INLINECONSTANT: return Header->C<IR::IROp_InlineConstant>()->Constant <= Mask;
   case OP_BFE: return Header->C<IR::IROp_Bfe>()->Width <= Bits;
@@ -5274,9 +5283,17 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         }
 
         if (IROp->Op == OP_CMPPAIRZ && !Eliminated && !kDryRun) {
-          constexpr uint32_t OtherHostFlags = (FLAG_N | FLAG_C | FLAG_V) | (kAPFLG ? (FLAG_P | FLAG_A) : 0);
-          if ((PreFlagsRead & OtherHostFlags) == 0) {
-            IROp->CW<IR::IROp_CmpPairZ>()->PreserveOtherFlags = false;
+          auto* Op = IROp->CW<IR::IROp_CmpPairZ>();
+          uint8_t NewMask = (PreFlagsRead & (FLAG_N | FLAG_C | FLAG_V)) ? 0x1U : 0U;
+          if constexpr (kAPFLG) {
+            if (PreFlagsRead & (FLAG_P | FLAG_A)) {
+              NewMask |= 0x2U;
+            }
+          }
+          const uint8_t Masked = static_cast<uint8_t>(Op->PreserveMask & NewMask);
+          if (Masked != Op->PreserveMask) {
+            Op->PreserveMask = Masked;
+            Info = Classify<kAPFLG>(IROp);
           }
         }
 
@@ -5569,6 +5586,207 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
                   }
                 }
                 break;
+              }
+            }
+
+            // 3) Zero-extended 32-bit equality select elimination:
+            //    After 32-bit SubNZCV/SubWithFlags(A, B) or CmpPairZ(Lo1, Hi1, Lo2, Hi2):
+            //    NZCVSelect(i64Bit, EQ, T, F)  -> F  when {T, F} match a 32-bit compared pair
+            //    NZCVSelect(i64Bit, NEQ, T, F) -> T  and BOTH T and F are known zero in [63:32].
+            //    Eliminates redundant upper-32-bit-preserving csels on 64-bit guest 32-bit CMPXCHG
+            //    and CMPXCHG8B when RAX/RDX are already known zero-extended.
+            if (!Eliminated && IROp->Size == OpSize::i64Bit && (Sel->Cond == CondClass::EQ || Sel->Cond == CondClass::NEQ)) {
+              const OrderedNodeWrapper TrueWrap = IROp->Args[0];
+              const OrderedNodeWrapper FalseWrap = IROp->Args[1];
+              if (IsGPRWrap(TrueWrap) && IsGPRWrap(FalseWrap)) {
+                auto StripZeroExt32 = [&](OrderedNodeWrapper W) -> OrderedNodeWrapper {
+                  const auto* H = CurrentIR.GetOp<IR::IROp_Header>(W);
+                  if (H->Op == OP_BFE) {
+                    const auto* Bfe = H->C<IR::IROp_Bfe>();
+                    if (Bfe->lsb == 0 && Bfe->Width == 32) {
+                      return Bfe->Src;
+                    }
+                  }
+                  return W;
+                };
+                auto Same32 = [&](OrderedNodeWrapper A, OrderedNodeWrapper B) -> bool {
+                  return A == B || StripZeroExt32(A) == B || A == StripZeroExt32(B);
+                };
+
+                auto IsKnownZeroUpper32Op = [](const IROp_Header* H) -> bool {
+                  switch (H->Op) {
+                  case OP_CONSTANT: return H->C<IR::IROp_Constant>()->Constant <= 0xFFFF'FFFFULL;
+                  case OP_INLINECONSTANT: return H->C<IR::IROp_InlineConstant>()->Constant <= 0xFFFF'FFFFULL;
+                  case OP_BFE: return H->C<IR::IROp_Bfe>()->Width <= 32;
+                  case OP_LOADMEM: return H->C<IR::IROp_LoadMem>()->Class == RegClass::GPR && H->Size <= OpSize::i32Bit;
+                  case OP_LOADMEMTSO: return H->C<IR::IROp_LoadMemTSO>()->Class == RegClass::GPR && H->Size <= OpSize::i32Bit;
+                  case OP_CAS:
+                  case OP_ATOMICSWAP:
+                  case OP_ATOMICFETCHADD:
+                  case OP_ATOMICFETCHSUB:
+                  case OP_ATOMICFETCHAND:
+                  case OP_ATOMICFETCHCLR:
+                  case OP_ATOMICFETCHOR:
+                  case OP_ATOMICFETCHXOR: return H->Size <= OpSize::i32Bit;
+                  case OP_ADD:
+                  case OP_SUB:
+                  case OP_ADDWITHFLAGS:
+                  case OP_SUBWITHFLAGS:
+                  case OP_ADC:
+                  case OP_ADCWITHFLAGS:
+                  case OP_ADCZERO:
+                  case OP_ADCZEROWITHFLAGS:
+                  case OP_SBB:
+                  case OP_SBBWITHFLAGS:
+                  case OP_AND:
+                  case OP_ANDWITHFLAGS:
+                  case OP_ANDN:
+                  case OP_OR:
+                  case OP_XOR:
+                  case OP_LSHL:
+                  case OP_LSHR:
+                  case OP_ASHR:
+                  case OP_ROR:
+                  case OP_MUL:
+                  case OP_UMUL:
+                  case OP_MULADD:
+                  case OP_MULSUB:
+                  case OP_NOT:
+                  case OP_NEG:
+                  case OP_NZCVSELECT:
+                  case OP_NZCVSELECTINCREMENT:
+                  case OP_ADDSHIFT:
+                  case OP_SUBSHIFT:
+                  case OP_ANDSHIFT:
+                  case OP_XORSHIFT:
+                  case OP_XORNSHIFT:
+                  case OP_ORLSHL:
+                  case OP_ORLSHR:
+                  case OP_ORNROR:
+                  case OP_EXTR:
+                  case OP_REV:
+                  case OP_RBIT:
+                  case OP_COUNTLEADINGZEROES:
+                  case OP_FINDTRAILINGZEROES:
+                  case OP_FINDLSB:
+                  case OP_POPCOUNT:
+                  case OP_SMIN:
+                  case OP_SMAX:
+                  case OP_UMIN:
+                  case OP_UMAX:
+                  case OP_ABS: return H->Size == OpSize::i32Bit;
+                  default: return false;
+                  }
+                };
+
+                auto IsKnownZeroUpper32 = [&](OrderedNodeWrapper Wrap, Ref CmpNode, bool AllowCASPairOut) -> bool {
+                  Ref CurNode = CurrentIR.GetNode(Wrap);
+                  const auto* H = CurrentIR.GetOp<IR::IROp_Header>(CurNode);
+                  if (IsKnownZeroUpper32Op(H)) {
+                    return true;
+                  }
+                  if (AllowCASPairOut && (H->Op == OP_ALLOCATEGPR || H->Op == OP_ALLOCATEGPRAFTER)) {
+                    auto CWalk = CmpNode->Header.Previous;
+                    for (uint32_t CSteps = 0; CSteps < 4 && !CWalk.IsInvalid(); ++CSteps) {
+                      Ref CNode = CurrentIR.GetNode(CWalk);
+                      const auto* CH = CurrentIR.GetOp<IR::IROp_Header>(CNode);
+                      if (CH->Op == OP_CASPAIR) {
+                        const auto* Cas = CH->C<IR::IROp_CASPair>();
+                        return CH->ElementSize == OpSize::i32Bit && (Cas->OutLo == Wrap || Cas->OutHi == Wrap);
+                      }
+                      if (CH->Op == OP_BEGINBLOCK || CH->Op == OP_DIV || CH->Op == OP_UDIV || CH->Op == OP_POP || CH->Op == OP_POPTWO ||
+                          CH->Op == OP_LOADMEMPAIR || CH->Op == OP_REPSCAS || CH->Op == OP_REPCMPS || CH->Op == OP_MEMCPY) {
+                        return false;
+                      }
+                      CWalk = CNode->Header.Previous;
+                    }
+                    return false;
+                  }
+                  if (H->Op != OP_LOADREGISTER) {
+                    return false;
+                  }
+                  for (uint32_t Depth = 0; Depth < 3; ++Depth) {
+                    const auto* LoadOp = H->C<IR::IROp_LoadRegister>();
+                    if ((LoadOp->Class != RegClass::GPR && LoadOp->Class != RegClass::GPRFixed) || LoadOp->Reg >= 32) {
+                      return false;
+                    }
+                    const uint8_t Reg = LoadOp->Reg;
+                    Ref StoredNode = nullptr;
+                    auto LWalk = CurNode->Header.Previous;
+                    for (uint32_t LSteps = 0; LSteps < 32 && !LWalk.IsInvalid(); ++LSteps) {
+                      Ref WNode = CurrentIR.GetNode(LWalk);
+                      const auto* WH = CurrentIR.GetOp<IR::IROp_Header>(WNode);
+                      if (WH->Op == OP_BEGINBLOCK) {
+                        break;
+                      }
+                      if (WH->Op == OP_STOREREGISTER) {
+                        const auto Phys = PhysicalRegister(WNode);
+                        if ((Phys.AsRegClass() == RegClass::GPR || Phys.AsRegClass() == RegClass::GPRFixed) && Phys.Reg == Reg) {
+                          StoredNode = CurrentIR.GetNode(WH->Args[0]);
+                          break;
+                        }
+                      } else if (!IsNonFaultingForDeadStore(WH->Op) && WH->Op != OP_GUESTOPCODE && WH->Op != OP_LOADMEM &&
+                                 WH->Op != OP_LOADMEMTSO && WH->Op != OP_LOADMEMSIGNED && WH->Op != OP_STOREMEM && WH->Op != OP_STOREMEMTSO &&
+                                 WH->Op != OP_PUSH && WH->Op != OP_CAS && WH->Op != OP_CASPAIR && WH->Op != OP_ATOMICSWAP &&
+                                 WH->Op != OP_ATOMICFETCHADD && WH->Op != OP_ATOMICFETCHSUB && WH->Op != OP_ATOMICFETCHAND &&
+                                 WH->Op != OP_ATOMICFETCHCLR && WH->Op != OP_ATOMICFETCHOR && WH->Op != OP_ATOMICFETCHXOR) {
+                        break;
+                      }
+                      LWalk = WNode->Header.Previous;
+                    }
+                    if (!StoredNode) {
+                      return false;
+                    }
+                    CurNode = StoredNode;
+                    H = CurrentIR.GetOp<IR::IROp_Header>(CurNode);
+                    if (IsKnownZeroUpper32Op(H)) {
+                      return true;
+                    }
+                    if (H->Op != OP_LOADREGISTER) {
+                      return false;
+                    }
+                  }
+                  return false;
+                };
+
+                auto Walk = CodeNode->Header.Previous;
+                for (uint32_t Steps = 0; Steps < 16 && !Walk.IsInvalid(); ++Steps) {
+                  Ref WNode = CurrentIR.GetNode(Walk);
+                  const auto* WH = CurrentIR.GetOp<IR::IROp_Header>(WNode);
+                  const IROps WOp = WH->Op;
+                  if (WOp == OP_BEGINBLOCK || IR::ImplicitFlagClobber(WOp)) {
+                    break;
+                  }
+                  bool MatchedPair = false;
+                  bool FromCmpPairZ = false;
+                  if ((WOp == OP_SUBNZCV || WOp == OP_SUBWITHFLAGS) && WH->Size == OpSize::i32Bit) {
+                    MatchedPair = (Same32(WH->Args[0], TrueWrap) && Same32(WH->Args[1], FalseWrap)) ||
+                                  (Same32(WH->Args[0], FalseWrap) && Same32(WH->Args[1], TrueWrap));
+                  } else if (WOp == OP_CMPPAIRZ && WH->Size == OpSize::i32Bit) {
+                    const auto* Cmp = WH->C<IR::IROp_CmpPairZ>();
+                    MatchedPair = (Same32(Cmp->Src1Lo, TrueWrap) && Same32(Cmp->Src2Lo, FalseWrap)) ||
+                                  (Same32(Cmp->Src1Lo, FalseWrap) && Same32(Cmp->Src2Lo, TrueWrap)) ||
+                                  (Same32(Cmp->Src1Hi, TrueWrap) && Same32(Cmp->Src2Hi, FalseWrap)) ||
+                                  (Same32(Cmp->Src1Hi, FalseWrap) && Same32(Cmp->Src2Hi, TrueWrap));
+                    FromCmpPairZ = MatchedPair;
+                  }
+                  if (MatchedPair) {
+                    if (IsKnownZeroUpper32(TrueWrap, WNode, FromCmpPairZ) && IsKnownZeroUpper32(FalseWrap, WNode, FromCmpPairZ)) {
+                      // When ZF==1, TrueVal and FalseVal match in [31:0] and both are 0 in [63:32],
+                      // so TrueVal == FalseVal as full 64-bit values; the select always produces the non-EQ arm.
+                      Ref Replacement = CurrentIR.GetNode(Sel->Cond == CondClass::EQ ? FalseWrap : TrueWrap);
+                      IREmit->ReplaceUsesWithAfter(CodeNode, Replacement, CurrentIR.at(CodeNode));
+                      RemoveNode<kDryRun>(IREmit, CurrentIR, CodeNode, IROp);
+                      Eliminated = true;
+                    }
+                    break;
+                  }
+                  const FlagInfo WInfo = Classify<kAPFLG>(const_cast<IROp_Header*>(WH));
+                  if ((WInfo.Write() & FLAG_Z) != 0) {
+                    break;
+                  }
+                  Walk = WNode->Header.Previous;
+                }
               }
             }
           }

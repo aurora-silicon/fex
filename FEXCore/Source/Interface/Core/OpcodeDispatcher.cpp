@@ -4660,18 +4660,18 @@ void OpDispatchBuilder::CMPXCHGPairOp(OpcodeArgs) {
   _CASPair(Size, Expected_Lower, Expected_Upper, Desired_Lower, Desired_Upper, Src1, Result_Lower, Result_Upper);
 
   HandleNZCV_RMW();
-  _CmpPairZ(Size, Result_Lower, Result_Upper, Expected_Lower, Expected_Upper, true);
+  _CmpPairZ(Size, Result_Lower, Result_Upper, Expected_Lower, Expected_Upper, 0x3);
   CalculateDeferredFlags();
 
   if (GetGPROpSize() == OpSize::i64Bit && Size == OpSize::i32Bit) {
     // 64-bit guest executing 32-bit CMPXCHG8B: match must preserve RAX/RDX[63:32],
     // while mismatch zero-extends the loaded 32-bit values into RAX/RDX.
-    auto UpdateIfNotZF = [this](auto Reg, auto Value) {
-      StoreGPRRegister(Reg, NZCVSelect(OpSize::i64Bit, CondClass::NEQ, Value, LoadGPRRegister(Reg)));
+    auto UpdateIfNotZF = [this](auto Reg, auto Value, auto Expected) {
+      StoreGPRRegister(Reg, NZCVSelect(OpSize::i64Bit, CondClass::NEQ, Value, Expected));
     };
 
-    UpdateIfNotZF(X86State::REG_RAX, Result_Lower);
-    UpdateIfNotZF(X86State::REG_RDX, Result_Upper);
+    UpdateIfNotZF(X86State::REG_RAX, Result_Lower, Expected_Lower);
+    UpdateIfNotZF(X86State::REG_RDX, Result_Upper, Expected_Upper);
   } else {
     // 64-bit CMPXCHG16B compares all 64 bits and 32-bit guest CMPXCHG8B uses 32-bit GPRs
     // (already zero-extended by CASPair), so Result_Lower/Result_Upper match the exact

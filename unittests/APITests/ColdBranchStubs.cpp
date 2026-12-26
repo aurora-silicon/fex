@@ -441,7 +441,7 @@ TEST_CASE("CMPXCHG16B and CMPXCHG8B - dead flags, Z-only CmpPairZ, and contrasti
   }
 
   SECTION("Contrasting workload: live CF or APFLG PF after LOCK CMPXCHG16B preserves NZCV") {
-    // Live CF (setc dl) must preserve NZCV under both FlagM and APFLG.
+    // Live CF with dead PF/AF uses single-instruction RMIF under both FlagM and APFLG.
     for (const bool APFLG : {false, true}) {
       JITTestEnv Env(false, /*EnableFlagM=*/true, /*EnableAPFLG=*/APFLG);
       // lock cmpxchg16b [rdi]; setz cl; setc dl; xor r8d, r8d; ret
@@ -454,11 +454,8 @@ TEST_CASE("CMPXCHG16B and CMPXCHG8B - dead flags, Z-only CmpPairZ, and contrasti
       });
       CHECK(CountContaining(Lines, "caspal ") == 1);
       CHECK(CountContaining(Lines, "mrs ") >= 1);
-      if (APFLG) {
-        CHECK(CountContaining(Lines, "msr nzcv") >= 1);
-      } else {
-        CHECK(CountContaining(Lines, "rmif ") >= 1);
-      }
+      CHECK(CountContaining(Lines, "rmif ") >= 1);
+      CHECK(CountContaining(Lines, "msr nzcv") == 0);
       CHECK(CountContaining(Lines, "csel ") == 0);
     }
 
