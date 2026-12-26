@@ -92,11 +92,12 @@ struct OpHandlers<IR::OP_F80CMP> {
     uint64_t ResultFlags = 0;
 
     X80SoftFloat::FCMP(&State.State, Src1, Src2, &eq, &lt, &nan);
+    if (nan) {
+      // Unordered sets C0/CF (LT), C3/ZF (EQ), and C2/PF (UNORDERED) together.
+      return (1ULL << IR::FCMP_FLAG_UNORDERED) | (1ULL << IR::FCMP_FLAG_LT) | (1ULL << IR::FCMP_FLAG_EQ);
+    }
     if (lt) {
       ResultFlags |= (1 << IR::FCMP_FLAG_LT);
-    }
-    if (nan) {
-      ResultFlags |= (1 << IR::FCMP_FLAG_UNORDERED);
     }
     if (eq) {
       ResultFlags |= (1 << IR::FCMP_FLAG_EQ);

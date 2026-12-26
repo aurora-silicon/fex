@@ -1722,12 +1722,12 @@
       ]
     },
     "xrstor [rax]": {
-      "ExpectedInstructionCount": 182,
+      "ExpectedInstructionCount": 181,
       "Comment": "GROUP15 0x0F 0xAE /5",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
         "ldr x20, [x4, #512]",
-        "tbnz w20, #0, #+0x54",
+        "tbnz w20, #0, #+0x50",
         "mov w20, #0x37f",
         "strh w20, [x28, #1200]",
         "strb wzr, [x28, #1051]",
@@ -1743,8 +1743,7 @@
         "str q2, [x28, #1136]",
         "str q2, [x28, #1152]",
         "str q2, [x28, #1168]",
-        "strb wzr, [x28, #1048]",
-        "strb wzr, [x28, #1049]",
+        "strh wzr, [x28, #1048]",
         "strb wzr, [x28, #1050]",
         "strb wzr, [x28, #1054]",
         "b #+0x118",

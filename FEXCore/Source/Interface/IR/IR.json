@@ -119,9 +119,9 @@
   "Defines": [
     "constexpr uint8_t NumClasses {6}",
 
-    "constexpr uint8_t FCMP_FLAG_EQ        = 0",
-    "constexpr uint8_t FCMP_FLAG_LT        = 1",
-    "constexpr uint8_t FCMP_FLAG_UNORDERED = 2",
+    "constexpr uint8_t FCMP_FLAG_LT        = 0",
+    "constexpr uint8_t FCMP_FLAG_EQ        = 1",
+    "constexpr uint8_t FCMP_FLAG_UNORDERED = 3",
 
     "struct BreakDefinition {",
     "  uint16_t ErrorRegister;",

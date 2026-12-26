@@ -601,10 +601,19 @@ void X87StackOptimization::FlushCachedRegs() {
     }
 
     if (ValidMask || InvalidMask) {
-      Ref NewFTW = [&]() {
+      Ref NewFTW = [&]() -> Ref {
         if (ValidMask == 0xff || InvalidMask == 0xff) {
           // If InvalidMask == 0xff then ValidMask = 0
           return GetConstant(ValidMask);
+        } else if ((ValidMask | InvalidMask) == 0xff) {
+          // Every bit of AbridgedFTW is overwritten: compute RotateLeft8(ValidMask, Top) directly.
+          if (std::popcount(ValidMask) == 1 && (std::countr_zero(ValidMask) == 0 || TopOffsetCache[std::countr_zero(ValidMask)] != nullptr)) {
+            const uint8_t BitIdx = std::countr_zero(ValidMask);
+            return IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetTopWithCache_Slow(BitIdx));
+          }
+          const uint32_t DupMask = static_cast<uint32_t>(ValidMask) | (static_cast<uint32_t>(ValidMask) << 8);
+          Ref Shifted = IREmit->_Lshl(OpSize::i32Bit, GetConstant(DupMask), GetTopWithCache_Slow());
+          return IREmit->_Bfe(OpSize::i32Bit, 8, 8, Shifted);
         } else {
           Ref NewFTW = GetFTW();
           if (std::popcount(ValidMask) == 1 && (std::countr_zero(ValidMask) == 0 || TopOffsetCache[std::countr_zero(ValidMask)] != nullptr)) {
@@ -1104,13 +1113,12 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         const auto* Op = IROp->C<IROp_F80StackTest>();
         auto Offset = Op->SrcStack;
         auto StackNode = LoadStackValue(Offset);
-        Ref ZeroConst =
-          IREmit->_LoadNamedVectorConstant(ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
 
         Ref CmpNode {};
         if (ReducedPrecisionMode) {
-          CmpNode = IREmit->_FCmp(OpSize::i64Bit, StackNode, ZeroConst);
+          CmpNode = IREmit->_FCmp(OpSize::i64Bit, StackNode, IREmit->_InlineConstant(0));
         } else {
+          Ref ZeroConst = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
           CmpNode = IREmit->_F80Cmp(StackNode, ZeroConst);
         }
         IREmit->ReplaceUsesWithAfter(CodeNode, CmpNode, CodeNode);

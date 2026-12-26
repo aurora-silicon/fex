@@ -503,8 +503,8 @@ uint64_t Dispatcher::EmitF80Cmp() {
   cmp(i64, TMP1, TMP2);
   ccmp(i64, TMP3, TMP4, ARMEmitter::StatusFlags::None, ARMEmitter::Condition::CC_EQ);
   cset(i32, TMP1, ARMEmitter::Condition::CC_EQ);
-  static_assert(IR::FCMP_FLAG_EQ == 0);
-  orr(i32, TMP1, TMP1, LR, LSL, IR::FCMP_FLAG_LT);
+  static_assert(IR::FCMP_FLAG_LT == 0);
+  orr(i32, TMP1, LR, TMP1, LSL, IR::FCMP_FLAG_EQ);
   msr(ARMEmitter::SystemRegister::NZCV, Tmp5);
   ldp<ARMEmitter::IndexType::POST>(LR.X(), Tmp5.X(), ARMEmitter::Reg::rsp, FrameSize);
   ret();

@@ -17,7 +17,7 @@
   "Instructions": {
     "Block1": {
       "x86InstructionCount": 70,
-      "ExpectedInstructionCount": 95,
+      "ExpectedInstructionCount": 91,
       "x86Insts": [
         "sub esp,0x2c",
         "mov ecx,dword [esp + 0x34]",
@@ -178,13 +178,9 @@
         "and w21, w21, #0x7",
         "add x21, x28, x21, lsl #4",
         "str d2, [x21, #1056]",
-        "ldrb w21, [x28, #1202]",
-        "mov w22, #0x707",
-        "lsl w22, w22, w20",
-        "orr w21, w21, w22, lsr #8",
-        "mov w22, #0x707",
-        "lsl w20, w22, w20",
-        "and w20, w21, w20, lsr #8",
+        "mov w21, #0x707",
+        "lsl w20, w21, w20",
+        "ubfx w20, w20, #8, #8",
         "strb w20, [x28, #1202]"
       ]
     },
@@ -620,7 +616,7 @@
     },
     "Block6": {
       "x86InstructionCount": 39,
-      "ExpectedInstructionCount": 83,
+      "ExpectedInstructionCount": 82,
       "x86Insts": [
         "push ebp",
         "push edi",
@@ -714,9 +710,8 @@
         "fcvt d6, s6",
         "fmul d6, d6, d4",
         "fadd d5, d5, d6",
-        "movi v6.2d, #0x0",
         "mov w27, #0x0",
-        "fcmp d5, d6",
+        "fcmp d5, #0.0",
         "cset x26, vc",
         "axflag",
         "strb wzr, [x28, #1049]",
