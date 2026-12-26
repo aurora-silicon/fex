@@ -435,23 +435,37 @@ private:
   /// An x86 instruction that writes the low element of an XMM register and keeps the rest.
   struct ScalarInsertDef {
     Ref Insert;
-    Ref Upper;             ///< Supplies the bits above the element
-    Ref Store;             ///< The register write, if Insert goes nowhere else
+    Ref Upper; ///< Supplies the bits above the element
+    Ref Store; ///< The register write, if Insert is stored to an XMM register
     uint32_t Index;
     uint8_t Bits;
-    bool KeepsOwnUpper;    ///< Upper is the register that Store writes
-    bool AfterCopy;        ///< Comes right behind a register copy, which the JIT folds into the insert
-    bool NeedsInsert;      ///< Something reads the whole register
-    bool UpperRead;        ///< Something reads the upper bits of the register
-    bool Overwritten;      ///< The next write to the register comes before anything that can fault
-    bool Split;            ///< Becomes a scalar operation and an insert
+    bool KeepsOwnUpper;      ///< Upper is the register that Store writes
+    bool AfterCopy;          ///< Comes right behind a register copy, which the JIT folds into the insert
+    bool NeedsInsert;        ///< Something reads the whole register or needs the full vector
+    bool HasLiveUpperRead;   ///< Some non-TrulyDead insert reads this def's upper bits
+    bool HasDirectNonLowUse; ///< Direct SSA use (other than Store) reads > Bits or live upper bits
+    bool Overwritten;        ///< Store != nullptr: next full write comes before any fault; pure SSA: true
+    bool IsMultiInstOnAFP;   ///< Under FEAT_AFP, non-narrowed lowering emits > 1 instruction even when KeepsOwnUpper
+    bool TrulyDead;          ///< Upper bits are strictly dead: no VInsElement needed and Upper is not required
+    bool DeadForLiveSplit;   ///< KeepsOwnUpper + Overwritten + !NeedsInsert + !SVE256: Store can be dropped
+    bool Split;              ///< Becomes a scalar operation (and an insert if !EliminateStore)
+    bool SplitFromUpstream;  ///< Forwarded a LowAndUpper from an upstream split def
+  };
+  /// Producer -> consumer edge where To reads From's upper bits (and possibly low bits too).
+  struct ScalarInsertUpperEdge {
+    uint32_t From;
+    uint32_t To;
+    bool RequiresFullFrom; ///< To.Bits < From.Bits, or live FMA Upper == Addend match on FEAT_AFP
+    bool IsDirect;         ///< Direct SSA use of From.Insert (not via LoadRegister)
+    bool IsLowAndUpper;    ///< Consumer uses From as LowAndUpper via LoadRegister
   };
   /// An operand that only needs the low element, which Def provides.
   struct ScalarInsertUse {
     Ref User;
     uint32_t Def;
-    uint32_t UserDef;      ///< If User is an insert that takes its upper bits from the same operand
+    uint32_t UserDef; ///< Consumer def index for LowAndUpper or AFP FMA Upper == Addend match
     uint8_t Arg;
+    bool IsFMAAddendMatch; ///< On FEAT_AFP, User is FMA with Args[0] == Args[3] reading Def as Addend
   };
   struct ScalarInsertLoad {
     uint32_t Index;        ///< Zero if the node isn't an XMM register load
@@ -460,7 +474,9 @@ private:
   struct ScalarInsertScratchData {
     fextl::vector<ScalarInsertDef> Defs;
     fextl::vector<ScalarInsertUse> Uses;
+    fextl::vector<ScalarInsertUpperEdge> UpperEdges;
     fextl::vector<ScalarInsertLoad> LoadInfo;
+    fextl::vector<uint32_t> NodeToDef;
     fextl::vector<Ref> Loads;
   };
   ScalarInsertScratchData ScalarInsertScratch;
@@ -777,8 +793,9 @@ constexpr auto OpTraits = [] {
       Ret[Op] |= TRAIT_SIDE_EFFECTS;
     }
   }
-  for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER, OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_LOADMEM, OP_LOADMEMTSO, OP_VCASTFROMGPR,
-                  OP_VMOV, OP_VFADDV, OP_VAND, OP_VANDN, OP_VOR, OP_VXOR, OP_VINSELEMENT, OP_FCMP}) {
+  for (auto Op : {OP_LOADREGISTER, OP_STOREREGISTER, OP_LOADNAMEDVECTORCONSTANT, OP_VECTORIMM, OP_LOADMEM, OP_LOADMEMTSO, OP_LOADCONTEXT,
+                  OP_LOADCONTEXTINDEXED, OP_VCASTFROMGPR, OP_VINSGPR, OP_VMOV, OP_VFADDV, OP_VAND, OP_VANDN, OP_VOR, OP_VXOR, OP_VINSELEMENT,
+                  OP_FCMP}) {
     Ret[Op] |= TRAIT_ZERO_ABOVE;
   }
   for (auto Op : {OP_VSTOFVECTORINSERT, OP_VSTOFGPRINSERT, OP_VFADDSCALARINSERT, OP_VFSUBSCALARINSERT, OP_VFMULSCALARINSERT,
@@ -969,26 +986,46 @@ constexpr auto OpKinds = [] {
   case OP_VFMLSSCALARINSERT:
   case OP_VFNMLASCALARINSERT:
   case OP_VFNMLSSCALARINSERT:
-    if (IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
-      return Base | KIND_SCALAR_ZERO_INSERT | KIND_SCALAR_INSERT;
+    if ((IROp->Size == OpSize::i128Bit || IROp->Size == OpSize::i256Bit) &&
+        (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+      return Base | KIND_SCALAR_INSERT | (IROp->Size == OpSize::i128Bit ? BlockKinds {KIND_SCALAR_ZERO_INSERT} : 0);
     }
     return Base;
-  case OP_VSTOFGPRINSERT:
   case OP_VSTOFVECTORINSERT:
+    if (IROp->C<IROp_VSToFVectorInsert>()->HasTwoElements) {
+      return Base;
+    }
+    [[fallthrough]];
+  case OP_VSTOFGPRINSERT:
+  case OP_VFSQRTSCALARINSERT:
+  case OP_VFTOFSCALARINSERT:
+  case OP_VFRECPSCALARINSERT:
+  case OP_VFRSQRTSCALARINSERT:
+  case OP_VFTOISCALARINSERT:
+    if ((IROp->Size == OpSize::i128Bit || IROp->Size == OpSize::i256Bit) &&
+        (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+      return Base | KIND_SCALAR_INSERT | (!AFP && IROp->Size == OpSize::i128Bit ? BlockKinds {KIND_SCALAR_ZERO_INSERT} : 0);
+    }
+    return Base;
+  case OP_VFCMPSCALARINSERT:
+    if ((IROp->Size == OpSize::i128Bit || IROp->Size == OpSize::i256Bit) &&
+        (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+      const auto CmpOp = IROp->C<IROp_VFCMPScalarInsert>()->Op;
+      const bool AFPImprovable = CmpOp == FloatCompareOp::UNO || CmpOp == FloatCompareOp::NEQ || CmpOp == FloatCompareOp::ORD;
+      if (!AFP || AFPImprovable || IROp->Size == OpSize::i256Bit) {
+        return Base | KIND_SCALAR_INSERT | (!AFP && IROp->Size == OpSize::i128Bit ? BlockKinds {KIND_SCALAR_ZERO_INSERT} : 0);
+      }
+    }
+    return Base;
   case OP_VFADDSCALARINSERT:
   case OP_VFSUBSCALARINSERT:
   case OP_VFMULSCALARINSERT:
   case OP_VFDIVSCALARINSERT:
-  case OP_VFSQRTSCALARINSERT:
-  case OP_VFTOFSCALARINSERT:
   case OP_VFMINSCALARINSERT:
   case OP_VFMAXSCALARINSERT:
-  case OP_VFRECPSCALARINSERT:
-  case OP_VFRSQRTSCALARINSERT:
-  case OP_VFTOISCALARINSERT:
-  case OP_VFCMPSCALARINSERT:
-    if (!AFP && IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
-      return Base | KIND_SCALAR_ZERO_INSERT | KIND_SCALAR_INSERT;
+    if (((!AFP && IROp->Size == OpSize::i128Bit) || IROp->Size == OpSize::i256Bit) &&
+        (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+      return Base | KIND_SCALAR_INSERT | (!AFP && IROp->Size == OpSize::i128Bit ? BlockKinds {KIND_SCALAR_ZERO_INSERT} : 0);
     }
     return Base;
   case OP_BFE: {
@@ -6460,6 +6497,12 @@ bool DeadFlagCalculationEliminination::SolveZeroAboveAcrossBlocks(IRListView& Cu
         break;
       }
       case OP_LOADNAMEDVECTORCONSTANT:
+        if (IsZeroVectorOp(IROp)) {
+          Add(Kind::Const, 0, 0);
+        } else if (IROp->Size >= OpSize::i8Bit && IROp->Size <= OpSize::i64Bit) {
+          Add(Kind::Const, 0, IROp->Size <= OpSize::i32Bit ? 32 : 64);
+        }
+        break;
       case OP_VECTORIMM:
         if (IsZeroVectorOp(IROp)) {
           Add(Kind::Const, 0, 0);
@@ -6468,19 +6511,35 @@ bool DeadFlagCalculationEliminination::SolveZeroAboveAcrossBlocks(IRListView& Cu
       case OP_LOADMEM:
       case OP_LOADMEMTSO: {
         const auto Class = Op == OP_LOADMEM ? IROp->C<IROp_LoadMem>()->Class : IROp->C<IROp_LoadMemTSO>()->Class;
-        if (Class == RegClass::FPR && IROp->Size <= OpSize::i64Bit) {
+        if (Class == RegClass::FPR && IROp->Size >= OpSize::i8Bit && IROp->Size <= OpSize::i64Bit) {
+          Add(Kind::Const, 0, IROp->Size <= OpSize::i32Bit ? 32 : 64);
+        }
+        break;
+      }
+      case OP_LOADCONTEXT:
+      case OP_LOADCONTEXTINDEXED: {
+        const auto Class = Op == OP_LOADCONTEXT ? IROp->C<IROp_LoadContext>()->Class : IROp->C<IROp_LoadContextIndexed>()->Class;
+        if (Class == RegClass::FPR && IROp->Size >= OpSize::i8Bit && IROp->Size <= OpSize::i64Bit) {
           Add(Kind::Const, 0, IROp->Size <= OpSize::i32Bit ? 32 : 64);
         }
         break;
       }
       case OP_VCASTFROMGPR:
-        if (IROp->ElementSize <= OpSize::i64Bit) {
+        if (IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i64Bit) {
           Add(Kind::Const, 0, IROp->ElementSize <= OpSize::i32Bit ? 32 : 64);
         }
         break;
+      case OP_VINSGPR: {
+        const auto* InsOp = IROp->C<IROp_VInsGPR>();
+        if (Is128Bit && IsFloatElement && InsOp->DestIdx == 0) {
+          const uint32_t Vector = InsOp->DestVector.ID().Value;
+          Add(Kind::Max, 0, IR::OpSizeAsBits(IROp->ElementSize), Vector, Vector);
+        }
+        break;
+      }
       case OP_VMOV:
-        if (IROp->Size == OpSize::i64Bit) {
-          Add(Kind::Const, 0, 64);
+        if (IROp->Size >= OpSize::i8Bit && IROp->Size <= OpSize::i64Bit) {
+          Add(Kind::Const, 0, IROp->Size <= OpSize::i32Bit ? 32 : 64);
         }
         break;
       case OP_VFADDV:
@@ -6806,24 +6865,47 @@ bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
         continue;
       }
 
+      if (Op == OP_LOADNAMEDVECTORCONSTANT && IROp->Size >= OpSize::i8Bit && IROp->Size <= OpSize::i64Bit) {
+        SetZeroAbove(CodeNode, IROp->Size <= OpSize::i32Bit ? 32 : 64);
+        continue;
+      }
+
       if (Op == OP_LOADMEM || Op == OP_LOADMEMTSO) {
         const auto Class = Op == OP_LOADMEM ? IROp->C<IROp_LoadMem>()->Class : IROp->C<IROp_LoadMemTSO>()->Class;
-        if (Class == RegClass::FPR) {
-          if (IROp->Size <= OpSize::i32Bit) {
-            SetZeroAbove(CodeNode, 32);
-          } else if (IROp->Size == OpSize::i64Bit) {
-            SetZeroAbove(CodeNode, 64);
-          }
+        if (Class == RegClass::FPR && IROp->Size >= OpSize::i8Bit && IROp->Size <= OpSize::i64Bit) {
+          SetZeroAbove(CodeNode, IROp->Size <= OpSize::i32Bit ? 32 : 64);
+        }
+        continue;
+      }
+
+      if (Op == OP_LOADCONTEXT || Op == OP_LOADCONTEXTINDEXED) {
+        const auto Class = Op == OP_LOADCONTEXT ? IROp->C<IROp_LoadContext>()->Class : IROp->C<IROp_LoadContextIndexed>()->Class;
+        if (Class == RegClass::FPR && IROp->Size >= OpSize::i8Bit && IROp->Size <= OpSize::i64Bit) {
+          SetZeroAbove(CodeNode, IROp->Size <= OpSize::i32Bit ? 32 : 64);
         }
         continue;
       }
 
       if (Op == OP_VCASTFROMGPR) {
         // FMOV (general->SIMD) unconditionally zeroes bits [127:esize], even under FEAT_AFP.
-        if (IROp->ElementSize <= OpSize::i32Bit) {
-          SetZeroAbove(CodeNode, 32);
-        } else if (IROp->ElementSize == OpSize::i64Bit) {
-          SetZeroAbove(CodeNode, 64);
+        if (IROp->ElementSize >= OpSize::i8Bit && IROp->ElementSize <= OpSize::i64Bit) {
+          SetZeroAbove(CodeNode, IROp->ElementSize <= OpSize::i32Bit ? 32 : 64);
+        }
+        continue;
+      }
+
+      if (Op == OP_VMOV && IROp->Size >= OpSize::i8Bit && IROp->Size <= OpSize::i64Bit) {
+        SetZeroAbove(CodeNode, IROp->Size <= OpSize::i32Bit ? 32 : 64);
+        continue;
+      }
+
+      if (Op == OP_VINSGPR) {
+        const auto* InsOp = IROp->C<IROp_VInsGPR>();
+        if (IROp->Size == OpSize::i128Bit && InsOp->DestIdx == 0 && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+          const uint8_t ElemBits = static_cast<uint8_t>(IR::OpSizeAsBits(IROp->ElementSize));
+          if (GetZeroAbove(InsOp->DestVector) <= ElemBits) {
+            SetZeroAbove(CodeNode, ElemBits);
+          }
         }
         continue;
       }
@@ -6883,6 +6965,14 @@ bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
         continue;
       }
 
+      if (Op == OP_VANDN && IROp->Size == OpSize::i128Bit) {
+        const uint8_t Bits = GetZeroAbove(IROp->Args[0]);
+        if (Bits < 128) {
+          SetZeroAbove(CodeNode, Bits);
+        }
+        continue;
+      }
+
       if ((Op == OP_VOR || Op == OP_VXOR) && IROp->Size == OpSize::i128Bit) {
         const uint8_t Bits =
           (Op == OP_VXOR && IROp->Args[0] == IROp->Args[1]) ? 0 : std::max(GetZeroAbove(IROp->Args[0]), GetZeroAbove(IROp->Args[1]));
@@ -6907,12 +6997,10 @@ bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
 
       if (Op == OP_VINSELEMENT) {
         const auto* InsOp = IROp->C<IROp_VInsElement>();
-        if (IROp->Size == OpSize::i128Bit && InsOp->DestIdx == 0 && InsOp->SrcIdx == 0 &&
-            (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
+        if (IROp->Size == OpSize::i128Bit && InsOp->DestIdx == 0 && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)) {
           const uint8_t ElemBits = static_cast<uint8_t>(IR::OpSizeAsBits(IROp->ElementSize));
           const uint8_t DstZero = GetZeroAbove(InsOp->DestVector);
-          const uint8_t SrcZero = GetZeroAbove(InsOp->SrcVector);
-          if (DstZero <= ElemBits && SrcZero <= ElemBits) {
+          if (InsOp->SrcIdx == 0 && DstZero <= ElemBits && GetZeroAbove(InsOp->SrcVector) <= ElemBits) {
             Ref DestNode = CurrentIR.GetNode(InsOp->DestVector);
             Ref SrcNode = CurrentIR.GetNode(InsOp->SrcVector);
             IREmit->ReplaceUsesWithAfter(CodeNode, SrcNode, CurrentIR.at(CodeNode));
@@ -6944,6 +7032,7 @@ bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
             CleanupDeadLoadOrZero(VecNode);
             continue;
           }
+          HasInsertLeft |= !AFP;
           if (VecZero <= ElemBits) {
             SetZeroAbove(CodeNode, ElemBits);
           }
@@ -6968,6 +7057,7 @@ bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
             CleanupDeadLoadOrZero(Vec1Node);
             continue;
           }
+          HasInsertLeft |= !AFP;
           if (Vec1Zero <= ElemBits) {
             SetZeroAbove(CodeNode, ElemBits);
           }
@@ -7037,6 +7127,12 @@ bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
             if (!AFP && ScalarZeroesUpper) {
               // With the size of the element, the JIT leaves out the insert and the scalar operation zeroes the rest.
               IROp->Size = IROp->ElementSize;
+              if ((Op == OP_VFRECPSCALARINSERT || Op == OP_VFRSQRTSCALARINSERT || Op == OP_VFTOISCALARINSERT || IsScalarFMAInsert(Op)) &&
+                  IROp->Args[0] != IROp->Args[1]) {
+                Ref OldUpper = CurrentIR.GetNode(IROp->Args[0]);
+                IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(IROp->Args[1]));
+                CleanupDeadLoadOrZero(OldUpper);
+              }
             } else if (AFP && IsScalarFMAInsert(Op) && IROp->Args[0] != IROp->Args[3] && GetZeroAbove(IROp->Args[3]) <= ElemBits) {
               // FMADD with FEAT_AFP merges into the addend, which is zero there as well. So the insert isn't necessary.
               Ref Upper = CurrentIR.GetNode(IROp->Args[0]);
@@ -7062,31 +7158,40 @@ bool DeadFlagCalculationEliminination::FoldScalarZeroInsert(IREmitter* IREmit, I
   return HasInsertLeft;
 }
 
-// Hosts without FEAT_AFP: lets scalar instructions use each other's results directly instead of the merged XMM register.
+// Dead-upper elimination and scalar insert forwarding across !AFP, FEAT_AFP, and SVE256.
 //
-// The insert that merges a result into its register adds two cycles to the way to the next instruction. And the merged value
-// only matters until the next write to the low element. If nothing can fault before that write, and nothing reads the whole
-// register, then the insert goes away. That leaves one insert at the end of a chain like
-// "mulsd xmm0, xmm1; addsd xmm0, xmm2; sqrtsd xmm0, xmm0". The upper bits stay in the register all the time.
+// 1. Dead-upper elimination (TrulyDead, all configurations including FEAT_AFP and SVE256):
+//    When every consumer of a ScalarInsert only reads its low element (or is itself a TrulyDead
+//    ScalarInsert) and any StoreRegister is overwritten before a potentially-faulting op, the upper
+//    bits [127:esize] (or [255:esize] on SVE256) are strictly dead. Narrowing Size to ElementSize
+//    (or rewriting VSToFGPRInsert to Float_FromGPR_S) emits 1 scalar instruction, drops dead Upper
+//    operands (and dead anti-dependency zeroing stores), and eliminates VInsElement completely.
 //
-// Like for other dead register stores, a signal that arrives between these instructions can see the older low element.
+// 2. Live-chain forwarding/splitting (!SVE256):
+//    Lets scalar instructions consume each other's scalar results directly instead of the merged
+//    XMM register, deferring the single VInsElement to the end of the chain. On FEAT_AFP, live
+//    splitting only starts from ops that emit > 1 instruction under FPCR.NEP == 1 (scalar FMA with
+//    Upper != Addend and VFCMPScalarInsert UNO/NEQ/ORD) so 1-instruction AFP ops never regress.
 void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
-  // A new view, because the pass before this one has added nodes.
+  // A new view, because the pass before this one may have added nodes.
   auto CurrentIR = IREmit->ViewIR();
   constexpr uint32_t NoDef = ~0U;
   // A result that is used directly occupies a temporary register until then. Far uses read the guest register instead.
   constexpr uint32_t MaxDistance = 24;
+  const OpSize FullSize = SVE256 ? OpSize::i256Bit : OpSize::i128Bit;
 
   auto& Defs = ScalarInsertScratch.Defs;
   auto& Uses = ScalarInsertScratch.Uses;
+  auto& UpperEdges = ScalarInsertScratch.UpperEdges;
   auto& Loads = ScalarInsertScratch.Loads;
   auto& LoadInfo = ScalarInsertScratch.LoadInfo;
+  auto& NodeToDef = ScalarInsertScratch.NodeToDef;
 
   enum class ArgKind { Low, Upper, LowAndUpper, NotAnInsert };
 
   // What the scalar inserts need of each operand.
-  auto GetInsertArgKind = [](IROps Op, uint32_t Arg) {
-    switch (Op) {
+  auto GetInsertArgKind = [](const IROp_Header* IROp, uint32_t Arg) {
+    switch (IROp->Op) {
     case OP_VFADDSCALARINSERT:
     case OP_VFSUBSCALARINSERT:
     case OP_VFMULSCALARINSERT:
@@ -7094,6 +7199,12 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
     case OP_VFMINSCALARINSERT:
     case OP_VFMAXSCALARINSERT:
     case OP_VFCMPSCALARINSERT: return Arg == 0 ? ArgKind::LowAndUpper : ArgKind::Low;
+    case OP_VSTOFVECTORINSERT:
+      if (IROp->C<IROp_VSToFVectorInsert>()->HasTwoElements) {
+        return ArgKind::NotAnInsert;
+      }
+      return Arg == 0 ? ArgKind::Upper : ArgKind::Low;
+    case OP_VSTOFGPRINSERT:
     case OP_VFSQRTSCALARINSERT:
     case OP_VFRSQRTSCALARINSERT:
     case OP_VFRECPSCALARINSERT:
@@ -7107,6 +7218,36 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
     }
   };
 
+  auto IsMultiInstOnAFP = [](const IROp_Header* H) -> bool {
+    if (IsScalarFMAInsert(H->Op)) {
+      return H->Args[0] != H->Args[3];
+    }
+    if (H->Op == OP_VFCMPSCALARINSERT) {
+      const auto Cmp = H->C<IROp_VFCMPScalarInsert>()->Op;
+      return Cmp == FloatCompareOp::UNO || Cmp == FloatCompareOp::NEQ || Cmp == FloatCompareOp::ORD;
+    }
+    return false;
+  };
+
+  auto ClearZeroUpperBits = [](IROp_Header* IROp) {
+    switch (IROp->Op) {
+    case OP_VFADDSCALARINSERT: IROp->CW<IROp_VFAddScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFSUBSCALARINSERT: IROp->CW<IROp_VFSubScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFMULSCALARINSERT: IROp->CW<IROp_VFMulScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFDIVSCALARINSERT: IROp->CW<IROp_VFDivScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFMINSCALARINSERT: IROp->CW<IROp_VFMinScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFMAXSCALARINSERT: IROp->CW<IROp_VFMaxScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFSQRTSCALARINSERT: IROp->CW<IROp_VFSqrtScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFRSQRTSCALARINSERT: IROp->CW<IROp_VFRSqrtScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFRECPSCALARINSERT: IROp->CW<IROp_VFRecpScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFTOFSCALARINSERT: IROp->CW<IROp_VFToFScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VSTOFVECTORINSERT: IROp->CW<IROp_VSToFVectorInsert>()->ZeroUpperBits = false; break;
+    case OP_VFTOISCALARINSERT: IROp->CW<IROp_VFToIScalarInsert>()->ZeroUpperBits = false; break;
+    case OP_VFCMPSCALARINSERT: IROp->CW<IROp_VFCMPScalarInsert>()->ZeroUpperBits = false; break;
+    default: break;
+    }
+  };
+
   // Everything that an operation reads of this operand is in its low bits. Returns their number, or 128.
   auto GetLowBits = [&](const IROp_Header* IROp, uint32_t Arg) -> uint32_t {
     OpSize Size = OpSize::i128Bit;
@@ -7115,17 +7256,36 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
     case OP_VFSUB:
     case OP_VFMUL:
     case OP_VFDIV:
+      // Under FEAT_AFP (FPCR.NEP == 1), 2-input scalar FP ops copy [127:esize] from Arg 0.
+      if (!AFP || Arg != 0) {
+        Size = IROp->Size;
+      }
+      break;
     case OP_VFSQRT:
     case OP_VECTOR_FTOI:
+    case OP_VECTOR_STOF:
     case OP_FLOAT_F64TOIWITHMODE:
     case OP_VMOV: Size = IROp->Size; break;
     case OP_FCMP: Size = IROp->C<IROp_FCmp>()->ElementSize; break;
     case OP_FLOAT_FTOF: Size = IROp->C<IROp_Float_FToF>()->SrcElementSize; break;
     case OP_FLOAT_TOGPR_ZS: Size = IROp->C<IROp_Float_ToGPR_ZS>()->SrcElementSize; break;
     case OP_VFTOFSCALARINSERT: Size = IROp->C<IROp_VFToFScalarInsert>()->SrcElementSize; break;
+    case OP_VSTOFVECTORINSERT:
+      if (!IROp->C<IROp_VSToFVectorInsert>()->HasTwoElements) {
+        Size = IROp->C<IROp_VSToFVectorInsert>()->SrcElementSize;
+      }
+      break;
     case OP_STOREMEM:
     case OP_STOREMEMTSO:
+    case OP_STORECONTEXT:
+    case OP_STORECONTEXTINDEXED:
       if (Arg == 0) {
+        Size = IROp->Size;
+      }
+      break;
+    case OP_STOREMEMPAIR:
+    case OP_STORECONTEXTPAIR:
+      if (Arg == 0 || Arg == 1) {
         Size = IROp->Size;
       }
       break;
@@ -7145,25 +7305,34 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
       }
       break;
     case OP_VZIP:
+    case OP_VUMULL:
+    case OP_VSMULL:
       if (IROp->Size == OpSize::i128Bit) {
         Size = OpSize::i64Bit;
       }
       break;
     default:
-      if (GetInsertArgKind(IROp->Op, Arg) != ArgKind::NotAnInsert) {
+      if (GetInsertArgKind(IROp, Arg) != ArgKind::NotAnInsert) {
         Size = IROp->ElementSize;
       }
       break;
     }
-    return Size == OpSize::i32Bit || Size == OpSize::i64Bit ? IR::OpSizeAsBits(Size) : 128;
+    return (Size >= OpSize::i8Bit && Size <= OpSize::i64Bit) ? IR::OpSizeAsBits(Size) : 128;
   };
 
-  LoadInfo.assign(CurrentIR.GetSSACount(), {});
+  const uint32_t SSACount = CurrentIR.GetSSACount();
+  LoadInfo.assign(SSACount, {});
+  NodeToDef.assign(SSACount, NoDef);
   uint32_t Index = 0;
 
-  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
+    if (!(BlockCandidates[BlockHeader->C<IROp_CodeBlock>()->ID] & KIND_SCALAR_INSERT)) {
+      continue;
+    }
+
     Defs.clear();
     Uses.clear();
+    UpperEdges.clear();
     Loads.clear();
     std::array<uint32_t, 32> RegDef;
     RegDef.fill(NoDef);
@@ -7189,30 +7358,75 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
         continue;
       }
 
-      const bool IsInsert = IROp->Size == OpSize::i128Bit && GetInsertArgKind(Op, 0) != ArgKind::NotAnInsert &&
+      const bool IsInsert = IROp->Size == FullSize && GetInsertArgKind(IROp, 0) != ArgKind::NotAnInsert &&
                             (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit);
+      const uint32_t CurDefIdx = static_cast<uint32_t>(Defs.size());
       const uint32_t NumArgs = IR::GetRAArgs(Op);
       for (uint32_t Arg = 0; Arg < NumArgs; ++Arg) {
         if (IROp->Args[Arg].IsInvalid()) {
           continue;
         }
-        const auto& Load = LoadInfo[IROp->Args[Arg].ID().Value];
+        const uint32_t ArgID = IROp->Args[Arg].ID().Value;
+
+        // Direct SSA use of a ScalarInsert node.
+        if (ArgID < NodeToDef.size() && NodeToDef[ArgID] != NoDef) {
+          const uint32_t FromDef = NodeToDef[ArgID];
+          auto& Def = Defs[FromDef];
+          // The single full-width StoreRegister is linked to Def.Store below.
+          if (Op == OP_STOREREGISTER && Arg == 0 && IROp->Size == FullSize && Def.Store == nullptr) {
+            const auto Phys = PhysicalRegister(CodeNode);
+            if (IsFPRClass(Phys.AsRegClass()) && Phys.Reg < 32) {
+              continue;
+            }
+          }
+          const auto Kind = IsInsert ? GetInsertArgKind(IROp, Arg) : ArgKind::Low;
+          if (Kind == ArgKind::Upper || Kind == ArgKind::LowAndUpper) {
+            UpperEdges.push_back({
+              .From = FromDef,
+              .To = CurDefIdx,
+              .RequiresFullFrom = IR::OpSizeAsBits(IROp->ElementSize) < Def.Bits,
+              .IsDirect = true,
+              .IsLowAndUpper = Kind == ArgKind::LowAndUpper,
+            });
+            if (Kind == ArgKind::Upper) {
+              continue;
+            }
+          }
+          if (GetLowBits(IROp, Arg) > Def.Bits) {
+            Def.NeedsInsert = true;
+            Def.HasDirectNonLowUse = true;
+          }
+          continue;
+        }
+
+        const auto& Load = LoadInfo[ArgID];
         if (Load.Index == 0 || Load.Def == NoDef) {
           continue;
         }
 
         auto& Def = Defs[Load.Def];
-        const auto Kind = IsInsert ? GetInsertArgKind(Op, Arg) : ArgKind::Low;
+        const auto Kind = IsInsert ? GetInsertArgKind(IROp, Arg) : ArgKind::Low;
         if (Kind == ArgKind::Upper || Kind == ArgKind::LowAndUpper) {
-          if (IR::OpSizeAsBits(IROp->ElementSize) < Def.Bits) {
-            // This insert keeps a part of the element.
-            Def.NeedsInsert = true;
+          UpperEdges.push_back({
+            .From = Load.Def,
+            .To = CurDefIdx,
+            .RequiresFullFrom = IR::OpSizeAsBits(IROp->ElementSize) < Def.Bits,
+            .IsDirect = false,
+            .IsLowAndUpper = Kind == ArgKind::LowAndUpper,
+          });
+          if (Kind == ArgKind::Upper) {
             continue;
           }
-          Def.UpperRead = true;
         }
-        if (Kind == ArgKind::Upper) {
-          continue;
+        const bool IsFMAAddendMatch = AFP && IsInsert && IsScalarFMAInsert(Op) && Arg == 3 && IROp->Args[0] == IROp->Args[3];
+        if (IsFMAAddendMatch) {
+          UpperEdges.push_back({
+            .From = Load.Def,
+            .To = CurDefIdx,
+            .RequiresFullFrom = true,
+            .IsDirect = false,
+            .IsLowAndUpper = false,
+          });
         }
         if (GetLowBits(IROp, Arg) > Def.Bits || Index - Def.Index > MaxDistance) {
           Def.NeedsInsert = true;
@@ -7221,14 +7435,17 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
         Uses.push_back({
           .User = CodeNode,
           .Def = Load.Def,
-          .UserDef = Kind == ArgKind::LowAndUpper ? static_cast<uint32_t>(Defs.size()) : NoDef,
+          .UserDef = (Kind == ArgKind::LowAndUpper || IsFMAAddendMatch) ? CurDefIdx : NoDef,
           .Arg = static_cast<uint8_t>(Arg),
+          .IsFMAAddendMatch = IsFMAAddendMatch,
         });
       }
 
       if (IsInsert) {
         const Ref Upper = CurrentIR.GetNode(IROp->Args[0]);
         const auto* UpperOp = CurrentIR.GetOp<IROp_Header>(Upper);
+        const uint32_t ID = CurrentIR.GetID(CodeNode).Value;
+        NodeToDef[ID] = static_cast<uint32_t>(Defs.size());
         Defs.push_back({
           .Insert = CodeNode,
           .Upper = Upper,
@@ -7238,9 +7455,14 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
           .KeepsOwnUpper = false,
           .AfterCopy = UpperOp->Op == OP_LOADREGISTER && UpperOp->C<IROp_LoadRegister>()->Reg == CopiedReg,
           .NeedsInsert = false,
-          .UpperRead = false,
-          .Overwritten = false,
+          .HasLiveUpperRead = false,
+          .HasDirectNonLowUse = false,
+          .Overwritten = true, // Pure-SSA def until bound to a StoreRegister
+          .IsMultiInstOnAFP = IsMultiInstOnAFP(IROp),
+          .TrulyDead = false,
+          .DeadForLiveSplit = false,
           .Split = false,
+          .SplitFromUpstream = false,
         });
       }
       CopiedReg = NoDef;
@@ -7251,21 +7473,24 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
           continue;
         }
         const uint32_t R = Phys.Reg;
-        if (RegDef[R] != NoDef && (NoFault & (1U << R))) {
+        if (IROp->Size == FullSize && RegDef[R] != NoDef && (NoFault & (1U << R))) {
           Defs[RegDef[R]].Overwritten = true;
         }
         RegDef[R] = NoDef;
         NoFault &= ~(1U << R);
 
         const Ref Value = CurrentIR.GetNode(IROp->Args[0]);
+        const uint32_t ValueID = IROp->Args[0].ID().Value;
         const auto* ValueOp = CurrentIR.GetOp<IROp_Header>(Value);
-        if (!Defs.empty() && Defs.back().Insert == Value && Value->GetUses() == 1 && IROp->Size == OpSize::i128Bit) {
-          auto& Def = Defs.back();
+        if (ValueID < NodeToDef.size() && NodeToDef[ValueID] != NoDef && IROp->Size == FullSize && Defs[NodeToDef[ValueID]].Store == nullptr) {
+          const uint32_t DIdx = NodeToDef[ValueID];
+          auto& Def = Defs[DIdx];
           const auto* UpperOp = CurrentIR.GetOp<IROp_Header>(Def.Upper);
           Def.Store = CodeNode;
+          Def.Overwritten = false;
           Def.KeepsOwnUpper = UpperOp->Op == OP_LOADREGISTER && UpperOp->C<IROp_LoadRegister>()->Reg == R &&
                               LoadInfo[CurrentIR.GetID(Def.Upper).Value].Index > RegStoreIndex[R];
-          RegDef[R] = Defs.size() - 1;
+          RegDef[R] = DIdx;
           NoFault |= 1U << R;
         } else if (ValueOp->Op == OP_LOADREGISTER) {
           CopiedReg = R;
@@ -7277,68 +7502,206 @@ void DeadFlagCalculationEliminination::ForwardScalarInserts(IREmitter* IREmit) {
       }
     }
 
-    if (Uses.empty() && std::ranges::none_of(Defs, &ScalarInsertDef::Overwritten)) {
+    if (Defs.empty()) {
       continue;
     }
 
-    // An insert that uses the low element and the upper bits of the same register has to be split to get them separately.
-    for (const auto& Use : Uses) {
-      if (Use.UserDef != NoDef && !Defs[Use.UserDef].Store) {
-        Defs[Use.Def].NeedsInsert = true;
+    // Backward pass: compute exact TrulyDead and DeadForLiveSplit, propagating live upper-bit requirements.
+    // UpperEdges were appended in non-decreasing order of Edge.To.
+    size_t EdgeIdx = UpperEdges.size();
+    bool AnyCandidate = false;
+    for (size_t i = Defs.size(); i-- > 0;) {
+      auto& Def = Defs[i];
+      Def.TrulyDead = Def.Overwritten && !Def.NeedsInsert && !Def.HasLiveUpperRead;
+      Def.DeadForLiveSplit =
+        !SVE256 && !Def.TrulyDead && Def.Store && Def.KeepsOwnUpper && Def.Overwritten && !Def.NeedsInsert && !Def.HasDirectNonLowUse;
+      AnyCandidate |= Def.TrulyDead || Def.DeadForLiveSplit;
+
+      while (EdgeIdx > 0 && UpperEdges[EdgeIdx - 1].To == i) {
+        const auto& Edge = UpperEdges[--EdgeIdx];
+        if (Def.TrulyDead) {
+          continue;
+        }
+        auto& From = Defs[Edge.From];
+        From.HasLiveUpperRead = true;
+        if (Edge.RequiresFullFrom) {
+          From.NeedsInsert = true;
+        }
+        if (Edge.IsDirect) {
+          From.HasDirectNonLowUse = true;
+          From.NeedsInsert = true;
+        }
+        if (Edge.IsLowAndUpper) {
+          // A live LowAndUpper consumer must be able to receive a split without regressing.
+          if (SVE256 || !Def.Store || Def.HasDirectNonLowUse || (AFP && !Def.KeepsOwnUpper && !Def.IsMultiInstOnAFP)) {
+            From.NeedsInsert = true;
+          }
+        }
       }
     }
-    auto IsDead = [](const ScalarInsertDef& Def) {
-      return Def.Store && Def.Overwritten && !Def.NeedsInsert && (Def.KeepsOwnUpper || !Def.UpperRead);
-    };
+
     // Costs no additional instruction: the insert goes into the register that has the upper bits already.
     auto CanSplit = [&](const ScalarInsertDef& Def) {
-      return Def.Store && Def.KeepsOwnUpper && !Def.AfterCopy;
+      return !SVE256 && Def.Store && Def.KeepsOwnUpper && !Def.AfterCopy && !Def.HasDirectNonLowUse;
+    };
+
+    if (!AnyCandidate && Uses.empty()) {
+      continue;
+    }
+
+    auto ShouldEliminateStore = [&](const ScalarInsertDef& Def) {
+      return Def.TrulyDead || (Def.DeadForLiveSplit && (!AFP || Def.IsMultiInstOnAFP || Def.SplitFromUpstream));
     };
 
     for (const auto& Use : Uses) {
       auto& Def = Defs[Use.Def];
       auto* UserDef = Use.UserDef != NoDef ? &Defs[Use.UserDef] : nullptr;
-      if (!IsDead(Def) && (!CanSplit(Def) || (UserDef && !CanSplit(*UserDef)))) {
+      if (Use.IsFMAAddendMatch) {
+        // Under FEAT_AFP, never break Upper == Addend on a live FMA.
+        if (!UserDef->TrulyDead) {
+          continue;
+        }
+        if (!ShouldEliminateStore(Def) && !(CanSplit(Def) && (!AFP || Def.IsMultiInstOnAFP || Def.SplitFromUpstream))) {
+          continue;
+        }
+        Def.Split = true;
+        IREmit->ReplaceNodeArgument(Use.User, Use.Arg, Def.Insert);
         continue;
       }
+
+      if (ShouldEliminateStore(Def)) {
+        Def.Split = true;
+        if (UserDef && !UserDef->TrulyDead) {
+          UserDef->Split = true;
+          UserDef->SplitFromUpstream = true;
+        }
+        IREmit->ReplaceNodeArgument(Use.User, Use.Arg, Def.Insert);
+        continue;
+      }
+
+      if (!CanSplit(Def) || (AFP && !Def.IsMultiInstOnAFP && !Def.SplitFromUpstream)) {
+        continue;
+      }
+      if (UserDef && !UserDef->TrulyDead) {
+        if (!CanSplit(*UserDef) || (AFP && !UserDef->IsMultiInstOnAFP)) {
+          continue;
+        }
+      }
       Def.Split = true;
-      if (UserDef) {
+      if (UserDef && !UserDef->TrulyDead) {
         UserDef->Split = true;
+        UserDef->SplitFromUpstream = true;
       }
       IREmit->ReplaceNodeArgument(Use.User, Use.Arg, Def.Insert);
     }
 
-    // Last first, so that the inserts that only a removed one used are unused by then.
+    // Last first, so that inserts only used by a removed one are unused by then.
     for (size_t i = Defs.size(); i-- > 0;) {
       const auto& Def = Defs[i];
-      const bool Dead = IsDead(Def);
-      if (!Dead && !Def.Split) {
+      const bool EliminateStore = ShouldEliminateStore(Def);
+      if (!EliminateStore && !Def.Split) {
         continue;
       }
 
       auto* InsertOp = CurrentIR.GetOp<IROp_Header>(Def.Insert);
       const auto ElementSize = InsertOp->ElementSize;
-      // With the size of the element, the JIT only emits the scalar operation. That doesn't need the upper bits.
-      InsertOp->Size = ElementSize;
-      if (GetInsertArgKind(InsertOp->Op, 0) == ArgKind::Upper) {
-        IREmit->ReplaceNodeArgument(Def.Insert, 0, CurrentIR.GetNode(InsertOp->Args[1]));
+
+      if (EliminateStore && Def.Store) {
+        IREmit->Remove(Def.Store);
       }
 
-      if (Dead) {
-        IREmit->Remove(Def.Store);
-        if (Def.Insert->GetUses() == 0) {
-          IREmit->Remove(Def.Insert);
+      if (EliminateStore && Def.Insert->GetUses() == 0) {
+        Ref OldUpper = CurrentIR.GetNode(InsertOp->Args[0]);
+        IREmit->Remove(Def.Insert);
+        if (OldUpper && OldUpper->GetUses() == 0 && IsZeroVectorOp(CurrentIR.GetOp<IROp_Header>(OldUpper))) {
+          IREmit->Remove(OldUpper);
+        }
+        continue;
+      }
+
+      Ref ScalarNode = Def.Insert;
+      if (InsertOp->Op == OP_VSTOFGPRINSERT) {
+        const auto* CvtOp = InsertOp->C<IROp_VSToFGPRInsert>();
+        Ref OldUpper = CurrentIR.GetNode(CvtOp->Vector);
+        Ref SrcNode = CurrentIR.GetNode(CvtOp->Src);
+        IREmit->SetWriteCursorBefore(Def.Insert);
+        ScalarNode = IREmit->_Float_FromGPR_S(ElementSize, CvtOp->SrcElementSize, SrcNode);
+        IREmit->ReplaceUsesWithAfter(Def.Insert, ScalarNode, CurrentIR.at(Def.Insert));
+        IREmit->Remove(Def.Insert);
+        if (EliminateStore && OldUpper && OldUpper->GetUses() == 0 && IsZeroVectorOp(CurrentIR.GetOp<IROp_Header>(OldUpper))) {
+          IREmit->Remove(OldUpper);
         }
       } else {
-        IREmit->SetWriteCursor(Def.Insert);
-        Ref Merged = IREmit->_VInsElement(OpSize::i128Bit, ElementSize, 0, 0, Def.Upper, Def.Insert);
+        // With the size of the element, the JIT only emits the scalar operation. That doesn't need the upper bits.
+        InsertOp->Size = ElementSize;
+        ClearZeroUpperBits(InsertOp);
+        if (GetInsertArgKind(InsertOp, 0) == ArgKind::Upper && InsertOp->Args[0] != InsertOp->Args[1]) {
+          Ref OldUpper = CurrentIR.GetNode(InsertOp->Args[0]);
+          IREmit->ReplaceNodeArgument(Def.Insert, 0, CurrentIR.GetNode(InsertOp->Args[1]));
+          if (EliminateStore && OldUpper && OldUpper->GetUses() == 0 && IsZeroVectorOp(CurrentIR.GetOp<IROp_Header>(OldUpper))) {
+            IREmit->Remove(OldUpper);
+          }
+        }
+      }
+
+      if (!EliminateStore) {
+        IREmit->SetWriteCursor(ScalarNode);
+        Ref Merged = IREmit->_VInsElement(OpSize::i128Bit, ElementSize, 0, 0, Def.Upper, ScalarNode);
         IREmit->ReplaceNodeArgument(Def.Store, 0, Merged);
       }
     }
 
+    bool RemovedAnyLoad = false;
     for (Ref Load : Loads) {
       if (Load->GetUses() == 0) {
         IREmit->Remove(Load);
+        RemovedAnyLoad = true;
+      }
+    }
+
+    // If dropping dead Upper operands removed LoadRegisters, clean up any earlier full-width FPR
+    // StoreRegister (such as anti-dependency `vxorps xmm0, xmm0, xmm0` before `vcvtsi2ss`) that
+    // now has zero reads before a non-faulting full overwrite.
+    if (RemovedAnyLoad) {
+      std::array<Ref, 32> PendingStore {};
+      auto Code = CurrentIR.GetCode(Block);
+      for (auto It = Code.begin(); It != Code.end();) {
+        auto [CodeNode, IROp] = It();
+        ++It;
+        const IROps Op = IROp->Op;
+        if (!IsNonFaultingForDeadStore(Op)) {
+          PendingStore.fill(nullptr);
+        }
+        if (Op == OP_LOADREGISTER) {
+          const auto* LoadOp = IROp->C<IROp_LoadRegister>();
+          if (IsFPRClass(LoadOp->Class) && LoadOp->Reg < 32) {
+            PendingStore[LoadOp->Reg] = nullptr;
+          }
+          continue;
+        }
+        if (Op == OP_STOREREGISTER) {
+          const auto Phys = PhysicalRegister(CodeNode);
+          if (IsFPRClass(Phys.AsRegClass()) && Phys.Reg < 32) {
+            const uint32_t R = Phys.Reg;
+            if (PendingStore[R] != nullptr && IROp->Size == FullSize) {
+              Ref OldStore = PendingStore[R];
+              Ref OldVal = CurrentIR.GetNode(CurrentIR.GetOp<IROp_Header>(OldStore)->Args[0]);
+              IREmit->Remove(OldStore);
+              if (OldVal && OldVal->GetUses() == 0) {
+                const auto* OldValOp = CurrentIR.GetOp<IROp_Header>(OldVal);
+                if (IsZeroVectorOp(OldValOp) || OldValOp->Op == OP_LOADREGISTER ||
+                    (!IR::HasSideEffects(OldValOp->Op) && !IR::KeepUnused_[OldValOp->Op])) {
+                  IREmit->Remove(OldVal);
+                }
+              }
+            }
+            PendingStore[R] = IROp->Size == FullSize ? CodeNode : nullptr;
+          }
+          continue;
+        }
+        if (!PreservesFPRRegs(Op)) {
+          PendingStore.fill(nullptr);
+        }
       }
     }
   }
@@ -8748,12 +9111,14 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   if (AllCandidates & FOLD_VECTOR_BITWISE) {
     FoldVectorBitwise(IREmit, CurrentIR);
   }
+  bool RunForwardScalarInserts = false;
   if (!SVE256 && (AllCandidates & KIND_SCALAR_ZERO_INSERT)) {
     // This has a table with all values, so it needs a view that includes the ones that the folds above have added.
     CurrentIR = IREmit->ViewIR();
-    if (FoldScalarZeroInsert(IREmit, CurrentIR, SingleBlockNoSelfEdge ? nullptr : &CFG)) {
-      ForwardScalarInserts(IREmit);
-    }
+    RunForwardScalarInserts = FoldScalarZeroInsert(IREmit, CurrentIR, SingleBlockNoSelfEdge ? nullptr : &CFG);
+  }
+  if (RunForwardScalarInserts || ((AFP || SVE256) && (AllCandidates & KIND_SCALAR_INSERT))) {
+    ForwardScalarInserts(IREmit);
   }
   if (AllCandidates & FOLD_BITFIELD) {
     if (FoldBitwiseExtrAndBitfield(IREmit, CurrentIR)) {

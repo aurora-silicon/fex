@@ -201,6 +201,16 @@ namespace {
         return 1;
       }
       return 0;
+    case IR::OP_VFMLASCALARINSERT:
+    case IR::OP_VFMLSSCALARINSERT:
+    case IR::OP_VFNMLASCALARINSERT:
+    case IR::OP_VFNMLSSCALARINSERT:
+      if (IROp->Size == IROp->ElementSize) {
+        // Narrowed scalar FMA is 4-operand and non-destructive.
+        return 0;
+      }
+      Out[0] = 0;
+      return 1;
     default:
       if (const int TiedIdx = IR::TiedSource_[IROp->Op]; TiedIdx >= 0) {
         Out[0] = TiedIdx;

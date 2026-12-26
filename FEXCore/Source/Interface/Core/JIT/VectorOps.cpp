@@ -327,18 +327,17 @@ DEF_FMAOP_SCALAR_INSERT(VFNMLSScalarInsert, fnmadd)
 void Arm64JITCore::VFScalarFMAOperation(IR::OpSize OpSize, IR::OpSize ElementSize, ScalarFMAOpCaller ScalarEmit, ARMEmitter::VRegister Dst,
                                         ARMEmitter::VRegister Upper, ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2,
                                         ARMEmitter::VRegister Addend) {
+  LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
+                                                                                                                                  "size");
+  EnsureAFPActive();
   if (OpSize == ElementSize) {
-    // The bits above the element are known to be zero, and a scalar operation without FEAT_AFP zeroes them.
-    LOGMAN_THROW_A_FMT(!HostSupportsAFP, "Scalar operations merge with FEAT_AFP in {}", __func__);
+    // Upper bits are either known zero (without FEAT_AFP, scalar ops zero them) or proven dead.
     ScalarEmit(Dst, Vector1, Vector2, Addend);
     return;
   }
 
   LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit, "256-bit unsupported", __func__);
 
-  LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
-                                                                                                                                  "size");
-  EnsureAFPActive();
   if (HostSupportsAFP && Upper == Addend) {
     // Under FEAT_AFP (FPCR.NEP == 1), 3-input scalar FMA copies upper bits [127:esize] directly from Va (Addend).
     ScalarEmit(Dst, Vector1, Vector2, Addend);
@@ -379,14 +378,13 @@ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, 
   // The upper bits of the destination comes from Vector1.
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
                                                                                                                                   "size");
+  EnsureAFPActive();
   if (OpSize == ElementSize) {
-    // The bits above the element are known to be zero, and a scalar operation without FEAT_AFP zeroes them.
-    LOGMAN_THROW_A_FMT(!HostSupportsAFP, "Scalar operations merge with FEAT_AFP in {}", __func__);
+    // Upper bits are either known zero (without FEAT_AFP, scalar ops zero them) or proven dead.
     ScalarEmit(Dst, Vector1, Vector2);
     return;
   }
 
-  EnsureAFPActive();
   if (HostSupportsAFP && HardwareMergesUpper && (!Is256Bit || ZeroUpperBits)) {
     // Under FEAT_AFP (FPCR.NEP == 1), supported 2-input scalar FP ops copy upper bits [127:esize]
     // directly from Vector1 into Dst (and zero [VL-1:128] on SVE), regardless of register aliasing.
@@ -474,14 +472,13 @@ void Arm64JITCore::VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementS
 
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
                                                                                                                                   "size");
+  EnsureAFPActive();
   if (OpSize == ElementSize) {
-    // The bits above the element are known to be zero, and a scalar operation without FEAT_AFP zeroes them.
-    LOGMAN_THROW_A_FMT(!HostSupportsAFP, "Scalar operations merge with FEAT_AFP in {}", __func__);
+    // Upper bits are either known zero (without FEAT_AFP, scalar ops zero them) or proven dead.
     ScalarEmit(Dst, Vector2);
     return;
   }
 
-  EnsureAFPActive();
   const auto SubRegSize = ARMEmitter::ToVectorSizePair(ElementSize == IR::OpSize::i16Bit ? ARMEmitter::SubRegSize::i16Bit :
                                                        ElementSize == IR::OpSize::i32Bit ? ARMEmitter::SubRegSize::i32Bit :
                                                                                            ARMEmitter::SubRegSize::i64Bit);
@@ -631,12 +628,13 @@ DEF_OP(VFRSqrtScalarInsert) {
   const auto ElementSize = Op->Header.ElementSize;
   const auto SubRegSize = ConvertSubRegSizePair248(IROp);
 
-  auto ScalarEmit = [this, SubRegSize](ARMEmitter::VRegister Dst, std::variant<ARMEmitter::VRegister, ARMEmitter::Register> SrcVar) {
+  const bool IsScalar = IROp->Size == ElementSize;
+  auto ScalarEmit = [this, SubRegSize, IsScalar](ARMEmitter::VRegister Dst, std::variant<ARMEmitter::VRegister, ARMEmitter::Register> SrcVar) {
     auto Src = *std::get_if<ARMEmitter::VRegister>(&SrcVar);
 
     fmov(SubRegSize.Scalar, VTMP1.Q(), 1.0f);
     fsqrt(SubRegSize.Scalar, VTMP2, Src);
-    if (HostSupportsAFP) {
+    if (HostSupportsAFP && !IsScalar) {
       fdiv(SubRegSize.Scalar, VTMP1, VTMP1, VTMP2);
       ins(SubRegSize.Vector, Dst, 0, VTMP1, 0);
     } else {
@@ -669,11 +667,12 @@ DEF_OP(VFRecpScalarInsert) {
   const auto ElementSize = Op->Header.ElementSize;
   const auto SubRegSize = ConvertSubRegSizePair248(IROp);
 
-  auto ScalarEmit = [this, SubRegSize](ARMEmitter::VRegister Dst, std::variant<ARMEmitter::VRegister, ARMEmitter::Register> SrcVar) {
+  const bool IsScalar = IROp->Size == ElementSize;
+  auto ScalarEmit = [this, SubRegSize, IsScalar](ARMEmitter::VRegister Dst, std::variant<ARMEmitter::VRegister, ARMEmitter::Register> SrcVar) {
     auto Src = *std::get_if<ARMEmitter::VRegister>(&SrcVar);
 
     fmov(SubRegSize.Scalar, VTMP1.Q(), 1.0f);
-    if (HostSupportsAFP) {
+    if (HostSupportsAFP && !IsScalar) {
       fdiv(SubRegSize.Scalar, VTMP1, VTMP1, Src);
       ins(SubRegSize.Vector, Dst, 0, VTMP1, 0);
     } else {
@@ -938,6 +937,13 @@ DEF_OP(VFCMPScalarInsert) {
       break;
     default: break;
     }
+    // Combine results and invert directly into Dst when upper bits are discarded/zeroed.
+    if (IsScalar) {
+      orr(VTMP1.D(), VTMP1.D(), VTMP2.D());
+      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.D(), VTMP1.D());
+      return;
+    }
+
     // If the destination is a temporary then it is going to do an insert after the operation.
     // This means this operation can avoid a redundant insert in this case.
     const bool DstIsTemp = Dst == VTMP1;
@@ -949,9 +955,7 @@ DEF_OP(VFCMPScalarInsert) {
     if (!DstIsTemp) {
       // If the destination doesn't overlap VTMP1, then we need to insert the final result.
       // This only happens in the case that the host supports AFP, or if there is nothing to insert into.
-      if (IsScalar) {
-        mov(Dst.D(), VTMP1.D());
-      } else if (!ZeroUpperBits && Is256Bit) {
+      if (!ZeroUpperBits && Is256Bit) {
         constexpr auto Predicate = ARMEmitter::PReg::p0;
         ptrue(SubRegSize.Vector, Predicate, ARMEmitter::PredicatePattern::SVE_VL1);
         mov(SubRegSize.Vector, Dst.Z(), Predicate.Merging(), VTMP1.Z());
@@ -962,6 +966,16 @@ DEF_OP(VFCMPScalarInsert) {
   };
   auto ScalarEmitNEQ = [this, SubRegSize, ZeroUpperBits, Is256Bit, IsScalar](ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src1,
                                                                              ARMEmitter::VRegister Src2) {
+    if (IsScalar) {
+      switch (SubRegSize.Scalar) {
+      case ARMEmitter::ScalarRegSize::i16Bit: fcmeq(Dst.H(), Src2.H(), Src1.H()); break;
+      case ARMEmitter::ScalarRegSize::i32Bit:
+      case ARMEmitter::ScalarRegSize::i64Bit: fcmeq(SubRegSize.Scalar, Dst, Src2, Src1); break;
+      default: break;
+      }
+      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.D(), Dst.D());
+      return;
+    }
     switch (SubRegSize.Scalar) {
     case ARMEmitter::ScalarRegSize::i16Bit: {
       fcmeq(VTMP1.H(), Src2.H(), Src1.H());
@@ -981,9 +995,7 @@ DEF_OP(VFCMPScalarInsert) {
     if (!DstIsTemp) {
       // If the destination doesn't overlap VTMP1, then we need to insert the final result.
       // This only happens in the case that the host supports AFP, or if there is nothing to insert into.
-      if (IsScalar) {
-        mov(Dst.D(), VTMP1.D());
-      } else if (!ZeroUpperBits && Is256Bit) {
+      if (!ZeroUpperBits && Is256Bit) {
         constexpr auto Predicate = ARMEmitter::PReg::p0;
         ptrue(SubRegSize.Vector, Predicate, ARMEmitter::PredicatePattern::SVE_VL1);
         mov(SubRegSize.Vector, Dst.Z(), Predicate.Merging(), VTMP1.Z());
@@ -1007,6 +1019,10 @@ DEF_OP(VFCMPScalarInsert) {
       break;
     default: break;
     }
+    if (IsScalar) {
+      orr(Dst.D(), VTMP1.D(), VTMP2.D());
+      return;
+    }
     // If the destination is a temporary then it is going to do an insert after the operation.
     // This means this operation can avoid a redundant insert in this case.
     const bool DstIsTemp = Dst == VTMP1;
@@ -1017,9 +1033,7 @@ DEF_OP(VFCMPScalarInsert) {
     if (!DstIsTemp) {
       // If the destination doesn't overlap VTMP1, then we need to insert the final result.
       // This only happens in the case that the host supports AFP, or if there is nothing to insert into.
-      if (IsScalar) {
-        mov(Dst.D(), VTMP1.D());
-      } else if (!ZeroUpperBits && Is256Bit) {
+      if (!ZeroUpperBits && Is256Bit) {
         constexpr auto Predicate = ARMEmitter::PReg::p0;
         ptrue(SubRegSize.Vector, Predicate, ARMEmitter::PredicatePattern::SVE_VL1);
         mov(SubRegSize.Vector, Dst.Z(), Predicate.Merging(), VTMP1.Z());
