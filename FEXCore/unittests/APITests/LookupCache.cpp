@@ -1131,3 +1131,304 @@ TEST_CASE("GuestToHostMap - concurrent SMCVariants swaps, invalidations, and loc
   CHECK(Counted == Map.TotalSMCVariants);
   CHECK(Counted == Map.TotalSMCVariantsAtomic.load(std::memory_order_acquire));
 }
+
+TEST_CASE("GuestToHostMap - PeekReusableBlock and IsBlockPresent classify InlineSMC and static retired blocks") {
+  FEXCore::GuestToHostMap Map;
+
+  alignas(64) std::array<uint8_t, 6> InlineBytes {0xB8, 0x11, 0x00, 0x00, 0x00, 0xC3};
+  const uint64_t InlineValidRIP = reinterpret_cast<uint64_t>(InlineBytes.data());
+  const uint64_t InlineValidPage = InlineValidRIP & FEXCore::Utils::FEX_PAGE_MASK;
+  const uint32_t InlineValidCRC = FEXCore::Utils::crc32(InlineBytes.data(), InlineBytes.size());
+
+  constexpr uint64_t Page = 0x5300'0000ULL;
+  constexpr uint64_t StaticRIP = Page + 0x40;
+  constexpr uint64_t InlineEmptySpansRIP = Page + 0xC0;
+  constexpr uint64_t MissingRIP = Page + 0x100;
+
+  constexpr uint64_t StaticBegin = 0x9100'0000ULL;
+  constexpr uint64_t InlineValidBegin = 0x9100'0100ULL;
+  constexpr uint64_t InlineEmptyBegin = 0x9100'0200ULL;
+
+  {
+    auto WLk = Map.AcquireWriteLock();
+    const std::array<uint64_t, 1> Pages {Page};
+    const std::array<uint64_t, 1> InlinePages {InlineValidPage};
+
+    const std::array<uint64_t, 1> StaticEntries {StaticRIP};
+    Map.AddBlockExecutableRange(StaticEntries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(StaticRIP, Pages, reinterpret_cast<void*>(StaticBegin), WLk, StaticBegin);
+    Map.AddBlockRecord(StaticBegin, 0x40, StaticEntries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New);
+
+    const std::array<uint64_t, 1> InlineValidEntries {InlineValidRIP};
+    Map.AddBlockExecutableRange(InlineValidEntries, InlineValidPage, 0x1000, WLk);
+    Map.AddBlockMapping(InlineValidRIP, InlinePages, reinterpret_cast<void*>(InlineValidBegin), WLk, InlineValidBegin);
+    fextl::vector<FEXCore::GuestToHostMap::ValidateSpan> Spans {{0, static_cast<uint32_t>(InlineBytes.size()), InlineValidCRC}};
+    Map.AddBlockRecord(InlineValidBegin, 0x40, InlineValidEntries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, InlineValidRIP,
+                       std::move(Spans));
+
+    // Span-less InlineSMC unit (e.g. multi-block function on a promoted RWX page or SMCChecks=full).
+    const std::array<uint64_t, 1> InlineEmptyEntries {InlineEmptySpansRIP};
+    Map.AddBlockExecutableRange(InlineEmptyEntries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(InlineEmptySpansRIP, Pages, reinterpret_cast<void*>(InlineEmptyBegin), WLk, InlineEmptyBegin);
+    Map.AddBlockRecord(InlineEmptyBegin, 0x40, InlineEmptyEntries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, InlineEmptySpansRIP);
+
+    (void)Map.Retire(WLk);
+  }
+
+  FEXCore::GuestToHostMap::ReusableBlockPeek InlineValidPeek;
+  {
+    auto RLk = Map.AcquireReadLock();
+    const auto MissingPeek = Map.PeekReusableBlock(MissingRIP, RLk);
+    CHECK(MissingPeek.Kind == FEXCore::GuestToHostMap::ReusableBlockPeekKind::Absent);
+
+    const auto StaticPeek = Map.PeekReusableBlock(StaticRIP, RLk);
+    CHECK(StaticPeek.Kind == FEXCore::GuestToHostMap::ReusableBlockPeekKind::ReadyToTake);
+    CHECK(StaticPeek.BlockBegin == StaticBegin);
+
+    // 1) Retired InlineSMC entry WITH spans: PeekReusableBlock returns ValidateInlineSMC so live guest
+    //    bytes are checked outside locks, and IsBlockPresent skips it for a newer generation's HostBlockBegin.
+    InlineValidPeek = Map.PeekReusableBlock(InlineValidRIP, RLk);
+    CHECK(InlineValidPeek.Kind == FEXCore::GuestToHostMap::ReusableBlockPeekKind::ValidateInlineSMC);
+    CHECK(InlineValidPeek.BlockBegin == InlineValidBegin);
+    CHECK(InlineValidPeek.UnitEntryRIP == InlineValidRIP);
+    REQUIRE(InlineValidPeek.SpanCount == 1);
+    CHECK(InlineValidPeek.Spans[0].Length == InlineBytes.size());
+    CHECK(InlineValidPeek.Spans[0].CRC == InlineValidCRC);
+
+    // 2) Retired InlineSMC entry WITHOUT spans (e.g. multi-block / SMCChecks=full): PeekReusableBlock
+    //    returns ReadyToTake (preserving reuse) and IsBlockPresent does NOT skip it.
+    const auto InlineEmptyPeek = Map.PeekReusableBlock(InlineEmptySpansRIP, RLk);
+    CHECK(InlineEmptyPeek.Kind == FEXCore::GuestToHostMap::ReusableBlockPeekKind::ReadyToTake);
+    CHECK(InlineEmptyPeek.BlockBegin == InlineEmptyBegin);
+
+    constexpr uint64_t NewerGenBegin = 0x9900'0000ULL;
+    CHECK_FALSE(Map.IsBlockPresent(InlineValidRIP, InlineValidRIP, NewerGenBegin, RLk));
+    CHECK(Map.IsBlockPresent(InlineValidRIP, InlineValidRIP, InlineValidBegin, RLk));
+    CHECK(Map.IsBlockPresent(InlineValidRIP, InlineValidRIP, 0, RLk));
+    CHECK(Map.IsBlockPresent(InlineEmptySpansRIP, InlineEmptySpansRIP, NewerGenBegin, RLk));
+    CHECK(Map.IsBlockPresent(StaticRIP, StaticRIP, NewerGenBegin, RLk));
+  }
+
+  // Live-byte validation outside LookupCache locks: unchanged matches (reusable), changed fails (no stale reuse).
+  CHECK(FEXCore::GuestToHostMap::MatchesLiveGuestBytes(InlineValidPeek.UnitEntryRIP, InlineValidPeek.View(), true));
+  InlineBytes[1] = 0x99;
+  CHECK_FALSE(FEXCore::GuestToHostMap::MatchesLiveGuestBytes(InlineValidPeek.UnitEntryRIP, InlineValidPeek.View(), true));
+  InlineBytes[1] = 0x11;
+  CHECK(FEXCore::GuestToHostMap::MatchesLiveGuestBytes(InlineValidPeek.UnitEntryRIP, InlineValidPeek.View(), true));
+
+  {
+    auto WLk = Map.AcquireWriteLock();
+    // ExpectedBlockBegin mismatch refuses to take and leaves the block in ReuseBlockList.
+    CHECK_FALSE(Map.TakeReusableBlock(InlineValidRIP, WLk, 0xDEAD'BEEFULL).has_value());
+    auto Taken = Map.TakeReusableBlock(InlineValidRIP, WLk, InlineValidBegin);
+    REQUIRE(Taken.has_value());
+    CHECK(Taken->Begin == InlineValidBegin);
+    CHECK(Taken->Origin == FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
+
+    // Span-less InlineSMC retired block remains reusable via TakeReusableBlock.
+    auto TakenEmpty = Map.TakeReusableBlock(InlineEmptySpansRIP, WLk, InlineEmptyBegin);
+    REQUIRE(TakenEmpty.has_value());
+    CHECK(TakenEmpty->Begin == InlineEmptyBegin);
+    CHECK(TakenEmpty->Origin == FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
+  }
+}
+
+TEST_CASE("GuestToHostMap - TryInvalidateSingleInlineSMCLocked enforces guards, parks variants, and tracks DroppedCodePages") {
+  FEXCore::GuestToHostMap Map;
+
+  constexpr uint64_t Page1 = 0x5400'0000ULL;
+  constexpr uint64_t Page2 = 0x5400'1000ULL;
+  constexpr uint64_t RIPA = Page1 + 0x40;
+  constexpr uint64_t RIPB = Page1 + 0x80;
+  constexpr uint64_t RIPFail = Page1 + 0x44;
+  constexpr uint64_t BeginA = 0x9200'0000ULL;
+  constexpr uint64_t BeginB = 0x9200'0100ULL;
+  constexpr uint64_t BeginFail = 0x9200'0200ULL;
+
+  const auto InstallSingleInline = [&](uint64_t RIP, uint64_t Page, uint64_t Begin, uint32_t CRC) {
+    auto WLk = Map.AcquireWriteLock();
+    const std::array<uint64_t, 1> Entries {RIP};
+    const std::array<uint64_t, 1> Pages {Page};
+    Map.AddBlockExecutableRange(Entries, Page, 0x1000, WLk);
+    Map.AddBlockMapping(RIP, Pages, reinterpret_cast<void*>(Begin), WLk, Begin);
+    fextl::vector<FEXCore::GuestToHostMap::ValidateSpan> Spans {{0, 4, CRC}};
+    Map.AddBlockRecord(Begin, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIP, std::move(Spans));
+  };
+
+  InstallSingleInline(RIPA, Page1, BeginA, 0x1111);
+  InstallSingleInline(RIPB, Page1, BeginB, 0x2222);
+  InstallSingleInline(RIPFail, Page1, BeginFail, 0x3333);
+
+  // 1) FailingRIP != EntryRIP on the same page drops only BeginA, preserves sibling RIPB and separate RIPFail block,
+  //    parks BeginA in SMCVariants, and bumps SMCMutationCounts.
+  uintptr_t LiveFailing = 0;
+  fextl::vector<void*> DeferredFlushes;
+  {
+    auto WLk = Map.AcquireWriteLock();
+    const auto Res = Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPFail, BeginA, WLk, LiveFailing, &DeferredFlushes);
+    CHECK(Res == FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::Invalidated);
+    CHECK(LiveFailing == BeginFail);
+    CHECK_FALSE(Map.BlockList.contains(RIPA));
+    CHECK_FALSE(Map.Blocks.contains(BeginA));
+    CHECK(Map.BlockList.contains(RIPB));
+    CHECK(Map.BlockList.contains(RIPFail));
+    CHECK(Map.TotalSMCVariants == 1);
+    REQUIRE(Map.SMCMutationCounts.contains(RIPA));
+    CHECK(Map.SMCMutationCounts.at(RIPA) == 1);
+    // Always record Page1 in DroppedCodePages even while siblings remain, so a subsequent
+    // exclusive InvalidateBlock of those siblings cannot empty CodePages[Page1] and lose the drop record.
+    CHECK(Map.DroppedCodePages.contains(Page1 >> 12));
+
+    // 2) Repeating for the already-invalidated BeginA returns AlreadyGone (even after a newer replacement is installed).
+    const auto Res2 = Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, BeginA, WLk, LiveFailing, &DeferredFlushes);
+    CHECK(Res2 == FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::AlreadyGone);
+  }
+
+  // 3) Invalidating the remaining blocks on Page1 empties CodePages[Page1] and records Page1 in DroppedCodePages
+  //    so a subsequent InvalidateRange(Page1) still reports HadEntries == true.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPB, RIPB, BeginB, WLk, LiveFailing) ==
+          FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::Invalidated);
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPFail, RIPFail, BeginFail, WLk, LiveFailing) ==
+          FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::Invalidated);
+    CHECK_FALSE(Map.CodePages.contains(Page1 >> 12));
+    CHECK(Map.DroppedCodePages.contains(Page1 >> 12));
+  }
+  CHECK(Map.InvalidateRange(Page1, 0x1000));
+  CHECK_FALSE(Map.InvalidateRange(Page1, 0x1000));
+
+  // 4) Guards: non-InlineSMC, multi-page, multi-entry, and cross-page FailingRIP must return NeedsExclusive untouched.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    // Non-InlineSMC block
+    const std::array<uint64_t, 1> Entries {RIPA};
+    const std::array<uint64_t, 1> Pages {Page1};
+    Map.AddBlockExecutableRange(Entries, Page1, 0x1000, WLk);
+    Map.AddBlockMapping(RIPA, Pages, reinterpret_cast<void*>(0x9300'0000ULL), WLk, 0x9300'0000ULL);
+    Map.AddBlockRecord(0x9300'0000ULL, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::New);
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, 0x9300'0000ULL, WLk, LiveFailing) ==
+          FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::NeedsExclusive);
+    CHECK(Map.BlockList.contains(RIPA));
+    Map.Erase(RIPA, WLk);
+    Map.Blocks.erase(0x9300'0000ULL);
+
+    // Multi-page InlineSMC block
+    const std::array<uint64_t, 2> MultiPages {Page1, Page2};
+    Map.AddBlockExecutableRange(Entries, Page1, 0x1000, WLk);
+    Map.AddBlockExecutableRange(Entries, Page2, 0x1000, WLk);
+    Map.AddBlockMapping(RIPA, MultiPages, reinterpret_cast<void*>(0x9300'0100ULL), WLk, 0x9300'0100ULL);
+    Map.AddBlockRecord(0x9300'0100ULL, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIPA);
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, 0x9300'0100ULL, WLk, LiveFailing) ==
+          FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::NeedsExclusive);
+    CHECK(Map.BlockList.contains(RIPA));
+    Map.Erase(RIPA, WLk);
+    Map.Blocks.erase(0x9300'0100ULL);
+
+    // Single-page InlineSMC with FailingRIP on a different page
+    Map.AddBlockMapping(RIPA, Pages, reinterpret_cast<void*>(0x9300'0200ULL), WLk, 0x9300'0200ULL);
+    Map.AddBlockRecord(0x9300'0200ULL, 0x40, Entries, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIPA);
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, Page2 + 0x10, 0x9300'0200ULL, WLk, LiveFailing) ==
+          FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::NeedsExclusive);
+    CHECK(Map.BlockList.contains(RIPA));
+  }
+}
+
+TEST_CASE("LookupCache - mixed single-entry and multi-entry InlineSMC page preserves DroppedCodePages across exclusive InvalidateBlock") {
+  FEXCore::Config::Shutdown();
+  FEXCore::Config::Initialize();
+  FEXCore::Config::Load();
+  auto CTX = FEXCore::Context::Context::CreateNewContext(FEXCore::HostFeatures {});
+  OvercommitHandler Handler;
+  CTX->SetSyscallHandler(&Handler);
+
+  FEXCore::GuestToHostMap Map;
+  auto CacheT1 = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+  auto CacheT2 = std::make_unique<FEXCore::LookupCache>(static_cast<FEXCore::Context::ContextImpl*>(CTX.get()));
+  CacheT1->Shared = &Map;
+  CacheT2->Shared = &Map;
+
+  constexpr uint64_t PageP = 0x5500'0000ULL;
+  constexpr uint64_t RIPA = PageP + 0x40;
+  constexpr uint64_t RIPB1 = PageP + 0x80;
+  constexpr uint64_t RIPB2 = PageP + 0xA0;
+  constexpr uint64_t BeginA = 0x9400'0000ULL;
+  constexpr uint64_t BeginB = 0x9400'0100ULL;
+  const std::array<uint64_t, 1> Pages {PageP};
+
+  // Step 1: Page P holds unit A (1-entry InlineSMC, cached on T1 and T2) and unit B (2-entry InlineSMC on Page P).
+  {
+    auto WLk = Map.AcquireWriteLock();
+    const std::array<uint64_t, 1> EntriesA {RIPA};
+    Map.AddBlockExecutableRange(EntriesA, PageP, 0x1000, WLk);
+    Map.AddBlockMapping(RIPA, Pages, reinterpret_cast<void*>(BeginA), WLk, BeginA);
+    fextl::vector<FEXCore::GuestToHostMap::ValidateSpan> SpansA {{0, 6, 0x1234'5678U}};
+    Map.AddBlockRecord(BeginA, 0x40, EntriesA, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIPA, std::move(SpansA));
+
+    const std::array<uint64_t, 2> EntriesB {RIPB1, RIPB2};
+    Map.AddBlockExecutableRange(EntriesB, PageP, 0x1000, WLk);
+    Map.AddBlockMapping(RIPB1, Pages, reinterpret_cast<void*>(BeginB), WLk, BeginB);
+    Map.AddBlockMapping(RIPB2, Pages, reinterpret_cast<void*>(BeginB + 0x20), WLk, BeginB);
+    Map.AddBlockRecord(BeginB, 0x60, EntriesB, WLk, FEXCore::GuestToHostMap::BlockOrigin::InlineSMC, RIPB1);
+
+    CacheT1->CacheBlockMappingNoLock(RIPA, Pages, BeginA, true);
+    CacheT2->CacheBlockMappingNoLock(RIPA, Pages, BeginA, true);
+    CacheT1->CacheBlockMappingNoLock(RIPB1, Pages, BeginB, true);
+    CacheT1->CacheBlockMappingNoLock(RIPB2, Pages, BeginB + 0x20, true);
+    CacheT2->CacheBlockMappingNoLock(RIPB1, Pages, BeginB, true);
+    CacheT2->CacheBlockMappingNoLock(RIPB2, Pages, BeginB + 0x20, true);
+  }
+  CHECK(L1Contains(*CacheT1, RIPA, BeginA));
+  CHECK(L1Contains(*CacheT2, RIPA, BeginA));
+  CHECK_FALSE(Map.DroppedCodePages.contains(PageP >> 12));
+
+  // Step 2: Unit A mutates -> T1 drops A via shared path (cleans only T1; B stays in CodePages[P],
+  //         so PageP must still be recorded in DroppedCodePages right away).
+  uintptr_t LiveFailing = 0;
+  {
+    auto WLk = Map.AcquireWriteLock();
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPA, RIPA, BeginA, WLk, LiveFailing) ==
+          FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::Invalidated);
+    CHECK(Map.CodePages.contains(PageP >> 12));
+    CHECK(Map.DroppedCodePages.contains(PageP >> 12));
+  }
+  CacheT1->DropStaleCacheEntry(RIPA, 0);
+  CHECK_FALSE(L1Contains(*CacheT1, RIPA));
+  CHECK(L1Contains(*CacheT2, RIPA, BeginA));
+
+  // Step 3: Unit B mutates -> B has 2 entries so it rejects the shared fast path and uses exclusive
+  //         InvalidateBlock, emptying CodePages[P] and cleaning only B's entries on T1 & T2.
+  {
+    auto WLk = Map.AcquireWriteLock();
+    CHECK(Map.TryInvalidateSingleInlineSMCLocked(RIPB1, RIPB1, BeginB, WLk, LiveFailing) ==
+          FEXCore::GuestToHostMap::SingleInlineSMCInvalidateResult::NeedsExclusive);
+  }
+  fextl::vector<uint64_t> DroppedEntries;
+  fextl::vector<uint64_t> DroppedPages;
+  CHECK(Map.InvalidateBlock(RIPB1, RIPB1, DroppedEntries, DroppedPages, BeginB));
+  CHECK(CacheT1->InvalidateCacheEntries(DroppedEntries, DroppedPages));
+  CHECK(CacheT2->InvalidateCacheEntries(DroppedEntries, DroppedPages));
+  CHECK_FALSE(Map.CodePages.contains(PageP >> 12));
+  CHECK(Map.DroppedCodePages.contains(PageP >> 12));
+  // T2 still retains stale A in L1/L2 because Step 2 skipped T2 and Step 3 only dropped B's entries.
+  CHECK(L1Contains(*CacheT2, RIPA, BeginA));
+  CHECK_FALSE(L1Contains(*CacheT2, RIPB1));
+  CHECK_FALSE(L1Contains(*CacheT2, RIPB2));
+
+  // Step 4: Page P is protected or unmapped -> InvalidateRange(P) must return true via DroppedCodePages,
+  //         triggering per-thread cache range invalidation that clears T2's stale L1/L2 entry for A.
+  const bool HadEntries = Map.InvalidateRange(PageP, 0x1000);
+  CHECK(HadEntries);
+  if (HadEntries) {
+    (void)CacheT1->InvalidateCacheRange(PageP, 0x1000);
+    CHECK(CacheT2->InvalidateCacheRange(PageP, 0x1000));
+  }
+  CHECK_FALSE(L1Contains(*CacheT2, RIPA));
+  CHECK_FALSE(Map.DroppedCodePages.contains(PageP >> 12));
+  CHECK_FALSE(Map.InvalidateRange(PageP, 0x1000));
+
+  CacheT1.reset();
+  CacheT2.reset();
+  CTX.reset();
+  FEXCore::Config::Shutdown();
+}

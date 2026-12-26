@@ -315,6 +315,16 @@ struct GuestToHostMap {
                                            uint64_t& OutHostCode, uint64_t& OutCodePage,
                                            fextl::vector<void*>* DeferredICacheFlushes = nullptr);
 
+  enum class SingleInlineSMCInvalidateResult : uint8_t {
+    Invalidated,
+    AlreadyGone,
+    NeedsExclusive,
+  };
+
+  SingleInlineSMCInvalidateResult TryInvalidateSingleInlineSMCLocked(uint64_t EntryRIP, uint64_t FailingRIP, uint64_t HostBlockBegin,
+                                                                     const LookupCacheWriteLockToken& lk, uintptr_t& OutLiveFailingHostCode,
+                                                                     fextl::vector<void*>* DeferredICacheFlushes = nullptr);
+
   fextl::robin_map<uint64_t, BlockEntry> BlockList;
 
   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
@@ -750,6 +760,11 @@ struct GuestToHostMap {
     }
   }
 
+  static bool HasValidatableInlineSMCSpans(const BlockRecord& Record) {
+    return Record.Origin == BlockOrigin::InlineSMC && Record.UnitEntryRIP != 0 && !Record.ValidateSpans.empty() &&
+           Record.ValidateSpans.size() <= MAX_SMC_VARIANT_SPANS;
+  }
+
   // Returns true if HostBlockBegin (or a matching/untracked live or reusable entry for EntryRIP / FailingRIP)
   // is still present in this generation's tables and requires exclusive InvalidateBlock().
   bool IsBlockPresent(uint64_t EntryRIP, uint64_t FailingRIP, uint64_t HostBlockBegin, const LookupCacheReadLockToken&) const {
@@ -773,9 +788,27 @@ struct GuestToHostMap {
       return true;
     }
 
-    if (!ReuseBlockList.empty() &&
-        (ReuseBlockList.contains(EntryRIP) || (FailingRIP != EntryRIP && ReuseBlockList.contains(FailingRIP)))) {
-      return true;
+    if (!ReuseBlockList.empty()) {
+      auto ReuseMatches = [&](uint64_t TargetRIP) {
+        auto It = ReuseBlockList.find(TargetRIP);
+        if (It == ReuseBlockList.end()) {
+          return false;
+        }
+        const uint64_t BlockBegin = It->second.BlockBegin;
+        if (HostBlockBegin == 0 || BlockBegin == 0 || BlockBegin == HostBlockBegin) {
+          return true;
+        }
+        // Retired InlineSMC blocks with validatable spans are checked against live guest bytes
+        // before reuse in ReuseRetiredBlock(), so an older generation's block with a different
+        // HostBlockBegin cannot resurrect stale code after a newer generation's block mutates.
+        // Span-less InlineSMC blocks (e.g. multi-block units or SMCChecks=full) are reused
+        // without pre-validation, so keep them visible here to be cleaned by InvalidateBlock().
+        auto RecIt = ReuseBlocks.find(BlockBegin);
+        return RecIt == ReuseBlocks.end() || !HasValidatableInlineSMCSpans(RecIt->second);
+      };
+      if (ReuseMatches(EntryRIP) || (FailingRIP != EntryRIP && ReuseMatches(FailingRIP))) {
+        return true;
+      }
     }
 
     return false;
@@ -795,13 +828,66 @@ struct GuestToHostMap {
                                                 HasLiveSMCCandidate});
   }
 
+  enum class ReusableBlockPeekKind : uint8_t {
+    Absent,
+    ReadyToTake,
+    ValidateInlineSMC,
+  };
+
+  struct ReusableBlockPeek {
+    ReusableBlockPeekKind Kind {ReusableBlockPeekKind::Absent};
+    uint64_t BlockBegin {};
+    uint64_t UnitEntryRIP {};
+    std::array<ValidateSpan, MAX_SMC_VARIANT_SPANS> Spans {};
+    uint8_t SpanCount {};
+
+    std::span<const ValidateSpan> View() const {
+      return {Spans.data(), SpanCount};
+    }
+  };
+
+  // Peeks whether Address has a reusable retired block under ReadLock so misses and stale
+  // spanned InlineSMC blocks avoid taking ReuseSource's WriteLock or allocating in the new
+  // CodeBuffer. Span-less InlineSMC units (e.g. multi-block functions or SMCChecks=full) return
+  // ReadyToTake and rely on their own inline ValidateCode on execution.
+  ReusableBlockPeek PeekReusableBlock(uint64_t Address, const LookupCacheReadLockToken&) const {
+    if (ReuseBlocksLinked && !LinkedExits) {
+      return {};
+    }
+    auto It = ReuseBlockList.find(Address);
+    if (It == ReuseBlockList.end() || It->second.Counted || !It->second.BlockBegin) {
+      return {};
+    }
+    auto Record = ReuseBlocks.find(It->second.BlockBegin);
+    if (Record == ReuseBlocks.end()) {
+      return {};
+    }
+    if (!HasValidatableInlineSMCSpans(Record->second)) {
+      return {
+        .Kind = ReusableBlockPeekKind::ReadyToTake,
+        .BlockBegin = It->second.BlockBegin,
+      };
+    }
+    ReusableBlockPeek Peek {
+      .Kind = ReusableBlockPeekKind::ValidateInlineSMC,
+      .BlockBegin = It->second.BlockBegin,
+      .UnitEntryRIP = Record->second.UnitEntryRIP,
+      .SpanCount = static_cast<uint8_t>(Record->second.ValidateSpans.size()),
+    };
+    std::copy(Record->second.ValidateSpans.begin(), Record->second.ValidateSpans.end(), Peek.Spans.begin());
+    return Peek;
+  }
+
   // Removes the retired block containing the entry point Address from the reuse tables and returns it, if it is still valid.
-  std::optional<ReusableBlock> TakeReusableBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
+  std::optional<ReusableBlock> TakeReusableBlock(uint64_t Address, const LookupCacheWriteLockToken&, uint64_t ExpectedBlockBegin = 0) {
     if (ReuseBlocksLinked && !LinkedExits) {
       return std::nullopt;
     }
     auto It = ReuseBlockList.find(Address);
     if (It == ReuseBlockList.end() || It->second.Counted || !It->second.BlockBegin) {
+      return std::nullopt;
+    }
+    if (ExpectedBlockBegin != 0 && It->second.BlockBegin != ExpectedBlockBegin) {
       return std::nullopt;
     }
     auto Record = ReuseBlocks.find(It->second.BlockBegin);

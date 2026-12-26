@@ -644,6 +644,98 @@ bool GuestToHostMap::TryActivateSpecificSMCVariantLocked(uint64_t EntryRIP, uint
   return true;
 }
 
+GuestToHostMap::SingleInlineSMCInvalidateResult GuestToHostMap::TryInvalidateSingleInlineSMCLocked(
+  uint64_t EntryRIP, uint64_t FailingRIP, uint64_t HostBlockBegin, const LookupCacheWriteLockToken& lk, uintptr_t& OutLiveFailingHostCode,
+  fextl::vector<void*>* DeferredICacheFlushes) {
+  OutLiveFailingHostCode = 0;
+  if (HostBlockBegin == 0 || ReuseBlocksLinked || !ReuseBlockList.empty() || !ReuseBlocks.empty()) {
+    return SingleInlineSMCInvalidateResult::NeedsExclusive;
+  }
+
+  auto ActiveIt = BlockList.find(EntryRIP);
+  if (ActiveIt == BlockList.end() || ActiveIt->second.BlockBegin != HostBlockBegin) {
+    if (Blocks.contains(HostBlockBegin)) {
+      return SingleInlineSMCInvalidateResult::NeedsExclusive;
+    }
+    if (ActiveIt != BlockList.end() && ActiveIt->second.BlockBegin == 0) {
+      return SingleInlineSMCInvalidateResult::NeedsExclusive;
+    }
+    if (FailingRIP != EntryRIP) {
+      if (auto FailIt = BlockList.find(FailingRIP);
+          FailIt != BlockList.end() && (FailIt->second.BlockBegin == 0 || FailIt->second.BlockBegin == HostBlockBegin)) {
+        return SingleInlineSMCInvalidateResult::NeedsExclusive;
+      }
+    }
+    return SingleInlineSMCInvalidateResult::AlreadyGone;
+  }
+  if (ActiveIt->second.Counted) {
+    return SingleInlineSMCInvalidateResult::NeedsExclusive;
+  }
+
+  auto OldRecIt = Blocks.find(HostBlockBegin);
+  if (OldRecIt == Blocks.end() || OldRecIt->second.Origin != BlockOrigin::InlineSMC || OldRecIt->second.Entries.size() != 1 ||
+      OldRecIt->second.Entries[0] != EntryRIP) {
+    return SingleInlineSMCInvalidateResult::NeedsExclusive;
+  }
+
+  const auto OldPages = ActiveIt->second.CodePages();
+  if (OldPages.size() != 1) {
+    return SingleInlineSMCInvalidateResult::NeedsExclusive;
+  }
+  const uint64_t OldCodePage = OldPages[0] & FEXCore::Utils::FEX_PAGE_MASK;
+  if (OldCodePage != (EntryRIP & FEXCore::Utils::FEX_PAGE_MASK) || (FailingRIP & FEXCore::Utils::FEX_PAGE_MASK) != OldCodePage) {
+    return SingleInlineSMCInvalidateResult::NeedsExclusive;
+  }
+
+  // Never mutate CarriedStorage under shared CodeInvalidationMutex.
+  if (CarriedStorage && CarriedStorage->Entries.contains(EntryRIP)) {
+    return SingleInlineSMCInvalidateResult::NeedsExclusive;
+  }
+
+  if (FailingRIP != EntryRIP) {
+    if (auto FailIt = BlockList.find(FailingRIP); FailIt != BlockList.end()) {
+      if (FailIt->second.BlockBegin == 0 || FailIt->second.BlockBegin == HostBlockBegin) {
+        return SingleInlineSMCInvalidateResult::NeedsExclusive;
+      }
+      OutLiveFailingHostCode = FailIt->second.HostCode;
+    }
+  }
+
+  const uint64_t OldHostCode = ActiveIt->second.HostCode;
+  const uint64_t MutatedRIP = OldRecIt->second.UnitEntryRIP ? OldRecIt->second.UnitEntryRIP : EntryRIP;
+  if (!OldRecIt->second.ValidateSpans.empty() && OldRecIt->second.UnitEntryRIP == EntryRIP) {
+    ParkSMCVariantLocked(HostBlockBegin, OldRecIt->second, OldHostCode, OldCodePage, lk);
+  }
+  RecordSMCMutationLocked(MutatedRIP, lk);
+
+  Blocks.erase(OldRecIt);
+  Erase(EntryRIP, lk, false, DeferredICacheFlushes);
+
+  const uint64_t PageIdx = OldCodePage >> 12;
+  if (auto PageIt = CodePages.find(PageIdx); PageIt != CodePages.end()) {
+    auto& Vec = PageIt->second;
+    for (size_t i = 0; i < Vec.size();) {
+      if (Vec[i] == EntryRIP) {
+        Vec[i] = Vec.back();
+        Vec.pop_back();
+      } else {
+        ++i;
+      }
+    }
+    if (Vec.empty()) {
+      CodePages.erase(PageIt);
+    }
+  }
+  // Other threads may still retain EntryRIP in their local L1/L2 or CallRetStack because this
+  // path does not walk all threads under exclusive CodeInvalidationMutex. Always record PageIdx
+  // in DroppedCodePages (even while sibling units remain in CodePages[PageIdx]), so a subsequent
+  // exclusive InvalidateBlock of those siblings cannot empty CodePages[PageIdx] and lose the drop
+  // record before a later InvalidateRange (e.g. protection change or unmap).
+  DroppedCodePages.emplace(PageIdx);
+
+  return SingleInlineSMCInvalidateResult::Invalidated;
+}
+
 GuestToHostMap::RetiredTables GuestToHostMap::Retire(const LookupCacheWriteLockToken& lk) {
   {
     std::lock_guard LinksLk(BlockLinksLock);

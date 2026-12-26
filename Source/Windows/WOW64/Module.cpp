@@ -815,6 +815,9 @@ public:
 
   void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
                                 uint64_t HostBlockBegin = 0) override {
+    if (Thread && HostBlockBegin != 0 && CTX->TryInvalidateInlineSMCBlockLocal(Thread, EntryRIP, FailingRIP, HostBlockBegin)) {
+      return;
+    }
     std::scoped_lock Lock(ThreadCreationMutex);
     InvalidationTracker->InvalidateBlock(Thread, EntryRIP, FailingRIP, HostBlockBegin);
   }

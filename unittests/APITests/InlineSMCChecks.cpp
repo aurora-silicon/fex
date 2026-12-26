@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
+#include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/LookupCache.h"
@@ -22,10 +23,13 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <latch>
 #include <optional>
 #include <pthread.h>
+#include <shared_mutex>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1274,5 +1278,208 @@ TEST_CASE("InlineSMCChecks - SMCVariants reuses 4 toggling opcode states with ze
   FEXCore::GuestToHostMap::SurvivorSearch Search {*Env.Thread->LookupCache->Shared, 0x10000};
   Search.Run([](auto&& Step) { return Step(); });
   CHECK(Search.NumFound() == 0);
+}
+
+TEST_CASE("InlineSMCChecks - ReuseRetiredBlock validates retired InlineSMC live bytes and skips mutated blocks") {
+  LiveSMCExecEnv Env;
+  constexpr size_t OffA = 0x100;
+  constexpr size_t OffB = 0x140;
+  constexpr size_t OffC = 0x180;
+
+  // Two distinct single-entry InlineSMC functions (recorded ValidateSpans): mov eax, imm32; ret
+  Env.WriteBytes(OffA, {0xB8, 0x11, 0x00, 0x00, 0x00, 0xC3});
+  Env.WriteBytes(OffB, {0xB8, 0x22, 0x00, 0x00, 0x00, 0xC3});
+  // Multi-block InlineSMC function (empty ValidateSpans): test edi, edi; jz +6; mov eax, 0x33; ret; mov eax, 0x44; ret
+  Env.WriteBytes(OffC, {0x85, 0xFF, 0x74, 0x06, 0xB8, 0x33, 0x00, 0x00, 0x00, 0xC3, 0xB8, 0x44, 0x00, 0x00, 0x00, 0xC3});
+
+  Env.RunAt(OffA);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x11);
+  Env.RunAt(OffB);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x22);
+  Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 1;
+  Env.RunAt(OffC);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x33);
+
+  // Confirm OffC compiled as a span-less multi-block InlineSMC unit while OffA/OffB recorded spans.
+  {
+    auto* Shared = Env.Thread->LookupCache->Shared;
+    auto RLk = Shared->AcquireReadLock();
+    const auto* EntryC = Shared->FindBlock(Env.RIP(OffC), RLk);
+    REQUIRE(EntryC != nullptr);
+    auto RecC = Shared->Blocks.find(EntryC->BlockBegin);
+    REQUIRE(RecC != Shared->Blocks.end());
+    CHECK(RecC->second.Origin == FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
+    CHECK(RecC->second.ValidateSpans.empty());
+  }
+
+  // Retire generation 1 into ReuseSource and move Thread onto the fresh generation 2 buffer.
+  const auto OldBuffer = Env.Impl()->GetLatest();
+  (void)Env.Impl()->StartLargerCodeBuffer(OldBuffer);
+  Env.Impl()->RetireOldCodeBuffers();
+  REQUIRE(Env.Impl()->GetLatest() != OldBuffer);
+  {
+    std::shared_lock lk(Env.CTX->GetCodeInvalidationMutex());
+    Env.Thread->CPUBackend->UpdateCodeBuffer();
+  }
+  const auto SigCfg = Env.Impl()->Dispatcher->MakeSignalDelegatorConfig();
+  Env.Thread->LookupCache->AddBlockMapping(Env.Thread, LiveSMCExecEnv::SentinelStopRIP, {},
+                                           reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+  REQUIRE(Env.Find(Env.RIP(OffA)) == 0);
+  REQUIRE(Env.Find(Env.RIP(OffB)) == 0);
+  REQUIRE(Env.Find(Env.RIP(OffC)) == 0);
+
+  // Mutate OffA before reuse; leave OffB (spanned) and OffC (span-less multi-block) untouched.
+  Env.WriteU32(OffA + 1, 0x99U);
+
+  {
+    std::shared_lock lk(Env.CTX->GetCodeInvalidationMutex());
+    // Stale retired InlineSMC block at OffA must NOT be copied into the new CodeBuffer.
+    CHECK(Env.Impl()->ReuseRetiredBlock(Env.Thread, Env.RIP(OffA)) == 0);
+    // Unmodified spanned retired InlineSMC block at OffB MUST still be reused cleanly.
+    const uintptr_t ReusedB = Env.Impl()->ReuseRetiredBlock(Env.Thread, Env.RIP(OffB));
+    CHECK(ReusedB != 0);
+    // Unmodified span-less multi-block retired InlineSMC unit at OffC MUST also be reused cleanly.
+    const uintptr_t ReusedC = Env.Impl()->ReuseRetiredBlock(Env.Thread, Env.RIP(OffC));
+    CHECK(ReusedC != 0);
+  }
+
+  CHECK(Env.Find(Env.RIP(OffA)) == 0);
+  CHECK(Env.Find(Env.RIP(OffB)) != 0);
+  CHECK(Env.Find(Env.RIP(OffC)) != 0);
+  {
+    auto* Shared = Env.Thread->LookupCache->Shared;
+    auto RLk = Shared->AcquireReadLock();
+    const auto* EntryB = Shared->FindBlock(Env.RIP(OffB), RLk);
+    REQUIRE(EntryB != nullptr);
+    CHECK(EntryB->Used == 0);
+    auto RecB = Shared->Blocks.find(EntryB->BlockBegin);
+    REQUIRE(RecB != Shared->Blocks.end());
+    CHECK(RecB->second.Origin == FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
+
+    const auto* EntryC = Shared->FindBlock(Env.RIP(OffC), RLk);
+    REQUIRE(EntryC != nullptr);
+    CHECK(EntryC->Used == 0);
+    auto RecC = Shared->Blocks.find(EntryC->BlockBegin);
+    REQUIRE(RecC != Shared->Blocks.end());
+    CHECK(RecC->second.Origin == FEXCore::GuestToHostMap::BlockOrigin::InlineSMC);
+    CHECK(RecC->second.ValidateSpans.empty());
+  }
+
+  // Running OffA compiles the live bytes directly with ZERO wasted ValidateCode failure / invalidation;
+  // running OffB and OffC execute the reused retired blocks cleanly.
+  const size_t InvalsBefore = Env.SyscallHandler.BlockInvalidations;
+  Env.RunAt(OffA);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x99);
+  CHECK(Env.SyscallHandler.BlockInvalidations == InvalsBefore);
+
+  Env.RunAt(OffB);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x22);
+  CHECK(Env.SyscallHandler.BlockInvalidations == InvalsBefore);
+
+  Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 1;
+  Env.RunAt(OffC);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x33);
+  Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = 0;
+  Env.RunAt(OffC);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x44);
+  CHECK(Env.SyscallHandler.BlockInvalidations == InvalsBefore);
+}
+
+TEST_CASE("InlineSMCChecks - TryInvalidateInlineSMCBlockLocal runs under shared lock and sibling thread recovers cleanly") {
+  LiveSMCExecEnv Env;
+  constexpr size_t OffA = 0x100;
+  constexpr size_t OffB = 0x140;
+
+  // Create a second thread sharing the same Context and CodeBuffer to test concurrent L1/L2 recovery.
+  auto* Thread2 = Env.CTX->CreateThread();
+  auto* Frame2 = Thread2->CurrentFrame;
+  Frame2->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &Env.GDT[0];
+  Frame2->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &Env.GDT[0];
+  Frame2->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+  Frame2->State.cs_cached = Env.Thread->CurrentFrame->State.cs_cached;
+  void* CallRetStack2 = FEXCore::Allocator::mmap(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, PROT_READ | PROT_WRITE,
+                                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(CallRetStack2 != MAP_FAILED);
+  Thread2->CallRetStackBase = CallRetStack2;
+  const auto SigCfg = Env.Impl()->Dispatcher->MakeSignalDelegatorConfig();
+  Thread2->LookupCache->AddBlockMapping(Thread2, LiveSMCExecEnv::SentinelStopRIP, {},
+                                        reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+
+  auto RunOnThread = [&](FEXCore::Core::InternalThreadState* T, size_t Offset, uint64_t StackAddr) {
+    auto* F = T->CurrentFrame;
+    *reinterpret_cast<uint64_t*>(StackAddr) = LiveSMCExecEnv::SentinelStopRIP;
+    F->State.gregs[FEXCore::X86State::REG_RSP] = StackAddr;
+    F->State.callret_sp = reinterpret_cast<uint64_t>(T->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
+    F->State.rip = Env.RIP(Offset);
+    Env.CTX->ExecuteThread(T);
+  };
+
+  Env.WriteBytes(OffA, {0xB8, 0x31, 0x00, 0x00, 0x00, 0xC3});
+  Env.WriteBytes(OffB, {0xB8, 0x42, 0x00, 0x00, 0x00, 0xC3});
+
+  // Both Thread1 and Thread2 execute and cache HostA (and Thread1 caches sibling HostB on the same page).
+  Env.RunAt(OffA);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x31);
+  Env.RunAt(OffB);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x42);
+  RunOnThread(Thread2, OffA, Env.StackTop() - 0x400);
+  CHECK(Frame2->State.gregs[FEXCore::X86State::REG_RAX] == 0x31);
+
+  const uintptr_t HostA = Env.Find(Env.RIP(OffA));
+  const uintptr_t HostB = Env.Find(Env.RIP(OffB));
+  REQUIRE(HostA != 0);
+  REQUIRE(HostB != 0);
+  uint64_t BlockBeginA = 0;
+  {
+    auto RLk = Env.Thread->LookupCache->Shared->AcquireReadLock();
+    const auto* EntryA = Env.Thread->LookupCache->Shared->FindBlock(Env.RIP(OffA), RLk);
+    REQUIRE(EntryA != nullptr);
+    BlockBeginA = EntryA->BlockBegin;
+  }
+  REQUIRE(BlockBeginA != 0);
+
+  // Mutate OffA's guest bytes, then hold shared_lock(CodeInvalidationMutex) on a concurrent helper thread
+  // while invoking TryInvalidateInlineSMCBlockLocal on Thread1. Any attempt to take exclusive
+  // CodeInvalidationMutex would deadlock against the helper thread's held shared_lock.
+  Env.WriteU32(OffA + 1, 0x77U);
+
+  std::latch SharedHeld {1};
+  std::latch ReleaseShared {1};
+  std::thread SharedLockHolder([&]() {
+    std::shared_lock SharedLk(Env.CTX->GetCodeInvalidationMutex());
+    SharedHeld.count_down();
+    ReleaseShared.wait();
+  });
+  SharedHeld.wait();
+
+  const bool FastInvalidated = Env.CTX->TryInvalidateInlineSMCBlockLocal(Env.Thread, Env.RIP(OffA), Env.RIP(OffA), BlockBeginA);
+  ReleaseShared.count_down();
+  SharedLockHolder.join();
+
+  CHECK(FastInvalidated);
+  CHECK(Env.Find(Env.RIP(OffA)) == 0);
+  CHECK(Env.Thread->LookupCache->LookupL1(Env.RIP(OffA)) == 0);
+  CHECK(Env.Find(Env.RIP(OffB)) == HostB);
+  CHECK(Env.Thread->LookupCache->Shared->TotalSMCVariantsAtomic.load(std::memory_order_acquire) >= 1);
+
+  // Thread1 compiles and runs the mutated code at OffA.
+  const size_t InvalsBefore = Env.SyscallHandler.BlockInvalidations;
+  Env.RunAt(OffA);
+  CHECK(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x77);
+  const uintptr_t NewHostA = Env.Find(Env.RIP(OffA));
+  REQUIRE(NewHostA != 0);
+  CHECK(NewHostA != HostA);
+
+  // Thread2 still had stale HostA in its own L1/L2 cache; entering it triggers ValidateCode failure ->
+  // TryReuseLiveOrVariantSMC adopts NewHostA under shared_lock with ZERO exclusive BlockInvalidations!
+  CHECK(Thread2->LookupCache->LookupL1(Env.RIP(OffA)) == HostA);
+  RunOnThread(Thread2, OffA, Env.StackTop() - 0x400);
+  CHECK(Frame2->State.gregs[FEXCore::X86State::REG_RAX] == 0x77);
+  CHECK(Env.SyscallHandler.BlockInvalidations == InvalsBefore);
+  CHECK(Thread2->LookupCache->LookupL1(Env.RIP(OffA)) == NewHostA);
+
+  Thread2->CallRetStackBase = nullptr;
+  Env.CTX->DestroyThread(Thread2);
+  FEXCore::Allocator::munmap(CallRetStack2, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
 }
 #endif
