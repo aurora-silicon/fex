@@ -1,0 +1,250 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify LocalMemoryForwarding cross-class (GPR <-> FPR) forwarding on ARM64",
+    "while preserving x86-TSO/aliasing safety and leaving sub-vector FPR",
+    "extraction and narrow-pair-to-wide loads to hardware STLF."
+  ],
+  "Instructions": {
+    "64-bit GPR store to 64-bit FPR load": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "movsd xmm0, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "fmov d16, x4"
+      ]
+    },
+    "32-bit GPR store to 32-bit FPR load": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rsp + 0x20], eax",
+        "movss xmm0, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str w4, [x8, #32]",
+        "fmov s16, w4"
+      ]
+    },
+    "64-bit GPR store to 32-bit FPR load at +0": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "movss xmm0, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "fmov s16, w4"
+      ]
+    },
+    "64-bit GPR store to 32-bit FPR load at +4": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "movss xmm0, [rsp + 0x24]"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "lsr x20, x4, #32",
+        "fmov s16, w20"
+      ]
+    },
+    "zero GPR store to 64-bit FPR load": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov qword [rsp + 0x20], 0",
+        "movsd xmm0, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str xzr, [x8, #32]",
+        "movi v16.2d, #0x0"
+      ]
+    },
+    "128-bit FPR store to 64-bit GPR load at +0": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movups [rsp + 0x20], xmm0",
+        "mov rax, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str q16, [x8, #32]",
+        "mov x4, v16.d[0]"
+      ]
+    },
+    "128-bit FPR store to 64-bit GPR load at +8": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movups [rsp + 0x20], xmm0",
+        "mov rax, [rsp + 0x28]"
+      ],
+      "ExpectedArm64ASM": [
+        "str q16, [x8, #32]",
+        "mov x4, v16.d[1]"
+      ]
+    },
+    "128-bit FPR store to 32-bit GPR load at +4": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movups [rsp + 0x20], xmm0",
+        "mov eax, [rsp + 0x24]"
+      ],
+      "ExpectedArm64ASM": [
+        "str q16, [x8, #32]",
+        "mov w4, v16.s[1]"
+      ]
+    },
+    "128-bit FPR store to 32-bit signed GPR load at +4": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movups [rsp + 0x20], xmm0",
+        "movsxd rax, dword [rsp + 0x24]"
+      ],
+      "ExpectedArm64ASM": [
+        "str q16, [x8, #32]",
+        "mov w20, v16.s[1]",
+        "sxtw x4, w20"
+      ]
+    },
+    "64-bit FPR store to 64-bit GPR load": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movsd [rsp + 0x20], xmm0",
+        "mov rax, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str d16, [x8, #32]",
+        "mov x4, v16.d[0]"
+      ]
+    },
+    "cross-block 64-bit GPR store to 64-bit FPR load": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov [rdi + 0x20], r14",
+        "test rcx, rcx",
+        "jz .done",
+        "movsd xmm0, [rdi + 0x20]",
+        ".done:",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "str x19, [x11, #32]",
+        "subs x26, x7, #0x0 (0)",
+        "b.eq #+0x8",
+        "fmov d16, x19",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "cross-block 128-bit FPR store to 64-bit GPR load": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "movups [rdi + 0x20], xmm0",
+        "test rcx, rcx",
+        "jz .done",
+        "mov rax, [rdi + 0x28]",
+        ".done:",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "str q16, [x11, #32]",
+        "subs x26, x7, #0x0 (0)",
+        "b.eq #+0x8",
+        "mov x4, v16.d[1]",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "partial overwrite blocks cross-class forwarding": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "mov byte [rsp + 0x21], 1",
+        "movsd xmm0, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "mov w20, #0x1",
+        "strb w20, [x8, #33]",
+        "ldr d16, [x8, #32]"
+      ]
+    },
+    "intervening load blocks cross-class forwarding under TSO": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "mov rbx, [rdi + 0x10]",
+        "movsd xmm0, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "ldr x6, [x11, #16]",
+        "ldr d16, [x8, #32]"
+      ]
+    },
+    "non-zero sub-vector FPR load stays memory load": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movups [rsp + 0x20], xmm0",
+        "movss xmm1, [rsp + 0x24]"
+      ],
+      "ExpectedArm64ASM": [
+        "str q16, [x8, #32]",
+        "ldr s17, [x8, #36]"
+      ]
+    },
+    "narrow-pair 2x32b GPR to 64b GPR stays memory load": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rsp + 0x20], eax",
+        "mov [rsp + 0x24], edx",
+        "mov rbx, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "stp w4, w5, [x8, #32]",
+        "ldr x6, [x8, #32]"
+      ]
+    },
+    "narrow-pair 2x64b FPR to 128b FPR stays memory load": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "movsd [rsp + 0x20], xmm0",
+        "movsd [rsp + 0x28], xmm1",
+        "movups xmm2, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "stp d16, d17, [x8, #32]",
+        "ldr q18, [x8, #32]"
+      ]
+    }
+  }
+}
