@@ -74,6 +74,7 @@ set(TESTS
   Wow64ExceptionDispatch
   WritePriorityMutex
   X87CompareOpt
+  X87F80FastHandlers
   X87Math)
 
 list(APPEND LIBS Common FEXCore FEXCore_Base JemallocLibs)
@@ -216,6 +217,7 @@ target_include_directories(WinSyncPrimitives PRIVATE "${CMAKE_SOURCE_DIR}/Source
 target_include_directories(Wow64ExceptionDispatch PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(X87CompareOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(X87F80FastHandlers PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(X87Math PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(AdvSIMDMaskedGather PRIVATE vixl::vixl)
@@ -251,6 +253,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(TinyLeafInline PRIVATE vixl::vixl)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
   target_link_libraries(X87CompareOpt PRIVATE vixl::vixl)
+  target_link_libraries(X87F80FastHandlers PRIVATE vixl::vixl)
 endif()
 if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(AdvSIMDMaskedGather PRIVATE VIXL_SIMULATOR=1)
@@ -284,6 +287,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(SwitchJumpTable PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(TinyLeafInline PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(X87CompareOpt PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(X87F80FastHandlers PRIVATE VIXL_SIMULATOR=1)
 endif()
 
 add_custom_target(api_tests

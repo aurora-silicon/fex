@@ -159,6 +159,12 @@ private:
   uint64_t EmitF80Cmp();
   uint64_t EmitF80ToFloat(bool Double);
   uint64_t EmitF80ToInt(uint32_t Bits, bool Truncate, FEXCore::Core::FallbackHandlerIndex Index, FallbackABI ABI);
+  uint64_t EmitF80Round();
+  uint64_t EmitF80Sqrt();
+  uint64_t EmitF80Scale();
+  uint64_t EmitF80XtractExp();
+  uint64_t EmitF80XtractSig();
+  uint64_t EmitF80Fprem(bool Nearest);
   void EmitF80Fallback(FEXCore::Core::FallbackHandlerIndex Index, FallbackABI ABI);
   void EmitF80RangeCheck(ARMEmitter::Register SignExp, ARMEmitter::Register Tmp, ARMEmitter::BiDirectionalLabel* Slow);
   void EmitF80RoundNearest(ARMEmitter::Register Hi, ARMEmitter::Register Lo, ARMEmitter::Register Tmp);
