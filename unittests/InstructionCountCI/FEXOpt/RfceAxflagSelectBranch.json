@@ -1,0 +1,321 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "CSSC",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify RedundantFlagCalculationElimination eliminates AXFLAG for mappable",
+    "NZCVSelect/NZCVSelectIncrement/CondJump chains, fuses Setcc -> Test/Cmp -> CondJump",
+    "directly onto flags, and eliminates dead CarryInvert before carry branches."
+  ],
+  "Instructions": {
+    "Goal 1: ucomiss + cmova (dead flags eliminates axflag)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "cmova eax, ecx",
+        "xor edx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "mov w5, #0x0",
+        "csel w4, w7, w4, gt",
+        "negs w26, wzr"
+      ]
+    },
+    "Goal 1: ucomisd + cmovbe (dead flags eliminates axflag)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "ucomisd xmm0, xmm1",
+        "cmovbe eax, ecx",
+        "xor edx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp d16, d17",
+        "mov w5, #0x0",
+        "csel w4, w7, w4, le",
+        "negs w26, wzr"
+      ]
+    },
+    "Goal 1: ucomiss + setae (dead flags eliminates axflag)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "setae al",
+        "xor edx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "mov w5, #0x0",
+        "cset x20, ge",
+        "bfxil x4, x20, #0, #8",
+        "negs w26, wzr"
+      ]
+    },
+    "Goal 1: ucomiss + adc eax, 0 (NZCVSelectIncrement eliminates axflag)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "adc eax, 0",
+        "xor edx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "mov w5, #0x0",
+        "cinc w4, w4, lt",
+        "negs w26, wzr"
+      ]
+    },
+    "Goal 1: ucomiss + multi cmova/cmovb (eliminates shared axflag)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "cmova eax, ecx",
+        "cmovb edx, esi",
+        "xor edi, edi"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "mov w11, #0x0",
+        "csel w4, w7, w4, gt",
+        "csel w5, w10, w5, lt",
+        "negs w26, wzr"
+      ]
+    },
+    "Goal 1: ucomiss + cmova + ja (combined select and branch eliminates axflag)": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "cmova eax, ecx",
+        "ja .taken",
+        "mov ebx, 1",
+        "xor edi, edi",
+        "ret",
+        ".taken:",
+        "mov ebx, 2",
+        "xor edi, edi",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "csel w4, w7, w4, gt",
+        "b.gt #+0x28",
+        "mov w6, #0x1",
+        "negs w26, wzr",
+        "mov w11, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Goal 1 negative guard: ucomiss + cmove keeps axflag": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "cmove eax, ecx",
+        "xor edx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "mov w5, #0x0",
+        "axflag",
+        "csel w4, w7, w4, eq",
+        "negs w26, wzr"
+      ]
+    },
+    "Goal 1 negative guard: ucomiss + faulting load + cmova keeps axflag": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "mov r8d, [rsi]",
+        "cmova eax, ecx",
+        "xor edx, edx"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "mov w20, #0x0",
+        "axflag",
+        "ldr w12, [x10]",
+        "csel w4, w7, w4, hi",
+        "negs w26, wzr",
+        "mov x5, x20"
+      ]
+    },
+    "Goal 2: FP ucomiss + seta + test al,al (dead al) -> fcmp + b.gt": {
+      "x86InstructionCount": 11,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "seta al",
+        "test al, al",
+        "mov eax, 0",
+        "jnz .taken",
+        "mov ebx, 10",
+        "xor edx, edx",
+        "ret",
+        ".taken:",
+        "mov ebx, 20",
+        "xor edx, edx",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "mov w4, #0x0",
+        "b.gt #+0x28",
+        "mov w6, #0xa",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Goal 2: FP ucomiss + seta + test al,al (live al) -> fcmp + cset + cbnz": {
+      "x86InstructionCount": 10,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "seta al",
+        "test al, al",
+        "jnz .taken",
+        "mov ebx, 10",
+        "xor edx, edx",
+        "ret",
+        ".taken:",
+        "mov ebx, 20",
+        "xor edx, edx",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "cset x20, gt",
+        "bfxil x4, x20, #0, #8",
+        "cbnz w20, #+0x28",
+        "mov w6, #0xa",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Goal 2: INT cmp + setl + test al,al (dead al) -> cmp + b.lt": {
+      "x86InstructionCount": 11,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "cmp edi, esi",
+        "setl al",
+        "test al, al",
+        "mov eax, 0",
+        "jnz .taken",
+        "mov ebx, 10",
+        "xor edx, edx",
+        "ret",
+        ".taken:",
+        "mov ebx, 20",
+        "xor edx, edx",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w11, w10",
+        "mov w4, #0x0",
+        "b.lt #+0x28",
+        "mov w6, #0xa",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Goal 2: INT cmp + setb + cmp al,0 + jne (dead al) -> cmp + b.lo": {
+      "x86InstructionCount": 11,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "cmp edi, esi",
+        "setb al",
+        "cmp al, 0",
+        "mov eax, 0",
+        "jne .taken",
+        "mov ebx, 10",
+        "xor edx, edx",
+        "ret",
+        ".taken:",
+        "mov ebx, 20",
+        "xor edx, edx",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w11, w10",
+        "mov w4, #0x0",
+        "b.lo #+0x28",
+        "mov w6, #0xa",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Goal 2: INT cmp + setl + xor al,1 + test al,al + jnz -> cmp + b.ge": {
+      "x86InstructionCount": 12,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "cmp edi, esi",
+        "setl al",
+        "xor al, 1",
+        "test al, al",
+        "mov eax, 0",
+        "jnz .taken",
+        "mov ebx, 10",
+        "xor edx, edx",
+        "ret",
+        ".taken:",
+        "mov ebx, 20",
+        "xor edx, edx",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w11, w10",
+        "mov w4, #0x0",
+        "b.ge #+0x28",
+        "mov w6, #0xa",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Goal 3: add + jc (dead CF on both edges eliminates cfinv)": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "add eax, ecx",
+        "jc .taken",
+        "mov ebx, 1",
+        "xor edx, edx",
+        "ret",
+        ".taken:",
+        "mov ebx, 2",
+        "xor edx, edx",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "adds w4, w4, w7",
+        "b.hs #+0x28",
+        "mov w6, #0x1",
+        "negs w26, wzr",
+        "mov w5, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    }
+  }
+}
