@@ -315,6 +315,18 @@ void OpDispatchBuilder::SALCOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::PUSHOp(OpcodeArgs) {
+  if (Op->OP == 0xE8) {
+    // Synthetic nested inlined-leaf call/return boundary emitted by Frontend::TryInlineTinyLeafCall.
+    if (Op->OPRaw == 0x68) {
+      EmitInlinedLeafPushReturn(Op);
+    } else if (Op->OPRaw == 0x6A) {
+      EmitInlinedLeafWriteReturn(Op);
+    } else if (Op->OPRaw == 0xC3) {
+      EmitInlinedLeafPopReturn();
+    }
+    return;
+  }
+
   const auto Size = OpSizeFromSrc(Op);
 
   Push(Size, LoadSourceGPR(Op, Op->Src[0], Op->Flags));
