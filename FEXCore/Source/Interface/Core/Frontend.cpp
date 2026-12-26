@@ -2541,6 +2541,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     uint8_t NumRetBlocks {0};
     bool FollowedTailJump {false};
     bool HasLoop {false};
+    bool HasOwnLoop {false};
     bool HasNestedCall {false};
     uint64_t PrimarySize {0};
     uint64_t TailTargetRIP {0};
@@ -3138,6 +3139,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
               MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
               Out.Blocks[Out.BlockCount++] = CurBlock;
               Out.HasLoop = true;
+              Out.HasOwnLoop = true;
               ++Out.TotalInstCount;
               if (!EnsureTargetBlock(JmpTarget)) {
                 Failed = true;
@@ -3169,6 +3171,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
             Out.Blocks[Out.BlockCount++] = CurBlock;
             if (!IsForward) {
               Out.HasLoop = true;
+              Out.HasOwnLoop = true;
             }
             ++Out.TotalInstCount;
             if (!EnsureTargetBlock(JmpTarget)) {
@@ -3228,6 +3231,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
           Out.Blocks[Out.BlockCount++] = CurBlock;
           if (SignedDisp < 0) {
             Out.HasLoop = true;
+            Out.HasOwnLoop = true;
           }
           ++Out.TotalInstCount;
           if (!EnsureTargetBlock(FallthroughPC) || !EnsureTargetBlock(TakenPC)) {
@@ -3454,6 +3458,13 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     }
 
     if (Failed || Out.BlockCount == 0 || Out.NumRetBlocks == 0 || Out.TotalInstCount == 0 || Out.TotalInstCount > MaxInsts) {
+      return false;
+    }
+
+    // Do not inline an outer callee that has BOTH its own internal loop AND a depth-2 nested call:
+    // synthetic inlined-leaf IR blocks lack a real GuestEntryOffset, so SuspendAnalysis cannot
+    // safely attach a per-iteration suspend check to a callee-internal call-loop header.
+    if (Out.HasOwnLoop && Out.HasNestedCall) {
       return false;
     }
 
