@@ -457,6 +457,20 @@ DEF_OP(SpillRegister) {
   }
 }
 
+DEF_OP(SpillRegisterPair) {
+  const auto Op = IROp->C<IR::IROp_SpillRegisterPair>();
+  const auto OpSize = IROp->Size;
+  LOGMAN_THROW_A_FMT(!HostSupportsSVE256, "SpillRegisterPair requires 16-byte spill slots");
+  LOGMAN_THROW_A_FMT(Op->Class == IR::RegClass::FPR && OpSize == IR::OpSize::i128Bit, "Unhandled SpillRegisterPair class/size: {}/{}",
+                     Op->Class, OpSize);
+  const uint32_t SlotOffset = Op->Slot * GetSpillSlotSize();
+  LOGMAN_THROW_A_FMT((SlotOffset & 15U) == 0 && SlotOffset <= 63U * 16U, "SpillRegisterPair offset out of range: {}", SlotOffset);
+
+  const auto Src1 = GetVReg(Op->Value1);
+  const auto Src2 = GetVReg(Op->Value2);
+  stp<ARMEmitter::IndexType::OFFSET>(Src1.Q(), Src2.Q(), ARMEmitter::Reg::rsp, SlotOffset);
+}
+
 DEF_OP(FillRegister) {
   const auto Op = IROp->C<IR::IROp_FillRegister>();
   const auto OpSize = IROp->Size;
@@ -545,6 +559,21 @@ DEF_OP(FillRegister) {
   } else {
     LOGMAN_MSG_A_FMT("Unhandled FillRegister class: {}", Op->Class);
   }
+}
+
+DEF_OP(FillRegisterPair) {
+  const auto Op = IROp->C<IR::IROp_FillRegisterPair>();
+  const auto OpSize = IROp->Size;
+  LOGMAN_THROW_A_FMT(!HostSupportsSVE256, "FillRegisterPair requires 16-byte spill slots");
+  LOGMAN_THROW_A_FMT(Op->Class == IR::RegClass::FPR && OpSize == IR::OpSize::i128Bit, "Unhandled FillRegisterPair class/size: {}/{}",
+                     Op->Class, OpSize);
+  const uint32_t SlotOffset = Op->Slot * GetSpillSlotSize();
+  LOGMAN_THROW_A_FMT((SlotOffset & 15U) == 0 && SlotOffset <= 63U * 16U, "FillRegisterPair offset out of range: {}", SlotOffset);
+
+  const auto Dst1 = GetVReg(Op->OutValue1);
+  const auto Dst2 = GetVReg(Op->OutValue2);
+  LOGMAN_THROW_A_FMT(Dst1 != Dst2, "FillRegisterPair requires distinct destination registers");
+  LoadVectorPair(Dst1, Dst2, ARMEmitter::Reg::rsp, SlotOffset);
 }
 
 DEF_OP(LoadNZCV) {

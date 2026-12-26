@@ -99,9 +99,15 @@ IRSnapshot CaptureSnapshot(const IRListView& IR) {
       if (IROp->Op == OP_SPILLREGISTER) {
         OS.SpillOrFillSlot = IROp->C<IROp_SpillRegister>()->Slot;
         ++Out.SpillOpCount;
+      } else if (IROp->Op == OP_SPILLREGISTERPAIR) {
+        OS.SpillOrFillSlot = IROp->C<IROp_SpillRegisterPair>()->Slot;
+        Out.SpillOpCount += 2;
       } else if (IROp->Op == OP_FILLREGISTER) {
         OS.SpillOrFillSlot = IROp->C<IROp_FillRegister>()->Slot;
         ++Out.FillOpCount;
+      } else if (IROp->Op == OP_FILLREGISTERPAIR) {
+        OS.SpillOrFillSlot = IROp->C<IROp_FillRegisterPair>()->Slot;
+        Out.FillOpCount += 2;
       }
 
       const int NumArgs = GetRAArgs(IROp->Op);
@@ -843,8 +849,12 @@ std::string Print(const IRListView& IR) {
         Out += fmt::format(" #{}", uint64_t(IROp->C<IROp_Constant>()->Constant));
       } else if (Op == OP_SPILLREGISTER) {
         Out += fmt::format(" [{}]", uint32_t(IROp->C<IROp_SpillRegister>()->Slot));
+      } else if (Op == OP_SPILLREGISTERPAIR) {
+        Out += fmt::format(" [{}, {}]", uint32_t(IROp->C<IROp_SpillRegisterPair>()->Slot), uint32_t(IROp->C<IROp_SpillRegisterPair>()->Slot) + 1);
       } else if (Op == OP_FILLREGISTER) {
         Out += fmt::format(" [{}]", uint32_t(IROp->C<IROp_FillRegister>()->Slot));
+      } else if (Op == OP_FILLREGISTERPAIR) {
+        Out += fmt::format(" [{}, {}]", uint32_t(IROp->C<IROp_FillRegisterPair>()->Slot), uint32_t(IROp->C<IROp_FillRegisterPair>()->Slot) + 1);
       }
     }
   }
@@ -915,7 +925,19 @@ uint64_t Interpret(const IRListView& IR, const RegisterCounts& Num) {
       case OP_COPY:
       case OP_VMOV: Result = Argument(IROp->Args[0]); break;
       case OP_SPILLREGISTER: Slots.at(IROp->C<IROp_SpillRegister>()->Slot) = Argument(IROp->Args[0]); break;
+      case OP_SPILLREGISTERPAIR: {
+        const auto* Op = IROp->C<IROp_SpillRegisterPair>();
+        Slots.at(Op->Slot) = Argument(Op->Value1);
+        Slots.at(Op->Slot + 1) = Argument(Op->Value2);
+        break;
+      }
       case OP_FILLREGISTER: Result = Slots.at(IROp->C<IROp_FillRegister>()->Slot); break;
+      case OP_FILLREGISTERPAIR: {
+        const auto* Op = IROp->C<IROp_FillRegisterPair>();
+        Argument(Op->OutValue1) = Slots.at(Op->Slot);
+        Argument(Op->OutValue2) = Slots.at(Op->Slot + 1);
+        break;
+      }
       case OP_CONSTANT: Result = IROp->C<IROp_Constant>()->Constant; break;
       case OP_DIV:
       case OP_CASPAIR: {
@@ -1656,8 +1678,12 @@ TEST_CASE("ConstrainedRAPass - clobbered fs_cached or gs_cached spills instead o
           }
         } else if (IROp->Op == OP_SPILLREGISTER) {
           ++Spills;
+        } else if (IROp->Op == OP_SPILLREGISTERPAIR) {
+          Spills += 2;
         } else if (IROp->Op == OP_FILLREGISTER) {
           ++Fills;
+        } else if (IROp->Op == OP_FILLREGISTERPAIR) {
+          Fills += 2;
         }
       }
     }

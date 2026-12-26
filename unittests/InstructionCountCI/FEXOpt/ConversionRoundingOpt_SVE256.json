@@ -151,11 +151,10 @@
       ]
     },
     "db 0xc4, 0xe2, 0x7e, 0xb1, 0x00 ; vbcstnebf162ps ymm0, [rax]": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "ExpectedArm64ASM": [
-        "ldr h2, [x4]",
-        "shl v2.4s, v2.4s, #16",
-        "mov z16.s, s2"
+        "ld1rh {z16.h}, p7/z, [x4]",
+        "lsl z16.s, z16.s, #16"
       ]
     }
   }
