@@ -2548,6 +2548,13 @@
         ]
       },
 
+      "FPR = VAndImm OpSize:#RegisterSize, OpSize:#ElementSize, FPR:$Vector, u64:$Immediate": {
+        "TiedSource": 0,
+        "Desc": ["Vector op: Bitwise AND with an SVE logical bitmask immediate"],
+        "DestSize": "RegisterSize",
+        "ElementSize": "ElementSize"
+      },
+
       "FPR = VAndn OpSize:#RegisterSize, FPR:$Vector1, FPR:$Vector2": {
         "DestSize": "RegisterSize",
         "ElementSize": "OpSize::i8Bit",
@@ -3362,6 +3369,11 @@
                 ],
         "DestSize": "RegisterSize",
         "ElementSize": "FEXCore::IR::OpSize::i32Bit"
+      },
+      "FPR = Vector_FToFInterleaved OpSize:#RegisterSize, OpSize:#DestElementSize, FPR:$Vector, OpSize:$SrcElementSize, i1:$Odd": {
+        "Desc": ["Vector op: Converts even or odd interleaved float elements to wider destination elements on SVE"],
+        "DestSize": "RegisterSize",
+        "ElementSize": "DestElementSize"
       }
     },
     "Crypto": {

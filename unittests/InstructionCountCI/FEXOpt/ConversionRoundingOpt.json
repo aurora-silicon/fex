@@ -1,0 +1,119 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FRINTTS",
+      "AFP",
+      "BF16"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify Apple Silicon (AVX128 + FRINTTS + AFP + BF16) conversion and rounding optimizations:",
+    "- VFScalarUnaryOperation Dst == Src2 AFP fast path (scalar op + ins instead of mov + scalar op + ins)",
+    "- VFScalarUnaryOperation Dst == Src1 skips redundant self-mov",
+    "- AVX128 AVX-NE-CONVERT vcvtne{e,o}ph2ps and vcvtneobf162ps 256-bit narrowing/masking (6 -> 5 insns)",
+    "- AVX-NE-CONVERT vbcstne{sh,bf16}2ps exact 16-bit memory loads (ldr h)"
+  ],
+  "Instructions": {
+    "vcvtss2sd xmm0, xmm1, xmm0": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "fcvt d16, s16",
+        "mov v16.d[1], v17.d[1]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vroundsd xmm0, xmm1, xmm0, 0": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "frintn d16, d16",
+        "mov v16.d[1], v17.d[1]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vroundsd xmm0, xmm0, xmm1, 0": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "frintn d16, d17",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vroundss xmm0, xmm0, xmm1, 0": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "frintn s16, s17",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vsqrtsd xmm0, xmm1, xmm0": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "fsqrt d16, d16",
+        "mov v16.d[1], v17.d[1]",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "vcvtsi2sd xmm0, xmm1, eax": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v17.16b",
+        "scvtf d16, w4",
+        "stp xzr, xzr, [x28, #192]"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7d, 0xb0, 0x00 ; vcvtneeph2ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 5,
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x4]",
+        "uzp1 v2.8h, v2.8h, v3.8h",
+        "fcvtl2 v3.4s, v2.8h",
+        "fcvtl v16.4s, v2.4h",
+        "str q3, [x28, #192]"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7c, 0xb0, 0x00 ; vcvtneoph2ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 5,
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x4]",
+        "uzp2 v2.8h, v2.8h, v3.8h",
+        "fcvtl2 v3.4s, v2.8h",
+        "fcvtl v16.4s, v2.4h",
+        "str q3, [x28, #192]"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7f, 0xb0, 0x00 ; vcvtneobf162ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 5,
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x4]",
+        "movi v4.2d, #0xffff0000ffff0000",
+        "and v16.16b, v2.16b, v4.16b",
+        "and v2.16b, v3.16b, v4.16b",
+        "str q2, [x28, #192]"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7d, 0xb1, 0x00 ; vbcstnesh2ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "ldr h2, [x4]",
+        "fcvt s2, h2",
+        "dup v16.4s, v2.s[0]",
+        "str q16, [x28, #192]"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7e, 0xb1, 0x00 ; vbcstnebf162ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "ldr h2, [x4]",
+        "shl v2.4s, v2.4s, #16",
+        "dup v16.4s, v2.s[0]",
+        "str q16, [x28, #192]"
+      ]
+    }
+  }
+}

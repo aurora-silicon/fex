@@ -1332,11 +1332,17 @@ TEST_CASE_METHOD(TestDisassembler, "Emitter: SVE: SVE saturating inc/dec registe
 }
 
 TEST_CASE_METHOD(TestDisassembler, "Emitter: SVE: SVE Bitwise Immediate") {
-  // TODO: Implement in emitter.
+  TEST_SINGLE(dupm(SubRegSize::i32Bit, ZReg::z30, 0x8000'0000U), "mov z30.s, #0x80000000");
+  TEST_SINGLE(dupm(SubRegSize::i32Bit, ZReg::z30, 0xFFFF'0000U), "mov z30.s, #0xffff0000");
+  TEST_SINGLE(dupm(SubRegSize::i64Bit, ZReg::z30, 0x8000'0000'0000'0000ULL), "mov z30.d, #0x8000000000000000");
+  TEST_SINGLE(dupm(SubRegSize::i32Bit, ZReg::z30, 0x0000'007FU), "dupm z30.s, #0x7f");
 }
 
 TEST_CASE_METHOD(TestDisassembler, "Emitter: SVE: SVE bitwise logical with immediate (unpredicated)") {
-  // TODO: Implement in emitter.
+  TEST_SINGLE(and_imm(SubRegSize::i32Bit, ZReg::z30, ZReg::z30, 0xFFFF'0000U), "and z30.s, z30.s, #0xffff0000");
+  TEST_SINGLE(and_imm(SubRegSize::i64Bit, ZReg::z30, ZReg::z30, 0x8000'0000'0000'0000ULL), "and z30.d, z30.d, #0x8000000000000000");
+  TEST_SINGLE(orr_imm(SubRegSize::i32Bit, ZReg::z30, ZReg::z30, 0x8000'0000U), "orr z30.s, z30.s, #0x80000000");
+  TEST_SINGLE(eor_imm(SubRegSize::i32Bit, ZReg::z30, ZReg::z30, 0x8000'0000U), "eor z30.s, z30.s, #0x80000000");
 }
 
 TEST_CASE_METHOD(TestDisassembler, "Emitter: SVE: SVE Integer Wide Immediate - Predicated") {

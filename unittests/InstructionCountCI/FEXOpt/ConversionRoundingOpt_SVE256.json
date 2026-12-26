@@ -1,0 +1,162 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "FRINTTS",
+      "AFP",
+      "BF16"
+    ],
+    "DisabledHostFeatures": [
+      "RPRES",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify SVE256 + FRINTTS + AFP + BF16 conversion and rounding optimizations:",
+    "- VFScalarUnaryOperation Dst == Src1 skips self-mov and Dst == Src2 AFP uses scalar op + ins",
+    "- 256-bit Vector_FToISized FRINTTS fast paths for vcvt{t}ps2dq ymm and vcvt{t}pd2dq xmm, ymm/m256",
+    "- 256-bit memory pair-load fusion for vcvtpd2ps xmm, m256 and vcvtneps2bf16 xmm, m256",
+    "- SVE/SVE2 Vector_FToFInterleaved (fcvt/fcvtlt) for vcvtne{e,o}ph2ps ymm and VAndImm for vcvtneobf162ps ymm",
+    "- Exact 16-bit memory loads (ldr h) for vbcstne{sh,bf16}2ps ymm"
+  ],
+  "Instructions": {
+    "vroundss xmm0, xmm0, xmm1, 0": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "frintn s16, s17"
+      ]
+    },
+    "vroundsd xmm0, xmm0, xmm1, 0": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "frintn d16, d17"
+      ]
+    },
+    "vcvtss2sd xmm0, xmm1, xmm0": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "fcvt d16, s16",
+        "mov v16.d[1], v17.d[1]"
+      ]
+    },
+    "vcvtps2dq ymm0, ymm1": {
+      "ExpectedInstructionCount": 5,
+      "ExpectedArm64ASM": [
+        "mov z0.q, z17.q[1]",
+        "frint32x v2.4s, v17.4s",
+        "frint32x v0.4s, v0.4s",
+        "splice z2.d, p6, z2.d, z0.d",
+        "fcvtzs z16.s, p7/m, z2.s"
+      ]
+    },
+    "vcvttps2dq ymm0, ymm1": {
+      "ExpectedInstructionCount": 5,
+      "ExpectedArm64ASM": [
+        "mov z0.q, z17.q[1]",
+        "frint32z v2.4s, v17.4s",
+        "frint32z v0.4s, v0.4s",
+        "splice z2.d, p6, z2.d, z0.d",
+        "fcvtzs z16.s, p7/m, z2.s"
+      ]
+    },
+    "vcvtpd2dq xmm0, ymm1": {
+      "ExpectedInstructionCount": 6,
+      "ExpectedArm64ASM": [
+        "mov z2.q, z17.q[1]",
+        "frint32x v3.2d, v17.2d",
+        "fcvtzs v3.2d, v3.2d",
+        "frint32x v2.2d, v2.2d",
+        "fcvtzs v2.2d, v2.2d",
+        "uzp1 v16.4s, v3.4s, v2.4s"
+      ]
+    },
+    "vcvttpd2dq xmm0, ymm1": {
+      "ExpectedInstructionCount": 6,
+      "ExpectedArm64ASM": [
+        "mov z2.q, z17.q[1]",
+        "frint32z v3.2d, v17.2d",
+        "fcvtzs v3.2d, v3.2d",
+        "frint32z v2.2d, v2.2d",
+        "fcvtzs v2.2d, v2.2d",
+        "uzp1 v16.4s, v3.4s, v2.4s"
+      ]
+    },
+    "vcvtpd2dq xmm0, yword [rax]": {
+      "ExpectedInstructionCount": 6,
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x4]",
+        "frint32x v2.2d, v2.2d",
+        "fcvtzs v2.2d, v2.2d",
+        "frint32x v3.2d, v3.2d",
+        "fcvtzs v3.2d, v3.2d",
+        "uzp1 v16.4s, v2.4s, v3.4s"
+      ]
+    },
+    "vcvttpd2dq xmm0, yword [rax]": {
+      "ExpectedInstructionCount": 6,
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x4]",
+        "frint32z v2.2d, v2.2d",
+        "fcvtzs v2.2d, v2.2d",
+        "frint32z v3.2d, v3.2d",
+        "fcvtzs v3.2d, v3.2d",
+        "uzp1 v16.4s, v2.4s, v3.4s"
+      ]
+    },
+    "vcvtpd2ps xmm0, yword [rax]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x4]",
+        "fcvtn v16.2s, v2.2d",
+        "fcvtn2 v16.4s, v3.2d"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7e, 0x72, 0x00 ; {vex} vcvtneps2bf16 xmm0, yword [rax]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldp q2, q3, [x4]",
+        "bfcvtn v16.4h, v2.4s",
+        "bfcvtn2 v16.8h, v3.4s"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7d, 0xb0, 0x00 ; vcvtneeph2ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ld1b {z2.b}, p7/z, [x4]",
+        "fcvt z16.s, p7/m, z2.h"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7c, 0xb0, 0x00 ; vcvtneoph2ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ld1b {z2.b}, p7/z, [x4]",
+        "fcvtlt z16.s, p7/m, z2.h"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7f, 0xb0, 0x00 ; vcvtneobf162ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ld1b {z16.b}, p7/z, [x4]",
+        "and z16.s, z16.s, #0xffff0000"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7d, 0xb1, 0x00 ; vbcstnesh2ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr h2, [x4]",
+        "fcvt s2, h2",
+        "mov z16.s, s2"
+      ]
+    },
+    "db 0xc4, 0xe2, 0x7e, 0xb1, 0x00 ; vbcstnebf162ps ymm0, [rax]": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "ldr h2, [x4]",
+        "shl v2.4s, v2.4s, #16",
+        "mov z16.s, s2"
+      ]
+    }
+  }
+}

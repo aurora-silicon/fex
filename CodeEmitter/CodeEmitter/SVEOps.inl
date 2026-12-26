@@ -1028,9 +1028,23 @@ public:
   }
 
   // SVE Bitwise Immediate
-  // XXX: DUPM
+  void dupm(SubRegSize size, ZRegister zd, uint64_t Imm) {
+    SVEBitwiseLogicalWithImm(0x05C0'0000U, size, zd, Imm);
+  }
+
   // SVE bitwise logical with immediate (unpredicated)
-  // XXX:
+  void orr_imm(SubRegSize size, ZRegister zd, ZRegister zn, uint64_t Imm) {
+    LOGMAN_THROW_A_FMT(zd == zn, "zn needs to equal zd");
+    SVEBitwiseLogicalWithImm(0x0500'0000U, size, zd, Imm);
+  }
+  void eor_imm(SubRegSize size, ZRegister zd, ZRegister zn, uint64_t Imm) {
+    LOGMAN_THROW_A_FMT(zd == zn, "zn needs to equal zd");
+    SVEBitwiseLogicalWithImm(0x0540'0000U, size, zd, Imm);
+  }
+  void and_imm(SubRegSize size, ZRegister zd, ZRegister zn, uint64_t Imm) {
+    LOGMAN_THROW_A_FMT(zd == zn, "zn needs to equal zd");
+    SVEBitwiseLogicalWithImm(0x0580'0000U, size, zd, Imm);
+  }
 
   // SVE Integer Wide Immediate - Predicated
   void fcpy(SubRegSize size, ZRegister zd, PRegisterMerge pg, float value) {
@@ -5200,6 +5214,21 @@ protected:
   }
 
 private:
+  void SVEBitwiseLogicalWithImm(uint32_t Op, SubRegSize size, ZRegister zd, uint64_t Imm) {
+    LOGMAN_THROW_A_FMT(size != SubRegSize::i128Bit, "Cannot use 128-bit element size");
+    unsigned n {}, imms {}, immr {};
+    const auto Width = static_cast<unsigned>(SubRegSizeInBits(size));
+    const auto IsImm = IsImmLogical(Imm, Width, &n, &imms, &immr);
+    LOGMAN_THROW_A_FMT(IsImm, "Invalid SVE logical immediate 0x{:x} for width {}", Imm, Width);
+
+    uint32_t Instr = Op;
+    Instr |= n << 17;
+    Instr |= immr << 11;
+    Instr |= imms << 5;
+    Instr |= zd.Idx();
+    dc32(Instr);
+  }
+
   // Handling for signed 8-bit immediate shifts (e.g. in cpy/dup)
   struct HandledSImm8Shift {
     int32_t imm;

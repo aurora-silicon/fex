@@ -5557,17 +5557,16 @@
       ]
     },
     "db 0xc4, 0xe2, 0x7c, 0xb0, 0x00 ; vcvtneoph2ps ymm0, [rax]": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b00 0xb0 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x4]",
-        "uzp2 v2.8h, v2.8h, v2.8h",
+        "uzp2 v2.8h, v2.8h, v3.8h",
+        "fcvtl2 v3.4s, v2.8h",
         "fcvtl v16.4s, v2.4h",
-        "uzp2 v2.8h, v3.8h, v3.8h",
-        "fcvtl v2.4s, v2.4h",
-        "str q2, [x28, #192]"
+        "str q3, [x28, #192]"
       ]
     },
     "db 0xc4, 0xe2, 0x79, 0xb0, 0x00 ; vcvtneeph2ps xmm0, [rax]": {
@@ -5583,17 +5582,16 @@
       ]
     },
     "db 0xc4, 0xe2, 0x7d, 0xb0, 0x00 ; vcvtneeph2ps ymm0, [rax]": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b01 0xb0 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x4]",
-        "uzp1 v2.8h, v2.8h, v2.8h",
+        "uzp1 v2.8h, v2.8h, v3.8h",
+        "fcvtl2 v3.4s, v2.8h",
         "fcvtl v16.4s, v2.4h",
-        "uzp1 v2.8h, v3.8h, v3.8h",
-        "fcvtl v2.4s, v2.4h",
-        "str q2, [x28, #192]"
+        "str q3, [x28, #192]"
       ]
     },
     "db 0xc4, 0xe2, 0x7b, 0xb0, 0x00 ; vcvtneobf162ps xmm0, [rax]": {
@@ -5602,24 +5600,23 @@
         "Map 2 0b10 0xb0 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q16, [x4]",
-        "ushr v16.4s, v16.4s, #16",
-        "shl v16.4s, v16.4s, #16",
+        "ldr q2, [x4]",
+        "movi v3.2d, #0xffff0000ffff0000",
+        "and v16.16b, v2.16b, v3.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
     "db 0xc4, 0xe2, 0x7f, 0xb0, 0x00 ; vcvtneobf162ps ymm0, [rax]": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": [
         "Map 2 0b10 0xb0 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x4]",
-        "ushr v16.4s, v2.4s, #16",
-        "shl v16.4s, v16.4s, #16",
-        "ushr v3.4s, v3.4s, #16",
-        "shl v3.4s, v3.4s, #16",
-        "str q3, [x28, #192]"
+        "movi v4.2d, #0xffff0000ffff0000",
+        "and v16.16b, v2.16b, v4.16b",
+        "and v2.16b, v3.16b, v4.16b",
+        "str q2, [x28, #192]"
       ]
     },
     "db 0xc4, 0xe2, 0x7a, 0xb0, 0x00 ; vcvtneebf162ps xmm0, [rax]": {
