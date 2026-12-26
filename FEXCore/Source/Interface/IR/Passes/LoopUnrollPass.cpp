@@ -1659,8 +1659,10 @@ namespace {
       return;
     }
 
-    // Snapshot the body ops of LoopBlockNode before creating new blocks/nodes.
+    // Snapshot the body ops and pinned FPR metadata of LoopBlockNode before creating new blocks/nodes.
     const auto* LoopBlockOp = CurrentIR.GetOp<IROp_CodeBlock>(Cand.LoopBlockNode);
+    const uint8_t LoopNumPinnedFPRs = LoopBlockOp->NumPinnedFPRs;
+    const uint64_t LoopPinnedFPRSlots = LoopBlockOp->PinnedFPRSlots;
     BodyNodes.clear();
     {
       auto It = CurrentIR.at(LoopBlockOp->Begin);
@@ -1678,9 +1680,15 @@ namespace {
     }
 
     // Create Guard and Unrolled with EntryPoint = false and GuestEntryOffset = L->GuestEntryOffset.
+    // Inherit NumPinnedFPRs / PinnedFPRSlots so RA and LoopInvariantHoist preserve any outer-loop
+    // pinned FPRs (e.g. from x87StackOptimizationPass) across Guard, Unrolled, and Epilogue.
     // Layout: PrevBlock -> Guard -> Unrolled -> L (Epilogue) -> Exit.
     auto Guard = IREmit->CreateCodeNode(/*EntryPoint=*/false, Cand.GuestEntryOffset);
+    Guard.first->NumPinnedFPRs = LoopNumPinnedFPRs;
+    Guard.first->PinnedFPRSlots = LoopPinnedFPRSlots;
     auto Unrolled = IREmit->CreateCodeNode(/*EntryPoint=*/false, Cand.GuestEntryOffset);
+    Unrolled.first->NumPinnedFPRs = LoopNumPinnedFPRs;
+    Unrolled.first->PinnedFPRSlots = LoopPinnedFPRSlots;
     IREmit->LinkCodeBlocks(PrevBlockNode, Guard.Node);
     IREmit->LinkCodeBlocks(Guard.Node, Unrolled.Node);
 
