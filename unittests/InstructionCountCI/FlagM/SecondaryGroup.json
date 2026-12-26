@@ -1321,7 +1321,7 @@
       ]
     },
     "fxrstor [rax]": {
-      "ExpectedInstructionCount": 111,
+      "ExpectedInstructionCount": 109,
       "Comment": "GROUP15 0x0F 0xAE /1",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -1405,13 +1405,11 @@
         "str w20, [x28, #972]",
         "ubfx w21, w20, #13, #3",
         "rbit w1, w21",
-        "lsr w1, w1, #30",
+        "bfxil w1, w21, #2, #1",
         "mrs x0, fpcr",
-        "mov x2, x0",
-        "bfi x0, x21, #22, #3",
-        "bfi x0, x1, #22, #2",
-        "eor x2, x2, x0",
-        "cbnz x2, #+0x68",
+        "eor w2, w0, w1, ror #8",
+        "and w2, w2, #0x1c00000",
+        "cbnz w2, #+0x68",
         "strb w22, [x28, #1048]",
         "strb w23, [x28, #1049]",
         "strb w24, [x28, #1050]",
@@ -1452,7 +1450,7 @@
       ]
     },
     "ldmxcsr [rax]": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 10,
       "Comment": "GROUP15 0x0F 0xAE /2",
       "ExpectedArm64ASM": [
         "ldr w20, [x4]",
@@ -1460,13 +1458,11 @@
         "str w20, [x28, #972]",
         "ubfx w21, w20, #13, #3",
         "rbit w1, w21",
-        "lsr w1, w1, #30",
+        "bfxil w1, w21, #2, #1",
         "mrs x0, fpcr",
-        "mov x2, x0",
-        "bfi x0, x21, #22, #3",
-        "bfi x0, x1, #22, #2",
-        "eor x2, x2, x0",
-        "cbnz x2, #+0xc"
+        "eor w2, w0, w1, ror #8",
+        "and w2, w2, #0x1c00000",
+        "cbnz w2, #+0xc"
       ]
     },
     "wrfsbase eax": {
@@ -1714,7 +1710,7 @@
       ]
     },
     "xrstor [rax]": {
-      "ExpectedInstructionCount": 181,
+      "ExpectedInstructionCount": 179,
       "Comment": "GROUP15 0x0F 0xAE /5",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -1884,19 +1880,17 @@
         "ldr x20, [x4, #512]",
         "ubfx x20, x20, #1, #2",
         "cbnz x20, #+0x8",
-        "b #+0x34",
+        "b #+0x2c",
         "ldr w20, [x4, #24]",
         "and w20, w20, #0xffff",
         "str w20, [x28, #972]",
         "ubfx w21, w20, #13, #3",
         "rbit w1, w21",
-        "lsr w1, w1, #30",
+        "bfxil w1, w21, #2, #1",
         "mrs x0, fpcr",
-        "mov x2, x0",
-        "bfi x0, x21, #22, #3",
-        "bfi x0, x1, #22, #2",
-        "eor x2, x2, x0",
-        "cbnz x2, #+0x10",
+        "eor w2, w0, w1, ror #8",
+        "and w2, w2, #0x1c00000",
+        "cbnz w2, #+0x10",
         "add sp, sp, #0x20 (32)"
       ]
     },
