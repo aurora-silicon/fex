@@ -186,7 +186,9 @@ private:
 class Decoder final {
 public:
   static constexpr size_t MAX_INST_SIZE = 15;
-  static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 16;
+  static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 24;
+  static constexpr size_t MAX_INLINED_LEAF_BLOCKS = 6;
+  static constexpr size_t MAX_INLINED_LEAF_SPAN = 256;
   static constexpr size_t MIN_SWITCH_JUMP_TABLE_CASES = 3;
   static constexpr size_t MAX_SWITCH_JUMP_TABLE_CASES = 64;
 
@@ -242,14 +244,38 @@ public:
     fextl::vector<DataMask> DataMasks;
   };
 
+  enum class InlinedLeafTerm : uint8_t {
+    Ret,
+    CondJump,
+    Jump,
+    Fallthrough,
+  };
+
+  struct InlinedLeafBlock final {
+    uint64_t EntryPC {};
+    uint64_t EndPC {};
+    uint32_t BodyStartIndex {};
+    uint8_t NumBodyInstructions {};
+    InlinedLeafTerm Term {InlinedLeafTerm::Ret};
+    uint8_t TrueBlockIndex {};
+    uint8_t FalseBlockIndex {};
+    FEXCore::X86Tables::DecodedInst TermInst {};
+  };
+
   struct InlinedLeafCall final {
     uint64_t TargetRIP {};
     uint64_t Size {};
     uint64_t TailTargetRIP {};
     uint64_t TailSize {};
     uint32_t BodyStartIndex {};
+    uint32_t BlockStartIndex {};
     uint8_t NumBodyInstructions {};
+    uint8_t NumTotalInstructions {};
+    uint8_t NumBlocks {};
     bool HasMemoryAccess {};
+    bool HasMemoryWrite {};
+    bool UsesRSP {};
+    bool NeedsReturnAddrCheck {};
     bool IsDiskCacheWindowed {};
   };
 
@@ -280,6 +306,7 @@ public:
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
     fextl::vector<FEXCore::X86Tables::DecodedInst> InlinedLeafInstructions;
+    fextl::vector<InlinedLeafBlock> InlinedLeafBlocks;
     fextl::robin_map<uint64_t, SwitchJumpTable> SwitchTables;
     // Devirtualized constant-address indirect CALL/JMP targets resolved from read-only IAT/GOT
     // slots (and on ARM64EC, 1-hop collapsed through unmodified read-only `.hexpthk` FFS stubs).

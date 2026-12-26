@@ -1016,6 +1016,110 @@ TEST_CASE("LocalMemoryForwarding - Loops, SwitchJump, CallReturnBlock, and Entry
     CHECK(CountOpInBlock(IR, Case1, OP_LOADMEM) == 1);
   }
 
+  SECTION("Folded CondJump never unlinks a SwitchJump case target while still unlinking truly dead terminal blocks") {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 8, 0, 0);
+    auto SwitchBlock = IREmit.CreateCodeNode();
+    Header.first->Blocks = IREmit.WrapNode(SwitchBlock);
+    IREmit.SetCurrentCodeBlock(SwitchBlock);
+    auto Case0 = IREmit.CreateNewCodeBlockAtEnd();
+    auto Case1 = IREmit.CreateNewCodeBlockAtEnd();
+    auto Cont0 = IREmit.CreateNewCodeBlockAtEnd();
+    auto Cont1 = IREmit.CreateNewCodeBlockAtEnd();
+    auto DeadCold = IREmit.CreateNewCodeBlockAtEnd();
+    auto Fallback = IREmit.CreateNewCodeBlockAtEnd();
+    auto Case2 = IREmit.CreateNewCodeBlockAtEnd();
+
+    // SwitchBlock dispatches to {Case0, Case1, Case2} or Fallback.
+    // Case2 is a terminal block whose only remaining predecessor after Case0's CondJump folds
+    // is the out-of-line SwitchJump table (which does not increment Case2's IR use count).
+    IREmit.SetCurrentCodeBlock(SwitchBlock);
+    std::array<OrderedNodeWrapper, 3> Targets {IREmit.WrapNode(Case0), IREmit.WrapNode(Case1), IREmit.WrapNode(Case2)};
+    const uint32_t TableOff = IREmit.AllocateSwitchJumpTable(Targets);
+    auto SwitchOp = IREmit._SwitchJump(OpSize::i64Bit, LoadGPR(IREmit, 2), Fallback, TableOff, 3);
+
+    // Case0: [RDI] = 1; val = [RDI]; diff = val - 1; CondJump(diff != 0 ? Case2 : Cont0) -> folds to Jump(Cont0).
+    IREmit.SetCurrentCodeBlock(Case0);
+    Ref Base0 = LoadGPR(IREmit, 7);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, IREmit._Constant(1), Base0, IREmit._InlineConstant(0), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref Val0 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base0, IREmit._InlineConstant(0), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref Diff0 = IREmit._Sub(OpSize::i64Bit, Val0, IREmit._Constant(1));
+    IREmit._CondJump(Diff0, IREmit._Constant(0), Case2, Cont0, CondClass::NEQ, OpSize::i64Bit);
+
+    // Case1: [RDI+8] = 7; val = [RDI+8]; diff = val - 7; CondJump(diff != 0 ? DeadCold : Cont1) -> folds and unlinks DeadCold.
+    IREmit.SetCurrentCodeBlock(Case1);
+    Ref Base1 = LoadGPR(IREmit, 7);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, IREmit._Constant(7), Base1, IREmit._InlineConstant(8), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref Val1 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base1, IREmit._InlineConstant(8), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref Diff1 = IREmit._Sub(OpSize::i64Bit, Val1, IREmit._Constant(7));
+    IREmit._CondJump(Diff1, IREmit._Constant(0), DeadCold, Cont1, CondClass::NEQ, OpSize::i64Bit);
+
+    IREmit.SetCurrentCodeBlock(Cont0);
+    StoreGPR(IREmit, 0, IREmit._Constant(0x100));
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    IREmit.SetCurrentCodeBlock(Cont1);
+    StoreGPR(IREmit, 0, IREmit._Constant(0x111));
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    IREmit.SetCurrentCodeBlock(DeadCold);
+    StoreGPR(IREmit, 0, IREmit._Constant(0xDEAD));
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    IREmit.SetCurrentCodeBlock(Fallback);
+    StoreGPR(IREmit, 0, IREmit._Constant(0x999));
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    IREmit.SetCurrentCodeBlock(Case2);
+    StoreGPR(IREmit, 0, IREmit._Constant(0x222));
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    const uint32_t Spills = RunForwardingAndRA(IREmit);
+    CHECK(Spills == 0);
+    auto IR = IREmit.ViewIR();
+
+    // Both CondJumps folded to unconditional Jumps.
+    CHECK(CountOpInBlock(IR, Case0, OP_CONDJUMP) == 0);
+    CHECK(CountOpInBlock(IR, Case0, OP_JUMP) == 1);
+    CHECK(CountOpInBlock(IR, Case1, OP_CONDJUMP) == 0);
+    CHECK(CountOpInBlock(IR, Case1, OP_JUMP) == 1);
+
+    // DeadCold (not targeted by SwitchJump) was unlinked, while Case2 survived with a valid compacted ID.
+    bool FoundCase2 = false;
+    bool FoundDeadCold = false;
+    uint32_t LiveBlocks = 0;
+    for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+      ++LiveBlocks;
+      if (BlockNode == Case2.Node) {
+        FoundCase2 = true;
+      }
+      if (BlockNode == DeadCold.Node) {
+        FoundDeadCold = true;
+      }
+    }
+    CHECK(LiveBlocks == 7);
+    CHECK(IR.GetHeader()->BlockCount == 7);
+    CHECK(FoundCase2);
+    CHECK(!FoundDeadCold);
+    bool FoundCase2Payload = false;
+    for (auto [CodeNode, IROp] : IR.GetCode(Case2)) {
+      if (IROp->Op == OP_CONSTANT && IROp->C<IROp_Constant>()->Constant == 0x222) {
+        FoundCase2Payload = true;
+      }
+    }
+    CHECK(FoundCase2Payload);
+    CHECK(CountOpInBlock(IR, Case2, OP_EXITFUNCTION) == 1);
+
+    const auto LiveTargets = IR.GetSwitchJumpTargets(SwitchOp.first);
+    REQUIRE(LiveTargets.size() == 3);
+    const auto* Target2Block = IR.GetOp<IROp_CodeBlock>(LiveTargets[2]);
+    CHECK(IR.GetNode(LiveTargets[2]) == Case2.Node);
+    CHECK(Target2Block->ID < IR.GetHeader()->BlockCount);
+  }
+
   SECTION("CallReturnBlock and secondary EntryPoint blocks never inherit predecessor cache") {
     {
       FEXCore::Utils::PooledAllocatorMalloc Allocator;

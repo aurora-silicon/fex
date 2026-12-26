@@ -15,16 +15,24 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/set.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#ifdef VIXL_SIMULATOR
+#include <aarch64/decoder-aarch64.h>
+#include <aarch64/simulator-aarch64.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <string_view>
@@ -40,11 +48,29 @@ public:
 
 class DummySignalDelegator final : public FEXCore::SignalDelegator {};
 
+#ifdef VIXL_SIMULATOR
+class CountingSimulator final : public vixl::aarch64::Simulator {
+public:
+  explicit CountingSimulator(vixl::aarch64::Decoder* Decoder)
+    : vixl::aarch64::Simulator(Decoder, stdout, vixl::aarch64::SimStack(256 * 1024).Allocate()) {
+    DisableGCSCheck();
+  }
+
+  uint64_t DynamicInstructions {};
+
+  void Visit(vixl::aarch64::Metadata* metadata, const vixl::aarch64::Instruction* instr) override {
+    ++DynamicInstructions;
+    vixl::aarch64::Simulator::Visit(metadata, instr);
+  }
+};
+#endif
+
 class TrackingSyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
   uint64_t ExecBase {};
   uint64_t ExecSize {};
   bool ExecWritable {false};
+  bool SplitExecPages {false};
   fextl::set<uint64_t> ProtectedPages;
 
   void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
@@ -55,6 +81,10 @@ public:
 
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
     if (Address >= ExecBase && Address < ExecBase + ExecSize) {
+      if (SplitExecPages) {
+        const uint64_t Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+        return {Page, FEXCore::Utils::FEX_PAGE_SIZE, ExecWritable, false};
+      }
       return {ExecBase, ExecSize, ExecWritable, false};
     }
     return {0, 0, false, false};
@@ -79,7 +109,7 @@ struct TinyLeafTestEnv {
   DisasmCapture Capture;
   static constexpr size_t CodeBufSize = 4096 * 4;
   static constexpr size_t DataBufSize = 4096 * 2; // Page 0: scratch data, Page 1: guest stack
-  static constexpr uint64_t SentinelStopRIP = 0x0000'7FFF'DEAD'0000ULL;
+  uint64_t StopRIP {};
 
   explicit TinyLeafTestEnv(bool Multiblock = true, bool EnableAVX = true, bool EnableSVE256 = false, bool ForExecution = false) {
     FEXCore::Config::Shutdown();
@@ -93,7 +123,11 @@ struct TinyLeafTestEnv {
                            fextl::fmt::format("{}", static_cast<uint64_t>(FEXCore::Config::Disassemble::BLOCKS)));
     }
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
+#ifdef VIXL_SIMULATOR
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, ForExecution ? "0" : "1");
+#else
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
+#endif
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
@@ -101,6 +135,9 @@ struct TinyLeafTestEnv {
     HostFeatures.ProcessFeatures.SupportsAVX = EnableAVX;
     HostFeatures.ProcessFeatures.SupportsSVE128 = false;
     HostFeatures.ProcessFeatures.SupportsSVE256 = EnableSVE256;
+    if (!EnableSVE256) {
+      HostFeatures.SVEVectorLengthInBytes = 0;
+    }
 
     CodeBuf = static_cast<uint8_t*>(mmap(nullptr, CodeBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     REQUIRE(CodeBuf != MAP_FAILED);
@@ -109,6 +146,7 @@ struct TinyLeafTestEnv {
     DataBuf = static_cast<uint8_t*>(mmap(nullptr, DataBufSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     REQUIRE(DataBuf != MAP_FAILED);
     std::memset(DataBuf, 0, DataBufSize);
+    StopRIP = reinterpret_cast<uint64_t>(DataBuf + DataBufSize - 16);
 
     SyscallHandler.ExecBase = reinterpret_cast<uint64_t>(CodeBuf);
     SyscallHandler.ExecSize = CodeBufSize;
@@ -136,13 +174,15 @@ struct TinyLeafTestEnv {
       Thread->CurrentFrame->State.callret_sp =
         reinterpret_cast<uint64_t>(Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
       const auto SigCfg = Impl()->Dispatcher->MakeSignalDelegatorConfig();
-      Thread->LookupCache->AddBlockMapping(Thread, SentinelStopRIP, {},
-                                           reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+      Thread->LookupCache->AddBlockMapping(Thread, StopRIP, {}, reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
     }
   }
 
   ~TinyLeafTestEnv() {
     if (Thread) {
+      if (OwnedCallRetStack && Thread->CallRetStackBase == OwnedCallRetStack) {
+        Thread->CallRetStackBase = nullptr;
+      }
       CTX->DestroyThread(Thread);
     }
     if (OwnedCallRetStack && OwnedCallRetStack != MAP_FAILED) {
@@ -190,15 +230,65 @@ struct TinyLeafTestEnv {
 
   void RunGuestAt(size_t Offset, uint64_t InitialRSP) {
     auto* Frame = Thread->CurrentFrame;
-    *reinterpret_cast<uint64_t*>(InitialRSP) = SentinelStopRIP;
+    *reinterpret_cast<uint64_t*>(InitialRSP) = StopRIP;
     Frame->State.gregs[FEXCore::X86State::REG_RSP] = InitialRSP;
     Frame->State.rip = reinterpret_cast<uint64_t>(CodeBuf + Offset);
     CTX->ExecuteThread(Thread);
   }
 
+#ifdef VIXL_SIMULATOR
+  void RegisterDoneSentinel() {
+    auto* Cache = Thread->LookupCache.get();
+    const uint64_t StopHandler = Thread->CurrentFrame->Pointers.ThreadStopHandlerSpillSRA;
+    REQUIRE(StopHandler != 0);
+    {
+      auto WLk = Cache->AcquireWriteLock();
+      const std::array<uint64_t, 1> Pages {StopRIP & FEXCore::Utils::FEX_PAGE_MASK};
+      Cache->Shared->AddBlockMapping(StopRIP, Pages, reinterpret_cast<void*>(StopHandler), WLk);
+    }
+    REQUIRE(Cache->FindBlock(Thread, StopRIP) == StopHandler);
+  }
+
+  uint64_t RunGuestCounted(size_t Offset, uint64_t InitialRSP) {
+    auto* Frame = Thread->CurrentFrame;
+    *reinterpret_cast<uint64_t*>(InitialRSP) = StopRIP;
+    Frame->State.gregs[FEXCore::X86State::REG_RSP] = InitialRSP;
+    Frame->State.rip = reinterpret_cast<uint64_t>(CodeBuf + Offset);
+    const uint64_t CallRetMid =
+      reinterpret_cast<uint64_t>(Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
+    std::memset(reinterpret_cast<void*>(CallRetMid - 128), 0, 256);
+    Frame->State.callret_sp = CallRetMid;
+    RegisterDoneSentinel();
+
+    vixl::aarch64::Decoder Decoder;
+    CountingSimulator Sim(&Decoder);
+    Sim.WriteXRegister(0, reinterpret_cast<int64_t>(Frame));
+    Sim.WriteXRegister(1, 0);
+    const auto* DispatchEntry = reinterpret_cast<const vixl::aarch64::Instruction*>(Impl()->Dispatcher->GetBufferBase());
+    Sim.RunFrom(DispatchEntry);
+    return Sim.DynamicInstructions;
+  }
+
+  void ResetCodeCache() {
+    {
+      auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSection(CTX->GetCodeInvalidationMutex(), Thread);
+      CTX->InvalidateCodeBuffersCodeRange(reinterpret_cast<uint64_t>(CodeBuf), CodeBufSize);
+      CTX->InvalidateThreadCachedCodeRange(Thread, reinterpret_cast<uint64_t>(CodeBuf), CodeBufSize);
+    }
+    SyscallHandler.ProtectedPages.clear();
+    RegisterDoneSentinel();
+  }
+#endif
+
   uintptr_t CompileAt(size_t Offset, uint64_t MaxInst = 0) {
     const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
     Capture.Compile(*CTX, Thread, GuestRIP, MaxInst);
+    return Thread->LookupCache->FindBlock(Thread, GuestRIP);
+  }
+
+  uintptr_t CompileExecAt(size_t Offset, uint64_t MaxInst = 0) {
+    const uint64_t GuestRIP = reinterpret_cast<uint64_t>(CodeBuf + Offset);
+    CTX->CompileRIPCount(Thread, GuestRIP, MaxInst);
     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
   }
 
@@ -210,6 +300,18 @@ struct TinyLeafTestEnv {
     return std::ranges::any_of(Capture.Lines, [Mnemonic](const auto& Line) {
       return Line.starts_with(Mnemonic) && (Line.size() == Mnemonic.size() || Line[Mnemonic.size()] == ' ');
     });
+  }
+
+  size_t CountMnemonic(std::string_view Mnemonic) const {
+    return static_cast<size_t>(std::ranges::count_if(Capture.Lines, [Mnemonic](const auto& Line) {
+      return Line.starts_with(Mnemonic) && (Line.size() == Mnemonic.size() || Line[Mnemonic.size()] == ' ');
+    }));
+  }
+
+  size_t CountDisasm(std::string_view Needle) const {
+    return static_cast<size_t>(std::ranges::count_if(Capture.Lines, [Needle](const auto& Line) {
+      return Line.find(Needle) != fextl::string::npos;
+    }));
   }
 
   bool HasCallRetPush() const {
@@ -327,20 +429,20 @@ TEST_CASE("TinyLeafInline - memory-reading getter preserves exact callee RIP and
   CHECK(Env.Thread->LookupCache->FindBlock(Env.Thread, CallPC) == 0);
 }
 
-TEST_CASE("TinyLeafInline - rejects unsafe callees (stores, RSP access, >MAX_INLINED_LEAF_BODY_INSNS, branches, ret imm16)") {
+TEST_CASE("TinyLeafInline - rejects unsafe callees (RSP modification, loops, >MAX_INLINED_LEAF_BODY_INSNS, >MAX_INLINED_LEAF_BLOCKS, ret imm16)") {
   TinyLeafTestEnv Env;
 
-  // 1) Memory store: mov [rcx], eax; ret
+  // 1) Direct RSP modification: add rsp, 8; ret
   Env.WriteCallRel32(0x000, 0x100);
   Env.WriteBytes(0x005, {0xC3});
-  Env.WriteBytes(0x100, {0x89, 0x01, 0xC3});
+  Env.WriteBytes(0x100, {0x48, 0x83, 0xC4, 0x08, 0xC3});
   REQUIRE(Env.CompileAt(0x000) != 0);
   CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
 
-  // 2) Touches RSP: mov rax, [rsp + 8]; ret
+  // 2) Writes to RSP via MOV: mov rsp, rcx; ret
   Env.WriteCallRel32(0x020, 0x120);
   Env.WriteBytes(0x025, {0xC3});
-  Env.WriteBytes(0x120, {0x48, 0x8B, 0x44, 0x24, 0x08, 0xC3});
+  Env.WriteBytes(0x120, {0x48, 0x89, 0xCC, 0xC3});
   REQUIRE(Env.CompileAt(0x020) != 0);
   CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
 
@@ -351,7 +453,7 @@ TEST_CASE("TinyLeafInline - rejects unsafe callees (stores, RSP access, >MAX_INL
   REQUIRE(Env.CompileAt(0x040) != 0);
   CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
 
-  // 4) > MAX_INLINED_LEAF_BODY_INSNS body instructions (17x inc eax; ret) rejected, while exact boundary (16x) inlines
+  // 4) > MAX_INLINED_LEAF_BODY_INSNS body instructions (25x inc eax; ret) rejected, while exact boundary (24x) inlines
   constexpr size_t MaxBody = FEXCore::Frontend::Decoder::MAX_INLINED_LEAF_BODY_INSNS;
   Env.WriteCallRel32(0x060, 0x200);
   Env.WriteBytes(0x065, {0xC3});
@@ -376,10 +478,10 @@ TEST_CASE("TinyLeafInline - rejects unsafe callees (stores, RSP access, >MAX_INL
     CHECK(Decoded->InlinedLeaves.at(CallPC).NumBodyInstructions == MaxBody);
   }
 
-  // 5) Branch inside callee: test ecx, ecx; jz +0; ret
+  // 5) Backward conditional branch (loop) inside callee: dec ecx; jnz -4; ret
   Env.WriteCallRel32(0x080, 0x180);
   Env.WriteBytes(0x085, {0xC3});
-  Env.WriteBytes(0x180, {0x85, 0xC9, 0x74, 0x00, 0xC3});
+  Env.WriteBytes(0x180, {0xFF, 0xC9, 0x75, 0xFC, 0xC3});
   REQUIRE(Env.CompileAt(0x080) != 0);
   CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
 
@@ -396,6 +498,134 @@ TEST_CASE("TinyLeafInline - rejects unsafe callees (stores, RSP access, >MAX_INL
   Env.WriteBytes(0x1C0, {0x31, 0xC0, 0xC3});
   REQUIRE(Env.CompileAt(0x0C0, /*MaxInst=*/1) != 0);
   CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
+
+  // 8) Forward branch exceeding MAX_INLINED_LEAF_SPAN (>256B): test ecx, ecx; jz rel32(+0x120); ret
+  Env.WriteCallRel32(0x1000, 0x1100);
+  Env.WriteBytes(0x1005, {0xC3});
+  Env.WriteBytes(0x1100, {0x85, 0xC9, 0x0F, 0x84, 0x20, 0x01, 0x00, 0x00, 0xC3});
+  Env.WriteBytes(0x1228, {0x31, 0xC0, 0xC3});
+  REQUIRE(Env.CompileAt(0x1000) != 0);
+  CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
+
+  // 9) More than MAX_INLINED_LEAF_BLOCKS (7 blocks from 6 cascaded jz checks)
+  Env.WriteCallRel32(0x1020, 0x1300);
+  Env.WriteBytes(0x1025, {0xC3});
+  size_t Off = 0x1300;
+  for (int i = 0; i < 6; ++i) {
+    // cmp eax, i; je +0x30 (all jumping to a late ret block -> 7 distinct blocks total)
+    const uint8_t TargetRel = static_cast<uint8_t>(0x1340 - (Off + 5));
+    Env.WriteBytes(Off, {0x83, 0xF8, static_cast<uint8_t>(i), 0x74, TargetRel});
+    Off += 5;
+  }
+  Env.WriteBytes(Off, {0xC3});
+  Env.WriteBytes(0x1340, {0x31, 0xC0, 0xC3});
+  REQUIRE(Env.CompileAt(0x1020) != 0);
+  CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
+}
+
+TEST_CASE("TinyLeafInline - 3-early-return 7-block leaf rejects without Worklist overflow and 6-block boundary inlines cleanly") {
+  // 1) 3-early-return leaf (`if (!s) return -1; if (s->a < 0) return -2; if (s->b > 9) return -3; return s->c;`):
+  //    3 cascaded Jcc blocks + 3 distinct early-return blocks + 1 fallthrough return = 7 blocks (> MAX_INLINED_LEAF_BLOCKS).
+  //    Must be cleanly rejected without writing past Worklist[MAX_INLINED_LEAF_BLOCKS - 1].
+  {
+    TinyLeafTestEnv Env;
+    Env.WriteCallRel32(0x000, 0x200);
+    Env.WriteBytes(0x005, {0xC3});
+    Env.WriteBytes(0x200, {
+                            0x48, 0x85, 0xC9,             // +0x200: test rcx, rcx
+                            0x74, 0x0F,                   // +0x203: jz   +0x214
+                            0x83, 0x39, 0x00,             // +0x205: cmp  dword [rcx], 0
+                            0x7C, 0x10,                   // +0x208: jl   +0x21A
+                            0x83, 0x79, 0x04, 0x09,       // +0x20A: cmp  dword [rcx + 4], 9
+                            0x7F, 0x10,                   // +0x20E: jg   +0x220
+                            0x8B, 0x41, 0x08,             // +0x210: mov  eax, dword [rcx + 8]
+                            0xC3,                         // +0x213: ret
+                            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // +0x214: mov  eax, -1
+                            0xC3,                         // +0x219: ret
+                            0xB8, 0xFE, 0xFF, 0xFF, 0xFF, // +0x21A: mov  eax, -2
+                            0xC3,                         // +0x21F: ret
+                            0xB8, 0xFD, 0xFF, 0xFF, 0xFF, // +0x220: mov  eax, -3
+                            0xC3,                         // +0x225: ret
+                          });
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    CHECK(Decoded->InlinedLeaves.empty());
+    CHECK(Decoded->Blocks.size() == 2);
+
+    // 2) Exact MAX_INLINED_LEAF_BLOCKS (6 blocks): 3 cascaded Jcc checks where the 2nd and 3rd share
+    //    an early-return block (6 distinct blocks total -> WorklistTail reaches 6 cleanly and inlines).
+    Env.WriteCallRel32(0x040, 0x280);
+    Env.WriteBytes(0x045, {0xC3});
+    Env.WriteBytes(0x280, {
+                            0x48, 0x85, 0xC9,             // +0x280: test rcx, rcx
+                            0x74, 0x0F,                   // +0x283: jz   +0x294
+                            0x83, 0x39, 0x00,             // +0x285: cmp  dword [rcx], 0
+                            0x7C, 0x10,                   // +0x288: jl   +0x29A
+                            0x83, 0x79, 0x04, 0x09,       // +0x28A: cmp  dword [rcx + 4], 9
+                            0x7F, 0x0A,                   // +0x28E: jg   +0x29A (shared early-return block)
+                            0x8B, 0x41, 0x08,             // +0x290: mov  eax, dword [rcx + 8]
+                            0xC3,                         // +0x293: ret
+                            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // +0x294: mov  eax, -1
+                            0xC3,                         // +0x299: ret
+                            0xB8, 0xFE, 0xFF, 0xFF, 0xFF, // +0x29A: mov  eax, -2
+                            0xC3,                         // +0x29F: ret
+                          });
+    REQUIRE(Env.CompileAt(0x040) != 0);
+    const auto* Decoded6 = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    const uint64_t Call6PC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x040);
+    REQUIRE(Decoded6->InlinedLeaves.contains(Call6PC));
+    CHECK(Decoded6->InlinedLeaves.at(Call6PC).NumBlocks == FEXCore::Frontend::Decoder::MAX_INLINED_LEAF_BLOCKS);
+  }
+
+#if defined(__aarch64__) || defined(_M_ARM_64) || defined(VIXL_SIMULATOR)
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+    Env.WriteCallRel32(0x000, 0x200);
+    Env.WriteBytes(0x005, {0xC3});
+    Env.WriteBytes(0x200,
+                   {
+                     0x48, 0x85, 0xC9, 0x74, 0x0F, 0x83, 0x39, 0x00, 0x7C, 0x10, 0x83, 0x79, 0x04, 0x09, 0x7F, 0x10, 0x8B, 0x41, 0x08,
+                     0xC3, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF, 0xC3, 0xB8, 0xFD, 0xFF, 0xFF, 0xFF, 0xC3,
+                   });
+    Env.WriteCallRel32(0x040, 0x280);
+    Env.WriteBytes(0x045, {0xC3});
+    Env.WriteBytes(0x280, {
+                            0x48, 0x85, 0xC9, 0x74, 0x0F, 0x83, 0x39, 0x00, 0x7C, 0x10, 0x83, 0x79, 0x04, 0x09, 0x7F, 0x0A,
+                            0x8B, 0x41, 0x08, 0xC3, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF, 0xC3,
+                          });
+
+    struct S {
+      int32_t a;
+      int32_t b;
+      int32_t c;
+    };
+    auto RunWith = [&](size_t EntryOff, const S* Ptr) -> int32_t {
+      auto& State = Env.Thread->CurrentFrame->State;
+      if (Ptr) {
+        std::memcpy(Env.DataBuf, Ptr, sizeof(S));
+        State.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(Env.DataBuf);
+      } else {
+        State.gregs[FEXCore::X86State::REG_RCX] = 0;
+      }
+      Env.RunGuestAt(EntryOff, Env.StackTop());
+      return static_cast<int32_t>(State.gregs[FEXCore::X86State::REG_RAX]);
+    };
+
+    const S NegA {-5, 3, 77};
+    const S BigB {1, 10, 77};
+    const S Valid {1, 9, 42};
+    // 7-block leaf (rejected -> normal call/ret):
+    CHECK(RunWith(0x000, nullptr) == -1);
+    CHECK(RunWith(0x000, &NegA) == -2);
+    CHECK(RunWith(0x000, &BigB) == -3);
+    CHECK(RunWith(0x000, &Valid) == 42);
+    // 6-block leaf (inlined at exact MAX_INLINED_LEAF_BLOCKS boundary):
+    CHECK(RunWith(0x040, nullptr) == -1);
+    CHECK(RunWith(0x040, &NegA) == -2);
+    CHECK(RunWith(0x040, &BigB) == -2);
+    CHECK(RunWith(0x040, &Valid) == 42);
+  }
+#endif
 }
 
 TEST_CASE("TinyLeafInline - 4-insn max boundary and consecutive inlined calls in one basic block") {
@@ -607,7 +837,7 @@ TEST_CASE("TinyLeafInline - SSE/SSE2/SSE3/SSSE3/SSE4.1 math leaves inline cleanl
 #endif
   }
 
-#ifdef VIXL_SIMULATOR
+#if defined(__aarch64__) || defined(_M_ARM_64) || defined(VIXL_SIMULATOR)
   // 3) Execute SSE dot-product + RIP-relative load leaf and verify exact float result, upper-YMM
   //    preservation, unchanged RSP, and architectural [RSP-8] == NextRIP.
   {
@@ -710,7 +940,7 @@ TEST_CASE("TinyLeafInline - AVX/AVX2/FMA3 128-bit and 256-bit leaves and VZEROUP
 #endif
   }
 
-#ifdef VIXL_SIMULATOR
+#if defined(__aarch64__) || defined(_M_ARM_64) || defined(VIXL_SIMULATOR)
   // 2) Execute VEX-128 FMA3 leaf and verify exact FMA result + upper YMM zeroing semantics
   {
     TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
@@ -846,7 +1076,7 @@ TEST_CASE("TinyLeafInline - BMI1 and BMI2 leaves inline and execute accurately")
 #endif
   }
 
-#ifdef VIXL_SIMULATOR
+#if defined(__aarch64__) || defined(_M_ARM_64) || defined(VIXL_SIMULATOR)
   {
     TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
     Env.WriteCallRel32(0x000, 0x200);
@@ -987,7 +1217,7 @@ TEST_CASE("TinyLeafInline - bounded depth-1 direct tail-call JMP following, tail
     CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
   }
 
-#ifdef VIXL_SIMULATOR
+#if defined(__aarch64__) || defined(_M_ARM_64) || defined(VIXL_SIMULATOR)
   // 3) Execute 1-hop JMP thunk -> SIMD math leaf and verify exact output
   {
     TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
@@ -1018,7 +1248,7 @@ TEST_CASE("TinyLeafInline - bounded depth-1 direct tail-call JMP following, tail
 #endif
 }
 
-TEST_CASE("TinyLeafInline - negative safety checks for SIMD/AVX/BMI stores, VEX RSP operands, gathers, maskmov, MXCSR, MMX, and crypto") {
+TEST_CASE("TinyLeafInline - negative safety checks for LOCK/XCHG/non-temporal stores, VEX RSP writes, gathers, maskmov, MXCSR, MMX, and crypto") {
   TinyLeafTestEnv Env;
 
   struct RejectedCase {
@@ -1027,29 +1257,20 @@ TEST_CASE("TinyLeafInline - negative safety checks for SIMD/AVX/BMI stores, VEX 
   };
 
   const RejectedCase Cases[] = {
-    // SIMD / AVX memory stores
-    {"movaps_store", {0x0F, 0x29, 0x01, 0xC3}},
-    {"movups_store", {0x0F, 0x11, 0x01, 0xC3}},
-    {"movss_store", {0xF3, 0x0F, 0x11, 0x01, 0xC3}},
-    {"movdqa_store", {0x66, 0x0F, 0x7F, 0x01, 0xC3}},
-    {"movq_store", {0x66, 0x0F, 0xD6, 0x01, 0xC3}},
+    // Non-temporal stores, atomic/locked ops, XCHG, BT memory
     {"movntps_store", {0x0F, 0x2B, 0x01, 0xC3}},
-    {"extractps_store", {0x66, 0x0F, 0x3A, 0x17, 0x01, 0x00, 0xC3}},
-    {"vmovups_ymm_store", {0xC5, 0xFC, 0x11, 0x01, 0xC3}},
-    {"vmovaps_xmm_store", {0xC5, 0xF8, 0x29, 0x01, 0xC3}},
-    {"vextractf128_store", {0xC4, 0xE3, 0x7D, 0x19, 0x01, 0x01, 0xC3}},
-    {"vcvtps2ph_store", {0xC4, 0xE3, 0x7D, 0x1D, 0x01, 0x00, 0xC3}},
-    // RSP in VEX Dest, Src[0], Src[1], and memory base
-    {"vaddps_mem_rsp", {0xC5, 0xF0, 0x58, 0x04, 0x24, 0xC3}},
+    {"movntdq_store", {0x66, 0x0F, 0xE7, 0x01, 0xC3}},
+    {"vmovntps_store", {0xC5, 0xFC, 0x2B, 0x01, 0xC3}},
+    {"lock_add_mem", {0xF0, 0x01, 0x01, 0xC3}},
+    {"xchg_mem", {0x87, 0x01, 0xC3}},
+    {"bt_mem_reg", {0x0F, 0xA3, 0x01, 0xC3}},
+    {"bt_mem_imm", {0x0F, 0xBA, 0x21, 0x03, 0xC3}},
+    // RSP modification in VEX/BMI destinations (including MULX second dest Src[0])
     {"vmovd_dest_esp", {0xC5, 0xF9, 0x7E, 0xC4, 0xC3}},
-    {"vmovd_src_esp", {0xC5, 0xF9, 0x6E, 0xC4, 0xC3}},
-    {"shlx_src1_rsp", {0xC4, 0xE2, 0xD9, 0xF7, 0xC1, 0xC3}},
     {"shlx_dest_rsp", {0xC4, 0xE2, 0xE9, 0xF7, 0xE1, 0xC3}},
-    {"shlx_src0_rsp", {0xC4, 0xE2, 0xE9, 0xF7, 0xC4, 0xC3}},
     {"mulx_src0_rsp", {0xC4, 0xE2, 0xDB, 0xF6, 0xC1, 0xC3}},
     {"mulx_dest_rsp", {0xC4, 0xE2, 0xE3, 0xF6, 0xE1, 0xC3}},
     {"blsr_dest_rsp", {0xC4, 0xE2, 0xD8, 0xF3, 0xC9, 0xC3}},
-    {"blsr_src0_rsp", {0xC4, 0xE2, 0xF8, 0xF3, 0xCC, 0xC3}},
     // VSIB gathers and masked memory ops
     {"vpgatherdd", {0xC4, 0xE2, 0x69, 0x90, 0x04, 0x89, 0xC3}},
     {"vgatherdps", {0xC4, 0xE2, 0x6D, 0x92, 0x04, 0x89, 0xC3}},
@@ -1156,3 +1377,886 @@ TEST_CASE("TinyLeafInline - faulting SIMD load preserves exact callee RIP and pu
   REQUIRE(TailLdrQ != TailInsns.end());
   CHECK(Env.Impl()->RestoreRIPFromHostPC(Env.Thread, reinterpret_cast<uint64_t>(&*TailLdrQ)) == TailLeafPC);
 }
+
+TEST_CASE("TinyLeafInline - memory-writing Win64 sret leaves, LocalMemoryForwarding guard elision, and return-address hijack safety") {
+  // 1) Stack-allocated Win64 sret Vec4 leaf: LocalMemoryForwarding proves [rcx] = [rsp+0x20] is
+  //    disjoint from [rsp-8], folds away the verified-return cbnz completely, and forwards the Vec4.
+  {
+    TinyLeafTestEnv Env;
+
+    // Caller at +0x000:
+    //   lea    rcx, [rsp + 0x20]  (5B: 48 8D 4C 24 20)
+    //   call   +0x200             (5B)
+    //   movups xmm2, [rsp + 0x20] (5B: 0F 10 54 24 20)
+    //   ret                       (1B)
+    Env.WriteBytes(0x000, {0x48, 0x8D, 0x4C, 0x24, 0x20});
+    Env.WriteCallRel32(0x005, 0x200);
+    Env.WriteBytes(0x00A, {0x0F, 0x10, 0x54, 0x24, 0x20, 0xC3});
+
+    // Leaf at +0x200: Vec4Add(sret rcx, const Vec4* rdx, const Vec4* r8)
+    //   movups xmm0, [rdx]        (3B: 0F 10 02)
+    //   addps  xmm0, [r8]         (4B: 41 0F 58 00)
+    //   movups [rcx], xmm0        (3B: 0F 11 01)
+    //   mov    rax, rcx           (3B: 48 89 C8)
+    //   ret                       (1B: C3)
+    Env.WriteBytes(0x200, {
+                            0x0F, 0x10, 0x02,       // movups xmm0, [rdx]
+                            0x41, 0x0F, 0x58, 0x00, // addps  xmm0, [r8]
+                            0x0F, 0x11, 0x01,       // movups [rcx], xmm0
+                            0x48, 0x89, 0xC8,       // mov    rax, rcx
+                            0xC3,                   // ret
+                          });
+
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    const uint64_t CallPC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x005);
+    REQUIRE(Decoded->InlinedLeaves.contains(CallPC));
+    const auto& Leaf = Decoded->InlinedLeaves.at(CallPC);
+    CHECK(Leaf.HasMemoryWrite);
+    CHECK(Leaf.NeedsReturnAddrCheck);
+    CHECK(Leaf.NumBodyInstructions == 4);
+#ifdef VIXL_DISASSEMBLER
+    // LocalMemoryForwarding eliminated the verified-return guard (`cbnz`), leaving only the
+    // caller's own RET CallRetStack check (1 cbnz total), and forwarded `[rsp+0x20]` -> xmm2
+    // so only the 2 vector input loads (`[rdx]` and `[r8]`) remain.
+    CHECK(!Env.HasMnemonic("bl"));
+    CHECK(!Env.HasCallRetPush());
+    const size_t StackSretCbnz = Env.CountMnemonic("cbnz");
+    fextl::string DisasmDump;
+    for (const auto& L : Env.Capture.Lines) {
+      DisasmDump += L;
+      DisasmDump += '\n';
+    }
+    INFO("StackSret disasm:\n" << DisasmDump);
+    CHECK(StackSretCbnz <= 1);
+    // Count 128-bit vector loads (ldr qN, [...]) — must be only 2 ([rdx] and [r8]), NOT 3!
+    CHECK(Env.CountDisasm("ldr q") == 2);
+#endif
+  }
+
+  // 2) Heap-allocated pointer write: keeps verified-return cbnz guard (cannot alias-prove heap vs RSP).
+  {
+    TinyLeafTestEnv Env;
+    Env.WriteCallRel32(0x000, 0x200);
+    Env.WriteBytes(0x005, {0xC3});
+    Env.WriteBytes(0x200, {
+                            0x0F, 0x10, 0x02,       // movups xmm0, [rdx]
+                            0x41, 0x0F, 0x58, 0x00, // addps  xmm0, [r8]
+                            0x0F, 0x11, 0x01,       // movups [rcx], xmm0
+                            0x48, 0x89, 0xC8,       // mov    rax, rcx
+                            0xC3,                   // ret
+                          });
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    const uint64_t CallPC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x000);
+    REQUIRE(Decoded->InlinedLeaves.contains(CallPC));
+    CHECK(Decoded->InlinedLeaves.at(CallPC).HasMemoryWrite);
+    CHECK(Decoded->InlinedLeaves.at(CallPC).NeedsReturnAddrCheck);
+#ifdef VIXL_DISASSEMBLER
+    CHECK(!Env.HasMnemonic("bl"));
+    CHECK(!Env.HasCallRetPush());
+    // 1 cbnz for the live verified-return guard + 1 cbnz for the caller's own RET CallRetStack check.
+    CHECK(Env.CountMnemonic("cbnz") >= 2);
+#endif
+  }
+
+#if defined(__aarch64__) || defined(_M_ARM_64) || defined(VIXL_SIMULATOR)
+  // 3) Execute both stack-sret (guard folded!) and heap-sret (guard live!) end-to-end.
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+
+    // Caller A (stack sret) at +0x000:
+    //   lea    rcx, [rsp - 0x40]  (not overlapping [rsp-8] -> actually [rsp+0x20] below StackTop)
+    //   Use [rsp + 0x10] (safe above InitialRSP - 8, inside DataBuf stack page).
+    Env.WriteBytes(0x000, {0x48, 0x8D, 0x4C, 0x24, 0x10}); // lea rcx, [rsp + 0x10]
+    Env.WriteCallRel32(0x005, 0x200);
+    Env.WriteBytes(0x00A, {0x0F, 0x10, 0x54, 0x24, 0x10, 0xC3}); // movups xmm2, [rsp + 0x10]; ret
+
+    // Caller B (heap sret) at +0x040: call +0x200; ret
+    Env.WriteCallRel32(0x040, 0x200);
+    Env.WriteBytes(0x045, {0xC3});
+
+    Env.WriteBytes(0x200, {
+                            0x0F, 0x10, 0x02,       // movups xmm0, [rdx]
+                            0x41, 0x0F, 0x58, 0x00, // addps  xmm0, [r8]
+                            0x0F, 0x11, 0x01,       // movups [rcx], xmm0
+                            0x48, 0x89, 0xC8,       // mov    rax, rcx
+                            0xC3,                   // ret
+                          });
+
+    alignas(16) const float A[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    alignas(16) const float B[4] = {10.5f, 20.5f, 30.5f, 40.5f};
+    std::memcpy(Env.DataBuf + 0x00, A, sizeof(A));
+    std::memcpy(Env.DataBuf + 0x20, B, sizeof(B));
+
+    auto& State = Env.Thread->CurrentFrame->State;
+    State.gregs[FEXCore::X86State::REG_RDX] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x00);
+    State.gregs[FEXCore::X86State::REG_R8] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x20);
+
+    const uint64_t StackA = Env.StackTop() - 0x40;
+    Env.RunGuestAt(0x000, StackA);
+    float OutA[4] {};
+    std::memcpy(OutA, State.xmm.sse.data[2], sizeof(OutA));
+    CHECK(OutA[0] == 11.5f);
+    CHECK(OutA[1] == 22.5f);
+    CHECK(OutA[2] == 33.5f);
+    CHECK(OutA[3] == 44.5f);
+    CHECK(State.gregs[FEXCore::X86State::REG_RAX] == StackA + 0x10);
+    CHECK(State.gregs[FEXCore::X86State::REG_RSP] == StackA + 8);
+
+    // Run heap-sret path writing into DataBuf + 0x40
+    State.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x40);
+    State.gregs[FEXCore::X86State::REG_RDX] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x00);
+    State.gregs[FEXCore::X86State::REG_R8] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x20);
+    Env.RunGuestAt(0x040, Env.StackTop());
+    float OutB[4] {};
+    std::memcpy(OutB, Env.DataBuf + 0x40, sizeof(OutB));
+    CHECK(OutB[0] == 11.5f);
+    CHECK(OutB[3] == 44.5f);
+    CHECK(State.gregs[FEXCore::X86State::REG_RAX] == reinterpret_cast<uint64_t>(Env.DataBuf + 0x40));
+  }
+
+  // 4) Adversarial return-address hijack: leaf writes [rcx] = rdx where rcx == [callee RSP]
+  //    (overwriting its own return address!). Must take the cold mismatch path to HijackTarget,
+  //    pop RSP += 8, preserve flags, and NOT touch CallRetStack.
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+
+    // Caller at +0x000: call +0x200; mov eax, 0xBAD0; ret
+    Env.WriteCallRel32(0x000, 0x200);
+    Env.WriteBytes(0x005, {0xB8, 0xD0, 0xBA, 0x00, 0x00, 0xC3});
+
+    // Hijack target at +0x100: setg al; movzx eax, al; or eax, 0x1330; ret
+    Env.WriteBytes(0x100, {
+                            0x0F, 0x9F, 0xC0,             // setg al (verifies flags preserved across mismatch exit!)
+                            0x0F, 0xB6, 0xC0,             // movzx eax, al
+                            0x0D, 0x30, 0x13, 0x00, 0x00, // or eax, 0x1330
+                            0xC3,                         // ret (pops SentinelStopRIP!)
+                          });
+
+    // Leaf at +0x200: mov [rcx], rdx; cmp r8d, r9d; ret
+    Env.WriteBytes(0x200, {
+                            0x48, 0x89, 0x11, // mov [rcx], rdx
+                            0x45, 0x39, 0xC8, // cmp r8d, r9d (10 > 3 -> ZF=0, SF==OF -> Greater!)
+                            0xC3,             // ret
+                          });
+
+    const uint64_t InitialRSP = Env.StackTop();
+    auto& State = Env.Thread->CurrentFrame->State;
+    const uint64_t InitialCallRetSP = State.callret_sp;
+    // Callee's RSP during leaf body is InitialRSP - 8.
+    State.gregs[FEXCore::X86State::REG_RCX] = InitialRSP - 8;
+    State.gregs[FEXCore::X86State::REG_RDX] = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x100);
+    State.gregs[FEXCore::X86State::REG_R8] = 10;
+    State.gregs[FEXCore::X86State::REG_R9] = 3;
+
+    Env.RunGuestAt(0x000, InitialRSP);
+    CHECK(State.gregs[FEXCore::X86State::REG_RAX] == 0x1331ULL);
+    CHECK(State.gregs[FEXCore::X86State::REG_RSP] == InitialRSP + 8);
+    // Hijack target's own `ret` pops exactly 1 CallRetStack slot (+0x10); the inlined leaf's
+    // mismatch ExitFunction(BranchHint::None) must NOT pop a second slot.
+    CHECK(State.callret_sp == InitialCallRetSP + 0x10);
+  }
+
+  // 5) Flag preservation across verified-return RET (both integer CF/ZF/SF/OF and float NaN PF).
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+
+    // Caller A at +0x000: call +0x200; setg al; setc dl; ret
+    Env.WriteCallRel32(0x000, 0x200);
+    Env.WriteBytes(0x005, {0x0F, 0x9F, 0xC0, 0x0F, 0x92, 0xC2, 0xC3});
+
+    // Leaf A at +0x200: mov [rcx], r8d; cmp r8d, r9d; ret
+    Env.WriteBytes(0x200, {0x44, 0x89, 0x01, 0x45, 0x39, 0xC8, 0xC3});
+
+    // Caller B at +0x040: call +0x240; setp al; ret
+    Env.WriteCallRel32(0x040, 0x240);
+    Env.WriteBytes(0x045, {0x0F, 0x9A, 0xC0, 0xC3});
+
+    // Leaf B at +0x240: movss [rcx], xmm0; ucomiss xmm0, xmm1; ret
+    Env.WriteBytes(0x240, {0xF3, 0x0F, 0x11, 0x01, 0x0F, 0x2E, 0xC1, 0xC3});
+
+    auto& State = Env.Thread->CurrentFrame->State;
+    State.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(Env.DataBuf);
+    State.gregs[FEXCore::X86State::REG_R8] = 5;
+    State.gregs[FEXCore::X86State::REG_R9] = 10;
+    State.gregs[FEXCore::X86State::REG_RAX] = 0;
+    State.gregs[FEXCore::X86State::REG_RDX] = 0;
+    Env.RunGuestAt(0x000, Env.StackTop());
+    // 5 < 10: Greater=0, Carry=1
+    CHECK((State.gregs[FEXCore::X86State::REG_RAX] & 0xFF) == 0);
+    CHECK((State.gregs[FEXCore::X86State::REG_RDX] & 0xFF) == 1);
+
+    State.gregs[FEXCore::X86State::REG_R8] = 20;
+    State.gregs[FEXCore::X86State::REG_R9] = 10;
+    Env.RunGuestAt(0x000, Env.StackTop());
+    // 20 > 10: Greater=1, Carry=0
+    CHECK((State.gregs[FEXCore::X86State::REG_RAX] & 0xFF) == 1);
+    CHECK((State.gregs[FEXCore::X86State::REG_RDX] & 0xFF) == 0);
+
+    // Float NaN parity test: ucomiss(NaN, 1.0f) sets PF=1
+    const uint32_t QNaN = 0x7FC00000U;
+    const uint32_t OneF = 0x3F800000U;
+    State.xmm.sse.data[0][0] = QNaN;
+    State.xmm.sse.data[1][0] = OneF;
+    State.gregs[FEXCore::X86State::REG_RAX] = 0;
+    Env.RunGuestAt(0x040, Env.StackTop());
+    CHECK((State.gregs[FEXCore::X86State::REG_RAX] & 0xFF) == 1);
+
+    // Ordered comparison: ucomiss(1.0f, 1.0f) sets PF=0
+    State.xmm.sse.data[0][0] = OneF;
+    State.xmm.sse.data[1][0] = OneF;
+    State.gregs[FEXCore::X86State::REG_RAX] = 0xFF;
+    Env.RunGuestAt(0x040, Env.StackTop());
+    CHECK((State.gregs[FEXCore::X86State::REG_RAX] & 0xFF) == 0);
+  }
+#endif
+}
+
+TEST_CASE("TinyLeafInline - Win64 shadow space and 5th+ stack argument leaves inline with zero verified-return check") {
+  // 1) Compile & metadata checks: [rsp+0x08] write + [rsp+0x28]/[rsp+0x30] reads -> NeedsReturnAddrCheck == false!
+  {
+    TinyLeafTestEnv Env;
+
+    Env.WriteCallRel32(0x000, 0x200);
+    Env.WriteBytes(0x005, {0xC3});
+
+    // Leaf at +0x200:
+    //   mov    [rsp + 0x08], rcx      (5B: 48 89 4C 24 08)  - Win64 shadow space spill (disjoint from [rsp, rsp+8))
+    //   movss  xmm0, [rsp + 0x28]     (6B: F3 0F 10 44 24 28) - 5th Win64 argument
+    //   addss  xmm0, [rsp + 0x30]     (6B: F3 0F 58 44 24 30) - 6th Win64 argument
+    //   mov    rax, [rsp + 0x08]      (5B: 48 8B 44 24 08)
+    //   ret                           (1B: C3)
+    Env.WriteBytes(0x200, {
+                            0x48, 0x89, 0x4C, 0x24, 0x08,
+                            0xF3, 0x0F, 0x10, 0x44, 0x24, 0x28,
+                            0xF3, 0x0F, 0x58, 0x44, 0x24, 0x30,
+                            0x48, 0x8B, 0x44, 0x24, 0x08,
+                            0xC3,
+                          });
+
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    const uint64_t CallPC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x000);
+    REQUIRE(Decoded->InlinedLeaves.contains(CallPC));
+    const auto& Leaf = Decoded->InlinedLeaves.at(CallPC);
+    CHECK(Leaf.UsesRSP);
+    CHECK(Leaf.HasMemoryWrite);
+    CHECK(!Leaf.NeedsReturnAddrCheck);
+    CHECK(Decoded->Blocks.size() == 1);
+#ifdef VIXL_DISASSEMBLER
+    CHECK(!Env.HasMnemonic("bl"));
+    CHECK(!Env.HasCallRetPush());
+    // Only the caller's own RET CallRetStack check (1 cbnz); zero verified-return guard!
+    CHECK(Env.CountMnemonic("cbnz") <= 1);
+#endif
+
+    // Verify writing to [rsp + 0] or [rsp + 4] DOES require verified-return check!
+    Env.WriteCallRel32(0x040, 0x240);
+    Env.WriteBytes(0x045, {0xC3});
+    Env.WriteBytes(0x240, {0x48, 0x89, 0x0C, 0x24, 0xC3}); // mov [rsp], rcx; ret
+    REQUIRE(Env.CompileAt(0x040) != 0);
+    CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.at(reinterpret_cast<uint64_t>(Env.CodeBuf + 0x040))
+            .NeedsReturnAddrCheck);
+
+    Env.WriteCallRel32(0x080, 0x280);
+    Env.WriteBytes(0x085, {0xC3});
+    Env.WriteBytes(0x280, {0x89, 0x4C, 0x24, 0x04, 0xC3}); // mov [rsp+4], ecx; ret
+    REQUIRE(Env.CompileAt(0x080) != 0);
+    CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.at(reinterpret_cast<uint64_t>(Env.CodeBuf + 0x080))
+            .NeedsReturnAddrCheck);
+  }
+
+#if defined(__aarch64__) || defined(_M_ARM_64) || defined(VIXL_SIMULATOR)
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+    // Real Win64 caller frame: sub rsp, 0x38; call +0x200; add rsp, 0x38; ret
+    Env.WriteBytes(0x000, {0x48, 0x83, 0xEC, 0x38}); // sub rsp, 0x38
+    Env.WriteCallRel32(0x004, 0x200);
+    Env.WriteBytes(0x009, {0x48, 0x83, 0xC4, 0x38, 0xC3}); // add rsp, 0x38; ret
+    Env.WriteBytes(0x200, {
+                            0x48, 0x89, 0x4C, 0x24, 0x08,
+                            0xF3, 0x0F, 0x10, 0x44, 0x24, 0x28,
+                            0xF3, 0x0F, 0x58, 0x44, 0x24, 0x30,
+                            0x48, 0x8B, 0x44, 0x24, 0x08,
+                            0xC3,
+                          });
+
+    const uint64_t InitialRSP = Env.StackTop();
+    // After `sub rsp, 0x38` + `call` push (-8), callee RSP == InitialRSP - 0x40.
+    // So callee [rsp + 0x08] == InitialRSP - 0x38 (shadow space),
+    // callee [rsp + 0x28] == InitialRSP - 0x18 (5th arg),
+    // callee [rsp + 0x30] == InitialRSP - 0x10 (6th arg), and [InitialRSP] holds SentinelStopRIP.
+    const float Arg5 = 12.25f;
+    const float Arg6 = 7.75f;
+    std::memcpy(reinterpret_cast<void*>(InitialRSP - 0x18), &Arg5, sizeof(Arg5));
+    std::memcpy(reinterpret_cast<void*>(InitialRSP - 0x10), &Arg6, sizeof(Arg6));
+
+    auto& State = Env.Thread->CurrentFrame->State;
+    State.gregs[FEXCore::X86State::REG_RCX] = 0xCAFE'1234'5678'9ABCULL;
+    Env.RunGuestAt(0x000, InitialRSP);
+
+    CHECK(std::bit_cast<float>(static_cast<uint32_t>(State.xmm.sse.data[0][0])) == 20.0f);
+    CHECK(State.gregs[FEXCore::X86State::REG_RAX] == 0xCAFE'1234'5678'9ABCULL);
+    CHECK(*reinterpret_cast<uint64_t*>(InitialRSP - 0x38) == 0xCAFE'1234'5678'9ABCULL);
+    CHECK(State.gregs[FEXCore::X86State::REG_RSP] == InitialRSP + 8);
+  }
+#endif
+}
+
+TEST_CASE("TinyLeafInline - acyclic forward multi-block leaves (null-check, diamond merge, Ray-AABB slab, and 1-hop thunk -> diamond)") {
+  // 1) Null-check early-return + diamond merge + 1-hop tail-jump -> diamond
+  {
+    TinyLeafTestEnv Env;
+
+    // Caller at +0x000: call +0x200; add eax, 1; ret
+    Env.WriteCallRel32(0x000, 0x200);
+    Env.WriteBytes(0x005, {0x83, 0xC0, 0x01, 0xC3});
+
+    // Null-check early-return leaf at +0x200 (3 blocks):
+    //   +0x200: test rcx, rcx        (3B: 48 85 C9)
+    //   +0x203: jz   +0x20A (+5)     (2B: 74 05)
+    //   +0x205: mov  eax, [rcx+0x10] (3B: 8B 41 10)
+    //   +0x208: ret                  (1B: C3)
+    //   +0x209: nop                  (1B: 90)
+    //   +0x20A: xor  eax, eax        (2B: 31 C0)
+    //   +0x20C: ret                  (1B: C3)
+    Env.WriteBytes(0x200, {
+                            0x48, 0x85, 0xC9, // test rcx, rcx
+                            0x74, 0x05,       // jz +0x20A
+                            0x8B, 0x41, 0x10, // mov eax, [rcx + 0x10]
+                            0xC3,             // ret
+                            0x90,             // nop (padding between blocks)
+                            0x31, 0xC0,       // xor eax, eax
+                            0xC3,             // ret
+                          });
+
+    REQUIRE(Env.CompileAt(0x000) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    const uint64_t CallPC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x000);
+    REQUIRE(Decoded->InlinedLeaves.contains(CallPC));
+    const auto& Leaf = Decoded->InlinedLeaves.at(CallPC);
+    CHECK(Leaf.NumBlocks == 3);
+    CHECK(Leaf.HasMemoryAccess);
+    CHECK(!Leaf.HasMemoryWrite);
+    CHECK(!Leaf.NeedsReturnAddrCheck);
+#ifdef VIXL_DISASSEMBLER
+    CHECK(!Env.HasMnemonic("bl"));
+    CHECK(!Env.HasCallRetPush());
+#endif
+  }
+
+#if defined(__aarch64__) || defined(_M_ARM_64) || defined(VIXL_SIMULATOR)
+  // 2) Execute null-check early-return on BOTH null and non-null paths
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+    Env.WriteCallRel32(0x000, 0x200);
+    Env.WriteBytes(0x005, {0x83, 0xC0, 0x01, 0xC3}); // add eax, 1; ret
+    Env.WriteBytes(0x200, {
+                            0x48, 0x85, 0xC9,
+                            0x74, 0x05,
+                            0x8B, 0x41, 0x10,
+                            0xC3,
+                            0x90,
+                            0x31, 0xC0,
+                            0xC3,
+                          });
+
+    const uint32_t Val = 41;
+    std::memcpy(Env.DataBuf + 0x10, &Val, sizeof(Val));
+
+    auto& State = Env.Thread->CurrentFrame->State;
+    State.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(Env.DataBuf);
+    Env.RunGuestAt(0x000, Env.StackTop());
+    CHECK(State.gregs[FEXCore::X86State::REG_RAX] == 42);
+
+    State.gregs[FEXCore::X86State::REG_RCX] = 0;
+    Env.RunGuestAt(0x000, Env.StackTop());
+    CHECK(State.gregs[FEXCore::X86State::REG_RAX] == 1);
+  }
+
+  // 3) Execute diamond with merge JMP + memory write + 1-hop tail-jump thunk into diamond!
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+
+    // Caller at +0x000: call +0x180 (thunk -> diamond at +0x200); ret
+    Env.WriteCallRel32(0x000, 0x180);
+    Env.WriteBytes(0x005, {0xC3});
+    Env.WriteJmpRel32(0x180, 0x200);
+
+    // Diamond leaf at +0x200 (4 blocks: entry, else, then, merge):
+    //   +0x200: cmp  edx, 0           (3B: 83 FA 00)
+    //   +0x203: jg   +0x20D (+8)      (2B: 7F 08)
+    //   +0x205: mov  dword [rcx], 10  (6B: C7 01 0A 00 00 00)
+    //   +0x20B: jmp  +0x213 (+6)      (2B: EB 06)
+    //   +0x20D: mov  dword [rcx], 20  (6B: C7 01 14 00 00 00)
+    //   +0x213: mov  eax, [rcx]       (2B: 8B 01)
+    //   +0x215: add  eax, 5           (3B: 83 C0 05)
+    //   +0x218: ret                   (1B: C3)
+    Env.WriteBytes(0x200, {
+                            0x83, 0xFA, 0x00,
+                            0x7F, 0x08,
+                            0xC7, 0x01, 0x0A, 0x00, 0x00, 0x00,
+                            0xEB, 0x06,
+                            0xC7, 0x01, 0x14, 0x00, 0x00, 0x00,
+                            0x8B, 0x01,
+                            0x83, 0xC0, 0x05,
+                            0xC3,
+                          });
+
+    auto& State = Env.Thread->CurrentFrame->State;
+    State.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(Env.DataBuf);
+    State.gregs[FEXCore::X86State::REG_RDX] = static_cast<uint64_t>(-3);
+    Env.RunGuestAt(0x000, Env.StackTop());
+    CHECK(State.gregs[FEXCore::X86State::REG_RAX] == 15);
+    CHECK(*reinterpret_cast<uint32_t*>(Env.DataBuf) == 10);
+
+    State.gregs[FEXCore::X86State::REG_RDX] = 7;
+    Env.RunGuestAt(0x000, Env.StackTop());
+    CHECK(State.gregs[FEXCore::X86State::REG_RAX] == 25);
+    CHECK(*reinterpret_cast<uint32_t*>(Env.DataBuf) == 20);
+  }
+
+  // 4) Execute 2-level Ray-AABB slab early-out helper (5 blocks, ucomiss + ja + sret write)
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+
+    // Caller at +0x000: call +0x200; ret
+    Env.WriteCallRel32(0x000, 0x200);
+    Env.WriteBytes(0x005, {0xC3});
+
+    // RaySlab(xmm0=tMin, xmm1=tMax, xmm2=t0, xmm3=t1, rcx=outTMin):
+    //   maxss  xmm0, xmm2      (4B: F3 0F 5F C2)  +0x200
+    //   minss  xmm1, xmm3      (4B: F3 0F 5D CB)  +0x204
+    //   ucomiss xmm0, xmm1     (3B: 0F 2E C1)     +0x208
+    //   ja     .miss (+15)     (2B: 77 0F)        +0x20B -> +0x21C
+    //   ucomiss xmm1, xmm4     (3B: 0F 2E CC)     +0x20D (xmm4 = 0.0f)
+    //   jb     .miss (+10)     (2B: 72 0A)        +0x210 -> +0x21C
+    //   movss  [rcx], xmm0     (4B: F3 0F 11 01)  +0x212
+    //   mov    eax, 1          (5B: B8 01 00 00 00) +0x216
+    //   ret                    (1B: C3)           +0x21B
+    // .miss (+0x21C):
+    //   xor    eax, eax        (2B: 31 C0)        +0x21C
+    //   ret                    (1B: C3)           +0x21E
+    Env.WriteBytes(0x200, {
+                            0xF3, 0x0F, 0x5F, 0xC2,
+                            0xF3, 0x0F, 0x5D, 0xCB,
+                            0x0F, 0x2E, 0xC1,
+                            0x77, 0x0F,
+                            0x0F, 0x2E, 0xCC,
+                            0x72, 0x0A,
+                            0xF3, 0x0F, 0x11, 0x01,
+                            0xB8, 0x01, 0x00, 0x00, 0x00,
+                            0xC3,
+                            0x31, 0xC0,
+                            0xC3,
+                          });
+
+    auto RunSlab = [&](float TMin, float TMax, float T0, float T1, float& OutWritten) -> uint64_t {
+      auto& State = Env.Thread->CurrentFrame->State;
+      const float Zero = 0.0f;
+      OutWritten = -999.0f;
+      std::memcpy(Env.DataBuf, &OutWritten, sizeof(float));
+      State.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(Env.DataBuf);
+      State.xmm.sse.data[0][0] = std::bit_cast<uint32_t>(TMin);
+      State.xmm.sse.data[1][0] = std::bit_cast<uint32_t>(TMax);
+      State.xmm.sse.data[2][0] = std::bit_cast<uint32_t>(T0);
+      State.xmm.sse.data[3][0] = std::bit_cast<uint32_t>(T1);
+      State.xmm.sse.data[4][0] = std::bit_cast<uint32_t>(Zero);
+      Env.RunGuestAt(0x000, Env.StackTop());
+      std::memcpy(&OutWritten, Env.DataBuf, sizeof(float));
+      return State.gregs[FEXCore::X86State::REG_RAX];
+    };
+
+    float OutT = 0.0f;
+    // Hit: max(0.5, 1.25)=1.25 <= min(10.0, 4.0)=4.0, 4.0 >= 0.0
+    CHECK(RunSlab(0.5f, 10.0f, 1.25f, 4.0f, OutT) == 1);
+    CHECK(OutT == 1.25f);
+    // Miss 1: tMin > tMax (5.0 > 4.0)
+    CHECK(RunSlab(0.5f, 10.0f, 5.0f, 4.0f, OutT) == 0);
+    CHECK(OutT == -999.0f);
+    // Miss 2: tMax < 0.0 (-1.0 < 0.0)
+    CHECK(RunSlab(-5.0f, -1.0f, -3.0f, -2.0f, OutT) == 0);
+    CHECK(OutT == -999.0f);
+  }
+#endif
+}
+
+TEST_CASE("TinyLeafInline - faulting memory store preserves exact callee RIP and cross-page SMC invalidation") {
+  TinyLeafTestEnv Env;
+
+  // Store leaf on page 0 (+0x080) BEFORE caller on page 1 (+0x1000) (negative offset).
+  // Leaf: mov dword ptr [rcx + 0x10], eax; ret
+  Env.WriteBytes(0x080, {
+                          0x89, 0x41, 0x10, // mov dword ptr [rcx + 0x10], eax
+                          0xC3,             // ret
+                        });
+
+  Env.WriteCallRel32(0x1000, 0x080);
+  Env.WriteBytes(0x1005, {0xC3});
+
+  const uintptr_t HostCode = Env.CompileAt(0x1000);
+  REQUIRE(HostCode != 0);
+
+  const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+  const uint64_t CallPC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x1000);
+  const uint64_t LeafPC = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x080);
+  const uint64_t Page0 = reinterpret_cast<uint64_t>(Env.CodeBuf + 0x0000);
+  REQUIRE(Decoded->InlinedLeaves.contains(CallPC));
+  CHECK(Decoded->InlinedLeaves.at(CallPC).HasMemoryWrite);
+  CHECK(Decoded->LastFoldedBranch >= CallPC);
+  CHECK(Decoded->CodePages.contains(Page0));
+
+  // Locate `str w..., [..., #16]` (opcode 0xB9001000 mask 0xFFFFFC00) and verify exact callee LeafPC!
+  const auto* Tail = Env.Impl()->GetBlockInfoFromHostPC(Env.Thread, HostCode).InlineTail;
+  REQUIRE(Tail != nullptr);
+  const auto Insns = InstructionsUntilExit({reinterpret_cast<const uint32_t*>(HostCode), reinterpret_cast<const uint32_t*>(Tail)});
+  const auto StrW = std::ranges::find_if(Insns, [](uint32_t W) { return (W & 0xFFFFFC00U) == 0xB9001000U; });
+  REQUIRE(StrW != Insns.end());
+  CHECK(Env.Impl()->RestoreRIPFromHostPC(Env.Thread, reinterpret_cast<uint64_t>(&*StrW)) == LeafPC);
+
+  // Invalidating page 0 MUST invalidate caller block on page 1.
+  {
+    auto* CtxImpl = Env.Impl();
+    std::unique_lock Lock {CtxImpl->CodeInvalidationMutex};
+    Env.Thread->LookupCache->Shared->InvalidateRange(Page0, FEXCore::Utils::FEX_PAGE_SIZE);
+    Env.Thread->LookupCache->InvalidateCacheRange(Page0, FEXCore::Utils::FEX_PAGE_SIZE);
+  }
+  CHECK(Env.Thread->LookupCache->FindBlock(Env.Thread, CallPC) == 0);
+}
+
+TEST_CASE("TinyLeafInline - hot loop calling AVX2 sret memory-writing leaf preserves loop optimization and executes accurately") {
+#if defined(__aarch64__) || defined(_M_ARM_64) || defined(VIXL_SIMULATOR)
+  TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+
+  // Loop at +0x000 (16 iterations accumulating 256-bit AVX2 vector via inlined memory-writing leaf):
+  //   +0x000: call +0x200       (5B)
+  //   +0x005: add  rcx, 32      (4B: 48 83 C1 20)
+  //   +0x009: dec  edx          (2B: FF CA)
+  //   +0x00B: jnz  +0x000 (-13) (2B: 75 F3)
+  //   +0x00D: ret               (1B: C3)
+  Env.WriteCallRel32(0x000, 0x200);
+  Env.WriteBytes(0x005, {0x48, 0x83, 0xC1, 0x20, 0xFF, 0xCA, 0x75, 0xF3, 0xC3});
+
+  // Leaf at +0x200: vaddps ymm0, ymm0, ymm1; vmovups [rcx], ymm0; ret
+  Env.WriteBytes(0x200, {
+                          0xC5, 0xFC, 0x58, 0xC1, // vaddps  ymm0, ymm0, ymm1
+                          0xC5, 0xFC, 0x11, 0x01, // vmovups [rcx], ymm0
+                          0xC3,                   // ret
+                        });
+
+  alignas(32) const float Step[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  auto& State = Env.Thread->CurrentFrame->State;
+  std::memset(State.xmm.sse.data[0], 0, 16);
+  std::memset(State.avx_high[0], 0, 16);
+  std::memcpy(State.xmm.sse.data[1], Step, 16);
+  std::memcpy(State.avx_high[1], Step + 4, 16);
+  State.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(Env.DataBuf);
+  State.gregs[FEXCore::X86State::REG_RDX] = 16;
+
+  Env.RunGuestAt(0x000, Env.StackTop());
+
+  // Iteration 15 (last, offset 15*32 = 480) holds 16 * Step[0..7]
+  float Last[8] {};
+  std::memcpy(Last, Env.DataBuf + 15 * 32, sizeof(Last));
+  for (int i = 0; i < 8; ++i) {
+    CHECK(Last[i] == static_cast<float>(16 * (i + 1)));
+  }
+#endif
+}
+
+#ifdef VIXL_SIMULATOR
+TEST_CASE("TinyLeafInline - VIXL dynamic instruction benchmarks for Win64 game hot loops") {
+  constexpr uint32_t Iterations = 256;
+
+  // 1) Soft-body physics loop: Win64 sret Vec4AddMul + heap AccumForce (2 calls/iter).
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+
+    // Caller at page 0 (+0x000):
+    //   +0x000: sub    rsp, 0x48          (4B)
+    //   +0x004: lea    rcx, [rsp + 0x20]  (5B)
+    //   +0x009: call   +0x1000            (5B)
+    //   +0x00E: movups xmm2, [rsp + 0x20] (5B)
+    //   +0x013: addps  xmm3, xmm2         (3B)
+    //   +0x016: mov    rcx, r10           (3B)
+    //   +0x019: call   +0x1040            (5B)
+    //   +0x01E: dec    edi                (2B)
+    //   +0x020: jnz    +0x004 (-30)       (2B: 75 E2)
+    //   +0x022: add    rsp, 0x48          (4B)
+    //   +0x026: ret                       (1B)
+    Env.WriteBytes(0x000, {0x48, 0x83, 0xEC, 0x48, 0x48, 0x8D, 0x4C, 0x24, 0x20});
+    Env.WriteCallRel32(0x009, 0x1000);
+    Env.WriteBytes(0x00E, {0x0F, 0x10, 0x54, 0x24, 0x20, 0x0F, 0x58, 0xDA, 0x4C, 0x89, 0xD1});
+    Env.WriteCallRel32(0x019, 0x1040);
+    Env.WriteBytes(0x01E, {0xFF, 0xCF, 0x75, 0xE2, 0x48, 0x83, 0xC4, 0x48, 0xC3});
+
+    // Leaf 1 at page 1 (+0x1000): Vec4AddMul(sret rcx, const Vec4* rdx, const Vec4* r8, const Vec4* r9)
+    Env.WriteBytes(0x1000, {
+                             0x0F, 0x10, 0x02,       // movups xmm0, [rdx]
+                             0x41, 0x0F, 0x10, 0x08, // movups xmm1, [r8]
+                             0x41, 0x0F, 0x59, 0x09, // mulps  xmm1, [r9]
+                             0x0F, 0x58, 0xC1,       // addps  xmm0, xmm1
+                             0x0F, 0x11, 0x01,       // movups [rcx], xmm0
+                             0x48, 0x89, 0xC8,       // mov    rax, rcx
+                             0xC3,                   // ret
+                           });
+
+    // Leaf 2 at page 1 (+0x1040): AccumForce(Vec4* rcx, Vec4 xmm0)
+    Env.WriteBytes(0x1040, {
+                             0x0F, 0x58, 0x01, // addps  xmm0, [rcx]
+                             0x0F, 0x11, 0x01, // movups [rcx], xmm0
+                             0xC3,             // ret
+                           });
+
+    alignas(16) const float Pos[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    alignas(16) const float Vel[4] = {2.0f, 3.0f, 4.0f, 5.0f};
+    alignas(16) const float Dt[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+    std::memcpy(Env.DataBuf + 0x00, Pos, 16);
+    std::memcpy(Env.DataBuf + 0x10, Vel, 16);
+    std::memcpy(Env.DataBuf + 0x20, Dt, 16);
+
+    auto SetupState = [&]() {
+      std::memset(Env.DataBuf + 0x40, 0, 16);
+      auto& S = Env.Thread->CurrentFrame->State;
+      std::memset(S.xmm.sse.data[3], 0, 16);
+      S.gregs[FEXCore::X86State::REG_RDX] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x00);
+      S.gregs[FEXCore::X86State::REG_R8] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x10);
+      S.gregs[FEXCore::X86State::REG_R9] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x20);
+      S.gregs[FEXCore::X86State::REG_R10] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x40);
+      S.gregs[FEXCore::X86State::REG_RDI] = Iterations;
+    };
+
+    auto CheckState = [&]() {
+      float OutXmm[4] {}, OutHeap[4] {};
+      std::memcpy(OutXmm, Env.Thread->CurrentFrame->State.xmm.sse.data[3], 16);
+      std::memcpy(OutHeap, Env.DataBuf + 0x40, 16);
+      const float Expected[4] = {512.0f, 896.0f, 1280.0f, 1664.0f};
+      for (int i = 0; i < 4; ++i) {
+        REQUIRE(OutXmm[i] == Expected[i]);
+        REQUIRE(OutHeap[i] == Expected[i]);
+      }
+    };
+
+    // Arm A: Baseline (cross-page leaf outside caller's single-page ExecRange -> uninlined CALL/RET).
+    // Pre-compile caller, post-call continuations, and callees at Tier-1 for an apples-to-apples warm comparison.
+    Env.SyscallHandler.SplitExecPages = true;
+    Env.ResetCodeCache();
+    REQUIRE(Env.CompileExecAt(0x000) != 0);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
+    REQUIRE(Env.CompileExecAt(0x004) != 0);
+    REQUIRE(Env.CompileExecAt(0x00E) != 0);
+    REQUIRE(Env.CompileExecAt(0x01E) != 0);
+    REQUIRE(Env.CompileExecAt(0x1000) != 0);
+    REQUIRE(Env.CompileExecAt(0x1040) != 0);
+    SetupState();
+    Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+    SetupState();
+    const uint64_t BaseInsns = Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+
+    // Arm B: Expanded inliner (Tier-1: sret guard folded + Vec4 forwarded + heap leaf inlined).
+    Env.SyscallHandler.SplitExecPages = false;
+    Env.ResetCodeCache();
+    REQUIRE(Env.CompileExecAt(0x000) != 0);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.size() == 2);
+    SetupState();
+    Env.RunGuestCounted(0x000, Env.StackTop()); // Warmup inlined loop
+    CheckState();
+    SetupState();
+    const uint64_t OptInsns = Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+
+    const double RedPct = 100.0 * static_cast<double>(BaseInsns - OptInsns) / static_cast<double>(BaseInsns);
+    std::printf("[TinyLeafInline VIXL Bench] sret+heap physics x %u: before=%llu insns, after=%llu insns (saved=%llu, -%.1f%%)\n",
+                Iterations, static_cast<unsigned long long>(BaseInsns), static_cast<unsigned long long>(OptInsns),
+                static_cast<unsigned long long>(BaseInsns - OptInsns), RedPct);
+    CHECK(OptInsns < BaseInsns);
+    CHECK(RedPct >= 25.0);
+  }
+
+  // 2) Ray-AABB BVH traversal loop: 4-block diamond slab helper (50% hit / 50% miss).
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+
+    // Caller at page 0 (+0x000):
+    //   +0x000: sub   rsp, 0x28          (4B)
+    //   +0x004: movss xmm0, [rdx]        (4B)
+    //   +0x008: movss xmm1, [rdx + 4]    (5B)
+    //   +0x00D: call  +0x1080            (5B)
+    //   +0x012: add   r11d, eax          (3B)
+    //   +0x015: add   rdx, 8             (4B)
+    //   +0x019: dec   edi                (2B)
+    //   +0x01B: jnz   +0x004 (-25)       (2B: 75 E7)
+    //   +0x01D: add   rsp, 0x28          (4B)
+    //   +0x021: ret                      (1B)
+    Env.WriteBytes(0x000, {0x48, 0x83, 0xEC, 0x28, 0xF3, 0x0F, 0x10, 0x02, 0xF3, 0x0F, 0x10, 0x4A, 0x04});
+    Env.WriteCallRel32(0x00D, 0x1080);
+    Env.WriteBytes(0x012, {0x41, 0x01, 0xC3, 0x48, 0x83, 0xC2, 0x08, 0xFF, 0xCF, 0x75, 0xE7, 0x48, 0x83, 0xC4, 0x28, 0xC3});
+
+    // Leaf at page 1 (+0x1080): RaySlabHit(float* bestT=rcx, tMin=xmm0, tMax=xmm1, rayMaxT=xmm2)
+    Env.WriteBytes(0x1080, {
+                             0x0F, 0x2E, 0xC1,             // ucomiss xmm0, xmm1
+                             0x77, 0x0F,                   // ja +15 -> +0x1094 (miss)
+                             0x0F, 0x2E, 0xC2,             // ucomiss xmm0, xmm2
+                             0x73, 0x0A,                   // jae +10 -> +0x1094 (miss)
+                             0xF3, 0x0F, 0x11, 0x01,       // movss [rcx], xmm0
+                             0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+                             0xC3,                         // ret
+                             0x31, 0xC0,                   // miss: xor eax, eax
+                             0xC3,                         // ret
+                           });
+
+    auto* Pairs = reinterpret_cast<float*>(Env.DataBuf);
+    for (uint32_t i = 0; i < Iterations; ++i) {
+      if ((i & 1U) == 0) {
+        Pairs[2 * i + 0] = 2.0f; // hit: 2 <= 8 and 2 < 10
+        Pairs[2 * i + 1] = 8.0f;
+      } else {
+        Pairs[2 * i + 0] = 9.0f; // miss: 9 > 4
+        Pairs[2 * i + 1] = 4.0f;
+      }
+    }
+    const float RayMaxT = 10.0f;
+
+    auto SetupState = [&]() {
+      float Zero = 0.0f;
+      std::memcpy(Env.DataBuf + 0x900, &Zero, 4);
+      auto& S = Env.Thread->CurrentFrame->State;
+      std::memcpy(S.xmm.sse.data[2], &RayMaxT, 4);
+      S.gregs[FEXCore::X86State::REG_RCX] = reinterpret_cast<uint64_t>(Env.DataBuf + 0x900);
+      S.gregs[FEXCore::X86State::REG_RDX] = reinterpret_cast<uint64_t>(Env.DataBuf);
+      S.gregs[FEXCore::X86State::REG_R11] = 0;
+      S.gregs[FEXCore::X86State::REG_RDI] = Iterations;
+    };
+
+    auto CheckState = [&]() {
+      REQUIRE(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R11] == Iterations / 2);
+      float BestT = 0.0f;
+      std::memcpy(&BestT, Env.DataBuf + 0x900, 4);
+      REQUIRE(BestT == 2.0f);
+    };
+
+    Env.SyscallHandler.SplitExecPages = true;
+    Env.ResetCodeCache();
+    REQUIRE(Env.CompileExecAt(0x000) != 0);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
+    REQUIRE(Env.CompileExecAt(0x004) != 0);
+    REQUIRE(Env.CompileExecAt(0x012) != 0);
+    REQUIRE(Env.CompileExecAt(0x1080) != 0);
+    SetupState();
+    Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+    SetupState();
+    const uint64_t BaseInsns = Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+
+    Env.SyscallHandler.SplitExecPages = false;
+    Env.ResetCodeCache();
+    REQUIRE(Env.CompileExecAt(0x000) != 0);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.size() == 1);
+    SetupState();
+    Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+    SetupState();
+    const uint64_t OptInsns = Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+
+    const double RedPct = 100.0 * static_cast<double>(BaseInsns - OptInsns) / static_cast<double>(BaseInsns);
+    std::printf("[TinyLeafInline VIXL Bench] Ray-AABB diamond x %u: before=%llu insns, after=%llu insns (saved=%llu, -%.1f%%)\n",
+                Iterations, static_cast<unsigned long long>(BaseInsns), static_cast<unsigned long long>(OptInsns),
+                static_cast<unsigned long long>(BaseInsns - OptInsns), RedPct);
+    CHECK(OptInsns < BaseInsns);
+    CHECK(RedPct >= 25.0);
+  }
+
+  // 3) 5/6-arg Win64 shadow-space clamp/sim loop (zero verified-return guard + diamond).
+  {
+    TinyLeafTestEnv Env(/*Multiblock=*/true, /*EnableAVX=*/true, /*EnableSVE256=*/false, /*ForExecution=*/true);
+
+    // Caller at page 0 (+0x000):
+    //   +0x000: sub    rsp, 0x38          (4B)
+    //   +0x004: movss  [rsp + 0x20], xmm5 (6B)
+    //   +0x00A: movss  [rsp + 0x28], xmm6 (6B)
+    //   +0x010: movaps xmm0, xmm1         (3B)
+    //   +0x013: call   +0x10C0            (5B)
+    //   +0x018: addss  xmm4, xmm0         (4B)
+    //   +0x01C: dec    edi                (2B)
+    //   +0x01E: jnz    +0x004 (-28)       (2B: 75 E4)
+    //   +0x020: add    rsp, 0x38          (4B)
+    //   +0x024: ret                       (1B)
+    Env.WriteBytes(0x000, {
+                            0x48, 0x83, 0xEC, 0x38,
+                            0xF3, 0x0F, 0x11, 0x6C, 0x24, 0x20,
+                            0xF3, 0x0F, 0x11, 0x74, 0x24, 0x28,
+                            0x0F, 0x28, 0xC1,
+                          });
+    Env.WriteCallRel32(0x013, 0x10C0);
+    Env.WriteBytes(0x018, {0xF3, 0x0F, 0x58, 0xE0, 0xFF, 0xCF, 0x75, 0xE4, 0x48, 0x83, 0xC4, 0x38, 0xC3});
+
+    // Leaf at page 1 (+0x10C0): ClampStep6Arg(rcx, xmm0, ..., xmm3=maxVal, [rsp+0x28]=dt, [rsp+0x30]=bias)
+    Env.WriteBytes(0x10C0, {
+                             0x48, 0x89, 0x4C, 0x24, 0x08,       // mov [rsp + 0x08], rcx (shadow space)
+                             0xF3, 0x0F, 0x59, 0x44, 0x24, 0x28, // mulss xmm0, [rsp + 0x28] (5th arg)
+                             0xF3, 0x0F, 0x58, 0x44, 0x24, 0x30, // addss xmm0, [rsp + 0x30] (6th arg)
+                             0x0F, 0x2E, 0xC3,                   // ucomiss xmm0, xmm3
+                             0x76, 0x03,                         // jbe +3
+                             0x0F, 0x28, 0xC3,                   // movaps xmm0, xmm3
+                             0x48, 0x8B, 0x44, 0x24, 0x08,       // mov rax, [rsp + 0x08]
+                             0xC3,                               // ret
+                           });
+
+    const float Vel = 6.0f, MaxVal = 3.5f, Dt = 0.5f, Bias = 1.0f; // 6*0.5 + 1 = 4.0 -> clamped to 3.5!
+    auto SetupState = [&]() {
+      auto& S = Env.Thread->CurrentFrame->State;
+      std::memset(S.xmm.sse.data[4], 0, 16);
+      std::memcpy(S.xmm.sse.data[1], &Vel, 4);
+      std::memcpy(S.xmm.sse.data[3], &MaxVal, 4);
+      std::memcpy(S.xmm.sse.data[5], &Dt, 4);
+      std::memcpy(S.xmm.sse.data[6], &Bias, 4);
+      S.gregs[FEXCore::X86State::REG_RCX] = 0x12345678ULL;
+      S.gregs[FEXCore::X86State::REG_RDI] = Iterations;
+    };
+
+    auto CheckState = [&]() {
+      float Acc = 0.0f;
+      std::memcpy(&Acc, Env.Thread->CurrentFrame->State.xmm.sse.data[4], 4);
+      REQUIRE(Acc == static_cast<float>(Iterations) * MaxVal);
+      REQUIRE(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] == 0x12345678ULL);
+    };
+
+    Env.SyscallHandler.SplitExecPages = true;
+    Env.ResetCodeCache();
+    REQUIRE(Env.CompileExecAt(0x000) != 0);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
+    REQUIRE(Env.CompileExecAt(0x004) != 0);
+    REQUIRE(Env.CompileExecAt(0x018) != 0);
+    REQUIRE(Env.CompileExecAt(0x10C0) != 0);
+    SetupState();
+    Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+    SetupState();
+    const uint64_t BaseInsns = Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+
+    Env.SyscallHandler.SplitExecPages = false;
+    Env.ResetCodeCache();
+    REQUIRE(Env.CompileExecAt(0x000) != 0);
+    REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.size() == 1);
+    SetupState();
+    Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+    SetupState();
+    const uint64_t OptInsns = Env.RunGuestCounted(0x000, Env.StackTop());
+    CheckState();
+
+    const double RedPct = 100.0 * static_cast<double>(BaseInsns - OptInsns) / static_cast<double>(BaseInsns);
+    std::printf("[TinyLeafInline VIXL Bench] Win64 6-arg clamp sim x %u: before=%llu insns, after=%llu insns (saved=%llu, -%.1f%%)\n",
+                Iterations, static_cast<unsigned long long>(BaseInsns), static_cast<unsigned long long>(OptInsns),
+                static_cast<unsigned long long>(BaseInsns - OptInsns), RedPct);
+    CHECK(OptInsns < BaseInsns);
+    CHECK(RedPct >= 25.0);
+  }
+}
+#endif

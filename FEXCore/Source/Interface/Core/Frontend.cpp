@@ -1633,8 +1633,32 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
            Op.IsSIB() || Op.IsSIBRelocation();
   };
 
-  auto OperandUsesRSP = [](const X86Tables::DecodedOperand& Op) -> bool {
-    if (Op.IsGPR() || Op.IsGPRDirect()) {
+  auto HasRelocationOrPatchable = [](const X86Tables::DecodedOperand& Op) -> bool {
+    if (Op.IsLiteralPatchable() || Op.IsLiteralRelocation() || Op.IsLiteralLiveSMC() || Op.IsGPRIndirectRelocation() ||
+        Op.IsRIPRelativeRelocation() || Op.IsSIBRelocation()) {
+      return true;
+    }
+    if (Op.IsGPRIndirect() && Op.Data.GPRIndirect.PatchableDisp) {
+      return true;
+    }
+    if (Op.IsRIPRelative() && Op.Data.RIPLiteral.PatchableDisp) {
+      return true;
+    }
+    if (Op.IsSIB() && Op.Data.SIB.PatchableDisp) {
+      return true;
+    }
+    return false;
+  };
+
+  auto IsRSPRegister = [](const X86Tables::DecodedOperand& Op) -> bool {
+    return Op.IsGPR() && !Op.Data.GPR.HighBits && Op.Data.GPR.GPR == FEXCore::X86State::REG_RSP;
+  };
+
+  auto OperandUsesRSP = [&](const X86Tables::DecodedOperand& Op) -> bool {
+    if (IsRSPRegister(Op)) {
+      return true;
+    }
+    if (Op.IsGPRDirect()) {
       return Op.Data.GPR.GPR == FEXCore::X86State::REG_RSP;
     }
     if (Op.IsGPRIndirect() || Op.IsGPRIndirectRelocation()) {
@@ -1648,6 +1672,101 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 
   auto InTable = [](const X86Tables::X86InstInfo* Info, const auto& Table) -> bool {
     return Info >= Table.data() && Info < (Table.data() + Table.size());
+  };
+
+  constexpr auto VexOp = [](uint16_t MapSelect, uint16_t PP, uint16_t Op) constexpr -> uint16_t {
+    return static_cast<uint16_t>(((MapSelect - 1) << 10) | (PP << 8) | Op);
+  };
+
+  // True iff Inst.Dest is only read or ignored (never written).
+  auto IsPureReadOnlyDest = [&](const X86Tables::DecodedInst& Inst) -> bool {
+    const auto* Info = Inst.TableInfo;
+    if (InTable(Info, X86Tables::BaseOps)) {
+      switch (Inst.OPRaw) {
+      case 0x38 ... 0x3D: // CMP
+      case 0x84:
+      case 0x85: // TEST
+      case 0x90: // NOP
+      case 0xA8:
+      case 0xA9: // TEST AL/EAX/RAX, imm
+        return true;
+      default:
+        return false;
+      }
+    }
+    if (InTable(Info, X86Tables::PrimaryInstGroupOps)) {
+      X86Tables::ModRMDecoded ModRM {};
+      ModRM.Hex = Inst.ModRM;
+      if ((Inst.OPRaw == 0x80 || Inst.OPRaw == 0x81 || Inst.OPRaw == 0x83) && ModRM.reg == 7) {
+        return true; // CMP r/m, imm
+      }
+      if ((Inst.OPRaw == 0xF6 || Inst.OPRaw == 0xF7) && (ModRM.reg <= 1 || ModRM.reg == 4 || ModRM.reg == 5)) {
+        return true; // TEST r/m, imm and 1-op MUL/IMUL r/m (writes RAX/RDX, reads Dest)
+      }
+      return false;
+    }
+    if (InTable(Info, X86Tables::SecondBaseOps)) {
+      return Inst.OPRaw == 0x1F || Inst.OPRaw == 0x2E || Inst.OPRaw == 0x2F || Inst.OPRaw == 0xA3;
+    }
+    if (InTable(Info, X86Tables::SecondInstGroupOps)) {
+      X86Tables::ModRMDecoded ModRM {};
+      ModRM.Hex = Inst.ModRM;
+      return Inst.OPRaw == 0xBA && ModRM.reg == 4; // BT
+    }
+    if (InTable(Info, X86Tables::OpSizeModOps)) {
+      return Inst.OPRaw == 0x2E || Inst.OPRaw == 0x2F; // UCOMISD / COMISD
+    }
+    if (InTable(Info, X86Tables::H0F38TableOps)) {
+      return Inst.OP == 0x117; // PTEST
+    }
+    if (VEXTable && InTable(Info, *VEXTable)) {
+      switch (Inst.OP) {
+      case VexOp(1, 0b00, 0x2E): // VUCOMISS
+      case VexOp(1, 0b01, 0x2E): // VUCOMISD
+      case VexOp(1, 0b00, 0x2F): // VCOMISS
+      case VexOp(1, 0b01, 0x2F): // VCOMISD
+      case VexOp(1, 0b00, 0x77): // VZEROUPPER / VZEROALL
+      case VexOp(2, 0b01, 0x0E): // VTESTPS
+      case VexOp(2, 0b01, 0x0F): // VTESTPD
+      case VexOp(2, 0b01, 0x17): // VPTEST
+        return true;
+      default:
+        return false;
+      }
+    }
+    return false;
+  };
+
+  auto InstModifiesRSP = [&](const X86Tables::DecodedInst& Inst) -> bool {
+    const auto* Info = Inst.TableInfo;
+    if (VEXTable && InTable(Info, *VEXTable) && Inst.OP == VexOp(2, 0b11, 0xF6)) {
+      // MULX writes both Dest and Src[0].
+      return IsRSPRegister(Inst.Dest) || IsRSPRegister(Inst.Src[0]);
+    }
+    if (IsPureReadOnlyDest(Inst)) {
+      return false;
+    }
+    return IsRSPRegister(Inst.Dest);
+  };
+
+  // True iff a memory write targets a constant RSP-relative offset strictly disjoint from [RSP, RSP + 8),
+  // e.g. Win64 caller shadow space [rsp + 0x08..0x20] or stack argument slots [rsp + 0x28..].
+  auto IsDisjointRSPMemoryWrite = [&](const X86Tables::DecodedInst& Inst) -> bool {
+    if ((Inst.Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) != 0) {
+      return false;
+    }
+    int64_t Disp = 0;
+    if (Inst.Dest.IsGPRIndirect() && Inst.Dest.Data.GPRIndirect.GPR == FEXCore::X86State::REG_RSP) {
+      Disp = Inst.Dest.Data.GPRIndirect.Displacement;
+    } else if (Inst.Dest.IsSIB() && Inst.Dest.Data.SIB.Base == FEXCore::X86State::REG_RSP &&
+               Inst.Dest.Data.SIB.Index == FEXCore::X86State::REG_INVALID) {
+      Disp = Inst.Dest.Data.SIB.Offset;
+    } else {
+      return false;
+    }
+    constexpr int64_t MaxBoundedDisp = 0x40000000LL;
+    constexpr int64_t MaxStoreBytes = 32;
+    return (Disp >= 8 && Disp <= MaxBoundedDisp) || (Disp >= -MaxBoundedDisp && Disp <= -MaxStoreBytes);
   };
 
   auto IsAllowedLeafBodyOp = [&](const X86Tables::DecodedInst& Inst) -> bool {
@@ -1674,11 +1793,14 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     if ((Inst.Flags & ForbiddenDecodeFlags) != 0) {
       return false;
     }
-    // Disallow all memory writes (guarantees [RSP] cannot be clobbered and no SMC can occur).
-    if (IsMemOperand(Inst.Dest)) {
+    if (!Inst.Dest.IsNone() && !Inst.Dest.IsGPR() && !IsMemOperand(Inst.Dest)) {
       return false;
     }
-    if (OperandUsesRSP(Inst.Dest)) {
+    if (HasRelocationOrPatchable(Inst.Dest)) {
+      return false;
+    }
+    // Never allow any modification of RSP (leaf must keep caller stack depth invariant).
+    if (InstModifiesRSP(Inst)) {
       return false;
     }
     const bool InPrimaryGroup = InTable(Info, X86Tables::PrimaryInstGroupOps);
@@ -1691,24 +1813,25 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       if (s == 0 && Src0IsGroupExt) {
         continue;
       }
-      const auto& Src = Inst.Src[s];
-      if (OperandUsesRSP(Src) || Src.IsLiteralPatchable() || Src.IsLiteralRelocation() || Src.IsGPRIndirectRelocation() ||
-          Src.IsRIPRelativeRelocation() || Src.IsSIBRelocation()) {
+      if (HasRelocationOrPatchable(Inst.Src[s])) {
         return false;
       }
     }
 
-    // Strict allow-list of pure non-faulting / read-only GPR ALU, LEA, MOV, bit/shift, CMOVcc/SETcc,
-    // non-div IMUL/MUL, NOP, SSE/SSE2/SSE3/SSSE3/SSE4.1, AVX/AVX2/FMA3/F16C, and BMI1/BMI2 instructions.
-    // Explicitly rejects segment-reg moves (0x8C/0x8E), CLI/STI, INS/OUTS, MASKMOV*/VMASKMOV*/VPMASKMOV*,
-    // VPGATHER*/VGATHER*, LDMXCSR/STMXCSR/VLDMXCSR/VSTMXCSR, crypto/host-feature-gated ops (AES/SHA/PCLMUL/CRC32),
-    // MMX/x87, DIV/IDIV, string ops, traps, system ops, and any instruction with implicit memory writes.
+    // Strict allow-list of non-system GPR ALU, LEA, MOV, bit/shift, CMOVcc/SETcc, non-div IMUL/MUL,
+    // NOP, SSE/SSE2/SSE3/SSSE3/SSE4.1, AVX/AVX2/FMA3/F16C, and BMI1/BMI2 instructions (including
+    // explicit memory writes, guarded at RET by a flag-preserving return-address verification when
+    // not provably disjoint from [RSP]).
+    // Explicitly rejects segment-reg moves (0x8C/0x8E), XCHG, CLI/STI, INS/OUTS, MOVNT*,
+    // MASKMOV*/VMASKMOV*/VPMASKMOV*, VPGATHER*/VGATHER*, LDMXCSR/STMXCSR/VLDMXCSR/VSTMXCSR,
+    // crypto/host-feature-gated ops (AES/SHA/PCLMUL/CRC32), MMX/x87, DIV/IDIV, string ops, traps,
+    // system ops, and any instruction with implicit memory writes.
     if (Info == &X86Tables::BaseOps[0x63].OpcodeDispatcher.Indirect[1]) {
       return true; // 64-bit MOVSXD
     }
     if (Info == &X86Tables::H0F3ATableOps[0x316].OpcodeDispatcher.Indirect[1] ||
         Info == &X86Tables::H0F3ATableOps[0x322].OpcodeDispatcher.Indirect[1]) {
-      return true; // 64-bit PEXTRQ / PINSRQ (memory Dest already rejected above)
+      return true; // 64-bit PEXTRQ / PINSRQ
     }
 
     if (InTable(Info, X86Tables::BaseOps)) {
@@ -1725,7 +1848,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0x6B:          // IMUL r, r/m, imm8
       case 0x84:          // TEST r/m8, r8
       case 0x85:          // TEST r/m, r
-      case 0x88 ... 0x8B: // MOV GPR/mem-load (explicitly excludes 0x8C/0x8E segment moves)
+      case 0x88 ... 0x8B: // MOV GPR/mem-load/mem-store (explicitly excludes 0x8C/0x8E segment moves)
       case 0x8D:          // LEA
       case 0x98:          // CBW/CWDE/CDQE
       case 0x99:          // CWD/CDQ/CQO
@@ -1756,7 +1879,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0xD3: // ROL/ROR/SHL/SHR/SAR
         return ModRM.reg == 0 || ModRM.reg == 1 || ModRM.reg >= 4;
       case 0xC6:
-      case 0xC7: // MOV r, imm (rejects /7 XABORT/XBEGIN)
+      case 0xC7: // MOV r/m, imm (rejects /7 XABORT/XBEGIN)
         return ModRM.reg == 0;
       case 0xF6:
       case 0xF7: // TEST/NOT/NEG/MUL/IMUL (rejects /6 DIV and /7 IDIV)
@@ -1772,20 +1895,19 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     if (InTable(Info, X86Tables::SecondBaseOps)) {
       switch (Inst.OPRaw) {
       case 0x10:          // MOVUPS xmm, xmm/m128
-      case 0x11:          // MOVUPS xmm, xmm (memory Dest rejected above)
+      case 0x11:          // MOVUPS xmm/m128, xmm
       case 0x12:          // MOVLPS xmm, m64 / MOVHLPS xmm, xmm
       case 0x14:          // UNPCKLPS
       case 0x15:          // UNPCKHPS
       case 0x16:          // MOVHPS xmm, m64 / MOVLHPS xmm, xmm
       case 0x1F:          // Multi-byte NOP
       case 0x28:          // MOVAPS xmm, xmm/m128
-      case 0x29:          // MOVAPS xmm, xmm (memory Dest rejected above)
+      case 0x29:          // MOVAPS xmm/m128, xmm
       case 0x2E:          // UCOMISS
       case 0x2F:          // COMISS
       case 0x40 ... 0x4F: // CMOVcc
       case 0x50 ... 0x5F: // MOVMSKPS/SQRTPS/RSQRTPS/RCPPS/ANDPS/ANDNPS/ORPS/XORPS/ADDPS/MULPS/CVTPS2PD/CVTDQ2PS/SUBPS/MINPS/DIVPS/MAXPS
       case 0x90 ... 0x9F: // SETcc
-      case 0xA3:          // BT reg, reg (memory Dest rejected above)
       case 0xA4:          // SHLD imm8
       case 0xA5:          // SHLD cl
       case 0xAC:          // SHRD imm8
@@ -1801,6 +1923,11 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0xC6:          // SHUFPS
       case 0xC8 ... 0xCF: // BSWAP
         return true;
+      case 0x13: // MOVLPS m64, xmm
+      case 0x17: // MOVHPS m64, xmm
+        return IsMemOperand(Inst.Dest);
+      case 0xA3: // BT reg, reg (exclude memory bit-offset addressing)
+        return !IsMemOperand(Inst.Dest);
       default:
         return false;
       }
@@ -1810,7 +1937,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       X86Tables::ModRMDecoded ModRM {};
       ModRM.Hex = Inst.ModRM;
       if (Inst.OPRaw == 0xBA && ModRM.reg == 4) {
-        return true; // BT reg, imm8
+        return !IsMemOperand(Inst.Dest); // BT reg, imm8
       }
       constexpr auto SecGroupOp = [](uint16_t Group, uint16_t Prefix, uint16_t Reg) constexpr -> uint16_t {
         return static_cast<uint16_t>(((Group - X86Tables::TYPE_GROUP_6) << 5) | (Prefix << 3) | Reg);
@@ -1836,7 +1963,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     if (InTable(Info, X86Tables::RepModOps)) {
       switch (Inst.OPRaw) {
       case 0x10:          // MOVSS xmm, xmm/m32
-      case 0x11:          // MOVSS xmm, xmm (memory Dest rejected above)
+      case 0x11:          // MOVSS xmm/m32, xmm
       case 0x12:          // MOVSLDUP
       case 0x16:          // MOVSHDUP
       case 0x2A:          // CVTSI2SS
@@ -1847,7 +1974,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0x6F:          // MOVDQU xmm, xmm/m128
       case 0x70:          // PSHUFHW
       case 0x7E:          // MOVQ xmm, xmm/m64
-      case 0x7F:          // MOVDQU xmm, xmm (memory Dest rejected above)
+      case 0x7F:          // MOVDQU xmm/m128, xmm
       case 0xB8:          // POPCNT
       case 0xBC:          // TZCNT
       case 0xBD:          // LZCNT
@@ -1862,7 +1989,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     if (InTable(Info, X86Tables::RepNEModOps)) {
       switch (Inst.OPRaw) {
       case 0x10:          // MOVSD xmm, xmm/m64
-      case 0x11:          // MOVSD xmm, xmm (memory Dest rejected above)
+      case 0x11:          // MOVSD xmm/m64, xmm
       case 0x12:          // MOVDDUP
       case 0x2A:          // CVTSI2SD
       case 0x2C:          // CVTTSD2SI
@@ -1888,13 +2015,13 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     if (InTable(Info, X86Tables::OpSizeModOps)) {
       switch (Inst.OPRaw) {
       case 0x10:          // MOVUPD xmm, xmm/m128
-      case 0x11:          // MOVUPD xmm, xmm (memory Dest rejected above)
+      case 0x11:          // MOVUPD xmm/m128, xmm
       case 0x12:          // MOVLPD xmm, m64
       case 0x14:          // UNPCKLPD
       case 0x15:          // UNPCKHPD
       case 0x16:          // MOVHPD xmm, m64
       case 0x28:          // MOVAPD xmm, xmm/m128
-      case 0x29:          // MOVAPD xmm, xmm (memory Dest rejected above)
+      case 0x29:          // MOVAPD xmm/m128, xmm
       case 0x2E:          // UCOMISD
       case 0x2F:          // COMISD
       case 0x50:          // MOVMSKPD
@@ -1904,8 +2031,8 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0x74 ... 0x76: // PCMPEQB/W/D
       case 0x7C:          // HADDPD
       case 0x7D:          // HSUBPD
-      case 0x7E:          // MOVD/MOVQ r32|64, xmm (memory Dest rejected above)
-      case 0x7F:          // MOVDQA xmm, xmm (memory Dest rejected above)
+      case 0x7E:          // MOVD/MOVQ r/m32|64, xmm
+      case 0x7F:          // MOVDQA xmm/m128, xmm
       case 0xC2:          // CMPPD
       case 0xC4:          // PINSRW
       case 0xC5:          // PEXTRW
@@ -1915,6 +2042,9 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0xF1 ... 0xF6: // PSLL*/PMULUDQ/PMADDWD/PSADBW (excludes 0xF7 MASKMOVDQU)
       case 0xF8 ... 0xFE: // PSUBB/W/D/Q/PADDB/W/D
         return true;
+      case 0x13: // MOVLPD m64, xmm
+      case 0x17: // MOVHPD m64, xmm
+        return IsMemOperand(Inst.Dest);
       default:
         return false;
       }
@@ -1953,7 +2083,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       // PCLMULQDQ (0x144), PCMP*STR* (0x160-0x163), SHA1RNDS4, and AESKEYGENASSIST.
       switch (Inst.OP & 0x1FFU) {
       case 0x108 ... 0x10F: // ROUNDPS/PD/SS/SD, BLENDPS/PD, PBLENDW, PALIGNR (XMM)
-      case 0x114 ... 0x117: // PEXTRB/W/D, EXTRACTPS (memory Dest rejected above)
+      case 0x114 ... 0x117: // PEXTRB/W/D, EXTRACTPS
       case 0x120 ... 0x122: // PINSRB, INSERTPS, PINSRD
       case 0x140 ... 0x142: // DPPS, DPPD, MPSADBW
         return true;
@@ -1963,20 +2093,17 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     }
 
     if (VEXTable && InTable(Info, *VEXTable)) {
-      constexpr auto VexOp = [](uint16_t MapSelect, uint16_t PP, uint16_t Op) constexpr -> uint16_t {
-        return static_cast<uint16_t>(((MapSelect - 1) << 10) | (PP << 8) | Op);
-      };
       switch (Inst.OP) {
       // VEX Map 1: AVX/AVX2 FP & integer vector ops + VZEROUPPER/VZEROALL
-      // Excludes store-only ops (0x13/0x17/0x2B/0xE7) and VMASKMOVDQU (0xF7).
+      // Excludes non-temporal stores (0x2B/0xE7) and VMASKMOVDQU (0xF7).
       case VexOp(1, 0b00, 0x10): // VMOVUPS
       case VexOp(1, 0b01, 0x10): // VMOVUPD
       case VexOp(1, 0b10, 0x10): // VMOVSS
       case VexOp(1, 0b11, 0x10): // VMOVSD
-      case VexOp(1, 0b00, 0x11): // VMOVUPS reg-reg (memory Dest rejected above)
-      case VexOp(1, 0b01, 0x11): // VMOVUPD reg-reg
-      case VexOp(1, 0b10, 0x11): // VMOVSS reg-reg
-      case VexOp(1, 0b11, 0x11): // VMOVSD reg-reg
+      case VexOp(1, 0b00, 0x11): // VMOVUPS store/reg
+      case VexOp(1, 0b01, 0x11): // VMOVUPD store/reg
+      case VexOp(1, 0b10, 0x11): // VMOVSS store/reg
+      case VexOp(1, 0b11, 0x11): // VMOVSD store/reg
       case VexOp(1, 0b00, 0x12): // VMOVLPS/VMOVHLPS
       case VexOp(1, 0b01, 0x12): // VMOVLPD
       case VexOp(1, 0b10, 0x12): // VMOVSLDUP
@@ -1990,8 +2117,8 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case VexOp(1, 0b10, 0x16): // VMOVSHDUP
       case VexOp(1, 0b00, 0x28): // VMOVAPS
       case VexOp(1, 0b01, 0x28): // VMOVAPD
-      case VexOp(1, 0b00, 0x29): // VMOVAPS reg-reg
-      case VexOp(1, 0b01, 0x29): // VMOVAPD reg-reg
+      case VexOp(1, 0b00, 0x29): // VMOVAPS store/reg
+      case VexOp(1, 0b01, 0x29): // VMOVAPD store/reg
       case VexOp(1, 0b10, 0x2A): // VCVTSI2SS
       case VexOp(1, 0b11, 0x2A): // VCVTSI2SD
       case VexOp(1, 0b10, 0x2C): // VCVTTSS2SI
@@ -2021,10 +2148,10 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case VexOp(1, 0b11, 0x7C):                          // VHADDPS
       case VexOp(1, 0b01, 0x7D):                          // VHSUBPD
       case VexOp(1, 0b11, 0x7D):                          // VHSUBPS
-      case VexOp(1, 0b01, 0x7E):                          // VMOVD/VMOVQ r, xmm
+      case VexOp(1, 0b01, 0x7E):                          // VMOVD/VMOVQ r/m, xmm
       case VexOp(1, 0b10, 0x7E):                          // VMOVQ xmm, xmm/m64
-      case VexOp(1, 0b01, 0x7F):                          // VMOVDQA reg-reg
-      case VexOp(1, 0b10, 0x7F):                          // VMOVDQU reg-reg
+      case VexOp(1, 0b01, 0x7F):                          // VMOVDQA store/reg
+      case VexOp(1, 0b10, 0x7F):                          // VMOVDQU store/reg
       case VexOp(1, 0b00, 0xC2):                          // VCMPPS
       case VexOp(1, 0b01, 0xC2):                          // VCMPPD
       case VexOp(1, 0b10, 0xC2):                          // VCMPSS
@@ -2035,7 +2162,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case VexOp(1, 0b01, 0xC6):                          // VSHUFPD
       case VexOp(1, 0b01, 0xD0):                          // VADDSUBPD
       case VexOp(1, 0b11, 0xD0):                          // VADDSUBPS
-      case VexOp(1, 0b01, 0xD1) ... VexOp(1, 0b01, 0xE6): // VPSRL*..VCVTTPD2DQ
+      case VexOp(1, 0b01, 0xD1) ... VexOp(1, 0b01, 0xE6): // VPSRL*..VCVTTPD2DQ (includes 0xD6 VMOVQ store)
       case VexOp(1, 0b10, 0xE6):                          // VCVTDQ2PD
       case VexOp(1, 0b11, 0xE6):                          // VCVTPD2DQ
       case VexOp(1, 0b01, 0xE8) ... VexOp(1, 0b01, 0xEF): // VPSUBS*..VPXOR
@@ -2077,7 +2204,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case VexOp(3, 0b01, 0x04) ... VexOp(3, 0b01, 0x06): // VPERMILPS/PD/VPERM2F128
       case VexOp(3, 0b01, 0x08) ... VexOp(3, 0b01, 0x0F): // VROUND*/VBLEND*/VPBLENDW/VPALIGNR
       case VexOp(3, 0b01, 0x14) ... VexOp(3, 0b01, 0x19): // VPEXTR*/VEXTRACTPS/VINSERTF128/VEXTRACTF128
-      case VexOp(3, 0b01, 0x1D):                          // VCVTPS2PH (memory Dest rejected above)
+      case VexOp(3, 0b01, 0x1D):                          // VCVTPS2PH
       case VexOp(3, 0b01, 0x20) ... VexOp(3, 0b01, 0x22): // VPINSRB/VINSERTPS/VPINSRD/Q
       case VexOp(3, 0b01, 0x38):                          // VINSERTI128
       case VexOp(3, 0b01, 0x39):                          // VEXTRACTI128
@@ -2086,6 +2213,11 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case VexOp(3, 0b01, 0x4A) ... VexOp(3, 0b01, 0x4C): // VBLENDVPS/VBLENDVPD/VPBLENDVB
       case VexOp(3, 0b11, 0xF0):                          // RORX (BMI2)
         return true;
+      case VexOp(1, 0b00, 0x13): // VMOVLPS m64, xmm
+      case VexOp(1, 0b01, 0x13): // VMOVLPD m64, xmm
+      case VexOp(1, 0b00, 0x17): // VMOVHPS m64, xmm
+      case VexOp(1, 0b01, 0x17): // VMOVHPD m64, xmm
+        return IsMemOperand(Inst.Dest);
       default:
         return false;
       }
@@ -2141,133 +2273,372 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 
   InlinedLeafCall Leaf {};
   Leaf.TargetRIP = TargetRIP;
-  std::array<uint64_t, (MAX_INLINED_LEAF_BODY_INSNS + 2) * 2> LeafPages {};
+  std::array<uint64_t, (MAX_INLINED_LEAF_BODY_INSNS + MAX_INLINED_LEAF_BLOCKS + 2) * 2> LeafPages {};
   size_t LeafPageCount = 0;
-  auto PushLeafPage = [&](uint64_t Page) {
+  auto PushLeafPage = [&](uint64_t Page) -> bool {
     for (size_t i = 0; i < LeafPageCount; ++i) {
       if (LeafPages[i] == Page) {
-        return;
+        return true;
       }
     }
-    if (LeafPageCount < LeafPages.size()) {
-      LeafPages[LeafPageCount++] = Page;
+    if (LeafPageCount >= LeafPages.size()) {
+      return false;
     }
+    LeafPages[LeafPageCount++] = Page;
+    return true;
+  };
+
+  auto IsValidLeafTarget = [&](uint64_t Addr) -> bool {
+    if (Addr == CallPC || Addr == NextRIP) {
+      return false;
+    }
+#ifdef ARCHITECTURE_arm64ec
+    if (Addr < (1ULL << 47) && RtlIsEcCode(Addr)) {
+      return false;
+    }
+#endif
+    if (Addr < SavedExecRangeBase || Addr >= SavedExecRangeEnd || Addr < SectionMinAddress || Addr >= SectionMaxAddress) {
+      return false;
+    }
+    if (!HasBoundedExecRange && (Addr & FEXCore::Utils::FEX_PAGE_MASK) != CallPage) {
+      return false;
+    }
+    return true;
+  };
+
+  // Bounded strictly-forward acyclic DAG decoder for small callees:
+  // Supports straight-line leaves, 1-hop tail-jump thunks, memory-writing leaves,
+  // read-only RSP accesses, and small forward-only diamond/early-return CFGs.
+  std::array<uint64_t, MAX_INLINED_LEAF_BLOCKS> Worklist {};
+  size_t WorklistHead = 0;
+  size_t WorklistTail = 0;
+  std::array<InlinedLeafBlock, MAX_INLINED_LEAF_BLOCKS> LocalBlocks {};
+  std::array<uint64_t, MAX_INLINED_LEAF_BLOCKS> PendingTruePC {};
+  std::array<uint64_t, MAX_INLINED_LEAF_BLOCKS> PendingFalsePC {};
+  size_t LocalBlockCount = 0;
+
+  auto AddWorklistPC = [&](uint64_t Addr) -> bool {
+    for (size_t i = WorklistHead; i < WorklistTail; ++i) {
+      if (Worklist[i] == Addr) {
+        return true;
+      }
+    }
+    if (WorklistTail >= Worklist.size()) {
+      return false;
+    }
+    // Insert in strictly ascending PC order so blocks decode disjointly without overlap.
+    size_t Pos = WorklistTail;
+    while (Pos > WorklistHead && Worklist[Pos - 1] > Addr) {
+      Worklist[Pos] = Worklist[Pos - 1];
+      --Pos;
+    }
+    Worklist[Pos] = Addr;
+    ++WorklistTail;
+    return true;
   };
 
   bool Matched = false;
+  bool Failed = false;
   bool FollowedTailJump = false;
-  uint64_t LeafPC = TargetRIP;
-  uint8_t BodyCount = 0;
+  uint64_t RegionStart = TargetRIP;
+  uint64_t MaxRegionEnd = TargetRIP;
+  uint8_t TotalInstCount = 0;
+  uint8_t NumRetBlocks = 0;
   const size_t SavedLeafInstSize = BlockInfo.InlinedLeafInstructions.size();
+  const size_t SavedLeafBlockSize = BlockInfo.InlinedLeafBlocks.size();
 
-  for (size_t Step = 0; Step < MaxBodyInsns + 2; ++Step) {
-    if (LeafPC < SavedExecRangeBase || LeafPC >= SavedExecRangeEnd || LeafPC < SectionMinAddress || LeafPC >= SectionMaxAddress) {
+  AddWorklistPC(TargetRIP);
+
+  while (WorklistHead < WorklistTail && !Failed) {
+    const uint64_t BlockEntryPC = Worklist[WorklistHead++];
+    const uint64_t NextPendingPC = (WorklistHead < WorklistTail) ? Worklist[WorklistHead] : std::numeric_limits<uint64_t>::max();
+    if (LocalBlockCount >= MAX_INLINED_LEAF_BLOCKS) {
+      Failed = true;
       break;
     }
 
-    const uint64_t LeafMinPage = LeafPC & FEXCore::Utils::FEX_PAGE_MASK;
-    const uint64_t LeafMaxPage = (LeafPC + MAX_INST_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
-    if (!HasBoundedExecRange && (LeafMinPage != CallPage || LeafMaxPage != CallPage)) {
-      break;
-    }
-    if (LeafMinPage != CurrentCodePage) {
-      ProtectCodePage(LeafMinPage);
-    }
-    if (LeafMaxPage != CurrentCodePage) {
-      ProtectCodePage(LeafMaxPage);
-    }
+    InlinedLeafBlock CurBlock {};
+    CurBlock.EntryPC = BlockEntryPC;
+    CurBlock.BodyStartIndex = static_cast<uint32_t>(BlockInfo.InlinedLeafInstructions.size());
+    uint64_t LeafPC = BlockEntryPC;
+    bool BlockFinished = false;
 
-    InstStream = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, LeafPC);
-    const auto Status = DecodeInstruction(LeafPC);
-    if (Status != DecodedBlockStatus::SUCCESS || HitInlineSMCCheckRange || HitNonExecutableRange || HitBadRelocation ||
-        HitBreakpoint != ~0U || DecodeInst->InstSize == 0) {
-      break;
-    }
-
-    const uint64_t LeafEnd = LeafPC + DecodeInst->InstSize;
-    if (LeafEnd > SavedExecRangeEnd || LeafEnd > SectionMaxAddress) {
-      break;
-    }
-
-    PushLeafPage(LeafMinPage);
-    if (LeafMaxPage != LeafMinPage && LeafEnd > LeafMaxPage) {
-      PushLeafPage(LeafMaxPage);
-    }
-
-    const bool IsNearRet = DecodeInst->TableInfo == &X86Tables::BaseOps[0xC3] &&
-                           (DecodeInst->Flags &
-                            (X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK |
-                             X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) == 0;
-    if (IsNearRet) {
-      if (BodyCount >= 1 && BodyCount <= MaxBodyInsns) {
-        if (FollowedTailJump) {
-          Leaf.TailSize = LeafEnd - Leaf.TailTargetRIP;
-        } else {
-          Leaf.Size = LeafEnd - TargetRIP;
-        }
-        Leaf.BodyStartIndex = static_cast<uint32_t>(SavedLeafInstSize);
-        Leaf.NumBodyInstructions = BodyCount;
-        Matched = true;
-      }
-      break;
-    }
-
-    // Allow following at most one direct unconditional JMP (rel8/rel32) to inline 1-hop
-    // compiler thunks and tail-called leaf helpers while keeping total body <= MaxBodyInsns.
-    const bool IsDirectTailJump =
-      !FollowedTailJump &&
-      (DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xEB]) &&
-      DecodeInst->Src[0].IsLiteral() &&
-      (DecodeInst->Flags &
-       (X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK |
-        X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX)) == 0;
-    if (IsDirectTailJump) {
-      const uint64_t TailTargetRIP = LeafEnd + DecodeInst->Src[0].Literal();
-      if (TailTargetRIP == CallPC || TailTargetRIP == NextRIP || TailTargetRIP == LeafPC ||
-          (TailTargetRIP >= TargetRIP && TailTargetRIP < LeafEnd)) {
+    for (size_t Step = 0; Step < MaxBodyInsns + 4; ++Step) {
+      if (LeafPC == NextPendingPC) {
+        CurBlock.EndPC = LeafPC;
+        CurBlock.Term = InlinedLeafTerm::Fallthrough;
+        PendingTruePC[LocalBlockCount] = NextPendingPC;
+        MaxRegionEnd = std::max(MaxRegionEnd, LeafPC);
+        LocalBlocks[LocalBlockCount++] = CurBlock;
+        BlockFinished = true;
         break;
       }
-#ifdef ARCHITECTURE_arm64ec
-      if (TailTargetRIP < (1ULL << 47) && RtlIsEcCode(TailTargetRIP)) {
+      if (LeafPC > NextPendingPC) {
+        Failed = true;
         break;
       }
-#endif
-      if (TailTargetRIP < SavedExecRangeBase || TailTargetRIP >= SavedExecRangeEnd || TailTargetRIP < SectionMinAddress ||
-          TailTargetRIP >= SectionMaxAddress) {
+      if (LeafPC < SavedExecRangeBase || LeafPC >= SavedExecRangeEnd || LeafPC < SectionMinAddress || LeafPC >= SectionMaxAddress) {
+        Failed = true;
         break;
       }
-      if (!HasBoundedExecRange && (TailTargetRIP & FEXCore::Utils::FEX_PAGE_MASK) != CallPage) {
+
+      const uint64_t LeafMinPage = LeafPC & FEXCore::Utils::FEX_PAGE_MASK;
+      const uint64_t LeafMaxPage = (LeafPC + MAX_INST_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+      if (!HasBoundedExecRange && (LeafMinPage != CallPage || LeafMaxPage != CallPage)) {
+        Failed = true;
         break;
       }
-      Leaf.Size = LeafEnd - TargetRIP;
-      Leaf.TailTargetRIP = TailTargetRIP;
-      FollowedTailJump = true;
-      LeafPC = TailTargetRIP;
-      continue;
-    }
+      if (LeafMinPage != CurrentCodePage) {
+        ProtectCodePage(LeafMinPage);
+      }
+      if (LeafMaxPage != CurrentCodePage) {
+        ProtectCodePage(LeafMaxPage);
+      }
 
-    if (BodyCount >= MaxBodyInsns) {
-      break;
-    }
+      InstStream = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, LeafPC);
+      const auto Status = DecodeInstruction(LeafPC);
+      if (Status != DecodedBlockStatus::SUCCESS || HitInlineSMCCheckRange || HitNonExecutableRange || HitBadRelocation ||
+          HitBreakpoint != ~0U || DecodeInst->InstSize == 0) {
+        Failed = true;
+        break;
+      }
 
-    if (!IsAllowedLeafBodyOp(*DecodeInst)) {
-      break;
-    }
+      const uint64_t LeafEnd = LeafPC + DecodeInst->InstSize;
+      if (LeafEnd > SavedExecRangeEnd || LeafEnd > SectionMaxAddress || LeafEnd > NextPendingPC) {
+        Failed = true;
+        break;
+      }
 
-    const bool IsLEA = DecodeInst->TableInfo == &X86Tables::BaseOps[0x8D];
-    const bool IsMultiByteNOP = DecodeInst->TableInfo == &X86Tables::SecondBaseOps[0x1F];
-    if (!IsLEA && !IsMultiByteNOP) {
-      for (const auto& Src : DecodeInst->Src) {
-        if (IsMemOperand(Src)) {
-          Leaf.HasMemoryAccess = true;
+      if (!PushLeafPage(LeafMinPage)) {
+        Failed = true;
+        break;
+      }
+      if (LeafMaxPage != LeafMinPage && LeafEnd > LeafMaxPage && !PushLeafPage(LeafMaxPage)) {
+        Failed = true;
+        break;
+      }
+
+      constexpr auto BranchForbiddenPrefixes = X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK |
+                                               X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX;
+      const bool CleanBranchPrefixes = (DecodeInst->Flags & BranchForbiddenPrefixes) == 0;
+
+      const bool IsNearRet = DecodeInst->TableInfo == &X86Tables::BaseOps[0xC3] && CleanBranchPrefixes;
+      if (IsNearRet) {
+        CurBlock.EndPC = LeafEnd;
+        CurBlock.Term = InlinedLeafTerm::Ret;
+        CurBlock.TermInst = *DecodeInst;
+        MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
+        LocalBlocks[LocalBlockCount++] = CurBlock;
+        ++NumRetBlocks;
+        BlockFinished = true;
+        break;
+      }
+
+      // Direct unconditional JMP (rel8/rel32):
+      // 1) From the initial straight-line entry (before any internal branch), follow at most one
+      //    hop for compiler thunks / tail-called helpers.
+      // 2) Inside a multi-block leaf, allow strictly-forward merges within [RegionStart, RegionStart + MAX_INLINED_LEAF_SPAN).
+      const bool IsDirectJump = (DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xEB]) &&
+                                DecodeInst->Src[0].IsLiteral() && CleanBranchPrefixes;
+      if (IsDirectJump) {
+        const int64_t SignedDisp = static_cast<int64_t>(DecodeInst->Src[0].Literal());
+        const uint64_t JmpTarget = LeafEnd + DecodeInst->Src[0].Literal();
+        if (JmpTarget == LeafPC || !IsValidLeafTarget(JmpTarget)) {
+          Failed = true;
           break;
         }
+        if (LocalBlockCount == 0 && WorklistHead == WorklistTail && !FollowedTailJump) {
+          if (JmpTarget >= TargetRIP && JmpTarget < LeafEnd) {
+            Failed = true;
+            break;
+          }
+          Leaf.Size = LeafEnd - TargetRIP;
+          Leaf.TailTargetRIP = JmpTarget;
+          FollowedTailJump = true;
+          RegionStart = JmpTarget;
+          MaxRegionEnd = JmpTarget;
+          LeafPC = JmpTarget;
+          continue;
+        }
+        const bool IsInternalForwardMerge =
+          (LocalBlockCount > 0 || WorklistHead < WorklistTail) && TotalInstCount < MaxBodyInsns && SignedDisp >= 0 &&
+          LeafEnd >= RegionStart && (LeafEnd - RegionStart) < MAX_INLINED_LEAF_SPAN &&
+          static_cast<uint64_t>(SignedDisp) < (MAX_INLINED_LEAF_SPAN - (LeafEnd - RegionStart)) &&
+          !(FollowedTailJump && JmpTarget >= TargetRIP && JmpTarget < TargetRIP + Leaf.Size);
+        if (IsInternalForwardMerge && AddWorklistPC(JmpTarget)) {
+          CurBlock.EndPC = LeafEnd;
+          CurBlock.Term = InlinedLeafTerm::Jump;
+          PendingTruePC[LocalBlockCount] = JmpTarget;
+          MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
+          LocalBlocks[LocalBlockCount++] = CurBlock;
+          ++TotalInstCount;
+          BlockFinished = true;
+          break;
+        }
+        Failed = true;
+        break;
+      }
+
+      // Strictly-forward direct Jcc (rel8 0x70..0x7F or rel32 0x0F 0x80..0x8F) inside the bounded leaf span.
+      const bool IsDirectCondJump =
+        CleanBranchPrefixes && DecodeInst->Src[0].IsLiteral() &&
+        ((InTable(DecodeInst->TableInfo, X86Tables::BaseOps) && DecodeInst->OPRaw >= 0x70 && DecodeInst->OPRaw <= 0x7F) ||
+         (InTable(DecodeInst->TableInfo, X86Tables::SecondBaseOps) && DecodeInst->OPRaw >= 0x80 && DecodeInst->OPRaw <= 0x8F));
+      if (IsDirectCondJump) {
+        if (TotalInstCount >= MaxBodyInsns) {
+          Failed = true;
+          break;
+        }
+        const int64_t SignedDisp = static_cast<int64_t>(DecodeInst->Src[0].Literal());
+        const uint64_t FallthroughPC = LeafEnd;
+        const uint64_t TakenPC = LeafEnd + DecodeInst->Src[0].Literal();
+        const bool ValidSpan = SignedDisp >= 0 && FallthroughPC >= RegionStart &&
+                               (FallthroughPC - RegionStart) < MAX_INLINED_LEAF_SPAN &&
+                               static_cast<uint64_t>(SignedDisp) < (MAX_INLINED_LEAF_SPAN - (FallthroughPC - RegionStart)) &&
+                               IsValidLeafTarget(FallthroughPC) && IsValidLeafTarget(TakenPC) &&
+                               !(FollowedTailJump && ((FallthroughPC >= TargetRIP && FallthroughPC < TargetRIP + Leaf.Size) ||
+                                                      (TakenPC >= TargetRIP && TakenPC < TargetRIP + Leaf.Size)));
+        if (!ValidSpan) {
+          Failed = true;
+          break;
+        }
+        if (TakenPC == FallthroughPC) {
+          if (!AddWorklistPC(FallthroughPC)) {
+            Failed = true;
+            break;
+          }
+          CurBlock.EndPC = LeafEnd;
+          CurBlock.Term = InlinedLeafTerm::Fallthrough;
+          PendingTruePC[LocalBlockCount] = FallthroughPC;
+          MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
+          LocalBlocks[LocalBlockCount++] = CurBlock;
+          ++TotalInstCount;
+          BlockFinished = true;
+          break;
+        }
+        if (!AddWorklistPC(FallthroughPC) || !AddWorklistPC(TakenPC)) {
+          Failed = true;
+          break;
+        }
+        CurBlock.EndPC = LeafEnd;
+        CurBlock.Term = InlinedLeafTerm::CondJump;
+        CurBlock.TermInst = *DecodeInst;
+        PendingTruePC[LocalBlockCount] = TakenPC;
+        PendingFalsePC[LocalBlockCount] = FallthroughPC;
+        MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
+        LocalBlocks[LocalBlockCount++] = CurBlock;
+        ++TotalInstCount;
+        BlockFinished = true;
+        break;
+      }
+
+      if (TotalInstCount >= MaxBodyInsns) {
+        Failed = true;
+        break;
+      }
+
+      if (!IsAllowedLeafBodyOp(*DecodeInst)) {
+        Failed = true;
+        break;
+      }
+
+      const bool IsLEA = DecodeInst->TableInfo == &X86Tables::BaseOps[0x8D];
+      const bool IsMultiByteNOP = DecodeInst->TableInfo == &X86Tables::SecondBaseOps[0x1F];
+      const bool InPrimaryGroup = InTable(DecodeInst->TableInfo, X86Tables::PrimaryInstGroupOps);
+      const bool InSecondGroup = InTable(DecodeInst->TableInfo, X86Tables::SecondInstGroupOps);
+      const bool Src0IsGroupExt = (InPrimaryGroup || InSecondGroup) && (DecodeInst->TableInfo->Flags & X86Tables::InstFlags::FLAGS_SF_MOD_DST) != 0;
+
+      if (OperandUsesRSP(DecodeInst->Dest)) {
+        Leaf.UsesRSP = true;
+      }
+      for (size_t s = 0; s < std::size(DecodeInst->Src); ++s) {
+        if (s == 0 && Src0IsGroupExt) {
+          continue;
+        }
+        if (OperandUsesRSP(DecodeInst->Src[s])) {
+          Leaf.UsesRSP = true;
+        }
+      }
+
+      if (!IsLEA && !IsMultiByteNOP) {
+        if (IsMemOperand(DecodeInst->Dest)) {
+          Leaf.HasMemoryAccess = true;
+          if (!IsPureReadOnlyDest(*DecodeInst)) {
+            Leaf.HasMemoryWrite = true;
+            if (!IsDisjointRSPMemoryWrite(*DecodeInst)) {
+              Leaf.NeedsReturnAddrCheck = true;
+            }
+          }
+        }
+        for (size_t s = 0; s < std::size(DecodeInst->Src); ++s) {
+          if (s == 0 && Src0IsGroupExt) {
+            continue;
+          }
+          if (IsMemOperand(DecodeInst->Src[s])) {
+            Leaf.HasMemoryAccess = true;
+            break;
+          }
+        }
+      }
+
+      BlockInfo.InlinedLeafInstructions.push_back(*DecodeInst);
+      ++CurBlock.NumBodyInstructions;
+      ++TotalInstCount;
+      LeafPC = LeafEnd;
+    }
+
+    if (!BlockFinished) {
+      Failed = true;
+    }
+  }
+
+  if (!Failed && LocalBlockCount >= 1 && NumRetBlocks >= 1 && TotalInstCount >= 1 && TotalInstCount <= MaxBodyInsns) {
+    auto FindBlockIdx = [&](uint64_t EntryAddr, size_t MinIdx) -> int {
+      for (size_t idx = MinIdx; idx < LocalBlockCount; ++idx) {
+        if (LocalBlocks[idx].EntryPC == EntryAddr) {
+          return static_cast<int>(idx);
+        }
+      }
+      return -1;
+    };
+
+    bool AllTargetsResolved = true;
+    for (size_t b = 0; b < LocalBlockCount; ++b) {
+      if (LocalBlocks[b].Term == InlinedLeafTerm::CondJump) {
+        const int T = FindBlockIdx(PendingTruePC[b], b + 1);
+        const int F = FindBlockIdx(PendingFalsePC[b], b + 1);
+        if (T < 0 || F < 0) {
+          AllTargetsResolved = false;
+          break;
+        }
+        LocalBlocks[b].TrueBlockIndex = static_cast<uint8_t>(T);
+        LocalBlocks[b].FalseBlockIndex = static_cast<uint8_t>(F);
+      } else if (LocalBlocks[b].Term == InlinedLeafTerm::Jump || LocalBlocks[b].Term == InlinedLeafTerm::Fallthrough) {
+        const int T = FindBlockIdx(PendingTruePC[b], b + 1);
+        if (T < 0) {
+          AllTargetsResolved = false;
+          break;
+        }
+        LocalBlocks[b].TrueBlockIndex = static_cast<uint8_t>(T);
       }
     }
 
-    BlockInfo.InlinedLeafInstructions.push_back(*DecodeInst);
-    ++BodyCount;
-    LeafPC = LeafEnd;
+    if (AllTargetsResolved) {
+      if (FollowedTailJump) {
+        Leaf.TailSize = MaxRegionEnd - Leaf.TailTargetRIP;
+      } else {
+        Leaf.Size = MaxRegionEnd - TargetRIP;
+      }
+      Leaf.BodyStartIndex = static_cast<uint32_t>(SavedLeafInstSize);
+      Leaf.NumBodyInstructions = static_cast<uint8_t>(BlockInfo.InlinedLeafInstructions.size() - SavedLeafInstSize);
+      Leaf.NumTotalInstructions = TotalInstCount;
+      Leaf.BlockStartIndex = static_cast<uint32_t>(SavedLeafBlockSize);
+      Leaf.NumBlocks = static_cast<uint8_t>(LocalBlockCount);
+      for (size_t b = 0; b < LocalBlockCount; ++b) {
+        BlockInfo.InlinedLeafBlocks.push_back(LocalBlocks[b]);
+      }
+      Matched = true;
+    }
   }
 
   // Restore caller decoder state unconditionally.
@@ -2293,6 +2664,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 
   if (!Matched) {
     BlockInfo.InlinedLeafInstructions.resize(SavedLeafInstSize);
+    BlockInfo.InlinedLeafBlocks.resize(SavedLeafBlockSize);
     return false;
   }
 
@@ -2314,12 +2686,12 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   } else {
     BlockInfo.HasNonDiskCacheableInline = true;
   }
-  if (TargetRIP < CallPC || (Leaf.TailSize != 0 && Leaf.TailTargetRIP < CallPC) || !Leaf.IsDiskCacheWindowed) {
+  if (Leaf.HasMemoryWrite || TargetRIP < CallPC || (Leaf.TailSize != 0 && Leaf.TailTargetRIP < CallPC) || !Leaf.IsDiskCacheWindowed) {
     BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, CallPC);
   }
 
   BlockInfo.InlinedLeaves.emplace(CallPC, Leaf);
-  TotalInstructions += Leaf.NumBodyInstructions;
+  TotalInstructions += Leaf.NumTotalInstructions;
   return true;
 }
 
@@ -4211,7 +4583,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
           // Just need to undo additions that this block decoding has caused.
           for (auto It = BlockInfo.InlinedLeaves.begin(); It != BlockInfo.InlinedLeaves.end();) {
             if (It->first >= BlockIt->Entry && It->first < BlockIt->Entry + BlockIt->Size) {
-              TotalInstructions -= It->second.NumBodyInstructions;
+              TotalInstructions -= It->second.NumTotalInstructions;
               It = BlockInfo.InlinedLeaves.erase(It);
             } else {
               ++It;
@@ -4419,6 +4791,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.Blocks.clear();
   BlockInfo.InlinedLeaves.clear();
   BlockInfo.InlinedLeafInstructions.clear();
+  BlockInfo.InlinedLeafBlocks.clear();
   BlockInfo.SwitchTables.clear();
   BlockInfo.DevirtualizedBranches.clear();
   BlockInfo.LastFoldedBranch = 0;
