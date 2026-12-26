@@ -1970,3 +1970,67 @@ TEST_CASE("LoopLicmUnrollOpt - EmitExpr constant folding for forwarded InlineCon
     }
   }
 }
+
+TEST_CASE("LoopLicmUnrollOpt - EmitExpr widens narrow flag-stripped ALU ops cleanly") {
+  // Exact assertion reproducer: RFCE strips dead flags from 16-bit `and dx, dx`
+  // (`OP_ANDWITHFLAGS` -> `OP_AND` keeping `Header.Size == OpSize::i16Bit`), then LICM hoists it.
+  const fextl::vector<uint8_t> Narrow16AndMemCounter {
+    0x89, 0x4C, 0x24, 0x10, // mov dword ptr [rsp + 0x10], ecx
+    0x4C, 0x89, 0xDA,       // .L1: mov rdx, r11
+    0x66, 0x21, 0xD2,       //      and dx, dx
+    0xFF, 0x4C, 0x24, 0x10, //      dec dword ptr [rsp + 0x10]
+    0x75, 0xF4,             //      jne .L1
+    0xC3,                   // ret
+  };
+
+  // Narrow 8-bit and 16-bit flag-stripped ALU chain (`and`, `add`, `sub`, `or`, `xor`) inside a loop.
+  const fextl::vector<uint8_t> Narrow8And16AddSubOrXor {
+    0x89, 0x4C, 0x24, 0x10, // mov dword ptr [rsp + 0x10], ecx
+    0x4C, 0x89, 0xDA,       // .L1: mov rdx, r11
+    0x44, 0x20, 0xD2,       //      and dl, r10b
+    0x66, 0x44, 0x01, 0xCA, //      add dx, r9w
+    0x66, 0x44, 0x29, 0xC2, //      sub dx, r8w
+    0x08, 0xC2,             //      or dl, al
+    0x66, 0x31, 0xFA,       //      xor dx, di
+    0x48, 0x01, 0xD3,       //      add rbx, rdx
+    0xFF, 0x4C, 0x24, 0x10, //      dec dword ptr [rsp + 0x10]
+    0x75, 0xE4,             //      jne .L1
+    0xC3,                   // ret
+  };
+
+  // Register-counted loop with 16-bit `and dx, r10w` hoisted across unrolling + LICM.
+  const fextl::vector<uint8_t> Narrow16AndRegCounter {
+    0x4C, 0x89, 0xDA,       // .L1: mov rdx, r11
+    0x66, 0x44, 0x21, 0xD2, //      and dx, r10w
+    0x49, 0x01, 0xD0,       //      add r8, rdx
+    0xFF, 0xC9,             //      dec ecx
+    0x75, 0xF2,             //      jne .L1
+    0xC3,                   // ret
+  };
+
+  OptTestEnv Opt({.Is64Bit = true, .O0 = false});
+  OptTestEnv Ref({.Is64Bit = true, .O0 = true});
+
+  const uint64_t OptAnd16 = Opt.StageCode(Narrow16AndMemCounter);
+  const uint64_t RefAnd16 = Ref.StageCode(Narrow16AndMemCounter);
+  const uint64_t OptChain = Opt.StageCode(Narrow8And16AddSubOrXor);
+  const uint64_t RefChain = Ref.StageCode(Narrow8And16AddSubOrXor);
+  const uint64_t OptReg16 = Opt.StageCode(Narrow16AndRegCounter);
+  const uint64_t RefReg16 = Ref.StageCode(Narrow16AndRegCounter);
+
+  for (uint64_t Rounds : {1ULL, 2ULL, 4ULL, 9ULL}) {
+    FullRegState In {};
+    In.RAX = 0x1122334455667788ULL;
+    In.RBX = 0x0000100020003000ULL;
+    In.RCX = Rounds;
+    In.RDI = 0xAABBCCDDEEFF1234ULL;
+    In.R8 = 0x0102030405060708ULL;
+    In.R9 = 0xF0E0D0C0B0A09080ULL;
+    In.R10 = 0xDEADBEEFCAFEBABEULL;
+    In.R11 = 0x123456789ABCDEF0ULL;
+
+    CheckStatesMatch(Opt.Execute(OptAnd16, In), Ref.Execute(RefAnd16, In));
+    CheckStatesMatch(Opt.Execute(OptChain, In), Ref.Execute(RefChain, In));
+    CheckStatesMatch(Opt.Execute(OptReg16, In), Ref.Execute(RefReg16, In));
+  }
+}

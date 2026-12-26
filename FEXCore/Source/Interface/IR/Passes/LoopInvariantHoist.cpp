@@ -331,7 +331,6 @@ namespace {
     case OP_ANDN:
     case OP_LSHL:
     case OP_LSHR:
-    case OP_ASHR:
     case OP_ROR:
     case OP_MUL:
     case OP_UMUL:
@@ -371,6 +370,7 @@ namespace {
     case OP_FINDTRAILINGZEROES:
     case OP_COUNTLEADINGZEROES:
     case OP_REV: return IROp->Size == OpSize::i16Bit || IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit;
+    case OP_ASHR:
     case OP_RBIT:
     case OP_MULH:
     case OP_UMULH:
@@ -2461,8 +2461,15 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         break;
       }
       case ExprEntry::Kind::PureOp: {
+        // RFCE can strip dead flags from narrow ALU ops (e.g. i8/i16 OP_ANDWITHFLAGS -> OP_AND,
+        // OP_ADDWITHFLAGS -> OP_ADD, OP_SUBWITHFLAGS -> OP_SUB, OP_ANDNWITHFLAGS -> OP_ANDN) in
+        // place while retaining the narrow Header.Size. In ARM64 codegen every 32/64-only
+        // ConvertSize scalar op runs at 32-bit W-register width for Size < i64Bit, whereas
+        // IREmitter asserts Size == i32Bit || Size == i64Bit. Widen narrow sizes to i32Bit for
+        // those ops while preserving exact E.Size for narrow-native ops and vectors.
+        const OpSize GPR32Size = (E.Size < OpSize::i32Bit) ? OpSize::i32Bit : E.Size;
         switch (E.Op) {
-        case OP_ADD: Result = IREmit->_Add(E.Size, C0, C1).Node; break;
+        case OP_ADD: Result = IREmit->_Add(GPR32Size, C0, C1).Node; break;
         case OP_SUB: {
           // Defensive backstop: IREmitter::_Sub runs InlineSubtractZero(C0, C1) then
           // InlineLargeAddSub(C1). Materialize C0 if it is already an InlineConstant and
@@ -2477,33 +2484,33 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
             }
             PrePinnedDefs[HelperID] = 2;
           }
-          Result = IREmit->_Sub(E.Size, C0, C1).Node;
+          Result = IREmit->_Sub(GPR32Size, C0, C1).Node;
           break;
         }
-        case OP_AND: Result = IREmit->_And(E.Size, C0, C1).Node; break;
-        case OP_OR: Result = IREmit->_Or(E.Size, C0, C1).Node; break;
-        case OP_XOR: Result = IREmit->_Xor(E.Size, C0, C1).Node; break;
-        case OP_ANDN: Result = IREmit->_Andn(E.Size, C0, C1).Node; break;
-        case OP_LSHL: Result = IREmit->_Lshl(E.Size, C0, C1).Node; break;
-        case OP_LSHR: Result = IREmit->_Lshr(E.Size, C0, C1).Node; break;
+        case OP_AND: Result = IREmit->_And(GPR32Size, C0, C1).Node; break;
+        case OP_OR: Result = IREmit->_Or(GPR32Size, C0, C1).Node; break;
+        case OP_XOR: Result = IREmit->_Xor(GPR32Size, C0, C1).Node; break;
+        case OP_ANDN: Result = IREmit->_Andn(GPR32Size, C0, C1).Node; break;
+        case OP_LSHL: Result = IREmit->_Lshl(GPR32Size, C0, C1).Node; break;
+        case OP_LSHR: Result = IREmit->_Lshr(GPR32Size, C0, C1).Node; break;
         case OP_ASHR: Result = IREmit->_Ashr(E.Size, C0, C1).Node; break;
-        case OP_ROR: Result = IREmit->_Ror(E.Size, C0, C1).Node; break;
-        case OP_MUL: Result = IREmit->_Mul(E.Size, C0, C1).Node; break;
-        case OP_UMUL: Result = IREmit->_UMul(E.Size, C0, C1).Node; break;
+        case OP_ROR: Result = IREmit->_Ror(GPR32Size, C0, C1).Node; break;
+        case OP_MUL: Result = IREmit->_Mul(GPR32Size, C0, C1).Node; break;
+        case OP_UMUL: Result = IREmit->_UMul(GPR32Size, C0, C1).Node; break;
         case OP_SMULL: Result = IREmit->_SMull(C0, C1).Node; break;
         case OP_UMULL: Result = IREmit->_UMull(C0, C1).Node; break;
-        case OP_MULADD: Result = IREmit->_MulAdd(E.Size, C0, C1, C2).Node; break;
-        case OP_MULSUB: Result = IREmit->_MulSub(E.Size, C0, C1, C2).Node; break;
+        case OP_MULADD: Result = IREmit->_MulAdd(GPR32Size, C0, C1, C2).Node; break;
+        case OP_MULSUB: Result = IREmit->_MulSub(GPR32Size, C0, C1, C2).Node; break;
         case OP_SMULADDL: Result = IREmit->_SMulAddL(C0, C1, C2).Node; break;
         case OP_SMULSUBL: Result = IREmit->_SMulSubL(C0, C1, C2).Node; break;
         case OP_UMULADDL: Result = IREmit->_UMulAddL(C0, C1, C2).Node; break;
         case OP_UMULSUBL: Result = IREmit->_UMulSubL(C0, C1, C2).Node; break;
         case OP_MULH: Result = IREmit->_MulH(E.Size, C0, C1).Node; break;
         case OP_UMULH: Result = IREmit->_UMulH(E.Size, C0, C1).Node; break;
-        case OP_NEG: Result = IREmit->_Neg(E.Size, C0, CondClass::AL).Node; break;
-        case OP_NOT: Result = IREmit->_Not(E.Size, C0).Node; break;
-        case OP_BFE: Result = IREmit->_Bfe(E.Size, E.Aux0, E.Aux1, C0).Node; break;
-        case OP_SBFE: Result = IREmit->_Sbfe(E.Size, E.Aux0, E.Aux1, C0).Node; break;
+        case OP_NEG: Result = IREmit->_Neg(GPR32Size, C0, CondClass::AL).Node; break;
+        case OP_NOT: Result = IREmit->_Not(GPR32Size, C0).Node; break;
+        case OP_BFE: Result = IREmit->_Bfe(GPR32Size, E.Aux0, E.Aux1, C0).Node; break;
+        case OP_SBFE: Result = IREmit->_Sbfe(GPR32Size, E.Aux0, E.Aux1, C0).Node; break;
         case OP_BFI: Result = IREmit->_Bfi(E.Size, E.Aux0, E.Aux1, C0, C1).Node; break;
         case OP_BFXIL: Result = IREmit->_Bfxil(E.Size, E.Aux0, E.Aux1, C0, C1).Node; break;
         case OP_EXTR: Result = IREmit->_Extr(E.Size, C0, C1, E.Aux0).Node; break;
@@ -2512,14 +2519,14 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         case OP_COUNTLEADINGZEROES: Result = IREmit->_CountLeadingZeroes(E.Size, C0).Node; break;
         case OP_REV: Result = IREmit->_Rev(E.Size, C0).Node; break;
         case OP_RBIT: Result = IREmit->_Rbit(E.Size, C0).Node; break;
-        case OP_ADDSHIFT: Result = IREmit->_AddShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_SUBSHIFT: Result = IREmit->_SubShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_ANDSHIFT: Result = IREmit->_AndShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_XORSHIFT: Result = IREmit->_XorShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_XORNSHIFT: Result = IREmit->_XornShift(E.Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
-        case OP_ORLSHL: Result = IREmit->_Orlshl(E.Size, C0, C1, E.Aux0).Node; break;
-        case OP_ORLSHR: Result = IREmit->_Orlshr(E.Size, C0, C1, E.Aux0).Node; break;
-        case OP_ORNROR: Result = IREmit->_Ornror(E.Size, C0, C1, E.Aux0).Node; break;
+        case OP_ADDSHIFT: Result = IREmit->_AddShift(GPR32Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_SUBSHIFT: Result = IREmit->_SubShift(GPR32Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_ANDSHIFT: Result = IREmit->_AndShift(GPR32Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_XORSHIFT: Result = IREmit->_XorShift(GPR32Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_XORNSHIFT: Result = IREmit->_XornShift(GPR32Size, C0, C1, static_cast<ShiftType>(E.Aux0), E.Aux1).Node; break;
+        case OP_ORLSHL: Result = IREmit->_Orlshl(GPR32Size, C0, C1, E.Aux0).Node; break;
+        case OP_ORLSHR: Result = IREmit->_Orlshr(GPR32Size, C0, C1, E.Aux0).Node; break;
+        case OP_ORNROR: Result = IREmit->_Ornror(GPR32Size, C0, C1, E.Aux0).Node; break;
         case OP_ABS: Result = IREmit->_Abs(E.Size, C0).Node; break;
         case OP_SMIN: Result = IREmit->_SMin(E.Size, C0, C1).Node; break;
         case OP_SMAX: Result = IREmit->_SMax(E.Size, C0, C1).Node; break;
