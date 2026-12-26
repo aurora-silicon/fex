@@ -4181,16 +4181,11 @@ void OpDispatchBuilder::POPFOp(OpcodeArgs) {
   const auto Size = OpSizeFromSrc(Op);
   Ref Src = Pop(Size);
 
-  // Add back our flag constants
-  // Bit 1 is always 1
-  // Bit 9 is always 1 because we always have interrupts enabled
+  // Bit 1 is synthesized as 1 on read; bit 9 (IF) is forced to 1 because CPL-3 usermode always has interrupts enabled.
+  // 16-bit POPF preserves upper bits 16..21 (RF, VM, AC, VIF, VIP, ID).
+  SetPackedRFLAG(false, Src, Size == OpSize::i16Bit, /*ForceIF=*/true);
 
-  Src = _Or(OpSize::i64Bit, Src, Constant(0x202));
-
-  SetPackedRFLAG(false, Src);
-
-  auto NewRIP = GetRelocatedPC(Op);
-  ExitFunction(NewRIP, BranchHint::CheckTF);
+  ExitRelocatedPC(Op, 0, BranchHint::CheckTF, InvalidNode, InvalidNode);
   BlockSetRIP = true;
 }
 

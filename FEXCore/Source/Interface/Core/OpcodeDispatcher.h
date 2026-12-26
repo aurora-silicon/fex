@@ -1286,7 +1286,7 @@ public:
   void InvalidOp(OpcodeArgs);
   void NoExecOrPartialOp(OpcodeArgs);
 
-  void SetPackedRFLAG(bool Lower8, Ref Src);
+  void SetPackedRFLAG(bool Lower8, Ref Src, bool PreserveUpper16 = false, bool ForceIF = false);
   Ref GetPackedRFLAG(uint32_t FlagsMask = ~0U);
 
   void SetMultiblock(bool _Multiblock) {
@@ -2520,6 +2520,27 @@ private:
       return;
     }
 
+    if (BitOffset == FEXCore::X86State::RFLAG_DF_RAW_LOC) {
+      // For DF, we need to transform 0/1 into 1/-1.
+      // Sign-extending the DF bit yields 0 (for 0) or -1 (for 1); ORing 1 yields +1 or -1.
+      if (ValueOffset || MustMask) {
+        StoreDF(_Or(OpSize::i64Bit, _Sbfe(OpSize::i64Bit, 1, ValueOffset, Value), _InlineConstant(1)));
+      } else {
+        StoreDF(_SubShift(OpSize::i64Bit, Constant(1), Value, ShiftType::LSL, 1));
+      }
+      return;
+    }
+
+    if (BitOffset == FEXCore::X86State::RFLAG_TF_RAW_LOC) {
+      auto PackedTF = _LoadContextGPR(OpSize::i8Bit, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
+      // Preserve bit 1 (the unblocked/active bit) when updating bit 0 (architectural TF):
+      // - Unsetting TF while active leaves bit 1 set so the pending trap still fires after this instruction.
+      // - Setting TF while already active keeps bit 1 set so the trap is not suppressed (e.g. popfq/iretq TF=1 -> TF=1).
+      auto NewPackedTF = _Bfxil(OpSize::i32Bit, 1, ValueOffset, PackedTF, Value);
+      _StoreContextGPR(OpSize::i8Bit, NewPackedTF, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
+      return;
+    }
+
     if (ValueOffset || MustMask) {
       Value = _Bfe(OpSize::i32Bit, 1, ValueOffset, Value);
     }
@@ -2530,16 +2551,10 @@ private:
     } else if (BitOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC) {
       LOGMAN_THROW_A_FMT(!APFLG(), "raw AF write with APFLG");
       StoreRegister(Core::CPUState::AF_AS_GREG, false, Value);
-    } else if (BitOffset == FEXCore::X86State::RFLAG_DF_RAW_LOC) {
-      // For DF, we need to transform 0/1 into 1/-1
-      StoreDF(_SubShift(OpSize::i64Bit, Constant(1), Value, ShiftType::LSL, 1));
-    } else if (BitOffset == FEXCore::X86State::RFLAG_TF_RAW_LOC) {
-      auto PackedTF = _LoadContextGPR(OpSize::i8Bit, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
-      // Preserve bit 1 (the unblocked/active bit) when updating bit 0 (architectural TF):
-      // - Unsetting TF while active leaves bit 1 set so the pending trap still fires after this instruction.
-      // - Setting TF while already active keeps bit 1 set so the trap is not suppressed (e.g. popfq/iretq TF=1 -> TF=1).
-      auto NewPackedTF = _Bfi(OpSize::i32Bit, 1, 0, PackedTF, Value);
-      _StoreContextGPR(OpSize::i8Bit, NewPackedTF, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, BitOffset));
+    } else if (BitOffset < 32 && ((1U << BitOffset) & FEXCore::X86State::RFLAG_MISC_MASK)) {
+      Ref Misc = _LoadContextGPR(OpSize::i32Bit, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::RFLAG_MISC_LOC));
+      Misc = _Bfi(OpSize::i32Bit, 1, BitOffset, Misc, Value);
+      _StoreContextGPR(OpSize::i32Bit, Misc, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::RFLAG_MISC_LOC));
     } else if (const int X87Idx = X87FlagCacheIndex(BitOffset); X87Idx >= 0) {
       const uint8_t Bit = static_cast<uint8_t>(1U << X87Idx);
       X87FlagCache.Value[X87Idx] = Value;
@@ -3168,6 +3183,9 @@ private:
     } else if (BitOffset == FEXCore::X86State::RFLAG_DF_RAW_LOC) {
       // Recover the sign bit, it is the logical DF value
       return _Lshr(OpSize::i64Bit, LoadDF(), Constant(63));
+    } else if (BitOffset < 32 && ((1U << BitOffset) & FEXCore::X86State::RFLAG_MISC_MASK)) {
+      auto Misc = _LoadContextGPR(OpSize::i32Bit, ARRAY_OFFSETOF(Core::CPUState, flags, X86State::RFLAG_MISC_LOC));
+      return _Bfe(OpSize::i32Bit, 1, BitOffset, Misc);
     } else if (const int X87Idx = X87FlagCacheIndex(BitOffset); X87Idx >= 0) {
       const uint8_t Bit = static_cast<uint8_t>(1U << X87Idx);
       if (X87FlagCache.CachedMask & Bit) {

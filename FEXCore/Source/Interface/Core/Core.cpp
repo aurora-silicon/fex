@@ -268,26 +268,9 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
                                                  uint64_t PSTATE) {
   const auto Frame = Thread->CurrentFrame;
   const bool WasInJIT = HostGPRs != nullptr;
-  uint32_t EFLAGS {};
 
-  // Currently these flags just map 1:1 inside of the resulting value.
-  // Only bits 0..RFLAG_ID_LOC (21) are valid x86 EFLAGS bits; indices 24..27 store packed ARM64 NZCV.
-  for (size_t i = 0; i <= X86State::RFLAG_ID_LOC; ++i) {
-    switch (i) {
-    case X86State::RFLAG_CF_RAW_LOC:
-    case X86State::RFLAG_PF_RAW_LOC:
-    case X86State::RFLAG_AF_RAW_LOC:
-    case X86State::RFLAG_TF_RAW_LOC:
-    case X86State::RFLAG_ZF_RAW_LOC:
-    case X86State::RFLAG_SF_RAW_LOC:
-    case X86State::RFLAG_OF_RAW_LOC:
-    case X86State::RFLAG_DF_RAW_LOC:
-      // Intentionally do nothing.
-      // These contain multiple bits which can corrupt other members when compacted.
-      break;
-    default: EFLAGS |= uint32_t {Frame->State.flags[i] & 1U} << i; break;
-    }
-  }
+  // Packed infrequent EFLAGS bits (IF, IOPL, NT, RF, VM, AC, VIF, VIP, ID) plus always-1 reserved bit 1.
+  uint32_t EFLAGS = (Frame->State.GetPackedMiscFlags() & X86State::RFLAG_MISC_MASK) | (1U << X86State::RFLAG_RESERVED_LOC);
 
   uint32_t Packed_NZCV {};
   if (WasInJIT) {
@@ -405,31 +388,21 @@ void ContextImpl::SetXMMRegistersFromState(FEXCore::Core::InternalThreadState* T
 
 void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) {
   const auto Frame = Thread->CurrentFrame;
-  for (size_t i = 0; i <= X86State::RFLAG_ID_LOC; ++i) {
-    switch (i) {
-    case X86State::RFLAG_OF_RAW_LOC:
-    case X86State::RFLAG_CF_RAW_LOC:
-    case X86State::RFLAG_ZF_RAW_LOC:
-    case X86State::RFLAG_SF_RAW_LOC:
-      // Intentionally do nothing.
-      break;
-    case X86State::RFLAG_AF_RAW_LOC:
-      // AF stored in bit 4 in our internal representation. It is also
-      // XORed with byte 4 of the PF byte, but we write that as zero here so
-      // we don't need any special handling for that.
-      Frame->State.af_raw = (EFLAGS & (1U << i)) ? (1 << 4) : 0;
-      break;
-    case X86State::RFLAG_PF_RAW_LOC:
-      // PF is inverted in our internal representation.
-      Frame->State.pf_raw = (EFLAGS & (1U << i)) ? 0 : 1;
-      break;
-    case X86State::RFLAG_DF_RAW_LOC:
-      // DF is encoded as 1/-1
-      Frame->State.flags[i] = (EFLAGS & (1U << i)) ? 0xff : 1;
-      break;
-    default: Frame->State.flags[i] = (EFLAGS & (1U << i)) ? 1 : 0; break;
-    }
-  }
+
+  // AF stored in bit 4 in our internal representation. It is also
+  // XORed with bit 4 of the PF byte, but we write that as zero here so
+  // we don't need any special handling for that.
+  Frame->State.af_raw = (EFLAGS & (1U << X86State::RFLAG_AF_RAW_LOC)) ? (1 << 4) : 0;
+  // PF is inverted in our internal representation.
+  Frame->State.pf_raw = (EFLAGS & (1U << X86State::RFLAG_PF_RAW_LOC)) ? 0 : 1;
+  // TF uses its own raw slot (bit 0 = architectural TF, bit 1 = active/unblocked TF).
+  Frame->State.flags[X86State::RFLAG_TF_RAW_LOC] = (EFLAGS & (1U << X86State::RFLAG_TF_RAW_LOC)) ? 1 : 0;
+  // DF is encoded as 1/-1.
+  Frame->State.flags[X86State::RFLAG_DF_RAW_LOC] = (EFLAGS & (1U << X86State::RFLAG_DF_RAW_LOC)) ? 0xff : 1;
+
+  // Pack infrequent EFLAGS bits (IF, IOPL, NT, RF, VM, AC, VIF, VIP, ID).
+  // Interrupt Flag can't be written by CPL-3 userland; reserved bit 1 is synthesized on read.
+  Frame->State.SetPackedMiscFlags((EFLAGS & X86State::RFLAG_MISC_MASK) | (1U << X86State::RFLAG_IF_LOC));
 
   // Calculate packed NZCV. Note CF is inverted.
   uint32_t Packed_NZCV {};
@@ -443,11 +416,6 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
     Packed_NZCV |= (EFLAGS & (1U << X86State::RFLAG_AF_RAW_LOC)) ? 1U << IR::OpDispatchBuilder::APFLG_AF_BIT : 0;
   }
   memcpy(&Frame->State.flags[X86State::RFLAG_NZCV_LOC], &Packed_NZCV, sizeof(Packed_NZCV));
-
-  // Reserved, Read-As-1, Write-as-1
-  Frame->State.flags[X86State::RFLAG_RESERVED_LOC] = 1;
-  // Interrupt Flag. Can't be written by CPL-3 userland.
-  Frame->State.flags[X86State::RFLAG_IF_LOC] = 1;
 }
 
 uint64_t ContextImpl::FlipHostEFLAGS(uint32_t ChangedEFLAGS, uint64_t* HostGPRs, uint64_t PSTATE) {

@@ -725,7 +725,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
 
   // Linux clears DF, RF, and TF flags on signal.
   Frame->State.flags[FEXCore::X86State::RFLAG_DF_RAW_LOC] = 1;
-  Frame->State.flags[FEXCore::X86State::RFLAG_RF_LOC] = 0;
+  Frame->State.SetPackedMiscFlags(Frame->State.GetPackedMiscFlags() & ~(1U << FEXCore::X86State::RFLAG_RF_LOC));
   Frame->State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC] = 0;
 
   // Linux resets the CS and SS registers on signal handler.

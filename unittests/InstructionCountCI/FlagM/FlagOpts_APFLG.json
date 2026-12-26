@@ -78,7 +78,7 @@
     },
     "APFLG add eax, -1; lahf (must not fold)": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "x86Insts": [
         "add eax, -1",
         "lahf"
@@ -88,12 +88,11 @@
         "adds w4, w4, w20",
         "cset x20, hs",
         "mrs x21, nzcv",
-        "ubfx w22, w21, #26, #1",
-        "orr x20, x20, x22, lsl #2",
         "ubfx w22, w21, #27, #1",
         "orr x20, x20, x22, lsl #4",
-        "and x21, x21, #0xc0000000",
-        "orr x20, x20, x21, lsr #24",
+        "lsr w21, w21, #26",
+        "and w21, w21, #0xfffffff1",
+        "orr x20, x20, x21, lsl #2",
         "orr x20, x20, #0x2",
         "bfi x4, x20, #8, #8",
         "cfinv"
@@ -101,7 +100,7 @@
     },
     "APFLG sub edx, -31; lahf (must not fold)": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "x86Insts": [
         "sub edx, -31",
         "lahf"
@@ -111,19 +110,18 @@
         "subs w5, w5, w20",
         "cset x20, lo",
         "mrs x21, nzcv",
-        "ubfx w22, w21, #26, #1",
-        "orr x20, x20, x22, lsl #2",
         "ubfx w22, w21, #27, #1",
         "orr x20, x20, x22, lsl #4",
-        "and x21, x21, #0xc0000000",
-        "orr x20, x20, x21, lsr #24",
+        "lsr w21, w21, #26",
+        "and w21, w21, #0xfffffff1",
+        "orr x20, x20, x21, lsl #2",
         "orr x20, x20, #0x2",
         "bfi x4, x20, #8, #8"
       ]
     },
     "APFLG add rdi, -31; lahf (must not fold)": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "x86Insts": [
         "add rdi, -31",
         "lahf"
@@ -133,12 +131,11 @@
         "adds x11, x11, x20",
         "cset x20, hs",
         "mrs x21, nzcv",
-        "ubfx w22, w21, #26, #1",
-        "orr x20, x20, x22, lsl #2",
         "ubfx w22, w21, #27, #1",
         "orr x20, x20, x22, lsl #4",
-        "and x21, x21, #0xc0000000",
-        "orr x20, x20, x21, lsr #24",
+        "lsr w21, w21, #26",
+        "and w21, w21, #0xfffffff1",
+        "orr x20, x20, x21, lsl #2",
         "orr x20, x20, #0x2",
         "bfi x4, x20, #8, #8",
         "cfinv"
@@ -284,7 +281,7 @@
     },
     "APFLG ucomisd; jae with all flags live behind it": {
       "x86InstructionCount": 6,
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 15,
       "x86Insts": [
         "ucomisd xmm0, xmm1",
         "jae .t",
@@ -295,17 +292,16 @@
       ],
       "ExpectedArm64ASM": [
         "fcmp d16, d17",
-        "b.ge #+0x38",
+        "b.ge #+0x34",
         "cset w0, vc",
         "cmn w0, #0x0 (0)",
         "cset x20, lo",
         "mrs x21, nzcv",
-        "ubfx w22, w21, #26, #1",
-        "orr x20, x20, x22, lsl #2",
         "ubfx w22, w21, #27, #1",
         "orr x20, x20, x22, lsl #4",
-        "and x21, x21, #0xc0000000",
-        "orr x20, x20, x21, lsr #24",
+        "lsr w21, w21, #26",
+        "and w21, w21, #0xfffffff1",
+        "orr x20, x20, x21, lsl #2",
         "orr x20, x20, #0x2",
         "bfi x4, x20, #8, #8",
         "b #+0x8",
