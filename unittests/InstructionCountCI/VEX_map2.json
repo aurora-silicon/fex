@@ -5432,7 +5432,7 @@
       ],
       "ExpectedArm64ASM": [
         "bic w4, w7, w6",
-        "subs w26, w4, #0x0 (0)"
+        "cmp w4, #0x0 (0)"
       ]
     },
     "andn rax, rbx, rcx": {
@@ -5442,43 +5442,41 @@
       ],
       "ExpectedArm64ASM": [
         "bic x4, x7, x6",
-        "subs x26, x4, #0x0 (0)"
+        "cmp x4, #0x0 (0)"
       ]
     },
     "bzhi eax, ebx, ecx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 2 0b00 0xf5 32-bit"
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "lsl w20, w20, w7",
-        "bic w20, w6, w20",
         "tst x7, #0xe0",
-        "csel w4, w6, w20, ne",
-        "cset x20, eq",
-        "cmp w4, #0x0 (0)",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "csel w20, w20, wzr, eq",
+        "cset x21, eq",
+        "bics w4, w6, w20",
+        "mrs x20, nzcv",
+        "bfi w20, w21, #29, #1",
+        "msr nzcv, x20"
       ]
     },
     "bzhi rax, rbx, rcx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 2 0b00 0xf5 64-bit"
       ],
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "lsl x20, x20, x7",
-        "bic x20, x6, x20",
         "tst x7, #0xc0",
-        "csel x4, x6, x20, ne",
-        "cset x20, eq",
-        "cmp x4, #0x0 (0)",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "csel x20, x20, xzr, eq",
+        "cset x21, eq",
+        "bics x4, x6, x20",
+        "mrs x20, nzcv",
+        "bfi w20, w21, #29, #1",
+        "msr nzcv, x20"
       ]
     },
     "pext eax, ebx, ecx": {

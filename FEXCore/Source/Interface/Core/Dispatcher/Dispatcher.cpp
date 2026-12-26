@@ -3209,8 +3209,12 @@ void Dispatcher::EmitPDepHelper(bool Is64) {
   add(Size, TMP4.R(), TMP2.R(), TMP3.R());
   and_(Size, TMP4.R(), TMP4.R(), TMP2.R());
   (void)cbnz(Size, TMP4.R(), &NotContiguous);
-  rbit(Size, TMP3.R(), TMP2.R());
-  clz(Size, TMP3.R(), TMP3.R());
+  if (CTX->HostFeatures.SupportsCSSC) {
+    ctz(Size, TMP3.R(), TMP2.R());
+  } else {
+    rbit(Size, TMP3.R(), TMP2.R());
+    clz(Size, TMP3.R(), TMP3.R());
+  }
   lslv(Size, TMP1.R(), TMP1.R(), TMP3.R());
   and_(Size, TMP1.R(), TMP1.R(), TMP2.R());
   ret();
@@ -3222,14 +3226,18 @@ void Dispatcher::EmitPDepHelper(bool Is64) {
   (void)Bind(&NotContiguous);
   // 3. Dispatch sparse masks (popcount <= 7) to the branchless-body bit loop and
   //    dense masks (popcount >= 8) to the branchless parallel-prefix butterfly.
-  if (Is64) {
-    fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2.R());
+  if (CTX->HostFeatures.SupportsCSSC) {
+    cnt(Size, TMP3.R(), TMP2.R());
   } else {
-    fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP2.R());
+    if (Is64) {
+      fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2.R());
+    } else {
+      fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP2.R());
+    }
+    cnt(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
+    addv(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
+    umov<ARMEmitter::SubRegSize::i8Bit>(TMP3.R(), VTMP1, 0);
   }
-  cnt(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
-  addv(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
-  umov<ARMEmitter::SubRegSize::i8Bit>(TMP3.R(), VTMP1, 0);
   lsr(ARMEmitter::Size::i32Bit, TMP3.R(), TMP3.R(), 3);
   (void)cbnz(ARMEmitter::Size::i32Bit, TMP3.R(), &Butterfly);
 
@@ -3333,8 +3341,12 @@ void Dispatcher::EmitPExtHelper(bool Is64) {
   add(Size, TMP4.R(), TMP2.R(), TMP3.R());
   and_(Size, TMP4.R(), TMP4.R(), TMP2.R());
   (void)cbnz(Size, TMP4.R(), &NotContiguous);
-  rbit(Size, TMP3.R(), TMP2.R());
-  clz(Size, TMP3.R(), TMP3.R());
+  if (CTX->HostFeatures.SupportsCSSC) {
+    ctz(Size, TMP3.R(), TMP2.R());
+  } else {
+    rbit(Size, TMP3.R(), TMP2.R());
+    clz(Size, TMP3.R(), TMP3.R());
+  }
   and_(Size, TMP1.R(), TMP1.R(), TMP2.R());
   lsrv(Size, TMP1.R(), TMP1.R(), TMP3.R());
   ret();
@@ -3346,14 +3358,18 @@ void Dispatcher::EmitPExtHelper(bool Is64) {
   (void)Bind(&NotContiguous);
   // 3. Dispatch sparse masks (popcount <= 7) to the clz/extr loop and
   //    dense masks (popcount >= 8) to the branchless parallel-prefix butterfly.
-  if (Is64) {
-    fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2.R());
+  if (CTX->HostFeatures.SupportsCSSC) {
+    cnt(Size, TMP3.R(), TMP2.R());
   } else {
-    fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP2.R());
+    if (Is64) {
+      fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP2.R());
+    } else {
+      fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP2.R());
+    }
+    cnt(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
+    addv(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
+    umov<ARMEmitter::SubRegSize::i8Bit>(TMP3.R(), VTMP1, 0);
   }
-  cnt(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
-  addv(ARMEmitter::SubRegSize::i8Bit, VTMP1.D(), VTMP1.D());
-  umov<ARMEmitter::SubRegSize::i8Bit>(TMP3.R(), VTMP1, 0);
   lsr(ARMEmitter::Size::i32Bit, TMP3.R(), TMP3.R(), 3);
   (void)cbnz(ARMEmitter::Size::i32Bit, TMP3.R(), &Butterfly);
 

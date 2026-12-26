@@ -1425,10 +1425,10 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
       return true;
     } else if (IROp->Size == OpSize::i32Bit) {
       return Op == OP_ADD || Op == OP_ADDWITHFLAGS || Op == OP_SUB || Op == OP_SUBWITHFLAGS || Op == OP_OR || Op == OP_XOR ||
-             Op == OP_AND || Op == OP_ANDWITHFLAGS || Op == OP_ANDN || Op == OP_MUL || Op == OP_UMUL || Op == OP_MULADD ||
-             Op == OP_MULSUB || Op == OP_NEG || Op == OP_NOT || Op == OP_ADDSHIFT || Op == OP_SUBSHIFT || Op == OP_ANDSHIFT ||
-             Op == OP_XORSHIFT || Op == OP_XORNSHIFT || Op == OP_ORLSHL || Op == OP_ORLSHR || Op == OP_ORNROR || Op == OP_LSHL ||
-             Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR || Op == OP_EXTR || Op == OP_REV || Op == OP_RBIT ||
+             Op == OP_AND || Op == OP_ANDWITHFLAGS || Op == OP_ANDN || Op == OP_ANDNWITHFLAGS || Op == OP_MUL || Op == OP_UMUL ||
+             Op == OP_MULADD || Op == OP_MULSUB || Op == OP_NEG || Op == OP_NOT || Op == OP_ADDSHIFT || Op == OP_SUBSHIFT ||
+             Op == OP_ANDSHIFT || Op == OP_XORSHIFT || Op == OP_XORNSHIFT || Op == OP_ORLSHL || Op == OP_ORLSHR || Op == OP_ORNROR ||
+             Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR || Op == OP_EXTR || Op == OP_REV || Op == OP_RBIT ||
              Op == OP_COUNTLEADINGZEROES || Op == OP_FINDTRAILINGZEROES || Op == OP_FINDLSB || Op == OP_POPCOUNT || Op == OP_SMIN ||
              Op == OP_SMAX || Op == OP_UMIN || Op == OP_UMAX || Op == OP_ABS || Op == OP_ADC || Op == OP_ADCWITHFLAGS || Op == OP_ADCZERO ||
              Op == OP_ADCZEROWITHFLAGS || Op == OP_SBB || Op == OP_SBBWITHFLAGS || Op == OP_NZCVSELECT || Op == OP_NZCVSELECTINCREMENT;

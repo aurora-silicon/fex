@@ -191,6 +191,7 @@ constexpr bool IsNonBarrierOp(IROps Op) {
   case OP_ANDSHIFT:
   case OP_ANDWITHFLAGS:
   case OP_ANDN:
+  case OP_ANDNWITHFLAGS:
   case OP_TESTNZ:
   case OP_TESTZ:
   case OP_LSHL:
@@ -344,6 +345,7 @@ constexpr auto OpTraits = [] {
                   OP_ADDWITHFLAGS,
                   OP_SUBWITHFLAGS,
                   OP_ANDWITHFLAGS,
+                  OP_ANDNWITHFLAGS,
                   OP_STOREMEM,
                   OP_STOREMEMTSO}) {
     Ret[Op] |= TRAIT_DEMAND;
@@ -879,7 +881,8 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
   case OP_SETSMALLNZV: return (SizeMask(Op->Size) << 1) | 1ULL;
 
   case OP_ADDWITHFLAGS:
-  case OP_SUBWITHFLAGS: return SizeMask(EmitOpSize);
+  case OP_SUBWITHFLAGS:
+  case OP_ANDNWITHFLAGS: return SizeMask(EmitOpSize);
 
   case OP_ANDWITHFLAGS:
     // Narrow AndWithFlags(x, x) lowers to a 64-bit mov when Src1 == Src2, preserving [63:32].

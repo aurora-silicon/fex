@@ -125,12 +125,11 @@
       ]
     },
     "bts ax, 0": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "GROUP8 0x0F 0xBA /5",
       "ExpectedArm64ASM": [
         "rmif x4, #63, #nzCv",
-        "orr w20, w4, #0x1",
-        "bfxil x4, x20, #0, #16",
+        "orr x4, x4, #0x1",
         "cfinv"
       ]
     },
@@ -153,12 +152,11 @@
       ]
     },
     "bts ax, 15": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "GROUP8 0x0F 0xBA /5",
       "ExpectedArm64ASM": [
         "rmif x4, #14, #nzCv",
-        "orr w20, w4, #0x8000",
-        "bfxil x4, x20, #0, #16",
+        "orr x4, x4, #0x8000",
         "cfinv"
       ]
     },
@@ -310,12 +308,11 @@
       ]
     },
     "btr ax, 0": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "rmif x4, #63, #nzCv",
-        "and w20, w4, #0xfffffffe",
-        "bfxil x4, x20, #0, #16",
+        "and x4, x4, #0xfffffffffffffffe",
         "cfinv"
       ]
     },
@@ -338,12 +335,11 @@
       ]
     },
     "btr ax, 15": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "rmif x4, #14, #nzCv",
-        "and w20, w4, #0xffff7fff",
-        "bfxil x4, x20, #0, #16",
+        "and x4, x4, #0xffffffffffff7fff",
         "cfinv"
       ]
     },
@@ -495,12 +491,11 @@
       ]
     },
     "btc ax, 0": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": "GROUP8 0x0F 0xBA /7",
       "ExpectedArm64ASM": [
-        "eor w20, w4, #0x1",
-        "rmif x20, #63, #nzCv",
-        "bfxil x4, x20, #0, #16"
+        "eor x4, x4, #0x1",
+        "rmif x4, #63, #nzCv"
       ]
     },
     "btc eax, 0": {
@@ -520,12 +515,11 @@
       ]
     },
     "btc ax, 15": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": "GROUP8 0x0F 0xBA /7",
       "ExpectedArm64ASM": [
-        "eor w20, w4, #0x8000",
-        "rmif x20, #14, #nzCv",
-        "bfxil x4, x20, #0, #16"
+        "eor x4, x4, #0x8000",
+        "rmif x4, #14, #nzCv"
       ]
     },
     "btc eax, 31": {
@@ -610,8 +604,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
         "ldeoralb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
-        "rmif x20, #63, #nzCv"
+        "rmif x20, #63, #nzCv",
+        "cfinv"
       ]
     },
     "lock btc dword [rax], 0": {
@@ -620,8 +614,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
         "ldeoralb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
-        "rmif x20, #63, #nzCv"
+        "rmif x20, #63, #nzCv",
+        "cfinv"
       ]
     },
     "lock btc qword [rax], 0": {
@@ -630,8 +624,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
         "ldeoralb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
-        "rmif x20, #63, #nzCv"
+        "rmif x20, #63, #nzCv",
+        "cfinv"
       ]
     },
     "lock btc word [rax], 15": {
@@ -641,8 +635,8 @@
         "mov w20, #0x80",
         "add x21, x4, #0x1 (1)",
         "ldeoralb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
-        "rmif x20, #6, #nzCv"
+        "rmif x20, #6, #nzCv",
+        "cfinv"
       ]
     },
     "lock btc dword [rax], 31": {
@@ -652,8 +646,8 @@
         "mov w20, #0x80",
         "add x21, x4, #0x3 (3)",
         "ldeoralb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
-        "rmif x20, #6, #nzCv"
+        "rmif x20, #6, #nzCv",
+        "cfinv"
       ]
     },
     "lock btc qword [rax], 63": {
@@ -663,8 +657,8 @@
         "mov w20, #0x80",
         "add x21, x4, #0x7 (7)",
         "ldeoralb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
-        "rmif x20, #6, #nzCv"
+        "rmif x20, #6, #nzCv",
+        "cfinv"
       ]
     },
     "cmpxchg8b [rbp]": {

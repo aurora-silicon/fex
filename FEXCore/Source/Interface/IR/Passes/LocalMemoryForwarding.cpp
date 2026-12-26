@@ -97,6 +97,7 @@ namespace {
     case OP_SUBSHIFTNZCV:
     case OP_SUBEXTNZCV:
     case OP_ANDWITHFLAGS:
+    case OP_ANDNWITHFLAGS:
     case OP_TESTNZ:
     case OP_TESTZ:
     case OP_SHIFTFLAGS:
@@ -816,6 +817,7 @@ namespace {
       case OP_ADDWITHFLAGS:
       case OP_SUBWITHFLAGS:
       case OP_ANDWITHFLAGS:
+      case OP_ANDNWITHFLAGS:
       case OP_ADCWITHFLAGS:
       case OP_ADCZEROWITHFLAGS:
       case OP_SBBWITHFLAGS:
