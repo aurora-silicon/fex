@@ -197,13 +197,37 @@ void OpDispatchBuilder::AVX128_VectorALU(OpcodeArgs, IROps IROp, IR::OpSize Elem
 
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
-  DeriveOp(Result_Low, IROp, _VAdd(OpSize::i128Bit, ElementSize, Src1.Low, Src2.Low));
+
+  const bool TryBitwiseSelect = (IROp == OP_VOR || IROp == OP_VXOR) && Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Src[1].IsGPR();
+  int32_t DestXMM = -1;
+  int32_t Src0XMM = -1;
+  int32_t Src1XMM = -1;
+  if (TryBitwiseSelect) {
+    const int32_t DestIdx = VectorOperandIndex(Op->Dest);
+    const int32_t Src0Idx = VectorOperandIndex(Op->Src[0]);
+    const int32_t Src1Idx = VectorOperandIndex(Op->Src[1]);
+    if (DestIdx >= FPR0Index && Src0Idx >= FPR0Index && Src1Idx >= FPR0Index) {
+      DestXMM = DestIdx - FPR0Index;
+      Src0XMM = Src0Idx - FPR0Index;
+      Src1XMM = Src1Idx - FPR0Index;
+    }
+  }
+
+  Ref Result_Low = DestXMM >= 0 ? TryEmitBitwiseSelectLow(Op, DestXMM, Src0XMM, Src1XMM, Src1.Low, Src2.Low) : nullptr;
+  if (!Result_Low) {
+    DeriveOp(LowOp, IROp, _VAdd(OpSize::i128Bit, ElementSize, Src1.Low, Src2.Low));
+    Result_Low = LowOp;
+  }
 
   if (Is128Bit) {
     auto High = LoadZeroVector(OpSize::i128Bit);
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Result_Low, .High = High});
   } else {
-    DeriveOp(Result_High, IROp, _VAdd(OpSize::i128Bit, ElementSize, Src1.High, Src2.High));
+    Ref Result_High = DestXMM >= 0 ? TryEmitBitwiseSelectHigh(DestXMM, Src0XMM, Src1XMM, Src1.High, Src2.High) : nullptr;
+    if (!Result_High) {
+      DeriveOp(HighOp, IROp, _VAdd(OpSize::i128Bit, ElementSize, Src1.High, Src2.High));
+      Result_High = HighOp;
+    }
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Result_Low, .High = Result_High});
   }
 }
@@ -1978,7 +2002,7 @@ void OpDispatchBuilder::AVX128_MASKMOV(OpcodeArgs) {
   auto MaskSrc = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
 
   // Mask only cares about the top bit of each byte
-  MaskSrc.Low = _VCMPLTZ(Size, OpSize::i8Bit, MaskSrc.Low);
+  MaskSrc.Low = SignToByteMask(Size, MaskSrc.Low);
 
   // Vector that will overwrite byte elements.
   auto VectorSrc = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
@@ -2009,16 +2033,10 @@ void OpDispatchBuilder::AVX128_VectorVariableBlend(OpcodeArgs, IR::OpSize Elemen
     Mask.High = AVX128_LoadXMMRegister(MaskRegister, true);
   }
 
-  auto Convert = [&](Ref Src1, Ref Src2, Ref Mask) {
-    const auto ElementSizeBits = IR::OpSizeAsBits(ElementSize);
-    Ref Shifted = _VSShrI(OpSize::i128Bit, ElementSize, Mask, ElementSizeBits - 1);
-    return _VBSL(OpSize::i128Bit, Shifted, Src2, Src1);
-  };
-
   RefPair Result {};
-  Result.Low = Convert(Src1.Low, Src2.Low, Mask.Low);
+  Result.Low = EmitVariableBlend(OpSize::i128Bit, ElementSize, Mask.Low, FPR0Index + MaskRegister, Src2.Low, Src1.Low);
   if (!Is128Bit) {
-    Result.High = Convert(Src1.High, Src2.High, Mask.High);
+    Result.High = EmitVariableBlend(OpSize::i128Bit, ElementSize, Mask.High, AVXHigh0Index + MaskRegister, Src2.High, Src1.High);
   } else {
     Result = AVX128_Zext(Result.Low);
   }
