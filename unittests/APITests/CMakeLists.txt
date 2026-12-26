@@ -29,6 +29,7 @@ set(TESTS
   HostFeatures
   HotSMCPageTracker
   InlineSMCChecks
+  IntMulAddFusion
   InterruptableConditionVariable
   LazyAFP
   LocalMemoryForwarding
@@ -167,6 +168,7 @@ target_include_directories(DivColdStub PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Sour
 target_include_directories(GatherMaskMovBMI2 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(InlineSMCChecks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(IntMulAddFusion PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LocalMemoryForwarding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -222,6 +224,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(CompactedEFLAGS PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(DivColdStub PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(GatherMaskMovBMI2 PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(IntMulAddFusion PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopUnroll PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(PCMPSTR PRIVATE VIXL_SIMULATOR=1)

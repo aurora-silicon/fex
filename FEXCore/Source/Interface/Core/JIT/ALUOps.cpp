@@ -504,6 +504,36 @@ DEF_OP(SMull) {
   smull(GetReg(Node).X(), GetReg(Op->Src1).W(), GetReg(Op->Src2).W());
 }
 
+DEF_OP(MulAdd) {
+  auto Op = IROp->C<IR::IROp_MulAdd>();
+  madd(ConvertSize48(IROp), GetReg(Node), GetReg(Op->Src1), GetReg(Op->Src2), GetZeroableReg(Op->Addend));
+}
+
+DEF_OP(MulSub) {
+  auto Op = IROp->C<IR::IROp_MulSub>();
+  msub(ConvertSize48(IROp), GetReg(Node), GetReg(Op->Src1), GetReg(Op->Src2), GetZeroableReg(Op->Minuend));
+}
+
+DEF_OP(SMulAddL) {
+  auto Op = IROp->C<IR::IROp_SMulAddL>();
+  smaddl(GetReg(Node).X(), GetReg(Op->Src1).W(), GetReg(Op->Src2).W(), GetZeroableReg(Op->Addend).X());
+}
+
+DEF_OP(SMulSubL) {
+  auto Op = IROp->C<IR::IROp_SMulSubL>();
+  smsubl(GetReg(Node).X(), GetReg(Op->Src1).W(), GetReg(Op->Src2).W(), GetZeroableReg(Op->Minuend).X());
+}
+
+DEF_OP(UMulAddL) {
+  auto Op = IROp->C<IR::IROp_UMulAddL>();
+  umaddl(GetReg(Node).X(), GetReg(Op->Src1).W(), GetReg(Op->Src2).W(), GetZeroableReg(Op->Addend).X());
+}
+
+DEF_OP(UMulSubL) {
+  auto Op = IROp->C<IR::IROp_UMulSubL>();
+  umsubl(GetReg(Node).X(), GetReg(Op->Src1).W(), GetReg(Op->Src2).W(), GetZeroableReg(Op->Minuend).X());
+}
+
 DEF_OP(MulH) {
   auto Op = IROp->C<IR::IROp_MulH>();
   const auto OpSize = IROp->Size;

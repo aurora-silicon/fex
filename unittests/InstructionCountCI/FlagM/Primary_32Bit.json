@@ -396,13 +396,12 @@
       ]
     },
     "aad": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "0xd5",
       "ExpectedArm64ASM": [
         "lsr w20, w4, #8",
         "mov w21, #0xa",
-        "mul x20, x20, x21",
-        "add x20, x4, x20",
+        "madd x20, x20, x21, x4",
         "and x26, x20, #0xff",
         "bfxil x4, x26, #0, #16",
         "cmn wzr, w26, lsl #24",
@@ -428,7 +427,7 @@
       ]
     },
     "db 0xd5, 0x40": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "aad with a different immediate byte base",
         "0xd5"
@@ -436,8 +435,7 @@
       "ExpectedArm64ASM": [
         "lsr w20, w4, #8",
         "mov w21, #0x40",
-        "mul x20, x20, x21",
-        "add x20, x4, x20",
+        "madd x20, x20, x21, x4",
         "and x26, x20, #0xff",
         "bfxil x4, x26, #0, #16",
         "cmn wzr, w26, lsl #24",

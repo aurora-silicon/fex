@@ -1613,6 +1613,54 @@
                 ],
         "DestSize": "FEXCore::IR::OpSize::i64Bit"
       },
+      "GPR = MulAdd OpSize:#Size, GPR:$Src1, GPR:$Src2, GPR:$Addend": {
+        "Desc": ["Integer multiply-add",
+                 "Dest = Addend + Src1 * Src2"
+                ],
+        "Inline": ["", "", "Zero"],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ]
+      },
+      "GPR = MulSub OpSize:#Size, GPR:$Src1, GPR:$Src2, GPR:$Minuend": {
+        "Desc": ["Integer multiply-subtract",
+                 "Dest = Minuend - Src1 * Src2"
+                ],
+        "Inline": ["", "", "Zero"],
+        "DestSize": "Size",
+        "EmitValidation": [
+          "Size == FEXCore::IR::OpSize::i32Bit || Size == FEXCore::IR::OpSize::i64Bit"
+        ]
+      },
+      "GPR = SMulAddL GPR:$Src1, GPR:$Src2, GPR:$Addend": {
+        "Desc": ["Signed widening 32x32+64->64 multiply-add",
+                 "Dest = Addend + sxtw(Src1) * sxtw(Src2)"
+                ],
+        "Inline": ["", "", "Zero"],
+        "DestSize": "FEXCore::IR::OpSize::i64Bit"
+      },
+      "GPR = SMulSubL GPR:$Src1, GPR:$Src2, GPR:$Minuend": {
+        "Desc": ["Signed widening 32x32->64 multiply-subtract",
+                 "Dest = Minuend - sxtw(Src1) * sxtw(Src2)"
+                ],
+        "Inline": ["", "", "Zero"],
+        "DestSize": "FEXCore::IR::OpSize::i64Bit"
+      },
+      "GPR = UMulAddL GPR:$Src1, GPR:$Src2, GPR:$Addend": {
+        "Desc": ["Unsigned widening 32x32+64->64 multiply-add",
+                 "Dest = Addend + uxtw(Src1) * uxtw(Src2)"
+                ],
+        "Inline": ["", "", "Zero"],
+        "DestSize": "FEXCore::IR::OpSize::i64Bit"
+      },
+      "GPR = UMulSubL GPR:$Src1, GPR:$Src2, GPR:$Minuend": {
+        "Desc": ["Unsigned widening 32x32->64 multiply-subtract",
+                 "Dest = Minuend - uxtw(Src1) * uxtw(Src2)"
+                ],
+        "Inline": ["", "", "Zero"],
+        "DestSize": "FEXCore::IR::OpSize::i64Bit"
+      },
       "GPR = MulH OpSize:#Size, GPR:$Src1, GPR:$Src2": {
         "Desc": ["Integer signed multiply returning high results",
                  "op:",
