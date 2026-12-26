@@ -77,6 +77,84 @@ struct CarryEnv {
 };
 } // namespace
 
+TEST_CASE("CodeBufferCarry - prepare both lookup tables for the next generation") {
+  GuestToHostMap Source, Dest;
+  // Several entry points per block, few of the blocks chosen to carry.
+  constexpr size_t Records = 399;
+  constexpr size_t Entries = Records * 2;
+  constexpr size_t Carried = 16;
+  const auto Add = [](GuestToHostMap& Map, size_t i) {
+    const uint64_t Host = 0x100000 + i * 64;
+    const std::array<uint64_t, 2> Guests {0x4000 + i * 32, 0x4010 + i * 32};
+    const std::array Pages {Guests[0] & ~uint64_t {0xfff}};
+    auto lk = Map.AcquireWriteLock();
+    for (const auto Guest : Guests) {
+      Map.AddBlockMapping(Guest, Pages, reinterpret_cast<void*>(Host + (Guest & 16)), lk, Host);
+    }
+    Map.AddBlockExecutableRange(Guests, Pages[0], 0x1000, lk);
+    Map.AddBlockRecord(Host, 64, Guests, lk);
+  };
+  for (size_t i = 0; i < Records; ++i) {
+    Add(Source, i);
+  }
+
+  SECTION("the rest of a full generation fits without reallocation or rehash") {
+    Dest.PrepareForCarry(Source, Carried, [](auto&& Step) { return Step(); });
+    REQUIRE(Dest.CarriedStorage);
+    REQUIRE(Dest.BlockList.empty());
+    REQUIRE(Dest.Blocks.empty());
+    const auto EntryCapacity = Dest.BlockList.values().capacity();
+    const auto RecordCapacity = Dest.Blocks.values().capacity();
+    const auto EntryBuckets = Dest.BlockList.bucket_count();
+    const auto RecordBuckets = Dest.Blocks.bucket_count();
+    CHECK(EntryCapacity >= Entries + Entries / 7);
+    CHECK(RecordCapacity >= Records + Records / 7);
+    for (size_t i = 0; i < Records + Records / 7; ++i) {
+      Add(Dest, i);
+    }
+    CHECK(Dest.BlockList.values().capacity() == EntryCapacity);
+    CHECK(Dest.Blocks.values().capacity() == RecordCapacity);
+    CHECK(Dest.BlockList.bucket_count() == EntryBuckets);
+    CHECK(Dest.Blocks.bucket_count() == RecordBuckets);
+  }
+
+  SECTION("a small working set does not inherit last generation's spare capacity") {
+    Source.BlockList.reserve(Entries * 8);
+    Source.Blocks.reserve(Records * 8);
+    Dest.PrepareForCarry(Source, Carried, [](auto&& Step) { return Step(); });
+    CHECK(Dest.BlockList.bucket_count() < Source.BlockList.bucket_count());
+    CHECK(Dest.Blocks.bucket_count() < Source.Blocks.bucket_count());
+  }
+
+  SECTION("a compiler can publish before or during preparation") {
+    const bool Before = GENERATE(false, true);
+    bool Published = false;
+    const auto Publish = [&] {
+      Add(Dest, 0);
+      Published = true;
+    };
+    if (Before) {
+      Publish();
+    }
+    Dest.PrepareForCarry(Source, Carried, [&](auto&& Step) {
+      const bool Result = Step();
+      if (!Published) {
+        Publish();
+      }
+      return Result;
+    });
+    REQUIRE(Published);
+    REQUIRE(Dest.CarriedStorage);
+    REQUIRE(Dest.BlockList.size() == 2);
+    REQUIRE(Dest.Blocks.size() == 1);
+    CHECK(Dest.BlockList.at(0x4010).HostCode == 0x100010);
+    CHECK(Dest.Blocks.at(0x100000).Entries.size() == 2);
+    CHECK(Dest.InvalidateRange(0x4000, 0x1000));
+    CHECK(Dest.BlockList.empty());
+    CHECK_FALSE(Dest.InvalidateRange(0x4000, 0x1000));
+  }
+}
+
 TEST_CASE("CodeBufferCarry - blocks that ran again and the blocks they link to survive, in address order") {
   CarryEnv Env;
   for (size_t i = 0; i < 6; ++i) {
