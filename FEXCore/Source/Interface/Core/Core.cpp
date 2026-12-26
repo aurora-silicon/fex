@@ -1684,15 +1684,30 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
 
 uintptr_t ContextImpl::ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
   // The caller holds CodeInvalidationMutex shared, so ReuseSource and its blocks can't change or go away here, even if the copy
-  // below starts a new generation. Invalidation removes the blocks whose guest code changed. What is left can run from anywhere once it
-  // isn't linked, as cached code from disk does.
+  // below starts a new generation. Invalidation removes non-inline-SMC blocks whose guest code changed; inline-SMC pages are not
+  // write-trapped, so retired InlineSMC blocks with recorded ValidateSpans are validated against live guest bytes strictly outside
+  // LookupCache locks before copying (span-less InlineSMC units such as multi-block functions or SMCChecks=full are copied and
+  // rely on their own inline ValidateCode). What matches can run from anywhere once it isn't linked, as cached code from disk does.
   if (!ReuseSource) {
     return 0;
   }
+  GuestToHostMap::ReusableBlockPeek Peek;
+  {
+    auto lk = ReuseSource->LookupCache->AcquireReadLock();
+    Peek = ReuseSource->LookupCache->PeekReusableBlock(GuestRIP, lk);
+  }
+  if (Peek.Kind == GuestToHostMap::ReusableBlockPeekKind::Absent) {
+    return 0;
+  }
+  if (Peek.Kind == GuestToHostMap::ReusableBlockPeekKind::ValidateInlineSMC &&
+      !GuestToHostMap::MatchesLiveGuestBytes(Peek.UnitEntryRIP, Peek.View(), Config.Is64BitMode)) {
+    return 0;
+  }
+
   std::optional<GuestToHostMap::ReusableBlock> Block;
   {
     auto lk = ReuseSource->LookupCache->AcquireWriteLock();
-    Block = ReuseSource->LookupCache->TakeReusableBlock(GuestRIP, lk);
+    Block = ReuseSource->LookupCache->TakeReusableBlock(GuestRIP, lk, Peek.BlockBegin);
   }
   if (!Block) {
     return 0;
@@ -2355,17 +2370,18 @@ bool ContextImpl::InvalidateCodeBuffersBlock(uint64_t EntryRIP, uint64_t Failing
   return Invalidated;
 }
 
-bool ContextImpl::TryInvalidateObsoleteBlockLocal(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
-                                                  uint64_t HostBlockBegin) {
-  if (!Thread || HostBlockBegin == 0) {
-    return false;
+bool ContextImpl::TryInvalidateObsoleteBlockLocked(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                                   uint64_t HostBlockBegin, bool SkipThreadSharedCheck) {
+  auto* ThreadShared = Thread->LookupCache->Shared;
+  if (!SkipThreadSharedCheck && ThreadShared) {
+    auto ReadLk = ThreadShared->AcquireReadLock();
+    if (ThreadShared->IsBlockPresent(EntryRIP, FailingRIP, HostBlockBegin, ReadLk)) {
+      return false;
+    }
   }
-
-  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
 
   uintptr_t LiveEntryHostCode = 0;
   uintptr_t LiveFailingHostCode = 0;
-  const auto* ThreadShared = Thread->LookupCache->Shared;
   {
     std::scoped_lock ListLk {CodeBufferListLock};
     for (const auto& Weak : CodeBufferList) {
@@ -2395,6 +2411,59 @@ bool ContextImpl::TryInvalidateObsoleteBlockLocal(FEXCore::Core::InternalThreadS
     Thread->LookupCache->DropStaleCacheEntry(FailingRIP, LiveFailingHostCode);
   }
   return true;
+}
+
+bool ContextImpl::TryInvalidateObsoleteBlockLocal(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                                  uint64_t HostBlockBegin) {
+  if (!Thread || HostBlockBegin == 0) {
+    return false;
+  }
+
+  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+  return TryInvalidateObsoleteBlockLocked(Thread, EntryRIP, FailingRIP, HostBlockBegin, false);
+}
+
+bool ContextImpl::TryInvalidateInlineSMCBlockLocal(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                                   uint64_t HostBlockBegin) {
+  if (!Thread || HostBlockBegin == 0) {
+    return false;
+  }
+
+  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+  auto* Shared = Thread->LookupCache->Shared;
+  if (!Shared) {
+    return false;
+  }
+
+  uintptr_t LiveFailingHostCode = 0;
+  fextl::vector<void*> DeferredICacheFlushes;
+  GuestToHostMap::SingleInlineSMCInvalidateResult Result;
+  {
+    auto WriteLk = Thread->LookupCache->AcquireWriteLock(Thread);
+    Result =
+      Shared->TryInvalidateSingleInlineSMCLocked(EntryRIP, FailingRIP, HostBlockBegin, WriteLk, LiveFailingHostCode, &DeferredICacheFlushes);
+  }
+
+  if (!DeferredICacheFlushes.empty()) {
+    GuestToHostMap::FlushDeferredICache(DeferredICacheFlushes);
+  }
+
+  if (Result == GuestToHostMap::SingleInlineSMCInvalidateResult::Invalidated) {
+    // With CodeInvalidationMutex held shared, no cross-thread invalidation can mutate Thread's
+    // local lookup cache concurrently. Other threads holding stale L1/L2 or CallRetStack entries
+    // execute ValidateCode on entry and recover via TryReuseLiveOrVariantSMC / TryInvalidateObsoleteBlockLocal.
+    Thread->LookupCache->DropStaleCacheEntry(EntryRIP, 0);
+    if (FailingRIP != EntryRIP) {
+      Thread->LookupCache->DropStaleCacheEntry(FailingRIP, LiveFailingHostCode);
+    }
+    return true;
+  }
+
+  if (Result == GuestToHostMap::SingleInlineSMCInvalidateResult::AlreadyGone) {
+    return TryInvalidateObsoleteBlockLocked(Thread, EntryRIP, FailingRIP, HostBlockBegin, true);
+  }
+
+  return false;
 }
 
 // Empties the call-return stack of any thread after code was dropped. A process can have a hundred threads that all wait for something, and

@@ -323,6 +323,9 @@ public:
 
   void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* CallingThread, uint64_t EntryRIP, uint64_t FailingRIP,
                                 uint64_t HostBlockBegin = 0) {
+    if (CallingThread && HostBlockBegin != 0 && CTX->TryInvalidateInlineSMCBlockLocal(CallingThread, EntryRIP, FailingRIP, HostBlockBegin)) {
+      return;
+    }
     auto ThreadCreationlk = FEXCore::GuardSignalDeferringSectionWithFallback(ThreadCreationMutex, CallingThread);
     std::lock_guard CodeInvalidationlk(CTX->GetCodeInvalidationMutex());
     fextl::vector<uint64_t> DroppedEntries;

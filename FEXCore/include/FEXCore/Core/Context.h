@@ -230,6 +230,14 @@ public:
   // been cleaned without taking exclusive CodeInvalidationMutex or frontend thread locks.
   FEX_DEFAULT_VISIBILITY virtual bool TryInvalidateObsoleteBlockLocal(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP,
                                                                       uint64_t FailingRIP, uint64_t HostBlockBegin) = 0;
+  // Shared-lock fast path for single-entry, single-page inline-SMC block invalidation.
+  // Every basic block entry on an inline-SMC page starts with ValidateCode, so other threads
+  // holding stale L1/L2 or CallRetStack entries cannot execute stale guest code and will exit
+  // cleanly on ValidateCode failure. Returns true if HostBlockBegin was invalidated (or was
+  // already absent from every CodeBuffer) and Thread's own local L1/L2 entries were cleaned
+  // without taking exclusive CodeInvalidationMutex or walking all threads.
+  FEX_DEFAULT_VISIBILITY virtual bool TryInvalidateInlineSMCBlockLocal(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP,
+                                                                       uint64_t FailingRIP, uint64_t HostBlockBegin) = 0;
   // To be called for every thread after InvalidateCodeBuffersCodeRange, with what that returned.
   FEX_DEFAULT_VISIBILITY virtual void
   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped = true) = 0;

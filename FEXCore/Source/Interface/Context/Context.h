@@ -272,6 +272,8 @@ public:
                                   fextl::vector<uint64_t>& DroppedPages, uint64_t HostBlockBegin = 0) override;
   bool TryInvalidateObsoleteBlockLocal(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
                                        uint64_t HostBlockBegin) override;
+  bool TryInvalidateInlineSMCBlockLocal(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                        uint64_t HostBlockBegin) override;
   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length, bool CodeDropped = true) override;
   void InvalidateThreadCachedBlock(FEXCore::Core::InternalThreadState* Thread, std::span<const uint64_t> DroppedEntries,
                                    std::span<const uint64_t> DroppedPages, bool ForceDropL1L2 = false) override;
@@ -542,6 +544,8 @@ public:
   // current generation. Only RetireOldCodeBuffers changes it, holding CodeInvalidationMutex exclusively.
   fextl::shared_ptr<CPU::CodeBuffer> ReuseSource;
   uintptr_t ReuseRetiredBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
+  bool TryInvalidateObsoleteBlockLocked(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
+                                        uint64_t HostBlockBegin, bool SkipThreadSharedCheck);
   bool TryReuseLiveOrVariantSMC(FEXCore::Core::InternalThreadState* Thread, uint64_t EntryRIP, uint64_t FailingRIP,
                                 uint64_t FailedBlockBegin);
   uintptr_t TryActivateSMCVariantForCompile(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP);
