@@ -430,6 +430,8 @@ namespace {
     bool IsTSO {false};
     bool IsConst {false};
     bool IsInlineConst {false};
+    bool IsEntrypointOffset {false};
+    bool IsPrivatePush {false};
     uint64_t ConstVal {0};
     uint16_t KnownZeroAboveBits {256};
     uint8_t KnownSignExtFromBits {0};
@@ -552,6 +554,7 @@ namespace {
       uint32_t PredBegin {0};
       uint32_t PredCount {0};
       bool HasUnknownPred {false};
+      bool HasSwitchTablePred {false};
       bool Processed {false};
     };
 
@@ -579,6 +582,7 @@ namespace {
     fextl::vector<uint32_t> RPOOrder;
     fextl::vector<BlockExitState> ExitStates;
     fextl::vector<CacheEntry> ExitCacheEntries;
+    fextl::vector<Ref> DeadTerminalBlocks;
 
     void ResetPerBlockSRATracking() {
       CurrentBlockSRAGPRNode.fill(nullptr);
@@ -686,6 +690,22 @@ namespace {
       NumCacheEntries = 0;
     }
 
+    // Intervening hardware loads invalidate all shared-memory x86-TSO entries while preserving
+    // thread-private CALL return-address pushes (OP_PUSH of OP_ENTRYPOINTOFFSET), which are still
+    // evicted by any potentially-aliasing store or memory barrier.
+    void ClearCacheForInterveningLoad() {
+      uint8_t WriteIdx = 0;
+      for (uint8_t i = 0; i < NumCacheEntries; ++i) {
+        if (Cache[i].IsPrivatePush) {
+          if (WriteIdx != i) {
+            Cache[WriteIdx] = Cache[i];
+          }
+          ++WriteIdx;
+        }
+      }
+      NumCacheEntries = WriteIdx;
+    }
+
     void InvalidateAliasingEntries(const MemAddr& StoreAddr, uint32_t StoreBytes) {
       if (!StoreAddr.IsValid() || StoreAddr.HasDynamicOffset) {
         ClearCache();
@@ -706,7 +726,8 @@ namespace {
     }
 
     void InsertCacheEntry(const CacheEntry& Entry) {
-      if (!Entry.Addr.IsValid() || (!Entry.ValueNode && !Entry.IsConst && Entry.ValueSRAClass == RegClass::Invalid)) {
+      if (!Entry.Addr.IsValid() ||
+          (!Entry.ValueNode && !Entry.IsConst && !Entry.IsEntrypointOffset && Entry.ValueSRAClass == RegClass::Invalid)) {
         return;
       }
       if (NumCacheEntries == MaxCacheEntries) {
@@ -1293,10 +1314,64 @@ namespace {
       None,
       DirectValue,
       NewConstant,
+      NewEntrypointOffset,
       EmitBfe,
       EmitSbfe,
       EmitVMov,
     };
+
+    // True iff LoadNode has a single in-block user: a 64-bit Sub/Xor comparing it against an
+    // EntrypointOffset with the exact same ExpectedOffset, feeding a non-NZCV CondJump against 0.
+    // Forwarding an EntrypointOffset in this case lets the entire verified-return guard fold away.
+    bool IsOnlyUsedBySameEntrypointCompare(const IRListView& CurrentIR, Ref LoadNode, uint32_t ExpectedUsesAfter,
+                                           NodeIterator AfterLoadIt, uint64_t ExpectedOffset) const {
+      if (!LoadNode || ExpectedUsesAfter != 1) {
+        return false;
+      }
+      const NodeID LoadID = CurrentIR.GetID(LoadNode);
+      for (auto It = AfterLoadIt; It != CurrentIR.end(); ++It) {
+        auto [UseNode, UseOp] = It();
+        const uint8_t NumArgs = IR::GetArgs(UseOp->Op);
+        for (uint8_t a = 0; a < NumArgs; ++a) {
+          if (UseOp->Args[a].ID() != LoadID) {
+            continue;
+          }
+          if ((UseOp->Op != OP_SUB && UseOp->Op != OP_XOR) || UseOp->Size != OpSize::i64Bit || UseNode->GetUses() != 1) {
+            return false;
+          }
+          const auto OtherArg = UseOp->Args[1 - a];
+          if (OtherArg.IsInvalid() || OtherArg.IsImmediate()) {
+            return false;
+          }
+          const auto* OtherH = CurrentIR.GetOp<IROp_Header>(OtherArg);
+          if (OtherH->Op != OP_ENTRYPOINTOFFSET || OtherH->Size != OpSize::i64Bit ||
+              OtherH->C<IROp_EntrypointOffset>()->Offset != ExpectedOffset) {
+            return false;
+          }
+          const NodeID CmpID = CurrentIR.GetID(UseNode);
+          auto NextUseIt = It;
+          ++NextUseIt;
+          for (; NextUseIt != CurrentIR.end(); ++NextUseIt) {
+            auto [JNode, JOp] = NextUseIt();
+            if (JOp->Op == OP_CONDJUMP) {
+              const auto* CJ = JOp->C<IROp_CondJump>();
+              uint64_t Cmp2Val = 0;
+              return !CJ->FromNZCV && (CJ->Cond == CondClass::NEQ || CJ->Cond == CondClass::EQ) &&
+                     CJ->CompareSize == OpSize::i64Bit && CJ->Cmp1.ID() == CmpID &&
+                     TryGetAnyConst(CurrentIR, CJ->Cmp2, Cmp2Val) && Cmp2Val == 0;
+            }
+            const uint8_t JArgs = IR::GetArgs(JOp->Op);
+            for (uint8_t j = 0; j < JArgs; ++j) {
+              if (JOp->Args[j].ID() == CmpID) {
+                return false;
+              }
+            }
+          }
+          return false;
+        }
+      }
+      return false;
+    }
 
     struct ForwardPlan {
       ForwardAction Action {ForwardAction::None};
@@ -1412,6 +1487,11 @@ namespace {
           }
 
           // Unsigned / normal GPR load.
+          if (E.IsEntrypointOffset && BitOffset == 0 && LoadSize == OpSize::i64Bit && E.Size == OpSize::i64Bit &&
+              IsOnlyUsedBySameEntrypointCompare(CurrentIR, LoadNode, ExpectedUsesAfter, AfterLoadIt, E.ConstVal)) {
+            return ForwardPlan {.Action = ForwardAction::NewEntrypointOffset, .Entry = &E, .ConstVal = E.ConstVal};
+          }
+
           if (E.IsConst) {
             const uint64_t Shifted = (BitOffset >= 64) ? 0ULL : (E.ConstVal >> BitOffset);
             const uint64_t Masked = Shifted & LowBitsMask(LoadBits);
@@ -1583,6 +1663,11 @@ namespace {
         Replacement = IREmit->_Constant(static_cast<int64_t>(Plan.ConstVal)).Node;
         RecordNewOpMeta(Replacement);
         break;
+      case ForwardAction::NewEntrypointOffset:
+        IREmit->SetWriteCursorBefore(InsertBeforeNode);
+        Replacement = IREmit->_EntrypointOffset(OpSize::i64Bit, static_cast<int64_t>(Plan.ConstVal)).Node;
+        RecordNewOpMeta(Replacement);
+        break;
       case ForwardAction::EmitBfe: {
         Ref SrcNode = MaterializeEntrySource(IREmit, CurrentIR, Plan, InsertBeforeNode, CurrentOpIdx, CurrentOpIdx);
         IREmit->SetWriteCursorBefore(InsertBeforeNode);
@@ -1688,6 +1773,9 @@ namespace {
           Entry.IsConst = true;
           Entry.IsInlineConst = IsInline;
           Entry.ConstVal = CVal;
+        } else if (ValH->Op == OP_ENTRYPOINTOFFSET && ValH->Size == OpSize::i64Bit && Size == OpSize::i64Bit) {
+          Entry.IsEntrypointOffset = true;
+          Entry.ConstVal = ValH->C<IROp_EntrypointOffset>()->Offset;
         }
         Entry.KnownZeroAboveBits = ComputeGPRKnownZeroAboveBits(CurrentIR, ValNode);
         if (ValH->Op == OP_LOADMEMSIGNED) {
@@ -1878,8 +1966,10 @@ namespace {
         }
 
         bool MergedIsConst = E0.IsConst;
+        bool MergedIsEntrypointOffset = E0.IsEntrypointOffset;
+        bool MergedIsPrivatePush = E0.IsPrivatePush;
         bool MergedHasSRA = HasLiveValueSRA(E0);
-        if (!MergedIsConst && !MergedHasSRA) {
+        if (!MergedIsConst && !MergedIsEntrypointOffset && !MergedHasSRA) {
           continue;
         }
 
@@ -1900,13 +1990,16 @@ namespace {
               continue;
             }
             const bool ConstMatch = MergedIsConst && Ei.IsConst && Ei.ConstVal == E0.ConstVal;
+            const bool EntrypointMatch = MergedIsEntrypointOffset && Ei.IsEntrypointOffset && Ei.ConstVal == E0.ConstVal;
             const bool SRAMatch = MergedHasSRA && Ei.ValueSRAClass == E0.ValueSRAClass && Ei.ValueSRAReg == E0.ValueSRAReg &&
                                   Ei.ValueSRAVersion == E0.ValueSRAVersion && Ei.ValueSRASize == E0.ValueSRASize;
-            if (!ConstMatch && !SRAMatch) {
+            if (!ConstMatch && !EntrypointMatch && !SRAMatch) {
               continue;
             }
 
             MergedIsConst = ConstMatch;
+            MergedIsEntrypointOffset = EntrypointMatch;
+            MergedIsPrivatePush = MergedIsPrivatePush && EntrypointMatch && Ei.IsPrivatePush;
             MergedHasSRA = SRAMatch;
             MergedIsTSO = MergedIsTSO && Ei.IsTSO;
             MergedKnownZero = std::max(MergedKnownZero, Ei.KnownZeroAboveBits);
@@ -1917,19 +2010,21 @@ namespace {
             FoundMatch = true;
             break;
           }
-          if (!FoundMatch || (!MergedIsConst && !MergedHasSRA)) {
+          if (!FoundMatch || (!MergedIsConst && !MergedIsEntrypointOffset && !MergedHasSRA)) {
             MatchedAll = false;
             break;
           }
         }
 
-        if (MatchedAll && (MergedIsConst || MergedHasSRA)) {
+        if (MatchedAll && (MergedIsConst || MergedIsEntrypointOffset || MergedHasSRA)) {
           CacheEntry Merged = E0;
           Merged.ValueNode = nullptr;
           Merged.ValueNodeID = 0;
           Merged.IsInlineConst = false;
           Merged.IsTSO = MergedIsTSO;
           Merged.IsConst = MergedIsConst;
+          Merged.IsEntrypointOffset = MergedIsEntrypointOffset;
+          Merged.IsPrivatePush = MergedIsPrivatePush;
           Merged.KnownZeroAboveBits = MergedKnownZero;
           Merged.KnownSignExtFromBits = MergedSExtFrom;
           Merged.KnownSignExtDestSize = MergedSExtDest;
@@ -2051,7 +2146,11 @@ namespace {
           continue;
         }
         const bool LiveSRA = HasLiveValueSRA(E);
-        if (!E.IsConst && !LiveSRA) {
+        if (!E.IsConst && !E.IsEntrypointOffset && !LiveSRA) {
+          continue;
+        }
+        // Do not propagate a private CALL push past a block exit once RSP has popped above it.
+        if (E.IsPrivatePush && RebasedAddr.Kind == BaseKind::SRAGPR && RebasedAddr.Disp < 0) {
           continue;
         }
 
@@ -2523,7 +2622,12 @@ namespace {
               ResolveAddress(CurrentIR, Op->Addr, OrderedNodeWrapper {}, MemOffsetType::SXTX, 1, -static_cast<int64_t>(ValueBytes));
             InvalidateAliasingEntries(StoreAddr, ValueBytes);
             if (StoreAddr.IsValid() && !Op->Value.IsInvalid() && !Op->Value.IsImmediate()) {
-              InsertCacheEntry(MakeValueCacheEntry(CurrentIR, StoreAddr, Op->ValueSize, RegClass::GPR, CurrentIR.GetNode(Op->Value), false));
+              CacheEntry PushEntry =
+                MakeValueCacheEntry(CurrentIR, StoreAddr, Op->ValueSize, RegClass::GPR, CurrentIR.GetNode(Op->Value), false);
+              if (PushEntry.IsEntrypointOffset) {
+                PushEntry.IsPrivatePush = true;
+              }
+              InsertCacheEntry(PushEntry);
             }
           } else {
             ClearCache();
@@ -2602,9 +2706,10 @@ namespace {
               BlockModified = true;
               // Eliminated load executed no hardware read, so cache remains intact under x86-TSO.
             } else {
-              // Intervening non-matching hardware load MUST invalidate all prior entries under x86-TSO
-              // (prevents seqlock / CoRR / W->R->R ordering violations).
-              ClearCache();
+              // Intervening non-matching hardware load MUST invalidate all prior shared-memory entries
+              // under x86-TSO (prevents seqlock / CoRR / W->R->R ordering violations), while keeping
+              // thread-private CALL return-address pushes intact until an aliasing store or barrier.
+              ClearCacheForInterveningLoad();
               if (LoadAddr.IsValid()) {
                 InsertCacheEntry(MakeValueCacheEntry(CurrentIR, LoadAddr, LoadSize, Class, CodeNode, IsTSO));
               }
@@ -2684,7 +2789,7 @@ namespace {
 
             if (!EliminatedPair) {
               // ARM64 ldp does not order its two halves relative to each other: invalidate and do not cache either half.
-              ClearCache();
+              ClearCacheForInterveningLoad();
             }
           } else {
             ClearCache();
@@ -2722,6 +2827,58 @@ namespace {
           }
           It = NextIt;
           continue;
+        }
+
+        if (NeedsFullForwarding && OpCode == OP_CONDJUMP) {
+          const auto* CJ = IROp->C<IROp_CondJump>();
+          uint64_t Cmp2Val = 0;
+          if (!CJ->FromNZCV && (CJ->Cond == CondClass::NEQ || CJ->Cond == CondClass::EQ) && !CJ->Cmp1.IsInvalid() &&
+              !CJ->Cmp1.IsImmediate() && TryGetAnyConst(CurrentIR, CJ->Cmp2, Cmp2Val) && Cmp2Val == 0) {
+            const auto* CmpH = CurrentIR.GetOp<IROp_Header>(CJ->Cmp1);
+            if ((CmpH->Op == OP_SUB || CmpH->Op == OP_XOR) && CmpH->Size == CJ->CompareSize && !CmpH->Args[0].IsInvalid() &&
+                !CmpH->Args[0].IsImmediate() && !CmpH->Args[1].IsInvalid() && !CmpH->Args[1].IsImmediate()) {
+              bool ProvablyEqual = (CmpH->Args[0].ID() == CmpH->Args[1].ID());
+              if (!ProvablyEqual) {
+                const auto* A0 = CurrentIR.GetOp<IROp_Header>(CmpH->Args[0]);
+                const auto* A1 = CurrentIR.GetOp<IROp_Header>(CmpH->Args[1]);
+                if (A0->Op == OP_ENTRYPOINTOFFSET && A1->Op == OP_ENTRYPOINTOFFSET && A0->Size == A1->Size &&
+                    A0->C<IROp_EntrypointOffset>()->Offset == A1->C<IROp_EntrypointOffset>()->Offset) {
+                  ProvablyEqual = true;
+                } else {
+                  uint64_t V0 = 0, V1 = 0;
+                  if (TryGetAnyConst(CurrentIR, CmpH->Args[0], V0) && TryGetAnyConst(CurrentIR, CmpH->Args[1], V1) && V0 == V1) {
+                    ProvablyEqual = true;
+                  }
+                }
+              }
+              if (ProvablyEqual) {
+                // Diff == 0 always: NEQ takes FalseBlock, EQ takes TrueBlock.
+                const OrderedNodeWrapper TakenWrap = (CJ->Cond == CondClass::NEQ) ? CJ->FalseBlock : CJ->TrueBlock;
+                const OrderedNodeWrapper SkippedWrap = (CJ->Cond == CondClass::NEQ) ? CJ->TrueBlock : CJ->FalseBlock;
+                Ref SkippedNode = (!SkippedWrap.IsInvalid() && !SkippedWrap.IsImmediate() && SkippedWrap != TakenWrap)
+                                    ? CurrentIR.GetNode(SkippedWrap)
+                                    : nullptr;
+                IREmit->SetWriteCursorBefore(CodeNode);
+                IREmit->_Jump(CurrentIR.GetNode(TakenWrap));
+                IREmit->Remove(CodeNode);
+                if (SkippedNode && SkippedNode->GetUses() == 2 && !CFGBlocks.empty()) {
+                  const auto* SkippedHdr = CurrentIR.GetOp<IROp_Header>(SkippedNode);
+                  if (SkippedHdr->Op == OP_CODEBLOCK) {
+                    const auto* SkippedBlock = SkippedHdr->C<IROp_CodeBlock>();
+                    const uint32_t SkippedID = SkippedBlock->ID;
+                    if (SkippedID < CFGBlocks.size() && SkippedBlock->EntryPoint == 0 && !CFGBlocks[SkippedID].HasUnknownPred &&
+                        !CFGBlocks[SkippedID].HasSwitchTablePred && CFGBlocks[SkippedID].SuccCount == 0 &&
+                        std::ranges::find(DeadTerminalBlocks, SkippedNode) == DeadTerminalBlocks.end()) {
+                      DeadTerminalBlocks.push_back(SkippedNode);
+                    }
+                  }
+                }
+                BlockModified = true;
+                It = NextIt;
+                continue;
+              }
+            }
+          }
         }
 
         // Any op not explicitly proven cache-preserving (fences, atomics, syscalls, thunks,
@@ -2781,7 +2938,9 @@ namespace {
     }
 
     // Fast path for single-block IR (zero CFG / exit-state overhead).
+    DeadTerminalBlocks.clear();
     if (ActualBlockCount == 1) {
+      CFGBlocks.clear();
       uint32_t NumLoads = 0;
       uint32_t NumStores = 0;
       uint32_t BlockOpCount = 0;
@@ -2801,6 +2960,7 @@ namespace {
 
     const uint32_t NumBlockIDs = MaxBlockID + 1;
     if (NumBlockIDs > MaxCrossBlockBlocks) {
+      CFGBlocks.clear();
       // Fallback to intra-block-only processing on pathologically huge block counts.
       for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
         uint32_t NumLoads = 0;
@@ -2858,7 +3018,7 @@ namespace {
       }
       auto [ExitNode, ExitOp] = LastIt();
 
-      auto AddSucc = [&](OrderedNodeWrapper TargetWrap) {
+      auto AddSucc = [&](OrderedNodeWrapper TargetWrap, bool IsSwitchTableTarget = false) {
         if (TargetWrap.IsInvalid() || TargetWrap.IsImmediate()) {
           return;
         }
@@ -2871,6 +3031,9 @@ namespace {
         if (DstID >= NumBlockIDs || CFGBlocks[DstID].Node == nullptr) {
           MalformedCFG = true;
           return;
+        }
+        if (IsSwitchTableTarget) {
+          CFGBlocks[DstID].HasSwitchTablePred = true;
         }
         for (uint32_t i = SrcBlock.SuccBegin; i < SuccEdges.size(); ++i) {
           if (SuccEdges[i] == DstID) {
@@ -2895,7 +3058,7 @@ namespace {
             Offset <= CurrentIR.GetDataSize() && Bytes <= CurrentIR.GetDataSize() - Offset) {
           AddSucc(SwitchOp->FallbackBlock);
           for (const auto Target : CurrentIR.GetSwitchJumpTargets(SwitchOp)) {
-            AddSucc(Target);
+            AddSucc(Target, /*IsSwitchTableTarget=*/true);
           }
         } else {
           MalformedCFG = true;
@@ -2983,6 +3146,9 @@ namespace {
     // Process blocks in RPO, propagating x86-TSO-safe SRA-backed and constant cache entries.
     for (const uint32_t BlockID : RPOOrder) {
       auto& B = CFGBlocks[BlockID];
+      if (!DeadTerminalBlocks.empty() && std::ranges::find(DeadTerminalBlocks, B.Node) != DeadTerminalBlocks.end()) {
+        continue;
+      }
       InitBlockEntryStateFromCFG(BlockID, FullFPRBits);
 
       auto ViewNow = IREmit->ViewIR();
@@ -3008,6 +3174,19 @@ namespace {
         SaveBlockExitState(BlockID);
       }
       B.Processed = true;
+    }
+
+    if (!DeadTerminalBlocks.empty()) {
+      bool UnlinkedAny = false;
+      for (Ref DeadNode : DeadTerminalBlocks) {
+        if (DeadNode && DeadNode->GetUses() == 2) {
+          IREmit->UnlinkDeadCodeBlock(DeadNode);
+          UnlinkedAny = true;
+        }
+      }
+      if (UnlinkedAny) {
+        IREmit->CompactCodeBlockIDs();
+      }
     }
   }
 

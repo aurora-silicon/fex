@@ -1657,3 +1657,98 @@ TEST_CASE("SwitchJumpTable: natural loop entered directly from SwitchJump redire
   CHECK(Env.RunGuest(0x000, /*RAX=*/9, /*RCX=*/12).RAX == 0x77);
 }
 #endif
+
+TEST_CASE("SwitchJumpTable - folded loop CondJump targeting ret case keeps case", "[SwitchJumpTable][LocalMemoryForwarding]") {
+  SwitchTestEnv Env(/*Is64Bit=*/true, /*Multiblock=*/true);
+
+  constexpr size_t Case0Off = 0x080;
+  constexpr size_t Case1Off = 0x0A0;
+  constexpr size_t Case2Off = 0x0B0;
+  constexpr size_t FallbackOff = 0x0B8;
+  constexpr size_t Case3Off = 0x0C0; // Last block in unit, ends in `ret`, reached only by SwitchJump + folded `loop`
+
+  const uint64_t TableBaseAddr = Env.TableAddr(0);
+  const std::array<size_t, 4> Targets {Case0Off, Case1Off, Case2Off, Case3Off};
+  int32_t RelEntries[4];
+  for (size_t i = 0; i < 4; ++i) {
+    RelEntries[i] = static_cast<int32_t>(static_cast<int64_t>(Env.CodeAddr(Targets[i])) - static_cast<int64_t>(TableBaseAddr));
+  }
+  std::memcpy(Env.TableBuf, RelEntries, sizeof(RelEntries));
+
+  // Entry at 0x000: SwitchJump on eax in [0, 3]
+  std::vector<uint8_t> Entry;
+  Entry.insert(Entry.end(), {0x83, 0xF8, 0x03}); // cmp eax, 3
+  Entry.insert(Entry.end(), {0x0F, 0x87});       // ja Fallback
+  const size_t JaDisp = Entry.size();
+  EmitI32(Entry, 0);
+  const size_t AfterJa = Entry.size();
+  Entry.insert(Entry.end(), {0x48, 0x8D, 0x1D}); // lea rbx, [rip + Table]
+  const size_t LeaDisp = Entry.size();
+  EmitI32(Entry, 0);
+  const size_t AfterLea = Entry.size();
+  Entry.insert(Entry.end(), {0x89, 0xC0});             // mov eax, eax
+  Entry.insert(Entry.end(), {0x48, 0x63, 0x14, 0x83}); // movsxd rdx, dword [rbx + rax*4]
+  Entry.insert(Entry.end(), {0x48, 0x01, 0xDA});       // add rdx, rbx
+  const size_t JmpOff = Entry.size();
+  Entry.insert(Entry.end(), {0xFF, 0xE2}); // jmp rdx
+  Env.WriteCodeVec(0x000, Entry);
+  EmitRel32At(Env.CodeBuf, JaDisp, AfterJa, FallbackOff);
+  const int32_t TableRipDisp = static_cast<int32_t>(static_cast<int64_t>(TableBaseAddr) - static_cast<int64_t>(Env.CodeAddr(AfterLea)));
+  std::memcpy(Env.CodeBuf + LeaDisp, &TableRipDisp, 4);
+
+  // Case0 at 0x080:
+  //   +0x080: mov qword [rsi], 1 (7B: 48 C7 06 01 00 00 00)
+  //   +0x087: mov rcx, [rsi]     (3B: 48 8B 0E)
+  //   +0x08A: loop Case3 (+0x34) (2B: E2 34 -> 0x08C + 0x34 = 0x0C0)
+  //   +0x08C: mov eax, 0x100     (5B: B8 00 01 00 00)
+  //   +0x091: ret                (1B: C3)
+  const int8_t LoopRel = static_cast<int8_t>(static_cast<int64_t>(Case3Off) - static_cast<int64_t>(Case0Off + 12));
+  Env.WriteCode(Case0Off, {0x48, 0xC7, 0x06, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x0E, 0xE2, static_cast<uint8_t>(LoopRel), 0xB8, 0x00,
+                           0x01, 0x00, 0x00, 0xC3});
+  // Case1 at 0x0A0: mov eax, 0x200; ret
+  Env.WriteCode(Case1Off, {0xB8, 0x00, 0x02, 0x00, 0x00, 0xC3});
+  // Case2 at 0x0B0: mov eax, 0x300; ret
+  Env.WriteCode(Case2Off, {0xB8, 0x00, 0x03, 0x00, 0x00, 0xC3});
+  // Fallback at 0x0B8: mov eax, 0x999; ret
+  Env.WriteCode(FallbackOff, {0xB8, 0x99, 0x09, 0x00, 0x00, 0xC3});
+  // Case3 at 0x0C0: mov eax, 0x400; ret
+  Env.WriteCode(Case3Off, {0xB8, 0x00, 0x04, 0x00, 0x00, 0xC3});
+
+  REQUIRE(Env.CompileAt(0x000) != 0);
+  REQUIRE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->SwitchTables.contains(Env.CodeAddr(JmpOff)));
+
+  const uint64_t ScratchAddr = reinterpret_cast<uint64_t>(Env.StackBuf + 0x100);
+#ifdef VIXL_SIMULATOR
+  CHECK(Env.RunGuest(0x000, /*RAX=*/0, 0, 0, 0, 0, 0, /*RSI=*/ScratchAddr).RAX == 0x100);
+  CHECK(*reinterpret_cast<uint64_t*>(ScratchAddr) == 1);
+  CHECK(Env.RunGuest(0x000, /*RAX=*/1, 0, 0, 0, 0, 0, /*RSI=*/ScratchAddr).RAX == 0x200);
+  CHECK(Env.RunGuest(0x000, /*RAX=*/2, 0, 0, 0, 0, 0, /*RSI=*/ScratchAddr).RAX == 0x300);
+  CHECK(Env.RunGuest(0x000, /*RAX=*/3, 0, 0, 0, 0, 0, /*RSI=*/ScratchAddr).RAX == 0x400);
+  CHECK(Env.RunGuest(0x000, /*RAX=*/4, 0, 0, 0, 0, 0, /*RSI=*/ScratchAddr).RAX == 0x999);
+#elif defined(__aarch64__) || defined(_M_ARM_64)
+  auto RunNative = [&](uint64_t Idx) -> uint64_t {
+    auto* Frame = Env.Thread->CurrentFrame;
+    std::memset(Frame->State.gregs, 0, sizeof(Frame->State.gregs));
+    std::memset(Frame->State.flags, 0, sizeof(Frame->State.flags));
+    Frame->State.rip = Env.CodeAddr(0x000);
+    Frame->State.gregs[FEXCore::X86State::REG_RAX] = Idx;
+    Frame->State.gregs[FEXCore::X86State::REG_RSI] = ScratchAddr;
+    const uint64_t StackTop = reinterpret_cast<uint64_t>(Env.StackBuf + SwitchTestEnv::StackBufSize - 64);
+    std::memcpy(reinterpret_cast<void*>(StackTop), &Env.DoneRIP, sizeof(Env.DoneRIP));
+    Frame->State.gregs[FEXCore::X86State::REG_RSP] = StackTop;
+    const uint64_t CallRetMid =
+      reinterpret_cast<uint64_t>(Env.Thread->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 2;
+    std::memset(reinterpret_cast<void*>(CallRetMid - 128), 0, 256);
+    Frame->State.callret_sp = CallRetMid;
+    Env.RegisterDoneSentinel();
+    Env.CTX->ExecuteThread(Env.Thread);
+    return Frame->State.gregs[FEXCore::X86State::REG_RAX];
+  };
+  CHECK(RunNative(0) == 0x100);
+  CHECK(*reinterpret_cast<uint64_t*>(ScratchAddr) == 1);
+  CHECK(RunNative(1) == 0x200);
+  CHECK(RunNative(2) == 0x300);
+  CHECK(RunNative(3) == 0x400);
+  CHECK(RunNative(4) == 0x999);
+#endif
+}

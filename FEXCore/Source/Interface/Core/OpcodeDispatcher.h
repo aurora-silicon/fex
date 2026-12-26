@@ -333,6 +333,59 @@ public:
     StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, SP, Constant(IR::OpSizeToSize(GPRSize))));
   }
 
+  void EmitInlinedLeafJump(Ref TargetBlock) {
+    Jump(TargetBlock);
+  }
+
+  void EmitInlinedLeafCondJump(const FEXCore::X86Tables::DecodedOp& Op, Ref TrueBlock, Ref FalseBlock) {
+    const Ref FloatPF = FloatComparePF;
+
+    // Calculate flags early before flushing block-local register/flag caches.
+    CalculateDeferredFlags();
+    FlushRegisterCache();
+
+    IRPair<IR::IROp_CondJump> CondJump_;
+    const auto OP = Op->OP & 0xF;
+    if (const auto Cond = DecodeNZCVCondition(OP)) {
+      CondJump_ = _CondJump(InvalidNode, InvalidNode, InvalidNode, InvalidNode, *Cond, OpSize::iInvalid, true);
+    } else {
+      LOGMAN_THROW_A_FMT(OP == 0xA || OP == 0xB, "only PF left");
+      CondJump_ = FloatPF ? CondJumpBit(FloatPF, 9, OP == 0xA) : CondJumpBit(LoadPFRaw(false, false), 0, OP == 0xB);
+    }
+
+    SetTrueJumpTarget(CondJump_, TrueBlock);
+    SetFalseJumpTarget(CondJump_, FalseBlock);
+  }
+
+  // Flag-preserving verified return for inlined memory-writing leaves whose stores are not
+  // statically proven disjoint from [RSP, RSP + 8). Emits non-flag-setting Sub + cbnz to a cold
+  // exit block; when LocalMemoryForwarding proves [RSP] still holds NextRIP, the entire check
+  // folds away to an unconditional fallthrough jump to ContinueBlock.
+  void EmitInlinedLeafVerifiedPopReturn(const FEXCore::X86Tables::DecodedOp& CallOp, int64_t RetPCOffset, Ref ContinueBlock) {
+    const auto GPRSize = GetGPROpSize();
+    FlushRegisterCache();
+    StartGuestInstruction(RetPCOffset, true, /*LeaveAtOnce=*/true);
+
+    auto SP = LoadGPRRegister(X86State::REG_RSP);
+    auto PoppedRIP = _LoadMem(RegClass::GPR, GPRSize, SP, GPRSize);
+    auto ExpectedNextRIP = GetRelocatedPC(CallOp);
+    auto Diff = _Sub(GPRSize, PoppedRIP, ExpectedNextRIP);
+
+    auto ColdMismatchBlock = CreateNewCodeBlockAtEnd();
+    FlushRegisterCache();
+    _CondJump(Diff, _InlineConstant(0), ColdMismatchBlock, ContinueBlock, CondClass::NEQ, GPRSize, false);
+
+    // Cold mismatch path: guest code modified [RSP]. Reload target RIP, advance RSP += 8, and
+    // exit without BranchHint::Return because CallRetStack was never pushed for the inlined CALL.
+    SetCurrentCodeBlock(ColdMismatchBlock);
+    StartNewBlock();
+    StartGuestInstruction(RetPCOffset, true, /*LeaveAtOnce=*/true);
+    auto ColdSP = LoadGPRRegister(X86State::REG_RSP);
+    auto ColdRIP = _LoadMem(RegClass::GPR, GPRSize, ColdSP, GPRSize);
+    StoreGPRRegister(X86State::REG_RSP, Add(GPRSize, ColdSP, Constant(IR::OpSizeToSize(GPRSize))));
+    ExitFunction(ColdRIP, BranchHint::None);
+  }
+
   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
     if (TableInfo && (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS | X86Tables::InstFlags::FLAGS_MEM_OFFSET |
                                           X86Tables::InstFlags::FLAGS_SETS_RIP | X86Tables::InstFlags::FLAGS_BLOCK_END))) {

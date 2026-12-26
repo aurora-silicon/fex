@@ -549,6 +549,56 @@ public:
   IRPair<IROp_CodeBlock> CreateNewCodeBlockAfter(Ref insertAfter);
   void SetCurrentCodeBlock(Ref Node);
 
+  // Unlinks an unreachable non-entry CodeBlock that has no remaining external references
+  // (NumUses == 2 for its own BeginBlock/EndBlock). Caller must invoke CompactCodeBlockIDs()
+  // after unlinking one or more blocks so BlockCount and IROp_CodeBlock::ID remain dense.
+  void UnlinkDeadCodeBlock(Ref CodeNode) {
+    const uintptr_t ListBegin = DualListData.ListBegin();
+    const uintptr_t DataBegin = DualListData.DataBegin();
+    auto* BlockOp = CodeNode->Op(DataBegin)->CW<IROp_CodeBlock>();
+    LOGMAN_THROW_A_FMT(BlockOp->Header.Op == IROps::OP_CODEBLOCK, "Expected OP_CODEBLOCK");
+    LOGMAN_THROW_A_FMT(CodeNode->GetUses() == 2, "Dead codeblock still has external uses ({})", CodeNode->GetUses());
+
+    auto View = ViewIR();
+    LOGMAN_THROW_A_FMT(View.GetHeader()->Blocks.GetNode(ListBegin) != CodeNode, "Cannot unlink entry block");
+
+    // Remove body ops in reverse order so argument use counts stay exact.
+    if (!BlockOp->Begin.IsInvalid() && !BlockOp->Last.IsInvalid() && BlockOp->Begin != BlockOp->Last) {
+      const auto BeginIt = View.at(BlockOp->Begin);
+      auto It = View.at(BlockOp->Last);
+      if (It != BeginIt) {
+        --It;
+        while (It != BeginIt) {
+          auto Prev = It;
+          --Prev;
+          auto [OpNode, IROp] = It();
+          Remove(OpNode);
+          It = Prev;
+        }
+      }
+    }
+
+    if (LastCodeBlock == CodeNode) {
+      Ref Prev = CodeNode->Header.Previous.GetNode(ListBegin);
+      LastCodeBlock = (Prev != InvalidNode) ? Prev : nullptr;
+    }
+    if (CurrentCodeBlock == CodeNode) {
+      CurrentCodeBlock = nullptr;
+    }
+
+    CodeNode->Unlink(ListBegin);
+    std::erase(CodeBlocks, CodeNode);
+  }
+
+  void CompactCodeBlockIDs() {
+    auto View = ViewIR();
+    uint32_t NewID = 0;
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      BlockHeader->CW<IROp_CodeBlock>()->ID = NewID++;
+    }
+    View.GetHeader()->BlockCount = NewID;
+  }
+
 protected:
   void RemoveArgUses(Ref Node);
 

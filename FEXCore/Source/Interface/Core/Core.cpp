@@ -882,10 +882,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         }
         OpDisp->SetBlockSwitchTable(BlockSwitchTable);
 
+        uint64_t BlockDevirtPC = 0;
+        uint64_t BlockDevirtTarget = 0;
         if (Block.NumInstructions != 0 && !BlockInfo->DevirtualizedBranches.empty()) [[unlikely]] {
           const uint64_t LastPC = Block.DecodedInstructions[Block.NumInstructions - 1].PC;
           if (auto DevirtIt = BlockInfo->DevirtualizedBranches.find(LastPC); DevirtIt != BlockInfo->DevirtualizedBranches.end()) {
-            OpDisp->SetBlockDevirtualizedBranch(LastPC, DevirtIt->second);
+            BlockDevirtPC = LastPC;
+            BlockDevirtTarget = DevirtIt->second;
+            OpDisp->SetBlockDevirtualizedBranch(BlockDevirtPC, BlockDevirtTarget);
           } else {
             OpDisp->ClearBlockDevirtualizedBranch();
           }
@@ -994,57 +998,139 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               if (auto LeafIt = BlockInfo->InlinedLeaves.find(InstAddress); LeafIt != BlockInfo->InlinedLeaves.end()) {
                 HandledInlinedLeaf = true;
                 const auto& Leaf = LeafIt->second;
-                if (Leaf.HasMemoryAccess) {
+                const bool NeedsPushPop = Leaf.HasMemoryAccess || Leaf.HasMemoryWrite || Leaf.UsesRSP;
+                const bool NeedsMultiBlockIR = Leaf.NumBlocks > 1 || Leaf.NeedsReturnAddrCheck;
+
+                if (NeedsPushPop) {
                   // Preserve exact architectural guest RSP and [RSP] = NextRIP before executing any
-                  // potentially-faulting memory load so SEH/VEH/SIGSEGV unwinding sees exact callee state.
+                  // memory access or RSP-reading instruction so SEH/VEH/SIGSEGV unwinding and stack
+                  // accesses observe exact callee state.
                   OpDisp->EmitInlinedLeafPushReturn(DecodedInfo);
                 } else {
                   // Preserve architectural x86 CALL return-address write to [RSP - 8] without
                   // adjusting RSP twice; a fault on [RSP - 8] attributes to the CALL RIP.
                   OpDisp->EmitInlinedLeafWriteReturn(DecodedInfo);
                 }
+                OpDisp->FinishNonLastOp();
 
-                for (uint8_t k = 0; k < Leaf.NumBodyInstructions; ++k) {
-                  const auto* LeafInst = &BlockInfo->InlinedLeafInstructions[Leaf.BodyStartIndex + k];
-                  const auto* LeafTableInfo = LeafInst->TableInfo;
-                  const bool LeafSideEffects = Leaf.HasMemoryAccess || OpDisp->CanHaveSideEffects(LeafTableInfo, LeafInst);
-                  OpDisp->FlushRegisterCachePerInst(!LeafSideEffects);
-                  OpDisp->StartGuestInstruction(LeafInst->PC - GuestRIP, ExtendedDebugInfo || LeafSideEffects);
+                auto EmitLeafBodyInstructions = [&](uint32_t StartIdx, uint8_t Count) -> bool {
+                  for (uint8_t k = 0; k < Count; ++k) {
+                    const auto* LeafInst = &BlockInfo->InlinedLeafInstructions[StartIdx + k];
+                    const auto* LeafTableInfo = LeafInst->TableInfo;
+                    const bool LeafSideEffects = NeedsPushPop || OpDisp->CanHaveSideEffects(LeafTableInfo, LeafInst);
+                    const bool LeafLeaveAtOnce = Leaf.HasMemoryWrite || LeafInst->PC <= LastFoldedBranch;
+                    OpDisp->FlushRegisterCachePerInst(!LeafSideEffects);
+                    OpDisp->StartGuestInstruction(LeafInst->PC - GuestRIP, ExtendedDebugInfo || LeafSideEffects, LeafLeaveAtOnce);
 
-                  OpDisp->ResetPerInstructionFlags();
+                    OpDisp->ResetPerInstructionFlags();
 
-                  if (!HardwareTSO) {
-                    IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
-                    if (HasForceTSOInsts && ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
-                      LeafForceTSO =
-                        ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
-                    } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
-                      LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
+                    if (!HardwareTSO) {
+                      IR::ForceTSOMode LeafForceTSO = IR::ForceTSOMode::NoOverride;
+                      if (HasForceTSOInsts && ForceTSOValidRanges.Contains({LeafInst->PC, LeafInst->PC + LeafInst->InstSize})) {
+                        LeafForceTSO =
+                          ForceTSOInstructions.contains(LeafInst->PC) ? IR::ForceTSOMode::ForceEnabled : IR::ForceTSOMode::ForceDisabled;
+                      } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
+                        LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
+                      }
+                      OpDisp->SetForceTSO(LeafForceTSO);
                     }
-                    OpDisp->SetForceTSO(LeafForceTSO);
-                  }
 
-                  std::invoke(LeafTableInfo->OpcodeDispatcher.OpDispatch, OpDisp, LeafInst);
-                  if (OpDisp->HadDecodeFailure()) {
-                    RetryWithoutTinyLeafInline = true;
+                    std::invoke(LeafTableInfo->OpcodeDispatcher.OpDispatch, OpDisp, LeafInst);
+                    if (OpDisp->HadDecodeFailure()) {
+                      RetryWithoutTinyLeafInline = true;
+                      return false;
+                    }
+                    ++TotalInstructions;
+                    OpDisp->FinishNonLastOp();
+                  }
+                  return true;
+                };
+
+                if (!NeedsMultiBlockIR) {
+                  if (!EmitLeafBodyInstructions(Leaf.BodyStartIndex, Leaf.NumBodyInstructions)) {
+                    // Abort this compile pass without committing partial leaf IR or Push(NextRIP)
+                    // and re-compile cleanly with tiny-leaf inlining disabled.
                     break;
                   }
-                  ++TotalInstructions;
+
+                  if (NeedsPushPop) {
+                    // No memory write could alias [RSP], so [RSP] still holds NextRIP.
+                    OpDisp->EmitInlinedLeafPopReturn();
+                  }
+                } else {
+                  std::array<IR::Ref, FEXCore::Frontend::Decoder::MAX_INLINED_LEAF_BLOCKS> LeafIRBlocks {};
+                  LeafIRBlocks[0] = OpDisp->GetCurrentBlock();
+                  IR::Ref PrevIRBlock = LeafIRBlocks[0];
+                  for (uint8_t b = 1; b < Leaf.NumBlocks; ++b) {
+                    LeafIRBlocks[b] = OpDisp->CreateNewCodeBlockAfter(PrevIRBlock);
+                    PrevIRBlock = LeafIRBlocks[b];
+                  }
+                  IR::Ref ContinueBlock = OpDisp->CreateNewCodeBlockAfter(PrevIRBlock);
+
+                  for (uint8_t b = 0; b < Leaf.NumBlocks; ++b) {
+                    const auto& LeafBlock = BlockInfo->InlinedLeafBlocks[Leaf.BlockStartIndex + b];
+                    if (b > 0) {
+                      OpDisp->SetCurrentCodeBlock(LeafIRBlocks[b]);
+                      OpDisp->StartNewBlock();
+                    }
+
+                    if (!EmitLeafBodyInstructions(LeafBlock.BodyStartIndex, LeafBlock.NumBodyInstructions)) {
+                      break;
+                    }
+
+                    switch (LeafBlock.Term) {
+                    case FEXCore::Frontend::Decoder::InlinedLeafTerm::Ret:
+                      if (Leaf.NeedsReturnAddrCheck) {
+                        OpDisp->EmitInlinedLeafVerifiedPopReturn(
+                          DecodedInfo, static_cast<int64_t>(LeafBlock.TermInst.PC - GuestRIP), ContinueBlock);
+                      } else {
+                        OpDisp->EmitInlinedLeafJump(ContinueBlock);
+                      }
+                      break;
+                    case FEXCore::Frontend::Decoder::InlinedLeafTerm::CondJump: {
+                      const auto* TermInst = &LeafBlock.TermInst;
+                      const bool TermLeaveAtOnce = Leaf.HasMemoryWrite || TermInst->PC <= LastFoldedBranch;
+                      OpDisp->FlushRegisterCachePerInst(false);
+                      OpDisp->StartGuestInstruction(TermInst->PC - GuestRIP, true, TermLeaveAtOnce);
+                      OpDisp->ResetPerInstructionFlags();
+                      OpDisp->EmitInlinedLeafCondJump(TermInst, LeafIRBlocks[LeafBlock.TrueBlockIndex],
+                                                      LeafIRBlocks[LeafBlock.FalseBlockIndex]);
+                      ++TotalInstructions;
+                      break;
+                    }
+                    case FEXCore::Frontend::Decoder::InlinedLeafTerm::Jump:
+                      ++TotalInstructions;
+                      [[fallthrough]];
+                    case FEXCore::Frontend::Decoder::InlinedLeafTerm::Fallthrough:
+                      OpDisp->EmitInlinedLeafJump(LeafIRBlocks[LeafBlock.TrueBlockIndex]);
+                      break;
+                    }
+                  }
+
+                  if (RetryWithoutTinyLeafInline) {
+                    break;
+                  }
+
+                  OpDisp->SetCurrentCodeBlock(ContinueBlock);
+                  OpDisp->StartNewBlock();
+                  if (BlockSwitchTable && BlockSwitchTable->LoadPC > InstAddress) {
+                    OpDisp->SetBlockSwitchTable(BlockSwitchTable);
+                  }
+                  if (BlockDevirtTarget != 0) {
+                    OpDisp->SetBlockDevirtualizedBranch(BlockDevirtPC, BlockDevirtTarget);
+                  }
+                  if (NeedsPushPop) {
+                    OpDisp->EmitInlinedLeafPopReturn();
+                  }
                 }
 
-                if (RetryWithoutTinyLeafInline) {
-                  // Abort this compile pass without committing partial leaf IR or Push(NextRIP)
-                  // and re-compile cleanly with tiny-leaf inlining disabled.
-                  break;
-                }
-
-                if (Leaf.HasMemoryAccess) {
-                  // Leaf is verified read-only (no memory writes), so [RSP] cannot have been modified.
-                  OpDisp->EmitInlinedLeafPopReturn();
-                }
                 BlockInstructionsLength += DecodedInfo->InstSize;
                 TotalInstructionsLength += DecodedInfo->InstSize;
                 ++TotalInstructions;
+
+                // Every inlined leaf writes at least [RSP - 8] and multi-block leaves advance to a
+                // new IR block, so close any open inline SMC validation range before continuing.
+                InlineCheck = nullptr;
 
                 if (BlockInForceTSOValidRange) {
                   InstForceTSOIt = std::find_if(InstForceTSOIt, ForceTSOInstructions.end(),
