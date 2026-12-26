@@ -36,7 +36,7 @@
     },
     "avx128 256-bit vaesenc chain (fused both halves)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "x86Insts": [
         "vpxor ymm0, ymm0, ymm1",
         "vaesenc ymm0, ymm0, ymm2",
@@ -44,12 +44,11 @@
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
-        "ldr q4, [x28, #224]",
         "aese v16.16b, v17.16b",
         "aesmc v16.16b, v16.16b",
         "aese v2.16b, v3.16b",
         "aesmc v2.16b, v2.16b",
-        "ldr q3, [x28, #240]",
+        "ldp q4, q3, [x28, #224]",
         "aese v16.16b, v18.16b",
         "eor v16.16b, v16.16b, v19.16b",
         "aese v2.16b, v4.16b",
@@ -59,7 +58,7 @@
     },
     "avx128 256-bit vaesdec chain (fused both halves)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "x86Insts": [
         "vpxor ymm0, ymm0, ymm1",
         "vaesdec ymm0, ymm0, ymm2",
@@ -67,12 +66,11 @@
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
-        "ldr q4, [x28, #224]",
         "aesd v16.16b, v17.16b",
         "aesimc v16.16b, v16.16b",
         "aesd v2.16b, v3.16b",
         "aesimc v2.16b, v2.16b",
-        "ldr q3, [x28, #240]",
+        "ldp q4, q3, [x28, #224]",
         "aesd v16.16b, v18.16b",
         "eor v16.16b, v16.16b, v19.16b",
         "aesd v2.16b, v4.16b",
