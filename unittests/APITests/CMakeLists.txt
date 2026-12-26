@@ -47,6 +47,7 @@ set(TESTS
   LocalMemoryForwarding
   LocalMemoryForwardingCrossClass
   LookupCacheL1
+  LoopInvariantHoistBroadcastFP
   LoopLicmUnrollOpt
   LoopUnroll
   LoopUnrollMediumAvx2
@@ -212,6 +213,7 @@ target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/"
 target_include_directories(LocalMemoryForwarding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LocalMemoryForwardingCrossClass PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(LoopInvariantHoistBroadcastFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LoopLicmUnrollOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LoopUnroll PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LoopUnrollMediumAvx2 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -269,6 +271,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(IndirectBranchPIC PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwarding PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwardingCrossClass PRIVATE vixl::vixl)
+  target_link_libraries(LoopInvariantHoistBroadcastFP PRIVATE vixl::vixl)
   target_link_libraries(LoopLicmUnrollOpt PRIVATE vixl::vixl)
   target_link_libraries(LoopUnroll PRIVATE vixl::vixl)
   target_link_libraries(LoopUnrollMediumAvx2 PRIVATE vixl::vixl)
@@ -318,6 +321,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(IntMulAddFusion PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwardingCrossClass PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(LoopInvariantHoistBroadcastFP PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopLicmUnrollOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopUnroll PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopUnrollMediumAvx2 PRIVATE VIXL_SIMULATOR=1)
