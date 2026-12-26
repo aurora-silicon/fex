@@ -266,7 +266,6 @@ namespace {
     case OP_STOREMEMTSO:
     case OP_STOREMEMPAIR:
     case OP_VBROADCASTFROMMEM:
-    case OP_VLOADVECTOREXTEND:
     case OP_VLOADNONTEMPORAL:
     case OP_VSTORENONTEMPORAL:
     case OP_VSTORENONTEMPORALPAIR:
@@ -321,30 +320,8 @@ namespace {
            Within(offsetof(CPUState, ds_cached), sizeof(CPUState::ds_cached)) || Within(offsetof(CPUState, mm), sizeof(CPUState::mm));
   }
 
-  bool IsFloatElemSize(OpSize Size) {
-    return Size == OpSize::i16Bit || Size == OpSize::i32Bit || Size == OpSize::i64Bit;
-  }
-
-  bool OverlapsFPCRContext(uint32_t Offset, uint32_t ByteSize) {
-    if (ByteSize == 0) {
-      return false;
-    }
-    const uint32_t End = Offset + ByteSize;
-    if (End < Offset) {
-      return true;
-    }
-    using CPUState = FEXCore::Core::CPUState;
-    constexpr uint32_t MxcsrBegin = offsetof(CPUState, mxcsr);
-    constexpr uint32_t MxcsrEnd = MxcsrBegin + sizeof(CPUState::mxcsr);
-    constexpr uint32_t FcwBegin = offsetof(CPUState, FCW);
-    constexpr uint32_t FcwEnd = FcwBegin + sizeof(CPUState::FCW);
-    return (Offset < MxcsrEnd && MxcsrBegin < End) || (Offset < FcwEnd && FcwBegin < End);
-  }
-
-  // Strict allowlist of pure, non-flag-setting, non-faulting ops eligible for LICM.
-  // FPCR-sensitive floating-point ops (dependent on FPCR.RMode / FZ / FIZ) are only
-  // eligible when FPCRModified is false across the hoisted region.
-  bool IsPureHoistableOp(const IROp_Header* IROp, bool FPCRModified) {
+  // Strict allowlist of pure, non-flag-setting, non-AFP, non-faulting ops eligible for LICM.
+  bool IsPureHoistableOp(const IROp_Header* IROp) {
     switch (IROp->Op) {
     case OP_ADD:
     case OP_SUB:
@@ -463,197 +440,12 @@ namespace {
     case OP_NEG:
       // Conditional OP_NEG reads NZCV; only unconditional Neg is pure.
       return IROp->C<IROp_Neg>()->Cond == CondClass::AL;
-    // Bitwise FP sign operations do not read FPCR.RMode / FZ / FIZ.
-    case OP_VFABS: return (IROp->Size == IROp->ElementSize || IROp->Size == OpSize::i128Bit) && IsFloatElemSize(IROp->ElementSize);
-    case OP_VFNEG: return IROp->Size != OpSize::i256Bit && IsFloatElemSize(IROp->ElementSize);
-    // Rounding-mode / FPCR-sensitive floating-point ops (<= 128-bit AdvSIMD / scalar; zero NZCV clobbers).
-    case OP_VFADD:
-    case OP_VFSUB:
-    case OP_VFMUL:
-    case OP_VFMLA:
-    case OP_VFMLS:
-    case OP_VFNMLA:
-    case OP_VFNMLS:
-    case OP_VECTOR_STOF:
-    case OP_VECTOR_FTOZS:
-      return !FPCRModified && IsFloatElemSize(IROp->ElementSize) &&
-             (IROp->Size == IROp->ElementSize || IROp->Size == OpSize::i128Bit ||
-              (IROp->Size == OpSize::i64Bit && IROp->ElementSize < OpSize::i64Bit));
-    case OP_VFDIV:
-    case OP_VFSQRT:
-    case OP_VFCMPEQ:
-    case OP_VFCMPNEQ:
-    case OP_VFCMPLT:
-    case OP_VFCMPGT:
-    case OP_VFCMPLE:
-    case OP_VFCMPORD:
-    case OP_VFCMPUNO:
-    case OP_VECTOR_FTOI:
-      return !FPCRModified && IsFloatElemSize(IROp->ElementSize) && (IROp->Size == IROp->ElementSize || IROp->Size == OpSize::i128Bit);
-    case OP_VFRSQRT:
-    case OP_VFRECP:
-      return !FPCRModified && IsFloatElemSize(IROp->ElementSize) &&
-             (IROp->Size == IROp->ElementSize || IROp->Size == OpSize::i128Bit ||
-              (IROp->Size == OpSize::i64Bit && IROp->ElementSize == OpSize::i32Bit));
-    case OP_VFADDP:
-      return !FPCRModified && ((IROp->Size == OpSize::i64Bit && (IROp->ElementSize == OpSize::i16Bit || IROp->ElementSize == OpSize::i32Bit)) ||
-                               (IROp->Size == OpSize::i128Bit && IsFloatElemSize(IROp->ElementSize)));
-    case OP_VFADDV:
-      return !FPCRModified && ((IROp->Size == OpSize::i64Bit && IROp->ElementSize == OpSize::i32Bit) ||
-                               (IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit)));
-    case OP_VFMAX:
-    case OP_VFMIN:
-      // Scalar VFMin/VFMax are forbidden by backend assert; 128-bit vector forms use AdvSIMD fmin/fmax or fcmgt+bit/bif.
-      return !FPCRModified && IROp->Size == OpSize::i128Bit && IsFloatElemSize(IROp->ElementSize);
-    case OP_VFMULELEMENT:
-      return !FPCRModified && IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit) &&
-             IROp->C<IROp_VFMulElement>()->Index < 16U / IR::OpSizeToSize(IROp->ElementSize);
-    case OP_VFMLAELEMENT:
-      return !FPCRModified && IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit) &&
-             IROp->C<IROp_VFMLAElement>()->Index < 16U / IR::OpSizeToSize(IROp->ElementSize);
-    case OP_VFMLSELEMENT:
-      return !FPCRModified && IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit) &&
-             IROp->C<IROp_VFMLSElement>()->Index < 16U / IR::OpSizeToSize(IROp->ElementSize);
-    case OP_VFNMLAELEMENT:
-      return !FPCRModified && IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit) &&
-             IROp->C<IROp_VFNMLAElement>()->Index < 16U / IR::OpSizeToSize(IROp->ElementSize);
-    case OP_VFNMLSELEMENT:
-      return !FPCRModified && IROp->Size == OpSize::i128Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit) &&
-             IROp->C<IROp_VFNMLSElement>()->Index < 16U / IR::OpSizeToSize(IROp->ElementSize);
-    case OP_VFADDSCALARINSERT:
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             !IROp->C<IROp_VFAddScalarInsert>()->ZeroUpperBits;
-    case OP_VFSUBSCALARINSERT:
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             !IROp->C<IROp_VFSubScalarInsert>()->ZeroUpperBits;
-    case OP_VFMULSCALARINSERT:
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             !IROp->C<IROp_VFMulScalarInsert>()->ZeroUpperBits;
-    case OP_VFDIVSCALARINSERT:
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             !IROp->C<IROp_VFDivScalarInsert>()->ZeroUpperBits;
-    case OP_VFSQRTSCALARINSERT:
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             !IROp->C<IROp_VFSqrtScalarInsert>()->ZeroUpperBits;
-    case OP_VFRSQRTSCALARINSERT:
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             !IROp->C<IROp_VFRSqrtScalarInsert>()->ZeroUpperBits;
-    case OP_VFRECPSCALARINSERT:
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             !IROp->C<IROp_VFRecpScalarInsert>()->ZeroUpperBits;
-    case OP_VFMLASCALARINSERT:
-    case OP_VFMLSSCALARINSERT:
-    case OP_VFNMLASCALARINSERT:
-    case OP_VFNMLSSCALARINSERT:
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize);
-    case OP_VFTOFSCALARINSERT: {
-      const auto* Op = IROp->C<IROp_VFToFScalarInsert>();
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             IsFloatElemSize(Op->SrcElementSize) && Op->SrcElementSize != IROp->ElementSize && !Op->ZeroUpperBits;
-    }
-    case OP_VSTOFGPRINSERT: {
-      const auto* Op = IROp->C<IROp_VSToFGPRInsert>();
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             (Op->SrcElementSize == OpSize::i32Bit || Op->SrcElementSize == OpSize::i64Bit) && !Op->ZeroUpperBits;
-    }
-    case OP_VSTOFVECTORINSERT: {
-      const auto* Op = IROp->C<IROp_VSToFVectorInsert>();
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) &&
-             (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit) &&
-             (!Op->HasTwoElements || IROp->ElementSize == OpSize::i32Bit) && !Op->ZeroUpperBits;
-    }
-    case OP_VFTOISCALARINSERT:
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             !IROp->C<IROp_VFToIScalarInsert>()->ZeroUpperBits;
-    case OP_VFCMPSCALARINSERT: {
-      const auto* Op = IROp->C<IROp_VFCMPScalarInsert>();
-      return !FPCRModified && (IROp->Size == OpSize::i128Bit || IROp->Size == IROp->ElementSize) && IsFloatElemSize(IROp->ElementSize) &&
-             !Op->ZeroUpperBits && FEXCore::ToUnderlying(Op->Op) < 6U;
-    }
-    case OP_FLOAT_FROMGPR_S: {
-      const auto* Op = IROp->C<IROp_Float_FromGPR_S>();
-      return !FPCRModified && IsFloatElemSize(IROp->Size) && IROp->ElementSize == IROp->Size &&
-             (Op->SrcElementSize == OpSize::i32Bit || Op->SrcElementSize == OpSize::i64Bit);
-    }
-    case OP_FLOAT_FTOF: {
-      const auto* Op = IROp->C<IROp_Float_FToF>();
-      return !FPCRModified && IsFloatElemSize(IROp->Size) && IROp->ElementSize == IROp->Size && IsFloatElemSize(Op->SrcElementSize) &&
-             Op->SrcElementSize != IROp->Size;
-    }
-    case OP_FLOAT_TOGPR_ZS: {
-      const auto* Op = IROp->C<IROp_Float_ToGPR_ZS>();
-      return !FPCRModified && (IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit) &&
-             (Op->SrcElementSize == OpSize::i32Bit || Op->SrcElementSize == OpSize::i64Bit);
-    }
-    case OP_VECTOR_FTOF: {
-      const auto* Op = IROp->C<IROp_Vector_FToF>();
-      const uint16_t Conv = (IR::OpSizeToSize(IROp->ElementSize) << 8) | IR::OpSizeToSize(Op->SrcElementSize);
-      return !FPCRModified && IROp->Size != OpSize::i256Bit && (Conv == 0x0402 || Conv == 0x0804 || Conv == 0x0204 || Conv == 0x0408);
-    }
-    case OP_VFCVTL2:
-      return !FPCRModified && IROp->Size != OpSize::i256Bit && (IROp->ElementSize == OpSize::i32Bit || IROp->ElementSize == OpSize::i64Bit);
-    case OP_VFCVTN2:
-      return !FPCRModified && IROp->Size != OpSize::i256Bit && (IROp->ElementSize == OpSize::i16Bit || IROp->ElementSize == OpSize::i32Bit);
-    case OP_VECTOR_F64TOI32: return !FPCRModified && IROp->Size == OpSize::i128Bit;
     default: return false;
     }
   }
 
   uint32_t PureOpCost(IROps Op) {
     switch (Op) {
-    case OP_VFDIV:
-    case OP_VFDIVSCALARINSERT:
-    case OP_VFSQRT:
-    case OP_VFSQRTSCALARINSERT: return 6;
-    case OP_VFRSQRT:
-    case OP_VFRSQRTSCALARINSERT:
-    case OP_VFRECP:
-    case OP_VFRECPSCALARINSERT:
-    case OP_VFMLA:
-    case OP_VFMLS:
-    case OP_VFNMLA:
-    case OP_VFNMLS:
-    case OP_VFMLASCALARINSERT:
-    case OP_VFMLSSCALARINSERT:
-    case OP_VFNMLASCALARINSERT:
-    case OP_VFNMLSSCALARINSERT:
-    case OP_VFMLAELEMENT:
-    case OP_VFMLSELEMENT:
-    case OP_VFNMLAELEMENT:
-    case OP_VFNMLSELEMENT:
-    case OP_VECTOR_STOF:
-    case OP_FLOAT_FROMGPR_S:
-    case OP_VSTOFGPRINSERT:
-    case OP_VSTOFVECTORINSERT:
-    case OP_VECTOR_FTOZS:
-    case OP_FLOAT_TOGPR_ZS:
-    case OP_VECTOR_F64TOI32: return 3;
-    case OP_VFADD:
-    case OP_VFADDSCALARINSERT:
-    case OP_VFADDP:
-    case OP_VFADDV:
-    case OP_VFSUB:
-    case OP_VFSUBSCALARINSERT:
-    case OP_VFMUL:
-    case OP_VFMULSCALARINSERT:
-    case OP_VFMULELEMENT:
-    case OP_VFMAX:
-    case OP_VFMIN:
-    case OP_FLOAT_FTOF:
-    case OP_VECTOR_FTOF:
-    case OP_VFTOFSCALARINSERT:
-    case OP_VFCVTL2:
-    case OP_VFCVTN2:
-    case OP_VECTOR_FTOI:
-    case OP_VFTOISCALARINSERT:
-    case OP_VFCMPEQ:
-    case OP_VFCMPNEQ:
-    case OP_VFCMPLT:
-    case OP_VFCMPGT:
-    case OP_VFCMPLE:
-    case OP_VFCMPORD:
-    case OP_VFCMPUNO:
-    case OP_VFCMPSCALARINSERT:
     case OP_VLOADTWOGPRS:
     case OP_VMLA:
     case OP_VMLS:
@@ -1097,12 +889,11 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
   };
 
   // Step 1 helper: Scan all ops in a region for disqualifying clobbers, SRA/context writes,
-  // FPCR/rounding-mode mutations, pair allocations, and already-reserved registers from inner loops / shared diamonds.
+  // pair allocations, and already-reserved registers from inner loops / shared diamonds.
   auto ScanRegionState = [&](const fextl::vector<uint32_t>& Blocks, bool& OutDisqualified, bool& OutAllContextWritten,
-                             bool& OutFPCRModified, bool& OutHasPairAllocGPR, uint64_t& OutAlreadyReservedMask, uint32_t& OutMaxPinnedFPRs) {
+                             bool& OutHasPairAllocGPR, uint64_t& OutAlreadyReservedMask, uint32_t& OutMaxPinnedFPRs) {
     OutDisqualified = false;
     OutAllContextWritten = false;
-    OutFPCRModified = false;
     OutHasPairAllocGPR = false;
     OutAlreadyReservedMask = 0ULL;
     OutMaxPinnedFPRs = 0U;
@@ -1144,34 +935,17 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           const auto* Store = IROp->C<IROp_StoreContext>();
           const uint32_t Bytes = IR::OpSizeToSize(IROp->Size);
           WrittenContextRanges.push_back({Store->Offset, Store->Offset + Bytes});
-          if (OverlapsFPCRContext(Store->Offset, Bytes)) {
-            OutFPCRModified = true;
-          }
           break;
         }
         case OP_STORECONTEXTPAIR: {
           const auto* Store = IROp->C<IROp_StoreContextPair>();
           const uint32_t Bytes = IR::OpSizeToSize(IROp->Size) * 2;
           WrittenContextRanges.push_back({Store->Offset, Store->Offset + Bytes});
-          if (OverlapsFPCRContext(Store->Offset, Bytes)) {
-            OutFPCRModified = true;
-          }
           break;
         }
         case OP_STORECONTEXTINDEXED:
         case OP_CONTEXTCLEAR:
-        case OP_FORMCONTEXTADDRESS:
-          OutAllContextWritten = true;
-          OutFPCRModified = true;
-          break;
-        case OP_SETROUNDINGMODE:
-        case OP_PUSHROUNDINGMODE:
-        case OP_POPROUNDINGMODE: OutFPCRModified = true; break;
-        case OP_GUESTOPCODE:
-          if (IROp->C<IROp_GuestOpcode>()->RoundingInFCW) {
-            OutFPCRModified = true;
-          }
-          break;
+        case OP_FORMCONTEXTADDRESS: OutAllContextWritten = true; break;
         case OP_ALLOCATEGPR:
           if (IROp->C<IROp_AllocateGPR>()->ForPair) {
             OutHasPairAllocGPR = true;
@@ -1929,7 +1703,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     }
   };
 
-  auto TryInternNode = [&](OrderedNode* CodeNode, const IROp_Header* IROp, uint32_t OldSSACount, bool AllContextWritten, bool FPCRModified,
+  auto TryInternNode = [&](OrderedNode* CodeNode, const IROp_Header* IROp, uint32_t OldSSACount, bool AllContextWritten,
                            bool AllowPrePinned, const std::array<int32_t, 32>* LocalGPRVal, const std::array<int32_t, 32>* LocalFPRVal,
                            const std::array<OpSize, 32>* LocalFPRSize) -> int32_t {
     const IROps Op = IROp->Op;
@@ -2181,98 +1955,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       return -1;
     }
 
-    if (Op == OP_VBROADCASTFROMMEM && ROQuery != nullptr) {
-      const auto* BM = IROp->C<IROp_VBroadcastFromMem>();
-      const OpSize Size = IROp->Size;
-      const OpSize ElemSize = IROp->ElementSize;
-      const bool ValidSize = (Size == OpSize::i128Bit || Size == OpSize::i256Bit);
-      const bool ValidElem = (ElemSize == OpSize::i8Bit || ElemSize == OpSize::i16Bit || ElemSize == OpSize::i32Bit ||
-                              ElemSize == OpSize::i64Bit || ElemSize == OpSize::i128Bit);
-      if (ValidSize && ValidElem) {
-        const uint8_t ByteSize = static_cast<uint8_t>(IR::OpSizeToSize(ElemSize));
-        const int32_t Off = BM->Offset;
-        const bool ValidOffset =
-          (Off == 0) || (ElemSize == OpSize::i128Bit ?
-                           (Size == OpSize::i256Bit && (Off & 15) == 0 && Off >= -128 && Off <= 112) :
-                           (Off >= 0 && (Off % static_cast<int32_t>(ByteSize)) == 0 && Off <= 63 * static_cast<int32_t>(ByteSize)));
-        const int32_t C0 = ValidOffset ? InternArg(BM->Address, OldSSACount) : -1;
-        if (C0 >= 0) {
-          const uint8_t ChildDepth = ExprTable[C0].Depth;
-          uint64_t BaseAddr = 0;
-          uint64_t GuestAddr = 0;
-          bool SameImageSection = false;
-          if (ChildDepth + 1 <= MaxExprDepth && TryEvalConstAddr(TryEvalConstAddr, C0, BaseAddr) &&
-              AddSignedOffsetChecked(BaseAddr, static_cast<int64_t>(BM->Offset), GuestAddr) &&
-              QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
-            ExprEntry E {};
-            E.ExprKind = ExprEntry::Kind::ReadOnlyVBroadcastFromMem;
-            E.Op = OP_VBROADCASTFROMMEM;
-            E.Size = Size;
-            E.ElementSize = ElemSize;
-            E.Class = RegClass::FPR;
-            E.Imm0 = static_cast<uint64_t>(static_cast<int64_t>(BM->Offset));
-            E.Child0 = C0;
-            E.Depth = static_cast<uint8_t>(ChildDepth + 1);
-            E.ROGuestAddr = GuestAddr;
-            E.ROByteSize = ByteSize;
-            E.ROSameImageSection = SameImageSection;
-            E.Cost = 4U + ExprTable[C0].Cost;
-            E.StandaloneEligible = true;
-            return InternExpr(E);
-          }
-        }
-      }
-      return -1;
-    }
-
-    if (Op == OP_VLOADVECTOREXTEND && ROQuery != nullptr) {
-      const auto* LVE = IROp->C<IROp_VLoadVectorExtend>();
-      const OpSize Size = IROp->Size;
-      const OpSize SrcElem = IROp->ElementSize;
-      const OpSize DstElem = LVE->DstElementSize;
-      const bool ValidSize = (Size == OpSize::i128Bit || Size == OpSize::i256Bit);
-      const bool ValidSrc = (SrcElem == OpSize::i8Bit || SrcElem == OpSize::i16Bit || SrcElem == OpSize::i32Bit);
-      const bool ValidDst = (DstElem == OpSize::i16Bit || DstElem == OpSize::i32Bit || DstElem == OpSize::i64Bit);
-      if (ValidSize && ValidSrc && ValidDst && SrcElem < DstElem) {
-        const int32_t C0 = InternArg(LVE->Addr, OldSSACount);
-        const bool HasOffset = !LVE->Offset.IsInvalid();
-        const int32_t C1 = HasOffset ? InternArg(LVE->Offset, OldSSACount) : -1;
-        if (C0 >= 0 && (!HasOffset || C1 >= 0)) {
-          const uint8_t ChildDepth = std::max(ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0});
-          const uint8_t ByteSize = static_cast<uint8_t>((IR::OpSizeToSize(Size) / IR::OpSizeToSize(DstElem)) * IR::OpSizeToSize(SrcElem));
-          uint64_t GuestAddr = 0;
-          bool SameImageSection = false;
-          if (ChildDepth + 1 <= MaxExprDepth &&
-              TryEvalLoadGuestAddr(C0, C1, LVE->OffsetType, LVE->OffsetScale, ByteSize, Size == OpSize::i256Bit, GuestAddr) &&
-              QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
-            ExprEntry E {};
-            E.ExprKind = ExprEntry::Kind::ReadOnlyVLoadVectorExtend;
-            E.Op = OP_VLOADVECTOREXTEND;
-            E.Size = Size;
-            E.ElementSize = SrcElem;
-            E.Class = RegClass::FPR;
-            E.Aux0 = static_cast<uint8_t>(DstElem);
-            E.Aux1 = static_cast<uint8_t>(LVE->OffsetType);
-            E.Imm0 = LVE->OffsetScale;
-            E.Imm1 = LVE->Signed ? 1ULL : 0ULL;
-            E.Child0 = C0;
-            E.Child1 = C1;
-            E.Depth = static_cast<uint8_t>(ChildDepth + 1);
-            E.ROGuestAddr = GuestAddr;
-            E.ROByteSize = ByteSize;
-            E.ROSameImageSection = SameImageSection;
-            E.Cost = 4U + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U);
-            E.StandaloneEligible = true;
-            return InternExpr(E);
-          }
-        }
-      }
-      return -1;
-    }
-
-    if (IsPureHoistableOp(IROp, FPCRModified)) {
+    if (IsPureHoistableOp(IROp)) {
       const int NumArgs = IR::GetRAArgs(Op);
-      if (NumArgs < 1 || NumArgs > 4) {
+      if (NumArgs < 1 || NumArgs > 3) {
         return -1;
       }
       const int32_t C0 = InternArg(IROp->Args[0], OldSSACount);
@@ -2287,21 +1972,14 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         }
       }
       int32_t C2 = -1;
-      if (NumArgs >= 3) {
+      if (NumArgs == 3) {
         C2 = InternArg(IROp->Args[2], OldSSACount);
         if (C2 < 0) {
           return -1;
         }
       }
-      int32_t C3 = -1;
-      if (NumArgs == 4) {
-        C3 = InternArg(IROp->Args[3], OldSSACount);
-        if (C3 < 0) {
-          return -1;
-        }
-      }
-      const uint8_t ChildDepth = std::max({ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0},
-                                           C2 >= 0 ? ExprTable[C2].Depth : uint8_t {0}, C3 >= 0 ? ExprTable[C3].Depth : uint8_t {0}});
+      const uint8_t ChildDepth =
+        std::max({ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0}, C2 >= 0 ? ExprTable[C2].Depth : uint8_t {0}});
       if (ChildDepth + 1 > MaxExprDepth) {
         return -1;
       }
@@ -2320,10 +1998,8 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       E.Child0 = C0;
       E.Child1 = C1;
       E.Child2 = C2;
-      E.Child3 = C3;
       E.Depth = static_cast<uint8_t>(ChildDepth + 1);
-      E.Cost = PureOpCost(Op) + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U) + (C2 >= 0 ? ExprTable[C2].Cost : 0U) +
-               (C3 >= 0 ? ExprTable[C3].Cost : 0U);
+      E.Cost = PureOpCost(Op) + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U) + (C2 >= 0 ? ExprTable[C2].Cost : 0U);
       E.StandaloneEligible = true;
 
       switch (Op) {
@@ -2395,60 +2071,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       }
       case OP_VEXTR: E.Aux0 = IROp->C<IROp_VExtr>()->Index; break;
       case OP_VANDIMM: E.Imm0 = IROp->C<IROp_VAndImm>()->Immediate; break;
-      case OP_VFMULELEMENT: E.Aux0 = IROp->C<IROp_VFMulElement>()->Index; break;
-      case OP_VFMLAELEMENT: E.Aux0 = IROp->C<IROp_VFMLAElement>()->Index; break;
-      case OP_VFMLSELEMENT: E.Aux0 = IROp->C<IROp_VFMLSElement>()->Index; break;
-      case OP_VFNMLAELEMENT: E.Aux0 = IROp->C<IROp_VFNMLAElement>()->Index; break;
-      case OP_VFNMLSELEMENT: E.Aux0 = IROp->C<IROp_VFNMLSElement>()->Index; break;
-      case OP_VFADDSCALARINSERT: E.Aux0 = IROp->C<IROp_VFAddScalarInsert>()->ZeroUpperBits ? 1U : 0U; break;
-      case OP_VFSUBSCALARINSERT: E.Aux0 = IROp->C<IROp_VFSubScalarInsert>()->ZeroUpperBits ? 1U : 0U; break;
-      case OP_VFMULSCALARINSERT: E.Aux0 = IROp->C<IROp_VFMulScalarInsert>()->ZeroUpperBits ? 1U : 0U; break;
-      case OP_VFDIVSCALARINSERT: E.Aux0 = IROp->C<IROp_VFDivScalarInsert>()->ZeroUpperBits ? 1U : 0U; break;
-      case OP_VFSQRTSCALARINSERT: E.Aux0 = IROp->C<IROp_VFSqrtScalarInsert>()->ZeroUpperBits ? 1U : 0U; break;
-      case OP_VFRSQRTSCALARINSERT: E.Aux0 = IROp->C<IROp_VFRSqrtScalarInsert>()->ZeroUpperBits ? 1U : 0U; break;
-      case OP_VFRECPSCALARINSERT: E.Aux0 = IROp->C<IROp_VFRecpScalarInsert>()->ZeroUpperBits ? 1U : 0U; break;
-      case OP_VFTOFSCALARINSERT: {
-        const auto* FToF = IROp->C<IROp_VFToFScalarInsert>();
-        E.Aux0 = static_cast<uint8_t>(FToF->SrcElementSize);
-        E.Aux1 = FToF->ZeroUpperBits ? 1U : 0U;
-        break;
-      }
-      case OP_VSTOFGPRINSERT: {
-        const auto* SToF = IROp->C<IROp_VSToFGPRInsert>();
-        E.Aux0 = static_cast<uint8_t>(SToF->SrcElementSize);
-        E.Aux1 = SToF->ZeroUpperBits ? 1U : 0U;
-        break;
-      }
-      case OP_VSTOFVECTORINSERT: {
-        const auto* SToF = IROp->C<IROp_VSToFVectorInsert>();
-        E.Aux0 = static_cast<uint8_t>(SToF->SrcElementSize);
-        E.Aux1 = static_cast<uint8_t>(SToF->HasTwoElements);
-        E.Imm0 = SToF->ZeroUpperBits ? 1ULL : 0ULL;
-        break;
-      }
-      case OP_VFTOISCALARINSERT: {
-        const auto* FToI = IROp->C<IROp_VFToIScalarInsert>();
-        E.Aux0 = static_cast<uint8_t>(FToI->Round);
-        E.Aux1 = FToI->ZeroUpperBits ? 1U : 0U;
-        break;
-      }
-      case OP_VFCMPSCALARINSERT: {
-        const auto* FCmp = IROp->C<IROp_VFCMPScalarInsert>();
-        E.Aux0 = static_cast<uint8_t>(FCmp->Op);
-        E.Aux1 = FCmp->ZeroUpperBits ? 1U : 0U;
-        break;
-      }
-      case OP_FLOAT_FROMGPR_S: E.Aux0 = static_cast<uint8_t>(IROp->C<IROp_Float_FromGPR_S>()->SrcElementSize); break;
-      case OP_FLOAT_FTOF: E.Aux0 = static_cast<uint8_t>(IROp->C<IROp_Float_FToF>()->SrcElementSize); break;
-      case OP_FLOAT_TOGPR_ZS: E.Aux0 = static_cast<uint8_t>(IROp->C<IROp_Float_ToGPR_ZS>()->SrcElementSize); break;
-      case OP_VECTOR_FTOF: E.Aux0 = static_cast<uint8_t>(IROp->C<IROp_Vector_FToF>()->SrcElementSize); break;
-      case OP_VECTOR_FTOI: E.Aux0 = static_cast<uint8_t>(IROp->C<IROp_Vector_FToI>()->Round); break;
-      case OP_VECTOR_F64TOI32: {
-        const auto* F64 = IROp->C<IROp_Vector_F64ToI32>();
-        E.Aux0 = static_cast<uint8_t>(F64->Round);
-        E.Aux1 = F64->EnsureZeroUpperHalf ? 1U : 0U;
-        break;
-      }
       default: break;
       }
 
@@ -2461,7 +2083,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
   // Step 3 helper: Value-number invariant expressions in block B with intra-block SRA
   // StoreRegister -> LoadRegister value forwarding, and mark strictly shadowed
   // StoreRegister nodes overwritten later in the same block with no intervening faults.
-  auto ScanBlockExpressionsAndShadowedStores = [&](uint32_t B, uint32_t OldSSACount, bool AllContextWritten, bool FPCRModified) {
+  auto ScanBlockExpressionsAndShadowedStores = [&](uint32_t B, uint32_t OldSSACount, bool AllContextWritten) {
     std::array<int32_t, 32> LocalGPRVal;
     std::array<int32_t, 32> LocalFPRVal;
     std::array<OpSize, 32> LocalFPRSize;
@@ -2506,8 +2128,8 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         continue;
       }
 
-      const int32_t ExprIdx = TryInternNode(CodeNode, IROp, OldSSACount, AllContextWritten, FPCRModified, /*AllowPrePinned=*/false,
-                                            &LocalGPRVal, &LocalFPRVal, &LocalFPRSize);
+      const int32_t ExprIdx =
+        TryInternNode(CodeNode, IROp, OldSSACount, AllContextWritten, /*AllowPrePinned=*/false, &LocalGPRVal, &LocalFPRVal, &LocalFPRSize);
       if (ExprIdx >= 0) {
         NodeToExpr[NodeID] = ExprIdx;
         if (Op != OP_COPY && Op != OP_LOADREGISTER) {
@@ -2581,7 +2203,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     if (E.ExprKind == ExprEntry::Kind::SRALoad && E.Class == RegClass::FPR && E.Imm0 >= 8U) {
       return true;
     }
-    return Self(Self, E.Child0) || Self(Self, E.Child1) || Self(Self, E.Child2) || Self(Self, E.Child3);
+    return Self(Self, E.Child0) || Self(Self, E.Child1) || Self(Self, E.Child2);
   };
 
   bool CFGDirty = false;
@@ -2773,7 +2395,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       OrderedNode* C0 = (E.Child0 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child0)) : nullptr;
       OrderedNode* C1 = (E.Child1 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child1)) : nullptr;
       OrderedNode* C2 = (E.Child2 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child2)) : nullptr;
-      OrderedNode* C3 = (E.Child3 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child3)) : nullptr;
 
       OrderedNode* Result = nullptr;
       switch (E.ExprKind) {
@@ -2835,19 +2456,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         auto Pair = IREmit->_LoadMemSigned(E.Size, static_cast<OpSize>(E.Imm1), C0, C1 ? C1 : IREmit->Invalid(),
                                            static_cast<OpSize>(E.Aux0), static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
         Pair.first->Header.ElementSize = E.ElementSize;
-        Result = Pair.Node;
-        RecordEmittedROPages(E.ROGuestAddr, E.ROByteSize, E.ROSameImageSection);
-        break;
-      }
-      case ExprEntry::Kind::ReadOnlyVBroadcastFromMem: {
-        auto Pair = IREmit->_VBroadcastFromMem(E.Size, E.ElementSize, C0, static_cast<int16_t>(E.Imm0));
-        Result = Pair.Node;
-        RecordEmittedROPages(E.ROGuestAddr, E.ROByteSize, E.ROSameImageSection);
-        break;
-      }
-      case ExprEntry::Kind::ReadOnlyVLoadVectorExtend: {
-        auto Pair = IREmit->_VLoadVectorExtend(E.Size, E.ElementSize, static_cast<OpSize>(E.Aux0), E.Imm1 != 0, C0,
-                                               C1 ? C1 : IREmit->Invalid(), static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
         Result = Pair.Node;
         RecordEmittedROPages(E.ROGuestAddr, E.ROByteSize, E.ROSameImageSection);
         break;
@@ -2985,72 +2593,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         case OP_VTBL1: Result = IREmit->_VTBL1(E.Size, C0, C1).Node; break;
         case OP_VTBL2: Result = IREmit->_VTBL2(E.Size, C0, C1, C2).Node; break;
         case OP_VTBX1: Result = IREmit->_VTBX1(E.Size, C0, C1, C2).Node; break;
-        case OP_VFABS: Result = IREmit->_VFAbs(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VFNEG: Result = IREmit->_VFNeg(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VFADD: Result = IREmit->_VFAdd(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFADDP: Result = IREmit->_VFAddP(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFADDV: Result = IREmit->_VFAddV(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VFSUB: Result = IREmit->_VFSub(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFMUL: Result = IREmit->_VFMul(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFMULELEMENT: Result = IREmit->_VFMulElement(E.ElementSize, C0, C1, E.Aux0).Node; break;
-        case OP_VFDIV: Result = IREmit->_VFDiv(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFSQRT: Result = IREmit->_VFSqrt(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VFRSQRT: Result = IREmit->_VFRSqrt(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VFRECP: Result = IREmit->_VFRecp(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VFMAX: Result = IREmit->_VFMax(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFMIN: Result = IREmit->_VFMin(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFMLA: Result = IREmit->_VFMLA(E.Size, E.ElementSize, C0, C1, C2).Node; break;
-        case OP_VFMLS: Result = IREmit->_VFMLS(E.Size, E.ElementSize, C0, C1, C2).Node; break;
-        case OP_VFNMLA: Result = IREmit->_VFNMLA(E.Size, E.ElementSize, C0, C1, C2).Node; break;
-        case OP_VFNMLS: Result = IREmit->_VFNMLS(E.Size, E.ElementSize, C0, C1, C2).Node; break;
-        case OP_VFMLAELEMENT: Result = IREmit->_VFMLAElement(E.ElementSize, C0, C1, C2, E.Aux0).Node; break;
-        case OP_VFMLSELEMENT: Result = IREmit->_VFMLSElement(E.ElementSize, C0, C1, C2, E.Aux0).Node; break;
-        case OP_VFNMLAELEMENT: Result = IREmit->_VFNMLAElement(E.ElementSize, C0, C1, C2, E.Aux0).Node; break;
-        case OP_VFNMLSELEMENT: Result = IREmit->_VFNMLSElement(E.ElementSize, C0, C1, C2, E.Aux0).Node; break;
-        case OP_VFADDSCALARINSERT: Result = IREmit->_VFAddScalarInsert(E.Size, E.ElementSize, C0, C1, E.Aux0 != 0).Node; break;
-        case OP_VFSUBSCALARINSERT: Result = IREmit->_VFSubScalarInsert(E.Size, E.ElementSize, C0, C1, E.Aux0 != 0).Node; break;
-        case OP_VFMULSCALARINSERT: Result = IREmit->_VFMulScalarInsert(E.Size, E.ElementSize, C0, C1, E.Aux0 != 0).Node; break;
-        case OP_VFDIVSCALARINSERT: Result = IREmit->_VFDivScalarInsert(E.Size, E.ElementSize, C0, C1, E.Aux0 != 0).Node; break;
-        case OP_VFSQRTSCALARINSERT: Result = IREmit->_VFSqrtScalarInsert(E.Size, E.ElementSize, C0, C1, E.Aux0 != 0).Node; break;
-        case OP_VFRSQRTSCALARINSERT: Result = IREmit->_VFRSqrtScalarInsert(E.Size, E.ElementSize, C0, C1, E.Aux0 != 0).Node; break;
-        case OP_VFRECPSCALARINSERT: Result = IREmit->_VFRecpScalarInsert(E.Size, E.ElementSize, C0, C1, E.Aux0 != 0).Node; break;
-        case OP_VFMLASCALARINSERT: Result = IREmit->_VFMLAScalarInsert(E.Size, E.ElementSize, C0, C1, C2, C3).Node; break;
-        case OP_VFMLSSCALARINSERT: Result = IREmit->_VFMLSScalarInsert(E.Size, E.ElementSize, C0, C1, C2, C3).Node; break;
-        case OP_VFNMLASCALARINSERT: Result = IREmit->_VFNMLAScalarInsert(E.Size, E.ElementSize, C0, C1, C2, C3).Node; break;
-        case OP_VFNMLSSCALARINSERT: Result = IREmit->_VFNMLSScalarInsert(E.Size, E.ElementSize, C0, C1, C2, C3).Node; break;
-        case OP_VFCMPEQ: Result = IREmit->_VFCMPEQ(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFCMPNEQ: Result = IREmit->_VFCMPNEQ(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFCMPLT: Result = IREmit->_VFCMPLT(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFCMPGT: Result = IREmit->_VFCMPGT(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFCMPLE: Result = IREmit->_VFCMPLE(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFCMPORD: Result = IREmit->_VFCMPORD(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFCMPUNO: Result = IREmit->_VFCMPUNO(E.Size, E.ElementSize, C0, C1).Node; break;
-        case OP_VFCMPSCALARINSERT:
-          Result = IREmit->_VFCMPScalarInsert(E.Size, E.ElementSize, C0, C1, static_cast<FloatCompareOp>(E.Aux0), E.Aux1 != 0).Node;
-          break;
-        case OP_FLOAT_FROMGPR_S: Result = IREmit->_Float_FromGPR_S(E.Size, static_cast<OpSize>(E.Aux0), C0).Node; break;
-        case OP_FLOAT_FTOF: Result = IREmit->_Float_FToF(E.Size, static_cast<OpSize>(E.Aux0), C0).Node; break;
-        case OP_FLOAT_TOGPR_ZS: Result = IREmit->_Float_ToGPR_ZS(E.Size, static_cast<OpSize>(E.Aux0), C0).Node; break;
-        case OP_VECTOR_STOF: Result = IREmit->_Vector_SToF(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VECTOR_FTOZS: Result = IREmit->_Vector_FToZS(E.Size, E.ElementSize, C0).Node; break;
-        case OP_VECTOR_FTOF: Result = IREmit->_Vector_FToF(E.Size, E.ElementSize, C0, static_cast<OpSize>(E.Aux0)).Node; break;
-        case OP_VECTOR_FTOI: Result = IREmit->_Vector_FToI(E.Size, E.ElementSize, C0, static_cast<RoundMode>(E.Aux0)).Node; break;
-        case OP_VECTOR_F64TOI32: Result = IREmit->_Vector_F64ToI32(E.Size, C0, static_cast<RoundMode>(E.Aux0), E.Aux1 != 0).Node; break;
-        case OP_VFTOFSCALARINSERT:
-          Result = IREmit->_VFToFScalarInsert(E.Size, E.ElementSize, static_cast<OpSize>(E.Aux0), C0, C1, E.Aux1 != 0).Node;
-          break;
-        case OP_VSTOFGPRINSERT:
-          Result = IREmit->_VSToFGPRInsert(E.Size, E.ElementSize, static_cast<OpSize>(E.Aux0), C0, C1, E.Aux1 != 0).Node;
-          break;
-        case OP_VSTOFVECTORINSERT:
-          Result =
-            IREmit->_VSToFVectorInsert(E.Size, E.ElementSize, static_cast<OpSize>(E.Aux0), C0, C1, static_cast<int8_t>(E.Aux1), E.Imm0 != 0).Node;
-          break;
-        case OP_VFTOISCALARINSERT:
-          Result = IREmit->_VFToIScalarInsert(E.Size, E.ElementSize, C0, C1, static_cast<RoundMode>(E.Aux0), E.Aux1 != 0).Node;
-          break;
-        case OP_VFCVTL2: Result = IREmit->_VFCVTL2(E.Size, E.ElementSize >> 1, C0).Node; break;
-        case OP_VFCVTN2: Result = IREmit->_VFCVTN2(E.Size, E.ElementSize << 1, C0, C1).Node; break;
         default: LOGMAN_MSG_A_FMT("Unhandled pure LICM op {}", IR::GetName(E.Op)); break;
         }
         break;
@@ -3415,11 +2957,10 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
       bool Disqualified = false;
       bool AllContextWritten = false;
-      bool FPCRModified = false;
       bool HasPairAllocGPR = false;
       uint64_t AlreadyReservedMask = 0ULL;
       uint32_t MaxRegionPinnedFPRs = 0U;
-      ScanRegionState(LoopBlocks, Disqualified, AllContextWritten, FPCRModified, HasPairAllocGPR, AlreadyReservedMask, MaxRegionPinnedFPRs);
+      ScanRegionState(LoopBlocks, Disqualified, AllContextWritten, HasPairAllocGPR, AlreadyReservedMask, MaxRegionPinnedFPRs);
       if (Disqualified) {
         continue;
       }
@@ -3454,7 +2995,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         if (B == G) {
           continue;
         }
-        ScanBlockExpressionsAndShadowedStores(B, OldSSACount, AllContextWritten, FPCRModified);
+        ScanBlockExpressionsAndShadowedStores(B, OldSSACount, AllContextWritten);
       }
       if (ExprTable.empty()) {
         continue;
@@ -3616,7 +3157,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
                 if (P.Admitted || P.Class != E.Class) {
                   continue;
                 }
-                if (P.Child0 == ChildIdx || P.Child1 == ChildIdx || P.Child2 == ChildIdx || P.Child3 == ChildIdx) {
+                if (P.Child0 == ChildIdx || P.Child1 == ChildIdx || P.Child2 == ChildIdx) {
                   ++SharedParents;
                   if (P.HeaderUses > 0) {
                     ++SharedHeaderParents;
@@ -3644,15 +3185,12 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
               CheckSharedChild(P.Child0);
               CheckSharedChild(P.Child1);
               CheckSharedChild(P.Child2);
-              CheckSharedChild(P.Child3);
             }
             if (BestSharedChild >= 0) {
               const uint32_t EWeightedUses = E.HeaderUses * 2U + E.BodyUses;
-              const bool IsROLoad = E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMem || E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMemSigned ||
-                                    E.ExprKind == ExprEntry::Kind::ReadOnlyVBroadcastFromMem ||
-                                    E.ExprKind == ExprEntry::Kind::ReadOnlyVLoadVectorExtend;
-              const uint32_t EOwnInsts =
-                IsROLoad ? 1U : (E.Cost > ExprTable[BestSharedChild].Cost ? (E.Cost - ExprTable[BestSharedChild].Cost) : 1U);
+              const uint32_t EOwnInsts = (E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMem || E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMemSigned) ?
+                                           1U :
+                                           (E.Cost > ExprTable[BestSharedChild].Cost ? (E.Cost - ExprTable[BestSharedChild].Cost) : 1U);
               if (BestSharedBenefit >= EOwnInsts * EWeightedUses) {
                 auto& C = ExprTable[BestSharedChild];
                 const PhysicalRegister Reg = AllocTopReg(C.Class);
@@ -3703,7 +3241,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         ExposeChild(E.Child0);
         ExposeChild(E.Child1);
         ExposeChild(E.Child2);
-        ExposeChild(E.Child3);
       }
       if (ExposedChild) {
         AdmitSharedRound();
@@ -3768,14 +3305,13 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     View = IREmit->ViewIR();
     const uint32_t OldSSACount = static_cast<uint32_t>(View.GetSSACount());
 
-    // Step 1: Scan loop blocks for clobbers, SRA/context writes, FPCR mutations, pair allocs, and reserved regs.
+    // Step 1: Scan loop blocks for clobbers, SRA/context writes, pair allocs, and reserved regs.
     bool Disqualified = false;
     bool AllContextWritten = false;
-    bool FPCRModified = false;
     bool HasPairAllocGPR = false;
     uint64_t AlreadyReservedMask = 0ULL;
     uint32_t MaxLoopPinnedFPRs = 0U;
-    ScanRegionState(LoopBlocks, Disqualified, AllContextWritten, FPCRModified, HasPairAllocGPR, AlreadyReservedMask, MaxLoopPinnedFPRs);
+    ScanRegionState(LoopBlocks, Disqualified, AllContextWritten, HasPairAllocGPR, AlreadyReservedMask, MaxLoopPinnedFPRs);
     if (Disqualified) {
       continue;
     }
@@ -3813,7 +3349,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     ShadowedStoreMark.assign(OldSSACount, 0);
 
     for (uint32_t B : LoopBlocks) {
-      ScanBlockExpressionsAndShadowedStores(B, OldSSACount, AllContextWritten, FPCRModified);
+      ScanBlockExpressionsAndShadowedStores(B, OldSSACount, AllContextWritten);
     }
 
     // Step 3.5: Nested-loop outer-hoist promotion.
@@ -3888,7 +3424,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           }
 
           const int32_t ExprIdx =
-            TryInternNode(CodeNode, IROp, OldSSACount, AllContextWritten, FPCRModified, /*AllowPrePinned=*/true, nullptr, nullptr, nullptr);
+            TryInternNode(CodeNode, IROp, OldSSACount, AllContextWritten, /*AllowPrePinned=*/true, nullptr, nullptr, nullptr);
           if (ExprIdx < 0) {
             continue;
           }
@@ -4065,7 +3601,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
               if (P.Admitted || P.Class != E.Class) {
                 continue;
               }
-              if (P.Child0 == ChildIdx || P.Child1 == ChildIdx || P.Child2 == ChildIdx || P.Child3 == ChildIdx) {
+              if (P.Child0 == ChildIdx || P.Child1 == ChildIdx || P.Child2 == ChildIdx) {
                 ++SharedParents;
                 if (P.HeaderUses > 0) {
                   ++SharedHeaderParents;
@@ -4093,15 +3629,12 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
             CheckSharedChild(P.Child0);
             CheckSharedChild(P.Child1);
             CheckSharedChild(P.Child2);
-            CheckSharedChild(P.Child3);
           }
           if (BestSharedChild >= 0) {
             const uint32_t EWeightedUses = E.HeaderUses * 2U + E.BodyUses;
-            const bool IsROLoad = E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMem || E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMemSigned ||
-                                  E.ExprKind == ExprEntry::Kind::ReadOnlyVBroadcastFromMem ||
-                                  E.ExprKind == ExprEntry::Kind::ReadOnlyVLoadVectorExtend;
-            const uint32_t EOwnInsts =
-              IsROLoad ? 1U : (E.Cost > ExprTable[BestSharedChild].Cost ? (E.Cost - ExprTable[BestSharedChild].Cost) : 1U);
+            const uint32_t EOwnInsts = (E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMem || E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMemSigned) ?
+                                         1U :
+                                         (E.Cost > ExprTable[BestSharedChild].Cost ? (E.Cost - ExprTable[BestSharedChild].Cost) : 1U);
             if (BestSharedBenefit >= EOwnInsts * EWeightedUses) {
               auto& C = ExprTable[BestSharedChild];
               const PhysicalRegister Reg = AllocTopReg(C.Class);
@@ -4152,7 +3685,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       ExposeChild(E.Child0);
       ExposeChild(E.Child1);
       ExposeChild(E.Child2);
-      ExposeChild(E.Child3);
     }
     if (ExposedChild) {
       AdmitFrontierRound();
