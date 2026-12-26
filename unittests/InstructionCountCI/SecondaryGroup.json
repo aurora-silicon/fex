@@ -1557,7 +1557,7 @@
       ]
     },
     "fxrstor [rax]": {
-      "ExpectedInstructionCount": 109,
+      "ExpectedInstructionCount": 108,
       "Comment": "GROUP15 0x0F 0xAE /1",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -1633,8 +1633,7 @@
         "ldp q10, q11, [x4, #288]",
         "ldp q12, q13, [x4, #320]",
         "ldp q14, q15, [x4, #352]",
-        "str q2, [sp]",
-        "str q3, [sp, #16]",
+        "stp q2, q3, [sp]",
         "ldp q2, q3, [x4, #384]",
         "ldr w20, [x4, #24]",
         "and w20, w20, #0xffff",
@@ -1847,7 +1846,7 @@
       ]
     },
     "xrstor [rax]": {
-      "ExpectedInstructionCount": 179,
+      "ExpectedInstructionCount": 177,
       "Comment": "GROUP15 0x0F 0xAE /5",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -1993,7 +1992,7 @@
         "stp q2, q2, [x28, #256]",
         "stp q2, q2, [x28, #224]",
         "stp q2, q2, [x28, #192]",
-        "b #+0x54",
+        "b #+0x4c",
         "ldp q2, q3, [x4, #576]",
         "ldp q4, q5, [x4, #608]",
         "ldp q6, q7, [x4, #640]",
@@ -2001,8 +2000,7 @@
         "ldp q10, q11, [x4, #704]",
         "ldp q12, q13, [x4, #736]",
         "ldp q14, q15, [x4, #768]",
-        "str q2, [sp]",
-        "str q3, [sp, #16]",
+        "stp q2, q3, [sp]",
         "ldp q2, q3, [x4, #800]",
         "stp q2, q3, [x28, #416]",
         "stp q14, q15, [x28, #384]",
@@ -2011,8 +2009,7 @@
         "stp q8, q9, [x28, #288]",
         "stp q6, q7, [x28, #256]",
         "stp q4, q5, [x28, #224]",
-        "ldr q2, [sp]",
-        "ldr q3, [sp, #16]",
+        "ldp q2, q3, [sp]",
         "stp q2, q3, [x28, #192]",
         "ldr x20, [x4, #512]",
         "ubfx x20, x20, #1, #2",

@@ -148,6 +148,14 @@ TEST_CASE("RegisterAllocationPass - Spill slots are partitioned by RegClass and 
         auto [It, Inserted] = SlotType.emplace(Op->Slot, Key);
         REQUIRE((Inserted || It->second == Key));
         ++SpillCount;
+      } else if (IROp->Op == FEXCore::IR::OP_SPILLREGISTERPAIR) {
+        const auto* Op = IROp->C<FEXCore::IR::IROp_SpillRegisterPair>();
+        const auto Key = std::make_pair(Op->Class, IROp->Size);
+        for (uint32_t Off = 0; Off < 2; ++Off) {
+          auto [It, Inserted] = SlotType.emplace(Op->Slot + Off, Key);
+          REQUIRE((Inserted || It->second == Key));
+        }
+        SpillCount += 2;
       } else if (IROp->Op == FEXCore::IR::OP_FILLREGISTER) {
         const auto* Op = IROp->C<FEXCore::IR::IROp_FillRegister>();
         const auto Key = std::make_pair(Op->Class, IROp->Size);
@@ -155,6 +163,15 @@ TEST_CASE("RegisterAllocationPass - Spill slots are partitioned by RegClass and 
         REQUIRE(It != SlotType.end());
         REQUIRE(It->second == Key);
         ++FillCount;
+      } else if (IROp->Op == FEXCore::IR::OP_FILLREGISTERPAIR) {
+        const auto* Op = IROp->C<FEXCore::IR::IROp_FillRegisterPair>();
+        const auto Key = std::make_pair(Op->Class, IROp->Size);
+        for (uint32_t Off = 0; Off < 2; ++Off) {
+          auto It = SlotType.find(Op->Slot + Off);
+          REQUIRE(It != SlotType.end());
+          REQUIRE(It->second == Key);
+        }
+        FillCount += 2;
       }
     }
   }
@@ -302,40 +319,76 @@ TEST_CASE("RegisterAllocationPass - NAMED_VECTOR_ZERO rematerializes with zero s
   REQUIRE(ZeroConstOps == 3);
 }
 
-TEST_CASE("RegisterAllocationPass - Memory-loaded named vector constants still spill instead of rematerializing") {
-  RAHarness H;
+TEST_CASE("RegisterAllocationPass - Direct-STATE 128-bit named vector constants rematerialize while 256-bit still spills") {
+  SECTION("128-bit NAMED_VECTOR_X87_ONE rematerializes directly from STATE with zero spill slots") {
+    RAHarness H;
 
-  // NAMED_VECTOR_X87_ONE is loaded from the literal table in memory and must NOT be rematerialized.
-  auto TableVec = H.Emit._LoadNamedVectorConstant(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_X87_ONE);
-  auto V1 = H.Emit._LoadContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, 0x2000);
-  auto V2 = H.Emit._LoadContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, 0x2020);
-  H.Emit._StoreContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, V1, 0x3000);
-  H.Emit._StoreContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, V2, 0x3020);
-  H.Emit._StoreContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, TableVec, 0x3040);
+    auto TableVec = H.Emit._LoadNamedVectorConstant(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_X87_ONE);
+    auto V1 = H.Emit._LoadContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, 0x2000);
+    auto V2 = H.Emit._LoadContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, 0x2020);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, V1, 0x3000);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, V2, 0x3020);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::RegClass::FPR, TableVec, 0x3040);
 
-  H.RunRA(2, 2);
+    H.RunRA(2, 2);
 
-  auto IR = H.Emit.ViewIR();
-  REQUIRE(IR.GetHeader()->SpillSlots == 1);
+    auto IR = H.Emit.ViewIR();
+    REQUIRE(IR.GetHeader()->SpillSlots == 0);
 
-  size_t SpillOps = 0;
-  size_t FillOps = 0;
-  size_t TableConstOps = 0;
-  for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
-    for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
-      if (IROp->Op == FEXCore::IR::OP_SPILLREGISTER) {
-        ++SpillOps;
-      } else if (IROp->Op == FEXCore::IR::OP_FILLREGISTER) {
-        ++FillOps;
-      } else if (IROp->Op == FEXCore::IR::OP_LOADNAMEDVECTORCONSTANT) {
-        ++TableConstOps;
+    size_t SpillOps = 0;
+    size_t FillOps = 0;
+    size_t TableConstOps = 0;
+    for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+      for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+        if (IROp->Op == FEXCore::IR::OP_SPILLREGISTER || IROp->Op == FEXCore::IR::OP_SPILLREGISTERPAIR) {
+          ++SpillOps;
+        } else if (IROp->Op == FEXCore::IR::OP_FILLREGISTER || IROp->Op == FEXCore::IR::OP_FILLREGISTERPAIR) {
+          ++FillOps;
+        } else if (IROp->Op == FEXCore::IR::OP_LOADNAMEDVECTORCONSTANT) {
+          ++TableConstOps;
+        }
       }
     }
+
+    REQUIRE(SpillOps == 0);
+    REQUIRE(FillOps == 0);
+    REQUIRE(TableConstOps == 2);
   }
 
-  REQUIRE(SpillOps == 1);
-  REQUIRE(FillOps == 1);
-  REQUIRE(TableConstOps == 1);
+  SECTION("256-bit NAMED_VECTOR_X87_ONE still spills instead of rematerializing") {
+    RAHarness H;
+
+    auto TableVec = H.Emit._LoadNamedVectorConstant(FEXCore::IR::OpSize::i256Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_X87_ONE);
+    auto V1 = H.Emit._LoadContext(FEXCore::IR::OpSize::i256Bit, FEXCore::IR::RegClass::FPR, 0x2000);
+    auto V2 = H.Emit._LoadContext(FEXCore::IR::OpSize::i256Bit, FEXCore::IR::RegClass::FPR, 0x2020);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i256Bit, FEXCore::IR::RegClass::FPR, V1, 0x3000);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i256Bit, FEXCore::IR::RegClass::FPR, V2, 0x3020);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i256Bit, FEXCore::IR::RegClass::FPR, TableVec, 0x3040);
+
+    H.RunRA(2, 2);
+
+    auto IR = H.Emit.ViewIR();
+    REQUIRE(IR.GetHeader()->SpillSlots == 1);
+
+    size_t SpillOps = 0;
+    size_t FillOps = 0;
+    size_t TableConstOps = 0;
+    for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+      for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+        if (IROp->Op == FEXCore::IR::OP_SPILLREGISTER) {
+          ++SpillOps;
+        } else if (IROp->Op == FEXCore::IR::OP_FILLREGISTER) {
+          ++FillOps;
+        } else if (IROp->Op == FEXCore::IR::OP_LOADNAMEDVECTORCONSTANT) {
+          ++TableConstOps;
+        }
+      }
+    }
+
+    REQUIRE(SpillOps == 1);
+    REQUIRE(FillOps == 1);
+    REQUIRE(TableConstOps == 1);
+  }
 }
 
 TEST_CASE("RegisterAllocationPass - EntrypointOffset and invariant fs_cached/gs_cached rematerialize with zero spill slots") {

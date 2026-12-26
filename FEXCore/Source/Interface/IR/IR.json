@@ -524,6 +524,19 @@
         ]
       },
 
+      "SpillRegisterPair OpSize:#Size, SSA:$Value1, SSA:$Value2, u32:$Slot, RegisterClass:$Class": {
+        "HasSideEffects": true,
+        "DestSize": "Size",
+        "Desc": ["Spills a pair of SSA values to contiguous spill slots (Slot and Slot + 1)",
+                 "!Don't use this op. It is for RA to handle spilling and filling!"
+                ],
+        "EmitValidation": [
+          "WalkFindRegClass($Value1) == $Class",
+          "WalkFindRegClass($Value2) == $Class",
+          "$Class == RegClass::FPR && #Size == IR::OpSize::i128Bit"
+        ]
+      },
+
       "SSA = FillRegister OpSize:#Size, OpSize:#ElementSize, u32:$Slot, RegisterClass:$Class": {
         "Desc": ["Fills a register from a spill slot",
                  "Spill slots are register allocated and has live ranges calculated to handle slot calculation",
@@ -531,6 +544,17 @@
                 ],
         "DestSize": "Size",
         "ElementSize": "ElementSize"
+      },
+
+      "SSA:$Value1, SSA:$Value2 = FillRegisterPair OpSize:#Size, u32:$Slot, RegisterClass:$Class": {
+        "HasSideEffects": true,
+        "DestSize": "Size",
+        "Desc": ["Fills a pair of registers from contiguous spill slots (Slot and Slot + 1)",
+                 "!Don't use this op. It is for RA to handle spilling and filling!"
+                ],
+        "EmitValidation": [
+          "$Class == RegClass::FPR && #Size == IR::OpSize::i128Bit"
+        ]
       },
 
       "GPR = LoadNZCV": {
