@@ -491,7 +491,7 @@ TEST_CASE("ReadOnlyLICM - 64-bit storing FP loop hoists .rdata, memoizes page, t
   CHECK_FALSE(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages.contains(Env.SyscallHandler.DataPage0));
   const auto RWStats = MeasureLoopBody(Env.Capture.Lines);
 #ifdef VIXL_DISASSEMBLER
-  REQUIRE(RWStats.LoopLoads == 5); // 1 array load + 4 .rdata loads
+  REQUIRE(RWStats.LoopLoads == 10); // 2x unrolled: 2 * (1 array load + 4 .rdata loads)
 #endif
 #ifdef VIXL_SIMULATOR
   const auto RWSim = Env.RunGuest(0, Env.WorkAddr(0), Env.WorkAddr(256), Count);
@@ -519,7 +519,7 @@ TEST_CASE("ReadOnlyLICM - 64-bit storing FP loop hoists .rdata, memoizes page, t
 #ifdef VIXL_DISASSEMBLER
   INFO("RW loop body: " << RWStats.LoopInsns << " insns, " << RWStats.LoopLoads << " loads; RO loop body: " << ROStats.LoopInsns
                         << " insns, " << ROStats.LoopLoads << " loads");
-  REQUIRE(ROStats.LoopLoads == 1); // Only the array element load remains!
+  REQUIRE(ROStats.LoopLoads == 2); // 2x unrolled: only the 2 array element loads remain!
   REQUIRE(ROStats.LoopInsns + 4 <= RWStats.LoopInsns);
 #endif
 #ifdef VIXL_SIMULATOR
