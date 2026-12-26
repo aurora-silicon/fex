@@ -1,33 +1,66 @@
 name: Setup Build Environment
-description: Setup RootFS and build environment
+description: Install the toolchain, check out the submodules and restore the compiler cache
 
 inputs:
-  setup-rootfs:
-    description: 'Whether or not to set up the rootfs'
-    default: true
+  cache:
+    description: 'Name of the compiler cache. Each build configuration needs its own.'
+    required: true
+
+outputs:
+  cache-key:
+    description: 'Key to save the compiler cache under'
+    value: ${{ steps.toolchain.outputs.key }}
 
 runs:
   using: composite
   steps:
-    - name: Set rootfs paths
-      if: ${{ inputs.setup-rootfs == 'true' }}
+    - id: toolchain
+      name: Install the toolchain
       shell: bash
+      env:
+        CACHE: ${{ inputs.cache }}
+        # The -cross packages carry the x86 headers and libraries for the guest side.
+        PACKAGES: >-
+          ccache clang cmake libclang-dev libssl-dev lld llvm-dev nasm ninja-build pkg-config python3-clang
+          libgcc-13-dev-amd64-cross libstdc++-13-dev-amd64-cross libgcc-13-dev-i386-cross libstdc++-13-dev-i386-cross
+          libasound2-dev libdrm-dev libegl-dev libgl-dev libglx-dev libwayland-dev libx11-xcb-dev libxcb-dri2-0-dev
+          libxcb-dri3-dev libxcb-glx0-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev
+          libxcb-xfixes0-dev libxrandr-dev libxshmfence-dev
       run: |
-        echo "FEX_ROOTFS_MOUNT=/mnt/AutoNFS/rootfs/" >> $GITHUB_ENV
-        echo "FEX_ROOTFS_PATH=$HOME/Rootfs/" >> $GITHUB_ENV
-        echo "FEX_ROOTFS=$HOME/Rootfs/" >> $GITHUB_ENV
+        read -ra packages <<< "$PACKAGES"
+        sudo apt-get update -q
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends "${packages[@]}"
+        # ccache hashes the clang program, but not the LLVM libraries it loads. So the package version is part of the key.
+        compiler=$(dpkg-query -W -f='${Version}' "$(dpkg-query -S "$(realpath /usr/bin/clang)" | cut -d: -f1)")
+        prefix="ccache-$CACHE-v1-$RUNNER_ARCH-clang-${compiler//[^0-9A-Za-z.~+-]/_}-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-    - name: Update RootFS cache
-      if: ${{ inputs.setup-rootfs == 'true' }}
+    - name: Configure ccache
       shell: bash
-      run: python3 Scripts/CI_FetchRootFS.py
+      # CMake reads the launchers from the environment, so the x86 projects inside the build are cached too. The builds
+      # turn ENABLE_CCACHE off: it puts sloppiness on ccache's command line, which overrides CCACHE_SLOPPINESS.
+      run: |
+        cat >> "$GITHUB_ENV" <<EOF
+        CMAKE_C_COMPILER_LAUNCHER=ccache
+        CMAKE_CXX_COMPILER_LAUNCHER=ccache
+        CCACHE_DIR=$RUNNER_TEMP/ccache
+        CCACHE_BASEDIR=$GITHUB_WORKSPACE
+        CCACHE_NOHASHDIR=1
+        CCACHE_COMPILERCHECK=content
+        CCACHE_SLOPPINESS=time_macros,file_macro,locale,pch_defines,include_file_ctime,include_file_mtime
+        CCACHE_MAXSIZE=1G
+        EOF
+
+    # Only main saves the compiler cache; pull requests start from main's newest.
+    - name: Restore the compiler cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ${{ steps.toolchain.outputs.key }}
+        restore-keys: ${{ steps.toolchain.outputs.prefix }}
 
     - name: Checkout Submodules
       shell: bash
-      run: |
-        git submodule sync --recursive
-        git submodule update --init --depth 1
-
-    - name: Clean Build Environment
-      shell: bash
-      run: rm -Rf build
+      # The gVisor test programs are 700 MB, and no job runs them.
+      run: git -c submodule.External/fex-gvisor-tests-bins.update=none submodule update --init --depth 1 --jobs 8

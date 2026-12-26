@@ -1,9 +1,7 @@
 name: GLIBC fault test
 # This workflow file is the same as the `Build + Test` with some key differences
-# - Runs on any x86 and ARM64 runner
 # - Disables the glibc jemalloc compile option
 # - Enables the glibc allocator fault option
-# - Disables gvisor tests to reduce stress on CI machines (tmp/shm tests overwhelm them)
 # - Disables thunk tests since they are incompatible with glibc fault allocator
 # - Disables ARMEmitter tests (We don't want to fault test vixl's disassembler)
 
@@ -14,6 +12,15 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push replaces a pull request's run. On main, a waiting run gives way to a newer one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
@@ -24,31 +31,27 @@ env:
 
 jobs:
   glibc_fault_test:
-    runs-on: ${{ matrix.arch }}
-    strategy:
-      matrix:
-        arch: [[self-hosted, ARM64]]
-      fail-fast: false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
 
     steps:
     - uses: actions/checkout@v7
       with:
-        fetch-depth: '0'
-        fetch-tags: 'true'
-
-    - name: Set runner info
-      run: |
-        echo "runner_label=${{ matrix.arch[1] }}" >> $GITHUB_ENV
-        echo "runner_name=$(hostname)" >> $GITHUB_ENV
+        persist-credentials: false
 
     - name: Setup Build Environment
+      id: setup
       uses: ./.github/workflows/setup-env
+      with:
+        cache: glibc-fault
 
+    # Runners differ in CPU, and the version changes with every commit. Fix both, so that compiles can be reused.
     - name: Configure CMake
       run: |
-        cmake -S . -B build -DCMAKE_BUILD_TYPE=$BUILD_TYPE -G Ninja -DENABLE_LTO=False \
-          -DENABLE_ASSERTIONS=True -DENABLE_X86_HOST_DEBUG=True -DBUILD_FEX_LINUX_TESTS=True \
+        cmake -S . -B build -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -G Ninja -DENABLE_LTO=False -DENABLE_ASSERTIONS=True \
           -DENABLE_GLIBC_ALLOCATOR_HOOK_FAULT=True -DENABLE_JEMALLOC_GLIBC_ALLOC=False \
+          -DBUILD_FEX_LINUX_TESTS=True -DBUILD_FEXCONFIG=False -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+          -DENABLE_CCACHE=False -DTUNE_CPU=none -DOVERRIDE_VERSION=FEX -DOVERRIDE_HASH=0 \
           -DCMAKE_INSTALL_PREFIX="$PWD"/build/install
 
     # These steps make a lot of noise but rarely fail.
@@ -57,68 +60,78 @@ jobs:
       run: cmake --build build --target asm_files 32bit_asm_files JemallocLibs Catch2 vixl cephes_128bit
 
     - name: Build
+      id: build
       run: cmake --build build
 
     - name: Install
       run: cmake --build build --target install
 
-    # GCC tests
-    - name: GCC64 Target Tests
-      if: ${{ always() }}
-      uses: ./.github/workflows/test
-      with:
-        target: gcc_target_tests_64
+    - name: Show the compiler cache's use
+      # The counters are part of the cache: clear them, so that each run shows its own.
+      run: ccache --show-stats --zero-stats
 
-    - name: GCC32 Target Tests
-      if: ${{ always() }}
-      uses: ./.github/workflows/test
+    - name: Save the compiler cache
+      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
-        target: gcc_target_tests_32
+        path: ${{ runner.temp }}/ccache
+        key: ${{ steps.setup.outputs.cache-key }}
 
-    # API Tests
+    # Every suite runs, even after another one failed.
+    # API tests
     - name: API Tests
-      if: ${{ always() }}
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       uses: ./.github/workflows/test
       with:
         target: api_tests
 
     - name: FEXCore API Tests
-      if: ${{ always() }}
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       uses: ./.github/workflows/test
       with:
         target: fexcore_apitests
 
-    # Linux tests
-    - name: FEX Linux Tests
-      if: ${{ always() }}
-      uses: ./.github/workflows/test
-      with:
-        target: fex_linux_tests_all
-
-    # ASM Tests
+    # ASM tests
     - name: ASM Tests
-      if: ${{ always() }}
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       uses: ./.github/workflows/test
       with:
         target: asm_tests
 
-    # POSIX Tests
+    # Guest programs
+    - name: Create a guest RootFS
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      uses: ./.github/workflows/guest-rootfs
+
+    - name: GCC64 Target Tests
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      uses: ./.github/workflows/test
+      with:
+        target: gcc_target_tests_64
+
+    - name: GCC32 Target Tests
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      uses: ./.github/workflows/test
+      with:
+        target: gcc_target_tests_32
+
     - name: POSIX Tests
-      if: ${{ always() }}
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
       uses: ./.github/workflows/test
       with:
         target: posix_tests
 
-    - name: Remove old SHM regions
-      if: ${{ always() }}
-      run: cmake --build build --target remove_old_shm_regions
+    - name: FEX Linux Tests
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      uses: ./.github/workflows/test
+      with:
+        target: fex_linux_tests_all
 
     - name: Upload results
       if: ${{ always() }}
       uses: actions/upload-artifact@v7
       timeout-minutes: 1
       with:
-        name: Results-${{ env.runner_name }}-${{ env.runner_label }}
+        name: Results-glibc-fault
         path: results/*.log
         retention-days: 3
-
