@@ -1280,6 +1280,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingRetMissStubs.clear();
   PendingL1ColdStubs.clear();
   PendingOpStubs.clear();
+  CurrentOpStub = nullptr;
   PendingDivideErrorStubs.clear();
   PendingCodeChangedStubs.clear();
   PendingFloatFlagsStubs.clear();
@@ -1700,8 +1701,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       UpdatePinnedVectorRange(Stub.PinnedFPRSlots);
       BindOrRestart(&Stub.ColdLabel);
       AddGuestOpcode(Stub.GuestOpcode);
+      CurrentOpStub = &Stub;
       (this->*Stub.Emit)(Stub.IROp, Stub.Node);
-      b_OrRestart(&Stub.ResumeLabel);
+      CurrentOpStub = nullptr;
+      if (!Stub.CustomResume) {
+        b_OrRestart(&Stub.ResumeLabel);
+      }
     }
     UpdatePinnedVectorRange(0);
     // The code after the stubs keeps the guest instruction that it had without them.
