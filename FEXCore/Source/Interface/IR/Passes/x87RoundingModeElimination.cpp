@@ -62,6 +62,8 @@ namespace {
     case OP_ADDNZCV:
     case OP_ADDWITHFLAGS:
     case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
     case OP_SUBWITHFLAGS:
     case OP_ANDWITHFLAGS:
     case OP_TESTNZ:

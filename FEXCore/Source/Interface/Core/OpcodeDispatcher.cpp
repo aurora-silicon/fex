@@ -2956,20 +2956,24 @@ void OpDispatchBuilder::IMUL1SrcOp(OpcodeArgs) {
   const auto SizeBits = IR::OpSizeAsBits(Size);
 
   Ref Dest {};
+  Ref FlagRes {};
   Ref ResultHigh {};
   switch (Size) {
   case OpSize::i8Bit:
   case OpSize::i16Bit: {
-    Src1 = _Sbfe(OpSize::i64Bit, SizeBits, 0, Src1);
-    Src2 = _Sbfe(OpSize::i64Bit, SizeBits, 0, Src2);
-    Dest = _Mul(OpSize::i64Bit, Src1, Src2);
-    ResultHigh = _Sbfe(OpSize::i64Bit, SizeBits, SizeBits, Dest);
+    Src1 = _Sbfe(OpSize::i32Bit, SizeBits, 0, Src1);
+    Src2 = _Sbfe(OpSize::i32Bit, SizeBits, 0, Src2);
+    Dest = _Mul(OpSize::i32Bit, Src1, Src2);
+    FlagRes = Dest;
     break;
   }
   case OpSize::i32Bit: {
-    ResultHigh = _SMull(Src1, Src2);
-    ResultHigh = _Sbfe(OpSize::i64Bit, SizeBits, SizeBits, ResultHigh);
-    // Flipped order to save a move
+    // Emit the 64-bit widening signed product for overflow flags and a parallel
+    // 32-bit `mul` for Dest so `wD` stays at 3-cycle latency (avoiding a 1-cycle
+    // 32-bit `mov wD, wN` truncation on the data path). Flipped order (`smull`
+    // before `mul`) avoids an extra copy when Dest aliases Src1; when OF/CF are
+    // dead, RFCE strips the flag check and RA drops the unused `_SMull`.
+    FlagRes = _SMull(Src1, Src2);
     Dest = _Mul(OpSize::i32Bit, Src1, Src2);
     break;
   }
@@ -2977,13 +2981,14 @@ void OpDispatchBuilder::IMUL1SrcOp(OpcodeArgs) {
     ResultHigh = _MulH(OpSize::i64Bit, Src1, Src2);
     // Flipped order to save a move
     Dest = _Mul(OpSize::i64Bit, Src1, Src2);
+    FlagRes = Dest;
     break;
   }
   default: FEX_UNREACHABLE;
   }
 
   StoreResultGPR(Op, Dest);
-  CalculateFlags_MUL(Size, Dest, ResultHigh);
+  CalculateFlags_MUL(Size, FlagRes, ResultHigh);
 
   AcidTestFlags(X86State::RFLAG_SF_RAW_LOC, X86State::RFLAG_ZF_RAW_LOC, X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
 }
@@ -2996,21 +3001,22 @@ void OpDispatchBuilder::IMUL2SrcOp(OpcodeArgs) {
   const auto SizeBits = IR::OpSizeAsBits(Size);
 
   Ref Dest {};
+  Ref FlagRes {};
   Ref ResultHigh {};
 
   switch (Size) {
   case OpSize::i8Bit:
   case OpSize::i16Bit: {
-    Src1 = _Sbfe(OpSize::i64Bit, SizeBits, 0, Src1);
+    Src1 = _Sbfe(OpSize::i32Bit, SizeBits, 0, Src1);
     Src2 = ARef(Src2).Sbfe(0, SizeBits).Ref();
-    Dest = _Mul(OpSize::i64Bit, Src1, Src2);
-    ResultHigh = _Sbfe(OpSize::i64Bit, SizeBits, SizeBits, Dest);
+    Dest = _Mul(OpSize::i32Bit, Src1, Src2);
+    FlagRes = Dest;
     break;
   }
   case OpSize::i32Bit: {
-    ResultHigh = _SMull(Src1, Src2);
-    ResultHigh = _Sbfe(OpSize::i64Bit, SizeBits, SizeBits, ResultHigh);
-    // Flipped order to save a move
+    // Parallel `_SMull` for overflow flags and 32-bit `_Mul` for Dest so `wD`
+    // keeps 3-cycle latency with no `mov wD, wN` truncation on the data path.
+    FlagRes = _SMull(Src1, Src2);
     Dest = _Mul(OpSize::i32Bit, Src1, Src2);
     break;
   }
@@ -3018,13 +3024,14 @@ void OpDispatchBuilder::IMUL2SrcOp(OpcodeArgs) {
     ResultHigh = _MulH(OpSize::i64Bit, Src1, Src2);
     // Flipped order to save a move
     Dest = _Mul(OpSize::i64Bit, Src1, Src2);
+    FlagRes = Dest;
     break;
   }
   default: FEX_UNREACHABLE;
   }
 
   StoreResultGPR(Op, Dest);
-  CalculateFlags_MUL(Size, Dest, ResultHigh);
+  CalculateFlags_MUL(Size, FlagRes, ResultHigh);
 
   AcidTestFlags(X86State::RFLAG_SF_RAW_LOC, X86State::RFLAG_ZF_RAW_LOC, X86State::RFLAG_AF_RAW_LOC, X86State::RFLAG_PF_RAW_LOC);
 }
@@ -3036,35 +3043,27 @@ void OpDispatchBuilder::IMULOp(OpcodeArgs) {
   Ref Src1 = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   Ref Src2 = LoadGPRRegister(X86State::REG_RAX);
 
-  if (Size != OpSize::i64Bit) {
-    Src1 = _Sbfe(OpSize::i64Bit, SizeBits, 0, Src1);
-    Src2 = _Sbfe(OpSize::i64Bit, SizeBits, 0, Src2);
-  }
-
-  // 64-bit special cased to save a move
   Ref Result {};
-  if (Size < OpSize::i64Bit) {
-    Result = _Mul(OpSize::i64Bit, Src1, Src2);
-  }
   Ref ResultHigh {};
   if (Size == OpSize::i8Bit) {
+    Src1 = _Sbfe(OpSize::i32Bit, SizeBits, 0, Src1);
+    Src2 = _Sbfe(OpSize::i32Bit, SizeBits, 0, Src2);
+    Result = _Mul(OpSize::i32Bit, Src1, Src2);
     // Result is stored in AX
     StoreGPRRegister(X86State::REG_RAX, Result, OpSize::i16Bit);
-    ResultHigh = _Sbfe(OpSize::i64Bit, 8, 8, Result);
   } else if (Size == OpSize::i16Bit) {
-    // 16bits stored in AX
-    // 16bits stored in DX
+    Src1 = _Sbfe(OpSize::i32Bit, SizeBits, 0, Src1);
+    Src2 = _Sbfe(OpSize::i32Bit, SizeBits, 0, Src2);
+    Result = _Mul(OpSize::i32Bit, Src1, Src2);
+    // 16bits stored in AX, 16bits stored in DX directly via Bfxil[31:16]
     StoreGPRRegister(X86State::REG_RAX, Result, Size);
-    ResultHigh = _Sbfe(OpSize::i64Bit, 16, 16, Result);
-    StoreGPRRegister(X86State::REG_RDX, ResultHigh, Size);
+    StoreGPRDirect(X86State::REG_RDX, _Bfxil(GetGPROpSize(), 16, 16, LoadGPR(X86State::REG_RDX), Result));
   } else if (Size == OpSize::i32Bit) {
-    // 32bits stored in EAX
-    // 32bits stored in EDX
-    // Make sure they get Zext correctly
+    // 32x32->64 signed widening multiply (`smull`)
+    // 32bits stored in EAX, 32bits stored in EDX (both Zext to 64-bit)
+    Result = _SMull(Src1, Src2);
     auto LocalResult = _Bfe(OpSize::i64Bit, 32, 0, Result);
     auto LocalResultHigh = _Bfe(OpSize::i64Bit, 32, 32, Result);
-    ResultHigh = _Sbfe(OpSize::i64Bit, 32, 32, Result);
-    Result = _Sbfe(OpSize::i64Bit, 32, 0, Result);
     StoreGPRRegister(X86State::REG_RAX, LocalResult);
     StoreGPRRegister(X86State::REG_RDX, LocalResultHigh);
   } else if (Size == OpSize::i64Bit) {
@@ -3079,6 +3078,8 @@ void OpDispatchBuilder::IMULOp(OpcodeArgs) {
     Result = _Mul(OpSize::i64Bit, Src1, Src2);
     StoreGPRRegister(X86State::REG_RAX, Result);
     StoreGPRRegister(X86State::REG_RDX, ResultHigh);
+  } else {
+    FEX_UNREACHABLE;
   }
 
   CalculateFlags_MUL(Size, Result, ResultHigh);
@@ -3092,28 +3093,32 @@ void OpDispatchBuilder::MULOp(OpcodeArgs) {
 
   Ref Src1 = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   Ref Src2 = LoadGPRRegister(X86State::REG_RAX);
-  Ref Result {};
 
-  if (Size != OpSize::i64Bit) {
-    Src1 = _Bfe(OpSize::i64Bit, SizeBits, 0, Src1);
-    Src2 = _Bfe(OpSize::i64Bit, SizeBits, 0, Src2);
-    Result = _UMul(OpSize::i64Bit, Src1, Src2);
-  }
+  Ref Result {};
   Ref ResultHigh {};
+  uint32_t HighMask = 0;
 
   if (Size == OpSize::i8Bit) {
+    Src1 = _Bfe(OpSize::i32Bit, SizeBits, 0, Src1);
+    Src2 = _Bfe(OpSize::i32Bit, SizeBits, 0, Src2);
+    Result = _UMul(OpSize::i32Bit, Src1, Src2);
     // Result is stored in AX
     StoreGPRRegister(X86State::REG_RAX, Result, OpSize::i16Bit);
-    ResultHigh = _Bfe(OpSize::i64Bit, 8, 8, Result);
+    ResultHigh = Result;
+    HighMask = 0xFF00U;
   } else if (Size == OpSize::i16Bit) {
-    // 16bits stored in AX
-    // 16bits stored in DX
+    Src1 = _Bfe(OpSize::i32Bit, SizeBits, 0, Src1);
+    Src2 = _Bfe(OpSize::i32Bit, SizeBits, 0, Src2);
+    Result = _UMul(OpSize::i32Bit, Src1, Src2);
+    // 16bits stored in AX, 16bits stored in DX directly via Bfxil[31:16]
     StoreGPRRegister(X86State::REG_RAX, Result, Size);
-    ResultHigh = _Bfe(OpSize::i64Bit, 16, 16, Result);
-    StoreGPRRegister(X86State::REG_RDX, ResultHigh, Size);
+    StoreGPRDirect(X86State::REG_RDX, _Bfxil(GetGPROpSize(), 16, 16, LoadGPR(X86State::REG_RDX), Result));
+    ResultHigh = Result;
+    HighMask = 0xFFFF'0000U;
   } else if (Size == OpSize::i32Bit) {
-    // 32bits stored in EAX
-    // 32bits stored in EDX
+    // 32x32->64 unsigned widening multiply (`umull`)
+    // 32bits stored in EAX, 32bits stored in EDX (both Zext to 64-bit)
+    Result = _UMull(Src1, Src2);
     Ref ResultLow = _Bfe(OpSize::i64Bit, 32, 0, Result);
     ResultHigh = _Bfe(OpSize::i64Bit, 32, 32, Result);
     StoreGPRRegister(X86State::REG_RAX, ResultLow);
@@ -3132,9 +3137,11 @@ void OpDispatchBuilder::MULOp(OpcodeArgs) {
     Result = _UMul(OpSize::i64Bit, Src1, Src2);
     StoreGPRRegister(X86State::REG_RAX, Result);
     StoreGPRRegister(X86State::REG_RDX, ResultHigh);
+  } else {
+    FEX_UNREACHABLE;
   }
 
-  CalculateFlags_UMUL(ResultHigh);
+  CalculateFlags_UMUL(ResultHigh, HighMask);
 }
 
 void OpDispatchBuilder::NOTOp(OpcodeArgs) {

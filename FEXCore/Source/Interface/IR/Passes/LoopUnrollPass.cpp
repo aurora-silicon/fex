@@ -144,6 +144,8 @@ namespace {
     case OP_SUBWITHFLAGS:
     case OP_ADDNZCV:
     case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
     case OP_TESTNZ:
     case OP_TESTZ:
     case OP_FCMP:
@@ -310,6 +312,8 @@ namespace {
     case OP_APFLGFROMCOMPARE:
     case OP_ADDNZCV:
     case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
     case OP_TESTNZ:
     case OP_TESTZ:
     case OP_CONDADDNZCV:

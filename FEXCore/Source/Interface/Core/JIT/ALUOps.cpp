@@ -298,6 +298,26 @@ DEF_OP(SubShift) {
   sub(ConvertSize48(IROp), GetReg(Node), GetReg(Op->Src1), GetReg(Op->Src2), ConvertIRShiftType(Op->Shift), Op->ShiftAmount);
 }
 
+DEF_OP(SubShiftNZCV) {
+  auto Op = IROp->C<IR::IROp_SubShiftNZCV>();
+
+  cmp(ConvertSize48(IROp), GetReg(Op->Src1), GetReg(Op->Src2), ConvertIRShiftType(Op->Shift), Op->ShiftAmount);
+}
+
+DEF_OP(SubExtNZCV) {
+  auto Op = IROp->C<IR::IROp_SubExtNZCV>();
+
+  ARMEmitter::ExtendedType Ext {};
+  switch (Op->ExtendSize) {
+  case IR::OpSize::i8Bit: Ext = Op->Signed ? ARMEmitter::ExtendedType::SXTB : ARMEmitter::ExtendedType::UXTB; break;
+  case IR::OpSize::i16Bit: Ext = Op->Signed ? ARMEmitter::ExtendedType::SXTH : ARMEmitter::ExtendedType::UXTH; break;
+  case IR::OpSize::i32Bit: Ext = Op->Signed ? ARMEmitter::ExtendedType::SXTW : ARMEmitter::ExtendedType::UXTW; break;
+  default: FEX_UNREACHABLE;
+  }
+
+  cmp(ConvertSize48(IROp), GetReg(Op->Src1), GetReg(Op->Src2), Ext);
+}
+
 DEF_OP(SubNZCV) {
   auto Op = IROp->C<IR::IROp_SubNZCV>();
   const auto OpSize = IROp->Size;

@@ -567,6 +567,8 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
 
   case OP_ADDNZCV:
   case OP_SUBNZCV:
+  case OP_SUBSHIFTNZCV:
+  case OP_SUBEXTNZCV:
   case OP_TESTNZ:
   case OP_TESTZ:
   case OP_FCMP:
@@ -731,6 +733,8 @@ static constexpr bool PreservesFPRRegs(IROps Op) {
   case OP_ROTATEFLAGS:
   case OP_ADDNZCV:
   case OP_SUBNZCV:
+  case OP_SUBSHIFTNZCV:
+  case OP_SUBEXTNZCV:
   case OP_ADCNZCV:
   case OP_SBBNZCV:
   case OP_CONDADDNZCV:
@@ -1648,6 +1652,8 @@ static bool IsNonFaultingForDeadStore(IROps Op) {
   case OP_ANDWITHFLAGS:
   case OP_ADDNZCV:
   case OP_SUBNZCV:
+  case OP_SUBSHIFTNZCV:
+  case OP_SUBEXTNZCV:
   case OP_ADCNZCV:
   case OP_SBBNZCV:
   case OP_SETSMALLNZV:
@@ -3424,6 +3430,8 @@ void DeadFlagCalculationEliminination::FoldVectorBitwise(IREmitter* IREmit, IRLi
     case OP_APFLGFROMCOMPARE:
     case OP_ADDNZCV:
     case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
     case OP_TESTNZ:
     case OP_TESTZ:
     case OP_SUBWITHFLAGS:
@@ -5838,6 +5846,8 @@ bool DeadFlagCalculationEliminination::FoldBitwiseExtrAndBitfield(IREmitter* IRE
     case OP_ADDWITHFLAGS:
     case OP_ANDWITHFLAGS:
     case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
     case OP_ADDNZCV:
     case OP_TESTNZ:
     case OP_TESTZ:

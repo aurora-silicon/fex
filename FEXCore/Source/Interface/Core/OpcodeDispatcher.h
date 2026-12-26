@@ -3545,8 +3545,8 @@ private:
   Ref CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2);
   Ref CalculateFlags_SUB(IR::OpSize SrcSize, Ref Src1, Ref Src2, bool UpdateCF = true);
   Ref CalculateFlags_ADD(IR::OpSize SrcSize, Ref Src1, Ref Src2, bool UpdateCF = true);
-  void CalculateFlags_MUL(IR::OpSize SrcSize, Ref Res, Ref High);
-  void CalculateFlags_UMUL(Ref High);
+  void CalculateFlags_MUL(IR::OpSize SrcSize, Ref Res, Ref High = nullptr);
+  void CalculateFlags_UMUL(Ref High, uint32_t HighMask = 0);
   void CalculateFlags_Logical(IR::OpSize SrcSize, Ref Res);
   void CalculateFlags_ShiftLeftImmediate(IR::OpSize SrcSize, Ref Res, Ref Src1, uint64_t Shift, bool DoubleWide = false);
   // Src with the last bit an immediate right shift moves out inverted, or nullptr if there is

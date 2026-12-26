@@ -37,6 +37,7 @@ set(TESTS
   LoopUnroll
   MemoryNotifyLock
   MissingBlocks
+  MulImulOpt
   PageSizeExec
   PatchableDataMasks
   PCMPSTR
@@ -175,6 +176,7 @@ target_include_directories(LocalMemoryForwarding PRIVATE "${CMAKE_SOURCE_DIR}/FE
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LoopUnroll PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(MissingBlocks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(MulImulOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PCMPSTR PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PinnedVectorState PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -207,6 +209,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(GatherMaskMovBMI2 PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwarding PRIVATE vixl::vixl)
   target_link_libraries(LoopUnroll PRIVATE vixl::vixl)
+  target_link_libraries(MulImulOpt PRIVATE vixl::vixl)
   target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
   target_link_libraries(PCMPSTR PRIVATE vixl::vixl)
   target_link_libraries(RATiedCoalescing PRIVATE vixl::vixl)
@@ -230,6 +233,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(IntMulAddFusion PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopUnroll PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(MulImulOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(PCMPSTR PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RATiedCoalescing PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ReadOnlyIATDevirt PRIVATE VIXL_SIMULATOR=1)

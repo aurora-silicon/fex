@@ -2422,29 +2422,26 @@
       ]
     },
     "mul bl": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP2 0xf6 /4",
       "ExpectedArm64ASM": [
-        "uxtb x20, w6",
-        "uxtb x21, w4",
-        "mul x20, x20, x21",
+        "uxtb w20, w6",
+        "uxtb w21, w4",
+        "mul w20, w20, w21",
         "bfxil x4, x20, #0, #16",
-        "ubfx x20, x20, #8, #8",
-        "cmp x20, #0x0 (0)",
+        "tst w20, #0xff00",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
     "imul bl": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP2 0xf6 /5",
       "ExpectedArm64ASM": [
-        "sxtb x20, w6",
-        "sxtb x21, w4",
-        "mul x20, x20, x21",
+        "sxtb w20, w6",
+        "sxtb w21, w4",
+        "mul w20, w20, w21",
         "bfxil x4, x20, #0, #16",
-        "sbfx x21, x20, #8, #8",
-        "sbfx x20, x20, #7, #1",
-        "cmp x21, x20",
+        "cmp w20, w20, sxtb",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
@@ -2585,16 +2582,15 @@
       ]
     },
     "mul bx": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "GROUP2 0xf7 /3",
       "ExpectedArm64ASM": [
-        "uxth x20, w6",
-        "uxth x21, w4",
-        "mul x20, x20, x21",
+        "uxth w20, w6",
+        "uxth w21, w4",
+        "mul w20, w20, w21",
         "bfxil x4, x20, #0, #16",
-        "ubfx x20, x20, #16, #16",
-        "bfxil x5, x20, #0, #16",
-        "cmp x20, #0x0 (0)",
+        "bfxil x5, x20, #16, #16",
+        "tst w20, #0xffff0000",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
@@ -2620,41 +2616,36 @@
       ]
     },
     "imul bx": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": "GROUP2 0xf7 /5",
       "ExpectedArm64ASM": [
-        "sxth x20, w6",
-        "sxth x21, w4",
-        "mul x20, x20, x21",
+        "sxth w20, w6",
+        "sxth w21, w4",
+        "mul w20, w20, w21",
         "bfxil x4, x20, #0, #16",
-        "sbfx x21, x20, #16, #16",
-        "bfxil x5, x21, #0, #16",
-        "sbfx x20, x20, #15, #1",
-        "cmp x21, x20",
+        "bfxil x5, x20, #16, #16",
+        "cmp w20, w20, sxth",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
     "imul ebx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 5,
       "Comment": "GROUP2 0xf7 /5",
       "ExpectedArm64ASM": [
         "smull x20, w6, w4",
         "mov w4, w20",
         "lsr x5, x20, #32",
-        "asr x21, x20, #32",
-        "sbfx x20, x20, #31, #1",
-        "cmp x21, x20",
+        "cmp x20, w20, sxtw",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },
     "imul rbx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": "GROUP2 0xf7 /5",
       "ExpectedArm64ASM": [
         "smulh x5, x6, x4",
         "mul x4, x6, x4",
-        "asr x20, x4, #63",
-        "cmp x5, x20",
+        "cmp x5, x4, asr #63",
         "ccmp xzr, #0, #nzcV, eq"
       ]
     },

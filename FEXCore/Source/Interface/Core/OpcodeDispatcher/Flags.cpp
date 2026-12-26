@@ -600,32 +600,59 @@ void OpDispatchBuilder::CalculateFlags_MUL(IR::OpSize SrcSize, Ref Res, Ref High
   HandleNZCVWrite();
   InvalidatePF_AF();
 
-  // CF and OF are set if the result of the operation can't be fit in to the destination register
-  // If the value can fit then the top bits will be zero
-  auto SignBit = _Sbfe(OpSize::i64Bit, 1, IR::OpSizeAsBits(SrcSize) - 1, Res);
-  _SubNZCV(OpSize::i64Bit, High, SignBit);
+  // CF and OF are set iff the full signed product does not fit in SrcSize
+  // (i.e. upper bits are not all copies of the SrcSize sign bit).
+  switch (SrcSize) {
+  case OpSize::i8Bit:
+  case OpSize::i16Bit:
+    // Full signed product of 8x8 or 16x16 fits in int32_t; compare against
+    // its low 8/16 bits sign-extended to 32 bits (`cmp wP, wP, sxtb/sxth`).
+    _SubExtNZCV(OpSize::i32Bit, Res, Res, SrcSize, true);
+    break;
+  case OpSize::i32Bit:
+    // Full signed product of 32x32 lives in 64-bit Res (`smull`); compare
+    // against its low 32 bits sign-extended to 64 bits (`cmp xP, wP, sxtw`).
+    _SubExtNZCV(OpSize::i64Bit, Res, Res, OpSize::i32Bit, true);
+    break;
+  case OpSize::i64Bit:
+    // Full signed product of 64x64 is High:Res; compare High against the sign
+    // extension of Res (`cmp xHigh, xRes, asr #63`).
+    _SubShiftNZCV(OpSize::i64Bit, High, Res, ShiftType::ASR, 63);
+    break;
+  default: FEX_UNREACHABLE;
+  }
 
-  // If High = SignBit, then sets to nZCv. Else sets to nzcV. Since SF/ZF
-  // undefined, this does what we need after inverting carry.
+  // If no overflow (EQ), evaluate 0 - 0 -> nZCv (CF_x86 = !C = 0, OF = V = 0).
+  // Else (NE), force nzcV (CF_x86 = !C = 1, OF = V = 1). Since SF/ZF are
+  // undefined, this matches our inverted-carry convention cleanly.
   auto Zero = _InlineConstant(0);
   _CondSubNZCV(OpSize::i64Bit, Zero, Zero, CondClass::EQ, 0x1 /* nzcV */);
   CFInverted = true;
 }
 
-void OpDispatchBuilder::CalculateFlags_UMUL(Ref High) {
+void OpDispatchBuilder::CalculateFlags_UMUL(Ref High, uint32_t HighMask) {
   HandleNZCVWrite();
   InvalidatePF_AF();
 
   auto Zero = _InlineConstant(0);
-  const auto Size = GetOpSize(High);
+  if (HighMask != 0) {
+    // 8/16-bit unsigned multiply: test the upper half of the widening 32-bit
+    // product directly via a single logical-immediate `tst wP, #HighMask`.
+    _TestNZ(OpSize::i32Bit, High, _InlineConstant(HighMask));
 
-  // CF and OF are set if the result of the operation can't be fit in to the destination register
-  // The result register will be all zero if it can't fit due to how multiplication behaves
-  _SubNZCV(Size, High, Zero);
+    // If upper half is zero (EQ), evaluate 0 - 0 -> nZCv. Else force nzcV.
+    _CondSubNZCV(OpSize::i64Bit, Zero, Zero, CondClass::EQ, 0x1 /* nzcV */);
+  } else {
+    const auto Size = GetOpSize(High);
 
-  // If High = 0, then sets to nZCv. Else sets to nzcV. Since SF/ZF undefined,
-  // this does what we need.
-  _CondSubNZCV(Size, Zero, Zero, CondClass::EQ, 0x1 /* nzcV */);
+    // CF and OF are set if the result of the operation can't be fit in to the destination register
+    // The result register will be all zero if it can't fit due to how multiplication behaves
+    _SubNZCV(Size, High, Zero);
+
+    // If High = 0, then sets to nZCv. Else sets to nzcV. Since SF/ZF undefined,
+    // this does what we need.
+    _CondSubNZCV(Size, Zero, Zero, CondClass::EQ, 0x1 /* nzcV */);
+  }
   CFInverted = true;
 }
 
