@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <random>
 #include <sys/mman.h>
+#include <utility>
+#include <vector>
 
 TEST_CASE("FlexBitSet - Sizing") {
   // Ensure that FlexBitSet sizing is correct.
@@ -199,4 +202,126 @@ TEST_CASE("FlexBitSet - MemSet sets exact element count") {
   Bits->MemSet(65);
   CHECK(Storage[0] == ~0ULL);
   CHECK(Storage[1] == 0x1ULL);
+}
+
+namespace {
+// Straightforward versions that look at one element at a time.
+template<bool WantUnset>
+std::pair<size_t, bool> SimpleBackwardScan(const std::vector<bool>& Bits, size_t Beginning, size_t Count, size_t Minimum) {
+  bool FoundHole {};
+  for (size_t End = Beginning + 1; End >= Minimum + Count;) {
+    size_t Blocked = End - Count;
+    while (Blocked < End && Bits[Blocked] != WantUnset) {
+      ++Blocked;
+    }
+    if (Blocked == End) {
+      return {End - Count, FoundHole};
+    }
+    FoundHole |= Blocked != End - Count;
+    End = Blocked;
+  }
+  return {~0ULL, FoundHole};
+}
+
+template<bool WantUnset>
+std::pair<size_t, bool> SimpleForwardScan(const std::vector<bool>& Bits, size_t Beginning, size_t Count) {
+  bool FoundHole {};
+  for (size_t Begin = Beginning; Begin + Count <= Bits.size();) {
+    size_t BlockedEnd = Begin + Count;
+    while (BlockedEnd > Begin && Bits[BlockedEnd - 1] != WantUnset) {
+      --BlockedEnd;
+    }
+    if (BlockedEnd == Begin) {
+      return {Begin, FoundHole};
+    }
+    FoundHole |= BlockedEnd != Begin + Count;
+    Begin = BlockedEnd;
+  }
+  return {~0ULL, FoundHole};
+}
+
+// Counts the differences between the scans of the set and the simple ones.
+template<typename ElementType>
+size_t CompareScans(FEXCore::FlexBitSet<ElementType>* Set, const std::vector<bool>& Bits, size_t Beginning, size_t Count, size_t Minimum) {
+  const auto Differs = [](auto Result, std::pair<size_t, bool> Expected) -> size_t {
+    return Result.FoundElement != Expected.first || Result.FoundHole != Expected.second;
+  };
+  return Differs(Set->template ForwardScanForRange<true>(Beginning, Count, Bits.size()), SimpleForwardScan<true>(Bits, Beginning, Count)) +
+         Differs(Set->template ForwardScanForRange<false>(Beginning, Count, Bits.size()), SimpleForwardScan<false>(Bits, Beginning, Count)) +
+         Differs(Set->template BackwardScanForRange<true>(Beginning, Count, Minimum), SimpleBackwardScan<true>(Bits, Beginning, Count, Minimum)) +
+         Differs(Set->template BackwardScanForRange<false>(Beginning, Count, Minimum), SimpleBackwardScan<false>(Bits, Beginning, Count, Minimum));
+}
+
+template<typename ElementType>
+void CompareRandomRanges(size_t NumElements) {
+  using SetType = FEXCore::FlexBitSet<ElementType>;
+  std::mt19937 Random {1};
+  const auto Below = [&](size_t Limit) {
+    return static_cast<size_t>(Random() % Limit);
+  };
+
+  // The bits behind the last element are set and have to stay like that.
+  std::vector<ElementType> Storage(SetType::SizeInBytes(NumElements) / sizeof(ElementType), static_cast<ElementType>(~ElementType {}));
+  auto* Set = reinterpret_cast<SetType*>(Storage.data());
+  CHECK(Set->TestAndClearRange(0, NumElements) == NumElements);
+  std::vector<bool> Bits(NumElements);
+  size_t Mismatches {};
+
+  for (size_t Round = 0; Round < 10'000; ++Round) {
+    // Short ranges are more frequent than long ones. Many start and end in the same ElementType.
+    const size_t Start = Below(NumElements);
+    const size_t Length = 1 + Below(std::min(NumElements - Start, size_t {1} << Below(10)));
+    const bool Value = Below(2);
+    size_t Changed {};
+    for (size_t i = Start; i < Start + Length; ++i) {
+      Changed += Bits[i] != Value;
+      Bits[i] = Value;
+    }
+    Mismatches += (Value ? Set->TestAndSetRange(Start, Length) : Set->TestAndClearRange(Start, Length)) != Changed;
+    for (size_t i = 0; i < SetType::SizeInBits(NumElements); ++i) {
+      Mismatches += Set->Get(i) != (i >= NumElements || Bits[i]);
+    }
+
+    const size_t Beginning = Below(NumElements);
+    const size_t Count = 1 + Below(size_t {1} << Below(9));
+    Mismatches += CompareScans(Set, Bits, Beginning, Count, Below(Beginning + 1));
+  }
+  CHECK(Mismatches == 0);
+}
+
+template<typename ElementType>
+void CompareSingleHoles() {
+  constexpr size_t NumElements = 130;
+  std::vector<ElementType> Storage(FEXCore::FlexBitSet<ElementType>::SizeInBytes(NumElements) / sizeof(ElementType));
+  auto* Set = reinterpret_cast<FEXCore::FlexBitSet<ElementType>*>(Storage.data());
+  size_t Mismatches {};
+
+  for (size_t Begin = 0; Begin < NumElements; ++Begin) {
+    for (size_t End = Begin + 1; End <= NumElements; ++End) {
+      std::vector<bool> Bits(NumElements, true);
+      std::fill(Bits.begin() + Begin, Bits.begin() + End, false);
+      Set->TestAndSetRange(0, NumElements);
+      Mismatches += Set->TestAndClearRange(Begin, End - Begin) != End - Begin;
+      for (const size_t Count : {1, 2, 7, 8, 9, 63, 64, 65}) {
+        Mismatches += CompareScans(Set, Bits, 0, Count, 0) + CompareScans(Set, Bits, NumElements - 1, Count, 0);
+      }
+    }
+  }
+  CHECK(Mismatches == 0);
+}
+} // namespace
+
+TEST_CASE("FlexBitSet - Ranges match single elements") {
+  // The last ElementType is full, lacks one element, or has only one.
+  for (const size_t NumElements : {512, 511, 449}) {
+    CompareRandomRanges<uint8_t>(NumElements);
+    CompareRandomRanges<uint16_t>(NumElements);
+    CompareRandomRanges<uint32_t>(NumElements);
+    CompareRandomRanges<uint64_t>(NumElements);
+  }
+}
+
+TEST_CASE("FlexBitSet - Every place and size of a hole") {
+  CompareSingleHoles<uint8_t>();
+  CompareSingleHoles<uint64_t>();
 }
