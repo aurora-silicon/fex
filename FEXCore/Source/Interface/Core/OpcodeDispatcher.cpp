@@ -3791,7 +3791,16 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
     // Calculate flags early.
     CalculateDeferredFlags();
 
-    bool REPE = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX;
+    const bool REPE = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX) != 0;
+
+    // Peek known-constant DF before CondJump flushes the register cache.
+    int32_t KnownConstDF = 0;
+    if (RegCache.Cached & (1ull << DFIndex)) {
+      uint64_t ConstDF {};
+      if (IsValueConstant(WrapNode(RegCache.Value[DFIndex]), &ConstDF)) {
+        KnownConstDF = static_cast<int64_t>(ConstDF) < 0 ? -1 : 1;
+      }
+    }
 
     // If rcx = 0, skip the whole loop.
     // The counter is ECX with the address size prefix.
@@ -3803,92 +3812,113 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
     SetCurrentCodeBlock(BeforeLoop);
     StartNewBlock();
 
-    ForeachDirection([this, Op, Size, AddrSize, REPE](int32_t PtrDir) {
-      IRPair<IROp_CondJump> InnerJump;
-      auto JumpIntoLoop = Jump();
+    const uint32_t SegPrefix = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_SEGMENTS;
+    const bool HasSegOverride =
+      SegPrefix == FEXCore::X86Tables::DecodeFlags::FLAG_FS_PREFIX || SegPrefix == FEXCore::X86Tables::DecodeFlags::FLAG_GS_PREFIX;
 
-      // Setup for the loop
-      auto LoopHeader = CreateNewCodeBlockAfter(GetCurrentBlock());
-      SetCurrentCodeBlock(LoopHeader);
-      StartNewBlock();
-      SetJumpTarget(JumpIntoLoop, LoopHeader);
+    if (Is64BitMode && AddrSize == OpSize::i64Bit && !CTX->IsAtomicTSOEnabled() && !HasSegOverride) {
+      Ref DstAddr = _RMWHandle(LoadGPRRegister(X86State::REG_RDI));
+      Ref SrcAddr = _RMWHandle(LoadGPRRegister(X86State::REG_RSI));
+      Ref Len = _RMWHandle(LoadGPRRegister(X86State::REG_RCX));
+      Ref Dir = KnownConstDF != 0 ? Ref(_InlineConstant(KnownConstDF)) : LoadDF();
+      Ref LastSrc = _AllocateGPR(false);
+      Ref LastDst = _AllocateGPR(false);
 
-      // Working loop
-      {
-        Ref Src_RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
-        Ref Src_RDI = LoadGPRRegister(X86State::REG_RDI, AddrSize);
+      _RepCmps(Size, REPE, DstAddr, SrcAddr, Len, Dir, LastSrc, LastDst);
 
-        Ref Dest_RSI = AppendSegmentOffset(Src_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
-        Ref Dest_RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+      StoreGPRRegister(X86State::REG_RDI, DstAddr);
+      StoreGPRRegister(X86State::REG_RSI, SrcAddr);
+      StoreGPRRegister(X86State::REG_RCX, Len);
 
-        auto Src1 = _LoadMemGPRAutoTSO(Size, Dest_RDI, Size);
-        auto Src2 = _LoadMemGPR(Size, Dest_RSI, Size);
+      CalculateFlags_SUB(Size, LastSrc, LastDst);
+    } else {
+      ForeachDirection([this, Op, Size, AddrSize, REPE](int32_t PtrDir) {
+        IRPair<IROp_CondJump> InnerJump;
+        auto JumpIntoLoop = Jump();
 
-        if (APFLG()) {
-          // PF/AF registers may be reclaimed for dynamic RA under APFLG, so park
-          // the loop operands in the dedicated CMPS context slots instead.
-          _StoreContextGPR(Size, Src1, offsetof(Core::CPUState, CmpsLoopOperands[0]));
-          _StoreContextGPR(Size, Src2, offsetof(Core::CPUState, CmpsLoopOperands[1]));
-        } else {
-          // We'll calculate PF/AF after the loop, so use them as temporaries here.
-          StoreRegister(Core::CPUState::PF_AS_GREG, false, Src1);
-          StoreRegister(Core::CPUState::AF_AS_GREG, false, Src2);
+        // Setup for the loop
+        auto LoopHeader = CreateNewCodeBlockAfter(GetCurrentBlock());
+        SetCurrentCodeBlock(LoopHeader);
+        StartNewBlock();
+        SetJumpTarget(JumpIntoLoop, LoopHeader);
+
+        // Working loop
+        {
+          Ref Src_RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
+          Ref Src_RDI = LoadGPRRegister(X86State::REG_RDI, AddrSize);
+
+          Ref Dest_RSI = AppendSegmentOffset(Src_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
+          Ref Dest_RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+
+          auto Src1 = _LoadMemGPRAutoTSO(Size, Dest_RDI, Size);
+          auto Src2 = _LoadMemGPR(Size, Dest_RSI, Size);
+
+          if (APFLG()) {
+            // PF/AF registers may be reclaimed for dynamic RA under APFLG, so park
+            // the loop operands in the dedicated CMPS context slots instead.
+            _StoreContextGPR(Size, Src1, offsetof(Core::CPUState, CmpsLoopOperands[0]));
+            _StoreContextGPR(Size, Src2, offsetof(Core::CPUState, CmpsLoopOperands[1]));
+          } else {
+            // We'll calculate PF/AF after the loop, so use them as temporaries here.
+            StoreRegister(Core::CPUState::PF_AS_GREG, false, Src1);
+            StoreRegister(Core::CPUState::AF_AS_GREG, false, Src2);
+          }
+
+          Ref TailCounter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
+
+          // Decrement counter
+          TailCounter = SubWithFlags(OpSize::i64Bit, TailCounter, 1);
+
+          // Store the counter since we don't have phis
+          StoreStringCounter(TailCounter, AddrSize);
+
+          Dest_RDI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RDI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
+          if (Is64BitMode && AddrSize == OpSize::i32Bit) {
+            Dest_RDI = _Bfe(OpSize::i64Bit, 32, 0, Dest_RDI);
+            StoreGPRRegister(X86State::REG_RDI, Dest_RDI);
+          } else {
+            StoreGPRRegister(X86State::REG_RDI, Dest_RDI, AddrSize);
+          }
+
+          Dest_RSI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RSI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
+          if (Is64BitMode && AddrSize == OpSize::i32Bit) {
+            Dest_RSI = _Bfe(OpSize::i64Bit, 32, 0, Dest_RSI);
+            StoreGPRRegister(X86State::REG_RSI, Dest_RSI);
+          } else {
+            StoreGPRRegister(X86State::REG_RSI, Dest_RSI, AddrSize);
+          }
+
+          // If TailCounter != 0, compare sources.
+          // If TailCounter == 0, set ZF iff that would break.
+          _CondSubNZCV(OpSize::i64Bit, Src2, Src1, CondClass::NEQ, REPE ? 0 : (1 << 2) /* Z */);
+          CachedNZCV = nullptr;
+          NZCVDirty = false;
+          InnerJump = CondJumpNZCV(REPE ? CondClass::EQ : CondClass::NEQ);
+
+          // Jump back to the start if we have more work to do
+          SetTrueJumpTarget(InnerJump, LoopHeader);
         }
 
-        Ref TailCounter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
-
-        // Decrement counter
-        TailCounter = SubWithFlags(OpSize::i64Bit, TailCounter, 1);
-
-        // Store the counter since we don't have phis
-        StoreStringCounter(TailCounter, AddrSize);
-
-        Dest_RDI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RDI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
-        if (Is64BitMode && AddrSize == OpSize::i32Bit) {
-          Dest_RDI = _Bfe(OpSize::i64Bit, 32, 0, Dest_RDI);
-          StoreGPRRegister(X86State::REG_RDI, Dest_RDI);
-        } else {
-          StoreGPRRegister(X86State::REG_RDI, Dest_RDI, AddrSize);
-        }
-
-        Dest_RSI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RSI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
-        if (Is64BitMode && AddrSize == OpSize::i32Bit) {
-          Dest_RSI = _Bfe(OpSize::i64Bit, 32, 0, Dest_RSI);
-          StoreGPRRegister(X86State::REG_RSI, Dest_RSI);
-        } else {
-          StoreGPRRegister(X86State::REG_RSI, Dest_RSI, AddrSize);
-        }
-
-        // If TailCounter != 0, compare sources.
-        // If TailCounter == 0, set ZF iff that would break.
-        _CondSubNZCV(OpSize::i64Bit, Src2, Src1, CondClass::NEQ, REPE ? 0 : (1 << 2) /* Z */);
-        CachedNZCV = nullptr;
-        NZCVDirty = false;
-        InnerJump = CondJumpNZCV(REPE ? CondClass::EQ : CondClass::NEQ);
-
-        // Jump back to the start if we have more work to do
-        SetTrueJumpTarget(InnerJump, LoopHeader);
-      }
+        // Make sure to start a new block after ending this one
+        auto LoopEnd = CreateNewCodeBlockAfter(GetCurrentBlock());
+        SetFalseJumpTarget(InnerJump, LoopEnd);
+        SetCurrentCodeBlock(LoopEnd);
+        StartNewBlock();
+      });
 
       // Make sure to start a new block after ending this one
-      auto LoopEnd = CreateNewCodeBlockAfter(GetCurrentBlock());
-      SetFalseJumpTarget(InnerJump, LoopEnd);
-      SetCurrentCodeBlock(LoopEnd);
-      StartNewBlock();
-    });
-
-    // Make sure to start a new block after ending this one
-    {
-      // Grab the sources from the last iteration so we can set flags.
-      Ref Src1, Src2;
-      if (APFLG()) {
-        Src1 = _LoadContextGPR(Size, offsetof(Core::CPUState, CmpsLoopOperands[0]));
-        Src2 = _LoadContextGPR(Size, offsetof(Core::CPUState, CmpsLoopOperands[1]));
-      } else {
-        Src1 = LoadGPR(Core::CPUState::PF_AS_GREG);
-        Src2 = LoadGPR(Core::CPUState::AF_AS_GREG);
+      {
+        // Grab the sources from the last iteration so we can set flags.
+        Ref Src1, Src2;
+        if (APFLG()) {
+          Src1 = _LoadContextGPR(Size, offsetof(Core::CPUState, CmpsLoopOperands[0]));
+          Src2 = _LoadContextGPR(Size, offsetof(Core::CPUState, CmpsLoopOperands[1]));
+        } else {
+          Src1 = LoadGPR(Core::CPUState::PF_AS_GREG);
+          Src2 = LoadGPR(Core::CPUState::AF_AS_GREG);
+        }
+        CalculateFlags_SUB(Size, Src2, Src1);
       }
-      CalculateFlags_SUB(OpSizeFromSrc(Op), Src2, Src1);
     }
     auto Jump_ = Jump();
 
@@ -4014,77 +4044,117 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
       StoreGPRRegister(X86State::REG_RDI, TailDest_RDI, AddrSize);
     }
   } else {
-    // Calculate flags early. because end of block
+    // Calculate flags early.
     CalculateDeferredFlags();
 
-    ForeachDirection([this, Op, Size, AddrSize](int32_t Dir) {
-      bool REPE = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX;
+    const bool REPE = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX) != 0;
 
-      auto JumpStart = Jump();
-      // Make sure to start a new block after ending this one
-      auto LoopStart = CreateNewCodeBlockAfter(GetCurrentBlock());
-      SetJumpTarget(JumpStart, LoopStart);
-      SetCurrentCodeBlock(LoopStart);
-      StartNewBlock();
+    // Peek known-constant DF before CondJump flushes the register cache.
+    int32_t KnownConstDF = 0;
+    if (RegCache.Cached & (1ull << DFIndex)) {
+      uint64_t ConstDF {};
+      if (IsValueConstant(WrapNode(RegCache.Value[DFIndex]), &ConstDF)) {
+        KnownConstDF = static_cast<int64_t>(ConstDF) < 0 ? -1 : 1;
+      }
+    }
 
-      // The counter is ECX with the address size prefix.
-      Ref Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
+    // If rcx = 0, skip the whole loop without modifying registers or flags.
+    // The counter is ECX with the address size prefix.
+    Ref Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
+    auto OuterJump = CondJump(Counter, CondClass::EQ);
 
-      // Can we end the block?
-      // We leave if RCX = 0
-      auto CondJump_ = CondJump(Counter, CondClass::EQ);
-      IRPair<IROp_CondJump> InternalCondJump;
+    auto BeforeLoop = CreateNewCodeBlockAfter(GetCurrentBlock());
+    SetFalseJumpTarget(OuterJump, BeforeLoop);
+    SetCurrentCodeBlock(BeforeLoop);
+    StartNewBlock();
 
-      auto LoopTail = CreateNewCodeBlockAfter(LoopStart);
-      SetFalseJumpTarget(CondJump_, LoopTail);
-      SetCurrentCodeBlock(LoopTail);
-      StartNewBlock();
+    if (Is64BitMode && AddrSize == OpSize::i64Bit && !CTX->IsAtomicTSOEnabled()) {
+      Ref Val = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
+      Ref Addr = _RMWHandle(LoadGPRRegister(X86State::REG_RDI));
+      Ref Len = _RMWHandle(LoadGPRRegister(X86State::REG_RCX));
+      Ref Dir = KnownConstDF != 0 ? Ref(_InlineConstant(KnownConstDF)) : LoadDF();
+      Ref LastMem = _AllocateGPR(false);
 
-      // Working loop
-      {
-        Ref Src_RDI = LoadGPRRegister(X86State::REG_RDI, AddrSize);
-        Ref Dest_RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
+      _RepScas(Size, REPE, Val, Addr, Len, Dir, LastMem);
 
-        auto Src1 = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
-        auto Src2 = _LoadMemGPRAutoTSO(Size, Dest_RDI, Size);
+      StoreGPRRegister(X86State::REG_RDI, Addr);
+      StoreGPRRegister(X86State::REG_RCX, Len);
 
-        CalculateFlags_SUB(OpSizeFromSrc(Op), Src1, Src2);
+      CalculateFlags_SUB(Size, Val, LastMem);
+    } else {
+      ForeachDirection([this, Size, AddrSize, REPE](int32_t Dir) {
+        IRPair<IROp_CondJump> InnerJump;
+        auto JumpIntoLoop = Jump();
 
-        // Calculate flags early.
-        CalculateDeferredFlags();
+        // Setup for the loop
+        auto LoopHeader = CreateNewCodeBlockAfter(GetCurrentBlock());
+        SetCurrentCodeBlock(LoopHeader);
+        StartNewBlock();
+        SetJumpTarget(JumpIntoLoop, LoopHeader);
 
-        Ref TailCounter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
-        Ref Src_RDI_Tail = LoadGPRRegister(X86State::REG_RDI, AddrSize);
+        // Working loop
+        {
+          Ref Src_RDI = LoadGPRRegister(X86State::REG_RDI, AddrSize);
+          Ref Dest_RDI = AppendSegmentOffset(Src_RDI, 0, X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
 
-        // Decrement counter
-        TailCounter = Sub(OpSize::i64Bit, TailCounter, 1);
+          Ref Src1 = LoadGPRRegister(X86State::REG_RAX, Size);
+          Ref Src2 = _LoadMemGPRAutoTSO(Size, Dest_RDI, Size);
 
-        // Store the counter since we don't have phis
-        StoreStringCounter(TailCounter, AddrSize);
+          if (APFLG()) {
+            _StoreContextGPR(Size, Src2, offsetof(Core::CPUState, CmpsLoopOperands[0]));
+          } else {
+            StoreRegister(Core::CPUState::PF_AS_GREG, false, Src2);
+          }
 
-        Ref TailDest_RDI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RDI_Tail, Dir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
-        if (Is64BitMode && AddrSize == OpSize::i32Bit) {
-          TailDest_RDI = _Bfe(OpSize::i64Bit, 32, 0, TailDest_RDI);
-          StoreGPRRegister(X86State::REG_RDI, TailDest_RDI);
-        } else {
-          StoreGPRRegister(X86State::REG_RDI, TailDest_RDI, AddrSize);
+          Ref TailCounter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
+
+          // Decrement counter
+          TailCounter = SubWithFlags(OpSize::i64Bit, TailCounter, 1);
+
+          // Store the counter since we don't have phis
+          StoreStringCounter(TailCounter, AddrSize);
+
+          Ref TailDest_RDI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RDI, Dir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
+          if (Is64BitMode && AddrSize == OpSize::i32Bit) {
+            TailDest_RDI = _Bfe(OpSize::i64Bit, 32, 0, TailDest_RDI);
+            StoreGPRRegister(X86State::REG_RDI, TailDest_RDI);
+          } else {
+            StoreGPRRegister(X86State::REG_RDI, TailDest_RDI, AddrSize);
+          }
+
+          // If TailCounter != 0, compare sources.
+          // If TailCounter == 0, set ZF iff that would break.
+          _CondSubNZCV(OpSize::i64Bit, Src1, Src2, CondClass::NEQ, REPE ? 0 : (1 << 2) /* Z */);
+          CachedNZCV = nullptr;
+          NZCVDirty = false;
+          InnerJump = CondJumpNZCV(REPE ? CondClass::EQ : CondClass::NEQ);
+
+          // Jump back to the start if we have more work to do
+          SetTrueJumpTarget(InnerJump, LoopHeader);
         }
 
-        CalculateDeferredFlags();
-        InternalCondJump = CondJumpNZCV(REPE ? CondClass::EQ : CondClass::NEQ);
+        // Make sure to start a new block after ending this one
+        auto LoopEnd = CreateNewCodeBlockAfter(GetCurrentBlock());
+        SetFalseJumpTarget(InnerJump, LoopEnd);
+        SetCurrentCodeBlock(LoopEnd);
+        StartNewBlock();
+      });
 
-        // Jump back to the start if we have more work to do
-        SetTrueJumpTarget(InternalCondJump, LoopStart);
+      // Set flags once from the last compared element.
+      {
+        Ref Src1 = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
+        Ref Src2 = APFLG() ? _LoadContextGPR(Size, offsetof(Core::CPUState, CmpsLoopOperands[0])) : LoadGPR(Core::CPUState::PF_AS_GREG);
+        CalculateFlags_SUB(Size, Src1, Src2);
       }
-      // Make sure to start a new block after ending this one
-      auto LoopEnd = CreateNewCodeBlockAfter(LoopTail);
-      SetTrueJumpTarget(CondJump_, LoopEnd);
+    }
 
-      SetFalseJumpTarget(InternalCondJump, LoopEnd);
+    auto Jump_ = Jump();
 
-      SetCurrentCodeBlock(LoopEnd);
-      StartNewBlock();
-    });
+    auto Exit = CreateNewCodeBlockAfter(GetCurrentBlock());
+    SetJumpTarget(Jump_, Exit);
+    SetTrueJumpTarget(OuterJump, Exit);
+    SetCurrentCodeBlock(Exit);
+    StartNewBlock();
   }
 }
 

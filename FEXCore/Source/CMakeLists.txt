@@ -47,6 +47,7 @@ set(SRCS
   Interface/Core/JIT/ConversionOps.cpp
   Interface/Core/JIT/EncryptionOps.cpp
   Interface/Core/JIT/MemoryOps.cpp
+  Interface/Core/JIT/RepScanOps.cpp
   Interface/Core/JIT/MiscOps.cpp
   Interface/Core/JIT/MoveOps.cpp
   Interface/Core/JIT/VectorOps.cpp

@@ -195,8 +195,8 @@ namespace {
       const uint32_t LazyAFP = FEXCore::ToUnderlying(CPU::ClassifyLazyAFP(IR::IROps(Op)));
       Traits[Op] |= (LazyAFP & TRAIT_LAZY_AFP_MASK) << TRAIT_LAZY_AFP_SHIFT;
     }
-    for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_VLOADVECTORMASKEDPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_CASPAIR, IR::OP_DIV,
-                    IR::OP_UDIV}) {
+    for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_VLOADVECTORMASKEDPAIR, IR::OP_POP, IR::OP_POPTWO, IR::OP_MEMCPY, IR::OP_REPSCAS,
+                    IR::OP_REPCMPS, IR::OP_CASPAIR, IR::OP_DIV, IR::OP_UDIV}) {
       Traits[Op] |= TRAIT_WRITES_ARGUMENTS;
     }
     for (auto Op : {IR::OP_GUESTOPCODE, IR::OP_LOADMEM, IR::OP_LOADMEMTSO, IR::OP_STOREMEM, IR::OP_STOREMEMTSO, IR::OP_VBROADCASTFROMMEM,
@@ -649,12 +649,17 @@ private:
       }
       const auto ArgOp = IR->GetOp<IROp_Header>(Value)->Op;
       if (ArgOp != OP_ALLOCATEGPR && ArgOp != OP_ALLOCATEGPRAFTER && ArgOp != OP_ALLOCATEFPR) {
-        // The stack pointer of a POP was copied from the same register before, or from RBP by LEAVE, which can run again with that.
-        // Only the last POP of an instruction can write it to the guest register.
-        if (IROp->Op != OP_POP || Value == *PoppedAddress) {
-          continue;
+        if ((IROp->Op == OP_REPSCAS || IROp->Op == OP_REPCMPS) && ArgOp == OP_RMWHANDLE) {
+          // RepScas/RepCmps update guest RDI/RSI/RCX in place via RMWHandle so architectural
+          // progress stays live in SRA registers if a memory load faults mid-scan.
+        } else {
+          // The stack pointer of a POP was copied from the same register before, or from RBP by LEAVE, which can run again with that.
+          // Only the last POP of an instruction can write it to the guest register.
+          if (IROp->Op != OP_POP || Value == *PoppedAddress) {
+            continue;
+          }
+          *PoppedAddress = Value;
         }
-        *PoppedAddress = Value;
       }
       Written |= GetRegBit(Reg);
     }

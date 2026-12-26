@@ -707,6 +707,8 @@ static constexpr bool PreservesFPRRegs(IROps Op) {
   case OP_PUSHTWO:
   case OP_POP:
   case OP_POPTWO:
+  case OP_REPSCAS:
+  case OP_REPCMPS:
   case OP_PREFETCH:
   case OP_FENCE:
   case OP_LOADCONTEXT:
