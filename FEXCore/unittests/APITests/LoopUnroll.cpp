@@ -34,8 +34,12 @@ struct LoopTestResult {
   fextl::vector<IROps> EpilogueOps;
   bool CondSubHasInlineConst = false;
   bool CondSubHasMaterializedConst = false;
+  uint64_t GuardCondSubConst = 0;
+  bool HasGuardCondSubConst = false;
   uint64_t GuardSubOrAddConst = 0;
   bool HasGuardSubOrAddConst = false;
+  uint64_t EpilogueIVStep = 0;
+  uint64_t UnrolledFoldedIVStep = 0;
 
   bool WasUnrolled() const {
     return BlocksAfter == BlocksBefore + 2;
@@ -47,10 +51,14 @@ struct LoopTestResult {
     }
     const size_t EpiStores = Count(EpilogueOps, OP_STOREREGISTER);
     const size_t UnrStores = Count(UnrolledOps, OP_STOREREGISTER);
-    if (EpiStores == 0 || UnrStores % EpiStores != 0) {
-      return 0;
+    if (EpiStores > 0 && UnrStores > EpiStores && (UnrStores % EpiStores) == 0) {
+      return static_cast<uint32_t>(UnrStores / EpiStores);
     }
-    return static_cast<uint32_t>(UnrStores / EpiStores);
+    // Fault-free linear IV folding collapses K StoreRegister updates into 1 final update of K*Step.
+    if (EpilogueIVStep > 0 && UnrolledFoldedIVStep > 0 && (UnrolledFoldedIVStep % EpilogueIVStep) == 0) {
+      return static_cast<uint32_t>(UnrolledFoldedIVStep / EpilogueIVStep);
+    }
+    return 0;
   }
 
   static size_t Count(const fextl::vector<IROps>& Ops, IROps Op) {
@@ -169,16 +177,54 @@ LoopTestResult RunOnLoop(BuildBodyFn&& BuildLoopBody, LoopRunOptions Opts = {}) 
     Blocks.push_back(BlockNode);
   }
 
-  auto CollectOps = [&](Ref BlockNode, fextl::vector<IROps>& Out, bool IsGuard) {
+  auto ExtractStepConst = [&](Ref ValNode) -> uint64_t {
+    const auto* H = IR.GetOp<IROp_Header>(ValNode);
+    if (H->Op == OP_BFE) {
+      H = IR.GetOp<IROp_Header>(H->Args[0]);
+    }
+    if (H->Op != OP_ADD && H->Op != OP_SUB && H->Op != OP_ADDWITHFLAGS && H->Op != OP_SUBWITHFLAGS) {
+      return 0;
+    }
+    const auto* RHS = IR.GetOp<IROp_Header>(H->Args[1]);
+    if (RHS->Op == OP_INLINECONSTANT) {
+      return RHS->C<IROp_InlineConstant>()->Constant;
+    }
+    if (RHS->Op == OP_CONSTANT) {
+      const uint64_t C = RHS->C<IROp_Constant>()->Constant;
+      return (C == UINT64_MAX) ? 1ULL : C;
+    }
+    return 0;
+  };
+
+  auto CollectOps = [&](Ref BlockNode, fextl::vector<IROps>& Out, bool IsGuard, bool IsUnrolled, bool IsEpilogue) {
     for (auto [Node, IROp] : IR.GetCode(BlockNode)) {
       Out.push_back(IROp->Op);
       if (IROp->Op == OP_CONDSUBNZCV) {
         const auto* CS = IROp->C<IROp_CondSubNZCV>();
-        const auto Src2Op = IR.GetOp<IROp_Header>(CS->Src2)->Op;
-        if (Src2Op == OP_INLINECONSTANT) {
+        const auto* Src2Hdr = IR.GetOp<IROp_Header>(CS->Src2);
+        if (Src2Hdr->Op == OP_INLINECONSTANT) {
           Res.CondSubHasInlineConst = true;
-        } else if (Src2Op == OP_CONSTANT) {
+          if (IsGuard) {
+            Res.GuardCondSubConst = Src2Hdr->C<IROp_InlineConstant>()->Constant;
+            Res.HasGuardCondSubConst = true;
+          }
+        } else if (Src2Hdr->Op == OP_CONSTANT) {
           Res.CondSubHasMaterializedConst = true;
+          if (IsGuard) {
+            Res.GuardCondSubConst = Src2Hdr->C<IROp_Constant>()->Constant;
+            Res.HasGuardCondSubConst = true;
+          }
+        }
+      }
+      if (IROp->Op == OP_STOREREGISTER) {
+        const PhysicalRegister PR(Node);
+        if (PR.Class == static_cast<uint8_t>(RegClass::GPRFixed) && PR.Reg == 1) {
+          const uint64_t Step = ExtractStepConst(IR.GetNode(IROp->Args[0]));
+          if (IsEpilogue && Step > 0) {
+            Res.EpilogueIVStep = Step;
+          } else if (IsUnrolled && Step > 0) {
+            Res.UnrolledFoldedIVStep = Step;
+          }
         }
       }
       if (IsGuard && (IROp->Op == OP_SUBNZCV || IROp->Op == OP_ADDNZCV)) {
@@ -196,11 +242,11 @@ LoopTestResult RunOnLoop(BuildBodyFn&& BuildLoopBody, LoopRunOptions Opts = {}) 
 
   if (Res.WasUnrolled() && Blocks.size() >= 5) {
     // Preheader -> Guard -> Unrolled -> Epilogue -> Exit...
-    CollectOps(Blocks[1], Res.GuardOps, /*IsGuard=*/true);
-    CollectOps(Blocks[2], Res.UnrolledOps, /*IsGuard=*/false);
-    CollectOps(Blocks[3], Res.EpilogueOps, /*IsGuard=*/false);
+    CollectOps(Blocks[1], Res.GuardOps, /*IsGuard=*/true, /*IsUnrolled=*/false, /*IsEpilogue=*/false);
+    CollectOps(Blocks[2], Res.UnrolledOps, /*IsGuard=*/false, /*IsUnrolled=*/true, /*IsEpilogue=*/false);
+    CollectOps(Blocks[3], Res.EpilogueOps, /*IsGuard=*/false, /*IsUnrolled=*/false, /*IsEpilogue=*/true);
   } else if (Blocks.size() >= 3) {
-    CollectOps(Blocks[1], Res.EpilogueOps, /*IsGuard=*/false);
+    CollectOps(Blocks[1], Res.EpilogueOps, /*IsGuard=*/false, /*IsUnrolled=*/false, /*IsEpilogue=*/true);
   }
 
   return Res;
@@ -762,7 +808,7 @@ TEST_CASE("LoopUnroll IR - negative safety filters") {
                 }).WasUnrolled());
   }
 
-  SECTION("Compare using pre-update IV before IV update is rejected") {
+  SECTION("Compare using pre-update IV before IV update unrolls 4x with (K-1)*Step guard") {
     const auto Res = RunOnLoop(
       [](IREmitter& IREmit, Ref Loop, Ref Exit) {
         Ref IV = LoadGPR(IREmit, 1);
@@ -774,7 +820,9 @@ TEST_CASE("LoopUnroll IR - negative safety filters") {
         IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
       },
       {.APFLG = true});
-    CHECK_FALSE(Res.WasUnrolled());
+    REQUIRE(Res.UnrollFactor() == 4);
+    CHECK(Res.HasGuardCondSubConst);
+    CHECK(Res.GuardCondSubConst == 3);
   }
 
   SECTION("Mismatched IV update width (32-bit) vs compare width (64-bit) is rejected") {
