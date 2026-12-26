@@ -23,7 +23,7 @@
   "Instructions": {
     "vpcmpeqd + vpgatherdd": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 32,
+      "ExpectedInstructionCount": 30,
       "Comment": [
         "Setting the mask to all-ones using vpcmpeqd, and then performing the gather operation.",
         "This is an idiom emitted by Clang for an unmasked gather.",
@@ -34,10 +34,8 @@
         "vpgatherdd ymm0, [ymm1*4 + rax], ymm2"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #224]",
-        "cmeq v18.4s, v18.4s, v18.4s",
-        "cmeq v2.4s, v2.4s, v2.4s",
-        "ldp q3, q4, [x28, #192]",
+        "movi v18.16b, #0xff",
+        "ldr q2, [x28, #208]",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -48,10 +46,10 @@
         "ldr w3, [x4, w3, sxtw #2]",
         "bfi x0, x1, #32, #32",
         "bfi x2, x3, #32, #32",
-        "fmov d5, x0",
-        "fmov v5.D[1], x2",
-        "fmov x0, d4",
-        "fmov x2, v4.D[1]",
+        "fmov d0, x0",
+        "fmov v0.D[1], x2",
+        "fmov x0, d2",
+        "fmov x2, v2.D[1]",
         "lsr x1, x0, #32",
         "lsr x3, x2, #32",
         "ldr w0, [x4, w0, sxtw #2]",
@@ -62,10 +60,10 @@
         "bfi x2, x3, #32, #32",
         "fmov d3, x0",
         "fmov v3.D[1], x2",
+        "mov v16.16b, v0.16b",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q3, [x28, #192]",
-        "mov v16.16b, v5.16b"
+        "str q3, [x28, #192]"
       ]
     },
     "sha256rnds2 + pshufd + sha256rnds2": {

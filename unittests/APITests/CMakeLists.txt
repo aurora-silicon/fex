@@ -1,5 +1,6 @@
 set(TESTS
   AddrCacheAnchor
+  AdvSIMDMaskedGather
   Allocator
   Arm64ECExceptionDispatch
   Arm64ECFastLeaves
@@ -167,6 +168,7 @@ target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(DivColdStub PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(GatherMaskMovBMI2 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(AdvSIMDMaskedGather PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(HardwareTSO PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(InlineSMCChecks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(IntMulAddFusion PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -196,6 +198,7 @@ target_include_directories(Wow64ExceptionDispatch PRIVATE "${CMAKE_SOURCE_DIR}/S
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(X87Math PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
+  target_link_libraries(AdvSIMDMaskedGather PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECFusedEntry PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECIndirectTrampoline PRIVATE vixl::vixl)
@@ -219,6 +222,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
 endif()
 if (ENABLE_VIXL_SIMULATOR)
+  target_compile_definitions(AdvSIMDMaskedGather PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECFusedEntry PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECIndirectTrampoline PRIVATE VIXL_SIMULATOR=1)

@@ -115,16 +115,17 @@
     },
     "vgatherdps ymm0, [ymm1*4 + rax], ymm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 36,
+      "ExpectedInstructionCount": 34,
       "x86Insts": [
         "vgatherdps ymm0, [ymm1*4 + rax], ymm2"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
-        "smaxv s0, v18.4s",
+        "smax v0.4s, v18.4s, v4.4s",
+        "smaxv s0, v0.4s",
         "fmov w0, s0",
-        "tbz w0, #31, #+0x88",
+        "tbz w0, #31, #+0x7c",
         "fmov x0, d17",
         "fmov x2, v17.D[1]",
         "lsr x1, x0, #32",
@@ -137,9 +138,6 @@
         "bfi x2, x3, #32, #32",
         "fmov d5, x0",
         "fmov v5.D[1], x2",
-        "smaxv s0, v4.4s",
-        "fmov w0, s0",
-        "tbz w0, #31, #+0xac",
         "fmov x0, d3",
         "fmov x2, v3.D[1]",
         "lsr x1, x0, #32",
@@ -150,11 +148,11 @@
         "ldr w3, [x4, w3, sxtw #2]",
         "bfi x0, x1, #32, #32",
         "bfi x2, x3, #32, #32",
-        "fmov d2, x0",
-        "fmov v2.D[1], x2",
+        "fmov d6, x0",
+        "fmov v6.D[1], x2",
         "movi v18.2d, #0x0",
         "stp xzr, xzr, [x28, #224]",
-        "str q2, [x28, #192]",
+        "str q6, [x28, #192]",
         "mov v16.16b, v5.16b"
       ]
     },

@@ -248,18 +248,21 @@ enum OpTrait : uint16_t {
   TRAIT_DEMAND = 1U << 6,
   // FindWork may read Needed[ID] for this op (produces a dest value).
   TRAIT_NEEDS_ID = 1U << 7,
-  // Bits [10:8]: IR::GetRAArgs(Op).
+  // Bits [11:8]: IR::GetRAArgs(Op).
   TRAIT_ARGS_SHIFT = 8U,
-  TRAIT_ARGS_MASK = 7U << 8U,
+  TRAIT_ARGS_MASK = 15U << 8U,
   // Zero-arg non-barrier, non-pure, non-pattern, non-SRA op (complete no-op in FindWork).
-  TRAIT_SKIP = 1U << 11,
+  TRAIT_SKIP = 1U << 12,
   // Zero-arg barrier, non-pure, non-pattern, non-SRA op (only resets Overwritten in FindWork).
-  TRAIT_BARRIER_ONLY = 1U << 12,
+  TRAIT_BARRIER_ONLY = 1U << 13,
 };
 
 constexpr auto OpTraits = [] {
   std::array<uint16_t, OP_LAST + 1> Ret {};
   for (size_t Op = 0; Op < Ret.size(); ++Op) {
+    if (IR::IRRAArgs[Op] > (TRAIT_ARGS_MASK >> TRAIT_ARGS_SHIFT)) {
+      std::abort();
+    }
     uint16_t T = static_cast<uint16_t>(IR::IRRAArgs[Op] << TRAIT_ARGS_SHIFT);
     if (!IsNonBarrierOp(IROps(Op))) {
       T |= TRAIT_BARRIER;

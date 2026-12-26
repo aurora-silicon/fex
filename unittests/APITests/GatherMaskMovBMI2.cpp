@@ -17,6 +17,7 @@
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/TypeDefines.h>
 #include <FEXCore/fextl/vector.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -28,11 +29,13 @@
 #include <csignal>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <optional>
 #include <sys/mman.h>
+#include <unistd.h>
 
 namespace {
 class EmptyLayer final : public FEXCore::Config::Layer {
@@ -183,7 +186,7 @@ struct AdvSIMDBMI2Env {
   FEXCore::Core::CPUState::gdt_segment GDT[32] {};
   uint8_t* Mem {};
   void* OwnedCallRetStack {};
-  static constexpr size_t PageSize = 4096;
+  size_t PageSize {};
   // Layout:
   //   Page 0: Code
   //   Page 1: Stack
@@ -191,10 +194,13 @@ struct AdvSIMDBMI2Env {
   //   Page 3: GuardPage (PROT_NONE)
   //   Page 4: DataAfterGuard (RW)
   //   Page 5: DataTable (RW)
-  static constexpr size_t TotalMemSize = PageSize * 6;
-  static constexpr uint64_t SentinelStopRIP = 0x0000'7FFF'DEAD'1234ULL;
+  size_t TotalMemSize {};
+  uint64_t StopRIP {};
 
   explicit AdvSIMDBMI2Env(bool SlowVectorPairLoads = false, bool IsInstCountCI = false) {
+    PageSize = std::max<size_t>(FEXCore::Utils::FEX_PAGE_SIZE, static_cast<size_t>(::sysconf(_SC_PAGESIZE)));
+    TotalMemSize = PageSize * 6;
+
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -216,13 +222,13 @@ struct AdvSIMDBMI2Env {
     HostFeatures.SupportsSVEBitPerm = false;
     HostFeatures.ProcessFeatures.SupportsSVE128 = false;
     HostFeatures.ProcessFeatures.SupportsSVE256 = false;
+    HostFeatures.SVEVectorLengthInBytes = 0;
     HostFeatures.ProcessFeatures.SupportsAVX = true;
 
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
     REQUIRE(CTX->InitCore());
-    CTX->SetHardwareTSOSupport(true);
     Thread = CTX->CreateThread();
     REQUIRE(Thread != nullptr);
 
@@ -250,9 +256,10 @@ struct AdvSIMDBMI2Env {
     std::memset(Mem, 0xCC, PageSize);
     std::memset(Mem + PageSize, 0, PageSize * 5);
     REQUIRE(mprotect(GuardPage(), PageSize, PROT_NONE) == 0);
+    StopRIP = reinterpret_cast<uint64_t>(Mem + PageSize + PageSize - 64);
 
     const auto SigCfg = Impl()->Dispatcher->MakeSignalDelegatorConfig();
-    Thread->LookupCache->AddBlockMapping(Thread, SentinelStopRIP, {}, reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
+    Thread->LookupCache->AddBlockMapping(Thread, StopRIP, {}, reinterpret_cast<void*>(SigCfg.ThreadStopHandlerAddressSpillSRA));
   }
 
   ~AdvSIMDBMI2Env() {
@@ -261,6 +268,9 @@ struct AdvSIMDBMI2Env {
       FEXCore::Allocator::munmap(Mem, TotalMemSize);
     }
     if (Thread) {
+      if (OwnedCallRetStack && Thread->CallRetStackBase == OwnedCallRetStack) {
+        Thread->CallRetStackBase = nullptr;
+      }
       CTX->DestroyThread(Thread);
     }
     if (OwnedCallRetStack && OwnedCallRetStack != MAP_FAILED) {
@@ -278,7 +288,7 @@ struct AdvSIMDBMI2Env {
     return reinterpret_cast<uint64_t>(Mem);
   }
   uint8_t* StackTop() const {
-    return Mem + PageSize + 2048;
+    return Mem + PageSize + PageSize / 2;
   }
   uint8_t* DataBeforeGuard() const {
     return Mem + PageSize * 2;
@@ -336,7 +346,7 @@ struct AdvSIMDBMI2Env {
   void RunLoadedGuest(uint64_t RdiVal = 0) {
     auto* Frame = Thread->CurrentFrame;
     auto* SP = reinterpret_cast<uint64_t*>(StackTop());
-    *SP = SentinelStopRIP;
+    *SP = StopRIP;
     Frame->State.gregs[FEXCore::X86State::REG_RSP] = reinterpret_cast<uint64_t>(SP);
     Frame->State.gregs[FEXCore::X86State::REG_RDI] = RdiVal;
     Frame->State.rip = CodeRIP();
@@ -348,6 +358,30 @@ struct AdvSIMDBMI2Env {
     RunLoadedGuest(RdiVal);
   }
 };
+
+bool IsBranchEncoding(uint32_t W) {
+  // B / BL
+  if ((W & 0x7C000000U) == 0x14000000U) {
+    return true;
+  }
+  // B.cond
+  if ((W & 0xFF000010U) == 0x54000000U) {
+    return true;
+  }
+  // CBZ / CBNZ
+  if ((W & 0x7E000000U) == 0x34000000U) {
+    return true;
+  }
+  // TBZ / TBNZ
+  if ((W & 0x7E000000U) == 0x36000000U) {
+    return true;
+  }
+  // BR / BLR / RET
+  if ((W & 0xFE1FFC1FU) == 0xD61F0000U) {
+    return true;
+  }
+  return false;
+}
 
 #ifdef VIXL_SIMULATOR
 // Signal helper for verifying fault atomicity on PROT_NONE pages under VIXL simulator.
@@ -375,30 +409,6 @@ struct ScopedSegvCatcher {
     sigaction(SIGSEGV, &Old, nullptr);
   }
 };
-
-bool IsBranchEncoding(uint32_t W) {
-  // B / BL
-  if ((W & 0x7C000000U) == 0x14000000U) {
-    return true;
-  }
-  // B.cond
-  if ((W & 0xFF000010U) == 0x54000000U) {
-    return true;
-  }
-  // CBZ / CBNZ
-  if ((W & 0x7E000000U) == 0x34000000U) {
-    return true;
-  }
-  // TBZ / TBNZ
-  if ((W & 0x7E000000U) == 0x36000000U) {
-    return true;
-  }
-  // BR / BLR / RET
-  if ((W & 0xFE1FFC1FU) == 0xD61F0000U) {
-    return true;
-  }
-  return false;
-}
 #endif
 } // namespace
 
@@ -448,7 +458,6 @@ TEST_CASE("AdvSIMD Masked Load/Store - hot path codegen uses single ldr/ldp/str/
   }
 }
 
-#ifdef VIXL_SIMULATOR
 TEST_CASE("AdvSIMD Masked Loads - 128/256-bit d/q/ps/pd all mask patterns, guard pages, Dst==Mask, NZCV") {
   struct LoadVariant {
     const char* Name;
@@ -694,9 +703,9 @@ TEST_CASE("AdvSIMD Gathers - all 8 opcodes x 128/256-bit x scales 1/2/4/8, negat
   };
 
   AdvSIMDBMI2Env Env;
-  // Populate DataTable (4096 bytes) with deterministic pattern; base sits at +2048 so negative indices are valid!
-  uint8_t* TableBase = Env.DataTable() + 2048;
-  for (size_t i = 0; i < AdvSIMDBMI2Env::PageSize; ++i) {
+  // Populate DataTable with deterministic pattern; base sits at +PageSize/2 so negative indices are valid!
+  uint8_t* TableBase = Env.DataTable() + Env.PageSize / 2;
+  for (size_t i = 0; i < Env.PageSize; ++i) {
     Env.DataTable()[i] = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
   }
 
@@ -813,6 +822,7 @@ TEST_CASE("AdvSIMD Gathers - all 8 opcodes x 128/256-bit x scales 1/2/4/8, negat
   }
 }
 
+#ifdef VIXL_SIMULATOR
 TEST_CASE("AdvSIMD Fault Atomicity - active-lane fault preserves architectural XMM Dst and gather Mask") {
   ScopedSegvCatcher Catcher;
 
@@ -833,7 +843,7 @@ TEST_CASE("AdvSIMD Fault Atomicity - active-lane fault preserves architectural X
     // Initialize simulator architectural registers matching FEX SRA mapping.
     auto* Frame = Env.Thread->CurrentFrame;
     auto* SP = reinterpret_cast<uint64_t*>(Env.StackTop());
-    *SP = AdvSIMDBMI2Env::SentinelStopRIP;
+    *SP = Env.StopRIP;
     Frame->State.gregs[FEXCore::X86State::REG_RSP] = reinterpret_cast<uint64_t>(SP);
     Frame->State.gregs[FEXCore::X86State::REG_RDI] = RdiVal;
 
@@ -925,7 +935,7 @@ TEST_CASE("AdvSIMD Fault Atomicity - active-lane fault preserves architectural X
     AppendVexGatherRdi(Code, /*W=*/false, /*L=*/false, /*mask=*/2, 0x90, /*dst=*/0, /*idx=*/1, 4);
     Code.push_back(0xC3);
 
-    uint8_t* Base = Env.DataTable() + 2048;
+    uint8_t* Base = Env.DataTable() + Env.PageSize / 2;
     const int32_t BadIdx = static_cast<int32_t>((Env.GuardPage() - Base) / 4);
     std::array<int32_t, 4> Idx32 = {0, 1, BadIdx, 2};
     std::array<uint64_t, 4> IdxYmm {};
@@ -938,6 +948,7 @@ TEST_CASE("AdvSIMD Fault Atomicity - active-lane fault preserves architectural X
                       {0x0000'0000'FFFF'FFFFULL, 0x0000'0000'FFFF'FFFFULL, 0, 0}, true);
   }
 }
+#endif
 
 TEST_CASE("BMI2 PDEP/PEXT - constant-mask codegen is branchless and compact across all tiers") {
   AdvSIMDBMI2Env Env(/*SlowVectorPairLoads=*/false, /*IsInstCountCI=*/true);
@@ -1238,4 +1249,3 @@ TEST_CASE("BMI2 PDEP/PEXT - variable-mask Dispatcher helper (all popcounts, alia
     }
   }
 }
-#endif

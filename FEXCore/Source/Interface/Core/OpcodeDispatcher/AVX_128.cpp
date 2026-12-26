@@ -183,6 +183,13 @@ void OpDispatchBuilder::AVX128_VectorALU(OpcodeArgs, IROps IROp, IR::OpSize Elem
   const auto SrcSize = GetSrcSize(Op);
   const auto Is128Bit = SrcSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
+  if (IROp == IR::OP_VCMPEQ && Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR) {
+    Ref AllOnes = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0xFF);
+    RefPair Result {.Low = AllOnes, .High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : AllOnes};
+    AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
+    return;
+  }
+
   auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
   auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
   DeriveOp(Result_Low, IROp, _VAdd(OpSize::i128Bit, ElementSize, Src1.Low, Src2.Low));
@@ -2288,6 +2295,14 @@ OpDispatchBuilder::RefPair OpDispatchBuilder::AVX128_VPGatherImpl(OpcodeArgs, Op
 
   const auto AddrSize = GetGatherAddressSize(Op);
 
+  if (!Is128Bit && !CTX->HostFeatures.SupportsSVE() && MaskAllOnesLow == MaskAllOnesHigh &&
+      !(AddrElementSize == OpSize::i64Bit && ElementLoadSize == OpSize::i32Bit)) {
+    RefPair Result = AllocatePair(RegClass::FPR, OpSize::i128Bit);
+    _VLoadVectorGatherMaskedPair(OpSize::i128Bit, ElementLoadSize, Dest.Low, Dest.High, Mask.Low, Mask.High, BaseAddr, VSIB.Low, VSIB.High,
+                                 AddrElementSize, VSIB.Scale, AddrSize, MaskAllOnesLow, Result.Low, Result.High);
+    return Result;
+  }
+
   RefPair Result {};
   ///< Calculate the low-half.
   Result.Low = _VLoadVectorGatherMasked(OpSize::i128Bit, ElementLoadSize, Dest.Low, Mask.Low, BaseAddr, VSIB.Low, VSIB.High,
@@ -2295,12 +2310,6 @@ OpDispatchBuilder::RefPair OpDispatchBuilder::AVX128_VPGatherImpl(OpcodeArgs, Op
 
   if (Is128Bit) {
     Result.High = LoadZeroVector(OpSize::i128Bit);
-    if (AddrElementSize == OpSize::i64Bit && ElementLoadSize == OpSize::i32Bit) {
-      // Special case for the 128-bit gather load using 64-bit address indexes with 32-bit results.
-      // Only loads two 32-bit elements in to the lower 64-bits of the first destination.
-      // Bits [255:65] all become zero.
-      Result.Low = _VZip(OpSize::i128Bit, OpSize::i64Bit, Result.Low, Result.High);
-    }
   } else {
     RefPair AddrAddressing {};
 
@@ -2378,11 +2387,6 @@ OpDispatchBuilder::RefPair OpDispatchBuilder::AVX128_VPGatherQPSImpl(OpcodeArgs,
   Result.Low =
     _VLoadVectorGatherMaskedQPS(OpSize::i128Bit, OpSize::i32Bit, Dest, Mask, BaseAddr, VSIB.Low, VSIB.High, VSIB.Scale, AddrSize, MaskAllOnes);
   Result.High = LoadZeroVector(OpSize::i128Bit);
-  if (VSIB.High == Invalid()) {
-    // Special case for only loading two floats.
-    // The upper 64-bits of the lower lane also gets zero.
-    Result.Low = _VZip(OpSize::i128Bit, OpSize::i64Bit, Result.Low, Result.High);
-  }
 
   return Result;
 }
@@ -2401,13 +2405,8 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
   const size_t NumAddrElementBytes = std::min<size_t>(IR::OpSizeToSize(Size), (NumDataElements * IR::OpSizeToSize(AddrElementSize)));
   const bool NeedsHighAddrBytes = NumAddrElementBytes > IR::OpSizeToSize(OpSize::i128Bit);
 
-  auto Dest = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
-  auto VSIB = AVX128_LoadVSIB(Op, Op->Src[0], Op->Flags, AddrElementSize, NeedsHighAddrBytes);
-  auto Mask = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
-
-  // Check if the mask was computed from a self comparison, which indicates an all-ones mask.
-  // This is a compiler idiom for an unmasked gather. In this case, we can apply a peephole and skip
-  // all mask checks in the codegen, reducing codesize substantially.
+  // Check if the mask was computed from an all-ones idiom (e.g. vpcmpeq self-equality).
+  // Detect this before loading Dest so dead incoming halves are never fetched from CPUState.
   bool MaskAllOnesLow = false;
   bool MaskAllOnesHigh = false;
   if (Op->Src[1].IsGPR()) {
@@ -2418,6 +2417,28 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
 
     MaskAllOnesLow = LowDef && IsValueVectorAllOnes(WrapNode(LowDef));
     MaskAllOnesHigh = !Is128Bit && HighDef && IsValueVectorAllOnes(WrapNode(HighDef));
+  }
+
+  RefPair Dest {};
+  if (Op->Dest.IsGPR()) {
+    const auto DestXMM = Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0;
+    Dest.Low = MaskAllOnesLow ? Invalid() : AVX128_LoadXMMRegister(DestXMM, false);
+    if (!Is128Bit) {
+      Dest.High = MaskAllOnesHigh ? Invalid() : AVX128_LoadXMMRegister(DestXMM, true);
+    }
+  } else {
+    Dest = AVX128_LoadSource_WithOpSize(Op, Op->Dest, Op->Flags, !Is128Bit);
+  }
+  auto VSIB = AVX128_LoadVSIB(Op, Op->Src[0], Op->Flags, AddrElementSize, NeedsHighAddrBytes);
+  RefPair Mask {};
+  if (Op->Src[1].IsGPR()) {
+    const auto MaskXMM = Op->Src[1].Data.GPR.GPR - X86State::REG_XMM_0;
+    Mask.Low = MaskAllOnesLow ? Invalid() : AVX128_LoadXMMRegister(MaskXMM, false);
+    if (!Is128Bit) {
+      Mask.High = MaskAllOnesHigh ? Invalid() : AVX128_LoadXMMRegister(MaskXMM, true);
+    }
+  } else {
+    Mask = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
   }
 
   bool NeedsSVEScale = (VSIB.Scale == 2 || VSIB.Scale == 8) || (VSIB.BaseAddr == Invalid() && VSIB.Scale != 1);
