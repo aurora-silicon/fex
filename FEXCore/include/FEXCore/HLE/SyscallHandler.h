@@ -87,6 +87,22 @@ constexpr bool IsArm64ECInlinePureTEBLeafKind(Arm64ECFastLeafKind Kind) {
   }
 }
 
+// True for Wine synchronization fast leaves (CriticalSection and SRWLock) that inline their
+// hot uncontended FEAT_LSE path directly at ARM64EC direct-CALL and tail-JMP sites (eliding
+// CallRetStack push/pop/verify and stub call/ret on the hot path; native/hop/IAT revocation
+// or unmap requires a full JIT code drop).
+constexpr bool IsArm64ECInlineLockLeafKind(Arm64ECFastLeafKind Kind) {
+  switch (Kind) {
+  case Arm64ECFastLeafKind::FastEnterCS:
+  case Arm64ECFastLeafKind::FastLeaveCS:
+  case Arm64ECFastLeafKind::FastAcquireSRWEx:
+  case Arm64ECFastLeafKind::FastAcquireSRWSh:
+  case Arm64ECFastLeafKind::FastReleaseSRWSh:
+  case Arm64ECFastLeafKind::FastReleaseSRWEx: return true;
+  default: return false;
+  }
+}
+
 // True for fast leaves that have a direct-CALL (PushCallRet == true) CallRetStack-eliding
 // Dispatcher stub (`*Direct`).
 constexpr bool HasArm64ECDirectCallLeafStub(Arm64ECFastLeafKind Kind) {
