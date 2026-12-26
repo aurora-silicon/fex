@@ -6337,11 +6337,11 @@ Ref OpDispatchBuilder::PCMPXSTRXImplicitValidVec(OpSize ElementSize, Ref Src, Re
 
   const uint32_t NumElements = IR::NumElements(OpSize::i128Bit, ElementSize);
   Ref Nulls = _VCMPEQZ(OpSize::i128Bit, ElementSize, Src);
-  Ref VecN = _VectorImm(OpSize::i128Bit, ElementSize, NumElements);
-  Ref FirstNull = _VUMinV(OpSize::i128Bit, ElementSize, _VBSL(OpSize::i128Bit, Nulls, Indices, VecN));
+  // NUL lanes keep their index (0..N-1); non-NUL lanes saturate to 0xFF/0xFFFF (> N-1 unsigned).
+  Ref FirstNull = _VUMinV(OpSize::i128Bit, ElementSize, _VOrn(OpSize::i128Bit, Indices, Nulls));
   Ref FirstNullGPR = _VExtractToGPR(OpSize::i128Bit, ElementSize, FirstNull, 0);
   OutFlagWord = _Sub(OpSize::i64Bit, FirstNullGPR, _InlineConstant(NumElements));
-  return _VCMPGT(OpSize::i128Bit, ElementSize, _VDupElement(OpSize::i128Bit, ElementSize, FirstNull, 0), Indices);
+  return _VUCMPGT(OpSize::i128Bit, ElementSize, _VDupElement(OpSize::i128Bit, ElementSize, FirstNull, 0), Indices);
 }
 
 // Computes the 128-bit valid-lane vector mask for an explicit-length string using pure,
@@ -6380,7 +6380,7 @@ Ref OpDispatchBuilder::PCMPXSTRXExplicitValidVec(OpSize ElementSize, OpSize Leng
     OutAllValid = false;
     OutAllInvalid = false;
     OutFlagWord = Constant(~0ULL);
-    return _VCMPGT(OpSize::i128Bit, ElementSize, _VectorImm(OpSize::i128Bit, ElementSize, AbsVal), Indices);
+    return _VUCMPGT(OpSize::i128Bit, ElementSize, _VectorImm(OpSize::i128Bit, ElementSize, AbsVal), Indices);
   }
 
   OutAllValid = false;
@@ -6403,14 +6403,12 @@ Ref OpDispatchBuilder::PCMPXSTRXExplicitValidVec(OpSize ElementSize, OpSize Leng
   if (CTX->HostFeatures.SupportsCSSC) {
     SatLen = _UMin(LengthSize, AbsLength, _InlineConstant(NumElements));
   } else {
+    // When AbsLength < NumElements, ShortMask is ~0 so SatLen = AbsLength; otherwise
+    // ShortMask is 0 so SatLen = ~0 (low element 0xFF/0xFFFF, strictly > all Indices unsigned).
     Ref ShortMask = _Ashr(OpSize::i64Bit, Diff, Constant(63));
-    if (LengthSize == OpSize::i32Bit) {
-      SatLen = _Add(OpSize::i64Bit, _And(OpSize::i64Bit, Diff, ShortMask), _InlineConstant(NumElements));
-    } else {
-      SatLen = _Or(OpSize::i64Bit, _And(OpSize::i64Bit, AbsLength, ShortMask), _Andn(OpSize::i64Bit, Constant(NumElements), ShortMask));
-    }
+    SatLen = _Ornror(OpSize::i64Bit, AbsLength, ShortMask, 0);
   }
-  return _VCMPGT(OpSize::i128Bit, ElementSize, _VDupFromGPR(OpSize::i128Bit, ElementSize, SatLen), Indices);
+  return _VUCMPGT(OpSize::i128Bit, ElementSize, _VDupFromGPR(OpSize::i128Bit, ElementSize, SatLen), Indices);
 }
 
 void OpDispatchBuilder::PCMPXSTRXOpImpl(OpcodeArgs, bool IsExplicit, bool IsMask, bool IsAVX) {
@@ -6512,15 +6510,7 @@ void OpDispatchBuilder::PCMPXSTRXOpImpl(OpcodeArgs, bool IsExplicit, bool IsMask
         Valid1Vec = PCMPXSTRXExplicitValidVec(ElementSize, LengthSize, LoadGPRRegister(X86State::REG_RAX), Indices, Src1FlagWord,
                                               Valid1AllValid, Valid1AllInvalid);
       } else {
-        Ref Src1InvalidMask = PCMPXSTRXImplicitInvalidMask(ElementSize, Src1);
-        Src1FlagWord = Src1InvalidMask;
-        uint64_t Inv1Const {};
-        if (IsValueConstant(WrapNode(Src1InvalidMask), &Inv1Const) && Inv1Const == ~0ULL) {
-          Valid1AllInvalid = true;
-          Valid1Vec = LoadZeroVector(OpSize::i128Bit);
-        } else {
-          Valid1Vec = _VNot(OpSize::i128Bit, PCMPXSTRXExpandMask(ElementSize, Src1InvalidMask));
-        }
+        Valid1Vec = PCMPXSTRXImplicitValidVec(ElementSize, Src1, Indices, Src1FlagWord, Valid1AllInvalid);
       }
 
       if (Valid1AllValid && Valid2AllValid) {
@@ -6557,38 +6547,61 @@ void OpDispatchBuilder::PCMPXSTRXOpImpl(OpcodeArgs, bool IsExplicit, bool IsMask
         VecMatches = (Polarity == CPU::Polarity::Negative || Polarity == CPU::Polarity::NegativeMasked) ? _VNot(OpSize::i128Bit, Match) : Match;
       } else {
         Ref Equal = _VCMPEQ(OpSize::i128Bit, ElementSize, Src1, Src2);
-        Ref BothValid = _VAnd(OpSize::i128Bit, Valid1Vec, Valid2Vec);
-        Ref EitherValid = _VOr(OpSize::i128Bit, Valid1Vec, Valid2Vec);
         if (Polarity == CPU::Polarity::Negative) {
-          VecMatches = _VAndn(OpSize::i128Bit, EitherValid, _VAnd(OpSize::i128Bit, Equal, BothValid));
+          // (V1 & ~Equal) | (V1 ^ V2)
+          VecMatches = _VOr(OpSize::i128Bit, _VAndn(OpSize::i128Bit, Valid1Vec, Equal), _VXor(OpSize::i128Bit, Valid1Vec, Valid2Vec));
         } else if (Polarity == CPU::Polarity::NegativeMasked) {
+          // (V2 & ~Equal) | ~V1
           VecMatches = _VOrn(OpSize::i128Bit, _VAndn(OpSize::i128Bit, Valid2Vec, Equal), Valid1Vec);
         } else {
-          VecMatches = _VOrn(OpSize::i128Bit, _VAnd(OpSize::i128Bit, Equal, BothValid), EitherValid);
+          // (Equal | ~V1) & ~(V1 ^ V2)
+          VecMatches = _VAndn(OpSize::i128Bit, _VOrn(OpSize::i128Bit, Equal, Valid1Vec), _VXor(OpSize::i128Bit, Valid1Vec, Valid2Vec));
         }
       }
       break;
     }
     case CPU::AggregationOp::EqualAny: {
-      Ref Src1InvalidMask = IsExplicit ? PCMPXSTRXExplicitInvalidMask(ElementSize, LengthSize, LoadGPRRegister(X86State::REG_RAX)) :
-                                         PCMPXSTRXImplicitInvalidMask(ElementSize, Src1);
-      Src1FlagWord = Src1InvalidMask;
-
-      uint64_t Inv1Const {};
-      const bool Inv1IsConst = IsValueConstant(WrapNode(Src1InvalidMask), &Inv1Const);
       Ref RawVec {};
-      if (Inv1IsConst && Inv1Const == ~0ULL) {
-        RawVec = LoadZeroVector(OpSize::i128Bit);
-      } else {
-        const bool Inv1IsZero = Inv1IsConst && Inv1Const == 0ULL;
-        Ref SanitizedSrc1 = SanitizeSrc1(Src1InvalidMask, Inv1IsZero);
-        if (IsWords) {
-          RawVec = EqualAnyWordsVec(SanitizedSrc1);
-          if (!Inv1IsZero) {
-            Ref Src1EmptyVec = _VDupFromGPR(OpSize::i128Bit, OpSize::i16Bit, _Sbfe(OpSize::i64Bit, 1, 0, Src1InvalidMask));
-            RawVec = _VAndn(OpSize::i128Bit, RawVec, Src1EmptyVec);
-          }
+      if (IsWords) {
+        bool Valid1AllValid = false;
+        bool Valid1AllInvalid = false;
+        Ref Valid1Vec = IsExplicit ? PCMPXSTRXExplicitValidVec(OpSize::i16Bit, LengthSize, LoadGPRRegister(X86State::REG_RAX), Indices,
+                                                               Src1FlagWord, Valid1AllValid, Valid1AllInvalid) :
+                                     PCMPXSTRXImplicitValidVec(OpSize::i16Bit, Src1, Indices, Src1FlagWord, Valid1AllInvalid);
+        if (Valid1AllInvalid) {
+          RawVec = LoadZeroVector(OpSize::i128Bit);
         } else {
+          Ref SanitizedSrc1 =
+            Valid1AllValid ? Src1 : _VBSL(OpSize::i128Bit, Valid1Vec, Src1, _VDupElement(OpSize::i128Bit, OpSize::i16Bit, Src1, 0));
+          RawVec = EqualAnyWordsVec(SanitizedSrc1);
+          if (!Valid1AllValid) {
+            RawVec = _VAnd(OpSize::i128Bit, RawVec, _VDupElement(OpSize::i128Bit, OpSize::i16Bit, Valid1Vec, 0));
+          }
+        }
+      } else if (!IsExplicit) {
+        bool Valid1AllInvalid = false;
+        Ref Valid1Vec = PCMPXSTRXImplicitValidVec(OpSize::i8Bit, Src1, Indices, Src1FlagWord, Valid1AllInvalid);
+        if (Valid1AllInvalid) {
+          RawVec = LoadZeroVector(OpSize::i128Bit);
+        } else {
+          Ref SanitizedSrc1 = _VBSL(OpSize::i128Bit, Valid1Vec, Src1, _VDupElement(OpSize::i128Bit, OpSize::i8Bit, Src1, 0));
+          Ref Src1InvalidMask = _Not(OpSize::i64Bit, PCMPXSTRXPackMask(OpSize::i8Bit, Valid1Vec));
+          Src1FlagWord = Src1InvalidMask;
+          RawVec = _AllocateFPR(OpSize::i128Bit, OpSize::i8Bit);
+          Ref Temp = _AllocateFPR(OpSize::i128Bit, OpSize::i8Bit);
+          _VStringEqualAny(OpSize::i8Bit, SanitizedSrc1, Src2, Src1InvalidMask, RawVec, Temp);
+        }
+      } else {
+        Ref Src1InvalidMask = PCMPXSTRXExplicitInvalidMask(OpSize::i8Bit, LengthSize, LoadGPRRegister(X86State::REG_RAX));
+        Src1FlagWord = Src1InvalidMask;
+
+        uint64_t Inv1Const {};
+        const bool Inv1IsConst = IsValueConstant(WrapNode(Src1InvalidMask), &Inv1Const);
+        if (Inv1IsConst && Inv1Const == ~0ULL) {
+          RawVec = LoadZeroVector(OpSize::i128Bit);
+        } else {
+          const bool Inv1IsZero = Inv1IsConst && Inv1Const == 0ULL;
+          Ref SanitizedSrc1 = SanitizeSrc1(Src1InvalidMask, Inv1IsZero);
           RawVec = _AllocateFPR(OpSize::i128Bit, OpSize::i8Bit);
           Ref Temp = _AllocateFPR(OpSize::i128Bit, OpSize::i8Bit);
           _VStringEqualAny(OpSize::i8Bit, SanitizedSrc1, Src2, Src1InvalidMask, RawVec, Temp);
@@ -6813,14 +6826,15 @@ void OpDispatchBuilder::PCMPXSTRXOpImpl(OpcodeArgs, bool IsExplicit, bool IsMask
         Ref Weighted = _VAnd(OpSize::i64Bit, Packed, BitPositions);
         Result = _VAddV(OpSize::i128Bit, OpSize::i8Bit, Weighted);
       } else {
-        Ref BitMask = _And(OpSize::i64Bit, Matches, Constant(0x1111'1111'1111'1111ULL));
-        BitMask = _Orlshr(OpSize::i64Bit, BitMask, BitMask, 3);
-        BitMask = _And(OpSize::i64Bit, BitMask, Constant(0x0303'0303'0303'0303ULL));
+        // Each 4-bit nibble of Matches is 0x0 or 0xF, so bits 4..3 of every byte carry
+        // an adjacent pair of result bits (saving one mask+shift stage and uxth).
+        Ref BitMask = _And(OpSize::i64Bit, Matches, Constant(0x1818'1818'1818'1818ULL));
         BitMask = _Orlshr(OpSize::i64Bit, BitMask, BitMask, 6);
-        BitMask = _And(OpSize::i64Bit, BitMask, Constant(0x000f'000f'000f'000fULL));
+        BitMask = _And(OpSize::i64Bit, BitMask, Constant(0x0078'0078'0078'0078ULL));
         BitMask = _Orlshr(OpSize::i64Bit, BitMask, BitMask, 12);
         BitMask = _Orlshr(OpSize::i64Bit, BitMask, BitMask, 24);
-        Result = _VCastFromGPR(OpSize::i128Bit, OpSize::i16Bit, BitMask);
+        BitMask = _Bfe(OpSize::i64Bit, 16, 3, BitMask);
+        Result = _VCastFromGPR(OpSize::i128Bit, OpSize::i32Bit, BitMask);
       }
       StoreXMMRegister_WithAVXInsert(IsAVX ? VectorOpType::AVX : VectorOpType::SSE, 0, Result);
     } else {

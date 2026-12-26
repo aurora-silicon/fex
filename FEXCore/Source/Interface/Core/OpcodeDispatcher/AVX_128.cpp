@@ -1352,23 +1352,75 @@ void OpDispatchBuilder::AVX128_VAESImc(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VAESEnc(OpcodeArgs) {
-  AVX128_VectorTrinaryImpl(Op, OpSizeFromDst(Op), OpSize::i128Bit, LoadZeroVector(OpSize::i128Bit),
-                           [this](IR::OpSize, Ref Src1, Ref Src2, Ref Src3) { return _VAESEnc(OpSize::i128Bit, Src1, Src2, Src3); });
+  const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+  const int DestXMM = (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR &&
+                       Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
+                        static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
+                        -1;
+  RefPair Result {};
+  Result.Low = EmitFusedAESRound(OP_VAESENC, Src1.Low, Src2.Low, DestXMM, true);
+  if (Is128Bit) {
+    Result.High = LoadZeroVector(OpSize::i128Bit);
+  } else {
+    Result.High = EmitFusedAESRoundHigh(OP_VAESENC, Src1.High, Src2.High, Op->Src[1].IsGPR() ? DestXMM : -1);
+  }
+  AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
 void OpDispatchBuilder::AVX128_VAESEncLast(OpcodeArgs) {
-  AVX128_VectorTrinaryImpl(Op, OpSizeFromDst(Op), OpSize::i128Bit, LoadZeroVector(OpSize::i128Bit),
-                           [this](IR::OpSize, Ref Src1, Ref Src2, Ref Src3) { return _VAESEncLast(OpSize::i128Bit, Src1, Src2, Src3); });
+  const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+  const int DestXMM = (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR &&
+                       Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
+                        static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
+                        -1;
+  RefPair Result {};
+  Result.Low = EmitFusedAESRound(OP_VAESENCLAST, Src1.Low, Src2.Low, DestXMM, true);
+  if (Is128Bit) {
+    Result.High = LoadZeroVector(OpSize::i128Bit);
+  } else {
+    Result.High = EmitFusedAESRoundHigh(OP_VAESENCLAST, Src1.High, Src2.High, Op->Src[1].IsGPR() ? DestXMM : -1);
+  }
+  AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
 void OpDispatchBuilder::AVX128_VAESDec(OpcodeArgs) {
-  AVX128_VectorTrinaryImpl(Op, OpSizeFromDst(Op), OpSize::i128Bit, LoadZeroVector(OpSize::i128Bit),
-                           [this](IR::OpSize, Ref Src1, Ref Src2, Ref Src3) { return _VAESDec(OpSize::i128Bit, Src1, Src2, Src3); });
+  const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+  const int DestXMM = (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR &&
+                       Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
+                        static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
+                        -1;
+  RefPair Result {};
+  Result.Low = EmitFusedAESRound(OP_VAESDEC, Src1.Low, Src2.Low, DestXMM, true);
+  if (Is128Bit) {
+    Result.High = LoadZeroVector(OpSize::i128Bit);
+  } else {
+    Result.High = EmitFusedAESRoundHigh(OP_VAESDEC, Src1.High, Src2.High, Op->Src[1].IsGPR() ? DestXMM : -1);
+  }
+  AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
 void OpDispatchBuilder::AVX128_VAESDecLast(OpcodeArgs) {
-  AVX128_VectorTrinaryImpl(Op, OpSizeFromDst(Op), OpSize::i128Bit, LoadZeroVector(OpSize::i128Bit),
-                           [this](IR::OpSize, Ref Src1, Ref Src2, Ref Src3) { return _VAESDecLast(OpSize::i128Bit, Src1, Src2, Src3); });
+  const auto Is128Bit = OpSizeFromDst(Op) == OpSize::i128Bit;
+  auto Src1 = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+  auto Src2 = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !Is128Bit);
+  const int DestXMM = (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR &&
+                       Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
+                        static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
+                        -1;
+  RefPair Result {};
+  Result.Low = EmitFusedAESRound(OP_VAESDECLAST, Src1.Low, Src2.Low, DestXMM, true);
+  if (Is128Bit) {
+    Result.High = LoadZeroVector(OpSize::i128Bit);
+  } else {
+    Result.High = EmitFusedAESRoundHigh(OP_VAESDECLAST, Src1.High, Src2.High, Op->Src[1].IsGPR() ? DestXMM : -1);
+  }
+  AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
 void OpDispatchBuilder::AVX128_VAESKeyGenAssist(OpcodeArgs) {

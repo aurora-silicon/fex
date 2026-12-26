@@ -3676,10 +3676,15 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
 
 void OpDispatchBuilder::StoreRepeatedStringRegister(uint32_t GPR, Ref Value, Ref Counter, IR::OpSize AddrSize) {
   if (AddrSize < GetGPROpSize()) {
-    // Without a single iteration, the CPU doesn't write the register, and its upper half stays.
-    Ref OldValue = LoadGPRRegister(GPR);
+    uint64_t ConstCount {};
     Ref NewValue = _Bfe(OpSize::i64Bit, IR::OpSizeAsBits(AddrSize), 0, Value);
-    Value = _Select(OpSize::i64Bit, OpSize::i32Bit, CondClass::EQ, Counter, Constant(0), OldValue, NewValue);
+    if (IsValueConstant(WrapNode(Counter), &ConstCount) && ConstCount != 0) {
+      Value = NewValue;
+    } else {
+      // Without a single iteration, the CPU doesn't write the register, and its upper half stays.
+      Ref OldValue = LoadGPRRegister(GPR);
+      Value = _Select(OpSize::i64Bit, OpSize::i32Bit, CondClass::EQ, Counter, Constant(0), OldValue, NewValue);
+    }
   }
   StoreGPRRegister(GPR, Value);
 }
@@ -3719,17 +3724,44 @@ void OpDispatchBuilder::STOSOp(OpcodeArgs) {
     // MemSet doesn't wrap the address at 64KB.
     RepeatStringElement(StoreElement);
   } else {
+    // Peek known-constant RCX and RAX before emitting MemSet.
+    uint64_t ConstCount {};
+    bool HasConstCount = false;
+    if (const Ref RCXDef = RegCache.LastDef[GPR0Index + X86State::REG_RCX]) {
+      if (IsValueConstant(WrapNode(RCXDef), &ConstCount)) {
+        const uint64_t CountMask = AddrSize == OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(AddrSize)) - 1);
+        ConstCount &= CountMask;
+        HasConstCount = true;
+        if (ConstCount == 0) {
+          return;
+        }
+      }
+    }
+
     // FEX doesn't support partial faulting REP instructions.
     // Converting this to a `MemSet` IR op optimizes this quite significantly in our codegen.
     // If FEX is to gain support for faulting REP instructions, then this implementation needs to change significantly.
     LeaveBlockAtOnce();
-    Ref Src = LoadGPRRegister(X86State::REG_RAX, Size);
+    Ref Src {};
+    if (const Ref RAXDef = RegCache.LastDef[GPR0Index + X86State::REG_RAX]) {
+      uint64_t ConstVal {};
+      if (IsValueConstant(WrapNode(RAXDef), &ConstVal)) {
+        const uint64_t ValMask = Size == OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(Size)) - 1);
+        if ((ConstVal & ValMask) == 0) {
+          Src = Constant(0);
+        }
+      }
+    }
+    if (!Src) {
+      // MemSet only reads the low Size bytes of Value, so upper garbage is safe.
+      Src = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
+    }
     Ref Dest = LoadGPRRegister(X86State::REG_RDI, AddrSize);
 
     // Only ES prefix
     auto Segment = GetSegment(0, FEXCore::X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
 
-    Ref Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
+    Ref Counter = HasConstCount ? Constant(ConstCount) : LoadGPRRegister(X86State::REG_RCX, AddrSize);
 
     auto Result = _MemSet(CTX->IsAtomicTSOEnabled(), Size, Segment ?: InvalidNode, Dest, Src, Counter, LoadDir(1));
     StoreRepeatedStringRegister(X86State::REG_RCX, Constant(0), Counter, AddrSize);
@@ -3774,10 +3806,23 @@ void OpDispatchBuilder::MOVSOp(OpcodeArgs) {
     // MemCpy doesn't wrap the addresses at 64KB.
     RepeatStringElement(MoveElement);
   } else {
+    uint64_t ConstCount {};
+    bool HasConstCount = false;
+    if (const Ref RCXDef = RegCache.LastDef[GPR0Index + X86State::REG_RCX]) {
+      if (IsValueConstant(WrapNode(RCXDef), &ConstCount)) {
+        const uint64_t CountMask = AddrSize == OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(AddrSize)) - 1);
+        ConstCount &= CountMask;
+        HasConstCount = true;
+        if (ConstCount == 0) {
+          return;
+        }
+      }
+    }
+
     LeaveBlockAtOnce();
     auto SrcAddr = LoadGPRRegister(X86State::REG_RSI, AddrSize);
     auto DstAddr = LoadGPRRegister(X86State::REG_RDI, AddrSize);
-    auto Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
+    auto Counter = HasConstCount ? Constant(ConstCount) : LoadGPRRegister(X86State::REG_RCX, AddrSize);
 
     auto DstSegment = GetSegment(0, FEXCore::X86Tables::DecodeFlags::FLAG_ES_PREFIX, true);
     auto SrcSegment = GetSegment(Op->Flags, FEXCore::X86Tables::DecodeFlags::FLAG_DS_PREFIX);
@@ -3841,12 +3886,7 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
       StoreGPRRegister(X86State::REG_RSI, Dest_RSI, AddrSize);
     }
   } else {
-    // Calculate flags early.
-    CalculateDeferredFlags();
-
-    const bool REPE = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX) != 0;
-
-    // Peek known-constant DF before CondJump flushes the register cache.
+    // Peek known-constant DF and RCX before CondJump flushes the register cache.
     int32_t KnownConstDF = 0;
     if (RegCache.Cached & (1ull << DFIndex)) {
       uint64_t ConstDF {};
@@ -3854,16 +3894,35 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
         KnownConstDF = static_cast<int64_t>(ConstDF) < 0 ? -1 : 1;
       }
     }
+    bool KnownNonZeroCount = false;
+    if (const Ref RCXDef = RegCache.LastDef[GPR0Index + X86State::REG_RCX]) {
+      uint64_t ConstRCX {};
+      if (IsValueConstant(WrapNode(RCXDef), &ConstRCX)) {
+        const uint64_t CountMask = AddrSize == OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(AddrSize)) - 1);
+        if ((ConstRCX & CountMask) == 0) {
+          return;
+        }
+        KnownNonZeroCount = true;
+      }
+    }
+
+    // Calculate flags early.
+    CalculateDeferredFlags();
+
+    const bool REPE = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX) != 0;
 
     // If rcx = 0, skip the whole loop.
     // The counter is ECX with the address size prefix.
-    Ref Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
-    auto OuterJump = CondJump(Counter, CondClass::EQ);
+    IRPair<IROp_CondJump> OuterJump {};
+    if (!KnownNonZeroCount) {
+      Ref Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
+      OuterJump = CondJump(Counter, CondClass::EQ);
 
-    auto BeforeLoop = CreateNewCodeBlockAfter(GetCurrentBlock());
-    SetFalseJumpTarget(OuterJump, BeforeLoop);
-    SetCurrentCodeBlock(BeforeLoop);
-    StartNewBlock();
+      auto BeforeLoop = CreateNewCodeBlockAfter(GetCurrentBlock());
+      SetFalseJumpTarget(OuterJump, BeforeLoop);
+      SetCurrentCodeBlock(BeforeLoop);
+      StartNewBlock();
+    }
 
     const uint32_t SegPrefix = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_SEGMENTS;
     const bool HasSegOverride =
@@ -3885,7 +3944,7 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
 
       CalculateFlags_SUB(Size, LastSrc, LastDst);
     } else {
-      ForeachDirection([this, Op, Size, AddrSize, REPE](int32_t PtrDir) {
+      const auto EmitCmpsLoop = [this, Op, Size, AddrSize, REPE](int32_t PtrDir) {
         IRPair<IROp_CondJump> InnerJump;
         auto JumpIntoLoop = Jump();
 
@@ -3957,7 +4016,13 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
         SetFalseJumpTarget(InnerJump, LoopEnd);
         SetCurrentCodeBlock(LoopEnd);
         StartNewBlock();
-      });
+      };
+
+      if (KnownConstDF != 0) {
+        EmitCmpsLoop(KnownConstDF);
+      } else {
+        ForeachDirection(EmitCmpsLoop);
+      }
 
       // Make sure to start a new block after ending this one
       {
@@ -3973,13 +4038,15 @@ void OpDispatchBuilder::CMPSOp(OpcodeArgs) {
         CalculateFlags_SUB(Size, Src2, Src1);
       }
     }
-    auto Jump_ = Jump();
+    if (!KnownNonZeroCount) {
+      auto Jump_ = Jump();
 
-    auto Exit = CreateNewCodeBlockAfter(GetCurrentBlock());
-    SetJumpTarget(Jump_, Exit);
-    SetTrueJumpTarget(OuterJump, Exit);
-    SetCurrentCodeBlock(Exit);
-    StartNewBlock();
+      auto Exit = CreateNewCodeBlockAfter(GetCurrentBlock());
+      SetJumpTarget(Jump_, Exit);
+      SetTrueJumpTarget(OuterJump, Exit);
+      SetCurrentCodeBlock(Exit);
+      StartNewBlock();
+    }
   }
 }
 
@@ -4006,10 +4073,42 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
       StoreGPRRegister(X86State::REG_RSI, TailDest_RSI, AddrSize);
     }
   } else {
+    // Peek known-constant DF and RCX before CondJump flushes the register cache.
+    int32_t KnownConstDF = 0;
+    if (RegCache.Cached & (1ull << DFIndex)) {
+      uint64_t ConstDF {};
+      if (IsValueConstant(WrapNode(RegCache.Value[DFIndex]), &ConstDF)) {
+        KnownConstDF = static_cast<int64_t>(ConstDF) < 0 ? -1 : 1;
+      }
+    }
+    bool KnownNonZeroCount = false;
+    if (const Ref RCXDef = RegCache.LastDef[GPR0Index + X86State::REG_RCX]) {
+      uint64_t ConstRCX {};
+      if (IsValueConstant(WrapNode(RCXDef), &ConstRCX)) {
+        const uint64_t CountMask = AddrSize == OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(AddrSize)) - 1);
+        if ((ConstRCX & CountMask) == 0) {
+          return;
+        }
+        KnownNonZeroCount = true;
+      }
+    }
+
     // Calculate flags early. because end of block
     CalculateDeferredFlags();
 
-    ForeachDirection([this, Op, Size, AddrSize](int32_t PtrDir) {
+    IRPair<IROp_CondJump> OuterJump {};
+    if (!KnownNonZeroCount) {
+      // The counter is ECX with the address size prefix. Skip the whole loop if 0.
+      Ref Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
+      OuterJump = CondJump(Counter, CondClass::EQ);
+
+      auto BeforeLoop = CreateNewCodeBlockAfter(GetCurrentBlock());
+      SetFalseJumpTarget(OuterJump, BeforeLoop);
+      SetCurrentCodeBlock(BeforeLoop);
+      StartNewBlock();
+    }
+
+    const auto EmitLodsLoop = [this, Op, Size, AddrSize](int32_t PtrDir) {
       // XXX: Theoretically LODS could be optimized to
       // RSI += {-}(RCX * Size)
       // RAX = [RSI - Size]
@@ -4023,20 +4122,8 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
       SetCurrentCodeBlock(LoopStart);
       StartNewBlock();
 
-      // The counter is ECX with the address size prefix.
-      Ref Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
-
-      // Can we end the block?
-
-      // We leave if RCX = 0
-      auto CondJump_ = CondJump(Counter, CondClass::EQ);
-
-      auto LoopTail = CreateNewCodeBlockAfter(LoopStart);
-      SetFalseJumpTarget(CondJump_, LoopTail);
-      SetCurrentCodeBlock(LoopTail);
-      StartNewBlock();
-
-      // Working loop
+      // Working do-while loop (Counter != 0 guaranteed by OuterJump above).
+      IRPair<IROp_CondJump> InnerJump;
       {
         Ref Src_RSI = LoadGPRRegister(X86State::REG_RSI, AddrSize);
         Ref Dest_RSI = AppendSegmentOffset(Src_RSI, Op->Flags, X86Tables::DecodeFlags::FLAG_DS_PREFIX);
@@ -4046,7 +4133,6 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
         StoreGPRResultWithZExtSemantics(X86State::REG_RAX, Src, Size);
 
         Ref TailCounter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
-        Ref TailDest_RSI = LoadGPRRegister(X86State::REG_RSI);
 
         // Decrement counter
         TailCounter = Sub(OpSize::i64Bit, TailCounter, 1);
@@ -4055,7 +4141,7 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
         StoreStringCounter(TailCounter, AddrSize);
 
         // Offset the pointer
-        TailDest_RSI = Add(std::max(AddrSize, OpSize::i32Bit), TailDest_RSI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
+        Ref TailDest_RSI = Add(std::max(AddrSize, OpSize::i32Bit), Src_RSI, PtrDir * static_cast<int32_t>(IR::OpSizeToSize(Size)));
         if (Is64BitMode && AddrSize == OpSize::i32Bit) {
           TailDest_RSI = _Bfe(OpSize::i64Bit, 32, 0, TailDest_RSI);
           StoreGPRRegister(X86State::REG_RSI, TailDest_RSI);
@@ -4063,15 +4149,32 @@ void OpDispatchBuilder::LODSOp(OpcodeArgs) {
           StoreGPRRegister(X86State::REG_RSI, TailDest_RSI, AddrSize);
         }
 
-        // Jump back to the start, we have more work to do
-        Jump(LoopStart);
+        // Single branch per iteration: continue while TailCounter != 0.
+        InnerJump = CondJump(TailCounter, CondClass::NEQ);
+        SetTrueJumpTarget(InnerJump, LoopStart);
       }
+
       // Make sure to start a new block after ending this one
-      auto LoopEnd = CreateNewCodeBlockAfter(LoopTail);
-      SetTrueJumpTarget(CondJump_, LoopEnd);
+      auto LoopEnd = CreateNewCodeBlockAfter(GetCurrentBlock());
+      SetFalseJumpTarget(InnerJump, LoopEnd);
       SetCurrentCodeBlock(LoopEnd);
       StartNewBlock();
-    });
+    };
+
+    if (KnownConstDF != 0) {
+      EmitLodsLoop(KnownConstDF);
+    } else {
+      ForeachDirection(EmitLodsLoop);
+    }
+
+    if (!KnownNonZeroCount) {
+      auto Jump_ = Jump();
+      auto Exit = CreateNewCodeBlockAfter(GetCurrentBlock());
+      SetJumpTarget(Jump_, Exit);
+      SetTrueJumpTarget(OuterJump, Exit);
+      SetCurrentCodeBlock(Exit);
+      StartNewBlock();
+    }
   }
 }
 
@@ -4097,12 +4200,7 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
       StoreGPRRegister(X86State::REG_RDI, TailDest_RDI, AddrSize);
     }
   } else {
-    // Calculate flags early.
-    CalculateDeferredFlags();
-
-    const bool REPE = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX) != 0;
-
-    // Peek known-constant DF before CondJump flushes the register cache.
+    // Peek known-constant DF, RCX, and zero RAX before CondJump flushes the register cache.
     int32_t KnownConstDF = 0;
     if (RegCache.Cached & (1ull << DFIndex)) {
       uint64_t ConstDF {};
@@ -4110,19 +4208,46 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
         KnownConstDF = static_cast<int64_t>(ConstDF) < 0 ? -1 : 1;
       }
     }
+    bool KnownNonZeroCount = false;
+    if (const Ref RCXDef = RegCache.LastDef[GPR0Index + X86State::REG_RCX]) {
+      uint64_t ConstRCX {};
+      if (IsValueConstant(WrapNode(RCXDef), &ConstRCX)) {
+        const uint64_t CountMask = AddrSize == OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(AddrSize)) - 1);
+        if ((ConstRCX & CountMask) == 0) {
+          return;
+        }
+        KnownNonZeroCount = true;
+      }
+    }
+    bool KnownZeroVal = false;
+    if (const Ref RAXDef = RegCache.LastDef[GPR0Index + X86State::REG_RAX]) {
+      uint64_t ConstRAX {};
+      if (IsValueConstant(WrapNode(RAXDef), &ConstRAX)) {
+        const uint64_t ValMask = Size == OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(Size)) - 1);
+        KnownZeroVal = (ConstRAX & ValMask) == 0;
+      }
+    }
+
+    // Calculate flags early.
+    CalculateDeferredFlags();
+
+    const bool REPE = (Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_REP_PREFIX) != 0;
 
     // If rcx = 0, skip the whole loop without modifying registers or flags.
     // The counter is ECX with the address size prefix.
-    Ref Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
-    auto OuterJump = CondJump(Counter, CondClass::EQ);
+    IRPair<IROp_CondJump> OuterJump {};
+    if (!KnownNonZeroCount) {
+      Ref Counter = LoadGPRRegister(X86State::REG_RCX, AddrSize);
+      OuterJump = CondJump(Counter, CondClass::EQ);
 
-    auto BeforeLoop = CreateNewCodeBlockAfter(GetCurrentBlock());
-    SetFalseJumpTarget(OuterJump, BeforeLoop);
-    SetCurrentCodeBlock(BeforeLoop);
-    StartNewBlock();
+      auto BeforeLoop = CreateNewCodeBlockAfter(GetCurrentBlock());
+      SetFalseJumpTarget(OuterJump, BeforeLoop);
+      SetCurrentCodeBlock(BeforeLoop);
+      StartNewBlock();
+    }
 
     if (Is64BitMode && AddrSize == OpSize::i64Bit && !CTX->IsAtomicTSOEnabled()) {
-      Ref Val = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
+      Ref Val = KnownZeroVal ? Ref(_InlineConstant(0)) : LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
       Ref Addr = _RMWHandle(LoadGPRRegister(X86State::REG_RDI));
       Ref Len = _RMWHandle(LoadGPRRegister(X86State::REG_RCX));
       Ref Dir = KnownConstDF != 0 ? Ref(_InlineConstant(KnownConstDF)) : LoadDF();
@@ -4133,9 +4258,9 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
       StoreGPRRegister(X86State::REG_RDI, Addr);
       StoreGPRRegister(X86State::REG_RCX, Len);
 
-      CalculateFlags_SUB(Size, Val, LastMem);
+      CalculateFlags_SUB(Size, KnownZeroVal ? Constant(0) : Val, LastMem);
     } else {
-      ForeachDirection([this, Size, AddrSize, REPE](int32_t Dir) {
+      const auto EmitScasLoop = [this, Size, AddrSize, REPE](int32_t Dir) {
         IRPair<IROp_CondJump> InnerJump;
         auto JumpIntoLoop = Jump();
 
@@ -4191,23 +4316,31 @@ void OpDispatchBuilder::SCASOp(OpcodeArgs) {
         SetFalseJumpTarget(InnerJump, LoopEnd);
         SetCurrentCodeBlock(LoopEnd);
         StartNewBlock();
-      });
+      };
+
+      if (KnownConstDF != 0) {
+        EmitScasLoop(KnownConstDF);
+      } else {
+        ForeachDirection(EmitScasLoop);
+      }
 
       // Set flags once from the last compared element.
       {
-        Ref Src1 = LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
+        Ref Src1 = KnownZeroVal ? Constant(0) : LoadGPRRegister(X86State::REG_RAX, Size, 0, true);
         Ref Src2 = APFLG() ? _LoadContextGPR(Size, offsetof(Core::CPUState, CmpsLoopOperands[0])) : LoadGPR(Core::CPUState::PF_AS_GREG);
         CalculateFlags_SUB(Size, Src1, Src2);
       }
     }
 
-    auto Jump_ = Jump();
+    if (!KnownNonZeroCount) {
+      auto Jump_ = Jump();
 
-    auto Exit = CreateNewCodeBlockAfter(GetCurrentBlock());
-    SetJumpTarget(Jump_, Exit);
-    SetTrueJumpTarget(OuterJump, Exit);
-    SetCurrentCodeBlock(Exit);
-    StartNewBlock();
+      auto Exit = CreateNewCodeBlockAfter(GetCurrentBlock());
+      SetJumpTarget(Jump_, Exit);
+      SetTrueJumpTarget(OuterJump, Exit);
+      SetCurrentCodeBlock(Exit);
+      StartNewBlock();
+    }
   }
 }
 

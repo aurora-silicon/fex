@@ -62,7 +62,7 @@
       ]
     },
     "aeskeygenassist xmm0, xmm1, 0xFF": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": [
         "0x66 0x0f 0x3a 0xdf"
       ],
@@ -71,8 +71,7 @@
         "movi v16.2d, #0x0",
         "aese v16.16b, v17.16b",
         "tbl v16.16b, {v16.16b}, v2.16b",
-        "mov x0, #0xff00000000",
-        "dup v1.2d, x0",
+        "movi v1.2d, #0xff00000000",
         "eor v16.16b, v16.16b, v1.16b"
       ]
     },
@@ -83,14 +82,14 @@
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3552]",
-        "movi v3.2d, #0x0",
         "ldr x0, [x28, #2552]",
-        "ldr q4, [x0, #432]",
-        "tbl v5.16b, {v16.16b}, v4.16b",
-        "tbl v6.16b, {v17.16b}, v4.16b",
-        "add v2.4s, v6.4s, v2.4s",
-        "sha1c q5, s3, v2.4s",
-        "tbl v16.16b, {v5.16b}, v4.16b"
+        "ldr q3, [x0, #432]",
+        "tbl v4.16b, {v17.16b}, v3.16b",
+        "movi v5.2d, #0x0",
+        "tbl v6.16b, {v16.16b}, v3.16b",
+        "add v2.4s, v4.4s, v2.4s",
+        "sha1c q6, s5, v2.4s",
+        "tbl v16.16b, {v6.16b}, v3.16b"
       ]
     },
     "sha1rnds4 xmm0, xmm1, 01b": {
@@ -100,14 +99,14 @@
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3568]",
-        "movi v3.2d, #0x0",
         "ldr x0, [x28, #2552]",
-        "ldr q4, [x0, #432]",
-        "tbl v5.16b, {v16.16b}, v4.16b",
-        "tbl v6.16b, {v17.16b}, v4.16b",
-        "add v2.4s, v6.4s, v2.4s",
-        "sha1p q5, s3, v2.4s",
-        "tbl v16.16b, {v5.16b}, v4.16b"
+        "ldr q3, [x0, #432]",
+        "tbl v4.16b, {v17.16b}, v3.16b",
+        "movi v5.2d, #0x0",
+        "tbl v6.16b, {v16.16b}, v3.16b",
+        "add v2.4s, v4.4s, v2.4s",
+        "sha1p q6, s5, v2.4s",
+        "tbl v16.16b, {v6.16b}, v3.16b"
       ]
     },
     "sha1rnds4 xmm0, xmm1, 10b": {
@@ -117,14 +116,14 @@
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3584]",
-        "movi v3.2d, #0x0",
         "ldr x0, [x28, #2552]",
-        "ldr q4, [x0, #432]",
-        "tbl v5.16b, {v16.16b}, v4.16b",
-        "tbl v6.16b, {v17.16b}, v4.16b",
-        "add v2.4s, v6.4s, v2.4s",
-        "sha1m q5, s3, v2.4s",
-        "tbl v16.16b, {v5.16b}, v4.16b"
+        "ldr q3, [x0, #432]",
+        "tbl v4.16b, {v17.16b}, v3.16b",
+        "movi v5.2d, #0x0",
+        "tbl v6.16b, {v16.16b}, v3.16b",
+        "add v2.4s, v4.4s, v2.4s",
+        "sha1m q6, s5, v2.4s",
+        "tbl v16.16b, {v6.16b}, v3.16b"
       ]
     },
     "sha1rnds4 xmm0, xmm1, 11b": {
@@ -134,14 +133,14 @@
       ],
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #3600]",
-        "movi v3.2d, #0x0",
         "ldr x0, [x28, #2552]",
-        "ldr q4, [x0, #432]",
-        "tbl v5.16b, {v16.16b}, v4.16b",
-        "tbl v6.16b, {v17.16b}, v4.16b",
-        "add v2.4s, v6.4s, v2.4s",
-        "sha1p q5, s3, v2.4s",
-        "tbl v16.16b, {v5.16b}, v4.16b"
+        "ldr q3, [x0, #432]",
+        "tbl v4.16b, {v17.16b}, v3.16b",
+        "movi v5.2d, #0x0",
+        "tbl v6.16b, {v16.16b}, v3.16b",
+        "add v2.4s, v4.4s, v2.4s",
+        "sha1p q6, s5, v2.4s",
+        "tbl v16.16b, {v6.16b}, v3.16b"
       ]
     }
   }
