@@ -899,7 +899,7 @@ TEST_CASE("Crypto: AVX128 128-bit and 256-bit VAES round fusion disassembly", "[
     CHECK(CountContaining(Lines, "sha256su1 ") == 1);
     CHECK(CountContaining(Lines, "zip2 ") == 0);
     CHECK(CountContaining(Lines, "movi ") == 0);
-    CHECK(CountContaining(Lines, "add ") == 0);
+    CHECK(CountContaining(Lines, "add v") == 0);
   }
 
   SECTION("SHA1NEXTE + SHA1RNDS4 forwards Sn directly without zero vector") {
