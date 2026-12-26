@@ -1,6 +1,7 @@
 set(TESTS
   AddrCacheAnchor
   AdvSIMDMaskedGather
+  AdvSIMDVPermVTest
   AdvSIMDVectorOps
   Allocator
   Arm64ECExceptionDispatch
@@ -158,6 +159,7 @@ catch_discover_tests(CallRetStackSignal
 add_dependencies(FEXServerStart FEXServer)
 
 target_include_directories(AddrCacheAnchor PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(AdvSIMDVPermVTest PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(AdvSIMDVectorOps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -217,6 +219,7 @@ target_include_directories(X87CompareOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/So
 target_include_directories(X87Math PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(AdvSIMDMaskedGather PRIVATE vixl::vixl)
+  target_link_libraries(AdvSIMDVPermVTest PRIVATE vixl::vixl)
   target_link_libraries(AdvSIMDVectorOps PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECFusedEntry PRIVATE vixl::vixl)
@@ -251,6 +254,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
 endif()
 if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(AdvSIMDMaskedGather PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(AdvSIMDVPermVTest PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(AdvSIMDVectorOps PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECFusedEntry PRIVATE VIXL_SIMULATOR=1)

@@ -2078,10 +2078,13 @@ void OpDispatchBuilder::AVX128_VPERMILReg(OpcodeArgs, IR::OpSize ElementSize) {
   if (ElementSize == OpSize::i64Bit) {
     // VPERMILPD selects lane 0 or 1 within each 128-bit half via bit 1 of each 64-bit control element.
     // Shifting bit 1 to the sign bit and using CMLT #0 + DUP + BSL avoids constructing 16-byte TBL masks.
+    // Emit DUPs before CMLT so SrcLane is dead before Mask is defined, letting Dst == Src coalesce
+    // directly into Mask/BSL without a scratch move.
     auto PermLanePD = [this](Ref SrcLane, Ref IdxLane) {
-      Ref Mask = _VCMPLTZ(OpSize::i128Bit, OpSize::i64Bit, _VShlI(OpSize::i128Bit, OpSize::i64Bit, IdxLane, 62));
+      Ref Shifted = _VShlI(OpSize::i128Bit, OpSize::i64Bit, IdxLane, 62);
       Ref Lane0 = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, SrcLane, 0);
       Ref Lane1 = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, SrcLane, 1);
+      Ref Mask = _VCMPLTZ(OpSize::i128Bit, OpSize::i64Bit, Shifted);
       return _VBSL(OpSize::i128Bit, Mask, Lane1, Lane0);
     };
 
@@ -2126,13 +2129,14 @@ void OpDispatchBuilder::AVX128_VPERMD(OpcodeArgs) {
   };
 
   // Compute both index vectors before emitting the two VTBL2 lookups so both lookups are
-  // adjacent and reuse the staged {Src.Low, Src.High} pair in {VTMP1, VTMP2}.
+  // adjacent and reuse the staged {Src.Low, Src.High} pair in {VTMP1, VTMP2}. Emit Result.High
+  // first so Src.Low dies at Result.Low and Dst == Src coalesces directly without a trailing move.
   Ref FinalLow = BuildIndices(Indices.Low);
   Ref FinalHigh = BuildIndices(Indices.High);
 
   RefPair Result {};
-  Result.Low = _VTBL2(OpSize::i128Bit, Src.Low, Src.High, FinalLow);
   Result.High = _VTBL2(OpSize::i128Bit, Src.Low, Src.High, FinalHigh);
+  Result.Low = _VTBL2(OpSize::i128Bit, Src.Low, Src.High, FinalLow);
 
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }

@@ -5194,35 +5194,86 @@ void OpDispatchBuilder::PTestOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref Src1, Ref Src2) {
-  LOGMAN_THROW_A_FMT(ElementSize >= IR::OpSize::i8Bit && ElementSize <= IR::OpSize::i64Bit, "Invalid size");
-  const auto ElementSizeInBits = IR::OpSizeAsBits(ElementSize);
-  const auto MaskConstant = uint64_t {1} << (ElementSizeInBits - 1);
+  LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Unexpected VTESTP element size");
 
-  Ref Mask = _VDupFromGPR(SrcSize, ElementSize, Constant(MaskConstant));
+  // Unsigned element max preserves the MSB as the logical OR of input sign bits:
+  // max_u32(a, b) >= 0x80000000 iff (a >= 0x80000000 || b >= 0x80000000), and
+  // analogously for 64-bit elements on SVE256. For 128-bit 64-bit elements, unzipping
+  // the odd 32-bit halves brings each double's sign bit into bit 31 of a 32-bit lane.
+  if (Src1 == Src2) {
+    // Self-test fast path: Src1 & Src1 == Src1, and ~Src1 & Src1 == 0 unconditionally -> CF = 1.
+    if (SrcSize == OpSize::i128Bit) {
+      Ref Max {};
+      if (ElementSize == OpSize::i32Bit) {
+        Max = _VUMaxV(OpSize::i128Bit, OpSize::i32Bit, Src1);
+      } else {
+        Ref Hi32 = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src1, Src1);
+        Max = _VUMaxP(OpSize::i64Bit, OpSize::i32Bit, Hi32, Hi32);
+      }
+      Ref GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Max, 0);
+      // 64-bit tst against bit 31 guarantees bit 63 == 0 (SF=0, OF=0) and sets C=0 (-> CF=1).
+      HandleNZCVWrite();
+      _TestNZ(OpSize::i64Bit, GPR, _InlineConstant(1ull << 31));
+      CFInverted = true;
+      ZeroPF_AF();
+      return;
+    }
 
-  Ref AndTest = _VAnd(SrcSize, Src2, Src1);
-  Ref AndNotTest = _VAndn(SrcSize, Src2, Src1);
+    Ref Max = _VUMaxV(SrcSize, ElementSize, Src1);
+    Ref GPR = _VExtractToGPR(SrcSize, ElementSize, Max, 0);
+    HandleNZCVWrite();
+    if (ElementSize == OpSize::i32Bit) {
+      _TestNZ(OpSize::i64Bit, GPR, _InlineConstant(1ull << 31));
+    } else {
+      Ref SignBit = _Lshr(OpSize::i64Bit, GPR, _InlineConstant(63));
+      _TestNZ(OpSize::i64Bit, SignBit, SignBit);
+    }
+    CFInverted = true;
+    ZeroPF_AF();
+    return;
+  }
 
-  Ref MaskedAnd = _VAnd(SrcSize, AndTest, Mask);
-  Ref MaskedAndNot = _VAnd(SrcSize, AndNotTest, Mask);
+  Ref ZfVec = _VAnd(SrcSize, Src2, Src1);
+  Ref CfVec = _VAndn(SrcSize, Src2, Src1);
 
-  Ref MaxAnd = _VUMaxV(SrcSize, OpSize::i16Bit, MaskedAnd);
-  Ref MaxAndNot = _VUMaxV(SrcSize, OpSize::i16Bit, MaskedAndNot);
+  if (SrcSize == OpSize::i128Bit) {
+    // Pack ZfVec's reduced sign bit into lane 0 (bit 31) and CfVec's into lane 1 (bit 63)
+    // so both cross SIMD->GPR in a single 64-bit fmov (and compose with DFCE single-half folding).
+    Ref Pair = (ElementSize == OpSize::i32Bit) ? _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec) :
+                                                 _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec);
+    Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
+    Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Reduced, 0);
 
-  Ref AndGPR = _VExtractToGPR(SrcSize, OpSize::i16Bit, MaxAnd, 0);
-  Ref AndNotGPR = _VExtractToGPR(SrcSize, OpSize::i16Bit, MaxAndNot, 0);
+    HandleNZCVWrite();
+    _TestNZ(OpSize::i64Bit, Both, _InlineConstant(1ull << 31));
+    SetCFInverted(Both, 63, true);
+    ZeroPF_AF();
+    return;
+  }
 
-  Ref CFInv = To01(OpSize::i64Bit, AndNotGPR);
+  // Keep Zf and Cf reductions independent on SVE256 so DFCE + DCE eliminate dead halves directly.
+  Ref ZfMax = _VUMaxV(SrcSize, ElementSize, ZfVec);
+  Ref CfMax = _VUMaxV(SrcSize, ElementSize, CfVec);
 
-  // As in PTest, this sets Z appropriately while zeroing the rest of NZCV.
-  SetNZ_ZeroCV(OpSize::i32Bit, AndGPR);
-  SetCFInverted(CFInv);
+  Ref ZfGPR = _VExtractToGPR(SrcSize, ElementSize, ZfMax, 0);
+  Ref CfGPR = _VExtractToGPR(SrcSize, ElementSize, CfMax, 0);
+
+  HandleNZCVWrite();
+  if (ElementSize == OpSize::i32Bit) {
+    _TestNZ(OpSize::i64Bit, ZfGPR, _InlineConstant(1ull << 31));
+    SetCFInverted(CfGPR, 31, true);
+  } else {
+    Ref ZfBit = _Lshr(OpSize::i64Bit, ZfGPR, _InlineConstant(63));
+    _TestNZ(OpSize::i64Bit, ZfBit, ZfBit);
+    SetCFInverted(CfGPR, 63, true);
+  }
   ZeroPF_AF();
 }
 
 void OpDispatchBuilder::VTESTPOp(OpcodeArgs, IR::OpSize ElementSize) {
+  const bool SelfTest = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
   Ref Src1 = LoadSourceFPR(Op, Op->Dest, Op->Flags);
-  Ref Src2 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  Ref Src2 = SelfTest ? Src1 : LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
   VTESTOpImpl(OpSizeFromSrc(Op), ElementSize, Src1, Src2);
 }
@@ -6184,48 +6235,56 @@ void OpDispatchBuilder::VPERMILImmOp(OpcodeArgs, IR::OpSize ElementSize) {
 }
 
 Ref OpDispatchBuilder::VPERMILRegOpImpl(OpSize DstSize, IR::OpSize ElementSize, Ref Src, Ref Indices) {
+  const auto Is256Bit = DstSize == OpSize::i256Bit;
+  const auto IsPD = ElementSize == OpSize::i64Bit;
+
+  if (IsPD) {
+    // VPERMILPD selects lane 0 or 1 within each 128-bit half via bit 1 of each 64-bit control element.
+    if (!Is256Bit) {
+      Ref Shifted = _VShlI(OpSize::i128Bit, OpSize::i64Bit, Indices, 62);
+      Ref Lane0 = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, Src, 0);
+      Ref Lane1 = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, Src, 1);
+      Ref Mask = _VCMPLTZ(OpSize::i128Bit, OpSize::i64Bit, Shifted);
+      return _VBSL(OpSize::i128Bit, Mask, Lane1, Lane0);
+    }
+
+    // On 256-bit SVE, trn1/trn2 duplicate even [d0, d0, d2, d2] and odd [d1, d1, d3, d3]
+    // lanes within each 128-bit half without constructing a 32-byte TBL index vector.
+    Ref Shifted = _VShlI(OpSize::i256Bit, OpSize::i64Bit, Indices, 62);
+    Ref Mask = _VSShrI(OpSize::i256Bit, OpSize::i64Bit, Shifted, 63);
+    Ref Lane0 = _VTrn(OpSize::i256Bit, OpSize::i64Bit, Src, Src);
+    Ref Lane1 = _VTrn2(OpSize::i256Bit, OpSize::i64Bit, Src, Src);
+    return _VBSL(OpSize::i256Bit, Mask, Lane1, Lane0);
+  }
+
+  if (!Is256Bit) {
+    // VPERMILPS selects 32-bit lanes k in [0..3] via bits [1:0] of each control element.
+    // Since 4*k + 3 <= 15 < 256, k * 0x04040404 + 0x03020100 builds all four byte indices
+    // [4k, 4k+1, 4k+2, 4k+3] per 32-bit lane with no inter-byte carry.
+    Ref IndexMask = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, 0b11);
+    Ref Mul4 = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 4);
+    Ref Repeating3210 = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_PERM_U32_BYTE_OFFSETS);
+    Ref Sanitized = _VAnd(OpSize::i128Bit, Indices, IndexMask);
+    Ref ByteIndices = _VMLA(OpSize::i32Bit, Sanitized, Mul4, Repeating3210);
+    return _VTBL1(OpSize::i128Bit, Src, ByteIndices);
+  }
+
   // NOTE: See implementation of VPERMD for the gist of what we do to make this work.
   //
   //       The only difference here is that we need to add 16 to the upper lane
   //       before doing the final addition to build up the indices for TBL.
-
-  const auto Is256Bit = DstSize == OpSize::i256Bit;
-  auto IsPD = ElementSize == OpSize::i64Bit;
-
-  if (IsPD) {
-    // VPERMILPD stores the selector in the second bit, rather than the
-    // first bit of each element in the index vector. So move it over by one.
-    Indices = _VUShrI(DstSize, ElementSize, Indices, 1);
-  }
-
-  // Sanitize indices first
-  const auto ShiftAmount = 0b11 >> static_cast<uint32_t>(IsPD);
-  Ref IndexMask = _VectorImm(DstSize, ElementSize, ShiftAmount);
+  Ref IndexMask = _VectorImm(DstSize, ElementSize, 0b11);
   Ref SanitizedIndices = _VAnd(DstSize, Indices, IndexMask);
 
   Ref IndexTrn1 = _VTrn(DstSize, OpSize::i8Bit, SanitizedIndices, SanitizedIndices);
   Ref IndexTrn2 = _VTrn(DstSize, OpSize::i16Bit, IndexTrn1, IndexTrn1);
-  Ref IndexTrn3 = IndexTrn2;
-  if (IsPD) {
-    IndexTrn3 = _VTrn(DstSize, OpSize::i32Bit, IndexTrn2, IndexTrn2);
-  }
+  Ref ShiftedIndices = _VShlI(DstSize, OpSize::i8Bit, IndexTrn2, 2);
 
-  auto IndexShift = IsPD ? 3 : 2;
-  Ref ShiftedIndices = _VShlI(DstSize, OpSize::i8Bit, IndexTrn3, IndexShift);
-
-  uint64_t VConstant = IsPD ? 0x0706050403020100 : 0x03020100;
-  Ref VectorConst = _VDupFromGPR(DstSize, ElementSize, Constant(VConstant));
-  Ref FinalIndices {};
-
-  if (Is256Bit) {
-    const auto ZeroRegister = LoadZeroVector(DstSize);
-    Ref Vector16 = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, ZeroRegister, _VectorImm(DstSize, OpSize::i8Bit, 16));
-    Ref IndexOffsets = _VAdd(DstSize, OpSize::i8Bit, VectorConst, Vector16);
-
-    FinalIndices = _VAdd(DstSize, OpSize::i8Bit, IndexOffsets, ShiftedIndices);
-  } else {
-    FinalIndices = _VAdd(DstSize, OpSize::i8Bit, VectorConst, ShiftedIndices);
-  }
+  Ref VectorConst = _VDupFromGPR(DstSize, ElementSize, Constant(0x03020100));
+  const auto ZeroRegister = LoadZeroVector(DstSize);
+  Ref Vector16 = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, ZeroRegister, _VectorImm(DstSize, OpSize::i8Bit, 16));
+  Ref IndexOffsets = _VAdd(DstSize, OpSize::i8Bit, VectorConst, Vector16);
+  Ref FinalIndices = _VAdd(DstSize, OpSize::i8Bit, IndexOffsets, ShiftedIndices);
 
   return _VTBL1(DstSize, Src, FinalIndices);
 }

@@ -212,6 +212,7 @@ namespace {
     case OP_VORN:
     case OP_VNOT: return true;
     case OP_VBSL: return IROp->Size == OpSize::i64Bit || IROp->Size == OpSize::i128Bit;
+    case OP_VMLA: return IROp->Size == OpSize::i128Bit;
     case OP_ABS:
     case OP_UMIN: return IROp->Size == OpSize::i32Bit || IROp->Size == OpSize::i64Bit;
     case OP_VCMPEQZ:
@@ -234,6 +235,7 @@ namespace {
   uint32_t PureOpCost(IROps Op) {
     switch (Op) {
     case OP_VLOADTWOGPRS:
+    case OP_VMLA:
     case OP_MUL:
     case OP_UMUL:
     case OP_SMULL:
@@ -1198,6 +1200,26 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           continue;
         }
 
+        if (Op == OP_VECTORIMM) {
+          if (IROp->Size != OpSize::i256Bit) {
+            const auto* VI = IROp->C<IROp_VectorImm>();
+            ExprEntry E {};
+            E.ExprKind = ExprEntry::Kind::VectorImm;
+            E.Op = OP_VECTORIMM;
+            E.Size = IROp->Size;
+            E.ElementSize = IROp->ElementSize;
+            E.Class = RegClass::FPR;
+            E.Imm0 = VI->Immediate;
+            E.Aux0 = VI->ShiftAmount;
+            E.Aux1 = VI->Do64BitExpansion ? 1U : 0U;
+            E.Depth = 0;
+            E.Cost = 1U;
+            E.StandaloneEligible = false;
+            NodeToExpr[NodeID] = InternExpr(E);
+          }
+          continue;
+        }
+
         if (Op == OP_LOADNAMEDVECTORCONSTANT) {
           const auto* NVC = IROp->C<IROp_LoadNamedVectorConstant>();
           if (NVC->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO) {
@@ -1846,6 +1868,11 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         Result = Pair.Node;
         break;
       }
+      case ExprEntry::Kind::VectorImm: {
+        auto Pair = IREmit->_VectorImm(E.Size, E.ElementSize, static_cast<uint8_t>(E.Imm0), E.Aux0, E.Aux1 != 0);
+        Result = Pair.Node;
+        break;
+      }
       case ExprEntry::Kind::NamedVectorConst: {
         auto Pair = IREmit->_LoadNamedVectorConstant(E.Size, static_cast<NamedVectorConstant>(E.Imm0));
         Pair.first->Header.ElementSize = E.ElementSize;
@@ -1927,6 +1954,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         case OP_VORN: Result = IREmit->_VOrn(E.Size, C0, C1).Node; break;
         case OP_VNOT: Result = IREmit->_VNot(E.Size, C0).Node; break;
         case OP_VBSL: Result = IREmit->_VBSL(E.Size, C0, C1, C2).Node; break;
+        case OP_VMLA: Result = IREmit->_VMLA(E.ElementSize, C0, C1, C2).Node; break;
         case OP_ABS: Result = IREmit->_Abs(E.Size, C0).Node; break;
         case OP_UMIN: Result = IREmit->_UMin(E.Size, C0, C1).Node; break;
         case OP_VCMPEQZ: Result = IREmit->_VCMPEQZ(E.Size, E.ElementSize, C0).Node; break;

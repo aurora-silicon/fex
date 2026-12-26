@@ -19,7 +19,7 @@
   "Instructions": {
     "vpermps ymm0, ymm1, ymm0 (Dst == Src)": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 14,
       "x86Insts": [
         "vpermps ymm0, ymm1, ymm0"
       ],
@@ -35,15 +35,14 @@
         "mla v6.4s, v2.4s, v5.4s",
         "mov v0.16b, v16.16b",
         "mov v1.16b, v3.16b",
-        "tbl v2.16b, {v0.16b, v1.16b}, v7.16b",
-        "tbl v3.16b, {v0.16b, v1.16b}, v6.16b",
-        "str q3, [x28, #192]",
-        "mov v16.16b, v2.16b"
+        "tbl v2.16b, {v0.16b, v1.16b}, v6.16b",
+        "tbl v16.16b, {v0.16b, v1.16b}, v7.16b",
+        "str q2, [x28, #192]"
       ]
     },
     "vpermd ymm0, ymm1, ymm0 (Dst == Src)": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 14,
       "x86Insts": [
         "vpermd ymm0, ymm1, ymm0"
       ],
@@ -59,10 +58,9 @@
         "mla v6.4s, v2.4s, v5.4s",
         "mov v0.16b, v16.16b",
         "mov v1.16b, v3.16b",
-        "tbl v2.16b, {v0.16b, v1.16b}, v7.16b",
-        "tbl v3.16b, {v0.16b, v1.16b}, v6.16b",
-        "str q3, [x28, #192]",
-        "mov v16.16b, v2.16b"
+        "tbl v2.16b, {v0.16b, v1.16b}, v6.16b",
+        "tbl v16.16b, {v0.16b, v1.16b}, v7.16b",
+        "str q2, [x28, #192]"
       ]
     },
     "vmaskmovps ymm0, ymm0, [rax] (Dst == MaskReg)": {
