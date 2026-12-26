@@ -20,6 +20,7 @@ enum class Arm64ECFastLeafDispatch : uint8_t {
   ExitFunctionEC,
   InlineQPC,
   InlineFastLeaf,
+  InlineLock,
   FastLeafStub,
   DirectCallLeafStub,
 };
@@ -34,9 +35,9 @@ struct Arm64ECFastLeafSitePlan {
 // PushCallRet is false (tail-JMP FFS). Never enter them for a truncated CALL
 // (Hint == Call && !HasCallReturnBlock), which did not push CallRetStack and would
 // otherwise pop and desync an unrelated outer caller's CallRetStack entry.
-inline constexpr Arm64ECFastLeafSitePlan PlanArm64ECFastLeafSite(FEXCore::HLE::Arm64ECFastLeafKind LeafKind,
-                                                                 FEXCore::IR::BranchHint Hint, bool HasCallReturnBlock,
-                                                                 bool RequiresFarARM64Jumps, bool HasPatchSite) {
+inline constexpr Arm64ECFastLeafSitePlan PlanArm64ECFastLeafSite(FEXCore::HLE::Arm64ECFastLeafKind LeafKind, FEXCore::IR::BranchHint Hint,
+                                                                 bool HasCallReturnBlock, bool RequiresFarARM64Jumps, bool HasPatchSite,
+                                                                 bool SupportsAtomics = true) {
   const bool PushCallRet = Hint == FEXCore::IR::BranchHint::Call && HasCallReturnBlock;
   const bool AllowFastLeaf = PushCallRet || Hint == FEXCore::IR::BranchHint::None;
   if (!AllowFastLeaf || LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::None || LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
@@ -47,6 +48,9 @@ inline constexpr Arm64ECFastLeafSitePlan PlanArm64ECFastLeafSite(FEXCore::HLE::A
   }
   if (FEXCore::HLE::IsArm64ECInlineTEBLeafKind(LeafKind) && !RequiresFarARM64Jumps && !HasPatchSite) {
     return {Arm64ECFastLeafDispatch::InlineFastLeaf, PushCallRet};
+  }
+  if (FEXCore::HLE::IsArm64ECInlineLockLeafKind(LeafKind) && SupportsAtomics && !RequiresFarARM64Jumps && !HasPatchSite) {
+    return {Arm64ECFastLeafDispatch::InlineLock, PushCallRet};
   }
   if (PushCallRet && FEXCore::HLE::HasArm64ECDirectCallLeafStub(LeafKind)) {
     return {Arm64ECFastLeafDispatch::DirectCallLeafStub, PushCallRet};
@@ -564,6 +568,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
     Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
     Emit.cmp(Size::i64Bit, Reg::r10, 0xfe0);
     (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
     Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08); // &crit->LockCount
     Emit.movn(WReg::w11, 0);                         // expected = -1
     Emit.movz(WReg::w12, 0);                         // desired  = 0
@@ -606,6 +612,8 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
     Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
     Emit.cmp(Size::i64Bit, Reg::r10, 0xfe0);
     (void)Emit.b(Condition::CC_HI, &l_LeafFallbackEC);
+    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
     Addrs.FastLeafLeaveCSFaultPC = Emit.GetCursorAddress<uint64_t>();
     Emit.ldr(WReg::w11, XReg::x0, 0x0c); // crit->RecursionCount
     Emit.cmp(Size::i32Bit, Reg::r11, 1);
@@ -659,15 +667,16 @@ inline Arm64ECFastLeafAddresses EmitArm64ECFastLeaves(ARMEmitter::Emitter& Emit,
     Addrs.FastLeafAcquireSRWEx = Emit.GetCursorAddress<uint64_t>();
     Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
     (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
-    // 4-byte alignment check guarantees both natural alignment for 32-bit casal and (x0 & 0xfff) <= 0xffc.
-    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    // 8-byte alignment check + 64-bit casal matches FastLeafReleaseSRWEx width (avoiding mixed
+    // 32-bit/64-bit atomic width stalls on Apple Silicon) and guarantees shared_waiters == 0.
+    Emit.tst(Size::i64Bit, Reg::r0, 7);
     (void)Emit.b(Condition::CC_NE, &l_LeafFallbackEC);
-    Emit.movz(WReg::w10, 0); // expected = 0x00000000 (unlocked, 0 waiters)
-    Emit.movz(WReg::w11, 1); // desired  = 0x00010001 (exclusive_waiters=1, owners=1)
-    Emit.movk(WReg::w11, 1, 16);
+    Emit.movz(XReg::x10, 0); // expected = 0x0000000000000000 (unlocked, 0 waiters)
+    Emit.movz(XReg::x11, 1); // desired  = 0x0000000000010001 (exclusive_waiters=1, owners=1)
+    Emit.movk(XReg::x11, 1, 16);
     Addrs.FastLeafAcquireSRWExFaultPC = Emit.GetCursorAddress<uint64_t>();
-    Emit.casal(WReg::w10, WReg::w11, Reg::r0);
-    (void)Emit.cbnz(Size::i32Bit, Reg::r10, &l_LeafFallbackEC);
+    Emit.casal(XReg::x10, XReg::x11, Reg::r0);
+    (void)Emit.cbnz(Size::i64Bit, Reg::r10, &l_LeafFallbackEC);
     EmitCallRetReturn();
 
     AlignCode16();
@@ -959,6 +968,220 @@ inline void EmitArm64ECInlineFastLeafFastPath(ARMEmitter::Emitter& Emit, const A
 inline void EmitArm64ECInlineTlsSetValueFastPath(ARMEmitter::Emitter& Emit, const Arm64ECFastLeafOffsets& Offsets,
                                                  ARMEmitter::ForwardLabel* ColdFallback) {
   EmitArm64ECInlineFastLeafFastPath(Emit, Offsets, FEXCore::HLE::Arm64ECFastLeafKind::FastTlsSetValue, ColdFallback);
+}
+
+// Emit the hot uncontended FEAT_LSE synchronization fast path directly at an ARM64EC direct-CALL
+// or tail-JMP JIT site (SupportsAtomics && !RequiresFarARM64Jumps && !HasPatchSite) for any
+// verified Wine lock leaf (IsArm64ECInlineLockLeafKind).
+// Expects exact ARM64EC ExitFunction state (sp == EmulatorStackBase, x28 == STATE, x18 == TEB,
+// x0 == lock pointer, x23 == guest RSP with GuestReturnRIP at [x23], x17 == REG_CALLRET_SP).
+// Clobbers TMP1..TMP4 (x10..x13) and NZCV (plus x9 on PushCallRet == false epilogue).
+// Branches to ColdFallback before any side effect on SuspendDoorbell != 0, page straddle /
+// misalignment, contention, recursive CS re-entry/leave, or reader-reader CAS race. For
+// FastLeaveCS only, branches to RaceRestoreStub with x13 == saved OwningThread if a concurrent
+// waiter raced on the final casal after RecursionCount/OwningThread were cleared.
+// Invokes OnBeforeFaultable/OnAfterFaultable around the zero-prior-mutation faultable memory
+// window so the JIT records exact GuestOpcodes markers for SEH/VEH fault replay via LeafFallbackEC.
+template<typename BeforeFaultableFn, typename AfterFaultableFn>
+inline void EmitArm64ECInlineLockFastPath(
+  ARMEmitter::Emitter& Emit, const Arm64ECFastLeafOffsets& Offsets, FEXCore::HLE::Arm64ECFastLeafKind LeafKind,
+  ARMEmitter::ForwardLabel* ColdFallback, ARMEmitter::ForwardLabel* RecursiveStub, ARMEmitter::ForwardLabel* RaceRestoreStub,
+  bool PushCallRet, ARMEmitter::ForwardLabel* RetMissColdStub, BeforeFaultableFn&& OnBeforeFaultable, AfterFaultableFn&& OnAfterFaultable) {
+  using namespace ARMEmitter;
+
+  constexpr auto StateReg = XReg::x28;
+  constexpr auto GuestRSP = XReg::x23;
+  constexpr auto CallRetSP = XReg::x17;
+  constexpr auto TEBReg = XReg::x18;
+
+  Emit.ldr(WReg::w10, StateReg, Offsets.SuspendDoorbell);
+  (void)Emit.cbnz(Size::i32Bit, Reg::r10, ColdFallback);
+
+  switch (LeafKind) {
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS:
+    // Single-page + 4-byte alignment guard guarantees [x0..x0+0x1f] stays on one 4 KB page
+    // and casal at [x0+8] never raises DATATYPE_MISALIGNMENT.
+    Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
+    Emit.cmp(Size::i64Bit, Reg::r10, 0xfe0);
+    (void)Emit.b(Condition::CC_HI, ColdFallback);
+    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08); // &crit->LockCount
+    Emit.movn(WReg::w11, 0);                         // expected = -1
+    Emit.movz(WReg::w12, 0);                         // desired  = 0
+    OnBeforeFaultable();
+    Emit.casal(WReg::w11, WReg::w12, Reg::r10);
+    OnAfterFaultable();
+    Emit.cmn(Size::i32Bit, Reg::r11, 1);
+    (void)Emit.b(Condition::CC_NE, RecursiveStub ? RecursiveStub : ColdFallback);
+    Emit.ldr(WReg::w11, TEBReg, 0x48); // TEB->ClientId.UniqueThread (zero-extended into x11)
+    Emit.str(XReg::x11, XReg::x0, 0x10);
+    Emit.movz(WReg::w12, 1);
+    Emit.str(WReg::w12, XReg::x0, 0x0c);
+    Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
+    break;
+
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS:
+    // Single-page + 4-byte alignment guard ensures [x0..x0+0x1f] stays on one 4 KB page,
+    // str [x0+0x0c] proves writability before any mutation, and casal [x0+8] is aligned.
+    Emit.and_(Size::i64Bit, Reg::r10, Reg::r0, 0xfff);
+    Emit.cmp(Size::i64Bit, Reg::r10, 0xfe0);
+    (void)Emit.b(Condition::CC_HI, ColdFallback);
+    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    OnBeforeFaultable();
+    Emit.ldr(WReg::w11, XReg::x0, 0x0c); // crit->RecursionCount
+    Emit.cmp(Size::i32Bit, Reg::r11, 1);
+    (void)Emit.b(Condition::CC_NE, RecursiveStub ? RecursiveStub : ColdFallback);
+    Emit.ldr(WReg::w12, XReg::x0, 0x08); // crit->LockCount
+    (void)Emit.cbnz(Size::i32Bit, Reg::r12, ColdFallback);
+    Emit.ldr(XReg::x13, XReg::x0, 0x10); // save OwningThread for race restore
+    Emit.str(WReg::zr, XReg::x0, 0x0c);  // crit->RecursionCount = 0 (first write; faults cleanly on RO page)
+    OnAfterFaultable();
+    Emit.str(XReg::zr, XReg::x0, 0x10); // crit->OwningThread = 0
+    Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08);
+    Emit.movz(WReg::w11, 0); // expected = 0
+    Emit.movn(WReg::w12, 0); // desired  = -1
+    Emit.casal(WReg::w11, WReg::w12, Reg::r10);
+    (void)Emit.cbnz(Size::i32Bit, Reg::r11, RaceRestoreStub);
+    Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
+    break;
+
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWEx:
+    Emit.tst(Size::i64Bit, Reg::r0, 7);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    Emit.movz(XReg::x10, 0); // expected = 0x0000000000000000
+    Emit.movz(XReg::x11, 1); // desired  = 0x0000000000010001
+    Emit.movk(XReg::x11, 1, 16);
+    OnBeforeFaultable();
+    Emit.casal(XReg::x10, XReg::x11, Reg::r0);
+    OnAfterFaultable();
+    (void)Emit.cbnz(Size::i64Bit, Reg::r10, ColdFallback);
+    break;
+
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastAcquireSRWSh:
+    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    OnBeforeFaultable();
+    Emit.ldr(WReg::w10, XReg::x0, 0);
+    Emit.tst(Size::i32Bit, Reg::r10, 0xffff);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    Emit.add(Size::i32Bit, Reg::r11, Reg::r10, 0x10, /*LSL12=*/true);
+    (void)Emit.cbz(Size::i32Bit, Reg::r11, ColdFallback);
+    Emit.mov(WReg::w12, WReg::w10);
+    Emit.casal(WReg::w12, WReg::w11, Reg::r0);
+    OnAfterFaultable();
+    Emit.cmp(Size::i32Bit, Reg::r12, Reg::r10);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    break;
+
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWSh:
+    Emit.tst(Size::i64Bit, Reg::r0, 3);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    OnBeforeFaultable();
+    Emit.ldr(WReg::w10, XReg::x0, 0);
+    Emit.tst(Size::i32Bit, Reg::r10, 0xffff);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    (void)Emit.cbz(Size::i32Bit, Reg::r10, ColdFallback);
+    Emit.sub(Size::i32Bit, Reg::r11, Reg::r10, 0x10, /*LSL12=*/true);
+    Emit.mov(WReg::w12, WReg::w10);
+    Emit.casal(WReg::w12, WReg::w11, Reg::r0);
+    OnAfterFaultable();
+    Emit.cmp(Size::i32Bit, Reg::r12, Reg::r10);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    break;
+
+  case FEXCore::HLE::Arm64ECFastLeafKind::FastReleaseSRWEx:
+    Emit.tst(Size::i64Bit, Reg::r0, 7);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    Emit.movz(XReg::x10, 1); // expected = 0x0000000000010001
+    Emit.movk(XReg::x10, 1, 16);
+    Emit.mov(XReg::x12, XReg::x10);
+    Emit.mov(XReg::x11, XReg::zr);
+    OnBeforeFaultable();
+    Emit.casal(XReg::x10, XReg::x11, Reg::r0);
+    OnAfterFaultable();
+    Emit.cmp(Size::i64Bit, Reg::r10, Reg::r12);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    break;
+
+  default: (void)Emit.b(ColdFallback); return;
+  }
+
+  if (PushCallRet) {
+    Emit.add(Size::i64Bit, GuestRSP.R(), GuestRSP.R(), 8);
+  } else {
+    Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+    Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+    Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+    (void)Emit.cbnz(Size::i64Bit, Reg::r12, RetMissColdStub);
+    (void)Emit.cbz(Size::i64Bit, Reg::r11, RetMissColdStub);
+    Emit.ret(XReg::x11);
+  }
+}
+
+// Emit the out-of-line recursive critical-section stub for inline FastEnterCS / FastLeaveCS sites.
+// Reached only after single-page + 4-byte alignment + SuspendDoorbell == 0 already passed:
+//   - FastEnterCS: casal observed LockCount != -1, x10 == &crit->LockCount.
+//   - FastLeaveCS: w11 == crit->RecursionCount (!= 1).
+// Completes recursive enter/leave directly in simulation without re-running casal or delegating
+// to FastLeafEnterCS/FastLeafLeaveCS; branches to ColdFallback (-> ExitFunctionEC) on contention,
+// wrong owner, or invalid RecursionCount <= 0.
+template<typename BeforeFaultableFn, typename AfterFaultableFn>
+inline void EmitArm64ECInlineLockRecursiveCSStub(ARMEmitter::Emitter& Emit, FEXCore::HLE::Arm64ECFastLeafKind LeafKind,
+                                                 ARMEmitter::ForwardLabel* ColdFallback, bool PushCallRet,
+                                                 ARMEmitter::BackwardLabel* CallReturnLabel, ARMEmitter::ForwardLabel* RetMissColdStub,
+                                                 BeforeFaultableFn&& OnBeforeFaultable, AfterFaultableFn&& OnAfterFaultable) {
+  using namespace ARMEmitter;
+
+  constexpr auto GuestRSP = XReg::x23;
+  constexpr auto CallRetSP = XReg::x17;
+  constexpr auto TEBReg = XReg::x18;
+
+  if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS) {
+    Emit.ldr(XReg::x12, XReg::x0, 0x10); // crit->OwningThread
+    Emit.ldr(WReg::w13, TEBReg, 0x48);   // TEB->ClientId.UniqueThread (zero-extended)
+    (void)Emit.cbz(Size::i32Bit, Reg::r13, ColdFallback);
+    Emit.cmp(Size::i64Bit, Reg::r12, Reg::r13);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    Emit.ldr(WReg::w12, XReg::x0, 0x0c); // crit->RecursionCount
+    Emit.add(Size::i32Bit, Reg::r12, Reg::r12, 1);
+    Emit.movz(WReg::w11, 1);
+    Emit.ldaddal(WReg::w11, WReg::w11, Reg::r10); // x10 == &crit->LockCount
+    Emit.str(WReg::w12, XReg::x0, 0x0c);
+    Emit.movz(WReg::w8, 0); // STATUS_SUCCESS
+  } else if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS) {
+    Emit.cmp(Size::i32Bit, Reg::r11, 1);
+    (void)Emit.b(Condition::CC_LE, ColdFallback);
+    Emit.ldr(XReg::x12, XReg::x0, 0x10); // crit->OwningThread
+    Emit.ldr(WReg::w13, TEBReg, 0x48);   // TEB->ClientId.UniqueThread (zero-extended)
+    (void)Emit.cbz(Size::i32Bit, Reg::r13, ColdFallback);
+    Emit.cmp(Size::i64Bit, Reg::r12, Reg::r13);
+    (void)Emit.b(Condition::CC_NE, ColdFallback);
+    Emit.sub(Size::i32Bit, Reg::r11, Reg::r11, 1);
+    Emit.add(Size::i64Bit, Reg::r10, Reg::r0, 0x08);
+    Emit.movn(WReg::w12, 0); // -1
+    OnBeforeFaultable();
+    Emit.str(WReg::w11, XReg::x0, 0x0c); // crit->RecursionCount-- (first write; faults cleanly on RO page)
+    OnAfterFaultable();
+    Emit.ldaddal(WReg::w12, WReg::w12, Reg::r10); // InterlockedDecrement(&crit->LockCount)
+    Emit.movz(WReg::w8, 0);                       // STATUS_SUCCESS
+  } else {
+    (void)Emit.b(ColdFallback);
+    return;
+  }
+
+  if (PushCallRet) {
+    Emit.add(Size::i64Bit, GuestRSP.R(), GuestRSP.R(), 8);
+    (void)Emit.b(CallReturnLabel);
+  } else {
+    Emit.ldr<IndexType::POST>(XReg::x9, GuestRSP, 8);
+    Emit.ldp<IndexType::POST>(XReg::x10, XReg::x11, CallRetSP, 0x10);
+    Emit.sub(Size::i64Bit, Reg::r12, Reg::r9, Reg::r10);
+    (void)Emit.cbnz(Size::i64Bit, Reg::r12, RetMissColdStub);
+    (void)Emit.cbz(Size::i64Bit, Reg::r11, RetMissColdStub);
+    Emit.ret(XReg::x11);
+  }
 }
 
 struct Arm64ECIndirectTrampolineOffsets {

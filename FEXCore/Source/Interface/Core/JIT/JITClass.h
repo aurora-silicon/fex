@@ -21,6 +21,7 @@ $end_info$
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CoreState.h>
+#include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/fextl/map.h>
@@ -220,6 +221,19 @@ private:
     bool PushCallRet {};
   };
   fextl::vector<PendingInlineFastLeafFallbackStub> PendingInlineFastLeafFallbackStubs;
+
+  struct PendingInlineLockFallbackStub {
+    ARMEmitter::ForwardLabel ColdLabel;
+    ARMEmitter::ForwardLabel RecursiveLabel;
+    ARMEmitter::ForwardLabel RaceRestoreLabel;
+    ARMEmitter::ForwardLabel RetMissLabel;
+    ARMEmitter::BackwardLabel CallReturnLabel;
+    uint64_t NewRIP {};
+    uint64_t PrevGuestEntryOffset {};
+    FEXCore::HLE::Arm64ECFastLeafKind Kind {FEXCore::HLE::Arm64ECFastLeafKind::None};
+    bool PushCallRet {};
+  };
+  fextl::vector<PendingInlineLockFallbackStub> PendingInlineLockFallbackStubs;
 #endif
   struct PendingRetMissStub {
     ARMEmitter::ForwardLabel ColdLabel;

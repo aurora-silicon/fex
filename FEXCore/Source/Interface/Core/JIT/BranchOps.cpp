@@ -148,7 +148,7 @@ DEF_OP(ExitFunction) {
 
       ARMEmitter::ForwardLabel l_CallReturn;
       const auto Plan = PlanArm64ECFastLeafSite(LeafKind, Op->Hint, !Op->CallReturnBlock.IsInvalid(), RequiresFarARM64Jumps,
-                                                Op->PatchSiteAddress != 0);
+                                                Op->PatchSiteAddress != 0, CTX->HostFeatures.SupportsAtomics);
       const bool PushCallRet = Plan.PushCallRet;
       if (Plan.Dispatch == Arm64ECFastLeafDispatch::InlineQPC) {
         BlockHasArm64ECFastLeaf = true;
@@ -202,6 +202,41 @@ DEF_OP(ExitFunction) {
                                           PushCallRet ? nullptr : &InlineStub.RetMissLabel);
         if (PushCallRet) {
           BindOrRestart(&InlineStub.CallReturnLabel);
+        }
+        return;
+      }
+      if (Plan.Dispatch == Arm64ECFastLeafDispatch::InlineLock) {
+        BlockHasArm64ECFastLeaf = true;
+        if (PushCallRet) {
+          PendingCallReturnTargetLabel = CallReturnTarget(Op->CallReturnBlock);
+        }
+        const uint64_t PrevGuestEntryOffset = DebugData->GuestOpcodes.empty() ? 0 : DebugData->GuestOpcodes.back().GuestEntryOffset;
+        PendingInlineLockFallbackStubs.emplace_back(PendingInlineLockFallbackStub {
+          .NewRIP = NewRIP,
+          .PrevGuestEntryOffset = PrevGuestEntryOffset,
+          .Kind = LeafKind,
+          .PushCallRet = PushCallRet,
+        });
+        LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ExitFunction must be a barrier for pinned vector state");
+        auto& LockStub = PendingInlineLockFallbackStubs.back();
+        const Arm64ECFastLeafOffsets Offsets {
+          .SuspendDoorbell = offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell),
+          .CallRetSP = offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp),
+          .StateRIP = offsetof(FEXCore::Core::CpuStateFrame, State.rip),
+          .ExitFunctionEC = offsetof(FEXCore::Core::CpuStateFrame, Pointers.ExitFunctionEC),
+          .DispatcherLoopTop = offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop),
+          .WineQpcArm64Info = offsetof(FEXCore::Core::CpuStateFrame, Pointers.WineQpcArm64Info),
+        };
+        const bool HasRecursiveStub =
+          LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::FastEnterCS || LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS;
+        EmitArm64ECInlineLockFastPath(
+          *this, Offsets, LeafKind, &LockStub.ColdLabel, HasRecursiveStub ? &LockStub.RecursiveLabel : nullptr,
+          LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::FastLeaveCS ? &LockStub.RaceRestoreLabel : nullptr, PushCallRet,
+          PushCallRet ? nullptr : &LockStub.RetMissLabel,
+          [&]() { DebugData->GuestOpcodes.push_back({NewRIP - Entry, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin}); },
+          [&]() { DebugData->GuestOpcodes.push_back({PrevGuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin}); });
+        if (PushCallRet) {
+          BindOrRestart(&LockStub.CallReturnLabel);
         }
         return;
       }
