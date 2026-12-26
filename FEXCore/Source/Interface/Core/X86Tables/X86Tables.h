@@ -191,12 +191,14 @@ struct DecodedOperand {
       uint8_t GPR;
       bool PatchableDisp;
       uint8_t DispOffset;
+      uint8_t LiveSMCDispWidth;
     } GPRIndirect; // Shared with GPRIndirectRelocation
 
     struct {
       int64_t Value;
       bool PatchableDisp;
       uint8_t DispOffset;
+      uint8_t LiveSMCDispWidth;
     } RIPLiteral; // Shared with RIPLiteralRelocation
 
     struct LiteralType {
@@ -221,12 +223,14 @@ struct DecodedOperand {
       uint8_t Base;  // ~0 invalid
       bool PatchableDisp;
       uint8_t DispOffset;
+      uint8_t LiveSMCDispWidth;
     } SIB; // Shared with SIBRelocation
   };
 
   TypeUnion Data;
   OpType Type;
 };
+static_assert(sizeof(DecodedOperand) == 24, "LiveSMCDispWidth must fit inside existing DecodedOperand padding");
 
 struct DecodedInst {
   uint64_t PC;

@@ -105,7 +105,7 @@ void CodeBuffer::BlockStartBitmap::Reset(size_t UsedBytes) {
   }
 }
 
-CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
+CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, fextl::shared_ptr<HotSMCMutationTracker> HotSMC) {
   const size_t GuardSize = GetCodeBufferGuardSize();
   const size_t PMDSize = GetCodeBufferPMDSize();
 
@@ -130,7 +130,7 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed) {
   // Huge-pages reduce the amount of iTLB misses dramatically when it works.
   FEXCore::Allocator::VirtualTHPControl(Ptr, UsableBytes, FEXCore::Allocator::THPControl::Enable);
 
-  LookupCache = fextl::make_unique<GuestToHostMap>();
+  LookupCache = fextl::make_unique<GuestToHostMap>(std::move(HotSMC));
 
   CodeBufferEnd = Ptr + UsableSize();
   BlockStarts.Init(reinterpret_cast<uintptr_t>(Ptr), UsableSize());
@@ -185,7 +185,8 @@ SharedCodeBufferManager::ResolveCodeBufferSizes(uint64_t ConfiguredInitial, uint
   };
 }
 
-SharedCodeBufferManager::SharedCodeBufferManager() {
+SharedCodeBufferManager::SharedCodeBufferManager()
+  : HotSMCTracker {fextl::make_shared<HotSMCMutationTracker>()} {
   FEX_CONFIG_OPT(GlobalJITNaming, GLOBALJITNAMING);
   FEX_CONFIG_OPT(LibraryJITNaming, LIBRARYJITNAMING);
   FEX_CONFIG_OPT(BlockJITNaming, BLOCKJITNAMING);
@@ -202,6 +203,8 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   InitialCodeSize = Limits.InitialSize;
   MaxCodeSize = Limits.MaxSize;
 }
+
+SharedCodeBufferManager::~SharedCodeBufferManager() = default;
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::CreateCodeBuffer(size_t Size) {
 #ifndef _WIN32
@@ -226,7 +229,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::CreateCodeBuffer(size_t S
   }
 #endif
 
-  return fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+  return fextl::make_shared<CodeBuffer>(Size, NameJITBuffers, HotSMCTracker);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, std::unique_lock<FEXCore::ForkableUniqueMutex>& lk) {
@@ -316,9 +319,15 @@ fextl::vector<fextl::shared_ptr<CodeBuffer>> SharedCodeBufferManager::TakeReplac
 #ifndef _WIN32
 void SharedCodeBufferManager::LockBeforeFork() {
   LatestMutex.lock();
+  if (HotSMCTracker) {
+    HotSMCTracker->LockBeforeFork();
+  }
 }
 
 void SharedCodeBufferManager::UnlockAfterFork(bool Child) {
+  if (HotSMCTracker) {
+    HotSMCTracker->UnlockAfterFork(Child);
+  }
   if (!Child) {
     LatestMutex.unlock();
     return;

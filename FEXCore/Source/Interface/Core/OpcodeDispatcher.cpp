@@ -5474,7 +5474,8 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
   switch (Operand.Type) {
   case X86Tables::DecodedOperand::OpType::GPRIndirect:
   case X86Tables::DecodedOperand::OpType::GPRIndirectRelocation: {
-    if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp && (!A.Segment || SegCacheable)) {
+    if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp && !Operand.Data.GPRIndirect.LiveSMCDispWidth &&
+        (!A.Segment || SegCacheable)) {
       A.BaseGPR = Operand.Data.GPRIndirect.GPR;
       A.Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
       A.Cacheable = true;
@@ -5482,6 +5483,14 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       A.Base = LoadGPRRegister(Operand.Data.GPRIndirect.GPR, GPRSize);
       if (Operand.IsGPRIndirectRelocation()) {
         A.Base = Add(GPRSize, _EntrypointOffset(GPRSize, Operand.Data.GPRIndirect.Displacement), A.Base);
+      } else if (Operand.Data.GPRIndirect.LiveSMCDispWidth) {
+        const uint8_t Width = Operand.Data.GPRIndirect.LiveSMCDispWidth;
+        const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
+        Ref LiveDisp = _LoadMemGPRAutoTSO(LoadSize, Constant(Op->PC + Operand.Data.GPRIndirect.DispOffset), OpSize::i8Bit);
+        if (Width * 8 < IR::OpSizeAsBits(GPRSize)) {
+          LiveDisp = _Sbfe(GPRSize, Width * 8, 0, LiveDisp);
+        }
+        A.Base = Add(GPRSize, A.Base, LiveDisp);
       } else if (Operand.Data.GPRIndirect.PatchableDisp) {
         A.Base = Add(GPRSize, A.Base,
                      _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement),
@@ -5496,7 +5505,7 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
   case X86Tables::DecodedOperand::OpType::SIB:
   case X86Tables::DecodedOperand::OpType::SIBRelocation: {
     const bool IsVSIB = IsLoad && ((Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE) != 0);
-    const bool CanCacheSIB = Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && !IsVSIB && SegCacheable;
+    const bool CanCacheSIB = Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && !Operand.Data.SIB.LiveSMCDispWidth && !IsVSIB && SegCacheable;
 
     if (CanCacheSIB) {
       auto GetConstGPR = [&](uint8_t GPR, uint64_t& Out) -> bool {
@@ -5572,6 +5581,14 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       if (Operand.IsSIBRelocation()) {
         auto EPOffset = _EntrypointOffset(GPRSize, Operand.Data.SIB.Offset);
         A.Base = A.Base ? Add(GPRSize, EPOffset, A.Base) : EPOffset;
+      } else if (Operand.Data.SIB.LiveSMCDispWidth) {
+        const uint8_t Width = Operand.Data.SIB.LiveSMCDispWidth;
+        const auto LoadSize = Width == 1 ? OpSize::i8Bit : OpSize::i32Bit;
+        Ref LiveDisp = _LoadMemGPRAutoTSO(LoadSize, Constant(Op->PC + Operand.Data.SIB.DispOffset), OpSize::i8Bit);
+        if (Width * 8 < IR::OpSizeAsBits(GPRSize)) {
+          LiveDisp = _Sbfe(GPRSize, Width * 8, 0, LiveDisp);
+        }
+        A.Base = A.Base ? Add(GPRSize, A.Base, LiveDisp) : LiveDisp;
       } else if (Operand.Data.SIB.PatchableDisp) {
         Ref PatchedDisp =
           _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.SIB.Offset), Op->PC + Operand.Data.SIB.DispOffset, 4);
@@ -5587,7 +5604,11 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
   case X86Tables::DecodedOperand::OpType::RIPRelative:
   case X86Tables::DecodedOperand::OpType::RIPRelativeRelocation: {
     if (Is64BitMode) {
-      if (Operand.IsRIPRelative() && Operand.Data.RIPLiteral.PatchableDisp) {
+      if (Operand.IsRIPRelative() && Operand.Data.RIPLiteral.LiveSMCDispWidth) {
+        Ref LiveDisp = _LoadMemGPRAutoTSO(OpSize::i32Bit, Constant(Op->PC + Operand.Data.RIPLiteral.DispOffset), OpSize::i8Bit);
+        LiveDisp = _Sbfe(OpSize::i64Bit, 32, 0, LiveDisp);
+        A.Base = Add(OpSize::i64Bit, Constant(Op->PC + Op->InstSize), LiveDisp);
+      } else if (Operand.IsRIPRelative() && Operand.Data.RIPLiteral.PatchableDisp) {
         A.Base = _PatchableGuestRIP(OpSize::i64Bit, Op->PC + Op->InstSize + static_cast<int32_t>(Operand.Data.RIPLiteral.Value),
                                     Op->PC + Operand.Data.RIPLiteral.DispOffset, 4);
       } else if (!A.Segment) {
@@ -5717,13 +5738,14 @@ Ref OpDispatchBuilder::LoadSource_WithOpSize_Slow(RegClass Class, const X86Table
       if (LoadData && OpSize != OpSize::f80Bit && OpSize != OpSize::iInvalid) [[likely]] {
         uint8_t BaseGPR = X86State::REG_INVALID;
         int64_t Offset = 0;
-        if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp) {
+        if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp && !Operand.Data.GPRIndirect.LiveSMCDispWidth) {
           BaseGPR = Operand.Data.GPRIndirect.GPR;
           Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
         } else if (Operand.IsGPRDirect()) {
           BaseGPR = Operand.Data.GPR.GPR;
-        } else if (Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && Operand.Data.SIB.Base != X86State::REG_INVALID &&
-                   Operand.Data.SIB.Index == X86State::REG_INVALID && !(Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE)) {
+        } else if (Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && !Operand.Data.SIB.LiveSMCDispWidth &&
+                   Operand.Data.SIB.Base != X86State::REG_INVALID && Operand.Data.SIB.Index == X86State::REG_INVALID &&
+                   !(Op->Flags & X86Tables::DecodeFlags::FLAG_VSIB_BYTE)) {
           BaseGPR = Operand.Data.SIB.Base;
           Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
         }
@@ -5907,13 +5929,13 @@ void OpDispatchBuilder::StoreResult_WithOpSize_Slow(RegClass Class, FEXCore::X86
         OpSize != OpSize::iInvalid) [[likely]] {
       uint8_t BaseGPR = X86State::REG_INVALID;
       int64_t Offset = 0;
-      if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp) {
+      if (Operand.IsGPRIndirect() && !Operand.Data.GPRIndirect.PatchableDisp && !Operand.Data.GPRIndirect.LiveSMCDispWidth) {
         BaseGPR = Operand.Data.GPRIndirect.GPR;
         Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
       } else if (Operand.IsGPRDirect()) {
         BaseGPR = Operand.Data.GPR.GPR;
-      } else if (Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && Operand.Data.SIB.Base != X86State::REG_INVALID &&
-                 Operand.Data.SIB.Index == X86State::REG_INVALID) {
+      } else if (Operand.IsSIB() && !Operand.Data.SIB.PatchableDisp && !Operand.Data.SIB.LiveSMCDispWidth &&
+                 Operand.Data.SIB.Base != X86State::REG_INVALID && Operand.Data.SIB.Index == X86State::REG_INVALID) {
         BaseGPR = Operand.Data.SIB.Base;
         Offset = static_cast<int32_t>(Operand.Data.SIB.Offset);
       }

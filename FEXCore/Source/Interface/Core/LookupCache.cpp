@@ -20,7 +20,121 @@ $end_info$
 #include <cstring>
 
 namespace FEXCore {
-GuestToHostMap::GuestToHostMap() {
+void HotSMCMutationTracker::RecordMutation(uint64_t EntryRIP) {
+  if (!EntryRIP) {
+    return;
+  }
+  std::unique_lock lk {Mutex};
+  auto It = Counts.find(EntryRIP);
+  if (It == Counts.end()) {
+    if (Counts.size() >= MAX_ENTRIES && !Counts.empty()) {
+      // Bounded O(1) eviction: probe up to 4 dense slots and prefer evicting a sub-threshold
+      // (single-mutation) entry before evicting a graduated hot entry.
+      const size_t N = Counts.size();
+      const size_t BaseIdx = EvictCursor++;
+      size_t VictimOffset = BaseIdx % N;
+      for (size_t Probe = 0; Probe < 4 && Probe < N; ++Probe) {
+        const size_t CandidateIdx = (BaseIdx + Probe) % N;
+        if ((Counts.begin() + static_cast<ptrdiff_t>(CandidateIdx))->second < HOT_THRESHOLD) {
+          VictimOffset = CandidateIdx;
+          break;
+        }
+      }
+      auto VictimIt = Counts.begin() + static_cast<ptrdiff_t>(VictimOffset);
+      const uint64_t VictimRIP = VictimIt->first;
+      if (VictimIt->second >= HOT_THRESHOLD && HotCount > 0) {
+        --HotCount;
+      }
+      Counts.erase(VictimIt);
+      if (auto PageIt = PageToRIPs.find(VictimRIP >> 12); PageIt != PageToRIPs.end()) {
+        auto& Vec = PageIt->second;
+        for (size_t i = 0; i < Vec.size(); ++i) {
+          if (Vec[i] == VictimRIP) {
+            Vec[i] = Vec.back();
+            Vec.pop_back();
+            break;
+          }
+        }
+        if (Vec.empty()) {
+          PageToRIPs.erase(PageIt);
+        }
+      }
+    }
+    It = Counts.emplace(EntryRIP, 0).first;
+    PageToRIPs[EntryRIP >> 12].push_back(EntryRIP);
+    TrackedCount.store(static_cast<uint32_t>(Counts.size()), std::memory_order_release);
+  }
+  if (It->second < std::numeric_limits<uint16_t>::max()) {
+    ++It->second;
+  }
+  if (It->second == HOT_THRESHOLD) {
+    ++HotCount;
+    MarkBloomLocked(EntryRIP);
+    if (!HasHotRIPs.load(std::memory_order_relaxed)) {
+      HasHotRIPs.store(true, std::memory_order_release);
+    }
+  }
+}
+
+void HotSMCMutationTracker::InvalidateRange(uint64_t Start, uint64_t Length) {
+  if (Length == 0 || TrackedCount.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+
+  const uint64_t StartPage = Start >> 12;
+  const uint64_t EndAddr =
+    (Length - 1 > std::numeric_limits<uint64_t>::max() - Start) ? std::numeric_limits<uint64_t>::max() : Start + Length - 1;
+  const uint64_t EndPage = EndAddr >> 12;
+
+  std::unique_lock lk {Mutex};
+  auto EraseRIPList = [&](const fextl::vector<uint64_t>& RIPs) {
+    for (const uint64_t RIP : RIPs) {
+      if (auto It = Counts.find(RIP); It != Counts.end()) {
+        if (It->second >= HOT_THRESHOLD && HotCount > 0) {
+          --HotCount;
+        }
+        Counts.erase(It);
+      }
+    }
+  };
+
+  if (StartPage == EndPage) {
+    if (auto PageIt = PageToRIPs.find(StartPage); PageIt != PageToRIPs.end()) {
+      EraseRIPList(PageIt->second);
+      PageToRIPs.erase(PageIt);
+    }
+  } else {
+    auto Lower = PageToRIPs.lower_bound(StartPage);
+    auto Upper = PageToRIPs.upper_bound(EndPage);
+    for (auto It = Lower; It != Upper; ++It) {
+      EraseRIPList(It->second);
+    }
+    PageToRIPs.erase(Lower, Upper);
+  }
+
+  TrackedCount.store(static_cast<uint32_t>(Counts.size()), std::memory_order_release);
+  if (HotCount == 0 && HasHotRIPs.load(std::memory_order_relaxed)) {
+    HasHotRIPs.store(false, std::memory_order_release);
+    ClearBloomLocked();
+  }
+}
+
+void HotSMCMutationTracker::Clear() {
+  if (TrackedCount.load(std::memory_order_acquire) == 0 && !HasHotRIPs.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::unique_lock lk {Mutex};
+  Counts.clear();
+  PageToRIPs.clear();
+  HotCount = 0;
+  EvictCursor = 0;
+  TrackedCount.store(0, std::memory_order_release);
+  HasHotRIPs.store(false, std::memory_order_release);
+  ClearBloomLocked();
+}
+
+GuestToHostMap::GuestToHostMap(fextl::shared_ptr<HotSMCMutationTracker> SharedHotSMC)
+  : HotSMC {SharedHotSMC ? std::move(SharedHotSMC) : fextl::make_shared<HotSMCMutationTracker>()} {
   CreateBlockLinks();
 }
 
@@ -356,6 +470,9 @@ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken& lk) {
   Blocks.clear();
   DropReusableBlocks(lk);
   ClearSMCVariantsLocked(lk);
+  if (HotSMC) {
+    HotSMC->Clear();
+  }
 }
 
 bool GuestToHostMap::MatchesLiveGuestBytes(uint64_t UnitEntryRIP, std::span<const ValidateSpan> Spans, bool Is64BitMode,
@@ -407,24 +524,8 @@ void GuestToHostMap::FlushDeferredICache(std::span<void* const> Addrs) {
 }
 
 void GuestToHostMap::RecordSMCMutationLocked(uint64_t EntryRIP, const LookupCacheWriteLockToken&) {
-  if (!EntryRIP) {
-    return;
-  }
-  auto It = SMCMutationCounts.find(EntryRIP);
-  if (It == SMCMutationCounts.end()) {
-    if (SMCMutationCounts.size() >= MAX_SMC_MUTATION_ENTRIES) {
-      return;
-    }
-    It = SMCMutationCounts.emplace(EntryRIP, 0).first;
-  }
-  if (It->second < std::numeric_limits<uint16_t>::max()) {
-    ++It->second;
-  }
-  if (It->second >= HOT_MUTATED_SMC_THRESHOLD) {
-    MarkHotMutatedSMCBloom(EntryRIP);
-    if (!HasHotMutatedSMCRIPs.load(std::memory_order_relaxed)) {
-      HasHotMutatedSMCRIPs.store(true, std::memory_order_release);
-    }
+  if (HotSMC) {
+    HotSMC->RecordMutation(EntryRIP);
   }
 }
 
@@ -437,30 +538,50 @@ void GuestToHostMap::ParkSMCVariantLocked(uint64_t BlockBegin, BlockRecord& Reco
   }
 
   const uint64_t UnitEntryRIP = Record.UnitEntryRIP;
-  auto VarIt = SMCVariants.find(UnitEntryRIP);
-  if (VarIt == SMCVariants.end()) {
-    if (TotalSMCVariants >= MAX_TOTAL_SMC_VARIANTS) {
-      return;
+  if (auto VarIt = SMCVariants.find(UnitEntryRIP); VarIt != SMCVariants.end()) {
+    auto& List = VarIt->second;
+    for (const auto& Existing : List) {
+      if (Existing.BlockBegin == BlockBegin || Existing.ValidateSpans == Record.ValidateSpans) {
+        return;
+      }
     }
-    VarIt = SMCVariants.try_emplace(UnitEntryRIP).first;
-  }
-
-  auto& List = VarIt->second;
-  for (const auto& Existing : List) {
-    if (Existing.BlockBegin == BlockBegin || Existing.ValidateSpans == Record.ValidateSpans) {
-      return;
+    if (List.size() >= MAX_SMC_VARIANTS_PER_RIP) {
+      List.erase(List.begin());
+      --TotalSMCVariants;
     }
   }
 
-  if (List.size() >= MAX_SMC_VARIANTS_PER_RIP) {
-    List.erase(List.begin());
-    --TotalSMCVariants;
+  // Bounded O(1) eviction before inserting so late threads / RIPs are never permanently locked out.
+  if (TotalSMCVariants >= MAX_TOTAL_SMC_VARIANTS && !SMCVariants.empty()) {
+    size_t Idx = SMCVariantEvictCursor++ % SMCVariants.size();
+    auto VictimIt = SMCVariants.begin() + static_cast<ptrdiff_t>(Idx);
+    if (VictimIt->first == UnitEntryRIP && SMCVariants.size() > 1) {
+      Idx = (Idx + 1) % SMCVariants.size();
+      VictimIt = SMCVariants.begin() + static_cast<ptrdiff_t>(Idx);
+    }
+    if (!VictimIt->second.empty()) {
+      const uint64_t VictimRIP = VictimIt->first;
+      const uint64_t VictimPageIdx = VictimIt->second.front().CodePage >> 12;
+      VictimIt->second.erase(VictimIt->second.begin());
+      --TotalSMCVariants;
+      if (VictimIt->second.empty()) {
+        SMCVariants.erase(VictimIt);
+        if (auto PageIt = SMCVariantCodePages.find(VictimPageIdx); PageIt != SMCVariantCodePages.end()) {
+          PageIt->second.erase(VictimRIP);
+          if (PageIt->second.empty()) {
+            SMCVariantCodePages.erase(PageIt);
+          }
+        }
+      }
+    }
   }
+
   if (TotalSMCVariants >= MAX_TOTAL_SMC_VARIANTS) {
     TotalSMCVariantsAtomic.store(static_cast<uint32_t>(TotalSMCVariants), std::memory_order_release);
     return;
   }
 
+  auto& List = SMCVariants[UnitEntryRIP];
   SMCVariantCodePages[CodePage >> 12].insert(UnitEntryRIP);
 
   List.push_back(SMCVariant {
@@ -477,13 +598,32 @@ void GuestToHostMap::ParkSMCVariantLocked(uint64_t BlockBegin, BlockRecord& Reco
   TotalSMCVariantsAtomic.store(static_cast<uint32_t>(TotalSMCVariants), std::memory_order_release);
 }
 
+void GuestToHostMap::EraseSMCVariantsForRIPLocked(uint64_t UnitEntryRIP, const LookupCacheWriteLockToken&) {
+  auto It = SMCVariants.find(UnitEntryRIP);
+  if (It == SMCVariants.end()) {
+    return;
+  }
+  const uint64_t PageIdx = !It->second.empty() ? (It->second.front().CodePage >> 12) : (UnitEntryRIP >> 12);
+  TotalSMCVariants -= It->second.size();
+  SMCVariants.erase(It);
+  if (auto PageIt = SMCVariantCodePages.find(PageIdx); PageIt != SMCVariantCodePages.end()) {
+    PageIt->second.erase(UnitEntryRIP);
+    if (PageIt->second.empty()) {
+      SMCVariantCodePages.erase(PageIt);
+    }
+  }
+  TotalSMCVariantsAtomic.store(static_cast<uint32_t>(TotalSMCVariants), std::memory_order_release);
+  if (TotalSMCVariants == 0) {
+    ClearSMCVariantBloom();
+  }
+}
+
 void GuestToHostMap::EraseSMCVariantsForPagesLocked(uint64_t StartPage, uint64_t EndPage, const LookupCacheWriteLockToken&) {
   auto EraseRIP = [&](uint64_t UnitEntryRIP) {
     if (auto It = SMCVariants.find(UnitEntryRIP); It != SMCVariants.end()) {
       TotalSMCVariants -= It->second.size();
       SMCVariants.erase(It);
     }
-    SMCMutationCounts.erase(UnitEntryRIP);
   };
 
   if (StartPage == EndPage) {
@@ -508,21 +648,15 @@ void GuestToHostMap::EraseSMCVariantsForPagesLocked(uint64_t StartPage, uint64_t
   if (TotalSMCVariants == 0) {
     ClearSMCVariantBloom();
   }
-  if (SMCMutationCounts.empty()) {
-    HasHotMutatedSMCRIPs.store(false, std::memory_order_release);
-    ClearHotMutatedSMCBloom();
-  }
 }
 
 void GuestToHostMap::ClearSMCVariantsLocked(const LookupCacheWriteLockToken&) {
   SMCVariants.clear();
   SMCVariantCodePages.clear();
-  SMCMutationCounts.clear();
   TotalSMCVariants = 0;
+  SMCVariantEvictCursor = 0;
   TotalSMCVariantsAtomic.store(0, std::memory_order_release);
-  HasHotMutatedSMCRIPs.store(false, std::memory_order_release);
   ClearSMCVariantBloom();
-  ClearHotMutatedSMCBloom();
 }
 
 bool GuestToHostMap::TryActivateSpecificSMCVariantLocked(uint64_t EntryRIP, uint64_t MatchedBlockBegin,
@@ -752,16 +886,15 @@ GuestToHostMap::RetiredTables GuestToHostMap::Retire(const LookupCacheWriteLockT
 
   Carried.store(nullptr, std::memory_order_relaxed);
   TotalSMCVariants = 0;
+  SMCVariantEvictCursor = 0;
   TotalSMCVariantsAtomic.store(0, std::memory_order_release);
-  HasHotMutatedSMCRIPs.store(false, std::memory_order_release);
   ClearSMCVariantBloom();
-  ClearHotMutatedSMCBloom();
-  RetiredTables Tables {std::move(FunctionStarts), std::move(CarriedStorage), std::move(SMCVariants), std::move(SMCVariantCodePages),
-                        std::move(SMCMutationCounts)};
+  // HotSMC is process-wide and intentionally persists across CodeBuffer turnovers so hot-mutated
+  // stubs stay graduated to LiteralLiveSMC/LiveSMCDisp without re-learning after each retirement.
+  RetiredTables Tables {std::move(FunctionStarts), std::move(CarriedStorage), std::move(SMCVariants), std::move(SMCVariantCodePages)};
   FunctionStarts.clear();
   SMCVariants.clear();
   SMCVariantCodePages.clear();
-  SMCMutationCounts.clear();
   return Tables;
 }
 
