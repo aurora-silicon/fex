@@ -635,7 +635,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     }
   } else if (FprsUnspilled) {
     // Interrupted inside a NoFP leaf thunk (e.g., host kernel vDSO): static GPRs and guest RIP are already
-    // in Frame->State (Op_Thunk stores Entry to Frame->State.rip before setting IN_THUNK_CALL |
+    // in Frame->State (Op_Thunk stores the RIP of the thunk before setting IN_THUNK_CALL |
     // SRA_FPR_UNSPILLED), while static FPRs (v16..v31) remain live in ucontext.
     SpillSRAFPRs(Thread, ucontext);
     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_FPR_IN_UCONTEXT;
