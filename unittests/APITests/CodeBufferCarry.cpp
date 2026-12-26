@@ -477,6 +477,56 @@ TEST_CASE("CodeBufferCarry - a write to code of a retired generation severs the 
   CHECK(Env.Map.TakeReusableBlock(CarryEnv::Guest(0), lk));
 }
 
+TEST_CASE("CodeBufferCarry - retiring after a multi-page code drop keeps the page index and pending writes") {
+  const bool Range = GENERATE(false, true);
+  const bool DropReuse = GENERATE(false, true);
+  CAPTURE(Range, DropReuse);
+
+  CarryEnv Env;
+  auto& Map = Env.Map;
+  constexpr uint64_t Page = CarryEnv::Page;
+  constexpr uint64_t Next = Page + 0x1000;
+  constexpr uint64_t Guest = Next - 4;
+  // One page of the dropped block still has a live entry. The other will only have a pending write.
+  Env.AddBlock(0);
+  {
+    auto lk = Map.AcquireWriteLock();
+    const std::array Pages {Page, Next};
+    const std::array Entries {Guest};
+    Map.AddBlockMapping(Guest, Pages, reinterpret_cast<void*>(Env.Host(1)), lk, Env.Host(1));
+    Map.AddBlockExecutableRange(Entries, Page, 0x2000, lk);
+    Map.AddBlockRecord(Env.Host(1), 64, Entries, lk);
+  }
+  fextl::vector<uint64_t> Dropped, Pages;
+  REQUIRE(Map.InvalidateBlock(Guest, Guest, Dropped, Pages, Env.Host(1)));
+  REQUIRE(Pages.size() == 2);
+
+  {
+    auto lk = Map.AcquireWriteLock();
+    // Moving the tree leaves its nodes in place. Rebuilding it under the code invalidation lock does not.
+    const auto Node = reinterpret_cast<uintptr_t>(&Map.CodePages.at(Page >> 12));
+    (void)Map.Retire(lk);
+    CHECK(Map.CodePages.empty());
+    CHECK(reinterpret_cast<uintptr_t>(&Map.RetiredCodePages.at(Page >> 12)) == Node);
+    if (DropReuse) {
+      (void)Map.TakeReuseTables(lk);
+    }
+  }
+
+  if (Range) {
+    CHECK(Map.InvalidateRange(Next, 0x2000));
+    CHECK_FALSE(Map.InvalidateRange(Next, 0x2000));
+    CHECK(Map.InvalidateRange(Page - 1, 2));
+  } else {
+    CHECK(Map.InvalidateRange(Next, 1));
+    CHECK_FALSE(Map.InvalidateRange(Next, 1));
+    CHECK(Map.InvalidateRange(Page, 1));
+  }
+  CHECK_FALSE(Map.InvalidateRange(Page, 0x2000));
+  auto lk = Map.AcquireWriteLock();
+  CHECK_FALSE(Map.TakeReusableBlock(CarryEnv::Guest(0), lk));
+}
+
 TEST_CASE("CodeBufferCarry - a write to code of a retired generation is reported") {
   // A thread can still be in a loop there, and only leaves it if it knows of the write.
   const bool StillReusable = GENERATE(false, true);
