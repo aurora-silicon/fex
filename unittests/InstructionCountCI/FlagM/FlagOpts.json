@@ -633,7 +633,7 @@
     },
     "Narrow cmp reg imm8 (unsigned setbe after and)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "and ecx, 0x7f",
         "cmp cl, 0x3f",
@@ -642,8 +642,7 @@
       ],
       "ExpectedArm64ASM": [
         "and w7, w7, #0x7f",
-        "uxtb w20, w7",
-        "cmp w20, #0x3f (63)",
+        "cmp w7, #0x3f (63)",
         "cset x20, ls",
         "bfxil x4, x20, #0, #8",
         "subs w26, w4, #0x0 (0)"
