@@ -70,6 +70,51 @@ namespace {
     return Op != OP_INLINECONSTANT && Op != OP_INLINEENTRYPOINTOFFSET;
   }
 
+  // Portable 64x64 -> upper 64-bit product helpers for compile-time constant folding.
+  uint64_t MulHighU64(uint64_t A, uint64_t B) {
+    const uint64_t ALo = static_cast<uint32_t>(A);
+    const uint64_t AHi = A >> 32;
+    const uint64_t BLo = static_cast<uint32_t>(B);
+    const uint64_t BHi = B >> 32;
+
+    const uint64_t P0 = ALo * BLo;
+    const uint64_t P1 = AHi * BLo;
+    const uint64_t P2 = ALo * BHi;
+    const uint64_t P3 = AHi * BHi;
+
+    const uint64_t Mid = (P0 >> 32) + static_cast<uint32_t>(P1) + static_cast<uint32_t>(P2);
+    return P3 + (P1 >> 32) + (P2 >> 32) + (Mid >> 32);
+  }
+
+  uint64_t MulHighS64(uint64_t A, uint64_t B) {
+    uint64_t Hi = MulHighU64(A, B);
+    if (static_cast<int64_t>(A) < 0) {
+      Hi -= B;
+    }
+    if (static_cast<int64_t>(B) < 0) {
+      Hi -= A;
+    }
+    return Hi;
+  }
+
+  uint64_t BitReverse64(uint64_t V) {
+    V = ((V >> 1) & 0x5555'5555'5555'5555ULL) | ((V & 0x5555'5555'5555'5555ULL) << 1);
+    V = ((V >> 2) & 0x3333'3333'3333'3333ULL) | ((V & 0x3333'3333'3333'3333ULL) << 2);
+    V = ((V >> 4) & 0x0F0F'0F0F'0F0F'0F0FULL) | ((V & 0x0F0F'0F0F'0F0F'0F0FULL) << 4);
+    V = ((V >> 8) & 0x00FF'00FF'00FF'00FFULL) | ((V & 0x00FF'00FF'00FF'00FFULL) << 8);
+    V = ((V >> 16) & 0x0000'FFFF'0000'FFFFULL) | ((V & 0x0000'FFFF'0000'FFFFULL) << 16);
+    return (V >> 32) | (V << 32);
+  }
+
+  uint32_t ByteSwap32(uint32_t V) {
+    return ((V & 0x0000'00FFU) << 24) | ((V & 0x0000'FF00U) << 8) | ((V & 0x00FF'0000U) >> 8) | ((V & 0xFF00'0000U) >> 24);
+  }
+
+  uint64_t ByteSwap64(uint64_t V) {
+    return (static_cast<uint64_t>(ByteSwap32(static_cast<uint32_t>(V))) << 32) |
+           static_cast<uint64_t>(ByteSwap32(static_cast<uint32_t>(V >> 32)));
+  }
+
   // Matches Arm64Emitter::LoadConstant (NoPad) instruction count tiers.
   uint32_t EstimateLoadConstantInsns(uint64_t Constant) {
     const bool Is64Bit = (Constant >> 32) != 0;
@@ -1157,6 +1202,330 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     return false;
   };
 
+  // Compile-time evaluator for pure scalar GPR expressions whose leaves are all
+  // InlineConst / Constant (never EntrypointOffset, which may require relocations).
+  // Matches ARM64 32-bit W-register zero-extension into 64-bit X registers.
+  auto TryEvalConstExpr = [&](auto& Self, int32_t ExprIdx, uint64_t& OutVal) -> bool {
+    if (ExprIdx < 0) {
+      return false;
+    }
+    const auto& E = ExprTable[ExprIdx];
+    switch (E.ExprKind) {
+    case ExprEntry::Kind::InlineConst:
+    case ExprEntry::Kind::Constant: OutVal = E.Imm0; return true;
+    case ExprEntry::Kind::PureOp: {
+      if (E.Class != RegClass::GPR) {
+        return false;
+      }
+
+      if (E.Op == OP_BFE || E.Op == OP_SBFE) {
+        if (E.Size < OpSize::i8Bit || E.Size > OpSize::i64Bit) {
+          return false;
+        }
+        const bool Is64 = (E.Size == OpSize::i64Bit);
+        const uint32_t Bits = Is64 ? 64U : 32U;
+        uint64_t A = 0;
+        if (!Self(Self, E.Child0, A) || E.Aux0 == 0 || static_cast<uint32_t>(E.Aux0) + E.Aux1 > Bits) {
+          return false;
+        }
+        if (E.Op == OP_BFE) {
+          const uint64_t Mask = (E.Aux0 >= 64) ? ~0ULL : ((1ULL << E.Aux0) - 1ULL);
+          const uint64_t Val = (A >> E.Aux1) & Mask;
+          OutVal = Is64 ? Val : (Val & 0xFFFF'FFFFULL);
+        } else {
+          const uint32_t ShiftLeft = 64U - E.Aux0 - E.Aux1;
+          const int64_t Signed = static_cast<int64_t>(A << ShiftLeft) >> (64U - E.Aux0);
+          OutVal = Is64 ? static_cast<uint64_t>(Signed) : (static_cast<uint64_t>(Signed) & 0xFFFF'FFFFULL);
+        }
+        return true;
+      }
+
+      if (E.Op == OP_POPCOUNT || E.Op == OP_FINDTRAILINGZEROES || E.Op == OP_COUNTLEADINGZEROES || E.Op == OP_REV) {
+        uint64_t A = 0;
+        if (!Self(Self, E.Child0, A)) {
+          return false;
+        }
+        switch (E.Op) {
+        case OP_POPCOUNT:
+          switch (E.Size) {
+          case OpSize::i8Bit: OutVal = static_cast<uint64_t>(std::popcount(static_cast<uint8_t>(A))); return true;
+          case OpSize::i16Bit: OutVal = static_cast<uint64_t>(std::popcount(static_cast<uint16_t>(A))); return true;
+          case OpSize::i32Bit: OutVal = static_cast<uint64_t>(std::popcount(static_cast<uint32_t>(A))); return true;
+          case OpSize::i64Bit: OutVal = static_cast<uint64_t>(std::popcount(A)); return true;
+          default: return false;
+          }
+        case OP_FINDTRAILINGZEROES:
+          switch (E.Size) {
+          case OpSize::i16Bit: OutVal = static_cast<uint64_t>(std::countr_zero(static_cast<uint16_t>(A))); return true;
+          case OpSize::i32Bit: OutVal = static_cast<uint64_t>(std::countr_zero(static_cast<uint32_t>(A))); return true;
+          case OpSize::i64Bit: OutVal = static_cast<uint64_t>(std::countr_zero(A)); return true;
+          default: return false;
+          }
+        case OP_COUNTLEADINGZEROES:
+          switch (E.Size) {
+          case OpSize::i16Bit: OutVal = static_cast<uint64_t>(std::countl_zero(static_cast<uint16_t>(A))); return true;
+          case OpSize::i32Bit: OutVal = static_cast<uint64_t>(std::countl_zero(static_cast<uint32_t>(A))); return true;
+          case OpSize::i64Bit: OutVal = static_cast<uint64_t>(std::countl_zero(A)); return true;
+          default: return false;
+          }
+        case OP_REV:
+          switch (E.Size) {
+          case OpSize::i16Bit: {
+            const uint32_t W = static_cast<uint32_t>(A);
+            OutVal = static_cast<uint64_t>(((W & 0x00FF'00FFU) << 8) | ((W & 0xFF00'FF00U) >> 8));
+            return true;
+          }
+          case OpSize::i32Bit: OutVal = static_cast<uint64_t>(ByteSwap32(static_cast<uint32_t>(A))); return true;
+          case OpSize::i64Bit: OutVal = ByteSwap64(A); return true;
+          default: return false;
+          }
+        default: return false;
+        }
+      }
+
+      // Binary ops whose ARM64 codegen uses ConvertSize(IROp) (narrow i8/i16 run at 32-bit
+      // W-register width, except OP_ASHR which sign-extends and masks to the narrow width).
+      if ((E.Size == OpSize::i8Bit || E.Size == OpSize::i16Bit || E.Size == OpSize::i32Bit || E.Size == OpSize::i64Bit) &&
+          (E.Op == OP_ADD || E.Op == OP_SUB || E.Op == OP_AND || E.Op == OP_OR || E.Op == OP_XOR || E.Op == OP_ANDN || E.Op == OP_LSHL ||
+           E.Op == OP_LSHR || E.Op == OP_ASHR || E.Op == OP_ROR || E.Op == OP_ORLSHL || E.Op == OP_ORLSHR || E.Op == OP_ORNROR)) {
+        const bool Is64 = (E.Size == OpSize::i64Bit);
+        const uint32_t Bits = Is64 ? 64U : 32U;
+        auto Trunc = [&](uint64_t V) -> uint64_t {
+          return Is64 ? V : (V & 0xFFFF'FFFFULL);
+        };
+        uint64_t A = 0;
+        uint64_t B = 0;
+        if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B)) {
+          return false;
+        }
+        switch (E.Op) {
+        case OP_ADD: OutVal = Trunc(A + B); return true;
+        case OP_SUB: OutVal = Trunc(A - B); return true;
+        case OP_AND: OutVal = Trunc(A & B); return true;
+        case OP_OR: OutVal = Trunc(A | B); return true;
+        case OP_XOR: OutVal = Trunc(A ^ B); return true;
+        case OP_ANDN: OutVal = Trunc(A & ~B); return true;
+        case OP_LSHL: OutVal = Trunc(Trunc(A) << (static_cast<uint32_t>(B) & (Bits - 1U))); return true;
+        case OP_LSHR: OutVal = Trunc(Trunc(A) >> (static_cast<uint32_t>(B) & (Bits - 1U))); return true;
+        case OP_ASHR: {
+          const uint32_t Amt = static_cast<uint32_t>(B) & (Bits - 1U);
+          switch (E.Size) {
+          case OpSize::i8Bit:
+            OutVal = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(A)) >> Amt) & 0xFFU);
+            return true;
+          case OpSize::i16Bit:
+            OutVal = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(A)) >> Amt) & 0xFFFFU);
+            return true;
+          case OpSize::i32Bit: OutVal = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(A) >> Amt)); return true;
+          case OpSize::i64Bit: OutVal = static_cast<uint64_t>(static_cast<int64_t>(A) >> Amt); return true;
+          default: return false;
+          }
+        }
+        case OP_ROR: {
+          const int Amt = static_cast<int>(static_cast<uint32_t>(B) & (Bits - 1U));
+          OutVal = Is64 ? std::rotr(A, Amt) : static_cast<uint64_t>(std::rotr(static_cast<uint32_t>(A), Amt));
+          return true;
+        }
+        case OP_ORLSHL:
+          if (E.Aux0 >= Bits) {
+            return false;
+          }
+          OutVal = Trunc(A | (Trunc(B) << E.Aux0));
+          return true;
+        case OP_ORLSHR:
+          if (E.Aux0 >= Bits || (!Is64 && ExprTable[E.Child1].ExprKind == ExprEntry::Kind::InlineConst && B > 0xFFFF'FFFFULL)) {
+            return false;
+          }
+          OutVal = Trunc(A | (Trunc(B) >> E.Aux0));
+          return true;
+        case OP_ORNROR: {
+          if (E.Aux0 >= Bits) {
+            return false;
+          }
+          const uint64_t Rot = Is64 ? std::rotr(B, static_cast<int>(E.Aux0)) :
+                                      static_cast<uint64_t>(std::rotr(static_cast<uint32_t>(B), static_cast<int>(E.Aux0)));
+          OutVal = Trunc(A | ~Rot);
+          return true;
+        }
+        default: return false;
+        }
+      }
+
+      if (E.Size != OpSize::i32Bit && E.Size != OpSize::i64Bit) {
+        return false;
+      }
+      const bool Is32 = (E.Size == OpSize::i32Bit);
+      const uint32_t Bits = Is32 ? 32U : 64U;
+      auto Trunc = [&](uint64_t V) -> uint64_t {
+        return Is32 ? (V & 0xFFFF'FFFFULL) : V;
+      };
+
+      // Unary ops.
+      if (E.Op == OP_NEG || E.Op == OP_NOT || E.Op == OP_ABS || E.Op == OP_RBIT) {
+        uint64_t A = 0;
+        if (!Self(Self, E.Child0, A)) {
+          return false;
+        }
+        switch (E.Op) {
+        case OP_NEG: OutVal = Trunc(0ULL - A); return true;
+        case OP_NOT: OutVal = Trunc(~A); return true;
+        case OP_ABS:
+          OutVal = Is32 ? static_cast<uint64_t>(static_cast<int32_t>(A) < 0 ? (0U - static_cast<uint32_t>(A)) : static_cast<uint32_t>(A)) :
+                          (static_cast<int64_t>(A) < 0 ? (0ULL - A) : A);
+          return true;
+        case OP_RBIT: OutVal = Is32 ? (BitReverse64(A) >> 32) : BitReverse64(A); return true;
+        default: return false;
+        }
+      }
+
+      // Ternary multiply-accumulate / multiply-subtract ops.
+      if (E.Op == OP_MULADD || E.Op == OP_MULSUB || E.Op == OP_SMULADDL || E.Op == OP_SMULSUBL || E.Op == OP_UMULADDL || E.Op == OP_UMULSUBL) {
+        uint64_t A = 0;
+        uint64_t B = 0;
+        uint64_t C = 0;
+        if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B) || !Self(Self, E.Child2, C)) {
+          return false;
+        }
+        switch (E.Op) {
+        case OP_MULADD: OutVal = Trunc(C + A * B); return true;
+        case OP_MULSUB: OutVal = Trunc(C - A * B); return true;
+        case OP_SMULADDL:
+          if (Is32) {
+            return false;
+          }
+          OutVal = C + static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(A)) * static_cast<int64_t>(static_cast<int32_t>(B)));
+          return true;
+        case OP_SMULSUBL:
+          if (Is32) {
+            return false;
+          }
+          OutVal = C - static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(A)) * static_cast<int64_t>(static_cast<int32_t>(B)));
+          return true;
+        case OP_UMULADDL:
+          if (Is32) {
+            return false;
+          }
+          OutVal = C + static_cast<uint64_t>(static_cast<uint32_t>(A)) * static_cast<uint64_t>(static_cast<uint32_t>(B));
+          return true;
+        case OP_UMULSUBL:
+          if (Is32) {
+            return false;
+          }
+          OutVal = C - static_cast<uint64_t>(static_cast<uint32_t>(A)) * static_cast<uint64_t>(static_cast<uint32_t>(B));
+          return true;
+        default: return false;
+        }
+      }
+
+      // 32/64-bit binary ops.
+      uint64_t A = 0;
+      uint64_t B = 0;
+      if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B)) {
+        return false;
+      }
+      switch (E.Op) {
+      case OP_MUL:
+      case OP_UMUL: OutVal = Trunc(A * B); return true;
+      case OP_SMULL:
+        if (Is32) {
+          return false;
+        }
+        OutVal = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(A)) * static_cast<int64_t>(static_cast<int32_t>(B)));
+        return true;
+      case OP_UMULL:
+        if (Is32) {
+          return false;
+        }
+        OutVal = static_cast<uint64_t>(static_cast<uint32_t>(A)) * static_cast<uint64_t>(static_cast<uint32_t>(B));
+        return true;
+      case OP_MULH:
+        OutVal = Is32 ?
+                   (static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(A)) * static_cast<int64_t>(static_cast<int32_t>(B))) >> 32) :
+                   MulHighS64(A, B);
+        return true;
+      case OP_UMULH:
+        OutVal = Is32 ? ((static_cast<uint64_t>(static_cast<uint32_t>(A)) * static_cast<uint64_t>(static_cast<uint32_t>(B))) >> 32) :
+                        MulHighU64(A, B);
+        return true;
+      case OP_SMIN:
+        OutVal = Is32 ? static_cast<uint64_t>(static_cast<uint32_t>(std::min(static_cast<int32_t>(A), static_cast<int32_t>(B)))) :
+                        static_cast<uint64_t>(std::min(static_cast<int64_t>(A), static_cast<int64_t>(B)));
+        return true;
+      case OP_SMAX:
+        OutVal = Is32 ? static_cast<uint64_t>(static_cast<uint32_t>(std::max(static_cast<int32_t>(A), static_cast<int32_t>(B)))) :
+                        static_cast<uint64_t>(std::max(static_cast<int64_t>(A), static_cast<int64_t>(B)));
+        return true;
+      case OP_UMIN:
+        OutVal = Is32 ? static_cast<uint64_t>(std::min(static_cast<uint32_t>(A), static_cast<uint32_t>(B))) : std::min(A, B);
+        return true;
+      case OP_UMAX:
+        OutVal = Is32 ? static_cast<uint64_t>(std::max(static_cast<uint32_t>(A), static_cast<uint32_t>(B))) : std::max(A, B);
+        return true;
+      case OP_BFI: {
+        if (E.Aux0 == 0 || static_cast<uint32_t>(E.Aux0) + E.Aux1 > Bits) {
+          return false;
+        }
+        const uint64_t Mask = (E.Aux0 >= 64) ? ~0ULL : ((1ULL << E.Aux0) - 1ULL);
+        OutVal = Trunc((A & ~(Mask << E.Aux1)) | ((B & Mask) << E.Aux1));
+        return true;
+      }
+      case OP_BFXIL: {
+        if (E.Aux0 == 0 || static_cast<uint32_t>(E.Aux0) + E.Aux1 > Bits) {
+          return false;
+        }
+        const uint64_t Mask = (E.Aux0 >= 64) ? ~0ULL : ((1ULL << E.Aux0) - 1ULL);
+        OutVal = Trunc((A & ~Mask) | ((B >> E.Aux1) & Mask));
+        return true;
+      }
+      case OP_EXTR: {
+        if (E.Aux0 >= Bits) {
+          return false;
+        }
+        OutVal = (E.Aux0 == 0) ? Trunc(B) : Trunc((Trunc(A) << (Bits - E.Aux0)) | (Trunc(B) >> E.Aux0));
+        return true;
+      }
+      case OP_ADDSHIFT:
+      case OP_SUBSHIFT:
+      case OP_ANDSHIFT:
+      case OP_XORSHIFT:
+      case OP_XORNSHIFT: {
+        if (E.Aux1 >= Bits) {
+          return false;
+        }
+        const auto Shift = static_cast<ShiftType>(E.Aux0);
+        if ((E.Op == OP_ADDSHIFT || E.Op == OP_SUBSHIFT) && Shift == ShiftType::ROR) {
+          return false;
+        }
+        uint64_t Shifted = 0;
+        switch (Shift) {
+        case ShiftType::LSL: Shifted = Trunc(B) << E.Aux1; break;
+        case ShiftType::LSR: Shifted = Trunc(B) >> E.Aux1; break;
+        case ShiftType::ASR:
+          Shifted = Is32 ? static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(B) >> E.Aux1)) :
+                           static_cast<uint64_t>(static_cast<int64_t>(B) >> E.Aux1);
+          break;
+        case ShiftType::ROR:
+          Shifted = Is32 ? static_cast<uint64_t>(std::rotr(static_cast<uint32_t>(B), static_cast<int>(E.Aux1))) :
+                           std::rotr(B, static_cast<int>(E.Aux1));
+          break;
+        default: return false;
+        }
+        switch (E.Op) {
+        case OP_ADDSHIFT: OutVal = Trunc(A + Shifted); return true;
+        case OP_SUBSHIFT: OutVal = Trunc(A - Shifted); return true;
+        case OP_ANDSHIFT: OutVal = Trunc(A & Shifted); return true;
+        case OP_XORSHIFT: OutVal = Trunc(A ^ Shifted); return true;
+        case OP_XORNSHIFT: OutVal = Trunc(A ^ ~Shifted); return true;
+        default: return false;
+        }
+      }
+      default: return false;
+      }
+    }
+    default: return false;
+    }
+  };
+
   auto TryEvalConstAddr = [&](auto& Self, int32_t ExprIdx, uint64_t& OutAddr) -> bool {
     if (ExprIdx < 0) {
       return false;
@@ -1985,10 +2354,42 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
     fextl::vector<uint32_t> TempConstExprs;
 
+    auto FinalizeEmitted = [&](ExprEntry& E, OrderedNode* Result) -> OrderedNode* {
+      E.EmittedRef = Result;
+      if (Result != nullptr && E.ExprKind != ExprEntry::Kind::InlineConst) {
+        const uint32_t NewID = IREmit->ViewIR().GetID(Result).Value;
+        if (PrePinnedDefs.size() <= NewID) {
+          PrePinnedDefs.resize(NewID + 1, 0);
+        }
+        if (E.Admitted) {
+          Result->Reg = E.AssignedReg.Raw;
+          Result->CurrentReg = E.AssignedReg.Raw;
+          Result->FoundLastUse = 1;
+          PrePinnedDefs[NewID] = 1;
+          BlockPrePinnedOutMask[PreheaderID] |= GetRegBit(E.AssignedReg);
+        } else {
+          PrePinnedDefs[NewID] = 2;
+        }
+      }
+      return Result;
+    };
+
     auto EmitExpr = [&](auto& Self, uint32_t Idx) -> OrderedNode* {
       auto& E = ExprTable[Idx];
       if (E.EmittedRef != nullptr) {
         return E.EmittedRef;
+      }
+
+      uint64_t FoldedConst = 0;
+      if (E.ExprKind == ExprEntry::Kind::PureOp && TryEvalConstExpr(TryEvalConstExpr, static_cast<int32_t>(Idx), FoldedConst)) {
+        // Constant-fold all-constant scalar GPR expressions before emitting children so no
+        // dead intermediate nodes are left in the preheader and forwarded Constant + InlineConst
+        // combinations (e.g. Sub(InlineConstant(0), Constant(42))) collapse into a single Constant.
+        OrderedNode* Result = IREmit->_Constant(static_cast<int64_t>(FoldedConst), ConstPad::NoPad, 0).Node;
+        if (!E.Admitted) {
+          TempConstExprs.push_back(Idx);
+        }
+        return FinalizeEmitted(E, Result);
       }
 
       OrderedNode* C0 = (E.Child0 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child0)) : nullptr;
@@ -1996,7 +2397,6 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       OrderedNode* C2 = (E.Child2 >= 0) ? Self(Self, static_cast<uint32_t>(E.Child2)) : nullptr;
 
       OrderedNode* Result = nullptr;
-
       switch (E.ExprKind) {
       case ExprEntry::Kind::InlineConst: Result = IREmit->_InlineConstant(static_cast<int64_t>(E.Imm0)).Node; break;
       case ExprEntry::Kind::SRALoad: {
@@ -2063,7 +2463,23 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       case ExprEntry::Kind::PureOp: {
         switch (E.Op) {
         case OP_ADD: Result = IREmit->_Add(E.Size, C0, C1).Node; break;
-        case OP_SUB: Result = IREmit->_Sub(E.Size, C0, C1).Node; break;
+        case OP_SUB: {
+          // Defensive backstop: IREmitter::_Sub runs InlineSubtractZero(C0, C1) then
+          // InlineLargeAddSub(C1). Materialize C0 if it is already an InlineConstant and
+          // C1 is a Constant/InlineConstant so _Sub can never emit two inline constants.
+          if (IREmit->IsValueInlineConstant(IREmit->WrapNode(C0)) &&
+              (IREmit->IsValueConstant(IREmit->WrapNode(C1)) || IREmit->IsValueInlineConstant(IREmit->WrapNode(C1)))) {
+            const int64_t Val0 = IREmit->ViewIR().GetOp<IROp_InlineConstant>(C0)->Constant;
+            C0 = IREmit->_Constant(Val0, ConstPad::NoPad, 0).Node;
+            const uint32_t HelperID = IREmit->ViewIR().GetID(C0).Value;
+            if (PrePinnedDefs.size() <= HelperID) {
+              PrePinnedDefs.resize(HelperID + 1, 0);
+            }
+            PrePinnedDefs[HelperID] = 2;
+          }
+          Result = IREmit->_Sub(E.Size, C0, C1).Node;
+          break;
+        }
         case OP_AND: Result = IREmit->_And(E.Size, C0, C1).Node; break;
         case OP_OR: Result = IREmit->_Or(E.Size, C0, C1).Node; break;
         case OP_XOR: Result = IREmit->_Xor(E.Size, C0, C1).Node; break;
@@ -2176,25 +2592,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       }
       }
 
-      E.EmittedRef = Result;
-
-      if (Result != nullptr && E.ExprKind != ExprEntry::Kind::InlineConst) {
-        const uint32_t NewID = IREmit->ViewIR().GetID(Result).Value;
-        if (PrePinnedDefs.size() <= NewID) {
-          PrePinnedDefs.resize(NewID + 1, 0);
-        }
-        if (E.Admitted) {
-          Result->Reg = E.AssignedReg.Raw;
-          Result->CurrentReg = E.AssignedReg.Raw;
-          Result->FoundLastUse = 1;
-          PrePinnedDefs[NewID] = 1;
-          BlockPrePinnedOutMask[PreheaderID] |= GetRegBit(E.AssignedReg);
-        } else {
-          PrePinnedDefs[NewID] = 2;
-        }
-      }
-
-      return Result;
+      return FinalizeEmitted(E, Result);
     };
 
     for (uint32_t Idx : AdmittedExprs) {
