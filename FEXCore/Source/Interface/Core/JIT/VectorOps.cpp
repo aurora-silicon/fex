@@ -1222,28 +1222,18 @@ DEF_OP(VMov) {
 
   const auto Dst = GetVReg(Node);
   const auto Source = GetVReg(Op->Source);
-  const auto Sub64BitHandler = [&](ARMEmitter::SubRegSize InsertSize) {
-    if (Dst != Source) {
-      movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
-      ins(InsertSize, Dst, 0, Source, 0);
-    } else {
-      movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
-      ins(InsertSize, VTMP1, 0, Source, 0);
-      mov(Dst.Q(), VTMP1.Q());
-    }
-  };
 
   switch (OpSize) {
   case IR::OpSize::i8Bit: {
-    Sub64BitHandler(ARMEmitter::SubRegSize::i8Bit);
+    dup(ARMEmitter::ScalarRegSize::i8Bit, Dst, Source, 0);
     break;
   }
   case IR::OpSize::i16Bit: {
-    Sub64BitHandler(ARMEmitter::SubRegSize::i16Bit);
+    dup(ARMEmitter::ScalarRegSize::i16Bit, Dst, Source, 0);
     break;
   }
   case IR::OpSize::i32Bit: {
-    Sub64BitHandler(ARMEmitter::SubRegSize::i32Bit);
+    dup(ARMEmitter::ScalarRegSize::i32Bit, Dst, Source, 0);
     break;
   }
   case IR::OpSize::i64Bit: {
@@ -1374,6 +1364,12 @@ DEF_OP(VFAddV) {
 
   const auto Dst = GetVReg(Node);
   const auto Vector = GetVReg(Op->Vector);
+
+  if (OpSize == IR::OpSize::i64Bit) {
+    LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i32Bit, "Only 32-bit element size supported for 64-bit VFAddV");
+    faddp(ARMEmitter::ScalarRegSize::i32Bit, Dst, Vector);
+    return;
+  }
 
   LOGMAN_THROW_A_FMT(OpSize == IR::OpSize::i128Bit || OpSize == IR::OpSize::i256Bit, "Only AVX and SSE size supported");
   if (HostSupportsSVE256 && Is256Bit) {
@@ -2268,13 +2264,9 @@ DEF_OP(VCMPEQ) {
     const auto Mask = PRED_TMP_32B.Zeroing();
     const auto ComparePred = ARMEmitter::PReg::p0;
 
-    // General idea is to compare for equality, not the equal vals
-    // from one of the registers, then or both together to make the
-    // relevant equal entries all 1s.
+    // General idea is to compare for equality, then materialize -1 in matching lanes and 0 elsewhere.
     cmpeq(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector2.Z());
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector1.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector1.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
 
     // Restore NZCV
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
@@ -2307,19 +2299,8 @@ DEF_OP(VCMPEQZ) {
     // FIXME: We should rework this op to avoid the NZCV spill/fill dance.
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
 
-    // Ensure no junk is in the output (important for ensuring
-    // non-equal entries remain as zero).
-    const auto Tmp = Dst == Vector ? VTMP1 : Dst;
-    mov_imm(ARMEmitter::SubRegSize::i64Bit, Tmp.Z(), 0);
-    // Unlike with VCMPEQ, we can skip needing to bitwise OR the
-    // final results, since if our elements are equal to zero,
-    // we just need to bitwise NOT them and they're already set
-    // to all 1s.
     cmpeq(SubRegSize.Vector, ComparePred, Mask, Vector.Z(), 0);
-    not_(SubRegSize.Vector, Tmp.Z(), ComparePred.Merging(), Vector.Z());
-    if (Dst != Tmp) {
-      mov(Dst.Z(), Tmp.Z());
-    }
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
 
     // Restore NZCV
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
@@ -2375,13 +2356,8 @@ DEF_OP(VCMPGT) {
     // FIXME: We should rework this op to avoid the NZCV spill/fill dance.
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
 
-    // General idea is to compare for greater-than, bitwise NOT
-    // the valid values, then ORR the NOTed values with the original
-    // values to form entries that are all 1s.
     cmpgt(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector2.Z());
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector1.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector1.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
 
     // Restore NZCV
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
@@ -2415,13 +2391,8 @@ DEF_OP(VUCMPGT) {
     // FIXME: We should rework this op to avoid the NZCV spill/fill dance.
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
 
-    // General idea is to compare for unsigned greater-than, bitwise NOT
-    // the valid values, then ORR the NOTed values with the original
-    // values to form entries that are all 1s.
     cmphi(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector2.Z());
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector1.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector1.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
 
     // Restore NZCV
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
@@ -2454,16 +2425,8 @@ DEF_OP(VCMPGTZ) {
     // FIXME: We should rework this op to avoid the NZCV spill/fill dance.
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
 
-    // Ensure no junk is in the output (important for ensuring
-    // non greater-than values remain as zero).
-    const auto Tmp = Dst == Vector ? VTMP1 : Dst;
-    mov_imm(ARMEmitter::SubRegSize::i64Bit, Tmp.Z(), 0);
     cmpgt(SubRegSize.Vector, ComparePred, Mask, Vector.Z(), 0);
-    not_(SubRegSize.Vector, Tmp.Z(), ComparePred.Merging(), Vector.Z());
-    orr(SubRegSize.Vector, Tmp.Z(), ComparePred.Merging(), Tmp.Z(), Vector.Z());
-    if (Dst != Tmp) {
-      mov(Dst.Z(), Tmp.Z());
-    }
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
 
     // Restore NZCV
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
@@ -2496,16 +2459,8 @@ DEF_OP(VCMPLTZ) {
     // FIXME: We should rework this op to avoid the NZCV spill/fill dance.
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
 
-    // Ensure no junk is in the output (important for ensuring
-    // non less-than values remain as zero).
-    const auto Tmp = Dst == Vector ? VTMP1 : Dst;
-    mov_imm(ARMEmitter::SubRegSize::i64Bit, Tmp.Z(), 0);
     cmplt(SubRegSize.Vector, ComparePred, Mask, Vector.Z(), 0);
-    not_(SubRegSize.Vector, Tmp.Z(), ComparePred.Merging(), Vector.Z());
-    orr(SubRegSize.Vector, Tmp.Z(), ComparePred.Merging(), Tmp.Z(), Vector.Z());
-    if (Dst != Tmp) {
-      mov(Dst.Z(), Tmp.Z());
-    }
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
 
     // Restore NZCV
     msr(ARMEmitter::SystemRegister::NZCV, TMP1);
@@ -2538,9 +2493,7 @@ DEF_OP(VFCMPEQ) {
     const auto ComparePred = ARMEmitter::PReg::p0;
 
     fcmeq(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector2.Z());
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector1.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector1.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
   } else {
     if (IsScalar) {
       switch (ElementSize) {
@@ -2578,9 +2531,7 @@ DEF_OP(VFCMPNEQ) {
     const auto ComparePred = ARMEmitter::PReg::p0;
 
     fcmne(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector2.Z());
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector1.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector1.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
   } else {
     if (IsScalar) {
       switch (ElementSize) {
@@ -2620,9 +2571,7 @@ DEF_OP(VFCMPLT) {
     const auto ComparePred = ARMEmitter::PReg::p0;
 
     fcmgt(SubRegSize.Vector, ComparePred, Mask, Vector2.Z(), Vector1.Z());
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector2.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector2.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
   } else {
     if (IsScalar) {
       switch (ElementSize) {
@@ -2660,9 +2609,7 @@ DEF_OP(VFCMPGT) {
     const auto ComparePred = ARMEmitter::PReg::p0;
 
     fcmgt(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector2.Z());
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector1.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector1.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
   } else {
     if (IsScalar) {
       switch (ElementSize) {
@@ -2700,9 +2647,7 @@ DEF_OP(VFCMPLE) {
     const auto ComparePred = ARMEmitter::PReg::p0;
 
     fcmge(SubRegSize.Vector, ComparePred, Mask, Vector2.Z(), Vector1.Z());
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector2.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector2.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
   } else {
     if (IsScalar) {
       switch (ElementSize) {
@@ -2739,14 +2684,27 @@ DEF_OP(VFCMPORD) {
     const auto Mask = PRED_TMP_32B.Zeroing();
     const auto ComparePred = ARMEmitter::PReg::p0;
 
-    // The idea is like comparing for unordered, but we just
-    // invert the predicate from the comparison to instead
-    // select all ordered elements in the vector.
-    fcmuo(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector2.Z());
-    not_(ComparePred, Mask, ComparePred);
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector1.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector1.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    if (Vector1 == Vector2) {
+      // A floating-point value is ordered with itself iff it compares equal to itself (not NaN).
+      fcmeq(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector1.Z());
+    } else {
+      // Compare for unordered, then invert the predicate to select ordered elements.
+      fcmuo(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector2.Z());
+      not_(ComparePred, Mask, ComparePred);
+    }
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
+  } else if (Vector1 == Vector2) {
+    // A floating-point value is ordered with itself iff it compares equal to itself (not NaN).
+    if (IsScalar) {
+      switch (ElementSize) {
+      case IR::OpSize::i16Bit: fcmeq(Dst.H(), Vector1.H(), Vector1.H()); break;
+      case IR::OpSize::i32Bit:
+      case IR::OpSize::i64Bit: fcmeq(SubRegSize.Scalar, Dst, Vector1, Vector1); break;
+      default: break;
+      }
+    } else {
+      fcmeq(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector1.Q());
+    }
   } else {
     if (IsScalar) {
       switch (ElementSize) {
@@ -2792,9 +2750,21 @@ DEF_OP(VFCMPUNO) {
     const auto ComparePred = ARMEmitter::PReg::p0;
 
     fcmuo(SubRegSize.Vector, ComparePred, Mask, Vector1.Z(), Vector2.Z());
-    not_(SubRegSize.Vector, VTMP1.Z(), ComparePred.Merging(), Vector1.Z());
-    movprfx(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), Vector1.Z());
-    orr(SubRegSize.Vector, Dst.Z(), ComparePred.Merging(), Dst.Z(), VTMP1.Z());
+    mov_imm(SubRegSize.Vector, Dst.Z(), ComparePred.Zeroing(), -1);
+  } else if (Vector1 == Vector2) {
+    // A floating-point value is unordered with itself iff it is NaN (!(x == x)).
+    if (IsScalar) {
+      switch (ElementSize) {
+      case IR::OpSize::i16Bit: fcmeq(Dst.H(), Vector1.H(), Vector1.H()); break;
+      case IR::OpSize::i32Bit:
+      case IR::OpSize::i64Bit: fcmeq(SubRegSize.Scalar, Dst, Vector1, Vector1); break;
+      default: break;
+      }
+      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.D(), Dst.D());
+    } else {
+      fcmeq(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector1.Q());
+      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.Q(), Dst.Q());
+    }
   } else {
     if (IsScalar) {
       switch (ElementSize) {
@@ -3408,6 +3378,11 @@ DEF_OP(VDupElement) {
 
   if (HostSupportsSVE256 && Is256Bit) {
     dup(SubRegSize, Dst.Z(), Vector.Z(), Index);
+  } else if (OpSize == Op->Header.ElementSize && OpSize < IR::OpSize::i64Bit) {
+    const auto ScalarSize = OpSize == IR::OpSize::i8Bit  ? ARMEmitter::ScalarRegSize::i8Bit :
+                            OpSize == IR::OpSize::i16Bit ? ARMEmitter::ScalarRegSize::i16Bit :
+                                                           ARMEmitter::ScalarRegSize::i32Bit;
+    dup(ScalarSize, Dst, Vector, Index);
   } else {
     if (Is128Bit) {
       dup(SubRegSize, Dst.Q(), Vector.Q(), Index);
@@ -3434,11 +3409,24 @@ DEF_OP(VExtr) {
   if (Index >= IR::OpSizeToSize(OpSize)) {
     // Upper bits have moved in to the lower bits
     LowerBits = UpperBits;
+    Index -= IR::OpSizeToSize(OpSize);
+
+    if (Index == 0) {
+      if (HostSupportsSVE256 && Is256Bit) {
+        if (Dst != LowerBits) {
+          mov(Dst.Z(), LowerBits.Z());
+        }
+      } else if (OpSize == IR::OpSize::i64Bit) {
+        mov(Dst.D(), LowerBits.D());
+      } else {
+        mov(Dst.Q(), LowerBits.Q());
+      }
+      return;
+    }
 
     // Upper bits are all now zero
     UpperBits = VTMP1;
     movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
-    Index -= IR::OpSizeToSize(OpSize);
   }
 
   const auto CopyFromByte = Index * IR::OpSizeToSize(ElementSize);
@@ -3939,6 +3927,11 @@ DEF_OP(VSQXTNPair) {
       zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VectorLower.Q(), VectorUpper.Q());
       sqxtn(SubRegSize, Dst, Dst);
     } else {
+      if (VectorLower == VectorUpper) {
+        sqxtn(SubRegSize, Dst, VectorLower);
+        dup(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), Dst.Q(), 0);
+        return;
+      }
       if (Dst == VectorUpper) {
         // If the destination overlaps the upper then we need to move it temporarily.
         mov(VTMP1.Q(), VectorUpper.Q());
@@ -4049,6 +4042,11 @@ DEF_OP(VSQXTUNPair) {
       zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VectorLower.Q(), VectorUpper.Q());
       sqxtun(SubRegSize, Dst, Dst);
     } else {
+      if (VectorLower == VectorUpper) {
+        sqxtun(SubRegSize, Dst, VectorLower);
+        dup(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), Dst.Q(), 0);
+        return;
+      }
       if (Dst == VectorUpper) {
         // If the destination overlaps the upper then we need to move it temporarily.
         mov(VTMP1.Q(), VectorUpper.Q());

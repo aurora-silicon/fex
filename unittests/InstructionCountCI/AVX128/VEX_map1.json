@@ -4567,10 +4567,10 @@
         "Map 1 0b10 0xe6 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "sxtl v2.2d, v17.2s",
-        "scvtf v16.2d, v2.2d",
         "sxtl2 v2.2d, v17.4s",
         "scvtf v2.2d, v2.2d",
+        "sxtl v3.2d, v17.2s",
+        "scvtf v16.2d, v3.2d",
         "str q2, [x28, #192]"
       ]
     },

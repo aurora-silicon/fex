@@ -1,0 +1,124 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "SVE256",
+      "SVE128"
+    ],
+    "DisabledHostFeatures": [
+      "AFP"
+    ]
+  },
+  "Instructions": {
+    "vdpps ymm0, ymm1, ymm2, 0xff": {
+      "ExpectedInstructionCount": 7,
+      "ExpectedArm64ASM": [
+        "fmul z2.s, z17.s, z18.s",
+        "mov z3.q, z2.q[1]",
+        "faddv s2, p6, z2.s",
+        "dup v2.4s, v2.s[0]",
+        "faddv s3, p6, z3.s",
+        "mov z3.s, s3",
+        "sel z16.b, p6, z2.b, z3.b"
+      ]
+    },
+    "vdpps ymm0, ymm1, ymm2, 0x71": {
+      "ExpectedInstructionCount": 8,
+      "ExpectedArm64ASM": [
+        "fmul z2.s, z17.s, z18.s",
+        "mov z3.q, z2.q[1]",
+        "mov v2.s[3], wzr",
+        "faddv s2, p6, z2.s",
+        "mov v3.s[3], wzr",
+        "faddv s3, p6, z3.s",
+        "mov z1.q, q3",
+        "sel z16.b, p6, z2.b, z1.b"
+      ]
+    },
+    "vdpps ymm0, ymm1, ymm2, 0x11": {
+      "ExpectedInstructionCount": 8,
+      "ExpectedArm64ASM": [
+        "fmul z2.s, z17.s, z18.s",
+        "mov z3.q, z2.q[1]",
+        "mov s2, v2.s[0]",
+        "faddp s2, v2.2s",
+        "mov s3, v3.s[0]",
+        "faddp s3, v3.2s",
+        "mov z1.q, q3",
+        "sel z16.b, p6, z2.b, z1.b"
+      ]
+    },
+    "vphaddw ymm0, ymm1, ymm1": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "uzp1 z2.h, z17.h, z17.h",
+        "uzp2 z3.h, z17.h, z17.h",
+        "add z2.h, z2.h, z3.h",
+        "zip1 z16.d, z2.d, z2.d"
+      ]
+    },
+    "vphaddd ymm0, ymm1, ymm1": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "uzp1 z2.s, z17.s, z17.s",
+        "uzp2 z3.s, z17.s, z17.s",
+        "add z2.s, z2.s, z3.s",
+        "zip1 z16.d, z2.d, z2.d"
+      ]
+    },
+    "vhaddps ymm0, ymm1, ymm1": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "uzp1 z2.s, z17.s, z17.s",
+        "uzp2 z3.s, z17.s, z17.s",
+        "fadd z2.s, z2.s, z3.s",
+        "zip1 z16.d, z2.d, z2.d"
+      ]
+    },
+    "vhsubps ymm0, ymm1, ymm1": {
+      "ExpectedInstructionCount": 4,
+      "ExpectedArm64ASM": [
+        "uzp1 z2.s, z17.s, z17.s",
+        "uzp2 z3.s, z17.s, z17.s",
+        "fsub z2.s, z2.s, z3.s",
+        "zip1 z16.d, z2.d, z2.d"
+      ]
+    },
+    "vpacksswb ymm0, ymm1, ymm1": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "sqxtnb z2.b, z17.h",
+        "uzp1 z2.b, z2.b, z2.b",
+        "zip1 z16.d, z2.d, z2.d"
+      ]
+    },
+    "vpackusdw ymm0, ymm1, ymm1": {
+      "ExpectedInstructionCount": 3,
+      "ExpectedArm64ASM": [
+        "sqxtunb z2.h, z17.s",
+        "uzp1 z2.h, z2.h, z2.h",
+        "zip1 z16.d, z2.d, z2.d"
+      ]
+    },
+    "vcmpps ymm0, ymm1, ymm1, 7": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "fcmeq p0.s, p7/z, z17.s, z17.s",
+        "mov z16.s, p0/z, #-1"
+      ]
+    },
+    "vinsertps xmm0, xmm1, [rax], 0x0e": {
+      "ExpectedInstructionCount": 1,
+      "ExpectedArm64ASM": [
+        "ldr s16, [x4]"
+      ]
+    },
+    "vinsertps xmm0, xmm1, [rax], 0x1c": {
+      "ExpectedInstructionCount": 2,
+      "ExpectedArm64ASM": [
+        "ldr s2, [x4]",
+        "zip1 v16.2s, v17.2s, v2.2s"
+      ]
+    }
+  }
+}
