@@ -13,19 +13,9 @@ $end_info$
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/LogManager.h>
 
-#include <array>
 #include <cstdint>
 
 namespace FEXCore::IR {
-constexpr std::array<uint32_t, 17> FlagOffsets = {
-  FEXCore::X86State::RFLAG_CF_RAW_LOC, FEXCore::X86State::RFLAG_PF_RAW_LOC, FEXCore::X86State::RFLAG_AF_RAW_LOC,
-  FEXCore::X86State::RFLAG_ZF_RAW_LOC, FEXCore::X86State::RFLAG_SF_RAW_LOC, FEXCore::X86State::RFLAG_TF_RAW_LOC,
-  FEXCore::X86State::RFLAG_IF_LOC,     FEXCore::X86State::RFLAG_DF_RAW_LOC, FEXCore::X86State::RFLAG_OF_RAW_LOC,
-  FEXCore::X86State::RFLAG_IOPL_LOC,   FEXCore::X86State::RFLAG_NT_LOC,     FEXCore::X86State::RFLAG_RF_LOC,
-  FEXCore::X86State::RFLAG_VM_LOC,     FEXCore::X86State::RFLAG_AC_LOC,     FEXCore::X86State::RFLAG_VIF_LOC,
-  FEXCore::X86State::RFLAG_VIP_LOC,    FEXCore::X86State::RFLAG_ID_LOC,
-};
-
 void OpDispatchBuilder::ZeroPF_AF() {
   if (APFLG()) {
     SetAPFLGBits(Constant(0), Constant(0));
@@ -37,65 +27,127 @@ void OpDispatchBuilder::ZeroPF_AF() {
   SetAF(0);
 }
 
-void OpDispatchBuilder::SetPackedRFLAG(bool Lower8, Ref Src) {
-  size_t NumFlags = FlagOffsets.size();
+void OpDispatchBuilder::SetPackedRFLAG(bool Lower8, Ref Src, bool PreserveUpper16, bool ForceIF) {
   if (Lower8) {
     // Calculate flags early.
     // This is only a partial overwrite of flags since OF isn't stored here.
     CalculateDeferredFlags();
-    NumFlags = 5;
   }
 
   // PF and CF are both stored inverted, so hoist the invert.
   auto SrcInverted = _Not(OpSize::i32Bit, Src);
 
-  for (size_t i = 0; i < NumFlags; ++i) {
-    const auto FlagOffset = FlagOffsets[i];
+  if (Lower8) {
+    // SAHF: only updates CF(0), PF(2), AF(4), ZF(6), SF(7).
+    SetRFLAG(SrcInverted, FEXCore::X86State::RFLAG_CF_RAW_LOC, FEXCore::X86State::RFLAG_CF_RAW_LOC, true);
 
-    if (APFLG() && (FlagOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC || FlagOffset == FEXCore::X86State::RFLAG_PF_RAW_LOC)) {
-      // Inserted into NZCV after the loop.
-      continue;
-    }
-
-    if (FlagOffset == FEXCore::X86State::RFLAG_SF_RAW_LOC) {
-      // Inserted together with ZF below.
-      continue;
-    } else if (FlagOffset == FEXCore::X86State::RFLAG_ZF_RAW_LOC) {
-      // ZF (bit 6) and SF (bit 7) are adjacent in the same order as ARM64 NZCV Z (bit 30) and N (bit 31).
-      static_assert(FEXCore::X86State::RFLAG_ZF_RAW_LOC == 6);
-      static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == 7);
-      if (CTX->HostFeatures.SupportsFlagM) {
-        if (NZCVDirty && CachedNZCV) {
-          _StoreNZCV(CachedNZCV);
-        }
-        CachedNZCV = nullptr;
-        NZCVDirty = false;
-        _RmifNZCV(Src, 4, 0b1100 /* NZcv */);
-      } else {
-        Ref NZ = _Bfe(OpSize::i64Bit, 2, FEXCore::X86State::RFLAG_ZF_RAW_LOC, Src);
-        SetNZCV(_Bfi(OpSize::i32Bit, 2, 30, GetNZCV(), NZ));
-      }
-    } else if (FlagOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC) {
+    if (!APFLG()) {
+      SetRFLAG(SrcInverted, FEXCore::X86State::RFLAG_PF_RAW_LOC, FEXCore::X86State::RFLAG_PF_RAW_LOC, true);
       // AF is in bit 4 architecturally, and we need to store it to bit 4 of our
       // AF register, with garbage in the other bits. The extract is deferred.
       // We also defer a XOR with the result bit, which is implemented as XOR
-      // with PF[4]. But the _Bfe below reliably zeros bit 4 of the PF byte, so
+      // with PF[4]. But the _Bfe above reliably zeros bit 4 of the PF byte, so
       // that will be a no-op and we get the right result.
       //
       // So we write out the whole flags byte to AF without an extract.
       static_assert(FEXCore::X86State::RFLAG_AF_RAW_LOC == 4);
       SetRFLAG(Src, FEXCore::X86State::RFLAG_AF_RAW_LOC);
-    } else if (FlagOffset == FEXCore::X86State::RFLAG_PF_RAW_LOC || FlagOffset == FEXCore::X86State::RFLAG_CF_RAW_LOC) {
-      // PF and CF are both stored parity flipped.
-      SetRFLAG(SrcInverted, FlagOffset, FlagOffset, true);
-    } else {
-      SetRFLAG(Src, FlagOffset, FlagOffset, true);
     }
+
+    // ZF (bit 6) and SF (bit 7) are adjacent in the same order as ARM64 NZCV Z (bit 30) and N (bit 31).
+    static_assert(FEXCore::X86State::RFLAG_ZF_RAW_LOC == 6);
+    static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == 7);
+    if (CTX->HostFeatures.SupportsFlagM) {
+      if (NZCVDirty && CachedNZCV) {
+        _StoreNZCV(CachedNZCV);
+      }
+      CachedNZCV = nullptr;
+      NZCVDirty = false;
+      _RmifNZCV(Src, 4, 0b1100 /* NZcv */);
+    } else {
+      Ref NZ = _Bfe(OpSize::i64Bit, 2, FEXCore::X86State::RFLAG_ZF_RAW_LOC, Src);
+      SetNZCV(_Bfi(OpSize::i32Bit, 2, 30, GetNZCV(), NZ));
+    }
+
+    if (APFLG()) {
+      SetAPFLGBits(_Bfe(OpSize::i32Bit, 1, FEXCore::X86State::RFLAG_PF_RAW_LOC, Src),
+                   _Bfe(OpSize::i32Bit, 1, FEXCore::X86State::RFLAG_AF_RAW_LOC, Src));
+    }
+
+    CFInverted = true;
+    return;
   }
 
-  if (APFLG()) {
-    SetAPFLGBits(_Bfe(OpSize::i32Bit, 1, FEXCore::X86State::RFLAG_PF_RAW_LOC, Src),
-                 _Bfe(OpSize::i32Bit, 1, FEXCore::X86State::RFLAG_AF_RAW_LOC, Src));
+  // Full EFLAGS write (POPF / IRET): overwrites all of N, Z, C, V (and PF/AF under APFLG).
+  if (CTX->HostFeatures.SupportsFlagM) {
+    // Discard any dead cached NZCV before overwriting all 4 NZCV bits via RMIF.
+    // Keep RMIF + StoreAPFLG on FlagM/Apple Silicon where it beats MSR NZCV.
+    HandleNZCVWrite();
+    _RmifNZCV(SrcInverted, 63, 0b0010 /* nzCv */);
+    static_assert(FEXCore::X86State::RFLAG_ZF_RAW_LOC == 6);
+    static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == 7);
+    _RmifNZCV(Src, 4, 0b1100 /* NZcv */);
+    _RmifNZCV(Src, FEXCore::X86State::RFLAG_OF_RAW_LOC, 0b0001 /* nzcV */);
+    if (APFLG()) {
+      SetAPFLGBits(_Bfe(OpSize::i32Bit, 1, FEXCore::X86State::RFLAG_PF_RAW_LOC, Src),
+                   _Bfe(OpSize::i32Bit, 1, FEXCore::X86State::RFLAG_AF_RAW_LOC, Src));
+    }
+  } else {
+    // Non-FlagM: construct NZCV directly without reading old NZCV (no MRS NZCV).
+    // Shifting Src left by 24 aligns SF(7)->31, ZF(6)->30, and (with APFLG) PF(2)->26.
+    // Hardware MSR NZCV ignores bits outside [31:28] (or [31:26] with APFLG).
+    static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC + 24 == 31);
+    static_assert(FEXCore::X86State::RFLAG_ZF_RAW_LOC + 24 == 30);
+    static_assert(FEXCore::X86State::RFLAG_PF_RAW_LOC + 24 == APFLG_PF_BIT);
+    HandleNZCVWrite();
+    Ref NZCV = _Lshl(OpSize::i32Bit, Src, Constant(24));
+    NZCV = _Bfi(OpSize::i32Bit, 1, 29, NZCV, SrcInverted);
+    NZCV = _Bfi(OpSize::i32Bit, 1, 28, NZCV, _Bfe(OpSize::i32Bit, 1, FEXCore::X86State::RFLAG_OF_RAW_LOC, Src));
+    if (APFLG()) {
+      NZCV = _Bfi(OpSize::i32Bit, 1, APFLG_AF_BIT, NZCV, _Bfe(OpSize::i32Bit, 1, FEXCore::X86State::RFLAG_AF_RAW_LOC, Src));
+    }
+    SetNZCV(NZCV);
+  }
+
+  if (!APFLG()) {
+    SetRFLAG(SrcInverted, FEXCore::X86State::RFLAG_PF_RAW_LOC, FEXCore::X86State::RFLAG_PF_RAW_LOC, true);
+    static_assert(FEXCore::X86State::RFLAG_AF_RAW_LOC == 4);
+    SetRFLAG(Src, FEXCore::X86State::RFLAG_AF_RAW_LOC);
+  }
+
+  SetRFLAG(Src, FEXCore::X86State::RFLAG_TF_RAW_LOC, FEXCore::X86State::RFLAG_TF_RAW_LOC, true);
+  SetRFLAG(Src, FEXCore::X86State::RFLAG_DF_RAW_LOC, FEXCore::X86State::RFLAG_DF_RAW_LOC, true);
+
+  // Pack all remaining infrequent EFLAGS bits (IF, IOPL, NT, RF, VM, AC, VIF, VIP, ID)
+  // into the 4-byte-aligned 32-bit slot at CPUState::flags[RFLAG_MISC_LOC].
+  if (PreserveUpper16) {
+    // 16-bit POPF preserves upper bits 16..21 (RF, VM, AC, VIF, VIP, ID).
+    constexpr uint32_t Low16NoIF = FEXCore::X86State::RFLAG_MISC_LOW16_MASK & ~(1U << FEXCore::X86State::RFLAG_IF_LOC);
+    static_assert(Low16NoIF == 0x00007000U, "Single ARM64 logical immediate");
+    Ref OldMisc = _LoadContextGPR(OpSize::i32Bit, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::RFLAG_MISC_LOC));
+    Ref LowMisc = _And(OpSize::i32Bit, Src, _InlineConstant(Low16NoIF));
+    if (ForceIF) {
+      LowMisc = _Or(OpSize::i32Bit, LowMisc, _InlineConstant(1U << FEXCore::X86State::RFLAG_IF_LOC));
+    } else {
+      Ref IF = _And(OpSize::i32Bit, Src, _InlineConstant(1U << FEXCore::X86State::RFLAG_IF_LOC));
+      LowMisc = _Or(OpSize::i32Bit, LowMisc, IF);
+    }
+    Ref Misc = _Bfxil(OpSize::i32Bit, 16, 0, OldMisc, LowMisc);
+    _StoreContextGPR(OpSize::i32Bit, Misc, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::RFLAG_MISC_LOC));
+  } else {
+    // Keep bits 21..12 and clear reserved bit 15 using two single-instruction logical immediates.
+    constexpr uint32_t MiscHighMask = 0x003FF000U;
+    constexpr uint32_t ClearBit15 = ~0x00008000U;
+    static_assert((MiscHighMask & ClearBit15) == (FEXCore::X86State::RFLAG_MISC_MASK & ~(1U << FEXCore::X86State::RFLAG_IF_LOC)));
+    Ref Misc = _And(OpSize::i32Bit, Src, _InlineConstant(MiscHighMask));
+    Misc = _And(OpSize::i32Bit, Misc, _InlineConstant(ClearBit15));
+    if (ForceIF) {
+      Misc = _Or(OpSize::i32Bit, Misc, _InlineConstant(1U << FEXCore::X86State::RFLAG_IF_LOC));
+    } else {
+      Ref IF = _And(OpSize::i32Bit, Src, _InlineConstant(1U << FEXCore::X86State::RFLAG_IF_LOC));
+      Misc = _Or(OpSize::i32Bit, Misc, IF);
+    }
+    _StoreContextGPR(OpSize::i32Bit, Misc, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::RFLAG_MISC_LOC));
   }
 
   CFInverted = true;
@@ -106,59 +158,94 @@ Ref OpDispatchBuilder::GetPackedRFLAG(uint32_t FlagsMask) {
   CalculateDeferredFlags();
 
   // SF/ZF and N/Z are together on both arm64 and x86_64, so we special case that.
-  bool GetNZ = (FlagsMask & (1 << FEXCore::X86State::RFLAG_SF_RAW_LOC)) && (FlagsMask & (1 << FEXCore::X86State::RFLAG_ZF_RAW_LOC));
+  const bool GetNZ = (FlagsMask & (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC)) && (FlagsMask & (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC));
+  // With Apple APFLG, SF(31), ZF(30), and PF(26) share the same right shift by 24
+  // (31->7, 30->6, 26->2), so extract all three together when PF is in NZCV.
+  const bool CombineAPFLGPF = APFLG() && GetNZ && (FlagsMask & (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC)) && !LazyPF;
 
   // Handle CF first, since it's at bit 0 and hence doesn't need shift or OR.
-  LOGMAN_THROW_A_FMT(FlagsMask & (1 << FEXCore::X86State::RFLAG_CF_RAW_LOC), "CF always handled");
+  LOGMAN_THROW_A_FMT(FlagsMask & (1U << FEXCore::X86State::RFLAG_CF_RAW_LOC), "CF always handled");
   static_assert(FEXCore::X86State::RFLAG_CF_RAW_LOC == 0);
-  Ref Original = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
 
-  for (size_t i = 0; i < FlagOffsets.size(); ++i) {
-    const auto FlagOffset = FlagOffsets[i];
-    if (!((1U << FlagOffset) & FlagsMask)) {
-      continue;
+  const uint32_t WantedMiscMask = FlagsMask & FEXCore::X86State::RFLAG_MISC_MASK;
+  Ref Original;
+  if (WantedMiscMask != 0) {
+    // Load all packed misc EFLAGS bits in one 32-bit load. Bit 0 of packed misc is always 0,
+    // so IncrementByCarry folds CF into bit 0 with a single CINC instruction.
+    Original = _LoadContextGPR(OpSize::i32Bit, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::RFLAG_MISC_LOC));
+    if (WantedMiscMask != FEXCore::X86State::RFLAG_MISC_MASK) {
+      Original = _And(OpSize::i32Bit, Original, Constant(WantedMiscMask));
     }
+    Original = IncrementByCarry(OpSize::i64Bit, Original);
+  } else {
+    Original = GetRFLAG(FEXCore::X86State::RFLAG_CF_RAW_LOC);
+  }
 
-    if ((GetNZ && (FlagOffset == FEXCore::X86State::RFLAG_SF_RAW_LOC || FlagOffset == FEXCore::X86State::RFLAG_ZF_RAW_LOC)) ||
-        FlagOffset == FEXCore::X86State::RFLAG_CF_RAW_LOC || (FlagOffset == FEXCore::X86State::RFLAG_PF_RAW_LOC && !APFLG())) {
-      // Already handled
-      continue;
-    }
+  if (FlagsMask & (1U << FEXCore::X86State::RFLAG_AF_RAW_LOC)) {
+    Original = _Orlshl(OpSize::i64Bit, Original, LoadAF(), FEXCore::X86State::RFLAG_AF_RAW_LOC);
+  }
 
-    // Note that the Bfi only considers the bottom bit of the flag, the rest of
-    // the byte is allowed to be garbage.
-    Ref Flag;
-    if (FlagOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC) {
-      Flag = LoadAF();
-    } else if (APFLG() && FlagOffset == FEXCore::X86State::RFLAG_PF_RAW_LOC) {
-      Flag = GetAPFLGBit(APFLG_PF_BIT);
+  if (FlagsMask & (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC)) {
+    if (APFLG()) {
+      if (!CombineAPFLGPF) {
+        Original = _Orlshl(OpSize::i64Bit, Original, GetAPFLGBit(APFLG_PF_BIT), FEXCore::X86State::RFLAG_PF_RAW_LOC);
+      }
     } else {
-      Flag = GetRFLAG(FlagOffset);
+      // Raw PF value needs to have its bottom bit masked out and inverted. The
+      // naive sequence is and/eor/orlshl. But we can do the inversion implicitly
+      // instead.
+      // Set every bit except the bottommost.
+      auto OnesInvPF = _Or(OpSize::i64Bit, LoadPFRaw(false, false), _InlineConstant(~1ull));
+
+      // Rotate the bottom bit to the appropriate location for PF, so we get
+      // something like 111P1111. Then invert that to get 000p0000. Then OR that
+      // into the flags. This is 1 A64 instruction :-)
+      auto RightRotation = 64 - FEXCore::X86State::RFLAG_PF_RAW_LOC;
+      Original = _Ornror(OpSize::i64Bit, Original, OnesInvPF, RightRotation);
     }
-
-    Original = _Orlshl(OpSize::i64Bit, Original, Flag, FlagOffset);
   }
 
-  // Raw PF value needs to have its bottom bit masked out and inverted. The
-  // naive sequence is and/eor/orlshl. But we can do the inversion implicitly
-  // instead.
-  if ((FlagsMask & (1 << FEXCore::X86State::RFLAG_PF_RAW_LOC)) && !APFLG()) {
-    // Set every bit except the bottommost.
-    auto OnesInvPF = _Or(OpSize::i64Bit, LoadPFRaw(false, false), _InlineConstant(~1ull));
-
-    // Rotate the bottom bit to the appropriate location for PF, so we get
-    // something like 111P1111. Then invert that to get 000p0000. Then OR that
-    // into the flags. This is 1 A64 instruction :-)
-    auto RightRotation = 64 - FEXCore::X86State::RFLAG_PF_RAW_LOC;
-    Original = _Ornror(OpSize::i64Bit, Original, OnesInvPF, RightRotation);
+  if (!GetNZ) {
+    if (FlagsMask & (1U << FEXCore::X86State::RFLAG_ZF_RAW_LOC)) {
+      Original = _Orlshl(OpSize::i64Bit, Original, GetRFLAG(FEXCore::X86State::RFLAG_ZF_RAW_LOC), FEXCore::X86State::RFLAG_ZF_RAW_LOC);
+    }
+    if (FlagsMask & (1U << FEXCore::X86State::RFLAG_SF_RAW_LOC)) {
+      Original = _Orlshl(OpSize::i64Bit, Original, GetRFLAG(FEXCore::X86State::RFLAG_SF_RAW_LOC), FEXCore::X86State::RFLAG_SF_RAW_LOC);
+    }
   }
 
-  // OR in the SF/ZF flags at the end, allowing the lshr to fold with the OR
+  if (FlagsMask & (1U << FEXCore::X86State::RFLAG_TF_RAW_LOC)) {
+    // Only bit 0 of flags[RFLAG_TF_RAW_LOC] is architectural TF (bit 1 is active/unblocked TF).
+    // BFI inserts only bit 0 without leaking bit 1 into IF (bit 9).
+    Original = _Bfi(OpSize::i64Bit, 1, FEXCore::X86State::RFLAG_TF_RAW_LOC, Original, GetRFLAG(FEXCore::X86State::RFLAG_TF_RAW_LOC));
+  }
+
+  if (FlagsMask & (1U << FEXCore::X86State::RFLAG_DF_RAW_LOC)) {
+    Original = _Orlshl(OpSize::i64Bit, Original, GetRFLAG(FEXCore::X86State::RFLAG_DF_RAW_LOC), FEXCore::X86State::RFLAG_DF_RAW_LOC);
+  }
+
+  if (FlagsMask & (1U << FEXCore::X86State::RFLAG_OF_RAW_LOC)) {
+    Original = _Orlshl(OpSize::i64Bit, Original, GetRFLAG(FEXCore::X86State::RFLAG_OF_RAW_LOC), FEXCore::X86State::RFLAG_OF_RAW_LOC);
+  }
+
+  // OR in the SF/ZF (and under APFLG, PF) flags at the end, allowing the shift to fold with the OR.
   if (GetNZ) {
     static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == (FEXCore::X86State::RFLAG_ZF_RAW_LOC + 1));
     auto NZCV = GetNZCV();
-    auto NZ = _And(OpSize::i64Bit, NZCV, _InlineConstant(0b11u << 30));
-    Original = _Orlshr(OpSize::i64Bit, Original, NZ, 31 - FEXCore::X86State::RFLAG_SF_RAW_LOC);
+    if (CombineAPFLGPF) {
+      static_assert(APFLG_PF_BIT == 26);
+      static_assert(FEXCore::X86State::RFLAG_PF_RAW_LOC == 2);
+      static_assert(FEXCore::X86State::RFLAG_ZF_RAW_LOC == 6);
+      static_assert(FEXCore::X86State::RFLAG_SF_RAW_LOC == 7);
+      // Extract NZCV[31:26] = {N(5), Z(4), C(3), V(2), AF(1), PF(0)}, clear C/V/AF (bits 3..1),
+      // then shift left by 2 so PF->2, ZF->6, SF->7.
+      auto Top6 = _Bfe(OpSize::i32Bit, 6, APFLG_PF_BIT, NZCV);
+      auto NZP = _And(OpSize::i32Bit, Top6, _InlineConstant(static_cast<uint32_t>(~0x0EU)));
+      Original = _Orlshl(OpSize::i64Bit, Original, NZP, FEXCore::X86State::RFLAG_PF_RAW_LOC);
+    } else {
+      auto NZ = _And(OpSize::i64Bit, NZCV, _InlineConstant(0b11u << 30));
+      Original = _Orlshr(OpSize::i64Bit, Original, NZ, 31 - FEXCore::X86State::RFLAG_SF_RAW_LOC);
+    }
   }
 
   // The constant is OR'ed in at the end, to avoid a pointless or xzr, #2.

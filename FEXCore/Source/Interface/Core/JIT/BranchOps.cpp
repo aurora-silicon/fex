@@ -111,7 +111,7 @@ DEF_OP(ExitFunction) {
 
   if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
 #ifdef ARCHITECTURE_arm64ec
-    if (NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
+    if (!CompilingCheckTF && Op->Hint != IR::BranchHint::CheckTF && NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
       auto LeafKind = (CTX->SyscallHandler && !CTX->CodeCache.IsGeneratingCache) ? CTX->SyscallHandler->ClassifyArm64ECFastLeaf(NewRIP) :
                                                                                      FEXCore::HLE::Arm64ECFastLeafKind::None;
       if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {

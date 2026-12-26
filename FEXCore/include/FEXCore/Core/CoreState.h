@@ -262,6 +262,17 @@ struct alignas(64) CPUState {
   static constexpr size_t NUM_GPRS = sizeof(gregs) / GPR_REG_SIZE;
   static constexpr size_t NUM_XMMS = sizeof(xmm) / XMM_AVX_REG_SIZE;
   static constexpr size_t NUM_MMS = sizeof(mm) / MM_REG_SIZE;
+  [[nodiscard]]
+  uint32_t GetPackedMiscFlags() const {
+    uint32_t Value {};
+    memcpy(&Value, &flags[X86State::RFLAG_MISC_LOC], sizeof(Value));
+    return Value;
+  }
+
+  void SetPackedMiscFlags(uint32_t Value) {
+    memcpy(&flags[X86State::RFLAG_MISC_LOC], &Value, sizeof(Value));
+  }
+
   CPUState() {
 #ifndef NDEBUG
     // Initialize default CPU state
@@ -275,8 +286,8 @@ struct alignas(64) CPUState {
     }
 #endif
 
-    flags[X86State::RFLAG_RESERVED_LOC] = 1; ///< Reserved - Always 1.
-    flags[X86State::RFLAG_IF_LOC] = 1;       ///< Interrupt flag - Always 1.
+    // Interrupt flag is always 1 in CPL-3 usermode; reserved bit 1 is synthesized on read.
+    SetPackedMiscFlags(1U << X86State::RFLAG_IF_LOC);
 
     // DF needs to be initialized to 0 to comply with the Linux ABI. However,
     // we encode DF as 1/-1 within the JIT, so we have to write 0x1 here to
@@ -302,9 +313,22 @@ struct alignas(64) CPUState {
 static_assert(std::is_trivially_copyable_v<CPUState>, "Needs to be trivial");
 static_assert(std::is_standard_layout_v<CPUState>, "This needs to be standard layout");
 static_assert(alignof(CPUState) == 64, "CPUState needs to be 64-byte aligned!");
+static_assert(sizeof(CPUState) == 1280, "CPUState size must remain unchanged");
 static_assert(offsetof(CPUState, avx_high) % 64 == 0, "avx_high needs to be 64-byte aligned!");
 static_assert(offsetof(CPUState, xmm) % 32 == 0, "xmm needs to be 256-bit aligned!");
+static_assert(offsetof(CPUState, flags) == 1008, "CPUState::flags offset must remain unchanged");
+static_assert(offsetof(CPUState, mm) == 1056, "CPUState::mm offset must remain unchanged");
 static_assert(offsetof(CPUState, mm) % 16 == 0, "mm needs to be 128-bit aligned!");
+static_assert((offsetof(CPUState, flags) + X86State::RFLAG_MISC_LOC) % sizeof(uint32_t) == 0, "Packed misc EFLAGS slot must be 4-byte "
+                                                                                              "aligned");
+static_assert(offsetof(CPUState, flags) + X86State::RFLAG_MISC_LOC <= 16380, "Packed misc EFLAGS slot must fit ARM64 scaled 32-bit ldr/str "
+                                                                             "immediate");
+static_assert((offsetof(CPUState, flags) + X86State::RFLAG_MISC_LOC) / 64 == (offsetof(CPUState, flags) + X86State::RFLAG_TF_RAW_LOC) / 64 &&
+                (offsetof(CPUState, flags) + X86State::RFLAG_MISC_LOC) / 64 == (offsetof(CPUState, flags) + X86State::RFLAG_DF_RAW_LOC) / 64,
+              "Packed misc EFLAGS slot should share a cacheline with TF and DF");
+static_assert(X86State::RFLAG_MISC_LOC + sizeof(uint32_t) <= X86State::RFLAG_NZCV_LOC &&
+                X86State::RFLAG_TF_RAW_LOC < X86State::RFLAG_MISC_LOC && X86State::RFLAG_DF_RAW_LOC < X86State::RFLAG_MISC_LOC,
+              "Packed misc EFLAGS slot must not overlap TF, DF, NZCV, or x87 flags");
 static_assert(offsetof(CPUState, gregs[15]) <= 504, "gregs maximum offset must be <= 504 for ldp/stp to work");
 static_assert(offsetof(CPUState, DeferredSignalRefCount) % 8 == 0, "Needs to be 8-byte aligned");
 static_assert(offsetof(CPUState, L1Pointer) <= 504, "This needs to be <= 504 for ldp");

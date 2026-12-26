@@ -75,6 +75,10 @@ enum X86RegLocation : uint32_t {
   RFLAG_VIP_LOC = 20,
   RFLAG_ID_LOC = 21,
 
+  // Packed 32-bit storage slot in CPUState::flags[12..15] (4-byte aligned, same cacheline as TF/DF)
+  // holding the infrequent EFLAGS bits in their architectural bit positions (masked by RFLAG_MISC_MASK).
+  RFLAG_MISC_LOC = 12,
+
   // So we can implement arm64-like flag manipulaton on the x86 jit..
   // SF/ZF/CF/OF packed into a 32-bit word, matching arm64's NZCV structure (not semantics).
   RFLAG_NZCV_LOC = 24,
@@ -99,6 +103,16 @@ enum X86RegLocation : uint32_t {
   X87FLAG_C3_LOC = 46,
   X87FLAG_B_LOC = 47,
 };
+
+// Bitmask of infrequent EFLAGS bits stored in the packed 32-bit word at CPUState::flags[RFLAG_MISC_LOC..RFLAG_MISC_LOC+3]:
+// IF(9), IOPL(12..13), NT(14), RF(16), VM(17), AC(18), VIF(19), VIP(20), ID(21).
+// Excludes NZCV/PF/AF, TF(8), DF(10), and reserved bits (1, 3, 5, 15, 22..31).
+static constexpr uint32_t RFLAG_MISC_MASK = (1U << RFLAG_IF_LOC) | (3U << RFLAG_IOPL_LOC) | (1U << RFLAG_NT_LOC) | (1U << RFLAG_RF_LOC) |
+                                            (1U << RFLAG_VM_LOC) | (1U << RFLAG_AC_LOC) | (1U << RFLAG_VIF_LOC) | (1U << RFLAG_VIP_LOC) |
+                                            (1U << RFLAG_ID_LOC);
+static constexpr uint32_t RFLAG_MISC_LOW16_MASK = RFLAG_MISC_MASK & 0xFFFFU;
+static_assert(RFLAG_MISC_MASK == 0x003F7200U);
+static_assert(RFLAG_MISC_LOW16_MASK == 0x00007200U);
 
 // X86 trap number definitions
 enum X86TrapNo : uint32_t {
