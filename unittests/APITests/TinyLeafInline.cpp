@@ -446,10 +446,10 @@ TEST_CASE("TinyLeafInline - rejects unsafe callees (RSP modification, loops, >MA
   REQUIRE(Env.CompileAt(0x020) != 0);
   CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
 
-  // 3) Implicit RSP via push/pop: push rbx; pop rbx; ret
+  // 3) Unbalanced stack-frame push without matching pop: push rbx; ret
   Env.WriteCallRel32(0x040, 0x140);
   Env.WriteBytes(0x045, {0xC3});
-  Env.WriteBytes(0x140, {0x53, 0x5B, 0xC3});
+  Env.WriteBytes(0x140, {0x53, 0xC3});
   REQUIRE(Env.CompileAt(0x040) != 0);
   CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
 
@@ -478,10 +478,10 @@ TEST_CASE("TinyLeafInline - rejects unsafe callees (RSP modification, loops, >MA
     CHECK(Decoded->InlinedLeaves.at(CallPC).NumBodyInstructions == MaxBody);
   }
 
-  // 5) Backward conditional branch (loop) inside callee: dec ecx; jnz -4; ret
+  // 5) Unbalanced-stack backward loop inside callee: push rbx; dec ecx; jnz -5; ret
   Env.WriteCallRel32(0x080, 0x180);
   Env.WriteBytes(0x085, {0xC3});
-  Env.WriteBytes(0x180, {0xFF, 0xC9, 0x75, 0xFC, 0xC3});
+  Env.WriteBytes(0x180, {0x53, 0xFF, 0xC9, 0x75, 0xFB, 0xC3});
   REQUIRE(Env.CompileAt(0x080) != 0);
   CHECK(Env.Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedLeaves.empty());
 
@@ -1294,7 +1294,7 @@ TEST_CASE("TinyLeafInline - negative safety checks for LOCK/XCHG/non-temporal st
     {"vaesenc", {0xC4, 0xE2, 0x71, 0xDC, 0xC2, 0xC3}},
     {"pclmulqdq", {0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00, 0xC3}},
     {"vpclmulqdq", {0xC4, 0xE3, 0x71, 0x44, 0xC2, 0x00, 0xC3}},
-    {"crc32", {0xF2, 0x0F, 0x38, 0xF1, 0xC1, 0xC3}},
+    {"sha1rnds4", {0x0F, 0x3A, 0xCC, 0xC1, 0x00, 0xC3}},
   };
 
   size_t CallOff = 0x000;

@@ -1658,6 +1658,10 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     return Op.IsGPR() && !Op.Data.GPR.HighBits && Op.Data.GPR.GPR == FEXCore::X86State::REG_RSP;
   };
 
+  auto IsRBPRegister = [](const X86Tables::DecodedOperand& Op) -> bool {
+    return Op.IsGPR() && !Op.Data.GPR.HighBits && Op.Data.GPR.GPR == FEXCore::X86State::REG_RBP;
+  };
+
   auto OperandUsesRSP = [&](const X86Tables::DecodedOperand& Op) -> bool {
     if (IsRSPRegister(Op)) {
       return true;
@@ -1674,6 +1678,26 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     return false;
   };
 
+  auto ExtractBaseDisp = [](const X86Tables::DecodedOperand& Op, uint8_t& BaseGPR, int64_t& Disp) -> bool {
+    if (Op.IsGPRDirect()) {
+      BaseGPR = Op.Data.GPR.GPR;
+      Disp = 0;
+      return true;
+    }
+    if (Op.IsGPRIndirect() && !Op.Data.GPRIndirect.PatchableDisp && !Op.Data.GPRIndirect.LiveSMCDispWidth) {
+      BaseGPR = Op.Data.GPRIndirect.GPR;
+      Disp = static_cast<int32_t>(Op.Data.GPRIndirect.Displacement);
+      return true;
+    }
+    if (Op.IsSIB() && !Op.Data.SIB.PatchableDisp && !Op.Data.SIB.LiveSMCDispWidth && Op.Data.SIB.Base != FEXCore::X86State::REG_INVALID &&
+        Op.Data.SIB.Index == FEXCore::X86State::REG_INVALID) {
+      BaseGPR = Op.Data.SIB.Base;
+      Disp = static_cast<int32_t>(Op.Data.SIB.Offset);
+      return true;
+    }
+    return false;
+  };
+
   auto InTable = [](const X86Tables::X86InstInfo* Info, const auto& Table) -> bool {
     return Info >= Table.data() && Info < (Table.data() + Table.size());
   };
@@ -1682,17 +1706,44 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     return static_cast<uint16_t>(((MapSelect - 1) << 10) | (PP << 8) | Op);
   };
 
+  constexpr auto SecGroupOp = [](uint16_t Group, uint16_t Prefix, uint16_t Reg) constexpr -> uint16_t {
+    return static_cast<uint16_t>(((Group - X86Tables::TYPE_GROUP_6) << 5) | (Prefix << 3) | Reg);
+  };
+
+  auto IsSyntheticNestedCallOp = [](const X86Tables::DecodedInst& Inst) -> bool {
+    return Inst.TableInfo == &X86Tables::BaseOps[0x68] && Inst.OP == 0xE8;
+  };
+
+  auto IsPrefetchOp = [&](const X86Tables::DecodedInst& Inst) -> bool {
+    const auto* Info = Inst.TableInfo;
+    if (!InTable(Info, X86Tables::SecondInstGroupOps)) {
+      return false;
+    }
+    constexpr uint16_t PF_NONE = 0;
+    return (Inst.OP >= SecGroupOp(X86Tables::TYPE_GROUP_16, PF_NONE, 0) && Inst.OP <= SecGroupOp(X86Tables::TYPE_GROUP_16, PF_NONE, 7)) ||
+           (Inst.OP >= SecGroupOp(X86Tables::TYPE_GROUP_P, PF_NONE, 0) && Inst.OP <= SecGroupOp(X86Tables::TYPE_GROUP_P, PF_NONE, 3));
+  };
+
   // True iff Inst.Dest is only read or ignored (never written).
   auto IsPureReadOnlyDest = [&](const X86Tables::DecodedInst& Inst) -> bool {
+    if (IsSyntheticNestedCallOp(Inst) || IsPrefetchOp(Inst)) {
+      return true;
+    }
     const auto* Info = Inst.TableInfo;
     if (InTable(Info, X86Tables::BaseOps)) {
       switch (Inst.OPRaw) {
       case 0x38 ... 0x3D: // CMP
+      case 0x50 ... 0x57: // PUSH reg (reads Dest, writes stack/RSP)
+      case 0x68:
+      case 0x6A: // PUSH imm
       case 0x84:
       case 0x85: // TEST
       case 0x90: // NOP
       case 0xA8:
       case 0xA9: // TEST AL/EAX/RAX, imm
+      case 0xF5: // CMC
+      case 0xF8: // CLC
+      case 0xF9: // STC
         return true;
       default:
         return false;
@@ -1741,36 +1792,153 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     return false;
   };
 
-  auto InstModifiesRSP = [&](const X86Tables::DecodedInst& Inst) -> bool {
+  auto InstModifiesGPR = [&](const X86Tables::DecodedInst& Inst, uint8_t Reg) -> bool {
     const auto* Info = Inst.TableInfo;
+    if (IsSyntheticNestedCallOp(Inst)) {
+      return Reg == FEXCore::X86State::REG_RSP && (Inst.OPRaw == 0x68 || Inst.OPRaw == 0xC3);
+    }
+    if (InTable(Info, X86Tables::BaseOps)) {
+      if ((Inst.OPRaw >= 0x50 && Inst.OPRaw <= 0x57) || Inst.OPRaw == 0x68 || Inst.OPRaw == 0x6A) {
+        return Reg == FEXCore::X86State::REG_RSP;
+      }
+      if (Inst.OPRaw >= 0x58 && Inst.OPRaw <= 0x5F) {
+        return Reg == FEXCore::X86State::REG_RSP || (Inst.Dest.IsGPR() && !Inst.Dest.Data.GPR.HighBits && Inst.Dest.Data.GPR.GPR == Reg);
+      }
+      if (Inst.OPRaw == 0xC9) {
+        return Reg == FEXCore::X86State::REG_RSP || Reg == FEXCore::X86State::REG_RBP;
+      }
+    }
     if (VEXTable && InTable(Info, *VEXTable) && Inst.OP == VexOp(2, 0b11, 0xF6)) {
       // MULX writes both Dest and Src[0].
-      return IsRSPRegister(Inst.Dest) || IsRSPRegister(Inst.Src[0]);
+      return (Inst.Dest.IsGPR() && !Inst.Dest.Data.GPR.HighBits && Inst.Dest.Data.GPR.GPR == Reg) ||
+             (Inst.Src[0].IsGPR() && !Inst.Src[0].Data.GPR.HighBits && Inst.Src[0].Data.GPR.GPR == Reg);
     }
     if (IsPureReadOnlyDest(Inst)) {
       return false;
     }
-    return IsRSPRegister(Inst.Dest);
+    return Inst.Dest.IsGPR() && !Inst.Dest.Data.GPR.HighBits && Inst.Dest.Data.GPR.GPR == Reg;
   };
 
-  // True iff a memory write targets a constant RSP-relative offset strictly disjoint from [RSP, RSP + 8),
-  // e.g. Win64 caller shadow space [rsp + 0x08..0x20] or stack argument slots [rsp + 0x28..].
-  auto IsDisjointRSPMemoryWrite = [&](const X86Tables::DecodedInst& Inst) -> bool {
-    if ((Inst.Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) != 0) {
+  auto InstModifiesRSP = [&](const X86Tables::DecodedInst& Inst) -> bool {
+    return InstModifiesGPR(Inst, FEXCore::X86State::REG_RSP);
+  };
+
+  constexpr auto ForbiddenStackPrefixes = X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE |
+                                          X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_LOCK |
+                                          X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX;
+
+  // True iff Inst is a statically trackable 64-bit RSP mutation (balanced prologue/epilogue op).
+  auto IsTrackedRSPMutation = [&](const X86Tables::DecodedInst& Inst) -> bool {
+    if ((Inst.Flags & ForbiddenStackPrefixes) != 0) {
       return false;
     }
-    int64_t Disp = 0;
-    if (Inst.Dest.IsGPRIndirect() && Inst.Dest.Data.GPRIndirect.GPR == FEXCore::X86State::REG_RSP) {
-      Disp = Inst.Dest.Data.GPRIndirect.Displacement;
-    } else if (Inst.Dest.IsSIB() && Inst.Dest.Data.SIB.Base == FEXCore::X86State::REG_RSP &&
-               Inst.Dest.Data.SIB.Index == FEXCore::X86State::REG_INVALID) {
-      Disp = Inst.Dest.Data.SIB.Offset;
-    } else {
+    const auto* Info = Inst.TableInfo;
+    if (InTable(Info, X86Tables::BaseOps)) {
+      if (Inst.OPRaw >= 0x50 && Inst.OPRaw <= 0x57) {
+        // PUSH reg (reject PUSH rsp; PUSH r12 has REG_R12 and is allowed)
+        return Inst.Dest.IsGPR() && !IsRSPRegister(Inst.Dest);
+      }
+      if (Inst.OPRaw >= 0x58 && Inst.OPRaw <= 0x5F) {
+        // POP reg (reject POP rsp; POP r12 has REG_R12 and is allowed)
+        return Inst.Dest.IsGPR() && !IsRSPRegister(Inst.Dest);
+      }
+      if (Inst.OPRaw == 0x68 || Inst.OPRaw == 0x6A) {
+        // PUSH imm8 / imm32
+        return Inst.Src[0].IsLiteral();
+      }
+      if (Inst.OPRaw == 0xC9) {
+        // LEAVE
+        return true;
+      }
+      if ((Inst.OPRaw == 0x89 || Inst.OPRaw == 0x8B) && IsRSPRegister(Inst.Dest)) {
+        // MOV rsp, rbp (64-bit only)
+        return X86Tables::DecodeFlags::GetSizeDstFlags(Inst.Flags) == X86Tables::DecodeFlags::SIZE_64BIT && IsRBPRegister(Inst.Src[0]);
+      }
+      if (Inst.OPRaw == 0x8D && IsRSPRegister(Inst.Dest)) {
+        // LEA rsp, [rsp/rbp + disp] (64-bit widening LEA only)
+        if (X86Tables::DecodeFlags::GetOpAddr(Inst.Flags, 0) != X86Tables::DecodeFlags::FLAG_WIDENING_SIZE_LAST) {
+          return false;
+        }
+        uint8_t BaseGPR = FEXCore::X86State::REG_INVALID;
+        int64_t Disp = 0;
+        return ExtractBaseDisp(Inst.Src[0], BaseGPR, Disp) && (BaseGPR == FEXCore::X86State::REG_RSP || BaseGPR == FEXCore::X86State::REG_RBP);
+      }
       return false;
     }
-    constexpr int64_t MaxBoundedDisp = 0x40000000LL;
-    constexpr int64_t MaxStoreBytes = 32;
-    return (Disp >= 8 && Disp <= MaxBoundedDisp) || (Disp >= -MaxBoundedDisp && Disp <= -MaxStoreBytes);
+    if (InTable(Info, X86Tables::PrimaryInstGroupOps) && (Inst.OPRaw == 0x81 || Inst.OPRaw == 0x83) && IsRSPRegister(Inst.Dest)) {
+      X86Tables::ModRMDecoded ModRM {};
+      ModRM.Hex = Inst.ModRM;
+      // 64-bit ADD rsp, imm (/0) or SUB rsp, imm (/5)
+      return (ModRM.reg == 0 || ModRM.reg == 5) &&
+             X86Tables::DecodeFlags::GetSizeDstFlags(Inst.Flags) == X86Tables::DecodeFlags::SIZE_64BIT && Inst.Src[1].IsLiteral();
+    }
+    return false;
+  };
+
+  // Conservative upper bound on the byte width written to a memory destination operand.
+  auto GetConservativeStoreBytes = [&](const X86Tables::DecodedInst& Inst) -> int64_t {
+    const auto* Info = Inst.TableInfo;
+    if (InTable(Info, X86Tables::RepModOps) && Inst.OPRaw == 0x11) {
+      return 4; // MOVSS
+    }
+    if (InTable(Info, X86Tables::RepNEModOps) && Inst.OPRaw == 0x11) {
+      return 8; // MOVSD
+    }
+    if (InTable(Info, X86Tables::SecondBaseOps) && (Inst.OPRaw == 0x13 || Inst.OPRaw == 0x17)) {
+      return 8; // MOVLPS / MOVHPS
+    }
+    if (InTable(Info, X86Tables::OpSizeModOps)) {
+      if (Inst.OPRaw == 0x13 || Inst.OPRaw == 0x17 || Inst.OPRaw == 0xD6) {
+        return 8; // MOVLPD / MOVHPD / MOVQ
+      }
+      if (Inst.OPRaw == 0x7E) {
+        return (Inst.Flags & X86Tables::DecodeFlags::FLAG_REX_WIDENING) ? 8 : 4; // MOVD / MOVQ
+      }
+    }
+    if (Info == &X86Tables::H0F3ATableOps[0x316].OpcodeDispatcher.Indirect[1]) {
+      return 8; // PEXTRQ
+    }
+    if (InTable(Info, X86Tables::H0F3ATableOps)) {
+      switch (Inst.OP & 0x1FFU) {
+      case 0x114: return 1; // PEXTRB
+      case 0x115: return 2; // PEXTRW
+      case 0x116:
+      case 0x117: return 4; // PEXTRD / EXTRACTPS
+      default: break;
+      }
+    }
+    if (VEXTable && InTable(Info, *VEXTable)) {
+      switch (Inst.OP) {
+      case VexOp(1, 0b10, 0x11): return 4; // VMOVSS
+      case VexOp(1, 0b11, 0x11):
+      case VexOp(1, 0b00, 0x13):
+      case VexOp(1, 0b01, 0x13):
+      case VexOp(1, 0b00, 0x17):
+      case VexOp(1, 0b01, 0x17):
+      case VexOp(1, 0b01, 0xD6): return 8; // VMOVSD / VMOVLPS / VMOVLPD / VMOVHPS / VMOVHPD / VMOVQ
+      case VexOp(1, 0b01, 0x7E):
+        return X86Tables::DecodeFlags::GetSizeDstFlags(Inst.Flags) == X86Tables::DecodeFlags::SIZE_64BIT ? 8 : 4; // VMOVD / VMOVQ
+      case VexOp(3, 0b01, 0x14): return 1;                                                                        // VPEXTRB
+      case VexOp(3, 0b01, 0x15): return 2;                                                                        // VPEXTRW
+      case VexOp(3, 0b01, 0x16):
+        return X86Tables::DecodeFlags::GetSizeDstFlags(Inst.Flags) == X86Tables::DecodeFlags::SIZE_64BIT ? 8 : 4; // VPEXTRD / VPEXTRQ
+      case VexOp(3, 0b01, 0x17): return 4;                                                                        // VEXTRACTPS
+      case VexOp(3, 0b01, 0x19):
+      case VexOp(3, 0b01, 0x39): return 16; // VEXTRACTF128 / VEXTRACTI128
+      case VexOp(3, 0b01, 0x1D):
+        return X86Tables::DecodeFlags::GetSizeSrcFlags(Inst.Flags) == X86Tables::DecodeFlags::SIZE_256BIT ? 16 : 8; // VCVTPS2PH
+      default: break;
+      }
+    }
+    switch (X86Tables::DecodeFlags::GetSizeDstFlags(Inst.Flags)) {
+    case X86Tables::DecodeFlags::SIZE_8BIT: return 1;
+    case X86Tables::DecodeFlags::SIZE_16BIT: return 2;
+    case X86Tables::DecodeFlags::SIZE_32BIT: return 4;
+    case X86Tables::DecodeFlags::SIZE_64BIT: return 8;
+    case X86Tables::DecodeFlags::SIZE_128BIT: return 16;
+    case X86Tables::DecodeFlags::SIZE_256BIT: return 32;
+    default: return 32;
+    }
   };
 
   auto IsAllowedLeafBodyOp = [&](const X86Tables::DecodedInst& Inst) -> bool {
@@ -1789,12 +1957,25 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
         HAS_XMM_SUBFLAG(Info->Flags, X86Tables::InstFlags::FLAGS_SF_MMX_SRC)) {
       return false;
     }
-    if ((Info->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) != 0 && Info != &X86Tables::SecondBaseOps[0xA3]) {
+    const bool IsStackFrameBaseOp = InTable(Info, X86Tables::BaseOps) && ((Inst.OPRaw >= 0x50 && Inst.OPRaw <= 0x5F) ||
+                                                                          Inst.OPRaw == 0x68 || Inst.OPRaw == 0x6A || Inst.OPRaw == 0xC9);
+    const bool IsRegBitTestOp = InTable(Info, X86Tables::SecondBaseOps) &&
+                                (Inst.OPRaw == 0xA3 || Inst.OPRaw == 0xAB || Inst.OPRaw == 0xB3 || Inst.OPRaw == 0xBB) &&
+                                !IsMemOperand(Inst.Dest);
+    if ((Info->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) != 0 && !IsRegBitTestOp && !IsStackFrameBaseOp) {
       return false;
     }
-    constexpr auto ForbiddenDecodeFlags = X86Tables::DecodeFlags::FLAG_LOCK | X86Tables::DecodeFlags::FLAG_REP_PREFIX |
-                                          X86Tables::DecodeFlags::FLAG_REPNE_PREFIX | X86Tables::DecodeFlags::FLAG_VSIB_BYTE;
-    if ((Inst.Flags & ForbiddenDecodeFlags) != 0) {
+    constexpr auto AlwaysForbiddenDecodeFlags = X86Tables::DecodeFlags::FLAG_LOCK | X86Tables::DecodeFlags::FLAG_VSIB_BYTE;
+    if ((Inst.Flags & AlwaysForbiddenDecodeFlags) != 0) {
+      return false;
+    }
+    const bool IsH0F38ADOX = InTable(Info, X86Tables::H0F38TableOps) && Inst.OP == 0x4F6;
+    const bool IsH0F38CRC32 = CTX->HostFeatures.SupportsCRC && InTable(Info, X86Tables::H0F38TableOps) &&
+                              (Inst.OP == 0x2F0 || Inst.OP == 0x2F1 || Inst.OP == 0x3F0 || Inst.OP == 0x3F1);
+    if ((Inst.Flags & X86Tables::DecodeFlags::FLAG_REP_PREFIX) != 0 && !IsH0F38ADOX) {
+      return false;
+    }
+    if ((Inst.Flags & X86Tables::DecodeFlags::FLAG_REPNE_PREFIX) != 0 && !IsH0F38CRC32) {
       return false;
     }
     if (!Inst.Dest.IsNone() && !Inst.Dest.IsGPR() && !IsMemOperand(Inst.Dest)) {
@@ -1803,8 +1984,11 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     if (HasRelocationOrPatchable(Inst.Dest)) {
       return false;
     }
-    // Never allow any modification of RSP (leaf must keep caller stack depth invariant).
-    if (InstModifiesRSP(Inst)) {
+    // Only statically trackable 64-bit stack-frame mutations may modify RSP.
+    if (InstModifiesRSP(Inst) && !IsTrackedRSPMutation(Inst)) {
+      return false;
+    }
+    if (IsStackFrameBaseOp && !IsTrackedRSPMutation(Inst)) {
       return false;
     }
     const bool InPrimaryGroup = InTable(Info, X86Tables::PrimaryInstGroupOps);
@@ -1822,14 +2006,13 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       }
     }
 
-    // Strict allow-list of non-system GPR ALU, LEA, MOV, bit/shift, CMOVcc/SETcc, non-div IMUL/MUL,
-    // NOP, SSE/SSE2/SSE3/SSSE3/SSE4.1, AVX/AVX2/FMA3/F16C, and BMI1/BMI2 instructions (including
-    // explicit memory writes, guarded at RET by a flag-preserving return-address verification when
-    // not provably disjoint from [RSP]).
+    // Strict allow-list of non-system GPR ALU, balanced stack-frame ops, LEA, MOV, bit/shift,
+    // CMOVcc/SETcc, non-div IMUL/MUL, NOP, PREFETCH*, SSE/SSE2/SSE3/SSSE3/SSE4.1/CRC32(HW),
+    // AVX/AVX2/FMA3/F16C, and BMI1/BMI2 instructions.
     // Explicitly rejects segment-reg moves (0x8C/0x8E), XCHG, CLI/STI, INS/OUTS, MOVNT*,
     // MASKMOV*/VMASKMOV*/VPMASKMOV*, VPGATHER*/VGATHER*, LDMXCSR/STMXCSR/VLDMXCSR/VSTMXCSR,
-    // crypto/host-feature-gated ops (AES/SHA/PCLMUL/CRC32), MMX/x87, DIV/IDIV, string ops, traps,
-    // system ops, and any instruction with implicit memory writes.
+    // crypto ops (AES/SHA/PCLMUL), MMX/x87, DIV/IDIV, string ops, traps, system ops, and any
+    // untracked implicit memory writes.
     if (Info == &X86Tables::BaseOps[0x63].OpcodeDispatcher.Indirect[1]) {
       return true; // 64-bit MOVSXD
     }
@@ -1848,7 +2031,10 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0x28 ... 0x2D: // SUB
       case 0x30 ... 0x35: // XOR
       case 0x38 ... 0x3D: // CMP
+      case 0x50 ... 0x5F: // PUSH / POP reg (validated by IsTrackedRSPMutation + StackDelta dataflow)
+      case 0x68:          // PUSH imm32 (validated by IsTrackedRSPMutation + StackDelta dataflow)
       case 0x69:          // IMUL r, r/m, imm32
+      case 0x6A:          // PUSH imm8 (validated by IsTrackedRSPMutation + StackDelta dataflow)
       case 0x6B:          // IMUL r, r/m, imm8
       case 0x84:          // TEST r/m8, r8
       case 0x85:          // TEST r/m, r
@@ -1859,6 +2045,10 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0xA8:          // TEST AL, imm8
       case 0xA9:          // TEST EAX/RAX, imm32
       case 0xB0 ... 0xBF: // MOV reg, imm
+      case 0xC9:          // LEAVE (validated by RBPDelta + StackDelta dataflow)
+      case 0xF5:          // CMC
+      case 0xF8:          // CLC
+      case 0xF9:          // STC
         return true;
       case 0x90: // NOP (exclude REX.B XCHG r8, rax)
         return (Inst.Flags & X86Tables::DecodeFlags::FLAG_REX_XGPR_B) == 0;
@@ -1930,7 +2120,10 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0x13: // MOVLPS m64, xmm
       case 0x17: // MOVHPS m64, xmm
         return IsMemOperand(Inst.Dest);
-      case 0xA3: // BT reg, reg (exclude memory bit-offset addressing)
+      case 0xA3: // BT reg, reg
+      case 0xAB: // BTS reg, reg
+      case 0xB3: // BTR reg, reg
+      case 0xBB: // BTC reg, reg (exclude memory bit-offset addressing)
         return !IsMemOperand(Inst.Dest);
       default:
         return false;
@@ -1938,14 +2131,14 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     }
 
     if (InSecondGroup) {
+      if (IsPrefetchOp(Inst)) {
+        return true;
+      }
       X86Tables::ModRMDecoded ModRM {};
       ModRM.Hex = Inst.ModRM;
-      if (Inst.OPRaw == 0xBA && ModRM.reg == 4) {
-        return !IsMemOperand(Inst.Dest); // BT reg, imm8
+      if (Inst.OPRaw == 0xBA && ModRM.reg >= 4) {
+        return !IsMemOperand(Inst.Dest); // BT/BTS/BTR/BTC reg, imm8
       }
-      constexpr auto SecGroupOp = [](uint16_t Group, uint16_t Prefix, uint16_t Reg) constexpr -> uint16_t {
-        return static_cast<uint16_t>(((Group - X86Tables::TYPE_GROUP_6) << 5) | (Prefix << 3) | Reg);
-      };
       constexpr uint16_t PF_66 = 2;
       switch (Inst.OP) {
       case SecGroupOp(X86Tables::TYPE_GROUP_12, PF_66, 2): // PSRLW imm8
@@ -2055,8 +2248,11 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     }
 
     if (InTable(Info, X86Tables::H0F38TableOps)) {
-      // Inst.OP encodes (Prefix << 8) | opcode where PF_38_66 = 1 (excludes PF_38_NONE MMX,
-      // SHA, AES, and CRC32).
+      // Inst.OP encodes (Prefix << 8) | opcode where PF_38_66 = 1, PF_38_F2 = 2, PF_38_F3 = 4
+      // (excludes PF_38_NONE MMX, SHA, and AES).
+      if (IsH0F38CRC32) {
+        return true;
+      }
       switch (Inst.OP) {
       case 0x100 ... 0x10B: // PSHUFB/PHADD*/PMADDUBSW/PHSUB*/PSIGN*/PMULHRSW
       case 0x110:           // PBLENDVB
@@ -2074,8 +2270,11 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
       case 0x140:           // PMULLD
       case 0x141:           // PHMINPOSUW
       case 0x0F0:           // MOVBE load (no 66)
+      case 0x0F1:           // MOVBE store (no 66)
       case 0x1F0:           // MOVBE load (66)
+      case 0x1F1:           // MOVBE store (66)
       case 0x1F6:           // ADCX
+      case 0x4F6:           // ADOX
         return true;
       default:
         return false;
@@ -2277,7 +2476,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 
   InlinedLeafCall Leaf {};
   Leaf.TargetRIP = TargetRIP;
-  std::array<uint64_t, (MAX_INLINED_LEAF_BODY_INSNS + MAX_INLINED_LEAF_BLOCKS + 2) * 2> LeafPages {};
+  std::array<uint64_t, (MAX_INLINED_LEAF_BODY_INSNS + MAX_INLINED_LEAF_BLOCKS + 4) * 2> LeafPages {};
   size_t LeafPageCount = 0;
   auto PushLeafPage = [&](uint64_t Page) -> bool {
     for (size_t i = 0; i < LeafPageCount; ++i) {
@@ -2310,340 +2509,1056 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     return true;
   };
 
-  // Bounded strictly-forward acyclic DAG decoder for small callees:
-  // Supports straight-line leaves, 1-hop tail-jump thunks, memory-writing leaves,
-  // read-only RSP accesses, and small forward-only diamond/early-return CFGs.
-  std::array<uint64_t, MAX_INLINED_LEAF_BLOCKS> Worklist {};
-  size_t WorklistHead = 0;
-  size_t WorklistTail = 0;
-  std::array<InlinedLeafBlock, MAX_INLINED_LEAF_BLOCKS> LocalBlocks {};
-  std::array<uint64_t, MAX_INLINED_LEAF_BLOCKS> PendingTruePC {};
-  std::array<uint64_t, MAX_INLINED_LEAF_BLOCKS> PendingFalsePC {};
-  size_t LocalBlockCount = 0;
+  // Internal backward edges (loops) require interruptibility support: when PendingInterruptFaultCheck
+  // is active (Linux FEXInterpreter / GdbServer), JIT::StartsWithInterruptCheck requires a non-zero
+  // GuestEntryOffset / StartsInstruction on back-edge targets, which synthetic inlined-leaf IR blocks
+  // do not carry. Windows (ARM64EC/WOW64) uses SuspendDoorbell + SuspendAnalysis where HasAnyBackEdge
+  // automatically marks IsPureLeafRetDAG = false.
+  const bool AllowLoops = !CTX->Config.NeedsPendingInterruptFaultCheck;
 
-  auto AddWorklistPC = [&](uint64_t Addr) -> bool {
-    for (size_t i = WorklistHead; i < WorklistTail; ++i) {
-      if (Worklist[i] == Addr) {
-        return true;
-      }
-    }
-    if (WorklistTail >= Worklist.size()) {
-      return false;
-    }
-    // Insert in strictly ascending PC order so blocks decode disjointly without overlap.
-    size_t Pos = WorklistTail;
-    while (Pos > WorklistHead && Worklist[Pos - 1] > Addr) {
-      Worklist[Pos] = Worklist[Pos - 1];
-      --Pos;
-    }
-    Worklist[Pos] = Addr;
-    ++WorklistTail;
-    return true;
+  struct StackState final {
+    int64_t StackDelta {0};
+    std::optional<int64_t> RBPDelta {};
   };
 
-  bool Matched = false;
-  bool Failed = false;
-  bool FollowedTailJump = false;
-  uint64_t RegionStart = TargetRIP;
-  uint64_t MaxRegionEnd = TargetRIP;
-  uint8_t TotalInstCount = 0;
-  uint8_t NumRetBlocks = 0;
-  const size_t SavedLeafInstSize = BlockInfo.InlinedLeafInstructions.size();
-  const size_t SavedLeafBlockSize = BlockInfo.InlinedLeafBlocks.size();
+  struct LocalLeafBlock final {
+    InlinedLeafBlock Block {};
+    uint64_t PendingTruePC {};
+    uint64_t PendingFalsePC {};
+    int8_t ResolvedTrueIdx {-1};
+    int8_t ResolvedFalseIdx {-1};
+    bool IsNestedCalleeBlock {false};
+    bool TermFromNestedCall {false};
+  };
 
-  AddWorklistPC(TargetRIP);
+  struct CalleeDecodeResult final {
+    std::array<X86Tables::DecodedInst, MAX_INLINED_LEAF_BODY_INSNS> Insts {};
+    std::array<bool, MAX_INLINED_LEAF_BODY_INSNS> IsNestedInst {};
+    std::array<LocalLeafBlock, MAX_INLINED_LEAF_BLOCKS> Blocks {};
+    size_t InstCount {0};
+    size_t BlockCount {0};
+    uint8_t TotalInstCount {0};
+    uint8_t NumRetBlocks {0};
+    bool FollowedTailJump {false};
+    bool HasLoop {false};
+    bool HasOwnLoop {false};
+    bool HasNestedCall {false};
+    uint64_t PrimarySize {0};
+    uint64_t TailTargetRIP {0};
+    uint64_t TailSize {0};
+    bool UsesRSP {false};
+    bool HasMemoryAccess {false};
+    bool HasMemoryWrite {false};
+    bool NeedsReturnAddrCheck {false};
+  };
 
-  while (WorklistHead < WorklistTail && !Failed) {
-    const uint64_t BlockEntryPC = Worklist[WorklistHead++];
-    const uint64_t NextPendingPC = (WorklistHead < WorklistTail) ? Worklist[WorklistHead] : std::numeric_limits<uint64_t>::max();
-    if (LocalBlockCount >= MAX_INLINED_LEAF_BLOCKS) {
-      Failed = true;
-      break;
+  struct AddrRange final {
+    uint64_t Start {};
+    uint64_t End {};
+  };
+
+  auto MakeSynthNestedCallOp = [](uint8_t OpRaw, uint64_t OpPC, uint8_t OpSizeBytes) -> X86Tables::DecodedInst {
+    X86Tables::DecodedInst Synth {};
+    Synth.PC = OpPC;
+    Synth.InstSize = OpSizeBytes;
+    Synth.TableInfo = &X86Tables::BaseOps[0x68];
+    Synth.OP = 0xE8;
+    Synth.OPRaw = OpRaw;
+    Synth.Flags = X86Tables::DecodeFlags::GenSizeDstSize(X86Tables::DecodeFlags::SIZE_64BIT) |
+                  X86Tables::DecodeFlags::GenSizeSrcSize(X86Tables::DecodeFlags::SIZE_64BIT);
+    return Synth;
+  };
+
+  // Validate exact (StackDelta, RBPDelta) invariants and return-address disjointness over a decoded CFG.
+  auto ValidateCalleeStackAndMemory = [&](CalleeDecodeResult& Res, uint8_t Depth) -> bool {
+    if (Res.BlockCount == 0 || Res.BlockCount > MAX_INLINED_LEAF_BLOCKS) {
+      return false;
     }
 
-    InlinedLeafBlock CurBlock {};
-    CurBlock.EntryPC = BlockEntryPC;
-    CurBlock.BodyStartIndex = static_cast<uint32_t>(BlockInfo.InlinedLeafInstructions.size());
-    uint64_t LeafPC = BlockEntryPC;
-    bool BlockFinished = false;
+    std::array<bool, MAX_INLINED_LEAF_BLOCKS> Visited {};
+    std::array<StackState, MAX_INLINED_LEAF_BLOCKS> InState {};
+    std::array<uint8_t, MAX_INLINED_LEAF_BLOCKS * 4> Queue {};
+    size_t QHead = 0;
+    size_t QTail = 0;
 
-    for (size_t Step = 0; Step < MaxBodyInsns + 4; ++Step) {
-      if (LeafPC == NextPendingPC) {
-        CurBlock.EndPC = LeafPC;
-        CurBlock.Term = InlinedLeafTerm::Fallthrough;
-        PendingTruePC[LocalBlockCount] = NextPendingPC;
-        MaxRegionEnd = std::max(MaxRegionEnd, LeafPC);
-        LocalBlocks[LocalBlockCount++] = CurBlock;
-        BlockFinished = true;
-        break;
-      }
-      if (LeafPC > NextPendingPC) {
-        Failed = true;
-        break;
-      }
-      if (LeafPC < SavedExecRangeBase || LeafPC >= SavedExecRangeEnd || LeafPC < SectionMinAddress || LeafPC >= SectionMaxAddress) {
-        Failed = true;
-        break;
-      }
+    Visited[0] = true;
+    InState[0] = StackState {.StackDelta = 0, .RBPDelta = std::nullopt};
+    Queue[QTail++] = 0;
 
-      const uint64_t LeafMinPage = LeafPC & FEXCore::Utils::FEX_PAGE_MASK;
-      const uint64_t LeafMaxPage = (LeafPC + MAX_INST_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
-      if (!HasBoundedExecRange && (LeafMinPage != CallPage || LeafMaxPage != CallPage)) {
-        Failed = true;
-        break;
-      }
-      if (LeafMinPage != CurrentCodePage) {
-        ProtectCodePage(LeafMinPage);
-      }
-      if (LeafMaxPage != CurrentCodePage) {
-        ProtectCodePage(LeafMaxPage);
-      }
+    Res.UsesRSP = false;
+    Res.HasMemoryAccess = false;
+    Res.HasMemoryWrite = false;
+    Res.NeedsReturnAddrCheck = false;
 
-      InstStream = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, LeafPC);
-      const auto Status = DecodeInstruction(LeafPC);
-      if (Status != DecodedBlockStatus::SUCCESS || HitInlineSMCCheckRange || HitNonExecutableRange || HitBadRelocation ||
-          HitBreakpoint != ~0U || DecodeInst->InstSize == 0) {
-        Failed = true;
-        break;
-      }
+    auto CheckDisjointSlot = [](int64_t Offset, int64_t Size) -> bool {
+      return Offset >= 8 || (Offset + Size) <= 0;
+    };
 
-      const uint64_t LeafEnd = LeafPC + DecodeInst->InstSize;
-      if (LeafEnd > SavedExecRangeEnd || LeafEnd > SectionMaxAddress || LeafEnd > NextPendingPC) {
-        Failed = true;
-        break;
-      }
+    while (QHead < QTail) {
+      const uint8_t BIdx = Queue[QHead++];
+      const auto& LBlk = Res.Blocks[BIdx];
+      StackState Cur = InState[BIdx];
 
-      if (!PushLeafPage(LeafMinPage)) {
-        Failed = true;
-        break;
-      }
-      if (LeafMaxPage != LeafMinPage && LeafEnd > LeafMaxPage && !PushLeafPage(LeafMaxPage)) {
-        Failed = true;
-        break;
-      }
+      for (uint8_t k = 0; k < LBlk.Block.NumBodyInstructions; ++k) {
+        const auto& Inst = Res.Insts[LBlk.Block.BodyStartIndex + k];
+        const auto* Info = Inst.TableInfo;
 
-      constexpr auto BranchForbiddenPrefixes = X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK |
-                                               X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX;
-      const bool CleanBranchPrefixes = (DecodeInst->Flags & BranchForbiddenPrefixes) == 0;
-
-      const bool IsNearRet = DecodeInst->TableInfo == &X86Tables::BaseOps[0xC3] && CleanBranchPrefixes;
-      if (IsNearRet) {
-        CurBlock.EndPC = LeafEnd;
-        CurBlock.Term = InlinedLeafTerm::Ret;
-        CurBlock.TermInst = *DecodeInst;
-        MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
-        LocalBlocks[LocalBlockCount++] = CurBlock;
-        ++NumRetBlocks;
-        BlockFinished = true;
-        break;
-      }
-
-      // Direct unconditional JMP (rel8/rel32):
-      // 1) From the initial straight-line entry (before any internal branch), follow at most one
-      //    hop for compiler thunks / tail-called helpers.
-      // 2) Inside a multi-block leaf, allow strictly-forward merges within [RegionStart, RegionStart + MAX_INLINED_LEAF_SPAN).
-      const bool IsDirectJump = (DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xEB]) &&
-                                DecodeInst->Src[0].IsLiteral() && CleanBranchPrefixes;
-      if (IsDirectJump) {
-        const int64_t SignedDisp = static_cast<int64_t>(DecodeInst->Src[0].Literal());
-        const uint64_t JmpTarget = LeafEnd + DecodeInst->Src[0].Literal();
-        if (JmpTarget == LeafPC || !IsValidLeafTarget(JmpTarget)) {
-          Failed = true;
-          break;
-        }
-        if (LocalBlockCount == 0 && WorklistHead == WorklistTail && !FollowedTailJump) {
-          if (JmpTarget >= TargetRIP && JmpTarget < LeafEnd) {
-            Failed = true;
-            break;
-          }
-          Leaf.Size = LeafEnd - TargetRIP;
-          Leaf.TailTargetRIP = JmpTarget;
-          FollowedTailJump = true;
-          RegionStart = JmpTarget;
-          MaxRegionEnd = JmpTarget;
-          LeafPC = JmpTarget;
-          continue;
-        }
-        const bool IsInternalForwardMerge =
-          (LocalBlockCount > 0 || WorklistHead < WorklistTail) && TotalInstCount < MaxBodyInsns && SignedDisp >= 0 &&
-          LeafEnd >= RegionStart && (LeafEnd - RegionStart) < MAX_INLINED_LEAF_SPAN &&
-          static_cast<uint64_t>(SignedDisp) < (MAX_INLINED_LEAF_SPAN - (LeafEnd - RegionStart)) &&
-          !(FollowedTailJump && JmpTarget >= TargetRIP && JmpTarget < TargetRIP + Leaf.Size);
-        if (IsInternalForwardMerge && AddWorklistPC(JmpTarget)) {
-          CurBlock.EndPC = LeafEnd;
-          CurBlock.Term = InlinedLeafTerm::Jump;
-          PendingTruePC[LocalBlockCount] = JmpTarget;
-          MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
-          LocalBlocks[LocalBlockCount++] = CurBlock;
-          ++TotalInstCount;
-          BlockFinished = true;
-          break;
-        }
-        Failed = true;
-        break;
-      }
-
-      // Strictly-forward direct Jcc (rel8 0x70..0x7F or rel32 0x0F 0x80..0x8F) inside the bounded leaf span.
-      const bool IsDirectCondJump =
-        CleanBranchPrefixes && DecodeInst->Src[0].IsLiteral() &&
-        ((InTable(DecodeInst->TableInfo, X86Tables::BaseOps) && DecodeInst->OPRaw >= 0x70 && DecodeInst->OPRaw <= 0x7F) ||
-         (InTable(DecodeInst->TableInfo, X86Tables::SecondBaseOps) && DecodeInst->OPRaw >= 0x80 && DecodeInst->OPRaw <= 0x8F));
-      if (IsDirectCondJump) {
-        if (TotalInstCount >= MaxBodyInsns) {
-          Failed = true;
-          break;
-        }
-        const int64_t SignedDisp = static_cast<int64_t>(DecodeInst->Src[0].Literal());
-        const uint64_t FallthroughPC = LeafEnd;
-        const uint64_t TakenPC = LeafEnd + DecodeInst->Src[0].Literal();
-        const bool ValidSpan = SignedDisp >= 0 && FallthroughPC >= RegionStart &&
-                               (FallthroughPC - RegionStart) < MAX_INLINED_LEAF_SPAN &&
-                               static_cast<uint64_t>(SignedDisp) < (MAX_INLINED_LEAF_SPAN - (FallthroughPC - RegionStart)) &&
-                               IsValidLeafTarget(FallthroughPC) && IsValidLeafTarget(TakenPC) &&
-                               !(FollowedTailJump && ((FallthroughPC >= TargetRIP && FallthroughPC < TargetRIP + Leaf.Size) ||
-                                                      (TakenPC >= TargetRIP && TakenPC < TargetRIP + Leaf.Size)));
-        if (!ValidSpan) {
-          Failed = true;
-          break;
-        }
-        if (TakenPC == FallthroughPC) {
-          if (!AddWorklistPC(FallthroughPC)) {
-            Failed = true;
-            break;
-          }
-          CurBlock.EndPC = LeafEnd;
-          CurBlock.Term = InlinedLeafTerm::Fallthrough;
-          PendingTruePC[LocalBlockCount] = FallthroughPC;
-          MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
-          LocalBlocks[LocalBlockCount++] = CurBlock;
-          ++TotalInstCount;
-          BlockFinished = true;
-          break;
-        }
-        if (!AddWorklistPC(FallthroughPC) || !AddWorklistPC(TakenPC)) {
-          Failed = true;
-          break;
-        }
-        CurBlock.EndPC = LeafEnd;
-        CurBlock.Term = InlinedLeafTerm::CondJump;
-        CurBlock.TermInst = *DecodeInst;
-        PendingTruePC[LocalBlockCount] = TakenPC;
-        PendingFalsePC[LocalBlockCount] = FallthroughPC;
-        MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
-        LocalBlocks[LocalBlockCount++] = CurBlock;
-        ++TotalInstCount;
-        BlockFinished = true;
-        break;
-      }
-
-      if (TotalInstCount >= MaxBodyInsns) {
-        Failed = true;
-        break;
-      }
-
-      if (!IsAllowedLeafBodyOp(*DecodeInst)) {
-        Failed = true;
-        break;
-      }
-
-      const bool IsLEA = DecodeInst->TableInfo == &X86Tables::BaseOps[0x8D];
-      const bool IsMultiByteNOP = DecodeInst->TableInfo == &X86Tables::SecondBaseOps[0x1F];
-      const bool InPrimaryGroup = InTable(DecodeInst->TableInfo, X86Tables::PrimaryInstGroupOps);
-      const bool InSecondGroup = InTable(DecodeInst->TableInfo, X86Tables::SecondInstGroupOps);
-      const bool Src0IsGroupExt = (InPrimaryGroup || InSecondGroup) && (DecodeInst->TableInfo->Flags & X86Tables::InstFlags::FLAGS_SF_MOD_DST) != 0;
-
-      if (OperandUsesRSP(DecodeInst->Dest)) {
-        Leaf.UsesRSP = true;
-      }
-      for (size_t s = 0; s < std::size(DecodeInst->Src); ++s) {
-        if (s == 0 && Src0IsGroupExt) {
-          continue;
-        }
-        if (OperandUsesRSP(DecodeInst->Src[s])) {
-          Leaf.UsesRSP = true;
-        }
-      }
-
-      if (!IsLEA && !IsMultiByteNOP) {
-        if (IsMemOperand(DecodeInst->Dest)) {
-          Leaf.HasMemoryAccess = true;
-          if (!IsPureReadOnlyDest(*DecodeInst)) {
-            Leaf.HasMemoryWrite = true;
-            if (!IsDisjointRSPMemoryWrite(*DecodeInst)) {
-              Leaf.NeedsReturnAddrCheck = true;
+        if (IsSyntheticNestedCallOp(Inst)) {
+          Res.UsesRSP = true;
+          if (Inst.OPRaw == 0x68) {
+            if (Cur.StackDelta - 8 < -MAX_INLINED_STACK_FRAME) {
+              return false;
             }
+            Cur.StackDelta -= 8;
+            Res.HasMemoryAccess = true;
+            Res.HasMemoryWrite = true;
+          } else if (Inst.OPRaw == 0x6A) {
+            if (Cur.StackDelta - 8 < -MAX_INLINED_STACK_FRAME || !CheckDisjointSlot(Cur.StackDelta - 8, 8)) {
+              return false;
+            }
+            Res.HasMemoryAccess = true;
+            Res.HasMemoryWrite = true;
+          } else if (Inst.OPRaw == 0xC3) {
+            if (Cur.StackDelta > -8) {
+              return false;
+            }
+            Cur.StackDelta += 8;
+          } else {
+            return false;
           }
+          continue;
         }
-        for (size_t s = 0; s < std::size(DecodeInst->Src); ++s) {
+
+        const bool IsLEA = Info == &X86Tables::BaseOps[0x8D];
+        const bool IsMultiByteNOP = Info == &X86Tables::SecondBaseOps[0x1F];
+        const bool IsPrefetch = IsPrefetchOp(Inst);
+        const bool InPrimaryGroup = InTable(Info, X86Tables::PrimaryInstGroupOps);
+        const bool InSecondGroup = InTable(Info, X86Tables::SecondInstGroupOps);
+        const bool Src0IsGroupExt = (InPrimaryGroup || InSecondGroup) && (Info->Flags & X86Tables::InstFlags::FLAGS_SF_MOD_DST) != 0;
+
+        if (!IsMultiByteNOP && !IsPrefetch && OperandUsesRSP(Inst.Dest)) {
+          Res.UsesRSP = true;
+        }
+        for (size_t s = 0; s < std::size(Inst.Src); ++s) {
           if (s == 0 && Src0IsGroupExt) {
             continue;
           }
-          if (IsMemOperand(DecodeInst->Src[s])) {
-            Leaf.HasMemoryAccess = true;
-            break;
+          if (OperandUsesRSP(Inst.Src[s])) {
+            Res.UsesRSP = true;
+          }
+        }
+
+        // Step RSP / RBP abstract state.
+        if (InstModifiesRSP(Inst)) {
+          Res.UsesRSP = true;
+          if (InTable(Info, X86Tables::BaseOps)) {
+            if (Inst.OPRaw >= 0x50 && Inst.OPRaw <= 0x57) {
+              // PUSH reg
+              if (Cur.StackDelta - 8 < -MAX_INLINED_STACK_FRAME) {
+                return false;
+              }
+              Cur.StackDelta -= 8;
+              Res.HasMemoryAccess = true;
+              Res.HasMemoryWrite = true;
+              continue;
+            }
+            if (Inst.OPRaw == 0x68 || Inst.OPRaw == 0x6A) {
+              // PUSH imm
+              if (Cur.StackDelta - 8 < -MAX_INLINED_STACK_FRAME) {
+                return false;
+              }
+              Cur.StackDelta -= 8;
+              Res.HasMemoryAccess = true;
+              Res.HasMemoryWrite = true;
+              continue;
+            }
+            if (Inst.OPRaw >= 0x58 && Inst.OPRaw <= 0x5F) {
+              // POP reg
+              if (Cur.StackDelta > -8) {
+                return false;
+              }
+              Cur.StackDelta += 8;
+              if (IsRBPRegister(Inst.Dest)) {
+                Cur.RBPDelta = std::nullopt;
+              }
+              Res.HasMemoryAccess = true;
+              continue;
+            }
+            if (Inst.OPRaw == 0xC9) {
+              // LEAVE: RSP = RBP; RBP = pop()
+              if (!Cur.RBPDelta.has_value() || *Cur.RBPDelta < -MAX_INLINED_STACK_FRAME || *Cur.RBPDelta > -8) {
+                return false;
+              }
+              Cur.StackDelta = *Cur.RBPDelta + 8;
+              Cur.RBPDelta = std::nullopt;
+              Res.HasMemoryAccess = true;
+              continue;
+            }
+            if ((Inst.OPRaw == 0x89 || Inst.OPRaw == 0x8B) && IsRSPRegister(Inst.Dest)) {
+              // MOV rsp, rbp
+              if (!Cur.RBPDelta.has_value() || *Cur.RBPDelta < -MAX_INLINED_STACK_FRAME || *Cur.RBPDelta > 0) {
+                return false;
+              }
+              Cur.StackDelta = *Cur.RBPDelta;
+              continue;
+            }
+            if (IsLEA && IsRSPRegister(Inst.Dest)) {
+              uint8_t BaseGPR = FEXCore::X86State::REG_INVALID;
+              int64_t Disp = 0;
+              if (!ExtractBaseDisp(Inst.Src[0], BaseGPR, Disp) || Disp < -MAX_INLINED_STACK_FRAME || Disp > MAX_INLINED_STACK_FRAME) {
+                return false;
+              }
+              int64_t NewDelta = 0;
+              if (BaseGPR == FEXCore::X86State::REG_RSP) {
+                NewDelta = Cur.StackDelta + Disp;
+              } else if (BaseGPR == FEXCore::X86State::REG_RBP && Cur.RBPDelta.has_value()) {
+                NewDelta = *Cur.RBPDelta + Disp;
+              } else {
+                return false;
+              }
+              if (NewDelta < -MAX_INLINED_STACK_FRAME || NewDelta > 0) {
+                return false;
+              }
+              Cur.StackDelta = NewDelta;
+              continue;
+            }
+          } else if (InPrimaryGroup && (Inst.OPRaw == 0x81 || Inst.OPRaw == 0x83) && IsRSPRegister(Inst.Dest)) {
+            X86Tables::ModRMDecoded ModRM {};
+            ModRM.Hex = Inst.ModRM;
+            const int64_t Imm = static_cast<int64_t>(Inst.Src[1].Literal());
+            if (Imm < -MAX_INLINED_STACK_FRAME || Imm > MAX_INLINED_STACK_FRAME) {
+              return false;
+            }
+            const int64_t Delta = (ModRM.reg == 0) ? Imm : -Imm;
+            const int64_t NewDelta = Cur.StackDelta + Delta;
+            if (NewDelta < -MAX_INLINED_STACK_FRAME || NewDelta > 0) {
+              return false;
+            }
+            Cur.StackDelta = NewDelta;
+            continue;
+          }
+          return false;
+        }
+
+        // Update RBPDelta when non-RSP instruction writes RBP.
+        if (InstModifiesGPR(Inst, FEXCore::X86State::REG_RBP)) {
+          if ((Inst.Flags & ForbiddenStackPrefixes) == 0 && InTable(Info, X86Tables::BaseOps) && (Inst.OPRaw == 0x89 || Inst.OPRaw == 0x8B) &&
+              X86Tables::DecodeFlags::GetSizeDstFlags(Inst.Flags) == X86Tables::DecodeFlags::SIZE_64BIT && IsRSPRegister(Inst.Src[0])) {
+            Cur.RBPDelta = Cur.StackDelta;
+          } else if ((Inst.Flags & ForbiddenStackPrefixes) == 0 && IsLEA &&
+                     X86Tables::DecodeFlags::GetOpAddr(Inst.Flags, 0) == X86Tables::DecodeFlags::FLAG_WIDENING_SIZE_LAST) {
+            uint8_t BaseGPR = FEXCore::X86State::REG_INVALID;
+            int64_t Disp = 0;
+            if (ExtractBaseDisp(Inst.Src[0], BaseGPR, Disp) && Disp >= -MAX_INLINED_STACK_FRAME && Disp <= MAX_INLINED_STACK_FRAME) {
+              if (BaseGPR == FEXCore::X86State::REG_RSP) {
+                Cur.RBPDelta = Cur.StackDelta + Disp;
+              } else if (BaseGPR == FEXCore::X86State::REG_RBP && Cur.RBPDelta.has_value()) {
+                Cur.RBPDelta = *Cur.RBPDelta + Disp;
+              } else {
+                Cur.RBPDelta = std::nullopt;
+              }
+            } else {
+              Cur.RBPDelta = std::nullopt;
+            }
+          } else {
+            Cur.RBPDelta = std::nullopt;
+          }
+        }
+
+        // Track memory accesses and prove return-address disjointness for explicit stores.
+        if (!IsLEA && !IsMultiByteNOP && !IsPrefetch) {
+          if (IsMemOperand(Inst.Dest)) {
+            Res.HasMemoryAccess = true;
+            if (!IsPureReadOnlyDest(Inst)) {
+              Res.HasMemoryWrite = true;
+              bool Disjoint = false;
+              constexpr int64_t MaxBoundedDisp = 0x40000000LL;
+              uint8_t BaseGPR = FEXCore::X86State::REG_INVALID;
+              int64_t Disp = 0;
+              const bool CleanAddr = (Inst.Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE)) == 0;
+              if (CleanAddr && ExtractBaseDisp(Inst.Dest, BaseGPR, Disp) && Disp >= -MaxBoundedDisp && Disp <= MaxBoundedDisp) {
+                std::optional<int64_t> EffDisp;
+                if (BaseGPR == FEXCore::X86State::REG_RSP) {
+                  EffDisp = Cur.StackDelta + Disp;
+                } else if (BaseGPR == FEXCore::X86State::REG_RBP && Cur.RBPDelta.has_value()) {
+                  EffDisp = *Cur.RBPDelta + Disp;
+                }
+                if (EffDisp.has_value()) {
+                  const int64_t StoreBytes = GetConservativeStoreBytes(Inst);
+                  if (CheckDisjointSlot(*EffDisp, StoreBytes)) {
+                    Disjoint = true;
+                  } else if (Depth > 0 || Cur.StackDelta != 0 || BaseGPR == FEXCore::X86State::REG_RBP) {
+                    // Reject static overwrites of [entry_rsp] inside stack-frame or nested callees.
+                    return false;
+                  }
+                }
+              }
+              if (!Disjoint) {
+                if (Depth > 0) {
+                  // Nested depth-2 callees cannot emit an internal VerifiedPopReturn check, so
+                  // reject unprovably-disjoint memory writes inside nested callees.
+                  return false;
+                }
+                Res.NeedsReturnAddrCheck = true;
+              }
+            }
+          }
+          for (size_t s = 0; s < std::size(Inst.Src); ++s) {
+            if (s == 0 && Src0IsGroupExt) {
+              continue;
+            }
+            if (IsMemOperand(Inst.Src[s])) {
+              Res.HasMemoryAccess = true;
+              break;
+            }
           }
         }
       }
 
-      BlockInfo.InlinedLeafInstructions.push_back(*DecodeInst);
-      ++CurBlock.NumBodyInstructions;
-      ++TotalInstCount;
-      LeafPC = LeafEnd;
+      auto PropagateEdge = [&](uint8_t Succ) -> bool {
+        if (Succ >= Res.BlockCount) {
+          return false;
+        }
+        if (!Visited[Succ]) {
+          Visited[Succ] = true;
+          InState[Succ] = Cur;
+          if (QTail >= Queue.size()) {
+            return false;
+          }
+          Queue[QTail++] = Succ;
+          return true;
+        }
+        if (InState[Succ].StackDelta != Cur.StackDelta) {
+          return false;
+        }
+        if (InState[Succ].RBPDelta.has_value() && InState[Succ].RBPDelta != Cur.RBPDelta) {
+          InState[Succ].RBPDelta = std::nullopt;
+          if (QTail >= Queue.size()) {
+            return false;
+          }
+          Queue[QTail++] = Succ;
+        }
+        return true;
+      };
+
+      switch (LBlk.Block.Term) {
+      case InlinedLeafTerm::Ret:
+        if (Cur.StackDelta != 0) {
+          return false;
+        }
+        break;
+      case InlinedLeafTerm::CondJump:
+        if (!PropagateEdge(LBlk.Block.TrueBlockIndex) || !PropagateEdge(LBlk.Block.FalseBlockIndex)) {
+          return false;
+        }
+        break;
+      case InlinedLeafTerm::Jump:
+      case InlinedLeafTerm::Fallthrough:
+        if (!PropagateEdge(LBlk.Block.TrueBlockIndex)) {
+          return false;
+        }
+        break;
+      }
     }
 
-    if (!BlockFinished) {
-      Failed = true;
+    for (size_t b = 0; b < Res.BlockCount; ++b) {
+      if (!Visited[b]) {
+        return false;
+      }
     }
-  }
+    return true;
+  };
 
-  if (!Failed && LocalBlockCount >= 1 && NumRetBlocks >= 1 && TotalInstCount >= 1 && TotalInstCount <= MaxBodyInsns) {
-    auto FindBlockIdx = [&](uint64_t EntryAddr, size_t MinIdx) -> int {
-      for (size_t idx = MinIdx; idx < LocalBlockCount; ++idx) {
-        if (LocalBlocks[idx].EntryPC == EntryAddr) {
+  // Recursive (bounded depth <= 2) CFG decoder for small callees:
+  // Supports straight-line leaves, 1-hop tail-jump thunks, balanced stack frames (push/pop/sub/add/lea/rbp/leave),
+  // memory-writing leaves, forward diamond/early-return CFGs, small internal loops (when AllowLoops), and
+  // depth-2 nested direct CALLs.
+  auto DecodeCalleeCFG = [&](auto& Self, uint8_t Depth, uint64_t CalleeEntryRIP, size_t MaxInsts, size_t MaxBlocks,
+                             const AddrRange* ForbiddenRanges, size_t NumForbiddenRanges, CalleeDecodeResult& Out) -> bool {
+    if (MaxInsts == 0 || MaxBlocks == 0 || MaxBlocks > MAX_INLINED_LEAF_BLOCKS) {
+      return false;
+    }
+
+    auto IsForbiddenAddr = [&](uint64_t Addr) -> bool {
+      for (size_t i = 0; i < NumForbiddenRanges; ++i) {
+        if (Addr >= ForbiddenRanges[i].Start && Addr < ForbiddenRanges[i].End) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (!IsValidLeafTarget(CalleeEntryRIP) || IsForbiddenAddr(CalleeEntryRIP)) {
+      return false;
+    }
+
+    std::array<uint64_t, MAX_INLINED_LEAF_BLOCKS * 2> Worklist {};
+    size_t WorklistHead = 0;
+    size_t WorklistTail = 0;
+
+    auto AddWorklistPC = [&](uint64_t Addr) -> bool {
+      for (size_t i = WorklistHead; i < WorklistTail; ++i) {
+        if (Worklist[i] == Addr) {
+          return true;
+        }
+      }
+      if (Out.BlockCount + (WorklistTail - WorklistHead) >= MaxBlocks || WorklistTail >= Worklist.size()) {
+        return false;
+      }
+      size_t Pos = WorklistTail;
+      while (Pos > WorklistHead && Worklist[Pos - 1] > Addr) {
+        Worklist[Pos] = Worklist[Pos - 1];
+        --Pos;
+      }
+      Worklist[Pos] = Addr;
+      ++WorklistTail;
+      return true;
+    };
+
+    // Ensure TargetPC starts a block in Out.Blocks (splitting an already-decoded block at an exact
+    // non-nested instruction boundary if needed) or is queued in Worklist. Rejects mid-instruction overlaps.
+    auto EnsureTargetBlock = [&](uint64_t TargetPC) -> bool {
+      for (size_t b = 0; b < Out.BlockCount; ++b) {
+        if (Out.Blocks[b].IsNestedCalleeBlock) {
+          continue;
+        }
+        if (Out.Blocks[b].Block.EntryPC == TargetPC) {
+          return true;
+        }
+      }
+      // Check if TargetPC falls inside an already-decoded block of this callee.
+      for (size_t b = 0; b < Out.BlockCount; ++b) {
+        if (Out.Blocks[b].IsNestedCalleeBlock) {
+          continue;
+        }
+        auto& LBlk = Out.Blocks[b];
+        const uint32_t Start = LBlk.Block.BodyStartIndex;
+        const uint8_t Count = LBlk.Block.NumBodyInstructions;
+        int SplitOff = -1;
+        for (uint8_t i = 0; i < Count; ++i) {
+          if (Out.IsNestedInst[Start + i]) {
+            continue;
+          }
+          const auto& Inst = Out.Insts[Start + i];
+          if (TargetPC == Inst.PC) {
+            if (i == 0) {
+              // Matches first instruction (only reachable when EntryPC differed due to thunk preamble).
+              return false;
+            }
+            SplitOff = i;
+            break;
+          }
+          if (TargetPC > Inst.PC && TargetPC < Inst.PC + Inst.InstSize) {
+            return false; // Mid-instruction overlapping jump
+          }
+        }
+        if (SplitOff < 0 && !LBlk.TermFromNestedCall &&
+            (LBlk.Block.Term == InlinedLeafTerm::Ret || LBlk.Block.Term == InlinedLeafTerm::CondJump || LBlk.Block.Term == InlinedLeafTerm::Jump)) {
+          const auto& TInst = LBlk.Block.TermInst;
+          if (TargetPC == TInst.PC) {
+            SplitOff = Count;
+          } else if (TargetPC > TInst.PC && TargetPC < TInst.PC + TInst.InstSize) {
+            return false; // Mid-instruction overlapping jump into terminator
+          }
+        }
+        if (SplitOff >= 0) {
+          if (Out.BlockCount + (WorklistTail - WorklistHead) >= MaxBlocks) {
+            return false;
+          }
+          const size_t NewIdx = Out.BlockCount++;
+          Out.Blocks[NewIdx] = LBlk;
+          Out.Blocks[NewIdx].Block.EntryPC = TargetPC;
+          Out.Blocks[NewIdx].Block.BodyStartIndex = Start + static_cast<uint32_t>(SplitOff);
+          Out.Blocks[NewIdx].Block.NumBodyInstructions = static_cast<uint8_t>(Count - SplitOff);
+
+          LBlk.Block.EndPC = TargetPC;
+          LBlk.Block.NumBodyInstructions = static_cast<uint8_t>(SplitOff);
+          LBlk.Block.Term = InlinedLeafTerm::Fallthrough;
+          LBlk.Block.TermInst = {};
+          LBlk.PendingTruePC = TargetPC;
+          LBlk.PendingFalsePC = 0;
+          LBlk.ResolvedTrueIdx = static_cast<int8_t>(NewIdx);
+          LBlk.ResolvedFalseIdx = -1;
+          LBlk.TermFromNestedCall = false;
+          return true;
+        }
+      }
+      return AddWorklistPC(TargetPC);
+    };
+
+    uint64_t RegionStart = CalleeEntryRIP;
+    uint64_t MaxRegionEnd = CalleeEntryRIP;
+    bool Failed = false;
+
+    auto IsInRegionSpan = [&](uint64_t Addr) -> bool {
+      if (Addr < RegionStart || (Addr - RegionStart) >= MAX_INLINED_LEAF_SPAN) {
+        return false;
+      }
+      if (Out.FollowedTailJump && Addr >= CalleeEntryRIP && Addr < CalleeEntryRIP + Out.PrimarySize) {
+        return false;
+      }
+      return IsValidLeafTarget(Addr) && !IsForbiddenAddr(Addr);
+    };
+
+    AddWorklistPC(CalleeEntryRIP);
+
+    while (WorklistHead < WorklistTail && !Failed) {
+      const uint64_t BlockEntryPC = Worklist[WorklistHead++];
+      // Skip if BlockEntryPC was already created by an earlier split.
+      bool AlreadyDecoded = false;
+      for (size_t b = 0; b < Out.BlockCount; ++b) {
+        if (!Out.Blocks[b].IsNestedCalleeBlock && Out.Blocks[b].Block.EntryPC == BlockEntryPC) {
+          AlreadyDecoded = true;
+          break;
+        }
+      }
+      if (AlreadyDecoded) {
+        continue;
+      }
+      if (Out.BlockCount >= MaxBlocks) {
+        Failed = true;
+        break;
+      }
+
+      uint64_t NextStopPC = std::numeric_limits<uint64_t>::max();
+      for (size_t i = WorklistHead; i < WorklistTail; ++i) {
+        if (Worklist[i] > BlockEntryPC && Worklist[i] < NextStopPC) {
+          NextStopPC = Worklist[i];
+        }
+      }
+      for (size_t b = 0; b < Out.BlockCount; ++b) {
+        if (!Out.Blocks[b].IsNestedCalleeBlock && Out.Blocks[b].Block.EntryPC > BlockEntryPC && Out.Blocks[b].Block.EntryPC < NextStopPC) {
+          NextStopPC = Out.Blocks[b].Block.EntryPC;
+        }
+      }
+
+      LocalLeafBlock CurBlock {};
+      CurBlock.Block.EntryPC = BlockEntryPC;
+      CurBlock.Block.BodyStartIndex = static_cast<uint32_t>(Out.InstCount);
+      uint64_t LeafPC = BlockEntryPC;
+      bool BlockFinished = false;
+
+      for (size_t Step = 0; Step < MaxInsts + 4; ++Step) {
+        if (LeafPC == NextStopPC) {
+          CurBlock.Block.EndPC = LeafPC;
+          CurBlock.Block.Term = InlinedLeafTerm::Fallthrough;
+          CurBlock.PendingTruePC = NextStopPC;
+          MaxRegionEnd = std::max(MaxRegionEnd, LeafPC);
+          Out.Blocks[Out.BlockCount++] = CurBlock;
+          BlockFinished = true;
+          break;
+        }
+        if (LeafPC > NextStopPC || IsForbiddenAddr(LeafPC)) {
+          Failed = true;
+          break;
+        }
+        if (LeafPC < SavedExecRangeBase || LeafPC >= SavedExecRangeEnd || LeafPC < SectionMinAddress || LeafPC >= SectionMaxAddress) {
+          Failed = true;
+          break;
+        }
+
+        const uint64_t LeafMinPage = LeafPC & FEXCore::Utils::FEX_PAGE_MASK;
+        const uint64_t LeafMaxPage = (LeafPC + MAX_INST_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+        if (!HasBoundedExecRange && (LeafMinPage != CallPage || LeafMaxPage != CallPage)) {
+          Failed = true;
+          break;
+        }
+        if (LeafMinPage != CurrentCodePage) {
+          ProtectCodePage(LeafMinPage);
+        }
+        if (LeafMaxPage != CurrentCodePage) {
+          ProtectCodePage(LeafMaxPage);
+        }
+
+        InstStream = AdjustAddrForSpecialRegion(BaseInstStream, EntryPoint, LeafPC);
+        const auto Status = DecodeInstruction(LeafPC);
+        if (Status != DecodedBlockStatus::SUCCESS || HitInlineSMCCheckRange || HitNonExecutableRange || HitBadRelocation ||
+            HitBreakpoint != ~0U || DecodeInst->InstSize == 0) {
+          Failed = true;
+          break;
+        }
+
+        const uint64_t LeafEnd = LeafPC + DecodeInst->InstSize;
+        if (LeafEnd > SavedExecRangeEnd || LeafEnd > SectionMaxAddress || LeafEnd > NextStopPC) {
+          Failed = true;
+          break;
+        }
+
+        if (!PushLeafPage(LeafMinPage)) {
+          Failed = true;
+          break;
+        }
+        if (LeafMaxPage != LeafMinPage && LeafEnd > LeafMaxPage && !PushLeafPage(LeafMaxPage)) {
+          Failed = true;
+          break;
+        }
+
+        constexpr auto BranchForbiddenPrefixes = X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK |
+                                                 X86Tables::DecodeFlags::FLAG_REP_PREFIX | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX;
+        const bool CleanBranchPrefixes = (DecodeInst->Flags & BranchForbiddenPrefixes) == 0;
+        constexpr auto RetForbiddenPrefixes =
+          X86Tables::DecodeFlags::FLAG_OPERAND_SIZE | X86Tables::DecodeFlags::FLAG_LOCK | X86Tables::DecodeFlags::FLAG_REPNE_PREFIX;
+
+        // Near RET (0xC3) including AMD/GCC repz ret (F3 C3).
+        const bool IsNearRet = DecodeInst->TableInfo == &X86Tables::BaseOps[0xC3] && (DecodeInst->Flags & RetForbiddenPrefixes) == 0;
+        if (IsNearRet) {
+          CurBlock.Block.EndPC = LeafEnd;
+          CurBlock.Block.Term = InlinedLeafTerm::Ret;
+          CurBlock.Block.TermInst = *DecodeInst;
+          MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
+          Out.Blocks[Out.BlockCount++] = CurBlock;
+          ++Out.NumRetBlocks;
+          BlockFinished = true;
+          break;
+        }
+
+        // Direct unconditional JMP (rel8/rel32):
+        // 1) From initial straight-line entry (before any internal branch), follow at most 1 hop for thunks.
+        // 2) Inside a multi-block callee, allow forward merges within [RegionStart, RegionStart + MAX_INLINED_LEAF_SPAN).
+        // 3) When AllowLoops, allow backward internal loop back-edges within the bounded span.
+        const bool IsDirectJump = (DecodeInst->TableInfo == &X86Tables::BaseOps[0xE9] || DecodeInst->TableInfo == &X86Tables::BaseOps[0xEB]) &&
+                                  DecodeInst->Src[0].IsLiteral() && CleanBranchPrefixes;
+        if (IsDirectJump) {
+          const int64_t SignedDisp = static_cast<int64_t>(DecodeInst->Src[0].Literal());
+          const uint64_t JmpTarget = LeafEnd + DecodeInst->Src[0].Literal();
+          if (JmpTarget == LeafPC || !IsValidLeafTarget(JmpTarget) || IsForbiddenAddr(JmpTarget)) {
+            Failed = true;
+            break;
+          }
+          if (Out.BlockCount == 0 && WorklistHead == WorklistTail && !Out.FollowedTailJump) {
+            if (JmpTarget >= CalleeEntryRIP && JmpTarget < LeafEnd) {
+              // Tight backward jump inside the very first block (e.g. loop with no prior branch)
+              if (!AllowLoops || Out.TotalInstCount >= MaxInsts) {
+                Failed = true;
+                break;
+              }
+              CurBlock.Block.EndPC = LeafEnd;
+              CurBlock.Block.Term = InlinedLeafTerm::Jump;
+              CurBlock.Block.TermInst = *DecodeInst;
+              CurBlock.PendingTruePC = JmpTarget;
+              MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
+              Out.Blocks[Out.BlockCount++] = CurBlock;
+              Out.HasLoop = true;
+              Out.HasOwnLoop = true;
+              ++Out.TotalInstCount;
+              if (!EnsureTargetBlock(JmpTarget)) {
+                Failed = true;
+                break;
+              }
+              BlockFinished = true;
+              break;
+            }
+            Out.PrimarySize = LeafEnd - CalleeEntryRIP;
+            Out.TailTargetRIP = JmpTarget;
+            Out.FollowedTailJump = true;
+            RegionStart = JmpTarget;
+            MaxRegionEnd = JmpTarget;
+            if (CurBlock.Block.NumBodyInstructions == 0) {
+              CurBlock.Block.EntryPC = JmpTarget;
+            }
+            LeafPC = JmpTarget;
+            continue;
+          }
+          const bool IsForward = SignedDisp >= 0;
+          const bool IsInternalJump = Out.TotalInstCount < MaxInsts && IsInRegionSpan(JmpTarget) &&
+                                      (IsForward ? (Out.BlockCount > 0 || WorklistHead < WorklistTail) : AllowLoops);
+          if (IsInternalJump) {
+            CurBlock.Block.EndPC = LeafEnd;
+            CurBlock.Block.Term = InlinedLeafTerm::Jump;
+            CurBlock.Block.TermInst = *DecodeInst;
+            CurBlock.PendingTruePC = JmpTarget;
+            MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
+            Out.Blocks[Out.BlockCount++] = CurBlock;
+            if (!IsForward) {
+              Out.HasLoop = true;
+              Out.HasOwnLoop = true;
+            }
+            ++Out.TotalInstCount;
+            if (!EnsureTargetBlock(JmpTarget)) {
+              Failed = true;
+              break;
+            }
+            BlockFinished = true;
+            break;
+          }
+          Failed = true;
+          break;
+        }
+
+        // Direct Jcc (rel8 0x70..0x7F or rel32 0x0F 0x80..0x8F) inside the bounded callee span.
+        // Forward edges are always allowed; backward edges are allowed when AllowLoops is true.
+        const bool IsDirectCondJump =
+          CleanBranchPrefixes && DecodeInst->Src[0].IsLiteral() &&
+          ((InTable(DecodeInst->TableInfo, X86Tables::BaseOps) && DecodeInst->OPRaw >= 0x70 && DecodeInst->OPRaw <= 0x7F) ||
+           (InTable(DecodeInst->TableInfo, X86Tables::SecondBaseOps) && DecodeInst->OPRaw >= 0x80 && DecodeInst->OPRaw <= 0x8F));
+        if (IsDirectCondJump) {
+          if (Out.TotalInstCount >= MaxInsts) {
+            Failed = true;
+            break;
+          }
+          const int64_t SignedDisp = static_cast<int64_t>(DecodeInst->Src[0].Literal());
+          const uint64_t FallthroughPC = LeafEnd;
+          const uint64_t TakenPC = LeafEnd + DecodeInst->Src[0].Literal();
+          if (SignedDisp < 0 && !AllowLoops) {
+            Failed = true;
+            break;
+          }
+          if (!IsInRegionSpan(FallthroughPC) || !IsInRegionSpan(TakenPC)) {
+            Failed = true;
+            break;
+          }
+          if (TakenPC == FallthroughPC) {
+            CurBlock.Block.EndPC = LeafEnd;
+            CurBlock.Block.Term = InlinedLeafTerm::Fallthrough;
+            CurBlock.Block.TermInst = *DecodeInst;
+            CurBlock.PendingTruePC = FallthroughPC;
+            MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
+            Out.Blocks[Out.BlockCount++] = CurBlock;
+            ++Out.TotalInstCount;
+            if (!EnsureTargetBlock(FallthroughPC)) {
+              Failed = true;
+              break;
+            }
+            BlockFinished = true;
+            break;
+          }
+          CurBlock.Block.EndPC = LeafEnd;
+          CurBlock.Block.Term = InlinedLeafTerm::CondJump;
+          CurBlock.Block.TermInst = *DecodeInst;
+          CurBlock.PendingTruePC = TakenPC;
+          CurBlock.PendingFalsePC = FallthroughPC;
+          MaxRegionEnd = std::max(MaxRegionEnd, LeafEnd);
+          Out.Blocks[Out.BlockCount++] = CurBlock;
+          if (SignedDisp < 0) {
+            Out.HasLoop = true;
+            Out.HasOwnLoop = true;
+          }
+          ++Out.TotalInstCount;
+          if (!EnsureTargetBlock(FallthroughPC) || !EnsureTargetBlock(TakenPC)) {
+            Failed = true;
+            break;
+          }
+          BlockFinished = true;
+          break;
+        }
+
+        // Bounded depth-2 nested direct CALL rel32 (0xE8) inside outer callee B (Depth == 0 only).
+        const bool IsDirectCall =
+          Depth == 0 && DecodeInst->TableInfo == &X86Tables::BaseOps[0xE8] && CleanBranchPrefixes && DecodeInst->Src[0].IsLiteral();
+        if (IsDirectCall) {
+          const uint64_t NestedCallPC = LeafPC;
+          const uint8_t NestedCallSize = DecodeInst->InstSize;
+          const uint64_t NestedNextRIP = LeafEnd;
+          const uint64_t NestedTargetRIP = LeafEnd + DecodeInst->Src[0].Literal();
+          if (Out.TotalInstCount + 2 > MaxInsts || !IsValidLeafTarget(NestedTargetRIP) || !IsValidLeafTarget(NestedNextRIP)) {
+            Failed = true;
+            break;
+          }
+
+          // Forbid C from recursing into A, B's entry/thunk, CurBlock, or any already-decoded B block.
+          std::array<AddrRange, MAX_INLINED_LEAF_BLOCKS + 6> NestedForbidden {};
+          size_t NestedForbiddenCount = 0;
+          auto AddForbidden = [&](uint64_t S, uint64_t E) {
+            if (NestedForbiddenCount < NestedForbidden.size() && E > S) {
+              NestedForbidden[NestedForbiddenCount++] = {S, E};
+            }
+          };
+          AddForbidden(CallPC, CallPC + 1);
+          AddForbidden(NextRIP, NextRIP + 1);
+          AddForbidden(CalleeEntryRIP, CalleeEntryRIP + (Out.FollowedTailJump ? Out.PrimarySize : 1));
+          if (Out.FollowedTailJump) {
+            AddForbidden(Out.TailTargetRIP, Out.TailTargetRIP + 1);
+          }
+          AddForbidden(CurBlock.Block.EntryPC, std::max(CurBlock.Block.EntryPC + 1, NestedNextRIP));
+          AddForbidden(NestedCallPC, NestedNextRIP + 1);
+          for (size_t b = 0; b < Out.BlockCount; ++b) {
+            if (!Out.Blocks[b].IsNestedCalleeBlock) {
+              AddForbidden(Out.Blocks[b].Block.EntryPC, std::max(Out.Blocks[b].Block.EntryPC + 1, Out.Blocks[b].Block.EndPC));
+            }
+          }
+
+          const size_t RemInstsForC = MaxInsts - Out.TotalInstCount - 1;
+          CalleeDecodeResult CRes {};
+          if (!Self(Self, /*Depth=*/1, NestedTargetRIP, RemInstsForC, MaxBlocks, NestedForbidden.data(), NestedForbiddenCount, CRes)) {
+            Failed = true;
+            break;
+          }
+          if (CRes.NeedsReturnAddrCheck || CRes.NumRetBlocks == 0) {
+            Failed = true;
+            break;
+          }
+
+          const bool CNeedsPushPop = CRes.HasMemoryAccess || CRes.HasMemoryWrite || CRes.UsesRSP;
+          const size_t SynthInsns = 1 + (CNeedsPushPop ? CRes.NumRetBlocks : 0);
+          if (Out.TotalInstCount + CRes.TotalInstCount + SynthInsns > MaxInsts ||
+              Out.InstCount + CRes.InstCount + SynthInsns > MAX_INLINED_LEAF_BODY_INSNS) {
+            Failed = true;
+            break;
+          }
+
+          bool CBlock0Targeted = false;
+          for (size_t i = 0; i < CRes.BlockCount; ++i) {
+            const auto& CB = CRes.Blocks[i].Block;
+            if ((CB.Term != InlinedLeafTerm::Ret && CB.TrueBlockIndex == 0) || (CB.Term == InlinedLeafTerm::CondJump && CB.FalseBlockIndex == 0)) {
+              CBlock0Targeted = true;
+              break;
+            }
+          }
+
+          // Case 1: Single-block straight-line C splices directly into CurBlock (0 extra blocks).
+          if (CRes.BlockCount == 1 && CRes.Blocks[0].Block.Term == InlinedLeafTerm::Ret && !CBlock0Targeted) {
+            Out.Insts[Out.InstCount] = MakeSynthNestedCallOp(CNeedsPushPop ? 0x68 : 0x6A, NestedCallPC, NestedCallSize);
+            Out.IsNestedInst[Out.InstCount] = false; // Represents B's CALL PC for mid-block splitting
+            ++Out.InstCount;
+            ++CurBlock.Block.NumBodyInstructions;
+            ++Out.TotalInstCount;
+
+            for (size_t i = 0; i < CRes.InstCount; ++i) {
+              Out.Insts[Out.InstCount] = CRes.Insts[i];
+              Out.IsNestedInst[Out.InstCount] = true;
+              ++Out.InstCount;
+              ++CurBlock.Block.NumBodyInstructions;
+              ++Out.TotalInstCount;
+            }
+
+            if (CNeedsPushPop) {
+              const auto& CRet = CRes.Blocks[0].Block.TermInst;
+              Out.Insts[Out.InstCount] = MakeSynthNestedCallOp(0xC3, CRet.PC, CRet.InstSize);
+              Out.IsNestedInst[Out.InstCount] = true;
+              ++Out.InstCount;
+              ++CurBlock.Block.NumBodyInstructions;
+              ++Out.TotalInstCount;
+            }
+
+            if (CRes.HasLoop) {
+              Out.HasLoop = true;
+            }
+            Out.HasNestedCall = true;
+            MaxRegionEnd = std::max(MaxRegionEnd, NestedNextRIP);
+            LeafPC = NestedNextRIP;
+            continue;
+          }
+
+          // Case 2: Multi-block (or looping) C splices into Out.Blocks with C's Ret blocks
+          // falling through to NestedNextRIP.
+          const bool MergeC0 = !CBlock0Targeted;
+          const size_t AddedBlocks = MergeC0 ? CRes.BlockCount : (CRes.BlockCount + 1);
+          if (Out.BlockCount + AddedBlocks + (WorklistTail - WorklistHead) > MaxBlocks) {
+            Failed = true;
+            break;
+          }
+
+          // Emit nested CALL boundary op at end of CurBlock's B-instructions.
+          Out.Insts[Out.InstCount] = MakeSynthNestedCallOp(CNeedsPushPop ? 0x68 : 0x6A, NestedCallPC, NestedCallSize);
+          Out.IsNestedInst[Out.InstCount] = false;
+          ++Out.InstCount;
+          ++CurBlock.Block.NumBodyInstructions;
+          ++Out.TotalInstCount;
+
+          std::array<uint8_t, MAX_INLINED_LEAF_BLOCKS> CBlockMap {};
+          if (MergeC0) {
+            for (size_t i = 0; i < CRes.BlockCount; ++i) {
+              CBlockMap[i] = static_cast<uint8_t>(Out.BlockCount + i);
+            }
+          } else {
+            CurBlock.Block.EndPC = NestedNextRIP;
+            CurBlock.Block.Term = InlinedLeafTerm::Fallthrough;
+            CurBlock.ResolvedTrueIdx = static_cast<int8_t>(Out.BlockCount + 1);
+            Out.Blocks[Out.BlockCount++] = CurBlock;
+            for (size_t i = 0; i < CRes.BlockCount; ++i) {
+              CBlockMap[i] = static_cast<uint8_t>(Out.BlockCount + i);
+            }
+          }
+
+          for (size_t i = 0; i < CRes.BlockCount; ++i) {
+            const auto& CSrc = CRes.Blocks[i].Block;
+            LocalLeafBlock Dst {};
+            if (i == 0 && MergeC0) {
+              Dst = CurBlock;
+              Dst.Block.EndPC = NestedNextRIP;
+              Dst.IsNestedCalleeBlock = false;
+              Dst.TermFromNestedCall = true;
+            } else {
+              Dst.Block.EntryPC = CSrc.EntryPC;
+              Dst.Block.EndPC = CSrc.EndPC;
+              Dst.Block.BodyStartIndex = static_cast<uint32_t>(Out.InstCount);
+              Dst.Block.NumBodyInstructions = 0;
+              Dst.IsNestedCalleeBlock = true;
+              Dst.TermFromNestedCall = true;
+            }
+
+            for (uint8_t k = 0; k < CSrc.NumBodyInstructions; ++k) {
+              Out.Insts[Out.InstCount] = CRes.Insts[CSrc.BodyStartIndex + k];
+              Out.IsNestedInst[Out.InstCount] = true;
+              ++Out.InstCount;
+              ++Dst.Block.NumBodyInstructions;
+              ++Out.TotalInstCount;
+            }
+
+            if (CSrc.Term == InlinedLeafTerm::Ret) {
+              if (CNeedsPushPop) {
+                Out.Insts[Out.InstCount] = MakeSynthNestedCallOp(0xC3, CSrc.TermInst.PC, CSrc.TermInst.InstSize);
+                Out.IsNestedInst[Out.InstCount] = true;
+                ++Out.InstCount;
+                ++Dst.Block.NumBodyInstructions;
+                ++Out.TotalInstCount;
+              }
+              Dst.Block.Term = InlinedLeafTerm::Fallthrough;
+              Dst.PendingTruePC = NestedNextRIP;
+              Dst.ResolvedTrueIdx = -1;
+            } else {
+              Dst.Block.Term = CSrc.Term;
+              Dst.Block.TermInst = CSrc.TermInst;
+              Dst.ResolvedTrueIdx = static_cast<int8_t>(CBlockMap[CSrc.TrueBlockIndex]);
+              if (CSrc.Term == InlinedLeafTerm::CondJump) {
+                Dst.ResolvedFalseIdx = static_cast<int8_t>(CBlockMap[CSrc.FalseBlockIndex]);
+                ++Out.TotalInstCount;
+              } else if (CSrc.Term == InlinedLeafTerm::Jump) {
+                ++Out.TotalInstCount;
+              }
+            }
+
+            Out.Blocks[Out.BlockCount++] = Dst;
+          }
+
+          if (CRes.HasLoop) {
+            Out.HasLoop = true;
+          }
+          Out.HasNestedCall = true;
+          MaxRegionEnd = std::max(MaxRegionEnd, NestedNextRIP);
+          if (!EnsureTargetBlock(NestedNextRIP)) {
+            Failed = true;
+            break;
+          }
+          BlockFinished = true;
+          break;
+        }
+
+        if (Out.TotalInstCount >= MaxInsts || Out.InstCount >= MAX_INLINED_LEAF_BODY_INSNS) {
+          Failed = true;
+          break;
+        }
+
+        if (!IsAllowedLeafBodyOp(*DecodeInst)) {
+          Failed = true;
+          break;
+        }
+
+        Out.Insts[Out.InstCount] = *DecodeInst;
+        Out.IsNestedInst[Out.InstCount] = false;
+        ++Out.InstCount;
+        ++CurBlock.Block.NumBodyInstructions;
+        ++Out.TotalInstCount;
+        LeafPC = LeafEnd;
+      }
+
+      if (!BlockFinished) {
+        Failed = true;
+      }
+    }
+
+    if (Failed || Out.BlockCount == 0 || Out.NumRetBlocks == 0 || Out.TotalInstCount == 0 || Out.TotalInstCount > MaxInsts) {
+      return false;
+    }
+
+    // Do not inline an outer callee that has BOTH its own internal loop AND a depth-2 nested call:
+    // synthetic inlined-leaf IR blocks lack a real GuestEntryOffset, so SuspendAnalysis cannot
+    // safely attach a per-iteration suspend check to a callee-internal call-loop header.
+    if (Out.HasOwnLoop && Out.HasNestedCall) {
+      return false;
+    }
+
+    auto FindBlockIdx = [&](uint64_t EntryAddr) -> int {
+      for (size_t idx = 0; idx < Out.BlockCount; ++idx) {
+        if (!Out.Blocks[idx].IsNestedCalleeBlock && Out.Blocks[idx].Block.EntryPC == EntryAddr) {
           return static_cast<int>(idx);
         }
       }
       return -1;
     };
 
-    bool AllTargetsResolved = true;
-    for (size_t b = 0; b < LocalBlockCount; ++b) {
-      if (LocalBlocks[b].Term == InlinedLeafTerm::CondJump) {
-        const int T = FindBlockIdx(PendingTruePC[b], b + 1);
-        const int F = FindBlockIdx(PendingFalsePC[b], b + 1);
+    for (size_t b = 0; b < Out.BlockCount; ++b) {
+      auto& LBlk = Out.Blocks[b];
+      if (LBlk.Block.Term == InlinedLeafTerm::CondJump) {
+        const int T = (LBlk.ResolvedTrueIdx >= 0) ? LBlk.ResolvedTrueIdx : FindBlockIdx(LBlk.PendingTruePC);
+        const int F = (LBlk.ResolvedFalseIdx >= 0) ? LBlk.ResolvedFalseIdx : FindBlockIdx(LBlk.PendingFalsePC);
         if (T < 0 || F < 0) {
-          AllTargetsResolved = false;
-          break;
+          return false;
         }
-        LocalBlocks[b].TrueBlockIndex = static_cast<uint8_t>(T);
-        LocalBlocks[b].FalseBlockIndex = static_cast<uint8_t>(F);
-      } else if (LocalBlocks[b].Term == InlinedLeafTerm::Jump || LocalBlocks[b].Term == InlinedLeafTerm::Fallthrough) {
-        const int T = FindBlockIdx(PendingTruePC[b], b + 1);
+        LBlk.ResolvedTrueIdx = static_cast<int8_t>(T);
+        LBlk.ResolvedFalseIdx = static_cast<int8_t>(F);
+        LBlk.Block.TrueBlockIndex = static_cast<uint8_t>(T);
+        LBlk.Block.FalseBlockIndex = static_cast<uint8_t>(F);
+      } else if (LBlk.Block.Term == InlinedLeafTerm::Jump || LBlk.Block.Term == InlinedLeafTerm::Fallthrough) {
+        const int T = (LBlk.ResolvedTrueIdx >= 0) ? LBlk.ResolvedTrueIdx : FindBlockIdx(LBlk.PendingTruePC);
         if (T < 0) {
-          AllTargetsResolved = false;
-          break;
+          return false;
         }
-        LocalBlocks[b].TrueBlockIndex = static_cast<uint8_t>(T);
+        LBlk.ResolvedTrueIdx = static_cast<int8_t>(T);
+        LBlk.Block.TrueBlockIndex = static_cast<uint8_t>(T);
       }
     }
 
-    if (AllTargetsResolved) {
-      if (FollowedTailJump) {
-        Leaf.TailSize = MaxRegionEnd - Leaf.TailTargetRIP;
-      } else {
-        Leaf.Size = MaxRegionEnd - TargetRIP;
+    // Core.cpp binds LeafIRBlocks[0] to the caller's current IR block (which contains pre-call
+    // caller instructions and EmitInlinedLeafPushReturn/WriteReturn). If any internal branch inside
+    // the outer callee targets block 0, prepend an empty Fallthrough bridge block at index 0 so
+    // back-edges land cleanly on LeafIRBlocks[1] without re-executing pre-call instructions.
+    if (Depth == 0) {
+      bool Block0Targeted = false;
+      for (size_t b = 0; b < Out.BlockCount; ++b) {
+        const auto& Blk = Out.Blocks[b].Block;
+        if ((Blk.Term != InlinedLeafTerm::Ret && Blk.TrueBlockIndex == 0) || (Blk.Term == InlinedLeafTerm::CondJump && Blk.FalseBlockIndex == 0)) {
+          Block0Targeted = true;
+          break;
+        }
       }
-      Leaf.BodyStartIndex = static_cast<uint32_t>(SavedLeafInstSize);
-      Leaf.NumBodyInstructions = static_cast<uint8_t>(BlockInfo.InlinedLeafInstructions.size() - SavedLeafInstSize);
-      Leaf.NumTotalInstructions = TotalInstCount;
-      Leaf.BlockStartIndex = static_cast<uint32_t>(SavedLeafBlockSize);
-      Leaf.NumBlocks = static_cast<uint8_t>(LocalBlockCount);
-      for (size_t b = 0; b < LocalBlockCount; ++b) {
-        BlockInfo.InlinedLeafBlocks.push_back(LocalBlocks[b]);
+      if (Block0Targeted) {
+        if (Out.BlockCount >= MaxBlocks) {
+          return false;
+        }
+        for (size_t b = Out.BlockCount; b > 0; --b) {
+          Out.Blocks[b] = Out.Blocks[b - 1];
+          auto& Blk = Out.Blocks[b].Block;
+          if (Blk.Term != InlinedLeafTerm::Ret) {
+            ++Blk.TrueBlockIndex;
+            if (Out.Blocks[b].ResolvedTrueIdx >= 0) {
+              ++Out.Blocks[b].ResolvedTrueIdx;
+            }
+          }
+          if (Blk.Term == InlinedLeafTerm::CondJump) {
+            ++Blk.FalseBlockIndex;
+            if (Out.Blocks[b].ResolvedFalseIdx >= 0) {
+              ++Out.Blocks[b].ResolvedFalseIdx;
+            }
+          }
+        }
+        LocalLeafBlock Bridge {};
+        Bridge.Block.EntryPC = Out.Blocks[1].Block.EntryPC;
+        Bridge.Block.EndPC = Out.Blocks[1].Block.EntryPC;
+        Bridge.Block.BodyStartIndex = Out.Blocks[1].Block.BodyStartIndex;
+        Bridge.Block.NumBodyInstructions = 0;
+        Bridge.Block.Term = InlinedLeafTerm::Fallthrough;
+        Bridge.Block.TrueBlockIndex = 1;
+        Bridge.ResolvedTrueIdx = 1;
+        Out.Blocks[0] = Bridge;
+        ++Out.BlockCount;
       }
-      Matched = true;
     }
-  }
+
+    if (!ValidateCalleeStackAndMemory(Out, Depth)) {
+      return false;
+    }
+
+    if (Out.FollowedTailJump) {
+      Out.TailSize = MaxRegionEnd - Out.TailTargetRIP;
+    } else {
+      Out.PrimarySize = MaxRegionEnd - CalleeEntryRIP;
+    }
+    return true;
+  };
+
+  CalleeDecodeResult OuterResult {};
+  const bool Matched = DecodeCalleeCFG(DecodeCalleeCFG, /*Depth=*/0, TargetRIP, MaxBodyInsns, MAX_INLINED_LEAF_BLOCKS, nullptr, 0, OuterResult);
 
   // Restore caller decoder state unconditionally.
   InstStream = SavedInstStream;
@@ -2667,13 +3582,35 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   FastLimit = 0;
 
   if (!Matched) {
-    BlockInfo.InlinedLeafInstructions.resize(SavedLeafInstSize);
-    BlockInfo.InlinedLeafBlocks.resize(SavedLeafBlockSize);
     return false;
   }
 
-  // Commit callee code pages to BlockInfo.CodePages so SMC / mprotect / munmap invalidation
-  // on any page of the inlined leaf invalidates this caller multiblock.
+  const size_t SavedLeafInstSize = BlockInfo.InlinedLeafInstructions.size();
+  const size_t SavedLeafBlockSize = BlockInfo.InlinedLeafBlocks.size();
+  for (size_t i = 0; i < OuterResult.InstCount; ++i) {
+    BlockInfo.InlinedLeafInstructions.push_back(OuterResult.Insts[i]);
+  }
+  for (size_t b = 0; b < OuterResult.BlockCount; ++b) {
+    auto Blk = OuterResult.Blocks[b].Block;
+    Blk.BodyStartIndex += static_cast<uint32_t>(SavedLeafInstSize);
+    BlockInfo.InlinedLeafBlocks.push_back(Blk);
+  }
+
+  Leaf.Size = OuterResult.PrimarySize;
+  Leaf.TailTargetRIP = OuterResult.TailTargetRIP;
+  Leaf.TailSize = OuterResult.TailSize;
+  Leaf.BodyStartIndex = static_cast<uint32_t>(SavedLeafInstSize);
+  Leaf.NumBodyInstructions = static_cast<uint8_t>(OuterResult.InstCount);
+  Leaf.NumTotalInstructions = OuterResult.TotalInstCount;
+  Leaf.BlockStartIndex = static_cast<uint32_t>(SavedLeafBlockSize);
+  Leaf.NumBlocks = static_cast<uint8_t>(OuterResult.BlockCount);
+  Leaf.UsesRSP = OuterResult.UsesRSP;
+  Leaf.HasMemoryAccess = OuterResult.HasMemoryAccess;
+  Leaf.HasMemoryWrite = OuterResult.HasMemoryWrite;
+  Leaf.NeedsReturnAddrCheck = OuterResult.NeedsReturnAddrCheck;
+
+  // Commit callee code pages (including any tail-jump and depth-2 nested callee pages) to
+  // BlockInfo.CodePages so SMC / mprotect / munmap invalidation on any page invalidates this caller.
   for (size_t i = 0; i < LeafPageCount; ++i) {
     RecordCodePage(LeafPages[i]);
   }
@@ -2681,7 +3618,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   const bool PrimaryWindowed = TargetRIP >= EntryPoint && TargetRIP + Leaf.Size <= EntryPoint + MAX_FORWARD_BRANCH_DIST;
   const bool TailWindowed =
     Leaf.TailSize == 0 || (Leaf.TailTargetRIP >= EntryPoint && Leaf.TailTargetRIP + Leaf.TailSize <= EntryPoint + MAX_FORWARD_BRANCH_DIST);
-  Leaf.IsDiskCacheWindowed = PrimaryWindowed && TailWindowed;
+  Leaf.IsDiskCacheWindowed = !OuterResult.HasNestedCall && PrimaryWindowed && TailWindowed;
   if (Leaf.IsDiskCacheWindowed) {
     DecodedMaxAddress = std::max(DecodedMaxAddress, TargetRIP + Leaf.Size);
     if (Leaf.TailSize != 0) {
@@ -2690,7 +3627,8 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   } else {
     BlockInfo.HasNonDiskCacheableInline = true;
   }
-  if (Leaf.HasMemoryWrite || TargetRIP < CallPC || (Leaf.TailSize != 0 && Leaf.TailTargetRIP < CallPC) || !Leaf.IsDiskCacheWindowed) {
+  if (Leaf.HasMemoryWrite || OuterResult.HasLoop || OuterResult.HasNestedCall || TargetRIP < CallPC ||
+      (Leaf.TailSize != 0 && Leaf.TailTargetRIP < CallPC) || !Leaf.IsDiskCacheWindowed) {
     BlockInfo.LastFoldedBranch = std::max(BlockInfo.LastFoldedBranch, CallPC);
   }
 

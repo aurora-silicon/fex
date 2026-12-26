@@ -1008,6 +1008,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             if (HasInlinedLeaves && DecodedInfo->OP == 0xE8 && (TableInfo->Flags & X86Tables::InstFlags::FLAGS_CALL)) [[unlikely]] {
               if (auto LeafIt = BlockInfo->InlinedLeaves.find(InstAddress); LeafIt != BlockInfo->InlinedLeaves.end()) {
                 HandledInlinedLeaf = true;
+                OpDisp->MarkCurrentBlockHasInlinedCall();
                 const auto& Leaf = LeafIt->second;
                 const bool NeedsPushPop = Leaf.HasMemoryAccess || Leaf.HasMemoryWrite || Leaf.UsesRSP;
                 const bool NeedsMultiBlockIR = Leaf.NumBlocks > 1 || Leaf.NeedsReturnAddrCheck;
