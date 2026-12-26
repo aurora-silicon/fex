@@ -187,6 +187,8 @@ namespace {
     SlotMask Zero {};
     // The operation can read or replace all of the guest state, or doesn't preserve the dynamic host registers.
     bool Barrier {};
+    // The operation can fault synchronously (e.g. LoadMem/StoreMem/DIV/UDIV), exposing State.avx_high to a signal handler.
+    bool CanFault {};
   };
 
   // An operation that accesses upper halves or is a barrier.
@@ -470,6 +472,7 @@ Access AVXHighPromotion::Decode(const IROp_Header* IROp) const {
   if (Acc.Barrier) {
     return {.Barrier = true};
   }
+  Acc.CanFault = IR::CanFault(IROp->Op);
   return Acc;
 }
 
@@ -509,7 +512,7 @@ void AVXHighPromotion::AddBlock(Ref Node) {
   Block.FirstRecord = Records.size();
   for (auto It = IR->at(Op->Begin), End = IR->at(Op->Last); It != End; ++It) {
     auto [CodeNode, IROp] = It();
-    if (const auto Acc = Decode(IROp); Acc.Barrier || Acc.Read || Acc.Write) {
+    if (const auto Acc = Decode(IROp); Acc.Barrier || Acc.CanFault || Acc.Read || Acc.Write) {
       Records.push_back({CodeNode, IROp, Acc});
     }
   }
@@ -533,6 +536,14 @@ void AVXHighPromotion::Summarize(BlockInfo& Block) {
     if (Acc.Barrier) {
       Block.Barrier = true;
       Block.ZeroKeep = Block.ZeroGen = 0;
+      Block.DeadKeep &= Seen;
+      Seen = AllSlots;
+      continue;
+    }
+
+    if (Acc.CanFault) {
+      // A synchronous fault exposes State.avx_high to a signal handler, so writes before it
+      // cannot be dropped as dead stores, without blocking loop pinning or ZeroIn propagation.
       Block.DeadKeep &= Seen;
       Seen = AllSlots;
       continue;
@@ -726,7 +737,7 @@ void AVXHighPromotion::RebuildBlockRecords(uint32_t ID) {
   Block.FirstRecord = static_cast<uint32_t>(Records.size());
   for (auto It = IR->at(Block.Op->Begin), End = IR->at(Block.Op->Last); It != End; ++It) {
     auto [CodeNode, IROp] = It();
-    if (const auto Acc = Decode(IROp); Acc.Barrier || Acc.Read || Acc.Write) {
+    if (const auto Acc = Decode(IROp); Acc.Barrier || Acc.CanFault || Acc.Read || Acc.Write) {
       Records.push_back({CodeNode, IROp, Acc});
     }
   }
@@ -1372,7 +1383,7 @@ void AVXHighPromotion::RemoveDeadStores() {
       }
 
       const auto Acc = It->Acc;
-      if (Acc.Barrier) {
+      if (Acc.Barrier || Acc.CanFault) {
         Dead = 0;
       } else if (Acc.Write) {
         if (DropWrites(*It, Dead, /*AllowNarrowContextClear=*/true, AnyRead)) {
@@ -2126,7 +2137,7 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
           IREmit->SetWriteCursorBefore(Rec.Node);
           ReplaceLoad(Rec, EmitZero());
           FoldInBlock = true;
-        } else if (Rec.IROp->Op != OP_CONTEXTCLEAR) {
+        } else if (Rec.Acc.Write && Rec.IROp->Op != OP_CONTEXTCLEAR) {
           DropWrites(Rec, RoundClear);
         }
       }
@@ -2638,7 +2649,7 @@ AVXHighPromotion::TailSplitCandidate AVXHighPromotion::FindTailSplit(uint32_t ID
       continue;
     }
     const auto& Acc = Rec.Acc;
-    if (Acc.Barrier) {
+    if (Acc.Barrier || Acc.CanFault) {
       SuffixDeadKeep &= Seen;
       Seen = AllSlots;
       continue;
@@ -3990,7 +4001,7 @@ void AVXHighPromotion::RemovePostPromotionDeadStores() {
       }
 
       const auto Acc = It->Acc;
-      if (Acc.Barrier) {
+      if (Acc.Barrier || Acc.CanFault) {
         Dead = 0;
       } else if (Acc.Write) {
         if (Acc.Write & Dead) {

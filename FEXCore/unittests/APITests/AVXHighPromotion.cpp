@@ -1429,3 +1429,116 @@ TEST_CASE("AVXHighPromotion - loop-to-acyclic handoff via acyclic RegionDirtySlo
     CHECK(TotalHighStores >= 1U);
   }
 }
+
+TEST_CASE("AVXHighPromotion - faulting ops preserve preceding avx_high stores across all dead-store passes") {
+  auto EmitFaultingUDiv = [](IREmitter& E) {
+    Ref Lo = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+    Ref Div = E._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+    Ref Q = E._AllocateGPR(true);
+    Ref R = E._AllocateGPR(true);
+    E._UDiv(OpSize::i32Bit, Lo, E.Invalid(), Div, Q, R);
+    Ref StQ = E._StoreRegister(Q, OpSize::i64Bit);
+    StQ->Reg = PhysicalRegister(RegClass::GPRFixed, 0).Raw;
+    Ref StR = E._StoreRegister(R, OpSize::i64Bit);
+    StR->Reg = PhysicalRegister(RegClass::GPRFixed, 2).Raw;
+  };
+
+  SECTION("RemoveDeadStores preserves avx_high store before faulting op") {
+    // Models vpcmpeqd ymm0, ymm0, ymm0; div ecx; vzeroupper across a multiblock unit:
+    // UDiv can raise SIGFPE (#DE), so the StoreContext(avx_high[0]) before UDiv is live at the fault
+    // and must NOT be dropped by RemoveDeadStores due to the trailing ContextClear.
+    const auto Res = RunAVXHighAndRA([&](IREmitter& E) {
+      auto B = CreateBlocks(E, 2);
+
+      E.SetCurrentCodeBlock(B[0]);
+      Ref Val = E._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      E._StoreContextFPR(OpSize::i128Bit, Val, HighBegin);
+      EmitFaultingUDiv(E);
+      E._ContextClear(HighBegin, sizeof(FEXCore::Core::CPUState::avx_high));
+      E._Jump(B[1]);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitExit(E);
+    });
+
+    const auto* B0 = Res.Find(0);
+    REQUIRE(B0 != nullptr);
+    CHECK(B0->HighStores >= 1U);
+  }
+
+  SECTION("RebuildBlockRecords preserves faulting op after narrowing ContextClear") {
+    // B0 zeroes all slots; loop B1 dirties non-adjacent slots {0, 2}; exit B2 executes UDiv then ContextClear.
+    // NarrowRedundantContextClears narrows B2's ContextClear to {0, 2} and calls RebuildBlockRecords(2).
+    // RebuildBlockRecords must keep UDiv in B2's records so SummarizeAll does not mark {0, 2} dead on entry
+    // to B2 and elide B1's exit spills before UDiv.
+    const auto Res = RunAVXHighAndRA([&](IREmitter& E) {
+      auto B = CreateBlocks(E, 3);
+
+      E.SetCurrentCodeBlock(B[0]);
+      E._ContextClear(HighBegin, sizeof(FEXCore::Core::CPUState::avx_high));
+      E._Jump(B[1]);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitHighRMW(E, 0);
+      EmitHighRMW(E, 2);
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitFaultingUDiv(E);
+      E._ContextClear(HighBegin, sizeof(FEXCore::Core::CPUState::avx_high));
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B1 = Res.Find(1);
+    REQUIRE(B1 != nullptr);
+    CHECK(B1->NumPinnedFPRs == 2U);
+    REQUIRE(B1->Succs.size() == 2U);
+    const uint32_t ExitID = B1->Succs[0] == 1U ? B1->Succs[1] : B1->Succs[0];
+    CHECK(ExitID != 2U);
+    const auto* ExitSpill = Res.Find(ExitID);
+    REQUIRE(ExitSpill != nullptr);
+    CHECK(ExitSpill->HighStores == 2U);
+    REQUIRE(ExitSpill->Succs.size() == 1U);
+    CHECK(ExitSpill->Succs[0] == 2U);
+  }
+
+  SECTION("RemovePostPromotionDeadStores preserves avx_high store before faulting op") {
+    // B0 writes a live value to slot 0, executes a faulting UDiv, then zeros slot 0 before loop B1.
+    // Promoting B1 uses ZeroAtEntry for slot 0 and triggers RemovePostPromotionDeadStores on unpinned B0,
+    // which may eliminate the post-UDiv zero store but must preserve the pre-UDiv store.
+    const auto Res = RunAVXHighAndRA([&](IREmitter& E) {
+      auto B = CreateBlocks(E, 3);
+
+      E.SetCurrentCodeBlock(B[0]);
+      Ref Val = E._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      E._StoreContextFPR(OpSize::i128Bit, Val, SlotOffset(0));
+      EmitFaultingUDiv(E);
+      Ref Zero = E._LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+      E._StoreContextFPR(OpSize::i128Bit, Zero, SlotOffset(0));
+      E._Jump(B[1]);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitHighRMW(E, 0);
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B0 = Res.Find(0);
+    const auto* B1 = Res.Find(1);
+    REQUIRE(B0 != nullptr);
+    REQUIRE(B1 != nullptr);
+    CHECK(B1->PinnedFPRSlots == 1ULL);
+    REQUIRE(B0->Succs.size() == 1U);
+    const auto* Entry = Res.Find(B0->Succs[0]);
+    REQUIRE(Entry != nullptr);
+    CHECK(Entry->ID >= 3U);
+    CHECK(Entry->ZeroConsts == 1U);
+    CHECK(B0->HighStores == 1U);
+  }
+}
