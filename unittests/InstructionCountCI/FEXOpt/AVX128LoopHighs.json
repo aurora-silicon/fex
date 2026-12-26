@@ -20,7 +20,7 @@
   "Instructions": {
     "Accumulate": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 55,
+      "ExpectedInstructionCount": 56,
       "x86Insts": [
         "vxorps xmm0, xmm0, xmm0",
         "again:",
@@ -38,9 +38,8 @@
         "subs x20, x11, x7",
         "mov w21, #0x80",
         "ccmp x20, x21, #nzcv, hs",
-        "b.ls #+0x88",
+        "b.ls #+0x8c",
         "ldr q15, [x28, #192]",
-        "sub x18, x11, #0x80 (128)",
         "add x20, x7, x5",
         "ldp q17, q2, [x20]",
         "add x20, x7, x10",
@@ -69,8 +68,10 @@
         "fmla v16.4s, v17.4s, v3.4s",
         "fmla v15.4s, v2.4s, v4.4s",
         "add x7, x7, #0x20 (32)",
-        "cmp x7, x18",
-        "b.lo #-0x74",
+        "subs x20, x11, x7",
+        "mov w21, #0x80",
+        "ccmp x20, x21, #nzcv, hs",
+        "b.hi #-0x7c",
         "str q15, [x28, #192]",
         "ldr q15, [x28, #192]",
         "add x20, x7, x5",

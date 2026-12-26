@@ -152,19 +152,12 @@ private:
 
     // Per-loop statistics reset per loop.
     uint32_t Cost {};
-    uint32_t DefCount {};
     uint32_t HeaderUses {};
     uint32_t BodyUses {};
-    uint32_t StoreRegUses {};
     uint32_t NonStoreRegUses {};
-    uint32_t L1Uses {};
-    uint32_t L2Uses {};
     bool HasExternalConsumer {};
     bool StandaloneEligible {};
     bool Admitted {};
-    bool PromotedFromInner {};
-    uint32_t PromotedSourceBlockID {};
-    OrderedNode* PromotedSourceNode {};
     PhysicalRegister AssignedReg {PhysicalRegister::Invalid()};
     OrderedNode* EmittedRef {};
 
@@ -207,11 +200,6 @@ private:
   fextl::vector<uint32_t> LoopBlocks;
   fextl::vector<uint32_t> OutsidePreds;
   fextl::vector<uint32_t> WorkQueue;
-  fextl::vector<uint32_t> DiamondL1Blocks;
-  fextl::vector<uint32_t> DiamondL2Blocks;
-  fextl::vector<uint32_t> GuardOutsidePreds;
-  fextl::vector<uint8_t> BlockRegionTag;
-  fextl::vector<uint32_t> PromotedExprs;
   fextl::vector<uint64_t> BlockPrePinnedOutMask;
   fextl::vector<BlockPinEntry> RawBlockPins;
 
@@ -226,7 +214,6 @@ private:
   fextl::vector<OrderedNode*> BlockOps;
   fextl::vector<OrderedNode*> DeadWorklist;
   fextl::vector<uint8_t> RemovedMark;
-  fextl::vector<uint8_t> ShadowedStoreMark;
   fextl::vector<uint32_t> AdmittedExprs;
   fextl::vector<uint32_t> CandidateIndices;
   fextl::vector<uint8_t> SRAWritesGPR;
