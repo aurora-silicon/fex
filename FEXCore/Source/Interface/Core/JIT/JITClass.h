@@ -266,6 +266,10 @@ private:
   void EmitMemCpyBackwardStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitMemCpyForwardOverlapStub(const IR::IROp_Header* IROp, IR::Ref Node);
   void EmitMemCpyBackwardOverlapStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitRepScasBackwardStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref Node);
+  void EmitRepCmpsBackwardStub(const IR::IROp_Header* IROp, IR::Ref Node);
 
   // Raises #DE for one division.
   struct PendingDivideErrorStub {

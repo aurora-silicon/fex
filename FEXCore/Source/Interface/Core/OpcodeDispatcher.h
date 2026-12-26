@@ -1576,6 +1576,12 @@ protected:
       }
 
       break;
+    case OP_REPSCAS:
+    case OP_REPCMPS:
+      /* Only emitted on the Counter != 0 path where CalculateFlags_SUB immediately
+       * overwrites all flags; before the first memory load, NZCV is preserved.
+       */
+      return;
     default: break;
     }
 

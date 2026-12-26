@@ -430,6 +430,8 @@ namespace {
     case OP_CACHELINEZERO:
     case OP_MEMSET:
     case OP_MEMCPY:
+    case OP_REPSCAS:
+    case OP_REPCMPS:
     case OP_MONOBACKPATCHERWRITE:
     // Stack-modifying / RMW / rounding-mode / non-deterministic / debug / patchable ops.
     case OP_PUSH:
