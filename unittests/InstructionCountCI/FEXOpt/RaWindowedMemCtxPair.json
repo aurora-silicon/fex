@@ -1,0 +1,126 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify bounded-window post-RA LoadMemPair/StoreMemPair (ldp/stp on RSP stack frames and",
+    "intra-instruction AVX2 256-bit stores) and bounded-window LoadContextPair/StoreContextPair",
+    "(ldp/stp on CpuState avx_high) across interleaved register ALU/move operations."
+  ],
+  "Instructions": {
+    "Interleaved Win64 GPR stack prologue and epilogue coalesce into stp/ldp x": {
+      "x86InstructionCount": 14,
+      "ExpectedInstructionCount": 13,
+      "x86Insts": [
+        "mov [rsp + 0x20], rbx",
+        "mov rbx, rcx",
+        "mov [rsp + 0x28], rbp",
+        "mov rbp, rdx",
+        "mov [rsp + 0x30], rsi",
+        "add rsi, 17",
+        "mov [rsp + 0x38], rdi",
+        "add rax, rbx",
+        "mov rbx, [rsp + 0x20]",
+        "xor rax, rbp",
+        "mov rbp, [rsp + 0x28]",
+        "mov rsi, [rsp + 0x30]",
+        "add rax, rsi",
+        "mov rdi, [rsp + 0x38]"
+      ],
+      "ExpectedArm64ASM": [
+        "stp x6, x9, [x8, #32]",
+        "mov x6, x7",
+        "mov x9, x5",
+        "stp x10, x11, [x8, #48]",
+        "add x10, x10, #0x11 (17)",
+        "add x4, x4, x6",
+        "eor x4, x4, x9",
+        "ldp x6, x9, [x8, #32]",
+        "ldp x10, x11, [x8, #48]",
+        "eor x27, x4, x10",
+        "adds x26, x4, x10",
+        "mov x4, x26",
+        "cfinv"
+      ]
+    },
+    "Interleaved Win64 XMM stack prologue and epilogue stay 16-byte str/ldr q": {
+      "x86InstructionCount": 7,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "movups [rsp + 0x20], xmm6",
+        "movaps xmm6, xmm0",
+        "movups [rsp + 0x30], xmm7",
+        "movaps xmm7, xmm1",
+        "movups xmm8, [rsp + 0x60]",
+        "movaps xmm2, xmm8",
+        "movups xmm9, [rsp + 0x70]"
+      ],
+      "ExpectedArm64ASM": [
+        "str q22, [x8, #32]",
+        "mov v22.16b, v16.16b",
+        "str q23, [x8, #48]",
+        "mov v23.16b, v17.16b",
+        "ldr q24, [x8, #96]",
+        "mov v18.16b, v24.16b",
+        "ldr q25, [x8, #112]"
+      ]
+    },
+    "AVX2 256-bit stores on non-RSP base coalesce across intervening LoadContext into stp q": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vmovups [rdi + 0x00], ymm0",
+        "vmovups [rdi + 0x20], ymm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #192]",
+        "stp q16, q2, [x11]",
+        "ldr q2, [x28, #208]",
+        "stp q17, q2, [x11, #32]"
+      ]
+    },
+    "Interleaved AVX2 avx_high burst coalesces non-adjacent LoadContext and StoreContext into ldp/stp q": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 18,
+      "x86Insts": [
+        "vpaddq ymm0, ymm2, ymm4",
+        "add rax, 1",
+        "vpaddq ymm1, ymm3, ymm5",
+        "add rcx, 2",
+        "vpxor ymm6, ymm0, ymm2",
+        "vpxor ymm7, ymm1, ymm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q2, [x28, #224]",
+        "ldp q4, q3, [x28, #240]",
+        "add v16.2d, v18.2d, v20.2d",
+        "add v3.2d, v2.2d, v3.2d",
+        "add x4, x4, #0x1 (1)",
+        "ldr q5, [x28, #272]",
+        "add v17.2d, v19.2d, v21.2d",
+        "add v5.2d, v4.2d, v5.2d",
+        "adds x26, x7, #0x2 (2)",
+        "mov x27, x7",
+        "mov x7, x26",
+        "eor v22.16b, v16.16b, v18.16b",
+        "eor v2.16b, v3.16b, v2.16b",
+        "eor v23.16b, v17.16b, v19.16b",
+        "eor v4.16b, v5.16b, v4.16b",
+        "cfinv",
+        "stp q2, q4, [x28, #288]",
+        "stp q3, q5, [x28, #192]"
+      ]
+    }
+  }
+}
