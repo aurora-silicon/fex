@@ -117,17 +117,27 @@ DEF_OP(ExitFunction) {
       if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
         BlockSkipDiskCache = true;
         LeafKind = FEXCore::HLE::Arm64ECFastLeafKind::None;
+      } else if (LeafKind != FEXCore::HLE::Arm64ECFastLeafKind::None) {
+        std::array<uint64_t, FEXCore::HLE::SyscallHandler::Arm64ECEntryThunkInfo::MAX_TRACKED_PAGES> LeafPages {};
+        const size_t LeafPageCount = CTX->SyscallHandler->CollectArm64ECFastLeafPages(NewRIP, LeafPages);
+        for (size_t i = 0; i < LeafPageCount; ++i) {
+          CodeData.ExtraCodePages.push_back(LeafPages[i]);
+        }
       }
 
-      // For non-patchable intra-image constant ARM64EC exits, resolve immutable entry-thunk info
-      // once. This may auto-discover a verified pure leaf across any MEM_IMAGE DLL, classify a
-      // standard integer/void `$ientry_thunk` for FEX's fused `.seh_proc` bridge, or fall back to
+      // For non-patchable constant ARM64EC exits (intra-image, or cross-image with full
+      // invalidation-page tracking), resolve immutable entry-thunk info once. This may
+      // auto-discover a verified pure leaf across any MEM_IMAGE DLL, classify a standard
+      // integer/void `$ientry_thunk` for FEX's fused `.seh_proc` bridge, or fall back to
       // `ExitFunctionECDirect`.
       FEXCore::HLE::SyscallHandler::Arm64ECEntryThunkInfo EntryThunkInfo {};
       if (LeafKind == FEXCore::HLE::Arm64ECFastLeafKind::None && !Op->PatchSiteAddress && !CTX->CodeCache.IsGeneratingCache && CTX->SyscallHandler) {
         EntryThunkInfo = CTX->SyscallHandler->ResolveArm64ECEntryThunkInfo(Entry, NewRIP);
         if (EntryThunkInfo.CrossDllResolved) {
           BlockSkipDiskCache = true;
+        }
+        for (uint8_t i = 0; i < EntryThunkInfo.TrackedPageCount; ++i) {
+          CodeData.ExtraCodePages.push_back(EntryThunkInfo.TrackedPages[i]);
         }
         if (EntryThunkInfo.AutoLeafKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
           BlockSkipDiskCache = true;

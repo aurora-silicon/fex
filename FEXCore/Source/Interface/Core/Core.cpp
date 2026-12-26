@@ -913,6 +913,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         }
         OpDisp->SetBlockSwitchTable(BlockSwitchTable);
 
+        if (Block.NumInstructions != 0 && !BlockInfo->DevirtualizedBranches.empty()) [[unlikely]] {
+          const uint64_t LastPC = Block.DecodedInstructions[Block.NumInstructions - 1].PC;
+          if (auto DevirtIt = BlockInfo->DevirtualizedBranches.find(LastPC); DevirtIt != BlockInfo->DevirtualizedBranches.end()) {
+            OpDisp->SetBlockDevirtualizedBranch(LastPC, DevirtIt->second);
+          } else {
+            OpDisp->ClearBlockDevirtualizedBranch();
+          }
+        } else {
+          OpDisp->ClearBlockDevirtualizedBranch();
+        }
+
         const uint64_t InstsInBlock = Block.NumInstructions;
         if (InstsInBlock == 0) [[unlikely]] {
           // Special case for an empty instruction block.
@@ -1562,6 +1573,10 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
     NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
 
+  if (BlockInfo && BlockInfo->HasNonDiskCacheableInline) {
+    CompiledCode.SkipDiskCache = true;
+  }
+
   // Disk Cache
   if (!CodeCache.IsGeneratingCache) {
     if (DiskCacheGuestCodeKey && !CompiledCode.SkipDiskCache) {
@@ -1579,9 +1594,19 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   }
 
   std::span<const uint64_t> CodePages;
+  fextl::vector<uint64_t> MergedCodePages;
   if (BlockInfo) {
-    // The decoder owns this contiguous list through publication. Each mapping keeps its own copy.
-    CodePages = BlockInfo->CodePages;
+    if (CompiledCode.ExtraCodePages.empty()) {
+      // The decoder owns this contiguous list through publication. Each mapping keeps its own copy.
+      CodePages = BlockInfo->CodePages;
+    } else {
+      MergedCodePages.reserve(BlockInfo->CodePages.size() + CompiledCode.ExtraCodePages.size());
+      MergedCodePages.insert(MergedCodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+      MergedCodePages.insert(MergedCodePages.end(), CompiledCode.ExtraCodePages.begin(), CompiledCode.ExtraCodePages.end());
+      std::sort(MergedCodePages.begin(), MergedCodePages.end());
+      MergedCodePages.erase(std::unique(MergedCodePages.begin(), MergedCodePages.end()), MergedCodePages.end());
+      CodePages = MergedCodePages;
+    }
   }
 
   const bool Counted = Kind == Frontend::Decoder::UnitKind::Counted;
@@ -1600,7 +1625,7 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     if (BlockInfo) {
       // Track in the guest to host map all entrypoints for all pages the compiled block touches. The decoder already set up SMC
       // detection for the pages that had no code.
-      for (auto CodePage : BlockInfo->CodePages) {
+      for (auto CodePage : CodePages) {
         Thread->LookupCache->AddBlockExecutableRange(BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock);
       }
     }

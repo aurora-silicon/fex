@@ -2362,27 +2362,61 @@ public:
     return ::ClassifyArm64ECFastLeaf(NativeECAddress);
   }
 
+  size_t CollectArm64ECFastLeafPages(uint64_t NativeECAddress, std::span<uint64_t> OutPages) const override {
+    const size_t Count = FastLeafCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < Count; ++i) {
+      const auto& Entry = FastLeafEntries[i];
+      if (!Entry.Unmapped.load(std::memory_order_acquire) && Entry.NativeECAddr == NativeECAddress && Entry.Active.load(std::memory_order_acquire)) {
+        const uint64_t ResolvedAddr = Entry.ResolvedNativeECAddr ? Entry.ResolvedNativeECAddr : Entry.NativeECAddr;
+        size_t PageCount = 0;
+        if (!FEXCore::CollectArm64ECFastLeafChainPages(
+              Entry.FFSAddr, Entry.NativeECAddr, ResolvedAddr, Entry.CodeHashLen ? Entry.CodeHashLen : 4U, Entry.HopCount,
+              Entry.HopTargetAddr, Entry.IatSlotAddr, Entry.HopSiteBytes, OutPages, PageCount, FEXCore::Utils::FEX_PAGE_SIZE)) {
+          return 0;
+        }
+        return PageCount;
+      }
+    }
+    return 0;
+  }
+
   uint64_t ResolveArm64ECEntryThunk(uint64_t BlockEntry, uint64_t NativeECAddress) const override {
     MEMORY_BASIC_INFORMATION TargetInfo {};
     MEMORY_BASIC_INFORMATION ThunkInfo {};
-    return ResolveValidatedEntryThunk(BlockEntry, NativeECAddress, TargetInfo, ThunkInfo);
+    bool CrossImage = false;
+    return ResolveValidatedEntryThunk(BlockEntry, NativeECAddress, TargetInfo, ThunkInfo, /*AllowCrossImage=*/false, CrossImage);
   }
 
   Arm64ECEntryThunkInfo ResolveArm64ECEntryThunkInfo(uint64_t BlockEntry, uint64_t NativeECAddress) const override {
     Arm64ECEntryThunkInfo Result {};
     MEMORY_BASIC_INFORMATION TargetInfo {};
     MEMORY_BASIC_INFORMATION ThunkInfo {};
-    const uint64_t EntryThunk = ResolveValidatedEntryThunk(BlockEntry, NativeECAddress, TargetInfo, ThunkInfo);
+    bool CrossImage = false;
+    const uint64_t EntryThunk = ResolveValidatedEntryThunk(BlockEntry, NativeECAddress, TargetInfo, ThunkInfo,
+                                                           /*AllowCrossImage=*/true, CrossImage);
     if (EntryThunk == 0) {
       return Result;
     }
+    if (CrossImage) {
+      Result.CrossDllResolved = true;
+      size_t TrackedCount = Result.TrackedPageCount;
+      if (!FEXCore::CollectArm64ECEntryThunkPages(NativeECAddress, EntryThunk, 4U, 0, Result.TrackedPages, TrackedCount,
+                                                  FEXCore::Utils::FEX_PAGE_SIZE)) {
+        return {};
+      }
+      Result.TrackedPageCount = static_cast<uint8_t>(TrackedCount);
+    }
     Result.EntryThunk = EntryThunk;
 
-    const auto Analysis = AnalyzeEntryThunkTarget(BlockEntry, NativeECAddress, EntryThunk, TargetInfo, ThunkInfo,
-                                                  /*TrackIndirectExecPages=*/false);
+    const auto Analysis = AnalyzeEntryThunkTarget(BlockEntry, NativeECAddress, EntryThunk, TargetInfo, ThunkInfo, CrossImage,
+                                                  /*TrackIndirectExecPages=*/false, Result.TrackedPages, Result.TrackedPageCount);
     Result.AutoLeafKind = Analysis.AutoLeafKind;
     Result.FusedKind = Analysis.FusedKind;
-    Result.CrossDllResolved = Analysis.CrossDllResolved;
+    Result.CrossDllResolved = CrossImage || Analysis.CrossDllResolved;
+    if (Analysis.TrackedPageCount != 0) {
+      Result.TrackedPages = Analysis.TrackedPages;
+      Result.TrackedPageCount = Analysis.TrackedPageCount;
+    }
     return Result;
   }
 
@@ -2395,11 +2429,14 @@ private:
     uint64_t GotSlotAddress {};
     bool CrossDllResolved {false};
     bool LockContended {false};
+    uint8_t TrackedPageCount {};
+    std::array<uint64_t, Arm64ECEntryThunkInfo::MAX_TRACKED_PAGES> TrackedPages {};
   };
 
-  static EntryThunkAnalysis AnalyzeEntryThunkTarget(uint64_t BlockEntry, uint64_t NativeECAddress, uint64_t EntryThunk,
-                                                    const MEMORY_BASIC_INFORMATION& TargetInfo,
-                                                    const MEMORY_BASIC_INFORMATION& ThunkInfo, bool TrackIndirectExecPages) {
+  EntryThunkAnalysis AnalyzeEntryThunkTarget(
+    uint64_t BlockEntry, uint64_t NativeECAddress, uint64_t EntryThunk, const MEMORY_BASIC_INFORMATION& TargetInfo,
+    const MEMORY_BASIC_INFORMATION& ThunkInfo, bool CrossImage, bool TrackIndirectExecPages,
+    const std::array<uint64_t, Arm64ECEntryThunkInfo::MAX_TRACKED_PAGES>& BaseTrackedPages = {}, uint8_t BaseTrackedCount = 0) const {
     EntryThunkAnalysis Result {};
 
     const uintptr_t ThunkRegionEnd = reinterpret_cast<uintptr_t>(ThunkInfo.BaseAddress) + ThunkInfo.RegionSize;
@@ -2502,6 +2539,44 @@ private:
       }
     }
 
+    // For cross-image targets, ensure every target/hop/IAT/thunk/RO-GOT page is tracked as
+    // read-only in InvalidationTracker BEFORE taking ThreadCreationMutex (avoiding lock nesting).
+    if (WantAutoLeaf && (CrossImage || LeafCrossDll)) {
+      if (!InvalidationTracker) {
+        WantAutoLeaf = false;
+      } else {
+        const uint32_t BodyLen = LeafSafety.VerifiedBytes ? LeafSafety.VerifiedBytes : 4U;
+        bool ChainTracked = true;
+        if (LeafHopChain.HopCount == 0) {
+          ChainTracked = InvalidationTracker->IsRangeReadOnly(NativeECAddress, BodyLen);
+        } else {
+          ChainTracked = InvalidationTracker->IsRangeReadOnly(NativeECAddress, LeafHopChain.HopSiteBytes[0] ? LeafHopChain.HopSiteBytes[0] : 4U);
+          for (uint8_t h = 0; ChainTracked && h < LeafHopChain.HopCount && h < FEXCore::ARM64EC_FAST_LEAF_MAX_HOPS; ++h) {
+            if (LeafHopChain.IatSlotAddr[h] != 0) {
+              ChainTracked = InvalidationTracker->IsRangeReadOnly(LeafHopChain.IatSlotAddr[h], sizeof(uint64_t));
+            }
+            if (ChainTracked && h + 1 < LeafHopChain.HopCount && LeafHopChain.HopTargetAddr[h] != 0) {
+              ChainTracked = InvalidationTracker->IsRangeReadOnly(LeafHopChain.HopTargetAddr[h],
+                                                                  LeafHopChain.HopSiteBytes[h + 1] ? LeafHopChain.HopSiteBytes[h + 1] : 4U);
+            }
+          }
+          if (ChainTracked) {
+            ChainTracked = InvalidationTracker->IsRangeReadOnly(LeafHopChain.ResolvedAddr, BodyLen);
+          }
+        }
+        if (!ChainTracked) {
+          WantAutoLeaf = false;
+        }
+      }
+    }
+
+    if (WantFused && CrossImage) {
+      if (!InvalidationTracker || !InvalidationTracker->IsRangeReadOnly(EntryThunk, Ver.VerifiedBytes) ||
+          (GotProtReadOnly && !InvalidationTracker->IsRangeReadOnly(Ver.GotSlotAddress, sizeof(uint64_t)))) {
+        WantFused = false;
+      }
+    }
+
     if (!WantAutoLeaf && !WantFused) {
       return Result;
     }
@@ -2519,49 +2594,97 @@ private:
       bool RegisteredCrossDll = LeafCrossDll;
       const auto AutoKind = TryRegisterAutoDirectLeafLocked(BlockEntry, NativeECAddress, LeafSafety, LeafHopChain, RegisteredCrossDll);
       if (AutoKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct0Arg || AutoKind == FEXCore::HLE::Arm64ECFastLeafKind::Direct1Arg) {
-        Result.AutoLeafKind = AutoKind;
-        Result.CrossDllResolved = RegisteredCrossDll;
-        Result.AutoLeafBodySize = ::LookupArm64ECFastLeafBodySize(NativeECAddress);
-        return Result;
-      }
-      if (AutoKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
+        if (!TrackIndirectExecPages && (CrossImage || RegisteredCrossDll)) {
+          std::array<uint64_t, Arm64ECEntryThunkInfo::MAX_TRACKED_PAGES> LeafPages {};
+          const size_t LeafPageCount = CollectArm64ECFastLeafPages(NativeECAddress, LeafPages);
+          auto CandidatePages = BaseTrackedPages;
+          size_t CandidateCount = BaseTrackedCount;
+          bool TrackedOk = LeafPageCount != 0;
+          for (size_t i = 0; TrackedOk && i < LeafPageCount; ++i) {
+            TrackedOk = FEXCore::AddArm64ECTrackedPageRange(LeafPages[i], FEXCore::Utils::FEX_PAGE_SIZE, CandidatePages, CandidateCount,
+                                                            FEXCore::Utils::FEX_PAGE_SIZE);
+          }
+          if (TrackedOk) {
+            Result.TrackedPages = CandidatePages;
+            Result.TrackedPageCount = static_cast<uint8_t>(CandidateCount);
+            Result.AutoLeafKind = AutoKind;
+            Result.CrossDllResolved = true;
+            Result.AutoLeafBodySize = ::LookupArm64ECFastLeafBodySize(NativeECAddress);
+            return Result;
+          }
+        } else {
+          Result.AutoLeafKind = AutoKind;
+          Result.CrossDllResolved = RegisteredCrossDll;
+          Result.AutoLeafBodySize = ::LookupArm64ECFastLeafBodySize(NativeECAddress);
+          return Result;
+        }
+      } else if (AutoKind == FEXCore::HLE::Arm64ECFastLeafKind::NoneUncacheable) {
         Result.AutoLeafKind = AutoKind;
       }
     }
 
-    if (WantFused && TryTrackFusedEntryPagesLocked(reinterpret_cast<uint64_t>(TargetInfo.AllocationBase), NativeECAddress, EntryThunk,
+    if (WantFused) {
+      auto CandidatePages = BaseTrackedPages;
+      size_t CandidateCount = BaseTrackedCount;
+      const bool PagesOk =
+        !CrossImage || FEXCore::CollectArm64ECEntryThunkPages(NativeECAddress, EntryThunk, Ver.VerifiedBytes, Ver.GotSlotAddress,
+                                                              CandidatePages, CandidateCount, FEXCore::Utils::FEX_PAGE_SIZE);
+      if (PagesOk && TryTrackFusedEntryPagesLocked(reinterpret_cast<uint64_t>(TargetInfo.AllocationBase), NativeECAddress, EntryThunk,
                                                    Ver.VerifiedBytes, Ver.GotSlotAddress, GotInfo.Protect)) {
-      Result.FusedKind = Ver.Kind;
-      Result.EntryThunkVerifiedBytes = Ver.VerifiedBytes;
-      Result.GotSlotAddress = Ver.GotSlotAddress;
+        if (CrossImage) {
+          Result.TrackedPages = CandidatePages;
+          Result.TrackedPageCount = static_cast<uint8_t>(CandidateCount);
+        }
+        Result.FusedKind = Ver.Kind;
+        Result.EntryThunkVerifiedBytes = Ver.VerifiedBytes;
+        Result.GotSlotAddress = Ver.GotSlotAddress;
+      }
     }
 
     return Result;
   }
   static uint64_t ResolveValidatedEntryThunk(uint64_t BlockEntry, uint64_t NativeECAddress, MEMORY_BASIC_INFORMATION& TargetInfo,
-                                             MEMORY_BASIC_INFORMATION& ThunkInfo) {
+                                             MEMORY_BASIC_INFORMATION& ThunkInfo, bool AllowCrossImage, bool& OutCrossImage) {
+    OutCrossImage = false;
     if ((NativeECAddress & 3ULL) != 0 || NativeECAddress < 4 || NativeECAddress >= (1ULL << 47) || !RtlIsEcCode(NativeECAddress)) {
       return 0;
     }
 
-    // Require NativeECAddress - 4 and NativeECAddress to lie in a committed PAGE_EXECUTE_READ
-    // MEM_IMAGE region (exact equality rejects PAGE_GUARD and writable/JIT pages).
+    // Require NativeECAddress - 4 and NativeECAddress to lie in committed PAGE_EXECUTE_READ
+    // MEM_IMAGE regions of the same image (exact equality rejects PAGE_GUARD and writable/JIT pages).
     if (!::VirtualQuery(reinterpret_cast<LPCVOID>(NativeECAddress - 4), &TargetInfo, sizeof(TargetInfo)) ||
         TargetInfo.State != MEM_COMMIT || TargetInfo.Type != MEM_IMAGE || TargetInfo.Protect != PAGE_EXECUTE_READ ||
         !TargetInfo.AllocationBase) {
       return 0;
     }
     const uintptr_t TargetRegionEnd = reinterpret_cast<uintptr_t>(TargetInfo.BaseAddress) + TargetInfo.RegionSize;
-    if (NativeECAddress > TargetRegionEnd || (TargetRegionEnd - (NativeECAddress - 4)) < 4) {
-      return 0;
+    if (NativeECAddress + 4 > TargetRegionEnd) {
+      if (NativeECAddress > TargetRegionEnd) {
+        return 0;
+      }
+      MEMORY_BASIC_INFORMATION EntryInfo {};
+      if (!::VirtualQuery(reinterpret_cast<LPCVOID>(NativeECAddress), &EntryInfo, sizeof(EntryInfo)) || EntryInfo.State != MEM_COMMIT ||
+          EntryInfo.Type != MEM_IMAGE || EntryInfo.Protect != PAGE_EXECUTE_READ || EntryInfo.AllocationBase != TargetInfo.AllocationBase) {
+        return 0;
+      }
+      const uintptr_t EntryRegionEnd = reinterpret_cast<uintptr_t>(EntryInfo.BaseAddress) + EntryInfo.RegionSize;
+      if (NativeECAddress + 4 > EntryRegionEnd) {
+        return 0;
+      }
     }
 
-    // Require BlockEntry (e.g. intra-DLL .hexpthk FFS stub) to share AllocationBase so image
-    // unload invalidates the JIT block simultaneously with the native target and entry thunk.
+    // Same-image callers invalidate simultaneously with the target image on unload. Cross-image
+    // callers are permitted only when AllowCrossImage is true AND every dependent target page
+    // (`NativeEC - 4`, `NativeEC`, `EntryThunk`, and any fused/hop pages) is tracked via
+    // InvalidationTracker and returned in TrackedPages with DiskCache disabled.
     MEMORY_BASIC_INFORMATION BlockInfo {};
-    if (!::VirtualQuery(reinterpret_cast<LPCVOID>(BlockEntry), &BlockInfo, sizeof(BlockInfo)) || BlockInfo.State != MEM_COMMIT ||
-        BlockInfo.Type != MEM_IMAGE || BlockInfo.AllocationBase != TargetInfo.AllocationBase) {
-      return 0;
+    const bool SameImage = ::VirtualQuery(reinterpret_cast<LPCVOID>(BlockEntry), &BlockInfo, sizeof(BlockInfo)) &&
+                           BlockInfo.State == MEM_COMMIT && BlockInfo.Type == MEM_IMAGE && BlockInfo.AllocationBase == TargetInfo.AllocationBase;
+    if (!SameImage) {
+      if (!AllowCrossImage || !InvalidationTracker) {
+        return 0;
+      }
+      OutCrossImage = true;
     }
 
     int32_t RawWord {};
@@ -2585,6 +2708,16 @@ private:
     if (!::VirtualQuery(reinterpret_cast<LPCVOID>(EntryThunk), &ThunkInfo, sizeof(ThunkInfo)) || ThunkInfo.State != MEM_COMMIT ||
         ThunkInfo.Type != MEM_IMAGE || ThunkInfo.Protect != PAGE_EXECUTE_READ || ThunkInfo.AllocationBase != TargetInfo.AllocationBase) {
       return 0;
+    }
+    const uintptr_t ThunkRegionEnd = reinterpret_cast<uintptr_t>(ThunkInfo.BaseAddress) + ThunkInfo.RegionSize;
+    if (EntryThunk + 4 > ThunkRegionEnd) {
+      return 0;
+    }
+
+    if (OutCrossImage) {
+      if (!InvalidationTracker->IsRangeReadOnly(NativeECAddress - 4, 8) || !InvalidationTracker->IsRangeReadOnly(EntryThunk, 4)) {
+        return 0;
+      }
     }
 
     return EntryThunk;
@@ -2702,7 +2835,7 @@ private:
     // and ExitFunctionECFused promotion (routes through fused `.seh_proc` bridge) for verified
     // standard integer/void `$ientry_thunk`s (e.g. DX12/COM vtable methods).
     const auto Analysis = AnalyzeEntryThunkTarget(/*BlockEntry=*/0, NativeECAddress, EntryThunk, TargetInfo, ThunkInfo,
-                                                  /*TrackIndirectExecPages=*/true);
+                                                  /*CrossImage=*/false, /*TrackIndirectExecPages=*/true);
     if (Analysis.LockContended) {
       return {Kind::Deferred};
     }
@@ -3165,9 +3298,10 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
     const auto Addr = reinterpret_cast<uint64_t>(Address);
     const auto Len = static_cast<uint64_t>(Size);
     MemoryNotify.EndFree(*InvalidationTracker, Addr, Len, !Status);
-    if (!Status && Addr && Len && HasTrackedFastLeafIatOverlap(Addr, Len)) {
+    if (!Status && Addr && Len && (HasTrackedFastLeafIatOverlap(Addr, Len) || MayOverlapFusedNonExecPages(Addr, Len))) {
       std::scoped_lock Lock(ThreadCreationMutex);
       RevokeArm64ECFastLeavesInRangeLocked(Addr, Len);
+      RevokeFusedEntriesInRangeLocked(Addr, Len, 0);
     }
   }
 }

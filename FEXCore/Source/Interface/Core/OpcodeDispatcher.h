@@ -179,6 +179,9 @@ public:
     CapturedSwitchIndex = nullptr;
     CapturedSwitchBase = nullptr;
     CapturedSwitchBlock = nullptr;
+    HasBlockDevirtualizedBranch = false;
+    BlockDevirtualizedPC = 0;
+    BlockDevirtualizedTarget = 0;
   }
 
   // The guest instructions of the block that is dispatched next, for decisions that depend on what follows.
@@ -191,6 +194,18 @@ public:
     CapturedSwitchIndex = nullptr;
     CapturedSwitchBase = nullptr;
     CapturedSwitchBlock = nullptr;
+  }
+
+  void SetBlockDevirtualizedBranch(uint64_t BranchPC, uint64_t TargetRIP) {
+    HasBlockDevirtualizedBranch = true;
+    BlockDevirtualizedPC = BranchPC;
+    BlockDevirtualizedTarget = TargetRIP;
+  }
+
+  void ClearBlockDevirtualizedBranch() {
+    HasBlockDevirtualizedBranch = false;
+    BlockDevirtualizedPC = 0;
+    BlockDevirtualizedTarget = 0;
   }
 
   void CaptureSwitchOperands() {
@@ -2884,6 +2899,9 @@ private:
   Ref CapturedSwitchIndex {};
   Ref CapturedSwitchBase {};
   Ref CapturedSwitchBlock {};
+  bool HasBlockDevirtualizedBranch {};
+  uint64_t BlockDevirtualizedPC {};
+  uint64_t BlockDevirtualizedTarget {};
 
   AddrBaseCache AddrCache {};
 

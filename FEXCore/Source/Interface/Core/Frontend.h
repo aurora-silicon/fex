@@ -281,6 +281,9 @@ public:
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
     fextl::vector<FEXCore::X86Tables::DecodedInst> InlinedLeafInstructions;
     fextl::robin_map<uint64_t, SwitchJumpTable> SwitchTables;
+    // Devirtualized constant-address indirect CALL/JMP targets resolved from read-only IAT/GOT
+    // slots (and on ARM64EC, 1-hop collapsed through unmodified read-only `.hexpthk` FFS stubs).
+    fextl::robin_map<uint64_t, uint64_t> DevirtualizedBranches;
     // The last call or jump that is translated together with code that isn't between it and the end of the block's address range: a small
     // function or a retpoline. 0 if there is none. If an instruction changes such code, its address doesn't show that this code runs next,
     // so all instructions up to here have to leave the block at once if they change code.
@@ -376,6 +379,7 @@ private:
 
   void BranchTargetInMultiblockRange(const uint8_t* BaseInstStream);
   bool TryDiscoverSwitchJumpTable(const uint8_t* BaseInstStream);
+  bool TryDevirtualizeIndirectBranch(const uint8_t* BaseInstStream);
   bool TryRewriteRetpoline(const uint8_t* BaseInstStream, uint64_t BranchPC, uint64_t TargetRIP, bool IsCall,
                            bool WantsDataMasks, bool BlockForceFullSMC, DecodedBlocks& Block);
   bool TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t CallPC, uint64_t NextRIP, uint64_t TargetRIP,
