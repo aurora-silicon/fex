@@ -236,6 +236,17 @@ struct TestEnv {
     REQUIRE(Capture.has_value());
     LoadCode(Bytes);
     Capture->Compile(*CTX, Thread, CodeRIP(), MaxInst);
+#ifdef VIXL_DISASSEMBLER
+    // Direct-exit blocks end with a PendingJumpThunk (`b; br TMP1; ldr TMP1, ...; blr TMP1`)
+    // followed by 6 raw data words (HostCode, ASLR GuestRIP, CallerOffset) after DisasmCapture
+    // strips ExitFunctionLinker. Drop those 6 data words so random ASLR GuestRIP bytes (e.g.
+    // 0x34xxxxxx / 0xB4xxxxxx -> `cbz`) cannot trip negative disassembly assertions.
+    if (MaxInst != 0) {
+      REQUIRE(Capture->Lines.size() >= 7);
+      REQUIRE(Capture->Lines[Capture->Lines.size() - 7].find("blr ") != fextl::string::npos);
+      Capture->Lines.resize(Capture->Lines.size() - 6);
+    }
+#endif
     return Capture->Lines;
   }
 
