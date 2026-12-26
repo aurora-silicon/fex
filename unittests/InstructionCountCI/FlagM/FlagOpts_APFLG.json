@@ -350,6 +350,130 @@
         "mov w6, #0x1",
         "cmp w7, w5"
       ]
+    },
+    "APFLG RCL 1-bit chain (adcs fusion)": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "rcl eax, 1",
+        "rcl ebx, 1",
+        "xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "cfinv",
+        "adcs w4, w4, w4",
+        "adc w6, w6, w6",
+        "negs w7, wzr"
+      ]
+    },
+    "APFLG RCL 1-bit with live PF (no adcs fusion)": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "add edx, esi",
+        "rcl eax, 1",
+        "setp r8b",
+        "setc dl",
+        "xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "adds w5, w5, w10",
+        "eor w20, w4, w4, lsr #1",
+        "adc w4, w4, w4",
+        "rmif x20, #30, #nzCv",
+        "mrs x20, nzcv",
+        "ubfx w20, w20, #26, #1",
+        "bfxil x12, x20, #0, #8",
+        "cset x20, hs",
+        "bfxil x5, x20, #0, #8",
+        "negs w7, wzr"
+      ]
+    },
+    "APFLG 8-bit ADC consumed (PF/AF dead)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 10,
+      "x86Insts": [
+        "adc al, bl",
+        "jc .t",
+        "nop",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "sxtb w20, w4",
+        "sxtb w21, w6",
+        "eor w22, w20, w21",
+        "cinc w20, w20, lo",
+        "add w20, w20, w21",
+        "eon w21, w22, w20, lsr #1",
+        "rmif x21, #6, #nzCv",
+        "bfxil x4, x20, #0, #8",
+        "b.lo #+0x4",
+        "negs w7, wzr"
+      ]
+    },
+    "APFLG 8-bit SBB consumed (signed jl, PF/AF dead)": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "sbb al, bl",
+        "jl .t",
+        "nop",
+        ".t: xor ecx, ecx"
+      ],
+      "ExpectedArm64ASM": [
+        "sxtb w20, w4",
+        "sxtb w21, w6",
+        "sbc w20, w20, w21",
+        "setf8 w20",
+        "bfxil x4, x20, #0, #8",
+        "b.lt #+0x4",
+        "negs w7, wzr"
+      ]
+    },
+    "APFLG Narrow NEG + dead-flag ADC/SBB imm (no sxtb/sxth)": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 28,
+      "x86Insts": [
+        "neg dx",
+        "adc r8w, 3",
+        "neg r8b",
+        "sbb dl, 5",
+        "neg r8w",
+        "adc dx, 7",
+        "neg dl",
+        "sbb r8b, 1",
+        "xor eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w4, #0x0",
+        "cmp wzr, w5, lsl #16",
+        "neg w20, w5",
+        "bfxil x5, x20, #0, #16",
+        "mov w20, #0x3",
+        "cinc w20, w20, lo",
+        "add w20, w12, w20",
+        "bfxil x12, x20, #0, #16",
+        "cmp wzr, w12, lsl #24",
+        "neg w20, w12",
+        "bfxil x12, x20, #0, #8",
+        "mov w20, #0x5",
+        "sbc w20, w5, w20",
+        "bfxil x5, x20, #0, #8",
+        "cmp wzr, w12, lsl #16",
+        "neg w20, w12",
+        "bfxil x12, x20, #0, #16",
+        "mov w20, #0x7",
+        "cinc w20, w20, lo",
+        "add w20, w5, w20",
+        "bfxil x5, x20, #0, #16",
+        "cmp wzr, w5, lsl #24",
+        "neg w20, w5",
+        "bfxil x5, x20, #0, #8",
+        "mov w20, #0x1",
+        "sbc w20, w12, w20",
+        "bfxil x12, x20, #0, #8",
+        "cmp wzr, wzr"
+      ]
     }
   }
 }

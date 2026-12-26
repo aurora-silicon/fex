@@ -205,14 +205,12 @@
       ]
     },
     "inc ax": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x40",
       "ExpectedArm64ASM": [
-        "uxth w27, w4",
+        "sxth w27, w4",
         "add w26, w27, #0x1 (1)",
         "setf16 w26",
-        "bic w20, w26, w27",
-        "rmif x20, #15, #nzcV",
         "bfxil x4, x26, #0, #16"
       ]
     },
@@ -228,14 +226,12 @@
       ]
     },
     "dec ax": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x48",
       "ExpectedArm64ASM": [
-        "uxth w27, w4",
+        "sxth w27, w4",
         "sub w26, w27, #0x1 (1)",
         "setf16 w26",
-        "bic w20, w27, w26",
-        "rmif x20, #15, #nzcV",
         "bfxil x4, x26, #0, #16"
       ]
     },
