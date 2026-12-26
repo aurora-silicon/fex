@@ -44,7 +44,7 @@ struct InternalThreadState;
 namespace FEXCore::Context {
 struct ExitFunctionLinkData;
 using BlockDelinkerFunc = void* (*)(ExitFunctionLinkData* Record, bool Flush);
-}
+} // namespace FEXCore::Context
 namespace FEXCore::IR {
 class RegisterAllocationPass;
 }
@@ -177,6 +177,7 @@ private:
   // SpillStaticRegs/FillStaticRegs or PopRoundingMode has intervened.
   bool BlockAFPEnsured {};
   ARMEmitter::Register RoundingSkipStubReg {ARMEmitter::Reg::zr};
+  bool RoundingSkipStubUsesBit63 {};
   LazyAFPAnalysis LazyAFP;
   // Set if any exit in the current multiblock targets an ARM64EC fast leaf; prevents DiskCache persistence.
   bool BlockHasArm64ECFastLeaf {};

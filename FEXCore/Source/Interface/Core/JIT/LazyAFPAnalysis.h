@@ -164,7 +164,8 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_F80XTRACT_EXP:
   case OP_F80XTRACT_SIG:
   case OP_MONOBACKPATCHERWRITE:
-  case OP_POPROUNDINGMODE:
+  // OP_POPROUNDINGMODE is intentionally Effect::None: it only restores FPCR saved by a dominating
+  // OP_PUSHROUNDINGMODE (which calls EnsureAFPActive() before reading FPCR) and never calls out of JIT.
   case OP_PRINT:
   case OP_PRINTMSG:
   case OP_PROCESSORID:
