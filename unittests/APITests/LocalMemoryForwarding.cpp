@@ -608,3 +608,295 @@ TEST_CASE("LocalMemoryForwarding - Negative safety tests (aliasing, seqlock, bar
     CHECK(Env.CompileAndInspect(SpinCode, FEXCore::X86State::REG_RDI).BaseLoads == 1);
   }
 }
+
+TEST_CASE("LocalMemoryForwarding - Cross-block STLF, RLE, constants, rebasing, and partial widths") {
+  SECTION("Cross-block GPR and FPR STLF forward across CondJump into both branches") {
+    // mov [rdi+0x20], r14; movups [rdi+0x30], xmm6; test rcx, rcx; jz .else
+    // .then: mov rax, [rdi+0x20]; movups xmm1, [rdi+0x30]; jmp .done
+    // .else: mov rbx, [rdi+0x20]; movups xmm2, [rdi+0x30]
+    // .done: ret
+    const fextl::vector<uint8_t> Code {
+      0x4C, 0x89, 0x77, 0x20, 0x0F, 0x11, 0x77, 0x30, 0x48, 0x85, 0xC9, 0x74, 0x0A, 0x48, 0x8B, 0x47,
+      0x20, 0x0F, 0x10, 0x4F, 0x30, 0xEB, 0x08, 0x48, 0x8B, 0x5F, 0x20, 0x0F, 0x10, 0x57, 0x30, 0xC3,
+    };
+
+    MemFwdEnv Env;
+    CHECK(Env.CompileAndInspect(Code, FEXCore::X86State::REG_RDI).BaseLoads == 0);
+
+#ifdef VIXL_SIMULATOR
+    constexpr uint64_t GprVal = 0x1234'5678'9ABC'DEF0ULL;
+    constexpr uint64_t VecLo = 0xDEAD'BEEF'CAFE'BABEULL;
+    constexpr uint64_t VecHi = 0x0123'4567'89AB'CDEFULL;
+    auto* Frame = Env.Thread->CurrentFrame;
+
+    // Taken (.else): rcx == 0
+    Frame->State.gregs[FEXCore::X86State::REG_R14] = GprVal;
+    Frame->State.gregs[FEXCore::X86State::REG_RCX] = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_RBX] = 0;
+    Frame->State.xmm.sse.data[6][0] = VecLo;
+    Frame->State.xmm.sse.data[6][1] = VecHi;
+    Frame->State.xmm.sse.data[2][0] = 0;
+    Frame->State.xmm.sse.data[2][1] = 0;
+    Env.RunGuest(Code, reinterpret_cast<uint64_t>(Env.DataMid()));
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RBX] == GprVal);
+    CHECK(Frame->State.xmm.sse.data[2][0] == VecLo);
+    CHECK(Frame->State.xmm.sse.data[2][1] == VecHi);
+
+    // Fallthrough (.then): rcx == 1
+    Frame->State.gregs[FEXCore::X86State::REG_R14] = GprVal;
+    Frame->State.gregs[FEXCore::X86State::REG_RCX] = 1;
+    Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
+    Frame->State.xmm.sse.data[6][0] = VecLo;
+    Frame->State.xmm.sse.data[6][1] = VecHi;
+    Frame->State.xmm.sse.data[1][0] = 0;
+    Frame->State.xmm.sse.data[1][1] = 0;
+    Env.RunGuest(Code, reinterpret_cast<uint64_t>(Env.DataMid()));
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == GprVal);
+    CHECK(Frame->State.xmm.sse.data[1][0] == VecLo);
+    CHECK(Frame->State.xmm.sse.data[1][1] == VecHi);
+#endif
+  }
+
+  SECTION("Cross-block RLE eliminates reload after null-check branch") {
+    // mov rbx, [rdi+0x20]; test rbx, rbx; jz .done; mov rdx, [rdi+0x20]; .done: ret
+    const fextl::vector<uint8_t> Code {
+      0x48, 0x8B, 0x5F, 0x20, 0x48, 0x85, 0xDB, 0x74, 0x04, 0x48, 0x8B, 0x57, 0x20, 0xC3,
+    };
+
+    MemFwdEnv Env;
+    CHECK(Env.CompileAndInspect(Code, FEXCore::X86State::REG_RDI).BaseLoads == 1);
+
+#ifdef VIXL_SIMULATOR
+    uint8_t* Base = Env.DataMid();
+    const uint64_t Val = 0x5566'7788'99AA'BBCCULL;
+    std::memcpy(Base + 0x20, &Val, sizeof(Val));
+    auto* Frame = Env.Thread->CurrentFrame;
+    Frame->State.gregs[FEXCore::X86State::REG_RDX] = 0;
+    Env.RunGuest(Code, reinterpret_cast<uint64_t>(Base));
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RBX] == Val);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RDX] == Val);
+#endif
+  }
+
+  SECTION("Cross-block constant forwarding handles full, zero-extended, and sign-extended reloads") {
+    // mov qword [rdi+0x20], 42; mov qword [rdi+0x28], -5; test rcx, rcx; jz .done
+    // mov rax, [rdi+0x20]; movzx r8d, byte [rdi+0x28]; movsx r9, byte [rdi+0x28]; .done: ret
+    const fextl::vector<uint8_t> Code {
+      0x48, 0xC7, 0x47, 0x20, 0x2A, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x47, 0x28, 0xFB, 0xFF, 0xFF, 0xFF, 0x48, 0x85,
+      0xC9, 0x74, 0x0E, 0x48, 0x8B, 0x47, 0x20, 0x44, 0x0F, 0xB6, 0x47, 0x28, 0x4C, 0x0F, 0xBE, 0x4F, 0x28, 0xC3,
+    };
+
+    MemFwdEnv Env;
+    CHECK(Env.CompileAndInspect(Code, FEXCore::X86State::REG_RDI).BaseLoads == 0);
+
+#ifdef VIXL_SIMULATOR
+    auto* Frame = Env.Thread->CurrentFrame;
+    Frame->State.gregs[FEXCore::X86State::REG_RCX] = 1;
+    Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_R8] = ~0ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_R9] = 0;
+    Env.RunGuest(Code, reinterpret_cast<uint64_t>(Env.DataMid()));
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == 42ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R8] == 0xFBULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R9] == 0xFFFF'FFFF'FFFF'FFFBULL);
+#endif
+  }
+
+  SECTION("Cross-block stack-frame rebasing across sub rsp and push eliminates successor stack loads") {
+    // mov [rsp+0x10], r14; sub rsp, 0x20; push r15; test rcx, rcx; jz .skip
+    // mov rax, [rsp+0x38]; mov rbx, [rsp]; .skip: add rsp, 0x28; ret
+    const fextl::vector<uint8_t> Code {
+      0x4C, 0x89, 0x74, 0x24, 0x10, 0x48, 0x83, 0xEC, 0x20, 0x41, 0x57, 0x48, 0x85, 0xC9, 0x74,
+      0x09, 0x48, 0x8B, 0x44, 0x24, 0x38, 0x48, 0x8B, 0x1C, 0x24, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+    };
+
+    MemFwdEnv Env;
+    // Only the ret pop load remains on RSP.
+    CHECK(Env.CompileAndInspect(Code, FEXCore::X86State::REG_RSP).BaseLoads == 1);
+
+#ifdef VIXL_SIMULATOR
+    auto* Frame = Env.Thread->CurrentFrame;
+    Frame->State.gregs[FEXCore::X86State::REG_R14] = 0xAAAA'1111'2222'3333ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_R15] = 0xBBBB'4444'5555'6666ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_RCX] = 1;
+    Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_RBX] = 0;
+    Env.RunGuest(Code, reinterpret_cast<uint64_t>(Env.DataMid()));
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == 0xAAAA'1111'2222'3333ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RBX] == 0xBBBB'4444'5555'6666ULL);
+#endif
+  }
+
+  SECTION("Cross-block partial-width forwarding (32/16/8-bit, movzx, movsx) preserves exact upper bits") {
+    // mov [rdi+0x20], r14; test rcx, rcx; jz .done
+    // mov eax, [rdi+0x20]; movzx ebx, word [rdi+0x20]; movsx rdx, word [rdi+0x20]; movzx r8d, byte [rdi+0x23]; .done: ret
+    const fextl::vector<uint8_t> Code {
+      0x4C, 0x89, 0x77, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x11, 0x8B, 0x47, 0x20, 0x0F, 0xB7,
+      0x5F, 0x20, 0x48, 0x0F, 0xBF, 0x57, 0x20, 0x44, 0x0F, 0xB6, 0x47, 0x23, 0xC3,
+    };
+
+    MemFwdEnv Env;
+    CHECK(Env.CompileAndInspect(Code, FEXCore::X86State::REG_RDI).BaseLoads == 0);
+
+#ifdef VIXL_SIMULATOR
+    auto* Frame = Env.Thread->CurrentFrame;
+    Frame->State.gregs[FEXCore::X86State::REG_R14] = 0x1122'3344'5566'8799ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_RCX] = 1;
+    Frame->State.gregs[FEXCore::X86State::REG_RAX] = ~0ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_RBX] = ~0ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_RDX] = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_R8] = ~0ULL;
+    Env.RunGuest(Code, reinterpret_cast<uint64_t>(Env.DataMid()));
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == 0x0000'0000'5566'8799ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RBX] == 0x0000'0000'0000'8799ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_RDX] == 0xFFFF'FFFF'FFFF'8799ULL);
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R8] == 0x0000'0000'0000'0055ULL);
+#endif
+  }
+
+  SECTION("Cross-block FPR scalar forwarding preserves dirty upper-lane semantics under AFP and non-AFP") {
+    // movss [rdi+0x20], xmm0; movsd [rdi+0x30], xmm0; test rcx, rcx; jz .done
+    // addss xmm3, [rdi+0x20]; movsd xmm2, [rdi+0x30]; movss xmm4, [rdi+0x20]; .done: ret
+    const fextl::vector<uint8_t> Code {
+      0xF3, 0x0F, 0x11, 0x47, 0x20, 0xF2, 0x0F, 0x11, 0x47, 0x30, 0x48, 0x85, 0xC9, 0x74, 0x0F, 0xF3,
+      0x0F, 0x58, 0x5F, 0x20, 0xF2, 0x0F, 0x10, 0x57, 0x30, 0xF3, 0x0F, 0x10, 0x67, 0x20, 0xC3,
+    };
+
+    for (bool EnableAFP : {false, true}) {
+      CAPTURE(EnableAFP);
+      MemFwdEnv Env(/*Is64BitMode=*/true, EnableAFP);
+      // addss and movsd forward; only movss xmm4, [rdi+0x20] stays a load.
+      CHECK(Env.CompileAndInspect(Code, FEXCore::X86State::REG_RDI).BaseLoads == 1);
+
+#ifdef VIXL_SIMULATOR
+      // VIXL simulator does not emulate ARMv8.7 FEAT_AFP (FPCR.NEP=1) scalar upper-lane merging,
+      // so verify full VIXL execution semantics on the non-AFP path while CompileAndInspect covers both.
+      if (!EnableAFP) {
+        auto* Frame = Env.Thread->CurrentFrame;
+        constexpr uint64_t Xmm0Lo = 0xDEAD'BEEF'3FC0'0000ULL;
+        constexpr uint64_t Xmm0Hi = 0xCAFE'BABE'1234'5678ULL;
+        constexpr uint64_t Xmm3Lo = 0x1111'2222'4000'0000ULL;
+        constexpr uint64_t Xmm3Hi = 0x3333'4444'5555'6666ULL;
+        Frame->State.gregs[FEXCore::X86State::REG_RCX] = 1;
+        Frame->State.xmm.sse.data[0][0] = Xmm0Lo;
+        Frame->State.xmm.sse.data[0][1] = Xmm0Hi;
+        Frame->State.xmm.sse.data[2][0] = ~0ULL;
+        Frame->State.xmm.sse.data[2][1] = ~0ULL;
+        Frame->State.xmm.sse.data[3][0] = Xmm3Lo;
+        Frame->State.xmm.sse.data[3][1] = Xmm3Hi;
+        Frame->State.xmm.sse.data[4][0] = ~0ULL;
+        Frame->State.xmm.sse.data[4][1] = ~0ULL;
+
+        Env.RunGuest(Code, reinterpret_cast<uint64_t>(Env.DataMid()));
+        CHECK(Frame->State.xmm.sse.data[2][0] == Xmm0Lo);
+        CHECK(Frame->State.xmm.sse.data[2][1] == 0ULL);
+        CHECK(Frame->State.xmm.sse.data[3][0] == 0x1111'2222'4060'0000ULL);
+        CHECK(Frame->State.xmm.sse.data[3][1] == Xmm3Hi);
+        CHECK(Frame->State.xmm.sse.data[4][0] == 0x0000'0000'3FC0'0000ULL);
+        CHECK(Frame->State.xmm.sse.data[4][1] == 0ULL);
+      }
+#endif
+    }
+  }
+}
+
+TEST_CASE("LocalMemoryForwarding - Cross-block diamond merge and loop back-edge safety") {
+  SECTION("Benign acyclic diamond merge forwards cleanly in merge block") {
+    const fextl::vector<uint8_t> Code {
+      0x4C, 0x89, 0x77, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x0A, 0x48, 0xC7, 0x47, 0x40, 0x01,
+      0x00, 0x00, 0x00, 0xEB, 0x04, 0x49, 0x83, 0xC0, 0x01, 0x48, 0x8B, 0x47, 0x20, 0xC3,
+    };
+
+    MemFwdEnv Env;
+    CHECK(Env.CompileAndInspect(Code, FEXCore::X86State::REG_RDI).BaseLoads == 0);
+
+#ifdef VIXL_SIMULATOR
+    auto* Frame = Env.Thread->CurrentFrame;
+    for (uint64_t Cond : {0ULL, 1ULL}) {
+      Frame->State.gregs[FEXCore::X86State::REG_R14] = 0x7777'8888'9999'AAAAULL;
+      Frame->State.gregs[FEXCore::X86State::REG_RCX] = Cond;
+      Frame->State.gregs[FEXCore::X86State::REG_RAX] = 0;
+      Env.RunGuest(Code, reinterpret_cast<uint64_t>(Env.DataMid()));
+      CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == 0x7777'8888'9999'AAAAULL);
+    }
+#endif
+  }
+
+  SECTION("Diamond merge drops forwarding on aliasing store, seqlock load, SRA overwrite, or fence") {
+    const fextl::vector<uint8_t> AliasCode {
+      0x4C, 0x89, 0x77, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x06, 0x49, 0x83, 0xC0,
+      0x01, 0xEB, 0x04, 0x4C, 0x89, 0x7E, 0x20, 0x48, 0x8B, 0x47, 0x20, 0xC3,
+    };
+    const fextl::vector<uint8_t> SeqlockCode {
+      0x4C, 0x89, 0x77, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x06, 0x49, 0x83, 0xC0,
+      0x01, 0xEB, 0x04, 0x4C, 0x8B, 0x4F, 0x30, 0x48, 0x8B, 0x47, 0x20, 0xC3,
+    };
+    const fextl::vector<uint8_t> SRAClobberCode {
+      0x4C, 0x89, 0x77, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x06, 0x49, 0x83, 0xC0,
+      0x01, 0xEB, 0x03, 0x4D, 0x89, 0xFE, 0x48, 0x8B, 0x47, 0x20, 0xC3,
+    };
+    const fextl::vector<uint8_t> FenceCode {
+      0x4C, 0x89, 0x77, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x06, 0x49, 0x83, 0xC0,
+      0x01, 0xEB, 0x03, 0x0F, 0xAE, 0xE8, 0x48, 0x8B, 0x47, 0x20, 0xC3,
+    };
+
+    MemFwdEnv Env;
+    CHECK(Env.CompileAndInspect(AliasCode, FEXCore::X86State::REG_RDI).BaseLoads == 1);
+    CHECK(Env.CompileAndInspect(SeqlockCode, FEXCore::X86State::REG_RDI).BaseLoads == 2);
+    CHECK(Env.CompileAndInspect(SRAClobberCode, FEXCore::X86State::REG_RDI).BaseLoads == 1);
+    CHECK(Env.CompileAndInspect(FenceCode, FEXCore::X86State::REG_RDI).BaseLoads == 1);
+
+#ifdef VIXL_SIMULATOR
+    {
+      MemFwdEnv AliasEnv;
+      uint8_t* Base = AliasEnv.DataMid();
+      auto* Frame = AliasEnv.Thread->CurrentFrame;
+      // Aliasing arm (rcx == 0) with rsi == rdi must read r15, not stale r14.
+      Frame->State.gregs[FEXCore::X86State::REG_R14] = 0x1111'1111ULL;
+      Frame->State.gregs[FEXCore::X86State::REG_R15] = 0x2222'2222ULL;
+      Frame->State.gregs[FEXCore::X86State::REG_RSI] = reinterpret_cast<uint64_t>(Base);
+      Frame->State.gregs[FEXCore::X86State::REG_RCX] = 0;
+      AliasEnv.RunGuest(AliasCode, reinterpret_cast<uint64_t>(Base));
+      CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == 0x2222'2222ULL);
+    }
+
+    {
+      MemFwdEnv SraEnv;
+      uint8_t* Base = SraEnv.DataMid();
+      auto* Frame = SraEnv.Thread->CurrentFrame;
+      // SRA-overwrite arm (rcx == 0) modifies r14 to r15, but memory still holds original r14.
+      Frame->State.gregs[FEXCore::X86State::REG_R14] = 0x3333'3333ULL;
+      Frame->State.gregs[FEXCore::X86State::REG_R15] = 0x4444'4444ULL;
+      Frame->State.gregs[FEXCore::X86State::REG_RCX] = 0;
+      SraEnv.RunGuest(SRAClobberCode, reinterpret_cast<uint64_t>(Base));
+      CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == 0x3333'3333ULL);
+    }
+#endif
+  }
+
+  SECTION("Preheader store never forwards into loop header across back-edge") {
+    // mov [rdi+0x20], r14
+    // .loop: mov rax, [rdi+0x20]; add r8, rax; mov [rsi+0x20], r15; dec rcx; jnz .loop; ret
+    const fextl::vector<uint8_t> LoopCode {
+      0x4C, 0x89, 0x77, 0x20, 0x48, 0x8B, 0x47, 0x20, 0x49, 0x01, 0xC0, 0x4C, 0x89, 0x7E, 0x20, 0x48, 0xFF, 0xC9, 0x75, 0xF0, 0xC3,
+    };
+
+    MemFwdEnv Env;
+    // LoopUnroll may duplicate the loop body, but every iteration must retain its load from [rdi+0x20].
+    CHECK(Env.CompileAndInspect(LoopCode, FEXCore::X86State::REG_RDI).BaseLoads >= 1);
+
+#ifdef VIXL_SIMULATOR
+    uint8_t* Base = Env.DataMid();
+    auto* Frame = Env.Thread->CurrentFrame;
+    Frame->State.gregs[FEXCore::X86State::REG_R14] = 10;
+    Frame->State.gregs[FEXCore::X86State::REG_R15] = 100;
+    Frame->State.gregs[FEXCore::X86State::REG_R8] = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_RCX] = 3;
+    Frame->State.gregs[FEXCore::X86State::REG_RSI] = reinterpret_cast<uint64_t>(Base);
+    Env.RunGuest(LoopCode, reinterpret_cast<uint64_t>(Base));
+    // Iteration 1 reads 10, iterations 2 and 3 read 100 written via aliasing rsi.
+    CHECK(Frame->State.gregs[FEXCore::X86State::REG_R8] == 210ULL);
+#endif
+  }
+}

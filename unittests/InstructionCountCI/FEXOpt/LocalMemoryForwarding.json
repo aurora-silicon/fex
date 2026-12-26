@@ -14,9 +14,9 @@
     ]
   },
   "Comment": [
-    "Verify LocalMemoryForwarding eliminates intra-block redundant loads and",
-    "forwards store-to-load values while strictly honoring x86-TSO ordering,",
-    "aliasing, and partial-width/upper-lane semantics."
+    "Verify LocalMemoryForwarding eliminates intra- and cross-block redundant loads",
+    "and forwards store-to-load/constant values while strictly honoring x86-TSO",
+    "ordering, aliasing, and partial-width/upper-lane semantics."
   ],
   "Instructions": {
     "64-bit GPR store-to-load forward": {
@@ -166,6 +166,148 @@
         "str x4, [x11, #32]",
         "dmb ish",
         "ldr x6, [x11, #32]"
+      ]
+    },
+    "cross-block GPR store-to-load forward across CondJump": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov [rdi + 0x20], r14",
+        "test rcx, rcx",
+        "jz .done",
+        "mov rax, [rdi + 0x20]",
+        ".done:",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "str x19, [x11, #32]",
+        "subs x26, x7, #0x0 (0)",
+        "b.eq #+0x8",
+        "mov x4, x19",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "cross-block RLE after null-check branch": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov rbx, [rdi + 0x20]",
+        "test rbx, rbx",
+        "jz .done",
+        "mov rdx, [rdi + 0x20]",
+        ".done:",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr x6, [x11, #32]",
+        "subs x26, x6, #0x0 (0)",
+        "b.eq #+0x8",
+        "mov x5, x6",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "cross-block constant forwarding": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov qword [rdi + 0x20], 42",
+        "test rcx, rcx",
+        "jz .done",
+        "mov rax, [rdi + 0x20]",
+        ".done:",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x2a",
+        "str x20, [x11, #32]",
+        "subs x26, x7, #0x0 (0)",
+        "b.eq #+0x8",
+        "mov w4, #0x2a",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "cross-block stack-frame rebasing across sub rsp": {
+      "x86InstructionCount": 7,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "mov [rsp + 0x10], r14",
+        "sub rsp, 0x20",
+        "test rcx, rcx",
+        "jz .skip",
+        "mov rax, [rsp + 0x30]",
+        ".skip:",
+        "add rsp, 0x20",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "str x19, [x8, #16]",
+        "sub x8, x8, #0x20 (32)",
+        "cbz x7, #+0x8",
+        "mov x4, x19",
+        "adds x26, x8, #0x20 (32)",
+        "mov x27, x8",
+        "mov x8, x26",
+        "ldr x20, [x8], #8",
+        "cfinv"
+      ]
+    },
+    "cross-block diamond merge forwards when unperturbed": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "mov [rdi + 0x20], r14",
+        "test rcx, rcx",
+        "jz .c",
+        "mov qword [rdi + 0x40], 1",
+        "jmp .d",
+        ".c:",
+        "add r8, 1",
+        ".d:",
+        "mov rax, [rdi + 0x20]",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "str x19, [x11, #32]",
+        "subs x26, x7, #0x0 (0)",
+        "b.eq #+0x10",
+        "mov w20, #0x1",
+        "str x20, [x11, #64]",
+        "b #+0x14",
+        "adds x26, x12, #0x1 (1)",
+        "cfinv",
+        "mov x27, x12",
+        "mov x12, x26",
+        "mov x4, x19",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "cross-block diamond merge blocks forwarding on aliasing store": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 11,
+      "x86Insts": [
+        "mov [rdi + 0x20], r14",
+        "test rcx, rcx",
+        "jz .c",
+        "add r8, 1",
+        "jmp .d",
+        ".c:",
+        "mov [rsi + 0x20], r15",
+        ".d:",
+        "mov rax, [rdi + 0x20]",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "str x19, [x11, #32]",
+        "subs x26, x7, #0x0 (0)",
+        "b.eq #+0x18",
+        "adds x26, x12, #0x1 (1)",
+        "mov x27, x12",
+        "mov x12, x26",
+        "cfinv",
+        "b #+0x8",
+        "str x29, [x10, #32]",
+        "ldr x4, [x11, #32]",
+        "ldr x20, [x8], #8"
       ]
     }
   }

@@ -455,40 +455,93 @@ TEST_CASE("LocalMemoryForwarding - TSO ordering, aliasing, and context safety in
     CHECK(ResFormCtx.Count(OP_LOADMEM) == 1);
   }
 
-  SECTION("Cross-block store never forwards across basic blocks") {
-    FEXCore::Utils::PooledAllocatorMalloc Allocator;
-    IREmitter IREmit(Allocator, false);
-    IREmit.ReownOrClaimBuffer();
+  SECTION("Cross-block forwarding rejects dynamic non-SRA SSA values and forwards live SRA values") {
+    {
+      // Dynamic non-SRA value (not in any live SRA register) must never create cross-block SSA uses.
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
 
-    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
-    auto Block0 = IREmit.CreateCodeNode();
-    Header.first->Blocks = IREmit.WrapNode(Block0);
-    IREmit.SetCurrentCodeBlock(Block0);
-    auto Block1 = IREmit.CreateNewCodeBlockAtEnd();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
+      auto Block0 = IREmit.CreateCodeNode();
+      Header.first->Blocks = IREmit.WrapNode(Block0);
+      IREmit.SetCurrentCodeBlock(Block0);
+      auto Block1 = IREmit.CreateNewCodeBlockAtEnd();
 
-    IREmit.SetCurrentCodeBlock(Block0);
-    Ref Base0 = LoadGPR(IREmit, 4);
-    Ref Val0 = LoadGPR(IREmit, 0);
-    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, Val0, Base0, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
-    IREmit._Jump(Block1);
+      IREmit.SetCurrentCodeBlock(Block0);
+      Ref Base0 = LoadGPR(IREmit, 4);
+      Ref DynVal0 = IREmit._Add(OpSize::i64Bit, LoadGPR(IREmit, 0), IREmit._Constant(7));
+      IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, DynVal0, Base0, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      IREmit._Jump(Block1);
 
-    IREmit.SetCurrentCodeBlock(Block1);
-    Ref Base1 = LoadGPR(IREmit, 4);
-    Ref Reload1 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base1, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
-    StoreGPR(IREmit, 1, Reload1);
-    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+      IREmit.SetCurrentCodeBlock(Block1);
+      Ref Base1 = LoadGPR(IREmit, 4);
+      Ref Reload1 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base1, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      StoreGPR(IREmit, 1, Reload1);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
 
-    CreateLocalMemoryForwardingPass(false, false)->Run(&IREmit);
-    Validation::CreateIRValidation()->Run(&IREmit);
+      CreateLocalMemoryForwardingPass(false, false)->Run(&IREmit);
+      Validation::CreateIRValidation()->Run(&IREmit);
 
-    size_t Block1Loads = 0;
-    auto IR = IREmit.ViewIR();
-    for (auto [CodeNode, IROp] : IR.GetCode(Block1)) {
-      if (IROp->Op == OP_LOADMEM) {
-        ++Block1Loads;
+      size_t Block1Loads = 0;
+      auto IR = IREmit.ViewIR();
+      for (auto [CodeNode, IROp] : IR.GetCode(Block1)) {
+        if (IROp->Op == OP_LOADMEM) {
+          ++Block1Loads;
+        }
       }
+      CHECK(Block1Loads == 1);
     }
-    CHECK(Block1Loads == 1);
+
+    {
+      // Live SRA-backed value forwards across single-predecessor Jump via local LoadRegister.
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
+      auto Block0 = IREmit.CreateCodeNode();
+      Header.first->Blocks = IREmit.WrapNode(Block0);
+      IREmit.SetCurrentCodeBlock(Block0);
+      auto Block1 = IREmit.CreateNewCodeBlockAtEnd();
+
+      IREmit.SetCurrentCodeBlock(Block0);
+      Ref Base0 = LoadGPR(IREmit, 4);
+      Ref Val0 = LoadGPR(IREmit, 0);
+      IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, Val0, Base0, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      IREmit._Jump(Block1);
+
+      IREmit.SetCurrentCodeBlock(Block1);
+      Ref Base1 = LoadGPR(IREmit, 4);
+      Ref Reload1 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base1, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      StoreGPR(IREmit, 1, Reload1);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      CreateLocalMemoryForwardingPass(false, false)->Run(&IREmit);
+      Validation::CreateIRValidation()->Run(&IREmit);
+
+      size_t Block1Loads = 0;
+      auto IR = IREmit.ViewIR();
+      for (auto [CodeNode, IROp] : IR.GetCode(Block1)) {
+        if (IROp->Op == OP_LOADMEM) {
+          ++Block1Loads;
+        }
+      }
+      CHECK(Block1Loads == 0);
+
+      auto RAPassPtr = CreateRegisterAllocationPass(nullptr);
+      auto* RAPass = static_cast<RegisterAllocationPass*>(RAPassPtr.get());
+      RAPass->AddRegisters(RegClass::GPR, 6);
+      RAPass->AddRegisters(RegClass::GPRFixed, 16);
+      RAPass->AddRegisters(RegClass::FPR, 14);
+      RAPass->AddRegisters(RegClass::FPRFixed, 16);
+      RAPass->SetNumPairRegs(0);
+      RAPass->Run(&IREmit);
+      Validation::CreateIRValidation()->Run(&IREmit);
+      CHECK(IREmit.ViewIR().GetHeader()->SpillSlots == 0);
+    }
   }
 }
 
@@ -618,5 +671,543 @@ TEST_CASE("LocalMemoryForwarding - Updates DFE partial-register candidate flags 
     CHECK(HasHeaderCand);
     CHECK((BlockFlags & 0x01U) != 0U);
     CHECK(std::count(Ops.begin(), Ops.end(), OP_LOADMEMPAIR) == 0);
+  }
+}
+
+namespace {
+size_t CountOpInBlock(const IRListView& IR, Ref Block, IROps TargetOp) {
+  size_t Count = 0;
+  for (auto [CodeNode, IROp] : IR.GetCode(Block)) {
+    if (IROp->Op == TargetOp) {
+      ++Count;
+    }
+  }
+  return Count;
+}
+
+uint32_t RunForwardingAndRA(IREmitter& IREmit, bool SupportsSVE256 = false, bool SupportsAFP = false) {
+  CreateLocalMemoryForwardingPass(SupportsSVE256, SupportsAFP)->Run(&IREmit);
+  Validation::CreateIRValidation()->Run(&IREmit);
+
+  auto RAPassPtr = CreateRegisterAllocationPass(nullptr);
+  auto* RAPass = static_cast<RegisterAllocationPass*>(RAPassPtr.get());
+  RAPass->AddRegisters(RegClass::GPR, 6);
+  RAPass->AddRegisters(RegClass::GPRFixed, 16);
+  RAPass->AddRegisters(RegClass::FPR, 14);
+  RAPass->AddRegisters(RegClass::FPRFixed, 16);
+  RAPass->SetNumPairRegs(0);
+  RAPass->Run(&IREmit);
+  Validation::CreateIRValidation()->Run(&IREmit);
+  return IREmit.ViewIR().GetHeader()->SpillSlots;
+}
+} // namespace
+
+TEST_CASE("LocalMemoryForwarding - Intra-block SRA fallback under high dynamic register pressure") {
+  auto BuildSRAFallbackBlock = [](IREmitter& IREmit) {
+    Ref Base = LoadGPR(IREmit, 4);
+    // Produce a dynamic GPR value, flush it to SRA GPR 14, and store it to [Base + 0x0].
+    Ref StoredVal = IREmit._Add(OpSize::i64Bit, LoadGPR(IREmit, 0), IREmit._Constant(0x123456789ULL));
+    StoreGPR(IREmit, 14, StoredVal);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, StoredVal, Base, IREmit._InlineConstant(0), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+
+    // Saturate ARM64 x64 dynamic GPR pool (6 live dynamic GPRs).
+    std::array<Ref, 6> Live {};
+    for (size_t i = 0; i < Live.size(); ++i) {
+      Live[i] = IREmit._LoadContext(OpSize::i64Bit, RegClass::GPR, static_cast<uint32_t>(0x100 + i * 8));
+    }
+    Ref Acc = Live[0];
+    for (size_t i = 1; i < Live.size(); ++i) {
+      Acc = IREmit._Xor(OpSize::i64Bit, Acc, Live[i]);
+    }
+    StoreGPR(IREmit, 1, Acc);
+
+    // Reload [Base + 0x0]: forwards via live SRA GPR 14 with zero dynamic register pressure and zero spills.
+    Ref Reload = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base, IREmit._InlineConstant(0), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 2, Reload);
+  };
+
+  const auto Res = RunPassSingleBlock(BuildSRAFallbackBlock, false, false, /*RunRA=*/true, /*DynamicGPRs=*/6, /*DynamicFPRs=*/14);
+  CHECK(Res.Count(OP_LOADMEM) == 0);
+  CHECK(Res.SpillSlots == 0);
+}
+
+TEST_CASE("LocalMemoryForwarding - Cross-block single-predecessor forwarding (STLF, RLE, constants, rebasing)") {
+  SECTION("GPR and FPR STLF and RLE forward across CondJump to both successors") {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 3, 0, 0);
+    auto Block0 = IREmit.CreateCodeNode();
+    Header.first->Blocks = IREmit.WrapNode(Block0);
+    IREmit.SetCurrentCodeBlock(Block0);
+    auto BlockTrue = IREmit.CreateNewCodeBlockAtEnd();
+    auto BlockFalse = IREmit.CreateNewCodeBlockAtEnd();
+
+    // Block0: store GPR 14, store FPR 6, load+store-register RLE into GPR 3, then CondJump.
+    IREmit.SetCurrentCodeBlock(Block0);
+    Ref Base0 = LoadGPR(IREmit, 4);
+    Ref Val0 = LoadGPR(IREmit, 14);
+    Ref Vec0 = LoadFPR(IREmit, 6);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, Val0, Base0, IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    IREmit._StoreMem(RegClass::FPR, OpSize::i128Bit, Vec0, Base0, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref LoadedRle =
+      IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 7), IREmit._InlineConstant(0x08), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 3, LoadedRle);
+    IREmit._CondJump(LoadedRle, IREmit._Constant(0), BlockTrue, BlockFalse, CondClass::NEQ, OpSize::i64Bit);
+
+    // BlockTrue: reload RLE slot ([RDI+0x08]).
+    IREmit.SetCurrentCodeBlock(BlockTrue);
+    Ref ReloadTrue =
+      IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 7), IREmit._InlineConstant(0x08), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 0, ReloadTrue);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    // BlockFalse: reload RLE slot ([RDI+0x08]).
+    IREmit.SetCurrentCodeBlock(BlockFalse);
+    Ref ReloadFalse =
+      IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 7), IREmit._InlineConstant(0x08), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 1, ReloadFalse);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    // Note: LoadedRle in Block0 cleared prior stores under x86-TSO, so RLE entry survives into both successors.
+    const uint32_t Spills = RunForwardingAndRA(IREmit);
+    CHECK(Spills == 0);
+    auto IR = IREmit.ViewIR();
+    CHECK(CountOpInBlock(IR, Block0, OP_LOADMEM) == 1);
+    CHECK(CountOpInBlock(IR, BlockTrue, OP_LOADMEM) == 0);
+    CHECK(CountOpInBlock(IR, BlockFalse, OP_LOADMEM) == 0);
+  }
+
+  SECTION("Cross-block constant forwarding forwards single-insn constants and skips multi-insn constants") {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
+    auto Block0 = IREmit.CreateCodeNode();
+    Header.first->Blocks = IREmit.WrapNode(Block0);
+    IREmit.SetCurrentCodeBlock(Block0);
+    auto Block1 = IREmit.CreateNewCodeBlockAtEnd();
+
+    IREmit.SetCurrentCodeBlock(Block0);
+    Ref Base0 = LoadGPR(IREmit, 4);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, IREmit._Constant(42), Base0, IREmit._InlineConstant(0x10), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, IREmit._Constant(0x123456789ABCDEF0ULL), Base0, IREmit._InlineConstant(0x20),
+                     OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    IREmit._Jump(Block1);
+
+    IREmit.SetCurrentCodeBlock(Block1);
+    Ref Base1 = LoadGPR(IREmit, 4);
+    Ref ReloadSmall = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base1, IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref ReloadNarrow = IREmit._LoadMem(RegClass::GPR, OpSize::i16Bit, Base1, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref ReloadWide = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Base1, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 0, ReloadSmall);
+    StoreGPR(IREmit, 1, ReloadNarrow);
+    StoreGPR(IREmit, 2, ReloadWide);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    const uint32_t Spills = RunForwardingAndRA(IREmit);
+    CHECK(Spills == 0);
+    auto IR = IREmit.ViewIR();
+    // 42 and narrow 0xDEF0 both forward as single-insn constants; wide 0x123456789ABCDEF0 stays a load.
+    CHECK(CountOpInBlock(IR, Block1, OP_LOADMEM) == 1);
+  }
+
+  SECTION("Base rebasing across sub rsp, push, and flushed SSA pointer across blocks") {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
+    auto Block0 = IREmit.CreateCodeNode();
+    Header.first->Blocks = IREmit.WrapNode(Block0);
+    IREmit.SetCurrentCodeBlock(Block0);
+    auto Block1 = IREmit.CreateNewCodeBlockAtEnd();
+
+    IREmit.SetCurrentCodeBlock(Block0);
+    Ref Rsp0 = LoadGPR(IREmit, 4);
+    Ref Val0 = LoadGPR(IREmit, 14);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, Val0, Rsp0, IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    // sub rsp, 0x20 -> entry [orig_rsp+0x10] rebases to [new_rsp+0x30].
+    Ref RspSub = IREmit._Sub(OpSize::i64Bit, Rsp0, IREmit._Constant(0x20));
+    StoreGPR(IREmit, 4, RspSub);
+    // push r15 -> stores at [new_rsp-8], updates rsp to new_rsp-8, rebases [orig_rsp+0x10] to [exit_rsp+0x38] and pushed r15 to [exit_rsp+0].
+    Ref RspPush = IREmit._Push(OpSize::i64Bit, OpSize::i64Bit, LoadGPR(IREmit, 15), RspSub);
+    StoreGPR(IREmit, 4, RspPush);
+    IREmit._Jump(Block1);
+
+    IREmit.SetCurrentCodeBlock(Block1);
+    Ref Rsp1 = LoadGPR(IREmit, 4);
+    Ref ReloadOrig = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Rsp1, IREmit._InlineConstant(0x38), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref ReloadPushed = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Rsp1, IREmit._InlineConstant(0x00), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 0, ReloadOrig);
+    StoreGPR(IREmit, 1, ReloadPushed);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    const uint32_t Spills = RunForwardingAndRA(IREmit);
+    CHECK(Spills == 0);
+    CHECK(CountOpInBlock(IREmit.ViewIR(), Block1, OP_LOADMEM) == 0);
+  }
+}
+
+TEST_CASE("LocalMemoryForwarding - Acyclic diamond merges and x86-TSO invalidation") {
+  enum class MergePerturbation {
+    None,
+    AliasingStore,
+    InterveningLoad,
+    OverwriteSRA,
+    Fence,
+  };
+
+  for (auto Kind : {MergePerturbation::None, MergePerturbation::AliasingStore, MergePerturbation::InterveningLoad,
+                    MergePerturbation::OverwriteSRA, MergePerturbation::Fence}) {
+    CAPTURE(static_cast<int>(Kind));
+
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 4, 0, 0);
+    auto BlockA = IREmit.CreateCodeNode();
+    Header.first->Blocks = IREmit.WrapNode(BlockA);
+    IREmit.SetCurrentCodeBlock(BlockA);
+    auto BlockB = IREmit.CreateNewCodeBlockAtEnd();
+    auto BlockC = IREmit.CreateNewCodeBlockAtEnd();
+    auto BlockD = IREmit.CreateNewCodeBlockAtEnd();
+
+    // BlockA: store R14 to [RSP+0x20], CondJump(B, C).
+    IREmit.SetCurrentCodeBlock(BlockA);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 14), LoadGPR(IREmit, 4), IREmit._InlineConstant(0x20), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    IREmit._CondJump(LoadGPR(IREmit, 2), IREmit._Constant(0), BlockB, BlockC, CondClass::NEQ, OpSize::i64Bit);
+
+    // BlockB: benign work (disjoint store to [RSP+0x40]).
+    IREmit.SetCurrentCodeBlock(BlockB);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, IREmit._Constant(1), LoadGPR(IREmit, 4), IREmit._InlineConstant(0x40), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    IREmit._Jump(BlockD);
+
+    // BlockC: apply perturbation on one arm of the diamond.
+    IREmit.SetCurrentCodeBlock(BlockC);
+    switch (Kind) {
+    case MergePerturbation::None: StoreGPR(IREmit, 3, IREmit._Add(OpSize::i64Bit, LoadGPR(IREmit, 3), IREmit._Constant(1))); break;
+    case MergePerturbation::AliasingStore:
+      IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 5), LoadGPR(IREmit, 6), IREmit._InlineConstant(0x20), OpSize::i8Bit,
+                       MemOffsetType::SXTX, 1);
+      break;
+    case MergePerturbation::InterveningLoad:
+      StoreGPR(IREmit, 3,
+               IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 4), IREmit._InlineConstant(0x30), OpSize::i8Bit,
+                               MemOffsetType::SXTX, 1));
+      break;
+    case MergePerturbation::OverwriteSRA: StoreGPR(IREmit, 14, IREmit._Constant(99)); break;
+    case MergePerturbation::Fence: IREmit._Fence(FenceType::Load); break;
+    }
+    IREmit._Jump(BlockD);
+
+    // BlockD: merge block reloads [RSP+0x20].
+    IREmit.SetCurrentCodeBlock(BlockD);
+    Ref ReloadD =
+      IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 4), IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 0, ReloadD);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    const uint32_t Spills = RunForwardingAndRA(IREmit);
+    CHECK(Spills == 0);
+    const size_t ExpectedDLoads = (Kind == MergePerturbation::None) ? 0U : 1U;
+    CHECK(CountOpInBlock(IREmit.ViewIR(), BlockD, OP_LOADMEM) == ExpectedDLoads);
+  }
+}
+
+TEST_CASE("LocalMemoryForwarding - Loops, SwitchJump, CallReturnBlock, and EntryPoint safety") {
+  SECTION("Loop header never inherits preheader cache, while loop body forwards from header") {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 4, 0, 0);
+    auto Preheader = IREmit.CreateCodeNode();
+    Header.first->Blocks = IREmit.WrapNode(Preheader);
+    IREmit.SetCurrentCodeBlock(Preheader);
+    auto LoopHeader = IREmit.CreateNewCodeBlockAtEnd();
+    auto LoopBody = IREmit.CreateNewCodeBlockAtEnd();
+    auto ExitBlock = IREmit.CreateNewCodeBlockAtEnd();
+
+    // Preheader stores [RSP+0x10] = R14 and jumps to LoopHeader.
+    IREmit.SetCurrentCodeBlock(Preheader);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 14), LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    IREmit._Jump(LoopHeader);
+
+    // LoopHeader reloads [RSP+0x10] (must NOT forward from Preheader!), stores [RSP+0x20] = R15, branches to LoopBody or ExitBlock.
+    IREmit.SetCurrentCodeBlock(LoopHeader);
+    Ref HeaderLoad =
+      IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 0, HeaderLoad);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 15), LoadGPR(IREmit, 4), IREmit._InlineConstant(0x20), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    IREmit._CondJump(HeaderLoad, IREmit._Constant(0), LoopBody, ExitBlock, CondClass::NEQ, OpSize::i64Bit);
+
+    // LoopBody (sole pred = LoopHeader) reloads [RSP+0x20] (CAN forward!) and writes unknown alias [RSI+0x10], then back-edges to LoopHeader.
+    IREmit.SetCurrentCodeBlock(LoopBody);
+    Ref BodyLoad =
+      IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 4), IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 1, BodyLoad);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 1), LoadGPR(IREmit, 6), IREmit._InlineConstant(0x10), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    IREmit._Jump(LoopHeader);
+
+    IREmit.SetCurrentCodeBlock(ExitBlock);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    const uint32_t Spills = RunForwardingAndRA(IREmit);
+    CHECK(Spills == 0);
+    auto IR = IREmit.ViewIR();
+    CHECK(CountOpInBlock(IR, LoopHeader, OP_LOADMEM) == 1);
+    CHECK(CountOpInBlock(IR, LoopBody, OP_LOADMEM) == 0);
+  }
+
+  SECTION("SwitchJump targets account for all switch and non-switch predecessors") {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 4, 0, 0);
+    auto SwitchBlock = IREmit.CreateCodeNode();
+    Header.first->Blocks = IREmit.WrapNode(SwitchBlock);
+    IREmit.SetCurrentCodeBlock(SwitchBlock);
+    auto Case0 = IREmit.CreateNewCodeBlockAtEnd();
+    auto Case1 = IREmit.CreateNewCodeBlockAtEnd();
+    auto Fallback = IREmit.CreateNewCodeBlockAtEnd();
+
+    // SwitchBlock stores R14 -> [RSP+0x10], dispatches to {Case0, Case1} or Fallback.
+    // Case0 clobbers [RSI+0x10] and jumps to Case1 -> Case1 has TWO predecessors (SwitchBlock & Case0) so must NOT forward!
+    // Case0 itself has sole pred SwitchBlock -> CAN forward!
+    IREmit.SetCurrentCodeBlock(SwitchBlock);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 14), LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    std::array<OrderedNodeWrapper, 2> Targets {IREmit.WrapNode(Case0), IREmit.WrapNode(Case1)};
+    const uint32_t TableOff = IREmit.AllocateSwitchJumpTable(Targets);
+    IREmit._SwitchJump(OpSize::i64Bit, LoadGPR(IREmit, 2), Fallback, TableOff, 2);
+
+    IREmit.SetCurrentCodeBlock(Case0);
+    Ref Case0Load =
+      IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 0, Case0Load);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 5), LoadGPR(IREmit, 6), IREmit._InlineConstant(0x10), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    IREmit._Jump(Case1);
+
+    IREmit.SetCurrentCodeBlock(Case1);
+    Ref Case1Load =
+      IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    StoreGPR(IREmit, 1, Case1Load);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    IREmit.SetCurrentCodeBlock(Fallback);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    const uint32_t Spills = RunForwardingAndRA(IREmit);
+    CHECK(Spills == 0);
+    auto IR = IREmit.ViewIR();
+    CHECK(CountOpInBlock(IR, Case0, OP_LOADMEM) == 0);
+    CHECK(CountOpInBlock(IR, Case1, OP_LOADMEM) == 1);
+  }
+
+  SECTION("CallReturnBlock and secondary EntryPoint blocks never inherit predecessor cache") {
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
+      auto Block0 = IREmit.CreateCodeNode();
+      Header.first->Blocks = IREmit.WrapNode(Block0);
+      IREmit.SetCurrentCodeBlock(Block0);
+      auto CallRet = IREmit.CreateNewCodeBlockAtEnd();
+
+      IREmit.SetCurrentCodeBlock(Block0);
+      IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 14), LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit,
+                       MemOffsetType::SXTX, 1);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0x100), BranchHint::Call,
+                           IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0x10), CallRet);
+
+      IREmit.SetCurrentCodeBlock(CallRet);
+      Ref Reload =
+        IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      StoreGPR(IREmit, 0, Reload);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      CHECK(RunForwardingAndRA(IREmit) == 0);
+      CHECK(CountOpInBlock(IREmit.ViewIR(), CallRet, OP_LOADMEM) == 1);
+    }
+
+    {
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
+      auto Block0 = IREmit.CreateCodeNode();
+      Header.first->Blocks = IREmit.WrapNode(Block0);
+      IREmit.SetCurrentCodeBlock(Block0);
+      auto SecondaryEntry = IREmit.CreateNewCodeBlockAtEnd();
+      IREmit.ViewIR().GetOp<IROp_CodeBlock>(SecondaryEntry)->EntryPoint = 0x10040;
+
+      IREmit.SetCurrentCodeBlock(Block0);
+      IREmit._StoreMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 14), LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit,
+                       MemOffsetType::SXTX, 1);
+      IREmit._Jump(SecondaryEntry);
+
+      IREmit.SetCurrentCodeBlock(SecondaryEntry);
+      Ref Reload =
+        IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      StoreGPR(IREmit, 0, Reload);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      CHECK(RunForwardingAndRA(IREmit) == 0);
+      CHECK(CountOpInBlock(IREmit.ViewIR(), SecondaryEntry, OP_LOADMEM) == 1);
+    }
+  }
+}
+
+TEST_CASE("LocalMemoryForwarding - Cross-block partial-width DFE flags and AFP-safe scalar FPR forwarding") {
+  SECTION("Cross-block narrow forwarding sets DFE PartialRegFlags and folds in PartialRegisterBfiElimination") {
+    FEXCore::Utils::PooledAllocatorMalloc Allocator;
+    IREmitter IREmit(Allocator, false);
+    IREmit.ReownOrClaimBuffer();
+
+    auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
+    auto Block0 = IREmit.CreateCodeNode();
+    Header.first->Blocks = IREmit.WrapNode(Block0);
+    IREmit.SetCurrentCodeBlock(Block0);
+    auto Block1 = IREmit.CreateNewCodeBlockAtEnd();
+
+    IREmit.SetCurrentCodeBlock(Block0);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i32Bit, LoadGPR(IREmit, 14), LoadGPR(IREmit, 4), IREmit._InlineConstant(0x10), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i16Bit, LoadGPR(IREmit, 15), LoadGPR(IREmit, 4), IREmit._InlineConstant(0x18), OpSize::i8Bit,
+                     MemOffsetType::SXTX, 1);
+    IREmit._Jump(Block1);
+
+    IREmit.SetCurrentCodeBlock(Block1);
+    Ref Base1 = LoadGPR(IREmit, 4);
+    Ref Reload32 = IREmit._LoadMem(RegClass::GPR, OpSize::i32Bit, Base1, IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i32Bit, Reload32, Base1, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    Ref ReloadS16 =
+      IREmit._LoadMemSigned(OpSize::i64Bit, OpSize::i16Bit, Base1, IREmit._InlineConstant(0x18), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    IREmit._StoreMem(RegClass::GPR, OpSize::i16Bit, ReloadS16, Base1, IREmit._InlineConstant(0x28), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+    CreateDeadFlagCalculationEliminination(/*APFLG=*/false)->Run(&IREmit);
+    REQUIRE_FALSE(IREmit.ViewIR().GetHeader()->HasPartialRegCandidate);
+    REQUIRE(IREmit.ViewIR().GetOp<IROp_CodeBlock>(Block1)->PartialRegFlags == 0x80U);
+
+    CreateLocalMemoryForwardingPass(false, false)->Run(&IREmit);
+    CHECK(IREmit.ViewIR().GetHeader()->HasPartialRegCandidate);
+    CHECK((IREmit.ViewIR().GetOp<IROp_CodeBlock>(Block1)->PartialRegFlags & 0x01U) != 0U);
+
+    CreatePartialRegisterBfiEliminationPass()->Run(&IREmit);
+    Validation::CreateIRValidation()->Run(&IREmit);
+
+    auto IR = IREmit.ViewIR();
+    CHECK(CountOpInBlock(IR, Block1, OP_LOADMEM) == 0);
+    CHECK(CountOpInBlock(IR, Block1, OP_LOADMEMSIGNED) == 0);
+    CHECK(CountOpInBlock(IR, Block1, OP_BFE) == 0);
+    CHECK(CountOpInBlock(IR, Block1, OP_SBFE) == 0);
+  }
+
+  SECTION("Cross-block AFP-safe scalar FPR forwarding preserves dirty upper-lane invariants") {
+    for (bool SupportsAFP : {false, true}) {
+      CAPTURE(SupportsAFP);
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
+      auto Block0 = IREmit.CreateCodeNode();
+      Header.first->Blocks = IREmit.WrapNode(Block0);
+      IREmit.SetCurrentCodeBlock(Block0);
+      auto Block1 = IREmit.CreateNewCodeBlockAtEnd();
+
+      // Block0:
+      // - [RSP+0x10] = 32-bit store of dirty XMM0
+      // - [RSP+0x20] = 64-bit store of dirty XMM1
+      // - [RSP+0x30] = 128-bit store of XMM2
+      IREmit.SetCurrentCodeBlock(Block0);
+      Ref Base0 = LoadGPR(IREmit, 4);
+      IREmit._StoreMem(RegClass::FPR, OpSize::i32Bit, LoadFPR(IREmit, 0), Base0, IREmit._InlineConstant(0x10), OpSize::i8Bit,
+                       MemOffsetType::SXTX, 1);
+      IREmit._StoreMem(RegClass::FPR, OpSize::i64Bit, LoadFPR(IREmit, 1), Base0, IREmit._InlineConstant(0x20), OpSize::i8Bit,
+                       MemOffsetType::SXTX, 1);
+      IREmit._StoreMem(RegClass::FPR, OpSize::i128Bit, LoadFPR(IREmit, 2), Base0, IREmit._InlineConstant(0x30), OpSize::i8Bit,
+                       MemOffsetType::SXTX, 1);
+      IREmit._Jump(Block1);
+
+      // Block1:
+      // 1) 128-bit reload of [RSP+0x30] -> forwards directly.
+      // 2) 64-bit reload of [RSP+0x20] into StoreFPR -> forwards via VMov (zeroes upper 64 bits).
+      // 3) 32-bit reload of [RSP+0x10] into VFAddScalarInsert arg1 -> forwards directly (lane-0 consumer).
+      // 4) 32-bit reload of [RSP+0x10] into StoreFPR -> MUST NOT forward (upper 96 bits dirty!).
+      IREmit.SetCurrentCodeBlock(Block1);
+      Ref Base1 = LoadGPR(IREmit, 4);
+      Ref Reload128 = IREmit._LoadMem(RegClass::FPR, OpSize::i128Bit, Base1, IREmit._InlineConstant(0x30), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      StoreFPR(IREmit, 3, Reload128);
+      Ref Reload64 = IREmit._LoadMem(RegClass::FPR, OpSize::i64Bit, Base1, IREmit._InlineConstant(0x20), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      StoreFPR(IREmit, 4, Reload64);
+      Ref Reload32Add =
+        IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Base1, IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      Ref Added = IREmit._VFAddScalarInsert(OpSize::i128Bit, OpSize::i32Bit, LoadFPR(IREmit, 5), Reload32Add, false);
+      StoreFPR(IREmit, 5, Added);
+      Ref Reload32Dirty =
+        IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Base1, IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      StoreFPR(IREmit, 6, Reload32Dirty);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      const uint32_t Spills = RunForwardingAndRA(IREmit, /*SupportsSVE256=*/false, SupportsAFP);
+      CHECK(Spills == 0);
+      auto IR = IREmit.ViewIR();
+      CHECK(CountOpInBlock(IR, Block1, OP_LOADMEM) == 1);
+      CHECK(CountOpInBlock(IR, Block1, OP_VMOV) == 1);
+    }
+
+    // Clean upper-lane 32-bit RLE (LoadMem i32Bit -> StoreRegister XMM0) forwards directly across blocks.
+    for (bool SupportsAFP : {false, true}) {
+      CAPTURE(SupportsAFP);
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 2, 0, 0);
+      auto Block0 = IREmit.CreateCodeNode();
+      Header.first->Blocks = IREmit.WrapNode(Block0);
+      IREmit.SetCurrentCodeBlock(Block0);
+      auto Block1 = IREmit.CreateNewCodeBlockAtEnd();
+
+      IREmit.SetCurrentCodeBlock(Block0);
+      Ref Base0 = LoadGPR(IREmit, 4);
+      Ref FirstLoad = IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Base0, IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      StoreFPR(IREmit, 0, FirstLoad);
+      IREmit._Jump(Block1);
+
+      IREmit.SetCurrentCodeBlock(Block1);
+      Ref Base1 = LoadGPR(IREmit, 4);
+      Ref SecondLoad = IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Base1, IREmit._InlineConstant(0x10), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      StoreFPR(IREmit, 1, SecondLoad);
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+
+      const uint32_t Spills = RunForwardingAndRA(IREmit, /*SupportsSVE256=*/false, SupportsAFP);
+      CHECK(Spills == 0);
+      auto IR = IREmit.ViewIR();
+      CHECK(CountOpInBlock(IR, Block0, OP_LOADMEM) == 1);
+      CHECK(CountOpInBlock(IR, Block1, OP_LOADMEM) == 0);
+      CHECK(CountOpInBlock(IR, Block1, OP_VMOV) == 0);
+    }
   }
 }
