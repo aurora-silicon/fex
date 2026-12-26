@@ -737,14 +737,11 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
 void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
   FEXCORE_PROFILE_INSTANT("ClearCodeCache");
 
-  if (auto* Tracker = GetHotSMCTracker()) {
-    Tracker->Clear();
-  }
   if (NewCodeBuffer) {
-    // Allocate new CodeBuffer + L3 LookupCache and clear L1+L2 caches
+    // A full buffer rotates to a new generation with the same hot SMC tracker.
     Thread->CPUBackend->ClearCache();
   } else {
-    // Clear L1+L2 cache of this thread, and clear L3 cache across any threads using it
+    // An explicit reset clears the shared hot SMC tracker in GuestToHostMap::ClearCache.
     auto lk = Thread->LookupCache->AcquireWriteLock();
     Thread->LookupCache->ClearCache(lk);
   }

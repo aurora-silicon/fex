@@ -681,6 +681,13 @@ struct LiveSMCExecEnv {
   uintptr_t Find(uint64_t Addr) const {
     return Thread->LookupCache->FindBlock(Thread, Addr);
   }
+  void MarkHot(size_t Offset) const {
+    auto* Tracker = Impl()->GetHotSMCTracker();
+    for (unsigned i = 0; i < FEXCore::HotSMCMutationTracker::HOT_THRESHOLD; ++i) {
+      Tracker->RecordMutation(RIP(Offset));
+    }
+    REQUIRE(Thread->LookupCache->Shared->IsHotMutatedSMCRIP(RIP(Offset)));
+  }
   void RunAt(size_t Offset) const {
     auto* Frame = Thread->CurrentFrame;
     const uint64_t SP = StackTop();
@@ -1481,6 +1488,27 @@ TEST_CASE("InlineSMCChecks - TryInvalidateInlineSMCBlockLocal runs under shared 
   Thread2->CallRetStackBase = nullptr;
   Env.CTX->DestroyThread(Thread2);
   FEXCore::Allocator::munmap(CallRetStack2, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+}
+
+TEST_CASE("InlineSMCChecks - full JIT buffer preserves hot RIPs until an explicit cache clear") {
+  LiveSMCExecEnv Env;
+  constexpr size_t Off = 0x100;
+  const auto RIP = Env.RIP(Off);
+  Env.MarkHot(Off);
+  Env.WriteBytes(Off, {0x83, 0xC0, 1, 0xC3}); // add eax, 1; ret
+
+  // Make the next JIT allocation fail, taking ClearCodeCache(Thread) inside the allocation retry loop.
+  const auto Old = Env.Impl()->GetLatest();
+  REQUIRE(Old->AtomicAllocateBuffer(Old->UsableSize() - Old->AllocatedSpaceUsed()).BufferAllocationOffset);
+  Env.Impl()->CompileBlock(Env.Thread->CurrentFrame, RIP);
+  const auto Next = Env.Impl()->GetLatest();
+  REQUIRE(Next != Old);
+  REQUIRE(Env.Find(RIP) != 0);
+  CHECK(Env.Thread->LookupCache->Shared->IsHotMutatedSMCRIP(RIP));
+
+  Env.CTX->ClearCodeCache(Env.Thread, false);
+  CHECK(Env.Impl()->GetLatest() == Next);
+  CHECK(Env.Thread->LookupCache->Shared->GetSMCMutationCount(RIP) == 0);
 }
 
 TEST_CASE("InlineSMCChecks - HotSMCMutationTracker persists LiveSMC graduation across CodeBuffer turnovers and prunes static variants") {
