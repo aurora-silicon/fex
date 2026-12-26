@@ -421,6 +421,18 @@ void OpDispatchBuilder::VectorALUOp(OpcodeArgs, IROps IROp, IR::OpSize ElementSi
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
 
+  if ((IROp == OP_VOR || IROp == OP_VXOR) && Size == OpSize::i128Bit && GetGuestVectorLength() == OpSize::i128Bit && Op->Dest.IsGPR() &&
+      Op->Src[0].IsGPR()) {
+    const int32_t DestIdx = VectorOperandIndex(Op->Dest);
+    const int32_t SrcIdx = VectorOperandIndex(Op->Src[0]);
+    if (DestIdx >= FPR0Index && SrcIdx >= FPR0Index) {
+      if (Ref Fused = TryEmitBitwiseSelectLow(Op, DestIdx - FPR0Index, DestIdx - FPR0Index, SrcIdx - FPR0Index, Dest, Src)) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Fused);
+        return;
+      }
+    }
+  }
+
   DeriveOp(ALUOp, IROp, _VAdd(Size, ElementSize, Dest, Src));
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, ALUOp);
@@ -445,6 +457,21 @@ void OpDispatchBuilder::AVXVectorALUOp(OpcodeArgs, IROps IROp, IR::OpSize Elemen
 
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
+
+  if ((IROp == OP_VOR || IROp == OP_VXOR) && Size == OpSize::i128Bit && Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Src[1].IsGPR()) {
+    const int32_t DestIdx = VectorOperandIndex(Op->Dest);
+    const int32_t Src0Idx = VectorOperandIndex(Op->Src[0]);
+    const int32_t Src1Idx = VectorOperandIndex(Op->Src[1]);
+    if (DestIdx >= FPR0Index && Src0Idx >= FPR0Index && Src1Idx >= FPR0Index) {
+      if (Ref Fused = TryEmitBitwiseSelectLow(Op, DestIdx - FPR0Index, Src0Idx - FPR0Index, Src1Idx - FPR0Index, Src1, Src2)) {
+        if (GetGuestVectorLength() == OpSize::i256Bit && GetOpHeader(WrapNode(Fused))->Size != OpSize::i128Bit) {
+          Fused = _VMov(OpSize::i128Bit, Fused);
+        }
+        StoreResultFPR(Op, Fused);
+        return;
+      }
+    }
+  }
 
   DeriveOp(ALUOp, IROp, _VAdd(Size, ElementSize, Src1, Src2));
 
@@ -2059,8 +2086,11 @@ namespace {
   };
   // Sorted by the immediate.
   constexpr TwoStepShuffle TwoStepShuffles[] = {
+    {0x00, Permute::Zip, Src::LHS, Src::RHS, Permute::Zip, Src::Tmp, Src::Tmp},
     {0x08, Permute::UnZip, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
+    {0x0a, Permute::Ext4, Src::LHS, Src::RHS, Permute::Trn2, Src::Tmp, Src::Tmp},
     {0x0d, Permute::Dup0, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
+    {0x0f, Permute::Ext4, Src::LHS, Src::RHS, Permute::Zip2, Src::Tmp, Src::Tmp},
     {0x11, Permute::ZipWide, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
     {0x1b, Permute::Ext8, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
     {0x22, Permute::UnZip, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
@@ -2068,8 +2098,10 @@ namespace {
     {0x2d, Permute::Ext4, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
     {0x48, Permute::UnZip, Src::LHS, Src::LHS, Permute::ZipWide, Src::Tmp, Src::RHS},
     {0x4d, Permute::UnZip2, Src::LHS, Src::LHS, Permute::ZipWide, Src::Tmp, Src::RHS},
+    {0x55, Permute::Zip, Src::LHS, Src::RHS, Permute::Zip2, Src::Tmp, Src::Tmp},
     {0x58, Permute::UnZip2, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
     {0x5d, Permute::ZipWide, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
+    {0x5f, Permute::Ext8, Src::LHS, Src::RHS, Permute::Trn2, Src::Tmp, Src::Tmp},
     {0x77, Permute::UnZip2, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
     {0x78, Permute::Ext12, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
     {0x7d, Permute::Ext8, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
@@ -2083,6 +2115,7 @@ namespace {
     {0x8e, Permute::Zip2, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
     {0x8f, Permute::Dup3, Src::LHS, Src::LHS, Permute::UnZip, Src::Tmp, Src::RHS},
     {0xa8, Permute::Zip2Wide, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
+    {0xaa, Permute::Zip2, Src::LHS, Src::RHS, Permute::Zip, Src::Tmp, Src::Tmp},
     {0xad, Permute::UnZip, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
     {0xbb, Permute::Zip2Wide, Src::LHS, Src::RHS, Permute::Rev64, Src::Tmp, Src::Tmp},
     {0xd0, Permute::Dup0, Src::LHS, Src::LHS, Permute::UnZip2, Src::Tmp, Src::RHS},
@@ -2098,28 +2131,16 @@ namespace {
     {0xed, Permute::UnZip2, Src::LHS, Src::LHS, Permute::Zip2Wide, Src::Tmp, Src::RHS},
     {0xf8, Permute::Dup3, Src::RHS, Src::RHS, Permute::UnZip, Src::LHS, Src::Tmp},
     {0xfd, Permute::UnZip2, Src::RHS, Src::RHS, Permute::UnZip2, Src::LHS, Src::Tmp},
+    {0xff, Permute::Zip2, Src::LHS, Src::RHS, Permute::Zip2, Src::Tmp, Src::Tmp},
   };
+  static_assert(std::ranges::is_sorted(TwoStepShuffles, {}, &TwoStepShuffle::Shuffle));
 } // namespace
 
 Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Ref Src1, Ref Src2, uint8_t Shuffle) {
   // Since 256-bit variants and up don't lane cross, we can construct
   // everything in terms of the 128-variant, as each lane is essentially
   // its own 128-bit segment.
-  const uint8_t NumElements = IR::NumElements(OpSize::i128Bit, ElementSize);
-  const uint8_t HalfNumElements = NumElements >> 1;
-
   const bool Is256Bit = DstSize == OpSize::i256Bit;
-
-  std::array<Ref, 4> Srcs {};
-  for (size_t i = 0; i < HalfNumElements; ++i) {
-    Srcs[i] = Src1;
-  }
-  for (size_t i = HalfNumElements; i < NumElements; ++i) {
-    Srcs[i] = Src2;
-  }
-
-  const uint8_t SelectionMask = NumElements - 1;
-  const uint8_t ShiftAmount = std::popcount(SelectionMask);
 
   const auto SingleLane = [&](Ref LHS, Ref RHS, uint32_t LaneShuffle) -> Ref {
     if (LHS == RHS) {
@@ -2303,22 +2324,15 @@ Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Re
         auto ExtRHS = _VExtr(OpSize::i128Bit, OpSize::i8Bit, RHS, RHS, 4);
         return _VZip2(OpSize::i128Bit, OpSize::i64Bit, LHS, ExtRHS);
       }
-      case 0b00'00'00'00:
       case 0b00'00'01'01:
-      case 0b00'00'10'10:
-      case 0b00'00'11'11:
       case 0b01'01'00'00:
-      case 0b01'01'01'01:
       case 0b01'01'10'10:
-      case 0b01'01'11'11:
       case 0b10'10'00'00:
       case 0b10'10'01'01:
-      case 0b10'10'10'10:
       case 0b10'10'11'11:
       case 0b11'11'00'00:
       case 0b11'11'01'01:
-      case 0b11'11'10'10:
-      case 0b11'11'11'11: {
+      case 0b11'11'10'10: {
         // Duplicate element in upper and lower across each 64-bit segment.
         auto DupSrc1 = _VDupElement(OpSize::i128Bit, ElementSize, LHS, LaneShuffle & 0b11);
         auto DupSrc2 = _VDupElement(OpSize::i128Bit, ElementSize, RHS, (LaneShuffle >> 4) & 0b11);
@@ -2378,16 +2392,9 @@ Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Re
       case 0b11:
         // Upper 64-bits of each source interleaved.
         return _VZip2(OpSize::i128Bit, ElementSize, LHS, RHS);
+      default: FEX_UNREACHABLE;
       }
     }
-
-    Ref Result = LHS;
-    for (uint8_t Element = 0; Element < NumElements; ++Element) {
-      const auto SrcIndex = LaneShuffle & SelectionMask;
-      Result = _VInsElement(OpSize::i128Bit, ElementSize, Element, SrcIndex, Result, Srcs[Element]);
-      LaneShuffle >>= ShiftAmount;
-    }
-    return Result;
   };
 
   if (Is256Bit) {
@@ -2602,6 +2609,40 @@ Ref OpDispatchBuilder::InsertPSOpImpl(OpcodeArgs, const X86Tables::DecodedOperan
     }
     Dest = _VMov(OpSize::i64Bit, Dest);
     return _VInsElement(DstSize, OpSize::i32Bit, CountD, CountS, Dest, Src);
+  }
+
+  // Insert into lane 2 and zero lane 3 (`[a0, a1, b[CountS], 0]`): scalar 32-bit extract/load
+  // already zero-extends bits [63:32], so one non-destructive zip1.2d combines [a0, a1] with [b, 0].
+  if (ZMask == 0b1000 && CountD == 2) {
+    Ref Src = LoadSrc2();
+    Ref ZeroExt = !Src2.IsGPR() ? Src :
+                  CountS == 0   ? _VMov(OpSize::i32Bit, Src) :
+                                  _VDupElement(OpSize::i32Bit, OpSize::i32Bit, Src, CountS);
+    return _VZip(DstSize, OpSize::i64Bit, Dest, ZeroExt);
+  }
+
+  // Insert into lane 0 and zero lane 1 (`[b[CountS], 0, a2, a3]`): insert Dest's upper 64 bits
+  // into the fresh zero-extended scalar temporary (zero register copies even out-of-place).
+  if (ZMask == 0b0010 && CountD == 0) {
+    Ref Src = LoadSrc2();
+    Ref ZeroExt = !Src2.IsGPR() ? Src :
+                  CountS == 0   ? _VMov(OpSize::i32Bit, Src) :
+                                  _VDupElement(OpSize::i32Bit, OpSize::i32Bit, Src, CountS);
+    return _VInsElement(DstSize, OpSize::i64Bit, 1, 1, ZeroExt, Dest);
+  }
+
+  // Alternating zeroed lanes (`0b1010` keeps even lanes 0 & 2; `0b0101` keeps odd lanes 1 & 3):
+  // non-destructive trn1/trn2 with Zero avoids out-of-place copies and double `ins wzr`.
+  if (ZMask == 0b1010 || ZMask == 0b0101) {
+    Ref Src = DoInsert ? LoadSrc2() : nullptr;
+    Ref Zero = LoadZeroVector(DstSize);
+    Ref Masked = ZMask == 0b1010 ? _VTrn(DstSize, OpSize::i32Bit, Dest, Zero) : _VTrn2(DstSize, OpSize::i32Bit, Zero, Dest);
+    return DoInsert ? _VInsElement(DstSize, OpSize::i32Bit, CountD, CountS, Masked, Src) : Masked;
+  }
+
+  if (ZMask == 0 && !Src2.IsGPR() && IsZeroOffsetBaseOnlyMem(Op, Src2)) {
+    Ref Addr = MakeSegmentAddress(Op, Src2);
+    return _VLoadVectorElement(DstSize, OpSize::i32Bit, Dest, CountD, Addr);
   }
 
   if (DoInsert) {
@@ -5336,6 +5377,608 @@ void OpDispatchBuilder::VectorBlend(OpcodeArgs, IR::OpSize ElementSize) {
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Dest);
 }
 
+Ref OpDispatchBuilder::EmitVariableBlend(IR::OpSize Size, IR::OpSize ElementSize, Ref Mask, int32_t MaskCacheIndex, Ref SrcTrue, Ref SrcFalse) {
+  auto IsKnownZero = [&](Ref Node, int32_t CacheIndex) -> bool {
+    if (CacheIndex >= AVXHigh0Index && RegCache.Value[CacheIndex] == Node) {
+      const uint32_t Slot = static_cast<uint32_t>(CacheIndex - FPR0Index);
+      if (((RegCache.VectorZeroValid >> Slot) & 1U) != 0) {
+        return true;
+      }
+    }
+    return IsVectorKnownZero(Node);
+  };
+
+  auto IsKnownAllOnes = [&](Ref Node, int32_t CacheIndex) -> bool {
+    if (CacheIndex >= AVXHigh0Index && RegCache.Value[CacheIndex] == Node) {
+      const uint32_t Slot = static_cast<uint32_t>(CacheIndex - FPR0Index);
+      if (((RegCache.VectorAllOnesValid >> Slot) & 1U) != 0) {
+        return true;
+      }
+    }
+    return IsVectorKnownAllOnes(Node);
+  };
+
+  if (SrcTrue == SrcFalse || IsKnownZero(Mask, MaskCacheIndex)) {
+    return SrcFalse;
+  }
+  if (IsKnownAllOnes(Mask, MaskCacheIndex)) {
+    return SrcTrue;
+  }
+
+  const bool TrueZero = IsVectorKnownZero(SrcTrue);
+  const bool FalseZero = IsVectorKnownZero(SrcFalse);
+  if (TrueZero && FalseZero) {
+    return LoadZeroVector(Size);
+  }
+
+  IR::OpSize CanonWidth = GetCanonicalMaskWidth(Mask);
+  if (MaskCacheIndex >= AVXHigh0Index && RegCache.Value[MaskCacheIndex] == Mask) {
+    const uint32_t Slot = static_cast<uint32_t>(MaskCacheIndex - FPR0Index);
+    if (((RegCache.CanonMaskValid >> Slot) & 1U) != 0) {
+      CanonWidth = std::max(CanonWidth, RegCache.CanonMaskWidth[Slot]);
+    }
+  }
+
+  // Each element is selected by the high bit of that element size:
+  // Dest[ElementIdx] = Mask[ElementIdx][HighBit] ? SrcTrue : SrcFalse.
+  // When Mask is already canonical at ElementSize (all-0 or all-1 per lane), skip sshr.
+  // Otherwise reuse a cached sign-extended mask for this register/element width if unchanged.
+  Ref EffectiveMask = Mask;
+  if (CanonWidth < ElementSize) {
+    VectorPart Part = VectorPart::Count;
+    switch (ElementSize) {
+    case OpSize::i8Bit: Part = VectorPart::BlendMask8; break;
+    case OpSize::i32Bit: Part = VectorPart::BlendMask32; break;
+    case OpSize::i64Bit: Part = VectorPart::BlendMask64; break;
+    default: break;
+    }
+
+    Ref Cached = Part != VectorPart::Count ? FindVectorPart(MaskCacheIndex, Part) : nullptr;
+    if (Cached && GetOpHeader(WrapNode(Cached))->Size == Size) {
+      EffectiveMask = Cached;
+    } else {
+      EffectiveMask = _VSShrI(Size, ElementSize, Mask, IR::OpSizeAsBits(ElementSize) - 1);
+      if (MaskCacheIndex >= 0 && Part != VectorPart::Count) {
+        SetVectorPart(MaskCacheIndex, Part, EffectiveMask);
+      }
+    }
+  }
+
+  if (TrueZero) {
+    return _VAndn(Size, SrcFalse, EffectiveMask);
+  }
+  if (FalseZero) {
+    return _VAnd(Size, SrcTrue, EffectiveMask);
+  }
+  return _VBSL(Size, EffectiveMask, SrcTrue, SrcFalse);
+}
+
+bool OpDispatchBuilder::IsXMMKilledBeforeReadInGuestBlock(OpcodeArgs, int32_t XMM) const {
+  if (XMM < 0 || XMM >= 16 || GuestBlock.empty() || Op < &GuestBlock.front() || Op >= &GuestBlock.back()) {
+    return false;
+  }
+
+  const uint8_t TargetGPR = static_cast<uint8_t>(X86State::REG_XMM_0 + XMM);
+  const auto Following = GuestBlock.subspan(static_cast<size_t>(Op - &GuestBlock.front()) + 1);
+  constexpr size_t MaxLookahead = 32;
+
+  auto HasMemoryOperand = [](const X86Tables::DecodedInst& Inst) {
+    auto IsMem = [](const X86Tables::DecodedOperand& Operand) {
+      return !Operand.IsNone() && !Operand.IsGPR() && !Operand.IsLiteral();
+    };
+    return IsMem(Inst.Dest) || IsMem(Inst.Src[0]) || IsMem(Inst.Src[1]) || IsMem(Inst.Src[2]);
+  };
+
+  auto ReadsTargetXMM = [TargetGPR](const X86Tables::DecodedInst& Inst) {
+    auto IsTarget = [TargetGPR](const X86Tables::DecodedOperand& Operand) {
+      return Operand.IsGPR() && Operand.Data.GPR.GPR == TargetGPR;
+    };
+    return IsTarget(Inst.Src[0]) || IsTarget(Inst.Src[1]) || IsTarget(Inst.Src[2]);
+  };
+
+  for (const auto& Inst : Following.first(std::min(Following.size(), MaxLookahead))) {
+    if (!Inst.TableInfo || HasMemoryOperand(Inst)) {
+      return false;
+    }
+
+    const auto Flags = Inst.TableInfo->Flags;
+    if (Flags & (X86Tables::InstFlags::FLAGS_BLOCK_END | X86Tables::InstFlags::FLAGS_SETS_RIP | X86Tables::InstFlags::FLAGS_CALL |
+                 X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS)) {
+      return false;
+    }
+
+    // VEX 4th-operand immediate-encoded mask register (vblendvps/vblendvpd/vpblendvb).
+    if (Inst.Src[2].IsLiteral()) {
+      const int32_t ImmReg = static_cast<int32_t>((Inst.Src[2].Literal() >> 4) & (Is64BitMode ? 0b1111 : 0b111));
+      if (ImmReg == XMM) {
+        return false;
+      }
+    }
+
+    const auto Handler = Inst.TableInfo->OpcodeDispatcher.OpDispatch;
+    const bool DestIsTarget = Inst.Dest.IsGPR() && Inst.Dest.Data.GPR.GPR == TargetGPR;
+
+    // Conservative guard for legacy SSE4.1 instructions that implicitly read XMM0.
+    if (XMM == 0 && !DestIsTarget && (Flags & X86Tables::InstFlags::FLAGS_XMM_FLAGS) &&
+        (Flags & X86Tables::InstFlags::FLAGS_VEX_SRC_MASK) == X86Tables::InstFlags::FLAGS_VEX_NO_OPERAND) {
+      return false;
+    }
+
+    if (DestIsTarget) {
+      if ((Handler == &OpDispatchBuilder::VectorXOROp && Inst.Src[0].IsGPR() && Inst.Src[0].Data.GPR.GPR == TargetGPR) ||
+          ((Handler == &OpDispatchBuilder::AVXVectorXOROp || Handler == &OpDispatchBuilder::AVX128_VectorXOR) && Inst.Src[0].IsGPR() &&
+           Inst.Src[1].IsGPR() && Inst.Src[0].Data.GPR.GPR == Inst.Src[1].Data.GPR.GPR)) {
+        return true;
+      }
+      if (ReadsTargetXMM(Inst)) {
+        return false;
+      }
+      if (Handler == &OpDispatchBuilder::AVX128_VMOVAPS || Handler == &OpDispatchBuilder::AVX128_VANDN ||
+          Handler == &OpDispatchBuilder::AVX128_VectorXOR || Handler == &OpDispatchBuilder::VANDNOp || Handler == &OpDispatchBuilder::AVXVectorXOROp ||
+          Handler == &OpDispatchBuilder::MOVVectorAlignedOp || Handler == &OpDispatchBuilder::MOVVectorUnalignedOp) {
+        return true;
+      }
+      // VEX map 1 (0F) 3-operand pure register ops never read Dest (excludes map 2 FMA3/VPDP/gather/maskmov).
+      if (Inst.OP < 0x400 && (Flags & X86Tables::InstFlags::FLAGS_VEX_SRC_MASK) == X86Tables::InstFlags::FLAGS_VEX_1ST_SRC &&
+          Inst.Src[0].IsGPR() && Inst.Src[1].IsGPR()) {
+        return true;
+      }
+      return false;
+    }
+
+    if (ReadsTargetXMM(Inst)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+Ref OpDispatchBuilder::TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int32_t Src0XMM, int32_t Src1XMM, Ref Src0Load, Ref Src1Load) {
+  if (DestXMM < 0 || DestXMM >= 16 || Src0XMM < 0 || Src0XMM >= 16 || Src1XMM < 0 || Src1XMM >= 16 || Src0XMM == Src1XMM ||
+      (DestXMM != Src0XMM && DestXMM != Src1XMM)) {
+    return nullptr;
+  }
+  if (!Src0Load || !Src1Load || Src0Load->GetUses() != 0 || Src1Load->GetUses() != 0) {
+    return nullptr;
+  }
+
+  auto IsFPRLoadOf = [this](Ref Node, int32_t Reg) {
+    const auto* Hdr = GetOpHeader(WrapNode(Node));
+    if (Hdr->Op != OP_LOADREGISTER) {
+      return false;
+    }
+    const auto* Load = Hdr->C<IR::IROp_LoadRegister>();
+    return Load->Class == RegClass::FPR && Load->Reg == static_cast<uint32_t>(Reg);
+  };
+  if (!IsFPRLoadOf(Src0Load, Src0XMM) || !IsFPRLoadOf(Src1Load, Src1XMM)) {
+    return nullptr;
+  }
+
+  const int32_t KilledXMM = DestXMM;
+  const int32_t OtherXMM = DestXMM == Src0XMM ? Src1XMM : Src0XMM;
+  Ref KilledLoad = DestXMM == Src0XMM ? Src0Load : Src1Load;
+  Ref OtherLoad = DestXMM == Src0XMM ? Src1Load : Src0Load;
+
+  Ref KilledDef = RegCache.LastDef[FPR0Index + KilledXMM];
+  Ref OtherDef = RegCache.LastDef[FPR0Index + OtherXMM];
+  if (!KilledDef || !OtherDef || KilledDef == OtherDef || KilledDef->GetUses() != 1) {
+    return nullptr;
+  }
+
+  const auto* KilledHdr = GetOpHeader(WrapNode(KilledDef));
+  const auto* OtherHdr = GetOpHeader(WrapNode(OtherDef));
+  if (KilledHdr->Size != OpSize::i128Bit || OtherHdr->Size != OpSize::i128Bit) {
+    return nullptr;
+  }
+
+  const IROps KilledOp = KilledHdr->Op;
+  const IROps OtherOp = OtherHdr->Op;
+  if (!((KilledOp == OP_VAND && OtherOp == OP_VANDN) || (KilledOp == OP_VANDN && OtherOp == OP_VAND))) {
+    return nullptr;
+  }
+
+  // Defer to RFCE::FoldVectorBitwise when OtherXMM is also killed before any read/fault,
+  // so RFCE can delete both AND and ANDN (3 -> 1/2 insns) rather than only partial-fusing.
+  if (OtherDef->GetUses() == 1 && IsXMMKilledBeforeReadInGuestBlock(Op, OtherXMM)) {
+    return nullptr;
+  }
+
+  const auto* AndHdr = KilledOp == OP_VAND ? KilledHdr : OtherHdr;
+  const auto* AndnHdr = KilledOp == OP_VANDN ? KilledHdr : OtherHdr;
+
+  auto IsNonFaultingOp = [](IROps CheckOp) -> bool {
+    switch (CheckOp) {
+    case OP_GUESTOPCODE:
+    case OP_INLINECONSTANT:
+    case OP_LOADREGISTER:
+    case OP_STOREREGISTER: return true;
+    case OP_VBROADCASTFROMMEM:
+    case OP_LOADMEMX87SVEOPTPREDICATE: return false;
+    default: return !IR::HasSideEffects(CheckOp) && !IR::CanFault(CheckOp);
+    }
+  };
+
+  auto IsReadOnlyMemLoad = [](IROps CheckOp) -> bool {
+    switch (CheckOp) {
+    case OP_LOADMEM:
+    case OP_LOADMEMTSO:
+    case OP_LOADMEMSIGNED:
+    case OP_LOADMEMPAIR:
+    case OP_VLOADVECTORELEMENT:
+    case OP_VLOADVECTORMASKED:
+    case OP_VLOADVECTORMASKEDPAIR:
+    case OP_VBROADCASTFROMMEM: return true;
+    default: return false;
+    }
+  };
+
+  auto NoFPRStoreBetween = [this, &IsNonFaultingOp, &IsReadOnlyMemLoad](Ref FromNode, Ref ToNode, uint8_t PhysRaw, Ref IgnoreStore,
+                                                                        bool AllowLoads) -> bool {
+    Ref Cursor = FromNode;
+    constexpr uint32_t MaxWalkNodes = 64;
+    for (uint32_t Steps = 0; Steps < MaxWalkNodes; ++Steps) {
+      if (Cursor == ToNode) {
+        return true;
+      }
+      if (Cursor->Header.Next.IsInvalid()) {
+        return false;
+      }
+      Cursor = UnwrapNode(Cursor->Header.Next);
+      const IROps StepOp = GetOpHeader(WrapNode(Cursor))->Op;
+      if (StepOp == OP_STOREREGISTER && Cursor != IgnoreStore && Cursor->Reg == PhysRaw) {
+        return false;
+      }
+      if (!IsNonFaultingOp(StepOp) && !(AllowLoads && IsReadOnlyMemLoad(StepOp))) {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  auto ResolveCopySource = [this, &IsNonFaultingOp, &IsReadOnlyMemLoad, &NoFPRStoreBetween](Ref Node) -> Ref {
+    const auto* Hdr = GetOpHeader(WrapNode(Node));
+    if (Hdr->Op != OP_LOADREGISTER) {
+      return Node;
+    }
+    const auto* Load = Hdr->C<IR::IROp_LoadRegister>();
+    if (Load->Class != RegClass::FPR || Load->Reg >= 16) {
+      return Node;
+    }
+    const uint8_t PhysRaw = PhysicalRegister(RegClass::FPRFixed, Load->Reg).Raw;
+    Ref Cursor = Node;
+    for (uint32_t Steps = 0; Steps < 16 && !Cursor->Header.Previous.IsInvalid(); ++Steps) {
+      Cursor = UnwrapNode(Cursor->Header.Previous);
+      const auto* CurHdr = GetOpHeader(WrapNode(Cursor));
+      if (CurHdr->Op == OP_STOREREGISTER && Cursor->Reg == PhysRaw) {
+        Ref Stored = UnwrapNode(CurHdr->C<IR::IROp_StoreRegister>()->Value);
+        const auto* StoredHdr = GetOpHeader(WrapNode(Stored));
+        if (StoredHdr->Op == OP_LOADREGISTER) {
+          const auto* StoredLoad = StoredHdr->C<IR::IROp_LoadRegister>();
+          if (StoredLoad->Class == RegClass::FPR && StoredLoad->Reg < 16 && StoredLoad->Reg != Load->Reg &&
+              NoFPRStoreBetween(Stored, Node, PhysicalRegister(RegClass::FPRFixed, StoredLoad->Reg).Raw, nullptr, true)) {
+            return Stored;
+          }
+        }
+        return Node;
+      }
+      if (!IsNonFaultingOp(CurHdr->Op) && !IsReadOnlyMemLoad(CurHdr->Op)) {
+        return Node;
+      }
+    }
+    return Node;
+  };
+
+  auto DirectSameMask = [this, &NoFPRStoreBetween](Ref A, Ref B, Ref& OutBest) -> bool {
+    if (A == B) {
+      OutBest = A;
+      return true;
+    }
+    const auto* AHdr = GetOpHeader(WrapNode(A));
+    const auto* BHdr = GetOpHeader(WrapNode(B));
+    if (AHdr->Op == OP_LOADREGISTER && BHdr->Op == OP_LOADREGISTER) {
+      const auto* AL = AHdr->C<IR::IROp_LoadRegister>();
+      const auto* BL = BHdr->C<IR::IROp_LoadRegister>();
+      if (AL->Class == RegClass::FPR && BL->Class == RegClass::FPR && AL->Reg < 16 && AL->Reg == BL->Reg) {
+        const uint32_t AID = WrapNode(A).ID().Value;
+        const uint32_t BID = WrapNode(B).ID().Value;
+        Ref Earlier = AID < BID ? A : B;
+        Ref Later = AID < BID ? B : A;
+        if (NoFPRStoreBetween(Earlier, Later, PhysicalRegister(RegClass::FPRFixed, AL->Reg).Raw, nullptr, true)) {
+          OutBest = Later;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  auto MatchMask = [&](Ref A, Ref B, Ref& OutBest) -> bool {
+    if (DirectSameMask(A, B, OutBest)) {
+      return true;
+    }
+    Ref ResA = ResolveCopySource(A);
+    Ref ResB = ResolveCopySource(B);
+    if (ResA != A && DirectSameMask(ResA, B, OutBest)) {
+      return true;
+    }
+    if (ResB != B && DirectSameMask(A, ResB, OutBest)) {
+      return true;
+    }
+    if (ResA != A && ResB != B && DirectSameMask(ResA, ResB, OutBest)) {
+      return true;
+    }
+    return false;
+  };
+
+  // VAndn(Vector1, Vector2) = Vector1 & ~Vector2.
+  Ref PullFalse = UnwrapNode(AndnHdr->Args[0]);
+  Ref AndnMask = UnwrapNode(AndnHdr->Args[1]);
+  Ref AndArg0 = UnwrapNode(AndHdr->Args[0]);
+  Ref AndArg1 = UnwrapNode(AndHdr->Args[1]);
+  Ref PullMask = nullptr;
+  Ref PullTrue = nullptr;
+  if (MatchMask(AndArg0, AndnMask, PullMask)) {
+    PullTrue = AndArg1;
+  } else if (MatchMask(AndArg1, AndnMask, PullMask)) {
+    PullTrue = AndArg0;
+  } else {
+    return nullptr;
+  }
+
+  // Locate the sole StoreRegister of KilledDef.
+  const uint8_t KilledPhysRaw = PhysicalRegister(RegClass::FPRFixed, KilledXMM).Raw;
+  Ref KilledStore = nullptr;
+  {
+    Ref Scan = KilledDef;
+    for (uint32_t Steps = 0; Steps < 16 && !Scan->Header.Next.IsInvalid(); ++Steps) {
+      Scan = UnwrapNode(Scan->Header.Next);
+      const auto* ScanHdr = GetOpHeader(WrapNode(Scan));
+      if (ScanHdr->Op == OP_STOREREGISTER && Scan->Reg == KilledPhysRaw && ScanHdr->C<IR::IROp_StoreRegister>()->Value == WrapNode(KilledDef)) {
+        KilledStore = Scan;
+        break;
+      }
+      if (!IsNonFaultingOp(ScanHdr->Op)) {
+        break;
+      }
+    }
+  }
+  if (!KilledStore) {
+    return nullptr;
+  }
+
+  // Verify no faulting ops, no other reads of KilledXMM (except KilledLoad), and no other stores
+  // to KilledXMM (except KilledStore) appear between KilledDef and the current write cursor.
+  const Ref End = GetWriteCursor();
+  {
+    Ref Cursor = KilledDef;
+    bool Safe = false;
+    for (uint32_t Steps = 0; Steps < 64; ++Steps) {
+      if (Cursor == End) {
+        Safe = true;
+        break;
+      }
+      if (Cursor->Header.Next.IsInvalid()) {
+        break;
+      }
+      Cursor = UnwrapNode(Cursor->Header.Next);
+      const auto* CurHdr = GetOpHeader(WrapNode(Cursor));
+      if (!IsNonFaultingOp(CurHdr->Op)) {
+        break;
+      }
+      if (CurHdr->Op == OP_LOADREGISTER) {
+        const auto* Load = CurHdr->C<IR::IROp_LoadRegister>();
+        if (Cursor != KilledLoad && Load->Class == RegClass::FPR && Load->Reg == static_cast<uint32_t>(KilledXMM)) {
+          break;
+        }
+      } else if (CurHdr->Op == OP_STOREREGISTER && Cursor != KilledStore && Cursor->Reg == KilledPhysRaw) {
+        break;
+      }
+    }
+    if (!Safe) {
+      return nullptr;
+    }
+  }
+
+  // Verify every pulled operand is still live and un-clobbered at the current write cursor.
+  auto CanPullOperand = [&](Ref Node) -> bool {
+    const auto* Hdr = GetOpHeader(WrapNode(Node));
+    if (Hdr->Op == OP_LOADCONTEXT || Hdr->Op == OP_LOADCONTEXTINDEXED) {
+      return false;
+    }
+    if (Hdr->Op != OP_LOADREGISTER) {
+      return true;
+    }
+    const auto* Load = Hdr->C<IR::IROp_LoadRegister>();
+    if (Load->Class != RegClass::FPR || Load->Reg >= 16) {
+      return false;
+    }
+    return NoFPRStoreBetween(Node, End, PhysicalRegister(RegClass::FPRFixed, Load->Reg).Raw, KilledStore, true);
+  };
+  if (!CanPullOperand(PullMask) || !CanPullOperand(PullTrue) || !CanPullOperand(PullFalse)) {
+    return nullptr;
+  }
+
+  auto RefreshFixedFPRLoad = [this](Ref Node) -> Ref {
+    const auto* Hdr = GetOpHeader(WrapNode(Node));
+    if (Hdr->Op == OP_LOADREGISTER) {
+      const auto* Load = Hdr->C<IR::IROp_LoadRegister>();
+      if (Load->Class == RegClass::FPR) {
+        return LoadXMMRegister(Load->Reg);
+      }
+    }
+    return Node;
+  };
+
+  // Invalidate KilledXMM's cached metadata before computing Result so deleting KilledStore
+  // can never leak KilledDef's canonical-mask/zero/all-ones flags onto a refreshed load of KilledXMM.
+  {
+    const uint32_t KilledSlotBit = 1U << static_cast<uint32_t>(KilledXMM);
+    RegCache.CanonMaskValid &= ~KilledSlotBit;
+    RegCache.VectorZeroValid &= ~KilledSlotBit;
+    RegCache.VectorAllOnesValid &= ~KilledSlotBit;
+    InvalidateVectorParts(FPR0Index + KilledXMM);
+  }
+
+  Ref FreshMask = RefreshFixedFPRLoad(PullMask);
+  Ref FreshTrue = RefreshFixedFPRLoad(PullTrue);
+  Ref FreshFalse = RefreshFixedFPRLoad(PullFalse);
+
+  Ref Result = nullptr;
+  if (FreshTrue == FreshFalse || IsVectorKnownZero(FreshMask)) {
+    Result = FreshFalse;
+  } else if (IsVectorKnownAllOnes(FreshMask)) {
+    Result = FreshTrue;
+  } else if (IsVectorKnownZero(FreshTrue) && IsVectorKnownZero(FreshFalse)) {
+    Result = LoadZeroVector(OpSize::i128Bit);
+  } else if (IsVectorKnownZero(FreshTrue)) {
+    Result = _VAndn(OpSize::i128Bit, FreshFalse, FreshMask);
+  } else if (IsVectorKnownZero(FreshFalse)) {
+    Result = _VAnd(OpSize::i128Bit, FreshTrue, FreshMask);
+  } else {
+    Result = _VBSL(OpSize::i128Bit, FreshMask, FreshTrue, FreshFalse);
+  }
+
+  auto SafeRemove = [this](Ref N) {
+    if (GetWriteCursor() == N) {
+      SetWriteCursor(UnwrapNode(N->Header.Previous));
+    }
+    Remove(N);
+  };
+
+  if (KilledLoad != Result && KilledLoad->GetUses() == 0) {
+    const uint32_t RegIndex = FPR0Index + KilledXMM;
+    if (RegCache.Value[RegIndex] == KilledLoad) {
+      RegCache.Cached &= ~(1ull << RegIndex);
+      RegCache.Value[RegIndex] = nullptr;
+    }
+    SafeRemove(KilledLoad);
+  }
+  if (OtherLoad != Result && OtherLoad->GetUses() == 0) {
+    const uint32_t RegIndex = FPR0Index + OtherXMM;
+    if (RegCache.Value[RegIndex] == OtherLoad) {
+      RegCache.Cached &= ~(1ull << RegIndex);
+      RegCache.Value[RegIndex] = nullptr;
+    }
+    SafeRemove(OtherLoad);
+  }
+
+  Ref OldArg0 = UnwrapNode(KilledHdr->Args[0]);
+  Ref OldArg1 = UnwrapNode(KilledHdr->Args[1]);
+  SafeRemove(KilledStore);
+  ClearRegCacheDefReferences(KilledDef);
+  SafeRemove(KilledDef);
+
+  if (GetOpHeader(WrapNode(OldArg0))->Op == OP_LOADREGISTER && OldArg0 != Result && OldArg0->GetUses() == 0) {
+    SafeRemove(OldArg0);
+  }
+  if (OldArg1 != OldArg0 && GetOpHeader(WrapNode(OldArg1))->Op == OP_LOADREGISTER && OldArg1 != Result && OldArg1->GetUses() == 0) {
+    SafeRemove(OldArg1);
+  }
+
+  return Result;
+}
+
+Ref OpDispatchBuilder::TryEmitBitwiseSelectHigh(int32_t DestXMM, int32_t Src0XMM, int32_t Src1XMM, Ref Src0High, Ref Src1High) {
+  if (DestXMM < 0 || DestXMM >= 16 || Src0XMM < 0 || Src0XMM >= 16 || Src1XMM < 0 || Src1XMM >= 16 || Src0XMM == Src1XMM ||
+      (DestXMM != Src0XMM && DestXMM != Src1XMM)) {
+    return nullptr;
+  }
+  if (!Src0High || !Src1High || Src0High == Src1High) {
+    return nullptr;
+  }
+
+  Ref KilledHigh = DestXMM == Src0XMM ? Src0High : Src1High;
+  Ref OtherHigh = DestXMM == Src0XMM ? Src1High : Src0High;
+  if (KilledHigh->GetUses() != 0) {
+    return nullptr;
+  }
+
+  for (int32_t k = 0; k < 16; ++k) {
+    if (k != DestXMM && (RegCache.Cached & (1ull << (AVXHigh0Index + k))) && RegCache.Value[AVXHigh0Index + k] == KilledHigh) {
+      return nullptr;
+    }
+  }
+
+  const auto* KilledHdr = GetOpHeader(WrapNode(KilledHigh));
+  const auto* OtherHdr = GetOpHeader(WrapNode(OtherHigh));
+  if (KilledHdr->Size != OpSize::i128Bit || OtherHdr->Size != OpSize::i128Bit) {
+    return nullptr;
+  }
+
+  const IROps KilledOp = KilledHdr->Op;
+  const IROps OtherOp = OtherHdr->Op;
+  if (!((KilledOp == OP_VAND && OtherOp == OP_VANDN) || (KilledOp == OP_VANDN && OtherOp == OP_VAND))) {
+    return nullptr;
+  }
+
+  const auto* AndHdr = KilledOp == OP_VAND ? KilledHdr : OtherHdr;
+  const auto* AndnHdr = KilledOp == OP_VANDN ? KilledHdr : OtherHdr;
+
+  Ref FalseNode = UnwrapNode(AndnHdr->Args[0]);
+  Ref MaskNode = UnwrapNode(AndnHdr->Args[1]);
+  Ref AndArg0 = UnwrapNode(AndHdr->Args[0]);
+  Ref AndArg1 = UnwrapNode(AndHdr->Args[1]);
+  Ref TrueNode = nullptr;
+  if (AndArg0 == MaskNode) {
+    TrueNode = AndArg1;
+  } else if (AndArg1 == MaskNode) {
+    TrueNode = AndArg0;
+  } else {
+    return nullptr;
+  }
+
+  // Guard against VINSERTF128 aliasing a low-half fixed FPR LoadRegister in AVXHigh.
+  if (GetOpHeader(WrapNode(MaskNode))->Op == OP_LOADREGISTER || GetOpHeader(WrapNode(TrueNode))->Op == OP_LOADREGISTER ||
+      GetOpHeader(WrapNode(FalseNode))->Op == OP_LOADREGISTER) {
+    return nullptr;
+  }
+
+  // Verify only non-faulting ops lie between KilledHigh and the current write cursor.
+  const Ref End = GetWriteCursor();
+  Ref Cursor = KilledHigh;
+  bool NonFaulting = false;
+  for (uint32_t Steps = 0; Steps < 64; ++Steps) {
+    if (Cursor == End) {
+      NonFaulting = true;
+      break;
+    }
+    if (Cursor->Header.Next.IsInvalid()) {
+      break;
+    }
+    Cursor = UnwrapNode(Cursor->Header.Next);
+    const IROps StepOp = GetOpHeader(WrapNode(Cursor))->Op;
+    if (StepOp != OP_GUESTOPCODE && StepOp != OP_INLINECONSTANT && StepOp != OP_LOADREGISTER && StepOp != OP_STOREREGISTER &&
+        (StepOp == OP_VBROADCASTFROMMEM || StepOp == OP_LOADMEMX87SVEOPTPREDICATE || IR::HasSideEffects(StepOp) || IR::CanFault(StepOp))) {
+      break;
+    }
+  }
+  if (!NonFaulting) {
+    return nullptr;
+  }
+
+  Ref Result = nullptr;
+  if (TrueNode == FalseNode || IsVectorKnownZero(MaskNode)) {
+    Result = FalseNode;
+  } else if (IsVectorKnownAllOnes(MaskNode)) {
+    Result = TrueNode;
+  } else if (IsVectorKnownZero(TrueNode) && IsVectorKnownZero(FalseNode)) {
+    Result = LoadZeroVector(OpSize::i128Bit);
+  } else if (IsVectorKnownZero(TrueNode)) {
+    Result = _VAndn(OpSize::i128Bit, FalseNode, MaskNode);
+  } else if (IsVectorKnownZero(FalseNode)) {
+    Result = _VAnd(OpSize::i128Bit, TrueNode, MaskNode);
+  } else {
+    Result = _VBSL(OpSize::i128Bit, MaskNode, TrueNode, FalseNode);
+  }
+
+  if (GetWriteCursor() == KilledHigh) {
+    SetWriteCursor(UnwrapNode(KilledHigh->Header.Previous));
+  }
+  ClearRegCacheDefReferences(KilledHigh);
+  Remove(KilledHigh);
+  return Result;
+}
+
 void OpDispatchBuilder::VectorVariableBlend(OpcodeArgs, IR::OpSize ElementSize) {
   const auto Size = OpSizeFromSrc(Op);
 
@@ -5343,32 +5986,26 @@ void OpDispatchBuilder::VectorVariableBlend(OpcodeArgs, IR::OpSize ElementSize) 
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
   auto Mask = LoadXMMRegister(0);
-
-  // Each element is selected by the high bit of that element size
-  // Dest[ElementIdx] = Xmm0[ElementIndex][HighBit] ? Src : Dest;
-  //
-  // To emulate this on AArch64
-  // Arithmetic shift right by the element size, then use BSL to select the registers
-  Mask = _VSShrI(Size, ElementSize, Mask, IR::OpSizeAsBits(ElementSize) - 1);
-
-  auto Result = _VBSL(Size, Mask, Src, Dest);
+  auto Result = EmitVariableBlend(Size, ElementSize, Mask, FPR0Index + 0, Src, Dest);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
 
 void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSize) {
   const auto SrcSize = OpSizeFromSrc(Op);
-  const auto ElementSizeBits = IR::OpSizeAsBits(ElementSize);
 
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
   // Mask register is encoded within bits [7:4] of the selector. 32-bit code has only eight registers, and the CPU ignores bit 7.
   const auto Src3Selector = Op->Src[2].Literal();
-  Ref Mask = LoadXMMRegister((Src3Selector >> 4) & (Is64BitMode ? 0b1111 : 0b111));
+  const uint8_t MaskReg = (Src3Selector >> 4) & (Is64BitMode ? 0b1111 : 0b111);
+  Ref Mask = LoadXMMRegister(MaskReg);
 
-  Ref Shifted = _VSShrI(SrcSize, ElementSize, Mask, ElementSizeBits - 1);
-  Ref Result = _VBSL(SrcSize, Shifted, Src2, Src1);
+  Ref Result = EmitVariableBlend(SrcSize, ElementSize, Mask, FPR0Index + MaskReg, Src2, Src1);
+  if (SrcSize == OpSize::i128Bit && GetGuestVectorLength() == OpSize::i256Bit && (Result == Src1 || Result == Src2)) {
+    Result = _VMov(OpSize::i128Bit, Result);
+  }
   StoreResultFPR(Op, Result);
 }
 

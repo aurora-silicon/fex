@@ -1926,6 +1926,19 @@ private:
   // nothing read the register since and no signal frame could show it. Returns false otherwise.
   bool RemoveOverwrittenStore(Ref Value, int32_t XMM);
 
+  // Variable blend helper: elides sign-extension sshr when Mask is already canonical at ElementSize,
+  // reuses cached shifted masks per register/width across blends, and folds zero/all-ones/identical blends.
+  Ref EmitVariableBlend(IR::OpSize Size, IR::OpSize ElementSize, Ref Mask, int32_t MaskCacheIndex, Ref SrcTrue, Ref SrcFalse);
+
+  // Conservative lookahead: true if XMM is overwritten by a non-faulting register op before any read or
+  // faulting op in GuestBlock after Op, so RFCE can delete both AND and ANDN rather than partial-fusing.
+  bool IsXMMKilledBeforeReadInGuestBlock(OpcodeArgs, int32_t XMM) const;
+
+  // Fuses 128-bit (M & X) | (~M & Y) / (M & X) ^ (~M & Y) into VBSL when DestXMM overwrites one
+  // intermediate register (low half via SRA Load/StoreRegister, high half via direct AVXHigh SSA).
+  Ref TryEmitBitwiseSelectLow(OpcodeArgs, int32_t DestXMM, int32_t Src0XMM, int32_t Src1XMM, Ref Src0Load, Ref Src1Load);
+  Ref TryEmitBitwiseSelectHigh(int32_t DestXMM, int32_t Src0XMM, int32_t Src1XMM, Ref Src0High, Ref Src1High);
+
   // Checks once per block if the signed bytes of a register can make PMADDUBSW saturate, if the block uses the register often enough.
   void CheckPMADDUBSWCoefficients(OpcodeArgs, const X86Tables::DecodedOperand& Coefficients, bool Is256Bit);
 
@@ -2840,10 +2853,17 @@ private:
     // The index of the current instruction in the current block.
     uint32_t Index;
 
-    // XMM registers in which every byte is known to be 0 or 0xff, and the ID of the first
-    // IR node after the write. An older LoadRegister node has read another value.
-    uint16_t ByteMasks;
-    uint32_t ByteMaskSince[16];
+    // Vector registers (slots 0..15: XMM0..15 / FPR0..15, slots 16..31: AVXHigh0..15)
+    // whose lanes are known canonical masks (all-0 or all-1 at width CanonMaskWidth[slot]),
+    // known all-zero, or known all-ones, plus the IR node ID watermark after the write so
+    // older LoadRegister nodes are never misclassified.
+    uint32_t CanonMaskValid;
+    IR::OpSize CanonMaskWidth[32];
+    uint32_t CanonMaskSince[32];
+    uint32_t VectorZeroValid;
+    uint32_t VectorZeroSince[32];
+    uint32_t VectorAllOnesValid;
+    uint32_t VectorAllOnesSince[32];
 
     // GPRs (0..15) whose upper 32 bits [63:32] are known to be zero in the current block,
     // and the ID of the first IR node after the write so older LoadRegister nodes are never misclassified.
@@ -2994,36 +3014,267 @@ private:
     }
   }
 
-  // True if every byte of the vector is known to be 0 or 0xff: compare results and logic on them.
-  bool IsByteMask(Ref Node, uint32_t Depth = 0) {
+  // Returns the widest lane size (i8Bit..i128Bit) for which every lane of Node is known to be
+  // strictly all-0 or all-1 (canonical blend/compare mask), or OpSize::iUnsized if unknown.
+  // Because iUnsized(0) < i8Bit(1) < i16Bit(2) < i32Bit(4) < i64Bit(8) < i128Bit(16),
+  // a canonical mask of width W is valid for any blend with ElementSize <= W.
+  IR::OpSize GetCanonicalMaskWidth(Ref Node, uint32_t Depth = 0) {
+    if (!Node || Node == InvalidNode || Depth > 4) {
+      return OpSize::iUnsized;
+    }
     const auto Wrapped = WrapNode(Node);
     const auto* Header = GetOpHeader(Wrapped);
     switch (Header->Op) {
-    case OP_VCMPEQ:
-    case OP_VCMPEQZ:
-    case OP_VCMPTST:
-    case OP_VCMPGT:
-    case OP_VCMPGTZ:
-    case OP_VCMPLTZ: return true;
+    case OP_LOADNAMEDVECTORCONSTANT: {
+      const auto* Const = Header->C<IR::IROp_LoadNamedVectorConstant>();
+      return Const->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO ? OpSize::i128Bit : OpSize::iUnsized;
+    }
+    case OP_VECTORIMM: {
+      const auto* Imm = Header->C<IR::IROp_VectorImm>();
+      if (Imm->Immediate == 0) {
+        return OpSize::i128Bit;
+      }
+      if ((Header->ElementSize == OpSize::i8Bit && Imm->Immediate == 0xFF && Imm->ShiftAmount == 0 && !Imm->Do64BitExpansion) ||
+          (Imm->Do64BitExpansion && Imm->Immediate == 0xFF)) {
+        return OpSize::i128Bit;
+      }
+      if (Imm->Do64BitExpansion) {
+        const uint8_t Lo = Imm->Immediate & 0x0F;
+        const uint8_t Hi = (Imm->Immediate >> 4) & 0x0F;
+        if ((Lo == 0x0 || Lo == 0xF) && (Hi == 0x0 || Hi == 0xF)) {
+          return OpSize::i32Bit;
+        }
+        return OpSize::i8Bit;
+      }
+      return OpSize::iUnsized;
+    }
     case OP_LOADREGISTER: {
       const auto* Load = Header->C<IR::IROp_LoadRegister>();
-      return Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.ByteMasks >> Load->Reg) & 1) != 0 &&
-             Wrapped.ID().Value >= RegCache.ByteMaskSince[Load->Reg];
+      if (Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.CanonMaskValid >> Load->Reg) & 1U) != 0 &&
+          Wrapped.ID().Value >= RegCache.CanonMaskSince[Load->Reg]) {
+        return RegCache.CanonMaskWidth[Load->Reg];
+      }
+      return OpSize::iUnsized;
     }
-    case OP_VUMIN:
-    case OP_VUMAX:
-      if (Header->ElementSize != OpSize::i8Bit) {
-        return false;
+    case OP_VCMPEQ:
+      if (Header->Args[0].ID() == Header->Args[1].ID() && Header->Size >= OpSize::i64Bit) {
+        return std::min(OpSize::i128Bit, Header->Size);
+      }
+      [[fallthrough]];
+    case OP_VCMPGT:
+    case OP_VUCMPGT:
+    case OP_VCMPEQZ:
+    case OP_VCMPGTZ:
+    case OP_VCMPLTZ:
+    case OP_VCMPTST:
+      if (Header->Size >= OpSize::i64Bit && Header->ElementSize >= OpSize::i8Bit && Header->ElementSize <= OpSize::i64Bit) {
+        return Header->ElementSize;
+      }
+      return OpSize::iUnsized;
+    case OP_VFCMPEQ:
+    case OP_VFCMPNEQ:
+    case OP_VFCMPLT:
+    case OP_VFCMPGT:
+    case OP_VFCMPLE:
+    case OP_VFCMPORD:
+    case OP_VFCMPUNO:
+      if ((Header->Size == OpSize::i128Bit || Header->Size == OpSize::i256Bit) &&
+          (Header->ElementSize == OpSize::i32Bit || Header->ElementSize == OpSize::i64Bit)) {
+        return Header->ElementSize;
+      }
+      return OpSize::iUnsized;
+    case OP_VSSHRI: {
+      const auto* Shr = Header->C<IR::IROp_VSShrI>();
+      if ((Header->Size == OpSize::i128Bit || Header->Size == OpSize::i256Bit) && Header->ElementSize >= OpSize::i8Bit &&
+          Header->ElementSize <= OpSize::i64Bit && Shr->BitShift >= IR::OpSizeAsBits(Header->ElementSize) - 1) {
+        return Header->ElementSize;
+      }
+      return OpSize::iUnsized;
+    }
+    case OP_VNOT:
+      if (Header->Size >= OpSize::i64Bit) {
+        return std::min(GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1), std::min(OpSize::i128Bit, Header->Size));
+      }
+      return OpSize::iUnsized;
+    case OP_VXOR:
+      if (Header->Args[0].ID() == Header->Args[1].ID()) {
+        return OpSize::i128Bit;
       }
       [[fallthrough]];
     case OP_VAND:
     case OP_VANDN:
     case OP_VOR:
-    case OP_VXOR:
-      // The limit bounds the work for long chains in the upper halves of YMM registers.
-      return Depth < 3 && IsByteMask(UnwrapNode(Header->Args[0]), Depth + 1) && IsByteMask(UnwrapNode(Header->Args[1]), Depth + 1);
+    case OP_VORN:
+      if (Header->Size >= OpSize::i64Bit) {
+        const auto W0 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1);
+        if (W0 == OpSize::iUnsized) {
+          return OpSize::iUnsized;
+        }
+        const auto W1 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[1]), Depth + 1);
+        return std::min({W0, W1, std::min(OpSize::i128Bit, Header->Size)});
+      }
+      return OpSize::iUnsized;
+    case OP_VBSL:
+      if (Header->Size >= OpSize::i64Bit) {
+        const auto W0 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1);
+        if (W0 == OpSize::iUnsized) {
+          return OpSize::iUnsized;
+        }
+        const auto W1 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[1]), Depth + 1);
+        if (W1 == OpSize::iUnsized) {
+          return OpSize::iUnsized;
+        }
+        const auto W2 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[2]), Depth + 1);
+        return std::min({W0, W1, W2, std::min(OpSize::i128Bit, Header->Size)});
+      }
+      return OpSize::iUnsized;
+    case OP_VUMIN:
+    case OP_VUMAX:
+    case OP_VSMIN:
+    case OP_VSMAX:
+      if (Header->Size >= OpSize::i64Bit && Header->ElementSize >= OpSize::i8Bit && Header->ElementSize <= OpSize::i64Bit) {
+        const auto W0 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1);
+        const auto W1 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[1]), Depth + 1);
+        if (W0 >= Header->ElementSize && W1 >= Header->ElementSize) {
+          return std::min({W0, W1, std::min(OpSize::i128Bit, Header->Size)});
+        }
+      }
+      return OpSize::iUnsized;
+    case OP_VMOV:
+      if (Header->Size >= OpSize::i32Bit) {
+        return std::min(GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1), std::min(OpSize::i128Bit, Header->Size));
+      }
+      return OpSize::iUnsized;
+    case OP_VDUPELEMENT:
+      if (Header->Size >= OpSize::i64Bit) {
+        const auto W = GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1);
+        if (W == OpSize::iUnsized) {
+          return OpSize::iUnsized;
+        }
+        const auto Cap = std::min(OpSize::i128Bit, Header->Size);
+        if (Header->ElementSize == OpSize::i128Bit) {
+          return std::min(W, OpSize::i128Bit);
+        }
+        if (W >= Header->ElementSize) {
+          return Cap;
+        }
+        return std::min(W, Cap);
+      }
+      return OpSize::iUnsized;
+    case OP_VZIP:
+    case OP_VZIP2:
+    case OP_VUNZIP:
+    case OP_VUNZIP2:
+    case OP_VTRN:
+    case OP_VTRN2:
+      if (Header->Size >= OpSize::i64Bit && Header->ElementSize >= OpSize::i8Bit && Header->ElementSize <= OpSize::i64Bit) {
+        const auto W0 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1);
+        if (W0 == OpSize::iUnsized) {
+          return OpSize::iUnsized;
+        }
+        const auto W1 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[1]), Depth + 1);
+        return std::min({W0, W1, Header->ElementSize, std::min(OpSize::i128Bit, Header->Size)});
+      }
+      return OpSize::iUnsized;
+    case OP_VREV64:
+      if (Header->Size >= OpSize::i64Bit && Header->ElementSize >= OpSize::i8Bit && Header->ElementSize <= OpSize::i64Bit) {
+        const auto W = GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1);
+        if (W == OpSize::iUnsized) {
+          return OpSize::iUnsized;
+        }
+        const auto Cap = std::min(OpSize::i128Bit, Header->Size);
+        return W >= OpSize::i64Bit ? std::min(W, Cap) : std::min({W, Header->ElementSize, Cap});
+      }
+      return OpSize::iUnsized;
+    case OP_VREV32:
+      if (Header->Size >= OpSize::i64Bit && Header->ElementSize >= OpSize::i8Bit && Header->ElementSize <= OpSize::i32Bit) {
+        const auto W = GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1);
+        if (W == OpSize::iUnsized) {
+          return OpSize::iUnsized;
+        }
+        const auto Cap = std::min(OpSize::i128Bit, Header->Size);
+        return W >= OpSize::i32Bit ? std::min(W, Cap) : std::min({W, Header->ElementSize, Cap});
+      }
+      return OpSize::iUnsized;
+    case OP_VEXTR:
+      if (Header->Size == OpSize::i128Bit && Header->ElementSize >= OpSize::i8Bit && Header->ElementSize <= OpSize::i64Bit) {
+        const auto* Extr = Header->C<IR::IROp_VExtr>();
+        const uint32_t ByteShift = Extr->Index * IR::OpSizeToSize(Header->ElementSize);
+        if (ByteShift >= 16) {
+          return OpSize::iUnsized;
+        }
+        const auto W0 = GetCanonicalMaskWidth(UnwrapNode(Extr->VectorUpper), Depth + 1);
+        if (W0 == OpSize::iUnsized) {
+          return OpSize::iUnsized;
+        }
+        const auto W1 = GetCanonicalMaskWidth(UnwrapNode(Extr->VectorLower), Depth + 1);
+        const uint32_t AlignBytes = ByteShift == 0 ? 16U : (ByteShift & (~ByteShift + 1U));
+        const IR::OpSize AlignSize = AlignBytes >= 16 ? OpSize::i128Bit :
+                                     AlignBytes >= 8  ? OpSize::i64Bit :
+                                     AlignBytes >= 4  ? OpSize::i32Bit :
+                                     AlignBytes >= 2  ? OpSize::i16Bit :
+                                                        OpSize::i8Bit;
+        return std::min({W0, W1, AlignSize});
+      }
+      return OpSize::iUnsized;
+    case OP_VINSELEMENT:
+      if (Header->Size >= OpSize::i64Bit && Header->ElementSize >= OpSize::i8Bit && Header->ElementSize <= OpSize::i128Bit) {
+        const auto W0 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[0]), Depth + 1);
+        if (W0 == OpSize::iUnsized) {
+          return OpSize::iUnsized;
+        }
+        const auto W1 = GetCanonicalMaskWidth(UnwrapNode(Header->Args[1]), Depth + 1);
+        return std::min({W0, W1, Header->ElementSize, std::min(OpSize::i128Bit, Header->Size)});
+      }
+      return OpSize::iUnsized;
+    default: return OpSize::iUnsized;
+    }
+  }
+
+  bool IsVectorKnownZero(Ref Node, uint32_t Depth = 0) {
+    if (!Node || Node == InvalidNode || Depth > 3) {
+      return false;
+    }
+    const auto Wrapped = WrapNode(Node);
+    const auto* Header = GetOpHeader(Wrapped);
+    switch (Header->Op) {
+    case OP_LOADNAMEDVECTORCONSTANT:
+      return Header->C<IR::IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO;
+    case OP_VECTORIMM: return Header->C<IR::IROp_VectorImm>()->Immediate == 0;
+    case OP_VXOR: return Header->Args[0].ID() == Header->Args[1].ID();
+    case OP_VMOV: return IsVectorKnownZero(UnwrapNode(Header->Args[0]), Depth + 1);
+    case OP_LOADREGISTER: {
+      const auto* Load = Header->C<IR::IROp_LoadRegister>();
+      return Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.VectorZeroValid >> Load->Reg) & 1U) != 0 &&
+             Wrapped.ID().Value >= RegCache.VectorZeroSince[Load->Reg];
+    }
     default: return false;
     }
+  }
+
+  bool IsVectorKnownAllOnes(Ref Node, uint32_t Depth = 0) {
+    if (!Node || Node == InvalidNode || Depth > 3) {
+      return false;
+    }
+    const auto Wrapped = WrapNode(Node);
+    const auto* Header = GetOpHeader(Wrapped);
+    if (Header->Size >= OpSize::i128Bit && IsValueVectorAllOnes(Wrapped)) {
+      return true;
+    }
+    switch (Header->Op) {
+    case OP_VMOV: return Header->Size >= OpSize::i128Bit && IsVectorKnownAllOnes(UnwrapNode(Header->Args[0]), Depth + 1);
+    case OP_LOADREGISTER: {
+      const auto* Load = Header->C<IR::IROp_LoadRegister>();
+      return Load->Class == RegClass::FPR && Load->Reg < 16 && ((RegCache.VectorAllOnesValid >> Load->Reg) & 1U) != 0 &&
+             Wrapped.ID().Value >= RegCache.VectorAllOnesSince[Load->Reg];
+    }
+    default: return false;
+    }
+  }
+
+  // True if every byte of the vector is known to be 0 or 0xff: compare results and logic on them.
+  bool IsByteMask(Ref Node) {
+    return GetCanonicalMaskWidth(Node) >= OpSize::i8Bit;
   }
 
   // Copies the sign bit of every byte to the whole byte.
@@ -3042,7 +3293,9 @@ private:
       Mask &= Mask - 1;
     }
     RegCache.LastDefValid = 0;
-    RegCache.ByteMasks = 0;
+    RegCache.CanonMaskValid = 0;
+    RegCache.VectorZeroValid = 0;
+    RegCache.VectorAllOnesValid = 0;
     RegCache.Upper32Zero = 0;
     ClearVectorParts();
   }
@@ -3062,6 +3315,10 @@ private:
     // For PMADDUBSW and then PMADDWD:
     ProductSum, // The value of the register, if it is the result of PMADDUBSWOpImpl.
     NotOnes,    // A GPR. Zero if all 16-bit elements are one.
+    // Sign-extended variable blend masks reused across multiple blends from the same register.
+    BlendMask8,
+    BlendMask32,
+    BlendMask64,
     Count,
   };
 
@@ -3209,9 +3466,10 @@ private:
       RegCache.Upper32Zero &= ~(1U << (Index - GPR0Index));
     } else if (Index >= FPR0Index) {
       InvalidateVectorParts(Index);
-      if (Index <= FPR15Index) {
-        RegCache.ByteMasks &= ~(1U << (Index - FPR0Index));
-      }
+      const uint32_t SlotBit = 1U << (Index - FPR0Index);
+      RegCache.CanonMaskValid &= ~SlotBit;
+      RegCache.VectorZeroValid &= ~SlotBit;
+      RegCache.VectorAllOnesValid &= ~SlotBit;
     }
   }
 
@@ -3387,11 +3645,28 @@ private:
       RegCache.Upper32ZeroSince[GPR] = DualListData.ListSize() / sizeof(OrderedNode);
     } else if (Index >= FPR0Index) {
       InvalidateVectorParts(Index);
-      if (Index <= FPR15Index) {
-        const uint32_t XMM = Index - FPR0Index;
-        const bool ByteMask = IsByteMask(Value);
-        RegCache.ByteMasks = (RegCache.ByteMasks & ~(1U << XMM)) | (uint32_t(ByteMask) << XMM);
-        RegCache.ByteMaskSince[XMM] = DualListData.ListSize() / sizeof(OrderedNode);
+      const uint32_t Slot = Index - FPR0Index;
+      const uint32_t SlotBit = 1U << Slot;
+      const uint32_t Watermark = DualListData.ListSize() / sizeof(OrderedNode);
+      const IR::OpSize MaskWidth = GetCanonicalMaskWidth(Value);
+      if (MaskWidth != OpSize::iUnsized) {
+        RegCache.CanonMaskValid |= SlotBit;
+        RegCache.CanonMaskWidth[Slot] = MaskWidth;
+        RegCache.CanonMaskSince[Slot] = Watermark;
+      } else {
+        RegCache.CanonMaskValid &= ~SlotBit;
+      }
+      if (IsVectorKnownZero(Value)) {
+        RegCache.VectorZeroValid |= SlotBit;
+        RegCache.VectorZeroSince[Slot] = Watermark;
+      } else {
+        RegCache.VectorZeroValid &= ~SlotBit;
+      }
+      if (IsVectorKnownAllOnes(Value)) {
+        RegCache.VectorAllOnesValid |= SlotBit;
+        RegCache.VectorAllOnesSince[Slot] = Watermark;
+      } else {
+        RegCache.VectorAllOnesValid &= ~SlotBit;
       }
     }
   }

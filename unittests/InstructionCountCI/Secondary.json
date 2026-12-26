@@ -3015,15 +3015,14 @@
       ]
     },
     "shufps xmm0, xmm1, 00000000b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Duplicate selected element between each 64-bit segment",
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v16.s[0]",
-        "dup v3.4s, v17.s[0]",
-        "zip1 v16.2d, v2.2d, v3.2d"
+        "zip1 v2.4s, v16.4s, v17.4s",
+        "zip1 v16.4s, v2.4s, v2.4s"
       ]
     },
     "shufps xmm0, xmm1, 00000101b": {
@@ -3039,27 +3038,25 @@
       ]
     },
     "shufps xmm0, xmm1, 00001010b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Duplicate selected element between each 64-bit segment",
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v16.s[2]",
-        "dup v3.4s, v17.s[0]",
-        "zip1 v16.2d, v2.2d, v3.2d"
+        "ext v2.16b, v16.16b, v17.16b, #4",
+        "trn2 v16.4s, v2.4s, v2.4s"
       ]
     },
     "shufps xmm0, xmm1, 00001111b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Duplicate selected element between each 64-bit segment",
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v16.s[3]",
-        "dup v3.4s, v17.s[0]",
-        "zip1 v16.2d, v2.2d, v3.2d"
+        "ext v2.16b, v16.16b, v17.16b, #4",
+        "zip2 v16.4s, v2.4s, v2.4s"
       ]
     },
     "shufps xmm0, xmm1, 01010000b": {
@@ -3075,15 +3072,14 @@
       ]
     },
     "shufps xmm0, xmm1, 01010101b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Duplicate selected element between each 64-bit segment",
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v16.s[1]",
-        "dup v3.4s, v17.s[1]",
-        "zip1 v16.2d, v2.2d, v3.2d"
+        "zip1 v2.4s, v16.4s, v17.4s",
+        "zip2 v16.4s, v2.4s, v2.4s"
       ]
     },
     "shufps xmm0, xmm1, 01011010b": {
@@ -3099,15 +3095,14 @@
       ]
     },
     "shufps xmm0, xmm1, 01011111b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Duplicate selected element between each 64-bit segment",
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v16.s[3]",
-        "dup v3.4s, v17.s[1]",
-        "zip1 v16.2d, v2.2d, v3.2d"
+        "ext v2.16b, v16.16b, v17.16b, #8",
+        "trn2 v16.4s, v2.4s, v2.4s"
       ]
     },
     "shufps xmm0, xmm1, 10100000b": {
@@ -3135,15 +3130,14 @@
       ]
     },
     "shufps xmm0, xmm1, 10101010b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Duplicate selected element between each 64-bit segment",
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v16.s[2]",
-        "dup v3.4s, v17.s[2]",
-        "zip1 v16.2d, v2.2d, v3.2d"
+        "zip2 v2.4s, v16.4s, v17.4s",
+        "zip1 v16.4s, v2.4s, v2.4s"
       ]
     },
     "shufps xmm0, xmm1, 10101111b": {
@@ -3420,25 +3414,23 @@
       ]
     },
     "shufps xmm0, xmm1, 11111111b": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": [
         "Duplicate selected element between each 64-bit segment",
         "0x0f 0xc6"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.4s, v16.s[3]",
-        "dup v3.4s, v17.s[3]",
-        "zip1 v16.2d, v2.2d, v3.2d"
+        "zip2 v2.4s, v16.4s, v17.4s",
+        "zip2 v16.4s, v2.4s, v2.4s"
       ]
     },
     "shufps xmm0, [rax], 0": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "0x0f 0xc6",
       "ExpectedArm64ASM": [
         "ldr q2, [x4]",
-        "dup v3.4s, v16.s[0]",
-        "dup v2.4s, v2.s[0]",
-        "zip1 v16.2d, v3.2d, v2.2d"
+        "zip1 v2.4s, v16.4s, v2.4s",
+        "zip1 v16.4s, v2.4s, v2.4s"
       ]
     },
     "shufps xmm0, xmm1, 1": {
@@ -3474,13 +3466,12 @@
       ]
     },
     "shufps xmm0, [rax], 0xFF": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "0x0f 0xc6",
       "ExpectedArm64ASM": [
         "ldr q2, [x4]",
-        "dup v3.4s, v16.s[3]",
-        "dup v2.4s, v2.s[3]",
-        "zip1 v16.2d, v3.2d, v2.2d"
+        "zip2 v2.4s, v16.4s, v2.4s",
+        "zip2 v16.4s, v2.4s, v2.4s"
       ]
     },
     "shufps xmm11, xmm11, 0x0": {
