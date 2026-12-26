@@ -18,12 +18,27 @@ namespace FEXCore::IR {
 class IREmitter;
 class OrderedNode;
 
+struct LoopInvariantReadOnlyQuery {
+  using QueryFn = bool (*)(void* UserData, uint64_t Address, uint64_t Size, uint64_t GuestEntry, bool* SameImageSection);
+
+  QueryFn IsRangeReadOnly {};
+  void* UserData {};
+  uint64_t GuestEntry {};
+  fextl::vector<uint64_t>* OutROCodePages {};
+  bool* OutHasCrossImageROPage {};
+
+  bool IsEnabled() const {
+    return IsRangeReadOnly != nullptr;
+  }
+};
+
 struct LoopInvariantHoistConfig {
   uint32_t NumDynamicGPRs {};
   uint32_t NumDynamicFPRs {};
   uint32_t NumPairGPRs {};
   uint32_t FirstFlagReg {};
   uint64_t AllRegisters {};
+  const LoopInvariantReadOnlyQuery* ReadOnlyQuery {};
 };
 
 // Identifies single-entry natural loops, hoists loop-invariant values into loop
@@ -90,6 +105,12 @@ private:
     uint32_t Next {};
   };
 
+  struct ROPageCacheEntry {
+    uint64_t PageBase {};
+    bool IsRO {};
+    bool SameImageSection {};
+  };
+
   struct ContextRange {
     uint32_t Begin {};
     uint32_t End {};
@@ -104,6 +125,8 @@ private:
       NamedVectorConst,
       NamedVectorIndexedConst,
       LoadContext,
+      ReadOnlyLoadMem,
+      ReadOnlyLoadMemSigned,
       PureOp,
     };
 
@@ -120,6 +143,11 @@ private:
     int32_t Child0 {-1};
     int32_t Child1 {-1};
     int32_t Child2 {-1};
+
+    // Proven read-only load metadata (derived from key; used to record CodePages on emission).
+    uint64_t ROGuestAddr {};
+    uint8_t ROByteSize {};
+    bool ROSameImageSection {};
 
     // Per-loop statistics reset per loop.
     uint32_t Cost {};
@@ -173,6 +201,9 @@ private:
   fextl::vector<uint32_t> WorkQueue;
   fextl::vector<uint64_t> BlockPrePinnedOutMask;
   fextl::vector<BlockPinEntry> RawBlockPins;
+
+  // Per-compile 4 KiB page read-only query memoization cache (cleared once per Run).
+  fextl::vector<ROPageCacheEntry> ROPageCache;
 
   // Persistent per-loop analysis scratch storage.
   fextl::vector<ContextRange> WrittenContextRanges;

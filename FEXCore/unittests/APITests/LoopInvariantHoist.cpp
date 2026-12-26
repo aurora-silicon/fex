@@ -5,6 +5,7 @@
 #include "Interface/IR/IREmitter.h"
 #include "Interface/IR/PassManager.h"
 #include "Interface/IR/Passes.h"
+#include "Interface/IR/Passes/LoopInvariantHoist.h"
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
 #include "Interface/IR/RegisterAllocationData.h"
 
@@ -121,7 +122,7 @@ struct ConfigScope {
 
 template<typename BuildFn>
 RunResult RunRAAndValidate(BuildFn&& Build, uint32_t NumGPR = 10, uint32_t NumFPR = 14, uint32_t PairRegs = 4, bool EnableLICM = true,
-                           bool Quick = false) {
+                           bool Quick = false, const LoopInvariantReadOnlyQuery* ROQuery = nullptr) {
   FEXCore::Utils::PooledAllocatorMalloc Alloc;
   IREmitter IREmit(Alloc, false);
   Build(IREmit);
@@ -136,12 +137,14 @@ RunResult RunRAAndValidate(BuildFn&& Build, uint32_t NumGPR = 10, uint32_t NumFP
     auto* RAPass = PM.GetPass<RegisterAllocationPass>("RA");
     REQUIRE(RAPass != nullptr);
     ConfigureRA(RAPass, NumGPR, NumFPR, PairRegs);
-    PM.Run(&IREmit, true);
+    PM.Run(&IREmit, true, ROQuery);
   } else {
     auto RAPassOwner = CreateRegisterAllocationPass(nullptr, false, EnableLICM);
     auto* RAPass = static_cast<RegisterAllocationPass*>(RAPassOwner.get());
     ConfigureRA(RAPass, NumGPR, NumFPR, PairRegs);
+    RAPass->SetReadOnlyMemoryQuery(ROQuery);
     RAPass->Run(&IREmit);
+    RAPass->SetReadOnlyMemoryQuery(nullptr);
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
     auto Validator = Validation::CreateIRValidation();
@@ -1075,4 +1078,572 @@ TEST_CASE("LICM: Respects AVXHighPromotion NumPinnedFPRs and preserves preheader
     REQUIRE(FreshPreheader->CountOp(OP_LOADNAMEDVECTORCONSTANT) == 1);
     REQUIRE(ResMismatch.FindBlock(1)->CountOp(OP_LOADNAMEDVECTORCONSTANT) == 0);
   }
+}
+
+namespace {
+struct MockROPage {
+  uint64_t PageBase {};
+  bool SameImage {true};
+};
+
+struct MockROContext {
+  std::vector<MockROPage> ROPages;
+  uint32_t CallCount {};
+  std::vector<uint64_t> QueriedAddrs;
+  fextl::vector<uint64_t> OutROCodePages;
+  bool OutHasCrossImageROPage {false};
+
+  static bool Callback(void* UserData, uint64_t Address, uint64_t Size, uint64_t, bool* SameImageSection) {
+    auto* Self = static_cast<MockROContext*>(UserData);
+    ++Self->CallCount;
+    Self->QueriedAddrs.push_back(Address);
+    if (SameImageSection) {
+      *SameImageSection = false;
+    }
+    if (Size == 0 || Address + Size < Address) {
+      return false;
+    }
+    // Every 4 KiB page covered by [Address, Address + Size) must be present in ROPages.
+    bool AllSame = true;
+    const uint64_t First = Address & ~0xFFFULL;
+    const uint64_t Last = (Address + Size - 1ULL) & ~0xFFFULL;
+    for (uint64_t P = First;; P += 0x1000ULL) {
+      auto It = std::find_if(Self->ROPages.begin(), Self->ROPages.end(), [P](const MockROPage& E) { return E.PageBase == P; });
+      if (It == Self->ROPages.end()) {
+        return false;
+      }
+      AllSame &= It->SameImage;
+      if (P == Last) {
+        break;
+      }
+    }
+    if (SameImageSection) {
+      *SameImageSection = AllSame;
+    }
+    return true;
+  }
+
+  LoopInvariantReadOnlyQuery MakeQuery(uint64_t GuestEntry = 0x10000ULL) {
+    return LoopInvariantReadOnlyQuery {
+      .IsRangeReadOnly = &MockROContext::Callback,
+      .UserData = this,
+      .GuestEntry = GuestEntry,
+      .OutROCodePages = &OutROCodePages,
+      .OutHasCrossImageROPage = &OutHasCrossImageROPage,
+    };
+  }
+};
+} // namespace
+
+TEST_CASE("LICM: Proven read-only .rdata loads hoist across storing loops, non-header blocks, and abs32", "[LICM]") {
+  SECTION("Storing loop hoists RIP-relative FP/SIMD .rdata loads and tracks SameImageSection") {
+    for (bool SameImage : {true, false}) {
+      MockROContext Mock;
+      // GuestEntry = 0x10000, EntrypointOffset(0x10000) -> 0x20000.
+      Mock.ROPages.push_back({0x20000ULL, SameImage});
+      auto Query = Mock.MakeQuery(0x10000ULL);
+
+      auto Res = RunRAAndValidate(
+        [](IREmitter& IREmit) {
+          auto B = CreateSimpleLoopSkeleton(IREmit);
+          IREmit.SetCurrentCodeBlock(B.Entry);
+          StoreGPR(IREmit, 1, IREmit._Constant(0));
+          IREmit._Jump(B.Loop);
+
+          IREmit.SetCurrentCodeBlock(B.Loop);
+          Ref InPtr = IREmit._LoadRegister(4, RegClass::GPR, OpSize::i64Bit);
+          Ref OutPtr = IREmit._LoadRegister(5, RegClass::GPR, OpSize::i64Bit);
+          Ref Idx = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+          Ref Elem = IREmit._LoadMem(RegClass::FPR, OpSize::i128Bit, InPtr, Idx, OpSize::i128Bit, MemOffsetType::SXTX, 16);
+
+          Ref Anchor = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10000);
+          Ref Scale =
+            IREmit._LoadMem(RegClass::FPR, OpSize::i128Bit, Anchor, IREmit._InlineConstant(0x00), OpSize::i128Bit, MemOffsetType::SXTX, 1);
+          Ref Bias =
+            IREmit._LoadMem(RegClass::FPR, OpSize::i128Bit, Anchor, IREmit._InlineConstant(0x10), OpSize::i128Bit, MemOffsetType::SXTX, 1);
+          Ref Prod = IREmit._VFMul(OpSize::i128Bit, OpSize::i32Bit, Elem, Scale);
+          Ref Sum = IREmit._VFAdd(OpSize::i128Bit, OpSize::i32Bit, Prod, Bias);
+          // Store inside loop must NOT block proven-RO .rdata hoisting.
+          IREmit._StoreMem(RegClass::FPR, OpSize::i128Bit, Sum, OutPtr, Idx, OpSize::i128Bit, MemOffsetType::SXTX, 16);
+          EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+          IREmit.SetCurrentCodeBlock(B.Exit);
+          EmitExit(IREmit);
+        },
+        10, 14, 4, true, false, &Query);
+
+      REQUIRE(Res.SpillOps == 0);
+      REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 2);
+      REQUIRE(Res.FindBlock(0)->CountOp(OP_ENTRYPOINTOFFSET) == 1);
+      // Loop retains only the array element load; both .rdata loads and RIP anchor are gone.
+      REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 1);
+      REQUIRE(Res.FindBlock(1)->CountOp(OP_ENTRYPOINTOFFSET) == 0);
+      // Per-4KiB-page memoization: 2 loads in 0x20000 call IsRangeReadOnly only ONCE.
+      REQUIRE(Mock.CallCount == 1);
+      REQUIRE(Mock.OutROCodePages.size() == 1);
+      REQUIRE(Mock.OutROCodePages[0] == 0x20000ULL);
+      REQUIRE(Mock.OutHasCrossImageROPage == !SameImage);
+    }
+  }
+
+  SECTION("Non-header block .rdata branch threshold load hoists into preheader") {
+    MockROContext Mock;
+    Mock.ROPages.push_back({0x20000ULL, true});
+    auto Query = Mock.MakeQuery(0x10000ULL);
+
+    auto Res = RunRAAndValidate(
+      [](IREmitter& IREmit) {
+        IREmit.ReownOrClaimBuffer();
+        auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 5, 0, 0);
+        OrderedNode* Entry = IREmit.CreateCodeNode(true, 0);
+        OrderedNode* Loop = IREmit.CreateCodeNode(false, 16);
+        OrderedNode* ThenB = IREmit.CreateCodeNode(false, 32);
+        OrderedNode* JoinB = IREmit.CreateCodeNode(false, 64);
+        OrderedNode* Exit = IREmit.CreateCodeNode(false, 96);
+        Header.first->Blocks = IREmit.WrapNode(Entry);
+        IREmit.LinkCodeBlocks(Entry, Loop);
+        IREmit.LinkCodeBlocks(Loop, ThenB);
+        IREmit.LinkCodeBlocks(ThenB, JoinB);
+        IREmit.LinkCodeBlocks(JoinB, Exit);
+
+        IREmit.SetCurrentCodeBlock(Entry);
+        StoreGPR(IREmit, 1, IREmit._Constant(0));
+        IREmit._Jump(Loop);
+
+        IREmit.SetCurrentCodeBlock(Loop);
+        Ref Idx = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+        Ref Bit = IREmit._And(OpSize::i64Bit, Idx, IREmit._InlineConstant(1));
+        IREmit._CondJump(Bit, IREmit._InlineConstant(0), ThenB, JoinB, CondClass::NEQ, OpSize::i64Bit);
+
+        IREmit.SetCurrentCodeBlock(ThenB);
+        Ref Anchor = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10000);
+        Ref Eps = IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Anchor, IREmit._InlineConstant(0x20), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+        Ref Cur = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+        IREmit._FCmp(OpSize::i32Bit, Cur, Eps);
+        IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Exit, JoinB, CondClass::UGT, OpSize::iInvalid, true);
+
+        IREmit.SetCurrentCodeBlock(JoinB);
+        EmitSimpleLoopLatch(IREmit, Loop, Exit);
+
+        IREmit.SetCurrentCodeBlock(Exit);
+        EmitExit(IREmit);
+      },
+      10, 14, 4, true, false, &Query);
+
+    REQUIRE(Res.SpillOps == 0);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 1);
+    REQUIRE(Res.FindBlock(2)->CountOp(OP_LOADMEM) == 0);
+    REQUIRE(Res.FindBlock(2)->CountOp(OP_ENTRYPOINTOFFSET) == 0);
+    REQUIRE(Mock.CallCount == 1);
+    REQUIRE(Mock.OutROCodePages.size() == 1);
+    REQUIRE(Mock.OutROCodePages[0] == 0x20000ULL);
+  }
+
+  SECTION("32-bit/WOW64 absolute [abs32] .rdata load and LoadMemSigned hoist into preheader") {
+    MockROContext Mock;
+    Mock.ROPages.push_back({0x00480000ULL, true});
+    auto Query = Mock.MakeQuery(0x00401000ULL);
+
+    auto Res = RunRAAndValidate(
+      [](IREmitter& IREmit) {
+        auto B = CreateSimpleLoopSkeleton(IREmit);
+        IREmit.SetCurrentCodeBlock(B.Entry);
+        StoreGPR(IREmit, 1, IREmit._Constant(0));
+        IREmit._Jump(B.Loop);
+
+        IREmit.SetCurrentCodeBlock(B.Loop);
+        // 1-insn hi-anchor Constant(0x00480000) + InlineConstant(0x20) -> 0x00480020.
+        Ref HiBase = IREmit._Constant(0x00480000);
+        Ref Scale = IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, HiBase, IREmit._InlineConstant(0x20), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+        Ref AccF =
+          IREmit._VFMulScalarInsert(OpSize::i128Bit, OpSize::i32Bit, IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit), Scale, false);
+        StoreFPR(IREmit, 0, AccF, OpSize::i128Bit);
+
+        // Exact abs32 constant + Invalid offset for LoadMemSigned.
+        Ref ExactAddr = IREmit._Constant(0x00480040);
+        Ref SignedC = IREmit._LoadMemSigned(OpSize::i64Bit, OpSize::i32Bit, ExactAddr, IREmit.Invalid(), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+        Ref AccG = IREmit._Add(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), SignedC);
+        StoreGPR(IREmit, 0, AccG);
+        EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+        IREmit.SetCurrentCodeBlock(B.Exit);
+        EmitExit(IREmit);
+      },
+      10, 14, 4, true, false, &Query);
+
+    REQUIRE(Res.SpillOps == 0);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 1);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEMSIGNED) == 1);
+    REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 0);
+    REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEMSIGNED) == 0);
+    REQUIRE(Mock.CallCount == 1);
+    REQUIRE(Mock.OutROCodePages.size() == 1);
+    REQUIRE(Mock.OutROCodePages[0] == 0x00480000ULL);
+  }
+
+  SECTION("Writable loads and LoadMemTSO are never hoisted") {
+    MockROContext Mock;
+    // 0x20000 is RO (used by LoadMemTSO), 0x30000 is NOT in ROPages (writable).
+    Mock.ROPages.push_back({0x20000ULL, true});
+    auto Query = Mock.MakeQuery(0x10000ULL);
+
+    auto Res = RunRAAndValidate(
+      [](IREmitter& IREmit) {
+        auto B = CreateSimpleLoopSkeleton(IREmit);
+        IREmit.SetCurrentCodeBlock(B.Entry);
+        StoreGPR(IREmit, 1, IREmit._Constant(0));
+        IREmit._Jump(B.Loop);
+
+        IREmit.SetCurrentCodeBlock(B.Loop);
+        Ref RWAnchor = IREmit._EntrypointOffset(OpSize::i64Bit, 0x20000); // 0x30000 (writable)
+        Ref RWVal =
+          IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, RWAnchor, IREmit._InlineConstant(0x10), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+        StoreFPR(IREmit, 0,
+                 IREmit._VFAddScalarInsert(OpSize::i128Bit, OpSize::i32Bit, IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit), RWVal, false),
+                 OpSize::i128Bit);
+
+        Ref ROAnchor = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10000); // 0x20000 (RO, but LoadMemTSO)
+        Ref TSOVal = IREmit._LoadMemTSO(RegClass::GPR, OpSize::i64Bit, ROAnchor, IREmit.Invalid(), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+        StoreGPR(IREmit, 0, IREmit._Add(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), TSOVal));
+        EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+        IREmit.SetCurrentCodeBlock(B.Exit);
+        EmitExit(IREmit);
+      },
+      10, 14, 4, true, false, &Query);
+
+    REQUIRE(Res.SpillOps == 0);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 0);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEMTSO) == 0);
+    REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 1);
+    REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEMTSO) == 1);
+    REQUIRE(Mock.OutROCodePages.empty());
+  }
+
+  SECTION("Page-straddling loads require both pages RO and record both pages") {
+    // Subcase A: 0x20000 is RO, 0x21000 is RW -> straddling 16-byte load at 0x20FF8 MUST NOT hoist.
+    {
+      MockROContext Mock;
+      Mock.ROPages.push_back({0x20000ULL, true});
+      auto Query = Mock.MakeQuery(0x10000ULL);
+
+      auto Res = RunRAAndValidate(
+        [](IREmitter& IREmit) {
+          auto B = CreateSimpleLoopSkeleton(IREmit);
+          IREmit.SetCurrentCodeBlock(B.Entry);
+          StoreGPR(IREmit, 1, IREmit._Constant(0));
+          IREmit._Jump(B.Loop);
+
+          IREmit.SetCurrentCodeBlock(B.Loop);
+          Ref Anchor = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10FF8); // 0x20FF8
+          Ref Straddle = IREmit._LoadMem(RegClass::FPR, OpSize::i128Bit, Anchor, IREmit.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+          StoreFPR(IREmit, 0, IREmit._VFMul(OpSize::i128Bit, OpSize::i32Bit, IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit), Straddle),
+                   OpSize::i128Bit);
+          EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+          IREmit.SetCurrentCodeBlock(B.Exit);
+          EmitExit(IREmit);
+        },
+        10, 14, 4, true, false, &Query);
+
+      REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 0);
+      REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 1);
+      REQUIRE(Mock.CallCount == 2); // Checked 0x20000 (true), then 0x21000 (false).
+      REQUIRE(Mock.OutROCodePages.empty());
+    }
+
+    // Subcase B: Both 0x20000 (same image) and 0x21000 (cross image) are RO -> hoists and records BOTH pages + cross-image flag.
+    {
+      MockROContext Mock;
+      Mock.ROPages.push_back({0x20000ULL, true});
+      Mock.ROPages.push_back({0x21000ULL, false});
+      auto Query = Mock.MakeQuery(0x10000ULL);
+
+      auto Res = RunRAAndValidate(
+        [](IREmitter& IREmit) {
+          auto B = CreateSimpleLoopSkeleton(IREmit);
+          IREmit.SetCurrentCodeBlock(B.Entry);
+          StoreGPR(IREmit, 1, IREmit._Constant(0));
+          IREmit._Jump(B.Loop);
+
+          IREmit.SetCurrentCodeBlock(B.Loop);
+          Ref Anchor = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10FF8); // 0x20FF8
+          Ref Straddle = IREmit._LoadMem(RegClass::FPR, OpSize::i128Bit, Anchor, IREmit.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+          StoreFPR(IREmit, 0, IREmit._VFMul(OpSize::i128Bit, OpSize::i32Bit, IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit), Straddle),
+                   OpSize::i128Bit);
+          EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+          IREmit.SetCurrentCodeBlock(B.Exit);
+          EmitExit(IREmit);
+        },
+        10, 14, 4, true, false, &Query);
+
+      REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 1);
+      REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 0);
+      REQUIRE(Mock.CallCount == 2);
+      REQUIRE(Mock.OutROCodePages.size() == 2);
+      REQUIRE(std::find(Mock.OutROCodePages.begin(), Mock.OutROCodePages.end(), 0x20000ULL) != Mock.OutROCodePages.end());
+      REQUIRE(std::find(Mock.OutROCodePages.begin(), Mock.OutROCodePages.end(), 0x21000ULL) != Mock.OutROCodePages.end());
+      REQUIRE(Mock.OutHasCrossImageROPage == true);
+    }
+  }
+
+  SECTION("Per-4KiB-page memoization queries each page once across 6 loads and records PureOp-wrapped RO pages") {
+    MockROContext Mock;
+    Mock.ROPages.push_back({0x20000ULL, true});
+    Mock.ROPages.push_back({0x21000ULL, false});
+    auto Query = Mock.MakeQuery(0x10000ULL);
+
+    auto Res = RunRAAndValidate(
+      [](IREmitter& IREmit) {
+        auto B = CreateSimpleLoopSkeleton(IREmit);
+        IREmit.SetCurrentCodeBlock(B.Entry);
+        StoreGPR(IREmit, 1, IREmit._Constant(0));
+        IREmit._Jump(B.Loop);
+
+        IREmit.SetCurrentCodeBlock(B.Loop);
+        Ref Anchor0 = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10000); // 0x20000
+        Ref Acc = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+        for (int i = 0; i < 4; ++i) {
+          Ref C =
+            IREmit._LoadMem(RegClass::FPR, OpSize::i128Bit, Anchor0, IREmit._InlineConstant(i * 16), OpSize::i128Bit, MemOffsetType::SXTX, 1);
+          Acc = IREmit._VFAdd(OpSize::i128Bit, OpSize::i32Bit, Acc, C);
+        }
+        // Two loads in 0x21000, one wrapped in a PureOp (VDupElement) so the LoadMem is emitted as a child dependency.
+        Ref Anchor1 = IREmit._EntrypointOffset(OpSize::i64Bit, 0x11000); // 0x21000
+        Ref Scalar =
+          IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Anchor1, IREmit._InlineConstant(0x00), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+        Ref Dup = IREmit._VDupElement(OpSize::i128Bit, OpSize::i32Bit, Scalar, 0);
+        Ref Vec = IREmit._LoadMem(RegClass::FPR, OpSize::i128Bit, Anchor1, IREmit._InlineConstant(0x10), OpSize::i128Bit, MemOffsetType::SXTX, 1);
+        Acc = IREmit._VFMul(OpSize::i128Bit, OpSize::i32Bit, Acc, Dup);
+        Acc = IREmit._VFAdd(OpSize::i128Bit, OpSize::i32Bit, Acc, Vec);
+        StoreFPR(IREmit, 0, Acc, OpSize::i128Bit);
+        EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+        IREmit.SetCurrentCodeBlock(B.Exit);
+        EmitExit(IREmit);
+      },
+      10, 14, 4, true, false, &Query);
+
+    REQUIRE(Res.SpillOps == 0);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 6);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_VDUPELEMENT) == 1);
+    REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 0);
+    REQUIRE(Res.FindBlock(1)->CountOp(OP_VDUPELEMENT) == 0);
+    // 6 loads across 2 pages -> exactly 2 calls to IsRangeReadOnly!
+    REQUIRE(Mock.CallCount == 2);
+    REQUIRE(Mock.OutROCodePages.size() == 2);
+    REQUIRE(Mock.OutHasCrossImageROPage == true);
+  }
+}
+
+TEST_CASE("LICM: OP_SWITCHJUMP CFG edges, preheader redirection, and irreducible rejection", "[LICM]") {
+  SECTION("SwitchJump inside loop body discovers natural loop and hoists RO load") {
+    MockROContext Mock;
+    Mock.ROPages.push_back({0x20000ULL, true});
+    auto Query = Mock.MakeQuery(0x10000ULL);
+
+    auto Res = RunRAAndValidate(
+      [](IREmitter& IREmit) {
+        IREmit.ReownOrClaimBuffer();
+        auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 6, 0, 0);
+        OrderedNode* Entry = IREmit.CreateCodeNode(true, 0);
+        OrderedNode* Loop = IREmit.CreateCodeNode(false, 16);
+        OrderedNode* Case0 = IREmit.CreateCodeNode(false, 32);
+        OrderedNode* Case1 = IREmit.CreateCodeNode(false, 48);
+        OrderedNode* Latch = IREmit.CreateCodeNode(false, 64);
+        OrderedNode* Exit = IREmit.CreateCodeNode(false, 80);
+        Header.first->Blocks = IREmit.WrapNode(Entry);
+        IREmit.LinkCodeBlocks(Entry, Loop);
+        IREmit.LinkCodeBlocks(Loop, Case0);
+        IREmit.LinkCodeBlocks(Case0, Case1);
+        IREmit.LinkCodeBlocks(Case1, Latch);
+        IREmit.LinkCodeBlocks(Latch, Exit);
+
+        IREmit.SetCurrentCodeBlock(Entry);
+        StoreGPR(IREmit, 1, IREmit._Constant(0));
+        IREmit._Jump(Loop);
+
+        IREmit.SetCurrentCodeBlock(Loop);
+        Ref Idx = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+        Ref Sel = IREmit._And(OpSize::i64Bit, Idx, IREmit._InlineConstant(1));
+        const std::array<OrderedNodeWrapper, 2> Targets {IREmit.ViewIR().WrapNode(Case0), IREmit.ViewIR().WrapNode(Case1)};
+        const uint32_t TableOff = IREmit.AllocateSwitchJumpTable(Targets);
+        IREmit._SwitchJump(OpSize::i64Bit, Sel, Exit, TableOff, 2);
+
+        IREmit.SetCurrentCodeBlock(Case0);
+        Ref Anchor0 = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10000);
+        Ref C0 = IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Anchor0, IREmit._InlineConstant(0x00), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+        StoreFPR(IREmit, 0,
+                 IREmit._VFAddScalarInsert(OpSize::i128Bit, OpSize::i32Bit, IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit), C0, false),
+                 OpSize::i128Bit);
+        IREmit._Jump(Latch);
+
+        IREmit.SetCurrentCodeBlock(Case1);
+        Ref Anchor1 = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10000);
+        Ref C1 = IREmit._LoadMem(RegClass::FPR, OpSize::i32Bit, Anchor1, IREmit._InlineConstant(0x04), OpSize::i32Bit, MemOffsetType::SXTX, 1);
+        StoreFPR(IREmit, 0,
+                 IREmit._VFMulScalarInsert(OpSize::i128Bit, OpSize::i32Bit, IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit), C1, false),
+                 OpSize::i128Bit);
+        IREmit._Jump(Latch);
+
+        IREmit.SetCurrentCodeBlock(Latch);
+        EmitSimpleLoopLatch(IREmit, Loop, Exit);
+
+        IREmit.SetCurrentCodeBlock(Exit);
+        EmitExit(IREmit);
+      },
+      10, 14, 4, true, false, &Query);
+
+    REQUIRE(Res.SpillOps == 0);
+    REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 2);
+    REQUIRE(Res.FindBlock(2)->CountOp(OP_LOADMEM) == 0);
+    REQUIRE(Res.FindBlock(3)->CountOp(OP_LOADMEM) == 0);
+    REQUIRE(Mock.CallCount == 1);
+  }
+
+  SECTION("Outside SwitchJump entering loop header redirects both case targets and fallback to synthesized preheader") {
+    auto Res = RunRAAndValidate([](IREmitter& IREmit) {
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 3, 0, 0);
+      OrderedNode* Entry = IREmit.CreateCodeNode(true, 0);
+      OrderedNode* Loop = IREmit.CreateCodeNode(false, 16);
+      OrderedNode* Exit = IREmit.CreateCodeNode(false, 48);
+      Header.first->Blocks = IREmit.WrapNode(Entry);
+      IREmit.LinkCodeBlocks(Entry, Loop);
+      IREmit.LinkCodeBlocks(Loop, Exit);
+
+      IREmit.SetCurrentCodeBlock(Entry);
+      Ref Sel = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+      const std::array<OrderedNodeWrapper, 3> Targets {
+        IREmit.ViewIR().WrapNode(Loop),
+        IREmit.ViewIR().WrapNode(Exit),
+        IREmit.ViewIR().WrapNode(Loop),
+      };
+      const uint32_t TableOff = IREmit.AllocateSwitchJumpTable(Targets);
+      IREmit._SwitchJump(OpSize::i64Bit, Sel, Loop, TableOff, 3);
+
+      IREmit.SetCurrentCodeBlock(Loop);
+      Ref BigC = IREmit._Constant(static_cast<int64_t>(0x9e3779b97f4a7c15ULL));
+      StoreGPR(IREmit, 0, IREmit._Xor(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), BigC));
+      EmitSimpleLoopLatch(IREmit, Loop, Exit);
+
+      IREmit.SetCurrentCodeBlock(Exit);
+      EmitExit(IREmit);
+    });
+
+    REQUIRE(Res.SpillOps == 0);
+    REQUIRE(Res.BlockCount == 4); // Synthesized preheader (ID 3)
+    REQUIRE(Res.FindBlock(3)->CountOp(OP_CONSTANT) == 1);
+    REQUIRE(Res.FindBlock(1)->CountOp(OP_CONSTANT) == 0);
+  }
+
+  SECTION("Outside SwitchJump jumping into non-header loop body rejects irreducible loop") {
+    auto Res = RunRAAndValidate([](IREmitter& IREmit) {
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 4, 0, 0);
+      OrderedNode* Entry = IREmit.CreateCodeNode(true, 0);
+      OrderedNode* LoopA = IREmit.CreateCodeNode(false, 16);
+      OrderedNode* LoopB = IREmit.CreateCodeNode(false, 32);
+      OrderedNode* Exit = IREmit.CreateCodeNode(false, 48);
+      Header.first->Blocks = IREmit.WrapNode(Entry);
+      IREmit.LinkCodeBlocks(Entry, LoopA);
+      IREmit.LinkCodeBlocks(LoopA, LoopB);
+      IREmit.LinkCodeBlocks(LoopB, Exit);
+
+      IREmit.SetCurrentCodeBlock(Entry);
+      Ref Sel = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+      const std::array<OrderedNodeWrapper, 2> Targets {IREmit.ViewIR().WrapNode(LoopA), IREmit.ViewIR().WrapNode(LoopB)};
+      const uint32_t TableOff = IREmit.AllocateSwitchJumpTable(Targets);
+      IREmit._SwitchJump(OpSize::i64Bit, Sel, Exit, TableOff, 2);
+
+      IREmit.SetCurrentCodeBlock(LoopA);
+      Ref BigC = IREmit._Constant(static_cast<int64_t>(0x9e3779b97f4a7c15ULL));
+      StoreGPR(IREmit, 0, IREmit._Xor(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), BigC));
+      IREmit._Jump(LoopB);
+
+      IREmit.SetCurrentCodeBlock(LoopB);
+      EmitSimpleLoopLatch(IREmit, LoopA, Exit);
+
+      IREmit.SetCurrentCodeBlock(Exit);
+      EmitExit(IREmit);
+    });
+
+    REQUIRE(Res.BlockCount == 4);
+    REQUIRE(Res.FindBlock(1)->CountOp(OP_CONSTANT) == 1);
+  }
+}
+
+TEST_CASE("LICM: Preserves shared EntrypointOffset anchor when RO loads exceed GPR pin budget", "[LICM]") {
+  MockROContext Mock;
+  Mock.ROPages.push_back({0x20000ULL, true});
+  auto Query = Mock.MakeQuery(0x10000ULL);
+
+  // 4 distinct RO GPR loads in Header + 2 in Body arm, all sharing EntrypointOffset(0x10000).
+  // With NumGPR = 10 (MaxPinnedGPRsPerLoop = 4), LICM must hoist 3 loads + preserve the shared
+  // EntrypointOffset in the 4th GPR pin slot so remaining unhoisted loads in Header and Body do not
+  // re-materialize it.
+  auto Res = RunRAAndValidate(
+    [](IREmitter& IREmit) {
+      IREmit.ReownOrClaimBuffer();
+      auto IRHdr = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 5, 0, 0);
+      OrderedNode* Entry = IREmit.CreateCodeNode(true, 0);
+      OrderedNode* Header = IREmit.CreateCodeNode(false, 16);
+      OrderedNode* Arm = IREmit.CreateCodeNode(false, 64);
+      OrderedNode* Latch = IREmit.CreateCodeNode(false, 96);
+      OrderedNode* Exit = IREmit.CreateCodeNode(false, 128);
+      IRHdr.first->Blocks = IREmit.WrapNode(Entry);
+      IREmit.LinkCodeBlocks(Entry, Header);
+      IREmit.LinkCodeBlocks(Header, Arm);
+      IREmit.LinkCodeBlocks(Arm, Latch);
+      IREmit.LinkCodeBlocks(Latch, Exit);
+
+      IREmit.SetCurrentCodeBlock(Entry);
+      StoreGPR(IREmit, 1, IREmit._Constant(0));
+      StoreGPR(IREmit, 2, IREmit._Constant(100));
+      StoreGPR(IREmit, 3, IREmit._Constant(0));
+      IREmit._Jump(Header);
+
+      IREmit.SetCurrentCodeBlock(Header);
+      Ref Idx = IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      Ref Acc = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+      Ref BaseH = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10000);
+      Ref L0 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, BaseH, IREmit._InlineConstant(0), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+      Ref L1 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, BaseH, IREmit._InlineConstant(8), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+      Ref L2 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, BaseH, IREmit._InlineConstant(16), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+      Ref L3 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, BaseH, IREmit._InlineConstant(24), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+      Ref S0 = IREmit._Add(OpSize::i64Bit, Acc, L0);
+      Ref S1 = IREmit._Add(OpSize::i64Bit, S0, L1);
+      Ref S2 = IREmit._Add(OpSize::i64Bit, S1, L2);
+      Ref S3 = IREmit._Add(OpSize::i64Bit, S2, L3);
+      StoreGPR(IREmit, 3, S3);
+      IREmit._CondJump(Idx, IREmit._InlineConstant(1), Arm, Latch, CondClass::TSTNZ, OpSize::i64Bit);
+
+      IREmit.SetCurrentCodeBlock(Arm);
+      Ref AccA = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+      Ref BaseA = IREmit._EntrypointOffset(OpSize::i64Bit, 0x10000);
+      Ref L4 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, BaseA, IREmit._InlineConstant(32), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+      Ref L5 = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, BaseA, IREmit._InlineConstant(40), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+      Ref SA = IREmit._Add(OpSize::i64Bit, IREmit._Add(OpSize::i64Bit, AccA, L4), L5);
+      StoreGPR(IREmit, 3, SA);
+      IREmit._Jump(Latch);
+
+      IREmit.SetCurrentCodeBlock(Latch);
+      EmitSimpleLoopLatch(IREmit, Header, Exit);
+
+      IREmit.SetCurrentCodeBlock(Exit);
+      EmitExit(IREmit);
+    },
+    10, 14, 4, true, false, &Query);
+
+  REQUIRE(Res.SpillOps == 0);
+  // Shared EntrypointOffset is hoisted to preheader (Entry) and eliminated from Header and Arm.
+  REQUIRE(Res.FindBlock(0)->CountOp(OP_ENTRYPOINTOFFSET) == 1);
+  REQUIRE(Res.FindBlock(1)->CountOp(OP_ENTRYPOINTOFFSET) == 0);
+  REQUIRE(Res.FindBlock(2)->CountOp(OP_ENTRYPOINTOFFSET) == 0);
+  // 3 of the 4 Header RO loads hoisted (leaving 1 in Header + 2 in Arm, which fuse into OP_LOADMEMPAIR via TryPostRAMerge),
+  // while the 4th GPR pin holds EntrypointOffset.
+  REQUIRE(Res.FindBlock(0)->CountOp(OP_LOADMEM) == 3);
+  REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 1);
+  REQUIRE(Res.FindBlock(2)->CountOp(OP_LOADMEM) + 2 * Res.FindBlock(2)->CountOp(OP_LOADMEMPAIR) == 2);
 }

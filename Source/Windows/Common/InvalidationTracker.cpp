@@ -127,6 +127,13 @@ bool InvalidationTracker::IsRangeReadOnly(uint64_t Address, uint64_t Size, uint6
     return false;
   }
 
+  // KUSER_SHARED_DATA (0x7FFE0000..0x7FFE0FFF, inside the reserved 64 KiB [0x7FFE0000, 0x7FFF0000) slot)
+  // appears as MEM_PRIVATE + PAGE_READONLY to VirtualQuery under Wine, yet wineserver updates clock and
+  // tick fields in place without changing protections. Never treat it as immutable read-only memory.
+  if (FEXCore::WinInvalidation::OverlapsKUserSharedData(TableRange.Offset, TableRange.End - TableRange.Offset)) {
+    return false;
+  }
+
   MEMORY_BASIC_INFORMATION CodeInfo {};
   bool HasCodeImage = false;
   if (CodeAddress != 0 && VirtualQuery(reinterpret_cast<LPCVOID>(CodeAddress), &CodeInfo, sizeof(CodeInfo)) &&

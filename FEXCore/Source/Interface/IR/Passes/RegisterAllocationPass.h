@@ -14,6 +14,7 @@ $end_info$
 
 namespace FEXCore::IR {
 enum class RegClass : uint32_t;
+struct LoopInvariantReadOnlyQuery;
 
 class RegisterAllocationPass : public FEXCore::IR::Pass {
 public:
@@ -21,9 +22,14 @@ public:
 
   void SetNumPairRegs(uint32_t NumRegs);
 
+  void SetReadOnlyMemoryQuery(const LoopInvariantReadOnlyQuery* Query) {
+    ReadOnlyQuery = Query;
+  }
+
 protected:
   // Number of GPRs usable for pairs at start of GPR set. Must be even.
   uint32_t PairRegs {};
+  const LoopInvariantReadOnlyQuery* ReadOnlyQuery {};
 };
 
 } // namespace FEXCore::IR

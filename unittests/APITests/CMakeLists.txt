@@ -41,6 +41,7 @@ set(TESTS
   PCMPSTR
   PinnedVectorState
   ReadOnlyIATDevirt
+  ReadOnlyLICM
   RegisterAllocationSpillSlots
   RepScanOps
   RepStringOps
@@ -175,6 +176,7 @@ target_include_directories(PCMPSTR PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/"
 target_include_directories(PinnedVectorState PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ReadOnlyIATDevirt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RepScanOps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(ReadOnlyLICM PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RepStringOps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RetpolineLowering PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -203,6 +205,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(PCMPSTR PRIVATE vixl::vixl)
   target_link_libraries(ReadOnlyIATDevirt PRIVATE vixl::vixl)
   target_link_libraries(RepScanOps PRIVATE vixl::vixl)
+  target_link_libraries(ReadOnlyLICM PRIVATE vixl::vixl)
   target_link_libraries(RepStringOps PRIVATE vixl::vixl)
   target_link_libraries(SwitchJumpTable PRIVATE vixl::vixl)
   target_link_libraries(VectorMemPair PRIVATE vixl::vixl)
@@ -221,6 +224,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(PCMPSTR PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ReadOnlyIATDevirt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RepScanOps PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(ReadOnlyLICM PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RepStringOps PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(SwitchJumpTable PRIVATE VIXL_SIMULATOR=1)
 endif()

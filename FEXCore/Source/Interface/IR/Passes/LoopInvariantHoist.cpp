@@ -16,6 +16,7 @@ $end_info$
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Profiler.h>
+#include <FEXCore/Utils/TypeDefines.h>
 
 #include <algorithm>
 #include <array>
@@ -572,6 +573,75 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
   BlockPrePinnedOutMask.assign(BlockCount, 0ULL);
   PrePinnedDefs.clear();
   RawBlockPins.clear();
+  ROPageCache.clear();
+
+  const auto* ROQuery = (Config.ReadOnlyQuery && Config.ReadOnlyQuery->IsEnabled()) ? Config.ReadOnlyQuery : nullptr;
+  const uint64_t GuestEntry = (ROQuery && ROQuery->GuestEntry != 0) ? ROQuery->GuestEntry : View.GetHeader()->OriginalRIP;
+
+  auto QueryROPage = [&](uint64_t PageBase, bool& OutSameImage) -> bool {
+    OutSameImage = false;
+    if (!ROQuery || PageBase == 0 || PageBase > UINT64_MAX - FEXCore::Utils::FEX_PAGE_SIZE) {
+      return false;
+    }
+    for (const auto& Cached : ROPageCache) {
+      if (Cached.PageBase == PageBase) {
+        OutSameImage = Cached.SameImageSection;
+        return Cached.IsRO;
+      }
+    }
+    bool SameImg = false;
+    const bool IsRO = ROQuery->IsRangeReadOnly(ROQuery->UserData, PageBase, FEXCore::Utils::FEX_PAGE_SIZE, GuestEntry, &SameImg);
+    const bool EffectiveSameImg = IsRO && SameImg;
+    ROPageCache.push_back({PageBase, IsRO, EffectiveSameImg});
+    OutSameImage = EffectiveSameImg;
+    return IsRO;
+  };
+
+  auto QueryRORange = [&](uint64_t Addr, uint8_t ByteSize, bool& OutAllSameImage) -> bool {
+    OutAllSameImage = false;
+    if (!ROQuery || ByteSize == 0 || Addr == 0 || Addr > UINT64_MAX - ByteSize) {
+      return false;
+    }
+    const uint64_t FirstPage = Addr & FEXCore::Utils::FEX_PAGE_MASK;
+    const uint64_t LastPage = (Addr + ByteSize - 1U) & FEXCore::Utils::FEX_PAGE_MASK;
+    if (FirstPage == 0 || LastPage > UINT64_MAX - FEXCore::Utils::FEX_PAGE_SIZE) {
+      return false;
+    }
+    bool AllSame = true;
+    for (uint64_t Page = FirstPage;; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+      bool PageSame = false;
+      if (!QueryROPage(Page, PageSame)) {
+        return false;
+      }
+      AllSame &= PageSame;
+      if (Page == LastPage) {
+        break;
+      }
+    }
+    OutAllSameImage = AllSame;
+    return true;
+  };
+
+  auto RecordEmittedROPages = [&](uint64_t Addr, uint8_t ByteSize, bool AllSameImage) {
+    if (!ROQuery || ByteSize == 0) {
+      return;
+    }
+    if (ROQuery->OutHasCrossImageROPage && !AllSameImage) {
+      *ROQuery->OutHasCrossImageROPage = true;
+    }
+    if (ROQuery->OutROCodePages) {
+      const uint64_t FirstPage = Addr & FEXCore::Utils::FEX_PAGE_MASK;
+      const uint64_t LastPage = (Addr + ByteSize - 1U) & FEXCore::Utils::FEX_PAGE_MASK;
+      for (uint64_t Page = FirstPage;; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+        if (std::find(ROQuery->OutROCodePages->begin(), ROQuery->OutROCodePages->end(), Page) == ROQuery->OutROCodePages->end()) {
+          ROQuery->OutROCodePages->push_back(Page);
+        }
+        if (Page == LastPage) {
+          break;
+        }
+      }
+    }
+  };
 
   bool CFGDirty = false;
 
@@ -876,9 +946,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     }
 
     // Step 3: Value-number loop-invariant expressions across all blocks in the loop.
-    // Guest memory loads (OP_LOADMEM / OP_LOADMEMSIGNED) are never hoisted: on
-    // hardware-TSO hosts normal x86 atomic and volatile loads lower to OP_LOADMEM,
-    // and RIP-relative loads can target writable or guarded pages.
+    // Guest memory loads (OP_LOADMEM / OP_LOADMEMSIGNED, never OP_LOADMEMTSO) are hoisted
+    // only when their exact guest byte range is provably backed by mapped read-only pages
+    // via ReadOnlyQuery (e.g. .rdata/.rodata constants and 32-bit absolute constants).
     ExprTable.clear();
     NodeToExpr.assign(OldSSACount, -1);
 
@@ -926,6 +996,122 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         }
       }
       return false;
+    };
+
+    auto TryEvalConstAddr = [&](auto& Self, int32_t ExprIdx, uint64_t& OutAddr) -> bool {
+      if (ExprIdx < 0) {
+        return false;
+      }
+      const auto& E = ExprTable[ExprIdx];
+      switch (E.ExprKind) {
+      case ExprEntry::Kind::InlineConst:
+      case ExprEntry::Kind::Constant: OutAddr = E.Imm0; return true;
+      case ExprEntry::Kind::EntrypointOffset: {
+        uint64_t Val = GuestEntry + static_cast<uint64_t>(static_cast<int64_t>(E.Imm0));
+        if (E.Size == OpSize::i32Bit) {
+          Val &= 0xFFFF'FFFFULL;
+        }
+        OutAddr = Val;
+        return true;
+      }
+      case ExprEntry::Kind::PureOp: {
+        if (E.Op == OP_ADD || E.Op == OP_SUB) {
+          uint64_t A = 0;
+          uint64_t B = 0;
+          if (!Self(Self, E.Child0, A) || !Self(Self, E.Child1, B)) {
+            return false;
+          }
+          uint64_t Res = (E.Op == OP_ADD) ? (A + B) : (A - B);
+          if (E.Size == OpSize::i32Bit) {
+            Res &= 0xFFFF'FFFFULL;
+          } else if (E.Size != OpSize::i64Bit) {
+            return false;
+          }
+          OutAddr = Res;
+          return true;
+        }
+        return false;
+      }
+      default: return false;
+      }
+    };
+
+    auto AddSignedOffsetChecked = [](uint64_t Base, int64_t SignedOff, uint64_t& OutAddr) -> bool {
+      if (SignedOff >= 0) {
+        const uint64_t Pos = static_cast<uint64_t>(SignedOff);
+        if (Base > UINT64_MAX - Pos) {
+          return false;
+        }
+        OutAddr = Base + Pos;
+        return true;
+      }
+      const uint64_t Neg = 0ULL - static_cast<uint64_t>(SignedOff);
+      if (Base < Neg) {
+        return false;
+      }
+      OutAddr = Base - Neg;
+      return true;
+    };
+
+    auto TryEvalLoadGuestAddr = [&](int32_t AddrExpr, int32_t OffsetExpr, MemOffsetType OffsetType, uint8_t OffsetScale, uint8_t ByteSize,
+                                    bool IsSVE256, uint64_t& OutGuestAddr) -> bool {
+      uint64_t BaseAddr = 0;
+      if (!TryEvalConstAddr(TryEvalConstAddr, AddrExpr, BaseAddr)) {
+        return false;
+      }
+      if (OffsetExpr < 0) {
+        OutGuestAddr = BaseAddr;
+        return true;
+      }
+      uint64_t OffsetVal = 0;
+      if (!TryEvalConstAddr(TryEvalConstAddr, OffsetExpr, OffsetVal)) {
+        return false;
+      }
+      const bool IsInlineOffset = ExprTable[OffsetExpr].ExprKind == ExprEntry::Kind::InlineConst;
+      if (IsInlineOffset) {
+        // GenerateMemOperand adds inline offsets directly without multiplying by OffsetScale.
+        if (OffsetScale != 1) {
+          return false;
+        }
+        return AddSignedOffsetChecked(BaseAddr, static_cast<int64_t>(OffsetVal), OutGuestAddr);
+      }
+
+      if (IsSVE256) {
+        if (OffsetScale != 1 || OffsetType != MemOffsetType::SXTX) {
+          return false;
+        }
+      } else if (OffsetScale != 1 && OffsetScale != ByteSize) {
+        return false;
+      }
+
+      const uint32_t Shift = std::countr_zero(static_cast<uint32_t>(OffsetScale));
+      switch (OffsetType) {
+      case MemOffsetType::UXTW: {
+        const uint64_t Scaled = static_cast<uint64_t>(static_cast<uint32_t>(OffsetVal)) << Shift;
+        if (BaseAddr > UINT64_MAX - Scaled) {
+          return false;
+        }
+        OutGuestAddr = BaseAddr + Scaled;
+        return true;
+      }
+      case MemOffsetType::SXTW: {
+        const int64_t Ext = static_cast<int64_t>(static_cast<int32_t>(OffsetVal));
+        const int64_t Scaled = static_cast<int64_t>(static_cast<uint64_t>(Ext) << Shift);
+        if ((Scaled >> Shift) != Ext) {
+          return false;
+        }
+        return AddSignedOffsetChecked(BaseAddr, Scaled, OutGuestAddr);
+      }
+      case MemOffsetType::SXTX: {
+        const int64_t Ext = static_cast<int64_t>(OffsetVal);
+        const int64_t Scaled = static_cast<int64_t>(static_cast<uint64_t>(Ext) << Shift);
+        if ((Scaled >> Shift) != Ext) {
+          return false;
+        }
+        return AddSignedOffsetChecked(BaseAddr, Scaled, OutGuestAddr);
+      }
+      default: return false;
+      }
     };
 
     for (uint32_t B : LoopBlocks) {
@@ -1048,6 +1234,92 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
             E.Cost = 2U; // Context memory load from STATE.
             E.StandaloneEligible = true;
             NodeToExpr[NodeID] = InternExpr(E);
+          }
+          continue;
+        }
+
+        if (Op == OP_LOADMEM && ROQuery != nullptr) {
+          const auto* LM = IROp->C<IROp_LoadMem>();
+          const RegClass Class = LM->Class;
+          const OpSize Size = IROp->Size;
+          const bool ValidSize =
+            (Class == RegClass::GPR && (Size == OpSize::i8Bit || Size == OpSize::i16Bit || Size == OpSize::i32Bit || Size == OpSize::i64Bit)) ||
+            (Class == RegClass::FPR && (Size == OpSize::i8Bit || Size == OpSize::i16Bit || Size == OpSize::i32Bit ||
+                                        Size == OpSize::i64Bit || Size == OpSize::i128Bit || Size == OpSize::i256Bit));
+          if (ValidSize && LM->Align != OpSize::iInvalid) {
+            const int32_t C0 = InternArg(LM->Addr);
+            const bool HasOffset = !LM->Offset.IsInvalid();
+            const int32_t C1 = HasOffset ? InternArg(LM->Offset) : -1;
+            if (C0 >= 0 && (!HasOffset || C1 >= 0)) {
+              const uint8_t ChildDepth = std::max(ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0});
+              const uint8_t ByteSize = static_cast<uint8_t>(IR::OpSizeToSize(Size));
+              uint64_t GuestAddr = 0;
+              bool SameImageSection = false;
+              if (ChildDepth + 1 <= MaxExprDepth &&
+                  TryEvalLoadGuestAddr(C0, C1, LM->OffsetType, LM->OffsetScale, ByteSize, Size == OpSize::i256Bit, GuestAddr) &&
+                  QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
+                ExprEntry E {};
+                E.ExprKind = ExprEntry::Kind::ReadOnlyLoadMem;
+                E.Op = OP_LOADMEM;
+                E.Size = Size;
+                E.ElementSize = IROp->ElementSize;
+                E.Class = Class;
+                E.Aux0 = static_cast<uint8_t>(LM->Align);
+                E.Aux1 = static_cast<uint8_t>(LM->OffsetType);
+                E.Imm0 = LM->OffsetScale;
+                E.Child0 = C0;
+                E.Child1 = C1;
+                E.Depth = static_cast<uint8_t>(ChildDepth + 1);
+                E.ROGuestAddr = GuestAddr;
+                E.ROByteSize = ByteSize;
+                E.ROSameImageSection = SameImageSection;
+                E.Cost = 4U + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U);
+                E.StandaloneEligible = true;
+                NodeToExpr[NodeID] = InternExpr(E);
+              }
+            }
+          }
+          continue;
+        }
+
+        if (Op == OP_LOADMEMSIGNED && ROQuery != nullptr) {
+          const auto* LMS = IROp->C<IROp_LoadMemSigned>();
+          const OpSize DestSize = IROp->Size;
+          const OpSize LoadSize = LMS->LoadSize;
+          const bool ValidDest = (DestSize == OpSize::i16Bit || DestSize == OpSize::i32Bit || DestSize == OpSize::i64Bit);
+          const bool ValidLoad = (LoadSize == OpSize::i8Bit || LoadSize == OpSize::i16Bit || LoadSize == OpSize::i32Bit);
+          if (ValidDest && ValidLoad && LMS->Align != OpSize::iInvalid) {
+            const int32_t C0 = InternArg(LMS->Addr);
+            const bool HasOffset = !LMS->Offset.IsInvalid();
+            const int32_t C1 = HasOffset ? InternArg(LMS->Offset) : -1;
+            if (C0 >= 0 && (!HasOffset || C1 >= 0)) {
+              const uint8_t ChildDepth = std::max(ExprTable[C0].Depth, C1 >= 0 ? ExprTable[C1].Depth : uint8_t {0});
+              const uint8_t ByteSize = static_cast<uint8_t>(IR::OpSizeToSize(LoadSize));
+              uint64_t GuestAddr = 0;
+              bool SameImageSection = false;
+              if (ChildDepth + 1 <= MaxExprDepth && TryEvalLoadGuestAddr(C0, C1, LMS->OffsetType, LMS->OffsetScale, ByteSize, false, GuestAddr) &&
+                  QueryRORange(GuestAddr, ByteSize, SameImageSection)) {
+                ExprEntry E {};
+                E.ExprKind = ExprEntry::Kind::ReadOnlyLoadMemSigned;
+                E.Op = OP_LOADMEMSIGNED;
+                E.Size = DestSize;
+                E.ElementSize = IROp->ElementSize;
+                E.Class = RegClass::GPR;
+                E.Aux0 = static_cast<uint8_t>(LMS->Align);
+                E.Aux1 = static_cast<uint8_t>(LMS->OffsetType);
+                E.Imm0 = LMS->OffsetScale;
+                E.Imm1 = static_cast<uint64_t>(LoadSize);
+                E.Child0 = C0;
+                E.Child1 = C1;
+                E.Depth = static_cast<uint8_t>(ChildDepth + 1);
+                E.ROGuestAddr = GuestAddr;
+                E.ROByteSize = ByteSize;
+                E.ROSameImageSection = SameImageSection;
+                E.Cost = 4U + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U);
+                E.StandaloneEligible = true;
+                NodeToExpr[NodeID] = InternExpr(E);
+              }
+            }
           }
           continue;
         }
@@ -1263,8 +1535,91 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         return A < B;
       });
 
-      for (uint32_t Idx : CandidateIndices) {
+      auto RemainingSlotsForClass = [&](RegClass Class) -> uint32_t {
+        if (Class == RegClass::GPR) {
+          return std::min(FreeSlotsGPR, static_cast<uint32_t>(std::popcount(AvailGPRMask)));
+        }
+        if (Class == RegClass::FPR) {
+          return std::min(FreeSlotsFPR, static_cast<uint32_t>(std::popcount(AvailFPRMask)));
+        }
+        return 0U;
+      };
+
+      for (size_t Pos = 0; Pos < CandidateIndices.size(); ++Pos) {
+        const uint32_t Idx = CandidateIndices[Pos];
         auto& E = ExprTable[Idx];
+        if (E.Admitted) {
+          continue;
+        }
+        if (RemainingSlotsForClass(E.Class) == 1U) {
+          // Before spending the final slot of E.Class on a single frontier expression, check
+          // whether a non-trivial shared child of the same register class (e.g. a shared
+          // EntrypointOffset RIP anchor beneath >= 2 remaining unadmitted ReadOnlyLoadMems)
+          // would otherwise be forced back inside the loop across remaining unhoisted loads.
+          int32_t BestSharedChild = -1;
+          uint32_t BestSharedBenefit = 0;
+          auto CheckSharedChild = [&](int32_t ChildIdx) {
+            if (ChildIdx < 0) {
+              return;
+            }
+            const auto& C = ExprTable[ChildIdx];
+            if (C.Admitted || !C.StandaloneEligible || C.Class != E.Class || C.Cost < 2) {
+              return;
+            }
+            uint32_t SharedParents = 0;
+            uint32_t SharedHeaderParents = 0;
+            uint32_t SharedBodyParents = 0;
+            for (size_t j = Pos; j < CandidateIndices.size(); ++j) {
+              const auto& P = ExprTable[CandidateIndices[j]];
+              if (P.Admitted || P.Class != E.Class) {
+                continue;
+              }
+              if (P.Child0 == ChildIdx || P.Child1 == ChildIdx || P.Child2 == ChildIdx) {
+                ++SharedParents;
+                if (P.HeaderUses > 0) {
+                  ++SharedHeaderParents;
+                }
+                if (P.BodyUses > 0) {
+                  ++SharedBodyParents;
+                }
+              }
+            }
+            if (SharedParents < 2U) {
+              return;
+            }
+            const uint32_t CBlocksWeighted = (SharedHeaderParents > 0 ? 2U : 0U) + SharedBodyParents;
+            const uint32_t Benefit = C.Cost * CBlocksWeighted;
+            if (Benefit > BestSharedBenefit) {
+              BestSharedBenefit = Benefit;
+              BestSharedChild = ChildIdx;
+            }
+          };
+          for (size_t j = Pos; j < CandidateIndices.size(); ++j) {
+            const auto& P = ExprTable[CandidateIndices[j]];
+            if (P.Admitted || P.Class != E.Class) {
+              continue;
+            }
+            CheckSharedChild(P.Child0);
+            CheckSharedChild(P.Child1);
+            CheckSharedChild(P.Child2);
+          }
+          if (BestSharedChild >= 0) {
+            const uint32_t EWeightedUses = E.HeaderUses * 2U + E.BodyUses;
+            const uint32_t EOwnInsts = (E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMem || E.ExprKind == ExprEntry::Kind::ReadOnlyLoadMemSigned) ?
+                                         1U :
+                                         (E.Cost > ExprTable[BestSharedChild].Cost ? (E.Cost - ExprTable[BestSharedChild].Cost) : 1U);
+            if (BestSharedBenefit >= EOwnInsts * EWeightedUses) {
+              auto& C = ExprTable[BestSharedChild];
+              const PhysicalRegister Reg = AllocTopReg(C.Class);
+              if (!Reg.IsInvalid()) {
+                C.Admitted = true;
+                C.AssignedReg = Reg;
+                AdmittedExprs.push_back(static_cast<uint32_t>(BestSharedChild));
+                continue;
+              }
+            }
+          }
+        }
         const PhysicalRegister Reg = AllocTopReg(E.Class);
         if (!Reg.IsInvalid()) {
           E.Admitted = true;
@@ -1384,6 +1739,8 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       PreheaderTerminator = Jump.Node;
       IREmit->SetWriteCursor(OldCursor);
 
+      View = IREmit->ViewIR();
+
       // Redirect every outside predecessor's edge to HeaderID -> NewBlock.
       for (uint32_t PredID : OutsidePreds) {
         OrderedNode* PredTerm = BlockTerminators[PredID];
@@ -1489,6 +1846,22 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         auto Pair = IREmit->_LoadContext(E.Size, E.Class, static_cast<uint32_t>(E.Imm0));
         Pair.first->Header.ElementSize = E.ElementSize;
         Result = Pair.Node;
+        break;
+      }
+      case ExprEntry::Kind::ReadOnlyLoadMem: {
+        auto Pair = IREmit->_LoadMem(E.Class, E.Size, C0, C1 ? C1 : IREmit->Invalid(), static_cast<OpSize>(E.Aux0),
+                                     static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        RecordEmittedROPages(E.ROGuestAddr, E.ROByteSize, E.ROSameImageSection);
+        break;
+      }
+      case ExprEntry::Kind::ReadOnlyLoadMemSigned: {
+        auto Pair = IREmit->_LoadMemSigned(E.Size, static_cast<OpSize>(E.Imm1), C0, C1 ? C1 : IREmit->Invalid(),
+                                           static_cast<OpSize>(E.Aux0), static_cast<MemOffsetType>(E.Aux1), static_cast<uint8_t>(E.Imm0));
+        Pair.first->Header.ElementSize = E.ElementSize;
+        Result = Pair.Node;
+        RecordEmittedROPages(E.ROGuestAddr, E.ROByteSize, E.ROSameImageSection);
         break;
       }
       case ExprEntry::Kind::PureOp: {
