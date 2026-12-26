@@ -570,20 +570,27 @@ TEST_CASE("BlockLayout - Float flags (TrueFloatFlags/FalseFloatFlags) and LazyAF
 #if defined(VIXL_DISASSEMBLER) && VIXL_DISASSEMBLER
         if (!HotReadsFlags && Env.Impl()->HostFeatures.SupportsFlagM2) {
           // Verify SetFloatFlagsAfterBranch + CondJump inversion emits zero unconditional `b `
-          // before B2_hot (`mov w10, #0x1` / RSI is SRA r10). For ja/jae (inverted taken = FLEU/FLU),
-          // `axflag` sinks into the out-of-line cold stub; for jb/jbe (inverted taken = FGE/FGT),
-          // raw FCMP NZCV is an AXFLAG fixed point so `axflag` is elided completely.
+          // before B2_hot (`mov w10, #0x1` / RSI is SRA r10). Without APFLG, ja/jae (inverted
+          // taken = FLEU/FLU) sink `axflag` into the out-of-line cold stub while jb/jbe
+          // (inverted taken = FGE/FGT) elide `axflag` completely. Under APFLG (PF live in
+          // B1_cold), all four sink `cmn`/`cmp` materialization into the cold stub.
           const auto Lines = Env.CompileDisasm(Code);
           const auto FcmpIdx = FindFirstContaining(Lines, "fcmp s");
-          const auto AxflagIdx = FindFirstContaining(Lines, "axflag");
           const auto MovHotIdx = FindFirstContaining(Lines, "mov w10, #0x1");
           REQUIRE((FcmpIdx && MovHotIdx));
           CHECK(*FcmpIdx < *MovHotIdx);
-          if (C.Opcode == 0x77 || C.Opcode == 0x73) {
-            REQUIRE(AxflagIdx);
-            CHECK(*AxflagIdx > *MovHotIdx);
+          if (Env.Impl()->HostFeatures.SupportsAPFLG) {
+            const auto FlagFixIdx = FindFirstContaining(Lines, (C.Opcode == 0x77 || C.Opcode == 0x73) ? "cmn w" : "cmp w");
+            REQUIRE(FlagFixIdx);
+            CHECK(*FlagFixIdx > *MovHotIdx);
           } else {
-            CHECK_FALSE(AxflagIdx.has_value());
+            const auto AxflagIdx = FindFirstContaining(Lines, "axflag");
+            if (C.Opcode == 0x77 || C.Opcode == 0x73) {
+              REQUIRE(AxflagIdx);
+              CHECK(*AxflagIdx > *MovHotIdx);
+            } else {
+              CHECK_FALSE(AxflagIdx.has_value());
+            }
           }
           for (size_t i = *FcmpIdx; i < *MovHotIdx; ++i) {
             CHECK_FALSE(Lines[i].starts_with("b "));
