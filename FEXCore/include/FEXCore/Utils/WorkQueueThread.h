@@ -2,6 +2,7 @@
 #pragma once
 
 #include <FEXCore/Utils/Threads.h>
+#include <FEXCore/Utils/WakeEvent.h>
 #include <FEXCore/fextl/deque.h>
 #include <FEXCore/fextl/memory.h>
 
@@ -25,6 +26,8 @@ std::unique_lock<MutexType> TryLockUntil(MutexType& Mutex, std::chrono::steady_c
   return Lock;
 }
 
+// A guest that suspends all threads it finds can stop this one only while it waits for work, and for a moment after each item. It holds no
+// lock then. An item must not wait for anything that the guest's code has to do first, as SuspendThread waits for the end of the item.
 class WorkQueueThread {
 public:
   // destroyed after Run()
@@ -57,7 +60,9 @@ private:
   void ThreadProc();
 
   std::mutex Mutex;
-  std::condition_variable CV;
+  // For the thread: there is something to do
+  WakeEvent WorkEvent;
+  // For Pause: it runs no item. For Finish: it has ended
   std::condition_variable IdleCV;
   fextl::deque<fextl::unique_ptr<WorkItem>> Queue;
   bool Stop = false;

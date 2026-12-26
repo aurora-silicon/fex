@@ -2,6 +2,8 @@
 #include <FEXCore/Utils/WorkQueueThread.h>
 #include <FEXCore/Utils/LogManager.h>
 
+#include <optional>
+
 namespace FEXCore {
 
 WorkQueueThread::WorkQueueThread(FEXCore::Threads::Flags ThreadFlags, const char* ThreadName) {
@@ -13,7 +15,7 @@ WorkQueueThread::~WorkQueueThread() {
     std::unique_lock lk {Mutex};
     Stop = true;
   }
-  CV.notify_one();
+  WorkEvent.Set();
 
   if (Thread && Thread->joinable()) {
     Thread->join(nullptr);
@@ -21,11 +23,16 @@ WorkQueueThread::~WorkQueueThread() {
 }
 
 void WorkQueueThread::QueueWork(fextl::unique_ptr<WorkItem> Work) {
+  bool IsRunning {};
   {
     std::unique_lock lk {Mutex};
     Queue.push_back(std::move(Work));
+    IsRunning = Running;
   }
-  CV.notify_one();
+  if (!IsRunning) {
+    // After an item, the thread looks for the next one by itself.
+    WorkEvent.Set();
+  }
 }
 
 void WorkQueueThread::Pause() {
@@ -40,7 +47,7 @@ void WorkQueueThread::Resume() {
     LOGMAN_THROW_A_FMT(Pauses != 0, "WorkQueueThread resumed without a pause");
     --Pauses;
   }
-  CV.notify_one();
+  WorkEvent.Set();
 }
 
 bool WorkQueueThread::Finish(std::chrono::steady_clock::time_point Deadline) {
@@ -53,7 +60,7 @@ bool WorkQueueThread::Finish(std::chrono::steady_clock::time_point Deadline) {
       return false;
     }
     Stop = true;
-    CV.notify_one();
+    WorkEvent.Set();
     if (!IdleCV.wait_until(lk, Deadline, [this] { return Ended; })) {
       return false;
     }
@@ -65,9 +72,17 @@ bool WorkQueueThread::Finish(std::chrono::steady_clock::time_point Deadline) {
 }
 
 void WorkQueueThread::ThreadProc() {
+  // The guest's threads need Mutex and the locks that the items take.
+  FEXCore::Threads::Thread::DeferSuspend();
   std::unique_lock lk {Mutex};
   while (true) {
-    CV.wait(lk, [this] { return Stop || (Pauses == 0 && !Queue.empty()); });
+    while (!Stop && (Pauses != 0 || Queue.empty())) {
+      lk.unlock();
+      FEXCore::Threads::Thread::AllowSuspend();
+      WorkEvent.Wait(std::nullopt);
+      FEXCore::Threads::Thread::DeferSuspend();
+      lk.lock();
+    }
     if (Queue.empty()) {
       // nothing to do? must be stopping
       LOGMAN_THROW_A_FMT(Stop, "WorkQueueThread wakes up empty but no Stop?");
@@ -88,6 +103,12 @@ void WorkQueueThread::ThreadProc() {
     lk.lock();
     Running = false;
     IdleCV.notify_all();
+    lk.unlock();
+
+    // There may be more to do for a long time.
+    FEXCore::Threads::Thread::AllowSuspend();
+    FEXCore::Threads::Thread::DeferSuspend();
+    lk.lock();
   }
 }
 
