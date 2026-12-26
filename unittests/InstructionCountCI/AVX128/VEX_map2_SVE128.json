@@ -2868,7 +2868,7 @@
         "Map 2 0b01 0x96 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #2992]",
+        "mov z2.d, #0x80000000",
         "eor v2.16b, v17.16b, v2.16b",
         "fmla v2.4s, v16.4s, v18.4s",
         "stp xzr, xzr, [x28, #192]",
@@ -2883,7 +2883,7 @@
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
-        "ldr q5, [x28, #2992]",
+        "mov z5.d, #0x80000000",
         "eor v6.16b, v17.16b, v5.16b",
         "fmla v6.4s, v16.4s, v18.4s",
         "eor v3.16b, v3.16b, v5.16b",
@@ -2928,7 +2928,7 @@
         "Map 2 0b01 0x97 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3056]",
+        "mov z2.d, #0x8000000000000000",
         "eor v2.16b, v17.16b, v2.16b",
         "fmla v2.4s, v16.4s, v18.4s",
         "stp xzr, xzr, [x28, #192]",
@@ -2943,7 +2943,7 @@
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
-        "ldr q5, [x28, #3056]",
+        "mov z5.d, #0x8000000000000000",
         "eor v6.16b, v17.16b, v5.16b",
         "fmla v6.4s, v16.4s, v18.4s",
         "eor v3.16b, v3.16b, v5.16b",
@@ -3868,7 +3868,7 @@
         "Map 2 0b01 0xa6 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #2992]",
+        "mov z2.d, #0x80000000",
         "eor v2.16b, v18.16b, v2.16b",
         "fmla v2.4s, v17.4s, v16.4s",
         "stp xzr, xzr, [x28, #192]",
@@ -3883,7 +3883,7 @@
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
-        "ldr q5, [x28, #2992]",
+        "mov z5.d, #0x80000000",
         "eor v6.16b, v18.16b, v5.16b",
         "fmla v6.4s, v17.4s, v16.4s",
         "eor v4.16b, v4.16b, v5.16b",
@@ -3928,7 +3928,7 @@
         "Map 2 0b01 0xa7 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3056]",
+        "mov z2.d, #0x8000000000000000",
         "eor v2.16b, v18.16b, v2.16b",
         "fmla v2.4s, v17.4s, v16.4s",
         "stp xzr, xzr, [x28, #192]",
@@ -3943,7 +3943,7 @@
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
-        "ldr q5, [x28, #3056]",
+        "mov z5.d, #0x8000000000000000",
         "eor v6.16b, v18.16b, v5.16b",
         "fmla v6.4s, v17.4s, v16.4s",
         "eor v4.16b, v4.16b, v5.16b",
@@ -3988,7 +3988,7 @@
         "Map 2 0b01 0xb6 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #2992]",
+        "mov z2.d, #0x80000000",
         "eor v16.16b, v16.16b, v2.16b",
         "fmla v16.4s, v17.4s, v18.4s",
         "stp xzr, xzr, [x28, #192]"
@@ -4002,7 +4002,7 @@
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
-        "ldr q5, [x28, #2992]",
+        "mov z5.d, #0x80000000",
         "eor v16.16b, v16.16b, v5.16b",
         "fmla v16.4s, v17.4s, v18.4s",
         "eor v2.16b, v2.16b, v5.16b",
@@ -4044,7 +4044,7 @@
         "Map 2 0b01 0xb7 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #3056]",
+        "mov z2.d, #0x8000000000000000",
         "eor v16.16b, v16.16b, v2.16b",
         "fmla v16.4s, v17.4s, v18.4s",
         "stp xzr, xzr, [x28, #192]"
@@ -4058,7 +4058,7 @@
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
         "ldr q4, [x28, #224]",
-        "ldr q5, [x28, #3056]",
+        "mov z5.d, #0x8000000000000000",
         "eor v16.16b, v16.16b, v5.16b",
         "fmla v16.4s, v17.4s, v18.4s",
         "eor v2.16b, v2.16b, v5.16b",

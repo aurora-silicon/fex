@@ -3788,13 +3788,12 @@
       ]
     },
     "vfmaddsub132ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x96 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2224]",
-        "ld1b {z2.b}, p7/z, [x0]",
+        "mov z2.d, #0x80000000",
         "eor z2.d, z17.d, z2.d",
         "fmla z2.s, p7/m, z16.s, z18.s",
         "mov z16.d, p7/m, z2.d"
@@ -3838,13 +3837,12 @@
       ]
     },
     "vfmsubadd132ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x97 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2256]",
-        "ld1b {z2.b}, p7/z, [x0]",
+        "mov z2.d, #0x8000000000000000",
         "eor z2.d, z17.d, z2.d",
         "fmla z2.s, p7/m, z16.s, z18.s",
         "mov z16.d, p7/m, z2.d"
@@ -4700,13 +4698,12 @@
       ]
     },
     "vfmaddsub213ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xa6 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2224]",
-        "ld1b {z2.b}, p7/z, [x0]",
+        "mov z2.d, #0x80000000",
         "eor z2.d, z18.d, z2.d",
         "fmla z2.s, p7/m, z17.s, z16.s",
         "mov z16.d, p7/m, z2.d"
@@ -4750,13 +4747,12 @@
       ]
     },
     "vfmsubadd213ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xa7 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2256]",
-        "ld1b {z2.b}, p7/z, [x0]",
+        "mov z2.d, #0x8000000000000000",
         "eor z2.d, z18.d, z2.d",
         "fmla z2.s, p7/m, z17.s, z16.s",
         "mov z16.d, p7/m, z2.d"
@@ -4993,13 +4989,12 @@
       ]
     },
     "vfmaddsub231ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0xb6 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2224]",
-        "ld1b {z2.b}, p7/z, [x0]",
+        "mov z2.d, #0x80000000",
         "eor z16.d, z16.d, z2.d",
         "fmla z16.s, p7/m, z17.s, z18.s"
       ]
@@ -5041,13 +5036,12 @@
       ]
     },
     "vfmsubadd231ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0xb7 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "ldr x0, [x28, #2256]",
-        "ld1b {z2.b}, p7/z, [x0]",
+        "mov z2.d, #0x8000000000000000",
         "eor z16.d, z16.d, z2.d",
         "fmla z16.s, p7/m, z17.s, z18.s"
       ]
