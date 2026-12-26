@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "Common/Config.h"
 #include "Common/HostFeatures.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/DiskCache.h"
@@ -41,6 +42,7 @@
 #include <mutex>
 #include <optional>
 #include <pthread.h>
+#include <sched.h>
 #include <set>
 #include <string>
 #include <sys/mman.h>
@@ -223,13 +225,13 @@ struct Process {
   FEXCore::Core::CPUState::gdt_segment GDT[32] {};
   uint8_t* Code {};
 
-  Process() {
+  explicit Process(bool HasCache = true) {
     CTX = FEXCore::Context::Context::CreateNewContext(FEX::FetchHostFeatures(true));
     Impl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
     CTX->SetSignalDelegator(&SignalDelegation);
     CTX->SetSyscallHandler(&SyscallHandler);
     REQUIRE(CTX->InitCore());
-    REQUIRE(Impl->DiskCache.IsWritingDiskCache());
+    REQUIRE(Impl->DiskCache.IsWritingDiskCache() == HasCache);
 
     Thread = CTX->CreateThread();
     auto* Frame = Thread->CurrentFrame;
@@ -1284,6 +1286,82 @@ TEST_CASE("DiskCache - replay tracks exactly the guest pages and bytes covered b
     Check(PageSize - 3, 6, 0, BothPages);
     Check(0, 2 * PageSize + 6, 2 * PageSize, SparsePages);
   }
+  FEXCore::Config::Shutdown();
+}
+
+TEST_CASE("DiskCache - the place for caches") {
+  TempDir Dir;
+  const auto IDs = "4000000000 " + std::to_string(geteuid()) + " 1";
+  enum ChildResult { Good, NoNamespace, WrongHome, WrongXDG, WrongOverride, WrongWithoutHome };
+  // In a child because of the environment
+  const pid_t Child = fork();
+  REQUIRE(Child >= 0);
+  if (Child == 0) {
+    const fextl::string Home {Dir.Path.string()};
+    const auto Is = [](std::string_view Expected) {
+      FEX::Config::InitializeConfigs({});
+      return FEXCore::Config::GetCacheDirectory() == Expected;
+    };
+    clearenv();
+    setenv("HOME", Home.c_str(), 1);
+    if (!Is(Home + "/.cache/fex-emu/")) {
+      _exit(WrongHome);
+    }
+    for (const auto* Ignored : {"", "relative"}) {
+      setenv("XDG_CACHE_HOME", Ignored, 1);
+      if (!Is(Home + "/.cache/fex-emu/")) {
+        _exit(WrongXDG);
+      }
+    }
+    setenv("XDG_CACHE_HOME", "/xdg", 1);
+    if (!Is("/xdg/fex-emu/")) {
+      _exit(WrongXDG);
+    }
+    setenv("FEX_APP_CACHE_LOCATION", "", 1);
+    if (!Is("/xdg/fex-emu/")) {
+      _exit(WrongOverride);
+    }
+    setenv("FEX_APP_CACHE_LOCATION", "/override/", 1);
+    if (!Is("/override/")) {
+      _exit(WrongOverride);
+    }
+
+    // A user that isn't in /etc/passwd
+    clearenv();
+    const int FD = unshare(CLONE_NEWUSER) == 0 ? open("/proc/self/uid_map", O_WRONLY | O_CLOEXEC) : -1;
+    if (FD < 0 || write(FD, IDs.data(), IDs.size()) != static_cast<ssize_t>(IDs.size()) || geteuid() != 4'000'000'000) {
+      _exit(NoNamespace);
+    }
+    setenv("HOME", (Home + "/missing").c_str(), 1);
+    setenv("PWD", Home.c_str(), 1);
+    if (!Is("")) {
+      _exit(WrongWithoutHome);
+    }
+    setenv("XDG_CACHE_HOME", "/xdg", 1);
+    _exit(Is("/xdg/fex-emu/") ? Good : WrongWithoutHome);
+  }
+  int Status {};
+  REQUIRE(waitpid(Child, &Status, 0) == Child);
+  REQUIRE(WIFEXITED(Status));
+  if (WEXITSTATUS(Status) == NoNamespace) {
+    SKIP("no user namespaces here");
+  }
+  CHECK(WEXITSTATUS(Status) == Good);
+}
+
+TEST_CASE("DiskCache - a user without a place for it has none") {
+  TempDir Dir;
+  SetupConfig(Dir, 1ULL << 30);
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, "");
+  FEXCore::Config::SetCacheDirectory("");
+  const auto WorkingDir = std::filesystem::current_path();
+  std::filesystem::current_path(Dir.Path);
+  {
+    Process P {false};
+    P.Compile(0);
+  }
+  std::filesystem::current_path(WorkingDir);
+  CHECK(std::filesystem::is_empty(Dir.Path));
   FEXCore::Config::Shutdown();
 }
 
