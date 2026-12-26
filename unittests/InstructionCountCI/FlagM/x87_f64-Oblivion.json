@@ -7632,7 +7632,7 @@
     },
     "Block5": {
       "x86InstructionCount": 368,
-      "ExpectedInstructionCount": 42,
+      "ExpectedInstructionCount": 41,
       "x86Insts": [
         "mov ebx,dword [eax + 0x68]",
         "fld dword [esi + 0x2c]",
@@ -8030,7 +8030,6 @@
         "fcvt s2, d2",
         "str s2, [x8, #56]",
         "str s2, [x8, #4]",
-        "str w5, [x8, #56]",
         "scvtf d2, w5",
         "fdiv d2, d2, d3",
         "fcvt s2, d2",

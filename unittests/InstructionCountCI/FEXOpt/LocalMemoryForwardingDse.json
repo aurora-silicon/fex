@@ -1,0 +1,244 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "RPRES",
+      "AFP",
+      "MOPS"
+    ]
+  },
+  "Comment": [
+    "Verify LocalMemoryForwarding intra-block overwritten-store DSE, redundant",
+    "same-value re-store elimination, and LoadMemPair single-half forwarding,",
+    "while preserving exact fault ordering, x86-TSO, and read-only page traps."
+  ],
+  "Instructions": {
+    "same-width overwritten stack store DSE": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "add rdx, 1",
+        "mov [rsp + 0x20], rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "adds x26, x5, #0x1 (1)",
+        "mov x27, x5",
+        "mov x5, x26",
+        "str x5, [x8, #32]",
+        "cfinv"
+      ]
+    },
+    "stack RMW store-forward-ALU-overwrite DSE": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "mov rbx, [rsp + 0x20]",
+        "lea rbx, [rbx + rcx + 7]",
+        "mov [rsp + 0x20], rbx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x6, x4",
+        "add x20, x6, #0x7 (7)",
+        "add x6, x20, x7",
+        "str x6, [x8, #32]"
+      ]
+    },
+    "wider overwrite of narrow store DSE (64-bit mode)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov [rdi + 0x10], eax",
+        "mov [rdi + 0x10], rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x5, [x11, #16]"
+      ]
+    },
+    "indexed dynamic-offset overwrite DSE": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rdi + rsi*8 + 0x10], rax",
+        "mov [rdi + rsi*8 + 0x10], rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x11, x10, lsl #3",
+        "str x5, [x20, #16]"
+      ]
+    },
+    "redundant same-value GPR re-store eliminated": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "lea rdx, [rcx + 3]",
+        "mov [rsp + 0x20], rax"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "add x5, x7, #0x3 (3)"
+      ]
+    },
+    "redundant re-store after forwarded reload eliminated": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "mov rbx, [rsp + 0x20]",
+        "mov [rsp + 0x20], rbx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "mov x6, x4"
+      ]
+    },
+    "redundant constant zero re-store eliminated": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "mov qword [rsp + 0x20], 0",
+        "mov dword [rsp + 0x20], 0"
+      ],
+      "ExpectedArm64ASM": [
+        "str xzr, [x8, #32]"
+      ]
+    },
+    "AVX2 LoadMemPair single-half low forwarded": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "vmovups [rsp + 0x20], xmm0",
+        "vmovups ymm1, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str q16, [x8, #32]",
+        "ldr q2, [x8, #48]",
+        "str q2, [x28, #208]",
+        "mov v17.16b, v16.16b"
+      ]
+    },
+    "AVX2 LoadMemPair single-half high forwarded": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "vmovups [rsp + 0x30], xmm0",
+        "vmovups ymm1, [rsp + 0x20]"
+      ],
+      "ExpectedArm64ASM": [
+        "str q16, [x8, #48]",
+        "ldr q17, [x8, #32]",
+        "str q16, [x28, #208]"
+      ]
+    },
+    "negative: narrower overwrite does NOT delete wider store": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rdi + 0x10], rax",
+        "mov [rdi + 0x10], edx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x11, #16]",
+        "str w5, [x11, #16]"
+      ]
+    },
+    "negative: intervening aliasing load blocks DSE": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov [rdi + 0x10], rax",
+        "mov rbx, [rsi + 0x10]",
+        "mov [rdi + 0x10], rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x11, #16]",
+        "ldr x6, [x10, #16]",
+        "str x5, [x11, #16]"
+      ]
+    },
+    "negative: intervening disjoint faulting load blocks DSE": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "mov rbx, [rsp + 0x28]",
+        "mov [rsp + 0x20], rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "ldr x6, [x8, #40]",
+        "str x5, [x8, #32]"
+      ]
+    },
+    "negative: intervening disjoint store blocks DSE and redundant re-store": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "mov [rsp + 0x28], rcx",
+        "mov [rsp + 0x20], rax"
+      ],
+      "ExpectedArm64ASM": [
+        "stp x4, x7, [x8, #32]",
+        "str x4, [x8, #32]"
+      ]
+    },
+    "negative: intervening idiv blocks DSE": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "idiv rcx",
+        "mov [rsp + 0x20], rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "eor x0, x5, x4, asr #63",
+        "cbnz x0, #+0x30",
+        "cbz x7, #+0x118",
+        "eor x0, x4, #0x8000000000000000",
+        "orn x0, x0, x7",
+        "cbz x0, #+0x10c",
+        "sdiv x20, x4, x7",
+        "msub x22, x20, x7, x4",
+        "mov x5, x22",
+        "mov x4, x20",
+        "str x5, [x8, #32]"
+      ]
+    },
+    "negative: intervening mfence blocks DSE": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov [rsp + 0x20], rax",
+        "mfence",
+        "mov [rsp + 0x20], rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "str x4, [x8, #32]",
+        "dmb ish",
+        "str x5, [x8, #32]"
+      ]
+    },
+    "negative: load then store same value is NOT eliminated (read-only trap)": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "mov rax, [rdi + 0x10]",
+        "mov [rdi + 0x10], rax"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr x4, [x11, #16]",
+        "str x4, [x11, #16]"
+      ]
+    }
+  }
+}
