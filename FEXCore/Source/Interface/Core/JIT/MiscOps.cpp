@@ -184,7 +184,11 @@ namespace {
         const auto FPCRArg = NextOp->C<IR::IROp_PopRoundingMode>()->FPCR;
         return FPCRArg.IsImmediate() && IR::PhysicalRegister(FPCRArg) == DestReg;
       }
-      if (NextOp->Op == IR::OP_ENDBLOCK || NextOp->Op == IR::OP_SPILLREGISTER || NextOp->Op == IR::OP_PUSHROUNDINGMODE) {
+      // The cold restore stub relies on AFP staying active from the save to
+      // the restore, including every pair in a fused chain.
+      if (NextOp->Op == IR::OP_ENDBLOCK || NextOp->Op == IR::OP_SPILLREGISTER || NextOp->Op == IR::OP_PUSHROUNDINGMODE ||
+          NextOp->Op == IR::OP_SETROUNDINGMODE || LazyAFPOps[NextOp->Op].Effect == LazyAFPAnalysis::Effect::Disables ||
+          OpWritesPhysReg(NextOp, NextNode, DestReg)) {
         return false;
       }
       NextWrap = NextNode->Header.Next;
@@ -946,17 +950,9 @@ void Arm64JITCore::EmitPopRoundingModeStub(const IR::IROp_Header* IROp, IR::Ref 
   auto Op = IROp->C<IR::IROp_PopRoundingMode>();
   auto SavedFPCR = GetReg(Op->FPCR);
   and_(ARMEmitter::Size::i64Bit, TMP1, SavedFPCR, ~(1ULL << 63));
-  if (HostLazyAFP) {
-    // Keep AFPActive non-zero before msr so hardware NEP|AH == 1 is never observed with AFPActive == 0,
-    // then synchronize AFPActive with the restored FPCR's NEP|AH bits (bits [2:1]) without clobbering NZCV.
-    movz(ARMEmitter::Size::i32Bit, TMP2, 1);
-    strb(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
-  }
+  // PushRoundingMode ensured AFP before saving FPCR. HasMatchingPopWithinWindow
+  // excludes calls that disable it, so NEP and AH are unchanged on both paths.
   msr(ARMEmitter::SystemRegister::FPCR, TMP1);
-  if (HostLazyAFP) {
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP1, (1U << 2) | (1U << 1));
-    strb(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
-  }
 }
 
 DEF_OP(Print) {
