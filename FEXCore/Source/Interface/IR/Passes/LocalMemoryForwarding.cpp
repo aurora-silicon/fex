@@ -605,6 +605,21 @@ namespace {
     bool WasResolvedFromSRA {false};
   };
 
+  // Both forwarding and redundant writeback elimination need the entire access to
+  // be covered by one entry. Wrapped 32-bit addresses can only share a start:
+  // adding a byte offset to the host address would miss a wrap through zero.
+  bool ContainsAccess(const CacheEntry& E, const MemAddr& Addr, uint32_t Bytes, uint32_t& ByteDelta) {
+    if (!E.Addr.SameBase(Addr) || !E.Addr.SameDynOffset(Addr) || Addr.Disp < E.Addr.Disp) {
+      return false;
+    }
+    const int64_t Delta = Addr.Disp - E.Addr.Disp;
+    if ((Addr.Is32BitWrap && Delta != 0) || Delta + Bytes > IR::OpSizeToSize(E.Size)) {
+      return false;
+    }
+    ByteDelta = static_cast<uint32_t>(Delta);
+    return true;
+  }
+
   struct PendingStoreEntry {
     Ref StoreNode {nullptr};
     MemAddr Addr {};
@@ -2023,27 +2038,9 @@ namespace {
         if (LoadIsTSO && !E.IsTSO) {
           continue;
         }
-        if (!E.Addr.SameBase(LoadAddr)) {
-          continue;
-        }
-
-        const uint32_t EntryBytes = IR::OpSizeToSize(E.Size);
         uint32_t ByteDelta = 0;
-        if (!LoadAddr.SameDynOffset(E.Addr)) {
+        if (!ContainsAccess(E, LoadAddr, LoadBytes, ByteDelta)) {
           continue;
-        }
-        if (LoadAddr.Is32BitWrap) {
-          // Sub-width forwarding at the exact same starting address (ByteDelta == 0) is sound
-          // under 32-bit wraparound because both accesses start at the identical 32-bit address;
-          // non-zero ByteDelta could cross 0xFFFFFFFF -> 0x00000000 and stays disallowed.
-          if (LoadAddr.Disp != E.Addr.Disp || LoadBytes > EntryBytes) {
-            continue;
-          }
-        } else {
-          if (LoadAddr.Disp < E.Addr.Disp || (LoadAddr.Disp + static_cast<int64_t>(LoadBytes)) > (E.Addr.Disp + static_cast<int64_t>(EntryBytes))) {
-            continue;
-          }
-          ByteDelta = static_cast<uint32_t>(LoadAddr.Disp - E.Addr.Disp);
         }
 
         const uint8_t BitOffset = static_cast<uint8_t>(ByteDelta * 8);
@@ -2072,7 +2069,9 @@ namespace {
               return ForwardPlan {.Action = ForwardAction::NewConstant, .ConstVal = 0};
             }
 
-            if (BitOffset == 0 && E.KnownSignExtFromBits == LoadBits && E.KnownSignExtDestSize == SignedDestSize) {
+            // A wider field already contains copies of the same sign bit.
+            // The destination width still matters: W writes clear the high word.
+            if (BitOffset == 0 && E.KnownSignExtFromBits != 0 && E.KnownSignExtFromBits <= LoadBits && E.KnownSignExtDestSize == SignedDestSize) {
               bool UseSRA = false;
               uint32_t PStart = DirectTargetEnd;
               if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart)) {
@@ -2155,14 +2154,15 @@ namespace {
           continue;
         }
 
-        // Same-class FPR -> FPR (offset 0 only; hardware STLF outperforms software sub-vector extraction).
+        // The zeroed tail needs no sub-vector extract. Only extend this to
+        // nonzero offsets in the local, non-TSO writable window so we keep
+        // ordered reloads and their barriers intact.
         if (LoadClass == RegClass::FPR && E.Class == RegClass::FPR) {
+          if (E.KnownZeroAboveBits <= BitOffset && (ByteDelta == 0 || E.ProvenWritable)) {
+            return ForwardPlan {.Action = ForwardAction::EmitZeroVector};
+          }
           if (ByteDelta != 0) {
             continue;
-          }
-
-          if (E.KnownZeroAboveBits == 0) {
-            return ForwardPlan {.Action = ForwardAction::EmitZeroVector};
           }
 
           const uint16_t MaxArchBits = SupportsSVE256 ? 256 : 128;
@@ -2738,6 +2738,52 @@ namespace {
       return false;
     }
 
+    // A narrow writeback at a nonzero offset must reproduce the corresponding
+    // little-endian field of the original value.
+    bool SameStoredField(const IRListView& CurrentIR, const CacheEntry& E, uint32_t ByteDelta, OpSize StoreSize, RegClass StoreClass,
+                         Ref StoreValNode) const {
+      const uint32_t BitOffset = ByteDelta * 8;
+      const uint32_t Bits = IR::OpSizeAsBits(StoreSize);
+      const auto Value = CanonicalizeStoreValue(CurrentIR, StoreClass, StoreSize, StoreValNode);
+      if (E.KnownZeroAboveBits <= BitOffset) {
+        return Value.KnownZeroAboveBits == 0 || (Value.IsConst && (Value.ConstVal & LowBitsMask(Bits)) == 0);
+      }
+      if (E.IsConst && Value.IsConst && BitOffset < 64) {
+        return ((E.ConstVal >> BitOffset) & LowBitsMask(Bits)) == (Value.ConstVal & LowBitsMask(Bits));
+      }
+      if (Value.Class != RegClass::GPR || !Value.NodeID) {
+        return false;
+      }
+
+      // Look through the same register copies and low-bit truncations as the
+      // exact-address case, then prove the extract source matches the wide store.
+      const auto* H = CurrentIR.GetOp<IROp_Header>(OrderedNodeWrapper::WrapOffset(Value.NodeID * sizeof(OrderedNode)));
+      OrderedNodeWrapper Src {};
+      if (E.Class == RegClass::GPR && (H->Op == OP_BFE || H->Op == OP_SBFE)) {
+        const auto Lsb = H->Op == OP_BFE ? H->C<IROp_Bfe>()->lsb : H->C<IROp_Sbfe>()->lsb;
+        const auto Width = H->Op == OP_BFE ? H->C<IROp_Bfe>()->Width : H->C<IROp_Sbfe>()->Width;
+        if (Lsb != BitOffset || Width < Bits) {
+          return false;
+        }
+        Src = H->Args[0];
+      } else if (E.Class == RegClass::GPR && (H->Op == OP_LSHR || H->Op == OP_ASHR)) {
+        uint64_t Shift;
+        if (BitOffset + Bits > IR::OpSizeAsBits(H->Size) || !TryGetAnyConst(CurrentIR, H->Args[1], Shift) || Shift != BitOffset) {
+          return false;
+        }
+        Src = H->Args[0];
+      } else if (E.Class == RegClass::FPR && H->Op == OP_VEXTRACTTOGPR) {
+        const auto* Extract = H->C<IROp_VExtractToGPR>();
+        if (H->ElementSize < StoreSize || Extract->Index * IR::OpSizeToSize(H->ElementSize) != ByteDelta) {
+          return false;
+        }
+        Src = Extract->Vector;
+      } else {
+        return false;
+      }
+      return !Src.IsInvalid() && !Src.IsImmediate() && ExactSameBits(CurrentIR, E, E.Size, E.Class, CurrentIR.GetNode(Src));
+    }
+
     bool HasRedundantWritableStore(const IRListView& CurrentIR, const MemAddr& StoreAddr, OpSize StoreSize, RegClass StoreClass,
                                    Ref StoreValNode) const {
       if (!StoreAddr.IsValid() || !StoreValNode) {
@@ -2749,10 +2795,12 @@ namespace {
         if (!E.ProvenWritable || E.IsTSO) {
           continue;
         }
-        if (!SameExactAddr(StoreAddr, E.Addr) || IR::OpSizeToSize(E.Size) < StoreBytes) {
+        uint32_t ByteDelta = 0;
+        if (!ContainsAccess(E, StoreAddr, StoreBytes, ByteDelta)) {
           continue;
         }
-        if (ExactSameBits(CurrentIR, E, StoreSize, StoreClass, StoreValNode)) {
+        if (ByteDelta == 0 ? ExactSameBits(CurrentIR, E, StoreSize, StoreClass, StoreValNode) :
+                             SameStoredField(CurrentIR, E, ByteDelta, StoreSize, StoreClass, StoreValNode)) {
           return true;
         }
       }
@@ -2783,14 +2831,6 @@ namespace {
           Entry.ConstVal = ValH->C<IROp_EntrypointOffset>()->Offset;
         }
         Entry.KnownZeroAboveBits = ComputeGPRKnownZeroAboveBits(CurrentIR, ValNode);
-        if (ValH->Op == OP_LOADMEMSIGNED) {
-          Entry.KnownSignExtFromBits = static_cast<uint8_t>(IR::OpSizeAsBits(ValH->C<IROp_LoadMemSigned>()->LoadSize));
-          Entry.KnownSignExtDestSize = ValH->Size;
-        } else if (ValH->Op == OP_SBFE && ValH->C<IROp_Sbfe>()->lsb == 0) {
-          Entry.KnownSignExtFromBits = ValH->C<IROp_Sbfe>()->Width;
-          Entry.KnownSignExtDestSize = ValH->Size;
-        }
-
         uint32_t SRAReg = 0;
         if (IsSRAGPRLoad(ValH, SRAReg) && IsValidSRARegSize(RegClass::GPR, ValH->Size) && ValH->Size >= Size) {
           if (const auto* M = GetSRALoadMeta(Entry.ValueNodeID); M && M->Version != 0 && M->Version == GPRVersion[SRAReg]) {
@@ -2807,7 +2847,6 @@ namespace {
               Entry.ValueNode = BackNode;
               Entry.ValueNodeID = GPRCurrentValID[SRAReg];
               Entry.WasResolvedFromSRA = true;
-              const auto* BackH = CurrentIR.GetOp<IROp_Header>(BackNode);
               bool BackInline = false;
               uint64_t BackConst = 0;
               if (TryGetAnyConst(CurrentIR, CurrentIR.WrapNode(BackNode), BackConst, &BackInline)) {
@@ -2816,17 +2855,18 @@ namespace {
                 Entry.ConstVal = BackConst;
               }
               Entry.KnownZeroAboveBits = std::min(Entry.KnownZeroAboveBits, ComputeGPRKnownZeroAboveBits(CurrentIR, BackNode));
-              if (Entry.KnownSignExtFromBits == 0) {
-                if (BackH->Op == OP_LOADMEMSIGNED) {
-                  Entry.KnownSignExtFromBits = static_cast<uint8_t>(IR::OpSizeAsBits(BackH->C<IROp_LoadMemSigned>()->LoadSize));
-                  Entry.KnownSignExtDestSize = BackH->Size;
-                } else if (BackH->Op == OP_SBFE && BackH->C<IROp_Sbfe>()->lsb == 0) {
-                  Entry.KnownSignExtFromBits = BackH->C<IROp_Sbfe>()->Width;
-                  Entry.KnownSignExtDestSize = BackH->Size;
-                }
-              }
             }
           }
+        }
+        // Record the actual producer after resolving any backing register.
+        // SBFE sign-extends its result regardless of the source bit position.
+        const auto* Producer = Entry.WasResolvedFromSRA ? CurrentIR.GetOp<IROp_Header>(Entry.ValueNode) : ValH;
+        if (Producer->Op == OP_LOADMEMSIGNED) {
+          Entry.KnownSignExtFromBits = static_cast<uint8_t>(IR::OpSizeAsBits(Producer->C<IROp_LoadMemSigned>()->LoadSize));
+          Entry.KnownSignExtDestSize = Producer->Size;
+        } else if (Producer->Op == OP_SBFE) {
+          Entry.KnownSignExtFromBits = Producer->C<IROp_Sbfe>()->Width;
+          Entry.KnownSignExtDestSize = Producer->Size;
         }
         if (Entry.ValueSRAClass == RegClass::Invalid) {
           for (uint32_t r = 0; r < MaxSRAGPRs; ++r) {

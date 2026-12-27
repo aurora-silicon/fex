@@ -430,8 +430,10 @@ TEST_CASE("LocalMemoryForwardingCrossClass - FPR to GPR forwarding") {
       0x0F, 0x11, 0x47, 0x20, 0x8B, 0x47, 0x22, 0xC3,
     };
 
+#ifdef VIXL_SIMULATOR
     constexpr uint64_t Lo = 0x8877'6655'4433'2211ULL;
     constexpr uint64_t Hi = 0x01FF'EEDD'CCBB'AA99ULL;
+#endif
 
     {
       CrossClassEnv Env;
@@ -879,5 +881,41 @@ TEST_CASE("LocalMemoryForwardingCrossClass - Direct IR StoreMemPair, TSO gating,
     CHECK(WrapZeroCross.Count(OP_LOADMEM) == 0);
     CHECK(WrapZeroCross.Count(OP_VCASTFROMGPR) == 1);
     CHECK(WrapZeroCross.Count(OP_VEXTRACTTOGPR) == 1);
+  }
+}
+
+TEST_CASE("LocalMemoryForwardingCrossClass - contained writebacks require matching fields and an uninterrupted writable window") {
+  enum class Mode { Match, WrongSource, ShortExtract, ShortShift, Wrapped, Fence, Atomic, FirstTSO, LastTSO, ReadOnly };
+  for (const auto M : {Mode::Match, Mode::WrongSource, Mode::ShortExtract, Mode::ShortShift, Mode::Wrapped, Mode::Fence, Mode::Atomic,
+                       Mode::FirstTSO, Mode::LastTSO, Mode::ReadOnly}) {
+    CAPTURE(static_cast<unsigned>(M));
+    const auto Result = RunIRPass([M](IREmitter& E) {
+      Ref Base = LoadGPR(E, 7);
+      Ref Wide = LoadGPR(E, 0);
+      Ref First = E._Sub(M == Mode::Wrapped ? OpSize::i32Bit : OpSize::i64Bit, Base, E._InlineConstant(16));
+      Ref Second = E._Sub(M == Mode::Wrapped ? OpSize::i32Bit : OpSize::i64Bit, Base, E._InlineConstant(13));
+      if (M == Mode::FirstTSO) {
+        E._StoreMemTSO(RegClass::GPR, OpSize::i64Bit, Wide, First, E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      } else if (M == Mode::ReadOnly) {
+        Wide = E._LoadMem(RegClass::GPR, OpSize::i64Bit, First, E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      } else {
+        E._StoreMem(RegClass::GPR, OpSize::i64Bit, Wide, First, E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      }
+      if (M == Mode::Fence) {
+        E._Fence(FenceType::Load);
+      } else if (M == Mode::Atomic) {
+        StoreGPR(E, 3, E._AtomicFetchAdd(OpSize::i64Bit, First, E._Constant(1)));
+      }
+      Ref Src = M == Mode::WrongSource ? LoadGPR(E, 1) : Wide;
+      Ref Field = M == Mode::ShortShift ? E._Lshr(OpSize::i32Bit, Src, E._InlineConstant(24)).Node :
+                                          E._Bfe(OpSize::i64Bit, M == Mode::ShortExtract ? 8 : 16, 24, Src).Node;
+      if (M == Mode::LastTSO) {
+        E._StoreMemTSO(RegClass::GPR, OpSize::i16Bit, Field, Second, E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      } else {
+        E._StoreMem(RegClass::GPR, OpSize::i16Bit, Field, Second, E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      }
+    });
+    CHECK(Result.Count(OP_STOREMEMTSO) == (M == Mode::FirstTSO || M == Mode::LastTSO ? 1 : 0));
+    CHECK(Result.Count(OP_STOREMEM) == (M == Mode::Match || M == Mode::ReadOnly || M == Mode::FirstTSO || M == Mode::LastTSO ? 1 : 2));
   }
 }

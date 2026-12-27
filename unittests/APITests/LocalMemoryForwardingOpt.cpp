@@ -855,6 +855,15 @@ TEST_CASE("LocalMemoryForwardingOpt - KnownZeroAboveBits zero-folding and x87 FT
     CHECK(WTERMSIG(Status) == SIGSEGV);
     CHECK(*reinterpret_cast<uint32_t*>(Pages + PageSize - 4) == 0xABCD'1234U);
 
+    // A four-byte zero writeback at +5 crosses into the guard by one byte.
+    // The preceding qword proves only three of those bytes writable.
+    const fextl::vector<uint8_t> Overhang {0x89, 0xC8, 0x48, 0x89, 0x07, 0xC7, 0x47, 0x05, 0, 0, 0, 0, 0xC3};
+    Frame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Pages + PageSize - 8);
+    const int OverhangStatus = RunInForkedChildExpectSignal(Env, Overhang, StackPtr, 1);
+    REQUIRE(WIFSIGNALED(OverhangStatus));
+    CHECK(WTERMSIG(OverhangStatus) == SIGSEGV);
+    CHECK(*reinterpret_cast<uint64_t*>(Pages + PageSize - 8) == 4);
+
     ::munmap(Pages, PageSize * 2);
   }
 #endif
@@ -1293,5 +1302,120 @@ TEST_CASE("LocalMemoryForwardingOpt - x87RoundingModeElimination across fchs/fab
     }
     CHECK(SetRMCount == 1);
     CHECK(WithModeCount == 1);
+  }
+}
+
+TEST_CASE("LocalMemoryForwardingOpt - contained writebacks preserve the wide store") {
+  struct Writeback {
+    const char* Name;
+    fextl::vector<uint8_t> Code;
+    size_t Stores;
+  };
+  const Writeback Cases[] {
+    {"mov [rdi], rax / mov [rdi+1], ah", {0x48, 0x89, 0x07, 0x88, 0x67, 0x01, 0xC3}, 1},
+    {"different byte", {0x48, 0x89, 0x07, 0x88, 0x67, 0x02, 0xC3}, 2},
+    {"changed source", {0x48, 0x89, 0x07, 0x89, 0xC8, 0x88, 0x67, 0x01, 0xC3}, 2},
+    {"mov [rdi], rax / movsx ebx, word [rdi+2] / mov [rdi+2], bx", {0x48, 0x89, 0x07, 0x0F, 0xBF, 0x5F, 0x02, 0x66, 0x89, 0x5F, 0x02, 0xC3}, 1},
+    {"movups [rdi], xmm0 / mov ebx, [rdi+12] / mov [rdi+12], ebx", {0x0F, 0x11, 0x07, 0x8B, 0x5F, 0x0C, 0x89, 0x5F, 0x0C, 0xC3}, 1},
+    {"last dword, wrong lane", {0x0F, 0x11, 0x07, 0x8B, 0x5F, 0x08, 0x89, 0x5F, 0x0C, 0xC3}, 2},
+    {"mov qword [rdi], -2 / mov dword [rdi+4], -1", {0x48, 0xC7, 0x07, 0xFE, 0xFF, 0xFF, 0xFF, 0xC7, 0x47, 0x04, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3}, 1},
+    {"mov eax, ecx / mov [rdi], rax / mov dword [rdi+4], 0", {0x89, 0xC8, 0x48, 0x89, 0x07, 0xC7, 0x47, 0x04, 0, 0, 0, 0, 0xC3}, 1},
+    {"zero extends past store", {0x89, 0xC8, 0x48, 0x89, 0x07, 0xC7, 0x47, 0x05, 0, 0, 0, 0, 0xC3}, 2},
+    {"nonmatching constant", {0x48, 0xC7, 0x07, 0xFE, 0xFF, 0xFF, 0xFF, 0xC7, 0x47, 0x04, 0xFE, 0xFF, 0xFF, 0xFF, 0xC3}, 2},
+    {"intervening mfence", {0x48, 0x89, 0x07, 0x0F, 0xAE, 0xF0, 0x88, 0x67, 0x01, 0xC3}, 2},
+  };
+
+  for (const auto& C : Cases) {
+    CAPTURE(C.Name);
+    {
+      OptEnv Env;
+      const auto Stats = Env.CompileAndInspect(C.Code);
+      const auto Base = Env.Impl()->Dispatcher->MakeSignalDelegatorConfig().SRAGPRMapping[FEXCore::X86State::REG_RDI];
+      // Immediate STR or STUR (integer or SIMD) through the guest's RDI.
+      const auto Stores = std::count_if(Stats.Instructions.begin(), Stats.Instructions.end(), [Base](uint32_t W) {
+        const bool Immediate = (W & 0x3B000000U) == 0x39000000U || (W & 0x3B200C00U) == 0x38000000U;
+        const bool Store = (W & 0x00C00000U) == 0 || (W & 0xC4C00000U) == 0x04800000U;
+        return Immediate && Store && ((W >> 5) & 31U) == Base;
+      });
+      CHECK(static_cast<size_t>(Stores) == C.Stores);
+    }
+#ifdef VIXL_SIMULATOR
+    CheckDifferentialParity(C.Code, {}, [](auto* F, uint8_t*, uint64_t) {
+      F->State.gregs[FEXCore::X86State::REG_RAX] = 0x0123'4567'FEDC'BA98ULL;
+      F->State.gregs[FEXCore::X86State::REG_RCX] = 0xF1F2'F3F4'F5F6'F7F8ULL;
+      F->State.xmm.sse.data[0][0] = 0xDEAD'BEEF'0123'4567ULL;
+      F->State.xmm.sse.data[0][1] = 0x89AB'CDEF'FEDC'BA98ULL;
+    });
+#endif
+  }
+}
+
+TEST_CASE("LocalMemoryForwardingOpt - reloads wholly inside zeroed SIMD lanes") {
+  // movq xmm0, rax / movups [rdi], xmm0 / movsd xmm1, [rdi+8] / movss xmm2, [rdi+12]
+  const fextl::vector<uint8_t> Code {
+    0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x0F, 0x11, 0x07, 0xF2, 0x0F, 0x10, 0x4F, 0x08, 0xF3, 0x0F, 0x10, 0x57, 0x0C, 0xC3,
+  };
+  // Crossing the boundary at +8 still observes four live bytes.
+  const fextl::vector<uint8_t> Straddling {0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x0F, 0x11, 0x07, 0xF2, 0x0F, 0x10, 0x4F, 0x04, 0xC3};
+  for (bool AFP : {false, true}) {
+    CAPTURE(AFP);
+    const OptEnvOptions Opts {.EnableAFP = AFP};
+    {
+      OptEnv Ordered(OptEnvOptions {.EnableAFP = AFP, .EnableSoftwareTSO = true});
+      CHECK(Ordered.CompileAndInspect(Code).BodyLoads == 2);
+    }
+    {
+      OptEnv Env(Opts);
+      CHECK(Env.CompileAndInspect(Code).BodyLoads == 0);
+      CHECK(Env.CompileAndInspect(Straddling, 1).BodyLoads == 1);
+    }
+#ifdef VIXL_SIMULATOR
+    const auto Setup = [](auto* F, uint8_t*, uint64_t) {
+      F->State.gregs[FEXCore::X86State::REG_RAX] = ~0ULL;
+      for (unsigned i = 0; i < 3; ++i) {
+        F->State.xmm.sse.data[i][0] = ~0ULL;
+        F->State.xmm.sse.data[i][1] = ~0ULL;
+      }
+    };
+    const auto Result = CheckDifferentialParity(Code, Opts, Setup);
+    const auto Partial = CheckDifferentialParity(Straddling, Opts, Setup);
+    CHECK(Partial.XMMs[1][0] == 0xFFFF'FFFFULL);
+    CHECK(Result.XMMs[1] == std::array<uint64_t, 2> {});
+    CHECK(Result.XMMs[2] == std::array<uint64_t, 2> {});
+#endif
+  }
+}
+
+TEST_CASE("LocalMemoryForwardingOpt - signed reloads of extended fields") {
+  struct Reload {
+    const char* Name;
+    fextl::vector<uint8_t> Prefix;
+    fextl::vector<uint8_t> Suffix;
+    uint64_t Expected;
+    bool Redundant;
+  };
+  const Reload Cases[] {
+    {"movsx rax, cl / movsxd rax, [rdi]", {0x48, 0x0F, 0xBE, 0xC1}, {0x48, 0x63, 0x07}, 0xFFFF'FFFF'FFFF'FF80ULL, true},
+    {"movsx eax, ch / movsx eax, word [rdi]", {0x0F, 0xBE, 0xC5}, {0x0F, 0xBF, 0x07}, 0xFFFF'FF90ULL, true},
+    {"destination widens", {0x0F, 0xBE, 0xC1}, {0x48, 0x63, 0x07}, 0xFFFF'FFFF'FFFF'FF80ULL, false},
+    {"narrower signed field", {0x48, 0x0F, 0xBF, 0xC1}, {0x48, 0x0F, 0xBE, 0x07}, 0xFFFF'FFFF'FFFF'FF80ULL, false},
+  };
+  for (const auto& C : Cases) {
+    CAPTURE(C.Name);
+    auto Code = C.Prefix;
+    Code.insert(Code.end(), {0x48, 0x89, 0x07, 0xC3}); // mov [rdi], rax / ret
+    auto WithReload = Code;
+    WithReload.insert(WithReload.end() - 1, C.Suffix.begin(), C.Suffix.end());
+    if (C.Redundant) {
+      OptEnv Env;
+      const auto Before = Env.CompileAndInspect(Code, 0);
+      const auto After = Env.CompileAndInspect(WithReload, 1);
+      CHECK(After.TotalInsns == Before.TotalInsns);
+    }
+#ifdef VIXL_SIMULATOR
+    const auto Result = CheckDifferentialParity(
+      WithReload, {}, [](auto* F, uint8_t*, uint64_t) { F->State.gregs[FEXCore::X86State::REG_RCX] = 0x1234'5678'1234'9080ULL; });
+    CHECK(Result.GPRs[FEXCore::X86State::REG_RAX] == C.Expected);
+#endif
   }
 }
