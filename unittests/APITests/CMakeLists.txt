@@ -29,6 +29,7 @@ set(TESTS
   CodeBufferTurnover
   CompactedEFLAGS
   CompatTool
+  ConstPropAndDeadStoreOpt
   ConversionRoundingOpt
   CoreCodeCacheOpt
   CryptoEncryptionArm64Opt
@@ -228,6 +229,7 @@ target_include_directories(CodeBufferTurnover PRIVATE "${CMAKE_SOURCE_DIR}/FEXCo
 target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CompactedEFLAGS PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/")
+target_include_directories(ConstPropAndDeadStoreOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ConversionRoundingOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CoreCodeCacheOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CryptoEncryptionArm64Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -318,6 +320,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(CmpxchgAndLocalMemFwd32 PRIVATE vixl::vixl)
   target_link_libraries(ColdBranchStubs PRIVATE vixl::vixl)
   target_link_libraries(CompactedEFLAGS PRIVATE vixl::vixl)
+  target_link_libraries(ConstPropAndDeadStoreOpt PRIVATE vixl::vixl)
   target_link_libraries(ConversionRoundingOpt PRIVATE vixl::vixl)
   target_link_libraries(CryptoEncryptionArm64Opt PRIVATE vixl::vixl)
   target_link_libraries(DispatcherEmitterOpt PRIVATE vixl::vixl)
@@ -391,6 +394,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(CmpxchgAndLocalMemFwd32 PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ColdBranchStubs PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(CompactedEFLAGS PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(ConstPropAndDeadStoreOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ConversionRoundingOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(CryptoEncryptionArm64Opt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(DispatcherEmitterOpt PRIVATE VIXL_SIMULATOR=1)

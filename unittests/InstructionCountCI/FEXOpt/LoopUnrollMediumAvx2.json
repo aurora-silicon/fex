@@ -193,7 +193,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w7, #0x0",
-        "subs x20, x5, x7",
+        "subs x20, x5, #0x0 (0)",
         "ccmp x20, #2, #nzcv, hs",
         "b.ls #+0x58",
         "sub x18, x5, #0x2 (2)",
@@ -308,7 +308,7 @@
     },
     "Medium constant-bound non-AddSub limit (0x8000) AVX2 loop unrolls 2x": {
       "x86InstructionCount": 11,
-      "ExpectedInstructionCount": 47,
+      "ExpectedInstructionCount": 46,
       "x86Insts": [
         "xor ecx, ecx",
         ".loop:",
@@ -326,8 +326,7 @@
       "ExpectedArm64ASM": [
         "mov w7, #0x0",
         "mov w20, #0x7fc0",
-        "cmp x7, x20",
-        "b.hs #+0x6c",
+        "cmp xzr, x20",
         "ldp q15, q14, [x28, #224]",
         "add x20, x10, x7",
         "ldp q16, q2, [x20]",
@@ -388,7 +387,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w7, #0x0",
-        "subs x20, x5, x7",
+        "subs x20, x5, #0x0 (0)",
         "ccmp x20, #4, #nzcv, hs",
         "b.ls #+0x50",
         "sub x18, x5, #0x4 (4)",
@@ -435,7 +434,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w7, #0x0",
-        "subs x20, x5, x7",
+        "subs x20, x5, #0x0 (0)",
         "ccmp x20, #3, #nzcv, hs",
         "b.ls #+0x50",
         "sub x18, x5, #0x3 (3)",

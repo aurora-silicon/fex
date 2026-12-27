@@ -527,8 +527,8 @@ TEST_CASE("NarrowAdcSbbRcl - Compile smoke and codegen across all FlagM and APFL
     // 3. Narrow inc/dec/neg and StoreAF coalescing on add al, 1.
     const auto Inc8Lines = Env.CompileBytes({0xFE, 0xC0, 0xC3});                                   // inc al; ret
     const auto Dec8Lines = Env.CompileBytes({0xFE, 0xC8, 0xC3});                                   // dec al; ret
-    const auto Inc8SetoLines = Env.CompileBytes({0xFE, 0xC0, 0x0F, 0x90, 0xC1, 0x31, 0xC9, 0xC3}); // inc al; seto cl; xor ecx, ecx; ret
-    const auto Dec8SetoLines = Env.CompileBytes({0xFE, 0xC8, 0x0F, 0x90, 0xC1, 0x31, 0xC9, 0xC3}); // dec al; seto cl; xor ecx, ecx; ret
+    const auto Inc8SetoLines = Env.CompileBytes({0xFE, 0xC0, 0x0F, 0x90, 0xC2, 0x31, 0xC9, 0xC3}); // inc al; seto dl; xor ecx, ecx; ret
+    const auto Dec8SetoLines = Env.CompileBytes({0xFE, 0xC8, 0x0F, 0x90, 0xC2, 0x31, 0xC9, 0xC3}); // dec al; seto dl; xor ecx, ecx; ret
     Env.CompileBytes({0xFE, 0xC4, 0xC3});                                                          // inc ah; ret
     Env.CompileBytes({0xFE, 0xCC, 0xC3});                                                          // dec ah; ret
     Env.CompileBytes({0x66, 0xFF, 0xC0, 0xC3});                                                    // inc ax; ret

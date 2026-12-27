@@ -173,7 +173,7 @@
     },
     "CMOV: (0, 1) folds to cset": {
       "x86InstructionCount": 5,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "xor eax, eax",
         "mov esi, 1",
@@ -182,7 +182,6 @@
         "xor esi, esi"
       ],
       "ExpectedArm64ASM": [
-        "mov w10, #0x1",
         "cmp w7, w5",
         "cset x4, eq",
         "negs w26, wzr",
@@ -191,7 +190,7 @@
     },
     "CMOV: (1, 0) folds to cset inverted": {
       "x86InstructionCount": 5,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "mov eax, 1",
         "xor esi, esi",
@@ -200,7 +199,6 @@
         "mov esi, 2"
       ],
       "ExpectedArm64ASM": [
-        "mov w10, #0x0",
         "eor x27, x7, x5",
         "subs w26, w7, w5",
         "cset x4, ne",
@@ -209,7 +207,7 @@
     },
     "CMOV: (0, -1) folds to csetm": {
       "x86InstructionCount": 5,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "xor eax, eax",
         "mov rsi, -1",
@@ -218,7 +216,6 @@
         "xor esi, esi"
       ],
       "ExpectedArm64ASM": [
-        "mov x10, #0xffffffffffffffff",
         "cmp w7, w5",
         "csetm x4, lt",
         "negs w26, wzr",

@@ -91,6 +91,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
     if (ctx->HostFeatures.SupportsAVX() && !ctx->HostFeatures.SupportsSVE256()) {
       InsertPass(CreateAVXHighPromotionPass(ctx->Config.Is64BitMode));
     }
+    InsertPass(CreateConstPropAndDeadStorePass(ctx->HostFeatures.SupportsAPFLG))->SkipIfQuick = true;
   }
 
   RAPass = static_cast<RegisterAllocationPass*>(InsertPass(

@@ -864,16 +864,22 @@ TEST_CASE("BranchOps - ValidateCode pairs 8B loads with ldp, rebases at 512B, an
       Header.first->Blocks = IREmit.WrapNode(Block);
 
       IREmit._ValidateCode(0, 32, C.CRC, IREmit.Invalid());
-      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
-                           IREmit.Invalid());
+      // Exercise an exit target whose embedded address disassembles as "sub w0, w0, #0x10".
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineConstant(0x51004000), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
       Header.first->PostRA = true;
 
-      const auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP(), 32);
+      // ValidateCode ends at the mismatch branch. The exit thunk contains address data, including the linker pointer.
+      auto Lines = Env.EmitDirectIRDisasm(IREmit, Env.CodeRIP(), 32);
+      const auto Branch = FindFirstContaining(Lines, "cbnz w0,");
+      REQUIRE(Branch.has_value());
+      Lines.resize(*Branch);
       CHECK(CountContaining(Lines, "ldp x1, x2, [x3") == 2);
       CHECK(CountContaining(Lines, "crc32x ") == 4);
       if (C.ExpectedSubOrAdd) {
         CHECK(CountContaining(Lines, C.ExpectedSubOrAdd) == 1);
       } else {
+        REQUIRE_FALSE(Lines.empty());
+        CHECK(Lines.back().starts_with("crc32x w0,"));
         CHECK(CountContaining(Lines, "sub w0,") == 0);
         CHECK(CountContaining(Lines, "add w0,") == 0);
       }

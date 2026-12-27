@@ -287,14 +287,12 @@
       ]
     },
     "pfrcpit1 mm0, mm0": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x0f 0x0f 0xa6",
       "ExpectedArm64ASM": [
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d2, [x28, #1056]",
-        "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
     },
@@ -311,14 +309,12 @@
       ]
     },
     "pfrsqit1 mm0, mm0": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x0f 0x0f 0xa7",
       "ExpectedArm64ASM": [
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d2, [x28, #1056]",
-        "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
     },
@@ -377,14 +373,12 @@
       ]
     },
     "pfrcpit2 mm0, mm0": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 4,
       "Comment": "0x0f 0x0f 0xb6",
       "ExpectedArm64ASM": [
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d2, [x28, #1056]",
-        "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
     },

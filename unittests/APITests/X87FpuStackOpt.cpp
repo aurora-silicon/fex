@@ -615,9 +615,10 @@ TEST_CASE("X87FpuStackOpt: FSW reconstruction paths, F80 split-store offset, sca
     }
   }
 
-  // 1b) Post-ftst, post-fcom, and standalone fnstsw (live C0..C3) keep lsl #11 first and merge uncached IE
-  //     at the end so the IE load overlaps with the C0..C3 shift-OR chain instead of serializing ahead of it.
-  auto CheckLatencyHidingFSW = [](const fextl::vector<fextl::string>& Lines, bool ExpectC1) {
+  // 1b) Post-ftst, post-fcom, and standalone fnstsw (live C0..C3) keep lsl #11 first and merge IE
+  //     at the end; standalone fnstsw overlaps the uncached IE load with the C0..C3 shift-OR chain,
+  //     while post-ftst/post-fcom fnstsw forwards the just-stored IE value directly without reloading it.
+  auto CheckLatencyHidingFSW = [](const fextl::vector<fextl::string>& Lines, bool ExpectC1, bool ExpectIeLoad) {
     CHECK(CountSubstr(Lines, "mul ") == 0);
     constexpr size_t kNotFound = ~size_t {0};
     size_t OrrLsl11Count = 0;
@@ -652,7 +653,7 @@ TEST_CASE("X87FpuStackOpt: FSW reconstruction paths, F80 split-store offset, sca
       if (OrrC3Idx != kNotFound && i > OrrC3Idx) {
         if (IeLoadIdx == kNotFound && SV.find("ldrb ") != std::string_view::npos && SV.find("#1040]") != std::string_view::npos) {
           IeLoadIdx = i;
-        } else if (IeLoadIdx != kNotFound && IeOrrIdx == kNotFound && SV.find("orr ") != std::string_view::npos &&
+        } else if ((!ExpectIeLoad || IeLoadIdx != kNotFound) && IeOrrIdx == kNotFound && SV.find("orr ") != std::string_view::npos &&
                    SV.find("lsl ") == std::string_view::npos) {
           IeOrrIdx = i;
         }
@@ -664,7 +665,6 @@ TEST_CASE("X87FpuStackOpt: FSW reconstruction paths, F80 split-store offset, sca
     REQUIRE(OrrC0Idx != kNotFound);
     REQUIRE(OrrC2Idx != kNotFound);
     REQUIRE(OrrC3Idx != kNotFound);
-    REQUIRE(IeLoadIdx != kNotFound);
     REQUIRE(IeOrrIdx != kNotFound);
     CHECK(Lsl11Idx < OrrC0Idx);
     if (ExpectC1) {
@@ -676,18 +676,24 @@ TEST_CASE("X87FpuStackOpt: FSW reconstruction paths, F80 split-store offset, sca
       CHECK(OrrC0Idx < OrrC2Idx);
     }
     CHECK(OrrC2Idx < OrrC3Idx);
-    CHECK(OrrC3Idx < IeLoadIdx);
-    CHECK(IeLoadIdx < IeOrrIdx);
+    if (ExpectIeLoad) {
+      REQUIRE(IeLoadIdx != kNotFound);
+      CHECK(OrrC3Idx < IeLoadIdx);
+      CHECK(IeLoadIdx < IeOrrIdx);
+    } else {
+      CHECK(IeLoadIdx == kNotFound);
+      CHECK(OrrC3Idx < IeOrrIdx);
+    }
   };
 
   for (bool Reduced : {true, false}) {
     X87DisasmEnv Env(Reduced);
-    // Post-ftst fnstsw ax (C1 known zero after ftst; C0/C2/C3 live).
-    CheckLatencyHidingFSW(Env.Compile({0xD9, 0x07, 0xD9, 0xE4, 0xDF, 0xE0, 0xC3}), false);
-    // Post-fcom fnstsw ax (C1 known zero after fcom; C0/C2/C3 live).
-    CheckLatencyHidingFSW(Env.Compile({0xDD, 0x07, 0xDC, 0x16, 0xDF, 0xE0, 0xC3}), false);
-    // Standalone fnstsw [rdi] (all C0..C3 live).
-    CheckLatencyHidingFSW(Env.Compile({0xDD, 0x3F, 0xC3}), true);
+    // Post-ftst fnstsw ax (C1 known zero after ftst; C0/C2/C3 live; F80 mode forwards ftst's IE store).
+    CheckLatencyHidingFSW(Env.Compile({0xD9, 0x07, 0xD9, 0xE4, 0xDF, 0xE0, 0xC3}), false, Reduced);
+    // Post-fcom fnstsw ax (C1 known zero after fcom; C0/C2/C3 live; F80 mode forwards fcom's IE store).
+    CheckLatencyHidingFSW(Env.Compile({0xDD, 0x07, 0xDC, 0x16, 0xDF, 0xE0, 0xC3}), false, Reduced);
+    // Standalone fnstsw [rdi] (all C0..C3 live; uncached IE load overlaps shift-OR chain).
+    CheckLatencyHidingFSW(Env.Compile({0xDD, 0x3F, 0xC3}), true, true);
   }
 
   // 2) fstp tword [rdi+10] folds 10+8 = #18 directly into strh without an extra base+10 add.
