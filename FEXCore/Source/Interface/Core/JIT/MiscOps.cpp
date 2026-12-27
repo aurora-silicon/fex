@@ -12,13 +12,547 @@ $end_info$
 #include "Interface/Context/Context.h"
 #include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/JITClass.h"
+#include "Interface/Core/JIT/LazyAFPAnalysis.h"
 #include "Interface/Core/JIT/WFETClamp.h"
 
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/EnumUtils.h>
 
+#include <optional>
+#include <span>
+
 namespace FEXCore::CPU {
+
+namespace {
+
+  bool IsSafeBetweenRoundingChain(IR::IROps Op) {
+    // Strictly non-faulting, non-FP, non-rounding, non-branching ops that neither read
+    // FPCR.RMode nor alter LazyAFP state or control flow.
+    switch (Op) {
+    case IR::OP_GUESTOPCODE:
+    case IR::OP_INLINECONSTANT:
+    case IR::OP_INLINEENTRYPOINTOFFSET:
+    case IR::OP_INVALIDATEFLAGS:
+    case IR::OP_LOADCONTEXT:
+    case IR::OP_STORECONTEXT:
+    case IR::OP_LOADCONTEXTPAIR:
+    case IR::OP_STORECONTEXTPAIR:
+    case IR::OP_LOADREGISTER:
+    case IR::OP_STOREREGISTER:
+    case IR::OP_LOADNAMEDVECTORCONSTANT:
+    case IR::OP_COPY:
+    case IR::OP_CONSTANT:
+    case IR::OP_ADD:
+    case IR::OP_SUB:
+    case IR::OP_AND:
+    case IR::OP_OR:
+    case IR::OP_XOR:
+    case IR::OP_LSHL:
+    case IR::OP_LSHR:
+    case IR::OP_ASHR:
+    case IR::OP_BFE:
+    case IR::OP_SBFE:
+    case IR::OP_BFI:
+    case IR::OP_VMOV:
+    case IR::OP_VAND:
+    case IR::OP_VOR:
+    case IR::OP_VXOR:
+    case IR::OP_VZIP:
+    case IR::OP_VZIP2:
+    case IR::OP_VTRN:
+    case IR::OP_VTRN2:
+    case IR::OP_VEXTR:
+    case IR::OP_VINSELEMENT:
+    case IR::OP_VINSGPR:
+    case IR::OP_VEXTRACTTOGPR:
+    case IR::OP_VDUPELEMENT: return true;
+    default: return false;
+    }
+  }
+
+  // Complete table of all post-RA physical-register writes (kept identical to AtomicOps.cpp).
+  // Covers single-dest ops (GetHasDest, including OP_PUSH/OP_MEMSET/OP_STOREREGISTER),
+  // every multi-dest/in-place op in IR.json (including OP_MEMCPY/OP_PUSHTWO), fixed flag
+  // writes, and conservative block/call clobbers.
+  bool OpWritesPhysReg(const IR::IROp_Header* CurOp, IR::Ref CurNode, IR::PhysicalRegister TargetReg) {
+    const auto Matches = [TargetReg](IR::OrderedNodeWrapper Arg) {
+      return Arg.IsImmediate() && IR::PhysicalRegister(Arg) == TargetReg;
+    };
+    if (IR::GetHasDest(CurOp->Op) && IR::PhysicalRegister(CurNode) == TargetReg) {
+      return true;
+    }
+    switch (CurOp->Op) {
+    case IR::OP_STOREREGISTER: return IR::PhysicalRegister(CurNode) == TargetReg;
+    case IR::OP_LOADCONTEXTPAIR: {
+      const auto* Op = CurOp->C<IR::IROp_LoadContextPair>();
+      return Matches(Op->OutValue1) || Matches(Op->OutValue2);
+    }
+    case IR::OP_FILLREGISTERPAIR: {
+      const auto* Op = CurOp->C<IR::IROp_FillRegisterPair>();
+      return Matches(Op->OutValue1) || Matches(Op->OutValue2);
+    }
+    case IR::OP_LOADMEMPAIR: {
+      const auto* Op = CurOp->C<IR::IROp_LoadMemPair>();
+      return Matches(Op->OutValue1) || Matches(Op->OutValue2);
+    }
+    case IR::OP_VLOADVECTORMASKEDPAIR: {
+      const auto* Op = CurOp->C<IR::IROp_VLoadVectorMaskedPair>();
+      return Matches(Op->OutValue1) || Matches(Op->OutValue2);
+    }
+    case IR::OP_VLOADVECTORGATHERMASKEDPAIR: {
+      const auto* Op = CurOp->C<IR::IROp_VLoadVectorGatherMaskedPair>();
+      return Matches(Op->OutValue1) || Matches(Op->OutValue2);
+    }
+    case IR::OP_POP: {
+      const auto* Op = CurOp->C<IR::IROp_Pop>();
+      return Matches(Op->InoutAddr) || Matches(Op->OutValue);
+    }
+    case IR::OP_POPTWO: {
+      const auto* Op = CurOp->C<IR::IROp_PopTwo>();
+      return Matches(Op->InoutAddr) || Matches(Op->OutValue1) || Matches(Op->OutValue2);
+    }
+    case IR::OP_PUSHTWO: {
+      const auto* Op = CurOp->C<IR::IROp_PushTwo>();
+      return Matches(Op->Addr);
+    }
+    case IR::OP_MEMCPY: {
+      const auto* Op = CurOp->C<IR::IROp_MemCpy>();
+      return Matches(Op->OutDstAddress) || Matches(Op->OutSrcAddress);
+    }
+    case IR::OP_REPSCAS: {
+      const auto* Op = CurOp->C<IR::IROp_RepScas>();
+      return Matches(Op->InoutAddr) || Matches(Op->InoutLength) || Matches(Op->OutLastMem);
+    }
+    case IR::OP_REPCMPS: {
+      const auto* Op = CurOp->C<IR::IROp_RepCmps>();
+      return Matches(Op->InoutDstAddr) || Matches(Op->InoutSrcAddr) || Matches(Op->InoutLength) || Matches(Op->OutLastSrc) ||
+             Matches(Op->OutLastDst);
+    }
+    case IR::OP_XGETBV: {
+      const auto* Op = CurOp->C<IR::IROp_XGetBV>();
+      return Matches(Op->OutEAX) || Matches(Op->OutEDX);
+    }
+    case IR::OP_DIV: {
+      const auto* Op = CurOp->C<IR::IROp_Div>();
+      return Matches(Op->OutQuotient) || Matches(Op->OutRemainder);
+    }
+    case IR::OP_UDIV: {
+      const auto* Op = CurOp->C<IR::IROp_UDiv>();
+      return Matches(Op->OutQuotient) || Matches(Op->OutRemainder);
+    }
+    case IR::OP_CASPAIR: {
+      const auto* Op = CurOp->C<IR::IROp_CASPair>();
+      return Matches(Op->OutLo) || Matches(Op->OutHi);
+    }
+    case IR::OP_VSTRINGEQUALANY: {
+      const auto* Op = CurOp->C<IR::IROp_VStringEqualAny>();
+      return Matches(Op->OutMatches) || Matches(Op->OutTemp);
+    }
+    case IR::OP_VSTRINGRANGES: {
+      const auto* Op = CurOp->C<IR::IROp_VStringRanges>();
+      return Matches(Op->OutMatches) || Matches(Op->OutTemp);
+    }
+    case IR::OP_F64SINCOS: {
+      const auto* Op = CurOp->C<IR::IROp_F64SINCOS>();
+      return Matches(Op->OutSin) || Matches(Op->OutCos);
+    }
+    case IR::OP_F80SINCOS: {
+      const auto* Op = CurOp->C<IR::IROp_F80SINCOS>();
+      return Matches(Op->OutSin) || Matches(Op->OutCos);
+    }
+    case IR::OP_STOREPF:
+    case IR::OP_STOREAF:
+    case IR::OP_STOREAPFLG:
+    case IR::OP_APFLGFROMCOMPARE: return TargetReg.AsRegClass() == IR::RegClass::GPRFixed;
+    case IR::OP_SYSCALL:
+    case IR::OP_CPUID:
+    case IR::OP_THUNK:
+    case IR::OP_BREAK:
+    case IR::OP_CALLBACKRETURN:
+    case IR::OP_EXITFUNCTION: return true;
+    default: return false;
+    }
+  }
+
+  bool HasMatchingPopWithinWindow(const IR::IRListView* IR, IR::Ref PushNode, IR::PhysicalRegister DestReg) {
+    auto NextWrap = PushNode->Header.Next;
+    for (uint32_t Steps = 0; Steps < 8 && !NextWrap.IsInvalid(); ++Steps) {
+      auto NextNode = IR->GetNode(NextWrap);
+      const auto* NextOp = IR->GetOp<IR::IROp_Header>(NextNode);
+      if (NextOp->Op == IR::OP_POPROUNDINGMODE) {
+        const auto FPCRArg = NextOp->C<IR::IROp_PopRoundingMode>()->FPCR;
+        return FPCRArg.IsImmediate() && IR::PhysicalRegister(FPCRArg) == DestReg;
+      }
+      if (NextOp->Op == IR::OP_ENDBLOCK || NextOp->Op == IR::OP_SPILLREGISTER || NextOp->Op == IR::OP_PUSHROUNDINGMODE) {
+        return false;
+      }
+      NextWrap = NextNode->Header.Next;
+    }
+    return false;
+  }
+
+  std::optional<uint8_t> FindPairedPushBefore(const IR::IRListView* IR, IR::Ref PopNode, IR::PhysicalRegister SavedReg) {
+    if (!IR->PostRA() || SavedReg.IsInvalid()) {
+      return std::nullopt;
+    }
+    auto PrevWrap = PopNode->Header.Previous;
+    for (uint32_t Steps = 0; Steps < 32 && !PrevWrap.IsInvalid(); ++Steps) {
+      auto PrevNode = IR->GetNode(PrevWrap);
+      const auto* PrevOp = IR->GetOp<IR::IROp_Header>(PrevNode);
+      if (PrevOp->Op == IR::OP_PUSHROUNDINGMODE) {
+        if (IR::PhysicalRegister(PrevNode) == SavedReg) {
+          return PrevOp->C<IR::IROp_PushRoundingMode>()->RoundMode;
+        }
+        return std::nullopt;
+      }
+      if (PrevOp->Op == IR::OP_BEGINBLOCK || PrevOp->Op == IR::OP_POPROUNDINGMODE || PrevOp->Op == IR::OP_SETROUNDINGMODE ||
+          LazyAFPOps[PrevOp->Op].Effect == LazyAFPAnalysis::Effect::Disables || OpWritesPhysReg(PrevOp, PrevNode, SavedReg)) {
+        return std::nullopt;
+      }
+      PrevWrap = PrevNode->Header.Previous;
+    }
+    return std::nullopt;
+  }
+
+  IR::Ref FindChainedPushAfter(const IR::IRListView* IR, IR::Ref PopNode, uint8_t Mode, IR::PhysicalRegister SavedReg, bool RequireSkipStubWindow) {
+    if (!IR->PostRA() || SavedReg.IsInvalid()) {
+      return nullptr;
+    }
+    auto NextWrap = PopNode->Header.Next;
+    for (uint32_t Steps = 0; Steps < 24 && !NextWrap.IsInvalid(); ++Steps) {
+      auto NextNode = IR->GetNode(NextWrap);
+      const auto* NextOp = IR->GetOp<IR::IROp_Header>(NextNode);
+      if (NextOp->Op == IR::OP_PUSHROUNDINGMODE) {
+        if (NextOp->C<IR::IROp_PushRoundingMode>()->RoundMode != Mode) {
+          return nullptr;
+        }
+        if (RequireSkipStubWindow && !HasMatchingPopWithinWindow(IR, NextNode, IR::PhysicalRegister(NextNode))) {
+          return nullptr;
+        }
+        return NextNode;
+      }
+      if (!IsSafeBetweenRoundingChain(NextOp->Op) || OpWritesPhysReg(NextOp, NextNode, SavedReg)) {
+        return nullptr;
+      }
+      NextWrap = NextNode->Header.Next;
+    }
+    return nullptr;
+  }
+
+  IR::PhysicalRegister FindFusedPopBefore(const IR::IRListView* IR, IR::Ref PushNode, uint8_t Mode, bool RequireSkipStubWindow) {
+    if (!IR->PostRA()) {
+      return IR::PhysicalRegister::Invalid();
+    }
+    auto PrevWrap = PushNode->Header.Previous;
+    for (uint32_t Steps = 0; Steps < 24 && !PrevWrap.IsInvalid(); ++Steps) {
+      auto PrevNode = IR->GetNode(PrevWrap);
+      const auto* PrevOp = IR->GetOp<IR::IROp_Header>(PrevNode);
+      if (PrevOp->Op == IR::OP_POPROUNDINGMODE) {
+        const auto FPCRArg = PrevOp->C<IR::IROp_PopRoundingMode>()->FPCR;
+        if (!FPCRArg.IsImmediate()) {
+          return IR::PhysicalRegister::Invalid();
+        }
+        const IR::PhysicalRegister SavedReg(FPCRArg);
+        const auto PrevMode = FindPairedPushBefore(IR, PrevNode, SavedReg);
+        if (PrevMode.has_value() && *PrevMode == Mode && FindChainedPushAfter(IR, PrevNode, Mode, SavedReg, RequireSkipStubWindow) == PushNode) {
+          return SavedReg;
+        }
+        return IR::PhysicalRegister::Invalid();
+      }
+      if (!IsSafeBetweenRoundingChain(PrevOp->Op)) {
+        return IR::PhysicalRegister::Invalid();
+      }
+      PrevWrap = PrevNode->Header.Previous;
+    }
+    return IR::PhysicalRegister::Invalid();
+  }
+
+  // Returns true if any caller-saved dynamic GPR or any dynamic FPR (including pinned FPRs)
+  // may be live across Node's runtime call. Sound for both single-block and multiblock IR.
+  bool HasLiveCallerSavedDynamicRegsAcrossOp(const IR::IRListView* IR, bool HasMultipleBlocks, std::span<const ARMEmitter::Register> GeneralRegisters,
+                                             std::span<const ARMEmitter::Register> GeneralRegistersNotPreserved, IR::Ref Node) {
+    if (!IR->PostRA()) {
+      return true;
+    }
+
+    uint32_t NonPreservedGPRMask = 0;
+    for (size_t i = 0; i < GeneralRegisters.size(); ++i) {
+      for (const auto& NotPreserved : GeneralRegistersNotPreserved) {
+        if (GeneralRegisters[i] == NotPreserved) {
+          NonPreservedGPRMask |= (1U << i);
+          break;
+        }
+      }
+    }
+
+    // Pinned FPRs occupy the tail of GeneralFPRegisters and remain live across blocks/ops.
+    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+      const auto* BlockOp = BlockHeader->C<IR::IROp_CodeBlock>();
+      if (BlockOp->NumPinnedFPRs != 0 || BlockOp->PinnedFPRSlots != 0) {
+        return true;
+      }
+    }
+
+    auto ScanRange = [&](IR::OrderedNodeWrapper CurWrap, uint32_t DefinedDynGPR, uint32_t DefinedDynFPR) -> bool {
+      for (; !CurWrap.IsInvalid();) {
+        IR::Ref CurNode = IR->GetNode(CurWrap);
+        CurWrap = CurNode->Header.Next;
+        const auto* CurOp = IR->GetOp<IR::IROp_Header>(CurNode);
+        const auto OpCode = CurOp->Op;
+        if (OpCode == IR::OP_ENDBLOCK) {
+          break;
+        }
+        if (OpCode == IR::OP_GUESTOPCODE || OpCode == IR::OP_INLINECONSTANT || OpCode == IR::OP_INLINEENTRYPOINTOFFSET ||
+            OpCode == IR::OP_INVALIDATEFLAGS) {
+          continue;
+        }
+
+        auto CheckArgUse = [&](IR::OrderedNodeWrapper Arg) -> bool {
+          if (!Arg.IsImmediate()) {
+            return false;
+          }
+          const IR::PhysicalRegister Reg(Arg);
+          const auto Class = Reg.AsRegClass();
+          if (Class == IR::RegClass::GPR) {
+            const uint32_t Bit = 1U << Reg.Reg;
+            return (NonPreservedGPRMask & Bit) != 0 && (DefinedDynGPR & Bit) == 0;
+          }
+          if (Class == IR::RegClass::FPR) {
+            const uint32_t Bit = 1U << Reg.Reg;
+            return (DefinedDynFPR & Bit) == 0;
+          }
+          return false;
+        };
+
+        auto MarkArgDef = [&](IR::OrderedNodeWrapper Arg) {
+          if (!Arg.IsImmediate()) {
+            return;
+          }
+          const IR::PhysicalRegister Reg(Arg);
+          const auto Class = Reg.AsRegClass();
+          if (Class == IR::RegClass::GPR) {
+            DefinedDynGPR |= (1U << Reg.Reg);
+          } else if (Class == IR::RegClass::FPR) {
+            DefinedDynFPR |= (1U << Reg.Reg);
+          }
+        };
+
+        switch (OpCode) {
+        case IR::OP_LOADCONTEXTPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_LoadContextPair>();
+          MarkArgDef(Op->OutValue1);
+          MarkArgDef(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_FILLREGISTERPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_FillRegisterPair>();
+          MarkArgDef(Op->OutValue1);
+          MarkArgDef(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_LOADMEMPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_LoadMemPair>();
+          if (CheckArgUse(Op->Addr)) {
+            return true;
+          }
+          MarkArgDef(Op->OutValue1);
+          MarkArgDef(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_POP: {
+          const auto* Op = CurOp->C<IR::IROp_Pop>();
+          if (CheckArgUse(Op->InoutAddr)) {
+            return true;
+          }
+          MarkArgDef(Op->OutValue);
+          continue;
+        }
+        case IR::OP_POPTWO: {
+          const auto* Op = CurOp->C<IR::IROp_PopTwo>();
+          if (CheckArgUse(Op->InoutAddr)) {
+            return true;
+          }
+          MarkArgDef(Op->OutValue1);
+          MarkArgDef(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_PUSHTWO: {
+          const auto* Op = CurOp->C<IR::IROp_PushTwo>();
+          if (CheckArgUse(Op->Value1) || CheckArgUse(Op->Value2) || CheckArgUse(Op->Addr)) {
+            return true;
+          }
+          continue;
+        }
+        case IR::OP_MEMCPY: {
+          const auto* Op = CurOp->C<IR::IROp_MemCpy>();
+          if (CheckArgUse(Op->Dest) || CheckArgUse(Op->Src) || CheckArgUse(Op->Length) || CheckArgUse(Op->Direction)) {
+            return true;
+          }
+          MarkArgDef(Op->OutDstAddress);
+          MarkArgDef(Op->OutSrcAddress);
+          continue;
+        }
+        case IR::OP_REPSCAS: {
+          const auto* Op = CurOp->C<IR::IROp_RepScas>();
+          if (CheckArgUse(Op->Value) || CheckArgUse(Op->InoutAddr) || CheckArgUse(Op->InoutLength) || CheckArgUse(Op->Direction)) {
+            return true;
+          }
+          MarkArgDef(Op->OutLastMem);
+          continue;
+        }
+        case IR::OP_REPCMPS: {
+          const auto* Op = CurOp->C<IR::IROp_RepCmps>();
+          if (CheckArgUse(Op->InoutDstAddr) || CheckArgUse(Op->InoutSrcAddr) || CheckArgUse(Op->InoutLength) || CheckArgUse(Op->Direction)) {
+            return true;
+          }
+          MarkArgDef(Op->OutLastSrc);
+          MarkArgDef(Op->OutLastDst);
+          continue;
+        }
+        case IR::OP_VLOADVECTORMASKEDPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_VLoadVectorMaskedPair>();
+          if (CheckArgUse(Op->Mask1) || CheckArgUse(Op->Mask2) || CheckArgUse(Op->Addr)) {
+            return true;
+          }
+          MarkArgDef(Op->OutValue1);
+          MarkArgDef(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_VLOADVECTORGATHERMASKEDPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_VLoadVectorGatherMaskedPair>();
+          if (CheckArgUse(Op->Incoming1) || CheckArgUse(Op->Incoming2) || CheckArgUse(Op->Mask1) || CheckArgUse(Op->Mask2) ||
+              CheckArgUse(Op->AddrBase) || CheckArgUse(Op->VectorIndexLow) || CheckArgUse(Op->VectorIndexHigh)) {
+            return true;
+          }
+          MarkArgDef(Op->OutValue1);
+          MarkArgDef(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_VSTRINGEQUALANY: {
+          const auto* Op = CurOp->C<IR::IROp_VStringEqualAny>();
+          if (CheckArgUse(Op->Src1) || CheckArgUse(Op->Src2) || CheckArgUse(Op->Inv1)) {
+            return true;
+          }
+          MarkArgDef(Op->OutMatches);
+          MarkArgDef(Op->OutTemp);
+          continue;
+        }
+        case IR::OP_VSTRINGRANGES: {
+          const auto* Op = CurOp->C<IR::IROp_VStringRanges>();
+          if (CheckArgUse(Op->Src1) || CheckArgUse(Op->Src2) || CheckArgUse(Op->Inv1)) {
+            return true;
+          }
+          MarkArgDef(Op->OutMatches);
+          MarkArgDef(Op->OutTemp);
+          continue;
+        }
+        case IR::OP_F64SINCOS: {
+          const auto* Op = CurOp->C<IR::IROp_F64SINCOS>();
+          if (CheckArgUse(Op->Src)) {
+            return true;
+          }
+          MarkArgDef(Op->OutSin);
+          MarkArgDef(Op->OutCos);
+          continue;
+        }
+        case IR::OP_F80SINCOS: {
+          const auto* Op = CurOp->C<IR::IROp_F80SINCOS>();
+          if (CheckArgUse(Op->X80Src)) {
+            return true;
+          }
+          MarkArgDef(Op->OutSin);
+          MarkArgDef(Op->OutCos);
+          continue;
+        }
+        case IR::OP_XGETBV: {
+          const auto* Op = CurOp->C<IR::IROp_XGetBV>();
+          if (CheckArgUse(Op->Function)) {
+            return true;
+          }
+          MarkArgDef(Op->OutEAX);
+          MarkArgDef(Op->OutEDX);
+          continue;
+        }
+        case IR::OP_DIV: {
+          const auto* Op = CurOp->C<IR::IROp_Div>();
+          if (CheckArgUse(Op->Lower) || CheckArgUse(Op->Upper) || CheckArgUse(Op->Divisor)) {
+            return true;
+          }
+          MarkArgDef(Op->OutQuotient);
+          MarkArgDef(Op->OutRemainder);
+          continue;
+        }
+        case IR::OP_UDIV: {
+          const auto* Op = CurOp->C<IR::IROp_UDiv>();
+          if (CheckArgUse(Op->Lower) || CheckArgUse(Op->Upper) || CheckArgUse(Op->Divisor)) {
+            return true;
+          }
+          MarkArgDef(Op->OutQuotient);
+          MarkArgDef(Op->OutRemainder);
+          continue;
+        }
+        case IR::OP_CASPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_CASPair>();
+          if (CheckArgUse(Op->ExpectedLo) || CheckArgUse(Op->ExpectedHi) || CheckArgUse(Op->DesiredLo) || CheckArgUse(Op->DesiredHi) ||
+              CheckArgUse(Op->Addr)) {
+            return true;
+          }
+          MarkArgDef(Op->OutLo);
+          MarkArgDef(Op->OutHi);
+          continue;
+        }
+        default: break;
+        }
+
+        const int NumArgs = IR::GetRAArgs(OpCode);
+        for (int s = 0; s < NumArgs; ++s) {
+          if (CheckArgUse(CurOp->Args[s])) {
+            return true;
+          }
+        }
+
+        if (IR::GetHasDest(OpCode)) {
+          const IR::PhysicalRegister Dst(CurNode);
+          const auto Class = Dst.AsRegClass();
+          if (Class == IR::RegClass::GPR) {
+            DefinedDynGPR |= (1U << Dst.Reg);
+          } else if (Class == IR::RegClass::FPR) {
+            DefinedDynFPR |= (1U << Dst.Reg);
+          }
+        }
+      }
+      return false;
+    };
+
+    // Node writes its own destination register after the runtime call returns, so its own
+    // destination does not need to be preserved across the call in the current block.
+    uint32_t InitialDynGPR = 0;
+    const auto* CurOp = IR->GetOp<IR::IROp_Header>(Node);
+    if (IR::GetHasDest(CurOp->Op)) {
+      const IR::PhysicalRegister Dst(Node);
+      if (Dst.AsRegClass() == IR::RegClass::GPR) {
+        InitialDynGPR |= (1U << Dst.Reg);
+      }
+    }
+
+    if (ScanRange(Node->Header.Next, InitialDynGPR, 0)) {
+      return true;
+    }
+
+    if (HasMultipleBlocks) {
+      for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+        const auto* BlockOp = BlockHeader->C<IR::IROp_CodeBlock>();
+        if (ScanRange(BlockOp->Begin, 0, 0)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+} // namespace
 
 DEF_OP(WFET) {
   auto Op = IROp->C<IR::IROp_WFET>();
@@ -26,12 +560,19 @@ DEF_OP(WFET) {
   const auto Lower = GetReg(Op->Lower);
   const auto Upper = GetReg(Op->Upper);
 
-  // Combine EDX:EAX into the 64-bit unsigned target TSC (upper 32 bits ignored).
-  mov(ARMEmitter::Size::i64Bit, TMP1, Lower);
-  bfi(ARMEmitter::Size::i64Bit, TMP1, Upper, 32, 32);
-  if (CTX->Config.TSCScale) {
-    // Scale back to ARM64 CNTVCT_EL0 counter ticks.
-    lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, CTX->Config.TSCScale);
+  // Combine EDX:EAX into the 64-bit unsigned target TSC (upper 32 bits ignored)
+  // and scale back to ARM64 CNTVCT_EL0 counter ticks in one step when TSCScale != 0.
+  const uint64_t TSCScale = CTX->Config.TSCScale;
+  if (TSCScale == 0) {
+    mov(ARMEmitter::Size::i64Bit, TMP1, Lower);
+    bfi(ARMEmitter::Size::i64Bit, TMP1, Upper, 32, 32);
+  } else if (TSCScale < 32) {
+    ubfx(ARMEmitter::Size::i64Bit, TMP1, Lower, static_cast<uint32_t>(TSCScale), static_cast<uint32_t>(32 - TSCScale));
+    bfi(ARMEmitter::Size::i64Bit, TMP1, Upper, static_cast<uint32_t>(32 - TSCScale), 32);
+  } else if (TSCScale < 64) {
+    ubfx(ARMEmitter::Size::i64Bit, TMP1, Upper, static_cast<uint32_t>(TSCScale - 32), static_cast<uint32_t>(64 - TSCScale));
+  } else {
+    movz(ARMEmitter::Size::i64Bit, TMP1, 0);
   }
 
   auto ReadCounter = [this](ARMEmitter::Register Reg) {
@@ -45,7 +586,8 @@ DEF_OP(WFET) {
 
   // Clamp wait duration to an IA32_UMWAIT_CONTROL-compatible OS max-time window so
   // large or UINT64_MAX deadlines never hang WFET indefinitely.
-  const uint64_t MaxCntDelta = GetWFETMaxCounterDelta(CTX->Config.TSCScale);
+  const uint64_t MaxCntDelta = GetWFETMaxCounterDelta(TSCScale);
+  const bool MaxCntIsImm12 = MaxCntDelta <= 0xFFFULL;
 
   ARMEmitter::ForwardLabel Done;
   ARMEmitter::ForwardLabel Unclamped;
@@ -61,12 +603,20 @@ DEF_OP(WFET) {
   (void)b(ARMEmitter::Condition::CC_LS, &Done);
 
   // Compare Delta against MaxCntDelta.
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP4, MaxCntDelta);
-  cmp(ARMEmitter::Size::i64Bit, TMP3, TMP4);
+  if (MaxCntIsImm12) {
+    cmp(ARMEmitter::Size::i64Bit, TMP3, static_cast<uint32_t>(MaxCntDelta));
+  } else {
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, MaxCntDelta);
+    cmp(ARMEmitter::Size::i64Bit, TMP3, TMP4);
+  }
   (void)b(ARMEmitter::Condition::CC_LS, &Unclamped);
 
   // Clamped to OS deadline: Delta > MaxCntDelta implies NowCnt + MaxCntDelta < TargetCnt <= UINT64_MAX.
-  add(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP4);
+  if (MaxCntIsImm12) {
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP2, static_cast<uint32_t>(MaxCntDelta));
+  } else {
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP4);
+  }
   clrex();
   wfet(TMP1);
 
@@ -253,22 +803,25 @@ DEF_OP(PushRoundingMode) {
     return;
   }
 
-  bool CanUseSkipStub = false;
-  if (Op->RoundMode != 3) {
-    auto NextWrap = Node->Header.Next;
-    for (uint32_t Steps = 0; Steps < 8 && !NextWrap.IsInvalid(); ++Steps) {
-      auto NextNode = IR->GetNode(NextWrap);
-      const auto* NextOp = IR->GetOp<IR::IROp_Header>(NextNode);
-      if (NextOp->Op == IR::OP_POPROUNDINGMODE) {
-        CanUseSkipStub = GetReg(NextOp->C<IR::IROp_PopRoundingMode>()->FPCR) == Dest;
-        break;
+  // If the immediately preceding PopRoundingMode fused with this PushRoundingMode (same rounding mode,
+  // separated only by non-faulting non-FP ops), FPCR is already in Op->RoundMode; forward the saved FPCR
+  // without issuing another mrs/msr fpcr pair.
+  const bool InSkipStub = RoundingSkipStubReg != ARMEmitter::Reg::zr;
+  const auto FusedPopReg = FindFusedPopBefore(IR, Node, Op->RoundMode, InSkipStub);
+  if (!FusedPopReg.IsInvalid()) {
+    const auto PrevSaved = GetReg(FusedPopReg);
+    if (!InSkipStub || PrevSaved == RoundingSkipStubReg) {
+      if (Dest != PrevSaved) {
+        mov(ARMEmitter::Size::i64Bit, Dest, PrevSaved);
       }
-      if (NextOp->Op == IR::OP_ENDBLOCK || NextOp->Op == IR::OP_SPILLREGISTER || NextOp->Op == IR::OP_PUSHROUNDINGMODE) {
-        break;
+      if (InSkipStub) {
+        RoundingSkipStubReg = Dest;
       }
-      NextWrap = NextNode->Header.Next;
+      return;
     }
   }
+
+  const bool CanUseSkipStub = Op->RoundMode != 3 && HasMatchingPopWithinWindow(IR, Node, IR::PhysicalRegister(Node));
 
   if (CanUseSkipStub) {
     // Fast path when FPCR.RMode already matches Op->RoundMode: avoid both serializing msr FPCR writes
@@ -349,7 +902,18 @@ DEF_OP(PopRoundingMode) {
 
   auto Op = IROp->C<IR::IROp_PopRoundingMode>();
   auto SavedFPCR = GetReg(Op->FPCR);
-  if (SavedFPCR == RoundingSkipStubReg && RoundingSkipStubReg != ARMEmitter::Reg::zr) {
+  const auto SavedPhysReg = Op->FPCR.IsImmediate() ? IR::PhysicalRegister(Op->FPCR) : IR::PhysicalRegister::Invalid();
+  const auto PairedMode = FindPairedPushBefore(IR, Node, SavedPhysReg);
+  const bool InSkipStub = SavedFPCR == RoundingSkipStubReg && RoundingSkipStubReg != ARMEmitter::Reg::zr;
+
+  // Fuse back-to-back PopRoundingMode + PushRoundingMode(same RoundMode) separated only by
+  // non-faulting, non-FP ops: leave FPCR in PairedMode and keep RoundingSkipStubReg live for the chained push.
+  if (PairedMode.has_value() && (InSkipStub || RoundingSkipStubReg == ARMEmitter::Reg::zr) &&
+      FindChainedPushAfter(IR, Node, *PairedMode, SavedPhysReg, InSkipStub) != nullptr) {
+    return;
+  }
+
+  if (InSkipStub) {
     const bool UsesBit63 = RoundingSkipStubUsesBit63;
     RoundingSkipStubReg = ARMEmitter::Reg::zr;
     RoundingSkipStubUsesBit63 = false;
@@ -363,16 +927,16 @@ DEF_OP(PopRoundingMode) {
     return;
   }
 
-  if (HostLazyAFP) {
-    // Set AFPActive non-zero before msr so hardware NEP|AH == 1 is never observed with AFPActive == 0,
-    // then synchronize AFPActive with the restored FPCR's NEP|AH bits (bits [2:1]) without clobbering NZCV.
-    // PushRoundingMode calls EnsureAFPActive() before saving SavedFPCR, so NEP|AH stays enabled and
-    // BlockAFPEnsured remains valid (matching LazyAFPAnalysis::Effect::None for OP_POPROUNDINGMODE).
+  // When paired with a PushRoundingMode in the same block with BlockAFPEnsured still active,
+  // PushRoundingMode ran EnsureAFPActive() before reading SavedFPCR, so AFPActive is already
+  // non-zero and SavedFPCR already carries NEP|AH == 0b11; skip the redundant AFPActive writes.
+  const bool NeedSyncAFP = HostLazyAFP && !(BlockAFPEnsured && PairedMode.has_value());
+  if (NeedSyncAFP) {
     movz(ARMEmitter::Size::i32Bit, TMP1, 1);
     strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
   }
   msr(ARMEmitter::SystemRegister::FPCR, SavedFPCR);
-  if (HostLazyAFP) {
+  if (NeedSyncAFP) {
     and_(ARMEmitter::Size::i64Bit, TMP1, SavedFPCR, (1U << 2) | (1U << 1));
     strb(TMP1.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
   }
@@ -530,8 +1094,30 @@ DEF_OP(RDRAND) {
   }
 
   // Software fallback, call the host RNG generator.
-  PushDynamicRegs(TMP4);
-  SpillStaticRegs(TMP4);
+  // RDRANDFallback is a pure integer helper (getrandom syscall on Linux, SplitMix64 on Win32)
+  // that never reads or modifies FPCR, and OP_RDRAND overwrites NZCV via tst below.
+  // Only push dynamic registers if any caller-saved dynamic GPR or dynamic FPR is live across
+  // the call, and spill only caller-saved static GPRs (skipping callee-saved static GPRs and FPCR).
+  const bool NeedPushDynamicRegs =
+    HasLiveCallerSavedDynamicRegsAcrossOp(IR, HasMultipleBlocks, GeneralRegisters, GeneralRegistersNotPreserved, Node);
+  if (NeedPushDynamicRegs) {
+    PushDynamicRegs(TMP4);
+  }
+#ifdef ARCHITECTURE_arm64ec
+  // On ARM64EC without APFLG, REG_PF (r9) is caller-saved while REG_AF (r24) is callee-saved,
+  // and SpillStaticRegs/FillStaticRegs require spilling PF and AF together with NZCV.
+  const bool NeedSavePFAF = !CTX->HostFeatures.SupportsAPFLG;
+  const uint32_t GPRMask = CALLER_GPR_MASK | (NeedSavePFAF ? ((1U << REG_PF.Idx()) | (1U << REG_AF.Idx())) : 0U);
+#else
+  const bool NeedSavePFAF = false;
+  const uint32_t GPRMask = CALLER_GPR_MASK;
+#endif
+  SpillStaticRegs(TMP4, {
+                          .GPRSpillMask = GPRMask,
+                          .FPRs = true,
+                          .NZCV = NeedSavePFAF,
+                          .FPCR = false,
+                        });
 
   // x0 = Reseed
   // x1 = Generator
@@ -549,12 +1135,18 @@ DEF_OP(RDRAND) {
     mov(ARMEmitter::Size::i64Bit, TMP2, ARMEmitter::Reg::r1);
   }
 
-  FillStaticRegs();
-  InvalidateBlockAFPEnsured();
-  PopDynamicRegs();
+  FillStaticRegs({
+    .GPRFillMask = GPRMask,
+    .FPRs = true,
+    .NZCV = NeedSavePFAF,
+    .FPCR = false,
+  });
+  if (NeedPushDynamicRegs) {
+    PopDynamicRegs();
+  }
 
-  // Results are in x0, x1
-  // std::optional<uint64_t>: value in x0, engaged flag in the low byte of x1. Match the hardware behaviour of setting Z when
+  // Results are in TMP1, TMP2 (x0, x1 when TMP_ABIARGS is true).
+  // std::optional<uint64_t>: value in TMP1, engaged flag in the low byte of TMP2. Match the hardware behaviour of setting Z when
   // no number was produced.
   mov(ARMEmitter::Size::i64Bit, GetReg(Node), TMP1);
   tst(ARMEmitter::Size::i64Bit, TMP2, 0xFF);
