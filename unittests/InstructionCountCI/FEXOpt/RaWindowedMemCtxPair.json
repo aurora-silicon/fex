@@ -78,16 +78,15 @@
     },
     "AVX2 256-bit stores on non-RSP base coalesce across intervening LoadContext into stp q": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "x86Insts": [
         "vmovups [rdi + 0x00], ymm0",
         "vmovups [rdi + 0x20], ymm1"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
+        "ldp q2, q3, [x28, #192]",
         "stp q16, q2, [x11]",
-        "ldr q2, [x28, #208]",
-        "stp q17, q2, [x11, #32]"
+        "stp q17, q3, [x11, #32]"
       ]
     },
     "Interleaved AVX2 avx_high burst coalesces non-adjacent LoadContext and StoreContext into ldp/stp q": {

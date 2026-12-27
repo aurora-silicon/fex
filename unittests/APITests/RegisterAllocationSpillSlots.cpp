@@ -448,42 +448,82 @@ TEST_CASE("RegisterAllocationPass - EntrypointOffset and invariant fs_cached/gs_
   REQUIRE(GSLoads == 2);
 }
 
-TEST_CASE("RegisterAllocationPass - StoreContext to fs_cached at block tail still blocks fs rematerialization") {
+TEST_CASE("RegisterAllocationPass - interval-exact StoreContext to fs_cached allows post-use tail clobber and blocks intervening clobber") {
   constexpr uint32_t FSOff = offsetof(FEXCore::Core::CPUState, fs_cached);
-  RAHarness H;
 
-  auto FS = H.Emit._LoadContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, FSOff);
-  auto G1 = H.Emit._LoadContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, 0x2000);
-  auto G2 = H.Emit._LoadContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, 0x2020);
-  H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, G1, 0x3000);
-  H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, G2, 0x3020);
-  H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, FS, 0x3040);
-  // Clobber fs_cached as the very last op in the block (BlockIROp->Last).
-  H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, G2, FSOff);
+  SECTION("Tail StoreContext strictly after FS last use allows rematerialization") {
+    RAHarness H;
 
-  H.RunRA(2, 2);
+    auto FS = H.Emit._LoadContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, FSOff);
+    auto G1 = H.Emit._LoadContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, 0x2000);
+    auto G2 = H.Emit._LoadContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, 0x2020);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, G1, 0x3000);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, G2, 0x3020);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, FS, 0x3040);
+    // Clobber fs_cached strictly after FS's last use (BlockIROp->Last).
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, G2, FSOff);
 
-  auto IR = H.Emit.ViewIR();
-  REQUIRE(IR.GetHeader()->SpillSlots == 1);
+    H.RunRA(2, 2);
 
-  size_t SpillOps = 0;
-  size_t FillOps = 0;
-  size_t FSLoads = 0;
-  for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
-    for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
-      if (IROp->Op == FEXCore::IR::OP_SPILLREGISTER) {
-        ++SpillOps;
-      } else if (IROp->Op == FEXCore::IR::OP_FILLREGISTER) {
-        ++FillOps;
-      } else if (IROp->Op == FEXCore::IR::OP_LOADCONTEXT && IROp->C<FEXCore::IR::IROp_LoadContext>()->Offset == FSOff) {
-        ++FSLoads;
+    auto IR = H.Emit.ViewIR();
+    REQUIRE(IR.GetHeader()->SpillSlots == 0);
+
+    size_t SpillOps = 0;
+    size_t FillOps = 0;
+    size_t FSLoads = 0;
+    for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+      for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+        if (IROp->Op == FEXCore::IR::OP_SPILLREGISTER) {
+          ++SpillOps;
+        } else if (IROp->Op == FEXCore::IR::OP_FILLREGISTER) {
+          ++FillOps;
+        } else if (IROp->Op == FEXCore::IR::OP_LOADCONTEXT && IROp->C<FEXCore::IR::IROp_LoadContext>()->Offset == FSOff) {
+          ++FSLoads;
+        }
       }
     }
+
+    REQUIRE(SpillOps == 0);
+    REQUIRE(FillOps == 0);
+    REQUIRE(FSLoads == 2);
   }
 
-  REQUIRE(SpillOps == 1);
-  REQUIRE(FillOps == 1);
-  REQUIRE(FSLoads == 1);
+  SECTION("StoreContext before FS last use blocks rematerialization and spills") {
+    RAHarness H;
+
+    auto FS = H.Emit._LoadContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, FSOff);
+    auto G1 = H.Emit._LoadContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, 0x2000);
+    auto G2 = H.Emit._LoadContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, 0x2020);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, G1, 0x3000);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, G2, 0x3020);
+    // Clobber fs_cached before FS's last use at BlockIROp->Last.
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, G2, FSOff);
+    H.Emit._StoreContext(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::RegClass::GPR, FS, 0x3040);
+
+    H.RunRA(2, 2);
+
+    auto IR = H.Emit.ViewIR();
+    REQUIRE(IR.GetHeader()->SpillSlots == 1);
+
+    size_t SpillOps = 0;
+    size_t FillOps = 0;
+    size_t FSLoads = 0;
+    for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
+      for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
+        if (IROp->Op == FEXCore::IR::OP_SPILLREGISTER) {
+          ++SpillOps;
+        } else if (IROp->Op == FEXCore::IR::OP_FILLREGISTER) {
+          ++FillOps;
+        } else if (IROp->Op == FEXCore::IR::OP_LOADCONTEXT && IROp->C<FEXCore::IR::IROp_LoadContext>()->Offset == FSOff) {
+          ++FSLoads;
+        }
+      }
+    }
+
+    REQUIRE(SpillOps == 1);
+    REQUIRE(FillOps == 1);
+    REQUIRE(FSLoads == 1);
+  }
 }
 
 TEST_CASE("RegisterAllocationPass - high GPR pressure RIP anchors and fs/gs execute without stack spills") {

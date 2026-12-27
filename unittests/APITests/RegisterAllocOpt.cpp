@@ -695,8 +695,10 @@ TEST_CASE("RegisterAllocOpt - End-to-end ARM64 codegen and execution verificatio
     ExecEnv Env(/*SlowVectorPairLoads=*/false, /*EnableSVE256=*/false);
     uint64_t GuestRIP = 0;
     const auto Summary = Env.CompileAndAnalyze(Code, &GuestRIP);
-    CHECK(Summary.StackStpQ >= 2);
-    CHECK(Summary.StackLdpQ >= 2);
+    // Interval-exact avx_high LoadContext rematerialization eliminates avoidable spills,
+    // leaving at least one paired stack spill/fill for the remaining live computed results.
+    CHECK(Summary.StackStpQ >= 1);
+    CHECK(Summary.StackLdpQ >= 1);
 
     // Execute and verify all 16 ymm outputs bit-exact against C++ reference.
     Env.PrepareGuestState(GuestRIP);
@@ -789,4 +791,464 @@ TEST_CASE("RegisterAllocOpt - narrow PINSR memory values survive FPR spills") {
       CHECK(State.avx_high[2][i] == 0x0000'0018'0000'0018ULL);
     }
   }
+}
+
+TEST_CASE("RegisterAllocOpt - Round 2 Opt 1A: Interval-exact LoadContext remat and PairedCtxNodes") {
+  constexpr uint32_t AVXHi0 = offsetof(FEXCore::Core::CPUState, avx_high[0][0]);
+  constexpr uint32_t AVXHi1 = offsetof(FEXCore::Core::CPUState, avx_high[1][0]);
+
+  SECTION("Tail StoreContext strictly after avx_high last use still rematerializes with zero spills") {
+    RAHarness H;
+    auto Hi0 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, AVXHi0);
+    auto V1 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2000);
+    auto V2 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2020);
+    auto Sum = H.Emit._VAdd(OpSize::i128Bit, OpSize::i32Bit, V1, V2);
+    auto Res = H.Emit._VAdd(OpSize::i128Bit, OpSize::i32Bit, Sum, Hi0);
+    // Write back avx_high[0] strictly after Hi0's last use (RMW loop tail pattern).
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, Res, AVXHi0);
+
+    H.RunRA(2, 2);
+    const auto C = H.CountOps();
+    REQUIRE(C.SpillSlots == 0);
+    REQUIRE(C.Spills == 0);
+    REQUIRE(C.Fills == 0);
+  }
+
+  SECTION("LoadContextPair formed before first spill still rematerializes both operands across pressure") {
+    RAHarness H;
+    auto Hi0 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, AVXHi0);
+    auto Hi1 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, AVXHi1);
+    auto V1 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2000);
+    auto V2 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2020);
+    auto V3 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2040);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, V1, 0x3000);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, V2, 0x3020);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, V3, 0x3040);
+    auto Sum = H.Emit._VAdd(OpSize::i128Bit, OpSize::i32Bit, Hi0, Hi1);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, Sum, AVXHi0);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, Sum, AVXHi1);
+
+    H.RunRA(2, 3);
+    const auto C = H.CountOps();
+    REQUIRE(C.SpillSlots == 0);
+    REQUIRE(C.Spills == 0);
+    REQUIRE(C.SpillPairs == 0);
+    REQUIRE(C.LoadCtxPairs >= 1);
+  }
+}
+
+TEST_CASE("RegisterAllocOpt - Round 2 Opt 1B: Unmodified GPRFixed ALU/shift/bitfield rematerialization") {
+  SECTION("Clean GPRFixed Add/Sub/And/Lshl/Bfe/Sbfe all rematerialize with zero spill slots") {
+    RAHarness H;
+    auto Base = H.Emit._LoadRegister(FEXCore::X86State::REG_RBX, RegClass::GPR, OpSize::i64Bit);
+    auto OffAdd = H.Emit._Add(OpSize::i64Bit, Base, H.Emit._InlineConstant(0x40));
+    auto OffSub = H.Emit._Sub(OpSize::i64Bit, Base, H.Emit._InlineConstant(0x20));
+    auto Masked = H.Emit._And(OpSize::i64Bit, Base, H.Emit._InlineConstant(0xFF));
+    auto Shifted = H.Emit._Lshl(OpSize::i64Bit, Base, H.Emit._InlineConstant(3));
+    auto ExtU = H.Emit._Bfe(OpSize::i64Bit, 32, 0, Base);
+    auto ExtS = H.Emit._Sbfe(OpSize::i64Bit, 16, 0, Base);
+
+    // Force heavy GPR pressure across all 6 derived values with only 2 dynamic GPRs.
+    auto G1 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2000);
+    auto G2 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2020);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, G1, 0x3000);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, G2, 0x3020);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, OffAdd, 0x3040);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, OffSub, 0x3060);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, Masked, 0x3080);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, Shifted, 0x30A0);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, ExtU, 0x30C0);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, ExtS, 0x30E0);
+
+    H.RunRA(2, 2);
+    const auto C = H.CountOps();
+    REQUIRE(C.SpillSlots == 0);
+    REQUIRE(C.Spills == 0);
+    REQUIRE(C.Fills == 0);
+  }
+
+  SECTION("Intervening StoreRegister to base GPRFixed blocks rematerialization and spills") {
+    RAHarness H;
+    auto Base = H.Emit._LoadRegister(FEXCore::X86State::REG_RBX, RegClass::GPR, OpSize::i64Bit);
+    auto OffAdd = H.Emit._Add(OpSize::i64Bit, Base, H.Emit._InlineConstant(0x40));
+    auto G1 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2000);
+    auto G2 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2020);
+    auto G3 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2040);
+    // Clobber RBX before OffAdd's last use (with G2 and G3 saturating both dynamic GPRs).
+    auto StoreRBX = H.Emit._StoreRegister(G1, OpSize::i64Bit);
+    StoreRBX.Node->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RBX).Raw;
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, G2, 0x3020);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, G3, 0x3030);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, OffAdd, 0x3040);
+
+    H.RunRA(2, 2);
+    const auto C = H.CountOps();
+    REQUIRE(C.SpillSlots == 1);
+    REQUIRE(C.Spills == 1);
+    REQUIRE(C.Fills == 1);
+  }
+}
+
+TEST_CASE("RegisterAllocOpt - Round 2 Opt 1C: SpillReg prefers already-spilled value over fresh stack spill") {
+  RAHarness H;
+  auto V0 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2000);
+  auto V1 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2020);
+  auto V2 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2040);
+  // First spill: V0 has furthest use -> spills to slot 0.
+  H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, V2, 0x3000);
+  // Reload V0 into a dynamic reg while V1 is still live (2 regs full: V0 [already spilled] & V1 [clean]).
+  H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, V0, 0x3020);
+  // Force a second eviction where V1 is used AFTER V0 (further next-use), but V0 is ALREADY spilled:
+  // unified 3-tier priority must evict already-spilled V0 (Tier 1) rather than emitting a fresh spill for V1 (Tier 2).
+  auto V3 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2060);
+  H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, V3, 0x3040);
+  H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, V0, 0x3060);
+  H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, V1, 0x3080);
+
+  H.RunRA(2, 2);
+  const auto C = H.CountOps();
+  REQUIRE(C.SpillSlots == 1);
+  REQUIRE(C.Spills == 1);
+}
+
+TEST_CASE("RegisterAllocOpt - Round 2 Opt 2: Pair-window ChooseReg avoidance and adjacent reused FPR spill slots") {
+  SECTION("Consecutive killed stack LoadMems avoid same destination reg and pair into LoadMemPair") {
+    RAHarness H;
+    auto RSP = H.Emit._LoadRegister(FEXCore::X86State::REG_RSP, RegClass::GPR, OpSize::i64Bit);
+    auto Acc = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2000);
+    auto L0 = H.Emit._LoadMem(RegClass::GPR, OpSize::i64Bit, RSP, H.Emit._InlineConstant(0), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto A0 = H.Emit._Xor(OpSize::i64Bit, Acc, L0);
+    H.Emit._GuestOpcode(0x1004);
+    auto L1 = H.Emit._LoadMem(RegClass::GPR, OpSize::i64Bit, RSP, H.Emit._InlineConstant(8), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto A1 = H.Emit._Add(OpSize::i64Bit, A0, L1);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, A1, 0x3000);
+
+    H.RunRA(4, 2);
+    const auto C = H.CountOps();
+    REQUIRE(C.LoadMemPairs == 1);
+    REQUIRE(C.LoadMem == 0);
+  }
+
+  SECTION("Consecutive pointer LoadMems where base dies on Load 2 avoid overwriting Base and pair into LoadMemPair") {
+    RAHarness H;
+    auto Ptr = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2000);
+    auto L0 = H.Emit._LoadMem(RegClass::GPR, OpSize::i64Bit, Ptr, H.Emit._InlineConstant(0), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto L1 = H.Emit._LoadMem(RegClass::GPR, OpSize::i64Bit, Ptr, H.Emit._InlineConstant(8), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto Sum = H.Emit._Add(OpSize::i64Bit, L0, L1);
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, Sum, 0x3000);
+
+    H.RunRA(4, 2);
+    const auto C = H.CountOps();
+    REQUIRE(C.LoadMemPairs == 1);
+    REQUIRE(C.LoadMem == 0);
+  }
+
+  SECTION("Consecutive killed LoadContexts avoid same destination reg and pair into LoadContextPair") {
+    constexpr uint32_t AVXHi0 = offsetof(FEXCore::Core::CPUState, avx_high[0][0]);
+    constexpr uint32_t AVXHi1 = offsetof(FEXCore::Core::CPUState, avx_high[1][0]);
+    RAHarness H;
+    auto Acc = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2000);
+    auto H0 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, AVXHi0);
+    auto A0 = H.Emit._VAdd(OpSize::i128Bit, OpSize::i32Bit, Acc, H0);
+    auto H1 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, AVXHi1);
+    auto A1 = H.Emit._VAdd(OpSize::i128Bit, OpSize::i32Bit, A0, H1);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, A1, 0x3000);
+
+    H.RunRA(2, 4);
+    const auto C = H.CountOps();
+    REQUIRE(C.LoadCtxPairs == 1);
+  }
+
+  SECTION("Large-frame reused 128-bit FPR spills pop adjacent slots to preserve SpillRegisterPair") {
+    RAHarness H;
+    // Wave 1 (Block 0): with 4 dynamic FPRs, 14 live 128-bit values allocate 10 spill slots
+    // (exceeds MinSpillSlotsBeforeReuse=8), then kill them in even-then-odd order to fragment the freelist.
+    fextl::vector<Ref> W1;
+    for (int i = 0; i < 14; ++i) {
+      W1.push_back(H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2000 + i * 32));
+    }
+    for (int i = 0; i < 14; i += 2) {
+      H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, W1[i], 0x3000 + i * 32);
+    }
+    for (int i = 1; i < 14; i += 2) {
+      H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, W1[i], 0x3000 + i * 32);
+    }
+
+    // Wave 2 (Block 1): spill 4 new 128-bit FPRs from distinct dynamic regs reusing slots from the
+    // fragmented freelist; adjacent-slot preference pairs them into >= 2 SpillRegisterPairs.
+    auto B1 = H.Emit.CreateNewCodeBlockAtEnd();
+    H.Emit._Jump(B1);
+    H.Emit.SetCurrentCodeBlock(B1);
+    fextl::vector<Ref> W2;
+    for (int i = 0; i < 8; ++i) {
+      W2.push_back(H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2400 + i * 32));
+    }
+    // Consume W2[4..7] first so Belady evicts W2[0..3] from distinct registers.
+    for (int i = 4; i < 8; ++i) {
+      H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, W2[i], 0x3400 + i * 32);
+    }
+    for (int i = 0; i < 4; ++i) {
+      H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, W2[i], 0x3400 + i * 32);
+    }
+
+    H.RunRA(2, 4);
+    auto View = H.Emit.ViewIR();
+    size_t B1SpillPairs = 0;
+    for (auto [CodeNode, IROp] : View.GetCode(B1)) {
+      if (IROp->Op == OP_SPILLREGISTERPAIR) {
+        ++B1SpillPairs;
+      }
+    }
+    REQUIRE(View.GetHeader()->SpillSlots == 10);
+    REQUIRE(B1SpillPairs >= 2);
+  }
+}
+
+TEST_CASE("RegisterAllocOpt - Round 2 Opt 3: Bounded-window non-adjacent KillMove") {
+  SECTION("Non-adjacent StoreRegister separated by non-faulting op is killed by 3-address consumer") {
+    RAHarness H;
+    auto Src = H.Emit._LoadRegister(FEXCore::X86State::REG_RBX, RegClass::GPR, OpSize::i64Bit);
+    auto Indep = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2020);
+    auto Other = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2040);
+    // Src lives in GPRFixed(RBX), so StoreRAX1 is a real non-trivial mov xRAX, xRBX.
+    auto StoreRAX1 = H.Emit._StoreRegister(Src, OpSize::i64Bit);
+    StoreRAX1.Node->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    // Independent non-faulting op between StoreRegister and its consumer.
+    auto IndepRes = H.Emit._Add(OpSize::i64Bit, Indep, H.Emit._InlineConstant(7));
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, IndepRes, 0x3020);
+    // Consumer reads RAX and writes RAX via 3-address Add.
+    auto LoadRAX = H.Emit._LoadRegister(FEXCore::X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit);
+    auto Sum = H.Emit._Add(OpSize::i64Bit, LoadRAX, Other);
+    auto StoreRAX2 = H.Emit._StoreRegister(Sum, OpSize::i64Bit);
+    StoreRAX2.Node->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, Src, 0x3040);
+
+    H.RunRA(6, 2);
+    auto View = H.Emit.ViewIR();
+    size_t StoreRegCount = 0;
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (IROp->Op == OP_STOREREGISTER) {
+          ++StoreRegCount;
+        }
+      }
+    }
+    REQUIRE(StoreRegCount == 0);
+  }
+
+  SECTION("Non-adjacent StoreRegister + 32-bit Bfe + 32-bit Add chains to eliminate both moves") {
+    RAHarness H;
+    auto Src = H.Emit._LoadRegister(FEXCore::X86State::REG_RBX, RegClass::GPR, OpSize::i64Bit);
+    auto Indep1 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2020);
+    auto Indep2 = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2040);
+    auto Other = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2060);
+    auto StoreRAX1 = H.Emit._StoreRegister(Src, OpSize::i64Bit);
+    StoreRAX1.Node->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    auto R1 = H.Emit._Add(OpSize::i64Bit, Indep1, H.Emit._InlineConstant(3));
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, R1, 0x3020);
+    auto LoadRAX1 = H.Emit._LoadRegister(FEXCore::X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit);
+    auto ZeroExt = H.Emit._Bfe(OpSize::i64Bit, 32, 0, LoadRAX1);
+    auto StoreRAX2 = H.Emit._StoreRegister(ZeroExt, OpSize::i64Bit);
+    StoreRAX2.Node->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    auto R2 = H.Emit._Add(OpSize::i64Bit, Indep2, H.Emit._InlineConstant(5));
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, R2, 0x3040);
+    auto LoadRAX2 = H.Emit._LoadRegister(FEXCore::X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit);
+    auto Sum32 = H.Emit._Add(OpSize::i32Bit, LoadRAX2, Other);
+    auto StoreRAX3 = H.Emit._StoreRegister(Sum32, OpSize::i64Bit);
+    StoreRAX3.Node->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, Src, 0x3060);
+
+    H.RunRA(6, 2);
+    auto View = H.Emit.ViewIR();
+    size_t StoreRegCount = 0;
+    size_t BfeCount = 0;
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (IROp->Op == OP_STOREREGISTER) {
+          ++StoreRegCount;
+        } else if (IROp->Op == OP_BFE) {
+          ++BfeCount;
+        }
+      }
+    }
+    REQUIRE(StoreRegCount == 0);
+    REQUIRE(BfeCount == 0);
+  }
+
+  SECTION("Intervening faulting LoadMem blocks non-adjacent StoreRegister KillMove") {
+    RAHarness H;
+    auto Src = H.Emit._LoadRegister(FEXCore::X86State::REG_RBX, RegClass::GPR, OpSize::i64Bit);
+    auto Ptr = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2020);
+    // Src lives in GPRFixed(RBX), so StoreRAX1 is a real non-trivial mov xRAX, xRBX.
+    auto StoreRAX1 = H.Emit._StoreRegister(Src, OpSize::i64Bit);
+    StoreRAX1.Node->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    // Faulting load must preserve RAX before the fault point.
+    auto Loaded = H.Emit._LoadMem(RegClass::GPR, OpSize::i64Bit, Ptr, H.Emit.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+    auto LoadRAX = H.Emit._LoadRegister(FEXCore::X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit);
+    auto Sum = H.Emit._Add(OpSize::i64Bit, LoadRAX, Loaded);
+    auto StoreRAX2 = H.Emit._StoreRegister(Sum, OpSize::i64Bit);
+    StoreRAX2.Node->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    H.Emit._StoreContext(OpSize::i64Bit, RegClass::GPR, Src, 0x3040);
+
+    H.RunRA(6, 2);
+    auto View = H.Emit.ViewIR();
+    size_t StoreRegCount = 0;
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (IROp->Op == OP_STOREREGISTER) {
+          ++StoreRegCount;
+        }
+      }
+    }
+    REQUIRE(StoreRegCount == 1);
+  }
+}
+
+TEST_CASE("RegisterAllocOpt - Round 2 Opt 4: Scalar insert tied coalescing and aliasing-conflict avoidance") {
+  SECTION("VFAddScalarInsert coalesces Dst with killed Vector1 and avoids Vector2") {
+    RAHarness H;
+    auto V2 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2000);
+    auto V1 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2020);
+    auto Res = H.Emit._VFAddScalarInsert(OpSize::i128Bit, OpSize::i32Bit, V1, V2, false);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, Res, 0x3000);
+
+    H.RunRA(2, 4);
+    auto View = H.Emit.ViewIR();
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (IROp->Op == OP_VFADDSCALARINSERT) {
+          const auto Dst = PhysicalRegister(CodeNode);
+          const auto Arg0 = PhysicalRegister(IROp->Args[0]);
+          const auto Arg1 = PhysicalRegister(IROp->Args[1]);
+          REQUIRE(Dst == Arg0);
+          REQUIRE(Dst != Arg1);
+        }
+      }
+    }
+  }
+
+  SECTION("VFSqrtScalarInsert avoids Vector2 when Vector1 stays live") {
+    RAHarness H;
+    auto V2 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2000);
+    auto V1 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2020);
+    // V2 is killed while V1 stays live: Dst must NOT reuse V2's freed reg (would cause VTMP1 bounce).
+    auto Res = H.Emit._VFSqrtScalarInsert(OpSize::i128Bit, OpSize::i32Bit, V1, V2, false);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, Res, 0x3000);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, V1, 0x3020);
+
+    H.RunRA(2, 4);
+    auto View = H.Emit.ViewIR();
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (IROp->Op == OP_VFSQRTSCALARINSERT) {
+          const auto Dst = PhysicalRegister(CodeNode);
+          const auto Arg1 = PhysicalRegister(IROp->Args[1]);
+          REQUIRE(Dst != Arg1);
+        }
+      }
+    }
+  }
+
+  SECTION("VMAddUBSWD avoids aliasing killed Vector/Bytes and VXar coalesces with killed RHS") {
+    RAHarness H;
+    auto A = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2000);
+    auto B = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2020);
+    auto W = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2040);
+    auto Flag = H.Emit._LoadContext(OpSize::i64Bit, RegClass::GPR, 0x2060);
+    auto M = H.Emit._VMAddUBSWD(A, B, W, Flag);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, M, 0x3000);
+
+    auto X1 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x2080);
+    auto X2 = H.Emit._LoadContext(OpSize::i128Bit, RegClass::FPR, 0x20A0);
+    // Keep X1 (LHS) live while killing X2 (RHS): commutative VXar must coalesce Dst == RHS.
+    auto XorRot = H.Emit._VXar(OpSize::i128Bit, OpSize::i64Bit, X1, X2, 7);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, XorRot, 0x3020);
+    H.Emit._StoreContext(OpSize::i128Bit, RegClass::FPR, X1, 0x3040);
+
+    H.RunRA(2, 4);
+    auto View = H.Emit.ViewIR();
+    bool SawMAdd = false;
+    bool SawVXar = false;
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [CodeNode, IROp] : View.GetCode(BlockNode)) {
+        if (IROp->Op == OP_VMADDUBSWD) {
+          SawMAdd = true;
+          const auto Dst = PhysicalRegister(CodeNode);
+          REQUIRE(Dst != PhysicalRegister(IROp->Args[0]));
+          REQUIRE(Dst != PhysicalRegister(IROp->Args[1]));
+        } else if (IROp->Op == OP_VXAR) {
+          SawVXar = true;
+          REQUIRE(PhysicalRegister(CodeNode) == PhysicalRegister(IROp->Args[1]));
+        }
+      }
+    }
+    REQUIRE(SawMAdd);
+    REQUIRE(SawVXar);
+  }
+}
+
+TEST_CASE("RegisterAllocOpt - Round 2 End-to-end execution: scalar FP insert and non-adjacent BFE/StoreRegister chains") {
+  // x86-64 sequence exercising:
+  // 1) vaddss xmm0, xmm0, xmm1; vsqrtss xmm1, xmm1, xmm0; vcvtsi2ss xmm0, xmm0, eax
+  // 2) mov eax, ebx; add ecx, 7; add eax, ecx; mov edx, ecx; xor eax, 0x55; and edx, eax; add ecx, edx; ret
+  static constexpr std::array<uint8_t, 43> Bytes = {
+    0xC5, 0xFA, 0x58, 0xC1, // vaddss xmm0, xmm0, xmm1
+    0xC5, 0xF2, 0x51, 0xC8, // vsqrtss xmm1, xmm1, xmm0
+    0xC5, 0xFA, 0x2A, 0xC0, // vcvtsi2ss xmm0, xmm0, eax
+    0x89, 0xD8,             // mov eax, ebx
+    0x83, 0xC1, 0x07,       // add ecx, 7
+    0x01, 0xC8,             // add eax, ecx
+    0x89, 0xCA,             // mov edx, ecx
+    0x83, 0xF0, 0x55,       // xor eax, 0x55
+    0x21, 0xC2,             // and edx, eax
+    0x01, 0xD1,             // add ecx, edx
+    0x48, 0x8D, 0x77, 0x10, // lea rsi, [rdi + 0x10]
+    0x48, 0x03, 0xC6,       // add rax, rsi
+    0x48, 0x8D, 0x77, 0x20, // lea rsi, [rdi + 0x20]
+    0x48, 0x03, 0xC6,       // add rax, rsi
+    0xC3,                   // ret
+  };
+  fextl::vector<uint8_t> Code(Bytes.begin(), Bytes.end());
+
+  ExecEnv Env(/*SlowVectorPairLoads=*/false, /*EnableSVE256=*/false);
+  uint64_t GuestRIP = 0;
+  Env.CompileAndAnalyze(Code, &GuestRIP);
+  Env.PrepareGuestState(GuestRIP);
+
+  auto& State = Env.Thread->CurrentFrame->State;
+  const float InitX0[4] = {2.25f, 11.0f, 13.0f, 17.0f};
+  const float InitX1[4] = {1.75f, 19.0f, 23.0f, 29.0f};
+  std::memcpy(&State.xmm.sse.data[0][0], InitX0, 16);
+  std::memcpy(&State.xmm.sse.data[1][0], InitX1, 16);
+  State.gregs[FEXCore::X86State::REG_RAX] = 0xFFFF'FFFF'0000'002AULL; // eax = 42, upper garbage
+  State.gregs[FEXCore::X86State::REG_RBX] = 0xDEAD'BEEF'0000'1000ULL;
+  State.gregs[FEXCore::X86State::REG_RCX] = 0xCAFE'BABE'0000'0010ULL;
+  State.gregs[FEXCore::X86State::REG_RDI] = 0x0000'0001'0000'0000ULL;
+
+  Env.CTX->ExecuteThread(Env.Thread);
+
+  float OutX0[4] {}, OutX1[4] {};
+  std::memcpy(OutX0, &State.xmm.sse.data[0][0], 16);
+  std::memcpy(OutX1, &State.xmm.sse.data[1][0], 16);
+  // Upper lanes of xmm0 & xmm1 must be preserved intact; lane 0 must match scalar FP ops.
+  CHECK(OutX0[0] == 42.0f);
+  CHECK(OutX0[1] == 11.0f);
+  CHECK(OutX0[2] == 13.0f);
+  CHECK(OutX0[3] == 17.0f);
+  CHECK(OutX1[0] == 2.0f); // sqrt(2.25 + 1.75) = 2.0
+  CHECK(OutX1[1] == 19.0f);
+  CHECK(OutX1[2] == 23.0f);
+  CHECK(OutX1[3] == 29.0f);
+
+  uint32_t Eax = 0x1000U;
+  uint32_t Ecx = 0x10U + 7U;
+  Eax += Ecx;
+  uint32_t Edx = Ecx;
+  Eax ^= 0x55U;
+  Edx &= Eax;
+  Ecx += Edx;
+  const uint64_t ExpectedRax = static_cast<uint64_t>(Eax) + (0x1'0000'0000ULL + 0x10ULL) + (0x1'0000'0000ULL + 0x20ULL);
+  CHECK(State.gregs[FEXCore::X86State::REG_RAX] == ExpectedRax);
+  CHECK(State.gregs[FEXCore::X86State::REG_RCX] == static_cast<uint64_t>(Ecx));
+  CHECK(State.gregs[FEXCore::X86State::REG_RDX] == static_cast<uint64_t>(Edx));
 }

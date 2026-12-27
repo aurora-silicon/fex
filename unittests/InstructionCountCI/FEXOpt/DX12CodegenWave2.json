@@ -160,18 +160,17 @@
     },
     "vmovdqu store pair caches SIB anchor": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "vmovdqu [rax + rdi + 0x840], ymm0",
         "vmovdqu [rax + rdi + 0x860], ymm1"
       ],
       "ExpectedArm64ASM": [
-        "ldr q2, [x28, #192]",
+        "ldp q2, q3, [x28, #192]",
         "add x20, x4, x11",
         "add x20, x20, #0x800 (2048)",
         "stp q16, q2, [x20, #64]",
-        "ldr q2, [x28, #208]",
-        "stp q17, q2, [x20, #96]"
+        "stp q17, q3, [x20, #96]"
       ]
     },
     "vmovdqu load pair caches SIB anchor": {

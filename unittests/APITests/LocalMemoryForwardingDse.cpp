@@ -1420,9 +1420,11 @@ TEST_CASE("LocalMemoryForwardingDse - Intra-block dead SRA GPR copy forwarding a
     };
     // clang-format on
     const auto FullStats = Env.CompileAndInspect(StackRmwFull, FEXCore::X86State::REG_RSP, 3);
-    // At most 4 stores in loop (3 after RA StoreMemPair coalescing), 0 loads in loop (only 4 epilogue loads).
+    // At most 4 stores in loop (3 after RA StoreMemPair coalescing), 0 loads in loop
+    // (only the 4 epilogue stack-slot loads + 1 ret pop = 5 total loads, 3-4 insns with RA LoadMemPair).
     CHECK(FullStats.BaseStores <= 4);
-    CHECK(FullStats.BaseLoads == 4);
+    CHECK(FullStats.BaseLoads <= 4);
+    CHECK(FullStats.BaseLoads + FullStats.BaseLdp == 5);
 
     // Inspect the compiled instructions up to the loop backedge (`b.ne` with negative imm19):
     // zero GPR reg-to-reg moves allowed anywhere in prologue or loop body.

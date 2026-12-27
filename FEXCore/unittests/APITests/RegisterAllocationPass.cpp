@@ -586,7 +586,7 @@ TEST_CASE("ConstrainedRAPass - every register of a register file can be in use")
       GPRs.push_back(E._LoadPF(OpSize::i64Bit));
       GPRs.push_back(E._LoadAF(OpSize::i64Bit));
       for (uint32_t i = 0; i < NumGPRValues; ++i) {
-        GPRs.push_back(E._Add(OpSize::i64Bit, GPRs[0], E._InlineConstant(i + 1)));
+        GPRs.push_back(E._Add(OpSize::i64Bit, GPRs[0], GPRs[1]));
       }
 
       std::vector<Ref> FPRs;
@@ -672,9 +672,10 @@ TEST_CASE("ConstrainedRAPass - self-restoring NextUses and 12-bit SpillSlotsGen 
       E.SetCurrentCodeBlock(Block);
 
       Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Base2 = E._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
       std::vector<Ref> V;
       for (uint32_t i = 0; i < 8; ++i) {
-        V.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 1)));
+        V.push_back(E._Add(OpSize::i64Bit, Base, i == 0 ? Base2 : V.back()));
       }
       Ref Acc = V[0];
       for (uint32_t i = 1; i < 8; ++i) {
@@ -699,9 +700,10 @@ TEST_CASE("ConstrainedRAPass - self-restoring NextUses and 12-bit SpillSlotsGen 
       E.SetCurrentCodeBlock(Block);
 
       Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Base2 = E._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
       std::vector<Ref> V;
       for (uint32_t i = 0; i < 6; ++i) {
-        V.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 1)));
+        V.push_back(E._Add(OpSize::i64Bit, Base, i == 0 ? Base2 : V.back()));
       }
       // Deliberately leave V[0] unused (dead, NextUse == 0), while using V[1..5] in reverse order.
       Ref Acc = V[5];
@@ -738,13 +740,14 @@ TEST_CASE("ConstrainedRAPass - self-restoring NextUses and 12-bit SpillSlotsGen 
       E.SetCurrentCodeBlock(Block);
 
       Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Base2 = E._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
       for (uint32_t i = 0; i < 6; ++i) {
         // Dead defs: never used, so spilled with NextUse == 0 and never killed.
-        (void)E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 1));
+        (void)E._Add(OpSize::i64Bit, Base, Base2);
       }
       std::vector<Ref> Live;
       for (uint32_t i = 0; i < 6; ++i) {
-        Live.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(100 + i)));
+        Live.push_back(E._Add(OpSize::i64Bit, Base, i == 0 ? Base2 : Live.back()));
       }
       Ref Acc = Live[0];
       for (uint32_t i = 1; i < Live.size(); ++i) {
@@ -769,9 +772,10 @@ TEST_CASE("ConstrainedRAPass - self-restoring NextUses and 12-bit SpillSlotsGen 
       E.SetCurrentCodeBlock(Block);
 
       Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Base2 = E._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
       std::vector<Ref> Live;
       for (uint32_t i = 0; i < 12; ++i) {
-        Live.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 1)));
+        Live.push_back(E._Add(OpSize::i64Bit, Base, i == 0 ? Base2 : Live.back()));
       }
       // Consume in forward then reverse order so multiple values at the same SSA IDs as the
       // primed dead defs are spilled and later filled after HasSpillSlots becomes true.
@@ -1577,9 +1581,10 @@ TEST_CASE("ConstrainedRAPass - rematerializes invariant fs_cached and gs_cached 
       Ref FS = E._LoadContext(OpSize::i64Bit, RegClass::GPR, FSOff);
       Ref GS = E._LoadContext(OpSize::i32Bit, RegClass::GPR, GSOff);
       Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Base2 = E._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
       std::vector<Ref> Live;
       for (uint32_t i = 0; i < NumGPR; ++i) {
-        Live.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 3)));
+        Live.push_back(E._Add(OpSize::i64Bit, Base, i == 0 ? Base2 : Live.back()));
       }
       Ref Acc = Live[0];
       for (uint32_t i = 1; i < NumGPR; ++i) {
@@ -1605,9 +1610,10 @@ TEST_CASE("ConstrainedRAPass - rematerializes invariant fs_cached and gs_cached 
 
       Ref RipVal = E._LoadContext(OpSize::i64Bit, RegClass::GPR, NonSegOff);
       Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Ref Base2 = E._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
       std::vector<Ref> Live;
       for (uint32_t i = 0; i < NumGPR; ++i) {
-        Live.push_back(E._Add(OpSize::i64Bit, Base, E._InlineConstant(i + 5)));
+        Live.push_back(E._Add(OpSize::i64Bit, Base, i == 0 ? Base2 : Live.back()));
       }
       Ref Acc = Live[0];
       for (uint32_t i = 1; i < NumGPR; ++i) {
@@ -1641,9 +1647,10 @@ TEST_CASE("ConstrainedRAPass - clobbered fs_cached or gs_cached spills instead o
     Ref FS = E._LoadContext(OpSize::i64Bit, RegClass::GPR, FSOff);
     Ref GS = E._LoadContext(OpSize::i64Bit, RegClass::GPR, GSOff);
     Ref Base = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
-    Ref L0 = E._Add(OpSize::i64Bit, Base, E._InlineConstant(1));
-    Ref L1 = E._Add(OpSize::i64Bit, Base, E._InlineConstant(2));
-    Ref L2 = E._Add(OpSize::i64Bit, Base, E._InlineConstant(3));
+    Ref Base2 = E._LoadRegister(2, RegClass::GPR, OpSize::i64Bit);
+    Ref L0 = E._Add(OpSize::i64Bit, Base, Base2);
+    Ref L1 = E._Add(OpSize::i64Bit, L0, Base);
+    Ref L2 = E._Add(OpSize::i64Bit, L1, Base);
     Ref Acc = E._Xor(OpSize::i64Bit, L0, L1);
     Acc = E._Xor(OpSize::i64Bit, Acc, L2);
 

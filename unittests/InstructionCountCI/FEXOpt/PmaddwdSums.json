@@ -34,7 +34,7 @@
     },
     "Sum of three results, 256-bit": {
       "x86InstructionCount": 6,
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 19,
       "x86Insts": [
         "vpmaddwd ymm0, ymm0, ymm4",
         "vpmaddwd ymm1, ymm1, ymm5",
@@ -54,15 +54,14 @@
         "smlal2 v5.4s, v17.8h, v21.8h",
         "smlal v6.4s, v7.4h, v8.4h",
         "smlal2 v2.4s, v7.8h, v8.8h",
-        "ldr q7, [x28, #224]",
+        "ldp q7, q8, [x28, #224]",
         "smlal v4.4s, v18.4h, v20.4h",
         "smlal2 v5.4s, v18.8h, v20.8h",
         "addp v16.4s, v4.4s, v5.4s",
         "smlal v6.4s, v7.4h, v3.4h",
         "smlal2 v2.4s, v7.8h, v3.8h",
         "addp v2.4s, v6.4s, v2.4s",
-        "ldr q3, [x28, #240]",
-        "stp q2, q3, [x28, #192]",
+        "stp q2, q8, [x28, #192]",
         "mov v17.16b, v19.16b"
       ]
     },
