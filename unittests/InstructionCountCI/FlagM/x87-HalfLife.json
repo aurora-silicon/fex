@@ -675,7 +675,7 @@
     },
     "Block4": {
       "x86InstructionCount": 54,
-      "ExpectedInstructionCount": 49,
+      "ExpectedInstructionCount": 48,
       "x86Insts": [
         "push ebp",
         "push edi",
@@ -765,7 +765,6 @@
         "blr x0",
         "fmov s2, s0",
         "str s2, [x8, #44]",
-        "ldr s2, [x8, #44]",
         "fmov s0, s2",
         "ldr x0, [x28, #1448]",
         "blr x0",

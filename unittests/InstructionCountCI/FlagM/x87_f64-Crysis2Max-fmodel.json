@@ -1706,7 +1706,6 @@
         "fmul d2, d2, d3",
         "fcvt s2, d2",
         "stur s2, [x9, #-116]",
-        "ldur s2, [x9, #-116]",
         "ldur s4, [x9, #-120]",
         "fadd s2, s2, s4",
         "stur s2, [x9, #-120]",
@@ -1733,7 +1732,6 @@
         "fmul d2, d2, d3",
         "fcvt s2, d2",
         "stur s2, [x9, #-100]",
-        "ldur s2, [x9, #-100]",
         "ldur s4, [x9, #-104]",
         "fadd s2, s2, s4",
         "stur s2, [x9, #-104]",
@@ -1772,7 +1770,6 @@
         "fmul d2, d2, d3",
         "fcvt s2, d2",
         "stur s2, [x9, #-84]",
-        "ldur s2, [x9, #-84]",
         "ldur s4, [x9, #-88]",
         "fadd s2, s2, s4",
         "stur s2, [x9, #-88]",
@@ -1799,7 +1796,6 @@
         "fmul d2, d2, d3",
         "fcvt s2, d2",
         "stur s2, [x9, #-68]",
-        "ldur s2, [x9, #-68]",
         "ldur s4, [x9, #-72]",
         "fadd s4, s2, s4",
         "stur s4, [x9, #-72]",
@@ -2094,7 +2090,7 @@
         "strb w21, [x28, #1202]"
       ],
       "x86InstructionCount": 809,
-      "ExpectedInstructionCount": 1264
+      "ExpectedInstructionCount": 1260
     }
   }
 }

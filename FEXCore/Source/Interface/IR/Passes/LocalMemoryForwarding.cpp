@@ -431,9 +431,10 @@ namespace {
     return RegClass::Invalid;
   }
 
-  // Checks whether a specific use (UserOp, ArgIdx) of an FPR node strictly observes
-  // only bits [LoadBits - 1 : 0], even when FEAT_AFP (FPCR.NEP == 1) is active.
-  bool FPRUseOnlyReadsLowBits(const IROp_Header* UserOp, uint8_t ArgIdx, OpSize LoadSize) {
+  // Checks whether a specific use (UserOp, ArgIdx) of an FPR node strictly produces the same
+  // result when LoadMem(LoadSize) is replaced by an Entry with EntryKnownZeroAboveBits,
+  // even when FEAT_AFP (FPCR.NEP == 1) is active.
+  bool FPRUseOnlyReadsLowBits(const IROp_Header* UserOp, uint8_t ArgIdx, OpSize LoadSize, uint16_t EntryKnownZeroAboveBits, bool SupportsAFP) {
     switch (UserOp->Op) {
     case OP_STOREMEM: {
       const auto* Op = UserOp->C<IROp_StoreMem>();
@@ -469,6 +470,24 @@ namespace {
     case OP_FLOAT_TOGPR_ZS: {
       const auto* Op = UserOp->C<IROp_Float_ToGPR_ZS>();
       return ArgIdx == IROp_Float_ToGPR_ZS::Scalar_Index && Op->SrcElementSize <= LoadSize;
+    }
+    case OP_FLOAT_FTOF: {
+      const auto* Op = UserOp->C<IROp_Float_FToF>();
+      if (ArgIdx != IROp_Float_FToF::Scalar_Index || Op->SrcElementSize > LoadSize) {
+        return false;
+      }
+      if (!SupportsAFP) {
+        return true;
+      }
+      // Under FEAT_AFP (FPCR.NEP == 1), scalar fcvt writes [DstBits-1:0] from Src[SrcBits-1:0]
+      // and copies Src[127:DstBits] to Dst[127:DstBits]. Replacing LoadMem(LoadSize) with Entry
+      // produces bit-identical results whenever Entry[127:max(DstBits, LoadBits)] is already zero.
+      const uint16_t PreserveAbove = static_cast<uint16_t>(std::max(IR::OpSizeAsBits(UserOp->ElementSize), IR::OpSizeAsBits(LoadSize)));
+      return EntryKnownZeroAboveBits <= PreserveAbove;
+    }
+    case OP_F80CVTTO: {
+      const auto* Op = UserOp->C<IROp_F80CVTTo>();
+      return ArgIdx == IROp_F80CVTTo::X80Src_Index && Op->SrcSize <= LoadSize;
     }
     case OP_VEXTRACTTOGPR: {
       const auto* Op = UserOp->C<IROp_VExtractToGPR>();
@@ -606,22 +625,48 @@ namespace {
     std::array<Ref, MaxPendingSRACopyReads> Reads {};
   };
 
+  // Canonicalizes commutative [Base + Index*1 + Disp] (SXTX, Scale=1, !Is32BitWrap)
+  // so [rdi + rcx + 4], [rcx + rdi + 4], and LoadMem(Add(rdi, 4), rcx, Scale=1)
+  // all map to the identical canonical MemAddr.
+  void CanonicalizeCommutativeDynAddr(MemAddr& Addr) {
+    if (!Addr.IsValid() || !Addr.HasDynamicOffset || Addr.Is32BitWrap || Addr.DynOffsetScale != 1 ||
+        Addr.DynOffsetType != MemOffsetType::SXTX || Addr.Kind == BaseKind::Entrypoint) {
+      return;
+    }
+    const uint8_t BaseRank = (Addr.Kind == BaseKind::SRAGPR) ? 0U : 1U;
+    const uint8_t DynRank = (Addr.DynOffsetSRAVersion != 0) ? 0U : 1U;
+    const bool Swap = (DynRank < BaseRank) ||
+                      (DynRank == BaseRank &&
+                       (Addr.DynOffsetID < Addr.BaseKey || (Addr.DynOffsetID == Addr.BaseKey && Addr.DynOffsetSRAVersion < Addr.SRAVersion)));
+    if (Swap) {
+      const BaseKind OldKind = Addr.Kind;
+      const uint32_t OldKey = Addr.BaseKey;
+      const uint32_t OldVer = Addr.SRAVersion;
+      Addr.Kind = (Addr.DynOffsetSRAVersion != 0) ? BaseKind::SRAGPR : BaseKind::SSANode;
+      Addr.BaseKey = Addr.DynOffsetID;
+      Addr.SRAVersion = Addr.DynOffsetSRAVersion;
+      Addr.DynOffsetID = OldKey;
+      Addr.DynOffsetSRAVersion = (OldKind == BaseKind::SRAGPR) ? OldVer : 0;
+    }
+  }
+
   // Returns true if two memory accesses are PROVABLY non-overlapping.
   bool ProvablyDisjoint(const MemAddr& A, uint32_t ABytes, const MemAddr& B, uint32_t BBytes) {
-    if (!A.IsValid() || !B.IsValid() || !A.SameBase(B)) {
-      return false;
-    }
-    if (A.HasDynamicOffset || B.HasDynamicOffset) {
+    if (!A.IsValid() || !B.IsValid() || !A.SameBase(B) || !A.SameDynOffset(B)) {
       return false;
     }
     if (A.Is32BitWrap) {
+      if (A.HasDynamicOffset) {
+        return false;
+      }
       // Modular 32-bit range disjointness: holds for all 32-bit base values, even across wraparound.
       const uint32_t D1 = static_cast<uint32_t>(A.Disp);
       const uint32_t D2 = static_cast<uint32_t>(B.Disp);
       return static_cast<uint32_t>(D2 - D1) >= ABytes && static_cast<uint32_t>(D1 - D2) >= BBytes;
     }
-    // Both Disps are bounded within +/- MaxBoundedDisp (1 GiB) and sizes <= 32, so integer
-    // range comparison is exact mod 2^64 for every 64-bit base value.
+    // Both Disps are bounded within +/- MaxBoundedDisp (1 GiB) and sizes <= 32, and both
+    // accesses share the exact same 64-bit anchor (Base + Ext(DynOffset)*Scale mod 2^64),
+    // so integer range comparison is exact mod 2^64 for every 64-bit anchor value.
     return (A.Disp + static_cast<int64_t>(ABytes) <= B.Disp) || (B.Disp + static_cast<int64_t>(BBytes) <= A.Disp);
   }
 
@@ -920,7 +965,7 @@ namespace {
     }
 
     void InvalidateAliasingEntries(const MemAddr& StoreAddr, uint32_t StoreBytes) {
-      if (!StoreAddr.IsValid() || StoreAddr.HasDynamicOffset) {
+      if (!StoreAddr.IsValid()) {
         ClearCache();
         return;
       }
@@ -939,8 +984,7 @@ namespace {
     }
 
     void InsertCacheEntry(const CacheEntry& Entry) {
-      if (!Entry.Addr.IsValid() ||
-          (!Entry.ValueNode && !Entry.IsConst && !Entry.IsEntrypointOffset && Entry.ValueSRAClass == RegClass::Invalid)) {
+      if (!Entry.Addr.IsValid() || (!Entry.ValueNode && !Entry.IsConst && !Entry.IsEntrypointOffset && Entry.ValueSRAClass == RegClass::Invalid)) {
         return;
       }
       if (NumCacheEntries == MaxCacheEntries) {
@@ -1073,6 +1117,33 @@ namespace {
       case OP_LOADCONTEXTINDEXED:
       case OP_VMOV: return static_cast<uint16_t>(IR::OpSizeAsBits(H->Size));
       case OP_VCASTFROMGPR: return static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize));
+      case OP_FLOAT_FROMGPR_S:
+        // ARM64 scalar scvtf takes a GPR source (no FP Vn), so it zeroes bits [VL-1 : ElementSize].
+        return static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize));
+      case OP_FLOAT_FTOF: {
+        const uint16_t DstBits = static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize));
+        if (!SupportsAFP) {
+          return DstBits;
+        }
+        // Under FEAT_AFP (FPCR.NEP == 1), scalar fcvt preserves Vn[127:DstBits] and zeroes [VL-1:128].
+        const auto Src = H->C<IROp_Float_FToF>()->Scalar;
+        if (!Src.IsInvalid() && !Src.IsImmediate()) {
+          const auto* SrcH = CurrentIR.GetOp<IROp_Header>(Src);
+          if (SrcH->Op == OP_LOADMEM || SrcH->Op == OP_LOADMEMTSO || SrcH->Op == OP_LOADCONTEXT || SrcH->Op == OP_LOADCONTEXTINDEXED ||
+              SrcH->Op == OP_VMOV) {
+            return std::min<uint16_t>(128, std::max<uint16_t>(DstBits, static_cast<uint16_t>(IR::OpSizeAsBits(SrcH->Size))));
+          }
+          if (SrcH->Op == OP_FLOAT_FROMGPR_S) {
+            return std::min<uint16_t>(128, std::max<uint16_t>(DstBits, static_cast<uint16_t>(IR::OpSizeAsBits(SrcH->ElementSize))));
+          }
+          if (SrcH->Op == OP_LOADREGISTER) {
+            if (const auto* M = GetSRALoadMeta(Src.ID().Value); M && M->KnownZeroAboveBits <= 128) {
+              return std::min<uint16_t>(128, std::max<uint16_t>(DstBits, M->KnownZeroAboveBits));
+            }
+          }
+        }
+        return 128;
+      }
       case OP_LOADNAMEDVECTORCONSTANT:
         if (H->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO) {
           return 0;
@@ -1208,6 +1279,86 @@ namespace {
       };
     }
 
+    bool ResolveDynOffset64(const IRListView& CurrentIR, OrderedNodeWrapper OffsetWrap, MemOffsetType OffsetType, uint8_t OffsetScale,
+                            uint32_t& OutDynID, uint32_t& OutDynVer, MemOffsetType& OutDynType, uint8_t& OutDynScale, int64_t& InOutDisp) const {
+      if (OffsetWrap.IsInvalid() || OffsetWrap.IsImmediate() || !IsValidOffsetType(OffsetType) || !IsValidOffsetScale(OffsetScale)) {
+        return false;
+      }
+
+      OrderedNodeWrapper Cur = OffsetWrap;
+      MemOffsetType Type = OffsetType;
+      for (unsigned Depth = 0; Depth < 4; ++Depth) {
+        const auto* H = CurrentIR.GetOp<IROp_Header>(Cur);
+        if (H->Op == OP_FORMCONTEXTADDRESS) {
+          return false;
+        }
+        if (H->Op == OP_COPY && (H->Size == OpSize::i64Bit || (Type != MemOffsetType::SXTX && H->Size >= OpSize::i32Bit))) {
+          const auto Src = H->C<IROp_Copy>()->Source;
+          if (!Src.IsInvalid() && !Src.IsImmediate()) {
+            Cur = Src;
+            continue;
+          }
+        }
+        if (Type == MemOffsetType::SXTX && H->Size == OpSize::i64Bit) {
+          if (H->Op == OP_BFE) {
+            const auto* Bfe = H->C<IROp_Bfe>();
+            if (Bfe->lsb == 0 && Bfe->Width == 32 && !Bfe->Src.IsInvalid() && !Bfe->Src.IsImmediate()) {
+              Cur = Bfe->Src;
+              Type = MemOffsetType::UXTW;
+              continue;
+            }
+          } else if (H->Op == OP_SBFE) {
+            const auto* Sbfe = H->C<IROp_Sbfe>();
+            if (Sbfe->lsb == 0 && Sbfe->Width == 32 && !Sbfe->Src.IsInvalid() && !Sbfe->Src.IsImmediate()) {
+              Cur = Sbfe->Src;
+              Type = MemOffsetType::SXTW;
+              continue;
+            }
+          }
+        }
+        break;
+      }
+
+      const auto* CurH = CurrentIR.GetOp<IROp_Header>(Cur);
+      if (CurH->Op == OP_FORMCONTEXTADDRESS) {
+        return false;
+      }
+
+      if (Type == MemOffsetType::SXTX) {
+        const LinearBase LB = ResolveLinearBase64(CurrentIR, Cur);
+        if (LB.Kind == BaseKind::SRAGPR || LB.Kind == BaseKind::SSANode) {
+          int64_t ScaledDisp = 0;
+          int64_t NewDisp = 0;
+          if (!__builtin_mul_overflow(LB.Disp, static_cast<int64_t>(OffsetScale), &ScaledDisp) && SafeAddDisp(InOutDisp, ScaledDisp, NewDisp)) {
+            InOutDisp = NewDisp;
+            OutDynID = LB.BaseKey;
+            OutDynVer = (LB.Kind == BaseKind::SRAGPR) ? LB.SRAVersion : 0;
+            OutDynType = MemOffsetType::SXTX;
+            OutDynScale = OffsetScale;
+            return true;
+          }
+        }
+      }
+
+      OutDynID = Cur.ID().Value;
+      OutDynVer = 0;
+      uint32_t OffReg = 0;
+      if (IsSRAGPRLoad(CurH, OffReg) && (CurH->Size == OpSize::i64Bit || Type != MemOffsetType::SXTX)) {
+        if (const auto* M = GetSRALoadMeta(Cur.ID().Value); M && M->Version != 0) {
+          if (M->Base.Kind == BaseKind::SRAGPR && M->Base.Disp == 0) {
+            OutDynID = M->Base.BaseKey;
+            OutDynVer = M->Base.SRAVersion;
+          } else {
+            OutDynID = OffReg;
+            OutDynVer = M->Version;
+          }
+        }
+      }
+      OutDynType = Type;
+      OutDynScale = OffsetScale;
+      return true;
+    }
+
     MemAddr ResolveAddress(const IRListView& CurrentIR, OrderedNodeWrapper AddrWrap, OrderedNodeWrapper OffsetWrap,
                            MemOffsetType OffsetType, uint8_t OffsetScale, int64_t ExtraDisp = 0) const {
       if (AddrWrap.IsInvalid() || AddrWrap.IsImmediate()) {
@@ -1251,21 +1402,11 @@ namespace {
             return {};
           }
         } else {
-          if (!IsValidOffsetType(OffsetType) || !IsValidOffsetScale(OffsetScale)) {
+          if (!ResolveDynOffset64(CurrentIR, OffsetWrap, OffsetType, OffsetScale, Result.DynOffsetID, Result.DynOffsetSRAVersion,
+                                  Result.DynOffsetType, Result.DynOffsetScale, TotalDisp)) {
             return {};
           }
           Result.HasDynamicOffset = true;
-          Result.DynOffsetID = OffsetWrap.ID().Value;
-          Result.DynOffsetSRAVersion = 0;
-          uint32_t OffReg = 0;
-          if (IsSRAGPRLoad(OffH, OffReg) && (OffH->Size == OpSize::i64Bit || OffsetType != MemOffsetType::SXTX)) {
-            if (const auto* M = GetSRALoadMeta(OffsetWrap.ID().Value); M && M->Version != 0) {
-              Result.DynOffsetID = OffReg;
-              Result.DynOffsetSRAVersion = M->Version;
-            }
-          }
-          Result.DynOffsetType = OffsetType;
-          Result.DynOffsetScale = OffsetScale;
         }
       }
 
@@ -1346,15 +1487,123 @@ namespace {
       if (!SafeAddDisp(Base.Disp, TotalDisp, Combined)) {
         return {};
       }
+
+      // Peel one 64-bit affine [Base + Index*Scale] term from AddShift(LSL) or 2-reg Add
+      // so consecutive indexed struct/array accesses ([rdi+rcx*scale+0], [rdi+rcx*scale+4])
+      // share a single canonical (Base, DynOffset, Scale) anchor.
+      if (!Result.HasDynamicOffset && Base.Kind == BaseKind::SSANode && Base.BaseKey != 0) {
+        OrderedNodeWrapper StopWrap {};
+        StopWrap.NodeOffset = static_cast<uint32_t>(Base.BaseKey * sizeof(OrderedNode));
+        const auto* StopH = CurrentIR.GetOp<IROp_Header>(StopWrap);
+
+        OrderedNodeWrapper BaseArg {};
+        OrderedNodeWrapper IdxArg {};
+        uint8_t AffineScale = 1;
+        bool MatchedAffine = false;
+
+        if (StopH->Op == OP_ADDSHIFT && StopH->Size == OpSize::i64Bit) {
+          const auto* AddSh = StopH->C<IROp_AddShift>();
+          if (AddSh->Shift == ShiftType::LSL && AddSh->ShiftAmount <= 4 && !AddSh->Src1.IsInvalid() && !AddSh->Src1.IsImmediate() &&
+              !AddSh->Src2.IsInvalid() && !AddSh->Src2.IsImmediate()) {
+            BaseArg = AddSh->Src1;
+            IdxArg = AddSh->Src2;
+            AffineScale = static_cast<uint8_t>(1U << AddSh->ShiftAmount);
+            MatchedAffine = true;
+          }
+        } else if ((StopH->Op == OP_ADD || StopH->Op == OP_ADDWITHFLAGS) && StopH->Size == OpSize::i64Bit && !StopH->Args[0].IsInvalid() &&
+                   !StopH->Args[0].IsImmediate() && !StopH->Args[1].IsInvalid() && !StopH->Args[1].IsImmediate()) {
+          auto TryPeelConstLshl = [&](OrderedNodeWrapper Arg, OrderedNodeWrapper& OutIdx, uint8_t& OutScale) -> bool {
+            const auto* AH = CurrentIR.GetOp<IROp_Header>(Arg);
+            if (AH->Op == OP_LSHL && AH->Size == OpSize::i64Bit && !AH->Args[0].IsInvalid() && !AH->Args[0].IsImmediate()) {
+              uint64_t Sh = 0;
+              if (TryGetAnyConst(CurrentIR, AH->Args[1], Sh) && Sh >= 1 && Sh <= 4) {
+                OutIdx = AH->Args[0];
+                OutScale = static_cast<uint8_t>(1U << Sh);
+                return true;
+              }
+            }
+            return false;
+          };
+          auto Is32BitExt = [&](OrderedNodeWrapper Arg) -> bool {
+            const auto* AH = CurrentIR.GetOp<IROp_Header>(Arg);
+            if (AH->Size != OpSize::i64Bit) {
+              return false;
+            }
+            if (AH->Op == OP_BFE) {
+              const auto* Bfe = AH->C<IROp_Bfe>();
+              return Bfe->lsb == 0 && Bfe->Width == 32;
+            }
+            if (AH->Op == OP_SBFE) {
+              const auto* Sbfe = AH->C<IROp_Sbfe>();
+              return Sbfe->lsb == 0 && Sbfe->Width == 32;
+            }
+            return false;
+          };
+
+          if (TryPeelConstLshl(StopH->Args[1], IdxArg, AffineScale)) {
+            BaseArg = StopH->Args[0];
+            MatchedAffine = true;
+          } else if (TryPeelConstLshl(StopH->Args[0], IdxArg, AffineScale)) {
+            BaseArg = StopH->Args[1];
+            MatchedAffine = true;
+          } else if (Is32BitExt(StopH->Args[1]) && !Is32BitExt(StopH->Args[0])) {
+            BaseArg = StopH->Args[0];
+            IdxArg = StopH->Args[1];
+            AffineScale = 1;
+            MatchedAffine = true;
+          } else if (Is32BitExt(StopH->Args[0]) && !Is32BitExt(StopH->Args[1])) {
+            BaseArg = StopH->Args[1];
+            IdxArg = StopH->Args[0];
+            AffineScale = 1;
+            MatchedAffine = true;
+          } else {
+            const auto* A1H = CurrentIR.GetOp<IROp_Header>(StopH->Args[1]);
+            if (A1H->Op == OP_ENTRYPOINTOFFSET) {
+              BaseArg = StopH->Args[1];
+              IdxArg = StopH->Args[0];
+            } else {
+              BaseArg = StopH->Args[0];
+              IdxArg = StopH->Args[1];
+            }
+            AffineScale = 1;
+            MatchedAffine = true;
+          }
+        }
+
+        if (MatchedAffine) {
+          const LinearBase AffineBase = ResolveLinearBase64(CurrentIR, BaseArg);
+          int64_t AffineDisp = Combined;
+          uint32_t DynID = 0;
+          uint32_t DynVer = 0;
+          MemOffsetType DynType = MemOffsetType::SXTX;
+          uint8_t DynScale = 1;
+          if (AffineBase.Kind != BaseKind::Invalid && SafeAddDisp(AffineDisp, AffineBase.Disp, AffineDisp) &&
+              ResolveDynOffset64(CurrentIR, IdxArg, MemOffsetType::SXTX, AffineScale, DynID, DynVer, DynType, DynScale, AffineDisp)) {
+            Result.Kind = AffineBase.Kind;
+            Result.BaseKey = AffineBase.BaseKey;
+            Result.SRAVersion = AffineBase.SRAVersion;
+            Result.Disp = AffineDisp;
+            Result.HasDynamicOffset = true;
+            Result.DynOffsetID = DynID;
+            Result.DynOffsetSRAVersion = DynVer;
+            Result.DynOffsetType = DynType;
+            Result.DynOffsetScale = DynScale;
+            CanonicalizeCommutativeDynAddr(Result);
+            return Result;
+          }
+        }
+      }
+
       Result.Kind = Base.Kind;
       Result.BaseKey = Base.BaseKey;
       Result.SRAVersion = Base.SRAVersion;
       Result.Disp = Combined;
+      CanonicalizeCommutativeDynAddr(Result);
       return Result;
     }
 
     bool AllFPRUsesOnlyReadLowBits(const IRListView& CurrentIR, Ref LoadNode, uint32_t ExpectedUsesAfter, NodeIterator SearchStart,
-                                   OpSize LoadSize) const {
+                                   OpSize LoadSize, uint16_t EntryKnownZeroAboveBits) const {
       if (ExpectedUsesAfter == 0) {
         return true;
       }
@@ -1368,7 +1617,7 @@ namespace {
         const uint8_t NumArgs = IR::GetArgs(Op->Op);
         for (uint8_t i = 0; i < NumArgs; ++i) {
           if (Op->Args[i].ID() == LoadID) {
-            if (!FPRUseOnlyReadsLowBits(Op, i, LoadSize)) {
+            if (!FPRUseOnlyReadsLowBits(Op, i, LoadSize, EntryKnownZeroAboveBits, SupportsAFP)) {
               return false;
             }
             ++SeenUses;
@@ -1597,7 +1846,7 @@ namespace {
 
     bool CheckCombinedPressure(const LiveRangeExt* Exts, size_t NumExts, uint32_t CurrentOpIdx, uint16_t ExtraTempGPR) const {
       // Deduplicate extensions targeting the same SSA ValueNodeID.
-      std::array<LiveRangeExt, 2> Unique {};
+      std::array<LiveRangeExt, 4> Unique {};
       size_t NumUnique = 0;
       uint32_t MinStart = std::numeric_limits<uint32_t>::max();
       uint32_t MaxEnd = 0;
@@ -1681,8 +1930,8 @@ namespace {
     // True iff LoadNode has a single in-block user: a 64-bit Sub/Xor comparing it against an
     // EntrypointOffset with the exact same ExpectedOffset, feeding a non-NZCV CondJump against 0.
     // Forwarding an EntrypointOffset in this case lets the entire verified-return guard fold away.
-    bool IsOnlyUsedBySameEntrypointCompare(const IRListView& CurrentIR, Ref LoadNode, uint32_t ExpectedUsesAfter,
-                                           NodeIterator AfterLoadIt, uint64_t ExpectedOffset) const {
+    bool IsOnlyUsedBySameEntrypointCompare(const IRListView& CurrentIR, Ref LoadNode, uint32_t ExpectedUsesAfter, NodeIterator AfterLoadIt,
+                                           uint64_t ExpectedOffset) const {
       if (!LoadNode || ExpectedUsesAfter != 1) {
         return false;
       }
@@ -1702,8 +1951,7 @@ namespace {
             return false;
           }
           const auto* OtherH = CurrentIR.GetOp<IROp_Header>(OtherArg);
-          if (OtherH->Op != OP_ENTRYPOINTOFFSET || OtherH->Size != OpSize::i64Bit ||
-              OtherH->C<IROp_EntrypointOffset>()->Offset != ExpectedOffset) {
+          if (OtherH->Op != OP_ENTRYPOINTOFFSET || OtherH->Size != OpSize::i64Bit || OtherH->C<IROp_EntrypointOffset>()->Offset != ExpectedOffset) {
             return false;
           }
           const NodeID CmpID = CurrentIR.GetID(UseNode);
@@ -1714,9 +1962,8 @@ namespace {
             if (JOp->Op == OP_CONDJUMP) {
               const auto* CJ = JOp->C<IROp_CondJump>();
               uint64_t Cmp2Val = 0;
-              return !CJ->FromNZCV && (CJ->Cond == CondClass::NEQ || CJ->Cond == CondClass::EQ) &&
-                     CJ->CompareSize == OpSize::i64Bit && CJ->Cmp1.ID() == CmpID &&
-                     TryGetAnyConst(CurrentIR, CJ->Cmp2, Cmp2Val) && Cmp2Val == 0;
+              return !CJ->FromNZCV && (CJ->Cond == CondClass::NEQ || CJ->Cond == CondClass::EQ) && CJ->CompareSize == OpSize::i64Bit &&
+                     CJ->Cmp1.ID() == CmpID && TryGetAnyConst(CurrentIR, CJ->Cmp2, Cmp2Val) && Cmp2Val == 0;
             }
             const uint8_t JArgs = IR::GetArgs(JOp->Op);
             for (uint8_t j = 0; j < JArgs; ++j) {
@@ -1782,11 +2029,10 @@ namespace {
 
         const uint32_t EntryBytes = IR::OpSizeToSize(E.Size);
         uint32_t ByteDelta = 0;
-        if (LoadAddr.HasDynamicOffset || E.Addr.HasDynamicOffset) {
-          if (!LoadAddr.SameDynOffset(E.Addr) || LoadAddr.Disp != E.Addr.Disp || E.Size != LoadSize) {
-            continue;
-          }
-        } else if (LoadAddr.Is32BitWrap) {
+        if (!LoadAddr.SameDynOffset(E.Addr)) {
+          continue;
+        }
+        if (LoadAddr.Is32BitWrap) {
           // Sub-width forwarding at the exact same starting address (ByteDelta == 0) is sound
           // under 32-bit wraparound because both accesses start at the identical 32-bit address;
           // non-zero ByteDelta could cross 0xFFFFFFFF -> 0x00000000 and stays disallowed.
@@ -1820,6 +2066,10 @@ namespace {
               if (E.IsInlineConst && !HasLiveValueSRA(E)) {
                 continue;
               }
+            }
+
+            if (E.KnownZeroAboveBits <= BitOffset) {
+              return ForwardPlan {.Action = ForwardAction::NewConstant, .ConstVal = 0};
             }
 
             if (BitOffset == 0 && E.KnownSignExtFromBits == LoadBits && E.KnownSignExtDestSize == SignedDestSize) {
@@ -1875,6 +2125,10 @@ namespace {
             }
           }
 
+          if (E.KnownZeroAboveBits <= BitOffset) {
+            return ForwardPlan {.Action = ForwardAction::NewConstant, .ConstVal = 0};
+          }
+
           if (BitOffset == 0 && E.KnownZeroAboveBits <= LoadBits) {
             bool UseSRA = false;
             uint32_t PStart = DirectTargetEnd;
@@ -1907,6 +2161,10 @@ namespace {
             continue;
           }
 
+          if (E.KnownZeroAboveBits == 0) {
+            return ForwardPlan {.Action = ForwardAction::EmitZeroVector};
+          }
+
           const uint16_t MaxArchBits = SupportsSVE256 ? 256 : 128;
           const bool UpperClean = (E.KnownZeroAboveBits <= LoadBits) || (LoadBits >= MaxArchBits);
           if (UpperClean) {
@@ -1921,8 +2179,8 @@ namespace {
             continue;
           }
 
-          // Upper lanes may be dirty: check if all consumers strictly read low LoadBits.
-          if (LoadNode && AllFPRUsesOnlyReadLowBits(CurrentIR, LoadNode, ExpectedUsesAfter, AfterLoadIt, LoadSize)) {
+          // Upper lanes may be dirty: check if all consumers strictly preserve result bits.
+          if (LoadNode && AllFPRUsesOnlyReadLowBits(CurrentIR, LoadNode, ExpectedUsesAfter, AfterLoadIt, LoadSize, E.KnownZeroAboveBits)) {
             bool UseSRA = false;
             uint32_t PStart = DirectTargetEnd;
             if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart)) {
@@ -1935,8 +2193,7 @@ namespace {
           }
 
           // Single-instruction VMov zero-extension is available for i64Bit (mov dD, dS)
-          // and i128Bit on SVE256 (mov qD, qS). Sub-64-bit VMov emits 2-3 insns (movi+ins),
-          // so skip forwarding when upper lanes of a <= 32-bit FPR load are observed.
+          // and i128Bit on SVE256 (mov qD, qS).
           if (LoadSize == OpSize::i64Bit || (SupportsSVE256 && LoadSize == OpSize::i128Bit)) {
             bool UseSRA = false;
             uint32_t PStart = CurrentOpIdx;
@@ -2704,7 +2961,10 @@ namespace {
       for (uint8_t idx = 0; idx < FirstExit.CacheCount; ++idx) {
         const CacheEntry& E0 = ExitCacheEntries[FirstExit.CacheBegin + idx];
         if (E0.Addr.HasDynamicOffset) {
-          continue;
+          if (E0.Addr.Is32BitWrap || E0.Addr.DynOffsetSRAVersion == 0 || E0.Addr.DynOffsetID >= MaxSRAGPRs ||
+              E0.Addr.DynOffsetSRAVersion != GPRVersion[E0.Addr.DynOffsetID]) {
+            continue;
+          }
         }
         if (E0.Addr.Kind == BaseKind::SRAGPR) {
           if (E0.Addr.BaseKey >= MaxSRAGPRs || E0.Addr.SRAVersion != GPRVersion[E0.Addr.BaseKey]) {
@@ -2734,7 +2994,7 @@ namespace {
           for (uint8_t j = 0; j < PE.CacheCount; ++j) {
             const CacheEntry& Ei = ExitCacheEntries[PE.CacheBegin + j];
             if (Ei.Addr.Kind != E0.Addr.Kind || Ei.Addr.BaseKey != E0.Addr.BaseKey || Ei.Addr.SRAVersion != E0.Addr.SRAVersion ||
-                Ei.Addr.Disp != E0.Addr.Disp || Ei.Addr.Is32BitWrap != E0.Addr.Is32BitWrap || Ei.Addr.HasDynamicOffset ||
+                Ei.Addr.Disp != E0.Addr.Disp || Ei.Addr.Is32BitWrap != E0.Addr.Is32BitWrap || !Ei.Addr.SameDynOffset(E0.Addr) ||
                 Ei.Size != E0.Size || Ei.Class != E0.Class) {
               continue;
             }
@@ -2789,8 +3049,8 @@ namespace {
       }
     }
 
-    bool TryRebaseAddrToExit(const MemAddr& InAddr, MemAddr& OutAddr) const {
-      if (!InAddr.IsValid() || InAddr.HasDynamicOffset) {
+    bool TryRebaseBaseToExit(const MemAddr& InAddr, MemAddr& OutAddr) const {
+      if (!InAddr.IsValid()) {
         return false;
       }
       if (InAddr.Kind == BaseKind::Entrypoint) {
@@ -2878,6 +3138,40 @@ namespace {
         return false;
       }
       return false;
+    }
+
+    bool TryRebaseAddrToExit(const MemAddr& InAddr, MemAddr& OutAddr) const {
+      if (!TryRebaseBaseToExit(InAddr, OutAddr)) {
+        return false;
+      }
+      if (!InAddr.HasDynamicOffset) {
+        return true;
+      }
+      if (InAddr.Is32BitWrap) {
+        return false;
+      }
+
+      // Rebase the index independently. Extending a 32-bit index must happen
+      // before scaling, so only a full-width index can absorb a displacement.
+      const MemAddr Index {
+        .Kind = InAddr.DynOffsetSRAVersion ? BaseKind::SRAGPR : BaseKind::SSANode,
+        .BaseKey = InAddr.DynOffsetID,
+        .SRAVersion = InAddr.DynOffsetSRAVersion,
+        .Is32BitWrap = InAddr.DynOffsetType != MemOffsetType::SXTX,
+      };
+      MemAddr ExitIndex {};
+      if (!TryRebaseBaseToExit(Index, ExitIndex)) {
+        return false;
+      }
+      int64_t ScaledDisp = 0;
+      if (__builtin_mul_overflow(ExitIndex.Disp, static_cast<int64_t>(InAddr.DynOffsetScale), &ScaledDisp) ||
+          !SafeAddDisp(OutAddr.Disp, ScaledDisp, OutAddr.Disp)) {
+        return false;
+      }
+      OutAddr.DynOffsetID = ExitIndex.BaseKey;
+      OutAddr.DynOffsetSRAVersion = ExitIndex.SRAVersion;
+      CanonicalizeCommutativeDynAddr(OutAddr);
+      return true;
     }
 
     void SaveBlockExitState(uint32_t BlockID) {
@@ -3725,7 +4019,12 @@ namespace {
               const bool OutputsAreAlloc =
                 (Out1Op == OP_ALLOCATEGPR || Out1Op == OP_ALLOCATEFPR) && (Out2Op == OP_ALLOCATEGPR || Out2Op == OP_ALLOCATEFPR);
 
-              if (OutputsAreAlloc && Out1->GetUses() >= 1 && Out2->GetUses() >= 1 &&
+              const uint32_t Out1ID = CurrentIR.GetID(Out1).Value;
+              const uint32_t Out2ID = CurrentIR.GetID(Out2).Value;
+              const bool Out1CountOK = Out1ID < Nodes.size() && Nodes[Out1ID].UseStamp == BlockStamp && Nodes[Out1ID].UseCount == Out1->GetUses();
+              const bool Out2CountOK = Out2ID < Nodes.size() && Nodes[Out2ID].UseStamp == BlockStamp && Nodes[Out2ID].UseCount == Out2->GetUses();
+
+              if (OutputsAreAlloc && Out1->GetUses() >= 1 && Out2->GetUses() >= 1 && Out1CountOK && Out2CountOK &&
                   AllUsesInBlock(CurrentIR, Out1, Out1->GetUses() - 1, NextIt) && AllUsesInBlock(CurrentIR, Out2, Out2->GetUses() - 1, NextIt)) {
                 const int64_t PairOff = static_cast<int64_t>(static_cast<int32_t>(Op->Offset));
                 const uint32_t ElemBytes = IR::OpSizeToSize(IROp->Size);
@@ -3733,8 +4032,6 @@ namespace {
                 const MemAddr Addr2 = ResolveAddress(CurrentIR, Op->Addr, OrderedNodeWrapper {}, MemOffsetType::SXTX, 1,
                                                      PairOff + static_cast<int64_t>(ElemBytes));
 
-                const uint32_t Out1ID = CurrentIR.GetID(Out1).Value;
-                const uint32_t Out2ID = CurrentIR.GetID(Out2).Value;
                 const uint32_t Out1LastUse = (Out1ID < Nodes.size()) ? Nodes[Out1ID].LastUseOpIdx : OpIdx;
                 const uint32_t Out2LastUse = (Out2ID < Nodes.size()) ? Nodes[Out2ID].LastUseOpIdx : OpIdx;
 
@@ -3747,7 +4044,7 @@ namespace {
                 if (PlansOK) {
                   // Verify combined GPR and FPR pressure across all distinct live-range extensions
                   // and any temporary GPRs required by both halves of LoadMemPair.
-                  std::array<LiveRangeExt, 2> Exts {};
+                  std::array<LiveRangeExt, 4> Exts {};
                   size_t NumExts = 0;
                   uint16_t TempGPR = 0;
                   if (Out1->GetUses() > 1) {
@@ -3908,9 +4205,8 @@ namespace {
                 // Diff == 0 always: NEQ takes FalseBlock, EQ takes TrueBlock.
                 const OrderedNodeWrapper TakenWrap = (CJ->Cond == CondClass::NEQ) ? CJ->FalseBlock : CJ->TrueBlock;
                 const OrderedNodeWrapper SkippedWrap = (CJ->Cond == CondClass::NEQ) ? CJ->TrueBlock : CJ->FalseBlock;
-                Ref SkippedNode = (!SkippedWrap.IsInvalid() && !SkippedWrap.IsImmediate() && SkippedWrap != TakenWrap)
-                                    ? CurrentIR.GetNode(SkippedWrap)
-                                    : nullptr;
+                Ref SkippedNode =
+                  (!SkippedWrap.IsInvalid() && !SkippedWrap.IsImmediate() && SkippedWrap != TakenWrap) ? CurrentIR.GetNode(SkippedWrap) : nullptr;
                 IREmit->SetWriteCursorBefore(CodeNode);
                 IREmit->_Jump(CurrentIR.GetNode(TakenWrap));
                 IREmit->Remove(CodeNode);
@@ -3955,6 +4251,31 @@ namespace {
                   }
                 }
                 Mask &= Mask - 1;
+              }
+            }
+          } else if (EmittedSRAGPRMask && (Trait & TRAIT_PURE) && IR::GetRegClass(OpCode) == RegClass::GPR) {
+            // A forwarded load can become a fixed-register copy whose destination is
+            // live out. Keep the architectural write, but let an untied ALU operation
+            // read the original fixed register without waiting for the copy.
+            for (uint8_t i = 0; i < IR::GetArgs(OpCode); ++i) {
+              const auto Arg = IROp->Args[i];
+              if (Arg.IsInvalid() || Arg.IsImmediate()) {
+                continue;
+              }
+              const auto* Read = CurrentIR.GetOp<IROp_Header>(Arg);
+              uint32_t Reg;
+              if (!IsSRAGPRLoad(Read, Reg) || !(PendingSRACopyMask & (1U << Reg))) {
+                continue;
+              }
+              const auto& Copy = PendingSRACopies[Reg];
+              const uint32_t Src = Copy.SrcReg;
+              if (Copy.NumReads == 1 && Copy.Reads[0] == CurrentIR.GetNode(Arg) && Copy.Reads[0]->GetUses() == 1 &&
+                  (EmittedSRAGPRMask & (1U << Src)) && CurrentBlockSRAGPRNode[Src] == Copy.SrcLoadNode &&
+                  GPRVersion[Src] == Copy.SrcVersion && Read->Size == Copy.Size) {
+                IREmit->ReplaceNodeArgument(CodeNode, i, Copy.SrcLoadNode);
+                auto& LastUse = Nodes[CurrentIR.GetID(Copy.SrcLoadNode).Value].LastUseOpIdx;
+                LastUse = std::max(LastUse, OpIdx);
+                BlockModified = true;
               }
             }
           }

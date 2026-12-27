@@ -57,6 +57,7 @@ set(TESTS
   LocalMemoryForwarding
   LocalMemoryForwardingCrossClass
   LocalMemoryForwardingDse
+  LocalMemoryForwardingOpt
   LookupCacheL1
   LoopInvariantHoistBroadcastFP
   LoopLicmUnrollOpt
@@ -243,6 +244,7 @@ target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/"
 target_include_directories(LocalMemoryForwarding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LocalMemoryForwardingCrossClass PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LocalMemoryForwardingDse PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(LocalMemoryForwardingOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LookupCacheL1 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LoopInvariantHoistBroadcastFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LoopLicmUnrollOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -321,6 +323,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(LocalMemoryForwarding PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwardingCrossClass PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwardingDse PRIVATE vixl::vixl)
+  target_link_libraries(LocalMemoryForwardingOpt PRIVATE vixl::vixl)
   target_link_libraries(LoopInvariantHoistBroadcastFP PRIVATE vixl::vixl)
   target_link_libraries(LoopLicmUnrollOpt PRIVATE vixl::vixl)
   target_link_libraries(LoopUnroll PRIVATE vixl::vixl)
@@ -390,6 +393,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwardingCrossClass PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwardingDse PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(LocalMemoryForwardingOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopInvariantHoistBroadcastFP PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopLicmUnrollOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LoopUnroll PRIVATE VIXL_SIMULATOR=1)
