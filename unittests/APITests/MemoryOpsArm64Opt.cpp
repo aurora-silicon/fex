@@ -1084,6 +1084,71 @@ TEST_CASE("MemoryOpsArm64Opt - AdvSIMD gathers and masked stores, element access
     }
   }
 
+  SECTION("AdvSIMD 256-bit gathers prefer 3-VReg ZIP1 hot paths and keep GPR cold lanes") {
+    MemOptEnv Env({.SVEBytes = 0, .EnableExec = false, .EnableDisasm = true});
+    // 128-bit vpgatherdd xmm0, [rdi + xmm1*2], xmm2 (!Fold, 3 VRegs free):
+    // 4x independent LDR S + 3x ZIP1 on hot path; cold partial-mask lanes stay GPR.
+    const auto Dwords128 = Env.CompileX86Disasm({0xC4, 0xE2, 0x69, 0x90, 0x04, 0x4F, 0xC3});
+    const auto Hot128 = HotBeforeFirstUncondBranch(Dwords128);
+    CHECK(CountContaining(Hot128, "ldr s") == 4);
+    CHECK(CountContaining(Hot128, "zip1 ") == 3);
+    CHECK(CountContaining(Hot128, "bfi ") == 0);
+    CHECK(CountContaining(Dwords128, "ld1 {") == 0);
+    CHECK(CountContaining(Dwords128, "ldr w") == 4);
+    CHECK(CountContaining(Dwords128, ", v1.s[0]") == 0);
+
+    // 256-bit vpgatherdd ymm0, [rdi + ymm1*scale], ymm2 for all four scales (Fold and !Fold):
+    // Both hot halves and unstaged Half 1 CheckHalfAllOnes use 3-VReg 4x LDR S + 3x ZIP1,
+    // while cold partial-mask lane loops remain GPR (zero scalar-LDR + element-INS).
+    for (uint8_t SIB : {uint8_t {0x0F}, uint8_t {0x4F}, uint8_t {0x8F}, uint8_t {0xCF}}) {
+      const auto Dwords256 = Env.CompileX86Disasm({0xC4, 0xE2, 0x6D, 0x90, 0x04, SIB, 0xC3});
+      const auto Hot256 = HotBeforeFirstUncondBranch(Dwords256);
+      CHECK(CountContaining(Hot256, "ldr s") == 8);
+      CHECK(CountContaining(Hot256, "zip1 ") == 6);
+      CHECK(CountContaining(Hot256, "bfi ") == 0);
+      CHECK(CountContaining(Dwords256, "ldr s") == 12);
+      CHECK(CountContaining(Dwords256, "zip1 ") == 9);
+      CHECK(CountContaining(Dwords256, "ldr w") == 12);
+      CHECK(CountContaining(Dwords256, "ld1 {") == 0);
+      CHECK(CountContaining(Dwords256, ", v0.s[0]") == 0);
+      CHECK(CountContaining(Dwords256, ", v1.s[0]") == 0);
+    }
+
+    // 256-bit vpgatherqq ymm0, [rdi + ymm1*scale], ymm2 (!Fold and Fold):
+    // Hot path uses 4x LDR D + 2x ZIP1; cold partial-mask lanes stay GPR (zero element-INS).
+    for (uint8_t SIB : {uint8_t {0x4F}, uint8_t {0xCF}}) {
+      const auto Qwords256 = Env.CompileX86Disasm({0xC4, 0xE2, 0xED, 0x91, 0x04, SIB, 0xC3});
+      CHECK(CountContaining(Qwords256, "ldr d") == 4);
+      CHECK(CountContaining(Qwords256, "ld1 {") == 0);
+      CHECK(CountContaining(Qwords256, ", v1.d[0]") == 0);
+      CHECK(CountContaining(Qwords256, "fmov v") == 2);
+    }
+
+    // 2-VReg staged paired gather (Out.Low=FPRFixed) with computed addresses (scale=2):
+    // Retains the 2-VReg ZIP1 + BFI/FMOV fallback with zero LD1 lane merges.
+    {
+      const auto HotStaged = HotBeforeFirstUncondBranch(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In1 = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto In2 = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M1 = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M2 = Emit->_LoadRegister(3, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto I1 = Emit->_LoadRegister(4, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto I2 = Emit->_LoadRegister(5, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Out = AllocateFPRPair(Emit, FEXCore::IR::OpSize::i128Bit);
+        Emit->_VLoadVectorGatherMaskedPair(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, In1, In2, M1, M2, Base, I1, I2,
+                                           FEXCore::IR::OpSize::i32Bit, 2, FEXCore::IR::OpSize::i64Bit, false, Out.Low, Out.High);
+        StoreRegFPR(Emit, 6, Out.Low, FEXCore::IR::OpSize::i128Bit);
+        Emit->_StoreContextFPR(FEXCore::IR::OpSize::i128Bit, Out.High, static_cast<uint32_t>(offsetof(FEXCore::Core::CPUState, avx_high[6][0])));
+      }));
+      CHECK(CountContaining(HotStaged, "ldr s") == 4);
+      CHECK(CountContaining(HotStaged, "ldr w") == 4);
+      CHECK(CountContaining(HotStaged, "zip1 ") == 2);
+      CHECK(CountContaining(HotStaged, "bfi ") == 2);
+      CHECK(CountContaining(HotStaged, "ld1 {") == 0);
+    }
+  }
+
   SECTION("AdvSIMD masked stores share packed masks and store scalar SIMD lanes") {
     MemOptEnv Env({.SVEBytes = 0, .EnableExec = false, .EnableDisasm = true});
 
@@ -1700,6 +1765,57 @@ TEST_CASE("MemoryOpsArm64Opt - VIXL execution: MemSet and MemCpy differential or
             }
           }
         }
+      }
+    }
+  }
+}
+
+TEST_CASE("MemoryOpsArm64Opt - AdvSIMD gathers wrap 32-bit addresses and preserve masked lanes") {
+  using namespace FEXCore::IR;
+  for (bool SoftwareTSO : {false, true}) {
+    MemOptEnv Env({.Is64Bit = false, .EnableExec = true, .EnableDisasm = false, .EnableTSO = SoftwareTSO});
+    REQUIRE(Env.Impl()->IsVectorAtomicTSOEnabled() == SoftwareTSO);
+
+    // Scale two overflows the address width. Both halves of the index are live
+    // until consumed, even if the result aliases the high index register.
+    constexpr std::array<int32_t, 4> Offsets {-7, 3, 13, -21};
+    constexpr std::array<uint32_t, 4> Data {0x7FC1'2345, 0x8000'0000, 0xFFFF'FFFF, 0x7F80'0001};
+    auto* Base = Env.DataMid();
+    for (size_t i = 0; i < Data.size(); ++i) {
+      std::memcpy(Base + 2 * Offsets[i], &Data[i], sizeof(Data[i]));
+    }
+    for (uint8_t Dst : {0, 2, 3}) {
+      const auto RIP = Env.StageCustomIR([Dst](IREmitter* Emit) {
+        auto Address = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i32Bit);
+        auto Incoming = Emit->_LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+        auto Mask = Emit->_LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+        auto Lo = Emit->_LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+        auto Hi = Emit->_LoadRegister(3, RegClass::FPR, OpSize::i128Bit);
+        auto Result = Emit->_VLoadVectorGatherMaskedQPS(OpSize::i128Bit, OpSize::i32Bit, Incoming, Mask, Address, Lo, Hi, 2, OpSize::i32Bit);
+        StoreRegFPR(Emit, Dst, Result, OpSize::i128Bit);
+      });
+      for (unsigned Bits = 0; Bits < 16; ++Bits) {
+        CAPTURE(SoftwareTSO, Dst, Bits);
+        std::array<uint64_t, 4> Indices {}, Mask {};
+        constexpr std::array<uint64_t, 4> Incoming {0xAA55'AA55'5555'AAAA, 0xCAFE'BABE'DEAD'BEEF};
+        auto Expected = Incoming;
+        for (size_t i = 0; i < Data.size(); ++i) {
+          const bool Active = Bits & (1U << i);
+          Indices[i] = (1ULL << 31) + (Active ? Offsets[i] : (Env.GuardPage() - Base) / 2);
+          const auto Shift = 32 * (i % 2);
+          Mask[i / 2] |= (Active ? 0x8000'0000ULL : 0x7FFF'FFFFULL) << Shift;
+          if (Active) {
+            Expected[i / 2] &= ~(0xFFFF'FFFFULL << Shift);
+            Expected[i / 2] |= static_cast<uint64_t>(Data[i]) << Shift;
+          }
+        }
+        Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Base);
+        Env.SetYmm(0, Incoming);
+        Env.SetYmm(1, Mask);
+        Env.SetYmm(2, {Indices[0], Indices[1]});
+        Env.SetYmm(3, {Indices[2], Indices[3]});
+        Env.RunStaged(RIP);
+        CHECK(Env.GetYmm(Dst) == Expected);
       }
     }
   }
