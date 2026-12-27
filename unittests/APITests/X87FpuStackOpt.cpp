@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -71,13 +72,16 @@ struct X87DisasmEnv {
   size_t CodeBufSize {};
   DisasmCapture Capture;
 
-  X87DisasmEnv(bool ReducedPrecision, bool EnableCSSC = false) {
+  X87DisasmEnv(bool ReducedPrecision, bool EnableCSSC = false, bool Hot = false) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
     FEXCore::Config::ReloadMetaLayer();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+    if (Hot) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "0");
+    }
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISASSEMBLE,
                          fextl::fmt::format("{}", static_cast<uint64_t>(FEXCore::Config::Disassemble::BLOCKS)));
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
@@ -212,14 +216,17 @@ struct X87ExecEnv {
   uint64_t StopRIP {};
   bool ReducedPrecision {true};
 
-  X87ExecEnv(bool ReducedPrecision_, std::optional<bool> OverrideCSSC = std::nullopt)
+  X87ExecEnv(bool ReducedPrecision_, std::optional<bool> OverrideCSSC = std::nullopt, std::optional<bool> SingleBlock = std::nullopt)
     : ReducedPrecision(ReducedPrecision_) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
     FEXCore::Config::ReloadMetaLayer();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, SingleBlock.value_or(false) ? "0" : "1");
+    if (SingleBlock.has_value()) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "0");
+    }
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_VECTORTSOENABLED, "0");
@@ -1601,6 +1608,99 @@ TEST_CASE("X87FpuStackOpt: exact binary32 leaf narrowing, chained F64 preservati
     Env.Run(RipFninitPushSw);
     CHECK(static_cast<uint16_t>(Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX]) == static_cast<uint16_t>(7U << 11));
     CHECK(Flags[FEXCore::X86State::X87FLAG_TOP_LOC] == 7);
+  }
+}
+#endif
+
+#if defined(VIXL_DISASSEMBLER) || defined(VIXL_SIMULATOR) || defined(_M_ARM_64)
+namespace {
+fextl::vector<uint8_t> ExchangeLoop(bool AdvanceTop) {
+  fextl::vector<uint8_t> Code {0x31, 0xC9}; // xor ecx, ecx
+  if (AdvanceTop) {
+    Code.insert(Code.end(), {0xD9, 0xF7}); // fincstp
+  }
+  Code.insert(Code.end(), {0xD9, 0xC9});                         // fxch st(1)
+  Code.insert(Code.end(), {0xFF, 0xC1, 0x44, 0x39, 0xC1});       // inc ecx; cmp ecx, r8d
+  Code.insert(Code.end(), {0x75, uint8_t(0 - Code.size())});     // jne to loop at offset 2
+  Code.insert(Code.end(), {0xDF, 0xE0, 0x0F, 0xAE, 0x07, 0xC3}); // fnstsw ax; fxsave [rdi]; ret
+  return Code;
+}
+} // namespace
+#endif
+
+#ifdef VIXL_DISASSEMBLER
+TEST_CASE("X87FpuStackOpt: LICM leaves both FXCH slot write-throughs in the loop", "[x87-licm]") {
+  for (bool Reduced : {true, false}) {
+    X87DisasmEnv Env(Reduced, /*EnableCSSC=*/false, /*Hot=*/true);
+    for (bool Advance : {false, true}) {
+      CAPTURE(Reduced, Advance);
+      const auto Lines = Env.Compile(ExchangeLoop(Advance));
+      const auto Back = std::find_if(Lines.begin(), Lines.end(), [](const auto& L) { return L.find("#-0x") != L.npos; });
+      REQUIRE(Back != Lines.end());
+      const std::string_view Branch = *Back;
+      size_t Bytes {};
+      REQUIRE(std::from_chars(Branch.data() + Branch.find("#-0x") + 4, Branch.data() + Branch.size(), Bytes, 16).ec == std::errc {});
+      REQUIRE(Bytes / 4 <= size_t(Back - Lines.begin()));
+      const fextl::vector<fextl::string> Loop(Back - Bytes / 4, Back);
+      const auto Top = fextl::fmt::format("[x28, #{}]", offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
+      CAPTURE(Loop.size());
+      CHECK(CountSubstr(Loop, Top) == (Advance ? 2 : 0));
+      CHECK(CountSubstr(Loop, "lsl #4") == (Advance ? 2 : 0));
+      CHECK(CountSubstr(Loop, Reduced ? "str d" : "str q") == 2);
+    }
+  }
+}
+#endif
+
+#if defined(VIXL_SIMULATOR) || defined(_M_ARM_64)
+TEST_CASE("X87FpuStackOpt: LICM preserves live slots, flags and saved x87 state across TOP wrap", "[x87-licm]") {
+  for (bool Reduced : {true, false}) {
+    // O0 omits mandatory x87 stack lowering. Single-block translation keeps
+    // it enabled but cannot form a loop preheader.
+    auto Run = [Reduced](bool SingleBlock) {
+      X87ExecEnv Env(Reduced, std::nullopt, SingleBlock);
+      fextl::vector<std::array<uint8_t, 160>> Snapshots;
+      for (bool Advance : {false, true}) {
+        const auto Rip = Env.EmitCode(Advance, ExchangeLoop(Advance));
+        for (uint8_t Top = 0; Top < 8; ++Top) {
+          for (unsigned Count : {1U, 2U, 17U}) {
+            for (uint8_t Tags : {0x00, 0x55, 0xFF}) {
+              CAPTURE(Reduced, SingleBlock, Advance, Top, Count, Tags);
+              Env.ResetState(Top, Tags);
+              auto& State = Env.Thread->CurrentFrame->State;
+              for (unsigned i = 0; i < 8; ++i) {
+                Env.SetSlotDouble(i, 1.25 + i);
+              }
+              State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = Top & 1;
+              State.gregs[FEXCore::X86State::REG_R8] = Count;
+              std::memset(Env.DataMem, 0, 512);
+              Env.Run(Rip);
+              const auto FinalTop = (Top + (Advance ? Count : 0U)) & 7;
+              const auto Status = State.gregs[FEXCore::X86State::REG_RAX] & 0xFFFF;
+              CHECK(((Status >> 11) & 7) == FinalTop);
+              CHECK((Status & 1) == (Top & 1));
+              CHECK(State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] == FinalTop);
+              CHECK(Env.DataMem[4] == State.AbridgedFTW);
+
+              // FXSAVE's control/status/tag bytes and eight x87 slots.
+              // Ignore instruction/data pointers and unrelated SIMD state.
+              std::array<uint8_t, 160> Saved {};
+              std::memcpy(Saved.data(), Env.DataMem, 5);
+              std::memcpy(Saved.data() + 32, Env.DataMem + 32, 128);
+              Snapshots.push_back(Saved);
+            }
+          }
+        }
+      }
+      return Snapshots;
+    };
+    const auto Reference = Run(true);
+    const auto Optimized = Run(false);
+    REQUIRE(Optimized.size() == Reference.size());
+    for (size_t i = 0; i < Reference.size(); ++i) {
+      CAPTURE(Reduced, i);
+      CHECK(Optimized[i] == Reference[i]);
+    }
   }
 }
 #endif

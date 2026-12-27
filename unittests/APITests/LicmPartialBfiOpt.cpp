@@ -892,6 +892,125 @@ TEST_CASE("LICM - Register-pressure guard prevents stack spills when dynamic GPR
   REQUIRE(Res.SpillOps == 0);
 }
 
+TEST_CASE("LICM - partial register invariance includes every inserted bit and W-register zeroing", "[partial-licm]") {
+  constexpr auto X = OpSize::i64Bit;
+  constexpr auto W = OpSize::i32Bit;
+  enum class SourceKind { Same, Chained, Other, Low32 };
+  struct Case {
+    IROps Insert;
+    OpSize InsertSize;
+    uint8_t InsertWidth, InsertLSB;
+    IROps Read;
+    uint8_t ReadWidth, ReadLSB;
+    bool Hoist;
+    SourceKind Source {SourceKind::Same};
+  };
+  for (const Case& C : {
+         Case {OP_BFI, X, 8, 0, OP_SBFE, 8, 8, true},
+         Case {OP_BFI, X, 8, 8, OP_BFE, 8, 0, true},
+         Case {OP_BFXIL, X, 8, 8, OP_BFE, 8, 8, true},
+         Case {OP_BFXIL, X, 8, 8, OP_BFE, 8, 0, false},
+         Case {OP_BFI, X, 8, 0, OP_BFE, 16, 16, true, SourceKind::Chained},
+         Case {OP_BFI, X, 8, 0, OP_BFE, 8, 8, false, SourceKind::Chained},
+         Case {OP_BFI, X, 16, 0, OP_SBFE, 32, 32, true},
+         Case {OP_BFI, W, 16, 0, OP_SBFE, 32, 32, false},
+         Case {OP_BFI, W, 8, 0, OP_SBFE, 8, 8, true},
+         Case {OP_BFI, X, 16, 0, OP_BFE, 16, 15, false},
+         Case {OP_BFI, X, 8, 0, OP_BFE, 8, 8, false, SourceKind::Other},
+         Case {OP_BFI, X, 64, 0, OP_SBFE, 8, 56, false},
+         Case {OP_BFI, X, 8, 0, OP_AND, 16, 8, true, SourceKind::Low32},
+         Case {OP_BFI, X, 8, 0, OP_AND, 16, 0, false, SourceKind::Low32},
+         Case {OP_BFI, X, 8, 0, OP_AND, 32, 8, false, SourceKind::Low32},
+       }) {
+    CAPTURE(C.Insert, C.InsertSize, C.InsertWidth, C.InsertLSB, C.Read, C.ReadWidth, C.ReadLSB, C.Source);
+    const auto Result = RunLICMAndValidate([&](IREmitter& E) {
+      auto [Pre, Loop, Exit] = CreateSimpleLoop(E);
+      E.SetCurrentCodeBlock(Pre);
+      E._Jump(Loop);
+      E.SetCurrentCodeBlock(Loop);
+      Ref Base = LoadGPR(E, C.Source == SourceKind::Other ? 3 : 1);
+      Ref Input = E._LoadMemGPR(OpSize::i8Bit, LoadGPR(E, 5), E.Invalid(), OpSize::i8Bit, MemOffsetType::SXTX, 1);
+      Ref Updated;
+      if (C.Insert == OP_BFXIL) {
+        Updated = E._Bfxil(C.InsertSize, C.InsertWidth, C.InsertLSB, Base, Input);
+      } else {
+        Updated = E._Bfi(C.InsertSize, C.InsertWidth, C.InsertLSB, Base, Input);
+      }
+      if (C.Source == SourceKind::Chained) {
+        Updated = E._Bfi(X, 8, 8, Updated, LoadGPR(E, 0));
+      }
+      StoreGPR(E, 1, Updated);
+      Ref Full = LoadGPR(E, 1);
+      Ref Source = Full;
+      if (C.Source == SourceKind::Low32) {
+        Source = E._Bfe(X, 32, 0, Full);
+      }
+      Ref Field;
+      if (C.Read == OP_AND) {
+        Ref Mask = E._Constant(((1ULL << C.ReadWidth) - 1) << C.ReadLSB);
+        Field = E._And(X, Source, Mask);
+      } else if (C.Read == OP_SBFE) {
+        Field = E._Sbfe(X, C.ReadWidth, C.ReadLSB, Source);
+      } else {
+        Field = E._Bfe(X, C.ReadWidth, C.ReadLSB, Source);
+      }
+      Ref Product = E._Mul(X, Field, LoadGPR(E, 2));
+      StoreGPR(E, 4, E._Xor(X, Full, Product));
+      Ref Next = E._Sub(X, LoadGPR(E, 0), E._InlineConstant(1));
+      StoreGPR(E, 0, Next);
+      E._CondJump(Next, E._InlineConstant(0), Loop, Exit, CondClass::NEQ, X);
+      E.SetCurrentCodeBlock(Exit);
+      EmitExit(E);
+    });
+    CHECK(Result.SpillSlots == 0);
+    CHECK(Result.FindBlock(0)->CountOp(OP_MUL) == unsigned(C.Hoist));
+    CHECK(Result.FindBlock(1)->CountOp(OP_MUL) == unsigned(!C.Hoist));
+    CHECK(Result.FindBlock(1)->CountOp(OP_LOADMEM) == 1);
+    CHECK(Result.FindBlock(1)->CountOp(OP_XOR) == 1);
+  }
+}
+
+TEST_CASE("LICM - x87 slot addresses require stable TOP and nonescaping context accesses", "[x87-licm]") {
+  enum class Mode { Stable, WriteTop, Overlap, Escape, UnknownStore, GuestStore, BadStride, Pressure };
+  constexpr uint32_t Top = offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC;
+  constexpr uint32_t MM = offsetof(FEXCore::Core::CPUState, mm);
+  for (auto M : {Mode::Stable, Mode::WriteTop, Mode::Overlap, Mode::Escape, Mode::UnknownStore, Mode::GuestStore, Mode::BadStride, Mode::Pressure}) {
+    for (auto Size : {OpSize::i64Bit, OpSize::i128Bit}) {
+      CAPTURE(M, Size);
+      const auto Result = RunLICMAndValidate(
+        [&](IREmitter& E) {
+          auto [Pre, Loop, Exit] = CreateSimpleLoop(E);
+          E.SetCurrentCodeBlock(Pre);
+          E._Jump(Loop);
+          E.SetCurrentCodeBlock(Loop);
+          Ref Index = E._LoadContextGPR(OpSize::i8Bit, Top);
+          Ref Address = E._FormContextAddress(OpSize::i64Bit, Index, M == Mode::BadStride ? 8 : 16);
+          Ref Value = E._LoadMemFPR(Size, Address, E._InlineConstant(MM), Size, MemOffsetType::SXTX, 1);
+          E._StoreMem(RegClass::FPR, Size, Value, Address, E._InlineConstant(M == Mode::UnknownStore ? Top : MM), Size, MemOffsetType::SXTX,
+                      1, M != Mode::GuestStore);
+          if (M == Mode::WriteTop) {
+            E._StoreContextGPR(OpSize::i8Bit, LoadGPR(E, 0), Top);
+          } else if (M == Mode::Overlap) {
+            E._StoreContextGPR(OpSize::i32Bit, LoadGPR(E, 0), Top - 3);
+          } else if (M == Mode::Escape) {
+            StoreGPR(E, 1, Address);
+          }
+          Ref Next = E._Sub(OpSize::i64Bit, LoadGPR(E, 0), E._InlineConstant(1));
+          StoreGPR(E, 0, Next);
+          E._CondJump(Next, E._InlineConstant(0), Loop, Exit, CondClass::NEQ, OpSize::i64Bit);
+          E.SetCurrentCodeBlock(Exit);
+          EmitExit(E);
+        },
+        M == Mode::Pressure ? 2 : 10, 14, 2);
+      CHECK(Result.SpillSlots == 0);
+      CHECK(Result.FindBlock(0)->CountOp(OP_FORMCONTEXTADDRESS) == unsigned(M == Mode::Stable));
+      CHECK(Result.FindBlock(1)->CountOp(OP_LOADCONTEXT) == unsigned(M != Mode::Stable));
+      CHECK(Result.FindBlock(1)->CountOp(OP_LOADMEM) == 1);
+      CHECK(Result.FindBlock(1)->CountOp(OP_STOREMEM) == 1);
+    }
+  }
+}
+
 // ============================================================================
 // Part B: PartialRegisterBfiElimination IR-level unit tests
 // ============================================================================
@@ -1435,4 +1554,59 @@ TEST_CASE("End-to-end LICM - Diamond loop with header SRA invariant & invariant 
   }
   VerifyDifferential(Code, Cases, /*BindSrcRsi=*/true, /*BindLutRdi=*/false);
   VerifyDifferential(CodeInvCrc, Cases, /*BindSrcRsi=*/true, /*BindLutRdi=*/false, /*RequiresCRC=*/true);
+}
+
+TEST_CASE("End-to-end LICM - disjoint byte insert in a branchy loop", "[partial-licm]") {
+  enum class Read { SignedAH, UnsignedAL, Masked };
+  for (auto Kind : {Read::SignedAH, Read::UnsignedAL, Read::Masked}) {
+    for (bool Overlap : {false, true}) {
+      CAPTURE(Kind, Overlap);
+      fextl::vector<uint8_t> Code = {0x31, 0xC9}; // xor ecx, ecx
+      if (Kind == Read::SignedAH) {
+        Code.insert(Code.end(), {0x0F, 0xBE, 0xD4}); // movsx edx, ah
+      } else if (Kind == Read::UnsignedAL) {
+        Code.insert(Code.end(), {0x0F, 0xB6, 0xD0}); // movzx edx, al
+      } else {
+        Code.insert(Code.end(), {0x89, 0xC2, 0x81, 0xE2, 0x00, 0xFF, 0xFF, 0x00}); // mov edx, eax; and edx, 0xffff00
+      }
+      const bool WriteAH = (Kind == Read::UnsignedAL) != Overlap;
+      Code.insert(Code.end(), {0x41, 0x0F, 0xAF, 0xD2});                     // imul edx, r10d
+      Code.insert(Code.end(), {0x49, 0x01, 0xD1});                           // add r9, rdx
+      Code.insert(Code.end(), {0xF6, 0xC1, 0x01, 0x74, 0x03});               // test cl, 1; jz latch
+      Code.insert(Code.end(), {0x8A, uint8_t(WriteAH ? 0x24 : 0x04), 0x0E}); // mov ah/al, [rsi+rcx]
+      Code.insert(Code.end(), {0x49, 0x31, 0xC3});                           // latch: xor r11, rax
+      Code.insert(Code.end(), {0xFF, 0xC1, 0x44, 0x39, 0xC1});               // inc ecx; cmp ecx, r8d
+      Code.insert(Code.end(), {0x75, uint8_t(0 - Code.size()), 0xC3});       // jne to loop at offset 2; ret
+#ifdef VIXL_DISASSEMBLER
+      {
+        JITEnv Env(true);
+        const auto Lines = Env.CompileBytes(Code);
+        const auto Loops = FindBackwardLoops(Lines);
+        REQUIRE_FALSE(Loops.empty());
+        for (const auto& L : Loops) {
+          CAPTURE(L.BranchIdx + 1 - L.StartIdx);
+          CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "mul") == unsigned(Overlap));
+          if (Kind == Read::SignedAH) {
+            CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "sxtb") == unsigned(Overlap));
+          }
+          CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "ldrb") == 1);
+        }
+      }
+#endif
+      fextl::vector<GuestInputs> Cases;
+      for (uint64_t AX : {0x0000ULL, 0x7FF1ULL, 0x8000ULL, 0xFFFFULL}) {
+        for (unsigned N : {1U, 2U, 31U, 128U}) {
+          GuestInputs In {};
+          In.GPRs[FEXCore::X86State::REG_RAX] = 0xBEEF1234FEDC0000ULL | AX;
+          In.GPRs[FEXCore::X86State::REG_R8] = N;
+          In.GPRs[FEXCore::X86State::REG_R10] = 0xDEADBEEF;
+          for (unsigned i = 0; i < N; ++i) {
+            In.SrcBytes[i] = static_cast<uint8_t>(i * 77 + 19);
+          }
+          Cases.push_back(In);
+        }
+      }
+      VerifyDifferential(Code, Cases, /*BindSrcRsi=*/true);
+    }
+  }
 }

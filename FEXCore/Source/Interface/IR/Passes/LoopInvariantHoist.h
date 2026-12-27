@@ -238,7 +238,7 @@ private:
   fextl::vector<uint8_t> ShadowedStoreMark;
   fextl::vector<uint32_t> AdmittedExprs;
   fextl::vector<uint32_t> CandidateIndices;
-  fextl::vector<uint8_t> SRAWritesGPR;
+  fextl::vector<uint64_t> SRAWritesGPR;
   fextl::vector<uint8_t> SRAWritesFPR;
   fextl::vector<uint32_t> TempBlockPinCounts;
 };
