@@ -121,6 +121,14 @@ namespace {
     uint32_t Index {};
     uint32_t LowLink {};
     bool OnStack {};
+
+    // Synthesized entry/exit block metadata for loop handoff elimination.
+    bool IsSynthesizedEntry {};
+    bool IsSynthesizedExit {};
+    SlotMask EntryClear {};
+    uint32_t EntryHeader {NoBlock};
+    SlotMask ExitSpillSlots {};
+    SlotMask RegionDirtySlots {};
   };
 } // namespace
 
@@ -150,6 +158,8 @@ private:
   // Scratch map from SSA NodeID to op index inside a candidate tail-split block.
   fextl::vector<uint32_t> NodePosInBlock;
   bool ZeroInValid {};
+  bool AnyBlocksUnlinked {};
+  bool AnyPostPromotionDeadStoreCandidate {};
 
   struct TailSplitCandidate {
     Ref SplitNode {};
@@ -205,20 +215,28 @@ private:
   Ref EmitZero() {
     return IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, IR::NamedVectorConstant::NAMED_VECTOR_ZERO);
   }
-  Ref EmitStore(uint32_t Slot, Ref Value);
-  void EmitZeroStores(SlotMask Slots);
+  Ref EmitSingleZeroStore(uint32_t Slot);
+  Ref EmitStore(uint32_t Slot, Ref Value, SlotMask AvoidGprZeroSlots = 0);
+  void EmitZeroStores(SlotMask Slots, SlotMask AvoidGprZeroSlots = 0);
   void EmitStoreToPin(uint32_t Pin, Ref Value);
   void ReplaceLoad(Record& Rec, Ref Value);
   Ref StoredValue(const Record& Rec, uint32_t Slot) const;
   void RemoveStore(Record& Rec);
-  void DropWrites(Record& Rec, SlotMask Drop);
+  static uint32_t ZeroStoresInsnCost(SlotMask Slots, SlotMask AvoidGprZeroSlots = 0);
+  bool DropWrites(Record& Rec, SlotMask Drop, bool AllowNarrowContextClear = true, SlotMask AvoidGprZeroSlots = 0);
+  void RebuildBlockRecords(uint32_t ID);
+  void TryFoldZeroVectorOp(Ref OpNode, IROp_Header* IROp);
   void RemoveUnusedValues();
 
   SlotMask ComputeBlockZeroOut(uint32_t ID) const;
   SlotMask ComputeZeroAtRegionEntry(uint32_t Header, const fextl::vector<TailSplitCandidate>* TailSplits = nullptr) const;
   void ComputeZeroIn();
+  void ComputeDeadIn();
   void RemoveRedundantZeroes();
   void RemoveDeadStores();
+  void NarrowRedundantContextClears();
+  void EliminateMatchingLoopHandoffs();
+  void RemovePostPromotionDeadStores();
 
   void FindLoops(const fextl::vector<uint32_t>& Scope, fextl::vector<fextl::vector<uint32_t>>& Loops);
   uint32_t MaxPressure(const fextl::vector<uint32_t>& Loop, SlotMask IgnoredSlots = AllSlots,
@@ -229,15 +247,17 @@ private:
     std::array<uint8_t, MaxPinnedFPRs> Slot {};
     SlotMask Slots {};
   };
+  static SlotMask DecodePinnedMask(uint64_t PinnedSlots);
   // Returns the blocks to look for inner loops in, if this loop as a whole needs too many registers.
-  fextl::vector<uint32_t> PromoteLoop(const fextl::vector<uint32_t>& Loop);
+  fextl::vector<uint32_t> PromoteLoop(const fextl::vector<uint32_t>& Loop, const fextl::vector<uint8_t>& InAnyLoop);
   TailSplitCandidate FindTailSplit(uint32_t ID);
   uint32_t MaterializeTailSplit(uint32_t ID, const TailSplitCandidate& Split);
   void PromoteAcyclicRegions(const fextl::vector<uint8_t>& InAnyLoop, uint32_t InitialBlockCount);
   void PromoteAcyclicComponent(const fextl::vector<uint32_t>& Component, fextl::vector<TailSplitCandidate>& TailSplits);
   fextl::vector<uint32_t>
   TrimToConvexHull(const fextl::vector<uint32_t>& Region, SlotMask ActiveMask, const fextl::vector<TailSplitCandidate>& TailSplits) const;
-  void RewritePinnedRegion(const fextl::vector<uint32_t>& Region, const LoopPins& Pins, uint64_t PinnedSlots);
+  void RewritePinnedRegion(const fextl::vector<uint32_t>& Region, const LoopPins& Pins, uint64_t PinnedSlots,
+                           SlotMask ExtraContextClearDrop = 0, SlotMask AvoidGprZeroSlots = 0);
   void AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopPins& Pins, SlotMask ZeroAtEntry = 0);
   template<typename DirtyForTargetFn>
   void AddRegionExits(const fextl::vector<uint32_t>& Region, const LoopPins& Pins, uint64_t PinnedSlots, DirtyForTargetFn&& DirtyForTarget);
@@ -427,11 +447,7 @@ void AVXHighPromotion::SummarizeAll() {
   }
 }
 
-Ref AVXHighPromotion::EmitStore(uint32_t Slot, Ref Value) {
-  if (!IsZero(IREmit->GetOpHeader(IREmit->WrapNode(Value)))) {
-    return IREmit->_StoreContextFPR(OpSize::i128Bit, Value, SlotOffset(Slot));
-  }
-
+Ref AVXHighPromotion::EmitSingleZeroStore(uint32_t Slot) {
   // Zero doesn't need a vector register. Inline constants don't have a register class, so the operation is created with a
   // regular constant first.
   Ref Zero = IREmit->_Constant(0);
@@ -443,7 +459,18 @@ Ref AVXHighPromotion::EmitStore(uint32_t Slot, Ref Value) {
   return Store;
 }
 
-void AVXHighPromotion::EmitZeroStores(SlotMask Slots) {
+Ref AVXHighPromotion::EmitStore(uint32_t Slot, Ref Value, SlotMask AvoidGprZeroSlots) {
+  if ((AvoidGprZeroSlots & (1U << Slot)) || !IsZero(IREmit->GetOpHeader(IREmit->WrapNode(Value)))) {
+    return IREmit->_StoreContextFPR(OpSize::i128Bit, Value, SlotOffset(Slot));
+  }
+  return EmitSingleZeroStore(Slot);
+}
+
+void AVXHighPromotion::EmitZeroStores(SlotMask Slots, SlotMask AvoidGprZeroSlots) {
+  if (Slots == AllSlots) {
+    IREmit->_ContextClear(HighBegin, HighEnd - HighBegin);
+    return;
+  }
   Ref Zero {};
   while (Slots) {
     const uint32_t Slot = std::countr_zero(Slots);
@@ -453,10 +480,14 @@ void AVXHighPromotion::EmitZeroStores(SlotMask Slots) {
       }
       IREmit->_StoreContextPair(OpSize::i128Bit, RegClass::FPR, Zero, Zero, SlotOffset(Slot));
       Slots &= ~(3U << Slot);
+    } else if (AvoidGprZeroSlots & (1U << Slot)) {
+      if (!Zero) {
+        Zero = EmitZero();
+      }
+      IREmit->_StoreContextFPR(OpSize::i128Bit, Zero, SlotOffset(Slot));
+      Slots &= ~(1U << Slot);
     } else {
-      Ref Single = EmitZero();
-      EmitStore(Slot, Single);
-      MaybeUnused.push_back(Single);
+      EmitSingleZeroStore(Slot);
       Slots &= ~(1U << Slot);
     }
   }
@@ -493,31 +524,231 @@ void AVXHighPromotion::RemoveStore(Record& Rec) {
   Rec = {};
 }
 
-// Removes the given upper halves from what a store writes.
-void AVXHighPromotion::DropWrites(Record& Rec, SlotMask Drop) {
+uint32_t AVXHighPromotion::ZeroStoresInsnCost(SlotMask Slots, SlotMask AvoidGprZeroSlots) {
+  uint32_t Pairs = 0;
+  uint32_t Singles = 0;
+  bool NeedsZeroReg = false;
+  while (Slots) {
+    const uint32_t Slot = std::countr_zero(Slots);
+    if (Slots & (2U << Slot)) {
+      ++Pairs;
+      NeedsZeroReg = true;
+      Slots &= ~(3U << Slot);
+    } else {
+      ++Singles;
+      NeedsZeroReg |= (AvoidGprZeroSlots & (1U << Slot)) != 0;
+      Slots &= ~(1U << Slot);
+    }
+  }
+  return Pairs + Singles + (NeedsZeroReg ? 1U : 0U);
+}
+
+// Removes the given upper halves from what a store writes. Returns true when a ContextClear was
+// expanded into multiple zero stores so the caller refreshes the block's record slice afterward.
+bool AVXHighPromotion::DropWrites(Record& Rec, SlotMask Drop, bool AllowNarrowContextClear, SlotMask AvoidGprZeroSlots) {
   const SlotMask Remaining = Rec.Acc.Write & ~Drop;
   if (Remaining == Rec.Acc.Write) {
-    return;
+    return false;
   }
 
   if (!Remaining) {
     RemoveStore(Rec);
-    return;
+    return false;
   }
 
   if (Rec.IROp->Op == OP_CONTEXTCLEAR) {
-    // Clearing all of them is as cheap as clearing some of them.
-    return;
+    if (!AllowNarrowContextClear) {
+      return false;
+    }
+    // Narrow a sparse vzeroupper/vzeroall only when individual/pair zero stores are strictly
+    // cheaper than the bulk clear on both standard ARM64 (movi + N/2 stp) and ZVA hosts.
+    const uint32_t OrigSlots = static_cast<uint32_t>(std::popcount(Rec.Acc.Write));
+    const uint32_t OrigCost = (OrigSlots + 1U) / 2U + 1U;
+    const uint32_t NewCost = ZeroStoresInsnCost(Remaining, AvoidGprZeroSlots);
+    if (NewCost + 1U >= OrigCost) {
+      return false;
+    }
+
+    IREmit->SetWriteCursorBefore(Rec.Node);
+    const uint32_t FirstSlot = std::countr_zero(Remaining);
+    if (std::has_single_bit(Remaining)) {
+      Ref Store = (AvoidGprZeroSlots & Remaining) ? IREmit->_StoreContextFPR(OpSize::i128Bit, EmitZero(), SlotOffset(FirstSlot)) :
+                                                    EmitSingleZeroStore(FirstSlot);
+      const Access Acc {.Write = Remaining, .Zero = Remaining};
+      RemoveStore(Rec);
+      Rec = {Store, IR->GetOp<IROp_Header>(Store), Acc};
+      return false;
+    }
+    if (Remaining == static_cast<SlotMask>(3U << FirstSlot)) {
+      Ref Zero = EmitZero();
+      Ref Store = IREmit->_StoreContextPair(OpSize::i128Bit, RegClass::FPR, Zero, Zero, SlotOffset(FirstSlot));
+      const Access Acc {.Write = Remaining, .Zero = Remaining};
+      RemoveStore(Rec);
+      Rec = {Store, IR->GetOp<IROp_Header>(Store), Acc};
+      return false;
+    }
+
+    EmitZeroStores(Remaining, AvoidGprZeroSlots);
+    RemoveStore(Rec);
+    return true;
   }
 
   // This is a pair, so one of the two is left.
   const uint32_t Slot = std::countr_zero(Remaining);
   LOGMAN_THROW_A_FMT(std::has_single_bit(Remaining), "Unexpected store");
   IREmit->SetWriteCursorBefore(Rec.Node);
-  Ref Store = EmitStore(Slot, StoredValue(Rec, Slot));
+  Ref Store = EmitStore(Slot, StoredValue(Rec, Slot), AvoidGprZeroSlots);
   const Access Acc {.Write = Remaining, .Zero = static_cast<SlotMask>(Rec.Acc.Zero & Remaining)};
   RemoveStore(Rec);
   Rec = {Store, IR->GetOp<IROp_Header>(Store), Acc};
+  return false;
+}
+
+void AVXHighPromotion::RebuildBlockRecords(uint32_t ID) {
+  auto& Block = Blocks[ID];
+  Block.FirstRecord = static_cast<uint32_t>(Records.size());
+  for (auto It = IR->at(Block.Op->Begin), End = IR->at(Block.Op->Last); It != End; ++It) {
+    auto [CodeNode, IROp] = It();
+    if (const auto Acc = Decode(IROp); Acc.Barrier || Acc.Read || Acc.Write) {
+      Records.push_back({CodeNode, IROp, Acc});
+    }
+  }
+  Block.NumRecords = static_cast<uint32_t>(Records.size()) - Block.FirstRecord;
+}
+
+void AVXHighPromotion::TryFoldZeroVectorOp(Ref OpNode, IROp_Header* IROp) {
+  if (IROp->Size != OpSize::i128Bit) {
+    return;
+  }
+
+  auto GetArg = [&](uint8_t Idx) -> Ref {
+    const OrderedNodeWrapper W = IROp->Args[Idx];
+    if (W.IsInvalid() || W.IsImmediate()) {
+      return nullptr;
+    }
+    return IR->GetNode(W);
+  };
+  auto IsVec128 = [&](Ref Node) -> bool {
+    return Node && IR->GetOp<IROp_Header>(Node)->Size == OpSize::i128Bit;
+  };
+  auto IsZeroNode = [&](Ref Node) -> bool {
+    return Node && IsZero(IR->GetOp<IROp_Header>(Node));
+  };
+
+  Ref Replacement = nullptr;
+  bool FoldToZero = false;
+
+  switch (IROp->Op) {
+  case OP_COPY: {
+    Ref A = GetArg(0);
+    if (IsZeroNode(A) && IsVec128(A)) {
+      Replacement = A;
+    }
+    break;
+  }
+  case OP_VADD:
+  case OP_VOR:
+  case OP_VXOR:
+  case OP_VUMAX: {
+    Ref A = GetArg(0);
+    Ref B = GetArg(1);
+    const bool AZero = IsZeroNode(A);
+    const bool BZero = IsZeroNode(B);
+    if (AZero && BZero) {
+      FoldToZero = true;
+    } else if (AZero && IsVec128(B)) {
+      Replacement = B;
+    } else if (BZero && IsVec128(A)) {
+      Replacement = A;
+    } else if (IROp->Op == OP_VXOR && A && A == B) {
+      FoldToZero = true;
+    }
+    break;
+  }
+  case OP_VSUB: {
+    Ref A = GetArg(0);
+    Ref B = GetArg(1);
+    if (IsZeroNode(B) && IsVec128(A)) {
+      Replacement = A;
+    } else if (A && A == B) {
+      FoldToZero = true;
+    }
+    break;
+  }
+  case OP_VAND:
+  case OP_VMUL:
+  case OP_VUMULH:
+  case OP_VSMULH:
+  case OP_VUMIN: {
+    Ref A = GetArg(0);
+    Ref B = GetArg(1);
+    if (IsZeroNode(A) || IsZeroNode(B)) {
+      FoldToZero = true;
+    }
+    break;
+  }
+  case OP_VANDN: {
+    // VAndn(Vector1, Vector2) = Vector1 & ~Vector2.
+    Ref A = GetArg(0);
+    Ref B = GetArg(1);
+    if (IsZeroNode(A) || (A && A == B)) {
+      FoldToZero = true;
+    } else if (IsZeroNode(B) && IsVec128(A)) {
+      Replacement = A;
+    }
+    break;
+  }
+  case OP_VABS:
+  case OP_VNEG:
+  case OP_VSHLI:
+  case OP_VUSHRI:
+  case OP_VSSHRI:
+  case OP_VUSHL:
+  case OP_VSSHL:
+  case OP_VUSHR:
+  case OP_VSSHR:
+  case OP_VUSHLS:
+  case OP_VUSHRS:
+  case OP_VSSHRS: {
+    if (IsZeroNode(GetArg(0))) {
+      FoldToZero = true;
+    }
+    break;
+  }
+  default: return;
+  }
+
+  if (!FoldToZero && !Replacement) {
+    return;
+  }
+
+  if (OpNode->GetUses() != 0) {
+    if (FoldToZero) {
+      // Reuse an existing 128-bit zero operand if available to avoid emitting a duplicate zero node.
+      const uint8_t NumArgs = IR::GetArgs(IROp->Op);
+      for (uint8_t i = 0; i < NumArgs; ++i) {
+        Ref Arg = GetArg(i);
+        if (IsZeroNode(Arg) && IsVec128(Arg)) {
+          Replacement = Arg;
+          break;
+        }
+      }
+      if (!Replacement) {
+        IREmit->SetWriteCursorBefore(OpNode);
+        Replacement = EmitZero();
+      }
+    }
+    IREmit->ReplaceUsesWithAfter(OpNode, Replacement, OpNode);
+  }
+
+  const uint8_t NumArgs = IR::GetArgs(IROp->Op);
+  for (uint8_t i = 0; i < NumArgs; ++i) {
+    if (Ref Arg = GetArg(i)) {
+      MaybeUnused.push_back(Arg);
+    }
+  }
+  IREmit->Remove(OpNode);
+  IROp->Op = OP_DUMMY;
 }
 
 void AVXHighPromotion::RemoveUnusedValues() {
@@ -542,21 +773,25 @@ void AVXHighPromotion::RemoveUnusedValues() {
   }
 }
 
+SlotMask AVXHighPromotion::DecodePinnedMask(uint64_t PinnedSlots) {
+  SlotMask Mask {};
+  while (PinnedSlots) {
+    const uint32_t Encoded = static_cast<uint32_t>(PinnedSlots & 0xFFU);
+    if (Encoded > 0 && Encoded <= NumSlots) {
+      Mask |= static_cast<SlotMask>(1U << (Encoded - 1));
+    }
+    PinnedSlots >>= 8;
+  }
+  return Mask;
+}
+
 SlotMask AVXHighPromotion::ComputeBlockZeroOut(uint32_t ID) const {
   const auto& Block = Blocks[ID];
   SlotMask Out = (Block.ZeroIn & Block.ZeroKeep) | Block.ZeroGen;
-  if (uint64_t Pinned = Block.Op->PinnedFPRSlots; Pinned != 0) {
+  if (const uint64_t Pinned = Block.Op->PinnedFPRSlots; Pinned != 0) {
     // Rewritten pinned blocks hold their upper-half writes in physical FPRs rather than
     // StoreContext ops, so conservatively invalidate pinned slots in ZeroOut.
-    SlotMask PinnedMask {};
-    while (Pinned) {
-      const uint32_t Encoded = static_cast<uint32_t>(Pinned & 0xFFU);
-      if (Encoded > 0 && Encoded <= NumSlots) {
-        PinnedMask |= static_cast<SlotMask>(1U << (Encoded - 1));
-      }
-      Pinned >>= 8;
-    }
-    Out &= ~PinnedMask;
+    Out &= ~DecodePinnedMask(Pinned);
   }
   return Out;
 }
@@ -640,26 +875,121 @@ void AVXHighPromotion::ComputeZeroIn() {
 }
 
 void AVXHighPromotion::RemoveRedundantZeroes() {
-  ComputeZeroIn();
+  for (uint32_t Round = 0; Round < 2; ++Round) {
+    ComputeZeroIn();
+    bool GainedNewZeroStore = false;
 
-  for (const uint32_t ID : Layout) {
-    SlotMask Zero = Blocks[ID].ZeroIn;
-    for (auto& Rec : RecordsOf(Blocks[ID])) {
-      const auto Acc = Rec.Acc;
-      if (Acc.Barrier) {
-        Zero = 0;
-      } else if (Acc.Read & Zero) {
-        IREmit->SetWriteCursorBefore(Rec.Node);
-        ReplaceLoad(Rec, EmitZero());
-      } else if (Acc.Write) {
-        DropWrites(Rec, Acc.Zero & Zero);
-        Zero = (Zero & ~Acc.Write) | Acc.Zero;
+    for (const uint32_t ID : Layout) {
+      SlotMask Zero = Blocks[ID].ZeroIn;
+      auto BlockRecords = RecordsOf(Blocks[ID]);
+      bool BlockNeedsRebuild = false;
+
+      size_t RecIdx = 0;
+      bool FoldingActive = false;
+      Ref BlockZero {};
+      uint32_t OpsSinceBlockZero = 0;
+      constexpr uint32_t MaxBlockZeroReuseWindow = 16;
+      auto OpIt = IR->at(Blocks[ID].Op->Begin);
+      const auto OpEnd = IR->at(Blocks[ID].Op->Last);
+
+      auto ProcessRecord = [&](Record& Rec) {
+        if (!Rec.Exists()) {
+          return;
+        }
+        const SlotMask OldZero = Rec.Acc.Zero;
+        if (FoldingActive) {
+          Rec.Acc = Decode(Rec.IROp);
+        }
+        const auto Acc = Rec.Acc;
+        if (Acc.Barrier) {
+          Zero = 0;
+          BlockZero = nullptr;
+          OpsSinceBlockZero = 0;
+        } else if (Acc.Read & Zero) {
+          IREmit->SetWriteCursorBefore(Rec.Node);
+          if (!FoldingActive) {
+            OpIt = IR->at(Rec.Node);
+            ++OpIt;
+            FoldingActive = true;
+          }
+          // Share a nearby still-live zero constant across consecutive zero-replaced loads
+          // (e.g. consecutive YMM stores in a join block) without extending live range across
+          // large blocks or folded-away producers.
+          if (!BlockZero || BlockZero->GetUses() == 0 || OpsSinceBlockZero > MaxBlockZeroReuseWindow) {
+            if (BlockZero && BlockZero->GetUses() == 0) {
+              MaybeUnused.push_back(BlockZero);
+            }
+            BlockZero = EmitZero();
+            OpsSinceBlockZero = 0;
+          }
+          ReplaceLoad(Rec, BlockZero);
+        } else if (Acc.Write) {
+          // Do not narrow partially-redundant ContextClear ops before RemoveDeadStores(): keeping
+          // a full ContextClear intact lets DSE delete an earlier ContextClear completely (8 stores
+          // total instead of keeping the earlier 8-store clear plus extra narrowed stores).
+          if (DropWrites(Rec, Acc.Zero & Zero, /*AllowNarrowContextClear=*/false, /*AvoidGprZeroSlots=*/AllSlots)) {
+            BlockNeedsRebuild = true;
+          }
+          if (Acc.Zero & ~OldZero) {
+            GainedNewZeroStore = true;
+          }
+          Zero = (Zero & ~Acc.Write) | Acc.Zero;
+        }
+      };
+
+      while (RecIdx < BlockRecords.size()) {
+        if (!FoldingActive) {
+          ProcessRecord(BlockRecords[RecIdx++]);
+          continue;
+        }
+
+        while (OpIt != OpEnd) {
+          auto NextIt = OpIt;
+          ++NextIt;
+          auto [OpNode, IROp] = OpIt();
+
+          while (RecIdx < BlockRecords.size() && !BlockRecords[RecIdx].Exists()) {
+            ++RecIdx;
+          }
+          if (RecIdx < BlockRecords.size() && BlockRecords[RecIdx].Node == OpNode) {
+            ProcessRecord(BlockRecords[RecIdx++]);
+            OpIt = NextIt;
+            continue;
+          }
+
+          TryFoldZeroVectorOp(OpNode, IROp);
+          if (BlockZero) {
+            ++OpsSinceBlockZero;
+          }
+          OpIt = NextIt;
+        }
+        break;
+      }
+
+      if (FoldingActive) {
+        while (OpIt != OpEnd) {
+          auto NextIt = OpIt;
+          ++NextIt;
+          auto [OpNode, IROp] = OpIt();
+          TryFoldZeroVectorOp(OpNode, IROp);
+          OpIt = NextIt;
+        }
+      }
+
+      if (BlockNeedsRebuild) {
+        RebuildBlockRecords(ID);
       }
     }
+
+    RemoveUnusedValues();
+    if (!GainedNewZeroStore) {
+      break;
+    }
+    SummarizeAll();
   }
 }
 
-void AVXHighPromotion::RemoveDeadStores() {
+void AVXHighPromotion::ComputeDeadIn() {
   for (const uint32_t ID : Layout) {
     Blocks[ID].DeadIn = AllSlots;
   }
@@ -680,9 +1010,19 @@ void AVXHighPromotion::RemoveDeadStores() {
       Block.DeadIn = In;
     }
   }
+}
+
+void AVXHighPromotion::RemoveDeadStores() {
+  ComputeDeadIn();
+
+  SlotMask AnyRead = 0;
+  for (const uint32_t ID : Layout) {
+    AnyRead |= Blocks[ID].Read;
+  }
 
   for (const uint32_t ID : Layout) {
     SlotMask Dead = Blocks[ID].DeadOut;
+    bool BlockNeedsRebuild = false;
     const auto BlockRecords = RecordsOf(Blocks[ID]);
     for (auto It = BlockRecords.rbegin(); It != BlockRecords.rend(); ++It) {
       if (!It->Exists()) {
@@ -693,11 +1033,16 @@ void AVXHighPromotion::RemoveDeadStores() {
       if (Acc.Barrier) {
         Dead = 0;
       } else if (Acc.Write) {
-        DropWrites(*It, Dead);
+        if (DropWrites(*It, Dead, /*AllowNarrowContextClear=*/true, AnyRead)) {
+          BlockNeedsRebuild = true;
+        }
         Dead |= Acc.Write;
       } else {
         Dead &= ~Acc.Read;
       }
+    }
+    if (BlockNeedsRebuild) {
+      RebuildBlockRecords(ID);
     }
   }
 }
@@ -868,8 +1213,9 @@ void AVXHighPromotion::RetargetEdge(uint32_t From, uint32_t Edge, uint32_t To) {
 // Routes every edge from outside of the region to Header through a new block that prepares the upper halves.
 void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopPins& Pins, SlotMask ZeroAtEntry) {
   const uint32_t Entry = CreateBlock(Pins);
+  const SlotMask EmitClear = static_cast<SlotMask>(Clear & ~ZeroAtEntry);
 
-  EmitZeroStores(Clear);
+  EmitZeroStores(EmitClear);
 
   ZeroAtEntry &= Pins.Slots;
 
@@ -897,8 +1243,17 @@ void AVXHighPromotion::AddLoopEntry(uint32_t Header, SlotMask Clear, const LoopP
   SuccTargets.push_back(Header);
   Blocks[Entry].NumSuccs = 1;
   Blocks[Entry].HasFallthrough = true;
-  Blocks[Entry].DeadIn = static_cast<SlotMask>((Blocks[Header].DeadIn & ~Pins.Slots) | Clear);
+  Blocks[Entry].DeadIn = static_cast<SlotMask>((Blocks[Header].DeadIn & ~Pins.Slots) | EmitClear);
   Blocks[Entry].DeadOut = Blocks[Header].DeadIn;
+  // Synthesized entry blocks only zero Clear slots and load/zero-init host pinned FPRs without
+  // writing non-zero values to context memory, so all untouched slots preserve ZeroIn.
+  Blocks[Entry].ZeroKeep = AllSlots;
+  Blocks[Entry].ZeroGen = EmitClear;
+  Blocks[Entry].HasContextClear = (EmitClear == AllSlots);
+  Blocks[Entry].IsSynthesizedEntry = true;
+  Blocks[Entry].EntryClear = EmitClear;
+  Blocks[Entry].EntryHeader = Header;
+  AnyPostPromotionDeadStoreCandidate |= (ZeroAtEntry != 0 || EmitClear != 0);
 
   auto* HeaderOp = Blocks[Header].Op;
   auto* EntryOp = Blocks[Entry].Op;
@@ -1006,6 +1361,10 @@ void AVXHighPromotion::AddRegionExits(const fextl::vector<uint32_t>& Region, con
       Blocks[NewBlock].NumSuccs = 1;
       Blocks[NewBlock].HasFallthrough = true;
       Blocks[NewBlock].DeadIn = Blocks[NewBlock].DeadOut = Blocks[Target].DeadIn;
+      Blocks[NewBlock].ZeroKeep = static_cast<SlotMask>(AllSlots & ~Live);
+      Blocks[NewBlock].ZeroGen = 0;
+      Blocks[NewBlock].IsSynthesizedExit = true;
+      Blocks[NewBlock].ExitSpillSlots = Live;
 
       Ref After = Blocks[ID].Node;
       if (!IsFallthrough) {
@@ -1040,7 +1399,8 @@ void AVXHighPromotion::AddLoopExits(const fextl::vector<uint32_t>& Loop, const L
   AddRegionExits(Loop, Pins, PinnedSlots, [Dirty](uint32_t) { return Dirty; });
 }
 
-void AVXHighPromotion::RewritePinnedRegion(const fextl::vector<uint32_t>& Region, const LoopPins& Pins, uint64_t PinnedSlots) {
+void AVXHighPromotion::RewritePinnedRegion(const fextl::vector<uint32_t>& Region, const LoopPins& Pins, uint64_t PinnedSlots,
+                                           SlotMask ExtraContextClearDrop, SlotMask AvoidGprZeroSlots) {
   std::array<uint8_t, NumSlots> PinOfSlot {};
   for (uint32_t Pin = 0; Pin < Pins.Count; ++Pin) {
     PinOfSlot[Pins.Slot[Pin]] = Pin;
@@ -1051,6 +1411,7 @@ void AVXHighPromotion::RewritePinnedRegion(const fextl::vector<uint32_t>& Region
     Block.Op->NumPinnedFPRs = Pins.Count;
     Block.Op->PinnedFPRSlots = PinnedSlots;
 
+    bool BlockNeedsRebuild = false;
     for (auto& Rec : RecordsOf(Block)) {
       if (!Rec.Exists()) {
         continue;
@@ -1063,14 +1424,21 @@ void AVXHighPromotion::RewritePinnedRegion(const fextl::vector<uint32_t>& Region
         const bool HasVectorValue = Rec.IROp->Op != OP_CONTEXTCLEAR && Rec.IROp->Size == OpSize::i128Bit;
         ForEachSlot(Rec.Acc.Write & Pins.Slots,
                     [&](uint32_t Slot) { EmitStoreToPin(PinOfSlot[Slot], HasVectorValue ? StoredValue(Rec, Slot) : EmitZero()); });
-        DropWrites(Rec, Pins.Slots);
+        const SlotMask DropMask = static_cast<SlotMask>(Pins.Slots | (Rec.IROp->Op == OP_CONTEXTCLEAR ? ExtraContextClearDrop : SlotMask {}));
+        if (DropWrites(Rec, DropMask, /*AllowNarrowContextClear=*/ExtraContextClearDrop != 0, AvoidGprZeroSlots)) {
+          BlockNeedsRebuild = true;
+        }
       }
+    }
+    if (BlockNeedsRebuild) {
+      RebuildBlockRecords(ID);
     }
   }
 }
 
-fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32_t>& Loop) {
+fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32_t>& Loop, const fextl::vector<uint8_t>& InAnyLoop) {
   SlotMask Write {}, NonZeroWrite {}, Direct {};
+  bool HasContextClear = false;
   for (const uint32_t ID : Loop) {
     if (Blocks[ID].Op->NumPinnedFPRs != 0 || Blocks[ID].Op->PinnedFPRSlots != 0) {
       return {};
@@ -1078,9 +1446,10 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
     Write |= Blocks[ID].Write;
     NonZeroWrite |= Blocks[ID].NonZeroWrite;
     Direct |= Blocks[ID].Direct;
+    HasContextClear |= Blocks[ID].HasContextClear;
   }
 
-  if (!Direct) {
+  if (!Direct && !HasContextClear) {
     return {};
   }
 
@@ -1127,19 +1496,20 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
     HeaderZeroAtEntry.push_back(ComputeZeroAtRegionEntry(Header));
   }
 
-  // Upper halves which only ever become zero, and whose previous value nothing in or after the loop needs.
-  const SlotMask Clear = Direct & Write & ~NonZeroWrite & DeadAtEntry;
-  if (Clear) {
+  // Upper halves which only ever become zero via direct accesses, and whose previous value nothing
+  // in or after the loop needs.
+  const SlotMask DirectClear = Direct & Write & ~NonZeroWrite & DeadAtEntry;
+  if (DirectClear) {
     for (const uint32_t ID : Loop) {
       for (auto& Rec : RecordsOf(Blocks[ID])) {
         if (!Rec.Exists()) {
           continue;
         }
-        if (Rec.Acc.Read & Clear) {
+        if (Rec.Acc.Read & DirectClear) {
           IREmit->SetWriteCursorBefore(Rec.Node);
           ReplaceLoad(Rec, EmitZero());
         } else if (Rec.IROp->Op != OP_CONTEXTCLEAR) {
-          DropWrites(Rec, Clear);
+          DropWrites(Rec, DirectClear);
         }
       }
       Summarize(Blocks[ID]);
@@ -1147,16 +1517,62 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
     RemoveUnusedValues();
   }
 
+  // Detect whether this loop is a bounded unrolled epilogue following an earlier loop with the
+  // same guest header offset (e.g. LoopUnrollPass Unrolled -> Epilogue). Matching the predecessor
+  // loop's pinned set unlocks zero-spill/zero-reload direct handoffs, while pruning write-only
+  // candidates not pinned in the predecessor avoids wasting entry load + exit spill on <= K-1 iters.
+  bool IsUnrolledEpilogue = false;
+  SlotMask PredLoopPinnedMask {};
+  if (Headers.size() == 1 && Blocks[Headers[0]].Op->GuestEntryOffset != 0) {
+    const uint32_t Header = Headers[0];
+    const uint32_t HeaderOff = Blocks[Header].Op->GuestEntryOffset;
+    auto CheckPredLoop = [&](uint32_t PredID) {
+      if (PredID < InAnyLoop.size() && InAnyLoop[PredID] && Blocks[PredID].Op->GuestEntryOffset == HeaderOff) {
+        IsUnrolledEpilogue = true;
+        if (Blocks[PredID].Op->PinnedFPRSlots != 0) {
+          PredLoopPinnedMask = DecodePinnedMask(Blocks[PredID].Op->PinnedFPRSlots);
+        }
+      }
+    };
+    for (uint32_t ID = 0; ID < Blocks.size(); ++ID) {
+      if (!Blocks[ID].Node || InLoop(ID)) {
+        continue;
+      }
+      for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+        if (Succ == Header) {
+          if (Blocks[ID].IsSynthesizedExit) {
+            for (uint32_t P = 0; P < Blocks.size(); ++P) {
+              if (!Blocks[P].Node || InLoop(P) || Blocks[P].IsSynthesizedExit) {
+                continue;
+              }
+              for (const uint32_t PSucc : SuccsOf(Blocks[P])) {
+                if (PSucc == ID) {
+                  CheckPredLoop(P);
+                  break;
+                }
+              }
+            }
+          } else {
+            CheckPredLoop(ID);
+          }
+          break;
+        }
+      }
+    }
+  }
+
   // Pick what gets a register.
-  const SlotMask CandidateMask = Direct & ~Clear;
+  const SlotMask CandidateMask = Direct & ~DirectClear;
   struct Candidate {
     uint32_t Weight;
     uint8_t Slot;
   };
   std::array<Candidate, NumSlots> Candidates {};
   uint32_t NumCandidates {};
+  SlotMask EffectiveCandidateMask {};
   ForEachSlot(CandidateMask, [&](uint32_t Slot) {
     // A value that goes around the loop matters most, it makes each iteration wait for a store and load of the previous one.
+    // Prioritize read-only upper halves over write-only ones because loads lie on the critical dependency path.
     const SlotMask Bit = 1U << Slot;
     bool Reads {}, Writes {};
     uint32_t Weight {};
@@ -1164,8 +1580,12 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
       const auto& Block = Blocks[ID];
       Reads |= (Block.Read & Bit) != 0;
       Writes |= (Block.NonZeroWrite & Bit) != 0;
-      Weight += ((Block.Read & Bit) ? 2 : 0) + ((Block.NonZeroWrite & Bit) ? 2 : (Block.Write & Bit) ? 1 : 0);
+      Weight += ((Block.Read & Bit) ? 3 : 0) + ((Block.NonZeroWrite & Bit) ? 2 : (Block.Write & Bit) ? 1 : 0);
     }
+    if (IsUnrolledEpilogue && !Reads && Writes && !(PredLoopPinnedMask & Bit)) {
+      return;
+    }
+    EffectiveCandidateMask |= Bit;
     Candidates[NumCandidates++] = {Weight * (Reads && Writes ? 2 : 1), static_cast<uint8_t>(Slot)};
   });
 
@@ -1184,12 +1604,21 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
   };
 
   // One register of slack, since the pressure doesn't account for the copies the allocator inserts.
-  const uint32_t Reserved = std::max(NumCandidates ? MaxPressure(Loop, CandidateMask) + 1 : 0, MinUnpinnedFPRs);
+  const uint32_t Reserved = std::max(NumCandidates ? MaxPressure(Loop, EffectiveCandidateMask) + 1 : 0, MinUnpinnedFPRs);
   const uint32_t Budget = std::min<uint32_t>(Reserved < MinDynamicFPRs ? MinDynamicFPRs - Reserved : 0, MaxPinnedFPRs);
 
   fextl::vector<uint32_t> Inner;
   LoopPins Pins {};
-  if (NumCandidates <= Budget) {
+  if (IsUnrolledEpilogue && PredLoopPinnedMask != 0 && (PredLoopPinnedMask & EffectiveCandidateMask) == PredLoopPinnedMask) {
+    const uint32_t PredCount = static_cast<uint32_t>(std::popcount(PredLoopPinnedMask));
+    if (PredCount <= MaxPinnedFPRs && FitsWithoutSpill(PredLoopPinnedMask, PredCount)) {
+      ForEachSlot(PredLoopPinnedMask, [&](uint32_t Slot) { Pins.Slot[Pins.Count++] = static_cast<uint8_t>(Slot); });
+      Pins.Slots = PredLoopPinnedMask;
+    }
+  }
+  if (Pins.Count != 0) {
+    // Matched the predecessor unrolled loop's exact pinned set for direct handoff.
+  } else if (NumCandidates <= Budget) {
     Pins.Count = NumCandidates;
     for (uint32_t i = 0; i < Pins.Count; ++i) {
       Pins.Slot[i] = Candidates[i].Slot;
@@ -1210,7 +1639,7 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
         InnerDirectMask |= Blocks[ID].Direct;
       }
     }
-    InnerDirectMask &= CandidateMask;
+    InnerDirectMask &= EffectiveCandidateMask;
 
     if (InnerDirectMask != 0) {
       // Nested loop: if every inner-loop direct slot fits spill-free across the whole outer loop,
@@ -1263,6 +1692,50 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
     std::sort(Pins.Slot.begin(), Pins.Slot.begin() + Pins.Count);
   }
 
+  SlotMask Clear = DirectClear;
+  SlotMask AnyRead {};
+  bool HoistContextClear = false;
+  if (HasContextClear || Pins.Count) {
+    for (const uint32_t ID : Layout) {
+      AnyRead |= Blocks[ID].Read;
+    }
+  }
+  if (HasContextClear && Headers.size() == 1 && Inner.empty()) {
+    // Hoist loop-invariant ContextClear slots (written only to zero and dead on loop entry) once
+    // into the entry block whenever dropping Clear | Pins.Slots eliminates or strictly narrows an
+    // in-loop ContextClear (e.g. inlined leaf AVX2 helpers ending in vzeroupper inside hot loops).
+    const SlotMask ClearOnly = static_cast<SlotMask>(Write & ~NonZeroWrite & DeadAtEntry);
+    if (ClearOnly | Pins.Slots) {
+      SlotMask WorthHoisting {};
+      for (const uint32_t ID : Loop) {
+        if (!Blocks[ID].HasContextClear) {
+          continue;
+        }
+        for (const auto& Rec : RecordsOf(Blocks[ID])) {
+          if (!Rec.Exists() || Rec.IROp->Op != OP_CONTEXTCLEAR) {
+            continue;
+          }
+          const SlotMask Drop = static_cast<SlotMask>(Rec.Acc.Write & (ClearOnly | Pins.Slots));
+          if (!Drop) {
+            continue;
+          }
+          const SlotMask Remaining = static_cast<SlotMask>(Rec.Acc.Write & ~Drop);
+          const uint32_t OrigSlots = static_cast<uint32_t>(std::popcount(Rec.Acc.Write));
+          const uint32_t OrigCost = (OrigSlots + 1U) / 2U + 1U;
+          const bool NeedsVecZero = Remaining != 0 && (((Remaining & (Remaining >> 1)) != 0) || ((Remaining & AnyRead) != 0));
+          const bool PressureOK = !NeedsVecZero || Pins.Count == 0 || (MaxPressure(Loop, Pins.Slots) + 2 + Pins.Count <= MinDynamicFPRs);
+          if (PressureOK && (!Remaining || ZeroStoresInsnCost(Remaining, AnyRead) + 1U < OrigCost)) {
+            WorthHoisting |= static_cast<SlotMask>(Rec.Acc.Write & ClearOnly);
+          }
+        }
+      }
+      if (WorthHoisting) {
+        Clear |= WorthHoisting;
+        HoistContextClear = true;
+      }
+    }
+  }
+
   if (!Clear && !Pins.Count) {
     return Inner;
   }
@@ -1273,11 +1746,37 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
   }
 
   if (Pins.Count) {
-    RewritePinnedRegion(Loop, Pins, PinnedSlots);
+    RewritePinnedRegion(Loop, Pins, PinnedSlots, HoistContextClear ? Clear : SlotMask {}, AnyRead);
+    const SlotMask Dirty = static_cast<SlotMask>(Write & Pins.Slots);
+    for (const uint32_t Header : Headers) {
+      Blocks[Header].RegionDirtySlots = Dirty;
+    }
+  }
+
+  if (HoistContextClear) {
+    for (const uint32_t ID : Loop) {
+      if (!Blocks[ID].HasContextClear) {
+        continue;
+      }
+      bool BlockNeedsRebuild = false;
+      for (auto& Rec : RecordsOf(Blocks[ID])) {
+        if (!Rec.Exists() || Rec.IROp->Op != OP_CONTEXTCLEAR) {
+          continue;
+        }
+        if (DropWrites(Rec, Clear, /*AllowNarrowContextClear=*/true, AnyRead)) {
+          BlockNeedsRebuild = true;
+        }
+      }
+      if (BlockNeedsRebuild) {
+        RebuildBlockRecords(ID);
+      }
+    }
   }
 
   for (size_t i = 0; i < Headers.size(); ++i) {
-    AddLoopEntry(Headers[i], Clear, Pins, HeaderZeroAtEntry[i]);
+    if (Pins.Count || (Clear & ~HeaderZeroAtEntry[i])) {
+      AddLoopEntry(Headers[i], Clear, Pins, HeaderZeroAtEntry[i]);
+    }
   }
   if (Pins.Count) {
     AddLoopExits(Loop, Pins, PinnedSlots, Write & Pins.Slots);
@@ -2167,6 +2666,364 @@ void AVXHighPromotion::PromoteAcyclicRegions(const fextl::vector<uint8_t>& InAny
   }
 }
 
+void AVXHighPromotion::EliminateMatchingLoopHandoffs() {
+  const OrderedNodeWrapper FirstBlockWrap = IR->GetHeader()->Blocks;
+  const uint32_t NumBlocks = static_cast<uint32_t>(Blocks.size());
+
+  // Compute exact incoming edge counts from CFG successors and ExitFunction CallReturnBlock
+  // references (SetJumpTarget does not maintain OP_CODEBLOCK::NumUses).
+  fextl::vector<uint32_t> PredCount(NumBlocks, 0);
+  fextl::vector<uint8_t> IsCallReturn(NumBlocks, 0);
+  for (uint32_t ID = 0; ID < NumBlocks; ++ID) {
+    const auto& Block = Blocks[ID];
+    if (!Block.Node) {
+      continue;
+    }
+    for (const uint32_t Succ : SuccsOf(Block)) {
+      if (Succ < NumBlocks) {
+        ++PredCount[Succ];
+      }
+    }
+    if (Block.Terminator) {
+      const auto* TermOp = IR->GetOp<IROp_Header>(Block.Terminator);
+      if (TermOp->Op == OP_EXITFUNCTION) {
+        const auto RetBlock = TermOp->C<IROp_ExitFunction>()->CallReturnBlock;
+        if (!RetBlock.IsInvalid()) {
+          const uint32_t RetID = IR->GetOp<IROp_CodeBlock>(RetBlock)->ID;
+          if (RetID < NumBlocks) {
+            IsCallReturn[RetID] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  fextl::vector<uint32_t> CandidateDead;
+  bool AnyRetargeted = false;
+
+  for (uint32_t Src = 0; Src < NumBlocks; ++Src) {
+    auto& SrcBlock = Blocks[Src];
+    if (!SrcBlock.Node || SrcBlock.IsSynthesizedExit || SrcBlock.IsSynthesizedEntry || SrcBlock.Op->NumPinnedFPRs == 0 ||
+        SrcBlock.Op->PinnedFPRSlots == 0) {
+      continue;
+    }
+
+    const uint8_t SrcCount = SrcBlock.Op->NumPinnedFPRs;
+    const uint64_t SrcSlots = SrcBlock.Op->PinnedFPRSlots;
+
+    for (uint32_t Edge = 0; Edge < SrcBlock.NumSuccs; ++Edge) {
+      const uint32_t Target = SuccTargets[SrcBlock.SuccBegin + Edge];
+      if (Target >= NumBlocks || !Blocks[Target].Node) {
+        continue;
+      }
+
+      uint32_t ExitSpill = NoBlock;
+      uint32_t EntryB = NoBlock;
+      SlotMask SpillMask = 0;
+
+      if (Blocks[Target].IsSynthesizedExit && Blocks[Target].NumSuccs == 1) {
+        ExitSpill = Target;
+        SpillMask = Blocks[ExitSpill].ExitSpillSlots;
+        const uint32_t Next = SuccTargets[Blocks[ExitSpill].SuccBegin];
+        if (Next < NumBlocks && Blocks[Next].Node && Blocks[Next].IsSynthesizedEntry) {
+          EntryB = Next;
+        }
+      } else if (Blocks[Target].IsSynthesizedEntry) {
+        EntryB = Target;
+      }
+
+      if (EntryB == NoBlock) {
+        continue;
+      }
+
+      const auto& EntryBlock = Blocks[EntryB];
+      const uint32_t HeaderB = EntryBlock.EntryHeader;
+      if (HeaderB == NoBlock || HeaderB >= NumBlocks || !Blocks[HeaderB].Node) {
+        continue;
+      }
+      if (EntryBlock.EntryClear != 0 || EntryBlock.Op->EntryPoint || FirstBlockWrap == IREmit->WrapNode(EntryBlock.Node)) {
+        continue;
+      }
+      if (Blocks[HeaderB].Op->NumPinnedFPRs != SrcCount || Blocks[HeaderB].Op->PinnedFPRSlots != SrcSlots) {
+        continue;
+      }
+      // Every slot that Src would have spilled must also be spilled by HeaderB's region exits.
+      if ((SpillMask & ~Blocks[HeaderB].RegionDirtySlots) != 0) {
+        continue;
+      }
+
+      // Skip zero-spill handoffs when EntryB would still survive (multiple predecessors) and
+      // bypassing it would add a static branch without eliminating any static spill stores.
+      if (ExitSpill == NoBlock && (PredCount[EntryB] > 1 || IsCallReturn[EntryB])) {
+        continue;
+      }
+
+      RetargetEdge(Src, Edge, HeaderB);
+      --PredCount[Target];
+      ++PredCount[HeaderB];
+      AnyRetargeted = true;
+      AnyPostPromotionDeadStoreCandidate = true;
+
+      if (ExitSpill != NoBlock) {
+        CandidateDead.push_back(ExitSpill);
+      }
+      CandidateDead.push_back(EntryB);
+    }
+  }
+
+  if (!AnyRetargeted) {
+    return;
+  }
+
+  // Unlink dead ExitSpill blocks first (decrementing EntryB's PredCount), then dead EntryB blocks.
+  for (uint32_t PassIdx = 0; PassIdx < 2; ++PassIdx) {
+    for (const uint32_t ID : CandidateDead) {
+      if (ID >= NumBlocks || !Blocks[ID].Node) {
+        continue;
+      }
+      if (PredCount[ID] != 0 || IsCallReturn[ID] || Blocks[ID].Op->EntryPoint || FirstBlockWrap == IREmit->WrapNode(Blocks[ID].Node)) {
+        continue;
+      }
+      for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+        if (Succ < NumBlocks && PredCount[Succ] > 0) {
+          --PredCount[Succ];
+        }
+      }
+      // UnlinkDeadCodeBlock asserts NumUses == 2 (BeginBlock/EndBlock); SetJumpTarget does not
+      // maintain OP_CODEBLOCK::NumUses, and PredCount == 0 && !IsCallReturn proves zero external uses.
+      Blocks[ID].Node->NumUses = 2;
+      IREmit->UnlinkDeadCodeBlock(Blocks[ID].Node);
+      Blocks[ID].Node = nullptr;
+      Blocks[ID].Op = nullptr;
+      Blocks[ID].NumSuccs = 0;
+      AnyBlocksUnlinked = true;
+    }
+  }
+
+  // Recompute ZeroIn now that backedge/exit-spill edges into surviving Entry blocks have been
+  // removed, upgrading newly proven zero LoadContextFPRs in Entry blocks to EmitZero().
+  ZeroInValid = false;
+  ComputeZeroIn();
+  bool UpgradedEntryLoad = false;
+  for (uint32_t ID = 0; ID < NumBlocks; ++ID) {
+    const auto& Block = Blocks[ID];
+    if (!Block.Node || !Block.IsSynthesizedEntry || !Block.ZeroIn) {
+      continue;
+    }
+    auto It = IR->at(Block.Op->Begin);
+    const auto End = IR->at(Block.Op->Last);
+    while (It != End) {
+      auto NextIt = It;
+      ++NextIt;
+      auto [OpNode, IROp] = It();
+      if (IROp->Op == OP_LOADCONTEXT && IROp->Size == OpSize::i128Bit) {
+        const Access Acc = Decode(IROp);
+        if (Acc.Read & Block.ZeroIn) {
+          IREmit->SetWriteCursorBefore(OpNode);
+          Ref Zero = EmitZero();
+          if (OpNode->GetUses() != 0) {
+            IREmit->ReplaceUsesWithAfter(OpNode, Zero, OpNode);
+          }
+          IREmit->Remove(OpNode);
+          UpgradedEntryLoad = true;
+        }
+      }
+      It = NextIt;
+    }
+  }
+  if (UpgradedEntryLoad) {
+    RemoveUnusedValues();
+    AnyPostPromotionDeadStoreCandidate = true;
+  }
+}
+
+void AVXHighPromotion::RemovePostPromotionDeadStores() {
+  if (AnyBlocksUnlinked) {
+    IREmit->CompactCodeBlockIDs();
+    AnyBlocksUnlinked = false;
+  }
+  if (!AnyPostPromotionDeadStoreCandidate) {
+    return;
+  }
+
+  auto View = IREmit->ViewIR();
+  IR = &View;
+  const auto* Header = IR->GetHeader();
+  if (Header->BlockCount == 0) {
+    return;
+  }
+
+  Blocks.clear();
+  Blocks.resize(Header->BlockCount);
+  Layout.clear();
+  SuccTargets.clear();
+  Records.clear();
+
+  fextl::vector<uint32_t> BlockOrder(Header->BlockCount, 0);
+  uint32_t Order = 0;
+  for (auto [Node, BlockHeader] : IR->GetBlocks()) {
+    AddBlock(Node);
+    const uint32_t ID = BlockHeader->C<IROp_CodeBlock>()->ID;
+    Layout.push_back(ID);
+    BlockOrder[ID] = Order++;
+  }
+
+  // Conservatively treat any back-edge target as reading all unpinned context state at entry,
+  // matching SuspendAnalysis/StartsWithInterruptCheck so interrupt checks stay exact.
+  fextl::vector<SlotMask> BackEdgeLiveMask(Header->BlockCount, 0);
+  for (const uint32_t ID : Layout) {
+    for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+      if (BlockOrder[Succ] <= BlockOrder[ID]) {
+        BackEdgeLiveMask[Succ] = static_cast<SlotMask>(AllSlots & ~DecodePinnedMask(Blocks[Succ].Op->PinnedFPRSlots));
+      }
+    }
+  }
+
+  SummarizeAll();
+
+  for (const uint32_t ID : Layout) {
+    Blocks[ID].DeadIn = static_cast<SlotMask>(AllSlots & ~BackEdgeLiveMask[ID]);
+  }
+
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (auto It = Layout.rbegin(); It != Layout.rend(); ++It) {
+      const uint32_t ID = *It;
+      auto& Block = Blocks[ID];
+      SlotMask Out = Block.NumSuccs == 0 ? 0 : AllSlots;
+      for (const uint32_t Succ : SuccsOf(Block)) {
+        Out &= Blocks[Succ].DeadIn;
+      }
+
+      const SlotMask In = static_cast<SlotMask>(((Out & Block.DeadKeep) | Block.DeadGen) & ~BackEdgeLiveMask[ID]);
+      Changed |= In != Block.DeadIn;
+      Block.DeadOut = Out;
+      Block.DeadIn = In;
+    }
+  }
+
+  SlotMask AnyRead = 0;
+  for (const uint32_t ID : Layout) {
+    AnyRead |= Blocks[ID].Read;
+  }
+
+  bool AnyRemoved = false;
+  for (const uint32_t ID : Layout) {
+    const auto& Block = Blocks[ID];
+    // Only touch unpinned, non-synthesized blocks so promoted/entry/exit blocks stay untouched.
+    if (Block.Op->NumPinnedFPRs != 0 || Block.Op->PinnedFPRSlots != 0) {
+      continue;
+    }
+
+    SlotMask Dead = Block.DeadOut;
+    bool BlockNeedsRebuild = false;
+    const auto BlockRecords = RecordsOf(Block);
+    for (auto It = BlockRecords.rbegin(); It != BlockRecords.rend(); ++It) {
+      if (!It->Exists()) {
+        continue;
+      }
+
+      const auto Acc = It->Acc;
+      if (Acc.Barrier) {
+        Dead = 0;
+      } else if (Acc.Write) {
+        if (Acc.Write & Dead) {
+          Ref OldNode = It->Node;
+          if (DropWrites(*It, Dead, /*AllowNarrowContextClear=*/true, AnyRead)) {
+            BlockNeedsRebuild = true;
+            AnyRemoved = true;
+          } else if (!It->Exists() || It->Node != OldNode) {
+            AnyRemoved = true;
+          }
+        }
+        Dead |= Acc.Write;
+      } else {
+        Dead &= ~Acc.Read;
+      }
+    }
+    if (BlockNeedsRebuild) {
+      RebuildBlockRecords(ID);
+    }
+  }
+
+  if (AnyRemoved) {
+    RemoveUnusedValues();
+  }
+}
+
+void AVXHighPromotion::NarrowRedundantContextClears() {
+  bool AnyCandidate = false;
+  SlotMask AnyRead = 0;
+  for (const uint32_t ID : Layout) {
+    const auto& Block = Blocks[ID];
+    AnyRead |= Block.Read;
+    if (Block.HasContextClear || (Block.Write & ~Block.NonZeroWrite)) {
+      AnyCandidate = true;
+    }
+  }
+  if (!AnyCandidate) {
+    return;
+  }
+
+  ComputeZeroIn();
+
+  bool AnyChanged = false;
+  for (const uint32_t ID : Layout) {
+    const auto& Block = Blocks[ID];
+    if (!Block.HasContextClear && !(Block.Write & ~Block.NonZeroWrite)) {
+      continue;
+    }
+
+    SlotMask Zero = Block.ZeroIn;
+    bool BlockNeedsRebuild = false;
+    for (auto& Rec : RecordsOf(Block)) {
+      if (!Rec.Exists()) {
+        continue;
+      }
+
+      const auto Acc = Rec.Acc;
+      if (Acc.Barrier) {
+        Zero = 0;
+      } else if (Acc.Write) {
+        if (Rec.IROp->Op == OP_CONTEXTCLEAR) {
+          const SlotMask Drop = Acc.Zero & Zero;
+          if (Drop) {
+            Ref OldNode = Rec.Node;
+            if (DropWrites(Rec, Drop, /*AllowNarrowContextClear=*/true, AnyRead)) {
+              BlockNeedsRebuild = true;
+              AnyChanged = true;
+            } else if (!Rec.Exists() || Rec.Node != OldNode) {
+              AnyChanged = true;
+            }
+          }
+        } else if (Rec.IROp->Op == OP_STORECONTEXT && Acc.Zero == Acc.Write && std::has_single_bit(Acc.Write) && !(AnyRead & Acc.Write)) {
+          // Lower standalone zero StoreContextFPR to stp xzr, xzr only when no surviving LoadContext
+          // in this multiblock reads the slot (avoiding 64-bit stp xzr, xzr -> 128-bit ldr q STLF stalls).
+          const uint32_t Slot = std::countr_zero(Acc.Write);
+          IREmit->SetWriteCursorBefore(Rec.Node);
+          Ref Store = EmitSingleZeroStore(Slot);
+          const Access NewAcc {.Write = Acc.Write, .Zero = Acc.Zero};
+          RemoveStore(Rec);
+          Rec = {Store, IR->GetOp<IROp_Header>(Store), NewAcc};
+          AnyChanged = true;
+        }
+        Zero = (Zero & ~Acc.Write) | Acc.Zero;
+      }
+    }
+
+    if (BlockNeedsRebuild) {
+      RebuildBlockRecords(ID);
+    }
+  }
+
+  if (AnyChanged) {
+    RemoveUnusedValues();
+    SummarizeAll();
+    ComputeDeadIn();
+    ZeroInValid = false;
+  }
+}
+
 void AVXHighPromotion::Run(IREmitter* IREmit_) {
   auto View = IREmit_->ViewIR();
   const auto* Header = View.GetHeader();
@@ -2188,6 +3045,8 @@ void AVXHighPromotion::Run(IREmitter* IREmit_) {
   Records.clear();
   LastScope = LastLoop = 0;
   ZeroInValid = false;
+  AnyBlocksUnlinked = false;
+  AnyPostPromotionDeadStoreCandidate = false;
 
   bool AnyEdge = false;
   for (auto [Node, BlockHeader] : IR->GetBlocks()) {
@@ -2207,6 +3066,7 @@ void AVXHighPromotion::Run(IREmitter* IREmit_) {
   RemoveUnusedValues();
   SummarizeAll();
   ZeroInValid = false;
+  NarrowRedundantContextClears();
 
   const uint32_t InitialBlockCount = Blocks.size();
   fextl::vector<uint8_t> InAnyLoop(InitialBlockCount, 0);
@@ -2237,8 +3097,10 @@ void AVXHighPromotion::Run(IREmitter* IREmit_) {
         }
       }
     }
-    for (const auto& Loop : Loops) {
-      if (auto Inner = PromoteLoop(Loop); !Inner.empty()) {
+    // Tarjan's SCC emits loops in reverse topological order; process in topological order so
+    // earlier loops (e.g. an unrolled main loop) are promoted before downstream loops/epilogues.
+    for (auto It = Loops.rbegin(); It != Loops.rend(); ++It) {
+      if (auto Inner = PromoteLoop(*It, InAnyLoop); !Inner.empty()) {
         Scopes.emplace_back(std::move(Inner));
       }
     }
@@ -2247,6 +3109,9 @@ void AVXHighPromotion::Run(IREmitter* IREmit_) {
   if (!IsQuick()) {
     PromoteAcyclicRegions(InAnyLoop, InitialBlockCount);
   }
+
+  EliminateMatchingLoopHandoffs();
+  RemovePostPromotionDeadStores();
 }
 
 fextl::unique_ptr<Pass> CreateAVXHighPromotionPass(bool Is64BitMode) {

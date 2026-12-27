@@ -660,6 +660,9 @@ namespace {
   struct NodeOrigin {
     NodeOriginKind Kind = NodeOriginKind::Unknown;
     uint8_t Reg = 0;
+    OpSize ForwardSize = OpSize::iInvalid;
+    uint32_t WriteGen = 0;
+    OrderedNodeWrapper ForwardVal {};
   };
 
   struct FoldedIVInfo {
@@ -695,10 +698,11 @@ namespace {
     uint64_t BoundConst = 0;
     uint8_t BoundReg = 0;
 
-    // Precomputed constant-bound limit for relational checks (valid when BoundIsConst && RelCond != NEQ).
+    // Precomputed constant-bound limit for relational and non-zero NEQ checks.
     uint64_t ConstLimit = 0;
     uint64_t ConstLimitNeg = 0;
     bool UseAddNZCVForNegLimit = false;
+    bool UseConstNEQLimit = false;
 
     // Fault-free unrolled linear IV folding / parallel fan-out metadata.
     bool AnyFoldedIV = false;
@@ -716,7 +720,9 @@ namespace {
 
   private:
     bool AnalyzeLoop(const IRListView& CurrentIR, Ref LoopBlockNode, const IROp_CodeBlock* BlockOp, LoopCandidate& Out);
+    void EnsureBlockCFG(const IRListView& CurrentIR);
     bool ComputeConstantRelationalLimit(LoopCandidate& Cand, uint32_t UnrollFactor) const;
+    bool ComputeConstantNEQLimit(LoopCandidate& Cand, uint32_t UnrollFactor) const;
     void TransformLoop(IREmitter* IREmit, const LoopCandidate& Cand);
     void EmitRangeCheck(IREmitter* IREmit, const LoopCandidate& Cand, bool IsGuard, Ref UnrolledNode, Ref EpilogueNode) const;
     void EmitSubNZCVConst(IREmitter* IREmit, OpSize Width, Ref LHS, uint64_t ConstVal) const;
@@ -735,10 +741,99 @@ namespace {
     fextl::vector<Ref> Remap;
     fextl::vector<uint32_t> RemapGen;
     fextl::vector<Ref> ExternalPreds;
+    fextl::vector<uint32_t> BlockPredCount;
+    fextl::vector<uint32_t> BlockOrderIndex;
+    bool BlockCFGBuilt = false;
     uint32_t CurrentOriginGen = 0;
     uint32_t CurrentNeededGen = 0;
     uint32_t CurrentRemapGen = 0;
   };
+
+  void LoopUnrollPass::EnsureBlockCFG(const IRListView& CurrentIR) {
+    if (BlockCFGBuilt) {
+      return;
+    }
+    const uint32_t BlockCount = CurrentIR.GetHeader()->BlockCount;
+    BlockPredCount.assign(BlockCount, 0);
+    BlockOrderIndex.assign(BlockCount, 0);
+
+    auto CountTarget = [&](OrderedNodeWrapper Target) {
+      if (Target.IsInvalid()) {
+        return;
+      }
+      const uint32_t ID = CurrentIR.GetOp<IROp_CodeBlock>(Target)->ID;
+      if (ID < BlockCount) {
+        ++BlockPredCount[ID];
+      }
+    };
+
+    uint32_t Order = 0;
+    for (auto [BNode, BHeader] : CurrentIR.GetBlocks()) {
+      const auto* BOp = BHeader->C<IROp_CodeBlock>();
+      if (BOp->ID < BlockCount) {
+        BlockOrderIndex[BOp->ID] = Order++;
+      }
+      if (BOp->Last == BOp->Begin) {
+        continue;
+      }
+      auto BLast = CurrentIR.at(BOp->Last);
+      --BLast;
+      const auto* TermHdr = BLast().Header;
+      if (TermHdr->Op == OP_JUMP) {
+        CountTarget(TermHdr->C<IROp_Jump>()->TargetBlock);
+      } else if (TermHdr->Op == OP_CONDJUMP) {
+        const auto* CJ = TermHdr->C<IROp_CondJump>();
+        CountTarget(CJ->TrueBlock);
+        CountTarget(CJ->FalseBlock);
+      } else if (TermHdr->Op == OP_SWITCHJUMP) {
+        const auto* SwitchOp = TermHdr->C<IROp_SwitchJump>();
+        for (const auto Target : CurrentIR.GetSwitchJumpTargets(SwitchOp)) {
+          CountTarget(Target);
+        }
+        CountTarget(SwitchOp->FallbackBlock);
+      }
+    }
+    BlockCFGBuilt = true;
+  }
+
+  bool LoopUnrollPass::ComputeConstantNEQLimit(LoopCandidate& Cand, uint32_t UnrollFactor) const {
+    const uint64_t StepN = Cand.Step * static_cast<uint64_t>(Cand.IsPreUpdateCmp ? (UnrollFactor - 1U) : UnrollFactor);
+    const bool Is32 = Cand.Width == OpSize::i32Bit;
+    const uint64_t BoundU = MaskToWidth(Cand.BoundConst, Cand.Width);
+    const uint64_t MaxU = Is32 ? std::numeric_limits<uint32_t>::max() : std::numeric_limits<uint64_t>::max();
+
+    Cand.ConstLimit = 0;
+    Cand.ConstLimitNeg = 0;
+    Cand.UseAddNZCVForNegLimit = false;
+    Cand.UseConstNEQLimit = false;
+
+    if (BoundU == 0) {
+      return false;
+    }
+
+    uint64_t Limit = 0;
+    if (Cand.IsCountUp) {
+      if (BoundU <= StepN) {
+        return false;
+      }
+      Limit = BoundU - StepN;
+    } else {
+      if (MaxU - BoundU <= StepN) {
+        return false;
+      }
+      Limit = BoundU + StepN;
+    }
+
+    // 0 < Limit < 2^W guarantees both cmp(IV, Limit) and cmn(IV, 2^W - Limit) produce identical C/Z flags.
+    Cand.ConstLimit = Limit;
+    Cand.UseConstNEQLimit = true;
+    const uint64_t NegLimit = MaskToWidth(0ULL - Limit, Cand.Width);
+    if (!ARMEmitter::IsImmAddSub(Limit) && NegLimit != 0 && ARMEmitter::IsImmAddSub(NegLimit)) {
+      Cand.UseAddNZCVForNegLimit = true;
+      Cand.ConstLimitNeg = NegLimit;
+    }
+    return true;
+  }
 
   bool LoopUnrollPass::ComputeConstantRelationalLimit(LoopCandidate& Cand, uint32_t UnrollFactor) const {
     const uint64_t StepN = Cand.Step * static_cast<uint64_t>(Cand.IsPreUpdateCmp ? (UnrollFactor - 1U) : UnrollFactor);
@@ -860,12 +955,16 @@ namespace {
 
     std::array<uint32_t, NumGuestGPRs> GPRWriteCount {};
     std::array<OrderedNodeWrapper, NumGuestGPRs> GPRStoreVal;
+    std::array<OrderedNodeWrapper, NumGuestGPRs> GPRLastStoreVal;
     std::array<Ref, NumGuestGPRs> GPRStoreNode {};
     std::array<OpSize, NumGuestGPRs> GPRRegLoadSize {};
     GPRRegLoadSize.fill(OpSize::iInvalid);
     std::array<bool, NumGuestGPRs> GPRRegSizeConflict {};
     std::array<OpSize, NumGuestGPRs> GPRStoreSize {};
     GPRStoreSize.fill(OpSize::iInvalid);
+    std::array<OpSize, NumGuestGPRs> GPRLastStoreSize {};
+    GPRLastStoreSize.fill(OpSize::iInvalid);
+    std::array<bool, NumGuestGPRs> GPRHasNarrowStore {};
     bool SawAnyGPR = false;
 
     uint32_t RawOpCount = 0;
@@ -973,9 +1072,15 @@ namespace {
             GPRRegSizeConflict[Reg] = true;
           }
           if (GPRWriteCount[Reg] == 0) {
-            Origins[NodeIDVal] = {NodeOriginKind::PreUpdateGPR, Reg};
-          } else if (GPRWriteCount[Reg] == 1) {
-            Origins[NodeIDVal] = {NodeOriginKind::PostUpdateGPR, Reg};
+            Origins[NodeIDVal] = {.Kind = NodeOriginKind::PreUpdateGPR, .Reg = Reg};
+          } else {
+            Origins[NodeIDVal] = {
+              .Kind = NodeOriginKind::PostUpdateGPR,
+              .Reg = Reg,
+              .ForwardSize = GPRLastStoreSize[Reg],
+              .WriteGen = GPRWriteCount[Reg],
+              .ForwardVal = GPRLastStoreVal[Reg],
+            };
           }
         }
       } else if (Header->Op == OP_STOREREGISTER) {
@@ -987,8 +1092,13 @@ namespace {
           SawAnyGPR = true;
           const uint8_t Reg = PhyReg.Reg;
           ++GPRWriteCount[Reg];
+          GPRLastStoreVal[Reg] = Header->C<IROp_StoreRegister>()->Value;
+          GPRLastStoreSize[Reg] = Header->Size;
+          if (Header->Size == OpSize::i32Bit) {
+            GPRHasNarrowStore[Reg] = true;
+          }
           if (GPRWriteCount[Reg] == 1) {
-            GPRStoreVal[Reg] = Header->C<IROp_StoreRegister>()->Value;
+            GPRStoreVal[Reg] = GPRLastStoreVal[Reg];
             GPRStoreNode[Reg] = Node;
             GPRStoreSize[Reg] = Header->Size;
           }
@@ -1026,50 +1136,11 @@ namespace {
       if (CandidateCarryInv) {
         const auto* ExitBlockOp = CurrentIR.GetOp<IROp_CodeBlock>(ExitBlockNode);
         if (!ExitBlockOp->EntryPoint && ExitBlockNode != LoopBlockNode) {
-          bool SawLoopBeforeExit = false;
-          bool SawExit = false;
-          uint32_t ExitPredCount = 0;
-          for (auto [BNode, BHeader] : CurrentIR.GetBlocks()) {
-            if (BNode == LoopBlockNode) {
-              if (!SawExit) {
-                SawLoopBeforeExit = true;
-              }
-            } else if (BNode == ExitBlockNode) {
-              SawExit = true;
-            }
-            const auto* BOp = BHeader->C<IROp_CodeBlock>();
-            if (BOp->Last == BOp->Begin) {
-              continue;
-            }
-            auto BLast = CurrentIR.at(BOp->Last);
-            --BLast;
-            const auto* TermHdr = BLast().Header;
-            if (TermHdr->Op == OP_JUMP) {
-              const auto Target = TermHdr->C<IROp_Jump>()->TargetBlock;
-              if (!Target.IsInvalid() && CurrentIR.GetNode(Target) == ExitBlockNode) {
-                ++ExitPredCount;
-              }
-            } else if (TermHdr->Op == OP_CONDJUMP) {
-              const auto* CJ = TermHdr->C<IROp_CondJump>();
-              if (!CJ->TrueBlock.IsInvalid() && CurrentIR.GetNode(CJ->TrueBlock) == ExitBlockNode) {
-                ++ExitPredCount;
-              }
-              if (!CJ->FalseBlock.IsInvalid() && CurrentIR.GetNode(CJ->FalseBlock) == ExitBlockNode) {
-                ++ExitPredCount;
-              }
-            } else if (TermHdr->Op == OP_SWITCHJUMP) {
-              const auto* SwitchOp = TermHdr->C<IROp_SwitchJump>();
-              for (const auto Target : CurrentIR.GetSwitchJumpTargets(SwitchOp)) {
-                if (!Target.IsInvalid() && CurrentIR.GetNode(Target) == ExitBlockNode) {
-                  ++ExitPredCount;
-                }
-              }
-              if (!SwitchOp->FallbackBlock.IsInvalid() && CurrentIR.GetNode(SwitchOp->FallbackBlock) == ExitBlockNode) {
-                ++ExitPredCount;
-              }
-            }
-          }
-          if (SawLoopBeforeExit && ExitPredCount == 1) {
+          EnsureBlockCFG(CurrentIR);
+          const uint32_t LoopID = BlockOp->ID;
+          const uint32_t ExitID = ExitBlockOp->ID;
+          if (LoopID < BlockOrderIndex.size() && ExitID < BlockOrderIndex.size() && BlockOrderIndex[LoopID] < BlockOrderIndex[ExitID] &&
+              BlockPredCount[ExitID] == 1) {
             SinkableCarryInvert = CandidateCarryInv;
           }
         }
@@ -1232,12 +1303,12 @@ namespace {
         }
         if (H->Op == OP_LOADREGISTER) {
           const NodeOrigin Orig = GetOrigin(Cur);
-          if (Orig.Kind == NodeOriginKind::PostUpdateGPR && Orig.Reg < NumGuestGPRs && GPRWriteCount[Orig.Reg] == 1) {
-            const OpSize StoreSz = GPRStoreSize[Orig.Reg];
+          if (Orig.Kind == NodeOriginKind::PostUpdateGPR && Orig.Reg < NumGuestGPRs) {
+            const OpSize StoreSz = Orig.ForwardSize;
             const bool WidthSafe = (TargetWidth == OpSize::i32Bit) ? (H->Size == OpSize::i32Bit || H->Size == OpSize::i64Bit) :
                                    (TargetWidth == OpSize::i64Bit) ? (H->Size == OpSize::i64Bit && StoreSz == OpSize::i64Bit) :
                                                                      (H->Size == StoreSz);
-            const OrderedNodeWrapper Stored = GPRStoreVal[Orig.Reg];
+            const OrderedNodeWrapper Stored = Orig.ForwardVal;
             if (WidthSafe && !Stored.IsImmediate() && Stored.ID().IsValid()) {
               Cur = CurrentIR.GetNode(Stored);
               continue;
@@ -1267,118 +1338,157 @@ namespace {
       return true;
     };
 
-    // Match an induction variable written once as IV = Add/Sub/AddShift/SubShift(OldIV, ConstStep).
+    // Match an induction variable written once as a chain of 1..4 same-direction
+    // Add/Sub/AddShift/SubShift(OldIV, ConstStep) ops (e.g. coalesced RegCache updates).
     struct IVMatch {
       uint8_t Reg = 0;
       Ref UpdateNode = nullptr;
       OpSize Width = OpSize::iInvalid;
       bool IsCountUp = false;
       bool IsDirectSubPos = false;
+      bool IsMultiStep = false;
       uint64_t Step = 0;
     };
 
     auto TryMatchIVForReg = [&](uint8_t Reg, OpSize ExpectedWidth, IVMatch& Match) -> bool {
-      if (Reg >= NumGuestGPRs || GPRWriteCount[Reg] != 1) {
+      constexpr uint32_t MaxIVChainSteps = 4;
+      if (Reg >= NumGuestGPRs || GPRWriteCount[Reg] == 0 || GPRWriteCount[Reg] > MaxIVChainSteps) {
         return false;
       }
-      Ref UpdateNode = PeelNode(GPRStoreVal[Reg], ExpectedWidth);
+      Ref UpdateNode = PeelNode(GPRLastStoreVal[Reg], ExpectedWidth);
       if (!UpdateNode) {
         return false;
       }
-      const auto* UpdHdr = CurrentIR.GetOp<IROp_Header>(UpdateNode);
-      const bool IsAdd = (UpdHdr->Op == OP_ADD || UpdHdr->Op == OP_ADDWITHFLAGS);
-      const bool IsSub = (UpdHdr->Op == OP_SUB || UpdHdr->Op == OP_SUBWITHFLAGS);
-      const bool IsAddShift = (UpdHdr->Op == OP_ADDSHIFT);
-      const bool IsSubShift = (UpdHdr->Op == OP_SUBSHIFT);
-      if (!IsAdd && !IsSub && !IsAddShift && !IsSubShift) {
-        return false;
-      }
 
-      const OpSize UpdWidth = UpdHdr->Size;
-      if (UpdWidth != OpSize::i32Bit && UpdWidth != OpSize::i64Bit) {
-        return false;
-      }
-      // A 32-bit IV update cannot feed a 64-bit compare (32-bit wrap clears upper 32 bits),
-      // whereas a 64-bit add/sub (e.g. `lea eax, [rax + 1]` lowered as `Bfe32(Add64(rax, 1))`)
-      // advances the low 32 bits identically to a 32-bit add/sub.
-      if (ExpectedWidth != OpSize::iInvalid && UpdWidth != ExpectedWidth) {
-        if (!(ExpectedWidth == OpSize::i32Bit && UpdWidth == OpSize::i64Bit)) {
-          return false;
-        }
-      }
-      const OpSize EffectiveWidth = (ExpectedWidth != OpSize::iInvalid) ? ExpectedWidth : UpdWidth;
-      if (GPRStoreSize[Reg] == OpSize::i32Bit && EffectiveWidth == OpSize::i64Bit) {
-        return false;
-      }
-
-      const OrderedNodeWrapper Src1W = UpdHdr->Args[0];
-      const OrderedNodeWrapper Src2W = UpdHdr->Args[1];
-
-      uint64_t ConstRaw = 0;
-      Ref BaseNode = nullptr;
-      if (IsAddShift || IsSubShift) {
-        const ShiftType Shift = IsAddShift ? UpdHdr->C<IROp_AddShift>()->Shift : UpdHdr->C<IROp_SubShift>()->Shift;
-        const uint8_t ShiftAmt = IsAddShift ? UpdHdr->C<IROp_AddShift>()->ShiftAmount : UpdHdr->C<IROp_SubShift>()->ShiftAmount;
-        if (Shift != ShiftType::LSL || ShiftAmt >= IR::OpSizeAsBits(UpdWidth) || !TryGetConstant(CurrentIR, Src2W, ConstRaw)) {
-          return false;
-        }
-        ConstRaw = MaskToWidth(ConstRaw << ShiftAmt, UpdWidth);
-        BaseNode = PeelNode(Src1W, EffectiveWidth);
-      } else if (TryGetConstant(CurrentIR, Src2W, ConstRaw)) {
-        BaseNode = PeelNode(Src1W, EffectiveWidth);
-      } else if (IsAdd && TryGetConstant(CurrentIR, Src1W, ConstRaw)) {
-        BaseNode = PeelNode(Src2W, EffectiveWidth);
-      } else {
-        return false;
-      }
-
-      const NodeOrigin BaseOrig = GetOrigin(BaseNode);
-      if (BaseOrig.Kind != NodeOriginKind::PreUpdateGPR || BaseOrig.Reg != Reg) {
-        return false;
-      }
-
-      if (UpdWidth == OpSize::i64Bit && EffectiveWidth == OpSize::i32Bit) {
-        // Require the 64-bit displacement/step to be a sign-extended 32-bit offset.
-        if (SignExtendToWidth(ConstRaw, OpSize::i32Bit) != static_cast<int64_t>(ConstRaw)) {
-          return false;
-        }
-      }
-
-      const int64_t SignedConst = SignExtendToWidth(ConstRaw, EffectiveWidth);
-      const uint64_t NegSignedConst = 0ULL - static_cast<uint64_t>(SignedConst);
+      Ref Cur = UpdateNode;
+      OpSize EffectiveWidth = ExpectedWidth;
+      OpSize FirstUpdWidth = OpSize::iInvalid;
       bool IsCountUp = false;
-      uint64_t Step = 0;
-      if (IsAdd || IsAddShift) {
-        if (SignedConst >= 1 && static_cast<uint64_t>(SignedConst) <= MaxStep) {
-          IsCountUp = true;
-          Step = static_cast<uint64_t>(SignedConst);
-        } else if (SignedConst <= -1 && NegSignedConst <= MaxStep) {
-          IsCountUp = false;
-          Step = NegSignedConst;
+      bool FirstIsDirectSubPos = false;
+      uint64_t TotalStep = 0;
+      uint32_t ChainLen = 0;
+
+      for (; ChainLen < MaxIVChainSteps && Cur; ++ChainLen) {
+        const auto* UpdHdr = CurrentIR.GetOp<IROp_Header>(Cur);
+        const bool IsAdd = (UpdHdr->Op == OP_ADD || UpdHdr->Op == OP_ADDWITHFLAGS);
+        const bool IsSub = (UpdHdr->Op == OP_SUB || UpdHdr->Op == OP_SUBWITHFLAGS);
+        const bool IsAddShift = (UpdHdr->Op == OP_ADDSHIFT);
+        const bool IsSubShift = (UpdHdr->Op == OP_SUBSHIFT);
+        if (!IsAdd && !IsSub && !IsAddShift && !IsSubShift) {
+          return false;
+        }
+
+        const OpSize UpdWidth = UpdHdr->Size;
+        if (UpdWidth != OpSize::i32Bit && UpdWidth != OpSize::i64Bit) {
+          return false;
+        }
+
+        if (ChainLen == 0) {
+          // A 32-bit IV update cannot feed a 64-bit compare (32-bit wrap clears upper 32 bits),
+          // whereas a 64-bit add/sub (e.g. `lea eax, [rax + 1]` lowered as `Bfe32(Add64(rax, 1))`)
+          // advances the low 32 bits identically to a 32-bit add/sub.
+          if (ExpectedWidth != OpSize::iInvalid && UpdWidth != ExpectedWidth) {
+            if (!(ExpectedWidth == OpSize::i32Bit && UpdWidth == OpSize::i64Bit)) {
+              return false;
+            }
+          }
+          FirstUpdWidth = UpdWidth;
+          EffectiveWidth = (ExpectedWidth != OpSize::iInvalid) ? ExpectedWidth : UpdWidth;
+          if (GPRHasNarrowStore[Reg] && EffectiveWidth == OpSize::i64Bit) {
+            return false;
+          }
+        } else {
+          // Every earlier op in a multi-step chain must preserve linearity at EffectiveWidth
+          // (no inner 32-bit zero-extension feeding a 64-bit add/sub).
+          if (UpdWidth != FirstUpdWidth && !(EffectiveWidth == OpSize::i32Bit && UpdWidth == OpSize::i64Bit)) {
+            return false;
+          }
+        }
+
+        const OrderedNodeWrapper Src1W = UpdHdr->Args[0];
+        const OrderedNodeWrapper Src2W = UpdHdr->Args[1];
+
+        uint64_t ConstRaw = 0;
+        Ref BaseNode = nullptr;
+        if (IsAddShift || IsSubShift) {
+          const ShiftType Shift = IsAddShift ? UpdHdr->C<IROp_AddShift>()->Shift : UpdHdr->C<IROp_SubShift>()->Shift;
+          const uint8_t ShiftAmt = IsAddShift ? UpdHdr->C<IROp_AddShift>()->ShiftAmount : UpdHdr->C<IROp_SubShift>()->ShiftAmount;
+          if (Shift != ShiftType::LSL || ShiftAmt >= IR::OpSizeAsBits(UpdWidth) || !TryGetConstant(CurrentIR, Src2W, ConstRaw)) {
+            return false;
+          }
+          ConstRaw = MaskToWidth(ConstRaw << ShiftAmt, UpdWidth);
+          BaseNode = PeelNode(Src1W, EffectiveWidth);
+        } else if (TryGetConstant(CurrentIR, Src2W, ConstRaw)) {
+          BaseNode = PeelNode(Src1W, EffectiveWidth);
+        } else if (IsAdd && TryGetConstant(CurrentIR, Src1W, ConstRaw)) {
+          BaseNode = PeelNode(Src2W, EffectiveWidth);
         } else {
           return false;
         }
-      } else {
-        if (SignedConst >= 1 && static_cast<uint64_t>(SignedConst) <= MaxStep) {
-          IsCountUp = false;
-          Step = static_cast<uint64_t>(SignedConst);
-        } else if (SignedConst <= -1 && NegSignedConst <= MaxStep) {
-          IsCountUp = true;
-          Step = NegSignedConst;
+
+        if (UpdWidth == OpSize::i64Bit && EffectiveWidth == OpSize::i32Bit) {
+          // Require the 64-bit displacement/step to be a sign-extended 32-bit offset.
+          if (SignExtendToWidth(ConstRaw, OpSize::i32Bit) != static_cast<int64_t>(ConstRaw)) {
+            return false;
+          }
+        }
+
+        const int64_t SignedConst = SignExtendToWidth(ConstRaw, EffectiveWidth);
+        const uint64_t NegSignedConst = 0ULL - static_cast<uint64_t>(SignedConst);
+        bool StepUp = false;
+        uint64_t StepMag = 0;
+        if (IsAdd || IsAddShift) {
+          if (SignedConst >= 1 && static_cast<uint64_t>(SignedConst) <= MaxStep) {
+            StepUp = true;
+            StepMag = static_cast<uint64_t>(SignedConst);
+          } else if (SignedConst <= -1 && NegSignedConst <= MaxStep) {
+            StepUp = false;
+            StepMag = NegSignedConst;
+          } else {
+            return false;
+          }
         } else {
+          if (SignedConst >= 1 && static_cast<uint64_t>(SignedConst) <= MaxStep) {
+            StepUp = false;
+            StepMag = static_cast<uint64_t>(SignedConst);
+          } else if (SignedConst <= -1 && NegSignedConst <= MaxStep) {
+            StepUp = true;
+            StepMag = NegSignedConst;
+          } else {
+            return false;
+          }
+        }
+
+        if (ChainLen == 0) {
+          IsCountUp = StepUp;
+          FirstIsDirectSubPos = (IsSub && SignedConst >= 1);
+        } else if (StepUp != IsCountUp) {
           return false;
         }
+
+        if (StepMag > MaxStep - TotalStep) {
+          return false;
+        }
+        TotalStep += StepMag;
+
+        const NodeOrigin BaseOrig = GetOrigin(BaseNode);
+        if (BaseOrig.Kind == NodeOriginKind::PreUpdateGPR && BaseOrig.Reg == Reg) {
+          const bool MultiStep = (ChainLen > 0) || (GPRWriteCount[Reg] > 1);
+          Match = {
+            .Reg = Reg,
+            .UpdateNode = UpdateNode,
+            .Width = EffectiveWidth,
+            .IsCountUp = IsCountUp,
+            .IsDirectSubPos = (!MultiStep && FirstIsDirectSubPos),
+            .IsMultiStep = MultiStep,
+            .Step = TotalStep,
+          };
+          return true;
+        }
+        Cur = BaseNode;
       }
 
-      Match = {
-        .Reg = Reg,
-        .UpdateNode = UpdateNode,
-        .Width = EffectiveWidth,
-        .IsCountUp = IsCountUp,
-        .IsDirectSubPos = (IsSub && SignedConst >= 1),
-        .Step = Step,
-      };
-      return true;
+      return false;
     };
 
     // Identify the IV candidate produced by a post-update SSA value.
@@ -1388,15 +1498,15 @@ namespace {
         return false;
       }
 
-      // Case 1: Value came from a LoadRegister(R) issued after StoreRegister(R, ...).
+      // Case 1: Value came from a LoadRegister(R) issued after the final StoreRegister(R, ...).
       const NodeOrigin Orig = GetOrigin(Val);
-      if (Orig.Kind == NodeOriginKind::PostUpdateGPR) {
+      if (Orig.Kind == NodeOriginKind::PostUpdateGPR && Orig.Reg < NumGuestGPRs && Orig.WriteGen == GPRWriteCount[Orig.Reg]) {
         return TryMatchIVForReg(Orig.Reg, ExpectedWidth, Match);
       }
 
-      // Case 2: Value is directly the SSA update node stored to some GPR R (possibly via a single copy).
+      // Case 2: Value is directly the final SSA update node stored to some GPR R (possibly via a single copy).
       for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
-        if (GPRWriteCount[Reg] == 1 && PeelNode(GPRStoreVal[Reg], ExpectedWidth) == Val) {
+        if (GPRWriteCount[Reg] >= 1 && GPRWriteCount[Reg] <= 4 && PeelNode(GPRLastStoreVal[Reg], ExpectedWidth) == Val) {
           if (TryMatchIVForReg(Reg, ExpectedWidth, Match)) {
             return true;
           }
@@ -1538,6 +1648,10 @@ namespace {
             MatchedAsIVUpdate = true;
             if (BackedgeCond == CondClass::NEQ) {
               RelCond = CondClass::NEQ;
+            } else if (IV.IsMultiStep) {
+              // Intermediate ops in a multi-step chain can overflow differently than a single combined step,
+              // so only ZF (NEQ 0) is exact when flags come directly from the final update.
+              return false;
             } else if (!IV.IsCountUp) {
               if ((BackedgeCond == CondClass::UGT || BackedgeCond == CondClass::UGE) && IV.IsDirectSubPos) {
                 RelCond = BackedgeCond;
@@ -1744,6 +1858,8 @@ namespace {
           return false;
         }
       }
+    } else if (Out.BoundIsConst && Out.RelCond == CondClass::NEQ && Out.BoundConst != 0) {
+      ComputeConstantNEQLimit(Out, SelectedFactor);
     }
 
     Out.UnrollFactor = SelectedFactor;
@@ -1809,7 +1925,7 @@ namespace {
           continue;
         }
         IVMatch RegIV {};
-        if (!TryMatchIVForReg(Reg, OpSize::iInvalid, RegIV)) {
+        if (!TryMatchIVForReg(Reg, OpSize::iInvalid, RegIV) || RegIV.IsMultiStep) {
           continue;
         }
 
@@ -1843,7 +1959,8 @@ namespace {
         // Require the update's non-constant base operand to directly be a PreUpdate LoadRegister(Reg)
         // so omitting UpdateNode never leaves orphaned intermediate wrappers.
         const auto* UpdHdr = CurrentIR.GetOp<IROp_Header>(RegIV.UpdateNode);
-        if (UpdHdr->Op != OP_ADD && UpdHdr->Op != OP_ADDWITHFLAGS && UpdHdr->Op != OP_SUB && UpdHdr->Op != OP_SUBWITHFLAGS) {
+        const bool IsShiftUpd = (UpdHdr->Op == OP_ADDSHIFT || UpdHdr->Op == OP_SUBSHIFT);
+        if (!IsShiftUpd && UpdHdr->Op != OP_ADD && UpdHdr->Op != OP_ADDWITHFLAGS && UpdHdr->Op != OP_SUB && UpdHdr->Op != OP_SUBWITHFLAGS) {
           continue;
         }
         OpSize FoldLoadSize = OpSize::iInvalid;
@@ -1851,7 +1968,7 @@ namespace {
           continue;
         }
         uint64_t DummyC = 0;
-        OrderedNodeWrapper RawBaseW = TryGetConstant(CurrentIR, UpdHdr->Args[1], DummyC) ? UpdHdr->Args[0] : UpdHdr->Args[1];
+        OrderedNodeWrapper RawBaseW = (IsShiftUpd || TryGetConstant(CurrentIR, UpdHdr->Args[1], DummyC)) ? UpdHdr->Args[0] : UpdHdr->Args[1];
         if (RawBaseW.IsImmediate() || !RawBaseW.ID().IsValid()) {
           continue;
         }
@@ -1860,7 +1977,7 @@ namespace {
           continue;
         }
 
-        // Locate UpdateNode index and ensure its flags are completely dead in Unrolled.
+        // Locate UpdateNode and ensure its flags are completely dead in Unrolled.
         size_t UpdIdx = BodyNodes.size();
         for (size_t Idx = 0; Idx < BodyNodes.size(); ++Idx) {
           if (BodyNodes[Idx] == RegIV.UpdateNode) {
@@ -1877,6 +1994,8 @@ namespace {
         }
 
         // Check all live body ops (excluding UpdateNode, WrapNode, StoreNode) for uses of Reg.
+        // Skip post-update reads: fanning out `Base + 1..K` for post-update ALU uses saves zero
+        // instructions over in-place `add R, R, #Step` while adding a live dynamic GPR and fan-out.
         bool UnsafeUse = false;
         bool ReadByBody = false;
         for (size_t Idx = 0; Idx < BodyNodes.size(); ++Idx) {
@@ -2100,6 +2219,19 @@ namespace {
         return;
       }
 
+      if (Cand.UseConstNEQLimit) {
+        // Direct unsigned limit check: IV <u (Bound - StepN) for count-up, IV >u (Bound + StepN)
+        // for count-down. Eliminates materializing Bound and computing (Bound - IV) per backedge;
+        // wraparound starts safely route to Epilogue.
+        if (Cand.UseAddNZCVForNegLimit) {
+          EmitAddNZCVConst(IREmit, Cand.Width, IV, Cand.ConstLimitNeg);
+        } else {
+          EmitSubNZCVConst(IREmit, Cand.Width, IV, Cand.ConstLimit);
+        }
+        EmitCondJumpNZCV(Cand.IsCountUp ? CondClass::ULT : CondClass::UGT);
+        return;
+      }
+
       // Modular distance Dist = (Bound - IV) for count-up, or (IV - Bound) for count-down.
       // Unsigned Dist > StepN guarantees none of the K unrolled compares equal Bound (mod 2^W).
       Ref Dist = nullptr;
@@ -2301,29 +2433,36 @@ namespace {
     IREmit->SetCurrentCodeBlock(Unrolled.Node);
     IREmit->SetWriteCursor(CurrentIR.GetNode(Unrolled.first->Begin));
 
-    std::array<Ref, NumGuestGPRs> BaseFoldedIV {};
+    constexpr uint32_t MaxFoldedUnroll = 4;
+    std::array<std::array<Ref, MaxFoldedUnroll + 1>, NumGuestGPRs> FoldedOffsetIV {};
     if (Cand.AnyFoldedIV) {
       for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
         if (Cand.FoldedIVs[Reg].Active && Cand.FoldedIVs[Reg].ReadByBody) {
-          BaseFoldedIV[Reg] = IREmit->_LoadRegister(Reg, RegClass::GPR, Cand.FoldedIVs[Reg].LoadSize).Node;
+          FoldedOffsetIV[Reg][0] = IREmit->_LoadRegister(Reg, RegClass::GPR, Cand.FoldedIVs[Reg].LoadSize).Node;
         }
       }
     }
 
-    auto IsSkippedFoldedOp = [&](Ref OldNode) -> bool {
-      if (!Cand.AnyFoldedIV) {
-        return false;
+    auto GetFoldedOffsetIV = [&](uint8_t Reg, uint32_t StepMult) -> Ref {
+      if (FoldedOffsetIV[Reg][StepMult]) {
+        return FoldedOffsetIV[Reg][StepMult];
       }
-      for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
-        const auto& Info = Cand.FoldedIVs[Reg];
-        if (!Info.Active) {
-          continue;
-        }
-        if (OldNode == Info.UpdateNode || OldNode == Info.WrapNode || OldNode == Info.StoreNode) {
-          return true;
-        }
+      const auto& Info = Cand.FoldedIVs[Reg];
+      if (StepMult == 0) {
+        FoldedOffsetIV[Reg][0] = IREmit->_LoadRegister(Reg, RegClass::GPR, Info.LoadSize).Node;
+        return FoldedOffsetIV[Reg][0];
       }
-      return false;
+      if (!FoldedOffsetIV[Reg][0]) {
+        FoldedOffsetIV[Reg][0] = IREmit->_LoadRegister(Reg, RegClass::GPR, Info.LoadSize).Node;
+      }
+      Ref BaseR = FoldedOffsetIV[Reg][0];
+      const uint64_t Delta = Info.Step * static_cast<uint64_t>(StepMult);
+      Ref StepNode = ARMEmitter::IsImmAddSub(Delta) ? IREmit->_InlineConstant(Delta).Node : IREmit->_Constant(Delta).Node;
+      BaseR->AddUse();
+      StepNode->AddUse();
+      FoldedOffsetIV[Reg][StepMult] = Info.IsCountUp ? IREmit->_Add(Info.UpdWidth, IREmit->WrapNode(BaseR), IREmit->WrapNode(StepNode)).Node :
+                                                       IREmit->_Sub(Info.UpdWidth, IREmit->WrapNode(BaseR), IREmit->WrapNode(StepNode)).Node;
+      return FoldedOffsetIV[Reg][StepMult];
     };
 
     for (uint32_t Iter = 0; Iter < Cand.UnrollFactor; ++Iter) {
@@ -2332,15 +2471,11 @@ namespace {
         CurrentRemapGen = 1;
       }
 
-      std::array<Ref, NumGuestGPRs> IterFoldedIV {};
       for (size_t Idx = 0; Idx < BodyNodes.size(); ++Idx) {
         if (Cand.AnyFoldedIV && ((Cand.DeadInUnrolledMask[Idx >> 6] & (1ULL << (Idx & 63))) != 0)) {
           continue;
         }
         Ref OldNode = BodyNodes[Idx];
-        if (IsSkippedFoldedOp(OldNode)) {
-          continue;
-        }
 
         const auto* OldOp = CurrentIR.GetOp<IROp_Header>(OldNode);
         if (Cand.AnyFoldedIV && OldOp->Op == OP_LOADREGISTER) {
@@ -2350,21 +2485,7 @@ namespace {
             if (!Info.ReadByBody) {
               continue;
             }
-            Ref MappedVal = nullptr;
-            if (Iter == 0) {
-              MappedVal = BaseFoldedIV[Load->Reg];
-            } else {
-              if (!IterFoldedIV[Load->Reg]) {
-                const uint64_t Delta = Info.Step * static_cast<uint64_t>(Iter);
-                Ref StepNode = ARMEmitter::IsImmAddSub(Delta) ? IREmit->_InlineConstant(Delta).Node : IREmit->_Constant(Delta).Node;
-                BaseFoldedIV[Load->Reg]->AddUse();
-                StepNode->AddUse();
-                IterFoldedIV[Load->Reg] =
-                  Info.IsCountUp ? IREmit->_Add(Info.UpdWidth, IREmit->WrapNode(BaseFoldedIV[Load->Reg]), IREmit->WrapNode(StepNode)).Node :
-                                   IREmit->_Sub(Info.UpdWidth, IREmit->WrapNode(BaseFoldedIV[Load->Reg]), IREmit->WrapNode(StepNode)).Node;
-              }
-              MappedVal = IterFoldedIV[Load->Reg];
-            }
+            Ref MappedVal = GetFoldedOffsetIV(Load->Reg, Iter);
             const uint32_t OldID = CurrentIR.GetID(OldNode).Value;
             Remap[OldID] = MappedVal;
             RemapGen[OldID] = CurrentRemapGen;
@@ -2415,13 +2536,7 @@ namespace {
         if (!Info.Active) {
           continue;
         }
-        Ref BaseR = Info.ReadByBody ? BaseFoldedIV[Reg] : IREmit->_LoadRegister(Reg, RegClass::GPR, Info.LoadSize).Node;
-        const uint64_t FinalDelta = Info.Step * static_cast<uint64_t>(Cand.UnrollFactor);
-        Ref StepNode = ARMEmitter::IsImmAddSub(FinalDelta) ? IREmit->_InlineConstant(FinalDelta).Node : IREmit->_Constant(FinalDelta).Node;
-        BaseR->AddUse();
-        StepNode->AddUse();
-        Ref FinalR = Info.IsCountUp ? IREmit->_Add(Info.UpdWidth, IREmit->WrapNode(BaseR), IREmit->WrapNode(StepNode)).Node :
-                                      IREmit->_Sub(Info.UpdWidth, IREmit->WrapNode(BaseR), IREmit->WrapNode(StepNode)).Node;
+        Ref FinalR = GetFoldedOffsetIV(Reg, Cand.UnrollFactor);
         auto Store = IREmit->_StoreRegister(FinalR, Info.StoreSize);
         Store.Node->Reg = Info.StoreRegRaw;
       }
@@ -2444,6 +2559,7 @@ namespace {
     }
 
     // O(Blocks) fast-exit: collect only single-block self-loop candidates.
+    BlockCFGBuilt = false;
     fextl::vector<LoopCandidate> Candidates;
     bool IsEntryBlock = true;
     for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {

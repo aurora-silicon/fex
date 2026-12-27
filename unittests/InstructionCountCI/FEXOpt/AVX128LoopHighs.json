@@ -20,7 +20,7 @@
   "Instructions": {
     "Accumulate": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 55,
+      "ExpectedInstructionCount": 54,
       "x86Insts": [
         "vxorps xmm0, xmm0, xmm0",
         "again:",
@@ -34,7 +34,6 @@
       ],
       "ExpectedArm64ASM": [
         "movi v16.2d, #0x0",
-        "stp xzr, xzr, [x28, #192]",
         "subs x20, x11, x7",
         "mov w21, #0x80",
         "ccmp x20, x21, #nzcv, hs",
@@ -71,8 +70,8 @@
         "add x7, x7, #0x20 (32)",
         "cmp x7, x18",
         "b.lo #-0x74",
-        "str q15, [x28, #192]",
-        "ldr q15, [x28, #192]",
+        "b #+0x8",
+        "movi v15.2d, #0x0",
         "add x20, x7, x5",
         "ldp q17, q2, [x20]",
         "add x20, x7, x10",
@@ -219,7 +218,7 @@
     },
     "Loop-entry UseZeroIn from vxorps preheader": {
       "x86InstructionCount": 6,
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 15,
       "x86Insts": [
         "vxorps xmm0, xmm0, xmm0",
         ".loop:",
@@ -231,7 +230,6 @@
       ],
       "ExpectedArm64ASM": [
         "movi v16.2d, #0x0",
-        "stp xzr, xzr, [x28, #192]",
         "movi v15.2d, #0x0",
         "ldp q2, q3, [x10]",
         "add v16.2d, v16.2d, v2.2d",
