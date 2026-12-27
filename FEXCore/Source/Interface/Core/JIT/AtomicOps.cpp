@@ -44,10 +44,14 @@ DEF_OP(CASPair) {
     // Skip moves when RA already coalesced OutLo/OutHi in place with ExpectedLo/ExpectedHi
     // (e.g. RAX:RDX -> x4:x5). Keep 64-bit moves for the Firestorm register renamer.
     if (CaspalDst0 == Expected1) {
-      mov(ARMEmitter::Size::i64Bit, TMP3, Expected0);
-      mov(ARMEmitter::Size::i64Bit, TMP4, Expected1);
-      mov(ARMEmitter::Size::i64Bit, CaspalDst0, TMP3);
-      mov(ARMEmitter::Size::i64Bit, CaspalDst1, TMP4);
+      if (CaspalDst1 == Expected0) {
+        mov(ARMEmitter::Size::i64Bit, TMP3, Expected0);
+        mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
+        mov(ARMEmitter::Size::i64Bit, CaspalDst0, TMP3);
+      } else {
+        mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
+        mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
+      }
     } else {
       if (CaspalDst0 != Expected0) {
         mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
@@ -116,10 +120,12 @@ DEF_OP(CAS) {
   if (CTX->HostFeatures.SupportsAtomics) {
     // Use 64-bit moves for 0-cycle register renaming; casal ignores upper bits of Expected
     // for 8/16/32-bit widths and zero-extends the loaded result into the full 64-bit register.
-    if (Dst != MemSrc && Dst != Desired) {
-      if (Dst != Expected) {
-        mov(ARMEmitter::Size::i64Bit, Dst, Expected);
-      }
+    // When Dst == Expected, no pre-move is emitted so MemSrc and Desired cannot be clobbered
+    // before casal reads them (ARMv8.1 LSE casal permits Rs == Rn and Rs == Rt).
+    if (Dst == Expected) {
+      casal(SubEmitSize, Dst, Desired, MemSrc);
+    } else if (Dst != MemSrc && Dst != Desired) {
+      mov(ARMEmitter::Size::i64Bit, Dst, Expected);
       casal(SubEmitSize, Dst, Desired, MemSrc);
     } else {
       mov(ARMEmitter::Size::i64Bit, TMP2, Expected);
@@ -172,15 +178,20 @@ DEF_OP(AtomicSwap) {
                            OpSize == IR::OpSize::i16Bit ? ARMEmitter::SubRegSize::i16Bit :
                                                           ARMEmitter::SubRegSize::i8Bit;
 
+  auto Dst = GetReg(Node);
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldswpal(SubEmitSize, Src, GetReg(Node), MemSrc);
+    ldswpal(SubEmitSize, Src, Dst, MemSrc);
   } else {
+    // Load directly into Dst when it does not alias MemSrc or Src; ldaxr{b,h,w,x} already zero-extends.
+    auto LoadDst = (Dst != MemSrc && Dst != Src) ? Dst : TMP2.R();
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    ldaxr(SubEmitSize, TMP2, MemSrc);
+    ldaxr(SubEmitSize, LoadDst, MemSrc);
     stlxr(SubEmitSize, TMP4, Src, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    ubfm(EmitSize, GetReg(Node), TMP2, 0, IR::OpSizeAsBits(OpSize) - 1);
+    if (LoadDst != Dst) {
+      mov(EmitSize, Dst, LoadDst);
+    }
   }
 }
 
@@ -191,17 +202,21 @@ DEF_OP(AtomicFetchAdd) {
 
   auto MemSrc = GetReg(Op->Addr);
   auto Src = GetZeroableReg(Op->Value);
+  auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldaddal(SubEmitSize, Src, GetReg(Node), MemSrc);
+    ldaddal(SubEmitSize, Src, Dst, MemSrc);
   } else {
+    auto LoadDst = (Dst != MemSrc && Dst != Src) ? Dst : TMP2.R();
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    ldaxr(SubEmitSize, TMP2, MemSrc);
-    add(EmitSize, TMP3, TMP2, Src);
+    ldaxr(SubEmitSize, LoadDst, MemSrc);
+    add(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    mov(EmitSize, GetReg(Node), TMP2.R());
+    if (LoadDst != Dst) {
+      mov(EmitSize, Dst, LoadDst);
+    }
   }
 }
 
@@ -212,18 +227,22 @@ DEF_OP(AtomicFetchSub) {
 
   auto MemSrc = GetReg(Op->Addr);
   auto Src = GetReg(Op->Value);
+  auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
     neg(EmitSize, TMP2, Src);
-    ldaddal(SubEmitSize, TMP2, GetReg(Node), MemSrc);
+    ldaddal(SubEmitSize, TMP2, Dst, MemSrc);
   } else {
+    auto LoadDst = (Dst != MemSrc && Dst != Src) ? Dst : TMP2.R();
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    ldaxr(SubEmitSize, TMP2, MemSrc);
-    sub(EmitSize, TMP3, TMP2, Src);
+    ldaxr(SubEmitSize, LoadDst, MemSrc);
+    sub(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    mov(EmitSize, GetReg(Node), TMP2.R());
+    if (LoadDst != Dst) {
+      mov(EmitSize, Dst, LoadDst);
+    }
   }
 }
 
@@ -234,18 +253,22 @@ DEF_OP(AtomicFetchAnd) {
 
   auto MemSrc = GetReg(Op->Addr);
   auto Src = GetReg(Op->Value);
+  auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
     mvn(EmitSize, TMP2, Src);
-    ldclral(SubEmitSize, TMP2, GetReg(Node), MemSrc);
+    ldclral(SubEmitSize, TMP2, Dst, MemSrc);
   } else {
+    auto LoadDst = (Dst != MemSrc && Dst != Src) ? Dst : TMP2.R();
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    ldaxr(SubEmitSize, TMP2, MemSrc);
-    and_(EmitSize, TMP3, TMP2, Src);
+    ldaxr(SubEmitSize, LoadDst, MemSrc);
+    and_(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    mov(EmitSize, GetReg(Node), TMP2.R());
+    if (LoadDst != Dst) {
+      mov(EmitSize, Dst, LoadDst);
+    }
   }
 }
 
@@ -256,17 +279,21 @@ DEF_OP(AtomicFetchCLR) {
 
   auto MemSrc = GetReg(Op->Addr);
   auto Src = GetZeroableReg(Op->Value);
+  auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldclral(SubEmitSize, Src, GetReg(Node), MemSrc);
+    ldclral(SubEmitSize, Src, Dst, MemSrc);
   } else {
+    auto LoadDst = (Dst != MemSrc && Dst != Src) ? Dst : TMP2.R();
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    ldaxr(SubEmitSize, TMP2, MemSrc);
-    bic(EmitSize, TMP3, TMP2, Src);
+    ldaxr(SubEmitSize, LoadDst, MemSrc);
+    bic(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    mov(EmitSize, GetReg(Node), TMP2.R());
+    if (LoadDst != Dst) {
+      mov(EmitSize, Dst, LoadDst);
+    }
   }
 }
 
@@ -277,17 +304,21 @@ DEF_OP(AtomicFetchOr) {
 
   auto MemSrc = GetReg(Op->Addr);
   auto Src = GetZeroableReg(Op->Value);
+  auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldsetal(SubEmitSize, Src, GetReg(Node), MemSrc);
+    ldsetal(SubEmitSize, Src, Dst, MemSrc);
   } else {
+    auto LoadDst = (Dst != MemSrc && Dst != Src) ? Dst : TMP2.R();
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    ldaxr(SubEmitSize, TMP2, MemSrc);
-    orr(EmitSize, TMP3, TMP2, Src);
+    ldaxr(SubEmitSize, LoadDst, MemSrc);
+    orr(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    mov(EmitSize, GetReg(Node), TMP2.R());
+    if (LoadDst != Dst) {
+      mov(EmitSize, Dst, LoadDst);
+    }
   }
 }
 
@@ -298,17 +329,21 @@ DEF_OP(AtomicFetchXor) {
 
   auto MemSrc = GetReg(Op->Addr);
   auto Src = GetZeroableReg(Op->Value);
+  auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
-    ldeoral(SubEmitSize, Src, GetReg(Node), MemSrc);
+    ldeoral(SubEmitSize, Src, Dst, MemSrc);
   } else {
+    auto LoadDst = (Dst != MemSrc && Dst != Src) ? Dst : TMP2.R();
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    ldaxr(SubEmitSize, TMP2, MemSrc);
-    eor(EmitSize, TMP3, TMP2, Src);
+    ldaxr(SubEmitSize, LoadDst, MemSrc);
+    eor(EmitSize, TMP3, LoadDst, Src);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    mov(EmitSize, GetReg(Node), TMP2.R());
+    if (LoadDst != Dst) {
+      mov(EmitSize, Dst, LoadDst);
+    }
   }
 }
 
@@ -323,26 +358,31 @@ DEF_OP(AtomicFetchNeg) {
   if (CTX->HostFeatures.SupportsAtomics) {
     // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics.
     // Accumulate directly into Dst when it does not alias MemSrc to save a trailing move.
+    // Because TMP3 == -old_Cur and both old_Cur and the zero-extended casal result live in
+    // [0, 2^k - 1] (mod 2^32 for 8/16/32-bit, mod 2^64 for 64-bit), (Cur + TMP3) == 0 iff
+    // the CAS succeeded — saving a register copy per iteration without touching NZCV.
     auto Cur = (Dst != MemSrc) ? Dst : TMP2.R();
     ldr(SubEmitSize, Cur, MemSrc);
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    mov(EmitSize, TMP4, Cur);
     neg(EmitSize, TMP3, Cur);
     casal(SubEmitSize, Cur, TMP3, MemSrc);
-    sub(EmitSize, TMP3, Cur, TMP4);
+    add(EmitSize, TMP3, Cur, TMP3);
     (void)cbnz(EmitSize, TMP3, &LoopTop);
     if (Cur != Dst) {
       mov(EmitSize, Dst, Cur);
     }
   } else {
+    auto LoadDst = (Dst != MemSrc) ? Dst : TMP2.R();
     ARMEmitter::BackwardLabel LoopTop;
     (void)Bind(&LoopTop);
-    ldaxr(SubEmitSize, TMP2, MemSrc);
-    neg(EmitSize, TMP3, TMP2);
+    ldaxr(SubEmitSize, LoadDst, MemSrc);
+    neg(EmitSize, TMP3, LoadDst);
     stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
     (void)cbnz(EmitSize, TMP4, &LoopTop);
-    mov(EmitSize, GetReg(Node), TMP2.R());
+    if (LoadDst != Dst) {
+      mov(EmitSize, Dst, LoadDst);
+    }
   }
 }
 

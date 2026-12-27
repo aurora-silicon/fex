@@ -678,6 +678,24 @@ void Arm64JITCore::EmitFloatFlags(IR::CondClass Cond, uint8_t Flags) {
     // Less or unordered: CF is 1, and ZF is the same as PF.
     cset(ARMEmitter::Size::i32Bit, TMP1, ARMEmitter::Condition::CC_VC);
     cmn(ARMEmitter::Size::i32Bit, TMP1, 0);
+  } else if (Cond == IR::CondClass::FGE) {
+    // Greater or equal (never unordered): PF=0, AF=0, N=0, C=1, V=0, Z=(EQ?1:0).
+    // Avoids axflag and serializing mrs nzcv by setting PF=0/AF=0/N=0/C=1/V=0 via cmp #1,#0 and inserting Z.
+    cset(ARMEmitter::Size::i32Bit, TMP1, ARMEmitter::Condition::CC_EQ);
+    movz(ARMEmitter::Size::i32Bit, TMP2, 1);
+    cmp(ARMEmitter::Size::i32Bit, TMP2, 0);
+    rmif(TMP1, 62, 0x4);
+  } else if (Cond == IR::CondClass::FLEU) {
+    // Less, equal, or unordered (never greater):
+    //   LT (N=1,Z=0,C=0,V=0): N=0, Z=0, C=0, V=0, PF=0, AF=0
+    //   EQ (N=0,Z=1,C=1,V=0): N=0, Z=1, C=1, V=0, PF=0, AF=0
+    //   UN (N=0,Z=0,C=1,V=1): N=0, Z=1, C=0, V=0, PF=1, AF=0
+    // Avoids axflag and serializing mrs nzcv by driving PF/AF/N/V via cmn(VC, #0) and inserting Z/C via rmif.
+    cset(ARMEmitter::Size::i32Bit, TMP2, ARMEmitter::Condition::CC_VC);
+    cset(ARMEmitter::Size::i32Bit, TMP1, ARMEmitter::Condition::CC_CS);
+    csinv(ARMEmitter::Size::i64Bit, TMP1, TMP1, ARMEmitter::Reg::zr, ARMEmitter::Condition::CC_NE);
+    cmn(ARMEmitter::Size::i32Bit, TMP2, 0);
+    rmif(TMP1, 62, 0x6);
   } else {
     cset(ARMEmitter::Size::i32Bit, TMP2, ARMEmitter::Condition::CC_VC);
     axflag();
@@ -778,24 +796,159 @@ DEF_OP(SwitchJump) {
   const auto EmitSize = Op->Header.Size == IR::OpSize::i32Bit ? ARMEmitter::Size::i32Bit : ARMEmitter::Size::i64Bit;
   auto* const FallbackLabel = JumpTarget(Op->FallbackBlock);
 
-  // For tiny switches (2..3 cases), flag-preserving direct branches eliminate the indirect `br`,
-  // trampoline table, and bounds-shift, reducing both static size and dynamic path length.
-  if (Op->Count <= 3) {
-    cbz_OrRestart(EmitSize, IdxReg, JumpTarget(Targets[0]));
-    if (Op->Count >= 2) {
-      sub(EmitSize, TMP1, IdxReg, 1);
-      cbz_OrRestart(EmitSize, TMP1, JumpTarget(Targets[1]));
-    }
-    if (Op->Count == 3) {
-      sub(EmitSize, TMP1, IdxReg, 2);
-      cbz_OrRestart(EmitSize, TMP1, JumpTarget(Targets[2]));
-    }
+  // Trim trailing entries that route straight to FallbackBlock so sparse/padded tables can use
+  // smaller trampoline tables or flag-preserving direct branches.
+  uint32_t EffectiveCount = Op->Count;
+  while (EffectiveCount > 0 && Targets[EffectiveCount - 1] == Op->FallbackBlock) {
+    --EffectiveCount;
+  }
+
+  if (EffectiveCount == 0) {
     PendingTargetLabel = FallbackLabel;
     return;
   }
 
-  const uint32_t Pow2 = std::bit_ceil<uint32_t>(Op->Count);
+  if (EffectiveCount == 1) {
+    cbz_OrRestart(EmitSize, IdxReg, JumpTarget(Targets[0]));
+    PendingTargetLabel = FallbackLabel;
+    return;
+  }
+
+  const uint32_t Pow2 = std::bit_ceil<uint32_t>(EffectiveCount);
   const uint32_t Shift = std::countr_zero(Pow2);
+  const auto SlotTarget = [&](uint32_t i) -> IR::OrderedNodeWrapper {
+    return i < EffectiveCount ? Targets[i] : Op->FallbackBlock;
+  };
+
+  // Uniform power-of-two range [0, EffectiveCount) mapping to one non-fallback target:
+  // flag-preserving `lsr + cbz` replaces indirect `br` and trampoline table.
+  if (EffectiveCount == Pow2) {
+    bool AllSame = true;
+    for (uint32_t i = 1; i < EffectiveCount; ++i) {
+      if (Targets[i] != Targets[0]) {
+        AllSame = false;
+        break;
+      }
+    }
+    if (AllSame) {
+      lsr(EmitSize, TMP1, IdxReg, Shift);
+      cbz_OrRestart(EmitSize, TMP1, JumpTarget(Targets[0]));
+      PendingTargetLabel = FallbackLabel;
+      return;
+    }
+  }
+
+  // Two-way 4-case switch `[A, A, B, B]` (with `A != Fallback`): `lsr #2 + cbnz + tbz #1`
+  // eliminates the indirect `br` and 4-entry trampoline table while preserving NZCV.
+  if (EffectiveCount == 4 && Targets[0] != Op->FallbackBlock && Targets[0] == Targets[1] && Targets[2] == Targets[3]) {
+    lsr(EmitSize, TMP1, IdxReg, 2);
+    cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
+    tbz_OrRestart(IdxReg, 1, JumpTarget(Targets[0]));
+    PendingTargetLabel = JumpTarget(Targets[2]);
+    return;
+  }
+
+  // For sparse/clustered switches where a single default target (either FallbackBlock or a
+  // repeated guest target) leaves <= 3 power-of-two contiguous non-default groups and fewer
+  // instructions than the trampoline table (5 + Pow2), replace the indirect `br` and trampoline
+  // table with flag-preserving direct branches.
+  struct DirectGroup {
+    uint32_t Index {};
+    uint32_t Shift {};
+    IR::OrderedNodeWrapper Target {};
+  };
+  struct DirectPlan {
+    bool Valid {false};
+    IR::OrderedNodeWrapper DefaultTarget {};
+    uint32_t NumGroups {};
+    uint32_t Cost {};
+    DirectGroup Groups[3] {};
+  };
+
+  const auto BuildDirectPlan = [&](IR::OrderedNodeWrapper DefaultTarget) -> DirectPlan {
+    DirectPlan Plan {};
+    Plan.DefaultTarget = DefaultTarget;
+    Plan.Cost = (DefaultTarget != Op->FallbackBlock) ? 2U : 0U;
+
+    uint32_t i = 0;
+    while (i < Pow2) {
+      const auto Target = SlotTarget(i);
+      if (Target == DefaultTarget) {
+        ++i;
+        continue;
+      }
+      if (Plan.NumGroups >= 3) {
+        return {};
+      }
+      uint32_t RunLen = 1;
+      while (i + RunLen < Pow2 && SlotTarget(i + RunLen) == Target) {
+        ++RunLen;
+      }
+      const uint32_t GroupLen = std::bit_floor(RunLen);
+      const uint32_t GroupShift = std::countr_zero(GroupLen);
+      Plan.Groups[Plan.NumGroups++] = {.Index = i, .Shift = GroupShift, .Target = Target};
+      Plan.Cost += (i != 0 ? 1U : 0U) + (GroupShift != 0 ? 1U : 0U) + 1U;
+      i += GroupLen;
+    }
+
+    Plan.Valid = Plan.Cost < (5U + Pow2);
+    return Plan;
+  };
+
+  DirectPlan BestPlan = BuildDirectPlan(Op->FallbackBlock);
+
+  IR::OrderedNodeWrapper BestGuestTarget {};
+  uint32_t BestGuestCount = 0;
+  for (uint32_t i = 0; i < EffectiveCount; ++i) {
+    const auto Cand = Targets[i];
+    if (Cand == Op->FallbackBlock) {
+      continue;
+    }
+    uint32_t Freq = 0;
+    for (uint32_t j = i; j < EffectiveCount; ++j) {
+      if (Targets[j] == Cand) {
+        ++Freq;
+      }
+    }
+    if (Freq > BestGuestCount) {
+      BestGuestCount = Freq;
+      BestGuestTarget = Cand;
+    }
+  }
+  if (BestGuestCount >= 2) {
+    const auto GuestPlan = BuildDirectPlan(BestGuestTarget);
+    if (GuestPlan.Valid && (!BestPlan.Valid || GuestPlan.Cost < BestPlan.Cost)) {
+      BestPlan = GuestPlan;
+    }
+  }
+
+  if (BestPlan.Valid) {
+    if (BestPlan.DefaultTarget != Op->FallbackBlock) {
+      lsr(EmitSize, TMP1, IdxReg, Shift);
+      cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
+    }
+    for (uint32_t g = 0; g < BestPlan.NumGroups; ++g) {
+      const auto& Group = BestPlan.Groups[g];
+      if (Group.Shift == 0) {
+        if (Group.Index == 0) {
+          cbz_OrRestart(EmitSize, IdxReg, JumpTarget(Group.Target));
+        } else {
+          sub(EmitSize, TMP1, IdxReg, Group.Index);
+          cbz_OrRestart(EmitSize, TMP1, JumpTarget(Group.Target));
+        }
+      } else {
+        if (Group.Index == 0) {
+          lsr(EmitSize, TMP1, IdxReg, Group.Shift);
+        } else {
+          sub(EmitSize, TMP1, IdxReg, Group.Index);
+          lsr(EmitSize, TMP1, TMP1, Group.Shift);
+        }
+        cbz_OrRestart(EmitSize, TMP1, JumpTarget(Group.Target));
+      }
+    }
+    PendingTargetLabel = JumpTarget(BestPlan.DefaultTarget);
+    return;
+  }
 
   // Flag-preserving bounds guard: any index >= Pow2 branches to FallbackBlock.
   lsr(EmitSize, TMP1, IdxReg, Shift);
@@ -814,7 +967,7 @@ DEF_OP(SwitchJump) {
 
   BindOrRestart(&TableLabel);
   for (uint32_t i = 0; i < Pow2; ++i) {
-    auto* const SlotLabel = i < Op->Count ? JumpTarget(Targets[i]) : FallbackLabel;
+    auto* const SlotLabel = i < EffectiveCount ? JumpTarget(Targets[i]) : FallbackLabel;
     b_OrRestart(SlotLabel);
   }
 }
@@ -994,65 +1147,79 @@ DEF_OP(ValidateCode) {
 
   // Changes to TMP1
   auto WorkingReg = ARMEmitter::XReg::zr;
-  auto BaseReg = TMP4;
-  auto TmpDataReg = TMP3;
   uint32_t Offset = 0;
 
-  while (len >= 8) {
-    if (Offset == 4096) {
-      // ldrb reaches up to 4095
-      add(ARMEmitter::Size::i64Bit, TMP2, BaseReg, 4096);
-      BaseReg = TMP2;
+  // Pair 8-byte loads into ldp to halve load issue count across code validation regions.
+  while (len >= 16) {
+    if (Offset == 512) {
+      // Signed scaled ldp offset reaches up to 504 bytes (63 * 8).
+      add(ARMEmitter::Size::i64Bit, TMP4, TMP4, 512);
       Offset = 0;
     }
-    ldr(TmpDataReg, BaseReg, Offset);
-    crc32x(TMP1, WorkingReg, TmpDataReg);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP4, Offset);
+    crc32x(TMP1, WorkingReg, TMP2);
+    crc32x(TMP1, TMP1, TMP3);
+    len -= 16;
+    Offset += 16;
+    WorkingReg = TMP1;
+  }
+
+  // Remaining tail is <= 15 bytes with Offset <= 512, well within ldrb's 4095-byte immediate range.
+  if (len >= 8) {
+    ldr(TMP3, TMP4, Offset);
+    crc32x(TMP1, WorkingReg, TMP3);
     len -= 8;
     Offset += 8;
     WorkingReg = TMP1;
   }
 
-  if (Offset == 4096 && len) {
-    add(ARMEmitter::Size::i64Bit, TMP2, BaseReg, 4096);
-    BaseReg = TMP2;
-    Offset = 0;
-  }
-
   if (len >= 4) {
-    ldr(TmpDataReg.W(), BaseReg, Offset);
-    crc32w(TMP1.W(), WorkingReg.W(), TmpDataReg.W());
+    ldr(TMP3.W(), TMP4, Offset);
+    crc32w(TMP1.W(), WorkingReg.W(), TMP3.W());
     len -= 4;
     Offset += 4;
     WorkingReg = TMP1;
   }
 
   if (len >= 2) {
-    ldrh(TmpDataReg.W(), BaseReg, Offset);
-    crc32h(TMP1.W(), WorkingReg.W(), TmpDataReg.W());
+    ldrh(TMP3.W(), TMP4, Offset);
+    crc32h(TMP1.W(), WorkingReg.W(), TMP3.W());
     len -= 2;
     Offset += 2;
     WorkingReg = TMP1;
   }
 
   if (len) {
-    ldrb(TmpDataReg.W(), BaseReg, Offset);
-    crc32b(TMP1.W(), WorkingReg.W(), TmpDataReg.W());
+    ldrb(TMP3.W(), TMP4, Offset);
+    crc32b(TMP1.W(), WorkingReg.W(), TMP3.W());
     WorkingReg = TMP1;
   }
 
-  // Anything but 0 in TMP1 means that the code has changed.
-  auto CRCReg = TMP2.R();
+  // Anything but 0 in CompareReg means that the code has changed.
+  auto CompareReg = WorkingReg;
   if (Op->PatchableCRC.IsInvalid()) {
-    LoadConstant(ARMEmitter::Size::i32Bit, CRCReg, Op->CRC);
+    if (Op->CRC == 0) {
+      // Branch directly on WorkingReg without materializing 0 or subtracting.
+    } else if (WorkingReg != ARMEmitter::XReg::zr && ARMEmitter::IsImmAddSub(Op->CRC)) {
+      sub(ARMEmitter::Size::i32Bit, TMP1, WorkingReg, Op->CRC);
+      CompareReg = TMP1;
+    } else if (WorkingReg != ARMEmitter::XReg::zr && ARMEmitter::IsImmAddSub(static_cast<uint32_t>(-Op->CRC))) {
+      add(ARMEmitter::Size::i32Bit, TMP1, WorkingReg, static_cast<uint32_t>(-Op->CRC));
+      CompareReg = TMP1;
+    } else {
+      LoadConstant(ARMEmitter::Size::i32Bit, TMP2, Op->CRC);
+      sub(ARMEmitter::Size::i32Bit, TMP1, WorkingReg, TMP2);
+      CompareReg = TMP1;
+    }
   } else {
-    CRCReg = GetReg(Op->PatchableCRC);
+    sub(ARMEmitter::Size::i32Bit, TMP1, WorkingReg, GetReg(Op->PatchableCRC));
+    CompareReg = TMP1;
   }
-  sub(ARMEmitter::Size::i32Bit, TMP1, WorkingReg, CRCReg);
 
   LOGMAN_THROW_A_FMT(CurrentPinnedSlots == 0, "ValidateCode must be a barrier for pinned vector state");
   auto& Stub = PendingCodeChangedStubs.emplace_back();
   Stub.GuestEntryOffset = Op->GuestEntryOffset;
-  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Stub.ColdLabel);
+  cbnz_OrRestart(ARMEmitter::Size::i32Bit, CompareReg, &Stub.ColdLabel);
 }
 
 // Code that checks itself has a check for every few guest instructions, so one instruction per check has to be enough here. The return

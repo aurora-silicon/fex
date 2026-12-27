@@ -942,7 +942,7 @@
       ]
     },
     "rdpid eax": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 20,
       "Comment": "GROUP9 0xF3 0x0F 0xC7 /7",
       "ExpectedArm64ASM": [
         "mrs x0, nzcv",
@@ -956,8 +956,7 @@
         "mov x0, sp",
         "add x1, sp, #0x4 (4)",
         "svc #0x0",
-        "ldp w0, w1, [sp]",
-        "add sp, sp, #0x10 (16)",
+        "ldp w0, w1, [sp], #16",
         "ldr x25, [x28, #176]",
         "str x28, [x28, #184]",
         "ldr w8, [x28, #1032]",
@@ -969,7 +968,7 @@
       ]
     },
     "rdpid rax": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 20,
       "Comment": "GROUP9 0xF3 0x0F 0xC7 /7",
       "ExpectedArm64ASM": [
         "mrs x0, nzcv",
@@ -983,8 +982,7 @@
         "mov x0, sp",
         "add x1, sp, #0x4 (4)",
         "svc #0x0",
-        "ldp w0, w1, [sp]",
-        "add sp, sp, #0x10 (16)",
+        "ldp w0, w1, [sp], #16",
         "ldr x25, [x28, #176]",
         "str x28, [x28, #184]",
         "ldr w8, [x28, #1032]",

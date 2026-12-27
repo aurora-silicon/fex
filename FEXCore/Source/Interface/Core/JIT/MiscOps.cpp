@@ -152,27 +152,62 @@ DEF_OP(SetRoundingMode) {
   if (Op->SetDAZ) {
     // Only MXCSR updates carry FTZ (FPCR.FZ, bit 24) and DAZ (FPCR.FIZ, bit 0); x87 control word
     // updates must only change FPCR.RMode and preserve existing FTZ/DAZ state.
-    auto Src = GetReg(Op->RoundMode);
-    auto MXCSR = GetReg(Op->MXCSR);
-
-    if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
-      // rbit places {R0, R1} in TMP2[31:30]; bfxil places FTZ (Src[2]) in TMP2[0].
-      // ROR #8 aligns {FTZ, R0, R1} directly to FPCR[24:22].
-      rbit(ARMEmitter::Size::i32Bit, TMP2, Src);
-      bfxil(ARMEmitter::Size::i32Bit, TMP2, Src, 2, 1);
+    uint64_t ConstRoundMode = 0;
+    if (IsInlineConstant(Op->RoundMode, &ConstRoundMode)) {
       mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
-      eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, TMP2, ARMEmitter::ShiftType::ROR, 8);
-      and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 7U << 22);
+      if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
+        const uint32_t ArmBits = static_cast<uint32_t>((ConstRoundMode & 4ULL) | ((ConstRoundMode & 1ULL) << 1) | ((ConstRoundMode >> 1) & 1ULL));
+        if (ArmBits == 0) {
+          and_(ARMEmitter::Size::i32Bit, TMP3, TMP1, 7U << 22);
+        } else if (ArmBits == 5) {
+          // 0b101 << 22 is two non-contiguous bits; toggle FTZ (bit 24) and RMode[0] (bit 22) without a register load.
+          eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, 4U << 22);
+          eor(ARMEmitter::Size::i32Bit, TMP3, TMP3, 1U << 22);
+          and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 7U << 22);
+        } else {
+          eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, static_cast<uint64_t>(ArmBits) << 22);
+          and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 7U << 22);
+        }
+      } else {
+        if ((ConstRoundMode & 4ULL) != 0) {
+          eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, 1U << 24);
+          and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 1U << 24);
+        } else {
+          and_(ARMEmitter::Size::i32Bit, TMP3, TMP1, 1U << 24);
+        }
+      }
     } else {
-      mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
-      eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, Src, ARMEmitter::ShiftType::LSL, 22);
-      and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 1U << 24);
+      auto Src = GetReg(Op->RoundMode);
+      if (CTX->Config.DisableVixlIndirectCalls) [[likely]] {
+        // rbit places {R0, R1} in TMP2[31:30]; bfxil places FTZ (Src[2]) in TMP2[0].
+        // ROR #8 aligns {FTZ, R0, R1} directly to FPCR[24:22].
+        rbit(ARMEmitter::Size::i32Bit, TMP2, Src);
+        bfxil(ARMEmitter::Size::i32Bit, TMP2, Src, 2, 1);
+        mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+        eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, TMP2, ARMEmitter::ShiftType::ROR, 8);
+        and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 7U << 22);
+      } else {
+        mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
+        eor(ARMEmitter::Size::i32Bit, TMP3, TMP1, Src, ARMEmitter::ShiftType::LSL, 22);
+        and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 1U << 24);
+      }
     }
 
     if (HostSupportsAFP) {
       // Compare FPCR.FIZ (bit 0) against MXCSR.DAZ (bit 6) and insert diff into TMP3[0].
-      eor(ARMEmitter::Size::i32Bit, TMP2, TMP1, MXCSR, ARMEmitter::ShiftType::LSR, 6);
-      bfxil(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0, 1);
+      uint64_t ConstMXCSR = 0;
+      if (IsInlineConstant(Op->MXCSR, &ConstMXCSR)) {
+        if ((ConstMXCSR & (1ULL << 6)) != 0) {
+          eor(ARMEmitter::Size::i32Bit, TMP2, TMP1, 1);
+          bfxil(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0, 1);
+        } else {
+          bfxil(ARMEmitter::Size::i32Bit, TMP3, TMP1, 0, 1);
+        }
+      } else {
+        auto MXCSR = GetReg(Op->MXCSR);
+        eor(ARMEmitter::Size::i32Bit, TMP2, TMP1, MXCSR, ARMEmitter::ShiftType::LSR, 6);
+        bfxil(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0, 1);
+      }
     }
   } else {
     uint64_t ConstRoundMode = 0;
@@ -460,10 +495,8 @@ DEF_OP(ProcessorID) {
   svc(0);
   // On updated signal mask we can receive a signal RIGHT HERE
 
-  // Load the values returned by the kernel
-  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::WReg::w0, ARMEmitter::WReg::w1, ARMEmitter::Reg::rsp);
-  // Deallocate stack space
-  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 16);
+  // Load the values returned by the kernel and deallocate stack space.
+  ldp<ARMEmitter::IndexType::POST>(ARMEmitter::WReg::w0, ARMEmitter::WReg::w1, ARMEmitter::Reg::rsp, 16);
 
   // Now that we are done in the syscall we need to carefully peel back the state
   // First unspill the registers from before
