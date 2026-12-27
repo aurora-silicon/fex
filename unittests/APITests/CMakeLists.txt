@@ -7,6 +7,7 @@ set(TESTS
   AdvSIMDVecMemBroadcastExtend
   AdvSIMDVectorOps
   Allocator
+  AluConversionArm64Opt
   Arm64ECExceptionDispatch
   Arm64ECFastLeaves
   Arm64ECFusedEntry
@@ -182,6 +183,7 @@ target_include_directories(AdvSIMDHorizontalF16CDot PRIVATE "${CMAKE_SOURCE_DIR}
 target_include_directories(AdvSIMDVPermVTest PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(AdvSIMDVecMemBroadcastExtend PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(AdvSIMDVectorOps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(AluConversionArm64Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -260,6 +262,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(AdvSIMDVPermVTest PRIVATE vixl::vixl)
   target_link_libraries(AdvSIMDVecMemBroadcastExtend PRIVATE vixl::vixl)
   target_link_libraries(AdvSIMDVectorOps PRIVATE vixl::vixl)
+  target_link_libraries(AluConversionArm64Opt PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECFusedEntry PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECIndirectTrampoline PRIVATE vixl::vixl)
@@ -313,6 +316,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(AdvSIMDVPermVTest PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(AdvSIMDVecMemBroadcastExtend PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(AdvSIMDVectorOps PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(AluConversionArm64Opt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECFusedEntry PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECIndirectTrampoline PRIVATE VIXL_SIMULATOR=1)

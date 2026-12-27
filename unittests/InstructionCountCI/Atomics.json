@@ -1039,13 +1039,12 @@
       ]
     },
     "lock and byte [rax], 1": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP1 0x80 /4",
       "ExpectedArm64ASM": [
         "mov w20, #0xfe",
         "ldclralb w20, w20, [x4]",
-        "and w26, w20, #0x1",
-        "cmn wzr, w26, lsl #24",
+        "ands w26, w20, #0x1",
         "mrs x20, nzcv",
         "eor w20, w20, #0x20000000",
         "msr nzcv, x20"
@@ -1064,13 +1063,12 @@
       ]
     },
     "lock and word [rax], 0x100": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP1 0x81 /4",
       "ExpectedArm64ASM": [
         "mov w20, #0xfeff",
         "ldclralh w20, w20, [x4]",
-        "and w26, w20, #0x100",
-        "cmn wzr, w26, lsl #16",
+        "ands w26, w20, #0x100",
         "mrs x20, nzcv",
         "eor w20, w20, #0x20000000",
         "msr nzcv, x20"
@@ -1137,13 +1135,12 @@
       ]
     },
     "lock and word [rax], 1": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP1 0x83 /4",
       "ExpectedArm64ASM": [
         "mov w20, #0xfffe",
         "ldclralh w20, w20, [x4]",
-        "and w26, w20, #0x1",
-        "cmn wzr, w26, lsl #16",
+        "ands w26, w20, #0x1",
         "mrs x20, nzcv",
         "eor w20, w20, #0x20000000",
         "msr nzcv, x20"

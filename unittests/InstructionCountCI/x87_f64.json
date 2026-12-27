@@ -1976,13 +1976,12 @@
       ]
     },
     "fld1": {
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 12,
       "Comment": [
         "0xd9 11b 0xe8 /5"
       ],
       "ExpectedArm64ASM": [
-        "mov x20, #0x3ff0000000000000",
-        "fmov d2, x20",
+        "fmov d2, #0x70 (1.0000)",
         "ldrb w20, [x28, #1051]",
         "add w20, w20, #0x7 (7)",
         "and w20, w20, #0x7",
@@ -2184,7 +2183,7 @@
       ]
     },
     "fptan": {
-      "ExpectedInstructionCount": 23,
+      "ExpectedInstructionCount": 22,
       "Comment": [
         "0xd9 11b 0xf2 /6"
       ],
@@ -2198,8 +2197,7 @@
         "blr x0",
         "ldr x30, [sp], #16",
         "fmov d2, d0",
-        "mov x22, #0x3ff0000000000000",
-        "fmov d3, x22",
+        "fmov d3, #0x70 (1.0000)",
         "strb wzr, [x28, #1050]",
         "add w20, w20, #0x7 (7)",
         "and w20, w20, #0x7",

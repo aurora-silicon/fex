@@ -521,12 +521,11 @@
       ]
     },
     "add ax, 1": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP1 0x83 /0",
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
         "lsl w0, w4, #16",
-        "cmn w0, w20, lsl #16",
+        "cmn w0, #0x10000 (65536)",
         "add w26, w4, #0x1 (1)",
         "mov x27, x4",
         "bfxil x4, x26, #0, #16",
