@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <map>
@@ -11,6 +12,8 @@
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CodeCache.h>
+#include <FEXCore/fextl/memory.h>
+#include <FEXCore/fextl/vector.h>
 
 #include "Common/VolatileMetadata.h"
 #include "Module.h"
@@ -57,6 +60,12 @@ private:
                     fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations);
   };
 
+  struct MappedImageEntry {
+    uint64_t BeginVA;
+    uint64_t EndVA;
+    fextl::unique_ptr<MappedImageInfo> Info;
+  };
+
   struct AOTImageInfo {
     fextl::unique_ptr<FEXCore::MappedCodeCacheFile> CacheFile;
   };
@@ -69,8 +78,10 @@ private:
   fextl::unordered_map<fextl::string, FEX::VolatileMetadata::ExtendedVolatileMetadata> ExtendedMetaData;
 
   SharedMutex ImagesLock;
-  std::map<uint64_t, MappedImageInfo> MappedImages;
+  // Sorted strictly ascending by BeginVA; Info is heap-stable so ExecutableFileSectionInfo::FileInfo references remain valid.
+  fextl::vector<MappedImageEntry> MappedImages;
   std::map<fextl::string, AOTImageInfo> AOTImages;
+  std::atomic<bool> HasForceTSOInfo {false};
 
   std::string ActiveCodeMapPath;
   bool IsGeneratingCache;

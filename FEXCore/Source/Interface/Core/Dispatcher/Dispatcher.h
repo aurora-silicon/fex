@@ -171,16 +171,25 @@ private:
   void EmitF80RoundNearest(ARMEmitter::Register Hi, ARMEmitter::Register Lo, ARMEmitter::Register Tmp);
   void EmitF80RoundNearest(ARMEmitter::Register Hi, ARMEmitter::Register Lo, ARMEmitter::Register Tmp, uint32_t DropBits);
 
+  // Shared label set for the range-reduction + Estrin sin(r) tail and constants
+  // shared by EmitF64Cos and EmitF64Sin.
+  struct F64TrigShared {
+    ARMEmitter::ForwardLabel CommonCore;
+    ARMEmitter::ForwardLabel InvPiPi1;
+    ARMEmitter::ForwardLabel Pi23;
+    ARMEmitter::ForwardLabel C0, C1, C2, C3, C4, C5, C6;
+  };
+
   // Shared label set for the LUT-based F64 log2 path used by both FYL2X and
-  // FYL2XP1. The pool is emitted once via EmitF64Log2Constants.
+  // FYL2XP1. The shared core and pool are emitted once via EmitF64Log2Constants.
   struct F64Log2Constants {
-    ARMEmitter::ForwardLabel One;
+    ARMEmitter::ForwardLabel CommonCore;
     ARMEmitter::ForwardLabel A0, A1, A2, A3, A4, A5, A6, A7;
     ARMEmitter::ForwardLabel Table;
   };
 
-  void EmitF64Sin();
-  void EmitF64Cos();
+  void EmitF64Cos(F64TrigShared& S);
+  void EmitF64Sin(F64TrigShared& S);
   void EmitF64Tan();
   void EmitF64F2XM1();
   void EmitF64Scale();
