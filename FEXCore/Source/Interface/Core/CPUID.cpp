@@ -25,90 +25,94 @@ $end_info$
 namespace FEXCore {
 namespace ProductNames {
 #ifdef ARCHITECTURE_arm64
-  static const char ARM_UNKNOWN[] = "Unknown ARM CPU";
-  static const char ARM_A57[] = "Cortex-A57";
-  static const char ARM_A72[] = "Cortex-A72";
-  static const char ARM_A73[] = "Cortex-A73";
-  static const char ARM_A75[] = "Cortex-A75";
-  static const char ARM_A76[] = "Cortex-A76";
-  static const char ARM_A76AE[] = "Cortex-A76AE";
-  static const char ARM_V1[] = "Neoverse V1";
-  static const char ARM_V2[] = "Neoverse V2";
-  static const char ARM_V3[] = "Neoverse V3";
-  static const char ARM_V3AE[] = "Neoverse V3AE";
-  static const char ARM_A77[] = "Cortex-A77";
-  static const char ARM_A78[] = "Cortex-A78";
-  static const char ARM_A78AE[] = "Cortex-A78AE";
-  static const char ARM_A78C[] = "Cortex-A78C";
-  static const char ARM_A710[] = "Cortex-A710";
-  static const char ARM_A715[] = "Cortex-A715";
-  static const char ARM_A720[] = "Cortex-A720";
-  static const char ARM_A725[] = "Cortex-A725";
-  static const char ARM_C1Pro[] = "C1-Pro";
-  static const char ARM_C1Premium[] = "C1-Premium";
-  static const char ARM_X1[] = "Cortex-X1";
-  static const char ARM_X1C[] = "Cortex-X1C";
-  static const char ARM_X2[] = "Cortex-X2";
-  static const char ARM_X3[] = "Cortex-X3";
-  static const char ARM_X4[] = "Cortex-X4";
-  static const char ARM_X925[] = "Cortex-X925";
-  static const char ARM_C1Ultra[] = "C1-Ultra";
-  static const char ARM_N1[] = "Neoverse N1";
-  static const char ARM_N2[] = "Neoverse N2";
-  static const char ARM_N3[] = "Neoverse N3";
-  static const char ARM_E1[] = "Neoverse E1";
-  static const char ARM_A35[] = "Cortex-A35";
-  static const char ARM_A53[] = "Cortex-A53";
-  static const char ARM_A55[] = "Cortex-A55";
-  static const char ARM_A65[] = "Cortex-A65";
-  static const char ARM_A510[] = "Cortex-A510";
-  static const char ARM_A520[] = "Cortex-A520";
-  static const char ARM_C1Nano[] = "C1-Nano";
+  // Leaves 80000002h through 80000004h each return 16 bytes. Pad the names
+  // once so even the last leaf is always a full, in-bounds copy.
+  using BrandString = char[3 * sizeof(CPUID::FunctionResults)];
 
-  static const char ARM_Kryo200[] = "Kryo 2xx";
-  static const char ARM_Kryo300[] = "Kryo 3xx";
-  static const char ARM_Kryo400[] = "Kryo 4xx/5xx";
+  static constexpr BrandString ARM_UNKNOWN = "Unknown ARM CPU";
+  static constexpr BrandString ARM_A57 = "Cortex-A57";
+  static constexpr BrandString ARM_A72 = "Cortex-A72";
+  static constexpr BrandString ARM_A73 = "Cortex-A73";
+  static constexpr BrandString ARM_A75 = "Cortex-A75";
+  static constexpr BrandString ARM_A76 = "Cortex-A76";
+  static constexpr BrandString ARM_A76AE = "Cortex-A76AE";
+  static constexpr BrandString ARM_V1 = "Neoverse V1";
+  static constexpr BrandString ARM_V2 = "Neoverse V2";
+  static constexpr BrandString ARM_V3 = "Neoverse V3";
+  static constexpr BrandString ARM_V3AE = "Neoverse V3AE";
+  static constexpr BrandString ARM_A77 = "Cortex-A77";
+  static constexpr BrandString ARM_A78 = "Cortex-A78";
+  static constexpr BrandString ARM_A78AE = "Cortex-A78AE";
+  static constexpr BrandString ARM_A78C = "Cortex-A78C";
+  static constexpr BrandString ARM_A710 = "Cortex-A710";
+  static constexpr BrandString ARM_A715 = "Cortex-A715";
+  static constexpr BrandString ARM_A720 = "Cortex-A720";
+  static constexpr BrandString ARM_A725 = "Cortex-A725";
+  static constexpr BrandString ARM_C1Pro = "C1-Pro";
+  static constexpr BrandString ARM_C1Premium = "C1-Premium";
+  static constexpr BrandString ARM_X1 = "Cortex-X1";
+  static constexpr BrandString ARM_X1C = "Cortex-X1C";
+  static constexpr BrandString ARM_X2 = "Cortex-X2";
+  static constexpr BrandString ARM_X3 = "Cortex-X3";
+  static constexpr BrandString ARM_X4 = "Cortex-X4";
+  static constexpr BrandString ARM_X925 = "Cortex-X925";
+  static constexpr BrandString ARM_C1Ultra = "C1-Ultra";
+  static constexpr BrandString ARM_N1 = "Neoverse N1";
+  static constexpr BrandString ARM_N2 = "Neoverse N2";
+  static constexpr BrandString ARM_N3 = "Neoverse N3";
+  static constexpr BrandString ARM_E1 = "Neoverse E1";
+  static constexpr BrandString ARM_A35 = "Cortex-A35";
+  static constexpr BrandString ARM_A53 = "Cortex-A53";
+  static constexpr BrandString ARM_A55 = "Cortex-A55";
+  static constexpr BrandString ARM_A65 = "Cortex-A65";
+  static constexpr BrandString ARM_A510 = "Cortex-A510";
+  static constexpr BrandString ARM_A520 = "Cortex-A520";
+  static constexpr BrandString ARM_C1Nano = "C1-Nano";
 
-  static const char ARM_Kryo200S[] = "Kryo 2xx S";
-  static const char ARM_Kryo300S[] = "Kryo 3xx S";
-  static const char ARM_Kryo400S[] = "Kryo 4xx/5xx S";
+  static constexpr BrandString ARM_Kryo200 = "Kryo 2xx";
+  static constexpr BrandString ARM_Kryo300 = "Kryo 3xx";
+  static constexpr BrandString ARM_Kryo400 = "Kryo 4xx/5xx";
 
-  static const char ARM_Denver[] = "Nvidia Denver";
-  static const char ARM_Carmel[] = "Nvidia Carmel";
-  static const char ARM_Olympus[] = "Nvidia Olympus";
+  static constexpr BrandString ARM_Kryo200S = "Kryo 2xx S";
+  static constexpr BrandString ARM_Kryo300S = "Kryo 3xx S";
+  static constexpr BrandString ARM_Kryo400S = "Kryo 4xx/5xx S";
 
-  static const char ARM_Firestorm_M1[] = "Apple Firestorm (M1)";
-  static const char ARM_Icestorm_M1[] = "Apple Icestorm (M1)";
-  static const char ARM_Firestorm_M1Pro[] = "Apple Firestorm (M1 Pro)";
-  static const char ARM_Icestorm_M1Pro[] = "Apple Icestorm (M1 Pro)";
-  static const char ARM_Firestorm_M1Max[] = "Apple Firestorm (M1 Max)";
-  static const char ARM_Icestorm_M1Max[] = "Apple Icestorm (M1 Max)";
-  static const char ARM_Avalanche_M2[] = "Apple Avalanche (M2)";
-  static const char ARM_Blizzard_M2[] = "Apple Blizzard (M2)";
-  static const char ARM_Avalanche_M2Pro[] = "Apple Avalanche (M2 Pro)";
-  static const char ARM_Blizzard_M2Pro[] = "Apple Blizzard (M2 Pro)";
-  static const char ARM_Avalanche_M2Max[] = "Apple Avalanche (M2 Max)";
-  static const char ARM_Blizzard_M2Max[] = "Apple Blizzard (M2 Max)";
-  static const char ARM_Sawtooth_M3[] = "Apple Sawtooth (M3)";
-  static const char ARM_Everest_M3[] = "Apple Everest (M3)";
-  static const char ARM_Sawtooth_M3Pro[] = "Apple Sawtooth (M3 Pro)";
-  static const char ARM_Everest_M3Pro[] = "Apple Everest (M3 Pro)";
-  static const char ARM_Sawtooth_M3Max[] = "Apple Sawtooth (M3 Max)";
-  static const char ARM_Everest_M3Max[] = "Apple Everest (M3 Max)";
-  static const char ARM_DonanP_M4[] = "Apple DonanP (M4)";
-  static const char ARM_DonanE_M4[] = "Apple DonanE (M4)";
-  static const char ARM_TahitiP_A18[] = "Apple TahitiP (A18)";
-  static const char ARM_TahitiE_A18[] = "Apple TahitiE (A18)";
-  static const char ARM_SotraP_M5[] = "Apple SotraP (M5)";
-  static const char ARM_SotraE_M5[] = "Apple SotraE (M5)";
-  static const char ARM_AppleSilicon[] = "Apple Silicon";
+  static constexpr BrandString ARM_Denver = "Nvidia Denver";
+  static constexpr BrandString ARM_Carmel = "Nvidia Carmel";
+  static constexpr BrandString ARM_Olympus = "Nvidia Olympus";
 
-  static const char ARM_ORYON_1[] = "Oryon-1";
-  static const char ARM_ORYON_3[] = "Oryon-3";
-  static const char ARM_Ampere_1[] = "AmpereOne";
-  static const char ARM_Ampere_1A[] = "AmpereOneA";
-  static const char ARM_Ampere_1B[] = "AmpereOneB";
-  static const char ARM_Ampere_1C[] = "AmpereOneC";
+  static constexpr BrandString ARM_Firestorm_M1 = "Apple Firestorm (M1)";
+  static constexpr BrandString ARM_Icestorm_M1 = "Apple Icestorm (M1)";
+  static constexpr BrandString ARM_Firestorm_M1Pro = "Apple Firestorm (M1 Pro)";
+  static constexpr BrandString ARM_Icestorm_M1Pro = "Apple Icestorm (M1 Pro)";
+  static constexpr BrandString ARM_Firestorm_M1Max = "Apple Firestorm (M1 Max)";
+  static constexpr BrandString ARM_Icestorm_M1Max = "Apple Icestorm (M1 Max)";
+  static constexpr BrandString ARM_Avalanche_M2 = "Apple Avalanche (M2)";
+  static constexpr BrandString ARM_Blizzard_M2 = "Apple Blizzard (M2)";
+  static constexpr BrandString ARM_Avalanche_M2Pro = "Apple Avalanche (M2 Pro)";
+  static constexpr BrandString ARM_Blizzard_M2Pro = "Apple Blizzard (M2 Pro)";
+  static constexpr BrandString ARM_Avalanche_M2Max = "Apple Avalanche (M2 Max)";
+  static constexpr BrandString ARM_Blizzard_M2Max = "Apple Blizzard (M2 Max)";
+  static constexpr BrandString ARM_Sawtooth_M3 = "Apple Sawtooth (M3)";
+  static constexpr BrandString ARM_Everest_M3 = "Apple Everest (M3)";
+  static constexpr BrandString ARM_Sawtooth_M3Pro = "Apple Sawtooth (M3 Pro)";
+  static constexpr BrandString ARM_Everest_M3Pro = "Apple Everest (M3 Pro)";
+  static constexpr BrandString ARM_Sawtooth_M3Max = "Apple Sawtooth (M3 Max)";
+  static constexpr BrandString ARM_Everest_M3Max = "Apple Everest (M3 Max)";
+  static constexpr BrandString ARM_DonanP_M4 = "Apple DonanP (M4)";
+  static constexpr BrandString ARM_DonanE_M4 = "Apple DonanE (M4)";
+  static constexpr BrandString ARM_TahitiP_A18 = "Apple TahitiP (A18)";
+  static constexpr BrandString ARM_TahitiE_A18 = "Apple TahitiE (A18)";
+  static constexpr BrandString ARM_SotraP_M5 = "Apple SotraP (M5)";
+  static constexpr BrandString ARM_SotraE_M5 = "Apple SotraE (M5)";
+  static constexpr BrandString ARM_AppleSilicon = "Apple Silicon";
+
+  static constexpr BrandString ARM_ORYON_1 = "Oryon-1";
+  static constexpr BrandString ARM_ORYON_3 = "Oryon-3";
+  static constexpr BrandString ARM_Ampere_1 = "AmpereOne";
+  static constexpr BrandString ARM_Ampere_1A = "AmpereOneA";
+  static constexpr BrandString ARM_Ampere_1B = "AmpereOneB";
+  static constexpr BrandString ARM_Ampere_1C = "AmpereOneC";
 #endif
 } // namespace ProductNames
 
@@ -193,7 +197,7 @@ void CPUIDEmu::SetupHostHybridFlag() {
     uint8_t Implementer;
     uint16_t Part;
     bool DefaultBig; // Defaults to a big core
-    const char* ProductName {};
+    const ProductNames::BrandString& ProductName {ProductNames::ARM_UNKNOWN};
   };
 
   // CPU priority order
@@ -410,7 +414,7 @@ void CPUIDEmu::SetupHostHybridFlag() {
 
       Data.IsBig = FoundBig;
       if (MIDR) {
-        Data.ProductName = MIDR->ProductName ?: ProductNames::ARM_UNKNOWN;
+        Data.ProductName = MIDR->ProductName;
       } else {
         Data.ProductName = ProductNames::ARM_UNKNOWN;
       }
@@ -424,7 +428,7 @@ void CPUIDEmu::SetupHostHybridFlag() {
 
       PerCPUData[i].IsBig = true;
       if (MIDROption) {
-        PerCPUData[i].ProductName = MIDROption->ProductName ?: ProductNames::ARM_UNKNOWN;
+        PerCPUData[i].ProductName = MIDROption->ProductName;
       } else {
         PerCPUData[i].ProductName = ProductNames::ARM_UNKNOWN;
       }
@@ -437,7 +441,7 @@ uint64_t GetCycleCounterFrequency() {
   return 0;
 }
 
-void CPUIDEmu::SetupHostHybridFlag() {}
+void CPUIDEmu::SetupHostHybridFlag() { }
 
 #endif
 
@@ -1167,23 +1171,21 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0004h(uint32_t Leaf) con
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0002h(uint32_t Leaf, uint32_t CPU) const {
   FEXCore::CPUID::FunctionResults Res {};
   auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
-  memcpy(&Res, Data.ProductName, std::min(strlen(Data.ProductName), sizeof(FEXCore::CPUID::FunctionResults)));
+  memcpy(&Res, Data.ProductName, sizeof(Res));
   return Res;
 }
 
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0003h(uint32_t Leaf, uint32_t CPU) const {
   FEXCore::CPUID::FunctionResults Res {};
   auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
-  const auto RemainingStringSize = std::max<ssize_t>(0, strlen(Data.ProductName) - 16);
-  memcpy(&Res, Data.ProductName + 16, std::min<size_t>(RemainingStringSize, sizeof(FEXCore::CPUID::FunctionResults)));
+  memcpy(&Res, Data.ProductName + sizeof(Res), sizeof(Res));
   return Res;
 }
 
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0004h(uint32_t Leaf, uint32_t CPU) const {
   FEXCore::CPUID::FunctionResults Res {};
   auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
-  const auto RemainingStringSize = std::max<ssize_t>(0, strlen(Data.ProductName) - 32);
-  memcpy(&Res, Data.ProductName + 32, std::min<size_t>(RemainingStringSize, sizeof(FEXCore::CPUID::FunctionResults)));
+  memcpy(&Res, Data.ProductName + 2 * sizeof(Res), sizeof(Res));
   return Res;
 }
 

@@ -1117,17 +1117,44 @@ static bool HandleCASAL(uint64_t* GPRs, uint32_t Instr, EmulatedAtomicState& Ato
   return RunCASAL(GPRs, Size, DesiredReg, ExpectedReg, AddressReg, AtomicState);
 }
 
+// CLR, EOR and SET have a neutral operand outside the accessed bytes. Use
+// one ordered RMW on the same enclosing word as DoCAS16/32, even when a
+// neighbouring byte is contended. ADD can carry into a neighbour.
+template<typename T, typename Wide>
+static T DoBitwise(uint8_t Op, T Source, uint64_t Addr) {
+  const size_t Shift = (Addr & (sizeof(Wide) - 1)) * 8;
+  const Wide Bits = static_cast<Wide>(Source) << Shift;
+  const std::atomic_ref<Wide> Word {*reinterpret_cast<Wide*>(Addr & ~(sizeof(Wide) - 1))};
+  switch (Op) {
+  case ATOMIC_CLR_OP: return Word.fetch_and(~Bits) >> Shift;
+  case ATOMIC_EOR_OP: return Word.fetch_xor(Bits) >> Shift;
+  case ATOMIC_SET_OP: return Word.fetch_or(Bits) >> Shift;
+  default: FEX_UNREACHABLE;
+  }
+}
+
 static bool HandleAtomicMemOp(uint32_t Instr, uint64_t* GPRs, EmulatedAtomicState& AtomicState) {
-  uint32_t Size = 1 << (Instr >> 30);
-  uint32_t ResultReg = Instr & 0b11111;
-  uint32_t SourceReg = (Instr >> 16) & 0b11111;
-  uint32_t AddressReg = (Instr >> 5) & 0b11111;
+  const uint32_t Size = 1U << (Instr >> 30);
+  const uint32_t ResultReg = GetRdReg(Instr);
+  const uint32_t SourceReg = GetRmReg(Instr);
+  const uint64_t Addr = GPRs[GetRnReg(Instr)];
+  const uint8_t Op = (Instr >> 12) & 0xF;
+  const uint64_t Source = SourceReg == 31 ? 0 : GPRs[SourceReg];
 
-  uint64_t Addr = GPRs[AddressReg];
-
-  uint8_t Op = (Instr >> 12) & 0xF;
-
-  uint64_t Source = SourceReg == 31 ? 0 : GPRs[SourceReg];
+  if (Op >= ATOMIC_CLR_OP && Op <= ATOMIC_SET_OP && (Size == 2 || Size == 4) && (Addr & 7) <= 8 - Size) {
+    uint64_t Result;
+    if (Size == 4) {
+      Result = DoBitwise<uint32_t, uint64_t>(Op, Source, Addr);
+    } else if ((Addr & 3) == 3) {
+      Result = DoBitwise<uint16_t, uint64_t>(Op, Source, Addr);
+    } else {
+      Result = DoBitwise<uint16_t, uint32_t>(Op, Source, Addr);
+    }
+    if (ResultReg != 31) {
+      GPRs[ResultReg] = Result;
+    }
+    return true;
+  }
 
   if (Size == 2) {
     auto NOPExpected = [](uint16_t SrcVal, uint16_t) -> uint16_t {
@@ -1696,41 +1723,58 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   AtomicState.Address = GPRs[AddrReg];
   AtomicState.StrictLock = CTX->Config.StrictInProcessSplitLocks ? &CTX->StrictSplitLockMutex : nullptr;
 
+  // Non-JIT code emulates these loads and stores directly. The JIT handles
+  // exclusive sequences or backpatches the access below. All four encodings
+  // have a fixed Rm field, unlike the register operands of CAS and LSE ops.
+  if (!IsJIT && GetRmReg(Instr) == 31) [[unlikely]] {
+    switch (Instr & LDAXR_MASK) {
+    case LDAR_INST:
+    case LDAPR_INST:
+    case LDAXR_INST: {
+      auto* Store = (Instr & LDAXR_MASK) == LDAXR_INST ? &Thread->ExclusiveStore : nullptr;
+      if (HandleAtomicLoad(Instr, GPRs, 0, Store)) {
+        return 4;
+      }
+      LogMan::Msg::EFmt("Unhandled non-JIT SIGBUS load: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, Instr);
+      return std::nullopt;
+    }
+    case STLR_INST:
+      if (HandleAtomicStore(Instr, GPRs, 0, AtomicState)) {
+        return 4;
+      }
+      LogMan::Msg::EFmt("Unhandled non-JIT SIGBUS STLR*: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, Instr);
+      return std::nullopt;
+    }
+  }
+
+  // These instructions are emulated the same way for JIT and non-JIT code.
+  if ((Instr & CASAL_MASK) == CASAL_INST) {
+    if (HandleCASAL(GPRs, Instr, AtomicState)) {
+      return 4;
+    }
+    LogMan::Msg::EFmt("Unhandled JIT SIGBUS CASAL: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, Instr);
+    return std::nullopt;
+  }
+
+  if ((Instr & CASPAL_MASK) == CASPAL_INST) {
+    if (HandleCASPAL(Instr, GPRs, AtomicState)) {
+      return 4;
+    }
+    LogMan::Msg::EFmt("Unhandled JIT SIGBUS CASPAL: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, Instr);
+    return std::nullopt;
+  }
+
+  // LDAPR shares the atomic memory encoding. JIT code needs its load backpatched below.
+  if ((Instr & ATOMIC_MEM_MASK) == ATOMIC_MEM_INST && (Instr & LDAXR_MASK) != LDAPR_INST) {
+    if (HandleAtomicMemOp(Instr, GPRs, AtomicState)) {
+      return 4;
+    }
+    LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}: PC: 0x{:x} Instruction: 0x{:08x}\n", (Instr >> 12) & 0xF, ProgramCounter, Instr);
+    return std::nullopt;
+  }
+
   if (!IsJIT) [[unlikely]] {
-    if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL
-      if (ArchHelpers::Arm64::HandleCASPAL(Instr, GPRs, AtomicState)) {
-        // Skip this instruction now
-        return 4;
-      } else {
-        LogMan::Msg::EFmt("Unhandled JIT SIGBUS CASPAL: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
-        return std::nullopt;
-      }
-    } else if ((Instr & ArchHelpers::Arm64::CASAL_MASK) == ArchHelpers::Arm64::CASAL_INST) { // CASAL
-      if (ArchHelpers::Arm64::HandleCASAL(GPRs, Instr, AtomicState)) {
-        // Skip this instruction now
-        return 4;
-      } else {
-        LogMan::Msg::EFmt("Unhandled JIT SIGBUS CASAL: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
-        return std::nullopt;
-      }
-    } else if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
-               (Instr & LDAXR_MASK) == LDAPR_INST) { // LDAPR*
-      if (ArchHelpers::Arm64::HandleAtomicLoad(Instr, GPRs, 0)) {
-        // Skip this instruction now
-        return 4;
-      } else {
-        LogMan::Msg::EFmt("Unhandled JIT SIGBUS LDAR*: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
-        return std::nullopt;
-      }
-    } else if ((Instr & LDAXR_MASK) == STLR_INST) { // STLR*
-      if (ArchHelpers::Arm64::HandleAtomicStore(Instr, GPRs, 0, AtomicState)) {
-        // Skip this instruction now
-        return 4;
-      } else {
-        LogMan::Msg::EFmt("Unhandled JIT SIGBUS STLR*: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
-        return std::nullopt;
-      }
-    } else if ((Instr & RCPC2_MASK) == LDAPUR_INST) { // LDAPUR*
+    if ((Instr & RCPC2_MASK) == LDAPUR_INST) { // LDAPUR*
       // Extract the 9-bit offset from the instruction
       int32_t Offset = static_cast<int32_t>(Instr) << 11 >> 23;
       if (ArchHelpers::Arm64::HandleAtomicLoad(Instr, GPRs, Offset)) {
@@ -1750,10 +1794,6 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
         LogMan::Msg::EFmt("Unhandled JIT SIGBUS LDLUR*: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
         return std::nullopt;
       }
-    } else if ((Instr & ArchHelpers::Arm64::LDAXR_MASK) == ArchHelpers::Arm64::LDAXR_INST) { // LDAXR*
-      if (ArchHelpers::Arm64::HandleAtomicLoad(Instr, GPRs, 0, &Thread->ExclusiveStore)) {
-        return 4;
-      }
     } else if ((Instr & ArchHelpers::Arm64::STLXR_MASK) == ArchHelpers::Arm64::STLXR_INST) { // STLXR*
       uint32_t StatusReg = Instr << 11 >> 27;
       // // Emulate exclusive store by validating the address and value against the last unaligned LDAXR*.
@@ -1772,15 +1812,6 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
         Thread->ExclusiveStore.Size = 0;
         return 4;
       }
-    } else if ((Instr & ArchHelpers::Arm64::ATOMIC_MEM_MASK) == ArchHelpers::Arm64::ATOMIC_MEM_INST) { // Atomic memory op
-      if (ArchHelpers::Arm64::HandleAtomicMemOp(Instr, GPRs, AtomicState)) {
-        // Skip this instruction now
-        return 4;
-      } else {
-        uint8_t Op = (PC[0] >> 12) & 0xF;
-        LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}: PC: 0x{:x} Instruction: 0x{:08x}\n", Op, ProgramCounter, PC[0]);
-        return std::nullopt;
-      }
     }
 
     LogMan::Msg::EFmt("Unhandled non-JIT atomic");
@@ -1788,37 +1819,7 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   }
 
   // Check some instructions first that don't do any backpatching.
-  if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL
-    if (ArchHelpers::Arm64::HandleCASPAL(Instr, GPRs, AtomicState)) {
-      // Skip this instruction now
-      return 4;
-    } else {
-      LogMan::Msg::EFmt("Unhandled JIT SIGBUS CASPAL: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
-      return std::nullopt;
-    }
-  } else if ((Instr & ArchHelpers::Arm64::CASAL_MASK) == ArchHelpers::Arm64::CASAL_INST) { // CASAL
-    if (ArchHelpers::Arm64::HandleCASAL(GPRs, Instr, AtomicState)) {
-      // Skip this instruction now
-      return 4;
-    } else {
-      LogMan::Msg::EFmt("Unhandled JIT SIGBUS CASAL: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
-      return std::nullopt;
-    }
-  } else if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
-             (Instr & LDAXR_MASK) == LDAPR_INST || // LDAPR*
-             (Instr & LDAXR_MASK) == STLR_INST) {  // STLR*
-    // This must fall through to the spin-lock implementation below.
-    // This mask has a partial overlap with ATOMIC_MEM_INST so we need to check this here.
-  } else if ((Instr & ArchHelpers::Arm64::ATOMIC_MEM_MASK) == ArchHelpers::Arm64::ATOMIC_MEM_INST) { // Atomic memory op
-    if (ArchHelpers::Arm64::HandleAtomicMemOp(Instr, GPRs, AtomicState)) {
-      // Skip this instruction now
-      return 4;
-    } else {
-      uint8_t Op = (PC[0] >> 12) & 0xF;
-      LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}: PC: 0x{:x} Instruction: 0x{:08x}\n", Op, ProgramCounter, PC[0]);
-      return std::nullopt;
-    }
-  } else if ((Instr & ArchHelpers::Arm64::LDAXR_MASK) == ArchHelpers::Arm64::LDAXR_INST) { // LDAXR*
+  if ((Instr & ArchHelpers::Arm64::LDAXR_MASK) == ArchHelpers::Arm64::LDAXR_INST) { // LDAXR*
     uint64_t BytesToSkip = ArchHelpers::Arm64::HandleAtomicLoadstoreExclusive(ProgramCounter, GPRs, AtomicState);
     if (BytesToSkip) {
       // Skip this instruction now
