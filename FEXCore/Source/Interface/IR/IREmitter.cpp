@@ -7,6 +7,7 @@ $end_info$
 */
 
 #include "Interface/IR/IREmitter.h"
+#include "Interface/IR/RegisterAllocationData.h"
 
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/EnumUtils.h>
@@ -1063,6 +1064,114 @@ IREmitter::IRPair<IROp_Rbit> IREmitter::_Rbit(FEXCore::IR::OpSize Size, OrderedN
     }
   }
   return IREmitterBase::_Rbit(Size, Src);
+}
+
+namespace {
+  // The dispatcher flushes fixed registers between guest instructions.
+  // Look through an adjacent store/load of the same vector, leaving both
+  // nodes intact for other users and for architectural state at exits.
+  Ref LaneProducer(IREmitter& Emit, Ref Vector) {
+    const auto* Header = Emit.GetOpHeader(Emit.WrapNode(Vector));
+    if (Header->Op != OP_LOADREGISTER || Vector != Emit.GetWriteCursor() || Vector->Header.Previous.IsInvalid()) {
+      return Vector;
+    }
+    const auto* Load = Header->C<IROp_LoadRegister>();
+    const auto* Store = Emit.GetOpHeader(Vector->Header.Previous);
+    if (Store->Op != OP_STOREREGISTER || Store->Size != Header->Size || Load->Class != RegClass::FPR) {
+      return Vector;
+    }
+    const PhysicalRegister Dest {Emit.UnwrapNode(Vector->Header.Previous)};
+    const auto Value = Store->C<IROp_StoreRegister>()->Value;
+    // A VEX.128 write may store a 128-bit value in a 256-bit register.
+    // The lane checks below use the producer's own size in that case.
+    if (Dest.AsRegClass() != RegClass::FPRFixed || Dest.Reg != Load->Reg || Value.IsInvalid() || !Value.IsPointer() ||
+        Emit.GetOpHeader(Value)->Size > Header->Size) {
+      return Vector;
+    }
+    return Emit.UnwrapNode(Value);
+  }
+
+  bool IsZeroCastLane(const IROp_Header* Op, OpSize ElementSize, uint8_t Index) {
+    return Op->Op == OP_VCASTFROMGPR && Index * OpSizeToSize(ElementSize) >= OpSizeToSize(Op->ElementSize) &&
+           Index < NumElements(Op->Size, ElementSize);
+  }
+
+  // Find a lane whose low bits come directly from a GPR. Never forward a
+  // wider read across a cast's zero extension or an insert's lane boundary.
+  Ref GetLaneGPR(IREmitter& Emit, const IROp_Header* Op, OpSize ElementSize, uint8_t Index) {
+    OrderedNodeWrapper Src {};
+    const unsigned Offset = Index * OpSizeToSize(ElementSize);
+    switch (Op->Op) {
+    case OP_VCASTFROMGPR:
+      if (Index == 0) {
+        Src = Op->C<IROp_VCastFromGPR>()->Src;
+      }
+      break;
+    case OP_VINSGPR: {
+      const auto* Ins = Op->C<IROp_VInsGPR>();
+      if (Offset == Ins->DestIdx * OpSizeToSize(Op->ElementSize)) {
+        Src = Ins->Src;
+      }
+      break;
+    }
+    case OP_VDUPFROMGPR:
+      if ((Offset & (OpSizeToSize(Op->ElementSize) - 1)) == 0) {
+        Src = Op->C<IROp_VDupFromGPR>()->Src;
+      }
+      break;
+    case OP_VLOADTWOGPRS: {
+      const auto* Pair = Op->C<IROp_VLoadTwoGPRs>();
+      if (Offset == 0 || Offset == sizeof(uint64_t)) {
+        Src = Offset == 0 ? Pair->Lower : Pair->Upper;
+      }
+      break;
+    }
+    default: return nullptr;
+    }
+    if (Src.IsInvalid() || !Src.IsPointer() || ElementSize > Op->ElementSize || Offset + OpSizeToSize(ElementSize) > OpSizeToSize(Op->Size)) {
+      return nullptr;
+    }
+    return Emit.UnwrapNode(Src);
+  }
+} // namespace
+
+IREmitter::IRPair<IROp_VDupElement> IREmitter::_VDupElement(OpSize RegisterSize, OpSize ElementSize, Ref Vector, uint8_t Index) {
+  if ((RegisterSize == OpSize::i128Bit || RegisterSize == OpSize::i256Bit) && ElementSize >= OpSize::i8Bit &&
+      ElementSize <= OpSize::i64Bit && IsAppendingInCurrentBlock()) {
+    Ref Producer = LaneProducer(*this, Vector);
+    const auto* Op = Producer->Op(DualListData.DataBegin());
+    if ((Op->Op == OP_VDUPELEMENT || Op->Op == OP_VDUPFROMGPR) && Op->Size == RegisterSize && Op->ElementSize == ElementSize &&
+        Index < NumElements(RegisterSize, ElementSize)) {
+      return WrapFolded<IROp_VDupElement>(Producer);
+    }
+    if (IsZeroCastLane(Op, ElementSize, Index)) {
+      return WrapFolded<IROp_VDupElement>(_VectorImm(RegisterSize, OpSize::i8Bit, 0).Node);
+    }
+    // MOVD/Q or PINSR followed by a broadcast can use DUP directly from
+    // the integer register, without a dependent FMOV/INS and lane DUP.
+    if (Ref Src = GetLaneGPR(*this, Op, ElementSize, Index); Src && !IsValueInlineConstant(WrapNode(Src))) {
+      return WrapFolded<IROp_VDupElement>(_VDupFromGPR(RegisterSize, ElementSize, Src).Node);
+    }
+  }
+  return IREmitterBase::_VDupElement(RegisterSize, ElementSize, Vector, Index);
+}
+
+IREmitter::IRPair<IROp_VExtractToGPR> IREmitter::_VExtractToGPR(OpSize RegisterSize, OpSize ElementSize, Ref Vector, uint8_t Index) {
+  if (ElementSize >= OpSize::i8Bit && ElementSize <= OpSize::i64Bit && IsAppendingInCurrentBlock()) {
+    Ref Producer = LaneProducer(*this, Vector);
+    const auto* Op = Producer->Op(DualListData.DataBegin());
+    if (IsZeroCastLane(Op, ElementSize, Index)) {
+      return WrapFolded<IROp_VExtractToGPR>(EmitFoldedConstant(0));
+    }
+    if (Ref Src = GetLaneGPR(*this, Op, ElementSize, Index)) {
+      // UMOV zero-extends even when the source GPR had dirty upper bits.
+      if (ElementSize == OpSize::i64Bit && CanReturnExisting(ElementSize, Src)) {
+        return WrapFolded<IROp_VExtractToGPR>(Src);
+      }
+      return WrapFolded<IROp_VExtractToGPR>(_Bfe(std::max(ElementSize, OpSize::i32Bit), OpSizeAsBits(ElementSize), 0, Src).Node);
+    }
+  }
+  return IREmitterBase::_VExtractToGPR(RegisterSize, ElementSize, Vector, Index);
 }
 
 IREmitter::IRPair<IROp_Bfe> IREmitter::_Bfe(FEXCore::IR::OpSize Size, uint8_t Width, uint8_t lsb, OrderedNode* Src) {

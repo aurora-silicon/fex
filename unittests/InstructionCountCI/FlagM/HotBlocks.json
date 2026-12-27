@@ -639,7 +639,7 @@
     },
     "bytemark strsift": {
       "x86InstructionCount": 15,
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 14,
       "x86Insts": [
         "mov    rsi,rdx",
         "and    rsi,0xfffffffffffffffc",
@@ -659,8 +659,7 @@
       ],
       "ExpectedArm64ASM": [
         "and x10, x5, #0xfffffffffffffffc",
-        "fmov d16, x7",
-        "dup v16.2d, v16.d[0]",
+        "dup v16.2d, x7",
         "ldr x11, [x8, #32]",
         "add x11, x11, x17, lsl #3",
         "mov w12, #0x0",

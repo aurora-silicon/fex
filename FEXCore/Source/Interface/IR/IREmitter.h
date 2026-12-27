@@ -689,6 +689,8 @@ public:
   using IREmitterBase::_UMax;
   using IREmitterBase::_UMin;
   using IREmitterBase::_UMul;
+  using IREmitterBase::_VDupElement;
+  using IREmitterBase::_VExtractToGPR;
   using IREmitterBase::_Xor;
 
   IRPair<IROp_Select> Select01(FEXCore::IR::OpSize CompareSize, CondClass Cond, OrderedNode* Cmp1, OrderedNode* Cmp2) {
@@ -792,6 +794,8 @@ public:
   IRPair<IROp_And> _And(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_Or> _Or(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_Orlshl> _Orlshl(OpSize Size, Ref Src1, Ref Src2, uint8_t BitShift);
+  IRPair<IROp_VDupElement> _VDupElement(OpSize RegisterSize, OpSize ElementSize, Ref Vector, uint8_t Index);
+  IRPair<IROp_VExtractToGPR> _VExtractToGPR(OpSize RegisterSize, OpSize ElementSize, Ref Vector, uint8_t Index);
   IRPair<IROp_Xor> _Xor(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_Andn> _Andn(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_Lshl> _Lshl(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
