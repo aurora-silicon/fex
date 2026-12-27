@@ -318,65 +318,55 @@
       ]
     },
     "insertq xmm0, xmm1, 0, 0": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "SSE4a",
         "0xf2 0x0f 0x78"
       ],
       "ExpectedArm64ASM": [
-        "movi d2, #0xffffffffffffffff",
-        "bit v16.8b, v17.8b, v2.8b"
+        "mov v16.8b, v17.8b"
       ]
     },
     "insertq xmm0, xmm1, 64, 0": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "SSE4a",
         "0xf2 0x0f 0x78"
       ],
       "ExpectedArm64ASM": [
-        "movi d2, #0xffffffffffffffff",
-        "bit v16.8b, v17.8b, v2.8b"
+        "mov v16.8b, v17.8b"
       ]
     },
     "insertq xmm0, xmm1, 32, 32": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "SSE4a",
         "0xf2 0x0f 0x78"
       ],
       "ExpectedArm64ASM": [
-        "movi d2, #0xffffffff",
-        "and v3.8b, v17.8b, v2.8b",
-        "shl v3.2d, v3.2d, #32",
-        "shl v2.2d, v2.2d, #32",
-        "bic v2.8b, v16.8b, v2.8b",
-        "orr v16.8b, v2.8b, v3.8b"
+        "zip1 v16.2s, v16.2s, v17.2s"
       ]
     },
     "insertq xmm0, xmm1": {
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 13,
       "Comment": [
         "SSE4a",
         "0xf2 0x0f 0x79"
       ],
       "ExpectedArm64ASM": [
-        "dup v2.2d, v17.d[1]",
-        "mov w0, #0x3f",
-        "dup v3.2d, x0",
-        "and v4.8b, v2.8b, v3.8b",
-        "ushr v2.2d, v2.2d, #8",
-        "and v2.8b, v2.8b, v3.8b",
-        "mov x20, v4.d[0]",
+        "mov x20, v16.d[0]",
+        "mov x21, v17.d[0]",
+        "mov x22, v17.d[1]",
+        "lsr x23, x22, #8",
         "mov x0, #0xffffffffffffffff",
-        "neg x1, x20",
-        "lsr x20, x0, x1",
-        "fmov d3, x20",
-        "and v4.16b, v17.16b, v3.16b",
-        "ushl v4.2d, v4.2d, v2.2d",
-        "ushl v3.2d, v3.2d, v2.2d",
-        "bic v2.8b, v16.8b, v3.8b",
-        "orr v16.8b, v2.8b, v4.8b"
+        "neg x1, x22",
+        "lsr x22, x0, x1",
+        "and x21, x21, x22",
+        "lsl x21, x21, x23",
+        "lsl x22, x22, x23",
+        "bic x20, x20, x22",
+        "orr x20, x20, x21",
+        "fmov d16, x20"
       ]
     },
     "haddps xmm0, xmm1": {

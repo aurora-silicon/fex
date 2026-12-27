@@ -796,59 +796,51 @@
       ]
     },
     "extrq xmm0, 64, 0": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "SSE4a",
         "0x66 0x0f 0x78"
       ],
       "ExpectedArm64ASM": [
-        "movi d2, #0xffffffffffffffff",
-        "and v16.16b, v16.16b, v2.16b"
+        "mov v16.8b, v16.8b"
       ]
     },
     "extrq xmm0, 32, 32": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "SSE4a",
         "0x66 0x0f 0x78"
       ],
       "ExpectedArm64ASM": [
-        "ushr v2.2d, v16.2d, #32",
-        "movi d3, #0xffffffff",
-        "and v16.16b, v2.16b, v3.16b"
+        "ushr v16.2d, v16.2d, #32"
       ]
     },
     "extrq xmm0, 0, 0": {
-      "ExpectedInstructionCount": 2,
+      "ExpectedInstructionCount": 1,
       "Comment": [
         "SSE4a",
         "0x66 0x0f 0x78"
       ],
       "ExpectedArm64ASM": [
-        "movi d2, #0xffffffffffffffff",
-        "and v16.16b, v16.16b, v2.16b"
+        "mov v16.8b, v16.8b"
       ]
     },
     "extrq xmm0, xmm1": {
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "SSE4a",
         "0x66 0x0f 0x79"
       ],
       "ExpectedArm64ASM": [
-        "mov w0, #0x3f",
-        "dup v2.2d, x0",
-        "and v3.8b, v17.8b, v2.8b",
-        "ushr v4.2d, v17.2d, #8",
-        "and v2.8b, v4.8b, v2.8b",
-        "neg v0.2d, v2.2d",
-        "ushl v2.2d, v16.2d, v0.2d",
-        "mov x20, v3.d[0]",
+        "mov x20, v16.d[0]",
+        "mov x21, v17.d[0]",
+        "lsr x22, x21, #8",
+        "lsr x20, x20, x22",
         "mov x0, #0xffffffffffffffff",
-        "neg x1, x20",
-        "lsr x20, x0, x1",
-        "fmov d3, x20",
-        "and v16.16b, v2.16b, v3.16b"
+        "neg x1, x21",
+        "lsr x21, x0, x1",
+        "and x20, x20, x21",
+        "fmov d16, x20"
       ]
     },
     "haddpd xmm0, xmm1": {

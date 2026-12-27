@@ -526,7 +526,7 @@
     },
     "Narrow cmp byte mem 0x31 + lahf (must not promote)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 20,
       "x86Insts": [
         "cmp byte [rdi], 0x31",
         "lahf",
@@ -545,9 +545,8 @@
         "orr x20, x20, x21, lsl #4",
         "eor w0, w26, w26, lsr #4",
         "eor w0, w0, w0, lsr #2",
-        "eor w21, w0, w0, lsr #1",
-        "orr x21, x21, #0xfffffffffffffffe",
-        "orn x20, x20, x21, ror #62",
+        "eon w21, w0, w0, lsr #1",
+        "bfi x20, x21, #2, #1",
         "mrs x21, nzcv",
         "and x21, x21, #0xc0000000",
         "orr x20, x20, x21, lsr #24",

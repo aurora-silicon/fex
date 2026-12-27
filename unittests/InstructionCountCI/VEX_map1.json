@@ -5015,22 +5015,21 @@
       ]
     },
     "vpmaddwd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "Map 1 0b01 0xf5 256-bit"
       ],
       "ExpectedArm64ASM": [
-        "smullb z0.s, z17.h, z18.h",
-        "smullt z1.s, z17.h, z18.h",
-        "zip1 z2.s, z0.s, z1.s",
-        "smullb z0.s, z17.h, z18.h",
-        "smullt z1.s, z17.h, z18.h",
-        "zip2 z3.s, z0.s, z1.s",
-        "movprfx z0, z2",
-        "addp z0.s, p7/m, z0.s, z3.s",
-        "uzp2 z1.s, z0.s, z0.s",
-        "uzp1 z16.s, z0.s, z0.s",
-        "splice z16.d, p6, z16.d, z1.d"
+        "mov z2.q, z17.q[1]",
+        "mov z3.q, z18.q[1]",
+        "smull v4.4s, v17.4h, v18.4h",
+        "smull2 v5.4s, v17.8h, v18.8h",
+        "addp v4.4s, v4.4s, v5.4s",
+        "smull v5.4s, v2.4h, v3.4h",
+        "smull2 v2.4s, v2.8h, v3.8h",
+        "addp v2.4s, v5.4s, v2.4s",
+        "mov z1.q, q2",
+        "sel z16.b, p6, z4.b, z1.b"
       ]
     },
     "vpsadbw xmm0, xmm1, xmm2": {

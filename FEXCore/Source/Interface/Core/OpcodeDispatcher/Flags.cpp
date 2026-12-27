@@ -213,17 +213,9 @@ Ref OpDispatchBuilder::GetPackedRFLAG(uint32_t FlagsMask) {
         Original = _Orlshl(OpSize::i64Bit, Original, GetAPFLGBit(APFLG_PF_BIT), FEXCore::X86State::RFLAG_PF_RAW_LOC);
       }
     } else {
-      // Raw PF value needs to have its bottom bit masked out and inverted. The
-      // naive sequence is and/eor/orlshl. But we can do the inversion implicitly
-      // instead.
-      // Set every bit except the bottommost.
-      auto OnesInvPF = _Or(OpSize::i64Bit, LoadPFRaw(false, false), _InlineConstant(~1ull));
-
-      // Rotate the bottom bit to the appropriate location for PF, so we get
-      // something like 111P1111. Then invert that to get 000p0000. Then OR that
-      // into the flags. This is 1 A64 instruction :-)
-      auto RightRotation = 64 - FEXCore::X86State::RFLAG_PF_RAW_LOC;
-      Original = _Ornror(OpSize::i64Bit, Original, OnesInvPF, RightRotation);
+      // LoadPFRaw(false, true) leaves architectural PF in bit 0 (upper bits undefined)
+      // using eor/eor/eon; BFI inserts strictly bit 0 into bit 2 without an extra mask op.
+      Original = _Bfi(OpSize::i64Bit, 1, FEXCore::X86State::RFLAG_PF_RAW_LOC, Original, LoadPFRaw(false, true));
     }
   }
 
@@ -941,6 +933,37 @@ void OpDispatchBuilder::CalculateFlags_ShiftLeftImmediate(IR::OpSize SrcSize, Re
     return;
   }
 
+  const auto SrcSizeBits = IR::OpSizeAsBits(SrcSize);
+
+  if (!DoubleWide && Shift >= SrcSizeBits) {
+    // Narrow single-wide shift >= operand width guarantees an all-zero architectural result:
+    // SF=0, ZF=1, CF=0, OF=0, PF=1, AF=undefined.
+    HandleNZ00Write();
+    InvalidateAF();
+    auto InlineZero = _InlineConstant(0);
+    CalculatePFAFFromHost(_SubWithFlags(OpSize::i32Bit, InlineZero, InlineZero));
+    CFInverted = true;
+    return;
+  }
+
+  if (Shift == 1 && SrcSize >= OpSize::i32Bit) {
+    // For 32/64-bit left-shift-by-1 (e.g. SHLD r32/r64, r32/r64, 1), UnmaskedRes = 2*Src1 + UnmaskedRes[0].
+    // Evaluating ADCS(Src1, Src1, C = UnmaskedRes[0]) produces exact SF, ZF, CF (non-inverted),
+    // OF (= Src1[MSB] ^ UnmaskedRes[MSB]), and APFLG PF in one flag-setting instruction.
+    HandleNZCVWrite();
+    if (CTX->HostFeatures.SupportsFlagM) {
+      _RmifNZCV(UnmaskedRes, 63, 0b0010 /* nzCv */);
+    } else {
+      Ref CarryBit = _And(OpSize::i32Bit, UnmaskedRes, _InlineConstant(1));
+      _SubNZCV(OpSize::i32Bit, CarryBit, _InlineConstant(1));
+    }
+    _AdcNZCV(SrcSize, Src1, Src1);
+    CFInverted = false;
+    CalculatePFAFFromHost(UnmaskedRes);
+    InvalidateAF();
+    return;
+  }
+
   auto OpSize = SrcSize == OpSize::i64Bit ? OpSize::i64Bit : OpSize::i32Bit;
 
   SetNZ_ZeroCV(SrcSize, UnmaskedRes);
@@ -953,7 +976,6 @@ void OpDispatchBuilder::CalculateFlags_ShiftLeftImmediate(IR::OpSize SrcSize, Re
     //
     // - Double-wide shift has UB when shift is GREATER-THAN operand.
     // - Single-wide shift has UB when shift is GREATER-THAN-EQUAL operand.
-    const auto SrcSizeBits = IR::OpSizeAsBits(SrcSize);
     const bool ShouldSetCF = DoubleWide ? (Shift <= SrcSizeBits) : (Shift < SrcSizeBits);
     if (ShouldSetCF) {
       SetCFDirect(Src1, SrcSizeBits - Shift, true);
@@ -967,7 +989,7 @@ void OpDispatchBuilder::CalculateFlags_ShiftLeftImmediate(IR::OpSize SrcSize, Re
   // In the case of left shift. OF is only set from the result of <Top Source Bit> XOR <Top Result Bit>
   if (Shift == 1) {
     auto Xor = _Xor(OpSize, UnmaskedRes, Src1);
-    SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(Xor, IR::OpSizeAsBits(SrcSize) - 1, true);
+    SetRFLAG<FEXCore::X86State::RFLAG_OF_RAW_LOC>(Xor, SrcSizeBits - 1, true);
   } else {
     // Undefined, we choose to zero as part of SetNZ_ZeroCV
   }
@@ -998,7 +1020,9 @@ void OpDispatchBuilder::CalculateFlags_SignShiftRightImmediate(IR::OpSize SrcSiz
     return;
   }
 
-  SetNZ_ZeroCV(SrcSize, Res);
+  // Narrow immediate SAR produces a sign-extended 32-bit value via SBFX, so 32-bit cmp #0
+  // matches narrow SF/ZF/PF directly (avoiding narrow shift + APFLG extra test).
+  SetNZ_ZeroCV(std::max(SrcSize, OpSize::i32Bit), Res);
   SetCFForShiftRight(Src1, Shift, InvertedCF);
 
   CalculatePFAFFromHost(Res);
@@ -1060,7 +1084,9 @@ void OpDispatchBuilder::CalculateFlags_ShiftRightImmediate(IR::OpSize SrcSize, R
     }
   }
 
-  CalculateFlags_ShiftRightImmediateCommon(SrcSize, Res, Src1, Shift, InvertedCF);
+  // Narrow immediate SHR produces a zero-extended 32-bit value via UBFX (or 0) with sign bit 0,
+  // so 32-bit cmp #0 matches narrow SF/ZF/PF directly. (SHRD retains narrow SetNZ_ZeroCV.)
+  CalculateFlags_ShiftRightImmediateCommon(std::max(SrcSize, OpSize::i32Bit), Res, Src1, Shift, InvertedCF);
 
   // OF
   {
