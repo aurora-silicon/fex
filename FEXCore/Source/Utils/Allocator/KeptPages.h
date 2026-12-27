@@ -36,6 +36,37 @@ static void kept_pages_decommit(void* address, size_t size) {
     return;
   }
 
+  // Blocks are used in order for the first time, so the rest is still clear.
+  const size_t used = PAGE_HEADER_SIZE + (size_t)page->block_initialized * page->block_size;
+  if (used > KEPT_PAGE_USED_LIMIT) {
+    os_mdecommit(address, size);
+    // Keep already-committed kept pages ahead of this decommitted page at the head of page_free so
+    // the next allocation reuses a kept page with zero syscalls and the kept prefix stays contiguous.
+    heap_t* heap = page->heap;
+    if (heap && heap->page_free[page->page_type] == page) {
+      if (page->next && page->next->is_decommitted && page->next->is_zero) {
+        page_t* tail = page->next;
+        while (tail->next && tail->next->is_decommitted && tail->next->is_zero) {
+          tail = tail->next;
+        }
+        heap->page_free[page->page_type] = page->next;
+        page->next = tail->next;
+        tail->next = page;
+      }
+      return;
+    }
+
+    // Fallback when page is not at the head (e.g. non-zero retain count): enforce KEPT_PAGES cap.
+    page_t* last = page;
+    for (int i = 0; last && i < KEPT_PAGES; ++i) {
+      last = last->next;
+    }
+    if (last) {
+      kept_pages_give_back(last);
+    }
+    return;
+  }
+
   // The page is already at the front of the list of free pages, where rpmalloc also takes them from. So each of the others moved back by
   // one, and one of them can be too far back now.
   page_t* last = page;
@@ -46,12 +77,6 @@ static void kept_pages_decommit(void* address, size_t size) {
     kept_pages_give_back(last);
   }
 
-  // Blocks are used in order for the first time, so the rest is still clear.
-  const size_t used = PAGE_HEADER_SIZE + (size_t)page->block_initialized * page->block_size;
-  if (used > KEPT_PAGE_USED_LIMIT) {
-    os_mdecommit(address, size);
-    return;
-  }
   page->is_zero = 1;
   // rpmalloc resets the header before it takes the page again.
   *(size_t*)page_block_start(page) = used;
@@ -81,7 +106,7 @@ static void kept_pages_install(void) {
 static void kept_pages_release(void) {
   heap_t* heap = get_thread_heap();
   for (int type = PAGE_SMALL; type <= PAGE_MEDIUM; ++type) {
-    for (page_t* page = heap->page_free[type]; page; page = page->next) {
+    for (page_t* page = heap->page_free[type]; page && page->is_zero; page = page->next) {
       kept_pages_give_back(page);
     }
   }

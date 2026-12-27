@@ -3,6 +3,9 @@
 
 #include <FEXCore/Utils/IntervalList.h>
 #include <FEXCore/Utils/WinRuntimeHelpers.h>
+#include <atomic>
+#include <iterator>
+#include <limits>
 #include <thread>
 #include "SharedMutex.h"
 #include <shared_mutex>
@@ -14,13 +17,29 @@ namespace FEX::Windows {
  */
 class OvercommitTracker {
 private:
+  // Read-mostly lock-free bounding box kept on its own 128-byte cache line, isolated from
+  // OvercommitIntervalsMutex so out-of-range access violations (SMC faults, JIT guard pages,
+  // guest AVs) reject without acquiring any lock or bouncing cache lines across cores.
+  alignas(128) std::atomic<uint64_t> MinBound {std::numeric_limits<uint64_t>::max()};
+  std::atomic<uint64_t> MaxBound {0};
   bool IsWine;
+
+  alignas(128) SharedMutex OvercommitIntervalsMutex;
   FEXCore::IntervalList<uint64_t> OvercommitIntervals;
-  SharedMutex OvercommitIntervalsMutex;
+
+  void UpdateBoundsLocked() {
+    if (OvercommitIntervals.Empty()) {
+      MinBound.store(std::numeric_limits<uint64_t>::max(), std::memory_order_release);
+      MaxBound.store(0, std::memory_order_release);
+      return;
+    }
+    MinBound.store(OvercommitIntervals.begin()->Offset, std::memory_order_release);
+    MaxBound.store(std::prev(OvercommitIntervals.end())->End, std::memory_order_release);
+  }
 
 public:
   OvercommitTracker(bool IsWine)
-    : IsWine {IsWine} {}
+    : IsWine {IsWine} { }
 
   void MarkRange(uint64_t Start, uint64_t Length) {
     uint64_t End = 0;
@@ -29,6 +48,12 @@ public:
     }
     std::unique_lock Lock {OvercommitIntervalsMutex};
     OvercommitIntervals.Insert({Start, End});
+    if (Start < MinBound.load(std::memory_order_relaxed)) {
+      MinBound.store(Start, std::memory_order_release);
+    }
+    if (End > MaxBound.load(std::memory_order_relaxed)) {
+      MaxBound.store(End, std::memory_order_release);
+    }
   }
 
   void UnmarkRange(uint64_t Start, uint64_t Length) {
@@ -38,9 +63,16 @@ public:
     }
     std::unique_lock Lock {OvercommitIntervalsMutex};
     OvercommitIntervals.Remove({Start, End});
+    UpdateBoundsLocked();
   }
 
   bool HandleAccessViolation(uint64_t FaultAddress) {
+    const uint64_t Min = MinBound.load(std::memory_order_acquire);
+    const uint64_t Max = MaxBound.load(std::memory_order_acquire);
+    if (FaultAddress < Min || FaultAddress >= Max) [[likely]] {
+      return false;
+    }
+
     std::shared_lock Lock {OvercommitIntervalsMutex};
     auto Query = OvercommitIntervals.Query(FaultAddress);
 

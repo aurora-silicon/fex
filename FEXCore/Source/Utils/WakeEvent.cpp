@@ -47,11 +47,15 @@ WakeEvent::WakeEvent() = default;
 WakeEvent::~WakeEvent() = default;
 
 void WakeEvent::Set() {
+  bool ShouldNotify {};
   {
     std::lock_guard lk {Lock};
+    ShouldNotify = !IsSet;
     IsSet = true;
   }
-  CV.notify_one();
+  if (ShouldNotify) {
+    CV.notify_one();
+  }
 }
 
 void WakeEvent::Wait(std::optional<std::chrono::steady_clock::time_point> Until) {

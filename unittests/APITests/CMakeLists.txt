@@ -107,6 +107,7 @@ set(TESTS
   VectorOpsArm64Opt
   VectorOpsConstCmpExtr
   WildcardMatcher
+  WinAllocThreadsMemLockOpt
   WinSyncPrimitives
   Wow64ExceptionDispatch
   WritePriorityMutex
@@ -289,6 +290,7 @@ target_include_directories(VectorFlagsDispatcherOpt PRIVATE "${CMAKE_SOURCE_DIR}
 target_include_directories(VectorMemPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorOpsArm64Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(VectorOpsConstCmpExtr PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(WinAllocThreadsMemLockOpt PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(WinSyncPrimitives PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(Wow64ExceptionDispatch PRIVATE "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

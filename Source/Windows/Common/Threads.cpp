@@ -14,6 +14,20 @@
 
 namespace FEX::Windows {
 namespace WinThreadImpl {
+  static inline DWORD CurrentThreadIdFast() noexcept {
+    return static_cast<DWORD>(reinterpret_cast<uintptr_t>(GetCurrentTEB()->ClientId.UniqueThread));
+  }
+
+  // Outlined so AllowSuspend stays a zero-stack leaf function on the common non-suspended fast path.
+  [[gnu::noinline, gnu::cold]] static void HandlePendingSuspend(const volatile ULONG* SuspendDoorbell) {
+    // NtContinue resets the doorbell and stops the thread. After that, RtlCaptureContext returns a second time.
+    CONTEXT Context;
+    RtlCaptureContext(&Context);
+    if (*SuspendDoorbell) {
+      NtContinue(&Context, FALSE);
+    }
+  }
+
   // While InSyscallCallback is set, a suspend only sets the doorbell of the CPU area, and the thread goes on. On ARM64EC, this also keeps
   // the thread's allocations from the notifications, which take locks.
   static void DeferSuspend() {
@@ -28,13 +42,8 @@ namespace WinThreadImpl {
     std::atomic_signal_fence(std::memory_order_seq_cst);
     CPUArea->InSyscallCallback = false;
     std::atomic_signal_fence(std::memory_order_seq_cst);
-    if (*SuspendDoorbell) {
-      // NtContinue resets the doorbell and stops the thread. After that, RtlCaptureContext returns a second time.
-      CONTEXT Context;
-      RtlCaptureContext(&Context);
-      if (*SuspendDoorbell) {
-        NtContinue(&Context, FALSE);
-      }
+    if (*SuspendDoorbell) [[unlikely]] {
+      HandlePendingSuspend(SuspendDoorbell);
     }
   }
 
@@ -49,7 +58,7 @@ namespace WinThreadImpl {
       if (Flags.Internal) {
         CreateFlags |= THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER;
       }
-      NTSTATUS Status = NtCreateThreadEx(&Handle, THREAD_ALL_ACCESS, nullptr, GetCurrentProcess(),
+      NTSTATUS Status = NtCreateThreadEx(&Handle, THREAD_ALL_ACCESS, nullptr, NtCurrentProcess(),
                                          reinterpret_cast<PRTL_THREAD_START_ROUTINE>(&Thread::RunThread), this, CreateFlags, 0, 0, 0, nullptr);
       if (Status < 0) {
         LogMan::Msg::EFmt("NtCreateThreadEx failed: 0x{:x}", static_cast<uint32_t>(Status));
@@ -99,7 +108,7 @@ namespace WinThreadImpl {
     }
 
     bool IsSelf() override {
-      return TID.load(std::memory_order_relaxed) == GetCurrentThreadId();
+      return TID.load(std::memory_order_relaxed) == CurrentThreadIdFast();
     }
 
     ~Thread() override {
@@ -125,7 +134,7 @@ namespace WinThreadImpl {
       CPUArea->SuspendDoorbell = &SuspendDoorbell;
 
       DeferSuspend();
-      This->TID.store(GetCurrentThreadId(), std::memory_order_relaxed);
+      This->TID.store(CurrentThreadIdFast(), std::memory_order_relaxed);
       if (This->GetFlags().LowPriority) {
         LONG Priority = THREAD_BASE_PRIORITY_IDLE;
         NtSetInformationThread(NtCurrentThread(), ThreadBasePriority, &Priority, sizeof(Priority));
@@ -141,7 +150,7 @@ namespace WinThreadImpl {
         // Wine would free it. The other one stays as it is: NtTerminateThread gets to FEX on ARM64EC, which takes a lock.
         CPUArea = nullptr;
       }
-      NtTerminateThread(GetCurrentThread(), 0);
+      NtTerminateThread(NtCurrentThread(), 0);
     }
 
     FEXCore::Threads::ThreadFunc UserFunc;
@@ -157,7 +166,7 @@ namespace WinThreadImpl {
     return fextl::make_unique<Thread>(Func, Arg, Flags, ThreadName);
   }
 
-  void CleanupAfterFork() {}
+  void CleanupAfterFork() { }
 } // namespace WinThreadImpl
 
 void SetupThreadHandlers() {

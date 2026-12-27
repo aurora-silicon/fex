@@ -15,18 +15,55 @@
 
 #ifndef _M_ARM64EC
 namespace {
-SYSTEM_BASIC_INFORMATION BasicInfo;
+void* WOW64LowestStartingAddress;
 
 void InitBasicInfo() {
+  SYSTEM_BASIC_INFORMATION BasicInfo {};
   NtQuerySystemInformation(SystemEmulationBasicInformation, &BasicInfo, sizeof(BasicInfo), nullptr);
+  WOW64LowestStartingAddress = reinterpret_cast<void*>(BasicInfo.HighestUserAddress & ~(BasicInfo.AllocationGranularity - 1));
 }
 
 __attribute__((used, section(".CRT$FEXH"))) void (*_InitBasicInfo)(void) = InitBasicInfo;
 
 MEM_ADDRESS_REQUIREMENTS MakeWOW64AddressReqs() {
   MEM_ADDRESS_REQUIREMENTS Reqs {};
-  Reqs.LowestStartingAddress = reinterpret_cast<void*>(BasicInfo.HighestUserAddress & ~(BasicInfo.AllocationGranularity - 1));
+  Reqs.LowestStartingAddress = WOW64LowestStartingAddress;
   return Reqs;
+}
+
+// Outlined so the common ParameterCount == 0 and fixed-BaseAddress paths avoid a 1 KiB stack frame.
+[[gnu::noinline]] NTSTATUS AllocateVirtualMemoryExMergedWOW64(HANDLE TargetProcess, void** BaseAddress, SIZE_T* Size, ULONG AllocationType,
+                                                              ULONG PageProtection, MEM_EXTENDED_PARAMETER* ExtendedParameters,
+                                                              ULONG ParameterCount) {
+  MEM_EXTENDED_PARAMETER NewExtParams[FEXCore::WinRuntime::MAX_EXTENDED_PARAMETERS + 1];
+  memcpy(NewExtParams, ExtendedParameters, ParameterCount * sizeof(MEM_EXTENDED_PARAMETER));
+
+  MEM_ADDRESS_REQUIREMENTS AddrReq = MakeWOW64AddressReqs();
+  ULONG NewParamCount = ParameterCount;
+  bool Merged = false;
+  for (ULONG i = 0; i < ParameterCount; ++i) {
+    if (NewExtParams[i].Type == MemExtendedParameterAddressRequirements && NewExtParams[i].Pointer) {
+      const auto* CallerReq = reinterpret_cast<const MEM_ADDRESS_REQUIREMENTS*>(NewExtParams[i].Pointer);
+      if (CallerReq->LowestStartingAddress &&
+          reinterpret_cast<uintptr_t>(CallerReq->LowestStartingAddress) > reinterpret_cast<uintptr_t>(AddrReq.LowestStartingAddress)) {
+        AddrReq.LowestStartingAddress = CallerReq->LowestStartingAddress;
+      }
+      AddrReq.HighestEndingAddress = CallerReq->HighestEndingAddress;
+      AddrReq.Alignment = CallerReq->Alignment;
+      NewExtParams[i].Pointer = &AddrReq;
+      Merged = true;
+      break;
+    }
+  }
+  if (!Merged) {
+    // Zero-initialize the appended entry so its Reserved bits stay 0.
+    NewExtParams[NewParamCount] = {};
+    NewExtParams[NewParamCount].Type = MemExtendedParameterAddressRequirements;
+    NewExtParams[NewParamCount].Pointer = &AddrReq;
+    ++NewParamCount;
+  }
+
+  return NtAllocateVirtualMemoryEx(TargetProcess, BaseAddress, Size, AllocationType, PageProtection, NewExtParams, NewParamCount);
 }
 } // namespace
 #endif
@@ -49,7 +86,7 @@ DLLEXPORT_FUNC(void*, VirtualAlloc, (void* lpAddress, SIZE_T dwSize, DWORD flAll
 #ifndef _M_ARM64EC
   }
 #endif
-  if (Status) {
+  if (Status) [[unlikely]] {
     SetLastError(RtlNtStatusToDosError(Status));
     return nullptr;
   }
@@ -60,7 +97,7 @@ DLLEXPORT_FUNC(SIZE_T, VirtualQuery, (LPCVOID lpAddress, PMEMORY_BASIC_INFORMATI
   SIZE_T WrittenSize;
   NTSTATUS Status =
     NtQueryVirtualMemory(NtCurrentProcess(), lpAddress, MemoryBasicInformation, reinterpret_cast<void*>(lpBuffer), dwLength, &WrittenSize);
-  if (Status) {
+  if (Status) [[unlikely]] {
     SetLastError(RtlNtStatusToDosError(Status));
     return 0;
   }
@@ -74,55 +111,30 @@ DLLEXPORT_FUNC(WINBOOL, VirtualProtect, (void* lpAddress, SIZE_T dwSize, DWORD f
 DLLEXPORT_FUNC(void*, VirtualAlloc2,
                (HANDLE Process, void* BaseAddress, SIZE_T Size, ULONG AllocationType, ULONG PageProtection,
                 MEM_EXTENDED_PARAMETER* ExtendedParameters, ULONG ParameterCount)) {
+  const HANDLE TargetProcess = Process ? Process : NtCurrentProcess();
   NTSTATUS Status;
 #ifndef _M_ARM64EC
   if (!BaseAddress) {
-    if (!FEXCore::WinRuntime::ValidateVirtualAlloc2Params(ExtendedParameters, ParameterCount)) {
+    if (ParameterCount == 0) {
+      MEM_EXTENDED_PARAMETER ExtParam {};
+      MEM_ADDRESS_REQUIREMENTS AddrReq = MakeWOW64AddressReqs();
+      ExtParam.Type = MemExtendedParameterAddressRequirements;
+      ExtParam.Pointer = &AddrReq;
+      Status = NtAllocateVirtualMemoryEx(TargetProcess, &BaseAddress, &Size, AllocationType, PageProtection, &ExtParam, 1);
+    } else if (!FEXCore::WinRuntime::ValidateVirtualAlloc2Params(ExtendedParameters, ParameterCount)) [[unlikely]] {
       SetLastError(ERROR_INVALID_PARAMETER);
       return nullptr;
+    } else {
+      Status = AllocateVirtualMemoryExMergedWOW64(TargetProcess, &BaseAddress, &Size, AllocationType, PageProtection, ExtendedParameters,
+                                                  ParameterCount);
     }
-
-    // Add address requirements for WOW64 to limit allocations to outside the 32-bit user address space.
-    // Zero-initialize the array so unused Reserved bits in appended MEM_EXTENDED_PARAMETER entries stay 0.
-    MEM_EXTENDED_PARAMETER NewExtParams[FEXCore::WinRuntime::MAX_EXTENDED_PARAMETERS + 1] {};
-    if (ParameterCount > 0) {
-      memcpy(NewExtParams, ExtendedParameters, ParameterCount * sizeof(MEM_EXTENDED_PARAMETER));
-    }
-
-    MEM_ADDRESS_REQUIREMENTS AddrReq = MakeWOW64AddressReqs();
-    ULONG NewParamCount = ParameterCount;
-    bool Merged = false;
-    for (ULONG i = 0; i < ParameterCount; ++i) {
-      if (NewExtParams[i].Type == MemExtendedParameterAddressRequirements && NewExtParams[i].Pointer) {
-        const auto* CallerReq = reinterpret_cast<const MEM_ADDRESS_REQUIREMENTS*>(NewExtParams[i].Pointer);
-        if (CallerReq->LowestStartingAddress &&
-            reinterpret_cast<uintptr_t>(CallerReq->LowestStartingAddress) > reinterpret_cast<uintptr_t>(AddrReq.LowestStartingAddress)) {
-          AddrReq.LowestStartingAddress = CallerReq->LowestStartingAddress;
-        }
-        AddrReq.HighestEndingAddress = CallerReq->HighestEndingAddress;
-        AddrReq.Alignment = CallerReq->Alignment;
-        NewExtParams[i].Pointer = &AddrReq;
-        Merged = true;
-        break;
-      }
-    }
-    if (!Merged) {
-      NewExtParams[NewParamCount] = {};
-      NewExtParams[NewParamCount].Type = MemExtendedParameterAddressRequirements;
-      NewExtParams[NewParamCount].Pointer = &AddrReq;
-      ++NewParamCount;
-    }
-
-    Status = NtAllocateVirtualMemoryEx(Process ? Process : NtCurrentProcess(), &BaseAddress, &Size, AllocationType, PageProtection,
-                                       NewExtParams, NewParamCount);
   } else {
 #endif
-    Status = NtAllocateVirtualMemoryEx(Process ? Process : NtCurrentProcess(), &BaseAddress, &Size, AllocationType, PageProtection,
-                                       ExtendedParameters, ParameterCount);
+    Status = NtAllocateVirtualMemoryEx(TargetProcess, &BaseAddress, &Size, AllocationType, PageProtection, ExtendedParameters, ParameterCount);
 #ifndef _M_ARM64EC
   }
 #endif
-  if (Status) {
+  if (Status) [[unlikely]] {
     SetLastError(RtlNtStatusToDosError(Status));
     return nullptr;
   }
@@ -175,7 +187,7 @@ DLLEXPORT_FUNC(DWORD, TlsAlloc, ()) {
 }
 
 DLLEXPORT_FUNC(void*, TlsGetValue, (DWORD dwTlsIndex)) {
-  if (!FEXCore::WinRuntime::IsValidTlsSlot(dwTlsIndex)) {
+  if (!FEXCore::WinRuntime::IsValidTlsSlot(dwTlsIndex)) [[unlikely]] {
     SetLastError(ERROR_INVALID_PARAMETER);
     return nullptr;
   }
@@ -185,7 +197,7 @@ DLLEXPORT_FUNC(void*, TlsGetValue, (DWORD dwTlsIndex)) {
 }
 
 DLLEXPORT_FUNC(WINBOOL, TlsSetValue, (DWORD dwTlsIndex, void* lpTlsValue)) {
-  if (!FEXCore::WinRuntime::IsValidTlsSlot(dwTlsIndex)) {
+  if (!FEXCore::WinRuntime::IsValidTlsSlot(dwTlsIndex)) [[unlikely]] {
     SetLastError(ERROR_INVALID_PARAMETER);
     return FALSE;
   }
