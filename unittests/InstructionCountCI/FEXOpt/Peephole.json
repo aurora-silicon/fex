@@ -407,7 +407,7 @@
     },
     "mov ecx, 8 + xor edx, edx + div ecx": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "x86Insts": [
         "mov ecx, 8",
         "xor edx, edx",
@@ -416,7 +416,6 @@
       "ExpectedArm64ASM": [
         "mov w7, #0x8",
         "negs w26, wzr",
-        "mov w5, #0x0",
         "and w5, w4, #0x7",
         "lsr w4, w4, #3"
       ]
@@ -457,7 +456,7 @@
     },
     "mov ecx, 1 + cdq + idiv ecx": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "x86Insts": [
         "mov ecx, 1",
         "cdq",
@@ -465,7 +464,6 @@
       ],
       "ExpectedArm64ASM": [
         "mov w7, #0x1",
-        "asr w5, w4, #31",
         "mov w5, #0x0",
         "mov w4, w4"
       ]

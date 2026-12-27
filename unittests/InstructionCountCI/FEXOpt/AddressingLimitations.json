@@ -1099,13 +1099,12 @@
         "mov rbx, fs:0x18"
       ],
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "ExpectedArm64ASM": [
         "ldr x20, [x28, #1000]",
         "ldr x4, [x20, #16]",
         "str x7, [x28, #1000]",
-        "ldr x20, [x28, #1000]",
-        "ldr x6, [x20, #24]"
+        "ldr x6, [x7, #24]"
       ]
     },
     "SIB base+index reuse across offsets": {

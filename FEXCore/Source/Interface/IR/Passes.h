@@ -13,6 +13,7 @@ class Pass;
 
 fextl::unique_ptr<Pass> CreateAtomicConstantFoldPass();
 fextl::unique_ptr<Pass> CreateAVXHighPromotionPass(bool Is64BitMode);
+fextl::unique_ptr<Pass> CreateConstPropAndDeadStorePass(bool APFLG = false);
 fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG, bool CSSC = false, bool SHA3 = false, bool AFP = false,
                                                                bool SVE256 = false);
 fextl::unique_ptr<Pass> CreateLocalMemoryForwardingPass(bool SupportsSVE256 = false, bool SupportsAFP = false);
