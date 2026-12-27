@@ -339,29 +339,35 @@ namespace CPU {
   }
 
   fextl::shared_ptr<CodeBuffer> CPUBackend::CheckCodeBufferUpdate() {
+    // Lock-free steady-state fast path: CurrentCodeBuffer holds a strong reference so its address
+    // cannot be reused (ABA-free). Only take SharedCodeBuffers' mutex when Latest has changed or
+    // has not been initialized yet.
+    if (const auto* Current = CurrentCodeBuffer.get(); Current && SharedCodeBuffers.GetLatestIfAllocated() == Current) [[likely]] {
+      return nullptr;
+    }
+
     auto NewCodeBuffer = SharedCodeBuffers.GetLatest();
     if (CurrentCodeBuffer != NewCodeBuffer) {
       RegisterForSignalHandler(CurrentCodeBuffer);
-      return std::exchange(CurrentCodeBuffer, NewCodeBuffer);
+      return std::exchange(CurrentCodeBuffer, std::move(NewCodeBuffer));
     }
     return nullptr;
   }
 
   static bool CheckCodeBuffer(const CodeBuffer& Buffer, uintptr_t Address) {
     const auto BufferPtr = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
-    const uintptr_t LastPageAddr = BufferPtr + Buffer.UsableSize();
-    return (Address >= BufferPtr && Address < LastPageAddr);
+    return (Address - BufferPtr) < Buffer.UsableSize();
   }
 
   void CPUBackend::UpdateCodeBuffer(DeferredLookupCacheCleanup* Cleanup) {
-    if (CheckCodeBufferUpdate()) {
+    if (CheckCodeBufferUpdate()) [[unlikely]] {
       FEXCore::Context::ContextImpl::EmptyCallRetStack(ThreadState);
       ThreadState->LookupCache->MoveToGuestToHostMap(*CurrentCodeBuffer->LookupCache, Cleanup);
     }
   }
 
   void CPUBackend::DeferCodeBufferUpdate() {
-    if (CheckCodeBufferUpdate()) {
+    if (CheckCodeBufferUpdate()) [[unlikely]] {
       FEXCore::Context::ContextImpl::EmptyCallRetStack(ThreadState);
       ThreadState->LookupCache->DeferMoveToGuestToHostMap(*CurrentCodeBuffer->LookupCache);
     }

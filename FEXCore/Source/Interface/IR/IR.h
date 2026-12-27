@@ -11,6 +11,7 @@
 #include <FEXCore/fextl/sstream.h>
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -152,34 +153,52 @@ struct FEX_PACKED NodeWrapperBase final {
 
   [[nodiscard]]
   Type* GetNode(uintptr_t Base) {
-    LOGMAN_THROW_A_FMT(IsPointer(), "Precondition");
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    if (!IsPointer()) [[unlikely]] {
+      ReportNotPointer();
+    }
+#endif
     return reinterpret_cast<Type*>(Base + NodeOffset);
   }
   [[nodiscard]]
   const Type* GetNode(uintptr_t Base) const {
-    LOGMAN_THROW_A_FMT(IsPointer(), "Precondition");
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    if (!IsPointer()) [[unlikely]] {
+      ReportNotPointer();
+    }
+#endif
     return reinterpret_cast<const Type*>(Base + NodeOffset);
   }
 
   void SetOffset(uintptr_t Base, uintptr_t Value) {
     NodeOffset = Value - Base;
-    LOGMAN_THROW_A_FMT(IsPointer(), "Offsets are within 2GiB range");
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    if (!IsPointer()) [[unlikely]] {
+      ReportOffsetRange();
+    }
+#endif
   }
 
   void SetInvalid() {
     NodeOffset = 0;
-    LOGMAN_THROW_A_FMT(IsInvalid(), "Zero state");
   }
 
   void SetImmediate(uint32_t Immediate) {
-    LOGMAN_THROW_A_FMT(Immediate < (1u << 31), "Bounded");
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    if (Immediate >= (1u << 31)) [[unlikely]] {
+      ReportImmediateRange();
+    }
+#endif
     NodeOffset = Immediate | (1u << 31);
-    LOGMAN_THROW_A_FMT(IsImmediate(), "Encoded above");
   }
 
   [[nodiscard]]
   uint32_t GetImmediate() const {
-    LOGMAN_THROW_A_FMT(IsImmediate(), "Precondition: must be an immediate");
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+    if (!IsImmediate()) [[unlikely]] {
+      ReportNotImmediate();
+    }
+#endif
     return NodeOffset & ~(1u << 31);
   }
 
@@ -192,6 +211,26 @@ struct FEX_PACKED NodeWrapperBase final {
     A.SetImmediate(Immediate);
     return A;
   }
+
+private:
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  [[noreturn, gnu::noinline, gnu::cold]] static void ReportNotPointer() {
+    LOGMAN_THROW_A_FMT(false, "Precondition");
+    FEX_UNREACHABLE;
+  }
+  [[noreturn, gnu::noinline, gnu::cold]] static void ReportOffsetRange() {
+    LOGMAN_THROW_A_FMT(false, "Offsets are within 2GiB range");
+    FEX_UNREACHABLE;
+  }
+  [[noreturn, gnu::noinline, gnu::cold]] static void ReportImmediateRange() {
+    LOGMAN_THROW_A_FMT(false, "Bounded");
+    FEX_UNREACHABLE;
+  }
+  [[noreturn, gnu::noinline, gnu::cold]] static void ReportNotImmediate() {
+    LOGMAN_THROW_A_FMT(false, "Precondition: must be an immediate");
+    FEX_UNREACHABLE;
+  }
+#endif
 };
 
 static_assert(std::is_trivially_copyable_v<NodeWrapperBase<OrderedNode>>);
@@ -258,31 +297,38 @@ public:
    * @return Pointer to the node being added
    */
   value_type append(uintptr_t Base, value_type Node) {
+    const value_type Self = Wrapped(Base);
+    const value_type OldNext = Header.Next;
+    OrderedNode* RealNode = Node.GetNode(Base);
+
     // Set Next Node's Previous to incoming node
-    SetPrevious(Base, Header.Next, Node);
+    SetPrevious(Base, OldNext, Node);
 
     // Set Incoming node's links to this node's links
-    SetPrevious(Base, Node, Wrapped(Base));
-    SetNext(Base, Node, Header.Next);
+    RealNode->Header.Previous = Self;
+    RealNode->Header.Next = OldNext;
 
     // Set this node's next to the incoming node
-    SetNext(Base, Wrapped(Base), Node);
+    Header.Next = Node;
 
     // Return the node we are appending
     return Node;
   }
 
   OrderedNode* append(uintptr_t Base, OrderedNode* Node) {
-    value_type WNode = Node->Wrapped(Base);
+    const value_type Self = Wrapped(Base);
+    const value_type WNode = Node->Wrapped(Base);
+    const value_type OldNext = Header.Next;
+
     // Set Next Node's Previous to incoming node
-    SetPrevious(Base, Header.Next, WNode);
+    SetPrevious(Base, OldNext, WNode);
 
     // Set Incoming node's links to this node's links
-    SetPrevious(Base, WNode, Wrapped(Base));
-    SetNext(Base, WNode, Header.Next);
+    Node->Header.Previous = Self;
+    Node->Header.Next = OldNext;
 
     // Set this node's next to the incoming node
-    SetNext(Base, Wrapped(Base), WNode);
+    Header.Next = WNode;
 
     // Return the node we are appending
     return Node;
@@ -296,31 +342,38 @@ public:
    * @return Pointer to the node being added
    */
   value_type prepend(uintptr_t Base, value_type Node) {
+    const value_type Self = Wrapped(Base);
+    const value_type OldPrev = Header.Previous;
+    OrderedNode* RealNode = Node.GetNode(Base);
+
     // Set the previous node's next to the incoming node
-    SetNext(Base, Header.Previous, Node);
+    SetNext(Base, OldPrev, Node);
 
     // Set the incoming node's links
-    SetPrevious(Base, Node, Header.Previous);
-    SetNext(Base, Node, Wrapped(Base));
+    RealNode->Header.Previous = OldPrev;
+    RealNode->Header.Next = Self;
 
     // Set the current node's link
-    SetPrevious(Base, Wrapped(Base), Node);
+    Header.Previous = Node;
 
     // Return the node we are prepending
     return Node;
   }
 
   OrderedNode* prepend(uintptr_t Base, OrderedNode* Node) {
-    value_type WNode = Node->Wrapped(Base);
+    const value_type Self = Wrapped(Base);
+    const value_type WNode = Node->Wrapped(Base);
+    const value_type OldPrev = Header.Previous;
+
     // Set the previous node's next to the incoming node
-    SetNext(Base, Header.Previous, WNode);
+    SetNext(Base, OldPrev, WNode);
 
     // Set the incoming node's links
-    SetPrevious(Base, WNode, Header.Previous);
-    SetNext(Base, WNode, Wrapped(Base));
+    Node->Header.Previous = OldPrev;
+    Node->Header.Next = Self;
 
     // Set the current node's link
-    SetPrevious(Base, Wrapped(Base), WNode);
+    Header.Previous = WNode;
 
     // Return the node we are prepending
     return Node;
@@ -349,8 +402,10 @@ public:
     // This removes the node from the list. Orphaning it
     // Before: <Previous> <-> <Current> <-> <Next>
     // After: <Previous <-> <Next>
-    SetNext(Base, Header.Previous, Header.Next);
-    SetPrevious(Base, Header.Next, Header.Previous);
+    const value_type Prev = Header.Previous;
+    const value_type Next = Header.Next;
+    SetNext(Base, Prev, Next);
+    SetPrevious(Base, Next, Prev);
   }
 
   [[nodiscard]]
@@ -460,13 +515,13 @@ public:
     return !operator==(rhs);
   }
 
-  NodeIterator operator++() {
+  NodeIterator& operator++() {
     OrderedNodeHeader* RealNode = reinterpret_cast<OrderedNodeHeader*>(Node.GetNode(BaseList));
     Node = RealNode->Next;
     return *this;
   }
 
-  NodeIterator operator--() {
+  NodeIterator& operator--() {
     OrderedNodeHeader* RealNode = reinterpret_cast<OrderedNodeHeader*>(Node.GetNode(BaseList));
     Node = RealNode->Previous;
     return *this;
@@ -587,8 +642,13 @@ static inline OpSize operator>>(IR::OpSize Size, T Shift) {
 }
 
 static inline OpSize operator/(IR::OpSize Size, IR::OpSize Divisor) {
-  LOGMAN_THROW_A_FMT(Size != IR::OpSize::iInvalid, "Invalid Size");
-  return IR::SizeToOpSize(IR::OpSizeToSize(Size) / IR::OpSizeToSize(Divisor));
+  LOGMAN_THROW_A_FMT(Size != IR::OpSize::iInvalid && Divisor != IR::OpSize::iInvalid && Divisor != IR::OpSize::iUnsized, "Invalid Size");
+  const uint8_t Num = IR::OpSizeToSize(Size);
+  const uint8_t Den = IR::OpSizeToSize(Divisor);
+  if (Divisor != IR::OpSize::f80Bit) [[likely]] {
+    return IR::SizeToOpSize(Num >> std::countr_zero(Den));
+  }
+  return IR::SizeToOpSize(Num / Den);
 }
 
 template<typename T>
@@ -602,7 +662,12 @@ static inline uint8_t NumElements(IR::OpSize RegisterSize, IR::OpSize ElementSiz
   LOGMAN_THROW_A_FMT(RegisterSize != IR::OpSize::iInvalid && ElementSize != IR::OpSize::iInvalid && RegisterSize != IR::OpSize::iUnsized &&
                        ElementSize != IR::OpSize::iUnsized,
                      "Invalid Size");
-  return IR::OpSizeToSize(RegisterSize) / IR::OpSizeToSize(ElementSize);
+  const uint8_t Num = IR::OpSizeToSize(RegisterSize);
+  const uint8_t Den = IR::OpSizeToSize(ElementSize);
+  if (ElementSize != IR::OpSize::f80Bit) [[likely]] {
+    return static_cast<uint8_t>(Num >> std::countr_zero(Den));
+  }
+  return static_cast<uint8_t>(Num / Den);
 }
 
 #define IROP_ENUM
@@ -629,43 +694,50 @@ public:
   AllNodesIterator(NodeIterator other)
     : NodeIterator(other) {} // Allow NodeIterator to be upgraded
 
-  AllNodesIterator operator++() {
-    OrderedNodeHeader* RealNode = reinterpret_cast<OrderedNodeHeader*>(Node.GetNode(BaseList));
-    auto IROp = Node.GetNode(BaseList)->Op(IRList);
+  AllNodesIterator& operator++() {
+    static_assert(OP_CODEBLOCK < OP_ENDBLOCK, "Fast-path boundary opcode ordering assumption");
+    OrderedNode* RealNode = Node.GetNode(BaseList);
+    auto IROp = RealNode->Op(IRList);
 
-    // If this is the last node of a codeblock, we need to continue to the next block
-    if (IROp->Op == OP_ENDBLOCK) {
-      auto EndBlock = IROp->C<IROp_EndBlock>();
-
-      auto CurrentBlock = EndBlock->BlockHeader.GetNode(BaseList);
-      Node = CurrentBlock->Header.Next;
-    } else if (IROp->Op == OP_CODEBLOCK) {
-      auto CodeBlock = IROp->C<IROp_CodeBlock>();
-
-      Node = CodeBlock->Begin;
-    } else {
-      Node = RealNode->Next;
+    // Most IR nodes have Op > OP_ENDBLOCK; filter out block-boundary ops with a single comparison.
+    if (IROp->Op <= OP_ENDBLOCK) [[unlikely]] {
+      if (IROp->Op == OP_ENDBLOCK) {
+        auto EndBlock = IROp->C<IROp_EndBlock>();
+        auto CurrentBlock = EndBlock->BlockHeader.GetNode(BaseList);
+        Node = CurrentBlock->Header.Next;
+        return *this;
+      }
+      if (IROp->Op == OP_CODEBLOCK) {
+        auto CodeBlock = IROp->C<IROp_CodeBlock>();
+        Node = CodeBlock->Begin;
+        return *this;
+      }
     }
 
+    Node = RealNode->Header.Next;
     return *this;
   }
 
-  AllNodesIterator operator--() {
-    auto IROp = Node.GetNode(BaseList)->Op(IRList);
+  AllNodesIterator& operator--() {
+    static_assert(OP_CODEBLOCK < OP_BEGINBLOCK, "Fast-path boundary opcode ordering assumption");
+    OrderedNode* RealNode = Node.GetNode(BaseList);
+    auto IROp = RealNode->Op(IRList);
 
-    if (IROp->Op == OP_BEGINBLOCK) {
-      auto BeginBlock = IROp->C<IROp_BeginBlock>();
-
-      Node = BeginBlock->BlockHeader;
-    } else if (IROp->Op == OP_CODEBLOCK) {
-      auto PrevBlockWrapper = Node.GetNode(BaseList)->Header.Previous;
-      auto PrevCodeBlock = PrevBlockWrapper.GetNode(BaseList)->Op(IRList)->C<IROp_CodeBlock>();
-
-      Node = PrevCodeBlock->Last;
-    } else {
-      Node = Node.GetNode(BaseList)->Header.Previous;
+    if (IROp->Op <= OP_BEGINBLOCK) [[unlikely]] {
+      if (IROp->Op == OP_BEGINBLOCK) {
+        auto BeginBlock = IROp->C<IROp_BeginBlock>();
+        Node = BeginBlock->BlockHeader;
+        return *this;
+      }
+      if (IROp->Op == OP_CODEBLOCK) {
+        auto PrevBlockWrapper = RealNode->Header.Previous;
+        auto PrevCodeBlock = PrevBlockWrapper.GetNode(BaseList)->Op(IRList)->C<IROp_CodeBlock>();
+        Node = PrevCodeBlock->Last;
+        return *this;
+      }
     }
 
+    Node = RealNode->Header.Previous;
     return *this;
   }
 

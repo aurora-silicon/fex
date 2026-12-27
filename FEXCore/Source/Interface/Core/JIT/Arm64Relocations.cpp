@@ -171,6 +171,17 @@ void Arm64JITCore::InsertGuestPatchableMove(FEXCore::CPU::RelocationTypes Type, 
     Value = SignExtendPatchableData(Value, ValueSize);
   }
 
+  // Counted tier-1 units and non-relocatable compiles are never serialized or patched on load,
+  // so skip fixed-width NOP-padded patchable slots and relocation recording.
+  if (HotCount && Type == FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE) {
+    InsertGuestRIPMove(Reg, Value);
+    return;
+  }
+  if (!SupportCodeRelocations || HotCount) {
+    LoadConstant(ARMEmitter::Size::i64Bit, Reg, Value, FEXCore::CPU::Arm64Emitter::PadType::NOPAD);
+    return;
+  }
+
   // This might get patched on disk cache load.
   const uint8_t MaxInsns = GetPatchableMoveInsns(Type, ValueSize);
   if (!CanLoadPatchableConstant(Value, MaxInsns)) {
@@ -181,13 +192,11 @@ void Arm64JITCore::InsertGuestPatchableMove(FEXCore::CPU::RelocationTypes Type, 
   const uint64_t Offset = GetCursorOffset();
   LoadPatchableConstant(Reg, Value, MaxInsns);
 
-  if (SupportCodeRelocations && !HotCount) {
-    auto& MoveABI = Relocations.emplace_back(Relocation::Default());
-    MoveABI.GuestPatchableData.Header = {.Offset = Offset, .Type = Type};
-    MoveABI.GuestPatchableData.RegisterIndex = Reg.Idx();
-    MoveABI.GuestPatchableData.ValueSize = ValueSize;
-    MoveABI.GuestPatchableData.SiteAddress = SiteAddress;
-  }
+  auto& MoveABI = Relocations.emplace_back(Relocation::Default());
+  MoveABI.GuestPatchableData.Header = {.Offset = Offset, .Type = Type};
+  MoveABI.GuestPatchableData.RegisterIndex = Reg.Idx();
+  MoveABI.GuestPatchableData.ValueSize = ValueSize;
+  MoveABI.GuestPatchableData.SiteAddress = SiteAddress;
 }
 
 fextl::vector<FEXCore::CPU::Relocation> Arm64JITCore::TakeRelocations(uint64_t GuestBaseAddress) {

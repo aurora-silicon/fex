@@ -104,8 +104,12 @@ public:
   void CopyData(const DualIntrusiveAllocator& rhs) {
     DataCurrentOffset = rhs.DataCurrentOffset;
     ListCurrentOffset = rhs.ListCurrentOffset;
-    DataWritable = MakeWritable(Data, DataCurrentOffset);
-    ListWritable = MakeWritable(List, ListCurrentOffset);
+    if (DataCurrentOffset > DataWritable) [[unlikely]] {
+      GrowDataWritable(DataCurrentOffset);
+    }
+    if (ListCurrentOffset > ListWritable) [[unlikely]] {
+      GrowListWritable(ListCurrentOffset);
+    }
     memcpy(reinterpret_cast<void*>(Data), reinterpret_cast<void*>(rhs.Data), DataCurrentOffset);
     memcpy(reinterpret_cast<void*>(List), reinterpret_cast<void*>(rhs.List), ListCurrentOffset);
   }
@@ -140,6 +144,8 @@ public:
     : DualIntrusiveAllocator {Size} {
     Data = reinterpret_cast<uintptr_t>(FEXCore::Allocator::malloc(Size * 2));
     List = reinterpret_cast<uintptr_t>(Data + Size);
+    DataWritable = Size;
+    ListWritable = Size;
   }
 
   ~DualIntrusiveAllocatorMalloc() {
@@ -216,9 +222,7 @@ public:
 
   [[nodiscard]]
   Ref GetHeaderNode() const {
-    OrderedNodeWrapper Wrapped;
-    Wrapped.NodeOffset = sizeof(OrderedNode);
-    return Wrapped.GetNode(GetListData());
+    return reinterpret_cast<Ref>(GetListData() + sizeof(OrderedNode));
   }
 
   [[nodiscard]]
@@ -244,8 +248,11 @@ public:
 
     // If we are casting to something narrower than just the header, check the opcode.
     if constexpr (!std::is_same<T, IROp_Header>::value) {
-      LOGMAN_THROW_A_FMT(Op->OPCODE == Op->Header.Op, "Expected Node to be '{}'. Found '{}' instead", GetName(Op->OPCODE),
-                         GetName(Op->Header.Op));
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+      if (Op->OPCODE != Op->Header.Op) [[unlikely]] {
+        ReportOpMismatch(Op->OPCODE, Op->Header.Op);
+      }
+#endif
     }
 
     return Op;
@@ -279,6 +286,13 @@ public:
   }
 
 private:
+#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+  [[noreturn, gnu::noinline, gnu::cold]] static void ReportOpMismatch(IROps Expected, IROps Actual) {
+    LOGMAN_THROW_A_FMT(false, "Expected Node to be '{}'. Found '{}' instead", GetName(Expected), GetName(Actual));
+    FEX_UNREACHABLE;
+  }
+#endif
+
   struct BlockRange {
     using iterator = NodeIterator;
     const IRListView* View;
@@ -301,15 +315,15 @@ private:
   struct CodeRange {
     using iterator = NodeIterator;
     const IRListView* View;
-    const OrderedNodeWrapper BlockWrapper;
+    const Ref BlockNode;
 
-    CodeRange(const IRListView* parent, OrderedNodeWrapper block)
+    CodeRange(const IRListView* parent, Ref block)
       : View(parent)
-      , BlockWrapper(block) {};
+      , BlockNode(block) { };
 
     [[nodiscard]]
     iterator begin() const noexcept {
-      auto Block = View->GetOp<IROp_CodeBlock>(BlockWrapper);
+      auto Block = View->GetOp<IROp_CodeBlock>(BlockNode);
       return iterator(View->GetListData(), View->GetData(), Block->Begin);
     }
 
@@ -348,7 +362,7 @@ public:
 
   [[nodiscard]]
   CodeRange GetCode(const Ref block) const {
-    return CodeRange(this, block->Wrapped(GetListData()));
+    return CodeRange(this, block);
   }
 
   [[nodiscard]]

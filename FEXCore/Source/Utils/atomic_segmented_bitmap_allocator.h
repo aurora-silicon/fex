@@ -95,7 +95,7 @@ public:
   // Allocate memory.
   // Returns nullptr on failure to allocate.
   void* allocate(size_t size) {
-    if (size == 0 || size > arena_base_size) {
+    if (size == 0 || size > arena_base_size) [[unlikely]] {
       return nullptr;
     }
 
@@ -104,27 +104,26 @@ public:
       const auto bitset_index = get_bitset_index_from_allocation_order(allocation_order, i);
       auto& bucket = bitset_buckets[bitset_index];
 
-      if (!bucket.bucket_allocation_size || size > bucket.bucket_allocation_size) {
+      if (size > bucket.bucket_allocation_size) [[unlikely]] {
         continue;
       }
 
-      const auto bucket_granule_size = bitset_buckets[bitset_index].bucket_granule_size;
-      const auto aligned_size = FEXCore::AlignUpPowerOf2(size, bucket_granule_size);
-      const auto bits_to_allocate = FEXCore::DividePow2(aligned_size, bucket_granule_size);
-      if (bits_to_allocate == 0 || bits_to_allocate > bucket.atomic_bitset.size_in_bits()) {
+      const uint8_t shift = bucket_granule_shifts[bitset_index];
+      const size_t bits_to_allocate = ((size - 1) >> shift) + 1;
+      if (bits_to_allocate > bucket.atomic_bitset.size_in_bits()) [[unlikely]] {
         continue;
       }
 
-      auto allocated_bitset_index = bucket.atomic_bitset.allocate(bits_to_allocate);
+      const auto allocated_bitset_index = bucket.atomic_bitset.allocate(bits_to_allocate);
 
-      if (allocated_bitset_index == bucket.atomic_bitset.invalid()) {
+      if (allocated_bitset_index == bucket.atomic_bitset.invalid()) [[unlikely]] {
         // Mark that the bucket might be full and continue going.
         mark_bucket_potentially_full(bucket, bitset_index);
         continue;
       }
 
       // Bitset range allocated, get the pointer.
-      return get_ptr_from_bitset(bucket, allocated_bitset_index);
+      return bucket.bucket_allocation_base + (allocated_bitset_index << shift);
     }
 
     return nullptr;
@@ -132,20 +131,24 @@ public:
 
   // Free memory.
   void free(void* ptr, size_t size) {
-    if (!ptr || size == 0) {
+    if (!ptr || size == 0) [[unlikely]] {
       return;
     }
 
-    for (auto& bucket : bitset_buckets) {
-      if (ptr >= bucket.bucket_allocation_base && ptr < (bucket.bucket_allocation_base + bucket.bucket_allocation_size)) {
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+    for (size_t i = 0; i < num_bitset_buckets; ++i) {
+      auto& bucket = bitset_buckets[i];
+      const auto base = reinterpret_cast<uintptr_t>(bucket.bucket_allocation_base);
+      const size_t offset = addr - base;
+      if (offset < bucket.bucket_allocation_size) {
+        const size_t granule_size = bucket_granule_sizes[i];
+        const uint8_t shift = bucket_granule_shifts[i];
         // Pointer base must be aligned to granule size, but size doesn't need to be.
         // User could have asked for a smaller size and we rounded up to the larger granule.
-        LOGMAN_THROW_A_FMT(reinterpret_cast<uint64_t>(ptr) % bucket.bucket_granule_size == 0, "Pointer was not aligned to bucket granule "
-                                                                                              "size!");
+        LOGMAN_THROW_A_FMT((offset & (granule_size - 1)) == 0, "Pointer was not aligned to bucket granule size!");
 
-        const auto bitset_index = FEXCore::DividePow2(
-          (reinterpret_cast<uint64_t>(ptr) - reinterpret_cast<uint64_t>(bucket.bucket_allocation_base)), bucket.bucket_granule_size);
-        const auto bitset_count = FEXCore::DividePow2(FEXCore::AlignUpPowerOf2(size, bucket.bucket_granule_size), bucket.bucket_granule_size);
+        const size_t bitset_index = offset >> shift;
+        const size_t bitset_count = ((size - 1) >> shift) + 1;
         bucket.atomic_bitset.free(bitset_index, bitset_count);
         return;
       }
@@ -191,9 +194,11 @@ public:
   // Debugger routines.
   // Returns a bucket index if the pointer exists in it.
   ssize_t find_bucket_index(void* ptr) const {
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
     for (size_t i = 0; i < bitset_buckets.size(); ++i) {
       const auto& bucket = bitset_buckets[i];
-      if (ptr >= bucket.bucket_allocation_base && ptr < (bucket.bucket_allocation_base + bucket.bucket_allocation_size)) {
+      const auto base = reinterpret_cast<uintptr_t>(bucket.bucket_allocation_base);
+      if ((addr - base) < bucket.bucket_allocation_size) {
         return i;
       }
     }
@@ -250,11 +255,18 @@ private:
   static_assert(bucket_granule_sizes[0] < bucket_granule_sizes[1]);
   static_assert(bucket_granule_sizes[1] < bucket_granule_sizes[2]);
 
+  constexpr static std::array<uint8_t, 3> bucket_granule_shifts = {
+    static_cast<uint8_t>(std::countr_zero(bucket_granule_sizes[0])),
+    static_cast<uint8_t>(std::countr_zero(bucket_granule_sizes[1])),
+    static_cast<uint8_t>(std::countr_zero(bucket_granule_sizes[2])),
+  };
+
   constexpr static size_t num_bitset_buckets = bucket_granule_sizes.size();
   constexpr static size_t bitset_index_shift = 2;
   constexpr static size_t bitset_index_mask = (1U << bitset_index_shift) - 1;
 
-  struct bucket_information {
+  // 128-byte aligned to prevent Apple Silicon cache-line false sharing across buckets.
+  struct alignas(128) bucket_information {
     // Memory that the bitset is controlling
     uint8_t* bucket_allocation_base {};
     size_t bucket_allocation_size {};
@@ -367,13 +379,13 @@ private:
   // Doesn't necessarily mean it is actually full, just allocations have started failing.
   // Which this could mean high fragmentation or actually full.
   // Regardless mark the buffer based on order of allocations failing.
-  void mark_bucket_potentially_full(bucket_information& bucket, size_t bitset_index) {
+  [[gnu::noinline, gnu::cold]] void mark_bucket_potentially_full(bucket_information& bucket, size_t bitset_index) {
     if (bucket.marked_potentially_full.load(std::memory_order_relaxed)) {
       return;
     }
 
     // fetch_or is faster than CAS here.
-    bool previous_full = bucket.marked_potentially_full.fetch_or(true);
+    bool previous_full = bucket.marked_potentially_full.fetch_or(1, std::memory_order_relaxed);
     if (previous_full) {
       // Another thread already marking it as full. Minor race.
       return;
@@ -384,100 +396,52 @@ private:
 
     do {
       desired = (expected << bitset_index_shift) | bitset_index;
-    } while (!bucket_filled_order.compare_exchange_strong(expected, desired));
-  }
-
-  // Return a pointer to the data backing the bitset based on allocation index.
-  void* get_ptr_from_bitset(const bucket_information& bucket, size_t allocation_index) const {
-    return bucket.bucket_allocation_base + bucket.bucket_granule_size * allocation_index;
+    } while (!bucket_filled_order.compare_exchange_weak(expected, desired, std::memory_order_relaxed, std::memory_order_relaxed));
   }
 
   // Returns an ordered list of bitsets for which bitsets we should allocate from.
   // Always returns all the bitsets but fitment of the heuristic may change the order.
   // LSB is highest priority, MSB is lowest priority.
-  uint64_t find_allocation_order(size_t size) const {
-    // Align up by the size of the smallest bucket size
-    size = FEXCore::AlignUpPowerOf2(size, bitset_buckets[0].bucket_granule_size);
+  constexpr static uint64_t find_allocation_order(size_t size) noexcept {
+    // Align up by the smallest bucket granule size (power of two).
+    constexpr size_t g0 = bucket_granule_sizes[0];
+    constexpr size_t g1 = bucket_granule_sizes[1];
+    constexpr size_t g2 = bucket_granule_sizes[2];
+    size = (size + (g0 - 1)) & ~(g0 - 1);
 
-    struct tracking {
-      int32_t index {};
+    // Exact match has highest priority, then smallest bucket where `size` fits in a single
+    // 64-bit atomic word (with `size >= granule_size`), then remaining buckets sorted smallest->largest.
+    // Encode the 6 permutations of {0, 1, 2} directly from compile-time thresholds.
+    constexpr auto pack = [](uint64_t a, uint64_t b, uint64_t c) constexpr noexcept -> uint64_t {
+      return a | (b << bitset_index_shift) | (c << (2 * bitset_index_shift));
     };
 
-    // This is effectively setup to be a linear scan std::deque, but without the slow overhead of std::deque.
-    std::array<tracking, num_bitset_buckets> remaining_bitsets = {{
-      {.index = 0},
-      {.index = 1},
-      {.index = 2},
-    }};
-
-    // Check exact size match.
-    int32_t exact_match_index = -1;
-    int32_t smallest_single_atomic_index = -1;
-    for (auto it = remaining_bitsets.begin(); it != remaining_bitsets.end(); ++it) {
-      auto& bitset_tracking = *it;
-      const auto bitset_index = bitset_tracking.index;
-      const auto bucket_granule_size = bitset_buckets[bitset_index].bucket_granule_size;
-
-      if (bucket_granule_size == size) {
-        exact_match_index = bitset_index;
-        bitset_tracking.index = -1;
-        break;
+    if (size == g0) {
+      return pack(0, 1, 2);
+    }
+    if (size == g1) {
+      return pack(1, 0, 2);
+    }
+    if (size == g2) {
+      if (size <= g0 * WORD_SIZE_BITS) {
+        return pack(2, 0, 1);
       }
+      if (size <= g1 * WORD_SIZE_BITS) {
+        return pack(2, 1, 0);
+      }
+      return pack(2, 0, 1);
     }
 
-    // Check for smallest match within a 64-bit atomic.
-    for (auto it = remaining_bitsets.begin(); it != remaining_bitsets.end(); ++it) {
-      auto& bitset_tracking = *it;
-      if (bitset_tracking.index == -1) {
-        continue;
-      }
-
-      const auto bitset_index = bitset_tracking.index;
-      const auto bucket_granule_size = bitset_buckets[bitset_index].bucket_granule_size;
-
-      if (size < bucket_granule_size) {
-        // If the allocation size is smaller than a single bit, then skip this.
-        // Ensures we don't burn 2KB buckets with 128B allocations unnecessarily.
-        continue;
-      }
-
-      const auto bucket_granule_size_per_atomic_word = bucket_granule_size * WORD_SIZE_BITS;
-
-      if (size <= bucket_granule_size_per_atomic_word) {
-        // Fits within a single 64-bit atomic.
-        smallest_single_atomic_index = bitset_index;
-        bitset_tracking.index = -1;
-        break;
-      }
+    if (size <= g0 * WORD_SIZE_BITS) {
+      return pack(0, 1, 2);
     }
-
-    uint64_t allocation_order {};
-    uint64_t current_shift {};
-
-    // Exact match has highest priority.
-    if (exact_match_index != -1) {
-      allocation_order = exact_match_index;
-      current_shift += bitset_index_shift;
+    if (size >= g1 && size <= g1 * WORD_SIZE_BITS) {
+      return pack(1, 0, 2);
     }
-
-    // Smallest fit within a single atomic word has second priority.
-    if (smallest_single_atomic_index != -1) {
-      allocation_order |= (smallest_single_atomic_index << current_shift);
-      current_shift += bitset_index_shift;
+    if (size >= g2 && size <= g2 * WORD_SIZE_BITS) {
+      return pack(2, 0, 1);
     }
-
-    // Remaining is sorted by smallest->largest bucket size;
-    // TODO: Might lead to the bitset allocation heuristic to favor scaling the lower bucket sizes to a larger percentage.
-    for (auto it : remaining_bitsets) {
-      if (it.index == -1) {
-        continue;
-      }
-
-      allocation_order |= (it.index << current_shift);
-      current_shift += bitset_index_shift;
-    }
-
-    return allocation_order;
+    return pack(0, 1, 2);
   }
 
   constexpr static size_t get_bitset_index_from_allocation_order(uint64_t allocation_order, size_t index) {
