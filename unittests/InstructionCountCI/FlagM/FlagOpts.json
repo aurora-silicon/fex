@@ -340,7 +340,7 @@
     },
     "Test use only zero - constant 8-bit": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "x86Insts": [
         "test al, 137",
         "setnz al",
@@ -348,8 +348,7 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x89",
-        "and w0, w4, w20",
-        "tst w0, #0xff",
+        "tst w4, w20",
         "cset x20, ne",
         "bfxil x4, x20, #0, #8",
         "cmn wzr, w7, lsl #24",

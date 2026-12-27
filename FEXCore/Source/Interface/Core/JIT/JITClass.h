@@ -600,6 +600,27 @@ private:
     return false;
   }
 
+  [[nodiscard]]
+  bool IsRegDeadAfter(IR::Ref ProducerNode, IR::Ref AfterNode, IR::PhysicalRegister Reg, uint32_t ExpectedUses = 1) const;
+  [[nodiscard]]
+  bool IsConstantFusedWithNext(IR::Ref ConstNode);
+  [[nodiscard]]
+  bool TryFuseSelectTwoConst(IR::Ref Const1Node, IR::Ref Const2Node, IR::Ref ConsumerNode, bool Emit);
+  [[nodiscard]]
+  bool TryFuseDeadConstantALUOp(IR::Ref ConstNode, IR::Ref ConsumerNode, bool Emit);
+  [[nodiscard]]
+  bool TryFuseDeadConstantConversionOp(IR::Ref ConstNode, IR::Ref ConsumerNode, bool Emit);
+  [[nodiscard]]
+  bool TryEmitSelectConstPair(ARMEmitter::Size EmitSize, ARMEmitter::Register Dst, ARMEmitter::Condition Cond, uint64_t TrueVal,
+                              uint64_t FalseVal, bool Emit);
+  [[nodiscard]]
+  bool TryEmitCSSCSelectImm(ARMEmitter::Size EmitSize, ARMEmitter::Register Dst, ARMEmitter::Register Cmp1, IR::CondClass Cond,
+                            uint64_t Val, bool Direct, bool Emit);
+  void EmitSelectCompare(const IR::IROp_Select* Op);
+  void EmitSelectFromNZCV(ARMEmitter::Size EmitSize, ARMEmitter::Register Dst, ARMEmitter::Condition Cond, IR::OrderedNodeWrapper TrueVal,
+                          IR::OrderedNodeWrapper FalseVal);
+  void EmitVInsGPR(const IR::IROp_Header* IROp, IR::Ref Node, ARMEmitter::Register Src);
+
   struct LiveRange {
     uint32_t Begin;
     uint32_t End;
