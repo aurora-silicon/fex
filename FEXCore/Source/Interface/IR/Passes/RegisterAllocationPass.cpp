@@ -90,8 +90,25 @@ namespace {
     case IR::OP_VBSL:
       // 256-bit SVE BSL is destructive on VectorTrue (Args[1]); <=128-bit BSL/BIT/BIF handles all operands.
       return IROp->Size == OpSize::i256Bit ? 1 : -1;
-    case IR::OP_VFCADD:
-    case IR::OP_VFDIV: return IROp->Size == OpSize::i256Bit ? 0 : -1;
+    case IR::OP_VFCADD: return IROp->Size == OpSize::i256Bit ? 0 : -1;
+    case IR::OP_VFADDSCALARINSERT:
+    case IR::OP_VFSUBSCALARINSERT:
+    case IR::OP_VFMULSCALARINSERT:
+    case IR::OP_VFDIVSCALARINSERT:
+    case IR::OP_VFMINSCALARINSERT:
+    case IR::OP_VFMAXSCALARINSERT:
+    case IR::OP_VFCMPSCALARINSERT:
+    case IR::OP_VFSQRTSCALARINSERT:
+    case IR::OP_VFRSQRTSCALARINSERT:
+    case IR::OP_VFRECPSCALARINSERT:
+    case IR::OP_VFTOFSCALARINSERT:
+    case IR::OP_VFTOISCALARINSERT:
+      // Non-64-bit scalar insert with Dst == Vector2 must copy through VTMP1 + mov + ins.
+      return (IROp->Size != IROp->ElementSize && IROp->ElementSize != OpSize::i64Bit) ? 0 : -1;
+    case IR::OP_VSTOFVECTORINSERT:
+      return (IROp->Size != IROp->ElementSize && IROp->ElementSize != OpSize::i64Bit && !IROp->C<IR::IROp_VSToFVectorInsert>()->HasTwoElements) ?
+               0 :
+               -1;
     case IR::OP_VEXTR:
       if (IROp->Size == OpSize::i256Bit) {
         const auto* Extr = IROp->C<IR::IROp_VExtr>();
@@ -112,7 +129,6 @@ namespace {
     case IR::OP_VTBX1:
     case IR::OP_BFI:
     case IR::OP_BFXIL:
-    case IR::OP_VXAR:
     case IR::OP_VSHA1C:
     case IR::OP_VSHA1M:
     case IR::OP_VSHA1P:
@@ -191,10 +207,27 @@ namespace {
       Out[0] = 0;
       return 1;
     case IR::OP_VFCADD:
-    case IR::OP_VFDIV:
       if (IROp->Size == OpSize::i256Bit) {
         Out[0] = 0;
         return 1;
+      }
+      return 0;
+    case IR::OP_VXAR:
+      // SVE XAR is commutative in LHS (Args[0]) and RHS (Args[1]).
+      Out[0] = 0;
+      Out[1] = 1;
+      return 2;
+    case IR::OP_VFDIV:
+    case IR::OP_VUMIN:
+    case IR::OP_VSMIN:
+    case IR::OP_VUMAX:
+    case IR::OP_VSMAX:
+    case IR::OP_VURAVG:
+      if (IROp->Size == OpSize::i256Bit) {
+        // SVE256 supports fdiv/fdivr and commutative min/max/uravg with either operand tied to Dst.
+        Out[0] = 0;
+        Out[1] = 1;
+        return 2;
       }
       return 0;
     case IR::OP_VEXTR:
@@ -204,12 +237,26 @@ namespace {
         return 1;
       }
       return 0;
+    case IR::OP_VFADDSCALARINSERT:
+    case IR::OP_VFSUBSCALARINSERT:
+    case IR::OP_VFMULSCALARINSERT:
+    case IR::OP_VFDIVSCALARINSERT:
+    case IR::OP_VFMINSCALARINSERT:
+    case IR::OP_VFMAXSCALARINSERT:
+    case IR::OP_VFCMPSCALARINSERT:
+    case IR::OP_VFSQRTSCALARINSERT:
+    case IR::OP_VFRSQRTSCALARINSERT:
+    case IR::OP_VFRECPSCALARINSERT:
+    case IR::OP_VFTOFSCALARINSERT:
+    case IR::OP_VSTOFVECTORINSERT:
+    case IR::OP_VSTOFGPRINSERT:
+    case IR::OP_VFTOISCALARINSERT:
     case IR::OP_VFMLASCALARINSERT:
     case IR::OP_VFMLSSCALARINSERT:
     case IR::OP_VFNMLASCALARINSERT:
     case IR::OP_VFNMLSSCALARINSERT:
       if (IROp->Size == IROp->ElementSize) {
-        // Narrowed scalar FMA is 4-operand and non-destructive.
+        // Narrowed scalar op is non-destructive.
         return 0;
       }
       Out[0] = 0;
@@ -284,6 +331,43 @@ namespace {
     case IR::OP_VSTRINGEQUALORDERED:
       // Keeps Acc in TMP4 when Dst == Inv2.
       AddConflictArg(3);
+      break;
+    case IR::OP_VFADDSCALARINSERT:
+    case IR::OP_VFSUBSCALARINSERT:
+    case IR::OP_VFMULSCALARINSERT:
+    case IR::OP_VFDIVSCALARINSERT:
+    case IR::OP_VFMINSCALARINSERT:
+    case IR::OP_VFMAXSCALARINSERT:
+    case IR::OP_VFCMPSCALARINSERT:
+    case IR::OP_VFSQRTSCALARINSERT:
+    case IR::OP_VFRSQRTSCALARINSERT:
+    case IR::OP_VFRECPSCALARINSERT:
+    case IR::OP_VFTOFSCALARINSERT:
+    case IR::OP_VSTOFVECTORINSERT:
+    case IR::OP_VFTOISCALARINSERT:
+      // Avoid Dst == Vector2 when upper lanes must be merged from Vector1.
+      if (IROp->Size != IROp->ElementSize) {
+        AddConflictArg(1);
+      }
+      break;
+    case IR::OP_VMADDUBS:
+      // Uses VTMP2 when Dst == OddMinusEven.
+      AddConflictArg(2);
+      break;
+    case IR::OP_VMADDUBSWD:
+      // Uses VTMP1 when Dst aliases Vector or Bytes.
+      AddConflictArg(0);
+      AddConflictArg(1);
+      break;
+    case IR::OP_VLOADVECTORMASKED:
+      // AdvSIMD i8/i16/i128 masked load uses VTMP1 when Dst == Mask.
+      if (IROp->Size == OpSize::i128Bit && IROp->ElementSize != OpSize::i32Bit && IROp->ElementSize != OpSize::i64Bit) {
+        AddConflictArg(0);
+      }
+      break;
+    case IR::OP_ATOMICFETCHNEG:
+      // Both LSE CAS loop and LL/SC use TMP2 when Dst == Addr.
+      AddConflictArg(0);
       break;
     default: break;
     }
@@ -428,8 +512,29 @@ namespace {
       const uint32_t LazyAFP = FEXCore::ToUnderlying(CPU::ClassifyLazyAFP(IR::IROps(Op)));
       Traits[Op] |= (LazyAFP & TRAIT_LAZY_AFP_MASK) << TRAIT_LAZY_AFP_SHIFT;
     }
-    // 256-bit SVE destructive ops that are non-destructive on <=128-bit AdvSIMD.
-    for (auto Op : {IR::OP_VFCADD, IR::OP_VFDIV}) {
+    // 256-bit SVE destructive ops that are non-destructive on <=128-bit AdvSIMD,
+    // plus scalar FP insert ops that preserve upper bits from Args[0] (Vector1).
+    for (auto Op : {IR::OP_VFCADD,
+                    IR::OP_VFDIV,
+                    IR::OP_VUMIN,
+                    IR::OP_VSMIN,
+                    IR::OP_VUMAX,
+                    IR::OP_VSMAX,
+                    IR::OP_VURAVG,
+                    IR::OP_VFADDSCALARINSERT,
+                    IR::OP_VFSUBSCALARINSERT,
+                    IR::OP_VFMULSCALARINSERT,
+                    IR::OP_VFDIVSCALARINSERT,
+                    IR::OP_VFMINSCALARINSERT,
+                    IR::OP_VFMAXSCALARINSERT,
+                    IR::OP_VFCMPSCALARINSERT,
+                    IR::OP_VFSQRTSCALARINSERT,
+                    IR::OP_VFRSQRTSCALARINSERT,
+                    IR::OP_VFRECPSCALARINSERT,
+                    IR::OP_VFTOFSCALARINSERT,
+                    IR::OP_VSTOFVECTORINSERT,
+                    IR::OP_VSTOFGPRINSERT,
+                    IR::OP_VFTOISCALARINSERT}) {
       Traits[Op] |= TRAIT_PROPAGATES;
     }
     for (auto Op : {IR::OP_LOADMEMPAIR, IR::OP_VLOADVECTORMASKEDPAIR, IR::OP_VLOADVECTORGATHERMASKEDPAIR, IR::OP_POP, IR::OP_POPTWO,
@@ -848,6 +953,21 @@ namespace {
     uint64_t InterveningWrites {};
   };
 
+  struct PendingMove {
+    Ref Node {};
+    PhysicalRegister DstReg {PhysicalRegister::Invalid()};
+    PhysicalRegister SrcReg {PhysicalRegister::Invalid()};
+    uint64_t DstBit {};
+    uint64_t SrcBit {};
+    uint8_t Distance {};
+  };
+
+  struct PairedCtxNodeInfo {
+    Ref PairNode {};
+    Ref FirstNode {};
+    Ref SecondNode {};
+  };
+
   static bool IsRematerializableContextRange(uint32_t Offset, uint32_t Size) {
     if (Size == 0 || Size > 16 || Offset >= sizeof(Core::CPUState)) {
       return false;
@@ -927,6 +1047,19 @@ namespace {
       }
       return Slot;
     }
+    bool TryPopValue(uint32_t Target) {
+      for (size_t i = Head; i < Slots.size(); ++i) {
+        if (Slots[i] == Target) {
+          Slots.erase(Slots.begin() + i);
+          if (Head == Slots.size()) {
+            Slots.clear();
+            Head = 0;
+          }
+          return true;
+        }
+      }
+      return false;
+    }
     void PushBack(uint32_t Slot) {
       if (Head >= 32 && Head * 2 >= Slots.size()) {
         Slots.erase(Slots.begin(), Slots.begin() + Head);
@@ -982,6 +1115,7 @@ private:
   static constexpr size_t MaxSpillPairWindow = 8;
   static constexpr size_t MaxMemPairWindow = 8;
   static constexpr size_t MaxCtxPairWindow = 8;
+  static constexpr size_t MaxMoveWindow = 4;
 
   // The registers of each class, and of all classes, see RegisterBits.
   std::array<uint64_t, IR::NumClasses> ClassRegisters {};
@@ -1020,10 +1154,14 @@ private:
   // - CtxPairWindow: thread-private CpuState LoadContext/StoreContext pairs.
   std::array<PendingSpillPair, MaxSpillPairWindow> SpillPairWindow {};
   uint32_t SpillPairWindowCount {};
+  uint32_t LastSpilledFPR128Slot {UINT32_MAX};
   PendingMemPair PendingMemPairEntry {};
   bool HasPendingMemPair {};
   std::array<PendingCtxPair, MaxCtxPairWindow> CtxPairWindow {};
   uint32_t CtxPairWindowCount {};
+  std::array<PendingMove, MaxMoveWindow> MoveWindow {};
+  uint32_t MoveWindowCount {};
+  fextl::vector<PairedCtxNodeInfo> PairedCtxNodes;
 
   bool HasActivePairWindow() const {
     return (SpillPairWindowCount | CtxPairWindowCount | static_cast<uint32_t>(HasPendingMemPair)) != 0;
@@ -1031,6 +1169,7 @@ private:
 
   void ClearSpillPairWindow() {
     SpillPairWindowCount = 0;
+    LastSpilledFPR128Slot = UINT32_MAX;
   }
 
   void ClearMemPairWindow() {
@@ -1041,10 +1180,28 @@ private:
     CtxPairWindowCount = 0;
   }
 
+  void ClearMoveWindow() {
+    MoveWindowCount = 0;
+  }
+
+  void RemoveMoveWindowNode(Ref Node) {
+    for (uint32_t i = 0; i < MoveWindowCount; ++i) {
+      if (MoveWindow[i].Node == Node) {
+        for (uint32_t j = i + 1; j < MoveWindowCount; ++j) {
+          MoveWindow[j - 1] = MoveWindow[j];
+        }
+        --MoveWindowCount;
+        return;
+      }
+    }
+  }
+
   void ClearAllPairWindows() {
     SpillPairWindowCount = 0;
+    LastSpilledFPR128Slot = UINT32_MAX;
     HasPendingMemPair = false;
     CtxPairWindowCount = 0;
+    MoveWindowCount = 0;
   }
 
   void MarkGuestOpcodeBoundary() {
@@ -1074,6 +1231,9 @@ private:
                         uint32_t& LastTraits, Ref& OutPairNode);
   [[gnu::noinline]] bool
   ObservePostRAOp(Ref CodeNode, IROp_CodeBlock* BlockIROp, uintptr_t ListBase, uintptr_t DataBase, Ref& LastNode, uint32_t& LastTraits);
+  [[gnu::noinline]] void ObserveMoveWindowOp(Ref CodeNode, IROp_CodeBlock* BlockIROp, uintptr_t ListBase, uintptr_t DataBase, Ref& LastNode,
+                                             uint32_t& LastTraits, bool AllowKill = true);
+  [[gnu::noinline]] void GetPairWindowAvoidMasks(const IROp_Header* IROp, RegClass Class, uint32_t& MustAvoid, uint32_t& PreferAvoid) const;
   void ObserveInsertedPostRAOps(OrderedNodeWrapper OldPrevWrap, Ref StopNode, IROp_CodeBlock* BlockIROp, uintptr_t ListBase,
                                 uintptr_t DataBase, Ref& LastNode, uint32_t& LastTraits);
 
@@ -1156,10 +1316,19 @@ private:
   static constexpr size_t ContextClobberWords = (ContextClobberBits + 63) / 64;
   static_assert(ContextClobberWords == 5);
 
-  // 4-byte-granule bitset of clobbered CPUState bytes in the active spilling block.
-  // Computed lazily on the first spill in a block so non-spilling blocks pay zero overhead.
+  // 4-byte-granule bitset of clobbered CPUState bytes in the active spilling block,
+  // plus interval-exact clean rematerialization ID sets for LoadContext and unmodified
+  // GPRFixed Add/Sub offset nodes. Computed lazily on the first spill in a block so
+  // non-spilling blocks pay zero overhead.
   std::array<uint64_t, ContextClobberWords> BlockContextClobbers {};
   bool BlockContextAllClobbered {};
+  fextl::vector<uint32_t> CleanCtxRematIDs;
+  fextl::vector<uint32_t> CleanSRARematIDs;
+  fextl::vector<uint32_t> BlockLastUsePos;
+
+  static bool HasSortedID(const fextl::vector<uint32_t>& SortedIDs, uint32_t ID) {
+    return !SortedIDs.empty() && std::binary_search(SortedIDs.begin(), SortedIDs.end(), ID);
+  }
 
   bool IsContextRangeClean(uint32_t Offset, uint32_t Size) const {
     if (BlockContextAllClobbered || Size == 0 || Offset >= sizeof(Core::CPUState)) {
@@ -1179,8 +1348,69 @@ private:
     return true;
   }
 
-  [[gnu::noinline]] void ScanBlockContextClobbers(IROp_CodeBlock* BlockIROp) {
-    auto MarkRange = [&](uint32_t Offset, uint32_t Size) {
+  bool IsSRARematOp(const IROp_Header* IROp) const {
+    if (IROp->Size != OpSize::i32Bit && IROp->Size != OpSize::i64Bit) {
+      return false;
+    }
+    switch (IROp->Op) {
+    case OP_BFE:
+    case OP_SBFE: return true;
+    case OP_ADD:
+    case OP_SUB:
+    case OP_AND:
+    case OP_OR:
+    case OP_XOR:
+    case OP_LSHL:
+    case OP_LSHR:
+    case OP_ASHR:
+    case OP_ROR: {
+      auto Arg1 = IROp->Args[1];
+      if (Arg1.IsInvalid() || Arg1.IsImmediate()) {
+        return false;
+      }
+      Arg1.ClearKill();
+      const auto* Arg1Op = IR->GetOp<IROp_Header>(Arg1);
+      if (Arg1Op->Op != OP_INLINECONSTANT) {
+        return false;
+      }
+      const uint64_t Const = Arg1Op->C<IROp_InlineConstant>()->Constant;
+      if (IROp->Op == OP_ADD || IROp->Op == OP_SUB) {
+        return ARMEmitter::IsImmAddSub(Const);
+      }
+      if (IROp->Op == OP_AND || IROp->Op == OP_OR || IROp->Op == OP_XOR) {
+        return ARMEmitter::Emitter::IsImmLogical(Const, IROp->Size == OpSize::i64Bit ? 64 : 32);
+      }
+      return true;
+    }
+    default: return false;
+    }
+  }
+
+  [[gnu::noinline]] void ScanBlockSpillInfo(IROp_CodeBlock* BlockIROp, IROp_Header* Exclude) {
+    struct CtxRematCand {
+      uint32_t ID;
+      uint32_t DefPos;
+      uint32_t Offset;
+      uint32_t Size;
+    };
+    struct CtxClobberEvent {
+      uint32_t Pos;
+      uint32_t Offset;
+      uint32_t Size;
+      bool All;
+    };
+    struct SRARematCand {
+      uint32_t ID;
+      uint32_t DefPos;
+      uint8_t BaseReg;
+    };
+
+    fextl::vector<CtxRematCand> CtxCands;
+    fextl::vector<CtxClobberEvent> CtxClobbers;
+    fextl::vector<SRARematCand> SRACands;
+    fextl::vector<std::pair<uint32_t, uint32_t>> GPRClobbers;
+
+    auto MarkRange = [&](uint32_t Pos, uint32_t Offset, uint32_t Size) {
       if (Size == 0 || Offset >= sizeof(Core::CPUState)) {
         return;
       }
@@ -1190,50 +1420,265 @@ private:
       for (uint32_t Bit = FirstBit; Bit <= LastBit; ++Bit) {
         BlockContextClobbers[Bit / 64] |= 1ULL << (Bit % 64);
       }
+      CtxClobbers.push_back({Pos, Offset, static_cast<uint32_t>(End - Offset), false});
+    };
+
+    const uint32_t AllGuestGPRMask = FirstFlagReg > 0 ? ((1U << FirstFlagReg) - 1U) : 0U;
+    auto TryRecordLoadCtxCand = [&](Ref CandNode, uint32_t Pos) {
+      const uint32_t ID = IR->GetID(CandNode).Value;
+      if (ID >= SSACount) {
+        return;
+      }
+      const auto* CandOp = IR->GetOp<IROp_Header>(CandNode);
+      if (CandOp->Op != OP_LOADCONTEXT || CandOp->Size == OpSize::i256Bit) {
+        return;
+      }
+      const auto* Op = CandOp->C<IROp_LoadContext>();
+      if (Op->Class != RegClass::GPR && Op->Class != RegClass::FPR) {
+        return;
+      }
+      const uint32_t Size = IR::OpSizeToSize(CandOp->Size);
+      if (IsRematerializableContextRange(Op->Offset, Size)) {
+        CtxCands.push_back({ID, Pos, Op->Offset, Size});
+      }
     };
 
     BlockContextClobbers.fill(0);
     BlockContextAllClobbered = false;
+    CleanCtxRematIDs.clear();
+    CleanSRARematIDs.clear();
+    BlockLastUsePos.assign(SSACount, 0U);
+
+    bool HasFormContextAddress = false;
+    uint32_t FormContextAddressPos = UINT32_MAX;
+    bool ReachedExclude = false;
+    uint32_t Pos = 0;
+
     auto It = IR->at(BlockIROp->Begin);
     const auto Last = IR->at(BlockIROp->Last);
     while (true) {
+      ++Pos;
       const auto [CodeNode, IROp] = It();
+      if (IROp == Exclude) {
+        ReachedExclude = true;
+      }
+
+      const uint32_t Traits = OpTraits[IROp->Op];
+      const int NumArgs = Traits >> TRAIT_ARGS_SHIFT;
+
+      if (ReachedExclude) {
+        for (int s = 0; s < NumArgs; ++s) {
+          auto Arg = IROp->Args[s];
+          if (Arg.IsInvalid() || Arg.IsImmediate()) {
+            continue;
+          }
+          Arg.ClearKill();
+          const uint32_t ArgID = Arg.ID().Value;
+          if (ArgID < SSACount) {
+            BlockLastUsePos[ArgID] = Pos;
+          }
+        }
+      }
+
+      if (IROp->Op == OP_LOADCONTEXT) {
+        TryRecordLoadCtxCand(CodeNode, Pos);
+      } else if (IROp->Op == OP_LOADCONTEXTPAIR) {
+        for (const auto& Paired : PairedCtxNodes) {
+          if (Paired.PairNode == CodeNode) {
+            TryRecordLoadCtxCand(Paired.FirstNode, Pos);
+            TryRecordLoadCtxCand(Paired.SecondNode, Pos);
+            break;
+          }
+        }
+      } else if (IsSRARematOp(IROp) && FirstFlagReg > 0) {
+        const uint32_t ID = IR->GetID(CodeNode).Value;
+        if (ID < SSACount) {
+          uint8_t BaseReg = 0xFF;
+          if (IROp->Args[0].IsImmediate()) {
+            const auto Base = PhysicalRegister(IROp->Args[0]);
+            if (Base.AsRegClass() == RegClass::GPRFixed && Base.Reg < FirstFlagReg) {
+              BaseReg = Base.Reg;
+            }
+          } else if (ReachedExclude && !IROp->Args[0].IsInvalid()) {
+            auto Arg0 = IROp->Args[0];
+            Arg0.ClearKill();
+            const auto* Arg0Op = IR->GetOp<IROp_Header>(Arg0);
+            if (Arg0Op->Op == OP_LOADREGISTER) {
+              const auto* Load = Arg0Op->C<IROp_LoadRegister>();
+              if (Load->Class == RegClass::GPR && Load->Reg < FirstFlagReg) {
+                BaseReg = Load->Reg;
+              }
+            }
+          }
+          if (BaseReg < FirstFlagReg) {
+            const PhysicalRegister BaseFixed {RegClass::GPRFixed, BaseReg};
+            if (PhysicalRegister(CodeNode) != BaseFixed && PreferredReg(CodeNode) != BaseFixed) {
+              SRACands.push_back({ID, Pos, BaseReg});
+            }
+          }
+        }
+      }
+
       switch (IROp->Op) {
+      case OP_FORMCONTEXTADDRESS: {
+        if (!HasFormContextAddress) {
+          HasFormContextAddress = true;
+          FormContextAddressPos = Pos;
+        }
+        BlockContextAllClobbered = true;
+        break;
+      }
       case OP_STORECONTEXT: {
         const auto* Op = IROp->C<IROp_StoreContext>();
-        MarkRange(Op->Offset, IR::OpSizeToSize(IROp->Size));
+        MarkRange(Pos, Op->Offset, IR::OpSizeToSize(IROp->Size));
         break;
       }
       case OP_STORECONTEXTPAIR: {
         const auto* Op = IROp->C<IROp_StoreContextPair>();
-        MarkRange(Op->Offset, IR::OpSizeToSize(IROp->Size) * 2);
+        MarkRange(Pos, Op->Offset, IR::OpSizeToSize(IROp->Size) * 2);
         break;
       }
       case OP_CONTEXTCLEAR: {
         const auto* Op = IROp->C<IROp_ContextClear>();
-        MarkRange(Op->Offset, Op->Size);
+        MarkRange(Pos, Op->Offset, Op->Size);
         break;
       }
       case OP_STOREMEM: {
         if (IROp->C<IROp_StoreMem>()->ToContext) {
           BlockContextAllClobbered = true;
-          return;
+          CtxClobbers.push_back({Pos, 0, 0, true});
         }
         break;
       }
       default: {
         if (OpMayClobberContext[IROp->Op]) {
           BlockContextAllClobbered = true;
-          return;
+          CtxClobbers.push_back({Pos, 0, 0, true});
         }
         break;
       }
       }
+
+      if (AllGuestGPRMask != 0) {
+        uint32_t GPRMask = 0;
+        const auto MarkGPRFixed = [&](PhysicalRegister Reg) {
+          if (!Reg.IsInvalid() && Reg.AsRegClass() == RegClass::GPRFixed && Reg.Reg < FirstFlagReg) {
+            GPRMask |= 1U << Reg.Reg;
+          }
+        };
+
+        const bool OpClobbersAllGPRs = (OpMayClobberContext[IROp->Op] && IROp->Op != OP_STORECONTEXT && IROp->Op != OP_STORECONTEXTPAIR &&
+                                        IROp->Op != OP_CONTEXTCLEAR && IROp->Op != OP_STOREMEM) ||
+                                       IROp->Op == OP_MEMCPY || IROp->Op == OP_MEMSET || IROp->Op == OP_REPSCAS || IROp->Op == OP_REPCMPS ||
+                                       IROp->Op == OP_DIV || IROp->Op == OP_UDIV || IROp->Op == OP_XGETBV;
+
+        if (!ReachedExclude) {
+          if (OpClobbersAllGPRs) {
+            GPRMask = AllGuestGPRMask;
+          } else {
+            uint64_t R {}, W {};
+            GetPostRAOpRegEffects(CodeNode, IROp, R, W);
+            for (uint64_t Bits = W & ClassRegisters[FEXCore::ToUnderlying(RegClass::GPRFixed)]; Bits != 0; Bits &= Bits - 1) {
+              const uint8_t Reg = static_cast<uint8_t>(31 - std::countr_zero(Bits));
+              if (Reg < FirstFlagReg) {
+                GPRMask |= 1U << Reg;
+              }
+            }
+          }
+        } else {
+          if (OpClobbersAllGPRs) {
+            GPRMask = AllGuestGPRMask;
+          } else {
+            if (!(Traits & TRAIT_SRA_LOAD)) {
+              MarkGPRFixed(PhysicalRegister(CodeNode));
+              MarkGPRFixed(PreferredReg(CodeNode));
+            }
+            if (IROp->Op == OP_CASPAIR) {
+              MarkGPRFixed(PhysicalRegister(RegClass::GPRFixed, X86State::REG_RAX));
+              MarkGPRFixed(PhysicalRegister(RegClass::GPRFixed, X86State::REG_RDX));
+            }
+            if (IROp->Op == OP_PUSH || IROp->Op == OP_POP || IROp->Op == OP_PUSHTWO || IROp->Op == OP_POPTWO) {
+              MarkGPRFixed(PhysicalRegister(RegClass::GPRFixed, X86State::REG_RSP));
+            }
+            if (Traits & TRAIT_WRITES_ARGUMENTS) {
+              for (int s = 0; s < NumArgs; ++s) {
+                if (IROp->Args[s].IsImmediate()) {
+                  MarkGPRFixed(PhysicalRegister(IROp->Args[s]));
+                } else if (!IROp->Args[s].IsInvalid()) {
+                  auto Arg = IROp->Args[s];
+                  Arg.ClearKill();
+                  const Ref ArgNode = IR->GetNode(Arg);
+                  MarkGPRFixed(PreferredReg(ArgNode));
+                  const auto* ArgOp = IR->GetOp<IROp_Header>(ArgNode);
+                  if (ArgOp->Op == OP_LOADREGISTER && ArgOp->C<IROp_LoadRegister>()->Class == RegClass::GPR) {
+                    MarkGPRFixed(PhysicalRegister(RegClass::GPRFixed, ArgOp->C<IROp_LoadRegister>()->Reg));
+                  } else if (ArgOp->Op == OP_RMWHANDLE) {
+                    GPRMask = AllGuestGPRMask;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (GPRMask != 0) {
+          GPRClobbers.push_back({Pos, GPRMask});
+        }
+      }
+
       if (It == Last) {
-        return;
+        break;
       }
       ++It;
     }
+
+    for (const auto& C : CtxCands) {
+      const uint32_t EndPos = BlockLastUsePos[C.ID] != 0 ? BlockLastUsePos[C.ID] : UINT32_MAX;
+      if (HasFormContextAddress && FormContextAddressPos < EndPos) {
+        continue;
+      }
+      const uint64_t CEnd = static_cast<uint64_t>(C.Offset) + C.Size;
+      bool Clobbered = false;
+      for (const auto& E : CtxClobbers) {
+        if (E.Pos <= C.DefPos) {
+          continue;
+        }
+        if (E.Pos >= EndPos) {
+          break;
+        }
+        if (E.All || (C.Offset < static_cast<uint64_t>(E.Offset) + E.Size && E.Offset < CEnd)) {
+          Clobbered = true;
+          break;
+        }
+      }
+      if (!Clobbered) {
+        CleanCtxRematIDs.push_back(C.ID);
+      }
+    }
+    std::sort(CleanCtxRematIDs.begin(), CleanCtxRematIDs.end());
+
+    for (const auto& S : SRACands) {
+      const uint32_t EndPos = BlockLastUsePos[S.ID] != 0 ? BlockLastUsePos[S.ID] : UINT32_MAX;
+      const uint32_t Bit = 1U << S.BaseReg;
+      bool Clobbered = false;
+      for (const auto& [GPos, GMask] : GPRClobbers) {
+        if (GPos < S.DefPos) {
+          continue;
+        }
+        if (GPos >= EndPos) {
+          break;
+        }
+        if ((GMask & Bit) != 0) {
+          Clobbered = true;
+          break;
+        }
+      }
+      if (!Clobbered) {
+        CleanSRARematIDs.push_back(S.ID);
+      }
+    }
+    std::sort(CleanSRARematIDs.begin(), CleanSRARematIDs.end());
   }
 
   static uint32_t EstimateLoadConstantInsns(uint64_t Constant) {
@@ -1266,7 +1711,7 @@ private:
     return 4;
   }
 
-  RematTier GetRematTier(const IROp_Header* IROp) const {
+  RematTier GetRematTier(uint32_t NodeID, const IROp_Header* IROp) const {
     if (IROp->Op == OP_CONSTANT) {
       const auto* Op = IROp->C<IR::IROp_Constant>();
       if (Op->Pad == ConstPad::NoPad && EstimateLoadConstantInsns(Op->Constant) <= 2) {
@@ -1276,6 +1721,12 @@ private:
     }
     if (IROp->Op == OP_ENTRYPOINTOFFSET || IROp->Op == OP_VECTORIMM) {
       return RematTier::Immediate;
+    }
+    if (IsSRARematOp(IROp) && IROp->Args[0].IsImmediate() && HasSortedID(CleanSRARematIDs, NodeID)) {
+      const auto Base = PhysicalRegister(IROp->Args[0]);
+      if (Base.AsRegClass() == RegClass::GPRFixed && Base.Reg < FirstFlagReg) {
+        return RematTier::Immediate;
+      }
     }
     if (IROp->Op == OP_LOADNAMEDVECTORCONSTANT) {
       const auto* Op = IROp->C<IR::IROp_LoadNamedVectorConstant>();
@@ -1319,22 +1770,23 @@ private:
         return RematTier::None;
       }
       const uint32_t Size = IR::OpSizeToSize(IROp->Size);
-      if (IsRematerializableContextRange(Op->Offset, Size) && IsContextRangeClean(Op->Offset, Size)) {
+      if (IsRematerializableContextRange(Op->Offset, Size) && (HasSortedID(CleanCtxRematIDs, NodeID) || IsContextRangeClean(Op->Offset, Size))) {
         return RematTier::DirectLoad;
       }
     }
     return RematTier::None;
   }
 
-  bool Rematerializable(const IROp_Header* IROp) const {
-    return GetRematTier(IROp) != RematTier::None;
+  bool Rematerializable(uint32_t NodeID, const IROp_Header* IROp) const {
+    return GetRematTier(NodeID, IROp) != RematTier::None;
   }
 
   Ref InsertFill(Ref Node) {
     const auto* IROp = IR->GetOp<IROp_Header>(Node);
+    const uint32_t NodeID = IR->GetID(Node).Value;
 
     // Remat if we can
-    if (Rematerializable(IROp)) {
+    if (Rematerializable(NodeID, IROp)) {
       if (IROp->Op == OP_CONSTANT) {
         const auto* Op = IROp->C<IR::IROp_Constant>();
         const uint64_t Const = Op->Constant;
@@ -1349,6 +1801,63 @@ private:
       if (IROp->Op == OP_VECTORIMM) {
         const auto* Op = IROp->C<IR::IROp_VectorImm>();
         return IREmit->_VectorImm(IROp->Size, IROp->ElementSize, Op->Immediate, Op->ShiftAmount, Op->Do64BitExpansion);
+      }
+      if (IROp->Op == OP_ADD) {
+        auto Remat = IREmit->IREmitterBase::_Add(IROp->Size, IROp->Args[0], IROp->Args[1]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_SUB) {
+        auto Remat = IREmit->IREmitterBase::_Sub(IROp->Size, IROp->Args[0], IROp->Args[1]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_AND) {
+        auto Remat = IREmit->IREmitterBase::_And(IROp->Size, IROp->Args[0], IROp->Args[1]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_OR) {
+        auto Remat = IREmit->IREmitterBase::_Or(IROp->Size, IROp->Args[0], IROp->Args[1]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_XOR) {
+        auto Remat = IREmit->IREmitterBase::_Xor(IROp->Size, IROp->Args[0], IROp->Args[1]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_LSHL) {
+        auto Remat = IREmit->IREmitterBase::_Lshl(IROp->Size, IROp->Args[0], IROp->Args[1]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_LSHR) {
+        auto Remat = IREmit->IREmitterBase::_Lshr(IROp->Size, IROp->Args[0], IROp->Args[1]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_ASHR) {
+        auto Remat = IREmit->IREmitterBase::_Ashr(IROp->Size, IROp->Args[0], IROp->Args[1]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_ROR) {
+        auto Remat = IREmit->IREmitterBase::_Ror(IROp->Size, IROp->Args[0], IROp->Args[1]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_BFE) {
+        const auto* Op = IROp->C<IR::IROp_Bfe>();
+        auto Remat = IREmit->IREmitterBase::_Bfe(IROp->Size, Op->Width, Op->lsb, IROp->Args[0]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
+      }
+      if (IROp->Op == OP_SBFE) {
+        const auto* Op = IROp->C<IR::IROp_Sbfe>();
+        auto Remat = IREmit->IREmitterBase::_Sbfe(IROp->Size, Op->Width, Op->lsb, IROp->Args[0]);
+        Remat.first->Header.ElementSize = IROp->ElementSize;
+        return Remat;
       }
       if (IROp->Op == OP_LOADNAMEDVECTORCONSTANT) {
         const auto* Op = IROp->C<IR::IROp_LoadNamedVectorConstant>();
@@ -1366,7 +1875,7 @@ private:
 
     // Otherwise fill from stack
     LOGMAN_THROW_A_FMT(HasSpillSlots, "Node must have been spilled");
-    const uint32_t SlotPlusOne = GetSpillSlot(IR->GetID(Node).Value);
+    const uint32_t SlotPlusOne = GetSpillSlot(NodeID);
     LOGMAN_THROW_A_FMT(SlotPlusOne >= 1, "Node must have been spilled");
 
     const auto RegClass = GetRegClassFromNode(IROp);
@@ -1608,16 +2117,53 @@ private:
 
     const int Pool = GetSpillPool(Class, Header->Size);
     const uint32_t TotalSlots = IR->GetHeader()->SpillSlots;
+    const bool IsPairableFPR128 = !SupportsSVE256 && Class == RegClass::FPR && Header->Size == OpSize::i128Bit;
     uint32_t Slot;
     if (Pool >= 0 && ((TotalSlots >= AggressiveSpillReuseThreshold && !FreeSpillSlots[Pool].Empty()) ||
                       (TotalSlots >= MinSpillSlotsBeforeReuse && FreeSpillSlots[Pool].Size() >= 2))) {
-      Slot = FreeSpillSlots[Pool].PopFront();
+      bool PoppedAdjacent = false;
+      if (IsPairableFPR128) {
+        const auto TryAdjacentTo = [&](uint32_t Anchor) {
+          if (Anchor <= 63U && FreeSpillSlots[Pool].TryPopValue(Anchor + 1U)) {
+            Slot = Anchor + 1U;
+            return true;
+          }
+          if (Anchor > 0U && Anchor <= 64U && FreeSpillSlots[Pool].TryPopValue(Anchor - 1U)) {
+            Slot = Anchor - 1U;
+            return true;
+          }
+          return false;
+        };
+        if (LastSpilledFPR128Slot != UINT32_MAX && TryAdjacentTo(LastSpilledFPR128Slot)) {
+          PoppedAdjacent = true;
+        } else {
+          for (int i = static_cast<int>(SpillPairWindowCount) - 1; i >= 0; --i) {
+            const auto& First = SpillPairWindow[i];
+            if (First.Kind == SpillPairKind::SpillRegister && TryAdjacentTo(First.Slot)) {
+              PoppedAdjacent = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!PoppedAdjacent) {
+        Slot = FreeSpillSlots[Pool].PopFront();
+      }
       LOGMAN_THROW_A_FMT(!SpillSlotInUse[Slot], "Reused spill slot still in use");
       SpillSlotInUse[Slot] = 1;
+      if (IsPairableFPR128) {
+        LastSpilledFPR128Slot = PoppedAdjacent ? UINT32_MAX : Slot;
+      }
     } else {
       Slot = IR->GetHeader()->SpillSlots++;
       SpillSlotPool.push_back(static_cast<int8_t>(Pool));
       SpillSlotInUse.push_back(1);
+      if (IsPairableFPR128) {
+        const bool PairedWithLast =
+          LastSpilledFPR128Slot != UINT32_MAX &&
+          ((Slot == LastSpilledFPR128Slot + 1U && LastSpilledFPR128Slot <= 63U) || (LastSpilledFPR128Slot == Slot + 1U && Slot <= 63U));
+        LastSpilledFPR128Slot = PairedWithLast ? UINT32_MAX : Slot;
+      }
     }
 
     if (Pool >= 0) {
@@ -1635,7 +2181,7 @@ private:
     // We're about to use next-use information, so calculate it.
     if (!AnySpilled) {
       CalculateNextUses(Block, Exclude);
-      ScanBlockContextClobbers(Block);
+      ScanBlockSpillInfo(Block, Exclude);
     }
 
     // Find the best node to spill according to the "furthest-first" heuristic.
@@ -1655,14 +2201,19 @@ private:
 
       // Skip any source used by the current instruction, it is unspillable.
       if (!HasSource(Exclude, Reg)) {
-        uint32_t NextUse = NextUses[IR->GetID(Node).Value];
+        const uint32_t NodeID = IR->GetID(Node).Value;
+        uint32_t NextUse = NextUses[NodeID];
 
-        // Prioritize pure immediate remat first, direct-STATE load remat second,
-        // and stack spills last.
-        const auto Tier = GetRematTier(IR->GetOp<IROp_Header>(Node));
-        if (Tier == RematTier::DirectLoad) {
+        // Prioritize pure immediate/SRA-offset remat first (+0), direct-STATE load remat
+        // or already-spilled values second (+50000: 0 store, 0 new slot, 1 load),
+        // and fresh stack spills last (+100000: 1 store + 1 slot + 1 load).
+        const bool NodeSpilled = HasSpillSlots && GetSpillSlot(NodeID) != 0;
+        const auto Tier = GetRematTier(NodeID, IR->GetOp<IROp_Header>(Node));
+        if (Tier == RematTier::Immediate) {
+          // Tier 0 (+0)
+        } else if (Tier == RematTier::DirectLoad || NodeSpilled) {
           NextUse += 50000;
-        } else if (Tier == RematTier::None) {
+        } else {
           NextUse += 100000;
         }
 
@@ -1685,7 +2236,7 @@ private:
 
     // If we already spilled the Candidate, we don't need to spill again.
     // Similarly, if we can rematerialize the instruction, we don't spill it.
-    if (!Spilled && !Rematerializable(Header)) {
+    if (!Spilled && !Rematerializable(Value, Header)) {
       EmitSpillForNode(Header, Value, Reg, Reg.AsRegClass());
     }
 
@@ -1766,6 +2317,16 @@ private:
           Free = NonConflicting;
         }
       }
+      if ((Traits & TRAIT_PAIR_CANDIDATE) && HasActivePairWindow()) [[unlikely]] {
+        uint32_t MustAvoid {};
+        uint32_t PreferAvoid {};
+        GetPairWindowAvoidMasks(IROp, Class, MustAvoid, PreferAvoid);
+        if (const uint32_t Best = Free & ~PreferAvoid; PreferAvoid && Best) {
+          Free = Best;
+        } else if (const uint32_t Good = Free & ~MustAvoid; MustAvoid && Good) {
+          Free = Good;
+        }
+      }
       return PhysicalRegister(Class, std::countr_zero(Free));
     }
 
@@ -1812,14 +2373,14 @@ private:
     if (GetRegsOfClass(Available, Class) == 0) {
       if (!AnySpilled) {
         CalculateNextUses(BlockIROp, IROp);
-        ScanBlockContextClobbers(BlockIROp);
+        ScanBlockSpillInfo(BlockIROp, IROp);
         AnySpilled = true;
       }
 
       const IROp_Header* OldHeader = IR->GetOp<IROp_Header>(Old);
       const uint32_t OldID = IR->GetID(Old).Value;
       const bool OldSpilled = HasSpillSlots && GetSpillSlot(OldID) != 0;
-      if (OldSpilled || Rematerializable(OldHeader)) {
+      if (OldSpilled || Rematerializable(OldID, OldHeader)) {
         FreeReg(SRAReg);
         FreeRegs = Available;
         return;
@@ -1837,13 +2398,13 @@ private:
             const uint32_t NodeID = IR->GetID(Node).Value;
             uint32_t Score = NextUses[NodeID];
             const bool NodeSpilled = HasSpillSlots && GetSpillSlot(NodeID) != 0;
-            if (!NodeSpilled) {
-              const auto Tier = GetRematTier(IR->GetOp<IROp_Header>(Node));
-              if (Tier == RematTier::DirectLoad) {
-                Score += 50000;
-              } else if (Tier == RematTier::None) {
-                Score += 100000;
-              }
+            const auto Tier = GetRematTier(NodeID, IR->GetOp<IROp_Header>(Node));
+            if (Tier == RematTier::Immediate) {
+              // Tier 0 (+0)
+            } else if (Tier == RematTier::DirectLoad || NodeSpilled) {
+              Score += 50000;
+            } else {
+              Score += 100000;
             }
             if (Score < BestDynamicScore) {
               BestDynamicScore = Score;
@@ -2611,6 +3172,9 @@ bool ConstrainedRAPass::ObserveSpillPairOp(Ref CodeNode, IROp_CodeBlock* BlockIR
         const auto LoVal = IsAsc ? FirstCopy.ValueArg : CurCand.ValueArg;
         const auto HiVal = IsAsc ? CurCand.ValueArg : FirstCopy.ValueArg;
         PairNode = IREmit->_SpillRegisterPair(OpSize::i128Bit, LoVal, HiVal, MinSlot, RegClass::FPR);
+        if (LastSpilledFPR128Slot == FirstCopy.Slot || LastSpilledFPR128Slot == CurCand.Slot) {
+          LastSpilledFPR128Slot = UINT32_MAX;
+        }
       } else {
         const auto LoDst = IsAsc ? FirstCopy.DataReg : CurCand.DataReg;
         const auto HiDst = IsAsc ? CurCand.DataReg : FirstCopy.DataReg;
@@ -3020,6 +3584,9 @@ bool ConstrainedRAPass::ObserveCtxPairOp(Ref CodeNode, IROp_CodeBlock* BlockIROp
         const auto HiDst = IsAsc ? CurCand.DataReg : FirstCopy.DataReg;
         PairNode = IREmit->_LoadContextPair(FirstCopy.Size, FirstCopy.Class, MinOffset, OrderedNodeWrapper::FromImmediate(LoDst.Raw),
                                             OrderedNodeWrapper::FromImmediate(HiDst.Raw));
+        if (!AnySpilled) {
+          PairedCtxNodes.push_back({PairNode, FirstNode, CodeNode});
+        }
       }
 
       FinishReplaceMatchedPair(FirstNode, CodeNode, PairNode, PlaceAtFirst, BlockIROp, ListBase, LastNode, LastTraits);
@@ -3143,6 +3710,259 @@ bool ConstrainedRAPass::ObservePostRAOp(Ref CodeNode, IROp_CodeBlock* BlockIROp,
   return false;
 }
 
+void ConstrainedRAPass::GetPairWindowAvoidMasks(const IROp_Header* IROp, RegClass Class, uint32_t& MustAvoid, uint32_t& PreferAvoid) const {
+  MustAvoid = 0;
+  PreferAvoid = 0;
+
+  switch (IROp->Op) {
+  case OP_FILLREGISTER: {
+    if (SpillPairWindowCount == 0 || SupportsSVE256 || SlowVectorPairLoads || IROp->Size != OpSize::i128Bit) {
+      return;
+    }
+    const auto* Fill = IROp->C<IROp_FillRegister>();
+    if (Fill->Class != RegClass::FPR || Class != RegClass::FPR || Fill->Slot > 64U) {
+      return;
+    }
+    for (int i = static_cast<int>(SpillPairWindowCount) - 1; i >= 0; --i) {
+      const auto& First = SpillPairWindow[i];
+      if (First.Kind != SpillPairKind::FillRegister) {
+        continue;
+      }
+      const bool IsAsc = (Fill->Slot == First.Slot + 1U) && First.Slot <= 63U;
+      const bool IsDesc = !IsAsc && (First.Slot == Fill->Slot + 1U) && Fill->Slot <= 63U;
+      if (!IsAsc && !IsDesc) {
+        continue;
+      }
+      if ((First.Hazards & SpillHazardCanFault) != 0 && First.DataReg.AsRegClass() != RegClass::FPR) {
+        continue;
+      }
+      const uint8_t SecondWriteHaz = IsAsc ? SpillHazardWriteHighNeigh : SpillHazardWriteLowNeigh;
+      const bool CanPlaceAtFirstMem = (First.Hazards & SecondWriteHaz) == 0;
+      const bool CanPlaceAtSecond =
+        (First.Hazards & SpillHazardWriteSelf) == 0 && ((First.InterveningReads | First.InterveningWrites) & GetRegBit(First.DataReg)) == 0;
+      if (!CanPlaceAtFirstMem && !CanPlaceAtSecond) {
+        continue;
+      }
+      uint64_t MustBits = GetRegBit(First.DataReg);
+      const uint64_t IntervBits = First.InterveningReads | First.InterveningWrites;
+      if (!CanPlaceAtSecond) {
+        MustBits |= IntervBits;
+      }
+      const uint64_t PreferBits = MustBits | (CanPlaceAtFirstMem ? IntervBits : 0ULL);
+      MustAvoid = GetRegsOfClass(MustBits, Class);
+      PreferAvoid = GetRegsOfClass(PreferBits, Class);
+      return;
+    }
+    return;
+  }
+  case OP_LOADCONTEXT: {
+    if (CtxPairWindowCount == 0 || (SlowVectorPairLoads && IROp->Size == OpSize::i128Bit)) {
+      return;
+    }
+    const auto* Load = IROp->C<IROp_LoadContext>();
+    if (Load->Class != Class || !IsSupportedMemPairOp(Load->Class, IROp->Size)) {
+      return;
+    }
+    const int64_t SizeBytes = static_cast<int64_t>(IR::OpSizeToSize(IROp->Size));
+    const int64_t Offset = static_cast<int64_t>(Load->Offset);
+    if ((Offset & (SizeBytes - 1)) != 0 || Offset > 64 * SizeBytes) {
+      return;
+    }
+    for (int i = static_cast<int>(CtxPairWindowCount) - 1; i >= 0; --i) {
+      const auto& First = CtxPairWindow[i];
+      if (First.Kind != CtxPairKind::LoadContext || First.Class != Load->Class || First.Size != IROp->Size) {
+        continue;
+      }
+      const int64_t Offset1 = static_cast<int64_t>(First.Offset);
+      const bool IsAsc = IsAdjacentMemPairOffset(First.Size, Offset1, Offset);
+      const bool IsDesc = !IsAsc && IsAdjacentMemPairOffset(First.Size, Offset, Offset1);
+      if (!IsAsc && !IsDesc) {
+        continue;
+      }
+      if (First.DataReg.AsRegClass() != First.Class && (First.Hazards & (CtxHazardCrossedGuestOpcode | CtxHazardCanFault)) != 0) {
+        continue;
+      }
+      const uint8_t SecondWriteHaz = IsAsc ? CtxHazardWriteHighNeigh : CtxHazardWriteLowNeigh;
+      const bool CanPlaceAtFirstMem = (First.Hazards & SecondWriteHaz) == 0;
+      const bool CanPlaceAtSecond =
+        (First.Hazards & CtxHazardWriteSelf) == 0 && ((First.InterveningReads | First.InterveningWrites) & GetRegBit(First.DataReg)) == 0;
+      if (!CanPlaceAtFirstMem && !CanPlaceAtSecond) {
+        continue;
+      }
+      uint64_t MustBits = GetRegBit(First.DataReg);
+      const uint64_t IntervBits = First.InterveningReads | First.InterveningWrites;
+      if (!CanPlaceAtSecond) {
+        MustBits |= IntervBits;
+      }
+      const uint64_t PreferBits = MustBits | (CanPlaceAtFirstMem ? IntervBits : 0ULL);
+      MustAvoid = GetRegsOfClass(MustBits, Class);
+      PreferAvoid = GetRegsOfClass(PreferBits, Class);
+      return;
+    }
+    return;
+  }
+  case OP_LOADMEM: {
+    if (!HasPendingMemPair || (SlowVectorPairLoads && IROp->Size == OpSize::i128Bit)) {
+      return;
+    }
+    const auto& First = PendingMemPairEntry;
+    if (First.Kind != MemPairKind::LoadMem || First.Class != Class || First.Size != IROp->Size) {
+      return;
+    }
+    const auto* Load = IROp->C<IROp_LoadMem>();
+    if (Load->Class != Class || !IsSupportedMemPairOp(Load->Class, IROp->Size) || !Load->Addr.IsImmediate()) {
+      return;
+    }
+    const auto Base = PhysicalRegister(Load->Addr);
+    if (Base != First.BaseReg) {
+      return;
+    }
+    const bool AllowCrossInst = IsStackBaseReg(First.BaseReg) && (First.Size != OpSize::i128Bit || First.Distance == 0);
+    if (First.CrossedGuestOpcode && !AllowCrossInst) {
+      return;
+    }
+    int64_t Offset {};
+    if (!ExtractMemConstOffset(IR, Load->Offset, Load->OffsetType, Load->OffsetScale, Offset) ||
+        !IsAdjacentMemPairOffset(First.Size, First.Offset, Offset)) {
+      return;
+    }
+    const uint64_t IntervBits = First.InterveningReads | First.InterveningWrites;
+    const bool CanPlaceAtSecond = (IntervBits & GetRegBit(First.DataReg)) == 0;
+    uint64_t MustBits = GetRegBit(First.DataReg) | GetRegBit(Base);
+    if (!CanPlaceAtSecond) {
+      MustBits |= IntervBits;
+    }
+    const uint64_t PreferBits = MustBits | IntervBits;
+    MustAvoid = GetRegsOfClass(MustBits, Class);
+    PreferAvoid = GetRegsOfClass(PreferBits, Class);
+    return;
+  }
+  default: return;
+  }
+}
+
+void ConstrainedRAPass::ObserveMoveWindowOp(Ref CodeNode, IROp_CodeBlock* BlockIROp, uintptr_t ListBase, uintptr_t DataBase, Ref& LastNode,
+                                            uint32_t& LastTraits, bool AllowKill) {
+  IROp_Header* IROp = CodeNode->Op(DataBase);
+  const IROps OpCode = IROp->Op;
+  const uint32_t Traits = OpTraits[OpCode];
+
+  const auto CheckMoveCand = [&]() {
+    if (OpCode == OP_STOREREGISTER) {
+      if (IROp->Args[0].IsImmediate()) {
+        const auto Dst = PhysicalRegister(CodeNode);
+        const auto Src = PhysicalRegister(IROp->Args[0]);
+        return !Dst.IsInvalid() && !Src.IsInvalid() && Dst != Src;
+      }
+    } else if (OpCode == OP_BFE) {
+      const auto* Bfe = IROp->C<IROp_Bfe>();
+      if (Bfe->lsb == 0 && Bfe->Width == 32 && IROp->Args[0].IsImmediate()) {
+        const auto Dst = PhysicalRegister(CodeNode);
+        const auto Src = PhysicalRegister(IROp->Args[0]);
+        return !Dst.IsInvalid() && !Src.IsInvalid();
+      }
+    }
+    return false;
+  };
+  bool IsMoveCand = CheckMoveCand();
+
+  if (MoveWindowCount == 0 && !IsMoveCand) [[likely]] {
+    return;
+  }
+
+  if ((Traits & TRAIT_CAN_FAULT) || OpClearsCtxPairWindow[OpCode] || (OpCode == OP_STOREMEM && IROp->C<IROp_StoreMem>()->ToContext)) {
+    ClearMoveWindow();
+    return;
+  }
+
+  uint64_t Reads {};
+  uint64_t Writes {};
+  GetPostRAOpRegEffects(CodeNode, IROp, Reads, Writes);
+
+  if (AllowKill && MoveWindowCount != 0) {
+    const PhysicalRegister CurDst = PhysicalRegister(CodeNode);
+    if (!CurDst.IsInvalid()) {
+      for (int i = static_cast<int>(MoveWindowCount) - 1; i >= 0; --i) {
+        const auto& M = MoveWindow[i];
+        if (M.DstReg != CurDst || (Reads & M.DstBit) == 0) {
+          continue;
+        }
+        const IROp_Header* MoveOp = M.Node->Op(DataBase);
+        if (MoveOp->Op == OP_STOREREGISTER && SupportsSVE256 && M.DstReg.AsRegClass() == RegClass::FPRFixed && MoveOp->Size != IROp->Size) {
+          continue;
+        }
+        if (!KillMove(MoveOp, IROp, M.Node, CodeNode)) {
+          continue;
+        }
+
+        const int NumArgs = Traits >> TRAIT_ARGS_SHIFT;
+        for (int s = 0; s < NumArgs; ++s) {
+          if (IROp->Args[s].IsImmediate() && PhysicalRegister(IROp->Args[s]) == M.DstReg) {
+            IROp->Args[s].SetImmediate(M.SrcReg.Raw);
+          }
+        }
+
+        if (M.Node == BlockIROp->Begin.GetNode(ListBase)) {
+          BlockIROp->Begin = M.Node->Header.Next;
+        }
+        if (LastNode == M.Node) {
+          LastNode = nullptr;
+          LastTraits = 0;
+        }
+        M.Node->Unlink(ListBase);
+
+        for (uint32_t j = static_cast<uint32_t>(i) + 1; j < MoveWindowCount; ++j) {
+          MoveWindow[j - 1] = MoveWindow[j];
+        }
+        --MoveWindowCount;
+        IsMoveCand = CheckMoveCand();
+        GetPostRAOpRegEffects(CodeNode, IROp, Reads, Writes);
+        break;
+      }
+    }
+  }
+
+  // Keep integer copies local to their run of scalar operations. Forwarding a fixed
+  // GPR through independent vector copies changes the scheduling of mixed loops
+  // for a single saved move. Adjacent folds are handled by TryPostRAMerge.
+  const bool VectorCopy = IsMoveCand && PhysicalRegister(CodeNode).AsRegClass() == RegClass::FPRFixed;
+  uint32_t WriteIdx = 0;
+  for (uint32_t j = 0; j < MoveWindowCount; ++j) {
+    auto& E = MoveWindow[j];
+    if (VectorCopy && E.DstReg.AsRegClass() == RegClass::GPRFixed) {
+      continue;
+    }
+    ++E.Distance;
+    if (E.Distance > MaxMoveWindow || ((Reads | Writes) & E.DstBit) != 0 || (Writes & E.SrcBit) != 0) {
+      continue;
+    }
+    if (WriteIdx != j) {
+      MoveWindow[WriteIdx] = E;
+    }
+    ++WriteIdx;
+  }
+  MoveWindowCount = WriteIdx;
+
+  if (IsMoveCand) {
+    const auto Dst = PhysicalRegister(CodeNode);
+    const auto Src = PhysicalRegister(IROp->Args[0]);
+    if (MoveWindowCount == MaxMoveWindow) {
+      for (uint32_t j = 1; j < MaxMoveWindow; ++j) {
+        MoveWindow[j - 1] = MoveWindow[j];
+      }
+      MoveWindowCount = MaxMoveWindow - 1;
+    }
+    MoveWindow[MoveWindowCount++] = PendingMove {
+      .Node = CodeNode,
+      .DstReg = Dst,
+      .SrcReg = Src,
+      .DstBit = GetRegBit(Dst),
+      .SrcBit = GetRegBit(Src),
+      .Distance = 0,
+    };
+  }
+}
+
 void ConstrainedRAPass::ObserveInsertedPostRAOps(OrderedNodeWrapper OldPrevWrap, Ref StopNode, IROp_CodeBlock* BlockIROp,
                                                  uintptr_t ListBase, uintptr_t DataBase, Ref& LastNode, uint32_t& LastTraits) {
   if (StopNode->Header.Previous == OldPrevWrap) [[likely]] {
@@ -3153,6 +3973,9 @@ void ConstrainedRAPass::ObserveInsertedPostRAOps(OrderedNodeWrapper OldPrevWrap,
   while (InsWrap != StopWrap) {
     Ref InsNode = InsWrap.GetNode(ListBase);
     const OrderedNodeWrapper NextInsWrap = InsNode->Header.Next;
+    if (MoveWindowCount != 0) [[unlikely]] {
+      ObserveMoveWindowOp(InsNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits, /*AllowKill=*/false);
+    }
     ObservePostRAOp(InsNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
     InsWrap = NextInsWrap;
   }
@@ -3283,6 +4106,9 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     AnySpilled = false;
     BlockContextClobbers.fill(0);
     BlockContextAllClobbered = false;
+    CleanCtxRematIDs.clear();
+    CleanSRARematIDs.clear();
+    PairedCtxNodes.clear();
     ClearAllPairWindows();
 
     auto BlockIROp = BlockHeader->CW<IR::IROp_CodeBlock>();
@@ -3557,12 +4383,21 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
                                     TryPostRAMerge(LastNode, CodeNode, IROp, MergedNode) :
                                     AdjacentMergeResult::None;
             if (MergeRes == AdjacentMergeResult::KilledLastKeepCur) [[unlikely]] {
+              if (MoveWindowCount != 0) {
+                RemoveMoveWindowNode(LastNode);
+              }
               LastNode->Unlink(ListBase);
               ForgetLastNode();
+              if (MoveWindowCount != 0 || (Traits & TRAIT_MOVE)) [[unlikely]] {
+                ObserveMoveWindowOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
+              }
               if (HasActivePairWindow()) [[unlikely]] {
                 ObservePostRAOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
               }
             } else {
+              if (MoveWindowCount != 0 || (Traits & TRAIT_MOVE)) [[unlikely]] {
+                ObserveMoveWindowOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
+              }
               if (HasActivePairWindow()) [[unlikely]] {
                 ObservePostRAOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
               }
@@ -3717,6 +4552,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
             IROp->Args[IROp_CASPair::OutHi_Index] = OrderedNodeWrapper::FromImmediate(FixedRDX.Raw);
 
             ObserveInsertedPostRAOps(PrevBeforeCodeNode, CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
+            ClearMoveWindow();
             if (HasActivePairWindow()) [[unlikely]] {
               ObservePostRAOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
             }
@@ -3798,6 +4634,9 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
                                 AdjacentMergeResult::None;
         switch (MergeRes) {
         case AdjacentMergeResult::ReplacedBoth:
+          if (MoveWindowCount != 0) {
+            ClearMoveWindow();
+          }
           LastNode->Unlink(ListBase);
           ForgetLastNode();
           if (HasActivePairWindow()) [[unlikely]] {
@@ -3809,13 +4648,22 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           ForgetLastNode();
           break;
         case AdjacentMergeResult::KilledLastKeepCur:
+          if (MoveWindowCount != 0) {
+            RemoveMoveWindowNode(LastNode);
+          }
           LastNode->Unlink(ListBase);
           ForgetLastNode();
+          if (MoveWindowCount != 0 || (Traits & TRAIT_MOVE)) [[unlikely]] {
+            ObserveMoveWindowOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
+          }
           if (HasActivePairWindow() || (Traits & TRAIT_PAIR_CANDIDATE)) [[unlikely]] {
             ObservePostRAOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
           }
           break;
         case AdjacentMergeResult::None:
+          if (MoveWindowCount != 0 || (Traits & TRAIT_MOVE)) [[unlikely]] {
+            ObserveMoveWindowOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
+          }
           if (HasActivePairWindow() || (Traits & TRAIT_PAIR_CANDIDATE)) [[unlikely]] {
             if (ObservePostRAOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits)) {
               break;
