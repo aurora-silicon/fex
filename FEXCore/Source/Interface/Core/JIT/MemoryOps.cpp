@@ -28,6 +28,18 @@ namespace {
     return (Sum & (Sum - 1)) != 0;
   }
 
+  ARMEmitter::ExtendedMemOperand NarrowSpillOperand(Arm64Emitter& Emit, uint32_t Offset, uint32_t MaxOffset, bool SplitSlotPage) {
+    if (Offset <= MaxOffset) {
+      return {ARMEmitter::XReg::rsp, ARMEmitter::IndexType::OFFSET, static_cast<int32_t>(Offset)};
+    }
+    if (SplitSlotPage) {
+      Emit.add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, Offset & 0xFFF000U);
+      return {TMP1, ARMEmitter::IndexType::OFFSET, static_cast<int32_t>(Offset & 0xFFFU)};
+    }
+    Emit.LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Offset);
+    return {ARMEmitter::XReg::rsp, TMP1};
+  }
+
   void EmitAddConst64(Arm64Emitter& Emit, ARMEmitter::Register Dst, ARMEmitter::Register Base, uint64_t Offset, ARMEmitter::Register Scratch) {
     LOGMAN_THROW_A_FMT(Base != ARMEmitter::Reg::rsp && (Dst != Base || Scratch != Base), "Invalid register aliasing in EmitAddConst64");
     if (Offset == 0) {
@@ -664,6 +676,8 @@ DEF_OP(SpillRegister) {
     const auto Src = GetVReg(Op->Value);
 
     switch (OpSize) {
+    case IR::OpSize::i8Bit: strb(Src, NarrowSpillOperand(*this, SlotOffset, LSByteMaxUnsignedOffset, SplitSlotPage)); break;
+    case IR::OpSize::i16Bit: strh(Src, NarrowSpillOperand(*this, SlotOffset, LSHalfMaxUnsignedOffset, SplitSlotPage)); break;
     case IR::OpSize::i32Bit: {
       if (SlotOffset > LSWordMaxUnsignedOffset) {
         if (SplitSlotPage) {
@@ -804,6 +818,8 @@ DEF_OP(FillRegister) {
     const auto Dst = GetVReg(Node);
 
     switch (OpSize) {
+    case IR::OpSize::i8Bit: ldrb(Dst, NarrowSpillOperand(*this, SlotOffset, LSByteMaxUnsignedOffset, SplitSlotPage)); break;
+    case IR::OpSize::i16Bit: ldrh(Dst, NarrowSpillOperand(*this, SlotOffset, LSHalfMaxUnsignedOffset, SplitSlotPage)); break;
     case IR::OpSize::i32Bit: {
       if (SlotOffset > LSWordMaxUnsignedOffset) {
         if (SplitSlotPage) {
