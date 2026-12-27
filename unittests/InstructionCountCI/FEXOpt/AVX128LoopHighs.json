@@ -20,7 +20,7 @@
   "Instructions": {
     "Accumulate": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 54,
+      "ExpectedInstructionCount": 53,
       "x86Insts": [
         "vxorps xmm0, xmm0, xmm0",
         "again:",
@@ -34,9 +34,8 @@
       ],
       "ExpectedArm64ASM": [
         "movi v16.2d, #0x0",
-        "subs x20, x11, x7",
-        "mov w21, #0x80",
-        "ccmp x20, x21, #nzcv, hs",
+        "subs x20, x11, #0x80 (128)",
+        "ccmp x20, x7, #nzcv, hs",
         "b.ls #+0x88",
         "movi v15.2d, #0x0",
         "sub x18, x11, #0x80 (128)",

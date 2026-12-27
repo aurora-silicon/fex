@@ -24,7 +24,7 @@
   "Instructions": {
     "AVX2 FMA medium loop (11 ops, MainFixups==0) unrolls 2x": {
       "x86InstructionCount": 13,
-      "ExpectedInstructionCount": 61,
+      "ExpectedInstructionCount": 60,
       "x86Insts": [
         "xor ecx, ecx",
         ".loop:",
@@ -43,9 +43,8 @@
       ],
       "ExpectedArm64ASM": [
         "mov w7, #0x0",
-        "subs x20, x5, x7",
-        "mov w21, #0x40",
-        "ccmp x20, x21, #nzcv, hs",
+        "subs x20, x5, #0x40 (64)",
+        "ccmp x20, x7, #nzcv, hs",
         "b.ls #+0x8c",
         "ldp q15, q14, [x28, #240]",
         "sub x18, x5, #0x40 (64)",
@@ -107,7 +106,7 @@
     },
     "SSE physics medium loop (13 ops, MainFixups==0) unrolls 2x": {
       "x86InstructionCount": 15,
-      "ExpectedInstructionCount": 45,
+      "ExpectedInstructionCount": 44,
       "x86Insts": [
         "xor ecx, ecx",
         ".loop:",
@@ -128,9 +127,8 @@
       ],
       "ExpectedArm64ASM": [
         "mov w7, #0x0",
-        "subs x20, x5, x7",
-        "mov w21, #0x20",
-        "ccmp x20, x21, #nzcv, hs",
+        "subs x20, x5, #0x20 (32)",
+        "ccmp x20, x7, #nzcv, hs",
         "b.ls #+0x68",
         "sub x18, x5, #0x20 (32)",
         "ldr q16, [x10, x7, sxtx]",

@@ -676,7 +676,6 @@ namespace {
     uint64_t Step = 0;
     Ref UpdateNode = nullptr;
     Ref WrapNode = nullptr;
-    Ref StoreNode = nullptr;
   };
 
   struct LoopCandidate {
@@ -1921,16 +1920,20 @@ namespace {
       }
 
       for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
-        if (GPRWriteCount[Reg] != 1 || !GPRStoreNode[Reg]) {
+        // A split update may have one intermediate register write. The
+        // final update must consume it directly, and nothing else may
+        // observe the intermediate register value.
+        const bool Split = GPRWriteCount[Reg] == 2 && GPRStoreSize[Reg] == GPRLastStoreSize[Reg];
+        if (GPRWriteCount[Reg] != 1 && !Split) {
           continue;
         }
         IVMatch RegIV {};
-        if (!TryMatchIVForReg(Reg, OpSize::iInvalid, RegIV) || RegIV.IsMultiStep) {
+        if (!TryMatchIVForReg(Reg, OpSize::iInvalid, RegIV)) {
           continue;
         }
 
         // Verify the store value is directly UpdateNode or a single Bfe32/Copy wrapper around it.
-        const OrderedNodeWrapper StoreValW = GPRStoreVal[Reg];
+        const OrderedNodeWrapper StoreValW = GPRLastStoreVal[Reg];
         if (StoreValW.IsImmediate() || !StoreValW.ID().IsValid()) {
           continue;
         }
@@ -1956,8 +1959,8 @@ namespace {
           }
         }
 
-        // Require the update's non-constant base operand to directly be a PreUpdate LoadRegister(Reg)
-        // so omitting UpdateNode never leaves orphaned intermediate wrappers.
+        // Require a direct load of the original register or the first write
+        // in the same-direction chain proved by TryMatchIVForReg.
         const auto* UpdHdr = CurrentIR.GetOp<IROp_Header>(RegIV.UpdateNode);
         const bool IsShiftUpd = (UpdHdr->Op == OP_ADDSHIFT || UpdHdr->Op == OP_SUBSHIFT);
         if (!IsShiftUpd && UpdHdr->Op != OP_ADD && UpdHdr->Op != OP_ADDWITHFLAGS && UpdHdr->Op != OP_SUB && UpdHdr->Op != OP_SUBWITHFLAGS) {
@@ -1973,7 +1976,8 @@ namespace {
           continue;
         }
         const NodeOrigin RawBaseOrig = GetOrigin(CurrentIR.GetNode(RawBaseW));
-        if (RawBaseOrig.Kind != NodeOriginKind::PreUpdateGPR || RawBaseOrig.Reg != Reg) {
+        if (RawBaseOrig.Reg != Reg || (Split ? (RawBaseOrig.Kind != NodeOriginKind::PostUpdateGPR || RawBaseOrig.WriteGen != 1) :
+                                               RawBaseOrig.Kind != NodeOriginKind::PreUpdateGPR)) {
           continue;
         }
 
@@ -1993,7 +1997,7 @@ namespace {
           continue;
         }
 
-        // Check all live body ops (excluding UpdateNode, WrapNode, StoreNode) for uses of Reg.
+        // Check all live body ops except the final update, wrapper and stores for uses of Reg.
         // Skip post-update reads: fanning out `Base + 1..K` for post-update ALU uses saves zero
         // instructions over in-place `add R, R, #Step` while adding a live dynamic GPR and fan-out.
         bool UnsafeUse = false;
@@ -2003,10 +2007,19 @@ namespace {
             continue;
           }
           Ref Node = BodyNodes[Idx];
-          if (Node == RegIV.UpdateNode || Node == WrapNode || Node == GPRStoreNode[Reg]) {
+          const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+          if (Node == RegIV.UpdateNode || Node == WrapNode) {
             continue;
           }
-          const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+          if (H->Op == OP_STOREREGISTER && Node->Reg == GPRStoreNode[Reg]->Reg) {
+            // StoreRegister can itself define an SSA value. Removing either
+            // write would leave a direct user without its producer.
+            if (Node->GetUses() != 0) {
+              UnsafeUse = true;
+              break;
+            }
+            continue;
+          }
           const uint8_t NumArgs = IR::GetArgs(H->Op);
           for (uint8_t a = 0; a < NumArgs; ++a) {
             const OrderedNodeWrapper Arg = H->Args[a];
@@ -2062,7 +2075,6 @@ namespace {
           .Step = RegIV.Step,
           .UpdateNode = RegIV.UpdateNode,
           .WrapNode = WrapNode,
-          .StoreNode = GPRStoreNode[Reg],
         };
         Out.AnyFoldedIV = true;
       }
@@ -2079,9 +2091,13 @@ namespace {
           CleanDeadMask[Idx >> 6] |= (1ULL << (Idx & 63));
         };
         auto IsFoldedSkipped = [&](Ref Node) -> bool {
+          if (CurrentIR.GetOp<IROp_Header>(Node)->Op == OP_STOREREGISTER) {
+            const PhysicalRegister Dest(Node);
+            return Dest.AsRegClass() == RegClass::GPRFixed && Dest.Reg < NumGuestGPRs && Out.FoldedIVs[Dest.Reg].Active;
+          }
           for (uint8_t Reg = 0; Reg < NumGuestGPRs; ++Reg) {
             const auto& Info = Out.FoldedIVs[Reg];
-            if (Info.Active && (Node == Info.UpdateNode || Node == Info.WrapNode || Node == Info.StoreNode)) {
+            if (Info.Active && (Node == Info.UpdateNode || Node == Info.WrapNode)) {
               return true;
             }
           }
@@ -2198,7 +2214,13 @@ namespace {
 
     Ref IV = IREmit->_LoadRegister(Cand.IVReg, RegClass::GPR, Cand.IVLoadSize).Node;
 
-    if (Cand.RelCond == CondClass::NEQ) {
+    // A non-wrapping strict range is sufficient for !=, including a pre-update
+    // compare. Use the same invariant limit as < or > so LICM can remove the
+    // distance subtraction from the backedge. Wrapped starts run the original
+    // loop. Keep the modular check for strides requiring a materialized limit.
+    const bool UseRegisterLimit = !Cand.BoundIsConst && ARMEmitter::IsImmAddSub(StepN);
+    const auto RangeCond = Cand.RelCond == CondClass::NEQ && UseRegisterLimit ? (Cand.IsCountUp ? CondClass::ULT : CondClass::UGT) : Cand.RelCond;
+    if (RangeCond == CondClass::NEQ) {
       // All GuardClobberFlags are killed before live read, and StepN <= 4 * MaxStep < 2^32.
       if (Cand.BoundIsConst && Cand.BoundConst == 0) {
         if (!Cand.IsCountUp) {
@@ -2287,7 +2309,27 @@ namespace {
       IV->AddUse();
       Limit->AddUse();
       IREmit->_SubNZCV(Cand.Width, IREmit->WrapNode(IV), IREmit->WrapNode(Limit));
-      EmitCondJumpNZCV(Cand.RelCond);
+      EmitCondJumpNZCV(RangeCond);
+      return;
+    }
+
+    const bool IsSigned =
+      (RangeCond == CondClass::SLT || RangeCond == CondClass::SLE || RangeCond == CondClass::SGT || RangeCond == CondClass::SGE);
+    const bool IsStrict =
+      (RangeCond == CondClass::ULT || RangeCond == CondClass::SLT || RangeCond == CondClass::UGT || RangeCond == CondClass::SGT);
+
+    // CCMP has only a 5-bit immediate. Compute the adjusted limit with
+    // SUBS/ADDS instead, and compare registers only if the adjustment fits.
+    // Order the operands so the false flags always fail the range check.
+    if (UseRegisterLimit && (StepN > 31 || Cand.RelCond == CondClass::NEQ)) {
+      Ref StepNode = IREmit->_InlineConstant(StepN);
+      Ref Limit =
+        Cand.IsCountUp ? IREmit->_SubWithFlags(Cand.Width, Bound, StepNode).Node : IREmit->_AddWithFlags(Cand.Width, Bound, StepNode).Node;
+      const auto NoWrap = IsSigned ? CondClass::VC : (Cand.IsCountUp ? CondClass::UGE : CondClass::ULT);
+      const auto Strict = IsSigned ? CondClass::SGT : CondClass::UGT;
+      const auto Inclusive = IsSigned ? CondClass::SGE : CondClass::UGE;
+      IREmit->_CondSubNZCV(Cand.Width, Cand.IsCountUp ? Limit : IV, Cand.IsCountUp ? IV : Limit, NoWrap, IsSigned ? FLAG_N : 0);
+      EmitCondJumpNZCV(IsStrict ? Strict : Inclusive);
       return;
     }
 
@@ -2297,10 +2339,6 @@ namespace {
     Lo->AddUse();
     Ref Diff = IREmit->_SubWithFlags(Cand.Width, IREmit->WrapNode(Hi), IREmit->WrapNode(Lo)).Node;
 
-    const bool IsSigned =
-      (Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::SLE || Cand.RelCond == CondClass::SGT || Cand.RelCond == CondClass::SGE);
-    const bool IsStrict =
-      (Cand.RelCond == CondClass::ULT || Cand.RelCond == CondClass::SLT || Cand.RelCond == CondClass::UGT || Cand.RelCond == CondClass::SGT);
     EmitCondSubNZCVConst(IREmit, Cand.Width, Diff, StepN, IsSigned ? CondClass::SGE : CondClass::UGE);
     EmitCondJumpNZCV(IsStrict ? CondClass::UGT : CondClass::UGE);
   }
