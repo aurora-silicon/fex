@@ -111,10 +111,15 @@ namespace {
     return UINT64_MAX;
   }
 
-  // Bits of argument zero needed by an extract. The frontend can lower AH
-  // as Lshr(W, 8) followed by a sign/zero extension.
-  uint64_t GPRReadMask(const IRListView& View, const IROp_Header* Op) {
+  // Bits of the input observed by a field operation. For logical shifts
+  // also return the shift count so a later mask can ignore more input bits.
+  uint64_t GPRReadMask(const IRListView& View, const IROp_Header* Op, unsigned Index, unsigned& Shift) {
     if (Op->Size != OpSize::i32Bit && Op->Size != OpSize::i64Bit) {
+      return UINT64_MAX;
+    }
+    // AndShift folds the shifted value into argument one, with the mask
+    // in argument zero. Other field operations read the value first.
+    if (Index != (Op->Op == OP_ANDSHIFT ? 1U : 0U)) {
       return UINT64_MAX;
     }
     const unsigned Bits = IR::OpSizeAsBits(Op->Size);
@@ -124,8 +129,9 @@ namespace {
       if (Width && Width + Lsb <= Bits) {
         return (UINT64_MAX >> (64 - Width)) << Lsb;
       }
-    } else if (Op->Op == OP_LSHR || Op->Op == OP_AND) {
-      const auto Arg = Op->Args[1];
+    } else if (Op->Op == OP_LSHR || Op->Op == OP_LSHL || Op->Op == OP_AND || Op->Op == OP_OR || Op->Op == OP_PEXT || Op->Op == OP_PDEP ||
+               Op->Op == OP_ANDSHIFT) {
+      const auto Arg = Op->Args[1 - Index];
       if (Arg.IsInvalid() || Arg.IsImmediate()) {
         return UINT64_MAX;
       }
@@ -139,11 +145,33 @@ namespace {
         return UINT64_MAX;
       }
       const uint64_t Mask = UINT64_MAX >> (64 - Bits);
-      if (Op->Op == OP_AND) {
+      if (Op->Op == OP_ANDSHIFT) {
+        const auto* And = Op->C<IROp_AndShift>();
+        const unsigned Amount = And->ShiftAmount;
+        if (Amount < Bits) {
+          if (And->Shift == ShiftType::LSR) {
+            return Mask & (Imm << Amount);
+          }
+          if (And->Shift == ShiftType::LSL) {
+            return (Mask & Imm) >> Amount;
+          }
+        }
+        return UINT64_MAX;
+      }
+      if (Op->Op == OP_AND || Op->Op == OP_PEXT) {
         return Mask & Imm;
       }
+      if (Op->Op == OP_OR) {
+        return Mask & ~Imm;
+      }
+      if (Op->Op == OP_PDEP) {
+        // PDEP consumes one low input bit for each set destination bit.
+        const unsigned Count = std::popcount(Mask & Imm);
+        return Count == 64 ? UINT64_MAX : (uint64_t {1} << Count) - 1;
+      }
       if (Imm < Bits) {
-        return Mask & (UINT64_MAX << Imm);
+        Shift = static_cast<unsigned>(Imm);
+        return Op->Op == OP_LSHR ? Mask & (UINT64_MAX << Shift) : Mask >> Shift;
       }
     }
     return UINT64_MAX;
@@ -2405,14 +2433,14 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
   // Keep partial reads negative so ordinary consumers never treat the whole
   // register as invariant. -1 is unknown, -2 is a low-word extract (or a
-  // killed local value). Smaller numbers identify the original SRA leaf,
-  // including when a block-local register copy feeds the extract.
+  // killed local value). Smaller numbers identify an SRA leaf or a shift
+  // of one. Only a consumer that ignores every varying bit can be pinned.
   constexpr int32_t PartialGPRLow32 = -2;
   constexpr int32_t PartialGPRBase = -3;
-  auto IsPartialLoad = [](int32_t Value) {
+  auto IsPartialGPR = [](int32_t Value) {
     return Value <= PartialGPRBase;
   };
-  auto PartialLeaf = [](int32_t Value) {
+  auto PartialExpr = [](int32_t Value) {
     return PartialGPRBase - Value;
   };
   auto InternSRALoad = [&](const IROp_LoadRegister* Load) {
@@ -2423,6 +2451,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
     E.ElementSize = Load->Header.ElementSize;
     E.Class = Load->Class;
     E.Imm0 = Load->Reg;
+    if (Load->Class == RegClass::GPR) {
+      E.VaryingBits = SRAWritesGPR[Load->Reg];
+    }
     E.Depth = 0;
     E.Cost = 0;
     E.StandaloneEligible = false;
@@ -2453,7 +2484,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           if (LocalVal >= 0) {
             return LocalVal;
           }
-          if (IsPartialLoad(LocalVal) && ExprTable[PartialLeaf(LocalVal)].Size == IROp->Size) {
+          if (IsPartialGPR(LocalVal) && ExprTable[PartialExpr(LocalVal)].Size == IROp->Size) {
             return LocalVal;
           }
           if (AllowPartialGPR && SRAWritesGPR[Load->Reg] != 0 && SRAWritesGPR[Load->Reg] != UINT64_MAX) {
@@ -2811,30 +2842,51 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       if (NumArgs < 1 || NumArgs > 4) {
         return -1;
       }
-      int32_t C0 = InternArg(IROp->Args[0], OldSSACount);
-      if (C0 < 0 && IsValidDynamicArg(View, IROp->Args[0]) && IROp->Args[0].ID().Value < OldSSACount) {
-        const auto Source = IROp->Args[0];
-        int32_t Value = NodeToExpr[Source.ID().Value];
-        if (IsPartialLoad(Value) || Value == PartialGPRLow32) {
-          const uint64_t Read = GPRReadMask(View, IROp);
-          if (Value == PartialGPRLow32) {
-            // Bypass a zero-extension only if its high half is unused.
-            if (Read > UINT32_MAX) {
-              return -1;
-            }
-            Value = NodeToExpr[View.GetOp<IROp_Bfe>(Source)->Src.ID().Value];
-          }
-          const auto& Leaf = ExprTable[PartialLeaf(Value)];
-          if (!(SRAWritesGPR[Leaf.Imm0] & Read) && (Leaf.Size == OpSize::i64Bit || (Leaf.Size == OpSize::i32Bit && Read <= UINT32_MAX))) {
-            C0 = PartialLeaf(Value);
-          } else if (
-            Op == OP_BFE && IROp->C<IROp_Bfe>()->Width == 32 && !IROp->C<IROp_Bfe>()->lsb && IsPartialLoad(NodeToExpr[Source.ID().Value])) {
-            return PartialGPRLow32;
-          }
+      uint64_t VaryingBits = 0;
+      auto ResolvePartial = [&](unsigned Index) -> int32_t {
+        const auto Source = IROp->Args[Index];
+        if (!IsValidDynamicArg(View, Source) || Source.ID().Value >= OldSSACount) {
+          return -1;
         }
-      }
-      if (C0 < 0) {
+        int32_t Value = NodeToExpr[Source.ID().Value];
+        if (!IsPartialGPR(Value) && Value != PartialGPRLow32) {
+          return -1;
+        }
+        unsigned Shift = 0;
+        const uint64_t Read = GPRReadMask(View, IROp, Index, Shift);
+        const bool Low32 = Value == PartialGPRLow32;
+        if (Low32) {
+          // Bypass a zero-extension only if its high half is unused.
+          if (Read > UINT32_MAX) {
+            return -1;
+          }
+          Value = NodeToExpr[View.GetOp<IROp_Bfe>(Source)->Src.ID().Value];
+        }
+        const auto& Input = ExprTable[PartialExpr(Value)];
+        if (Input.Size != OpSize::i64Bit && (Input.Size != OpSize::i32Bit || Read > UINT32_MAX)) {
+          return -1;
+        }
+        const uint64_t Observed = Input.VaryingBits & Read;
+        if (!Observed) {
+          return PartialExpr(Value);
+        }
+        if (Shift) {
+          // The shift itself can still change. Keep it as an unpinnable
+          // child, with the affected bits in the result's coordinates.
+          VaryingBits = Op == OP_LSHR ? Observed >> Shift : Observed << Shift;
+          return PartialExpr(Value);
+        }
+        if (!Low32 && Op == OP_BFE && IROp->C<IROp_Bfe>()->Width == 32 && !IROp->C<IROp_Bfe>()->lsb) {
+          return PartialGPRLow32;
+        }
         return -1;
+      };
+      int32_t C0 = InternArg(IROp->Args[0], OldSSACount);
+      if (C0 < 0) {
+        C0 = ResolvePartial(0);
+        if (C0 < 0) {
+          return C0;
+        }
       }
       int32_t C1 = -1;
       if (NumArgs >= 2) {
@@ -2843,6 +2895,9 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           C1 = -1;
         } else {
           C1 = InternArg(IROp->Args[1], OldSSACount);
+          if (C1 < 0 && Op == OP_ANDSHIFT) {
+            C1 = ResolvePartial(1);
+          }
           if (C1 < 0) {
             return -1;
           }
@@ -2897,6 +2952,10 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
       E.Depth = static_cast<uint8_t>(ChildDepth + 1);
       E.Cost = PureOpCost(Op) + ExprTable[C0].Cost + (C1 >= 0 ? ExprTable[C1].Cost : 0U) + (C2 >= 0 ? ExprTable[C2].Cost : 0U) +
                (C3 >= 0 ? ExprTable[C3].Cost : 0U);
+      if (VaryingBits) {
+        E.VaryingBits = VaryingBits;
+        return PartialGPRBase - InternExpr(E);
+      }
       E.StandaloneEligible = true;
 
       switch (Op) {
@@ -3108,7 +3167,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           // this block. Do not export this partial fact to successor seeds.
           if (ValExpr < 0 && IsValidDynamicArg(View, StoreOp->Value) && StoreOp->Value.ID().Value < OldSSACount) {
             const int32_t Source = NodeToExpr[StoreOp->Value.ID().Value];
-            if (IsPartialLoad(Source) && ExprTable[PartialLeaf(Source)].Size == IROp->Size) {
+            if (IsPartialGPR(Source) && ExprTable[PartialExpr(Source)].Size == IROp->Size) {
               LocalGPRVal[Reg.Reg] = Source;
             }
           }
@@ -3144,7 +3203,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
         if (Op != OP_COPY && Op != OP_LOADREGISTER) {
           ++ExprTable[ExprIdx].DefCount;
         }
-      } else if (IsPartialLoad(ExprIdx) || ExprIdx == PartialGPRLow32) {
+      } else if (IsPartialGPR(ExprIdx) || ExprIdx == PartialGPRLow32) {
         NodeToExpr[NodeID] = ExprIdx;
       } else if (!IsSRAPreservingForForwarding(Op)) {
         LocalGPRVal.fill(-2);
@@ -3884,7 +3943,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
           }
           const uint32_t ArgID = Arg.ID().Value;
           if (ArgID < OldSSACount && !RemovedMark[ArgID] &&
-              (IsPartialLoad(NodeToExpr[ArgID]) || NodeToExpr[ArgID] == PartialGPRLow32 ||
+              (IsPartialGPR(NodeToExpr[ArgID]) || NodeToExpr[ArgID] == PartialGPRLow32 ||
                (NodeToExpr[ArgID] >= 0 && ExprTable[NodeToExpr[ArgID]].ExprKind != ExprEntry::Kind::InlineConst))) {
             OrderedNode* ArgNode = View.GetNode(Arg);
             SavedArgs[SavedCount] = ArgNode;
@@ -3944,7 +4003,7 @@ bool LoopInvariantHoister::Run(IREmitter* IREmit, const LoopInvariantHoistConfig
 
           if (Overwritten && IsValidDynamicArg(View, StoreOp->Value)) {
             const uint32_t ValID = StoreOp->Value.ID().Value;
-            const bool CanDropShadowed = ValID >= OldSSACount || NodeToExpr[ValID] >= 0 || IsPartialLoad(NodeToExpr[ValID]);
+            const bool CanDropShadowed = ValID >= OldSSACount || NodeToExpr[ValID] >= 0 || IsPartialGPR(NodeToExpr[ValID]);
             if (CanDropShadowed) {
               OrderedNode* ValNode = View.GetNode(StoreOp->Value);
               const bool ValHadUses = ValNode->GetUses() > 0;

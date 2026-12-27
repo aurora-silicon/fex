@@ -156,6 +156,10 @@ private:
     uint8_t ROByteSize {};
     bool ROSameImageSection {};
 
+    // Derived from the loop's SRA writes and the expression key. Nonzero
+    // only for partial GPR inputs, which are never standalone candidates.
+    uint64_t VaryingBits {};
+
     // Per-loop statistics reset per loop.
     uint32_t Cost {};
     uint32_t DefCount {};

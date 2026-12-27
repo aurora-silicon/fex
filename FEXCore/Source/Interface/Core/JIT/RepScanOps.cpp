@@ -11,6 +11,7 @@ $end_info$
 
 #include <algorithm>
 #include <array>
+#include <initializer_list>
 
 namespace FEXCore::CPU {
 
@@ -147,6 +148,59 @@ ARMEmitter::Register EmitPrepareScasCmpVal(Arm64JITCore& JIT, uint32_t ElemBytes
   return Value;
 }
 
+// The 64-byte scan retains four vectors of differences (REPE), equality
+// masks (REPNE), or raw elements (REPNE against zero with UMIN). Locate the
+// first stop without reloading. The 32-byte tail enters on the second pair.
+void EmitScanHit(Arm64JITCore& JIT, uint32_t ElemBytes, bool REPE, bool ZeroScan, ARMEmitter::VRegister VA, ARMEmitter::VRegister VB,
+                 std::initializer_list<ARMEmitter::Register> Addresses, ARMEmitter::ForwardLabel& Found64,
+                 ARMEmitter::ForwardLabel& FoundChunk2, ARMEmitter::ForwardLabel& Found) {
+  const auto Byte = ARMEmitter::SubRegSize::i8Bit;
+  const std::array Chunks {VTMP1, VTMP2, VA, VB};
+  const unsigned Step = REPE && ElemBytes > 1 ? 2 : 1;
+
+  (void)JIT.Bind(&Found64);
+  JIT.add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
+  for (unsigned i = 0; i < Chunks.size(); i += Step) {
+    if (i == 2) {
+      (void)JIT.Bind(&FoundChunk2);
+    }
+    const auto V = Chunks[i];
+    if (REPE) {
+      // Each adjacent byte pair belongs to one element for SCAS/CMPSW,D,Q.
+      // UMAXP preserves pair order and is nonzero iff either byte differs.
+      // CMTST followed by SHRN gives one nibble per pair (per byte for B).
+      if (Step == 2) {
+        JIT.umaxp(Byte, V.Q(), V.Q(), Chunks[i + 1].Q());
+      }
+      JIT.cmtst(Byte, V.Q(), V.Q(), V.Q());
+    } else if (ZeroScan) {
+      JIT.cmeq(OpSizeToSubRegSize(ElemBytes), V.Q(), V.Q());
+    }
+    JIT.shrn(Byte, V.D(), V.D(), 4);
+    JIT.fmov(ARMEmitter::Size::i64Bit, TMP1.R(), V.D());
+    if (i + Step < Chunks.size()) {
+      (void)JIT.cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
+      for (const auto Addr : Addresses) {
+        JIT.add(ARMEmitter::Size::i64Bit, Addr, Addr, 16 * Step);
+      }
+      JIT.sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, Step);
+    }
+  }
+}
+
+void EmitScanTailMask(Arm64JITCore& JIT, bool REPE, bool PairBytes) {
+  if (PairBytes) {
+    // Both bytes in each halfword of the equality mask agree. Duplicate
+    // the even bytes so the first hit uses the same layout as EmitScanHit.
+    JIT.uzp1(ARMEmitter::SubRegSize::i8Bit, VTMP2.Q(), VTMP2.Q(), VTMP2.Q());
+  }
+  JIT.shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
+  JIT.fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
+  if (REPE) {
+    JIT.mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
+  }
+}
+
 void EmitScasScalarLoop(Arm64JITCore& JIT, uint32_t ElemBytes, bool REPE, int32_t Step, ARMEmitter::Register Value,
                         ARMEmitter::Register Addr, ARMEmitter::Register Length, ARMEmitter::Register LastMem) {
   const auto CmpSize = ElemBytes == 8 ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
@@ -276,6 +330,7 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   std::array<ARMEmitter::VRegister, 5> FreeFPRs {VTMP1, VTMP1, VTMP1, VTMP1, VTMP1};
   const size_t NeededFor64B = ZeroVal ? 4 : 5;
   const bool Use64B = FindFreeDynamicFPRs(IR, GeneralFPRegisters, StaticFPRegisters.size(), FreeFPRs.data(), NeededFor64B) == NeededFor64B;
+  const bool PairBytes = Use64B && REPE && ElemBytes > 1;
   const auto VA = Use64B ? FreeFPRs[0] : VTMP1;
   const auto VB = Use64B ? FreeFPRs[1] : VTMP2;
   const auto VR0 = Use64B ? FreeFPRs[2] : VTMP1;
@@ -333,9 +388,10 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     // 64B/iter unrolled vector scan for all modes (zero/non-zero, REPE/REPNZ, 1/2/4/8B).
     // All 4 16B chunks stay live across the reduction so Found64 extracts the exact match
     // directly from registers with zero memory reloads and zero FoundRace.
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP3, 3);
-    and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, ~3ULL);
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Try32FromRem);
+    // Keep the tail count in TMP3 so it is ready for either tail or a hit.
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP3, ~3ULL);
+    and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, 3);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Try32FromRem);
 
     (void)Bind(&VecLoop);
     LoadVectorPair(VTMP1, VTMP2, Addr, 0);
@@ -380,13 +436,11 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
       (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found64);
     }
     add(ARMEmitter::Size::i64Bit, Addr, Addr, 64);
-    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 4);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &VecLoop);
+    sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 4);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &VecLoop);
 
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &PageChunksDone);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &PageChunksDone);
     (void)Bind(&Try32FromRem);
-    // TMP2 holds 1..3 remaining 16B chunks; copy into TMP3 to preserve FoundChunk2/FoundMaskReady invariant.
-    mov(ARMEmitter::Size::i64Bit, TMP3, TMP2);
     (void)tbz(TMP3, 1, &Try16);
     LoadVectorPair(VA, VB, Addr, 0);
     if (UseZeroScan) {
@@ -427,11 +481,7 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     } else {
       cmeq(SubRegSize, VTMP2.Q(), VTMP2.Q(), VNeedle.Q());
     }
-    shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
-    fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
-    if (REPE) {
-      mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-    }
+    EmitScanTailMask(*this, REPE, PairBytes);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundMaskReady);
     add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
     (void)Bind(&PageChunksDone);
@@ -507,45 +557,7 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   (void)b(&Done);
 
   if (Use64B) {
-    auto EmitChunkMask = [&](ARMEmitter::VRegister V) {
-      if (UseZeroScan) {
-        cmeq(SubRegSize, V.Q(), V.Q());
-        shrn(ARMEmitter::SubRegSize::i8Bit, V.D(), V.D(), 4);
-        fmov(ARMEmitter::Size::i64Bit, TMP1.R(), V.D());
-      } else if (UseZeroRepe || REPE) {
-        // V holds raw loaded data (ZeroVal REPE) or XOR diff against VNeedle (!ZeroVal REPE).
-        cmeq(SubRegSize, V.Q(), V.Q());
-        shrn(ARMEmitter::SubRegSize::i8Bit, V.D(), V.D(), 4);
-        fmov(ARMEmitter::Size::i64Bit, TMP1.R(), V.D());
-        mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-      } else {
-        // V already holds the cmeq match mask from VecLoop/Try32FromRem.
-        shrn(ARMEmitter::SubRegSize::i8Bit, V.D(), V.D(), 4);
-        fmov(ARMEmitter::Size::i64Bit, TMP1.R(), V.D());
-      }
-    };
-
-    (void)Bind(&Found64);
-    // Restore total remaining 16B chunks (including this 64B group) into TMP3.
-    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
-    EmitChunkMask(VTMP1);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundMaskReady);
-    add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
-    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
-
-    EmitChunkMask(VTMP2);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundMaskReady);
-    add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
-    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
-
-    (void)Bind(&FoundChunk2);
-    EmitChunkMask(VA);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &FoundMaskReady);
-    add(ARMEmitter::Size::i64Bit, Addr, Addr, 16);
-    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
-
-    // Chunks 0..2 had no stop trigger, so VB is guaranteed to produce a non-zero mask.
-    EmitChunkMask(VB);
+    EmitScanHit(*this, ElemBytes, REPE, UseZeroScan, VA, VB, {Addr}, Found64, FoundChunk2, FoundMaskReady);
   } else if (Use32B) {
     (void)Bind(&Found32);
     // Restore total remaining 16B chunks (including this 32B pair) into TMP3.
@@ -589,7 +601,7 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   }
 
   (void)Bind(&FoundMaskReady);
-  // Commit chunks completed prior to the matching chunk (TMP4 - TMP3) before subtracting intra-chunk lane index.
+  // Commit the chunks before this mask. CTZ counts four bits per byte, or four per halfword when PairBytes is set.
   sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
   sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
   if (CTX->HostFeatures.SupportsCSSC) {
@@ -598,7 +610,7 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     rbit(ARMEmitter::Size::i64Bit, TMP1, TMP1);
     clz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   }
-  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 2 + Log2Size);
+  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, (PairBytes ? 1 : 2) + Log2Size);
   if (!REPE) {
     // REPNZ matched Value: commit exact matched value and advance by (lane + 1) in one step.
     add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
@@ -747,6 +759,7 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   // unrolled comparison loop (4x ldp + 4x eor/cmeq, zero reloads on match).
   std::array<ARMEmitter::VRegister, 4> FreeFPRs {VTMP1, VTMP1, VTMP1, VTMP1};
   const bool Use64B = FindFreeDynamicFPRs(IR, GeneralFPRegisters, StaticFPRegisters.size(), FreeFPRs.data(), 4) == 4;
+  const bool PairBytes = Use64B && REPE && ElemBytes > 1;
   const auto VA = Use64B ? FreeFPRs[0] : VTMP1;
   const auto VB = Use64B ? FreeFPRs[1] : VTMP2;
   const auto VR0 = Use64B ? FreeFPRs[2] : VTMP1;
@@ -800,9 +813,10 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   // Chunk 0 executes with Length untouched (fault-atomic); subsequent chunks stay within the same validated 4 KiB pages.
   mov(ARMEmitter::Size::i64Bit, TMP4, TMP3);
   if (Use64B) {
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP3, 3);
-    and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, ~3ULL);
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &Try32FromRem);
+    // Keep the tail count in TMP3 so it is ready for either tail or a hit.
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP3, ~3ULL);
+    and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, 3);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Try32FromRem);
 
     (void)Bind(&VecLoop);
     // Load [DstAddr, #0..31] and [SrcAddr, #0..31] first so any page fault happens before pointer mutation.
@@ -832,12 +846,11 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found64);
     add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 64);
     add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 64);
-    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 4);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &VecLoop);
+    sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 4);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &VecLoop);
 
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &PageChunksDone);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &PageChunksDone);
     (void)Bind(&Try32FromRem);
-    mov(ARMEmitter::Size::i64Bit, TMP3, TMP2);
     (void)tbz(TMP3, 1, &Try16);
     LoadVectorPair(VA, VB, DstAddr, 0);
     LoadVectorPair(VR0, VR1, SrcAddr, 0);
@@ -862,11 +875,7 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     ldr(VTMP1.Q(), DstAddr, 0);
     ldr(VTMP2.Q(), SrcAddr, 0);
     cmeq(SubRegSize, VTMP2.Q(), VTMP1.Q(), VTMP2.Q());
-    shrn(ARMEmitter::SubRegSize::i8Bit, VTMP2.D(), VTMP2.D(), 4);
-    fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
-    if (REPE) {
-      mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-    }
+    EmitScanTailMask(*this, REPE, PairBytes);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
     add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 16);
     add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 16);
@@ -907,45 +916,11 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   (void)b(&Done);
 
   if (Use64B) {
-    auto EmitCmpsChunkMask = [&](ARMEmitter::VRegister V) {
-      if (REPE) {
-        cmeq(SubRegSize, V.Q(), V.Q());
-        shrn(ARMEmitter::SubRegSize::i8Bit, V.D(), V.D(), 4);
-        fmov(ARMEmitter::Size::i64Bit, TMP1.R(), V.D());
-        mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
-      } else {
-        shrn(ARMEmitter::SubRegSize::i8Bit, V.D(), V.D(), 4);
-        fmov(ARMEmitter::Size::i64Bit, TMP1.R(), V.D());
-      }
-    };
-
-    (void)Bind(&Found64);
-    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP2);
-    EmitCmpsChunkMask(VTMP1);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
-    add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 16);
-    add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 16);
-    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
-
-    EmitCmpsChunkMask(VTMP2);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
-    add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 16);
-    add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 16);
-    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
-
-    (void)Bind(&FoundChunk2);
-    EmitCmpsChunkMask(VA);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found);
-    add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 16);
-    add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 16);
-    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
-
-    // Chunks 0..2 had no stop trigger, so VB is guaranteed to produce a non-zero mask.
-    EmitCmpsChunkMask(VB);
+    EmitScanHit(*this, ElemBytes, REPE, false, VA, VB, {DstAddr, SrcAddr}, Found64, FoundChunk2, Found);
   }
 
   (void)Bind(&Found);
-  // Commit chunks completed prior to the matching chunk (TMP4 - TMP3) before subtracting intra-chunk lane index.
+  // Commit the chunks before this mask. CTZ counts four bits per byte, or four per halfword when PairBytes is set.
   sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
   sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
   if (!Use64B && REPE) {
@@ -961,7 +936,7 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     rbit(ARMEmitter::Size::i64Bit, TMP1, TMP1);
     clz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   }
-  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 2 + Log2Size);
+  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, (PairBytes ? 1 : 2) + Log2Size);
   EmitLoadElemIndexed(*this, ElemBytes, LastDst, DstAddr, TMP1);
   EmitLoadElemIndexed(*this, ElemBytes, LastSrc, SrcAddr, TMP1);
   add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
