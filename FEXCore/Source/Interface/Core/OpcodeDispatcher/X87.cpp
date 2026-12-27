@@ -1521,13 +1521,22 @@ void OpDispatchBuilder::X87FNSTENV(OpcodeArgs) {
   Mem = AppendSegmentOffset(Mem, Op->Flags);
 
   {
-    auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+    Ref FCW = GetCachedFCW(*this);
+    if (FCW && Size == OpSize::i32Bit) {
+      uint32_t KnownZero = 0;
+      uint32_t KnownOne = 0;
+      ComputeKnownBits32(ViewIR(), FCW, KnownZero, KnownOne);
+      if ((KnownZero & 0xFFFF'0000U) != 0xFFFF'0000U) {
+        FCW = _Bfe(OpSize::i32Bit, 16, 0, FCW);
+      }
+    }
+    if (!FCW) {
+      FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+    }
     _StoreMemGPR(Size, Mem, FCW, Size);
   }
 
   { _StoreMemGPR(Size, ReconstructFSW_Helper(), Mem, Constant(IR::OpSizeToSize(Size) * 1), Size, MemOffsetType::SXTX, 1); }
-
-  auto ZeroConst = Constant(0);
 
   {
     // FTW
@@ -1541,18 +1550,17 @@ void OpDispatchBuilder::X87FNSTENV(OpcodeArgs) {
   }
 
   {
-    // Instruction CS selector (+ Opcode)
-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 4), Size, MemOffsetType::SXTX, 1);
-  }
-
-  {
-    // Data pointer offset
-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 5), Size, MemOffsetType::SXTX, 1);
-  }
-
-  {
-    // Data pointer selector
-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 6), Size, MemOffsetType::SXTX, 1);
+    // Instruction CS selector (+ Opcode), Data pointer offset, and Data pointer selector are all 0.
+    // For 32-bit env, emit three 32-bit zero stores so the pair pass folds FIP+0 and 0+0 into two stp ops.
+    // For 16-bit env (no 16-bit stp on ARM64), coalesce the first two 16-bit zeros into one 32-bit store.
+    if (Size == OpSize::i16Bit) {
+      _StoreMemGPR(OpSize::i32Bit, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 4), Size, MemOffsetType::SXTX, 1);
+      _StoreMemGPR(OpSize::i16Bit, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 6), Size, MemOffsetType::SXTX, 1);
+    } else {
+      _StoreMemGPR(Size, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 4), Size, MemOffsetType::SXTX, 1);
+      _StoreMemGPR(Size, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 5), Size, MemOffsetType::SXTX, 1);
+      _StoreMemGPR(Size, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 6), Size, MemOffsetType::SXTX, 1);
+    }
   }
 }
 
@@ -1690,13 +1698,22 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
   const auto Size = OpSizeFromDst(Op);
   Ref Mem = MakeSegmentAddress(Op, Op->Dest);
   {
-    auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+    Ref FCW = GetCachedFCW(*this);
+    if (FCW && Size == OpSize::i32Bit) {
+      uint32_t KnownZero = 0;
+      uint32_t KnownOne = 0;
+      ComputeKnownBits32(ViewIR(), FCW, KnownZero, KnownOne);
+      if ((KnownZero & 0xFFFF'0000U) != 0xFFFF'0000U) {
+        FCW = _Bfe(OpSize::i32Bit, 16, 0, FCW);
+      }
+    }
+    if (!FCW) {
+      FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+    }
     _StoreMemGPR(Size, Mem, FCW, Size);
   }
 
   { _StoreMemGPR(Size, ReconstructFSW_Helper(Top), Mem, Constant(IR::OpSizeToSize(Size) * 1), Size, MemOffsetType::SXTX, 1); }
-
-  auto ZeroConst = Constant(0);
 
   {
     // FTW
@@ -1710,18 +1727,17 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
   }
 
   {
-    // Instruction CS selector (+ Opcode)
-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 4), Size, MemOffsetType::SXTX, 1);
-  }
-
-  {
-    // Data pointer offset
-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 5), Size, MemOffsetType::SXTX, 1);
-  }
-
-  {
-    // Data pointer selector
-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 6), Size, MemOffsetType::SXTX, 1);
+    // Instruction CS selector (+ Opcode), Data pointer offset, and Data pointer selector are all 0.
+    // For 32-bit env, emit three 32-bit zero stores so the pair pass folds FIP+0 and 0+0 into two stp ops.
+    // For 16-bit env (no 16-bit stp on ARM64), coalesce the first two 16-bit zeros into one 32-bit store.
+    if (Size == OpSize::i16Bit) {
+      _StoreMemGPR(OpSize::i32Bit, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 4), Size, MemOffsetType::SXTX, 1);
+      _StoreMemGPR(OpSize::i16Bit, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 6), Size, MemOffsetType::SXTX, 1);
+    } else {
+      _StoreMemGPR(Size, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 4), Size, MemOffsetType::SXTX, 1);
+      _StoreMemGPR(Size, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 5), Size, MemOffsetType::SXTX, 1);
+      _StoreMemGPR(Size, _InlineConstant(0), Mem, Constant(IR::OpSizeToSize(Size) * 6), Size, MemOffsetType::SXTX, 1);
+    }
   }
 
   auto SevenConst = Constant(7);
@@ -2044,29 +2060,38 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
     return _Orlshl(OpSize::i64Bit, IE, Top, 11);
   }
 
-  // Otherwise start from Top << 11 and merge IE at the end so the uncached IE load overlaps
-  // with the C0..C3 shift-OR chain instead of serializing ahead of it.
-  Ref FSW = HasConstTop ? Constant(ShiftedConstTop) : _Lshl(OpSize::i64Bit, Top, Constant(11));
+  // Otherwise start from Top << 11 (or nullptr when Top is statically 0 so the first flag
+  // shift initializes FSW directly without materializing a zero register) and merge IE at the
+  // end so the uncached IE load overlaps with the C0..C3 shift-OR chain.
+  Ref FSW = HasConstTop ? (ShiftedConstTop == 0 ? nullptr : Constant(ShiftedConstTop)) : _Lshl(OpSize::i64Bit, Top, Constant(11));
+
+  auto MergeShifted = [&](Ref Val, uint8_t Shift) {
+    if (!FSW) {
+      FSW = _Lshl(OpSize::i64Bit, Val, Constant(Shift));
+    } else {
+      FSW = _Orlshl(OpSize::i64Bit, FSW, Val, Shift);
+    }
+  };
 
   // We must construct the FSW from our various bits (skipping C0..C3 known to be zero)
   if (HasC0) {
     auto C0 = GetRFLAG(FEXCore::X86State::X87FLAG_C0_LOC);
-    FSW = _Orlshl(OpSize::i64Bit, FSW, C0, 8);
+    MergeShifted(C0, 8);
   }
 
   if (HasC1) {
     auto C1 = GetRFLAG(FEXCore::X86State::X87FLAG_C1_LOC);
-    FSW = _Orlshl(OpSize::i64Bit, FSW, C1, 9);
+    MergeShifted(C1, 9);
   }
 
   if (HasC2) {
     auto C2 = GetRFLAG(FEXCore::X86State::X87FLAG_C2_LOC);
-    FSW = _Orlshl(OpSize::i64Bit, FSW, C2, 10);
+    MergeShifted(C2, 10);
   }
 
   if (HasC3) {
     auto C3 = GetRFLAG(FEXCore::X86State::X87FLAG_C3_LOC);
-    FSW = _Orlshl(OpSize::i64Bit, FSW, C3, 14);
+    MergeShifted(C3, 14);
   }
 
   if (HasIE) {
@@ -2103,7 +2128,7 @@ void OpDispatchBuilder::FNCLEX(OpcodeArgs) {
     return;
   }
   // Clear the exception flag bit
-  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Constant(0));
+  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_InlineConstant(0));
 }
 
 void OpDispatchBuilder::FNINIT(OpcodeArgs) {
@@ -2128,22 +2153,22 @@ void OpDispatchBuilder::FNINIT(OpcodeArgs) {
 
   // Clear C0, C1, C2, TOP, C3, and B in one aligned 64-bit zero store, and keep
   // C0..C3 cached as clean constant zeros for any subsequent same-block reads.
-  _StoreContextGPR(OpSize::i64Bit, Zero, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_C0_LOC));
+  _StoreContextGPR(OpSize::i64Bit, _InlineConstant(0), ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_C0_LOC));
   X87FlagCache.CachedMask = 0x0F;
   X87FlagCache.DirtyMask = 0;
   X87FlagCache.ConstZeroMask = 0x0F;
   X87FlagCache.Value.fill(Zero);
 
   // Tags all get marked as invalid
-  _StoreContextGPR(OpSize::i8Bit, Zero, offsetof(FEXCore::Core::CPUState, AbridgedFTW));
+  _StoreContextGPR(OpSize::i8Bit, _InlineConstant(0), offsetof(FEXCore::Core::CPUState, AbridgedFTW));
 
   // Reinits the simulated stack
   _InitStack();
 
-  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(Zero);
+  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_InlineConstant(0));
 
   // fninit resets the FIP.
-  _StoreContextGPR(OpSize::i64Bit, _Constant(0), offsetof(FEXCore::Core::CPUState, FIP));
+  _StoreContextGPR(OpSize::i64Bit, _InlineConstant(0), offsetof(FEXCore::Core::CPUState, FIP));
 }
 
 void OpDispatchBuilder::X87FFREE(OpcodeArgs) {
@@ -2200,37 +2225,22 @@ void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
   if (IsParityCC && FloatCompareFlags) {
     // Float compares (FCOMI/FUCOMI/UCOMIS*/COMIS*) set PF == (ZF && CF), so JP/JNP can be
     // evaluated directly from host Z/C without reading PF or materializing a parity tree.
+    // X87StackOptimization folds this 2-select mask into two scalar FCSELs (and narrows to f32
+    // when both stack operands are exact f32 values).
     CalculateDeferredFlags(true);
     const CondClass CondCF = CFInverted ? CondClass::ULT : CondClass::UGE;
-    if (ReducedPrecisionMode && IsX87Slot0KnownValidInBlock(*this)) {
-      Ref SrcVal = _ReadStackValue(SrcOffset);
-      Ref St0Val = _ReadStackValue(0);
-      Ref Res {};
-      if (CC == 0xA) {
-        // JP (Unordered): (ZF && CF) ? SrcVal : St0Val
-        Ref Mid = _NZCVSelectV(OpSize::i64Bit, CondCF, SrcVal, St0Val);
-        Res = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, Mid, St0Val);
-      } else {
-        // JNP (Ordered): !(ZF && CF) ? SrcVal : St0Val
-        Ref Mid = _NZCVSelectV(OpSize::i64Bit, CondCF, St0Val, SrcVal);
-        Res = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, Mid, SrcVal);
-      }
-      _PopStackDestroy();
-      _PushStack(Res, Invalid(), OpSize::iInvalid);
+    Ref AllOnes = _InlineConstant(~0ULL);
+    Ref Zero = _InlineConstant(0);
+    Ref Mask {};
+    if (CC == 0xA) {
+      Ref CFMask = _NZCVSelect(OpSize::i64Bit, CondCF, AllOnes, Zero);
+      Mask = _NZCVSelect(OpSize::i64Bit, CondClass::EQ, CFMask, Zero);
     } else {
-      Ref AllOnes = _InlineConstant(~0ULL);
-      Ref Zero = _InlineConstant(0);
-      Ref Mask {};
-      if (CC == 0xA) {
-        Ref CFMask = _NZCVSelect(OpSize::i64Bit, CondCF, AllOnes, Zero);
-        Mask = _NZCVSelect(OpSize::i64Bit, CondClass::EQ, CFMask, Zero);
-      } else {
-        Ref NCFMask = _NZCVSelect(OpSize::i64Bit, CondCF, Zero, AllOnes);
-        Mask = _NZCVSelect(OpSize::i64Bit, CondClass::EQ, NCFMask, AllOnes);
-      }
-      Ref VecCond = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, Mask);
-      _F80VBSLStack(OpSize::i128Bit, VecCond, SrcOffset, 0);
+      Ref NCFMask = _NZCVSelect(OpSize::i64Bit, CondCF, Zero, AllOnes);
+      Mask = _NZCVSelect(OpSize::i64Bit, CondClass::EQ, NCFMask, AllOnes);
     }
+    Ref VecCond = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, Mask);
+    _F80VBSLStack(OpSize::i128Bit, VecCond, SrcOffset, 0);
     StoreX87FIP(Op);
     return;
   }
@@ -2310,13 +2320,19 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
     C2IfValid = _NZCVSelect(OpSize::i64Bit, CondClass::ULE, C2PreNaN, _InlineConstant(0));
   }
 
-  // Defer reading the stack valid tag until after the flag comparisons above so
-  // NotEmpty does not stay live across peak GPR pressure.
-  Ref NotEmpty = _StackValidTag(0);
-  _TestNZ(OpSize::i32Bit, NotEmpty, _InlineConstant(1));
-  Ref C0 = _NZCVSelectIncrement(OpSize::i64Bit, CondClass::NEQ, C0NoEmpty, _InlineConstant(0));
-  Ref C2 = _NZCVSelect(OpSize::i64Bit, CondClass::NEQ, C2IfValid, _InlineConstant(0));
-  Ref C3 = _NZCVSelectIncrement(OpSize::i64Bit, CondClass::NEQ, C3NoEmpty, _InlineConstant(0));
+  // If st(0) is provably valid in the current block, skip the empty-slot tag check and selects.
+  Ref C0 = C0NoEmpty;
+  Ref C2 = C2IfValid;
+  Ref C3 = C3NoEmpty;
+  if (!IsX87Slot0KnownValidInBlock(*this)) {
+    // Defer reading the stack valid tag until after the flag comparisons above so
+    // NotEmpty does not stay live across peak GPR pressure.
+    Ref NotEmpty = _StackValidTag(0);
+    _TestNZ(OpSize::i32Bit, NotEmpty, _InlineConstant(1));
+    C0 = _NZCVSelectIncrement(OpSize::i64Bit, CondClass::NEQ, C0NoEmpty, _InlineConstant(0));
+    C2 = _NZCVSelect(OpSize::i64Bit, CondClass::NEQ, C2IfValid, _InlineConstant(0));
+    C3 = _NZCVSelectIncrement(OpSize::i64Bit, CondClass::NEQ, C3NoEmpty, _InlineConstant(0));
+  }
 
   SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C0);
   SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);

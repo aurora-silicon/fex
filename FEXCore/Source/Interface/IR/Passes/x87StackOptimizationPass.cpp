@@ -469,6 +469,9 @@ namespace {
     uint8_t KnownInvalidIn {};
     uint8_t KnownValidOut {};
     uint8_t KnownInvalidOut {};
+    // Exact architectural TOP at block entry/exit (0..7), or -1 if unknown/conflicting.
+    int8_t KnownTopIn {-1};
+    int8_t KnownTopOut {-1};
 
     // Loop & region assignment.
     uint32_t Scope {};
@@ -484,6 +487,7 @@ namespace {
   struct BlockLowerPlan {
     uint8_t KnownValidIn {};
     uint8_t KnownInvalidIn {};
+    int8_t KnownTopIn {-1};
 
     bool StartInSlowPath {};
     bool DeferContextFlush {};
@@ -631,6 +635,45 @@ private:
     return nullptr;
   }
 
+  bool IsOnlyInTopSlot(Ref Node) const {
+    if (SlowPath) {
+      for (size_t k = 1; k < 8; ++k) {
+        if (TopValueCache[k] == Node) {
+          return false;
+        }
+      }
+      for (size_t k = 0; k < 8; ++k) {
+        if (ContextValueCache[k] == Node) {
+          return false;
+        }
+      }
+    } else {
+      for (size_t k = 1; k < FixedSizeStack<StackMemberInfo>::size; ++k) {
+        if (StackData.isValid(k) && StackData.top(k).Value.StackDataNode == Node) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool IsInAnyStackSlot(Ref Node) const {
+    if (SlowPath) {
+      for (size_t k = 0; k < 8; ++k) {
+        if (TopValueCache[k] == Node || ContextValueCache[k] == Node) {
+          return true;
+        }
+      }
+    } else {
+      for (size_t k = 0; k < FixedSizeStack<StackMemberInfo>::size; ++k) {
+        if (StackData.isValid(k) && StackData.top(k).Value.StackDataNode == Node) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   void RecordF32NarrowCandidate(const IRListView& IR, Ref WideOp, IROps Op, Ref WideSrc0, Ref WideSrc1) {
     if (!ReducedPrecisionMode) {
       return;
@@ -640,25 +683,48 @@ private:
     case OP_VFSUB:
     case OP_VFMUL:
     case OP_VFDIV:
-    case OP_VFSQRT: break;
+    case OP_VFSQRT:
+    case OP_VFNEG:
+    case OP_VFABS: break;
     default: return;
     }
 
-    bool IsZero0 = false;
-    bool IsZero1 = false;
-    Ref NarrowSrc0 = ExtractExactF32Source(IR, WideSrc0, IsZero0);
+    auto ExtractOrUnwrapUnary = [&](Ref WideSrc, IROps& OutUnaryOp) -> Ref {
+      OutUnaryOp = OP_DUMMY;
+      bool IsZero = false;
+      if (Ref Narrow = ExtractExactF32Source(IR, WideSrc, IsZero)) {
+        return Narrow;
+      }
+      if (!WideSrc || Op == OP_VFNEG || Op == OP_VFABS) {
+        return nullptr;
+      }
+      const auto* Hdr = IR.GetOp<IROp_Header>(WideSrc);
+      if ((Hdr->Op == OP_VFNEG || Hdr->Op == OP_VFABS) && Hdr->Size == OpSize::i64Bit && Hdr->ElementSize == OpSize::i64Bit) {
+        Ref Inner = IR.GetNode(Hdr->Args[0]);
+        if (Ref NarrowInner = ExtractExactF32Source(IR, Inner, IsZero)) {
+          OutUnaryOp = Hdr->Op;
+          return NarrowInner;
+        }
+      }
+      return nullptr;
+    };
+
+    IROps Src0UnaryOp = OP_DUMMY;
+    IROps Src1UnaryOp = OP_DUMMY;
+    Ref NarrowSrc0 = ExtractOrUnwrapUnary(WideSrc0, Src0UnaryOp);
     if (!NarrowSrc0) {
       return;
     }
     Ref NarrowSrc1 = nullptr;
     if (WideSrc1) {
-      NarrowSrc1 = ExtractExactF32Source(IR, WideSrc1, IsZero1);
+      NarrowSrc1 = ExtractOrUnwrapUnary(WideSrc1, Src1UnaryOp);
       if (!NarrowSrc1) {
         return;
       }
     }
 
-    F32NarrowCandidates[F32NarrowCursor] = {WideOp, Op, WideSrc0, NarrowSrc0, WideSrc1, NarrowSrc1, RoundingEpoch};
+    F32NarrowCandidates[F32NarrowCursor] = {WideOp,     Op,          WideSrc0,    NarrowSrc0,   WideSrc1,
+                                            NarrowSrc1, Src0UnaryOp, Src1UnaryOp, RoundingEpoch};
     F32NarrowCursor = (F32NarrowCursor + 1) % F32NarrowCandidates.size();
   }
 
@@ -668,6 +734,8 @@ private:
   // underflow or overflow), float(double(a) op double(b)) is bit-identical to float(a op b)
   // for +, -, *, /, and sqrt across all finite, subnormal, signed-zero, infinity, and
   // single-NaN inputs in all four IEEE-754 rounding modes.
+  // Exact 16-bit and 32-bit signed integers are also represented without loss in double, so
+  // float(double(int32/int16)) == float(int32/int16) across all inputs and rounding modes.
   // Note: when an input is a signaling NaN, narrowing directly to binary32 may store a different
   // quiet-NaN payload than the widened double-then-narrow path.
   // Only narrows a single leaf op when its result dies immediately on pop (never chained ops,
@@ -684,25 +752,64 @@ private:
         break;
       }
     }
+
+    const IROp_Float_FromGPR_S* IntCvtOp = nullptr;
+    Ref IntCvtSrc = nullptr;
     if (!Found) {
-      return false;
+      // Check for leaf int16/int32 fild (`Float_FromGPR_S` -> `fstp dword`). Never narrow int64,
+      // which can double-round through binary64.
+      const auto* StackHdr = IR.GetOp<IROp_Header>(StackNode);
+      if (StackHdr->Op != OP_FLOAT_FROMGPR_S || StackHdr->Size != OpSize::i64Bit) {
+        return false;
+      }
+      const auto* FromOp = StackHdr->C<IROp_Float_FromGPR_S>();
+      Ref SrcNode = IR.GetNode(FromOp->Src);
+      const auto* SrcHdr = IR.GetOp<IROp_Header>(SrcNode);
+      const bool IsInt32OrNarrower =
+        FromOp->SrcElementSize == OpSize::i32Bit ||
+        (FromOp->SrcElementSize == OpSize::i64Bit && ((SrcHdr->Op == OP_SBFE && SrcHdr->C<IROp_Sbfe>()->Width <= 32) ||
+                                                      (SrcHdr->Op == OP_LOADMEMSIGNED && SrcHdr->Size <= OpSize::i32Bit)));
+      if (!IsInt32OrNarrower) {
+        return false;
+      }
+      // Verify StackNode belongs to this block with no intervening rounding-mode change or barrier.
+      bool SameEpochInBlock = false;
+      auto BackIt = IR.at(CodeNode);
+      const auto BeginIt = IR.at(BlockIROp->Begin);
+      for (uint32_t Steps = 0; BackIt != BeginIt && Steps < 64; ++Steps) {
+        --BackIt;
+        auto [PrevNode, PrevOp] = BackIt();
+        if (PrevNode == StackNode) {
+          SameEpochInBlock = true;
+          break;
+        }
+        if (InvalidatesStoreCvtCache(PrevOp) || IsNonX87BarrierOp(PrevOp)) {
+          break;
+        }
+      }
+      if (!SameEpochInBlock) {
+        return false;
+      }
+      IntCvtOp = FromOp;
+      IntCvtSrc = SrcNode;
     }
 
     // Ensure WideOp is not live in any other virtual stack slot or committed to CPUState::mm[].
-    if (SlowPath) {
-      for (size_t k = 1; k < 8; ++k) {
-        if (TopValueCache[k] == StackNode) {
+    if (!IsOnlyInTopSlot(StackNode)) {
+      return false;
+    }
+
+    // If narrowing unwraps a 64-bit fneg/fabs source, require that source to be dead outside
+    // Cand.WideOp so emitting the narrowed fneg/fabs never duplicates work.
+    if (Found) {
+      if (Found->Src0UnaryOp != OP_DUMMY) {
+        const uint32_t ExpectedUses = (Found->WideSrc0 == Found->WideSrc1) ? 2U : 1U;
+        if (Found->WideSrc0->GetUses() != ExpectedUses || IsInAnyStackSlot(Found->WideSrc0)) {
           return false;
         }
       }
-      for (size_t k = 0; k < 8; ++k) {
-        if (ContextValueCache[k] == StackNode) {
-          return false;
-        }
-      }
-    } else {
-      for (size_t k = 1; k < FixedSizeStack<StackMemberInfo>::size; ++k) {
-        if (StackData.isValid(k) && StackData.top(k).Value.StackDataNode == StackNode) {
+      if (Found->Src1UnaryOp != OP_DUMMY && Found->WideSrc1 != Found->WideSrc0) {
+        if (Found->WideSrc1->GetUses() != 1U || IsInAnyStackSlot(Found->WideSrc1)) {
           return false;
         }
       }
@@ -742,20 +849,46 @@ private:
     }
 
     // Emit the narrowed binary32 op at WideOp's original position so source live ranges do not grow.
-    const F32NarrowCandidate Cand = *Found;
-    *Found = {};
-
-    IREmit->SetWriteCursorBefore(Cand.WideOp);
     Ref NarrowOp {};
-    if (Cand.Op == OP_VFSQRT) {
-      NarrowOp = IREmit->_VFSqrt(OpSize::i32Bit, OpSize::i32Bit, Cand.NarrowSrc0);
+    if (Found) {
+      const F32NarrowCandidate Cand = *Found;
+      *Found = {};
+
+      IREmit->SetWriteCursorBefore(Cand.WideOp);
+      Ref Narrow0 = Cand.NarrowSrc0;
+      if (Cand.Src0UnaryOp == OP_VFNEG) {
+        Narrow0 = IREmit->_VFNeg(OpSize::i32Bit, OpSize::i32Bit, Narrow0);
+      } else if (Cand.Src0UnaryOp == OP_VFABS) {
+        Narrow0 = IREmit->_VFAbs(OpSize::i32Bit, OpSize::i32Bit, Narrow0);
+      }
+      Ref Narrow1 = Cand.NarrowSrc1;
+      if (Cand.Src1UnaryOp != OP_DUMMY) {
+        if (Cand.WideSrc1 == Cand.WideSrc0) {
+          Narrow1 = Narrow0;
+        } else if (Cand.Src1UnaryOp == OP_VFNEG) {
+          Narrow1 = IREmit->_VFNeg(OpSize::i32Bit, OpSize::i32Bit, Narrow1);
+        } else if (Cand.Src1UnaryOp == OP_VFABS) {
+          Narrow1 = IREmit->_VFAbs(OpSize::i32Bit, OpSize::i32Bit, Narrow1);
+        }
+      }
+      if (Cand.Op == OP_VFSQRT) {
+        NarrowOp = IREmit->_VFSqrt(OpSize::i32Bit, OpSize::i32Bit, Narrow0);
+      } else if (Cand.Op == OP_VFNEG) {
+        NarrowOp = IREmit->_VFNeg(OpSize::i32Bit, OpSize::i32Bit, Narrow0);
+      } else if (Cand.Op == OP_VFABS) {
+        NarrowOp = IREmit->_VFAbs(OpSize::i32Bit, OpSize::i32Bit, Narrow0);
+      } else {
+        DeriveOp(NarrowOp, Cand.Op, IREmit->_VFAdd(OpSize::i32Bit, OpSize::i32Bit, Narrow0, Narrow1));
+      }
+      DeferredDeadF32Ops.push_back({Cand.WideOp, Cand.WideSrc0, Cand.WideSrc1});
     } else {
-      DeriveOp(NarrowOp, Cand.Op, IREmit->_VFAdd(OpSize::i32Bit, OpSize::i32Bit, Cand.NarrowSrc0, Cand.NarrowSrc1));
+      IREmit->SetWriteCursorBefore(StackNode);
+      NarrowOp = IREmit->_Float_FromGPR_S(OpSize::i32Bit, IntCvtOp->SrcElementSize, IntCvtSrc);
+      DeferredDeadF32Ops.push_back({StackNode, nullptr, nullptr});
     }
 
     IREmit->SetWriteCursor(CodeNode);
     RecordStoreCvtCache(StackNode, OpSize::i32Bit, NarrowOp);
-    DeferredDeadF32Ops.push_back({Cand.WideOp, Cand.WideSrc0, Cand.WideSrc1});
 
     Ref AddrNode = IR.GetNode(Op->Addr);
     Ref Offset = IR.GetNode(Op->Offset);
@@ -805,6 +938,15 @@ private:
       const auto* Hdr = IR.GetOp<IROp_Header>(Src);
       if (Hdr->Op == OP_FLOAT_FTOF && Hdr->Size == OpSize::i64Bit && Hdr->C<IROp_Float_FToF>()->SrcElementSize == OpSize::i32Bit) {
         IREmit->Remove(Src);
+      } else if ((Hdr->Op == OP_VFNEG || Hdr->Op == OP_VFABS) && Hdr->Size == OpSize::i64Bit && Hdr->ElementSize == OpSize::i64Bit) {
+        Ref Inner = IR.GetNode(Hdr->Args[0]);
+        IREmit->Remove(Src);
+        if (Inner->GetUses() == 0) {
+          const auto* InnerHdr = IR.GetOp<IROp_Header>(Inner);
+          if (InnerHdr->Op == OP_FLOAT_FTOF && InnerHdr->Size == OpSize::i64Bit && InnerHdr->C<IROp_Float_FToF>()->SrcElementSize == OpSize::i32Bit) {
+            IREmit->Remove(Inner);
+          }
+        }
       }
     }
   }
@@ -1060,6 +1202,8 @@ private:
     Ref NarrowSrc0 {};
     Ref WideSrc1 {};
     Ref NarrowSrc1 {};
+    IROps Src0UnaryOp {OP_DUMMY};
+    IROps Src1UnaryOp {OP_DUMMY};
     uint32_t Epoch {};
   };
   std::array<F32NarrowCandidate, 8> F32NarrowCandidates {};
@@ -1139,8 +1283,9 @@ private:
                     const fextl::vector<uint32_t>& ScopeBlocks, uint32_t ScopeID, fextl::vector<fextl::vector<uint32_t>>& Loops);
   void RunTagDataflow(fextl::vector<BlockSummary>& Blocks, const fextl::vector<uint32_t>& SuccTargets,
                       const fextl::vector<uint32_t>& PredSources, uint32_t InitialBlockCount);
-  uint32_t SynthesizeLoopPreheader(fextl::vector<BlockSummary>& Blocks, fextl::vector<uint32_t>& SuccTargets, uint32_t HeaderID, uint32_t LoopID,
-                                   uint8_t LiveInPinnedMask, const std::array<int8_t, 8>& CanonSlotToPin, uint8_t PreClearMask);
+  uint32_t SynthesizeLoopPreheader(fextl::vector<BlockSummary>& Blocks, fextl::vector<uint32_t>& SuccTargets, uint32_t HeaderID,
+                                   uint32_t LoopID, uint8_t LiveInPinnedMask, const std::array<int8_t, 8>& CanonSlotToPin,
+                                   uint8_t PreClearMask, int8_t KnownTopIn);
   void RetargetBlockEdge(const IRListView& CurrentIR, const BlockSummary& From, uint32_t Edge, Ref TargetNode);
 
   // Are we on the slow path?
@@ -1374,6 +1519,48 @@ void X87StackOptimization::HandleBinopValue(IROps Op64, bool VFOp64, IROps Op80,
 
   Ref Node = {};
   if (ReducedPrecisionMode) {
+    if (Op64 == OP_VFADD) {
+      const auto View = IREmit->ViewIR();
+      auto IsPosZeroF64 = [&](Ref R) -> bool {
+        if (!R) {
+          return false;
+        }
+        const auto* H = View.GetOp<IROp_Header>(R);
+        return H->Op == OP_LOADNAMEDVECTORCONSTANT && H->C<IROp_LoadNamedVectorConstant>()->Constant == NAMED_VECTOR_ZERO;
+      };
+      auto IsNonNegZeroQuietF64 = [&](auto&& Self, Ref R, unsigned Depth) -> bool {
+        if (!R || Depth == 0) {
+          return false;
+        }
+        if (IsPosZeroF64(R)) {
+          return true;
+        }
+        const auto* H = View.GetOp<IROp_Header>(R);
+        if (H->Size != OpSize::i64Bit || H->ElementSize != OpSize::i64Bit) {
+          return false;
+        }
+        if (H->Op == OP_VFMUL) {
+          // x * x always has sign bit 0 (never -0.0, even on underflow in FE_DOWNWARD) and
+          // quiets any SNaN, so (x * x) + (+0.0) is bit-identical to x * x in all rounding modes.
+          const auto* Mul = H->C<IROp_VFMul>();
+          return Mul->Vector1 == Mul->Vector2;
+        }
+        if (H->Op == OP_VFADD) {
+          const auto* Add = H->C<IROp_VFAdd>();
+          return Self(Self, View.GetNode(Add->Vector1), Depth - 1) && Self(Self, View.GetNode(Add->Vector2), Depth - 1);
+        }
+        return false;
+      };
+      if (IsPosZeroF64(ValueNode) && IsNonNegZeroQuietF64(IsNonNegZeroQuietF64, StackNode, 4)) {
+        StoreStackValue(StackNode, DestStackOffset, MarkDestValid && StackOffset != DestStackOffset);
+        return;
+      }
+      if (IsPosZeroF64(StackNode) && IsNonNegZeroQuietF64(IsNonNegZeroQuietF64, ValueNode, 4)) {
+        StoreStackValue(ValueNode, DestStackOffset, MarkDestValid && StackOffset != DestStackOffset);
+        return;
+      }
+    }
+
     if (Reverse) {
       DeriveOp(Node, Op64, IREmit->_VFAdd(OpSize::i64Bit, OpSize::i64Bit, ValueNode, StackNode));
       RecordF32NarrowCandidate(IREmit->ViewIR(), Node, Op64, ValueNode, StackNode);
@@ -2198,6 +2385,63 @@ void X87StackOptimization::RunTagDataflow(fextl::vector<BlockSummary>& Blocks, c
       }
     }
   }
+
+  // Forward lattice for exact architectural TOP (propagated across CFG edges from OP_INITSTACK).
+  // Lattice values: -2 = Unvisited (top), 0..7 = Exact TOP, -1 = Unknown/Conflict (bottom).
+  auto ComputeTopOut = [](const BlockSummary& B, int8_t InTop) -> int8_t {
+    if (B.HasBarrier) {
+      return B.EndsWithInitStack ? static_cast<int8_t>(B.PostBarrierNetDelta & 7) : static_cast<int8_t>(-1);
+    }
+    return InTop >= 0 ? static_cast<int8_t>((InTop + B.NetDelta) & 7) : InTop;
+  };
+
+  for (uint32_t ID = 0; ID < InitialBlockCount; ++ID) {
+    auto& B = Blocks[ID];
+    B.KnownTopIn = (B.IsEntryPoint || B.NumPreds == 0) ? -1 : -2;
+    B.KnownTopOut = ComputeTopOut(B, B.KnownTopIn);
+  }
+
+  Changed = true;
+  while (Changed) {
+    Changed = false;
+    for (uint32_t ID = 0; ID < InitialBlockCount; ++ID) {
+      auto& B = Blocks[ID];
+      int8_t NewIn = -1;
+      if (!B.IsEntryPoint && B.NumPreds > 0) {
+        NewIn = -2;
+        for (uint32_t p = 0; p < B.NumPreds; ++p) {
+          const int8_t POut = Blocks[PredSources[B.PredBegin + p]].KnownTopOut;
+          if (POut == -2) {
+            continue;
+          }
+          if (POut == -1) {
+            NewIn = -1;
+            break;
+          }
+          if (NewIn == -2) {
+            NewIn = POut;
+          } else if (NewIn != POut) {
+            NewIn = -1;
+            break;
+          }
+        }
+      }
+      const int8_t NewOut = ComputeTopOut(B, NewIn);
+      if (NewIn != B.KnownTopIn || NewOut != B.KnownTopOut) {
+        B.KnownTopIn = NewIn;
+        B.KnownTopOut = NewOut;
+        Changed = true;
+      }
+    }
+  }
+  for (uint32_t ID = 0; ID < InitialBlockCount; ++ID) {
+    if (Blocks[ID].KnownTopIn < 0) {
+      Blocks[ID].KnownTopIn = -1;
+    }
+    if (Blocks[ID].KnownTopOut < 0) {
+      Blocks[ID].KnownTopOut = -1;
+    }
+  }
 }
 
 void X87StackOptimization::RetargetBlockEdge(const IRListView& CurrentIR, const BlockSummary& From, uint32_t Edge, Ref TargetNode) {
@@ -2222,7 +2466,7 @@ void X87StackOptimization::RetargetBlockEdge(const IRListView& CurrentIR, const 
 
 uint32_t X87StackOptimization::SynthesizeLoopPreheader(fextl::vector<BlockSummary>& Blocks, fextl::vector<uint32_t>& SuccTargets,
                                                        uint32_t HeaderID, uint32_t LoopID, uint8_t LiveInPinnedMask,
-                                                       const std::array<int8_t, 8>& CanonSlotToPin, uint8_t PreClearMask) {
+                                                       const std::array<int8_t, 8>& CanonSlotToPin, uint8_t PreClearMask, int8_t KnownTopIn) {
   auto PreBlock = IREmit->CreateCodeNode();
   const uint32_t PreID = PreBlock.first->ID;
   LOGMAN_THROW_A_FMT(PreID == Blocks.size(), "Block IDs must be dense");
@@ -2233,6 +2477,9 @@ uint32_t X87StackOptimization::SynthesizeLoopPreheader(fextl::vector<BlockSummar
   // Reset per-block caches before emitting preheader loads/FTW clear.
   Reset();
   SlowPath = true;
+  if (KnownTopIn >= 0) {
+    KnownTop = static_cast<uint8_t>(KnownTopIn);
+  }
 
   // Load each loop-live pinned canonical slot into its pinned FPR.
   for (uint8_t s = 0; s < 8; ++s) {
@@ -2426,11 +2673,12 @@ void X87StackOptimization::AnalyzeAndPlanMultiBlock(const IRListView& CurrentIR,
     Blocks[V].NumPreds = static_cast<uint16_t>(PredCounts[V]);
   }
 
-  // Layer 2A: Whole-function AbridgedFTW tag dataflow.
+  // Layer 2A: Whole-function AbridgedFTW tag and KnownTop dataflow.
   RunTagDataflow(Blocks, SuccTargets, PredSources, InitialBlockCount);
   for (uint32_t ID = 0; ID < InitialBlockCount; ++ID) {
     Plans[ID].KnownValidIn = Blocks[ID].KnownValidIn;
     Plans[ID].KnownInvalidIn = Blocks[ID].KnownInvalidIn;
+    Plans[ID].KnownTopIn = Blocks[ID].KnownTopIn;
   }
 
   // Find all SCC loops (outermost first; if an outer loop is ineligible we can still inspect inner loops).
@@ -2692,7 +2940,11 @@ void X87StackOptimization::AnalyzeAndPlanMultiBlock(const IRListView& CurrentIR,
 
     // Check if Header has a single natural preheader block outside the loop that we can reuse
     // directly (zero extra jump block, and pre-loop `fldz` values move directly to pinned FPRs!).
+    // Guarded loops (`fldz; test rcx, rcx; jz exit; loop: ...`) have NumSuccs > 1 on the preheader;
+    // allow those when the preheader already executes x87 ops and intersect PreClearMask with
+    // TagDeadIn of all non-header successors so bypass edges never observe modified scratch tags.
     uint32_t NaturalPreheader = NoBlock;
+    uint8_t NaturalPreClearMask = PreClearMask;
     if (!Blocks[HeaderID].IsEntryPoint) {
       uint32_t ExtPredCount = 0;
       uint32_t ExtPred = NoBlock;
@@ -2704,11 +2956,26 @@ void X87StackOptimization::AnalyzeAndPlanMultiBlock(const IRListView& CurrentIR,
         }
       }
       if (ExtPredCount == 1 && ExtPred < InitialBlockCount && !Blocks[ExtPred].InAnyLoop && !Blocks[ExtPred].HasBarrier &&
-          !Claimed[ExtPred] && Blocks[ExtPred].NumSuccs == 1 && SuccTargets[Blocks[ExtPred].SuccBegin] == HeaderID) {
-        NaturalPreheader = ExtPred;
+          !Blocks[ExtPred].HasExternalExit && !Claimed[ExtPred] &&
+          ((Blocks[ExtPred].NumSuccs == 1 && SuccTargets[Blocks[ExtPred].SuccBegin] == HeaderID) ||
+           (Blocks[ExtPred].NumSuccs > 1 && Blocks[ExtPred].HasX87Ops))) {
+        uint8_t SafePreClear = PreClearMask;
+        for (uint32_t e = 0; e < Blocks[ExtPred].NumSuccs; ++e) {
+          const uint32_t S = SuccTargets[Blocks[ExtPred].SuccBegin + e];
+          if (S != HeaderID && S < InitialBlockCount) {
+            SafePreClear &= Blocks[S].TagDeadIn;
+          }
+        }
+        // Never sacrifice any hot-loop PreClearMask bit just to avoid synthesizing a cold preheader:
+        // dropping PreClearMask reintroduces per-iteration AbridgedFTW tag traffic in the loop body.
+        if (SafePreClear == PreClearMask && (LoopPinCount > 0 || SafePreClear != 0)) {
+          NaturalPreheader = ExtPred;
+          NaturalPreClearMask = SafePreClear;
+        }
       }
     }
 
+    const uint8_t ActivePreClearMask = (NaturalPreheader != NoBlock) ? NaturalPreClearMask : PreClearMask;
     const uint8_t LiveInPinnedMask = static_cast<uint8_t>(LiveInAtHeader & PinnedCanonMask);
     uint8_t LiveInPinBits = 0;
     for (uint8_t s = 0; s < 8; ++s) {
@@ -2721,21 +2988,22 @@ void X87StackOptimization::AnalyzeAndPlanMultiBlock(const IRListView& CurrentIR,
       Claimed[NaturalPreheader] = 1;
       Blocks[NaturalPreheader].RegionID = ThisRegionID;
       auto& PrePlan = Plans[NaturalPreheader];
-      PrePlan.PreClearMask = PreClearMask;
+      PrePlan.PreClearMask = ActivePreClearMask;
       if (LoopPinCount > 0) {
         // NaturalPreheader's exit frame IS Header's entry frame (RelTop[Header] == 0).
         PrePlan.ExitSlotPin = CanonSlotToPin;
         PrePlan.ExitWritePinsMask = LiveInPinBits;
         PrePlan.ExitInitPinsMask = LiveInPinBits;
       }
-    } else if (LiveInPinnedMask != 0 || PreClearMask != 0) {
-      SynthesizeLoopPreheader(Blocks, SuccTargets, HeaderID, ThisLoopID, LiveInPinnedMask, CanonSlotToPin, PreClearMask);
+    } else if (LiveInPinnedMask != 0 || ActivePreClearMask != 0) {
+      SynthesizeLoopPreheader(Blocks, SuccTargets, HeaderID, ThisLoopID, LiveInPinnedMask, CanonSlotToPin, ActivePreClearMask,
+                              Blocks[HeaderID].KnownTopIn);
     }
 
     // Propagate pre-cleared scratch tags into KnownInvalidIn for all loop blocks.
-    if (PreClearMask != 0) {
+    if (ActivePreClearMask != 0) {
       for (uint32_t ID : Loop) {
-        const uint8_t RotClear = RotR8(PreClearMask, Blocks[ID].RelTop);
+        const uint8_t RotClear = RotR8(ActivePreClearMask, Blocks[ID].RelTop);
         Plans[ID].KnownInvalidIn |= RotClear;
       }
     }
@@ -2761,38 +3029,49 @@ void X87StackOptimization::AnalyzeAndPlanMultiBlock(const IRListView& CurrentIR,
       P.ExitWritePinsMask = AllLoopPinBits;
     }
 
-    // Propagate pinned FPRs into post-loop exit blocks whose ONLY predecessors are in this loop
-    // (eliminates reloading the accumulated result from mm[] in `exit: fstp [rdx]; ret`).
+    // Propagate pinned FPRs into post-loop exit blocks whose predecessors are all in this loop
+    // (or the loop's NaturalPreheader for guarded zero-trip bypass edges), eliminating reloads
+    // of accumulated results from mm[] in `exit: fstp [rdx]; ret`.
     for (uint32_t ID = 0; ID < InitialBlockCount; ++ID) {
       if (Claimed[ID] || Blocks[ID].InAnyLoop || Blocks[ID].IsEntryPoint || Blocks[ID].HasBarrier || Blocks[ID].NumPreds == 0 ||
           !Blocks[ID].HasX87Ops) {
         continue;
       }
-      bool AllPredsInLoop = true;
+      bool AllPredsValid = true;
+      bool HasLoopPred = false;
+      bool HasPreheaderPred = false;
       uint8_t ExpectedRel = 0;
       bool HasExpected = false;
       for (uint32_t p = 0; p < Blocks[ID].NumPreds; ++p) {
         const uint32_t Pred = PredSources[Blocks[ID].PredBegin + p];
-        if (!InLoopMask[Pred]) {
-          AllPredsInLoop = false;
+        uint8_t PredOutRel = 0;
+        if (InLoopMask[Pred]) {
+          HasLoopPred = true;
+          PredOutRel = static_cast<uint8_t>((Blocks[Pred].RelTop + Blocks[Pred].NetDelta) & 7);
+        } else if (NaturalPreheader != NoBlock && Pred == NaturalPreheader) {
+          HasPreheaderPred = true;
+          // NaturalPreheader's exit frame matches Header's entry frame (RelTop == 0).
+          PredOutRel = 0;
+        } else {
+          AllPredsValid = false;
           break;
         }
-        const uint8_t PredOutRel = static_cast<uint8_t>((Blocks[Pred].RelTop + Blocks[Pred].NetDelta) & 7);
         if (!HasExpected) {
           ExpectedRel = PredOutRel;
           HasExpected = true;
         } else if (ExpectedRel != PredOutRel) {
-          AllPredsInLoop = false;
+          AllPredsValid = false;
           break;
         }
       }
-      if (!AllPredsInLoop || !HasExpected) {
+      if (!AllPredsValid || !HasLoopPred || !HasExpected) {
         continue;
       }
 
       // Only claim the exit block if it actually reads at least one pinned slot before write.
       const uint8_t ExitReadCanon = RotL8(Blocks[ID].SlotReadBeforeWriteMask, ExpectedRel);
-      if ((ExitReadCanon & PinnedCanonMask) == 0) {
+      const uint8_t ExitReadPinned = static_cast<uint8_t>(ExitReadCanon & PinnedCanonMask);
+      if (ExitReadPinned == 0) {
         continue;
       }
 
@@ -2808,8 +3087,21 @@ void X87StackOptimization::AnalyzeAndPlanMultiBlock(const IRListView& CurrentIR,
       // Exit block only reads inherited pins; no downstream loop successor needs pin writeback.
       EP.ExitWritePinsMask = 0;
       EP.ExitInitPinsMask = 0;
-      if (PreClearMask != 0) {
-        EP.KnownInvalidIn |= RotR8(PreClearMask, ExpectedRel);
+      if (ActivePreClearMask != 0) {
+        EP.KnownInvalidIn |= RotR8(ActivePreClearMask, ExpectedRel);
+      }
+
+      // If NaturalPreheader can bypass the loop directly into this exit block, ensure every
+      // pinned slot read by the exit block is initialized in NaturalPreheader.
+      if (HasPreheaderPred) {
+        uint8_t ExtraPrePinBits = 0;
+        for (uint8_t s = 0; s < 8; ++s) {
+          if ((ExitReadPinned & (1U << s)) && CanonSlotToPin[s] >= 0) {
+            ExtraPrePinBits |= static_cast<uint8_t>(1U << CanonSlotToPin[s]);
+          }
+        }
+        Plans[NaturalPreheader].ExitWritePinsMask |= ExtraPrePinBits;
+        Plans[NaturalPreheader].ExitInitPinsMask |= ExtraPrePinBits;
       }
     }
   }
@@ -3179,6 +3471,9 @@ void X87StackOptimization::Run(IREmitter* Emit) {
     Reset();
     ContextKnownValid = Plan.KnownValidIn;
     ContextKnownInvalid = Plan.KnownInvalidIn;
+    if (Plan.KnownTopIn >= 0) {
+      KnownTop = static_cast<uint8_t>(Plan.KnownTopIn);
+    }
     if (Plan.StartInSlowPath) {
       SlowPath = true;
       SlotPin = Plan.EntrySlotPin;
@@ -3608,35 +3903,69 @@ void X87StackOptimization::Run(IREmitter* Emit) {
       case OP_F80STACKCHANGESIGN: {
         Ref Value = LoadStackValue();
 
-        // We need a couple of intermediate instructions to change the sign
-        // of a value
-        Ref ResultNode {};
+        // In F64 mode, fneg commutes exactly with widening fcvt(f32->f64) for all binary32
+        // values (finite, subnormal, signed zero, infinity, NaN) in all rounding modes.
+        // Commuting lets downstream single-op binary32 stores (`fchs; fstp f32`, `fchs; fmul f32; fstp f32`)
+        // and narrow compares eliminate both the widen and the narrow conversions.
         if (ReducedPrecisionMode) {
-          ResultNode = IREmit->_VFNeg(OpSize::i64Bit, OpSize::i64Bit, Value);
+          const auto* ValHdr = CurrentIR.GetOp<IROp_Header>(Value);
+          if (Value->GetUses() == 0 && IsOnlyInTopSlot(Value) && ValHdr->Op == OP_FLOAT_FTOF && ValHdr->Size == OpSize::i64Bit &&
+              ValHdr->C<IROp_Float_FToF>()->SrcElementSize == OpSize::i32Bit) {
+            Ref NarrowSrc = CurrentIR.GetNode(ValHdr->C<IROp_Float_FToF>()->Scalar);
+            Ref NarrowRes = IREmit->_VFNeg(OpSize::i32Bit, OpSize::i32Bit, NarrowSrc);
+            Ref WideRes = IREmit->_Float_FToF(OpSize::i64Bit, OpSize::i32Bit, NarrowRes);
+            if (SlowPath) {
+              StoreStackValueAtOffset_Slow(WideRes, 0, false);
+              TopSourceCache[0] = StackMemberInfo::StackMemberData {OpSize::i32Bit, NarrowRes};
+            } else {
+              StackData.setTop(StackMemberInfo {WideRes, NarrowRes, OpSize::i32Bit});
+            }
+            DeferredDeadF32Ops.push_back({nullptr, Value, WideRes});
+            break;
+          }
+          Ref ResultNode = IREmit->_VFNeg(OpSize::i64Bit, OpSize::i64Bit, Value);
+          RecordF32NarrowCandidate(CurrentIR, ResultNode, OP_VFNEG, Value, nullptr);
+          StoreStackValue(ResultNode);
         } else {
           if (!F80SignMaskCached) {
             F80SignMaskCached = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, IR::NamedVectorConstant::NAMED_VECTOR_F80_SIGN_MASK);
           }
-          ResultNode = IREmit->_VXor(OpSize::i128Bit, Value, F80SignMaskCached);
+          Ref ResultNode = IREmit->_VXor(OpSize::i128Bit, Value, F80SignMaskCached);
+          StoreStackValue(ResultNode);
         }
-        StoreStackValue(ResultNode);
         break;
       }
 
       case OP_F80STACKABS: {
         Ref Value = LoadStackValue();
 
-        Ref ResultNode {};
         if (ReducedPrecisionMode) {
-          ResultNode = IREmit->_VFAbs(OpSize::i64Bit, OpSize::i64Bit, Value);
+          const auto* ValHdr = CurrentIR.GetOp<IROp_Header>(Value);
+          if (Value->GetUses() == 0 && IsOnlyInTopSlot(Value) && ValHdr->Op == OP_FLOAT_FTOF && ValHdr->Size == OpSize::i64Bit &&
+              ValHdr->C<IROp_Float_FToF>()->SrcElementSize == OpSize::i32Bit) {
+            Ref NarrowSrc = CurrentIR.GetNode(ValHdr->C<IROp_Float_FToF>()->Scalar);
+            Ref NarrowRes = IREmit->_VFAbs(OpSize::i32Bit, OpSize::i32Bit, NarrowSrc);
+            Ref WideRes = IREmit->_Float_FToF(OpSize::i64Bit, OpSize::i32Bit, NarrowRes);
+            if (SlowPath) {
+              StoreStackValueAtOffset_Slow(WideRes, 0, false);
+              TopSourceCache[0] = StackMemberInfo::StackMemberData {OpSize::i32Bit, NarrowRes};
+            } else {
+              StackData.setTop(StackMemberInfo {WideRes, NarrowRes, OpSize::i32Bit});
+            }
+            DeferredDeadF32Ops.push_back({nullptr, Value, WideRes});
+            break;
+          }
+          Ref ResultNode = IREmit->_VFAbs(OpSize::i64Bit, OpSize::i64Bit, Value);
+          RecordF32NarrowCandidate(CurrentIR, ResultNode, OP_VFABS, Value, nullptr);
+          StoreStackValue(ResultNode);
         } else {
           // Intermediate insts
           if (!F80SignMaskCached) {
             F80SignMaskCached = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, IR::NamedVectorConstant::NAMED_VECTOR_F80_SIGN_MASK);
           }
-          ResultNode = IREmit->_VAndn(OpSize::i128Bit, Value, F80SignMaskCached);
+          Ref ResultNode = IREmit->_VAndn(OpSize::i128Bit, Value, F80SignMaskCached);
+          StoreStackValue(ResultNode);
         }
-        StoreStackValue(ResultNode);
         break;
       }
 
@@ -3766,11 +4095,15 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         Ref Value2 = LoadStackValue(StackOffset2);
 
         // In F64 mode, fold VDupFromGPR(NZCVSelect(Cond, ~0, 0)) + VBSL into a
-        // single scalar FCSEL (NZCVSelectV) when NZCV is untouched between the
-        // select and this op.
+        // single scalar FCSEL (NZCVSelectV), and fold 2-select float-compare JP/JNP
+        // masks into two scalar FCSELs, when NZCV is untouched between the select(s)
+        // and this op. Also narrow the select to f32 when both inputs are exact f32
+        // values and st(0) (Value2) is a single-use fcvt that dies immediately.
         Ref DeadVecMask = nullptr;
         Ref DeadSelect = nullptr;
+        Ref DeadInnerSelect = nullptr;
         Ref StackNode = nullptr;
+        std::optional<StackMemberInfo::StackMemberData> NarrowSelectSource {};
         if (ReducedPrecisionMode) {
           Ref VecMaskNode = CurrentIR.GetNode(Op->VectorMask);
           const auto* VecMaskHeader = CurrentIR.GetOp<IROp_Header>(Op->VectorMask);
@@ -3784,28 +4117,87 @@ void X87StackOptimization::Run(IREmitter* Emit) {
               const auto* TrueHeader = CurrentIR.GetOp<IROp_Header>(SelectOp->TrueVal);
               const auto* FalseHeader = CurrentIR.GetOp<IROp_Header>(SelectOp->FalseVal);
               const uint64_t AllOnes = SelectHeader->Size == OpSize::i64Bit ? ~0ULL : 0xFFFF'FFFFULL;
+
+              enum class FoldKind : uint8_t { None, Single, ParityJP, ParityJNP };
+              FoldKind Kind = FoldKind::None;
+              CondClass OuterCond = SelectOp->Cond;
+              CondClass InnerCond {};
+              Ref FirstSelectNode = SelectNode;
+
               if (TrueHeader->Op == OP_INLINECONSTANT && FalseHeader->Op == OP_INLINECONSTANT &&
                   TrueHeader->C<IROp_InlineConstant>()->Constant == AllOnes && FalseHeader->C<IROp_InlineConstant>()->Constant == 0) {
-                // Confirm only VecMaskNode and inline constants lie between SelectNode and CodeNode,
-                // guaranteeing NZCV is unmodified at CodeNode (LoadStackValue only emits non-flag ops).
+                Kind = FoldKind::Single;
+              } else if (SelectOp->Cond == CondClass::EQ && FalseHeader->Op == OP_INLINECONSTANT && TrueHeader->Op == OP_NZCVSELECT) {
+                Ref InnerNode = CurrentIR.GetNode(SelectOp->TrueVal);
+                if (InnerNode->GetUses() == 1) {
+                  const auto* InnerOp = TrueHeader->C<IROp_NZCVSelect>();
+                  const auto* InnerTrueH = CurrentIR.GetOp<IROp_Header>(InnerOp->TrueVal);
+                  const auto* InnerFalseH = CurrentIR.GetOp<IROp_Header>(InnerOp->FalseVal);
+                  const uint64_t OuterFalseVal = FalseHeader->C<IROp_InlineConstant>()->Constant;
+                  if (InnerTrueH->Op == OP_INLINECONSTANT && InnerFalseH->Op == OP_INLINECONSTANT) {
+                    const uint64_t InnerTrueVal = InnerTrueH->C<IROp_InlineConstant>()->Constant;
+                    const uint64_t InnerFalseVal = InnerFalseH->C<IROp_InlineConstant>()->Constant;
+                    if (OuterFalseVal == 0 && InnerTrueVal == AllOnes && InnerFalseVal == 0) {
+                      Kind = FoldKind::ParityJP;
+                      InnerCond = InnerOp->Cond;
+                      FirstSelectNode = InnerNode;
+                    } else if (OuterFalseVal == AllOnes && InnerTrueVal == 0 && InnerFalseVal == AllOnes) {
+                      Kind = FoldKind::ParityJNP;
+                      InnerCond = InnerOp->Cond;
+                      FirstSelectNode = InnerNode;
+                    }
+                  }
+                }
+              }
+
+              if (Kind != FoldKind::None) {
+                // Confirm only VecMaskNode, SelectNode, and inline constants lie between FirstSelectNode
+                // and CodeNode, guaranteeing NZCV is unmodified at CodeNode.
                 bool SafeNZCV = false;
                 auto It = CurrentIR.at(CodeNode);
                 auto Begin = CurrentIR.at(BlockIROp->Begin);
                 while (It != Begin) {
                   --It;
                   auto [PrevNode, PrevOp] = It();
-                  if (PrevNode == SelectNode) {
+                  if (PrevNode == FirstSelectNode) {
                     SafeNZCV = true;
                     break;
                   }
-                  if (PrevNode != VecMaskNode && PrevOp->Op != OP_INLINECONSTANT) {
+                  if (PrevNode != VecMaskNode && PrevNode != SelectNode && PrevOp->Op != OP_INLINECONSTANT) {
                     break;
                   }
                 }
                 if (SafeNZCV) {
-                  StackNode = IREmit->_NZCVSelectV(OpSize::i64Bit, SelectOp->Cond, Value1, Value2);
+                  auto EmitSelect = [&](OpSize SelSize, Ref V1, Ref V2) -> Ref {
+                    if (Kind == FoldKind::Single) {
+                      return IREmit->_NZCVSelectV(SelSize, OuterCond, V1, V2);
+                    }
+                    if (Kind == FoldKind::ParityJP) {
+                      Ref Mid = IREmit->_NZCVSelectV(SelSize, InnerCond, V1, V2);
+                      return IREmit->_NZCVSelectV(SelSize, CondClass::EQ, Mid, V2);
+                    }
+                    Ref Mid = IREmit->_NZCVSelectV(SelSize, InnerCond, V2, V1);
+                    return IREmit->_NZCVSelectV(SelSize, CondClass::EQ, Mid, V1);
+                  };
+
+                  bool IsZero1 = false;
+                  bool IsZero2 = false;
+                  Ref Narrow1 = ExtractExactF32Source(CurrentIR, Value1, IsZero1);
+                  Ref Narrow2 = ExtractExactF32Source(CurrentIR, Value2, IsZero2);
+                  if (Narrow1 && Narrow2 && !IsZero2 && StackOffset2 == 0 && Value2->GetUses() == 0 && IsOnlyInTopSlot(Value2)) {
+                    Ref NarrowRes = EmitSelect(OpSize::i32Bit, Narrow1, Narrow2);
+                    StackNode = IREmit->_Float_FToF(OpSize::i64Bit, OpSize::i32Bit, NarrowRes);
+                    NarrowSelectSource = StackMemberInfo::StackMemberData {OpSize::i32Bit, NarrowRes};
+                    DeferredDeadF32Ops.push_back({nullptr, IsZero1 ? nullptr : Value1, Value2});
+                    DeferredDeadF32Ops.push_back({nullptr, StackNode, nullptr});
+                  } else {
+                    StackNode = EmitSelect(OpSize::i64Bit, Value1, Value2);
+                  }
                   DeadVecMask = VecMaskNode;
                   DeadSelect = SelectNode;
+                  if (FirstSelectNode != SelectNode) {
+                    DeadInnerSelect = FirstSelectNode;
+                  }
                 }
               }
             }
@@ -3815,12 +4207,25 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         if (!StackNode) {
           StackNode = IREmit->_VBSL(OpSize::i128Bit, CurrentIR.GetNode(Op->VectorMask), Value1, Value2);
         }
-        StoreStackValue(StackNode, 0, StackOffset1 && StackOffset2);
+        const bool MarkValid = StackOffset1 && StackOffset2;
+        if (NarrowSelectSource) {
+          if (SlowPath) {
+            StoreStackValueAtOffset_Slow(StackNode, 0, MarkValid);
+            TopSourceCache[0] = NarrowSelectSource;
+          } else {
+            StackData.setTop(StackMemberInfo {StackNode, NarrowSelectSource->Node, NarrowSelectSource->Size});
+          }
+        } else {
+          StoreStackValue(StackNode, 0, MarkValid);
+        }
         if (DeadVecMask) {
           // Remove CodeNode before removing its single-use mask producers so use counts stay valid.
           IREmit->Remove(CodeNode);
           IREmit->Remove(DeadVecMask);
           IREmit->Remove(DeadSelect);
+          if (DeadInnerSelect) {
+            IREmit->Remove(DeadInnerSelect);
+          }
           continue;
         }
         break;

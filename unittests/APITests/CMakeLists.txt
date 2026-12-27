@@ -55,6 +55,7 @@ set(TESTS
   IntMulAddFusion
   InterruptableConditionVariable
   JitLayoutAfpSuspendOpt
+  Lane131X87PartialBfiOpt
   LazyAFP
   LicmPartialBfiOpt
   LocalMemoryForwarding
@@ -246,6 +247,7 @@ target_include_directories(InlineCalleeExpansion PRIVATE "${CMAKE_SOURCE_DIR}/FE
 target_include_directories(InlineSMCChecks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(IntMulAddFusion PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(JitLayoutAfpSuspendOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(Lane131X87PartialBfiOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LazyAFP PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LicmPartialBfiOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(LocalMemoryForwarding PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -330,6 +332,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(IndirectBranchPIC PRIVATE vixl::vixl)
   target_link_libraries(InlineCalleeExpansion PRIVATE vixl::vixl)
   target_link_libraries(JitLayoutAfpSuspendOpt PRIVATE vixl::vixl)
+  target_link_libraries(Lane131X87PartialBfiOpt PRIVATE vixl::vixl)
   target_link_libraries(LicmPartialBfiOpt PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwarding PRIVATE vixl::vixl)
   target_link_libraries(LocalMemoryForwardingCrossClass PRIVATE vixl::vixl)
@@ -404,6 +407,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(InlineCalleeExpansion PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(IntMulAddFusion PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(JitLayoutAfpSuspendOpt PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(Lane131X87PartialBfiOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LicmPartialBfiOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwarding PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(LocalMemoryForwardingCrossClass PRIVATE VIXL_SIMULATOR=1)
