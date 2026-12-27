@@ -172,8 +172,9 @@ uint32_t ContextImpl::GetBlockStackSize(FEXCore::Core::InternalThreadState* Thre
   return InlineTail ? InlineTail->StackSize : 0;
 }
 
-ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
-  auto [InlineHeader, InlineTail] = GetBlockInfoFromHostPC(Thread, HostPC);
+ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromBlockInfo(const JITBlockInfo& BlockInfo, uint64_t HostPC) const {
+  const auto* InlineHeader = BlockInfo.InlineHeader;
+  const auto* InlineTail = BlockInfo.InlineTail;
   if (!InlineTail) {
     return {};
   }
@@ -214,8 +215,16 @@ ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEX
   return Info;
 }
 
+ContextImpl::GuestInstructionInfo ContextImpl::GetGuestInstructionFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const {
+  return GetGuestInstructionFromBlockInfo(GetBlockInfoFromHostPC(Thread, HostPC), HostPC);
+}
+
 bool ContextImpl::HasPendingState(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
-  return GetGuestInstructionFromHostPC(Thread, HostPC).PendingState;
+  const auto BlockInfo = GetBlockInfoFromHostPC(Thread, HostPC);
+  if (!BlockInfo.InlineTail || BlockInfo.InlineTail->OffsetToPendingState == 0) {
+    return false;
+  }
+  return GetGuestInstructionFromBlockInfo(BlockInfo, HostPC).PendingState;
 }
 
 uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
@@ -226,7 +235,11 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
 }
 
 uint32_t ContextImpl::RestoreFPCRFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint32_t FPCR) {
-  if (!GetGuestInstructionFromHostPC(Thread, HostPC).RoundingInFCW) {
+  const auto BlockInfo = GetBlockInfoFromHostPC(Thread, HostPC);
+  if (!BlockInfo.InlineTail || BlockInfo.InlineTail->OffsetToRoundingInFCW == 0) {
+    return FPCR;
+  }
+  if (!GetGuestInstructionFromBlockInfo(BlockInfo, HostPC).RoundingInFCW) {
     return FPCR;
   }
 
@@ -234,7 +247,7 @@ uint32_t ContextImpl::RestoreFPCRFromHostPC(FEXCore::Core::InternalThreadState* 
 }
 
 static const CPU::CPUBackend::JITPinnedVectorRange* FindPinnedVectorRange(const ContextImpl::JITBlockInfo& Info, uint64_t HostPC) {
-  if (!Info.InlineTail) {
+  if (!Info.InlineTail || Info.InlineTail->NumberOfPinnedVectorRanges == 0) {
     return nullptr;
   }
 
@@ -297,7 +310,14 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
   uint32_t SF = (Packed_NZCV >> IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_SF_RAW_LOC)) & 1;
 
   // CF is inverted in our representation, undo the invert here. Inside of a block that depends on the instruction that set it.
-  if (!WasInJIT || GetGuestInstructionFromHostPC(Thread, HostPC).CarryInverted) {
+  bool CarryInverted = true;
+  if (WasInJIT) {
+    const auto BlockInfo = GetBlockInfoFromHostPC(Thread, HostPC);
+    if (BlockInfo.InlineTail && BlockInfo.InlineTail->OffsetToCarryNotInverted != 0) {
+      CarryInverted = GetGuestInstructionFromBlockInfo(BlockInfo, HostPC).CarryInverted;
+    }
+  }
+  if (CarryInverted) {
     CF ^= 1;
   }
 
@@ -352,10 +372,8 @@ void ContextImpl::ReconstructXMMRegisters(const FEXCore::Core::InternalThreadSta
       }
     } else {
       ///< Matches what FEX wants with non-converged registers
-      for (size_t i = 0; i < MaximumRegisters; ++i) {
-        memcpy(&XMM_Low[i], &Thread->CurrentFrame->State.xmm.sse.data[i][0], sizeof(__uint128_t));
-        memcpy(&YMM_High[i], &Thread->CurrentFrame->State.avx_high[i][0], sizeof(__uint128_t));
-      }
+      memcpy(XMM_Low, Thread->CurrentFrame->State.xmm.sse.data, MaximumRegisters * sizeof(__uint128_t));
+      memcpy(YMM_High, Thread->CurrentFrame->State.avx_high, MaximumRegisters * sizeof(__uint128_t));
     }
   } else {
     // Only support SSE, no AVX here, even if requested.
@@ -376,10 +394,8 @@ void ContextImpl::SetXMMRegistersFromState(FEXCore::Core::InternalThreadState* T
       }
     } else {
       ///< Matches what FEX wants with non-converged registers
-      for (size_t i = 0; i < MaximumRegisters; ++i) {
-        memcpy(&Thread->CurrentFrame->State.xmm.sse.data[i][0], &XMM_Low[i], sizeof(__uint128_t));
-        memcpy(&Thread->CurrentFrame->State.avx_high[i][0], &YMM_High[i], sizeof(__uint128_t));
-      }
+      memcpy(Thread->CurrentFrame->State.xmm.sse.data, XMM_Low, MaximumRegisters * sizeof(__uint128_t));
+      memcpy(Thread->CurrentFrame->State.avx_high, YMM_High, MaximumRegisters * sizeof(__uint128_t));
     }
   } else {
     // Only support SSE, no AVX here, even if requested.
@@ -1508,6 +1524,13 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     return Thread->LookupCache->FindBlock(Thread, GuestRIP);
   };
 
+  // Fast-path L3 lookup before touching FindFunctionStart or taking EntryCompileLocks.
+  // Backends only check L1/L2, so shared-code L3 hits skip both an extra GuestToHostMap
+  // read lock and two exclusive atomic RMWs on EntryCompileLocks.
+  if (auto HostCode = Find()) {
+    return HostCode;
+  }
+
   // Threads running the same code miss on the same entry at the same time. If they each compile it, the copies fill the code
   // buffer and the clear that follows makes all of them miss together again. So take turns, and look again when it's our turn.
   // Mostly nobody else is at it, and then one look is enough.
@@ -1526,20 +1549,17 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   };
   const auto InitialReason = Reason;
   const auto LockRIP = FindStart();
-  std::unique_lock EntryCompileLock(EntryCompileLocks[(LockRIP ^ (LockRIP >> 10) ^ (LockRIP >> 20)) % EntryCompileLocks.size()], std::try_to_lock);
+  std::unique_lock EntryCompileLock(EntryCompileLocks[(LockRIP ^ (LockRIP >> 10) ^ (LockRIP >> 20)) % EntryCompileLocks.size()].Lock,
+                                    std::try_to_lock);
   const bool WasContended = !EntryCompileLock.owns_lock();
-
-  // Is the code in the cache?
-  // The backends only check L1 and L2, not L3
-  if (auto HostCode = Find()) {
-    return HostCode;
-  }
 
   if (WasContended) {
     EntryCompileLock.lock();
-    if (auto HostCode = Find()) {
-      return HostCode;
-    }
+  }
+  // Re-check L3 under EntryCompileLock in case another thread finished compiling GuestRIP
+  // between our lock-free check and acquiring EntryCompileLock.
+  if (auto HostCode = Find()) {
+    return HostCode;
   }
 
   // Blocks are carried over for every thread at once (see CarrySurvivingBlocks), so whichever thread compiles next counts them.
@@ -1787,8 +1807,12 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
       }
     }
   }
+  uint8_t* WantedCodePtr = (WantedRIP == GuestRIP) ? CodePtr : nullptr;
   if (!Counted) {
     for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+      if (GuestAddr == WantedRIP) {
+        WantedCodePtr = HostAddr;
+      }
       Thread->LookupCache->CacheBlockMappingNoLock(GuestAddr, CodePages, reinterpret_cast<uintptr_t>(HostAddr), true);
     }
   }
@@ -1798,7 +1822,7 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     Thread->CPUBackend->ClearRelocations();
   }
   if (WantedRIP != GuestRIP) {
-    CodePtr = CompiledCode.EntryPoints.at(WantedRIP);
+    CodePtr = WantedCodePtr ? WantedCodePtr : CompiledCode.EntryPoints.at(WantedRIP);
   }
   Thread->CPUBackend->Recycle(std::move(CompiledCode));
 
@@ -1913,18 +1937,15 @@ uintptr_t ContextImpl::CacheArm64ECNativeTrampolineWithOffsets(FEXCore::Core::Cp
     Thread->CPUBackend->LeaveRetiredCodeBuffer(&CacheCleanup);
     Thread->LookupCache->RetargetCarriedCode(&CacheCleanup);
 
-    std::unique_lock EntryCompileLock(
-      EntryCompileLocks[(NativeECAddr ^ (NativeECAddr >> 10) ^ (NativeECAddr >> 20)) % EntryCompileLocks.size()], std::try_to_lock);
-
     if (auto Existing = Thread->LookupCache->FindBlock(Thread, NativeECAddr)) {
       return Existing;
     }
 
-    if (!EntryCompileLock.owns_lock()) {
-      EntryCompileLock.lock();
-      if (auto Existing = Thread->LookupCache->FindBlock(Thread, NativeECAddr)) {
-        return Existing;
-      }
+    std::unique_lock EntryCompileLock(
+      EntryCompileLocks[(NativeECAddr ^ (NativeECAddr >> 10) ^ (NativeECAddr >> 20)) % EntryCompileLocks.size()].Lock);
+
+    if (auto Existing = Thread->LookupCache->FindBlock(Thread, NativeECAddr)) {
+      return Existing;
     }
 
     const auto Target = SyscallHandler->ResolveArm64ECIndirectTarget(Thread, NativeECAddr);
@@ -2591,10 +2612,12 @@ bool ContextImpl::TryInvalidateObsoleteBlockLocked(FEXCore::Core::InternalThread
     for (const auto& Weak : CodeBufferList) {
       if (auto Strong = Weak.lock()) {
         auto ReadLk = Strong->LookupCache->AcquireReadLock();
-        if (Strong->LookupCache->IsBlockPresent(EntryRIP, FailingRIP, HostBlockBegin, ReadLk)) {
+        const bool IsThreadShared = Strong->LookupCache.get() == ThreadShared;
+        // ThreadShared was already checked above (or by the caller when SkipThreadSharedCheck is true).
+        if (!IsThreadShared && Strong->LookupCache->IsBlockPresent(EntryRIP, FailingRIP, HostBlockBegin, ReadLk)) {
           return false;
         }
-        if (Strong->LookupCache.get() == ThreadShared) {
+        if (IsThreadShared) {
           if (const auto* Entry = Strong->LookupCache->FindBlock(EntryRIP, ReadLk)) {
             LiveEntryHostCode = Entry->HostCode;
           }

@@ -30,6 +30,7 @@ set(TESTS
   CompactedEFLAGS
   CompatTool
   ConstPropAndDeadStoreOpt
+  ContextWinRuntimeOpt
   ConversionRoundingOpt
   CoreCodeCacheOpt
   CryptoEncryptionArm64Opt
@@ -233,6 +234,7 @@ target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/
 target_include_directories(CompactedEFLAGS PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/")
 target_include_directories(ConstPropAndDeadStoreOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(ContextWinRuntimeOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/" "${CMAKE_SOURCE_DIR}/Source/")
 target_include_directories(ConversionRoundingOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CoreCodeCacheOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CryptoEncryptionArm64Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")

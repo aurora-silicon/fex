@@ -288,15 +288,6 @@ bool IsDispatcherAddress(uint64_t Address) {
   return Address >= Config.DispatcherBegin && Address < Config.DispatcherEnd;
 }
 
-bool IsAddressInJit(uint64_t Address) {
-  if (IsDispatcherAddress(Address)) {
-    return true;
-  }
-
-  auto Thread = GetTLS().ThreadState();
-  return Thread->CTX->IsAddressInCodeBuffer(Thread, Address);
-}
-
 void HandleImageMap(uint64_t Address, bool MainImage = false) {
   fextl::string ModulePath = FEX::Windows::GetSectionFilePath(Address);
   fextl::string ModuleName = fextl::string {FEX::Windows::BaseName(ModulePath)};
@@ -383,56 +374,60 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (StatusWord >> 11) & 0b111;
   State.AbridgedFTW = XSave->TagWord;
 
-  // If any of the debug register state changed then we need to invalidate.
-  const bool Dr0Changed = (Context->Dr0 != State.Dr[0]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 16) | (0b11 << 0)));
-  const bool Dr1Changed = (Context->Dr1 != State.Dr[1]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 20) | (0b11 << 2)));
-  const bool Dr2Changed = (Context->Dr2 != State.Dr[2]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 24) | (0b11 << 4)));
-  const bool Dr3Changed = (Context->Dr3 != State.Dr[3]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 28) | (0b11 << 6)));
+  // If any debug register state changed, invalidate instruction breakpoints and update state.
+  // Fast-path: collapse all 6 comparisons into one OR-chain (common case on every syscall: all zero/unchanged).
+  const uint64_t Dr7Diff = static_cast<uint64_t>(Context->Dr7) ^ State.Dr7;
+  const uint64_t DrDiff = (static_cast<uint64_t>(Context->Dr0) ^ State.Dr[0]) | (static_cast<uint64_t>(Context->Dr1) ^ State.Dr[1]) |
+                          (static_cast<uint64_t>(Context->Dr2) ^ State.Dr[2]) | (static_cast<uint64_t>(Context->Dr3) ^ State.Dr[3]) |
+                          (static_cast<uint64_t>(Context->Dr6) ^ State.Dr6) | Dr7Diff;
+  if (DrDiff != 0) [[unlikely]] {
+    const bool Dr0Changed = (Context->Dr0 != State.Dr[0]) || (Dr7Diff & ((0b1111ULL << 16) | (0b11ULL << 0)));
+    const bool Dr1Changed = (Context->Dr1 != State.Dr[1]) || (Dr7Diff & ((0b1111ULL << 20) | (0b11ULL << 2)));
+    const bool Dr2Changed = (Context->Dr2 != State.Dr[2]) || (Dr7Diff & ((0b1111ULL << 24) | (0b11ULL << 4)));
+    const bool Dr3Changed = (Context->Dr3 != State.Dr[3]) || (Dr7Diff & ((0b1111ULL << 28) | (0b11ULL << 6)));
 
-  if (Dr0Changed || Dr1Changed || Dr2Changed || Dr3Changed) {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    // Need to clear both context and state addresses if changed.
-    // Only if the BP type was instruction class.
-    if (Dr0Changed) {
-      if (Context->Dr0 && ((Context->Dr7 >> 16) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr0, 8, false);
+    if (Dr0Changed || Dr1Changed || Dr2Changed || Dr3Changed) {
+      std::scoped_lock Lock(ThreadCreationMutex);
+      // Need to clear both context and state addresses if changed.
+      // Only if the BP type was instruction class.
+      if (Dr0Changed) {
+        if (Context->Dr0 && ((Context->Dr7 >> 16) & 0b11) == 0) {
+          InvalidationTracker->InvalidateAlignedInterval(Context->Dr0, 8, false);
+        }
+
+        if (State.Dr[0] && ((State.Dr7 >> 16) & 0b11) == 0) {
+          InvalidationTracker->InvalidateAlignedInterval(State.Dr[0], 8, false);
+        }
       }
+      if (Dr1Changed) {
+        if (Context->Dr1 && ((Context->Dr7 >> 20) & 0b11) == 0) {
+          InvalidationTracker->InvalidateAlignedInterval(Context->Dr1, 8, false);
+        }
 
-      if (State.Dr[0] && ((State.Dr7 >> 16) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[0], 8, false);
+        if (State.Dr[1] && ((State.Dr7 >> 20) & 0b11) == 0) {
+          InvalidationTracker->InvalidateAlignedInterval(State.Dr[1], 8, false);
+        }
+      }
+      if (Dr2Changed) {
+        if (Context->Dr2 && ((Context->Dr7 >> 24) & 0b11) == 0) {
+          InvalidationTracker->InvalidateAlignedInterval(Context->Dr2, 8, false);
+        }
+
+        if (State.Dr[2] && ((State.Dr7 >> 24) & 0b11) == 0) {
+          InvalidationTracker->InvalidateAlignedInterval(State.Dr[2], 8, false);
+        }
+      }
+      if (Dr3Changed) {
+        if (Context->Dr3 && ((Context->Dr7 >> 28) & 0b11) == 0) {
+          InvalidationTracker->InvalidateAlignedInterval(Context->Dr3, 8, false);
+        }
+
+        if (State.Dr[3] && ((State.Dr7 >> 28) & 0b11) == 0) {
+          InvalidationTracker->InvalidateAlignedInterval(State.Dr[3], 8, false);
+        }
       }
     }
-    if (Dr1Changed) {
-      if (Context->Dr1 && ((Context->Dr7 >> 20) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr1, 8, false);
-      }
 
-      if (State.Dr[1] && ((State.Dr7 >> 20) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[1], 8, false);
-      }
-    }
-    if (Dr2Changed) {
-      if (Context->Dr2 && ((Context->Dr7 >> 24) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr2, 8, false);
-      }
-
-      if (State.Dr[2] && ((State.Dr7 >> 24) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[2], 8, false);
-      }
-    }
-    if (Dr3Changed) {
-      if (Context->Dr3 && ((Context->Dr7 >> 28) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(Context->Dr3, 8, false);
-      }
-
-      if (State.Dr[3] && ((State.Dr7 >> 28) & 0b11) == 0) {
-        InvalidationTracker->InvalidateAlignedInterval(State.Dr[3], 8, false);
-      }
-    }
-  }
-
-  // Update debug registers only when modified (common case: all zero).
-  if (Dr0Changed || Dr1Changed || Dr2Changed || Dr3Changed || Context->Dr6 != State.Dr6 || Context->Dr7 != State.Dr7) [[unlikely]] {
     State.Dr[0] = Context->Dr0;
     State.Dr[1] = Context->Dr1;
     State.Dr[2] = Context->Dr2;
@@ -442,8 +437,7 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   }
 }
 
-void StoreWowContextFromState(WOW64_CONTEXT* Context) {
-  auto Thread = GetTLS().ThreadState();
+void StoreWowContextFromState(FEXCore::Core::InternalThreadState* Thread, WOW64_CONTEXT* Context) {
   auto& State = Thread->CurrentFrame->State;
 
   // General register state
@@ -498,13 +492,12 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
   Context->Dr7 = State.Dr7;
 }
 
-void FlushThreadStateContext() {
-  StoreWowContextFromState(GetWow64Context());
+void FlushThreadStateContext(FEXCore::Core::InternalThreadState* Thread) {
+  StoreWowContextFromState(Thread, GetWow64Context(Thread));
 }
 
-void ReconstructThreadState(CONTEXT* Context) {
+void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, CONTEXT* Context) {
   const auto& Config = SignalDelegator->GetConfig();
-  auto* Thread = GetTLS().ThreadState();
   auto& State = Thread->CurrentFrame->State;
 
   State.rip = CTX->RestoreRIPFromHostPC(Thread, Context->Pc);
@@ -526,25 +519,24 @@ void ReconstructThreadState(CONTEXT* Context) {
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 }
 
-WOW64_CONTEXT* ReconstructWowContext(CONTEXT* Context) {
-  if (!IsDispatcherAddress(Context->Pc)) {
-    ReconstructThreadState(Context);
+WOW64_CONTEXT* ReconstructWowContext(FEXCore::Core::InternalThreadState* Thread, CONTEXT* Context, bool IsDispatcher) {
+  if (!IsDispatcher) {
+    ReconstructThreadState(Thread, Context);
   }
 
-  WOW64_CONTEXT* WowContext = GetWow64Context();
+  WOW64_CONTEXT* WowContext = GetWow64Context(Thread);
   auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(WowContext->ExtendedRegisters);
   XSave->ControlWord = 0x27f;
   XSave->MxCsr = 0x1f80;
 
-  StoreWowContextFromState(WowContext);
+  StoreWowContextFromState(Thread, WowContext);
   return WowContext;
 }
 
 static std::optional<FEX::Windows::TSOHandlerConfig> HandlerConfig;
 
-bool HandleUnalignedAccess(CONTEXT* Context) {
-  auto Thread = GetTLS().ThreadState();
-  if (!Thread->CTX->IsAddressInCodeBuffer(Thread, Context->Pc)) {
+bool HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, CONTEXT* Context, bool IsInCodeBuffer) {
+  if (!IsInCodeBuffer) {
     return false;
   }
 
@@ -573,15 +565,15 @@ void UnlockJITContext() {
   }
 }
 
-bool HandleSuspendInterrupt(CONTEXT* Context) {
+bool HandleSuspendInterrupt(FEXCore::Core::InternalThreadState* Thread, CONTEXT* Context) {
   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
   if (*reinterpret_cast<uint32_t*>(Context->Pc) != SuspendTrapMagic) {
     return false;
   }
 
   // Since interrupts only happen at the start of blocks, the reconstructed state should be entirely accurate
-  ReconstructThreadState(Context);
-  FlushThreadStateContext();
+  ReconstructThreadState(Thread, Context);
+  FlushThreadStateContext(Thread);
 
   // Yield to the suspender
   UnlockJITContext();
@@ -690,7 +682,7 @@ bool TryDirectDispatchWow64GuestException(FEXCore::Core::InternalThreadState* Th
   auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(WowContext->ExtendedRegisters);
   XSave->ControlWord = 0x27f;
   XSave->MxCsr = 0x1f80;
-  StoreWowContextFromState(WowContext);
+  StoreWowContextFromState(Thread, WowContext);
 
   EXCEPTION_RECORD Record {};
   switch (Fault.Signal) {
@@ -757,6 +749,7 @@ public:
   WowSyscallHandler() = default;
 
   static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
+    auto* Thread = Frame->Thread;
     const uint64_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
     uint64_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
     uint64_t ReturnRAX = 0;
@@ -771,7 +764,7 @@ public:
       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP + sizeof(StackLayout);
       Frame->State.rip = ReturnRIP;
 
-      Context::FlushThreadStateContext();
+      Context::FlushThreadStateContext(Thread);
       Context::UnlockJITContext();
       ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
       Context::LockJITContext();
@@ -782,7 +775,7 @@ public:
       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
       Frame->State.rip = ReturnRIP;
 
-      Context::FlushThreadStateContext();
+      Context::FlushThreadStateContext(Thread);
       Context::UnlockJITContext();
       Wow64ProcessPendingCrossProcessItems();
       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
@@ -1155,6 +1148,15 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     return true;
   }
 
+  const bool IsDispatcher = IsDispatcherAddress(Context->Pc);
+  std::optional<bool> CachedIsCodeBuffer;
+  const auto GetIsCodeBuffer = [&]() -> bool {
+    if (!CachedIsCodeBuffer) {
+      CachedIsCodeBuffer = Thread && CTX->IsAddressInCodeBuffer(Thread, Context->Pc);
+    }
+    return *CachedIsCodeBuffer;
+  };
+
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
 
@@ -1171,9 +1173,9 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
           FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
           const uint64_t SMCPageSize = InvalidationTracker->GetHostPageSize();
           const uint64_t FaultBase = FaultAddress & ~(SMCPageSize - 1ULL);
-          if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread, Context->Pc) &&
+          if (GetIsCodeBuffer() && !CTX->IsCurrentBlockSingleInst(Thread, Context->Pc) &&
               CTX->IsAddressInCurrentBlock(Thread, Context->Pc, FaultBase, SMCPageSize)) {
-            Context::ReconstructThreadState(Context);
+            Context::ReconstructThreadState(Thread, Context);
             LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                               Thread->CurrentFrame->State.rip, FaultAddress);
 
@@ -1188,7 +1190,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
         }
       }
 
-      if (IsDispatcherAddress(Context->Pc)) {
+      if (IsDispatcher) {
         std::scoped_lock Lock(ThreadCreationMutex);
         if (InvalidationTracker->HandleStaleExecuteFault(Thread->CurrentFrame)) {
           LogMan::Msg::DFmt("Dropped an outdated NoExec block: rip: {:X}", Thread->CurrentFrame->State.rip);
@@ -1207,18 +1209,18 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     NtTerminateProcess(NtCurrentProcess(), 0x42);
   }
 
-  if (!Thread || !IsAddressInJit(Context->Pc)) {
+  if (!Thread || (!IsDispatcher && !GetIsCodeBuffer())) {
     return false;
   }
 
-  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && Context::HandleSuspendInterrupt(Context)) {
+  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && Context::HandleSuspendInterrupt(Thread, Context)) {
     LogMan::Msg::DFmt("Resumed from suspend");
     return true;
   }
 
   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-    if (Context::HandleUnalignedAccess(Context)) {
+    if (Context::HandleUnalignedAccess(Thread, Context, !IsDispatcher && GetIsCodeBuffer())) {
       LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", Context->Pc);
       return true;
     }
@@ -1226,7 +1228,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
 
   LogMan::Msg::DFmt("Reconstructing context");
 
-  WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Context);
+  WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Thread, Context, IsDispatcher);
   LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
 
   auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
