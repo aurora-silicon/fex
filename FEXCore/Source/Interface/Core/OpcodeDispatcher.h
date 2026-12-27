@@ -782,8 +782,9 @@ public:
   void VADDSUBPOp(OpcodeArgs, IR::OpSize ElementSize);
 
   void ClearRegCacheDefReferences(Ref Node);
-  Ref EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int DestXMM, bool IsVEX);
+  Ref EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int DestXMM, bool IsVEX, int SrcXMM = -1);
   Ref EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int DestXMM);
+  Ref EmitPCLMUL128(Ref Src1, Ref Src2, uint8_t Selector, int32_t Src1Index, int32_t Src2Index);
 
   void VAESDecOp(OpcodeArgs);
   void VAESDecLastOp(OpcodeArgs);
@@ -1110,7 +1111,7 @@ public:
     return Pair;
   }
 
-  Ref UnwrapSHADataShuffle(Ref Src) {
+  Ref UnwrapSHADataShuffle(Ref Src, int DefXMM = -1) {
     if (!Src) {
       return nullptr;
     }
@@ -1124,6 +1125,68 @@ public:
           Ref Inner = UnwrapNode(TblOp->VectorTable);
           if (GetOpHeader(WrapNode(Inner))->Op != OP_LOADREGISTER) {
             return Inner;
+          }
+        }
+      }
+    } else if (Hdr->Op == OP_VEXTR && Hdr->Size == OpSize::i128Bit) {
+      const auto* ExtrOp = Hdr->C<IR::IROp_VExtr>();
+      if (ExtrOp->VectorLower == ExtrOp->VectorUpper && ExtrOp->Index * IR::OpSizeToSize(Hdr->ElementSize) == 8) {
+        const auto* RevHdr = GetOpHeader(ExtrOp->VectorLower);
+        if (RevHdr->Op == OP_VREV64 && RevHdr->Size == OpSize::i128Bit && RevHdr->ElementSize == OpSize::i32Bit) {
+          Ref Inner = UnwrapNode(RevHdr->Args[0]);
+          const auto* InnerHdr = GetOpHeader(WrapNode(Inner));
+          if (InnerHdr->Op != OP_LOADREGISTER) {
+            return Inner;
+          }
+          if (DefXMM >= 0 && DefXMM < 16 && RegCache.LastDef[FPR0Index + DefXMM] == Src &&
+              InnerHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
+            const uint32_t OrigXMM = InnerHdr->C<IR::IROp_LoadRegister>()->Reg;
+            if (OrigXMM < 16) {
+              if (static_cast<int>(OrigXMM) != DefXMM) {
+                if (!RegCache.LastDef[FPR0Index + OrigXMM] ||
+                    RegCache.LastDefIndex[FPR0Index + OrigXMM] < RegCache.LastDefIndex[FPR0Index + DefXMM]) {
+                  return LoadXMMRegister(OrigXMM);
+                }
+              } else if (GetGuestVectorLength() == OpSize::i128Bit) {
+                if (Ref Prev = RegCache.PrevDef[FPR0Index + DefXMM]) {
+                  const auto* PrevHdr = GetOpHeader(WrapNode(Prev));
+                  if (PrevHdr->Op != OP_LOADREGISTER && PrevHdr->Size == OpSize::i128Bit) {
+                    return Prev;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if (Hdr->Op == OP_VREV64 && Hdr->Size == OpSize::i128Bit && Hdr->ElementSize == OpSize::i32Bit) {
+      const auto* ExtrHdr = GetOpHeader(Hdr->Args[0]);
+      if (ExtrHdr->Op == OP_VEXTR && ExtrHdr->Size == OpSize::i128Bit) {
+        const auto* ExtrOp = ExtrHdr->C<IR::IROp_VExtr>();
+        if (ExtrOp->VectorLower == ExtrOp->VectorUpper && ExtrOp->Index * IR::OpSizeToSize(ExtrHdr->ElementSize) == 8) {
+          Ref Inner = UnwrapNode(ExtrOp->VectorLower);
+          const auto* InnerHdr = GetOpHeader(WrapNode(Inner));
+          if (InnerHdr->Op != OP_LOADREGISTER) {
+            return Inner;
+          }
+          if (DefXMM >= 0 && DefXMM < 16 && RegCache.LastDef[FPR0Index + DefXMM] == Src &&
+              InnerHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
+            const uint32_t OrigXMM = InnerHdr->C<IR::IROp_LoadRegister>()->Reg;
+            if (OrigXMM < 16) {
+              if (static_cast<int>(OrigXMM) != DefXMM) {
+                if (!RegCache.LastDef[FPR0Index + OrigXMM] ||
+                    RegCache.LastDefIndex[FPR0Index + OrigXMM] < RegCache.LastDefIndex[FPR0Index + DefXMM]) {
+                  return LoadXMMRegister(OrigXMM);
+                }
+              } else if (GetGuestVectorLength() == OpSize::i128Bit) {
+                if (Ref Prev = RegCache.PrevDef[FPR0Index + DefXMM]) {
+                  const auto* PrevHdr = GetOpHeader(WrapNode(Prev));
+                  if (PrevHdr->Op != OP_LOADREGISTER && PrevHdr->Size == OpSize::i128Bit) {
+                    return Prev;
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -2941,6 +3004,7 @@ private:
       const auto* Sel = Header->C<IR::IROp_Select>();
       return Depth < 4 && IsValueUpper32Zero(UnwrapNode(Sel->TrueVal), Depth + 1) && IsValueUpper32Zero(UnwrapNode(Sel->FalseVal), Depth + 1);
     }
+    case OP_CRC32:
     case OP_POPCOUNT:
     case OP_FINDLSB:
     case OP_FINDMSB:
@@ -3319,6 +3383,10 @@ private:
     BlendMask8,
     BlendMask32,
     BlendMask64,
+    // Swapped 64-bit halves (ext #8) reused across PCLMULQDQ/VPCLMULQDQ 0x01/0x10 selectors.
+    Swap64,
+    // Reversed 32-bit lanes (SHADataShuffle / pshufd 0x1b) reused across SHA-1 message schedule ops.
+    SHADataShuffle,
     Count,
   };
 
