@@ -73,6 +73,9 @@ public:
   const_reverse_iterator rend() const {
     return Values.rend();
   }
+  const uint64_t* data() const {
+    return Values.data();
+  }
 
   std::pair<iterator, bool> insert(uint64_t Value) {
     if (Values.empty() || Value > Values.back()) {
@@ -157,10 +160,64 @@ public:
   }
 
   void MergeFrom(const FlatOrderedSet& Source) {
-    // Iterate descending so newly discovered targets below the current minimum
-    // append in O(1) via push_back().
-    for (auto It = Source.rbegin(); It != Source.rend(); ++It) {
-      insert(*It);
+    const size_t SrcSize = Source.size();
+    if (SrcSize == 0) {
+      return;
+    }
+    if (Values.empty()) {
+      Values.assign(Source.rbegin(), Source.rend());
+      return;
+    }
+    if (SrcSize <= 2) {
+      // Iterate descending so newly discovered targets below the current minimum
+      // append in O(1) via push_back().
+      for (auto It = Source.rbegin(); It != Source.rend(); ++It) {
+        insert(*It);
+      }
+      return;
+    }
+
+    // O(N + M) descending two-pointer merge without repeated vector::insert shifts.
+    const uint64_t* const SrcData = Source.data();
+    const size_t OldSize = Values.size();
+    const size_t MaxOut = OldSize + SrcSize;
+    auto MergeInto = [&](uint64_t* Out) -> size_t {
+      size_t i = 0;
+      size_t j = SrcSize;
+      size_t OutSize = 0;
+      while (i < OldSize && j > 0) {
+        const uint64_t A = Values[i];
+        const uint64_t B = SrcData[j - 1];
+        if (A > B) {
+          Out[OutSize++] = A;
+          ++i;
+        } else if (B > A) {
+          Out[OutSize++] = B;
+          --j;
+        } else {
+          Out[OutSize++] = A;
+          ++i;
+          --j;
+        }
+      }
+      while (i < OldSize) {
+        Out[OutSize++] = Values[i++];
+      }
+      while (j > 0) {
+        Out[OutSize++] = SrcData[--j];
+      }
+      return OutSize;
+    };
+
+    if (MaxOut <= 128) {
+      std::array<uint64_t, 128> Scratch;
+      const size_t OutSize = MergeInto(Scratch.data());
+      Values.assign(Scratch.begin(), Scratch.begin() + OutSize);
+    } else {
+      fextl::vector<uint64_t> Scratch(MaxOut);
+      const size_t OutSize = MergeInto(Scratch.data());
+      Scratch.resize(OutSize);
+      Values.swap(Scratch);
     }
   }
 
@@ -278,6 +335,7 @@ public:
     bool UsesRSP {};
     bool NeedsReturnAddrCheck {};
     bool IsDiskCacheWindowed {};
+    bool HasLoopOrNestedCall {};
   };
 
   struct SwitchJumpTable final {
@@ -304,7 +362,7 @@ public:
     bool HasLiveSMCCandidate {};
     bool UsedLiveSMC {};
     fextl::vector<DecodedBlocks> Blocks;
-    fextl::set<uint64_t> EntryPoints;
+    FlatOrderedSet EntryPoints;
     FlatOrderedSet CodePages; // Start addresses of all pages touching the block
     fextl::robin_map<uint64_t, InlinedLeafCall> InlinedLeaves;
     fextl::vector<FEXCore::X86Tables::DecodedInst> InlinedLeafInstructions;
@@ -546,6 +604,7 @@ private:
   FlatDescendingSet BlocksToDecode;
   FlatOrderedSet VisitedBlocks;
   FlatOrderedSet SwitchCaseTargets;
+  FlatOrderedSet FailedInlineLeafTargets;
   struct SwitchLocalBase final {
     uint64_t TableBaseDefPC {};
     uint64_t TableBaseVal {};

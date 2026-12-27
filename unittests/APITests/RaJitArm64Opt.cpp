@@ -661,11 +661,13 @@ TEST_CASE("RA KillMove 32-bit BFE elision and aliasing/tied coalescing", "[RaJit
     auto A32_2 = E._Bfe(OpSize::i64Bit, 32, 0, A);
     auto Sm = E._SMull(A32_2, B);
 
+    // Emit raw OP_BFE/OP_SBFE via IREmitterBase so emission-time Bfe-of-Bfe folding does not
+    // bypass the 32-bit BFE consumers before RAHarness::RunRA tests KillMove elision.
     auto A32_3 = E._Bfe(OpSize::i64Bit, 32, 0, A);
-    auto BfeSub = E._Bfe(OpSize::i32Bit, 12, 4, A32_3);
+    auto BfeSub = E.IREmitterBase::_Bfe(OpSize::i32Bit, 12, 4, A32_3);
 
     auto A32_4 = E._Bfe(OpSize::i64Bit, 32, 0, A);
-    auto SbfeSub = E._Sbfe(OpSize::i32Bit, 12, 4, A32_4);
+    auto SbfeSub = E.IREmitterBase::_Sbfe(OpSize::i32Bit, 12, 4, A32_4);
 
     auto A32_5 = E._Bfe(OpSize::i64Bit, 32, 0, A);
     auto Msb = E._FindMSB(OpSize::i32Bit, A32_5);

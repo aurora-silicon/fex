@@ -17,7 +17,7 @@
   "Instructions": {
     "Block1": {
       "x86InstructionCount": 911,
-      "ExpectedInstructionCount": 1522,
+      "ExpectedInstructionCount": 1520,
       "x86Insts": [
         "sub esp,0x118",
         "fld dword [ecx + 0x1084]",
@@ -1397,8 +1397,6 @@
         "str s9, [x8]",
         "fcvt d8, s8",
         "fsub d2, d8, d2",
-        "mov w20, #0xc000",
-        "movk w20, #0xb3, lsl #16",
         "ldr s8, [x20, #520]",
         "fcvt d8, s8",
         "fmul d2, d2, d8",
@@ -1627,6 +1625,8 @@
         "ldr s9, [x7, #4228]",
         "fcvt d9, s9",
         "fsub d2, d2, d9",
+        "mov w20, #0xc000",
+        "movk w20, #0xb3, lsl #16",
         "ldr s9, [x20, #400]",
         "fcvt d9, s9",
         "fmul d2, d2, d9",
@@ -1843,8 +1843,6 @@
         "ldr s9, [x8, #60]",
         "fcvt d9, s9",
         "fsub d2, d2, d9",
-        "mov w20, #0xc000",
-        "movk w20, #0xb3, lsl #16",
         "ldr s9, [x20, #464]",
         "fcvt d9, s9",
         "fmul d2, d2, d9",

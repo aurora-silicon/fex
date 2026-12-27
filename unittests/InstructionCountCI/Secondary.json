@@ -1593,12 +1593,10 @@
       ]
     },
     "shld ax, bx, 31": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 6,
       "Comment": "0x0f 0xac",
       "ExpectedArm64ASM": [
-        "uxth w20, w6",
-        "lsr w20, w20, #17",
-        "orr x26, x20, x4, lsl #31",
+        "lsl x26, x4, #31",
         "cmn wzr, w26, lsl #16",
         "bfxil x4, x26, #0, #16",
         "mrs x20, nzcv",
@@ -2019,8 +2017,8 @@
         "mov w27, #0x0",
         "lsl w0, w4, #24",
         "cmp w0, w4, lsl #24",
-        "sub w26, w4, w4",
-        "bfxil x4, x6, #0, #8"
+        "bfxil x4, x6, #0, #8",
+        "mov x26, x27"
       ]
     },
     "cmpxchg [rcx], bl": {
@@ -2043,8 +2041,8 @@
         "mov w27, #0x0",
         "lsl w0, w4, #16",
         "cmp w0, w4, lsl #16",
-        "sub w26, w4, w4",
-        "bfxil x4, x6, #0, #16"
+        "bfxil x4, x6, #0, #16",
+        "mov x26, x27"
       ]
     },
     "cmpxchg [rcx], bx": {

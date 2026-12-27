@@ -14,7 +14,7 @@
   "Instructions": {
     "Block1": {
       "x86InstructionCount": 911,
-      "ExpectedInstructionCount": 3862,
+      "ExpectedInstructionCount": 3860,
       "x86Insts": [
         "sub esp,0x118",
         "fld dword [ecx + 0x1084]",
@@ -2119,8 +2119,6 @@
         "ldr x0, [x28, #1848]",
         "blr x0",
         "mov v2.16b, v0.16b",
-        "mov w20, #0xc000",
-        "movk w20, #0xb3, lsl #16",
         "ldr s8, [x20, #520]",
         "fmov s0, s8",
         "ldr x0, [x28, #1448]",
@@ -2697,6 +2695,8 @@
         "ldr x0, [x28, #1848]",
         "blr x0",
         "mov v2.16b, v0.16b",
+        "mov w20, #0xc000",
+        "movk w20, #0xb3, lsl #16",
         "ldr s9, [x20, #400]",
         "fmov s0, s9",
         "ldr x0, [x28, #1448]",
@@ -3249,8 +3249,6 @@
         "ldr x0, [x28, #1848]",
         "blr x0",
         "mov v2.16b, v0.16b",
-        "mov w20, #0xc000",
-        "movk w20, #0xb3, lsl #16",
         "ldr s9, [x20, #464]",
         "fmov s0, s9",
         "ldr x0, [x28, #1448]",
