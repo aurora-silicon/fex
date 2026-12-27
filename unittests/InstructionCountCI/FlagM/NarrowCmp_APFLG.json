@@ -396,16 +396,14 @@
     },
     "APFLG cmp8 reg 0 (signed setl, PF/AF dead)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 3,
       "x86Insts": [
         "cmp cl, 0",
         "setl al",
         "test eax, eax"
       ],
       "ExpectedArm64ASM": [
-        "lsl w0, w7, #24",
-        "cmp w0, #0x0 (0)",
-        "cset x20, lt",
+        "ubfx x20, x7, #7, #1",
         "bfxil x4, x20, #0, #8",
         "cmp w4, #0x0 (0)"
       ]

@@ -2313,3 +2313,49 @@ TEST_CASE("RFCE - FoldScalarZeroInsert propagates LoadContext, VInsGPR, and VAnd
   }
   CHECK(SawVFAdd);
 }
+
+TEST_CASE("RFCE - single-bit SETNE requires dead host flags and preserves the mask width") {
+  for (bool APFLG : {false, true}) {
+    // One live bit at a time, in RFCE order (V, C, Z, N, P, A).
+    for (unsigned Live : {0U, 1U, 2U, 4U, 8U, 16U, 32U}) {
+      for (bool Mask : {false, true}) {
+        CAPTURE(APFLG, Live, Mask);
+        FEXCore::Utils::PooledAllocatorMalloc Allocator;
+        IREmitter IREmit(Allocator, false);
+        IREmit.ReownOrClaimBuffer();
+        auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 1, 0, 0);
+        auto Block = IREmit.CreateCodeNode();
+        IREmit.SetCurrentCodeBlock(Block);
+        Header.first->Blocks = IREmit.WrapNode(Block);
+
+        Ref Src = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+        IREmit._TestNZ(OpSize::i64Bit, Src, IREmit._InlineConstant(1ULL << 47));
+        Ref Sel =
+          IREmit._NZCVSelect(OpSize::i32Bit, CondClass::NEQ, IREmit._InlineConstant(Mask ? 0xFFFF'FFFFULL : 1), IREmit._InlineConstant(0));
+        Ref Store = IREmit._StoreRegister(Sel, OpSize::i32Bit);
+        Store->Reg = PhysicalRegister(RegClass::GPRFixed, 1).Raw;
+        IREmit._RmifNZCV(Src, 0, 0xF & ~Live);
+        IREmit._InvalidateFlags(
+          ((Live & 16) ? 0 : 1U << FEXCore::X86State::RFLAG_PF_RAW_LOC) | ((Live & 32) ? 0 : 1U << FEXCore::X86State::RFLAG_AF_RAW_LOC));
+        IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                             IREmit.Invalid());
+        CreateDeadFlagCalculationEliminination(APFLG)->Run(&IREmit);
+
+        // Bit 47 can be extracted with UBFX X. SBFX X would incorrectly set
+        // bits 63:32 of a 32-bit mask, so retain that select.
+        const bool SeparatePA = !APFLG && (Live == 16 || Live == 32);
+        const bool Fold = !Mask && (Live == 0 || SeparatePA);
+        auto IR = IREmit.ViewIR();
+        const auto* Value = IR.GetOp<IROp_Header>(IR.GetOp<IROp_StoreRegister>(Store)->Value);
+        if (Fold) {
+          REQUIRE(Value->Op == OP_BFE);
+          CHECK(Value->Size == OpSize::i64Bit);
+          CHECK(Value->C<IROp_Bfe>()->lsb == 47);
+          CHECK(Value->C<IROp_Bfe>()->Width == 1);
+        } else {
+          CHECK(Value->Op == OP_NZCVSELECT);
+        }
+      }
+    }
+  }
+}

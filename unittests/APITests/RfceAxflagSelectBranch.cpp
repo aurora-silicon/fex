@@ -414,6 +414,68 @@ const fextl::vector<uint8_t> kAddCarryDeadBothEdges = {0x01, 0xC8, 0x72, 0x08, 0
 const fextl::vector<uint8_t> kAddNoCarryDeadBoth = {0x01, 0xC8, 0x73, 0x08, 0xBB, 0x01, 0x00, 0x00, 0x00, 0x31,
                                                     0xD2, 0xC3, 0xBB, 0x02, 0x00, 0x00, 0x00, 0x31, 0xD2, 0xC3};
 
+// cmp edi, esi; setl al; test al, al; cmovne rdx, rcx; xor eax, eax; ret
+const fextl::vector<uint8_t> kSetLSelect = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x84, 0xC0, 0x48, 0x0F, 0x45, 0xD1, 0x31, 0xC0, 0xC3};
+// cmp edi, esi; setae al; cmp al, 1; cmovne edx, ecx; xor eax, eax; ret
+const fextl::vector<uint8_t> kSetAECompare = {0x39, 0xF7, 0x0F, 0x93, 0xC0, 0x3C, 0x01, 0x0F, 0x45, 0xD1, 0x31, 0xC0, 0xC3};
+// cmp edi, esi; setg al; test al, al; sete al; movzx eax, al; add ecx, eax; ret
+const fextl::vector<uint8_t> kSetGInvert = {0x39, 0xF7, 0x0F, 0x9F, 0xC0, 0x84, 0xC0, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0x01, 0xC1, 0xC3};
+// ucomiss xmm0, xmm1; seta al; test al, al; cmovne esi, edi; xor eax, eax; ret
+const fextl::vector<uint8_t> kSetAFloatSelect = {0x0F, 0x2E, 0xC1, 0x0F, 0x97, 0xC0, 0x84, 0xC0, 0x0F, 0x45, 0xF7, 0x31, 0xC0, 0xC3};
+// cmp edi, esi; setle al; movsx rax, al; add rcx, rax; ret
+const fextl::vector<uint8_t> kSetLESignExtend = {0x39, 0xF7, 0x0F, 0x9E, 0xC0, 0x48, 0x0F, 0xBE, 0xC0, 0x48, 0x01, 0xC1, 0xC3};
+// cmp edi, esi; setbe al; movzx eax, al; neg eax; add rcx, rax; ret
+const fextl::vector<uint8_t> kSetBEMask32 = {0x39, 0xF7, 0x0F, 0x96, 0xC0, 0x0F, 0xB6, 0xC0, 0xF7, 0xD8, 0x48, 0x01, 0xC1, 0xC3};
+// cmp edi, esi; setne al; movzx eax, al; neg rax; add rcx, rax; ret
+const fextl::vector<uint8_t> kSetNEMask64 = {0x39, 0xF7, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0, 0x48, 0xF7, 0xD8, 0x48, 0x01, 0xC1, 0xC3};
+// test dil, 32; setne al; movzx eax, al; add ecx, eax; ret
+const fextl::vector<uint8_t> kSetNEBit8 = {0x40, 0xF6, 0xC7, 0x20, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0, 0x01, 0xC1, 0xC3};
+// test di, 0x8000; setne al; movzx eax, al; neg eax; add ecx, eax; ret
+const fextl::vector<uint8_t> kSetNEBit16Mask = {0x66, 0xF7, 0xC7, 0x00, 0x80, 0x0F, 0x95, 0xC0,
+                                                0x0F, 0xB6, 0xC0, 0xF7, 0xD8, 0x01, 0xC1, 0xC3};
+// test edi, 0x400; setne al; movzx eax, al; neg eax; add ecx, eax; ret
+const fextl::vector<uint8_t> kSetNEBit32Mask = {0xF7, 0xC7, 0x00, 0x04, 0x00, 0x00, 0x0F, 0x95, 0xC0,
+                                                0x0F, 0xB6, 0xC0, 0xF7, 0xD8, 0x01, 0xC1, 0xC3};
+// test rdi, rdi; sets al; movsx rax, al; add rcx, rax; ret
+const fextl::vector<uint8_t> kSetSign64 = {0x48, 0x85, 0xFF, 0x0F, 0x98, 0xC0, 0x48, 0x0F, 0xBE, 0xC0, 0x48, 0x01, 0xC1, 0xC3};
+// cmp rdi, 0; setl al; movzx eax, al; neg rax; add rcx, rax; ret
+const fextl::vector<uint8_t> kSetSign64Mask = {0x48, 0x83, 0xFF, 0x00, 0x0F, 0x9C, 0xC0, 0x0F, 0xB6,
+                                               0xC0, 0x48, 0xF7, 0xD8, 0x48, 0x01, 0xC1, 0xC3};
+// test edi, 0x400; setne al; movzx eax, al; ret
+const fextl::vector<uint8_t> kSetNELiveTest = {0xF7, 0xC7, 0x00, 0x04, 0x00, 0x00, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3};
+// test edi, 0x401; setne al; movzx eax, al; add ecx, eax; ret
+const fextl::vector<uint8_t> kSetNEMultiBit = {0xF7, 0xC7, 0x01, 0x04, 0x00, 0x00, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0, 0x01, 0xC1, 0xC3};
+// test edi, 1024; setne al; sete bl; add ecx, eax; ret
+const fextl::vector<uint8_t> kSetNETwoUsers = {0xF7, 0xC7, 0x00, 0x04, 0x00, 0x00, 0x0F, 0x95, 0xC0, 0x0F, 0x94, 0xC3, 0x01, 0xC1, 0xC3};
+// cmp edi, esi; setl al; test al, al; cmovne edx, ecx; ret
+const fextl::vector<uint8_t> kSetLLiveRetest = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x84, 0xC0, 0x0F, 0x45, 0xD1, 0xC3};
+// cmp edi, esi; setl al; test eax, eax; cmovne edx, ecx; xor eax, eax; ret
+const fextl::vector<uint8_t> kSetLWideRetest = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x85, 0xC0, 0x0F, 0x45, 0xD1, 0x31, 0xC0, 0xC3};
+// cmp edi, esi; setl al; cmp al, 2; cmovne edx, ecx; xor eax, eax; ret
+const fextl::vector<uint8_t> kSetLCompareTwo = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x3C, 0x02, 0x0F, 0x45, 0xD1, 0x31, 0xC0, 0xC3};
+// cmp edi, esi; setl al; movzx eax, al; neg eax; ret
+const fextl::vector<uint8_t> kSetLLiveNeg = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xC0, 0xF7, 0xD8, 0xC3};
+// cmp edi, esi; setl al; movzx eax, ah; add ecx, eax; ret
+const fextl::vector<uint8_t> kSetLHighByte = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xC4, 0x01, 0xC1, 0xC3};
+// cmp edi, esi; setl al; movzx ebx, al; add ecx, ebx; ret
+const fextl::vector<uint8_t> kSetLOtherReg = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xD8, 0x01, 0xD9, 0xC3};
+// cmp edx, ecx; setb al; test al, al; cmovne esi, edi; add ecx, esi; ret
+const fextl::vector<uint8_t> kSetBKeepAL = {0x39, 0xCA, 0x0F, 0x92, 0xC0, 0x84, 0xC0, 0x0F, 0x45, 0xF7, 0x01, 0xF1, 0xC3};
+// cmp edi, esi; setl al; cmp al, 0; cmove edx, ecx; xor eax, eax; ret
+const fextl::vector<uint8_t> kSetLCmpZero = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x3C, 0x00, 0x0F, 0x44, 0xD1, 0x31, 0xC0, 0xC3};
+// cmp edi, esi; setl al; add edi, 1; adc esi, 2; test al, al; cmovne edx, ecx; xor eax, eax; ret
+const fextl::vector<uint8_t> kSetLIntervening = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x83, 0xC7, 0x01, 0x83, 0xD6,
+                                                 0x02, 0x84, 0xC0, 0x0F, 0x45, 0xD1, 0x31, 0xC0, 0xC3};
+// cmp edi, esi; setl al; mov al, bl; test al, al; cmovne edx, ecx; xor eax, eax; ret
+const fextl::vector<uint8_t> kSetLClobber = {0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x88, 0xD8, 0x84, 0xC0, 0x0F, 0x45, 0xD1, 0x31, 0xC0, 0xC3};
+// mov ebx, 3; .again: cmp edi, esi; setl al; test al, al; cmovne edx, ecx; jz .out; dec ebx; jnz .again; .out: ret
+const fextl::vector<uint8_t> kSetCCBackedge = {0xBB, 0x03, 0x00, 0x00, 0x00, 0x39, 0xF7, 0x0F, 0x9C, 0xC0, 0x84,
+                                               0xC0, 0x0F, 0x45, 0xD1, 0x74, 0x04, 0xFF, 0xCB, 0x75, 0xF0, 0xC3};
+// test edi, edi; sets al; movzx eax, al; neg rax; add rcx, rax; ret
+const fextl::vector<uint8_t> kSetSignLow32 = {0x85, 0xFF, 0x0F, 0x98, 0xC0, 0x0F, 0xB6, 0xC0, 0x48, 0xF7, 0xD8, 0x48, 0x01, 0xC1, 0xC3};
+// cmp edi, esi; setne al; cmp al, 1; cmove edx, ecx; ret
+const fextl::vector<uint8_t> kSetNELiveCmp = {0x39, 0xF7, 0x0F, 0x95, 0xC0, 0x3C, 0x01, 0x0F, 0x44, 0xD1, 0xC3};
+
 uint64_t SplitMix64(uint64_t& State) {
   uint64_t Z = (State += 0x9E37'79B9'7F4A'7C15ULL);
   Z = (Z ^ (Z >> 30)) * 0xBF58'476D'1CE4'E5B9ULL;
@@ -640,6 +702,41 @@ TEST_CASE("RFCE Goal 2 - Disassembly fuses Setcc -> Test/Cmp -> CondJump directl
   }
 }
 
+TEST_CASE("RFCE forwards SETcc through byte tests, extensions and masks") {
+  RequireDisassembly();
+  for (const auto& Cfg : kAllDisasmConfigs) {
+    INFO("Config=" << Cfg.Name);
+    JITEnv Env(Cfg, /*CaptureDisasm=*/true);
+    for (const auto* Code : {&kSetLSelect, &kSetAECompare, &kSetLCmpZero, &kSetAFloatSelect}) {
+      const auto Lines = Env.CompileBytes(*Code);
+      CHECK(CountContaining(Lines, "csel") == 1);
+      CHECK(CountContaining(Lines, "cset") == 0);
+      CHECK(CountContaining(Lines, "tst") == 0);
+    }
+    CHECK(CountContaining(Env.CompileBytes(kSetGInvert), "cset") == 1);
+    CHECK(CountContaining(Env.CompileBytes(kSetLESignExtend), "sxtb") == 0);
+    for (const auto* Code : {&kSetBEMask32, &kSetNEMask64}) {
+      const auto Lines = Env.CompileBytes(*Code);
+      CHECK(CountContaining(Lines, "csetm") == 1);
+      CHECK(CountContaining(Lines, "uxtb") == 0);
+    }
+    for (const auto* Code : {&kSetNEBit8, &kSetNEBit16Mask, &kSetNEBit32Mask, &kSetSign64, &kSetSign64Mask, &kSetSignLow32}) {
+      const auto Lines = Env.CompileBytes(*Code);
+      CHECK(CountContaining(Lines, "cset") == 0);
+      CHECK(CountContaining(Lines, "uxtb") == 0);
+    }
+
+    // Live flags, unknown high bits, intervening writes and additional
+    // consumers preclude forwarding the condition or removing the test.
+    for (const auto* Code : {&kSetNELiveTest, &kSetNEMultiBit, &kSetLLiveRetest, &kSetLWideRetest, &kSetLCompareTwo, &kSetLIntervening,
+                             &kSetNELiveCmp, &kSetCCBackedge}) {
+      CHECK(CountContaining(Env.CompileBytes(*Code), "cset") >= 1);
+    }
+    CHECK(CountContaining(Env.CompileBytes(kSetNETwoUsers), "cset") == 2);
+    CHECK(CountContaining(Env.CompileBytes(kSetLLiveNeg), "csetm") == 0);
+  }
+}
+
 TEST_CASE("RFCE Goal 3 - Disassembly eliminates CarryInvert when CF is dead on both branch edges") {
   RequireDisassembly();
 
@@ -713,7 +810,35 @@ TEST_CASE("RFCE Goals 1-3 - Exhaustive NaN/edge-case and 160-case randomized O0 
     {"FpSetPBranch", &kFpSetPBranch, false, false},
   }};
 
-  const std::array<SnippetCase, 15> IntAndMiscSnippets {{
+  const std::array<SnippetCase, 43> IntAndMiscSnippets {{
+    {"SetLSelect", &kSetLSelect, false, false},
+    {"SetAECompare", &kSetAECompare, false, false},
+    {"SetGInvert", &kSetGInvert, false, false, FLAG_ALL6},
+    {"SetAFloatSelect", &kSetAFloatSelect, false, false},
+    {"SetLESignExtend", &kSetLESignExtend, false, false, FLAG_ALL6},
+    {"SetBEMask32", &kSetBEMask32, false, false, FLAG_ALL6},
+    {"SetNEMask64", &kSetNEMask64, false, false, FLAG_ALL6},
+    {"SetNEBit8", &kSetNEBit8, false, false, FLAG_ALL6},
+    {"SetNEBit16Mask", &kSetNEBit16Mask, false, false, FLAG_ALL6},
+    {"SetNEBit32Mask", &kSetNEBit32Mask, false, false, FLAG_ALL6},
+    {"SetSign64", &kSetSign64, false, false, FLAG_ALL6},
+    {"SetSign64Mask", &kSetSign64Mask, false, false, FLAG_ALL6},
+    {"SetNELiveTest", &kSetNELiveTest, false, false},
+    {"SetNEMultiBit", &kSetNEMultiBit, false, false, FLAG_ALL6},
+    {"SetNETwoUsers", &kSetNETwoUsers, false, false, FLAG_ALL6},
+    {"SetLLiveRetest", &kSetLLiveRetest, false, false},
+    {"SetLWideRetest", &kSetLWideRetest, false, false},
+    {"SetLCompareTwo", &kSetLCompareTwo, false, false},
+    {"SetLLiveNeg", &kSetLLiveNeg, false, false, FLAG_ALL6},
+    {"SetLHighByte", &kSetLHighByte, false, false, FLAG_ALL6},
+    {"SetLOtherReg", &kSetLOtherReg, false, false, FLAG_ALL6},
+    {"SetBKeepAL", &kSetBKeepAL, false, false, FLAG_ALL6},
+    {"SetLCmpZero", &kSetLCmpZero, false, false},
+    {"SetLIntervening", &kSetLIntervening, false, false},
+    {"SetLClobber", &kSetLClobber, false, false},
+    {"SetCCBackedge", &kSetCCBackedge, false, false},
+    {"SetSignLow32", &kSetSignLow32, false, false, FLAG_ALL6},
+    {"SetNELiveCmp", &kSetNELiveCmp, false, false, FLAG_ALL6},
     {"FpSetEBranch", &kFpSetEBranch, false, false},
     {"IntSetLTestDeadAl", &kIntSetLTestDeadAl, false, false},
     {"IntSetLTestLiveAl", &kIntSetLTestLiveAl, false, false},
