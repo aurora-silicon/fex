@@ -656,6 +656,106 @@ TEST_CASE("LazyAFP + BlockLayout - integer SIMD loop emits zero FPCR, sibling FP
   }
 }
 
+TEST_CASE("LazyAFP - x87 widening before addss preserves the loop's AFP state") {
+  JitOptEnv Env(/*EnableAFP=*/true, /*EnableLazyAFP=*/true);
+
+  struct WideningCase {
+    const char* Name;
+    uint8_t Opcode;
+    uint64_t InputBits;
+  };
+  const std::array<WideningCase, 2> Cases {{
+    {"fld dword", 0xD9, std::bit_cast<uint32_t>(3.0f)},
+    {"fld qword", 0xDD, std::bit_cast<uint64_t>(3.0)},
+  }};
+
+  for (const auto& Case : Cases) {
+    CAPTURE(Case.Name);
+    const fextl::vector<uint8_t> Code {
+      0x85,        0xD2, 0x74, 0x0C,       // test edx, edx; jz done
+      Case.Opcode, 0x06,                   // loop: fld dword/qword [rsi]
+      0xDB,        0x3F,                   // fstp tbyte [rdi]
+      0xF3,        0x0F, 0x58, 0xC1,       // addss xmm0, xmm1
+      0xFF,        0xC9, 0x75, 0xF4, 0xC3, // dec ecx; jnz loop; done: ret
+    };
+    const auto Lines = Env.CompileDisasm(Code);
+#if defined(VIXL_DISASSEMBLER) && VIXL_DISASSEMBLER
+    const auto Guard = std::string("ldrb w0, ") + AFPActiveOffsetToken();
+    REQUIRE(CountContaining(Lines, Guard) == 1);
+    const auto GuardIdx = FindFirstContaining(Lines, Guard);
+    const auto ConvertIdx = FindFirstContaining(Lines, "blr x0");
+    REQUIRE((GuardIdx && ConvertIdx));
+    CHECK(*GuardIdx < *ConvertIdx);
+#else
+    (void)Lines;
+#endif
+    auto* Frame = Env.Thread->CurrentFrame;
+    auto* Src = Env.Mem + Env.PageSize;
+    auto* Dst = Src + 16;
+    std::memcpy(Src, &Case.InputBits, sizeof(Case.InputBits));
+    std::memset(Dst, 0, 10);
+    Frame->AFPActive = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_RCX] = 5;
+    Frame->State.gregs[FEXCore::X86State::REG_RDX] = 1;
+    Frame->State.gregs[FEXCore::X86State::REG_RSI] = reinterpret_cast<uintptr_t>(Src);
+    Frame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uintptr_t>(Dst);
+    Env.SetXMMU32(0, {0U, 0x11223344U, 0x55667788U, 0x99AABBCCU});
+    Env.SetXMMU32(1, {std::bit_cast<uint32_t>(1.0f), 0xDEADBEEFU, 0xCAFEBABEU, 0x01020304U});
+    Env.RunGuest(Code, /*Recompile=*/false);
+    const auto Out = Env.GetXMMU32(0);
+    CHECK(Out[0] == std::bit_cast<uint32_t>(5.0f));
+#if !defined(VIXL_SIMULATOR)
+    if (Env.RealHostSupportsAFP) {
+      CHECK(Out[1] == 0x11223344U);
+      CHECK(Out[2] == 0x55667788U);
+      CHECK(Out[3] == 0x99AABBCCU);
+    }
+#else
+    CHECK(Frame->AFPActive != 0);
+#endif
+    constexpr std::array<uint8_t, 10> Three {0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0x40};
+    CHECK(std::memcmp(Dst, Three.data(), Three.size()) == 0);
+  }
+
+  SECTION("x87 narrowing still disables AFP and keeps the guard inside the loop") {
+    const fextl::vector<uint8_t> Code {
+      0x85, 0xD2, 0x74, 0x0C,       // test edx, edx; jz done
+      0xDB, 0x2E,                   // loop: fld tbyte [rsi]
+      0xD9, 0x1F,                   // fstp dword [rdi]
+      0xF3, 0x0F, 0x58, 0xC1,       // addss xmm0, xmm1
+      0xFF, 0xC9, 0x75, 0xF4, 0xC3, // dec ecx; jnz loop; done: ret
+    };
+    const auto Lines = Env.CompileDisasm(Code);
+#if defined(VIXL_DISASSEMBLER) && VIXL_DISASSEMBLER
+    const auto Guard = std::string("ldrb w0, ") + AFPActiveOffsetToken();
+    const auto GuardIdx = FindFirstContaining(Lines, Guard);
+    const auto ConvertIdx = FindFirstContaining(Lines, "blr x0");
+    REQUIRE((GuardIdx && ConvertIdx));
+    CHECK(*ConvertIdx < *GuardIdx);
+#else
+    (void)Lines;
+#endif
+    auto* Frame = Env.Thread->CurrentFrame;
+    auto* Src = Env.Mem + Env.PageSize;
+    auto* Dst = Src + 16;
+    constexpr std::array<uint8_t, 10> Three {0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0x40};
+    std::memcpy(Src, Three.data(), Three.size());
+    std::memset(Dst, 0, 4);
+    Frame->AFPActive = 0;
+    Frame->State.gregs[FEXCore::X86State::REG_RCX] = 5;
+    Frame->State.gregs[FEXCore::X86State::REG_RDX] = 1;
+    Frame->State.gregs[FEXCore::X86State::REG_RSI] = reinterpret_cast<uintptr_t>(Src);
+    Frame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uintptr_t>(Dst);
+    Env.SetXMMU32(0, {});
+    Env.SetXMMU32(1, {std::bit_cast<uint32_t>(1.0f), 0, 0, 0});
+    Env.RunGuest(Code, /*Recompile=*/false);
+    CHECK(Env.GetXMMU32(0)[0] == std::bit_cast<uint32_t>(5.0f));
+    float OutFloat {};
+    std::memcpy(&OutFloat, Dst, sizeof(OutFloat));
+    CHECK(OutFloat == 3.0f);
+  }
+}
+
 TEST_CASE("BlockLayout - innermost loop contiguity, tiny SwitchJump fallthrough, and cold-chain fallthrough") {
   FEXCore::Utils::PooledAllocatorMalloc Alloc;
   IREmitter Emit(Alloc, false);

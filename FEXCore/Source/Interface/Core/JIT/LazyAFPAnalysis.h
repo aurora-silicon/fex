@@ -122,6 +122,10 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_VFTOISCALARINSERT:
   case OP_VSTOFGPRINSERT:
   case OP_VSTOFVECTORINSERT: return LazyAFPAnalysis::Effect::Needs;
+  // The widening helpers use integer bit operations and preserve the JIT's FPCR and AFPActive.
+  // Keep this in sync with ClobbersAFP in Op_Unhandled. Narrowing can still call out.
+  case OP_F80CVTTO:
+  case OP_F80CVTTOINT: return LazyAFPAnalysis::Effect::None;
   case OP_BREAK:
   case OP_CALLBACKRETURN:
   case OP_CPUID:
@@ -145,8 +149,6 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_F80COS:
   case OP_F80CVT:
   case OP_F80CVTINT:
-  case OP_F80CVTTO:
-  case OP_F80CVTTOINT:
   case OP_F80DIV:
   case OP_F80F2XM1:
   case OP_F80FPREM:
