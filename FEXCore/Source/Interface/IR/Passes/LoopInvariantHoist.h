@@ -132,6 +132,7 @@ private:
       ReadOnlyLoadMemSigned,
       ReadOnlyVBroadcastFromMem,
       ReadOnlyVLoadVectorExtend,
+      ReadOnlyVLoadNonTemporal,
       PureOp,
     };
 
