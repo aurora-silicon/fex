@@ -300,6 +300,31 @@ TEST_CASE("ScalarOpcodeDispatcherOpt - Disassembly invariants across FlagM, non-
     CHECK(CountContaining(Extract, "[x11]") == 1);
   }
 
+  SECTION("High-byte reads feed signed extracts and low inserts directly") {
+    for (const bool APFLG : {false, true}) {
+      JITEnv Env(true, APFLG, /*CaptureDisasm=*/true);
+      // movsx eax, ah
+      const auto Extend = BodyBeforeRet(Env.CompileBytes({0x0F, 0xBE, 0xC4, 0xC3}));
+      CHECK(CountContaining(Extend, "sbfx w4, w4, #8, #8") == 1);
+      CHECK(CountContaining(Extend, "lsr ") == 0);
+
+      // mov al, bh
+      const auto Copy = BodyBeforeRet(Env.CompileBytes({0x88, 0xF8, 0xC3}));
+      CHECK(CountContaining(Copy, "bfxil x4, x6, #8, #8") == 1);
+      CHECK(CountContaining(Copy, "lsr ") == 0);
+
+      // sar ch, 4; cmp esi, edi. The carry from SAR is dead.
+      const auto Shift = BodyBeforeRet(Env.CompileBytes({0xC0, 0xFD, 4, 0x39, 0xFE, 0xC3}));
+      CHECK(CountContaining(Shift, "sbfx ") == 1);
+      CHECK(CountContaining(Shift, "#12, #4") == 1);
+      CHECK(CountContaining(Shift, "lsr ") == 0);
+
+      // xchg al, bh must save the old BH before writing it.
+      const auto Swap = BodyBeforeRet(Env.CompileBytes({0x86, 0xC7, 0xC3}));
+      CHECK(CountContaining(Swap, "mov ") == 0);
+    }
+  }
+
   SECTION("Dynamic BZHI and BEXTR eliminate constant -1 via csetm") {
     for (const bool FlagM : {true, false}) {
       for (const bool CSSC : {false, true}) {
@@ -520,6 +545,85 @@ TEST_CASE("ScalarOpcodeDispatcherOpt - Disassembly invariants across FlagM, non-
 }
 
 #if defined(ARCHITECTURE_arm64) || defined(VIXL_SIMULATOR)
+TEST_CASE("ScalarOpcodeDispatcherOpt - high-byte moves, exchanges, IMUL and SAR") {
+  auto Configs = GetExecutableConfigs();
+#ifdef VIXL_SIMULATOR
+  // VIXL can run these sequences but does not model the APFLG bits of NZCV.
+  Configs.push_back({true, true});
+#endif
+  for (auto Cfg : Configs) {
+    JITEnv Env(Cfg.SupportsFlagM, Cfg.SupportsAPFLG, /*CaptureDisasm=*/false);
+    auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+    uint64_t FlagsMask = FLAG_ALL6;
+#ifdef VIXL_SIMULATOR
+    if (Cfg.SupportsAPFLG) {
+      FlagsMask &= ~(FLAG_PF | FLAG_AF);
+    }
+#endif
+    const auto Run = [&](uint64_t A, uint64_t B, uint64_t Count, uint64_t Flags) {
+      Regs[FEXCore::X86State::REG_RAX] = A;
+      Regs[FEXCore::X86State::REG_RBX] = B;
+      Regs[FEXCore::X86State::REG_RCX] = Count;
+      Regs[FEXCore::X86State::REG_R10] = Flags;
+      Env.RunLoadedGuest();
+      return Regs[FEXCore::X86State::REG_R11] & FlagsMask;
+    };
+    constexpr uint64_t A = 0xFEDC'BA98'7654'3281ULL;
+    constexpr uint64_t B = 0x0123'4567'89AB'00CDULL;
+    const auto CheckMove = [&](std::initializer_list<uint8_t> Code, auto Expected) {
+      Env.LoadCode(WrapWithFlags(Code));
+      for (unsigned Byte = 0; Byte < 256; ++Byte) {
+        const uint64_t Input = (A & ~0xFF00ULL) | (Byte << 8);
+        const uint64_t Flags = Byte & 1 ? FLAG_ALL6 : 0;
+        CAPTURE(Byte, Cfg.SupportsFlagM, Cfg.SupportsAPFLG);
+        CHECK(Run(Input, B | ((Byte ^ 0xFFU) << 8), 0, Flags) == (Flags & FlagsMask));
+        CHECK(Regs[FEXCore::X86State::REG_RAX] == Expected(Input, Byte));
+      }
+    };
+    // mov al, ah and mov al, bh
+    CheckMove({0x88, 0xE0}, [](uint64_t X, unsigned V) { return (X & ~0xFFULL) | V; });
+    CheckMove({0x88, 0xF8}, [](uint64_t X, unsigned V) { return (X & ~0xFFULL) | (V ^ 0xFFU); });
+    // movsx eax, ah and movsx ax, bh
+    CheckMove({0x0F, 0xBE, 0xC4}, [](uint64_t, unsigned V) { return static_cast<uint32_t>(static_cast<int8_t>(V)); });
+    CheckMove({0x66, 0x0F, 0xBE, 0xC7},
+              [](uint64_t X, unsigned V) { return (X & ~0xFFFFULL) | static_cast<uint16_t>(static_cast<int8_t>(V ^ 0xFFU)); });
+
+    Env.LoadCode(WrapWithFlags({0x86, 0xE3})); // xchg ah, bl
+    CHECK(Run(A, B, 0, FLAG_ALL6) == FlagsMask);
+    CHECK(Regs[FEXCore::X86State::REG_RAX] == ((A & ~0xFF00ULL) | ((B & 0xFF) << 8)));
+    CHECK(Regs[FEXCore::X86State::REG_RBX] == ((B & ~0xFFULL) | ((A >> 8) & 0xFF)));
+
+    Env.LoadCode(WrapWithFlags({0xF6, 0xEF})); // imul bh
+    for (unsigned Byte = 0; Byte < 256; ++Byte) {
+      const int Product = static_cast<int8_t>(A) * static_cast<int8_t>(Byte);
+      const bool Overflow = Product < -128 || Product > 127;
+      CHECK((Run(A, B | (Byte << 8), 0, 0) & (FLAG_CF | FLAG_OF)) == (Overflow ? FLAG_CF | FLAG_OF : 0));
+      CHECK(Regs[FEXCore::X86State::REG_RAX] == ((A & ~0xFFFFULL) | static_cast<uint16_t>(Product)));
+    }
+
+    for (const uint8_t Count : {0, 1, 4, 7, 8, 9, 31, 32, 63, 64}) {
+      for (const bool Variable : {false, true}) {
+        Env.LoadCode(Variable ? WrapWithFlags({0xD2, 0xFC}) : WrapWithFlags({0xC0, 0xFC, Count})); // sar ah, cl/imm8
+        for (const uint8_t Byte : {0, 1, 2, 0x7F, 0x80, 0x81, 0xFE, 0xFF}) {
+          CAPTURE(Byte, Count, Variable, Cfg.SupportsFlagM, Cfg.SupportsAPFLG);
+          const unsigned Shift = Count & 31;
+          const uint8_t Result = static_cast<int8_t>(Byte) >> Shift;
+          const auto Flags = Run((A & ~0xFF00ULL) | (Byte << 8), B, Count, FLAG_ALL6);
+          CHECK(Regs[FEXCore::X86State::REG_RAX] == ((A & ~0xFF00ULL) | (Result << 8)));
+          if (!Shift) {
+            CHECK(Flags == FlagsMask);
+          } else {
+            const uint64_t CF = (static_cast<int8_t>(Byte) >> (Shift - 1)) & 1;
+            const uint64_t Expected = CF | (Result == 0 ? FLAG_ZF : 0) | (Result & 0x80 ? FLAG_SF : 0) | (EvenParity8(Result) ? FLAG_PF : 0);
+            const uint64_t Defined = FLAG_CF | FLAG_ZF | FLAG_SF | FLAG_PF | (Shift == 1 ? FLAG_OF : 0);
+            CHECK((Flags & Defined) == (Expected & FlagsMask));
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("ScalarOpcodeDispatcherOpt - Dynamic BZHI, BEXTR, BLSMSK/BLSI/BLSR execution") {
   constexpr std::array<uint64_t, 10> Values {
     0ULL,

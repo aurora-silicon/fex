@@ -98,6 +98,12 @@ void IREmitterBase::ResetWorkingList() {
 }
 
 void IREmitterBase::ReplaceAllUsesWithRange(Ref Node, Ref NewNode, AllNodesIterator Begin, AllNodesIterator End) {
+  // Some operations (e.g. reduced-precision x87 compares) only set flags.
+  // Their unused GPR result would otherwise force a scan to the end of the unit.
+  if (Node->GetUses() == 0) {
+    return;
+  }
+
   const uintptr_t ListBegin = DualListData.ListBegin();
   const uint32_t NodeOffset = Node->Wrapped(ListBegin).NodeOffset;
   const uint32_t NewNodeOffset = NewNode->Wrapped(ListBegin).NodeOffset;
@@ -208,6 +214,21 @@ namespace {
     V = ((V >> 4) & 0x0F0F'0F0FU) | ((V & 0x0F0F'0F0FU) << 4);
     V = ((V >> 8) & 0x00FF'00FFU) | ((V & 0x00FF'00FFU) << 8);
     return (V >> 16) | (V << 16);
+  }
+
+  // High-byte operands arrive as a 32-bit LSR even for a 64-bit partial register write.
+  // Only bypass it when the entire field survives the shift and fits the consuming operation.
+  unsigned FoldableFieldShift(IREmitter& Emit, const IROp_Header* Op, unsigned ResultBits, unsigned FieldEnd) {
+    if (Op->Op != OP_LSHR || Emit.IsValueInlineConstant(Op->Args[0])) {
+      return 0;
+    }
+    const auto* Count = Emit.GetOpHeader(Op->Args[1]);
+    if (Count->Op != OP_INLINECONSTANT) {
+      return 0;
+    }
+    const unsigned Bits = OpSizeAsBits(Op->Size);
+    const unsigned Shift = Count->C<IROp_InlineConstant>()->Constant & (Bits - 1);
+    return Shift + FieldEnd <= std::min(Bits, ResultBits) ? Shift : 0;
   }
 
   constexpr bool TryEvalIntCond(OpSize CompareSize, CondClass Cond, uint64_t C1, uint64_t C2, bool& OutTaken) {
@@ -1113,6 +1134,9 @@ IREmitter::IRPair<IROp_Sbfe> IREmitter::_Sbfe(FEXCore::IR::OpSize Size, uint8_t 
     }
     if (Src && Src != InvalidNode) {
       const auto* SrcOp = Src->Op(DualListData.DataBegin());
+      if (const auto Shift = FoldableFieldShift(*this, SrcOp, Bits, lsb + Width)) {
+        return IREmitterBase::_Sbfe(Size, Width, lsb + Shift, UnwrapNode(SrcOp->Args[0]));
+      }
       if (SrcOp->Op == OP_SBFE && SrcOp->Size == Size) {
         const auto* InnerSbfe = SrcOp->C<IROp_Sbfe>();
         if (lsb == 0 && Width >= InnerSbfe->Width && CanReturnExisting(Size, Src)) {
@@ -1171,6 +1195,16 @@ IREmitter::IRPair<IROp_Bfi> IREmitter::_Bfi(FEXCore::IR::OpSize Size, uint8_t Wi
     }
     if (HasDest && (CDest & Mask) == 0 && lsb == 0 && !IsValueInlineConstant(WrapNode(Src))) {
       return WrapFolded<IROp_Bfi>(_Bfe(Size, Width, 0, Src).Node);
+    }
+    if (lsb == 0 && Src->GetUses() == 0) {
+      const auto* SrcOp = Src->Op(DualListData.DataBegin());
+      if (const auto Shift = FoldableFieldShift(*this, SrcOp, Bits, Width)) {
+        // Don't keep the original source live across another write to it (e.g. XCHG AL, BH).
+        Ref Original = UnwrapNode(SrcOp->Args[0]);
+        if (Original->GetUses() == 1) {
+          return WrapFolded<IROp_Bfi>(_Bfxil(Size, Width, Shift, Dest, Original).Node);
+        }
+      }
     }
   }
   return IREmitterBase::_Bfi(Size, Width, lsb, Dest, Src);

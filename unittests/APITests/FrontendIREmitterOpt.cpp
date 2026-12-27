@@ -570,6 +570,71 @@ TEST_CASE("IREmitterOpt - bitfield, select, padded constant, cursor dominance, a
   E.SetWriteCursor(TailCursor);
 }
 
+TEST_CASE("IREmitterOpt - fold only complete fields of immediate right shifts") {
+  using namespace FEXCore::IR;
+  StandaloneIREmitterFixture F;
+  auto& E = F.Emit;
+  constexpr auto W = OpSize::i32Bit;
+  constexpr auto X = OpSize::i64Bit;
+  Ref Src = E._LoadRegister(0, RegClass::GPR, X);
+  Ref Dest = E._LoadRegister(1, RegClass::GPR, X);
+  Ref Shift = E._Lshr(W, Src, E._InlineConstant(8));
+
+  SECTION("the sign bit may be the last surviving bit") {
+    const auto* Op = E._Sbfe(X, 20, 4, Shift).first;
+    REQUIRE(Op->Header.Op == OP_SBFE);
+    CHECK(E.UnwrapNode(Op->Src) == Src);
+    CHECK(Op->lsb == 12);
+    CHECK(Op->Width == 20);
+  }
+  SECTION("an insert can read through a narrower shift") {
+    Ref Result = E._Bfi(X, 24, 0, Dest, Shift);
+    const auto* Op = E.GetOpHeader(E.WrapNode(Result));
+    REQUIRE(Op->Op == OP_BFXIL);
+    CHECK(E.UnwrapNode(Op->C<IROp_Bfxil>()->Src) == Src);
+    CHECK(Op->C<IROp_Bfxil>()->lsb == 8);
+  }
+  SECTION("zero fill from the shift is significant") {
+    CHECK(E._Sbfe(X, 25, 0, Shift).first->Src == E.WrapNode(Shift));
+    CHECK(E._Bfi(X, 25, 0, Dest, Shift).first->Header.Op == OP_BFI);
+  }
+  SECTION("the field must also fit the consuming instruction") {
+    Ref WideShift = E._Lshr(X, Src, E._InlineConstant(32));
+    CHECK(E._Sbfe(W, 8, 0, WideShift).first->Src == E.WrapNode(WideShift));
+    CHECK(E._Bfi(W, 8, 0, Dest, WideShift).first->Header.Op == OP_BFI);
+  }
+  SECTION("variable shifts and nonzero insert positions") {
+    Ref Variable = E._Lshr(W, Src, Dest);
+    CHECK(E._Sbfe(W, 8, 0, Variable).first->Src == E.WrapNode(Variable));
+    CHECK(E._Bfi(X, 8, 8, Dest, Shift).first->Header.Op == OP_BFI);
+  }
+  SECTION("another use of the source must not gain a live range across a tied write") {
+    Ref Updated = E._Bfi(X, 8, 8, Src, Dest);
+    CHECK(E._Bfi(X, 8, 0, Updated, Shift).first->Header.Op == OP_BFI);
+  }
+  SECTION("padded shift counts remain patchable") {
+    E.ReplaceNodeArgument(Shift, 1, E.Constant(8, ConstPad::DoPad, 2));
+    CHECK(E._Sbfe(W, 8, 0, Shift).first->Src == E.WrapNode(Shift));
+    CHECK(E._Bfi(X, 8, 0, Dest, Shift).first->Header.Op == OP_BFI);
+  }
+}
+
+TEST_CASE("IREmitterOpt - replace both uses of a value and leave unused results alone") {
+  using namespace FEXCore::IR;
+  StandaloneIREmitterFixture F;
+  auto& E = F.Emit;
+  Ref Old = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+  Ref New = E._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+  auto Sum = E._Add(OpSize::i64Bit, Old, Old);
+  E.ReplaceUsesWithAfter(Old, New, Old);
+  CHECK(Old->GetUses() == 0);
+  CHECK(New->GetUses() == 2);
+  CHECK(Sum.first->Src1 == E.WrapNode(New));
+  CHECK(Sum.first->Src2 == E.WrapNode(New));
+  E.ReplaceUsesWithAfter(Old, New, Old);
+  CHECK(New->GetUses() == 2);
+}
+
 TEST_CASE("IREmitterOpt - pack adjacent sign bits into a shifted OR") {
   using namespace FEXCore::IR;
   for (auto Size : {OpSize::i32Bit, OpSize::i64Bit}) {
