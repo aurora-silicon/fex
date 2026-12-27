@@ -1866,6 +1866,7 @@ namespace {
   // destination on the last load, so an earlier fault leaves it untouched.
   void EmitGather4x32(Arm64Emitter& Emit, ARMEmitter::VRegister Dst, std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister IndexLow,
                       std::optional<ARMEmitter::VRegister> IndexHigh, IR::OpSize IndexSize, uint8_t Scale, IR::OpSize AddrSize) {
+    LOGMAN_THROW_A_FMT(Dst != VTMP1 && Dst != VTMP2, "EmitGather4x32 requires Dst distinct from VTMP1/VTMP2");
     const auto Address = [&](ARMEmitter::Register Idx) {
       return GatherAddress(Emit, IR::OpSize::i32Bit, BaseAddr, Idx, IndexSize, Scale, AddrSize);
     };
@@ -1981,11 +1982,11 @@ void Arm64JITCore::EmitGather128Fast(IR::OpSize ElementSize, ARMEmitter::VRegist
   }
 }
 
-void Arm64JITCore::EmitGather128Cold(IR::OpSize ElementSize, ARMEmitter::VRegister Dst, bool DstIsFixed, ARMEmitter::VRegister IncomingDst,
-                                     std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister VectorIndexLow,
-                                     std::optional<ARMEmitter::VRegister> VectorIndexHigh, ARMEmitter::VRegister MaskReg,
-                                     IR::OpSize VectorIndexSize, size_t IndexElementOffsetStart, uint8_t OffsetScale, IR::OpSize AddrSize,
-                                     size_t NumDataElements, bool MaskPrepackedInTMP3, bool CheckHalfAllOnes, bool ZeroUpper64) {
+void Arm64JITCore::EmitGather128Cold(
+  IR::OpSize ElementSize, ARMEmitter::VRegister Dst, bool DstIsFixed, ARMEmitter::VRegister IncomingDst,
+  std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister VectorIndexLow, std::optional<ARMEmitter::VRegister> VectorIndexHigh,
+  ARMEmitter::VRegister MaskReg, IR::OpSize VectorIndexSize, size_t IndexElementOffsetStart, uint8_t OffsetScale, IR::OpSize AddrSize,
+  size_t NumDataElements, bool MaskPrepackedInTMP3, bool CheckHalfAllOnes, bool ZeroUpper64, bool Use3VRegAllOnes) {
   if (!MaskPrepackedInTMP3) {
     // Pack lane sign bits into TMP3 using VTMP2 (safe even when Dst == VTMP2 because VTMP2 is
     // overwritten only after TMP3 is populated, leaving VTMP1 intact across paired 256-bit halves).
@@ -2023,8 +2024,12 @@ void Arm64JITCore::EmitGather128Cold(IR::OpSize ElementSize, ARMEmitter::VRegist
     ARMEmitter::ForwardLabel NotAllOnes {};
     eor(ARMEmitter::Size::i64Bit, TMP2, TMP1, SignMask);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NotAllOnes);
-    EmitGather128Fast(ElementSize, Dst, BaseAddr, VectorIndexLow, VectorIndexHigh, VectorIndexSize, IndexElementOffsetStart, OffsetScale,
-                      AddrSize, NumDataElements);
+    if (Use3VRegAllOnes && NumDataElements == 4 && Dst != VTMP1 && Dst != VTMP2) {
+      EmitGather4x32(*this, Dst, BaseAddr, VectorIndexLow, VectorIndexHigh, VectorIndexSize, OffsetScale, AddrSize);
+    } else {
+      EmitGather128Fast(ElementSize, Dst, BaseAddr, VectorIndexLow, VectorIndexHigh, VectorIndexSize, IndexElementOffsetStart, OffsetScale,
+                        AddrSize, NumDataElements);
+    }
     (void)b(&GatherDone);
     (void)Bind(&NotAllOnes);
   }
@@ -2220,7 +2225,7 @@ void Arm64JITCore::EmitVLoadVectorGatherMaskedPairStub(const IR::IROp_Header* IR
     fmov(ARMEmitter::Size::i64Bit, TMP3.R(), VTMP2, true);
     EmitGather128Cold(ElementSize, Stage2, /*DstIsFixed=*/false, Incoming2, BaseAddr, Half1IndexLow, std::nullopt, Mask2, VectorIndexSize,
                       Half1IndexOffset, Op->OffsetScale, Op->AddrSize, NumDataElements, /*MaskPrepackedInTMP3=*/true,
-                      /*CheckHalfAllOnes=*/true, /*ZeroUpper64=*/false);
+                      /*CheckHalfAllOnes=*/true, /*ZeroUpper64=*/false, /*Use3VRegAllOnes=*/!Stage1Needed && !Stage2Needed);
   }
 
   if (Stage1Needed) {
@@ -2556,10 +2561,14 @@ DEF_OP(VLoadVectorGatherMaskedPair) {
   // results use VLoadVectorGatherMaskedQPS and a single result register.
   LOGMAN_THROW_A_FMT(NumDataElements != 4 || VectorIndexSize == IR::OpSize::i32Bit, "Expected dword indices for paired dword gathers");
   auto EmitHalf = [&](ARMEmitter::VRegister Dst, ARMEmitter::VRegister Index, size_t IndexOffset, bool CanClobberVTMP1, bool IsFixed) {
+    if (NumDataElements == 4 && CanClobberVTMP1 && Dst != VTMP1 && Dst != VTMP2) {
+      EmitGather4x32(*this, Dst, BaseAddr, Index, std::nullopt, VectorIndexSize, Op->OffsetScale, Op->AddrSize);
+      return;
+    }
     if (NumDataElements == 4 && !IsFixed && Dst != VTMP2) {
-      // Pack lanes 0:1 with ZIP1 and 2:3 with BFI in parallel. This leaves a single
-      // high-half move instead of two more vector shuffles. Both indices are read
-      // before overwriting Dst, which must be scratch until all loads have succeeded.
+      // Pack lanes 0:1 with ZIP1 and 2:3 with BFI in parallel when only two
+      // vector registers are available. Both indices are read before overwriting
+      // Dst, which must be scratch until all loads have succeeded.
       fmov(ARMEmitter::Size::i64Bit, TMP1.R(), Index.D());
       fmov(ARMEmitter::Size::i64Bit, TMP3.R(), Index, true);
       lsr(ARMEmitter::Size::i64Bit, TMP2, TMP1, 32);
@@ -2571,10 +2580,6 @@ DEF_OP(VLoadVectorGatherMaskedPair) {
       zip1(ARMEmitter::SubRegSize::i32Bit, Dst.D(), Dst.D(), VTMP2.D());
       bfi(ARMEmitter::Size::i64Bit, TMP3, TMP4, 32, 32);
       fmov(ARMEmitter::Size::i64Bit, Dst, TMP3.R(), true);
-      return;
-    }
-    if (NumDataElements == 4 && CanClobberVTMP1 && Dst != VTMP2) {
-      EmitGather4x32(*this, Dst, BaseAddr, Index, std::nullopt, VectorIndexSize, Op->OffsetScale, Op->AddrSize);
       return;
     }
     EmitGather128Fast(ElementSize, Dst, BaseAddr, Index, std::nullopt, VectorIndexSize, IndexOffset, Op->OffsetScale, Op->AddrSize, NumDataElements);

@@ -961,7 +961,7 @@ private:
                          std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister VectorIndexLow,
                          std::optional<ARMEmitter::VRegister> VectorIndexHigh, ARMEmitter::VRegister MaskReg, IR::OpSize VectorIndexSize,
                          size_t IndexElementOffsetStart, uint8_t OffsetScale, IR::OpSize AddrSize, size_t NumDataElements,
-                         bool MaskPrepackedInTMP3, bool CheckHalfAllOnes, bool ZeroUpper64);
+                         bool MaskPrepackedInTMP3, bool CheckHalfAllOnes, bool ZeroUpper64, bool Use3VRegAllOnes = false);
 
   void Emulate128BitGather(IR::OpSize Size, IR::OpSize ElementSize, ARMEmitter::VRegister Dst,
                            std::optional<ARMEmitter::VRegister> IncomingDst, std::optional<ARMEmitter::Register> BaseAddr,

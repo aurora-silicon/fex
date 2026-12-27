@@ -894,6 +894,17 @@ TEST_CASE("AdvSIMD Paired 256-bit Gather and Masked Load Fault Atomicity - Half 
   // Cold path (Half 0 partial, Half 1 all-ones via CheckHalfAllOnes -> lane 5 faults):
   VerifyLoadFault(Code, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxYmm, {0x0000'0000'FFFF'FFFFULL, 0ULL, ~0ULL, ~0ULL});
 
+  // Scale two needs an explicit address. Fault on the last lane load of the
+  // second half with both a full mask and a partial mask.
+  fextl::vector<uint8_t> ScaleTwo;
+  AppendVexGatherRdi(ScaleTwo, false, true, 2, 0x90, 0, 1, 2);
+  ScaleTwo.push_back(0xC3);
+  const std::array<int32_t, 8> LastFault {0, 1, 2, 3, 4, 5, 6, BadIdx * 2};
+  std::array<uint64_t, 4> LastFaultYmm {};
+  std::memcpy(LastFaultYmm.data(), LastFault.data(), sizeof(LastFault));
+  VerifyLoadFault(ScaleTwo, reinterpret_cast<uint64_t>(Base), SentinelDst, LastFaultYmm, {~0ULL, ~0ULL, ~0ULL, ~0ULL});
+  VerifyLoadFault(ScaleTwo, reinterpret_cast<uint64_t>(Base), SentinelDst, LastFaultYmm, {~0ULL, ~0ULL, ~0ULL, 0x8000'0000'0000'0000ULL});
+
   // An active upper lane faults after a complete or partial low half.
   for (const bool Is64 : {false, true}) {
     fextl::vector<uint8_t> Masked;
