@@ -412,7 +412,7 @@ namespace {
   }
 
   void EmitConstMaskPDep(Arm64Emitter& Emitter, ARMEmitter::Size EmitSize, ARMEmitter::Register Dest, ARMEmitter::Register OrigInput,
-                         uint64_t ConstMask) {
+                         uint64_t ConstMask, bool SupportsPMULL) {
     const bool Is64 = EmitSize == ARMEmitter::Size::i64Bit;
     const unsigned Bits = Is64 ? 64U : 32U;
     const unsigned Stages = Is64 ? 6U : 5U;
@@ -430,6 +430,28 @@ namespace {
       return;
     }
 
+    const unsigned Offset = std::countr_zero(M);
+    const unsigned Pop = std::popcount(M);
+    // A 2D Morton lane selects every other bit. In a polynomial square the cross terms
+    // cancel, leaving input bit i at 2*i. The low 32 input bits suffice even for PDEP64.
+    // Keep short lanes on the scalar path to avoid two register-file transfers.
+    if (SupportsPMULL && Pop >= 8 && Pop <= 32 && (M >> Offset) == (0x5555'5555'5555'5555ULL >> (64 - 2 * Pop))) {
+      Emitter.fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), OrigInput);
+      Emitter.pmull(ARMEmitter::SubRegSize::i128Bit, VTMP1.D(), VTMP1.D(), VTMP1.D());
+      // For a low lane, a narrow transfer can discard the unused high bits for free.
+      if (Offset == 0 && Pop == 8) {
+        Emitter.umov<ARMEmitter::SubRegSize::i16Bit>(Dest, VTMP1, 0);
+      } else if (Offset == 0 && Pop == 16) {
+        Emitter.fmov(ARMEmitter::Size::i32Bit, Dest, VTMP1.S());
+      } else {
+        Emitter.fmov(ARMEmitter::Size::i64Bit, Dest, VTMP1.D());
+        if (Offset || Pop != 32) {
+          Emitter.ubfiz(EmitSize, Dest, Dest, Offset, 2 * Pop - 1);
+        }
+      }
+      return;
+    }
+
     // Strategy 1: K-run bitfield decomposition (1 insn for 1 run, 2K-1 for K<=5 or Dest!=Input, 2K for K<=8).
     constexpr unsigned MaxRuns = 8U;
     BitRun Runs[MaxRuns] {};
@@ -443,7 +465,6 @@ namespace {
     const unsigned RunInsns = HasRuns ? ((Dest != OrigInput || NumRuns <= 5U) ? (2U * NumRuns - 1U) : (2U * NumRuns)) : 255U;
 
     // Strategy 2: Collision-free multiply-scatter for sparse masks.
-    const unsigned Pop = static_cast<unsigned>(std::popcount(M));
     const uint64_t FinalMask = (1ULL << Pop) - 1ULL;
     uint64_t MulConst {};
     uint64_t ProducedMask {};
@@ -581,6 +602,14 @@ namespace {
     const unsigned NumRuns = ExtractBitRuns(M, Runs, MaxRuns);
     if (NumRuns == 1U) {
       Emitter.ubfx(EmitSize, Dest, Input, Runs[0].Lsb, Runs[0].Width);
+      return;
+    }
+
+    if (NumRuns == 2 && Dest != Input) {
+      // Extract the upper run already in position, then replace the unwanted low bits.
+      // BFXIL still reads the original input, so the two registers must be distinct.
+      Emitter.ubfx(EmitSize, Dest, Input, Runs[1].Lsb - Runs[0].Width, Runs[0].Width + Runs[1].Width);
+      Emitter.bfxil(EmitSize, Dest, Input, Runs[0].Lsb, Runs[0].Width);
       return;
     }
 
@@ -1557,7 +1586,7 @@ bool Arm64JITCore::TryFuseDeadConstantALUOp(IR::Ref ConstNode, IR::Ref ConsumerN
     }
     if (Emit) {
       if (IsPDep) {
-        EmitConstMaskPDep(*this, EmitSize, GetReg(ConsumerNode), GetReg(InputWrap), C);
+        EmitConstMaskPDep(*this, EmitSize, GetReg(ConsumerNode), GetReg(InputWrap), C, CTX->HostFeatures.SupportsPMULL_128Bit);
       } else {
         EmitConstMaskPExt(*this, EmitSize, GetReg(ConsumerNode), GetReg(InputWrap), C);
       }
@@ -3391,7 +3420,7 @@ DEF_OP(PDep) {
   // Check for compile-time constant mask (inlined by ConstProp via IR.json "Inline": ["", "Any"]).
   uint64_t ConstMask {};
   if (IsInlineConstant(Op->Mask, &ConstMask)) {
-    EmitConstMaskPDep(*this, EmitSize, Dest, OrigInput, ConstMask);
+    EmitConstMaskPDep(*this, EmitSize, Dest, OrigInput, ConstMask, CTX->HostFeatures.SupportsPMULL_128Bit);
     return;
   }
 
