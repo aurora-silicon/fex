@@ -5047,6 +5047,15 @@ bool Decoder::InstCanContinue() const {
   return false;
 }
 
+// Forward targets and the next block from the ordered worklist usually follow the last
+// decoded block. Back edges can still split that last block, so return its successor.
+static auto FindBlockAtOrAfter(fextl::vector<Decoder::DecodedBlocks>& Blocks, uint64_t Target) {
+  if (Blocks.empty() || Target > Blocks.back().Entry) {
+    return Blocks.end();
+  }
+  return std::lower_bound(Blocks.begin(), Blocks.end(), Target, [](const auto& Block, uint64_t Address) { return Block.Entry < Address; });
+}
+
 void Decoder::AddBranchTarget(uint64_t Target) {
   if (Kind == UnitKind::Counted) {
     // Every branch leaves the unit. Only keep where to.
@@ -5060,8 +5069,7 @@ void Decoder::AddBranchTarget(uint64_t Target) {
     return;
   }
 
-  auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Target,
-                                      [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+  auto BlockSuccIt = FindBlockAtOrAfter(BlockInfo.Blocks, Target);
 
   LOGMAN_THROW_A_FMT(BlockSuccIt == BlockInfo.Blocks.end() || BlockSuccIt->Entry != Target, "unexpected");
 
@@ -5412,8 +5420,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         continue;
       }
 
-      auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), RIPToDecode,
-                                          [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+      auto BlockSuccIt = FindBlockAtOrAfter(BlockInfo.Blocks, RIPToDecode);
 
       LOGMAN_THROW_A_FMT(BlockSuccIt == BlockInfo.Blocks.end() || BlockSuccIt->Entry != RIPToDecode, "unexpected");
 

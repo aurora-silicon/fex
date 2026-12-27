@@ -1868,7 +1868,39 @@ void OpDispatchBuilder::XGetBVOp(OpcodeArgs) {
   StoreGPRRegister(X86State::REG_RDX, RDX);
 }
 
+// Reuse immediate lowering when the last RCX write proves the low byte. MOV CL/CX
+// inserts a constant into the old register, so the other bits need not be known.
+// Keep memory destinations on the variable path, including zero-count RMWs.
+static bool TryImmediateShift(OpDispatchBuilder& Builder, X86Tables::DecodedOp Op, Ref RCX, auto Emit) {
+  if (!RCX || !Op->Dest.IsGPR()) {
+    return false;
+  }
+
+  const auto* Def = Builder.GetOpHeader(Builder.WrapNode(RCX));
+  if (Def->Op == OP_BFI) {
+    const auto* Insert = Def->C<IROp_Bfi>();
+    if (Insert->lsb != 0 || Insert->Width < 8) {
+      return false;
+    }
+    Def = Builder.GetOpHeader(Insert->Src);
+  }
+  if (Def->Op != OP_CONSTANT || Def->C<IROp_Constant>()->Pad != ConstPad::NoPad) {
+    return false;
+  }
+
+  // Leave the decoded block intact. GetConstantShift applies the operand-size mask.
+  auto Immediate = *Op;
+  Immediate.Src[1].Type = X86Tables::DecodedOperand::OpType::Literal;
+  Immediate.Src[1].Data.Literal = {static_cast<uint8_t>(Def->C<IROp_Constant>()->Constant), 1};
+  Emit(&Immediate);
+  return true;
+}
+
 void OpDispatchBuilder::SHLOp(OpcodeArgs) {
+  if (TryImmediateShift(*this, Op, RegCache.LastDef[GPR0Index + X86State::REG_RCX], [&](auto Imm) { SHLImmediateOp(Imm, false); })) {
+    return;
+  }
+
   const auto Size = OpSizeFromSrc(Op);
   auto Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   auto Src = LoadGPRRegister(X86State::REG_RCX, OpSize::iInvalid, 0, true);
@@ -1931,6 +1963,10 @@ void OpDispatchBuilder::SHLImmediateOp(OpcodeArgs, bool SHL1Bit) {
 }
 
 void OpDispatchBuilder::SHROp(OpcodeArgs) {
+  if (TryImmediateShift(*this, Op, RegCache.LastDef[GPR0Index + X86State::REG_RCX], [&](auto Imm) { SHRImmediateOp(Imm, false); })) {
+    return;
+  }
+
   const auto Size = OpSizeFromSrc(Op);
   auto Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= OpSize::i32Bit});
   auto Src = LoadGPRRegister(X86State::REG_RCX, OpSize::iInvalid, 0, true);
@@ -1992,10 +2028,13 @@ void OpDispatchBuilder::SHRImmediateOp(OpcodeArgs, bool SHR1Bit) {
 }
 
 void OpDispatchBuilder::SHLDOp(OpcodeArgs) {
+  const auto Size = GetSrcBitSize(Op);
+  if (Size >= 32 && TryImmediateShift(*this, Op, RegCache.LastDef[GPR0Index + X86State::REG_RCX], [&](auto Imm) { SHLDImmediateOp(Imm); })) {
+    return;
+  }
+
   // Calculate flags early.
   CalculateDeferredFlags();
-
-  const auto Size = GetSrcBitSize(Op);
 
   // Allow garbage on Src/Dest for 32/64-bit since native shifts mask/truncate to OpSize.
   // For 16-bit, Dest[63:16] shifts into Combined[63:32] and stays strictly above Res[16:0]
@@ -2074,20 +2113,22 @@ void OpDispatchBuilder::SHLDImmediateOp(OpcodeArgs) {
     CalculateFlags_ShiftLeftImmediate(OpSizeFromSrc(Op), Res, Dest, Shift, true);
     CalculateDeferredFlags();
     StoreResultGPR(Op, Res);
-  } else if (Shift == 0 && Size == 32) {
+    AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
+  } else if (Size == 32) {
     // Ensure Zext still occurs
     StoreResultGPR(Op, Dest);
   }
-
-  AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
 }
 
 void OpDispatchBuilder::SHRDOp(OpcodeArgs) {
+  const auto Size = GetDstBitSize(Op);
+  if (Size >= 32 && TryImmediateShift(*this, Op, RegCache.LastDef[GPR0Index + X86State::REG_RCX], [&](auto Imm) { SHRDImmediateOp(Imm); })) {
+    return;
+  }
+
   // Calculate flags early.
   // This instruction conditionally generates flags so we need to insure sane state going in.
   CalculateDeferredFlags();
-
-  const auto Size = GetDstBitSize(Op);
 
   // Allow garbage on Src/Dest for 32/64-bit since native shifts mask/truncate to OpSize.
   // For 16-bit, Orlshl(i32Bit, Dest, Src, 16) discards Src[63:16], so Src may carry upper garbage.
@@ -2159,15 +2200,18 @@ void OpDispatchBuilder::SHRDImmediateOp(OpcodeArgs) {
 
     StoreResultGPR(Op, Res);
     CalculateFlags_ShiftRightDoubleImmediate(OpSizeFromSrc(Op), Res, Dest, Shift);
-  } else if (Shift == 0 && Size == 32) {
+    AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
+  } else if (Size == 32) {
     // Ensure Zext still occurs
     StoreResultGPR(Op, Dest);
   }
-
-  AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
 }
 
 void OpDispatchBuilder::ASHROp(OpcodeArgs, bool Immediate, bool SHR1Bit) {
+  if (!Immediate && TryImmediateShift(*this, Op, RegCache.LastDef[GPR0Index + X86State::REG_RCX], [&](auto Imm) { ASHROp(Imm, true, false); })) {
+    return;
+  }
+
   const auto Size = OpSizeFromSrc(Op);
   const auto SizeBits = IR::OpSizeAsBits(Size);
   const auto OpSize = std::max(OpSize::i32Bit, OpSizeFromDst(Op));
@@ -2235,6 +2279,11 @@ void OpDispatchBuilder::ASHROp(OpcodeArgs, bool Immediate, bool SHR1Bit) {
 }
 
 void OpDispatchBuilder::RotateOp(OpcodeArgs, bool Left, bool IsImmediate, bool Is1Bit) {
+  if (!IsImmediate && !Is1Bit &&
+      TryImmediateShift(*this, Op, RegCache.LastDef[GPR0Index + X86State::REG_RCX], [&](auto Imm) { RotateOp(Imm, Left, true, false); })) {
+    return;
+  }
+
   CalculateDeferredFlags();
 
   const uint32_t Size = GetSrcBitSize(Op);
@@ -2731,12 +2780,13 @@ void OpDispatchBuilder::PDepExt(OpcodeArgs, bool Deposit) {
   }
 
   auto Input = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
-  // A 64-bit 3D Morton code interleaves three 20-22 bit coordinates.
+  // A 3D Morton code interleaves three coordinates, up to 11 or 22 bits each.
   // Split or join groups of 16, 8, 4, 2 and 1 bits in parallel. Each group
   // occupies the low third of its slot. The initial mask clears unused bits
   // in the last slot, so the same intermediate masks work for all lanes.
-  if (Size == OpSize::i64Bit && MaskValue != 0) {
-    constexpr uint64_t EveryThird = 0x9249'2492'4924'9249ULL;
+  MaskValue &= AllOnes;
+  if (MaskValue != 0) {
+    const uint64_t EveryThird = 0x9249'2492'4924'9249ULL & AllOnes;
     const auto Offset = std::countr_zero(MaskValue);
     const uint64_t Lane = MaskValue >> Offset;
     if (Lane == EveryThird || Lane == (EveryThird >> 3) || Lane == (EveryThird >> 6)) {
@@ -2747,11 +2797,13 @@ void OpDispatchBuilder::PDepExt(OpcodeArgs, bool Deposit) {
         0x00FF'0000'FF00'00FFULL,
         0xFFFF'0000'0000'FFFFULL,
       };
+      // The 32-bit form has no group above bit 31, so skip the shift by 32.
+      const int Stages = Size == OpSize::i64Bit ? 4 : 3;
       Ref Value;
       if (Deposit) {
         Value = _And(Size, Input, Packed);
-        for (int i = 3; i >= 0; --i) {
-          Value = _And(Size, _Orlshl(Size, Value, Value, 4 << i), Constant(Groups[i]));
+        for (int i = Stages - 1; i >= 0; --i) {
+          Value = _And(Size, _Orlshl(Size, Value, Value, 4 << i), Constant(Groups[i] & AllOnes));
         }
         Value = _Orlshl(Size, Value, Value, 2);
         if (Offset) {
@@ -2763,10 +2815,10 @@ void OpDispatchBuilder::PDepExt(OpcodeArgs, bool Deposit) {
         if (Offset) {
           Value = _Lshr(Size, Value, _InlineConstant(Offset));
         }
-        for (size_t i = 0; i < Groups.size(); ++i) {
-          Value = _And(Size, _Orlshr(Size, Value, Value, 2 << i), Constant(Groups[i]));
+        for (int i = 0; i < Stages; ++i) {
+          Value = _And(Size, _Orlshr(Size, Value, Value, 2 << i), Constant(Groups[i] & AllOnes));
         }
-        Value = _And(Size, _Orlshr(Size, Value, Value, 32), Packed);
+        Value = _And(Size, _Orlshr(Size, Value, Value, 2 << Stages), Packed);
       }
       StoreResultGPR(Op, Value);
       return;
