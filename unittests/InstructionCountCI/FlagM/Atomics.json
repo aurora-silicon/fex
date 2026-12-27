@@ -1236,56 +1236,52 @@
       ]
     },
     "lock neg byte [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "GROUP2 0xf6 /3",
       "ExpectedArm64ASM": [
         "ldrb w27, [x4]",
-        "mov w3, w27",
         "neg w2, w27",
         "casalb w27, w2, [x4]",
-        "sub w2, w27, w3",
-        "cbnz w2, #-0x10",
+        "add w2, w27, w2",
+        "cbnz w2, #-0xc",
         "cmp wzr, w27, lsl #24",
         "neg w26, w27"
       ]
     },
     "lock neg word [rax]": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "Comment": "GROUP2 0xf7 /3",
       "ExpectedArm64ASM": [
         "ldrh w27, [x4]",
-        "mov w3, w27",
         "neg w2, w27",
         "casalh w27, w2, [x4]",
-        "sub w2, w27, w3",
-        "cbnz w2, #-0x10",
+        "add w2, w27, w2",
+        "cbnz w2, #-0xc",
         "cmp wzr, w27, lsl #16",
         "neg w26, w27"
       ]
     },
     "lock neg dword [rax]": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP2 0xf7 /3",
       "ExpectedArm64ASM": [
         "ldr w27, [x4]",
-        "mov w3, w27",
         "neg w2, w27",
         "casal w27, w2, [x4]",
-        "sub w2, w27, w3",
-        "cbnz w2, #-0x10",
+        "add w2, w27, w2",
+        "cbnz w2, #-0xc",
         "negs w26, w27"
       ]
     },
     "lock neg qword [rax]": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Comment": "GROUP2 0xf7 /3",
       "ExpectedArm64ASM": [
         "ldr x27, [x4]",
-        "mov x3, x27",
         "neg x2, x27",
         "casal x27, x2, [x4]",
-        "sub x2, x27, x3",
-        "cbnz x2, #-0x10",
+        "add x2, x27, x2",
+        "cbnz x2, #-0xc",
         "negs x26, x27"
       ]
     },
