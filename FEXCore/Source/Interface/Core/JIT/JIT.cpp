@@ -1948,7 +1948,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   RequiresFarARM64Jumps = false;
   SSANodeMultiplier = 24;
 
-  ComputeBlockLayoutOrder(*IR, BlockLayout);
+  ComputeBlockLayoutOrder(*IR, BlockLayout, HostLazyAFP);
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     const uint32_t BlockCount = IR->GetHeader()->BlockCount;

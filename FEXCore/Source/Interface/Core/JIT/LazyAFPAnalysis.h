@@ -212,11 +212,11 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
     return IR.GetOp<IR::IROp_CodeBlock>(Block)->ID;
   };
 
+  bool AnyFirstNeeds = false;
   for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
     const auto* BlockOp = BlockHeader->template C<IR::IROp_CodeBlock>();
     auto& Block = Blocks[BlockOp->ID];
     Block.CanAssume = !BlockOp->EntryPoint && BlockOp->ID != 0 && CanAssume(BlockOp->ID);
-    Block.NeededAtEntry = true;
     auto RecordJump = [&](const IR::IROp_Header* ExitOp) {
       if (ExitOp->Op == IR::OP_JUMP) {
         Block.SuccBegin = static_cast<uint32_t>(Out.SuccTargets.size());
@@ -225,11 +225,18 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
         Block.HasFallthrough = true;
       } else if (ExitOp->Op == IR::OP_CONDJUMP) {
         const auto* Jump = ExitOp->template C<IR::IROp_CondJump>();
-        const bool Inverted = IsCondJumpInverted(BlockOp->ID, Jump);
+        const uint32_t TrueID = BlockID(Jump->TrueBlock);
+        const uint32_t FalseID = BlockID(Jump->FalseBlock);
         Block.SuccBegin = static_cast<uint32_t>(Out.SuccTargets.size());
-        Out.SuccTargets.push_back(BlockID(Inverted ? Jump->FalseBlock : Jump->TrueBlock));
-        Out.SuccTargets.push_back(BlockID(Inverted ? Jump->TrueBlock : Jump->FalseBlock));
-        Block.NumSuccs = 2;
+        if (TrueID == FalseID) {
+          Out.SuccTargets.push_back(FalseID);
+          Block.NumSuccs = 1;
+        } else {
+          const bool Inverted = IsCondJumpInverted(BlockOp->ID, Jump);
+          Out.SuccTargets.push_back(Inverted ? FalseID : TrueID);
+          Out.SuccTargets.push_back(Inverted ? TrueID : FalseID);
+          Block.NumSuccs = 2;
+        }
         Block.HasFallthrough = true;
       } else if (ExitOp->Op == IR::OP_SWITCHJUMP) {
         const auto* Jump = ExitOp->template C<IR::IROp_SwitchJump>();
@@ -249,7 +256,9 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
       Block.Last = static_cast<Effect>((Packed >> 2) & 3U);
       if (BlockOp->Last != BlockOp->Begin) {
         auto CodeLast = IR.at(BlockOp->Last);
-        --CodeLast;
+        if (CodeLast().Header->Op == IR::OP_ENDBLOCK) {
+          --CodeLast;
+        }
         auto [ExitNode, ExitOp] = CodeLast();
         RecordJump(ExitOp);
       }
@@ -264,21 +273,50 @@ inline void AnalyzeLazyAFP(const IR::IRListView& IR, F&& CanAssume, InvertPred&&
         }
       }
     }
+
+    if (Block.First == Effect::Needs) {
+      Block.NeededAtEntry = true;
+      AnyFirstNeeds = true;
+    }
   }
 
   // Is it needed on every path from here, before anything disables it?
-  for (bool Changed = true; Changed;) {
-    Changed = false;
-    for (uint32_t ID = BlockCount; ID-- > 0;) {
-      auto& Block = Blocks[ID];
-      Block.NeededAtExit = Block.NumSuccs != 0;
-      for (uint32_t i = 0; i < Block.NumSuccs; ++i) {
-        const auto& Succ = Blocks[Out.SuccTargets[Block.SuccBegin + i]];
-        Block.NeededAtExit &= Succ.CanAssume && Succ.NeededAtEntry;
+  // First compute the least fixed point of blocks that can reach a Needs op before anything
+  // disables AFP, then compute the greatest fixed point within that reachable set. This keeps
+  // hoisting across loops that eventually reach FP while ensuring exitless pure-integer cycles
+  // never vacuously keep NeededAtEntry=true and hoist AFP checks onto non-FP paths.
+  if (AnyFirstNeeds) {
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (uint32_t ID = BlockCount; ID-- > 0;) {
+        auto& Block = Blocks[ID];
+        if (Block.NeededAtEntry || Block.First != Effect::None) {
+          continue;
+        }
+        for (uint32_t i = 0; i < Block.NumSuccs; ++i) {
+          const auto& Succ = Blocks[Out.SuccTargets[Block.SuccBegin + i]];
+          if (Succ.CanAssume && Succ.NeededAtEntry) {
+            Block.NeededAtEntry = true;
+            Changed = true;
+            break;
+          }
+        }
       }
-      const bool Needed = Block.First == Effect::None ? Block.NeededAtExit : Block.First == Effect::Needs;
-      Changed |= Needed != Block.NeededAtEntry;
-      Block.NeededAtEntry = Needed;
+    }
+
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (uint32_t ID = BlockCount; ID-- > 0;) {
+        auto& Block = Blocks[ID];
+        Block.NeededAtExit = Block.NumSuccs != 0;
+        for (uint32_t i = 0; i < Block.NumSuccs; ++i) {
+          const auto& Succ = Blocks[Out.SuccTargets[Block.SuccBegin + i]];
+          Block.NeededAtExit &= Succ.CanAssume && Succ.NeededAtEntry;
+        }
+        const bool Needed = Block.First == Effect::None ? Block.NeededAtExit : Block.First == Effect::Needs;
+        Changed |= Needed != Block.NeededAtEntry;
+        Block.NeededAtEntry = Needed;
+      }
     }
   }
 

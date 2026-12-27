@@ -53,7 +53,9 @@ private:
   fextl::vector<uint32_t> SuccTargets;
   fextl::vector<uint8_t> IsCallBlock;
   fextl::vector<std::pair<uint32_t, uint32_t>> BackEdges;
+  fextl::vector<std::pair<uint32_t, uint32_t>> CallBackEdges;
   fextl::vector<uint8_t> HasGuestOffsetOrEntry;
+  fextl::vector<uint8_t> CallCycleVisited;
   fextl::vector<uint32_t> PredHead;
   fextl::vector<PredEdge> PredEdges;
   fextl::vector<uint32_t> FwdStamp;
@@ -178,6 +180,7 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
   Out.SuccTargets.clear();
   Out.IsCallBlock.assign(BlockCount, 0);
   Out.BackEdges.clear();
+  Out.CallBackEdges.clear();
 
   auto AddEdge = [&](uint32_t SrcID, uint32_t DstID, bool CheckBackEdge) {
     if (Out.Succs[SrcID].Count == 0) {
@@ -238,6 +241,9 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
             Out.IsCallReturnBlock[ReturnBlock->ID] = 1;
           }
           AddEdge(SrcID, ReturnBlock->ID, /*CheckBackEdge=*/false);
+          if (BlockOrder[ReturnBlock->ID] < BlockOrder[SrcID]) {
+            Out.CallBackEdges.emplace_back(SrcID, ReturnBlock->ID);
+          }
         }
       } else if (ExitFnOp->Hint == IR::BranchHint::Return) {
         uint64_t InlineRIP {};
@@ -267,83 +273,171 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
     }
   }
 
-  Out.IsPureLeafRetDAG = AllBlocksLeafEligible && !HasAnyBackEdge && (HasIndirectReturn || HasNativeECExit);
-
-  if (!CheckTF && !BlockDebugging && HasAnyBackEdge && HasAnyCall) {
-    Out.PredHead.assign(BlockCount, ~0U);
-    Out.PredEdges.clear();
-    if (Out.PredEdges.capacity() < static_cast<size_t>(BlockCount) * 2) {
-      Out.PredEdges.reserve(static_cast<size_t>(BlockCount) * 2);
-    }
-    for (uint32_t u = 0; u < BlockCount; ++u) {
-      for (uint32_t i = 0; i < Out.Succs[u].Count; ++i) {
-        const uint32_t v = Out.SuccTargets[Out.Succs[u].Begin + i];
-        const uint32_t EdgeIdx = static_cast<uint32_t>(Out.PredEdges.size());
-        Out.PredEdges.push_back({u, Out.PredHead[v]});
-        Out.PredHead[v] = EdgeIdx;
+  if (AllBlocksLeafEligible && (HasIndirectReturn || HasNativeECExit)) {
+    if (!HasAnyBackEdge) {
+      Out.IsPureLeafRetDAG = true;
+    } else {
+      // Raw IR block order can contain backward jumps in acyclic DAGs (e.g. a shared epilogue
+      // placed before a cold branch). Verify exact acyclicity in O(V+E) via Kahn's algorithm
+      // before disqualifying a pure leaf-RET DAG.
+      Out.PredHead.assign(BlockCount, 0);
+      for (uint32_t u = 0; u < BlockCount; ++u) {
+        for (uint32_t i = 0; i < Out.Succs[u].Count; ++i) {
+          ++Out.PredHead[Out.SuccTargets[Out.Succs[u].Begin + i]];
+        }
       }
-    }
-
-    if (Out.FwdStamp.size() < BlockCount) {
-      Out.FwdStamp.resize(BlockCount, 0);
-    }
-    if (Out.BwdStamp.size() < BlockCount) {
-      Out.BwdStamp.resize(BlockCount, 0);
-    }
-    if (Out.Queue.capacity() < BlockCount) {
-      Out.Queue.reserve(BlockCount);
-    }
-
-    for (const auto& [SrcID, DstID] : Out.BackEdges) {
-      if (Out.IsCallLoopBackEdgeTarget[DstID]) {
-        continue;
-      }
-
-      const uint32_t Gen = Out.NextStampGen();
       Out.Queue.clear();
-      Out.FwdStamp[DstID] = Gen;
-      Out.Queue.push_back(DstID);
+      if (Out.Queue.capacity() < BlockCount) {
+        Out.Queue.reserve(BlockCount);
+      }
+      for (uint32_t u = 0; u < BlockCount; ++u) {
+        if (Out.PredHead[u] == 0) {
+          Out.Queue.push_back(u);
+        }
+      }
       for (size_t q = 0; q < Out.Queue.size(); ++q) {
         const uint32_t Cur = Out.Queue[q];
         for (uint32_t i = 0; i < Out.Succs[Cur].Count; ++i) {
           const uint32_t Nxt = Out.SuccTargets[Out.Succs[Cur].Begin + i];
-          if (Out.FwdStamp[Nxt] != Gen) {
-            Out.FwdStamp[Nxt] = Gen;
+          if (--Out.PredHead[Nxt] == 0) {
             Out.Queue.push_back(Nxt);
           }
         }
       }
+      Out.IsPureLeafRetDAG = (Out.Queue.size() == BlockCount);
+    }
+  }
 
-      Out.Queue.clear();
-      bool CycleHasCall = false;
-      if (Out.FwdStamp[SrcID] == Gen) {
-        Out.BwdStamp[SrcID] = Gen;
-        Out.Queue.push_back(SrcID);
+  if (!CheckTF && !BlockDebugging && HasAnyCall && (HasAnyBackEdge || !Out.CallBackEdges.empty())) {
+    bool PredBuilt = false;
+    auto EnsurePredGraph = [&]() {
+      if (PredBuilt) {
+        return;
+      }
+      PredBuilt = true;
+      Out.PredHead.assign(BlockCount, ~0U);
+      Out.PredEdges.clear();
+      if (Out.PredEdges.capacity() < static_cast<size_t>(BlockCount) * 2) {
+        Out.PredEdges.reserve(static_cast<size_t>(BlockCount) * 2);
+      }
+      for (uint32_t u = 0; u < BlockCount; ++u) {
+        for (uint32_t i = 0; i < Out.Succs[u].Count; ++i) {
+          const uint32_t v = Out.SuccTargets[Out.Succs[u].Begin + i];
+          const uint32_t EdgeIdx = static_cast<uint32_t>(Out.PredEdges.size());
+          Out.PredEdges.push_back({u, Out.PredHead[v]});
+          Out.PredHead[v] = EdgeIdx;
+        }
+      }
+    };
+
+    if (Out.Queue.capacity() < BlockCount) {
+      Out.Queue.reserve(BlockCount);
+    }
+
+    if (HasAnyBackEdge) {
+      if (Out.FwdStamp.size() < BlockCount) {
+        Out.FwdStamp.resize(BlockCount, 0);
+      }
+      if (Out.BwdStamp.size() < BlockCount) {
+        Out.BwdStamp.resize(BlockCount, 0);
+      }
+
+      for (const auto& [SrcID, DstID] : Out.BackEdges) {
+        if (Out.IsCallLoopBackEdgeTarget[DstID]) {
+          continue;
+        }
+
+        const uint32_t Gen = Out.NextStampGen();
+        Out.Queue.clear();
+        Out.FwdStamp[DstID] = Gen;
+        Out.Queue.push_back(DstID);
+        bool FwdSawCall = Out.IsCallBlock[DstID] != 0;
         for (size_t q = 0; q < Out.Queue.size(); ++q) {
           const uint32_t Cur = Out.Queue[q];
-          if (Out.IsCallBlock[Cur]) {
-            CycleHasCall = true;
-            break;
-          }
-          for (uint32_t Edge = Out.PredHead[Cur]; Edge != ~0U; Edge = Out.PredEdges[Edge].Next) {
-            const uint32_t Prev = Out.PredEdges[Edge].Pred;
-            if (Out.FwdStamp[Prev] == Gen && Out.BwdStamp[Prev] != Gen) {
-              Out.BwdStamp[Prev] = Gen;
-              Out.Queue.push_back(Prev);
+          for (uint32_t i = 0; i < Out.Succs[Cur].Count; ++i) {
+            const uint32_t Nxt = Out.SuccTargets[Out.Succs[Cur].Begin + i];
+            if (Out.FwdStamp[Nxt] != Gen) {
+              Out.FwdStamp[Nxt] = Gen;
+              FwdSawCall |= Out.IsCallBlock[Nxt] != 0;
+              Out.Queue.push_back(Nxt);
             }
           }
         }
-      }
 
-      if (CycleHasCall) {
-        if (Out.HasGuestOffsetOrEntry[DstID]) {
-          Out.IsCallLoopBackEdgeTarget[DstID] = 1;
+        bool CycleHasCall = false;
+        if (FwdSawCall && Out.FwdStamp[SrcID] == Gen) {
+          if (Out.IsCallBlock[DstID] || Out.IsCallBlock[SrcID]) {
+            CycleHasCall = true;
+          } else {
+            EnsurePredGraph();
+            Out.Queue.clear();
+            Out.BwdStamp[SrcID] = Gen;
+            Out.Queue.push_back(SrcID);
+            for (size_t q = 0; q < Out.Queue.size(); ++q) {
+              const uint32_t Cur = Out.Queue[q];
+              if (Out.IsCallBlock[Cur]) {
+                CycleHasCall = true;
+                break;
+              }
+              for (uint32_t Edge = Out.PredHead[Cur]; Edge != ~0U; Edge = Out.PredEdges[Edge].Next) {
+                const uint32_t Prev = Out.PredEdges[Edge].Pred;
+                if (Out.FwdStamp[Prev] == Gen && Out.BwdStamp[Prev] != Gen) {
+                  Out.BwdStamp[Prev] = Gen;
+                  Out.Queue.push_back(Prev);
+                }
+              }
+            }
+          }
+        }
+
+        if (CycleHasCall) {
+          if (Out.HasGuestOffsetOrEntry[DstID]) {
+            Out.IsCallLoopBackEdgeTarget[DstID] = 1;
+          } else {
+            // Defensive fallback: if a cycle back-edge target has no guest instruction offset,
+            // keep inline suspend checks on post-CALL returns in this multiblock, and continue
+            // scanning remaining back-edges so enclosing caller loop headers keep their checks.
+            Out.IsCallReturnBlock.assign(BlockCount, 0);
+            continue;
+          }
+        }
+      }
+    }
+
+    // Also guard cycles whose only backward edge in IR order is a CALL -> CallReturnBlock edge
+    // (e.g. bottom-tested loops where CallReturnBlock precedes the CALL block). Stop traversal
+    // at blocks already marked IsCallLoopBackEdgeTarget so checked cycles never get duplicate checks.
+    for (const auto& [CallSrc, RetDst] : Out.CallBackEdges) {
+      if (Out.IsCallLoopBackEdgeTarget[RetDst] || Out.IsCallLoopBackEdgeTarget[CallSrc]) {
+        continue;
+      }
+      Out.CallCycleVisited.assign(BlockCount, 0);
+      Out.Queue.clear();
+      Out.CallCycleVisited[RetDst] = 1;
+      Out.Queue.push_back(RetDst);
+      bool ReachesCallSrc = false;
+      for (size_t q = 0; q < Out.Queue.size(); ++q) {
+        const uint32_t Cur = Out.Queue[q];
+        for (uint32_t i = 0; i < Out.Succs[Cur].Count; ++i) {
+          const uint32_t Nxt = Out.SuccTargets[Out.Succs[Cur].Begin + i];
+          if (Nxt == CallSrc) {
+            ReachesCallSrc = true;
+            break;
+          }
+          if (!Out.CallCycleVisited[Nxt] && !Out.IsCallLoopBackEdgeTarget[Nxt]) {
+            Out.CallCycleVisited[Nxt] = 1;
+            Out.Queue.push_back(Nxt);
+          }
+        }
+        if (ReachesCallSrc) {
+          break;
+        }
+      }
+      if (ReachesCallSrc) {
+        if (Out.HasGuestOffsetOrEntry[RetDst]) {
+          Out.IsCallLoopBackEdgeTarget[RetDst] = 1;
         } else {
-          // Defensive fallback: if a cycle back-edge target has no guest instruction offset,
-          // keep inline suspend checks on post-CALL returns in this multiblock, and continue
-          // scanning remaining back-edges so enclosing caller loop headers keep their checks.
           Out.IsCallReturnBlock.assign(BlockCount, 0);
-          continue;
         }
       }
     }
