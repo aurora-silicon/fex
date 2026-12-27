@@ -142,30 +142,24 @@ struct CodeBuffer {
 
   CodeBufferAllocation AtomicAllocateBuffer(size_t Size) {
     Size = FEXCore::AlignUp(Size, 16);
-    LOGMAN_THROW_A_FMT(reinterpret_cast<uintptr_t>(CodeBufferOffset.load()) % 16 == 0, "Buffer needs to always be 16B aligned!");
 
     auto ExpectedOffset = CodeBufferOffset.load(std::memory_order_relaxed);
-    auto DesiredOffset = ExpectedOffset + Size;
+    LOGMAN_THROW_A_FMT(reinterpret_cast<uintptr_t>(ExpectedOffset) % 16 == 0, "Buffer needs to always be 16B aligned!");
 
-    if (DesiredOffset > CodeBufferEnd) {
-      // Couldn't fit.
-      return {};
-    }
-
-    while (!CodeBufferOffset.compare_exchange_strong(ExpectedOffset, DesiredOffset)) {
-      DesiredOffset = ExpectedOffset + Size;
-
-      if (DesiredOffset > CodeBufferEnd) {
+    while (true) {
+      if (static_cast<size_t>(CodeBufferEnd - ExpectedOffset) < Size) {
         // Couldn't fit.
         return {};
       }
-    }
 
-    // Managed to fit.
-    return {
-      .BufferBase = Ptr,
-      .BufferAllocationOffset = ExpectedOffset,
-    };
+      if (CodeBufferOffset.compare_exchange_weak(ExpectedOffset, ExpectedOffset + Size, std::memory_order_release, std::memory_order_relaxed)) {
+        // Managed to fit.
+        return {
+          .BufferBase = Ptr,
+          .BufferAllocationOffset = ExpectedOffset,
+        };
+      }
+    }
   }
 
   // Has the kernel provide the memory for the next Size bytes of code. Other threads may be writing code there already.
@@ -189,7 +183,12 @@ struct CodeBuffer {
 
   // Returns the num of bytes currently allocated from the allocator.
   size_t AllocatedSpaceUsed() const {
-    return CodeBufferOffset - Ptr;
+    return CodeBufferOffset.load(std::memory_order_acquire) - Ptr;
+  }
+
+  // Advisory relaxed snapshot for hot threshold checks (e.g. RequestNextIfNearlyFull).
+  size_t AllocatedSpaceUsedRelaxed() const {
+    return CodeBufferOffset.load(std::memory_order_relaxed) - Ptr;
   }
 
   // Returns the number of immutable bytes reserved at offset 0 (e.g. ARM64EC trampoline island).
@@ -200,7 +199,7 @@ struct CodeBuffer {
   // Trivially reset the allocator (preserving any immutable offset-0 trampoline island).
   void Reset() {
     BlockStarts.Reset(AllocatedSpaceUsed());
-    CodeBufferOffset = Ptr + ReservedHeaderBytes;
+    CodeBufferOffset.store(Ptr + ReservedHeaderBytes, std::memory_order_release);
   }
 
   // Returns the base of the buffer.
@@ -283,7 +282,7 @@ public:
   // Asks for the move to the next generation if Buffer, the latest one, is nearly full. All threads can go on in Buffer while the next one
   // gets their blocks. Without that, the first one that finds no space left would have to compile everything it runs meanwhile.
   void RequestNextIfNearlyFull(CodeBuffer& Buffer) {
-    if (Buffer.AllocatedSpaceUsed() >= Buffer.UsableSize() / 8 * 7 && !Buffer.NearlyFull.load(std::memory_order_relaxed) &&
+    if (Buffer.AllocatedSpaceUsedRelaxed() >= Buffer.UsableSize() / 8 * 7 && !Buffer.NearlyFull.load(std::memory_order_relaxed) &&
         !Buffer.NearlyFull.exchange(true, std::memory_order_relaxed)) {
       RetirePending.store(true, std::memory_order_release);
     }
@@ -310,8 +309,7 @@ public:
 
   // Returns the latest CodeBuffer without allocating one. May be nullptr before the first allocation.
   CodeBuffer* GetLatestIfAllocated() const {
-    std::scoped_lock lk {LatestMutex};
-    return Latest.get();
+    return LatestRaw.load(std::memory_order_acquire);
   }
 
 #ifndef _WIN32
@@ -327,6 +325,7 @@ private:
 
   mutable FEXCore::ForkableUniqueMutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
+  std::atomic<CodeBuffer*> LatestRaw {nullptr};
   // See PrepareNextCodeBuffer
   fextl::shared_ptr<CodeBuffer> Next;
   fextl::vector<fextl::shared_ptr<CodeBuffer>> Replaced;

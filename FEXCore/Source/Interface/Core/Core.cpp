@@ -817,10 +817,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       bool CanTrackValidateSpans = !Counted && CodeBlocks.size() == 1 && BlockInfo->EntryPoints.size() == 1 &&
                                    *BlockInfo->EntryPoints.begin() == GuestRIP && BlockInfo->CodePages.size() == 1 &&
                                    (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || CodeBlocks.front().ForceFullSMCDetection);
-      fextl::vector<const IR::IROp_ValidateCode*> ValidateCheckOps;
-      if (CanTrackValidateSpans) {
-        ValidateCheckOps.reserve(GuestToHostMap::MAX_SMC_VARIANT_SPANS);
-      }
+      std::array<const IR::IROp_ValidateCode*, GuestToHostMap::MAX_SMC_VARIANT_SPANS> ValidateCheckOps {};
+      size_t ValidateCheckOpCount {};
 
       auto* OpDisp = Thread->OpDispatcher.get();
       OpDisp->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
@@ -832,13 +830,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       const uint64_t LastFoldedBranch = BlockInfo->LastFoldedBranch;
       const bool HardwareTSO = SupportsHardwareTSO;
       const bool HasForceTSOInsts = !HardwareTSO && !ForceTSOInstructions.empty();
-      if (HardwareTSO) {
-        OpDisp->SetForceTSO(IR::ForceTSOMode::NoOverride);
-      }
+      IR::ForceTSOMode CurrentForceTSO = IR::ForceTSOMode::NoOverride;
+      OpDisp->SetForceTSO(IR::ForceTSOMode::NoOverride);
 
 #ifdef ZYDIS_DISASSEMBLER
+      const bool X86Disassemble = FEXCore::Config::Get_X86DISASSEMBLE();
       const auto ZydisMachineMode = Config.Is64BitMode ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LEGACY_32;
-      if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+      if (X86Disassemble) {
         const uint64_t DecodedMin = Thread->FrontendDecoder->DecodedMinAddress;
         const uint64_t DecodedMax = Thread->FrontendDecoder->DecodedMaxAddress;
         LogMan::Msg::IFmt("Guest x86 Begin (RIP={:#x}, {:#x}-{:#x})", GuestRIP, DecodedMin, DecodedMax);
@@ -855,7 +853,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         bool HadInvalidInst {false};
 
 #ifdef ZYDIS_DISASSEMBLER
-        if (FEXCore::Config::Get_X86DISASSEMBLE() && CodeBlocks.size() > 1) {
+        if (X86Disassemble && CodeBlocks.size() > 1) {
           LogMan::Msg::IFmt("  Block {} Entry={:#x} NumInsts={}", j, Block.Entry, Block.NumInstructions);
         }
 #endif
@@ -927,7 +925,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           const FEXCore::X86Tables::X86InstInfo* TableInfo = DecodedInfo->TableInfo;
 
 #ifdef ZYDIS_DISASSEMBLER
-          if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+          if (X86Disassemble) [[unlikely]] {
             const uint8_t* InstBytes = reinterpret_cast<const uint8_t*>(InstAddress);
             ZydisDisassembledInstruction ZydisInst;
             if (ZYAN_SUCCESS(ZydisDisassembleIntel(ZydisMachineMode, InstAddress, InstBytes, DecodedInfo->InstSize, &ZydisInst))) {
@@ -992,11 +990,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
               if (Block.ForceFullSMCDetection) {
                 InlineCheck = Check.first;
                 if (CanTrackValidateSpans) {
-                  if (ValidateCheckOps.size() < GuestToHostMap::MAX_SMC_VARIANT_SPANS) {
-                    ValidateCheckOps.push_back(Check.first);
+                  if (ValidateCheckOpCount < ValidateCheckOps.size()) {
+                    ValidateCheckOps[ValidateCheckOpCount++] = Check.first;
                   } else {
                     CanTrackValidateSpans = false;
-                    ValidateCheckOps.clear();
+                    ValidateCheckOpCount = 0;
                   }
                 }
               }
@@ -1044,7 +1042,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
                       } else if (LeafInst->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) {
                         LeafForceTSO = IR::ForceTSOMode::ForceEnabled;
                       }
-                      OpDisp->SetForceTSO(LeafForceTSO);
+                      if (LeafForceTSO != CurrentForceTSO) [[unlikely]] {
+                        CurrentForceTSO = LeafForceTSO;
+                        OpDisp->SetForceTSO(LeafForceTSO);
+                      }
                     }
 
                     std::invoke(LeafTableInfo->OpcodeDispatcher.OpDispatch, OpDisp, LeafInst);
@@ -1165,7 +1166,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
                 } else if (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO) [[unlikely]] {
                   ForceTSO = IR::ForceTSOMode::ForceEnabled;
                 }
-                OpDisp->SetForceTSO(ForceTSO);
+                if (ForceTSO != CurrentForceTSO) [[unlikely]] {
+                  CurrentForceTSO = ForceTSO;
+                  OpDisp->SetForceTSO(ForceTSO);
+                }
               }
 
               if (BlockSwitchTable && InstAddress == BlockSwitchTable->LoadPC) [[unlikely]] {
@@ -1273,15 +1277,16 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       }
 
 #ifdef ZYDIS_DISASSEMBLER
-      if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+      if (X86Disassemble) {
         LogMan::Msg::IFmt("Guest x86 End");
       }
 #endif
 
       Thread->OpDispatcher->Finalize();
-      if (CanTrackValidateSpans && !ValidateCheckOps.empty()) {
-        ValidateSpans.reserve(ValidateCheckOps.size());
-        for (const auto* CheckOp : ValidateCheckOps) {
+      if (CanTrackValidateSpans && ValidateCheckOpCount != 0) {
+        ValidateSpans.reserve(ValidateCheckOpCount);
+        for (size_t Idx = 0; Idx < ValidateCheckOpCount; ++Idx) {
+          const auto* CheckOp = ValidateCheckOps[Idx];
           ValidateSpans.push_back({static_cast<uint64_t>(CheckOp->GuestEntryOffset), CheckOp->CodeLength, CheckOp->CRC});
         }
       }
@@ -1513,12 +1518,16 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   // The hook for Mono's back-patcher is in the unit that starts at MonoBackpatcherBlock, and has to see all of its writes. A counted unit
   // has only one block of it, so there are no new ones once Mono is loaded.
   const bool Counting = NumCountedUnits.load(std::memory_order_relaxed) < MaxCountedUnits && !AreMonoHacksActive();
+  const bool HasTwoStepMode = Config.HotCount() > 0 && Config.Multiblock;
   const auto FindStart = [&]() {
-    const bool FromStart = !Alone && (Reason == CompileReason::Hot || (Reason == CompileReason::Miss && MaxInst == 0 && !Counting));
+    const bool FromStart =
+      HasTwoStepMode && !Alone && (Reason == CompileReason::Hot || (Reason == CompileReason::Miss && MaxInst == 0 && !Counting));
     return FromStart ? Thread->LookupCache->FindFunctionStart(GuestRIP) : GuestRIP;
   };
+  const auto InitialReason = Reason;
   const auto LockRIP = FindStart();
   std::unique_lock EntryCompileLock(EntryCompileLocks[(LockRIP ^ (LockRIP >> 10) ^ (LockRIP >> 20)) % EntryCompileLocks.size()], std::try_to_lock);
+  const bool WasContended = !EntryCompileLock.owns_lock();
 
   // Is the code in the cache?
   // The backends only check L1 and L2, not L3
@@ -1526,7 +1535,7 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
     return HostCode;
   }
 
-  if (!EntryCompileLock.owns_lock()) {
+  if (WasContended) {
     EntryCompileLock.lock();
     if (auto HostCode = Find()) {
       return HostCode;
@@ -1553,17 +1562,29 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
 
   // The address that is about to run. GuestRIP is where the unit starts.
   const uint64_t WantedRIP = GuestRIP;
-  GuestRIP = FindStart();
+  if (WasContended || Reason != InitialReason) {
+    GuestRIP = FindStart();
+  } else {
+    GuestRIP = LockRIP;
+  }
 
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
   const bool IsFileBacked = Region && Region->FileStartVA != 0;
+  // QueryGuestExecutableRange result for GuestRIP is invariant while CodeInvalidationMutex is held shared;
+  // cache lazily across TwoSteps, DiskCache::Lookup, and DiskCache::Store to avoid redundant VMA/SMC lock queries.
+  std::optional<HLE::ExecutableRangeInfo> CachedExecRange;
+  const auto GetExecRange = [&]() -> const HLE::ExecutableRangeInfo& {
+    if (!CachedExecRange) {
+      CachedExecRange = SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+    }
+    return *CachedExecRange;
+  };
   // Debug symbols and the code map for the offline compiler describe whole units. The disk cache stores whole units as well: the code that
   // runs only a few times is most of what a short program runs, and the next start would have to translate it again.
   // Inline-SMC units skip TwoSteps so BlockRecord / ValidateSpans / SMCVariants / LiteralLiveSMC work from the first compile.
-  const bool TwoSteps = Reason == CompileReason::Miss && Counting && Config.HotCount() > 0 && Config.Multiblock && MaxInst == 0 &&
-                        !Config.GDBSymbols() && !CodeMapWriter && !DiskCache.CanHaveBlock(IsFileBacked) &&
-                        Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL &&
-                        !SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP).NeedsInlineSMCChecks;
+  const bool TwoSteps = Reason == CompileReason::Miss && Counting && HasTwoStepMode && MaxInst == 0 && !Config.GDBSymbols() &&
+                        !CodeMapWriter && !DiskCache.CanHaveBlock(IsFileBacked) && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL &&
+                        !GetExecRange().NeedsInlineSMCChecks;
   const auto Kind = Reason == CompileReason::Hot || WantedRIP != GuestRIP ? Frontend::Decoder::UnitKind::Hot :
                     TwoSteps                                              ? Frontend::Decoder::UnitKind::Counted :
                                                                             Frontend::Decoder::UnitKind::Whole;
@@ -1573,7 +1594,7 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   std::optional<uint64_t> DiskCacheGuestCodeKey;
   {
     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
-    Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
+    Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey, &CachedExecRange);
     if (Hit && !DiskCache.IsValidating()) {
       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
       if (LoadedCode.BlockBegin) {
@@ -1641,22 +1662,18 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   if (Config.BlockJITNaming()) {
     auto FragmentBasePtr = CompiledCode.BlockBegin;
 
-    auto GuestRIPLookup = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
-
     if (DebugData->Subblocks.size()) {
       for (auto& Subblock : DebugData->Subblocks) {
         auto BlockBasePtr = FragmentBasePtr + Subblock.HostCodeOffset;
-        if (GuestRIPLookup) {
-          Symbols.Register(Thread->SymbolBuffer.get(), BlockBasePtr, CompiledCode.Size, GuestRIPLookup->FileInfo.Filename,
-                           GuestRIP - GuestRIPLookup->FileStartVA);
+        if (Region) {
+          Symbols.Register(Thread->SymbolBuffer.get(), BlockBasePtr, CompiledCode.Size, Region->FileInfo.Filename, GuestRIP - Region->FileStartVA);
         } else {
           Symbols.Register(Thread->SymbolBuffer.get(), BlockBasePtr, GuestRIP, Subblock.HostCodeSize);
         }
       }
     } else {
-      if (GuestRIPLookup) {
-        Symbols.Register(Thread->SymbolBuffer.get(), FragmentBasePtr, CompiledCode.Size, GuestRIPLookup->FileInfo.Filename,
-                         GuestRIP - GuestRIPLookup->FileStartVA);
+      if (Region) {
+        Symbols.Register(Thread->SymbolBuffer.get(), FragmentBasePtr, CompiledCode.Size, Region->FileInfo.Filename, GuestRIP - Region->FileStartVA);
       } else {
         Symbols.Register(Thread->SymbolBuffer.get(), FragmentBasePtr, GuestRIP, CompiledCode.Size);
       }
@@ -1664,14 +1681,13 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
   }
 
   if (Config.LibraryJITNaming() || Config.GDBSymbols()) {
-    auto MappedSection = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
-    if (MappedSection) {
+    if (Region) {
       if (Config.LibraryJITNaming()) {
-        Symbols.RegisterNamedRegion(Thread->SymbolBuffer.get(), CodePtr, DebugData->HostCodeSize, MappedSection->FileInfo.Filename);
+        Symbols.RegisterNamedRegion(Thread->SymbolBuffer.get(), CodePtr, DebugData->HostCodeSize, Region->FileInfo.Filename);
       }
 
       if (Config.GDBSymbols()) {
-        GDBJITRegister(MappedSection->FileInfo, MappedSection->FileStartVA, GuestRIP, (uintptr_t)CodePtr, *DebugData);
+        GDBJITRegister(Region->FileInfo, Region->FileStartVA, GuestRIP, (uintptr_t)CodePtr, *DebugData);
       }
     }
   }
@@ -1691,7 +1707,8 @@ ContextImpl::CompileBlockLocked(FEXCore::Core::CpuStateFrame* Frame, uint64_t Gu
         Relocations = *DebugData->Relocations;
       }
       std::span<const uint8_t> GuestCode = {reinterpret_cast<const uint8_t*>(StartAddr), Length};
-      DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
+      DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo,
+                      CachedExecRange ? &*CachedExecRange : nullptr);
     }
 
     if (CodeMapWriter && Region && Region->FileStartVA != 0) {
@@ -2387,6 +2404,8 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
   fextl::vector<CopiedBlocks> Copies;
   fextl::vector<GuestToHostMap::CarriedPageBuildItem> PendingPageEntries;
   PendingPageEntries.reserve(Search.NumFound() + Search.NumFound() / 4);
+  fextl::vector<uint64_t> NewBegins;
+  NewBegins.reserve(BlocksPerStep);
   size_t NumCopied = 0;
   const auto CopyNext = [&] {
     const auto Survivors = Search.Take(BlocksPerStep, BytesPerStep);
@@ -2406,8 +2425,7 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
     // A block that another thread is patching right now is left out, with 0 for its copy. If it runs again, ReuseRetiredBlock can still
     // copy it.
     auto Dest = Copy.Begin;
-    fextl::vector<uint64_t> NewBegins;
-    NewBegins.reserve(Survivors.Blocks.size());
+    NewBegins.clear();
     for (const auto& Block : Survivors.Blocks) {
       if (!CPU::CPUBackend::TryLockBlock(Block.Begin)) {
         NewBegins.push_back(0);
@@ -2451,7 +2469,11 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
 
   // Link the copies again where the target is in the newest generation, so that threads don't come back to link them one exit at a time.
   for (const auto& Copy : Copies) {
+    if (Copy.Exits.empty()) {
+      continue;
+    }
     RunRetireStep([&] {
+      bool AnyLinked = false;
       {
         auto ReadLock = Map.AcquireReadLock();
         std::lock_guard LinksLk(Map.BlockLinksLock);
@@ -2462,11 +2484,14 @@ void ContextImpl::CarrySurvivingBlocks(CPU::CodeBuffer& Source, CPU::CodeBuffer&
           if (Entry && !Entry->Counted && !Map.BlockLinks->contains({GuestRIP, Record})) {
             if (auto NewDelinker = CPU::Arm64JITCore::LinkCarriedExit(Record, Delinker, Entry->HostCode)) {
               Map.AddBlockLinkLocked(GuestRIP, Record, NewDelinker);
+              AnyLinked = true;
             }
           }
         }
       }
-      ARMEmitter::Emitter::ClearICache(Copy.Begin, Copy.Size);
+      if (AnyLinked) {
+        ARMEmitter::Emitter::ClearICache(Copy.Begin, Copy.Size);
+      }
       return false;
     });
   }

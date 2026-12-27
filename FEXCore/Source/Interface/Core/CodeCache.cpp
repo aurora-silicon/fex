@@ -24,8 +24,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <git_version.h>
 #include <limits>
+#include <optional>
 
 #include <span>
 #include <xxhash.h>
@@ -350,6 +352,28 @@ struct CodeCacheHeader {
 template<typename T>
 concept OrderedContainer = requires { typename T::key_compare; };
 
+static void FlushWriteBuffer(int fd, fextl::vector<uint64_t>& Buf) {
+  if (Buf.empty()) {
+    return;
+  }
+  const auto* Ptr = reinterpret_cast<const uint8_t*>(Buf.data());
+  size_t Remaining = Buf.size() * sizeof(uint64_t);
+  while (Remaining > 0) {
+    const ssize_t Written = ::write(fd, Ptr, Remaining);
+    if (Written <= 0) {
+#ifndef _WIN32
+      if (Written < 0 && errno == EINTR) {
+        continue;
+      }
+#endif
+      break;
+    }
+    Ptr += Written;
+    Remaining -= static_cast<size_t>(Written);
+  }
+  Buf.clear();
+}
+
 bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const ExecutableFileSectionInfo& SourceBinary, uint64_t SerializedBaseAddress) {
   auto CodeBuffer = CTX.GetLatest();
   auto& LookupCache = *Thread.LookupCache->Shared;
@@ -369,6 +393,10 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
   header.SerializedBaseAddress = SerializedBaseAddress;
   ::write(fd, &header, sizeof(header));
 
+  constexpr size_t WriteBatchWords = 8192; // 64 KiB
+  fextl::vector<uint64_t> WriteBuf;
+  WriteBuf.reserve(WriteBatchWords);
+
   // Dump guest<->host block mappings
   {
     // Cache contents must be deterministic, so copy the unordered block list and then sort by key
@@ -381,23 +409,26 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
     }
     std::ranges::sort(BlockList);
 
+    const auto BufferBase = reinterpret_cast<uintptr_t>(CodeBuffer->GetBufferBase());
     for (auto [Guest, Host] : BlockList) {
       static_assert(sizeof(Host->HostCode) == 8, "Breaking change in code cache data layout");
       const auto Pages = Host->CodePages();
       static_assert(sizeof(Pages[0]) == 8, "Breaking change in code cache data layout");
 
-      Guest -= SourceBinary.FileStartVA;
-      ::write(fd, &Guest, sizeof(Guest));
-      uint64_t HostCode = Host->HostCode - reinterpret_cast<uintptr_t>(CodeBuffer->GetBufferBase());
-      ::write(fd, &HostCode, sizeof(HostCode));
-      uint64_t NumCodePages = Pages.size();
-      ::write(fd, &NumCodePages, sizeof(NumCodePages));
+      const size_t EntryWords = 3 + Pages.size();
+      if (!WriteBuf.empty() && WriteBuf.size() + EntryWords > WriteBatchWords) {
+        FlushWriteBuffer(fd, WriteBuf);
+      }
+
+      WriteBuf.push_back(Guest - SourceBinary.FileStartVA);
+      WriteBuf.push_back(Host->HostCode - BufferBase);
+      WriteBuf.push_back(Pages.size());
       LOGMAN_THROW_A_FMT(std::ranges::is_sorted(Pages), "Code pages aren't sorted");
       for (auto CodePage : Pages) {
-        CodePage -= SourceBinary.FileStartVA;
-        ::write(fd, &CodePage, sizeof(CodePage));
+        WriteBuf.push_back(CodePage - SourceBinary.FileStartVA);
       }
     }
+    FlushWriteBuffer(fd, WriteBuf);
   }
 
   // Dump relocations
@@ -434,15 +465,18 @@ bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const Execut
   // Dump code pages
   static_assert(OrderedContainer<decltype(LookupCache.CodePages)>, "Non-deterministic data source");
   for (const auto& [PageIndex, Entrypoints] : LookupCache.CodePages) {
-    uint64_t PageAddr = (PageIndex << 12) - SourceBinary.FileStartVA;
-    ::write(fd, &PageAddr, sizeof(PageAddr));
-    uint64_t NumEntrypoints = Entrypoints.size();
-    ::write(fd, &NumEntrypoints, sizeof(NumEntrypoints));
+    const size_t EntryWords = 2 + Entrypoints.size();
+    if (!WriteBuf.empty() && WriteBuf.size() + EntryWords > WriteBatchWords) {
+      FlushWriteBuffer(fd, WriteBuf);
+    }
+
+    WriteBuf.push_back((PageIndex << 12) - SourceBinary.FileStartVA);
+    WriteBuf.push_back(Entrypoints.size());
     for (uint64_t Entrypoint : Entrypoints) {
-      Entrypoint -= SourceBinary.FileStartVA;
-      ::write(fd, &Entrypoint, sizeof(Entrypoint));
+      WriteBuf.push_back(Entrypoint - SourceBinary.FileStartVA);
     }
   }
+  FlushWriteBuffer(fd, WriteBuf);
 
   return true;
 }
@@ -573,11 +607,9 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
   LogMan::Msg::IFmt("            successfully validated cache");
 }
 
-static inline void ApplySymbolLiteralRelocation(ContextImpl& CTX, const CPU::RelocNamedSymbolLiteral::NamedSymbol Symbol,
-                                                uint64_t GuestEntry, CPU::Arm64Emitter& Emitter, bool ForStorage) {
-  // Generate a literal so we can place it
-  uint64_t Pointer = ForStorage ? 0 : GetNamedSymbolLiteral(CTX, Symbol);
-  Emitter.dc64(Pointer);
+static inline void WriteLiteral64(std::span<std::byte> Code, size_t Offset, uint64_t Value) {
+  LOGMAN_THROW_A_FMT(Offset <= Code.size_bytes() && sizeof(Value) <= Code.size_bytes() - Offset, "Invalid relocation offset");
+  ::memcpy(Code.data() + Offset, &Value, sizeof(Value));
 }
 
 static inline bool
@@ -590,10 +622,6 @@ ApplyThunkMoveRelocation(ContextImpl& CTX, const IR::SHA256Sum* Symbol, uint32_t
   // But forcing 6-byte broke relocations.
   Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Pointer, CPU::Arm64Emitter::PadType::DOPAD);
   return true;
-}
-
-static inline void ApplyRIPLiteralRelocation(ContextImpl& CTX, uint64_t GuestRIP, uint64_t GuestEntry, CPU::Arm64Emitter& Emitter) {
-  Emitter.dc64(GuestEntry + GuestRIP);
 }
 
 static inline void
@@ -625,10 +653,6 @@ static inline void ApplyPatchableDataRelocation(uint64_t SiteAddress, uint8_t Va
   Emitter.LoadPatchableConstant(ARMEmitter::Register(RegisterIndex), Value, MaxInsns);
 }
 
-static inline void ApplyPatchableRIPLiteralRelocation(uint64_t SiteAddress, uint8_t ValueSize, CPU::Arm64Emitter& Emitter) {
-  Emitter.dc64(SiteAddress + ValueSize + ReadLiveGuestData(SiteAddress, ValueSize));
-}
-
 static inline bool ApplyPatchableRIPMoveRelocation(uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
   const uint64_t Target = SiteAddress + ValueSize + ReadLiveGuestData(SiteAddress, ValueSize);
   const uint8_t MaxInsns = CPU::Arm64Emitter::GetPatchableMoveInsns(CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, ValueSize);
@@ -648,51 +672,78 @@ static inline void ApplyPatchableCRCMoveRelocation(uint64_t SiteAddress, uint8_t
 bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::byte> Code,
                                            std::span<const DiskCache::BlobSmallRelocation> SmallRelocs,
                                            std::span<const DiskCache::BlobThunkRelocation> ThunkRelocs) {
-  CPU::Arm64Emitter Emitter(&CTX, Code.data(), Code.size_bytes());
-  for (auto& Reloc : SmallRelocs) {
+  if (SmallRelocs.empty() && ThunkRelocs.empty()) {
+    return true;
+  }
+
+  // Construct Arm64Emitter lazily: literal-only blocks (the common DiskCache case) only need direct 64-bit writes.
+  std::optional<CPU::Arm64Emitter> Emitter;
+  auto GetEmitter = [&](size_t Offset) -> CPU::Arm64Emitter& {
+    if (!Emitter) {
+      Emitter.emplace(&CTX, Code.data(), Code.size_bytes());
+    }
+    Emitter->SetCursorOffset(Offset);
+    return *Emitter;
+  };
+
+  uint64_t CachedExitLinkerAddr = 0;
+  bool HasExitLinkerAddr = false;
+
+  for (const auto& Reloc : SmallRelocs) {
     LOGMAN_THROW_A_FMT(Reloc.Offset < Code.size_bytes(), "Invalid relocation offset");
-    Emitter.SetCursorOffset(Reloc.Offset);
     switch ((CPU::RelocationTypes)Reloc.Type) {
     case FEXCore::CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL: {
-      ApplySymbolLiteralRelocation(CTX, (CPU::RelocNamedSymbolLiteral::NamedSymbol)Reloc.Named.Symbol, GuestEntry, Emitter, false);
+      const auto Symbol = static_cast<CPU::RelocNamedSymbolLiteral::NamedSymbol>(Reloc.Named.Symbol);
+      uint64_t Pointer;
+      if (Symbol == CPU::RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER) [[likely]] {
+        if (!HasExitLinkerAddr) {
+          CachedExitLinkerAddr = GetNamedSymbolLiteral(CTX, Symbol);
+          HasExitLinkerAddr = true;
+        }
+        Pointer = CachedExitLinkerAddr;
+      } else {
+        Pointer = GetNamedSymbolLiteral(CTX, Symbol);
+      }
+      WriteLiteral64(Code, Reloc.Offset, Pointer);
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_LITERAL: {
-      ApplyRIPLiteralRelocation(CTX, Reloc.RIPLiteral.GuestRIP, GuestEntry, Emitter);
+      WriteLiteral64(Code, Reloc.Offset, GuestEntry + Reloc.RIPLiteral.GuestRIP);
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE: {
-      ApplyRIPMoveRelocation(CTX, Reloc.RIPMove.GuestRIP, Reloc.RIPMove.RegisterIndex, GuestEntry, Emitter);
+      ApplyRIPMoveRelocation(CTX, Reloc.RIPMove.GuestRIP, Reloc.RIPMove.RegisterIndex, GuestEntry, GetEmitter(Reloc.Offset));
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_DATA_MOVE: {
       ApplyPatchableDataRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
-                                   Reloc.PatchableData.RegisterIndex, Emitter);
+                                   Reloc.PatchableData.RegisterIndex, GetEmitter(Reloc.Offset));
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_LITERAL: {
-      ApplyPatchableRIPLiteralRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize, Emitter);
+      const uint64_t SiteAddress = GuestEntry + Reloc.PatchableData.SiteOffset;
+      WriteLiteral64(Code, Reloc.Offset,
+                     SiteAddress + Reloc.PatchableData.ValueSize + ReadLiveGuestData(SiteAddress, Reloc.PatchableData.ValueSize));
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE: {
       if (!ApplyPatchableRIPMoveRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
-                                           Reloc.PatchableData.RegisterIndex, Emitter)) {
+                                           Reloc.PatchableData.RegisterIndex, GetEmitter(Reloc.Offset))) {
         return false;
       }
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_CRC_MOVE: {
       ApplyPatchableCRCMoveRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
-                                      Reloc.PatchableData.RegisterIndex, Emitter);
+                                      Reloc.PatchableData.RegisterIndex, GetEmitter(Reloc.Offset));
       break;
     }
     default: ERROR_AND_DIE_FMT("Unknown packed relocation type {}", ToUnderlying((CPU::RelocationTypes)Reloc.Type));
     }
   }
-  for (auto& Reloc : ThunkRelocs) {
+  for (const auto& Reloc : ThunkRelocs) {
     LOGMAN_THROW_A_FMT(Reloc.Offset < Code.size_bytes(), "Invalid relocation offset");
-    Emitter.SetCursorOffset(Reloc.Offset);
-    if (!ApplyThunkMoveRelocation(CTX, (const IR::SHA256Sum*)Reloc.SymbolHash, Reloc.RegisterIndex, Emitter, false)) {
+    if (!ApplyThunkMoveRelocation(CTX, (const IR::SHA256Sum*)Reloc.SymbolHash, Reloc.RegisterIndex, GetEmitter(Reloc.Offset), false)) {
       return false;
     }
   }
@@ -701,7 +752,22 @@ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::b
 
 bool CodeCache::ApplyCodeRelocations(uint64_t GuestEntry, std::span<std::byte> Code,
                                      std::span<const FEXCore::CPU::Relocation> EntryRelocations, bool ForStorage, size_t CodeBaseOffset) {
-  CPU::Arm64Emitter Emitter(&CTX, Code.data(), Code.size_bytes());
+  if (EntryRelocations.empty()) {
+    return true;
+  }
+
+  std::optional<CPU::Arm64Emitter> Emitter;
+  auto GetEmitter = [&](size_t Offset) -> CPU::Arm64Emitter& {
+    if (!Emitter) {
+      Emitter.emplace(&CTX, Code.data(), Code.size_bytes());
+    }
+    Emitter->SetCursorOffset(Offset);
+    return *Emitter;
+  };
+
+  uint64_t CachedExitLinkerAddr = 0;
+  bool HasExitLinkerAddr = false;
+
   for (size_t j = 0; j < EntryRelocations.size(); ++j) {
     const FEXCore::CPU::Relocation& Reloc = EntryRelocations[j];
     const size_t WriteSize = GetCodeRelocationWriteSize(Reloc.Header.Type);
@@ -718,25 +784,37 @@ bool CodeCache::ApplyCodeRelocations(uint64_t GuestEntry, std::span<std::byte> C
                         Code.size_bytes(), CodeBaseOffset);
       return false;
     }
-    Emitter.SetCursorOffset(RelativeOffset);
 
     switch (Reloc.Header.Type) {
     case FEXCore::CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL: {
-      ApplySymbolLiteralRelocation(CTX, Reloc.NamedSymbolLiteral.Symbol, GuestEntry, Emitter, ForStorage);
+      uint64_t Pointer = 0;
+      if (!ForStorage) {
+        const auto Symbol = Reloc.NamedSymbolLiteral.Symbol;
+        if (Symbol == CPU::RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER) [[likely]] {
+          if (!HasExitLinkerAddr) {
+            CachedExitLinkerAddr = GetNamedSymbolLiteral(CTX, Symbol);
+            HasExitLinkerAddr = true;
+          }
+          Pointer = CachedExitLinkerAddr;
+        } else {
+          Pointer = GetNamedSymbolLiteral(CTX, Symbol);
+        }
+      }
+      WriteLiteral64(Code, RelativeOffset, Pointer);
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_NAMED_THUNK_MOVE: {
-      if (!ApplyThunkMoveRelocation(CTX, &Reloc.NamedThunkMove.Symbol, Reloc.NamedThunkMove.RegisterIndex, Emitter, ForStorage)) {
+      if (!ApplyThunkMoveRelocation(CTX, &Reloc.NamedThunkMove.Symbol, Reloc.NamedThunkMove.RegisterIndex, GetEmitter(RelativeOffset), ForStorage)) {
         return false;
       }
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_LITERAL: {
-      ApplyRIPLiteralRelocation(CTX, Reloc.GuestRIP.GuestRIP, GuestEntry, Emitter);
+      WriteLiteral64(Code, RelativeOffset, GuestEntry + Reloc.GuestRIP.GuestRIP);
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE: {
-      ApplyRIPMoveRelocation(CTX, Reloc.GuestRIP.GuestRIP, Reloc.GuestRIP.RegisterIndex, GuestEntry, Emitter);
+      ApplyRIPMoveRelocation(CTX, Reloc.GuestRIP.GuestRIP, Reloc.GuestRIP.RegisterIndex, GuestEntry, GetEmitter(RelativeOffset));
       break;
     }
 
@@ -947,15 +1025,20 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
   auto CodeBuffer = CodeDataInFile;
 #endif
 
-  // Group relocations by page
+  // Group relocations by page in a single O(NumRelocations) pass (Relocations are already validated sorted and in-bounds).
   size_t NumPages = header.CodeBufferSize / Utils::FEX_PAGE_SIZE;
   fextl::vector<MappedCodeCacheFile::PageRelocationRange> PageRelocationRanges(NumPages, {0, 0});
   auto RelocIt = Relocations.begin();
-  for (size_t Page = 0; Page < NumPages; ++Page) {
-    auto EndRelocIt = std::upper_bound(RelocIt, Relocations.end(), Page,
-                                       [](auto& Page, auto& Reloc) { return Page < Reloc.Header.Offset / Utils::FEX_PAGE_SIZE; });
-    PageRelocationRanges.at(Page) = {static_cast<uint32_t>(RelocBaseOffset + (RelocIt - Relocations.begin()) * sizeof(CPU::Relocation)),
-                                     static_cast<uint32_t>(EndRelocIt - RelocIt)};
+  while (RelocIt != Relocations.end()) {
+    const size_t Page = RelocIt->Header.Offset / Utils::FEX_PAGE_SIZE;
+    auto EndRelocIt = RelocIt + 1;
+    while (EndRelocIt != Relocations.end() && EndRelocIt->Header.Offset / Utils::FEX_PAGE_SIZE == Page) {
+      ++EndRelocIt;
+    }
+    PageRelocationRanges[Page] = {
+      static_cast<uint32_t>(RelocBaseOffset + static_cast<size_t>(RelocIt - Relocations.begin()) * sizeof(CPU::Relocation)),
+      static_cast<uint32_t>(EndRelocIt - RelocIt),
+    };
     RelocIt = EndRelocIt;
   }
 
@@ -970,46 +1053,61 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
     return true;
   }
 
-  namespace ranges = std::ranges;
-
   FEXCORE_PROFILE_SCOPED("EnableLoadedSection");
 
-  // Read block list from cache file
+  // Read and filter block list from cache file into a flat page buffer (avoids per-block heap allocations).
   // TODO: Store section-ized BlockLists in cache file
-  // These file-relative pages are adjusted in place before publishing the mapping.
   struct LoadedBlock {
+    uint64_t Guest;
     uint64_t HostCode;
-    fextl::vector<uint64_t> CodePages;
+    size_t PagesOffset;
+    size_t NumPages;
   };
-  using BlockListEntry = std::pair<uint64_t, LoadedBlock>;
-  fextl::vector<BlockListEntry> BlockList(Code.NumBlocks);
+  fextl::vector<LoadedBlock> BlockList;
+  fextl::vector<uint64_t> FlatCodePages;
   {
+    const uint64_t MinGuest = BinarySection.BeginVA - BinarySection.FileStartVA;
+    const uint64_t MaxGuestExclusive = BinarySection.EndVA - BinarySection.FileStartVA;
     auto* Cursor = Code.BlockListInFile;
-    for (auto& BlockPtr : BlockList) {
-      ::memcpy(&BlockPtr.first, Cursor, sizeof(BlockPtr.first));
-      Cursor += sizeof(BlockPtr.first);
-      ::memcpy(&BlockPtr.second.HostCode, Cursor, sizeof(BlockPtr.second.HostCode));
-      Cursor += sizeof(BlockPtr.second.HostCode);
-      uint64_t NumGuestPages;
+    uint64_t PrevGuest = 0;
+    for (uint32_t i = 0; i < Code.NumBlocks; ++i) {
+      uint64_t Guest {};
+      uint64_t HostCode {};
+      uint64_t NumGuestPages {};
+      ::memcpy(&Guest, Cursor, sizeof(Guest));
+      Cursor += sizeof(Guest);
+      ::memcpy(&HostCode, Cursor, sizeof(HostCode));
+      Cursor += sizeof(HostCode);
       ::memcpy(&NumGuestPages, Cursor, sizeof(NumGuestPages));
       Cursor += sizeof(NumGuestPages);
 
-      BlockPtr.second.CodePages.resize(NumGuestPages);
-      ::memcpy(BlockPtr.second.CodePages.data(), Cursor, std::span {BlockPtr.second.CodePages}.size_bytes());
-      Cursor += std::span {BlockPtr.second.CodePages}.size_bytes();
+      LOGMAN_THROW_A_FMT(i == 0 || PrevGuest <= Guest, "Expected sorted block list");
+      PrevGuest = Guest;
+
+      const size_t PagesBytes = static_cast<size_t>(NumGuestPages) * sizeof(uint64_t);
+      if (Guest >= MinGuest && Guest < MaxGuestExclusive) {
+        const size_t PagesOffset = FlatCodePages.size();
+        if (NumGuestPages != 0) {
+          FlatCodePages.resize(PagesOffset + static_cast<size_t>(NumGuestPages));
+          ::memcpy(FlatCodePages.data() + PagesOffset, Cursor, PagesBytes);
+          for (size_t p = 0; p < NumGuestPages; ++p) {
+            FlatCodePages[PagesOffset + p] += BinarySection.FileStartVA;
+          }
+        }
+        BlockList.push_back({Guest, HostCode, PagesOffset, static_cast<size_t>(NumGuestPages)});
+      }
+#if !defined(ASSERTIONS_ENABLED) || !ASSERTIONS_ENABLED
+      else if (Guest >= MaxGuestExclusive) {
+        break;
+      }
+#endif
+      Cursor += PagesBytes;
     }
 
-    // Constrain BlockList to the given ExecutableFileSectionInfo
-    LOGMAN_THROW_A_FMT(ranges::is_sorted(BlockList, [](auto& a, auto& b) { return a.first < b.first; }), "Expected sorted block list");
-    auto begin = ranges::lower_bound(BlockList, BinarySection.BeginVA - BinarySection.FileStartVA, std::less {}, &BlockListEntry::first);
-    auto end =
-      ranges::upper_bound(begin, BlockList.end(), BinarySection.EndVA - BinarySection.FileStartVA - 1, std::less {}, &BlockListEntry::first);
-    if (begin == end) {
+    if (BlockList.empty()) {
       LogMan::Msg::IFmt("No blocks cached in this range, aborting");
       return true;
     }
-    BlockList.erase(end, BlockList.end());
-    BlockList.erase(BlockList.begin(), begin);
   }
 
   LogMan::Msg::IFmt("Cache load: {:5} blocks; base={:#14x}; off={:#9x}-{:#09x}; {:016x} {}", BlockList.size(), BinarySection.FileStartVA,
@@ -1029,14 +1127,12 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
     auto& LookupCache = *CodeBuffer->LookupCache;
     auto WriteLock = LookupCache.AcquireWriteLock();
 
-    for (auto& [Guest, Block] : BlockList) {
-      for (auto& CodePage : Block.CodePages) {
-        CodePage += BinarySection.FileStartVA;
-      }
+    for (const auto& Block : BlockList) {
       LOGMAN_THROW_A_FMT(Block.HostCode < Code.CodeBuffer.size_bytes(), "Host offset {:#x} out of range ({:#x})", Block.HostCode,
                          Code.CodeBuffer.size_bytes());
       auto HostCode = &Code.CodeBuffer[Block.HostCode];
-      LookupCache.AddBlockMapping(Guest + BinarySection.FileStartVA, Block.CodePages, HostCode, WriteLock);
+      const std::span<const uint64_t> BlockPages {FlatCodePages.data() + Block.PagesOffset, Block.NumPages};
+      LookupCache.AddBlockMapping(Block.Guest + BinarySection.FileStartVA, BlockPages, HostCode, WriteLock);
     }
 
     // Guest code pages
@@ -1077,9 +1173,9 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
 
   if (EnableCodeCacheValidation) {
     fextl::set<uint64_t> GuestBlocks, HostBlocks;
-    for (auto& [Guest, Host] : BlockList) {
-      GuestBlocks.insert(Guest + BinarySection.FileStartVA);
-      HostBlocks.insert(Host.HostCode);
+    for (const auto& Block : BlockList) {
+      GuestBlocks.insert(Block.Guest + BinarySection.FileStartVA);
+      HostBlocks.insert(Block.HostCode);
     }
 
     Validate(BinarySection, std::move(GuestBlocks), HostBlocks, Code);
@@ -1226,7 +1322,7 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
   auto StagingSpan = std::span {Staging, Size};
   for (size_t i = StartPage; i < EndPage; ++i) {
     auto PageRelocations = SpanPageRelocations(Code, i);
-    if (!ApplyCodeRelocations(Code.GuestBase, StagingSpan, PageRelocations, false, StartOffset)) {
+    if (!PageRelocations.empty() && !ApplyCodeRelocations(Code.GuestBase, StagingSpan, PageRelocations, false, StartOffset)) {
       Allocator::VirtualFree(Staging, MapSize);
       ERROR_AND_DIE_FMT("Failed to apply code-cache relocations for page {}", i);
     }
@@ -1260,7 +1356,7 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
 #endif
   for (size_t i = StartPage; i < EndPage; ++i) {
     auto PageRelocations = SpanPageRelocations(Code, i);
-    if (!ApplyCodeRelocations(Code.GuestBase, Code.CodeBuffer, PageRelocations, false, 0)) {
+    if (!PageRelocations.empty() && !ApplyCodeRelocations(Code.GuestBase, Code.CodeBuffer, PageRelocations, false, 0)) {
       ERROR_AND_DIE_FMT("Failed to apply code-cache relocations for page {}", i);
     }
     Code.LoadedPages[i] = true;

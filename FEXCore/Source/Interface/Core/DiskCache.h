@@ -30,6 +30,10 @@ namespace Context {
   class ContextImpl;
 }
 
+namespace HLE {
+  struct ExecutableRangeInfo;
+}
+
 namespace DiskCache {
 
   namespace MesaFOZ {
@@ -204,7 +208,7 @@ namespace DiskCache {
     }
     // Finds the records of the index file. LoadEntries has to be called for a key before looking it up in CacheIndex.
     void ReadIndex(bool& FoundMetadata);
-    void LoadEntries(Index& CacheIndex, uint64_t LookupKey);
+    bool LoadEntries(Index& CacheIndex, uint64_t LookupKey);
     // One for each record that isn't loaded yet.
     fextl::vector<uint64_t> GetIndexedKeys() const;
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
@@ -253,6 +257,10 @@ namespace DiskCache {
     bool ReadOnly = false;
     bool MaxSizeReached = false;
 
+    // Scratch buffers reused by StoreCacheBlobs across batches (owned by Writer / single caller under FOZ locks).
+    fextl::vector<uint8_t> CacheRecordsScratch;
+    fextl::vector<uint8_t> IndexRecordsScratch;
+
     FEX_CONFIG_OPT(MaxFileSize, DISKCACHEMAXFILESIZE);
   };
 
@@ -269,13 +277,15 @@ namespace DiskCache {
     void StopStoring(std::chrono::steady_clock::time_point Deadline);
 
     // Callers hold the code invalidation mutex shared until the last use of the cached entry.
-    std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
-                                      std::optional<uint64_t>& GuestCodeKey);
+    std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, const std::optional<ExecutableFileSectionInfo>& Region,
+                                      uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey,
+                                      std::optional<HLE::ExecutableRangeInfo>* CachedExecRange = nullptr);
     void Validate(uint64_t GuestCodeKey, const CodeHitData& Hit, const CPU::CPUBackend::CompiledCode& CompiledCode,
-                  std::optional<ExecutableFileSectionInfo> Region);
-    bool Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
-               std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
-               std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
+                  const std::optional<ExecutableFileSectionInfo>& Region);
+    bool Store(Core::InternalThreadState* Thread, const std::optional<ExecutableFileSectionInfo>& Region, uint64_t GuestRIP,
+               uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+               std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo,
+               const HLE::ExecutableRangeInfo* CachedExecRange = nullptr);
 
     bool IsInitialized() const {
       return Initialized;
@@ -313,11 +323,42 @@ namespace DiskCache {
     bool OpenRWGeneration(uint32_t Generation);
     bool OpenNextRWGeneration();
 
+    // Holds IndexExtraBlobHeader + up to 4 guest extent pairs inline to avoid per-block heap alloc/free on the compiling/writer threads.
+    struct InlineIndexBlob {
+      static constexpr size_t INLINE_CAPACITY = 64;
+      std::array<uint8_t, INLINE_CAPACITY> Inline {};
+      fextl::vector<uint8_t> Overflow;
+      uint8_t InlineSize {};
+
+      uint8_t* Allocate(size_t Size) {
+        if (Size <= INLINE_CAPACITY) {
+          Overflow.clear();
+          InlineSize = static_cast<uint8_t>(Size);
+          return Inline.data();
+        }
+        InlineSize = 0;
+        Overflow.resize(Size);
+        return Overflow.data();
+      }
+
+      const uint8_t* data() const {
+        return Overflow.empty() ? Inline.data() : Overflow.data();
+      }
+
+      size_t size() const {
+        return Overflow.empty() ? InlineSize : Overflow.size();
+      }
+
+      operator std::span<const uint8_t>() const {
+        return {data(), size()};
+      }
+    };
+
     struct PendingStore {
       MesaFOZ::foz_payload_key UniqueKey;
       uint64_t LookupKey;
       fextl::shared_ptr<fextl::vector<uint8_t>> BlobRef;
-      fextl::vector<uint8_t> IndexBlob;
+      InlineIndexBlob IndexBlob;
     };
     struct alignas(128) IndexShard {
       std::mutex Lock;

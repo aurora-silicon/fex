@@ -266,6 +266,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t 
   }
 
   Latest = Buffer;
+  LatestRaw.store(Latest.get(), std::memory_order_release);
 
   if (Replacing) {
     RetirePending.store(true, std::memory_order_release);
@@ -297,6 +298,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(con
   if (Next) {
     // RetireOldCodeBuffers is still copying blocks into it. It goes on with that, and then retires the current one.
     Replaced.push_back(std::exchange(Latest, std::exchange(Next, nullptr)));
+    LatestRaw.store(Latest.get(), std::memory_order_release);
     return Latest;
   }
 
@@ -323,6 +325,7 @@ void SharedCodeBufferManager::SwitchToNextCodeBuffer() {
   std::scoped_lock lk {LatestMutex};
   if (Next) {
     Replaced.push_back(std::exchange(Latest, std::exchange(Next, nullptr)));
+    LatestRaw.store(Latest.get(), std::memory_order_release);
   }
 }
 
