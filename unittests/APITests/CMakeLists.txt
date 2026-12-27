@@ -58,6 +58,7 @@ set(TESTS
   MulImulOpt
   NarrowAdcSbbRcl
   PageSizeExec
+  PartialRegisterCrossBlockOpt
   PatchableDataMasks
   PCMPSTR
   PinnedVectorState
@@ -225,6 +226,7 @@ target_include_directories(LoopUnrollMediumAvx2 PRIVATE "${CMAKE_SOURCE_DIR}/FEX
 target_include_directories(MissingBlocks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(MulImulOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(NarrowAdcSbbRcl PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(PartialRegisterCrossBlockOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PCMPSTR PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PinnedVectorState PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -285,6 +287,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(LoopUnrollMediumAvx2 PRIVATE vixl::vixl)
   target_link_libraries(MulImulOpt PRIVATE vixl::vixl)
   target_link_libraries(NarrowAdcSbbRcl PRIVATE vixl::vixl)
+  target_link_libraries(PartialRegisterCrossBlockOpt PRIVATE vixl::vixl)
   target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
   target_link_libraries(PCMPSTR PRIVATE vixl::vixl)
   target_link_libraries(RATiedCoalescing PRIVATE vixl::vixl)
@@ -338,6 +341,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(LoopUnrollMediumAvx2 PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(MulImulOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(NarrowAdcSbbRcl PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(PartialRegisterCrossBlockOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(PCMPSTR PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RATiedCoalescing PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RaWindowedMemCtxPair PRIVATE VIXL_SIMULATOR=1)
