@@ -1806,7 +1806,8 @@ TEST_CASE("AluConversionArm64Opt - Soundness negative guards (multi-use, multi-b
     const auto Code = Env.CompileDirectIR([&](IREmitter& E, OrderedNode* Base) {
       auto* X = Env.EmitLoadInGPR(E, Base, 0);
       auto C = E._Constant(8);
-      auto R = E._Mul(OpSize::i64Bit, X, C);
+      // Emit raw OP_MUL to exercise AluOps.cpp's dead-constant-elision negative guard.
+      auto R = E.IREmitterBase::_Mul(OpSize::i64Bit, X, C);
       Env.EmitStoreOutGPR(E, Base, 0, R);
       Env.EmitStoreOutGPR(E, Base, 1, C);
       Env.EmitStopExit(E);
@@ -1834,7 +1835,8 @@ TEST_CASE("AluConversionArm64Opt - Soundness negative guards (multi-use, multi-b
         auto Block2 = E.CreateNewCodeBlockAtEnd();
         auto* X = Env.EmitLoadInGPR(E, Base, 0);
         ConstNode = E._Constant(8);
-        MulNode = E._Mul(OpSize::i64Bit, X, ConstNode);
+        // Emit raw OP_MUL to exercise AluOps.cpp's dead-constant-elision negative guard.
+        MulNode = E.IREmitterBase::_Mul(OpSize::i64Bit, X, ConstNode);
         Env.EmitStoreOutGPR(E, Base, 0, MulNode);
         E._Jump(Block2);
 
@@ -1894,7 +1896,8 @@ TEST_CASE("AluConversionArm64Opt - Soundness negative guards (multi-use, multi-b
   SECTION("Self-aliasing Mul(c, c) is NOT mis-elided") {
     const auto Code = Env.CompileDirectIR([&](IREmitter& E, OrderedNode* Base) {
       auto C = E._Constant(8);
-      auto R = E._Mul(OpSize::i64Bit, C, C);
+      // Emit raw OP_MUL to exercise AluOps.cpp's self-alias negative guard.
+      auto R = E.IREmitterBase::_Mul(OpSize::i64Bit, C, C);
       Env.EmitStoreOutGPR(E, Base, 0, R);
       Env.EmitStopExit(E);
     });
@@ -1916,7 +1919,8 @@ TEST_CASE("AluConversionArm64Opt - Soundness negative guards (multi-use, multi-b
       [&](IREmitter& E, OrderedNode* Base) {
         auto* X = Env.EmitLoadInGPR(E, Base, 0);
         ConstNode = E._Constant(8);
-        MulNode = E._Mul(OpSize::i64Bit, X, ConstNode);
+        // Emit raw OP_MUL to exercise AluOps.cpp's dead-constant-elision negative guard.
+        MulNode = E.IREmitterBase::_Mul(OpSize::i64Bit, X, ConstNode);
         Env.EmitStoreOutGPR(E, Base, 0, MulNode);
         Env.EmitStopExit(E);
       },

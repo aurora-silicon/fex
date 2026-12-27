@@ -12,19 +12,21 @@
 #include <FEXCore/fextl/vector.h>
 
 #include <algorithm>
+#include <bit>
+#include <limits>
 #include <span>
 #include <stdint.h>
 #include <string.h>
 
 namespace FEXCore::IR {
 
-class IREmitter {
+class IREmitterBase {
 public:
-  IREmitter(FEXCore::Utils::IntrusivePooledAllocator& ThreadAllocator, bool SupportsTSOImm9)
+  IREmitterBase(FEXCore::Utils::IntrusivePooledAllocator& ThreadAllocator, bool SupportsTSOImm9)
     : DualListData {ThreadAllocator, 8 * 1024 * 1024}
-    , SupportsTSOImm9(SupportsTSOImm9) {}
+    , SupportsTSOImm9(SupportsTSOImm9) { }
 
-  virtual ~IREmitter() = default;
+  virtual ~IREmitterBase() = default;
 
   void ReownOrClaimBuffer() {
     DualListData.ReownOrClaimBuffer();
@@ -117,10 +119,10 @@ public:
     return _Jump(InvalidNode);
   }
   IRPair<IROp_CondJump> _CondJump(Ref ssa0, CondClass cond = CondClass::NEQ) {
-    return _CondJump(ssa0, _Constant(0), InvalidNode, InvalidNode, cond, GetOpSize(ssa0));
+    return _CondJump(ssa0, _InlineConstant(0), InvalidNode, InvalidNode, cond, GetOpSize(ssa0));
   }
   IRPair<IROp_CondJump> _CondJump(Ref ssa0, Ref ssa1, Ref ssa2, CondClass cond = CondClass::NEQ) {
-    return _CondJump(ssa0, _Constant(0), ssa1, ssa2, cond, GetOpSize(ssa0));
+    return _CondJump(ssa0, _InlineConstant(0), ssa1, ssa2, cond, GetOpSize(ssa0));
   }
 
   uint32_t AllocateSwitchJumpTable(std::span<const OrderedNodeWrapper> Targets) {
@@ -216,67 +218,6 @@ public:
     return _StoreMemPair(RegClass::FPR, Size, Value1, Value2, Addr, Offset);
   }
 
-  IRPair<IROp_Select> Select01(FEXCore::IR::OpSize CompareSize, CondClass Cond, OrderedNode* Cmp1, OrderedNode* Cmp2) {
-    return _Select(OpSize::i64Bit, CompareSize, Cond, Cmp1, Cmp2, _InlineConstant(1), _InlineConstant(0));
-  }
-
-  IRPair<IROp_Select> To01(FEXCore::IR::OpSize CompareSize, OrderedNode* Cmp1) {
-    return Select01(CompareSize, CondClass::NEQ, Cmp1, Constant(0));
-  }
-
-  IRPair<IROp_NZCVSelect> _NZCVSelect01(CondClass Cond) {
-    return _NZCVSelect(OpSize::i64Bit, Cond, _InlineConstant(1), _InlineConstant(0));
-  }
-
-  Ref Addsub(IR::OpSize Size, IROps Op, IROps NegatedOp, Ref Src1, uint64_t Src2) {
-    // Sign-extend the constant
-    if (Size == OpSize::i32Bit) {
-      Src2 = (int64_t)(int32_t)Src2;
-    }
-
-    // Negative constants need to be negated to inline.
-    if (Src2 & (1ull << 63) && ARMEmitter::IsImmAddSub(-Src2)) {
-      Op = NegatedOp;
-      Src2 = -Src2;
-    }
-
-    Ref ConstRef = (Size >= OpSize::i32Bit && ARMEmitter::IsImmAddSub(Src2)) ? Ref(_InlineConstant(Src2)) : Constant(Src2);
-    auto Dest = _Add(Size, Src1, ConstRef);
-    Dest.first->Header.Op = Op;
-    return Dest;
-  }
-
-  Ref Add(IR::OpSize Size, Ref Src1, uint64_t Src2) {
-    return Addsub(Size, OP_ADD, OP_SUB, Src1, Src2);
-  }
-
-  Ref Sub(IR::OpSize Size, Ref Src1, uint64_t Src2) {
-    return Addsub(Size, OP_SUB, OP_ADD, Src1, Src2);
-  }
-
-  Ref AddWithFlags(IR::OpSize Size, Ref Src1, uint64_t Src2) {
-    return Addsub(Size, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, Src1, Src2);
-  }
-
-  Ref SubWithFlags(IR::OpSize Size, Ref Src1, uint64_t Src2) {
-    return Addsub(Size, OP_SUBWITHFLAGS, OP_ADDWITHFLAGS, Src1, Src2);
-  }
-
-#define DEF_ADDSUB(Op)                                \
-  Ref Op(IR::OpSize Size, Ref Src1, Ref Src2) {       \
-    uint64_t Constant;                                \
-    if (IsValueConstant(WrapNode(Src2), &Constant)) { \
-      return Op(Size, Src1, Constant);                \
-    } else {                                          \
-      return _##Op(Size, Src1, Src2);                 \
-    }                                                 \
-  }
-
-  DEF_ADDSUB(Add)
-  DEF_ADDSUB(Sub)
-  DEF_ADDSUB(AddWithFlags)
-  DEF_ADDSUB(SubWithFlags)
-
   struct ConstantMeta {
     int32_t MaxBytes;
     ConstPad Pad;
@@ -285,14 +226,40 @@ public:
   int64_t ConstantValues[32];
   ConstantMeta ConstantMetas[32];
   Ref ConstantRefs[32];
-  uint32_t NrConstants;
+  uint32_t NrConstants {};
+  uint32_t LastConstantHit {};
+
+  [[nodiscard]]
+  bool IsAppendingInCurrentBlock() const {
+    return CurrentCodeBlock != nullptr && CurrentWriteCursor != nullptr && CurrentWriteCursor->Header.Next.NodeOffset == CurrentBlockEndOffset;
+  }
 
   Ref Constant(int64_t Value, ConstPad Pad = IR::ConstPad::NoPad, int32_t MaxBytes = 0) {
-    // Search for the constant in the pool.
+    if (!IsAppendingInCurrentBlock()) [[unlikely]] {
+      return _Constant(Value, Pad, MaxBytes);
+    }
+
+    // Search for the constant in the block-local pool, checking the last hit first.
     const unsigned Limit = std::min(NrConstants, 32u);
-    for (unsigned i = 0; i < Limit; ++i) {
-      if (ConstantValues[i] == Value) {
-        if (ConstantMetas[i].Pad == Pad && ConstantMetas[i].MaxBytes == MaxBytes) [[likely]] {
+    if (Limit > 0) [[likely]] {
+      const unsigned Hint = LastConstantHit;
+      if (Hint < Limit && ConstantValues[Hint] == Value && ConstantMetas[Hint].Pad == Pad && ConstantMetas[Hint].MaxBytes == MaxBytes) {
+        return ConstantRefs[Hint];
+      }
+      for (unsigned i = 0; i < Limit; ++i) {
+        if (ConstantValues[i] == Value && ConstantMetas[i].Pad == Pad && ConstantMetas[i].MaxBytes == MaxBytes) {
+          // When the ring has filled, promote hit constants into the newest slot so hot values
+          // (0, 1, 8, -1, masks) are not evicted by one-off constants in large blocks.
+          if (NrConstants >= 32u) {
+            const unsigned Newest = (NrConstants - 1u) & 31u;
+            if (i != Newest) {
+              std::swap(ConstantValues[i], ConstantValues[Newest]);
+              std::swap(ConstantMetas[i], ConstantMetas[Newest]);
+              std::swap(ConstantRefs[i], ConstantRefs[Newest]);
+              i = Newest;
+            }
+          }
+          LastConstantHit = i;
           return ConstantRefs[i];
         }
       }
@@ -300,13 +267,14 @@ public:
 
     // Otherwise, materialize a fresh constant and pool it.
     Ref R = _Constant(Value, Pad, MaxBytes);
-    unsigned i = (NrConstants++) & 31;
+    const unsigned i = (NrConstants++) & 31u;
     ConstantValues[i] = Value;
     ConstantMetas[i] = {
       .MaxBytes = MaxBytes,
       .Pad = Pad,
     };
     ConstantRefs[i] = R;
+    LastConstantHit = i;
     return R;
   }
 
@@ -457,7 +425,7 @@ public:
     Node->Header.Previous.GetNode(Base)->append(Base, Node);
   }
 
-  void CopyData(const IREmitter& rhs) {
+  void CopyData(const IREmitterBase& rhs) {
     LOGMAN_THROW_A_FMT(rhs.DualListData.DataBackingSize() <= DualListData.DataBackingSize(), "Trying to take ownership of data that is too "
                                                                                              "large");
     LOGMAN_THROW_A_FMT(rhs.DualListData.ListBackingSize() <= DualListData.ListBackingSize(), "Trying to take ownership of data that is too "
@@ -465,6 +433,9 @@ public:
     DualListData.CopyData(rhs.DualListData);
     InvalidNode = rhs.InvalidNode->Wrapped(rhs.DualListData.ListBegin()).GetNode(DualListData.ListBegin());
     CurrentWriteCursor = rhs.CurrentWriteCursor;
+    CurrentBlockEndOffset = rhs.CurrentBlockEndOffset;
+    NrConstants = 0;
+    LastConstantHit = 0;
     CodeBlocks = rhs.CodeBlocks;
     for (auto& CodeBlock : CodeBlocks) {
       CodeBlock = CodeBlock->Wrapped(rhs.DualListData.ListBegin()).GetNode(DualListData.ListBegin());
@@ -590,6 +561,9 @@ public:
     }
     if (CurrentCodeBlock == CodeNode) {
       CurrentCodeBlock = nullptr;
+      CurrentBlockEndOffset = 0;
+      NrConstants = 0;
+      LastConstantHit = 0;
     }
 
     CodeNode->Unlink(ListBegin);
@@ -673,10 +647,238 @@ protected:
   Ref LastCodeBlock {};
   fextl::vector<Ref> CodeBlocks;
   uint64_t Entry {};
+  uint32_t CurrentBlockEndOffset {};
   bool SupportsTSOImm9 {};
 
 private:
   void ResetWorkingList();
+};
+
+class IREmitter : public IREmitterBase {
+public:
+  using IREmitterBase::IREmitterBase;
+
+  using IREmitterBase::_Abs;
+  using IREmitterBase::_Add;
+  using IREmitterBase::_And;
+  using IREmitterBase::_Andn;
+  using IREmitterBase::_Ashr;
+  using IREmitterBase::_Bfe;
+  using IREmitterBase::_Bfi;
+  using IREmitterBase::_Bfxil;
+  using IREmitterBase::_CountLeadingZeroes;
+  using IREmitterBase::_Extr;
+  using IREmitterBase::_FindTrailingZeroes;
+  using IREmitterBase::_Lshl;
+  using IREmitterBase::_Lshr;
+  using IREmitterBase::_Mul;
+  using IREmitterBase::_Neg;
+  using IREmitterBase::_Not;
+  using IREmitterBase::_NZCVSelect;
+  using IREmitterBase::_Or;
+  using IREmitterBase::_Popcount;
+  using IREmitterBase::_Rbit;
+  using IREmitterBase::_Rev;
+  using IREmitterBase::_Ror;
+  using IREmitterBase::_Sbfe;
+  using IREmitterBase::_Select;
+  using IREmitterBase::_SMax;
+  using IREmitterBase::_SMin;
+  using IREmitterBase::_Sub;
+  using IREmitterBase::_UMax;
+  using IREmitterBase::_UMin;
+  using IREmitterBase::_UMul;
+  using IREmitterBase::_Xor;
+
+  IRPair<IROp_Select> Select01(FEXCore::IR::OpSize CompareSize, CondClass Cond, OrderedNode* Cmp1, OrderedNode* Cmp2) {
+    return _Select(OpSize::i64Bit, CompareSize, Cond, Cmp1, Cmp2, _InlineConstant(1), _InlineConstant(0));
+  }
+
+  IRPair<IROp_Select> To01(FEXCore::IR::OpSize CompareSize, OrderedNode* Cmp1) {
+    return Select01(CompareSize, CondClass::NEQ, Cmp1, _InlineConstant(0));
+  }
+
+  IRPair<IROp_NZCVSelect> _NZCVSelect01(CondClass Cond) {
+    return _NZCVSelect(OpSize::i64Bit, Cond, _InlineConstant(1), _InlineConstant(0));
+  }
+
+  Ref Addsub(IR::OpSize Size, IROps Op, IROps NegatedOp, Ref Src1, uint64_t Src2) {
+    if ((Op == OP_ADD || Op == OP_SUB) && (Size == OpSize::i32Bit || Size == OpSize::i64Bit) && IsAppendingInCurrentBlock()) {
+      const uint64_t Mask = ScalarSizeMask(Size);
+      uint64_t C1 {};
+      if (TryGetConstNoPad(Src1, C1)) {
+        const uint64_t Res = (Op == OP_ADD) ? ((C1 + Src2) & Mask) : ((C1 - Src2) & Mask);
+        return EmitFoldedConstant(Res);
+      }
+      if ((Src2 & Mask) == 0 && CanReturnExisting(Size, Src1)) {
+        return Src1;
+      }
+    }
+
+    // Sign-extend the constant
+    if (Size == OpSize::i32Bit) {
+      Src2 = (int64_t)(int32_t)Src2;
+    }
+
+    // Negative constants need to be negated to inline.
+    if (Src2 & (1ull << 63) && ARMEmitter::IsImmAddSub(-Src2)) {
+      Op = NegatedOp;
+      Src2 = -Src2;
+    }
+
+    Ref ConstRef = (Size >= OpSize::i32Bit && ARMEmitter::IsImmAddSub(Src2)) ? Ref(_InlineConstant(Src2)) : Constant(Src2);
+    auto Dest = IREmitterBase::_Add(Size, Src1, ConstRef);
+    Dest.first->Header.Op = Op;
+    return Dest;
+  }
+
+  Ref Add(IR::OpSize Size, Ref Src1, uint64_t Src2) {
+    return Addsub(Size, OP_ADD, OP_SUB, Src1, Src2);
+  }
+
+  Ref Sub(IR::OpSize Size, Ref Src1, uint64_t Src2) {
+    return Addsub(Size, OP_SUB, OP_ADD, Src1, Src2);
+  }
+
+  Ref AddWithFlags(IR::OpSize Size, Ref Src1, uint64_t Src2) {
+    return Addsub(Size, OP_ADDWITHFLAGS, OP_SUBWITHFLAGS, Src1, Src2);
+  }
+
+  Ref SubWithFlags(IR::OpSize Size, Ref Src1, uint64_t Src2) {
+    return Addsub(Size, OP_SUBWITHFLAGS, OP_ADDWITHFLAGS, Src1, Src2);
+  }
+
+  Ref Add(IR::OpSize Size, Ref Src1, Ref Src2) {
+    uint64_t Val {};
+    if (IsValueConstantNoPad(Src2, Val)) {
+      return Add(Size, Src1, Val);
+    }
+    if (IsValueConstantNoPad(Src1, Val)) {
+      return Add(Size, Src2, Val);
+    }
+    return _Add(Size, Src1, Src2);
+  }
+
+  Ref Sub(IR::OpSize Size, Ref Src1, Ref Src2) {
+    uint64_t Val {};
+    if (IsValueConstantNoPad(Src2, Val)) {
+      return Sub(Size, Src1, Val);
+    }
+    return _Sub(Size, Src1, Src2);
+  }
+
+  Ref AddWithFlags(IR::OpSize Size, Ref Src1, Ref Src2) {
+    uint64_t Val {};
+    if (IsValueConstantNoPad(Src2, Val)) {
+      return AddWithFlags(Size, Src1, Val);
+    }
+    if (IsValueConstantNoPad(Src1, Val)) {
+      return AddWithFlags(Size, Src2, Val);
+    }
+    return _AddWithFlags(Size, Src1, Src2);
+  }
+
+  Ref SubWithFlags(IR::OpSize Size, Ref Src1, Ref Src2) {
+    uint64_t Val {};
+    if (IsValueConstantNoPad(Src2, Val)) {
+      return SubWithFlags(Size, Src1, Val);
+    }
+    return _SubWithFlags(Size, Src1, Src2);
+  }
+
+  IRPair<IROp_Add> _Add(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Sub> _Sub(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_And> _And(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Or> _Or(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Xor> _Xor(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Andn> _Andn(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Lshl> _Lshl(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Lshr> _Lshr(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Ashr> _Ashr(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Ror> _Ror(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Mul> _Mul(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_UMul> _UMul(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Neg> _Neg(FEXCore::IR::OpSize Size, OrderedNode* Src, CondClass Cond = CondClass::AL);
+  IRPair<IROp_Not> _Not(FEXCore::IR::OpSize Size, OrderedNode* Src);
+  IRPair<IROp_Abs> _Abs(FEXCore::IR::OpSize Size, OrderedNode* Src);
+  IRPair<IROp_Popcount> _Popcount(FEXCore::IR::OpSize Size, OrderedNode* Src);
+  IRPair<IROp_FindTrailingZeroes> _FindTrailingZeroes(FEXCore::IR::OpSize Size, OrderedNode* Src);
+  IRPair<IROp_CountLeadingZeroes> _CountLeadingZeroes(FEXCore::IR::OpSize Size, OrderedNode* Src);
+  IRPair<IROp_Rev> _Rev(FEXCore::IR::OpSize Size, OrderedNode* Src);
+  IRPair<IROp_Rbit> _Rbit(FEXCore::IR::OpSize Size, OrderedNode* Src);
+  IRPair<IROp_Bfe> _Bfe(FEXCore::IR::OpSize Size, uint8_t Width, uint8_t lsb, OrderedNode* Src);
+  IRPair<IROp_Sbfe> _Sbfe(FEXCore::IR::OpSize Size, uint8_t Width, uint8_t lsb, OrderedNode* Src);
+  IRPair<IROp_Bfi> _Bfi(FEXCore::IR::OpSize Size, uint8_t Width, uint8_t lsb, OrderedNode* Dest, OrderedNode* Src);
+  IRPair<IROp_Bfxil> _Bfxil(FEXCore::IR::OpSize Size, uint8_t Width, uint8_t lsb, OrderedNode* Dest, OrderedNode* Src);
+  IRPair<IROp_Extr> _Extr(FEXCore::IR::OpSize Size, OrderedNode* Upper, OrderedNode* Lower, uint8_t LSB);
+  IRPair<IROp_SMin> _SMin(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_SMax> _SMax(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_UMin> _UMin(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_UMax> _UMax(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Select> _Select(FEXCore::IR::OpSize ResultSize, FEXCore::IR::OpSize CompareSize, CondClass Cond, OrderedNode* Cmp1,
+                              OrderedNode* Cmp2, OrderedNode* TrueVal, OrderedNode* FalseVal);
+  IRPair<IROp_NZCVSelect> _NZCVSelect(FEXCore::IR::OpSize ResultSize, CondClass Cond, OrderedNode* TrueVal, OrderedNode* FalseVal);
+
+private:
+  static constexpr uint64_t ScalarSizeMask(OpSize Size) {
+    return Size == OpSize::i32Bit ? 0xFFFF'FFFFULL : ~0ULL;
+  }
+
+  static constexpr uint8_t ScalarSizeBits(OpSize Size) {
+    return Size == OpSize::i32Bit ? 32U : 64U;
+  }
+
+  static constexpr bool IsScalar32Or64(OpSize Size) {
+    return Size == OpSize::i32Bit || Size == OpSize::i64Bit;
+  }
+
+  template<typename T>
+  IRPair<T> WrapFolded(Ref Node) const {
+    return IRPair<T> {reinterpret_cast<T*>(Node->Op(DualListData.DataBegin())), Node};
+  }
+
+  Ref EmitFoldedConstant(uint64_t Val) {
+    return Constant(static_cast<int64_t>(Val));
+  }
+
+  bool IsValueConstantNoPad(const OrderedNode* Node, uint64_t& OutVal) const {
+    if (!Node || Node == InvalidNode) {
+      return false;
+    }
+    const auto* Op = Node->Op(DualListData.DataBegin());
+    if (Op->Op == OP_CONSTANT) {
+      const auto* ConstOp = Op->C<IROp_Constant>();
+      if (ConstOp->Pad == ConstPad::NoPad) {
+        OutVal = static_cast<uint64_t>(ConstOp->Constant);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool TryGetConstNoPad(const OrderedNode* Node, uint64_t& OutVal) const {
+    if (!Node || Node == InvalidNode) {
+      return false;
+    }
+    const auto* Op = Node->Op(DualListData.DataBegin());
+    if (Op->Op == OP_CONSTANT) {
+      const auto* ConstOp = Op->C<IROp_Constant>();
+      if (ConstOp->Pad == ConstPad::NoPad) {
+        OutVal = static_cast<uint64_t>(ConstOp->Constant);
+        return true;
+      }
+      return false;
+    }
+    if (Op->Op == OP_INLINECONSTANT) {
+      OutVal = static_cast<uint64_t>(Op->C<IROp_InlineConstant>()->Constant);
+      return true;
+    }
+    return false;
+  }
+
+  bool IsGuaranteedZeroExtended32(const IROp_Header* Op) const;
+  bool CanReturnExisting(OpSize Size, Ref Node) const;
+  uint8_t GetKnownBitWidth(Ref Node) const;
 };
 
 } // namespace FEXCore::IR
