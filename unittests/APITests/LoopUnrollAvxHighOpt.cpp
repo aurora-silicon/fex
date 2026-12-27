@@ -1621,3 +1621,52 @@ TEST_CASE("LoopUnrollPass - adjusted register limits and split counter updates")
   CheckSignedUp(0xFFFF'FF80, 16);
   CheckSignedDown(128, 0xFFFF'FFF0);
 }
+
+TEST_CASE("AVXHighPromotion - loop-carried zeros through paired writes, permutations and saturating arithmetic") {
+  // vmovdqa xmm0, xmm3; vmovdqa xmm1, xmm4; .loop: vpaddd ymm0, ymm0, ymm1; vpxor ymm1, ymm1, ymm0; sub ecx, 1; jnz .loop; ret
+  const fextl::vector<uint8_t> Pair {0xC5, 0xF9, 0x6F, 0xC3, 0xC5, 0xF9, 0x6F, 0xCC, 0xC5, 0xFD, 0xFE,
+                                     0xC1, 0xC5, 0xF5, 0xEF, 0xC8, 0x83, 0xE9, 0x01, 0x75, 0xF3, 0xC3};
+  // vzeroupper; .loop: vpshufd ymm0, ymm0, 0x1b; vpunpckldq ymm1, ymm0, ymm1; vpshufb ymm2, ymm1, ymm0; sub ecx, 1; jnz .loop; ret
+  const fextl::vector<uint8_t> Permute {0xC5, 0xF8, 0x77, 0xC5, 0xFD, 0x70, 0xC0, 0x1B, 0xC5, 0xFD, 0x62, 0xC9,
+                                        0xC4, 0xE2, 0x75, 0x00, 0xD0, 0x83, 0xE9, 0x01, 0x75, 0xED, 0xC3};
+  // vzeroupper; .loop: vpaddusb ymm0, ymm0, ymm1; vpsubusw ymm2, ymm2, ymm1; vpavgb ymm1, ymm1, ymm0; sub ecx, 1; jne .loop; ret
+  const fextl::vector<uint8_t> Saturate {0xC5, 0xF8, 0x77, 0xC5, 0xFD, 0xDC, 0xC1, 0xC5, 0xED, 0xD9, 0xD1,
+                                         0xC5, 0xF5, 0xE0, 0xC8, 0x83, 0xE9, 0x01, 0x75, 0xEF, 0xC3};
+  // vmovdqa xmm0, xmm3; vmovdqa xmm1, xmm4; test edx, edx; jz .loop; vmovdqa ymm1, ymm4; .loop: vpaddd ymm0, ymm0, ymm1; vpxor ymm1, ymm1, ymm0; sub ecx, 1; jnz .loop; ret
+  const fextl::vector<uint8_t> DirtyMerge {0xC5, 0xF9, 0x6F, 0xC3, 0xC5, 0xF9, 0x6F, 0xCC, 0x85, 0xD2, 0x74, 0x04, 0xC5, 0xFD, 0x6F,
+                                           0xCC, 0xC5, 0xFD, 0xFE, 0xC1, 0xC5, 0xF5, 0xEF, 0xC8, 0x83, 0xE9, 0x01, 0x75, 0xF3, 0xC3};
+  // vmovdqa xmm0, xmm3; .loop: vpshufb ymm1, ymm1, ymm0; sub ecx, 1; jne .loop; ret
+  const fextl::vector<uint8_t> Table {0xC5, 0xF9, 0x6F, 0xC3, 0xC4, 0xE2, 0x75, 0x00, 0xC8, 0x83, 0xE9, 0x01, 0x75, 0xF6, 0xC3};
+
+#ifdef VIXL_DISASSEMBLER
+  {
+    TestEnv Dis({.Disassemble = true});
+    auto CheckBody = [&](const auto& Code, std::string_view Op, size_t Count) {
+      const auto& Lines = Dis.CompileAndDisassemble(Code);
+      const auto Loops = FindBackwardLoops(Lines);
+      REQUIRE(Loops.size() == 2);
+      CHECK_FALSE(HasStackSpill(Lines));
+      CHECK(CountInRange(Lines, Loops.front().StartIdx, Loops.front().BranchIdx, Op) == Count);
+    };
+    CheckBody(Pair, "add v", 4);
+    CheckBody(Permute, "zip1 v", 4);
+    CheckBody(Saturate, "uqsub v", 4);
+    CheckBody(DirtyMerge, "add v", 8);
+    // A zero shuffle index selects table byte zero, which may be nonzero.
+    CheckBody(Table, "tbl v", 8);
+  }
+#endif
+
+  TestEnv Ref({.O0 = true});
+  TestEnv Opt;
+  for (const auto* Code : {&Pair, &Permute, &Saturate, &DirtyMerge, &Table}) {
+    const auto RefRIP = Ref.StageCode(*Code);
+    const auto OptRIP = Opt.StageCode(*Code);
+    for (uint64_t Trips : {1, 4, 5, 8, 9, 17}) {
+      auto In = MakeDirtyYmmState();
+      In.RCX = Trips;
+      In.RDX = Trips & 1;
+      CheckStatesMatch(Opt.Execute(OptRIP, In), Ref.Execute(RefRIP, In));
+    }
+  }
+}

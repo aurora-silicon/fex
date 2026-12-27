@@ -66,6 +66,57 @@ namespace {
     }
   }
 
+  // Shared by the dataflow analysis and the rewrite. Only bit-exact integer
+  // operations belong here. In particular, a zero TBL index selects byte 0,
+  // while a zero table produces zero for every index.
+  template<typename F>
+  bool ProducesZero(IROps Op, F IsZeroArg) {
+    switch (Op) {
+    case OP_COPY:
+    case OP_VABS:
+    case OP_VNEG:
+    case OP_VSHLI:
+    case OP_VUSHRI:
+    case OP_VSSHRI:
+    case OP_VUSHL:
+    case OP_VSSHL:
+    case OP_VUSHR:
+    case OP_VSSHR:
+    case OP_VUSHLS:
+    case OP_VUSHRS:
+    case OP_VSSHRS:
+    case OP_VANDN:
+    case OP_VREV32:
+    case OP_VREV64:
+    case OP_VDUPELEMENT:
+    case OP_VTBL1: return IsZeroArg(0);
+    case OP_VAND:
+    case OP_VMUL:
+    case OP_VUMULH:
+    case OP_VSMULH:
+    case OP_VUMIN: return IsZeroArg(0) || IsZeroArg(1);
+    case OP_VADD:
+    case OP_VSUB:
+    case OP_VOR:
+    case OP_VXOR:
+    case OP_VUMAX:
+    case OP_VUQADD:
+    case OP_VUQSUB:
+    case OP_VSQADD:
+    case OP_VSQSUB:
+    case OP_VURAVG:
+    case OP_VADDP:
+    case OP_VZIP:
+    case OP_VZIP2:
+    case OP_VUNZIP:
+    case OP_VUNZIP2:
+    case OP_VTRN:
+    case OP_VTRN2:
+    case OP_VEXTR: return IsZeroArg(0) && IsZeroArg(1);
+    default: return false;
+    }
+  }
+
   // What a single operation does to the upper halves.
   struct Access {
     SlotMask Read {};
@@ -230,7 +281,8 @@ private:
 
   SlotMask ComputeBlockZeroOut(uint32_t ID) const;
   SlotMask ComputeZeroAtRegionEntry(uint32_t Header, const fextl::vector<TailSplitCandidate>* TailSplits = nullptr) const;
-  void ComputeZeroIn();
+  SlotMask TraceZeroOut(const BlockInfo& Block, fextl::vector<uint8_t>& ZeroValues);
+  void ComputeZeroIn(bool TraceStores = false);
   void ComputeDeadIn();
   void RemoveRedundantZeroes();
   void RemoveDeadStores();
@@ -636,86 +688,38 @@ void AVXHighPromotion::TryFoldZeroVectorOp(Ref OpNode, IROp_Header* IROp) {
   };
 
   Ref Replacement = nullptr;
-  bool FoldToZero = false;
-
-  switch (IROp->Op) {
-  case OP_COPY: {
-    Ref A = GetArg(0);
-    if (IsZeroNode(A) && IsVec128(A)) {
-      Replacement = A;
+  bool FoldToZero = ProducesZero(IROp->Op, [&](uint8_t Idx) { return IsZeroNode(GetArg(Idx)); });
+  if (!FoldToZero) {
+    switch (IROp->Op) {
+    case OP_VADD:
+    case OP_VOR:
+    case OP_VXOR:
+    case OP_VUMAX: {
+      Ref A = GetArg(0);
+      Ref B = GetArg(1);
+      if (IsZeroNode(A) && IsVec128(B)) {
+        Replacement = B;
+      } else if (IsZeroNode(B) && IsVec128(A)) {
+        Replacement = A;
+      } else if (IROp->Op == OP_VXOR && A && A == B) {
+        FoldToZero = true;
+      }
+      break;
     }
-    break;
-  }
-  case OP_VADD:
-  case OP_VOR:
-  case OP_VXOR:
-  case OP_VUMAX: {
-    Ref A = GetArg(0);
-    Ref B = GetArg(1);
-    const bool AZero = IsZeroNode(A);
-    const bool BZero = IsZeroNode(B);
-    if (AZero && BZero) {
-      FoldToZero = true;
-    } else if (AZero && IsVec128(B)) {
-      Replacement = B;
-    } else if (BZero && IsVec128(A)) {
-      Replacement = A;
-    } else if (IROp->Op == OP_VXOR && A && A == B) {
-      FoldToZero = true;
+    case OP_VSUB:
+    case OP_VANDN: {
+      // VAndn(A, B) = A & ~B.
+      Ref A = GetArg(0);
+      Ref B = GetArg(1);
+      if (IsZeroNode(B) && IsVec128(A)) {
+        Replacement = A;
+      } else if (A && A == B) {
+        FoldToZero = true;
+      }
+      break;
     }
-    break;
-  }
-  case OP_VSUB: {
-    Ref A = GetArg(0);
-    Ref B = GetArg(1);
-    if (IsZeroNode(B) && IsVec128(A)) {
-      Replacement = A;
-    } else if (A && A == B) {
-      FoldToZero = true;
+    default: return;
     }
-    break;
-  }
-  case OP_VAND:
-  case OP_VMUL:
-  case OP_VUMULH:
-  case OP_VSMULH:
-  case OP_VUMIN: {
-    Ref A = GetArg(0);
-    Ref B = GetArg(1);
-    if (IsZeroNode(A) || IsZeroNode(B)) {
-      FoldToZero = true;
-    }
-    break;
-  }
-  case OP_VANDN: {
-    // VAndn(Vector1, Vector2) = Vector1 & ~Vector2.
-    Ref A = GetArg(0);
-    Ref B = GetArg(1);
-    if (IsZeroNode(A) || (A && A == B)) {
-      FoldToZero = true;
-    } else if (IsZeroNode(B) && IsVec128(A)) {
-      Replacement = A;
-    }
-    break;
-  }
-  case OP_VABS:
-  case OP_VNEG:
-  case OP_VSHLI:
-  case OP_VUSHRI:
-  case OP_VSSHRI:
-  case OP_VUSHL:
-  case OP_VSSHL:
-  case OP_VUSHR:
-  case OP_VSSHR:
-  case OP_VUSHLS:
-  case OP_VUSHRS:
-  case OP_VSSHRS: {
-    if (IsZeroNode(GetArg(0))) {
-      FoldToZero = true;
-    }
-    break;
-  }
-  default: return;
   }
 
   if (!FoldToZero && !Replacement) {
@@ -835,14 +839,57 @@ SlotMask AVXHighPromotion::ComputeZeroAtRegionEntry(uint32_t Header, const fextl
   return HasExternalPred ? Zero : 0;
 }
 
-void AVXHighPromotion::ComputeZeroIn() {
-  fextl::vector<uint8_t> HasPred(Blocks.size(), 0);
+// An unrolled iteration can read the high halves written by the preceding
+// copy of the body. Track each load at its definition, before any later
+// overwrite of that slot. SSA values are local to a block and every vector
+// definition overwrites its scratch bit on each visit.
+SlotMask AVXHighPromotion::TraceZeroOut(const BlockInfo& Block, fextl::vector<uint8_t>& ZeroValues) {
+  ZeroValues.resize(IR->GetSSACount());
+  SlotMask Zero = Block.ZeroIn;
+  auto Recs = RecordsOf(Block);
+  for (auto [Node, Op] : IR->GetCode(Block.Node)) {
+    if (Recs.empty()) {
+      break;
+    }
+    if (Node == Recs.front().Node) {
+      const auto& Rec = Recs.front();
+      const auto& Acc = Rec.Acc;
+      if (Acc.Read && Op->Size == OpSize::i128Bit) {
+        ZeroValues[IR->GetID(Node).Value] = (Zero & Acc.Read) != 0;
+      } else if (Acc.Write) {
+        Zero = (Zero & ~Acc.Write) | Acc.Zero;
+        if (Op->Size == OpSize::i128Bit && Op->Op != OP_CONTEXTCLEAR) {
+          ForEachSlot(Acc.Write & ~Acc.Zero, [&](uint32_t Slot) {
+            if (ZeroValues[IR->GetID(StoredValue(Rec, Slot)).Value]) {
+              Zero |= 1U << Slot;
+            }
+          });
+        }
+      }
+      Recs = Recs.subspan(1);
+    } else if (Op->Size == OpSize::i128Bit && GetHasDest(Op->Op)) {
+      ZeroValues[IR->GetID(Node).Value] = IsZero(Op) || ProducesZero(Op->Op, [&](uint8_t Idx) {
+                                            const auto Arg = Op->Args[Idx];
+                                            return !Arg.IsInvalid() && !Arg.IsImmediate() && ZeroValues[Arg.ID().Value];
+                                          });
+    }
+  }
+  return Zero;
+}
+
+void AVXHighPromotion::ComputeZeroIn(bool TraceStores) {
+  fextl::vector<uint8_t> ZeroValues;
+  // An incoming zero must originate at a clear or an explicit zero store.
+  // Avoid tracing SSA at all for fragments that only manipulate dirty YMMs.
+  bool HasZeroSource = false;
+  fextl::vector<uint8_t> Pending(Blocks.size(), 0);
   for (uint32_t ID = 0; ID < Blocks.size(); ++ID) {
     if (!Blocks[ID].Node) {
       continue;
     }
+    HasZeroSource |= Blocks[ID].ZeroGen != 0;
     for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
-      HasPred[Succ] = 1;
+      Pending[Succ] = 1;
     }
   }
   const OrderedNodeWrapper FirstBlockWrap = IR->GetHeader()->Blocks;
@@ -850,22 +897,30 @@ void AVXHighPromotion::ComputeZeroIn() {
     if (!Blocks[ID].Node) {
       continue;
     }
-    const bool IsRoot = Blocks[ID].Op->EntryPoint || !HasPred[ID] || FirstBlockWrap == IREmit->WrapNode(Blocks[ID].Node);
-    Blocks[ID].ZeroIn = IsRoot ? 0 : AllSlots;
+    const bool IsRoot = Blocks[ID].Op->EntryPoint || !Pending[ID] || FirstBlockWrap == IREmit->WrapNode(Blocks[ID].Node);
+    Blocks[ID].ZeroIn = IsRoot || !HasZeroSource ? 0 : AllSlots;
+    Pending[ID] = 1;
   }
 
   // Greatest fixed point, so a loop doesn't lose what is true before and at the end of it.
-  for (bool Changed = true; Changed;) {
+  for (bool Changed = HasZeroSource; Changed;) {
     Changed = false;
     for (uint32_t ID = 0; ID < Blocks.size(); ++ID) {
       const auto& Block = Blocks[ID];
-      if (!Block.Node) {
+      if (!Block.Node || !Pending[ID]) {
         continue;
       }
-      const SlotMask Out = ComputeBlockZeroOut(ID);
+      Pending[ID] = 0;
+      // Before the first rewrite the records are intact. Only rescan blocks
+      // that can turn an incoming zero into a new outgoing zero. A cycle
+      // cannot establish a fact by itself: every incoming edge must agree.
+      const bool Trace = TraceStores && Block.NumSuccs && !Block.Barrier && !Block.Op->NumPinnedFPRs && !Block.Op->PinnedFPRSlots &&
+                         Block.NonZeroWrite && (Block.Read & Block.ZeroIn);
+      const SlotMask Out = Trace ? TraceZeroOut(Block, ZeroValues) : ComputeBlockZeroOut(ID);
       for (const uint32_t Succ : SuccsOf(Block)) {
         if (Blocks[Succ].ZeroIn & ~Out) {
           Blocks[Succ].ZeroIn &= Out;
+          Pending[Succ] = 1;
           Changed = true;
         }
       }
@@ -876,7 +931,7 @@ void AVXHighPromotion::ComputeZeroIn() {
 
 void AVXHighPromotion::RemoveRedundantZeroes() {
   for (uint32_t Round = 0; Round < 2; ++Round) {
-    ComputeZeroIn();
+    ComputeZeroIn(/*TraceStores=*/Round == 0);
     bool GainedNewZeroStore = false;
 
     for (const uint32_t ID : Layout) {

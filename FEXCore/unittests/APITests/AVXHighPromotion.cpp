@@ -1126,3 +1126,38 @@ TEST_CASE("AVXHighPromotion - nested-loop residual pinning and spill-free inner 
     CHECK(B2->HighStores == 0U);
   }
 }
+
+TEST_CASE("AVXHighPromotion - a partial write or syscall kills a loop-carried zero") {
+  enum class Clobber { None, Partial, Syscall };
+  for (auto Kind : {Clobber::None, Clobber::Partial, Clobber::Syscall}) {
+    const auto Result = RunAVXHighAndRA([&](IREmitter& E) {
+      auto B = CreateBlocks(E, 4);
+      E.SetCurrentCodeBlock(B[0]);
+      E._ContextClear(HighBegin, HighEnd - HighBegin);
+      E._Jump(B[1]);
+
+      E.SetCurrentCodeBlock(B[1]);
+      if (Kind == Clobber::Partial) {
+        Ref Value = E._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+        E._StoreContext(OpSize::i64Bit, RegClass::GPR, Value, SlotOffset(0) + 8);
+      } else if (Kind == Clobber::Syscall) {
+        E._Syscall();
+      }
+      E._Jump(B[2]);
+
+      E.SetCurrentCodeBlock(B[2]);
+      Ref High = E._LoadContextFPR(OpSize::i128Bit, SlotOffset(0));
+      Ref Doubled = E._VAdd(OpSize::i128Bit, OpSize::i32Bit, High, High);
+      E._StoreContextFPR(OpSize::i128Bit, Doubled, SlotOffset(0));
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[2], B[3], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[3]);
+      EmitHighRead(E, 0);
+      EmitExit(E);
+    });
+    REQUIRE(Result.Find(2));
+    CHECK(Result.Find(2)->NumPinnedFPRs == (Kind == Clobber::None ? 0 : 1));
+    CHECK(Result.SpillSlots == 0);
+  }
+}
