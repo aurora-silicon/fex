@@ -5312,26 +5312,41 @@ DEF_OP(VTBL2) {
   if (!ARMEmitter::AreVectorsSequential(VectorTable1, VectorTable2)) {
     const bool ReuseCachedTable = PrevTableCached && VTBL2CachedOpSize == OpSize && VTBL2CachedTable1 == VectorTable1 &&
                                   VTBL2CachedTable2 == VectorTable2 && VTBL2CachedDst != VectorTable1 && VTBL2CachedDst != VectorTable2;
+    // If a source borders the scratch pair, keep it in place. The choice of
+    // registers depends only on the original table pair, also on a cache hit.
+    static_assert(ARMEmitter::AreVectorsSequential(VTMP1, VTMP2));
+    auto First = VTMP1;
+    auto Second = VTMP2;
+    if (OpSize != IR::OpSize::i256Bit) {
+      if (ARMEmitter::AreVectorsSequential(VectorTable1, VTMP1)) {
+        First = VectorTable1;
+        Second = VTMP1;
+      } else if (ARMEmitter::AreVectorsSequential(VTMP2, VectorTable2)) {
+        First = VTMP2;
+        Second = VectorTable2;
+      }
+    }
     if (!ReuseCachedTable) {
-      // Vector registers aren't sequential, need to move to temporaries.
       if (OpSize == IR::OpSize::i256Bit) {
-        mov(VTMP1.Z(), VectorTable1.Z());
-        mov(VTMP2.Z(), VectorTable2.Z());
+        mov(First.Z(), VectorTable1.Z());
+        mov(Second.Z(), VectorTable2.Z());
       } else {
-        mov(VTMP1.Q(), VectorTable1.Q());
-        mov(VTMP2.Q(), VectorTable2.Q());
+        if (First != VectorTable1) {
+          mov(First.Q(), VectorTable1.Q());
+        }
+        if (Second != VectorTable2) {
+          mov(Second.Q(), VectorTable2.Q());
+        }
       }
     }
 
-    static_assert(ARMEmitter::AreVectorsSequential(VTMP1, VTMP2), "VTMP1 and VTMP2 must be sequential in order to use double-table "
-                                                                  "TBL");
     VTBL2TableCached = true;
     VTBL2CachedOpSize = OpSize;
     VTBL2CachedTable1 = VectorTable1;
     VTBL2CachedTable2 = VectorTable2;
     VTBL2CachedDst = Dst;
-    VectorTable1 = VTMP1;
-    VectorTable2 = VTMP2;
+    VectorTable1 = First;
+    VectorTable2 = Second;
   }
 
   switch (OpSize) {

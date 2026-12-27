@@ -404,7 +404,7 @@ TEST_CASE("AdvSIMD Gather Codegen - paired 256-bit single mask check, 128-bit QP
   }
 }
 
-TEST_CASE("AdvSIMD Masked Load/Store - exhaustive 16x 4-lane and 4x 2-lane masks, Dst==Mask, PROT_NONE, NZCV") {
+TEST_CASE("AdvSIMD Masked Load/Store - exhaustive 2, 4 and 8-lane masks, Dst==Mask, PROT_NONE, NZCV") {
   struct Variant {
     const char* Name;
     uint8_t LoadOp;
@@ -432,22 +432,8 @@ TEST_CASE("AdvSIMD Masked Load/Store - exhaustive 16x 4-lane and 4x 2-lane masks
       const size_t ElemBytes = V.Is64 ? 8 : 4;
       const size_t NumLanes = TotalBytes / ElemBytes;
 
-      // Build mask list: exhaustive 2^4 = 16 for <=4 lanes; for 8 lanes cover all 16 low-half patterns,
-      // all 16 high-half patterns, and mixed per-half combinations.
-      fextl::vector<uint32_t> Masks;
-      if (NumLanes <= 4) {
-        for (uint32_t M = 0; M < (1U << NumLanes); ++M) {
-          Masks.push_back(M);
-        }
-      } else {
-        for (uint32_t Half = 0; Half < 16; ++Half) {
-          Masks.push_back(Half);
-          Masks.push_back(Half << 4);
-          Masks.push_back(Half | 0xF0U);
-          Masks.push_back((Half << 4) | 0x0FU);
-          Masks.push_back(Half | (Half << 4));
-        }
-      }
+      // Exercise every combination of low and high mask bits, including noncanonical masks.
+      const uint32_t NumMasks = 1U << NumLanes;
 
       // Loads (distinct Dst/Mask and Dst == Mask)
       for (const bool AliasDstMask : {false, true}) {
@@ -460,7 +446,7 @@ TEST_CASE("AdvSIMD Masked Load/Store - exhaustive 16x 4-lane and 4x 2-lane masks
         Code.push_back(0xC3);
         Env.LoadCode(Code);
 
-        for (uint32_t BitMask : Masks) {
+        for (uint32_t BitMask = 0; BitMask < NumMasks; ++BitMask) {
           std::array<uint8_t, 32> MaskBytes {};
           std::array<uint8_t, 32> Expected {};
           for (size_t Lane = 0; Lane < NumLanes; ++Lane) {
@@ -513,7 +499,7 @@ TEST_CASE("AdvSIMD Masked Load/Store - exhaustive 16x 4-lane and 4x 2-lane masks
         std::memcpy(SrcYmm.data(), SrcBytes.data(), 32);
         uint8_t* OutBuf = Env.DataAfterGuard() + 128;
 
-        for (uint32_t BitMask : Masks) {
+        for (uint32_t BitMask = 0; BitMask < NumMasks; ++BitMask) {
           std::memset(OutBuf, 0xAA, 32);
           std::array<uint8_t, 32> MaskBytes {};
           std::array<uint8_t, 32> Expected {};
@@ -550,6 +536,69 @@ TEST_CASE("AdvSIMD Masked Load/Store - exhaustive 16x 4-lane and 4x 2-lane masks
           }
           CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R11] & 0x8D5ULL) == FlagIn);
         }
+      }
+    }
+  }
+}
+
+TEST_CASE("AdvSIMD masked moves skip zero halves across guard pages") {
+  MaskedGatherEnv Env;
+  using Ymm = std::array<uint64_t, 4>;
+  const Ymm Values {0x1111222233334444, 0x5555666677778888, 0x9999AAAABBBBCCCC, 0xDDDDEEEEFFFF0000};
+  for (bool Is64 : {false, true}) {
+    for (bool Integer : {false, true}) {
+      const uint8_t Load = Integer ? 0x8C : (Is64 ? 0x2D : 0x2C);
+      for (bool High : {false, true}) {
+        CAPTURE(Is64, Integer, High);
+        fextl::vector<uint8_t> Code;
+        if (High) {
+          Code = {0xC4, 0xE3, 0x6D, 0x46, 0xCA, 0x18}; // VPERM2I128 ymm1, ymm2, ymm2, 0x18
+        } else {
+          Code = {0xC5, 0xF9, 0x6F, 0xCA}; // VMOVDQA xmm1, xmm2
+        }
+        AppendVexMap2MemRdi(Code, Integer && Is64, true, 1, Load + 2, 3);
+        AppendVexMap2MemRdi(Code, Integer && Is64, true, 1, Load, 1); // destination aliases mask
+        Code.push_back(0xC3);
+        Env.LoadCode(Code);
+
+        auto* Valid = High ? Env.DataAfterGuard() : Env.GuardPage() - 16;
+        const size_t Offset = High ? 16 : 0;
+        const size_t Width = Is64 ? 8 : 4;
+        for (unsigned Bits = 0; Bits < (1U << (16 / Width)); ++Bits) {
+          Ymm Mask {~0ULL, ~0ULL, ~0ULL, ~0ULL};
+          Ymm Expected {};
+          std::array<uint8_t, 16> Stored;
+          Stored.fill(0xAA);
+          for (size_t i = 0; i < 16; i += Width) {
+            const auto* Value = reinterpret_cast<const uint8_t*>(Values.data()) + Offset + i;
+            if (Bits & (1U << (i / Width))) {
+              std::memcpy(Stored.data() + i, Value, Width);
+              std::memcpy(reinterpret_cast<uint8_t*>(Expected.data()) + Offset + i, Value, Width);
+            } else {
+              reinterpret_cast<uint8_t*>(Mask.data())[Offset + i + Width - 1] = 0x7F;
+            }
+          }
+          std::memset(Valid, 0xAA, 16);
+          Env.SetYmm(2, Mask);
+          Env.SetYmm(3, Values);
+          Env.RunLoadedGuest(reinterpret_cast<uint64_t>(Valid - Offset));
+          CHECK(Env.GetYmm(1) == Expected);
+          CHECK(std::memcmp(Valid, Stored.data(), 16) == 0);
+        }
+      }
+
+      for (bool Wide : {false, true}) {
+        fextl::vector<uint8_t> Code {0xC5, 0xF5, 0xEF, 0xC9}; // VPXOR ymm1, ymm1, ymm1
+        AppendVexMap2MemRdi(Code, Integer && Is64, Wide, 1, Load + 2, 3);
+        AppendVexMap2MemRdi(Code, Integer && Is64, Wide, 1, Load, 0);
+        Code.push_back(0xC3);
+        auto Res = Env.Compile(Code);
+        for (uint32_t Word : InstructionsUntilExit(Res.CompiledCode, Env.CodeRIP())) {
+          CHECK((Word & 0x7F000000U) != 0x36000000U); // No runtime mask test (TBZ).
+        }
+        Env.SetYmm(0, Values);
+        Env.RunLoadedGuest(reinterpret_cast<uint64_t>(Env.GuardPage()));
+        CHECK(Env.GetYmm(0) == Ymm {});
       }
     }
   }
@@ -760,12 +809,12 @@ TEST_CASE("AdvSIMD Paired 256-bit & 128-bit Gathers - all 8 opcodes, per-half co
 }
 
 #ifdef VIXL_SIMULATOR
-TEST_CASE("AdvSIMD Paired 256-bit Gather Fault Atomicity - Half 1 fault preserves XMM0, YMMH0, and Mask") {
+TEST_CASE("AdvSIMD Paired 256-bit Gather and Masked Load Fault Atomicity - Half 1 fault preserves XMM0, YMMH0, and Mask") {
   ScopedSegvCatcher Catcher;
   MaskedGatherEnv Env;
 
-  auto VerifyGatherFault = [&](const fextl::vector<uint8_t>& Code, uint64_t RdiVal, const std::array<uint64_t, 4>& InitDst,
-                               const std::array<uint64_t, 4>& InitIdx, const std::array<uint64_t, 4>& InitMask) {
+  auto VerifyLoadFault = [&](const fextl::vector<uint8_t>& Code, uint64_t RdiVal, const std::array<uint64_t, 4>& InitDst,
+                             const std::array<uint64_t, 4>& InitIdx, const std::array<uint64_t, 4>& InitMask) {
     auto Res = Env.Compile(Code);
     REQUIRE(Res.CompiledCode.BlockBegin != nullptr);
     const auto SigCfg = Env.Impl()->Dispatcher->MakeSignalDelegatorConfig();
@@ -839,11 +888,28 @@ TEST_CASE("AdvSIMD Paired 256-bit Gather Fault Atomicity - Half 1 fault preserve
   std::memcpy(IdxYmm.data(), Idx32.data(), 32);
 
   // Hot path: all 8 lanes active, lane 5 (in Half 1) faults after Half 0 completes.
-  VerifyGatherFault(Code, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxYmm, {~0ULL, ~0ULL, ~0ULL, ~0ULL});
+  VerifyLoadFault(Code, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxYmm, {~0ULL, ~0ULL, ~0ULL, ~0ULL});
   // Cold path (Half 0 all-ones via CheckHalfAllOnes, Half 1 partial with lane 5 active -> faults):
-  VerifyGatherFault(Code, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxYmm, {~0ULL, ~0ULL, 0xFFFF'FFFF'0000'0000ULL, 0ULL});
+  VerifyLoadFault(Code, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxYmm, {~0ULL, ~0ULL, 0xFFFF'FFFF'0000'0000ULL, 0ULL});
   // Cold path (Half 0 partial, Half 1 all-ones via CheckHalfAllOnes -> lane 5 faults):
-  VerifyGatherFault(Code, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxYmm, {0x0000'0000'FFFF'FFFFULL, 0ULL, ~0ULL, ~0ULL});
+  VerifyLoadFault(Code, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxYmm, {0x0000'0000'FFFF'FFFFULL, 0ULL, ~0ULL, ~0ULL});
+
+  // An active upper lane faults after a complete or partial low half.
+  for (const bool Is64 : {false, true}) {
+    fextl::vector<uint8_t> Masked;
+    AppendVexMap2MemRdi(Masked, Is64, true, 2, 0x8C, 0);
+    Masked.push_back(0xC3);
+    const auto Edge = reinterpret_cast<uint64_t>(Env.GuardPage() - 16);
+    VerifyLoadFault(Masked, Edge, SentinelDst, IdxYmm, {~0ULL, ~0ULL, ~0ULL, ~0ULL});
+    VerifyLoadFault(Masked, Edge, SentinelDst, IdxYmm, {~0ULL, ~0ULL, 0, ~0ULL});
+    VerifyLoadFault(Masked, Edge, SentinelDst, IdxYmm, {0, ~0ULL, ~0ULL, ~0ULL});
+
+    // The zero lower half must not be committed if the only live half faults.
+    fextl::vector<uint8_t> HighOnly {0xC4, 0xE3, 0x6D, 0x46, 0xCA, 0x18}; // VPERM2I128 ymm1, ymm2, ymm2, 0x18
+    AppendVexMap2MemRdi(HighOnly, Is64, true, 1, 0x8C, 0);
+    HighOnly.push_back(0xC3);
+    VerifyLoadFault(HighOnly, Edge, SentinelDst, IdxYmm, {~0ULL, ~0ULL, 0, ~0ULL});
+  }
 
   // 64-bit paired gather (vpgatherqq): hot all-ones and cold alternating [0, -1, 0, -1] mask
   // where lane 1 in Half 0 succeeds and lane 3 in Half 1 faults.
@@ -852,7 +918,7 @@ TEST_CASE("AdvSIMD Paired 256-bit Gather Fault Atomicity - Half 1 fault preserve
   CodeQQ.push_back(0xC3);
   const int64_t BadIdx64 = (Env.GuardPage() - Base) / 8;
   const std::array<uint64_t, 4> IdxQQ = {0ULL, 1ULL, 2ULL, static_cast<uint64_t>(BadIdx64)};
-  VerifyGatherFault(CodeQQ, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxQQ, {~0ULL, ~0ULL, ~0ULL, ~0ULL});
-  VerifyGatherFault(CodeQQ, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxQQ, {0ULL, ~0ULL, 0ULL, ~0ULL});
+  VerifyLoadFault(CodeQQ, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxQQ, {~0ULL, ~0ULL, ~0ULL, ~0ULL});
+  VerifyLoadFault(CodeQQ, reinterpret_cast<uint64_t>(Base), SentinelDst, IdxQQ, {0ULL, ~0ULL, 0ULL, ~0ULL});
 }
 #endif
