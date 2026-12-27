@@ -67,59 +67,17 @@ public:
   // WaitOnAddress semantics: returns false only on timeout. Spurious returns are allowed.
   bool ParkOnAddress(const volatile void* Address, const void* Compare, size_t Size, bool HasTimeout, int64_t RelativeTimeout100ns) {
     // Fast lock-free pre-check before touching the event pool or bucket spinlock.
-    if (!AddressMatches(Address, Compare, Size)) {
+    if (!AddressMatches(Address, Compare, Size)) [[likely]] {
       return true;
     }
-
-    Bucket& B = GetBucket(Address);
-    Waiter W;
-    W.Address = Address;
-    W.Event = AcquireEvent();
-    W.Woken.store(false, std::memory_order_relaxed);
-
-    LockBucket(B);
-    // Publish waiter presence before re-checking *Address so lock-free UnparkAddress sees WaiterCount > 0
-    // whenever we observe the old value of *Address (Dekker ordering paired with UnparkAddress's seq_cst fence).
-    B.WaiterCount.fetch_add(1, std::memory_order_seq_cst);
-    if (!AddressMatches(Address, Compare, Size)) {
-      B.WaiterCount.fetch_sub(1, std::memory_order_relaxed);
-      UnlockBucket(B);
-      ReleaseEvent(W.Event);
-      return true;
-    }
-    W.Prev = B.Head.Prev;
-    W.Next = &B.Head;
-    B.Head.Prev->Next = &W;
-    B.Head.Prev = &W;
-    UnlockBucket(B);
-
-    const bool Signaled = Ops::WaitEvent(W.Event, HasTimeout, RelativeTimeout100ns);
-
-    bool Woken = W.Woken.load(std::memory_order_acquire);
-    if (!Woken) {
-      LockBucket(B);
-      Woken = W.Woken.load(std::memory_order_relaxed);
-      if (!Woken) {
-        W.Prev->Next = W.Next;
-        W.Next->Prev = W.Prev;
-        B.WaiterCount.fetch_sub(1, std::memory_order_relaxed);
-      }
-      UnlockBucket(B);
-    }
-    if (Woken && !Signaled) {
-      // A waker dequeued us just as the wait timed out and is about to signal; consume that signal
-      // so the auto-reset event goes back to the pool unsignaled.
-      Ops::WaitEvent(W.Event, false, 0);
-    }
-    ReleaseEvent(W.Event);
-    return Woken || Signaled;
+    return ParkOnAddressSlow(Address, Compare, Size, HasTimeout, RelativeTimeout100ns);
   }
 
   void UnparkAddress(const volatile void* Address, bool All) {
     Bucket& B = GetBucket(Address);
     // Lock-free empty-bucket fast path for WakeByAddressSingle/All (and std::atomic::notify_*).
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (B.WaiterCount.load(std::memory_order_relaxed) == 0) {
+    if (B.WaiterCount.load(std::memory_order_relaxed) == 0) [[likely]] {
       return;
     }
     UnparkBucket(B, Address, All);
@@ -144,7 +102,7 @@ public:
   }
 
   void ReleaseSRWLockExclusive(std::atomic<uint32_t>& State) {
-    if (State.fetch_and(~(SRW_WRITER | SRW_WAITERS), std::memory_order_release) & SRW_WAITERS) {
+    if (State.fetch_and(~(SRW_WRITER | SRW_WAITERS), std::memory_order_release) & SRW_WAITERS) [[unlikely]] {
       UnparkBucket(GetBucket(&State), &State, true);
     }
   }
@@ -181,19 +139,19 @@ public:
   void ReleaseSRWLockShared(std::atomic<uint32_t>& State) {
     const uint32_t Old = State.fetch_sub(1, std::memory_order_release);
     // The last reader out wakes whoever waits; they recheck and set the waiters bit again if they still have to wait.
-    if ((Old & SRW_READERS) == 1 && (Old & SRW_WAITERS) && (State.fetch_and(~SRW_WAITERS, std::memory_order_relaxed) & SRW_WAITERS)) {
+    if ((Old & SRW_READERS) == 1 && (Old & SRW_WAITERS) && (State.fetch_and(~SRW_WAITERS, std::memory_order_relaxed) & SRW_WAITERS)) [[unlikely]] {
       UnparkBucket(GetBucket(&State), &State, true);
     }
   }
 
   void EnterCriticalSection(std::atomic<uint32_t>& State, std::atomic<uintptr_t>& Owner, uint32_t& RecursionCount) {
     const uintptr_t Self = Ops::CurrentThreadId();
-    if (Owner.load(std::memory_order_relaxed) == Self) {
+    if (Owner.load(std::memory_order_relaxed) == Self) [[unlikely]] {
       ++RecursionCount;
       return;
     }
     uint32_t Cur = 0;
-    if (!State.compare_exchange_strong(Cur, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+    if (!State.compare_exchange_strong(Cur, 1, std::memory_order_acquire, std::memory_order_relaxed)) [[unlikely]] {
       EnterCriticalSectionSlow(State, Cur);
     }
     Owner.store(Self, std::memory_order_relaxed);
@@ -216,11 +174,11 @@ public:
   }
 
   void LeaveCriticalSection(std::atomic<uint32_t>& State, std::atomic<uintptr_t>& Owner, uint32_t& RecursionCount) {
-    if (--RecursionCount) {
+    if (--RecursionCount) [[unlikely]] {
       return;
     }
     Owner.store(0, std::memory_order_relaxed);
-    if (State.exchange(0, std::memory_order_release) == 2) {
+    if (State.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
       UnparkBucket(GetBucket(&State), &State, false);
     }
   }
@@ -308,8 +266,7 @@ private:
     UnlockSpin(B.Lock);
   }
 
-  HandleType AcquireEvent() {
-    auto& Shard = EventPools[EventShardIndex()];
+  static HandleType AcquireEvent(EventPoolShard& Shard) {
     HandleType Event = Ops::NullHandle;
     LockSpin(Shard.Lock);
     if (Shard.Count) {
@@ -322,8 +279,7 @@ private:
     return Event;
   }
 
-  void ReleaseEvent(HandleType Event) {
-    auto& Shard = EventPools[EventShardIndex()];
+  static void ReleaseEvent(EventPoolShard& Shard, HandleType Event) {
     LockSpin(Shard.Lock);
     const bool Pooled = Shard.Count < EventPoolShardCapacity;
     if (Pooled) {
@@ -333,6 +289,57 @@ private:
     if (!Pooled) {
       Ops::CloseEvent(Event);
     }
+  }
+
+  [[gnu::noinline, gnu::cold]] bool
+  ParkOnAddressSlow(const volatile void* Address, const void* Compare, size_t Size, bool HasTimeout, int64_t RelativeTimeout100ns) {
+    Bucket& B = GetBucket(Address);
+    EventPoolShard& Shard = EventPools[EventShardIndex()];
+    Waiter W;
+    W.Address = Address;
+    W.Event = AcquireEvent(Shard);
+    W.Woken.store(false, std::memory_order_relaxed);
+
+    LockBucket(B);
+    // Publish waiter presence before re-checking *Address so lock-free UnparkAddress sees WaiterCount > 0
+    // whenever we observe the old value of *Address. All writes to WaiterCount occur under B.Lock, and an
+    // explicit seq_cst fence (full DMB ISH on ARM64) provides true Dekker Store-Load ordering with
+    // AddressMatches's relaxed load and UnparkAddress's seq_cst fence + relaxed WaiterCount load.
+    const uint32_t PrevCount = B.WaiterCount.load(std::memory_order_relaxed);
+    B.WaiterCount.store(PrevCount + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!AddressMatches(Address, Compare, Size)) {
+      B.WaiterCount.store(PrevCount, std::memory_order_relaxed);
+      UnlockBucket(B);
+      ReleaseEvent(Shard, W.Event);
+      return true;
+    }
+    W.Prev = B.Head.Prev;
+    W.Next = &B.Head;
+    B.Head.Prev->Next = &W;
+    B.Head.Prev = &W;
+    UnlockBucket(B);
+
+    const bool Signaled = Ops::WaitEvent(W.Event, HasTimeout, RelativeTimeout100ns);
+
+    bool Woken = W.Woken.load(std::memory_order_acquire);
+    if (!Woken) {
+      LockBucket(B);
+      Woken = W.Woken.load(std::memory_order_relaxed);
+      if (!Woken) {
+        W.Prev->Next = W.Next;
+        W.Next->Prev = W.Prev;
+        B.WaiterCount.store(B.WaiterCount.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
+      }
+      UnlockBucket(B);
+    }
+    if (Woken && !Signaled) {
+      // A waker dequeued us just as the wait timed out and is about to signal; consume that signal
+      // so the auto-reset event goes back to the pool unsignaled.
+      Ops::WaitEvent(W.Event, false, 0);
+    }
+    ReleaseEvent(Shard, W.Event);
+    return Woken || Signaled;
   }
 
   static bool AddressMatches(const volatile void* Address, const void* Compare, size_t Size) noexcept {
@@ -345,7 +352,7 @@ private:
     return false;
   }
 
-  void AcquireSRWExclusiveSlow(std::atomic<uint32_t>& State, uint32_t Cur) {
+  [[gnu::noinline, gnu::cold]] void AcquireSRWExclusiveSlow(std::atomic<uint32_t>& State, uint32_t Cur) {
     int Spins = 0;
     for (;;) {
       if ((Cur & (SRW_WRITER | SRW_READERS)) == 0) {
@@ -379,7 +386,7 @@ private:
     }
   }
 
-  void AcquireSRWSharedSlow(std::atomic<uint32_t>& State) {
+  [[gnu::noinline, gnu::cold]] void AcquireSRWSharedSlow(std::atomic<uint32_t>& State) {
     uint32_t Cur = State.load(std::memory_order_relaxed);
     int Spins = 0;
     for (;;) {
@@ -407,7 +414,7 @@ private:
     }
   }
 
-  void UnparkBucket(Bucket& B, const volatile void* Address, bool All) {
+  [[gnu::noinline, gnu::cold]] void UnparkBucket(Bucket& B, const volatile void* Address, bool All) {
     HandleType Events[64];
     bool More;
     do {
@@ -433,7 +440,7 @@ private:
         W = Next;
       }
       if (Count) {
-        B.WaiterCount.fetch_sub(static_cast<uint32_t>(Count), std::memory_order_relaxed);
+        B.WaiterCount.store(B.WaiterCount.load(std::memory_order_relaxed) - static_cast<uint32_t>(Count), std::memory_order_relaxed);
       }
       UnlockBucket(B);
       for (size_t i = 0; i < Count; ++i) {
@@ -442,7 +449,7 @@ private:
     } while (More);
   }
 
-  void EnterCriticalSectionSlow(std::atomic<uint32_t>& State, uint32_t Cur) {
+  [[gnu::noinline, gnu::cold]] void EnterCriticalSectionSlow(std::atomic<uint32_t>& State, uint32_t Cur) {
     // Brief adaptive TTAS spin only when held without parked waiters (Cur == 1).
     if (Cur == 1) {
       for (int Spins = 0; Spins < CS_SPINS; ++Spins) {
@@ -472,24 +479,24 @@ private:
 
   void WakeConditionVariableImpl(std::atomic<uint32_t>& State, bool All) {
     // Lock-free zero-waiter fast path.
-    if ((State.load(std::memory_order_seq_cst) & CV_HAS_WAITERS) == 0) [[likely]] {
+    uint32_t Cur = State.load(std::memory_order_seq_cst);
+    if ((Cur & CV_HAS_WAITERS) == 0) [[likely]] {
       return;
     }
 
-    uint32_t Cur = State.load(std::memory_order_relaxed);
     for (;;) {
-      if ((Cur & CV_HAS_WAITERS) == 0) {
-        return;
-      }
       const uint32_t Next = (Cur & CV_HAS_WAITERS) | ((Cur + 1) & CV_SEQ_MASK);
       if (State.compare_exchange_weak(Cur, Next, std::memory_order_release, std::memory_order_relaxed)) {
         break;
+      }
+      if ((Cur & CV_HAS_WAITERS) == 0) {
+        return;
       }
     }
     UnparkAddressCV(State, All);
   }
 
-  void UnparkAddressCV(std::atomic<uint32_t>& State, bool All) {
+  [[gnu::noinline, gnu::cold]] void UnparkAddressCV(std::atomic<uint32_t>& State, bool All) {
     const volatile void* Address = &State;
     Bucket& B = GetBucket(Address);
     HandleType Events[64];
@@ -520,7 +527,7 @@ private:
         W = Next;
       }
       if (Count) {
-        B.WaiterCount.fetch_sub(static_cast<uint32_t>(Count), std::memory_order_relaxed);
+        B.WaiterCount.store(B.WaiterCount.load(std::memory_order_relaxed) - static_cast<uint32_t>(Count), std::memory_order_relaxed);
       }
       if (!RemainingWaiter) {
         // Clear CV_HAS_WAITERS under BucketLock BEFORE signaling events so the CV is still
