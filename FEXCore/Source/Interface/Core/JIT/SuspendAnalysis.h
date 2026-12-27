@@ -195,6 +195,10 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     const auto* BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
     const uint32_t SrcID = BlockIROp->ID;
+    if (BlockIROp->HasInlinedCall) {
+      HasAnyCall = true;
+      Out.IsCallBlock[SrcID] = 1;
+    }
     if (BlockIROp->Last == BlockIROp->Begin) {
       AllBlocksLeafEligible = false;
       continue;
@@ -336,9 +340,10 @@ inline void AnalyzeMultiblockSuspend(const IR::IRListView* IR, uint64_t Entry, b
           Out.IsCallLoopBackEdgeTarget[DstID] = 1;
         } else {
           // Defensive fallback: if a cycle back-edge target has no guest instruction offset,
-          // keep inline suspend checks on post-CALL returns in this multiblock.
+          // keep inline suspend checks on post-CALL returns in this multiblock, and continue
+          // scanning remaining back-edges so enclosing caller loop headers keep their checks.
           Out.IsCallReturnBlock.assign(BlockCount, 0);
-          break;
+          continue;
         }
       }
     }

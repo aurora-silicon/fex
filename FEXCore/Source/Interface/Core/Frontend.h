@@ -186,9 +186,10 @@ private:
 class Decoder final {
 public:
   static constexpr size_t MAX_INST_SIZE = 15;
-  static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 24;
+  static constexpr size_t MAX_INLINED_LEAF_BODY_INSNS = 32;
   static constexpr size_t MAX_INLINED_LEAF_BLOCKS = 6;
   static constexpr size_t MAX_INLINED_LEAF_SPAN = 256;
+  static constexpr int64_t MAX_INLINED_STACK_FRAME = 4096;
   static constexpr size_t MIN_SWITCH_JUMP_TABLE_CASES = 3;
   static constexpr size_t MAX_SWITCH_JUMP_TABLE_CASES = 64;
 

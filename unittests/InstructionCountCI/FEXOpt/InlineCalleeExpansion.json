@@ -1,0 +1,230 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2",
+      "CRYPTO"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "AFP",
+      "CSSC"
+    ]
+  },
+  "Comment": [
+    "Tracks ARM64 codegen for expanded callee inlining: balanced Win64/SysV stack frames,",
+    "frame-pointer LEAVE callees, small self-contained loop callees (strlen + entry-header),",
+    "2-level nested A->B->C callees, and CRC32/repz-ret loop callees."
+  ],
+  "Instructions": {
+    "Balanced Win64 stack-frame callee": {
+      "x86InstructionCount": 12,
+      "ExpectedInstructionCount": 16,
+      "x86Insts": [
+        "call .callee",
+        "add rax, 1",
+        "ret",
+        ".callee:",
+        "push rbx",
+        "sub rsp, 0x20",
+        "mov [rsp + 0x08], rcx",
+        "mov rbx, rdx",
+        "imul rbx, [rsp + 0x08]",
+        "mov rax, rbx",
+        "add rsp, 0x20",
+        "pop rbx",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x5",
+        "movk w20, #0x1, lsl #16",
+        "stp x6, x20, [x8, #-16]!",
+        "sub x8, x8, #0x20 (32)",
+        "str x7, [x8, #8]",
+        "mul x6, x5, x7",
+        "mov x4, x6",
+        "add x8, x8, #0x20 (32)",
+        "mov x20, x8",
+        "ldr x6, [x20], #8",
+        "add x8, x20, #0x8 (8)",
+        "adds x26, x4, #0x1 (1)",
+        "mov x27, x4",
+        "mov x4, x26",
+        "ldr x20, [x8], #8",
+        "cfinv"
+      ]
+    },
+    "Frame-pointer LEAVE callee": {
+      "x86InstructionCount": 10,
+      "ExpectedInstructionCount": 15,
+      "x86Insts": [
+        "call .callee",
+        "ret",
+        ".callee:",
+        "push rbp",
+        "mov rbp, rsp",
+        "sub rsp, 0x10",
+        "mov [rbp - 8], rcx",
+        "mov rax, [rbp - 8]",
+        "add rax, rdx",
+        "leave",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x5",
+        "movk w20, #0x1, lsl #16",
+        "stp x9, x20, [x8, #-16]!",
+        "mov x9, x8",
+        "sub x8, x8, #0x10 (16)",
+        "stur x7, [x9, #-8]",
+        "mov x4, x7",
+        "eor x27, x4, x5",
+        "adds x26, x4, x5",
+        "mov x4, x26",
+        "mov x20, x9",
+        "ldr x9, [x20], #8",
+        "add x8, x20, #0x8 (8)",
+        "ldr x20, [x8], #8",
+        "cfinv"
+      ]
+    },
+    "Self-contained strlen-style loop callee": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 13,
+      "x86Insts": [
+        "call .callee",
+        "ret",
+        ".callee:",
+        "xor eax, eax",
+        ".loop:",
+        "cmp byte [rcx + rax], 0",
+        "jz .done",
+        "inc rax",
+        "jmp .loop",
+        ".done:",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x5",
+        "movk w20, #0x1, lsl #16",
+        "str x20, [x8, #-8]!",
+        "mov w4, #0x0",
+        "ldrb w27, [x7, x4, sxtx]",
+        "lsl w0, w27, #24",
+        "cmp w0, #0x0 (0)",
+        "sub w26, w27, #0x0 (0)",
+        "b.eq #+0xc",
+        "add x4, x4, #0x1 (1)",
+        "b #-0x18",
+        "add x8, x8, #0x8 (8)",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "Entry-header tight loop callee with bridge": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 12,
+      "x86Insts": [
+        "add edx, 1",
+        "call .callee",
+        "add eax, edx",
+        "ret",
+        ".callee:",
+        "add eax, ecx",
+        "dec ecx",
+        "jnz .callee",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "add w5, w5, #0x1 (1)",
+        "mov w20, #0x8",
+        "movk w20, #0x1, lsl #16",
+        "stur x20, [x8, #-8]",
+        "add w4, w4, w7",
+        "subs w7, w7, #0x1 (1)",
+        "b.ne #-0x8",
+        "eor x27, x4, x5",
+        "adds w26, w4, w5",
+        "mov x4, x26",
+        "ldr x20, [x8], #8",
+        "cfinv"
+      ]
+    },
+    "2-level nested A->B->C call with Win64 stack frame": {
+      "x86InstructionCount": 12,
+      "ExpectedInstructionCount": 19,
+      "x86Insts": [
+        "call .b",
+        "ret",
+        ".b:",
+        "push rbx",
+        "sub rsp, 0x20",
+        "mov rbx, rcx",
+        "call .c",
+        "add rax, rbx",
+        "add rsp, 0x20",
+        "pop rbx",
+        "ret",
+        ".c:",
+        "lea eax, [rcx + rdx*2 + 1]",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x5",
+        "movk w20, #0x1, lsl #16",
+        "stp x6, x20, [x8, #-16]!",
+        "sub x8, x8, #0x20 (32)",
+        "mov x6, x7",
+        "mov w20, #0x13",
+        "movk w20, #0x1, lsl #16",
+        "stur x20, [x8, #-8]",
+        "add x20, x7, #0x1 (1)",
+        "add w4, w20, w5, lsl #1",
+        "add x4, x4, x6",
+        "adds x26, x8, #0x20 (32)",
+        "mov x27, x8",
+        "mov x8, x26",
+        "mov x20, x8",
+        "ldr x6, [x20], #8",
+        "add x8, x20, #0x8 (8)",
+        "ldr x20, [x8], #8",
+        "cfinv"
+      ]
+    },
+    "CRC32 hash loop callee with repz ret": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 16,
+      "x86Insts": [
+        "call .hash",
+        "ret",
+        ".hash:",
+        "mov eax, 0xFFFFFFFF",
+        ".hloop:",
+        "crc32 eax, byte [rcx]",
+        "inc rcx",
+        "dec edx",
+        "jnz .hloop",
+        "db 0xF3, 0xC3"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x5",
+        "movk w20, #0x1, lsl #16",
+        "str x20, [x8, #-8]!",
+        "mov w4, #0xffffffff",
+        "ldrb w20, [x7]",
+        "crc32cb w4, w4, w20",
+        "cset x20, hs",
+        "add x7, x7, #0x1 (1)",
+        "and x20, x20, #0x1",
+        "subs w26, w5, #0x1 (1)",
+        "rmif x20, #63, #nzCv",
+        "mov x27, x5",
+        "mov x5, x26",
+        "b.ne #-0x24",
+        "add x8, x8, #0x8 (8)",
+        "ldr x20, [x8], #8"
+      ]
+    }
+  }
+}
