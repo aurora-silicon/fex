@@ -114,17 +114,23 @@ void Dispatcher::EmitDispatcher() {
   add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, ARMEmitter::Reg::rsp, 0);
   str(ARMEmitter::XReg::x0, STATE_PTR(CpuStateFrame, ReturningStackLocation));
 
-  ARMEmitter::ForwardLabel CompileSingleStep;
+  ARMEmitter::BiDirectionalLabel CompileSingleStep {};
+  ARMEmitter::BiDirectionalLabel LoopTop {};
+#ifdef ARCHITECTURE_arm64ec
+  ARMEmitter::BiDirectionalLabel LoopTopECCheck {};
+#endif
+  ARMEmitter::BiDirectionalLabel l_CheckTF {};
+  ARMEmitter::BiDirectionalLabel l_AfterTFCheck {};
+  ARMEmitter::BiDirectionalLabel NoBlock {};
+
   AbsoluteLoopTopAddressFillSRA = GetCursorAddress<uint64_t>();
 
   FillStaticRegs();
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
   (void)cbnz(ARMEmitter::Size::i32Bit, ENTRY_FILL_SRA_SINGLE_INST_REG, &CompileSingleStep);
 
-  ARMEmitter::BiDirectionalLabel LoopTop {};
-
 #ifdef ARCHITECTURE_arm64ec
-  (void)b(&LoopTop);
+  (void)b(&LoopTopECCheck);
 
   AbsoluteLoopTopAddressEnterECFillSRA = GetCursorAddress<uint64_t>();
   ldr(STATE, EC_ENTRY_CPUAREA_REG, CPU_AREA_EMULATOR_DATA_OFFSET);
@@ -134,8 +140,8 @@ void Dispatcher::EmitDispatcher() {
   // Force a single instruction block if ENTRY_FILL_SRA_SINGLE_INST_REG is nonzero entering the JIT, used for inline SMC handling.
   (void)cbnz(ARMEmitter::Size::i32Bit, ENTRY_FILL_SRA_SINGLE_INST_REG, &CompileSingleStep);
 
-  // Enter JIT
-  (void)b(&LoopTop);
+  // Enter JIT (RipReg already holds State.rip)
+  (void)b(&LoopTopECCheck);
 
   AbsoluteLoopTopAddressEnterEC = GetCursorAddress<uint64_t>();
   // Load ThreadState and write the target PC there
@@ -155,10 +161,8 @@ void Dispatcher::EmitDispatcher() {
   // ExitToX64 passes w12 = 1 (with lr = ExitThunkReturnPC) so we push {lr, l_ExitReturnToEC}
   // onto CallRetStack and enter the x64 callback via blr (keeping both CallRetStack and HW RAS
   // balanced on callback return). enter_jit (RetToEntryThunk / DispatchJump) passes w12 = 0.
-  ARMEmitter::ForwardLabel LoopTopECCheck;
   ARMEmitter::BiDirectionalLabel l_ExitToNativeEC;
   ARMEmitter::ForwardLabel l_CacheNativeECTrampoline;
-  ARMEmitter::ForwardLabel l_AfterTFCheck;
   ARMEmitter::ForwardLabel l_CallRetMiss;
   ARMEmitter::ForwardLabel l_EnterECFromCall;
   (void)cbnz(ARMEmitter::Size::i32Bit, TMP3, &l_EnterECFromCall);
@@ -268,6 +272,9 @@ void Dispatcher::EmitDispatcher() {
   br(TMP2);
 
   // Enter JIT
+#else
+  // RipReg already holds State.rip from AbsoluteLoopTopAddressFillSRA above.
+  (void)b(&l_CheckTF);
 #endif
 
   // We want to ensure that we are 16 byte aligned at the top of this loop
@@ -309,10 +316,9 @@ void Dispatcher::EmitDispatcher() {
   (void)Bind(&l_NotECCode);
 #endif
 
+  (void)Bind(&l_CheckTF);
   ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
   (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &CompileSingleStep);
-
-  ARMEmitter::ForwardLabel NoBlock;
 
   if (DisableL2Cache()) {
     if constexpr (!FEXCore::Context::BLOCK_DEBUGGING) {
@@ -341,42 +347,54 @@ void Dispatcher::EmitDispatcher() {
       (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &NoBlock);
       br(TMP4);
     }
-#ifdef ARCHITECTURE_arm64ec
     (void)Bind(&l_AfterTFCheck);
-#endif
     (void)b(&NoBlock);
   } else {
-#ifdef ARCHITECTURE_arm64ec
     (void)Bind(&l_AfterTFCheck);
-#endif
     // This is the block cache lookup routine
     // It matches what is going on it LookupCache.h::FindBlock
     ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.L2Pointer));
 
-    // Mask the address by the virtual address size so we can check for aliases
+    // Extract page index and pre-shifted entry offset directly from RipReg in parallel
+    // when VirtualMemSize is a power of 2 > 4 KiB (the common 4 GiB / 128 TiB case).
     uint64_t VirtualMemorySize = CTX->Config.VirtualMemSize;
-    if (std::popcount(VirtualMemorySize) == 1) {
-      and_(ARMEmitter::Size::i64Bit, TMP4, RipReg.R(), VirtualMemorySize - 1);
-    } else {
-      LoadConstant(ARMEmitter::Size::i64Bit, TMP4, VirtualMemorySize);
-      and_(ARMEmitter::Size::i64Bit, TMP4, RipReg.R(), TMP4);
-    }
-
     {
-      // Offset the address and add to our page pointer
-      lsr(ARMEmitter::Size::i64Bit, TMP2, TMP4, 12);
+      if (std::popcount(VirtualMemorySize) == 1 && VirtualMemorySize > 4096) {
+        const uint32_t VABits = static_cast<uint32_t>(std::countr_zero(VirtualMemorySize));
+        ubfx(ARMEmitter::Size::i64Bit, TMP2, RipReg.R(), 12, VABits - 12);
+        ubfiz(ARMEmitter::Size::i64Bit, TMP4, RipReg.R(), FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)), 12);
 
-      // Load the pointer from the offset
-      ldr(TMP1, TMP1, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
+        // Load the page table entry pointer from the offset
+        ldr(TMP1, TMP1, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
 
-      // If page pointer is zero then we have no block
-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
+        // If page pointer is zero then we have no block
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
 
-      // Steal the page offset
-      and_(ARMEmitter::Size::i64Bit, TMP2, TMP4, 0x0FFF);
+        // Add the pre-shifted page entry offset (computed while the page pointer load was in flight)
+        add(TMP1, TMP1, TMP4);
+      } else {
+        if (std::popcount(VirtualMemorySize) == 1) {
+          and_(ARMEmitter::Size::i64Bit, TMP4, RipReg.R(), VirtualMemorySize - 1);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP4, VirtualMemorySize);
+          and_(ARMEmitter::Size::i64Bit, TMP4, RipReg.R(), TMP4);
+        }
 
-      // Shift the offset by the size of the block cache entry
-      add(TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+        // Offset the address and add to our page pointer
+        lsr(ARMEmitter::Size::i64Bit, TMP2, TMP4, 12);
+
+        // Load the pointer from the offset
+        ldr(TMP1, TMP1, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
+
+        // If page pointer is zero then we have no block
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
+
+        // Steal the page offset
+        and_(ARMEmitter::Size::i64Bit, TMP2, TMP4, 0x0FFF);
+
+        // Shift the offset by the size of the block cache entry
+        add(TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+      }
 
       // The the full LookupCacheEntry with a single LDP.
       // Check the guest address first to ensure it maps to the address we are currently at.
@@ -497,6 +515,7 @@ void Dispatcher::EmitDispatcher() {
   };
 
   {
+    Align16B();
     ExitFunctionLinkerAddress = GetCursorAddress<uint64_t>();
     EmitSignalGuardedRegion([&]() {
       SpillStaticRegs(TMP1);
@@ -522,6 +541,7 @@ void Dispatcher::EmitDispatcher() {
   }
 
   {
+    Align16B();
     IndirectBranchLinkerAddress = GetCursorAddress<uint64_t>();
     // Incoming: TMP1 = IndirectBranchPicData* (bit 0 = LatchMega), TMP2 = GuestRIP.
     // EmitSignalGuardedRegion and SpillStaticRegs clobber TMP1/TMP2; preserve args in TMP3/TMP4.
@@ -849,8 +869,10 @@ void Dispatcher::EmitDispatcher() {
 
   {
     // Like an exit with a variable target. TMP1 = State.rip = target
+    Align16B();
     UnlinkedExitAddress = GetCursorAddress<uint64_t>();
     ARMEmitter::ForwardLabel l_Way1;
+    ARMEmitter::ForwardLabel l_Miss;
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
     eor(ARMEmitter::Size::i64Bit, TMP4, TMP1, TMP1, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
     and_(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP4, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
@@ -862,8 +884,24 @@ void Dispatcher::EmitDispatcher() {
     (void)Bind(&l_Way1);
     ldp<ARMEmitter::IndexType::OFFSET>(TMP3, TMP4, TMP2, sizeof(LookupCache::LookupCacheEntry));
     sub(TMP4, TMP4, TMP1);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &LoopTop);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &l_Miss);
     br(TMP3);
+
+    // L1 miss: TMP1 already holds State.rip, avoiding a store-to-load reload from State.rip
+    // and (when L2 is disabled on non-EC) avoiding a duplicate 2-way L1 probe in LoopTop.
+    (void)Bind(&l_Miss);
+    mov(RipReg, TMP1);
+#ifdef ARCHITECTURE_arm64ec
+    (void)b(&LoopTopECCheck);
+#else
+    if (DisableL2Cache()) {
+      ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+      (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &CompileSingleStep);
+      (void)b(&NoBlock);
+    } else {
+      (void)b(&l_CheckTF);
+    }
+#endif
   }
 
   {
@@ -1055,20 +1093,36 @@ void Dispatcher::EmitDispatcher() {
     FillStaticRegs();
     stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
 
-    // Now go back to the regular dispatcher loop
-    (void)b(&LoopTop);
+    // Now go back to the regular dispatcher loop. On non-EC (TMP_ABIARGS), x1 is not part of
+    // StaticRegisters and still holds RIP, avoiding a store-to-load reload from State.rip.
+    if constexpr (TMP_ABIARGS) {
+      mov(RipReg, ARMEmitter::XReg::x1);
+      (void)b(&l_CheckTF);
+    } else {
+      (void)b(&LoopTop);
+    }
   }
 
-  auto EmitL1Lookup = [&](int rip_offset = 0) {
-    // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
-    // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
-    ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+  auto EmitL1Lookup = [&](int rip_offset = 0, bool RipAlreadyInTMP3 = false) {
+    // L1 lookup after syscall/serialize/CPUID. Mirrors the implementation in `ExitFunction`.
+    // Most syscall instructions just return to the following RIP, so it is highly likely to be in L1 Way 0 (MRU).
+    if (!RipAlreadyInTMP3) {
+      ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+    }
 
     // TF may be set: a single-stepped SYSCALL or CPUID. An L1 hit would jump into a block compiled without the
     // per-instruction single-step trap, and the trap would only be raised at the next dispatcher entry, instructions
-    // later. The loop top checks TF and compiles single-step blocks.
+    // later. TMP3 == RipReg already holds State.rip when rip_offset == 0.
     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
-    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+    if (rip_offset == 0) {
+#ifdef ARCHITECTURE_arm64ec
+      (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTopECCheck);
+#else
+      (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &CompileSingleStep);
+#endif
+    } else {
+      (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+    }
 
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
@@ -1082,16 +1136,27 @@ void Dispatcher::EmitDispatcher() {
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::L1Set)));
     add(TMP1, TMP1, TMP2);
 
-    ARMEmitter::ForwardLabel L1Hit;
+    // Way 0 (MRU): straight-line fallthrough directly into br(TMP2) on hit.
+    ARMEmitter::ForwardLabel L1Way1;
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, 0);
     sub(TMP4, TMP4, TMP3);
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &L1Hit);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &L1Way1);
+    br(TMP2);
 
+    // Way 1: on miss with rip_offset == 0, TMP3 == RipReg already holds State.rip and TF == 0,
+    // so skip LoopTop's redundant State.rip reload, TF check, and duplicate 2-way L1 probe.
+    (void)Bind(&L1Way1);
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, sizeof(LookupCache::LookupCacheEntry));
     sub(TMP4, TMP4, TMP3);
-    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &LoopTop);
-
-    (void)Bind(&L1Hit);
+    if (rip_offset == 0) {
+#ifdef ARCHITECTURE_arm64ec
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &LoopTopECCheck);
+#else
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, DisableL2Cache() ? &NoBlock : &l_AfterTFCheck);
+#endif
+    } else {
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &LoopTop);
+    }
     br(TMP2);
   };
 
@@ -1111,6 +1176,7 @@ void Dispatcher::EmitDispatcher() {
     // Dynamic registers are dead and stack is reset coming into this handler.
     // Static registers are spilled here so direct-passthrough syscalls can avoid
     // spilling/filling static FPRs (v16..v31) and serializing FPCR updates.
+    Align16B();
     ThreadDispatchSyscallHandler = GetCursorAddress<uint64_t>();
 
     if (EnableDirectPassthrough) {
@@ -1214,15 +1280,17 @@ void Dispatcher::EmitDispatcher() {
       }
 
       // Write syscall return value to guest RAX and advance RIP past the 2-byte syscall instruction.
+      // Keep the advanced RIP live in TMP3 (x2) across FillStaticRegs (using r1/r3 as temps) so
+      // EmitL1Lookup avoids a store-to-load forwarding reload of State.rip.
       str(ARMEmitter::XReg::x0, STATE, ARRAY_OFFSETOF(FEXCore::Core::CpuStateFrame, State.gregs, FEXCore::X86State::REG_RAX));
-      ldr(ARMEmitter::XReg::x1, STATE_PTR(CpuStateFrame, State.rip));
-      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, ARMEmitter::Reg::r1, 2);
-      str(ARMEmitter::XReg::x1, STATE_PTR(CpuStateFrame, State.rip));
+      ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+      add(ARMEmitter::Size::i64Bit, TMP3, TMP3, 2);
+      str(TMP3, STATE_PTR(CpuStateFrame, State.rip));
 
-      // Refill static GPRs, NZCV, PF/AF, and callret_sp without touching FPRs or FPCR.
+      // Refill static GPRs, NZCV, PF/AF, and callret_sp without touching FPRs, FPCR, or TMP3 (x2).
       FillStaticRegs({
         .OptionalReg = ARMEmitter::Reg::r1,
-        .OptionalReg2 = ARMEmitter::Reg::r2,
+        .OptionalReg2 = ARMEmitter::Reg::r3,
         .FPRs = false,
         .FPCR = false,
       });
@@ -1241,7 +1309,7 @@ void Dispatcher::EmitDispatcher() {
         str(ARMEmitter::XReg::x1, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
       }
 
-      EmitL1Lookup();
+      EmitL1Lookup(0, /*RipAlreadyInTMP3=*/true);
 
       // Out-of-line negative-entry dispatch: DIRECT_PASSTHROUGH_IOCTL (-2) runs the inline
       // UFFDIO check and branches back to FastDoSvc; all other negative entries (-1) fall through.
@@ -1354,6 +1422,7 @@ void Dispatcher::EmitDispatcher() {
 
   {
     // Blocks that end with a serializing instruction come here, except for CPUID. See ContextImpl::SerializeThread.
+    Align16B();
     SerializeHandlerAddress = GetCursorAddress<uint64_t>();
 
     // Everything before it is done, and links that other threads changed are seen from here on.
@@ -1369,6 +1438,7 @@ void Dispatcher::EmitDispatcher() {
   {
     // All dynamic and static registers are spilled coming in to this handler.
     // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
+    Align16B();
     ThreadDispatchCPUIDHandler = GetCursorAddress<uint64_t>();
 
     // CPUID behaves like an ISB.
@@ -1626,15 +1696,26 @@ void Dispatcher::ExecuteJITCallback(FEXCore::Core::CpuStateFrame* Frame, uint64_
 #endif
 
 void Dispatcher::EmitI32ToExtF80() {
+  // Inline i32 -> extF80 conversion preserving live guest NZCV.
+  // Uses flagless CSSC abs when available; otherwise preserves NZCV in TMP1
+  // around the 2-cycle parallel lsr+tst+neg+csel sequence (avoiding memory
+  // spill/reload and skipping NZCV save/restore entirely for zero inputs).
   ARMEmitter::ForwardLabel ZeroCase;
   ARMEmitter::ForwardLabel Done;
 
   (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &ZeroCase);
 
-  lsr(ARMEmitter::Size::i32Bit, TMP4, TMP2, 31);
-  tst(ARMEmitter::Size::i32Bit, TMP2, TMP2);
-  neg(ARMEmitter::Size::i32Bit, TMP3, TMP2);
-  csel(ARMEmitter::Size::i32Bit, TMP3, TMP3, TMP2, ARMEmitter::Condition::CC_MI);
+  if (CTX->HostFeatures.SupportsCSSC) {
+    lsr(ARMEmitter::Size::i32Bit, TMP4, TMP2, 31);
+    abs(ARMEmitter::Size::i32Bit, TMP3, TMP2);
+  } else {
+    mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
+    lsr(ARMEmitter::Size::i32Bit, TMP4, TMP2, 31);
+    tst(ARMEmitter::Size::i32Bit, TMP2, TMP2);
+    neg(ARMEmitter::Size::i32Bit, TMP3, TMP2);
+    csel(ARMEmitter::Size::i32Bit, TMP3, TMP3, TMP2, ARMEmitter::Condition::CC_MI);
+    msr(ARMEmitter::SystemRegister::NZCV, TMP1);
+  }
 
   clz(ARMEmitter::Size::i32Bit, TMP1, TMP3);
 
@@ -1659,36 +1740,7 @@ void Dispatcher::EmitI32ToExtF80() {
 
 void Dispatcher::EmitI16ToExtF80() {
   sxth(ARMEmitter::Size::i32Bit, TMP2, TMP2);
-
-  ARMEmitter::ForwardLabel ZeroCase;
-  ARMEmitter::ForwardLabel Done;
-
-  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &ZeroCase);
-
-  lsr(ARMEmitter::Size::i32Bit, TMP4, TMP2, 31);
-  tst(ARMEmitter::Size::i32Bit, TMP2, TMP2);
-  neg(ARMEmitter::Size::i32Bit, TMP3, TMP2);
-  csel(ARMEmitter::Size::i32Bit, TMP3, TMP3, TMP2, ARMEmitter::Condition::CC_MI);
-
-  clz(ARMEmitter::Size::i32Bit, TMP1, TMP3);
-
-  mov(ARMEmitter::Size::i32Bit, TMP2, 0x401E);
-  sub(ARMEmitter::Size::i32Bit, TMP2, TMP2, TMP1);
-  orr(ARMEmitter::Size::i32Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, 15);
-
-  lslv(ARMEmitter::Size::i32Bit, TMP3, TMP3, TMP1);
-
-  lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 32);
-
-  fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
-  ins(ARMEmitter::SubRegSize::i16Bit, VTMP1, 4, TMP2);
-
-  (void)b(&Done);
-
-  (void)Bind(&ZeroCase);
-  movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
-
-  (void)Bind(&Done);
+  EmitI32ToExtF80();
 }
 
 void Dispatcher::EmitF32ToExtF80() {
@@ -1720,8 +1772,7 @@ void Dispatcher::EmitF32ToExtF80() {
   orr(ARMEmitter::Size::i32Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, 15);
 
   // Set implicit bit and shift fraction to extF80 position
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0x00800000ULL);
-  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, 0x00800000ULL);
   lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 40);
 
   fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
@@ -1765,8 +1816,7 @@ void Dispatcher::EmitF32ToExtF80() {
   orr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 0x7FFF);
 
   lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 40);
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0xC000000000000000ULL);
-  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, 0xC000000000000000ULL);
 
   fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
   ins(ARMEmitter::SubRegSize::i16Bit, VTMP1, 4, TMP2);
@@ -1789,8 +1839,7 @@ void Dispatcher::EmitF64ToExtF80() {
 
   lsr(ARMEmitter::Size::i64Bit, TMP4, TMP1, 63);
   ubfx(ARMEmitter::Size::i64Bit, TMP2, TMP1, 52, 11);
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP3, 0x000FFFFFFFFFFFFFULL);
-  and_(ARMEmitter::Size::i64Bit, TMP3, TMP1, TMP3);
+  and_(ARMEmitter::Size::i64Bit, TMP3, TMP1, 0x000FFFFFFFFFFFFFULL);
 
   sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, 0x7FF);
   (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &InfNaN);
@@ -1803,8 +1852,7 @@ void Dispatcher::EmitF64ToExtF80() {
   add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 0xC00);
   orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, 15);
 
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0x0010000000000000ULL);
-  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, 0x0010000000000000ULL);
   lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 11);
 
   fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
@@ -1848,8 +1896,7 @@ void Dispatcher::EmitF64ToExtF80() {
   orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, 0x7FFF);
 
   lsl(ARMEmitter::Size::i64Bit, TMP3, TMP3, 11);
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0xC000000000000000ULL);
-  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
+  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, 0xC000000000000000ULL);
 
   fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP3);
   ins(ARMEmitter::SubRegSize::i16Bit, VTMP1, 4, TMP2);
@@ -3423,6 +3470,7 @@ void Dispatcher::EmitPExtHelper(bool Is64) {
 }
 
 uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+  Align16B();
   auto Address = GetCursorAddress<uint64_t>();
   constexpr static auto FallbackPointerReg = TMP4;
   constexpr static auto ABI1 = ARMEmitter::XReg::x0;
@@ -3498,25 +3546,26 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
     EmitF64ToExtF80();
   } break;
   case FABI_F80_I16_I16_PTR: {
-    // Save NZCV - it's a static register (guest x86 flags) and the inline code clobbers it
-    mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
-    str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
     EmitI16ToExtF80();
-    ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-    msr(ARMEmitter::SystemRegister::NZCV, TMP1);
   } break;
   case FABI_F80_I16_I32_PTR: {
-    mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
-    str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
     EmitI32ToExtF80();
-    ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
-    msr(ARMEmitter::SystemRegister::NZCV, TMP1);
   } break;
   case FABI_F32_I16_F80_PTR: {
     // Linux Reg/Win32 Reg:
     // tmp4 (x4/x13): FallbackHandler
     // x30: return
     // vtmp1 (v0/v16): source
+    // Fast-path +0.0 (significand == 0 && signExp == 0): VTMP1.S() is already +0.0f
+    // and extF80(+0.0) -> f32 has no rounding-mode dependence or FP exceptions.
+    ARMEmitter::ForwardLabel SlowPath;
+    fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
+    umov<ARMEmitter::SubRegSize::i16Bit>(TMP2, VTMP1, 4);
+    orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &SlowPath);
+    ret();
+
+    (void)Bind(&SlowPath);
     SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
 
     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));

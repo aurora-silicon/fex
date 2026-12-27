@@ -1322,27 +1322,28 @@ uint64_t Dispatcher::EmitF80Fprem(bool Nearest) {
 }
 
 void Dispatcher::EmitF80Handlers() {
-  const auto Set = [this](FEXCore::Core::FallbackHandlerIndex Index, uint64_t Address) {
-    F80Handlers.emplace_back(Index, Address);
+  const auto Set = [this](FEXCore::Core::FallbackHandlerIndex Index, auto&& EmitFn) {
+    Align16B();
+    F80Handlers.emplace_back(Index, EmitFn());
   };
 
-  Set(Core::OPINDEX_F80ADD, EmitF80AddSub(false));
-  Set(Core::OPINDEX_F80SUB, EmitF80AddSub(true));
-  Set(Core::OPINDEX_F80MUL, EmitF80Mul());
-  Set(Core::OPINDEX_F80DIV, EmitF80Div());
-  Set(Core::OPINDEX_F80CMP, EmitF80Cmp());
-  Set(Core::OPINDEX_F80CVT_4, EmitF80ToFloat(false));
-  Set(Core::OPINDEX_F80CVT_8, EmitF80ToFloat(true));
-  Set(Core::OPINDEX_F80ROUND, EmitF80Round());
-  Set(Core::OPINDEX_F80SQRT, EmitF80Sqrt());
-  Set(Core::OPINDEX_F80SCALE, EmitF80Scale());
-  Set(Core::OPINDEX_F80XTRACT_EXP, EmitF80XtractExp());
-  Set(Core::OPINDEX_F80XTRACT_SIG, EmitF80XtractSig());
-  Set(Core::OPINDEX_F80FPREM, EmitF80Fprem(false));
-  Set(Core::OPINDEX_F80FPREM1, EmitF80Fprem(true));
+  Set(Core::OPINDEX_F80ADD, [this] { return EmitF80AddSub(false); });
+  Set(Core::OPINDEX_F80SUB, [this] { return EmitF80AddSub(true); });
+  Set(Core::OPINDEX_F80MUL, [this] { return EmitF80Mul(); });
+  Set(Core::OPINDEX_F80DIV, [this] { return EmitF80Div(); });
+  Set(Core::OPINDEX_F80CMP, [this] { return EmitF80Cmp(); });
+  Set(Core::OPINDEX_F80CVT_4, [this] { return EmitF80ToFloat(false); });
+  Set(Core::OPINDEX_F80CVT_8, [this] { return EmitF80ToFloat(true); });
+  Set(Core::OPINDEX_F80ROUND, [this] { return EmitF80Round(); });
+  Set(Core::OPINDEX_F80SQRT, [this] { return EmitF80Sqrt(); });
+  Set(Core::OPINDEX_F80SCALE, [this] { return EmitF80Scale(); });
+  Set(Core::OPINDEX_F80XTRACT_EXP, [this] { return EmitF80XtractExp(); });
+  Set(Core::OPINDEX_F80XTRACT_SIG, [this] { return EmitF80XtractSig(); });
+  Set(Core::OPINDEX_F80FPREM, [this] { return EmitF80Fprem(false); });
+  Set(Core::OPINDEX_F80FPREM1, [this] { return EmitF80Fprem(true); });
 
   const auto SetInt = [&](uint32_t Bits, bool Truncate, FEXCore::Core::FallbackHandlerIndex Index, FallbackABI ABI) {
-    Set(Index, EmitF80ToInt(Bits, Truncate, Index, ABI));
+    Set(Index, [&] { return EmitF80ToInt(Bits, Truncate, Index, ABI); });
   };
   SetInt(16, false, Core::OPINDEX_F80CVTINT_2, FABI_I16_I16_F80_PTR);
   SetInt(32, false, Core::OPINDEX_F80CVTINT_4, FABI_I32_I16_F80_PTR);

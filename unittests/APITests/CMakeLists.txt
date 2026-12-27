@@ -30,6 +30,7 @@ set(TESTS
   ConversionRoundingOpt
   CoreCodeCacheOpt
   CryptoEncryptionArm64Opt
+  DispatcherEmitterOpt
   DivColdStub
   ELFLoadLayout
   ExtendedVolatileMetadata
@@ -220,6 +221,7 @@ target_include_directories(ConversionRoundingOpt PRIVATE "${CMAKE_SOURCE_DIR}/FE
 target_include_directories(CoreCodeCacheOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CryptoEncryptionArm64Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(DispatcherEmitterOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(DivColdStub PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(FlagsAddressingOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(FpcrRoundingFlagsOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -298,6 +300,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(CompactedEFLAGS PRIVATE vixl::vixl)
   target_link_libraries(ConversionRoundingOpt PRIVATE vixl::vixl)
   target_link_libraries(CryptoEncryptionArm64Opt PRIVATE vixl::vixl)
+  target_link_libraries(DispatcherEmitterOpt PRIVATE vixl::vixl)
   target_link_libraries(DivColdStub PRIVATE vixl::vixl)
   target_link_libraries(FlagsAddressingOpt PRIVATE vixl::vixl)
   target_link_libraries(FpcrRoundingFlagsOpt PRIVATE vixl::vixl)
@@ -361,6 +364,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(CompactedEFLAGS PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ConversionRoundingOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(CryptoEncryptionArm64Opt PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(DispatcherEmitterOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(DivColdStub PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(FlagsAddressingOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(FpcrRoundingFlagsOpt PRIVATE VIXL_SIMULATOR=1)
