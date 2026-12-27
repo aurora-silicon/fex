@@ -13,6 +13,7 @@ $end_info$
 #include "Interface/IR/Passes.h"
 #include "Interface/Core/CPUID.h"
 #include "Interface/Core/JIT/LazyAFPAnalysis.h"
+#include <CodeEmitter/Emitter.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
@@ -280,6 +281,10 @@ namespace {
       AddConflictArg(1);
       AddConflictArg(2);
       break;
+    case IR::OP_VSTRINGEQUALORDERED:
+      // Keeps Acc in TMP4 when Dst == Inv2.
+      AddConflictArg(3);
+      break;
     default: break;
     }
     return ConflictMask;
@@ -383,8 +388,10 @@ namespace {
     // Static RegClass (IR::GetRegClass(Op)), 3 bits [19:21].
     TRAIT_CLASS_SHIFT = 19,
     TRAIT_CLASS_MASK = 7U,
-    // The number of arguments is in the bits above [22:31].
-    TRAIT_ARGS_SHIFT = 22,
+    // Can open or match a post-RA spill/mem/context pair window.
+    TRAIT_PAIR_CANDIDATE = 1U << 22,
+    // The number of arguments is in the bits above [23:31].
+    TRAIT_ARGS_SHIFT = 23,
   };
 
   constexpr auto OpTraits = [] {
@@ -460,6 +467,9 @@ namespace {
     }
     Traits[IR::OP_INLINECONSTANT] |= TRAIT_INLINE_CONSTANT;
     Traits[IR::OP_GUESTOPCODE] |= TRAIT_GUEST_OPCODE;
+    for (auto Op : {IR::OP_SPILLREGISTER, IR::OP_FILLREGISTER, IR::OP_LOADMEM, IR::OP_STOREMEM, IR::OP_LOADCONTEXT, IR::OP_STORECONTEXT}) {
+      Traits[Op] |= TRAIT_PAIR_CANDIDATE;
+    }
 
     // The walks over a block have short paths for the most common ops, which leave out what these don't have. StoreRegister has a
     // destination, but its register is set when it's created, so there is nothing to allocate for it.
@@ -1062,7 +1072,8 @@ private:
   bool TryExtractCtxPairCandidate(Ref Node, const IROp_Header* IROp, PendingCtxPair& Out) const;
   bool ObserveCtxPairOp(Ref CodeNode, IROp_CodeBlock* BlockIROp, uintptr_t ListBase, uintptr_t DataBase, Ref& LastNode,
                         uint32_t& LastTraits, Ref& OutPairNode);
-  bool ObservePostRAOp(Ref CodeNode, IROp_CodeBlock* BlockIROp, uintptr_t ListBase, uintptr_t DataBase, Ref& LastNode, uint32_t& LastTraits);
+  [[gnu::noinline]] bool
+  ObservePostRAOp(Ref CodeNode, IROp_CodeBlock* BlockIROp, uintptr_t ListBase, uintptr_t DataBase, Ref& LastNode, uint32_t& LastTraits);
   void ObserveInsertedPostRAOps(OrderedNodeWrapper OldPrevWrap, Ref StopNode, IROp_CodeBlock* BlockIROp, uintptr_t ListBase,
                                 uintptr_t DataBase, Ref& LastNode, uint32_t& LastTraits);
 
@@ -1225,8 +1236,45 @@ private:
     }
   }
 
+  static uint32_t EstimateLoadConstantInsns(uint64_t Constant) {
+    const bool Is64Bit = (Constant >> 32) != 0;
+    const int UpperBound = Is64Bit ? 4 : 2;
+    const uint64_t EffConstant = Is64Bit ? Constant : (Constant & 0xFFFF'FFFFULL);
+    int NonZero = 0;
+    int NonOnes = 0;
+    for (int i = 0; i < UpperBound; ++i) {
+      const uint16_t Part = static_cast<uint16_t>(EffConstant >> (i * 16));
+      if (Part != 0) {
+        ++NonZero;
+      }
+      if (Part != 0xFFFF) {
+        ++NonOnes;
+      }
+    }
+    if (NonZero <= 1 || NonOnes <= 1) {
+      return 1;
+    }
+    if (ARMEmitter::Emitter::IsImmLogical(EffConstant, Is64Bit ? 64 : 32)) {
+      return 1;
+    }
+    if (NonZero == 2 || NonOnes == 2) {
+      return 2;
+    }
+    if (NonZero == 3 || NonOnes == 3) {
+      return 3;
+    }
+    return 4;
+  }
+
   RematTier GetRematTier(const IROp_Header* IROp) const {
-    if (IROp->Op == OP_CONSTANT || IROp->Op == OP_ENTRYPOINTOFFSET || IROp->Op == OP_VECTORIMM) {
+    if (IROp->Op == OP_CONSTANT) {
+      const auto* Op = IROp->C<IR::IROp_Constant>();
+      if (Op->Pad == ConstPad::NoPad && EstimateLoadConstantInsns(Op->Constant) <= 2) {
+        return RematTier::Immediate;
+      }
+      return RematTier::DirectLoad;
+    }
+    if (IROp->Op == OP_ENTRYPOINTOFFSET || IROp->Op == OP_VECTORIMM) {
       return RematTier::Immediate;
     }
     if (IROp->Op == OP_LOADNAMEDVECTORCONSTANT) {
@@ -1493,44 +1541,94 @@ private:
       NextUses.resize(SSACount, 0U);
     }
 
+    const uintptr_t ListBase = IR->GetListData();
+    const uintptr_t DataBase = IR->GetData();
+    const OrderedNodeWrapper BeginWrap = BlockIROp->Begin;
+
     // IP relative to the end of the block.
     uint32_t IP = 1;
 
-    // We grab these nodes this way so we can iterate easily
-    auto CodeBegin = IR->at(BlockIROp->Begin);
-    auto CodeLast = IR->at(BlockIROp->Last);
-
-    while (1) {
-      auto [CodeNode, IROp] = CodeLast();
+    for (OrderedNodeWrapper CurWrap = BlockIROp->Last;;) {
+      Ref CodeNode = CurWrap.GetNode(ListBase);
+      const IROp_Header* IROp = CodeNode->Op(DataBase);
       if (IROp == Until) {
         break;
       }
-      // End of iteration gunk
 
-      const int NumArgs = IR::GetRAArgs(IROp->Op);
+      const int NumArgs = OpTraits[IROp->Op] >> TRAIT_ARGS_SHIFT;
       for (int i = NumArgs - 1; i >= 0; --i) {
         auto V = IROp->Args[i];
         V.ClearKill();
 
-        if (IsValidArg(V)) {
-          const uint32_t Index = V.ID().Value;
+        if (!V.IsInvalid()) {
+          const auto ArgOp = V.GetNode(ListBase)->Op(DataBase)->Op;
+          if (ArgOp != OP_INLINECONSTANT && ArgOp != OP_INLINEENTRYPOINTOFFSET) {
+            const uint32_t Index = V.ID().Value;
 
-          SourcesNextUses.push_back(NextUses[Index]);
-          NextUses[Index] = IP;
+            SourcesNextUses.push_back(NextUses[Index]);
+            NextUses[Index] = IP;
+          }
         }
       }
 
       // IP is relative to block end and we iterate backwards, so increment.
       ++IP;
 
-      // Rest is iteration gunk
-      if (CodeLast == CodeBegin) {
+      if (CurWrap == BeginWrap) {
         break;
       }
-      --CodeLast;
+      CurWrap = CodeNode->Header.Previous;
     }
 
     SourceIndex = SourcesNextUses.size();
+  }
+
+  bool IsSpillableSize(RegClass Class, OpSize Size) const {
+    if (Class == RegClass::GPR) {
+      return Size == OpSize::i8Bit || Size == OpSize::i16Bit || Size == OpSize::i32Bit || Size == OpSize::i64Bit;
+    }
+    return Size == OpSize::i32Bit || Size == OpSize::i64Bit || Size == OpSize::i128Bit || (Size == OpSize::i256Bit && SupportsSVE256);
+  }
+
+  void EmitSpillForNode(const IROp_Header* Header, uint32_t Value, PhysicalRegister Reg, RegClass Class) {
+    LOGMAN_THROW_A_FMT(Class == GetRegClassFromNode(Header), "Consistent");
+
+    // SpillSlotsGen allocation and generation advance are deferred until first spill.
+    if (!HasSpillSlots) {
+      CurrentSpillSlotsGenTag += SpillGenStep;
+      if (CurrentSpillSlotsGenTag == 0) [[unlikely]] {
+        CurrentSpillSlotsGenTag = SpillGenStep;
+        std::fill(SpillSlotsGen.begin(), SpillSlotsGen.end(), 0U);
+      }
+      if (SpillSlotsGen.size() < SSACount) [[unlikely]] {
+        SpillSlotsGen.resize(SSACount, 0U);
+      }
+      HasSpillSlots = true;
+    }
+
+    const int Pool = GetSpillPool(Class, Header->Size);
+    const uint32_t TotalSlots = IR->GetHeader()->SpillSlots;
+    uint32_t Slot;
+    if (Pool >= 0 && ((TotalSlots >= AggressiveSpillReuseThreshold && !FreeSpillSlots[Pool].Empty()) ||
+                      (TotalSlots >= MinSpillSlotsBeforeReuse && FreeSpillSlots[Pool].Size() >= 2))) {
+      Slot = FreeSpillSlots[Pool].PopFront();
+      LOGMAN_THROW_A_FMT(!SpillSlotInUse[Slot], "Reused spill slot still in use");
+      SpillSlotInUse[Slot] = 1;
+    } else {
+      Slot = IR->GetHeader()->SpillSlots++;
+      SpillSlotPool.push_back(static_cast<int8_t>(Pool));
+      SpillSlotInUse.push_back(1);
+    }
+
+    if (Pool >= 0) {
+      ActiveSpillSlots.push_back(Slot);
+    }
+
+    // We must map here in case we're spilling something we shuffled.
+    auto SpillOp = IREmit->_SpillRegister(OrderedNodeWrapper::FromImmediate(Reg.Raw), Slot, Class);
+    SpillOp.first->Header.Size = Header->Size;
+    SpillOp.first->Header.ElementSize = Header->ElementSize;
+    SetSpillSlot(Value, Slot + 1);
   }
 
   void SpillReg(RegClass Class, IROp_CodeBlock* Block, IROp_Header* Exclude) {
@@ -1588,45 +1686,7 @@ private:
     // If we already spilled the Candidate, we don't need to spill again.
     // Similarly, if we can rematerialize the instruction, we don't spill it.
     if (!Spilled && !Rematerializable(Header)) {
-      LOGMAN_THROW_A_FMT(Reg.AsRegClass() == GetRegClassFromNode(Header), "Consistent");
-
-      // SpillSlotsGen allocation and generation advance are deferred until first spill.
-      if (!HasSpillSlots) {
-        CurrentSpillSlotsGenTag += SpillGenStep;
-        if (CurrentSpillSlotsGenTag == 0) [[unlikely]] {
-          CurrentSpillSlotsGenTag = SpillGenStep;
-          std::fill(SpillSlotsGen.begin(), SpillSlotsGen.end(), 0U);
-        }
-        if (SpillSlotsGen.size() < SSACount) [[unlikely]] {
-          SpillSlotsGen.resize(SSACount, 0U);
-        }
-        HasSpillSlots = true;
-      }
-
-      const auto RegClass = Reg.AsRegClass();
-      const int Pool = GetSpillPool(RegClass, Header->Size);
-      const uint32_t TotalSlots = IR->GetHeader()->SpillSlots;
-      uint32_t Slot;
-      if (Pool >= 0 && ((TotalSlots >= AggressiveSpillReuseThreshold && !FreeSpillSlots[Pool].Empty()) ||
-                        (TotalSlots >= MinSpillSlotsBeforeReuse && FreeSpillSlots[Pool].Size() >= 2))) {
-        Slot = FreeSpillSlots[Pool].PopFront();
-        LOGMAN_THROW_A_FMT(!SpillSlotInUse[Slot], "Reused spill slot still in use");
-        SpillSlotInUse[Slot] = 1;
-      } else {
-        Slot = IR->GetHeader()->SpillSlots++;
-        SpillSlotPool.push_back(static_cast<int8_t>(Pool));
-        SpillSlotInUse.push_back(1);
-      }
-
-      if (Pool >= 0) {
-        ActiveSpillSlots.push_back(Slot);
-      }
-
-      // We must map here in case we're spilling something we shuffled.
-      auto SpillOp = IREmit->_SpillRegister(OrderedNodeWrapper::FromImmediate(Reg.Raw), Slot, RegClass);
-      SpillOp.first->Header.Size = Header->Size;
-      SpillOp.first->Header.ElementSize = Header->ElementSize;
-      SetSpillSlot(Value, Slot + 1);
+      EmitSpillForNode(Header, Value, Reg, Reg.AsRegClass());
     }
 
     // Now that we've spilled the value, take it out of the register file
@@ -1741,15 +1801,73 @@ private:
                                      uint64_t& FreeRegs) {
     IREmit->SetWriteCursorBefore(CodeNode);
 
+    const RegClass Class = SRAReg.AsRegClass() == RegClass::FPRFixed ? RegClass::FPR : RegClass::GPR;
+    Available = FreeRegs;
+
+    // When no dynamic register of Class is free, evicting SRAReg by copy would force a
+    // cascading spill of some dynamic register. Drop Old directly if it is already spilled
+    // or rematerializable (0 instructions), or spill Old straight from SRAReg when no
+    // spillable dynamic register is cheaper/further (saving the copy and keeping hotter
+    // dynamic values live).
+    if (GetRegsOfClass(Available, Class) == 0) {
+      if (!AnySpilled) {
+        CalculateNextUses(BlockIROp, IROp);
+        ScanBlockContextClobbers(BlockIROp);
+        AnySpilled = true;
+      }
+
+      const IROp_Header* OldHeader = IR->GetOp<IROp_Header>(Old);
+      const uint32_t OldID = IR->GetID(Old).Value;
+      const bool OldSpilled = HasSpillSlots && GetSpillSlot(OldID) != 0;
+      if (OldSpilled || Rematerializable(OldHeader)) {
+        FreeReg(SRAReg);
+        FreeRegs = Available;
+        return;
+      }
+
+      if (GetRegClassFromNode(OldHeader) == Class && IsSpillableSize(Class, OldHeader->Size)) {
+        const uint32_t OldScore = NextUses[OldID] + 100000;
+        uint32_t BestDynamicScore = UINT32_MAX;
+        const uint32_t Allocated = GetRegsOfClass(~Available & ~CurrentBlockReservedRegs, Class);
+        foreach_bit(i, Allocated) {
+          Ref Node = RegToSSA[PhysicalRegister(Class, i).Raw];
+          LOGMAN_THROW_A_FMT(Node != nullptr, "Invariant3");
+          const auto Reg = CurrentReg(Node);
+          if (!HasSource(IROp, Reg)) {
+            const uint32_t NodeID = IR->GetID(Node).Value;
+            uint32_t Score = NextUses[NodeID];
+            const bool NodeSpilled = HasSpillSlots && GetSpillSlot(NodeID) != 0;
+            if (!NodeSpilled) {
+              const auto Tier = GetRematTier(IR->GetOp<IROp_Header>(Node));
+              if (Tier == RematTier::DirectLoad) {
+                Score += 50000;
+              } else if (Tier == RematTier::None) {
+                Score += 100000;
+              }
+            }
+            if (Score < BestDynamicScore) {
+              BestDynamicScore = Score;
+            }
+          }
+        }
+
+        if (OldScore <= BestDynamicScore) {
+          EmitSpillForNode(OldHeader, OldID, SRAReg, Class);
+          FreeReg(SRAReg);
+          FreeRegs = Available;
+          return;
+        }
+      }
+    }
+
     Ref Copy;
-    if (SRAReg.AsRegClass() == RegClass::FPRFixed) {
+    if (Class == RegClass::FPR) {
       IROp_Header* Header = IR->GetOp<IROp_Header>(Old);
       Copy = IREmit->_VMov(Header->Size, OrderedNodeWrapper::FromImmediate(SRAReg.Raw));
     } else {
       Copy = IREmit->_Copy(OrderedNodeWrapper::FromImmediate(SRAReg.Raw));
     }
 
-    Available = FreeRegs;
     FreeReg(SRAReg);
     AssignReg(IR->GetOp<IROp_Header>(Copy), BlockIROp, Copy, IROp);
     RemapReg(Old, PhysicalRegister(Copy));
@@ -1757,7 +1875,8 @@ private:
   }
 
   // Fill spilled sources and update next-use tracking when a block has spilled.
-  [[gnu::noinline]] bool FillSpilledSources(Ref CodeNode, IROp_CodeBlock* BlockIROp, IROp_Header* IROp, int NumArgs, uint64_t& FreeRegs) {
+  [[gnu::noinline]] bool FillSpilledSources(Ref CodeNode, IROp_CodeBlock* BlockIROp, IROp_Header* IROp, int NumArgs, uint64_t& FreeRegs,
+                                            PhysicalRegister DirectSRAReg = PhysicalRegister::Invalid()) {
     bool InsertedAny = false;
     Available = FreeRegs;
     for (int s = 0; s < NumArgs; ++s) {
@@ -1779,8 +1898,16 @@ private:
         InsertedAny = true;
 
         Ref Fill = InsertFill(Old);
-
-        AssignReg(IR->GetOp<IROp_Header>(Fill), BlockIROp, Fill, IROp);
+        IROp_Header* FillHeader = IR->GetOp<IROp_Header>(Fill);
+        const RegClass FillClass = GetRegClassFromNode(FillHeader);
+        const bool CanDirectSRA = !DirectSRAReg.IsInvalid() && (Available & GetRegBit(DirectSRAReg)) != 0 &&
+                                  ((DirectSRAReg.AsRegClass() == RegClass::GPRFixed && FillClass == RegClass::GPR) ||
+                                   (DirectSRAReg.AsRegClass() == RegClass::FPRFixed && FillClass == RegClass::FPR));
+        if (CanDirectSRA) {
+          SetReg(Fill, DirectSRAReg);
+        } else {
+          AssignReg(FillHeader, BlockIROp, Fill, IROp);
+        }
         RemapReg(Old, PhysicalRegister(Fill));
       }
     }
@@ -1915,15 +2042,24 @@ static bool KillMove(const IROp_Header* LastOp, IROp_Header* IROp, Ref LastNode,
       // ((b & 0xffffffff) & c) == (b & c) & 0xffffffff.
       IROp->Size = OpSize::i32Bit;
       return true;
+    } else if (Op == OP_UMULL || Op == OP_SMULL) {
+      return true;
+    } else if (Op == OP_BFE) {
+      const auto* Bfe = IROp->C<IR::IROp_Bfe>();
+      return IROp->Size <= OpSize::i32Bit || (IROp->Size == OpSize::i64Bit && Bfe->lsb + Bfe->Width <= 32);
+    } else if (Op == OP_SBFE) {
+      const auto* Sbfe = IROp->C<IR::IROp_Sbfe>();
+      return IROp->Size <= OpSize::i32Bit || (IROp->Size == OpSize::i64Bit && Sbfe->lsb + Sbfe->Width <= 32);
     } else if (IROp->Size == OpSize::i32Bit) {
       return Op == OP_ADD || Op == OP_ADDWITHFLAGS || Op == OP_SUB || Op == OP_SUBWITHFLAGS || Op == OP_OR || Op == OP_XOR ||
              Op == OP_AND || Op == OP_ANDWITHFLAGS || Op == OP_ANDN || Op == OP_ANDNWITHFLAGS || Op == OP_MUL || Op == OP_UMUL ||
-             Op == OP_MULADD || Op == OP_MULSUB || Op == OP_NEG || Op == OP_NOT || Op == OP_ADDSHIFT || Op == OP_SUBSHIFT ||
-             Op == OP_ANDSHIFT || Op == OP_XORSHIFT || Op == OP_XORNSHIFT || Op == OP_ORLSHL || Op == OP_ORLSHR || Op == OP_ORNROR ||
-             Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR || Op == OP_EXTR || Op == OP_REV || Op == OP_RBIT ||
-             Op == OP_COUNTLEADINGZEROES || Op == OP_FINDTRAILINGZEROES || Op == OP_FINDLSB || Op == OP_POPCOUNT || Op == OP_SMIN ||
-             Op == OP_SMAX || Op == OP_UMIN || Op == OP_UMAX || Op == OP_ABS || Op == OP_ADC || Op == OP_ADCWITHFLAGS || Op == OP_ADCZERO ||
-             Op == OP_ADCZEROWITHFLAGS || Op == OP_SBB || Op == OP_SBBWITHFLAGS || Op == OP_NZCVSELECT || Op == OP_NZCVSELECTINCREMENT;
+             Op == OP_MULADD || Op == OP_MULSUB || Op == OP_MULH || Op == OP_UMULH || Op == OP_NEG || Op == OP_NOT || Op == OP_ADDSHIFT ||
+             Op == OP_SUBSHIFT || Op == OP_ANDSHIFT || Op == OP_XORSHIFT || Op == OP_XORNSHIFT || Op == OP_ORLSHL || Op == OP_ORLSHR ||
+             Op == OP_ORNROR || Op == OP_LSHL || Op == OP_LSHR || Op == OP_ASHR || Op == OP_ROR || Op == OP_EXTR || Op == OP_REV ||
+             Op == OP_RBIT || Op == OP_COUNTLEADINGZEROES || Op == OP_FINDTRAILINGZEROES || Op == OP_FINDLSB || Op == OP_FINDMSB ||
+             Op == OP_POPCOUNT || Op == OP_SMIN || Op == OP_SMAX || Op == OP_UMIN || Op == OP_UMAX || Op == OP_ABS || Op == OP_ADC ||
+             Op == OP_ADCWITHFLAGS || Op == OP_ADCZERO || Op == OP_ADCZEROWITHFLAGS || Op == OP_SBB || Op == OP_SBBWITHFLAGS ||
+             Op == OP_NZCVSELECT || Op == OP_NZCVSELECTINCREMENT;
     }
   }
 
@@ -3467,7 +3603,8 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
           }
         }
         if (SpilledBefore) {
-          if (FillSpilledSources(CodeNode, BlockIROp, IROp, NumArgs, FreeRegs)) {
+          const PhysicalRegister DirectSRAReg = (Traits & TRAIT_SRA_STORE) ? SRAReg : PhysicalRegister::Invalid();
+          if (FillSpilledSources(CodeNode, BlockIROp, IROp, NumArgs, FreeRegs, DirectSRAReg)) {
             ForgetLastNode();
           }
         }
@@ -3674,13 +3811,18 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
         case AdjacentMergeResult::KilledLastKeepCur:
           LastNode->Unlink(ListBase);
           ForgetLastNode();
-          ObservePostRAOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
+          if (HasActivePairWindow() || (Traits & TRAIT_PAIR_CANDIDATE)) [[unlikely]] {
+            ObservePostRAOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits);
+          }
           break;
         case AdjacentMergeResult::None:
-          if (!ObservePostRAOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits)) {
-            LastNode = CodeNode;
-            LastTraits = Traits;
+          if (HasActivePairWindow() || (Traits & TRAIT_PAIR_CANDIDATE)) [[unlikely]] {
+            if (ObservePostRAOp(CodeNode, BlockIROp, ListBase, DataBase, LastNode, LastTraits)) {
+              break;
+            }
           }
+          LastNode = CodeNode;
+          LastTraits = Traits;
           break;
         }
       }

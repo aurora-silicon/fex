@@ -68,6 +68,7 @@ set(TESTS
   PCMPSTR
   PinnedVectorState
   RATiedCoalescing
+  RaJitArm64Opt
   RaWindowedMemCtxPair
   ReadOnlyIATDevirt
   ReadOnlyLICM
@@ -244,6 +245,7 @@ target_include_directories(PatchableDataMasks PRIVATE "${CMAKE_SOURCE_DIR}/FEXCo
 target_include_directories(PCMPSTR PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(PinnedVectorState PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RATiedCoalescing PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(RaJitArm64Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RaWindowedMemCtxPair PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ReadOnlyIATDevirt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RepScanOps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -312,6 +314,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(PatchableDataMasks PRIVATE vixl::vixl)
   target_link_libraries(PCMPSTR PRIVATE vixl::vixl)
   target_link_libraries(RATiedCoalescing PRIVATE vixl::vixl)
+  target_link_libraries(RaJitArm64Opt PRIVATE vixl::vixl)
   target_link_libraries(RaWindowedMemCtxPair PRIVATE vixl::vixl)
   target_link_libraries(ReadOnlyIATDevirt PRIVATE vixl::vixl)
   target_link_libraries(RepScanOps PRIVATE vixl::vixl)
@@ -373,6 +376,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(PartialRegisterCrossBlockOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(PCMPSTR PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RATiedCoalescing PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(RaJitArm64Opt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RaWindowedMemCtxPair PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ReadOnlyIATDevirt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RepScanOps PRIVATE VIXL_SIMULATOR=1)

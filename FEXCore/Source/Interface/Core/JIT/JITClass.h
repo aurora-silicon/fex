@@ -84,6 +84,13 @@ public:
     Relocations.clear();
   }
 
+  enum class FallbackVTMP1Kind : uint8_t {
+    None,
+    F32,
+    F64,
+    F80,
+  };
+
 private:
   const bool HostSupportsSVE128 {};
   const bool HostSupportsSVE256 {};
@@ -123,6 +130,18 @@ private:
 
   // Constant 0 whose register the SubNZCV right before it already wrote.
   IR::Ref ZeroWrittenBySub {};
+  // Dynamic physical register encoding for x30 (LR), if present in GeneralRegisters.
+  IR::PhysicalRegister LRPhysReg {IR::PhysicalRegister::Invalid()};
+
+  struct FallbackVTMP1State {
+    IR::PhysicalRegister Reg {IR::PhysicalRegister::Invalid()};
+    FallbackVTMP1Kind Kind {FallbackVTMP1Kind::None};
+    bool Deferred {false};
+  };
+  FallbackVTMP1State FallbackVTMP1 {};
+
+  bool IsPhysRegLiveAfter(const IR::IROp_Header* CurOp, IR::Ref Node, IR::PhysicalRegister TargetReg) const;
+  bool CanDeferFallbackVTMP1(IR::Ref Node, IR::PhysicalRegister DstReg, FallbackVTMP1Kind Kind) const;
 
   FEXCore::Context::ContextImpl* CTX {};
   const FEXCore::IR::IRListView* IR {};
