@@ -670,6 +670,47 @@ TEST_CASE("PMOVMSKB packs canonical comparison lanes at their proven width", "[V
   }
 }
 
+TEST_CASE("Narrow SBB self masks preserve the other bytes and all six flags", "[VectorFlagsDispatcherOpt][Flags]") {
+  for (const ModeSpec Mode :
+       {ModeSpec {"NoFlagM"}, ModeSpec {"FlagM", false, false, false, true}, ModeSpec {"APFLG", false, false, false, true, true}}) {
+    INFO(Mode.Name);
+    JITEnv Env(Mode, true);
+    for (uint64_t Mask : {0xFFULL, 0xFF00ULL, 0xFFFFULL}) {
+      const bool Word = Mask == 0xFFFF;
+      // sbb al, al / sbb ah, ah / sbb ax, ax
+      const fextl::vector<uint8_t> Sbb = Word ? fextl::vector<uint8_t> {0x66, 0x19, 0xC0} :
+                                                fextl::vector<uint8_t> {0x18, static_cast<uint8_t>(Mask == 0xFF00 ? 0xE4 : 0xC0)};
+#if defined(VIXL_DISASSEMBLER)
+      auto Live = Sbb;
+      Live.push_back(0xC3);
+      const auto Lines = BodyBeforeRet(Env.CompileDisasm(Live));
+      CHECK(CountContaining(Lines, "sbcs ") == 1);
+      CHECK_FALSE(AnyLineContains(Lines, "setf"));
+      CHECK_FALSE(AnyLineContains(Lines, "mrs "));
+#endif
+      if (!Env.CanExecute) {
+        continue;
+      }
+      for (bool FromAdd : {false, true}) {
+        fextl::vector<uint8_t> Code = FromAdd ? fextl::vector<uint8_t> {0x01, 0xF7} : fextl::vector<uint8_t> {0x39, 0xF7};
+        Code.insert(Code.end(), Sbb.begin(), Sbb.end());
+        Code.insert(Code.end(), {0xC1, 0xE2, 0x00, 0x9C, 0x5A, 0xC3}); // shl edx,0; pushfq; pop rdx; ret
+        Env.LoadCode(Code);
+        for (bool Borrow : {false, true}) {
+          for (uint64_t A : {0ULL, 0x7F7FULL, 0x8080ULL, 0xA5A5FFFF80007FFFULL, 0x0123456789ABCDEFULL, ~0ULL}) {
+            Env.ResetRunState(FromAdd ? (Borrow ? 0xFFFFFFFFU : 0U) : !Borrow, 1);
+            auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+            Regs[FEXCore::X86State::REG_RAX] = A;
+            Env.Execute();
+            CHECK(Regs[FEXCore::X86State::REG_RAX] == ((A & ~Mask) | (Borrow ? Mask : 0)));
+            CHECK((Regs[FEXCore::X86State::REG_RDX] & FLAG_ALL6) == (FLAG_PF | (Borrow ? FLAG_CF | FLAG_AF | FLAG_SF : FLAG_ZF)));
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("PTEST, VPTEST, VTESTPS, VTESTPD MSR-free flags across modes", "[VectorFlagsDispatcherOpt][PTEST][VTESTP]") {
   const ModeSpec Modes[] = {
     {"AdvSIMD-NoFlagM", false, false, false, false, false}, {"AdvSIMD-FlagM", false, false, false, true, false},
