@@ -1703,7 +1703,7 @@ public:
 
           if (BlockPointers[PageOffset].GuestCode == Address) {
             HostPtr = BlockPointers[PageOffset].HostCode;
-            AddL1Entry(Address, HostPtr);
+            AddL1EntryToBucket(L1Bucket, Address, HostPtr);
           }
         }
       }
@@ -1800,13 +1800,19 @@ public:
 #endif
   uintptr_t TryFindBlockNoFP(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, bool* OutWakeSharedLock = nullptr) {
     // Try 2-way L1, no lock needed (rare here since NoBlock is entered after an L1 miss).
-    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(Address) & L1PointerMask];
-    if (L1Bucket.Ways[0].GuestCode == Address && L1Bucket.Ways[0].HostCode) [[unlikely]] {
+    // Capture L1Mask, L1Bucket, and initial Way tags once so the L1 refill below avoids
+    // reloading L1Pointer/L1PointerMask and re-hashing Address across atomic lock barriers.
+    const size_t L1Mask = L1PointerMask;
+    auto& L1Bucket = reinterpret_cast<L1Set*>(L1Pointer)[HashL1Index(Address) & L1Mask];
+    const uintptr_t Way0Guest = L1Bucket.Ways[0].GuestCode;
+    if (Way0Guest == Address && L1Bucket.Ways[0].HostCode) [[unlikely]] {
       return L1Bucket.Ways[0].HostCode;
     }
-    if (L1Bucket.Ways[1].GuestCode == Address && L1Bucket.Ways[1].HostCode) [[unlikely]] {
+    const uintptr_t Way1Guest = L1Bucket.Ways[1].GuestCode;
+    if (Way1Guest == Address && L1Bucket.Ways[1].HostCode) [[unlikely]] {
       return L1Bucket.Ways[1].HostCode;
     }
+    const bool BucketFull = Way0Guest != 0 && Way1Guest != 0;
 
     auto& Map = *Shared;
     if (!Map.Lock.TryLockSharedNoFP(OutWakeSharedLock)) [[unlikely]] {
@@ -1906,32 +1912,49 @@ public:
     // CachedCodePages so this path performs zero heap allocations. First-time blocks fall
     // back once to CompileBlock -> FindBlock -> CacheBlockMapping.
     if (FromL3) {
-      const size_t TotalPages = LockHeld ? OverflowPages.size() : InlinePageCount;
-      for (size_t i = 0; i < TotalPages; ++i) {
-        uint64_t CodePage;
-        if (LockHeld) [[unlikely]] {
-          CodePage = OverflowPages[i];
-        } else {
-          switch (i) {
-          case 0: CodePage = InlinePage0; break;
-          case 1: CodePage = InlinePage1; break;
-          case 2: CodePage = InlinePage2; break;
-          default: CodePage = InlinePage3; break;
-          }
-        }
+      const auto CheckCachedPage = [&](uint64_t CodePage, bool UpdateHint) -> bool {
         const uint64_t Page = CodePage >> 12;
+        const auto& PageVals = CachedCodePages.values();
+        if (LastCachedPageIdx < PageVals.size() && PageVals[LastCachedPageIdx].first == Page) [[likely]] {
+          return PageVals[LastCachedPageIdx].second.contains(Address);
+        }
         if (!MayHaveCachedPage(Page)) {
-          if (LockHeld) [[unlikely]] {
-            Unlock();
-          }
-          return 0;
+          return false;
         }
         auto PageIt = CachedCodePages.find(Page);
         if (PageIt == CachedCodePages.end() || !PageIt->second.contains(Address)) {
-          if (LockHeld) [[unlikely]] {
-            Unlock();
-          }
+          return false;
+        }
+        if (UpdateHint) {
+          LastCachedPageIdx = static_cast<uint32_t>(PageIt - CachedCodePages.begin());
+        }
+        return true;
+      };
+
+      if (!LockHeld && InlinePageCount == 1) [[likely]] {
+        if (!CheckCachedPage(InlinePage0, true)) {
           return 0;
+        }
+      } else {
+        const size_t TotalPages = LockHeld ? OverflowPages.size() : InlinePageCount;
+        for (size_t i = 0; i < TotalPages; ++i) {
+          uint64_t CodePage;
+          if (LockHeld) [[unlikely]] {
+            CodePage = OverflowPages[i];
+          } else {
+            switch (i) {
+            case 0: CodePage = InlinePage0; break;
+            case 1: CodePage = InlinePage1; break;
+            case 2: CodePage = InlinePage2; break;
+            default: CodePage = InlinePage3; break;
+            }
+          }
+          if (!CheckCachedPage(CodePage, i == 0)) {
+            if (LockHeld) [[unlikely]] {
+              Unlock();
+            }
+            return 0;
+          }
         }
       }
     }
@@ -1948,8 +1971,8 @@ public:
     if (TrackDynamicL1) {
       NextHits = L2L3CacheHits + 1;
       // The thread has looked up this block before, see above. The largest table can't grow, so nothing is counted for it.
-      const size_t NumSets = L1PointerMask + 1;
-      NextReplaced = NumReplaced + (NumSets < MAX_L1_SETS && IsFull(L1Bucket));
+      const size_t NumSets = L1Mask + 1;
+      NextReplaced = NumReplaced + (NumSets < MAX_L1_SETS && BucketFull);
       if (NextReplaced >= L1ReplacedLimit(NumSets)) {
         return 0;
       }
@@ -1970,7 +1993,17 @@ public:
       L2Fill->HostCode = HostPtr;
     }
 
-    AddL1Entry(Address, HostPtr);
+    // Refill the already-located L1Bucket directly (CodeInvalidationMutex is held shared, so
+    // neither L1Pointer/L1Mask nor this thread's L1Bucket can be invalidated concurrently).
+    L1Cleared = false;
+    if (Way0Guest != 0 && Way0Guest != Address) {
+      L1Bucket.Ways[1] = L1Bucket.Ways[0];
+    } else if (Way1Guest == Address) {
+      L1Bucket.Ways[1].GuestCode = 0;
+    }
+    L1Bucket.Ways[0].HostCode = HostPtr;
+    L1Bucket.Ways[0].GuestCode = Address;
+
     if (TrackDynamicL1) {
       L2L3CacheHits = NextHits;
       NumReplaced = NextReplaced;
@@ -2865,8 +2898,7 @@ private:
     return true;
   }
 
-  static void AddL1EntryToTable(L1Set* L1Sets, size_t L1Mask, uint64_t GuestAddress, uint64_t HostCode) {
-    auto& L1Bucket = L1Sets[HashL1Index(GuestAddress) & L1Mask];
+  static void AddL1EntryToSet(L1Set& L1Bucket, uint64_t GuestAddress, uint64_t HostCode) {
     if (L1Bucket.Ways[0].GuestCode == GuestAddress) {
       L1Bucket.Ways[0].HostCode = HostCode;
       return;
@@ -2880,6 +2912,15 @@ private:
     }
     L1Bucket.Ways[0].HostCode = HostCode;
     L1Bucket.Ways[0].GuestCode = GuestAddress;
+  }
+
+  static void AddL1EntryToTable(L1Set* L1Sets, size_t L1Mask, uint64_t GuestAddress, uint64_t HostCode) {
+    AddL1EntryToSet(L1Sets[HashL1Index(GuestAddress) & L1Mask], GuestAddress, HostCode);
+  }
+
+  void AddL1EntryToBucket(L1Set& L1Bucket, uint64_t GuestAddress, uint64_t HostCode) {
+    L1Cleared = false;
+    AddL1EntryToSet(L1Bucket, GuestAddress, HostCode);
   }
 
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
@@ -3011,10 +3052,17 @@ private:
   }
 
   bool InsertCachedCodePage(uint64_t Page, uint64_t Address) {
+    if (LastCachedPageIdx < CachedCodePages.size()) {
+      auto HintIt = CachedCodePages.begin() + static_cast<ptrdiff_t>(LastCachedPageIdx);
+      if (HintIt->first == Page) [[likely]] {
+        return HintIt->second.insert(Address).second;
+      }
+    }
     auto [It, Inserted] = CachedCodePages.try_emplace(Page);
     if (Inserted) {
       MarkCachedPageBloom(Page);
     }
+    LastCachedPageIdx = static_cast<uint32_t>(It - CachedCodePages.begin());
     return It->second.insert(Address).second;
   }
 
@@ -3024,6 +3072,9 @@ private:
   alignas(128) fextl::robin_map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
   std::array<uint64_t, BLOOM_WORDS> CachedPageBloom {};
   size_t CachedPageBloomErases {};
+  // Dense-vector index hint into CachedCodePages for same-page L1 conflict misses.
+  // Always bounds- and key-validated before use, so map rehashes/erases never dangle.
+  uint32_t LastCachedPageIdx {};
   // Some of CachedCodePages are only listed, to be looked up by RetargetCarriedCode
   bool RetargetPending {};
   // True only when DisableL2Cache() is enabled and every GuestCode tag in L1 is known to be 0.

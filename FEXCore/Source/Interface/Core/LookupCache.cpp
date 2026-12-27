@@ -269,34 +269,88 @@ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken&) {
 }
 
 void LookupCache::GrowL1Table(L1Set* Sets, size_t NumSets) {
-  for (size_t i = 0; i < NumSets; ++i) {
-    size_t UpperIdx = 0;
-    for (auto& Way : Sets[i].Ways) {
-      if (Way.GuestCode && (HashL1Index(Way.GuestCode) & NumSets)) {
-        Sets[i + NumSets].Ways[UpperIdx++] = Way;
-        Way = {};
+  // Process one 4 KiB page (128 L1Sets) at a time so untouched zero pages in the lower half
+  // never fault/dirty the corresponding upper-half pages.
+  constexpr size_t SetsPerChunk = 4096 / sizeof(L1Set);
+  static_assert(4096 % sizeof(L1Set) == 0);
+
+  size_t i = 0;
+  while (i < NumSets) {
+    const size_t ChunkEnd = std::min(i + SetsPerChunk, NumSets);
+    uintptr_t AnyGuest = 0;
+    for (size_t j = i; j < ChunkEnd; ++j) {
+      AnyGuest |= Sets[j].Ways[0].GuestCode | Sets[j].Ways[1].GuestCode;
+    }
+    if (AnyGuest != 0) {
+      for (size_t j = i; j < ChunkEnd; ++j) {
+        auto& W0 = Sets[j].Ways[0];
+        auto& W1 = Sets[j].Ways[1];
+        const uintptr_t G0 = W0.GuestCode;
+        const uintptr_t G1 = W1.GuestCode;
+        if ((G0 | G1) == 0) {
+          continue;
+        }
+        const bool Move0 = G0 != 0 && (HashL1Index(G0) & NumSets) != 0;
+        const bool Move1 = G1 != 0 && (HashL1Index(G1) & NumSets) != 0;
+        if (Move0 && Move1) {
+          Sets[j + NumSets].Ways[0] = W0;
+          Sets[j + NumSets].Ways[1] = W1;
+          W0 = {};
+          W1 = {};
+        } else if (Move0) {
+          Sets[j + NumSets].Ways[0] = W0;
+          if (G1 != 0) {
+            W0 = W1;
+            W1 = {};
+          } else {
+            W0 = {};
+          }
+        } else if (Move1) {
+          Sets[j + NumSets].Ways[0] = W1;
+          W1 = {};
+        } else if (G0 == 0 && G1 != 0) {
+          W0 = W1;
+          W1 = {};
+        }
       }
     }
-    if (!Sets[i].Ways[0].GuestCode && Sets[i].Ways[1].GuestCode) {
-      Sets[i].Ways[0] = Sets[i].Ways[1];
-      Sets[i].Ways[1] = {};
-    }
+    i = ChunkEnd;
   }
 }
 
 void LookupCache::ShrinkL1Table(L1Set* Sets, size_t NumSets) {
-  for (size_t i = 0; i < NumSets; ++i) {
-    for (const auto& SrcWay : Sets[i + NumSets].Ways) {
-      if (!SrcWay.GuestCode) {
-        continue;
-      }
-      for (auto& DstWay : Sets[i].Ways) {
-        if (!DstWay.GuestCode) {
-          DstWay = SrcWay;
-          break;
+  // Scan the upper half in 4 KiB chunks so untouched upper pages skip touching the lower half.
+  constexpr size_t SetsPerChunk = 4096 / sizeof(L1Set);
+  static_assert(4096 % sizeof(L1Set) == 0);
+
+  size_t i = 0;
+  while (i < NumSets) {
+    const size_t ChunkEnd = std::min(i + SetsPerChunk, NumSets);
+    uintptr_t AnyUpper = 0;
+    for (size_t j = i; j < ChunkEnd; ++j) {
+      AnyUpper |= Sets[j + NumSets].Ways[0].GuestCode | Sets[j + NumSets].Ways[1].GuestCode;
+    }
+    if (AnyUpper != 0) {
+      for (size_t j = i; j < ChunkEnd; ++j) {
+        const auto& Src = Sets[j + NumSets];
+        auto& Dst = Sets[j];
+        if (Src.Ways[0].GuestCode != 0) {
+          if (Dst.Ways[0].GuestCode == 0) {
+            Dst.Ways[0] = Src.Ways[0];
+          } else if (Dst.Ways[1].GuestCode == 0) {
+            Dst.Ways[1] = Src.Ways[0];
+          }
+        }
+        if (Src.Ways[1].GuestCode != 0) {
+          if (Dst.Ways[0].GuestCode == 0) {
+            Dst.Ways[0] = Src.Ways[1];
+          } else if (Dst.Ways[1].GuestCode == 0) {
+            Dst.Ways[1] = Src.Ways[1];
+          }
         }
       }
     }
+    i = ChunkEnd;
   }
 }
 

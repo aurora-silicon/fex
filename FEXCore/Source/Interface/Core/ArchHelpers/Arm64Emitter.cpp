@@ -582,6 +582,24 @@ namespace {
       return true;
     }
 
+    // 2b) Try cross-half 32-bit replication (covers E=32 logical immediates matching chunks {0,3} or {1,2}).
+    const uint64_t Cross03 = (static_cast<uint64_t>(Parts[3]) << 16) | Parts[0];
+    const uint64_t Cross03Rep = Cross03 | (Cross03 << 32);
+    if (ARMEmitter::Emitter::IsImmLogical(Cross03Rep, 64)) {
+      BaseImm = Cross03Rep;
+      PatchChunk0 = 1;
+      PatchChunk1 = 2;
+      return true;
+    }
+    const uint64_t Cross12 = (static_cast<uint64_t>(Parts[1]) << 16) | Parts[2];
+    const uint64_t Cross12Rep = Cross12 | (Cross12 << 32);
+    if (ARMEmitter::Emitter::IsImmLogical(Cross12Rep, 64)) {
+      BaseImm = Cross12Rep;
+      PatchChunk0 = 0;
+      PatchChunk1 = 3;
+      return true;
+    }
+
     // 3) If two chunks already match a repeatable 16-bit logical pattern, replicate it and patch the other two.
     for (int a = 0; a < 4; ++a) {
       const uint16_t PartA = Parts[a];
@@ -855,38 +873,19 @@ void Arm64Emitter::LoadPatchableConstant(ARMEmitter::Register Reg, uint64_t Valu
 }
 
 void Arm64Emitter::PushCalleeSavedRegisters() {
-  // We need to save pairs of registers
-  // We save r19-r30
-  constexpr static std::array<std::pair<ARMEmitter::XRegister, ARMEmitter::XRegister>, 6> CalleeSaved = {{
-    {ARMEmitter::XReg::x19, ARMEmitter::XReg::x20},
-    {ARMEmitter::XReg::x21, ARMEmitter::XReg::x22},
-    {ARMEmitter::XReg::x23, ARMEmitter::XReg::x24},
-    {ARMEmitter::XReg::x25, ARMEmitter::XReg::x26},
-    {ARMEmitter::XReg::x27, ARMEmitter::XReg::x28},
-    {ARMEmitter::XReg::x29, ARMEmitter::XReg::x30},
-  }};
-
-  for (const auto& [rt, rt2] : CalleeSaved) {
-    stp<ARMEmitter::IndexType::PRE>(rt, rt2, ARMEmitter::Reg::rsp, -16);
-  }
-
-  // Additionally we need to store the lower 64bits of v8-v15
-  // Here's a fun thing, we can use two ST4 instructions to store everything
-  // We just need a single sub to sp before that
-  constexpr static std::array< std::tuple<ARMEmitter::DRegister, ARMEmitter::DRegister, ARMEmitter::DRegister, ARMEmitter::DRegister>, 2> FPRs = {{
-    {ARMEmitter::DReg::d8, ARMEmitter::DReg::d9, ARMEmitter::DReg::d10, ARMEmitter::DReg::d11},
-    {ARMEmitter::DReg::d12, ARMEmitter::DReg::d13, ARMEmitter::DReg::d14, ARMEmitter::DReg::d15},
-  }};
-
-  uint32_t VectorSaveSize = sizeof(uint64_t) * 8;
-  sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, VectorSaveSize);
-  // SP supporting move
-  // We just saved x19 so it is safe
-  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r19, ARMEmitter::Reg::rsp, 0);
-
-  for (const auto& [rt, rt2, rt3, rt4] : FPRs) {
-    st4(ARMEmitter::SubRegSize::i64Bit, rt, rt2, rt3, rt4, 0, ARMEmitter::Reg::r19, 32);
-  }
+  // Save d8-d15 (lower 64 bits) and x19-x30 in a single 160-byte frame.
+  // A single pre-indexed STP drops SP below all saved slots first (async-signal-safe),
+  // breaks the serial SP dependency chain, and avoids microcoded ST4 stores.
+  stp<ARMEmitter::IndexType::PRE>(ARMEmitter::DReg::d8, ARMEmitter::DReg::d9, ARMEmitter::Reg::rsp, -160);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::DReg::d10, ARMEmitter::DReg::d11, ARMEmitter::Reg::rsp, 16);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::DReg::d12, ARMEmitter::DReg::d13, ARMEmitter::Reg::rsp, 32);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::DReg::d14, ARMEmitter::DReg::d15, ARMEmitter::Reg::rsp, 48);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x29, ARMEmitter::XReg::x30, ARMEmitter::Reg::rsp, 64);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x27, ARMEmitter::XReg::x28, ARMEmitter::Reg::rsp, 80);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x25, ARMEmitter::XReg::x26, ARMEmitter::Reg::rsp, 96);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x23, ARMEmitter::XReg::x24, ARMEmitter::Reg::rsp, 112);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x21, ARMEmitter::XReg::x22, ARMEmitter::Reg::rsp, 128);
+  stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x19, ARMEmitter::XReg::x20, ARMEmitter::Reg::rsp, 144);
 }
 
 void Arm64Emitter::LoadVectorPair(ARMEmitter::VRegister Reg1, ARMEmitter::VRegister Reg2, ARMEmitter::Register Base, int32_t Offset) {
@@ -923,29 +922,18 @@ void Arm64Emitter::LoadVectorPairPostIndex(ARMEmitter::VRegister Reg1, ARMEmitte
 
 void Arm64Emitter::PopCalleeSavedRegisters() {
   // Not with LD4, because an M1 takes many times longer for vector loads of more than 16 bytes. See HasSlowVectorPairLoads.
-  constexpr static std::array<std::pair<ARMEmitter::DRegister, ARMEmitter::DRegister>, 4> FPRs = {{
-    {ARMEmitter::DReg::d8, ARMEmitter::DReg::d9},
-    {ARMEmitter::DReg::d10, ARMEmitter::DReg::d11},
-    {ARMEmitter::DReg::d12, ARMEmitter::DReg::d13},
-    {ARMEmitter::DReg::d14, ARMEmitter::DReg::d15},
-  }};
-
-  for (const auto& [rt, rt2] : FPRs) {
-    ldp<ARMEmitter::IndexType::POST>(rt, rt2, ARMEmitter::Reg::rsp, 16);
-  }
-
-  constexpr static std::array<std::pair<ARMEmitter::XRegister, ARMEmitter::XRegister>, 6> CalleeSaved = {{
-    {ARMEmitter::XReg::x29, ARMEmitter::XReg::x30},
-    {ARMEmitter::XReg::x27, ARMEmitter::XReg::x28},
-    {ARMEmitter::XReg::x25, ARMEmitter::XReg::x26},
-    {ARMEmitter::XReg::x23, ARMEmitter::XReg::x24},
-    {ARMEmitter::XReg::x21, ARMEmitter::XReg::x22},
-    {ARMEmitter::XReg::x19, ARMEmitter::XReg::x20},
-  }};
-
-  for (const auto& [rt, rt2] : CalleeSaved) {
-    ldp<ARMEmitter::IndexType::POST>(rt, rt2, ARMEmitter::Reg::rsp, 16);
-  }
+  // Load all offset pairs before adjusting SP on the final post-indexed LDP so async
+  // signal handlers never clobber live slots below SP while breaking the 10-deep SP chain.
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::DReg::d10, ARMEmitter::DReg::d11, ARMEmitter::Reg::rsp, 16);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::DReg::d12, ARMEmitter::DReg::d13, ARMEmitter::Reg::rsp, 32);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::DReg::d14, ARMEmitter::DReg::d15, ARMEmitter::Reg::rsp, 48);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x29, ARMEmitter::XReg::x30, ARMEmitter::Reg::rsp, 64);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x27, ARMEmitter::XReg::x28, ARMEmitter::Reg::rsp, 80);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x25, ARMEmitter::XReg::x26, ARMEmitter::Reg::rsp, 96);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x23, ARMEmitter::XReg::x24, ARMEmitter::Reg::rsp, 112);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x21, ARMEmitter::XReg::x22, ARMEmitter::Reg::rsp, 128);
+  ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x19, ARMEmitter::XReg::x20, ARMEmitter::Reg::rsp, 144);
+  ldp<ARMEmitter::IndexType::POST>(ARMEmitter::DReg::d8, ARMEmitter::DReg::d9, ARMEmitter::Reg::rsp, 160);
 }
 
 // Whether spills and fills of the static registers also switch the FEAT_AFP bits of FPCR
@@ -1117,12 +1105,33 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
 
   if (Options.FPRs) {
     if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
-      for (size_t i = 0; i < StaticFPRegisters.size(); i++) {
-        const auto Reg = StaticFPRegisters[i];
+      static_assert(sizeof(Core::CpuStateFrame::State.xmm.avx.data[0]) == 32, "SVE256 MUL VL addressing requires 32-byte XMM stride");
+      constexpr size_t AVXBase0 = ARRAY_OFFSETOF(Core::CpuStateFrame, State.xmm.avx.data, 0);
+      constexpr size_t AVXBase8 = ARRAY_OFFSETOF(Core::CpuStateFrame, State.xmm.avx.data, 8);
+      static_assert(AVXBase0 <= 4095 && AVXBase8 <= 4095, "AVX state base offset must fit 12-bit ADD immediate");
 
-        if (((1U << Reg.Idx()) & Options.FPRSpillMask) != 0) {
-          mov(ARMEmitter::Size::i64Bit, TmpReg, ARRAY_OFFSETOF(Core::CpuStateFrame, State.xmm.avx.data, i));
-          st1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B, STATE.R(), TmpReg);
+      if (EmitterCTX->HostFeatures.SVEVectorLengthInBytes == 32 && StaticFPRegisters.size() <= 16) {
+        bool EmittedBase = false;
+        const size_t AnchorIdx = StaticFPRegisters.size() > 8 ? 8 : 0;
+        const size_t BaseOffset = AnchorIdx ? AVXBase8 : AVXBase0;
+        for (size_t i = 0; i < StaticFPRegisters.size(); i++) {
+          const auto Reg = StaticFPRegisters[i];
+          if (((1U << Reg.Idx()) & Options.FPRSpillMask) != 0) {
+            if (!EmittedBase) {
+              add(ARMEmitter::Size::i64Bit, TmpReg, STATE.R(), BaseOffset);
+              EmittedBase = true;
+            }
+            st1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B, TmpReg, static_cast<int32_t>(i) - static_cast<int32_t>(AnchorIdx));
+          }
+        }
+      } else {
+        for (size_t i = 0; i < StaticFPRegisters.size(); i++) {
+          const auto Reg = StaticFPRegisters[i];
+
+          if (((1U << Reg.Idx()) & Options.FPRSpillMask) != 0) {
+            mov(ARMEmitter::Size::i64Bit, TmpReg, ARRAY_OFFSETOF(Core::CpuStateFrame, State.xmm.avx.data, i));
+            st1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B, STATE.R(), TmpReg);
+          }
         }
       }
     } else {
@@ -1213,11 +1222,29 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
 
   if (Options.FPRs) {
     if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
-      for (size_t i = 0; i < StaticFPRegisters.size(); i++) {
-        const auto Reg = StaticFPRegisters[i];
-        if (((1U << Reg.Idx()) & Options.FPRFillMask) != 0) {
-          mov(ARMEmitter::Size::i64Bit, TmpReg, ARRAY_OFFSETOF(Core::CpuStateFrame, State.xmm.avx.data, i));
-          ld1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B.Zeroing(), STATE.R(), TmpReg);
+      constexpr size_t AVXBase0 = ARRAY_OFFSETOF(Core::CpuStateFrame, State.xmm.avx.data, 0);
+      constexpr size_t AVXBase8 = ARRAY_OFFSETOF(Core::CpuStateFrame, State.xmm.avx.data, 8);
+      if (EmitterCTX->HostFeatures.SVEVectorLengthInBytes == 32 && StaticFPRegisters.size() <= 16) {
+        bool EmittedBase = false;
+        const size_t AnchorIdx = StaticFPRegisters.size() > 8 ? 8 : 0;
+        const size_t BaseOffset = AnchorIdx ? AVXBase8 : AVXBase0;
+        for (size_t i = 0; i < StaticFPRegisters.size(); i++) {
+          const auto Reg = StaticFPRegisters[i];
+          if (((1U << Reg.Idx()) & Options.FPRFillMask) != 0) {
+            if (!EmittedBase) {
+              add(ARMEmitter::Size::i64Bit, TmpReg, STATE.R(), BaseOffset);
+              EmittedBase = true;
+            }
+            ld1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B.Zeroing(), TmpReg, static_cast<int32_t>(i) - static_cast<int32_t>(AnchorIdx));
+          }
+        }
+      } else {
+        for (size_t i = 0; i < StaticFPRegisters.size(); i++) {
+          const auto Reg = StaticFPRegisters[i];
+          if (((1U << Reg.Idx()) & Options.FPRFillMask) != 0) {
+            mov(ARMEmitter::Size::i64Bit, TmpReg, ARRAY_OFFSETOF(Core::CpuStateFrame, State.xmm.avx.data, i));
+            ld1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B.Zeroing(), STATE.R(), TmpReg);
+          }
         }
       }
     } else {
@@ -1314,15 +1341,15 @@ void Arm64Emitter::PushVectorRegisters(ARMEmitter::Register TmpReg, bool SVE256R
 
 void Arm64Emitter::PushGeneralRegisters(ARMEmitter::Register TmpReg, std::span<const ARMEmitter::Register> Regs) {
   size_t i = 0;
-  for (; i < (Regs.size() % 2); ++i) {
-    const auto Reg1 = Regs[i];
-    str<ARMEmitter::IndexType::POST>(Reg1.X(), TmpReg, 16);
+  int32_t Offset = 0;
+  if ((Regs.size() % 2) != 0) {
+    str(Regs[0].X(), TmpReg, static_cast<uint32_t>(Offset));
+    i = 1;
+    Offset += 16;
   }
 
-  for (; i < Regs.size(); i += 2) {
-    const auto Reg1 = Regs[i];
-    const auto Reg2 = Regs[i + 1];
-    stp<ARMEmitter::IndexType::POST>(Reg1.X(), Reg2.X(), TmpReg, 16);
+  for (; i < Regs.size(); i += 2, Offset += 16) {
+    stp<ARMEmitter::IndexType::OFFSET>(Regs[i].X(), Regs[i + 1].X(), TmpReg, Offset);
   }
 }
 
@@ -1364,6 +1391,27 @@ void Arm64Emitter::PopVectorRegisters(bool SVE256Regs, std::span<const ARMEmitte
 }
 
 void Arm64Emitter::PopGeneralRegisters(std::span<const ARMEmitter::Register> Regs) {
+  if (Regs.empty()) {
+    return;
+  }
+
+  const size_t TotalBytes = AlignUp(Regs.size(), 2) * Core::CPUState::GPR_REG_SIZE;
+  if ((Regs.size() % 2) == 0 && TotalBytes <= 504) {
+    for (size_t i = 2, Offset = 16; i < Regs.size(); i += 2, Offset += 16) {
+      ldp<ARMEmitter::IndexType::OFFSET>(Regs[i].X(), Regs[i + 1].X(), ARMEmitter::Reg::rsp, static_cast<int32_t>(Offset));
+    }
+    ldp<ARMEmitter::IndexType::POST>(Regs[0].X(), Regs[1].X(), ARMEmitter::Reg::rsp, static_cast<int32_t>(TotalBytes));
+    return;
+  }
+
+  if ((Regs.size() % 2) != 0 && TotalBytes <= 255) {
+    for (size_t i = 1, Offset = 16; i < Regs.size(); i += 2, Offset += 16) {
+      ldp<ARMEmitter::IndexType::OFFSET>(Regs[i].X(), Regs[i + 1].X(), ARMEmitter::Reg::rsp, static_cast<int32_t>(Offset));
+    }
+    ldr<ARMEmitter::IndexType::POST>(Regs[0].X(), ARMEmitter::Reg::rsp, static_cast<int32_t>(TotalBytes));
+    return;
+  }
+
   size_t i = 0;
   for (; i < (Regs.size() % 2); ++i) {
     const auto Reg1 = Regs[i];
@@ -1374,6 +1422,47 @@ void Arm64Emitter::PopGeneralRegisters(std::span<const ARMEmitter::Register> Reg
     const auto Reg2 = Regs[i + 1];
     ldp<ARMEmitter::IndexType::POST>(Reg1.X(), Reg2.X(), ARMEmitter::Reg::rsp, 16);
   }
+}
+
+void Arm64Emitter::PopDynamicStackRegs(bool SVE256Regs, std::span<const ARMEmitter::VRegister> VRegs, std::span<const ARMEmitter::Register> Regs) {
+  if (!SVE256Regs && EmitterCTX->HostFeatures.HasSlowVectorPairLoads && !VRegs.empty()) {
+    const size_t FPRSize = VRegs.size() * 16;
+    const size_t GPRSize = AlignUp(Regs.size(), 2) * Core::CPUState::GPR_REG_SIZE;
+    const size_t TotalSize = AlignUp(FPRSize + GPRSize, 16);
+    if (TotalSize <= 504) {
+      // Load all 128-bit vector and GPR slots via parallel SP-relative offsets, then
+      // adjust SP once at the end (folded into a post-indexed Q-load when <= 255B)
+      // so async signal handlers never observe/clobber live slots below SP.
+      const bool FoldPostIdx = TotalSize <= 255;
+      for (size_t i = FoldPostIdx ? 1 : 0; i < VRegs.size(); ++i) {
+        ldr(VRegs[i].Q(), ARMEmitter::Reg::rsp, static_cast<uint32_t>(i * 16));
+      }
+
+      size_t g = 0;
+      size_t Offset = FPRSize;
+      if ((Regs.size() % 2) != 0) {
+        ldr(Regs[0].X(), ARMEmitter::Reg::rsp, static_cast<uint32_t>(Offset));
+        g = 1;
+        Offset += 16;
+      }
+      for (; g < Regs.size(); g += 2, Offset += 16) {
+        ldp<ARMEmitter::IndexType::OFFSET>(Regs[g].X(), Regs[g + 1].X(), ARMEmitter::Reg::rsp, static_cast<int32_t>(Offset));
+      }
+
+      if (FoldPostIdx) {
+        ldr<ARMEmitter::IndexType::POST>(VRegs[0].Q(), ARMEmitter::Reg::rsp, static_cast<int32_t>(TotalSize));
+      } else {
+        add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, static_cast<uint32_t>(TotalSize));
+      }
+      return;
+    }
+  }
+
+  // Pop vectors first
+  PopVectorRegisters(SVE256Regs, VRegs);
+
+  // Pop GPRs second
+  PopGeneralRegisters(Regs);
 }
 
 size_t Arm64Emitter::PushDynamicRegs(ARMEmitter::Register TmpReg) {
@@ -1401,12 +1490,7 @@ size_t Arm64Emitter::PushDynamicRegs(ARMEmitter::Register TmpReg) {
 
 void Arm64Emitter::PopDynamicRegs() {
   const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256();
-
-  // Pop vectors first
-  PopVectorRegisters(CanUseSVE256, GeneralFPRegisters);
-
-  // Pop GPRs second
-  PopGeneralRegisters(GeneralRegistersNotPreserved);
+  PopDynamicStackRegs(CanUseSVE256, GeneralFPRegisters, GeneralRegistersNotPreserved);
 }
 
 size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs) {
@@ -1449,6 +1533,27 @@ size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, boo
                             .FPRSpillMask = PreserveSRAFPRMask,
                             .FPRs = FPRs,
                           });
+
+  if (SPOffset == 0) {
+    return 0;
+  }
+
+  if (DynamicFPRs.empty() && !DynamicGPRs.empty()) {
+    if ((DynamicGPRs.size() % 2) == 0 && SPOffset <= 512) {
+      stp<ARMEmitter::IndexType::PRE>(DynamicGPRs[0].X(), DynamicGPRs[1].X(), ARMEmitter::Reg::rsp, -static_cast<int32_t>(SPOffset));
+      for (size_t i = 2, Offset = 16; i < DynamicGPRs.size(); i += 2, Offset += 16) {
+        stp<ARMEmitter::IndexType::OFFSET>(DynamicGPRs[i].X(), DynamicGPRs[i + 1].X(), ARMEmitter::Reg::rsp, static_cast<int32_t>(Offset));
+      }
+      return SPOffset;
+    }
+    if ((DynamicGPRs.size() % 2) != 0 && SPOffset <= 256) {
+      str<ARMEmitter::IndexType::PRE>(DynamicGPRs[0].X(), ARMEmitter::Reg::rsp, -static_cast<int32_t>(SPOffset));
+      for (size_t i = 1, Offset = 16; i < DynamicGPRs.size(); i += 2, Offset += 16) {
+        stp<ARMEmitter::IndexType::OFFSET>(DynamicGPRs[i].X(), DynamicGPRs[i + 1].X(), ARMEmitter::Reg::rsp, static_cast<int32_t>(Offset));
+      }
+      return SPOffset;
+    }
+  }
 
   sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, SPOffset);
 
@@ -1501,11 +1606,7 @@ void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {
     .FPRs = FPRs,
   });
 
-  // Pop the vector registers.
-  PopVectorRegisters(CanUseSVE256, DynamicFPRs);
-
-  // Pop the general registers.
-  PopGeneralRegisters(DynamicGPRs);
+  PopDynamicStackRegs(CanUseSVE256, DynamicFPRs, DynamicGPRs);
 }
 
 void Arm64Emitter::Align16B() {

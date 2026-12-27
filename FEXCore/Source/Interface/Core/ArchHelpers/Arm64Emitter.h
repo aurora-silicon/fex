@@ -218,6 +218,7 @@ protected:
 
   void PopVectorRegisters(bool SVERegs, std::span<const ARMEmitter::VRegister> VRegs);
   void PopGeneralRegisters(std::span<const ARMEmitter::Register> Regs);
+  void PopDynamicStackRegs(bool SVERegs, std::span<const ARMEmitter::VRegister> VRegs, std::span<const ARMEmitter::Register> Regs);
 
   // Returns stack size consumed for pushing dynamic registers.
   size_t PushDynamicRegs(ARMEmitter::Register TmpReg);
