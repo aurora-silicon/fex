@@ -53,6 +53,18 @@ size_t CountMnemonic(const fextl::vector<fextl::string>& Lines, std::string_view
   return Count;
 }
 
+size_t CountMnemonicBeforeRet(const fextl::vector<fextl::string>& Lines, std::string_view Mnemonic) {
+  size_t EndIdx = Lines.size();
+  for (size_t i = 0; i < Lines.size(); ++i) {
+    if (Lines[i].find("udf ") != fextl::string::npos) {
+      EndIdx = i;
+      break;
+    }
+  }
+  fextl::vector<fextl::string> Body(Lines.begin(), Lines.begin() + EndIdx);
+  return CountMnemonic(Body, Mnemonic);
+}
+
 fextl::string FormatDisasm(const fextl::vector<fextl::string>& Lines) {
   fextl::string Out;
   for (size_t i = 0; i < Lines.size(); ++i) {
@@ -428,6 +440,42 @@ void EmitPshufd(fextl::vector<uint8_t>& C, uint8_t Dst, uint8_t Src, uint8_t Imm
 }
 void EmitPunpcklqdq(fextl::vector<uint8_t>& C, uint8_t Dst, uint8_t Src) {
   AppendSseRR(C, 0x66, 0, 0x6C, Dst, Src);
+}
+void EmitPunpckhqdq(fextl::vector<uint8_t>& C, uint8_t Dst, uint8_t Src) {
+  AppendSseRR(C, 0x66, 0, 0x6D, Dst, Src);
+}
+void EmitMovlhps(fextl::vector<uint8_t>& C, uint8_t Dst, uint8_t Src) {
+  AppendSseRR(C, 0, 0, 0x16, Dst, Src);
+}
+void EmitMovhlps(fextl::vector<uint8_t>& C, uint8_t Dst, uint8_t Src) {
+  AppendSseRR(C, 0, 0, 0x12, Dst, Src);
+}
+void EmitPsrldq(fextl::vector<uint8_t>& C, uint8_t Dst, uint8_t ShiftBytes) {
+  C.push_back(0x66);
+  AppendRexIfNeeded(C, false, 0, Dst);
+  C.push_back(0x0F);
+  C.push_back(0x73);
+  C.push_back(static_cast<uint8_t>(0xD8U | (Dst & 7U)));
+  C.push_back(ShiftBytes);
+}
+void EmitPslldq(fextl::vector<uint8_t>& C, uint8_t Dst, uint8_t ShiftBytes) {
+  C.push_back(0x66);
+  AppendRexIfNeeded(C, false, 0, Dst);
+  C.push_back(0x0F);
+  C.push_back(0x73);
+  C.push_back(static_cast<uint8_t>(0xF8U | (Dst & 7U)));
+  C.push_back(ShiftBytes);
+}
+void EmitVpunpckhqdq(fextl::vector<uint8_t>& C, bool L256, uint8_t Dst, uint8_t Src1, uint8_t Src2) {
+  AppendVex3RR(C, 1, 1, L256, 0x6D, Dst, Src1, Src2);
+}
+void EmitVpslldq(fextl::vector<uint8_t>& C, bool L256, uint8_t Dst, uint8_t Src, uint8_t ShiftBytes) {
+  // VEX.NDD.128/256.66.0F 73 /7 ib  (Dst in vvvv, Src in rm, /7 in reg)
+  AppendVex3RRI(C, 1, 1, L256, 0x73, 7, Dst, Src, ShiftBytes);
+}
+void EmitVpsrldq(fextl::vector<uint8_t>& C, bool L256, uint8_t Dst, uint8_t Src, uint8_t ShiftBytes) {
+  // VEX.NDD.128/256.66.0F 73 /3 ib  (Dst in vvvv, Src in rm, /3 in reg)
+  AppendVex3RRI(C, 1, 1, L256, 0x73, 3, Dst, Src, ShiftBytes);
 }
 void EmitPalignr(fextl::vector<uint8_t>& C, uint8_t Dst, uint8_t Src, uint8_t Imm) {
   AppendSseRRI(C, 0x66, 0x3A, 0x0F, Dst, Src, Imm);
@@ -1909,5 +1957,915 @@ TEST_CASE("CRC32 upper-32 zero tracking disasm and execution", "[CryptoEncryptio
       CHECK((static_cast<uint32_t>(Got) ^ 0xFFFFFFFFU) == ExpectedCrc32c);
       CHECK(RefCrc32cBytes(0xFFFFFFFFU, reinterpret_cast<const uint8_t*>(TestStr), 9) == (ExpectedCrc32c ^ 0xFFFFFFFFU));
     }
+  }
+}
+
+// ============================================================================
+// 6. Round-3 Interleaved SHA-1 (OpenSSL/Linux/BoringSSL schedule + SHA1NEXTE pre-sched)
+// ============================================================================
+
+TEST_CASE("SHA-1 interleaved OpenSSL schedule fusion and SHA1NEXTE pre-scheduling", "[CryptoEncryptionArm64Opt][SHA1][R3]") {
+  // Build full 80-round OpenSSL-style interleaved SHA-1 block:
+  //   Quad 0: paddd E0, W0; movdqa E1, ABCD; sha1rnds4 ABCD, E0, 0; sha1nexte E1, W1; sha1msg1 W0, W1
+  //   Quad q (1..15): movdqa ENxt, ABCD; sha1rnds4 ABCD, ECur, q/5; sha1nexte ENxt, W[q+1];
+  //                   sha1msg1 W[q], W[q+1] (for q <= 15); pxor W[q-1], W[q+1] (for q >= 1); sha1msg2 W[q-2], W[q+1] (for q >= 2)
+  // Notice W[q-2]'s Msg1 (W[q-1]) and Msg2 (W[q]) are ALREADY overwritten by sha1msg1/pxor before sha1msg2 W[q-2], W[q+1] runs!
+  auto BuildInterleavedSha1_80Rounds = []() {
+    fextl::vector<uint8_t> C;
+    auto W = [](int idx) -> uint8_t {
+      return static_cast<uint8_t>(4 + (idx & 3));
+    };
+
+    EmitPaddd(C, 1, W(0));
+    for (int q = 0; q < 20; ++q) {
+      const uint8_t ECur = (q & 1) ? 2 : 1;
+      const uint8_t ENxt = (q & 1) ? 1 : 2;
+      const uint8_t Imm = static_cast<uint8_t>(q / 5);
+
+      EmitMovdqa(C, ENxt, 0);
+      EmitSha1Rnds4(C, 0, ECur, Imm);
+
+      if (q >= 2 && q <= 17) {
+        // Completes W[q+2] in slot (q+2)&3 == (q-2)&3 BEFORE sha1nexte consumes W[q+1] (already ready)
+        // Wait: at quad q, W[q+1] was completed at quad q-1 (for q >= 3). Complete W[q+2] here!
+        EmitSha1Msg2(C, W(q - 2), W(q + 1));
+      }
+      if (q < 19) {
+        EmitSha1Nexte(C, ENxt, W(q + 1));
+      } else {
+        EmitPxor(C, 3, 3);
+        EmitSha1Nexte(C, ENxt, 3);
+      }
+      if (q >= 1 && q <= 16) {
+        // pxor W[q-1], W[q+1] prepares W[q+3] (in slot (q-1)&3)
+        EmitPxor(C, W(q - 1), W(q + 1));
+      }
+      if (q <= 15) {
+        // sha1msg1 W[q], W[q+1] begins W[q+4] (in slot q&3)
+        EmitSha1Msg1(C, W(q), W(q + 1));
+      }
+    }
+    EmitRet(C);
+    return C;
+  };
+
+  const auto InterleavedCode = BuildInterleavedSha1_80Rounds();
+
+#ifdef VIXL_DISASSEMBLER
+  {
+    TestEnv Env(true, true);
+    const auto& Lines = Env.CompileDisasm(InterleavedCode);
+    INFO(FormatDisasm(Lines));
+    CHECK(CountMnemonic(Lines, "sha1su0") == 16);
+    CHECK(CountMnemonic(Lines, "sha1su1") == 16);
+    CHECK(CountMnemonic(Lines, "sha1h") == 20);
+    CHECK(CountMnemonic(Lines, "sha1c") + CountMnemonic(Lines, "sha1m") + CountMnemonic(Lines, "sha1p") == 20);
+    // Steady-state quads keep message/state in ARMv8 order with zero per-quad tbl/ext/eor/mov copies
+    // (6 entry tbls for initial W0..W3 + ABCD + W0+E, and 5 exit tbls for live architectural registers).
+    CHECK(CountMnemonicBeforeRet(Lines, "tbl") <= 11);
+    CHECK(CountMnemonicBeforeRet(Lines, "ext") <= 3);
+    CHECK(CountMnemonicBeforeRet(Lines, "eor") == 0);
+    CHECK(CountMnemonicBeforeRet(Lines, "mov") <= 4);
+  }
+#endif
+
+  TestEnv Env(false);
+  if (!Env.Features.SupportsSHA) {
+    return;
+  }
+
+  SECTION("FIPS 180-4 'abc' full 80-round interleaved SHA-1 exact execution") {
+    constexpr uint32_t H0 = 0x67452301U;
+    constexpr uint32_t H1 = 0xEFCDAB89U;
+    constexpr uint32_t H2 = 0x98BADCFEU;
+    constexpr uint32_t H3 = 0x10325476U;
+    constexpr uint32_t H4 = 0xC3D2E1F0U;
+
+    Env.LoadCode(InterleavedCode);
+    Env.SetXMM32(0, {H3, H2, H1, H0});
+    Env.SetXMM32(1, {0, 0, 0, H4});
+    // "abc" padded 512-bit block in x86 SHA-NI word order (lane 3 = W[4k], ..., lane 0 = W[4k+3])
+    Env.SetXMM32(4, {0, 0, 0, 0x61626380U});
+    Env.SetXMM32(5, {0, 0, 0, 0});
+    Env.SetXMM32(6, {0, 0, 0, 0});
+    Env.SetXMM32(7, {24U, 0, 0, 0});
+    Env.Run();
+
+    const auto ABCD = Env.GetXMM32(0);
+    const auto EVec = Env.GetXMM32(1);
+    CHECK(ABCD[3] + H0 == 0xA9993E36U);
+    CHECK(ABCD[2] + H1 == 0x4706816AU);
+    CHECK(ABCD[1] + H2 == 0xBA3E2571U);
+    CHECK(ABCD[0] + H3 == 0x7850C26CU);
+    CHECK(EVec[3] + H4 == 0x9CD0D89DU);
+  }
+
+  SECTION("Negative: overwritten Msg1 without prior SHADataShuffle must not miscompile") {
+    // xmm5 is overwritten by paddd (NOT a SHADataShuffle) before sha1msg2 runs,
+    // and no SHADataShuffle VTBL1 existed for xmm5 before the overwrite.
+    fextl::vector<uint8_t> Code;
+    EmitSha1Msg1(Code, 4, 5);
+    EmitPxor(Code, 4, 6);
+    EmitPaddd(Code, 5, 8);
+    EmitSha1Msg2(Code, 4, 7);
+    EmitRet(Code);
+
+    const std::array<uint32_t, 4> W4 = {0x11223344U, 0x55667788U, 0x99AABBCCU, 0xDDEEFF00U};
+    const std::array<uint32_t, 4> W5 = {0x13579BDFU, 0x2468ACE0U, 0xFEDCBA98U, 0x76543210U};
+    const std::array<uint32_t, 4> W6 = {0xCAFEBABEU, 0xDEADBEEFU, 0x01234567U, 0x89ABCDEFU};
+    const std::array<uint32_t, 4> W7 = {0xA5A55A5AU, 0x3C3CC3C3U, 0x0F0FF0F0U, 0x12345678U};
+    const std::array<uint32_t, 4> W8 = {0x01020304U, 0x05060708U, 0x090A0B0CU, 0x0D0E0F10U};
+
+    auto T = RefSha1Msg1(W4, W5);
+    for (int i = 0; i < 4; ++i) {
+      T[i] ^= W6[i];
+    }
+    const auto ExpectedW4 = RefSha1Msg2(T, W7);
+    std::array<uint32_t, 4> ExpectedW5 {};
+    for (int i = 0; i < 4; ++i) {
+      ExpectedW5[i] = W5[i] + W8[i];
+    }
+
+    Env.LoadCode(Code);
+    Env.SetXMM32(4, W4);
+    Env.SetXMM32(5, W5);
+    Env.SetXMM32(6, W6);
+    Env.SetXMM32(7, W7);
+    Env.SetXMM32(8, W8);
+    Env.Run();
+    CHECK(Env.GetXMM32(4) == ExpectedW4);
+    CHECK(Env.GetXMM32(5) == ExpectedW5);
+  }
+}
+
+// ============================================================================
+// 7. Round-3 SHA-256 dead key-shift elision, fault-safety, and OP_VTBL1 0x1e
+// ============================================================================
+
+TEST_CASE("SHA-256 dead key-shift elision, fault-safety, and pshufd 0x1e peephole", "[CryptoEncryptionArm64Opt][SHA256][R3]") {
+  // Two consecutive 4-round quads with dead `pshufd xmm0, xmm0, 0xe` overwritten before a memory load (libnss3 pattern)
+  auto BuildTwoQuadsDeadKeyShift = [](bool FaultLoadBeforeOverwrite, bool ReadKeyAfterQuad0, uint8_t ShufImm) {
+    fextl::vector<uint8_t> C;
+    EmitSha256Rnds2(C, 4, 1);
+    EmitPshufd(C, 0, 0, ShufImm);
+    EmitSha256Rnds2(C, 1, 4);
+    if (ReadKeyAfterQuad0) {
+      EmitMovdqa(C, 9, 0);
+    }
+    if (FaultLoadBeforeOverwrite) {
+      // Potentially faulting load BEFORE xmm0 is overwritten: MUST NOT elide quad 0's pshufd!
+      EmitMovdquLoadRsi(C, 8, 0);
+      EmitMovdqa(C, 0, 5);
+    } else {
+      // Non-faulting overwrite BEFORE faulting load (libnss3 pattern): safe to elide quad 0's pshufd!
+      EmitMovdqa(C, 0, 5);
+      EmitMovdquLoadRsi(C, 8, 0);
+    }
+    EmitSha256Rnds2(C, 4, 1);
+    EmitPshufd(C, 0, 0, 0x0E);
+    EmitSha256Rnds2(C, 1, 4);
+    EmitRet(C);
+    return C;
+  };
+
+#ifdef VIXL_DISASSEMBLER
+  {
+    TestEnv Env(true, true);
+    // Positive: dead `pshufd xmm0, xmm0, 0xe` overwritten before faulting load is elided (only quad 1's key shift remains).
+    {
+      const auto& Lines = Env.CompileDisasm(BuildTwoQuadsDeadKeyShift(false, false, 0x0E));
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonic(Lines, "sha256h") == 2);
+      CHECK(CountMnemonic(Lines, "sha256h2") == 2);
+      CHECK(CountMnemonic(Lines, "dup") == 1);
+      CHECK(CountMnemonic(Lines, "ext") == 1);
+    }
+    // Positive: `pshufd xmm0, xmm0, 0x1e` (OP_VTBL1) matches the 4-round peephole AND is elided when dead.
+    {
+      const auto& Lines = Env.CompileDisasm(BuildTwoQuadsDeadKeyShift(false, false, 0x1E));
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonic(Lines, "sha256h") == 2);
+      CHECK(CountMnemonic(Lines, "sha256h2") == 2);
+      CHECK(CountMnemonic(Lines, "tbl") == 0);
+    }
+    // Negative (fault safety): faulting load BEFORE xmm0 overwrite must keep quad 0's key shift!
+    {
+      const auto& Lines = Env.CompileDisasm(BuildTwoQuadsDeadKeyShift(true, false, 0x0E));
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonic(Lines, "sha256h") == 2);
+      CHECK(CountMnemonic(Lines, "sha256h2") == 2);
+      CHECK(CountMnemonic(Lines, "dup") == 2);
+      CHECK(CountMnemonic(Lines, "ext") == 2);
+    }
+    // Negative (live read): reading xmm0 via movdqa xmm9, xmm0 must keep quad 0's key shift!
+    {
+      const auto& Lines = Env.CompileDisasm(BuildTwoQuadsDeadKeyShift(false, true, 0x0E));
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonic(Lines, "dup") == 2);
+      CHECK(CountMnemonic(Lines, "ext") == 2);
+    }
+  }
+#endif
+
+  TestEnv Env(false);
+  if (!Env.Features.SupportsSHA) {
+    return;
+  }
+
+  SECTION("Live pshufd 0x1e peephole preserves exact SHA-256 state and exact shifted xmm0") {
+    // Compare 1 quad with `pshufd xmm0, xmm0, 0x1e` vs 1 quad with `pshufd xmm0, xmm0, 0x0e`
+    const std::array<uint32_t, 4> CDGH = {0x5BE0CD19U, 0x1F83D9ABU, 0xA54FF53AU, 0x3C6EF372U};
+    const std::array<uint32_t, 4> ABEF = {0x9B05688CU, 0x510E527FU, 0xBB67AE85U, 0x6A09E667U};
+    const std::array<uint32_t, 4> Key0 = {0x428A2F98U, 0x71374491U, 0xB5C0FBCFU, 0xE9B5DBA5U};
+    const std::array<uint32_t, 4> Key1 = {0x3956C25BU, 0x59F111F1U, 0x923F82A4U, 0xAB1C5ED5U};
+
+    fextl::vector<uint8_t> RefCode;
+    EmitSha256Rnds2(RefCode, 4, 1);
+    EmitPshufd(RefCode, 0, 0, 0x0E);
+    EmitSha256Rnds2(RefCode, 1, 4);
+    EmitRet(RefCode);
+
+    Env.LoadCode(RefCode);
+    Env.SetXMM32(4, CDGH);
+    Env.SetXMM32(1, ABEF);
+    Env.SetXMM32(0, Key0);
+    Env.Run();
+    const auto ExpCDGH = Env.GetXMM32(4);
+    const auto ExpABEF = Env.GetXMM32(1);
+
+    fextl::vector<uint8_t> Code1E;
+    EmitSha256Rnds2(Code1E, 4, 1);
+    EmitPshufd(Code1E, 0, 0, 0x1E); // {Key0[2], Key0[3], Key0[1], Key0[0]}
+    EmitSha256Rnds2(Code1E, 1, 4);
+    EmitRet(Code1E);
+
+    Env.LoadCode(Code1E);
+    Env.SetXMM32(4, CDGH);
+    Env.SetXMM32(1, ABEF);
+    Env.SetXMM32(0, Key0);
+    Env.Run();
+    CHECK(Env.GetXMM32(4) == ExpCDGH);
+    CHECK(Env.GetXMM32(1) == ExpABEF);
+    CHECK(Env.GetXMM32(0) == std::array<uint32_t, 4> {Key0[2], Key0[3], Key0[1], Key0[0]});
+
+    // Also verify ReadKeyAfterQuad0 preserves exact shifted xmm0 in xmm9
+    const auto LiveKeyCode = BuildTwoQuadsDeadKeyShift(false, true, 0x1E);
+    Env.LoadCode(LiveKeyCode);
+    std::memset(Env.DataBuf(), 0x5A, 16);
+    Env.SetGPR(FEXCore::X86State::REG_RSI, reinterpret_cast<uint64_t>(Env.DataBuf()));
+    Env.SetXMM32(4, CDGH);
+    Env.SetXMM32(1, ABEF);
+    Env.SetXMM32(0, Key0);
+    Env.SetXMM32(5, Key1);
+    Env.Run();
+    CHECK(Env.GetXMM32(9) == std::array<uint32_t, 4> {Key0[2], Key0[3], Key0[1], Key0[0]});
+  }
+}
+
+// ============================================================================
+// 8. Round-3 PCLMULQDQ / VPCLMULQDQ opposite-lane unwrap & shift-zero folding
+// ============================================================================
+
+TEST_CASE("PCLMULQDQ shift-zero folding and opposite-lane source unwrap", "[CryptoEncryptionArm64Opt][PCLMUL][R3]") {
+#ifdef VIXL_DISASSEMBLER
+  {
+    TestEnv Env(true, true);
+    // psrldq xmm0, 9; pclmulqdq xmm0, xmm1, 0x01 -> zero-folded (0 pmull/pmull2)
+    {
+      fextl::vector<uint8_t> C;
+      EmitPsrldq(C, 0, 9);
+      EmitPclmulqdq(C, 0, 1, 0x01);
+      EmitRet(C);
+      const auto& Lines = Env.CompileDisasm(C);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonic(Lines, "pmull") == 0);
+      CHECK(CountMnemonic(Lines, "pmull2") == 0);
+    }
+    // pslldq xmm0, 8; pclmulqdq xmm0, xmm1, 0x00 -> zero-folded (0 pmull/pmull2)
+    {
+      fextl::vector<uint8_t> C;
+      EmitPslldq(C, 0, 8);
+      EmitPclmulqdq(C, 0, 1, 0x00);
+      EmitRet(C);
+      const auto& Lines = Env.CompileDisasm(C);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonic(Lines, "pmull") == 0);
+      CHECK(CountMnemonic(Lines, "pmull2") == 0);
+    }
+    // punpcklqdq xmm2, xmm0; pclmulqdq xmm2, xmm1, 0x01 -> 1-insn pmull (no ext/dup)
+    {
+      fextl::vector<uint8_t> C;
+      EmitPunpcklqdq(C, 2, 0);
+      EmitPclmulqdq(C, 2, 1, 0x01);
+      EmitRet(C);
+      const auto& Lines = Env.CompileDisasm(C);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonic(Lines, "pmull") == 1);
+      CHECK(CountMnemonic(Lines, "pmull2") == 0);
+      CHECK(CountMnemonic(Lines, "ext") == 0);
+    }
+    // vpunpckhqdq xmm2, xmm0, xmm3; vpclmulqdq xmm2, xmm2, xmm1, 0x10 -> 1-insn pmull2 (no ext)
+    {
+      fextl::vector<uint8_t> C;
+      EmitVpunpckhqdq(C, false, 2, 0, 3);
+      EmitVpclmulqdq(C, false, 2, 2, 1, 0x10);
+      EmitRet(C);
+      const auto& Lines = Env.CompileDisasm(C);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonicBeforeRet(Lines, "pmull2") == 1);
+      CHECK(CountMnemonicBeforeRet(Lines, "pmull") == 0);
+      CHECK(CountMnemonicBeforeRet(Lines, "ext") == 0);
+    }
+    // pshufd xmm2, xmm0, 0x1e; pclmulqdq xmm2, xmm1, 0x10 -> 1-insn pmull2 (no ext)
+    {
+      fextl::vector<uint8_t> C;
+      EmitPshufd(C, 2, 0, 0x1E);
+      EmitPclmulqdq(C, 2, 1, 0x10);
+      EmitRet(C);
+      const auto& Lines = Env.CompileDisasm(C);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonicBeforeRet(Lines, "pmull2") == 1);
+      CHECK(CountMnemonicBeforeRet(Lines, "ext") == 0);
+    }
+    // vpslldq xmm2, xmm0, 8; vpclmulqdq xmm2, xmm2, xmm1, 0x01 -> 1-insn pmull (no second ext)
+    {
+      fextl::vector<uint8_t> C;
+      EmitVpslldq(C, false, 2, 0, 8);
+      EmitVpclmulqdq(C, false, 2, 2, 1, 0x01);
+      EmitRet(C);
+      const auto& Lines = Env.CompileDisasm(C);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonicBeforeRet(Lines, "pmull") == 1);
+      CHECK(CountMnemonicBeforeRet(Lines, "pmull2") == 0);
+    }
+    // vpsrldq xmm2, xmm0, 8; vpclmulqdq xmm2, xmm2, xmm1, 0x10 -> 1-insn pmull2 (no ext)
+    {
+      fextl::vector<uint8_t> C;
+      EmitVpsrldq(C, false, 2, 0, 8);
+      EmitVpclmulqdq(C, false, 2, 2, 1, 0x10);
+      EmitRet(C);
+      const auto& Lines = Env.CompileDisasm(C);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonicBeforeRet(Lines, "pmull2") == 1);
+      CHECK(CountMnemonicBeforeRet(Lines, "pmull") == 0);
+      CHECK(CountMnemonicBeforeRet(Lines, "ext") == 0);
+    }
+  }
+#endif
+
+  TestEnv Env(false);
+  if (!Env.Features.SupportsPMULL_128Bit) {
+    return;
+  }
+
+  const std::array<uint64_t, 2> A = {0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL};
+  const std::array<uint64_t, 2> B = {0xCAFEBABE1337C0DEULL, 0x8000000000000001ULL};
+  const std::array<uint64_t, 2> CVal = {0x1111222233334444ULL, 0x5555666677778888ULL};
+  const std::array<uint64_t, 2> Mask = {0xAAAAAAAAAAAAAAAAULL, 0x5555555555555555ULL};
+
+  SECTION("Shift-zero positive and boundary negative cases") {
+    // psrldq 9 + imm 0x01 -> 0
+    {
+      fextl::vector<uint8_t> C;
+      EmitPsrldq(C, 0, 9);
+      EmitPclmulqdq(C, 0, 1, 0x01);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.Run();
+      CHECK(Env.GetXMM64(0) == std::array<uint64_t, 2> {0, 0});
+    }
+    // pslldq 8 + imm 0x00 -> 0
+    {
+      fextl::vector<uint8_t> C;
+      EmitPslldq(C, 0, 8);
+      EmitPclmulqdq(C, 0, 1, 0x00);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.Run();
+      CHECK(Env.GetXMM64(0) == std::array<uint64_t, 2> {0, 0});
+    }
+    // Negative boundary: psrldq 7 + imm 0x01 -> high qword is (A[1] >> 56), MUST NOT zero-fold!
+    {
+      fextl::vector<uint8_t> C;
+      EmitPsrldq(C, 0, 7);
+      EmitPclmulqdq(C, 0, 1, 0x01);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.Run();
+      CHECK(Env.GetXMM64(0) == RefClmul64(A[1] >> 56, B[0]));
+    }
+    // Negative boundary: pslldq 7 + imm 0x00 -> low qword is (A[0] << 56), MUST NOT zero-fold!
+    {
+      fextl::vector<uint8_t> C;
+      EmitPslldq(C, 0, 7);
+      EmitPclmulqdq(C, 0, 1, 0x00);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.Run();
+      CHECK(Env.GetXMM64(0) == RefClmul64(A[0] << 56, B[0]));
+    }
+  }
+
+  SECTION("Opposite-lane source unwrap differential execution across all producers and overwrite guard") {
+    // 1. punpcklqdq xmm2, xmm0; pclmulqdq xmm2, xmm1, 0x01 -> clmul(A[0], B[0])
+    {
+      fextl::vector<uint8_t> C;
+      EmitPunpcklqdq(C, 2, 0);
+      EmitPclmulqdq(C, 2, 1, 0x01);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(2, CVal);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(A[0], B[0]));
+    }
+    // 2. punpckhqdq xmm2, xmm0; pclmulqdq xmm2, xmm1, 0x10 -> clmul(CVal[1], B[1])
+    {
+      fextl::vector<uint8_t> C;
+      EmitPunpckhqdq(C, 2, 0);
+      EmitPclmulqdq(C, 2, 1, 0x10);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(2, CVal);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(CVal[1], B[1]));
+    }
+    // 3. movlhps xmm2, xmm0; pclmulqdq xmm2, xmm1, 0x01 -> clmul(A[0], B[0])
+    {
+      fextl::vector<uint8_t> C;
+      EmitMovlhps(C, 2, 0);
+      EmitPclmulqdq(C, 2, 1, 0x01);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(2, CVal);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(A[0], B[0]));
+    }
+    // 4. movhlps xmm2, xmm0; pclmulqdq xmm2, xmm1, 0x10 -> clmul(A[1], B[1])
+    {
+      fextl::vector<uint8_t> C;
+      EmitMovhlps(C, 2, 0);
+      EmitPclmulqdq(C, 2, 1, 0x10);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(2, CVal);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(A[1], B[1]));
+    }
+    // 5. pslldq xmm2, 8; pclmulqdq xmm2, xmm1, 0x01 -> clmul(CVal[0], B[0])
+    {
+      fextl::vector<uint8_t> C;
+      EmitPslldq(C, 2, 8);
+      EmitPclmulqdq(C, 2, 1, 0x01);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(2, CVal);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(CVal[0], B[0]));
+    }
+    // 6. psrldq xmm2, 8; pclmulqdq xmm2, xmm1, 0x10 -> clmul(CVal[1], B[1])
+    {
+      fextl::vector<uint8_t> C;
+      EmitPsrldq(C, 2, 8);
+      EmitPclmulqdq(C, 2, 1, 0x10);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(2, CVal);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(CVal[1], B[1]));
+    }
+    // 7. pshufd xmm2, xmm0, 0x1e; pclmulqdq xmm2, xmm1, 0x10 -> clmul(A[1], B[1])
+    {
+      fextl::vector<uint8_t> C;
+      EmitPshufd(C, 2, 0, 0x1E);
+      EmitPclmulqdq(C, 2, 1, 0x10);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(2, CVal);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(A[1], B[1]));
+    }
+    // 8. Negative overwrite guard: xmm0 overwritten after movlhps xmm3, xmm0 before pclmulqdq xmm3, xmm1, 0x01
+    {
+      fextl::vector<uint8_t> C;
+      EmitMovlhps(C, 3, 0);
+      EmitPxor(C, 0, 4);
+      EmitPclmulqdq(C, 3, 1, 0x01);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(3, CVal);
+      Env.SetXMM64(4, Mask);
+      Env.Run();
+      CHECK(Env.GetXMM64(3) == RefClmul64(A[0], B[0]));
+    }
+    // 9. Negative overwrite guard: xmm0 overwritten after pshufd xmm3, xmm0, 0x0e before pclmulqdq xmm3, xmm1, 0x10
+    {
+      fextl::vector<uint8_t> C;
+      EmitPshufd(C, 3, 0, 0x0E);
+      EmitPxor(C, 0, 4);
+      EmitPclmulqdq(C, 3, 1, 0x10);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(3, CVal);
+      Env.SetXMM64(4, Mask);
+      Env.Run();
+      CHECK(Env.GetXMM64(3) == RefClmul64(A[1], B[1]));
+    }
+    // 10. VEX 3-op vpunpckhqdq / vpslldq 8 / vpsrldq 8 opposite-lane unwraps
+    {
+      fextl::vector<uint8_t> C;
+      EmitVpunpckhqdq(C, false, 2, 0, 3);
+      EmitVpclmulqdq(C, false, 2, 2, 1, 0x10);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.SetXMM64(3, CVal);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(A[1], B[1]));
+    }
+    {
+      fextl::vector<uint8_t> C;
+      EmitVpslldq(C, false, 2, 0, 8);
+      EmitVpclmulqdq(C, false, 2, 2, 1, 0x01);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(A[0], B[0]));
+    }
+    {
+      fextl::vector<uint8_t> C;
+      EmitVpsrldq(C, false, 2, 0, 8);
+      EmitVpclmulqdq(C, false, 2, 2, 1, 0x10);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM64(0, A);
+      Env.SetXMM64(1, B);
+      Env.Run();
+      CHECK(Env.GetXMM64(2) == RefClmul64(A[1], B[1]));
+    }
+  }
+}
+
+// ============================================================================
+// 9. Round-3 VEX Ping-Pong AES-128/256, AESIMC(0), AESKEYGENASSIST(0, 0xFF), State==PreXor
+// ============================================================================
+
+TEST_CASE("VEX ping-pong AES-128/256 fusion, AESIMC(0), AESKEYGENASSIST(0, 0xff), and State==PreXor", "[CryptoEncryptionArm64Opt][AES]["
+                                                                                                      "R3]") {
+  // 5-round 3-op VEX ping-pong AES-128 chain
+  fextl::vector<uint8_t> PingPong128;
+  EmitVpxor(PingPong128, false, 1, 0, 8);
+  EmitVaesEnc(PingPong128, false, 0, 1, 9);
+  EmitVaesEnc(PingPong128, false, 1, 0, 10);
+  EmitVaesEnc(PingPong128, false, 0, 1, 11);
+  EmitVaesEnc(PingPong128, false, 1, 0, 12);
+  EmitVaesEncLast(PingPong128, false, 0, 1, 13);
+  EmitRet(PingPong128);
+
+  // 256-bit VEX ping-pong whitening + round
+  fextl::vector<uint8_t> PingPong256;
+  EmitVpxor(PingPong256, true, 1, 0, 8);
+  EmitVaesEnc(PingPong256, true, 0, 1, 9);
+  EmitVaesEncLast(PingPong256, true, 1, 0, 10);
+  EmitRet(PingPong256);
+
+#ifdef VIXL_DISASSEMBLER
+  {
+    TestEnv Env(true, true);
+    // 5-round VEX ping-pong AES-128: dead vpxor + all 3 intermediate round eors elided
+    // (only live Round-4 xmm1 eor + final Round-5 xmm0 eor remain before ret!).
+    {
+      const auto& Lines = Env.CompileDisasm(PingPong128);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonicBeforeRet(Lines, "aese") == 5);
+      CHECK(CountMnemonicBeforeRet(Lines, "aesmc") == 4);
+      CHECK(CountMnemonicBeforeRet(Lines, "eor") == 2);
+    }
+    // 256-bit VEX ping-pong whitening: both low and high dead vpxors eliminated
+    // (4 eors total: 2 for live Round-1 ymm0 + 2 for final Round-2 ymm1, down from 6).
+    {
+      const auto& Lines = Env.CompileDisasm(PingPong256);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonicBeforeRet(Lines, "aese") == 4);
+      CHECK(CountMnemonicBeforeRet(Lines, "aesmc") == 2);
+      CHECK(CountMnemonicBeforeRet(Lines, "eor") == 4);
+    }
+    // aesimc(0) -> zero-folded with 0 aesimc instructions
+    {
+      fextl::vector<uint8_t> C;
+      EmitPxor(C, 0, 0);
+      EmitAesImc(C, 1, 0);
+      EmitRet(C);
+      const auto& Lines = Env.CompileDisasm(C);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonic(Lines, "aesimc") == 0);
+    }
+    // aeskeygenassist(0, 0xff) -> 0 aese, 0 tbl
+    {
+      fextl::vector<uint8_t> C;
+      EmitPxor(C, 0, 0);
+      EmitAesKeyGenAssist(C, 1, 0, 0xFF);
+      EmitRet(C);
+      const auto& Lines = Env.CompileDisasm(C);
+      INFO(FormatDisasm(Lines));
+      CHECK(CountMnemonic(Lines, "aese") == 0);
+      CHECK(CountMnemonic(Lines, "tbl") == 0);
+    }
+  }
+#endif
+
+  TestEnv Env(false);
+  if (!Env.Features.SupportsAES) {
+    return;
+  }
+
+  const std::array<uint8_t, 16> Plain = {0x32, 0x43, 0xF6, 0xA8, 0x88, 0x5A, 0x30, 0x8D, 0x31, 0x31, 0x98, 0xA2, 0xE0, 0x37, 0x07, 0x34};
+  const std::array<uint8_t, 16> PlainHi = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+  const std::array<std::array<uint8_t, 16>, 6> RK = {{
+    {0x2B, 0x7E, 0x15, 0x16, 0x28, 0xAE, 0xD2, 0xA6, 0xAB, 0xF7, 0x15, 0x88, 0x09, 0xCF, 0x4F, 0x3C},
+    {0xA0, 0xFA, 0xFE, 0x17, 0x88, 0x54, 0x2C, 0xB1, 0x23, 0xA3, 0x39, 0x39, 0x2A, 0x6C, 0x76, 0x05},
+    {0xF2, 0xC2, 0x95, 0xF2, 0x7A, 0x96, 0xB9, 0x43, 0x59, 0x35, 0x80, 0x7A, 0x73, 0x59, 0xF6, 0x7F},
+    {0x3D, 0x80, 0x47, 0x7D, 0x47, 0x16, 0xFE, 0x3E, 0x1E, 0x23, 0x7E, 0x44, 0x6D, 0x7A, 0x88, 0x3B},
+    {0xEF, 0x44, 0xA5, 0x41, 0xA8, 0x52, 0x5B, 0x7F, 0xB6, 0x71, 0x25, 0x3B, 0xDB, 0x0B, 0xAD, 0x00},
+    {0xD4, 0xD1, 0xC6, 0xF8, 0x7C, 0x83, 0x9D, 0x87, 0xCA, 0xF2, 0xB8, 0xBC, 0x11, 0xF9, 0x15, 0xBC},
+  }};
+  const std::array<uint8_t, 16> Zero16 {};
+
+  // Single-instruction reference helpers
+  fextl::vector<uint8_t> RefEnc;
+  EmitAesEnc(RefEnc, 0, 1);
+  EmitRet(RefEnc);
+  fextl::vector<uint8_t> RefEncLast;
+  EmitAesEncLast(RefEncLast, 0, 1);
+  EmitRet(RefEncLast);
+
+  auto StepEnc = [&](std::array<uint8_t, 16> S, std::array<uint8_t, 16> K) {
+    Env.LoadCode(RefEnc);
+    Env.SetXMM(0, S);
+    Env.SetXMM(1, K);
+    Env.Run();
+    return Env.GetXMM(0);
+  };
+  auto StepEncLast = [&](std::array<uint8_t, 16> S, std::array<uint8_t, 16> K) {
+    Env.LoadCode(RefEncLast);
+    Env.SetXMM(0, S);
+    Env.SetXMM(1, K);
+    Env.Run();
+    return Env.GetXMM(0);
+  };
+
+  SECTION("5-round VEX ping-pong AES-128 preserves exact final xmm0, live xmm1, and zeroed upper YMM") {
+    std::array<uint8_t, 16> S {};
+    for (int i = 0; i < 16; ++i) {
+      S[i] = static_cast<uint8_t>(Plain[i] ^ RK[0][i]);
+    }
+    S = StepEnc(S, RK[1]);
+    S = StepEnc(S, RK[2]);
+    S = StepEnc(S, RK[3]);
+    const auto ExpXmm1 = StepEnc(S, RK[4]);
+    const auto ExpXmm0 = StepEncLast(ExpXmm1, RK[5]);
+
+    Env.LoadCode(PingPong128);
+    std::array<uint8_t, 32> Y0 {}, Y1 {};
+    std::memcpy(Y0.data(), Plain.data(), 16);
+    std::memset(Y0.data() + 16, 0xAB, 16);
+    std::memset(Y1.data(), 0xCD, 32);
+    Env.SetYMM(0, Y0);
+    Env.SetYMM(1, Y1);
+    for (int i = 0; i < 6; ++i) {
+      Env.SetXMM(8 + i, RK[i]);
+    }
+    Env.Run();
+
+    const auto GotY0 = Env.GetYMM(0);
+    const auto GotY1 = Env.GetYMM(1);
+    CHECK(std::memcmp(GotY0.data(), ExpXmm0.data(), 16) == 0);
+    CHECK(std::memcmp(GotY0.data() + 16, Zero16.data(), 16) == 0);
+    CHECK(std::memcmp(GotY1.data(), ExpXmm1.data(), 16) == 0);
+    CHECK(std::memcmp(GotY1.data() + 16, Zero16.data(), 16) == 0);
+  }
+
+  SECTION("Negative VEX ping-pong: Key==DestXMM alias and live intermediate DestXMM read") {
+    // 1. Key == DestXMM: `vpxor xmm1, xmm0, xmm8; vaesenc xmm0, xmm1, xmm9; vaesenc xmm1, xmm0, xmm1`
+    {
+      std::array<uint8_t, 16> Whiten {};
+      for (int i = 0; i < 16; ++i) {
+        Whiten[i] = static_cast<uint8_t>(Plain[i] ^ RK[0][i]);
+      }
+      const auto R1 = StepEnc(Whiten, RK[1]);
+      const auto R2 = StepEnc(R1, Whiten);
+
+      fextl::vector<uint8_t> C;
+      EmitVpxor(C, false, 1, 0, 8);
+      EmitVaesEnc(C, false, 0, 1, 9);
+      EmitVaesEnc(C, false, 1, 0, 1);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM(0, Plain);
+      Env.SetXMM(8, RK[0]);
+      Env.SetXMM(9, RK[1]);
+      Env.Run();
+      CHECK(Env.GetXMM(0) == R1);
+      CHECK(Env.GetXMM(1) == R2);
+    }
+
+    // 2. Intermediate read of xmm1 (`movdqa xmm7, xmm1`) must prevent dead vpxor elision
+    {
+      std::array<uint8_t, 16> Whiten {};
+      for (int i = 0; i < 16; ++i) {
+        Whiten[i] = static_cast<uint8_t>(Plain[i] ^ RK[0][i]);
+      }
+      const auto R1 = StepEnc(Whiten, RK[1]);
+      const auto R2 = StepEnc(R1, RK[2]);
+
+      fextl::vector<uint8_t> C;
+      EmitVpxor(C, false, 1, 0, 8);
+      EmitVaesEnc(C, false, 0, 1, 9);
+      EmitMovdqa(C, 7, 1);
+      EmitVaesEnc(C, false, 1, 0, 10);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM(0, Plain);
+      Env.SetXMM(8, RK[0]);
+      Env.SetXMM(9, RK[1]);
+      Env.SetXMM(10, RK[2]);
+      Env.Run();
+      CHECK(Env.GetXMM(7) == Whiten);
+      CHECK(Env.GetXMM(0) == R1);
+      CHECK(Env.GetXMM(1) == R2);
+    }
+  }
+
+  SECTION("256-bit VEX ping-pong AES whitening exact low and high lane execution") {
+    std::array<uint8_t, 16> LoW {}, HiW {};
+    for (int i = 0; i < 16; ++i) {
+      LoW[i] = static_cast<uint8_t>(Plain[i] ^ RK[0][i]);
+      HiW[i] = static_cast<uint8_t>(PlainHi[i] ^ RK[3][i]);
+    }
+    const auto LoR1 = StepEnc(LoW, RK[1]);
+    const auto HiR1 = StepEnc(HiW, RK[4]);
+    const auto LoR2 = StepEncLast(LoR1, RK[2]);
+    const auto HiR2 = StepEncLast(HiR1, RK[5]);
+
+    std::array<uint8_t, 32> YPlain {}, YK0 {}, YK1 {}, YK2 {};
+    std::memcpy(YPlain.data(), Plain.data(), 16);
+    std::memcpy(YPlain.data() + 16, PlainHi.data(), 16);
+    std::memcpy(YK0.data(), RK[0].data(), 16);
+    std::memcpy(YK0.data() + 16, RK[3].data(), 16);
+    std::memcpy(YK1.data(), RK[1].data(), 16);
+    std::memcpy(YK1.data() + 16, RK[4].data(), 16);
+    std::memcpy(YK2.data(), RK[2].data(), 16);
+    std::memcpy(YK2.data() + 16, RK[5].data(), 16);
+
+    Env.LoadCode(PingPong256);
+    Env.SetYMM(0, YPlain);
+    Env.SetYMM(8, YK0);
+    Env.SetYMM(9, YK1);
+    Env.SetYMM(10, YK2);
+    Env.Run();
+
+    const auto GotY0 = Env.GetYMM(0);
+    const auto GotY1 = Env.GetYMM(1);
+    CHECK(std::memcmp(GotY0.data(), LoR1.data(), 16) == 0);
+    CHECK(std::memcmp(GotY0.data() + 16, HiR1.data(), 16) == 0);
+    CHECK(std::memcmp(GotY1.data(), LoR2.data(), 16) == 0);
+    CHECK(std::memcmp(GotY1.data() + 16, HiR2.data(), 16) == 0);
+  }
+
+  SECTION("AESIMC(0), AESKEYGENASSIST(0, 0x00/0xFF/0x1B), and EmitAESRound State==PreXor") {
+    // aesimc(0) == 0
+    {
+      fextl::vector<uint8_t> C;
+      EmitPxor(C, 0, 0);
+      EmitAesImc(C, 1, 0);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM(1, Plain);
+      Env.Run();
+      CHECK(Env.GetXMM(1) == Zero16);
+    }
+    // aeskeygenassist(0, Rcon) -> {0x63636363, 0x63636363^Rcon, 0x63636363, 0x63636363^Rcon}
+    for (uint8_t Rcon : {uint8_t {0x00}, uint8_t {0xFF}, uint8_t {0x1B}}) {
+      fextl::vector<uint8_t> C;
+      EmitPxor(C, 0, 0);
+      EmitAesKeyGenAssist(C, 1, 0, Rcon);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.Run();
+      const uint32_t S0 = 0x63636363U;
+      const uint32_t S1 = 0x63636363U ^ Rcon;
+      CHECK(Env.GetXMM32(1) == std::array<uint32_t, 4> {S0, S1, S0, S1});
+    }
+    // State == PreXor in EmitAESRound: `aesenc xmm0, xmm0; aesenc xmm0, xmm1`
+    // Round 1 produces R1 = AESEnc(Plain, Plain), which fuses PreXor=Plain into Round 2 ->
+    // Wait: `aesenc xmm0, xmm0` sets Key=xmm0; next `aesenc xmm0, xmm1` has State=R1 != PreXor.
+    // To hit State == PreXor directly in EmitAESRound: `pxor xmm0, xmm0`? No, `aesenc xmm0, xmm1`
+    // where prior op was `pxor xmm0, xmm0` is already folded in Crypto.cpp; hitting State == PreXor
+    // when State is non-zero: `pxor xmm0, xmm0` bypassed via `movdqa xmm2, xmm0; pxor xmm0, xmm2; aesenc xmm0, xmm1`
+    // (`pxor xmm0, xmm2` produces VXor(xmm0, xmm0) -> State == PreXor!).
+    {
+      const auto ExpZeroEnc = StepEnc(Zero16, RK[1]);
+      fextl::vector<uint8_t> C;
+      EmitMovdqa(C, 2, 0);
+      EmitPxor(C, 0, 2);
+      EmitAesEnc(C, 0, 1);
+      EmitRet(C);
+      Env.LoadCode(C);
+      Env.SetXMM(0, Plain);
+      Env.SetXMM(1, RK[1]);
+      Env.Run();
+      CHECK(Env.GetXMM(0) == ExpZeroEnc);
+    }
+  }
+}
+
+// ============================================================================
+// 10. Round-3 PassManager CFG-edge requirement gating & AVXHighPromotion equivalence
+// ============================================================================
+
+TEST_CASE("PassManager AVXHighPromotion CFG-edge gating preserves self-loop promotion and straight-line output", "[CryptoEncryptionArm64Opt"
+                                                                                                                 "][PassManager][R3]") {
+  // Single-block AVX2 self-loop:
+  //   loop: vpaddd ymm0, ymm0, ymm1 (c5 fd fe c1)
+  //         dec rcx                 (48 ff c9)
+  //         jnz loop                (75 f7)
+  //         ret                     (c3)
+  const fextl::vector<uint8_t> Avx2SelfLoop = {
+    0xC5, 0xFD, 0xFE, 0xC1, 0x48, 0xFF, 0xC9, 0x75, 0xF7, 0xC3,
+  };
+
+  // Straight-line single-block AVX2 (no CFG edge -> PassManager skips AVXHighPromotion):
+  //   vpaddd ymm0, ymm0, ymm1 (c5 fd fe c1)
+  //   vpxor  ymm0, ymm0, ymm2 (c5 fd ef c2)
+  //   ret                     (c3)
+  const fextl::vector<uint8_t> Avx2Straight = {
+    0xC5, 0xFD, 0xFE, 0xC1, 0xC5, 0xFD, 0xEF, 0xC2, 0xC3,
+  };
+
+#ifdef VIXL_DISASSEMBLER
+  {
+    TestEnv Env(true, true);
+    const auto& LoopLines = Env.CompileDisasm(Avx2SelfLoop);
+    INFO(FormatDisasm(LoopLines));
+    // AVXHighPromotion must STILL run on a single-block self-loop (BlockCount == 1, HasCFGEdge == true)
+    // and promote ymm0/ymm1 high halves out of the loop body (at most 1 ldp/ldr + 1 str before ret epilogue).
+    CHECK(CountMnemonicBeforeRet(LoopLines, "ldr") <= 2);
+    CHECK(CountMnemonicBeforeRet(LoopLines, "str") <= 1);
+  }
+#endif
+
+  TestEnv Env(false);
+  SECTION("Straight-line and single-block self-loop AVX2 produce exact 256-bit results") {
+    const std::array<uint64_t, 4> Y0 = {0x0000000200000001ULL, 0x0000000400000003ULL, 0x0000000600000005ULL, 0x0000000800000007ULL};
+    const std::array<uint64_t, 4> Y1 = {0x0000000100000001ULL, 0x0000000100000001ULL, 0x0000000200000002ULL, 0x0000000300000003ULL};
+    const std::array<uint64_t, 4> Y2 = {0x1111111122222222ULL, 0x3333333344444444ULL, 0x5555555566666666ULL, 0x7777777788888888ULL};
+
+    Env.LoadCode(Avx2SelfLoop);
+    Env.SetYMM64(0, Y0);
+    Env.SetYMM64(1, Y1);
+    Env.SetGPR(FEXCore::X86State::REG_RCX, 10);
+    Env.Run();
+    const auto GotLoop = Env.GetYMM64(0);
+    CHECK(GotLoop[0] == 0x0000000C0000000BULL);
+    CHECK(GotLoop[1] == 0x0000000E0000000DULL);
+    CHECK(GotLoop[2] == 0x0000001A00000019ULL);
+    CHECK(GotLoop[3] == 0x0000002600000025ULL);
+
+    Env.LoadCode(Avx2Straight);
+    Env.SetYMM64(0, Y0);
+    Env.SetYMM64(1, Y1);
+    Env.SetYMM64(2, Y2);
+    Env.Run();
+    const auto GotStraight = Env.GetYMM64(0);
+    CHECK(GotStraight[0] == (0x0000000300000002ULL ^ Y2[0]));
+    CHECK(GotStraight[1] == (0x0000000500000004ULL ^ Y2[1]));
+    CHECK(GotStraight[2] == (0x0000000800000007ULL ^ Y2[2]));
+    CHECK(GotStraight[3] == (0x0000000B0000000AULL ^ Y2[3]));
   }
 }

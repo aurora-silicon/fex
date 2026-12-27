@@ -8,6 +8,7 @@ $end_info$
 */
 
 #include "Interface/Context/Context.h"
+#include "Interface/IR/IREmitter.h"
 #include "Interface/IR/PassManager.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
@@ -17,11 +18,67 @@ $end_info$
 #include <FEXCore/Utils/Profiler.h>
 
 namespace FEXCore::IR {
-class IREmitter;
+namespace {
+  bool HasAnyCFGEdge(const IRListView& View) {
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      const auto* BlockOp = BlockHeader->C<IROp_CodeBlock>();
+      if (BlockOp->Last == BlockOp->Begin) {
+        continue;
+      }
+      auto Last = View.at(BlockOp->Last);
+      --Last;
+      auto [TermNode, TermHeader] = Last();
+      const auto TermOp = TermHeader->Op;
+      if (TermOp == OP_JUMP || TermOp == OP_CONDJUMP || TermOp == OP_SWITCHJUMP) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  uint8_t ComputeHeaderFlags(const IROp_IRHeader* Header) {
+    uint8_t Present = Pass::ReqNone;
+    if (Header->BlockCount != 0) {
+      Present |= Pass::ReqNonEmpty;
+      if (Header->BlockCount >= 2) {
+        Present |= Pass::ReqMultiBlock;
+      }
+    }
+    if (Header->HasX87) {
+      Present |= Pass::ReqHasX87;
+    }
+    if (Header->HasPartialRegCandidate) {
+      Present |= Pass::ReqHasPartialRegCandidate;
+    }
+    if (Header->HasAtomicFetch) {
+      Present |= Pass::ReqHasAtomicFetch;
+    }
+    if (Header->HasAVXHigh) {
+      Present |= Pass::ReqHasAVXHigh;
+    }
+    return Present;
+  }
+} // namespace
+
+void PassManager::RebuildSchedules() {
+  FullSchedule.clear();
+  QuickSchedule.clear();
+  FullSchedule.reserve(Passes.size());
+  QuickSchedule.reserve(Passes.size());
+  for (const auto& P : Passes) {
+    const ScheduledPass Entry {P.get(), P->Requirements};
+    FullSchedule.push_back(Entry);
+    if (!P->SkipIfQuick) {
+      QuickSchedule.push_back(Entry);
+    }
+  }
+  ScheduleBuilt = true;
+}
 
 void PassManager::Finalize() {
   if (!PassManagerDumpIR()) {
-    // Not configured to dump any IR, just return.
+    // Not configured to dump any IR, just build the flat execution schedules.
+    RebuildSchedules();
     return;
   }
 
@@ -65,6 +122,8 @@ void PassManager::Finalize() {
       InsertAt(Passes.end(), Debug::CreateIRDumper());
     }
   }
+
+  RebuildSchedules();
 }
 
 void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
@@ -73,23 +132,40 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
   // We only specifically disable optimization passes if desired, as IR output should
   // still be well-formed regardless of the modifications made to it.
   if (!DisablePasses()) {
-    InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
+    InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit))->Requirements =
+      Pass::ReqHasX87;
     if (ctx->Config.x87ReducedPrecision) {
       // After the x87 stack pass, which creates the rounding for FRNDINT. Before the elimination of dead code, because a rounding mode
       // that nothing needs stays behind unused.
-      InsertPass(CreateX87RoundingModeEliminationPass());
+      InsertPass(CreateX87RoundingModeEliminationPass())->Requirements = Pass::ReqHasX87;
     }
-    InsertPass(CreateLoopUnrollPass(ctx->HostFeatures.SupportsAPFLG))->SkipIfQuick = true;
-    InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HostFeatures.SupportsCSSC,
-                                                      ctx->HostFeatures.SupportsSHA3, ctx->HostFeatures.SupportsAFP,
-                                                      ctx->HostFeatures.SupportsSVE256()));
-    InsertPass(CreateLocalMemoryForwardingPass(ctx->HostFeatures.SupportsSVE256(), ctx->HostFeatures.SupportsAFP))->SkipIfQuick = true;
-    InsertPass(CreatePartialRegisterBfiEliminationPass())->SkipIfQuick = true;
+    auto* LoopUnroll = InsertPass(CreateLoopUnrollPass(ctx->HostFeatures.SupportsAPFLG));
+    LoopUnroll->SkipIfQuick = true;
+    LoopUnroll->Requirements = Pass::ReqMultiBlock;
+
+    InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HostFeatures.SupportsCSSC, ctx->HostFeatures.SupportsSHA3,
+                                                      ctx->HostFeatures.SupportsAFP, ctx->HostFeatures.SupportsSVE256()))
+      ->Requirements = Pass::ReqNonEmpty;
+
+    auto* LocalMemFwd = InsertPass(CreateLocalMemoryForwardingPass(ctx->HostFeatures.SupportsSVE256(), ctx->HostFeatures.SupportsAFP));
+    LocalMemFwd->SkipIfQuick = true;
+    LocalMemFwd->Requirements = Pass::ReqNonEmpty;
+
+    auto* PartialRegBfi = InsertPass(CreatePartialRegisterBfiEliminationPass());
+    PartialRegBfi->SkipIfQuick = true;
+    PartialRegBfi->Requirements = Pass::ReqNonEmpty
+#if !defined(ASSERTIONS_ENABLED) || !ASSERTIONS_ENABLED
+                                  | Pass::ReqHasPartialRegCandidate
+#endif
+      ;
+
     if (ctx->HostFeatures.SupportsAtomics) {
-      InsertPass(CreateAtomicConstantFoldPass())->SkipIfQuick = true;
+      auto* AtomicConstFold = InsertPass(CreateAtomicConstantFoldPass());
+      AtomicConstFold->SkipIfQuick = true;
+      AtomicConstFold->Requirements = Pass::ReqHasAtomicFetch;
     }
     if (ctx->HostFeatures.SupportsAVX() && !ctx->HostFeatures.SupportsSVE256()) {
-      InsertPass(CreateAVXHighPromotionPass(ctx->Config.Is64BitMode));
+      InsertPass(CreateAVXHighPromotionPass(ctx->Config.Is64BitMode))->Requirements = Pass::ReqNonEmpty | Pass::ReqHasAVXHigh | Pass::ReqHasCFGEdge;
     }
     InsertPass(CreateConstPropAndDeadStorePass(ctx->HostFeatures.SupportsAPFLG))->SkipIfQuick = true;
   }
@@ -110,6 +186,7 @@ Pass* PassManager::InsertPass(fextl::unique_ptr<Pass> Pass, const fextl::string&
 }
 
 PassManager::PassArrayType::iterator PassManager::InsertAt(PassArrayType::iterator pos, fextl::unique_ptr<Pass> Pass) {
+  ScheduleBuilt = false;
   Pass->RegisterPassManager(this);
   return Passes.insert(pos, std::move(Pass));
 }
@@ -126,17 +203,47 @@ void PassManager::Run(IREmitter* IREmit, bool Quick, const LoopInvariantReadOnly
   FEXCORE_PROFILE_SCOPED("PassManager::Run");
   this->Quick = Quick;
 
-  if (RAPass) {
+  if (RAPass && ReadOnlyQuery) {
     RAPass->SetReadOnlyMemoryQuery(ReadOnlyQuery);
   }
 
-  for (const auto& Pass : Passes) {
-    if (!Quick || !Pass->SkipIfQuick) {
-      Pass->Run(IREmit);
+  auto View = IREmit->ViewIR();
+  uint8_t Present = ComputeHeaderFlags(View.GetHeader());
+  bool HeaderStale = false;
+
+  auto RunEntry = [&](Pass* P, uint8_t Req) {
+    if (Req != Pass::ReqNone) {
+      if (HeaderStale) {
+        View = IREmit->ViewIR();
+        Present = ComputeHeaderFlags(View.GetHeader());
+        HeaderStale = false;
+      }
+      const uint8_t HeaderReq = Req & static_cast<uint8_t>(~Pass::ReqHasCFGEdge);
+      if ((Present & HeaderReq) != HeaderReq) {
+        return;
+      }
+      if ((Req & Pass::ReqHasCFGEdge) && !HasAnyCFGEdge(View)) {
+        return;
+      }
+    }
+    P->Run(IREmit);
+    HeaderStale = true;
+  };
+
+  if (ScheduleBuilt) [[likely]] {
+    const auto& Schedule = Quick ? QuickSchedule : FullSchedule;
+    for (const auto& Entry : Schedule) {
+      RunEntry(Entry.Ptr, Entry.Requirements);
+    }
+  } else {
+    for (const auto& Pass : Passes) {
+      if (!Quick || !Pass->SkipIfQuick) {
+        RunEntry(Pass.get(), Pass->Requirements);
+      }
     }
   }
 
-  if (RAPass) {
+  if (RAPass && ReadOnlyQuery) {
     RAPass->SetReadOnlyMemoryQuery(nullptr);
   }
 

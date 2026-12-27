@@ -21,6 +21,15 @@ static void EmitAESRound(Arm64Emitter& Emit, ARMEmitter::VRegister Dst, ARMEmitt
                          std::optional<ARMEmitter::VRegister> Key) {
   // Keep the trailing key intact if it aliases the destination.
   const auto Tmp = Key && Dst == *Key ? VTMP1 : Dst;
+  if (State == PreXor) {
+    // Equal inputs cancel in AESE/AESD: SubBytes(0) is uniform (0x63 enc / 0x52 dec),
+    // so ShiftRows and MixColumns (and their inverses) leave all bytes unchanged.
+    Emit.movi(ARMEmitter::SubRegSize::i8Bit, Tmp.Q(), Decrypt ? 0x52 : 0x63);
+    if (Key) {
+      Emit.eor(Dst.Q(), Tmp.Q(), Key->Q());
+    }
+    return;
+  }
   // Either XOR input can be the destructive operand of AESE/AESD.
   const auto Other = Tmp == PreXor ? State : PreXor;
   if (Tmp != State && Tmp != PreXor) {
@@ -77,7 +86,10 @@ DEF_OP(VAESKeyGenAssist) {
   const auto Swizzle = GetVReg(Op->KeyGenTBLSwizzle);
   const auto ZeroReg = GetVReg(Op->ZeroReg);
 
-  if (Dst == Swizzle) {
+  if (Src == ZeroReg) {
+    // Equal inputs cancel in AESE: SubBytes(0) is uniform 0x63, so the TBL swizzle is an identity.
+    movi(ARMEmitter::SubRegSize::i8Bit, Dst.Q(), 0x63);
+  } else if (Dst == Swizzle) {
     mov(VTMP1.Q(), Src.Q());
     aese(VTMP1, ZeroReg.Q());
     tbl(Dst.Q(), VTMP1.Q(), Swizzle.Q());
