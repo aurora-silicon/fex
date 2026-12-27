@@ -28,6 +28,7 @@ set(TESTS
   CompactedEFLAGS
   CompatTool
   ConversionRoundingOpt
+  CoreCodeCacheOpt
   CryptoEncryptionArm64Opt
   DivColdStub
   ELFLoadLayout
@@ -215,6 +216,7 @@ target_include_directories(ColdBranchStubs PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/
 target_include_directories(CompactedEFLAGS PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CompatTool PRIVATE "${CMAKE_SOURCE_DIR}/Source/Steam/")
 target_include_directories(ConversionRoundingOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(CoreCodeCacheOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(CryptoEncryptionArm64Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(DiskCache PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(DivColdStub PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
