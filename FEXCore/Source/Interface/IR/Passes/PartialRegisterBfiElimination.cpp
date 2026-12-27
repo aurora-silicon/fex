@@ -230,7 +230,155 @@ constexpr bool IsNonBarrierOp(IROps Op) {
   case OP_EXTR:
   case OP_PDEP:
   case OP_PEXT:
+  case OP_CRC32:
+  case OP_VCASTFROMGPR:
+  case OP_VINSGPR:
+  case OP_VDUPFROMGPR:
+  case OP_VLOADTWOGPRS:
+  case OP_VEXTRACTTOGPR:
+  case OP_FLOAT_FROMGPR_S:
+  case OP_FLOAT_TOGPR_ZS:
+  case OP_VSTOFGPRINSERT:
+  case OP_VECTORIMM:
+  case OP_LOADNAMEDVECTORCONSTANT:
+  case OP_LOADNAMEDVECTORINDEXEDCONSTANT:
+  case OP_PCLMUL:
+  case OP_VAESIMC:
+  case OP_VAESENC:
+  case OP_VAESENCLAST:
+  case OP_VAESDEC:
+  case OP_VAESDECLAST:
+  case OP_VAESKEYGENASSIST:
+  case OP_VSHA1H:
+  case OP_VSHA1C:
+  case OP_VSHA1M:
+  case OP_VSHA1P:
+  case OP_VSHA1SU0:
+  case OP_VSHA1SU1:
+  case OP_VSHA256H:
+  case OP_VSHA256H2:
+  case OP_VSHA256U0:
+  case OP_VSHA256U1:
+  case OP_VMOV:
+  case OP_VNEG:
+  case OP_VABS:
+  case OP_VADD:
+  case OP_VSUB:
+  case OP_VMUL:
+  case OP_VMLA:
+  case OP_VMLS:
+  case OP_VADDP:
+  case OP_VAND:
+  case OP_VOR:
+  case OP_VXOR:
+  case OP_VANDN:
+  case OP_VORN:
+  case OP_VNOT:
+  case OP_VANDIMM:
+  case OP_VEOR3:
+  case OP_VBCAX:
+  case OP_VBSL:
+  case OP_VBLENDMASK:
+  case OP_VUMIN:
+  case OP_VUMAX:
+  case OP_VSMIN:
+  case OP_VSMAX:
+  case OP_VUQADD:
+  case OP_VUQSUB:
+  case OP_VSQADD:
+  case OP_VSQSUB:
+  case OP_VCMPEQ:
+  case OP_VCMPEQZ:
+  case OP_VCMPGT:
+  case OP_VCMPGTZ:
+  case OP_VCMPLTZ:
+  case OP_VUCMPGT:
+  case OP_VCMPTST:
+  case OP_VZIP:
+  case OP_VZIP2:
+  case OP_VUNZIP:
+  case OP_VUNZIP2:
+  case OP_VTRN:
+  case OP_VTRN2:
+  case OP_VEXTR:
+  case OP_VREV32:
+  case OP_VREV64:
+  case OP_VDUPELEMENT:
+  case OP_VINSELEMENT:
+  case OP_VTBL1:
+  case OP_VTBL2:
+  case OP_VTBX1:
+  case OP_VSHLI:
+  case OP_VUSHRI:
+  case OP_VSSHRI:
+  case OP_VUSHRNI:
+  case OP_VUSHRNI2:
+  case OP_VSXTL:
+  case OP_VSXTL2:
+  case OP_VUXTL:
+  case OP_VUXTL2:
+  case OP_VSSHLL:
+  case OP_VSSHLL2:
+  case OP_VFADD:
+  case OP_VFSUB:
+  case OP_VFMUL:
+  case OP_VFDIV:
+  case OP_VFMLA:
+  case OP_VFMLS:
+  case OP_VFNMLA:
+  case OP_VFNMLS:
+  case OP_VFABS:
+  case OP_VFNEG:
+  case OP_VFSQRT:
+  case OP_VFMIN:
+  case OP_VFMAX:
   case OP_APFLGFROMCOMPARE: return true;
+  default: return false;
+  }
+}
+
+// Strict positive whitelist of ops guaranteed never to modify guest SRA GPRs when execution
+// continues past them (used ONLY for forward RegKnownZero tracking; faulting ops remain
+// TRAIT_BARRIER for backward DemandedReg and ActiveStore dead-store elimination).
+constexpr bool IsSRAPreservingForKnownZero(IROps Op) {
+  if (IsNonBarrierOp(Op)) {
+    return true;
+  }
+  switch (Op) {
+  case OP_LOADMEM:
+  case OP_LOADMEMTSO:
+  case OP_LOADMEMSIGNED:
+  case OP_LOADMEMPAIR:
+  case OP_STOREMEM:
+  case OP_STOREMEMTSO:
+  case OP_STOREMEMPAIR:
+  case OP_VBROADCASTFROMMEM:
+  case OP_VLOADVECTOREXTEND:
+  case OP_VLOADNONTEMPORAL:
+  case OP_VSTORENONTEMPORAL:
+  case OP_VSTORENONTEMPORALPAIR:
+  case OP_LOADCONTEXT:
+  case OP_LOADCONTEXTPAIR:
+  case OP_STORECONTEXT:
+  case OP_STORECONTEXTPAIR:
+  case OP_PREFETCH:
+  case OP_FENCE:
+  case OP_CAS:
+  case OP_CASPAIR:
+  case OP_ATOMICSWAP:
+  case OP_ATOMICFETCHADD:
+  case OP_ATOMICFETCHSUB:
+  case OP_ATOMICFETCHAND:
+  case OP_ATOMICFETCHCLR:
+  case OP_ATOMICFETCHOR:
+  case OP_ATOMICFETCHXOR:
+  case OP_ATOMICFETCHNEG:
+  case OP_SETROUNDINGMODE:
+  case OP_PUSHROUNDINGMODE:
+  case OP_POPROUNDINGMODE:
+  case OP_JUMP:
+  case OP_CONDJUMP:
+  case OP_SWITCHJUMP: return true;
   default: return false;
   }
 }
@@ -260,6 +408,8 @@ enum OpTrait : uint16_t {
   TRAIT_SKIP = 1U << 12,
   // Zero-arg barrier, non-pure, non-pattern, non-SRA op (only resets Overwritten in FindWork).
   TRAIT_BARRIER_ONLY = 1U << 13,
+  // May clobber SRA GPRs for forward KnownZero tracking (inverse of IsSRAPreservingForKnownZero).
+  TRAIT_KZ_CLOBBER = 1U << 14,
 };
 
 constexpr auto OpTraits = [] {
@@ -271,6 +421,9 @@ constexpr auto OpTraits = [] {
     uint16_t T = static_cast<uint16_t>(IR::IRRAArgs[Op] << TRAIT_ARGS_SHIFT);
     if (!IsNonBarrierOp(IROps(Op))) {
       T |= TRAIT_BARRIER;
+    }
+    if (!IsSRAPreservingForKnownZero(IROps(Op))) {
+      T |= TRAIT_KZ_CLOBBER;
     }
     if (IR::HasSideEffects_[Op] || IR::KeepUnused_[Op]) {
       T |= TRAIT_SIDE_EFFECTS;
@@ -328,6 +481,10 @@ constexpr auto OpTraits = [] {
                   OP_UMULSUBL,
                   OP_VCASTFROMGPR,
                   OP_VINSGPR,
+                  OP_VDUPFROMGPR,
+                  OP_CRC32,
+                  OP_FLOAT_FROMGPR_S,
+                  OP_VSTOFGPRINSERT,
                   OP_STOREPF,
                   OP_STOREAF,
                   OP_CONDJUMP,
@@ -341,13 +498,42 @@ constexpr auto OpTraits = [] {
                   OP_SUBNZCV,
                   OP_SUBSHIFTNZCV,
                   OP_SUBEXTNZCV,
+                  OP_ADCNZCV,
+                  OP_SBBNZCV,
+                  OP_CONDADDNZCV,
+                  OP_CONDSUBNZCV,
+                  OP_CMPPAIRZ,
                   OP_TESTNZ,
                   OP_TESTZ,
                   OP_SETSMALLNZV,
                   OP_ADDWITHFLAGS,
                   OP_SUBWITHFLAGS,
+                  OP_ADCWITHFLAGS,
+                  OP_SBBWITHFLAGS,
+                  OP_ADCZEROWITHFLAGS,
                   OP_ANDWITHFLAGS,
                   OP_ANDNWITHFLAGS,
+                  OP_POPCOUNT,
+                  OP_COUNTLEADINGZEROES,
+                  OP_FINDTRAILINGZEROES,
+                  OP_FINDLSB,
+                  OP_FINDMSB,
+                  OP_REV,
+                  OP_RBIT,
+                  OP_ABS,
+                  OP_SMIN,
+                  OP_SMAX,
+                  OP_UMIN,
+                  OP_UMAX,
+                  OP_MULH,
+                  OP_UMULH,
+                  OP_PDEP,
+                  OP_PEXT,
+                  OP_ORNROR,
+                  OP_MASKGENERATEFROMBITWIDTH,
+                  OP_LOADMEM,
+                  OP_LOADMEMTSO,
+                  OP_LOADMEMSIGNED,
                   OP_STOREMEM,
                   OP_STOREMEMTSO}) {
     Ret[Op] |= TRAIT_DEMAND;
@@ -476,6 +662,12 @@ bool IsValidBfxil(const IROp_Header* Op) {
   const auto* Bfx = Op->C<IROp_Bfxil>();
   const unsigned SizeBits = IR::OpSizeAsBits(Op->Size);
   return Bfx->Width > 0 && static_cast<unsigned>(Bfx->lsb) + Bfx->Width <= SizeBits;
+}
+
+uint64_t BfxilModifiedMask(const IROp_Header* Op) {
+  const auto* Bfx = Op->C<IROp_Bfxil>();
+  // A 32-bit Bfxil also zeroes bits [63:32] relative to Dest on ARM64.
+  return FieldMask(Bfx->Width, 0) | ~SizeMask(Op->Size);
 }
 
 // Compute a sound bitmask of bits provably 0 in the 64-bit host GPR output of Op.
@@ -732,39 +924,203 @@ uint64_t ComputeKnownZero(const IRListView& CurrentIR, const IROp_Header* Op, Ge
 
   case OP_PARITY: return Op->C<IROp_Parity>()->Mask ? ~1ULL : ~0xFFFFFFFFULL;
 
+  case OP_CRC32: return ~0xFFFFFFFFULL;
+
+  case OP_ANDSHIFT:
+  case OP_XORSHIFT: {
+    const OpSize EmitSize = (Op->Size == OpSize::i64Bit) ? OpSize::i64Bit : OpSize::i32Bit;
+    const uint64_t EmitMask = SizeMask(EmitSize);
+    const unsigned EmitBits = IR::OpSizeAsBits(EmitSize);
+    ShiftType Shift {};
+    uint8_t ShiftAmount {};
+    GetShiftOpInfo(Op, Shift, ShiftAmount);
+    uint64_t ShiftedKZ = 0ULL;
+    if (ShiftAmount < EmitBits) {
+      const uint64_t Src2KZ = GetArgKZ(Op->Args[1]);
+      if (Shift == ShiftType::LSL) {
+        ShiftedKZ = (Src2KZ << ShiftAmount) | FieldMask(ShiftAmount, 0);
+      } else if (Shift == ShiftType::LSR) {
+        const uint64_t HighZeros = (ShiftAmount == 0) ? ~EmitMask : ~FieldMask(static_cast<uint8_t>(EmitBits - ShiftAmount), 0);
+        ShiftedKZ = HighZeros | ((Src2KZ & EmitMask) >> ShiftAmount);
+      } else if (Shift == ShiftType::ROR) {
+        ShiftedKZ = (EmitBits == 64) ? std::rotr(Src2KZ, static_cast<int>(ShiftAmount)) :
+                                       static_cast<uint64_t>(std::rotr(static_cast<uint32_t>(Src2KZ), static_cast<int>(ShiftAmount)));
+      }
+    }
+    const uint64_t Src1KZ = GetArgKZ(Op->Args[0]);
+    return (~EmitMask) | ((Op->Op == OP_ANDSHIFT) ? (Src1KZ | ShiftedKZ) : (Src1KZ & ShiftedKZ));
+  }
+
+  case OP_ADDSHIFT: {
+    const OpSize EmitSize = (Op->Size == OpSize::i64Bit) ? OpSize::i64Bit : OpSize::i32Bit;
+    const uint64_t EmitMask = SizeMask(EmitSize);
+    const unsigned EmitBits = IR::OpSizeAsBits(EmitSize);
+    ShiftType Shift {};
+    uint8_t ShiftAmount {};
+    GetShiftOpInfo(Op, Shift, ShiftAmount);
+    if (Shift == ShiftType::LSL && ShiftAmount < EmitBits) {
+      const uint64_t Src2KZ = (GetArgKZ(Op->Args[1]) << ShiftAmount) | FieldMask(ShiftAmount, 0);
+      const uint64_t MaxA = ~(GetArgKZ(Op->Args[0]) | ~EmitMask);
+      const uint64_t MaxB = ~(Src2KZ | ~EmitMask);
+      uint64_t KZ = ~EmitMask;
+      if (MaxA <= EmitMask - MaxB) {
+        KZ |= ~LowBitsClosure(MaxA + MaxB);
+      }
+      const uint64_t OrMax = MaxA | MaxB;
+      if (OrMax == 0ULL) {
+        return ~0ULL;
+      }
+      KZ |= FieldMask(static_cast<uint8_t>(std::countr_zero(OrMax)), 0);
+      return KZ;
+    }
+    return ~EmitMask;
+  }
+
+  case OP_MUL:
+  case OP_UMUL: {
+    const uint64_t EmitMask = (Op->Size == OpSize::i64Bit) ? ~0ULL : 0xFFFFFFFFULL;
+    const uint64_t MaxA = ~(GetArgKZ(Op->Args[0]) | ~EmitMask);
+    const uint64_t MaxB = ~(GetArgKZ(Op->Args[1]) | ~EmitMask);
+    if (MaxA == 0ULL || MaxB == 0ULL) {
+      return ~0ULL;
+    }
+    uint64_t KZ = ~EmitMask;
+    const unsigned Trail = static_cast<unsigned>(std::countr_zero(MaxA)) + static_cast<unsigned>(std::countr_zero(MaxB));
+    if (Trail > 0) {
+      KZ |= FieldMask(static_cast<uint8_t>(std::min(Trail, 64U)), 0);
+    }
+    if (MaxA <= EmitMask / MaxB) {
+      KZ |= ~LowBitsClosure(MaxA * MaxB);
+    }
+    return KZ;
+  }
+
+  case OP_UMULL: {
+    const uint64_t MaxA = ~(GetArgKZ(Op->Args[0]) | ~0xFFFFFFFFULL);
+    const uint64_t MaxB = ~(GetArgKZ(Op->Args[1]) | ~0xFFFFFFFFULL);
+    if (MaxA == 0ULL || MaxB == 0ULL) {
+      return ~0ULL;
+    }
+    uint64_t KZ = ~LowBitsClosure(MaxA * MaxB);
+    const unsigned Trail = static_cast<unsigned>(std::countr_zero(MaxA)) + static_cast<unsigned>(std::countr_zero(MaxB));
+    if (Trail > 0) {
+      KZ |= FieldMask(static_cast<uint8_t>(std::min(Trail, 64U)), 0);
+    }
+    return KZ;
+  }
+
+  case OP_ROR: {
+    const auto* Ror = Op->C<IROp_Ror>();
+    const OpSize EmitSize = (Op->Size == OpSize::i64Bit) ? OpSize::i64Bit : OpSize::i32Bit;
+    const uint64_t EmitMask = SizeMask(EmitSize);
+    const unsigned EmitBits = IR::OpSizeAsBits(EmitSize);
+    uint64_t ShiftAmt = 0;
+    if (TryGetInlineConst(CurrentIR, Ror->Src2, ShiftAmt)) {
+      const unsigned Rot = static_cast<unsigned>(ShiftAmt & (EmitBits - 1U));
+      const uint64_t SrcKZ = GetArgKZ(Ror->Src1);
+      if (EmitBits == 64) {
+        return std::rotr(SrcKZ, static_cast<int>(Rot));
+      }
+      return (~0xFFFFFFFFULL) | static_cast<uint64_t>(std::rotr(static_cast<uint32_t>(SrcKZ), static_cast<int>(Rot)));
+    }
+    return ~EmitMask;
+  }
+
+  case OP_EXTR: {
+    const auto* Extr = Op->C<IROp_Extr>();
+    const OpSize EmitSize = (Op->Size == OpSize::i64Bit) ? OpSize::i64Bit : OpSize::i32Bit;
+    const uint64_t EmitMask = SizeMask(EmitSize);
+    const unsigned EmitBits = IR::OpSizeAsBits(EmitSize);
+    if (Extr->LSB < EmitBits) {
+      const uint64_t LoKZ = (GetArgKZ(Extr->Lower) & EmitMask) >> Extr->LSB;
+      const uint64_t HiKZ = (Extr->LSB == 0) ? 0ULL : ((GetArgKZ(Extr->Upper) << (EmitBits - Extr->LSB)) & EmitMask);
+      return (~EmitMask) | LoKZ | HiKZ;
+    }
+    return ~EmitMask;
+  }
+
+  case OP_REV: {
+    const uint64_t SrcKZ = GetArgKZ(Op->Args[0]);
+    switch (Op->Size) {
+    case OpSize::i16Bit: {
+      const uint32_t W = static_cast<uint32_t>(SrcKZ);
+      return (~0xFFFFFFFFULL) | static_cast<uint64_t>(((W & 0x00FF00FFU) << 8) | ((W & 0xFF00FF00U) >> 8));
+    }
+    case OpSize::i32Bit: {
+      const uint32_t W = static_cast<uint32_t>(SrcKZ);
+      return (~0xFFFFFFFFULL) |
+             static_cast<uint64_t>(((W & 0x000000FFU) << 24) | ((W & 0x0000FF00U) << 8) | ((W & 0x00FF0000U) >> 8) | ((W & 0xFF000000U) >> 24));
+    }
+    case OpSize::i64Bit: {
+      const uint32_t Lo = static_cast<uint32_t>(SrcKZ);
+      const uint32_t Hi = static_cast<uint32_t>(SrcKZ >> 32);
+      const uint32_t SLo = ((Lo & 0x000000FFU) << 24) | ((Lo & 0x0000FF00U) << 8) | ((Lo & 0x00FF0000U) >> 8) | ((Lo & 0xFF000000U) >> 24);
+      const uint32_t SHi = ((Hi & 0x000000FFU) << 24) | ((Hi & 0x0000FF00U) << 8) | ((Hi & 0x00FF0000U) >> 8) | ((Hi & 0xFF000000U) >> 24);
+      return (static_cast<uint64_t>(SLo) << 32) | static_cast<uint64_t>(SHi);
+    }
+    default: return 0ULL;
+    }
+  }
+
+  case OP_UMIN: {
+    const uint64_t EmitMask = (Op->Size == OpSize::i64Bit) ? ~0ULL : 0xFFFFFFFFULL;
+    const uint64_t MaxA = ~(GetArgKZ(Op->Args[0]) | ~EmitMask);
+    const uint64_t MaxB = ~(GetArgKZ(Op->Args[1]) | ~EmitMask);
+    return (~EmitMask) | ~LowBitsClosure(std::min(MaxA, MaxB));
+  }
+
+  case OP_UMAX: {
+    const uint64_t EmitMask = (Op->Size == OpSize::i64Bit) ? ~0ULL : 0xFFFFFFFFULL;
+    const uint64_t MaxA = ~(GetArgKZ(Op->Args[0]) | ~EmitMask);
+    const uint64_t MaxB = ~(GetArgKZ(Op->Args[1]) | ~EmitMask);
+    return (~EmitMask) | ~LowBitsClosure(std::max(MaxA, MaxB));
+  }
+
+  case OP_PDEP: {
+    const uint64_t EmitMask = (Op->Size == OpSize::i64Bit) ? ~0ULL : 0xFFFFFFFFULL;
+    uint64_t Mask = 0;
+    if (TryGetInlineConst(CurrentIR, Op->Args[1], Mask)) {
+      return (~EmitMask) | ~(Mask & EmitMask);
+    }
+    return ~EmitMask;
+  }
+
+  case OP_PEXT: {
+    const uint64_t EmitMask = (Op->Size == OpSize::i64Bit) ? ~0ULL : 0xFFFFFFFFULL;
+    uint64_t Mask = 0;
+    if (TryGetInlineConst(CurrentIR, Op->Args[1], Mask)) {
+      const unsigned Pop = static_cast<unsigned>(std::popcount(Mask & EmitMask));
+      return (~EmitMask) | ((Pop >= 64) ? 0ULL : ~FieldMask(static_cast<uint8_t>(Pop), 0));
+    }
+    return ~EmitMask;
+  }
+
   case OP_SUB:
   case OP_SUBWITHFLAGS:
+    if (!Op->Args[0].IsInvalid() && Op->Args[0] == Op->Args[1]) {
+      return ~0ULL;
+    }
+    return (Op->Size != OpSize::i64Bit) ? ~0xFFFFFFFFULL : 0ULL;
+
   case OP_ADC:
   case OP_ADCWITHFLAGS:
   case OP_ADCZERO:
   case OP_ADCZEROWITHFLAGS:
   case OP_SBB:
   case OP_SBBWITHFLAGS:
-  case OP_ADDSHIFT:
   case OP_SUBSHIFT:
-  case OP_ANDSHIFT:
-  case OP_XORSHIFT:
   case OP_XORNSHIFT:
   case OP_ORNROR:
-  case OP_ROR:
   case OP_NEG:
   case OP_NOT:
-  case OP_MUL:
-  case OP_UMUL:
   case OP_MULADD:
   case OP_MULSUB:
   case OP_MULH:
   case OP_UMULH:
-  case OP_EXTR:
-  case OP_REV:
   case OP_RBIT:
   case OP_SMIN:
   case OP_SMAX:
-  case OP_UMIN:
-  case OP_UMAX:
   case OP_ABS:
-  case OP_PDEP:
-  case OP_PEXT:
   case OP_FLOAT_TOGPR_ZS: return (Op->Size != OpSize::i64Bit) ? ~0xFFFFFFFFULL : 0ULL;
 
   default: return 0ULL;
@@ -807,39 +1163,32 @@ uint64_t UpperBoundKnownZero(const IRListView& CurrentIR, OrderedNodeWrapper Wra
   case OP_FINDMSB:
   case OP_FINDLSB: return (Op->Size == OpSize::i64Bit) ? ~0x7FULL : ~0x3FULL;
   case OP_PARITY: return Op->C<IROp_Parity>()->Mask ? ~1ULL : ~0xFFFFFFFFULL;
+  case OP_CRC32: return ~0xFFFFFFFFULL;
   case OP_SUB:
   case OP_SUBWITHFLAGS:
+    if (!Op->Args[0].IsInvalid() && Op->Args[0] == Op->Args[1]) {
+      return ~0ULL;
+    }
+    return (Op->Size != OpSize::i64Bit) ? ~0xFFFFFFFFULL : 0ULL;
   case OP_ADC:
   case OP_ADCWITHFLAGS:
   case OP_ADCZERO:
   case OP_ADCZEROWITHFLAGS:
   case OP_SBB:
   case OP_SBBWITHFLAGS:
-  case OP_ADDSHIFT:
   case OP_SUBSHIFT:
-  case OP_ANDSHIFT:
-  case OP_XORSHIFT:
   case OP_XORNSHIFT:
   case OP_ORNROR:
-  case OP_ROR:
   case OP_NEG:
   case OP_NOT:
-  case OP_MUL:
-  case OP_UMUL:
   case OP_MULADD:
   case OP_MULSUB:
   case OP_MULH:
   case OP_UMULH:
-  case OP_EXTR:
-  case OP_REV:
   case OP_RBIT:
   case OP_SMIN:
   case OP_SMAX:
-  case OP_UMIN:
-  case OP_UMAX:
   case OP_ABS:
-  case OP_PDEP:
-  case OP_PEXT:
   case OP_FLOAT_TOGPR_ZS: return (Op->Size != OpSize::i64Bit) ? ~0xFFFFFFFFULL : 0ULL;
   case OP_LOADREGISTER: {
     uint32_t Reg = 0;
@@ -867,6 +1216,19 @@ uint64_t UpperBoundKnownZero(const IRListView& CurrentIR, OrderedNodeWrapper Wra
   case OP_ASHR:
   case OP_ADD:
   case OP_ADDWITHFLAGS:
+  case OP_ADDSHIFT:
+  case OP_ANDSHIFT:
+  case OP_XORSHIFT:
+  case OP_MUL:
+  case OP_UMUL:
+  case OP_UMULL:
+  case OP_ROR:
+  case OP_EXTR:
+  case OP_REV:
+  case OP_UMIN:
+  case OP_UMAX:
+  case OP_PDEP:
+  case OP_PEXT:
   case OP_SELECT:
   case OP_NZCVSELECT:
   case OP_NZCVSELECTINCREMENT: return ~0ULL;
@@ -1203,10 +1565,104 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
     return LowBitsClosure(OutMask & EmitMask);
 
   case OP_VCASTFROMGPR:
-    return (ArgIdx == 0) ? SizeMask(Op->ElementSize) : ~0ULL;
+  case OP_VDUPFROMGPR: return (ArgIdx == 0) ? SizeMask(Op->ElementSize) : ~0ULL;
 
   case OP_VINSGPR:
     return (ArgIdx == IROp_VInsGPR::Src_Index) ? SizeMask(Op->ElementSize) : ~0ULL;
+
+  case OP_CRC32: {
+    const auto* Crc = Op->C<IROp_CRC32>();
+    if (ArgIdx == IROp_CRC32::Src1_Index) {
+      return 0xFFFFFFFFULL;
+    }
+    if (ArgIdx == IROp_CRC32::Src2_Index) {
+      return SizeMask(Crc->SrcSize);
+    }
+    return ~0ULL;
+  }
+
+  case OP_FLOAT_FROMGPR_S: return (ArgIdx == 0) ? SizeMask(Op->C<IROp_Float_FromGPR_S>()->SrcElementSize) : ~0ULL;
+
+  case OP_VSTOFGPRINSERT:
+    return (ArgIdx == IROp_VSToFGPRInsert::Src_Index) ? SizeMask(Op->C<IROp_VSToFGPRInsert>()->SrcElementSize) : ~0ULL;
+
+  case OP_ORNROR: {
+    const auto* Orn = Op->C<IROp_Ornror>();
+    const uint64_t MaskedOut = OutMask & EmitMask;
+    if (ArgIdx == 0) {
+      return MaskedOut;
+    }
+    if (ArgIdx == 1) {
+      const unsigned EmitBits = IR::OpSizeAsBits(EmitOpSize);
+      const unsigned Rot = static_cast<unsigned>(Orn->BitShift & (EmitBits - 1U));
+      if (EmitBits == 64) {
+        return std::rotl(MaskedOut, static_cast<int>(Rot));
+      }
+      return static_cast<uint64_t>(std::rotl(static_cast<uint32_t>(MaskedOut), static_cast<int>(Rot)));
+    }
+    return ~0ULL;
+  }
+
+  case OP_MASKGENERATEFROMBITWIDTH: return (ArgIdx == 0) ? 0x3FULL : ~0ULL;
+
+  case OP_POPCOUNT:
+  case OP_COUNTLEADINGZEROES:
+  case OP_FINDTRAILINGZEROES:
+  case OP_FINDMSB: return (ArgIdx == 0) ? SizeMask(Op->Size) : ~0ULL;
+
+  case OP_FINDLSB:
+  case OP_RBIT:
+  case OP_ABS: return (ArgIdx == 0) ? EmitMask : ~0ULL;
+
+  case OP_REV: {
+    if (ArgIdx != 0) {
+      return ~0ULL;
+    }
+    if (Op->Size == OpSize::i16Bit) {
+      const uint32_t W = static_cast<uint32_t>(OutMask);
+      return static_cast<uint64_t>(((W & 0x00FF00FFU) << 8) | ((W & 0xFF00FF00U) >> 8));
+    }
+    if (Op->Size == OpSize::i32Bit) {
+      const uint32_t W = static_cast<uint32_t>(OutMask);
+      return static_cast<uint64_t>(((W & 0x000000FFU) << 24) | ((W & 0x0000FF00U) << 8) | ((W & 0x00FF0000U) >> 8) | ((W & 0xFF000000U) >> 24));
+    }
+    if (Op->Size == OpSize::i64Bit) {
+      const uint32_t Lo = static_cast<uint32_t>(OutMask);
+      const uint32_t Hi = static_cast<uint32_t>(OutMask >> 32);
+      const uint32_t SLo = ((Lo & 0x000000FFU) << 24) | ((Lo & 0x0000FF00U) << 8) | ((Lo & 0x00FF0000U) >> 8) | ((Lo & 0xFF000000U) >> 24);
+      const uint32_t SHi = ((Hi & 0x000000FFU) << 24) | ((Hi & 0x0000FF00U) << 8) | ((Hi & 0x00FF0000U) >> 8) | ((Hi & 0xFF000000U) >> 24);
+      return (static_cast<uint64_t>(SLo) << 32) | static_cast<uint64_t>(SHi);
+    }
+    return ~0ULL;
+  }
+
+  case OP_SMIN:
+  case OP_SMAX:
+  case OP_UMIN:
+  case OP_UMAX:
+  case OP_MULH:
+  case OP_UMULH: return EmitMask;
+
+  case OP_PDEP: {
+    if (ArgIdx == 0) {
+      uint64_t Mask = 0;
+      if (TryGetInlineConst(CurrentIR, Op->Args[1], Mask)) {
+        const unsigned Pop = static_cast<unsigned>(std::popcount(Mask & EmitMask));
+        return (Pop == 0) ? 0ULL : FieldMask(static_cast<uint8_t>(std::min(Pop, 64U)), 0);
+      }
+    }
+    return EmitMask;
+  }
+
+  case OP_PEXT: {
+    if (ArgIdx == 0) {
+      uint64_t Mask = 0;
+      if (TryGetInlineConst(CurrentIR, Op->Args[1], Mask)) {
+        return Mask & EmitMask;
+      }
+    }
+    return EmitMask;
+  }
 
   case OP_STOREPF: return (ArgIdx == 0) ? 0xFFULL : ~0ULL;
   case OP_STOREAF: return (ArgIdx == 0) ? 0x10ULL : ~0ULL;
@@ -1273,6 +1729,12 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
   case OP_TESTNZ:
   case OP_TESTZ: return SizeMask(Op->Size);
 
+  case OP_ADCNZCV:
+  case OP_SBBNZCV:
+  case OP_CONDADDNZCV:
+  case OP_CONDSUBNZCV:
+  case OP_CMPPAIRZ: return EmitMask;
+
   case OP_SUBEXTNZCV: return ArgIdx == IROp_SubExtNZCV::Src2_Index ? SizeMask(Op->C<IROp_SubExtNZCV>()->ExtendSize) : SizeMask(Op->Size);
 
   // SETF8/SETF16 read the sign+1 bit to compute V = bit[N] ^ bit[N-1].
@@ -1280,6 +1742,9 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
 
   case OP_ADDWITHFLAGS:
   case OP_SUBWITHFLAGS:
+  case OP_ADCWITHFLAGS:
+  case OP_SBBWITHFLAGS:
+  case OP_ADCZEROWITHFLAGS:
   case OP_ANDNWITHFLAGS: return SizeMask(EmitOpSize);
 
   case OP_ANDWITHFLAGS:
@@ -1289,19 +1754,54 @@ uint64_t ComputeArgDemand(const IRListView& CurrentIR, const IROp_Header* Op, ui
     }
     return SizeMask(Op->Size) | (OutMask & EmitMask);
 
-  // Memory stores only read the low SizeMask(Op->Size) bits of Value (Arg 0).
+  // Memory ops: UXTW/SXTW offset mode reads only the low 32 bits of Offset.
+  case OP_LOADMEM: {
+    const auto* Load = Op->C<IROp_LoadMem>();
+    if (ArgIdx == IROp_LoadMem::Offset_Index && Op->Size != OpSize::i256Bit &&
+        (Load->OffsetType == MemOffsetType::UXTW || Load->OffsetType == MemOffsetType::SXTW)) {
+      return 0xFFFFFFFFULL;
+    }
+    return ~0ULL;
+  }
+
+  case OP_LOADMEMTSO: {
+    const auto* Load = Op->C<IROp_LoadMemTSO>();
+    if (ArgIdx == IROp_LoadMemTSO::Offset_Index && Load->Class == RegClass::FPR && Op->Size != OpSize::i256Bit &&
+        (Load->OffsetType == MemOffsetType::UXTW || Load->OffsetType == MemOffsetType::SXTW)) {
+      return 0xFFFFFFFFULL;
+    }
+    return ~0ULL;
+  }
+
+  case OP_LOADMEMSIGNED: {
+    const auto* Load = Op->C<IROp_LoadMemSigned>();
+    if (ArgIdx == IROp_LoadMemSigned::Offset_Index && (Load->OffsetType == MemOffsetType::UXTW || Load->OffsetType == MemOffsetType::SXTW)) {
+      return 0xFFFFFFFFULL;
+    }
+    return ~0ULL;
+  }
+
+  // Memory stores only read the low SizeMask(Op->Size) bits of Value (Arg 0) and low 32 bits of UXTW/SXTW Offset.
   case OP_STOREMEM: {
     const auto* Store = Op->C<IROp_StoreMem>();
-    if (Store->Class == RegClass::GPR && ArgIdx == 0) {
+    if (Store->Class == RegClass::GPR && ArgIdx == IROp_StoreMem::Value_Index) {
       return SizeMask(Op->Size);
+    }
+    if (ArgIdx == IROp_StoreMem::Offset_Index && Op->Size != OpSize::i256Bit &&
+        (Store->OffsetType == MemOffsetType::UXTW || Store->OffsetType == MemOffsetType::SXTW)) {
+      return 0xFFFFFFFFULL;
     }
     return ~0ULL;
   }
 
   case OP_STOREMEMTSO: {
     const auto* Store = Op->C<IROp_StoreMemTSO>();
-    if (Store->Class == RegClass::GPR && ArgIdx == 0) {
+    if (Store->Class == RegClass::GPR && ArgIdx == IROp_StoreMemTSO::Value_Index) {
       return SizeMask(Op->Size);
+    }
+    if (ArgIdx == IROp_StoreMemTSO::Offset_Index && Store->Class == RegClass::FPR && Op->Size != OpSize::i256Bit &&
+        (Store->OffsetType == MemOffsetType::UXTW || Store->OffsetType == MemOffsetType::SXTW)) {
+      return 0xFFFFFFFFULL;
     }
     return ~0ULL;
   }
@@ -1338,8 +1838,12 @@ bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Nee
     if ((Need & MM) == 0ULL || (Bfi->lsb == 0 && (Need & ~FM) == 0ULL)) {
       return true;
     }
+    if (Bfi->lsb == 0 && Bfi->Dest == Bfi->Src && (Op->Size == OpSize::i64Bit || (Need & ~EmitMask) == 0ULL)) {
+      return true;
+    }
     const auto* DestOp = CurrentIR.GetOp<IROp_Header>(Bfi->Dest);
-    if (IsValidBfi(DestOp) && (ComputeArgDemand(CurrentIR, Op, IROp_Bfi::Dest_Index, Need) & BfiModifiedMask(DestOp)) == 0ULL) {
+    if ((IsValidBfi(DestOp) && (ComputeArgDemand(CurrentIR, Op, IROp_Bfi::Dest_Index, Need) & BfiModifiedMask(DestOp)) == 0ULL) ||
+        (IsValidBfxil(DestOp) && (ComputeArgDemand(CurrentIR, Op, IROp_Bfi::Dest_Index, Need) & BfxilModifiedMask(DestOp)) == 0ULL)) {
       return true;
     }
     if (!AllowKnownZero) {
@@ -1350,6 +1854,15 @@ bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Nee
     uint32_t SrcReg = MaxSRAGPRs;
     const uint64_t DestUB = UpperBoundKnownZero(CurrentIR, Bfi->Dest, DestReg);
     const uint64_t SrcUB = UpperBoundKnownZero(CurrentIR, Bfi->Src, SrcReg);
+
+    // KnownZero 32-bit identity Bfi(x, x, w, lsb=0) -> x when upper 32 bits of x are provably 0.
+    if (Bfi->lsb == 0 && Bfi->Dest == Bfi->Src && ((Need & ~EmitMask) & ~DestUB) == 0ULL) {
+      if (DestReg < MaxSRAGPRs) {
+        RegKZNeeded |= static_cast<uint16_t>(1U << DestReg);
+      } else {
+        return true;
+      }
+    }
 
     // KnownZero Bfi -> Dest: both Dest and Src provably 0 on demanded modified bits.
     const uint64_t NeedMod = Need & MM;
@@ -1390,6 +1903,14 @@ bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Nee
     if ((Need & ModMask) == 0ULL || (Bfx->lsb == 0 && (Need & ~LowMask) == 0ULL)) {
       return true;
     }
+    if (Bfx->lsb == 0 && Bfx->Dest == Bfx->Src && (Op->Size == OpSize::i64Bit || (Need & ~EmitMask) == 0ULL)) {
+      return true;
+    }
+    const auto* DestOp = CurrentIR.GetOp<IROp_Header>(Bfx->Dest);
+    if ((IsValidBfi(DestOp) && (ComputeArgDemand(CurrentIR, Op, IROp_Bfxil::Dest_Index, Need) & BfiModifiedMask(DestOp)) == 0ULL) ||
+        (IsValidBfxil(DestOp) && (ComputeArgDemand(CurrentIR, Op, IROp_Bfxil::Dest_Index, Need) & BfxilModifiedMask(DestOp)) == 0ULL)) {
+      return true;
+    }
     if (!AllowKnownZero) {
       return false;
     }
@@ -1398,6 +1919,14 @@ bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Nee
     uint32_t SrcReg = MaxSRAGPRs;
     const uint64_t DestUB = UpperBoundKnownZero(CurrentIR, Bfx->Dest, DestReg);
     const uint64_t SrcUB = UpperBoundKnownZero(CurrentIR, Bfx->Src, SrcReg);
+
+    if (Bfx->lsb == 0 && Bfx->Dest == Bfx->Src && ((Need & ~EmitMask) & ~DestUB) == 0ULL) {
+      if (DestReg < MaxSRAGPRs) {
+        RegKZNeeded |= static_cast<uint16_t>(1U << DestReg);
+      } else {
+        return true;
+      }
+    }
 
     const uint64_t NeedMod = Need & ModMask;
     const uint64_t NeedSrcBits = (Need & LowMask) << Bfx->lsb;
@@ -1427,7 +1956,38 @@ bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Nee
   }
   case OP_BFE: {
     const auto* Bfe = Op->C<IROp_Bfe>();
-    if (Bfe->lsb != 0 || Bfe->Width == 0 || Bfe->Width > 64) {
+    if (Bfe->Width == 0 || static_cast<unsigned>(Bfe->lsb) + Bfe->Width > 64) {
+      return false;
+    }
+    if (!Bfe->Src.IsInvalid() && !Bfe->Src.IsImmediate()) {
+      const auto* SrcOp = CurrentIR.GetOp<IROp_Header>(Bfe->Src);
+      if (IsValidBfi(SrcOp)) {
+        const auto* Bfi = SrcOp->C<IROp_Bfi>();
+        const uint64_t ExtMask = FieldMask(Bfe->Width, Bfe->lsb);
+        if ((ExtMask & BfiModifiedMask(SrcOp)) == 0ULL) {
+          return true;
+        }
+        if (Bfe->lsb >= Bfi->lsb && static_cast<unsigned>(Bfe->lsb) + Bfe->Width <= static_cast<unsigned>(Bfi->lsb) + Bfi->Width) {
+          return true;
+        }
+      } else if (IsValidBfxil(SrcOp)) {
+        const auto* Bfx = SrcOp->C<IROp_Bfxil>();
+        const uint64_t ExtMask = FieldMask(Bfe->Width, Bfe->lsb);
+        if ((ExtMask & BfxilModifiedMask(SrcOp)) == 0ULL) {
+          return true;
+        }
+        if (static_cast<unsigned>(Bfe->lsb) + Bfe->Width <= Bfx->Width) {
+          return true;
+        }
+      } else if (SrcOp->Op == OP_BFE) {
+        const auto* Inner = SrcOp->C<IROp_Bfe>();
+        if (Inner->Width > 0 && (Bfe->lsb == 0 || Inner->lsb == 0) && static_cast<unsigned>(Bfe->lsb) + Bfe->Width <= Inner->Width &&
+            static_cast<unsigned>(Inner->lsb) + Bfe->lsb + Bfe->Width <= 64) {
+          return true;
+        }
+      }
+    }
+    if (Bfe->lsb != 0) {
       return false;
     }
     const uint64_t NeedUpper = Need & ~FieldMask(Bfe->Width, 0);
@@ -1450,7 +2010,32 @@ bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Nee
   }
   case OP_SBFE: {
     const auto* Sbfe = Op->C<IROp_Sbfe>();
-    if (Sbfe->lsb != 0 || Sbfe->Width == 0 || Sbfe->Width > 64) {
+    if (Sbfe->Width == 0 || static_cast<unsigned>(Sbfe->lsb) + Sbfe->Width > 64) {
+      return false;
+    }
+    if (!Sbfe->Src.IsInvalid() && !Sbfe->Src.IsImmediate()) {
+      const auto* SrcOp = CurrentIR.GetOp<IROp_Header>(Sbfe->Src);
+      if (IsValidBfi(SrcOp)) {
+        const auto* Bfi = SrcOp->C<IROp_Bfi>();
+        const uint64_t ExtMask = FieldMask(Sbfe->Width, Sbfe->lsb);
+        if ((ExtMask & BfiModifiedMask(SrcOp)) == 0ULL) {
+          return true;
+        }
+        if (Sbfe->lsb >= Bfi->lsb && static_cast<unsigned>(Sbfe->lsb) + Sbfe->Width <= static_cast<unsigned>(Bfi->lsb) + Bfi->Width) {
+          return true;
+        }
+      } else if (IsValidBfxil(SrcOp)) {
+        const auto* Bfx = SrcOp->C<IROp_Bfxil>();
+        const uint64_t ExtMask = FieldMask(Sbfe->Width, Sbfe->lsb);
+        if ((ExtMask & BfxilModifiedMask(SrcOp)) == 0ULL) {
+          return true;
+        }
+        if (static_cast<unsigned>(Sbfe->lsb) + Sbfe->Width <= Bfx->Width) {
+          return true;
+        }
+      }
+    }
+    if (Sbfe->lsb != 0) {
       return false;
     }
     const uint64_t NeedUpper = Need & ~FieldMask(Sbfe->Width, 0);
@@ -1521,6 +2106,7 @@ struct CFGBlockInfo {
   bool ExitsMultiblock {true};
   bool EndsWithIntraJump {false};
   bool HasCondJumpPred {false};
+  bool HasUnknownEntry {false};
   bool IsTinyDiamondArm {false};
   bool PreserveBranchSpacing {false};
 };
@@ -1602,6 +2188,7 @@ struct ReaderLink {
 enum class BypassAdjust : uint8_t {
   None,
   BfeLsb,
+  BfxilLsb,
   ShiftLsrAmount,
 };
 
@@ -1630,19 +2217,25 @@ private:
   };
 
   void ComputeBlockLiveIn(const IRListView& CurrentIR, const CFGBlockInfo& Info, const RegDemandArray& LiveOut, RegDemandArray& OutLiveIn);
+  void ComputeBlockLiveOutKZ(const IRListView& CurrentIR, const CFGBlockInfo& Info, const RegDemandArray& LiveInKZ, RegDemandArray& OutLiveOutKZ);
   bool ComputeCrossBlockDemanded(const IRListView& CurrentIR, uint32_t NumBlocks);
-  BlockWork
-  FindWork(const IRListView& CurrentIR, Ref BlockNode, const RegDemandArray& LiveOutDemanded, Ref ValidIntraTerminator, bool AllowKnownZero);
+  BlockWork FindWork(const IRListView& CurrentIR, Ref BlockNode, const RegDemandArray& LiveOutDemanded, const RegDemandArray& LiveInKZ,
+                     Ref ValidIntraTerminator, bool AllowKnownZero);
 
   // For FindWork and ComputeBlockLiveIn, by node ID: the bits of the result that something needs.
   // Always restored to all-zero after each call.
   fextl::vector<uint64_t> NeededBits;
 
-  // Cross-block demanded-bits dataflow scratch storage (reused across compiles; untouched on 1-block IR).
+  // Cross-block demanded-bits and forward KnownZero dataflow scratch storage (reused across
+  // compiles; untouched on 1-block IR).
   fextl::vector<CFGBlockInfo> CFGBlocks;
   fextl::vector<uint32_t> SuccEdges;
+  fextl::vector<uint32_t> PredHead;
+  fextl::vector<std::pair<uint32_t, uint32_t>> PredEdges; // (PredBlockID, NextEdgeIdx)
   fextl::vector<RegDemandArray> LiveInDemanded;
   fextl::vector<RegDemandArray> LiveOutDemanded;
+  fextl::vector<RegDemandArray> LiveInKnownZero;
+  fextl::vector<RegDemandArray> LiveOutKnownZero;
   fextl::vector<uint8_t> Visited;
   fextl::vector<DfsFrame> DfsStack;
   fextl::vector<uint32_t> PostOrder;
@@ -1781,6 +2374,79 @@ void PartialRegisterBfiElimination::ComputeBlockLiveIn(const IRListView& Current
   OutLiveIn = NeededOfReg;
 }
 
+void PartialRegisterBfiElimination::ComputeBlockLiveOutKZ(const IRListView& CurrentIR, const CFGBlockInfo& Info,
+                                                          const RegDemandArray& LiveInKZ, RegDemandArray& OutLiveOutKZ) {
+  const IRListView View = CurrentIR;
+  const auto* Block = View.GetOp<IROp_CodeBlock>(Info.Node);
+  if (Block->Begin.IsInvalid() || Block->Last.IsInvalid()) {
+    OutLiveOutKZ.fill(0ULL);
+    return;
+  }
+
+  // Reuse NeededBits as temporary per-node KnownZero storage (always zeroed back before returning).
+  uint64_t* const NodeKZ = NeededBits.data();
+  uint32_t MinDirty = UINT32_MAX;
+  uint32_t MaxDirty = 0;
+
+  auto SetNodeKZ = [&](uint32_t ID, uint64_t Val) {
+    if (Val != 0ULL) {
+      NodeKZ[ID] = Val;
+      MinDirty = std::min(MinDirty, ID);
+      MaxDirty = std::max(MaxDirty, ID);
+    }
+  };
+
+  auto GetArgKZ = [&](OrderedNodeWrapper Arg) -> uint64_t {
+    uint64_t C = 0;
+    if (TryGetConstValue(View, Arg, C)) {
+      return ~C;
+    }
+    if (Arg.IsInvalid() || Arg.IsImmediate()) {
+      return 0ULL;
+    }
+    return NodeKZ[Arg.ID().Value];
+  };
+
+  RegDemandArray RegKZ = LiveInKZ;
+  for (auto [CodeNode, IROp] : View.GetCode(Info.Node)) {
+    const uint16_t Traits = OpTraits[IROp->Op];
+    if (Traits & TRAIT_SKIP) {
+      if (IROp->Op == OP_INLINECONSTANT) {
+        SetNodeKZ(View.GetID(CodeNode).Value, ~IROp->C<IROp_InlineConstant>()->Constant);
+      }
+      continue;
+    }
+    if (Traits & TRAIT_BARRIER_ONLY) {
+      if ((IROp->Op == OP_GUESTOPCODE && !IROp->C<IROp_GuestOpcode>()->LeaveAtOnce) || CodeNode == Info.ValidIntraTerminator) {
+        continue;
+      }
+      if (Traits & TRAIT_KZ_CLOBBER) {
+        RegKZ.fill(0ULL);
+      }
+      continue;
+    }
+
+    uint32_t Reg = 0;
+    if ((Traits & TRAIT_SRA_LOAD) && IsSRAGPRLoad(IROp, Reg)) {
+      SetNodeKZ(View.GetID(CodeNode).Value, RegKZ[Reg]);
+    } else if ((Traits & TRAIT_SRA_STORE) && IsSRAGPRStore(CodeNode, IROp, Reg)) {
+      RegKZ[Reg] = GetArgKZ(IROp->Args[0]);
+    } else {
+      if (Traits & TRAIT_NEEDS_ID) {
+        SetNodeKZ(View.GetID(CodeNode).Value, ComputeKnownZero(View, IROp, GetArgKZ));
+      }
+      if ((Traits & TRAIT_KZ_CLOBBER) && CodeNode != Info.ValidIntraTerminator) {
+        RegKZ.fill(0ULL);
+      }
+    }
+  }
+
+  if (MinDirty <= MaxDirty) {
+    std::memset(NodeKZ + MinDirty, 0, static_cast<size_t>(MaxDirty - MinDirty + 1U) * sizeof(uint64_t));
+  }
+  OutLiveOutKZ = RegKZ;
+}
+
 bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& CurrentIR, uint32_t NumBlocks) {
   CFGBlocks.assign(NumBlocks, CFGBlockInfo {});
   SuccEdges.clear();
@@ -1795,6 +2461,9 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
     }
     CFGBlocks[ID].Node = BlockNode;
     CFGBlocks[ID].Header = BlockHeader;
+    if (BlockIROp->EntryPoint) {
+      CFGBlocks[ID].HasUnknownEntry = true;
+    }
     if (EntryBlockID == UINT32_MAX || BlockIROp->EntryPoint) {
       if (EntryBlockID == UINT32_MAX || ID == 0) {
         EntryBlockID = ID;
@@ -1806,6 +2475,7 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
   if (ActualBlockCount <= 1 || EntryBlockID == UINT32_MAX) {
     return false;
   }
+  CFGBlocks[EntryBlockID].HasUnknownEntry = true;
 
   auto ResolveTargetBlock = [&](OrderedNodeWrapper Wrap, uint32_t& OutTargetID) -> bool {
     if (Wrap.IsInvalid() || Wrap.IsImmediate()) {
@@ -1859,7 +2529,9 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
       const auto* CJ = LastOp->C<IROp_CondJump>();
       uint32_t TrueID = 0;
       uint32_t FalseID = 0;
-      if (ResolveTargetBlock(CJ->TrueBlock, TrueID) && ResolveTargetBlock(CJ->FalseBlock, FalseID)) {
+      const bool ValidTrue = ResolveTargetBlock(CJ->TrueBlock, TrueID);
+      const bool ValidFalse = ResolveTargetBlock(CJ->FalseBlock, FalseID);
+      if (ValidTrue && ValidFalse) {
         SuccEdges.push_back(TrueID);
         if (FalseID != TrueID) {
           SuccEdges.push_back(FalseID);
@@ -1867,6 +2539,13 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
         Info.SuccCount = static_cast<uint32_t>(SuccEdges.size()) - Info.SuccBegin;
         Info.ExitsMultiblock = false;
         Info.ValidIntraTerminator = LastNode;
+      } else {
+        if (ValidTrue) {
+          CFGBlocks[TrueID].HasUnknownEntry = true;
+        }
+        if (ValidFalse) {
+          CFGBlocks[FalseID].HasUnknownEntry = true;
+        }
       }
     } else if (LastOp->Op == OP_SWITCHJUMP) {
       const auto* SJ = LastOp->C<IROp_SwitchJump>();
@@ -1896,7 +2575,21 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
         Info.ExitsMultiblock = false;
         Info.ValidIntraTerminator = LastNode;
       } else {
+        if (ResolveTargetBlock(SJ->FallbackBlock, FallbackID)) {
+          CFGBlocks[FallbackID].HasUnknownEntry = true;
+        }
+        for (const auto Target : CurrentIR.GetSwitchJumpTargets(SJ)) {
+          uint32_t TargetID = 0;
+          if (ResolveTargetBlock(Target, TargetID)) {
+            CFGBlocks[TargetID].HasUnknownEntry = true;
+          }
+        }
         SuccEdges.resize(Info.SuccBegin);
+      }
+    } else if (LastOp->Op == OP_EXITFUNCTION) {
+      uint32_t CallRetID = 0;
+      if (ResolveTargetBlock(LastOp->C<IROp_ExitFunction>()->CallReturnBlock, CallRetID)) {
+        CFGBlocks[CallRetID].HasUnknownEntry = true;
       }
     }
   }
@@ -1930,6 +2623,11 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
   };
 
   RunDfsFrom(EntryBlockID);
+  for (uint32_t ID = 0; ID < NumBlocks; ++ID) {
+    if (CFGBlocks[ID].Node && !Visited[ID]) {
+      CFGBlocks[ID].HasUnknownEntry = true;
+    }
+  }
   for (uint32_t ID = 0; ID < NumBlocks; ++ID) {
     RunDfsFrom(ID);
   }
@@ -1968,6 +2666,9 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
     }
 
     if (!AnyChanged) {
+      PredHead.assign(NumBlocks, UINT32_MAX);
+      PredEdges.clear();
+      PredEdges.reserve(SuccEdges.size());
       for (uint32_t ID = 0; ID < NumBlocks; ++ID) {
         const auto& Info = CFGBlocks[ID];
         if (!Info.Node || Info.ExitsMultiblock) {
@@ -1975,12 +2676,87 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
         }
         const bool IsCondJump = Info.ValidIntraTerminator && CurrentIR.GetOp<IROp_Header>(Info.ValidIntraTerminator)->Op == OP_CONDJUMP;
         for (uint32_t k = 0; k < Info.SuccCount; ++k) {
-          auto& Succ = CFGBlocks[SuccEdges[Info.SuccBegin + k]];
+          const uint32_t SuccID = SuccEdges[Info.SuccBegin + k];
+          auto& Succ = CFGBlocks[SuccID];
           ++Succ.PredCount;
           if (IsCondJump) {
             Succ.HasCondJumpPred = true;
           }
+          const uint32_t EdgeIdx = static_cast<uint32_t>(PredEdges.size());
+          PredEdges.emplace_back(ID, PredHead[SuccID]);
+          PredHead[SuccID] = EdgeIdx;
         }
+      }
+
+      // Monotone forward KnownZero greatest-fixpoint (RPO = reverse PostOrder, meet = &).
+      // Blocks with unknown external entry (EntryBlockID, EntryPoint, CallReturnBlock,
+      // zero internal predecessors, or targets of partially-invalid branches) are pinned to 0ULL.
+      // After 2 exact iterations, any still-descending register mask is widened monotonically
+      // downward along x86 partial-register boundaries (~0xFF -> ~0xFFFF -> ~0xFFFFFFFF -> 0) so
+      // induction variables (e.g. `inc rcx` carrying 1 bit/iter) converge in <= 6 iterations
+      // without forcing unrelated registers (e.g. zero-extended `al` indices) to abort.
+      // Any non-convergence conservatively resets LiveInKnownZero to all 0ULL.
+      auto WidenKnownZero = [](uint64_t Mask) constexpr -> uint64_t {
+        if ((Mask & ~0xFFULL) == ~0xFFULL) {
+          return ~0xFFULL;
+        }
+        if ((Mask & ~0xFFFFULL) == ~0xFFFFULL) {
+          return ~0xFFFFULL;
+        }
+        if ((Mask & ~0xFFFFFFFFULL) == ~0xFFFFFFFFULL) {
+          return ~0xFFFFFFFFULL;
+        }
+        return 0ULL;
+      };
+      constexpr uint32_t MaxKZIters = 12;
+      LiveInKnownZero.assign(NumBlocks, RegDemandArray {});
+      LiveOutKnownZero.assign(NumBlocks, MakeAllDemanded());
+      for (uint32_t ID = 0; ID < NumBlocks; ++ID) {
+        if (!CFGBlocks[ID].Node || CFGBlocks[ID].PredCount == 0) {
+          CFGBlocks[ID].HasUnknownEntry = true;
+        }
+      }
+      bool KZConverged = false;
+      for (uint32_t KZIter = 0; KZIter < MaxKZIters; ++KZIter) {
+        bool KZChanged = false;
+        for (size_t idx = PostOrder.size(); idx-- > 0;) {
+          const uint32_t B = PostOrder[idx];
+          const auto& Info = CFGBlocks[B];
+          RegDemandArray NewIn {};
+          if (!Info.HasUnknownEntry) {
+            NewIn = MakeAllDemanded();
+            for (uint32_t E = PredHead[B]; E != UINT32_MAX; E = PredEdges[E].second) {
+              const auto& PredOut = LiveOutKnownZero[PredEdges[E].first];
+              for (size_t r = 0; r < MaxSRAGPRs; ++r) {
+                NewIn[r] &= PredOut[r];
+              }
+            }
+          }
+          if (KZIter > 0 && NewIn == LiveInKnownZero[B]) {
+            continue;
+          }
+          LiveInKnownZero[B] = NewIn;
+          RegDemandArray NewOut {};
+          ComputeBlockLiveOutKZ(CurrentIR, Info, NewIn, NewOut);
+          auto& CurOut = LiveOutKnownZero[B];
+          for (size_t r = 0; r < MaxSRAGPRs; ++r) {
+            uint64_t Next = NewOut[r] & CurOut[r];
+            if (Next != CurOut[r]) {
+              if (KZIter >= 2) {
+                Next = WidenKnownZero(Next);
+              }
+              CurOut[r] = Next;
+              KZChanged = true;
+            }
+          }
+        }
+        if (!KZChanged) {
+          KZConverged = true;
+          break;
+        }
+      }
+      if (!KZConverged) {
+        LiveInKnownZero.assign(NumBlocks, RegDemandArray {});
       }
 
       // Guard tiny internal conditional diamond/triangle arms from speculative local KnownZero /
@@ -2030,8 +2806,9 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
 
 // Finds out if the patterns can change anything in a block, with one look at each op and without lists of uses. This does what phase 2 of
 // Run does, and stops at the first op that a pattern may change.
-PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork(
-  const IRListView& CurrentIR, Ref BlockNode, const RegDemandArray& LiveOutDemanded, Ref ValidIntraTerminator, bool AllowKnownZero) {
+PartialRegisterBfiElimination::BlockWork
+PartialRegisterBfiElimination::FindWork(const IRListView& CurrentIR, Ref BlockNode, const RegDemandArray& LiveOutDemanded,
+                                        const RegDemandArray& LiveInKZ, Ref ValidIntraTerminator, bool AllowKnownZero) {
   // A copy that nothing else points to, so that the base pointers stay in registers.
   const IRListView View = CurrentIR;
   const auto* Block = View.GetOp<IROp_CodeBlock>(BlockNode);
@@ -2039,6 +2816,13 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
 
   bool HasDeadCode = false;
   uint16_t RegStoredBeforeFirst = 0;
+  if (AllowKnownZero) {
+    for (uint32_t r = 0; r < MaxSRAGPRs; ++r) {
+      if (LiveInKZ[r] != 0ULL) {
+        RegStoredBeforeFirst |= static_cast<uint16_t>(1U << r);
+      }
+    }
+  }
 
   // No pattern can match before the first candidate.
   auto First = View.at(Block->Begin);
@@ -2109,7 +2893,8 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
       const OrderedNodeWrapper Value = IROp->Args[0];
       if (IsSRAGPRStore(CodeNode, IROp, Reg)) {
         const uint32_t RegBit = 1U << Reg;
-        if ((Overwritten & RegBit) && IsValidBfi(View.GetOp<IROp_Header>(Value))) {
+        const auto* ValOp = View.GetOp<IROp_Header>(Value);
+        if ((Overwritten & RegBit) && (IsValidBfi(ValOp) || IsValidBfxil(ValOp))) {
           // Pattern 1
           return Finish(BlockWork::Rewrite);
         }
@@ -2242,16 +3027,23 @@ PartialRegisterBfiElimination::BlockWork PartialRegisterBfiElimination::FindWork
           }
           case OP_STOREMEM:
           case OP_STOREMEMTSO: {
-            const RegClass Class =
-              (IROp->Op == OP_STOREMEM) ? IROp->C<IROp_StoreMem>()->Class : IROp->C<IROp_StoreMemTSO>()->Class;
+            const bool IsTSO = (IROp->Op == OP_STOREMEMTSO);
+            const RegClass Class = IsTSO ? IROp->C<IROp_StoreMemTSO>()->Class : IROp->C<IROp_StoreMem>()->Class;
+            const MemOffsetType OffsetType = IsTSO ? IROp->C<IROp_StoreMemTSO>()->OffsetType : IROp->C<IROp_StoreMem>()->OffsetType;
             const uint64_t ValDemand = (Class == RegClass::GPR) ? SizeMask(IROp->Size) : ~0ULL;
             if (!IROp->Args[0].IsInvalid() && !IROp->Args[0].IsImmediate()) {
               MarkNeeded(IROp->Args[0].ID().Value, ValDemand);
             }
-            for (uint32_t a = 1; a < NumArgs; ++a) {
-              const OrderedNodeWrapper Arg = IROp->Args[a];
-              if (!Arg.IsInvalid() && !Arg.IsImmediate()) {
-                SetNeededAll(Arg.ID().Value);
+            if (NumArgs > 1 && !IROp->Args[1].IsInvalid() && !IROp->Args[1].IsImmediate()) {
+              SetNeededAll(IROp->Args[1].ID().Value);
+            }
+            if (NumArgs > 2 && !IROp->Args[2].IsInvalid() && !IROp->Args[2].IsImmediate()) {
+              const bool NarrowOffset = (!IsTSO || Class == RegClass::FPR) && IROp->Size != OpSize::i256Bit &&
+                                        (OffsetType == MemOffsetType::UXTW || OffsetType == MemOffsetType::SXTW);
+              if (NarrowOffset) {
+                MarkNeeded(IROp->Args[2].ID().Value, 0xFFFFFFFFULL);
+              } else {
+                SetNeededAll(IROp->Args[2].ID().Value);
               }
             }
             break;
@@ -2364,6 +3156,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
   }
 
   constexpr RegDemandArray AllDemanded = MakeAllDemanded();
+  constexpr RegDemandArray NoKnownZero {};
 
   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
     const auto* BlockIROp = BlockHeader->C<IROp_CodeBlock>();
@@ -2380,10 +3173,11 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     const uint32_t BlockID = BlockIROp->ID;
     const bool UseCrossBlock = HasCrossBlockDemanded && BlockID < LiveOutDemanded.size();
     const RegDemandArray& BlockLiveOut = UseCrossBlock ? LiveOutDemanded[BlockID] : AllDemanded;
+    const RegDemandArray& BlockLiveInKZ = (UseCrossBlock && BlockID < LiveInKnownZero.size()) ? LiveInKnownZero[BlockID] : NoKnownZero;
     const Ref ValidIntraTerminator = UseCrossBlock ? CFGBlocks[BlockID].ValidIntraTerminator : nullptr;
     const bool AllowKnownZero = !(UseCrossBlock && CFGBlocks[BlockID].PreserveBranchSpacing);
 
-    const BlockWork Work = FindWork(CurrentIR, BlockNode, BlockLiveOut, ValidIntraTerminator, AllowKnownZero);
+    const BlockWork Work = FindWork(CurrentIR, BlockNode, BlockLiveOut, BlockLiveInKZ, ValidIntraTerminator, AllowKnownZero);
     LOGMAN_THROW_A_FMT(!SkipByDFE || Work == BlockWork::NoCandidate, "DFE missed a PartialRegisterBfiElimination candidate");
     if (Work == BlockWork::NoCandidate) {
       continue;
@@ -2460,7 +3254,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
     // def-use chains, per-node SSA use lists, and forward KnownZero bitmasks.
     std::array<int32_t, MaxSRAGPRs> ActiveStore {};
     ActiveStore.fill(-1);
-    std::array<uint64_t, MaxSRAGPRs> RegKnownZero {};
+    std::array<uint64_t, MaxSRAGPRs> RegKnownZero = AllowKnownZero ? BlockLiveInKZ : NoKnownZero;
 
     for (int32_t i = 0; i < M; ++i) {
       const auto& Inst = Insts[i];
@@ -2478,7 +3272,9 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           continue;
         }
         ActiveStore.fill(-1);
-        RegKnownZero.fill(0ULL);
+        if (Traits & TRAIT_KZ_CLOBBER) {
+          RegKnownZero.fill(0ULL);
+        }
         continue;
       }
 
@@ -2520,9 +3316,12 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
           KnownZero[i] = ComputeKnownZero(CurrentIR, Op, GetArgKZ);
         }
         if ((Traits & TRAIT_BARRIER) && Inst.Node != ValidIntraTerminator) {
-          // Barrier: break all StoreRegister chains and KnownZero register state so guest
-          // GPR state stays exact at every faulting op, LeaveAtOnce, or control-flow exit.
+          // Barrier: break all StoreRegister chains so guest GPR state stays exact at every
+          // faulting op, LeaveAtOnce, or control-flow exit.
           ActiveStore.fill(-1);
+        }
+        if ((Traits & TRAIT_KZ_CLOBBER) && Inst.Node != ValidIntraTerminator) {
+          // Only clear forward KnownZero state on ops that may actually clobber SRA GPRs.
           RegKnownZero.fill(0ULL);
         }
       }
@@ -2781,17 +3580,24 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       uint32_t Reg = 0;
 
       do {
-        // Pattern 1: Overwritten StoreRegister(r, Bfi) within a barrier-free region.
+        // Pattern 1: Overwritten StoreRegister(r, Bfi/Bfxil) within a barrier-free region.
         if (IsSRAGPRStore(Insts[i].Node, Op, Reg) && OverwrittenByStoreIdx[i] >= 0) {
           const int32_t BfiIdx = LookupWrapIdx(Op->Args[0]);
-          if (BfiIdx >= 0 && !Insts[BfiIdx].Removed && IsValidBfi(Insts[BfiIdx].Op) && Insts[BfiIdx].Node->GetUses() == 1) {
-            const auto* Bfi = Insts[BfiIdx].Op->C<IROp_Bfi>();
-            const int32_t DestIdx = LookupWrapIdx(Bfi->Dest);
-            const int32_t SrcIdx = LookupWrapIdx(Bfi->Src);
+          const bool IsStoreBfi = (BfiIdx >= 0 && !Insts[BfiIdx].Removed && IsValidBfi(Insts[BfiIdx].Op) && Insts[BfiIdx].Node->GetUses() == 1);
+          const bool IsStoreBfxil =
+            (!IsStoreBfi && BfiIdx >= 0 && !Insts[BfiIdx].Removed && IsValidBfxil(Insts[BfiIdx].Op) && Insts[BfiIdx].Node->GetUses() == 1);
+          if (IsStoreBfi || IsStoreBfxil) {
+            const OrderedNodeWrapper DestWrap = IsStoreBfi ? Insts[BfiIdx].Op->C<IROp_Bfi>()->Dest : Insts[BfiIdx].Op->C<IROp_Bfxil>()->Dest;
+            const OrderedNodeWrapper SrcWrap = IsStoreBfi ? Insts[BfiIdx].Op->C<IROp_Bfi>()->Src : Insts[BfiIdx].Op->C<IROp_Bfxil>()->Src;
+            const uint8_t FieldW = IsStoreBfi ? Insts[BfiIdx].Op->C<IROp_Bfi>()->Width : Insts[BfiIdx].Op->C<IROp_Bfxil>()->Width;
+            const uint8_t FieldLsb = IsStoreBfi ? Insts[BfiIdx].Op->C<IROp_Bfi>()->lsb : 0U;
+            const uint8_t SrcExtractLsb = IsStoreBfi ? 0U : Insts[BfiIdx].Op->C<IROp_Bfxil>()->lsb;
+            const int32_t DestIdx = LookupWrapIdx(DestWrap);
+            const int32_t SrcIdx = LookupWrapIdx(SrcWrap);
             if (DestIdx >= 0 && SrcIdx >= 0 && !Insts[DestIdx].Removed && !Insts[SrcIdx].Removed && IsGPRNode(Insts[DestIdx].Op) &&
                 IsGPRNode(Insts[SrcIdx].Op)) {
-              const uint64_t FM = FieldMask(Bfi->Width, Bfi->lsb);
-              const uint64_t MM = BfiModifiedMask(Insts[BfiIdx].Op);
+              const uint64_t FM = FieldMask(FieldW, FieldLsb);
+              const uint64_t MM = IsStoreBfi ? BfiModifiedMask(Insts[BfiIdx].Op) : BfxilModifiedMask(Insts[BfiIdx].Op);
               const int32_t NextStore = OverwrittenByStoreIdx[i];
 
               ScratchPlan.clear();
@@ -2820,7 +3626,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
                       .ArgIdx = U.ArgIdx,
                       .TargetIdx = DestIdx,
                     });
-                  } else if (Bfi->lsb == 0 && (EdgeMask & ~FM) == 0ULL) {
+                  } else if (FieldLsb == 0 && SrcExtractLsb == 0 && (EdgeMask & ~FM) == 0ULL) {
                     ScratchPlan.push_back(PlannedBypass {
                       .UserIdx = U.UserIdx,
                       .ArgIdx = U.ArgIdx,
@@ -2829,21 +3635,38 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
                   } else if ((UserOp->Op == OP_BFE || UserOp->Op == OP_SBFE) && U.ArgIdx == 0) {
                     const uint8_t UserW = (UserOp->Op == OP_BFE) ? UserOp->C<IROp_Bfe>()->Width : UserOp->C<IROp_Sbfe>()->Width;
                     const uint8_t UserLsb = (UserOp->Op == OP_BFE) ? UserOp->C<IROp_Bfe>()->lsb : UserOp->C<IROp_Sbfe>()->lsb;
-                    if (UserW > 0 && UserLsb >= Bfi->lsb &&
-                        static_cast<unsigned>(UserLsb) + UserW <= static_cast<unsigned>(Bfi->lsb) + Bfi->Width &&
+                    const unsigned UserMaxBits = (UserOp->Size == OpSize::i64Bit) ? 64U : 32U;
+                    if (UserW > 0 && UserLsb >= FieldLsb && static_cast<unsigned>(UserLsb) + UserW <= static_cast<unsigned>(FieldLsb) + FieldW &&
+                        static_cast<unsigned>(UserLsb - FieldLsb) + SrcExtractLsb + UserW <= UserMaxBits &&
                         (UserW < 64 || UserOp->Size == OpSize::i64Bit)) {
                       ScratchPlan.push_back(PlannedBypass {
                         .UserIdx = U.UserIdx,
                         .ArgIdx = U.ArgIdx,
                         .TargetIdx = SrcIdx,
                         .Adjust = BypassAdjust::BfeLsb,
-                        .NewAmount = static_cast<uint8_t>(UserLsb - Bfi->lsb),
+                        .NewAmount = static_cast<uint8_t>((UserLsb - FieldLsb) + SrcExtractLsb),
                       });
                     } else {
                       AllBypassable = false;
                       break;
                     }
-                  } else if (U.ArgIdx == 1 &&
+                  } else if (IsValidBfxil(UserOp) && U.ArgIdx == IROp_Bfxil::Src_Index) {
+                    const auto* UserBfx = UserOp->C<IROp_Bfxil>();
+                    const unsigned UserMaxBits = IR::OpSizeAsBits(UserOp->Size);
+                    if (UserBfx->lsb >= FieldLsb && static_cast<unsigned>(UserBfx->lsb) + UserBfx->Width <= static_cast<unsigned>(FieldLsb) + FieldW &&
+                        static_cast<unsigned>(UserBfx->lsb - FieldLsb) + SrcExtractLsb + UserBfx->Width <= UserMaxBits) {
+                      ScratchPlan.push_back(PlannedBypass {
+                        .UserIdx = U.UserIdx,
+                        .ArgIdx = U.ArgIdx,
+                        .TargetIdx = SrcIdx,
+                        .Adjust = BypassAdjust::BfxilLsb,
+                        .NewAmount = static_cast<uint8_t>((UserBfx->lsb - FieldLsb) + SrcExtractLsb),
+                      });
+                    } else {
+                      AllBypassable = false;
+                      break;
+                    }
+                  } else if (IsStoreBfi && U.ArgIdx == 1 &&
                              (UserOp->Op == OP_ADDSHIFT || UserOp->Op == OP_SUBSHIFT || UserOp->Op == OP_ANDSHIFT ||
                               UserOp->Op == OP_XORSHIFT || UserOp->Op == OP_XORNSHIFT)) {
                     ShiftType Shift {};
@@ -2857,15 +3680,14 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
                       (UserOp->Op == OP_ADDSHIFT || UserOp->Op == OP_SUBSHIFT) ? LowBitsClosure(UserOut) : UserOut;
                     // Verify no demanded output bits come from LSR zero-fill above EmitBits
                     // and every demanded input bit falls strictly within Bfi's inserted field.
-                    if (Shift == ShiftType::LSR && ShiftAmount > 0 && ShiftAmount >= Bfi->lsb && ShiftAmount < EmitBits &&
-                        (NeedShifted >> (EmitBits - ShiftAmount)) == 0ULL &&
-                        ((NeedShifted << ShiftAmount) & ~FM) == 0ULL) {
+                    if (Shift == ShiftType::LSR && ShiftAmount > 0 && ShiftAmount >= FieldLsb && ShiftAmount < EmitBits &&
+                        (NeedShifted >> (EmitBits - ShiftAmount)) == 0ULL && ((NeedShifted << ShiftAmount) & ~FM) == 0ULL) {
                       ScratchPlan.push_back(PlannedBypass {
                         .UserIdx = U.UserIdx,
                         .ArgIdx = U.ArgIdx,
                         .TargetIdx = SrcIdx,
                         .Adjust = BypassAdjust::ShiftLsrAmount,
-                        .NewAmount = static_cast<uint8_t>(ShiftAmount - Bfi->lsb),
+                        .NewAmount = static_cast<uint8_t>(ShiftAmount - FieldLsb),
                       });
                     } else {
                       AllBypassable = false;
@@ -2892,6 +3714,8 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
                     if (P.NewAmount == 0) {
                       Pattern1AdjustedBfe = true;
                     }
+                  } else if (P.Adjust == BypassAdjust::BfxilLsb) {
+                    Insts[P.UserIdx].Op->CW<IROp_Bfxil>()->lsb = P.NewAmount;
                   } else if (P.Adjust == BypassAdjust::ShiftLsrAmount) {
                     SetShiftOpInfo(Insts[P.UserIdx].Op, (P.NewAmount == 0) ? ShiftType::LSL : ShiftType::LSR, P.NewAmount);
                   }
@@ -2947,10 +3771,13 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
             const uint64_t DestKZ = KnownZero[DestIdx];
             const uint64_t SrcKZ = KnownZero[SrcIdx];
 
+            // Identity collapse: Bfi(x, x, w, lsb=0) == x on 64-bit, or on 32-bit when upper 32 bits are dead/zero.
+            const bool IdentityMatches = (Bfi->lsb == 0 && DestIdx == SrcIdx && ((Need & ~EmitMask & ~DestKZ) == 0ULL));
+
             // Prefer Dest when modified bits are dead or provably 0 in both Dest and Src.
             const uint64_t NeedMod = Need & MM;
             const uint64_t NeedSrcBits = (Need & FM) >> Bfi->lsb;
-            const bool DestMatches = ((NeedMod & ~DestKZ) == 0ULL) && ((NeedSrcBits & ~SrcKZ) == 0ULL);
+            const bool DestMatches = IdentityMatches || (((NeedMod & ~DestKZ) == 0ULL) && ((NeedSrcBits & ~SrcKZ) == 0ULL));
 
             // Collapse lsb==0 Bfi to Src when upper bits are dead or provably 0 in both Dest and Src.
             const uint64_t NeedUpper = Need & ~FM;
@@ -2972,13 +3799,14 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
                 ChangedAny = true;
                 break;
               }
-            } else if (IsValidBfi(Insts[DestIdx].Op)) {
-              // Overwritten-Dest SSA Bfi bypass: Bfi(Dest=Bfi(Orig, S1), S2) -> Bfi(Orig, S2).
+            } else if (IsValidBfi(Insts[DestIdx].Op) || IsValidBfxil(Insts[DestIdx].Op)) {
+              // Overwritten-Dest SSA Bfi bypass: Bfi(Dest=Bfi/Bfxil(Orig, S1), S2) -> Bfi(Orig, S2).
               const uint64_t DestEdgeMask = ComputeArgDemand(CurrentIR, Op, IROp_Bfi::Dest_Index, Need);
-              const uint64_t PrevMM = BfiModifiedMask(Insts[DestIdx].Op);
+              const bool PrevIsBfi = IsValidBfi(Insts[DestIdx].Op);
+              const uint64_t PrevMM = PrevIsBfi ? BfiModifiedMask(Insts[DestIdx].Op) : BfxilModifiedMask(Insts[DestIdx].Op);
               if ((DestEdgeMask & PrevMM) == 0ULL) {
-                const auto* PrevBfi = Insts[DestIdx].Op->C<IROp_Bfi>();
-                const int32_t OrigIdx = LookupWrapIdx(PrevBfi->Dest);
+                const OrderedNodeWrapper OrigWrap = PrevIsBfi ? Insts[DestIdx].Op->C<IROp_Bfi>()->Dest : Insts[DestIdx].Op->C<IROp_Bfxil>()->Dest;
+                const int32_t OrigIdx = LookupWrapIdx(OrigWrap);
                 if (OrigIdx >= 0 && !Insts[OrigIdx].Removed && IsGPRNode(Insts[OrigIdx].Op)) {
                   IREmit->ReplaceNodeArgument(Insts[i].Node, IROp_Bfi::Dest_Index, Insts[OrigIdx].Node);
                   AddUseLink(OrigIdx, i, IROp_Bfi::Dest_Index);
@@ -3010,9 +3838,11 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
             const uint64_t DestKZ = KnownZero[DestIdx];
             const uint64_t SrcKZ = KnownZero[SrcIdx];
 
+            const bool IdentityMatches = (Bfx->lsb == 0 && DestIdx == SrcIdx && ((Need & ~EmitMask & ~DestKZ) == 0ULL));
+
             const uint64_t NeedMod = Need & ModMask;
             const uint64_t NeedSrcBits = (Need & LowMask) << Bfx->lsb;
-            const bool DestMatches = ((NeedMod & ~DestKZ) == 0ULL) && ((NeedSrcBits & ~SrcKZ) == 0ULL);
+            const bool DestMatches = IdentityMatches || (((NeedMod & ~DestKZ) == 0ULL) && ((NeedSrcBits & ~SrcKZ) == 0ULL));
 
             const uint64_t NeedUpper = Need & ~LowMask;
             const bool SrcMatches = (Bfx->lsb == 0) && (((NeedUpper & EmitMask) & ~DestKZ) == 0ULL) && ((NeedUpper & ~SrcKZ) == 0ULL);
@@ -3033,32 +3863,102 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
                 ChangedAny = true;
                 break;
               }
+            } else if (IsValidBfi(Insts[DestIdx].Op) || IsValidBfxil(Insts[DestIdx].Op)) {
+              // Overwritten-Dest SSA Bfxil bypass: Bfxil(Dest=Bfi/Bfxil(Orig, S1), S2) -> Bfxil(Orig, S2).
+              const uint64_t DestEdgeMask = ComputeArgDemand(CurrentIR, Op, IROp_Bfxil::Dest_Index, Need);
+              const bool PrevIsBfi = IsValidBfi(Insts[DestIdx].Op);
+              const uint64_t PrevMM = PrevIsBfi ? BfiModifiedMask(Insts[DestIdx].Op) : BfxilModifiedMask(Insts[DestIdx].Op);
+              if ((DestEdgeMask & PrevMM) == 0ULL) {
+                const OrderedNodeWrapper OrigWrap = PrevIsBfi ? Insts[DestIdx].Op->C<IROp_Bfi>()->Dest : Insts[DestIdx].Op->C<IROp_Bfxil>()->Dest;
+                const int32_t OrigIdx = LookupWrapIdx(OrigWrap);
+                if (OrigIdx >= 0 && !Insts[OrigIdx].Removed && IsGPRNode(Insts[OrigIdx].Op)) {
+                  IREmit->ReplaceNodeArgument(Insts[i].Node, IROp_Bfxil::Dest_Index, Insts[OrigIdx].Node);
+                  AddUseLink(OrigIdx, i, IROp_Bfxil::Dest_Index);
+                  IncreaseDemand(OrigIdx, DestEdgeMask);
+                  ChangedAny = true;
+                }
+              }
             }
           }
           break;
         }
 
-        // Pattern 3: Redundant zero-offset Bfe / Sbfe whose upper bits are never demanded
-        // or already provably 0 in Src (requiring sign bit Width-1 also known 0 for Sbfe).
+        // Pattern 3: Direct SSA Bfe / Sbfe bypass across Bfi/Bfxil/Bfe and zero-offset elimination.
         if (Op->Op == OP_BFE || Op->Op == OP_SBFE) {
           const bool IsSigned = (Op->Op == OP_SBFE);
-          const uint8_t Lsb = IsSigned ? Op->C<IROp_Sbfe>()->lsb : Op->C<IROp_Bfe>()->lsb;
+          uint8_t Lsb = IsSigned ? Op->C<IROp_Sbfe>()->lsb : Op->C<IROp_Bfe>()->lsb;
           const uint8_t Width = IsSigned ? Op->C<IROp_Sbfe>()->Width : Op->C<IROp_Bfe>()->Width;
-          const OrderedNodeWrapper SrcWrap = IsSigned ? Op->C<IROp_Sbfe>()->Src : Op->C<IROp_Bfe>()->Src;
-          if (Lsb == 0 && Width > 0 && Width <= 64) {
-            const int32_t SrcIdx = LookupWrapIdx(SrcWrap);
+          OrderedNodeWrapper SrcWrap = IsSigned ? Op->C<IROp_Sbfe>()->Src : Op->C<IROp_Bfe>()->Src;
+          if (Width > 0 && static_cast<unsigned>(Lsb) + Width <= 64) {
+            int32_t SrcIdx = LookupWrapIdx(SrcWrap);
             if (SrcIdx >= 0 && !Insts[SrcIdx].Removed && IsGPRNode(Insts[SrcIdx].Op)) {
-              const uint64_t Need = Demanded[i];
-              const uint64_t NeedUpper = Need & ~FieldMask(Width, 0);
-              const uint64_t SrcKZ = KnownZero[SrcIdx];
-              const bool Redundant = (NeedUpper == 0ULL) ||
-                                     ((NeedUpper & ~SrcKZ) == 0ULL && (!IsSigned || (Width < 64 && (SrcKZ & (1ULL << (Width - 1))) != 0ULL)));
-              if (Redundant && CollectLiveUses(i, LiveUses) && !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
-                ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
-                IncreaseDemand(SrcIdx, Need);
-                RemoveInst(i);
-                ChangedAny = true;
-                break;
+              const IROp_Header* SrcOp = Insts[SrcIdx].Op;
+              const unsigned MaxBits = (Op->Size == OpSize::i64Bit) ? 64U : 32U;
+              int32_t BypassIdx = -1;
+              uint8_t NewLsb = Lsb;
+
+              if (IsValidBfi(SrcOp)) {
+                const auto* Bfi = SrcOp->C<IROp_Bfi>();
+                const uint64_t ExtMask = FieldMask(Width, Lsb);
+                if ((ExtMask & BfiModifiedMask(SrcOp)) == 0ULL) {
+                  BypassIdx = LookupWrapIdx(Bfi->Dest);
+                } else if (Lsb >= Bfi->lsb && static_cast<unsigned>(Lsb) + Width <= static_cast<unsigned>(Bfi->lsb) + Bfi->Width) {
+                  BypassIdx = LookupWrapIdx(Bfi->Src);
+                  NewLsb = static_cast<uint8_t>(Lsb - Bfi->lsb);
+                }
+              } else if (IsValidBfxil(SrcOp)) {
+                const auto* Bfx = SrcOp->C<IROp_Bfxil>();
+                const uint64_t ExtMask = FieldMask(Width, Lsb);
+                if ((ExtMask & BfxilModifiedMask(SrcOp)) == 0ULL) {
+                  BypassIdx = LookupWrapIdx(Bfx->Dest);
+                } else if (static_cast<unsigned>(Lsb) + Width <= Bfx->Width && static_cast<unsigned>(Lsb) + Bfx->lsb + Width <= MaxBits) {
+                  BypassIdx = LookupWrapIdx(Bfx->Src);
+                  NewLsb = static_cast<uint8_t>(Lsb + Bfx->lsb);
+                }
+              } else if (!IsSigned && SrcOp->Op == OP_BFE) {
+                const auto* Inner = SrcOp->C<IROp_Bfe>();
+                if (Inner->Width > 0 && (Lsb == 0 || Inner->lsb == 0) && static_cast<unsigned>(Lsb) + Width <= Inner->Width &&
+                    static_cast<unsigned>(Inner->lsb) + Lsb + Width <= MaxBits) {
+                  BypassIdx = LookupWrapIdx(Inner->Src);
+                  NewLsb = static_cast<uint8_t>(Inner->lsb + Lsb);
+                }
+              }
+
+              if (BypassIdx >= 0 && !Insts[BypassIdx].Removed && IsGPRNode(Insts[BypassIdx].Op)) {
+                // Only bypass when it does not extend BypassIdx past an in-place destructive consumer.
+                LiveUses.clear();
+                LiveUses.push_back(UseEntry {.UserIdx = i, .ArgIdx = 0});
+                if (!WouldBreakCoalescing(SrcIdx, BypassIdx, LiveUses)) {
+                  if (NewLsb != Lsb) {
+                    if (IsSigned) {
+                      Op->CW<IROp_Sbfe>()->lsb = NewLsb;
+                    } else {
+                      Op->CW<IROp_Bfe>()->lsb = NewLsb;
+                    }
+                    Lsb = NewLsb;
+                  }
+                  IREmit->ReplaceNodeArgument(Insts[i].Node, 0, Insts[BypassIdx].Node);
+                  AddUseLink(BypassIdx, i, 0);
+                  const uint64_t NewEdgeMask = ComputeArgDemand(CurrentIR, Op, 0, Demanded[i]);
+                  IncreaseDemand(BypassIdx, NewEdgeMask);
+                  SrcIdx = BypassIdx;
+                  ChangedAny = true;
+                }
+              }
+
+              if (Lsb == 0) {
+                const uint64_t Need = Demanded[i];
+                const uint64_t NeedUpper = Need & ~FieldMask(Width, 0);
+                const uint64_t SrcKZ = KnownZero[SrcIdx];
+                const bool Redundant = (NeedUpper == 0ULL) ||
+                                       ((NeedUpper & ~SrcKZ) == 0ULL && (!IsSigned || (Width < 64 && (SrcKZ & (1ULL << (Width - 1))) != 0ULL)));
+                if (Redundant && CollectLiveUses(i, LiveUses) && !WouldBreakCoalescing(i, SrcIdx, LiveUses)) {
+                  ReplaceAllTrackedUses(i, SrcIdx, LiveUses);
+                  IncreaseDemand(SrcIdx, Need);
+                  RemoveInst(i);
+                  ChangedAny = true;
+                  break;
+                }
               }
             }
           }
@@ -3109,7 +4009,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       if (AllowKnownZero && Pattern1AdjustedBfe) {
         // Recompute KnownZero on surviving ops since Phase 3 rewrites may have altered producers.
         KnownZero.assign(M, 0ULL);
-        RegKnownZero.fill(0ULL);
+        RegKnownZero = BlockLiveInKZ;
         for (int32_t i = 0; i < M; ++i) {
           if (Insts[i].Removed) {
             continue;
@@ -3126,7 +4026,9 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
             if ((Op->Op == OP_GUESTOPCODE && !Op->C<IROp_GuestOpcode>()->LeaveAtOnce) || Insts[i].Node == ValidIntraTerminator) {
               continue;
             }
-            RegKnownZero.fill(0ULL);
+            if (Traits & TRAIT_KZ_CLOBBER) {
+              RegKnownZero.fill(0ULL);
+            }
             continue;
           }
           uint32_t Reg = 0;
@@ -3136,7 +4038,7 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
             RegKnownZero[Reg] = GetArgKZ(Op->Args[0]);
           } else {
             KnownZero[i] = ComputeKnownZero(CurrentIR, Op, GetArgKZ);
-            if ((Traits & TRAIT_BARRIER) && Insts[i].Node != ValidIntraTerminator) {
+            if ((Traits & TRAIT_KZ_CLOBBER) && Insts[i].Node != ValidIntraTerminator) {
               RegKnownZero.fill(0ULL);
             }
           }
