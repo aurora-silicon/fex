@@ -29,9 +29,9 @@
         "movi v2.16b, #0x80",
         "eor v2.16b, v17.16b, v2.16b",
         "movi v3.16b, #0x40",
-        "sdot v16.4s, v18.16b, v3.16b",
-        "sdot v16.4s, v18.16b, v3.16b",
         "sdot v16.4s, v2.16b, v18.16b",
+        "sdot v16.4s, v18.16b, v3.16b",
+        "sdot v16.4s, v18.16b, v3.16b",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
@@ -64,7 +64,7 @@
     },
     "vpdpbusds xmm0, xmm1, xmm2": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "Map 2 0b01 0x51 128-bit",
         "vpdpbusds xmm0, xmm1, xmm2",
@@ -75,13 +75,12 @@
       ],
       "ExpectedArm64ASM": [
         "movi v2.16b, #0x80",
-        "eor v2.16b, v17.16b, v2.16b",
-        "movi v3.16b, #0x40",
+        "eor v3.16b, v17.16b, v2.16b",
         "movi v4.2d, #0x0",
-        "sdot v4.4s, v18.16b, v3.16b",
-        "sdot v4.4s, v18.16b, v3.16b",
-        "sdot v4.4s, v2.16b, v18.16b",
-        "sqadd v16.4s, v16.4s, v4.4s",
+        "sdot v4.4s, v18.16b, v2.16b",
+        "neg v2.4s, v4.4s",
+        "sdot v2.4s, v3.16b, v18.16b",
+        "sqadd v16.4s, v16.4s, v2.4s",
         "stp xzr, xzr, [x28, #192]"
       ]
     },
