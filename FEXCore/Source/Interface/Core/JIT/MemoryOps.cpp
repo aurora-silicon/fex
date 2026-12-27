@@ -17,6 +17,228 @@ $end_info$
 
 namespace FEXCore::CPU {
 
+namespace {
+  // Returns true iff a non-zero 24-bit positive immediate requires 2+ instructions in LoadConstant
+  // (neither a single movz, movz lsl #16, nor a 64-bit contiguous bitmask logical immediate).
+  constexpr bool NeedsMultiInsnLoadConstant24(uint64_t Val) {
+    if ((Val & ~0xFFFFULL) == 0 || (Val & ~0xFFFF0000ULL) == 0) {
+      return false;
+    }
+    const uint64_t Sum = Val + (Val & (~Val + 1));
+    return (Sum & (Sum - 1)) != 0;
+  }
+
+  void EmitAddConst64(Arm64Emitter& Emit, ARMEmitter::Register Dst, ARMEmitter::Register Base, uint64_t Offset, ARMEmitter::Register Scratch) {
+    LOGMAN_THROW_A_FMT(Base != ARMEmitter::Reg::rsp && (Dst != Base || Scratch != Base), "Invalid register aliasing in EmitAddConst64");
+    if (Offset == 0) {
+      if (Dst != Base) {
+        Emit.mov(Dst.X(), Base.X());
+      }
+      return;
+    }
+    if (ARMEmitter::IsImmAddSub(Offset)) {
+      Emit.add(ARMEmitter::Size::i64Bit, Dst, Base, static_cast<uint32_t>(Offset));
+      return;
+    }
+    const uint64_t NegOffset = ~Offset + 1;
+    if (ARMEmitter::IsImmAddSub(NegOffset)) {
+      Emit.sub(ARMEmitter::Size::i64Bit, Dst, Base, static_cast<uint32_t>(NegOffset));
+      return;
+    }
+    if (Offset <= 0xFFFFFFULL && NeedsMultiInsnLoadConstant24(Offset)) {
+      Emit.add(ARMEmitter::Size::i64Bit, Dst, Base, static_cast<uint32_t>(Offset & 0xFFF000U));
+      Emit.add(ARMEmitter::Size::i64Bit, Dst, Dst, static_cast<uint32_t>(Offset & 0xFFFU));
+      return;
+    }
+    if (NegOffset <= 0xFFFFFFULL && NegOffset > 0x10000ULL && NeedsMultiInsnLoadConstant24(NegOffset - 1)) {
+      Emit.sub(ARMEmitter::Size::i64Bit, Dst, Base, static_cast<uint32_t>(NegOffset & 0xFFF000U));
+      Emit.sub(ARMEmitter::Size::i64Bit, Dst, Dst, static_cast<uint32_t>(NegOffset & 0xFFFU));
+      return;
+    }
+    Emit.LoadConstant(ARMEmitter::Size::i64Bit, Scratch, Offset);
+    Emit.add(ARMEmitter::Size::i64Bit, Dst.X(), Base.X(), Scratch.X());
+  }
+
+  void EmitQWordConstMem(Arm64Emitter& Emit, ARMEmitter::VRegister Reg, ARMEmitter::Register Base, uint64_t Offset,
+                         ARMEmitter::Register Tmp, bool IsStore) {
+    const auto SignedOffset = static_cast<int64_t>(Offset);
+    if ((Offset & 15) == 0 && Offset <= 65520) {
+      if (IsStore) {
+        Emit.str(Reg.Q(), Base, Offset);
+      } else {
+        Emit.ldr(Reg.Q(), Base, Offset);
+      }
+      return;
+    }
+    if (SignedOffset >= -256 && SignedOffset <= 255) {
+      if (IsStore) {
+        Emit.stur(Reg.Q(), Base, static_cast<int32_t>(SignedOffset));
+      } else {
+        Emit.ldur(Reg.Q(), Base, static_cast<int32_t>(SignedOffset));
+      }
+      return;
+    }
+    if (Offset > 4095 && Offset <= 0xFFFFFFULL) {
+      const uint32_t Hi = static_cast<uint32_t>(Offset & 0xFFF000U);
+      const uint32_t Lo = static_cast<uint32_t>(Offset & 0xFFFU);
+      if ((Lo & 15) == 0) {
+        Emit.add(ARMEmitter::Size::i64Bit, Tmp, Base, Hi);
+        if (IsStore) {
+          Emit.str(Reg.Q(), Tmp, Lo);
+        } else {
+          Emit.ldr(Reg.Q(), Tmp, Lo);
+        }
+        return;
+      }
+      if (Lo <= 255) {
+        Emit.add(ARMEmitter::Size::i64Bit, Tmp, Base, Hi);
+        if (IsStore) {
+          Emit.stur(Reg.Q(), Tmp, static_cast<int32_t>(Lo));
+        } else {
+          Emit.ldur(Reg.Q(), Tmp, static_cast<int32_t>(Lo));
+        }
+        return;
+      }
+      if (Lo >= 4096 - 256 && Hi <= 0xFFE000U) {
+        Emit.add(ARMEmitter::Size::i64Bit, Tmp, Base, Hi + 4096);
+        if (IsStore) {
+          Emit.stur(Reg.Q(), Tmp, static_cast<int32_t>(Lo) - 4096);
+        } else {
+          Emit.ldur(Reg.Q(), Tmp, static_cast<int32_t>(Lo) - 4096);
+        }
+        return;
+      }
+    } else if (SignedOffset < -256) {
+      const uint64_t NegOffset = ~Offset + 1;
+      if (NegOffset <= 0xFFFFFFULL) {
+        const uint32_t Hi = static_cast<uint32_t>(NegOffset & 0xFFF000U);
+        const uint32_t Lo = static_cast<uint32_t>(NegOffset & 0xFFFU);
+        if (Hi != 0 && Lo == 0) {
+          Emit.sub(ARMEmitter::Size::i64Bit, Tmp, Base, Hi);
+          if (IsStore) {
+            Emit.str(Reg.Q(), Tmp, 0);
+          } else {
+            Emit.ldr(Reg.Q(), Tmp, 0);
+          }
+          return;
+        }
+        if (Hi != 0 && Lo <= 256) {
+          Emit.sub(ARMEmitter::Size::i64Bit, Tmp, Base, Hi);
+          if (IsStore) {
+            Emit.stur(Reg.Q(), Tmp, -static_cast<int32_t>(Lo));
+          } else {
+            Emit.ldur(Reg.Q(), Tmp, -static_cast<int32_t>(Lo));
+          }
+          return;
+        }
+        if ((Lo & 15) == 0 && Hi <= 0xFFE000U) {
+          Emit.sub(ARMEmitter::Size::i64Bit, Tmp, Base, Hi + 4096);
+          if (IsStore) {
+            Emit.str(Reg.Q(), Tmp, 4096 - Lo);
+          } else {
+            Emit.ldr(Reg.Q(), Tmp, 4096 - Lo);
+          }
+          return;
+        }
+        if (Lo >= 4096 - 255 && Hi <= 0xFFE000U) {
+          Emit.sub(ARMEmitter::Size::i64Bit, Tmp, Base, Hi + 4096);
+          if (IsStore) {
+            Emit.stur(Reg.Q(), Tmp, 4096 - static_cast<int32_t>(Lo));
+          } else {
+            Emit.ldur(Reg.Q(), Tmp, 4096 - static_cast<int32_t>(Lo));
+          }
+          return;
+        }
+      }
+    }
+    EmitAddConst64(Emit, Tmp, Base, Offset, Tmp);
+    if (IsStore) {
+      Emit.str(Reg.Q(), Tmp, 0);
+    } else {
+      Emit.ldr(Reg.Q(), Tmp, 0);
+    }
+  }
+
+  void EmitSVE256ConstMem(Arm64Emitter& Emit, uint32_t VL, ARMEmitter::VRegister Reg, ARMEmitter::Register Base, int64_t SignedOffset,
+                          ARMEmitter::Register Tmp, bool IsStore, bool PreferPredicatedImm4) {
+    const int64_t VLSigned = static_cast<int64_t>(VL);
+    if (VLSigned > 0 && (SignedOffset % VLSigned) == 0) {
+      const int64_t Index = SignedOffset / VLSigned;
+      if (PreferPredicatedImm4 && Index >= -8 && Index <= 7) {
+        if (IsStore) {
+          Emit.st1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B, Base, static_cast<int32_t>(Index));
+        } else {
+          Emit.ld1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B.Zeroing(), Base, static_cast<int32_t>(Index));
+        }
+        return;
+      }
+      if (VL == 32 && Index >= -256 && Index <= 255) {
+        // Unpredicated LDR/STR (vector) transfers exact VL bytes (32 bytes here) with signed
+        // imm9 * VL offset. Restricted strictly to architectural VL == 32 so wider SVE hosts
+        // never access past 32 bytes.
+        if (IsStore) {
+          Emit.str(Reg.Z(), Base.X(), static_cast<int32_t>(Index));
+        } else {
+          Emit.ldr(Reg.Z(), Base.X(), static_cast<int32_t>(Index));
+        }
+        return;
+      }
+      if (Index >= -8 && Index <= 7) {
+        if (IsStore) {
+          Emit.st1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B, Base, static_cast<int32_t>(Index));
+        } else {
+          Emit.ld1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B.Zeroing(), Base, static_cast<int32_t>(Index));
+        }
+        return;
+      }
+      const uint64_t AbsOffset = SignedOffset >= 0 ? static_cast<uint64_t>(SignedOffset) : (~static_cast<uint64_t>(SignedOffset) + 1);
+      const bool MultiInsn = SignedOffset >= 0 ?
+                               (AbsOffset <= 0xFFFFFFULL && NeedsMultiInsnLoadConstant24(AbsOffset)) :
+                               (AbsOffset <= 0xFFFFFFULL && AbsOffset > 0x10000ULL && NeedsMultiInsnLoadConstant24(AbsOffset - 1));
+      if (MultiInsn) {
+        const uint32_t PageHi = static_cast<uint32_t>(AbsOffset & 0xFFF000U);
+        const int64_t Rem = SignedOffset >= 0 ? static_cast<int64_t>(AbsOffset & 0xFFFU) : -static_cast<int64_t>(AbsOffset & 0xFFFU);
+        if ((Rem % VLSigned) == 0) {
+          const int64_t RemIndex = Rem / VLSigned;
+          if (VL == 32 && RemIndex >= -256 && RemIndex <= 255) {
+            if (SignedOffset >= 0) {
+              Emit.add(ARMEmitter::Size::i64Bit, Tmp, Base, PageHi);
+            } else {
+              Emit.sub(ARMEmitter::Size::i64Bit, Tmp, Base, PageHi);
+            }
+            if (IsStore) {
+              Emit.str(Reg.Z(), Tmp.X(), static_cast<int32_t>(RemIndex));
+            } else {
+              Emit.ldr(Reg.Z(), Tmp.X(), static_cast<int32_t>(RemIndex));
+            }
+            return;
+          }
+          if (RemIndex >= -8 && RemIndex <= 7) {
+            if (SignedOffset >= 0) {
+              Emit.add(ARMEmitter::Size::i64Bit, Tmp, Base, PageHi);
+            } else {
+              Emit.sub(ARMEmitter::Size::i64Bit, Tmp, Base, PageHi);
+            }
+            if (IsStore) {
+              Emit.st1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B, Tmp, static_cast<int32_t>(RemIndex));
+            } else {
+              Emit.ld1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B.Zeroing(), Tmp, static_cast<int32_t>(RemIndex));
+            }
+            return;
+          }
+        }
+      }
+    }
+
+    Emit.LoadConstant(ARMEmitter::Size::i64Bit, Tmp, static_cast<uint64_t>(SignedOffset));
+    if (IsStore) {
+      Emit.st1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B, Base, Tmp);
+    } else {
+      Emit.ld1b<ARMEmitter::SubRegSize::i8Bit>(Reg.Z(), PRED_TMP_32B.Zeroing(), Base, Tmp);
+    }
+  }
+} // namespace
+
 DEF_OP(LoadContext) {
   const auto Op = IROp->C<IR::IROp_LoadContext>();
   const auto OpSize = IROp->Size;
@@ -41,8 +263,8 @@ DEF_OP(LoadContext) {
     case IR::OpSize::i64Bit: ldr(Dst.D(), STATE, Op->Offset); break;
     case IR::OpSize::i128Bit: ldr(Dst.Q(), STATE, Op->Offset); break;
     case IR::OpSize::i256Bit:
-      mov(TMP1, Op->Offset);
-      ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), STATE, TMP1);
+      EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Dst, STATE, Op->Offset, TMP1, /*IsStore=*/false,
+                         /*PreferPredicatedImm4=*/false);
       break;
     default: LOGMAN_MSG_A_FMT("Unhandled LoadContext size: {}", OpSize); break;
     }
@@ -98,8 +320,8 @@ DEF_OP(StoreContext) {
     case IR::OpSize::i64Bit: str(Src.D(), STATE, Op->Offset); break;
     case IR::OpSize::i128Bit: str(Src.Q(), STATE, Op->Offset); break;
     case IR::OpSize::i256Bit:
-      mov(TMP1, Op->Offset);
-      st1b<ARMEmitter::SubRegSize::i8Bit>(Src.Z(), PRED_TMP_32B, STATE, TMP1);
+      EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Src, STATE, Op->Offset, TMP1, /*IsStore=*/true,
+                         /*PreferPredicatedImm4=*/false);
       break;
     default: LOGMAN_MSG_A_FMT("Unhandled StoreContext size: {}", OpSize); break;
     }
@@ -264,14 +486,16 @@ DEF_OP(LoadContextIndexed) {
       case IR::OpSize::i128Bit:
         if (Op->BaseOffset % 16 == 0) {
           ldr(Dst.Q(), TMP1, Op->BaseOffset);
+        } else if (Op->BaseOffset <= 255) {
+          ldur(Dst.Q(), TMP1, Op->BaseOffset);
         } else {
-          add(ARMEmitter::Size::i64Bit, TMP1, TMP1, Op->BaseOffset);
+          EmitAddConst64(*this, TMP1, TMP1, Op->BaseOffset, TMP2);
           ldur(Dst.Q(), TMP1);
         }
         break;
       case IR::OpSize::i256Bit:
-        mov(TMP2, Op->BaseOffset);
-        ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), TMP1, TMP2);
+        EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Dst, TMP1, Op->BaseOffset, TMP2, /*IsStore=*/false,
+                           /*PreferPredicatedImm4=*/false);
         break;
       default: LOGMAN_MSG_A_FMT("Unhandled LoadContextIndexed size: {}", OpSize); break;
       }
@@ -330,14 +554,16 @@ DEF_OP(StoreContextIndexed) {
       case IR::OpSize::i128Bit:
         if (Op->BaseOffset % 16 == 0) {
           str(Value.Q(), TMP1, Op->BaseOffset);
+        } else if (Op->BaseOffset <= 255) {
+          stur(Value.Q(), TMP1, Op->BaseOffset);
         } else {
-          add(ARMEmitter::Size::i64Bit, TMP1, TMP1, Op->BaseOffset);
+          EmitAddConst64(*this, TMP1, TMP1, Op->BaseOffset, TMP2);
           stur(Value.Q(), TMP1);
         }
         break;
       case IR::OpSize::i256Bit:
-        mov(TMP2, Op->BaseOffset);
-        st1b<ARMEmitter::SubRegSize::i8Bit>(Value.Z(), PRED_TMP_32B, TMP1, TMP2);
+        EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Value, TMP1, Op->BaseOffset, TMP2, /*IsStore=*/true,
+                           /*PreferPredicatedImm4=*/false);
         break;
       default: LOGMAN_MSG_A_FMT("Unhandled StoreContextIndexed size: {}", OpSize); break;
       }
@@ -371,14 +597,20 @@ DEF_OP(SpillRegister) {
   const auto Op = IROp->C<IR::IROp_SpillRegister>();
   const auto OpSize = IROp->Size;
   const uint32_t SlotOffset = Op->Slot * GetSpillSlotSize();
+  const bool SplitSlotPage = SlotOffset <= 0xFFFFFFU && NeedsMultiInsnLoadConstant24(SlotOffset);
 
   if (Op->Class == IR::RegClass::GPR) {
     const auto Src = GetReg(Op->Value);
     switch (OpSize) {
     case IR::OpSize::i8Bit: {
       if (SlotOffset > LSByteMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        strb(Src, ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          strb(Src, TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          strb(Src, ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         strb(Src, ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -386,8 +618,13 @@ DEF_OP(SpillRegister) {
     }
     case IR::OpSize::i16Bit: {
       if (SlotOffset > LSHalfMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        strh(Src, ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          strh(Src, TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          strh(Src, ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         strh(Src, ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -395,8 +632,13 @@ DEF_OP(SpillRegister) {
     }
     case IR::OpSize::i32Bit: {
       if (SlotOffset > LSWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        str(Src.W(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          str(Src.W(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          str(Src.W(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         str(Src.W(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -404,8 +646,13 @@ DEF_OP(SpillRegister) {
     }
     case IR::OpSize::i64Bit: {
       if (SlotOffset > LSDWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        str(Src.X(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          str(Src.X(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          str(Src.X(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         str(Src.X(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -419,8 +666,13 @@ DEF_OP(SpillRegister) {
     switch (OpSize) {
     case IR::OpSize::i32Bit: {
       if (SlotOffset > LSWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        str(Src.S(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          str(Src.S(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          str(Src.S(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         str(Src.S(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -428,8 +680,13 @@ DEF_OP(SpillRegister) {
     }
     case IR::OpSize::i64Bit: {
       if (SlotOffset > LSDWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        str(Src.D(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          str(Src.D(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          str(Src.D(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         str(Src.D(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -437,8 +694,13 @@ DEF_OP(SpillRegister) {
     }
     case IR::OpSize::i128Bit: {
       if (SlotOffset > LSQWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        str(Src.Q(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          str(Src.Q(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          str(Src.Q(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         str(Src.Q(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -446,8 +708,8 @@ DEF_OP(SpillRegister) {
     }
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "256-bit spill slot requires SVE256");
-      mov(TMP3, SlotOffset);
-      st1b<ARMEmitter::SubRegSize::i8Bit>(Src.Z(), PRED_TMP_32B, ARMEmitter::Reg::rsp, TMP3);
+      EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Src, ARMEmitter::Reg::rsp, SlotOffset, TMP3, /*IsStore=*/true,
+                         /*PreferPredicatedImm4=*/false);
       break;
     }
     default: LOGMAN_MSG_A_FMT("Unhandled SpillRegister size: {}", OpSize); break;
@@ -475,14 +737,20 @@ DEF_OP(FillRegister) {
   const auto Op = IROp->C<IR::IROp_FillRegister>();
   const auto OpSize = IROp->Size;
   const uint32_t SlotOffset = Op->Slot * GetSpillSlotSize();
+  const bool SplitSlotPage = SlotOffset <= 0xFFFFFFU && NeedsMultiInsnLoadConstant24(SlotOffset);
 
   if (Op->Class == IR::RegClass::GPR) {
     const auto Dst = GetReg(Node);
     switch (OpSize) {
     case IR::OpSize::i8Bit: {
       if (SlotOffset > LSByteMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        ldrb(Dst, ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          ldrb(Dst, TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          ldrb(Dst, ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         ldrb(Dst, ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -490,8 +758,13 @@ DEF_OP(FillRegister) {
     }
     case IR::OpSize::i16Bit: {
       if (SlotOffset > LSHalfMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        ldrh(Dst, ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          ldrh(Dst, TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          ldrh(Dst, ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         ldrh(Dst, ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -499,8 +772,13 @@ DEF_OP(FillRegister) {
     }
     case IR::OpSize::i32Bit: {
       if (SlotOffset > LSWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        ldr(Dst.W(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          ldr(Dst.W(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          ldr(Dst.W(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         ldr(Dst.W(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -508,8 +786,13 @@ DEF_OP(FillRegister) {
     }
     case IR::OpSize::i64Bit: {
       if (SlotOffset > LSDWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        ldr(Dst.X(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          ldr(Dst.X(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          ldr(Dst.X(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         ldr(Dst.X(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -523,8 +806,13 @@ DEF_OP(FillRegister) {
     switch (OpSize) {
     case IR::OpSize::i32Bit: {
       if (SlotOffset > LSWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        ldr(Dst.S(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          ldr(Dst.S(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          ldr(Dst.S(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         ldr(Dst.S(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -532,8 +820,13 @@ DEF_OP(FillRegister) {
     }
     case IR::OpSize::i64Bit: {
       if (SlotOffset > LSDWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        ldr(Dst.D(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          ldr(Dst.D(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          ldr(Dst.D(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         ldr(Dst.D(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -541,8 +834,13 @@ DEF_OP(FillRegister) {
     }
     case IR::OpSize::i128Bit: {
       if (SlotOffset > LSQWordMaxUnsignedOffset) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
-        ldr(Dst.Q(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        if (SplitSlotPage) {
+          add(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::rsp, SlotOffset & 0xFFF000U);
+          ldr(Dst.Q(), TMP1, SlotOffset & 0xFFFU);
+        } else {
+          LoadConstant(ARMEmitter::Size::i64Bit, TMP1, SlotOffset);
+          ldr(Dst.Q(), ARMEmitter::Reg::rsp, TMP1.R(), ARMEmitter::ExtendedType::LSL_64, 0);
+        }
       } else {
         ldr(Dst.Q(), ARMEmitter::Reg::rsp, SlotOffset);
       }
@@ -550,8 +848,8 @@ DEF_OP(FillRegister) {
     }
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "256-bit fill slot requires SVE256");
-      mov(TMP3, SlotOffset);
-      ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), ARMEmitter::Reg::rsp, TMP3);
+      EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Dst, ARMEmitter::Reg::rsp, SlotOffset, TMP3, /*IsStore=*/false,
+                         /*PreferPredicatedImm4=*/false);
       break;
     }
     default: LOGMAN_MSG_A_FMT("Unhandled FillRegister size: {}", OpSize); break;
@@ -717,11 +1015,11 @@ ARMEmitter::Register Arm64JITCore::ApplyMemOperand(IR::OpSize AccessSize, ARMEmi
 
   uint64_t Const;
   if (IsInlineConstant(Offset, &Const)) {
-    if (Const == 0) {
+    const uint64_t ScaledConst = Const << FEXCore::ilog2(OffsetScale);
+    if (ScaledConst == 0) {
       return Base;
     }
-    LoadConstant(ARMEmitter::Size::i64Bit, Tmp, Const);
-    add(ARMEmitter::Size::i64Bit, Tmp, Base, Tmp, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(OffsetScale));
+    EmitAddConst64(*this, Tmp, Base, ScaledConst, Tmp);
   } else {
     auto RegOffset = GetReg(Offset);
     switch (OffsetType) {
@@ -811,8 +1109,14 @@ DEF_OP(LoadMem) {
     case IR::OpSize::i128Bit: ldr(Dst.Q(), MemSrc); break;
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-      const auto Operand = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
-      ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), Operand);
+      uint64_t Const {};
+      if (!Op->Offset.IsInvalid() && IsInlineConstant(Op->Offset, &Const)) {
+        EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Dst, MemReg, static_cast<int64_t>(Const), TMP1,
+                           /*IsStore=*/false, /*PreferPredicatedImm4=*/true);
+      } else {
+        const auto Operand = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+        ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), Operand);
+      }
       break;
     }
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMem size: {}", OpSize); break;
@@ -954,8 +1258,14 @@ DEF_OP(LoadMemTSO) {
     case IR::OpSize::i128Bit: ldr(Dst.Q(), MemSrc); break;
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-      const auto MemSrc = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
-      ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), MemSrc);
+      uint64_t Const {};
+      if (!Op->Offset.IsInvalid() && IsInlineConstant(Op->Offset, &Const)) {
+        EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Dst, MemReg, static_cast<int64_t>(Const), TMP1,
+                           /*IsStore=*/false, /*PreferPredicatedImm4=*/true);
+      } else {
+        const auto MemSrc = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+        ld1b<ARMEmitter::SubRegSize::i8Bit>(Dst.Z(), PRED_TMP_32B.Zeroing(), MemSrc);
+      }
       break;
     }
     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemTSO size: {}", OpSize); break;
@@ -995,17 +1305,7 @@ void Arm64JITCore::EmitMaskedLoad128Cold(IR::OpSize ElementSize, ARMEmitter::VRe
     ARMEmitter::ForwardLabel NotAllOnes {};
     eor(ARMEmitter::Size::i64Bit, TMP2, TMP1, SignMask);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NotAllOnes);
-    if ((BaseOffset & 15) == 0 && BaseOffset <= 65520) {
-      ldr(TempDst.Q(), BaseAddr, BaseOffset);
-    } else {
-      if (BaseOffset < 4096) {
-        add(ARMEmitter::Size::i64Bit, TMP2, BaseAddr, BaseOffset);
-      } else {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP2, BaseOffset);
-        add(ARMEmitter::Size::i64Bit, TMP2, BaseAddr, TMP2);
-      }
-      ldr(TempDst.Q(), TMP2, 0);
-    }
+    EmitQWordConstMem(*this, TempDst, BaseAddr, BaseOffset, TMP2, /*IsStore=*/false);
     (void)b(&HalfDone);
     (void)Bind(&NotAllOnes);
   }
@@ -1015,13 +1315,8 @@ void Arm64JITCore::EmitMaskedLoad128Cold(IR::OpSize ElementSize, ARMEmitter::VRe
   uint64_t ImmBase = BaseOffset;
   const uint64_t ElemBytes = Is32 ? 4 : 8;
   const uint64_t MaxScaledImm = Is32 ? 16380 : 32760;
-  if ((ImmBase & (ElemBytes - 1)) != 0 || ImmBase + 16 - ElemBytes > MaxScaledImm) {
-    if (ImmBase < 4096) {
-      add(ARMEmitter::Size::i64Bit, TMP2, BaseAddr, ImmBase);
-    } else {
-      LoadConstant(ARMEmitter::Size::i64Bit, TMP2, ImmBase);
-      add(ARMEmitter::Size::i64Bit, TMP2, BaseAddr, TMP2);
-    }
+  if ((ImmBase & (ElemBytes - 1)) != 0 || ImmBase > MaxScaledImm - (16 - ElemBytes)) {
+    EmitAddConst64(*this, TMP2, BaseAddr, ImmBase, TMP2);
     AddrReg = TMP2;
     ImmBase = 0;
   }
@@ -1074,17 +1369,7 @@ void Arm64JITCore::EmitMaskedStore128Cold(IR::OpSize ElementSize, ARMEmitter::VR
     ARMEmitter::ForwardLabel NotAllOnes {};
     eor(ARMEmitter::Size::i64Bit, TMP2, TMP1, SignMask);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NotAllOnes);
-    if ((BaseOffset & 15) == 0 && BaseOffset <= 65520) {
-      str(DataReg.Q(), BaseAddr, BaseOffset);
-    } else {
-      if (BaseOffset < 4096) {
-        add(ARMEmitter::Size::i64Bit, TMP2, BaseAddr, BaseOffset);
-      } else {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP2, BaseOffset);
-        add(ARMEmitter::Size::i64Bit, TMP2, BaseAddr, TMP2);
-      }
-      str(DataReg.Q(), TMP2, 0);
-    }
+    EmitQWordConstMem(*this, DataReg, BaseAddr, BaseOffset, TMP2, /*IsStore=*/true);
     (void)b(&HalfDone);
     (void)Bind(&NotAllOnes);
   }
@@ -1094,13 +1379,8 @@ void Arm64JITCore::EmitMaskedStore128Cold(IR::OpSize ElementSize, ARMEmitter::VR
   uint64_t ImmBase = BaseOffset;
   const uint64_t ElemBytes = Is32 ? 4 : 8;
   const uint64_t MaxScaledImm = Is32 ? 16380 : 32760;
-  if ((ImmBase & (ElemBytes - 1)) != 0 || ImmBase + 16 - ElemBytes > MaxScaledImm) {
-    if (ImmBase < 4096) {
-      add(ARMEmitter::Size::i64Bit, TMP2, BaseAddr, ImmBase);
-    } else {
-      LoadConstant(ARMEmitter::Size::i64Bit, TMP2, ImmBase);
-      add(ARMEmitter::Size::i64Bit, TMP2, BaseAddr, TMP2);
-    }
+  if ((ImmBase & (ElemBytes - 1)) != 0 || ImmBase > MaxScaledImm - (16 - ElemBytes)) {
+    EmitAddConst64(*this, TMP2, BaseAddr, ImmBase, TMP2);
     AddrReg = TMP2;
     ImmBase = 0;
   }
@@ -1260,17 +1540,7 @@ DEF_OP(VLoadVectorMasked) {
     }
 
     // All-ones fast path: single 128-bit vector load (fault-atomic even if Dst is FPRFixed or Dst == MaskReg).
-    if ((Const & 15) == 0 && Const <= 65520) {
-      ldr(Dst.Q(), MemReg, Const);
-    } else {
-      if (Const < 4096) {
-        add(ARMEmitter::Size::i64Bit, TMP2, MemReg, Const);
-      } else {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Const);
-        add(ARMEmitter::Size::i64Bit, TMP2, MemReg, TMP2);
-      }
-      ldr(Dst.Q(), TMP2, 0);
-    }
+    EmitQWordConstMem(*this, Dst, MemReg, Const, TMP2, /*IsStore=*/false);
     BindOrRestart(&Stub.ResumeLabel);
   } else {
     const auto PerformMove = [this](IR::OpSize ElementSize, const ARMEmitter::Register Dst, const ARMEmitter::VRegister Vector, int index) {
@@ -1295,8 +1565,10 @@ DEF_OP(VLoadVectorMasked) {
     if (Op->Offset.IsInvalid()) {
       // Intentional no-op.
     } else if (IsInlineConstant(Op->Offset, &Const)) {
-      TempMemReg = TMP2;
-      add(ARMEmitter::Size::i64Bit, TMP2, MemReg, Const);
+      if (Const != 0) {
+        TempMemReg = TMP2;
+        EmitAddConst64(*this, TMP2, MemReg, Const, TMP2);
+      }
     } else {
       LOGMAN_MSG_A_FMT("Complex addressing requested and not supported!");
     }
@@ -1433,17 +1705,7 @@ DEF_OP(VStoreVectorMasked) {
     }
 
     // All-ones fast path: single 128-bit vector store.
-    if ((Const & 15) == 0 && Const <= 65520) {
-      str(RegData.Q(), MemReg, Const);
-    } else {
-      if (Const < 4096) {
-        add(ARMEmitter::Size::i64Bit, TMP2, MemReg, Const);
-      } else {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP2, Const);
-        add(ARMEmitter::Size::i64Bit, TMP2, MemReg, TMP2);
-      }
-      str(RegData.Q(), TMP2, 0);
-    }
+    EmitQWordConstMem(*this, RegData, MemReg, Const, TMP2, /*IsStore=*/true);
     BindOrRestart(&Stub.ResumeLabel);
   } else {
     const auto PerformMove = [this](IR::OpSize ElementSize, const ARMEmitter::Register Dst, const ARMEmitter::VRegister Vector, int index) {
@@ -1465,8 +1727,10 @@ DEF_OP(VStoreVectorMasked) {
     if (Op->Offset.IsInvalid()) {
       // Intentional no-op.
     } else if (IsInlineConstant(Op->Offset, &Const)) {
-      TempMemReg = TMP2;
-      add(ARMEmitter::Size::i64Bit, TMP2, MemReg, Const);
+      if (Const != 0) {
+        TempMemReg = TMP2;
+        EmitAddConst64(*this, TMP2, MemReg, Const, TMP2);
+      }
     } else {
       LOGMAN_MSG_A_FMT("Complex addressing requested and not supported!");
     }
@@ -2257,20 +2521,19 @@ DEF_OP(VLoadVectorGatherMaskedQPS) {
     auto TempDst = VTMP1;
     const auto NarrowDst = Op->MaskAllOnes ? Dst : TempDst;
 
+    if (!BaseAddr.has_value() && OffsetScale != 1) {
+      ///< OpcodeDispatcher didn't provide a Base address while SVE requires one.
+      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, 0);
+      BaseAddr = TMP1;
+    }
+
     auto GatherExtend = [this](ARMEmitter::VRegister Dst, std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister VectorIndex,
                                ARMEmitter::PRegister CMPPredicate, ARMEmitter::SVEModType ModType, uint8_t OffsetScale) {
       // No need to load a temporary register in the case that we weren't provided a base address and there is no scaling.
       uint8_t SVEScale = FEXCore::ilog2(OffsetScale);
       ARMEmitter::SVEMemOperand MemDst {ARMEmitter::SVEMemOperand(VectorIndex.Z(), 0)};
-      if (BaseAddr.has_value() || OffsetScale != 1) {
-        ARMEmitter::Register AddrReg = TMP1;
-        if (BaseAddr.has_value()) {
-          AddrReg = *BaseAddr;
-        } else {
-          ///< OpcodeDispatcher didn't provide a Base address while SVE requires one.
-          LoadConstant(ARMEmitter::Size::i64Bit, AddrReg, 0);
-        }
-        MemDst = ARMEmitter::SVEMemOperand(AddrReg.X(), VectorIndex.Z(), ModType, SVEScale);
+      if (BaseAddr.has_value()) {
+        MemDst = ARMEmitter::SVEMemOperand(BaseAddr->X(), VectorIndex.Z(), ModType, SVEScale);
       }
 
       ld1w<ARMEmitter::SubRegSize::i64Bit>(Dst.Z(), CMPPredicate.Zeroing(), MemDst);
@@ -2549,35 +2812,35 @@ DEF_OP(Push) {
   auto Src = GetReg(Op->Value);
   const auto AddrSrc = GetReg(Op->Addr);
   const auto Dst = GetReg(Node);
+  const auto AddrOpSize = IROp->Size == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
 
-  bool NeedsMoveAfterwards = false;
-  if (Dst != AddrSrc) {
-    if (Dst == Src) {
-      NeedsMoveAfterwards = true;
-      // Need to be careful here, incoming source might be reused afterwards.
-    } else {
-      // RA constraints would let this always be true.
-      mov(IROp->Size == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit, Dst, AddrSrc);
-    }
+  // Use unindexed STUR + SUB when Dst != AddrSrc and either Dst == Src (cannot overwrite Src
+  // before storing) or Src == AddrSrc (saves a copy and avoids TMP1 clobber / writeback UB).
+  // When Dst == AddrSrc && Src == AddrSrc (hot `push rsp` / `push esp`), keep zero-latency
+  // MOV to TMP1 + pre-index STR writeback instead of STUR + dependent SUB on the SP chain.
+  const bool UseUnindexedSub = Dst != AddrSrc && (Dst == Src || Src == AddrSrc);
+  if (!UseUnindexedSub && Dst != AddrSrc) {
+    // RA constraints would let this always be true.
+    mov(AddrOpSize, Dst, AddrSrc);
   }
 
-  if (Src == AddrSrc) {
+  if (!UseUnindexedSub && Src == AddrSrc) {
     // If the data source is the address source then we need to do some additional work.
     // This is because it is undefined behaviour to do a writeback on store operation where dest == src.
     // In the case of writeback where the source is the address there are multiple behaviours.
     // - SIGILL - Apple Silicon Behaviour
     // - Stores original value - Cortex behaviour
-    // - Stores value after pre-index adjust adjust - Vixl simulator behaviour.
+    // - Stores value after pre-index adjust - VIXL simulator behaviour.
     // - Undefined value stored
     // - Undefined behaviour(!)
 
-    // In this path Src can end up overlapping both AddrSrc and Dst.
+    // In this path Src overlaps both AddrSrc and Dst.
     // Move the data to a temporary and store from there instead.
     mov(TMP1, Src.X());
     Src = TMP1;
   }
 
-  if (NeedsMoveAfterwards) {
+  if (UseUnindexedSub) {
     switch (ValueSize) {
     case 1: {
       sturb(Src.W(), AddrSrc, -ValueSize);
@@ -2601,7 +2864,7 @@ DEF_OP(Push) {
     }
     }
 
-    sub(IROp->Size == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit, Dst, AddrSrc, ValueSize);
+    sub(AddrOpSize, Dst, AddrSrc, ValueSize);
   } else {
     switch (ValueSize) {
     case 1: {
@@ -2756,8 +3019,14 @@ DEF_OP(StoreMem) {
     }
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-      const auto MemSrc = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
-      st1b<ARMEmitter::SubRegSize::i8Bit>(Src.Z(), PRED_TMP_32B, MemSrc);
+      uint64_t Const {};
+      if (!Op->Offset.IsInvalid() && IsInlineConstant(Op->Offset, &Const)) {
+        EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Src, MemReg, static_cast<int64_t>(Const), TMP1,
+                           /*IsStore=*/true, /*PreferPredicatedImm4=*/true);
+      } else {
+        const auto MemSrc = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+        st1b<ARMEmitter::SubRegSize::i8Bit>(Src.Z(), PRED_TMP_32B, MemSrc);
+      }
       break;
     }
     default: LOGMAN_MSG_A_FMT("Unhandled StoreMem size: {}", OpSize); break;
@@ -2917,8 +3186,14 @@ DEF_OP(StoreMemTSO) {
     case IR::OpSize::i128Bit: str(Src.Q(), MemSrc); break;
     case IR::OpSize::i256Bit: {
       LOGMAN_THROW_A_FMT(HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-      const auto Operand = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
-      st1b<ARMEmitter::SubRegSize::i8Bit>(Src.Z(), PRED_TMP_32B, Operand);
+      uint64_t Const {};
+      if (!Op->Offset.IsInvalid() && IsInlineConstant(Op->Offset, &Const)) {
+        EmitSVE256ConstMem(*this, CTX->HostFeatures.SVEVectorLengthInBytes, Src, MemReg, static_cast<int64_t>(Const), TMP1,
+                           /*IsStore=*/true, /*PreferPredicatedImm4=*/true);
+      } else {
+        const auto Operand = GenerateSVEMemOperand(IR::OpSize::i8Bit, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
+        st1b<ARMEmitter::SubRegSize::i8Bit>(Src.Z(), PRED_TMP_32B, Operand);
+      }
       break;
     }
     default: LOGMAN_MSG_A_FMT("Unhandled StoreMemTSO size: {}", OpSize); break;
@@ -2942,12 +3217,19 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   const int32_t SizeDirection = static_cast<int32_t>(Size) * Direction;
   const bool IsBackwards = Direction == -1;
 
-  auto SetupTMP2 = [&] {
+  auto SetupTMP2 = [&](uint32_t ImmOffset = 0) {
     if (Op->Prefix.IsInvalid()) {
-      mov(TMP2, MemReg.X());
+      if (ImmOffset != 0) {
+        add(ARMEmitter::Size::i64Bit, TMP2, MemReg, ImmOffset);
+      } else {
+        mov(TMP2, MemReg.X());
+      }
     } else {
       const auto Prefix = GetReg(Op->Prefix);
       add(TMP2, Prefix.X(), MemReg.X());
+      if (ImmOffset != 0) {
+        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, ImmOffset);
+      }
     }
   };
 
@@ -2987,11 +3269,21 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
         if (Dst != MemReg) {
           mov(Dst.X(), MemReg.X());
         }
-      } else if (ByteDelta <= 4095) {
+      } else if (ARMEmitter::IsImmAddSub(ByteDelta)) {
         if (IsBackwards) {
           sub(ARMEmitter::Size::i64Bit, Dst, MemReg, static_cast<uint32_t>(ByteDelta));
         } else {
           add(ARMEmitter::Size::i64Bit, Dst, MemReg, static_cast<uint32_t>(ByteDelta));
+        }
+      } else if (ByteDelta <= 0xFFFFFFULL && NeedsMultiInsnLoadConstant24(ByteDelta)) {
+        const uint32_t Hi = static_cast<uint32_t>(ByteDelta & 0xFFF000U);
+        const uint32_t Lo = static_cast<uint32_t>(ByteDelta & 0xFFFU);
+        if (IsBackwards) {
+          sub(ARMEmitter::Size::i64Bit, Dst, MemReg, Hi);
+          sub(ARMEmitter::Size::i64Bit, Dst, Dst, Lo);
+        } else {
+          add(ARMEmitter::Size::i64Bit, Dst, MemReg, Hi);
+          add(ARMEmitter::Size::i64Bit, Dst, Dst, Lo);
         }
       } else {
         LoadConstant(ARMEmitter::Size::i64Bit, TMP3, ByteDelta);
@@ -3055,7 +3347,10 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     const uint64_t TotalBytes = ConstLen * Size;
 
     if (TotalBytes <= 128) {
-      const bool UseVec = Value == ARMEmitter::Reg::zr ? (TotalBytes >= 64) : (TotalBytes >= 64 || (Size < 8 && TotalBytes > Size));
+      // For 8B/12B 32-bit non-zero fills (rep stosd x2/x3), GPR stp w, w avoids dup + GPR->SIMD crossing.
+      const bool UseGprWordPair = Size == 4 && Value != ARMEmitter::Reg::zr && (TotalBytes == 8 || TotalBytes == 12);
+      const bool UseVec =
+        !UseGprWordPair && (Value == ARMEmitter::Reg::zr ? (TotalBytes >= 64) : (TotalBytes >= 64 || (Size < 8 && TotalBytes > Size)));
       if (UseVec) {
         if (Value == ARMEmitter::Reg::zr) {
           movi(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), 0);
@@ -3092,7 +3387,9 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
           Rem -= 16;
         }
         if (Rem >= 8) {
-          if (Size == 8 || Value == ARMEmitter::Reg::zr) {
+          if (UseGprWordPair) {
+            stp<ARMEmitter::IndexType::OFFSET>(Value.W(), Value.W(), Base, Off);
+          } else if (Size == 8 || Value == ARMEmitter::Reg::zr) {
             str(Value.X(), Base, Off);
           } else {
             str(VTMP2.D(), Base, Off);
@@ -3122,8 +3419,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
           strb(Value.W(), Base, Off);
         }
       } else {
-        SetupTMP2();
-        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+        SetupTMP2(Size);
         while (Rem >= 32) {
           if (UseVec) {
             stp<ARMEmitter::IndexType::PRE>(VTMP2.Q(), VTMP2.Q(), TMP2, -32);
@@ -3142,7 +3438,9 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
           Rem -= 16;
         }
         if (Rem >= 8) {
-          if (Size == 8 || Value == ARMEmitter::Reg::zr) {
+          if (UseGprWordPair) {
+            stp<ARMEmitter::IndexType::PRE>(Value.W(), Value.W(), TMP2, -8);
+          } else if (Size == 8 || Value == ARMEmitter::Reg::zr) {
             str<ARMEmitter::IndexType::PRE>(Value.X(), TMP2, -8);
           } else {
             str<ARMEmitter::IndexType::PRE>(VTMP2.D(), TMP2, -8);
@@ -3175,11 +3473,27 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     }
 
     if (CTX->HostFeatures.SupportsMOPS && (SubRegSize == ARMEmitter::SubRegSize::i8Bit || Value == ARMEmitter::Reg::zr)) {
-      SetupTMP2();
       LoadConstant(ARMEmitter::Size::i64Bit, TMP1, TotalBytes);
       if (IsBackwards) {
-        sub(TMP2, TMP2, TMP1);
-        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+        const uint64_t BackDelta = TotalBytes - Size;
+        if (Op->Prefix.IsInvalid()) {
+          if (ARMEmitter::IsImmAddSub(BackDelta)) {
+            sub(ARMEmitter::Size::i64Bit, TMP2, MemReg, static_cast<uint32_t>(BackDelta));
+          } else {
+            sub(TMP2, MemReg.X(), TMP1);
+            add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+          }
+        } else {
+          SetupTMP2();
+          if (ARMEmitter::IsImmAddSub(BackDelta)) {
+            sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, static_cast<uint32_t>(BackDelta));
+          } else {
+            sub(TMP2, TMP2, TMP1);
+            add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+          }
+        }
+      } else {
+        SetupTMP2();
       }
       mrs(TMP3, ARMEmitter::SystemRegister::NZCV);
       setp(TMP2, TMP1, Value.X());
@@ -3190,10 +3504,7 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
       return;
     }
 
-    SetupTMP2();
-    if (IsBackwards) {
-      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
-    }
+    SetupTMP2(IsBackwards ? Size : 0);
     if (Value == ARMEmitter::Reg::zr) {
       movi(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), 0);
     } else {
@@ -3214,82 +3525,73 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &Loop64);
 
     const uint32_t Rem = static_cast<uint32_t>(TotalBytes % 64);
-    if (Rem & 32) {
-      if (IsBackwards) {
+    if (!IsBackwards) {
+      uint32_t Off = 0;
+      if (Rem & 32) {
+        stp<ARMEmitter::IndexType::OFFSET>(VTMP2.Q(), VTMP2.Q(), TMP2, Off);
+        Off += 32;
+      }
+      if (Rem & 16) {
+        str(VTMP2.Q(), TMP2, Off);
+        Off += 16;
+      }
+      if (Rem & 8) {
+        if (Size == 8 || Value == ARMEmitter::Reg::zr) {
+          str(Value.X(), TMP2, Off);
+        } else {
+          str(VTMP2.D(), TMP2, Off);
+        }
+        Off += 8;
+      }
+      if (Rem & 4) {
+        if (Size == 4 || Value == ARMEmitter::Reg::zr) {
+          str(Value.W(), TMP2, Off);
+        } else {
+          str(VTMP2.S(), TMP2, Off);
+        }
+        Off += 4;
+      }
+      if (Rem & 2) {
+        if (Size == 2 || Value == ARMEmitter::Reg::zr) {
+          strh(Value.W(), TMP2, Off);
+        } else {
+          strh(VTMP2, TMP2, Off);
+        }
+        Off += 2;
+      }
+      if (Rem & 1) {
+        strb(Value.W(), TMP2, Off);
+      }
+    } else {
+      if (Rem & 32) {
         stp<ARMEmitter::IndexType::PRE>(VTMP2.Q(), VTMP2.Q(), TMP2, -32);
-      } else {
-        stp<ARMEmitter::IndexType::POST>(VTMP2.Q(), VTMP2.Q(), TMP2, 32);
       }
-    }
-    if (Rem & 16) {
-      if (IsBackwards) {
+      if (Rem & 16) {
         str<ARMEmitter::IndexType::PRE>(VTMP2.Q(), TMP2, -16);
-      } else {
-        str<ARMEmitter::IndexType::POST>(VTMP2.Q(), TMP2, 16);
       }
-    }
-    if (Rem & 8) {
-      if (IsBackwards) {
+      if (Rem & 8) {
         if (Size == 8 || Value == ARMEmitter::Reg::zr) {
           str<ARMEmitter::IndexType::PRE>(Value.X(), TMP2, -8);
         } else {
           str<ARMEmitter::IndexType::PRE>(VTMP2.D(), TMP2, -8);
         }
-      } else if ((Rem & 7) == 0) {
-        if (Size == 8 || Value == ARMEmitter::Reg::zr) {
-          str(Value.X(), TMP2, 0);
-        } else {
-          str(VTMP2.D(), TMP2, 0);
-        }
-      } else if (Size == 8 || Value == ARMEmitter::Reg::zr) {
-        str<ARMEmitter::IndexType::POST>(Value.X(), TMP2, 8);
-      } else {
-        str<ARMEmitter::IndexType::POST>(VTMP2.D(), TMP2, 8);
       }
-    }
-    if (Rem & 4) {
-      if (IsBackwards) {
+      if (Rem & 4) {
         if (Size == 4 || Value == ARMEmitter::Reg::zr) {
           str<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -4);
         } else {
           str<ARMEmitter::IndexType::PRE>(VTMP2.S(), TMP2, -4);
         }
-      } else if ((Rem & 3) == 0) {
-        if (Size == 4 || Value == ARMEmitter::Reg::zr) {
-          str(Value.W(), TMP2, 0);
-        } else {
-          str(VTMP2.S(), TMP2, 0);
-        }
-      } else if (Size == 4 || Value == ARMEmitter::Reg::zr) {
-        str<ARMEmitter::IndexType::POST>(Value.W(), TMP2, 4);
-      } else {
-        str<ARMEmitter::IndexType::POST>(VTMP2.S(), TMP2, 4);
       }
-    }
-    if (Rem & 2) {
-      if (IsBackwards) {
+      if (Rem & 2) {
         if (Size == 2 || Value == ARMEmitter::Reg::zr) {
           strh<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -2);
         } else {
           strh<ARMEmitter::IndexType::PRE>(VTMP2, TMP2, -2);
         }
-      } else if ((Rem & 1) == 0) {
-        if (Size == 2 || Value == ARMEmitter::Reg::zr) {
-          strh(Value.W(), TMP2, 0);
-        } else {
-          strh(VTMP2, TMP2, 0);
-        }
-      } else if (Size == 2 || Value == ARMEmitter::Reg::zr) {
-        strh<ARMEmitter::IndexType::POST>(Value.W(), TMP2, 2);
-      } else {
-        strh<ARMEmitter::IndexType::POST>(VTMP2, TMP2, 2);
       }
-    }
-    if (Rem & 1) {
-      if (IsBackwards) {
+      if (Rem & 1) {
         strb<ARMEmitter::IndexType::PRE>(Value.W(), TMP2, -1);
-      } else {
-        strb(Value.W(), TMP2, 0);
       }
     }
 
@@ -3301,7 +3603,6 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   if (!LengthIsInline) {
     (void)cbz(ARMEmitter::Size::i64Bit, Length, &DoneInternal);
   }
-  SetupTMP2();
 
   if (CTX->HostFeatures.SupportsMOPS) {
     const bool Is8Bit = SubRegSize == ARMEmitter::SubRegSize::i8Bit;
@@ -3317,27 +3618,25 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     // falls outside the range of a byte instead of only generating the MOPS code.
     if (Is8Bit || Value == ARMEmitter::Reg::zr) {
       if (LengthIsInline) {
-        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ConstLen);
+        LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Is8Bit ? ConstLen : (ConstLen << FEXCore::ToUnderlying(SubRegSize)));
+      } else if (!Is8Bit) {
+        // Scale non-byte zeroing count directly into TMP1 (e.g. 64-bit count * 8).
+        lsl(ARMEmitter::Size::i64Bit, TMP1, Length, FEXCore::ToUnderlying(SubRegSize));
       } else {
         mov(TMP1, Length.X());
       }
 
-      // If we're performing a non-byte-sized zeroing operation then we need to
-      // scale the counter accordingly. (e.g. a 64-bit memset of size 2 needs to
-      // be turned into an 8-bit memset of size 16)
-      if (!Is8Bit) {
-        lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, FEXCore::ToUnderlying(SubRegSize));
-      }
-
-      // If backwards, then we need to adjust the starting address because
-      // set{p, m, e} memset forwards, so we need to slide this bad boy
-      // back like: (address - count) + element size.
-      //
-      // This lets us offset the address such that we can treat a backwards
-      // memset as if it were a forwards one.
-      if (IsBackwards) {
-        sub(TMP2, TMP2, TMP1);
+      // If backwards, adjust the starting address because set{p, m, e} memset forwards:
+      // (address - count) + element size.
+      if (IsBackwards && Op->Prefix.IsInvalid()) {
+        sub(TMP2, MemReg.X(), TMP1);
         add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+      } else {
+        SetupTMP2();
+        if (IsBackwards) {
+          sub(TMP2, TMP2, TMP1);
+          add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+        }
       }
 
       // Unfortunately set operations fiddle with NZCV, so we need to preserve it.
@@ -3353,16 +3652,14 @@ void Arm64JITCore::EmitMemSetBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     }
   }
 
+  // For backwards fills, advance TMP2 to the exclusive high end of the first element so
+  // pre-indexed stores walk monotonically downward in exact x86 DF=1 order.
+  SetupTMP2(IsBackwards ? Size : 0);
+
   ARMEmitter::Register LenReg = Length;
   if (LengthIsInline) {
     LoadConstant(ARMEmitter::Size::i64Bit, TMP1, ConstLen);
     LenReg = TMP1.R();
-  }
-
-  if (IsBackwards) {
-    // Advance TMP2 to the exclusive high end of the first element so pre-indexed stores
-    // walk monotonically downward in exact x86 DF=1 order.
-    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
   }
 
   // Replicate fill value into VTMP2 (use zero-latency movi when Value is zero).
@@ -3809,12 +4106,13 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   auto FinalizeAddresses = [&] {
     if (LengthIsInline) {
       const uint64_t ByteDelta = ConstLen << Shift;
+      const bool FitsAddSub = ARMEmitter::IsImmAddSub(ByteDelta);
       auto EmitConstDelta = [&](ARMEmitter::Register Out, ARMEmitter::Register Base) {
         if (ByteDelta == 0) {
           if (Out != Base) {
             mov(Out.X(), Base.X());
           }
-        } else if (ByteDelta <= 4095) {
+        } else if (FitsAddSub) {
           if (IsBackwards) {
             sub(ARMEmitter::Size::i64Bit, Out, Base, static_cast<uint32_t>(ByteDelta));
           } else {
@@ -3828,7 +4126,7 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
           }
         }
       };
-      if (ByteDelta > 4095) {
+      if (ByteDelta != 0 && !FitsAddSub) {
         LoadConstant(ARMEmitter::Size::i64Bit, TMP4, ByteDelta);
       }
       if (Dst0 != MemRegSrc) {
@@ -3874,6 +4172,33 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
       stp<ARMEmitter::IndexType::PRE>(VTMP1.Q(), VTMP2.Q(), TMP2, -32);
     } else {
       LoadVectorPairPostIndex(VTMP1, VTMP2, TMP3.R(), 32);
+      stp<ARMEmitter::IndexType::POST>(VTMP1.Q(), VTMP2.Q(), TMP2, 32);
+    }
+  };
+
+  auto Copy64 = [&] {
+    if (!CTX->HostFeatures.HasSlowVectorPairLoads) {
+      Copy32();
+      Copy32();
+      return;
+    }
+    // Fuse the two 32-byte source pointer updates into one +/-64 update while preserving
+    // chunk store-before-next-load overlap safety and identical fault ordering.
+    if (IsBackwards) {
+      sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 64);
+      ldr(VTMP1.Q(), TMP3, 32);
+      ldr(VTMP2.Q(), TMP3, 48);
+      stp<ARMEmitter::IndexType::PRE>(VTMP1.Q(), VTMP2.Q(), TMP2, -32);
+      ldr(VTMP1.Q(), TMP3, 0);
+      ldr(VTMP2.Q(), TMP3, 16);
+      stp<ARMEmitter::IndexType::PRE>(VTMP1.Q(), VTMP2.Q(), TMP2, -32);
+    } else {
+      ldr(VTMP1.Q(), TMP3, 0);
+      ldr(VTMP2.Q(), TMP3, 16);
+      stp<ARMEmitter::IndexType::POST>(VTMP1.Q(), VTMP2.Q(), TMP2, 32);
+      ldr(VTMP1.Q(), TMP3, 32);
+      ldr(VTMP2.Q(), TMP3, 48);
+      add(ARMEmitter::Size::i64Bit, TMP3, TMP3, 64);
       stp<ARMEmitter::IndexType::POST>(VTMP1.Q(), VTMP2.Q(), TMP2, 32);
     }
   };
@@ -3992,35 +4317,50 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
           strb(TMP4.W(), MemRegDest, Off);
         }
       } else {
-        add(ARMEmitter::Size::i64Bit, TMP2, MemRegDest.X(), Size);
-        add(ARMEmitter::Size::i64Bit, TMP3, MemRegSrc.X(), Size);
+        ARMEmitter::Register BaseDest = MemRegDest;
+        ARMEmitter::Register BaseSrc = MemRegSrc;
+        int32_t Off = static_cast<int32_t>(Size);
+        if (TotalBytes >= 32) {
+          add(ARMEmitter::Size::i64Bit, TMP2, MemRegDest.X(), Size);
+          add(ARMEmitter::Size::i64Bit, TMP3, MemRegSrc.X(), Size);
+          BaseDest = TMP2;
+          BaseSrc = TMP3;
+          Off = 0;
+        }
         while (Rem >= 32) {
-          Copy32();
+          Off -= 32;
+          LoadVectorPair(VTMP1, VTMP2, BaseSrc, Off);
+          stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP2.Q(), BaseDest, Off);
           Rem -= 32;
         }
         if (Rem >= 16) {
-          ldr<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP3, -16);
-          str<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP2, -16);
+          Off -= 16;
+          ldur(VTMP1.Q(), BaseSrc, Off);
+          stur(VTMP1.Q(), BaseDest, Off);
           Rem -= 16;
         }
         if (Rem >= 8) {
-          ldr<ARMEmitter::IndexType::PRE>(TMP4, TMP3, -8);
-          str<ARMEmitter::IndexType::PRE>(TMP4, TMP2, -8);
+          Off -= 8;
+          ldur(TMP4, BaseSrc, Off);
+          stur(TMP4, BaseDest, Off);
           Rem -= 8;
         }
         if (Rem >= 4) {
-          ldr<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -4);
-          str<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -4);
+          Off -= 4;
+          ldur(TMP4.W(), BaseSrc, Off);
+          stur(TMP4.W(), BaseDest, Off);
           Rem -= 4;
         }
         if (Rem >= 2) {
-          ldrh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -2);
-          strh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -2);
+          Off -= 2;
+          ldurh(TMP4.W(), BaseSrc, Off);
+          sturh(TMP4.W(), BaseDest, Off);
           Rem -= 2;
         }
         if (Rem >= 1) {
-          ldrb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -1);
-          strb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -1);
+          Off -= 1;
+          ldurb(TMP4.W(), BaseSrc, Off);
+          sturb(TMP4.W(), BaseDest, Off);
         }
       }
 
@@ -4036,13 +4376,11 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
       return;
     }
 
-    if (CTX->HostFeatures.SupportsMOPS && TotalBytes <= 4095) {
-      mov(TMP2, MemRegDest.X());
-      mov(TMP3, MemRegSrc.X());
+    if (CTX->HostFeatures.SupportsMOPS && ARMEmitter::IsImmAddSub(TotalBytes)) {
       ARMEmitter::ForwardLabel OverlapCase {};
       mrs(TMP4, ARMEmitter::SystemRegister::NZCV);
-      sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP3);
-      cmp(ARMEmitter::Size::i64Bit, TMP1, TotalBytes);
+      sub(ARMEmitter::Size::i64Bit, TMP1, MemRegDest, MemRegSrc);
+      cmp(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint32_t>(TotalBytes));
       LoadConstant(ARMEmitter::Size::i64Bit, TMP1, TotalBytes);
       if (CTX->HostFeatures.SupportsHBC) {
         (void)bc(ARMEmitter::Condition::CC_LT, &OverlapCase);
@@ -4050,10 +4388,19 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
         (void)b(ARMEmitter::Condition::CC_LT, &OverlapCase);
       }
       if (IsBackwards) {
-        sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
-        sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
-        add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
-        add(ARMEmitter::Size::i64Bit, TMP3, TMP3, Size);
+        const uint64_t BackDelta = TotalBytes - Size;
+        if (ARMEmitter::IsImmAddSub(BackDelta)) {
+          sub(ARMEmitter::Size::i64Bit, TMP2, MemRegDest, static_cast<uint32_t>(BackDelta));
+          sub(ARMEmitter::Size::i64Bit, TMP3, MemRegSrc, static_cast<uint32_t>(BackDelta));
+        } else {
+          sub(ARMEmitter::Size::i64Bit, TMP2, MemRegDest, TMP1);
+          sub(ARMEmitter::Size::i64Bit, TMP3, MemRegSrc, TMP1);
+          add(ARMEmitter::Size::i64Bit, TMP2, TMP2, Size);
+          add(ARMEmitter::Size::i64Bit, TMP3, TMP3, Size);
+        }
+      } else {
+        mov(TMP2, MemRegDest.X());
+        mov(TMP3, MemRegSrc.X());
       }
       cpyfp(TMP2, TMP3, TMP1);
       cpyfm(TMP2, TMP3, TMP1);
@@ -4092,67 +4439,73 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     LoadConstant(ARMEmitter::Size::i64Bit, TMP4, TotalBytes / 64);
     ARMEmitter::BackwardLabel Loop64 {};
     (void)Bind(&Loop64);
-    Copy32();
-    Copy32();
+    Copy64();
     sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, 1);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &Loop64);
 
     const uint32_t Rem = static_cast<uint32_t>(TotalBytes % 64);
-    if (Rem & 32) {
-      Copy32();
-    }
-    if (Rem & 16) {
-      if (IsBackwards) {
-        ldr<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP3, -16);
-        str<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP2, -16);
-      } else {
-        ldr<ARMEmitter::IndexType::POST>(VTMP1.Q(), TMP3, 16);
-        str<ARMEmitter::IndexType::POST>(VTMP1.Q(), TMP2, 16);
+    if (!IsBackwards) {
+      uint32_t Off = 0;
+      if (Rem & 32) {
+        LoadVectorPair(VTMP1, VTMP2, TMP3.R(), Off);
+        stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP2.Q(), TMP2, Off);
+        Off += 32;
       }
-    }
-    if (Rem & 8) {
-      if (IsBackwards) {
-        ldr<ARMEmitter::IndexType::PRE>(TMP4, TMP3, -8);
-        str<ARMEmitter::IndexType::PRE>(TMP4, TMP2, -8);
-      } else if ((Rem & 7) == 0) {
-        ldr(TMP4, TMP3, 0);
-        str(TMP4, TMP2, 0);
-      } else {
-        ldr<ARMEmitter::IndexType::POST>(TMP4, TMP3, 8);
-        str<ARMEmitter::IndexType::POST>(TMP4, TMP2, 8);
+      if (Rem & 16) {
+        ldr(VTMP1.Q(), TMP3, Off);
+        str(VTMP1.Q(), TMP2, Off);
+        Off += 16;
       }
-    }
-    if (Rem & 4) {
-      if (IsBackwards) {
-        ldr<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -4);
-        str<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -4);
-      } else if ((Rem & 3) == 0) {
-        ldr(TMP4.W(), TMP3, 0);
-        str(TMP4.W(), TMP2, 0);
-      } else {
-        ldr<ARMEmitter::IndexType::POST>(TMP4.W(), TMP3, 4);
-        str<ARMEmitter::IndexType::POST>(TMP4.W(), TMP2, 4);
+      if (Rem & 8) {
+        ldr(TMP4, TMP3, Off);
+        str(TMP4, TMP2, Off);
+        Off += 8;
       }
-    }
-    if (Rem & 2) {
-      if (IsBackwards) {
-        ldrh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -2);
-        strh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -2);
-      } else if ((Rem & 1) == 0) {
-        ldrh(TMP4.W(), TMP3, 0);
-        strh(TMP4.W(), TMP2, 0);
-      } else {
-        ldrh<ARMEmitter::IndexType::POST>(TMP4.W(), TMP3, 2);
-        strh<ARMEmitter::IndexType::POST>(TMP4.W(), TMP2, 2);
+      if (Rem & 4) {
+        ldr(TMP4.W(), TMP3, Off);
+        str(TMP4.W(), TMP2, Off);
+        Off += 4;
       }
-    }
-    if (Rem & 1) {
-      if (IsBackwards) {
-        ldrb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, -1);
-        strb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, -1);
-      } else {
-        ldrb(TMP4.W(), TMP3, 0);
-        strb(TMP4.W(), TMP2, 0);
+      if (Rem & 2) {
+        ldrh(TMP4.W(), TMP3, Off);
+        strh(TMP4.W(), TMP2, Off);
+        Off += 2;
+      }
+      if (Rem & 1) {
+        ldrb(TMP4.W(), TMP3, Off);
+        strb(TMP4.W(), TMP2, Off);
+      }
+    } else {
+      int32_t Off = 0;
+      if (Rem & 32) {
+        Off -= 32;
+        LoadVectorPair(VTMP1, VTMP2, TMP3.R(), Off);
+        stp<ARMEmitter::IndexType::OFFSET>(VTMP1.Q(), VTMP2.Q(), TMP2, Off);
+      }
+      if (Rem & 16) {
+        Off -= 16;
+        ldur(VTMP1.Q(), TMP3, Off);
+        stur(VTMP1.Q(), TMP2, Off);
+      }
+      if (Rem & 8) {
+        Off -= 8;
+        ldur(TMP4, TMP3, Off);
+        stur(TMP4, TMP2, Off);
+      }
+      if (Rem & 4) {
+        Off -= 4;
+        ldur(TMP4.W(), TMP3, Off);
+        stur(TMP4.W(), TMP2, Off);
+      }
+      if (Rem & 2) {
+        Off -= 2;
+        ldurh(TMP4.W(), TMP3, Off);
+        sturh(TMP4.W(), TMP2, Off);
+      }
+      if (Rem & 1) {
+        Off -= 1;
+        ldurb(TMP4.W(), TMP3, Off);
+        sturb(TMP4.W(), TMP2, Off);
       }
     }
 
@@ -4182,28 +4535,24 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
     // to the non-mops copy handler. Since the overlap check needs to
     // make use of NZCV, we need to save it. This can be avoided with
     // ARMv9.6+'s FEAT_CMPBR, but alas, we don't have access to that right now.
-    //
-    // NOTE: That we need to temporarily trash TMP1 and restore it after the
-    //       comparison.
     ARMEmitter::ForwardLabel OverlapCase {};
     mrs(TMP4, ARMEmitter::SystemRegister::NZCV);
     sub(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP3);
     // Length counts elements, while the distance is in bytes.
     cmp(ARMEmitter::Size::i64Bit, TMP1, Length.X(), ARMEmitter::ShiftType::LSL, Shift);
-    mov(TMP1, Length.X());
+    // Materialize byte count directly into TMP1 before the branch (LSL/MOV preserve NZCV).
+    if (Size > 1) {
+      lsl(ARMEmitter::Size::i64Bit, TMP1, Length, Shift);
+    } else {
+      mov(TMP1, Length.X());
+    }
     if (CTX->HostFeatures.SupportsHBC) {
       (void)bc(ARMEmitter::Condition::CC_LT, &OverlapCase);
     } else {
       (void)b(ARMEmitter::Condition::CC_LT, &OverlapCase);
     }
 
-    // If doing something larger than a byte copy, then we need to scale
-    // the counter value accordingly to convert it to bytes.
-    if (Size > 1) {
-      lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, Shift);
-    }
-
-    // Adjust addresses so that we treat the backward copy as a forward copy
+    // Adjust addresses so that we treat the backward copy as a forward copy.
     if (IsBackwards) {
       sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
       sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
@@ -4262,8 +4611,7 @@ void Arm64JITCore::EmitMemCpyBody(const IR::IROp_Header* IROp, IR::Ref Node, int
   (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &Tail64);
 
   (void)Bind(&Loop64);
-  Copy32();
-  Copy32();
+  Copy64();
   sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, 1);
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &Loop64);
 
@@ -4540,19 +4888,33 @@ DEF_OP(VStoreNonTemporal) {
   const auto Offset = Op->Offset;
 
   auto EmitSVEStoreNT = [&](ARMEmitter::PRegisterZero GoverningPredicate) {
-    const int32_t VL = static_cast<int32_t>(CTX->HostFeatures.SVEVectorLengthInBytes);
-    if (Offset == 0 || (VL > 0 && (Offset % VL) == 0 && (Offset / VL) >= -8 && (Offset / VL) <= 7)) {
-      const auto OffsetScaled = Offset == 0 ? 0 : Offset / VL;
+    const int64_t SignedOffset = Offset;
+    const int64_t VL = static_cast<int64_t>(CTX->HostFeatures.SVEVectorLengthInBytes);
+    if (SignedOffset == 0 || (VL > 0 && (SignedOffset % VL) == 0 && (SignedOffset / VL) >= -8 && (SignedOffset / VL) <= 7)) {
+      const auto OffsetScaled = SignedOffset == 0 ? 0 : static_cast<int32_t>(SignedOffset / VL);
       stnt1b(Value.Z(), GoverningPredicate, MemReg, OffsetScaled);
-    } else if (Offset > 0 && Offset < 4096) {
-      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(Offset));
+    } else if (SignedOffset > 0 && ARMEmitter::IsImmAddSub(static_cast<uint64_t>(SignedOffset))) {
+      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(SignedOffset));
       stnt1b(Value.Z(), GoverningPredicate, TMP1, 0);
-    } else if (Offset < 0 && Offset > -4096) {
-      sub(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(-Offset));
+    } else if (SignedOffset < 0 && ARMEmitter::IsImmAddSub(static_cast<uint64_t>(-SignedOffset))) {
+      sub(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(-SignedOffset));
       stnt1b(Value.Z(), GoverningPredicate, TMP1, 0);
     } else {
-      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<int64_t>(Offset));
-      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, TMP1);
+      if (VL > 0 && (SignedOffset % VL) == 0) {
+        const int64_t Page = SignedOffset >= 0 ? ((SignedOffset + 2048) & ~4095LL) : -(((-SignedOffset) + 2048) & ~4095LL);
+        const int64_t Rem = SignedOffset - Page;
+        const uint64_t AbsPage = Page >= 0 ? static_cast<uint64_t>(Page) : static_cast<uint64_t>(-Page);
+        if (AbsPage != 0 && ARMEmitter::IsImmAddSub(AbsPage) && (Rem % VL) == 0 && (Rem / VL) >= -8 && (Rem / VL) <= 7) {
+          if (Page >= 0) {
+            add(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(AbsPage));
+          } else {
+            sub(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(AbsPage));
+          }
+          stnt1b(Value.Z(), GoverningPredicate, TMP1, static_cast<int32_t>(Rem / VL));
+          return;
+        }
+      }
+      EmitAddConst64(*this, TMP1, MemReg, static_cast<uint64_t>(SignedOffset), TMP1);
       stnt1b(Value.Z(), GoverningPredicate, TMP1, 0);
     }
   };
@@ -4563,7 +4925,7 @@ DEF_OP(VStoreNonTemporal) {
     EmitSVEStoreNT(PRED_TMP_16B.Zeroing());
   } else {
     // Treat the non-temporal store as a regular vector store in this case for compatibility
-    str(Value.Q(), MemReg, Offset);
+    EmitQWordConstMem(*this, Value, MemReg, static_cast<uint64_t>(static_cast<int64_t>(Offset)), TMP1, /*IsStore=*/true);
   }
 }
 
@@ -4596,19 +4958,33 @@ DEF_OP(VLoadNonTemporal) {
   const auto Offset = Op->Offset;
 
   auto EmitSVELoadNT = [&](ARMEmitter::PRegisterZero GoverningPredicate) {
-    const int32_t VL = static_cast<int32_t>(CTX->HostFeatures.SVEVectorLengthInBytes);
-    if (Offset == 0 || (VL > 0 && (Offset % VL) == 0 && (Offset / VL) >= -8 && (Offset / VL) <= 7)) {
-      const auto OffsetScaled = Offset == 0 ? 0 : Offset / VL;
+    const int64_t SignedOffset = Offset;
+    const int64_t VL = static_cast<int64_t>(CTX->HostFeatures.SVEVectorLengthInBytes);
+    if (SignedOffset == 0 || (VL > 0 && (SignedOffset % VL) == 0 && (SignedOffset / VL) >= -8 && (SignedOffset / VL) <= 7)) {
+      const auto OffsetScaled = SignedOffset == 0 ? 0 : static_cast<int32_t>(SignedOffset / VL);
       ldnt1b(Dst.Z(), GoverningPredicate, MemReg, OffsetScaled);
-    } else if (Offset > 0 && Offset < 4096) {
-      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(Offset));
+    } else if (SignedOffset > 0 && ARMEmitter::IsImmAddSub(static_cast<uint64_t>(SignedOffset))) {
+      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(SignedOffset));
       ldnt1b(Dst.Z(), GoverningPredicate, TMP1, 0);
-    } else if (Offset < 0 && Offset > -4096) {
-      sub(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(-Offset));
+    } else if (SignedOffset < 0 && ARMEmitter::IsImmAddSub(static_cast<uint64_t>(-SignedOffset))) {
+      sub(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(-SignedOffset));
       ldnt1b(Dst.Z(), GoverningPredicate, TMP1, 0);
     } else {
-      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<int64_t>(Offset));
-      add(ARMEmitter::Size::i64Bit, TMP1, MemReg, TMP1);
+      if (VL > 0 && (SignedOffset % VL) == 0) {
+        const int64_t Page = SignedOffset >= 0 ? ((SignedOffset + 2048) & ~4095LL) : -(((-SignedOffset) + 2048) & ~4095LL);
+        const int64_t Rem = SignedOffset - Page;
+        const uint64_t AbsPage = Page >= 0 ? static_cast<uint64_t>(Page) : static_cast<uint64_t>(-Page);
+        if (AbsPage != 0 && ARMEmitter::IsImmAddSub(AbsPage) && (Rem % VL) == 0 && (Rem / VL) >= -8 && (Rem / VL) <= 7) {
+          if (Page >= 0) {
+            add(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(AbsPage));
+          } else {
+            sub(ARMEmitter::Size::i64Bit, TMP1, MemReg, static_cast<uint32_t>(AbsPage));
+          }
+          ldnt1b(Dst.Z(), GoverningPredicate, TMP1, static_cast<int32_t>(Rem / VL));
+          return;
+        }
+      }
+      EmitAddConst64(*this, TMP1, MemReg, static_cast<uint64_t>(SignedOffset), TMP1);
       ldnt1b(Dst.Z(), GoverningPredicate, TMP1, 0);
     }
   };
@@ -4618,8 +4994,8 @@ DEF_OP(VLoadNonTemporal) {
   } else if (Is128Bit && HostSupportsSVE128) {
     EmitSVELoadNT(PRED_TMP_16B.Zeroing());
   } else {
-    // Treat the non-temporal store as a regular vector store in this case for compatibility
-    ldr(Dst.Q(), MemReg, Offset);
+    // Treat the non-temporal load as a regular vector load in this case for compatibility
+    EmitQWordConstMem(*this, Dst, MemReg, static_cast<uint64_t>(static_cast<int64_t>(Offset)), TMP1, /*IsStore=*/false);
   }
 }
 

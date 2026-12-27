@@ -495,7 +495,7 @@
     },
     "positive rep movsw": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 50,
+      "ExpectedInstructionCount": 49,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -507,15 +507,14 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0xac",
+        "cbz x7, #+0xa8",
         "mov x1, x11",
         "mov x2, x10",
         "mrs x3, nzcv",
         "sub x0, x1, x2",
         "cmp x0, x7, lsl #1",
-        "mov x0, x7",
-        "bc.lt #+0x1c",
-        "lsl x0, x0, #1",
+        "lsl x0, x7, #1",
+        "bc.lt #+0x18",
         "cpyfp [x1]!, [x2]!, x0!",
         "cpyfm [x1]!, [x2]!, x0!",
         "cpyfe [x1]!, [x2]!, x0!",
@@ -559,7 +558,7 @@
     },
     "positive rep movsd": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 47,
+      "ExpectedInstructionCount": 46,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -571,15 +570,14 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0xa0",
+        "cbz x7, #+0x9c",
         "mov x1, x11",
         "mov x2, x10",
         "mrs x3, nzcv",
         "sub x0, x1, x2",
         "cmp x0, x7, lsl #2",
-        "mov x0, x7",
-        "bc.lt #+0x1c",
-        "lsl x0, x0, #2",
+        "lsl x0, x7, #2",
+        "bc.lt #+0x18",
         "cpyfp [x1]!, [x2]!, x0!",
         "cpyfm [x1]!, [x2]!, x0!",
         "cpyfe [x1]!, [x2]!, x0!",
@@ -620,7 +618,7 @@
     },
     "positive rep movsq": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 44,
+      "ExpectedInstructionCount": 43,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -632,15 +630,14 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0x94",
+        "cbz x7, #+0x90",
         "mov x1, x11",
         "mov x2, x10",
         "mrs x3, nzcv",
         "sub x0, x1, x2",
         "cmp x0, x7, lsl #3",
-        "mov x0, x7",
-        "bc.lt #+0x1c",
-        "lsl x0, x0, #3",
+        "lsl x0, x7, #3",
+        "bc.lt #+0x18",
         "cpyfp [x1]!, [x2]!, x0!",
         "cpyfm [x1]!, [x2]!, x0!",
         "cpyfe [x1]!, [x2]!, x0!",
@@ -750,7 +747,7 @@
     },
     "negative rep movsw": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 56,
+      "ExpectedInstructionCount": 55,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -762,15 +759,14 @@
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0xc4",
+        "cbz x7, #+0xc0",
         "mov x1, x11",
         "mov x2, x10",
         "mrs x3, nzcv",
         "sub x0, x1, x2",
         "cmp x0, x7, lsl #1",
-        "mov x0, x7",
-        "bc.lt #+0x2c",
-        "lsl x0, x0, #1",
+        "lsl x0, x7, #1",
+        "bc.lt #+0x28",
         "sub x1, x1, x0",
         "sub x2, x2, x0",
         "add x1, x1, #0x2 (2)",
@@ -820,7 +816,7 @@
     },
     "negative rep movsd": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 53,
+      "ExpectedInstructionCount": 52,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -832,15 +828,14 @@
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0xb8",
+        "cbz x7, #+0xb4",
         "mov x1, x11",
         "mov x2, x10",
         "mrs x3, nzcv",
         "sub x0, x1, x2",
         "cmp x0, x7, lsl #2",
-        "mov x0, x7",
-        "bc.lt #+0x2c",
-        "lsl x0, x0, #2",
+        "lsl x0, x7, #2",
+        "bc.lt #+0x28",
         "sub x1, x1, x0",
         "sub x2, x2, x0",
         "add x1, x1, #0x4 (4)",
@@ -887,7 +882,7 @@
     },
     "negative rep movsq": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 50,
+      "ExpectedInstructionCount": 49,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -899,15 +894,14 @@
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0xac",
+        "cbz x7, #+0xa8",
         "mov x1, x11",
         "mov x2, x10",
         "mrs x3, nzcv",
         "sub x0, x1, x2",
         "cmp x0, x7, lsl #3",
-        "mov x0, x7",
-        "bc.lt #+0x2c",
-        "lsl x0, x0, #3",
+        "lsl x0, x7, #3",
+        "bc.lt #+0x28",
         "sub x1, x1, x0",
         "sub x2, x2, x0",
         "add x1, x1, #0x8 (8)",
@@ -964,8 +958,8 @@
         "mov w20, #0x1",
         "strb w20, [x28, #1018]",
         "cbz x7, #+0x20",
-        "mov x1, x11",
         "mov x0, x7",
+        "mov x1, x11",
         "mrs x2, nzcv",
         "setp [x1]!, x0!, x4",
         "setm [x1]!, x0!, x4",
@@ -1088,7 +1082,7 @@
     },
     "negative rep stosb": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 13,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -1100,10 +1094,9 @@
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0x28",
-        "mov x1, x11",
+        "cbz x7, #+0x24",
         "mov x0, x7",
-        "sub x1, x1, x0",
+        "sub x1, x11, x0",
         "add x1, x1, #0x1 (1)",
         "mrs x2, nzcv",
         "setp [x1]!, x0!, x4",
@@ -1116,7 +1109,7 @@
     },
     "negative rep stosw": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 26,
+      "ExpectedInstructionCount": 25,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -1128,9 +1121,8 @@
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0x58",
-        "mov x1, x11",
-        "add x1, x1, #0x2 (2)",
+        "cbz x7, #+0x54",
+        "add x1, x11, #0x2 (2)",
         "dup v1.8h, w4",
         "lsr x2, x7, #5",
         "cbz x2, #+0x1c",
@@ -1156,7 +1148,7 @@
     },
     "negative rep stosd": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 24,
+      "ExpectedInstructionCount": 23,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -1168,9 +1160,8 @@
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0x50",
-        "mov x1, x11",
-        "add x1, x1, #0x4 (4)",
+        "cbz x7, #+0x4c",
+        "add x1, x11, #0x4 (4)",
         "dup v1.4s, w4",
         "lsr x2, x7, #4",
         "cbz x2, #+0x1c",
@@ -1194,7 +1185,7 @@
     },
     "negative rep stosq": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 22,
+      "ExpectedInstructionCount": 21,
       "Comment": [
         "When direction flag is a compile time constant we can optimize",
         "loads and stores can turn in to post-increment when known"
@@ -1206,9 +1197,8 @@
       "ExpectedArm64ASM": [
         "mov x20, #0xffffffffffffffff",
         "strb w20, [x28, #1018]",
-        "cbz x7, #+0x48",
-        "mov x1, x11",
-        "add x1, x1, #0x8 (8)",
+        "cbz x7, #+0x44",
+        "add x1, x11, #0x8 (8)",
         "dup v1.2d, x4",
         "lsr x2, x7, #3",
         "cbz x2, #+0x1c",
