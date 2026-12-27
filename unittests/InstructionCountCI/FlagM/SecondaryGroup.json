@@ -249,8 +249,8 @@
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "ldsetalb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
+        "ldsetalb w20, w21, [x4]",
+        "eor x20, x21, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -259,8 +259,8 @@
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "ldsetalb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
+        "ldsetalb w20, w21, [x4]",
+        "eor x20, x21, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -269,8 +269,8 @@
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "ldsetalb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
+        "ldsetalb w20, w21, [x4]",
+        "eor x20, x21, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -280,8 +280,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80",
         "add x21, x4, #0x1 (1)",
-        "ldsetalb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
+        "ldsetalb w20, w22, [x21]",
+        "eor x20, x22, #0x80",
         "rmif x20, #6, #nzCv"
       ]
     },
@@ -291,8 +291,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80",
         "add x21, x4, #0x3 (3)",
-        "ldsetalb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
+        "ldsetalb w20, w22, [x21]",
+        "eor x20, x22, #0x80",
         "rmif x20, #6, #nzCv"
       ]
     },
@@ -302,8 +302,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80",
         "add x21, x4, #0x7 (7)",
-        "ldsetalb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
+        "ldsetalb w20, w22, [x21]",
+        "eor x20, x22, #0x80",
         "rmif x20, #6, #nzCv"
       ]
     },
@@ -432,8 +432,8 @@
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "ldclralb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
+        "ldclralb w20, w21, [x4]",
+        "eor x20, x21, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -442,8 +442,8 @@
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "ldclralb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
+        "ldclralb w20, w21, [x4]",
+        "eor x20, x21, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -452,8 +452,8 @@
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "ldclralb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
+        "ldclralb w20, w21, [x4]",
+        "eor x20, x21, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -463,8 +463,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80",
         "add x21, x4, #0x1 (1)",
-        "ldclralb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
+        "ldclralb w20, w22, [x21]",
+        "eor x20, x22, #0x80",
         "rmif x20, #6, #nzCv"
       ]
     },
@@ -474,8 +474,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80",
         "add x21, x4, #0x3 (3)",
-        "ldclralb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
+        "ldclralb w20, w22, [x21]",
+        "eor x20, x22, #0x80",
         "rmif x20, #6, #nzCv"
       ]
     },
@@ -485,8 +485,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80",
         "add x21, x4, #0x7 (7)",
-        "ldclralb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
+        "ldclralb w20, w22, [x21]",
+        "eor x20, x22, #0x80",
         "rmif x20, #6, #nzCv"
       ]
     },
@@ -603,8 +603,8 @@
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "ldeoralb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
+        "ldeoralb w20, w21, [x4]",
+        "eor x20, x21, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -613,8 +613,8 @@
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "ldeoralb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
+        "ldeoralb w20, w21, [x4]",
+        "eor x20, x21, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -623,8 +623,8 @@
       "Comment": "GROUP8 0x0F 0xBA /6",
       "ExpectedArm64ASM": [
         "mov w20, #0x1",
-        "ldeoralb w20, w20, [x4]",
-        "eor x20, x20, #0x1",
+        "ldeoralb w20, w21, [x4]",
+        "eor x20, x21, #0x1",
         "rmif x20, #63, #nzCv"
       ]
     },
@@ -634,8 +634,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80",
         "add x21, x4, #0x1 (1)",
-        "ldeoralb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
+        "ldeoralb w20, w22, [x21]",
+        "eor x20, x22, #0x80",
         "rmif x20, #6, #nzCv"
       ]
     },
@@ -645,8 +645,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80",
         "add x21, x4, #0x3 (3)",
-        "ldeoralb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
+        "ldeoralb w20, w22, [x21]",
+        "eor x20, x22, #0x80",
         "rmif x20, #6, #nzCv"
       ]
     },
@@ -656,8 +656,8 @@
       "ExpectedArm64ASM": [
         "mov w20, #0x80",
         "add x21, x4, #0x7 (7)",
-        "ldeoralb w20, w20, [x21]",
-        "eor x20, x20, #0x80",
+        "ldeoralb w20, w22, [x21]",
+        "eor x20, x22, #0x80",
         "rmif x20, #6, #nzCv"
       ]
     },
