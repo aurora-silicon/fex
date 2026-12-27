@@ -899,53 +899,49 @@ DEF_OP(StoreNZCV) {
 DEF_OP(StoreAPFLG) {
   auto Op = IROp->C<IR::IROp_StoreAPFLG>();
 
-  // No MSR: an ADDS of T + T computes PF/AF in hardware, and RMIF puts the
-  // rest of NZCV back (RMIF keeps PF/AF). With T = (AF << 3) | (AF XNOR PF)
-  // in the low bits, the sum has bit 4 = AF (the carry out of bit 3), and a
-  // low byte of even parity exactly when PF is set.
+  // (!PF) - (AF << 2) borrows across bit 3 exactly when AF is set.
+  // The low byte is 0x00 or 0xfc for even parity and 0x01 or 0xfd for odd.
+  // RMIF restores NZCV without disturbing the computed PF and AF.
   mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
 
   uint64_t AFConst {};
-  if ((Op->Mask & 2) && IsInlineConstant(Op->AF, &AFConst) && AFConst == 0) {
-    // AF = 0: a compare of !PF with zero borrows nothing, and 0/1 has even/odd parity.
-    uint64_t PFConst {};
-    if ((Op->Mask & 1) && IsInlineConstant(Op->PF, &PFConst)) {
-      const bool PFIsZero = (Op->Mask & 4) ? (PFConst != 0) : (PFConst == 0);
-      if (PFIsZero) {
-        movz(ARMEmitter::Size::i32Bit, TMP2, 1);
-        cmp(ARMEmitter::Size::i32Bit, TMP2, 0);
-      } else {
-        cmp(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::zr, ARMEmitter::Reg::zr);
-      }
-      rmif(TMP1, 28, 0xf);
-      return;
+  const bool ZeroAF = (Op->Mask & 2) && IsInlineConstant(Op->AF, &AFConst) && AFConst == 0;
+  ARMEmitter::Register AF = TMP3;
+  if (!(Op->Mask & 2)) {
+    ubfx(ARMEmitter::Size::i32Bit, TMP3, TMP1, 27, 1);
+  } else if (!ZeroAF) {
+    AF = GetReg(Op->AF);
+  }
+
+  uint64_t PFConst {};
+  ARMEmitter::Register PFInv = TMP2;
+  if ((Op->Mask & 1) && IsInlineConstant(Op->PF, &PFConst)) {
+    const bool PFIsZero = (Op->Mask & 4) ? (PFConst != 0) : (PFConst == 0);
+    if (PFIsZero) {
+      movz(ARMEmitter::Size::i32Bit, TMP2, 1);
+    } else {
+      PFInv = ARMEmitter::Reg::zr;
     }
-    auto PFInv = GetReg(Op->PF);
+  } else {
+    if (Op->Mask & 1) {
+      PFInv = GetReg(Op->PF);
+    } else {
+      ubfx(ARMEmitter::Size::i32Bit, TMP2, TMP1, 26, 1);
+    }
     if (!(Op->Mask & 4)) {
       eor(ARMEmitter::Size::i32Bit, TMP2, PFInv, 1);
       PFInv = TMP2;
     }
-    cmp(ARMEmitter::Size::i32Bit, PFInv, 0);
-    rmif(TMP1, 28, 0xf);
-    return;
   }
 
-  ARMEmitter::Register PF = TMP2;
-  ARMEmitter::Register AF = TMP3;
-  if (Op->Mask & 1) {
-    PF = GetReg(Op->PF);
+  if (!ZeroAF) {
+    cmp(ARMEmitter::Size::i32Bit, PFInv, AF, ARMEmitter::ShiftType::LSL, 2);
+  } else if (PFInv == ARMEmitter::Reg::zr) {
+    // CMP (immediate) would interpret register 31 as WSP.
+    cmp(ARMEmitter::Size::i32Bit, PFInv, ARMEmitter::Reg::zr);
   } else {
-    ubfx(ARMEmitter::Size::i32Bit, TMP2, TMP1, 26, 1);
+    cmp(ARMEmitter::Size::i32Bit, PFInv, 0);
   }
-  if (Op->Mask & 2) {
-    AF = GetReg(Op->AF);
-  } else {
-    ubfx(ARMEmitter::Size::i32Bit, TMP3, TMP1, 27, 1);
-  }
-  eon(ARMEmitter::Size::i32Bit, TMP4, AF, PF);
-  lsl(ARMEmitter::Size::i32Bit, TMP2, AF, 3);
-  bfi(ARMEmitter::Size::i32Bit, TMP2, TMP4, 0, 1);
-  cmn(ARMEmitter::Size::i32Bit, TMP2, TMP2);
   rmif(TMP1, 28, 0xf);
 }
 
@@ -1385,25 +1381,28 @@ void Arm64JITCore::EmitMaskedStore128Cold(IR::OpSize ElementSize, ARMEmitter::VR
     ImmBase = 0;
   }
 
-  const size_t NumElements = Is32 ? 4 : 2;
-  for (size_t i = 0; i < NumElements; ++i) {
-    ARMEmitter::ForwardLabel Skip {};
-    const uint32_t SignBit = Is32 ? (16 * i + 15) : (32 * i + 31);
-    (void)tbz(TMP3, SignBit, &Skip);
-    if (i == 0) {
-      if (Is32) {
+  if (!Is32) {
+    // The all-zero and all-active cases have already branched away.
+    ARMEmitter::ForwardLabel Lane1Only {};
+    (void)tbz(TMP3, 31, &Lane1Only);
+    str(DataReg.D(), AddrReg, ImmBase);
+    (void)b(&HalfDone);
+    (void)Bind(&Lane1Only);
+    dup(ARMEmitter::ScalarRegSize::i64Bit, VTMP2, DataReg, 1);
+    str(VTMP2.D(), AddrReg, ImmBase + 8);
+  } else {
+    for (size_t i = 0; i < 4; ++i) {
+      ARMEmitter::ForwardLabel Skip {};
+      (void)tbz(TMP3, 16 * i + 15, &Skip);
+      if (i == 0) {
         str(DataReg.S(), AddrReg, ImmBase);
       } else {
-        str(DataReg.D(), AddrReg, ImmBase);
+        // Extract directly into a scalar SIMD register for the store.
+        dup(ARMEmitter::ScalarRegSize::i32Bit, VTMP2, DataReg, i);
+        str(VTMP2.S(), AddrReg, ImmBase + i * 4);
       }
-    } else if (Is32) {
-      umov<ARMEmitter::SubRegSize::i32Bit>(TMP1, DataReg, i);
-      str(TMP1.W(), AddrReg, ImmBase + i * 4);
-    } else {
-      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), DataReg, true);
-      str(TMP1, AddrReg, ImmBase + i * 8);
+      (void)Bind(&Skip);
     }
-    (void)Bind(&Skip);
   }
 
   (void)Bind(&HalfDone);
@@ -1471,8 +1470,22 @@ void Arm64JITCore::EmitVStoreVectorMaskedPairStub(const IR::IROp_Header* IROp, I
   const auto Mask2 = GetVReg(Op->Mask2);
   const auto MemReg = GetReg(Op->Addr);
 
-  EmitMaskedStore128Cold(IROp->ElementSize, Data1, Mask1, MemReg, 0, /*MaskPrepackedInTMP3=*/false, /*CheckHalfAllOnes=*/true);
-  EmitMaskedStore128Cold(IROp->ElementSize, Data2, Mask2, MemReg, 16, /*MaskPrepackedInTMP3=*/false, /*CheckHalfAllOnes=*/true);
+  const bool Is32 = IROp->ElementSize == IR::OpSize::i32Bit;
+  if (Is32) {
+    uzp2(ARMEmitter::SubRegSize::i16Bit, VTMP2.Q(), Mask1.Q(), Mask2.Q());
+  }
+  // For i64Bit, VStoreVectorMaskedPair already packed both halves into VTMP2 via uzp2.
+  fmov(ARMEmitter::Size::i64Bit, TMP3.R(), VTMP2.D());
+  fmov(ARMEmitter::Size::i64Bit, TMP4.R(), VTMP2, true);
+
+  const uint64_t SignMask = Is32 ? 0x8000'8000'8000'8000ULL : 0x8000'0000'8000'0000ULL;
+  orr(ARMEmitter::Size::i64Bit, TMP1, TMP3, TMP4);
+  and_(ARMEmitter::Size::i64Bit, TMP1, TMP1, SignMask);
+  cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &CurrentOpStub->ResumeLabel);
+
+  EmitMaskedStore128Cold(IROp->ElementSize, Data1, Mask1, MemReg, 0, /*MaskPrepackedInTMP3=*/true, /*CheckHalfAllOnes=*/true);
+  mov(TMP3, TMP4);
+  EmitMaskedStore128Cold(IROp->ElementSize, Data2, Mask2, MemReg, 16, /*MaskPrepackedInTMP3=*/true, /*CheckHalfAllOnes=*/true);
 }
 
 DEF_OP(VLoadVectorMasked) {
@@ -1775,8 +1788,8 @@ DEF_OP(VStoreVectorMaskedPair) {
     smax(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), Mask1.Q(), Mask2.Q());
     smaxv(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), VTMP1.Q());
   } else {
-    uzp2(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), Mask1.Q(), Mask2.Q());
-    smaxv(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), VTMP1.Q());
+    uzp2(ARMEmitter::SubRegSize::i32Bit, VTMP2.Q(), Mask1.Q(), Mask2.Q());
+    smaxv(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), VTMP2.Q());
   }
   fmov(ARMEmitter::Size::i32Bit, TMP1.R(), VTMP1.S());
   tbz_OrRestart(TMP1, 31, &Stub.ColdLabel);
@@ -1786,47 +1799,76 @@ DEF_OP(VStoreVectorMaskedPair) {
   BindOrRestart(&Stub.ResumeLabel);
 }
 
+namespace {
+  ARMEmitter::ExtendedMemOperand GatherAddress(Arm64Emitter& Emit, IR::OpSize ElementSize, std::optional<ARMEmitter::Register> BaseAddr,
+                                               ARMEmitter::Register IdxReg, IR::OpSize VectorIndexSize, uint8_t OffsetScale, IR::OpSize AddrSize) {
+    const uint32_t Shift = FEXCore::ilog2(OffsetScale);
+    const size_t ElemBytes = IR::OpSizeToSize(ElementSize);
+
+    // SXTW uses the low 32 bits, even when IdxReg also holds the next index.
+    if (BaseAddr.has_value() && AddrSize == IR::OpSize::i64Bit && (OffsetScale == 1 || OffsetScale == ElemBytes)) {
+      const auto ExtType = VectorIndexSize == IR::OpSize::i32Bit ? ARMEmitter::ExtendedType::SXTW : ARMEmitter::ExtendedType::LSL_64;
+      return {BaseAddr->X(), IdxReg.X(), ExtType, Shift};
+    }
+
+    if (BaseAddr.has_value()) {
+      const auto AddSize = AddrSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+      if (VectorIndexSize == IR::OpSize::i32Bit) {
+        Emit.add(AddSize, IdxReg, *BaseAddr, IdxReg, ARMEmitter::ExtendedType::SXTW, Shift);
+      } else {
+        Emit.add(AddSize, IdxReg, *BaseAddr, IdxReg, ARMEmitter::ShiftType::LSL, Shift);
+      }
+    } else {
+      if (AddrSize == IR::OpSize::i32Bit) {
+        Emit.lsl(ARMEmitter::Size::i32Bit, IdxReg, IdxReg, Shift);
+      } else if (VectorIndexSize == IR::OpSize::i32Bit) {
+        Emit.sbfiz(ARMEmitter::Size::i64Bit, IdxReg, IdxReg, Shift, 32);
+      } else if (Shift != 0) {
+        Emit.lsl(ARMEmitter::Size::i64Bit, IdxReg, IdxReg, Shift);
+      }
+    }
+
+    return {IdxReg.X(), ARMEmitter::IndexType::OFFSET};
+  }
+
+  // All four lanes are active. Consume both index vectors before committing the
+  // destination on the last load, so an earlier fault leaves it untouched.
+  void EmitGather4x32(Arm64Emitter& Emit, ARMEmitter::VRegister Dst, std::optional<ARMEmitter::Register> BaseAddr, ARMEmitter::VRegister IndexLow,
+                      std::optional<ARMEmitter::VRegister> IndexHigh, IR::OpSize IndexSize, uint8_t Scale, IR::OpSize AddrSize) {
+    const auto Address = [&](ARMEmitter::Register Idx) {
+      return GatherAddress(Emit, IR::OpSize::i32Bit, BaseAddr, Idx, IndexSize, Scale, AddrSize);
+    };
+    Emit.fmov(ARMEmitter::Size::i64Bit, TMP1.R(), IndexLow.D());
+    if (IndexSize == IR::OpSize::i32Bit) {
+      Emit.fmov(ARMEmitter::Size::i64Bit, TMP3.R(), IndexLow, true);
+      Emit.lsr(ARMEmitter::Size::i64Bit, TMP2, TMP1, 32);
+    } else {
+      Emit.fmov(ARMEmitter::Size::i64Bit, TMP2.R(), IndexLow, true);
+    }
+    Emit.ldr(VTMP1.S(), Address(TMP1));
+    Emit.ldr(VTMP2.S(), Address(TMP2));
+    if (IndexSize == IR::OpSize::i32Bit) {
+      Emit.lsr(ARMEmitter::Size::i64Bit, TMP1, TMP3, 32);
+    } else {
+      Emit.fmov(ARMEmitter::Size::i64Bit, TMP1.R(), IndexHigh->D());
+      Emit.fmov(ARMEmitter::Size::i64Bit, TMP2.R(), *IndexHigh, true);
+    }
+    Emit.zip1(ARMEmitter::SubRegSize::i32Bit, VTMP1.D(), VTMP1.D(), VTMP2.D());
+    Emit.ldr(VTMP2.S(), Address(IndexSize == IR::OpSize::i32Bit ? TMP3 : TMP1));
+    Emit.ldr(Dst.S(), Address(IndexSize == IR::OpSize::i32Bit ? TMP1 : TMP2));
+    Emit.zip1(ARMEmitter::SubRegSize::i32Bit, Dst.D(), VTMP2.D(), Dst.D());
+    Emit.zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VTMP1.Q(), Dst.Q());
+  }
+
+} // namespace
+
 void Arm64JITCore::EmitGatherLoadScalar(IR::OpSize ElementSize, ARMEmitter::Register DestReg, std::optional<ARMEmitter::Register> BaseAddr,
                                         ARMEmitter::Register IdxReg, IR::OpSize VectorIndexSize, uint8_t OffsetScale, IR::OpSize AddrSize) {
-  const uint32_t Shift = FEXCore::ilog2(OffsetScale);
-  const size_t ElemBytes = IR::OpSizeToSize(ElementSize);
-
-  // Direct register-offset load when BaseAddr is present, addressing is 64-bit, and OffsetScale is 1 or ElemBytes.
-  // For 32-bit indices, SXTW reads only bits [31:0] of IdxReg (ignoring any paired upper index).
-  if (BaseAddr.has_value() && AddrSize == IR::OpSize::i64Bit && (OffsetScale == 1 || OffsetScale == ElemBytes)) {
-    const auto ExtType = VectorIndexSize == IR::OpSize::i32Bit ? ARMEmitter::ExtendedType::SXTW : ARMEmitter::ExtendedType::LSL_64;
-    const ARMEmitter::ExtendedMemOperand MemOp(BaseAddr->X(), IdxReg.X(), ExtType, Shift);
-    if (ElementSize == IR::OpSize::i32Bit) {
-      ldr(DestReg.W(), MemOp);
-    } else {
-      ldr(DestReg.X(), MemOp);
-    }
-    return;
-  }
-
-  // Fallback for scale=2/4/8 mismatches, 32-bit address override, or baseless VSIB.
-  if (BaseAddr.has_value()) {
-    if (VectorIndexSize == IR::OpSize::i32Bit) {
-      add(ConvertSize(AddrSize), IdxReg, *BaseAddr, IdxReg, ARMEmitter::ExtendedType::SXTW, Shift);
-    } else {
-      add(ConvertSize(AddrSize), IdxReg, *BaseAddr, IdxReg, ARMEmitter::ShiftType::LSL, Shift);
-    }
-  } else {
-    if (AddrSize == IR::OpSize::i32Bit) {
-      // 32-bit address override: (uint32_t)(idx << Shift), zero-extended to 64-bit pointer.
-      lsl(ARMEmitter::Size::i32Bit, IdxReg, IdxReg, Shift);
-    } else if (VectorIndexSize == IR::OpSize::i32Bit) {
-      // Sign-extend bits [31:0] to 64 bits and scale by OffsetScale.
-      sbfiz(ARMEmitter::Size::i64Bit, IdxReg, IdxReg, Shift, 32);
-    } else if (Shift != 0) {
-      lsl(ARMEmitter::Size::i64Bit, IdxReg, IdxReg, Shift);
-    }
-  }
-
+  const auto Address = GatherAddress(*this, ElementSize, BaseAddr, IdxReg, VectorIndexSize, OffsetScale, AddrSize);
   if (ElementSize == IR::OpSize::i32Bit) {
-    ldr(DestReg.W(), IdxReg, 0);
+    ldr(DestReg.W(), Address);
   } else {
-    ldr(DestReg.X(), IdxReg, 0);
+    ldr(DestReg.X(), Address);
   }
 }
 
@@ -1834,11 +1876,9 @@ void Arm64JITCore::EmitGather128Fast(IR::OpSize ElementSize, ARMEmitter::VRegist
                                      ARMEmitter::VRegister VectorIndexLow, std::optional<ARMEmitter::VRegister> VectorIndexHigh,
                                      IR::OpSize VectorIndexSize, size_t IndexElementOffsetStart, uint8_t OffsetScale, IR::OpSize AddrSize,
                                      size_t NumDataElements) {
-  // All active-lane fast path: extract indices (packing 2x i32 indices per 64-bit SIMD->GPR
-  // transfer), issue independent scalar loads into TMP1..TMP4 in parallel, and commit to Dst
-  // only after all loads complete (100% fault-atomic and alias-safe without IncomingDst copy).
   if (NumDataElements == 4) {
-    // 4 x i32 result (vpgatherdd/vgatherdps or 256-bit vpgatherqd/vgatherqps).
+    // A fully active half inside a partial gather may still have the other
+    // half's mask in VTMP2 or staged data in VTMP1. Use only GPR scratch.
     if (VectorIndexSize == IR::OpSize::i32Bit) {
       // Halve SIMD->GPR crossings: 2x 64-bit fmov + 2x lsr #32 instead of 4x smov.
       fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VectorIndexLow.D());
@@ -1876,6 +1916,24 @@ void Arm64JITCore::EmitGather128Fast(IR::OpSize ElementSize, ARMEmitter::VRegist
     } else {
       fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VectorIndexLow.D());
       fmov(ARMEmitter::Size::i64Bit, TMP2.R(), VectorIndexLow, true);
+    }
+
+    if (Dst != VTMP2) {
+      // The first lane stays in scratch until the final load succeeds. A
+      // 64-bit ZIP1 also clears the upper half for 128-bit VGATHERQPS.
+      const auto Address = [&](ARMEmitter::Register Idx) {
+        return GatherAddress(*this, ElementSize, BaseAddr, Idx, VectorIndexSize, OffsetScale, AddrSize);
+      };
+      if (ElementSize == IR::OpSize::i64Bit) {
+        ldr(VTMP2.D(), Address(TMP1));
+        ldr(Dst.D(), Address(TMP2));
+        zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VTMP2.Q(), Dst.Q());
+      } else {
+        ldr(VTMP2.S(), Address(TMP1));
+        ldr(Dst.S(), Address(TMP2));
+        zip1(ARMEmitter::SubRegSize::i32Bit, Dst.D(), VTMP2.D(), Dst.D());
+      }
+      return;
     }
 
     EmitGatherLoadScalar(ElementSize, TMP1, BaseAddr, TMP1, VectorIndexSize, OffsetScale, AddrSize);
@@ -2394,8 +2452,12 @@ DEF_OP(VLoadVectorGatherMasked) {
         }
       }
 
-      EmitGather128Fast(IROp->ElementSize, Dst, BaseAddr, VectorIndexLow, VectorIndexHigh, VectorIndexSize, IndexElementOffsetStart,
-                        OffsetScale, Op->AddrSize, NumDataElements);
+      if (NumDataElements == 4) {
+        EmitGather4x32(*this, Dst, BaseAddr, VectorIndexLow, VectorIndexHigh, VectorIndexSize, OffsetScale, Op->AddrSize);
+      } else {
+        EmitGather128Fast(IROp->ElementSize, Dst, BaseAddr, VectorIndexLow, VectorIndexHigh, VectorIndexSize, IndexElementOffsetStart,
+                          OffsetScale, Op->AddrSize, NumDataElements);
+      }
 
       if (Stub) {
         BindOrRestart(&Stub->ResumeLabel);
@@ -2450,18 +2512,45 @@ DEF_OP(VLoadVectorGatherMaskedPair) {
   }
 
   // Stage Half 0 into VTMP1 if Dst1 is an architectural FPRFixed register (so any fault in
-  // Half 1 leaves it untouched) or aliases Half 1's index or destination. EmitGather128Fast
-  // commits Half 1 only after all Half 1 loads succeed, so Dst2 needs staging only if Dst1 == Dst2.
+  // Half 1 leaves it untouched) or aliases Half 1's index or destination.
+  // Fixed Dst2 is written only after its final load succeeds.
   const bool Dst1IsFixed = IR::PhysicalRegister(Op->OutValue1).AsRegClass() == IR::RegClass::FPRFixed;
+  const bool Dst2IsFixed = IR::PhysicalRegister(Op->OutValue2).AsRegClass() == IR::RegClass::FPRFixed;
   const bool Dst1NeedsTmp = Dst1IsFixed || Dst1 == Dst2 || Dst1 == Half1IndexLow;
   const bool Dst2NeedsTmp = Dst1 == Dst2;
   const auto StageDst1 = Dst1NeedsTmp ? VTMP1 : Dst1;
   const auto StageDst2 = Dst2NeedsTmp ? VTMP2 : Dst2;
 
-  EmitGather128Fast(ElementSize, StageDst1, BaseAddr, VectorIndexLow, std::nullopt, VectorIndexSize, 0, Op->OffsetScale, Op->AddrSize,
-                    NumDataElements);
-  EmitGather128Fast(ElementSize, StageDst2, BaseAddr, Half1IndexLow, std::nullopt, VectorIndexSize, Half1IndexOffset, Op->OffsetScale,
-                    Op->AddrSize, NumDataElements);
+  // A pair produces eight dwords or four qwords. Qword indices with dword
+  // results use VLoadVectorGatherMaskedQPS and a single result register.
+  LOGMAN_THROW_A_FMT(NumDataElements != 4 || VectorIndexSize == IR::OpSize::i32Bit, "Expected dword indices for paired dword gathers");
+  auto EmitHalf = [&](ARMEmitter::VRegister Dst, ARMEmitter::VRegister Index, size_t IndexOffset, bool CanClobberVTMP1, bool IsFixed) {
+    if (NumDataElements == 4 && !IsFixed && Dst != VTMP2) {
+      // Pack lanes 0:1 with ZIP1 and 2:3 with BFI in parallel. This leaves a single
+      // high-half move instead of two more vector shuffles. Both indices are read
+      // before overwriting Dst, which must be scratch until all loads have succeeded.
+      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), Index.D());
+      fmov(ARMEmitter::Size::i64Bit, TMP3.R(), Index, true);
+      lsr(ARMEmitter::Size::i64Bit, TMP2, TMP1, 32);
+      lsr(ARMEmitter::Size::i64Bit, TMP4, TMP3, 32);
+      ldr(Dst.S(), GatherAddress(*this, ElementSize, BaseAddr, TMP1, VectorIndexSize, Op->OffsetScale, Op->AddrSize));
+      ldr(VTMP2.S(), GatherAddress(*this, ElementSize, BaseAddr, TMP2, VectorIndexSize, Op->OffsetScale, Op->AddrSize));
+      EmitGatherLoadScalar(ElementSize, TMP3, BaseAddr, TMP3, VectorIndexSize, Op->OffsetScale, Op->AddrSize);
+      EmitGatherLoadScalar(ElementSize, TMP4, BaseAddr, TMP4, VectorIndexSize, Op->OffsetScale, Op->AddrSize);
+      zip1(ARMEmitter::SubRegSize::i32Bit, Dst.D(), Dst.D(), VTMP2.D());
+      bfi(ARMEmitter::Size::i64Bit, TMP3, TMP4, 32, 32);
+      fmov(ARMEmitter::Size::i64Bit, Dst, TMP3.R(), true);
+      return;
+    }
+    if (NumDataElements == 4 && CanClobberVTMP1 && Dst != VTMP2) {
+      EmitGather4x32(*this, Dst, BaseAddr, Index, std::nullopt, VectorIndexSize, Op->OffsetScale, Op->AddrSize);
+      return;
+    }
+    EmitGather128Fast(ElementSize, Dst, BaseAddr, Index, std::nullopt, VectorIndexSize, IndexOffset, Op->OffsetScale, Op->AddrSize, NumDataElements);
+  };
+
+  EmitHalf(StageDst1, VectorIndexLow, 0, /*CanClobberVTMP1=*/true, /*IsFixed=*/false);
+  EmitHalf(StageDst2, Half1IndexLow, Half1IndexOffset, /*CanClobberVTMP1=*/!Dst1NeedsTmp, Dst2IsFixed && !Dst2NeedsTmp);
 
   if (Dst1NeedsTmp) {
     mov(Dst1.Q(), StageDst1.Q());
@@ -2577,8 +2666,12 @@ DEF_OP(VLoadVectorGatherMaskedQPS) {
       }
     }
 
-    EmitGather128Fast(IR::OpSize::i32Bit, Dst, BaseAddr, VectorIndexLow, VectorIndexHigh, IR::OpSize::i64Bit, 0, OffsetScale, Op->AddrSize,
-                      NumDataElements);
+    if (NumDataElements == 4) {
+      EmitGather4x32(*this, Dst, BaseAddr, VectorIndexLow, VectorIndexHigh, IR::OpSize::i64Bit, OffsetScale, Op->AddrSize);
+    } else {
+      EmitGather128Fast(IR::OpSize::i32Bit, Dst, BaseAddr, VectorIndexLow, VectorIndexHigh, IR::OpSize::i64Bit, 0, OffsetScale,
+                        Op->AddrSize, NumDataElements);
+    }
 
     if (Stub) {
       BindOrRestart(&Stub->ResumeLabel);
@@ -2605,15 +2698,16 @@ DEF_OP(VLoadVectorElement) {
   if (Is256Bit) {
     LOGMAN_MSG_A_FMT("Unsupported 256-bit VLoadVectorElement");
   } else if (Dst != DstSrc && ElementSize == IR::OpSize::i64Bit) {
-    // Load into VTMP1 before writing Dst so a faulting load preserves architectural Dst.
     if (Op->Index == 0) {
-      ld1r<ARMEmitter::SubRegSize::i64Bit>(VTMP1.Q(), MemReg);
-      zip2(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VTMP1.Q(), DstSrc.Q());
+      // The only faulting instruction writes Dst, and the upper lane is still available in DstSrc.
+      ldr(Dst.D(), MemReg);
+      ins(ARMEmitter::SubRegSize::i64Bit, Dst, 1, DstSrc, 1);
     } else {
+      // Load into VTMP1 before writing Dst so a faulting load preserves architectural Dst.
       ldr(VTMP1.D(), MemReg);
       zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), DstSrc.Q(), VTMP1.Q());
     }
-  } else if (Dst != DstSrc && ElementSize != IR::OpSize::i128Bit) {
+  } else if (Dst != DstSrc && ElementSize != IR::OpSize::i128Bit && IR::PhysicalRegister(Node).AsRegClass() == IR::RegClass::FPRFixed) {
     // Load into VTMP1 before writing Dst so a faulting load preserves architectural Dst.
     ARMEmitter::SubRegSize SubSize {};
     switch (ElementSize) {
@@ -2634,6 +2728,10 @@ DEF_OP(VLoadVectorElement) {
     mov(Dst.Q(), DstSrc.Q());
     ins(SubSize, Dst, Op->Index, VTMP1, 0);
   } else {
+    // Only non-architectural destinations can be copied before a faulting lane load.
+    if (Dst != DstSrc && ElementSize != IR::OpSize::i128Bit) {
+      mov(Dst.Q(), DstSrc.Q());
+    }
     switch (ElementSize) {
     case IR::OpSize::i8Bit: ld1<ARMEmitter::SubRegSize::i8Bit>(Dst.Q(), Op->Index, MemReg); break;
     case IR::OpSize::i16Bit: ld1<ARMEmitter::SubRegSize::i16Bit>(Dst.Q(), Op->Index, MemReg); break;
@@ -2672,6 +2770,16 @@ DEF_OP(VStoreVectorElement) {
 
   if (Is256Bit) {
     LOGMAN_MSG_A_FMT("Unsupported 256-bit {}", __func__);
+  } else if (Op->Index == 0) {
+    // Lane zero is directly addressable as a scalar register.
+    switch (ElementSize) {
+    case IR::OpSize::i8Bit: strb(Value, MemReg); break;
+    case IR::OpSize::i16Bit: strh(Value, MemReg); break;
+    case IR::OpSize::i32Bit: str(Value.S(), MemReg); break;
+    case IR::OpSize::i64Bit: str(Value.D(), MemReg); break;
+    case IR::OpSize::i128Bit: str(Value.Q(), MemReg); break;
+    default: LOGMAN_MSG_A_FMT("Unhandled {} size: {}", __func__, ElementSize); return;
+    }
   } else {
     switch (ElementSize) {
     case IR::OpSize::i8Bit: st1<ARMEmitter::SubRegSize::i8Bit>(Value.Q(), Op->Index, MemReg); break;
@@ -4825,14 +4933,12 @@ DEF_OP(CacheLineZero) {
     // We can use this instruction directly
     dc(ARMEmitter::DataCacheOperation::ZVA, MemReg);
   } else {
-    // We must walk the cacheline ourselves
-    // Force cacheline alignment
+    // Align to the guest cache line and zero 32 bytes per non-temporal pair.
+    static_assert(CPUIDEmu::CACHELINE_SIZE % 32 == 0);
     and_(ARMEmitter::Size::i64Bit, TMP1, MemReg, ~(CPUIDEmu::CACHELINE_SIZE - 1));
-    // This will end up being four STPs
-    // Depending on uarch it could be slightly more efficient in instructions emitted
-    // and uops to use vector pair STP, but we want the non-temporal bit specifically here
-    for (size_t i = 0; i < CPUIDEmu::CACHELINE_SIZE; i += 16) {
-      stnp(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, TMP1, i);
+    movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
+    for (size_t i = 0; i < CPUIDEmu::CACHELINE_SIZE; i += 32) {
+      stnp(VTMP1.Q(), VTMP1.Q(), TMP1, i);
     }
   }
 }

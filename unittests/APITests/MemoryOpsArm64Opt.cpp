@@ -88,6 +88,8 @@ struct EnvConfig {
   bool SupportsMOPS {false};
   bool SupportsHBC {false};
   bool SlowVectorPairLoads {false};
+  bool DisableCLZERO {false};
+  bool EnableAPFLG {false};
 };
 
 struct MemOptEnv {
@@ -147,11 +149,22 @@ struct MemOptEnv {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "1");
 #endif
 
+#ifndef VIXL_SIMULATOR
+    // These feature overrides are for disassembly only on native hosts.
+    REQUIRE_FALSE(Cfg.EnableExec);
+#endif
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
     HostFeatures.HasSlowVectorPairLoads = Cfg.SlowVectorPairLoads;
     HostFeatures.SupportsMOPS = Cfg.SupportsMOPS;
     HostFeatures.SupportsHBC = Cfg.SupportsHBC;
+    if (Cfg.DisableCLZERO) {
+      HostFeatures.SupportsCLZERO = false;
+    }
+    if (Cfg.EnableAPFLG) {
+      HostFeatures.SupportsAPFLG = true;
+      HostFeatures.SupportsFlagM = true;
+    }
     HostFeatures.ProcessFeatures.SupportsAVX = true;
 
     if (Cfg.SVEBytes >= 32) {
@@ -203,10 +216,10 @@ struct MemOptEnv {
     REQUIRE(Mem != MAP_FAILED);
     std::memset(Mem + CodeOffset, 0xCC, CodeSize);
     std::memset(Mem + StackOffset, 0, TotalMemSize - StackOffset);
-    REQUIRE(::mprotect(GuardPage(), PageSize, PROT_NONE) == 0);
 
     StopRIP = reinterpret_cast<uint64_t>(StackPage()) + StackSize - 64;
     if (Cfg.EnableExec) {
+      REQUIRE(::mprotect(GuardPage(), PageSize, PROT_NONE) == 0);
       if (!Thread->CallRetStackBase) {
         OwnedCallRetStack = FEXCore::Allocator::mmap(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE,
                                                      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -230,7 +243,6 @@ struct MemOptEnv {
     }
     CTX.reset();
     if (Mem && Mem != MAP_FAILED) {
-      ::mprotect(GuardPage(), PageSize, PROT_READ | PROT_WRITE);
       if (UseLow32) {
         ::munmap(Mem, TotalMemSize);
       } else {
@@ -392,6 +404,17 @@ fextl::vector<fextl::string> BodyBeforeExit(const fextl::vector<fextl::string>& 
   return Lines;
 }
 
+fextl::vector<fextl::string> HotBeforeFirstUncondBranch(const fextl::vector<fextl::string>& Lines) {
+  const auto Body = BodyBeforeExit(Lines);
+  for (size_t i = 0; i < Body.size(); ++i) {
+    // Unconditional branch to the exit thunk separates straight-line hot paths from out-of-line cold stubs.
+    if (Body[i].starts_with("b #") || Body[i].find(" b #") != std::string_view::npos) {
+      return fextl::vector<fextl::string>(Body.begin(), Body.begin() + static_cast<ptrdiff_t>(i));
+    }
+  }
+  return Body;
+}
+
 void AppendU32(fextl::vector<uint8_t>& Out, uint32_t Val) {
   for (int i = 0; i < 4; ++i) {
     Out.push_back(static_cast<uint8_t>((Val >> (i * 8)) & 0xFFU));
@@ -412,6 +435,15 @@ void StoreRegGPR(FEXCore::IR::IREmitter* Emit, uint8_t Idx, FEXCore::IR::Ref Val
 void StoreRegFPR(FEXCore::IR::IREmitter* Emit, uint8_t Idx, FEXCore::IR::Ref Value, FEXCore::IR::OpSize Size) {
   FEXCore::IR::Ref Store = Emit->_StoreRegister(Value, Size);
   Store->Reg = FEXCore::IR::PhysicalRegister(FEXCore::IR::RegClass::FPRFixed, Idx).Raw;
+}
+
+struct FPRPair {
+  FEXCore::IR::Ref Low;
+  FEXCore::IR::Ref High;
+};
+
+FPRPair AllocateFPRPair(FEXCore::IR::IREmitter* Emit, FEXCore::IR::OpSize Size = FEXCore::IR::OpSize::i128Bit) {
+  return {Emit->_AllocateFPR(Size, Size), Emit->_AllocateFPR(Size, Size)};
 }
 
 // Encodes x86_64: vmovdqu ymm0, [rdi + disp32]; ret
@@ -952,6 +984,275 @@ TEST_CASE("MemoryOpsArm64Opt - Push self-push, MemSet, and MemCpy codegen") {
   }
 }
 
+TEST_CASE("MemoryOpsArm64Opt - AdvSIMD gathers and masked stores, element access, StoreAPFLG and CacheLineZero") {
+  RequireDisassembly();
+
+  SECTION("AdvSIMD all-active gathers use scalar SIMD loads and ZIP1") {
+    MemOptEnv Env({.SVEBytes = 0, .EnableExec = false, .EnableDisasm = true});
+
+    // Four 32-bit results can be combined entirely in SIMD registers.
+    {
+      const auto Hot = HotBeforeFirstUncondBranch(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Mask = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Idx = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Res = Emit->_VLoadVectorGatherMasked(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, In, Mask, Base, Idx,
+                                                  Emit->Invalid(), FEXCore::IR::OpSize::i32Bit, 4, 0, 0, FEXCore::IR::OpSize::i64Bit, false);
+        StoreRegFPR(Emit, 3, Res, FEXCore::IR::OpSize::i128Bit);
+      }));
+      CHECK(CountContaining(Hot, "ldr s") == 4);
+      CHECK(CountContaining(Hot, "zip1 ") == 3);
+      CHECK(CountContaining(Hot, "bfi ") == 0);
+    }
+
+    // 128-bit vpgatherdq (2 x i64): hot ldr d + zip1
+    {
+      const auto Hot = HotBeforeFirstUncondBranch(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Mask = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Idx = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Res = Emit->_VLoadVectorGatherMasked(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, In, Mask, Base, Idx,
+                                                  Emit->Invalid(), FEXCore::IR::OpSize::i32Bit, 8, 0, 0, FEXCore::IR::OpSize::i64Bit, false);
+        StoreRegFPR(Emit, 3, Res, FEXCore::IR::OpSize::i128Bit);
+      }));
+      CHECK(CountContaining(Hot, "ldr d") == 2);
+      CHECK(HasLineWithAll(Hot, {"zip1 ", ".2d"}));
+      CHECK(CountContaining(Hot, "ldr x") == 0);
+    }
+
+    // Two 32-bit results must leave the upper 64 bits clear.
+    {
+      const auto Hot = HotBeforeFirstUncondBranch(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Mask = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Idx = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Res = Emit->_VLoadVectorGatherMaskedQPS(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, In, Mask, Base, Idx,
+                                                     Emit->Invalid(), 4, FEXCore::IR::OpSize::i64Bit, false);
+        StoreRegFPR(Emit, 3, Res, FEXCore::IR::OpSize::i128Bit);
+      }));
+      CHECK(CountContaining(Hot, "ldr s") == 2);
+      CHECK(HasLineWithAll(Hot, {"zip1 ", ".2s"}));
+      CHECK(CountContaining(Hot, "bfi ") == 0);
+    }
+
+    // 256-bit vpgatherdd pair (i32Bit, AVX128 layout: Out.Low=FPRFixed, Out.High=avx_high virtual):
+    // Use independent SIMD and integer pairs on the hot path.
+    {
+      const auto Hot = HotBeforeFirstUncondBranch(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In1 = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto In2 = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M1 = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M2 = Emit->_LoadRegister(3, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto I1 = Emit->_LoadRegister(4, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto I2 = Emit->_LoadRegister(5, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Out = AllocateFPRPair(Emit, FEXCore::IR::OpSize::i128Bit);
+        Emit->_VLoadVectorGatherMaskedPair(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, In1, In2, M1, M2, Base, I1, I2,
+                                           FEXCore::IR::OpSize::i32Bit, 4, FEXCore::IR::OpSize::i64Bit, false, Out.Low, Out.High);
+        StoreRegFPR(Emit, 6, Out.Low, FEXCore::IR::OpSize::i128Bit);
+        Emit->_StoreContextFPR(FEXCore::IR::OpSize::i128Bit, Out.High, static_cast<uint32_t>(offsetof(FEXCore::Core::CPUState, avx_high[6][0])));
+      }));
+      CHECK(CountContaining(Hot, "ldr s") == 4);
+      CHECK(CountContaining(Hot, "ldr w") == 4);
+      CHECK(CountContaining(Hot, "zip1 ") == 2);
+      CHECK(CountContaining(Hot, "bfi x2, x3, #32, #32") == 2);
+      CHECK(CountContaining(Hot, ".D[1], x2") == 2);
+      CHECK(CountContaining(Hot, "bfi ") == 2);
+    }
+
+    // Each half of VPGATHERDQ consumes two different indices from the same register.
+    {
+      const auto Hot = HotBeforeFirstUncondBranch(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In1 = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto In2 = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M1 = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M2 = Emit->_LoadRegister(3, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto I1 = Emit->_LoadRegister(4, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Out = AllocateFPRPair(Emit, FEXCore::IR::OpSize::i128Bit);
+        Emit->_VLoadVectorGatherMaskedPair(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, In1, In2, M1, M2, Base, I1, Emit->Invalid(),
+                                           FEXCore::IR::OpSize::i32Bit, 8, FEXCore::IR::OpSize::i64Bit, false, Out.Low, Out.High);
+        StoreRegFPR(Emit, 6, Out.Low, FEXCore::IR::OpSize::i128Bit);
+        Emit->_StoreContextFPR(FEXCore::IR::OpSize::i128Bit, Out.High, static_cast<uint32_t>(offsetof(FEXCore::Core::CPUState, avx_high[6][0])));
+      }));
+      CHECK(CountContaining(Hot, "ldr d") == 4);
+      CHECK(CountContaining(Hot, "zip1 ") == 2);
+      CHECK(CountContaining(Hot, "ldr x") == 0);
+    }
+  }
+
+  SECTION("AdvSIMD masked stores share packed masks and store scalar SIMD lanes") {
+    MemOptEnv Env({.SVEBytes = 0, .EnableExec = false, .EnableDisasm = true});
+
+    for (auto Size : {FEXCore::IR::OpSize::i32Bit, FEXCore::IR::OpSize::i64Bit}) {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm([Size](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto M1 = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M2 = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto D1 = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto D2 = Emit->_LoadRegister(3, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        Emit->_VStoreVectorMaskedPair(FEXCore::IR::OpSize::i128Bit, Size, M1, M2, D1, D2, Base);
+      }));
+      const bool Is32 = Size == FEXCore::IR::OpSize::i32Bit;
+      CHECK(CountContaining(Lines, "uzp2 ") == 1);
+      CHECK(CountContaining(Lines, Is32 ? "uzp2 v1.8h" : "uzp2 v1.4s") == 1);
+      CHECK(CountContaining(Lines, Is32 ? "mov s1," : "mov d1,") == (Is32 ? 6 : 2));
+      CHECK(CountContaining(Lines, Is32 ? "str s1," : "str d1,") == (Is32 ? 6 : 2));
+      CHECK(CountContaining(Lines, "umov ") == 0);
+    }
+  }
+
+  SECTION("VStoreVectorElement Index==0 uses scalar strb/strh/str s/d and VLoadVectorElement avoids ld1r") {
+    MemOptEnv Env({.SVEBytes = 0, .EnableExec = false, .EnableDisasm = true});
+
+    // VStoreVectorElement Index == 0 for i8/i16/i32/i64 -> scalar FP stores (zero st1), Index == 1 -> st1
+    {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto Val = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        Emit->_VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i8Bit, Val, 0, Base);
+        Emit->_VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i16Bit, Val, 0, Base);
+        Emit->_VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, Val, 0, Base);
+        Emit->_VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, Val, 0, Base);
+        Emit->_VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, Val, 1, Base);
+      }));
+      CHECK(HasLineWithAll(Lines, {"str b"}));
+      CHECK(HasLineWithAll(Lines, {"str h"}));
+      CHECK(HasLineWithAll(Lines, {"str s"}));
+      CHECK(HasLineWithAll(Lines, {"str d"}));
+      CHECK(CountContaining(Lines, "st1 ") == 1);
+    }
+
+    // VLoadVectorElement i64Bit Index==0 (Dst != DstSrc): ldr d + ins d[1] (zero ld1r)
+    {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto Src = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Res = Emit->_VLoadVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, Src, 0, Base);
+        StoreRegFPR(Emit, 1, Res, FEXCore::IR::OpSize::i128Bit);
+      }));
+      CHECK(HasLineWithAll(Lines, {"ldr d"}));
+      CHECK(HasLineWithAll(Lines, {".d[1],"}));
+      CHECK(CountContaining(Lines, "ld1r") == 0);
+    }
+
+    // VLoadVectorElement i32Bit Index==2 non-fixed Dst != DstSrc: 2-insn mov + ld1 (no VTMP1 ldr s0)
+    {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto Src = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Res = Emit->_VLoadVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, Src, 2, Base);
+        // Consume Res in a second op so Res stays a virtual FPR (not coalesced to FPRFixed).
+        auto Out = Emit->_VAdd(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, Res, Src);
+        StoreRegFPR(Emit, 1, Out, FEXCore::IR::OpSize::i128Bit);
+      }));
+      CHECK(HasLineWithAll(Lines, {"ld1 {", ".s}[2],"}));
+      CHECK(CountContaining(Lines, "ldr s0,") == 0);
+    }
+  }
+
+  SECTION("StoreAPFLG uses 2-insn eor + cmp ..., lsl #2 (and never emits invalid cmn wzr, #1)") {
+    MemOptEnv Env({.EnableExec = false, .EnableDisasm = true, .EnableAPFLG = true});
+
+    // Both flags come from registers.
+    {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto PF = Emit->_LoadRegister(FEXCore::X86State::REG_RAX, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto AF = Emit->_LoadRegister(FEXCore::X86State::REG_RBX, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        Emit->_StoreAPFLG(PF, AF, 3);
+      }));
+      CHECK(HasLineWithAll(Lines, {"eor w1,", "#0x1"}));
+      CHECK(HasLineWithAll(Lines, {"cmp w1,", "lsl #2"}));
+      CHECK(HasLineWithAll(Lines, {"rmif x0, #28, #NZCV"}));
+      CHECK(CountContaining(Lines, "eon ") == 0);
+      CHECK(CountContaining(Lines, "bfi ") == 0);
+    }
+
+    // Inline-const PF=1 + dynamic AF: single cmp wzr, wAF, lsl #2 (no eor, no mov)
+    {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto AF = Emit->_LoadRegister(FEXCore::X86State::REG_RBX, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        Emit->_StoreAPFLG(Emit->_InlineConstant(1), AF, 3);
+      }));
+      CHECK(HasLineWithAll(Lines, {"cmp wzr,", "lsl #2"}));
+      CHECK(CountContaining(Lines, "eor ") == 0);
+    }
+
+    // Inline AF=0 and PF=0 require a nonzero minuend.
+    {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm(
+        [](FEXCore::IR::IREmitter* Emit) { Emit->_StoreAPFLG(Emit->_InlineConstant(0), Emit->_InlineConstant(0), 3); }));
+      CHECK(HasLineWithAll(Lines, {"mov w1, #0x1"}));
+      CHECK(HasLineWithAll(Lines, {"cmp w1, #0x0"}));
+      CHECK(CountContaining(Lines, "cmn ") == 0);
+    }
+
+    // With a zero minuend, the register form of CMP preserves the meaning of WZR.
+    {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm(
+        [](FEXCore::IR::IREmitter* Emit) { Emit->_StoreAPFLG(Emit->_InlineConstant(1), Emit->_InlineConstant(0), 3); }));
+      CHECK(HasLineWithAll(Lines, {"cmp wzr, wzr"}));
+      CHECK(CountContaining(Lines, "wsp") == 0);
+    }
+
+    // A partial update has to recover the other flag from the saved NZCV.
+    for (uint8_t Mask : {1, 2}) {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm([Mask](FEXCore::IR::IREmitter* Emit) {
+        auto Value = Emit->_LoadRegister(FEXCore::X86State::REG_RAX, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        Emit->_StoreAPFLG(Mask == 1 ? Value : Emit->Invalid(), Mask == 2 ? Value : Emit->Invalid(), Mask);
+      }));
+      CHECK(HasLineWithAll(Lines, {"ubfx ", Mask == 1 ? "#27, #1" : "#26, #1"}));
+      CHECK(HasLineWithAll(Lines, {"cmp w1,", "lsl #2"}));
+      CHECK(HasLineWithAll(Lines, {"rmif x0, #28, #NZCV"}));
+    }
+
+    // Inverted PF (Mask=7) uses the source directly.
+    {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto PFInv = Emit->_LoadRegister(FEXCore::X86State::REG_RAX, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto AF = Emit->_LoadRegister(FEXCore::X86State::REG_RBX, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        Emit->_StoreAPFLG(PFInv, AF, 7);
+      }));
+      CHECK(HasLineWithAll(Lines, {"cmp w", "lsl #2"}));
+      CHECK(CountContaining(Lines, "eor ") == 0);
+    }
+  }
+
+  SECTION("Short zero fills, 64B MemSet loops and CacheLineZero") {
+    MemOptEnv Env({.EnableExec = false, .EnableDisasm = true, .SupportsMOPS = false, .SlowVectorPairLoads = false, .DisableCLZERO = true});
+
+    for (uint64_t Qwords : {4ULL, 6ULL, 8ULL}) {
+      const auto Lines = BodyBeforeExit(Env.CompileX86Disasm(MakeConstRepStos(8, Qwords, false, 0ULL)));
+      const bool UseVec = Qwords == 8;
+      CHECK(CountContaining(Lines, "stp xzr, xzr") == (UseVec ? 0 : Qwords / 2));
+      CHECK(CountContaining(Lines, "movi ") == (UseVec ? 1 : 0));
+      CHECK(CountContaining(Lines, "stp q1, q1,") == (UseVec ? 2 : 0));
+    }
+
+    // Non-MOPS fills keep a compact loop with two writebacks, in either direction.
+    {
+      const auto LinesFwd = BodyBeforeExit(Env.CompileX86Disasm(MakeConstRepStos(1, 4096, false, 0x5AU)));
+      CHECK(CountContaining(LinesFwd, "stp q1, q1, [x1], #32") == 2);
+      const auto LinesBwd = BodyBeforeExit(Env.CompileX86Disasm(MakeConstRepStos(1, 4096, true, 0x5AU)));
+      CHECK(CountContaining(LinesBwd, "stp q1, q1, [x1, #-32]!") == 2);
+    }
+
+    // CacheLineZero (!SupportsCLZERO): movi v0.2d, #0 + 2x stnp q0, q0 (zero stnp xzr, xzr)
+    {
+      const auto Lines = BodyBeforeExit(Env.CompileCustomIRDisasm([](FEXCore::IR::IREmitter* Emit) {
+        auto Addr = Emit->_LoadRegister(FEXCore::X86State::REG_RAX, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        Emit->_CacheLineZero(Addr);
+      }));
+      CHECK(HasLineWithAll(Lines, {"movi v0.2d, #0x0"}));
+      CHECK(CountContaining(Lines, "stnp q0, q0,") == 2);
+      CHECK(CountContaining(Lines, "stnp xzr, xzr") == 0);
+    }
+  }
+}
+
 #ifdef VIXL_SIMULATOR
 TEST_CASE("MemoryOpsArm64Opt - VIXL execution: Push self-push 64-bit and 32-bit") {
   SECTION("64-bit push rsp stores pre-decrement RSP and decrements by 8") {
@@ -1264,12 +1565,15 @@ TEST_CASE("MemoryOpsArm64Opt - VIXL execution: MemSet and MemCpy differential or
         bool Backwards;
         uint64_t Val;
       };
-      const std::array<StosCase, 16> StosCases {{
+      const std::array<StosCase, 19> StosCases {{
         {4, 2, false, 0x12345678ULL},
         {4, 3, false, 0x87654321ULL},
         {4, 2, true, 0xAABBCCDDULL},
         {4, 3, true, 0x55667788ULL},
         {4, 4, true, 0x11223344ULL},
+        {8, 4, false, 0ULL},
+        {8, 6, false, 0ULL},
+        {8, 6, true, 0ULL},
         {1, 31, true, 0x5AU},
         {2, 24, true, 0xBEEFULL},
         {8, 16, true, 0x0102030405060708ULL},
@@ -1397,6 +1701,433 @@ TEST_CASE("MemoryOpsArm64Opt - VIXL execution: MemSet and MemCpy differential or
           }
         }
       }
+    }
+  }
+}
+
+TEST_CASE("MemoryOpsArm64Opt - VIXL execution: AdvSIMD Gather, Masked Pair, Element, and CacheLineZero") {
+  SECTION("AdvSIMD Gather 128-bit & 256-bit pair (all masks, scales, aliasing, and GuardPage inactive lanes)") {
+    MemOptEnv Env({.SVEBytes = 0, .EnableExec = true, .EnableDisasm = false});
+    auto* Table = Env.DataBuf();
+    const uint64_t BaseAddr = reinterpret_cast<uint64_t>(Table);
+    const uint64_t GuardAddr = reinterpret_cast<uint64_t>(Env.GuardPage());
+    for (size_t i = 0; i < 1024; ++i) {
+      const uint32_t V = 0x5A00'0000U + static_cast<uint32_t>(i * 0x0101U + 7U);
+      std::memcpy(Table + i * 4, &V, 4);
+    }
+
+    // Alias the destination and index across all 16 masks and all four scales.
+    for (uint8_t Scale : {uint8_t {1}, uint8_t {2}, uint8_t {4}, uint8_t {8}}) {
+      const uint64_t CodeAlias = Env.StageCustomIR([Scale](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Idx = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Res = Emit->_VLoadVectorGatherMasked(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, In, M, Base, Idx, Emit->Invalid(),
+                                                  FEXCore::IR::OpSize::i32Bit, Scale, 0, 0, FEXCore::IR::OpSize::i64Bit, false);
+        StoreRegFPR(Emit, 2, Res, FEXCore::IR::OpSize::i128Bit); // Dst aliases Idx.
+      });
+      for (uint8_t MaskBits = 0; MaskBits < 16; ++MaskBits) {
+        std::array<int32_t, 4> Idx32 {4, 12, 28, 60};
+        for (size_t i = 0; i < 4; ++i) {
+          if ((MaskBits & (1U << i)) == 0) {
+            Idx32[i] = static_cast<int32_t>((GuardAddr - BaseAddr) / Scale);
+          }
+        }
+        std::array<uint32_t, 4> Incoming32 {0xDEAD'0000U, 0xDEAD'0001U, 0xDEAD'0002U, 0xDEAD'0003U};
+        std::array<uint32_t, 4> Mask32 {};
+        for (size_t i = 0; i < 4; ++i) {
+          Mask32[i] = (MaskBits & (1U << i)) ? 0x8000'0000U : 0x0000'0000U;
+        }
+        std::array<uint64_t, 4> In64 {}, M64 {}, I64 {};
+        std::memcpy(In64.data(), Incoming32.data(), 16);
+        std::memcpy(M64.data(), Mask32.data(), 16);
+        std::memcpy(I64.data(), Idx32.data(), 16);
+        Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = BaseAddr;
+        Env.SetYmm(0, In64);
+        Env.SetYmm(1, M64);
+        Env.SetYmm(2, I64);
+        Env.RunStaged(CodeAlias);
+
+        std::array<uint32_t, 4> Got32 {};
+        const auto Out64 = Env.GetYmm(2);
+        std::memcpy(Got32.data(), Out64.data(), 16);
+        for (size_t i = 0; i < 4; ++i) {
+          if (MaskBits & (1U << i)) {
+            uint32_t Expected = 0;
+            std::memcpy(&Expected, Table + static_cast<int64_t>(Idx32[i]) * Scale, 4);
+            CHECK(Got32[i] == Expected);
+          } else {
+            CHECK(Got32[i] == Incoming32[i]);
+          }
+        }
+      }
+    }
+
+    // 128-bit vpgatherdq (2 x i64) & 128-bit vpgatherqd (2 x i32 QPS): all 4 masks (00, 01, 10, 11)
+    // testing both Dst != Incoming and Dst == Incoming, with inactive lane pointing at PROT_NONE GuardPage.
+    for (bool DstEqualsIncoming : {false, true}) {
+      const uint8_t DstReg = DstEqualsIncoming ? 0 : 3;
+      const uint64_t CodeDQ = Env.StageCustomIR([DstReg](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Idx = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Res = Emit->_VLoadVectorGatherMasked(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, In, M, Base, Idx,
+                                                  Emit->Invalid(), FEXCore::IR::OpSize::i32Bit, 8, 0, 0, FEXCore::IR::OpSize::i64Bit, false);
+        StoreRegFPR(Emit, DstReg, Res, FEXCore::IR::OpSize::i128Bit);
+      });
+      const uint64_t CodeQPS = Env.StageCustomIR([DstReg](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Idx = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Res = Emit->_VLoadVectorGatherMaskedQPS(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, In, M, Base, Idx,
+                                                     Emit->Invalid(), 4, FEXCore::IR::OpSize::i64Bit, false);
+        StoreRegFPR(Emit, DstReg, Res, FEXCore::IR::OpSize::i128Bit);
+      });
+
+      const int64_t GuardDelta = static_cast<int64_t>(GuardAddr - BaseAddr);
+      for (uint8_t MaskBits = 0; MaskBits < 4; ++MaskBits) {
+        // Test 2 x i64 (DQ)
+        {
+          const std::array<uint64_t, 4> In {0xAAAA'BBBB'CCCC'DDDDULL, 0x1111'2222'3333'4444ULL, 0, 0};
+          const std::array<uint64_t, 4> M {(MaskBits & 1U) ? (1ULL << 63) : 0ULL, (MaskBits & 2U) ? (1ULL << 63) : 0ULL, 0, 0};
+          std::array<int32_t, 4> Idx32 {5, 19, 0, 0};
+          if (!(MaskBits & 1U)) {
+            Idx32[0] = static_cast<int32_t>(GuardDelta / 8);
+          }
+          if (!(MaskBits & 2U)) {
+            Idx32[1] = static_cast<int32_t>(GuardDelta / 8);
+          }
+          std::array<uint64_t, 4> I64 {};
+          std::memcpy(I64.data(), Idx32.data(), 16);
+          Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = BaseAddr;
+          Env.SetYmm(0, In);
+          Env.SetYmm(1, M);
+          Env.SetYmm(2, I64);
+          Env.RunStaged(CodeDQ);
+
+          const auto Got = Env.GetYmm(DstReg);
+          uint64_t Exp0 = In[0], Exp1 = In[1];
+          if (MaskBits & 1U) {
+            std::memcpy(&Exp0, Table + 5 * 8, 8);
+          }
+          if (MaskBits & 2U) {
+            std::memcpy(&Exp1, Table + 19 * 8, 8);
+          }
+          CHECK(Got[0] == Exp0);
+          CHECK(Got[1] == Exp1);
+        }
+
+        // Test 2 x i32 (QPS, must always zero upper 64 bits)
+        {
+          const std::array<uint64_t, 4> In {0x2222'0002'1111'0001ULL, 0xFFFF'FFFF'FFFF'FFFFULL, 0, 0};
+          const std::array<uint32_t, 4> M32 {(MaskBits & 1U) ? 0x8000'0000U : 0U, (MaskBits & 2U) ? 0x8000'0000U : 0U, 0x8000'0000U, 0x8000'0000U};
+          std::array<uint64_t, 4> M64 {};
+          std::memcpy(M64.data(), M32.data(), 16);
+          const std::array<uint64_t, 4> Idx64 {
+            (MaskBits & 1U) ? 7ULL : static_cast<uint64_t>(GuardDelta / 4),
+            (MaskBits & 2U) ? 23ULL : static_cast<uint64_t>(GuardDelta / 4),
+            0,
+            0,
+          };
+          Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = BaseAddr;
+          Env.SetYmm(0, In);
+          Env.SetYmm(1, M64);
+          Env.SetYmm(2, Idx64);
+          Env.RunStaged(CodeQPS);
+
+          const auto Got = Env.GetYmm(DstReg);
+          uint32_t Lanes[4] {};
+          std::memcpy(Lanes, Got.data(), 16);
+          uint32_t Exp0 = 0x1111'0001U, Exp1 = 0x2222'0002U;
+          if (MaskBits & 1U) {
+            std::memcpy(&Exp0, Table + 7 * 4, 4);
+          }
+          if (MaskBits & 2U) {
+            std::memcpy(&Exp1, Table + 23 * 4, 4);
+          }
+          CHECK(Lanes[0] == Exp0);
+          CHECK(Lanes[1] == Exp1);
+          CHECK(Lanes[2] == 0U);
+          CHECK(Lanes[3] == 0U);
+        }
+      }
+    }
+
+    // Exercise every mask, including a full half beside a partial half.
+    {
+      const uint64_t CodePairDD = Env.StageCustomIR([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In1 = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto In2 = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M1 = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M2 = Emit->_LoadRegister(3, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto I1 = Emit->_LoadRegister(4, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto I2 = Emit->_LoadRegister(5, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Out = AllocateFPRPair(Emit, FEXCore::IR::OpSize::i128Bit);
+        Emit->_VLoadVectorGatherMaskedPair(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, In1, In2, M1, M2, Base, I1, I2,
+                                           FEXCore::IR::OpSize::i32Bit, 4, FEXCore::IR::OpSize::i64Bit, false, Out.Low, Out.High);
+        StoreRegFPR(Emit, 6, Out.Low, FEXCore::IR::OpSize::i128Bit);
+        StoreRegFPR(Emit, 7, Out.High, FEXCore::IR::OpSize::i128Bit);
+      });
+      // Point inside the table so both the SIMD and GPR pairs exercise signed offsets.
+      constexpr int32_t Center = 128;
+      const auto PairBase = BaseAddr + Center * 4;
+      const int64_t GuardDelta = static_cast<int64_t>(GuardAddr - PairBase);
+      for (uint32_t Mask8 = 0; Mask8 < 256; ++Mask8) {
+        std::array<int32_t, 8> Idx {-3, 11, -27, 45, 67, -89, 113, -101};
+        std::array<uint32_t, 8> In {0xD000, 0xD001, 0xD002, 0xD003, 0xD004, 0xD005, 0xD006, 0xD007};
+        std::array<uint32_t, 8> M {};
+        for (size_t i = 0; i < 8; ++i) {
+          if (Mask8 & (1U << i)) {
+            M[i] = 0x8000'0000U;
+          } else {
+            Idx[i] = static_cast<int32_t>(GuardDelta / 4);
+          }
+        }
+        std::array<uint64_t, 4> V0 {}, V1 {}, V2 {}, V3 {}, V4 {}, V5 {};
+        std::memcpy(V0.data(), In.data(), 16);
+        std::memcpy(V1.data(), In.data() + 4, 16);
+        std::memcpy(V2.data(), M.data(), 16);
+        std::memcpy(V3.data(), M.data() + 4, 16);
+        std::memcpy(V4.data(), Idx.data(), 16);
+        std::memcpy(V5.data(), Idx.data() + 4, 16);
+        Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = PairBase;
+        Env.SetYmm(0, V0);
+        Env.SetYmm(1, V1);
+        Env.SetYmm(2, V2);
+        Env.SetYmm(3, V3);
+        Env.SetYmm(4, V4);
+        Env.SetYmm(5, V5);
+        Env.RunStaged(CodePairDD);
+
+        std::array<uint32_t, 8> Got {};
+        const auto OutLo = Env.GetYmm(6);
+        const auto OutHi = Env.GetYmm(7);
+        std::memcpy(Got.data(), OutLo.data(), 16);
+        std::memcpy(Got.data() + 4, OutHi.data(), 16);
+        for (size_t i = 0; i < 8; ++i) {
+          if (Mask8 & (1U << i)) {
+            uint32_t Exp = 0;
+            std::memcpy(&Exp, Table + (Center + Idx[i]) * 4, 4);
+            CHECK(Got[i] == Exp);
+          } else {
+            CHECK(Got[i] == In[i]);
+          }
+        }
+      }
+
+      const uint64_t CodePairDQ = Env.StageCustomIR([](FEXCore::IR::IREmitter* Emit) {
+        auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto In1 = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto In2 = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M1 = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto M2 = Emit->_LoadRegister(3, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto I1 = Emit->_LoadRegister(4, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+        auto Out = AllocateFPRPair(Emit, FEXCore::IR::OpSize::i128Bit);
+        Emit->_VLoadVectorGatherMaskedPair(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, In1, In2, M1, M2, Base, I1, Emit->Invalid(),
+                                           FEXCore::IR::OpSize::i32Bit, 8, FEXCore::IR::OpSize::i64Bit, false, Out.Low, Out.High);
+        StoreRegFPR(Emit, 6, Out.Low, FEXCore::IR::OpSize::i128Bit);
+        StoreRegFPR(Emit, 7, Out.High, FEXCore::IR::OpSize::i128Bit);
+      });
+      for (uint8_t Mask4 = 0; Mask4 < 16; ++Mask4) {
+        std::array<int32_t, 4> Idx {2, 13, 31, 57};
+        std::array<uint64_t, 4> In {0x1111'0000ULL, 0x2222'0000ULL, 0x3333'0000ULL, 0x4444'0000ULL};
+        std::array<uint64_t, 4> M {};
+        for (size_t i = 0; i < 4; ++i) {
+          if (Mask4 & (1U << i)) {
+            M[i] = 1ULL << 63;
+          } else {
+            Idx[i] = static_cast<int32_t>((GuardAddr - BaseAddr) / 8);
+          }
+        }
+        std::array<uint64_t, 4> I64 {};
+        std::memcpy(I64.data(), Idx.data(), 16);
+        Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = BaseAddr;
+        Env.SetYmm(0, {In[0], In[1], 0, 0});
+        Env.SetYmm(1, {In[2], In[3], 0, 0});
+        Env.SetYmm(2, {M[0], M[1], 0, 0});
+        Env.SetYmm(3, {M[2], M[3], 0, 0});
+        Env.SetYmm(4, I64);
+        Env.RunStaged(CodePairDQ);
+
+        const auto OutLo = Env.GetYmm(6);
+        const auto OutHi = Env.GetYmm(7);
+        const std::array<uint64_t, 4> Got {OutLo[0], OutLo[1], OutHi[0], OutHi[1]};
+        for (size_t i = 0; i < 4; ++i) {
+          if (Mask4 & (1U << i)) {
+            uint64_t Exp = 0;
+            std::memcpy(&Exp, Table + Idx[i] * 8, 8);
+            CHECK(Got[i] == Exp);
+          } else {
+            CHECK(Got[i] == In[i]);
+          }
+        }
+      }
+    }
+  }
+
+  SECTION("AdvSIMD paired stores with all masks and inaccessible inactive lanes") {
+    MemOptEnv Env({.SVEBytes = 0, .EnableExec = true, .EnableDisasm = false});
+    auto* Buf = Env.DataMid();
+
+    const uint64_t CodePair64 = Env.StageCustomIR([](FEXCore::IR::IREmitter* Emit) {
+      auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+      auto M1 = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+      auto M2 = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+      auto D1 = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+      auto D2 = Emit->_LoadRegister(3, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+      Emit->_VStoreVectorMaskedPair(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, M1, M2, D1, D2, Base);
+    });
+
+    for (uint8_t Mask4 = 0; Mask4 < 16; ++Mask4) {
+      const std::array<uint64_t, 4> Pre {0xAAAA'0001ULL, 0xAAAA'0002ULL, 0xAAAA'0003ULL, 0xAAAA'0004ULL};
+      const std::array<uint64_t, 4> Src {0x1111'BEEFULL, 0x2222'BEEFULL, 0x3333'BEEFULL, 0x4444'BEEFULL};
+      std::memcpy(Buf, Pre.data(), 32);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Buf);
+      Env.SetYmm(0, {(Mask4 & 1U) ? (1ULL << 63) : 0ULL, (Mask4 & 2U) ? (1ULL << 63) : 0ULL, 0, 0});
+      Env.SetYmm(1, {(Mask4 & 4U) ? (1ULL << 63) : 0ULL, (Mask4 & 8U) ? (1ULL << 63) : 0ULL, 0, 0});
+      Env.SetYmm(2, {Src[0], Src[1], 0, 0});
+      Env.SetYmm(3, {Src[2], Src[3], 0, 0});
+      Env.RunStaged(CodePair64);
+
+      std::array<uint64_t, 4> After {};
+      std::memcpy(After.data(), Buf, 32);
+      for (size_t i = 0; i < 4; ++i) {
+        const bool Active = (Mask4 & (1U << i)) != 0;
+        CHECK(After[i] == (Active ? Src[i] : Pre[i]));
+      }
+    }
+
+    // Only lanes 0 and 1 are accessible.
+    {
+      uint8_t* Edge = Env.GuardPage() - 16;
+      const std::array<uint64_t, 2> Pre {0x5555'1111ULL, 0x5555'2222ULL};
+      std::memcpy(Edge, Pre.data(), 16);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Edge);
+      Env.SetYmm(0, {0ULL, 1ULL << 63, 0, 0}); // Only the upper lane is active.
+      Env.SetYmm(1, {0ULL, 0ULL, 0, 0});       // The upper half is inaccessible.
+      Env.SetYmm(2, {0xCAFE'0000ULL, 0xCAFE'1111ULL, 0, 0});
+      Env.SetYmm(3, {0xDEAD'0000ULL, 0xDEAD'1111ULL, 0, 0});
+      Env.RunStaged(CodePair64);
+
+      std::array<uint64_t, 2> After {};
+      std::memcpy(After.data(), Edge, 16);
+      CHECK(After[0] == Pre[0]);
+      CHECK(After[1] == 0xCAFE'1111ULL);
+    }
+
+    const uint64_t CodePair32 = Env.StageCustomIR([](FEXCore::IR::IREmitter* Emit) {
+      auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+      auto M1 = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+      auto M2 = Emit->_LoadRegister(1, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+      auto D1 = Emit->_LoadRegister(2, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+      auto D2 = Emit->_LoadRegister(3, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+      Emit->_VStoreVectorMaskedPair(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, M1, M2, D1, D2, Base);
+    });
+
+    for (uint32_t Mask8 = 0; Mask8 < 256; ++Mask8) {
+      std::array<uint32_t, 8> Pre {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7};
+      std::array<uint32_t, 8> Src {0x1001, 0x2002, 0x3003, 0x4004, 0x5005, 0x6006, 0x7007, 0x8008};
+      std::array<uint32_t, 8> M {};
+      for (size_t i = 0; i < 8; ++i) {
+        M[i] = (Mask8 & (1U << i)) ? 0x8000'1234U : 0x7FFF'FFFFU;
+      }
+      std::memcpy(Buf, Pre.data(), 32);
+      std::array<uint64_t, 4> V0 {}, V1 {}, V2 {}, V3 {};
+      std::memcpy(V0.data(), M.data(), 16);
+      std::memcpy(V1.data(), M.data() + 4, 16);
+      std::memcpy(V2.data(), Src.data(), 16);
+      std::memcpy(V3.data(), Src.data() + 4, 16);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Buf);
+      Env.SetYmm(0, V0);
+      Env.SetYmm(1, V1);
+      Env.SetYmm(2, V2);
+      Env.SetYmm(3, V3);
+      Env.RunStaged(CodePair32);
+
+      std::array<uint32_t, 8> After {};
+      std::memcpy(After.data(), Buf, 32);
+      for (size_t i = 0; i < 8; ++i) {
+        const bool Active = (Mask8 & (1U << i)) != 0;
+        CHECK(After[i] == (Active ? Src[i] : Pre[i]));
+      }
+    }
+
+    // Every sign bit is clear, even though the remaining mask bits are set.
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Env.GuardPage());
+    for (uint8_t Reg : {0, 1}) {
+      Env.SetYmm(Reg, {0x7FFF'FFFF'7FFF'FFFFULL, 0x7FFF'FFFF'7FFF'FFFFULL, 0, 0});
+    }
+    Env.RunStaged(CodePair32);
+    Env.RunStaged(CodePair64);
+  }
+
+  SECTION("VLoadVectorElement, VStoreVectorElement Index==0, and CacheLineZero (!SupportsCLZERO)") {
+    MemOptEnv Env({.SVEBytes = 0, .EnableExec = true, .EnableDisasm = false, .DisableCLZERO = true});
+    auto* Buf = Env.DataBuf();
+    std::memset(Buf, 0xCC, 256);
+
+    // VStoreVectorElement Index==0 for i8/i16/i32/i64 + VLoadVectorElement i64 Index==0 and i32 Index==2
+    const std::array<uint64_t, 4> Val {0x8877'6655'4433'2211ULL, 0xAABB'CCDD'EEFF'9900ULL, 0, 0};
+    Env.SetYmm(0, Val);
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Buf);
+    Env.RunCustomIR([](FEXCore::IR::IREmitter* Emit) {
+      auto Base = Emit->_LoadRegister(FEXCore::X86State::REG_RDI, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+      auto V = Emit->_LoadRegister(0, FEXCore::IR::RegClass::FPR, FEXCore::IR::OpSize::i128Bit);
+      Emit->_VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i8Bit, V, 0, Base);
+      Emit->_VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i16Bit, V, 0,
+                                 Emit->_Add(FEXCore::IR::OpSize::i64Bit, Base, Emit->Constant(4)));
+      Emit->_VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, V, 0,
+                                 Emit->_Add(FEXCore::IR::OpSize::i64Bit, Base, Emit->Constant(8)));
+      Emit->_VStoreVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, V, 0,
+                                 Emit->_Add(FEXCore::IR::OpSize::i64Bit, Base, Emit->Constant(16)));
+
+      auto L64 = Emit->_VLoadVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i64Bit, V, 0,
+                                           Emit->_Add(FEXCore::IR::OpSize::i64Bit, Base, Emit->Constant(32)));
+      StoreRegFPR(Emit, 1, L64, FEXCore::IR::OpSize::i128Bit);
+
+      auto L32 = Emit->_VLoadVectorElement(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, V, 2,
+                                           Emit->_Add(FEXCore::IR::OpSize::i64Bit, Base, Emit->Constant(40)));
+      auto Mixed = Emit->_VAdd(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, L32, V);
+      StoreRegFPR(Emit, 2, Mixed, FEXCore::IR::OpSize::i128Bit);
+    });
+    CHECK(Buf[0] == 0x11);
+    CHECK(Buf[1] == 0xCC);
+    uint16_t Got16 = 0;
+    uint32_t Got32 = 0;
+    uint64_t Got64 = 0;
+    std::memcpy(&Got16, Buf + 4, 2);
+    std::memcpy(&Got32, Buf + 8, 4);
+    std::memcpy(&Got64, Buf + 16, 8);
+    CHECK(Got16 == 0x2211U);
+    CHECK(Got32 == 0x4433'2211U);
+    CHECK(Got64 == 0x8877'6655'4433'2211ULL);
+    CHECK(Env.GetYmm(1)[0] == 0xCCCC'CCCC'CCCC'CCCCULL);
+    CHECK(Env.GetYmm(1)[1] == Val[1]);
+    uint32_t MixedLanes[4] {}, ValLanes[4] {};
+    const auto GotMixed = Env.GetYmm(2);
+    std::memcpy(MixedLanes, GotMixed.data(), 16);
+    std::memcpy(ValLanes, Val.data(), 16);
+    CHECK(MixedLanes[0] == ValLanes[0] + ValLanes[0]);
+    CHECK(MixedLanes[1] == ValLanes[1] + ValLanes[1]);
+    CHECK(MixedLanes[2] == 0xCCCC'CCCCU + ValLanes[2]);
+    CHECK(MixedLanes[3] == ValLanes[3] + ValLanes[3]);
+
+    // CacheLineZero (!SupportsCLZERO) with unaligned pointer inside a 64-byte line
+    uint8_t* Line = Buf + 64;
+    std::memset(Buf, 0xAB, 192);
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = reinterpret_cast<uint64_t>(Line + 19);
+    Env.RunCustomIR([](FEXCore::IR::IREmitter* Emit) {
+      auto Addr = Emit->_LoadRegister(FEXCore::X86State::REG_RAX, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+      Emit->_CacheLineZero(Addr);
+    });
+    for (size_t i = 0; i < 64; ++i) {
+      CHECK(Buf[i] == 0xAB);
+      CHECK(Line[i] == 0x00);
+      CHECK(Line[64 + i] == 0xAB);
     }
   }
 }

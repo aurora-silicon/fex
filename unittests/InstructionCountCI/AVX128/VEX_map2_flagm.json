@@ -250,8 +250,8 @@
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
-        "uzp2 v0.4s, v16.4s, v2.4s",
-        "smaxv s0, v0.4s",
+        "uzp2 v1.4s, v16.4s, v2.4s",
+        "smaxv s0, v1.4s",
         "fmov w0, s0",
         "tbz w0, #31, #+0x10",
         "stp q17, q3, [x4]"
@@ -362,8 +362,8 @@
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
-        "uzp2 v0.4s, v16.4s, v2.4s",
-        "smaxv s0, v0.4s",
+        "uzp2 v1.4s, v16.4s, v2.4s",
+        "smaxv s0, v1.4s",
         "fmov w0, s0",
         "tbz w0, #31, #+0x10",
         "stp q17, q3, [x4]"
