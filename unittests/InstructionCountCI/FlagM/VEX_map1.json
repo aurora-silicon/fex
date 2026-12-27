@@ -78,22 +78,17 @@
       ]
     },
     "vpmovmskb rax, ymm0": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 1 0b01 0xd7 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldr x0, [x28, #2352]",
         "ld1b {z2.b}, p7/z, [x0]",
-        "mrs x0, nzcv",
-        "cmplt p0.b, p7/z, z16.b, #0",
-        "mov z3.b, p0/z, #-1",
-        "msr nzcv, x0",
+        "asr z3.b, z16.b, #7",
         "and z2.d, z3.d, z2.d",
         "addp z2.b, p7/m, z2.b, z2.b",
-        "uzp2 z1.b, z2.b, z2.b",
         "uzp1 z2.b, z2.b, z2.b",
-        "splice z2.d, p6, z2.d, z1.d",
         "addp v2.16b, v2.16b, v2.16b",
         "addp v2.8b, v2.8b, v2.8b",
         "mov w4, v2.s[0]"

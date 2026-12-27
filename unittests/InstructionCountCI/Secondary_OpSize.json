@@ -927,13 +927,12 @@
       ]
     },
     "cmppd xmm0, xmm1, 3": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "0x66 0x0f 0xc2",
       "ExpectedArm64ASM": [
         "fcmge v0.2d, v16.2d, v17.2d",
         "fcmgt v1.2d, v17.2d, v16.2d",
-        "orr v16.16b, v0.16b, v1.16b",
-        "mvn v16.16b, v16.16b"
+        "cmeq v16.2d, v0.2d, v1.2d"
       ]
     },
     "cmppd xmm0, xmm1, 4": {
