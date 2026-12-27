@@ -28,11 +28,18 @@ namespace {
   // Whether an operation does the same with any host rounding mode. This only has to know what usually is around FISTP and FRNDINT.
   bool IgnoresRounding(const IROp_Header* IROp) {
     switch (IROp->Op) {
-    // Guest instruction boundaries and constants
+    // Guest instruction boundaries, constants, and register/allocation plumbing
     case OP_GUESTOPCODE:
     case OP_INVALIDATEFLAGS:
     case OP_INLINECONSTANT:
     case OP_INLINEENTRYPOINTOFFSET:
+    case OP_COPY:
+    case OP_RMWHANDLE:
+    case OP_ALLOCATEGPR:
+    case OP_ALLOCATEFPR:
+    case OP_ALLOCATEGPRAFTER:
+    case OP_SPILLREGISTER:
+    case OP_FILLREGISTER:
     // Moves between registers, context and memory
     case OP_LOADREGISTER:
     case OP_STOREREGISTER:
@@ -56,11 +63,44 @@ namespace {
     case OP_POP:
     case OP_POPTWO:
     case OP_VMOV:
+    // Pure non-rounding vector/bitwise/lane/constant operations
+    case OP_LOADNAMEDVECTORCONSTANT:
+    case OP_VECTORIMM:
+    case OP_VCASTFROMGPR:
+    case OP_VLOADTWOGPRS:
+    case OP_VINSGPR:
+    case OP_VINSELEMENT:
+    case OP_VDUPELEMENT:
+    case OP_VDUPFROMGPR:
+    case OP_VEXTR:
+    case OP_VZIP:
+    case OP_VZIP2:
+    case OP_VUNZIP:
+    case OP_VUNZIP2:
+    case OP_VTRN:
+    case OP_VTRN2:
+    case OP_VAND:
+    case OP_VANDN:
+    case OP_VOR:
+    case OP_VXOR:
+    case OP_VNOT:
+    // IEEE 754 sign-bit ops and comparisons never depend on FPCR.RMode
+    case OP_VFNEG:
+    case OP_VFABS:
+    case OP_FCMP:
     // FISTP with 64 bits truncates with this what is already rounded. The conversions for other sizes have a GPR result.
     case OP_VECTOR_FTOZS:
     // Integer flags
     case OP_ADDNZCV:
     case OP_ADDWITHFLAGS:
+    case OP_ADCWITHFLAGS:
+    case OP_ADCZEROWITHFLAGS:
+    case OP_SBBWITHFLAGS:
+    case OP_ADCNZCV:
+    case OP_SBBNZCV:
+    case OP_CONDADDNZCV:
+    case OP_CONDSUBNZCV:
+    case OP_CMPPAIRZ:
     case OP_SUBNZCV:
     case OP_SUBSHIFTNZCV:
     case OP_SUBEXTNZCV:
@@ -69,12 +109,24 @@ namespace {
     case OP_ANDNWITHFLAGS:
     case OP_TESTNZ:
     case OP_TESTZ:
+    case OP_SHIFTFLAGS:
+    case OP_ROTATEFLAGS:
     case OP_SETSMALLNZV:
     case OP_CARRYINVERT:
+    case OP_AXFLAG:
     case OP_RMIFNZCV:
-    case OP_STORENZCV: return true;
+    case OP_STORENZCV:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE: return true;
+    // Explicit rounding modes ignore FPCR.RMode.
+    case OP_VECTOR_FTOI: return IROp->C<IROp_Vector_FToI>()->Round != RoundMode::Host;
+    case OP_VFTOISCALARINSERT: return IROp->C<IROp_VFToIScalarInsert>()->Round != RoundMode::Host;
     // Only a conversion to a smaller type rounds.
-    case OP_FLOAT_FTOF: return IROp->Size > IROp->C<IROp_Float_FToF>()->SrcElementSize;
+    case OP_FLOAT_FTOF: return IROp->ElementSize > IROp->C<IROp_Float_FToF>()->SrcElementSize;
+    case OP_VFTOFSCALARINSERT: return IROp->ElementSize > IROp->C<IROp_VFToFScalarInsert>()->SrcElementSize;
+    // Converting an <= 32-bit signed integer to IEEE binary64 (53-bit significand) is always exact.
+    case OP_FLOAT_FROMGPR_S:
+      return IROp->ElementSize == OpSize::i64Bit && IROp->C<IROp_Float_FromGPR_S>()->SrcElementSize <= OpSize::i32Bit;
     // Everything else with a GPR result and without side effects: integer arithmetic, and moves and truncating conversions from FPRs
     default: return GetRegClass(IROp->Op) == RegClass::GPR && !HasSideEffects(IROp->Op);
     }

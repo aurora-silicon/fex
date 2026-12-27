@@ -3566,7 +3566,6 @@
         "blr x0",
         "fmov s2, s0",
         "stur s2, [x9, #-116]",
-        "ldur s2, [x9, #-116]",
         "fmov s0, s2",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -3656,7 +3655,6 @@
         "blr x0",
         "fmov s2, s0",
         "stur s2, [x9, #-100]",
-        "ldur s2, [x9, #-100]",
         "fmov s0, s2",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -3673,7 +3671,6 @@
         "blr x0",
         "fmov s2, s0",
         "stur s2, [x9, #-104]",
-        "ldur s2, [x9, #-104]",
         "fmov s0, s2",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -3797,7 +3794,6 @@
         "blr x0",
         "fmov s2, s0",
         "stur s2, [x9, #-84]",
-        "ldur s2, [x9, #-84]",
         "fmov s0, s2",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -3887,7 +3883,6 @@
         "blr x0",
         "fmov s2, s0",
         "stur s2, [x9, #-68]",
-        "ldur s2, [x9, #-68]",
         "fmov s0, s2",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -3904,7 +3899,6 @@
         "blr x0",
         "fmov s5, s0",
         "stur s5, [x9, #-72]",
-        "ldur s5, [x9, #-72]",
         "fmov s0, s5",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -4910,7 +4904,7 @@
         "strb w21, [x28, #1202]"
       ],
       "x86InstructionCount": 809,
-      "ExpectedInstructionCount": 4083
+      "ExpectedInstructionCount": 4077
     }
   }
 }

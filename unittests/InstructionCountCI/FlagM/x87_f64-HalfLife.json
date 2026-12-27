@@ -369,7 +369,7 @@
     },
     "Block4": {
       "x86InstructionCount": 54,
-      "ExpectedInstructionCount": 33,
+      "ExpectedInstructionCount": 32,
       "x86Insts": [
         "push ebp",
         "push edi",
@@ -448,7 +448,6 @@
         "fmul d2, d2, d3",
         "fcvt s2, d2",
         "str s2, [x8, #44]",
-        "ldr s2, [x8, #44]",
         "fcvt d2, s2",
         "str d2, [x8]",
         "mov w20, #0x44",
