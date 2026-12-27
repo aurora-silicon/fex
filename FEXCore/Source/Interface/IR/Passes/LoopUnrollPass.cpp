@@ -552,6 +552,8 @@ namespace {
     switch (H->Op) {
     case OP_LOADNAMEDVECTORCONSTANT: return H->C<IROp_LoadNamedVectorConstant>()->Constant == IR::NamedVectorConstant::NAMED_VECTOR_ZERO;
     case OP_VECTORIMM: return H->C<IROp_VectorImm>()->Immediate == 0;
+    case OP_VXOR:
+    case OP_VSUB: return !H->Args[0].IsImmediate() && !H->Args[1].IsImmediate() && H->Args[0].ID() == H->Args[1].ID();
     case OP_INLINECONSTANT: return H->C<IROp_InlineConstant>()->Constant == 0;
     case OP_CONSTANT: return H->C<IROp_Constant>()->Constant == 0;
     default: return false;
@@ -605,7 +607,14 @@ namespace {
     case OP_STOREMEM:
     case OP_STOREMEMTSO:
     case OP_STOREMEMPAIR:
-    case OP_VBROADCASTFROMMEM: return true;
+    case OP_VBROADCASTFROMMEM:
+    case OP_VLOADVECTORMASKED:
+    case OP_VLOADVECTORMASKEDPAIR:
+    case OP_VSTOREVECTORMASKED:
+    case OP_VSTOREVECTORMASKEDPAIR:
+    case OP_VLOADVECTORGATHERMASKED:
+    case OP_VLOADVECTORGATHERMASKEDPAIR:
+    case OP_VLOADVECTORGATHERMASKEDQPS: return true;
     default: return false;
     }
   }
@@ -1959,8 +1968,8 @@ namespace {
           }
         }
 
-        // Require a direct load of the original register or the first write
-        // in the same-direction chain proved by TryMatchIVForReg.
+        // Require either a single-write linear chain proved by TryMatchIVForReg, or for a split
+        // two-write update, a final update directly consuming the first write.
         const auto* UpdHdr = CurrentIR.GetOp<IROp_Header>(RegIV.UpdateNode);
         const bool IsShiftUpd = (UpdHdr->Op == OP_ADDSHIFT || UpdHdr->Op == OP_SUBSHIFT);
         if (!IsShiftUpd && UpdHdr->Op != OP_ADD && UpdHdr->Op != OP_ADDWITHFLAGS && UpdHdr->Op != OP_SUB && UpdHdr->Op != OP_SUBWITHFLAGS) {
@@ -1970,15 +1979,16 @@ namespace {
         if (!ResolveGPRLoadSize(Reg, EffectiveUpdWidth, FoldLoadSize)) {
           continue;
         }
-        uint64_t DummyC = 0;
-        OrderedNodeWrapper RawBaseW = (IsShiftUpd || TryGetConstant(CurrentIR, UpdHdr->Args[1], DummyC)) ? UpdHdr->Args[0] : UpdHdr->Args[1];
-        if (RawBaseW.IsImmediate() || !RawBaseW.ID().IsValid()) {
-          continue;
-        }
-        const NodeOrigin RawBaseOrig = GetOrigin(CurrentIR.GetNode(RawBaseW));
-        if (RawBaseOrig.Reg != Reg || (Split ? (RawBaseOrig.Kind != NodeOriginKind::PostUpdateGPR || RawBaseOrig.WriteGen != 1) :
-                                               RawBaseOrig.Kind != NodeOriginKind::PreUpdateGPR)) {
-          continue;
+        if (Split) {
+          uint64_t DummyC = 0;
+          OrderedNodeWrapper RawBaseW = (IsShiftUpd || TryGetConstant(CurrentIR, UpdHdr->Args[1], DummyC)) ? UpdHdr->Args[0] : UpdHdr->Args[1];
+          if (RawBaseW.IsImmediate() || !RawBaseW.ID().IsValid()) {
+            continue;
+          }
+          const NodeOrigin RawBaseOrig = GetOrigin(CurrentIR.GetNode(RawBaseW));
+          if (RawBaseOrig.Reg != Reg || RawBaseOrig.Kind != NodeOriginKind::PostUpdateGPR || RawBaseOrig.WriteGen != 1) {
+            continue;
+          }
         }
 
         // Locate UpdateNode and ensure its flags are completely dead in Unrolled.

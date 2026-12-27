@@ -921,3 +921,120 @@ TEST_CASE("LoopUnroll IR - negative safety filters") {
                 }).WasUnrolled());
   }
 }
+
+TEST_CASE("LoopUnroll IR - coalesced multi-step IV folding, self-zero avx_high budget, and masked vector memory ops") {
+  SECTION("Fault-free coalesced single-write multi-step IV chain folds into one K*TotalStep update") {
+    const auto Res = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      Ref Acc = LoadGPR(IREmit, 0);
+      Ref Inc = LoadGPR(IREmit, 3);
+      StoreGPR(IREmit, 0, IREmit._Xor(OpSize::i64Bit, Acc, Inc));
+
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref Bound = LoadGPR(IREmit, 2);
+      Ref Mid = IREmit._Add(OpSize::i64Bit, IV, IREmit._InlineConstant(16));
+      Ref NewIV = IREmit._Add(OpSize::i64Bit, Mid, IREmit._InlineConstant(16));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._SubWithFlags(OpSize::i64Bit, NewIV, Bound);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    REQUIRE(Res.WasUnrolled());
+    // 4x unrolled with TotalStep = 32 -> single folded Add(IV, 128) in Unrolled.
+    CHECK(LoopTestResult::Count(Res.UnrolledOps, OP_ADD) == 1);
+    CHECK(Res.UnrolledFoldedIVStep == 128);
+  }
+
+  SECTION("Negative guard: observed intermediate multi-step IV value is NOT folded away") {
+    const auto Res = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      Ref Acc = LoadGPR(IREmit, 0);
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref Bound = LoadGPR(IREmit, 2);
+      Ref Mid = IREmit._Add(OpSize::i64Bit, IV, IREmit._InlineConstant(16));
+      StoreGPR(IREmit, 0, IREmit._Xor(OpSize::i64Bit, Acc, Mid));
+      Ref NewIV = IREmit._Add(OpSize::i64Bit, Mid, IREmit._InlineConstant(16));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._SubWithFlags(OpSize::i64Bit, NewIV, Bound);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    REQUIRE(Res.WasUnrolled());
+    // All 8 per-iteration adds (2 per iter * 4 iters) must remain because Mid is observed.
+    CHECK(LoopTestResult::Count(Res.UnrolledOps, OP_ADD) == 8);
+  }
+
+  SECTION("Negative guard: faulting body with coalesced multi-step IV does NOT fold IV across fault points") {
+    const auto Res = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      Ref Acc = LoadGPR(IREmit, 0);
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref Bound = LoadGPR(IREmit, 2);
+      Ref Val = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, IV, OpSize::i64Bit);
+      StoreGPR(IREmit, 0, IREmit._Xor(OpSize::i64Bit, Acc, Val));
+      Ref Mid = IREmit._Add(OpSize::i64Bit, IV, IREmit._InlineConstant(16));
+      Ref NewIV = IREmit._Add(OpSize::i64Bit, Mid, IREmit._InlineConstant(16));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._SubWithFlags(OpSize::i64Bit, NewIV, Bound);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    REQUIRE(Res.WasUnrolled());
+    CHECK(LoopTestResult::Count(Res.UnrolledOps, OP_ADD) >= 8);
+  }
+
+  SECTION("Self-zero VXor(v,v) and VSub(v,v) avx_high stores do not consume ActiveAvxHighSlotsMask budget") {
+    constexpr uint32_t HighBase = offsetof(FEXCore::Core::CPUState, avx_high);
+    constexpr uint32_t HighStep = sizeof(FEXCore::Core::CPUState::avx_high[0]);
+
+    // 10 distinct zeroed avx_high stores (5 VXor(v,v) + 5 VSub(v,v)) in a medium loop -> still unrolls 2x.
+    const auto ZeroStoresRes = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      EmitMediumPadding(IREmit, 18);
+      Ref V = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      Ref ZeroXor = IREmit._VXor(OpSize::i128Bit, V, V);
+      Ref ZeroSub = IREmit._VSub(OpSize::i128Bit, OpSize::i32Bit, V, V);
+      for (uint32_t s = 0; s < 5; ++s) {
+        IREmit._StoreContextFPR(OpSize::i128Bit, ZeroXor, HighBase + s * HighStep);
+        IREmit._StoreContextFPR(OpSize::i128Bit, ZeroSub, HighBase + (s + 5) * HighStep);
+      }
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref Bound = LoadGPR(IREmit, 2);
+      Ref NewIV = IREmit._Add(OpSize::i64Bit, IV, IREmit._InlineConstant(1));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._SubWithFlags(OpSize::i64Bit, NewIV, Bound);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    CHECK(ZeroStoresRes.UnrollFactor() == 2);
+
+    // Negative guard: 10 distinct non-zero avx_high stores exceed MaxPinnedFPRs (8) -> NOT unrolled.
+    const auto NonZeroStoresRes = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      EmitMediumPadding(IREmit, 18);
+      Ref V = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      Ref NonZero = IREmit._VAdd(OpSize::i128Bit, OpSize::i32Bit, V, V);
+      for (uint32_t s = 0; s < 10; ++s) {
+        IREmit._StoreContextFPR(OpSize::i128Bit, NonZero, HighBase + s * HighStep);
+      }
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref Bound = LoadGPR(IREmit, 2);
+      Ref NewIV = IREmit._Add(OpSize::i64Bit, IV, IREmit._InlineConstant(1));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._SubWithFlags(OpSize::i64Bit, NewIV, Bound);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    CHECK_FALSE(NonZeroStoresRes.WasUnrolled());
+  }
+
+  SECTION("Masked vector memory pair op unrolls 2x in medium tier and prevents fault-unsafe IV folding") {
+    const auto Res = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      EmitMediumPadding(IREmit, 16);
+      Ref Mask = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      Ref Data = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref Bound = LoadGPR(IREmit, 2);
+      IREmit._VStoreVectorMaskedPair(OpSize::i128Bit, OpSize::i32Bit, Mask, Mask, Data, Data, IV);
+      Ref Mid = IREmit._Add(OpSize::i64Bit, IV, IREmit._InlineConstant(16));
+      Ref NewIV = IREmit._Add(OpSize::i64Bit, Mid, IREmit._InlineConstant(16));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._SubWithFlags(OpSize::i64Bit, NewIV, Bound);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    REQUIRE(Res.WasUnrolled());
+    CHECK(LoopTestResult::Count(Res.UnrolledOps, OP_VSTOREVECTORMASKEDPAIR) == 2);
+    // Masked store can fault -> IV updates stay unfolded per iteration.
+    CHECK(LoopTestResult::Count(Res.UnrolledOps, OP_ADD) >= 4);
+  }
+}

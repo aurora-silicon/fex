@@ -75,6 +75,7 @@ namespace {
     case OP_COPY:
     case OP_VABS:
     case OP_VNEG:
+    case OP_VPOPCOUNT:
     case OP_VSHLI:
     case OP_VUSHRI:
     case OP_VSSHRI:
@@ -85,34 +86,91 @@ namespace {
     case OP_VUSHLS:
     case OP_VUSHRS:
     case OP_VSSHRS:
+    case OP_VUSHLSWIDE:
+    case OP_VUSHRSWIDE:
+    case OP_VSSHRSWIDE:
     case OP_VANDN:
+    case OP_VUQSUB:
     case OP_VREV32:
     case OP_VREV64:
     case OP_VDUPELEMENT:
+    case OP_VUXTL:
+    case OP_VUXTL2:
+    case OP_VSXTL:
+    case OP_VSXTL2:
+    case OP_VSSHLL:
+    case OP_VSSHLL2:
+    case OP_VSQXTN:
+    case OP_VSQXTUN:
+    case OP_VUSHRNI:
+    case OP_VRSHRN:
+    case OP_VSRSHR:
+    case OP_VSQSHL:
+    case OP_VUQSHL:
+    case OP_VUADDLP:
+    case OP_VSADDLP:
+    case OP_VADDV:
+    case OP_VUMINV:
+    case OP_VUMAXV:
+    case OP_VCMPGTZ:
+    case OP_VCMPLTZ:
     case OP_VTBL1: return IsZeroArg(0);
     case OP_VAND:
     case OP_VMUL:
     case OP_VUMULH:
     case OP_VSMULH:
+    case OP_VSQDMULH:
+    case OP_VUMULL:
+    case OP_VUMULL2:
+    case OP_VSMULL:
+    case OP_VSMULL2:
+    case OP_VCMPTST:
+    case OP_PCLMUL:
     case OP_VUMIN: return IsZeroArg(0) || IsZeroArg(1);
     case OP_VADD:
     case OP_VSUB:
     case OP_VOR:
     case OP_VXOR:
     case OP_VUMAX:
+    case OP_VSMIN:
+    case OP_VSMAX:
     case OP_VUQADD:
-    case OP_VUQSUB:
     case OP_VSQADD:
     case OP_VSQSUB:
     case OP_VURAVG:
     case OP_VADDP:
+    case OP_VUMAXP:
+    case OP_VUABD:
+    case OP_VUABDL:
+    case OP_VUSAD8:
+    case OP_VCMPGT:
+    case OP_VUCMPGT:
+    case OP_VXAR:
     case OP_VZIP:
     case OP_VZIP2:
     case OP_VUNZIP:
     case OP_VUNZIP2:
     case OP_VTRN:
     case OP_VTRN2:
-    case OP_VEXTR: return IsZeroArg(0) && IsZeroArg(1);
+    case OP_VEXTR:
+    case OP_VSQXTN2:
+    case OP_VSQXTNPAIR:
+    case OP_VSQXTUN2:
+    case OP_VSQXTUNPAIR:
+    case OP_VUSHRNI2:
+    case OP_VRSHRNPAIR:
+    case OP_VTBL2:
+    case OP_VTBX1:
+    case OP_VBLENDIMM:
+    case OP_VINSELEMENT:
+    case OP_VSADALP:
+    case OP_VBCAX: return IsZeroArg(0) && IsZeroArg(1);
+    case OP_VBSL: return (IsZeroArg(1) && IsZeroArg(2)) || (IsZeroArg(0) && IsZeroArg(2));
+    case OP_VBLENDMASK: return (IsZeroArg(0) && IsZeroArg(1)) || (IsZeroArg(2) && IsZeroArg(0));
+    case OP_VUSDOT:
+    case OP_VSDOT: return IsZeroArg(0) && (IsZeroArg(1) || IsZeroArg(2));
+    case OP_VEOR3:
+    case OP_VUABAL: return IsZeroArg(0) && IsZeroArg(1) && IsZeroArg(2);
     default: return false;
     }
   }
@@ -692,6 +750,8 @@ void AVXHighPromotion::TryFoldZeroVectorOp(Ref OpNode, IROp_Header* IROp) {
   if (!FoldToZero) {
     switch (IROp->Op) {
     case OP_VADD:
+    case OP_VUQADD:
+    case OP_VSQADD:
     case OP_VOR:
     case OP_VXOR:
     case OP_VUMAX: {
@@ -703,10 +763,26 @@ void AVXHighPromotion::TryFoldZeroVectorOp(Ref OpNode, IROp_Header* IROp) {
         Replacement = A;
       } else if (IROp->Op == OP_VXOR && A && A == B) {
         FoldToZero = true;
+      } else if ((IROp->Op == OP_VOR || IROp->Op == OP_VUMAX) && A && A == B && IsVec128(A)) {
+        Replacement = A;
+      }
+      break;
+    }
+    case OP_VAND:
+    case OP_VUMIN:
+    case OP_VSMIN:
+    case OP_VSMAX:
+    case OP_VBLENDIMM: {
+      Ref A = GetArg(0);
+      Ref B = GetArg(1);
+      if (A && A == B && IsVec128(A)) {
+        Replacement = A;
       }
       break;
     }
     case OP_VSUB:
+    case OP_VUQSUB:
+    case OP_VSQSUB:
     case OP_VANDN: {
       // VAndn(A, B) = A & ~B.
       Ref A = GetArg(0);
@@ -715,6 +791,91 @@ void AVXHighPromotion::TryFoldZeroVectorOp(Ref OpNode, IROp_Header* IROp) {
         Replacement = A;
       } else if (A && A == B) {
         FoldToZero = true;
+      }
+      break;
+    }
+    case OP_VCMPGT:
+    case OP_VUCMPGT:
+    case OP_VUABD:
+    case OP_VUSAD8: {
+      Ref A = GetArg(0);
+      Ref B = GetArg(1);
+      if (A && A == B) {
+        FoldToZero = true;
+      }
+      break;
+    }
+    case OP_VBSL: {
+      Ref Mask = GetArg(0);
+      Ref TrueVal = GetArg(1);
+      Ref FalseVal = GetArg(2);
+      if (IsZeroNode(Mask) && IsVec128(FalseVal)) {
+        Replacement = FalseVal;
+      } else if (TrueVal && TrueVal == FalseVal && IsVec128(TrueVal)) {
+        Replacement = TrueVal;
+      }
+      break;
+    }
+    case OP_VBLENDMASK: {
+      Ref FalseVal = GetArg(0);
+      Ref TrueVal = GetArg(1);
+      Ref Mask = GetArg(2);
+      if (IsZeroNode(Mask) && IsVec128(FalseVal)) {
+        Replacement = FalseVal;
+      } else if (FalseVal && FalseVal == TrueVal && IsVec128(FalseVal)) {
+        Replacement = FalseVal;
+      }
+      break;
+    }
+    case OP_VUSDOT:
+    case OP_VSDOT: {
+      Ref Acc = GetArg(0);
+      Ref V1 = GetArg(1);
+      Ref V2 = GetArg(2);
+      if ((IsZeroNode(V1) || IsZeroNode(V2)) && IsVec128(Acc)) {
+        Replacement = Acc;
+      }
+      break;
+    }
+    case OP_VSADALP: {
+      Ref Acc = GetArg(0);
+      Ref V = GetArg(1);
+      if (IsZeroNode(V) && IsVec128(Acc)) {
+        Replacement = Acc;
+      }
+      break;
+    }
+    case OP_VUABAL: {
+      Ref Acc = GetArg(0);
+      Ref V1 = GetArg(1);
+      Ref V2 = GetArg(2);
+      if (V1 && V1 == V2 && IsVec128(Acc)) {
+        Replacement = Acc;
+      }
+      break;
+    }
+    case OP_VEOR3: {
+      Ref A = GetArg(0);
+      Ref B = GetArg(1);
+      Ref C = GetArg(2);
+      if (((IsZeroNode(A) && IsZeroNode(B)) || (A && A == B)) && IsVec128(C)) {
+        Replacement = C;
+      } else if (((IsZeroNode(A) && IsZeroNode(C)) || (A && A == C)) && IsVec128(B)) {
+        Replacement = B;
+      } else if (((IsZeroNode(B) && IsZeroNode(C)) || (B && B == C)) && IsVec128(A)) {
+        Replacement = A;
+      }
+      break;
+    }
+    case OP_VBCAX: {
+      // VBcax(V1, V2, V3) = V1 ^ (V2 & ~V3).
+      Ref V1 = GetArg(0);
+      Ref V2 = GetArg(1);
+      Ref V3 = GetArg(2);
+      if ((IsZeroNode(V2) || (V2 && V2 == V3)) && IsVec128(V1)) {
+        Replacement = V1;
+      } else if (IsZeroNode(V1) && IsZeroNode(V3) && IsVec128(V2)) {
+        Replacement = V2;
       }
       break;
     }
@@ -868,7 +1029,17 @@ SlotMask AVXHighPromotion::TraceZeroOut(const BlockInfo& Block, fextl::vector<ui
       }
       Recs = Recs.subspan(1);
     } else if (Op->Size == OpSize::i128Bit && GetHasDest(Op->Op)) {
-      ZeroValues[IR->GetID(Node).Value] = IsZero(Op) || ProducesZero(Op->Op, [&](uint8_t Idx) {
+      const auto SameArgs = [&](uint8_t AIdx, uint8_t BIdx) -> bool {
+        const auto A = Op->Args[AIdx];
+        const auto B = Op->Args[BIdx];
+        return !A.IsInvalid() && !A.IsImmediate() && !B.IsInvalid() && !B.IsImmediate() && A.ID() == B.ID();
+      };
+      const bool SelfZero =
+        ((Op->Op == OP_VXOR || Op->Op == OP_VSUB || Op->Op == OP_VANDN || Op->Op == OP_VUQSUB || Op->Op == OP_VSQSUB ||
+          Op->Op == OP_VCMPGT || Op->Op == OP_VUCMPGT || Op->Op == OP_VUABD || Op->Op == OP_VUSAD8) &&
+         SameArgs(0, 1)) ||
+        (Op->Op == OP_VBCAX && !Op->Args[0].IsInvalid() && !Op->Args[0].IsImmediate() && ZeroValues[Op->Args[0].ID().Value] && SameArgs(1, 2));
+      ZeroValues[IR->GetID(Node).Value] = IsZero(Op) || SelfZero || ProducesZero(Op->Op, [&](uint8_t Idx) {
                                             const auto Arg = Op->Args[Idx];
                                             return !Arg.IsInvalid() && !Arg.IsImmediate() && ZeroValues[Arg.ID().Value];
                                           });
@@ -930,8 +1101,8 @@ void AVXHighPromotion::ComputeZeroIn(bool TraceStores) {
 }
 
 void AVXHighPromotion::RemoveRedundantZeroes() {
-  for (uint32_t Round = 0; Round < 2; ++Round) {
-    ComputeZeroIn(/*TraceStores=*/Round == 0);
+  for (uint32_t Round = 0; Round < 4; ++Round) {
+    ComputeZeroIn(/*TraceStores=*/true);
     bool GainedNewZeroStore = false;
 
     for (const uint32_t ID : Layout) {
@@ -1552,24 +1723,61 @@ fextl::vector<uint32_t> AVXHighPromotion::PromoteLoop(const fextl::vector<uint32
   }
 
   // Upper halves which only ever become zero via direct accesses, and whose previous value nothing
-  // in or after the loop needs.
-  const SlotMask DirectClear = Direct & Write & ~NonZeroWrite & DeadAtEntry;
-  if (DirectClear) {
+  // in or after the loop needs. Fold zero-consuming vector ops in blocks where a load became zero
+  // so cascaded upper-half chains collapse before candidate selection.
+  SlotMask DirectClear {};
+  for (uint32_t Round = 0; Round < 2; ++Round) {
+    const SlotMask RoundClear = Direct & Write & ~NonZeroWrite & DeadAtEntry;
+    if (!RoundClear) {
+      break;
+    }
+    DirectClear |= RoundClear;
+    bool AnyFolded = false;
     for (const uint32_t ID : Loop) {
+      bool FoldInBlock = false;
       for (auto& Rec : RecordsOf(Blocks[ID])) {
         if (!Rec.Exists()) {
           continue;
         }
-        if (Rec.Acc.Read & DirectClear) {
+        if (Rec.Acc.Read & RoundClear) {
           IREmit->SetWriteCursorBefore(Rec.Node);
           ReplaceLoad(Rec, EmitZero());
+          FoldInBlock = true;
         } else if (Rec.IROp->Op != OP_CONTEXTCLEAR) {
-          DropWrites(Rec, DirectClear);
+          DropWrites(Rec, RoundClear);
+        }
+      }
+      if (FoldInBlock) {
+        AnyFolded = true;
+        auto OpIt = IR->at(Blocks[ID].Op->Begin);
+        const auto OpEnd = IR->at(Blocks[ID].Op->Last);
+        while (OpIt != OpEnd) {
+          auto NextIt = OpIt;
+          ++NextIt;
+          auto [OpNode, IROp] = OpIt();
+          TryFoldZeroVectorOp(OpNode, IROp);
+          OpIt = NextIt;
+        }
+        for (auto& Rec : RecordsOf(Blocks[ID])) {
+          if (Rec.Exists()) {
+            Rec.Acc = Decode(Rec.IROp);
+          }
         }
       }
       Summarize(Blocks[ID]);
     }
     RemoveUnusedValues();
+    if (!AnyFolded) {
+      break;
+    }
+    Write = 0;
+    NonZeroWrite = 0;
+    Direct = 0;
+    for (const uint32_t ID : Loop) {
+      Write |= Blocks[ID].Write;
+      NonZeroWrite |= Blocks[ID].NonZeroWrite;
+      Direct |= Blocks[ID].Direct;
+    }
   }
 
   // Detect whether this loop is a bounded unrolled epilogue following an earlier loop with the
@@ -2569,6 +2777,25 @@ void AVXHighPromotion::PromoteAcyclicComponent(const fextl::vector<uint32_t>& Co
   }
 
   RewritePinnedRegion(FinalRegion, Pins, PinnedSlots);
+
+  // Record the pinned slots guaranteed to be either spilled on exit or dead at every external
+  // successor of FinalRegion so matching predecessor loops/regions can hand off pinned FPRs directly.
+  SlotMask MustSpillOrDead = Pins.Slots;
+  for (const uint32_t ID : FinalRegion) {
+    if (Blocks[ID].NumSuccs == 0) {
+      MustSpillOrDead = 0;
+      break;
+    }
+    for (const uint32_t Succ : SuccsOf(Blocks[ID])) {
+      if (!InLoop(Succ)) {
+        const SlotMask ExitMask = Succ < FinalAnalysis.ExitDirty.size() ? static_cast<SlotMask>(FinalAnalysis.ExitDirty[Succ] & Pins.Slots) : 0;
+        MustSpillOrDead &= static_cast<SlotMask>(ExitMask | Blocks[Succ].DeadIn);
+      }
+    }
+  }
+  for (const uint32_t Header : FinalAnalysis.Headers) {
+    Blocks[Header].RegionDirtySlots = MustSpillOrDead;
+  }
 
   for (const uint32_t Header : FinalAnalysis.Headers) {
     AddLoopEntry(Header, /*Clear=*/0, Pins, FinalAnalysis.HeaderZeroAtEntry[Header]);
