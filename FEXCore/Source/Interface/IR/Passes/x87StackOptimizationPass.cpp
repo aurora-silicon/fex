@@ -1077,9 +1077,17 @@ private:
   // context, so that a block that ends with the same Top doesn't store it, and later blocks don't have to wait for it.
   uint8_t TopDelta {};
 
+  // FNINIT fixes TOP at zero. Track the absolute TOP of the slow-path caches
+  // until a state restore or block boundary invalidates them.
+  std::optional<uint8_t> KnownTop;
+  uint32_t KnownSlotOffset(uint8_t Offset) const {
+    return MMBaseOffset() + ((*KnownTop + Offset) & 7) * sizeof(Core::CPUState::mm[0]);
+  }
+
   std::array<bool, 8> FlushValuesPending {};
   bool FlushValidPending = false;
-  void FlushCachedRegs(bool WriteContext = true);
+  enum class FlushMode { Sync, BlockExit, Deferred };
+  void FlushCachedRegs(FlushMode Mode = FlushMode::Sync);
   void FlushExitPins(const std::array<int8_t, 8>& ExitSlotPin, uint8_t ExitWritePinsMask, uint8_t ExitInitPinsMask);
 
   bool HasEffectiveValidPending() const {
@@ -1154,6 +1162,7 @@ inline void X87StackOptimization::InvalidateCaches() {
 
 inline void X87StackOptimization::InvalidateCachedRegs() {
   FlushCachedRegs();
+  KnownTop.reset();
   FTWCached = {};
   TopOffsetCache.fill(nullptr);
   TopOffsetAddressCache.fill(nullptr);
@@ -1192,6 +1201,9 @@ inline void X87StackOptimization::MigrateToSlowPathIf(bool ShouldMigrate) {
 }
 
 inline Ref X87StackOptimization::GetTopWithCache_Slow(uint8_t Offset) {
+  if (KnownTop) {
+    return GetConstant((*KnownTop + Offset) & 7);
+  }
   Ref& ContextTop = TopOffsetCache[-TopDelta & 7];
   if (!ContextTop) {
     ContextTop = IREmit->_LoadContextGPR(OpSize::i8Bit, offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
@@ -1233,6 +1245,9 @@ inline void X87StackOptimization::MoveTop_Slow(int8_t Delta) {
   ContextKnownValid = RotR8(ContextKnownValid, Shift);
   ContextKnownInvalid = RotR8(ContextKnownInvalid, Shift);
   TopDelta = (TopDelta + Shift) & 7;
+  if (KnownTop) {
+    KnownTop = (*KnownTop + Shift) & 7;
+  }
 }
 
 inline Ref X87StackOptimization::GetFTW() {
@@ -1265,6 +1280,9 @@ inline Ref X87StackOptimization::GetX87ValidTag_Slow(uint8_t Offset) {
 
 inline Ref X87StackOptimization::LoadStackValueFromContext_Slow(uint8_t Offset) {
   auto Size = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
+  if (KnownTop) {
+    return IREmit->_LoadContextFPR(Size, KnownSlotOffset(Offset));
+  }
   OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(Offset);
   return IREmit->_LoadMemFPR(Size, TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::SXTX, 1);
 }
@@ -1390,6 +1408,10 @@ void X87StackOptimization::EmitFTWUpdate(uint8_t ValidMask, uint8_t InvalidMask,
   }
 
   Ref NewFTW = [&]() -> Ref {
+    if (KnownTop && (ContextKnownValid | ContextKnownInvalid) == 0xff) {
+      // The committed tags and pending updates are relative to the same virtual TOP.
+      return GetConstant(RotL8((ContextKnownValid & ~InvalidMask) | ValidMask, *KnownTop));
+    }
     if (ValidMask == 0xff || InvalidMask == 0xff) {
       // If InvalidMask == 0xff then ValidMask = 0
       return GetConstant(ValidMask);
@@ -1493,8 +1515,8 @@ void X87StackOptimization::FlushExitPins(const std::array<int8_t, 8>& ExitSlotPi
   }
 }
 
-void X87StackOptimization::FlushCachedRegs(bool WriteContext) {
-  if (!WriteContext) {
+void X87StackOptimization::FlushCachedRegs(FlushMode Mode) {
+  if (Mode == FlushMode::Deferred) {
     TopDelta = 0;
     FlushValuesPending.fill(false);
     FlushValidPending = false;
@@ -1514,9 +1536,15 @@ void X87StackOptimization::FlushCachedRegs(bool WriteContext) {
         // never read in this leaf exit block: materialize from the pinned register before flushing.
         TopValueCache[i] = EmitLoadFromPin(static_cast<uint32_t>(SlotPin[i]));
       }
-      OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(i);
-      IREmit->_StoreMem(RegClass::FPR, Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size,
-                        MemOffsetType::SXTX, 1, true);
+      // At explicit sync points keep the ToContext store, which closes the
+      // memory-forwarding and pairing windows before a faultable guest store.
+      if (KnownTop && Mode == FlushMode::BlockExit) {
+        IREmit->_StoreContextFPR(Size, TopValueCache[i], KnownSlotOffset(i));
+      } else {
+        OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(i);
+        IREmit->_StoreMem(RegClass::FPR, Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size,
+                          MemOffsetType::SXTX, 1, true);
+      }
       ContextValueCache[i] = TopValueCache[i];
       FlushValuesPending[i] = false;
     }
@@ -3356,6 +3384,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         StackData.clear();
         InvalidateCachedRegs();
         ClearStoreCvtCache();
+        KnownTop = 0;
         ContextKnownValid = 0;
         ContextKnownInvalid = 0xFF;
         break;
@@ -3821,7 +3850,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
       FlushExitPins(Plan.ExitSlotPin, Plan.ExitWritePinsMask, Plan.ExitInitPinsMask);
     }
 
-    FlushCachedRegs(!Plan.DeferContextFlush);
+    FlushCachedRegs(Plan.DeferContextFlush ? FlushMode::Deferred : FlushMode::BlockExit);
     CleanupDeferredDeadF32Ops(CurrentIR);
   }
 }

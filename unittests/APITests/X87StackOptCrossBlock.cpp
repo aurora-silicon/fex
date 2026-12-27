@@ -265,7 +265,7 @@ struct X87DisasmEnv {
   }
 };
 
-#if defined(VIXL_SIMULATOR) || defined(_M_ARM_64)
+#if defined(VIXL_SIMULATOR) || defined(ARCHITECTURE_arm64) || defined(_M_ARM_64)
 struct X87MultiBlockExecEnv {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   DummySignalDelegator SignalDelegation;
@@ -1000,6 +1000,18 @@ TEST_CASE("X87StackOptCrossBlock - ARM64 disassembly assertions for loops, diamo
       DYNAMIC_SECTION("Is64Bit=" << Is64Bit << " F64=" << ReducedPrecision) {
         X87DisasmEnv Env(Is64Bit, ReducedPrecision);
 
+        // FNINIT establishes an absolute TOP and an empty tag word. The
+        // following values can be committed to fixed context offsets.
+        {
+          const auto Lines = Env.Compile({0xDB, 0xE3, 0xD9, 0xE8, 0xD9, 0xEE, 0xD9, 0xC9, 0xDF, 0xE0, 0xC3});
+          CHECK(CountLinesMatching(Lines, "ldrb ", TopOffsetTok) == 0);
+          CHECK(CountLinesMatching(Lines, "ldrb ", FTWOffsetTok) == 0);
+          for (unsigned Slot : {6U, 7U}) {
+            const auto Offset = offsetof(FEXCore::Core::CPUState, mm) + Slot * sizeof(FEXCore::Core::CPUState::mm[0]);
+            CHECK(CountLinesMatching(Lines, "str ", fextl::fmt::format("[x28, #{}]", Offset)) == 1);
+          }
+        }
+
         // 1. Dot-product loop with natural preheader:
         //    - ZERO mm[] loads anywhere in the multiblock (neither in loop nor post-loop exit!).
         //    - At most 2 AbridgedFTW writes total (preheader + exit), ZERO inside the loop.
@@ -1062,7 +1074,82 @@ TEST_CASE("X87StackOptCrossBlock - ARM64 disassembly assertions for loops, diamo
   }
 }
 
-#if defined(VIXL_SIMULATOR) || defined(_M_ARM_64)
+#if defined(VIXL_SIMULATOR) || defined(ARCHITECTURE_arm64) || defined(_M_ARM_64)
+TEST_CASE("X87StackOptCrossBlock - FNINIT tracks physical slots through status reads and TOP wraparound") {
+  for (bool Is64Bit : {true, false}) {
+    for (bool ReducedPrecision : {true, false}) {
+      DYNAMIC_SECTION("Is64Bit=" << Is64Bit << " F64=" << ReducedPrecision) {
+        X87MultiBlockExecEnv Env(Is64Bit, ReducedPrecision);
+        const auto Status = Env.EmitCode(0, {0xDB, 0xE3, 0xD9, 0xE8, 0xD9, 0xEE, 0xD9, 0xC9,         // fninit, fld1, fldz, fxch
+                                             0xDD, 0x3F, 0xD9, 0xC9, 0xDD, 0xD9, 0xDF, 0xE0, 0xC3}); // fnstsw [rdi], fxch, fstp st1, fnstsw ax
+        const auto Wrap = Env.EmitCode(1, {0xDB, 0xE3, 0xD9, 0xF7, 0xD9, 0xE8, 0xD9, 0xEE,           // fninit, fincstp, fld1, fldz
+                                           0xD9, 0xC9, 0xDF, 0xE0, 0xC3});                           // fxch, fnstsw ax
+        const auto Restore = Env.EmitCode(2, {0xDB, 0xE3, 0xD9, 0x27, 0xD9, 0xE8, 0xDF, 0xE0, 0xC3}); // fninit, fldenv [rdi], fld1, fnstsw ax
+        auto& GPRs = Env.Thread->CurrentFrame->State.gregs;
+        auto* Words = reinterpret_cast<uint16_t*>(Env.DataMem);
+        for (uint8_t Top = 0; Top < 8; ++Top) {
+          CAPTURE(Top);
+          Env.ResetState(Top, 0xFF);
+          Env.SeedSentinelMM();
+          GPRs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Words);
+          Env.Run(Status);
+          CHECK(((Words[0] >> 11) & 7) == 6);
+          CHECK(((GPRs[FEXCore::X86State::REG_RAX] >> 11) & 7) == 7);
+          CHECK(Env.GetTop() == 7);
+          CHECK(Env.GetFTW() == 0x80);
+          CHECK(Env.GetSTAsDouble(0) == 0.0);
+
+          Env.ResetState(Top, 0x55);
+          Env.Run(Wrap);
+          CHECK(Env.GetTop() == 7);
+          CHECK(Env.GetFTW() == 0x81);
+          CHECK(Env.GetSTAsDouble(0) == 1.0);
+          CHECK(Env.GetSTAsDouble(1) == 0.0);
+
+          // FLDENV must invalidate the constant even within the same block.
+          Env.ResetState(0, 0);
+          std::memset(Words, 0, 28);
+          Words[0] = 0x037F;
+          Words[2] = Top << 11;
+          Words[4] = 0xFFFF;
+          GPRs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Words);
+          Env.Run(Restore);
+          const uint8_t ExpectedTop = (Top + 7) & 7;
+          CHECK(Env.GetTop() == ExpectedTop);
+          CHECK(Env.GetFTW() == (1U << ExpectedTop));
+          CHECK(Env.GetSTAsDouble(0) == 1.0);
+        }
+
+        // Both saves observe the exchanged stack in logical order. Only FNSAVE resets it.
+        for (bool Extended : {false, true}) {
+          CAPTURE(Extended);
+          fextl::vector<uint8_t> Code {0xDB, 0xE3, 0xD9, 0xE8, 0xD9, 0xEE, 0xD9, 0xC9}; // fninit, fld1, fldz, fxch
+          if (Extended) {
+            Code.insert(Code.end(), {0x0F, 0xAE, 0x07}); // fxsave [rdi]
+          } else {
+            Code.insert(Code.end(), {0xDD, 0x37}); // fnsave [rdi]
+          }
+          Code.push_back(0xC3);
+          Env.ResetState(3, 0xFF);
+          std::memset(Words, 0xCC, 512);
+          GPRs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Words);
+          Env.Run(Env.EmitCode(3 + Extended, Code));
+          CHECK(((Words[Extended ? 1 : 2] >> 11) & 7) == 6);
+          if (Extended) {
+            CHECK((Words[2] & 0xFF) == 0xC0);
+          }
+          const size_t ST0 = Extended ? 16 : 14;
+          CHECK(Words[ST0 + 3] == 0x8000);
+          CHECK(Words[ST0 + 4] == 0x3FFF);
+          CHECK(Words[ST0 + (Extended ? 8 : 5) + 4] == 0);
+          CHECK(Env.GetTop() == (Extended ? 6 : 0));
+          CHECK(Env.GetFTW() == (Extended ? 0xC0 : 0));
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("X87StackOptCrossBlock - Execution verification across 32/64-bit and F64/F80") {
   for (bool Is64Bit : {true, false}) {
     for (bool ReducedPrecision : {true, false}) {
