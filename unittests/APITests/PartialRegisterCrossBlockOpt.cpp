@@ -97,6 +97,8 @@ struct JITEnv {
     FEXCore::Config::ReloadMetaLayer();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+    // Even the first differential execution must run the partial-register pass.
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_VECTORTSOENABLED, "0");
@@ -113,11 +115,13 @@ struct JITEnv {
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
-    HostFeatures.SupportsFlagM = true;
-    HostFeatures.SupportsFlagM2 = true;
-    HostFeatures.SupportsAPFLG = SupportsAPFLG;
-    HostFeatures.SupportsCSSC = SupportsCSSC;
-    HostFeatures.SupportsHardwareTSO = true;
+    if (CaptureDisasm) {
+      HostFeatures.SupportsFlagM = true;
+      HostFeatures.SupportsFlagM2 = true;
+      HostFeatures.SupportsAPFLG = SupportsAPFLG;
+      HostFeatures.SupportsCSSC = SupportsCSSC;
+      HostFeatures.SupportsHardwareTSO = true;
+    }
 
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
@@ -1026,8 +1030,112 @@ TEST_CASE("PartialRegisterKnownZero - redundant masks, extensions, and zero+part
   }
 }
 
+TEST_CASE("PartialRegisterKnownZero - extract a live field only when preserved bits are zero") {
+  X64Asm A;
+  bool Memory = false;
+  [[maybe_unused]] bool Preserve = false;
+  SECTION("zero then write AL") {
+    A.Xor32RR(kRAX, kRAX);
+    A.Mov8RR(kRAX, kRBX);
+  }
+  SECTION("zero then write AX") {
+    A.Xor32RR(kRAX, kRAX);
+    A.Mov16RR(kRAX, kRBX);
+  }
+  SECTION("zero then copy BH to AL") {
+    A.Xor32RR(kRAX, kRAX);
+    A.Emit({0x88, 0xF8});
+  }
+  SECTION("a narrow load must still execute after its low bits are replaced") {
+    Memory = true;
+    A.Movzx32From8MemRsi(kRAX);
+    A.Mov16RR(kRAX, kRBX);
+  }
+  SECTION("overwriting AL does not clear AH or the upper 48 bits") {
+    Preserve = true;
+    A.Mov8RR(kRAX, kRBX);
+  }
+  SECTION("overwriting AX preserves the upper 48 bits") {
+    Preserve = true;
+    A.Mov16RR(kRAX, kRBX);
+  }
+  A.Ret();
+#ifdef VIXL_DISASSEMBLER
+  {
+    JITEnv DisEnv(true, false);
+    const auto Body = BodyBeforeRet(DisEnv.CompileBytes(A.Buf));
+    INFO(JoinLines(Body));
+    CHECK(CountMnemonic(Body, "bfxil") == (Preserve ? 1 : 0));
+    if (!Preserve && !Memory) {
+      CHECK(Body.size() <= 2);
+    }
+    if (Memory) {
+      CHECK(CountMnemonic(Body, "ldrb") == 1);
+    }
+    CHECK(CountMnemonic(Body, "lsr") == 0);
+  }
+#endif
+  fextl::vector<GuestInputs> Cases;
+  for (uint64_t Source : {0ULL, 0xFF00ULL, 0x80FFULL, 0xFFFF123456789ABCULL, ~0ULL}) {
+    GuestInputs In {};
+    In.GPRs[FEXCore::X86State::REG_RAX] = 0xABCDEF0123456789ULL;
+    In.GPRs[FEXCore::X86State::REG_RBX] = Source;
+    Cases.push_back(In);
+  }
+  VerifyDifferential(A.Buf, Cases, Memory, FLAG_ALL6);
+}
+
 TEST_CASE("PartialRegisterCrossBlock - direct IR unit checks for demand propagation and SwitchJump") {
   using namespace FEXCore::IR;
+
+  SECTION("Bfxil preserves the source offset and respects the width and liveness of a preceding shift") {
+    struct Case {
+      bool KnownUpperZero;
+      uint8_t Shift;
+      bool Shared;
+      bool FoldShift;
+    };
+    for (const auto& [KnownUpperZero, Shift, Shared, FoldShift] : {
+           Case {false, 0, false, false},
+           Case {true, 0, false, false},
+           Case {true, 16, false, true},  // bits 24..31 are the last byte of the 32-bit shift input
+           Case {true, 17, false, false}, // bit 32 must come from zero fill
+           Case {true, 8, true, false},
+         }) {
+      CAPTURE(KnownUpperZero, Shift, Shared);
+      FEXCore::Utils::PooledAllocatorMalloc Allocator;
+      IREmitter IREmit(Allocator, false);
+      IREmit.ReownOrClaimBuffer();
+      auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 0, 0, 0);
+      auto Block = IREmit.CreateCodeNode(true);
+      IREmit.SetCurrentCodeBlock(Block);
+      Header.first->Blocks = IREmit.WrapNode(Block);
+      // A literal zero would already be folded by the IR emitter.
+      Ref Base = KnownUpperZero ? Ref(IREmit._Constant(0xFF)) : LoadGPR(IREmit, 0);
+      Ref Input = LoadGPR(IREmit, 1);
+      Ref Src = Shift ? Ref(IREmit._Lshr(OpSize::i32Bit, Input, IREmit._InlineConstant(Shift))) : Input;
+      Ref Result = IREmit._Bfxil(OpSize::i64Bit, 8, 8, Base, Src);
+      REQUIRE(IREmit.GetOpHeader(IREmit.WrapNode(Result))->Op == OP_BFXIL);
+      StoreGPR(IREmit, 2, Result);
+      if (Shared) {
+        StoreGPR(IREmit, 3, Src);
+      }
+      IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(),
+                           IREmit.Invalid());
+      CreatePartialRegisterBfiEliminationPass()->Run(&IREmit);
+      const auto* Op = IREmit.GetOpHeader(IREmit.WrapNode(Result));
+      REQUIRE(Op->Op == (KnownUpperZero ? OP_BFE : OP_BFXIL));
+      if (KnownUpperZero) {
+        CHECK(Op->C<IROp_Bfe>()->Width == 8);
+        CHECK(Op->C<IROp_Bfe>()->lsb == 8 + (FoldShift ? Shift : 0));
+        CHECK(Op->C<IROp_Bfe>()->Src == IREmit.WrapNode(FoldShift ? Input : Src));
+      }
+      CHECK(Input->GetUses() == 1);
+      if (!FoldShift) {
+        CHECK(Src->GetUses() == (Shared ? 2 : 1));
+      }
+    }
+  }
 
   SECTION("Chained Bfe(8,0, Bfe(8,0, x)) preserves inner Bfe when outer Bfe is eliminated via KnownZero") {
     FEXCore::Utils::PooledAllocatorMalloc Allocator;

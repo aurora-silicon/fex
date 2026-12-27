@@ -1877,17 +1877,13 @@ bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Nee
       }
     }
 
-    // KnownZero Bfi(lsb==0) -> Src: both Dest and Src provably 0 on demanded bits outside FM.
-    if (Bfi->lsb == 0) {
-      const uint64_t NeedUpper = Need & ~FM;
-      if (((NeedUpper & EmitMask) & ~DestUB) == 0ULL && (NeedUpper & ~SrcUB) == 0ULL) {
-        if ((NeedUpper & EmitMask) != 0ULL && DestReg < MaxSRAGPRs) {
-          RegKZNeeded |= static_cast<uint16_t>(1U << DestReg);
-        } else if (SrcReg < MaxSRAGPRs) {
-          RegKZNeeded |= static_cast<uint16_t>(1U << SrcReg);
-        } else {
-          return true;
-        }
+    // When the preserved bits are zero, either forward Src or extract its low field.
+    const uint64_t Preserved = Need & EmitMask & ~FM;
+    if (Bfi->lsb == 0 && (Preserved & ~DestUB) == 0ULL) {
+      if (Preserved && DestReg < MaxSRAGPRs) {
+        RegKZNeeded |= static_cast<uint16_t>(1U << DestReg);
+      } else {
+        return true;
       }
     }
     return false;
@@ -1940,16 +1936,12 @@ bool MayRewrite(const IRListView& CurrentIR, const IROp_Header* Op, uint64_t Nee
       }
     }
 
-    if (Bfx->lsb == 0) {
-      const uint64_t NeedUpper = Need & ~LowMask;
-      if (((NeedUpper & EmitMask) & ~DestUB) == 0ULL && (NeedUpper & ~SrcUB) == 0ULL) {
-        if ((NeedUpper & EmitMask) != 0ULL && DestReg < MaxSRAGPRs) {
-          RegKZNeeded |= static_cast<uint16_t>(1U << DestReg);
-        } else if (SrcReg < MaxSRAGPRs) {
-          RegKZNeeded |= static_cast<uint16_t>(1U << SrcReg);
-        } else {
-          return true;
-        }
+    const uint64_t Preserved = Need & EmitMask & ~LowMask;
+    if ((Preserved & ~DestUB) == 0ULL) {
+      if (Preserved && DestReg < MaxSRAGPRs) {
+        RegKZNeeded |= static_cast<uint16_t>(1U << DestReg);
+      } else {
+        return true;
       }
     }
     return false;
@@ -3568,6 +3560,53 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
       return true;
     };
 
+    // A low-field insert into a zero base needs no read of the old register.
+    // Keep the same SSA definition so earlier stores can see the dead reader in this sweep.
+    auto RewriteAsExtract = [&](int32_t Idx, int32_t DestIdx, int32_t SrcIdx, uint8_t Width, uint8_t Lsb) {
+      static_assert(sizeof(IROp_Bfe) <= sizeof(IROp_Bfi) && sizeof(IROp_Bfe) <= sizeof(IROp_Bfxil));
+      auto* Op = Insts[Idx].Op;
+      const auto Src = Op->Args[1];
+      Insts[DestIdx].Node->RemoveUse();
+      Op->Op = OP_BFE;
+      auto* Extract = Op->CW<IROp_Bfe>();
+      Extract->Src = Src;
+      Extract->Width = Width;
+      Extract->lsb = Lsb;
+
+      // The source moved from argument one to zero. The stale Dest link is
+      // ignored by CollectLiveUses because the two producers are distinct.
+      for (int32_t Link = UsesHead[SrcIdx]; Link >= 0; Link = UseLinks[Link].Next) {
+        auto& U = UseLinks[Link];
+        if (U.UserIdx == Idx && U.ArgIdx == 1) {
+          U.ArgIdx = 0;
+          break;
+        }
+      }
+
+      // A high-byte source (e.g. MOV AL, BH) is initially a right shift.
+      // Only read the original register if the whole field survives that shift.
+      const auto* SrcOp = Insts[SrcIdx].Op;
+      if (SrcOp->Op == OP_LSHR && Insts[SrcIdx].Node->GetUses() == 1) {
+        const auto* Shift = SrcOp->C<IROp_Lshr>();
+        uint64_t Amount {};
+        const unsigned Bits = std::min(IR::OpSizeAsBits(Op->Size), IR::OpSizeAsBits(SrcOp->Size));
+        if (TryGetConstValue(CurrentIR, Shift->Src2, Amount) && Amount < Bits && Amount + Lsb + Width <= Bits) {
+          const int32_t Input = LookupWrapIdx(Shift->Src1);
+          LiveUses.clear();
+          LiveUses.push_back(UseEntry {.UserIdx = Idx, .ArgIdx = 0});
+          if (Input >= 0 && !Insts[Input].Removed && IsGPRNode(Insts[Input].Op) && !WouldBreakCoalescing(SrcIdx, Input, LiveUses)) {
+            Extract->lsb = Lsb + Amount;
+            IREmit->ReplaceNodeArgument(Insts[Idx].Node, 0, Insts[Input].Node);
+            if (Input != DestIdx) {
+              // Otherwise the original argument-zero link is live again.
+              AddUseLink(Input, Idx, 0);
+            }
+            IncreaseDemand(Input, ComputeArgDemand(CurrentIR, Op, 0, Demanded[Idx]));
+          }
+        }
+      }
+    };
+
     bool ChangedAny = false;
     bool Pattern1AdjustedBfe = false;
 
@@ -3801,6 +3840,9 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
                 ChangedAny = true;
                 break;
               }
+            } else if (AllowKnownZero && NeedSrcBits && Bfi->lsb == 0 && DestIdx != SrcIdx && (NeedUpper & EmitMask & ~DestKZ) == 0ULL) {
+              RewriteAsExtract(i, DestIdx, SrcIdx, Bfi->Width, Bfi->lsb);
+              ChangedAny = true;
             } else if (IsValidBfi(Insts[DestIdx].Op) || IsValidBfxil(Insts[DestIdx].Op)) {
               // Overwritten-Dest SSA Bfi bypass: Bfi(Dest=Bfi/Bfxil(Orig, S1), S2) -> Bfi(Orig, S2).
               const uint64_t DestEdgeMask = ComputeArgDemand(CurrentIR, Op, IROp_Bfi::Dest_Index, Need);
@@ -3865,6 +3907,9 @@ void PartialRegisterBfiElimination::Run(IREmitter* IREmit) {
                 ChangedAny = true;
                 break;
               }
+            } else if (AllowKnownZero && NeedSrcBits && DestIdx != SrcIdx && (NeedUpper & EmitMask & ~DestKZ) == 0ULL) {
+              RewriteAsExtract(i, DestIdx, SrcIdx, Bfx->Width, Bfx->lsb);
+              ChangedAny = true;
             } else if (IsValidBfi(Insts[DestIdx].Op) || IsValidBfxil(Insts[DestIdx].Op)) {
               // Overwritten-Dest SSA Bfxil bypass: Bfxil(Dest=Bfi/Bfxil(Orig, S1), S2) -> Bfxil(Orig, S2).
               const uint64_t DestEdgeMask = ComputeArgDemand(CurrentIR, Op, IROp_Bfxil::Dest_Index, Need);

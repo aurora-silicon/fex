@@ -820,32 +820,35 @@ DEF_OP(SwitchJump) {
     return i < EffectiveCount ? Targets[i] : Op->FallbackBlock;
   };
 
-  // Uniform power-of-two range [0, EffectiveCount) mapping to one non-fallback target:
-  // flag-preserving `lsr + cbz` replaces indirect `br` and trampoline table.
+  // For a full power-of-two table, the first different target identifies the
+  // only bit that could select between two targets. Check every remaining
+  // slot before replacing the table, including interleaved runs like ABAB.
   if (EffectiveCount == Pow2) {
-    bool AllSame = true;
-    for (uint32_t i = 1; i < EffectiveCount; ++i) {
-      if (Targets[i] != Targets[0]) {
-        AllSame = false;
-        break;
-      }
+    uint32_t FirstDifferent = 1;
+    while (FirstDifferent < EffectiveCount && Targets[FirstDifferent] == Targets[0]) {
+      ++FirstDifferent;
     }
-    if (AllSame) {
+    if (FirstDifferent == EffectiveCount) {
       lsr(EmitSize, TMP1, IdxReg, Shift);
       cbz_OrRestart(EmitSize, TMP1, JumpTarget(Targets[0]));
       PendingTargetLabel = FallbackLabel;
       return;
     }
-  }
-
-  // Two-way 4-case switch `[A, A, B, B]` (with `A != Fallback`): `lsr #2 + cbnz + tbz #1`
-  // eliminates the indirect `br` and 4-entry trampoline table while preserving NZCV.
-  if (EffectiveCount == 4 && Targets[0] != Op->FallbackBlock && Targets[0] == Targets[1] && Targets[2] == Targets[3]) {
-    lsr(EmitSize, TMP1, IdxReg, 2);
-    cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
-    tbz_OrRestart(IdxReg, 1, JumpTarget(Targets[0]));
-    PendingTargetLabel = JumpTarget(Targets[2]);
-    return;
+    if (EffectiveCount >= 4 && std::has_single_bit(FirstDifferent)) {
+      uint32_t i = FirstDifferent + 1;
+      while (i < EffectiveCount && Targets[i] == Targets[i & FirstDifferent]) {
+        ++i;
+      }
+      if (i == EffectiveCount) {
+        // Keep the full-width bounds check before testing the selector bit.
+        // Neither branch changes the guest flags.
+        lsr(EmitSize, TMP1, IdxReg, Shift);
+        cbnz_OrRestart(EmitSize, TMP1, FallbackLabel);
+        tbz_OrRestart(IdxReg, std::countr_zero(FirstDifferent), JumpTarget(Targets[0]));
+        PendingTargetLabel = JumpTarget(Targets[FirstDifferent]);
+        return;
+      }
+    }
   }
 
   // For sparse/clustered switches where a single default target (either FallbackBlock or a

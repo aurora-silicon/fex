@@ -558,6 +558,34 @@ TEST_CASE("FpcrRoundingFlagsOpt - LazyAFP hoists single guard across vcvtps2ph l
   }
 }
 
+TEST_CASE("FpcrRoundingFlagsOpt - fold x87 rounding only between compatible control word writes") {
+  RequireDisassembly();
+  JITEnv Env({.X87ReducedPrecision = true, .CaptureDisasm = true, .DisableVixlIndirectCalls = true});
+  // fninit; fld qword [rdi+8]; frndint; fstp qword [rdi+16]; fldcw [rdi]; ud2
+  const auto Lines = Env.CompileBytes({0xDB, 0xE3, 0xDD, 0x47, 8, 0xD9, 0xFC, 0xDD, 0x5F, 16, 0xD9, 0x2F, 0x0F, 0x0B});
+  CHECK(CountContaining(Lines, "frintn ") == 1);
+  CHECK(CountContaining(Lines, "frintm ") == 0);
+  CHECK(CountContaining(Lines, "frintp ") == 0);
+  CHECK(CountContaining(Lines, "frintz ") == 0);
+  CHECK(CountContaining(Lines, "mrs x0, fpcr") == 1);
+
+  // fldcw [rdi]; fild word/qword [rdi+8]; fstp qword [rdi+16]; fldcw [rdi+2]; ud2
+  // Only the signed word is guaranteed to convert exactly to binary64.
+  for (bool Wide : {false, true}) {
+    CAPTURE(Wide);
+    const uint8_t ModRM = Wide ? 0x6F : 0x47;
+    uint64_t HostPC {};
+    const auto Body = Env.CompileBytes({0xD9, 0x2F, 0xDF, ModRM, 8, 0xDD, 0x5F, 16, 0xD9, 0x6F, 2, 0x0F, 0x0B}, &HostPC);
+    CHECK(CountContaining(Body, "mrs x0, fpcr") == (Wide ? 2 : 1));
+    const auto Store = FindFirstContaining(Body, "str d");
+    REQUIRE(Store.has_value());
+    const uint64_t StorePC = HostPC + *Store * sizeof(uint32_t);
+    CHECK(Env.CTX->RestoreRIPFromHostPC(Env.Thread, StorePC) == Env.CodeRIP() + 5);
+    Env.Thread->CurrentFrame->State.FCW = 0x077F; // round down
+    CHECK(Env.CTX->RestoreFPCRFromHostPC(Env.Thread, StorePC, 0) == (Wide ? 0U : 2U << 22));
+  }
+}
+
 TEST_CASE("FpcrRoundingFlagsOpt - SetRoundingMode XOR-diff disassembly", "[FpcrRoundingFlagsOpt]") {
   RequireDisassembly();
 
@@ -771,6 +799,33 @@ TEST_CASE("FpcrRoundingFlagsOpt - Simulated LazyAFP vcvtps2ph preserves AFPActiv
   CHECK(Sim.SimulatedFPCR == ((3ULL << 22) | 0x6ULL));
   CHECK(Env.Thread->CurrentFrame->AFPActive != 0);
   CHECK(ReadSimNZCV4(Sim) == 0x6U);
+}
+
+TEST_CASE("FpcrRoundingFlagsOpt - FNINIT rounds ties to even before restoring the guest control word") {
+  JITEnv Env({.X87ReducedPrecision = true, .DisableVixlIndirectCalls = true});
+  vixl::aarch64::Decoder Decoder;
+  FpcrTrackingSimulator Sim(&Decoder);
+  uint64_t HostPC {};
+  // fninit; fld qword [rdi+8]; frndint; fstp qword [rdi+16]; fldcw [rdi]; ud2
+  Env.CompileBytes({0xDB, 0xE3, 0xDD, 0x47, 8, 0xD9, 0xFC, 0xDD, 0x5F, 16, 0xD9, 0x2F, 0x0F, 0x0B}, &HostPC);
+  constexpr std::array<uint32_t, 4> ArmMode {0, 2, 1, 3};
+  for (uint16_t RC = 0; RC < 4; ++RC) {
+    const uint16_t FCW = 0x037F | (RC << 10);
+    std::memcpy(Env.DataPage(), &FCW, sizeof(FCW));
+    for (double Input : {-2.5, -1.5, 1.5, 2.5}) {
+      CAPTURE(RC, Input);
+      std::memcpy(Env.DataPage() + 8, &Input, sizeof(Input));
+      const uint32_t FPCR = (ArmMode[RC] << 22) | (1U << 24);
+      RunCompiledBlockInFpcrSim(Env, HostPC, Sim, FPCR, 0xAU, reinterpret_cast<uint64_t>(Env.DataPage()));
+      double Output;
+      std::memcpy(&Output, Env.DataPage() + 16, sizeof(Output));
+      CHECK(Output == (Input < 0 ? -2.0 : 2.0));
+      CHECK(Env.Thread->CurrentFrame->State.FCW == FCW);
+      CHECK(Sim.SimulatedFPCR == FPCR);
+      CHECK(Sim.FpcrWrites == 0);
+      CHECK(ReadSimNZCV4(Sim) == 0xAU);
+    }
+  }
 }
 
 TEST_CASE("FpcrRoundingFlagsOpt - Simulated SetRoundingMode (fninit, fldcw, ldmxcsr) executes 0 msr on match and exact diff on mismatch",
