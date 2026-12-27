@@ -1760,9 +1760,47 @@ TEST_CASE("AVX128 Round-3 VPGATHER all-zero mask and single-half zero mask fault
   }
 }
 
-TEST_CASE("AVX128 Round-3 MOVMSKB low-half folds, zero-MSR VTESTP/VPTEST, VPERMQ, VPALIGNR, Extend, Mul, and identical-halves", "[AVX128Vec"
-                                                                                                                                "torRound2O"
-                                                                                                                                "pt]") {
+TEST_CASE("AVX128 forwards VTESTPS carry and blends against zero", "[AVX128VectorRound2Opt]") {
+  for (const auto& Mode : kModes) {
+    DYNAMIC_SECTION(Mode.Name) {
+      JITEnv Env(Mode, true);
+      fextl::vector<uint8_t> Code;
+      AppendVPXor(Code, false, 0, 0, 0);
+      AppendVTestPS(Code, true, 0, 2);
+      // SETC AL, MOVZX EAX, AL, ADD ECX, EAX. Only CF is read from VTESTPS.
+      Code.insert(Code.end(), {0x0F, 0x92, 0xC0, 0x0F, 0xB6, 0xC0, 0x01, 0xC1});
+      AppendVPTest(Code, false, 0, 3);
+      // SETC AL, MOVZX EAX, AL, ADD EAX, ECX.
+      Code.insert(Code.end(), {0x0F, 0x92, 0xC0, 0x0F, 0xB6, 0xC0, 0x01, 0xC8});
+      AppendVEX3(Code, 3, 0, true, 0, 1, 0x02, ModRMReg(4, 2)); // vpblendd ymm4, ymm0, ymm2, 0xa5
+      Code.push_back(0xA5);
+      AppendRet(Code);
+      Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+      if (!Mode.EnableSVE256) {
+        CHECK(CountContaining(Env.Capture.Lines, "rmif ") == (Mode.EnableFlagM ? 1 : 0));
+        CHECK(CountContaining(Env.Capture.Lines, "ccmp ") == (Mode.EnableFlagM ? 1 : 2));
+        CHECK(CountContaining(Env.Capture.Lines, "and v") == 1);
+        CHECK(CountContaining(Env.Capture.Lines, "bic v") == 1);
+      }
+#endif
+      if (Env.CanExecute) {
+        for (uint32_t Sign : {0U, 0x8000'0000U}) {
+          for (uint64_t Bits : {0ULL, 1ULL}) {
+            Env.ResetRunState();
+            Env.SetYmm(2, MakeDwords({1, 2, 3, 4, 5, 6, 7, 8 | Sign}));
+            Env.SetYmm(3, YmmVal {Bits, 0, ~0ULL, ~0ULL});
+            Env.Execute();
+            CHECK(Env.GetRAX() == static_cast<uint64_t>((Sign == 0) + (Bits == 0)));
+            CHECK(Env.GetYmm(4) == MakeDwords({1, 0, 3, 0, 0, 6, 0, 8 | Sign}));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("AVX128 Round-3 MOVMSKB, VTESTP/VPTEST, VPERMQ, VPALIGNR, extend, multiply and identical halves", "[AVX128VectorRound2Opt]") {
   auto AppendBytes = [](fextl::vector<uint8_t>& Out, std::initializer_list<uint8_t> Bytes) {
     Out.insert(Out.end(), Bytes.begin(), Bytes.end());
   };
@@ -1771,33 +1809,44 @@ TEST_CASE("AVX128 Round-3 MOVMSKB low-half folds, zero-MSR VTESTP/VPTEST, VPERMQ
     DYNAMIC_SECTION(Mode.Name) {
       JITEnv Env(Mode, true);
 
-      // 1. VPMOVMSKB with low-zero and low-all-ones halves.
-      for (bool LowAllOnes : {false, true}) {
-        fextl::vector<uint8_t> Code;
-        if (LowAllOnes) {
-          AppendVPCmpEqB(Code, false, 1, 1, 1); // xmm1 = all-ones
-        } else {
-          AppendVPXor(Code, false, 1, 1, 1); // xmm1 = 0
-        }
-        AppendVInsertI128(Code, 1, 1, 2, 1); // ymm1 = [0 or ~0, xmm2]
-        AppendVPMovMskB(Code, true, 0, 1);   // vpmovmskb eax, ymm1
-        AppendRet(Code);
-        Env.CompileOnly(Code);
-        if (Env.CanExecute) {
-          std::array<uint8_t, 32> Bytes {};
-          uint32_t ExpHi = 0;
-          for (uint32_t i = 0; i < 16; ++i) {
-            const bool Set = ((i * 5 + (LowAllOnes ? 1 : 0)) % 3) == 0;
-            Bytes[i] = Set ? static_cast<uint8_t>(0x80U | i) : static_cast<uint8_t>(i);
-            if (Set) {
-              ExpHi |= 1U << i;
-            }
+      // 1. VPMOVMSKB with one constant half. Reduce both halves in place before the GPR transfer.
+      for (bool ConstantLow : {false, true}) {
+        for (bool AllOnes : {false, true}) {
+          CAPTURE(ConstantLow, AllOnes);
+          fextl::vector<uint8_t> Code;
+          if (AllOnes) {
+            AppendVPCmpEqB(Code, !ConstantLow, 1, 1, 1);
+          } else {
+            AppendVPXor(Code, !ConstantLow, 1, 1, 1);
           }
-          Env.ResetRunState();
-          Env.SetYmm(2, MakeBytes(Bytes));
-          Env.Execute();
-          const uint32_t Expected = (ExpHi << 16) | (LowAllOnes ? 0xFFFFU : 0U);
-          CHECK(Env.GetRAX() == Expected);
+          AppendVInsertI128(Code, 1, 1, 2, ConstantLow ? 1 : 0);
+          AppendVPMovMskB(Code, true, 0, 1); // vpmovmskb eax, ymm1
+          AppendRet(Code);
+          Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+          if (!Mode.EnableSVE256) {
+            CHECK(CountContaining(Env.Capture.Lines, "and v") == 1);
+            CHECK(CountContaining(Env.Capture.Lines, "lsl w") == 0);
+            CHECK(CountContaining(Env.Capture.Lines, "orr w") == 0);
+          }
+#endif
+          if (Env.CanExecute) {
+            std::array<uint8_t, 32> Bytes {};
+            uint32_t DynamicMask = 0;
+            for (uint32_t i = 0; i < 16; ++i) {
+              const bool Set = ((i * 5 + (AllOnes ? 1 : 0)) % 3) == 0;
+              Bytes[i] = Set ? static_cast<uint8_t>(0x80U | i) : static_cast<uint8_t>(i);
+              if (Set) {
+                DynamicMask |= 1U << i;
+              }
+            }
+            Env.ResetRunState();
+            Env.SetYmm(2, MakeBytes(Bytes));
+            Env.Execute();
+            const uint32_t FixedMask = AllOnes ? 0xFFFFU : 0U;
+            const uint32_t Expected = ConstantLow ? (DynamicMask << 16) | FixedMask : (FixedMask << 16) | DynamicMask;
+            CHECK(Env.GetRAX() == Expected);
+          }
         }
       }
 

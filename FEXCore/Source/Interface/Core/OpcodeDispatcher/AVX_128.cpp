@@ -2133,42 +2133,15 @@ void OpDispatchBuilder::AVX128_MOVMSKB(OpcodeArgs) {
     return SignToByteMask(OpSize::i128Bit, High);
   };
 
-  Ref Result;
-  if (!NeedHigh) {
-    auto VAnd = _VAnd(OpSize::i128Bit, LowToByteMask(Src.Low), VMask);
-
-    auto VAdd1 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAnd, VAnd);
-    auto VAdd2 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAdd1, VAdd1);
-    auto VAdd3 = _VAddP(OpSize::i64Bit, OpSize::i8Bit, VAdd2, VAdd2);
-
-    ///< 16-bits of data per 128-bit
-    Result = _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, VAdd3, 0);
-    if (HighAllOnes) {
-      Result = _Or(OpSize::i32Bit, Result, Constant(0xFFFF'0000U));
-    }
-  } else if (!NeedLow) {
-    auto VAnd = _VAnd(OpSize::i128Bit, HighToByteMask(Src.High), VMask);
-
-    auto VAdd1 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAnd, VAnd);
-    auto VAdd2 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAdd1, VAdd1);
-    auto VAdd3 = _VAddP(OpSize::i64Bit, OpSize::i8Bit, VAdd2, VAdd2);
-
-    Result = _Lshl(OpSize::i32Bit, _VExtractToGPR(OpSize::i128Bit, OpSize::i16Bit, VAdd3, 0), Constant(16));
-    if (LowAllOnes) {
-      Result = _Or(OpSize::i32Bit, Result, Constant(0xFFFFU));
-    }
-  } else {
-    auto VAndLow = _VAnd(OpSize::i128Bit, LowToByteMask(Src.Low), VMask);
-    auto VAndHigh = _VAnd(OpSize::i128Bit, HighToByteMask(Src.High), VMask);
-
-    // Fuse low and high halves through one pairwise-add chain and a single SIMD->GPR extract.
-    auto VAdd1 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAndLow, VAndHigh);
-    auto VAdd2 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAdd1, VAdd1);
-    auto VAdd3 = _VAddP(OpSize::i64Bit, OpSize::i8Bit, VAdd2, VAdd2);
-
-    Result = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, VAdd3, 0);
-  }
-
+  // Feed constant halves directly into the reduction. The weights in VMask sum to
+  // 0xff per eight bytes, so an all-ones half needs no AND. Keeping the low half
+  // in the first ADDP puts the high result in bits 31:16 without scalar fixups.
+  Ref Low = LowZero ? LoadZeroVector(OpSize::i128Bit) : LowAllOnes ? VMask : _VAnd(OpSize::i128Bit, LowToByteMask(Src.Low), VMask);
+  Ref High = NeedHigh ? _VAnd(OpSize::i128Bit, HighToByteMask(Src.High), VMask) : HighAllOnes ? VMask : Low;
+  auto VAdd1 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, Low, High);
+  auto VAdd2 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAdd1, VAdd1);
+  auto VAdd3 = _VAddP(OpSize::i64Bit, OpSize::i8Bit, VAdd2, VAdd2);
+  auto Result = _VExtractToGPR(OpSize::i128Bit, Is128Bit || HighZero ? OpSize::i16Bit : OpSize::i32Bit, VAdd3, 0);
   StoreResultGPR(Op, Result);
 }
 
@@ -3951,14 +3924,24 @@ void OpDispatchBuilder::AVX128_VBLEND(OpcodeArgs, IR::OpSize ElementSize) {
 
   RefPair Result {};
 
+  // A zero input turns a destructive three-input blend into AND or BIC.
+  auto BlendMasked = [this](Ref A, Ref B, HalfKnown KnownA, HalfKnown KnownB, Ref Mask) -> Ref {
+    if (KnownA.Zero) {
+      return _VAnd(OpSize::i128Bit, B, Mask);
+    }
+    if (KnownB.Zero) {
+      return _VAndn(OpSize::i128Bit, A, Mask);
+    }
+    return _VBlendMask(OpSize::i128Bit, A, B, Mask);
+  };
+
   if (!Is128Bit && ElementSize == OpSize::i32Bit && !LowBothConst && !HighBothConst) {
     if ((LowSel == 0b0110 && HighSel == 0b1001) || (LowSel == 0b1001 && HighSel == 0b0110)) {
       // Share one NAMED_VECTOR_BLENDPS_0110B constant across both halves by swapping operands on the 0b1001 half.
       Ref Mask = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_BLENDPS_0110B);
-      Result.High = HighSel == 0b0110 ? _VBlendMask(OpSize::i128Bit, Src1.High, Src2.High, Mask) :
-                                        _VBlendMask(OpSize::i128Bit, Src2.High, Src1.High, Mask);
-      Result.Low =
-        LowSel == 0b0110 ? _VBlendMask(OpSize::i128Bit, Src1.Low, Src2.Low, Mask) : _VBlendMask(OpSize::i128Bit, Src2.Low, Src1.Low, Mask);
+      Result.High = HighSel == 0b0110 ? BlendMasked(Src1.High, Src2.High, S1High, S2High, Mask) :
+                                        BlendMasked(Src2.High, Src1.High, S2High, S1High, Mask);
+      Result.Low = LowSel == 0b0110 ? BlendMasked(Src1.Low, Src2.Low, S1Low, S2Low, Mask) : BlendMasked(Src2.Low, Src1.Low, S2Low, S1Low, Mask);
       AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
       return;
     }
@@ -3966,9 +3949,9 @@ void OpDispatchBuilder::AVX128_VBLEND(OpcodeArgs, IR::OpSize ElementSize) {
       // Share one zero-memory movi.2d mask across both halves instead of two rev64+trn2 pairs.
       const uint8_t ByteMask = LowSel == 0b0101 ? 0b0000'1111U : 0b1111'0000U;
       Ref Mask = _VectorImm(OpSize::i128Bit, OpSize::i64Bit, ByteMask, 0, true);
-      Result.High = HighSel == LowSel ? _VBlendMask(OpSize::i128Bit, Src1.High, Src2.High, Mask) :
-                                        _VBlendMask(OpSize::i128Bit, Src2.High, Src1.High, Mask);
-      Result.Low = _VBlendMask(OpSize::i128Bit, Src1.Low, Src2.Low, Mask);
+      Result.High = HighSel == LowSel ? BlendMasked(Src1.High, Src2.High, S1High, S2High, Mask) :
+                                        BlendMasked(Src2.High, Src1.High, S2High, S1High, Mask);
+      Result.Low = BlendMasked(Src1.Low, Src2.Low, S1Low, S2Low, Mask);
       AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
       return;
     }
@@ -3982,8 +3965,8 @@ void OpDispatchBuilder::AVX128_VBLEND(OpcodeArgs, IR::OpSize ElementSize) {
       const uint8_t ByteMask = ((LowSel & 0b0001) ? 0b0000'0011U : 0U) | ((LowSel & 0b0010) ? 0b0000'1100U : 0U) |
                                ((LowSel & 0b0100) ? 0b0011'0000U : 0U) | ((LowSel & 0b1000) ? 0b1100'0000U : 0U);
       Ref Mask = _VectorImm(OpSize::i128Bit, OpSize::i64Bit, ByteMask, 0, true);
-      Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : _VBlendMask(OpSize::i128Bit, Src1.High, Src2.High, Mask);
-      Result.Low = _VBlendMask(OpSize::i128Bit, Src1.Low, Src2.Low, Mask);
+      Result.High = Is128Bit ? LoadZeroVector(OpSize::i128Bit) : BlendMasked(Src1.High, Src2.High, S1High, S2High, Mask);
+      Result.Low = BlendMasked(Src1.Low, Src2.Low, S1Low, S2Low, Mask);
       AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
       return;
     }
@@ -4754,9 +4737,15 @@ void OpDispatchBuilder::AVX128_VTESTP(OpcodeArgs, IR::OpSize ElementSize) {
 
     Ref GPR = ReduceSingleSignBit31(Low, High);
     HandleNZCVWrite();
-    _TestNZ(OpSize::i64Bit, GPR, _InlineConstant(1ull << 31));
-    _CondSubNZCV(OpSize::i32Bit, _InlineConstant(0), _InlineConstant(0), CondClass::NEQ, 0b0100 /* nZcv */);
-    CFInverted = true;
+    if (CTX->HostFeatures.SupportsFlagM) {
+      // Write the fixed flags separately so a carry-only consumer needs just RMIF.
+      _SubNZCV(OpSize::i32Bit, _InlineConstant(0), _InlineConstant(0));
+      SetCFInverted(GPR, 31, true);
+    } else {
+      _TestNZ(OpSize::i64Bit, GPR, _InlineConstant(1ull << 31));
+      _CondSubNZCV(OpSize::i32Bit, _InlineConstant(0), _InlineConstant(0), CondClass::NEQ, 0b0100 /* nZcv */);
+      CFInverted = true;
+    }
     ZeroPF_AF();
     return;
   }
