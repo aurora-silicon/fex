@@ -50,9 +50,9 @@ public:
     return DisassembleEmitted();
   }
 
-  fextl::vector<fextl::string> EmitSpillFPCR() {
+  fextl::vector<fextl::string> EmitSpillFPCR(bool SpillNZCV = false) {
     SetCursorOffset(0);
-    SpillStaticRegs(FEXCore::CPU::TMP1, {.GPRSpillMask = 0, .FPRs = false, .NZCV = false, .FPCR = true});
+    SpillStaticRegs(FEXCore::CPU::TMP1, {.GPRSpillMask = 0, .FPRs = false, .NZCV = SpillNZCV, .FPCR = true});
     return DisassembleEmitted();
   }
 
@@ -94,7 +94,7 @@ struct EmitterScope {
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   std::unique_ptr<TestArm64Emitter> Emitter;
 
-  EmitterScope(bool SupportsAFP, bool LazyAFP) {
+  EmitterScope(bool SupportsAFP, bool LazyAFP, bool ForceSwitchesAFP = false) {
     FEXCore::Config::Shutdown();
     FEXCore::Config::Initialize();
     FEXCore::Config::AddLayer(fextl::make_unique<EmptyLayer>());
@@ -103,6 +103,7 @@ struct EmitterScope {
 
     FEXCore::HostFeatures Features {};
     Features.SupportsAFP = SupportsAFP;
+    Features.IsInstCountCI = ForceSwitchesAFP;
     Features.ProcessFeatures.LazyAFP = LazyAFP;
     Features.ProcessFeatures.Is64BitMode = true;
 
@@ -177,4 +178,50 @@ TEST_CASE("Arm64Emitter - LazyAFP FillSpecialRegs and SpillStaticRegs") {
     CHECK_FALSE(FindFirst(SpillLines, ClearAFPActive).has_value());
   }
 #endif
+}
+
+TEST_CASE("Arm64Emitter - SpillStaticRegs NZCV-before-FPCR collapses AFP branches") {
+  auto CountContaining = [](const fextl::vector<fextl::string>& Lines, std::string_view Needle) -> size_t {
+    size_t Count = 0;
+    for (const auto& Line : Lines) {
+      if (Line.find(Needle) != fextl::string::npos) {
+        ++Count;
+      }
+    }
+    return Count;
+  };
+
+  for (bool LazyAFP : {false, true}) {
+    CAPTURE(LazyAFP);
+    EmitterScope Scope(/*SupportsAFP=*/true, LazyAFP, /*ForceSwitchesAFP=*/true);
+
+    const auto LinesWith = Scope.Emitter->EmitSpillFPCR(/*SpillNZCV=*/true);
+    CHECK(CountContaining(LinesWith, "tst ") == 1);
+    CHECK(CountContaining(LinesWith, "b.eq ") == 1);
+    CHECK(CountContaining(LinesWith, "tbnz ") == 0);
+    CHECK(CountContaining(LinesWith, "tbz ") == 0);
+
+    const auto MrsNZCVIdx = FindFirst(LinesWith, "mrs x0, nzcv");
+    const auto MrsFPCRIdx = FindFirst(LinesWith, "mrs x0, fpcr");
+    const auto MsrFPCRIdx = FindFirst(LinesWith, "msr fpcr, x0");
+    REQUIRE(MrsNZCVIdx.has_value());
+    REQUIRE(MrsFPCRIdx.has_value());
+    REQUIRE(MsrFPCRIdx.has_value());
+    CHECK(*MrsNZCVIdx < *MrsFPCRIdx);
+    CHECK(*MrsFPCRIdx < *MsrFPCRIdx);
+
+    if (LazyAFP) {
+      const auto StrbIdx = FindFirst(LinesWith, "strb wzr,");
+      REQUIRE(StrbIdx.has_value());
+      CHECK(*MsrFPCRIdx < *StrbIdx);
+    }
+
+    // Without NZCV spill, SpillStaticRegs keeps flag-preserving tbnz/tbz branches (zero tst).
+    const auto LinesWithout = Scope.Emitter->EmitSpillFPCR(/*SpillNZCV=*/false);
+    // WithNZCV adds 2 insns (mrs nzcv + str) and removes 1 insn / 2 branches (3 branches -> tst + b.eq).
+    CHECK(LinesWith.size() == LinesWithout.size() + 1);
+    CHECK(CountContaining(LinesWithout, "tst ") == 0);
+    CHECK(CountContaining(LinesWithout, "tbnz ") == 2);
+    CHECK(CountContaining(LinesWithout, "tbz ") == 1);
+  }
 }

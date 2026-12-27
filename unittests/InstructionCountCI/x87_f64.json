@@ -2134,7 +2134,7 @@
       ]
     },
     "f2xm1": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 8,
       "Comment": [
         "0xd9 11b 0xf0 /6"
       ],
@@ -2144,15 +2144,13 @@
         "ldr d2, [x20, #1056]",
         "fmov d0, d2",
         "ldr x0, [x28, #2880]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "str d2, [x20, #1056]"
       ]
     },
     "fyl2x": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 19,
       "Comment": [
         "0xd9 11b 0xf1 /6"
       ],
@@ -2167,9 +2165,7 @@
         "fmov d0, d3",
         "fmov d1, d2",
         "ldr x0, [x28, #2904]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "strb w21, [x28, #1051]",
         "str d2, [x22, #1056]",
@@ -2181,7 +2177,7 @@
       ]
     },
     "fptan": {
-      "ExpectedInstructionCount": 22,
+      "ExpectedInstructionCount": 20,
       "Comment": [
         "0xd9 11b 0xf2 /6"
       ],
@@ -2191,9 +2187,7 @@
         "ldr d2, [x21, #1056]",
         "fmov d0, d2",
         "ldr x0, [x28, #2872]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "fmov d3, #0x70 (1.0000)",
         "strb wzr, [x28, #1050]",
@@ -2211,7 +2205,7 @@
       ]
     },
     "fpatan": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 19,
       "Comment": [
         "0xd9 11b 0xf3 /6"
       ],
@@ -2226,9 +2220,7 @@
         "fmov d0, d3",
         "fmov d1, d2",
         "ldr x0, [x28, #2896]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "strb w21, [x28, #1051]",
         "str d2, [x22, #1056]",
@@ -2281,7 +2273,7 @@
       ]
     },
     "fprem1": {
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 14,
       "Comment": [
         "0xd9 11b 0xf5 /6"
       ],
@@ -2296,9 +2288,7 @@
         "fmov d0, d3",
         "fmov d1, d2",
         "ldr x0, [x28, #2928]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "strb wzr, [x28, #1050]",
         "str d2, [x20, #1056]"
@@ -2331,7 +2321,7 @@
       ]
     },
     "fprem": {
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 14,
       "Comment": [
         "0xd9 11b 0xf8 /7"
       ],
@@ -2346,16 +2336,14 @@
         "fmov d0, d3",
         "fmov d1, d2",
         "ldr x0, [x28, #2920]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "strb wzr, [x28, #1050]",
         "str d2, [x20, #1056]"
       ]
     },
     "fyl2xp1": {
-      "ExpectedInstructionCount": 21,
+      "ExpectedInstructionCount": 19,
       "Comment": [
         "0xd9 11b 0xf9 /7"
       ],
@@ -2370,9 +2358,7 @@
         "fmov d0, d3",
         "fmov d1, d2",
         "ldr x0, [x28, #2912]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "strb w21, [x28, #1051]",
         "str d2, [x22, #1056]",
@@ -2397,7 +2383,7 @@
       ]
     },
     "fsincos": {
-      "ExpectedInstructionCount": 27,
+      "ExpectedInstructionCount": 23,
       "Comment": [
         "0xd9 11b 0xfb /7"
       ],
@@ -2407,15 +2393,11 @@
         "ldr d2, [x21, #1056]",
         "fmov d0, d2",
         "ldr x0, [x28, #2856]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d3, d0",
         "fmov d0, d2",
         "ldr x0, [x28, #2864]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "strb wzr, [x28, #1050]",
         "add w20, w20, #0x7 (7)",
@@ -2445,7 +2427,7 @@
       ]
     },
     "fscale": {
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 13,
       "Comment": [
         "0xd9 11b 0xfd /7"
       ],
@@ -2460,15 +2442,13 @@
         "fmov d0, d3",
         "fmov d1, d2",
         "ldr x0, [x28, #2888]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "str d2, [x20, #1056]"
       ]
     },
     "fsin": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "0xd9 11b 0xfe /7"
       ],
@@ -2478,16 +2458,14 @@
         "ldr d2, [x20, #1056]",
         "fmov d0, d2",
         "ldr x0, [x28, #2856]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "strb wzr, [x28, #1050]",
         "str d2, [x20, #1056]"
       ]
     },
     "fcos": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "0xd9 11b 0xff /7"
       ],
@@ -2497,9 +2475,7 @@
         "ldr d2, [x20, #1056]",
         "fmov d0, d2",
         "ldr x0, [x28, #2864]",
-        "str x30, [sp, #-16]!",
         "blr x0",
-        "ldr x30, [sp], #16",
         "fmov d2, d0",
         "strb wzr, [x28, #1050]",
         "str d2, [x20, #1056]"

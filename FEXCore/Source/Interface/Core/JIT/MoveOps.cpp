@@ -10,12 +10,19 @@ $end_info$
 namespace FEXCore::CPU {
 DEF_OP(Copy) {
   auto Op = IROp->C<IR::IROp_Copy>();
-
-  mov(ARMEmitter::Size::i64Bit, GetReg(Node), GetReg(Op->Source));
+  const auto Dst = GetReg(Node);
+  const auto Src = GetReg(Op->Source);
+  if (Dst != Src) {
+    mov(ARMEmitter::Size::i64Bit, Dst, Src);
+  }
 }
 
 DEF_OP(RMWHandle) {
-  mov(ARMEmitter::Size::i64Bit, GetReg(Node), GetReg(IROp->Args[0]));
+  const auto Dst = GetReg(Node);
+  const auto Src = GetReg(IROp->Args[0]);
+  if (Dst != Src) {
+    mov(ARMEmitter::Size::i64Bit, Dst, Src);
+  }
 }
 
 } // namespace FEXCore::CPU

@@ -1684,4 +1684,487 @@ TEST_CASE("VFMin/VFMax self-operand DAZ (MXCSR 0x1fc0) behavior across AFP and n
   }
 }
 
+TEST_CASE("Round-4 AdvSIMD VectorOps and MoveOps optimizations: bit-exact VIXL and disassembly", "[VectorOpsArm64Opt][Round4]") {
+  RequireDisassembly();
+
+  auto LinesBeforeExit = [](const fextl::vector<fextl::string>& Lines) {
+    fextl::vector<fextl::string> Out;
+    for (const auto& L : Lines) {
+      if (L.find("br ") != fextl::string::npos) {
+        break;
+      }
+      Out.push_back(L);
+    }
+    return Out;
+  };
+
+  VecOpsEnv ExecEnv(false, false, false, false);
+  VecOpsEnv DisasmEnv(false, false, false, true);
+
+  SECTION("F64 transcendentals elide LR save/restore when x30 is dead and preserve x30 when live") {
+    // 1) Dead-LR: all 10 F64* ops emit 0 str/ldr x30 and produce accurate IEEE-754 results (incl. -0.0, NaN).
+    {
+      auto CheckUnaryDisasm = [&](const char* Label, auto&& EmitOp) {
+        CAPTURE(Label);
+        const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+          auto S = DisasmEnv.LoadXmm(Emit, 0);
+          auto R = EmitOp(Emit, S);
+          DisasmEnv.StoreXmm(Emit, 0, R);
+        }));
+        CHECK(CountContaining(Lines, "blr ") == 1);
+        CHECK(CountContaining(Lines, "str x30") == 0);
+        CHECK(CountContaining(Lines, "ldr x30") == 0);
+      };
+      auto CheckBinaryDisasm = [&](const char* Label, auto&& EmitOp) {
+        CAPTURE(Label);
+        const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+          auto S0 = DisasmEnv.LoadXmm(Emit, 0);
+          auto S1 = DisasmEnv.LoadXmm(Emit, 1);
+          auto R = EmitOp(Emit, S0, S1);
+          DisasmEnv.StoreXmm(Emit, 0, R);
+        }));
+        CHECK(CountContaining(Lines, "blr ") == 1);
+        CHECK(CountContaining(Lines, "str x30") == 0);
+        CHECK(CountContaining(Lines, "ldr x30") == 0);
+      };
+
+      CheckUnaryDisasm("F64SIN", [](auto* E, auto S) { return E->_F64SIN(S); });
+      CheckUnaryDisasm("F64COS", [](auto* E, auto S) { return E->_F64COS(S); });
+      CheckUnaryDisasm("F64TAN", [](auto* E, auto S) { return E->_F64TAN(S); });
+      CheckUnaryDisasm("F64F2XM1", [](auto* E, auto S) { return E->_F64F2XM1(S); });
+      CheckBinaryDisasm("F64ATAN", [](auto* E, auto A, auto B) { return E->_F64ATAN(A, B); });
+      CheckBinaryDisasm("F64FPREM", [](auto* E, auto A, auto B) { return E->_F64FPREM(A, B); });
+      CheckBinaryDisasm("F64FPREM1", [](auto* E, auto A, auto B) { return E->_F64FPREM1(A, B); });
+      CheckBinaryDisasm("F64FYL2X", [](auto* E, auto A, auto B) { return E->_F64FYL2X(A, B); });
+      CheckBinaryDisasm("F64FYL2XP1", [](auto* E, auto A, auto B) { return E->_F64FYL2XP1(A, B); });
+      CheckBinaryDisasm("F64SCALE", [](auto* E, auto A, auto B) { return E->_F64SCALE(A, B); });
+
+      // Execution parity on normal values, -0.0, and NaN
+      for (double X : {0.5, -0.0, std::numeric_limits<double>::quiet_NaN()}) {
+        MachineState In {};
+        WriteElem<double>(In.YMM[0], 0, X);
+        WriteElem<double>(In.YMM[1], 0, 2.0);
+        const auto OutSin = ExecEnv.ExecuteCustomIR(
+          [&](FEXCore::IR::IREmitter* Emit) {
+            auto R = Emit->_F64SIN(ExecEnv.LoadXmm(Emit, 0));
+            ExecEnv.StoreXmm(Emit, 0, R);
+          },
+          In);
+        const double GotSin = ReadElem<double>(OutSin.YMM[0], 0);
+        if (std::isnan(X)) {
+          CHECK(std::isnan(GotSin));
+        } else if (X == 0.0) {
+          CHECK(std::bit_cast<uint64_t>(GotSin) == std::bit_cast<uint64_t>(X)); // preserves -0.0
+        } else {
+          CHECK(std::abs(GotSin - std::sin(X)) < 1e-12);
+        }
+
+        const auto OutAtan = ExecEnv.ExecuteCustomIR(
+          [&](FEXCore::IR::IREmitter* Emit) {
+            auto R = Emit->_F64ATAN(ExecEnv.LoadXmm(Emit, 0), ExecEnv.LoadXmm(Emit, 1));
+            ExecEnv.StoreXmm(Emit, 0, R);
+          },
+          In);
+        const double GotAtan = ReadElem<double>(OutAtan.YMM[0], 0);
+        if (std::isnan(X)) {
+          CHECK(std::isnan(GotAtan));
+        } else {
+          CHECK(std::abs(GotAtan - std::atan2(X, 2.0)) < 1e-12);
+        }
+      }
+    }
+
+    // 2) Live-LR: keep 7 distinct dynamic GPR values live across F64SIN so RA assigns x30 (the 6th dynamic GPR).
+    //    Verify str/ldr x30 ARE emitted and the exact sum in RAX is preserved across the blr!
+    {
+      auto LiveLRBody = [&](FEXCore::IR::IREmitter* Emit, VecOpsEnv& Env) {
+        auto Rax = Emit->_LoadRegister(0, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        std::array<FEXCore::IR::Ref, 7> Live {};
+        for (size_t i = 0; i < Live.size(); ++i) {
+          Live[i] = Emit->_Add(FEXCore::IR::OpSize::i64Bit, Rax, Emit->Constant(0x100ULL * (i + 1)));
+        }
+        auto S = Env.LoadXmm(Emit, 0);
+        auto SinR = Emit->_F64SIN(S);
+        Env.StoreXmm(Emit, 0, SinR);
+        auto Acc = Live[0];
+        for (size_t i = 1; i < Live.size(); ++i) {
+          Acc = Emit->_Add(FEXCore::IR::OpSize::i64Bit, Acc, Live[i]);
+        }
+        Env.StoreRAX(Emit, Acc);
+      };
+
+      const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) { LiveLRBody(Emit, DisasmEnv); }));
+      CHECK(CountContaining(Lines, "str x30, [sp, #-16]!") == 1);
+      CHECK(CountContaining(Lines, "ldr x30, [sp], #16") == 1);
+
+      MachineState In {};
+      In.RAX = 0x1234'5678ULL;
+      WriteElem<double>(In.YMM[0], 0, 0.75);
+      const auto Out = ExecEnv.ExecuteCustomIR([&](FEXCore::IR::IREmitter* Emit) { LiveLRBody(Emit, ExecEnv); }, In);
+      uint64_t ExpectedSum = 0;
+      for (size_t i = 0; i < 7; ++i) {
+        ExpectedSum += In.RAX + 0x100ULL * (i + 1);
+      }
+      CHECK(Out.RAX == ExpectedSum);
+      CHECK(std::abs(ReadElem<double>(Out.YMM[0], 0) - std::sin(0.75)) < 1e-12);
+    }
+  }
+
+  SECTION("VSAdALP Dst == Acc == Vector emits single sadalp") {
+    const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+      auto V = DisasmEnv.LoadXmm(Emit, 0);
+      auto R = Emit->_VSAdALP(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i16Bit, V, V);
+      DisasmEnv.StoreXmm(Emit, 0, R);
+    }));
+    CHECK(CountContaining(Lines, "sadalp ") == 1);
+    CHECK(CountContaining(Lines, "saddlp ") == 0);
+
+    MachineState In {};
+    In.YMM[0] = PackU32({0x8000'7FFFU, 0xFFFF'0001U, 0x1234'5678U, 0x8000'8000U, 0, 0, 0, 0});
+    const auto Out = ExecEnv.ExecuteCustomIR(
+      [&](FEXCore::IR::IREmitter* Emit) {
+        auto V = ExecEnv.LoadXmm(Emit, 0);
+        auto R = Emit->_VSAdALP(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i16Bit, V, V);
+        ExecEnv.StoreXmm(Emit, 0, R);
+      },
+      In);
+    for (size_t Lane = 0; Lane < 4; ++Lane) {
+      const int32_t Acc = ReadElem<int32_t>(In.YMM[0], Lane);
+      const int16_t Lo = ReadElem<int16_t>(In.YMM[0], Lane * 2);
+      const int16_t Hi = ReadElem<int16_t>(In.YMM[0], Lane * 2 + 1);
+      const int32_t Expected = static_cast<int32_t>(static_cast<uint32_t>(Acc) + static_cast<uint32_t>(static_cast<int32_t>(Lo) + Hi));
+      CHECK(ReadElem<int32_t>(Out.YMM[0], Lane) == Expected);
+    }
+  }
+
+  SECTION("VUShrNI2, VSQXTN2, VSQXTUN2 128-bit Dst == VectorUpper emit 2 insns (narrow + zip1 .2d)") {
+    auto CheckNarrow2 = [&](const char* Name, const char* ExpectedOp, auto&& EmitOp, auto&& EvalLane) {
+      CAPTURE(Name);
+      const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+        auto Lo = DisasmEnv.LoadXmm(Emit, 0);
+        auto Hi = DisasmEnv.LoadXmm(Emit, 1);
+        auto R = EmitOp(Emit, Lo, Hi);
+        // Keep Lo live in xmm2 so RA coalesces R into xmm1 (Hi == Dst)!
+        DisasmEnv.StoreXmm(Emit, 1, R);
+        DisasmEnv.StoreXmm(Emit, 2, Lo);
+      }));
+      CHECK(CountContaining(Lines, ExpectedOp) == 1);
+      CHECK(CountContaining(Lines, "zip1 ") == 1);
+      CHECK(CountContaining(Lines, "mov v0.") == 0);
+
+      MachineState In {};
+      In.YMM[0] = PackU64(0x0123'4567'89AB'CDEFULL, 0xDEAD'BEEF'CAFE'BABEULL);
+      In.YMM[1] = PackU32({0x8000'0000U, 0x7FFF'FFFFU, 0xFFFF'8000U, 0x0001'2345U, 0, 0, 0, 0});
+      const auto Out = ExecEnv.ExecuteCustomIR(
+        [&](FEXCore::IR::IREmitter* Emit) {
+          auto Lo = ExecEnv.LoadXmm(Emit, 0);
+          auto Hi = ExecEnv.LoadXmm(Emit, 1);
+          auto R = EmitOp(Emit, Lo, Hi);
+          ExecEnv.StoreXmm(Emit, 1, R);
+          ExecEnv.StoreXmm(Emit, 2, Lo);
+        },
+        In);
+      CHECK(ReadElem<uint64_t>(Out.YMM[1], 0) == ReadElem<uint64_t>(In.YMM[0], 0));
+      CHECK(Low16(Out.YMM[2]) == Low16(In.YMM[0]));
+      for (size_t i = 0; i < 4; ++i) {
+        const uint32_t Src = ReadElem<uint32_t>(In.YMM[1], i);
+        CHECK(ReadElem<uint16_t>(Out.YMM[1], 4 + i) == EvalLane(Src));
+      }
+    };
+
+    CheckNarrow2(
+      "VUShrNI2", "shrn ",
+      [](auto* E, auto Lo, auto Hi) { return E->_VUShrNI2(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, Lo, Hi, 8); },
+      [](uint32_t V) -> uint16_t { return static_cast<uint16_t>(V >> 8); });
+    CheckNarrow2(
+      "VSQXTN2", "sqxtn ",
+      [](auto* E, auto Lo, auto Hi) { return E->_VSQXTN2(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, Lo, Hi); },
+      [](uint32_t V) -> uint16_t {
+        const int32_t S = static_cast<int32_t>(V);
+        const int32_t C = std::clamp<int32_t>(S, INT16_MIN, INT16_MAX);
+        return static_cast<uint16_t>(static_cast<int16_t>(C));
+      });
+    CheckNarrow2(
+      "VSQXTUN2", "sqxtun ",
+      [](auto* E, auto Lo, auto Hi) { return E->_VSQXTUN2(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::OpSize::i32Bit, Lo, Hi); },
+      [](uint32_t V) -> uint16_t {
+        const int32_t S = static_cast<int32_t>(V);
+        return static_cast<uint16_t>(std::clamp<int32_t>(S, 0, UINT16_MAX));
+      });
+  }
+
+  SECTION("VINSERTPS sibling inserts avoid a dependent transpose and lane insert") {
+    MachineState In {};
+    In.YMM[0] = PackU32({0xAAAA'0010U, 0xBBBB'0020U, 0xCCCC'0030U, 0xDDDD'0040U, 1, 2, 3, 4});
+    In.YMM[1] = PackU32({0x1111'0001U, 0x2222'0002U, 0x3333'0003U, 0x4444'0004U, 0, 0, 0, 0});
+
+    // vinsertps xmm0, xmm1, xmm0, imm8. Check each prefix before a later insert overwrites its result.
+    fextl::vector<uint8_t> Bytes {0xC3}; // ret
+    Vec32 Expected = In.YMM[0];
+    for (const uint8_t Imm : std::array<uint8_t, 4> {0x10, 0x40, 0xB0, 0xE0}) {
+      CAPTURE(Imm);
+      Bytes.insert(Bytes.end() - 1, {0xC4, 0xE3, 0x71, 0x21, 0xC0, Imm});
+      const auto Lane = ReadElem<uint32_t>(Expected, Imm >> 6);
+      Expected = In.YMM[1];
+      WriteElem<uint32_t>(Expected, (Imm >> 4) & 3, Lane);
+      CHECK(ExecEnv.ExecuteX86(Bytes, In).YMM[0] == Expected);
+    }
+
+    const auto Lines = LinesBeforeExit(DisasmEnv.CompileX86Disasm(Bytes));
+    CHECK(CountContaining(Lines, "trn") == 0);
+    // VIXL prints a lane insert as mov vD.s[d], vS.s[s].
+    CHECK(CountContaining(Lines, ".s[") == 4);
+  }
+
+  SECTION("VInsElement 64-bit halfword inserts with Dst == SrcVector") {
+    MachineState In {};
+    In.YMM[0] = PackU64(0x1111'0001'2222'0002ULL);
+    In.YMM[1] = PackU64(0xAAAA'0010'BBBB'0020ULL);
+    for (uint8_t DIdx = 0; DIdx < 4; ++DIdx) {
+      for (const uint8_t SIdx : {DIdx, static_cast<uint8_t>(DIdx ^ 1)}) {
+        CAPTURE(DIdx, SIdx);
+        auto Insert = [&](VecOpsEnv& Env, FEXCore::IR::IREmitter* Emit) {
+          auto Reg = Env.LoadXmm(Emit, 0);
+          auto Src = Env.LoadXmm(Emit, 1);
+          auto R = Emit->_VInsElement(FEXCore::IR::OpSize::i64Bit, FEXCore::IR::OpSize::i16Bit, DIdx, SIdx, Reg, Src);
+          Env.StoreXmm(Emit, 1, R);
+          Env.StoreXmm(Emit, 2, Reg);
+        };
+        const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](auto* Emit) { Insert(DisasmEnv, Emit); }));
+        CHECK(CountContaining(Lines, "trn") == 0);
+        CHECK(CountContaining(Lines, ".h[") == 1);
+        CHECK(CountContaining(Lines, ".s[") == (DIdx == SIdx ? 1 : 0));
+
+        const auto Out = ExecEnv.ExecuteCustomIR([&](auto* Emit) { Insert(ExecEnv, Emit); }, In);
+        Vec32 Expected = In.YMM[0];
+        WriteElem<uint16_t>(Expected, DIdx, ReadElem<uint16_t>(In.YMM[1], SIdx));
+        CHECK(ReadElem<uint64_t>(Out.YMM[1], 0) == ReadElem<uint64_t>(Expected, 0));
+      }
+    }
+  }
+
+  SECTION("VMAddUBS all aliasing modes emit 3 insns without VTMP2 bounce") {
+    auto RefVMAddUBS = [](const Vec32& Vec, const Vec32& Even, const Vec32& OddMinusEven) {
+      Vec32 Out {};
+      for (size_t i = 0; i < 8; ++i) {
+        const uint16_t A = ReadElem<uint16_t>(Vec, i);
+        const uint16_t E = ReadElem<uint16_t>(Even, i);
+        const uint16_t O = ReadElem<uint16_t>(OddMinusEven, i);
+        const uint16_t Res = static_cast<uint16_t>(static_cast<uint16_t>(A * E) + static_cast<uint16_t>((A >> 8) * O));
+        WriteElem<uint16_t>(Out, i, Res);
+      }
+      return Out;
+    };
+
+    MachineState In {};
+    In.YMM[0] = PackU64(0xFF80'017F'80FF'0001ULL, 0xDEAD'BEEF'1234'5678ULL);
+    In.YMM[1] = PackU64(0x0003'FFFD'007F'FF80ULL, 0x0001'FFFF'0010'FFF0ULL);
+    In.YMM[2] = PackU64(0x1234'FE00'8001'00FFULL, 0x7FFF'8000'0102'0304ULL);
+
+    // Case 1: Dst == OddMinusEven (distinct from Vector & Even)
+    {
+      const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+        auto V = DisasmEnv.LoadXmm(Emit, 0);
+        auto E = DisasmEnv.LoadXmm(Emit, 1);
+        auto O = DisasmEnv.LoadXmm(Emit, 2);
+        auto R = Emit->_VMAddUBS(V, E, O, Emit->Constant(0));
+        DisasmEnv.StoreXmm(Emit, 2, R);
+        DisasmEnv.StoreXmm(Emit, 3, V);
+        DisasmEnv.StoreXmm(Emit, 4, E);
+      }));
+      CHECK(CountContaining(Lines, "mov v18.16b, v1.16b") == 0);
+      CHECK(CountContaining(Lines, "mul v18.8h, v0.8h, v18.8h") == 1);
+
+      const auto Out = ExecEnv.ExecuteCustomIR(
+        [&](FEXCore::IR::IREmitter* Emit) {
+          auto V = ExecEnv.LoadXmm(Emit, 0);
+          auto E = ExecEnv.LoadXmm(Emit, 1);
+          auto O = ExecEnv.LoadXmm(Emit, 2);
+          auto R = Emit->_VMAddUBS(V, E, O, Emit->Constant(0));
+          ExecEnv.StoreXmm(Emit, 2, R);
+          ExecEnv.StoreXmm(Emit, 3, V);
+          ExecEnv.StoreXmm(Emit, 4, E);
+        },
+        In);
+      CHECK(Low16(Out.YMM[2]) == Low16(RefVMAddUBS(In.YMM[0], In.YMM[1], In.YMM[2])));
+    }
+
+    // Case 2: Even == OddMinusEven (with Dst == Even) -> ushr + add + mul
+    {
+      const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+        auto V = DisasmEnv.LoadXmm(Emit, 0);
+        auto E = DisasmEnv.LoadXmm(Emit, 1);
+        auto R = Emit->_VMAddUBS(V, E, E, Emit->Constant(0));
+        DisasmEnv.StoreXmm(Emit, 1, R);
+        DisasmEnv.StoreXmm(Emit, 3, V);
+      }));
+      // 1 hot-path add + 1 cold EmitVMAddUBSStub add (no mla in hot path).
+      CHECK(CountContaining(Lines, "add v0.8h, v0.8h,") == 2);
+      CHECK(CountContaining(Lines, "mla ") == 0);
+
+      const auto Out = ExecEnv.ExecuteCustomIR(
+        [&](FEXCore::IR::IREmitter* Emit) {
+          auto V = ExecEnv.LoadXmm(Emit, 0);
+          auto E = ExecEnv.LoadXmm(Emit, 1);
+          auto R = Emit->_VMAddUBS(V, E, E, Emit->Constant(0));
+          ExecEnv.StoreXmm(Emit, 1, R);
+          ExecEnv.StoreXmm(Emit, 3, V);
+        },
+        In);
+      CHECK(Low16(Out.YMM[1]) == Low16(RefVMAddUBS(In.YMM[0], In.YMM[1], In.YMM[1])));
+    }
+
+    // Case 3: Vector == OddMinusEven (with Dst == Vector) -> ushr + add + mul
+    {
+      const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+        auto V = DisasmEnv.LoadXmm(Emit, 0);
+        auto E = DisasmEnv.LoadXmm(Emit, 1);
+        auto R = Emit->_VMAddUBS(V, E, V, Emit->Constant(0));
+        DisasmEnv.StoreXmm(Emit, 0, R);
+        DisasmEnv.StoreXmm(Emit, 3, E);
+      }));
+      // 1 hot-path add + 1 cold EmitVMAddUBSStub add (no mla in hot path).
+      CHECK(CountContaining(Lines, "add v0.8h, v0.8h,") == 2);
+      CHECK(CountContaining(Lines, "mla ") == 0);
+
+      const auto Out = ExecEnv.ExecuteCustomIR(
+        [&](FEXCore::IR::IREmitter* Emit) {
+          auto V = ExecEnv.LoadXmm(Emit, 0);
+          auto E = ExecEnv.LoadXmm(Emit, 1);
+          auto R = Emit->_VMAddUBS(V, E, V, Emit->Constant(0));
+          ExecEnv.StoreXmm(Emit, 0, R);
+          ExecEnv.StoreXmm(Emit, 3, E);
+        },
+        In);
+      CHECK(Low16(Out.YMM[0]) == Low16(RefVMAddUBS(In.YMM[0], In.YMM[1], In.YMM[0])));
+    }
+  }
+
+  SECTION("VBlendMask algebraic identities (Mask == True -> orr, Mask == False -> and)") {
+    MachineState In {};
+    In.YMM[0] = PackU64(0xF0F0'0F0F'AAAA'5555ULL, 0x1234'5678'9ABC'DEF0ULL);
+    In.YMM[1] = PackU64(0xFFFF'0000'00FF'FF00ULL, 0x8000'0001'7FFF'FFFEULL);
+
+    // Mask == True -> orr (1 insn even when Dst != Mask and Dst != False)
+    {
+      const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+        auto F = DisasmEnv.LoadXmm(Emit, 0);
+        auto M = DisasmEnv.LoadXmm(Emit, 1);
+        auto R = Emit->_VBlendMask(FEXCore::IR::OpSize::i128Bit, F, M, M);
+        DisasmEnv.StoreXmm(Emit, 2, R);
+        DisasmEnv.StoreXmm(Emit, 3, F);
+        DisasmEnv.StoreXmm(Emit, 4, M);
+      }));
+      CHECK(CountContaining(Lines, "orr ") == 1);
+      CHECK(CountContaining(Lines, "bsl ") == 0);
+      CHECK(CountContaining(Lines, "bit ") == 0);
+
+      const auto Out = ExecEnv.ExecuteCustomIR(
+        [&](FEXCore::IR::IREmitter* Emit) {
+          auto F = ExecEnv.LoadXmm(Emit, 0);
+          auto M = ExecEnv.LoadXmm(Emit, 1);
+          auto R = Emit->_VBlendMask(FEXCore::IR::OpSize::i128Bit, F, M, M);
+          ExecEnv.StoreXmm(Emit, 2, R);
+          ExecEnv.StoreXmm(Emit, 3, F);
+          ExecEnv.StoreXmm(Emit, 4, M);
+        },
+        In);
+      CHECK(ReadElem<uint64_t>(Out.YMM[2], 0) == (ReadElem<uint64_t>(In.YMM[0], 0) | ReadElem<uint64_t>(In.YMM[1], 0)));
+      CHECK(ReadElem<uint64_t>(Out.YMM[2], 1) == (ReadElem<uint64_t>(In.YMM[0], 1) | ReadElem<uint64_t>(In.YMM[1], 1)));
+    }
+
+    // Mask == False -> and (1 insn even when Dst != Mask and Dst != True)
+    {
+      const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+        auto T = DisasmEnv.LoadXmm(Emit, 0);
+        auto M = DisasmEnv.LoadXmm(Emit, 1);
+        auto R = Emit->_VBlendMask(FEXCore::IR::OpSize::i128Bit, M, T, M);
+        DisasmEnv.StoreXmm(Emit, 2, R);
+        DisasmEnv.StoreXmm(Emit, 3, T);
+        DisasmEnv.StoreXmm(Emit, 4, M);
+      }));
+      CHECK(CountContaining(Lines, "and ") == 1);
+      CHECK(CountContaining(Lines, "bsl ") == 0);
+      CHECK(CountContaining(Lines, "bit ") == 0);
+
+      const auto Out = ExecEnv.ExecuteCustomIR(
+        [&](FEXCore::IR::IREmitter* Emit) {
+          auto T = ExecEnv.LoadXmm(Emit, 0);
+          auto M = ExecEnv.LoadXmm(Emit, 1);
+          auto R = Emit->_VBlendMask(FEXCore::IR::OpSize::i128Bit, M, T, M);
+          ExecEnv.StoreXmm(Emit, 2, R);
+          ExecEnv.StoreXmm(Emit, 3, T);
+          ExecEnv.StoreXmm(Emit, 4, M);
+        },
+        In);
+      CHECK(ReadElem<uint64_t>(Out.YMM[2], 0) == (ReadElem<uint64_t>(In.YMM[0], 0) & ReadElem<uint64_t>(In.YMM[1], 0)));
+      CHECK(ReadElem<uint64_t>(Out.YMM[2], 1) == (ReadElem<uint64_t>(In.YMM[0], 1) & ReadElem<uint64_t>(In.YMM[1], 1)));
+    }
+  }
+
+  SECTION("LoadNamedVectorConstant NAMED_VECTOR_CVTMAX_F32_I32_UPPER emits movi with zero loads") {
+    const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+      auto C = Emit->_LoadNamedVectorConstant(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_F32_I32_UPPER);
+      DisasmEnv.StoreXmm(Emit, 0, C);
+    }));
+    CHECK(CountContaining(Lines, "movi ") == 1);
+    CHECK(CountContaining(Lines, "ldr q") == 0);
+
+    MachineState In {};
+    const auto Out = ExecEnv.ExecuteCustomIR(
+      [&](FEXCore::IR::IREmitter* Emit) {
+        auto C = Emit->_LoadNamedVectorConstant(FEXCore::IR::OpSize::i128Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_F32_I32_UPPER);
+        ExecEnv.StoreXmm(Emit, 0, C);
+      },
+      In);
+    for (size_t i = 0; i < 4; ++i) {
+      CHECK(ReadElem<uint32_t>(Out.YMM[0], i) == 0x4F00'0000U);
+    }
+  }
+
+  SECTION("MoveOps Copy and RMWHandle elide 64-bit self-moves") {
+    // RMWHandle coalesced to the same register emits zero mov x4, x4 and preserves value.
+    {
+      const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+        auto Rax = Emit->_LoadRegister(0, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto H = Emit->_RMWHandle(Rax);
+        DisasmEnv.StoreRAX(Emit, H);
+      }));
+      CHECK(CountContaining(Lines, "mov x4, x4") == 0);
+
+      MachineState In {};
+      In.RAX = 0x1122'3344'5566'7788ULL;
+      const auto Out = ExecEnv.ExecuteCustomIR(
+        [&](FEXCore::IR::IREmitter* Emit) {
+          auto Rax = Emit->_LoadRegister(0, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+          auto H = Emit->_RMWHandle(Rax);
+          ExecEnv.StoreRAX(Emit, H);
+        },
+        In);
+      CHECK(Out.RAX == In.RAX);
+    }
+
+    // Copy coalesced to the same register emits zero mov x4, x4 and preserves value.
+    {
+      const auto Lines = LinesBeforeExit(DisasmEnv.CompileCustomIRDisasm([&](FEXCore::IR::IREmitter* Emit) {
+        auto Rax = Emit->_LoadRegister(0, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+        auto C = Emit->_Copy(Rax);
+        DisasmEnv.StoreRAX(Emit, C);
+      }));
+      CHECK(CountContaining(Lines, "mov x4, x4") == 0);
+
+      MachineState In {};
+      In.RAX = 0xCAFE'BABE'DEAD'BEEFULL;
+      const auto Out = ExecEnv.ExecuteCustomIR(
+        [&](FEXCore::IR::IREmitter* Emit) {
+          auto Rax = Emit->_LoadRegister(0, FEXCore::IR::RegClass::GPR, FEXCore::IR::OpSize::i64Bit);
+          auto C = Emit->_Copy(Rax);
+          ExecEnv.StoreRAX(Emit, C);
+        },
+        In);
+      CHECK(Out.RAX == In.RAX);
+    }
+  }
+}
+
 #endif

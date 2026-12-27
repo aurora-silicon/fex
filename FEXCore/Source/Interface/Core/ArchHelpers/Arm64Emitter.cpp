@@ -629,6 +629,336 @@ namespace {
 
     return false;
   }
+
+  enum class ShiftSelfKind : uint8_t {
+    MovzOrrLsl,
+    MovzOrrLsr,
+    MovnAndRor,
+  };
+
+  struct ShiftedSelfPlan {
+    ShiftSelfKind Kind {};
+    uint16_t Imm16 {};
+    uint8_t Chunk {};
+    uint8_t Shift {};
+  };
+
+  // Finds 2-instruction movz/movn + shifted self-orr/and encodings for 64-bit constants.
+  static bool FindShiftedSelfOrr2Insn(uint64_t Value, ShiftedSelfPlan& Out) {
+    if (Value == 0 || Value == ~0ULL) {
+      return false;
+    }
+
+    // Try movz(Imm16, LoChunk*16) + orr(Reg, Reg, Reg, LSL/ROR, k) from the lowest set bit's chunk.
+    {
+      const uint32_t LowBit = static_cast<uint32_t>(std::countr_zero(Value));
+      const uint8_t Chunk = static_cast<uint8_t>(LowBit / 16U);
+      const uint16_t Imm16 = static_cast<uint16_t>(Value >> (Chunk * 16U));
+      const uint64_t Base = static_cast<uint64_t>(Imm16) << (Chunk * 16U);
+      const uint64_t Rem = Value & ~Base;
+      if (Rem != 0) {
+        const uint32_t RemLow = static_cast<uint32_t>(std::countr_zero(Rem));
+        if (RemLow > LowBit) {
+          const uint32_t Shift = RemLow - LowBit;
+          if (Shift < 64U && (Base | (Base << Shift)) == Value) {
+            Out = {ShiftSelfKind::MovzOrrLsl, Imm16, Chunk, static_cast<uint8_t>(Shift)};
+            return true;
+          }
+        }
+      }
+    }
+
+    // Try movz(Imm16, HiChunk*16) + orr(Reg, Reg, Reg, LSR, k) from the highest set bit's chunk.
+    {
+      const uint32_t HighBit = 63U - static_cast<uint32_t>(std::countl_zero(Value));
+      const uint8_t Chunk = static_cast<uint8_t>(HighBit / 16U);
+      const uint16_t Imm16 = static_cast<uint16_t>(Value >> (Chunk * 16U));
+      const uint64_t Base = static_cast<uint64_t>(Imm16) << (Chunk * 16U);
+      const uint64_t Rem = Value & ~Base;
+      if (Rem != 0) {
+        const uint32_t RemHigh = 63U - static_cast<uint32_t>(std::countl_zero(Rem));
+        if (HighBit > RemHigh) {
+          const uint32_t Shift = HighBit - RemHigh;
+          if (Shift < 64U && (Base | (Base >> Shift)) == Value) {
+            Out = {ShiftSelfKind::MovzOrrLsr, Imm16, Chunk, static_cast<uint8_t>(Shift)};
+            return true;
+          }
+        }
+      }
+    }
+
+    // Try inverted mirror: movn(Imm16, Chunk*16) + and(Reg, Reg, Reg, ROR, 64 - k).
+    // (~Base) & rotr(~Base, 64 - k) == ~(Base | rotl(Base, k)) == Value.
+    {
+      const uint64_t Inv = ~Value;
+      const uint32_t LowBit = static_cast<uint32_t>(std::countr_zero(Inv));
+      const uint8_t Chunk = static_cast<uint8_t>(LowBit / 16U);
+      const uint16_t Imm16 = static_cast<uint16_t>(Inv >> (Chunk * 16U));
+      const uint64_t Base = static_cast<uint64_t>(Imm16) << (Chunk * 16U);
+      const uint64_t Rem = Inv & ~Base;
+      if (Rem != 0) {
+        const uint32_t RemLow = static_cast<uint32_t>(std::countr_zero(Rem));
+        if (RemLow > LowBit) {
+          const uint32_t Shift = RemLow - LowBit;
+          if (Shift < 64U && (Base | std::rotl(Base, static_cast<int>(Shift))) == Inv) {
+            Out = {ShiftSelfKind::MovnAndRor, Imm16, Chunk, static_cast<uint8_t>(64U - Shift)};
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  enum class TwoImmOp : uint8_t {
+    Orr,
+    And,
+    Eor,
+  };
+
+  struct TwoLogicalImmPlan {
+    uint64_t Imm1 {};
+    uint64_t Imm2 {};
+    TwoImmOp Op {};
+  };
+
+  static constexpr uint64_t BitRangeMask64(uint32_t Lo, uint32_t Hi) {
+    const uint32_t Width = Hi - Lo + 1U;
+    return Width == 64U ? ~0ULL : (((1ULL << Width) - 1ULL) << Lo);
+  }
+
+  // Finds 2-instruction orr(zr, #Imm1) + (orr|and|eor)(Reg, #Imm2) encodings for 64-bit constants.
+  static bool FindTwoLogicalImm2Insn(uint64_t Value, TwoLogicalImmPlan& Out) {
+    if (Value == 0 || Value == ~0ULL) {
+      return false;
+    }
+
+    // 1) Any 64-bit constant with exactly 2 circular runs of 1s (4 circular bit transitions)
+    // decomposes cleanly into two contiguous logical immediates combined via ORR.
+    // Bit i of Trans is 1 iff bit i differs from bit (i - 1) mod 64, so transitions mark exact run starts/ends.
+    const uint64_t Trans = Value ^ std::rotl(Value, 1);
+    if (std::popcount(Trans) == 4) {
+      uint64_t T = Trans;
+      uint32_t P[4];
+      for (int i = 0; i < 4; ++i) {
+        P[i] = static_cast<uint32_t>(std::countr_zero(T));
+        T &= T - 1ULL;
+      }
+      uint64_t Run1 {};
+      uint64_t Run2 {};
+      if ((Value >> P[0]) & 1ULL) {
+        Run1 = BitRangeMask64(P[0], P[1] - 1U);
+        Run2 = BitRangeMask64(P[2], P[3] - 1U);
+      } else {
+        Run1 = BitRangeMask64(P[1], P[2] - 1U);
+        Run2 = Value ^ Run1;
+      }
+      if ((Run1 | Run2) == Value && ARMEmitter::Emitter::IsImmLogical(Run1, 64) && ARMEmitter::Emitter::IsImmLogical(Run2, 64)) {
+        Out = {Run1, Run2, TwoImmOp::Orr};
+        return true;
+      }
+    }
+
+    auto TryBase = [&](uint64_t Base) -> bool {
+      if (!ARMEmitter::Emitter::IsImmLogical(Base, 64)) {
+        return false;
+      }
+      const uint64_t XorDiff = Value ^ Base;
+      if (XorDiff != 0 && ARMEmitter::Emitter::IsImmLogical(XorDiff, 64)) {
+        Out = {Base, XorDiff, TwoImmOp::Eor};
+        return true;
+      }
+      if ((Value & ~Base) == 0) {
+        const uint64_t Clear = Base ^ Value;
+        if (Clear != 0) {
+          const uint64_t KeepSpan =
+            BitRangeMask64(static_cast<uint32_t>(std::countr_zero(Value)), 63U - static_cast<uint32_t>(std::countl_zero(Value)));
+          if ((KeepSpan & Clear) == 0 && ARMEmitter::Emitter::IsImmLogical(KeepSpan, 64)) {
+            Out = {Base, KeepSpan, TwoImmOp::And};
+            return true;
+          }
+          const uint64_t ClearSpan =
+            BitRangeMask64(static_cast<uint32_t>(std::countr_zero(Clear)), 63U - static_cast<uint32_t>(std::countl_zero(Clear)));
+          const uint64_t WrapMask = ~ClearSpan;
+          if ((ClearSpan & Value) == 0 && ARMEmitter::Emitter::IsImmLogical(WrapMask, 64)) {
+            Out = {Base, WrapMask, TwoImmOp::And};
+            return true;
+          }
+        }
+      }
+      if ((Base & ~Value) == 0) {
+        const uint64_t Set = Value ^ Base;
+        const uint64_t KeepZero = ~Value;
+        if (Set != 0 && KeepZero != 0) {
+          const uint64_t SetSpan =
+            BitRangeMask64(static_cast<uint32_t>(std::countr_zero(Set)), 63U - static_cast<uint32_t>(std::countl_zero(Set)));
+          if ((SetSpan & KeepZero) == 0 && ARMEmitter::Emitter::IsImmLogical(SetSpan, 64)) {
+            Out = {Base, SetSpan, TwoImmOp::Orr};
+            return true;
+          }
+          const uint64_t ZeroSpan =
+            BitRangeMask64(static_cast<uint32_t>(std::countr_zero(KeepZero)), 63U - static_cast<uint32_t>(std::countl_zero(KeepZero)));
+          const uint64_t WrapMask = ~ZeroSpan;
+          if ((ZeroSpan & Set) == 0 && ARMEmitter::Emitter::IsImmLogical(WrapMask, 64)) {
+            Out = {Base, WrapMask, TwoImmOp::Orr};
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    // 2) Fixed periodic bases (covers masked alternating patterns and EOR pairs like 0x5A5A..., 0x3C3C...).
+    for (uint64_t Base : {0x5555'5555'5555'5555ULL, 0xAAAA'AAAA'AAAA'AAAAULL, 0x3333'3333'3333'3333ULL, 0x0F0F'0F0F'0F0F'0F0FULL}) {
+      if (TryBase(Base)) {
+        return true;
+      }
+    }
+
+    // 3) Sample periodic bases from lanes of Value (E = 32, 16, 8, 4).
+    const uint64_t Lo32 = Value & 0xFFFF'FFFFULL;
+    const uint64_t Hi32 = Value >> 32;
+    if (TryBase(Lo32 | (Lo32 << 32)) || TryBase(Hi32 | (Hi32 << 32))) {
+      return true;
+    }
+    for (int c = 0; c < 4; ++c) {
+      const uint64_t Lane16 = static_cast<uint16_t>(Value >> (c * 16));
+      if (TryBase(Lane16 * 0x0001'0001'0001'0001ULL)) {
+        return true;
+      }
+    }
+    for (int b : {0, 3, 4, 7}) {
+      const uint64_t Lane8 = static_cast<uint8_t>(Value >> (b * 8));
+      if (TryBase(Lane8 * 0x0101'0101'0101'0101ULL)) {
+        return true;
+      }
+    }
+    for (int n : {0, 7, 8, 15}) {
+      const uint64_t Lane4 = (Value >> (n * 4)) & 0xFULL;
+      if (TryBase(Lane4 * 0x1111'1111'1111'1111ULL)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  enum class DoublingShiftKind : uint8_t {
+    MovzOrrLsl,
+    MovzOrrLsr,
+    MovnAndRor,
+  };
+
+  struct DoublingShiftPlan {
+    DoublingShiftKind Kind {};
+    uint16_t Imm16 {};
+    uint8_t Chunk {};
+    uint8_t Shift1 {};
+    uint8_t Shift2 {};
+  };
+
+  // Finds 3-instruction movz/movn + 2 shifted self-orr/and encodings for 64-bit constants
+  // (reduces 4x-repeated 16-bit splats and periodic PDEP/PEXT magic bitmasks from 4 insns to 3).
+  static bool FindDoublingShiftOrr3Insn(uint64_t Value, DoublingShiftPlan& Out) {
+    if (Value == 0 || Value == ~0ULL) {
+      return false;
+    }
+
+    // 1) LSL doubling from lowest set bit's 16-bit chunk.
+    {
+      const uint32_t LowBit = static_cast<uint32_t>(std::countr_zero(Value));
+      const uint32_t HighBit = 63U - static_cast<uint32_t>(std::countl_zero(Value));
+      const uint8_t Chunk = static_cast<uint8_t>(LowBit / 16U);
+      const uint16_t Imm16 = static_cast<uint16_t>(Value >> (Chunk * 16U));
+      const uint64_t X0 = static_cast<uint64_t>(Imm16) << (Chunk * 16U);
+      for (uint32_t s1 = 1; s1 <= 32U; ++s1) {
+        const uint64_t X1 = X0 | (X0 << s1);
+        if ((X1 & ~Value) != 0) {
+          continue;
+        }
+        const uint64_t Rem = Value & ~X1;
+        if (Rem == 0) {
+          continue;
+        }
+        const uint32_t X1High = 63U - static_cast<uint32_t>(std::countl_zero(X1));
+        const uint32_t CandShifts[2] = {
+          static_cast<uint32_t>(std::countr_zero(Rem)) - LowBit,
+          HighBit - X1High,
+        };
+        for (uint32_t s2 : CandShifts) {
+          if (s2 > 0 && s2 < 64U && (X1 | (X1 << s2)) == Value) {
+            Out = {DoublingShiftKind::MovzOrrLsl, Imm16, Chunk, static_cast<uint8_t>(s1), static_cast<uint8_t>(s2)};
+            return true;
+          }
+        }
+      }
+    }
+
+    // 2) LSR doubling from highest set bit's 16-bit chunk.
+    {
+      const uint32_t LowBit = static_cast<uint32_t>(std::countr_zero(Value));
+      const uint32_t HighBit = 63U - static_cast<uint32_t>(std::countl_zero(Value));
+      const uint8_t Chunk = static_cast<uint8_t>(HighBit / 16U);
+      const uint16_t Imm16 = static_cast<uint16_t>(Value >> (Chunk * 16U));
+      const uint64_t X0 = static_cast<uint64_t>(Imm16) << (Chunk * 16U);
+      for (uint32_t s1 = 1; s1 <= 32U; ++s1) {
+        const uint64_t X1 = X0 | (X0 >> s1);
+        if ((X1 & ~Value) != 0) {
+          continue;
+        }
+        const uint64_t Rem = Value & ~X1;
+        if (Rem == 0) {
+          continue;
+        }
+        const uint32_t RemHigh = 63U - static_cast<uint32_t>(std::countl_zero(Rem));
+        const uint32_t X1Low = static_cast<uint32_t>(std::countr_zero(X1));
+        const uint32_t CandShifts[2] = {
+          HighBit - RemHigh,
+          X1Low - LowBit,
+        };
+        for (uint32_t s2 : CandShifts) {
+          if (s2 > 0 && s2 < 64U && (X1 | (X1 >> s2)) == Value) {
+            Out = {DoublingShiftKind::MovzOrrLsr, Imm16, Chunk, static_cast<uint8_t>(s1), static_cast<uint8_t>(s2)};
+            return true;
+          }
+        }
+      }
+    }
+
+    // 3) Inverted ROR doubling: movn(Imm16, Chunk*16) + and(ROR, 64-s1) + and(ROR, 64-s2).
+    {
+      const uint64_t Inv = ~Value;
+      const uint32_t LowBit = static_cast<uint32_t>(std::countr_zero(Inv));
+      const uint32_t HighBit = 63U - static_cast<uint32_t>(std::countl_zero(Inv));
+      const uint8_t Chunk = static_cast<uint8_t>(LowBit / 16U);
+      const uint16_t Imm16 = static_cast<uint16_t>(Inv >> (Chunk * 16U));
+      const uint64_t X0 = static_cast<uint64_t>(Imm16) << (Chunk * 16U);
+      for (uint32_t s1 = 1; s1 <= 32U; ++s1) {
+        const uint64_t X1 = X0 | std::rotl(X0, static_cast<int>(s1));
+        if ((X1 & ~Inv) != 0) {
+          continue;
+        }
+        const uint64_t Rem = Inv & ~X1;
+        if (Rem == 0) {
+          continue;
+        }
+        const uint32_t X1High = 63U - static_cast<uint32_t>(std::countl_zero(X1));
+        const uint32_t CandShifts[2] = {
+          static_cast<uint32_t>(std::countr_zero(Rem)) - LowBit,
+          HighBit - X1High,
+        };
+        for (uint32_t s2 : CandShifts) {
+          if (s2 > 0 && s2 < 64U && (X1 | std::rotl(X1, static_cast<int>(s2))) == Inv) {
+            Out = {DoublingShiftKind::MovnAndRor, Imm16, Chunk, static_cast<uint8_t>(64U - s1), static_cast<uint8_t>(64U - s2)};
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
 } // namespace
 
 void Arm64Emitter::StoreSynchronousFaultData(const IR::BreakDefinition& Reason, ARMEmitter::Register FaultAddress) {
@@ -752,9 +1082,36 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
     uint64_t BaseImm {};
     int Patch0 {};
     int Patch1 {};
+    ShiftedSelfPlan SelfPlan {};
+    TwoLogicalImmPlan TwoImmPlan {};
+    DoublingShiftPlan DoublePlan {};
     if (Is64Bit && FindLogicalImmPlus1Movk(EffConstant, BaseImm, Patch0)) {
       orr(s, Reg, ARMEmitter::Reg::zr, BaseImm);
       movk(s, Reg, static_cast<uint16_t>(EffConstant >> (Patch0 * 16)), Patch0 * 16);
+      NumMoves = 2;
+    } else if (Is64Bit && FindShiftedSelfOrr2Insn(EffConstant, SelfPlan)) {
+      switch (SelfPlan.Kind) {
+      case ShiftSelfKind::MovzOrrLsl:
+        movz(s, Reg, SelfPlan.Imm16, SelfPlan.Chunk * 16);
+        orr(s, Reg, Reg, Reg, ARMEmitter::ShiftType::LSL, SelfPlan.Shift);
+        break;
+      case ShiftSelfKind::MovzOrrLsr:
+        movz(s, Reg, SelfPlan.Imm16, SelfPlan.Chunk * 16);
+        orr(s, Reg, Reg, Reg, ARMEmitter::ShiftType::LSR, SelfPlan.Shift);
+        break;
+      case ShiftSelfKind::MovnAndRor:
+        movn(s, Reg, SelfPlan.Imm16, SelfPlan.Chunk * 16);
+        and_(s, Reg, Reg, Reg, ARMEmitter::ShiftType::ROR, SelfPlan.Shift);
+        break;
+      }
+      NumMoves = 2;
+    } else if (Is64Bit && FindTwoLogicalImm2Insn(EffConstant, TwoImmPlan)) {
+      orr(s, Reg, ARMEmitter::Reg::zr, TwoImmPlan.Imm1);
+      switch (TwoImmPlan.Op) {
+      case TwoImmOp::Orr: orr(s, Reg, Reg, TwoImmPlan.Imm2); break;
+      case TwoImmOp::And: and_(s, Reg, Reg, TwoImmPlan.Imm2); break;
+      case TwoImmOp::Eor: eor(s, Reg, Reg, TwoImmPlan.Imm2); break;
+      }
       NumMoves = 2;
     } else if (NonZero == 3) {
       // Tier 3 (3 instructions)
@@ -765,6 +1122,25 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
       orr(s, Reg, ARMEmitter::Reg::zr, BaseImm);
       movk(s, Reg, static_cast<uint16_t>(EffConstant >> (Patch0 * 16)), Patch0 * 16);
       movk(s, Reg, static_cast<uint16_t>(EffConstant >> (Patch1 * 16)), Patch1 * 16);
+      NumMoves = 3;
+    } else if (Is64Bit && FindDoublingShiftOrr3Insn(EffConstant, DoublePlan)) {
+      switch (DoublePlan.Kind) {
+      case DoublingShiftKind::MovzOrrLsl:
+        movz(s, Reg, DoublePlan.Imm16, DoublePlan.Chunk * 16);
+        orr(s, Reg, Reg, Reg, ARMEmitter::ShiftType::LSL, DoublePlan.Shift1);
+        orr(s, Reg, Reg, Reg, ARMEmitter::ShiftType::LSL, DoublePlan.Shift2);
+        break;
+      case DoublingShiftKind::MovzOrrLsr:
+        movz(s, Reg, DoublePlan.Imm16, DoublePlan.Chunk * 16);
+        orr(s, Reg, Reg, Reg, ARMEmitter::ShiftType::LSR, DoublePlan.Shift1);
+        orr(s, Reg, Reg, Reg, ARMEmitter::ShiftType::LSR, DoublePlan.Shift2);
+        break;
+      case DoublingShiftKind::MovnAndRor:
+        movn(s, Reg, DoublePlan.Imm16, DoublePlan.Chunk * 16);
+        and_(s, Reg, Reg, Reg, ARMEmitter::ShiftType::ROR, DoublePlan.Shift1);
+        and_(s, Reg, Reg, Reg, ARMEmitter::ShiftType::ROR, DoublePlan.Shift2);
+        break;
+      }
       NumMoves = 3;
     } else {
       // Tier 4 (4 instructions)
@@ -1025,6 +1401,16 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
 }
 
 void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
+  if (Options.NZCV) {
+    // Regardless of what GPRs/FPRs we're spilling, we need to spill NZCV since it
+    // is always static and almost certainly clobbered by the subsequent code.
+    //
+    // Spill NZCV before clearing FPCR so the AFP check below can use tst+b.eq (1 branch)
+    // instead of three flag-preserving tbnz/tbz branches.
+    mrs(TmpReg, ARMEmitter::SystemRegister::NZCV);
+    str(TmpReg.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
+  }
+
   if (Options.FPCR && SwitchesAFP(EmitterCTX->HostFeatures)) {
     // Disable AFP features when spilling registers.
     //
@@ -1037,33 +1423,28 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
     // FIZ(0): Flush Inputs to Zero
     //
     // Writing FPCR is expensive even when unchanged; skip the msr if all three bits are already clear.
-    // NZCV is live here (spilled immediately below), so avoid flag-setting instructions.
-    ARMEmitter::ForwardLabel DoWriteFPCR;
+    constexpr uint64_t AFPMask = (1U << 2) | // NEP
+                                 (1U << 1) | // AH
+                                 (1U << 0);  // FIZ
     ARMEmitter::ForwardLabel SkipFPCR;
     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
-    (void)tbnz(TmpReg, 2, &DoWriteFPCR); // NEP
-    (void)tbnz(TmpReg, 1, &DoWriteFPCR); // AH
-    (void)tbz(TmpReg, 0, &SkipFPCR);     // FIZ
-    (void)Bind(&DoWriteFPCR);
-    bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
-        (1U << 2) |   // NEP
-          (1U << 1) | // AH
-          (1U << 0)); // FIZ
+    if (Options.NZCV) {
+      tst(ARMEmitter::Size::i64Bit, TmpReg, AFPMask);
+      (void)b(ARMEmitter::Condition::CC_EQ, &SkipFPCR);
+    } else {
+      // NZCV was not spilled here and may still be live, so avoid flag-setting instructions.
+      ARMEmitter::ForwardLabel DoWriteFPCR;
+      (void)tbnz(TmpReg, 2, &DoWriteFPCR); // NEP
+      (void)tbnz(TmpReg, 1, &DoWriteFPCR); // AH
+      (void)tbz(TmpReg, 0, &SkipFPCR);     // FIZ
+      (void)Bind(&DoWriteFPCR);
+    }
+    bic(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, AFPMask);
     msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
     (void)Bind(&SkipFPCR);
     if (EmitterCTX->HostFeatures.ProcessFeatures.LazyAFP) {
       strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, AFPActive));
     }
-  }
-
-  if (Options.NZCV) {
-    // Regardless of what GPRs/FPRs we're spilling, we need to spill NZCV since it
-    // is always static and almost certainly clobbered by the subsequent code.
-    //
-    // TODO: Can we prove that NZCV is not used across a call in some cases and
-    // omit this? Might help x87 perf? Future idea.
-    mrs(TmpReg, ARMEmitter::SystemRegister::NZCV);
-    str(TmpReg.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
   }
 
   // PF/AF are special, remove them from the mask

@@ -298,6 +298,18 @@ DEF_OP(VBlendMask) {
     return;
   }
 
+  if (VectorMask == VectorTrue) {
+    // (M & M) | (~M & F) == M | F
+    orr(Dst.Q(), VectorMask.Q(), VectorFalse.Q());
+    return;
+  }
+
+  if (VectorMask == VectorFalse) {
+    // (M & T) | (~M & M) == M & T
+    and_(Dst.Q(), VectorMask.Q(), VectorTrue.Q());
+    return;
+  }
+
   if (Dst == VectorMask) {
     bsl(Dst.Q(), VectorTrue.Q(), VectorFalse.Q());
   } else if (Dst == VectorTrue) {
@@ -1310,12 +1322,14 @@ DEF_OP(LoadNamedVectorConstant) {
     }
     break;
   case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_PADDSUBPS_INVERT:
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_PADDSUBPS_INVERT_UPPER:
     if (CanUseSVEFullWidth) {
       dupm(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), 0x0000'0000'8000'0000ULL);
       return;
     }
     break;
   case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_PSUBADDPS_INVERT:
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_PSUBADDPS_INVERT_UPPER:
     if (CanUseSVEFullWidth) {
       dupm(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), 0x8000'0000'0000'0000ULL);
       return;
@@ -1334,6 +1348,7 @@ DEF_OP(LoadNamedVectorConstant) {
     }
     break;
   case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_F32_I32:
+  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CVTMAX_F32_I32_UPPER:
     if (OpSize == IR::OpSize::i128Bit) {
       movi(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), 0x4F, 24);
       return;
@@ -3844,6 +3859,14 @@ DEF_OP(VInsElement) {
       }
     }
 
+    if (OpSize == IR::OpSize::i64Bit && ElementSize == IR::OpSize::i16Bit && Dst == SrcVector && Dst != Reg && DestIdx == SrcIdx) {
+      // The selected halfword is already in place. Copy the other word and the adjacent halfword.
+      const uint32_t OtherHalf = DestIdx < 2 ? 1 : 0;
+      ins(ARMEmitter::SubRegSize::i32Bit, Dst.Q(), OtherHalf, Reg.Q(), OtherHalf);
+      ins(ARMEmitter::SubRegSize::i16Bit, Dst.Q(), DestIdx ^ 1, Reg.Q(), DestIdx ^ 1);
+      return;
+    }
+
     if (OpSize == IR::OpSize::i128Bit && Dst != Reg) {
       if (ElementSize == IR::OpSize::i64Bit) {
         if (DestIdx == 1 && SrcIdx == 0) {
@@ -4184,9 +4207,8 @@ DEF_OP(VUShrNI2) {
       mov(Dst.Q(), VectorLower.Q());
       shrn2(SubRegSize, Dst.Q(), VectorUpper.Q(), BitShift);
     } else {
-      mov(VTMP1.Q(), VectorLower.Q());
-      shrn2(SubRegSize, VTMP1.Q(), VectorUpper.Q(), BitShift);
-      mov(Dst.Q(), VTMP1.Q());
+      shrn(SubRegSize, VTMP1.D(), VectorUpper.D(), BitShift);
+      zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VectorLower.Q(), VTMP1.Q());
     }
   }
 }
@@ -4464,9 +4486,8 @@ DEF_OP(VSQXTN2) {
         mov(Dst.Q(), VectorLower.Q());
         sqxtn2(SubRegSize, Dst, VectorUpper);
       } else {
-        mov(VTMP1.Q(), VectorLower.Q());
-        sqxtn2(SubRegSize, VTMP1, VectorUpper);
-        mov(Dst.Q(), VTMP1.Q());
+        sqxtn(SubRegSize, VTMP1, VectorUpper);
+        zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VectorLower.Q(), VTMP1.Q());
       }
     }
   }
@@ -4575,9 +4596,8 @@ DEF_OP(VSQXTUN2) {
         mov(Dst.Q(), VectorLower.Q());
         sqxtun2(SubRegSize, Dst, VectorUpper);
       } else {
-        mov(VTMP1.Q(), VectorLower.Q());
-        sqxtun2(SubRegSize, VTMP1, VectorUpper);
-        mov(Dst.Q(), VTMP1.Q());
+        sqxtun(SubRegSize, VTMP1, VectorUpper);
+        zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VectorLower.Q(), VTMP1.Q());
       }
     }
   }
@@ -4848,12 +4868,22 @@ DEF_OP(VMAddUBS) {
   cbnz_OrRestart(ARMEmitter::Size::i32Bit, GetReg(Op->MaySaturate), &Stub.ColdLabel);
 
   // With a = a0 + (a1 << 8) in each 16-bit element, a * c0 + a1 * (c1 - (c0 << 8)) = a0 * c0 + a1 * c1.
-  const auto Sum = Dst == OddMinusEven ? VTMP2 : Dst;
   ushr(Half, VTMP1.Q(), Vector.Q(), 8);
-  mul(Half, Sum.Q(), Vector.Q(), Even.Q());
-  mla(Half, Sum.Q(), VTMP1.Q(), OddMinusEven.Q());
-  if (Sum != Dst) {
-    mov(Dst.Q(), Sum.Q());
+  if (Even == OddMinusEven) {
+    // a * Even + (a >> 8) * Even == (a + (a >> 8)) * Even (mod 2^16).
+    add(Half, VTMP1.Q(), VTMP1.Q(), Vector.Q());
+    mul(Half, Dst.Q(), VTMP1.Q(), Even.Q());
+  } else if (Vector == OddMinusEven) {
+    // a * Even + (a >> 8) * a == a * (Even + (a >> 8)) (mod 2^16).
+    add(Half, VTMP1.Q(), VTMP1.Q(), Even.Q());
+    mul(Half, Dst.Q(), Vector.Q(), VTMP1.Q());
+  } else if (Dst == OddMinusEven) {
+    // Commute the products so OddMinusEven (Dst) is consumed first without a VTMP2 bounce.
+    mul(Half, Dst.Q(), VTMP1.Q(), Dst.Q());
+    mla(Half, Dst.Q(), Vector.Q(), Even.Q());
+  } else {
+    mul(Half, Dst.Q(), Vector.Q(), Even.Q());
+    mla(Half, Dst.Q(), VTMP1.Q(), OddMinusEven.Q());
   }
   BindOrRestart(&Stub.ResumeLabel);
 }
@@ -4990,7 +5020,7 @@ DEF_OP(VSAdALP) {
       mov(Dst.Z(), DestTmp.Z());
     }
   } else {
-    if (Dst == Vector) {
+    if (Dst != Acc && Dst == Vector) {
       // ASIMD has the non-accumulating form, which is cheaper than shuffling through a temporary.
       saddlp(SubRegSize, VTMP1.Q(), Vector.Q());
       add(SubRegSize, Dst.Q(), Acc.Q(), VTMP1.Q());
@@ -6250,13 +6280,18 @@ DEF_OP(F64FPREM) {
   const auto Dst = GetVReg(Node);
   const auto Src1 = GetVReg(Op->Src1);
   const auto Src2 = GetVReg(Op->Src2);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src1.D());
   fmov(VTMP2.D(), Src2.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64FPREMHandler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   // The handler's out-of-range fallback calls ABIHandler (SpillStaticRegs/FillStaticRegs), clearing AFPActive.
   InvalidateBlockAFPEnsured();
@@ -6268,13 +6303,18 @@ DEF_OP(F64FPREM1) {
   const auto Dst = GetVReg(Node);
   const auto Src1 = GetVReg(Op->Src1);
   const auto Src2 = GetVReg(Op->Src2);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src1.D());
   fmov(VTMP2.D(), Src2.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64FPREM1Handler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   InvalidateBlockAFPEnsured();
 }
@@ -6284,12 +6324,17 @@ DEF_OP(F64SIN) {
   const auto Op = IROp->C<IR::IROp_F64SIN>();
   const auto Src = GetVReg(Op->Src);
   const auto Dst = GetVReg(Node);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64SinHandler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   InvalidateBlockAFPEnsured();
 }
@@ -6299,12 +6344,17 @@ DEF_OP(F64COS) {
   const auto Op = IROp->C<IR::IROp_F64COS>();
   const auto Src = GetVReg(Op->Src);
   const auto Dst = GetVReg(Node);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64CosHandler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   InvalidateBlockAFPEnsured();
 }
@@ -6314,12 +6364,17 @@ DEF_OP(F64TAN) {
   const auto Op = IROp->C<IR::IROp_F64TAN>();
   const auto Src = GetVReg(Op->Src);
   const auto Dst = GetVReg(Node);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64TanHandler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   InvalidateBlockAFPEnsured();
 }
@@ -6331,13 +6386,18 @@ DEF_OP(F64ATAN) {
   const auto Src1 = GetVReg(Op->Src1);
   const auto Src2 = GetVReg(Op->Src2);
   const auto Dst = GetVReg(Node);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src1.D());
   fmov(VTMP2.D(), Src2.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64AtanHandler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   InvalidateBlockAFPEnsured();
 }
@@ -6349,13 +6409,18 @@ DEF_OP(F64FYL2X) {
   const auto Src = GetVReg(Op->Src);
   const auto Src2 = GetVReg(Op->Src2);
   const auto Dst = GetVReg(Node);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src.D());
   fmov(VTMP2.D(), Src2.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64FYL2XHandler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   InvalidateBlockAFPEnsured();
 }
@@ -6367,13 +6432,18 @@ DEF_OP(F64FYL2XP1) {
   const auto Src = GetVReg(Op->Src);
   const auto Src2 = GetVReg(Op->Src2);
   const auto Dst = GetVReg(Node);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src.D());
   fmov(VTMP2.D(), Src2.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64FYL2XP1Handler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   InvalidateBlockAFPEnsured();
 }
@@ -6384,13 +6454,18 @@ DEF_OP(F64SCALE) {
   const auto Src1 = GetVReg(Op->Src1);
   const auto Src2 = GetVReg(Op->Src2);
   const auto Dst = GetVReg(Node);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src1.D());
   fmov(VTMP2.D(), Src2.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64ScaleHandler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   InvalidateBlockAFPEnsured();
 }
@@ -6400,12 +6475,17 @@ DEF_OP(F64F2XM1) {
   const auto Op = IROp->C<IR::IROp_F64F2XM1>();
   const auto Src = GetVReg(Op->Src);
   const auto Dst = GetVReg(Node);
+  const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
 
   fmov(VTMP1.D(), Src.D());
   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64F2XM1Handler));
-  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  if (NeedSaveLR) {
+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+  }
   blr(TMP1);
-  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  if (NeedSaveLR) {
+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+  }
   fmov(Dst.D(), VTMP1.D());
   InvalidateBlockAFPEnsured();
 }
