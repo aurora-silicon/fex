@@ -14,6 +14,7 @@ $end_info$
 #include <FEXCore/fextl/vector.h>
 
 #include <concepts>
+#include <cstdint>
 #include <utility>
 
 namespace FEXCore::Context {
@@ -35,7 +36,19 @@ public:
     Manager = _Manager;
   }
 
+  enum Requirement : uint8_t {
+    ReqNone = 0,
+    ReqNonEmpty = 1U << 0,
+    ReqHasX87 = 1U << 1,
+    ReqMultiBlock = 1U << 2,
+    ReqHasPartialRegCandidate = 1U << 3,
+    ReqHasAtomicFetch = 1U << 4,
+    ReqHasAVXHigh = 1U << 5,
+    ReqHasCFGEdge = 1U << 6,
+  };
+
   bool SkipIfQuick {};
+  uint8_t Requirements {ReqNone};
 
 protected:
   // A pass can also run without a manager.
@@ -87,13 +100,22 @@ public:
 
 private:
   void AddDefaultPasses(Context::ContextImpl* ctx);
+  void RebuildSchedules();
+
+  struct ScheduledPass {
+    Pass* Ptr;
+    uint8_t Requirements;
+  };
 
   using PassArrayType = fextl::vector<fextl::unique_ptr<Pass>>;
   PassArrayType::iterator InsertAt(PassArrayType::iterator pos, fextl::unique_ptr<Pass> Pass);
 
   bool Quick {};
+  bool ScheduleBuilt {};
   RegisterAllocationPass* RAPass {};
   PassArrayType Passes;
+  fextl::vector<ScheduledPass> FullSchedule;
+  fextl::vector<ScheduledPass> QuickSchedule;
   fextl::unordered_map<fextl::string, Pass*> NameToPassMaping;
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED

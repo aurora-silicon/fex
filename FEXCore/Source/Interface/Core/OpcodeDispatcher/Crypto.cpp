@@ -21,17 +21,36 @@ class OrderedNode;
 namespace {
   // Only inspect the latest complete definition of an XMM register. Scalar
   // moves and loads clear the high half, unlike an insertion into a live XMM.
-  bool ClearsHighQword(const IROp_Header* Def) {
+  template<typename IsZeroFn>
+  bool ClearsHighQword(const IROp_Header* Def, IsZeroFn&& IsZeroArg) {
     switch (Def->Op) {
     case OP_VCASTFROMGPR: return Def->ElementSize <= OpSize::i64Bit;
     case OP_VMOV: return Def->Size <= OpSize::i64Bit;
     case OP_LOADMEM: return Def->Size <= OpSize::i64Bit && Def->C<IROp_LoadMem>()->Class == RegClass::FPR;
     case OP_LOADMEMTSO: return Def->Size <= OpSize::i64Bit && Def->C<IROp_LoadMemTSO>()->Class == RegClass::FPR;
-    case OP_VEXTR:
-      // PSRLDQ by at least eight bytes, encoded as an extract into zero fill.
-      return Def->Size == OpSize::i128Bit && Def->ElementSize == OpSize::i8Bit && Def->C<IROp_VExtr>()->Index >= 24;
+    case OP_VEXTR: {
+      if (Def->Size != OpSize::i128Bit) {
+        return false;
+      }
+      const auto* ExtrOp = Def->C<IROp_VExtr>();
+      const uint32_t ShiftBytes = ExtrOp->Index * IR::OpSizeToSize(Def->ElementSize);
+      // PSRLDQ by >= 8 bytes: shifts 8/12/14/15 use Index=16+Shift (>= 24); shifts 9/10/11/13
+      // extract from [ZeroVec : Src] with ShiftBytes in [8, 15].
+      return ShiftBytes >= 24 || (ShiftBytes >= 8 && ShiftBytes < 16 && IsZeroArg(ExtrOp->VectorLower));
+    }
     default: return false;
     }
+  }
+
+  template<typename IsZeroFn>
+  bool ClearsLowQword(const IROp_Header* Def, IsZeroFn&& IsZeroArg) {
+    if (Def->Op == OP_VEXTR && Def->Size == OpSize::i128Bit) {
+      const auto* ExtrOp = Def->C<IROp_VExtr>();
+      const uint32_t ShiftBytes = ExtrOp->Index * IR::OpSizeToSize(Def->ElementSize);
+      // PSLLDQ by >= 8 bytes extracts from [Src : ZeroVec] with ShiftBytes in [1, 8].
+      return ShiftBytes <= 8 && IsZeroArg(ExtrOp->VectorUpper);
+    }
+    return false;
   }
 
   Ref EmitAESRoundIR(IREmitter& Emit, IROps Kind, Ref State, Ref Key, Ref PreXor) {
@@ -57,12 +76,14 @@ namespace {
   bool IsNonFaultingCryptoOp(IROps CheckOp) {
     switch (CheckOp) {
     case OP_GUESTOPCODE:
+    case OP_COPY:
     case OP_LOADREGISTER:
     case OP_STOREREGISTER:
     case OP_LOADCONTEXT:
     case OP_STORECONTEXT:
     case OP_CONSTANT:
     case OP_INLINECONSTANT:
+    case OP_VECTORIMM:
     case OP_LOADNAMEDVECTORCONSTANT:
     case OP_LOADNAMEDVECTORINDEXEDCONSTANT:
     case OP_ALLOCATEGPR:
@@ -75,6 +96,7 @@ namespace {
     case OP_VAESIMC:
     case OP_VAESKEYGENASSIST:
     case OP_PCLMUL:
+    case OP_CRC32:
     case OP_VSHA1H:
     case OP_VSHA1C:
     case OP_VSHA1M:
@@ -86,38 +108,129 @@ namespace {
     case OP_VSHA256U0:
     case OP_VSHA256U1:
     case OP_VMOV:
+    case OP_VNOT:
+    case OP_VNEG:
+    case OP_VABS:
     case OP_VXOR:
+    case OP_VEOR3:
+    case OP_VBCAX:
+    case OP_VXAR:
     case OP_VAND:
+    case OP_VANDIMM:
     case OP_VANDN:
     case OP_VOR:
     case OP_VORN:
+    case OP_VBSL:
+    case OP_VBLENDMASK:
+    case OP_VBLENDIMM:
     case OP_VADD:
     case OP_VSUB:
     case OP_VSHLI:
     case OP_VUSHRI:
     case OP_VSSHRI:
+    case OP_VUSHL:
+    case OP_VSSHL:
+    case OP_VUSHR:
+    case OP_VSSHR:
+    case OP_VCMPEQ:
+    case OP_VCMPGT:
+    case OP_VUCMPGT:
+    case OP_VCMPEQZ:
+    case OP_VCMPTST:
     case OP_VINSELEMENT:
     case OP_VINSGPR:
     case OP_VEXTR:
+    case OP_VREV32:
     case OP_VREV64:
     case OP_VZIP:
     case OP_VZIP2:
+    case OP_VUNZIP:
+    case OP_VUNZIP2:
+    case OP_VTRN:
+    case OP_VTRN2:
     case OP_VTBL1:
     case OP_VTBL2:
+    case OP_VTBX1:
     case OP_VDUPELEMENT:
     case OP_VDUPFROMGPR:
+    case OP_VCASTFROMGPR:
+    case OP_VLOADTWOGPRS:
     case OP_VEXTRACTTOGPR:
     case OP_ADD:
+    case OP_ADDSHIFT:
     case OP_SUB:
+    case OP_SUBSHIFT:
+    case OP_ADC:
+    case OP_SBB:
+    case OP_ADCZERO:
     case OP_AND:
+    case OP_ANDSHIFT:
     case OP_ANDN:
     case OP_OR:
+    case OP_ORLSHL:
+    case OP_ORLSHR:
+    case OP_ORNROR:
     case OP_XOR:
+    case OP_XORSHIFT:
+    case OP_XORNSHIFT:
     case OP_LSHL:
     case OP_LSHR:
     case OP_ASHR:
+    case OP_ROR:
+    case OP_NEG:
+    case OP_NOT:
+    case OP_REV:
+    case OP_RBIT:
+    case OP_POPCOUNT:
     case OP_BFE:
-    case OP_BFI: return true;
+    case OP_SBFE:
+    case OP_BFI:
+    case OP_BFXIL:
+    case OP_EXTR:
+    case OP_MUL:
+    case OP_UMUL:
+    case OP_MULADD:
+    case OP_MULSUB:
+    case OP_SELECT:
+    case OP_NZCVSELECT:
+    case OP_NZCVSELECTV:
+    case OP_NZCVSELECTINCREMENT:
+    case OP_INVALIDATEFLAGS:
+    case OP_LOADNZCV:
+    case OP_LOADNZCVONLY:
+    case OP_STORENZCV:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE:
+    case OP_LOADPF:
+    case OP_STOREPF:
+    case OP_LOADAF:
+    case OP_STOREAF:
+    case OP_LOADDF:
+    case OP_ADDWITHFLAGS:
+    case OP_SUBWITHFLAGS:
+    case OP_ADCWITHFLAGS:
+    case OP_ADCZEROWITHFLAGS:
+    case OP_SBBWITHFLAGS:
+    case OP_ANDWITHFLAGS:
+    case OP_ANDNWITHFLAGS:
+    case OP_ADDNZCV:
+    case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
+    case OP_ADCNZCV:
+    case OP_SBBNZCV:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_SHIFTFLAGS:
+    case OP_ROTATEFLAGS:
+    case OP_CARRYINVERT:
+    case OP_AXFLAG:
+    case OP_PARITY:
+    case OP_RMIFNZCV:
+    case OP_SETSMALLNZV:
+    case OP_CMPPAIRZ:
+    case OP_CONDADDNZCV:
+    case OP_CONDSUBNZCV: return true;
     default: return false;
     }
   }
@@ -339,7 +452,8 @@ void OpDispatchBuilder::SHA1NEXTEOp(OpcodeArgs) {
     Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
     // SHA1NEXTE adds only the rotated high dword of Dest to Src.
     const Ref Def = DestXMM >= 0 ? RegCache.LastDef[FPR0Index + DestXMM] : nullptr;
-    if (IsVectorKnownZero(Dest) || (Def && ClearsHighQword(GetOpHeader(WrapNode(Def))))) {
+    if (IsVectorKnownZero(Dest) ||
+        (Def && ClearsHighQword(GetOpHeader(WrapNode(Def)), [this](OrderedNodeWrapper W) { return IsVectorKnownZero(UnwrapNode(W)); }))) {
       StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
       return;
     }
@@ -347,9 +461,39 @@ void OpDispatchBuilder::SHA1NEXTEOp(OpcodeArgs) {
   }
 
   // ARMv8 SHA1H rotates lane 0 left by 30 and architecturally zeros bits [127:32].
+  // If Sha1HInput is a pure SSA value feeding a preceding destructive SHA1C/M/P in
+  // this block, emit VSha1H immediately before it so Sha1HInput dies at SHA1C/M/P
+  // and RA can coalesce Dst == Src1 without an extra vector MOV.
+  Ref Sha1HRotated {};
+  if (GetOpHeader(WrapNode(Sha1HInput))->Op != OP_LOADREGISTER) {
+    Ref RndNode = nullptr;
+    Ref Scan = GetWriteCursor();
+    for (uint32_t Steps = 0; Steps < 32 && Scan; ++Steps) {
+      const auto* Hdr = GetOpHeader(WrapNode(Scan));
+      if (Hdr->Op == OP_BEGINBLOCK || Scan == Sha1HInput) {
+        break;
+      }
+      if ((Hdr->Op == OP_VSHA1C || Hdr->Op == OP_VSHA1M || Hdr->Op == OP_VSHA1P) && Hdr->Args[0] == WrapNode(Sha1HInput)) {
+        RndNode = Scan;
+        break;
+      }
+      if (Scan->Header.Previous.IsInvalid()) {
+        break;
+      }
+      Scan = UnwrapNode(Scan->Header.Previous);
+    }
+    if (RndNode) {
+      Ref SavedCursor = GetWriteCursor();
+      SetWriteCursorBefore(RndNode);
+      Sha1HRotated = _VSha1H(Sha1HInput);
+      SetWriteCursor(SavedCursor);
+    }
+  }
+  if (!Sha1HRotated) {
+    Sha1HRotated = _VSha1H(Sha1HInput);
+  }
   // Rotating the 128-bit vector right by 1 32-bit lane (EXT #4) places that result
   // in lane 3 with lanes 0..2 zeroed, so a single vector add updates lane 3 only.
-  auto Sha1HRotated = _VSha1H(Sha1HInput);
   auto RotatedLane3 = _VExtr(OpSize::i128Bit, OpSize::i32Bit, Sha1HRotated, Sha1HRotated, 1);
   Ref Result = _VAdd(OpSize::i128Bit, OpSize::i32Bit, Src, RotatedLane3);
 
@@ -474,7 +618,9 @@ void OpDispatchBuilder::SHA1MSG2Op(OpcodeArgs) {
             bool SeenXorMsg2Load = false;
             bool SeenXor = false;
             bool SeenXorStore = false;
-            for (uint32_t Steps = 0; Steps < 128; ++Steps) {
+            Ref FirstMsg1Overwrite = nullptr;
+            Ref FirstMsg2Overwrite = nullptr;
+            for (uint32_t Steps = 0; Steps < 256; ++Steps) {
               if (Cursor == End) {
                 Safe = SeenXorMsg2Load && SeenXor && SeenXorStore;
                 break;
@@ -504,12 +650,69 @@ void OpDispatchBuilder::SHA1MSG2Op(OpcodeArgs) {
                 if (Cursor->Reg == DestPhysRaw) {
                   break;
                 }
-                if (Msg1XMM != DestXMM && Cursor->Reg == Msg1PhysRaw) {
+                if (Msg1XMM != DestXMM && Cursor->Reg == Msg1PhysRaw && !FirstMsg1Overwrite) {
+                  FirstMsg1Overwrite = Cursor;
+                }
+                if (SeenXorMsg2Load && Cursor->Reg == Msg2PhysRaw && !FirstMsg2Overwrite) {
+                  FirstMsg2Overwrite = Cursor;
+                }
+              }
+            }
+
+            // If an interleaved schedule (such as OpenSSL/Linux/BoringSSL SHA-1) overwrote
+            // Msg1 or Msg2 before sha1msg2 ran, recover the pre-overwrite shuffled pure-SSA
+            // value (either unwrapped from a prior sha1msg2/shuffle store or an already-emitted
+            // SHADataShuffle VTBL1). Abort fusion if no pre-overwrite pure-SSA value exists.
+            auto FindShuffledRegBefore = [this](Ref StopNode, int TargetXMM, uint8_t TargetPhysRaw) -> Ref {
+              Ref Back = StopNode;
+              Ref FoundTbl = nullptr;
+              for (uint32_t Steps = 0; Steps < 256 && !Back->Header.Previous.IsInvalid(); ++Steps) {
+                Back = UnwrapNode(Back->Header.Previous);
+                const auto* Hdr = GetOpHeader(WrapNode(Back));
+                if (Hdr->Op == OP_BEGINBLOCK) {
                   break;
                 }
-                if (SeenXorMsg2Load && Cursor->Reg == Msg2PhysRaw) {
-                  break;
+                if (Hdr->Op == OP_STOREREGISTER && Back->Reg == TargetPhysRaw) {
+                  Ref StoredVal = UnwrapNode(Hdr->C<IR::IROp_StoreRegister>()->Value);
+                  if (Ref Unwrapped = UnwrapSHADataShuffle(StoredVal)) {
+                    return Unwrapped;
+                  }
+                  return FoundTbl;
                 }
+                if (!FoundTbl && Hdr->Op == OP_VTBL1 && Hdr->Size == OpSize::i128Bit) {
+                  const auto* TblOp = Hdr->C<IR::IROp_VTBL1>();
+                  const auto* IdxHdr = GetOpHeader(TblOp->VectorIndices);
+                  if (IdxHdr->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT &&
+                      IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>()->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD &&
+                      IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>()->Index == (0b00'01'10'11U * 16U) &&
+                      IsValueLoadRegister(TblOp->VectorTable, RegClass::FPR, TargetXMM)) {
+                    FoundTbl = Back;
+                  }
+                }
+              }
+              return FoundTbl;
+            };
+
+            Ref ShuffledMsg1 = nullptr;
+            if (Safe && Msg1XMM != DestXMM) {
+              if (FirstMsg1Overwrite) {
+                ShuffledMsg1 = FindShuffledRegBefore(FirstMsg1Overwrite, Msg1XMM, Msg1PhysRaw);
+                if (!ShuffledMsg1) {
+                  Safe = false;
+                }
+              } else {
+                ShuffledMsg1 = UnwrapSHADataShuffle(RegCache.LastDef[FPR0Index + Msg1XMM], Msg1XMM);
+              }
+            }
+            Ref ShuffledMsg2 = nullptr;
+            if (Safe) {
+              if (FirstMsg2Overwrite) {
+                ShuffledMsg2 = FindShuffledRegBefore(FirstMsg2Overwrite, Msg2XMM, Msg2PhysRaw);
+                if (!ShuffledMsg2) {
+                  Safe = false;
+                }
+              } else {
+                ShuffledMsg2 = UnwrapSHADataShuffle(RegCache.LastDef[FPR0Index + Msg2XMM], Msg2XMM);
               }
             }
 
@@ -533,8 +736,10 @@ void OpDispatchBuilder::SHA1MSG2Op(OpcodeArgs) {
                   if (Hdr->Op == OP_STOREREGISTER && Back->Reg == DestPhysRaw) {
                     OldMsg0Store = Back;
                     OldMsg0 = UnwrapNode(Hdr->C<IR::IROp_StoreRegister>()->Value);
-                    ShuffledMsg0 = UnwrapSHADataShuffle(OldMsg0);
-                    CanRemoveOldMsg0 = ShuffledMsg0 != nullptr && OldMsg0->GetUses() == 1 && NonFaultingBack && !OtherReadBack;
+                    if (Ref Unwrapped = UnwrapSHADataShuffle(OldMsg0)) {
+                      ShuffledMsg0 = Unwrapped;
+                      CanRemoveOldMsg0 = OldMsg0->GetUses() == 1 && NonFaultingBack && !OtherReadBack;
+                    }
                     break;
                   }
                   if (!ShuffledMsg0 && Hdr->Op == OP_VTBL1 && Hdr->Size == OpSize::i128Bit) {
@@ -562,8 +767,6 @@ void OpDispatchBuilder::SHA1MSG2Op(OpcodeArgs) {
                 }
               }
 
-              Ref ShuffledMsg1 = Msg1XMM != DestXMM ? UnwrapSHADataShuffle(RegCache.LastDef[FPR0Index + Msg1XMM], Msg1XMM) : nullptr;
-              Ref ShuffledMsg2 = UnwrapSHADataShuffle(RegCache.LastDef[FPR0Index + Msg2XMM], Msg2XMM);
               Ref ShuffledSrc = UnwrapSHADataShuffle(RegCache.LastDef[FPR0Index + SrcXMM], SrcXMM);
 
               auto SafeRemove = [this](Ref N) {
@@ -572,25 +775,35 @@ void OpDispatchBuilder::SHA1MSG2Op(OpcodeArgs) {
                 }
                 Remove(N);
               };
+              auto SafeRemoveDeadLoad = [this, &SafeRemove](Ref N) {
+                if (!N || N->GetUses() != 0) {
+                  return;
+                }
+                const auto* NHdr = GetOpHeader(WrapNode(N));
+                if (NHdr->Op == OP_LOADREGISTER && NHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
+                  const uint32_t Reg = NHdr->C<IR::IROp_LoadRegister>()->Reg;
+                  if (Reg < 16 && RegCache.Value[FPR0Index + Reg] == N) {
+                    RegCache.Cached &= ~(1ull << (FPR0Index + Reg));
+                    RegCache.Value[FPR0Index + Reg] = nullptr;
+                  }
+                }
+                SafeRemove(N);
+              };
 
               SafeRemove(XorStore);
               ClearRegCacheDefReferences(XorNode);
               SafeRemove(XorNode);
-              if (XorDestLoad->GetUses() == 0) {
-                SafeRemove(XorDestLoad);
-              }
-              if (XorMsg2Load != XorDestLoad && XorMsg2Load->GetUses() == 0) {
-                SafeRemove(XorMsg2Load);
+              SafeRemoveDeadLoad(XorDestLoad);
+              if (XorMsg2Load != XorDestLoad) {
+                SafeRemoveDeadLoad(XorMsg2Load);
               }
               SafeRemove(Msg1Store);
               ClearRegCacheDefReferences(Msg1Node);
               SafeRemove(Msg1Node);
               SafeRemove(ExtrNode);
-              if (Msg1DestLoad->GetUses() == 0) {
-                SafeRemove(Msg1DestLoad);
-              }
-              if (Msg1SrcLoad != Msg1DestLoad && Msg1SrcLoad->GetUses() == 0) {
-                SafeRemove(Msg1SrcLoad);
+              SafeRemoveDeadLoad(Msg1DestLoad);
+              if (Msg1SrcLoad != Msg1DestLoad) {
+                SafeRemoveDeadLoad(Msg1SrcLoad);
               }
               if (CanRemoveOldMsg0) {
                 SafeRemove(OldMsg0Store);
@@ -1159,7 +1372,7 @@ void OpDispatchBuilder::SHA256MSG2Op(OpcodeArgs) {
   const int32_t SrcIndex = VectorOperandIndex(Op->Src[0]);
   Ref Msg = GetVectorPart(SrcIndex, VectorPart::SHA256Msg2High, [&]() {
     const Ref Def = SrcIndex >= 0 ? RegCache.LastDef[SrcIndex] : nullptr;
-    if (Def && ClearsHighQword(GetOpHeader(WrapNode(Def)))) {
+    if (Def && ClearsHighQword(GetOpHeader(WrapNode(Def)), [this](OrderedNodeWrapper W) { return IsVectorKnownZero(UnwrapNode(W)); })) {
       return Zero;
     }
     Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
@@ -1357,6 +1570,14 @@ void OpDispatchBuilder::SHA256RNDS2Op(OpcodeArgs) {
       } else if (KeyShift->Op == OP_VINSELEMENT && KeyShift->ElementSize == OpSize::i64Bit) {
         const auto* InsOp = KeyShift->C<IR::IROp_VInsElement>();
         IsKeyShift = InsOp->DestIdx == 0 && InsOp->SrcIdx == 1 && IsKeyReg(InsOp->SrcVector);
+      } else if (KeyShift->Op == OP_VTBL1) {
+        const auto* TblOp = KeyShift->C<IR::IROp_VTBL1>();
+        const auto* IdxHdr = GetOpHeader(TblOp->VectorIndices);
+        if (IdxHdr->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+          const auto* ConstOp = IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>();
+          IsKeyShift = ConstOp->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD &&
+                       (ConstOp->Index % 16U) == 0 && ((ConstOp->Index / 16U) & 0x0FU) == 0x0EU && IsKeyReg(TblOp->VectorTable);
+        }
       }
     }
     if (!IsKeyShift) {
@@ -1439,6 +1660,129 @@ void OpDispatchBuilder::SHA256RNDS2Op(OpcodeArgs) {
   }
 
 no_peephole:
+  // When a prior 4-round peephole bypassed the key-shift `pshufd xmm0, xmm0, 0x0e` (or equivalent)
+  // and a non-faulting op (e.g. `movdqa xmm0, msg`) subsequently overwrote xmm0 before any read or
+  // faulting memory load, elide the now-dead key shift store and its dead helper ops.
+  if (GetGuestVectorLength() == OpSize::i128Bit) {
+    const uint8_t KeyPhysRaw = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+    Ref Back = GetWriteCursor();
+    bool SeenOverwrite = false;
+    bool SafeSinceOverwrite = false;
+    for (uint32_t Steps = 0; Steps < 160 && Back; ++Steps) {
+      const auto* Hdr = GetOpHeader(WrapNode(Back));
+      if (Hdr->Op == OP_BEGINBLOCK) {
+        break;
+      }
+      if (Hdr->Op == OP_STOREREGISTER && Back->Reg == KeyPhysRaw) {
+        if (SeenOverwrite && SafeSinceOverwrite) {
+          Ref KeyDef = UnwrapNode(Hdr->C<IR::IROp_StoreRegister>()->Value);
+          if (KeyDef && KeyDef->GetUses() == 1 && RegCache.Value[FPR0Index] != KeyDef) {
+            const auto* DefHdr = GetOpHeader(WrapNode(KeyDef));
+            bool IsKeyShiftDef = false;
+            if (DefHdr->Size == OpSize::i128Bit) {
+              if (DefHdr->Op == OP_VEXTR) {
+                const auto* ExtrOp = DefHdr->C<IR::IROp_VExtr>();
+                const uint32_t ShiftBytes = ExtrOp->Index * IR::OpSizeToSize(DefHdr->ElementSize);
+                IsKeyShiftDef = ShiftBytes == 8 || ShiftBytes == 24;
+              } else if (DefHdr->Op == OP_VDUPELEMENT && DefHdr->ElementSize == OpSize::i64Bit) {
+                IsKeyShiftDef = DefHdr->C<IR::IROp_VDupElement>()->Index == 1;
+              } else if (DefHdr->Op == OP_VZIP2 && DefHdr->ElementSize == OpSize::i64Bit) {
+                IsKeyShiftDef = true;
+              } else if (DefHdr->Op == OP_VINSELEMENT && DefHdr->ElementSize == OpSize::i64Bit) {
+                const auto* InsOp = DefHdr->C<IR::IROp_VInsElement>();
+                IsKeyShiftDef = InsOp->DestIdx == 0 && InsOp->SrcIdx == 1;
+              } else if (DefHdr->Op == OP_VTBL1) {
+                const auto* TblOp = DefHdr->C<IR::IROp_VTBL1>();
+                const auto* IdxHdr = GetOpHeader(TblOp->VectorIndices);
+                if (IdxHdr->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+                  const auto* ConstOp = IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>();
+                  IsKeyShiftDef = ConstOp->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD &&
+                                  (ConstOp->Index % 16U) == 0 && ((ConstOp->Index / 16U) & 0x0FU) == 0x0EU;
+                }
+              }
+            }
+            if (IsKeyShiftDef) {
+              auto SafeRemove = [this](Ref N) {
+                if (GetWriteCursor() == N) {
+                  SetWriteCursor(UnwrapNode(N->Header.Previous));
+                }
+                Remove(N);
+              };
+              auto SafeRemoveDeadLoad = [this, &SafeRemove](Ref N) {
+                if (!N || N->GetUses() != 0) {
+                  return;
+                }
+                const auto* NHdr = GetOpHeader(WrapNode(N));
+                if (NHdr->Op == OP_LOADREGISTER && NHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
+                  const uint32_t Reg = NHdr->C<IR::IROp_LoadRegister>()->Reg;
+                  if (Reg < 16 && RegCache.Value[FPR0Index + Reg] == N) {
+                    RegCache.Cached &= ~(1ull << (FPR0Index + Reg));
+                    RegCache.Value[FPR0Index + Reg] = nullptr;
+                  }
+                  SafeRemove(N);
+                }
+              };
+
+              Ref Arg0 = nullptr;
+              Ref Arg1 = nullptr;
+              if (DefHdr->Op == OP_VEXTR) {
+                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VExtr>()->VectorLower);
+                Arg1 = UnwrapNode(DefHdr->C<IR::IROp_VExtr>()->VectorUpper);
+              } else if (DefHdr->Op == OP_VDUPELEMENT) {
+                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VDupElement>()->Vector);
+              } else if (DefHdr->Op == OP_VZIP2) {
+                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VZip2>()->VectorLower);
+                Arg1 = UnwrapNode(DefHdr->C<IR::IROp_VZip2>()->VectorUpper);
+              } else if (DefHdr->Op == OP_VINSELEMENT) {
+                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VInsElement>()->DestVector);
+                Arg1 = UnwrapNode(DefHdr->C<IR::IROp_VInsElement>()->SrcVector);
+              } else if (DefHdr->Op == OP_VTBL1) {
+                Arg0 = UnwrapNode(DefHdr->C<IR::IROp_VTBL1>()->VectorTable);
+              }
+
+              SafeRemove(Back);
+              ClearRegCacheDefReferences(KeyDef);
+              SafeRemove(KeyDef);
+
+              auto CleanupArg = [this, &SafeRemove, &SafeRemoveDeadLoad](Ref Arg) {
+                if (!Arg || Arg->GetUses() != 0) {
+                  return;
+                }
+                const auto* AHdr = GetOpHeader(WrapNode(Arg));
+                if (AHdr->Op == OP_VDUPELEMENT) {
+                  Ref Inner = UnwrapNode(AHdr->C<IR::IROp_VDupElement>()->Vector);
+                  ClearRegCacheDefReferences(Arg);
+                  SafeRemove(Arg);
+                  SafeRemoveDeadLoad(Inner);
+                } else {
+                  SafeRemoveDeadLoad(Arg);
+                }
+              };
+              CleanupArg(Arg0);
+              if (Arg1 && Arg1 != Arg0) {
+                CleanupArg(Arg1);
+              }
+              break;
+            }
+          }
+        }
+        SeenOverwrite = true;
+        SafeSinceOverwrite = true;
+      } else if (SeenOverwrite && SafeSinceOverwrite) {
+        if (!IsNonFaultingCryptoOp(Hdr->Op)) {
+          SafeSinceOverwrite = false;
+        } else if (Hdr->Op == OP_LOADREGISTER && Hdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR &&
+                   Hdr->C<IR::IROp_LoadRegister>()->Reg == 0) {
+          SafeSinceOverwrite = false;
+        }
+      }
+      if (Back->Header.Previous.IsInvalid()) {
+        break;
+      }
+      Back = UnwrapNode(Back->Header.Previous);
+    }
+  }
+
   Ref ABCD {};
   Ref EFGH {};
   if (Op->Dest.IsGPR() && Op->Src[0].IsGPR()) {
@@ -1479,7 +1823,8 @@ void OpDispatchBuilder::AESImcOp(OpcodeArgs, bool IsAVX) {
     return;
   }
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-  Ref Result = _VAESImc(Src);
+  // InvMixColumns is linear over GF(2^8)^4, so AESIMC(0) == 0.
+  Ref Result = IsVectorKnownZero(Src) ? LoadZeroVector(OpSize::i128Bit) : _VAESImc(Src);
 
   if (IsAVX) {
     StoreResultFPR(Op, Result);
@@ -1539,7 +1884,7 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
 
     Ref Cursor = StartNode;
     Ref End = GetWriteCursor();
-    constexpr uint32_t MaxWalkNodes = 128;
+    constexpr uint32_t MaxWalkNodes = 256;
     for (uint32_t Steps = 0; Steps < MaxWalkNodes; ++Steps) {
       if (Cursor == End) {
         return true;
@@ -1681,6 +2026,161 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
       }
     }
   } else if (DestXMM >= 0 && DestXMM < 16 && SrcXMM >= 0 && SrcXMM < 16 && DestXMM != SrcXMM) {
+    const uint8_t DestPhysRaw = PhysicalRegister(RegClass::FPRFixed, DestXMM).Raw;
+    const uint8_t KeyPhysRaw = GetFixedFPRRaw(EffectiveKey);
+    const uint8_t InvalidPhysRaw = PhysicalRegister::Invalid().Raw;
+
+    auto FindSoleStore = [this](Ref Producer, uint8_t PhysRaw) -> Ref {
+      Ref Scan = Producer;
+      for (uint32_t Steps = 0; Steps < 16 && !Scan->Header.Next.IsInvalid(); ++Steps) {
+        Scan = UnwrapNode(Scan->Header.Next);
+        const auto* ScanHdr = GetOpHeader(WrapNode(Scan));
+        if (ScanHdr->Op == OP_STOREREGISTER && Scan->Reg == PhysRaw && ScanHdr->C<IR::IROp_StoreRegister>()->Value == WrapNode(Producer)) {
+          return Scan;
+        }
+        if (!IsNonFaultingCryptoOp(ScanHdr->Op)) {
+          break;
+        }
+      }
+      return nullptr;
+    };
+
+    auto SafeRemoveDeadLoad = [this, &SafeRemove](Ref N) {
+      if (!N || N->GetUses() != 0) {
+        return;
+      }
+      const auto* NHdr = GetOpHeader(WrapNode(N));
+      if (NHdr->Op == OP_LOADREGISTER && NHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
+        const uint32_t Reg = NHdr->C<IR::IROp_LoadRegister>()->Reg;
+        if (Reg < 16 && RegCache.Value[FPR0Index + Reg] == N) {
+          RegCache.Cached &= ~(1ull << (FPR0Index + Reg));
+          RegCache.Value[FPR0Index + Reg] = nullptr;
+        }
+        SafeRemove(N);
+      }
+    };
+
+    // Since this instruction overwrites DestXMM without reading it (when Key doesn't read DestXMM),
+    // clean up dead prior ping-pong work on DestXMM:
+    // 1. Elide a dead prior `vpxor DestXMM, ...` that the previous round bypassed, or
+    // 2. Retroactively fold a prior `vaes* DestXMM`'s trailing key XOR into `PrevSrc`'s zero PreXor
+    //    when `PrevSrc` was the sole reader of DestXMM.
+    if ((GetGuestVectorLength() == OpSize::i128Bit || IsVEX) && KeyPhysRaw != DestPhysRaw) {
+      const Ref PrevDest = RegCache.LastDef[FPR0Index + DestXMM];
+      if (PrevDest && PrevDest != State && PrevDest != Key) {
+        const auto* PrevDestHdr = GetOpHeader(WrapNode(PrevDest));
+        if (PrevDestHdr->Size == OpSize::i128Bit && PrevDestHdr->Op == OP_VXOR && PrevDest->GetUses() == 1) {
+          if (Ref PrevDestStore = FindSoleStore(PrevDest, DestPhysRaw)) {
+            Ref Cursor = PrevDestStore;
+            Ref End = GetWriteCursor();
+            bool Dead = false;
+            constexpr uint32_t MaxWalkNodes = 256;
+            for (uint32_t Steps = 0; Steps < MaxWalkNodes; ++Steps) {
+              if (Cursor == End) {
+                Dead = true;
+                break;
+              }
+              if (Cursor->Header.Next.IsInvalid()) {
+                break;
+              }
+              Cursor = UnwrapNode(Cursor->Header.Next);
+              const auto* Hdr = GetOpHeader(WrapNode(Cursor));
+              if (!IsNonFaultingCryptoOp(Hdr->Op)) {
+                break;
+              }
+              if (Hdr->Op == OP_LOADREGISTER && Hdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR &&
+                  Hdr->C<IR::IROp_LoadRegister>()->Reg == static_cast<uint32_t>(DestXMM)) {
+                break;
+              }
+              if (Hdr->Op == OP_STOREREGISTER && Cursor->Reg == DestPhysRaw) {
+                break;
+              }
+            }
+            if (Dead) {
+              const auto* XorOp = PrevDestHdr->C<IR::IROp_VXor>();
+              Ref Arg0 = UnwrapNode(XorOp->Vector1);
+              Ref Arg1 = UnwrapNode(XorOp->Vector2);
+              SafeRemove(PrevDestStore);
+              ClearRegCacheDefReferences(PrevDest);
+              SafeRemove(PrevDest);
+              SafeRemoveDeadLoad(Arg0);
+              if (Arg1 != Arg0) {
+                SafeRemoveDeadLoad(Arg1);
+              }
+            }
+          }
+        } else if (PrevDestHdr->Size == OpSize::i128Bit &&
+                   (PrevDestHdr->Op == OP_VAESENC || PrevDestHdr->Op == OP_VAESENCLAST || PrevDestHdr->Op == OP_VAESDEC ||
+                    PrevDestHdr->Op == OP_VAESDECLAST) &&
+                   !PrevDestHdr->Args[1].IsInvalid()) {
+          const Ref PrevSrc = RegCache.LastDef[FPR0Index + SrcXMM];
+          const auto* PrevSrcHdr = PrevSrc ? GetOpHeader(WrapNode(PrevSrc)) : nullptr;
+          if (PrevSrc && PrevSrc != PrevDest && PrevSrcHdr->Size == OpSize::i128Bit &&
+              (PrevSrcHdr->Op == OP_VAESENC || PrevSrcHdr->Op == OP_VAESENCLAST || PrevSrcHdr->Op == OP_VAESDEC || PrevSrcHdr->Op == OP_VAESDECLAST) &&
+              IsValueLoadRegister(PrevSrcHdr->Args[0], RegClass::FPR, DestXMM) && !PrevSrcHdr->Args[2].IsInvalid() &&
+              IsVectorKnownZero(UnwrapNode(PrevSrcHdr->Args[2]))) {
+            Ref PrevSrcStateLoad = UnwrapNode(PrevSrcHdr->Args[0]);
+            Ref OldPrevKey = UnwrapNode(PrevDestHdr->Args[1]);
+            const uint8_t PrevKeyPhys = GetFixedFPRRaw(OldPrevKey);
+            if (PrevKeyPhys != DestPhysRaw && PrevSrcStateLoad != Key && PrevSrcStateLoad->GetUses() == 1) {
+              if (Ref PrevDestStore = FindSoleStore(PrevDest, DestPhysRaw)) {
+                Ref Cursor = PrevDest;
+                Ref End = GetWriteCursor();
+                bool Safe = false;
+                bool SeenStore = false;
+                bool SeenStateLoad = false;
+                bool SeenPrevSrc = false;
+                constexpr uint32_t MaxWalkNodes = 256;
+                for (uint32_t Steps = 0; Steps < MaxWalkNodes; ++Steps) {
+                  if (Cursor == End) {
+                    Safe = SeenStore && SeenStateLoad && SeenPrevSrc;
+                    break;
+                  }
+                  if (Cursor->Header.Next.IsInvalid()) {
+                    break;
+                  }
+                  Cursor = UnwrapNode(Cursor->Header.Next);
+                  if (Cursor == PrevDestStore) {
+                    SeenStore = true;
+                  } else if (Cursor == PrevSrcStateLoad) {
+                    if (!SeenStore) {
+                      break;
+                    }
+                    SeenStateLoad = true;
+                  } else if (Cursor == PrevSrc) {
+                    if (!SeenStateLoad) {
+                      break;
+                    }
+                    SeenPrevSrc = true;
+                  }
+                  const auto* Hdr = GetOpHeader(WrapNode(Cursor));
+                  if (!IsNonFaultingCryptoOp(Hdr->Op)) {
+                    break;
+                  }
+                  if (Hdr->Op == OP_LOADREGISTER && Hdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR &&
+                      Hdr->C<IR::IROp_LoadRegister>()->Reg == static_cast<uint32_t>(DestXMM) && Cursor != PrevSrcStateLoad) {
+                    break;
+                  }
+                  if (Hdr->Op == OP_STOREREGISTER && Cursor != PrevDestStore) {
+                    if (Cursor->Reg == DestPhysRaw) {
+                      break;
+                    }
+                    if (!SeenPrevSrc && PrevKeyPhys != InvalidPhysRaw && Cursor->Reg == PrevKeyPhys) {
+                      break;
+                    }
+                  }
+                }
+                if (Safe) {
+                  ReplaceNodeArgument(PrevDest, 1, Invalid());
+                  ReplaceNodeArgument(PrevSrc, 2, OldPrevKey);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     // Non-destructive 3-operand VEX ping-pong whitening fusion:
     // `vpxor tmp, dst, k0; vaesenc dst, tmp, k1` reads (dst, k0) directly into AESE/AESD
     // without deleting tmp's store, eliminating `movi #0` and breaking the EOR->AESE latency chain.
@@ -1694,16 +2194,13 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
         const auto* XorOp = PrevHdr->C<IR::IROp_VXor>();
         Ref OldA = UnwrapNode(XorOp->Vector1);
         Ref OldB = UnwrapNode(XorOp->Vector2);
-        const uint8_t DestPhysRaw = PhysicalRegister(RegClass::FPRFixed, DestXMM).Raw;
-        const uint8_t KeyPhysRaw = GetFixedFPRRaw(EffectiveKey);
         const uint8_t PullPhys0 = GetFixedFPRRaw(OldA);
         const uint8_t PullPhys1 = GetFixedFPRRaw(OldB);
-        const uint8_t InvalidPhysRaw = PhysicalRegister::Invalid().Raw;
         if (DestPhysRaw != KeyPhysRaw && (DestPhysRaw == PullPhys0 || DestPhysRaw == PullPhys1)) {
           Ref Cursor = Prev;
           Ref End = GetWriteCursor();
           bool Safe = false;
-          constexpr uint32_t MaxWalkNodes = 128;
+          constexpr uint32_t MaxWalkNodes = 256;
           for (uint32_t Steps = 0; Steps < MaxWalkNodes; ++Steps) {
             if (Cursor == End) {
               Safe = true;
@@ -1727,8 +2224,10 @@ Ref OpDispatchBuilder::EmitFusedAESRound(IROps Kind, Ref State, Ref Key, int Des
             const bool SwapToDest = (DestPhysRaw == PullPhys1 && DestPhysRaw != PullPhys0);
             Ref FreshA = RefreshFixedFPRLoad(OldA);
             Ref FreshB = RefreshFixedFPRLoad(OldB);
-            return SwapToDest ? EmitAESRoundIR(*this, Kind, FreshB, EffectiveKey, FreshA) :
-                                EmitAESRoundIR(*this, Kind, FreshA, EffectiveKey, FreshB);
+            Ref Result = SwapToDest ? EmitAESRoundIR(*this, Kind, FreshB, EffectiveKey, FreshA) :
+                                      EmitAESRoundIR(*this, Kind, FreshA, EffectiveKey, FreshB);
+            SafeRemoveDeadLoad(State);
+            return Result;
           }
         }
       }
@@ -1757,7 +2256,7 @@ Ref OpDispatchBuilder::EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int
       Ref Cursor = State;
       Ref End = GetWriteCursor();
       bool NonFaulting = false;
-      for (uint32_t Steps = 0; Steps < 128; ++Steps) {
+      for (uint32_t Steps = 0; Steps < 256; ++Steps) {
         if (Cursor == End) {
           NonFaulting = true;
           break;
@@ -1797,6 +2296,26 @@ Ref OpDispatchBuilder::EmitFusedAESRoundHigh(IROps Kind, Ref State, Ref Key, int
         }
       }
     }
+  } else if (State != Key && State->GetUses() == 0) {
+    // Non-destructive high-half whitening bypass for 256-bit ping-pong VEX chains:
+    // if State is a single-slot OP_VXOR whose operands are pure virtual SSA values,
+    // read (OldA, OldB) directly into AESE/AESD without removing State so it remains
+    // valid if live, and becomes dead for DCE if the source YMM is later overwritten.
+    uint32_t AliasCount = 0;
+    for (int k = 0; k < 16; ++k) {
+      if ((RegCache.Cached & (1ull << (AVXHigh0Index + k))) && RegCache.Value[AVXHigh0Index + k] == State) {
+        ++AliasCount;
+      }
+    }
+    const auto* PrevHdr = GetOpHeader(WrapNode(State));
+    if (AliasCount <= 1 && PrevHdr->Op == OP_VXOR && PrevHdr->Size == OpSize::i128Bit) {
+      const auto* XorOp = PrevHdr->C<IR::IROp_VXor>();
+      Ref OldA = UnwrapNode(XorOp->Vector1);
+      Ref OldB = UnwrapNode(XorOp->Vector2);
+      if (GetOpHeader(WrapNode(OldA))->Op != OP_LOADREGISTER && GetOpHeader(WrapNode(OldB))->Op != OP_LOADREGISTER) {
+        return EmitAESRoundIR(*this, Kind, OldA, EffectiveKey, OldB);
+      }
+    }
   }
 
   if (IsVectorKnownZero(State) && (EffectiveKey == Invalid() || State != EffectiveKey)) {
@@ -1829,16 +2348,21 @@ void OpDispatchBuilder::VAESEncOp(OpcodeArgs) {
   Ref Result {};
   if (Is256Bit) {
     const bool ZeroKey = IsVectorKnownZero(Key);
-    Ref ZeroVec = LoadZeroVector(DstSize);
-    // TODO: Handle as one operation once vixl supports it.
-    auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
-    auto UpperKey = ZeroKey ? Invalid() : _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
+    if (IsVectorKnownZero(State)) {
+      Ref Substituted = _VectorImm(DstSize, OpSize::i8Bit, 0x63);
+      Result = ZeroKey ? Substituted : _VXor(DstSize, Substituted, Key);
+    } else {
+      Ref ZeroVec = LoadZeroVector(DstSize);
+      // TODO: Handle as one operation once vixl supports it.
+      auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
+      auto UpperKey = ZeroKey ? Invalid() : _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
 
-    // Emit Upper before Lower so ZeroVec is dead at Lower and RA can coalesce Lower into ZeroVec.
-    auto Upper = _VAESEnc(OpSize::i128Bit, UpperState, UpperKey, ZeroVec);
-    auto Lower = _VAESEnc(OpSize::i128Bit, State, ZeroKey ? Invalid() : Key, ZeroVec);
+      // Emit Upper before Lower so ZeroVec is dead at Lower and RA can coalesce Lower into ZeroVec.
+      auto Upper = _VAESEnc(OpSize::i128Bit, UpperState, UpperKey, ZeroVec);
+      auto Lower = _VAESEnc(OpSize::i128Bit, State, ZeroKey ? Invalid() : Key, ZeroVec);
 
-    Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
+      Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
+    }
   } else {
     const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
                           static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
@@ -1876,15 +2400,20 @@ void OpDispatchBuilder::VAESEncLastOp(OpcodeArgs) {
   Ref Result {};
   if (Is256Bit) {
     const bool ZeroKey = IsVectorKnownZero(Key);
-    Ref ZeroVec = LoadZeroVector(DstSize);
-    // TODO: Handle as one operation once vixl supports it.
-    auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
-    auto UpperKey = ZeroKey ? Invalid() : _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
+    if (IsVectorKnownZero(State)) {
+      Ref Substituted = _VectorImm(DstSize, OpSize::i8Bit, 0x63);
+      Result = ZeroKey ? Substituted : _VXor(DstSize, Substituted, Key);
+    } else {
+      Ref ZeroVec = LoadZeroVector(DstSize);
+      // TODO: Handle as one operation once vixl supports it.
+      auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
+      auto UpperKey = ZeroKey ? Invalid() : _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
 
-    auto Upper = _VAESEncLast(OpSize::i128Bit, UpperState, UpperKey, ZeroVec);
-    auto Lower = _VAESEncLast(OpSize::i128Bit, State, ZeroKey ? Invalid() : Key, ZeroVec);
+      auto Upper = _VAESEncLast(OpSize::i128Bit, UpperState, UpperKey, ZeroVec);
+      auto Lower = _VAESEncLast(OpSize::i128Bit, State, ZeroKey ? Invalid() : Key, ZeroVec);
 
-    Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
+      Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
+    }
   } else {
     const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
                           static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
@@ -1922,15 +2451,20 @@ void OpDispatchBuilder::VAESDecOp(OpcodeArgs) {
   Ref Result {};
   if (Is256Bit) {
     const bool ZeroKey = IsVectorKnownZero(Key);
-    Ref ZeroVec = LoadZeroVector(DstSize);
-    // TODO: Handle as one operation once vixl supports it.
-    auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
-    auto UpperKey = ZeroKey ? Invalid() : _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
+    if (IsVectorKnownZero(State)) {
+      Ref Substituted = _VectorImm(DstSize, OpSize::i8Bit, 0x52);
+      Result = ZeroKey ? Substituted : _VXor(DstSize, Substituted, Key);
+    } else {
+      Ref ZeroVec = LoadZeroVector(DstSize);
+      // TODO: Handle as one operation once vixl supports it.
+      auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
+      auto UpperKey = ZeroKey ? Invalid() : _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
 
-    auto Upper = _VAESDec(OpSize::i128Bit, UpperState, UpperKey, ZeroVec);
-    auto Lower = _VAESDec(OpSize::i128Bit, State, ZeroKey ? Invalid() : Key, ZeroVec);
+      auto Upper = _VAESDec(OpSize::i128Bit, UpperState, UpperKey, ZeroVec);
+      auto Lower = _VAESDec(OpSize::i128Bit, State, ZeroKey ? Invalid() : Key, ZeroVec);
 
-    Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
+      Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
+    }
   } else {
     const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
                           static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
@@ -1968,15 +2502,20 @@ void OpDispatchBuilder::VAESDecLastOp(OpcodeArgs) {
   Ref Result {};
   if (Is256Bit) {
     const bool ZeroKey = IsVectorKnownZero(Key);
-    Ref ZeroVec = LoadZeroVector(DstSize);
-    // TODO: Handle as one operation once vixl supports it.
-    auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
-    auto UpperKey = ZeroKey ? Invalid() : _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
+    if (IsVectorKnownZero(State)) {
+      Ref Substituted = _VectorImm(DstSize, OpSize::i8Bit, 0x52);
+      Result = ZeroKey ? Substituted : _VXor(DstSize, Substituted, Key);
+    } else {
+      Ref ZeroVec = LoadZeroVector(DstSize);
+      // TODO: Handle as one operation once vixl supports it.
+      auto UpperState = _VDupElement(DstSize, OpSize::i128Bit, State, 1);
+      auto UpperKey = ZeroKey ? Invalid() : _VDupElement(DstSize, OpSize::i128Bit, Key, 1);
 
-    auto Upper = _VAESDecLast(OpSize::i128Bit, UpperState, UpperKey, ZeroVec);
-    auto Lower = _VAESDecLast(OpSize::i128Bit, State, ZeroKey ? Invalid() : Key, ZeroVec);
+      auto Upper = _VAESDecLast(OpSize::i128Bit, UpperState, UpperKey, ZeroVec);
+      auto Lower = _VAESDecLast(OpSize::i128Bit, State, ZeroKey ? Invalid() : Key, ZeroVec);
 
-    Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
+      Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Lower, Upper);
+    }
   } else {
     const int DestXMM = (Op->Dest.IsGPR() && Op->Dest.Data.GPR.GPR >= X86State::REG_XMM_0 && Op->Dest.Data.GPR.GPR <= X86State::REG_XMM_15) ?
                           static_cast<int>(Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0) :
@@ -1999,6 +2538,11 @@ Ref OpDispatchBuilder::AESKeyGenAssistImpl(OpcodeArgs) {
     Ref SubWord = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0x63);
     if (!RCON) {
       return SubWord;
+    }
+    if (RCON == 0xFF) {
+      // Single 64-bit AdvSIMD immediate replicates 0x000000FF00000000 across both lanes.
+      Ref RoundConstant = _VectorImm(OpSize::i128Bit, OpSize::i64Bit, 0xFF, 32);
+      return _VXor(OpSize::i128Bit, SubWord, RoundConstant);
     }
     Ref RoundConstant = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, RCON);
     return _VXor(OpSize::i128Bit, SubWord, _VShlI(OpSize::i128Bit, OpSize::i64Bit, RoundConstant, 32));
@@ -2025,12 +2569,19 @@ void OpDispatchBuilder::AESKeyGenAssist(OpcodeArgs, bool IsAVX) {
 
 Ref OpDispatchBuilder::EmitPCLMUL128(Ref Src1, Ref Src2, uint8_t Selector, int32_t Src1Index, int32_t Src2Index) {
   Selector &= 0b1'0001;
-  auto IsZeroLane = [this](Ref Src, int32_t Index, bool High) {
+  auto IsZeroArg = [this](OrderedNodeWrapper W) {
+    return IsVectorKnownZero(UnwrapNode(W));
+  };
+  auto IsZeroLane = [this, &IsZeroArg](Ref Src, int32_t Index, bool High) {
     if (IsVectorKnownZero(Src)) {
       return true;
     }
-    const Ref Def = High && Index >= FPR0Index && Index <= FPR15Index ? RegCache.LastDef[Index] : nullptr;
-    return Def && ClearsHighQword(GetOpHeader(WrapNode(Def)));
+    const Ref Def = (Index >= FPR0Index && Index <= FPR15Index) ? RegCache.LastDef[Index] : Src;
+    if (!Def) {
+      return false;
+    }
+    const auto* Hdr = GetOpHeader(WrapNode(Def));
+    return High ? ClearsHighQword(Hdr, IsZeroArg) : ClearsLowQword(Hdr, IsZeroArg);
   };
   if (IsZeroLane(Src1, Src1Index, Selector & 1) || IsZeroLane(Src2, Src2Index, Selector & 0x10)) {
     return LoadZeroVector(OpSize::i128Bit);
@@ -2051,6 +2602,10 @@ Ref OpDispatchBuilder::EmitPCLMUL128(Ref Src1, Ref Src2, uint8_t Selector, int32
       case OP_VDUPFROMGPR: return Hdr->ElementSize >= OpSize::i8Bit && Hdr->ElementSize <= OpSize::i64Bit;
       case OP_VZIP:
       case OP_VZIP2: return Hdr->ElementSize == OpSize::i64Bit && Hdr->Args[0] == Hdr->Args[1];
+      case OP_VINSELEMENT: {
+        const auto* InsOp = Hdr->C<IR::IROp_VInsElement>();
+        return Hdr->ElementSize == OpSize::i64Bit && InsOp->SrcVector == InsOp->DestVector && InsOp->DestIdx != InsOp->SrcIdx;
+      }
       case OP_VECTORIMM: return true;
       default: return false;
       }
@@ -2072,37 +2627,79 @@ Ref OpDispatchBuilder::EmitPCLMUL128(Ref Src1, Ref Src2, uint8_t Selector, int32
       }
     }
 
-    auto TryUnwrapSwap64 = [this](Ref Node, int32_t CacheIndex) -> Ref {
+    // Find a source vector whose OPPOSITE 64-bit lane holds the desired lane of `Node`:
+    //   WantHighLane == true  -> returns Alt such that Alt[0] == Def[1] (turns 0x01/0x10 into PMULL 0x00)
+    //   WantHighLane == false -> returns Alt such that Alt[1] == Def[0] (turns 0x01/0x10 into PMULL2 0x11)
+    auto TryGetOppositeLaneSource = [this](Ref Node, int32_t CacheIndex, bool WantHighLane) -> Ref {
       Ref Def = (CacheIndex >= FPR0Index && CacheIndex <= FPR15Index) ? RegCache.LastDef[CacheIndex] : Node;
       if (!Def) {
         return nullptr;
       }
       const auto* Hdr = GetOpHeader(WrapNode(Def));
-      if (Hdr->Op == OP_VEXTR && Hdr->Size == OpSize::i128Bit) {
+      if (Hdr->Size != OpSize::i128Bit) {
+        return nullptr;
+      }
+
+      OrderedNodeWrapper Candidate {};
+      if (Hdr->Op == OP_VEXTR) {
         const auto* ExtrOp = Hdr->C<IR::IROp_VExtr>();
-        if (ExtrOp->VectorLower == ExtrOp->VectorUpper && ExtrOp->Index * IR::OpSizeToSize(Hdr->ElementSize) == 8) {
-          Ref Inner = UnwrapNode(ExtrOp->VectorLower);
-          const auto* InnerHdr = GetOpHeader(WrapNode(Inner));
-          if (InnerHdr->Op != OP_LOADREGISTER) {
-            return Inner;
+        const uint32_t ShiftBytes = ExtrOp->Index * IR::OpSizeToSize(Hdr->ElementSize);
+        if (WantHighLane) {
+          if (ShiftBytes == 8) {
+            Candidate = ExtrOp->VectorLower;
           }
-          if (CacheIndex >= FPR0Index && CacheIndex <= FPR15Index && InnerHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
-            const uint32_t OrigXMM = InnerHdr->C<IR::IROp_LoadRegister>()->Reg;
-            if (OrigXMM < 16 &&
-                (!RegCache.LastDef[FPR0Index + OrigXMM] || RegCache.LastDefIndex[FPR0Index + OrigXMM] < RegCache.LastDefIndex[CacheIndex])) {
-              return LoadXMMRegister(OrigXMM);
-            }
+        } else {
+          if (ShiftBytes == 8) {
+            Candidate = ExtrOp->VectorUpper;
+          } else if (ShiftBytes == 24) {
+            Candidate = ExtrOp->VectorLower;
           }
+        }
+      } else if (WantHighLane && Hdr->Op == OP_VZIP && Hdr->ElementSize == OpSize::i64Bit) {
+        Candidate = Hdr->C<IR::IROp_VZip>()->VectorUpper;
+      } else if (!WantHighLane && Hdr->Op == OP_VZIP2 && Hdr->ElementSize == OpSize::i64Bit) {
+        Candidate = Hdr->C<IR::IROp_VZip2>()->VectorLower;
+      } else if (Hdr->Op == OP_VINSELEMENT && Hdr->ElementSize == OpSize::i64Bit) {
+        const auto* InsOp = Hdr->C<IR::IROp_VInsElement>();
+        if ((WantHighLane && InsOp->DestIdx == 1 && InsOp->SrcIdx == 0) || (!WantHighLane && InsOp->DestIdx == 0 && InsOp->SrcIdx == 1)) {
+          Candidate = InsOp->SrcVector;
+        }
+      } else if (!WantHighLane && Hdr->Op == OP_VTBL1) {
+        const auto* TblOp = Hdr->C<IR::IROp_VTBL1>();
+        const auto* IdxHdr = GetOpHeader(TblOp->VectorIndices);
+        if (IdxHdr->Op == OP_LOADNAMEDVECTORINDEXEDCONSTANT) {
+          const auto* ConstOp = IdxHdr->C<IR::IROp_LoadNamedVectorIndexedConstant>();
+          if (ConstOp->Constant == FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD && (ConstOp->Index % 16U) == 0 &&
+              ((ConstOp->Index / 16U) & 0x0FU) == 0x0EU) {
+            Candidate = TblOp->VectorTable;
+          }
+        }
+      }
+
+      if (Candidate.IsInvalid()) {
+        return nullptr;
+      }
+      Ref Inner = UnwrapNode(Candidate);
+      const auto* InnerHdr = GetOpHeader(WrapNode(Inner));
+      if (InnerHdr->Op != OP_LOADREGISTER) {
+        return Inner;
+      }
+      if (CacheIndex >= FPR0Index && CacheIndex <= FPR15Index && InnerHdr->C<IR::IROp_LoadRegister>()->Class == RegClass::FPR) {
+        const uint32_t OrigXMM = InnerHdr->C<IR::IROp_LoadRegister>()->Reg;
+        if (OrigXMM < 16 &&
+            (!RegCache.LastDef[FPR0Index + OrigXMM] || RegCache.LastDefIndex[FPR0Index + OrigXMM] < RegCache.LastDefIndex[CacheIndex])) {
+          return LoadXMMRegister(OrigXMM);
         }
       }
       return nullptr;
     };
 
-    if (Ref Unswapped2 = TryUnwrapSwap64(Src2, Src2Index)) {
-      return _PCLMUL(OpSize::i128Bit, Src1, Unswapped2, Selector == 0b00000001 ? 0b00010001 : 0b00000000);
+    const bool Src1High = Selector == 0b00000001;
+    if (Ref Alt2 = TryGetOppositeLaneSource(Src2, Src2Index, !Src1High)) {
+      return _PCLMUL(OpSize::i128Bit, Src1, Alt2, Src1High ? 0b00010001 : 0b00000000);
     }
-    if (Ref Unswapped1 = TryUnwrapSwap64(Src1, Src1Index)) {
-      return _PCLMUL(OpSize::i128Bit, Unswapped1, Src2, Selector == 0b00000001 ? 0b00000000 : 0b00010001);
+    if (Ref Alt1 = TryGetOppositeLaneSource(Src1, Src1Index, Src1High)) {
+      return _PCLMUL(OpSize::i128Bit, Alt1, Src2, Src1High ? 0b00000000 : 0b00010001);
     }
 
     // Lower 0x01/0x10 via a cached, LICM-hoistable 64-bit half swap (EXT #8) plus PMULL/PMULL2.
@@ -2158,7 +2755,41 @@ void OpDispatchBuilder::VPCLMULQDQOp(OpcodeArgs) {
   } else if (IsVectorKnownZero(Src1) || IsVectorKnownZero(Src2)) {
     Res = LoadZeroVector(DstSize);
   } else {
-    Res = _PCLMUL(DstSize, Src1, Src2, Selector & 0b1'0001);
+    uint8_t MaskedSel = Selector & 0b1'0001;
+    if (MaskedSel == 0b00000001 || MaskedSel == 0b00010000) {
+      auto Are64BitLanesEqual256 = [this](Ref Node, int32_t CacheIndex) -> bool {
+        Ref Def = (CacheIndex >= FPR0Index && CacheIndex <= FPR15Index) ? RegCache.LastDef[CacheIndex] : Node;
+        if (!Def) {
+          return false;
+        }
+        const auto* Hdr = GetOpHeader(WrapNode(Def));
+        if (Hdr->Size != OpSize::i256Bit) {
+          return false;
+        }
+        switch (Hdr->Op) {
+        case OP_VDUPELEMENT:
+        case OP_VDUPFROMGPR: return Hdr->ElementSize >= OpSize::i8Bit && Hdr->ElementSize <= OpSize::i64Bit;
+        case OP_VECTORIMM: return true;
+        default: return false;
+        }
+      };
+      const int32_t Src1Idx = VectorOperandIndex(Op->Src[0]);
+      const int32_t Src2Idx = VectorOperandIndex(Op->Src[1]);
+      if (MaskedSel == 0b00000001) {
+        if (Are64BitLanesEqual256(Src1, Src1Idx)) {
+          MaskedSel = 0b00000000;
+        } else if (Are64BitLanesEqual256(Src2, Src2Idx)) {
+          MaskedSel = 0b00010001;
+        }
+      } else {
+        if (Are64BitLanesEqual256(Src2, Src2Idx)) {
+          MaskedSel = 0b00000000;
+        } else if (Are64BitLanesEqual256(Src1, Src1Idx)) {
+          MaskedSel = 0b00010001;
+        }
+      }
+    }
+    Res = _PCLMUL(DstSize, Src1, Src2, MaskedSel);
   }
   StoreResultFPR(Op, Res);
 }
