@@ -65,16 +65,14 @@
       ]
     },
     "vtestpd ymm0, ymm1": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 12,
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
-        "and v4.16b, v17.16b, v16.16b",
-        "bic v5.16b, v17.16b, v16.16b",
-        "and v6.16b, v3.16b, v2.16b",
-        "orr v4.16b, v4.16b, v6.16b",
+        "uzp2 v2.4s, v16.4s, v2.4s",
+        "uzp2 v3.4s, v17.4s, v3.4s",
+        "and v4.16b, v3.16b, v2.16b",
         "bic v2.16b, v3.16b, v2.16b",
-        "orr v2.16b, v5.16b, v2.16b",
-        "uzp2 v2.4s, v4.4s, v2.4s",
+        "umaxp v2.4s, v4.4s, v2.4s",
         "umaxp v2.4s, v2.4s, v2.4s",
         "mov x20, v2.d[0]",
         "tst x20, #0x80000000",
@@ -117,12 +115,11 @@
       ]
     },
     "vtestpd ymm0, ymm0": {
-      "ExpectedInstructionCount": 8,
+      "ExpectedInstructionCount": 7,
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
-        "orr v2.16b, v16.16b, v2.16b",
-        "uzp2 v2.4s, v2.4s, v2.4s",
-        "umaxp v2.2s, v2.2s, v2.2s",
+        "uzp2 v2.4s, v16.4s, v2.4s",
+        "umaxv s2, v2.4s",
         "mov w20, v2.s[0]",
         "tst x20, #0x80000000",
         "mov w26, #0x1",
@@ -180,17 +177,15 @@
       ]
     },
     "vtestpd ymm0, [rax]": {
-      "ExpectedInstructionCount": 15,
+      "ExpectedInstructionCount": 13,
       "ExpectedArm64ASM": [
         "ldr q2, [x28, #192]",
         "ldp q3, q4, [x4]",
-        "and v5.16b, v3.16b, v16.16b",
-        "bic v3.16b, v3.16b, v16.16b",
-        "and v6.16b, v4.16b, v2.16b",
-        "orr v5.16b, v5.16b, v6.16b",
-        "bic v2.16b, v4.16b, v2.16b",
-        "orr v2.16b, v3.16b, v2.16b",
-        "uzp2 v2.4s, v5.4s, v2.4s",
+        "uzp2 v2.4s, v16.4s, v2.4s",
+        "uzp2 v3.4s, v3.4s, v4.4s",
+        "and v4.16b, v3.16b, v2.16b",
+        "bic v2.16b, v3.16b, v2.16b",
+        "umaxp v2.4s, v4.4s, v2.4s",
         "umaxp v2.4s, v2.4s, v2.4s",
         "mov x20, v2.d[0]",
         "tst x20, #0x80000000",
@@ -462,7 +457,7 @@
     },
     "vtestpd ymm0, ymm1; jz (dead CF)": {
       "x86InstructionCount": 7,
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "x86Insts": [
         "vtestpd ymm0, ymm1",
         "jz .zero",
@@ -475,11 +470,10 @@
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
-        "and v4.16b, v17.16b, v16.16b",
+        "uzp2 v2.4s, v16.4s, v2.4s",
+        "uzp2 v3.4s, v17.4s, v3.4s",
         "and v2.16b, v3.16b, v2.16b",
-        "orr v2.16b, v4.16b, v2.16b",
-        "uzp2 v2.4s, v2.4s, v2.4s",
-        "umaxp v2.2s, v2.2s, v2.2s",
+        "umaxv s2, v2.4s",
         "mov w20, v2.s[0]",
         "tbz w20, #31, #+0x24",
         "negs w26, wzr",
@@ -489,7 +483,7 @@
     },
     "vtestpd ymm0, ymm1; jc (dead ZF)": {
       "x86InstructionCount": 7,
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "x86Insts": [
         "vtestpd ymm0, ymm1",
         "jc .carry",
@@ -502,11 +496,10 @@
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
-        "bic v4.16b, v17.16b, v16.16b",
+        "uzp2 v2.4s, v16.4s, v2.4s",
+        "uzp2 v3.4s, v17.4s, v3.4s",
         "bic v2.16b, v3.16b, v2.16b",
-        "orr v2.16b, v4.16b, v2.16b",
-        "uzp2 v2.4s, v2.4s, v2.4s",
-        "umaxp v2.2s, v2.2s, v2.2s",
+        "umaxv s2, v2.4s",
         "mov w20, v2.s[0]",
         "tbz w20, #31, #+0x24",
         "negs w26, wzr",

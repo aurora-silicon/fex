@@ -1027,7 +1027,7 @@ TEST_CASE("AdvSIMDVPermVTest - Dead-flag vector test branches and setcc executio
           CHECK(CountInRange(Env.Capture.Lines, 0, Br, "rmif ") == 0);
         }
 
-        // vtestpd ymm0, ymm1; jc -> strips and, emits bic v + uzp2 + umaxp + tbz
+        // vtestpd ymm0, ymm1; jc -> strips and, emits uzp2 + single bic v + umaxv + tbz
         {
           fextl::vector<uint8_t> Code;
           AppendVTestPDReg(Code, true, 0, 1);
@@ -1035,7 +1035,7 @@ TEST_CASE("AdvSIMDVPermVTest - Dead-flag vector test branches and setcc executio
           Env.CompileOnly(Code);
           const size_t Br = FindFirstBranch(Env.Capture.Lines, "tbz ");
           CHECK(CountInRange(Env.Capture.Lines, 0, Br, "and v") == 0);
-          CHECK(CountInRange(Env.Capture.Lines, 0, Br, "bic v") == 2);
+          CHECK(CountInRange(Env.Capture.Lines, 0, Br, "bic v") == 1);
           CHECK(CountInRange(Env.Capture.Lines, 0, Br, "rmif ") == 0);
         }
       }
