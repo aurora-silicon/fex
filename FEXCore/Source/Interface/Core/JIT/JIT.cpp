@@ -89,36 +89,456 @@ static void PrintVectorValue(uint64_t Value, uint64_t ValueUpper) {
 
 namespace FEXCore::CPU {
 
+static bool FallbackHandlerIgnoresFuncReg(Core::FallbackHandlerIndex Index) {
+  switch (Index) {
+  // Inline ARM64 converters in Dispatcher::GenerateABICall (pure register ops, never read TMP4).
+  case Core::OPINDEX_F80CVTTO_4:
+  case Core::OPINDEX_F80CVTTO_8:
+  case Core::OPINDEX_F80CVTTOINT_2:
+  case Core::OPINDEX_F80CVTTOINT_4:
+  // Fast ARM64 handlers emitted unconditionally by Dispatcher::EmitF80Handlers();
+  // each overwrites TMP4 on its fast path and reloads Func inside EmitF80Fallback.
+  case Core::OPINDEX_F80ADD:
+  case Core::OPINDEX_F80SUB:
+  case Core::OPINDEX_F80MUL:
+  case Core::OPINDEX_F80DIV:
+  case Core::OPINDEX_F80CMP:
+  case Core::OPINDEX_F80CVT_4:
+  case Core::OPINDEX_F80CVT_8:
+  case Core::OPINDEX_F80CVTINT_2:
+  case Core::OPINDEX_F80CVTINT_4:
+  case Core::OPINDEX_F80CVTINT_8:
+  case Core::OPINDEX_F80CVTINT_TRUNC2:
+  case Core::OPINDEX_F80CVTINT_TRUNC4:
+  case Core::OPINDEX_F80CVTINT_TRUNC8:
+  case Core::OPINDEX_F80ROUND:
+  case Core::OPINDEX_F80SQRT:
+  case Core::OPINDEX_F80SCALE:
+  case Core::OPINDEX_F80XTRACT_EXP:
+  case Core::OPINDEX_F80XTRACT_SIG:
+  case Core::OPINDEX_F80FPREM:
+  case Core::OPINDEX_F80FPREM1: return true;
+  default: return false;
+  }
+}
+
+static bool IsUnhandledFallbackOp(IR::IROps Op) {
+  switch (Op) {
+  // All F80 ops route to Op_Unhandled (none have direct JIT dispatch).
+  case IR::OP_F80CVTTO:
+  case IR::OP_F80CVT:
+  case IR::OP_F80CVTINT:
+  case IR::OP_F80CMP:
+  case IR::OP_F80CVTTOINT:
+  case IR::OP_F80ROUND:
+  case IR::OP_F80F2XM1:
+  case IR::OP_F80TAN:
+  case IR::OP_F80SQRT:
+  case IR::OP_F80SIN:
+  case IR::OP_F80COS:
+  case IR::OP_F80SINCOS:
+  case IR::OP_F80XTRACT_EXP:
+  case IR::OP_F80XTRACT_SIG:
+  case IR::OP_F80BCDSTORE:
+  case IR::OP_F80BCDLOAD:
+  case IR::OP_F80ADD:
+  case IR::OP_F80SUB:
+  case IR::OP_F80MUL:
+  case IR::OP_F80DIV:
+  case IR::OP_F80FYL2X:
+  case IR::OP_F80FYL2XP1:
+  case IR::OP_F80ATAN:
+  case IR::OP_F80FPREM1:
+  case IR::OP_F80FPREM:
+  case IR::OP_F80SCALE:
+  // Only F64SINCOS among F64 fallback ops lacks direct JIT dispatch.
+  case IR::OP_F64SINCOS:
+  // SSE4.2 fallbacks.
+  case IR::OP_VPCMPESTRX:
+  case IR::OP_VPCMPISTRX: return true;
+  default: return false;
+  }
+}
+
+static bool IsZeroInsnMetadataOp(IR::IROps Op) {
+  return Op == IR::OP_GUESTOPCODE || Op == IR::OP_INLINECONSTANT || Op == IR::OP_INLINEENTRYPOINTOFFSET || Op == IR::OP_INVALIDATEFLAGS;
+}
+
+bool Arm64JITCore::IsPhysRegLiveAfter(const IR::IROp_Header* CurOp, IR::Ref Node, IR::PhysicalRegister TargetReg) const {
+  if (!IR->PostRA() || TargetReg.IsInvalid()) {
+    return true;
+  }
+
+  const auto TargetClass = TargetReg.AsRegClass();
+  if (TargetClass != IR::RegClass::GPR && TargetClass != IR::RegClass::FPR) {
+    return true;
+  }
+
+  const auto MatchesTarget = [TargetReg](IR::OrderedNodeWrapper Arg) {
+    return Arg.IsImmediate() && IR::PhysicalRegister(Arg) == TargetReg;
+  };
+
+  // If the current op itself writes TargetReg on completion, any prior value in TargetReg is dead.
+  if (IR::GetHasDest(CurOp->Op) && IR::PhysicalRegister(Node) == TargetReg) {
+    return false;
+  }
+  if (CurOp->Op == IR::OP_F80SINCOS) {
+    const auto* Op = CurOp->C<IR::IROp_F80SINCOS>();
+    if (MatchesTarget(Op->OutSin) || MatchesTarget(Op->OutCos)) {
+      return false;
+    }
+  } else if (CurOp->Op == IR::OP_F64SINCOS) {
+    const auto* Op = CurOp->C<IR::IROp_F64SINCOS>();
+    if (MatchesTarget(Op->OutSin) || MatchesTarget(Op->OutCos)) {
+      return false;
+    }
+  }
+
+  auto It = IR->at(IR->WrapNode(Node));
+  const auto End = IR->end();
+  if (It != End) {
+    ++It;
+  }
+
+  for (; It != End; ++It) {
+    auto [AfterNode, AfterOp] = It();
+    const auto OpCode = AfterOp->Op;
+    if (OpCode == IR::OP_ENDBLOCK) {
+      return false;
+    }
+    if (IsZeroInsnMetadataOp(OpCode)) {
+      continue;
+    }
+
+    switch (OpCode) {
+    case IR::OP_LOADCONTEXTPAIR: {
+      const auto* Op = AfterOp->C<IR::IROp_LoadContextPair>();
+      if (MatchesTarget(Op->OutValue1) || MatchesTarget(Op->OutValue2)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_FILLREGISTERPAIR: {
+      const auto* Op = AfterOp->C<IR::IROp_FillRegisterPair>();
+      if (MatchesTarget(Op->OutValue1) || MatchesTarget(Op->OutValue2)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_LOADMEMPAIR: {
+      const auto* Op = AfterOp->C<IR::IROp_LoadMemPair>();
+      if (MatchesTarget(Op->Addr)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutValue1) || MatchesTarget(Op->OutValue2)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_VLOADVECTORMASKEDPAIR: {
+      const auto* Op = AfterOp->C<IR::IROp_VLoadVectorMaskedPair>();
+      if (MatchesTarget(Op->Mask1) || MatchesTarget(Op->Mask2) || MatchesTarget(Op->Addr)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutValue1) || MatchesTarget(Op->OutValue2)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_VLOADVECTORGATHERMASKEDPAIR: {
+      const auto* Op = AfterOp->C<IR::IROp_VLoadVectorGatherMaskedPair>();
+      if (MatchesTarget(Op->Incoming1) || MatchesTarget(Op->Incoming2) || MatchesTarget(Op->Mask1) || MatchesTarget(Op->Mask2) ||
+          MatchesTarget(Op->AddrBase) || MatchesTarget(Op->VectorIndexLow) || MatchesTarget(Op->VectorIndexHigh)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutValue1) || MatchesTarget(Op->OutValue2)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_F80SINCOS: {
+      const auto* Op = AfterOp->C<IR::IROp_F80SINCOS>();
+      if (MatchesTarget(Op->X80Src)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutSin) || MatchesTarget(Op->OutCos)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_F64SINCOS: {
+      const auto* Op = AfterOp->C<IR::IROp_F64SINCOS>();
+      if (MatchesTarget(Op->Src)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutSin) || MatchesTarget(Op->OutCos)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_XGETBV: {
+      const auto* Op = AfterOp->C<IR::IROp_XGetBV>();
+      if (MatchesTarget(Op->Function)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutEAX) || MatchesTarget(Op->OutEDX)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_POP: {
+      const auto* Op = AfterOp->C<IR::IROp_Pop>();
+      if (MatchesTarget(Op->InoutAddr)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutValue)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_POPTWO: {
+      const auto* Op = AfterOp->C<IR::IROp_PopTwo>();
+      if (MatchesTarget(Op->InoutAddr)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutValue1) || MatchesTarget(Op->OutValue2)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_CASPAIR: {
+      const auto* Op = AfterOp->C<IR::IROp_CASPair>();
+      if (MatchesTarget(Op->ExpectedLo) || MatchesTarget(Op->ExpectedHi) || MatchesTarget(Op->DesiredLo) || MatchesTarget(Op->DesiredHi) ||
+          MatchesTarget(Op->Addr)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutLo) || MatchesTarget(Op->OutHi)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_DIV: {
+      const auto* Op = AfterOp->C<IR::IROp_Div>();
+      if (MatchesTarget(Op->Lower) || MatchesTarget(Op->Upper) || MatchesTarget(Op->Divisor)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutQuotient) || MatchesTarget(Op->OutRemainder)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_UDIV: {
+      const auto* Op = AfterOp->C<IR::IROp_UDiv>();
+      if (MatchesTarget(Op->Lower) || MatchesTarget(Op->Upper) || MatchesTarget(Op->Divisor)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutQuotient) || MatchesTarget(Op->OutRemainder)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_VSTRINGEQUALANY: {
+      const auto* Op = AfterOp->C<IR::IROp_VStringEqualAny>();
+      if (MatchesTarget(Op->Src1) || MatchesTarget(Op->Src2) || MatchesTarget(Op->Inv1)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutMatches) || MatchesTarget(Op->OutTemp)) {
+        return false;
+      }
+      continue;
+    }
+    case IR::OP_VSTRINGRANGES: {
+      const auto* Op = AfterOp->C<IR::IROp_VStringRanges>();
+      if (MatchesTarget(Op->Src1) || MatchesTarget(Op->Src2) || MatchesTarget(Op->Inv1)) {
+        return true;
+      }
+      if (MatchesTarget(Op->OutMatches) || MatchesTarget(Op->OutTemp)) {
+        return false;
+      }
+      continue;
+    }
+    default: break;
+    }
+
+    const int NumArgs = IR::GetRAArgs(OpCode);
+    for (int s = 0; s < NumArgs; ++s) {
+      if (MatchesTarget(AfterOp->Args[s])) {
+        return true;
+      }
+    }
+
+    if (IR::GetHasDest(OpCode) && IR::PhysicalRegister(AfterNode) == TargetReg) {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+static bool GetFallbackVTMP1Input(FallbackABI ABI, Arm64JITCore::FallbackVTMP1Kind& OutKind, bool& OutBinary) {
+  switch (ABI) {
+  case FABI_F80_I16_F32_PTR:
+    OutKind = Arm64JITCore::FallbackVTMP1Kind::F32;
+    OutBinary = false;
+    return true;
+  case FABI_F80_I16_F64_PTR:
+  case FABI_F64_F64_PTR:
+  case FABI_F64x2_F64_PTR:
+    OutKind = Arm64JITCore::FallbackVTMP1Kind::F64;
+    OutBinary = false;
+    return true;
+  case FABI_F64_F64_F64_PTR:
+    OutKind = Arm64JITCore::FallbackVTMP1Kind::F64;
+    OutBinary = true;
+    return true;
+  case FABI_F32_I16_F80_PTR:
+  case FABI_F64_I16_F80_PTR:
+  case FABI_I16_I16_F80_PTR:
+  case FABI_I32_I16_F80_PTR:
+  case FABI_I64_I16_F80_PTR:
+  case FABI_F80_I16_F80_PTR:
+  case FABI_F80x2_I16_F80_PTR:
+    OutKind = Arm64JITCore::FallbackVTMP1Kind::F80;
+    OutBinary = false;
+    return true;
+  case FABI_I64_I16_F80_F80_PTR:
+  case FABI_F80_I16_F80_F80_PTR:
+    OutKind = Arm64JITCore::FallbackVTMP1Kind::F80;
+    OutBinary = true;
+    return true;
+  default: return false;
+  }
+}
+
+bool Arm64JITCore::CanDeferFallbackVTMP1(IR::Ref Node, IR::PhysicalRegister DstReg, FallbackVTMP1Kind Kind) const {
+  if (!IR->PostRA() || DstReg.AsRegClass() != IR::RegClass::FPR) {
+    return false;
+  }
+
+  auto It = IR->at(IR->WrapNode(Node));
+  const auto End = IR->end();
+  if (It != End) {
+    ++It;
+  }
+
+  for (; It != End; ++It) {
+    auto [NextNode, NextOp] = It();
+    if (IsZeroInsnMetadataOp(NextOp->Op)) {
+      continue;
+    }
+    if (!IsUnhandledFallbackOp(NextOp->Op)) {
+      return false;
+    }
+
+    FallbackInfo NextInfo;
+    if (!InterpreterOps::GetFallbackHandler(NextOp, &NextInfo)) {
+      return false;
+    }
+
+    FallbackVTMP1Kind NextKind = FallbackVTMP1Kind::None;
+    bool NextBinary = false;
+    if (!GetFallbackVTMP1Input(NextInfo.ABI, NextKind, NextBinary) || NextKind != Kind) {
+      return false;
+    }
+
+    const bool ReadsSrc1 = NextOp->Args[0].IsImmediate() && IR::PhysicalRegister(NextOp->Args[0]) == DstReg;
+    const bool ReadsSrc2 = NextBinary && NextOp->Args[1].IsImmediate() && IR::PhysicalRegister(NextOp->Args[1]) == DstReg;
+    if (!ReadsSrc1 && !ReadsSrc2) {
+      return false;
+    }
+
+    return !IsPhysRegLiveAfter(NextOp, NextNode, DstReg);
+  }
+
+  return false;
+}
+
 void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
+  const FallbackVTMP1State IncomingVTMP1 = FallbackVTMP1;
+  FallbackVTMP1 = {};
+
   FallbackInfo Info;
   if (!InterpreterOps::GetFallbackHandler(IROp, &Info)) {
+    LOGMAN_THROW_A_FMT(!IncomingVTMP1.Deferred, "Deferred FallbackVTMP1 was not consumed");
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
     LOGMAN_MSG_A_FMT("Unhandled IR Op: {}", FEXCore::IR::GetName(IROp->Op));
 #endif
   } else {
+    auto EmitVTMPMove = [&](ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src, FallbackVTMP1Kind Kind) {
+      switch (Kind) {
+      case FallbackVTMP1Kind::F32: fmov(Dst.S(), Src.S()); break;
+      case FallbackVTMP1Kind::F64: fmov(Dst.D(), Src.D()); break;
+      case FallbackVTMP1Kind::F80: mov(Dst.Q(), Src.Q()); break;
+      case FallbackVTMP1Kind::None: break;
+      }
+    };
+
+    auto LoadUnaryVTMP1 = [&](IR::OrderedNodeWrapper Arg, FallbackVTMP1Kind Kind) {
+      const bool InVTMP1 = Arg.IsImmediate() && IncomingVTMP1.Kind == Kind && IncomingVTMP1.Reg == IR::PhysicalRegister(Arg);
+      if (InVTMP1) {
+        return;
+      }
+      LOGMAN_THROW_A_FMT(!IncomingVTMP1.Deferred, "Deferred FallbackVTMP1 was not consumed by unary op");
+      EmitVTMPMove(VTMP1, GetVReg(Arg), Kind);
+    };
+
+    auto LoadBinaryVTMP12 = [&](IR::OrderedNodeWrapper Arg0, IR::OrderedNodeWrapper Arg1, FallbackVTMP1Kind Kind) {
+      const bool Src1InVTMP1 = Arg0.IsImmediate() && IncomingVTMP1.Kind == Kind && IncomingVTMP1.Reg == IR::PhysicalRegister(Arg0);
+      const bool Src2InVTMP1 = Arg1.IsImmediate() && IncomingVTMP1.Kind == Kind && IncomingVTMP1.Reg == IR::PhysicalRegister(Arg1);
+      if (Src1InVTMP1 && Src2InVTMP1) {
+        EmitVTMPMove(VTMP2, VTMP1, Kind);
+      } else if (Src1InVTMP1) {
+        EmitVTMPMove(VTMP2, GetVReg(Arg1), Kind);
+      } else if (Src2InVTMP1 && IncomingVTMP1.Deferred) {
+        EmitVTMPMove(VTMP2, VTMP1, Kind);
+        EmitVTMPMove(VTMP1, GetVReg(Arg0), Kind);
+      } else {
+        LOGMAN_THROW_A_FMT(!IncomingVTMP1.Deferred, "Deferred FallbackVTMP1 was not consumed by binary op");
+        EmitVTMPMove(VTMP1, GetVReg(Arg0), Kind);
+        EmitVTMPMove(VTMP2, GetVReg(Arg1), Kind);
+      }
+    };
+
+    auto FinishVTMP1Result = [&](FallbackVTMP1Kind Kind) {
+      const IR::PhysicalRegister DstReg(Node);
+      if (CanDeferFallbackVTMP1(Node, DstReg, Kind)) {
+        FallbackVTMP1 = {DstReg, Kind, true};
+        return;
+      }
+      EmitVTMPMove(GetVReg(Node), VTMP1, Kind);
+      if (IR->PostRA()) {
+        FallbackVTMP1 = {DstReg, Kind, false};
+      }
+    };
+
     auto FillF80x2Result = [&](auto DstLo, auto DstHi) {
       mov(DstLo.Q(), VTMP1.Q());
       mov(DstHi.Q(), VTMP2.Q());
+      if (IR->PostRA() && IROp->Args[1].IsImmediate() && IROp->Args[2].IsImmediate() &&
+          IR::PhysicalRegister(IROp->Args[1]) != IR::PhysicalRegister(IROp->Args[2])) {
+        FallbackVTMP1 = {IR::PhysicalRegister(IROp->Args[1]), FallbackVTMP1Kind::F80, false};
+      }
     };
 
     auto FillF64x2Result = [&](auto DstLo, auto DstHi) {
       fmov(DstLo.D(), VTMP1.D());
       fmov(DstHi.D(), VTMP2.D());
+      if (IR->PostRA() && IROp->Args[1].IsImmediate() && IROp->Args[2].IsImmediate() &&
+          IR::PhysicalRegister(IROp->Args[1]) != IR::PhysicalRegister(IROp->Args[2])) {
+        FallbackVTMP1 = {IR::PhysicalRegister(IROp->Args[1]), FallbackVTMP1Kind::F64, false};
+      }
     };
 
     auto FillF80Result = [&]() {
-      const auto Dst = GetVReg(Node);
-      mov(Dst.Q(), VTMP1.Q());
+      FinishVTMP1Result(FallbackVTMP1Kind::F80);
     };
 
     auto FillF64Result = [&]() {
-      const auto Dst = GetVReg(Node);
-      fmov(Dst.D(), VTMP1.D());
+      FinishVTMP1Result(FallbackVTMP1Kind::F64);
     };
 
     auto FillF32Result = [&]() {
-      const auto Dst = GetVReg(Node);
-      fmov(Dst.S(), VTMP1.S());
+      FinishVTMP1Result(FallbackVTMP1Kind::F32);
     };
 
     auto FillI64Result = [&]() {
@@ -136,50 +556,70 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
       mov(Dst.W(), TMP1.W());
     };
 
+    const bool NeedSaveLR = IsPhysRegLiveAfter(IROp, Node, LRPhysReg);
+    const bool NeedLoadFunc = !FallbackHandlerIgnoresFuncReg(Info.HandlerIndex);
+    bool ClobbersAFP = true;
+
+    const auto SaveLR = [&]() {
+      if (NeedSaveLR) {
+        str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      }
+    };
+
+    const auto RestoreLR = [&]() {
+      if (NeedSaveLR) {
+        ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      }
+    };
+
+    const auto CallABIHandler = [&]() {
+      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
+      if (NeedLoadFunc) {
+        ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
+      }
+      blr(TMP1);
+    };
+
     switch (Info.ABI) {
     case FABI_F80_I16_F32_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
       // x30: return
       // vtmp1 (v0/v16): source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      // Inline ARM64 converter: pure bit ops, never calls SpillForABICall or touches FPCR/AFPActive.
+      ClobbersAFP = false;
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      fmov(VTMP1.S(), Src1.S());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F32);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF80Result();
     } break;
 
     case FABI_F80_I16_F64_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
       // x30: return
       // vtmp1 (v0/v16): source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      ClobbersAFP = false;
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      fmov(VTMP1.D(), Src1.D());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F64);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF80Result();
     } break;
 
     case FABI_F80_I16_I16_PTR:
     case FABI_F80_I16_I32_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
       // x30: return
       // tmp2 (x1/x11): source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      LOGMAN_THROW_A_FMT(!IncomingVTMP1.Deferred, "Deferred FallbackVTMP1 was not consumed");
+      ClobbersAFP = false;
+      SaveLR();
 
       const auto Src1 = GetReg(IROp->Args[0]);
 
@@ -190,47 +630,39 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
         mov(ARMEmitter::Size::i32Bit, TMP2, Src1);
       }
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF80Result();
     } break;
 
     case FABI_F32_I16_F80_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
+      // tmp4 (x4/x13): FallbackHandler (when non-fast ABI stub)
       // x30: return
       // vtmp1 (v0/v16): source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      mov(VTMP1.Q(), Src1.Q());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F80);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF32Result();
     } break;
 
     case FABI_F64_I16_F80_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
+      // tmp4 (x4/x13): FallbackHandler (when non-fast ABI stub)
       // x30: return
       // vtmp1 (v0/v16): source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      mov(VTMP1.Q(), Src1.Q());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F80);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF64Result();
     } break;
 
@@ -239,16 +671,13 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
       // tmp4 (x4/x13): FallbackHandler
       // x30: return
       // vtmp1 (v0/v16): vector source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      fmov(VTMP1.D(), Src1.D());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F64);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF64Result();
     } break;
     case FABI_F64x2_F64_PTR: {
@@ -260,19 +689,16 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
 #ifdef VIXL_SIMULATOR
       LOGMAN_THROW_A_FMT(CTX->Config.DisableVixlIndirectCalls, "Vector register pairs unsupported by simulator currently");
 #endif
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
       const auto DstLo = GetVReg(IROp->Args[1]);
       const auto DstHi = GetVReg(IROp->Args[2]);
 
-      fmov(VTMP1.D(), Src1.D());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F64);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF64x2Result(DstLo, DstHi);
     } break;
 
@@ -282,112 +708,89 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
       // x30: return
       // vtmp1 (v0/v16): vector source 1
       // vtmp2 (v1/v17): vector source 2
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      const auto Src2 = GetVReg(IROp->Args[1]);
+      LoadBinaryVTMP12(IROp->Args[0], IROp->Args[1], FallbackVTMP1Kind::F64);
 
-      fmov(VTMP1.D(), Src1.D());
-      fmov(VTMP2.D(), Src2.D());
+      CallABIHandler();
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
-
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF64Result();
     } break;
 
     case FABI_I16_I16_F80_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
+      // tmp4 (x4/x13): FallbackHandler (when non-fast ABI stub)
       // x30: return
       // vtmp1 (v0/v16): source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      mov(VTMP1.Q(), Src1.Q());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F80);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillI16Result();
     } break;
 
     case FABI_I32_I16_F80_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
+      // tmp4 (x4/x13): FallbackHandler (when non-fast ABI stub)
       // x30: return
       // vtmp1 (v0/v16): source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      mov(VTMP1.Q(), Src1.Q());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F80);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillI32Result();
     } break;
 
     case FABI_I64_I16_F80_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
+      // tmp4 (x4/x13): FallbackHandler (when non-fast ABI stub)
       // x30: return
       // vtmp1 (v0/v16): source
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      mov(VTMP1.Q(), Src1.Q());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F80);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillI64Result();
     } break;
 
     case FABI_I64_I16_F80_F80_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
+      // tmp4 (x4/x13): FallbackHandler (when non-fast ABI stub)
       // x30: return
       // vtmp1 (v0/v16): vector source 1
       // vtmp2 (v1/v17): vector source 2
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      const auto Src2 = GetVReg(IROp->Args[1]);
-      mov(VTMP1.Q(), Src1.Q());
-      mov(VTMP2.Q(), Src2.Q());
+      LoadBinaryVTMP12(IROp->Args[0], IROp->Args[1], FallbackVTMP1Kind::F80);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillI64Result();
     } break;
 
     case FABI_F80_I16_F80_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
+      // tmp4 (x4/x13): FallbackHandler (when non-fast ABI stub)
       // x30: return
       // vtmp1 (v0/v16): vector source 1
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      mov(VTMP1.Q(), Src1.Q());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F80);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF80Result();
     } break;
 
@@ -400,45 +803,37 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
 #ifdef VIXL_SIMULATOR
       LOGMAN_THROW_A_FMT(CTX->Config.DisableVixlIndirectCalls, "Vector register pairs unsupported by simulator currently");
 #endif
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
       const auto DstLo = GetVReg(IROp->Args[1]);
       const auto DstHi = GetVReg(IROp->Args[2]);
 
-      mov(VTMP1.Q(), Src1.Q());
+      LoadUnaryVTMP1(IROp->Args[0], FallbackVTMP1Kind::F80);
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
+      CallABIHandler();
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF80x2Result(DstLo, DstHi);
     } break;
 
     case FABI_F80_I16_F80_F80_PTR: {
       // Linux Reg/Win32 Reg:
-      // tmp4 (x4/x13): FallbackHandler
+      // tmp4 (x4/x13): FallbackHandler (when non-fast ABI stub)
       // x30: return
       // vtmp1 (v0/v16): vector source 1
       // vtmp2 (v1/v17): vector source 2
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
-      const auto Src1 = GetVReg(IROp->Args[0]);
-      const auto Src2 = GetVReg(IROp->Args[1]);
+      LoadBinaryVTMP12(IROp->Args[0], IROp->Args[1], FallbackVTMP1Kind::F80);
 
-      mov(VTMP1.Q(), Src1.Q());
-      mov(VTMP2.Q(), Src2.Q());
+      CallABIHandler();
 
-      ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
-      ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
-      blr(TMP1);
-
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillF80Result();
     } break;
 
     case FABI_I32_I64_I64_V128_V128_I16: {
+      LOGMAN_THROW_A_FMT(!IncomingVTMP1.Deferred, "Deferred FallbackVTMP1 was not consumed");
       // Linux Reg/Win32 Reg:
       // stack: FallbackHandler
       // x30: return
@@ -451,7 +846,11 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
       ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, ABIHandler));
       ldr(TMP1, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
 
-      stp<ARMEmitter::IndexType::PRE>(TMP1, ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      if (NeedSaveLR) {
+        stp<ARMEmitter::IndexType::PRE>(TMP1, ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      } else {
+        str<ARMEmitter::IndexType::PRE>(TMP1, ARMEmitter::Reg::rsp, -16);
+      }
 
       const auto SrcRAX = GetReg(Op->RAX);
       const auto SrcRDX = GetReg(Op->RDX);
@@ -469,10 +868,15 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
 
       blr(TMP4);
 
-      ldp<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::zr, ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      if (NeedSaveLR) {
+        ldp<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::zr, ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      } else {
+        add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, 16);
+      }
       FillI32Result();
     } break;
     case FABI_I32_V128_V128_I16: {
+      LOGMAN_THROW_A_FMT(!IncomingVTMP1.Deferred, "Deferred FallbackVTMP1 was not consumed");
       // Linux Reg/Win32 Reg:
       // tmp4 (x4/x13): FallbackHandler
       // x30: return
@@ -480,7 +884,7 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
       // vtmp2 (v1/v17): vector source 2
       // tmp1 (x0/x10): source 1
       const auto Op = IROp->C<IR::IROp_VPCMPISTRX>();
-      str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+      SaveLR();
 
       const auto Src1 = GetVReg(Op->LHS);
       const auto Src2 = GetVReg(Op->RHS);
@@ -494,7 +898,7 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
       ldr(TMP4, FALLBACK_HANDLER_OFFSET(Info.HandlerIndex, Func));
       blr(TMP2);
 
-      ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+      RestoreLR();
       FillI32Result();
     } break;
     case FABI_UNKNOWN:
@@ -504,8 +908,10 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
 #endif
       break;
     }
-    // Fallback ABI calls spill/fill static regs (clearing FPCR.NEP|AH and AFPActive when LazyAFP is active).
-    InvalidateBlockAFPEnsured();
+    if (ClobbersAFP) {
+      // Fallback ABI calls spill/fill static regs (clearing FPCR.NEP|AH and AFPActive when LazyAFP is active).
+      InvalidateBlockAFPEnsured();
+    }
   }
 }
 
@@ -1183,6 +1589,12 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
   RAPass = Thread->PassManager->GetPass<IR::RegisterAllocationPass>("RA");
 
   RAPass->AddRegisters(IR::RegClass::GPR, GeneralRegisters.size());
+  for (size_t i = 0; i < GeneralRegisters.size(); ++i) {
+    if (GeneralRegisters[i] == ARMEmitter::Reg::r30) {
+      LRPhysReg = IR::PhysicalRegister(IR::RegClass::GPR, static_cast<uint8_t>(i));
+      break;
+    }
+  }
   RAPass->AddRegisters(IR::RegClass::GPRFixed, StaticRegisters.size());
   RAPass->AddRegisters(IR::RegClass::FPR, GeneralFPRegisters.size());
   static_assert(IR::GetPinnedFPRBase(true) + IR::MaxPinnedFPRs <= 32, "Doesn't fit in PhysicalRegister");
@@ -1259,7 +1671,6 @@ void Arm64JITCore::EmitTFCheck() {
   (void)tbz(TMP1, 1, &l_TFBlocked);
 
   // Block TF for a single instruction when the frontend jumps to a new context by unsetting bit 1.
-  ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
   and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~(1 << 1));
   strb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
 
@@ -1859,6 +2270,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
 
     VTBL2TableCached = false;
+    FallbackVTMP1 = {};
     const uintptr_t ListBase = IR->GetListData();
     const uintptr_t DataBase = IR->GetData();
     for (IR::OrderedNodeWrapper CurWrap = BlockIROp->Begin; !CurWrap.IsInvalid();) {
@@ -1867,6 +2279,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       const auto* IROp = CodeNode->Op(DataBase);
       if (IROp->Op != FEXCore::IR::IROps::OP_VTBL2) {
         VTBL2TableCached = false;
+      }
+      if (!IsZeroInsnMetadataOp(IROp->Op) && !IsUnhandledFallbackOp(IROp->Op)) {
+        LOGMAN_THROW_A_FMT(!FallbackVTMP1.Deferred, "Deferred FallbackVTMP1 was not consumed");
+        FallbackVTMP1 = {};
       }
       switch (IROp->Op) {
 #define REGISTER_OP(op, x) \
@@ -1879,6 +2295,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       default: Op_Unhandled(IROp, CodeNode); break;
       }
     }
+    LOGMAN_THROW_A_FMT(!FallbackVTMP1.Deferred, "Deferred FallbackVTMP1 leaked past end of block");
+    FallbackVTMP1 = {};
 
     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
                                     static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
@@ -2065,12 +2483,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
       b_OrRestart(&Stub.ResumeLabel);
     } else {
-      ARMEmitter::ForwardLabel l_Miss;
-      (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &l_Miss);
-      br(TMP2);
-      (void)Bind(&l_Miss);
+      ARMEmitter::ForwardLabel l_Hit;
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &l_Hit);
       ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
       str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+      (void)Bind(&l_Hit);
       br(TMP2);
     }
   }
