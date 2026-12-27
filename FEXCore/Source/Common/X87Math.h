@@ -497,19 +497,11 @@ inline bool FPATAN(Unrounded* Result, const X80SoftFloat& ST1, const X80SoftFloa
   Result->Sign = y.Sign;
   Result->Error = AtanError;
 
-  Uint128 Angle {}; // Q127, of Small / Large
+  Uint128 Angle; // Q127, of Small / Large
   uint32_t Index = 0;
   if (Distance < 8) {
     Index = (((Small >> 32 << 7) >> Distance) / (Large >> 32) + 1) >> 1;
   }
-
-  // Share one Divide + AtanRatio across both indexed (Distance < 8) and small-ratio branches.
-  Uint128 DivNum;
-  Uint128 DivDen;
-  uint32_t TShift;
-  bool DiffNeg = false;
-  bool HaveExactAngle = false;
-
   if (Index) {
     // atan(s / l) = atan(i / 64) + atan((64 * s - i * l) / (64 * l + i * s))
     const Uint128 s = Uint128 {Small} << ((7 - Distance) & 7);
@@ -517,29 +509,18 @@ inline bool FPATAN(Unrounded* Result, const X80SoftFloat& ST1, const X80SoftFloa
     const __int128 Difference = (s << 6) - l * Index;
     const Uint128 Denominator = (l << 6) + s * Index;
     Angle = AtanOf64th[Index];
-    if (Difference == 0) [[unlikely]] {
-      HaveExactAngle = true;
-    } else {
-      DiffNeg = Difference < 0;
-      const Uint128 Numerator = DiffNeg ? -Difference : Difference;
-      const int NumeratorShift = CountLeadingZeros(Numerator);
-      const int DenominatorShift = CountLeadingZeros(Denominator);
-      DivNum = Numerator << NumeratorShift;
-      DivDen = Denominator << DenominatorShift;
-      TShift = static_cast<uint32_t>(NumeratorShift - DenominatorShift - 6);
+    if (Difference != 0) {
+      const Uint128 Numerator = Difference < 0 ? -Difference : Difference;
+      const int NumeratorShift = CountLeadingZeros(Numerator), DenominatorShift = CountLeadingZeros(Denominator);
+      const Uint128 t = Divide(Numerator << NumeratorShift, Denominator << DenominatorShift) >> (NumeratorShift - DenominatorShift - 6);
+      const Uint128 Rest = MulHigh(t, AtanRatio(t)) >> 5;
+      Angle = Difference < 0 ? Angle - Rest : Angle + Rest;
     }
   } else {
-    // When Index == 0, Distance >= 7 is guaranteed (Small/Large > 0.5 implies Index >= 1 for Distance <= 6).
-    DivNum = Uint128 {Small} << 64;
-    DivDen = Uint128 {Large} << 64;
-    TShift = static_cast<uint32_t>(Distance - 6);
-  }
-
-  if (!HaveExactAngle) {
-    const Uint128 Quotient = Divide(DivNum, DivDen);
-    const Uint128 t = ShiftRight(Quotient, TShift); // Q133
-    const Uint128 Ratio = AtanRatio(t);
-    if (!Index && !Swap && !x.Sign) {
+    const Uint128 Quotient = Divide(Uint128 {Small} << 64, Uint128 {Large} << 64);
+    const Uint128 t = ShiftRight(Quotient, Distance);
+    const Uint128 Ratio = AtanRatio(t << 6);
+    if (!Swap && !x.Sign) {
       Result->Mantissa = MulHigh(Quotient, Ratio);
       Result->Exponent = 1 - Distance - Normalize(&Result->Mantissa);
       if (Distance > 21) [[unlikely]] {
@@ -547,12 +528,7 @@ inline bool FPATAN(Unrounded* Result, const X80SoftFloat& ST1, const X80SoftFloa
       }
       return true;
     }
-    const Uint128 Rest = MulHigh(t, Ratio) >> 5; // Q127
-    if (Index) {
-      Angle = DiffNeg ? Angle - Rest : Angle + Rest;
-    } else {
-      Angle = Rest;
-    }
+    Angle = MulHigh(t, Ratio) << 1;
   }
 
   // Q126
@@ -1009,35 +985,19 @@ inline bool FPREM(X80SoftFloat* Result, uint64_t* Quotient, const X80SoftFloat& 
   if (Distance >= 0) {
     Digits = Rest >= y.Significand;
     Rest -= Digits ? y.Significand : 0;
-    if (Distance > 32) {
-      // Precompute 2^127 / y.Significand once (<= exact) so each iteration retires up to 58 bits
-      // with a single multiply instead of a 64-bit hardware division every 32 bits.
-      const uint64_t Estimate = (~0ULL / ((y.Significand >> 32) + 1)) << 31;
-      const uint64_t Missing = static_cast<uint64_t>(((Uint128 {1} << 127) - Uint128 {y.Significand} * Estimate) >> 34);
-      const uint64_t Reciprocal = Estimate + (High(Uint128 {Estimate} * Missing) >> 29);
-      while (Distance > 0) {
-        const int32_t Bits = std::min(Distance, 58);
-        uint64_t Digit = High(Uint128 {Rest} * Reciprocal) >> (63 - Bits);
-        Uint128 Difference = (Uint128 {Rest} << Bits) - Uint128 {Digit} * y.Significand;
-        // Reciprocal <= 2^127 / y guarantees Digit <= exact, and for Bits <= 58 the error is at most 1.
-        const bool Under = Difference >= y.Significand;
-        Digit += Under;
-        Rest = static_cast<uint64_t>(Difference - (Under ? y.Significand : 0));
-        Digits = (Digits << Bits) + Digit;
-        Distance -= Bits;
+    while (Distance > 0) {
+      // Long division with digits of up to 32 bits. The estimate is at most 2 too large.
+      const int32_t Bits = std::min(Distance, 32);
+      uint64_t Digit = (Rest >> (32 - Bits)) / (y.Significand >> 32);
+      __int128 Difference = (Uint128 {Rest} << Bits) - Uint128 {Digit} * y.Significand;
+      for (int i = 0; i < 2; ++i) {
+        const bool Negative = Difference < 0;
+        Digit -= Negative;
+        Difference += Negative ? y.Significand : 0;
       }
-    } else if (Distance > 0) {
-      // Single 32-bit digit step; branchless correction avoids mispredicts on the quotient estimate.
-      uint64_t Digit = (Rest >> (32 - Distance)) / (y.Significand >> 32);
-      __int128 Difference = (Uint128 {Rest} << Distance) - Uint128 {Digit} * y.Significand;
-      const uint64_t Mask1 = static_cast<uint64_t>(Difference >> 127);
-      Digit += Mask1;
-      Difference += y.Significand & Mask1;
-      const uint64_t Mask2 = static_cast<uint64_t>(Difference >> 127);
-      Digit += Mask2;
-      Difference += y.Significand & Mask2;
       Rest = static_cast<uint64_t>(Difference);
-      Digits = (Digits << Distance) + Digit;
+      Digits = (Digits << Bits) + Digit;
+      Distance -= Bits;
     }
     x.Exponent = y.Exponent;
     if (Nearest) {
