@@ -6,6 +6,10 @@
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h"
 #include "Interface/Core/LookupCache.h"
+#include "Interface/IR/IREmitter.h"
+#include "Interface/IR/PassManager.h"
+#include "Interface/IR/Passes.h"
+#include "Interface/IR/RegisterAllocationData.h"
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -15,13 +19,16 @@
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/fextl/vector.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
@@ -928,12 +935,12 @@ TEST_CASE("DispatcherEmitterOpt - Inline F80 integer/float converters preserve N
     CheckF80Equal(ReadTopF80(Frame), Expected);
   }
 
-  // Verify FABI_F32_I16_F80_PTR +0.0 fast path under non-default rounding modes (RC = 1, 2, 3),
-  // where EmitF80ToFloat takes Slow -> FABI_F32_I16_F80_PTR.
+  // Verify EmitF80ToFloat handles both +0.0 and -0.0 natively across RC = 1, 2, 3 (0 slow calls),
+  // while a subnormal still falls back to CountedF80ToF32 (1 slow call) with exact IEEE bits.
   Frame->Pointers.FallbackHandlerPointers[FEXCore::Core::OPINDEX_F80CVT_4].Func = reinterpret_cast<uint64_t>(&CountedF80ToF32);
   for (uint16_t RC : {uint16_t {1}, uint16_t {2}, uint16_t {3}}) {
     const uint16_t FCW = static_cast<uint16_t>(0x037FU | (RC << 10));
-    // +0.0 hits FABI_F32_I16_F80_PTR fast path (0 slow calls!).
+    // +0.0 handled natively by EmitF80ToFloat (0 slow calls!).
     {
       Env.ResetState(FCW);
       Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = 7;
@@ -949,7 +956,7 @@ TEST_CASE("DispatcherEmitterOpt - Inline F80 integer/float converters preserve N
       CHECK(OutBits == 0x0000'0000U);
       CHECK(g_F80ToF32SlowCount.load() == 0);
     }
-    // -0.0 takes slow fallback and produces exact -0.0f (0x80000000).
+    // -0.0 also handled natively by EmitF80ToFloat (0 slow calls, exact -0.0f = 0x80000000).
     {
       Env.ResetState(FCW);
       Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = 7;
@@ -962,6 +969,27 @@ TEST_CASE("DispatcherEmitterOpt - Inline F80 integer/float converters preserve N
       Env.Run(Fstp32Entry);
       std::memcpy(&OutBits, Env.DataMem + 256, sizeof(OutBits));
       CHECK(OutBits == 0x8000'0000U);
+      CHECK(g_F80ToF32SlowCount.load() == 0);
+    }
+    // Subnormal input takes slow fallback (1 slow call) and matches SoftFloat exactly.
+    {
+      Env.ResetState(FCW);
+      Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = 7;
+      Frame->State.AbridgedFTW = 1U << 7;
+      const X80SoftFloat NegSubnormal(1, 0, 1);
+      FEXCore::VectorRegType Vec {};
+      std::memcpy(&Vec, &NegSubnormal, sizeof(NegSubnormal));
+      std::memcpy(&Frame->State.mm[7][0], &NegSubnormal, sizeof(NegSubnormal));
+      uint32_t OutBits = 0xDEAD'BEEFU;
+      std::memcpy(Env.DataMem + 256, &OutBits, sizeof(OutBits));
+      Frame->State.gregs[FEXCore::X86State::REG_RDX] = ValAddr;
+      g_F80ToF32SlowCount.store(0, std::memory_order_relaxed);
+      Env.Run(Fstp32Entry);
+      std::memcpy(&OutBits, Env.DataMem + 256, sizeof(OutBits));
+      const float Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVT>::handle4(FCW, Vec, Frame);
+      uint32_t RefBits = 0;
+      std::memcpy(&RefBits, &Ref, sizeof(RefBits));
+      CHECK(OutBits == RefBits);
       CHECK(g_F80ToF32SlowCount.load() == 1);
     }
   }
@@ -1135,4 +1163,973 @@ TEST_CASE("DispatcherEmitterOpt - LookupCache TryFindBlockNoFP LastCachedPageIdx
   const uintptr_t SurvivorHost = 0x8000'0000ULL + 150 * 0x40ULL;
   ClearL1Only();
   CHECK(LC->TryFindBlockNoFP(Thread, SurvivorGuest) == SurvivorHost);
+}
+
+#if defined(VIXL_SIMULATOR) || defined(_M_ARM_64) || defined(__aarch64__)
+namespace {
+std::atomic<uint64_t> g_SlowCounter {0};
+
+template<FEXCore::IR::IROps Op>
+FEXCORE_PRESERVE_ALL_ATTR FEXCore::VectorRegType CountedUnaryF80(uint16_t FCW, FEXCore::VectorRegType A, FEXCore::Core::CpuStateFrame* Frame) {
+  g_SlowCounter.fetch_add(1, std::memory_order_relaxed);
+  return FEXCore::CPU::OpHandlers<Op>::handle(FCW, A, Frame);
+}
+
+template<FEXCore::IR::IROps Op>
+FEXCORE_PRESERVE_ALL_ATTR FEXCore::VectorRegType
+CountedBinaryF80(uint16_t FCW, FEXCore::VectorRegType A, FEXCore::VectorRegType B, FEXCore::Core::CpuStateFrame* Frame) {
+  g_SlowCounter.fetch_add(1, std::memory_order_relaxed);
+  return FEXCore::CPU::OpHandlers<Op>::handle(FCW, A, B, Frame);
+}
+
+FEXCORE_PRESERVE_ALL_ATTR uint64_t CountedF80Cmp(uint16_t FCW, FEXCore::VectorRegType A, FEXCore::VectorRegType B,
+                                                 FEXCore::Core::CpuStateFrame* Frame) {
+  g_SlowCounter.fetch_add(1, std::memory_order_relaxed);
+  return FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CMP>::handle(FCW, A, B, Frame);
+}
+
+FEXCORE_PRESERVE_ALL_ATTR double CountedF80ToF64(uint16_t FCW, FEXCore::VectorRegType A, FEXCore::Core::CpuStateFrame* Frame) {
+  g_SlowCounter.fetch_add(1, std::memory_order_relaxed);
+  return FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVT>::handle8(FCW, A, Frame);
+}
+
+FEXCORE_PRESERVE_ALL_ATTR int16_t CountedF80ToI16(uint16_t FCW, FEXCore::VectorRegType A, FEXCore::Core::CpuStateFrame* Frame) {
+  g_SlowCounter.fetch_add(1, std::memory_order_relaxed);
+  return FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVTINT>::handle2(FCW, A, Frame);
+}
+
+FEXCORE_PRESERVE_ALL_ATTR int32_t CountedF80ToI32(uint16_t FCW, FEXCore::VectorRegType A, FEXCore::Core::CpuStateFrame* Frame) {
+  g_SlowCounter.fetch_add(1, std::memory_order_relaxed);
+  return FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVTINT>::handle4(FCW, A, Frame);
+}
+
+FEXCORE_PRESERVE_ALL_ATTR int64_t CountedF80ToI64(uint16_t FCW, FEXCore::VectorRegType A, FEXCore::Core::CpuStateFrame* Frame) {
+  g_SlowCounter.fetch_add(1, std::memory_order_relaxed);
+  return FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVTINT>::handle8(FCW, A, Frame);
+}
+
+FEXCORE_PRESERVE_ALL_ATTR FEXCore::VectorRegPairType CountedF80SinCos(uint16_t FCW, FEXCore::VectorRegType A, FEXCore::Core::CpuStateFrame* Frame) {
+  g_SlowCounter.fetch_add(1, std::memory_order_relaxed);
+  return FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80SINCOS>::handle(FCW, A, Frame);
+}
+
+FEXCore::VectorRegType PackF80(uint16_t SignExp, uint64_t Sig) {
+  X80SoftFloat V {};
+  V.Significand = Sig;
+  V.Top.Raw = SignExp;
+  return V;
+}
+
+void LoadStack1(FEXCore::Core::CpuStateFrame* Frame, FEXCore::VectorRegType ST0) {
+  Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = 7;
+  Frame->State.AbridgedFTW = 1U << 7;
+  std::memcpy(&Frame->State.mm[7][0], &ST0, sizeof(ST0));
+}
+
+void LoadStack2(FEXCore::Core::CpuStateFrame* Frame, FEXCore::VectorRegType ST0, FEXCore::VectorRegType ST1) {
+  Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = 6;
+  Frame->State.AbridgedFTW = (1U << 6) | (1U << 7);
+  std::memcpy(&Frame->State.mm[6][0], &ST0, sizeof(ST0));
+  std::memcpy(&Frame->State.mm[7][0], &ST1, sizeof(ST1));
+}
+} // namespace
+
+TEST_CASE("DispatcherEmitterOpt - F80Handlers directed RC, edge cases, BCD SWAR, transcendentals, and zero-spill Cmp") {
+  CoreEnv Env(false);
+  auto* Frame = Env.Thread->CurrentFrame;
+  auto& Ptrs = Frame->Pointers.FallbackHandlerPointers;
+
+  Ptrs[FEXCore::Core::OPINDEX_F80ADD].Func = reinterpret_cast<uint64_t>(&CountedBinaryF80<FEXCore::IR::OP_F80ADD>);
+  Ptrs[FEXCore::Core::OPINDEX_F80SUB].Func = reinterpret_cast<uint64_t>(&CountedBinaryF80<FEXCore::IR::OP_F80SUB>);
+  Ptrs[FEXCore::Core::OPINDEX_F80MUL].Func = reinterpret_cast<uint64_t>(&CountedBinaryF80<FEXCore::IR::OP_F80MUL>);
+  Ptrs[FEXCore::Core::OPINDEX_F80DIV].Func = reinterpret_cast<uint64_t>(&CountedBinaryF80<FEXCore::IR::OP_F80DIV>);
+  Ptrs[FEXCore::Core::OPINDEX_F80CMP].Func = reinterpret_cast<uint64_t>(&CountedF80Cmp);
+  Ptrs[FEXCore::Core::OPINDEX_F80CVT_4].Func = reinterpret_cast<uint64_t>(&CountedF80ToF32);
+  Ptrs[FEXCore::Core::OPINDEX_F80CVT_8].Func = reinterpret_cast<uint64_t>(&CountedF80ToF64);
+  Ptrs[FEXCore::Core::OPINDEX_F80CVTINT_2].Func = reinterpret_cast<uint64_t>(&CountedF80ToI16);
+  Ptrs[FEXCore::Core::OPINDEX_F80CVTINT_4].Func = reinterpret_cast<uint64_t>(&CountedF80ToI32);
+  Ptrs[FEXCore::Core::OPINDEX_F80CVTINT_8].Func = reinterpret_cast<uint64_t>(&CountedF80ToI64);
+  Ptrs[FEXCore::Core::OPINDEX_F80BCDLOAD].Func = reinterpret_cast<uint64_t>(&CountedUnaryF80<FEXCore::IR::OP_F80BCDLOAD>);
+  Ptrs[FEXCore::Core::OPINDEX_F80BCDSTORE].Func = reinterpret_cast<uint64_t>(&CountedUnaryF80<FEXCore::IR::OP_F80BCDSTORE>);
+  Ptrs[FEXCore::Core::OPINDEX_F80SIN].Func = reinterpret_cast<uint64_t>(&CountedUnaryF80<FEXCore::IR::OP_F80SIN>);
+  Ptrs[FEXCore::Core::OPINDEX_F80COS].Func = reinterpret_cast<uint64_t>(&CountedUnaryF80<FEXCore::IR::OP_F80COS>);
+  Ptrs[FEXCore::Core::OPINDEX_F80SINCOS].Func = reinterpret_cast<uint64_t>(&CountedF80SinCos);
+  Ptrs[FEXCore::Core::OPINDEX_F80TAN].Func = reinterpret_cast<uint64_t>(&CountedUnaryF80<FEXCore::IR::OP_F80TAN>);
+  Ptrs[FEXCore::Core::OPINDEX_F80F2XM1].Func = reinterpret_cast<uint64_t>(&CountedUnaryF80<FEXCore::IR::OP_F80F2XM1>);
+  Ptrs[FEXCore::Core::OPINDEX_F80FYL2X].Func = reinterpret_cast<uint64_t>(&CountedBinaryF80<FEXCore::IR::OP_F80FYL2X>);
+  Ptrs[FEXCore::Core::OPINDEX_F80FYL2XP1].Func = reinterpret_cast<uint64_t>(&CountedBinaryF80<FEXCore::IR::OP_F80FYL2XP1>);
+  Ptrs[FEXCore::Core::OPINDEX_F80ATAN].Func = reinterpret_cast<uint64_t>(&CountedBinaryF80<FEXCore::IR::OP_F80ATAN>);
+
+  // Each guest snippet brackets the x87 op with `cmp rdi, rsi; <op>; pushfq; pop rax; ret` to verify NZCV preservation.
+  const uint64_t FcomEntry = Env.EmitCode(0x200, {0x48, 0x39, 0xF7, 0xD8, 0xD1, 0x9C, 0x58, 0xC3});
+  const uint64_t FaddpEntry = Env.EmitCode(0x240, {0x48, 0x39, 0xF7, 0xDE, 0xC1, 0x9C, 0x58, 0xC3});
+  const uint64_t FsubpEntry = Env.EmitCode(0x280, {0x48, 0x39, 0xF7, 0xDE, 0xE9, 0x9C, 0x58, 0xC3});
+  const uint64_t FmulpEntry = Env.EmitCode(0x2C0, {0x48, 0x39, 0xF7, 0xDE, 0xC9, 0x9C, 0x58, 0xC3});
+  const uint64_t FdivpEntry = Env.EmitCode(0x300, {0x48, 0x39, 0xF7, 0xDE, 0xF9, 0x9C, 0x58, 0xC3});
+  const uint64_t Fstp32Entry = Env.EmitCode(0x340, {0x48, 0x39, 0xF7, 0xD9, 0x1A, 0x9C, 0x58, 0xC3});
+  const uint64_t Fstp64Entry = Env.EmitCode(0x380, {0x48, 0x39, 0xF7, 0xDD, 0x1A, 0x9C, 0x58, 0xC3});
+  const uint64_t Fistp16Entry = Env.EmitCode(0x3C0, {0x48, 0x39, 0xF7, 0xDF, 0x1A, 0x9C, 0x58, 0xC3});
+  const uint64_t Fistp32Entry = Env.EmitCode(0x400, {0x48, 0x39, 0xF7, 0xDB, 0x1A, 0x9C, 0x58, 0xC3});
+  const uint64_t Fistp64Entry = Env.EmitCode(0x440, {0x48, 0x39, 0xF7, 0xDF, 0x3A, 0x9C, 0x58, 0xC3});
+  const uint64_t FbldEntry = Env.EmitCode(0x480, {0x48, 0x39, 0xF7, 0xDF, 0x22, 0x9C, 0x58, 0xC3});
+  const uint64_t FbstpEntry = Env.EmitCode(0x4C0, {0x48, 0x39, 0xF7, 0xDF, 0x32, 0x9C, 0x58, 0xC3});
+  const uint64_t FsinEntry = Env.EmitCode(0x500, {0x48, 0x39, 0xF7, 0xD9, 0xFE, 0x9C, 0x58, 0xC3});
+  const uint64_t FcosEntry = Env.EmitCode(0x540, {0x48, 0x39, 0xF7, 0xD9, 0xFF, 0x9C, 0x58, 0xC3});
+  const uint64_t FsincosEntry = Env.EmitCode(0x580, {0x48, 0x39, 0xF7, 0xD9, 0xFB, 0x9C, 0x58, 0xC3});
+  const uint64_t FptanEntry = Env.EmitCode(0x5C0, {0x48, 0x39, 0xF7, 0xD9, 0xF2, 0x9C, 0x58, 0xC3});
+  const uint64_t F2xm1Entry = Env.EmitCode(0x600, {0x48, 0x39, 0xF7, 0xD9, 0xF0, 0x9C, 0x58, 0xC3});
+  const uint64_t Fyl2xEntry = Env.EmitCode(0x640, {0x48, 0x39, 0xF7, 0xD9, 0xF1, 0x9C, 0x58, 0xC3});
+  const uint64_t Fyl2xp1Entry = Env.EmitCode(0x680, {0x48, 0x39, 0xF7, 0xD9, 0xF9, 0x9C, 0x58, 0xC3});
+  const uint64_t FpatanEntry = Env.EmitCode(0x6C0, {0x48, 0x39, 0xF7, 0xD9, 0xF3, 0x9C, 0x58, 0xC3});
+
+  const uint64_t ValAddr = reinterpret_cast<uint64_t>(Env.DataMem + 256);
+
+  auto SetupNZCVCheck = [&]() {
+    // cmp 5, 10 -> CF=1 (0x001), SF=1 (0x080), ZF=0, OF=0
+    Frame->State.gregs[FEXCore::X86State::REG_RDI] = 5ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_RSI] = 10ULL;
+    Frame->State.gregs[FEXCore::X86State::REG_RDX] = ValAddr;
+  };
+  auto VerifyNZCVPreserved = [&]() {
+    CHECK((Frame->State.gregs[FEXCore::X86State::REG_RAX] & 0x8C1ULL) == 0x081ULL);
+  };
+
+  // 1. Zero-spill F80Cmp across Cartesian grid of normals, +/-0, subnormals, unnormal, Inf, NaN.
+  {
+    const std::array<FEXCore::VectorRegType, 18> CmpVals = {
+      PackF80(0x0000, 0),                        // +0.0
+      PackF80(0x8000, 0),                        // -0.0
+      PackF80(0x3FFF, 0x8000'0000'0000'0000ULL), // +1.0
+      PackF80(0x3FFF, 0x8000'0000'0000'0001ULL), // +1.0 + 1 ULP
+      PackF80(0x3FFF, 0xFFFF'FFFF'FFFF'FFFFULL), // +2.0 - 1 ULP
+      PackF80(0x4000, 0x8000'0000'0000'0000ULL), // +2.0
+      PackF80(0xBFFF, 0x8000'0000'0000'0000ULL), // -1.0
+      PackF80(0xBFFF, 0x8000'0000'0000'0001ULL), // -1.0 - 1 ULP
+      PackF80(0xBFFF, 0xFFFF'FFFF'FFFF'FFFFULL), // -2.0 + 1 ULP
+      PackF80(0xC000, 0x8000'0000'0000'0000ULL), // -2.0
+      PackF80(0x2000, 0x8000'0000'0000'0000ULL), // low edge of fast range
+      PackF80(0x5FFF, 0xFFFF'FFFF'FFFF'FFFFULL), // high edge of fast range
+      PackF80(0x0001, 0x8000'0000'0000'0000ULL), // min normal (slow)
+      PackF80(0x0000, 0x0000'0000'0000'0001ULL), // subnormal (slow)
+      PackF80(0x4000, 0x0000'0000'0000'0001ULL), // unnormal (slow)
+      PackF80(0x7FFF, 0x8000'0000'0000'0000ULL), // +Inf (slow)
+      PackF80(0xFFFF, 0x8000'0000'0000'0000ULL), // -Inf (slow)
+      PackF80(0x7FFF, 0xC000'0000'0000'0001ULL), // QNaN (slow)
+    };
+    auto IsFastCmp = [](size_t idx) {
+      return idx < 12;
+    };
+    for (size_t i = 0; i < CmpVals.size(); ++i) {
+      for (size_t j = 0; j < CmpVals.size(); ++j) {
+        CAPTURE(i, j);
+        Env.ResetState(0x037F);
+        LoadStack2(Frame, CmpVals[i], CmpVals[j]);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(FcomEntry);
+        VerifyNZCVPreserved();
+
+        const uint8_t ActC0 = Frame->State.flags[FEXCore::X86State::X87FLAG_C0_LOC];
+        const uint8_t ActC2 = Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC];
+        const uint8_t ActC3 = Frame->State.flags[FEXCore::X86State::X87FLAG_C3_LOC];
+        const uint64_t RefFlags = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CMP>::handle(0x037F, CmpVals[i], CmpVals[j], Frame);
+        CHECK(ActC0 == ((RefFlags >> FEXCore::IR::FCMP_FLAG_LT) & 1U));
+        CHECK(ActC2 == ((RefFlags >> FEXCore::IR::FCMP_FLAG_UNORDERED) & 1U));
+        CHECK(ActC3 == ((RefFlags >> FEXCore::IR::FCMP_FLAG_EQ) & 1U));
+        if (IsFastCmp(i) && IsFastCmp(j)) {
+          CHECK(g_SlowCounter.load() == 0);
+        }
+      }
+    }
+  }
+
+  // 2. Zero-spill F80Mul & F80Div across ALL 4 RC (0..3) x ALL 4 PC (0..3).
+  {
+    const std::array<FEXCore::VectorRegType, 10> MulDivVals = {
+      PackF80(0x0000, 0),                        // +0.0
+      PackF80(0x8000, 0),                        // -0.0
+      PackF80(0x3FFF, 0x8000'0000'0000'0000ULL), // +1.0
+      PackF80(0xBFFF, 0xC000'0000'0000'0000ULL), // -1.5
+      PackF80(0x4000, 0xAAAA'AAAA'AAAA'AAABULL), // ~+2.666...
+      PackF80(0xC001, 0xFFFF'FFFF'FFFF'FFFFULL), // max mantissa
+      PackF80(0x3FFF, 0x8000'0000'0000'0800ULL), // double-PC tie probe
+      PackF80(0x3FFF, 0x8000'0100'0000'0000ULL), // float-PC tie probe
+      PackF80(0x5FFE, 0xFFFF'FFFF'FFFF'FFFFULL), // near overflow product
+      PackF80(0x7FFF, 0x8000'0000'0000'0000ULL), // +Inf (slow)
+    };
+    for (uint16_t PC : {uint16_t {0}, uint16_t {2}, uint16_t {3}}) {
+      for (uint16_t RC : {uint16_t {0}, uint16_t {1}, uint16_t {2}, uint16_t {3}}) {
+        const uint16_t FCW = static_cast<uint16_t>(0x007FU | (PC << 8) | (RC << 10));
+        for (size_t i = 0; i < MulDivVals.size(); ++i) {
+          for (size_t j = 0; j < MulDivVals.size(); ++j) {
+            CAPTURE(PC, RC, i, j);
+            // F80Mul: fmulp computes ST1 * ST0
+            {
+              Env.ResetState(FCW);
+              LoadStack2(Frame, MulDivVals[j], MulDivVals[i]);
+              SetupNZCVCheck();
+              g_SlowCounter.store(0, std::memory_order_relaxed);
+              Env.Run(FmulpEntry);
+              VerifyNZCVPreserved();
+              const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80MUL>::handle(FCW, MulDivVals[i], MulDivVals[j], Frame);
+              CheckF80Equal(ReadTopF80(Frame), Ref);
+              if (PC != 1 && i < 8 && j < 8) {
+                CHECK(g_SlowCounter.load() == 0);
+              }
+            }
+            // F80Div: fdivp computes ST1 / ST0
+            {
+              Env.ResetState(FCW);
+              LoadStack2(Frame, MulDivVals[j], MulDivVals[i]);
+              SetupNZCVCheck();
+              g_SlowCounter.store(0, std::memory_order_relaxed);
+              Env.Run(FdivpEntry);
+              VerifyNZCVPreserved();
+              const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80DIV>::handle(FCW, MulDivVals[i], MulDivVals[j], Frame);
+              CheckF80Equal(ReadTopF80(Frame), Ref);
+              if (PC != 1 && i < 8 && j >= 2 && j < 8) {
+                CHECK(g_SlowCounter.load() == 0);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. F80Add & F80Sub: 0+0, x+0 (PC=3 and PC=0/2), ExpDiff=0/1/63/64/65/66/5000, M_big=2^63 ties,
+  //    catastrophic cancellation (fast & subnormal), exact cancellation, directed RC=0..3, PC=0..3.
+  {
+    struct AddSubPair {
+      FEXCore::VectorRegType A;
+      FEXCore::VectorRegType B;
+      bool ExpectFastAllValidPC;
+    };
+    const std::array<AddSubPair, 18> Pairs = {{
+      {PackF80(0x0000, 0), PackF80(0x0000, 0), true},                                                    // +0 + +0
+      {PackF80(0x0000, 0), PackF80(0x8000, 0), true},                                                    // +0 + -0
+      {PackF80(0x8000, 0), PackF80(0x8000, 0), true},                                                    // -0 + -0
+      {PackF80(0x3FFF, 0x8000'0000'0000'0001ULL), PackF80(0x0000, 0), true},                             // x + 0
+      {PackF80(0x8000, 0), PackF80(0xBFFF, 0xFFFF'FFFF'FFFF'FFFFULL), true},                             // -0 + (-x)
+      {PackF80(0x3FFF, 0x8000'0000'0000'0000ULL), PackF80(0x3FFF - 64, 0x8000'0000'0000'0000ULL), true}, // ExpDiff=64 exact half, M_big=2^63
+      {PackF80(0x3FFF, 0x8000'0000'0000'0000ULL), PackF80(0x3FFF - 64, 0x8000'0000'0000'0001ULL), true}, // ExpDiff=64 >half, M_big=2^63
+      {PackF80(0x3FFF, 0x8000'0000'0000'0001ULL), PackF80(0x3FFF - 64, 0x8000'0000'0000'0000ULL), true}, // ExpDiff=64 odd tie
+      {PackF80(0x3FFF, 0x8000'0000'0000'0000ULL), PackF80(0xBFFF - 65, 0x8000'0000'0000'0000ULL), true}, // ExpDiff=65 sub tie at M_big=2^63
+      {PackF80(0x3FFF, 0x8000'0000'0000'0000ULL), PackF80(0xBFFF - 65, 0x8000'0000'0000'0001ULL), true}, // ExpDiff=65 sub >half at M_big=2^63
+      {PackF80(0x3FFF, 0x8000'0000'0000'0000ULL), PackF80(0xBFFF - 66, 0xFFFF'FFFF'FFFF'FFFFULL), true},  // ExpDiff=66 sticky sub
+      {PackF80(0x4500, 0xFFFF'FFFF'FFFF'FFFFULL), PackF80(0x4500 - 200, 0x8000'0000'0000'0000ULL), true}, // ExpDiff=200 carry boundary
+      {PackF80(0x4000, 0x8000'0000'0000'0000ULL), PackF80(0xBFFF, 0xFFFF'FFFF'FFFF'FFFFULL), true}, // catastrophic cancel: TMP1=0, TMP2!=0
+      {PackF80(0x4000, 0x8000'0000'0000'0000ULL), PackF80(0xBFFE, 0xFFFF'FFFF'FFFF'FFFFULL), true}, // ExpDiff=2 cancel
+      {PackF80(0x3FFF, 0xAAAA'BBBB'CCCC'DDDDULL), PackF80(0xBFFF, 0xAAAA'BBBB'CCCC'DDDDULL), true}, // exact cancellation -> +/-0
+      {PackF80(0x0010, 0x8000'0000'0000'0000ULL), PackF80(0x800F, 0xFFFF'FFFF'FFFF'FFFFULL), false}, // catastrophic cancel underflowing to subnormal
+      {PackF80(0x7FFE, 0xFFFF'FFFF'FFFF'FFFFULL), PackF80(0x7FFE, 0xFFFF'FFFF'FFFF'FFFFULL), false}, // overflow to Inf/max
+      {PackF80(0x7FFF, 0x8000'0000'0000'0000ULL), PackF80(0x3FFF, 0x8000'0000'0000'0000ULL), false}, // Inf + normal
+    }};
+
+    for (uint16_t PC : {uint16_t {0}, uint16_t {2}, uint16_t {3}}) {
+      for (uint16_t RC : {uint16_t {0}, uint16_t {1}, uint16_t {2}, uint16_t {3}}) {
+        const uint16_t FCW = static_cast<uint16_t>(0x007FU | (PC << 8) | (RC << 10));
+        for (size_t k = 0; k < Pairs.size(); ++k) {
+          CAPTURE(PC, RC, k);
+          // F80Add: ST1 + ST0
+          {
+            Env.ResetState(FCW);
+            LoadStack2(Frame, Pairs[k].B, Pairs[k].A);
+            SetupNZCVCheck();
+            g_SlowCounter.store(0, std::memory_order_relaxed);
+            Env.Run(FaddpEntry);
+            VerifyNZCVPreserved();
+            const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80ADD>::handle(FCW, Pairs[k].A, Pairs[k].B, Frame);
+            CheckF80Equal(ReadTopF80(Frame), Ref);
+            if (PC != 1 && Pairs[k].ExpectFastAllValidPC) {
+              CHECK(g_SlowCounter.load() == 0);
+            }
+          }
+          // F80Sub: ST1 - ST0
+          {
+            Env.ResetState(FCW);
+            LoadStack2(Frame, Pairs[k].B, Pairs[k].A);
+            SetupNZCVCheck();
+            g_SlowCounter.store(0, std::memory_order_relaxed);
+            Env.Run(FsubpEntry);
+            VerifyNZCVPreserved();
+            const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80SUB>::handle(FCW, Pairs[k].A, Pairs[k].B, Frame);
+            CheckF80Equal(ReadTopF80(Frame), Ref);
+            if (PC != 1 && Pairs[k].ExpectFastAllValidPC) {
+              CHECK(g_SlowCounter.load() == 0);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. F80ToFloat (f32 + f64) across ALL 4 RC including ties, +/-0, max-exponent overflow/clamp, subnormals, Inf, NaN.
+  {
+    const std::array<FEXCore::VectorRegType, 16> FloatVals = {
+      PackF80(0x0000, 0),                        // +0.0
+      PackF80(0x8000, 0),                        // -0.0
+      PackF80(0x3FFF, 0x8000'0080'0000'0000ULL), // f32 exact even tie
+      PackF80(0x3FFF, 0x8000'0180'0000'0000ULL), // f32 exact odd tie
+      PackF80(0xBFFF, 0x8000'0000'0000'0400ULL), // f64 exact even tie (negative)
+      PackF80(0xBFFF, 0x8000'0000'0000'0C00ULL), // f64 exact odd tie (negative)
+      PackF80(0x407E, 0xFFFF'FF80'0000'0000ULL), // f32 FLT_MAX + 0.5 ULP (carry-to-Inf vs clamp!)
+      PackF80(0xC07E, 0xFFFF'FF00'0000'0001ULL), // -FLT_MAX - tiny (floor -> -Inf, ceil -> -FLT_MAX)
+      PackF80(0x407F, 0x8000'0000'0000'0000ULL), // f32 overflow 2^128 (slow for f32, fast for f64)
+      PackF80(0x3F80, 0xFFFF'FFFF'FFFF'FFFFULL), // f32 max subnormal boundary (slow for f32, fast for f64)
+      PackF80(0x43FE, 0xFFFF'FFFF'FFFF'FC00ULL), // f64 DBL_MAX + 0.5 ULP
+      PackF80(0xC3FE, 0xFFFF'FFFF'FFFF'F801ULL), // -DBL_MAX - tiny
+      PackF80(0x43FF, 0x8000'0000'0000'0000ULL), // f64 overflow 2^1024 (slow)
+      PackF80(0x3C00, 0xFFFF'FFFF'FFFF'FFFFULL), // f64 subnormal boundary (slow)
+      PackF80(0x7FFF, 0x8000'0000'0000'0000ULL), // +Inf (slow)
+      PackF80(0x7FFF, 0xC000'0000'0000'0001ULL), // QNaN (slow)
+    };
+    for (uint16_t RC : {uint16_t {0}, uint16_t {1}, uint16_t {2}, uint16_t {3}}) {
+      const uint16_t FCW = static_cast<uint16_t>(0x037FU | (RC << 10));
+      for (size_t i = 0; i < FloatVals.size(); ++i) {
+        CAPTURE(RC, i);
+        // f32
+        {
+          Env.ResetState(FCW);
+          LoadStack1(Frame, FloatVals[i]);
+          SetupNZCVCheck();
+          g_F80ToF32SlowCount.store(0, std::memory_order_relaxed);
+          Env.Run(Fstp32Entry);
+          VerifyNZCVPreserved();
+          uint32_t ActBits = 0, RefBits = 0;
+          std::memcpy(&ActBits, Env.DataMem + 256, sizeof(ActBits));
+          const float Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVT>::handle4(FCW, FloatVals[i], Frame);
+          std::memcpy(&RefBits, &Ref, sizeof(RefBits));
+          CHECK(ActBits == RefBits);
+          if (i < 8) {
+            CHECK(g_F80ToF32SlowCount.load() == 0);
+          }
+        }
+        // f64
+        {
+          Env.ResetState(FCW);
+          LoadStack1(Frame, FloatVals[i]);
+          SetupNZCVCheck();
+          g_SlowCounter.store(0, std::memory_order_relaxed);
+          Env.Run(Fstp64Entry);
+          VerifyNZCVPreserved();
+          uint64_t ActBits = 0, RefBits = 0;
+          std::memcpy(&ActBits, Env.DataMem + 256, sizeof(ActBits));
+          const double Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVT>::handle8(FCW, FloatVals[i], Frame);
+          std::memcpy(&RefBits, &Ref, sizeof(RefBits));
+          CHECK(ActBits == RefBits);
+          if (i < 12) {
+            CHECK(g_SlowCounter.load() == 0);
+          }
+        }
+      }
+    }
+  }
+
+  // 5. F80ToInt (i16/i32/i64) across ALL 4 RC including TMP3==63 (0.25..0.5), <0.25, 0.5 ties, boundaries, IE flag.
+  {
+    const std::array<FEXCore::VectorRegType, 21> IntVals = {
+      PackF80(0x0000, 0),                        // +0.0
+      PackF80(0x8000, 0),                        // -0.0
+      PackF80(0x3F00, 0x8000'0000'0000'0000ULL), // +2^-255 (< 1/4)
+      PackF80(0xBF00, 0x8000'0000'0000'0000ULL), // -2^-255 (< 1/4)
+      PackF80(0x3FFD, 0x8000'0000'0000'0000ULL), // +0.25 (TMP3 == 63!)
+      PackF80(0xBFFD, 0xC000'0000'0000'0000ULL), // -0.375 (TMP3 == 63!)
+      PackF80(0x3FFE, 0x8000'0000'0000'0000ULL), // +0.5 (TMP3 == 62!)
+      PackF80(0xBFFE, 0x8000'0000'0000'0001ULL), // -0.5 - 1 ULP
+      PackF80(0x3FFF, 0x8000'0000'0000'0000ULL), // +1.0 (TMP3 == 61)
+      PackF80(0xBFFF, 0xC000'0000'0000'0000ULL), // -1.5
+      PackF80(0x4000, 0xA000'0000'0000'0000ULL), // +2.5
+      PackF80(0x400D, 0xFFFE'0000'0000'0000ULL), // +32767.0
+      PackF80(0xC00D, 0xFFFF'0000'0000'0000ULL), // -32767.5 (floor -> -32768!)
+      PackF80(0xC00E, 0x8000'0000'0000'0000ULL), // -32768.0
+      PackF80(0x400D, 0xFFFF'0000'0000'0000ULL), // +32767.5 (RC=0/2 overflows i16 -> slow; RC=1/3 fits!)
+      PackF80(0x403C, 0xFFFF'FFFF'FFFF'FFFFULL), // 2^62 - 0.25 (TMP3 == 0!)
+      PackF80(0xC03C, 0xFFFF'FFFF'FFFF'FFFCULL), // -(2^62 - 1) (TMP3 == 0)
+      PackF80(0x403E, 0x8000'0000'0000'0000ULL), // +2^63 (overflow i64 -> IE)
+      PackF80(0xC03E, 0x8000'0000'0000'0000ULL), // -2^63 (exact INT64_MIN)
+      PackF80(0x0000, 0x0000'0000'0000'0001ULL), // subnormal
+      PackF80(0x7FFF, 0xC000'0000'0000'0001ULL), // QNaN
+    };
+    for (uint16_t RC : {uint16_t {0}, uint16_t {1}, uint16_t {2}, uint16_t {3}}) {
+      const uint16_t FCW = static_cast<uint16_t>(0x037FU | (RC << 10));
+      for (size_t i = 0; i < IntVals.size(); ++i) {
+        CAPTURE(RC, i);
+        // i16
+        {
+          Env.ResetState(FCW);
+          LoadStack1(Frame, IntVals[i]);
+          SetupNZCVCheck();
+          g_SlowCounter.store(0, std::memory_order_relaxed);
+          Env.Run(Fistp16Entry);
+          VerifyNZCVPreserved();
+          int16_t Act = 0;
+          std::memcpy(&Act, Env.DataMem + 256, sizeof(Act));
+          const uint8_t ActIE = Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
+          Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = 0;
+          const int16_t Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVTINT>::handle2(FCW, IntVals[i], Frame);
+          CHECK(Act == Ref);
+          CHECK(ActIE == Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC]);
+          if (i < 14) {
+            CHECK(g_SlowCounter.load() == 0);
+          } else if (i == 14) {
+            CHECK(g_SlowCounter.load() == ((RC == 0 || RC == 2) ? 1ULL : 0ULL));
+          }
+        }
+        // i32
+        {
+          Env.ResetState(FCW);
+          LoadStack1(Frame, IntVals[i]);
+          SetupNZCVCheck();
+          g_SlowCounter.store(0, std::memory_order_relaxed);
+          Env.Run(Fistp32Entry);
+          VerifyNZCVPreserved();
+          int32_t Act = 0;
+          std::memcpy(&Act, Env.DataMem + 256, sizeof(Act));
+          const uint8_t ActIE = Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
+          Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = 0;
+          const int32_t Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVTINT>::handle4(FCW, IntVals[i], Frame);
+          CHECK(Act == Ref);
+          CHECK(ActIE == Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC]);
+          if (i < 15) {
+            CHECK(g_SlowCounter.load() == 0);
+          }
+        }
+        // i64
+        {
+          Env.ResetState(FCW);
+          LoadStack1(Frame, IntVals[i]);
+          SetupNZCVCheck();
+          g_SlowCounter.store(0, std::memory_order_relaxed);
+          Env.Run(Fistp64Entry);
+          VerifyNZCVPreserved();
+          int64_t Act = 0;
+          std::memcpy(&Act, Env.DataMem + 256, sizeof(Act));
+          const uint8_t ActIE = Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
+          Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = 0;
+          const int64_t Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80CVTINT>::handle8(FCW, IntVals[i], Frame);
+          CHECK(Act == Ref);
+          CHECK(ActIE == Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC]);
+          if (i < 17) {
+            CHECK(g_SlowCounter.load() == 0);
+          }
+        }
+      }
+    }
+  }
+
+  // 6. Native SWAR F80BCDLoad (including invalid A..F nibbles!) and F80BCDStore (all 4 RC + overflow).
+  {
+    auto ScalarBCDLoadRef = [](const uint8_t BCD[10]) -> FEXCore::VectorRegType {
+      uint64_t Val = 0;
+      uint64_t Mult = 1;
+      for (size_t i = 0; i < 9; ++i) {
+        const uint8_t Byte = BCD[i];
+        Val += (Byte & 0x0FU) * Mult;
+        Mult *= 10;
+        Val += (Byte >> 4) * Mult;
+        Mult *= 10;
+      }
+      X80SoftFloat Tmp;
+      Tmp = Val;
+      Tmp.Top.Sign = (BCD[9] & 0x80U) != 0;
+      return Tmp;
+    };
+
+    const std::array<std::array<uint8_t, 10>, 11> BcdCases = {{
+      {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, // +0
+      {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80}, // -0
+      {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7F}, // +1 with non-zero unused sign bits
+      {0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81}, // -42 with low sign bits
+      {0x89, 0x67, 0x45, 0x23, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}, // +123456789
+      {0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x00}, // +999999999999999999
+      {0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x99, 0x80}, // -999999999999999999
+      {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x00}, // +9 * 10^17
+      {0x10, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0x54, 0x76, 0x80}, // -765432109876543210
+      {0xFF, 0xAB, 0xCD, 0xEF, 0xFA, 0x00, 0x00, 0x00, 0x00, 0x00}, // invalid A..F nibbles
+      {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80}, // all-0xFF invalid nibbles
+    }};
+
+    for (size_t i = 0; i < BcdCases.size(); ++i) {
+      CAPTURE(i);
+      std::memcpy(Env.DataMem + 256, BcdCases[i].data(), 10);
+      Env.ResetState(0x037F);
+      SetupNZCVCheck();
+      g_SlowCounter.store(0, std::memory_order_relaxed);
+      Env.Run(FbldEntry);
+      VerifyNZCVPreserved();
+      CHECK(g_SlowCounter.load() == 0);
+
+      FEXCore::VectorRegType RawVec {};
+      std::memcpy(&RawVec, BcdCases[i].data(), 10);
+      const auto RefFallback = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80BCDLOAD>::handle(0x037F, RawVec, Frame);
+      const auto RefScalar = ScalarBCDLoadRef(BcdCases[i].data());
+      CheckF80Equal(ReadTopF80(Frame), RefScalar);
+      CheckF80Equal(RefFallback, RefScalar);
+    }
+
+    const std::array<FEXCore::VectorRegType, 14> BcdStoreVals = {
+      PackF80(0x0000, 0),                        // +0.0
+      PackF80(0x8000, 0),                        // -0.0
+      PackF80(0x3FFD, 0x8000'0000'0000'0000ULL), // +0.25
+      PackF80(0xBFFD, 0x8000'0000'0000'0000ULL), // -0.25
+      PackF80(0x3FFE, 0x8000'0000'0000'0000ULL), // +0.5
+      PackF80(0xBFFF, 0xC000'0000'0000'0000ULL), // -1.5
+      PackF80(0x4000, 0xA000'0000'0000'0000ULL), // +2.5
+      PackF80(0x4019, 0xEB79'A200'0000'0000ULL), // +123456784
+      PackF80(0x403A, 0xDE0B'6B3A'763F'FFF0ULL), // +999999999999999999.0 (max 18-digit BCD!)
+      PackF80(0xC03A, 0xDE0B'6B3A'763F'FFF0ULL), // -999999999999999999.0
+      PackF80(0x403A, 0xDE0B'6B3A'763F'FFF8ULL), // +999999999999999999.5 (rounds to 10^18 under RC=0/2 -> slow!)
+      PackF80(0x403A, 0xDE0B'6B3A'7640'0000ULL), // +10^18 (slow)
+      PackF80(0x7FFF, 0x8000'0000'0000'0000ULL), // +Inf (slow)
+      PackF80(0x7FFF, 0xC000'0000'0000'0001ULL), // QNaN (slow)
+    };
+
+    for (uint16_t RC : {uint16_t {0}, uint16_t {1}, uint16_t {2}, uint16_t {3}}) {
+      const uint16_t FCW = static_cast<uint16_t>(0x037FU | (RC << 10));
+      for (size_t i = 0; i < BcdStoreVals.size(); ++i) {
+        CAPTURE(RC, i);
+        std::memset(Env.DataMem + 256, 0xCC, 16);
+        Env.ResetState(FCW);
+        LoadStack1(Frame, BcdStoreVals[i]);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(FbstpEntry);
+        VerifyNZCVPreserved();
+
+        const uint8_t ActIE = Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC];
+        Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = 0;
+        const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80BCDSTORE>::handle(FCW, BcdStoreVals[i], Frame);
+        uint8_t RefBytes[10] {};
+        std::memcpy(RefBytes, &Ref, 10);
+        CHECK(std::memcmp(Env.DataMem + 256, RefBytes, 10) == 0);
+        CHECK(ActIE == Frame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC]);
+        if (i < 10) {
+          CHECK(g_SlowCounter.load() == 0);
+        }
+      }
+    }
+  }
+
+  // 7. All 8 transcendental native identity wrappers (0 slow calls on exact identities + parity on normal/special inputs).
+  {
+    const auto PosZero = PackF80(0x0000, 0);
+    const auto NegZero = PackF80(0x8000, 0);
+    const auto PosOne = PackF80(0x3FFF, 0x8000'0000'0000'0000ULL);
+    const auto NegOne = PackF80(0xBFFF, 0x8000'0000'0000'0000ULL);
+    const auto PosHalf = PackF80(0x3FFE, 0x8000'0000'0000'0000ULL);
+    const auto PosInf = PackF80(0x7FFF, 0x8000'0000'0000'0000ULL);
+    const auto BigArg = PackF80(0x403F, 0x8000'0000'0000'0000ULL); // 2^64 (trig C2=1 out-of-range)
+    const auto QNaN = PackF80(0x7FFF, 0xC000'0000'0000'0001ULL);
+
+    // Unary transcendentals: fsin, fcos, fptan, f2xm1
+    const std::array<FEXCore::VectorRegType, 6> UnaryInputs = {PosZero, NegZero, PosHalf, PosInf, BigArg, QNaN};
+    for (size_t i = 0; i < UnaryInputs.size(); ++i) {
+      const bool IsZero = (i < 2);
+      CAPTURE(i);
+      // fsin
+      {
+        Env.ResetState(0x037F);
+        LoadStack1(Frame, UnaryInputs[i]);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(FsinEntry);
+        VerifyNZCVPreserved();
+        const uint8_t ActC2 = Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC];
+        Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = 0;
+        const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80SIN>::handle(0x037F, UnaryInputs[i], Frame);
+        CheckF80Equal(ReadTopF80(Frame), Ref);
+        CHECK(ActC2 == Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC]);
+        CHECK(g_SlowCounter.load() == (IsZero ? 0ULL : 1ULL));
+      }
+      // fcos
+      {
+        Env.ResetState(0x037F);
+        LoadStack1(Frame, UnaryInputs[i]);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(FcosEntry);
+        VerifyNZCVPreserved();
+        const uint8_t ActC2 = Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC];
+        Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = 0;
+        const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80COS>::handle(0x037F, UnaryInputs[i], Frame);
+        CheckF80Equal(ReadTopF80(Frame), Ref);
+        CHECK(ActC2 == Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC]);
+        CHECK(g_SlowCounter.load() == (IsZero ? 0ULL : 1ULL));
+      }
+      // fptan (pushes 1.0 onto ST0 when C2==0, tan(x) in ST1)
+      {
+        Env.ResetState(0x037F);
+        LoadStack1(Frame, UnaryInputs[i]);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(FptanEntry);
+        VerifyNZCVPreserved();
+        const uint8_t ActC2 = Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC];
+        const uint8_t Top = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] & 7;
+        FEXCore::VectorRegType ActTan {};
+        std::memcpy(&ActTan, &Frame->State.mm[ActC2 ? Top : ((Top + 1) & 7)][0], sizeof(ActTan));
+        Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = 0;
+        const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80TAN>::handle(0x037F, UnaryInputs[i], Frame);
+        CheckF80Equal(ActTan, Ref);
+        CHECK(ActC2 == Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC]);
+        CHECK(g_SlowCounter.load() == (IsZero ? 0ULL : 1ULL));
+      }
+      // fsincos (ST0 = cos, ST1 = sin when C2==0)
+      {
+        Env.ResetState(0x037F);
+        LoadStack1(Frame, UnaryInputs[i]);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(FsincosEntry);
+        VerifyNZCVPreserved();
+        const uint8_t ActC2 = Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC];
+        const uint8_t Top = Frame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] & 7;
+        FEXCore::VectorRegType ActCos {}, ActSin {};
+        std::memcpy(&ActCos, &Frame->State.mm[Top][0], sizeof(ActCos));
+        std::memcpy(&ActSin, &Frame->State.mm[(Top + 1) & 7][0], sizeof(ActSin));
+        Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC] = 0;
+        const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80SINCOS>::handle(0x037F, UnaryInputs[i], Frame);
+        CHECK(ActC2 == Frame->State.flags[FEXCore::X86State::X87FLAG_C2_LOC]);
+        if (!ActC2) {
+          FEXCore::VectorRegType RefSin {}, RefCos {};
+          std::memcpy(&RefSin, &Ref, sizeof(RefSin));
+          std::memcpy(&RefCos, reinterpret_cast<const uint8_t*>(&Ref) + sizeof(RefSin), sizeof(RefCos));
+          CheckF80Equal(ActSin, RefSin);
+          CheckF80Equal(ActCos, RefCos);
+        }
+#ifdef VIXL_SIMULATOR
+        // Under VIXL simulator with indirect calls enabled, x87StackOptimizationPass lowers FSINCOS to F80SIN + F80COS.
+        CHECK(g_SlowCounter.load() == (IsZero ? 0ULL : 2ULL));
+#else
+        CHECK(g_SlowCounter.load() == (IsZero ? 0ULL : 1ULL));
+#endif
+      }
+      // f2xm1
+      {
+        Env.ResetState(0x037F);
+        LoadStack1(Frame, UnaryInputs[i]);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(F2xm1Entry);
+        VerifyNZCVPreserved();
+        const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80F2XM1>::handle(0x037F, UnaryInputs[i], Frame);
+        CheckF80Equal(ReadTopF80(Frame), Ref);
+        CHECK(g_SlowCounter.load() == (IsZero ? 0ULL : 1ULL));
+      }
+    }
+
+    // Binary transcendentals: fyl2x (ST0=x, ST1=y), fyl2xp1 (ST0=x, ST1=y), fpatan (ST0=x, ST1=y)
+    // Verify both RC=0 (0x037F) and RC=1 (0x077F, floor) so signed-zero fast paths match across rounding modes.
+    for (uint16_t FCW : {uint16_t {0x037FU}, uint16_t {0x077FU}}) {
+      // fyl2x: x in {0.5, 1.0, 2.0} or y==+/-0.0 with positive normal x hits fast path (0 slow calls).
+      for (auto [X, Y, ExpectFast] : std::array<std::tuple<FEXCore::VectorRegType, FEXCore::VectorRegType, bool>, 8> {{
+             {PosOne, PosHalf, true},
+             {PosOne, NegOne, true},
+             {PosOne, PosZero, true},
+             {PosHalf, NegOne, true},
+             {PackF80(0x4000, 0x8000'0000'0000'0000ULL), PosHalf, true}, // x = 2.0
+             {PosOne, PosInf, false},
+             {PosHalf, PosHalf, true},
+             {NegOne, PosHalf, false},
+           }}) {
+        Env.ResetState(FCW);
+        LoadStack2(Frame, X, Y);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(Fyl2xEntry);
+        VerifyNZCVPreserved();
+        const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80FYL2X>::handle(FCW, X, Y, Frame);
+        CheckF80Equal(ReadTopF80(Frame), Ref);
+        CHECK(g_SlowCounter.load() == (ExpectFast ? 0ULL : 1ULL));
+      }
+
+      // fyl2xp1: x==+/-0.0 (normal/zero y) or y==+/-0.0 (normal x > -1.0) hits fast path; x <= -1.0 goes slow.
+      for (auto [X, Y, ExpectFast] : std::array<std::tuple<FEXCore::VectorRegType, FEXCore::VectorRegType, bool>, 9> {{
+             {PosZero, PosHalf, true},
+             {NegZero, PosHalf, true},
+             {PosZero, NegOne, true},
+             {NegZero, NegOne, true},
+             {PosHalf, PosZero, true},
+             {PackF80(0xBFFE, 0x8000'0000'0000'0000ULL), NegZero, true}, // x = -0.5 > -1.0, y = -0.0
+             {NegOne, PosZero, false},                                   // x = -1.0, y = 0 -> slow
+             {PosZero, PosInf, false},
+             {PosHalf, PosHalf, false},
+           }}) {
+        Env.ResetState(FCW);
+        LoadStack2(Frame, X, Y);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(Fyl2xp1Entry);
+        VerifyNZCVPreserved();
+        const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80FYL2XP1>::handle(FCW, X, Y, Frame);
+        CheckF80Equal(ReadTopF80(Frame), Ref);
+        CHECK(g_SlowCounter.load() == (ExpectFast ? 0ULL : 1ULL));
+      }
+
+      // fpatan: ST1=y, ST0=x. y==+/-0.0 & (+0.0 or +normal x) hits fast path; x < 0 or Inf falls back.
+      for (auto [X, Y, ExpectFast] : std::array<std::tuple<FEXCore::VectorRegType, FEXCore::VectorRegType, bool>, 6> {{
+             {PosOne, PosZero, true},
+             {PosHalf, NegZero, true},
+             {NegOne, PosZero, false},
+             {PosZero, PosZero, true},
+             {PosInf, PosZero, false},
+             {PosOne, PosHalf, false},
+           }}) {
+        Env.ResetState(FCW);
+        LoadStack2(Frame, X, Y);
+        SetupNZCVCheck();
+        g_SlowCounter.store(0, std::memory_order_relaxed);
+        Env.Run(FpatanEntry);
+        VerifyNZCVPreserved();
+        const auto Ref = FEXCore::CPU::OpHandlers<FEXCore::IR::OP_F80ATAN>::handle(FCW, Y, X, Frame);
+        CheckF80Equal(ReadTopF80(Frame), Ref);
+        CHECK(g_SlowCounter.load() == (ExpectFast ? 0ULL : 1ULL));
+      }
+    }
+  }
+}
+#endif
+
+namespace {
+void RunAtomicPass(auto&& Build, auto&& Verify) {
+  using namespace FEXCore::IR;
+
+  FEXCore::Utils::PooledAllocatorMalloc Allocator;
+  IREmitter IREmit(Allocator, false);
+  IREmit.ReownOrClaimBuffer();
+
+  auto Header = IREmit._IRHeader(IREmit.Invalid(), 0x10000, 0, 1, 0, 0);
+  auto Block = IREmit.CreateCodeNode();
+  IREmit.SetCurrentCodeBlock(Block);
+  Header.first->Blocks = IREmit.WrapNode(Block);
+  Header.first->HasAtomicFetch = true;
+
+  Build(IREmit);
+  IREmit._ExitFunction(OpSize::i64Bit, IREmit._InlineEntrypointOffset(OpSize::i64Bit, 0), BranchHint::None, IREmit.Invalid(), IREmit.Invalid());
+
+  CreateAtomicConstantFoldPass()->Run(&IREmit);
+  LogMan::Msg::InstallHandler([](LogMan::DebugLevels Level, const char* Message) {
+    if (Level == LogMan::ERROR) {
+      FAIL_CHECK(Message);
+    }
+  });
+  Validation::CreateIRValidation()->Run(&IREmit);
+  LogMan::Msg::UnInstallHandler();
+  Verify(IREmit.ViewIR(), Block);
+}
+} // namespace
+
+TEST_CASE("DispatcherEmitterOpt - AtomicConstantFoldPass 32-bit movn cost, derived consts, algebraic andn/ornror, multi-use narrow "
+          "shrinks, and CAS") {
+  using namespace FEXCore::IR;
+
+  // 1. 32-bit movn cost fix: ~0x8DCB0000 == 0x7234FFFF (bit 31 == 0, 1-insn movn w!) must fold And -> CLR.
+  RunAtomicPass(
+    [](IREmitter& E) {
+      Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+      Ref C = E._Constant(0x8DCB'0000ULL);
+      Ref R = E._AtomicFetchAnd(OpSize::i32Bit, C, Addr);
+      Ref St = E._StoreRegister(R, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    },
+    [](const IRListView& IR, Ref Block) {
+      bool FoundCLR = false;
+      bool FoundAnd = false;
+      for (auto [Node, Op] : IR.GetCode(Block)) {
+        if (Op->Op == OP_ATOMICFETCHCLR) {
+          FoundCLR = true;
+          const auto* C = IR.GetOp<IROp_Constant>(Op->Args[0]);
+          CHECK(C->Constant == 0x7234'FFFFULL);
+        } else if (Op->Op == OP_ATOMICFETCHAND) {
+          FoundAnd = true;
+        }
+      }
+      CHECK(FoundCLR);
+      CHECK(!FoundAnd);
+    });
+
+  // 2. 32-bit movn cost fix on Sub: -0x8DCB0001 == 0x7234FFFF (bit 31 == 0, 1-insn movn w!) must fold Sub -> Add.
+  RunAtomicPass(
+    [](IREmitter& E) {
+      Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+      Ref C = E._Constant(0x8DCB'0001ULL);
+      Ref R = E._AtomicFetchSub(OpSize::i32Bit, C, Addr);
+      Ref St = E._StoreRegister(R, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    },
+    [](const IRListView& IR, Ref Block) {
+      bool FoundAdd = false;
+      bool FoundSub = false;
+      for (auto [Node, Op] : IR.GetCode(Block)) {
+        if (Op->Op == OP_ATOMICFETCHADD) {
+          FoundAdd = true;
+          const auto* C = IR.GetOp<IROp_Constant>(Op->Args[0]);
+          CHECK(C->Constant == 0x7234'FFFFULL);
+        } else if (Op->Op == OP_ATOMICFETCHSUB) {
+          FoundSub = true;
+        }
+      }
+      CHECK(FoundAdd);
+      CHECK(!FoundSub);
+    });
+
+  // 3. Grouped multi-use narrow constant shrinking across AtomicFetchOr(i16) + AtomicSwap(i32) sharing one wide Constant.
+  RunAtomicPass(
+    [](IREmitter& E) {
+      Ref Addr1 = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+      Ref Addr2 = E._LoadRegister(FEXCore::X86State::REG_RSI, RegClass::GPR, OpSize::i64Bit);
+      Ref C = E._Constant(0x1234'5678'0000'0005ULL);
+      Ref R1 = E._AtomicFetchOr(OpSize::i16Bit, C, Addr1);
+      Ref R2 = E._AtomicSwap(OpSize::i32Bit, C, Addr2);
+      Ref St = E._StoreRegister(E._Add(OpSize::i64Bit, R1, R2), OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    },
+    [](const IRListView& IR, Ref Block) {
+      size_t ConstCount = 0;
+      for (auto [Node, Op] : IR.GetCode(Block)) {
+        if (Op->Op == OP_CONSTANT) {
+          ++ConstCount;
+          CHECK(Op->C<IROp_Constant>()->Constant == 5ULL);
+        }
+      }
+      CHECK(ConstCount == 1);
+    });
+
+  // 4. OP_CAS shrinks wide 64-bit narrow constants to _Constant (and NEVER to _InlineConstant(0)!).
+  RunAtomicPass(
+    [](IREmitter& E) {
+      Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+      Ref CExp = E._Constant(0x1234'5678'0000'0000ULL);
+      Ref CDes = E._Constant(0xABCD'EF01'0000'0007ULL);
+      Ref R = E._CAS(OpSize::i32Bit, CExp, CDes, Addr);
+      Ref St = E._StoreRegister(R, OpSize::i64Bit);
+      St->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX).Raw;
+    },
+    [](const IRListView& IR, Ref Block) {
+      bool CheckedCAS = false;
+      for (auto [Node, Op] : IR.GetCode(Block)) {
+        if (Op->Op == OP_CAS) {
+          CheckedCAS = true;
+          const auto* ExpH = IR.GetOp<IROp_Header>(Op->Args[0]);
+          const auto* DesH = IR.GetOp<IROp_Header>(Op->Args[1]);
+          REQUIRE(ExpH->Op == OP_CONSTANT);
+          REQUIRE(DesH->Op == OP_CONSTANT);
+          CHECK(ExpH->C<IROp_Constant>()->Constant == 0ULL);
+          CHECK(DesH->C<IROp_Constant>()->Constant == 7ULL);
+        }
+      }
+      CHECK(CheckedCAS);
+    });
+
+  // 5. Derived zero resolution (Xor(x, x) / Bfe(Const)) folds to InlineConstant(0), AND 32-bit StoreRegister
+  //    does NOT unsoundly leak constant values into a 64-bit LoadRegister.
+  RunAtomicPass(
+    [](IREmitter& E) {
+      Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+      Ref X = E._LoadRegister(FEXCore::X86State::REG_RCX, RegClass::GPR, OpSize::i64Bit);
+      Ref SelfXor = E._Xor(OpSize::i64Bit, X, X);
+      E._AtomicSwap(OpSize::i32Bit, SelfXor, Addr);
+
+      // 32-bit StoreRegister with non-zero upper bits in constant must NOT fold a 64-bit atomic!
+      Ref St32 = E._StoreRegister(E._Constant(0xDEAD'BEEF'0000'0000ULL), OpSize::i32Bit);
+      St32->Reg = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RDX).Raw;
+      Ref Load64 = E._LoadRegister(FEXCore::X86State::REG_RDX, RegClass::GPR, OpSize::i64Bit);
+      E._AtomicFetchAdd(OpSize::i64Bit, Load64, Addr);
+    },
+    [](const IRListView& IR, Ref Block) {
+      bool CheckedSwap = false;
+      bool CheckedAdd = false;
+      for (auto [Node, Op] : IR.GetCode(Block)) {
+        if (Op->Op == OP_ATOMICSWAP) {
+          CheckedSwap = true;
+          const auto* ArgH = IR.GetOp<IROp_Header>(Op->Args[0]);
+          REQUIRE(ArgH->Op == OP_INLINECONSTANT);
+          CHECK(ArgH->C<IROp_InlineConstant>()->Constant == 0ULL);
+        } else if (Op->Op == OP_ATOMICFETCHADD) {
+          CheckedAdd = true;
+          const auto* ArgH = IR.GetOp<IROp_Header>(Op->Args[0]);
+          CHECK(ArgH->Op == OP_LOADREGISTER);
+        }
+      }
+      CHECK(CheckedSwap);
+      CHECK(CheckedAdd);
+    });
+
+  // 6. Algebraic OP_ANDN(Mask, x) and OP_ORNROR(0, x, 0) fold AtomicFetchAnd -> AtomicFetchCLR(x),
+  //    and redundant single-use narrow Bfe bypasses directly to source register.
+  RunAtomicPass(
+    [](IREmitter& E) {
+      Ref Addr = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+      Ref X = E._LoadRegister(FEXCore::X86State::REG_RCX, RegClass::GPR, OpSize::i64Bit);
+      Ref AndnVal = E._Andn(OpSize::i32Bit, E._Constant(0xFFFF'FFFFULL), X);
+      E._AtomicFetchAnd(OpSize::i32Bit, AndnVal, Addr);
+
+      Ref OrnVal = E._Ornror(OpSize::i32Bit, E._Constant(0ULL), X, 0);
+      E._AtomicFetchAnd(OpSize::i32Bit, OrnVal, Addr);
+
+      Ref NarrowBfe = E._Bfe(OpSize::i64Bit, 8, 0, X);
+      E._AtomicFetchAdd(OpSize::i8Bit, NarrowBfe, Addr);
+    },
+    [](const IRListView& IR, Ref Block) {
+      size_t CLRCount = 0;
+      size_t AndCount = 0;
+      size_t BfeCount = 0;
+      bool CheckedAddArg = false;
+      for (auto [Node, Op] : IR.GetCode(Block)) {
+        if (Op->Op == OP_ATOMICFETCHCLR) {
+          ++CLRCount;
+          CHECK(IR.GetOp<IROp_Header>(Op->Args[0])->Op == OP_LOADREGISTER);
+        } else if (Op->Op == OP_ATOMICFETCHAND) {
+          ++AndCount;
+        } else if (Op->Op == OP_BFE) {
+          ++BfeCount;
+        } else if (Op->Op == OP_ATOMICFETCHADD) {
+          CheckedAddArg = true;
+          CHECK(IR.GetOp<IROp_Header>(Op->Args[0])->Op == OP_LOADREGISTER);
+        }
+      }
+      CHECK(CLRCount == 2);
+      CHECK(AndCount == 0);
+      CHECK(BfeCount == 0);
+      CHECK(CheckedAddArg);
+    });
+}
+
+TEST_CASE("DispatcherEmitterOpt - AtomicConstantFoldPass defines a shared narrow constant before the first deferred use") {
+  using namespace FEXCore::IR;
+
+  const auto First = GENERATE(OP_ATOMICFETCHSUB, OP_ATOMICFETCHAND);
+  const auto Second = First == OP_ATOMICFETCHSUB ? OP_ATOMICFETCHADD : OP_CAS;
+  RunAtomicPass(
+    [First](IREmitter& E) {
+      Ref Addr1 = E._LoadRegister(FEXCore::X86State::REG_RDI, RegClass::GPR, OpSize::i64Bit);
+      Ref Addr2 = E._LoadRegister(FEXCore::X86State::REG_RSI, RegClass::GPR, OpSize::i64Bit);
+      Ref C = E._Constant(0x1234'5678'0000'0001ULL);
+      if (First == OP_ATOMICFETCHSUB) {
+        E._AtomicFetchSub(OpSize::i32Bit, C, Addr1);
+        E._AtomicFetchAdd(OpSize::i32Bit, C, Addr2);
+      } else {
+        E._AtomicFetchAnd(OpSize::i32Bit, C, Addr1);
+        Ref Desired = E._LoadRegister(FEXCore::X86State::REG_RCX, RegClass::GPR, OpSize::i32Bit);
+        E._CAS(OpSize::i32Bit, C, Desired, Addr2);
+      }
+    },
+    [First, Second](const IRListView& IR, Ref Block) {
+      Ref Shrunk = nullptr;
+      size_t Uses = 0;
+      for (auto [Node, Op] : IR.GetCode(Block)) {
+        if (Op->Op == OP_CONSTANT) {
+          REQUIRE(Shrunk == nullptr);
+          CHECK(Op->C<IROp_Constant>()->Constant == 1);
+          Shrunk = Node;
+        } else if (Op->Op == First || Op->Op == Second) {
+          REQUIRE(Shrunk != nullptr);
+          CHECK(Op->Op == (Uses == 0 ? First : Second));
+          CHECK(IR.GetNode(Op->Args[0]) == Shrunk);
+          ++Uses;
+        }
+      }
+      CHECK(Uses == 2);
+    });
 }

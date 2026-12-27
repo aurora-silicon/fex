@@ -210,14 +210,13 @@ struct OpHandlers<IR::OP_F80F2XM1> {
 private:
   [[gnu::noinline]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    X87Math::Unrounded Value {};
-    X87Math::F2XM1(&Value, Src1); // Again. A value that is passed would cost the fast path a stack frame.
-
     ScopedSoftFloatState State {FCW, Frame, true};
     X80SoftFloat Result;
     if (X87Math::SpecialF2XM1(&Result, &State.State, Src1)) {
       return Result;
     }
+    X87Math::Unrounded Value {};
+    X87Math::F2XM1(&Value, Src1); // Again. A value that is passed would cost the fast path a stack frame.
     if (Value.Error && X80SoftFloat(Src1).Top.Exponent < 16383 - 23) {
       // Subtracting 1 at the end costs too many bits for small numbers. The estimate is better.
       Value.Error = 0;
@@ -243,14 +242,13 @@ struct OpHandlers<IR::OP_F80TAN> {
 private:
   [[gnu::noinline]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    X87Math::Unrounded Value {};
-    X87Math::FPTAN(&Value, Src1); // Again. A value that is passed would cost the fast path a stack frame.
-
     ScopedSoftFloatState State {FCW, Frame, true};
     X80SoftFloat Result;
     if (X87Math::SpecialFSIN(&Result, &State.State, Src1)) {
       return Result;
     }
+    X87Math::Unrounded Value {};
+    X87Math::FPTAN(&Value, Src1); // Again. A value that is passed would cost the fast path a stack frame.
     return X87Math::Choose(FCW, Value, X80SoftFloat::FTAN(&State.State, Src1));
   }
 };
@@ -293,14 +291,13 @@ struct OpHandlers<IR::OP_F80SIN> {
 private:
   [[gnu::noinline]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    X87Math::Unrounded Value {};
-    X87Math::FSINOrFCOS(&Value, Src1, 0); // Again. A value that is passed would cost the fast path a stack frame.
-
     ScopedSoftFloatState State {FCW, Frame, true};
     X80SoftFloat Result;
     if (X87Math::SpecialFSIN(&Result, &State.State, Src1)) {
       return Result;
     }
+    X87Math::Unrounded Value {};
+    X87Math::FSINOrFCOS(&Value, Src1, 0); // Again. A value that is passed would cost the fast path a stack frame.
     return X87Math::Choose(FCW, Value, X80SoftFloat::FSIN(&State.State, Src1));
   }
 };
@@ -320,14 +317,13 @@ struct OpHandlers<IR::OP_F80COS> {
 private:
   [[gnu::noinline]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    X87Math::Unrounded Value {};
-    X87Math::FSINOrFCOS(&Value, Src1, 1); // Again. A value that is passed would cost the fast path a stack frame.
-
     ScopedSoftFloatState State {FCW, Frame, true};
     X80SoftFloat Result;
     if (X87Math::SpecialFCOS(&Result, &State.State, Src1)) {
       return Result;
     }
+    X87Math::Unrounded Value {};
+    X87Math::FSINOrFCOS(&Value, Src1, 1); // Again. A value that is passed would cost the fast path a stack frame.
     return X87Math::Choose(FCW, Value, X80SoftFloat::FCOS(&State.State, Src1));
   }
 };
@@ -347,15 +343,14 @@ struct OpHandlers<IR::OP_F80SINCOS> {
 private:
   [[gnu::noinline]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegPairType Slow(uint16_t FCW, VectorRegType Src1, FEXCore::Core::CpuStateFrame* Frame) {
-    X87Math::Unrounded SinValue {}, CosValue {};
-    // Again. Values that are passed would cost the fast path a stack frame.
-    const bool HasEstimate = X87Math::FSINCOS(&SinValue, &CosValue, Src1);
-
     ScopedSoftFloatState State {FCW, Frame, true};
     X80SoftFloat Sin, Cos;
     if (X87Math::SpecialFSIN(&Sin, &State.State, Src1) && X87Math::SpecialFCOS(&Cos, &State.State, Src1)) {
       return FEXCore::MakeVectorRegPair(Sin, Cos);
     }
+    X87Math::Unrounded SinValue {}, CosValue {};
+    // Again. Values that are passed would cost the fast path a stack frame.
+    const bool HasEstimate = X87Math::FSINCOS(&SinValue, &CosValue, Src1);
     if (!HasEstimate || !X87Math::Round(&Sin, FCW, SinValue)) {
       Sin = X87Math::Choose(FCW, SinValue, X80SoftFloat::FSIN(&State.State, Src1));
     }
@@ -459,14 +454,13 @@ struct OpHandlers<IR::OP_F80FYL2X> {
 private:
   [[gnu::noinline]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
-    X87Math::Unrounded Value {};
-    X87Math::FYL2X(&Value, Src1, Src2); // Again. A value that is passed would cost the fast path a stack frame.
-
     ScopedSoftFloatState State {FCW, Frame, true};
     X80SoftFloat Result;
     if (X87Math::SpecialFYL2X(&Result, &State.State, Src1, Src2)) {
       return Result;
     }
+    X87Math::Unrounded Value {};
+    X87Math::FYL2X(&Value, Src1, Src2); // Again. A value that is passed would cost the fast path a stack frame.
     return X87Math::Choose(FCW, Value, X80SoftFloat::FYL2X(&State.State, Src1, Src2));
   }
 };
@@ -486,14 +480,13 @@ struct OpHandlers<IR::OP_F80FYL2XP1> {
 private:
   [[gnu::noinline]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
-    X87Math::Unrounded Value {};
-    X87Math::FYL2XP1(&Value, Src1, Src2); // Again. A value that is passed would cost the fast path a stack frame.
-
     ScopedSoftFloatState State {FCW, Frame, true};
     X80SoftFloat Result;
     if (X87Math::SpecialFYL2XP1(&Result, &State.State, Src1, Src2)) {
       return Result;
     }
+    X87Math::Unrounded Value {};
+    X87Math::FYL2XP1(&Value, Src1, Src2); // Again. A value that is passed would cost the fast path a stack frame.
     if (Value.Error && X80SoftFloat(Src1).Top.Exponent < 16383 - 24) {
       // Adding 1 first costs too many bits for small numbers. The estimate is better.
       Value.Error = 0;
@@ -519,14 +512,13 @@ struct OpHandlers<IR::OP_F80ATAN> {
 private:
   [[gnu::noinline]]
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, VectorRegType Src1, VectorRegType Src2, FEXCore::Core::CpuStateFrame* Frame) {
-    X87Math::Unrounded Value {};
-    X87Math::FPATAN(&Value, Src1, Src2); // Again. A value that is passed would cost the fast path a stack frame.
-
     ScopedSoftFloatState State {FCW, Frame, true};
     X80SoftFloat Result;
     if (X87Math::SpecialFPATAN(&Result, &State.State, FCW, Src1, Src2)) {
       return Result;
     }
+    X87Math::Unrounded Value {};
+    X87Math::FPATAN(&Value, Src1, Src2); // Again. A value that is passed would cost the fast path a stack frame.
     return X87Math::Choose(FCW, Value, X80SoftFloat::FATAN(&State.State, Src1, Src2));
   }
 };
@@ -687,9 +679,75 @@ template<>
 struct OpHandlers<IR::OP_F80BCDSTORE> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src1q, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    X80SoftFloat Src1 = Src1q;
+    const X80SoftFloat Src1 = Src1q;
+    const bool Negative = Src1.Top.Sign;
+
+    // Fast path: +/-0.0 or finite number whose rounded magnitude fits in 18 BCD digits (< 10^18).
+    uint64_t Mag = 0;
+    bool FastValid = false;
+    if (Src1.Top.Exponent == 0 && Src1.Significand == 0) {
+      FastValid = true;
+    } else {
+      X80SoftFloat Rounded;
+      if (X87Math::FRNDINT(&Rounded, FCW, Src1)) [[likely]] {
+        if (Rounded.Top.Exponent == 0 && Rounded.Significand == 0) {
+          FastValid = true;
+        } else if (Rounded.Top.Exponent >= 0x3FFF && Rounded.Top.Exponent <= 0x403A) {
+          Mag = Rounded.Significand >> (0x403E - Rounded.Top.Exponent);
+          FastValid = (Mag < 1'000'000'000'000'000'000ULL);
+        }
+      }
+    }
+
+    if (FastValid) [[likely]] {
+      return EncodeBCD(Mag, Negative);
+    }
+
+    return Slow(FCW, Src1, Negative, Frame);
+  }
+
+private:
+  [[gnu::always_inline]]
+  static VectorRegType EncodeBCD(uint64_t Mag, bool Negative) {
+    X80SoftFloat Rv;
+    if (Mag == 0) {
+      Rv.Significand = 0;
+      Rv.Top.Raw = Negative ? 0x8000U : 0U;
+      return Rv;
+    }
+
+    const uint64_t Top2 = Mag / 10'000'000'000'000'000ULL;
+    const uint64_t Rem16 = Mag - Top2 * 10'000'000'000'000'000ULL;
+    const uint32_t Top2Tens = static_cast<uint32_t>((Top2 * 205U) >> 11);
+    const uint16_t Byte8 = static_cast<uint16_t>(Top2 + Top2Tens * 6U);
+
+    const uint64_t Hi8 = Rem16 / 100'000'000ULL;
+    const uint64_t Lo8 = Rem16 - Hi8 * 100'000'000ULL;
+    const uint64_t W3 = (Hi8 * 0xD1B71759ULL) >> 45;
+    const uint64_t W1 = (Lo8 * 0xD1B71759ULL) >> 45;
+    const uint64_t P1 = (W3 << 32) | W1;
+    const uint64_t P0 = ((Hi8 << 32) | Lo8) - P1 * 10000ULL;
+
+    const uint64_t Q0 = ((P0 * 5243ULL) >> 19) & 0x0000'00FF'0000'00FFULL;
+    const uint64_t R0 = P0 - Q0 * 100ULL;
+    const uint64_t Q1 = ((P1 * 5243ULL) >> 19) & 0x0000'00FF'0000'00FFULL;
+    const uint64_t R1 = P1 - Q1 * 100ULL;
+
+    const uint64_t Even = R0 | (R1 << 16);
+    const uint64_t Odd = Q0 | (Q1 << 16);
+    const uint64_t TensEven = ((Even * 205ULL) >> 11) & 0x000F'000F'000F'000FULL;
+    const uint64_t TensOdd = ((Odd * 205ULL) >> 11) & 0x000F'000F'000F'000FULL;
+    const uint64_t BCDEven = Even + (TensEven << 2) + (TensEven << 1);
+    const uint64_t BCDOdd = Odd + (TensOdd << 2) + (TensOdd << 1);
+
+    Rv.Significand = BCDEven | (BCDOdd << 8);
+    Rv.Top.Raw = static_cast<uint16_t>((Negative ? 0x8000U : 0U) | Byte8);
+    return Rv;
+  }
+
+  [[gnu::noinline]]
+  FEXCORE_PRESERVE_ALL_ATTR static VectorRegType Slow(uint16_t FCW, X80SoftFloat Src1, bool Negative, FEXCore::Core::CpuStateFrame* Frame) {
     ScopedSoftFloatState State {FCW, Frame};
-    bool Negative = Src1.Top.Sign;
 
     Src1 = X80SoftFloat::FRNDINT(&State.State, Src1);
 
@@ -729,33 +787,22 @@ template<>
 struct OpHandlers<IR::OP_F80BCDLOAD> {
   FEXCORE_PRESERVE_ALL_ATTR static VectorRegType handle(uint16_t FCW, VectorRegType Src, FEXCore::Core::CpuStateFrame* Frame) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
-    uint8_t* Src1 = reinterpret_cast<uint8_t*>(&Src);
-    uint64_t BCD {};
-    // We walk through each uint8_t and pull out the BCD encoding
-    // Each 4bit split is a digit
-    // Only 0-9 is supported, A-F results in undefined data
-    // | 4 bit     | 4 bit    |
-    // | 10s place | 1s place |
-    // EG 0x48 = 48
-    // EG 0x4847 = 4847
-    // This gives us an 18digit value encoded in BCD
-    // The last byte lets us know if it negative or not
-    for (size_t i = 0; i < 9; ++i) {
-      uint8_t Digit = Src1[8 - i];
-      // First shift our last value over
-      BCD *= 100;
+    const X80SoftFloat Raw = Src;
 
-      // Add the tens place digit
-      BCD += (Digit >> 4) * 10;
+    // SWAR decode of packed BCD bytes 0..7 + byte 8 (bit-exact even for invalid A..F nibbles).
+    uint64_t Lo = Raw.Significand;
+    const uint64_t HiNibbles = (Lo >> 4) & 0x0F0F'0F0F'0F0F'0F0FULL;
+    Lo = Lo - (HiNibbles << 2) - (HiNibbles << 1);
+    Lo = ((Lo >> 8) & 0x00FF'00FF'00FF'00FFULL) * 100ULL + (Lo & 0x00FF'00FF'00FF'00FFULL);
+    Lo = ((Lo >> 16) & 0x0000'FFFF'0000'FFFFULL) * 10000ULL + (Lo & 0x0000'FFFF'0000'FFFFULL);
+    uint64_t BCD = (Lo >> 32) * 100'000'000ULL + (Lo & 0xFFFF'FFFFULL);
 
-      // Add the ones place digit
-      BCD += Digit & 0xF;
-    }
+    const uint32_t Byte8 = Raw.Top.Raw & 0xFFU;
+    const uint64_t Digit8 = Byte8 - ((Byte8 >> 4) * 6U);
+    BCD += Digit8 * 10'000'000'000'000'000ULL;
 
-    // Set negative flag once converted to x87
-    bool Negative = Src1[9] & 0x80;
+    const bool Negative = (Raw.Top.Raw & 0x8000U) != 0;
     X80SoftFloat Tmp;
-
     Tmp = BCD;
     Tmp.Top.Sign = Negative;
     return Tmp;
