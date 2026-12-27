@@ -649,6 +649,18 @@ TEST_CASE("DivColdStub - VIXL execution: signed 64-by-64 and 128-by-64 IDIV arit
 TEST_CASE("DivColdStub - VIXL #DE traps preserve guest registers, host SP, NZCV, and exact RIP") {
   DivTestEnv Env(/*IsInstCountCI=*/true);
 
+  SECTION("Constant divisors still trap on zero and INT64_MIN / -1 after a proven extension") {
+    // mov edx, 0; mov ebx, 0; div rbx
+    const auto Zero = Env.Compile({0xBA, 0, 0, 0, 0, 0xBB, 0, 0, 0, 0, 0x48, 0xF7, 0xF3}, 3);
+    SimDivState In {.RAX = 42, .RDX = 0, .RBX = 0, .NZCV = 0x5000'0000U};
+    CheckDivideErrorTrap(Env, RunCompiledBlockInVixl(Env, Zero.CompiledCode, In), In, Env.CodeRIP() + 10);
+
+    // cqo; mov rbx, -1; idiv rbx
+    const auto Overflow = Env.Compile({0x48, 0x99, 0x48, 0xC7, 0xC3, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0xF7, 0xFB}, 3);
+    SimDivState Min {.RAX = 1ULL << 63, .RDX = ~0ULL, .RBX = ~0ULL, .NZCV = 0xA000'0000U};
+    CheckDivideErrorTrap(Env, RunCompiledBlockInVixl(Env, Overflow.CompiledCode, Min), Min, Env.CodeRIP() + 9);
+  }
+
   SECTION("Unsigned DIV #DE traps (hot zero-divisor, cold zero-divisor, overflow)") {
     // div rbx (48 F7 F3)
     const auto Compiled = Env.Compile({0x48, 0xF7, 0xF3}, 1);

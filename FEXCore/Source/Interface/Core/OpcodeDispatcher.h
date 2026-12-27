@@ -644,6 +644,7 @@ public:
   void INCOp(OpcodeArgs);
   void DECOp(OpcodeArgs);
   void NEGOp(OpcodeArgs);
+  void Divide(OpcodeArgs, Ref Dividend, Ref Divisor, bool NarrowUpper, bool Signed);
   void DIVOp(OpcodeArgs);
   void IDIVOp(OpcodeArgs);
   void BSFOp(OpcodeArgs);
@@ -744,6 +745,8 @@ public:
   void BMI2Shift(OpcodeArgs);
   void BZHI(OpcodeArgs);
   void MULX(OpcodeArgs);
+  Ref GetConstantGPR(const X86Tables::DecodedOperand& Operand, uint64_t& Value);
+  void PDepExt(OpcodeArgs, bool Deposit);
   void PDEP(OpcodeArgs);
   void PEXT(OpcodeArgs);
   void RORX(OpcodeArgs);
