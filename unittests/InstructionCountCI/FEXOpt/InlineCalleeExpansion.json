@@ -193,7 +193,7 @@
     },
     "CRC32 hash loop callee with repz ret": {
       "x86InstructionCount": 8,
-      "ExpectedInstructionCount": 16,
+      "ExpectedInstructionCount": 15,
       "x86Insts": [
         "call .hash",
         "ret",
@@ -215,12 +215,11 @@
         "crc32cb w4, w4, w20",
         "cset x20, hs",
         "add x7, x7, #0x1 (1)",
-        "and x20, x20, #0x1",
         "subs w26, w5, #0x1 (1)",
         "rmif x20, #63, #nzCv",
         "mov x27, x5",
         "mov x5, x26",
-        "b.ne #-0x24",
+        "b.ne #-0x20",
         "add x8, x8, #0x8 (8)",
         "ldr x20, [x8], #8"
       ]

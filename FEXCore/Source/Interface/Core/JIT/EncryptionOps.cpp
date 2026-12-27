@@ -296,6 +296,26 @@ DEF_OP(VSha1P) {
   }
 }
 
+DEF_OP(VSha1SU0) {
+  auto Op = IROp->C<IR::IROp_VSha1SU0>();
+
+  const auto Dst = GetVReg(Node);
+  const auto Src1 = GetVReg(Op->Src1);
+  const auto Src2 = GetVReg(Op->Src2);
+  const auto Src3 = GetVReg(Op->Src3);
+
+  if (Dst == Src1) {
+    sha1su0(Dst, Src2, Src3);
+  } else if (Dst != Src2 && Dst != Src3) {
+    mov(Dst.Q(), Src1.Q());
+    sha1su0(Dst, Src2, Src3);
+  } else {
+    mov(VTMP1.Q(), Src1.Q());
+    sha1su0(VTMP1, Src2, Src3);
+    mov(Dst.Q(), VTMP1.Q());
+  }
+}
+
 DEF_OP(VSha1SU1) {
   auto Op = IROp->C<IR::IROp_VSha1SU1>();
 

@@ -115,10 +115,12 @@ namespace {
     case IR::OP_VSHA1C:
     case IR::OP_VSHA1M:
     case IR::OP_VSHA1P:
+    case IR::OP_VSHA1SU0:
     case IR::OP_VSHA1SU1:
     case IR::OP_VSHA256H:
     case IR::OP_VSHA256H2:
-    case IR::OP_VSHA256U0: return 0;
+    case IR::OP_VSHA256U0:
+    case IR::OP_VSHA256U1: return 0;
     default: return -1;
     }
   }
