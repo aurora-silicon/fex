@@ -25,6 +25,60 @@ namespace {
            IROp->C<IROp_Vector_FToI>()->Round == RoundMode::Host;
   }
 
+  // A signed 32-bit value is exact in binary64 and fits either FCVTZS destination.
+  bool IsSigned32Input(const IRListView& IR, const IROp_Float_FromGPR_S* Convert) {
+    if (Convert->SrcElementSize == OpSize::i32Bit) {
+      return true;
+    }
+    // FILD m16 sign-extends the word to a 64-bit GPR before conversion.
+    const auto* Src = IR.GetOp<IROp_Header>(Convert->Src);
+    return Src->Op == OP_SBFE && Src->Size == OpSize::i64Bit && Src->C<IROp_Sbfe>()->Width <= 32;
+  }
+
+  // Even an inexact FILD m64 produces an integral double. Keep the conversion
+  // itself, since it can round differently from the original integer.
+  bool IsIntegralF64(const IROp_Header* Op) {
+    return Op->Size == OpSize::i64Bit && Op->ElementSize == OpSize::i64Bit &&
+           (Op->Op == OP_FLOAT_FROMGPR_S || Op->Op == OP_VECTOR_FTOI || Op->Op == OP_FLOAT_F64TOIWITHMODE);
+  }
+
+  // Fold FILD followed by FIST(P), FISTTP or FSTP without changing the memory
+  // operation, its width or its ordering. Only the bits written by the store matter.
+  void FoldIntegerStore(IREmitter* IREmit, const IRListView& IR, Ref Store, const IROp_Header* Op) {
+    if (Op->Size != OpSize::i16Bit && Op->Size != OpSize::i32Bit) {
+      return;
+    }
+    static_assert(IROp_StoreMem::Value_Index == IROp_StoreMemTSO::Value_Index);
+    const auto Value = Op->Args[IROp_StoreMem::Value_Index];
+    const auto* Cvt = IR.GetOp<IROp_Header>(Value);
+    OrderedNodeWrapper Wide;
+    if (Cvt->Op == OP_FLOAT_TOGPR_ZS && Cvt->C<IROp_Float_ToGPR_ZS>()->SrcElementSize == OpSize::i64Bit) {
+      Wide = Cvt->C<IROp_Float_ToGPR_ZS>()->Scalar;
+    } else if (Cvt->Op == OP_FLOAT_FTOF && Op->Size == OpSize::i32Bit && Cvt->Size == OpSize::i32Bit &&
+               Cvt->C<IROp_Float_FToF>()->SrcElementSize == OpSize::i64Bit) {
+      Wide = Cvt->C<IROp_Float_FToF>()->Scalar;
+    } else {
+      return;
+    }
+
+    const auto* Source = IR.GetOp<IROp_Header>(Wide);
+    if (Source->Op != OP_FLOAT_FROMGPR_S || Source->Size != OpSize::i64Bit || !IsSigned32Input(IR, Source->C<IROp_Float_FromGPR_S>())) {
+      return;
+    }
+    const auto* FromInt = Source->C<IROp_Float_FromGPR_S>();
+    Ref Result = IR.GetNode(FromInt->Src);
+    if (Cvt->Op == OP_FLOAT_FTOF) {
+      if (IR.GetNode(Wide)->GetUses() != 1 || IR.GetNode(Value)->GetUses() != 1) {
+        return;
+      }
+      // The first conversion was exact. Round once at the narrowing site,
+      // since FLDCW may have changed the rounding mode since the FILD.
+      IREmit->SetWriteCursorBefore(IR.GetNode(Value));
+      Result = IREmit->_Float_FromGPR_S(OpSize::i32Bit, FromInt->SrcElementSize, Result);
+    }
+    IREmit->ReplaceNodeArgument(Store, IROp_StoreMem::Value_Index, Result);
+  }
+
   // Whether an operation does the same with any host rounding mode. This only has to know what usually is around FISTP and FRNDINT.
   bool IgnoresRounding(const IRListView& CurrentIR, const IROp_Header* IROp) {
     switch (IROp->Op) {
@@ -124,19 +178,7 @@ namespace {
     // Only a conversion to a smaller type rounds.
     case OP_FLOAT_FTOF: return IROp->ElementSize > IROp->C<IROp_Float_FToF>()->SrcElementSize;
     case OP_VFTOFSCALARINSERT: return IROp->ElementSize > IROp->C<IROp_VFToFScalarInsert>()->SrcElementSize;
-    case OP_FLOAT_FROMGPR_S: {
-      if (IROp->ElementSize != OpSize::i64Bit) {
-        return false;
-      }
-      const auto* Convert = IROp->C<IROp_Float_FromGPR_S>();
-      if (Convert->SrcElementSize <= OpSize::i32Bit) {
-        return true;
-      }
-      // FILD m16 sign-extends the word to a 64-bit GPR before conversion.
-      // Binary64 represents all such narrow integers exactly, unlike FILD m64.
-      const auto* Src = CurrentIR.GetOp<IROp_Header>(Convert->Src);
-      return Src->Op == OP_SBFE && Src->C<IROp_Sbfe>()->Width <= 32;
-    }
+    case OP_FLOAT_FROMGPR_S: return IROp->ElementSize == OpSize::i64Bit && IsSigned32Input(CurrentIR, IROp->C<IROp_Float_FromGPR_S>());
     // Everything else with a GPR result and without side effects: integer arithmetic, and moves and truncating conversions from FPRs
     default: return GetRegClass(IROp->Op) == RegClass::GPR && !HasSideEffects(IROp->Op);
     }
@@ -168,7 +210,20 @@ namespace {
 
       for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
         if (IROp->Op != OP_SETROUNDINGMODE) {
-          if (Change && !IsHostRounding(IROp) && !IgnoresRounding(CurrentIR, IROp)) {
+          if (IsHostRounding(IROp)) {
+            // FRNDINT or FILD already produced an integral value. Do this before
+            // expanding the rounding into a runtime dispatch on the control word.
+            const auto Input = IROp->C<IROp_Vector_FToI>()->Vector;
+            if (IsIntegralF64(CurrentIR.GetOp<IROp_Header>(Input))) {
+              IREmit->ReplaceUsesWithAfter(CodeNode, CurrentIR.GetNode(Input), CodeNode);
+              IREmit->Remove(CodeNode);
+            }
+            continue;
+          }
+          if (IROp->Op == OP_STOREMEM || IROp->Op == OP_STOREMEMTSO) {
+            FoldIntegerStore(IREmit, CurrentIR, CodeNode, IROp);
+          }
+          if (Change && !IgnoresRounding(CurrentIR, IROp)) {
             Change = nullptr;
           }
           continue;
@@ -178,6 +233,8 @@ namespace {
           const auto Mode = CurrentIR.GetOp<IROp_SetRoundingMode>(Change)->RoundMode;
           uint64_t RC {};
           const bool KnownNearest = IREmit->IsValueConstant(Mode, &RC) && RC == 0;
+          Ref LastInput = nullptr;
+          Ref LastRounded = nullptr;
           const auto End = CurrentIR.at(CodeNode);
           for (auto It = CurrentIR.at(Change); It != End; ++It) {
             auto [Node, Op] = It();
@@ -188,9 +245,15 @@ namespace {
                 Op->CW<IROp_Vector_FToI>()->Round = RoundMode::Nearest;
                 continue;
               }
-              IREmit->SetWriteCursorBefore(Node);
-              const Ref Rounded = IREmit->_Float_F64ToIWithMode(CurrentIR.GetNode(Op->C<IROp_Vector_FToI>()->Vector), CurrentIR.GetNode(Mode));
-              IREmit->ReplaceUsesWithAfter(Node, Rounded, Node);
+              // Multiple non-popping FISTs can read the same stack value.
+              // Reuse its rounding only inside this one control-word interval.
+              const Ref Input = CurrentIR.GetNode(Op->C<IROp_Vector_FToI>()->Vector);
+              if (Input != LastInput) {
+                IREmit->SetWriteCursorBefore(Node);
+                LastRounded = IREmit->_Float_F64ToIWithMode(Input, CurrentIR.GetNode(Mode));
+                LastInput = Input;
+              }
+              IREmit->ReplaceUsesWithAfter(Node, LastRounded, Node);
               IREmit->Remove(Node);
             } else if (Op->Op == OP_GUESTOPCODE) {
               Op->CW<IROp_GuestOpcode>()->RoundingInFCW = true;
