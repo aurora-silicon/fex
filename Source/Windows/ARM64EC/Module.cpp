@@ -1113,11 +1113,11 @@ void RevokeFusedEntriesInRangeLocked(uint64_t Address, uint64_t Size, uint32_t N
     FusedEntryGloballyRevoked.store(true, std::memory_order_release);
     for (auto& [TID, Thread] : Threads) {
       ApplyFusedEntryPointersToThread(Thread);
-      if (InvalidationTracker) {
-        InvalidationTracker->InvalidateAlignedInterval(Address, Size, false);
-      }
-      LogMan::Msg::IFmt("FEX: Revoked ARM64EC fused entry stubs (range {:X}..{:X}, prot {:X})", Range.Start, Range.End, NewProt);
     }
+    if (InvalidationTracker) {
+      InvalidationTracker->InvalidateAlignedInterval(Address, Size, false);
+    }
+    LogMan::Msg::IFmt("FEX: Revoked ARM64EC fused entry stubs (range {:X}..{:X}, prot {:X})", Range.Start, Range.End, NewProt);
   }
 }
 
@@ -1130,11 +1130,11 @@ void RevokeFusedNoFPEntriesInRangeLocked(uint64_t Address, uint64_t Size, uint32
     FusedNoFPEntryGloballyRevoked.store(true, std::memory_order_release);
     for (auto& [TID, Thread] : Threads) {
       ApplyFusedEntryPointersToThread(Thread);
-      if (InvalidationTracker) {
-        InvalidationTracker->InvalidateAlignedInterval(Address, Size, false);
-      }
-      LogMan::Msg::IFmt("FEX: Revoked ARM64EC NoFP fused leaf bridges (range {:X}..{:X}, prot {:X})", Range.Start, Range.End, NewProt);
     }
+    if (InvalidationTracker) {
+      InvalidationTracker->InvalidateAlignedInterval(Address, Size, false);
+    }
+    LogMan::Msg::IFmt("FEX: Revoked ARM64EC NoFP fused leaf bridges (range {:X}..{:X}, prot {:X})", Range.Start, Range.End, NewProt);
   }
 }
 
