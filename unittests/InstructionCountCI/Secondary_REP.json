@@ -585,15 +585,14 @@
       ]
     },
     "cmpss xmm0, xmm1, 3": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "0xf3 0x0f 0xc2"
       ],
       "ExpectedArm64ASM": [
         "fcmge s0, s16, s17",
         "fcmgt s1, s17, s16",
-        "orr v0.8b, v0.8b, v1.8b",
-        "mvn v0.8b, v0.8b",
+        "cmeq v0.2s, v0.2s, v1.2s",
         "mov v16.s[0], v0.s[0]"
       ]
     },

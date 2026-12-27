@@ -2729,13 +2729,12 @@
       ]
     },
     "cmpps xmm0, xmm1, 3": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": "0x0f 0xc2",
       "ExpectedArm64ASM": [
         "fcmge v0.4s, v16.4s, v17.4s",
         "fcmgt v1.4s, v17.4s, v16.4s",
-        "orr v16.16b, v0.16b, v1.16b",
-        "mvn v16.16b, v16.16b"
+        "cmeq v16.4s, v0.4s, v1.4s"
       ]
     },
     "cmpps xmm0, xmm1, 4": {
@@ -3532,7 +3531,7 @@
       ]
     },
     "psrlq mm0, mm1": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 11,
       "Comment": "0x0f 0xd3",
       "ExpectedArm64ASM": [
         "strb wzr, [x28, #1051]",
@@ -3542,9 +3541,8 @@
         "ldr d3, [x28, #1072]",
         "uqshl d0, d3, #57",
         "ushr d0, d0, #57",
-        "dup v0.2d, v0.d[0]",
-        "neg v0.2d, v0.2d",
-        "ushl v2.2d, v2.2d, v0.2d",
+        "neg d0, d0",
+        "ushl d2, d2, d0",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
@@ -3970,7 +3968,7 @@
       ]
     },
     "psllq mm0, mm1": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 10,
       "Comment": "0x0f 0xf3",
       "ExpectedArm64ASM": [
         "strb wzr, [x28, #1051]",
@@ -3980,8 +3978,7 @@
         "ldr d3, [x28, #1072]",
         "uqshl d0, d3, #57",
         "ushr d0, d0, #57",
-        "dup v0.2d, v0.d[0]",
-        "ushl v2.2d, v2.2d, v0.2d",
+        "ushl d2, d2, d0",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
