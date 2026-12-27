@@ -770,6 +770,19 @@ TEST_CASE("AluConversionArm64Opt - Direct IR ALU dead-constant fusion and edge c
     0ULL, 1ULL, 17ULL, ~0ULL, 0x7FFF'FFFFULL, 0x8000'0000ULL, 0x7FFF'FFFF'FFFF'FFFFULL, 0x8000'0000'0000'0000ULL,
   };
 
+#ifdef VIXL_DISASSEMBLER
+  SECTION("Flags-only SBB retains both inline zeros when the result is dead") {
+    for (const auto Size : {OpSize::i32Bit, OpSize::i64Bit}) {
+      const auto Code = Env.CompileDirectIR([&](IREmitter& E, OrderedNode*) {
+        Ref Zero = E._InlineConstant(0);
+        E._SbbNZCV(Size, Zero, Zero);
+        Env.EmitStopExit(E);
+      });
+      CHECK(CountContaining(SyntheticBody(Code.Disasm), Size == OpSize::i32Bit ? "ngcs wzr, wzr" : "ngcs xzr, xzr") == 1);
+    }
+  }
+#endif
+
   SECTION("Add / Sub: zero, imm12, neg-imm12, 24-bit split vs 16-bit non-split, 0 - x") {
     // 1. Add 64-bit with 24-bit multi-insn constant 0x12345 -> 2-step add, no movz/movk
     {

@@ -1291,9 +1291,26 @@ void OpDispatchBuilder::MOVMSKOpOne(OpcodeArgs) {
     return;
   }
 
-  Ref VMask = LoadAndCacheNamedVectorConstant(SrcSize, NAMED_VECTOR_MOVMASKB);
+  const auto MaskWidth = GetCanonicalMaskWidth(Src);
+  if (SrcSize == OpSize::i128Bit && MaskWidth >= OpSize::i32Bit) {
+    // Each byte in a comparison lane has the same sign. A qword mask
+    // needs just the two bytes straddling the lane boundary. For dwords,
+    // narrow four identical-bit groups from 32 to 16 to 8 to 4 bits.
+    Ref Packed = Src;
+    if (MaskWidth == OpSize::i64Bit) {
+      Packed = _VExtr(SrcSize, OpSize::i8Bit, Src, Src, 7);
+    } else if (MaskWidth == OpSize::i32Bit) {
+      Packed = _VUShrNI(SrcSize, OpSize::i64Bit, Src, 16);
+      Packed = _VUShrNI(SrcSize, OpSize::i32Bit, Packed, 8);
+      Packed = _VUShrNI(SrcSize, OpSize::i16Bit, Packed, 4);
+    }
+    StoreResultGPR(Op, _VExtractToGPR(SrcSize, OpSize::i16Bit, Packed, 0));
+    return;
+  }
 
-  auto VAnd = _VAnd(SrcSize, SignToByteMask(SrcSize, Src), VMask);
+  Ref VMask = LoadAndCacheNamedVectorConstant(SrcSize, NAMED_VECTOR_MOVMASKB);
+  Ref Mask = MaskWidth >= OpSize::i8Bit ? Src : _VCMPLTZ(SrcSize, OpSize::i8Bit, Src);
+  auto VAnd = _VAnd(SrcSize, Mask, VMask);
 
   if (SrcSize == OpSize::i64Bit) {
     // 64-bit VAnd zeroes bits [127:64], so a single 16-byte addv sums all 8 bit-weight lanes.

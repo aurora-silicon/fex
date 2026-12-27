@@ -609,6 +609,121 @@ TEST_CASE("MMX PSHUFW exhaustive sweep and 1-insn upgrades", "[VectorFlagsDispat
 #endif
 }
 
+TEST_CASE("PMOVMSKB packs canonical comparison lanes at their proven width", "[VectorFlagsDispatcherOpt][PMOVMSKB]") {
+  const fextl::vector<uint8_t> Dwords {0x66, 0x0F, 0x76, 0xC1};                              // pcmpeqd xmm0, xmm1
+  const fextl::vector<uint8_t> Qwords {0x66, 0x0F, 0x38, 0x29, 0xC1};                        // pcmpeqq xmm0, xmm1
+  const fextl::vector<uint8_t> Words {0x66, 0x0F, 0x75, 0xC1};                               // pcmpeqw xmm0, xmm1
+  const fextl::vector<uint8_t> Splat {0x66, 0x0F, 0x76, 0xC1, 0x66, 0x0F, 0x70, 0xC0, 0xAA}; // pcmpeqd; pshufd xmm0, xmm0, 0xaa
+  const fextl::vector<uint8_t> Raw {};
+  for (bool SVE : {false, true}) {
+    JITEnv Env({"PMOVMSKB", SVE}, true);
+    for (const auto* Prefix : {&Dwords, &Qwords, &Words, &Splat, &Raw}) {
+      auto Code = *Prefix;
+      Code.insert(Code.end(), {0x66, 0x0F, 0xD7, 0xC0, 0xC3}); // pmovmskb eax, xmm0; ret
+#if defined(VIXL_DISASSEMBLER)
+      const auto Lines = BodyBeforeRet(Env.CompileDisasm(Code));
+      // SVE256 merges the untouched YMM half, so a whole-register
+      // canonical mask is only guaranteed in the split XMM path.
+      if (!SVE && (Prefix == &Dwords || Prefix == &Qwords || Prefix == &Splat)) {
+        CHECK_FALSE(AnyLineContains(Lines, "addp "));
+        CHECK(CountContaining(Lines, "shrn ") == (Prefix == &Dwords ? 3 : 0));
+        CHECK(CountContaining(Lines, "ext ") == (Prefix == &Qwords ? 1 : 0));
+      }
+#endif
+      if (!Env.CanExecute) {
+        Env.CompileOnly(Code);
+        continue;
+      }
+
+      Env.LoadCode(Code);
+      const unsigned Bytes = Prefix == &Qwords ? 8 : Prefix == &Words ? 2 : Prefix == &Raw ? 1 : 4;
+      // Exhaust all comparison outcomes, including each qword independently.
+      const unsigned Count = Prefix == &Raw ? 16 : 1U << (16 / Bytes);
+      for (unsigned Pattern = 0; Pattern < Count; ++Pattern) {
+        YmmVal A {0x800000007FFFFFFFULL, 0xFFFFFFFF00000000ULL, 0x1234, 0x5678};
+        if (Prefix == &Raw) {
+          A[Pattern / 8] ^= 0x80ULL << (8 * (Pattern % 8));
+        }
+        YmmVal B = A;
+        uint64_t Expected = 0;
+        for (unsigned I = 0; I < 16; ++I) {
+          if (Prefix == &Raw) {
+            Expected |= ((A[I / 8] >> (8 * (I % 8) + 7)) & 1) << I;
+          } else if (Pattern & (1U << (I / Bytes))) {
+            Expected |= 1ULL << I;
+          } else {
+            B[I / 8] ^= 1ULL << (8 * (I % 8));
+          }
+        }
+        if (Prefix == &Splat) {
+          Expected = (Pattern & 4) ? 0xFFFF : 0;
+        }
+        Env.ResetRunState();
+        Env.SetYmm(0, A);
+        Env.SetYmm(1, B);
+        auto& Rax = Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX];
+        Rax = ~0ULL;
+        Env.Execute();
+        CHECK(Rax == Expected);
+      }
+    }
+  }
+}
+
+TEST_CASE("SBB self masks depend only on carry and set all six flags", "[VectorFlagsDispatcherOpt][Flags]") {
+  struct SbbCase {
+    uint64_t Mask;
+    fextl::vector<uint8_t> Code;
+  };
+  const SbbCase Cases[] = {
+    {0xFF, {0x18, 0xC0}},         // sbb al, al
+    {0xFF00, {0x18, 0xE4}},       // sbb ah, ah
+    {0xFFFF, {0x66, 0x19, 0xC0}}, // sbb ax, ax
+    {0xFFFFFFFF, {0x19, 0xC0}},   // sbb eax, eax
+    {~0ULL, {0x48, 0x19, 0xC0}},  // sbb rax, rax
+  };
+  for (const ModeSpec Mode :
+       {ModeSpec {"NoFlagM"}, ModeSpec {"FlagM", false, false, false, true}, ModeSpec {"APFLG", false, false, false, true, true}}) {
+    INFO(Mode.Name);
+    JITEnv Env(Mode, true);
+    for (const auto& [Mask, Sbb] : Cases) {
+      CAPTURE(Mask);
+#if defined(VIXL_DISASSEMBLER)
+      auto Live = Sbb;
+      Live.push_back(0xC3);
+      const auto Lines = BodyBeforeRet(Env.CompileDisasm(Live));
+      // VIXL prints SBCS Rd, ZR, ZR as NGCS Rd, ZR.
+      CHECK(CountContaining(Lines, "ngcs ") == 1);
+      const auto Ngcs = FindFirstContaining(Lines, Mask == ~0ULL ? "ngcs x" : "ngcs w");
+      REQUIRE(Ngcs.has_value());
+      CHECK(Lines[*Ngcs].ends_with(Mask == ~0ULL ? ", xzr" : ", wzr"));
+      CHECK_FALSE(AnyLineContains(Lines, "setf"));
+      CHECK_FALSE(AnyLineContains(Lines, "mrs "));
+#endif
+      if (!Env.CanExecute) {
+        continue;
+      }
+      for (bool FromAdd : {false, true}) {
+        fextl::vector<uint8_t> Code = FromAdd ? fextl::vector<uint8_t> {0x01, 0xF7} : fextl::vector<uint8_t> {0x39, 0xF7};
+        Code.insert(Code.end(), Sbb.begin(), Sbb.end());
+        Code.insert(Code.end(), {0xC1, 0xE2, 0x00, 0x9C, 0x5A, 0xC3}); // shl edx,0; pushfq; pop rdx; ret
+        Env.LoadCode(Code);
+        for (bool Borrow : {false, true}) {
+          for (uint64_t A : {0ULL, 0x7F7FULL, 0x8080ULL, 0xA5A5FFFF80007FFFULL, 0x0123456789ABCDEFULL, ~0ULL}) {
+            Env.ResetRunState(FromAdd ? (Borrow ? 0xFFFFFFFFU : 0U) : !Borrow, 1);
+            auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+            Regs[FEXCore::X86State::REG_RAX] = A;
+            Env.Execute();
+            const uint64_t Preserved = Mask == 0xFFFFFFFF ? 0 : (A & ~Mask);
+            CHECK(Regs[FEXCore::X86State::REG_RAX] == (Preserved | (Borrow ? Mask : 0)));
+            CHECK((Regs[FEXCore::X86State::REG_RDX] & FLAG_ALL6) == (FLAG_PF | (Borrow ? FLAG_CF | FLAG_AF | FLAG_SF : FLAG_ZF)));
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("PTEST, VPTEST, VTESTPS, VTESTPD MSR-free flags across modes", "[VectorFlagsDispatcherOpt][PTEST][VTESTP]") {
   const ModeSpec Modes[] = {
     {"AdvSIMD-NoFlagM", false, false, false, false, false}, {"AdvSIMD-FlagM", false, false, false, true, false},

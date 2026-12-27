@@ -673,7 +673,7 @@ TEST_CASE("FpcrRoundingFlagsOpt - Flags.cpp ARM64 codegen wins", "[FpcrRoundingF
     CHECK(CountContaining(Lines, "cinc ") >= 1);
   }
 
-  SECTION("Non-FlagM narrow SBB/ADC uses top-aligned hardware SUBS/ADDS and single-sbcs sbb al, al") {
+  SECTION("Non-FlagM narrow SBB/ADC uses top-aligned hardware SUBS/ADDS and a single NGCS for sbb al, al") {
     JITEnv Env({
       .SupportsFlagM = false,
       .SupportsAPFLG = false,
@@ -682,9 +682,9 @@ TEST_CASE("FpcrRoundingFlagsOpt - Flags.cpp ARM64 codegen wins", "[FpcrRoundingF
       .IsInstCountCI = true,
     });
 
-    // sbb al, al; ud2 -> sbcs without mrs/msr NZCV
+    // sbb al, al; ud2 -> ngcs wD, wzr without mrs/msr NZCV
     const auto SbbSelf = Env.CompileBytes({0x18, 0xC0, 0x0F, 0x0B});
-    CHECK(CountContaining(SbbSelf, "sbcs ") == 1);
+    CHECK(CountContaining(SbbSelf, "ngcs w") == 1);
     CHECK(CountContaining(SbbSelf, "mrs ") == 0);
     CHECK(CountContaining(SbbSelf, "msr nzcv") == 0);
 

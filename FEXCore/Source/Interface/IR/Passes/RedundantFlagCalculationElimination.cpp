@@ -304,7 +304,7 @@ private:
   template<bool kAPFLG>
   [[gnu::always_inline]] FlagInfo Classify(IROp_Header* Node);
   unsigned FlagsForCondClassType(CondClass Cond);
-  std::optional<unsigned> FoldTestSelect(IREmitter* IREmit, IRListView& IR, Ref Test, IROp_Header* H, Ref Select);
+  std::optional<unsigned> FoldTestSelect(IREmitter* IREmit, IRListView& IR, Ref Test, IROp_Header* H, Ref Select, uint64_t& Candidates);
   template<bool kDryRun>
   [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint8_t Traits);
   template<bool kAPFLG>
@@ -6892,7 +6892,8 @@ static std::optional<CondClass> MatchSetccByte(IRListView& IR, Ref Test, Ref Loa
 
 // Called after dead PF/AF users and unused ALU results have been removed.
 // The returned mask replaces the test's flag demand in the backward walk.
-std::optional<unsigned> DeadFlagCalculationEliminination::FoldTestSelect(IREmitter* IREmit, IRListView& IR, Ref Test, IROp_Header* H, Ref Select) {
+std::optional<unsigned> DeadFlagCalculationEliminination::FoldTestSelect(IREmitter* IREmit, IRListView& IR, Ref Test, IROp_Header* H,
+                                                                         Ref Select, uint64_t& Candidates) {
   if (!ReachesSelect(IR, Test, Select) || H->Size < OpSize::i8Bit || H->Size > OpSize::i64Bit) {
     return std::nullopt;
   }
@@ -6906,7 +6907,7 @@ std::optional<unsigned> DeadFlagCalculationEliminination::FoldTestSelect(IREmitt
     Imm = RHS->C<IROp_InlineConstant>()->Constant;
   } else if (RHS->Op == OP_CONSTANT && RHS->C<IROp_Constant>()->Pad == ConstPad::NoPad) {
     Imm = RHS->C<IROp_Constant>()->Constant;
-  } else if (!SelfTest) {
+  } else if (IsSub) {
     return std::nullopt;
   }
   const unsigned Bits = OpSizeAsBits(H->Size);
@@ -6915,6 +6916,45 @@ std::optional<unsigned> DeadFlagCalculationEliminination::FoldTestSelect(IREmitt
   const auto* SrcH = IR.GetOp<IROp_Header>(Src);
   if (SrcH->Op == OP_INLINECONSTANT || SrcH->Op == OP_INLINEENTRYPOINTOFFSET) {
     return std::nullopt;
+  }
+
+  // TST clears C and V. CMP against zero sets C and clears V. When
+  // this select is the last flag reader, a constant condition can also
+  // make an entire vector reduction (e.g. PTEST xmm0, xmm0) dead.
+  if (Bits >= 32 && (H->Op == OP_TESTNZ || (IsSub && Imm == 0)) && (SelH->Size == OpSize::i32Bit || SelH->Size == OpSize::i64Bit)) {
+    std::optional<bool> TakeTrue;
+    switch (Sel->Cond) {
+    case CondClass::UGE: TakeTrue = IsSub; break;
+    case CondClass::ULT: TakeTrue = !IsSub; break;
+    case CondClass::VS:
+    case CondClass::FU: TakeTrue = false; break;
+    case CondClass::VC:
+    case CondClass::FNU: TakeTrue = true; break;
+    default: break;
+    }
+    if (TakeTrue) {
+      const auto Value = *TakeTrue ? Sel->TrueVal : Sel->FalseVal;
+      const auto* ValueH = IR.GetOp<IROp_Header>(Value);
+      Ref Result;
+      IREmit->SetWriteCursorBefore(Select);
+      if (ValueH->Op == OP_INLINECONSTANT) {
+        const uint64_t C = ValueH->C<IROp_InlineConstant>()->Constant;
+        Result = IREmit->_Constant(SelH->Size == OpSize::i32Bit ? static_cast<uint32_t>(C) : C);
+      } else if (ValueH->Op == OP_LOADREGISTER) {
+        // Even an untaken CMOVcc r32 clears the upper 32 bits.
+        Result = IR.GetNode(Value);
+        if (SelH->Size == OpSize::i32Bit) {
+          Result = IREmit->_Bfe(OpSize::i64Bit, 32, 0, Result);
+          // The backward walk has already passed the new extract.
+          Candidates |= KIND_PARTIAL_REG;
+        }
+      } else {
+        return std::nullopt;
+      }
+      IREmit->ReplaceUsesWithAfter(Select, Result, IR.at(Select));
+      IREmit->Remove(Select);
+      return 0;
+    }
   }
 
   // Testing the byte or comparing it to 0/1 is exactly the original
@@ -6943,6 +6983,16 @@ std::optional<unsigned> DeadFlagCalculationEliminination::FoldTestSelect(IREmitt
   unsigned Bit;
   Ref Before = Test;
   if (Sel->Cond == CondClass::NEQ && !SelfTest && !IsSub && std::has_single_bit(Imm)) {
+    // Keep the low-half test of a packed PTEST for SimplifySingleHalfVectorTests.
+    // Extracting bit zero here would retain the dead carry reduction and CMTST.
+    if (Imm == 1 && Bits == 32 && Src->GetUses() == 1 && SrcH->Op == OP_VEXTRACTTOGPR && SrcH->Size == OpSize::i64Bit) {
+      const auto* Ext = SrcH->C<IROp_VExtractToGPR>();
+      const auto* Cmp = IR.GetOp<IROp_Header>(Ext->Vector);
+      if (Ext->Index == 0 && Cmp->Op == OP_VCMPTST && Cmp->ElementSize == OpSize::i32Bit && Cmp->Args[0] == Cmp->Args[1] &&
+          IR.GetOp<IROp_Header>(Cmp->Args[0])->Op == OP_VUMAXP) {
+        return std::nullopt;
+      }
+    }
     Bit = std::countr_zero(Imm);
   } else if (Sel->Cond == CondClass::NEQ && IsSub && Imm == 0 && SrcH->Op == OP_AND && Src->GetUses() == 1 && SrcH->Size == H->Size) {
     // Narrow TEST can arrive as CMP (x & mask), 0. Insert at the AND so
@@ -7975,7 +8025,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
         if constexpr (!kDryRun && !kSolve) {
           constexpr uint32_t HostFlags = FLAG_NZCV | (kAPFLG ? FLAG_P | FLAG_A : 0U);
           if (!Eliminated && LastSelect && (IROp->Op == OP_TESTNZ || IROp->Op == OP_TESTZ || IROp->Op == OP_SUBNZCV)) {
-            if (auto NewReads = FoldTestSelect(IREmit, CurrentIR, CodeNode, IROp, LastSelect)) {
+            if (auto NewReads = FoldTestSelect(IREmit, CurrentIR, CodeNode, IROp, LastSelect, Candidates)) {
               FlagsRead = (FlagsRead & ~HostFlags) | *NewReads;
               IREmit->Remove(CodeNode);
               Eliminated = true;
