@@ -333,8 +333,9 @@ void OpDispatchBuilder::VMOVLPOp(OpcodeArgs) {
     StoreResultFPR(Op, Result);
   } else {
     ///< VMOVHLPS/PD xmm1, xmm2, xmm3
+    // Dest[63:0] = Src2[127:64], Dest[127:64] = Src1[127:64]: single non-destructive zip2.2d.
     Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags, {.Align = OpSize::i128Bit});
-    Ref Result = _VInsElement(OpSize::i128Bit, OpSize::i64Bit, 0, 1, Src1, Src2);
+    Ref Result = _VZip2(OpSize::i128Bit, OpSize::i64Bit, Src2, Src1);
     StoreResultFPR(Op, Result);
   }
 }
@@ -1401,6 +1402,22 @@ Ref OpDispatchBuilder::PSHUFBOpImpl(IR::OpSize SrcSize, Ref Src1, Ref Src2, Ref 
   // the lane splitting behavior, so cap the maximum size at 16.
   const auto SanitizedSrcSize = std::min(SrcSize, OpSize::i128Bit);
 
+  if (IsVectorKnownZero(Src1) || (!Is256Bit && IsVectorKnownAllOnes(Src2))) {
+    // Shuffling an all-zero table or indexing with every sign bit set produces zero.
+    return LoadZeroVector(SrcSize);
+  }
+
+  if (IsVectorKnownZero(Src2)) {
+    // All-zero selector broadcasts byte 0 of each 128-bit (or 64-bit MMX) lane.
+    Ref Low = _VDupElement(SanitizedSrcSize, OpSize::i8Bit, Src1, 0);
+    if (!Is256Bit) {
+      return Low;
+    }
+    Ref HighSrc1 = _VDupElement(SrcSize, OpSize::i128Bit, Src1, 1);
+    Ref High = _VDupElement(SanitizedSrcSize, OpSize::i8Bit, HighSrc1, 0);
+    return _VInsElement(SrcSize, OpSize::i128Bit, 1, 0, Low, High);
+  }
+
   Ref MaskedIndices = _VAnd(SrcSize, Src2, MaskVector);
 
   Ref Low = _VTBL1(SanitizedSrcSize, Src1, MaskedIndices);
@@ -1588,16 +1605,23 @@ void OpDispatchBuilder::PSHUFW8ByteOp(OpcodeArgs) {
   switch (Shuffle) {
   // Single-instruction shuffle operations.
   case 0b00'00'00'00: Dest = _VDupElement(OpSize::i64Bit, OpSize::i16Bit, Src, 0); break;
+  case 0b00'01'10'11: Dest = _VRev64(OpSize::i64Bit, OpSize::i16Bit, Src); break;
   case 0b00'10'01'00: Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 3, 0, Src, Src); break;
   case 0b01'00'01'00: Dest = _VZip(OpSize::i64Bit, OpSize::i32Bit, Src, Src); break;
   case 0b00'11'10'01: Dest = _VExtr(OpSize::i64Bit, OpSize::i16Bit, Src, Src, 1); break;
   case 0b01'00'11'10: Dest = _VRev64(OpSize::i64Bit, OpSize::i32Bit, Src); break;
+  case 0b01'01'00'00: Dest = _VZip(OpSize::i64Bit, OpSize::i16Bit, Src, Src); break;
   case 0b01'01'01'01: Dest = _VDupElement(OpSize::i64Bit, OpSize::i16Bit, Src, 1); break;
   case 0b01'10'01'00: Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 3, 1, Src, Src); break;
+  case 0b10'00'10'00: Dest = _VUnZip(OpSize::i64Bit, OpSize::i16Bit, Src, Src); break;
+  case 0b10'01'00'11: Dest = _VExtr(OpSize::i64Bit, OpSize::i8Bit, Src, Src, 6); break;
+  case 0b10'10'00'00: Dest = _VTrn(OpSize::i64Bit, OpSize::i16Bit, Src, Src); break;
   case 0b10'10'01'00: Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 3, 2, Src, Src); break;
   case 0b10'10'10'10: Dest = _VDupElement(OpSize::i64Bit, OpSize::i16Bit, Src, 2); break;
+  case 0b10'11'00'01: Dest = _VRev32(OpSize::i64Bit, OpSize::i16Bit, Src); break;
   case 0b11'00'01'00: Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 2, 0, Src, Src); break;
   case 0b11'01'01'00: Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 2, 1, Src, Src); break;
+  case 0b11'01'11'01: Dest = _VUnZip2(OpSize::i64Bit, OpSize::i16Bit, Src, Src); break;
   case 0b11'10'00'00: Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 1, 0, Src, Src); break;
   case 0b11'10'01'00: Dest = Src; break;
   case 0b11'10'01'01: Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 0, 1, Src, Src); break;
@@ -1607,6 +1631,8 @@ void OpDispatchBuilder::PSHUFW8ByteOp(OpcodeArgs) {
   case 0b11'10'11'00: Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 1, 3, Src, Src); break;
   case 0b11'10'11'10: Dest = _VDupElement(OpSize::i64Bit, OpSize::i32Bit, Src, 1); break;
   case 0b11'11'01'00: Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 2, 3, Src, Src); break;
+  case 0b11'11'01'01: Dest = _VTrn2(OpSize::i64Bit, OpSize::i16Bit, Src, Src); break;
+  case 0b11'11'10'10: Dest = _VZip2(OpSize::i64Bit, OpSize::i16Bit, Src, Src); break;
   case 0b11'11'11'11: Dest = _VDupElement(OpSize::i64Bit, OpSize::i16Bit, Src, 3); break;
   // Two instruction shuffle operations.
   case 0b00'00'00'01:
@@ -1845,10 +1871,6 @@ void OpDispatchBuilder::PSHUFW8ByteOp(OpcodeArgs) {
     Dest = _VZip(OpSize::i64Bit, OpSize::i32Bit, Src, Src);
     Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 3, 2, Dest, Src);
     break;
-  case 0b10'00'10'00:
-    Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 1, 2, Src, Src);
-    Dest = _VZip(OpSize::i64Bit, OpSize::i32Bit, Dest, Dest);
-    break;
   case 0b10'00'10'10:
     Dest = _VDupElement(OpSize::i64Bit, OpSize::i16Bit, Src, 2);
     Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 2, 0, Dest, Src);
@@ -1867,10 +1889,6 @@ void OpDispatchBuilder::PSHUFW8ByteOp(OpcodeArgs) {
     break;
   case 0b10'01'00'10:
     Dest = _VDupElement(OpSize::i64Bit, OpSize::i16Bit, Src, 2);
-    Dest = _VExtr(OpSize::i64Bit, OpSize::i8Bit, Src, Dest, 6);
-    break;
-  case 0b10'01'00'11:
-    Dest = _VDupElement(OpSize::i64Bit, OpSize::i16Bit, Src, 3);
     Dest = _VExtr(OpSize::i64Bit, OpSize::i8Bit, Src, Dest, 6);
     break;
   case 0b10'01'01'00:
@@ -1892,10 +1910,6 @@ void OpDispatchBuilder::PSHUFW8ByteOp(OpcodeArgs) {
   case 0b10'01'11'10:
     Dest = _VExtr(OpSize::i64Bit, OpSize::i8Bit, Src, Src, 6);
     Dest = _VInsElement(OpSize::i64Bit, OpSize::i32Bit, 0, 1, Dest, Src);
-    break;
-  case 0b10'10'00'00:
-    Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 1, 0, Src, Src);
-    Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 3, 2, Dest, Src);
     break;
   case 0b10'10'00'10:
     Dest = _VDupElement(OpSize::i64Bit, OpSize::i16Bit, Src, 2);
@@ -2005,10 +2019,6 @@ void OpDispatchBuilder::PSHUFW8ByteOp(OpcodeArgs) {
     Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 1, 3, Src, Src);
     Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 2, 1, Dest, Src);
     break;
-  case 0b11'01'11'01:
-    Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 2, 1, Src, Src);
-    Dest = _VDupElement(OpSize::i64Bit, OpSize::i32Bit, Dest, 1);
-    break;
   case 0b11'01'11'10:
     Dest = _VDupElement(OpSize::i64Bit, OpSize::i32Bit, Src, 1);
     Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 2, 1, Dest, Src);
@@ -2056,10 +2066,6 @@ void OpDispatchBuilder::PSHUFW8ByteOp(OpcodeArgs) {
   case 0b11'11'00'11:
     Dest = _VDupElement(OpSize::i64Bit, OpSize::i16Bit, Src, 3);
     Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 1, 0, Dest, Src);
-    break;
-  case 0b11'11'01'01:
-    Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 0, 1, Src, Src);
-    Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 2, 3, Dest, Src);
     break;
   case 0b11'11'01'10:
     Dest = _VInsElement(OpSize::i64Bit, OpSize::i16Bit, 0, 2, Src, Src);
@@ -2875,6 +2881,19 @@ Ref OpDispatchBuilder::PINSROpImpl(OpcodeArgs, IR::OpSize ElementSize, const X86
   const auto NumElements = IR::NumElements(Size, ElementSize);
   const uint64_t Index = Imm.Literal() & (NumElements - 1);
   Ref Src1 = LoadSourceFPR_WithOpSize(Op, Src1Op, Size, Op->Flags);
+
+  if (Size == OpSize::i128Bit && Index == 0 && IsVectorKnownZero(Src1)) {
+    if (Src2Op.IsGPR()) {
+      if (ElementSize >= OpSize::i32Bit) {
+        // Single fmov s/d, w/x zero-extends [VL-1:ElementSize] without materializing a zero vector.
+        auto Src2 = LoadSourceGPR_WithOpSize(Op, Src2Op, GetGPROpSize(), Op->Flags);
+        return _VCastFromGPR(Size, ElementSize, Src2);
+      }
+    } else {
+      // Scalar FPR memory load (ldr b/h/s/d) zero-extends [VL-1:ElementSize] and folds addressing.
+      return LoadSourceFPR_WithOpSize(Op, Src2Op, ElementSize, Op->Flags);
+    }
+  }
 
   if (Src2Op.IsGPR()) {
     // If the source is a GPR then convert directly from the GPR.
@@ -4679,6 +4698,11 @@ Ref OpDispatchBuilder::ADDSUBPOpImpl(OpSize Size, IR::OpSize ElementSize, Ref Sr
     if (ElementSize == OpSize::i32Bit) {
       auto Swizzle = _VRev64(Size, OpSize::i32Bit, Src2);
       return _VFCADD(Size, ElementSize, Src1, Swizzle, 90);
+    } else if (Size == OpSize::i256Bit) {
+      // SVE EXT would rotate across the 128-bit lane boundary. Swap each pair of doubles independently.
+      Ref Odd = _VTrn2(Size, ElementSize, Src2, Src2);
+      Ref Swizzle = _VTrn(Size, ElementSize, Odd, Src2);
+      return _VFCADD(Size, ElementSize, Src1, Swizzle, 90);
     } else {
       auto Swizzle = _VExtr(Size, OpSize::i8Bit, Src2, Src2, 8);
       return _VFCADD(Size, ElementSize, Src1, Swizzle, 90);
@@ -4852,6 +4876,21 @@ Ref OpDispatchBuilder::PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
     // Keep both ops at i128Bit so spills/evictions preserve all four products and both 32-bit results.
     auto MullResult = _VSMull(OpSize::i128Bit, OpSize::i16Bit, Src1, Src2);
     return _VAddP(OpSize::i128Bit, OpSize::i32Bit, MullResult, MullResult);
+  }
+
+  if (Size == OpSize::i256Bit) {
+    // SVE256 lacks a direct pairwise-add-after-widening-mul; two 128-bit AdvSIMD halves and a merge
+    // emit 10 instructions (9 for Src1 == Src2) vs 11 for the SVE256 unpack/zip sequence.
+    auto HalfMadd = [&](Ref A, Ref B) -> Ref {
+      auto Lower = _VSMull(OpSize::i128Bit, OpSize::i16Bit, A, B);
+      auto Upper = _VSMull2(OpSize::i128Bit, OpSize::i16Bit, A, B);
+      return _VAddP(OpSize::i128Bit, OpSize::i32Bit, Lower, Upper);
+    };
+    auto High1 = _VDupElement(OpSize::i256Bit, OpSize::i128Bit, Src1, 1);
+    auto High2 = Src1 == Src2 ? High1 : _VDupElement(OpSize::i256Bit, OpSize::i128Bit, Src2, 1);
+    auto Low = HalfMadd(Src1, Src2);
+    auto High = HalfMadd(High1, High2);
+    return _VInsElement(OpSize::i256Bit, OpSize::i128Bit, 1, 0, Low, High);
   }
 
   auto Lower = _VSMull(Size, OpSize::i16Bit, Src1, Src2);
@@ -6532,7 +6571,9 @@ void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSiz
 void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
   if (IsVectorKnownZero(Src)) {
     // Dest & 0 == 0 (ZF=1) and ~Dest & 0 == 0 (CF=1); SF=OF=AF=PF=0.
-    SetNZCV(Constant(0x6000'0000ULL));
+    // Comparing zero with zero sets both Z and C directly.
+    HandleNZCVWrite();
+    _SubNZCV(OpSize::i32Bit, _InlineConstant(0), _InlineConstant(0));
     CFInverted = false;
     ZeroPF_AF();
     return;
@@ -6554,10 +6595,14 @@ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
 
   if (IsVectorKnownZero(Dest)) {
     // 0 & Src == 0 (ZF=1), ~0 & Src == Src (CF = (Src == 0)); SF=OF=AF=PF=0.
+    // cmp Test2, #1 sets UGE iff Test2 != 0; ccmp wzr, #0, #4, hs yields nZCv (CF=0)
+    // when Test2 != 0 and nZcv (CF=1) when Test2 == 0, without MSR NZCV.
     Ref Test2 = _VUMaxV(Size, OpSize::i16Bit, Src);
     Test2 = _VExtractToGPR(Size, OpSize::i16Bit, Test2, 0);
-    SetNZCV(Constant(0x4000'0000ULL));
-    SetCFInverted(To01(OpSize::i64Bit, Test2));
+    HandleNZCVWrite();
+    _SubNZCV(OpSize::i32Bit, Test2, _InlineConstant(1));
+    _CondSubNZCV(OpSize::i32Bit, _InlineConstant(0), _InlineConstant(0), CondClass::UGE, 0b0100 /* nZcv */);
+    CFInverted = true;
     ZeroPF_AF();
     return;
   }
@@ -6573,12 +6618,22 @@ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
     Ref NonZero = _VCMPTST(OpSize::i128Bit, OpSize::i32Bit, Reduced, Reduced);
     Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, NonZero, 0);
 
-    // Low 32 bits are 0xFFFFFFFF iff Test1 != 0, else 0: tst w, #1 sets N=0 (SF=0),
-    // Z=(Test1==0), C=0, and V=0 (OF=0). Bit 63 is 1 iff Test2 != 0 (x86 CF=0),
-    // matching FEX's inverted CF convention directly without cfinv.
-    HandleNZCVWrite();
-    _TestNZ(OpSize::i32Bit, Both, _InlineConstant(1));
-    SetCFInverted(Both, 63, true);
+    if (CTX->HostFeatures.SupportsFlagM) {
+      // Low 32 bits are 0xFFFFFFFF iff Test1 != 0, else 0: tst w, #1 sets N=0 (SF=0),
+      // Z=(Test1==0), C=0, and V=0 (OF=0). Bit 63 is 1 iff Test2 != 0 (x86 CF=0),
+      // matching FEX's inverted CF convention directly without cfinv.
+      HandleNZCVWrite();
+      _TestNZ(OpSize::i32Bit, Both, _InlineConstant(1));
+      SetCFInverted(Both, 63, true);
+    } else {
+      // Both = 0x{Test2?FFFFFFFF:0}_{Test1?FFFFFFFF:0}. Adding 2^32 iff Test2 != 0 wraps the
+      // upper 32 bits to 0 with carry=1 (CF=0) while preserving low 32 bits for Z=(Test1==0),
+      // leaving N=0 and V=0 in all four cases without MRS/MSR NZCV.
+      Ref CarryAdd = _And(OpSize::i64Bit, Both, _InlineConstant(1ULL << 32));
+      HandleNZCVWrite();
+      _AddNZCV(OpSize::i64Bit, Both, CarryAdd);
+      CFInverted = true;
+    }
     ZeroPF_AF();
     return;
   }
@@ -6590,14 +6645,25 @@ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
   Test1 = _VExtractToGPR(Size, OpSize::i16Bit, Test1, 0);
   Test2 = _VExtractToGPR(Size, OpSize::i16Bit, Test2, 0);
 
-  Test2 = To01(OpSize::i64Bit, Test2);
+  if (CTX->HostFeatures.SupportsFlagM) {
+    Test2 = To01(OpSize::i64Bit, Test2);
 
-  // Careful, these flags are different between {V,}PTEST and VTESTP{S,D}
-  // Set ZF according to Test1. SF will be zeroed since we do a 32-bit test on
-  // the results of a 16-bit value from the UMaxV, so the 32-bit sign bit is
-  // cleared even if the 16-bit scalars were negative.
-  SetNZ_ZeroCV(OpSize::i32Bit, Test1);
-  SetCFInverted(Test2);
+    // Careful, these flags are different between {V,}PTEST and VTESTP{S,D}
+    // Set ZF according to Test1. SF will be zeroed since we do a 32-bit test on
+    // the results of a 16-bit value from the UMaxV, so the 32-bit sign bit is
+    // cleared even if the 16-bit scalars were negative.
+    SetNZ_ZeroCV(OpSize::i32Bit, Test1);
+    SetCFInverted(Test2);
+  } else {
+    // Test1 in [0, 65535], Mask = (Test2 != 0) ? -1 : 0.
+    // Mask + (Test1 - Mask) = Test1 with C=(Test2 != 0), Z=(Test1 == 0), N=0, V=0.
+    HandleNZCVWrite();
+    _SubNZCV(OpSize::i32Bit, Test2, _InlineConstant(0));
+    Ref Mask = _NZCVSelect(OpSize::i32Bit, CondClass::NEQ, _InlineConstant(~0ULL), _InlineConstant(0));
+    Ref Sum = _Sub(OpSize::i32Bit, Test1, Mask);
+    _AddNZCV(OpSize::i32Bit, Mask, Sum);
+    CFInverted = true;
+  }
   ZeroPF_AF();
 }
 
@@ -6614,7 +6680,8 @@ void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref 
 
   if (IsVectorKnownZero(Src2)) {
     // Both signbit masks are zero: ZF=1, CF=1, SF=OF=AF=PF=0.
-    SetNZCV(Constant(0x6000'0000ULL));
+    HandleNZCVWrite();
+    _SubNZCV(OpSize::i32Bit, _InlineConstant(0), _InlineConstant(0));
     CFInverted = false;
     ZeroPF_AF();
     return;
@@ -6675,8 +6742,10 @@ void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref 
       GPR = _VExtractToGPR(SrcSize, ElementSize, Max, 0);
       SignBitIdx = ElementSize == OpSize::i32Bit ? 31 : 63;
     }
-    SetNZCV(Constant(0x4000'0000ULL));
-    SetCFInverted(GPR, SignBitIdx, true);
+    HandleNZCVWrite();
+    _TestNZ(OpSize::i64Bit, GPR, _InlineConstant(1ull << SignBitIdx));
+    _CondSubNZCV(OpSize::i32Bit, _InlineConstant(0), _InlineConstant(0), CondClass::NEQ, 0b0100 /* nZcv */);
+    CFInverted = true;
     ZeroPF_AF();
     return;
   }
@@ -6690,11 +6759,22 @@ void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref 
     Ref Pair = (ElementSize == OpSize::i32Bit) ? _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec) :
                                                  _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, ZfVec, CfVec);
     Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
-    Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Reduced, 0);
 
-    HandleNZCVWrite();
-    _TestNZ(OpSize::i64Bit, Both, _InlineConstant(1ull << 31));
-    SetCFInverted(Both, 63, true);
+    if (CTX->HostFeatures.SupportsFlagM) {
+      Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Reduced, 0);
+      HandleNZCVWrite();
+      _TestNZ(OpSize::i64Bit, Both, _InlineConstant(1ull << 31));
+      SetCFInverted(Both, 63, true);
+    } else {
+      // Broadcast each lane's sign bit to 0xFFFFFFFF/0 via sshr #31, then synthesize
+      // N=0, Z=(Zf==0), C=(Cf!=0), V=0 via and+cmn without MRS/MSR NZCV.
+      Ref SignMask = _VSShrI(OpSize::i128Bit, OpSize::i32Bit, Reduced, 31);
+      Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, SignMask, 0);
+      Ref CarryAdd = _And(OpSize::i64Bit, Both, _InlineConstant(1ULL << 32));
+      HandleNZCVWrite();
+      _AddNZCV(OpSize::i64Bit, Both, CarryAdd);
+      CFInverted = true;
+    }
     ZeroPF_AF();
     return;
   }
@@ -6706,14 +6786,26 @@ void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref 
   Ref ZfGPR = _VExtractToGPR(SrcSize, ElementSize, ZfMax, 0);
   Ref CfGPR = _VExtractToGPR(SrcSize, ElementSize, CfMax, 0);
 
-  HandleNZCVWrite();
-  if (ElementSize == OpSize::i32Bit) {
-    _TestNZ(OpSize::i64Bit, ZfGPR, _InlineConstant(1ull << 31));
-    SetCFInverted(CfGPR, 31, true);
+  if (CTX->HostFeatures.SupportsFlagM) {
+    HandleNZCVWrite();
+    if (ElementSize == OpSize::i32Bit) {
+      _TestNZ(OpSize::i64Bit, ZfGPR, _InlineConstant(1ull << 31));
+      SetCFInverted(CfGPR, 31, true);
+    } else {
+      Ref ZfBit = _Lshr(OpSize::i64Bit, ZfGPR, _InlineConstant(63));
+      _TestNZ(OpSize::i64Bit, ZfBit, ZfBit);
+      SetCFInverted(CfGPR, 63, true);
+    }
   } else {
-    Ref ZfBit = _Lshr(OpSize::i64Bit, ZfGPR, _InlineConstant(63));
-    _TestNZ(OpSize::i64Bit, ZfBit, ZfBit);
-    SetCFInverted(CfGPR, 63, true);
+    // ZfBit in {0, 1}, CfMask in {0, -1}: CfMask + (ZfBit - CfMask) = ZfBit with
+    // C=(CfMask != 0), Z=(ZfBit == 0), N=0, V=0 in 4 instructions without MRS/MSR NZCV.
+    const auto Shift = ElementSize == OpSize::i32Bit ? 31U : 63U;
+    Ref ZfBit = _Lshr(ElementSize, ZfGPR, _InlineConstant(Shift));
+    Ref CfMask = _Ashr(ElementSize, CfGPR, _InlineConstant(Shift));
+    Ref Sum = _Sub(ElementSize, ZfBit, CfMask);
+    HandleNZCVWrite();
+    _AddNZCV(ElementSize, CfMask, Sum);
+    CFInverted = true;
   }
   ZeroPF_AF();
 }
@@ -7446,110 +7538,140 @@ void OpDispatchBuilder::VPERMQOp(OpcodeArgs) {
   const auto DstSize = OpSizeFromDst(Op);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
-  const auto Selector = Op->Src[1].Literal();
+  const uint8_t Selector = static_cast<uint8_t>(Op->Src[1].Literal());
   Ref Result {};
 
-  // Determines if we have any sort of pattern where we have
-  // a sequence of 0baa'bb'cc'dd where three of these match
-  // with one another alongside a lone outlier.
-  //
-  // In the event that three element subselectors match, then
-  // the operation can be reduced down to a broadcast and a
-  // single insert. We return the insertion index, the selector of the unique
-  // element, followed by any element that would be fine to broadcast from.
-  using BroadcastIndices = std::optional<std::tuple<uint32_t, uint32_t, uint32_t>>;
-  const auto BroadcastableInsert = [Selector]() -> BroadcastIndices {
-    const auto a = (Selector >> 6) & 0b11;
-    const auto b = (Selector >> 4) & 0b11;
-    const auto c = (Selector >> 2) & 0b11;
-    const auto d = Selector & 0b11;
-
-    if (a == b && b == c && a != d) {
-      return std::make_tuple(0, d, a);
-    }
-    if (a == b && b == d && a != c) {
-      return std::make_tuple(1, c, a);
-    }
-    if (a == c && c == d && a != b) {
-      return std::make_tuple(2, b, a);
-    }
-    if (b == c && c == d && b != a) {
-      return std::make_tuple(3, a, b);
-    }
-
-    return std::nullopt;
-  };
-
   switch (Selector) {
+  case 0b11'10'01'00: Result = Src; break;
   case 0b00'00'00'00:
   case 0b01'01'01'01:
   case 0b10'10'10'10:
-  case 0b11'11'11'11: {
-    // If we're just broadcasting one element in particular across the vector
-    // then this can be done fairly simply without any individual inserts.
-    const auto Index = Selector & 0b11;
-    Result = _VDupElement(DstSize, OpSize::i64Bit, Src, Index);
-    break;
-  }
-
-  case 0b01'01'00'00: {
-    Result = _VZip(DstSize, OpSize::i64Bit, Src, Src);
-    break;
-  }
-  case 0b11'11'10'10: {
-    Result = _VZip2(DstSize, OpSize::i64Bit, Src, Src);
-    break;
-  }
-  case 0b10'00'10'00: {
-    Result = _VUnZip(DstSize, OpSize::i64Bit, Src, Src);
-    break;
-  }
-  case 0b11'01'11'01: {
-    Result = _VUnZip2(DstSize, OpSize::i64Bit, Src, Src);
-    break;
-  }
-
-  case 0b10'10'00'00: {
-    Result = _VTrn(DstSize, OpSize::i64Bit, Src, Src);
-    break;
-  }
-  case 0b11'11'01'01: {
-    Result = _VTrn2(DstSize, OpSize::i64Bit, Src, Src);
-    break;
-  }
-
-  case 0b00'00'01'01:
-  case 0b00'00'10'10:
-  case 0b00'00'11'11:
-  case 0b01'01'11'11:
-  case 0b10'10'11'11:
-  case 0b11'11'00'00: {
-    auto Top = _VDupElement(DstSize, OpSize::i64Bit, Src, (Selector >> 6) & 0b11);
-    auto Bottom = _VDupElement(DstSize, OpSize::i64Bit, Src, Selector & 0b11);
-    Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, Bottom, Top);
-    break;
-  }
-
+  case 0b11'11'11'11: Result = _VDupElement(DstSize, OpSize::i64Bit, Src, Selector & 0b11); break;
+  case 0b01'01'00'00: Result = _VZip(DstSize, OpSize::i64Bit, Src, Src); break;
+  case 0b11'11'10'10: Result = _VZip2(DstSize, OpSize::i64Bit, Src, Src); break;
+  case 0b10'00'10'00: Result = _VUnZip(DstSize, OpSize::i64Bit, Src, Src); break;
+  case 0b11'01'11'01: Result = _VUnZip2(DstSize, OpSize::i64Bit, Src, Src); break;
+  case 0b10'10'00'00: Result = _VTrn(DstSize, OpSize::i64Bit, Src, Src); break;
+  case 0b11'11'01'01: Result = _VTrn2(DstSize, OpSize::i64Bit, Src, Src); break;
+  case 0b01'00'01'00: Result = _VDupElement(DstSize, OpSize::i128Bit, Src, 0); break;
+  case 0b11'10'11'10: Result = _VDupElement(DstSize, OpSize::i128Bit, Src, 1); break;
+  case 0b00'11'10'01: Result = _VExtr(DstSize, OpSize::i8Bit, Src, Src, 8); break;
+  case 0b01'00'11'10: Result = _VExtr(DstSize, OpSize::i8Bit, Src, Src, 16); break;
+  case 0b10'01'00'11: Result = _VExtr(DstSize, OpSize::i8Bit, Src, Src, 24); break;
   default: {
-    // See if we have an easily broadcastable permutation.
-    if (const auto Indices = BroadcastableInsert()) {
-      const auto [DstIdx, InsertIdx, BroadcastIdx] = *Indices;
-      Result = _VDupElement(DstSize, OpSize::i64Bit, Src, BroadcastIdx);
-      Result = _VInsElement(DstSize, OpSize::i64Bit, DstIdx, InsertIdx, Result, Src);
+    // Construct each 128-bit half via 128-bit AdvSIMD ops from Lo = Src[127:0] and
+    // lazily extracted Hi = Src[255:128], then combine with a single 128-bit SVE insert.
+    // This bounds every 256-bit selector to <= 6 instructions instead of per-lane SVE BSL loops.
+    const uint32_t s0 = Selector & 0b11;
+    const uint32_t s1 = (Selector >> 2) & 0b11;
+    const uint32_t s2 = (Selector >> 4) & 0b11;
+    const uint32_t s3 = (Selector >> 6) & 0b11;
+
+    Ref Hi {};
+    auto GetHi = [&]() -> Ref {
+      if (!Hi) {
+        Hi = _VDupElement(DstSize, OpSize::i128Bit, Src, 1);
+      }
+      return Hi;
+    };
+
+    Ref Dup[4] {};
+    auto GetDup = [&](uint32_t Idx) -> Ref {
+      if (!Dup[Idx]) {
+        Dup[Idx] = _VDupElement(DstSize, OpSize::i64Bit, Src, Idx);
+      }
+      return Dup[Idx];
+    };
+
+    // Build a 128-bit pair (A, B). When PreferInLane1 is true and the returned Ref is
+    // 256-bit with (A, B) already placed in lane 1, InLane1 is set to true so the final
+    // VInsElement(1, 1) emits a single SVE SEL with no extra 128-bit DUP.
+    auto BuildHalf = [&](uint32_t A, uint32_t B, bool PreferInLane1) -> std::pair<Ref, bool> {
+      if (A == 0 && B == 1) {
+        return {Src, false};
+      }
+      if (A == 2 && B == 3) {
+        return PreferInLane1 ? std::pair {Src, true} : std::pair {GetHi(), true};
+      }
+      if (A == B) {
+        return {GetDup(A), true};
+      }
+      if (Dup[A]) {
+        Ref D = Dup[A];
+        if (B == 0) {
+          return {_VZip(OpSize::i128Bit, OpSize::i64Bit, D, Src), false};
+        }
+        if (B == 1) {
+          return {_VZip2(OpSize::i128Bit, OpSize::i64Bit, D, Src), false};
+        }
+        if (B == 2) {
+          return {_VZip(OpSize::i128Bit, OpSize::i64Bit, D, GetHi()), false};
+        }
+        return {_VZip2(OpSize::i128Bit, OpSize::i64Bit, D, GetHi()), false};
+      }
+      if (Dup[B]) {
+        Ref D = Dup[B];
+        if (A == 0) {
+          return {_VZip(OpSize::i128Bit, OpSize::i64Bit, Src, D), false};
+        }
+        if (A == 1) {
+          return {_VZip2(OpSize::i128Bit, OpSize::i64Bit, Src, D), false};
+        }
+        if (A == 2) {
+          return {_VZip(OpSize::i128Bit, OpSize::i64Bit, GetHi(), D), false};
+        }
+        return {_VZip2(OpSize::i128Bit, OpSize::i64Bit, GetHi(), D), false};
+      }
+      if (A == 1 && B == 0) {
+        return {_VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Src, 8), false};
+      }
+      if (A == 3 && B == 2) {
+        Ref H = GetHi();
+        return {_VExtr(OpSize::i128Bit, OpSize::i8Bit, H, H, 8), false};
+      }
+      if (A == 0 && B == 2) {
+        return {_VZip(OpSize::i128Bit, OpSize::i64Bit, Src, GetHi()), false};
+      }
+      if (A == 2 && B == 0) {
+        return {_VZip(OpSize::i128Bit, OpSize::i64Bit, GetHi(), Src), false};
+      }
+      if (A == 1 && B == 3) {
+        return {_VZip2(OpSize::i128Bit, OpSize::i64Bit, Src, GetHi()), false};
+      }
+      if (A == 3 && B == 1) {
+        return {_VZip2(OpSize::i128Bit, OpSize::i64Bit, GetHi(), Src), false};
+      }
+      if (A == 1 && B == 2) {
+        return {_VExtr(OpSize::i128Bit, OpSize::i8Bit, GetHi(), Src, 8), false};
+      }
+      if (A == 3 && B == 0) {
+        return {_VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, GetHi(), 8), false};
+      }
+      if (A == 0 && B == 3) {
+        return {_VZip(OpSize::i128Bit, OpSize::i64Bit, Src, GetDup(3)), false};
+      }
+      // Remaining pair: A == 2 && B == 1.
+      return {_VZip2(OpSize::i128Bit, OpSize::i64Bit, GetDup(2), Src), false};
+    };
+
+    if (s0 == s2 && s1 == s3) {
+      auto [Half, InLane1] = BuildHalf(s0, s1, false);
+      Result = InLane1 ? Half : _VDupElement(DstSize, OpSize::i128Bit, Half, 0);
       break;
     }
 
-    Result = Src;
-    for (size_t i = 0; i < IR::NumElements(DstSize, IR::OpSize::i64Bit); i++) {
-      // If we have a matching index, then we don't need to perform an insert,
-      // since all we'd be doing is inserting the same data.
-      const auto SrcIndex = (Selector >> (i * 2)) & 0b11;
-      if (i == SrcIndex) {
-        continue;
-      }
-
-      Result = _VInsElement(DstSize, OpSize::i64Bit, i, SrcIndex, Result, Src);
+    Ref Low {};
+    Ref High {};
+    bool HighInLane1 = false;
+    if (s2 == s3) {
+      std::tie(High, HighInLane1) = BuildHalf(s2, s3, true);
+      Low = BuildHalf(s0, s1, false).first;
+    } else {
+      Low = BuildHalf(s0, s1, false).first;
+      std::tie(High, HighInLane1) = BuildHalf(s2, s3, true);
     }
+
+    Result = _VInsElement(DstSize, OpSize::i128Bit, 1, HighInLane1 ? 1 : 0, Low, High);
     break;
   }
   }
@@ -8584,14 +8706,29 @@ void OpDispatchBuilder::VFMAImpl(OpcodeArgs, IROps IROp, bool Scalar, uint8_t Sr
     Src2,
   };
 
-  DeriveOp(FMAResult, IROp, _VFMLA(Size, ElementSize, Sources[Src1Idx - 1], Sources[Src2Idx - 1], Sources[AddendIdx - 1]));
-  Ref Result = FMAResult;
   if (Scalar) {
-    // Special case, scalar inserts in to the low bits of the destination.
-    Result = _VInsElement(OpSize::i128Bit, ElementSize, 0, 0, Dest, Result);
+    const auto ScalarOp = [IROp]() -> IROps {
+      switch (IROp) {
+      case IROps::OP_VFMLA: return IROps::OP_VFMLASCALARINSERT;
+      case IROps::OP_VFMLS: return IROps::OP_VFMLSSCALARINSERT;
+      case IROps::OP_VFNMLA: return IROps::OP_VFNMLASCALARINSERT;
+      case IROps::OP_VFNMLS: return IROps::OP_VFNMLSSCALARINSERT;
+      default: FEX_UNREACHABLE;
+      }
+    }();
+    // VFScalarFMAOperation merges [127:ElementSize] from Dest and zeroes [VL-1:128] on all paths.
+    DeriveOp(Result, ScalarOp,
+             _VFMLAScalarInsert(OpSize::i128Bit, ElementSize, Dest, Sources[Src1Idx - 1], Sources[Src2Idx - 1], Sources[AddendIdx - 1]));
+    StoreResultFPR(Op, Result);
+    return;
   }
 
-  if (!Is256Bit) {
+  DeriveOp(FMAResult, IROp, _VFMLA(Size, ElementSize, Sources[Src1Idx - 1], Sources[Src2Idx - 1], Sources[AddendIdx - 1]));
+  Ref Result = FMAResult;
+
+  // On SVE256, 128-bit VFMLS/VFNMLS use predicated SVE merging ops which preserve [255:128],
+  // whereas 128-bit VFMLA/VFNMLA emit AdvSIMD Q ops which architecturally zero [VL-1:128].
+  if (!Is256Bit && CTX->HostFeatures.SupportsSVE256() && (IROp == IROps::OP_VFMLS || IROp == IROps::OP_VFNMLS)) {
     Result = _VMov(OpSize::i128Bit, Result);
   }
   StoreResultFPR(Op, Result);
@@ -8599,7 +8736,6 @@ void OpDispatchBuilder::VFMAImpl(OpcodeArgs, IROps IROp, bool Scalar, uint8_t Sr
 
 void OpDispatchBuilder::VFMAddSubImpl(OpcodeArgs, bool AddSub, uint8_t Src1Idx, uint8_t Src2Idx, uint8_t AddendIdx) {
   const auto Size = OpSizeFromDst(Op);
-  const auto Is256Bit = Size == OpSize::i256Bit;
 
   const OpSize ElementSize = Op->Flags & X86Tables::DecodeFlags::FLAG_OPTION_AVX_W ? OpSize::i64Bit : OpSize::i32Bit;
 
@@ -8624,10 +8760,8 @@ void OpDispatchBuilder::VFMAddSubImpl(OpcodeArgs, bool AddSub, uint8_t Src1Idx, 
 
   auto InvertedSourc = _VXor(Size, Sources[AddendIdx - 1], ConstantEOR);
 
+  // 128-bit _VFMLA always emits AdvSIMD fmla v.4s/2d, which architecturally zeroes [VL-1:128].
   Ref Result = _VFMLA(Size, ElementSize, Sources[Src1Idx - 1], Sources[Src2Idx - 1], InvertedSourc);
-  if (!Is256Bit) {
-    Result = _VMov(OpSize::i128Bit, Result);
-  }
   StoreResultFPR(Op, Result);
 }
 
@@ -8812,14 +8946,15 @@ void OpDispatchBuilder::Extrq_imm(OpcodeArgs) {
   const uint8_t Shift = (Op->Src[1].Literal() >> 8) & 0x3F;
 
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
-  Ref Result = Dest;
-  if (Shift > 0) {
-    Result = _VUShrI(OpSize::i64Bit, OpSize::i64Bit, Dest, Shift);
+  Ref Result {};
+  if (MaskWidth == 0 || Shift + MaskWidth >= 64) {
+    // 64-bit AdvSIMD ushr/fmov zeros [127:64] directly without materializing a mask.
+    Result = Shift > 0 ? _VUShrI(OpSize::i64Bit, OpSize::i64Bit, Dest, Shift) : _VMov(OpSize::i64Bit, Dest);
+  } else {
+    // Extract bits [Shift + MaskWidth - 1 : Shift] in two AdvSIMD shifts, zeroing [127:64].
+    Result = _VShlI(OpSize::i64Bit, OpSize::i64Bit, Dest, 64 - (Shift + MaskWidth));
+    Result = _VUShrI(OpSize::i64Bit, OpSize::i64Bit, Result, 64 - MaskWidth);
   }
-
-  const uint64_t Mask = ~0ULL >> (MaskWidth == 0 ? 0 : (64 - MaskWidth));
-  const Ref MaskVector = _VCastFromGPR(OpSize::i128Bit, OpSize::i64Bit, _Constant(Mask));
-  Result = _VAnd(OpSize::i128Bit, Result, MaskVector);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -8828,23 +8963,23 @@ void OpDispatchBuilder::Insertq_imm(OpcodeArgs) {
   const uint8_t MaskWidth = Op->Src[1].Literal() & 0x3F;
   const uint8_t Shift = (Op->Src[1].Literal() >> 8) & 0x3F;
 
-  Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-
-  const uint64_t Mask = ~0ULL >> (MaskWidth == 0 ? 0 : (64 - MaskWidth));
-  Ref MaskVector = _VCastFromGPR(OpSize::i128Bit, OpSize::i64Bit, _Constant(Mask));
-
-  // Mask incoming source.
-  Src = _VAnd(OpSize::i64Bit, Src, MaskVector);
-
-  // If shifting then shift source and mask in to the correct location.
-  if (Shift) {
-    Src = _VShlI(OpSize::i64Bit, OpSize::i64Bit, Src, Shift);
-    MaskVector = _VShlI(OpSize::i128Bit, OpSize::i64Bit, MaskVector, Shift);
+  Ref Result {};
+  if (MaskWidth == 0 && Shift == 0) {
+    Result = _VMov(OpSize::i64Bit, Src);
+  } else {
+    Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+    if (MaskWidth == 32 && Shift == 32) {
+      // [Dest[31:0], Src[31:0], 0, 0] in a single 64-bit AdvSIMD zip1.2s.
+      Result = _VZip(OpSize::i64Bit, OpSize::i32Bit, Dest, Src);
+    } else {
+      const uint8_t EffWidth = std::min<uint8_t>(MaskWidth == 0 ? 64 : MaskWidth, 64 - Shift);
+      Ref DestGPR = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Dest, 0);
+      Ref SrcGPR = Dest == Src ? DestGPR : _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Src, 0);
+      Ref Inserted = _Bfi(OpSize::i64Bit, EffWidth, Shift, DestGPR, SrcGPR);
+      Result = _VCastFromGPR(OpSize::i128Bit, OpSize::i64Bit, Inserted);
+    }
   }
-
-  Dest = _VAndn(OpSize::i64Bit, Dest, MaskVector);
-  const Ref Result = _VOr(OpSize::i64Bit, Dest, Src);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -8853,23 +8988,15 @@ void OpDispatchBuilder::Extrq(OpcodeArgs) {
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
-  const Ref ElementMask = _VectorImm(OpSize::i64Bit, OpSize::i64Bit, 0x3F);
-
-  auto GenerateMask = [this](Ref VectorWidthInBits) -> Ref {
-    const Ref VectorWidth = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, VectorWidthInBits, 0);
-    return _VCastFromGPR(OpSize::i128Bit, OpSize::i64Bit, _MaskGenerateFromBitWidth(VectorWidth));
-  };
-
-  // Bits[5:0] = Mask width in bits
-  const Ref MaskWidthBits = _VAnd(OpSize::i64Bit, Src, ElementMask);
-
-  // Bits[13:8] = Shift right in bits
-  const Ref ShiftBits = _VAnd(OpSize::i64Bit, _VUShrI(OpSize::i64Bit, OpSize::i64Bit, Src, 8), ElementMask);
-
-  // First shift in to the correct position.
-  Ref Result = _VUShr(OpSize::i64Bit, OpSize::i64Bit, Dest, ShiftBits, false);
-
-  Result = _VAnd(OpSize::i128Bit, Result, GenerateMask(MaskWidthBits));
+  // Bits[5:0] = width (0 -> 64), Bits[13:8] = shift.
+  // ARM64 64-bit LSRV masks shift counts mod 64 and MaskGenerateFromBitWidth uses (-Width) mod 64,
+  // so neither field requires explicit & 0x3F masking.
+  Ref DestGPR = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Dest, 0);
+  Ref SrcGPR = Dest == Src ? DestGPR : _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Src, 0);
+  Ref Shift = _Lshr(OpSize::i64Bit, SrcGPR, _InlineConstant(8));
+  Ref Shifted = _Lshr(OpSize::i64Bit, DestGPR, Shift);
+  Ref Masked = _And(OpSize::i64Bit, Shifted, _MaskGenerateFromBitWidth(SrcGPR));
+  Ref Result = _VCastFromGPR(OpSize::i128Bit, OpSize::i64Bit, Masked);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -8878,29 +9005,18 @@ void OpDispatchBuilder::Insertq(OpcodeArgs) {
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
-  auto SelectorBits = _VDupElement(OpSize::i128Bit, OpSize::i64Bit, Src, 1);
+  // Selector lives in Src[127:64]: Bits[5:0] = width (0 -> 64), Bits[13:8] = shift.
+  // Both 64-bit LSLV and MaskGenerateFromBitWidth naturally operate mod 64.
+  Ref DestGPR = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Dest, 0);
+  Ref SrcGPR = Dest == Src ? DestGPR : _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Src, 0);
+  Ref SelectorGPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Src, 1);
+  Ref Shift = _Lshr(OpSize::i64Bit, SelectorGPR, _InlineConstant(8));
+  Ref SrcMask = _MaskGenerateFromBitWidth(SelectorGPR);
+  Ref SrcData = _Lshl(OpSize::i64Bit, _And(OpSize::i64Bit, SrcGPR, SrcMask), Shift);
+  Ref DestMask = _Lshl(OpSize::i64Bit, SrcMask, Shift);
+  Ref Merged = _Or(OpSize::i64Bit, _Andn(OpSize::i64Bit, DestGPR, DestMask), SrcData);
+  Ref Result = _VCastFromGPR(OpSize::i128Bit, OpSize::i64Bit, Merged);
 
-  const Ref ElementMask = _VectorImm(OpSize::i64Bit, OpSize::i64Bit, 0x3F);
-
-  auto GenerateMask = [this](Ref VectorWidthInBits) -> Ref {
-    const Ref VectorWidth = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, VectorWidthInBits, 0);
-    return _VCastFromGPR(OpSize::i128Bit, OpSize::i64Bit, _MaskGenerateFromBitWidth(VectorWidth));
-  };
-
-  // Bits[5:0] = Mask width in bits
-  const Ref MaskWidthBits = _VAnd(OpSize::i64Bit, SelectorBits, ElementMask);
-
-  // Bits[13:8] = Shift right in bits
-  const Ref ShiftBits = _VAnd(OpSize::i64Bit, _VUShrI(OpSize::i64Bit, OpSize::i64Bit, SelectorBits, 8), ElementMask);
-
-  // Extract the source data and put in to the correct location
-  const Ref SrcMask = GenerateMask(MaskWidthBits);
-  Ref SrcData = _VAnd(OpSize::i128Bit, Src, SrcMask);
-  SrcData = _VUShl(OpSize::i128Bit, OpSize::i64Bit, SrcData, ShiftBits, false);
-
-  // Generate a destination mask
-  Ref Result = _VAndn(OpSize::i64Bit, Dest, _VUShl(OpSize::i128Bit, OpSize::i64Bit, SrcMask, ShiftBits, false));
-  Result = _VOr(OpSize::i64Bit, Result, SrcData);
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
 

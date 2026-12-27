@@ -2575,7 +2575,7 @@
       "ExpectedArm64ASM": []
     },
     "pushf": {
-      "ExpectedInstructionCount": 22,
+      "ExpectedInstructionCount": 21,
       "Comment": "0x9c",
       "ExpectedArm64ASM": [
         "ldr w20, [x28, #1020]",
@@ -2585,9 +2585,8 @@
         "orr x20, x20, x21, lsl #4",
         "eor w0, w26, w26, lsr #4",
         "eor w0, w0, w0, lsr #2",
-        "eor w21, w0, w0, lsr #1",
-        "orr x21, x21, #0xfffffffffffffffe",
-        "orn x20, x20, x21, ror #62",
+        "eon w21, w0, w0, lsr #1",
+        "bfi x20, x21, #2, #1",
         "ldrb w21, [x28, #1016]",
         "bfi x20, x21, #8, #1",
         "ldrsb x21, [x28, #1018]",
@@ -2603,7 +2602,7 @@
       ]
     },
     "pushfq": {
-      "ExpectedInstructionCount": 22,
+      "ExpectedInstructionCount": 21,
       "Comment": "0x9c",
       "ExpectedArm64ASM": [
         "ldr w20, [x28, #1020]",
@@ -2613,9 +2612,8 @@
         "orr x20, x20, x21, lsl #4",
         "eor w0, w26, w26, lsr #4",
         "eor w0, w0, w0, lsr #2",
-        "eor w21, w0, w0, lsr #1",
-        "orr x21, x21, #0xfffffffffffffffe",
-        "orn x20, x20, x21, ror #62",
+        "eon w21, w0, w0, lsr #1",
+        "bfi x20, x21, #2, #1",
         "ldrb w21, [x28, #1016]",
         "bfi x20, x21, #8, #1",
         "ldrsb x21, [x28, #1018]",
@@ -2669,7 +2667,7 @@
       ]
     },
     "lahf": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 13,
       "Comment": "0x9f",
       "ExpectedArm64ASM": [
         "cset x20, lo",
@@ -2678,9 +2676,8 @@
         "orr x20, x20, x21, lsl #4",
         "eor w0, w26, w26, lsr #4",
         "eor w0, w0, w0, lsr #2",
-        "eor w21, w0, w0, lsr #1",
-        "orr x21, x21, #0xfffffffffffffffe",
-        "orn x20, x20, x21, ror #62",
+        "eon w21, w0, w0, lsr #1",
+        "bfi x20, x21, #2, #1",
         "mrs x21, nzcv",
         "and x21, x21, #0xc0000000",
         "orr x20, x20, x21, lsr #24",

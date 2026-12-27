@@ -425,7 +425,7 @@
       ]
     },
     "ptest xmm0, xmm1": {
-      "ExpectedInstructionCount": 13,
+      "ExpectedInstructionCount": 10,
       "Comment": [
         "0x66 0x0f 0x38 0x17"
       ],
@@ -436,13 +436,10 @@
         "umaxp v2.4s, v2.4s, v2.4s",
         "cmtst v2.4s, v2.4s, v2.4s",
         "mov x20, v2.d[0]",
-        "tst w20, #0x1",
-        "lsr x20, x20, #63",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
+        "and x21, x20, #0x100000000",
+        "cmn x20, x21",
         "mov w26, #0x1",
-        "mov w27, #0x0",
-        "msr nzcv, x21"
+        "mov w27, #0x0"
       ]
     },
     "ptest xmm0, xmm0": {
