@@ -58,7 +58,7 @@ void OpDispatchBuilder::FBSTPF64(OpcodeArgs) {
 void OpDispatchBuilder::FLDF64_Const(OpcodeArgs, uint64_t Num) {
   Ref Data {};
   if (Num == 0) {
-    Data = _LoadNamedVectorConstant(OpSize::i64Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+    Data = LoadZeroVector(OpSize::i64Bit);
   } else {
     // Non-trivial transcendental constants (pi, log2(10), log2(e), log10(2), ln(2)) require a 4-instruction
     // GPR literal build plus GPR-to-FPR move. Reuse an earlier identical vector materialization in the
