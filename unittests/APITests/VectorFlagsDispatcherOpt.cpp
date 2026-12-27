@@ -609,6 +609,67 @@ TEST_CASE("MMX PSHUFW exhaustive sweep and 1-insn upgrades", "[VectorFlagsDispat
 #endif
 }
 
+TEST_CASE("PMOVMSKB packs canonical comparison lanes at their proven width", "[VectorFlagsDispatcherOpt][PMOVMSKB]") {
+  const fextl::vector<uint8_t> Dwords {0x66, 0x0F, 0x76, 0xC1};                              // pcmpeqd xmm0, xmm1
+  const fextl::vector<uint8_t> Qwords {0x66, 0x0F, 0x38, 0x29, 0xC1};                        // pcmpeqq xmm0, xmm1
+  const fextl::vector<uint8_t> Words {0x66, 0x0F, 0x75, 0xC1};                               // pcmpeqw xmm0, xmm1
+  const fextl::vector<uint8_t> Splat {0x66, 0x0F, 0x76, 0xC1, 0x66, 0x0F, 0x70, 0xC0, 0xAA}; // pcmpeqd; pshufd xmm0, xmm0, 0xaa
+  const fextl::vector<uint8_t> Raw {};
+  for (bool SVE : {false, true}) {
+    JITEnv Env({"PMOVMSKB", SVE}, true);
+    for (const auto* Prefix : {&Dwords, &Qwords, &Words, &Splat, &Raw}) {
+      auto Code = *Prefix;
+      Code.insert(Code.end(), {0x66, 0x0F, 0xD7, 0xC0, 0xC3}); // pmovmskb eax, xmm0; ret
+#if defined(VIXL_DISASSEMBLER)
+      const auto Lines = BodyBeforeRet(Env.CompileDisasm(Code));
+      // SVE256 merges the untouched YMM half, so a whole-register
+      // canonical mask is only guaranteed in the split XMM path.
+      if (!SVE && (Prefix == &Dwords || Prefix == &Qwords || Prefix == &Splat)) {
+        CHECK_FALSE(AnyLineContains(Lines, "addp "));
+        CHECK(CountContaining(Lines, "shrn ") == (Prefix == &Dwords ? 3 : 0));
+        CHECK(CountContaining(Lines, "ext ") == (Prefix == &Qwords ? 1 : 0));
+      }
+#endif
+      if (!Env.CanExecute) {
+        Env.CompileOnly(Code);
+        continue;
+      }
+
+      Env.LoadCode(Code);
+      const unsigned Bytes = Prefix == &Qwords ? 8 : Prefix == &Words ? 2 : Prefix == &Raw ? 1 : 4;
+      // Exhaust all comparison outcomes, including each qword independently.
+      const unsigned Count = Prefix == &Raw ? 16 : 1U << (16 / Bytes);
+      for (unsigned Pattern = 0; Pattern < Count; ++Pattern) {
+        YmmVal A {0x800000007FFFFFFFULL, 0xFFFFFFFF00000000ULL, 0x1234, 0x5678};
+        if (Prefix == &Raw) {
+          A[Pattern / 8] ^= 0x80ULL << (8 * (Pattern % 8));
+        }
+        YmmVal B = A;
+        uint64_t Expected = 0;
+        for (unsigned I = 0; I < 16; ++I) {
+          if (Prefix == &Raw) {
+            Expected |= ((A[I / 8] >> (8 * (I % 8) + 7)) & 1) << I;
+          } else if (Pattern & (1U << (I / Bytes))) {
+            Expected |= 1ULL << I;
+          } else {
+            B[I / 8] ^= 1ULL << (8 * (I % 8));
+          }
+        }
+        if (Prefix == &Splat) {
+          Expected = (Pattern & 4) ? 0xFFFF : 0;
+        }
+        Env.ResetRunState();
+        Env.SetYmm(0, A);
+        Env.SetYmm(1, B);
+        auto& Rax = Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX];
+        Rax = ~0ULL;
+        Env.Execute();
+        CHECK(Rax == Expected);
+      }
+    }
+  }
+}
+
 TEST_CASE("PTEST, VPTEST, VTESTPS, VTESTPD MSR-free flags across modes", "[VectorFlagsDispatcherOpt][PTEST][VTESTP]") {
   const ModeSpec Modes[] = {
     {"AdvSIMD-NoFlagM", false, false, false, false, false}, {"AdvSIMD-FlagM", false, false, false, true, false},
