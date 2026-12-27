@@ -109,6 +109,115 @@ namespace {
     default: return false;
     }
   }
+
+  bool TryEmitSVEConstDupZ(Arm64Emitter& Emitter, IR::OpSize ElementSize, ARMEmitter::VRegister Dst, uint64_t Val, bool Emit) {
+    switch (ElementSize) {
+    case IR::OpSize::i8Bit:
+      if (Emit) {
+        Emitter.dup_imm(ARMEmitter::SubRegSize::i8Bit, Dst.Z(), static_cast<int8_t>(Val));
+      }
+      return true;
+    case IR::OpSize::i16Bit: {
+      const uint16_t V = static_cast<uint16_t>(Val);
+      if ((V & 0xFFU) == (V >> 8)) {
+        if (Emit) {
+          Emitter.dup_imm(ARMEmitter::SubRegSize::i8Bit, Dst.Z(), static_cast<int8_t>(V));
+        }
+        return true;
+      }
+      const int16_t S16 = static_cast<int16_t>(V);
+      if ((S16 >= -128 && S16 <= 127) || ((S16 & 0xFF) == 0)) {
+        if (Emit) {
+          Emitter.dup_imm(ARMEmitter::SubRegSize::i16Bit, Dst.Z(), S16);
+        }
+        return true;
+      }
+      if (ARMEmitter::Emitter::IsImmLogical(V, 16)) {
+        if (Emit) {
+          Emitter.dupm(ARMEmitter::SubRegSize::i16Bit, Dst.Z(), V);
+        }
+        return true;
+      }
+      return false;
+    }
+    case IR::OpSize::i32Bit: {
+      const uint32_t V = static_cast<uint32_t>(Val);
+      if ((V & 0xFFFFU) == (V >> 16) && TryEmitSVEConstDupZ(Emitter, IR::OpSize::i16Bit, Dst, V, Emit)) {
+        return true;
+      }
+      const int32_t S32 = static_cast<int32_t>(V);
+      if ((S32 >= -128 && S32 <= 127) || (S32 >= -32768 && S32 <= 32512 && (S32 & 0xFF) == 0)) {
+        if (Emit) {
+          Emitter.dup_imm(ARMEmitter::SubRegSize::i32Bit, Dst.Z(), S32);
+        }
+        return true;
+      }
+      if (IsFP32Imm8Bits(V)) {
+        if (Emit) {
+          Emitter.fdup(ARMEmitter::SubRegSize::i32Bit, Dst.Z(), std::bit_cast<float>(V));
+        }
+        return true;
+      }
+      if (ARMEmitter::Emitter::IsImmLogical(V, 32)) {
+        if (Emit) {
+          Emitter.dupm(ARMEmitter::SubRegSize::i32Bit, Dst.Z(), V);
+        }
+        return true;
+      }
+      return false;
+    }
+    case IR::OpSize::i64Bit: {
+      if ((Val & 0xFFFF'FFFFULL) == (Val >> 32) && TryEmitSVEConstDupZ(Emitter, IR::OpSize::i32Bit, Dst, Val, Emit)) {
+        return true;
+      }
+      const int64_t S64 = static_cast<int64_t>(Val);
+      if ((S64 >= -128 && S64 <= 127) || (S64 >= -32768 && S64 <= 32512 && (S64 & 0xFF) == 0)) {
+        if (Emit) {
+          Emitter.dup_imm(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), static_cast<int32_t>(S64));
+        }
+        return true;
+      }
+      if (IsFP64Imm8Bits(Val)) {
+        if (Emit) {
+          Emitter.fdup(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), static_cast<float>(std::bit_cast<double>(Val)));
+        }
+        return true;
+      }
+      if (ARMEmitter::Emitter::IsImmLogical(Val, 64)) {
+        if (Emit) {
+          Emitter.dupm(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), Val);
+        }
+        return true;
+      }
+      return false;
+    }
+    default: return false;
+    }
+  }
+
+  unsigned CountLoadConstBasicInsns(uint64_t Val, unsigned Bits) {
+    if (Bits == 64U && (Val >> 32) == 0) {
+      Bits = 32U;
+    }
+    const uint64_t Mask = Bits == 64U ? ~0ULL : 0xFFFF'FFFFULL;
+    const uint64_t V = Val & Mask;
+    if (V <= 0xFFFFULL || ARMEmitter::Emitter::IsImmLogical(V, Bits)) {
+      return 1U;
+    }
+    const unsigned Chunks = Bits / 16U;
+    unsigned NonZero = 0;
+    unsigned NonOnes = 0;
+    for (unsigned i = 0; i < Chunks; ++i) {
+      const uint16_t Part = static_cast<uint16_t>(V >> (i * 16U));
+      if (Part != 0) {
+        ++NonZero;
+      }
+      if (Part != 0xFFFFU) {
+        ++NonOnes;
+      }
+    }
+    return std::min(NonZero, NonOnes);
+  }
 } // namespace
 
 bool Arm64JITCore::TryFuseDeadConstantConversionOp(IR::Ref ConstNode, IR::Ref ConsumerNode, bool Emit) {
@@ -160,6 +269,13 @@ bool Arm64JITCore::TryFuseDeadConstantConversionOp(IR::Ref ConstNode, IR::Ref Co
         }
         return true;
       }
+      if ((ConstVal >> 32) != 0 && CountLoadConstBasicInsns(V, 32U) < CountLoadConstBasicInsns(ConstVal, 64U)) {
+        if (Emit) {
+          LoadConstant(ARMEmitter::Size::i32Bit, TMP1, V);
+          fmov(ARMEmitter::Size::i32Bit, Dst.S(), TMP1);
+        }
+        return true;
+      }
       return false;
     }
     case IR::OpSize::i64Bit:
@@ -181,9 +297,11 @@ bool Arm64JITCore::TryFuseDeadConstantConversionOp(IR::Ref ConstNode, IR::Ref Co
   }
   case IR::OP_VDUPFROMGPR: {
     const auto* Op = ConsumerOp->C<IR::IROp_VDupFromGPR>();
-    if ((HostSupportsSVE256 && ConsumerOp->Size == IR::OpSize::i256Bit) || IsInlineConstant(Op->Src) ||
-        IR::PhysicalRegister(Op->Src) != ConstReg || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+    if (IsInlineConstant(Op->Src) || IR::PhysicalRegister(Op->Src) != ConstReg || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
       return false;
+    }
+    if (HostSupportsSVE256 && ConsumerOp->Size == IR::OpSize::i256Bit) {
+      return TryEmitSVEConstDupZ(*this, Op->Header.ElementSize, GetVReg(ConsumerNode), ConstVal, Emit);
     }
     return TryEmitAdvSIMDConstDupQ(*this, Op->Header.ElementSize, GetVReg(ConsumerNode), ConstVal, Emit);
   }
@@ -203,19 +321,42 @@ bool Arm64JITCore::TryFuseDeadConstantConversionOp(IR::Ref ConstNode, IR::Ref Co
       return TryEmitAdvSIMDConstDupQ(*this, IR::OpSize::i64Bit, Dst, ConstVal, Emit);
     }
 
-    if (ConstVal != 0 || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+    if (!IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
       return false;
     }
-    if (Emit) {
-      if (UpperIsConst) {
-        // FMOV Dd, Xn zeroes bits [127:64].
-        fmov(ARMEmitter::Size::i64Bit, Dst.D(), GetReg(Op->Lower));
-      } else {
-        fmov(ARMEmitter::Size::i64Bit, Dst.D(), ARMEmitter::Reg::zr);
+    if (UpperIsConst) {
+      if (ConstVal == 0) {
+        if (Emit) {
+          // FMOV Dd, Xn zeroes bits [127:64].
+          fmov(ARMEmitter::Size::i64Bit, Dst.D(), GetReg(Op->Lower));
+        }
+        return true;
+      }
+      if (TryEmitAdvSIMDConstDupQ(*this, IR::OpSize::i64Bit, Dst, ConstVal, /*Emit=*/false)) {
+        if (Emit) {
+          (void)TryEmitAdvSIMDConstDupQ(*this, IR::OpSize::i64Bit, Dst, ConstVal, /*Emit=*/true);
+          ins(ARMEmitter::SubRegSize::i64Bit, Dst, 0, GetReg(Op->Lower));
+        }
+        return true;
+      }
+      return false;
+    }
+
+    if (IsMovi64Imm(ConstVal)) {
+      if (Emit) {
+        movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), ConstVal);
         fmov(ARMEmitter::Size::i64Bit, Dst.D(), GetReg(Op->Upper), true);
       }
+      return true;
     }
-    return true;
+    if (IsFP64Imm8Bits(ConstVal)) {
+      if (Emit) {
+        fmov(ARMEmitter::ScalarRegSize::i64Bit, Dst, static_cast<float>(std::bit_cast<double>(ConstVal)));
+        fmov(ARMEmitter::Size::i64Bit, Dst.D(), GetReg(Op->Upper), true);
+      }
+      return true;
+    }
+    return false;
   }
   case IR::OP_VINSGPR: {
     const auto* Op = ConsumerOp->C<IR::IROp_VInsGPR>();
@@ -225,6 +366,51 @@ bool Arm64JITCore::TryFuseDeadConstantConversionOp(IR::Ref ConstNode, IR::Ref Co
     }
     if (Emit) {
       EmitVInsGPR(ConsumerOp, ConsumerNode, ARMEmitter::Reg::zr);
+    }
+    return true;
+  }
+  case IR::OP_FLOAT_FROMGPR_S: {
+    const auto* Op = ConsumerOp->C<IR::IROp_Float_FromGPR_S>();
+    if (IsInlineConstant(Op->Src) || IR::PhysicalRegister(Op->Src) != ConstReg || !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    const int64_t SignedVal =
+      Op->SrcElementSize == IR::OpSize::i32Bit ? static_cast<int64_t>(static_cast<int32_t>(ConstVal)) : static_cast<int64_t>(ConstVal);
+    const auto Dst = GetVReg(ConsumerNode);
+    const auto DstSize = Op->Header.ElementSize;
+    if (SignedVal == 0 && (DstSize == IR::OpSize::i16Bit || DstSize == IR::OpSize::i32Bit || DstSize == IR::OpSize::i64Bit)) {
+      if (Emit) {
+        movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), 0);
+      }
+      return true;
+    }
+    // Every integer in [-31, 31] \ {0} is exact in IEEE 754 float/double under all rounding modes
+    // and encodes directly as an ARM64 FP8 immediate, avoiding GPR->FP crossing and SCVTF latency.
+    if (SignedVal >= -31 && SignedVal <= 31 && (DstSize == IR::OpSize::i32Bit || DstSize == IR::OpSize::i64Bit)) {
+      if (Emit) {
+        const auto ScalarSize = DstSize == IR::OpSize::i64Bit ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit;
+        fmov(ScalarSize, Dst, static_cast<float>(SignedVal));
+      }
+      return true;
+    }
+    return false;
+  }
+  case IR::OP_FLOAT_F64TOIWITHMODE: {
+    const auto* Op = ConsumerOp->C<IR::IROp_Float_F64ToIWithMode>();
+    if (IsInlineConstant(Op->RoundMode) || IR::PhysicalRegister(Op->RoundMode) != ConstReg ||
+        !IsRegDeadAfter(ConstNode, ConsumerNode, ConstReg, 1)) {
+      return false;
+    }
+    if (Emit) {
+      EnsureAFPActive();
+      const auto Dst = GetVReg(ConsumerNode).D();
+      const auto Scalar = GetVReg(Op->Scalar).D();
+      switch (ConstVal & 3ULL) {
+      case 0: frintn(Dst, Scalar); break;
+      case 1: frintm(Dst, Scalar); break;
+      case 2: frintp(Dst, Scalar); break;
+      case 3: frintz(Dst, Scalar); break;
+      }
     }
     return true;
   }
@@ -261,19 +447,31 @@ void Arm64JITCore::EmitVInsGPR(const IR::IROp_Header* IROp, IR::Ref Node, ARMEmi
       if (Dst != DestVector) {
         mov(Dst.Z(), DestVector.Z());
       }
-      ins(SubEmitSize, VTMP1, DestIdx - ElementsPer128Bit, Src);
+      if (ElementSize == IR::OpSize::i64Bit && DestIdx == 3 && Src == ARMEmitter::Reg::zr) {
+        mov(VTMP1.D(), VTMP1.D());
+      } else {
+        ins(SubEmitSize, VTMP1, DestIdx - ElementsPer128Bit, Src);
+      }
       splice<ARMEmitter::OpType::Destructive>(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), PRED_TMP_16B, Dst.Z(), VTMP1.Z());
     } else {
-      if (Dst != DestVector) {
-        mov(Dst.Q(), DestVector.Q());
+      if (ElementSize == IR::OpSize::i64Bit && DestIdx == 1 && Src == ARMEmitter::Reg::zr) {
+        mov(Dst.D(), DestVector.D());
+      } else {
+        if (Dst != DestVector) {
+          mov(Dst.Q(), DestVector.Q());
+        }
+        ins(SubEmitSize, Dst, DestIdx, Src);
       }
-      ins(SubEmitSize, Dst, DestIdx, Src);
       splice<ARMEmitter::OpType::Destructive>(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), PRED_TMP_16B, Dst.Z(), VTMP1.Z());
     }
   } else if (OpSize == IR::OpSize::i128Bit && ElementSize == IR::OpSize::i64Bit && DestIdx == 1 && Src == ARMEmitter::Reg::zr) {
     // Clearing the upper 64-bit lane of a 128-bit vector is a single 64-bit AdvSIMD move
     // (orr Vd.8b, Vn.8b, Vn.8b unconditionally zeroes bits [127:64], even when Dst == DestVector).
     mov(Dst.D(), DestVector.D());
+  } else if (OpSize == IR::OpSize::i128Bit && ElementSize == IR::OpSize::i64Bit && DestIdx == 0 && Src == ARMEmitter::Reg::zr && Dst != DestVector) {
+    // Clearing the lower 64-bit lane when Dst != DestVector stays purely in the AdvSIMD domain.
+    movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), 0);
+    ins(ARMEmitter::SubRegSize::i64Bit, Dst, 1, DestVector, 1);
   } else {
     // No need to move if Dst and DestVector alias one another.
     if (Dst != DestVector) {
@@ -357,6 +555,9 @@ DEF_OP(VDupFromGPR) {
 }
 
 DEF_OP(Float_FromGPR_S) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantConversionOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Float_FromGPR_S>();
 
@@ -398,6 +599,9 @@ DEF_OP(Float_FromGPR_S) {
 }
 
 DEF_OP(Float_F64ToIWithMode) {
+  if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantConversionOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
+    return;
+  }
   EnsureAFPActive();
   const auto Op = IROp->C<IR::IROp_Float_F64ToIWithMode>();
 

@@ -6103,7 +6103,7 @@
       ]
     },
     "frstor [rax]": {
-      "ExpectedInstructionCount": 77,
+      "ExpectedInstructionCount": 76,
       "Comment": [
         "0xdd !11b /4"
       ],
@@ -6134,9 +6134,8 @@
         "ldr w20, [x4, #12]",
         "str x20, [x28, #1208]",
         "mov x20, #0xffffffffffffffff",
-        "mov w23, #0xffff",
-        "fmov d2, x20",
-        "fmov v2.D[1], x23",
+        "movi v2.2d, #0xffff",
+        "mov v2.d[0], x20",
         "ldur q3, [x4, #28]",
         "and v3.16b, v3.16b, v2.16b",
         "add x0, x28, x21, lsl #4",

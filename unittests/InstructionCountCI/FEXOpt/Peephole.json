@@ -249,8 +249,8 @@
       ],
       "ExpectedArm64ASM": [
         "mov w7, #0xff0000ff",
-        "lsr w0, w6, #24",
         "uxtb w4, w6",
+        "lsr w0, w6, #24",
         "bfi w4, w0, #8, #8"
       ]
     },
@@ -266,8 +266,8 @@
       ],
       "ExpectedArm64ASM": [
         "mov w7, #0xff0000ff",
-        "ubfx w0, w6, #8, #8",
         "uxtb w4, w6",
+        "lsr w0, w6, #8",
         "bfi w4, w0, #24, #8"
       ]
     },

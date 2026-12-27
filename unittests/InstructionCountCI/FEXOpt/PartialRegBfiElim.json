@@ -79,15 +79,14 @@
     },
     "high-byte AH chain (live-out)": {
       "x86InstructionCount": 3,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "mov ah, 1",
         "add ah, bl",
         "xor ah, cl"
       ],
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "add w20, w6, w20",
+        "add w20, w6, #0x1 (1)",
         "eor w26, w7, w20",
         "cmn wzr, w26, lsl #24",
         "bfi x4, x26, #8, #8",
@@ -167,7 +166,7 @@
     },
     "high-byte AH chain before cmp (dead flags)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "x86Insts": [
         "mov ah, 1",
         "add ah, bl",
@@ -175,8 +174,7 @@
         "cmp rdx, rsi"
       ],
       "ExpectedArm64ASM": [
-        "mov w20, #0x1",
-        "add w20, w6, w20",
+        "add w20, w6, #0x1 (1)",
         "eor w20, w7, w20",
         "bfi x4, x20, #8, #8",
         "eor x27, x5, x10",
