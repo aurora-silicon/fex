@@ -1014,15 +1014,14 @@
       ]
     },
     "psrlw mm0, 16": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Type": "MMX",
       "Comment": "GROUP12 0x0F 0xC7 /2",
       "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d2, [x28, #1056]",
-        "movi v2.2d, #0x0",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
@@ -1126,15 +1125,14 @@
       ]
     },
     "psllw mm0, 16": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Type": "MMX",
       "Comment": "GROUP12 0x0F 0xC7 /6",
       "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d2, [x28, #1056]",
-        "movi v2.2d, #0x0",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
@@ -1182,15 +1180,14 @@
       ]
     },
     "psrld mm0, 32": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Type": "MMX",
       "Comment": "GROUP13 0x0F 0xC7 /2",
       "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d2, [x28, #1056]",
-        "movi v2.2d, #0x0",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
@@ -1294,15 +1291,14 @@
       ]
     },
     "pslld mm0, 32": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Type": "MMX",
       "Comment": "GROUP13 0x0F 0xC7 /6",
       "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d2, [x28, #1056]",
-        "movi v2.2d, #0x0",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
@@ -1350,15 +1346,14 @@
       ]
     },
     "psrlq mm0, 64": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Type": "MMX",
       "Comment": "GROUP14 0x0F 0xC7 /2",
       "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d2, [x28, #1056]",
-        "movi v2.2d, #0x0",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]
@@ -1428,15 +1423,14 @@
       ]
     },
     "psllq mm0, 64": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 6,
       "Type": "MMX",
       "Comment": "GROUP14 0x0F 0xC7 /6",
       "ExpectedArm64ASM": [
+        "movi v2.2d, #0x0",
         "strb wzr, [x28, #1051]",
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
-        "ldr d2, [x28, #1056]",
-        "movi v2.2d, #0x0",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
       ]

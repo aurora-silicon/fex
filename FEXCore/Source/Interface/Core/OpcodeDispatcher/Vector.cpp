@@ -365,6 +365,10 @@ void OpDispatchBuilder::VMOVSLDUPOp(OpcodeArgs, bool IsAVX) {
 
 void OpDispatchBuilder::MOVScalarOpImpl(OpcodeArgs, IR::OpSize ElementSize) {
   if (Op->Dest.IsGPR() && Op->Src[0].IsGPR()) {
+    // MOVSS/SD xmm1, xmm1 is an architectural no-op (preserves all bits including YMM upper lanes).
+    if (Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR) {
+      return;
+    }
     // MOVSS/SD xmm1, xmm2
     Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
     Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
@@ -392,6 +396,12 @@ void OpDispatchBuilder::MOVSDOp(OpcodeArgs) {
 
 void OpDispatchBuilder::VMOVScalarOpImpl(OpcodeArgs, IR::OpSize ElementSize) {
   if (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Src[1].IsGPR()) {
+    // VMOVSS/SD xmm1, xmm2, xmm2 is a 128-bit move with upper YMM bits zeroed.
+    if (Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR) {
+      Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+      StoreResultFPR(Op, _VMov(OpSize::i128Bit, Src1));
+      return;
+    }
     // VMOVSS/SD xmm1, xmm2, xmm3
     Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
     Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
@@ -418,8 +428,141 @@ void OpDispatchBuilder::VMOVSSOp(OpcodeArgs) {
 
 void OpDispatchBuilder::VectorALUOp(OpcodeArgs, IROps IROp, IR::OpSize ElementSize) {
   const auto Size = OpSizeFromSrc(Op);
+
+  // Integer/bitwise self-operand simplifications (never fold FP ops because FEAT_AFP flushes denormals).
+  if (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR) {
+    switch (IROp) {
+    case OP_VSUB:
+    case OP_VSQSUB:
+    case OP_VUQSUB:
+    case OP_VCMPGT: StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size)); return;
+    case OP_VAND:
+    case OP_VOR:
+    case OP_VSMIN:
+    case OP_VSMAX:
+    case OP_VUMIN:
+    case OP_VUMAX:
+    case OP_VURAVG:
+      if (Size >= OpSize::i128Bit) {
+        return;
+      }
+      break;
+    default: break;
+    }
+  }
+
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+
+  // Integer/bitwise known-zero and known-all-ones algebraic folds (128-bit+ only; never fold FP ops).
+  // Note: leave OP_VXOR against all-ones to RFCE::FoldVectorBitwise so dead killed all-ones producers are also swept.
+  if (Size >= OpSize::i128Bit) {
+    const bool DestZero = IsVectorKnownZero(Dest);
+    const bool SrcZero = IsVectorKnownZero(Src);
+    const bool DestOnes = Size == OpSize::i128Bit && IsVectorKnownAllOnes(Dest);
+    const bool SrcOnes = Size == OpSize::i128Bit && IsVectorKnownAllOnes(Src);
+
+    switch (IROp) {
+    case OP_VXOR:
+      if (SrcZero) {
+        return;
+      }
+      if (DestZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
+        return;
+      }
+      break;
+    case OP_VAND:
+      if (DestZero || SrcZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+        return;
+      }
+      if (SrcOnes) {
+        return;
+      }
+      if (DestOnes) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
+        return;
+      }
+      break;
+    case OP_VOR:
+      if (DestOnes || SrcOnes) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, _VectorImm(Size, OpSize::i8Bit, 0xFF));
+        return;
+      }
+      if (SrcZero) {
+        return;
+      }
+      if (DestZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
+        return;
+      }
+      break;
+    case OP_VADD:
+    case OP_VSQADD:
+    case OP_VUQADD:
+    case OP_VUMAX:
+      if (SrcZero) {
+        return;
+      }
+      if (DestZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
+        return;
+      }
+      break;
+    case OP_VSUB:
+      if (SrcZero) {
+        return;
+      }
+      if (DestZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, _VNeg(Size, ElementSize, Src));
+        return;
+      }
+      break;
+    case OP_VSQSUB:
+      if (SrcZero) {
+        return;
+      }
+      break;
+    case OP_VUQSUB:
+      if (SrcZero) {
+        return;
+      }
+      if (DestZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+        return;
+      }
+      break;
+    case OP_VMUL:
+    case OP_VUMIN:
+      if (DestZero || SrcZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+        return;
+      }
+      break;
+    case OP_VCMPEQ:
+      if (SrcZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, _VCMPEQZ(Size, ElementSize, Dest));
+        return;
+      }
+      if (DestZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, _VCMPEQZ(Size, ElementSize, Src));
+        return;
+      }
+      break;
+    case OP_VCMPGT:
+      if (SrcZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, _VCMPGTZ(Size, ElementSize, Dest));
+        return;
+      }
+      if (DestZero) {
+        StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, _VCMPLTZ(Size, ElementSize, Src));
+        return;
+      }
+      break;
+    default: break;
+    }
+  }
 
   if ((IROp == OP_VOR || IROp == OP_VXOR) && Size == OpSize::i128Bit && GetGuestVectorLength() == OpSize::i128Bit && Op->Dest.IsGPR() &&
       Op->Src[0].IsGPR()) {
@@ -454,9 +597,151 @@ void OpDispatchBuilder::VectorXOROp(OpcodeArgs) {
 
 void OpDispatchBuilder::AVXVectorALUOp(OpcodeArgs, IROps IROp, IR::OpSize ElementSize) {
   const auto Size = OpSizeFromSrc(Op);
+  auto Passthrough = [&](Ref Val) {
+    return Size == OpSize::i128Bit ? _VMov(OpSize::i128Bit, Val) : Val;
+  };
+
+  // Integer/bitwise self-operand simplifications (never fold FP ops because FEAT_AFP flushes denormals).
+  if (Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR) {
+    switch (IROp) {
+    case OP_VSUB:
+    case OP_VSQSUB:
+    case OP_VUQSUB:
+    case OP_VCMPGT: StoreResultFPR(Op, LoadZeroVector(Size)); return;
+    case OP_VAND:
+    case OP_VOR:
+    case OP_VSMIN:
+    case OP_VSMAX:
+    case OP_VUMIN:
+    case OP_VUMAX:
+    case OP_VURAVG: {
+      Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+      StoreResultFPR(Op, Passthrough(Src1));
+      return;
+    }
+    default: break;
+    }
+  }
 
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
+
+  // Integer/bitwise known-zero and known-all-ones algebraic folds (never fold FP ops).
+  // Note: leave OP_VXOR against all-ones to RFCE::FoldVectorBitwise so dead killed all-ones producers are also swept.
+  {
+    const bool Src1Zero = IsVectorKnownZero(Src1);
+    const bool Src2Zero = IsVectorKnownZero(Src2);
+    const bool Src1Ones = Size == OpSize::i128Bit && IsVectorKnownAllOnes(Src1);
+    const bool Src2Ones = Size == OpSize::i128Bit && IsVectorKnownAllOnes(Src2);
+
+    switch (IROp) {
+    case OP_VXOR:
+      if (Src2Zero) {
+        StoreResultFPR(Op, Passthrough(Src1));
+        return;
+      }
+      if (Src1Zero) {
+        StoreResultFPR(Op, Passthrough(Src2));
+        return;
+      }
+      break;
+    case OP_VAND:
+      if (Src1Zero || Src2Zero) {
+        StoreResultFPR(Op, LoadZeroVector(Size));
+        return;
+      }
+      if (Src2Ones) {
+        StoreResultFPR(Op, Passthrough(Src1));
+        return;
+      }
+      if (Src1Ones) {
+        StoreResultFPR(Op, Passthrough(Src2));
+        return;
+      }
+      break;
+    case OP_VOR:
+      if (Src1Ones || Src2Ones) {
+        StoreResultFPR(Op, _VectorImm(Size, OpSize::i8Bit, 0xFF));
+        return;
+      }
+      if (Src2Zero) {
+        StoreResultFPR(Op, Passthrough(Src1));
+        return;
+      }
+      if (Src1Zero) {
+        StoreResultFPR(Op, Passthrough(Src2));
+        return;
+      }
+      break;
+    case OP_VADD:
+    case OP_VSQADD:
+    case OP_VUQADD:
+    case OP_VUMAX:
+      if (Src2Zero) {
+        StoreResultFPR(Op, Passthrough(Src1));
+        return;
+      }
+      if (Src1Zero) {
+        StoreResultFPR(Op, Passthrough(Src2));
+        return;
+      }
+      break;
+    case OP_VSUB:
+      if (Src2Zero) {
+        StoreResultFPR(Op, Passthrough(Src1));
+        return;
+      }
+      if (Src1Zero) {
+        StoreResultFPR(Op, _VNeg(Size, ElementSize, Src2));
+        return;
+      }
+      break;
+    case OP_VSQSUB:
+      if (Src2Zero) {
+        StoreResultFPR(Op, Passthrough(Src1));
+        return;
+      }
+      break;
+    case OP_VUQSUB:
+      if (Src2Zero) {
+        StoreResultFPR(Op, Passthrough(Src1));
+        return;
+      }
+      if (Src1Zero) {
+        StoreResultFPR(Op, LoadZeroVector(Size));
+        return;
+      }
+      break;
+    case OP_VMUL:
+    case OP_VUMIN:
+      if (Src1Zero || Src2Zero) {
+        StoreResultFPR(Op, LoadZeroVector(Size));
+        return;
+      }
+      break;
+    case OP_VCMPEQ:
+      if (Src2Zero) {
+        StoreResultFPR(Op, _VCMPEQZ(Size, ElementSize, Src1));
+        return;
+      }
+      if (Src1Zero) {
+        StoreResultFPR(Op, _VCMPEQZ(Size, ElementSize, Src2));
+        return;
+      }
+      break;
+    case OP_VCMPGT:
+      if (Src2Zero) {
+        StoreResultFPR(Op, _VCMPGTZ(Size, ElementSize, Src1));
+        return;
+      }
+      if (Src1Zero) {
+        StoreResultFPR(Op, _VCMPLTZ(Size, ElementSize, Src2));
+        return;
+      }
+      break;
+    default: break;
+    }
+  }
 
   if ((IROp == OP_VOR || IROp == OP_VXOR) && Size == OpSize::i128Bit && Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Src[1].IsGPR()) {
     const int32_t DestIdx = VectorOperandIndex(Op->Dest);
@@ -493,8 +778,29 @@ void OpDispatchBuilder::AVXVectorXOROp(OpcodeArgs) {
 
 void OpDispatchBuilder::VectorALUROp(OpcodeArgs, IROps IROp, IR::OpSize ElementSize) {
   const auto Size = OpSizeFromSrc(Op);
+  if (IROp == OP_VANDN && Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR) {
+    StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+    return;
+  }
+
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+
+  if (IROp == OP_VANDN && Size >= OpSize::i128Bit) {
+    // VAndn(Src, Dest) = Src & ~Dest.
+    if (IsVectorKnownZero(Src) || (Size == OpSize::i128Bit && IsVectorKnownAllOnes(Dest))) {
+      StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+      return;
+    }
+    if (IsVectorKnownZero(Dest)) {
+      StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Src);
+      return;
+    }
+    if (Size == OpSize::i128Bit && IsVectorKnownAllOnes(Src)) {
+      StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, _VNot(Size, Dest));
+      return;
+    }
+  }
 
   DeriveOp(ALUOp, IROp, _VAdd(Size, ElementSize, Src, Dest));
 
@@ -745,35 +1051,25 @@ Ref OpDispatchBuilder::InsertScalarFCMPOpImpl(OpSize Size, IR::OpSize OpDstSize,
   }
   case VectorCompareType::EQ_UQ:
   case VectorCompareType::EQ_US: {
-    // If either of the sources are unordered, then returns true.
-    Ref Src1_U = _VFCMPEQ(Size, ElementSize, Src1, Src1);
-    Ref Src2_U = _VFCMPEQ(Size, ElementSize, Src2, Src2);
-    auto Ordered = _VAnd(Size, Src1_U, Src2_U);
-
-    Ref Compare_Ordered = _VFCMPEQ(Size, ElementSize, Src1, Src2);
-    Ref Result = _VOrn(Size, Compare_Ordered, Ordered);
-
-    // Insert the lower bits
+    // True iff a == b or unordered: equivalent to !((a < b) | (b < a)) in IEEE-754 (including ±0, Inf, NaN, DAZ).
+    Ref Less = _VFCMPLT(ElementSize, ElementSize, Src1, Src2);
+    Ref Greater = _VFCMPLT(ElementSize, ElementSize, Src2, Src1);
+    Ref Result = _VNot(OpSize::i64Bit, _VOr(OpSize::i64Bit, Less, Greater));
     return _VInsElement(OpDstSize, ElementSize, 0, 0, Src1, Result);
   }
   case VectorCompareType::NEQ_OQ:
   case VectorCompareType::NEQ_OS: {
-    // If either of the sources are unordered, then returns false.
-    Ref Src1_U = _VFCMPEQ(Size, ElementSize, Src1, Src1);
-    Ref Src2_U = _VFCMPEQ(Size, ElementSize, Src2, Src2);
-
-    Ref Compare_Ordered = _VFCMPEQ(Size, ElementSize, Src1, Src2);
-    Ref Result = _VAndn(Size, Src1_U, Compare_Ordered);
-    Result = _VAnd(Size, Result, Src2_U);
-
-    // Insert the lower bits
+    // True iff ordered and a != b: equivalent to (a < b) | (b < a) in IEEE-754 (including ±0, Inf, NaN, DAZ).
+    Ref Less = _VFCMPLT(ElementSize, ElementSize, Src1, Src2);
+    Ref Greater = _VFCMPLT(ElementSize, ElementSize, Src2, Src1);
+    Ref Result = _VOr(OpSize::i64Bit, Less, Greater);
     return _VInsElement(OpDstSize, ElementSize, 0, 0, Src1, Result);
   }
   case VectorCompareType::FALSE_OQ:
-  case VectorCompareType::FALSE_OS: return _VInsElement(OpDstSize, ElementSize, 0, 0, Src1, LoadZeroVector(OpSize::i128Bit));
+  case VectorCompareType::FALSE_OS: return _VInsGPR(OpDstSize, ElementSize, 0, Src1, _InlineConstant(0));
   case VectorCompareType::TRUE_UQ:
   case VectorCompareType::TRUE_US:
-    return _VInsElement(OpDstSize, ElementSize, 0, 0, Src1, _VectorImm(OpSize::i128Bit, OpSize::i8Bit, -1, 0));
+    return _VInsElement(OpDstSize, ElementSize, 0, 0, Src1, _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 0xFF, 0));
   }
   FEX_UNREACHABLE;
 }
@@ -915,23 +1211,36 @@ void OpDispatchBuilder::MOVMSKOp(OpcodeArgs, IR::OpSize ElementSize) {
   const auto Size = OpSizeFromSrc(Op);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
 
+  if (IsVectorKnownZero(Src)) {
+    StoreResultGPR_WithOpSize(Op, Op->Dest, Constant(0), GetGPROpSize());
+    return;
+  }
+  if (Size == OpSize::i128Bit && IsVectorKnownAllOnes(Src)) {
+    StoreResultGPR_WithOpSize(Op, Op->Dest, Constant(ElementSize == OpSize::i32Bit ? 0xFULL : 0x3ULL), GetGPROpSize());
+    return;
+  }
+
   const auto F32Handler = [this](Ref Input, OpSize VecSize) {
-    // UnZip2 the 4 upper 16-bit halves into the lower 64 bits so the 4 sign
-    // bits sit at positions 15, 31, 47, 63, then isolate and fold in a GPR.
-    Input = _VUnZip2(VecSize, OpSize::i16Bit, Input, Input);
-    Ref GPR = _VExtractToGPR(VecSize, OpSize::i64Bit, Input, 0);
-    GPR = _And(OpSize::i64Bit, GPR, Constant(0x8000'8000'8000'8000ULL));
-    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 15);
-    GPR = _Orlshr(OpSize::i64Bit, GPR, GPR, 30);
-    return _Bfe(OpSize::i64Bit, 4, 15, GPR);
+    // Turn each 32-bit sign bit into a canonical 32-bit mask (elided when already canonical),
+    // then narrow each 64-bit pair right by 31 so [s0, s1] sit at bits [0..1] and [s2, s3] at [32..33].
+    Ref Mask = GetCanonicalMaskWidth(Input) >= OpSize::i32Bit ? Input : _VCMPLTZ(VecSize, OpSize::i32Bit, Input);
+    Ref Narrow = _VUShrNI(VecSize, OpSize::i64Bit, Mask, 31);
+    Ref GPR = _VExtractToGPR(VecSize, OpSize::i64Bit, Narrow, 0);
+    GPR = _Bfi(OpSize::i64Bit, 2, 30, GPR, GPR);
+    return _Bfe(OpSize::i64Bit, 4, 30, GPR);
   };
 
-  const auto F64Handler = [this](Ref Input, OpSize VecSize) {
+  const auto F64Handler = [this](Ref Input, OpSize VecSize) -> Ref {
     // UnZip2 the 64-bit elements as 32-bit to get the sign bits closer.
     // Sign bits are now in bit positions 31 and 63 after this.
+    const bool Canonical = GetCanonicalMaskWidth(Input) >= OpSize::i64Bit;
     Input = _VUnZip2(VecSize, OpSize::i32Bit, Input, Input);
     // Extract the low 64-bits to GPR in one move.
     Ref GPR = _VExtractToGPR(VecSize, OpSize::i64Bit, Input, 0);
+    if (Canonical) {
+      // Every bit of each 32-bit half equals its sign bit, so bit 31 = s0 and bit 32 = s1.
+      return _Bfe(OpSize::i64Bit, 2, 31, GPR);
+    }
     // BFI the sign bit in 31 in to 62.
     // Inserting the full lower 32-bits offset 31 so the sign bit ends up at offset 63.
     GPR = _Bfi(OpSize::i64Bit, 32, 31, GPR, GPR);
@@ -971,9 +1280,27 @@ void OpDispatchBuilder::MOVMSKOpOne(OpcodeArgs) {
   const auto ExtractSize = Is256Bit ? OpSize::i32Bit : OpSize::i16Bit;
 
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+
+  if (IsVectorKnownZero(Src)) {
+    StoreResultGPR(Op, Constant(0));
+    return;
+  }
+  if (SrcSize == OpSize::i128Bit && IsVectorKnownAllOnes(Src)) {
+    StoreResultGPR(Op, Constant(0xFFFF));
+    return;
+  }
+
   Ref VMask = LoadAndCacheNamedVectorConstant(SrcSize, NAMED_VECTOR_MOVMASKB);
 
   auto VAnd = _VAnd(SrcSize, SignToByteMask(SrcSize, Src), VMask);
+
+  if (SrcSize == OpSize::i64Bit) {
+    // 64-bit VAnd zeroes bits [127:64], so a single 16-byte addv sums all 8 bit-weight lanes.
+    auto Sum = _VAddV(OpSize::i128Bit, OpSize::i8Bit, VAnd);
+    auto Result = _VExtractToGPR(OpSize::i128Bit, OpSize::i8Bit, Sum, 0);
+    StoreResultGPR(Op, Result);
+    return;
+  }
 
   // Since we also handle the MM MOVMSKB here too,
   // we need to clamp the lower bound.
@@ -1200,6 +1527,34 @@ Ref OpDispatchBuilder::PShufWLane(IR::OpSize Size, FEXCore::IR::IndexNamedVector
     // Duplicate odd 16-bit elements: [w1, w1, w3, w3].
     return MergeHalf(_VTrn2(Size, OpSize::i16Bit, IncomingLane, IncomingLane));
   }
+  case 0b10'00'10'00: {
+    // Even 16-bit elements broadcast: [w0, w2, w0, w2] (1-op on 64-bit MMX PSHUFW; 128-bit uses cached TBL).
+    if (LowLane && !Is128BitLane) {
+      return _VUnZip(OpSize::i64Bit, OpSize::i16Bit, IncomingLane, IncomingLane);
+    }
+    break;
+  }
+  case 0b11'01'11'01: {
+    // Odd 16-bit elements broadcast: [w1, w3, w1, w3] (1-op on 64-bit MMX PSHUFW; 128-bit uses cached TBL).
+    if (LowLane && !Is128BitLane) {
+      return _VUnZip2(OpSize::i64Bit, OpSize::i16Bit, IncomingLane, IncomingLane);
+    }
+    break;
+  }
+  case 0b00'11'10'01: {
+    // Rotate low 4 16-bit elements right by 1 word: [w1, w2, w3, w0] (1-op on 64-bit MMX PSHUFW).
+    if (LowLane && !Is128BitLane) {
+      return _VExtr(OpSize::i64Bit, OpSize::i8Bit, IncomingLane, IncomingLane, 2);
+    }
+    break;
+  }
+  case 0b10'01'00'11: {
+    // Rotate low 4 16-bit elements left by 1 word: [w3, w0, w1, w2] (1-op on 64-bit MMX PSHUFW).
+    if (LowLane && !Is128BitLane) {
+      return _VExtr(OpSize::i64Bit, OpSize::i8Bit, IncomingLane, IncomingLane, 6);
+    }
+    break;
+  }
   // Single-element self-inserts (3 of 4 lanes are identity).
   case 0b11'10'01'01:
   case 0b11'10'01'10:
@@ -1213,14 +1568,13 @@ Ref OpDispatchBuilder::PShufWLane(IR::OpSize Size, FEXCore::IR::IndexNamedVector
   case 0b00'10'01'00:
   case 0b01'10'01'00:
   case 0b10'10'01'00: return _VInsElement(Size, OpSize::i16Bit, Base + 3, Base + ((Shuffle >> 6) & 0b11), IncomingLane, IncomingLane);
-  default: {
-    // PSHUFLW needs to scale index by 16.
-    // PSHUFHW needs to scale index by 16.
-    // PSHUFW (mmx) also needs to scale by 16 to get correct low element.
-    auto LookupIndexes = LoadAndCacheIndexedNamedVectorConstant(Size, IndexConstant, Shuffle * 16);
-    return _VTBL1(Size, IncomingLane, LookupIndexes);
+  default: break;
   }
-  }
+  // PSHUFLW needs to scale index by 16.
+  // PSHUFHW needs to scale index by 16.
+  // PSHUFW (mmx) also needs to scale by 16 to get correct low element.
+  auto LookupIndexes = LoadAndCacheIndexedNamedVectorConstant(Size, IndexConstant, Shuffle * 16);
+  return _VTBL1(Size, IncomingLane, LookupIndexes);
 }
 
 void OpDispatchBuilder::PSHUFW8ByteOp(OpcodeArgs) {
@@ -2451,8 +2805,28 @@ void OpDispatchBuilder::VSHUFOp(OpcodeArgs, IR::OpSize ElementSize) {
 void OpDispatchBuilder::VANDNOp(OpcodeArgs) {
   const auto SrcSize = OpSizeFromSrc(Op);
 
+  if (Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR) {
+    StoreResultFPR(Op, LoadZeroVector(SrcSize));
+    return;
+  }
+
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
+
+  // VAndn(Src2, Src1) = Src2 & ~Src1.
+  if (IsVectorKnownZero(Src2) || (SrcSize == OpSize::i128Bit && IsVectorKnownAllOnes(Src1))) {
+    StoreResultFPR(Op, LoadZeroVector(SrcSize));
+    return;
+  }
+  if (IsVectorKnownZero(Src1)) {
+    StoreResultFPR(Op, SrcSize == OpSize::i128Bit ? _VMov(OpSize::i128Bit, Src2) : Src2);
+    return;
+  }
+  if (SrcSize == OpSize::i128Bit && IsVectorKnownAllOnes(Src2)) {
+    StoreResultFPR(Op, _VNot(SrcSize, Src1));
+    return;
+  }
+
   Ref Dest = _VAndn(SrcSize, Src2, Src1);
 
   StoreResultFPR(Op, Dest);
@@ -2561,7 +2935,8 @@ Ref OpDispatchBuilder::InsertPSOpImpl(OpcodeArgs, const X86Tables::DecodedOperan
   }
 
   const uint8_t KeepMask = (~ZMask) & 0xF;
-  const bool DoInsert = (ZMask & (1 << CountD)) == 0;
+  const bool SelfSameLane = Src1.IsGPR() && Src2.IsGPR() && Src1.Data.GPR.GPR == Src2.Data.GPR.GPR && CountD == CountS;
+  const bool DoInsert = (ZMask & (1 << CountD)) == 0 && !SelfSameLane;
 
   auto LoadSrc2 = [&]() -> Ref {
     if (Src2.IsGPR()) {
@@ -2575,7 +2950,7 @@ Ref OpDispatchBuilder::InsertPSOpImpl(OpcodeArgs, const X86Tables::DecodedOperan
   // Single surviving lane: avoid loading Src1 when CountD is that lane, and avoid per-lane zeroing.
   if (std::has_single_bit(KeepMask)) {
     const uint8_t Survive = std::countr_zero(KeepMask);
-    if (Survive == CountD) {
+    if (Survive == CountD && !SelfSameLane) {
       Ref Src = LoadSrc2();
       if (CountD == 0) {
         if (!Src2.IsGPR()) {
@@ -2594,6 +2969,21 @@ Ref OpDispatchBuilder::InsertPSOpImpl(OpcodeArgs, const X86Tables::DecodedOperan
   }
 
   Ref Dest = LoadSourceFPR_WithOpSize(Op, Src1, DstSize, Op->Flags);
+
+  // If Dest is already known zero, every non-inserted lane is already zero so ZMask is redundant.
+  if (IsVectorKnownZero(Dest)) {
+    if (!DoInsert) {
+      return LoadZeroVector(DstSize);
+    }
+    Ref Src = LoadSrc2();
+    if (CountD == 0) {
+      if (!Src2.IsGPR()) {
+        return Src;
+      }
+      return _VDupElement(OpSize::i32Bit, OpSize::i32Bit, Src, CountS);
+    }
+    return _VInsElement(DstSize, OpSize::i32Bit, CountD, CountS, Dest, Src);
+  }
 
   // Upper 64 bits zeroed: handle via 64-bit AdvSIMD ops (unconditionally zero-extends [127:64]).
   if (ZMask == 0b1100) {
@@ -2667,11 +3057,27 @@ Ref OpDispatchBuilder::InsertPSOpImpl(OpcodeArgs, const X86Tables::DecodedOperan
 }
 
 void OpDispatchBuilder::InsertPSOp(OpcodeArgs) {
+  const uint8_t ImmValue = Op->Src[1].Literal();
+  const uint8_t CountS = ImmValue >> 6;
+  const uint8_t CountD = (ImmValue >> 4) & 0b11;
+  const uint8_t ZMask = ImmValue & 0xF;
+  if (ZMask == 0 && CountD == CountS && Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR) {
+    return;
+  }
   Ref Result = InsertPSOpImpl(Op, Op->Dest, Op->Src[0], Op->Src[1]);
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
 
 void OpDispatchBuilder::VINSERTPSOp(OpcodeArgs) {
+  const uint8_t ImmValue = Op->Src[2].Literal();
+  const uint8_t CountS = ImmValue >> 6;
+  const uint8_t CountD = (ImmValue >> 4) & 0b11;
+  const uint8_t ZMask = ImmValue & 0xF;
+  if (ZMask == 0 && CountD == CountS && Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR) {
+    Ref Src1 = LoadSourceFPR_WithOpSize(Op, Op->Src[0], OpSize::i128Bit, Op->Flags);
+    StoreResultFPR(Op, _VMov(OpSize::i128Bit, Src1));
+    return;
+  }
   Ref Result = InsertPSOpImpl(Op, Op->Src[0], Op->Src[1], Op->Src[2]);
   StoreResultFPR(Op, Result);
 }
@@ -2801,8 +3207,15 @@ void OpDispatchBuilder::PSRLI(OpcodeArgs, IR::OpSize ElementSize) {
   }
 
   const auto Size = OpSizeFromSrc(Op);
+  if (ShiftConstant >= IR::OpSizeAsBits(ElementSize)) {
+    StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+    return;
+  }
 
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+  if (Size >= OpSize::i128Bit && IsVectorKnownZero(Dest)) {
+    return;
+  }
   Ref Shift = _VUShrI(Size, ElementSize, Dest, ShiftConstant);
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Shift);
 }
@@ -2812,7 +3225,17 @@ void OpDispatchBuilder::VPSRLIOp(OpcodeArgs, IR::OpSize ElementSize) {
   const auto Is128Bit = Size == OpSize::i128Bit;
   const uint64_t ShiftConstant = Op->Src[1].Literal();
 
+  if (ShiftConstant >= IR::OpSizeAsBits(ElementSize)) {
+    StoreResultFPR(Op, LoadZeroVector(Size));
+    return;
+  }
+
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  if (IsVectorKnownZero(Src)) {
+    StoreResultFPR(Op, LoadZeroVector(Size));
+    return;
+  }
+
   Ref Result = Src;
 
   if (ShiftConstant != 0) [[likely]] {
@@ -2832,6 +3255,9 @@ Ref OpDispatchBuilder::PSLLIImpl(OpcodeArgs, IR::OpSize ElementSize, Ref Src, ui
     return Src;
   }
   const auto Size = OpSizeFromSrc(Op);
+  if (Shift >= IR::OpSizeAsBits(ElementSize)) {
+    return LoadZeroVector(Size);
+  }
   return _VShlI(Size, ElementSize, Src, Shift);
 }
 
@@ -2842,7 +3268,16 @@ void OpDispatchBuilder::PSLLI(OpcodeArgs, IR::OpSize ElementSize) {
     return;
   }
 
+  const auto Size = OpSizeFromSrc(Op);
+  if (ShiftConstant >= IR::OpSizeAsBits(ElementSize)) {
+    StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+    return;
+  }
+
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+  if (Size >= OpSize::i128Bit && IsVectorKnownZero(Dest)) {
+    return;
+  }
   Ref Result = PSLLIImpl(Op, ElementSize, Dest, ShiftConstant);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
@@ -2850,10 +3285,19 @@ void OpDispatchBuilder::PSLLI(OpcodeArgs, IR::OpSize ElementSize) {
 
 void OpDispatchBuilder::VPSLLIOp(OpcodeArgs, IR::OpSize ElementSize) {
   const uint64_t ShiftConstant = Op->Src[1].Literal();
-  const auto DstSize = GetDstSize(Op);
-  const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
+  const auto Size = OpSizeFromSrc(Op);
+  const auto Is128Bit = Size == OpSize::i128Bit;
+
+  if (ShiftConstant >= IR::OpSizeAsBits(ElementSize)) {
+    StoreResultFPR(Op, LoadZeroVector(Size));
+    return;
+  }
 
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  if (IsVectorKnownZero(Src)) {
+    StoreResultFPR(Op, LoadZeroVector(Size));
+    return;
+  }
   Ref Result = PSLLIImpl(Op, ElementSize, Src, ShiftConstant);
   if (ShiftConstant == 0 && Is128Bit) {
     Result = _VMov(OpSize::i128Bit, Result);
@@ -2928,17 +3372,22 @@ void OpDispatchBuilder::PSRLDQ(OpcodeArgs) {
   }
 
   const auto Size = OpSizeFromDst(Op);
+  if (Shift >= IR::OpSizeToSize(Size)) {
+    StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+    return;
+  }
 
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
+  if (IsVectorKnownZero(Dest)) {
+    return;
+  }
   Ref Result {};
 
   if (Size == OpSize::i128Bit && (Shift == 8 || Shift == 12 || Shift == 14 || Shift == 15)) {
     Result = _VExtr(Size, OpSize::i8Bit, Dest, Dest, 16 + Shift);
   } else {
     Result = LoadZeroVector(Size);
-    if (Shift < IR::OpSizeToSize(Size)) {
-      Result = _VExtr(Size, OpSize::i8Bit, Result, Dest, Shift);
-    }
+    Result = _VExtr(Size, OpSize::i8Bit, Result, Dest, Shift);
   }
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -2948,7 +3397,16 @@ void OpDispatchBuilder::VPSRLDQOp(OpcodeArgs) {
   const auto Is128Bit = DstSize == OpSize::i128Bit;
   const uint64_t Shift = Op->Src[1].Literal();
 
+  if (Shift >= Core::CPUState::XMM_SSE_REG_SIZE) {
+    StoreResultFPR(Op, LoadZeroVector(DstSize));
+    return;
+  }
+
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  if (IsVectorKnownZero(Src)) {
+    StoreResultFPR(Op, LoadZeroVector(DstSize));
+    return;
+  }
 
   Ref Result {};
   if (Shift == 0) [[unlikely]] {
@@ -2963,18 +3421,14 @@ void OpDispatchBuilder::VPSRLDQOp(OpcodeArgs) {
         Result = _VExtr(DstSize, OpSize::i8Bit, Src, Src, 16 + Shift);
       } else {
         Result = LoadZeroVector(DstSize);
-        if (Shift < IR::OpSizeToSize(DstSize)) {
-          Result = _VExtr(DstSize, OpSize::i8Bit, Result, Src, Shift);
-        }
+        Result = _VExtr(DstSize, OpSize::i8Bit, Result, Src, Shift);
       }
     } else {
       Result = LoadZeroVector(DstSize);
-      if (Shift < Core::CPUState::XMM_SSE_REG_SIZE) {
-        Ref ResultBottom = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Result, Src, Shift);
-        Ref ResultTop = _VExtr(DstSize, OpSize::i8Bit, Result, Src, 16 + Shift);
+      Ref ResultBottom = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Result, Src, Shift);
+      Ref ResultTop = _VExtr(DstSize, OpSize::i8Bit, Result, Src, 16 + Shift);
 
-        Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, ResultBottom, ResultTop);
-      }
+      Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, ResultBottom, ResultTop);
     }
   }
 
@@ -2989,12 +3443,17 @@ void OpDispatchBuilder::PSLLDQ(OpcodeArgs) {
   }
 
   const auto Size = OpSizeFromDst(Op);
+  if (Shift >= IR::OpSizeToSize(Size)) {
+    StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+    return;
+  }
 
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
-  Ref Result = LoadZeroVector(Size);
-  if (Shift < IR::OpSizeToSize(Size)) {
-    Result = _VExtr(Size, OpSize::i8Bit, Dest, Result, IR::OpSizeToSize(Size) - Shift);
+  if (IsVectorKnownZero(Dest)) {
+    return;
   }
+  Ref Result = LoadZeroVector(Size);
+  Result = _VExtr(Size, OpSize::i8Bit, Dest, Result, IR::OpSizeToSize(Size) - Shift);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -3005,7 +3464,16 @@ void OpDispatchBuilder::VPSLLDQOp(OpcodeArgs) {
   const auto Is128Bit = DstSize == OpSize::i128Bit;
   const uint64_t Shift = Op->Src[1].Literal();
 
+  if (Shift >= Core::CPUState::XMM_SSE_REG_SIZE) {
+    StoreResultFPR(Op, LoadZeroVector(DstSize));
+    return;
+  }
+
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  if (IsVectorKnownZero(Src)) {
+    StoreResultFPR(Op, LoadZeroVector(DstSize));
+    return;
+  }
 
   Ref Result = Src;
 
@@ -3016,16 +3484,12 @@ void OpDispatchBuilder::VPSLLDQOp(OpcodeArgs) {
   } else {
     Result = LoadZeroVector(DstSize);
     if (Is128Bit) {
-      if (Shift < DstSizeInt) {
-        Result = _VExtr(DstSize, OpSize::i8Bit, Src, Result, DstSizeInt - Shift);
-      }
+      Result = _VExtr(DstSize, OpSize::i8Bit, Src, Result, DstSizeInt - Shift);
     } else {
-      if (Shift < Core::CPUState::XMM_SSE_REG_SIZE) {
-        Ref ResultBottom = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Result, 16 - Shift);
-        Ref ResultTop = _VExtr(DstSize, OpSize::i8Bit, Src, Result, DstSizeInt - Shift);
+      Ref ResultBottom = _VExtr(OpSize::i128Bit, OpSize::i8Bit, Src, Result, 16 - Shift);
+      Ref ResultTop = _VExtr(DstSize, OpSize::i8Bit, Src, Result, DstSizeInt - Shift);
 
-        Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, ResultBottom, ResultTop);
-      }
+      Result = _VInsElement(DstSize, OpSize::i128Bit, 1, 0, ResultBottom, ResultTop);
     }
   }
   StoreResultFPR(Op, Result);
@@ -4156,6 +4620,10 @@ void OpDispatchBuilder::VPACKSSOp(OpcodeArgs, IR::OpSize ElementSize) {
 }
 
 Ref OpDispatchBuilder::PMULLOpImpl(OpSize Size, IR::OpSize ElementSize, bool Signed, Ref Src1, Ref Src2) {
+  if (IsVectorKnownZero(Src1) || IsVectorKnownZero(Src2)) {
+    return LoadZeroVector(Size == OpSize::i64Bit ? OpSize::i128Bit : Size);
+  }
+
   if (Size == OpSize::i64Bit) {
     if (Signed) {
       return _VSMull(OpSize::i128Bit, ElementSize, Src1, Src2);
@@ -4164,7 +4632,7 @@ Ref OpDispatchBuilder::PMULLOpImpl(OpSize Size, IR::OpSize ElementSize, bool Sig
     }
   } else {
     auto InsSrc1 = _VUnZip(Size, ElementSize, Src1, Src1);
-    auto InsSrc2 = _VUnZip(Size, ElementSize, Src2, Src2);
+    auto InsSrc2 = Src1 == Src2 ? InsSrc1 : _VUnZip(Size, ElementSize, Src2, Src2);
 
     if (Signed) {
       return _VSMull(Size, ElementSize, InsSrc1, InsSrc2);
@@ -4175,16 +4643,18 @@ Ref OpDispatchBuilder::PMULLOpImpl(OpSize Size, IR::OpSize ElementSize, bool Sig
 }
 
 void OpDispatchBuilder::PMULLOp(OpcodeArgs, IR::OpSize ElementSize, bool Signed) {
+  const bool SelfOp = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
   Ref Src1 = LoadSourceFPR(Op, Op->Dest, Op->Flags);
-  Ref Src2 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+  Ref Src2 = SelfOp ? Src1 : LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Res = PMULLOpImpl(OpSizeFromSrc(Op), ElementSize, Signed, Src1, Src2);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Res);
 }
 
 void OpDispatchBuilder::VPMULLOp(OpcodeArgs, IR::OpSize ElementSize, bool Signed) {
+  const bool SelfOp = Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR;
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-  Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
+  Ref Src2 = SelfOp ? Src1 : LoadSourceFPR(Op, Op->Src[1], Op->Flags);
   Ref Result = PMULLOpImpl(OpSizeFromSrc(Op), ElementSize, Signed, Src1, Src2);
 
   StoreResultFPR(Op, Result);
@@ -4780,18 +5250,25 @@ Ref OpDispatchBuilder::VPDPBUSDOpImpl(IR::OpSize Size, Ref Acc, Ref Src1, Ref Sr
   }
 
   if (CTX->HostFeatures.SupportsDotProd) {
-    // VSDOT assumes signed input, so we need to convert Src1 to signed, and then
-    // perform correction afterwards using 0x40 to account for the unsigned input.
-    auto Src1Signed = _VXor(Size, Src1, _VectorImm(Size, OpSize::i8Bit, 0x80));
-    auto SixtyFour = _VectorImm(Size, OpSize::i8Bit, 0x40);
+    // VSDOT takes signed bytes, so bias unsigned Src1 by -128 via XOR 0x80.
+    auto SignBit = _VectorImm(Size, OpSize::i8Bit, 0x80);
+    auto Src1Signed = _VXor(Size, Src1, SignBit);
 
-    auto DotProduct = _VSDot(Size, Saturating ? LoadZeroVector(Size) : Acc, Src2, SixtyFour);
-    DotProduct = _VSDot(Size, DotProduct, Src2, SixtyFour);
-    DotProduct = _VSDot(Size, DotProduct, Src1Signed, Src2);
     if (Saturating) {
+      // Reuse SignBit (-128 as s8): sum(u * s) = sum(u' * s) - sdot(0, s, -128).
+      // Eliminates the 0x40 constant and cuts 3 sdot -> 2 sdot; |NegCorr| <= 65536 and |DotProduct| <= 130560
+      // are strictly overflow-free in signed i32 before saturating accumulation into Acc.
+      auto NegCorr = _VSDot(Size, LoadZeroVector(Size), Src2, SignBit);
+      auto PosCorr = _VNeg(Size, OpSize::i32Bit, NegCorr);
+      auto DotProduct = _VSDot(Size, PosCorr, Src1Signed, Src2);
       return _VSQAdd(Size, OpSize::i32Bit, Acc, DotProduct);
     }
-    return DotProduct;
+
+    // Non-saturating accumulates directly into Acc in-place (6 insns vs 7 with separate VSub).
+    auto SixtyFour = _VectorImm(Size, OpSize::i8Bit, 0x40);
+    auto DotProduct = _VSDot(Size, Acc, Src1Signed, Src2);
+    DotProduct = _VSDot(Size, DotProduct, Src2, SixtyFour);
+    return _VSDot(Size, DotProduct, Src2, SixtyFour);
   }
 
   // Naive software implementation.
@@ -5029,9 +5506,25 @@ void OpDispatchBuilder::VPHSUBSWOp(OpcodeArgs) {
 }
 
 Ref OpDispatchBuilder::PSADBWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
+  if (Src1 == Src2) {
+    return LoadZeroVector(Size);
+  }
+
   if (Size == OpSize::i64Bit) {
     auto Diff = _VUABDL(OpSize::i128Bit, OpSize::i8Bit, Src1, Src2);
     return _VAddV(OpSize::i128Bit, OpSize::i16Bit, Diff);
+  }
+
+  if (Size == OpSize::i128Bit) {
+    const bool Src1Zero = IsVectorKnownZero(Src1);
+    const bool Src2Zero = IsVectorKnownZero(Src2);
+    if (Src1Zero || Src2Zero) {
+      // |x - 0| == x for unsigned bytes: skip uabd and sum pairwise directly via 3x uaddlp.
+      Ref NonZero = Src1Zero ? Src2 : Src1;
+      Ref Sum16 = _VUAddLP(OpSize::i128Bit, OpSize::i8Bit, NonZero);
+      Ref Sum32 = _VUAddLP(OpSize::i128Bit, OpSize::i16Bit, Sum16);
+      return _VUAddLP(OpSize::i128Bit, OpSize::i32Bit, Sum32);
+    }
   }
 
   return _VUSAD8(Size, Src1, Src2);
@@ -5039,6 +5532,12 @@ Ref OpDispatchBuilder::PSADBWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
 
 void OpDispatchBuilder::PSADBW(OpcodeArgs) {
   const auto Size = OpSizeFromSrc(Op);
+  const bool SelfOp = Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR;
+
+  if (SelfOp) {
+    StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, LoadZeroVector(Size));
+    return;
+  }
 
   Ref Src1 = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
@@ -5049,6 +5548,12 @@ void OpDispatchBuilder::PSADBW(OpcodeArgs) {
 
 void OpDispatchBuilder::VPSADBWOp(OpcodeArgs) {
   const auto Size = OpSizeFromSrc(Op);
+  const bool SelfOp = Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR;
+
+  if (SelfOp) {
+    StoreResultFPR(Op, LoadZeroVector(Size));
+    return;
+  }
 
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
@@ -5133,6 +5638,9 @@ void OpDispatchBuilder::AVXVectorRound(OpcodeArgs, IR::OpSize ElementSize) {
 }
 
 Ref OpDispatchBuilder::VectorBlendImpl(OpSize Size, IR::OpSize ElementSize, Ref Src1, Ref Src2, uint8_t Selector) {
+  if (Src1 == Src2) {
+    return Src1;
+  }
   if (ElementSize == OpSize::i32Bit) {
     Selector &= 0b1111;
     switch (Selector) {
@@ -5377,6 +5885,9 @@ Ref OpDispatchBuilder::VectorBlendImpl(OpSize Size, IR::OpSize ElementSize, Ref 
 }
 
 void OpDispatchBuilder::VectorBlend(OpcodeArgs, IR::OpSize ElementSize) {
+  if (Op->Dest.IsGPR() && Op->Src[0].IsGPR() && Op->Dest.Data.GPR.GPR == Op->Src[0].Data.GPR.GPR) {
+    return;
+  }
   uint8_t Select = Op->Src[1].Literal();
 
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
@@ -6019,12 +6530,20 @@ void OpDispatchBuilder::AVXVectorVariableBlend(OpcodeArgs, IR::OpSize ElementSiz
 }
 
 void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
-  if (Dest == Src) {
-    // Self-test fast path: Dest & Src == Dest, and Src & ~Dest == 0 unconditionally.
-    // Therefore ZF = (Dest == 0), CF = 1, SF = OF = AF = PF = 0.
+  if (IsVectorKnownZero(Src)) {
+    // Dest & 0 == 0 (ZF=1) and ~Dest & 0 == 0 (CF=1); SF=OF=AF=PF=0.
+    SetNZCV(Constant(0x6000'0000ULL));
+    CFInverted = false;
+    ZeroPF_AF();
+    return;
+  }
+
+  if (Dest == Src || (Size == OpSize::i128Bit && IsVectorKnownAllOnes(Dest))) {
+    // Self-test (or ~0 & Src): Dest & Src == Src, and ~Dest & Src == 0 unconditionally.
+    // Therefore ZF = (Src == 0), CF = 1, SF = OF = AF = PF = 0.
     // Test1 is zero-extended from 16 bits (bit 31 == 0), so tst sets N=0 (SF=0),
     // Z=(Test1==0), C=0 (with CFInverted=true -> x86 CF=1), and V=0 (OF=0) directly.
-    Ref Test1 = _VUMaxV(Size, OpSize::i16Bit, Dest);
+    Ref Test1 = _VUMaxV(Size, OpSize::i16Bit, Src);
     Test1 = _VExtractToGPR(Size, OpSize::i16Bit, Test1, 0);
     HandleNZCVWrite();
     _TestNZ(OpSize::i32Bit, Test1, Test1);
@@ -6033,7 +6552,17 @@ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
     return;
   }
 
-  Ref Test1 = _VAnd(Size, Dest, Src);
+  if (IsVectorKnownZero(Dest)) {
+    // 0 & Src == 0 (ZF=1), ~0 & Src == Src (CF = (Src == 0)); SF=OF=AF=PF=0.
+    Ref Test2 = _VUMaxV(Size, OpSize::i16Bit, Src);
+    Test2 = _VExtractToGPR(Size, OpSize::i16Bit, Test2, 0);
+    SetNZCV(Constant(0x4000'0000ULL));
+    SetCFInverted(To01(OpSize::i64Bit, Test2));
+    ZeroPF_AF();
+    return;
+  }
+
+  Ref Test1 = (Size == OpSize::i128Bit && IsVectorKnownAllOnes(Src)) ? Dest : _VAnd(Size, Dest, Src);
   Ref Test2 = _VAndn(Size, Src, Dest);
 
   if (Size == OpSize::i128Bit) {
@@ -6083,18 +6612,26 @@ void OpDispatchBuilder::PTestOp(OpcodeArgs) {
 void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref Src1, Ref Src2) {
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Unexpected VTESTP element size");
 
+  if (IsVectorKnownZero(Src2)) {
+    // Both signbit masks are zero: ZF=1, CF=1, SF=OF=AF=PF=0.
+    SetNZCV(Constant(0x6000'0000ULL));
+    CFInverted = false;
+    ZeroPF_AF();
+    return;
+  }
+
   // Unsigned element max preserves the MSB as the logical OR of input sign bits:
   // max_u32(a, b) >= 0x80000000 iff (a >= 0x80000000 || b >= 0x80000000), and
   // analogously for 64-bit elements on SVE256. For 128-bit 64-bit elements, unzipping
   // the odd 32-bit halves brings each double's sign bit into bit 31 of a 32-bit lane.
-  if (Src1 == Src2) {
-    // Self-test fast path: Src1 & Src1 == Src1, and ~Src1 & Src1 == 0 unconditionally -> CF = 1.
+  if (Src1 == Src2 || (SrcSize == OpSize::i128Bit && IsVectorKnownAllOnes(Src1))) {
+    // Self-test (or ~0 & Src2): ZfVec == Src2, and CfVec == 0 unconditionally -> CF = 1.
     if (SrcSize == OpSize::i128Bit) {
       Ref Max {};
       if (ElementSize == OpSize::i32Bit) {
-        Max = _VUMaxV(OpSize::i128Bit, OpSize::i32Bit, Src1);
+        Max = _VUMaxV(OpSize::i128Bit, OpSize::i32Bit, Src2);
       } else {
-        Ref Hi32 = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src1, Src1);
+        Ref Hi32 = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src2, Src2);
         Max = _VUMaxP(OpSize::i64Bit, OpSize::i32Bit, Hi32, Hi32);
       }
       Ref GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Max, 0);
@@ -6106,7 +6643,7 @@ void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref 
       return;
     }
 
-    Ref Max = _VUMaxV(SrcSize, ElementSize, Src1);
+    Ref Max = _VUMaxV(SrcSize, ElementSize, Src2);
     Ref GPR = _VExtractToGPR(SrcSize, ElementSize, Max, 0);
     HandleNZCVWrite();
     if (ElementSize == OpSize::i32Bit) {
@@ -6116,6 +6653,30 @@ void OpDispatchBuilder::VTESTOpImpl(OpSize SrcSize, IR::OpSize ElementSize, Ref 
       _TestNZ(OpSize::i64Bit, SignBit, SignBit);
     }
     CFInverted = true;
+    ZeroPF_AF();
+    return;
+  }
+
+  if (IsVectorKnownZero(Src1)) {
+    // ZfVec == 0 (ZF=1), CfVec == Src2 (CF = no sign bits set in Src2); SF=OF=AF=PF=0.
+    Ref GPR {};
+    unsigned SignBitIdx = 31;
+    if (SrcSize == OpSize::i128Bit) {
+      Ref Max {};
+      if (ElementSize == OpSize::i32Bit) {
+        Max = _VUMaxV(OpSize::i128Bit, OpSize::i32Bit, Src2);
+      } else {
+        Ref Hi32 = _VUnZip2(OpSize::i128Bit, OpSize::i32Bit, Src2, Src2);
+        Max = _VUMaxP(OpSize::i64Bit, OpSize::i32Bit, Hi32, Hi32);
+      }
+      GPR = _VExtractToGPR(OpSize::i128Bit, OpSize::i32Bit, Max, 0);
+    } else {
+      Ref Max = _VUMaxV(SrcSize, ElementSize, Src2);
+      GPR = _VExtractToGPR(SrcSize, ElementSize, Max, 0);
+      SignBitIdx = ElementSize == OpSize::i32Bit ? 31 : 63;
+    }
+    SetNZCV(Constant(0x4000'0000ULL));
+    SetCFInverted(GPR, SignBitIdx, true);
     ZeroPF_AF();
     return;
   }
@@ -6997,6 +7558,9 @@ void OpDispatchBuilder::VPERMQOp(OpcodeArgs) {
 }
 
 Ref OpDispatchBuilder::VBLENDOpImpl(IR::OpSize VecSize, IR::OpSize ElementSize, Ref Src1, Ref Src2, uint64_t Selector) {
+  if (Src1 == Src2) {
+    return VecSize == OpSize::i128Bit ? _VMov(OpSize::i128Bit, Src1) : Src1;
+  }
   if (VecSize == OpSize::i256Bit) {
     return _VBlendImm(VecSize, ElementSize, Src1, Src2, Selector);
   }
@@ -7088,6 +7652,12 @@ void OpDispatchBuilder::VBLENDPDOp(OpcodeArgs) {
   const auto SelectorMask = Is256Bit ? 0b1111U : 0b11U;
   const auto Selector = Op->Src[2].Literal() & SelectorMask;
 
+  if (Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR) {
+    Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+    StoreResultFPR(Op, Is256Bit ? Src1 : _VMov(OpSize::i128Bit, Src1));
+    return;
+  }
+
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
 
@@ -7112,6 +7682,12 @@ void OpDispatchBuilder::VPBLENDDOp(OpcodeArgs) {
   const auto Is256Bit = DstSize == OpSize::i256Bit;
   const auto SelectorMask = Is256Bit ? 0b1111'1111U : 0b1111U;
   const auto Selector = Op->Src[2].Literal() & SelectorMask;
+
+  if (Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR) {
+    Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+    StoreResultFPR(Op, Is256Bit ? Src1 : _VMov(OpSize::i128Bit, Src1));
+    return;
+  }
 
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
@@ -7151,6 +7727,12 @@ void OpDispatchBuilder::VPBLENDWOp(OpcodeArgs) {
   const auto DstSize = OpSizeFromDst(Op);
   const auto Is128Bit = DstSize == OpSize::i128Bit;
   const auto Selector = Op->Src[2].Literal();
+
+  if (Op->Src[0].IsGPR() && Op->Src[1].IsGPR() && Op->Src[0].Data.GPR.GPR == Op->Src[1].Data.GPR.GPR) {
+    Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+    StoreResultFPR(Op, Is128Bit ? _VMov(OpSize::i128Bit, Src1) : Src1);
+    return;
+  }
 
   Ref Src1 = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
   Ref Src2 = LoadSourceFPR(Op, Op->Src[1], Op->Flags);
@@ -7234,6 +7816,18 @@ void OpDispatchBuilder::VPERMILImmOp(OpcodeArgs, IR::OpSize ElementSize) {
 Ref OpDispatchBuilder::VPERMILRegOpImpl(OpSize DstSize, IR::OpSize ElementSize, Ref Src, Ref Indices) {
   const auto Is256Bit = DstSize == OpSize::i256Bit;
   const auto IsPD = ElementSize == OpSize::i64Bit;
+
+  if (IsVectorKnownZero(Indices)) {
+    if (!Is256Bit) {
+      return _VDupElement(OpSize::i128Bit, ElementSize, Src, 0);
+    }
+    if (IsPD) {
+      return _VTrn(OpSize::i256Bit, OpSize::i64Bit, Src, Src);
+    }
+  }
+  if (!Is256Bit && IsVectorKnownAllOnes(Indices)) {
+    return _VDupElement(OpSize::i128Bit, ElementSize, Src, IsPD ? 1 : 3);
+  }
 
   if (IsPD) {
     // VPERMILPD selects lane 0 or 1 within each 128-bit half via bit 1 of each 64-bit control element.

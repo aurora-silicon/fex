@@ -1535,7 +1535,7 @@
       ]
     },
     "pmovmskb eax, mm0": {
-      "ExpectedInstructionCount": 11,
+      "ExpectedInstructionCount": 9,
       "Comment": "0x0f 0xd7",
       "ExpectedArm64ASM": [
         "strb wzr, [x28, #1051]",
@@ -1545,10 +1545,8 @@
         "ldr d3, [x28, #3248]",
         "cmlt v2.16b, v2.16b, #0",
         "and v2.8b, v2.8b, v3.8b",
-        "addp v2.16b, v2.16b, v2.16b",
-        "addp v2.8b, v2.8b, v2.8b",
-        "addp v2.8b, v2.8b, v2.8b",
-        "umov w4, v2.h[0]"
+        "addv b2, v2.16b",
+        "umov w4, v2.b[0]"
       ]
     },
     "maskmovq mm0, mm1": {

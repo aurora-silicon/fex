@@ -17,7 +17,7 @@
   "Instructions": {
     "The Sims 1 hot block": {
       "x86InstructionCount": 47,
-      "ExpectedInstructionCount": 83,
+      "ExpectedInstructionCount": 82,
       "Comment": [
         "Hottest in-game block from The Sims 1, Legacy Collection",
         "Consumed 6.13% of a CPU core on Oryon-1",
@@ -143,7 +143,6 @@
         "dmb ishld",
         "dmb ish",
         "stur q17, [x20, #104]",
-        "mov s17, v17.s[3]",
         "dmb ish",
         "stur q16, [x7, #-60]",
         "ldur q16, [x20, #76]",
