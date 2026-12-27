@@ -3922,9 +3922,16 @@ void ConstrainedRAPass::ObserveMoveWindowOp(Ref CodeNode, IROp_CodeBlock* BlockI
     }
   }
 
+  // Keep integer copies local to their run of scalar operations. Forwarding a fixed
+  // GPR through independent vector copies changes the scheduling of mixed loops
+  // for a single saved move. Adjacent folds are handled by TryPostRAMerge.
+  const bool VectorCopy = IsMoveCand && PhysicalRegister(CodeNode).AsRegClass() == RegClass::FPRFixed;
   uint32_t WriteIdx = 0;
   for (uint32_t j = 0; j < MoveWindowCount; ++j) {
     auto& E = MoveWindow[j];
+    if (VectorCopy && E.DstReg.AsRegClass() == RegClass::GPRFixed) {
+      continue;
+    }
     ++E.Distance;
     if (E.Distance > MaxMoveWindow || ((Reads | Writes) & E.DstBit) != 0 || (Writes & E.SrcBit) != 0) {
       continue;

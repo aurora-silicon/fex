@@ -1075,6 +1075,35 @@ TEST_CASE("RegisterAllocOpt - Round 2 Opt 3: Bounded-window non-adjacent KillMov
     REQUIRE(BfeCount == 0);
   }
 
+  SECTION("A fixed GPR copy stays before independent vector copies") {
+    RAHarness H;
+    const auto RAX = PhysicalRegister(RegClass::GPRFixed, FEXCore::X86State::REG_RAX);
+    auto Index = H.Emit._LoadRegister(FEXCore::X86State::REG_RDX, RegClass::GPR, OpSize::i64Bit);
+    H.Emit._StoreRegister(Index, OpSize::i64Bit).Node->Reg = RAX.Raw;
+    for (uint8_t i = 0; i < 2; ++i) {
+      auto V = H.Emit._LoadRegister(i, RegClass::FPR, OpSize::i128Bit);
+      H.Emit._StoreRegister(V, OpSize::i128Bit).Node->Reg = PhysicalRegister(RegClass::FPRFixed, i + 2).Raw;
+    }
+    auto Copy = H.Emit._LoadRegister(FEXCore::X86State::REG_RAX, RegClass::GPR, OpSize::i64Bit);
+    auto Masked = H.Emit._And(OpSize::i32Bit, Copy, H.Emit._InlineConstant(31));
+    H.Emit._StoreRegister(Masked, OpSize::i64Bit).Node->Reg = RAX.Raw;
+
+    H.RunRA(6, 4);
+    auto View = H.Emit.ViewIR();
+    size_t Copies = 0;
+    for (auto [BlockNode, BlockHeader] : View.GetBlocks()) {
+      for (auto [Node, Op] : View.GetCode(BlockNode)) {
+        if (Op->Op == OP_STOREREGISTER && PhysicalRegister(Node) == RAX) {
+          ++Copies;
+        }
+        if (Op->Op == OP_AND) {
+          CHECK(PhysicalRegister(Op->Args[0]) == RAX);
+        }
+      }
+    }
+    CHECK(Copies == 1);
+  }
+
   SECTION("Intervening faulting LoadMem blocks non-adjacent StoreRegister KillMove") {
     RAHarness H;
     auto Src = H.Emit._LoadRegister(FEXCore::X86State::REG_RBX, RegClass::GPR, OpSize::i64Bit);
