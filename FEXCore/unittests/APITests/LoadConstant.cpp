@@ -9,6 +9,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -149,9 +150,73 @@ uint64_t EvalLoadConstantInsns(std::span<const uint32_t> Insns, uint8_t Expected
       if (!Is64Bit) {
         RegValue &= 0xFFFF'FFFFULL;
       }
-    } else if ((Insn & 0x7F8003E0U) == 0x320003E0U) { // orr rd, zr, #imm
-      RegValue = DecodeLogicalImm(Insn, Is64Bit);
+    } else if (OpcodeNoSF == 0x12000000U || OpcodeNoSF == 0x32000000U || OpcodeNoSF == 0x52000000U) {
+      // Logical immediate: and (0x12000000), orr (0x32000000), eor (0x52000000)
+      const uint8_t Rn = static_cast<uint8_t>((Insn >> 5) & 0x1FU);
+      uint64_t Lhs = 0;
+      if (Rn == 31U) {
+        Lhs = 0;
+      } else {
+        REQUIRE(Rn == ExpectedRegIdx);
+        REQUIRE(Defined);
+        Lhs = RegValue;
+      }
+      const uint64_t Imm = DecodeLogicalImm(Insn, Is64Bit);
+      if (OpcodeNoSF == 0x12000000U) {
+        RegValue = Lhs & Imm;
+      } else if (OpcodeNoSF == 0x32000000U) {
+        RegValue = Lhs | Imm;
+      } else {
+        RegValue = Lhs ^ Imm;
+      }
+      if (!Is64Bit) {
+        RegValue &= 0xFFFF'FFFFULL;
+      }
       Defined = true;
+    } else if ((Insn & 0x7F200000U) == 0x0A000000U || (Insn & 0x7F200000U) == 0x2A000000U || (Insn & 0x7F200000U) == 0x4A000000U) {
+      // Logical shifted register: and (0x0A), orr (0x2A), eor (0x4A) with N=0
+      const uint8_t Rn = static_cast<uint8_t>((Insn >> 5) & 0x1FU);
+      const uint8_t Rm = static_cast<uint8_t>((Insn >> 16) & 0x1FU);
+      const uint32_t ShiftType = (Insn >> 22) & 3U;
+      const uint32_t ShiftAmt = (Insn >> 10) & 0x3FU;
+      REQUIRE(Defined);
+      REQUIRE(Rn == ExpectedRegIdx);
+      REQUIRE(Rm == ExpectedRegIdx);
+      REQUIRE((Is64Bit || ShiftAmt < 32U));
+      uint64_t Shifted = Is64Bit ? RegValue : (RegValue & 0xFFFF'FFFFULL);
+      if (ShiftAmt != 0) {
+        if (ShiftType == 0U) { // LSL
+          Shifted = Shifted << ShiftAmt;
+        } else if (ShiftType == 1U) { // LSR
+          Shifted = Shifted >> ShiftAmt;
+        } else if (ShiftType == 2U) { // ASR
+          if (Is64Bit) {
+            Shifted = static_cast<uint64_t>(static_cast<int64_t>(Shifted) >> ShiftAmt);
+          } else {
+            Shifted = static_cast<uint32_t>(static_cast<int32_t>(static_cast<uint32_t>(Shifted)) >> ShiftAmt);
+          }
+        } else { // ROR
+          if (Is64Bit) {
+            Shifted = std::rotr(Shifted, static_cast<int>(ShiftAmt));
+          } else {
+            Shifted = std::rotr(static_cast<uint32_t>(Shifted), static_cast<int>(ShiftAmt));
+          }
+        }
+      }
+      if (!Is64Bit) {
+        Shifted &= 0xFFFF'FFFFULL;
+      }
+      const uint32_t ShiftedOp = Insn & 0x7F200000U;
+      if (ShiftedOp == 0x0A000000U) {
+        RegValue = RegValue & Shifted;
+      } else if (ShiftedOp == 0x2A000000U) {
+        RegValue = RegValue | Shifted;
+      } else {
+        RegValue = RegValue ^ Shifted;
+      }
+      if (!Is64Bit) {
+        RegValue &= 0xFFFF'FFFFULL;
+      }
     } else {
       FAIL("Unexpected ARM64 instruction emitted by LoadConstant");
     }
@@ -276,5 +341,61 @@ TEST_CASE("Arm64Emitter::LoadConstant fuzz equivalence across structured and ran
     REQUIRE(Insns32.size() >= 1);
     REQUIRE(Insns32.size() <= 2);
     REQUIRE(EvalLoadConstantInsns(Insns32, Reg.Idx()) == Val32);
+  }
+}
+
+TEST_CASE("Arm64Emitter::LoadConstant Tier-2 shifted self-ORR/two-logical-imm and Tier-3 doubling shift") {
+  EmitterScope Scope;
+  const auto Reg = ARMEmitter::Reg::r7;
+
+  struct Case {
+    uint64_t Value;
+    size_t ExpectedInsns;
+  };
+
+  constexpr Case Cases[] = {
+    // Tier-2 shifted self-ORR / inverted ROR AND (previously 3 or 4 insns -> 2 insns)
+    {0x0012'3400'0000'1234ULL, 2}, // movz #0x1234 + orr lsl #40
+    {0x1234'0000'0123'4000ULL, 2}, // movz #0x1234, lsl #48 + orr lsr #36
+    {0x0000'000A'BCD0'ABCDULL, 2}, // movz #0xABCD + orr lsl #20 (3 non-zero chunks via LSL)
+    {0xFFED'CBFF'FFFF'EDCBULL, 2}, // movn #0x1234 + and ror #24 (inverted shifted self-copy)
+    {0x0000'5678'0005'6780ULL, 2}, // movz #0x5678, lsl #32 + orr lsr #28
+
+    // Tier-2 two-logical-immediate: two circular bit-runs (4 bit transitions -> orr + orr)
+    {0x000F'FF00'00FF'F000ULL, 2}, // 4 non-zero chunks, non-wrapped 2 runs
+    {0xF000'0FFF'F000'000FULL, 2}, // 4 non-zero chunks, wrapped run + inner run
+    {0x7FFF'FFFF'0000'0001ULL, 2},
+    {0x8000'0000'7FFF'0000ULL, 2},
+    {0xFFF0'0000'000F'F00FULL, 2},
+
+    // Tier-2 two-logical-immediate: periodic AND / ORR / EOR
+    {0x0000'00FF'00FF'00FFULL, 2}, // 0x00FF00FF... & mask
+    {0x00FF'00FF'0000'00FFULL, 2}, // 0x00FF00FF... & wrapped mask
+    {0x0000'8080'8080'8080ULL, 2}, // 0x80808080... & mask
+    {0x0000'7FFF'7FFF'7FFFULL, 2}, // 0x7FFF7FFF... & mask
+    {0x5555'5555'0000'5555ULL, 2}, // 0x55555555... & wrapped mask
+    {0x00FF'0000'FF00'00FFULL, 2}, // PDEP/PEXT mask: 0x00FF00FF... ^ 0x000000FFFFFF0000
+    {0x5A5A'5A5A'5A5A'5A5AULL, 2}, // 0x5555... ^ 0x0F0F...
+    {0x0101'FEFE'FEFE'0101ULL, 2}, // 0x0101... ^ 0x0000FFFFFFFF0000
+    {0x01FF'FFFF'0101'0101ULL, 2}, // 0x0101... | 0x00FFFFFF00000000
+
+    // Tier-3 doubling shift ORR/AND (previously 4 insns -> 3 insns)
+    {0x0924'9249'2492'4924ULL, 3}, // PDEP/PEXT 3-bit mask: movz #0x4924 + orr lsl #15 + orr lsl #30
+    {0x1249'2492'4924'9249ULL, 3}, // PDEP/PEXT 3-bit mask: movz #0x9249 + orr lsl #15 + orr lsl #30
+    {0x30C3'0C30'C30C'30C3ULL, 3}, // PDEP/PEXT 6-bit mask: movz #0x30c3 + orr lsl #18 + orr lsl #36
+    {0x1234'1234'1234'1234ULL, 3}, // 4x repeated 16-bit splat: movz + orr lsl #16 + orr lsl #32
+    {0xEDCB'EDCB'EDCB'EDCBULL, 3}, // inverted 4x splat
+    {0xF6DB'6DB6'DB6D'B6DBULL, 3}, // ~0x0924924924924924: movn + 2*and ror
+  };
+
+  for (const auto& C : Cases) {
+    CAPTURE(C.Value);
+    const auto Insns = Scope.Emitter->EmitLoadConstant(ARMEmitter::Size::i64Bit, Reg, C.Value);
+    CHECK(Insns.size() <= C.ExpectedInsns);
+    CHECK(EvalLoadConstantInsns(Insns, Reg.Idx()) == C.Value);
+
+    const auto Padded = Scope.Emitter->EmitLoadConstant(ARMEmitter::Size::i64Bit, Reg, C.Value, FEXCore::CPU::Arm64Emitter::PadType::DOPAD, 8);
+    REQUIRE(Padded.size() == 4);
+    CHECK(EvalLoadConstantInsns(Padded, Reg.Idx()) == C.Value);
   }
 }
