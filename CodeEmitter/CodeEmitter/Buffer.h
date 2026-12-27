@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -61,8 +62,12 @@ public:
   template<typename T>
   requires (std::is_trivially_copyable_v<T>)
   void dcn(const T& Data) {
-    std::memcpy(CurrentOffset, &Data, sizeof(Data));
-    CurrentOffset += sizeof(Data);
+    // Use a local __restrict__ pointer so -fno-strict-aliasing does not force
+    // CurrentOffset to be reloaded and stored back on every emitted instruction.
+    uint8_t* __restrict__ Dst = CurrentOffset;
+    const T Value = Data;
+    std::memcpy(Dst, &Value, sizeof(Value));
+    CurrentOffset = Dst + sizeof(Value);
   }
   void dc8(uint8_t Data) {
     dcn(Data);
@@ -79,18 +84,21 @@ public:
 
   void EmitString(const char* String) {
     const auto StringLength = strlen(String);
-    memcpy(CurrentOffset, String, StringLength);
-    CurrentOffset += StringLength;
+    uint8_t* __restrict__ Dst = CurrentOffset;
+    std::memcpy(Dst, String, StringLength);
+    CurrentOffset = Dst + StringLength;
   }
 
   void Align(size_t Size = 4) {
     // Align the buffer to provided size.
-    auto CurrentAlignment = reinterpret_cast<uint64_t>(CurrentOffset) & (Size - 1);
+    uint8_t* __restrict__ Dst = CurrentOffset;
+    const auto CurrentAlignment = reinterpret_cast<uintptr_t>(Dst) & (Size - 1);
     if (!CurrentAlignment) {
       return;
     }
-    std::memset(CurrentOffset, 0, Size - CurrentAlignment);
-    CurrentOffset += Size - CurrentAlignment;
+    const auto PadBytes = Size - CurrentAlignment;
+    std::memset(Dst, 0, PadBytes);
+    CurrentOffset = Dst + PadBytes;
   }
 
   template<typename T>
@@ -114,8 +122,26 @@ public:
     // __builtin___clear_cache(). On Windows/Wine ARM64(EC), compiler-rt's
     // __clear_cache routes through FlushInstructionCache -> NtFlushInstructionCache
     // (a Wine Unix call on every block compile, link, and delink).
-    uint64_t CTR {};
-    __asm__ volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
+    // Cache CTR_EL0 across calls to avoid repeating `mrs ctr_el0` on every
+    // block compile, link, delink, and SMC patch. Bit 63 is RES0 in CTR_EL0
+    // and acts as the initialized sentinel.
+    constexpr uint64_t CTR_VALID_BIT = 1ULL << 63;
+    constexpr uint64_t CTR_IDC_DIC_MASK = (1ULL << 28) | (1ULL << 29);
+    static std::atomic<uint64_t> CachedCTR {0};
+
+    uint64_t CTR = CachedCTR.load(std::memory_order_relaxed);
+    if (!CTR) [[unlikely]] {
+      __asm__ volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
+      CachedCTR.store(CTR | CTR_VALID_BIT, std::memory_order_relaxed);
+    }
+
+    if ((CTR & CTR_IDC_DIC_MASK) == CTR_IDC_DIC_MASK) [[likely]] {
+      // IDC=1 and DIC=1: hardware guarantees instruction/data coherency
+      // without per-line DC CVAU / IC IVAU loops.
+      __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+      return;
+    }
+
     const auto Plan = Detail::ComputeICacheMaintenancePlan(CTR, reinterpret_cast<uintptr_t>(Begin), Length);
 
     if (Plan.NeedsDClean) {

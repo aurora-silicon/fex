@@ -63,7 +63,15 @@ inline Uint128 MulHigh(uint64_t a, Uint128 b) {
 
 [[gnu::always_inline]]
 inline int64_t MulHighSigned(int64_t a, int64_t b) {
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__arm64ec__)) && (defined(__GNUC__) || defined(__clang__))
+  // Emit SMULH directly so LLVM never lowers conditional-negated signed high multiplies into
+  // 128-bit UMULH + ASR + MADD emulation sequences.
+  int64_t Result;
+  __asm__("smulh %0, %1, %2" : "=r"(Result) : "r"(a), "r"(b));
+  return Result;
+#else
   return static_cast<int64_t>((static_cast<__int128>(a) * b) >> 64);
+#endif
 }
 
 [[gnu::always_inline]]
@@ -204,10 +212,17 @@ inline X80SoftFloat Choose(uint16_t FCW, const Unrounded& Value, const X80SoftFl
 inline Uint128 LogRatio(Uint128 R, bool Negative) {
   const int64_t r = Negative ? -static_cast<int64_t>(High(R) >> 1) : static_cast<int64_t>(High(R) >> 1); // Q71 to Q70
   const auto& Constants = FromMemory(LogConstants);
-  int64_t q = Constants.Poly[7]; // Q64
-  for (int i = 6; i >= 0; --i) {
-    q = Constants.Poly[i] + (MulHighSigned(q, r) >> 6); // Q70 to Q64
-  }
+  // Evaluate degree-7 polynomial via Estrin's scheme (3 serial smulh levels instead of 7).
+  // Keep r^2 in Q76 and r^4 in Q88 (no overflow since |r| <= 2^63) to preserve full precision.
+  const int64_t r2 = MulHighSigned(r, r);   // Q76
+  const int64_t r4 = MulHighSigned(r2, r2); // Q88
+  const int64_t q01 = Constants.Poly[0] + (MulHighSigned(Constants.Poly[1], r) >> 6);
+  const int64_t q23 = Constants.Poly[2] + (MulHighSigned(Constants.Poly[3], r) >> 6);
+  const int64_t q45 = Constants.Poly[4] + (MulHighSigned(Constants.Poly[5], r) >> 6);
+  const int64_t q67 = Constants.Poly[6] + (MulHighSigned(Constants.Poly[7], r) >> 6);
+  const int64_t q03 = q01 + (MulHighSigned(q23, r2) >> 12);
+  const int64_t q47 = q45 + (MulHighSigned(q67, r2) >> 12);
+  const int64_t q = q03 + (MulHighSigned(q47, r4) >> 24);
 
   // C0 - C1 * r + r^2 * (C2 - r * q)
   const Uint128 rq = (Uint128 {High(R)} * static_cast<uint64_t>(q)) >> 7;                              // Q135 to Q128
@@ -228,22 +243,26 @@ inline bool MultiplyWithLog(Unrounded* Result, Uint128 Mantissa, int32_t Exponen
   Uint128 R = (ProductHigh << 64) | (static_cast<uint64_t>(Mantissa) * Factor);
   R = Negative ? -R : R;
 
+  const bool NearOne = (Index == 0 && Exponent == 0) || (Index == 127 && Exponent == -1);
+  if (NearOne && R == 0) [[unlikely]] {
+    *Result = {.Mantissa = 0, .Exponent = -16383, .Sign = y.Sign, .Error = 0};
+    return true;
+  }
+
+  // Compute LogRatio once before the NearOne split to avoid duplicating its inlined body.
+  const Uint128 Ratio = LogRatio(R, Negative);
+
   Uint128 Log;
   int32_t LogExponent; // Of the lowest bit
   bool Sign;
-  if ((Index == 0 && Exponent == 0) || (Index == 127 && Exponent == -1)) {
+  if (NearOne) {
     // Close to 1. The logarithm of the factor cancels out, and the result has to be right relative to r.
-    if (R == 0) {
-      *Result = {.Mantissa = 0, .Exponent = -16383, .Sign = y.Sign, .Error = 0};
-      return true;
-    }
-    const Uint128 Ratio = LogRatio(R, Negative);
     LogExponent = -134 - Normalize(&R); // At least 2^71 because the number has 64 bits, or isn't that close to 1
     Log = MulHigh(R, Ratio);
     Sign = Negative;
   } else {
     // The error is |r| * 2^-83.9, less than 2^-90.9. The logarithm is at least 2^-7.5 here, so it has a relative error of 2^-83.4.
-    const Uint128 LogOfR = MulHigh(R, LogRatio(R, Negative)) >> 22; // Q134 to Q112
+    const Uint128 LogOfR = MulHigh(R, Ratio) >> 22; // Q134 to Q112
     const Uint128 Sum = (static_cast<Uint128>(static_cast<__int128>(Exponent)) << 112) + LogOfFactor[Index] + (Negative ? -LogOfR : LogOfR);
     Sign = Sum >> 127;
     Log = Sign ? -Sum : Sum;
@@ -312,10 +331,13 @@ inline bool FYL2XP1(Unrounded* Result, const X80SoftFloat& ST0, const X80SoftFlo
 inline Uint128 ExpRatio(Uint128 W, bool Negative) {
   const int64_t w = Negative ? -static_cast<int64_t>(High(W)) : static_cast<int64_t>(High(W)); // Q70
   const auto& Constants = FromMemory(ExpConstants);
-  int64_t q = Constants.Poly[5];
-  for (int i = 4; i >= 0; --i) {
-    q = Constants.Poly[i] + (MulHighSigned(q, w) >> 6);
-  }
+  // Evaluate degree-5 polynomial via Estrin's scheme (3 serial smulh levels instead of 5).
+  const int64_t w2 = MulHighSigned(w, w); // Q76
+  const int64_t q01 = Constants.Poly[0] + (MulHighSigned(Constants.Poly[1], w) >> 6);
+  const int64_t q23 = Constants.Poly[2] + (MulHighSigned(Constants.Poly[3], w) >> 6);
+  const int64_t q45 = Constants.Poly[4] + (MulHighSigned(Constants.Poly[5], w) >> 6);
+  const int64_t q25 = q23 + (MulHighSigned(q45, w2) >> 12);
+  const int64_t q = q01 + (MulHighSigned(q25, w2) >> 12);
 
   // 1 + w / 2 + w^2 * (1 / 6 + w * q)
   const Uint128 wq = (Uint128 {High(W)} * static_cast<uint64_t>(q)) >> 9;
@@ -338,25 +360,45 @@ inline bool F2XM1(Unrounded* Result, const X80SoftFloat& ST0) {
   Result->Sign = x.Sign;
   Result->Error = ExpError;
 
-  if (x.Exponent < -7) {
-    const Uint128 W = MulHigh(x.Significand, FromMemory(ExpConstants).Ln2);
-    Result->Mantissa = MulHigh(W, ExpRatio(ShiftRight(W, -7 - x.Exponent), x.Sign));
+  const bool Small = x.Exponent < -7;
+  Uint128 W;
+  Uint128 RatioArg;
+  Uint128 Factor {};
+  bool Negative;
+
+  if (Small) {
+    W = MulHigh(x.Significand, FromMemory(ExpConstants).Ln2);
+    RatioArg = ShiftRight(W, -7 - x.Exponent);
+    Negative = x.Sign;
+  } else {
+    // |x| = Index / 64 + h with |h| <= 2^-7
+    const Uint128 Fixed = Uint128 {x.Significand} << ((x.Exponent + 7) & 7); // Q70
+    const uint64_t Low = static_cast<uint64_t>(Fixed);
+    const uint32_t Index = High(Fixed) + (Low >> 63);
+    const bool NegativeH = Low >> 63;
+    const uint64_t h = NegativeH ? -Low : Low;
+    Factor = ExpOf64th[x.Sign ? 64 - Index : Index];
+    // Exact multiples of 1/64 need only the table value.
+    if (h == 0) [[unlikely]] {
+      Result->Mantissa = x.Sign ? (Uint128 {1} << 127) - Factor : Factor - (Uint128 {1} << 126);
+      Result->Exponent = (x.Sign ? 0 : 1) - Normalize(&Result->Mantissa);
+      return true;
+    }
+    W = MulHigh(h, FromMemory(ExpConstants).Ln2);
+    RatioArg = W;
+    Negative = NegativeH ^ x.Sign;
+  }
+
+  // Share one ExpRatio + MulHigh evaluation across both small and table-reduced inputs.
+  const Uint128 Delta = MulHigh(W, ExpRatio(RatioArg, Negative));
+  if (Small) {
+    Result->Mantissa = Delta;
     Result->Exponent = x.Exponent + 1 - Normalize(&Result->Mantissa);
     return true;
   }
 
-  // |x| = Index / 64 + h with |h| <= 2^-7
-  const Uint128 Fixed = Uint128 {x.Significand} << ((x.Exponent + 7) & 7); // Q70
-  const uint64_t Low = static_cast<uint64_t>(Fixed);
-  const uint32_t Index = High(Fixed) + (Low >> 63);
-  const bool NegativeH = Low >> 63;
-  const uint64_t h = NegativeH ? -Low : Low;
-  const Uint128 W = MulHigh(h, FromMemory(ExpConstants).Ln2);
-  const bool Negative = NegativeH ^ x.Sign;
-  const Uint128 Factor = ExpOf64th[x.Sign ? 64 - Index : Index];
   // The error is |h| * 2^-88.3, and |h| isn't larger than |x|. So the result has nearly the same relative error.
-  // Exact multiples of 1/64 need only the table value.
-  const Uint128 Change = h == 0 ? 0 : MulHigh(Factor, MulHigh(W, ExpRatio(W, Negative))) >> 5; // Q131 to Q126
+  const Uint128 Change = MulHigh(Factor, Delta) >> 5; // Q131 to Q126
   const Uint128 Power = Negative ? Factor - Change : Factor + Change;
   // The factor is twice the right one for a negative x.
   Result->Mantissa = x.Sign ? (Uint128 {1} << 127) - Power : Power - (Uint128 {1} << 126);
@@ -387,12 +429,13 @@ inline Uint128 Divide(Uint128 Numerator, Uint128 Denominator) {
 [[gnu::always_inline]]
 inline Uint128 AtanRatio(Uint128 t) {
   const Uint128 Square = MulHigh(t, t); // Q138
-  const uint64_t s = High(Square);
+  const uint64_t s = High(Square);      // Q74
   const auto& Constants = FromMemory(AtanConstants);
-  uint64_t q = Constants.Poly[3];
-  for (int i = 2; i >= 0; --i) {
-    q = Constants.Poly[i] - (High(Uint128 {q} * s) >> 10);
-  }
+  // Evaluate degree-3 alternating polynomial via Estrin's scheme (2 serial umulh levels instead of 3).
+  const uint64_t s2 = High(Uint128 {s} * s); // Q84
+  const uint64_t q01 = Constants.Poly[0] - (High(Uint128 {Constants.Poly[1]} * s) >> 10);
+  const uint64_t q23 = Constants.Poly[2] - (High(Uint128 {Constants.Poly[3]} * s) >> 10);
+  const uint64_t q = q01 + (High(Uint128 {q23} * s2) >> 20);
   // 1 - t^2 * (1 / 3 - t^2 * q)
   const Uint128 sq = (Uint128 {s} * q) >> 10;                               // Q138 to Q128
   return (Uint128 {1} << 127) - (MulHigh(Square, Constants.C3 - sq) >> 11); // Q138 to Q127
@@ -454,11 +497,19 @@ inline bool FPATAN(Unrounded* Result, const X80SoftFloat& ST1, const X80SoftFloa
   Result->Sign = y.Sign;
   Result->Error = AtanError;
 
-  Uint128 Angle; // Q127, of Small / Large
+  Uint128 Angle {}; // Q127, of Small / Large
   uint32_t Index = 0;
   if (Distance < 8) {
     Index = (((Small >> 32 << 7) >> Distance) / (Large >> 32) + 1) >> 1;
   }
+
+  // Share one Divide + AtanRatio across both indexed (Distance < 8) and small-ratio branches.
+  Uint128 DivNum;
+  Uint128 DivDen;
+  uint32_t TShift;
+  bool DiffNeg = false;
+  bool HaveExactAngle = false;
+
   if (Index) {
     // atan(s / l) = atan(i / 64) + atan((64 * s - i * l) / (64 * l + i * s))
     const Uint128 s = Uint128 {Small} << ((7 - Distance) & 7);
@@ -466,18 +517,29 @@ inline bool FPATAN(Unrounded* Result, const X80SoftFloat& ST1, const X80SoftFloa
     const __int128 Difference = (s << 6) - l * Index;
     const Uint128 Denominator = (l << 6) + s * Index;
     Angle = AtanOf64th[Index];
-    if (Difference != 0) {
-      const Uint128 Numerator = Difference < 0 ? -Difference : Difference;
-      const int NumeratorShift = CountLeadingZeros(Numerator), DenominatorShift = CountLeadingZeros(Denominator);
-      const Uint128 t = Divide(Numerator << NumeratorShift, Denominator << DenominatorShift) >> (NumeratorShift - DenominatorShift - 6);
-      const Uint128 Rest = MulHigh(t, AtanRatio(t)) >> 5;
-      Angle = Difference < 0 ? Angle - Rest : Angle + Rest;
+    if (Difference == 0) [[unlikely]] {
+      HaveExactAngle = true;
+    } else {
+      DiffNeg = Difference < 0;
+      const Uint128 Numerator = DiffNeg ? -Difference : Difference;
+      const int NumeratorShift = CountLeadingZeros(Numerator);
+      const int DenominatorShift = CountLeadingZeros(Denominator);
+      DivNum = Numerator << NumeratorShift;
+      DivDen = Denominator << DenominatorShift;
+      TShift = static_cast<uint32_t>(NumeratorShift - DenominatorShift - 6);
     }
   } else {
-    const Uint128 Quotient = Divide(Uint128 {Small} << 64, Uint128 {Large} << 64);
-    const Uint128 t = ShiftRight(Quotient, Distance);
-    const Uint128 Ratio = AtanRatio(t << 6);
-    if (!Swap && !x.Sign) {
+    // When Index == 0, Distance >= 7 is guaranteed (Small/Large > 0.5 implies Index >= 1 for Distance <= 6).
+    DivNum = Uint128 {Small} << 64;
+    DivDen = Uint128 {Large} << 64;
+    TShift = static_cast<uint32_t>(Distance - 6);
+  }
+
+  if (!HaveExactAngle) {
+    const Uint128 Quotient = Divide(DivNum, DivDen);
+    const Uint128 t = ShiftRight(Quotient, TShift); // Q133
+    const Uint128 Ratio = AtanRatio(t);
+    if (!Index && !Swap && !x.Sign) {
       Result->Mantissa = MulHigh(Quotient, Ratio);
       Result->Exponent = 1 - Distance - Normalize(&Result->Mantissa);
       if (Distance > 21) [[unlikely]] {
@@ -485,15 +547,21 @@ inline bool FPATAN(Unrounded* Result, const X80SoftFloat& ST1, const X80SoftFloa
       }
       return true;
     }
-    Angle = MulHigh(t, Ratio) << 1;
+    const Uint128 Rest = MulHigh(t, Ratio) >> 5; // Q127
+    if (Index) {
+      Angle = DiffNeg ? Angle - Rest : Angle + Rest;
+    } else {
+      Angle = Rest;
+    }
   }
 
   // Q126
   Angle >>= 1;
   if (Swap) {
-    Angle = x.Sign ? HalfPi + Angle : HalfPi - Angle;
+    const Uint128 HalfPiVal = FromMemory(HalfPi);
+    Angle = x.Sign ? HalfPiVal + Angle : HalfPiVal - Angle;
   } else if (x.Sign) {
-    Angle = Pi - Angle;
+    Angle = FromMemory(Pi) - Angle;
   }
   Result->Exponent = 1 - Normalize(&Angle);
   Result->Mantissa = Angle;
@@ -519,16 +587,29 @@ inline Quarters ToQuarters(const Operand& x) {
   const Uint128 P2 = Uint128 {x.Significand} * Factor[1] + High(P1);
   const Uint128 P3 = Uint128 {x.Significand} * Factor[0] + High(P2);
 
+  const uint64_t P3Hi = High(P3);
+  const uint64_t P3Lo = static_cast<uint64_t>(P3);
+  const uint64_t P2Lo = static_cast<uint64_t>(P2);
+  const uint64_t P1Lo = static_cast<uint64_t>(P1);
+
   Quarters Result {};
   if (x.Exponent >= 0) [[likely]] {
-    const uint32_t Shift = (1 + x.Exponent) & 63; // 1 to 63
-    Result.Integer = High(P3) >> (64 - Shift);
-    Result.Fraction = (P3 << Shift) | (static_cast<uint64_t>(P2) >> (64 - Shift));
-    Result.Low = (static_cast<uint64_t>(P2) << Shift) | (static_cast<uint64_t>(P1) >> (64 - Shift));
+    // 0 <= x.Exponent < 63, so Shift and InvShift are strictly in [1, 63].
+    const uint32_t Shift = static_cast<uint32_t>(1 + x.Exponent);
+    const uint32_t InvShift = 64 - Shift;
+    Result.Integer = static_cast<uint32_t>(P3Hi >> InvShift);
+    const uint64_t FracHi = (P3Hi << Shift) | (P3Lo >> InvShift);
+    const uint64_t FracLo = (P3Lo << Shift) | (P2Lo >> InvShift);
+    Result.Fraction = (Uint128 {FracHi} << 64) | FracLo;
+    Result.Low = (P2Lo << Shift) | (P1Lo >> InvShift);
   } else {
-    const uint32_t Shift = (-1 - x.Exponent) & 63; // 0 to 31
-    Result.Fraction = P3 >> Shift;
-    Result.Low = static_cast<uint64_t>(P3) << 1 << (63 - Shift);
+    // -21 <= x.Exponent <= -1, so Shift is in [0, 20] and InvShiftM1 is in [43, 63].
+    const uint32_t Shift = static_cast<uint32_t>(-1 - x.Exponent);
+    const uint32_t InvShiftM1 = 63 - Shift;
+    const uint64_t FracHi = P3Hi >> Shift;
+    const uint64_t FracLo = (P3Lo >> Shift) | ((P3Hi << 1) << InvShiftM1);
+    Result.Fraction = (Uint128 {FracHi} << 64) | FracLo;
+    Result.Low = (P3Lo << 1) << InvShiftM1;
   }
 
   // The error of negating like this is 2^-192.
@@ -589,6 +670,18 @@ inline Uint128 SinOfSum(uint32_t Index, const SmallAngle& h, bool Negative) {
   return Negative ? Main - Change : Main + Change;
 }
 
+// Computes both sine and cosine of Index / 64 +- h in Q127, sharing the two table loads.
+[[gnu::always_inline]]
+inline std::pair<Uint128, Uint128> SinCosOfSum(uint32_t Index, const SmallAngle& h) {
+  const Uint128 Sin = SinOf64th[Index];
+  const Uint128 Cos = SinOf64th[64 - Index];
+  const Uint128 SinMain = Sin - (MulHigh(Sin, h.OneMinusCos) >> 11);
+  const Uint128 SinChange = MulHigh(Cos, h.Sin) >> 5;
+  const Uint128 CosMain = Cos - (MulHigh(Cos, h.OneMinusCos) >> 11);
+  const Uint128 CosChange = MulHigh(Sin, h.Sin) >> 5;
+  return {h.Negative ? SinMain - SinChange : SinMain + SinChange, h.Negative ? CosMain + CosChange : CosMain - CosChange};
+}
+
 struct Normalized {
   Uint128 Mantissa;
   int32_t Exponent;
@@ -619,12 +712,13 @@ inline Normalized SinOfFraction(const Quarters& Angle, const SmallAngle& h) {
 
 [[gnu::always_inline]]
 inline Normalized CosOfFraction(const SmallAngle& h) {
-  if (h.Index == 0 && h.OneMinusCos < (Uint128 {1} << (139 - 40))) [[unlikely]] {
-    // Very close to 1, so nearly nothing is left of the errors of the polynomial: 2^-62 * h^4 with h < 2^-20. The products are less than
-    // 2^-136 too small, and the shift cuts off up to 2^-128. That is one unit of the mantissa. If the result is even closer to 1, only the
-    // side matters, and the angle is never exactly zero.
+  if (h.Index == 0) [[unlikely]] {
+    // SinOf64th[64] is 2^127 and SinOf64th[0] is 0, so cos(h) is 1 - OneMinusCos directly.
+    // When very close to 1, nearly nothing is left of the polynomial error.
     const Uint128 Less = h.OneMinusCos >> 11;
-    return {.Mantissa = -std::max<Uint128>(Less, 64), .Exponent = -1, .Error = Less < 64 ? 0U : 2U};
+    const bool NearOne = h.OneMinusCos < (Uint128 {1} << (139 - 40));
+    const uint64_t Error = NearOne ? (Less < 64 ? 0U : 2U) : SinError;
+    return {.Mantissa = -std::max<Uint128>(Less, 64), .Exponent = -1, .Error = Error};
   }
   // Reduction leaves at most half a quarter turn. Its cosine is at least
   // sqrt(1/2), and the near-one case above keeps this Q127 value below 1.
@@ -724,7 +818,15 @@ inline bool FSINOrFCOS(Unrounded* Result, const X80SoftFloat& ST0, uint32_t Quar
   const SmallAngle h = SplitAngle(Angle.Fraction);
   const uint32_t Integer = Angle.Integer + Quarter;
   const bool Odd = Integer & 1;
-  const Normalized Value = Odd ? CosOfFraction(h) : SinOfFraction(Angle, h);
+  Normalized Value;
+  if (h.Index != 0) [[likely]] {
+    // Unify SinOfSum across both sine and cosine to avoid duplicating its 128-bit body.
+    Uint128 Sum = SinOfSum(Odd ? 64 - h.Index : h.Index, h, Odd ? !h.Negative : h.Negative);
+    const int Shift = Normalize(&Sum);
+    Value = {.Mantissa = Sum, .Exponent = -Shift, .Error = SinError};
+  } else {
+    Value = Odd ? CosOfFraction(h) : SinOfFraction(Angle, h);
+  }
   const bool Sign = ((Integer >> 1) & 1) ^ (Quarter ? false : x.Sign) ^ (Odd ? false : Angle.Negative);
   *Result = {.Mantissa = Value.Mantissa, .Exponent = Value.Exponent, .Sign = Sign, .Error = Value.Error};
   return true;
@@ -745,7 +847,16 @@ inline bool FSINCOS(Unrounded* Sin, Unrounded* Cos, const X80SoftFloat& ST0) {
   const Quarters Angle = ToQuarters(x);
   const SmallAngle h = SplitAngle(Angle.Fraction);
   const bool Odd = Angle.Integer & 1, Half = (Angle.Integer >> 1) & 1;
-  Normalized SinOfX = SinOfFraction(Angle, h), CosOfX = CosOfFraction(h);
+  Normalized SinOfX, CosOfX;
+  if (h.Index != 0) [[likely]] {
+    auto [SinVal, CosVal] = SinCosOfSum(h.Index, h);
+    const int SinShift = Normalize(&SinVal);
+    SinOfX = {.Mantissa = SinVal, .Exponent = -SinShift, .Error = SinError};
+    CosOfX = {.Mantissa = CosVal << 1, .Exponent = -1, .Error = SinError};
+  } else {
+    SinOfX = SinOfFraction(Angle, h);
+    CosOfX = CosOfFraction(h);
+  }
   if (Odd) {
     std::swap(SinOfX, CosOfX);
   }
@@ -771,11 +882,21 @@ inline bool FPTAN(Unrounded* Result, const X80SoftFloat& ST0) {
 
   const Quarters Angle = ToQuarters(x);
   const SmallAngle h = SplitAngle(Angle.Fraction);
-  const Normalized Sin = SinOfFraction(Angle, h);
-  const Normalized Cos = CosOfFraction(h);
+  Normalized Sin, Cos;
+  if (h.Index != 0) [[likely]] {
+    auto [SinVal, CosVal] = SinCosOfSum(h.Index, h);
+    const int SinShift = Normalize(&SinVal);
+    Sin = {.Mantissa = SinVal, .Exponent = -SinShift, .Error = SinError};
+    Cos = {.Mantissa = CosVal << 1, .Exponent = -1, .Error = SinError};
+  } else {
+    Sin = SinOfFraction(Angle, h);
+    Cos = CosOfFraction(h);
+  }
 
   const bool Odd = Angle.Integer & 1;
-  Uint128 Quotient = Odd ? Divide(Cos.Mantissa, Sin.Mantissa) : Divide(Sin.Mantissa, Cos.Mantissa);
+  const Uint128 Num = Odd ? Cos.Mantissa : Sin.Mantissa;
+  const Uint128 Den = Odd ? Sin.Mantissa : Cos.Mantissa;
+  Uint128 Quotient = Divide(Num, Den);
   const int32_t Exponent = Sin.Exponent - Cos.Exponent;
   const int Shift = Normalize(&Quotient);
   *Result = {
@@ -888,19 +1009,35 @@ inline bool FPREM(X80SoftFloat* Result, uint64_t* Quotient, const X80SoftFloat& 
   if (Distance >= 0) {
     Digits = Rest >= y.Significand;
     Rest -= Digits ? y.Significand : 0;
-    while (Distance > 0) {
-      // Long division with digits of up to 32 bits. The estimate is at most 2 too large.
-      const int32_t Bits = std::min(Distance, 32);
-      uint64_t Digit = (Rest >> (32 - Bits)) / (y.Significand >> 32);
-      __int128 Difference = (Uint128 {Rest} << Bits) - Uint128 {Digit} * y.Significand;
-      for (int i = 0; i < 2; ++i) {
-        const bool Negative = Difference < 0;
-        Digit -= Negative;
-        Difference += Negative ? y.Significand : 0;
+    if (Distance > 32) {
+      // Precompute 2^127 / y.Significand once (<= exact) so each iteration retires up to 58 bits
+      // with a single multiply instead of a 64-bit hardware division every 32 bits.
+      const uint64_t Estimate = (~0ULL / ((y.Significand >> 32) + 1)) << 31;
+      const uint64_t Missing = static_cast<uint64_t>(((Uint128 {1} << 127) - Uint128 {y.Significand} * Estimate) >> 34);
+      const uint64_t Reciprocal = Estimate + (High(Uint128 {Estimate} * Missing) >> 29);
+      while (Distance > 0) {
+        const int32_t Bits = std::min(Distance, 58);
+        uint64_t Digit = High(Uint128 {Rest} * Reciprocal) >> (63 - Bits);
+        Uint128 Difference = (Uint128 {Rest} << Bits) - Uint128 {Digit} * y.Significand;
+        // Reciprocal <= 2^127 / y guarantees Digit <= exact, and for Bits <= 58 the error is at most 1.
+        const bool Under = Difference >= y.Significand;
+        Digit += Under;
+        Rest = static_cast<uint64_t>(Difference - (Under ? y.Significand : 0));
+        Digits = (Digits << Bits) + Digit;
+        Distance -= Bits;
       }
+    } else if (Distance > 0) {
+      // Single 32-bit digit step; branchless correction avoids mispredicts on the quotient estimate.
+      uint64_t Digit = (Rest >> (32 - Distance)) / (y.Significand >> 32);
+      __int128 Difference = (Uint128 {Rest} << Distance) - Uint128 {Digit} * y.Significand;
+      const uint64_t Mask1 = static_cast<uint64_t>(Difference >> 127);
+      Digit += Mask1;
+      Difference += y.Significand & Mask1;
+      const uint64_t Mask2 = static_cast<uint64_t>(Difference >> 127);
+      Digit += Mask2;
+      Difference += y.Significand & Mask2;
       Rest = static_cast<uint64_t>(Difference);
-      Digits = (Digits << Bits) + Digit;
-      Distance -= Bits;
+      Digits = (Digits << Distance) + Digit;
     }
     x.Exponent = y.Exponent;
     if (Nearest) {
