@@ -418,18 +418,31 @@ void OpDispatchBuilder::X87FNSTENV(OpcodeArgs) {
 }
 
 Ref OpDispatchBuilder::ReconstructX87StateFromFSW_Helper(Ref FSW) {
-  auto Top = _Bfe(OpSize::i32Bit, 3, 11, FSW);
-  SetX87Top(Top);
+  static_assert(FEXCore::X86State::X87FLAG_C1_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 1);
+  static_assert(FEXCore::X86State::X87FLAG_C2_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 2);
+  static_assert(FEXCore::X86State::X87FLAG_TOP_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 3);
+  static_assert((ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_C0_LOC) % 4) == 0);
 
-  auto C0 = _Bfe(OpSize::i32Bit, 1, 8, FSW);
-  auto C1 = _Bfe(OpSize::i32Bit, 1, 9, FSW);
-  auto C2 = _Bfe(OpSize::i32Bit, 1, 10, FSW);
+  auto Top = _Bfe(OpSize::i32Bit, 3, 11, FSW);
+
+  // Unpack C0/C1/C2 (FSW[10:8]) into bytes 0..2 and TOP into byte 3 in one 32-bit store.
+  // Multiplying 3-bit B = (b2<<2)|(b1<<1)|b0 by 0x4081 (1 + 2^7 + 2^14) places b0 at bit 0,
+  // b1 at bit 8, and b2 at bit 16 with zero carries between bytes.
+  X87FlagCache.CachedMask &= static_cast<uint8_t>(~0b0111);
+  X87FlagCache.DirtyMask &= static_cast<uint8_t>(~0b0111);
+  X87FlagCache.ConstZeroMask &= static_cast<uint8_t>(~0b0111);
+  X87FlagCache.Value[0] = nullptr;
+  X87FlagCache.Value[1] = nullptr;
+  X87FlagCache.Value[2] = nullptr;
+
+  Ref C012 = _Bfe(OpSize::i32Bit, 3, 8, FSW);
+  Ref Scattered = _And(OpSize::i32Bit, _Mul(OpSize::i32Bit, C012, Constant(0x4081U)), Constant(0x0101'0101U));
+  Ref Packed = _Orlshl(OpSize::i32Bit, Scattered, Top, 24);
+  _StoreContextGPR(OpSize::i32Bit, Packed, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_C0_LOC));
+
   auto C3 = _Bfe(OpSize::i32Bit, 1, 14, FSW);
   auto IE = _Bfe(OpSize::i32Bit, 1, 0, FSW);
 
-  SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C0);
-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(C1);
-  SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);
   SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(C3);
   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(IE);
   return Top;
@@ -465,7 +478,7 @@ void OpDispatchBuilder::X87LDENV(OpcodeArgs) {
 void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
   LeaveBlockAtOnce();
   FlushX87FlagCache(false);
-  _SyncStackToSlow();
+  Ref Top = _SyncStackToSlow();
 
   // 14 bytes for 16bit
   // 2 Bytes : FCW
@@ -487,13 +500,12 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
   // 4 bytes : data pointer selector
   const auto Size = OpSizeFromDst(Op);
   Ref Mem = MakeSegmentAddress(Op, Op->Dest);
-  Ref Top = GetX87Top();
   {
     auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
     _StoreMemGPR(Size, Mem, FCW, Size);
   }
 
-  { _StoreMemGPR(Size, ReconstructFSW_Helper(), Mem, Constant(IR::OpSizeToSize(Size) * 1), Size, MemOffsetType::SXTX, 1); }
+  { _StoreMemGPR(Size, ReconstructFSW_Helper(Top), Mem, Constant(IR::OpSizeToSize(Size) * 1), Size, MemOffsetType::SXTX, 1); }
 
   auto ZeroConst = Constant(0);
 
@@ -764,27 +776,40 @@ void OpDispatchBuilder::X87ModifySTP(OpcodeArgs, bool Inc) {
 // Optionally we can pass a pre calculated value for Top, otherwise we calculate it
 // during the function runtime.
 Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
-  // Start with the top value
   auto Top = T ? T : GetX87Top();
+  const bool HasC0 = !IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C0_LOC);
+  const bool HasC1 = !IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C1_LOC);
+  const bool HasC2 = !IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C2_LOC);
+  const bool HasC3 = !IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C3_LOC);
+
+  // When all C0..C3 are known zero (e.g. after fninit), no subsequent OR chain exists,
+  // so fold IE | (Top << 11) directly into one shifted OR.
+  if (!HasC0 && !HasC1 && !HasC2 && !HasC3) {
+    auto IE = GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC);
+    return _Orlshl(OpSize::i64Bit, IE, Top, 11);
+  }
+
+  // Otherwise start from Top << 11 and merge IE at the end so the uncached IE load overlaps
+  // with the C0..C3 shift-OR chain instead of serializing ahead of it.
   Ref FSW = _Lshl(OpSize::i64Bit, Top, Constant(11));
 
   // We must construct the FSW from our various bits (skipping C0..C3 known to be zero)
-  if (!IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C0_LOC)) {
+  if (HasC0) {
     auto C0 = GetRFLAG(FEXCore::X86State::X87FLAG_C0_LOC);
     FSW = _Orlshl(OpSize::i64Bit, FSW, C0, 8);
   }
 
-  if (!IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C1_LOC)) {
+  if (HasC1) {
     auto C1 = GetRFLAG(FEXCore::X86State::X87FLAG_C1_LOC);
     FSW = _Orlshl(OpSize::i64Bit, FSW, C1, 9);
   }
 
-  if (!IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C2_LOC)) {
+  if (HasC2) {
     auto C2 = GetRFLAG(FEXCore::X86State::X87FLAG_C2_LOC);
     FSW = _Orlshl(OpSize::i64Bit, FSW, C2, 10);
   }
 
-  if (!IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C3_LOC)) {
+  if (HasC3) {
     auto C3 = GetRFLAG(FEXCore::X86State::X87FLAG_C3_LOC);
     FSW = _Orlshl(OpSize::i64Bit, FSW, C3, 14);
   }
@@ -832,18 +857,27 @@ void OpDispatchBuilder::FNINIT(OpcodeArgs) {
   auto NewFCW = Constant(0x037F);
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
 
-  // Set top to zero
-  SetX87Top(Zero);
+  static_assert(FEXCore::X86State::X87FLAG_C1_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 1);
+  static_assert(FEXCore::X86State::X87FLAG_C2_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 2);
+  static_assert(FEXCore::X86State::X87FLAG_TOP_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 3);
+  static_assert(FEXCore::X86State::X87FLAG_C3_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 6);
+  static_assert(FEXCore::X86State::X87FLAG_B_LOC == FEXCore::X86State::X87FLAG_C0_LOC + 7);
+  static_assert((ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_C0_LOC) % 8) == 0);
+
+  // Clear C0, C1, C2, TOP, C3, and B in one aligned 64-bit zero store, and keep
+  // C0..C3 cached as clean constant zeros for any subsequent same-block reads.
+  _StoreContextGPR(OpSize::i64Bit, Zero, ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_C0_LOC));
+  X87FlagCache.CachedMask = 0x0F;
+  X87FlagCache.DirtyMask = 0;
+  X87FlagCache.ConstZeroMask = 0x0F;
+  X87FlagCache.Value.fill(Zero);
+
   // Tags all get marked as invalid
   _StoreContextGPR(OpSize::i8Bit, Zero, offsetof(FEXCore::Core::CPUState, AbridgedFTW));
 
   // Reinits the simulated stack
   _InitStack();
 
-  SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(Zero);
-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Zero);
-  SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Zero);
-  SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Zero);
   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(Zero);
 
   // fninit resets the FIP.
@@ -862,6 +896,13 @@ void OpDispatchBuilder::X87EMMS(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
+  const uint8_t SrcOffset = Op->OP & 7;
+  if (SrcOffset == 0) {
+    // fcmovcc st0, st0 never modifies st0, TOP, tags, or condition flags.
+    StoreX87FIP(Op);
+    return;
+  }
+
   uint16_t Opcode = Op->OP & 0b1111'1111'1000;
   uint8_t CC = 0;
 
@@ -897,7 +938,7 @@ void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
   CalculateDeferredFlags(CC != 0xA && CC != 0xB);
 
   Ref VecCond = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, SelectCC0All1(CC));
-  _F80VBSLStack(OpSize::i128Bit, VecCond, Op->OP & 7, 0);
+  _F80VBSLStack(OpSize::i128Bit, VecCond, SrcOffset, 0);
   StoreX87FIP(Op);
 }
 

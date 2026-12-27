@@ -15,8 +15,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <stdint.h>
 #include <utility>
@@ -199,6 +201,36 @@ namespace {
     const bool OverlapsTop = Offset <= TopLoc && End > TopLoc;
     const bool OverlapsFTW = Offset <= FTWLoc && End > FTWLoc;
     return OverlapsMM || OverlapsTop || OverlapsFTW;
+  }
+
+  bool ContextRangeOverlapsStoreCvtState(uint32_t Offset, uint32_t ByteSize) {
+    if (ByteSize == 0) {
+      return false;
+    }
+    const uint32_t End = Offset + ByteSize;
+    const uint32_t FCWBegin = static_cast<uint32_t>(offsetof(Core::CPUState, FCW));
+    const uint32_t FCWEnd = FCWBegin + sizeof(Core::CPUState::FCW);
+    const uint32_t IELoc = static_cast<uint32_t>(offsetof(Core::CPUState, flags) + X86State::X87FLAG_IE_LOC);
+    return (Offset < FCWEnd && End > FCWBegin) || (Offset <= IELoc && End > IELoc);
+  }
+
+  bool InvalidatesStoreCvtCache(const IROp_Header* IROp) {
+    switch (IROp->Op) {
+    case OP_SETROUNDINGMODE:
+    case OP_PUSHROUNDINGMODE:
+    case OP_POPROUNDINGMODE:
+    case OP_SYSCALL:
+    case OP_THUNK:
+    case OP_BREAK:
+    case OP_CALLBACKRETURN:
+    case OP_STORECONTEXTINDEXED: return true;
+    case OP_STORECONTEXT: return ContextRangeOverlapsStoreCvtState(IROp->C<IROp_StoreContext>()->Offset, OpSizeToSize(IROp->Size));
+    case OP_STORECONTEXTPAIR:
+      return ContextRangeOverlapsStoreCvtState(IROp->C<IROp_StoreContextPair>()->Offset, OpSizeToSize(IROp->Size) * 2);
+    case OP_CONTEXTCLEAR:
+      return ContextRangeOverlapsStoreCvtState(IROp->C<IROp_ContextClear>()->Offset, IROp->C<IROp_ContextClear>()->Size);
+    default: return false;
+    }
   }
 
   bool IsNonX87BarrierOp(const IROp_Header* IROp) {
@@ -497,24 +529,49 @@ private:
   FEX_CONFIG_OPT(DisableVixlIndirectCalls, DISABLE_VIXL_INDIRECT_RUNTIME_CALLS);
 
   // Helpers
-  void F80SplitStore_Helper(const IROp_StoreStackMem* Op, Ref StackNode, Ref AddrNode, Ref Offset, OpSize Align, MemOffsetType OffsetType,
-                            uint8_t OffsetScale) {
-    IREmit->_StoreMemFPR(OpSize::i64Bit, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
-    auto Upper = IREmit->_VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, StackNode, 1);
+  void F80SplitStoreUpperGPR_Helper(const IRListView& IR, const IROp_StoreStackMem* Op, Ref Upper, Ref AddrNode, Ref Offset,
+                                    MemOffsetType OffsetType, uint8_t OffsetScale) {
+    // Store the upper 2 bytes of an 80-bit value at [Addr + Offset + 8].
+    // Fold constant Op->Offset into AddressMode::Offset so SelectAddressMode can
+    // emit a single scaled/unscaled store without an extra base+offset ADD.
+    int64_t UpperOffset = 8;
+    Ref UpperIndex = Op->Offset.IsInvalid() ? nullptr : Offset;
+    if (UpperIndex && OffsetScale == 1 && OffsetType == MemOffsetType::SXTX) {
+      const auto* OffHdr = IR.GetOp<IROp_Header>(Op->Offset);
+      int64_t ConstOff = 0;
+      bool HasConst = false;
+      if (OffHdr->Op == OP_INLINECONSTANT) {
+        ConstOff = static_cast<int64_t>(OffHdr->C<IROp_InlineConstant>()->Constant);
+        HasConst = true;
+      } else if (OffHdr->Op == OP_CONSTANT) {
+        ConstOff = static_cast<int64_t>(OffHdr->C<IROp_Constant>()->Constant);
+        HasConst = true;
+      }
+      if (HasConst && ConstOff <= std::numeric_limits<int64_t>::max() - 8) {
+        UpperOffset = ConstOff + 8;
+        UpperIndex = nullptr;
+      }
+    }
 
-    // Store the Upper part of the register (the remaining 2 bytes) into memory.
     AddressMode A {.Base = AddrNode,
-                   .Index = Op->Offset.IsInvalid() ? nullptr : Offset,
-                   .Offset = 8,
+                   .Index = UpperIndex,
+                   .Offset = UpperOffset,
                    .IndexType = MemOffsetType::SXTX,
-                   .IndexScale = OffsetScale,
+                   .IndexScale = UpperIndex ? OffsetScale : uint8_t {1},
                    .AddrSize = OpSize::i64Bit};
     A = SelectAddressMode(IREmit, A, GPROpSize, Features.SupportsTSOImm9, false, false, OpSize::i16Bit);
     IREmit->_StoreMemGPR(OpSize::i16Bit, Upper, A.Base, A.Index, OpSize::i64Bit, MemOffsetType::SXTX, A.IndexScale);
   }
 
-  void Store80BitToMem(const IROp_StoreStackMem* Op, Ref StackNode, Ref AddrNode, Ref Offset, OpSize Align, MemOffsetType OffsetType,
-                       uint8_t OffsetScale) {
+  void F80SplitStore_Helper(const IRListView& IR, const IROp_StoreStackMem* Op, Ref StackNode, Ref AddrNode, Ref Offset, OpSize Align,
+                            MemOffsetType OffsetType, uint8_t OffsetScale) {
+    IREmit->_StoreMemFPR(OpSize::i64Bit, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
+    auto Upper = IREmit->_VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, StackNode, 1);
+    F80SplitStoreUpperGPR_Helper(IR, Op, Upper, AddrNode, Offset, OffsetType, OffsetScale);
+  }
+
+  void Store80BitToMem(const IRListView& IR, const IROp_StoreStackMem* Op, Ref StackNode, Ref AddrNode, Ref Offset, OpSize Align,
+                       MemOffsetType OffsetType, uint8_t OffsetScale) {
     if (Features.SupportsSVE()) {
       AddressMode A {.Base = AddrNode,
                      .Index = Op->Offset.IsInvalid() ? nullptr : Offset,
@@ -524,8 +581,315 @@ private:
       AddrNode = LoadEffectiveAddress(IREmit, A, GPROpSize, false);
       IREmit->_StoreMemX87SVEOptPredicate(OpSize::i128Bit, OpSize::i16Bit, StackNode, AddrNode);
     } else {
-      F80SplitStore_Helper(Op, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
+      F80SplitStore_Helper(IR, Op, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
     }
+  }
+
+  Ref LookupStoreCvtCache(Ref SrcNode, OpSize StoreSize) const {
+    for (const auto& Entry : StoreCvtCache) {
+      if (Entry.SrcNode == SrcNode && Entry.StoreSize == StoreSize) {
+        return Entry.ConvertedNode;
+      }
+    }
+    return nullptr;
+  }
+
+  void RecordStoreCvtCache(Ref SrcNode, OpSize StoreSize, Ref ConvertedNode) {
+    for (auto& Entry : StoreCvtCache) {
+      if (Entry.SrcNode == SrcNode && Entry.StoreSize == StoreSize) {
+        Entry.ConvertedNode = ConvertedNode;
+        return;
+      }
+    }
+    StoreCvtCache[StoreCvtCacheCursor] = {SrcNode, StoreSize, ConvertedNode};
+    StoreCvtCacheCursor = (StoreCvtCacheCursor + 1) % StoreCvtCache.size();
+  }
+
+  void ClearStoreCvtCache() {
+    StoreCvtCache.fill({});
+    StoreCvtCacheCursor = 0;
+    F32NarrowCandidates.fill({});
+    F32NarrowCursor = 0;
+    ++RoundingEpoch;
+  }
+
+  // Returns the exact binary32 FPR source behind a 64-bit x87 stack operand if it is
+  // widened directly from float32 (`OP_FLOAT_FTOF(i64Bit, i32Bit, Src)`) or exact +0.0.
+  Ref ExtractExactF32Source(const IRListView& IR, Ref WideSrc, bool& IsZero) const {
+    IsZero = false;
+    if (!WideSrc) {
+      return nullptr;
+    }
+    const auto* Hdr = IR.GetOp<IROp_Header>(WideSrc);
+    if (Hdr->Op == OP_FLOAT_FTOF && Hdr->Size == OpSize::i64Bit && Hdr->C<IROp_Float_FToF>()->SrcElementSize == OpSize::i32Bit) {
+      return IR.GetNode(Hdr->C<IROp_Float_FToF>()->Scalar);
+    }
+    if (Hdr->Op == OP_LOADNAMEDVECTORCONSTANT && Hdr->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO) {
+      IsZero = true;
+      return WideSrc;
+    }
+    return nullptr;
+  }
+
+  void RecordF32NarrowCandidate(const IRListView& IR, Ref WideOp, IROps Op, Ref WideSrc0, Ref WideSrc1) {
+    if (!ReducedPrecisionMode) {
+      return;
+    }
+    switch (Op) {
+    case OP_VFADD:
+    case OP_VFSUB:
+    case OP_VFMUL:
+    case OP_VFDIV:
+    case OP_VFSQRT: break;
+    default: return;
+    }
+
+    bool IsZero0 = false;
+    bool IsZero1 = false;
+    Ref NarrowSrc0 = ExtractExactF32Source(IR, WideSrc0, IsZero0);
+    if (!NarrowSrc0) {
+      return;
+    }
+    Ref NarrowSrc1 = nullptr;
+    if (WideSrc1) {
+      NarrowSrc1 = ExtractExactF32Source(IR, WideSrc1, IsZero1);
+      if (!NarrowSrc1) {
+        return;
+      }
+    }
+
+    F32NarrowCandidates[F32NarrowCursor] = {WideOp, Op, WideSrc0, NarrowSrc0, WideSrc1, NarrowSrc1, RoundingEpoch};
+    F32NarrowCursor = (F32NarrowCursor + 1) % F32NarrowCandidates.size();
+  }
+
+  // Single-op binary32 narrowing for `ReducedPrecisionMode`:
+  // By Figueroa's double-rounding theorem (p_wide = 53 >= 2 * 24 + 2 = 50, and exponent
+  // range [-1022, 1023] covers all binary32 products/quotients/sqrts without intermediate
+  // underflow or overflow), float(double(a) op double(b)) is bit-identical to float(a op b)
+  // for +, -, *, /, and sqrt across all finite, subnormal, signed-zero, infinity, and
+  // single-NaN inputs in all four IEEE-754 rounding modes.
+  // Note: when an input is a signaling NaN, narrowing directly to binary32 may store a different
+  // quiet-NaN payload than the widened double-then-narrow path.
+  // Only narrows a single leaf op when its result dies immediately on pop (never chained ops,
+  // preserving full 64-bit intermediate precision) and rounding mode has not changed.
+  bool TryNarrowF32Store(const IRListView& IR, const IROp_CodeBlock* BlockIROp, Ref CodeNode, const IROp_StoreStackMem* Op, Ref StackNode) {
+    if (!ReducedPrecisionMode || Op->StoreSize != OpSize::i32Bit || !StackNode || StackNode->GetUses() != 0) {
+      return false;
+    }
+
+    F32NarrowCandidate* Found = nullptr;
+    for (auto& Cand : F32NarrowCandidates) {
+      if (Cand.WideOp == StackNode && Cand.Epoch == RoundingEpoch) {
+        Found = &Cand;
+        break;
+      }
+    }
+    if (!Found) {
+      return false;
+    }
+
+    // Ensure WideOp is not live in any other virtual stack slot or committed to CPUState::mm[].
+    if (SlowPath) {
+      for (size_t k = 1; k < 8; ++k) {
+        if (TopValueCache[k] == StackNode) {
+          return false;
+        }
+      }
+      for (size_t k = 0; k < 8; ++k) {
+        if (ContextValueCache[k] == StackNode) {
+          return false;
+        }
+      }
+    } else {
+      for (size_t k = 1; k < FixedSizeStack<StackMemberInfo>::size; ++k) {
+        if (StackData.isValid(k) && StackData.top(k).Value.StackDataNode == StackNode) {
+          return false;
+        }
+      }
+    }
+
+    // Verify st(0) is popped before any other x87 op, rounding-mode change, barrier, or block exit
+    // (allowing additional i32Bit StoreStackMem ops of the same st(0) before pop).
+    bool DiesOnPop = false;
+    auto It = IR.at(CodeNode);
+    const auto End = IR.at(BlockIROp->Last);
+    ++It;
+    for (uint32_t Steps = 0; It != End && Steps < 16; ++It, ++Steps) {
+      auto [NextNode, NextIROp] = It();
+      const IROps NextOp = NextIROp->Op;
+      if (NextOp == OP_POPSTACKDESTROY) {
+        DiesOnPop = true;
+        break;
+      }
+      if (NextOp == OP_STORESTACKMEM) {
+        if (NextIROp->C<IROp_StoreStackMem>()->StoreSize != OpSize::i32Bit) {
+          break;
+        }
+        continue;
+      }
+      if (NextOp == OP_GUESTOPCODE) {
+        if (NextIROp->C<IROp_GuestOpcode>()->LeaveAtOnce) {
+          break;
+        }
+        continue;
+      }
+      if (LoweredX87(NextOp) || IsBlockExit(NextOp) || IsNonX87BarrierOp(NextIROp) || InvalidatesStoreCvtCache(NextIROp)) {
+        break;
+      }
+    }
+    if (!DiesOnPop) {
+      return false;
+    }
+
+    // Emit the narrowed binary32 op at WideOp's original position so source live ranges do not grow.
+    const F32NarrowCandidate Cand = *Found;
+    *Found = {};
+
+    IREmit->SetWriteCursorBefore(Cand.WideOp);
+    Ref NarrowOp {};
+    if (Cand.Op == OP_VFSQRT) {
+      NarrowOp = IREmit->_VFSqrt(OpSize::i32Bit, OpSize::i32Bit, Cand.NarrowSrc0);
+    } else {
+      DeriveOp(NarrowOp, Cand.Op, IREmit->_VFAdd(OpSize::i32Bit, OpSize::i32Bit, Cand.NarrowSrc0, Cand.NarrowSrc1));
+    }
+
+    IREmit->SetWriteCursor(CodeNode);
+    RecordStoreCvtCache(StackNode, OpSize::i32Bit, NarrowOp);
+    DeferredDeadF32Ops.push_back({Cand.WideOp, Cand.WideSrc0, Cand.WideSrc1});
+
+    Ref AddrNode = IR.GetNode(Op->Addr);
+    Ref Offset = IR.GetNode(Op->Offset);
+    IREmit->_StoreMemFPR(OpSize::i32Bit, NarrowOp, AddrNode, Offset, Op->Align, Op->OffsetType, Op->OffsetScale);
+    return true;
+  }
+
+  Ref TryEmitNarrowF32Cmp(const IRListView& IR, Ref Wide1, Ref Wide2) {
+    bool IsZero1 = false;
+    bool IsZero2 = false;
+    Ref Narrow1 = ExtractExactF32Source(IR, Wide1, IsZero1);
+    Ref Narrow2 = ExtractExactF32Source(IR, Wide2, IsZero2);
+    if (!Narrow1 || !Narrow2 || (IsZero1 && IsZero2)) {
+      return nullptr;
+    }
+    // Emit narrow float32 comparison; widening f32 -> f64 is strictly order-, zero-, Inf-, and NaN-preserving.
+    Ref CmpNode = IsZero2 ? IREmit->_FCmp(OpSize::i32Bit, Narrow1, IREmit->_InlineConstant(0)) : IREmit->_FCmp(OpSize::i32Bit, Narrow1, Narrow2);
+    DeferredDeadF32Ops.push_back({nullptr, IsZero1 ? nullptr : Wide1, IsZero2 ? nullptr : Wide2});
+    return CmpNode;
+  }
+
+  void CleanupDeferredDeadF32Ops(const IRListView& IR) {
+    if (DeferredDeadF32Ops.empty()) {
+      return;
+    }
+    fextl::vector<Ref> CandidateSrcs;
+    CandidateSrcs.reserve(DeferredDeadF32Ops.size() * 2);
+    for (const auto& Entry : DeferredDeadF32Ops) {
+      if (Entry.WideOp && Entry.WideOp->GetUses() == 0) {
+        IREmit->Remove(Entry.WideOp);
+      }
+      if (Entry.WideSrc0) {
+        CandidateSrcs.push_back(Entry.WideSrc0);
+      }
+      if (Entry.WideSrc1) {
+        CandidateSrcs.push_back(Entry.WideSrc1);
+      }
+    }
+    DeferredDeadF32Ops.clear();
+
+    std::sort(CandidateSrcs.begin(), CandidateSrcs.end());
+    CandidateSrcs.erase(std::unique(CandidateSrcs.begin(), CandidateSrcs.end()), CandidateSrcs.end());
+    for (Ref Src : CandidateSrcs) {
+      if (Src->GetUses() != 0) {
+        continue;
+      }
+      const auto* Hdr = IR.GetOp<IROp_Header>(Src);
+      if (Hdr->Op == OP_FLOAT_FTOF && Hdr->Size == OpSize::i64Bit && Hdr->C<IROp_Float_FToF>()->SrcElementSize == OpSize::i32Bit) {
+        IREmit->Remove(Src);
+      }
+    }
+  }
+
+  // Fast-path exact constant stores (`fldz`, `fld1`, exact binary32/64 constants):
+  // bypasses FP conversion, FPR materialization, and F80 conversion helper calls.
+  // Exact values convert identically under all four IEEE-754 rounding modes and
+  // never raise invalid-operation exceptions.
+  bool TryStoreExactConstantMem(const IRListView& IR, const IROp_StoreStackMem* Op, Ref StackNode) {
+    Ref AddrNode = IR.GetNode(Op->Addr);
+    Ref Offset = IR.GetNode(Op->Offset);
+    OpSize Align = Op->Align;
+    MemOffsetType OffsetType = Op->OffsetType;
+    uint8_t OffsetScale = Op->OffsetScale;
+    const OpSize StoreSize = Op->StoreSize;
+    const auto* StackHdr = IR.GetOp<IROp_Header>(StackNode);
+
+    if (StackHdr->Op == OP_LOADNAMEDVECTORCONSTANT) {
+      const auto ConstIdx = StackHdr->C<IROp_LoadNamedVectorConstant>()->Constant;
+      if (ConstIdx == NamedVectorConstant::NAMED_VECTOR_ZERO) {
+        if (StoreSize == OpSize::i32Bit || StoreSize == OpSize::i64Bit) {
+          IREmit->_StoreMemGPR(StoreSize, IREmit->_InlineConstant(0), AddrNode, Offset, Align, OffsetType, OffsetScale);
+          return true;
+        }
+        if (StoreSize == OpSize::f80Bit && !Features.SupportsSVE()) {
+          IREmit->_StoreMemGPR(OpSize::i64Bit, IREmit->_InlineConstant(0), AddrNode, Offset, Align, OffsetType, OffsetScale);
+          F80SplitStoreUpperGPR_Helper(IR, Op, IREmit->_InlineConstant(0), AddrNode, Offset, OffsetType, OffsetScale);
+          return true;
+        }
+      } else if (ConstIdx == NamedVectorConstant::NAMED_VECTOR_X87_ONE) {
+        if (StoreSize == OpSize::i32Bit) {
+          IREmit->_StoreMemGPR(OpSize::i32Bit, IREmit->_Constant(0x3F80'0000ULL), AddrNode, Offset, Align, OffsetType, OffsetScale);
+          return true;
+        }
+        if (StoreSize == OpSize::i64Bit) {
+          IREmit->_StoreMemGPR(OpSize::i64Bit, IREmit->_Constant(0x3FF0'0000'0000'0000ULL), AddrNode, Offset, Align, OffsetType, OffsetScale);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    if (ReducedPrecisionMode && StackHdr->Op == OP_VCASTFROMGPR && StackHdr->Size == OpSize::i64Bit && StackHdr->ElementSize == OpSize::i64Bit) {
+      Ref SrcRef = IR.GetNode(StackHdr->C<IROp_VCastFromGPR>()->Src);
+      const auto* SrcHdr = IR.GetOp<IROp_Header>(SrcRef);
+      if (SrcHdr->Op != OP_CONSTANT) {
+        return false;
+      }
+      const uint64_t Val64 = SrcHdr->C<IROp_Constant>()->Constant;
+      if (StoreSize == OpSize::i64Bit) {
+        Ref StoreVal = (Val64 == 0) ? Ref(IREmit->_InlineConstant(0)) : SrcRef;
+        IREmit->_StoreMemGPR(OpSize::i64Bit, StoreVal, AddrNode, Offset, Align, OffsetType, OffsetScale);
+        return true;
+      }
+      if (StoreSize == OpSize::i32Bit) {
+        const double D = std::bit_cast<double>(Val64);
+        if (!std::isnan(D)) {
+          const float F = static_cast<float>(D);
+          if (static_cast<double>(F) == D && std::signbit(F) == std::signbit(D)) {
+            const uint32_t Bits32 = std::bit_cast<uint32_t>(F);
+            // Emit directly only when Bits32 materializes in <= 1 instruction (wzr or single movz).
+            if (Bits32 == 0 || (Bits32 & 0xFFFFU) == 0 || (Bits32 >> 16) == 0) {
+              Ref StoreVal = (Bits32 == 0) ? Ref(IREmit->_InlineConstant(0)) : Ref(IREmit->_Constant(Bits32));
+              IREmit->_StoreMemGPR(OpSize::i32Bit, StoreVal, AddrNode, Offset, Align, OffsetType, OffsetScale);
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+      if (StoreSize == OpSize::f80Bit && !Features.SupportsSVE()) {
+        if (Val64 == 0) {
+          IREmit->_StoreMemGPR(OpSize::i64Bit, IREmit->_InlineConstant(0), AddrNode, Offset, Align, OffsetType, OffsetScale);
+          F80SplitStoreUpperGPR_Helper(IR, Op, IREmit->_InlineConstant(0), AddrNode, Offset, OffsetType, OffsetScale);
+          return true;
+        }
+        if (Val64 == 0x3FF0'0000'0000'0000ULL) {
+          IREmit->_StoreMemGPR(OpSize::i64Bit, IREmit->_Constant(0x8000'0000'0000'0000ULL), AddrNode, Offset, Align, OffsetType, OffsetScale);
+          F80SplitStoreUpperGPR_Helper(IR, Op, IREmit->_Constant(0x3FFFULL), AddrNode, Offset, OffsetType, OffsetScale);
+          return true;
+        }
+      }
+    }
+
+    return false;
   }
 
   void StoreStackMem_Helper(const IRListView& IR, const IROp_StoreStackMem* Op, Ref StackNode) {
@@ -541,13 +905,17 @@ private:
     switch (Op->StoreSize) {
     case OpSize::i32Bit:
     case OpSize::i64Bit: {
-      StackNode = IREmit->_F80CVT(Op->StoreSize, StackNode);
-      IREmit->_StoreMemFPR(Op->StoreSize, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
+      Ref Converted = LookupStoreCvtCache(StackNode, Op->StoreSize);
+      if (!Converted) {
+        Converted = IREmit->_F80CVT(Op->StoreSize, StackNode);
+        RecordStoreCvtCache(StackNode, Op->StoreSize, Converted);
+      }
+      IREmit->_StoreMemFPR(Op->StoreSize, Converted, AddrNode, Offset, Align, OffsetType, OffsetScale);
       break;
     }
 
     case OpSize::f80Bit: {
-      Store80BitToMem(Op, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
+      Store80BitToMem(IR, Op, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
       break;
     }
     default: ERROR_AND_DIE_FMT("Unsupported x87 size");
@@ -567,17 +935,26 @@ private:
 
     switch (Op->StoreSize) {
     case OpSize::i32Bit: {
-      StackNode = IREmit->_Float_FToF(OpSize::i32Bit, OpSize::i64Bit, StackNode);
-      [[fallthrough]];
+      Ref Converted = LookupStoreCvtCache(StackNode, OpSize::i32Bit);
+      if (!Converted) {
+        Converted = IREmit->_Float_FToF(OpSize::i32Bit, OpSize::i64Bit, StackNode);
+        RecordStoreCvtCache(StackNode, OpSize::i32Bit, Converted);
+      }
+      IREmit->_StoreMemFPR(OpSize::i32Bit, Converted, AddrNode, Offset, Align, OffsetType, OffsetScale);
+      break;
     }
     case OpSize::i64Bit: {
-      IREmit->_StoreMemFPR(Op->StoreSize, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
+      IREmit->_StoreMemFPR(OpSize::i64Bit, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
       break;
     }
 
     case OpSize::f80Bit: {
-      StackNode = IREmit->_F80CVTTo(StackNode, OpSize::i64Bit);
-      Store80BitToMem(Op, StackNode, AddrNode, Offset, Align, OffsetType, OffsetScale);
+      Ref Converted = LookupStoreCvtCache(StackNode, OpSize::f80Bit);
+      if (!Converted) {
+        Converted = IREmit->_F80CVTTo(StackNode, OpSize::i64Bit);
+        RecordStoreCvtCache(StackNode, OpSize::f80Bit, Converted);
+      }
+      Store80BitToMem(IR, Op, Converted, AddrNode, Offset, Align, OffsetType, OffsetScale);
       break;
     }
     default: ERROR_AND_DIE_FMT("Unsupported x87 size");
@@ -666,6 +1043,35 @@ private:
   // ConstantPool[i] has IREmit->_Constant(i);
   std::array<Ref, 8> ConstantPool {};
   Ref GetConstant(ssize_t Offset);
+  Ref F80SignMaskCached {};
+
+  struct StoreCvtCacheEntry {
+    Ref SrcNode {};
+    OpSize StoreSize {OpSize::iInvalid};
+    Ref ConvertedNode {};
+  };
+  std::array<StoreCvtCacheEntry, 4> StoreCvtCache {};
+  size_t StoreCvtCacheCursor {};
+
+  struct F32NarrowCandidate {
+    Ref WideOp {};
+    IROps Op {};
+    Ref WideSrc0 {};
+    Ref NarrowSrc0 {};
+    Ref WideSrc1 {};
+    Ref NarrowSrc1 {};
+    uint32_t Epoch {};
+  };
+  std::array<F32NarrowCandidate, 8> F32NarrowCandidates {};
+  size_t F32NarrowCursor {};
+  uint32_t RoundingEpoch {};
+
+  struct DeferredDeadF32Entry {
+    Ref WideOp {};
+    Ref WideSrc0 {};
+    Ref WideSrc1 {};
+  };
+  fextl::vector<DeferredDeadF32Entry> DeferredDeadF32Ops;
 
   // Difference of the current Top from the one in the context, modulo 8. Every position is calculated directly from the one in the
   // context, so that a block that ends with the same Top doesn't store it, and later blocks don't have to wait for it.
@@ -706,6 +1112,8 @@ private:
   std::array<Ref, 8> TopOffsetCache {};
   std::array<Ref, 8> TopOffsetAddressCache {};
   std::array<Ref, 8> TopValueCache {};
+  // Exact SSA Ref currently committed in CPUState::mm[(TOP + i) & 7] (nullptr if unknown).
+  std::array<Ref, 8> ContextValueCache {};
   std::array<std::optional<StackMemberInfo::StackMemberData>, 8> TopSourceCache {};
   std::array<StackSlot, 8> TopValidCache {};
 
@@ -740,6 +1148,8 @@ inline const X87StackOptimization::StackMemberInfo X87StackOptimization::StackMe
 inline void X87StackOptimization::InvalidateCaches() {
   InvalidateCachedRegs();
   ConstantPool.fill(nullptr);
+  F80SignMaskCached = nullptr;
+  ClearStoreCvtCache();
 }
 
 inline void X87StackOptimization::InvalidateCachedRegs() {
@@ -748,6 +1158,7 @@ inline void X87StackOptimization::InvalidateCachedRegs() {
   TopOffsetCache.fill(nullptr);
   TopOffsetAddressCache.fill(nullptr);
   TopValueCache.fill(nullptr);
+  ContextValueCache.fill(nullptr);
   TopSourceCache.fill(std::nullopt);
   TopValidCache.fill(StackSlot::UNUSED);
 }
@@ -814,6 +1225,7 @@ inline void X87StackOptimization::MoveTop_Slow(int8_t Delta) {
   Rotate(TopOffsetCache);
   Rotate(TopOffsetAddressCache);
   Rotate(TopValueCache);
+  Rotate(ContextValueCache);
   Rotate(TopSourceCache);
   Rotate(FlushValuesPending);
   Rotate(TopValidCache);
@@ -863,6 +1275,7 @@ inline Ref X87StackOptimization::LoadStackValueAtOffset_Slow(uint8_t Offset) {
       TopValueCache[Offset] = EmitLoadFromPin(static_cast<uint32_t>(SlotPin[Offset]));
     } else {
       TopValueCache[Offset] = LoadStackValueFromContext_Slow(Offset);
+      ContextValueCache[Offset] = TopValueCache[Offset];
     }
   }
   return TopValueCache[Offset];
@@ -871,7 +1284,8 @@ inline Ref X87StackOptimization::LoadStackValueAtOffset_Slow(uint8_t Offset) {
 inline void X87StackOptimization::StoreStackValueAtOffset_Slow(Ref Value, uint8_t Offset, bool SetValid) {
   TopValueCache[Offset] = Value;
   TopSourceCache[Offset] = std::nullopt;
-  FlushValuesPending[Offset] = true;
+  // Skip redundant mm[] writeback when an unpinned slot returns to the exact value already in memory.
+  FlushValuesPending[Offset] = (SlotPin[Offset] >= 0) || (Value != ContextValueCache[Offset]);
   // mark it valid
   // In some cases we might already know it has been previously set as valid so we don't need to do it again
   if (SetValid) {
@@ -924,6 +1338,7 @@ void X87StackOptimization::HandleUnop(IROps Op64, bool VFOp64, IROps Op80) {
   if (ReducedPrecisionMode) {
     if (VFOp64) {
       DeriveOp(Value, Op64, IREmit->_VFSqrt(OpSize::i64Bit, OpSize::i64Bit, St0));
+      RecordF32NarrowCandidate(IREmit->ViewIR(), Value, Op64, St0, nullptr);
     } else {
       DeriveOp(Value, Op64, IREmit->_F64SIN(St0));
     }
@@ -943,9 +1358,11 @@ void X87StackOptimization::HandleBinopValue(IROps Op64, bool VFOp64, IROps Op80,
   if (ReducedPrecisionMode) {
     if (Reverse) {
       DeriveOp(Node, Op64, IREmit->_VFAdd(OpSize::i64Bit, OpSize::i64Bit, ValueNode, StackNode));
+      RecordF32NarrowCandidate(IREmit->ViewIR(), Node, Op64, ValueNode, StackNode);
     } else {
       if (VFOp64) {
         DeriveOp(Node, Op64, IREmit->_VFAdd(OpSize::i64Bit, OpSize::i64Bit, StackNode, ValueNode));
+        RecordF32NarrowCandidate(IREmit->ViewIR(), Node, Op64, StackNode, ValueNode);
       } else {
         DeriveOp(Node, Op64, IREmit->_F64FPREM(StackNode, ValueNode));
       }
@@ -987,7 +1404,25 @@ void X87StackOptimization::EmitFTWUpdate(uint8_t ValidMask, uint8_t InvalidMask,
       return IREmit->_Bfe(OpSize::i32Bit, 8, 8, Shifted);
     } else {
       Ref CurFTW = GetFTW();
-      if (std::popcount(EffValidMask) == 1 && (std::countr_zero(EffValidMask) == 0 || TopOffsetCache[std::countr_zero(EffValidMask)] != nullptr)) {
+      const bool SingleValidFast = std::popcount(EffValidMask) == 1 &&
+                                   (std::countr_zero(EffValidMask) == 0 || TopOffsetCache[std::countr_zero(EffValidMask)] != nullptr);
+      const bool SingleInvalidFast = std::popcount(EffInvalidMask) == 1 &&
+                                     (std::countr_zero(EffInvalidMask) == 0 || TopOffsetCache[std::countr_zero(EffInvalidMask)] != nullptr);
+
+      if (EffValidMask && EffInvalidMask && !(SingleValidFast && SingleInvalidFast)) {
+        // Pack DupValid in [15:0] and DupKeep (~EffInvalidMask duplicated) in [47:32] so one
+        // 64-bit shift by Top (in [0, 7]) computes both rotated masks in bits [15:8] and [47:40].
+        const uint64_t DupValid = static_cast<uint64_t>(EffValidMask) | (static_cast<uint64_t>(EffValidMask) << 8);
+        const uint64_t Keep8 = static_cast<uint64_t>(static_cast<uint8_t>(~EffInvalidMask));
+        const uint64_t DupKeep = Keep8 | (Keep8 << 8);
+        const uint64_t Packed = DupValid | (DupKeep << 32);
+        Ref Shifted = IREmit->_Lshl(OpSize::i64Bit, IREmit->_Constant(Packed), GetTopWithCache_Slow());
+        CurFTW = IREmit->_Orlshr(OpSize::i64Bit, CurFTW, Shifted, 8);
+        CurFTW = IREmit->_AndShift(OpSize::i64Bit, CurFTW, Shifted, ShiftType::LSR, 40);
+        return CurFTW;
+      }
+
+      if (SingleValidFast) {
         const uint8_t BitIdx = std::countr_zero(EffValidMask);
         Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetTopWithCache_Slow(BitIdx));
         CurFTW = IREmit->_Or(OpSize::i32Bit, CurFTW, RegMask);
@@ -999,8 +1434,7 @@ void X87StackOptimization::EmitFTWUpdate(uint8_t ValidMask, uint8_t InvalidMask,
         CurFTW = IREmit->_Orlshr(OpSize::i32Bit, CurFTW, Shifted, 8);
       }
 
-      if (std::popcount(EffInvalidMask) == 1 &&
-          (std::countr_zero(EffInvalidMask) == 0 || TopOffsetCache[std::countr_zero(EffInvalidMask)] != nullptr)) {
+      if (SingleInvalidFast) {
         const uint8_t BitIdx = std::countr_zero(EffInvalidMask);
         Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetTopWithCache_Slow(BitIdx));
         CurFTW = IREmit->_Andn(OpSize::i32Bit, CurFTW, RegMask);
@@ -1083,6 +1517,7 @@ void X87StackOptimization::FlushCachedRegs(bool WriteContext) {
       OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(i);
       IREmit->_StoreMem(RegClass::FPR, Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size,
                         MemOffsetType::SXTX, 1, true);
+      ContextValueCache[i] = TopValueCache[i];
       FlushValuesPending[i] = false;
     }
   }
@@ -2745,11 +3180,17 @@ void X87StackOptimization::Run(IREmitter* Emit) {
           IREmit->SetWriteCursorBefore(CodeNode);
           SynchronizeStackValues();
           FlushCachedRegs();
+          CleanupDeferredDeadF32Ops(CurrentIR);
           Reset();
-        } else if (IROp->Op == OP_GUESTOPCODE && HasPendingState()) {
-          auto* Op = IROp->CW<IROp_GuestOpcode>();
-          Op->PendingState = !Op->LeaveAtOnce;
-          HeaderOp->HasPendingState |= Op->PendingState;
+        } else {
+          if (InvalidatesStoreCvtCache(IROp)) {
+            ClearStoreCvtCache();
+          }
+          if (IROp->Op == OP_GUESTOPCODE && HasPendingState()) {
+            auto* Op = IROp->CW<IROp_GuestOpcode>();
+            Op->PendingState = !Op->LeaveAtOnce;
+            HeaderOp->HasPendingState |= Op->PendingState;
+          }
         }
         continue;
       }
@@ -2914,6 +3355,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         SlowPath = false;
         StackData.clear();
         InvalidateCachedRegs();
+        ClearStoreCvtCache();
         ContextKnownValid = 0;
         ContextKnownInvalid = 0xFF;
         break;
@@ -3038,24 +3480,32 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         MemOffsetType OffsetType = Op->OffsetType;
         uint8_t OffsetScale = Op->OffsetScale;
 
-        // Optimize memory copies (`fld dword [rax]; fst dword [rbx]` -> direct load/store)
-        // on both fast path and slow path whenever source and store sizes match.
         OpSize StoreSize = Op->StoreSize;
         LOGMAN_THROW_A_FMT(Op->StoreSize == OpSize::i32Bit || Op->StoreSize == OpSize::i64Bit || Op->StoreSize == OpSize::f80Bit,
                            "Invalid store size in x87 store stack mem");
+
+        Ref StackNode = SlowPath ? LoadStackValueAtOffset_Slow() : Value->StackDataNode;
+        if (TryStoreExactConstantMem(CurrentIR, Op, StackNode)) {
+          break;
+        }
+
+        // Optimize memory copies (`fld dword [rax]; fst dword [rbx]` -> direct load/store)
+        // on both fast path and slow path whenever source and store sizes match.
         const auto& SourceOpt = SlowPath ? TopSourceCache[0] : Value->Source;
         if (SourceOpt && SourceOpt->Size == StoreSize) {
           Ref SourceValue = SourceOpt->Node;
           if (Op->StoreSize == OpSize::f80Bit) {
-            Store80BitToMem(Op, SourceValue, AddrNode, Offset, Align, OffsetType, OffsetScale);
+            Store80BitToMem(CurrentIR, Op, SourceValue, AddrNode, Offset, Align, OffsetType, OffsetScale);
           } else {
             IREmit->_StoreMemFPR(StoreSize, SourceValue, AddrNode, Offset, Align, OffsetType, OffsetScale);
           }
           break;
         }
 
-        Ref StackNode = SlowPath ? LoadStackValueAtOffset_Slow() : Value->StackDataNode;
         if (ReducedPrecisionMode) {
+          if (TryNarrowF32Store(CurrentIR, BlockIROp, CodeNode, Op, StackNode)) {
+            break;
+          }
           StoreStackMem_Reduced_Helper(CurrentIR, Op, StackNode);
           break;
         }
@@ -3135,8 +3585,10 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         if (ReducedPrecisionMode) {
           ResultNode = IREmit->_VFNeg(OpSize::i64Bit, OpSize::i64Bit, Value);
         } else {
-          Ref HelperNode = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, IR::NamedVectorConstant::NAMED_VECTOR_F80_SIGN_MASK);
-          ResultNode = IREmit->_VXor(OpSize::i128Bit, Value, HelperNode);
+          if (!F80SignMaskCached) {
+            F80SignMaskCached = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, IR::NamedVectorConstant::NAMED_VECTOR_F80_SIGN_MASK);
+          }
+          ResultNode = IREmit->_VXor(OpSize::i128Bit, Value, F80SignMaskCached);
         }
         StoreStackValue(ResultNode);
         break;
@@ -3150,8 +3602,10 @@ void X87StackOptimization::Run(IREmitter* Emit) {
           ResultNode = IREmit->_VFAbs(OpSize::i64Bit, OpSize::i64Bit, Value);
         } else {
           // Intermediate insts
-          Ref HelperNode = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, IR::NamedVectorConstant::NAMED_VECTOR_F80_SIGN_MASK);
-          ResultNode = IREmit->_VAndn(OpSize::i128Bit, Value, HelperNode);
+          if (!F80SignMaskCached) {
+            F80SignMaskCached = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, IR::NamedVectorConstant::NAMED_VECTOR_F80_SIGN_MASK);
+          }
+          ResultNode = IREmit->_VAndn(OpSize::i128Bit, Value, F80SignMaskCached);
         }
         StoreStackValue(ResultNode);
         break;
@@ -3165,7 +3619,10 @@ void X87StackOptimization::Run(IREmitter* Emit) {
 
         Ref CmpNode {};
         if (ReducedPrecisionMode) {
-          CmpNode = IREmit->_FCmp(OpSize::i64Bit, StackValue1, StackValue2);
+          CmpNode = TryEmitNarrowF32Cmp(CurrentIR, StackValue1, StackValue2);
+          if (!CmpNode) {
+            CmpNode = IREmit->_FCmp(OpSize::i64Bit, StackValue1, StackValue2);
+          }
         } else {
           CmpNode = IREmit->_F80Cmp(StackValue1, StackValue2);
         }
@@ -3180,7 +3637,14 @@ void X87StackOptimization::Run(IREmitter* Emit) {
 
         Ref CmpNode {};
         if (ReducedPrecisionMode) {
-          CmpNode = IREmit->_FCmp(OpSize::i64Bit, StackNode, IREmit->_InlineConstant(0));
+          bool IsZero = false;
+          Ref Narrow = ExtractExactF32Source(CurrentIR, StackNode, IsZero);
+          if (Narrow && !IsZero) {
+            CmpNode = IREmit->_FCmp(OpSize::i32Bit, Narrow, IREmit->_InlineConstant(0));
+            DeferredDeadF32Ops.push_back({nullptr, StackNode, nullptr});
+          } else {
+            CmpNode = IREmit->_FCmp(OpSize::i64Bit, StackNode, IREmit->_InlineConstant(0));
+          }
         } else {
           Ref ZeroConst = IREmit->_LoadNamedVectorConstant(OpSize::i128Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
           CmpNode = IREmit->_F80Cmp(StackNode, ZeroConst);
@@ -3196,7 +3660,10 @@ void X87StackOptimization::Run(IREmitter* Emit) {
 
         Ref CmpNode {};
         if (ReducedPrecisionMode) {
-          CmpNode = IREmit->_FCmp(OpSize::i64Bit, StackNode, Value);
+          CmpNode = TryEmitNarrowF32Cmp(CurrentIR, StackNode, Value);
+          if (!CmpNode) {
+            CmpNode = IREmit->_FCmp(OpSize::i64Bit, StackNode, Value);
+          }
         } else {
           CmpNode = IREmit->_F80Cmp(StackNode, Value);
         }
@@ -3224,6 +3691,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
       case OP_STACKFORCESLOW: {
         MigrateToSlowPathIf(true);
         InvalidateCachedRegs();
+        ClearStoreCvtCache();
         ContextKnownValid = 0;
         ContextKnownInvalid = 0;
         break;
@@ -3354,6 +3822,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
     }
 
     FlushCachedRegs(!Plan.DeferContextFlush);
+    CleanupDeferredDeadF32Ops(CurrentIR);
   }
 }
 

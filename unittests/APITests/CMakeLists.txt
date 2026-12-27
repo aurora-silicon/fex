@@ -106,6 +106,7 @@ set(TESTS
   WritePriorityMutex
   X87CompareOpt
   X87F80FastHandlers
+  X87FpuStackOpt
   X87Math
   X87StackOptCrossBlock)
 
@@ -281,6 +282,7 @@ target_include_directories(Wow64ExceptionDispatch PRIVATE "${CMAKE_SOURCE_DIR}/S
 target_include_directories(WritePriorityMutex PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(X87CompareOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(X87F80FastHandlers PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(X87FpuStackOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(X87Math PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(X87StackOptCrossBlock PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
@@ -348,6 +350,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(VectorOpsConstCmpExtr PRIVATE vixl::vixl)
   target_link_libraries(X87CompareOpt PRIVATE vixl::vixl)
   target_link_libraries(X87F80FastHandlers PRIVATE vixl::vixl)
+  target_link_libraries(X87FpuStackOpt PRIVATE vixl::vixl)
   target_link_libraries(X87StackOptCrossBlock PRIVATE vixl::vixl)
 endif()
 if (ENABLE_VIXL_SIMULATOR)
@@ -413,6 +416,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(VectorOpsConstCmpExtr PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(X87CompareOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(X87F80FastHandlers PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(X87FpuStackOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(X87StackOptCrossBlock PRIVATE VIXL_SIMULATOR=1)
 endif()
 

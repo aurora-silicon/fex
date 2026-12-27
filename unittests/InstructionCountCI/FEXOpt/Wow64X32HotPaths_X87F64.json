@@ -21,7 +21,7 @@
   "Instructions": {
     "32-bit x87 f64 live stack fcom fnstsw preserves virtual stack": {
       "x86InstructionCount": 6,
-      "ExpectedInstructionCount": 31,
+      "ExpectedInstructionCount": 28,
       "x86Insts": [
         "fld dword [eax]",
         "fld dword [ecx]",
@@ -32,11 +32,9 @@
       ],
       "ExpectedArm64ASM": [
         "ldr s2, [x4]",
-        "fcvt d2, s2",
         "ldr s3, [x7]",
-        "fcvt d3, s3",
         "mrs x20, nzcv",
-        "fcmp d3, d2",
+        "fcmp s3, s2",
         "cset x21, vs",
         "cset x22, lt",
         "csinc w23, w21, wzr, ne",
@@ -51,8 +49,7 @@
         "ldrb w13, [x28, #1040]",
         "orr x12, x12, x13",
         "bfxil x4, x12, #0, #16",
-        "fadd d2, d2, d3",
-        "fcvt s2, d2",
+        "fadd s2, s2, s3",
         "str s2, [x5]",
         "strh w22, [x28, #1048]",
         "strb w21, [x28, #1050]",
@@ -66,7 +63,7 @@
     },
     "32-bit x87 f64 fld fcomp fnstsw test": {
       "x86InstructionCount": 6,
-      "ExpectedInstructionCount": 27,
+      "ExpectedInstructionCount": 25,
       "x86Insts": [
         "fld dword [eax]",
         "fld dword [ecx]",
@@ -77,10 +74,8 @@
       ],
       "ExpectedArm64ASM": [
         "ldr s2, [x4]",
-        "fcvt d2, s2",
         "ldr s3, [x7]",
-        "fcvt d3, s3",
-        "fcmp d3, d2",
+        "fcmp s3, s2",
         "cset x20, vs",
         "cset x21, lt",
         "csinc w22, w20, wzr, ne",
@@ -107,7 +102,7 @@
     },
     "32-bit x87 f64 fld ftst fnstsw fstp": {
       "x86InstructionCount": 5,
-      "ExpectedInstructionCount": 27,
+      "ExpectedInstructionCount": 26,
       "x86Insts": [
         "fld dword [eax]",
         "ftst",
@@ -117,8 +112,7 @@
       ],
       "ExpectedArm64ASM": [
         "ldr s2, [x4]",
-        "fcvt d2, s2",
-        "fcmp d2, #0.0",
+        "fcmp s2, #0.0",
         "cset x20, vs",
         "cset x21, lt",
         "csinc w22, w20, wzr, ne",
@@ -162,11 +156,11 @@
         "ldr s3, [x7]",
         "str s3, [x5]",
         "strb wzr, [x28, #1049]",
-        "ldrb w20, [x28, #1051]",
-        "ldrb w21, [x28, #1202]",
-        "mov w22, #0x3f3f",
-        "lsl w20, w22, w20",
-        "and w20, w21, w20, lsr #8",
+        "ldrb w20, [x28, #1202]",
+        "mov w21, #0x3f3f",
+        "ldrb w22, [x28, #1051]",
+        "lsl w21, w21, w22",
+        "and w20, w20, w21, lsr #8",
         "strb w20, [x28, #1202]"
       ]
     },
