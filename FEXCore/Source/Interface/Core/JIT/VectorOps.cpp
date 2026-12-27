@@ -269,6 +269,26 @@ DEF_OP(VEor3) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
   const auto Vector3 = GetVReg(Op->Vector3);
+
+  if (Vector1 == Vector2) {
+    if (HostSupportsSVE256 || Dst != Vector3) {
+      mov(Dst.Q(), Vector3.Q());
+    }
+    return;
+  }
+  if (Vector1 == Vector3) {
+    if (HostSupportsSVE256 || Dst != Vector2) {
+      mov(Dst.Q(), Vector2.Q());
+    }
+    return;
+  }
+  if (Vector2 == Vector3) {
+    if (HostSupportsSVE256 || Dst != Vector1) {
+      mov(Dst.Q(), Vector1.Q());
+    }
+    return;
+  }
+
   eor3(Dst, Vector1, Vector2, Vector3);
 }
 
@@ -281,6 +301,25 @@ DEF_OP(VBcax) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
   const auto Vector3 = GetVReg(Op->Vector3);
+
+  if (Vector2 == Vector3) {
+    // V1 ^ (V2 & ~V2) == V1.
+    if (HostSupportsSVE256 || Dst != Vector1) {
+      mov(Dst.Q(), Vector1.Q());
+    }
+    return;
+  }
+  if (Vector1 == Vector2) {
+    // V1 ^ (V1 & ~V3) == V1 & V3.
+    and_(Dst.Q(), Vector1.Q(), Vector3.Q());
+    return;
+  }
+  if (Vector1 == Vector3) {
+    // V3 ^ (V2 & ~V3) == V2 | V3.
+    orr(Dst.Q(), Vector2.Q(), Vector3.Q());
+    return;
+  }
+
   bcax(Dst, Vector1, Vector2, Vector3);
 }
 
@@ -324,7 +363,14 @@ DEF_OP(VBlendMask) {
 
 DEF_OP(VUABD) {
   const auto Op = IROp->C<IR::IROp_VUABD>();
-  uabd(ConvertSubRegSize8(IROp), GetVReg(Node).Q(), GetVReg(Op->Vector1).Q(), GetVReg(Op->Vector2).Q());
+  const auto Dst = GetVReg(Node);
+  const auto Vector1 = GetVReg(Op->Vector1);
+  const auto Vector2 = GetVReg(Op->Vector2);
+  if (Vector1 == Vector2) {
+    movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
+    return;
+  }
+  uabd(ConvertSubRegSize8(IROp), Dst.Q(), Vector1.Q(), Vector2.Q());
 }
 
 DEF_OP(VSQDMulH) {
@@ -2674,13 +2720,13 @@ DEF_OP(VBSL) {
         bit(Dst.Q(), VectorTrue.Q(), VectorMask.Q());
       }
     } else {
-      // Needs moves.
+      // Seed Dst from VectorFalse and use BIT so the freshly computed VectorMask stays off the tied-Rd rename path.
       if (OpSize == IR::OpSize::i64Bit) {
-        mov(Dst.D(), VectorMask.D());
-        bsl(Dst.D(), VectorTrue.D(), VectorFalse.D());
+        mov(Dst.D(), VectorFalse.D());
+        bit(Dst.D(), VectorTrue.D(), VectorMask.D());
       } else {
-        mov(Dst.Q(), VectorMask.Q());
-        bsl(Dst.Q(), VectorTrue.Q(), VectorFalse.Q());
+        mov(Dst.Q(), VectorFalse.Q());
+        bit(Dst.Q(), VectorTrue.Q(), VectorMask.Q());
       }
     }
   }
@@ -5233,6 +5279,15 @@ DEF_OP(VUABDL) {
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
 
+  if (Vector1 == Vector2) {
+    if (HostSupportsSVE256 && Is256Bit) {
+      dup_imm(ARMEmitter::SubRegSize::i64Bit, Dst.Z(), 0);
+    } else {
+      movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
+    }
+    return;
+  }
+
   if (HostSupportsSVE256 && Is256Bit) {
     // To mimic the behavior of AdvSIMD UABDL, we need to get the
     // absolute difference of the even elements (UADBLB), get the
@@ -5255,6 +5310,13 @@ DEF_OP(VUABAL) {
   const auto Acc = GetVReg(Op->Acc);
   const auto Vector1 = GetVReg(Op->Vector1);
   const auto Vector2 = GetVReg(Op->Vector2);
+
+  if (Vector1 == Vector2) {
+    if (HostSupportsSVE256 || Dst != Acc) {
+      mov(Dst.Q(), Acc.Q());
+    }
+    return;
+  }
 
   if (Dst == Acc) {
     uabal(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
