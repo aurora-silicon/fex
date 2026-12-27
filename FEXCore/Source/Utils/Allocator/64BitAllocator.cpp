@@ -90,6 +90,8 @@ private:
     ReservedVMARegion* SlabInfo;
     uint64_t FreeSpace {};
     uint64_t NumManagedPages {};
+    // Every page below this bound is occupied. There can also be used pages above it after fixed mappings or hole reuse.
+    uint64_t UsedPrefixPages {};
     uint64_t LastPageAllocation {};
     bool HadMunmap {};
 
@@ -128,6 +130,7 @@ private:
 
       // Set our reserved pages
       Region->UsedPages.MemSet(NumManagedPages);
+      Region->UsedPrefixPages = NumManagedPages;
       Region->LastPageAllocation = NumManagedPages;
       Region->NumManagedPages = NumManagedPages;
     }
@@ -333,7 +336,7 @@ again:
           // We need to do a backward scan first to fill any holes
           // Otherwise we will very quickly run out of VMA regions (65k maximum)
           const size_t BackwardStart = std::min<size_t>(LastAllocation, RegionNumberOfPages - 1);
-          auto SearchResult = Region->UsedPages.BackwardScanForRange<true>(BackwardStart, NumberOfPages, Region->NumManagedPages);
+          auto SearchResult = Region->UsedPages.BackwardScanForRange<true>(BackwardStart, NumberOfPages, Region->UsedPrefixPages);
 
           AllocatedPage = SearchResult.FoundElement;
 
@@ -346,7 +349,9 @@ again:
 
         // Forward Scan
         if (AllocatedPage == ~0ULL) {
-          auto SearchResult = Region->UsedPages.ForwardScanForRange<true>(LastAllocation, NumberOfPages, RegionNumberOfPages);
+          // A fixed replacement can move the cursor back into the occupied prefix.
+          const auto ForwardStart = std::max(LastAllocation, Region->UsedPrefixPages);
+          auto SearchResult = Region->UsedPages.ForwardScanForRange<true>(ForwardStart, NumberOfPages, RegionNumberOfPages);
           AllocatedPage = SearchResult.FoundElement;
         }
       }
@@ -472,6 +477,9 @@ again:
     // Change our last allocation region
     LiveRegion->LastPageAllocation = MappedBegin + NumberOfPages;
     LiveRegion->FreeSpace -= PagesSet * HostPageSize;
+    if (MappedBegin <= LiveRegion->UsedPrefixPages) {
+      LiveRegion->UsedPrefixPages = std::max(LiveRegion->UsedPrefixPages, LiveRegion->LastPageAllocation);
+    }
     LOGMAN_THROW_A_FMT(LiveRegion->FreeSpace <= LiveRegion->SlabInfo->RegionSize,
                        "Corrupt LiveRegion free space! 0x{:x} > 0x{:x}. After allocating 0x{:x} (0x{:x} overlapped)", LiveRegion->FreeSpace,
                        LiveRegion->SlabInfo->RegionSize, length, PagesSet);
@@ -540,6 +548,7 @@ int OSAllocator_64Bit::Munmap(void* addr, size_t length) {
       // Set the last allocated page to the minimum of last page allocation or this slab
       // This will let us more quickly fill holes
       Region->LastPageAllocation = std::min(Region->LastPageAllocation, Overlap->FirstPage);
+      Region->UsedPrefixPages = std::min(Region->UsedPrefixPages, Overlap->FirstPage);
       Region->HadMunmap = true;
     }
   }
