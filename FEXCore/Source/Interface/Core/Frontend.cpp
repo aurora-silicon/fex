@@ -5024,6 +5024,23 @@ bool Decoder::InstCanContinue() const {
   uint64_t TargetRIP = 0;
   const auto GPRSize = GetGPROpSize();
 
+  // A fixed zero displacement makes both paths fall through. Keep
+  // counted-unit boundaries and never look through a live displacement.
+  if (BlockInfo.Is64BitMode && Kind != UnitKind::Counted && CTX->Config.Multiblock && DecodeInst->Src[0].IsLiteral() &&
+      DecodeInst->Src[0].Literal() == 0) {
+    const auto Dispatch = DecodeInst->TableInfo->OpcodeDispatcher.OpDispatch;
+    if (Dispatch == &IR::OpDispatchBuilder::CondJUMPOp || Dispatch == &IR::OpDispatchBuilder::JUMPOp) {
+#ifdef ARCHITECTURE_arm64ec
+      // A jump to the next byte can still cross from x86 to native code.
+      const uint64_t NextRIP = DecodeInst->PC + DecodeInst->InstSize;
+      if (NextRIP < (1ULL << 47) && RtlIsEcCode(NextRIP)) {
+        return false;
+      }
+#endif
+      return true;
+    }
+  }
+
   if (DecodeInst->OP == 0xE8) { // Call - immediate target
     if (DecodeInst->Src[0].IsLiteralLiveSMC()) {
       return false;
@@ -5890,8 +5907,15 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
   BlockInfo.TotalInstructionCount = TotalInstructions;
 
+  // Both lists are ordered. Some entry points (e.g. deduplicated call
+  // returns) may have no decoded block, so advance past those as well.
+  auto Entry = BlockInfo.EntryPoints.begin();
+  const auto End = BlockInfo.EntryPoints.end();
   for (auto& Block : BlockInfo.Blocks) {
-    Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
+    while (Entry != End && *Entry < Block.Entry) {
+      ++Entry;
+    }
+    Block.IsEntryPoint = Entry != End && *Entry == Block.Entry;
   }
 
   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block

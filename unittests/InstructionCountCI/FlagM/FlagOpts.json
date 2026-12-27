@@ -472,7 +472,7 @@
     },
     "Narrow cmp reg 0x80 (unsigned jb)": {
       "x86InstructionCount": 4,
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 3,
       "x86Insts": [
         "cmp cl, 0x80",
         "jb .t",
@@ -480,9 +480,7 @@
         ".t: xor eax, eax"
       ],
       "ExpectedArm64ASM": [
-        "uxtb w20, w7",
-        "cmp w20, #0x80 (128)",
-        "b.lo #+0x4",
+        "tbz w7, #7, #+0x4",
         "negs w26, wzr",
         "mov w4, #0x0"
       ]

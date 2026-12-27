@@ -248,6 +248,9 @@ void OpDispatchBuilder::ADCOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
     Before = _AtomicFetchAdd(Size, ALUOp, DestMem);
   } else if (DestRAX) {
     Before = LoadGPRRegister(X86State::REG_RAX, OpSizeFromSrc(Op), 0, true);
+  } else if (Op->Dest.IsGPR() && Op->Src[SrcIndex].IsGPR() && Op->Dest.Data.GPR == Op->Src[SrcIndex].Data.GPR) {
+    // A second read of AH..BH would emit a distinct shift, hiding the self-add.
+    Before = Src;
   } else {
     Before = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
   }
@@ -965,7 +968,17 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
   StoreResultGPR(Op, SrcCond);
 }
 
+// A branch to the next instruction needs no flag or register flush.
+// FinishOp emits the edge if decoding still stopped at a block boundary.
+static bool IsFixedFallthrough(X86Tables::DecodedOp Op) {
+  return Op->Src[0].IsLiteral() && Op->Src[0].Literal() == 0;
+}
+
 void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+  if (Multiblock && Is64BitMode && IsFixedFallthrough(Op)) {
+    return;
+  }
+
   const Ref FloatPF = FloatComparePF;
 
   // Calculate flags early.
@@ -1179,6 +1192,10 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
+  if (Multiblock && Is64BitMode && IsFixedFallthrough(Op)) {
+    return;
+  }
+
   // Calculate flags early.
   CalculateDeferredFlags();
 
@@ -6803,7 +6820,10 @@ void OpDispatchBuilder::ALUOp(OpcodeArgs, FEXCore::IR::IROps ALUIROp, FEXCore::I
   } else if (IsConst && (Const & Mask) == Mask && !DestIsLockedMem(Op) && (ALUIROp == IR::IROps::OP_AND || ALUIROp == IR::IROps::OP_ANDWITHFLAGS)) {
     Result = Dest;
     ALUIROp = IR::IROps::OP_AND;
-  } else {
+  } else if ((ALUIROp != IR::OP_ADD && ALUIROp != IR::OP_SUB) || CurrentHeader->Blocks != WrapNode(GetCurrentBlock())) {
+    // CalculateFlags_ADD/SUB also produce the result. Skip the redundant
+    // arithmetic node in the entry block, including counted translations.
+    // Non-entry blocks feed LoopUnroll's raw body budget before DCE.
     DeriveOp(ALUOp, ALUIROp, _AndWithFlags(OpSize, Dest, Src));
     Result = ALUOp;
   }
