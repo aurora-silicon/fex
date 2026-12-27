@@ -56,8 +56,40 @@ void OpDispatchBuilder::FBSTPF64(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::FLDF64_Const(OpcodeArgs, uint64_t Num) {
-  Ref Data = (Num == 0) ? _LoadNamedVectorConstant(OpSize::i64Bit, NamedVectorConstant::NAMED_VECTOR_ZERO) :
-                          _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(Num));
+  Ref Data {};
+  if (Num == 0) {
+    Data = _LoadNamedVectorConstant(OpSize::i64Bit, NamedVectorConstant::NAMED_VECTOR_ZERO);
+  } else {
+    // Non-trivial transcendental constants (pi, log2(10), log2(e), log10(2), ln(2)) require a 4-instruction
+    // GPR literal build plus GPR-to-FPR move. Reuse an earlier identical vector materialization in the
+    // same block rather than rebuilding it on every push.
+    if (Num != 0x3FF0'0000'0000'0000ULL && CurrentCodeBlock != nullptr && CurrentWriteCursor != nullptr) {
+      const uintptr_t ListBegin = DualListData.ListBegin();
+      const uintptr_t DataBegin = DualListData.DataBegin();
+      uint32_t ScanCount = 0;
+      for (Ref Node = CurrentWriteCursor; Node != nullptr && ScanCount < 64; ++ScanCount) {
+        const auto* Header = Node->Op(DataBegin);
+        if (Header->Op == OP_BEGINBLOCK) {
+          break;
+        }
+        if (Header->Op == OP_VCASTFROMGPR && Header->Size == OpSize::i64Bit && Header->ElementSize == OpSize::i64Bit) {
+          const auto* CastOp = Header->C<IROp_VCastFromGPR>();
+          uint64_t ConstVal {};
+          if (IsValueConstant(CastOp->Src, &ConstVal) && ConstVal == Num) {
+            Data = Node;
+            break;
+          }
+        }
+        if (Node->Header.Previous.IsInvalid()) {
+          break;
+        }
+        Node = Node->Header.Previous.GetNode(ListBegin);
+      }
+    }
+    if (!Data) {
+      Data = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Constant(Num));
+    }
+  }
   _PushStack(Data, Data, OpSize::i64Bit);
   StoreX87FIP(Op);
 }
@@ -66,11 +98,19 @@ void OpDispatchBuilder::FILDF64(OpcodeArgs) {
   const auto ReadWidth = OpSizeFromSrc(Op);
 
   // Read from memory
-  Ref Data = LoadSourceGPR_WithOpSize(Op, Op->Src[0], ReadWidth, Op->Flags);
-  if (ReadWidth == OpSize::i16Bit) {
-    Data = _Sbfe(OpSize::i64Bit, IR::OpSizeAsBits(ReadWidth), 0, Data);
+  Ref ConvertedData {};
+  if (ReadWidth == OpSize::i64Bit) {
+    // Load the 64-bit integer directly into an FPR and convert with scalar AdvSIMD scvtf,
+    // avoiding a GPR load + GPR-to-FPR domain crossing.
+    Ref Data = LoadSourceFPR_WithOpSize(Op, Op->Src[0], OpSize::i64Bit, Op->Flags);
+    ConvertedData = _Vector_SToF(OpSize::i64Bit, OpSize::i64Bit, Data);
+  } else {
+    Ref Data = LoadSourceGPR_WithOpSize(Op, Op->Src[0], ReadWidth, Op->Flags);
+    if (ReadWidth == OpSize::i16Bit) {
+      Data = _Sbfe(OpSize::i64Bit, IR::OpSizeAsBits(ReadWidth), 0, Data);
+    }
+    ConvertedData = _Float_FromGPR_S(OpSize::i64Bit, ReadWidth == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, Data);
   }
-  auto ConvertedData = _Float_FromGPR_S(OpSize::i64Bit, ReadWidth == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, Data);
   _PushStack(ConvertedData, Invalid(), OpSize::iInvalid);
   StoreX87FIP(Op);
 }
@@ -83,13 +123,13 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
     data = _Vector_FToI(OpSize::i64Bit, OpSize::i64Bit, data, RoundMode::Host);
   }
 
-  if (Size == OpSize::i64Bit) {
-    // Keep the 64-bit integer conversion in scalar D-register form to avoid GPR transfer
+  if (Size == OpSize::i64Bit || Size == OpSize::i16Bit) {
+    // Keep 64-bit and 16-bit integer conversions in scalar D-register form to avoid GPR transfer
     // and unnecessary upper-lane conversion.
     data = _Vector_FToZS(OpSize::i64Bit, OpSize::i64Bit, data);
-    StoreResultFPR_WithOpSize(Op, Op->Dest, data, OpSize::i64Bit, OpSize::i8Bit);
+    StoreResultFPR_WithOpSize(Op, Op->Dest, data, Size, OpSize::i8Bit);
   } else {
-    data = _Float_ToGPR_ZS(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);
+    data = _Float_ToGPR_ZS(OpSize::i32Bit, OpSize::i64Bit, data);
     StoreResultGPR_WithOpSize(Op, Op->Dest, data, Size, OpSize::i8Bit,
                               CTX->IsVectorAtomicTSOEnabled() ? MemoryAccessType::DEFAULT : MemoryAccessType::NONTSO);
   }
@@ -360,47 +400,46 @@ void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpD
 }
 
 void OpDispatchBuilder::X87FXTRACTF64(OpcodeArgs) {
-  // Split node into SIG and EXP while handling the special zero case.
-  // i.e. if val == 0.0, then sig = 0.0, exp = -inf
-  // if val == -0.0, then sig = -0.0, exp = -inf
-  // if val is +/-Inf, then sig = val, exp = +inf
-  // if val is NaN, then sig = val, exp = val
-  // otherwise we just extract the 64-bit sig and exp as normal.
+  // Split node into SIG and EXP while handling the special cases entirely in the FP/SIMD domain
+  // (no GPR<->FP crossings and no NZCV save/restore):
+  //   val == +/-0.0  => sig = val,   exp = -Inf
+  //   val == +/-Inf  => sig = val,   exp = +Inf
+  //   val is NaN     => sig = val,   exp = val
+  //   finite nonzero => sig = (val & ~0x7ff0...) | 1.0, exp = double((|val| >> 52) - 1023)
   Ref Node = _ReadStackValue(0);
 
-  Ref Gpr = _VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Node, 0);
+  // fabs clears bit 63 purely bitwise without flushing subnormals or quieting SNaNs.
+  Ref Abs = _VFAbs(OpSize::i64Bit, OpSize::i64Bit, Node);
 
-  // Inf/NaN and zero cases: derive -Inf from +Inf via scalar fneg.
-  Ref InfBits = Constant(0x7ff0'0000'0000'0000ULL);
-  Ref ExpInfOnlyV = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, InfBits);
-  Ref ExpZV = _VFNeg(OpSize::i64Bit, OpSize::i64Bit, ExpInfOnlyV);
+  // Materialize 1.0 (0x3ff0_0000_0000_0000) directly via fmov d, #1.0 (fresh 1-use constant
+  // fuses in VCastFromGPR without touching any GPR), then derive +Inf/exponent mask
+  // (0x7ff0_0000_0000_0000 = (1.0 + 1.0) | 1.0) and -Inf in SIMD.
+  Ref One = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, _Constant(0x3ff0'0000'0000'0000ULL));
+  Ref Inf = _VOr(OpSize::i64Bit, _VAdd(OpSize::i64Bit, OpSize::i64Bit, One, One), One);
+  Ref NegInf = _VFNeg(OpSize::i64Bit, OpSize::i64Bit, Inf);
 
-  // non zero case
-  Ref BiasedExp = _Bfe(OpSize::i64Bit, 11, 52, Gpr);
-  Ref ExpNZ = Sub(OpSize::i64Bit, BiasedExp, Constant(1023));
-  Ref ExpNZV = _Float_FromGPR_S(OpSize::i64Bit, OpSize::i64Bit, ExpNZ);
+  // Extract biased exponent and subtract bias 1023 (0x3ff = One >> 52) in SIMD, then scalar scvtf.
+  Ref BiasedExp = _VUShrI(OpSize::i64Bit, OpSize::i64Bit, Abs, 52);
+  Ref Bias = _VUShrI(OpSize::i64Bit, OpSize::i64Bit, One, 52);
+  Ref ExpNZ = _Vector_SToF(OpSize::i64Bit, OpSize::i64Bit, _VSub(OpSize::i64Bit, OpSize::i64Bit, BiasedExp, Bias));
 
-  Ref SigNZ = _And(OpSize::i64Bit, Gpr, Constant(0x800f'ffff'ffff'ffffLL));
-  SigNZ = _Or(OpSize::i64Bit, SigNZ, Constant(0x3ff0'0000'0000'0000LL));
-  Ref SigNZV = _VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, SigNZ);
+  // Significand for finite non-zero inputs: preserve sign and mantissa, set exponent to 1023 (1.0).
+  Ref SigNZ = _VOr(OpSize::i64Bit, _VAndn(OpSize::i64Bit, Node, Inf), One);
 
-  SaveNZCV();
+  // Both Abs and Inf have sign bit 0, so signed 64-bit CMGT matches unsigned magnitude comparison:
+  //   Abs == 0        => IsZero
+  //   0 < Abs < Inf   => IsFiniteNZ
+  //   Abs > Inf       => IsNaN
+  //   Abs == Inf      => !IsZero && !IsFiniteNZ && !IsNaN (+/-Inf)
+  Ref IsZero = _VCMPEQZ(OpSize::i64Bit, OpSize::i64Bit, Abs);
+  Ref IsFinite = _VCMPGT(OpSize::i64Bit, OpSize::i64Bit, Inf, Abs);
+  Ref IsFiniteNZ = _VAndn(OpSize::i64Bit, IsFinite, IsZero);
+  Ref IsNaN = _VCMPGT(OpSize::i64Bit, OpSize::i64Bit, Abs, Inf);
 
-  // Classify via unsigned magnitude NoSign = Gpr[62:0] against InfBits (0x7ff0...):
-  //   NoSign >  InfBits => NaN:         Exp = Node,  Sig = Node
-  //   NoSign == InfBits => +/-Inf:      Exp = +Inf,  Sig = Node
-  //   0 < NoSign < Inf  => finite NZ:   Exp = ExpNZ, Sig = SigNZ
-  //   NoSign == 0       => +/-0.0:      Exp = -Inf,  Sig = Node
-  Ref NoSign = _Bfe(OpSize::i64Bit, 63, 0, Gpr);
-  _SubNZCV(OpSize::i64Bit, NoSign, InfBits);
-  Ref ExpInfV = _NZCVSelectV(OpSize::i64Bit, CondClass::UGT, Node, ExpInfOnlyV);
-  Ref ExpNZOrInf = _NZCVSelectV(OpSize::i64Bit, CondClass::UGE, ExpInfV, ExpNZV);
-
-  // If finite (ULT), compare NoSign against 0 (SGT iff finite non-zero, EQ iff zero);
-  // otherwise (Inf/NaN) force N=1,Z=0,V=0 so both SGT and EQ are false.
-  _CondSubNZCV(OpSize::i64Bit, NoSign, _InlineConstant(0), CondClass::ULT, 0x8 /* Nzcv */);
-  Ref Sig = _NZCVSelectV(OpSize::i64Bit, CondClass::SGT, SigNZV, Node);
-  Ref Exp = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, ExpZV, ExpNZOrInf);
+  Ref Sig = _VBSL(OpSize::i64Bit, IsFiniteNZ, SigNZ, Node);
+  Ref ExpInfOrNaN = _VBSL(OpSize::i64Bit, IsNaN, Node, Inf);
+  Ref ExpNZOrInf = _VBSL(OpSize::i64Bit, IsFiniteNZ, ExpNZ, ExpInfOrNaN);
+  Ref Exp = _VBSL(OpSize::i64Bit, IsZero, NegInf, ExpNZOrInf);
 
   _PopStackDestroy();
   _PushStack(Exp, Invalid(), OpSize::iInvalid);

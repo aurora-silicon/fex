@@ -1142,18 +1142,34 @@ TEST_CASE("X87 FILD and X87F64 FXTRACT emit tightened ARM64 sequences", "[X87F80
     DisasmCompileEnv Env(true);
     // fld qword [rdi]; fxtract; fstp qword [rsi]; fstp qword [rdx]; ret
     const auto Lines = Env.CompileBytes({0xDD, 0x07, 0xD9, 0xF4, 0xDD, 0x1E, 0xDD, 0x1A, 0xC3});
-    size_t FcselCount = 0;
-    size_t CcmpCount = 0;
+    size_t BslFamilyCount = 0;
+    size_t SimdScvtfCount = 0;
+    size_t GprScvtfCount = 0;
+    size_t GprExtractCount = 0;
+    size_t MrsMsrCount = 0;
     for (const auto& Line : Lines) {
-      if (Line.find("fcsel ") != fextl::string::npos) {
-        ++FcselCount;
+      if (Line.find("bsl ") != fextl::string::npos || Line.find("bit ") != fextl::string::npos || Line.find("bif ") != fextl::string::npos) {
+        ++BslFamilyCount;
       }
-      if (Line.find("ccmp ") != fextl::string::npos) {
-        ++CcmpCount;
+      if (Line.find("scvtf d") != fextl::string::npos) {
+        if (Line.find(", x") != fextl::string::npos) {
+          ++GprScvtfCount;
+        } else {
+          ++SimdScvtfCount;
+        }
+      }
+      if (Line.find(".d[0]") != fextl::string::npos || Line.find(".D[0]") != fextl::string::npos) {
+        ++GprExtractCount;
+      }
+      if (Line.find("mrs ") != fextl::string::npos || Line.find("msr ") != fextl::string::npos) {
+        ++MrsMsrCount;
       }
     }
-    CHECK(CcmpCount >= 1);
-    CHECK(FcselCount == 4);
+    CHECK(MrsMsrCount == 0);
+    CHECK(GprExtractCount == 0);
+    CHECK(GprScvtfCount == 0);
+    CHECK(SimdScvtfCount == 1);
+    CHECK(BslFamilyCount == 4);
   }
 }
 #endif

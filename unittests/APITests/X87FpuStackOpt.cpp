@@ -580,29 +580,38 @@ TEST_CASE("X87FpuStackOpt: fcmovcc st0, st0 is eliminated", "[X87FpuStackOpt][Co
 }
 
 TEST_CASE("X87FpuStackOpt: FSW reconstruction paths, F80 split-store offset, scalar FISTF64, and fxch cache", "[X87FpuStackOpt][Codegen]") {
-  // 1a) Post-fninit fnstsw (all C0..C3 known zero) folds IE | (Top << 11) into a single shifted orr with mul == 0.
+  // 1a) Post-fninit fnstsw knows TOP (from OP_INITSTACK) and C0..C3 == 0:
+  //     - When IE is also known zero (fninit; fnstsw, and Reduced fninit; fld dword; fnstsw),
+  //       FSW folds to an immediate constant with zero IE/TOP loads and zero lsl #11.
+  //     - In 80-bit mode, fld dword [rdi] can raise IE on SNaN, so IE is loaded and ORed
+  //       with constant (7 << 11) = 0x3800 with zero TOP load and zero lsl #11.
   for (bool Reduced : {true, false}) {
     X87DisasmEnv Env(Reduced);
     for (const fextl::vector<uint8_t>& Seq : {
-           fextl::vector<uint8_t> {0xDB, 0xE3, 0xDF, 0xE0, 0xC3},             // fninit; fnstsw ax; ret
-           fextl::vector<uint8_t> {0xDB, 0xE3, 0xDD, 0x3F, 0xC3},             // fninit; fnstsw [rdi]; ret
-           fextl::vector<uint8_t> {0xDB, 0xE3, 0xD9, 0x07, 0xDF, 0xE0, 0xC3}, // fninit; fld dword [rdi]; fnstsw ax; ret
+           fextl::vector<uint8_t> {0xDB, 0xE3, 0xDF, 0xE0, 0xC3}, // fninit; fnstsw ax; ret
+           fextl::vector<uint8_t> {0xDB, 0xE3, 0xDD, 0x3F, 0xC3}, // fninit; fnstsw [rdi]; ret
          }) {
       const auto Lines = Env.Compile(Seq);
       CHECK(CountSubstr(Lines, "mul ") == 0);
-      size_t OrrLsl11Count = 0;
-      size_t StandaloneLsl11Count = 0;
-      for (const auto& Line : Lines) {
-        const std::string_view SV(Line);
-        if (SV.find("orr ") != std::string_view::npos && SV.find("lsl #11") != std::string_view::npos) {
-          ++OrrLsl11Count;
-        }
-        if (SV.find("lsl ") != std::string_view::npos && SV.find("#11") != std::string_view::npos && SV.find("orr ") == std::string_view::npos) {
-          ++StandaloneLsl11Count;
-        }
+      CHECK(CountSubstr(Lines, "ldrb ") == 0);
+      CHECK(CountSubstr(Lines, "lsl #11") == 0);
+    }
+
+    const auto LinesFldSw = Env.Compile({0xDB, 0xE3, 0xD9, 0x07, 0xDF, 0xE0, 0xDD, 0xD8, 0xC3}); // fninit; fld dword [rdi]; fnstsw ax; fstp st0; ret
+    CHECK(CountSubstr(LinesFldSw, "mul ") == 0);
+    CHECK(CountSubstr(LinesFldSw, "lsl #11") == 0);
+    CHECK(CountSubstr(LinesFldSw, "#1051]") == 0);
+    size_t LoadIECount = 0;
+    for (const auto& Line : LinesFldSw) {
+      if (std::string_view(Line).find("ldrb ") != std::string_view::npos && std::string_view(Line).find("#1040]") != std::string_view::npos) {
+        ++LoadIECount;
       }
-      CHECK(OrrLsl11Count == 1);
-      CHECK(StandaloneLsl11Count == 0);
+    }
+    if (Reduced) {
+      CHECK(LoadIECount == 0);
+    } else {
+      CHECK(LoadIECount == 1);
+      CHECK(CountSubstr(LinesFldSw, "#0x3800") == 1);
     }
   }
 
@@ -1652,6 +1661,325 @@ TEST_CASE("X87FpuStackOpt: LICM leaves both FXCH slot write-throughs in the loop
 }
 #endif
 
+#ifdef VIXL_DISASSEMBLER
+TEST_CASE("X87FpuStackOpt: Round-2 codegen (FXTRACT, FILD64, FIST16, const reuse, FCMOVU, FLDCW brackets, known-zero IE)", "[X87FpuStackOpt"
+                                                                                                                           "][Codegen]["
+                                                                                                                           "Round2]") {
+  // 1) X87FXTRACTF64 stays purely in AdvSIMD/FP registers (0 NZCV saves, 0 GPR<->FP moves, 1 scalar scvtf d, d).
+  {
+    X87DisasmEnv Env(true);
+    const auto Lines = Env.Compile({0xDD, 0x07, 0xD9, 0xF4, 0xDD, 0x1E, 0xDD, 0x1A, 0xC3});
+    CHECK(CountSubstr(Lines, "mrs ") == 0);
+    CHECK(CountSubstr(Lines, "msr ") == 0);
+    CHECK(CountSubstr(Lines, "fcsel ") == 0);
+    CHECK(CountSubstr(Lines, "ccmp ") == 0);
+    CHECK(CountSubstr(Lines, ".d[0]") == 0);
+    CHECK(CountSubstr(Lines, "scvtf d") == 1);
+    size_t GprScvtf = 0;
+    size_t BslFamily = 0;
+    for (const auto& Line : Lines) {
+      const std::string_view SV(Line);
+      if (SV.find("scvtf d") != std::string_view::npos && SV.find(", x") != std::string_view::npos) {
+        ++GprScvtf;
+      }
+      if (SV.find("bsl ") != std::string_view::npos || SV.find("bit ") != std::string_view::npos || SV.find("bif ") != std::string_view::npos) {
+        ++BslFamily;
+      }
+    }
+    CHECK(GprScvtf == 0);
+    CHECK(BslFamily == 4);
+  }
+
+  // 2) FILDF64 (64-bit) and FISTF64 (16-bit) stay in FP registers without GPR crossings.
+  {
+    X87DisasmEnv Env(true);
+    // fild qword [rdi]; fstp qword [rsi]; ret
+    const auto FildLines = Env.Compile({0xDF, 0x2F, 0xDD, 0x1E, 0xC3});
+    CHECK(CountSubstr(FildLines, "ldr d") == 1);
+    CHECK(CountSubstr(FildLines, "scvtf d") == 1);
+    for (const auto& Line : FildLines) {
+      if (std::string_view(Line).find("scvtf d") != std::string_view::npos) {
+        CHECK(std::string_view(Line).find(", x") == std::string_view::npos);
+      }
+    }
+
+    // fld qword [rdi]; fistp word [rsi]; ret
+    const auto FistpLines = Env.Compile({0xDD, 0x07, 0xDF, 0x1E, 0xC3});
+    CHECK(CountSubstr(FistpLines, "fcvtzs d") == 1);
+    CHECK(CountSubstr(FistpLines, "str h") == 1);
+    CHECK(CountSubstr(FistpLines, "fcvtzs x") == 0);
+    CHECK(CountSubstr(FistpLines, "fcvtzs w") == 0);
+    CHECK(CountSubstr(FistpLines, "strh ") == 0);
+
+    // fld qword [rdi]; fisttp word [rsi]; ret
+    const auto FisttpLines = Env.Compile({0xDD, 0x07, 0xDF, 0x0E, 0xC3});
+    CHECK(CountSubstr(FisttpLines, "fcvtzs d") == 1);
+    CHECK(CountSubstr(FisttpLines, "str h") == 1);
+    CHECK(CountSubstr(FisttpLines, "frinti ") == 0);
+  }
+
+  // 3) FLDF64_Const reuses identical transcendental constants within a block.
+  {
+    X87DisasmEnv Env(true);
+    // fldpi; fldpi; faddp st1, st0; fstp qword [rdi]; ret
+    const auto SameConstLines = Env.Compile({0xD9, 0xEB, 0xD9, 0xEB, 0xDE, 0xC1, 0xDD, 0x1F, 0xC3});
+    // fldpi; fldln2; faddp st1, st0; fstp qword [rdi]; ret
+    const auto DiffConstLines = Env.Compile({0xD9, 0xEB, 0xD9, 0xED, 0xDE, 0xC1, 0xDD, 0x1F, 0xC3});
+    CHECK(CountSubstr(SameConstLines, "fmov d") == 1);
+    CHECK(CountSubstr(DiffConstLines, "fmov d") == 2);
+  }
+
+  // 4) X87FCMOV (fcmovu/fcmovnu) after fucomi eliminates PF reads & parity trees;
+  //    in F64 known-valid mode it lowers to 2 pure-FP fcsels.
+  {
+    X87DisasmEnv EnvF64(true);
+    // fld qword [rdi]; fld qword [rsi]; fucomi st0, st1; fcmovu st0, st1; fstp qword [rdx]; fstp st0; ret
+    const auto LinesU = EnvF64.Compile({0xDD, 0x07, 0xDD, 0x06, 0xDB, 0xE9, 0xDA, 0xD9, 0xDD, 0x1A, 0xDD, 0xD8, 0xC3});
+    CHECK(CountSubstr(LinesU, "fcsel ") == 2);
+    CHECK(CountSubstr(LinesU, "dup ") == 0);
+    CHECK(CountSubstr(LinesU, "bsl ") == 0);
+    CHECK(CountSubstr(LinesU, "#1032]") == 0);
+
+    // Same with fcmovnu st0, st1.
+    const auto LinesNU = EnvF64.Compile({0xDD, 0x07, 0xDD, 0x06, 0xDB, 0xE9, 0xDB, 0xD9, 0xDD, 0x1A, 0xDD, 0xD8, 0xC3});
+    CHECK(CountSubstr(LinesNU, "fcsel ") == 2);
+    CHECK(CountSubstr(LinesNU, "dup ") == 0);
+    CHECK(CountSubstr(LinesNU, "#1032]") == 0);
+
+    // Unknown-entry F64: fucomi st0, st1; fcmovu st0, st1; ret -> no PF read.
+    const auto LinesUnknown = EnvF64.Compile({0xDB, 0xE9, 0xDA, 0xD9, 0xC3});
+    CHECK(CountSubstr(LinesUnknown, "#1032]") == 0);
+    CHECK(CountSubstr(LinesUnknown, "csel ") + CountSubstr(LinesUnknown, "csetm ") >= 2);
+  }
+  {
+    X87DisasmEnv EnvF80(false);
+    // 80-bit: fld qword [rdi]; fld qword [rsi]; fucomi st0, st1; fcmovu st0, st1; fstp qword [rdx]; fstp st0; ret
+    const auto Lines80 = EnvF80.Compile({0xDD, 0x07, 0xDD, 0x06, 0xDB, 0xE9, 0xDA, 0xD9, 0xDD, 0x1A, 0xDD, 0xD8, 0xC3});
+    CHECK(CountSubstr(Lines80, "#1032]") == 0);
+    CHECK(CountSubstr(Lines80, "csel ") + CountSubstr(Lines80, "csetm ") >= 2);
+  }
+
+  // 5) FLDCW/FSTCW forwarding, caching, and FISTP/FRNDINT rounding-mode bracket elimination.
+  {
+    X87DisasmEnv Env(true);
+
+    // 5a) GCC ftol bracket (or ah, 0x0c; fistp dword [rsp-8]): 0 mrs/msr fpcr, 0 frinti/frintz, 0 tbz.
+    const auto FtolAh = Env.Compile({
+      0xD9, 0x7C, 0x24, 0xFC,       // fnstcw [rsp-4]
+      0x0F, 0xB7, 0x44, 0x24, 0xFC, // movzx eax, word [rsp-4]
+      0x80, 0xCC, 0x0C,             // or ah, 0x0c
+      0x66, 0x89, 0x44, 0x24, 0xFE, // mov [rsp-2], ax
+      0xD9, 0x6C, 0x24, 0xFE,       // fldcw [rsp-2]
+      0xDD, 0x07,                   // fld qword [rdi]
+      0xDB, 0x5C, 0x24, 0xF8,       // fistp dword [rsp-8]
+      0xD9, 0x6C, 0x24, 0xFC,       // fldcw [rsp-4]
+      0xC3,                         // ret
+    });
+    CHECK(CountSubstr(FtolAh, "fpcr") == 0);
+    CHECK(CountSubstr(FtolAh, "frint") == 0);
+    CHECK(CountSubstr(FtolAh, "tbz ") == 0);
+    CHECK(CountSubstr(FtolAh, "fcvtzs ") == 1);
+
+    // 5a2) Arbitrary-pointer fistp dword [rsi] may alias [rsp-4], so restoring fldcw [rsp-4] keeps
+    //      its FPCR write, while known-RTZ opening fldcw [rsp-2] still eliminates Change1 + frint/tbz.
+    const auto FtolAliasPtr = Env.Compile({
+      0xD9, 0x7C, 0x24, 0xFC,       // fnstcw [rsp-4]
+      0x0F, 0xB7, 0x44, 0x24, 0xFC, // movzx eax, word [rsp-4]
+      0x80, 0xCC, 0x0C,             // or ah, 0x0c
+      0x66, 0x89, 0x44, 0x24, 0xFE, // mov [rsp-2], ax
+      0xD9, 0x6C, 0x24, 0xFE,       // fldcw [rsp-2]
+      0xDD, 0x07,                   // fld qword [rdi]
+      0xDB, 0x1E,                   // fistp dword [rsi]
+      0xD9, 0x6C, 0x24, 0xFC,       // fldcw [rsp-4]
+      0xC3,                         // ret
+    });
+    CHECK(CountSubstr(FtolAliasPtr, "msr fpcr") == 1);
+    CHECK(CountSubstr(FtolAliasPtr, "frint") == 0);
+    CHECK(CountSubstr(FtolAliasPtr, "tbz ") == 0);
+    CHECK(CountSubstr(FtolAliasPtr, "fcvtzs ") == 1);
+
+    // 5b) 32-bit `or eax, 0x0c00` + fistp word [rsp-8]: 0 fpcr, 0 frint, scalar fcvtzs d + str h.
+    const auto Ftol16 = Env.Compile({
+      0xD9, 0x7C, 0x24, 0xFC,       // fnstcw [rsp-4]
+      0x0F, 0xB7, 0x44, 0x24, 0xFC, // movzx eax, word [rsp-4]
+      0x0D, 0x00, 0x0C, 0x00, 0x00, // or eax, 0x0c00
+      0x66, 0x89, 0x44, 0x24, 0xFE, // mov [rsp-2], ax
+      0xD9, 0x6C, 0x24, 0xFE,       // fldcw [rsp-2]
+      0xDD, 0x07,                   // fld qword [rdi]
+      0xDF, 0x5C, 0x24, 0xF8,       // fistp word [rsp-8]
+      0xD9, 0x6C, 0x24, 0xFC,       // fldcw [rsp-4]
+      0xC3,                         // ret
+    });
+    CHECK(CountSubstr(Ftol16, "fpcr") == 0);
+    CHECK(CountSubstr(Ftol16, "frint") == 0);
+    CHECK(CountSubstr(Ftol16, "fcvtzs d") == 1);
+    CHECK(CountSubstr(Ftol16, "str h") + CountSubstr(Ftol16, "stur h") == 1);
+
+    // 5c) floor/ceil/nearbyint/trunc via FRNDINT brackets emit single frintm/p/n/z with 0 fpcr & 0 tbz.
+    auto CompileFrndintBracket = [&](const fextl::vector<uint8_t>& ModifyAh) {
+      fextl::vector<uint8_t> Code = {
+        0xD9, 0x7C, 0x24, 0xFC,       // fnstcw [rsp-4]
+        0x0F, 0xB7, 0x44, 0x24, 0xFC, // movzx eax, word [rsp-4]
+      };
+      Code.insert(Code.end(), ModifyAh.begin(), ModifyAh.end());
+      const fextl::vector<uint8_t> Tail = {
+        0x66, 0x89, 0x44, 0x24, 0xFE, // mov [rsp-2], ax
+        0xD9, 0x6C, 0x24, 0xFE,       // fldcw [rsp-2]
+        0xDD, 0x07,                   // fld qword [rdi]
+        0xD9, 0xFC,                   // frndint
+        0xDD, 0x5C, 0x24, 0xF0,       // fstp qword [rsp-16]
+        0xD9, 0x6C, 0x24, 0xFC,       // fldcw [rsp-4]
+        0xC3,                         // ret
+      };
+      Code.insert(Code.end(), Tail.begin(), Tail.end());
+      return Env.Compile(Code);
+    };
+    const auto FloorLines = CompileFrndintBracket({0x80, 0xE4, 0xF3, 0x80, 0xCC, 0x04}); // and ah, 0xf3; or ah, 0x04 (RDN)
+    CHECK(CountSubstr(FloorLines, "fpcr") == 0);
+    CHECK(CountSubstr(FloorLines, "tbz ") == 0);
+    CHECK(CountSubstr(FloorLines, "frintm ") == 1);
+
+    const auto CeilLines = CompileFrndintBracket({0x80, 0xE4, 0xF3, 0x80, 0xCC, 0x08}); // and ah, 0xf3; or ah, 0x08 (RUP)
+    CHECK(CountSubstr(CeilLines, "fpcr") == 0);
+    CHECK(CountSubstr(CeilLines, "tbz ") == 0);
+    CHECK(CountSubstr(CeilLines, "frintp ") == 1);
+
+    const auto NearLines = CompileFrndintBracket({0x80, 0xE4, 0xF3}); // and ah, 0xf3 (RNE)
+    CHECK(CountSubstr(NearLines, "fpcr") == 0);
+    CHECK(CountSubstr(NearLines, "tbz ") == 0);
+    CHECK(CountSubstr(NearLines, "frintn ") == 1);
+
+    const auto TruncLines = CompileFrndintBracket({0x80, 0xCC, 0x0C}); // or ah, 0x0c (RTZ)
+    CHECK(CountSubstr(TruncLines, "fpcr") == 0);
+    CHECK(CountSubstr(TruncLines, "tbz ") == 0);
+    CHECK(CountSubstr(TruncLines, "frintz ") == 1);
+
+    // 5d) Back-to-back brackets in one block: 0 fpcr writes across both.
+    const auto DoubleBracket = Env.Compile({
+      0xD9, 0x7C, 0x24, 0xFC,       // fnstcw [rsp-4]
+      0x0F, 0xB7, 0x44, 0x24, 0xFC, // movzx eax, word [rsp-4]
+      0x80, 0xCC, 0x0C,             // or ah, 0x0c
+      0x66, 0x89, 0x44, 0x24, 0xFE, // mov [rsp-2], ax
+      0xD9, 0x6C, 0x24, 0xFE,       // fldcw [rsp-2]
+      0xDD, 0x07,                   // fld qword [rdi]
+      0xDB, 0x5C, 0x24, 0xF8,       // fistp dword [rsp-8]
+      0xD9, 0x6C, 0x24, 0xFC,       // fldcw [rsp-4]
+      0xD9, 0x6C, 0x24, 0xFE,       // fldcw [rsp-2]
+      0xDD, 0x06,                   // fld qword [rsi]
+      0xDB, 0x5C, 0x24, 0xF4,       // fistp dword [rsp-12]
+      0xD9, 0x6C, 0x24, 0xFC,       // fldcw [rsp-4]
+      0xC3,                         // ret
+    });
+    CHECK(CountSubstr(DoubleBracket, "fpcr") == 0);
+    CHECK(CountSubstr(DoubleBracket, "frint") == 0);
+
+    // 5e) Dynamic-RC restoring bracket avoids both FPCR writes (uses Float_F64ToIWithMode).
+    const auto DynBracket = Env.Compile({
+      0xD9,
+      0x7C,
+      0x24,
+      0xFC, // fnstcw [rsp-4]
+      0xD9,
+      0x2E, // fldcw [rsi]
+      0xDD,
+      0x07, // fld qword [rdi]
+      0xDB,
+      0x5C,
+      0x24,
+      0xF8, // fistp dword [rsp-8]
+      0xD9,
+      0x6C,
+      0x24,
+      0xFC, // fldcw [rsp-4]
+      0xC3, // ret
+    });
+    CHECK(CountSubstr(DynBracket, "fpcr") == 0);
+
+    // 5f) 3-FLDCW non-restoring chain: final fldcw(RZ) after fninit(RN) -> RZ -> RD MUST still update FPCR,
+    //     while both intermediate brackets specialize (0 tbz, direct fcvtzs for RZ, frintm for RD).
+    //     Adding an fadd right after fninit keeps fninit's RN live so both fninit and final fldcw(RZ) emit msr fpcr.
+    const auto ThreeFldcw = Env.Compile({
+      0xDB, 0xE3,                               // fninit (RN)
+      0xDD, 0x07,                               // fld qword [rdi]
+      0xDC, 0x06,                               // fadd qword [rsi] (consumes RN -> fninit msr fpcr stays)
+      0xDD, 0x5C, 0x24, 0xE8,                   // fstp qword [rsp-24]
+      0x66, 0xC7, 0x44, 0x24, 0xFC, 0x7F, 0x0F, // mov word [rsp-4], 0x0f7f (RZ)
+      0xD9, 0x6C, 0x24, 0xFC,                   // fldcw [rsp-4]
+      0xDD, 0x07,                               // fld qword [rdi]
+      0xDB, 0x5C, 0x24, 0xF4,                   // fistp dword [rsp-12]
+      0x66, 0xC7, 0x44, 0x24, 0xFA, 0x7F, 0x07, // mov word [rsp-6], 0x077f (RD)
+      0xD9, 0x6C, 0x24, 0xFA,                   // fldcw [rsp-6]
+      0xDD, 0x07,                               // fld qword [rdi]
+      0xDB, 0x5C, 0x24, 0xF0,                   // fistp dword [rsp-16]
+      0xD9, 0x6C, 0x24, 0xFC,                   // fldcw [rsp-4] (RZ != fninit RN -> must emit msr fpcr!)
+      0xC3,                                     // ret
+    });
+    CHECK(CountSubstr(ThreeFldcw, "msr fpcr") == 2); // fninit(RN) + final fldcw(RZ)
+    CHECK(CountSubstr(ThreeFldcw, "tbz ") == 0);
+    CHECK(CountSubstr(ThreeFldcw, "frintm ") == 1);
+    CHECK(CountSubstr(ThreeFldcw, "frintz ") == 0);
+
+    // 5g) GetCachedFCW elides CPUState::FCW reload on fldcw; fnstcw and fninit; fnstcw.
+    const auto FldStcw = Env.Compile({0xD9, 0x2F, 0xD9, 0x3E, 0xC3}); // fldcw [rdi]; fnstcw [rsi]; ret
+    CHECK(CountSubstr(FldStcw, "#1200]") == 1);                       // only strh [x28, #1200], no ldrh
+
+    // 5h) Redundant fldcw with matching known RC after fninit + fadd skips second msr fpcr.
+    const auto RedundantRM = Env.Compile({
+      0xDB, 0xE3,                               // fninit (RC=0)
+      0xDD, 0x07,                               // fld qword [rdi]
+      0xDC, 0x06,                               // fadd qword [rsi] (consumes host rounding -> fninit msr fpcr stays)
+      0xDD, 0x1A,                               // fstp qword [rdx]
+      0x66, 0xC7, 0x44, 0x24, 0xFE, 0x7F, 0x03, // mov word [rsp-2], 0x037f (RC=0)
+      0xD9, 0x6C, 0x24, 0xFE,                   // fldcw [rsp-2] (matches active RC=0 -> skipped)
+      0xC3,                                     // ret
+    });
+    CHECK(CountSubstr(RedundantRM, "msr fpcr") == 1);
+  }
+
+  // 6) Known-zero IE elision on FNCLEX, FCOMI/FTST, and ReconstructFSW.
+  {
+    X87DisasmEnv EnvF64(true);
+    // fninit; fnclex; ret -> fnclex skipped (only 1 store to #1040).
+    const auto InitClex = EnvF64.Compile({0xDB, 0xE3, 0xDB, 0xE2, 0xC3});
+    CHECK(CountSubstr(InitClex, "#1040]") == 1);
+
+    // fnclex; fld qword [rdi]; fld qword [rsi]; fcompp; fnstsw ax; ret -> 0 loads from #1040.
+    const auto ClexFcomSw = EnvF64.Compile({0xDB, 0xE2, 0xDD, 0x07, 0xDD, 0x06, 0xDE, 0xD9, 0xDF, 0xE0, 0xC3});
+    size_t LoadIEClex = 0;
+    for (const auto& Line : ClexFcomSw) {
+      if (std::string_view(Line).find("ldrb ") != std::string_view::npos && std::string_view(Line).find("#1040]") != std::string_view::npos) {
+        ++LoadIEClex;
+      }
+    }
+    CHECK(LoadIEClex == 0);
+    CHECK(CountSubstr(ClexFcomSw, "#1040]") == 1); // only fnclex's strb wzr
+  }
+  {
+    X87DisasmEnv EnvF80(false);
+    // 80-bit: fnclex; fld tword [rdi]; ftst; ret -> ftst stores IE directly (0 ldrb #1040).
+    const auto ClexTwordFtst = EnvF80.Compile({0xDB, 0xE2, 0xDB, 0x2F, 0xD9, 0xE4, 0xC3});
+    size_t LoadIE = 0;
+    for (const auto& Line : ClexTwordFtst) {
+      if (std::string_view(Line).find("ldrb ") != std::string_view::npos && std::string_view(Line).find("#1040]") != std::string_view::npos) {
+        ++LoadIE;
+      }
+    }
+    CHECK(LoadIE == 0);
+
+    // 80-bit soundness: fnclex; fld dword [rdi]; ftst; ret -> fld dword can raise IE on SNaN,
+    // so ftst MUST still load #1040 to preserve sticky IE.
+    const auto ClexDwordFtst = EnvF80.Compile({0xDB, 0xE2, 0xD9, 0x07, 0xD9, 0xE4, 0xC3});
+    size_t LoadIEDword = 0;
+    for (const auto& Line : ClexDwordFtst) {
+      if (std::string_view(Line).find("ldrb ") != std::string_view::npos && std::string_view(Line).find("#1040]") != std::string_view::npos) {
+        ++LoadIEDword;
+      }
+    }
+    CHECK(LoadIEDword == 1);
+  }
+}
+#endif
+
 #if defined(VIXL_SIMULATOR) || defined(_M_ARM_64)
 TEST_CASE("X87FpuStackOpt: LICM preserves live slots, flags and saved x87 state across TOP wrap", "[x87-licm]") {
   for (bool Reduced : {true, false}) {
@@ -1701,6 +2029,508 @@ TEST_CASE("X87FpuStackOpt: LICM preserves live slots, flags and saved x87 state 
       CAPTURE(Reduced, i);
       CHECK(Optimized[i] == Reference[i]);
     }
+  }
+}
+
+TEST_CASE("X87FpuStackOpt: Round-2 exec differential (FXTRACT, FILD64, FIST16, const reuse, FCMOVU/NU, FLDCW brackets, IE/TOP)", "[X87FpuSt"
+                                                                                                                                 "ackOpt]["
+                                                                                                                                 "Exec]["
+                                                                                                                                 "Round2"
+                                                                                                                                 "]") {
+  // 1) X87FXTRACTF64 exact bit-for-bit semantics + live RFLAGS preservation.
+  {
+    X87ExecEnv Env(true);
+    // cmp r8, r9; fld qword [rdi]; fxtract; fstp qword [rsi]; fstp qword [rdx]; pushfq; pop rax; ret
+    const uint64_t Rip = Env.EmitCode(0, {
+                                           0x4D,
+                                           0x39,
+                                           0xC8, // cmp r8, r9
+                                           0xDD,
+                                           0x07, // fld qword [rdi]
+                                           0xD9,
+                                           0xF4, // fxtract
+                                           0xDD,
+                                           0x1E, // fstp qword [rsi] (sig)
+                                           0xDD,
+                                           0x1A, // fstp qword [rdx] (exp)
+                                           0x9C, // pushfq
+                                           0x58, // pop rax
+                                           0xC3, // ret
+                                         });
+
+    const std::array<uint64_t, 16> Inputs = {
+      0x0000'0000'0000'0000ULL, // +0.0
+      0x8000'0000'0000'0000ULL, // -0.0
+      0x7FF0'0000'0000'0000ULL, // +Inf
+      0xFFF0'0000'0000'0000ULL, // -Inf
+      0x7FF8'0000'0000'1234ULL, // +qNaN
+      0xFFF8'0000'0000'5678ULL, // -qNaN
+      0x7FF0'0000'0000'0001ULL, // +sNaN
+      0xFFF0'0000'0000'0001ULL, // -sNaN
+      0x0000'0000'0000'0001ULL, // +smallest subnormal
+      0x8000'0000'0000'0001ULL, // -smallest subnormal
+      0x0010'0000'0000'0000ULL, // +DBL_MIN
+      0xFFEFFFFFFFFFFFFFULL,    // -DBL_MAX
+      0x3FF0'0000'0000'0000ULL, // +1.0
+      0xBFF0'0000'0000'0000ULL, // -1.0
+      0x400C'0000'0000'0000ULL, // +3.5
+      0xBFC0'0000'0000'0000ULL, // -0.125
+    };
+
+    for (uint64_t Bits : Inputs) {
+      Env.ResetState();
+      std::memcpy(Env.DataMem, &Bits, 8);
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R8] = 10;
+      Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R9] = 20; // CF=1, SF=1, ZF=0
+      Env.Run(Rip);
+
+      uint64_t GotSig = 0, GotExp = 0;
+      std::memcpy(&GotSig, Env.DataMem + 256, 8);
+      std::memcpy(&GotExp, Env.DataMem + 512, 8);
+
+      const uint64_t Abs = Bits & 0x7FFF'FFFF'FFFF'FFFFULL;
+      uint64_t ExpSig = Bits;
+      uint64_t ExpExp = Bits;
+      if (Abs == 0) {
+        ExpExp = 0xFFF0'0000'0000'0000ULL; // -Inf
+      } else if (Abs == 0x7FF0'0000'0000'0000ULL) {
+        ExpExp = 0x7FF0'0000'0000'0000ULL; // +Inf
+      } else if (Abs > 0x7FF0'0000'0000'0000ULL) {
+        // NaN: both sig and exp preserve input bits.
+      } else {
+        ExpSig = (Bits & ~0x7FF0'0000'0000'0000ULL) | 0x3FF0'0000'0000'0000ULL;
+        const int64_t Unbiased = static_cast<int64_t>(Abs >> 52) - 1023;
+        ExpExp = std::bit_cast<uint64_t>(static_cast<double>(Unbiased));
+      }
+      CHECK(GotSig == ExpSig);
+      CHECK(GotExp == ExpExp);
+      const uint64_t RFlags = Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX];
+      CHECK((RFlags & 0xC1ULL) == 0x81ULL);
+    }
+  }
+
+  // 2) FILDF64 (64-bit), FISTF64 (16-bit), and FLDF64_Const transcendental reuse.
+  {
+    X87ExecEnv Env(true);
+    const uint64_t RipFild64 = Env.EmitCode(0, {0xDF, 0x2F, 0xDD, 0x1E, 0xC3}); // fild qword [rdi]; fstp qword [rsi]; ret
+    const std::array<int64_t, 10> Ints = {
+      0,
+      1,
+      -1,
+      42,
+      -42,
+      (1LL << 53) - 1,
+      (1LL << 53),
+      (1LL << 53) + 1,
+      std::numeric_limits<int64_t>::min(),
+      std::numeric_limits<int64_t>::max(),
+    };
+    for (int64_t V : Ints) {
+      Env.ResetState();
+      std::memcpy(Env.DataMem, &V, 8);
+      Env.Run(RipFild64);
+      double Got = 0.0;
+      std::memcpy(&Got, Env.DataMem + 256, 8);
+      CHECK(std::bit_cast<uint64_t>(Got) == std::bit_cast<uint64_t>(static_cast<double>(V)));
+    }
+
+    // fld qword [rdi]; fld st0; fld st0; fist word [rsi]; fistp word [rsi+2]; fisttp word [rsi+4]; fstp qword [rdx]; ret
+    const uint64_t RipFist16 = Env.EmitCode(1, {
+                                                 0xDD,
+                                                 0x07, // fld qword [rdi]
+                                                 0xD9,
+                                                 0xC0, // fld st0
+                                                 0xD9,
+                                                 0xC0, // fld st0
+                                                 0xDF,
+                                                 0x16, // fist word [rsi]
+                                                 0xDF,
+                                                 0x5E,
+                                                 0x02, // fistp word [rsi+2]
+                                                 0xDF,
+                                                 0x4E,
+                                                 0x04, // fisttp word [rsi+4]
+                                                 0xDD,
+                                                 0x1A, // fstp qword [rdx]
+                                                 0xC3, // ret
+                                               });
+    struct Fist16Case {
+      double In;
+      int16_t ExpNear;
+      int16_t ExpTrunc;
+    };
+    const std::array<Fist16Case, 10> Fist16Cases = {{
+      {0.0, 0, 0},
+      {-0.0, 0, 0},
+      {1.5, 2, 1},
+      {-1.5, -2, -1},
+      {2.5, 2, 2},
+      {-2.5, -2, -2},
+      {32767.0, 32767, 32767},
+      {-32768.0, -32768, -32768},
+      {100.75, 101, 100},
+      {-100.75, -101, -100},
+    }};
+    for (const auto& C : Fist16Cases) {
+      Env.ResetState();
+      std::memcpy(Env.DataMem, &C.In, 8);
+      Env.Run(RipFist16);
+      int16_t Out[3] {};
+      double Kept = 0.0;
+      std::memcpy(Out, Env.DataMem + 256, sizeof(Out));
+      std::memcpy(&Kept, Env.DataMem + 512, 8);
+      CHECK(Out[0] == C.ExpNear);
+      CHECK(Out[1] == C.ExpNear);
+      CHECK(Out[2] == C.ExpTrunc);
+      CHECK(std::bit_cast<uint64_t>(Kept) == std::bit_cast<uint64_t>(C.In));
+    }
+
+    // All 5 transcendental constants pushed twice each and stored to [rdx + 16*i .. +8].
+    const uint64_t RipConsts = Env.EmitCode(2, {
+                                                 0xD9, 0xEB, 0xD9, 0xEB, 0xDD, 0x1A, 0xDD, 0x5A, 0x08,       // fldpi x2
+                                                 0xD9, 0xE9, 0xD9, 0xE9, 0xDD, 0x5A, 0x10, 0xDD, 0x5A, 0x18, // fldl2t x2
+                                                 0xD9, 0xEA, 0xD9, 0xEA, 0xDD, 0x5A, 0x20, 0xDD, 0x5A, 0x28, // fldl2e x2
+                                                 0xD9, 0xEC, 0xD9, 0xEC, 0xDD, 0x5A, 0x30, 0xDD, 0x5A, 0x38, // fldlg2 x2
+                                                 0xD9, 0xED, 0xD9, 0xED, 0xDD, 0x5A, 0x40, 0xDD, 0x5A, 0x48, // fldln2 x2
+                                                 0xC3,
+                                               });
+    Env.ResetState();
+    Env.Run(RipConsts);
+    const std::array<uint64_t, 5> ExpConstBits = {
+      0x4009'21FB'5444'2D18ULL, // pi
+      0x400A'934F'0979'A372ULL, // log2(10)
+      0x3FF7'1547'652B'82FEULL, // log2(e)
+      0x3FD3'4413'509F'79FFULL, // log10(2)
+      0x3FE6'2E42'FEFA'39EFULL, // ln(2)
+    };
+    for (size_t i = 0; i < 5; ++i) {
+      uint64_t A = 0, B = 0;
+      std::memcpy(&A, Env.DataMem + 512 + i * 16, 8);
+      std::memcpy(&B, Env.DataMem + 512 + i * 16 + 8, 8);
+      CHECK(A == ExpConstBits[i]);
+      CHECK(B == ExpConstBits[i]);
+    }
+  }
+
+  // 3) X87FCMOV (fcmovu/fcmovnu) after fucomi (known-valid, unknown-entry, wraparound) + non-FP test fallback.
+  for (bool Reduced : {true, false}) {
+    X87ExecEnv Env(Reduced);
+    // Known-valid: fld qword [rsi] (st1); fld qword [rdi] (st0); fucomi st0, st1; fcmovu/nu st0, st1; fstp qword [rdx]; fstp st0; ret
+    const uint64_t RipKnownU = Env.EmitCode(0, {0xDD, 0x06, 0xDD, 0x07, 0xDB, 0xE9, 0xDA, 0xD9, 0xDD, 0x1A, 0xDD, 0xD8, 0xC3});
+    const uint64_t RipKnownNU = Env.EmitCode(1, {0xDD, 0x06, 0xDD, 0x07, 0xDB, 0xE9, 0xDB, 0xD9, 0xDD, 0x1A, 0xDD, 0xD8, 0xC3});
+    // Unknown-entry: fucomi st0, st1; fcmovu/nu st0, st1; fstp qword [rdx]; fstp st0; ret
+    const uint64_t RipUnkU = Env.EmitCode(2, {0xDB, 0xE9, 0xDA, 0xD9, 0xDD, 0x1A, 0xDD, 0xD8, 0xC3});
+    const uint64_t RipUnkNU = Env.EmitCode(3, {0xDB, 0xE9, 0xDB, 0xD9, 0xDD, 0x1A, 0xDD, 0xD8, 0xC3});
+    // Non-FP PF fallback: test r8d, r8d; fcmovu/nu st0, st1; fstp qword [rdx]; fstp st0; ret
+    const uint64_t RipNonFpU = Env.EmitCode(4, {0x45, 0x85, 0xC0, 0xDA, 0xD9, 0xDD, 0x1A, 0xDD, 0xD8, 0xC3});
+    const uint64_t RipNonFpNU = Env.EmitCode(5, {0x45, 0x85, 0xC0, 0xDB, 0xD9, 0xDD, 0x1A, 0xDD, 0xD8, 0xC3});
+    // 80-bit/F64 fucomi + lahf + test ah, 0x44 + setp al
+    const uint64_t RipLahf =
+      Env.EmitCode(6, {0xDD, 0x06, 0xDD, 0x07, 0xDB, 0xE9, 0x9F, 0xF6, 0xC4, 0x44, 0x0F, 0x9A, 0xC0, 0xDD, 0xD8, 0xDD, 0xD8, 0xC3});
+
+    const double QNaN = std::numeric_limits<double>::quiet_NaN();
+    const double Inf = std::numeric_limits<double>::infinity();
+    const std::array<std::pair<double, double>, 7> Pairs = {{
+      {1.0, 2.0},   // <
+      {2.0, 1.0},   // >
+      {3.5, 3.5},   // ==
+      {-0.0, +0.0}, // ==
+      {Inf, Inf},   // ==
+      {QNaN, 7.25}, // unordered
+      {7.25, QNaN}, // unordered
+    }};
+
+    for (const auto& [A, B] : Pairs) {
+      const bool Unordered = std::isnan(A) || std::isnan(B);
+      const double ExpU = Unordered ? B : A;
+      const double ExpNU = Unordered ? A : B;
+      auto CheckSameDouble = [](double Got, double Exp) {
+        if (std::isnan(Exp)) {
+          CHECK(std::isnan(Got));
+        } else {
+          CHECK(std::bit_cast<uint64_t>(Got) == std::bit_cast<uint64_t>(Exp));
+        }
+      };
+
+      // Known-valid
+      for (auto [Rip, Exp] : {std::pair {RipKnownU, ExpU}, std::pair {RipKnownNU, ExpNU}}) {
+        Env.ResetState(0, 0, 0x037F);
+        std::memcpy(Env.DataMem, &A, 8);
+        std::memcpy(Env.DataMem + 256, &B, 8);
+        Env.Run(Rip);
+        double Got = 0.0;
+        std::memcpy(&Got, Env.DataMem + 512, 8);
+        CheckSameDouble(Got, Exp);
+        CHECK(Env.Thread->CurrentFrame->State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] == 0);
+        CHECK(Env.Thread->CurrentFrame->State.AbridgedFTW == 0);
+      }
+
+      // Unknown-entry with wraparound TOP=7 (st0=7, st1=0)
+      for (auto [Rip, Exp] : {std::pair {RipUnkU, ExpU}, std::pair {RipUnkNU, ExpNU}}) {
+        Env.ResetState(7, 0x81, 0x037F);
+        Env.SetSlotDouble(7, A);
+        Env.SetSlotDouble(0, B);
+        Env.Run(Rip);
+        double Got = 0.0;
+        std::memcpy(&Got, Env.DataMem + 512, 8);
+        CheckSameDouble(Got, Exp);
+      }
+
+      // fucomi; lahf; test ah, 0x44; setp al
+      Env.ResetState(0, 0, 0x037F);
+      std::memcpy(Env.DataMem, &A, 8);
+      std::memcpy(Env.DataMem + 256, &B, 8);
+      Env.Run(RipLahf);
+      // After `fucomi; lahf; test ah, 0x44`: AH bit 6 = ZF, bit 2 = PF.
+      // For ordered `==` (ZF=1, PF=0): ah&0x44 = 0x40 (1 bit -> odd parity -> PF=0).
+      // For ordered `<` or `>` (ZF=0, PF=0): ah&0x44 = 0x00 (0 bits -> even parity -> PF=1).
+      // For unordered (ZF=1, PF=1): ah&0x44 = 0x44 (2 bits -> even parity -> PF=1).
+      const uint8_t ExpSetp = (!Unordered && A == B) ? 0 : 1;
+      CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] & 0xFFU) == ExpSetp);
+    }
+
+    // Non-FP PF fallback: r8d=3 (popcount=2 -> PF=1), r8d=1 (popcount=1 -> PF=0).
+    for (uint32_t R8Val : {3U, 1U}) {
+      const bool PF = (R8Val == 3U);
+      for (auto [Rip, Exp] : {std::pair {RipNonFpU, PF ? 22.0 : 11.0}, std::pair {RipNonFpNU, PF ? 11.0 : 22.0}}) {
+        Env.ResetState(2, 0x0C, 0x037F);
+        Env.SetSlotDouble(2, 11.0);
+        Env.SetSlotDouble(3, 22.0);
+        Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_R8] = R8Val;
+        Env.Run(Rip);
+        double Got = 0.0;
+        std::memcpy(&Got, Env.DataMem + 512, 8);
+        CHECK(Got == Exp);
+      }
+    }
+  }
+
+  // 4) FLDCW rounding-mode brackets (all 4 modes on FISTP & FRNDINT), dynamic RC, 3-FLDCW chain, and aliasing store.
+  {
+    X87ExecEnv Env(true);
+
+    // 4a) FRNDINT + FISTP(32) brackets in all 4 rounding modes (RN/RD/RU/RZ).
+    auto EmitModeBracket = [&](size_t Slot, const fextl::vector<uint8_t>& ModAh) {
+      fextl::vector<uint8_t> Code = {
+        0xD9, 0x7C, 0x24, 0xF8,       // fnstcw [rsp-8]
+        0x0F, 0xB7, 0x44, 0x24, 0xF8, // movzx eax, word [rsp-8]
+      };
+      Code.insert(Code.end(), ModAh.begin(), ModAh.end());
+      const fextl::vector<uint8_t> Tail = {
+        0x66, 0x89, 0x44, 0x24, 0xFA, // mov [rsp-6], ax
+        0xD9, 0x6C, 0x24, 0xFA,       // fldcw [rsp-6]
+        0xDD, 0x07,                   // fld qword [rdi]
+        0xD9, 0xC0,                   // fld st0
+        0xD9, 0xFC,                   // frndint
+        0xDD, 0x1A,                   // fstp qword [rdx]
+        0xDB, 0x5A, 0x08,             // fistp dword [rdx+8]
+        0xD9, 0x6C, 0x24, 0xF8,       // fldcw [rsp-8]
+        0xC3,                         // ret
+      };
+      Code.insert(Code.end(), Tail.begin(), Tail.end());
+      return Env.EmitCode(Slot, Code);
+    };
+
+    const uint64_t RipRN = EmitModeBracket(0, {0x80, 0xE4, 0xF3});
+    const uint64_t RipRD = EmitModeBracket(1, {0x80, 0xE4, 0xF3, 0x80, 0xCC, 0x04});
+    const uint64_t RipRU = EmitModeBracket(2, {0x80, 0xE4, 0xF3, 0x80, 0xCC, 0x08});
+    const uint64_t RipRZ = EmitModeBracket(3, {0x80, 0xCC, 0x0C});
+
+    struct ModeCase {
+      double X;
+      double RN, RD, RU, RZ;
+    };
+    const std::array<ModeCase, 8> ModeCases = {{
+      {0.0, 0.0, 0.0, 0.0, 0.0},
+      {0.5, 0.0, 0.0, 1.0, 0.0},
+      {-0.5, -0.0, -1.0, -0.0, -0.0},
+      {1.25, 1.0, 1.0, 2.0, 1.0},
+      {-1.25, -1.0, -2.0, -1.0, -1.0},
+      {1.5, 2.0, 1.0, 2.0, 1.0},
+      {-1.5, -2.0, -2.0, -1.0, -1.0},
+      {2.5, 2.0, 2.0, 3.0, 2.0},
+    }};
+    for (const auto& C : ModeCases) {
+      const std::array<std::pair<uint64_t, double>, 4> Runs = {{
+        {RipRN, C.RN},
+        {RipRD, C.RD},
+        {RipRU, C.RU},
+        {RipRZ, C.RZ},
+      }};
+      for (const auto& [Rip, Exp] : Runs) {
+        Env.ResetState(0, 0, 0x037F);
+        std::memcpy(Env.DataMem, &C.X, 8);
+        Env.Run(Rip);
+        double GotD = 0.0;
+        int32_t GotI = 0;
+        std::memcpy(&GotD, Env.DataMem + 512, 8);
+        std::memcpy(&GotI, Env.DataMem + 520, 4);
+        CHECK(GotD == Exp);
+        CHECK(GotI == static_cast<int32_t>(Exp));
+        CHECK(Env.Thread->CurrentFrame->State.FCW == 0x037F);
+      }
+    }
+
+    // 4b) Dynamic-RC restoring bracket across all 4 modes at runtime.
+    const uint64_t RipDyn = Env.EmitCode(4, {
+                                              0xD9,
+                                              0x7C,
+                                              0x24,
+                                              0xF8, // fnstcw [rsp-8]
+                                              0xD9,
+                                              0x2E, // fldcw [rsi]
+                                              0xDD,
+                                              0x07, // fld qword [rdi]
+                                              0xDB,
+                                              0x1A, // fistp dword [rdx]
+                                              0xD9,
+                                              0x6C,
+                                              0x24,
+                                              0xF8, // fldcw [rsp-8]
+                                              0xC3, // ret
+                                            });
+    const std::array<std::pair<uint16_t, int32_t>, 4> DynExpect = {{
+      {0x037F, -2}, // RN(-1.5) = -2
+      {0x077F, -2}, // RD(-1.5) = -2
+      {0x0B7F, -1}, // RU(-1.5) = -1
+      {0x0F7F, -1}, // RZ(-1.5) = -1
+    }};
+    const double NegOneHalf = -1.5;
+    for (const auto& [ModeFCW, ExpI] : DynExpect) {
+      Env.ResetState(0, 0, 0x037F);
+      std::memcpy(Env.DataMem, &NegOneHalf, 8);
+      std::memcpy(Env.DataMem + 256, &ModeFCW, 2);
+      Env.Run(RipDyn);
+      int32_t GotI = 0;
+      std::memcpy(&GotI, Env.DataMem + 512, 4);
+      CHECK(GotI == ExpI);
+      CHECK(Env.Thread->CurrentFrame->State.FCW == 0x037F);
+    }
+
+    // 4c) Aliasing store to [rsp-8] between fnstcw [rsp-8] and restoring fldcw [rsp-8] must NOT use stale forwarded FCW.
+    const uint64_t RipAlias = Env.EmitCode(5, {
+                                                0xD9, 0x7C, 0x24, 0xF8,                   // fnstcw [rsp-8]
+                                                0x66, 0x8B, 0x44, 0x24, 0xF8,             // mov ax, [rsp-8]
+                                                0x80, 0xCC, 0x0C,                         // or ah, 0x0c
+                                                0x66, 0x89, 0x44, 0x24, 0xFA,             // mov [rsp-6], ax
+                                                0xD9, 0x6C, 0x24, 0xFA,                   // fldcw [rsp-6]
+                                                0x66, 0xC7, 0x44, 0x24, 0xF8, 0x7F, 0x07, // mov word [rsp-8], 0x077f
+                                                0xDD, 0x07,                               // fld qword [rdi]
+                                                0xDB, 0x1A,                               // fistp dword [rdx]
+                                                0xD9, 0x6C, 0x24, 0xF8,                   // fldcw [rsp-8]
+                                                0xC3,                                     // ret
+                                              });
+    Env.ResetState(0, 0, 0x037F);
+    const double PosFrac = 3.75;
+    std::memcpy(Env.DataMem, &PosFrac, 8);
+    Env.Run(RipAlias);
+    int32_t GotAliasI = 0;
+    std::memcpy(&GotAliasI, Env.DataMem + 512, 4);
+    CHECK(GotAliasI == 3);
+    CHECK(Env.Thread->CurrentFrame->State.FCW == 0x077F);
+
+    // 4d) 3-FLDCW chain: fninit -> RZ -> fistp -> RD -> fistp -> RZ -> fnstcw.
+    const uint64_t RipThree = Env.EmitCode(6, {
+                                                0xDB, 0xE3,                               // fninit
+                                                0x66, 0xC7, 0x44, 0x24, 0xFC, 0x7F, 0x0F, // mov word [rsp-4], 0x0f7f (RZ)
+                                                0xD9, 0x6C, 0x24, 0xFC,                   // fldcw [rsp-4]
+                                                0xDD, 0x07,                               // fld qword [rdi]
+                                                0xDB, 0x1A,                               // fistp dword [rdx]
+                                                0x66, 0xC7, 0x44, 0x24, 0xFA, 0x7F, 0x07, // mov word [rsp-6], 0x077f (RD)
+                                                0xD9, 0x6C, 0x24, 0xFA,                   // fldcw [rsp-6]
+                                                0xDD, 0x07,                               // fld qword [rdi]
+                                                0xDB, 0x5A, 0x04,                         // fistp dword [rdx+4]
+                                                0xD9, 0x6C, 0x24, 0xFC,                   // fldcw [rsp-4]
+                                                0xD9, 0x7A, 0x08,                         // fnstcw [rdx+8]
+                                                0xC3,                                     // ret
+                                              });
+    Env.ResetState(0, 0, 0x037F);
+    const double NegFrac = -1.25;
+    std::memcpy(Env.DataMem, &NegFrac, 8);
+    Env.Run(RipThree);
+    int32_t GotRZ = 0, GotRD = 0;
+    uint16_t GotFCW = 0;
+    std::memcpy(&GotRZ, Env.DataMem + 512, 4);
+    std::memcpy(&GotRD, Env.DataMem + 516, 4);
+    std::memcpy(&GotFCW, Env.DataMem + 520, 2);
+    CHECK(GotRZ == -1);
+    CHECK(GotRD == -2);
+    CHECK(GotFCW == 0x0F7F);
+    CHECK(Env.Thread->CurrentFrame->State.FCW == 0x0F7F);
+  }
+
+  // 5) Known-zero IE & sticky IE soundness across fnclex, NaN compares, and 80-bit SNaN fld dword.
+  for (bool Reduced : {true, false}) {
+    X87ExecEnv Env(Reduced);
+    // fnclex; fld qword [rdi]; fld qword [rsi]; fucomi st0, st1; fstp st0; fstp st0;
+    // fld1; fld1; fucomi st0, st1; fstp st0; fstp st0; fnstsw ax; ret
+    // Second compare is ordered (1.0 == 1.0) and must preserve IE=1 set by the first NaN compare.
+    const uint64_t RipSticky = Env.EmitCode(0, {
+                                                 0xDB, 0xE2, // fnclex
+                                                 0xDD, 0x07, // fld qword [rdi]
+                                                 0xDD, 0x06, // fld qword [rsi]
+                                                 0xDB, 0xE9, // fucomi st0, st1
+                                                 0xDD, 0xD8, // fstp st0
+                                                 0xDD, 0xD8, // fstp st0
+                                                 0xD9, 0xE8, // fld1
+                                                 0xD9, 0xE8, // fld1
+                                                 0xDB, 0xE9, // fucomi st0, st1
+                                                 0xDD, 0xD8, // fstp st0
+                                                 0xDD, 0xD8, // fstp st0
+                                                 0xDF, 0xE0, // fnstsw ax
+                                                 0xC3,       // ret
+                                               });
+    // Ordered first compare after fnclex keeps IE=0 even if IE started at 1.
+    Env.ResetState(0, 0, 0x037F);
+    Env.Thread->CurrentFrame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = 1;
+    const double One = 1.0, Two = 2.0, QNaN = std::numeric_limits<double>::quiet_NaN();
+    std::memcpy(Env.DataMem, &One, 8);
+    std::memcpy(Env.DataMem + 256, &Two, 8);
+    Env.Run(RipSticky);
+    CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] & 1U) == 0);
+    CHECK(Env.Thread->CurrentFrame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] == 0);
+
+    // Unordered first compare sets IE=1 in 80-bit mode; second ordered compare must preserve sticky IE=1.
+    if (!Reduced) {
+      Env.ResetState(0, 0, 0x037F);
+      std::memcpy(Env.DataMem, &QNaN, 8);
+      std::memcpy(Env.DataMem + 256, &Two, 8);
+      Env.Run(RipSticky);
+      CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] & 1U) == 1);
+      CHECK(Env.Thread->CurrentFrame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] == 1);
+    }
+  }
+
+  // 80-bit soundness: fnclex; fld tword [rdi (sNaN)]; fst dword [rdx]; fld1; ftst; fnstsw ax -> IE must remain 1!
+  {
+    X87ExecEnv Env(false);
+    const uint64_t RipSNaN = Env.EmitCode(0, {
+                                               0xDB,
+                                               0xE2, // fnclex
+                                               0xDB,
+                                               0x2F, // fld tword [rdi]
+                                               0xD9,
+                                               0x12, // fst dword [rdx] (sNaN -> sets IE=1 via softfloat)
+                                               0xD9,
+                                               0xE8, // fld1
+                                               0xD9,
+                                               0xE4, // ftst (ordered 1.0 vs 0.0 -> must NOT clobber IE=1!)
+                                               0xDD,
+                                               0xD8, // fstp st0
+                                               0xDD,
+                                               0xD8, // fstp st0
+                                               0xDF,
+                                               0xE0, // fnstsw ax
+                                               0xC3, // ret
+                                             });
+    Env.ResetState(0, 0, 0x037F);
+    const uint64_t SNaNMant = (1ULL << 63) | 1ULL;
+    const uint16_t SNaNExp = 0x7FFFU;
+    std::memcpy(Env.DataMem, &SNaNMant, 8);
+    std::memcpy(Env.DataMem + 8, &SNaNExp, 2);
+    Env.Run(RipSNaN);
+    CHECK((Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] & 1U) == 1);
+    CHECK(Env.Thread->CurrentFrame->State.flags[FEXCore::X86State::X87FLAG_IE_LOC] == 1);
   }
 }
 #endif
