@@ -476,6 +476,52 @@ const fextl::vector<uint8_t> kSetSignLow32 = {0x85, 0xFF, 0x0F, 0x98, 0xC0, 0x0F
 // cmp edi, esi; setne al; cmp al, 1; cmove edx, ecx; ret
 const fextl::vector<uint8_t> kSetNELiveCmp = {0x39, 0xF7, 0x0F, 0x95, 0xC0, 0x3C, 0x01, 0x0F, 0x44, 0xD1, 0xC3};
 
+// ptest xmm0,xmm1; setnz al; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kPtestNZ = {0x66, 0x0F, 0x38, 0x17, 0xC1, 0x0F, 0x95, 0xC0, 0x31, 0xC9, 0xC3};
+// ptest xmm0,xmm1; setnz al; movzx eax,al; neg eax; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kPtestNZMask = {0x66, 0x0F, 0x38, 0x17, 0xC1, 0x0F, 0x95, 0xC0,
+                                             0x0F, 0xB6, 0xC0, 0xF7, 0xD8, 0x31, 0xC9, 0xC3};
+// ptest xmm0,xmm0; setc al; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kPtestSelfC = {0x66, 0x0F, 0x38, 0x17, 0xC0, 0x0F, 0x92, 0xC0, 0x31, 0xC9, 0xC3};
+// ptest xmm0,xmm0; setnc al; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kPtestSelfNC = {0x66, 0x0F, 0x38, 0x17, 0xC0, 0x0F, 0x93, 0xC0, 0x31, 0xC9, 0xC3};
+// ptest xmm0,xmm0; cmovc eax,edx; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kPtestSelfMove = {0x66, 0x0F, 0x38, 0x17, 0xC0, 0x0F, 0x42, 0xC2, 0x31, 0xC9, 0xC3};
+// test edi,edi; cmovc eax,edx; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kTestCarryMove = {0x85, 0xFF, 0x0F, 0x42, 0xC2, 0x31, 0xC9, 0xC3};
+// test edi,esi; setnc al; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kTestPair = {0x85, 0xF7, 0x0F, 0x93, 0xC0, 0x31, 0xC9, 0xC3};
+// test edi,edi; cmovc eax,[rsi]; xor esi,esi; ret (even an untaken CMOV must read memory)
+const fextl::vector<uint8_t> kTestCarryMem = {0x85, 0xFF, 0x0F, 0x42, 0x06, 0x31, 0xF6, 0xC3};
+// test rdi,rdi; cmovno rax,rdx; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kTestNoOverflow = {0x48, 0x85, 0xFF, 0x48, 0x0F, 0x41, 0xC2, 0x31, 0xC9, 0xC3};
+// cmp edi,0; seto al; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kCmpOverflow = {0x83, 0xFF, 0x00, 0x0F, 0x90, 0xC0, 0x31, 0xC9, 0xC3};
+// cmp edi,1; setc al; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kCmpNonzero = {0x83, 0xFF, 0x01, 0x0F, 0x92, 0xC0, 0x31, 0xC9, 0xC3};
+// ptest xmm0,xmm0; setc al; shl edi,0; ret
+const fextl::vector<uint8_t> kPtestLive = {0x66, 0x0F, 0x38, 0x17, 0xC0, 0x0F, 0x92, 0xC0, 0xC1, 0xE7, 0x00, 0xC3};
+// ptest xmm0,xmm1; setnz al; setc dl; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kPtestBoth = {0x66, 0x0F, 0x38, 0x17, 0xC1, 0x0F, 0x95, 0xC0, 0x0F, 0x92, 0xC2, 0x31, 0xC9, 0xC3};
+// cmp edi,0; setc al; setp dl; ret
+const fextl::vector<uint8_t> kTestLive = {0x83, 0xFF, 0x00, 0x0F, 0x92, 0xC0, 0x0F, 0x9A, 0xC2, 0xC3};
+// cmp edi,esi; sbb ah,ah; ret
+const fextl::vector<uint8_t> kSbbHigh = {0x39, 0xF7, 0x18, 0xE4, 0xC3};
+// cmp edi,esi; sbb ah,al; ret
+const fextl::vector<uint8_t> kSbbMixed = {0x39, 0xF7, 0x18, 0xC4, 0xC3};
+// cmp edi,esi; sbb ah,bh; ret
+const fextl::vector<uint8_t> kSbbOther = {0x39, 0xF7, 0x18, 0xFC, 0xC3};
+// add edi,esi; sbb al,al; xor ecx,ecx; ret
+const fextl::vector<uint8_t> kSbbLowDead = {0x01, 0xF7, 0x18, 0xC0, 0x31, 0xC9, 0xC3};
+// add edi,esi; sbb ax,ax; ret
+const fextl::vector<uint8_t> kSbbWord = {0x01, 0xF7, 0x66, 0x19, 0xC0, 0xC3};
+// pcmpgtd xmm0,xmm1; pmovmskb eax,xmm0; ret
+const fextl::vector<uint8_t> kMaskDwords = {0x66, 0x0F, 0x66, 0xC1, 0x66, 0x0F, 0xD7, 0xC0, 0xC3};
+// pcmpgtq xmm0,xmm1; pmovmskb eax,xmm0; ret
+const fextl::vector<uint8_t> kMaskQwords = {0x66, 0x0F, 0x38, 0x37, 0xC1, 0x66, 0x0F, 0xD7, 0xC0, 0xC3};
+// pcmpeqq xmm0,xmm1; pcmpeqw xmm0,xmm2; pmovmskb eax,xmm0; ret
+const fextl::vector<uint8_t> kMaskSplit = {0x66, 0x0F, 0x38, 0x29, 0xC1, 0x66, 0x0F, 0x75, 0xC2, 0x66, 0x0F, 0xD7, 0xC0, 0xC3};
+
 uint64_t SplitMix64(uint64_t& State) {
   uint64_t Z = (State += 0x9E37'79B9'7F4A'7C15ULL);
   Z = (Z ^ (Z >> 30)) * 0xBF58'476D'1CE4'E5B9ULL;
@@ -737,6 +783,32 @@ TEST_CASE("RFCE forwards SETcc through byte tests, extensions and masks") {
   }
 }
 
+TEST_CASE("RFCE drops constant carry/overflow selects and the unused half of PTEST") {
+  RequireDisassembly();
+  for (const auto& Cfg : kAllDisasmConfigs) {
+    INFO(Cfg.Name);
+    JITEnv Env(Cfg, true);
+    for (const auto* Code : {&kPtestSelfC, &kPtestSelfNC, &kPtestSelfMove, &kTestCarryMove, &kTestPair, &kTestNoOverflow, &kCmpOverflow}) {
+      const auto Lines = Env.CompileBytes(*Code);
+      CHECK(CountContaining(Lines, "umax") == 0);
+      CHECK(CountContaining(Lines, "cset ") == 0);
+      CHECK(CountContaining(Lines, "csel ") == 0);
+    }
+    if (Cfg.SupportsFlagM) {
+      for (const auto* Code : {&kPtestNZ, &kPtestNZMask}) {
+        const auto Lines = Env.CompileBytes(*Code);
+        CHECK(CountContaining(Lines, "umaxp ") == 1);
+        CHECK(CountContaining(Lines, "bic v") == 0);
+        CHECK(CountContaining(Lines, "cmtst ") == 0);
+      }
+    }
+    CHECK(CountContaining(Env.CompileBytes(kTestCarryMem), "csel ") == 1);
+    CHECK(CountContaining(Env.CompileBytes(kPtestLive), "umax") >= 1);
+    CHECK(CountContaining(Env.CompileBytes(kPtestBoth), "bic v") >= 1);
+    CHECK(CountContaining(Env.CompileBytes(kCmpNonzero), "cset ") == 1);
+  }
+}
+
 TEST_CASE("RFCE Goal 3 - Disassembly eliminates CarryInvert when CF is dead on both branch edges") {
   RequireDisassembly();
 
@@ -810,7 +882,29 @@ TEST_CASE("RFCE Goals 1-3 - Exhaustive NaN/edge-case and 160-case randomized O0 
     {"FpSetPBranch", &kFpSetPBranch, false, false},
   }};
 
-  const std::array<SnippetCase, 43> IntAndMiscSnippets {{
+  const std::array<SnippetCase, 65> IntAndMiscSnippets {{
+    {"PtestNZ", &kPtestNZ, false, false},
+    {"PtestNZMask", &kPtestNZMask, false, false},
+    {"PtestSelfC", &kPtestSelfC, false, false},
+    {"PtestSelfNC", &kPtestSelfNC, false, false},
+    {"PtestSelfMove", &kPtestSelfMove, false, false},
+    {"TestCarryMove", &kTestCarryMove, false, false},
+    {"TestPair", &kTestPair, false, false},
+    {"TestCarryMem", &kTestCarryMem, false, true},
+    {"TestNoOverflow", &kTestNoOverflow, false, false},
+    {"CmpOverflow", &kCmpOverflow, false, false},
+    {"CmpNonzero", &kCmpNonzero, false, false},
+    {"PtestLive", &kPtestLive, false, false, FLAG_ALL6},
+    {"PtestBoth", &kPtestBoth, false, false},
+    {"TestLive", &kTestLive, false, false, FLAG_ALL6},
+    {"SbbHigh", &kSbbHigh, false, false, FLAG_ALL6},
+    {"SbbMixed", &kSbbMixed, false, false, FLAG_ALL6},
+    {"SbbOther", &kSbbOther, false, false, FLAG_ALL6},
+    {"SbbLowDead", &kSbbLowDead, false, false},
+    {"SbbWord", &kSbbWord, false, false, FLAG_ALL6},
+    {"MaskDwords", &kMaskDwords, false, false},
+    {"MaskQwords", &kMaskQwords, false, false},
+    {"MaskSplit", &kMaskSplit, false, false},
     {"SetLSelect", &kSetLSelect, false, false},
     {"SetAECompare", &kSetAECompare, false, false},
     {"SetGInvert", &kSetGInvert, false, false, FLAG_ALL6},
@@ -926,6 +1020,16 @@ TEST_CASE("RFCE Goals 1-3 - Exhaustive NaN/edge-case and 160-case randomized O0 
       In.XMMs[1][0] = SplitMix64(Rng);
     }
     In.MemVal32 = static_cast<uint32_t>(SplitMix64(Rng));
+  }
+
+  // Make each PTEST flag independently depend on the high qword.
+  for (uint64_t A : {0ULL, 1ULL << 63}) {
+    for (uint64_t B : {0ULL, 1ULL << 63}) {
+      GuestInputs In {};
+      In.XMMs[0][1] = A;
+      In.XMMs[1][1] = B;
+      RandInputs.push_back(In);
+    }
   }
 
   auto RunDifferentialBatch = [&](const FeatureConfig& Cfg, const SnippetCase* List, size_t Count, const fextl::vector<GuestInputs>& Inputs,
