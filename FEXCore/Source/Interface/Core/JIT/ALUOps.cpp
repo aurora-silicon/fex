@@ -1269,7 +1269,7 @@ DEF_OP(SbbWithFlags) {
 DEF_OP(SbbNZCV) {
   auto Op = IROp->C<IR::IROp_SbbNZCV>();
 
-  sbcs(ConvertSize48(IROp), ARMEmitter::Reg::zr, GetReg(Op->Src1), GetReg(Op->Src2));
+  sbcs(ConvertSize48(IROp), ARMEmitter::Reg::zr, GetZeroableReg(Op->Src1), GetZeroableReg(Op->Src2));
 }
 
 DEF_OP(Sbb) {

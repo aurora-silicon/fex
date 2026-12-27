@@ -670,21 +670,33 @@ TEST_CASE("PMOVMSKB packs canonical comparison lanes at their proven width", "[V
   }
 }
 
-TEST_CASE("Narrow SBB self masks preserve the other bytes and all six flags", "[VectorFlagsDispatcherOpt][Flags]") {
+TEST_CASE("SBB self masks depend only on carry and set all six flags", "[VectorFlagsDispatcherOpt][Flags]") {
+  struct SbbCase {
+    uint64_t Mask;
+    fextl::vector<uint8_t> Code;
+  };
+  const SbbCase Cases[] = {
+    {0xFF, {0x18, 0xC0}},         // sbb al, al
+    {0xFF00, {0x18, 0xE4}},       // sbb ah, ah
+    {0xFFFF, {0x66, 0x19, 0xC0}}, // sbb ax, ax
+    {0xFFFFFFFF, {0x19, 0xC0}},   // sbb eax, eax
+    {~0ULL, {0x48, 0x19, 0xC0}},  // sbb rax, rax
+  };
   for (const ModeSpec Mode :
        {ModeSpec {"NoFlagM"}, ModeSpec {"FlagM", false, false, false, true}, ModeSpec {"APFLG", false, false, false, true, true}}) {
     INFO(Mode.Name);
     JITEnv Env(Mode, true);
-    for (uint64_t Mask : {0xFFULL, 0xFF00ULL, 0xFFFFULL}) {
-      const bool Word = Mask == 0xFFFF;
-      // sbb al, al / sbb ah, ah / sbb ax, ax
-      const fextl::vector<uint8_t> Sbb = Word ? fextl::vector<uint8_t> {0x66, 0x19, 0xC0} :
-                                                fextl::vector<uint8_t> {0x18, static_cast<uint8_t>(Mask == 0xFF00 ? 0xE4 : 0xC0)};
+    for (const auto& [Mask, Sbb] : Cases) {
+      CAPTURE(Mask);
 #if defined(VIXL_DISASSEMBLER)
       auto Live = Sbb;
       Live.push_back(0xC3);
       const auto Lines = BodyBeforeRet(Env.CompileDisasm(Live));
-      CHECK(CountContaining(Lines, "sbcs ") == 1);
+      // VIXL prints SBCS Rd, ZR, ZR as NGCS Rd, ZR.
+      CHECK(CountContaining(Lines, "ngcs ") == 1);
+      const auto Ngcs = FindFirstContaining(Lines, Mask == ~0ULL ? "ngcs x" : "ngcs w");
+      REQUIRE(Ngcs.has_value());
+      CHECK(Lines[*Ngcs].ends_with(Mask == ~0ULL ? ", xzr" : ", wzr"));
       CHECK_FALSE(AnyLineContains(Lines, "setf"));
       CHECK_FALSE(AnyLineContains(Lines, "mrs "));
 #endif
@@ -702,7 +714,8 @@ TEST_CASE("Narrow SBB self masks preserve the other bytes and all six flags", "[
             auto& Regs = Env.Thread->CurrentFrame->State.gregs;
             Regs[FEXCore::X86State::REG_RAX] = A;
             Env.Execute();
-            CHECK(Regs[FEXCore::X86State::REG_RAX] == ((A & ~Mask) | (Borrow ? Mask : 0)));
+            const uint64_t Preserved = Mask == 0xFFFFFFFF ? 0 : (A & ~Mask);
+            CHECK(Regs[FEXCore::X86State::REG_RAX] == (Preserved | (Borrow ? Mask : 0)));
             CHECK((Regs[FEXCore::X86State::REG_RDX] & FLAG_ALL6) == (FLAG_PF | (Borrow ? FLAG_CF | FLAG_AF | FLAG_SF : FLAG_ZF)));
           }
         }

@@ -624,9 +624,9 @@ Ref OpDispatchBuilder::CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2
   auto OpSize = SrcSize == OpSize::i64Bit ? OpSize::i64Bit : OpSize::i32Bit;
 
   Ref Res;
-  // AH..BH reads each get their own shift, even for SBB AH, AH. The
-  // unshifted register cancels just as well when both extracts match.
-  if (SrcSize == OpSize::i8Bit && Src1 != Src2) {
+  bool SameSrc = Src1 == Src2;
+  // AH..BH reads each get their own shift, even for SBB AH, AH.
+  if (SrcSize == OpSize::i8Bit && !SameSrc) {
     const auto HighByteSource = [this](Ref Value) -> Ref {
       const auto* H = GetOpHeader(WrapNode(Value));
       if (H->Op == OP_LSHR && H->Size == OpSize::i32Bit && IsValueInlineConstant(H->Args[1]) &&
@@ -635,15 +635,18 @@ Ref OpDispatchBuilder::CalculateFlags_SBB(IR::OpSize SrcSize, Ref Src1, Ref Src2
       }
       return nullptr;
     };
-    if (Ref Reg = HighByteSource(Src1); Reg && Reg == HighByteSource(Src2)) {
-      Src1 = Src2 = Reg;
-    }
+    const Ref Reg = HighByteSource(Src1);
+    SameSrc = Reg && Reg == HighByteSource(Src2);
   }
 
   // x - x - CF is zero or -1 at every width. SBCS therefore sets the
   // narrow N/Z/C/V directly, and the low byte and nibble borrow also
   // match x86 PF/AF, including when the host supplies them via APFLG.
-  if (SrcSize >= OpSize::i32Bit || Src1 == Src2) {
+  if (SrcSize >= OpSize::i32Bit || SameSrc) {
+    if (SameSrc) {
+      // Only carry is an input. Share the inline zero so CalculateAF also folds the operand XOR to zero.
+      Src1 = Src2 = _InlineConstant(0);
+    }
     CalculateAF(Src1, Src2);
     // Arm's subtraction has inverted CF from x86, so rectify the input and
     // invert the output.
