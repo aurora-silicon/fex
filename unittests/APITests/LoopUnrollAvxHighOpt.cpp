@@ -1670,3 +1670,113 @@ TEST_CASE("AVXHighPromotion - loop-carried zeros through paired writes, permutat
     }
   }
 }
+
+TEST_CASE("AVXHighPromotion and LoopUnroll - loop-to-acyclic handoff and coalesced multi-step IV fold") {
+  // Dirty AVX2 loop feeding an acyclic diamond that ends in vzeroupper -> zero handoff spills/reloads.
+  const fextl::vector<uint8_t> LoopToAcyclicDiamondHandoff = {
+    0x90, 0xC5, 0xFD, 0xFE, 0x04, 0x0E, 0xC5, 0xF5, 0xEF, 0xC8, 0x48, 0x83, 0xC1, 0x20, 0x48, 0x39, 0xD1, 0x72, 0xEE, 0xC5,
+    0xFD, 0xFE, 0xC1, 0x45, 0x85, 0xC0, 0x74, 0x0A, 0xC5, 0xFD, 0xFE, 0xC1, 0xC5, 0xF5, 0xFE, 0xC8, 0xEB, 0x08, 0xC5, 0xFD,
+    0xFA, 0xC1, 0xC5, 0xF5, 0xEF, 0xC8, 0xC5, 0xFD, 0xFE, 0xC1, 0xC5, 0xFE, 0x7F, 0x07, 0xC5, 0xF8, 0x77, 0xC3,
+  };
+  // Negative guard: dirty AVX2 loop feeding a read-only acyclic diamond without vzeroupper -> ymm0 live-out must still spill!
+  const fextl::vector<uint8_t> LoopToReadOnlyAcyclicLiveOutNegGuard = {
+    0x90, 0xC5, 0xFD, 0xFE, 0x04, 0x0E, 0x48, 0x83, 0xC1, 0x20, 0x48, 0x39, 0xD1, 0x72, 0xF2, 0xC5, 0xFD, 0xFE, 0xD3, 0x45, 0x85, 0xC0,
+    0x74, 0x06, 0xC5, 0xED, 0xFE, 0xD0, 0xEB, 0x04, 0xC5, 0xED, 0xFA, 0xD0, 0xC5, 0xED, 0xFE, 0xD0, 0xC5, 0xFE, 0x7F, 0x17, 0xC3,
+  };
+  // Fault-free coalesced multi-step IV chain: nop; .loop: xor rax, rbx; lea rcx, [rcx+16]; lea rcx, [rcx+16]; cmp rcx, rdi; jb .loop; ret
+  const fextl::vector<uint8_t> CoalescedMultiStepIVFold = {
+    0x90, 0x48, 0x31, 0xD8, 0x48, 0x8D, 0x49, 0x10, 0x48, 0x8D, 0x49, 0x10, 0x48, 0x39, 0xF9, 0x72, 0xF0, 0xC3,
+  };
+
+#ifdef VIXL_DISASSEMBLER
+  {
+    TestEnv Dis({.Disassemble = true});
+
+    // 1. Loop -> Acyclic diamond with vzeroupper: zero avx_high reloads/spills at handoff (only 2 initial ldr q for ymm0/ymm1).
+    {
+      const auto& Lines = Dis.CompileAndDisassemble(LoopToAcyclicDiamondHandoff);
+      CHECK_FALSE(HasStackSpill(Lines));
+      size_t HighLoads = 0;
+      for (const auto& Line : Lines) {
+        if ((Line.find("ldr q") != std::string_view::npos || Line.find("ldp q") != std::string_view::npos) &&
+            Line.find("[x28, #") != std::string_view::npos) {
+          ++HighLoads;
+        }
+      }
+      // Only entry load(s) before loop (no handoff reload into the acyclic diamond).
+      CHECK(HighLoads <= 2);
+      // Zero individual str q context spills at the loop-to-diamond handoff.
+      size_t HighSingleStores = 0;
+      for (const auto& Line : Lines) {
+        if (Line.find("str q") != std::string_view::npos && Line.find("[x28, #") != std::string_view::npos) {
+          ++HighSingleStores;
+        }
+      }
+      CHECK(HighSingleStores == 0);
+    }
+
+    // 2. Coalesced multi-step IV chain folds 4x(16+16) into a single `add ..., #0x80` inside the hot loop.
+    {
+      const auto& Lines = Dis.CompileAndDisassemble(CoalescedMultiStepIVFold);
+      CHECK_FALSE(HasStackSpill(Lines));
+      const auto Loops = FindBackwardLoops(Lines);
+      REQUIRE(Loops.size() == 2);
+      const auto& Hot = Loops.front();
+      CHECK(CountInRange(Lines, Hot.StartIdx, Hot.BranchIdx, "add ") == 1);
+      CHECK(CountInRange(Lines, Hot.StartIdx, Hot.BranchIdx, "#0x80") == 1);
+    }
+  }
+#endif
+
+  TestEnv Ref({.O0 = true});
+  TestEnv Opt;
+
+  // Differential execution: LoopToAcyclicDiamondHandoff and LoopToReadOnlyAcyclicLiveOutNegGuard.
+  for (const auto* Code : {&LoopToAcyclicDiamondHandoff, &LoopToReadOnlyAcyclicLiveOutNegGuard}) {
+    FillPatternBytes(Ref.PageA(), 512, 0x1357'2468'9ACE'BDF0ULL);
+    std::memcpy(Opt.PageA(), Ref.PageA(), 512);
+    const uint64_t RefRIP = Ref.StageCode(*Code);
+    const uint64_t OptRIP = Opt.StageCode(*Code);
+
+    for (uint64_t N : {1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 7ULL, 8ULL, 9ULL}) {
+      for (uint64_t Branch : {0ULL, 1ULL}) {
+        std::memset(Ref.PageB(), 0xA5, 64);
+        std::memset(Opt.PageB(), 0xA5, 64);
+
+        FullRegState RefIn = MakeDirtyYmmState();
+        RefIn.RCX = 0;
+        RefIn.RDX = N * 32ULL;
+        RefIn.R8 = Branch;
+        RefIn.RSI = reinterpret_cast<uint64_t>(Ref.PageA());
+        RefIn.RDI = reinterpret_cast<uint64_t>(Ref.PageB());
+
+        FullRegState OptIn = RefIn;
+        OptIn.RSI = reinterpret_cast<uint64_t>(Opt.PageA());
+        OptIn.RDI = reinterpret_cast<uint64_t>(Opt.PageB());
+
+        const auto RefOut = Ref.Execute(RefRIP, RefIn);
+        const auto OptOut = Opt.Execute(OptRIP, OptIn);
+        for (size_t i = 0; i < 16; ++i) {
+          for (size_t lane = 0; lane < 4; ++lane) {
+            CHECK(OptOut.YMM[i][lane] == RefOut.YMM[i][lane]);
+          }
+        }
+        CHECK(std::memcmp(Opt.PageB(), Ref.PageB(), 32) == 0);
+      }
+    }
+  }
+
+  // Differential execution: CoalescedMultiStepIVFold across short, boundary, and unrolled trip counts.
+  {
+    const uint64_t RefRIP = Ref.StageCode(CoalescedMultiStepIVFold);
+    const uint64_t OptRIP = Opt.StageCode(CoalescedMultiStepIVFold);
+    for (uint64_t Trips : {0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 7ULL, 8ULL, 9ULL, 17ULL}) {
+      FullRegState In {};
+      In.RAX = 0x2468'ACE0'1122'3344ULL;
+      In.RBX = 0x1357'9BDF'5566'7788ULL;
+      In.RCX = 16ULL;
+      In.RDI = 16ULL + Trips * 32ULL;
+      CheckStatesMatch(Opt.Execute(OptRIP, In), Ref.Execute(RefRIP, In));
+    }
+  }
+}

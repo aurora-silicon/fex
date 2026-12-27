@@ -1161,3 +1161,271 @@ TEST_CASE("AVXHighPromotion - a partial write or syscall kills a loop-carried ze
     CHECK(Result.SpillSlots == 0);
   }
 }
+
+TEST_CASE("AVXHighPromotion - expanded zero algebra, self-op zero tracking, 4-round cascade, and negative guards") {
+  SECTION("ProducesZero and TryFoldZeroVectorOp fold VBSL, VBlendMask, VUSDot, VSDot, VUQSub, VSQSub, VCMPGT, VEor3, VBcax, VUXTL, "
+          "VSMull") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 3);
+
+      E.SetCurrentCodeBlock(B[0]);
+      E._ContextClear(HighBegin, HighEnd - HighBegin);
+      E._Jump(B[1]);
+
+      E.SetCurrentCodeBlock(B[1]);
+      Ref X = E._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref Y = E._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      Ref Z0 = E._LoadContextFPR(OpSize::i128Bit, SlotOffset(0));
+      Ref Z1 = E._LoadContextFPR(OpSize::i128Bit, SlotOffset(1));
+
+      // VBSL(0, X, Y) -> Y; VBSL(X, 0, 0) -> 0
+      Ref BslPass = E._VBSL(OpSize::i128Bit, Z0, X, Y);
+      Ref BslZero = E._VBSL(OpSize::i128Bit, X, Z0, Z1);
+      E._StoreContextFPR(OpSize::i128Bit, BslZero, SlotOffset(0));
+
+      // VBlendMask(X, Y, 0) -> X; VBlendMask(0, 0, X) -> 0
+      Ref BlendPass = E._VBlendMask(OpSize::i128Bit, X, Y, Z0);
+      Ref BlendZero = E._VBlendMask(OpSize::i128Bit, Z0, Z1, X);
+      E._StoreContextFPR(OpSize::i128Bit, BlendZero, SlotOffset(1));
+
+      // VUSDot(Acc, 0, X) -> Acc; VUSDot(0, 0, X) -> 0; VSDot(0, X, 0) -> 0
+      Ref UsDotZero = E._VUSDot(OpSize::i128Bit, Z0, Z1, X);
+      Ref SDotZero = E._VSDot(OpSize::i128Bit, Z0, X, Z1);
+      E._StoreContextFPR(OpSize::i128Bit, UsDotZero, SlotOffset(2));
+      E._StoreContextFPR(OpSize::i128Bit, SDotZero, SlotOffset(3));
+
+      // VUQSub(0, X) -> 0; VSQSub(X, X) -> 0; VCMPGT(X, X) -> 0
+      Ref UqZero = E._VUQSub(OpSize::i128Bit, OpSize::i16Bit, Z0, X);
+      Ref SqSelf = E._VSQSub(OpSize::i128Bit, OpSize::i16Bit, X, X);
+      Ref CmpSelf = E._VCMPGT(OpSize::i128Bit, OpSize::i32Bit, X, X);
+      E._StoreContextFPR(OpSize::i128Bit, UqZero, SlotOffset(4));
+      E._StoreContextFPR(OpSize::i128Bit, SqSelf, SlotOffset(5));
+      E._StoreContextFPR(OpSize::i128Bit, CmpSelf, SlotOffset(6));
+
+      // VEor3(0, X, X) -> 0; VBcax(0, X, X) -> 0; VUXTL(0) -> 0; VSMull(0, X) -> 0
+      Ref Eor3Zero = E._VEor3(OpSize::i128Bit, Z0, X, X);
+      Ref BcaxZero = E._VBcax(OpSize::i128Bit, Z0, X, X);
+      Ref UxtlZero = E._VUXTL(OpSize::i128Bit, OpSize::i8Bit, Z0);
+      Ref SMullZero = E._VSMull(OpSize::i128Bit, OpSize::i16Bit, Z0, X);
+      E._StoreContextFPR(OpSize::i128Bit, Eor3Zero, SlotOffset(7));
+      E._StoreContextFPR(OpSize::i128Bit, BcaxZero, SlotOffset(8));
+      E._StoreContextFPR(OpSize::i128Bit, UxtlZero, SlotOffset(9));
+      E._StoreContextFPR(OpSize::i128Bit, SMullZero, SlotOffset(10));
+
+      Ref Keep = E._VAdd(OpSize::i128Bit, OpSize::i32Bit, BslPass, BlendPass);
+      Ref St = E._StoreRegister(Keep, OpSize::i128Bit);
+      St->Reg = PhysicalRegister(RegClass::FPRFixed, 3).Raw;
+
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B1 = Res.Find(1);
+    REQUIRE(B1 != nullptr);
+    CHECK(B1->NumPinnedFPRs == 0U);
+    CHECK(B1->HighLoads == 0U);
+    CHECK(B1->HighStores == 0U);
+  }
+
+  SECTION("Negative guards: VSQSub(0, X) and VBSL(X, 0, Y) must NOT fold to zero") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 2);
+
+      E.SetCurrentCodeBlock(B[0]);
+      E._ContextClear(HighBegin, HighEnd - HighBegin);
+      E._Jump(B[1]);
+
+      E.SetCurrentCodeBlock(B[1]);
+      Ref X = E._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref Y = E._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      Ref Z0 = E._LoadContextFPR(OpSize::i128Bit, SlotOffset(0));
+
+      // Signed saturating 0 -s X == -X (nonzero for X != 0).
+      Ref NegX = E._VSQSub(OpSize::i128Bit, OpSize::i16Bit, Z0, X);
+      E._StoreContextFPR(OpSize::i128Bit, NegX, SlotOffset(0));
+
+      // VBSL(Mask=X, True=0, False=Y) == ~X & Y (nonzero for ~X & Y != 0).
+      Ref MaskedY = E._VBSL(OpSize::i128Bit, X, Z0, Y);
+      E._StoreContextFPR(OpSize::i128Bit, MaskedY, SlotOffset(1));
+      EmitExit(E);
+    });
+
+    const auto* B1 = Res.Find(1);
+    REQUIRE(B1 != nullptr);
+    CHECK(B1->HighLoads == 0U);
+    CHECK(B1->HighStores == 2U);
+  }
+
+  SECTION("4-round RemoveRedundantZeroes convergence eliminates 3-hop reverse-order loop zero cascade") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 3);
+
+      E.SetCurrentCodeBlock(B[0]);
+      E._ContextClear(HighBegin, HighEnd - HighBegin);
+      E._Jump(B[1]);
+
+      // Reverse-order cascade: each round proves one more slot zero via VAdd(0, R) -> R and VXor(R, R) -> 0.
+      E.SetCurrentCodeBlock(B[1]);
+      Ref R1 = E._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref R2 = E._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      Ref R3 = E._LoadRegister(3, RegClass::FPR, OpSize::i128Bit);
+
+      Ref L2 = E._LoadContextFPR(OpSize::i128Bit, SlotOffset(2));
+      Ref S3 = E._VXor(OpSize::i128Bit, E._VAdd(OpSize::i128Bit, OpSize::i32Bit, L2, R3), R3);
+      E._StoreContextFPR(OpSize::i128Bit, S3, SlotOffset(3));
+
+      Ref L1 = E._LoadContextFPR(OpSize::i128Bit, SlotOffset(1));
+      Ref S2 = E._VXor(OpSize::i128Bit, E._VAdd(OpSize::i128Bit, OpSize::i32Bit, L1, R2), R2);
+      E._StoreContextFPR(OpSize::i128Bit, S2, SlotOffset(2));
+
+      Ref L0 = E._LoadContextFPR(OpSize::i128Bit, SlotOffset(0));
+      Ref S1 = E._VXor(OpSize::i128Bit, E._VAdd(OpSize::i128Bit, OpSize::i32Bit, L0, R1), R1);
+      E._StoreContextFPR(OpSize::i128Bit, S1, SlotOffset(1));
+
+      Ref Cond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(Cond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[2]);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B1 = Res.Find(1);
+    REQUIRE(B1 != nullptr);
+    CHECK(B1->NumPinnedFPRs == 0U);
+    CHECK(B1->HighLoads == 0U);
+    CHECK(B1->HighStores == 0U);
+  }
+}
+
+TEST_CASE("AVXHighPromotion - loop-to-acyclic handoff via acyclic RegionDirtySlots") {
+  SECTION("Dirty loop feeding acyclic diamond that clears at exit eliminates spill and reload on handoff") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 6);
+
+      // B0: preheader -> B1 (loop)
+      E.SetCurrentCodeBlock(B[0]);
+      E._Jump(B[1]);
+
+      // B1: loop RMW slot 0 -> {B1, B2}
+      E.SetCurrentCodeBlock(B[1]);
+      EmitHighRMW(E, 0);
+      Ref LoopCond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(LoopCond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      // B2 -> {B3, B4} -> B5 (acyclic diamond reading/writing slot 0, ending with ContextClear + Exit).
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRMW(E, 0);
+      Ref BranchCond = E._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(BranchCond, E._InlineConstant(0), B[3], B[4], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[3]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[5]);
+
+      E.SetCurrentCodeBlock(B[4]);
+      EmitHighRMW(E, 0);
+      E._Jump(B[5]);
+
+      E.SetCurrentCodeBlock(B[5]);
+      EmitHighRead(E, 0);
+      E._ContextClear(HighBegin, HighEnd - HighBegin);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    // Walk B0 -> Entry -> Loop -> AcyclicHeader -> {BranchA, BranchB} -> Merge -> ClearSuffix
+    // (block IDs are compacted when EliminateMatchingLoopHandoffs unlinks the spill/reload pair).
+    const auto* B0 = Res.Find(0);
+    REQUIRE(B0 != nullptr);
+    REQUIRE(B0->Succs.size() == 1U);
+    const auto* Entry = Res.Find(B0->Succs[0]);
+    REQUIRE(Entry != nullptr);
+    CHECK(Entry->HighLoads == 1U);
+    CHECK(Entry->HighStores == 0U);
+    REQUIRE(Entry->Succs.size() == 1U);
+
+    const auto* Loop = Res.Find(Entry->Succs[0]);
+    REQUIRE(Loop != nullptr);
+    REQUIRE(Loop->Succs.size() == 2U);
+    CHECK(Loop->PinnedFPRSlots == 1ULL);
+    CHECK(Loop->HighLoads == 0U);
+    CHECK(Loop->HighStores == 0U);
+
+    // Direct handoff from Loop to AcyclicHeader with ZERO intermediate spill or reload blocks!
+    const uint32_t AcyclicHdrID = Loop->Succs[0] == Loop->ID ? Loop->Succs[1] : Loop->Succs[0];
+    const auto* AcyclicHdr = Res.Find(AcyclicHdrID);
+    REQUIRE(AcyclicHdr != nullptr);
+    CHECK(AcyclicHdr->PinnedFPRSlots == 1ULL);
+    CHECK(AcyclicHdr->HighLoads == 0U);
+    CHECK(AcyclicHdr->HighStores == 0U);
+    REQUIRE(AcyclicHdr->Succs.size() == 2U);
+
+    uint32_t TotalHighLoads = 0;
+    uint32_t TotalHighStores = 0;
+    uint32_t PromotedBlocks = 0;
+    for (const auto& B : Res.Blocks) {
+      TotalHighLoads += B.HighLoads;
+      TotalHighStores += B.HighStores;
+      if (B.PinnedFPRSlots == 1ULL) {
+        ++PromotedBlocks;
+      }
+    }
+    CHECK(PromotedBlocks == 5U);
+    CHECK(TotalHighLoads == 1U);  // Only the single loop-entry load (zero handoff reload!)
+    CHECK(TotalHighStores == 0U); // Zero handoff spill and zero exit spill (killed by ContextClear)!
+  }
+
+  SECTION("Negative guard: dirty loop feeding read-only acyclic diamond with live-out exit MUST preserve loop exit spill") {
+    const auto Res = RunAVXHighAndRA([](IREmitter& E) {
+      auto B = CreateBlocks(E, 7);
+
+      // B0 -> B1 (dirty loop RMW slot 0)
+      E.SetCurrentCodeBlock(B[0]);
+      E._Jump(B[1]);
+
+      E.SetCurrentCodeBlock(B[1]);
+      EmitHighRMW(E, 0);
+      Ref LoopCond = E._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(LoopCond, E._InlineConstant(0), B[1], B[2], CondClass::NEQ, OpSize::i64Bit);
+
+      // B2 -> {B3, B4} -> B5 -> B6: read-only acyclic diamond (does NOT overwrite slot 0; B6 exits live-out).
+      E.SetCurrentCodeBlock(B[2]);
+      EmitHighRead(E, 0);
+      Ref BranchCond = E._LoadRegister(1, RegClass::GPR, OpSize::i64Bit);
+      E._CondJump(BranchCond, E._InlineConstant(0), B[3], B[4], CondClass::NEQ, OpSize::i64Bit);
+
+      E.SetCurrentCodeBlock(B[3]);
+      EmitHighRead(E, 0);
+      E._Jump(B[5]);
+
+      E.SetCurrentCodeBlock(B[4]);
+      EmitHighRead(E, 0);
+      E._Jump(B[5]);
+
+      E.SetCurrentCodeBlock(B[5]);
+      EmitHighRead(E, 0);
+      E._Jump(B[6]);
+
+      E.SetCurrentCodeBlock(B[6]);
+      EmitExit(E);
+    });
+
+    CHECK(Res.SpillSlots == 0U);
+    const auto* B1 = Res.Find(1);
+    REQUIRE(B1 != nullptr);
+    CHECK(B1->PinnedFPRSlots == 1ULL);
+
+    // Since the read-only diamond does not spill or kill slot 0 before exiting at B6,
+    // slot 0 MUST be spilled to CPUState.avx_high[0] on at least one block along the exit path.
+    uint32_t TotalHighStores = 0;
+    for (const auto& B : Res.Blocks) {
+      TotalHighStores += B.HighStores;
+    }
+    CHECK(TotalHighStores >= 1U);
+  }
+}

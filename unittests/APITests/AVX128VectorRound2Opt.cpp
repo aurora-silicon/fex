@@ -1506,4 +1506,599 @@ TEST_CASE("VectorOps Round-2 self-operand collapses and VBSL boolean algebra", "
   }
 }
 
+TEST_CASE("AVX128 Round-3 clean-zero VZEROUPPER/VZEROALL elision and dirty-write negative guards", "[AVX128VectorRound2Opt]") {
+  auto AppendBytes = [](fextl::vector<uint8_t>& Out, std::initializer_list<uint8_t> Bytes) {
+    Out.insert(Out.end(), Bytes.begin(), Bytes.end());
+  };
+
+  for (const auto& Mode : kModes) {
+    DYNAMIC_SECTION(Mode.Name) {
+      JITEnv Env(Mode, true);
+
+      // 1. Duplicate vzeroupper; vzeroupper emits only 1 bulk clear block (8 stp q clears, not 16).
+      {
+        fextl::vector<uint8_t> Code;
+        AppendBytes(Code, {0xC5, 0xF8, 0x77}); // vzeroupper
+        AppendBytes(Code, {0xC5, 0xF8, 0x77}); // vzeroupper (elided)
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+        if (!Mode.EnableSVE256) {
+          size_t CtxPairClears = 0;
+          for (const auto& Line : Env.Capture.Lines) {
+            if (Line.find("stp q") != std::string_view::npos && Line.find("[x28, #") != std::string_view::npos) {
+              ++CtxPairClears;
+            }
+          }
+          CHECK(CtxPairClears == 8);
+        }
+#endif
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          for (uint32_t r = 0; r < 16; ++r) {
+            Env.SetYmm(r, {0x1111ULL + r, 0x2222ULL + r, 0xDEAD'BEEFULL + r, 0xCAFE'BABEULL + r});
+          }
+          Env.Execute();
+          for (uint32_t r = 0; r < 16; ++r) {
+            const auto Got = Env.GetYmm(r);
+            CHECK(Got[0] == 0x1111ULL + r);
+            CHECK(Got[1] == 0x2222ULL + r);
+            CHECK(Got[2] == 0ULL);
+            CHECK(Got[3] == 0ULL);
+          }
+        }
+      }
+
+      // 2. Post-vzeroupper 128-bit VEX op skips redundant avx_high store and feeds 256-bit zero-high ALU without high load.
+      {
+        fextl::vector<uint8_t> Code;
+        AppendBytes(Code, {0xC5, 0xF8, 0x77}); // vzeroupper
+        AppendVPAddD(Code, false, 0, 1, 2);    // vpaddd xmm0, xmm1, xmm2 (clean-zero upper half)
+        AppendVPAddD(Code, true, 3, 0, 4);     // vpaddd ymm3, ymm0, ymm4 (both highs known zero!)
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+        if (!Mode.EnableSVE256) {
+          size_t HighLoads = 0;
+          for (const auto& Line : Env.Capture.Lines) {
+            if (Line.find("ldr q") != std::string_view::npos && Line.find("[x28, #") != std::string_view::npos) {
+              ++HighLoads;
+            }
+          }
+          CHECK(HighLoads == 0);
+        }
+#endif
+        if (Env.CanExecute) {
+          const YmmVal V1 = MakeDwords({1, 2, 3, 4, 0xDEAD, 0xBEEF, 0xCAFE, 0xBABE});
+          const YmmVal V2 = MakeDwords({10, 20, 30, 40, 0x1234, 0x5678, 0x9ABC, 0xDEF0});
+          const YmmVal V4 = MakeDwords({100, 200, 300, 400, 0x5555, 0x6666, 0x7777, 0x8888});
+          Env.ResetRunState();
+          Env.SetYmm(1, V1);
+          Env.SetYmm(2, V2);
+          Env.SetYmm(4, V4);
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == MakeDwords({11, 22, 33, 44, 0, 0, 0, 0}));
+          CHECK(Env.GetYmm(3) == MakeDwords({111, 222, 333, 444, 0, 0, 0, 0}));
+        }
+      }
+
+      // 3. Negative guards: non-zero upper-half write after vzeroupper MUST be cleared by a subsequent 128-bit VEX op or vzeroupper.
+      {
+        // 3a: vzeroupper -> vinserti128 ymm0 (dirty high!) -> vpaddd xmm0 -> ymm0.high MUST be 0!
+        fextl::vector<uint8_t> Code;
+        AppendBytes(Code, {0xC5, 0xF8, 0x77}); // vzeroupper
+        AppendVInsertI128(Code, 0, 1, 2, 1);   // ymm0.high = xmm2 (non-zero!)
+        AppendVPAddD(Code, false, 0, 1, 2);    // vpaddd xmm0, xmm1, xmm2 -> MUST zero ymm0.high
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.SetYmm(1, MakeDwords({1, 2, 3, 4, 0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD}));
+          Env.SetYmm(2, MakeDwords({5, 6, 7, 8, 0x1111, 0x2222, 0x3333, 0x4444}));
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == MakeDwords({6, 8, 10, 12, 0, 0, 0, 0}));
+        }
+
+        // 3b: vzeroupper -> vinserti128 ymm0 (dirty high!) -> vzeroupper -> MUST NOT skip second vzeroupper!
+        Code.clear();
+        AppendBytes(Code, {0xC5, 0xF8, 0x77}); // vzeroupper
+        AppendVInsertI128(Code, 0, 1, 2, 1);   // ymm0.high = xmm2 (non-zero!)
+        AppendBytes(Code, {0xC5, 0xF8, 0x77}); // vzeroupper
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.SetYmm(1, MakeDwords({1, 2, 3, 4, 0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD}));
+          Env.SetYmm(2, MakeDwords({5, 6, 7, 8, 0x1111, 0x2222, 0x3333, 0x4444}));
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == MakeDwords({1, 2, 3, 4, 0, 0, 0, 0}));
+        }
+
+        // 3c: vinserti128 ymm0 -> vpxor xmm0, xmm0, xmm0 (dirty zero) -> vzeroupper -> ymm0.high MUST be 0!
+        Code.clear();
+        AppendVInsertI128(Code, 0, 1, 2, 1);
+        AppendVPXor(Code, false, 0, 0, 0);
+        AppendBytes(Code, {0xC5, 0xF8, 0x77});
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.SetYmm(1, MakeDwords({1, 2, 3, 4, 0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD}));
+          Env.SetYmm(2, MakeDwords({5, 6, 7, 8, 0x1111, 0x2222, 0x3333, 0x4444}));
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == MakeDwords({0, 0, 0, 0, 0, 0, 0, 0}));
+          CHECK(Env.GetYmm(1)[2] == 0ULL);
+          CHECK(Env.GetYmm(1)[3] == 0ULL);
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("AVX128 Round-3 VPGATHER all-zero mask and single-half zero mask fault-free paths", "[AVX128VectorRound2Opt]") {
+  auto AppendBytes = [](fextl::vector<uint8_t>& Out, std::initializer_list<uint8_t> Bytes) {
+    Out.insert(Out.end(), Bytes.begin(), Bytes.end());
+  };
+
+  for (const auto& Mode : kModes) {
+    DYNAMIC_SECTION(Mode.Name) {
+      JITEnv Env(Mode, true);
+
+      // Populate DataBuf with distinct 32-bit values at indices 0..31.
+      std::array<uint32_t, 32> Table {};
+      for (uint32_t i = 0; i < 32; ++i) {
+        Table[i] = 0xA000'0000U + i * 0x101U;
+      }
+      std::memcpy(Env.DataBuf, Table.data(), sizeof(Table));
+
+      // 1. All-zero mask on vpgatherdd (256b), vpgatherqd (256b & 128b), vpgatherqq (256b) with NULL RDI = 0 -> ZERO loads, ZERO faults!
+      const YmmVal OrigDst =
+        MakeDwords({0x1111'0001U, 0x1111'0002U, 0x1111'0003U, 0x1111'0004U, 0x2222'0005U, 0x2222'0006U, 0x2222'0007U, 0x2222'0008U});
+      const YmmVal BadIdx =
+        MakeDwords({0x3000'0000U, 0x3000'0001U, 0x3000'0002U, 0x3000'0003U, 0x3000'0004U, 0x3000'0005U, 0x3000'0006U, 0x3000'0007U});
+
+      struct ZeroGatherCase {
+        const char* Name;
+        std::initializer_list<uint8_t> Bytes;
+        YmmVal ExpectedDest;
+      };
+      const std::array<ZeroGatherCase, 4> ZeroCases {{
+        {"vpgatherdd_256", {0xC4, 0xE2, 0x6D, 0x90, 0x04, 0x8F}, OrigDst},
+        {"vpgatherqd_256", {0xC4, 0xE2, 0x6D, 0x91, 0x04, 0x8F}, MakeDwords({0x1111'0001U, 0x1111'0002U, 0x1111'0003U, 0x1111'0004U, 0, 0, 0, 0})},
+        {"vpgatherqd_128", {0xC4, 0xE2, 0x69, 0x91, 0x04, 0x8F}, MakeDwords({0x1111'0001U, 0x1111'0002U, 0, 0, 0, 0, 0, 0})},
+        {"vpgatherqq_256", {0xC4, 0xE2, 0xED, 0x91, 0x04, 0xCF}, OrigDst},
+      }};
+
+      for (const auto& C : ZeroCases) {
+        fextl::vector<uint8_t> Code;
+        AppendVPXor(Code, false, 2, 2, 2); // ymm2 = 0 (all-zero mask)
+        AppendBytes(Code, C.Bytes);
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+        if (!Mode.EnableSVE256) {
+          // Zero scalar memory loads from [x0..] (guest RDI).
+          CHECK(CountContaining(Env.Capture.Lines, "ldr w") == 0);
+          CHECK(CountContaining(Env.Capture.Lines, "ldr s") == 0);
+        }
+#endif
+        if (Env.CanExecute) {
+          Env.ResetRunState(/*RDI=*/0);
+          Env.SetYmm(0, OrigDst);
+          Env.SetYmm(1, BadIdx);
+          Env.SetYmm(
+            2, MakeDwords({0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU}));
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == C.ExpectedDest);
+          CHECK(Env.GetYmm(2) == YmmVal {0, 0, 0, 0});
+        }
+      }
+
+      // 2. Single-half zero mask on 256-bit vpgatherdd: low-only active (high half has unmapped indices -> MUST NOT fault!).
+      {
+        fextl::vector<uint8_t> Code;
+        AppendVMovDQA(Code, false, 2, 3);                        // ymm2 = [xmm3, 0] (high mask known zero!)
+        AppendBytes(Code, {0xC4, 0xE2, 0x6D, 0x90, 0x04, 0x8F}); // vpgatherdd ymm0, [rdi + ymm1*4], ymm2
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          const YmmVal Idx = MakeDwords({1, 5, 9, 13, 0x3000'0000U, 0x3000'0001U, 0x3000'0002U, 0x3000'0003U});
+          const YmmVal Mask =
+            MakeDwords({0x8000'0000U, 0x0000'0000U, 0xFFFF'FFFFU, 0x8000'0001U, 0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU});
+          Env.ResetRunState(Env.DataAddr());
+          Env.SetYmm(0, OrigDst);
+          Env.SetYmm(1, Idx);
+          Env.SetYmm(3, Mask);
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == MakeDwords({Table[1], 0x1111'0002U, Table[9], Table[13], 0x2222'0005U, 0x2222'0006U, 0x2222'0007U, 0x2222'0008U}));
+          CHECK(Env.GetYmm(2) == YmmVal {0, 0, 0, 0});
+        }
+      }
+
+      // 3. Single-half zero mask on 256-bit vpgatherdd: high-only active (low half has unmapped indices -> MUST NOT fault!).
+      {
+        fextl::vector<uint8_t> Code;
+        AppendVPXor(Code, false, 2, 2, 2);                       // ymm2 = 0
+        AppendVInsertI128(Code, 2, 2, 3, 1);                     // ymm2 = [0, xmm3] (low mask known zero!)
+        AppendBytes(Code, {0xC4, 0xE2, 0x6D, 0x90, 0x04, 0x8F}); // vpgatherdd ymm0, [rdi + ymm1*4], ymm2
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          const YmmVal Idx = MakeDwords({0x3000'0000U, 0x3000'0001U, 0x3000'0002U, 0x3000'0003U, 2, 6, 10, 14});
+          const YmmVal Mask = MakeDwords({0xFFFF'FFFFU, 0x8000'0000U, 0x0000'0000U, 0x8000'0005U, 0, 0, 0, 0});
+          Env.ResetRunState(Env.DataAddr());
+          Env.SetYmm(0, OrigDst);
+          Env.SetYmm(1, Idx);
+          Env.SetYmm(3, Mask);
+          Env.Execute();
+          CHECK(Env.GetYmm(0) ==
+                MakeDwords({0x1111'0001U, 0x1111'0002U, 0x1111'0003U, 0x1111'0004U, Table[2], Table[6], 0x2222'0007U, Table[14]}));
+          CHECK(Env.GetYmm(2) == YmmVal {0, 0, 0, 0});
+        }
+      }
+
+      // 4. Active 256-bit vpgatherqd: gathers 4 dwords into xmm0 and zeroes ymm0[255:128] without loading dead high halves.
+      {
+        fextl::vector<uint8_t> Code;
+        AppendBytes(Code, {0xC4, 0xE2, 0x6D, 0x91, 0x04, 0x8F}); // vpgatherqd xmm0, [rdi + ymm1*4], xmm2
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          const YmmVal Idx64 {3ULL, 7ULL, 11ULL, 15ULL};
+          const YmmVal Mask =
+            MakeDwords({0x8000'0000U, 0x0000'0000U, 0xFFFF'FFFFU, 0x8000'0000U, 0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU, 0xFFFF'FFFFU});
+          Env.ResetRunState(Env.DataAddr());
+          Env.SetYmm(0, OrigDst);
+          Env.SetYmm(1, Idx64);
+          Env.SetYmm(2, Mask);
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == MakeDwords({Table[3], 0x1111'0002U, Table[11], Table[15], 0, 0, 0, 0}));
+          CHECK(Env.GetYmm(2) == YmmVal {0, 0, 0, 0});
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("AVX128 Round-3 MOVMSKB low-half folds, zero-MSR VTESTP/VPTEST, VPERMQ, VPALIGNR, Extend, Mul, and identical-halves", "[AVX128Vec"
+                                                                                                                                "torRound2O"
+                                                                                                                                "pt]") {
+  auto AppendBytes = [](fextl::vector<uint8_t>& Out, std::initializer_list<uint8_t> Bytes) {
+    Out.insert(Out.end(), Bytes.begin(), Bytes.end());
+  };
+
+  for (const auto& Mode : kModes) {
+    DYNAMIC_SECTION(Mode.Name) {
+      JITEnv Env(Mode, true);
+
+      // 1. VPMOVMSKB with low-zero and low-all-ones halves.
+      for (bool LowAllOnes : {false, true}) {
+        fextl::vector<uint8_t> Code;
+        if (LowAllOnes) {
+          AppendVPCmpEqB(Code, false, 1, 1, 1); // xmm1 = all-ones
+        } else {
+          AppendVPXor(Code, false, 1, 1, 1); // xmm1 = 0
+        }
+        AppendVInsertI128(Code, 1, 1, 2, 1); // ymm1 = [0 or ~0, xmm2]
+        AppendVPMovMskB(Code, true, 0, 1);   // vpmovmskb eax, ymm1
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          std::array<uint8_t, 32> Bytes {};
+          uint32_t ExpHi = 0;
+          for (uint32_t i = 0; i < 16; ++i) {
+            const bool Set = ((i * 5 + (LowAllOnes ? 1 : 0)) % 3) == 0;
+            Bytes[i] = Set ? static_cast<uint8_t>(0x80U | i) : static_cast<uint8_t>(i);
+            if (Set) {
+              ExpHi |= 1U << i;
+            }
+          }
+          Env.ResetRunState();
+          Env.SetYmm(2, MakeBytes(Bytes));
+          Env.Execute();
+          const uint32_t Expected = (ExpHi << 16) | (LowAllOnes ? 0xFFFFU : 0U);
+          CHECK(Env.GetRAX() == Expected);
+        }
+      }
+
+      // 2. Zero-MSR VTESTPS / VTESTPD / VPTEST with known-zero Src1 (both FlagM and Baseline).
+      {
+        fextl::vector<uint8_t> Code;
+        AppendVPXor(Code, false, 0, 0, 0); // ymm0 = 0
+        AppendVTestPS(Code, true, 0, 1);   // vtestps ymm0, ymm1 -> ZF=1, CF=all-sign-zero(ymm1)
+        AppendSaveFlagsRet(Code);
+        Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+        if (!Mode.EnableSVE256) {
+          CHECK(CountContaining(Env.Capture.Lines, "msr nzcv") == 0);
+        }
+#endif
+        if (Env.CanExecute) {
+          const std::array<std::pair<YmmVal, bool>, 4> Cases {{
+            {MakeDwords({0, 0, 0, 0, 0, 0, 0, 0}), true},
+            {MakeDwords({0x7FFF'FFFFU, 0x3F80'0000U, 0, 1, 0x7FFF'FFFFU, 2, 3, 4}), true},
+            {MakeDwords({0x8000'0000U, 0, 0, 0, 0, 0, 0, 0}), false},
+            {MakeDwords({0, 0, 0, 0, 0, 0, 0, 0xBF80'0000U}), false},
+          }};
+          for (const auto& [V1, ExpCF] : Cases) {
+            Env.ResetRunState();
+            Env.SetYmm(1, V1);
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(/*ZF=*/true, ExpCF));
+          }
+        }
+      }
+      {
+        // 128-bit VPTEST with known-zero Src1 skips dead loads and sets ZF=1, CF=(xmm1==0) with zero msr nzcv.
+        fextl::vector<uint8_t> Code;
+        AppendVPXor(Code, false, 0, 0, 0);
+        AppendVPTest(Code, false, 0, 1);
+        AppendSaveFlagsRet(Code);
+        Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+        if (!Mode.EnableSVE256) {
+          CHECK(CountContaining(Env.Capture.Lines, "msr nzcv") == 0);
+        }
+#endif
+        if (Env.CanExecute) {
+          const std::array<std::pair<YmmVal, bool>, 3> Cases {{
+            {YmmVal {0, 0, 0xDEAD'BEEFULL, 0xCAFE'BABEULL}, true}, // upper half ignored in 128-bit!
+            {YmmVal {1, 0, 0, 0}, false},
+            {YmmVal {0, 0x8000'0000'0000'0000ULL, 0, 0}, false},
+          }};
+          for (const auto& [V1, ExpCF] : Cases) {
+            Env.ResetRunState();
+            Env.SetYmm(1, V1);
+            Env.Execute();
+            CHECK((Env.GetRAX() & RFLAG_TEST_MASK) == ExpectedTestFlags(/*ZF=*/true, ExpCF));
+          }
+        }
+      }
+
+      // 3. VPERMQ on zero-upper-half source (0xA8, 0xA9, 0xA2, 0xA6, 0xAA) and broadcast identical-halves source (0xE1).
+      {
+        const YmmVal Src {0x1111'2222'3333'4444ULL, 0x5555'6666'7777'8888ULL, 0xDEAD'BEEF'CAFE'BABEULL, 0x9999'AAAA'BBBB'CCCCULL};
+        struct VPermQCase {
+          uint8_t Imm;
+          YmmVal Exp;
+        };
+        const std::array<VPermQCase, 5> ZeroHighCases {{
+          {0xA8, {Src[0], 0, 0, 0}},
+          {0xA9, {Src[1], 0, 0, 0}},
+          {0xA2, {0, Src[0], 0, 0}},
+          {0xA6, {0, Src[1], 0, 0}},
+          {0xAA, {0, 0, 0, 0}},
+        }};
+        for (const auto& C : ZeroHighCases) {
+          fextl::vector<uint8_t> Code;
+          AppendVMovDQA(Code, false, 1, 3);                         // ymm1 = [xmm3, 0]
+          AppendBytes(Code, {0xC4, 0xE3, 0xFD, 0x00, 0xC1, C.Imm}); // vpermq ymm0, ymm1, Imm
+          AppendRet(Code);
+          Env.CompileOnly(Code);
+          if (Env.CanExecute) {
+            Env.ResetRunState();
+            Env.SetYmm(3, Src);
+            Env.Execute();
+            CHECK(Env.GetYmm(0) == C.Exp);
+          }
+        }
+
+        // Identical halves vpermq 0xE1 ([1, 0, 2, 3] -> [Src[1], Src[0], Src[0], Src[1]]).
+        fextl::vector<uint8_t> Code;
+        AppendVInsertI128(Code, 1, 3, 3, 1); // ymm1 = [xmm3, xmm3]
+        AppendBytes(Code, {0xC4, 0xE3, 0xFD, 0x00, 0xC1, 0xE1});
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.SetYmm(3, Src);
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == YmmVal {Src[1], Src[0], Src[0], Src[1]});
+        }
+      }
+
+      // 4. VPALIGNR with known-zero Src1 (Index=8, 12 scalar DUP) and identical halves.
+      for (uint8_t Shift : {uint8_t {8}, uint8_t {12}}) {
+        fextl::vector<uint8_t> Code;
+        AppendVPXor(Code, false, 1, 1, 1);                        // ymm1 = 0
+        AppendVInsertI128(Code, 2, 3, 3, 1);                      // ymm2 = [xmm3, xmm3]
+        AppendBytes(Code, {0xC4, 0xE3, 0x75, 0x0F, 0xC2, Shift}); // vpalignr ymm0, ymm1, ymm2, Shift
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          std::array<uint8_t, 32> InBytes {};
+          for (uint32_t i = 0; i < 16; ++i) {
+            InBytes[i] = static_cast<uint8_t>(0x30U + i);
+          }
+          std::array<uint8_t, 32> ExpBytes {};
+          for (uint32_t i = 0; i < 16 - Shift; ++i) {
+            ExpBytes[i] = InBytes[i + Shift];
+            ExpBytes[16 + i] = InBytes[i + Shift];
+          }
+          Env.ResetRunState();
+          Env.SetYmm(3, MakeBytes(InBytes));
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == MakeBytes(ExpBytes));
+        }
+      }
+
+      // 5. ExtendVectorElements: VPMOVSXWD all-ones -> all-ones; NEGATIVE GUARD: VPMOVZXWD all-ones -> 0x0000FFFF lanes!
+      {
+        fextl::vector<uint8_t> Code;
+        AppendVPCmpEqD(Code, false, 1, 1, 1);              // xmm1 = all-ones
+        AppendBytes(Code, {0xC4, 0xE2, 0x7D, 0x23, 0xC1}); // vpmovsxwd ymm0, xmm1
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.Execute();
+          CHECK(Env.GetYmm(0) == YmmVal {~0ULL, ~0ULL, ~0ULL, ~0ULL});
+        }
+
+        Code.clear();
+        AppendVPCmpEqD(Code, false, 1, 1, 1);              // xmm1 = all-ones
+        AppendBytes(Code, {0xC4, 0xE2, 0x7D, 0x33, 0xC1}); // vpmovzxwd ymm0, xmm1
+        AppendRet(Code);
+        Env.CompileOnly(Code);
+        if (Env.CanExecute) {
+          Env.ResetRunState();
+          Env.Execute();
+          CHECK(Env.GetYmm(0) ==
+                MakeDwords({0x0000'FFFFU, 0x0000'FFFFU, 0x0000'FFFFU, 0x0000'FFFFU, 0x0000'FFFFU, 0x0000'FFFFU, 0x0000'FFFFU, 0x0000'FFFFU}));
+        }
+      }
+
+      // 6. VPMULHW / VPMULHRSW / VPMADDWD / VPMADDUBSW / VPDPBUSD per-half known-zero short-circuits.
+      {
+        const YmmVal A =
+          MakeDwords({0x0003'0002U, 0xFFFE'0004U, 0x4000'4000U, 0x8000'8000U, 0x1234'5678U, 0x9ABC'DEF0U, 0x5555'AAAAU, 0x7FFF'8001U});
+        const YmmVal B =
+          MakeDwords({0x0005'0006U, 0x0007'FFFCU, 0x4000'4000U, 0x8000'8000U, 0x1111'2222U, 0x3333'4444U, 0x5555'6666U, 0x7777'8888U});
+
+        // vpmaddwd with ymm1.high == 0 -> ymm0.high MUST be 0, ymm0.low matches exact i16*i16 pairwise sums.
+        {
+          fextl::vector<uint8_t> Code;
+          AppendVMovDQA(Code, false, 1, 3);            // ymm1 = [xmm3, 0]
+          AppendBytes(Code, {0xC5, 0xF5, 0xF5, 0xC2}); // vpmaddwd ymm0, ymm1, ymm2
+          AppendRet(Code);
+          Env.CompileOnly(Code);
+          if (Env.CanExecute) {
+            Env.ResetRunState();
+            Env.SetYmm(3, A);
+            Env.SetYmm(2, B);
+            Env.Execute();
+            std::array<uint32_t, 8> Exp {};
+            for (size_t i = 0; i < 4; ++i) {
+              const auto AD = ToDwords(A)[i];
+              const auto BD = ToDwords(B)[i];
+              const int32_t A0 = static_cast<int16_t>(AD & 0xFFFFU);
+              const int32_t A1 = static_cast<int16_t>(AD >> 16);
+              const int32_t B0 = static_cast<int16_t>(BD & 0xFFFFU);
+              const int32_t B1 = static_cast<int16_t>(BD >> 16);
+              Exp[i] = static_cast<uint32_t>(A0 * B0 + A1 * B1);
+            }
+            CHECK(Env.GetYmm(0) == MakeDwords(Exp));
+          }
+        }
+
+        // vpmulhrsw with ymm1.high == 0 -> ymm0.high == 0, ymm0.low exact rounding high multiply.
+        {
+          fextl::vector<uint8_t> Code;
+          AppendVMovDQA(Code, false, 1, 3);
+          AppendBytes(Code, {0xC4, 0xE2, 0x75, 0x0B, 0xC2}); // vpmulhrsw ymm0, ymm1, ymm2
+          AppendRet(Code);
+          Env.CompileOnly(Code);
+          if (Env.CanExecute) {
+            Env.ResetRunState();
+            Env.SetYmm(3, A);
+            Env.SetYmm(2, B);
+            Env.Execute();
+            std::array<uint16_t, 16> A16 {}, B16 {}, Exp16 {};
+            std::memcpy(A16.data(), A.data(), sizeof(A16));
+            std::memcpy(B16.data(), B.data(), sizeof(B16));
+            for (size_t i = 0; i < 8; ++i) {
+              const int32_t Prod = static_cast<int32_t>(static_cast<int16_t>(A16[i])) * static_cast<int32_t>(static_cast<int16_t>(B16[i]));
+              Exp16[i] = static_cast<uint16_t>(((Prod >> 14) + 1) >> 1);
+            }
+            YmmVal Exp {};
+            std::memcpy(Exp.data(), Exp16.data(), sizeof(Exp));
+            CHECK(Env.GetYmm(0) == Exp);
+          }
+        }
+
+        // vpdpbusds with ymm1.high == 0 -> high half preserves Acc (ymm0.high), low half accumulates saturating dot product!
+        {
+          fextl::vector<uint8_t> Code;
+          AppendVMovDQA(Code, false, 1, 3); // ymm1 = [xmm3, 0]
+          AppendVPDPBUSD(Code, true, true, 0, 1, 2);
+          AppendRet(Code);
+          Env.CompileOnly(Code);
+          if (Env.CanExecute) {
+            const YmmVal Acc = MakeDwords({10, 20, 30, 40, 0xDEAD'0001U, 0xDEAD'0002U, 0xDEAD'0003U, 0xDEAD'0004U});
+            const YmmVal AZeroHi {A[0], A[1], 0ULL, 0ULL};
+            Env.ResetRunState();
+            Env.SetYmm(0, Acc);
+            Env.SetYmm(3, A);
+            Env.SetYmm(2, B);
+            Env.Execute();
+            CHECK(Env.GetYmm(0) == RefVPDPBUSDS(Acc, AZeroHi, B));
+          }
+        }
+      }
+
+      // 7. Identical-halves unary/shift/shuffle (vpabsd, vpsrad, vpsrldq, vpshufhw, vpermilps) + vmovss reg-reg-reg.
+      {
+        const YmmVal In = MakeDwords({0x8000'0000U, 0xFFFF'FF80U, 0x1234'5678U, 0x8000'0001U, 0xDEAD, 0xBEEF, 0xCAFE, 0xBABE});
+
+        // vpabsd on [xmm3, xmm3]: only 1 abs vector op on AdvSIMD!
+        {
+          fextl::vector<uint8_t> Code;
+          AppendVInsertI128(Code, 1, 3, 3, 1);
+          AppendBytes(Code, {0xC4, 0xE2, 0x7D, 0x1E, 0xC1}); // vpabsd ymm0, ymm1
+          AppendRet(Code);
+          Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+          if (!Mode.EnableSVE256) {
+            CHECK(CountContaining(Env.Capture.Lines, "abs v") == 1);
+          }
+#endif
+          if (Env.CanExecute) {
+            Env.ResetRunState();
+            Env.SetYmm(3, In);
+            Env.Execute();
+            CHECK(Env.GetYmm(0) ==
+                  MakeDwords({0x8000'0000U, 0x0000'0080U, 0x1234'5678U, 0x7FFF'FFFFU, 0x8000'0000U, 0x0000'0080U, 0x1234'5678U, 0x7FFF'FFFFU}));
+          }
+        }
+
+        // vpsrad ymm0, ymm1, 7 on [xmm3, xmm3]: only 1 sshr vector op on AdvSIMD!
+        {
+          fextl::vector<uint8_t> Code;
+          AppendVInsertI128(Code, 1, 3, 3, 1);
+          AppendBytes(Code, {0xC5, 0xFD, 0x72, 0xE1, 0x07}); // vpsrad ymm0, ymm1, 7
+          AppendRet(Code);
+          Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+          if (!Mode.EnableSVE256) {
+            CHECK(CountContaining(Env.Capture.Lines, "sshr v") == 1);
+          }
+#endif
+          if (Env.CanExecute) {
+            Env.ResetRunState();
+            Env.SetYmm(3, In);
+            Env.Execute();
+            const auto D = ToDwords(In);
+            std::array<uint32_t, 8> Exp {};
+            for (size_t i = 0; i < 4; ++i) {
+              const uint32_t Shifted = static_cast<uint32_t>(static_cast<int32_t>(D[i]) >> 7);
+              Exp[i] = Shifted;
+              Exp[i + 4] = Shifted;
+            }
+            CHECK(Env.GetYmm(0) == MakeDwords(Exp));
+          }
+        }
+
+        // vmovss xmm0, xmm1, xmm1 (Src0 == Src1 reg-reg-reg): no element insert (`ins`), zeroes upper 128 bits.
+        {
+          fextl::vector<uint8_t> Code;
+          AppendBytes(Code, {0xC5, 0xF2, 0x10, 0xC1}); // vmovss xmm0, xmm1, xmm1
+          AppendRet(Code);
+          Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+          if (!Mode.EnableSVE256) {
+            CHECK(CountContaining(Env.Capture.Lines, "ins ") == 0);
+          }
+#endif
+          if (Env.CanExecute) {
+            Env.ResetRunState();
+            Env.SetYmm(1, In);
+            Env.Execute();
+            CHECK(Env.GetYmm(0) == YmmVal {In[0], In[1], 0ULL, 0ULL});
+          }
+        }
+      }
+    }
+  }
+}
+
 #endif
