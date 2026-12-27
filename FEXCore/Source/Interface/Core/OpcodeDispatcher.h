@@ -3387,6 +3387,8 @@ private:
     Swap64,
     // Reversed 32-bit lanes (SHADataShuffle / pshufd 0x1b) reused across SHA-1 message schedule ops.
     SHADataShuffle,
+    // SHA256MSG2 reads only the upper two words of its source.
+    SHA256Msg2High,
     Count,
   };
 

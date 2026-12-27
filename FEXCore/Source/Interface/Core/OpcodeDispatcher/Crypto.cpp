@@ -1110,9 +1110,16 @@ void OpDispatchBuilder::SHA256MSG2Op(OpcodeArgs) {
   }
 
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
-  Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-
-  auto Result = _VSha256U1(Dest, Src, Invalid());
+  // SHA256SU1 also adds three words from its middle operand and the low
+  // word of its last operand. Standalone SHA256MSG2 needs all four to be
+  // zero. Share the zero vector across updates and reuse the shuffle
+  // until the source register is written again.
+  Ref Zero = LoadZeroVector(OpSize::i128Bit);
+  Ref Msg = GetVectorPart(VectorOperandIndex(Op->Src[0]), VectorPart::SHA256Msg2High, [&]() {
+    Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+    return IsVectorKnownZero(Src) ? Zero : _VZip2(OpSize::i128Bit, OpSize::i64Bit, Zero, Src);
+  });
+  auto Result = _VSha256U1(Dest, Msg, Zero);
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
