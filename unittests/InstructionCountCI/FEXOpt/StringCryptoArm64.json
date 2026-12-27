@@ -380,7 +380,7 @@
     },
     "pcmpestrm 64-bit explicit length EqualEach": {
       "x86InstructionCount": 1,
-      "ExpectedInstructionCount": 39,
+      "ExpectedInstructionCount": 38,
       "x86Insts": [
         "db 0x66, 0x48, 0x0f, 0x3a, 0x60, 0xc1, 0x08"
       ],
@@ -418,10 +418,9 @@
         "cset x23, eq",
         "lsl x23, x23, #29",
         "bfi x23, x20, #28, #1",
-        "lsr x20, x21, #63",
-        "lsr x21, x22, #63",
+        "lsr x20, x22, #62",
+        "bfxil x20, x21, #63, #1",
         "orr x20, x23, x20, lsl #30",
-        "orr x20, x20, x21, lsl #31",
         "mov w26, #0x1",
         "msr nzcv, x20"
       ]

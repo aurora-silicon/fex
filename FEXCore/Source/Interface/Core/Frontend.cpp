@@ -2582,8 +2582,10 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
   };
 
   struct CalleeDecodeResult final {
-    std::array<X86Tables::DecodedInst, MAX_INLINED_LEAF_BODY_INSNS> Insts {};
-    std::array<bool, MAX_INLINED_LEAF_BODY_INSNS> IsNestedInst {};
+    // Each append writes both entries before advancing InstCount. Avoid clearing
+    // the entire instruction buffer even for a failed one-instruction probe.
+    std::array<X86Tables::DecodedInst, MAX_INLINED_LEAF_BODY_INSNS> Insts;
+    std::array<bool, MAX_INLINED_LEAF_BODY_INSNS> IsNestedInst;
     std::array<LocalLeafBlock, MAX_INLINED_LEAF_BLOCKS> Blocks {};
     size_t InstCount {0};
     size_t BlockCount {0};
@@ -2600,6 +2602,14 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     bool HasMemoryAccess {false};
     bool HasMemoryWrite {false};
     bool NeedsReturnAddrCheck {false};
+
+    void AppendBodyInst(LocalLeafBlock& LeafBlock, const X86Tables::DecodedInst& Inst, bool IsNested) {
+      Insts[InstCount] = Inst;
+      IsNestedInst[InstCount] = IsNested;
+      ++InstCount;
+      ++LeafBlock.Block.NumBodyInstructions;
+      ++TotalInstCount;
+    }
   };
 
   struct AddrRange final {
@@ -3328,7 +3338,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
           }
 
           const size_t RemInstsForC = MaxInsts - Out.TotalInstCount - 1;
-          CalleeDecodeResult CRes {};
+          CalleeDecodeResult CRes;
           if (!Self(Self, /*Depth=*/1, NestedTargetRIP, RemInstsForC, MaxBlocks, NestedForbidden.data(), NestedForbiddenCount, CRes)) {
             Failed = true;
             break;
@@ -3357,27 +3367,16 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
 
           // Case 1: Single-block straight-line C splices directly into CurBlock (0 extra blocks).
           if (CRes.BlockCount == 1 && CRes.Blocks[0].Block.Term == InlinedLeafTerm::Ret && !CBlock0Targeted) {
-            Out.Insts[Out.InstCount] = MakeSynthNestedCallOp(CNeedsPushPop ? 0x68 : 0x6A, NestedCallPC, NestedCallSize);
-            Out.IsNestedInst[Out.InstCount] = false; // Represents B's CALL PC for mid-block splitting
-            ++Out.InstCount;
-            ++CurBlock.Block.NumBodyInstructions;
-            ++Out.TotalInstCount;
+            // Represents B's CALL PC for mid-block splitting
+            Out.AppendBodyInst(CurBlock, MakeSynthNestedCallOp(CNeedsPushPop ? 0x68 : 0x6A, NestedCallPC, NestedCallSize), /*IsNested=*/false);
 
             for (size_t i = 0; i < CRes.InstCount; ++i) {
-              Out.Insts[Out.InstCount] = CRes.Insts[i];
-              Out.IsNestedInst[Out.InstCount] = true;
-              ++Out.InstCount;
-              ++CurBlock.Block.NumBodyInstructions;
-              ++Out.TotalInstCount;
+              Out.AppendBodyInst(CurBlock, CRes.Insts[i], /*IsNested=*/true);
             }
 
             if (CNeedsPushPop) {
               const auto& CRet = CRes.Blocks[0].Block.TermInst;
-              Out.Insts[Out.InstCount] = MakeSynthNestedCallOp(0xC3, CRet.PC, CRet.InstSize);
-              Out.IsNestedInst[Out.InstCount] = true;
-              ++Out.InstCount;
-              ++CurBlock.Block.NumBodyInstructions;
-              ++Out.TotalInstCount;
+              Out.AppendBodyInst(CurBlock, MakeSynthNestedCallOp(0xC3, CRet.PC, CRet.InstSize), /*IsNested=*/true);
             }
 
             if (CRes.HasLoop) {
@@ -3399,11 +3398,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
           }
 
           // Emit nested CALL boundary op at end of CurBlock's B-instructions.
-          Out.Insts[Out.InstCount] = MakeSynthNestedCallOp(CNeedsPushPop ? 0x68 : 0x6A, NestedCallPC, NestedCallSize);
-          Out.IsNestedInst[Out.InstCount] = false;
-          ++Out.InstCount;
-          ++CurBlock.Block.NumBodyInstructions;
-          ++Out.TotalInstCount;
+          Out.AppendBodyInst(CurBlock, MakeSynthNestedCallOp(CNeedsPushPop ? 0x68 : 0x6A, NestedCallPC, NestedCallSize), /*IsNested=*/false);
 
           std::array<uint8_t, MAX_INLINED_LEAF_BLOCKS> CBlockMap {};
           if (MergeC0) {
@@ -3438,20 +3433,12 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
             }
 
             for (uint8_t k = 0; k < CSrc.NumBodyInstructions; ++k) {
-              Out.Insts[Out.InstCount] = CRes.Insts[CSrc.BodyStartIndex + k];
-              Out.IsNestedInst[Out.InstCount] = true;
-              ++Out.InstCount;
-              ++Dst.Block.NumBodyInstructions;
-              ++Out.TotalInstCount;
+              Out.AppendBodyInst(Dst, CRes.Insts[CSrc.BodyStartIndex + k], /*IsNested=*/true);
             }
 
             if (CSrc.Term == InlinedLeafTerm::Ret) {
               if (CNeedsPushPop) {
-                Out.Insts[Out.InstCount] = MakeSynthNestedCallOp(0xC3, CSrc.TermInst.PC, CSrc.TermInst.InstSize);
-                Out.IsNestedInst[Out.InstCount] = true;
-                ++Out.InstCount;
-                ++Dst.Block.NumBodyInstructions;
-                ++Out.TotalInstCount;
+                Out.AppendBodyInst(Dst, MakeSynthNestedCallOp(0xC3, CSrc.TermInst.PC, CSrc.TermInst.InstSize), /*IsNested=*/true);
               }
               Dst.Block.Term = InlinedLeafTerm::Fallthrough;
               Dst.PendingTruePC = NestedNextRIP;
@@ -3494,11 +3481,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
           break;
         }
 
-        Out.Insts[Out.InstCount] = *DecodeInst;
-        Out.IsNestedInst[Out.InstCount] = false;
-        ++Out.InstCount;
-        ++CurBlock.Block.NumBodyInstructions;
-        ++Out.TotalInstCount;
+        Out.AppendBodyInst(CurBlock, *DecodeInst, /*IsNested=*/false);
         LeafPC = LeafEnd;
       }
 
@@ -3607,7 +3590,7 @@ bool Decoder::TryInlineTinyLeafCall(const uint8_t* BaseInstStream, uint64_t Call
     return true;
   };
 
-  CalleeDecodeResult OuterResult {};
+  CalleeDecodeResult OuterResult;
   const bool Matched = DecodeCalleeCFG(DecodeCalleeCFG, /*Depth=*/0, TargetRIP, MaxBodyInsns, MAX_INLINED_LEAF_BLOCKS, nullptr, 0, OuterResult);
 
   // Restore caller decoder state unconditionally.
