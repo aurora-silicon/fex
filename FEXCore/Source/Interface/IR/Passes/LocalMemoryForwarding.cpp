@@ -497,12 +497,78 @@ namespace {
       const auto* Op = UserOp->C<IROp_VInsElement>();
       return ArgIdx == IROp_VInsElement::SrcVector_Index && Op->SrcIdx == 0 && UserOp->ElementSize <= LoadSize;
     }
+    case OP_VFADD:
+    case OP_VFSUB:
+    case OP_VFMUL:
+    case OP_VFDIV: {
+      if (UserOp->Size != UserOp->ElementSize || UserOp->ElementSize > LoadSize) {
+        return false;
+      }
+      if (ArgIdx == 1) {
+        return true;
+      }
+      if (ArgIdx == 0) {
+        if (!SupportsAFP) {
+          return true;
+        }
+        const uint16_t PreserveAbove = static_cast<uint16_t>(std::max(IR::OpSizeAsBits(UserOp->ElementSize), IR::OpSizeAsBits(LoadSize)));
+        return EntryKnownZeroAboveBits <= PreserveAbove;
+      }
+      return false;
+    }
+    case OP_VFSQRT:
+    case OP_VFABS:
+    case OP_VFRSQRT:
+    case OP_VFRECP: {
+      if (UserOp->Size != UserOp->ElementSize || ArgIdx != 0 || UserOp->ElementSize > LoadSize) {
+        return false;
+      }
+      if (!SupportsAFP) {
+        return true;
+      }
+      const uint16_t PreserveAbove = static_cast<uint16_t>(std::max(IR::OpSizeAsBits(UserOp->ElementSize), IR::OpSizeAsBits(LoadSize)));
+      return EntryKnownZeroAboveBits <= PreserveAbove;
+    }
+    case OP_VFMLA:
+    case OP_VFMLS:
+    case OP_VFNMLA:
+    case OP_VFNMLS: {
+      if (UserOp->Size != UserOp->ElementSize || UserOp->ElementSize > LoadSize) {
+        return false;
+      }
+      if (ArgIdx == 0 || ArgIdx == 1) {
+        return true;
+      }
+      if (ArgIdx == 2) {
+        if (!SupportsAFP) {
+          return true;
+        }
+        const uint16_t PreserveAbove = static_cast<uint16_t>(std::max(IR::OpSizeAsBits(UserOp->ElementSize), IR::OpSizeAsBits(LoadSize)));
+        return EntryKnownZeroAboveBits <= PreserveAbove;
+      }
+      return false;
+    }
     case OP_VFADDSCALARINSERT:
     case OP_VFSUBSCALARINSERT:
     case OP_VFMULSCALARINSERT:
     case OP_VFDIVSCALARINSERT:
     case OP_VFMINSCALARINSERT:
-    case OP_VFMAXSCALARINSERT:
+    case OP_VFMAXSCALARINSERT: {
+      if (UserOp->ElementSize > LoadSize) {
+        return false;
+      }
+      if (ArgIdx == 1) {
+        return true;
+      }
+      if (ArgIdx == 0 && UserOp->Size == UserOp->ElementSize) {
+        if (!SupportsAFP) {
+          return true;
+        }
+        const uint16_t PreserveAbove = static_cast<uint16_t>(std::max(IR::OpSizeAsBits(UserOp->ElementSize), IR::OpSizeAsBits(LoadSize)));
+        return EntryKnownZeroAboveBits <= PreserveAbove;
+      }
+      return false;
+    }
     case OP_VFSQRTSCALARINSERT:
     case OP_VFRSQRTSCALARINSERT:
     case OP_VFRECPSCALARINSERT:
@@ -515,10 +581,20 @@ namespace {
     case OP_VFMLASCALARINSERT:
     case OP_VFMLSSCALARINSERT:
     case OP_VFNMLASCALARINSERT:
-    case OP_VFNMLSSCALARINSERT:
+    case OP_VFNMLSSCALARINSERT: {
       // Arg 0 is Upper (upper lanes copied into Dst). Args 1..3 only read lane 0,
       // and if LoadNode were also Arg 0, the loop over all Args catches and rejects it.
-      return (ArgIdx >= 1 && ArgIdx <= 3) && UserOp->ElementSize <= LoadSize;
+      // When narrowed to scalar (Size == ElementSize) under FEAT_AFP, Arg 3 (Addend/Va)
+      // supplies upper bits [127:ElementSize].
+      if (ArgIdx < 1 || ArgIdx > 3 || UserOp->ElementSize > LoadSize) {
+        return false;
+      }
+      if (ArgIdx == 3 && UserOp->Size == UserOp->ElementSize && SupportsAFP) {
+        const uint16_t PreserveAbove = static_cast<uint16_t>(std::max(IR::OpSizeAsBits(UserOp->ElementSize), IR::OpSizeAsBits(LoadSize)));
+        return EntryKnownZeroAboveBits <= PreserveAbove;
+      }
+      return true;
+    }
     default: return false;
     }
   }
@@ -577,7 +653,61 @@ namespace {
   }
 
   bool IsStackAddr(const MemAddr& Addr) {
-    return Addr.IsValid() && Addr.Kind == BaseKind::SRAGPR && Addr.BaseKey == X86State::REG_RSP && !Addr.HasDynamicOffset && !Addr.Is32BitWrap;
+    // Fixed RSP/ESP stack slot (32-bit wrapped stack addresses are only eligible for
+    // same-width DSE, enforced by the caller's StoreBytes == PendingStore.Bytes guard).
+    return Addr.IsValid() && Addr.Kind == BaseKind::SRAGPR && Addr.BaseKey == X86State::REG_RSP && !Addr.HasDynamicOffset;
+  }
+
+  bool IsStackBaseExpr(const IRListView& CurrentIR, OrderedNodeWrapper NodeWrap) {
+    OrderedNodeWrapper Cur = NodeWrap;
+    for (unsigned Depth = 0; Depth < 4 && !Cur.IsInvalid() && !Cur.IsImmediate(); ++Depth) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Cur);
+      uint32_t Reg = 0;
+      if (IsSRAGPRLoad(H, Reg)) {
+        return Reg == X86State::REG_RSP;
+      }
+      if (H->Op == OP_COPY) {
+        Cur = H->C<IROp_Copy>()->Source;
+        continue;
+      }
+      if (H->Op == OP_PUSH && (H->Size == OpSize::i64Bit || H->Size == OpSize::i32Bit)) {
+        Cur = H->C<IROp_Push>()->Addr;
+        continue;
+      }
+      if ((H->Op == OP_ADD || H->Op == OP_ADDWITHFLAGS || H->Op == OP_SUB || H->Op == OP_SUBWITHFLAGS) &&
+          (H->Size == OpSize::i64Bit || H->Size == OpSize::i32Bit)) {
+        uint64_t C = 0;
+        if (TryGetAnyConst(CurrentIR, H->Args[1], C)) {
+          Cur = H->Args[0];
+          continue;
+        }
+        if ((H->Op == OP_ADD || H->Op == OP_ADDWITHFLAGS) && TryGetAnyConst(CurrentIR, H->Args[0], C)) {
+          Cur = H->Args[1];
+          continue;
+        }
+      }
+      if (H->Op == OP_AND && (H->Size == OpSize::i64Bit || H->Size == OpSize::i32Bit)) {
+        const auto IsStackAlignMask = [&](uint64_t C) {
+          const uint64_t Inv = H->Size == OpSize::i32Bit ? static_cast<uint64_t>(~static_cast<uint32_t>(C)) : ~C;
+          return Inv < 4096ULL && (Inv & (Inv + 1ULL)) == 0ULL;
+        };
+        uint64_t C = 0;
+        if (TryGetAnyConst(CurrentIR, H->Args[1], C) && IsStackAlignMask(C)) {
+          Cur = H->Args[0];
+          continue;
+        }
+        if (TryGetAnyConst(CurrentIR, H->Args[0], C) && IsStackAlignMask(C)) {
+          Cur = H->Args[1];
+          continue;
+        }
+      }
+      break;
+    }
+    return false;
+  }
+
+  bool IsStackStoreAddr(const IRListView& CurrentIR, const MemAddr& Addr, OrderedNodeWrapper AddrWrap) {
+    return IsStackAddr(Addr) || (Addr.IsValid() && !Addr.HasDynamicOffset && IsStackBaseExpr(CurrentIR, AddrWrap));
   }
 
   struct CacheEntry {
@@ -1011,7 +1141,7 @@ namespace {
       Cache[NumCacheEntries++] = Entry;
     }
 
-    uint16_t ComputeGPRKnownZeroAboveBits(const IRListView& CurrentIR, Ref Node) const {
+    uint16_t ComputeGPRKnownZeroAboveBits(const IRListView& CurrentIR, Ref Node, unsigned Depth = 0) const {
       const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
       switch (H->Op) {
       case OP_CONSTANT: {
@@ -1021,6 +1151,16 @@ namespace {
       case OP_INLINECONSTANT: {
         const uint64_t V = H->C<IROp_InlineConstant>()->Constant;
         return V == 0 ? 0 : static_cast<uint16_t>(64 - std::countl_zero(V));
+      }
+      case OP_COPY: {
+        const uint16_t SizeBits = H->Size == OpSize::i32Bit ? 32 : 64;
+        if (Depth < 4) {
+          const auto Src = H->C<IROp_Copy>()->Source;
+          if (!Src.IsInvalid() && !Src.IsImmediate()) {
+            return std::min<uint16_t>(SizeBits, ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(Src), Depth + 1));
+          }
+        }
+        return SizeBits;
       }
       case OP_LOADREGISTER: {
         if (const auto* M = GetSRALoadMeta(CurrentIR.GetID(Node).Value); M && M->KnownZeroAboveBits <= 64) {
@@ -1058,12 +1198,61 @@ namespace {
           const uint16_t MaskBits = Mask == 0 ? 0 : static_cast<uint16_t>(64 - std::countl_zero(Mask));
           Upper = std::min(Upper, MaskBits);
         }
+        if (Depth < 3 && !H->Args[0].IsInvalid() && !H->Args[0].IsImmediate() && !H->Args[1].IsInvalid() && !H->Args[1].IsImmediate()) {
+          Upper = std::min<uint16_t>(Upper, ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(H->Args[0]), Depth + 1));
+          Upper = std::min<uint16_t>(Upper, ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(H->Args[1]), Depth + 1));
+        }
         return Upper;
+      }
+      case OP_OR:
+      case OP_XOR: {
+        const uint16_t SizeBits = H->Size == OpSize::i32Bit ? 32 : 64;
+        if (Depth < 3 && !H->Args[0].IsInvalid() && !H->Args[0].IsImmediate() && !H->Args[1].IsInvalid() && !H->Args[1].IsImmediate()) {
+          const uint16_t A = ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(H->Args[0]), Depth + 1);
+          const uint16_t B = ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(H->Args[1]), Depth + 1);
+          return std::min<uint16_t>(SizeBits, std::max(A, B));
+        }
+        return SizeBits;
+      }
+      case OP_LSHR: {
+        const uint16_t SizeBits = H->Size == OpSize::i32Bit ? 32 : 64;
+        uint64_t Shift = 0;
+        if (TryGetAnyConst(CurrentIR, H->Args[1], Shift)) {
+          const uint16_t EffShift = static_cast<uint16_t>(Shift & (SizeBits - 1U));
+          uint16_t SrcBits = SizeBits;
+          if (Depth < 3 && !H->Args[0].IsInvalid() && !H->Args[0].IsImmediate()) {
+            SrcBits = std::min<uint16_t>(SizeBits, ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(H->Args[0]), Depth + 1));
+          }
+          return SrcBits > EffShift ? static_cast<uint16_t>(SrcBits - EffShift) : 0;
+        }
+        return SizeBits;
+      }
+      case OP_SELECT: {
+        const uint16_t SizeBits = H->Size == OpSize::i32Bit ? 32 : 64;
+        if (Depth < 3) {
+          const auto* Sel = H->C<IROp_Select>();
+          if (!Sel->TrueVal.IsInvalid() && !Sel->TrueVal.IsImmediate() && !Sel->FalseVal.IsInvalid() && !Sel->FalseVal.IsImmediate()) {
+            const uint16_t T = ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(Sel->TrueVal), Depth + 1);
+            const uint16_t F = ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(Sel->FalseVal), Depth + 1);
+            return std::min<uint16_t>(SizeBits, std::max(T, F));
+          }
+        }
+        return SizeBits;
+      }
+      case OP_NZCVSELECT: {
+        const uint16_t SizeBits = H->Size == OpSize::i32Bit ? 32 : 64;
+        if (Depth < 3) {
+          const auto* Sel = H->C<IROp_NZCVSelect>();
+          if (!Sel->TrueVal.IsInvalid() && !Sel->TrueVal.IsImmediate() && !Sel->FalseVal.IsInvalid() && !Sel->FalseVal.IsImmediate()) {
+            const uint16_t T = ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(Sel->TrueVal), Depth + 1);
+            const uint16_t F = ComputeGPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(Sel->FalseVal), Depth + 1);
+            return std::min<uint16_t>(SizeBits, std::max(T, F));
+          }
+        }
+        return SizeBits;
       }
       case OP_ADD:
       case OP_SUB:
-      case OP_OR:
-      case OP_XOR:
       case OP_NOT:
       case OP_NEG:
       case OP_MUL:
@@ -1071,7 +1260,6 @@ namespace {
       case OP_MULADD:
       case OP_MULSUB:
       case OP_LSHL:
-      case OP_LSHR:
       case OP_ASHR:
       case OP_ROR:
       case OP_ADDSHIFT:
@@ -1092,8 +1280,6 @@ namespace {
       case OP_ADCWITHFLAGS:
       case OP_ADCZEROWITHFLAGS:
       case OP_SBBWITHFLAGS:
-      case OP_SELECT:
-      case OP_NZCVSELECT:
       case OP_NZCVSELECTINCREMENT:
       case OP_BFI:
       case OP_BFXIL:
@@ -1116,9 +1302,28 @@ namespace {
       }
     }
 
-    uint16_t ComputeFPRKnownZeroAboveBits(const IRListView& CurrentIR, Ref Node) const {
+    uint16_t ComputeFPRKnownZeroAboveBits(const IRListView& CurrentIR, Ref Node, unsigned Depth = 0) const {
       const uint16_t FullWidth = SupportsSVE256 ? 256 : 128;
       const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      const auto ScalarAFPKnownZero = [&](uint16_t DstBits, OrderedNodeWrapper NEPSrc) -> uint16_t {
+        if (!SupportsAFP) {
+          return DstBits;
+        }
+        // Under FEAT_AFP (FPCR.NEP == 1), scalar FP instructions copy NEPSrc[127:DstBits]
+        // into Dst[127:DstBits] and zero [VL-1:128].
+        if (Depth < 4 && !NEPSrc.IsInvalid() && !NEPSrc.IsImmediate()) {
+          const uint16_t SrcBits = ComputeFPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(NEPSrc), Depth + 1);
+          return std::min<uint16_t>(128, std::max(DstBits, SrcBits));
+        }
+        return 128;
+      };
+      const auto Insert128KnownZero = [&](uint16_t ElemBits, OrderedNodeWrapper UpperSrc) -> uint16_t {
+        if (!SupportsSVE256 && Depth < 4 && !UpperSrc.IsInvalid() && !UpperSrc.IsImmediate()) {
+          const uint16_t SrcBits = ComputeFPRKnownZeroAboveBits(CurrentIR, CurrentIR.GetNode(UpperSrc), Depth + 1);
+          return std::min<uint16_t>(128, std::max(ElemBits, SrcBits));
+        }
+        return 128;
+      };
       switch (H->Op) {
       case OP_LOADREGISTER: {
         if (const auto* M = GetSRALoadMeta(CurrentIR.GetID(Node).Value); M && M->KnownZeroAboveBits <= FullWidth) {
@@ -1135,30 +1340,28 @@ namespace {
       case OP_FLOAT_FROMGPR_S:
         // ARM64 scalar scvtf takes a GPR source (no FP Vn), so it zeroes bits [VL-1 : ElementSize].
         return static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize));
-      case OP_FLOAT_FTOF: {
-        const uint16_t DstBits = static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize));
-        if (!SupportsAFP) {
-          return DstBits;
+      case OP_FLOAT_FTOF:
+        return ScalarAFPKnownZero(static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize)), H->C<IROp_Float_FToF>()->Scalar);
+      case OP_VFADD:
+      case OP_VFSUB:
+      case OP_VFMUL:
+      case OP_VFDIV:
+      case OP_VFSQRT:
+      case OP_VFABS:
+      case OP_VFRSQRT:
+      case OP_VFRECP:
+        if (H->Size == H->ElementSize) {
+          return ScalarAFPKnownZero(static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize)), H->Args[0]);
         }
-        // Under FEAT_AFP (FPCR.NEP == 1), scalar fcvt preserves Vn[127:DstBits] and zeroes [VL-1:128].
-        const auto Src = H->C<IROp_Float_FToF>()->Scalar;
-        if (!Src.IsInvalid() && !Src.IsImmediate()) {
-          const auto* SrcH = CurrentIR.GetOp<IROp_Header>(Src);
-          if (SrcH->Op == OP_LOADMEM || SrcH->Op == OP_LOADMEMTSO || SrcH->Op == OP_LOADCONTEXT || SrcH->Op == OP_LOADCONTEXTINDEXED ||
-              SrcH->Op == OP_VMOV) {
-            return std::min<uint16_t>(128, std::max<uint16_t>(DstBits, static_cast<uint16_t>(IR::OpSizeAsBits(SrcH->Size))));
-          }
-          if (SrcH->Op == OP_FLOAT_FROMGPR_S) {
-            return std::min<uint16_t>(128, std::max<uint16_t>(DstBits, static_cast<uint16_t>(IR::OpSizeAsBits(SrcH->ElementSize))));
-          }
-          if (SrcH->Op == OP_LOADREGISTER) {
-            if (const auto* M = GetSRALoadMeta(Src.ID().Value); M && M->KnownZeroAboveBits <= 128) {
-              return std::min<uint16_t>(128, std::max<uint16_t>(DstBits, M->KnownZeroAboveBits));
-            }
-          }
+        return H->Size == OpSize::i256Bit ? FullWidth : 128;
+      case OP_VFMLA:
+      case OP_VFMLS:
+      case OP_VFNMLA:
+      case OP_VFNMLS:
+        if (H->Size == H->ElementSize) {
+          return ScalarAFPKnownZero(static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize)), H->Args[2]);
         }
-        return 128;
-      }
+        return H->Size == OpSize::i256Bit ? FullWidth : 128;
       case OP_LOADNAMEDVECTORCONSTANT:
         if (H->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO) {
           return 0;
@@ -1180,13 +1383,27 @@ namespace {
       case OP_VFDIVSCALARINSERT:
       case OP_VFMINSCALARINSERT:
       case OP_VFMAXSCALARINSERT:
+        if (H->Size == H->ElementSize) {
+          return ScalarAFPKnownZero(static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize)), H->Args[0]);
+        }
+        return H->Size == OpSize::i256Bit ? FullWidth : Insert128KnownZero(static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize)), H->Args[0]);
       case OP_VFSQRTSCALARINSERT:
       case OP_VFRSQRTSCALARINSERT:
       case OP_VFRECPSCALARINSERT:
-        if (!SupportsAFP && H->Size == H->ElementSize) {
-          return static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize));
+        if (H->Size == H->ElementSize) {
+          // Narrowed unary scalar insert reads Args[1] (Vector2) as the scalar input.
+          return ScalarAFPKnownZero(static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize)), H->Args[1]);
         }
-        return H->Size == OpSize::i256Bit ? FullWidth : 128;
+        return H->Size == OpSize::i256Bit ? FullWidth : Insert128KnownZero(static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize)), H->Args[0]);
+      case OP_VFMLASCALARINSERT:
+      case OP_VFMLSSCALARINSERT:
+      case OP_VFNMLASCALARINSERT:
+      case OP_VFNMLSSCALARINSERT:
+        if (H->Size == H->ElementSize) {
+          // Narrowed scalar FMA copies upper bits from Args[3] (Addend/Va) under FEAT_AFP.
+          return ScalarAFPKnownZero(static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize)), H->Args[3]);
+        }
+        return H->Size == OpSize::i256Bit ? FullWidth : Insert128KnownZero(static_cast<uint16_t>(IR::OpSizeAsBits(H->ElementSize)), H->Args[0]);
       default: return FullWidth;
       }
     }
@@ -1645,14 +1862,14 @@ namespace {
       return false;
     }
 
-    bool PressureWithinBudget(RegClass Class, uint32_t StartGlobalIdx, uint32_t EndGlobalIdx) const {
+    bool PressureWithinBudget(RegClass Class, uint32_t StartGlobalIdx, uint32_t EndGlobalIdx, uint16_t BudgetOverride = 0) const {
       if (EndGlobalIdx <= StartGlobalIdx || StartGlobalIdx < CurrentBlockStartOpIdx) {
         return true;
       }
       const uint32_t StartLocal = StartGlobalIdx - CurrentBlockStartOpIdx;
       const uint32_t EndLocal = std::min<uint32_t>(EndGlobalIdx - CurrentBlockStartOpIdx, CurrentBlockOpCount);
       const auto& LiveVec = (Class == RegClass::GPR) ? LiveGPR : LiveFPR;
-      const uint16_t Budget = (Class == RegClass::GPR) ? MaxLiveGPRBudget : MaxLiveFPRBudget;
+      const uint16_t Budget = std::max<uint16_t>((Class == RegClass::GPR) ? MaxLiveGPRBudget : MaxLiveFPRBudget, BudgetOverride);
       for (uint32_t k = StartLocal; k < EndLocal; ++k) {
         if (LiveVec[k] + 1 > Budget) {
           return false;
@@ -1673,11 +1890,28 @@ namespace {
       }
     }
 
+    void SubPressureRange(RegClass Class, uint32_t StartGlobalIdx, uint32_t EndGlobalIdx) {
+      if (EndGlobalIdx <= StartGlobalIdx || StartGlobalIdx < CurrentBlockStartOpIdx) {
+        return;
+      }
+      const uint32_t StartLocal = StartGlobalIdx - CurrentBlockStartOpIdx;
+      const uint32_t EndLocal = std::min<uint32_t>(EndGlobalIdx - CurrentBlockStartOpIdx, CurrentBlockOpCount);
+      auto& LiveVec = (Class == RegClass::GPR) ? LiveGPR : LiveFPR;
+      for (uint32_t k = StartLocal; k < EndLocal; ++k) {
+        if (LiveVec[k] > 0) {
+          --LiveVec[k];
+        }
+      }
+    }
+
     // Checks if extending Entry's local SSA ValueNode to TargetEndOpIdx is acceptable under dynamic
     // register-pressure and SRA-coalescing guards. Does NOT mutate tracking state; call
     // CommitLiveRangeExtension on hit.
+    // When ReplacesSameClassLoad is true (DirectValue forwarding), eliminating the LoadMem frees
+    // one same-class dynamic register over [CurrentOpIdx, TargetEndOpIdx), so net pressure only
+    // increases over [ValLastUse, min(TargetEndOpIdx, CurrentOpIdx)).
     bool CanExtendValue(const IRListView& CurrentIR, const CacheEntry& Entry, uint32_t CurrentOpIdx, uint32_t TargetEndOpIdx,
-                        uint32_t& OutPressureStartIdx) const {
+                        uint32_t& OutPressureStartIdx, bool ReplacesSameClassLoad = false) const {
       OutPressureStartIdx = TargetEndOpIdx;
       if (!Entry.ValueNode) {
         return false;
@@ -1743,7 +1977,19 @@ namespace {
         return false;
       }
 
-      if (!PressureWithinBudget(Entry.Class, ValLastUse, TargetEndOpIdx)) {
+      const uint32_t CheckEndOpIdx = ReplacesSameClassLoad ? std::min(TargetEndOpIdx, CurrentOpIdx) : TargetEndOpIdx;
+      uint16_t BudgetOverride = 0;
+      if (ReplacesSameClassLoad && TargetEndOpIdx > CurrentOpIdx && Distance <= 4 && CurrentOpIdx >= CurrentBlockStartOpIdx) {
+        const uint32_t CurLocal = CurrentOpIdx - CurrentBlockStartOpIdx;
+        if (CurLocal < CurrentBlockOpCount) {
+          // For an immediate/near-immediate same-class store->load replacement, keeping Entry live
+          // across the short gap without exceeding the pressure already present at the load itself
+          // never raises peak register pressure in the block.
+          const auto& LiveVec = (Entry.Class == RegClass::GPR) ? LiveGPR : LiveFPR;
+          BudgetOverride = LiveVec[CurLocal];
+        }
+      }
+      if (!PressureWithinBudget(Entry.Class, ValLastUse, CheckEndOpIdx, BudgetOverride)) {
         return false;
       }
 
@@ -1755,7 +2001,7 @@ namespace {
     // intra-block and within register-pressure budget) or via a live SRA register (zero dynamic
     // register pressure; works both intra-block over budget and cross-block).
     bool CanSourceEntryValue(const IRListView& CurrentIR, const CacheEntry& Entry, uint32_t CurrentOpIdx, uint32_t TargetEndOpIdx,
-                             bool& OutUseSRA, uint32_t& OutPressureStartIdx) const {
+                             bool& OutUseSRA, uint32_t& OutPressureStartIdx, bool ReplacesSameClassLoad = false) const {
       OutUseSRA = false;
       OutPressureStartIdx = TargetEndOpIdx;
       if (Entry.ValueNode != nullptr) {
@@ -1774,7 +2020,7 @@ namespace {
           OutPressureStartIdx = TargetEndOpIdx;
           return true;
         }
-        if (CanExtendValue(CurrentIR, Entry, CurrentOpIdx, TargetEndOpIdx, OutPressureStartIdx)) {
+        if (CanExtendValue(CurrentIR, Entry, CurrentOpIdx, TargetEndOpIdx, OutPressureStartIdx, ReplacesSameClassLoad)) {
           return true;
         }
         return false;
@@ -1787,14 +2033,26 @@ namespace {
       return false;
     }
 
-    void CommitLiveRangeExtension(const CacheEntry& Entry, uint32_t PressureStartIdx, uint32_t NewLastUse) {
+    void CommitLiveRangeExtension(const CacheEntry& Entry, uint32_t PressureStartIdx, uint32_t NewLastUse,
+                                  uint32_t ReplacedLoadStartIdx = std::numeric_limits<uint32_t>::max(), uint32_t ReplacedLoadEndIdx = 0) {
       if (Entry.IsConst || !Entry.ValueNode) {
         return;
       }
       const uint32_t ValID = Entry.ValueNodeID;
       EnsureNodeTables(ValID + 1);
       const uint32_t EffectiveStart = std::max(PressureStartIdx, Nodes[ValID].LastUseOpIdx);
-      if (NewLastUse > EffectiveStart) {
+      if (ReplacedLoadEndIdx > ReplacedLoadStartIdx) {
+        // Exact net delta when replacing a same-class load over [ReplacedLoadStartIdx, ReplacedLoadEndIdx):
+        // +1 on [EffectiveStart, NewLastUse) minus [ReplacedLoadStartIdx, ReplacedLoadEndIdx),
+        // -1 on [ReplacedLoadStartIdx, min(EffectiveStart, ReplacedLoadEndIdx)).
+        if (NewLastUse > EffectiveStart) {
+          AddPressureRange(Entry.Class, EffectiveStart, std::min(NewLastUse, ReplacedLoadStartIdx));
+          if (NewLastUse > ReplacedLoadEndIdx) {
+            AddPressureRange(Entry.Class, std::max(EffectiveStart, ReplacedLoadEndIdx), NewLastUse);
+          }
+        }
+        SubPressureRange(Entry.Class, ReplacedLoadStartIdx, std::min(EffectiveStart, ReplacedLoadEndIdx));
+      } else if (NewLastUse > EffectiveStart) {
         AddPressureRange(Entry.Class, EffectiveStart, NewLastUse);
       }
       if (NewLastUse > Nodes[ValID].LastUseOpIdx) {
@@ -2005,9 +2263,11 @@ namespace {
       uint8_t ExtraTempGPR {0};
     };
 
-    void CollectPlanPressureExts(const ForwardPlan& Plan, uint32_t CurrentOpIdx, uint32_t LoadLastUse, LiveRangeExt* OutExts,
+    void CollectPlanPressureExts(const ForwardPlan& Plan, uint32_t CurrentOpIdx, uint32_t /*LoadLastUse*/, LiveRangeExt* OutExts,
                                  size_t& InOutCount, size_t MaxExts, uint16_t& InOutTempGPR) const {
-      const uint32_t Src1End = (Plan.Action == ForwardAction::DirectValue) ? std::max(CurrentOpIdx, LoadLastUse) : CurrentOpIdx;
+      // Both DirectValue (replaces a same-class load over [CurrentOpIdx, LoadLastUse)) and Emit*
+      // plans (read Src1 at CurrentOpIdx) only increase pressure up to CurrentOpIdx.
+      const uint32_t Src1End = CurrentOpIdx;
       const SourceSpec& S = Plan.Src1;
       if (S.Mode == SourceMode::LocalSSA && S.Entry != nullptr && !S.Entry->IsConst && S.Entry->ValueNode != nullptr &&
           Src1End > S.PressureStartIdx && InOutCount < MaxExts) {
@@ -2074,7 +2334,7 @@ namespace {
             if (BitOffset == 0 && E.KnownSignExtFromBits != 0 && E.KnownSignExtFromBits <= LoadBits && E.KnownSignExtDestSize == SignedDestSize) {
               bool UseSRA = false;
               uint32_t PStart = DirectTargetEnd;
-              if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart)) {
+              if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart, /*ReplacesSameClassLoad=*/true)) {
                 return ForwardPlan {
                   .Action = ForwardAction::DirectValue,
                   .Src1 = SourceSpec {.Entry = &E, .Mode = UseSRA ? SourceMode::LiveSRA : SourceMode::LocalSSA, .PressureStartIdx = PStart},
@@ -2131,7 +2391,7 @@ namespace {
           if (BitOffset == 0 && E.KnownZeroAboveBits <= LoadBits) {
             bool UseSRA = false;
             uint32_t PStart = DirectTargetEnd;
-            if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart)) {
+            if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart, /*ReplacesSameClassLoad=*/true)) {
               return ForwardPlan {
                 .Action = ForwardAction::DirectValue,
                 .Src1 = SourceSpec {.Entry = &E, .Mode = UseSRA ? SourceMode::LiveSRA : SourceMode::LocalSSA, .PressureStartIdx = PStart},
@@ -2170,7 +2430,7 @@ namespace {
           if (UpperClean) {
             bool UseSRA = false;
             uint32_t PStart = DirectTargetEnd;
-            if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart)) {
+            if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart, /*ReplacesSameClassLoad=*/true)) {
               return ForwardPlan {
                 .Action = ForwardAction::DirectValue,
                 .Src1 = SourceSpec {.Entry = &E, .Mode = UseSRA ? SourceMode::LiveSRA : SourceMode::LocalSSA, .PressureStartIdx = PStart},
@@ -2183,7 +2443,7 @@ namespace {
           if (LoadNode && AllFPRUsesOnlyReadLowBits(CurrentIR, LoadNode, ExpectedUsesAfter, AfterLoadIt, LoadSize, E.KnownZeroAboveBits)) {
             bool UseSRA = false;
             uint32_t PStart = DirectTargetEnd;
-            if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart)) {
+            if (CanSourceEntryValue(CurrentIR, E, CurrentOpIdx, DirectTargetEnd, UseSRA, PStart, /*ReplacesSameClassLoad=*/true)) {
               return ForwardPlan {
                 .Action = ForwardAction::DirectValue,
                 .Src1 = SourceSpec {.Entry = &E, .Mode = UseSRA ? SourceMode::LiveSRA : SourceMode::LocalSSA, .PressureStartIdx = PStart},
@@ -2316,7 +2576,8 @@ namespace {
     }
 
     Ref MaterializeEntrySource(IREmitter* IREmit, const IRListView& CurrentIR, const SourceSpec& Spec, Ref InsertBeforeNode,
-                               uint32_t CurrentOpIdx, uint32_t SourceEndOpIdx) {
+                               uint32_t CurrentOpIdx, uint32_t SourceEndOpIdx,
+                               uint32_t ReplacedLoadStartIdx = std::numeric_limits<uint32_t>::max(), uint32_t ReplacedLoadEndIdx = 0) {
       if (Spec.Mode == SourceMode::NewConst) {
         IREmit->SetWriteCursorBefore(InsertBeforeNode);
         Ref ConstNode = IREmit->_Constant(static_cast<int64_t>(Spec.ConstVal)).Node;
@@ -2332,8 +2593,13 @@ namespace {
 
       const CacheEntry& E = *Spec.Entry;
       if (Spec.Mode == SourceMode::LocalSSA) {
-        CommitLiveRangeExtension(E, Spec.PressureStartIdx, SourceEndOpIdx);
+        CommitLiveRangeExtension(E, Spec.PressureStartIdx, SourceEndOpIdx, ReplacedLoadStartIdx, ReplacedLoadEndIdx);
         return E.ValueNode;
+      }
+
+      if (ReplacedLoadEndIdx > ReplacedLoadStartIdx) {
+        // DirectValue sourced from a live fixed SRA register frees the replaced load's dynamic register.
+        SubPressureRange(E.Class, ReplacedLoadStartIdx, ReplacedLoadEndIdx);
       }
 
       const uint32_t Reg = E.ValueSRAReg;
@@ -2415,7 +2681,8 @@ namespace {
 
       switch (Plan.Action) {
       case ForwardAction::DirectValue:
-        Replacement = MaterializeEntrySource(IREmit, CurrentIR, Plan.Src1, InsertBeforeNode, CurrentOpIdx, std::max(CurrentOpIdx, LoadLastUse));
+        Replacement = MaterializeEntrySource(IREmit, CurrentIR, Plan.Src1, InsertBeforeNode, CurrentOpIdx,
+                                             std::max(CurrentOpIdx, LoadLastUse), CurrentOpIdx, LoadLastUse);
         break;
       case ForwardAction::NewConstant:
         IREmit->SetWriteCursorBefore(InsertBeforeNode);
@@ -3870,8 +4137,8 @@ namespace {
               const uint32_t EliminatedPendingProvenBytes = PendingStore.ProvenWritableBytes;
               if (PendingStore.StoreNode != nullptr && SameExactAddr(StoreAddr, PendingStore.Addr) && StoreBytes >= PendingStore.Bytes &&
                   (StoreBytes == PendingStore.Bytes || !StoreAddr.Is32BitWrap)) {
-                const bool CanEliminatePending =
-                  (PendingStore.ProvenWritableBytes >= StoreBytes) || (IsStackAddr(StoreAddr) && StoreBytes == PendingStore.Bytes);
+                const bool CanEliminatePending = (PendingStore.ProvenWritableBytes >= StoreBytes) ||
+                                                 (IsStackStoreAddr(CurrentIR, StoreAddr, AddrWrap) && StoreBytes == PendingStore.Bytes);
                 if (CanEliminatePending) {
                   IREmit->Remove(PendingStore.StoreNode);
                   EliminatedPending = true;

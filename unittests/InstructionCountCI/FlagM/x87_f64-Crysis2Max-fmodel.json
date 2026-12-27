@@ -1735,7 +1735,6 @@
         "ldur s4, [x9, #-104]",
         "fadd s2, s2, s4",
         "stur s2, [x9, #-104]",
-        "ldur s2, [x9, #-104]",
         "ldur s4, [x9, #-112]",
         "fadd s2, s2, s4",
         "stur s2, [x9, #-112]",
@@ -1799,7 +1798,6 @@
         "ldur s4, [x9, #-72]",
         "fadd s4, s2, s4",
         "stur s4, [x9, #-72]",
-        "ldur s4, [x9, #-72]",
         "ldur s5, [x9, #-80]",
         "fadd s4, s4, s5",
         "stur s4, [x9, #-80]",
@@ -2090,7 +2088,7 @@
         "strb w21, [x28, #1202]"
       ],
       "x86InstructionCount": 809,
-      "ExpectedInstructionCount": 1260
+      "ExpectedInstructionCount": 1258
     }
   }
 }

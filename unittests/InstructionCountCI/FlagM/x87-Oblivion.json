@@ -14,7 +14,7 @@
   "Instructions": {
     "Block1": {
       "x86InstructionCount": 911,
-      "ExpectedInstructionCount": 3819,
+      "ExpectedInstructionCount": 3815,
       "x86Insts": [
         "sub esp,0x118",
         "fld dword [ecx + 0x1084]",
@@ -4211,7 +4211,6 @@
         "blr x0",
         "fmov s2, s0",
         "str s2, [x8, #60]",
-        "ldr s2, [x8, #60]",
         "fmov s0, s2",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -4229,7 +4228,6 @@
         "blr x0",
         "fmov s5, s0",
         "str s5, [x8, #196]",
-        "ldr s5, [x8, #196]",
         "fmov s0, s5",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -4380,7 +4378,6 @@
         "blr x0",
         "fmov s8, s0",
         "str s8, [x8, #156]",
-        "ldr s8, [x8, #156]",
         "fmov s0, s8",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -4391,7 +4388,6 @@
         "blr x0",
         "fmov s8, s0",
         "str s8, [x8, #136]",
-        "ldr s8, [x8, #136]",
         "fmov s0, s8",
         "ldr x0, [x28, #1448]",
         "blr x0",
@@ -7823,7 +7819,7 @@
     },
     "Block3": {
       "x86InstructionCount": 649,
-      "ExpectedInstructionCount": 1763,
+      "ExpectedInstructionCount": 1761,
       "x86Insts": [
         "fld dword [esi + 0x64]",
         "mov eax,dword [esi + 0x88]",
@@ -8625,7 +8621,6 @@
         "blr x0",
         "fmov s5, s0",
         "str s5, [x8, #40]",
-        "ldr s5, [x8, #40]",
         "str s5, [x8, #20]",
         "ldr s6, [x8, #140]",
         "fmov s0, s6",
@@ -9501,7 +9496,6 @@
         "blr x0",
         "fmov s5, s0",
         "str s5, [x8, #20]",
-        "ldr s5, [x8, #20]",
         "str s5, [x8, #124]",
         "ldr s6, [x8, #64]",
         "fmov s0, s6",

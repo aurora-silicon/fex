@@ -1891,16 +1891,16 @@
         "db 0xc4, 0xe2, 0x75, 0x52, 0xc2"
       ],
       "ExpectedArm64ASM": [
-        "smullb z0.s, z17.h, z18.h",
-        "smullt z1.s, z17.h, z18.h",
-        "zip1 z2.s, z0.s, z1.s",
-        "smullb z0.s, z17.h, z18.h",
-        "smullt z1.s, z17.h, z18.h",
-        "zip2 z3.s, z0.s, z1.s",
-        "addp z2.s, p7/m, z2.s, z3.s",
-        "uzp2 z1.s, z2.s, z2.s",
-        "uzp1 z2.s, z2.s, z2.s",
-        "splice z2.d, p6, z2.d, z1.d",
+        "mov z2.q, z17.q[1]",
+        "mov z3.q, z18.q[1]",
+        "smull v4.4s, v17.4h, v18.4h",
+        "smull2 v5.4s, v17.8h, v18.8h",
+        "addp v4.4s, v4.4s, v5.4s",
+        "smull v5.4s, v2.4h, v3.4h",
+        "smull2 v2.4s, v2.8h, v3.8h",
+        "addp v2.4s, v5.4s, v2.4s",
+        "mov z1.q, q2",
+        "sel z2.b, p6, z4.b, z1.b",
         "add z16.s, z16.s, z2.s"
       ]
     },
@@ -1935,16 +1935,16 @@
         "db 0xc4, 0xe2, 0x75, 0x53, 0xc2"
       ],
       "ExpectedArm64ASM": [
-        "smullb z0.s, z17.h, z18.h",
-        "smullt z1.s, z17.h, z18.h",
-        "zip1 z2.s, z0.s, z1.s",
-        "smullb z0.s, z17.h, z18.h",
-        "smullt z1.s, z17.h, z18.h",
-        "zip2 z3.s, z0.s, z1.s",
-        "addp z2.s, p7/m, z2.s, z3.s",
-        "uzp2 z1.s, z2.s, z2.s",
-        "uzp1 z2.s, z2.s, z2.s",
-        "splice z2.d, p6, z2.d, z1.d",
+        "mov z2.q, z17.q[1]",
+        "mov z3.q, z18.q[1]",
+        "smull v4.4s, v17.4h, v18.4h",
+        "smull2 v5.4s, v17.8h, v18.8h",
+        "addp v4.4s, v4.4s, v5.4s",
+        "smull v5.4s, v2.4h, v3.4h",
+        "smull2 v2.4s, v2.8h, v3.8h",
+        "addp v2.4s, v5.4s, v2.4s",
+        "mov z1.q, q2",
+        "sel z2.b, p6, z4.b, z1.b",
         "neg z2.s, p7/m, z2.s",
         "sqsub z16.s, z16.s, z2.s"
       ]
@@ -3736,19 +3736,18 @@
         "ldr q2, [x28, #2992]",
         "eor v2.16b, v17.16b, v2.16b",
         "fmla v2.4s, v16.4s, v18.4s",
-        "mov v16.16b, v2.16b"
+        "mov z16.d, p7/m, z2.d"
       ]
     },
     "vfmaddsub132ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0x96 256-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, #0x80000000",
         "eor z2.d, z17.d, z2.d",
-        "fmla z2.s, p7/m, z16.s, z18.s",
-        "mov z16.d, p7/m, z2.d"
+        "fmad z16.s, p7/m, z18.s, z2.s"
       ]
     },
     "vfmaddsub132pd xmm0, xmm1, xmm2": {
@@ -3760,11 +3759,11 @@
         "ldr q2, [x28, #3024]",
         "eor v2.16b, v17.16b, v2.16b",
         "fmla v2.2d, v16.2d, v18.2d",
-        "mov v16.16b, v2.16b"
+        "mov z16.d, p7/m, z2.d"
       ]
     },
     "vfmaddsub132pd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x96 256-bit"
       ],
@@ -3772,8 +3771,7 @@
         "ldr x0, [x28, #2240]",
         "ld1b {z2.b}, p7/z, [x0]",
         "eor z2.d, z17.d, z2.d",
-        "fmla z2.d, p7/m, z16.d, z18.d",
-        "mov z16.d, p7/m, z2.d"
+        "fmad z16.d, p7/m, z18.d, z2.d"
       ]
     },
     "vfmsubadd132ps xmm0, xmm1, xmm2": {
@@ -3785,19 +3783,18 @@
         "ldr q2, [x28, #3056]",
         "eor v2.16b, v17.16b, v2.16b",
         "fmla v2.4s, v16.4s, v18.4s",
-        "mov v16.16b, v2.16b"
+        "mov z16.d, p7/m, z2.d"
       ]
     },
     "vfmsubadd132ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0x97 256-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, #0x8000000000000000",
         "eor z2.d, z17.d, z2.d",
-        "fmla z2.s, p7/m, z16.s, z18.s",
-        "mov z16.d, p7/m, z2.d"
+        "fmad z16.s, p7/m, z18.s, z2.s"
       ]
     },
     "vfmsubadd132pd xmm0, xmm1, xmm2": {
@@ -3809,11 +3806,11 @@
         "ldr q2, [x28, #3088]",
         "eor v2.16b, v17.16b, v2.16b",
         "fmla v2.2d, v16.2d, v18.2d",
-        "mov v16.16b, v2.16b"
+        "mov z16.d, p7/m, z2.d"
       ]
     },
     "vfmsubadd132pd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0x97 256-bit"
       ],
@@ -3821,8 +3818,7 @@
         "ldr x0, [x28, #2272]",
         "ld1b {z2.b}, p7/z, [x0]",
         "eor z2.d, z17.d, z2.d",
-        "fmla z2.d, p7/m, z16.d, z18.d",
-        "mov z16.d, p7/m, z2.d"
+        "fmad z16.d, p7/m, z18.d, z2.d"
       ]
     },
     "vfmadd132ps xmm0, xmm1, xmm2": {
@@ -3831,9 +3827,9 @@
         "Map 2 0b01 0x98 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v17.16b",
-        "fmla v2.4s, v16.4s, v18.4s",
-        "mov v16.16b, v2.16b"
+        "mov v0.16b, v17.16b",
+        "fmla v0.4s, v16.4s, v18.4s",
+        "mov v16.16b, v0.16b"
       ]
     },
     "vfmadd132ps ymm0, ymm1, ymm2": {
@@ -3851,9 +3847,9 @@
         "Map 2 0b01 0x98 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v17.16b",
-        "fmla v2.2d, v16.2d, v18.2d",
-        "mov v16.16b, v2.16b"
+        "mov v0.16b, v17.16b",
+        "fmla v0.2d, v16.2d, v18.2d",
+        "mov v16.16b, v0.16b"
       ]
     },
     "vfmadd132pd ymm0, ymm1, ymm2": {
@@ -3951,9 +3947,9 @@
         "Map 2 0b01 0x9c 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v17.16b",
-        "fmls v2.4s, v16.4s, v18.4s",
-        "mov v16.16b, v2.16b"
+        "mov v0.16b, v17.16b",
+        "fmls v0.4s, v16.4s, v18.4s",
+        "mov v16.16b, v0.16b"
       ]
     },
     "vfnmadd132ps ymm0, ymm1, ymm2": {
@@ -3971,9 +3967,9 @@
         "Map 2 0b01 0x9c 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v17.16b",
-        "fmls v2.2d, v16.2d, v18.2d",
-        "mov v16.16b, v2.16b"
+        "mov v0.16b, v17.16b",
+        "fmls v0.2d, v16.2d, v18.2d",
+        "mov v16.16b, v0.16b"
       ]
     },
     "vfnmadd132pd ymm0, ymm1, ymm2": {
@@ -4071,9 +4067,9 @@
         "Map 2 0b01 0xa8 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v18.16b",
-        "fmla v2.4s, v17.4s, v16.4s",
-        "mov v16.16b, v2.16b"
+        "mov v0.16b, v18.16b",
+        "fmla v0.4s, v17.4s, v16.4s",
+        "mov v16.16b, v0.16b"
       ]
     },
     "vfmadd213ps ymm0, ymm1, ymm2": {
@@ -4091,9 +4087,9 @@
         "Map 2 0b01 0xa8 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v18.16b",
-        "fmla v2.2d, v17.2d, v16.2d",
-        "mov v16.16b, v2.16b"
+        "mov v0.16b, v18.16b",
+        "fmla v0.2d, v17.2d, v16.2d",
+        "mov v16.16b, v0.16b"
       ]
     },
     "vfmadd213pd ymm0, ymm1, ymm2": {
@@ -4191,9 +4187,9 @@
         "Map 2 0b01 0xac 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v18.16b",
-        "fmls v2.4s, v17.4s, v16.4s",
-        "mov v16.16b, v2.16b"
+        "mov v0.16b, v18.16b",
+        "fmls v0.4s, v17.4s, v16.4s",
+        "mov v16.16b, v0.16b"
       ]
     },
     "vfnmadd213ps ymm0, ymm1, ymm2": {
@@ -4211,9 +4207,9 @@
         "Map 2 0b01 0xac 128-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov v2.16b, v18.16b",
-        "fmls v2.2d, v17.2d, v16.2d",
-        "mov v16.16b, v2.16b"
+        "mov v0.16b, v18.16b",
+        "fmls v0.2d, v17.2d, v16.2d",
+        "mov v16.16b, v0.16b"
       ]
     },
     "vfnmadd213pd ymm0, ymm1, ymm2": {
@@ -4546,19 +4542,18 @@
         "ldr q2, [x28, #2992]",
         "eor v2.16b, v18.16b, v2.16b",
         "fmla v2.4s, v17.4s, v16.4s",
-        "mov v16.16b, v2.16b"
+        "mov z16.d, p7/m, z2.d"
       ]
     },
     "vfmaddsub213ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0xa6 256-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, #0x80000000",
         "eor z2.d, z18.d, z2.d",
-        "fmla z2.s, p7/m, z17.s, z16.s",
-        "mov z16.d, p7/m, z2.d"
+        "fmad z16.s, p7/m, z17.s, z2.s"
       ]
     },
     "vfmaddsub213pd xmm0, xmm1, xmm2": {
@@ -4570,11 +4565,11 @@
         "ldr q2, [x28, #3024]",
         "eor v2.16b, v18.16b, v2.16b",
         "fmla v2.2d, v17.2d, v16.2d",
-        "mov v16.16b, v2.16b"
+        "mov z16.d, p7/m, z2.d"
       ]
     },
     "vfmaddsub213pd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xa6 256-bit"
       ],
@@ -4582,8 +4577,7 @@
         "ldr x0, [x28, #2240]",
         "ld1b {z2.b}, p7/z, [x0]",
         "eor z2.d, z18.d, z2.d",
-        "fmla z2.d, p7/m, z17.d, z16.d",
-        "mov z16.d, p7/m, z2.d"
+        "fmad z16.d, p7/m, z17.d, z2.d"
       ]
     },
     "vfmsubadd213ps xmm0, xmm1, xmm2": {
@@ -4595,19 +4589,18 @@
         "ldr q2, [x28, #3056]",
         "eor v2.16b, v18.16b, v2.16b",
         "fmla v2.4s, v17.4s, v16.4s",
-        "mov v16.16b, v2.16b"
+        "mov z16.d, p7/m, z2.d"
       ]
     },
     "vfmsubadd213ps ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map 2 0b01 0xa7 256-bit"
       ],
       "ExpectedArm64ASM": [
         "mov z2.d, #0x8000000000000000",
         "eor z2.d, z18.d, z2.d",
-        "fmla z2.s, p7/m, z17.s, z16.s",
-        "mov z16.d, p7/m, z2.d"
+        "fmad z16.s, p7/m, z17.s, z2.s"
       ]
     },
     "vfmsubadd213pd xmm0, xmm1, xmm2": {
@@ -4619,11 +4612,11 @@
         "ldr q2, [x28, #3088]",
         "eor v2.16b, v18.16b, v2.16b",
         "fmla v2.2d, v17.2d, v16.2d",
-        "mov v16.16b, v2.16b"
+        "mov z16.d, p7/m, z2.d"
       ]
     },
     "vfmsubadd213pd ymm0, ymm1, ymm2": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 4,
       "Comment": [
         "Map 2 0b01 0xa7 256-bit"
       ],
@@ -4631,8 +4624,7 @@
         "ldr x0, [x28, #2272]",
         "ld1b {z2.b}, p7/z, [x0]",
         "eor z2.d, z18.d, z2.d",
-        "fmla z2.d, p7/m, z17.d, z16.d",
-        "mov z16.d, p7/m, z2.d"
+        "fmad z16.d, p7/m, z17.d, z2.d"
       ]
     },
     "db 0xc4, 0xe2, 0x78, 0xb0, 0x00 ; vcvtneoph2ps xmm0, [rax]": {

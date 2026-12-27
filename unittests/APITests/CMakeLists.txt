@@ -85,6 +85,7 @@ set(TESTS
   RaWindowedMemCtxPair
   ReadOnlyIATDevirt
   ReadOnlyLICM
+  RegAllocLocalMemR3Opt
   RegisterAllocOpt
   RegisterAllocationSpillSlots
   RepScanOps
@@ -210,6 +211,7 @@ target_include_directories(AdvSIMDVecMemBroadcastExtend PRIVATE "${CMAKE_SOURCE_
 target_include_directories(AdvSIMDVectorOps PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(AluConversionArm64Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ALUConversionRound2Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(RegAllocLocalMemR3Opt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -363,6 +365,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(ReadOnlyIATDevirt PRIVATE vixl::vixl)
   target_link_libraries(RepScanOps PRIVATE vixl::vixl)
   target_link_libraries(ReadOnlyLICM PRIVATE vixl::vixl)
+  target_link_libraries(RegAllocLocalMemR3Opt PRIVATE vixl::vixl)
   target_link_libraries(RegisterAllocOpt PRIVATE vixl::vixl)
   target_link_libraries(RepStringOps PRIVATE vixl::vixl)
   target_link_libraries(RfceAxflagSelectBranch PRIVATE vixl::vixl)
@@ -440,6 +443,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(ReadOnlyIATDevirt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RepScanOps PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ReadOnlyLICM PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(RegAllocLocalMemR3Opt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RegisterAllocOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RepStringOps PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RfceAxflagSelectBranch PRIVATE VIXL_SIMULATOR=1)

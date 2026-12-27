@@ -270,7 +270,7 @@
     },
     "bytemark huffman 1": {
       "x86InstructionCount": 18,
-      "ExpectedInstructionCount": 20,
+      "ExpectedInstructionCount": 19,
       "x86Insts": [
         "mov    r9,rdx",
         "mov    r8,rcx",
@@ -306,9 +306,8 @@
         "ldrsw x12, [x12]",
         "add x10, x10, #0x1 (1)",
         "add x14, x12, x12, lsl #2",
-        "add x13, x6, x14, lsl #2",
-        "mov x20, x13",
-        "add x13, x13, #0xc (12)",
+        "add x20, x6, x14, lsl #2",
+        "add x13, x20, #0xc (12)",
         "ldr w20, [x20, #12]",
         "mvn w27, w20",
         "adds w26, w20, #0x1 (1)"
