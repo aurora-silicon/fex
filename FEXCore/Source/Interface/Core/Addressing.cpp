@@ -19,6 +19,29 @@ static bool FitsImmAddSub(int64_t Offset) {
   return Abs <= 0xFFFULL || ((Abs & 0xFFFULL) == 0 && (Abs >> 12) <= 0xFFFULL);
 }
 
+// Only called for cacheable, segment-free 64-bit addresses with a real base
+// register and either a real index or no index.
+static AddrBaseCache::AnchorKey MakeAddressAnchorKey(const AddressMode& A, const AddrBaseCache& Cache) {
+  return {
+    .BaseVer = Cache.GPRVersion[A.BaseGPR],
+    .IndexVer = A.HasIndex() ? Cache.GPRVersion[A.IndexGPR] : 0U,
+    .BaseGPR = A.BaseGPR,
+    .IndexGPR = A.IndexGPR,
+    .IndexScale = A.HasIndex() ? A.IndexScale : uint8_t {1},
+    .GPRSize = OpSize::i64Bit,
+    .AnchorOffset = A.Offset,
+  };
+}
+
+template<typename FitsImm>
+static Ref LookupDisplacedSIB(const AddressMode& A, const AddrCacheContext* Ctx, FitsImm Fits, int64_t& Residual) {
+  if (!A.Cacheable || !A.HasIndex() || A.Segment || A.AddrSize != OpSize::i64Bit || !Ctx || !Ctx->Cache || !Ctx->Cache->AnchorCount ||
+      A.BaseGPR >= Ctx->Cache->GPRVersion.size() || A.IndexGPR >= Ctx->Cache->GPRVersion.size()) {
+    return nullptr;
+  }
+  return Ctx->Cache->LookupAnchorInRange(MakeAddressAnchorKey(A, *Ctx->Cache), A.Offset, Ctx->InstIndex, Fits, Residual);
+}
+
 Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, bool AddSegmentBase, bool AllowUpperGarbage,
                          const AddrCacheContext* CacheCtx) {
   auto FitsAddSubOrZero = [](int64_t Offset) {
@@ -97,21 +120,16 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
   // A displaced LEA already computes a useful anchor. Keep the first address
   // unchanged and reuse it for nearby displacements that need only ADD/SUB.
   // Do not reuse across address-size wrapping or segment addition.
-  const bool CacheSIB = UseCache && !HasSeg && A.AddrSize == OpSize::i64Bit && A.Offset != 0 &&
-                        A.BaseGPR < CacheCtx->Cache->GPRVersion.size() && A.IndexGPR < CacheCtx->Cache->GPRVersion.size();
-  AddrBaseCache::AnchorKey SIBKey {};
-  if (CacheSIB) {
-    SIBKey = {
-      .BaseVer = CacheCtx->Cache->GPRVersion[A.BaseGPR],
-      .IndexVer = CacheCtx->Cache->GPRVersion[A.IndexGPR],
-      .BaseGPR = A.BaseGPR,
-      .IndexGPR = A.IndexGPR,
-      .IndexScale = A.IndexScale,
-      .GPRSize = GPRSize,
-      .AnchorOffset = A.Offset,
-    };
+  // A single-base displacement is worth caching only when it takes more than
+  // an immediate ADD/SUB. Keep the normal stack and field access path cheap.
+  const bool CacheDisplacement = A.Offset != 0 && A.Cacheable && !HasSeg && A.AddrSize == OpSize::i64Bit && GPRSize == OpSize::i64Bit &&
+                                 CacheCtx && CacheCtx->Cache && A.BaseGPR < CacheCtx->Cache->GPRVersion.size() &&
+                                 (HasIndex ? A.IndexGPR < CacheCtx->Cache->GPRVersion.size() : !FitsImmAddSub(A.Offset));
+  AddrBaseCache::AnchorKey AnchorKey {};
+  if (CacheDisplacement) {
+    AnchorKey = MakeAddressAnchorKey(A, *CacheCtx->Cache);
     int64_t Residual {};
-    if (Ref Hit = CacheCtx->Cache->LookupAnchorInRange(SIBKey, A.Offset, CacheCtx->InstIndex, FitsAddSubOrZero, Residual)) {
+    if (Ref Hit = CacheCtx->Cache->LookupAnchorInRange(AnchorKey, A.Offset, CacheCtx->InstIndex, FitsAddSubOrZero, Residual)) {
       return Residual == 0 ? Hit : IREmit->Add(GPRSize, Hit, Residual);
     }
   }
@@ -211,8 +229,8 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
   Ref Result = Tmp ?: IREmit->Constant(0);
   if (NeedCacheInsert) {
     CacheCtx->Cache->Insert(Key, Result, CacheCtx->InstIndex);
-  } else if (CacheSIB) {
-    CacheCtx->Cache->InsertAnchor(SIBKey, Result, CacheCtx->InstIndex);
+  } else if (CacheDisplacement) {
+    CacheCtx->Cache->InsertAnchor(AnchorKey, Result, CacheCtx->InstIndex);
   }
 
   return Result;
@@ -439,6 +457,17 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
   }
 
   if (OffsetFolds) {
+    // An earlier displaced LEA may already include the scaled index. Check
+    // the residual against this instruction's encoding before peeling it off.
+    int64_t Residual {};
+    if (Ref Base = LookupDisplacedSIB(A, CacheCtx, FitsMemImm, Residual)) {
+      return {
+        .Base = Base,
+        .Index = Residual ? MakeFoldedOffset(Residual) : IREmit->Invalid(),
+        .IndexType = MemOffsetType::SXTX,
+        .IndexScale = 1,
+      };
+    }
     // Peel off the offset
     AddressMode B = A;
     B.Offset = 0;
@@ -710,6 +739,10 @@ AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::O
   }
 
   if ((A.Offset == 0 || A.AddrSize == GPRSize) && FitsPairImm(A.Offset)) {
+    int64_t Residual {};
+    if (Ref Base = LookupDisplacedSIB(A, CacheCtx, FitsPairImm, Residual)) {
+      return {.Base = Base, .Offset = Residual};
+    }
     AddressMode B = A;
     B.Offset = 0;
     return {

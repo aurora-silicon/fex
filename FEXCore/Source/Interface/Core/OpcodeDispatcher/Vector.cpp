@@ -1435,6 +1435,17 @@ Ref OpDispatchBuilder::PSHUFBOpImpl(IR::OpSize SrcSize, Ref Src1, Ref Src2, Ref 
     return _VInsElement(SrcSize, OpSize::i128Bit, 1, 0, Low, High);
   }
 
+  if (SrcSize == OpSize::i128Bit) {
+    // Every lookup returns 0xff unless the selector is negative as a signed byte.
+    if (IsVectorKnownAllOnes(Src1)) {
+      return _VCMPGT(SrcSize, OpSize::i8Bit, Src2, Src1);
+    }
+    // A comparison mask already contains only 0 (byte zero) and 0xff (out of range).
+    if (IsByteMask(Src2)) {
+      return _VTBL1(SrcSize, Src1, Src2);
+    }
+  }
+
   Ref MaskedIndices = _VAnd(SrcSize, Src2, MaskVector);
 
   Ref Low = _VTBL1(SanitizedSrcSize, Src1, MaskedIndices);
@@ -3252,7 +3263,14 @@ void OpDispatchBuilder::PSRLI(OpcodeArgs, IR::OpSize ElementSize) {
   if (Size >= OpSize::i128Bit && IsVectorKnownZero(Dest)) {
     return;
   }
-  Ref Shift = _VUShrI(Size, ElementSize, Dest, ShiftConstant);
+  // PCMPEQ followed by PSRLW/PSRLD commonly builds a small splat (e.g. 1 for PMADDWD).
+  const auto Bits = IR::OpSizeAsBits(ElementSize);
+  Ref Shift;
+  if (Size == OpSize::i128Bit && ElementSize <= OpSize::i32Bit && Bits - ShiftConstant <= 8 && IsVectorKnownAllOnes(Dest)) {
+    Shift = _VectorImm(Size, ElementSize, (1U << (Bits - ShiftConstant)) - 1);
+  } else {
+    Shift = _VUShrI(Size, ElementSize, Dest, ShiftConstant);
+  }
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Shift);
 }
 
@@ -4606,7 +4624,14 @@ void OpDispatchBuilder::STMXCSR(OpcodeArgs) {
 void OpDispatchBuilder::PACKUSOp(OpcodeArgs, IR::OpSize ElementSize) {
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-  Ref Result = _VSQXTUNPair(OpSizeFromSrc(Op), ElementSize, Dest, Src);
+  const auto Size = OpSizeFromSrc(Op);
+  Ref Result;
+  if (Size == OpSize::i128Bit && GetCanonicalMaskWidth(Src) >= ElementSize) {
+    // Signed 0 and -1 both saturate to unsigned zero. SQXTUN clears the upper half.
+    Result = GetCanonicalMaskWidth(Dest) >= ElementSize ? LoadZeroVector(Size) : _VSQXTUN(Size, ElementSize, Dest);
+  } else {
+    Result = _VSQXTUNPair(Size, ElementSize, Dest, Src);
+  }
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -4632,7 +4657,16 @@ void OpDispatchBuilder::VPACKUSOp(OpcodeArgs, IR::OpSize ElementSize) {
 void OpDispatchBuilder::PACKSSOp(OpcodeArgs, IR::OpSize ElementSize) {
   Ref Dest = LoadSourceFPR(Op, Op->Dest, Op->Flags);
   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
-  Ref Result = _VSQXTNPair(OpSizeFromSrc(Op), ElementSize, Dest, Src);
+  const auto Size = OpSizeFromSrc(Op);
+  Ref Result;
+  if (Size == OpSize::i128Bit && GetCanonicalMaskWidth(Src) >= ElementSize && GetCanonicalMaskWidth(Dest) >= ElementSize) {
+    // Signed narrowing preserves 0 and -1. Take the low half of each lane in one instruction.
+    Result = _VUnZip(Size, ElementSize >> 1, Dest, Src);
+  } else if (Size == OpSize::i128Bit && IsVectorKnownZero(Src)) {
+    Result = _VSQXTN(Size, ElementSize, Dest);
+  } else {
+    Result = _VSQXTNPair(Size, ElementSize, Dest, Src);
+  }
 
   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
 }
@@ -4880,6 +4914,44 @@ void OpDispatchBuilder::VPFCMPOp(OpcodeArgs, uint8_t CompType) {
 }
 
 Ref OpDispatchBuilder::PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
+  if (Size == OpSize::i128Bit) {
+    if (IsVectorKnownZero(Src1) || IsVectorKnownZero(Src2)) {
+      return LoadZeroVector(Size);
+    }
+    // A word splat of +1 is a horizontal sum. Only follow a reload of the
+    // current XMM value, never the definition of a subsequently reused register.
+    const auto IsOne = [&](Ref Value) {
+      const auto* H = GetOpHeader(WrapNode(Value));
+      if (H->Op == OP_LOADREGISTER) {
+        const auto* Load = H->C<IROp_LoadRegister>();
+        if (Load->Class != RegClass::FPR || Load->Reg >= 16) {
+          return false;
+        }
+        const auto Index = FPR0Index + Load->Reg;
+        if (RegCache.Value[Index] != Value || !RegCache.LastDef[Index]) {
+          return false;
+        }
+        H = GetOpHeader(WrapNode(RegCache.LastDef[Index]));
+      }
+      if (H->Op != OP_VECTORIMM || H->Size != OpSize::i128Bit || H->ElementSize != OpSize::i16Bit) {
+        return false;
+      }
+      const auto* Imm = H->C<IROp_VectorImm>();
+      return Imm->Immediate == 1 && !Imm->ShiftAmount && !Imm->Do64BitExpansion;
+    };
+    if (IsOne(Src2)) {
+      return _VSAddLP(Size, OpSize::i16Bit, Src1);
+    }
+    if (IsOne(Src1)) {
+      return _VSAddLP(Size, OpSize::i16Bit, Src2);
+    }
+    const bool NegateFirst = IsVectorKnownAllOnes(Src2);
+    if (NegateFirst || IsVectorKnownAllOnes(Src1)) {
+      // Widen before negating so a pair of INT16_MIN values gives +65536.
+      return _VNeg(Size, OpSize::i32Bit, _VSAddLP(Size, OpSize::i16Bit, NegateFirst ? Src1 : Src2));
+    }
+  }
+
   // This is a pretty curious operation
   // Does two MADD operations across 4 16bit signed integers and accumulates to 32bit integers in the destination
   //
@@ -5224,6 +5296,10 @@ Ref OpDispatchBuilder::PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2, int3
   }
 
   if (Size == OpSize::i128Bit) {
+    if (IsVectorKnownZero(Src1) || IsVectorKnownZero(Src2)) {
+      return LoadZeroVector(Size);
+    }
+
     // Src1 is unsigned and Src2 signed. Multiply the odd and the even bytes on their own. Then both products are already in the
     // 16-bit lane that the saturating add needs, and no unzip is necessary.
     const auto Half = OpSize::i16Bit;
@@ -6629,10 +6705,14 @@ void OpDispatchBuilder::PTestOpImpl(OpSize Size, Ref Dest, Ref Src) {
 
   if (Size == OpSize::i128Bit) {
     // Reduce both 128-bit vectors into lanes 0 and 1 of one 64-bit value via pairwise u32 max,
-    // convert each lane to all-1s (non-zero) / 0 (zero) via cmtst, and transfer once to GPR.
+    // convert non-canonical lanes to all-1s (non-zero) / 0 (zero), and transfer once to GPR.
     Ref Pair = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Test1, Test2);
     Ref Reduced = _VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pair, Pair);
-    Ref NonZero = _VCMPTST(OpSize::i128Bit, OpSize::i32Bit, Reduced, Reduced);
+    // Dword masks reduce to 0 or ~0 without CMTST. Keep the FlagM pattern
+    // intact so RFCE can drop the unused half even for PTEST followed by SETNZ.
+    const bool Canonical =
+      !CTX->HostFeatures.SupportsFlagM && GetCanonicalMaskWidth(Dest) >= OpSize::i32Bit && GetCanonicalMaskWidth(Src) >= OpSize::i32Bit;
+    Ref NonZero = Canonical ? Reduced : _VCMPTST(OpSize::i128Bit, OpSize::i32Bit, Reduced, Reduced);
     Ref Both = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, NonZero, 0);
 
     if (CTX->HostFeatures.SupportsFlagM) {
@@ -7296,6 +7376,28 @@ void OpDispatchBuilder::VDPPOp(OpcodeArgs, IR::OpSize ElementSize) {
 }
 
 Ref OpDispatchBuilder::MPSADBWOpImpl(IR::OpSize SrcSize, Ref Src1, Ref Src2, uint8_t Select) {
+  if (SrcSize == OpSize::i128Bit) {
+    constexpr auto Size = OpSize::i128Bit;
+    if (IsVectorKnownZero(Src1)) {
+      // Every window is zero. Sum each group of four reference bytes and
+      // broadcast the selected sum (at most 1020) from its low halfword.
+      Ref Pairs = _VUAddLP(Size, OpSize::i8Bit, Src2);
+      Ref Groups = _VUAddLP(Size, OpSize::i16Bit, Pairs);
+      return _VDupElement(Size, OpSize::i16Bit, Groups, (Select & 3) * 2);
+    }
+    if (IsVectorKnownZero(Src2)) {
+      // With a zero reference, form all adjacent byte sums, then add the
+      // sums two positions apart for the eight overlapping four-byte windows.
+      Ref Even = _VUAddLP(Size, OpSize::i8Bit, Src1);
+      Ref Odd = _VUAddLP(Size, OpSize::i8Bit, _VExtr(Size, OpSize::i8Bit, Src1, Src1, 1));
+      Ref Pairs = _VZip(Size, OpSize::i16Bit, Even, Odd);
+      Ref High = _VZip2(Size, OpSize::i16Bit, Even, Odd);
+      const uint8_t Start = Select & 4;
+      Ref Low = Start ? _VExtr(Size, OpSize::i16Bit, High, Pairs, Start) : Pairs;
+      return _VAdd(Size, OpSize::i16Bit, Low, _VExtr(Size, OpSize::i16Bit, High, Pairs, Start + 2));
+    }
+  }
+
   const auto LaneHelper = [this](uint32_t Selector_Src1, uint32_t Selector_Src2, Ref Src1, Ref Src2) {
     // Lane i (0..7) computes sum_{j=0..3} |Src1.b[Selector_Src1 + i + j] - Src2.b[Selector_Src2*4 + j]|.
     // Broadcast each of the 4 reference bytes into 8B and accumulate the 4 shifted
