@@ -2740,7 +2740,9 @@ bool PartialRegisterBfiElimination::ComputeCrossBlockDemanded(const IRListView& 
           ComputeBlockLiveOutKZ(CurrentIR, Info, NewIn, NewOut);
           auto& CurOut = LiveOutKnownZero[B];
           for (size_t r = 0; r < MaxSRAGPRs; ++r) {
-            uint64_t Next = NewOut[r] & CurOut[r];
+            // Rewrites may discard any undemanded bits, including a zero extension.
+            // Successors can only rely on zeros the predecessor must preserve.
+            uint64_t Next = NewOut[r] & CurOut[r] & LiveOutDemanded[B][r];
             if (Next != CurOut[r]) {
               if (KZIter >= 2) {
                 Next = WidenKnownZero(Next);

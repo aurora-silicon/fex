@@ -253,6 +253,8 @@ struct JITEnv {
     FEXCore::Config::ReloadMetaLayer();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+    // The quick tier skips PartialRegisterBfiElimination. Exercise the optimizing tier from the first execution.
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOUNT, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_VECTORTSOENABLED, "0");
@@ -269,10 +271,13 @@ struct JITEnv {
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
-    HostFeatures.SupportsFlagM = true;
-    HostFeatures.SupportsFlagM2 = true;
-    HostFeatures.SupportsCRC = true;
-    HostFeatures.SupportsHardwareTSO = true;
+    // Force the codegen profile only for disassembly. Execution uses the actual host or simulator features.
+    if (CaptureDisasm) {
+      HostFeatures.SupportsFlagM = true;
+      HostFeatures.SupportsFlagM2 = true;
+      HostFeatures.SupportsCRC = true;
+      HostFeatures.SupportsHardwareTSO = true;
+    }
 
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
     CTX->SetSignalDelegator(&SignalDelegation);
@@ -416,8 +421,12 @@ struct JITEnv {
 };
 
 void VerifyDifferential(const fextl::vector<uint8_t>& Code, const fextl::vector<GuestInputs>& Inputs, bool BindSrcRsi = false,
-                        bool BindLutRdi = false) {
+                        bool BindLutRdi = false, bool RequiresCRC = false) {
   JITEnv OptEnv(false, /*DisableOpt=*/false);
+  if (RequiresCRC && !OptEnv.Impl()->HostFeatures.SupportsCRC) {
+    WARN("Skipping CRC32 execution on a host without CRC support");
+    return;
+  }
   JITEnv BaseEnv(false, /*DisableOpt=*/true);
   OptEnv.LoadCode(Code);
   BaseEnv.LoadCode(Code);
@@ -1040,6 +1049,65 @@ TEST_CASE("PartialBfi - CRC32, VDupFromGPR, UXTW LoadMem offset, identity Bfi, a
 // Part C: Full x86-64 JIT + Disassembly + Differential Execution Tests
 // ============================================================================
 
+#if defined(ARCHITECTURE_arm64) || defined(VIXL_SIMULATOR)
+TEST_CASE("End-to-end PartialBfi - Repeated clears across branches and loop backedges", "[partial-zero]") {
+  struct ClearOp {
+    const char* Name;
+    fextl::vector<uint8_t> Bytes;
+    uint64_t Mask;
+  };
+  const ClearOp Ops[] {
+    {"movzx eax, al", {0x0F, 0xB6, 0xC0}, 0xFF},
+    {"movzx eax, ax", {0x0F, 0xB7, 0xC0}, 0xFFFF},
+    {"mov ah, 0", {0xB4, 0x00}, ~0xFF00ULL},
+  };
+
+  for (const auto& Op : Ops) {
+    DYNAMIC_SECTION(Op.Name) {
+      JITEnv Env(false);
+      // Each successor overwrites the same bits. If the first clear is trimmed,
+      // neither successor can assume those bits are already zero.
+      fextl::vector<uint8_t> Code {0x48, 0x89, 0xF8}; // mov rax, rdi
+      auto EmitClear = [&] {
+        Code.insert(Code.end(), Op.Bytes.begin(), Op.Bytes.end());
+      };
+      EmitClear();
+      const auto PrefixSize = Code.size();
+      Code.insert(Code.end(), {0x48, 0x85, 0xF6, 0x74, static_cast<uint8_t>(Op.Bytes.size() + 1)}); // test rsi, rsi; jz taken
+      EmitClear();
+      Code.push_back(0xC3);                                    // ret
+      EmitClear();                                             // taken
+      Code.insert(Code.end(), {0x48, 0x83, 0xC0, 0x01, 0xC3}); // add rax, 1; ret
+
+      auto CheckResult = [&](uint64_t RDI, uint64_t RSI, uint64_t Expected) {
+        CAPTURE(RDI, RSI);
+        GuestInputs In {};
+        In.GPRs[FEXCore::X86State::REG_RDI] = RDI;
+        In.GPRs[FEXCore::X86State::REG_RSI] = RSI;
+        CHECK(Env.RunLoaded(In).GPRs[FEXCore::X86State::REG_RAX] == Expected);
+      };
+      constexpr uint64_t Seeds[] {0x1122334455667788ULL, ~0ULL, 0x800000000000FF00ULL, 0};
+      Env.LoadCode(Code);
+      for (const auto Seed : Seeds) {
+        CheckResult(Seed, 1, Seed & Op.Mask);
+        CheckResult(Seed, 0, (Seed & Op.Mask) + 1);
+      }
+
+      // The loop header must also account for the trimmed preheader on the first iteration.
+      Code.resize(PrefixSize);
+      EmitClear();
+      Code.insert(Code.end(), {0x48, 0xFF, 0xCE, 0x75, static_cast<uint8_t>(-5 - Op.Bytes.size()), 0xC3}); // dec rsi; jnz loop; ret
+      Env.LoadCode(Code);
+      for (const auto Seed : Seeds) {
+        for (uint64_t Trips : {1, 2, 7}) {
+          CheckResult(Seed, Trips, Seed & Op.Mask);
+        }
+      }
+    }
+  }
+}
+#endif
+
 TEST_CASE("End-to-end PartialBfi - Cross-block LUT loop eliminates bfxil across LoadMem") {
   // x86-64 kernel:
   //   xor eax, eax
@@ -1212,7 +1280,7 @@ TEST_CASE("End-to-end PartialBfi - CRC32 + AL/AH bitpack loop preserves live AH 
     }
     Cases.push_back(In);
   }
-  VerifyDifferential(CodeDeadUpper, Cases, /*BindSrcRsi=*/true, /*BindLutRdi=*/false);
+  VerifyDifferential(CodeDeadUpper, Cases, /*BindSrcRsi=*/true, /*BindLutRdi=*/false, /*RequiresCRC=*/true);
   VerifyDifferential(CodeLiveAh, Cases, /*BindSrcRsi=*/true, /*BindLutRdi=*/false);
 }
 
@@ -1366,5 +1434,5 @@ TEST_CASE("End-to-end LICM - Diamond loop with header SRA invariant & invariant 
     Cases.push_back(In);
   }
   VerifyDifferential(Code, Cases, /*BindSrcRsi=*/true, /*BindLutRdi=*/false);
-  VerifyDifferential(CodeInvCrc, Cases, /*BindSrcRsi=*/true, /*BindLutRdi=*/false);
+  VerifyDifferential(CodeInvCrc, Cases, /*BindSrcRsi=*/true, /*BindLutRdi=*/false, /*RequiresCRC=*/true);
 }
