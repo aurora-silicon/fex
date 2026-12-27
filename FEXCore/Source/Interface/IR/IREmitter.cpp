@@ -579,6 +579,38 @@ IREmitter::IRPair<IROp_Or> IREmitter::_Or(FEXCore::IR::OpSize Size, OrderedNode*
   return IREmitterBase::_Or(Size, Src1, Src2);
 }
 
+IREmitter::IRPair<IROp_Orlshl> IREmitter::_Orlshl(OpSize Size, Ref Src1, Ref Src2, uint8_t BitShift) {
+  // Packing adjacent sign bits (e.g. ZF and SF for PCMPxSTRx without FlagM)
+  // normally costs two shifts and two shifted ORs. Extract the top two bits
+  // of the high source and replace the low one with the other sign bit.
+  const auto* First = Src1->Op(DualListData.DataBegin());
+  if (First->Op != OP_ORLSHL || First->Size != Size || !IsScalar32Or64(Size) || BitShift == 0 || BitShift >= ScalarSizeBits(Size) ||
+      First->C<IROp_Orlshl>()->BitShift != BitShift - 1 || Src1->GetUses() != 0 || !IsAppendingInCurrentBlock()) {
+    return IREmitterBase::_Orlshl(Size, Src1, Src2, BitShift);
+  }
+
+  const uint8_t Sign = ScalarSizeBits(Size) - 1;
+  const auto SignSource = [&](Ref Node, unsigned ExpectedUses) -> Ref {
+    const auto* Shift = Node->Op(DualListData.DataBegin());
+    uint64_t Count {};
+    if (Shift->Op != OP_LSHR || Shift->Size != Size || Node->GetUses() != ExpectedUses || IsValueInlineConstant(Shift->Args[0]) ||
+        !TryGetConstNoPad(UnwrapNode(Shift->Args[1]), Count) || Count != Sign) {
+      return nullptr;
+    }
+    return UnwrapNode(Shift->Args[0]);
+  };
+
+  Ref LowSource = SignSource(UnwrapNode(First->Args[1]), 1);
+  Ref HighSource = SignSource(Src2, 0);
+  if (!LowSource || !HighSource) {
+    return IREmitterBase::_Orlshl(Size, Src1, Src2, BitShift);
+  }
+
+  Ref TopTwo = _Lshr(Size, HighSource, _InlineConstant(Sign - 1));
+  Ref Pair = _Bfxil(Size, 1, Sign, TopTwo, LowSource);
+  return IREmitterBase::_Orlshl(Size, UnwrapNode(First->Args[0]), Pair, BitShift - 1);
+}
+
 IREmitter::IRPair<IROp_Xor> IREmitter::_Xor(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2) {
   if (IsScalar32Or64(Size) && IsAppendingInCurrentBlock()) {
     const uint64_t Mask = ScalarSizeMask(Size);

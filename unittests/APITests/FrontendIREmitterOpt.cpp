@@ -168,7 +168,7 @@ struct FrontendOptTestEnv {
   DisasmCapture Capture;
 #endif
 
-  explicit FrontendOptTestEnv(bool ForExecution = false, bool EnableDiskCacheMasks = false)
+  explicit FrontendOptTestEnv(bool ForExecution = false, bool EnableDiskCacheMasks = false, bool DisableOpt = false)
 #ifdef VIXL_DISASSEMBLER
     : EnableDisasm(!ForExecution)
 #endif
@@ -184,6 +184,7 @@ struct FrontendOptTestEnv {
     FEXCore::Config::ReloadMetaLayer();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_O0, DisableOpt ? "1" : "0");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
     if (EnableDiskCacheMasks) {
@@ -569,6 +570,83 @@ TEST_CASE("IREmitterOpt - bitfield, select, padded constant, cursor dominance, a
   E.SetWriteCursor(TailCursor);
 }
 
+TEST_CASE("IREmitterOpt - pack adjacent sign bits into a shifted OR") {
+  using namespace FEXCore::IR;
+  for (auto Size : {OpSize::i32Bit, OpSize::i64Bit}) {
+    StandaloneIREmitterFixture F;
+    auto& E = F.Emit;
+    const uint8_t Sign = Size == OpSize::i32Bit ? 31 : 63;
+    Ref Base = E._LoadRegister(0, RegClass::GPR, Size);
+    Ref Low = E._LoadRegister(1, RegClass::GPR, Size);
+    Ref High = E._LoadRegister(2, RegClass::GPR, Size);
+    Ref LowBit = E._Lshr(Size, Low, E._InlineConstant(Sign));
+    Ref HighBit = E._Lshr(Size, High, E.Constant(Sign));
+    Ref First = E._Orlshl(Size, Base, LowBit, 6);
+    Ref Result = E._Orlshl(Size, First, HighBit, 7);
+    auto* Packed = E.GetOpHeader(E.WrapNode(Result))->C<IROp_Orlshl>();
+    CHECK(E.UnwrapNode(Packed->Src1) == Base);
+    CHECK(Packed->BitShift == 6);
+    REQUIRE(E.GetOpHeader(Packed->Src2)->Op == OP_BFXIL);
+    auto* Pair = E.GetOpHeader(Packed->Src2)->C<IROp_Bfxil>();
+    CHECK(Pair->Width == 1);
+    CHECK(Pair->lsb == Sign);
+    CHECK(E.UnwrapNode(Pair->Src) == Low);
+    REQUIRE(E.GetOpHeader(Pair->Dest)->Op == OP_LSHR);
+    auto* TopTwo = E.GetOpHeader(Pair->Dest);
+    CHECK(E.UnwrapNode(TopTwo->Args[0]) == High);
+    CHECK(E.GetOpHeader(TopTwo->Args[1])->C<IROp_InlineConstant>()->Constant == Sign - 1);
+  }
+}
+
+TEST_CASE("IREmitterOpt - leave unmatched or shared sign-bit sequences alone") {
+  using namespace FEXCore::IR;
+  StandaloneIREmitterFixture F;
+  auto& E = F.Emit;
+  constexpr auto Size = OpSize::i64Bit;
+  Ref Base = E._LoadRegister(0, RegClass::GPR, Size);
+  Ref X = E._LoadRegister(1, RegClass::GPR, Size);
+  Ref Y = E._LoadRegister(2, RegClass::GPR, Size);
+  Ref Low = E._Lshr(Size, X, E._InlineConstant(63));
+  Ref High = E._Lshr(Size, Y, E._InlineConstant(63));
+  Ref First = E._Orlshl(Size, Base, Low, 6);
+  uint8_t Shift = 7;
+  SECTION("nonadjacent bits") {
+    Shift = 8;
+  }
+  SECTION("two high bits") {
+    High = E._Lshr(Size, Y, E._InlineConstant(62));
+  }
+  SECTION("padded shift count") {
+    // The generated Lshr helper inlines all immediate counts. Restore the
+    // padded operand to exercise the matcher on an existing IR node.
+    Ref Count = E.Constant(63, ConstPad::DoPad, 2);
+    High = E._Lshr(Size, Y, Count);
+    E.ReplaceNodeArgument(High, 1, Count);
+  }
+  SECTION("different shift widths") {
+    High = E._Lshr(OpSize::i32Bit, Y, E._InlineConstant(31));
+  }
+  SECTION("another use of the low shift") {
+    E._Add(Size, Base, Low);
+  }
+  SECTION("another use of the high shift") {
+    E._Add(Size, Base, High);
+  }
+  SECTION("another use of the first OR") {
+    E._Add(Size, Base, First);
+  }
+  SECTION("inserting before the end of the block") {
+    E._Add(Size, X, Y);
+    E.SetWriteCursor(First);
+  }
+  Ref Result = E._Orlshl(Size, First, High, Shift);
+  auto* Op = E.GetOpHeader(E.WrapNode(Result))->C<IROp_Orlshl>();
+  CHECK(E.UnwrapNode(Op->Src1) == First);
+  CHECK(E.UnwrapNode(Op->Src2) == High);
+  CHECK(Op->BitShift == Shift);
+  CHECK(F.CountOpInEntryBlock(OP_BFXIL) == 0);
+}
+
 TEST_CASE("FrontendOpt - FlatDescendingSet::MergeFrom preserves strictly descending unique order") {
   using namespace FEXCore::Frontend;
 
@@ -827,4 +905,52 @@ TEST_CASE("FrontendOpt - multiblock mid-block splitting and 32-bit upper-zero ex
   CHECK(Frame->State.gregs[FEXCore::X86State::REG_RDI] == 0x0000'0000'0000'0010ULL);
   CHECK(Frame->State.gregs[FEXCore::X86State::REG_RAX] == 69ULL);
   CHECK(Frame->State.gregs[FEXCore::X86State::REG_RCX] == 0ULL);
+}
+
+TEST_CASE("FrontendOpt - only publish initialized leaf instructions after a failed nested probe") {
+  for (bool DisableOpt : {true, false}) {
+    CAPTURE(DisableOpt);
+    FrontendOptTestEnv Env(true, false, DisableOpt);
+    // Fill both probe buffers before rejecting the nested syscall.
+    Env.WriteCallRel32(0, 0x100);
+    Env.WriteBytes(5, {0xC3});
+    Env.WriteBytes(0x100, {0xFF, 0xC0}); // inc eax
+    Env.WriteCallRel32(0x102, 0x200);
+    Env.WriteBytes(0x107, {0xC3});
+    for (size_t i = 0; i < 20; ++i) {
+      Env.WriteBytes(0x200 + i * 2, {0xFF, 0xC0}); // inc eax
+    }
+    Env.WriteBytes(0x228, {0x0F, 0x05, 0xC3}); // syscall / ret
+    REQUIRE(Env.CompileAt(0) != 0);
+    const auto* Rejected = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    CHECK(Rejected->InlinedLeaves.empty());
+    CHECK(Rejected->InlinedLeafInstructions.empty());
+
+    // A shorter nested call and a one-instruction leaf must publish exactly
+    // their own slices, including the synthetic call boundary at 0x400.
+    Env.WriteCallRel32(0x300, 0x400);
+    Env.WriteCallRel32(0x305, 0x600);
+    Env.WriteBytes(0x30A, {0xC3});
+    Env.WriteCallRel32(0x400, 0x500);
+    Env.WriteBytes(0x405, {0x83, 0xC0, 0x03, 0xC3}); // add eax, 3 / ret
+    Env.WriteBytes(0x500, {0x8D, 0x41, 0x02, 0xC3}); // lea eax, [rcx + 2] / ret
+    Env.WriteBytes(0x600, {0xFF, 0xC0, 0xC3});       // inc eax / ret
+    REQUIRE(Env.CompileAt(0x300) != 0);
+    const auto* Decoded = Env.Thread->FrontendDecoder->GetDecodedBlockInfo();
+    REQUIRE(Decoded->InlinedLeaves.size() == 2);
+    constexpr uint64_t PCs[] {0x400, 0x500, 0x405, 0x600};
+    REQUIRE(Decoded->InlinedLeafInstructions.size() == std::size(PCs));
+    for (size_t i = 0; i < std::size(PCs); ++i) {
+      CHECK(Decoded->InlinedLeafInstructions[i].PC == reinterpret_cast<uint64_t>(Env.CodeBuf + PCs[i]));
+    }
+
+    auto& Regs = Env.Thread->CurrentFrame->State.gregs;
+    for (uint64_t Input : {0ULL, 0x7FFF'FFFFULL, 0xFFFF'FFFFULL}) {
+      Regs[FEXCore::X86State::REG_RCX] = Input;
+      Regs[FEXCore::X86State::REG_RAX] = ~0ULL;
+      Env.RunGuestAt(0x300, Env.StackTop());
+      CHECK(Regs[FEXCore::X86State::REG_RAX] == static_cast<uint32_t>(Input + 6));
+      CHECK(Regs[FEXCore::X86State::REG_RSP] == Env.StackTop() + 8);
+    }
+  }
 }

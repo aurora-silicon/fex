@@ -676,6 +676,7 @@ public:
   using IREmitterBase::_Not;
   using IREmitterBase::_NZCVSelect;
   using IREmitterBase::_Or;
+  using IREmitterBase::_Orlshl;
   using IREmitterBase::_Popcount;
   using IREmitterBase::_Rbit;
   using IREmitterBase::_Rev;
@@ -790,6 +791,7 @@ public:
   IRPair<IROp_Sub> _Sub(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_And> _And(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_Or> _Or(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
+  IRPair<IROp_Orlshl> _Orlshl(OpSize Size, Ref Src1, Ref Src2, uint8_t BitShift);
   IRPair<IROp_Xor> _Xor(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_Andn> _Andn(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
   IRPair<IROp_Lshl> _Lshl(FEXCore::IR::OpSize Size, OrderedNode* Src1, OrderedNode* Src2);
