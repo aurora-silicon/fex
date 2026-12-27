@@ -4848,10 +4848,10 @@ Ref OpDispatchBuilder::PMADDWDOpImpl(IR::OpSize Size, Ref Src1, Ref Src2) {
   //              etc.. for larger registers
 
   if (Size == OpSize::i64Bit) {
-    // MMX implementation can be slightly more optimal
-    Size = Size >> 1;
-    auto MullResult = _VSMull(Size, OpSize::i16Bit, Src1, Src2);
-    return _VAddP(Size, OpSize::i32Bit, MullResult, MullResult);
+    // MMX widens 4x i16 into 4x i32 (128-bit) and pairwise-adds into the lower 2x i32 lanes.
+    // Keep both ops at i128Bit so spills/evictions preserve all four products and both 32-bit results.
+    auto MullResult = _VSMull(OpSize::i128Bit, OpSize::i16Bit, Src1, Src2);
+    return _VAddP(OpSize::i128Bit, OpSize::i32Bit, MullResult, MullResult);
   }
 
   auto Lower = _VSMull(Size, OpSize::i16Bit, Src1, Src2);
