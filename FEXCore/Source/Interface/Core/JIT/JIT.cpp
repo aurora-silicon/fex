@@ -2790,6 +2790,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   {
     LOGMAN_THROW_A_FMT(CodeData.Size % 16 == 0, "Needs to be 16B aligned!");
 
+    const auto* const PrevCodeBuffer = CurrentCodeBuffer.get();
     auto AllocatedInfo = AllocateCodeBufferInSharedCache(CodeData.Size);
     // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
     LOGMAN_THROW_A_FMT((reinterpret_cast<uintptr_t>(AllocatedInfo.BufferAllocationOffset) % 16) == 0, "Allocated buffer wasn't 16B "
@@ -2806,6 +2807,22 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
     // Copy over CodeBuffer contents
     memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+
+    // CodeCache generation accumulates relocations across all blocks in CurrentCodeBuffer and
+    // expects CurrentCodeBuffer-relative offsets, whereas runtime DiskCache::Store expects
+    // single-block offsets relative to CompiledCode.BlockBegin.
+    if (CTX->CodeCache.IsGeneratingCache) {
+      size_t RelocStart = PrevNumAllocations;
+      if (CurrentCodeBuffer.get() != PrevCodeBuffer && PrevNumAllocations != 0) {
+        // CurrentCodeBuffer rolled over during allocation, so earlier relocations belong to the
+        // discarded previous buffer.
+        Relocations.erase(Relocations.begin(), Relocations.begin() + static_cast<decltype(Relocations)::difference_type>(PrevNumAllocations));
+        RelocStart = 0;
+      }
+      for (size_t i = RelocStart; i < Relocations.size(); ++i) {
+        Relocations[i].Header.Offset += CodeData.HostCodeOffset;
+      }
+    }
   }
 
   TempCodeBufferAllocator.DelayedDisownBuffer();
