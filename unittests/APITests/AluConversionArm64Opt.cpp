@@ -605,14 +605,16 @@ TEST_CASE("AluConversionArm64Opt - Guest x86_64 end-to-end disassembly and execu
     }
   }
 
-  SECTION("8-bit test al, 0x89/0x0f omit redundant mask and all-ones or/and stay unfused") {
-    // 83 C8 FF C3: or eax, -1; ret (all-ones Or stays unfused to avoid WAW rename hazards)
+  SECTION("8-bit test al, 0x89/0x0f omit redundant mask and all-ones or/and simplify cleanly") {
+    // 83 C8 FF C3: or eax, -1; ret -> materializes #0xffffffff and sets flags via subs (no orr)
     {
       const auto Body = BodyBeforeRet(Env.CompileGuestBytes({0x83, 0xC8, 0xFF, 0xC3}));
       INFO(JoinLines(Body));
 #ifdef VIXL_DISASSEMBLER
-      CHECK(CountContaining(Body, "orr ") == 1);
+      CHECK(CountContaining(Body, "orr ") == 0);
+      CHECK(CountContaining(Body, "mov ") == 1);
       CHECK(CountContaining(Body, "#0xffffffff") == 1);
+      CHECK(CountContaining(Body, "subs ") == 1);
 #endif
 #if defined(ARCHITECTURE_arm64) || defined(VIXL_SIMULATOR)
       Env.ResetForExec(reinterpret_cast<uint64_t>(Env.CodeBuf));
@@ -622,13 +624,14 @@ TEST_CASE("AluConversionArm64Opt - Guest x86_64 end-to-end disassembly and execu
 #endif
     }
 
-    // 48 83 E0 FF C3: and rax, -1; ret (all-ones AndWithFlags stays unfused)
+    // 48 83 E0 FF C3: and rax, -1; ret -> sets flags directly via subs (no ands or #0xffffffffffffffff)
     {
       const auto Body = BodyBeforeRet(Env.CompileGuestBytes({0x48, 0x83, 0xE0, 0xFF, 0xC3}));
       INFO(JoinLines(Body));
 #ifdef VIXL_DISASSEMBLER
-      CHECK(CountContaining(Body, "ands ") == 1);
-      CHECK(CountContaining(Body, "#0xffffffffffffffff") == 1);
+      CHECK(CountContaining(Body, "ands ") == 0);
+      CHECK(CountContaining(Body, "#0xffffffffffffffff") == 0);
+      CHECK(CountContaining(Body, "subs ") == 1);
 #endif
 #if defined(ARCHITECTURE_arm64) || defined(VIXL_SIMULATOR)
       for (uint64_t V : {0ULL, 1ULL, 0x8000'0000'0000'0000ULL, ~0ULL}) {

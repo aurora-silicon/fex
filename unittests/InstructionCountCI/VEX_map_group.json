@@ -591,89 +591,69 @@
       ]
     },
     "blsr eax, ebx": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map group 17 0b001 32-bit"
       ],
       "ExpectedArm64ASM": [
         "subs w20, w6, #0x1 (1)",
-        "cset x21, hs",
-        "ands w4, w20, w6",
-        "mrs x20, nzcv",
-        "bfi w20, w21, #29, #1",
-        "msr nzcv, x20"
+        "and w4, w20, w6",
+        "ccmp w4, #0, #nZcv, hs"
       ]
     },
     "blsr rax, rbx": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map group 17 0b001 64-bit"
       ],
       "ExpectedArm64ASM": [
         "subs x20, x6, #0x1 (1)",
-        "cset x21, hs",
-        "ands x4, x20, x6",
-        "mrs x20, nzcv",
-        "bfi w20, w21, #29, #1",
-        "msr nzcv, x20"
+        "and x4, x20, x6",
+        "ccmp x4, #0, #nZcv, hs"
       ]
     },
     "blsmsk eax, ebx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map group 17 0b010 32-bit"
       ],
       "ExpectedArm64ASM": [
         "subs w20, w6, #0x1 (1)",
-        "cset x21, hs",
         "eor w4, w20, w6",
-        "cmp w4, #0x0 (0)",
-        "mrs x20, nzcv",
-        "bfi w20, w21, #29, #1",
-        "msr nzcv, x20"
+        "ccmp w4, #0, #Nzcv, hs"
       ]
     },
     "blsmsk rax, rbx": {
-      "ExpectedInstructionCount": 7,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map group 17 0b010 64-bit"
       ],
       "ExpectedArm64ASM": [
         "subs x20, x6, #0x1 (1)",
-        "cset x21, hs",
         "eor x4, x20, x6",
-        "cmp x4, #0x0 (0)",
-        "mrs x20, nzcv",
-        "bfi w20, w21, #29, #1",
-        "msr nzcv, x20"
+        "ccmp x4, #0, #Nzcv, hs"
       ]
     },
     "blsi eax, ebx": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map group 17 0b011 32-bit"
       ],
       "ExpectedArm64ASM": [
-        "neg w20, w6",
-        "ands w4, w6, w20",
-        "cset x20, eq",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "negs w20, w6",
+        "and w4, w6, w20",
+        "ccmn w4, #0, #nZCv, ne"
       ]
     },
     "blsi rax, rbx": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map group 17 0b011 64-bit"
       ],
       "ExpectedArm64ASM": [
-        "neg x20, x6",
-        "ands x4, x6, x20",
-        "cset x20, eq",
-        "mrs x21, nzcv",
-        "bfi w21, w20, #29, #1",
-        "msr nzcv, x21"
+        "negs x20, x6",
+        "and x4, x6, x20",
+        "ccmn x4, #0, #nZCv, ne"
       ]
     }
   }

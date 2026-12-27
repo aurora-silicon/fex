@@ -77,6 +77,7 @@ set(TESTS
   RfceAxflagSelectBranch
   RIPAnchorAndCfinv
   ScalarFPUpperElim
+  ScalarOpcodeDispatcherOpt
   SecureExecution
   Shebang
   ShldShrdNzcv
@@ -247,6 +248,7 @@ target_include_directories(RetpolineLowering PRIVATE "${CMAKE_SOURCE_DIR}/FEXCor
 target_include_directories(RfceAxflagSelectBranch PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(RIPAnchorAndCfinv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ScalarFPUpperElim PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(ScalarOpcodeDispatcherOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ShldShrdNzcv PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(StringCryptoArm64 PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(SwitchJumpTable PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -310,6 +312,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(RepStringOps PRIVATE vixl::vixl)
   target_link_libraries(RfceAxflagSelectBranch PRIVATE vixl::vixl)
   target_link_libraries(ScalarFPUpperElim PRIVATE vixl::vixl)
+  target_link_libraries(ScalarOpcodeDispatcherOpt PRIVATE vixl::vixl)
   target_link_libraries(ShldShrdNzcv PRIVATE vixl::vixl)
   target_link_libraries(StringCryptoArm64 PRIVATE vixl::vixl)
   target_link_libraries(SwitchJumpTable PRIVATE vixl::vixl)
@@ -367,6 +370,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(RepStringOps PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(RfceAxflagSelectBranch PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ScalarFPUpperElim PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(ScalarOpcodeDispatcherOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(ShldShrdNzcv PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(StringCryptoArm64 PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(SwitchJumpTable PRIVATE VIXL_SIMULATOR=1)

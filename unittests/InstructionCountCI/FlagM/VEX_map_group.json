@@ -36,29 +36,25 @@
       ]
     },
     "blsmsk eax, ebx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map group 17 0b010 32-bit"
       ],
       "ExpectedArm64ASM": [
         "subs w20, w6, #0x1 (1)",
-        "cset x21, hs",
         "eor w4, w20, w6",
-        "cmp w4, #0x0 (0)",
-        "rmif x21, #63, #nzCv"
+        "ccmp w4, #0, #Nzcv, hs"
       ]
     },
     "blsmsk rax, rbx": {
-      "ExpectedInstructionCount": 5,
+      "ExpectedInstructionCount": 3,
       "Comment": [
         "Map group 17 0b010 64-bit"
       ],
       "ExpectedArm64ASM": [
         "subs x20, x6, #0x1 (1)",
-        "cset x21, hs",
         "eor x4, x20, x6",
-        "cmp x4, #0x0 (0)",
-        "rmif x21, #63, #nzCv"
+        "ccmp x4, #0, #Nzcv, hs"
       ]
     },
     "blsi eax, ebx": {

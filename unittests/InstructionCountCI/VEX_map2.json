@@ -5398,37 +5398,33 @@
       ]
     },
     "bzhi eax, ebx, ecx": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 2 0b00 0xf5 32-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov x20, #0xffffffffffffffff",
-        "lsl w20, w20, w7",
         "tst x7, #0xe0",
-        "csel w20, w20, wzr, eq",
-        "cset x21, eq",
-        "bics w4, w6, w20",
-        "mrs x20, nzcv",
-        "bfi w20, w21, #29, #1",
-        "msr nzcv, x20"
+        "csetm w20, eq",
+        "lsl w21, w20, w7",
+        "bics w4, w6, w21",
+        "mrs x21, nzcv",
+        "bfi w21, w20, #29, #1",
+        "msr nzcv, x21"
       ]
     },
     "bzhi rax, rbx, rcx": {
-      "ExpectedInstructionCount": 9,
+      "ExpectedInstructionCount": 7,
       "Comment": [
         "Map 2 0b00 0xf5 64-bit"
       ],
       "ExpectedArm64ASM": [
-        "mov x20, #0xffffffffffffffff",
-        "lsl x20, x20, x7",
         "tst x7, #0xc0",
-        "csel x20, x20, xzr, eq",
-        "cset x21, eq",
-        "bics x4, x6, x20",
-        "mrs x20, nzcv",
-        "bfi w20, w21, #29, #1",
-        "msr nzcv, x20"
+        "csetm x20, eq",
+        "lsl x21, x20, x7",
+        "bics x4, x6, x21",
+        "mrs x21, nzcv",
+        "bfi w21, w20, #29, #1",
+        "msr nzcv, x21"
       ]
     },
     "pext eax, ebx, ecx": {
@@ -5558,7 +5554,7 @@
       ]
     },
     "bextr eax, ebx, ecx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 2 0b00 0xf7 32-bit"
       ],
@@ -5566,17 +5562,16 @@
         "lsr w20, w6, w7",
         "tst x7, #0xe0",
         "csel w20, w20, wzr, eq",
-        "ubfx w21, w7, #8, #8",
-        "mov x22, #0xffffffffffffffff",
-        "lsl w21, w22, w21",
-        "bic w21, w20, w21",
+        "lsr w21, w7, #8",
         "tst x7, #0xe000",
-        "csel w4, w21, w20, eq",
+        "csetm w22, eq",
+        "lsl w21, w22, w21",
+        "bic w4, w20, w21",
         "cmp w4, #0x0 (0)"
       ]
     },
     "bextr rax, rbx, rcx": {
-      "ExpectedInstructionCount": 10,
+      "ExpectedInstructionCount": 9,
       "Comment": [
         "Map 2 0b00 0xf7 64-bit"
       ],
@@ -5584,12 +5579,11 @@
         "lsr x20, x6, x7",
         "tst x7, #0xc0",
         "csel x20, x20, xzr, eq",
-        "ubfx x21, x7, #8, #8",
-        "mov x22, #0xffffffffffffffff",
-        "lsl x21, x22, x21",
-        "bic x21, x20, x21",
+        "lsr x21, x7, #8",
         "tst x7, #0xc000",
-        "csel x4, x21, x20, eq",
+        "csetm x22, eq",
+        "lsl x21, x22, x21",
+        "bic x4, x20, x21",
         "cmp x4, #0x0 (0)"
       ]
     },
