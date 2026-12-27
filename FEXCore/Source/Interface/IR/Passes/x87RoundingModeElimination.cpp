@@ -26,7 +26,7 @@ namespace {
   }
 
   // Whether an operation does the same with any host rounding mode. This only has to know what usually is around FISTP and FRNDINT.
-  bool IgnoresRounding(const IROp_Header* IROp) {
+  bool IgnoresRounding(const IRListView& CurrentIR, const IROp_Header* IROp) {
     switch (IROp->Op) {
     // Guest instruction boundaries, constants, and register/allocation plumbing
     case OP_GUESTOPCODE:
@@ -124,9 +124,19 @@ namespace {
     // Only a conversion to a smaller type rounds.
     case OP_FLOAT_FTOF: return IROp->ElementSize > IROp->C<IROp_Float_FToF>()->SrcElementSize;
     case OP_VFTOFSCALARINSERT: return IROp->ElementSize > IROp->C<IROp_VFToFScalarInsert>()->SrcElementSize;
-    // Converting an <= 32-bit signed integer to IEEE binary64 (53-bit significand) is always exact.
-    case OP_FLOAT_FROMGPR_S:
-      return IROp->ElementSize == OpSize::i64Bit && IROp->C<IROp_Float_FromGPR_S>()->SrcElementSize <= OpSize::i32Bit;
+    case OP_FLOAT_FROMGPR_S: {
+      if (IROp->ElementSize != OpSize::i64Bit) {
+        return false;
+      }
+      const auto* Convert = IROp->C<IROp_Float_FromGPR_S>();
+      if (Convert->SrcElementSize <= OpSize::i32Bit) {
+        return true;
+      }
+      // FILD m16 sign-extends the word to a 64-bit GPR before conversion.
+      // Binary64 represents all such narrow integers exactly, unlike FILD m64.
+      const auto* Src = CurrentIR.GetOp<IROp_Header>(Convert->Src);
+      return Src->Op == OP_SBFE && Src->C<IROp_Sbfe>()->Width <= 32;
+    }
     // Everything else with a GPR result and without side effects: integer arithmetic, and moves and truncating conversions from FPRs
     default: return GetRegClass(IROp->Op) == RegClass::GPR && !HasSideEffects(IROp->Op);
     }
@@ -158,20 +168,28 @@ namespace {
 
       for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
         if (IROp->Op != OP_SETROUNDINGMODE) {
-          if (Change && !IsHostRounding(IROp) && !IgnoresRounding(IROp)) {
+          if (Change && !IsHostRounding(IROp) && !IgnoresRounding(CurrentIR, IROp)) {
             Change = nullptr;
           }
           continue;
         }
 
         if (Change) {
-          const Ref Mode = CurrentIR.GetNode(CurrentIR.GetOp<IROp_SetRoundingMode>(Change)->RoundMode);
+          const auto Mode = CurrentIR.GetOp<IROp_SetRoundingMode>(Change)->RoundMode;
+          uint64_t RC {};
+          const bool KnownNearest = IREmit->IsValueConstant(Mode, &RC) && RC == 0;
           const auto End = CurrentIR.at(CodeNode);
           for (auto It = CurrentIR.at(Change); It != End; ++It) {
             auto [Node, Op] = It();
             if (IsHostRounding(Op)) {
+              // FNINIT supplies a constant RC. Keep a single explicit FRINT
+              // instead of dispatching between all four modes at runtime.
+              if (KnownNearest) {
+                Op->CW<IROp_Vector_FToI>()->Round = RoundMode::Nearest;
+                continue;
+              }
               IREmit->SetWriteCursorBefore(Node);
-              const Ref Rounded = IREmit->_Float_F64ToIWithMode(CurrentIR.GetNode(Op->C<IROp_Vector_FToI>()->Vector), Mode);
+              const Ref Rounded = IREmit->_Float_F64ToIWithMode(CurrentIR.GetNode(Op->C<IROp_Vector_FToI>()->Vector), CurrentIR.GetNode(Mode));
               IREmit->ReplaceUsesWithAfter(Node, Rounded, Node);
               IREmit->Remove(Node);
             } else if (Op->Op == OP_GUESTOPCODE) {
