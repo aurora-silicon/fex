@@ -84,8 +84,9 @@ void OpDispatchBuilder::FISTF64(OpcodeArgs, bool Truncate) {
   }
 
   if (Size == OpSize::i64Bit) {
-    // If possible, it's faster to keep the data in an FPR than doing a GPR transfer.
-    data = _Vector_FToZS(OpSize::i128Bit, OpSize::i64Bit, data);
+    // Keep the 64-bit integer conversion in scalar D-register form to avoid GPR transfer
+    // and unnecessary upper-lane conversion.
+    data = _Vector_FToZS(OpSize::i64Bit, OpSize::i64Bit, data);
     StoreResultFPR_WithOpSize(Op, Op->Dest, data, OpSize::i64Bit, OpSize::i8Bit);
   } else {
     data = _Float_ToGPR_ZS(Size == OpSize::i32Bit ? OpSize::i32Bit : OpSize::i64Bit, OpSize::i64Bit, data);

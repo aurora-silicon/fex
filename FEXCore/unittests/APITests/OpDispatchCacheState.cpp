@@ -450,22 +450,30 @@ TEST_CASE("x87 memory state stores flush virtual stack and cached C0-C3 before f
           }
         } else if (IROp->Op == FEXCore::IR::OP_STORECONTEXT && !S.SawGuestStore) {
           const uint32_t Offset = IROp->C<FEXCore::IR::IROp_StoreContext>()->Offset;
+          const uint32_t StoreBytes = FEXCore::IR::OpSizeAsBits(IROp->Size) / 8U;
+          auto Covers = [Offset, StoreBytes](uint32_t TargetOffset) {
+            return TargetOffset >= Offset && TargetOffset < Offset + StoreBytes;
+          };
           if (SawMarker) {
-            if (Offset == TopOffset) {
+            if (Covers(TopOffset)) {
               S.SawTopStoreAfterMarker = true;
-            } else if (Offset == FTWOffset) {
+            }
+            if (Covers(FTWOffset)) {
               S.SawFTWStoreAfterMarker = true;
             }
           }
           uint8_t FlagBit = 0;
-          if (Offset == C0Offset) {
-            FlagBit = IROp->Size == FEXCore::IR::OpSize::i16Bit ? static_cast<uint8_t>((1U << 0) | (1U << 1)) : static_cast<uint8_t>(1U << 0);
-          } else if (Offset == C1Offset) {
-            FlagBit = 1U << 1;
-          } else if (Offset == C2Offset) {
-            FlagBit = 1U << 2;
-          } else if (Offset == C3Offset) {
-            FlagBit = 1U << 3;
+          if (Covers(C0Offset)) {
+            FlagBit |= 1U << 0;
+          }
+          if (Covers(C1Offset)) {
+            FlagBit |= 1U << 1;
+          }
+          if (Covers(C2Offset)) {
+            FlagBit |= 1U << 2;
+          }
+          if (Covers(C3Offset)) {
+            FlagBit |= 1U << 3;
           }
           S.FlushedCFlagsBeforeGuestStore |= FlagBit;
           if (SawMarker) {
