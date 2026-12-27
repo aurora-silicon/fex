@@ -70,19 +70,17 @@
       ]
     },
     "vtestpd ymm0, ymm1": {
-      "ExpectedInstructionCount": 14,
+      "ExpectedInstructionCount": 12,
       "Comment": [
         "Map 2 0b01 0x0f 256-bit"
       ],
       "ExpectedArm64ASM": [
         "ldp q2, q3, [x28, #192]",
-        "and v4.16b, v17.16b, v16.16b",
-        "bic v5.16b, v17.16b, v16.16b",
-        "and v6.16b, v3.16b, v2.16b",
-        "orr v4.16b, v4.16b, v6.16b",
+        "uzp2 v2.4s, v16.4s, v2.4s",
+        "uzp2 v3.4s, v17.4s, v3.4s",
+        "and v4.16b, v3.16b, v2.16b",
         "bic v2.16b, v3.16b, v2.16b",
-        "orr v2.16b, v5.16b, v2.16b",
-        "uzp2 v2.4s, v4.4s, v2.4s",
+        "umaxp v2.4s, v4.4s, v2.4s",
         "umaxp v2.4s, v2.4s, v2.4s",
         "mov x20, v2.d[0]",
         "tst x20, #0x80000000",

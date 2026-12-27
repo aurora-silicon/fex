@@ -11,6 +11,7 @@ set(TESTS
   Arm64ECFastLeaves
   Arm64ECFusedEntry
   Arm64ECIndirectTrampoline
+  AVX128AdvSIMDOpt
   BitOpsBTScanPopcntBMI
   BlockLayout
   BlockStartBitmap
@@ -186,6 +187,7 @@ target_include_directories(RegisterAllocationSpillSlots PRIVATE "${CMAKE_SOURCE_
 target_include_directories(Arm64ECFastLeaves PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECFusedEntry PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(Arm64ECIndirectTrampoline PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
+target_include_directories(AVX128AdvSIMDOpt PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(BitOpsBTScanPopcntBMI PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
 target_include_directories(ELFLoadLayout PRIVATE "${CMAKE_SOURCE_DIR}/Source/Tools/FEXInterpreter")
 target_include_directories(BlockLayout PRIVATE "${CMAKE_SOURCE_DIR}/FEXCore/Source/")
@@ -261,6 +263,7 @@ if (ENABLE_VIXL_DISASSEMBLER OR ENABLE_VIXL_SIMULATOR)
   target_link_libraries(Arm64ECFastLeaves PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECFusedEntry PRIVATE vixl::vixl)
   target_link_libraries(Arm64ECIndirectTrampoline PRIVATE vixl::vixl)
+  target_link_libraries(AVX128AdvSIMDOpt PRIVATE vixl::vixl)
   target_link_libraries(BitOpsBTScanPopcntBMI PRIVATE vixl::vixl)
   target_link_libraries(BlockLayout PRIVATE vixl::vixl)
   target_link_libraries(CallRetStackUse PRIVATE vixl::vixl)
@@ -313,6 +316,7 @@ if (ENABLE_VIXL_SIMULATOR)
   target_compile_definitions(Arm64ECFastLeaves PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECFusedEntry PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(Arm64ECIndirectTrampoline PRIVATE VIXL_SIMULATOR=1)
+  target_compile_definitions(AVX128AdvSIMDOpt PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(BitOpsBTScanPopcntBMI PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(BlockLayout PRIVATE VIXL_SIMULATOR=1)
   target_compile_definitions(CmpxchgAndLocalMemFwd32 PRIVATE VIXL_SIMULATOR=1)
