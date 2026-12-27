@@ -5240,7 +5240,7 @@
       ]
     },
     "frstor [rax]": {
-      "ExpectedInstructionCount": 115,
+      "ExpectedInstructionCount": 114,
       "Comment": [
         "0xdd !11b /4"
       ],
@@ -5251,7 +5251,7 @@
         "mrs x0, fpcr",
         "eor w2, w0, w1, lsr #8",
         "and w2, w2, #0xc00000",
-        "cbnz w2, #+0x1bc",
+        "cbnz w2, #+0x1b8",
         "strh w20, [x28, #1200]",
         "ldr w20, [x4, #4]",
         "ubfx w21, w20, #11, #3",
@@ -5277,9 +5277,8 @@
         "ldr w20, [x4, #12]",
         "str x20, [x28, #1208]",
         "mov x20, #0xffffffffffffffff",
-        "mov w23, #0xffff",
-        "fmov d2, x20",
-        "fmov v2.D[1], x23",
+        "movi v2.2d, #0xffff",
+        "mov v2.d[0], x20",
         "ldur q3, [x4, #28]",
         "and v3.16b, v3.16b, v2.16b",
         "mov v0.16b, v3.16b",

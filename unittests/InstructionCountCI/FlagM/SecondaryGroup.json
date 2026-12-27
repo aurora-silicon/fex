@@ -1314,7 +1314,7 @@
       ]
     },
     "fxrstor [rax]": {
-      "ExpectedInstructionCount": 104,
+      "ExpectedInstructionCount": 103,
       "Comment": "GROUP15 0x0F 0xAE /1",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -1336,9 +1336,8 @@
         "ldrb w20, [x4, #4]",
         "strb w20, [x28, #1202]",
         "mov x20, #0xffffffffffffffff",
-        "mov w23, #0xffff",
-        "fmov d2, x20",
-        "fmov v2.D[1], x23",
+        "movi v2.2d, #0xffff",
+        "mov v2.d[0], x20",
         "ldr q3, [x4, #32]",
         "and v3.16b, v3.16b, v2.16b",
         "add x0, x28, x21, lsl #4",
@@ -1698,7 +1697,7 @@
       ]
     },
     "xrstor [rax]": {
-      "ExpectedInstructionCount": 173,
+      "ExpectedInstructionCount": 172,
       "Comment": "GROUP15 0x0F 0xAE /5",
       "ExpectedArm64ASM": [
         "sub sp, sp, #0x20 (32)",
@@ -1719,7 +1718,7 @@
         "str q2, [x28, #1136]",
         "str q2, [x28, #1152]",
         "str q2, [x28, #1168]",
-        "b #+0x114",
+        "b #+0x110",
         "ldrh w20, [x4]",
         "strh w20, [x28, #1200]",
         "ldrh w20, [x4, #2]",
@@ -1738,9 +1737,8 @@
         "ldrb w20, [x4, #4]",
         "strb w20, [x28, #1202]",
         "mov x20, #0xffffffffffffffff",
-        "mov w23, #0xffff",
-        "fmov d2, x20",
-        "fmov v2.D[1], x23",
+        "movi v2.2d, #0xffff",
+        "mov v2.d[0], x20",
         "ldr q3, [x4, #32]",
         "and v3.16b, v3.16b, v2.16b",
         "add x0, x28, x21, lsl #4",

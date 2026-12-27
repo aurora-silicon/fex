@@ -1439,7 +1439,7 @@ TEST_CASE("AluConversionArm64Opt - Host-feature-gated ALU lowerings (APFLG, non-
 #endif
   }
 
-  SECTION("RotateFlags non-FlagM V-only 32/64-bit 2-insn sequence (and + adds)") {
+  SECTION("RotateFlags non-FlagM V-only 32/64-bit 1-insn cmn sequence") {
     OptTestEnv NoFlagMEnv({.SupportsFlagM = false, .SupportsFlagM2 = false, .SupportsAPFLG = false}, /*EnableExec=*/true,
                           /*EnableDisasm=*/true);
     const auto CodeRot = NoFlagMEnv.CompileDirectIR([&](IREmitter& E, OrderedNode* Base) {
@@ -1452,7 +1452,8 @@ TEST_CASE("AluConversionArm64Opt - Host-feature-gated ALU lowerings (APFLG, non-
     const auto BodyRot = SyntheticBody(CodeRot.Disasm);
     INFO(JoinLines(BodyRot));
 #ifdef VIXL_DISASSEMBLER
-    CHECK(CountContaining(BodyRot, "adds x") == 1);
+    CHECK(CountContaining(BodyRot, "cmn x") == 1);
+    CHECK(CountContaining(BodyRot, "and ") == 0);
     CHECK(CountContaining(BodyRot, "msr nzcv") == 0);
 #endif
 #if defined(ARCHITECTURE_arm64) || defined(VIXL_SIMULATOR)
@@ -1874,7 +1875,7 @@ TEST_CASE("AluConversionArm64Opt - Soundness negative guards (multi-use, multi-b
   SECTION("Constant with Pad != NoPad is NOT elided") {
     const auto Code = Env.CompileDirectIR([&](IREmitter& E, OrderedNode* Base) {
       auto* X = Env.EmitLoadInGPR(E, Base, 0);
-      auto C = E._Constant(8, ConstPad::DoPad, 8);
+      auto C = E._Constant(8, ConstPad::DoPad, 4);
       auto R = E._Mul(OpSize::i64Bit, X, C);
       Env.EmitStoreOutGPR(E, Base, 0, R);
       Env.EmitStopExit(E);
