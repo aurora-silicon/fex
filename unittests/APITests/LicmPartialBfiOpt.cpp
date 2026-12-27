@@ -243,7 +243,7 @@ struct JITEnv {
   size_t PageSize {};
   size_t TotalMemSize {};
 
-  JITEnv(bool CaptureDisasm, bool DisableOpt = false) {
+  JITEnv(bool CaptureDisasm, bool DisableOpt = false, bool DisableSVEBitPerm = false) {
     PageSize = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
     REQUIRE(PageSize >= 4096);
     TotalMemSize = PageSize * 4;
@@ -271,6 +271,10 @@ struct JITEnv {
 
     auto HostFeatures = FEX::FetchHostFeatures(true);
     HostFeatures.IsInstCountCI = false;
+    if (DisableSVEBitPerm) {
+      // The dispatcher forwards constant BMI2 masks only on the non-SVE path.
+      HostFeatures.SupportsSVEBitPerm = false;
+    }
     // Force the codegen profile only for disassembly. Execution uses the actual host or simulator features.
     if (CaptureDisasm) {
       HostFeatures.SupportsFlagM = true;
@@ -421,13 +425,13 @@ struct JITEnv {
 };
 
 void VerifyDifferential(const fextl::vector<uint8_t>& Code, const fextl::vector<GuestInputs>& Inputs, bool BindSrcRsi = false,
-                        bool BindLutRdi = false, bool RequiresCRC = false) {
-  JITEnv OptEnv(false, /*DisableOpt=*/false);
+                        bool BindLutRdi = false, bool RequiresCRC = false, bool DisableSVEBitPerm = false) {
+  JITEnv OptEnv(false, /*DisableOpt=*/false, DisableSVEBitPerm);
   if (RequiresCRC && !OptEnv.Impl()->HostFeatures.SupportsCRC) {
     WARN("Skipping CRC32 execution on a host without CRC support");
     return;
   }
-  JITEnv BaseEnv(false, /*DisableOpt=*/true);
+  JITEnv BaseEnv(false, /*DisableOpt=*/true, DisableSVEBitPerm);
   OptEnv.LoadCode(Code);
   BaseEnv.LoadCode(Code);
 
@@ -1609,6 +1613,188 @@ TEST_CASE("End-to-end LICM - disjoint byte insert in a branchy loop", "[partial-
         }
       }
       VerifyDifferential(Code, Cases, /*BindSrcRsi=*/true);
+    }
+  }
+}
+
+TEST_CASE("LICM - shifted partial registers and constant BMI2 masks observe only selected bits", "[partial-fields]") {
+  constexpr auto X = OpSize::i64Bit;
+  constexpr auto W = OpSize::i32Bit;
+  enum class Field { Extract, Deposit, Left, Right, Variable, ForceOnes, AndLeft, AndRight, AndVariable };
+  struct Case {
+    Field Op;
+    OpSize Size;
+    uint64_t Mask;
+    bool Hoist;
+    unsigned NumGPR {10};
+  };
+  for (const Case& C : {
+         Case {Field::Extract, X, 0x8111'2244'8811'0055ULL, true},
+         Case {Field::Extract, X, 0x8111'2244'8811'0155ULL, false},
+         Case {Field::Extract, X, 0x8111'2244'8811'0055ULL, false, 2}, // no free pin
+         Case {Field::Deposit, X, 0x8100'0044'8811'0000ULL, true},     // eight source bits
+         Case {Field::Deposit, X, 0x8100'0044'8811'0001ULL, false},
+         Case {Field::Deposit, X, UINT64_MAX, false},
+         Case {Field::Deposit, W, 0xFFFF'FFFF'5555'0000ULL, true},
+         Case {Field::Deposit, W, 0xFFFF'FFFF'5555'0001ULL, false},
+         Case {Field::Right, X, 0xFFFF'FFFF'FFFF'F00FULL, true},
+         Case {Field::Right, X, 0xFFFF'FFFF'FFFF'F01FULL, false},
+         Case {Field::Left, W, 0xFFF0'0FFF, true},
+         Case {Field::Left, W, 0xFFF8'0FFF, false},
+         Case {Field::Variable, W, 0xF, false},
+         Case {Field::AndLeft, W, 0xFFFF'FFFF'FFF0'0FFFULL, true},
+         Case {Field::AndLeft, W, 0xFFF0'1FFF, false},
+         Case {Field::AndRight, X, 0x0B, true},
+         Case {Field::AndRight, X, 0x1B, false},
+         Case {Field::AndVariable, X, 0, false},
+         Case {Field::ForceOnes, X, 0xFF00, true},
+         Case {Field::ForceOnes, X, 0xFE00, false},
+       }) {
+    CAPTURE(C.Op, C.Size, C.Mask, C.NumGPR);
+    const auto Result = RunLICMAndValidate(
+      [&](IREmitter& E) {
+        auto [Pre, Loop, Exit] = CreateSimpleLoop(E);
+        E.SetCurrentCodeBlock(Pre);
+        E._Jump(Loop);
+        E.SetCurrentCodeBlock(Loop);
+        Ref Full = LoadGPR(E, 1);
+        Ref Input = LoadGPR(E, 0);
+        Ref Selected;
+        if (C.Op == Field::Extract) {
+          Selected = E._PExt(C.Size, Full, E._InlineConstant(C.Mask));
+        } else if (C.Op == Field::Deposit) {
+          Selected = E._PDep(C.Size, Full, E._InlineConstant(C.Mask));
+        } else if (C.Op == Field::AndLeft || C.Op == Field::AndRight || C.Op == Field::AndVariable) {
+          Ref Mask = C.Op == Field::AndVariable ? LoadGPR(E, 3) : Ref(E._Constant(C.Mask));
+          Selected = E._AndShift(C.Size, Mask, Full, C.Op == Field::AndLeft ? ShiftType::LSL : ShiftType::LSR, 4);
+        } else if (C.Op == Field::ForceOnes) {
+          Selected = E._Or(C.Size, Full, E._Constant(C.Mask));
+        } else {
+          Ref Amount = C.Op == Field::Variable ? Input : Ref(E._InlineConstant(4));
+          Ref Shifted = C.Op == Field::Left ? Ref(E._Lshl(C.Size, Full, Amount)) : Ref(E._Lshr(C.Size, Full, Amount));
+          // This use must still see the changing bits of the same intermediate.
+          StoreGPR(E, 6, E._Xor(X, Shifted, Input));
+          Selected = E._And(C.Size, Shifted, E._Constant(C.Mask));
+        }
+        Ref Product = E._Mul(X, Selected, LoadGPR(E, 2));
+        StoreGPR(E, 4, E._Xor(X, Product, Input));
+        StoreGPR(E, 1, E._Bfi(X, 8, 8, Full, Input));
+        Ref Next = E._Sub(X, Input, E._InlineConstant(1));
+        StoreGPR(E, 0, Next);
+        E._CondJump(Next, E._InlineConstant(0), Loop, Exit, CondClass::NEQ, X);
+        E.SetCurrentCodeBlock(Exit);
+        EmitExit(E);
+      },
+      C.NumGPR, 8, 2);
+    CHECK(Result.SpillSlots == 0);
+    CHECK(Result.FindBlock(0)->CountOp(OP_MUL) == unsigned(C.Hoist));
+    CHECK(Result.FindBlock(1)->CountOp(OP_MUL) == unsigned(!C.Hoist));
+    if (C.Op == Field::Left || C.Op == Field::Right) {
+      CHECK(Result.FindBlock(1)->CountOp(C.Op == Field::Left ? OP_LSHL : OP_LSHR) == 1);
+    }
+  }
+}
+
+TEST_CASE("End-to-end LICM - masked fields with a changing high byte", "[partial-fields]") {
+  enum class Kind { Extract, Deposit, Shift };
+  for (const auto Op : {Kind::Extract, Kind::Deposit, Kind::Shift}) {
+    for (const bool Overlap : {false, true}) {
+      CAPTURE(Op, Overlap);
+      fextl::vector<uint8_t> Code {0x31, 0xC9}; // xor ecx, ecx
+      if (Op == Kind::Shift) {
+        Code.insert(Code.end(), {0x89, 0xC2, 0xC1, 0xEA, 0x04});               // mov edx, eax; shr edx, 4
+        Code.insert(Code.end(), {0x83, 0xE2, uint8_t(Overlap ? 0x1B : 0x0B)}); // and edx, mask
+      } else {
+        // PDEP reads the low eight or nine bits. PEXT reads the positions selected by the mask.
+        const bool Deposit = Op == Kind::Deposit;
+        const uint32_t Mask = (Deposit ? 0x55550000U : 0x55550055U) | (Overlap ? 0x100U : 0U);
+        Code.insert(Code.end(), {0x41, 0xBA, uint8_t(Mask), uint8_t(Mask >> 8), uint8_t(Mask >> 16), uint8_t(Mask >> 24)}); // mov r10d, mask
+        Code.insert(Code.end(), {0xC4, 0xC2, uint8_t(Deposit ? 0x7B : 0x7A), 0xF5, 0xD2}); // pdep/pext edx, eax, r10d
+      }
+      Code.insert(Code.end(), {0x41, 0x0F, 0xAF, 0xD4});               // imul edx, r12d
+      Code.insert(Code.end(), {0x49, 0x01, 0xD1});                     // add r9, rdx
+      Code.insert(Code.end(), {0xF6, 0xC1, 0x01, 0x74, 0x03});         // test cl, 1; jz latch
+      Code.insert(Code.end(), {0x8A, 0x24, 0x0E});                     // mov ah, [rsi+rcx]
+      Code.insert(Code.end(), {0x49, 0x31, 0xC3});                     // xor r11, rax
+      Code.insert(Code.end(), {0xFF, 0xC1, 0x44, 0x39, 0xC1});         // inc ecx; cmp ecx, r8d
+      Code.insert(Code.end(), {0x75, uint8_t(0 - Code.size()), 0xC3}); // jne loop; ret
+#ifdef VIXL_DISASSEMBLER
+      {
+        JITEnv Env(true, /*DisableOpt=*/false, /*DisableSVEBitPerm=*/true);
+        const auto Lines = Env.CompileBytes(Code);
+        const auto Loops = FindBackwardLoops(Lines);
+        REQUIRE_FALSE(Loops.empty());
+        for (const auto& L : Loops) {
+          CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "mul") == unsigned(Overlap));
+          CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "ldrb") == 1);
+        }
+      }
+#endif
+      fextl::vector<GuestInputs> Cases;
+      for (uint64_t Seed : {0ULL, 0x12345678800001FFULL, 0xDEADBEEF7654ABCDULL, ~0ULL}) {
+        for (unsigned N : {1U, 2U, 17U, 128U}) {
+          GuestInputs In {};
+          In.GPRs[FEXCore::X86State::REG_RAX] = Seed;
+          In.GPRs[FEXCore::X86State::REG_R8] = N;
+          In.GPRs[FEXCore::X86State::REG_R12] = 0xDEADBEEF;
+          for (unsigned i = 0; i < N; ++i) {
+            In.SrcBytes[i] = uint8_t(i * 77 + 19);
+          }
+          Cases.push_back(In);
+        }
+      }
+      VerifyDifferential(Code, Cases, /*BindSrcRsi=*/true, /*BindLutRdi=*/false, /*RequiresCRC=*/false, /*DisableSVEBitPerm=*/true);
+    }
+  }
+}
+
+TEST_CASE("REP - the first differing byte selects its whole element across vector pairs and tails", "[rep-fields]") {
+  for (const bool Cmps : {false, true}) {
+    for (const unsigned Width : {1U, 2U, 4U, 8U}) {
+      CAPTURE(Cmps, Width);
+      fextl::vector<uint8_t> Code {0xFC, 0xF3}; // cld; repe
+      if (Width == 2) {
+        Code.push_back(0x66);
+      } else if (Width == 8) {
+        Code.push_back(0x48);
+      }
+      Code.push_back(uint8_t((Cmps ? 0xA6 : 0xAE) + (Width != 1)));
+      Code.insert(Code.end(), {0x0F, 0x94, 0xC2, 0x0F, 0x92, 0xC3, 0xC3}); // sete dl; setb bl; ret
+#ifdef VIXL_DISASSEMBLER
+      {
+        JITEnv Env(true);
+        const auto Lines = Env.CompileBytes(Code);
+        CHECK(CountContaining(Lines, "cmtst ") == (Width == 1 ? 4U : 2U));
+        CHECK(CountContaining(Lines, "uzp1 ") == unsigned(Width != 1));
+      }
+#endif
+      JITEnv Env(false);
+      Env.LoadCode(Code);
+      for (const unsigned Bytes : {16U, 32U, 48U, 64U, 80U, 96U, 112U, 128U}) {
+        for (unsigned At = 0; At <= Bytes; ++At) {
+          CAPTURE(Bytes, At);
+          GuestInputs In {};
+          In.GPRs[FEXCore::X86State::REG_RAX] = 0x4242424242424242ULL;
+          In.GPRs[FEXCore::X86State::REG_RCX] = Bytes / Width;
+          In.SrcBytes.fill(0x42);
+          In.Lut64.fill(In.GPRs[FEXCore::X86State::REG_RAX]);
+          auto* Dst = reinterpret_cast<uint8_t*>(In.Lut64.data());
+          if (At < Bytes) {
+            // A second difference with opposite ordering must not win.
+            Dst[At] = 0xC2;
+            if (At + Width < Bytes) {
+              Dst[At + Width] = 0x41;
+            }
+          }
+          const auto Out = Env.RunLoaded(In, /*BindSrcRsi=*/true, /*BindLutRdi=*/true);
+          const unsigned Consumed = At == Bytes ? Bytes : (At / Width + 1) * Width;
+          CHECK(Out.GPRs[FEXCore::X86State::REG_RDI] == reinterpret_cast<uint64_t>(Env.LutPage()) + Consumed);
+          CHECK(Out.GPRs[FEXCore::X86State::REG_RSI] == reinterpret_cast<uint64_t>(Env.SrcPage()) + (Cmps ? Consumed : 0));
+          CHECK(Out.GPRs[FEXCore::X86State::REG_RCX] == (Bytes - Consumed) / Width);
+          CHECK(Out.GPRs[FEXCore::X86State::REG_RDX] == unsigned(At == Bytes));
+          CHECK(Out.GPRs[FEXCore::X86State::REG_RBX] == unsigned(At != Bytes));
+        }
+      }
     }
   }
 }
