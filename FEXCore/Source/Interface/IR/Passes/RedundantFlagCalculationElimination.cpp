@@ -304,6 +304,7 @@ private:
   template<bool kAPFLG>
   [[gnu::always_inline]] FlagInfo Classify(IROp_Header* Node);
   unsigned FlagsForCondClassType(CondClass Cond);
+  std::optional<unsigned> FoldTestSelect(IREmitter* IREmit, IRListView& IR, Ref Test, IROp_Header* H, Ref Select);
   template<bool kDryRun>
   [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp, uint8_t Traits);
   template<bool kAPFLG>
@@ -2195,6 +2196,32 @@ void DeadFlagCalculationEliminination::SetFloatFlagsAfterBranch(IREmitter* IREmi
   }
 }
 
+static std::optional<CondClass> InvertNZCVCondClass(CondClass Cond) {
+  switch (Cond) {
+  case CondClass::EQ: return CondClass::NEQ;
+  case CondClass::NEQ: return CondClass::EQ;
+  case CondClass::UGE: return CondClass::ULT;
+  case CondClass::ULT: return CondClass::UGE;
+  case CondClass::MI: return CondClass::PL;
+  case CondClass::PL: return CondClass::MI;
+  case CondClass::VS: return CondClass::VC;
+  case CondClass::VC: return CondClass::VS;
+  case CondClass::UGT: return CondClass::ULE;
+  case CondClass::ULE: return CondClass::UGT;
+  case CondClass::SGE: return CondClass::SLT;
+  case CondClass::SLT: return CondClass::SGE;
+  case CondClass::SGT: return CondClass::SLE;
+  case CondClass::SLE: return CondClass::SGT;
+  case CondClass::FLU: return CondClass::FGE;
+  case CondClass::FGE: return CondClass::FLU;
+  case CondClass::FLEU: return CondClass::FGT;
+  case CondClass::FGT: return CondClass::FLEU;
+  case CondClass::FU: return CondClass::FNU;
+  case CondClass::FNU: return CondClass::FU;
+  default: return std::nullopt;
+  }
+}
+
 void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
   // Skip past metadata and register/flag spills at the end -- they don't touch
   // NZCV or mutate SSA operands. Note: Jcc sets SideEffects=true so Core.cpp
@@ -2645,32 +2672,6 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
       for (uint32_t i = 0; i < DeadConstCount; ++i) {
         RemoveIfDeadConst(PossibleDeadConsts[i]);
       }
-    }
-  };
-
-  auto InvertNZCVCondClass = [](CondClass Cond) -> std::optional<CondClass> {
-    switch (Cond) {
-    case CondClass::EQ: return CondClass::NEQ;
-    case CondClass::NEQ: return CondClass::EQ;
-    case CondClass::UGE: return CondClass::ULT;
-    case CondClass::ULT: return CondClass::UGE;
-    case CondClass::MI: return CondClass::PL;
-    case CondClass::PL: return CondClass::MI;
-    case CondClass::VS: return CondClass::VC;
-    case CondClass::VC: return CondClass::VS;
-    case CondClass::UGT: return CondClass::ULE;
-    case CondClass::ULE: return CondClass::UGT;
-    case CondClass::SGE: return CondClass::SLT;
-    case CondClass::SLT: return CondClass::SGE;
-    case CondClass::SGT: return CondClass::SLE;
-    case CondClass::SLE: return CondClass::SGT;
-    case CondClass::FLU: return CondClass::FGE;
-    case CondClass::FGE: return CondClass::FLU;
-    case CondClass::FLEU: return CondClass::FGT;
-    case CondClass::FGT: return CondClass::FLEU;
-    case CondClass::FU: return CondClass::FNU;
-    case CondClass::FNU: return CondClass::FU;
-    default: return std::nullopt;
     }
   };
 
@@ -6709,6 +6710,271 @@ static bool IsAddToItself(const IRListView& CurrentIR, const IROp_Header* IROp) 
   return Load1->Class == Load2->Class && Load1->Reg == Load2->Reg;
 }
 
+static bool IsInlineValue(const IRListView& IR, OrderedNodeWrapper Arg, uint64_t Value) {
+  const auto* H = IR.GetOp<IROp_Header>(Arg);
+  return H->Op == OP_INLINECONSTANT && static_cast<uint64_t>(H->C<IROp_InlineConstant>()->Constant) == Value;
+}
+
+static bool IsSetcc(const IRListView& IR, const IROp_Header* H) {
+  return H->Op == OP_NZCVSELECT && (H->Size == OpSize::i32Bit || H->Size == OpSize::i64Bit) && IsInlineValue(IR, H->Args[0], 1) &&
+         IsInlineValue(IR, H->Args[1], 0);
+}
+
+static bool IsGPRReload(const IRListView& IR, Ref Load, Ref Store) {
+  const auto* H = IR.GetOp<IROp_Header>(Load);
+  if (H->Op != OP_LOADREGISTER || H->Size < OpSize::i32Bit) {
+    return false;
+  }
+  const auto* L = H->C<IROp_LoadRegister>();
+  const auto Reg = PhysicalRegister(Store);
+  return (L->Class == RegClass::GPR || L->Class == RegClass::GPRFixed) &&
+         (Reg.AsRegClass() == RegClass::GPRFixed || Reg.AsRegClass() == RegClass::GPR) && L->Reg == Reg.Reg;
+}
+
+// SETcc followed by MOVZX/MOVSX back into the same register. The byte is
+// already 0 or 1. Require adjacent operations so the partial register cannot
+// be observed by another load, fault, or side exit.
+static void FoldSetccExtend(IREmitter* IREmit, IRListView& IR, Ref Select, ControlFlowGraph& CFG, const IROp_CodeBlock* Block) {
+  auto It = IR.at(Select);
+  ++It;
+  Ref OldDest = nullptr;
+  if (It().Header->Op == OP_LOADREGISTER) {
+    OldDest = It().Node;
+    ++It;
+  }
+  auto [Insert, IH] = It();
+  if (IH->Op != OP_BFI || Insert->GetUses() != 1) {
+    return;
+  }
+  const auto* Bfi = IH->C<IROp_Bfi>();
+  if (Bfi->Width != 8 || Bfi->lsb != 0 || Bfi->Src != IR.WrapNode(Select) ||
+      (OldDest && (Bfi->Dest != IR.WrapNode(OldDest) || OldDest->GetUses() != 1))) {
+    return;
+  }
+  ++It;
+  auto [Store, SH] = It();
+  if (SH->Op != OP_STOREREGISTER || SH->Args[0] != IR.WrapNode(Insert) || Store->GetUses()) {
+    return;
+  }
+  ++It;
+  Ref Load = It().Node;
+  if (!IsGPRReload(IR, Load, Store) || Load->GetUses() != 1) {
+    return;
+  }
+  ++It;
+  auto [Extend, EH] = It();
+  if ((EH->Op != OP_BFE && EH->Op != OP_SBFE) || EH->Args[0] != IR.WrapNode(Load) || Extend->GetUses() != 1 ||
+      (EH->Size != OpSize::i32Bit && EH->Size != OpSize::i64Bit)) {
+    return;
+  }
+  if (EH->Op == OP_BFE ? (EH->C<IROp_Bfe>()->Width != 8 || EH->C<IROp_Bfe>()->lsb != 0) :
+                         (EH->C<IROp_Sbfe>()->Width != 8 || EH->C<IROp_Sbfe>()->lsb != 0)) {
+    return;
+  }
+  ++It;
+  auto [FullStore, FH] = It();
+  if (FH->Op != OP_STOREREGISTER || FH->Args[0] != IR.WrapNode(Extend) || FH->Size < OpSize::i32Bit ||
+      PhysicalRegister(FullStore) != PhysicalRegister(Store)) {
+    return;
+  }
+
+  // Defer terminal extensions on conditional arms to PartialRegisterBfiElimination.
+  // It can drop the BFI while retaining the extension for branch spacing on tiny arms.
+  ++It;
+  auto Next = It;
+  while (Next().Header->Op == OP_GUESTOPCODE) {
+    ++Next;
+  }
+  if (Next().Header->Op == OP_JUMP && CFG.Get(Block)->PredCount == 1 && CFG.Get(IR, Next().Header->Args[0])->PredCount > 1) {
+    const auto Pred = CFG.PredEdges[CFG.Get(Block)->PredHead].Pred;
+    auto Last = IR.at(IR.GetOp<IROp_CodeBlock>(CFG.Get(Pred)->Node)->Last);
+    --Last;
+    if (Last().Header->Op == OP_CONDJUMP) {
+      return;
+    }
+  }
+
+  IREmit->ReplaceNodeArgument(FullStore, 0, Select);
+  IREmit->Remove(Extend);
+  IREmit->Remove(Load);
+  IREmit->Remove(Store);
+  IREmit->Remove(Insert);
+  // This load was already visited by the backward walk. Leaving it dead
+  // would force RA to copy the old register before the full overwrite.
+  if (OldDest) {
+    IREmit->Remove(OldDest);
+  }
+
+  // A dead-flags NEG of that boolean makes a full-width mask. Select
+  // -1 directly at the NEG width, including W-register zero extension.
+  Ref Reload = It().Node;
+  if (Select->GetUses() != 1 || FullStore->GetUses() || !IsGPRReload(IR, Reload, FullStore) || Reload->GetUses() != 1) {
+    return;
+  }
+  ++It;
+  if (It().Header->Op == OP_INLINECONSTANT) {
+    ++It;
+  }
+  auto [Neg, NH] = It();
+  if (NH->Op != OP_SUB || !IsInlineValue(IR, NH->Args[0], 0) || NH->Args[1] != IR.WrapNode(Reload) || Neg->GetUses() != 1 ||
+      (NH->Size != OpSize::i32Bit && NH->Size != OpSize::i64Bit)) {
+    return;
+  }
+  ++It;
+  auto [MaskStore, MH] = It();
+  if (MH->Op != OP_STOREREGISTER || MH->Args[0] != IR.WrapNode(Neg) || MH->Size < NH->Size ||
+      PhysicalRegister(MaskStore) != PhysicalRegister(FullStore)) {
+    return;
+  }
+  auto* Sel = IR.GetOp<IROp_Header>(Select);
+  Sel->Size = Sel->ElementSize = NH->Size;
+  IREmit->SetWriteCursorBefore(Select);
+  IREmit->ReplaceNodeArgument(Select, 0, IREmit->_InlineConstant(NH->Size == OpSize::i32Bit ? 0xFFFF'FFFFULL : ~0ULL));
+  IREmit->ReplaceNodeArgument(MaskStore, 0, Select);
+  IREmit->Remove(Neg);
+  IREmit->Remove(Reload);
+  IREmit->Remove(FullStore);
+}
+
+// Only constants and register loads may separate the test and its last
+// consumer. In particular, don't change flags across a fault or side exit.
+static bool ReachesSelect(const IRListView& IR, Ref Test, Ref Select) {
+  auto Walk = Test->Header.Next;
+  for (unsigned I = 0; I < 8 && !Walk.IsInvalid(); ++I) {
+    Ref Node = IR.GetNode(Walk);
+    if (Node == Select) {
+      return true;
+    }
+    const auto Op = IR.GetOp<IROp_Header>(Node)->Op;
+    if (Op != OP_INLINECONSTANT && Op != OP_CONSTANT && Op != OP_LOADREGISTER) {
+      break;
+    }
+    Walk = Node->Header.Next;
+  }
+  return false;
+}
+
+// Match the low byte of a register immediately written by SETcc. The
+// reloaded register's other bits are unknown, even if SETcc returned 0/1.
+static std::optional<CondClass> MatchSetccByte(IRListView& IR, Ref Test, Ref Load) {
+  auto It = IR.at(Test);
+  --It;
+  if (It().Node != Load || It().Header->Op != OP_LOADREGISTER) {
+    return std::nullopt;
+  }
+  --It;
+  if (It().Header->Op == OP_CONSTANT) {
+    --It;
+  }
+  auto [Store, SH] = It();
+  if (SH->Op != OP_STOREREGISTER || SH->Size < OpSize::i32Bit || !IsGPRReload(IR, Load, Store)) {
+    return std::nullopt;
+  }
+  --It;
+  auto [Insert, IH] = It();
+  if (IH->Op != OP_BFI || SH->Args[0] != IR.WrapNode(Insert)) {
+    return std::nullopt;
+  }
+  const auto* Bfi = IH->C<IROp_Bfi>();
+  if (Bfi->Width != 8 || Bfi->lsb != 0) {
+    return std::nullopt;
+  }
+  --It;
+  if (It().Header->Op == OP_LOADREGISTER) {
+    --It;
+  }
+  auto [Set, H] = It();
+  if (Bfi->Src != IR.WrapNode(Set) || !IsSetcc(IR, H)) {
+    return std::nullopt;
+  }
+  return H->C<IROp_NZCVSelect>()->Cond;
+}
+
+// Called after dead PF/AF users and unused ALU results have been removed.
+// The returned mask replaces the test's flag demand in the backward walk.
+std::optional<unsigned> DeadFlagCalculationEliminination::FoldTestSelect(IREmitter* IREmit, IRListView& IR, Ref Test, IROp_Header* H, Ref Select) {
+  if (!ReachesSelect(IR, Test, Select) || H->Size < OpSize::i8Bit || H->Size > OpSize::i64Bit) {
+    return std::nullopt;
+  }
+  auto* SelH = IR.GetOp<IROp_Header>(Select);
+  auto* Sel = SelH->CW<IROp_NZCVSelect>();
+  const bool IsSub = H->Op == OP_SUBNZCV;
+  const bool SelfTest = !IsSub && H->Args[0] == H->Args[1];
+  const auto* RHS = IR.GetOp<IROp_Header>(H->Args[1]);
+  uint64_t Imm = 0;
+  if (RHS->Op == OP_INLINECONSTANT) {
+    Imm = RHS->C<IROp_InlineConstant>()->Constant;
+  } else if (RHS->Op == OP_CONSTANT && RHS->C<IROp_Constant>()->Pad == ConstPad::NoPad) {
+    Imm = RHS->C<IROp_Constant>()->Constant;
+  } else if (!SelfTest) {
+    return std::nullopt;
+  }
+  const unsigned Bits = OpSizeAsBits(H->Size);
+  Imm &= ~0ULL >> (64 - Bits);
+  Ref Src = IR.GetNode(H->Args[0]);
+  const auto* SrcH = IR.GetOp<IROp_Header>(Src);
+  if (SrcH->Op == OP_INLINECONSTANT || SrcH->Op == OP_INLINEENTRYPOINTOFFSET) {
+    return std::nullopt;
+  }
+
+  // Testing the byte or comparing it to 0/1 is exactly the original
+  // condition or its inverse. Keep the SETcc itself if the byte is live.
+  if (Bits == 8 && (SelfTest || (IsSub && Imm <= 1)) && (Sel->Cond == CondClass::EQ || Sel->Cond == CondClass::NEQ)) {
+    if (auto Cond = MatchSetccByte(IR, Test, Src)) {
+      if ((Sel->Cond == CondClass::EQ) != (IsSub && Imm == 1)) {
+        Cond = InvertNZCVCondClass(*Cond);
+      }
+      if (Cond && *Cond != CondClass::AL) {
+        Sel->Cond = *Cond;
+        return FlagsForCondClassType(*Cond);
+      }
+    }
+  }
+
+  // TST of one bit followed by SETNE extracts that bit. Likewise the sign
+  // of a self-test or a subtraction of zero (which cannot overflow).
+  if ((SelH->Size != OpSize::i32Bit && SelH->Size != OpSize::i64Bit) || !IsInlineValue(IR, Sel->FalseVal, 0)) {
+    return std::nullopt;
+  }
+  const bool Mask = IsInlineValue(IR, Sel->TrueVal, SelH->Size == OpSize::i32Bit ? 0xFFFF'FFFFULL : ~0ULL);
+  if (!Mask && !IsSetcc(IR, SelH)) {
+    return std::nullopt;
+  }
+  unsigned Bit;
+  Ref Before = Test;
+  if (Sel->Cond == CondClass::NEQ && !SelfTest && !IsSub && std::has_single_bit(Imm)) {
+    Bit = std::countr_zero(Imm);
+  } else if (Sel->Cond == CondClass::NEQ && IsSub && Imm == 0 && SrcH->Op == OP_AND && Src->GetUses() == 1 && SrcH->Size == H->Size) {
+    // Narrow TEST can arrive as CMP (x & mask), 0. Insert at the AND so
+    // that a register source never needs to live across another write.
+    const auto* AndMask = IR.GetOp<IROp_Header>(SrcH->Args[1]);
+    const uint64_t BitsSet = AndMask->Op == OP_INLINECONSTANT ? AndMask->C<IROp_InlineConstant>()->Constant : 0;
+    if (!std::has_single_bit(BitsSet)) {
+      return std::nullopt;
+    }
+    Bit = std::countr_zero(BitsSet);
+    Before = Src;
+    Src = IR.GetNode(SrcH->Args[0]);
+    if (Bit >= Bits || IR.GetOp<IROp_Header>(Src)->Op != OP_LOADREGISTER) {
+      return std::nullopt;
+    }
+  } else if ((Sel->Cond == CondClass::MI || Sel->Cond == CondClass::SLT) && H->Op != OP_TESTZ && (SelfTest || (IsSub && Imm == 0))) {
+    Bit = Bits - 1;
+  } else {
+    return std::nullopt;
+  }
+  // SBFX must extend to the result width. UBFX can use X for a high bit
+  // because a one-bit unsigned result is zero-extended either way.
+  if (Mask && Bit >= OpSizeAsBits(SelH->Size)) {
+    return std::nullopt;
+  }
+  IREmit->SetWriteCursorBefore(Before);
+  Ref Result = Mask ? IREmit->_Sbfe(SelH->Size, 1, Bit, Src).Node : IREmit->_Bfe(Bit >= 32 ? OpSize::i64Bit : SelH->Size, 1, Bit, Src).Node;
+  IREmit->ReplaceUsesWithAfter(Select, Result, IR.at(Select));
+  IREmit->Remove(Select);
+  return 0;
+}
+
 /**
  * @brief This pass removes dead code locally.
  */
@@ -6752,6 +7018,10 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   // restores that liveness for subsequent rewrites (e.g. FoldNegImmAddSub).
   Ref LastKeptAPFLG = nullptr;
   uint32_t LastKeptAPFLGLivePA = 0;
+
+  // A select whose outgoing host flags are all dead. Recheck adjacency
+  // after DCE before bypassing the test that feeds it.
+  Ref LastSelect = nullptr;
 
   // About the ops that stay
   BlockKinds Candidates = 0;
@@ -7702,6 +7972,18 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
           }
         }
 
+        if constexpr (!kDryRun && !kSolve) {
+          constexpr uint32_t HostFlags = FLAG_NZCV | (kAPFLG ? FLAG_P | FLAG_A : 0U);
+          if (!Eliminated && LastSelect && (IROp->Op == OP_TESTNZ || IROp->Op == OP_TESTZ || IROp->Op == OP_SUBNZCV)) {
+            if (auto NewReads = FoldTestSelect(IREmit, CurrentIR, CodeNode, IROp, LastSelect)) {
+              FlagsRead = (FlagsRead & ~HostFlags) | *NewReads;
+              IREmit->Remove(CodeNode);
+              Eliminated = true;
+            }
+            LastSelect = nullptr;
+          }
+        }
+
         if constexpr (!kDryRun) {
           if (!Eliminated && IROp->Op == OP_SUBNZCV && IROp->Size < OpSize::i32Bit) {
             if (Ref RemovedAPFLG = PromoteNarrowSubNZCV<kAPFLG>(IREmit, CurrentIR, CodeNode, IROp, PreFlagsRead)) {
@@ -8637,6 +8919,16 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
                 }
               }
             }
+          }
+        }
+
+        if constexpr (!kDryRun && !kSolve) {
+          if (!Eliminated && IROp->Op == OP_NZCVSELECT && !IsQuick()) {
+            if (IsSetcc(CurrentIR, IROp)) {
+              FoldSetccExtend(IREmit, CurrentIR, CodeNode, CFG, BlockIROp);
+            }
+            constexpr uint32_t HostFlags = FLAG_NZCV | (kAPFLG ? FLAG_P | FLAG_A : 0U);
+            LastSelect = (PreFlagsRead & HostFlags) == 0 ? CodeNode : nullptr;
           }
         }
 

@@ -316,6 +316,221 @@
         "mov w5, #0x0",
         "ldr x20, [x8], #8"
       ]
+    },
+    "UCOMISS and SETA feed CMOVNE through a byte test": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "ucomiss xmm0, xmm1",
+        "seta al",
+        "test al, al",
+        "cmovne esi, edi",
+        "xor eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "fcmp s16, s17",
+        "mov w4, #0x0",
+        "csel w10, w11, w10, gt",
+        "negs w26, wzr"
+      ]
+    },
+    "SETLE sign-extended to 64 bits": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "cmp edi, esi",
+        "setle al",
+        "movsx rax, al",
+        "add rcx, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w11, w10",
+        "cset x4, le",
+        "eor x27, x7, x4",
+        "adds x26, x7, x4",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "SETBE extended and negated to a 32-bit mask": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "cmp edi, esi",
+        "setbe al",
+        "movzx eax, al",
+        "neg eax",
+        "add rcx, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w11, w10",
+        "csetm w4, ls",
+        "eor x27, x7, x4",
+        "adds x26, x7, x4",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "SETNE extended and negated to a 64-bit mask": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "cmp edi, esi",
+        "setne al",
+        "movzx eax, al",
+        "neg rax",
+        "add rcx, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w11, w10",
+        "csetm x4, ne",
+        "eor x27, x7, x4",
+        "adds x26, x7, x4",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "SETL and TEST feed a 64-bit CMOVNE": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "cmp edi, esi",
+        "setl al",
+        "test al, al",
+        "cmovne rdx, rcx",
+        "xor eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w11, w10",
+        "csel x5, x7, x5, lt",
+        "negs w26, wzr",
+        "mov w4, #0x0"
+      ]
+    },
+    "SETAE and CMP 1 feed an inverted CMOVNE": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "cmp edi, esi",
+        "setae al",
+        "cmp al, 1",
+        "cmovne edx, ecx",
+        "xor eax, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w11, w10",
+        "csel w5, w7, w5, lo",
+        "negs w26, wzr",
+        "mov w4, #0x0"
+      ]
+    },
+    "SETG tested and inverted with SETE": {
+      "x86InstructionCount": 6,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "cmp edi, esi",
+        "setg al",
+        "test al, al",
+        "sete al",
+        "movzx eax, al",
+        "add ecx, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w11, w10",
+        "cset x4, le",
+        "eor x27, x7, x4",
+        "adds w26, w7, w4",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "Byte TEST materialized as a boolean": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "test dil, 32",
+        "setne al",
+        "movzx eax, al",
+        "add ecx, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "ubfx x4, x11, #5, #1",
+        "eor x27, x7, x4",
+        "adds w26, w7, w4",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "Word TEST materialized as a 32-bit mask": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "test di, 0x8000",
+        "setne al",
+        "movzx eax, al",
+        "neg eax",
+        "add ecx, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "sbfx w4, w11, #15, #1",
+        "eor x27, x7, x4",
+        "adds w26, w7, w4",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "Dword TEST materialized as a 32-bit mask": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "test edi, 0x400",
+        "setne al",
+        "movzx eax, al",
+        "neg eax",
+        "add ecx, eax"
+      ],
+      "ExpectedArm64ASM": [
+        "sbfx w4, w11, #10, #1",
+        "eor x27, x7, x4",
+        "adds w26, w7, w4",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "Sign test extended to 64 bits": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "test rdi, rdi",
+        "sets al",
+        "movsx rax, al",
+        "add rcx, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "lsr x4, x11, #63",
+        "eor x27, x7, x4",
+        "adds x26, x7, x4",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "Signed compare to zero materialized as a 64-bit mask": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "cmp rdi, 0",
+        "setl al",
+        "movzx eax, al",
+        "neg rax",
+        "add rcx, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "asr x4, x11, #63",
+        "eor x27, x7, x4",
+        "adds x26, x7, x4",
+        "cfinv",
+        "mov x7, x26"
+      ]
     }
   }
 }
