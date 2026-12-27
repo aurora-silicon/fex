@@ -1647,3 +1647,247 @@ TEST_CASE("LICM: Preserves shared EntrypointOffset anchor when RO loads exceed G
   REQUIRE(Res.FindBlock(1)->CountOp(OP_LOADMEM) == 1);
   REQUIRE(Res.FindBlock(2)->CountOp(OP_LOADMEM) + 2 * Res.FindBlock(2)->CountOp(OP_LOADMEMPAIR) == 2);
 }
+
+TEST_CASE("LICM: LoadDF, multi-use 1-insn GPR constants, AdvSIMD ops, and expanded const-addr/mask/commutativity", "[LICM]") {
+  SECTION("OP_LOADDF hoists when DF is unmodified and stays in loop when DF is written") {
+    auto ResHoist = RunRAAndValidate([](IREmitter& IREmit) {
+      auto B = CreateSimpleLoopSkeleton(IREmit);
+      IREmit.SetCurrentCodeBlock(B.Entry);
+      StoreGPR(IREmit, 1, IREmit._Constant(0));
+      IREmit._Jump(B.Loop);
+
+      IREmit.SetCurrentCodeBlock(B.Loop);
+      Ref DF = IREmit._LoadDF();
+      Ref Acc = IREmit._Add(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), DF);
+      StoreGPR(IREmit, 0, Acc);
+      EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+      IREmit.SetCurrentCodeBlock(B.Exit);
+      EmitExit(IREmit);
+    });
+    REQUIRE(ResHoist.SpillOps == 0);
+    CHECK(ResHoist.FindBlock(0)->CountOp(OP_LOADDF) == 1);
+    CHECK(ResHoist.FindBlock(1)->CountOp(OP_LOADDF) == 0);
+
+    // Negative guard: StoreContext writing RFLAG_DF_RAW_LOC inside the loop blocks OP_LOADDF hoisting.
+    auto ResBlocked = RunRAAndValidate([](IREmitter& IREmit) {
+      auto B = CreateSimpleLoopSkeleton(IREmit);
+      IREmit.SetCurrentCodeBlock(B.Entry);
+      StoreGPR(IREmit, 1, IREmit._Constant(0));
+      IREmit._Jump(B.Loop);
+
+      IREmit.SetCurrentCodeBlock(B.Loop);
+      Ref DF = IREmit._LoadDF();
+      Ref Acc = IREmit._Add(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), DF);
+      StoreGPR(IREmit, 0, Acc);
+      IREmit._StoreContext(OpSize::i8Bit, RegClass::GPR, IREmit._Constant(1),
+                           offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::RFLAG_DF_RAW_LOC);
+      EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+      IREmit.SetCurrentCodeBlock(B.Exit);
+      EmitExit(IREmit);
+    });
+    REQUIRE(ResBlocked.SpillOps == 0);
+    CHECK(ResBlocked.FindBlock(0)->CountOp(OP_LOADDF) == 0);
+    CHECK(ResBlocked.FindBlock(1)->CountOp(OP_LOADDF) == 1);
+  }
+
+  SECTION("Multi-use 1-insn GPR constants hoist when free slots exist and respect zero-spill GPR cap") {
+    // Two separate definitions of 1-insn constant 0x1234 with 2 non-StoreReg uses -> hoists once to preheader.
+    auto ResMulti = RunRAAndValidate([](IREmitter& IREmit) {
+      auto B = CreateSimpleLoopSkeleton(IREmit);
+      IREmit.SetCurrentCodeBlock(B.Entry);
+      StoreGPR(IREmit, 1, IREmit._Constant(0));
+      IREmit._Jump(B.Loop);
+
+      IREmit.SetCurrentCodeBlock(B.Loop);
+      Ref C1 = IREmit._Constant(0x1234);
+      Ref C2 = IREmit._Constant(0x1234);
+      Ref A0 = IREmit._Xor(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), C1);
+      Ref A3 = IREmit._Add(OpSize::i64Bit, IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit), C2);
+      StoreGPR(IREmit, 0, A0);
+      StoreGPR(IREmit, 3, A3);
+      EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+      IREmit.SetCurrentCodeBlock(B.Exit);
+      EmitExit(IREmit);
+    });
+    REQUIRE(ResMulti.SpillOps == 0);
+    CHECK(ResMulti.FindBlock(0)->CountOp(OP_CONSTANT) >= 2); // init 0 + hoisted 0x1234
+    CHECK(ResMulti.FindBlock(1)->CountOp(OP_CONSTANT) == 0);
+
+    // Single-def 1-insn GPR constant stays in loop (no unnecessary register pinning).
+    auto ResSingle = RunRAAndValidate([](IREmitter& IREmit) {
+      auto B = CreateSimpleLoopSkeleton(IREmit);
+      IREmit.SetCurrentCodeBlock(B.Entry);
+      StoreGPR(IREmit, 1, IREmit._Constant(0));
+      IREmit._Jump(B.Loop);
+
+      IREmit.SetCurrentCodeBlock(B.Loop);
+      Ref C1 = IREmit._Constant(0x1234);
+      Ref A0 = IREmit._Xor(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), C1);
+      StoreGPR(IREmit, 0, A0);
+      EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+      IREmit.SetCurrentCodeBlock(B.Exit);
+      EmitExit(IREmit);
+    });
+    REQUIRE(ResSingle.SpillOps == 0);
+    CHECK(ResSingle.FindBlock(1)->CountOp(OP_CONSTANT) == 1);
+
+    // Zero-spill safety under tight 6-GPR ARM64EC budget: multi-use 1-insn GPR const MUST NOT cause spills.
+    auto ResTight = RunRAAndValidate(
+      [](IREmitter& IREmit) {
+        auto B = CreateSimpleLoopSkeleton(IREmit);
+        IREmit.SetCurrentCodeBlock(B.Entry);
+        StoreGPR(IREmit, 1, IREmit._Constant(0));
+        IREmit._Jump(B.Loop);
+
+        IREmit.SetCurrentCodeBlock(B.Loop);
+        Ref Base = IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+        Ref T0 = IREmit._Add(OpSize::i64Bit, Base, IREmit._InlineConstant(1));
+        Ref T1 = IREmit._Add(OpSize::i64Bit, Base, IREmit._InlineConstant(2));
+        Ref T2 = IREmit._Add(OpSize::i64Bit, Base, IREmit._InlineConstant(3));
+        Ref T3 = IREmit._Add(OpSize::i64Bit, Base, IREmit._InlineConstant(4));
+        Ref C1 = IREmit._Constant(0x1234);
+        Ref C2 = IREmit._Constant(0x1234);
+        Ref Sum = IREmit._Xor(OpSize::i64Bit, T0, T1);
+        Sum = IREmit._Xor(OpSize::i64Bit, Sum, T2);
+        Sum = IREmit._Xor(OpSize::i64Bit, Sum, T3);
+        Sum = IREmit._Xor(OpSize::i64Bit, Sum, C1);
+        Sum = IREmit._Add(OpSize::i64Bit, Sum, C2);
+        StoreGPR(IREmit, 0, Sum);
+        EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+        IREmit.SetCurrentCodeBlock(B.Exit);
+        EmitExit(IREmit);
+      },
+      /*NumGPR=*/6, /*NumFPR=*/14, /*PairRegs=*/4);
+    REQUIRE(ResTight.SpillOps == 0);
+  }
+
+  SECTION("Pure AdvSIMD wide shifts, VPopcount, VUMaxP, VMulElement, VSMLAL, and VSMLAL2 hoist out of loops") {
+    auto Res = RunRAAndValidate([](IREmitter& IREmit) {
+      auto B = CreateSimpleLoopSkeleton(IREmit);
+      IREmit.SetCurrentCodeBlock(B.Entry);
+      StoreGPR(IREmit, 1, IREmit._Constant(0));
+      IREmit._Jump(B.Loop);
+
+      IREmit.SetCurrentCodeBlock(B.Loop);
+      Ref V1 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      Ref V2 = IREmit._LoadRegister(2, RegClass::FPR, OpSize::i128Bit);
+      Ref V3 = IREmit._LoadRegister(3, RegClass::FPR, OpSize::i128Bit);
+
+      Ref ShU = IREmit._VUShrSWide(OpSize::i128Bit, OpSize::i32Bit, V1, V2);
+      Ref ShS = IREmit._VSShrSWide(OpSize::i128Bit, OpSize::i32Bit, ShU, V2);
+      Ref ShL = IREmit._VUShlSWide(OpSize::i128Bit, OpSize::i32Bit, ShS, V2);
+      Ref Pop = IREmit._VPopcount(OpSize::i128Bit, OpSize::i8Bit, ShL);
+      Ref MaxP = IREmit._VUMaxP(OpSize::i128Bit, OpSize::i32Bit, Pop, V2);
+      Ref MulEl = IREmit._VMulElement(MaxP, V2, 1);
+      Ref Sml1 = IREmit._VSMLAL(OpSize::i32Bit, MulEl, V2, V3);
+      Ref Sml2 = IREmit._VSMLAL2(OpSize::i32Bit, Sml1, V2, V3);
+
+      Ref Acc = IREmit._VAdd(OpSize::i128Bit, OpSize::i32Bit, IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit), Sml2);
+      StoreFPR(IREmit, 0, Acc, OpSize::i128Bit);
+      EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+      IREmit.SetCurrentCodeBlock(B.Exit);
+      EmitExit(IREmit);
+    });
+
+    REQUIRE(Res.SpillOps == 0);
+    CHECK(Res.FindBlock(0)->CountOp(OP_VUSHRSWIDE) == 1);
+    CHECK(Res.FindBlock(0)->CountOp(OP_VSSHRSWIDE) == 1);
+    CHECK(Res.FindBlock(0)->CountOp(OP_VUSHLSWIDE) == 1);
+    CHECK(Res.FindBlock(0)->CountOp(OP_VPOPCOUNT) == 1);
+    CHECK(Res.FindBlock(0)->CountOp(OP_VUMAXP) == 1);
+    CHECK(Res.FindBlock(0)->CountOp(OP_VMULELEMENT) == 1);
+    CHECK(Res.FindBlock(0)->CountOp(OP_VSMLAL) == 1);
+    CHECK(Res.FindBlock(0)->CountOp(OP_VSMLAL2) == 1);
+    CHECK(Res.FindBlock(1)->CountOp(OP_VUSHRSWIDE) == 0);
+    CHECK(Res.FindBlock(1)->CountOp(OP_VSSHRSWIDE) == 0);
+    CHECK(Res.FindBlock(1)->CountOp(OP_VUSHLSWIDE) == 0);
+    CHECK(Res.FindBlock(1)->CountOp(OP_VPOPCOUNT) == 0);
+    CHECK(Res.FindBlock(1)->CountOp(OP_VUMAXP) == 0);
+    CHECK(Res.FindBlock(1)->CountOp(OP_VMULELEMENT) == 0);
+    CHECK(Res.FindBlock(1)->CountOp(OP_VSMLAL) == 0);
+    CHECK(Res.FindBlock(1)->CountOp(OP_VSMLAL2) == 0);
+  }
+
+  SECTION("Commutative MulAdd CSEs and TryEvalConstAddr proves Mul/Orlshl RO loads; Andn masks invariant fields") {
+    // 1. Commutative MulAdd(A, B, C) and MulAdd(B, A, C) hoist as ONE op.
+    auto ResComm = RunRAAndValidate([](IREmitter& IREmit) {
+      auto B = CreateSimpleLoopSkeleton(IREmit);
+      IREmit.SetCurrentCodeBlock(B.Entry);
+      StoreGPR(IREmit, 1, IREmit._Constant(0));
+      IREmit._Jump(B.Loop);
+
+      IREmit.SetCurrentCodeBlock(B.Loop);
+      Ref A = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+      Ref BVal = IREmit._LoadRegister(4, RegClass::GPR, OpSize::i64Bit);
+      Ref C = IREmit._LoadRegister(5, RegClass::GPR, OpSize::i64Bit);
+      Ref M1 = IREmit._MulAdd(OpSize::i64Bit, A, BVal, C);
+      Ref M2 = IREmit._MulAdd(OpSize::i64Bit, BVal, A, C);
+      Ref Acc = IREmit._Add(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), IREmit._Xor(OpSize::i64Bit, M1, M2));
+      StoreGPR(IREmit, 0, Acc);
+      EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+      IREmit.SetCurrentCodeBlock(B.Exit);
+      EmitExit(IREmit);
+    });
+    REQUIRE(ResComm.SpillOps == 0);
+    CHECK(ResComm.FindBlock(0)->CountOp(OP_MULADD) == 1);
+    CHECK(ResComm.FindBlock(1)->CountOp(OP_MULADD) == 0);
+
+    // 2. TryEvalConstAddr with OP_MUL + OP_ORLSHL proves constant .rdata address 0x20040 for RO load hoisting.
+    MockROContext Mock;
+    Mock.ROPages.push_back({0x20000ULL, true});
+    auto Query = Mock.MakeQuery(0x10000ULL);
+    auto ResAddr = RunRAAndValidate(
+      [](IREmitter& IREmit) {
+        auto B = CreateSimpleLoopSkeleton(IREmit);
+        IREmit.SetCurrentCodeBlock(B.Entry);
+        StoreGPR(IREmit, 1, IREmit._Constant(0));
+        IREmit._Jump(B.Loop);
+
+        IREmit.SetCurrentCodeBlock(B.Loop);
+        Ref Base = IREmit._Constant(0x20000ULL);
+        Ref Off = IREmit._Mul(OpSize::i64Bit, IREmit._Constant(8), IREmit._Constant(8)); // 0x40
+        Ref Addr = IREmit._Orlshl(OpSize::i64Bit, Base, Off, 0);                         // 0x20040
+        Ref Val = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, Addr, IREmit.Invalid(), OpSize::i64Bit, MemOffsetType::SXTX, 1);
+        StoreGPR(IREmit, 0, IREmit._Add(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), Val));
+        EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+        IREmit.SetCurrentCodeBlock(B.Exit);
+        EmitExit(IREmit);
+      },
+      10, 14, 4, true, false, &Query);
+    REQUIRE(ResAddr.SpillOps == 0);
+    CHECK(ResAddr.FindBlock(0)->CountOp(OP_LOADMEM) == 1);
+    CHECK(ResAddr.FindBlock(1)->CountOp(OP_LOADMEM) == 0);
+
+    // 3. GPRReadMask handles OP_ANDN: loop only modifies low 8 bits of R3 (via Bfi), while Andn(R3, 0x10FF)
+    //    uses a non-logical-immediate mask (stays OP_ANDN, not rewritten to OP_AND) that clears all low 8 bits.
+    auto ResAndn = RunRAAndValidate([](IREmitter& IREmit) {
+      auto B = CreateSimpleLoopSkeleton(IREmit);
+      IREmit.SetCurrentCodeBlock(B.Entry);
+      StoreGPR(IREmit, 1, IREmit._Constant(0));
+      IREmit._Jump(B.Loop);
+
+      IREmit.SetCurrentCodeBlock(B.Loop);
+      Ref R3 = IREmit._LoadRegister(3, RegClass::GPR, OpSize::i64Bit);
+      Ref Upper = IREmit._Andn(OpSize::i64Bit, R3, IREmit._Constant(0x10FF));
+      Ref UpperShifted = IREmit._Lshr(OpSize::i64Bit, Upper, IREmit._InlineConstant(8));
+      StoreGPR(IREmit, 0, IREmit._Add(OpSize::i64Bit, IREmit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), UpperShifted));
+      Ref LowUpdate = IREmit._Bfi(OpSize::i64Bit, 8, 0, R3, IREmit._LoadRegister(1, RegClass::GPR, OpSize::i64Bit));
+      StoreGPR(IREmit, 3, LowUpdate);
+      EmitSimpleLoopLatch(IREmit, B.Loop, B.Exit);
+
+      IREmit.SetCurrentCodeBlock(B.Exit);
+      EmitExit(IREmit);
+    });
+    REQUIRE(ResAndn.SpillOps == 0);
+    CHECK(ResAndn.FindBlock(0)->CountOp(OP_ANDN) == 1);
+    CHECK(ResAndn.FindBlock(1)->CountOp(OP_ANDN) == 0);
+  }
+}

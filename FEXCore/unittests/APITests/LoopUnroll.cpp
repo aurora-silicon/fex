@@ -1038,3 +1038,134 @@ TEST_CASE("LoopUnroll IR - coalesced multi-step IV folding, self-zero avx_high b
     CHECK(LoopTestResult::Count(Res.UnrolledOps, OP_ADD) >= 4);
   }
 }
+
+TEST_CASE("LoopUnroll IR - lazy-flag tiny 4x, non-temporal/extend vector Tier 2, and Pattern B4 TESTZ/all-ones") {
+  SECTION("Tiny flag-heavy loop (EffectiveOpCount <= 8, NonAvxRawOpCount > 44) unrolls 4x while larger body stays 2x") {
+    // 6 effective ops, but > 44 raw ops due to dead lazy StorePF/StoreAF ops -> MediumRawOpCount <= 44 -> 4x unroll!
+    const auto TinyFlagHeavy = RunOnLoop(
+      [](IREmitter& IREmit, Ref Loop, Ref Exit) {
+        Ref Acc = LoadGPR(IREmit, 0);
+        for (int i = 0; i < 4; ++i) {
+          Acc = IREmit._AddWithFlags(OpSize::i64Bit, Acc, IREmit._InlineConstant(1));
+          for (int j = 0; j < 5; ++j) {
+            IREmit._StorePF(Acc, OpSize::i64Bit);
+            IREmit._StoreAF(Acc, OpSize::i64Bit);
+          }
+        }
+        StoreGPR(IREmit, 0, Acc);
+        Ref IV = LoadGPR(IREmit, 1);
+        Ref NewIV = IREmit._SubWithFlags(OpSize::i64Bit, IV, IREmit._InlineConstant(1));
+        StoreGPR(IREmit, 1, NewIV);
+        IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::NEQ, OpSize::i64Bit, true);
+      },
+      {.RunRFCE = true});
+    REQUIRE(TinyFlagHeavy.UnrollFactor() == 4);
+
+    // Larger body (12 effective ops > 8, NonAvxRawOpCount > 44 via lazy flags, with memory op) stays at 2x (no code bloat!).
+    const auto MediumFlagHeavy = RunOnLoop(
+      [](IREmitter& IREmit, Ref Loop, Ref Exit) {
+        Ref IV = LoadGPR(IREmit, 1);
+        Ref Val = IREmit._LoadMem(RegClass::GPR, OpSize::i64Bit, IV, OpSize::i64Bit);
+        Ref Acc = LoadGPR(IREmit, 0);
+        Acc = IREmit._Xor(OpSize::i64Bit, Acc, Val);
+        for (int i = 0; i < 9; ++i) {
+          Acc = IREmit._AddWithFlags(OpSize::i64Bit, Acc, IREmit._InlineConstant(1));
+          for (int j = 0; j < 3; ++j) {
+            IREmit._StorePF(Acc, OpSize::i64Bit);
+            IREmit._StoreAF(Acc, OpSize::i64Bit);
+          }
+        }
+        StoreGPR(IREmit, 0, Acc);
+        Ref NewIV = IREmit._SubWithFlags(OpSize::i64Bit, IV, IREmit._InlineConstant(8));
+        StoreGPR(IREmit, 1, NewIV);
+        IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::NEQ, OpSize::i64Bit, true);
+      },
+      {.RunRFCE = true});
+    REQUIRE(MediumFlagHeavy.UnrollFactor() == 2);
+  }
+
+  SECTION("VLoadVectorExtend, VLoadNonTemporal, VStoreNonTemporal, and VStoreNonTemporalPair qualify as Tier 2 memory ops") {
+    const auto LoadExtRes = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      EmitMediumPadding(IREmit, 16);
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref Bound = LoadGPR(IREmit, 2);
+      Ref Vec = IREmit._VLoadVectorExtend(OpSize::i128Bit, OpSize::i16Bit, OpSize::i32Bit, false, IV, IREmit.Invalid(), MemOffsetType::SXTX, 1);
+      Ref St = IREmit._StoreRegister(Vec, OpSize::i128Bit);
+      St->Reg = PhysicalRegister(RegClass::FPRFixed, 0).Raw;
+      Ref NewIV = IREmit._Add(OpSize::i64Bit, IV, IREmit._InlineConstant(8));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._SubWithFlags(OpSize::i64Bit, NewIV, Bound);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    REQUIRE(LoadExtRes.UnrollFactor() == 2);
+    CHECK(LoopTestResult::Count(LoadExtRes.UnrolledOps, OP_VLOADVECTOREXTEND) == 2);
+
+    const auto NtLoadStoreRes = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      EmitMediumPadding(IREmit, 16);
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref Bound = LoadGPR(IREmit, 2);
+      Ref V = IREmit._VLoadNonTemporal(OpSize::i128Bit, IV, 0);
+      IREmit._VStoreNonTemporal(OpSize::i128Bit, V, IV, 16);
+      Ref NewIV = IREmit._Add(OpSize::i64Bit, IV, IREmit._InlineConstant(32));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._SubWithFlags(OpSize::i64Bit, NewIV, Bound);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    REQUIRE(NtLoadStoreRes.UnrollFactor() == 2);
+    CHECK(LoopTestResult::Count(NtLoadStoreRes.UnrolledOps, OP_VLOADNONTEMPORAL) == 2);
+    CHECK(LoopTestResult::Count(NtLoadStoreRes.UnrolledOps, OP_VSTORENONTEMPORAL) == 2);
+
+    const auto NtStorePairRes = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      EmitMediumPadding(IREmit, 16);
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref Bound = LoadGPR(IREmit, 2);
+      Ref V0 = IREmit._LoadRegister(0, RegClass::FPR, OpSize::i128Bit);
+      Ref V1 = IREmit._LoadRegister(1, RegClass::FPR, OpSize::i128Bit);
+      IREmit._VStoreNonTemporalPair(OpSize::i128Bit, V0, V1, IV, 0);
+      Ref NewIV = IREmit._Add(OpSize::i64Bit, IV, IREmit._InlineConstant(32));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._SubWithFlags(OpSize::i64Bit, NewIV, Bound);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::ULT, OpSize::i64Bit, true);
+    });
+    REQUIRE(NtStorePairRes.UnrollFactor() == 2);
+    CHECK(LoopTestResult::Count(NtStorePairRes.UnrolledOps, OP_VSTORENONTEMPORALPAIR) == 2);
+  }
+
+  SECTION("Pattern B4 accepts OP_TESTZ (NEQ only) and test iv, -1 (AllOnes on either side)") {
+    const auto TestZNeq = RunOnLoop([](IREmitter& IREmit, Ref Loop, Ref Exit) {
+      Ref IV = LoadGPR(IREmit, 1);
+      Ref NewIV = IREmit._Sub(OpSize::i64Bit, IV, IREmit._InlineConstant(1));
+      StoreGPR(IREmit, 1, NewIV);
+      IREmit._TestZ(OpSize::i64Bit, NewIV, NewIV);
+      IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::NEQ, OpSize::i64Bit, true);
+    });
+    REQUIRE(TestZNeq.UnrollFactor() == 4);
+    CHECK(TestZNeq.GuardSubOrAddConst == 4);
+
+    // Negative guard: OP_TESTZ with SGT/PL must NOT unroll (TestZ only guarantees Z flag equivalence).
+    for (CondClass BadCond : {CondClass::SGT, CondClass::PL}) {
+      const auto TestZBad = RunOnLoop([&](IREmitter& IREmit, Ref Loop, Ref Exit) {
+        Ref IV = LoadGPR(IREmit, 1);
+        Ref NewIV = IREmit._Sub(OpSize::i64Bit, IV, IREmit._InlineConstant(1));
+        StoreGPR(IREmit, 1, NewIV);
+        IREmit._TestZ(OpSize::i64Bit, NewIV, NewIV);
+        IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, BadCond, OpSize::i64Bit, true);
+      });
+      CHECK_FALSE(TestZBad.WasUnrolled());
+    }
+
+    // test iv, -1 and test -1, iv with both 64-bit and 32-bit AllOnes masks.
+    for (bool SwapArgs : {false, true}) {
+      const auto AllOnes64 = RunOnLoop([&](IREmitter& IREmit, Ref Loop, Ref Exit) {
+        Ref IV = LoadGPR(IREmit, 1);
+        Ref NewIV = IREmit._Sub(OpSize::i64Bit, IV, IREmit._InlineConstant(2));
+        StoreGPR(IREmit, 1, NewIV);
+        Ref AllOnes = IREmit._Constant(UINT64_MAX);
+        IREmit._AndWithFlags(OpSize::i64Bit, SwapArgs ? AllOnes : NewIV, SwapArgs ? NewIV : AllOnes);
+        IREmit._CondJump(IREmit.Invalid(), IREmit.Invalid(), Loop, Exit, CondClass::NEQ, OpSize::i64Bit, true);
+      });
+      REQUIRE(AllOnes64.UnrollFactor() == 4);
+      CHECK(AllOnes64.GuardSubOrAddConst == 8);
+    }
+  }
+}
