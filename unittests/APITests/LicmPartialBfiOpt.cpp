@@ -1587,7 +1587,9 @@ TEST_CASE("End-to-end LICM - disjoint byte insert in a branchy loop", "[partial-
           CAPTURE(L.BranchIdx + 1 - L.StartIdx);
           CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "mul") == unsigned(Overlap));
           if (Kind == Read::SignedAH) {
-            CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "sxtb") == unsigned(Overlap));
+            // MOVSX EDX, AH folds to one SBFX. Only a write to AL lets it hoist into the preheader.
+            CHECK(CountMnemonicInRange(Lines, 0, L.BranchIdx, "sbfx") == 1);
+            CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "sbfx") == unsigned(Overlap));
           }
           CHECK(CountMnemonicInRange(Lines, L.StartIdx, L.BranchIdx, "ldrb") == 1);
         }
