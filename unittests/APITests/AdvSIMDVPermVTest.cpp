@@ -698,6 +698,65 @@ TEST_CASE("AdvSIMDVPermVTest - VPERMILPS, VPERMD, VPERMPS correctness across all
   }
 }
 
+TEST_CASE("AdvSIMDVPermVTest - split VPERMD and VPERMPS use repeated or zero halves") {
+  JITEnv Env({"AdvSIMD", false, false, false}, /*EnableDisasm=*/true);
+  const YmmVal Table {0x2222222211111111, 0x4444444433333333, 0x6666666655555555, 0x8888888877777777};
+  const YmmVal Index {0xFFFFFFFE00000003, 0x0000000780000000, 0x0000000200000005, 0x0000000100000004};
+  const YmmVal Replacement {0x0000000500000004, 0x0000000100000002, 0, 0};
+
+  for (bool IsPS : {false, true}) {
+    for (uint8_t Dst : {0, 1, 2}) {
+      auto Check = [&](fextl::vector<uint8_t> Code, YmmVal Idx, YmmVal Src, size_t Lookups, bool SingleTable) {
+        CAPTURE(IsPS, Dst, Lookups, SingleTable);
+        if (IsPS) {
+          AppendVPermPSReg(Code, Dst, 1, 2);
+        } else {
+          AppendVPermDReg(Code, Dst, 1, 2);
+        }
+        Code.push_back(0xC3);
+        Env.CompileOnly(Code);
+#ifdef VIXL_DISASSEMBLER
+        CHECK(CountContaining(Env.Capture.Lines, "tbl ") == Lookups);
+        for (const auto& Line : Env.Capture.Lines) {
+          if (Line.find("tbl ") != fextl::string::npos) {
+            CHECK((Line.find(".16b, v", Line.find('{')) == fextl::string::npos) == SingleTable);
+          }
+        }
+#endif
+        Env.ResetRunState(reinterpret_cast<uint64_t>(Env.DataBuf));
+        std::memcpy(Env.DataBuf, Table.data(), 16);
+        Env.SetYmm(1, Index);
+        Env.SetYmm(2, Table);
+        Env.SetYmm(3, Index);
+        Env.SetYmm(4, Replacement);
+        Env.Execute();
+        CHECK(Env.GetYmm(Dst) == RefVPermD(Idx, Src));
+      };
+
+      // VBROADCASTI128 ymm2, [rdi] and VMOVDQA xmm2, xmm2 differ for indices 4..7.
+      Check({0xC4, 0xE2, 0x7D, 0x5A, 0x17}, Index, {Table[0], Table[1], Table[0], Table[1]}, 2, true);
+      Check({0xC5, 0xF9, 0x6F, 0xD2}, Index, {Table[0], Table[1], 0, 0}, 2, true);
+
+      // VINSERTI128 ymm1, ymm3, xmm3, 1. A subsequent write to either half breaks equality.
+      fextl::vector<uint8_t> Repeat {0xC4, 0xE3, 0x65, 0x38, 0xCB, 0x01};
+      Check(Repeat, {Index[0], Index[1], Index[0], Index[1]}, Table, 1, false);
+      auto ReplaceLow = Repeat;
+      ReplaceLow.insert(ReplaceLow.end(), {0x0F, 0x28, 0xCC}); // MOVAPS xmm1, xmm4
+      Check(ReplaceLow, {Replacement[0], Replacement[1], Index[0], Index[1]}, Table, 2, false);
+      Repeat.insert(Repeat.end(), {0xC4, 0xE3, 0x75, 0x38, 0xCC, 0x01}); // VINSERTI128 ymm1, ymm1, xmm4, 1
+      Check(Repeat, {Index[0], Index[1], Replacement[0], Replacement[1]}, Table, 2, false);
+    }
+  }
+
+  // The final fixed XMM register can form a wrapping table pair with the first scratch register.
+  Env.LoadCode({0xC4, 0xC2, 0x75, 0x16, 0xC7, 0xC3}); // VPERMPS ymm0, ymm1, ymm15
+  Env.ResetRunState();
+  Env.SetYmm(1, Index);
+  Env.SetYmm(15, Table);
+  Env.Execute();
+  CHECK(Env.GetYmm(0) == RefVPermD(Index, Table));
+}
+
 TEST_CASE("AdvSIMDVPermVTest - PTEST, VPTEST, VTESTPS, VTESTPD full flag semantics (ZF, CF, SF=OF=PF=AF=0)") {
   const auto Native = ProbeNativeHostFeatures();
 

@@ -3238,38 +3238,52 @@ void OpDispatchBuilder::AVX128_VMASKMOVImpl(OpcodeArgs, IR::OpSize ElementSize, 
                                             const X86Tables::DecodedOperand& MaskOp, const X86Tables::DecodedOperand& DataOp) {
   const auto Is128Bit = DstSize == OpSize::i128Bit;
 
-  auto Mask = AVX128_LoadSource_WithOpSize(Op, MaskOp, Op->Flags, !Is128Bit);
+  const auto Mask = AVX128_LoadSource_WithOpSize(Op, MaskOp, Op->Flags, !Is128Bit);
+  const bool SkipLow = IsVectorKnownZero(Mask.Low);
+  const bool SkipHigh = Is128Bit || IsVectorKnownZero(Mask.High);
 
-  const auto MakeAddress = [this, Op](const X86Tables::DecodedOperand& Data) {
-    return MakeSegmentAddress(Op, Data, GetGPROpSize());
-  };
+  // A masked-off lane must never touch memory. An XMM write to the mask,
+  // for example, disables the entire high half of a subsequent YMM access.
+  if (SkipLow && SkipHigh) {
+    if (!IsStore) {
+      Ref Zero = LoadZeroVector(OpSize::i128Bit);
+      AVX128_StoreResult_WithOpSize(Op, Op->Dest, {.Low = Zero, .High = Zero});
+    }
+    return;
+  }
 
+  auto Address = MakeSegmentAddress(Op, IsStore ? Op->Dest : DataOp, GetGPROpSize());
+  const bool UsePair = !SkipLow && !SkipHigh && !CTX->HostFeatures.SupportsSVE();
   if (IsStore) {
-    auto Address = MakeAddress(Op->Dest);
-
-    auto Data = AVX128_LoadSource_WithOpSize(Op, DataOp, Op->Flags, !Is128Bit);
-    if (!Is128Bit && !CTX->HostFeatures.SupportsSVE()) {
+    auto Data = AVX128_LoadSource_WithOpSize(Op, DataOp, Op->Flags, !SkipHigh);
+    if (UsePair) {
       _VStoreVectorMaskedPair(OpSize::i128Bit, ElementSize, Mask.Low, Mask.High, Data.Low, Data.High, Address);
     } else {
-      _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Data.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
-      if (!Is128Bit) {
+      if (!SkipLow) {
+        _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Data.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
+      }
+      if (!SkipHigh) {
         _VStoreVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Data.High, Address, _InlineConstant(16), MemOffsetType::SXTX, 1);
       }
     }
   } else {
-    auto Address = MakeAddress(DataOp);
-
     RefPair Result {};
-    if (!Is128Bit && !CTX->HostFeatures.SupportsSVE()) {
+    if (UsePair) {
       Result = AllocatePair(RegClass::FPR, OpSize::i128Bit);
       _VLoadVectorMaskedPair(OpSize::i128Bit, ElementSize, Mask.Low, Mask.High, Address, Result.Low, Result.High);
     } else {
-      Result.Low = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
-
-      if (Is128Bit) {
-        Result.High = LoadZeroVector(OpSize::i128Bit);
-      } else {
+      if (!SkipLow) {
+        Result.Low = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.Low, Address, Invalid(), MemOffsetType::SXTX, 1);
+      }
+      if (!SkipHigh) {
         Result.High = _VLoadVectorMasked(OpSize::i128Bit, ElementSize, Mask.High, Address, _InlineConstant(16), MemOffsetType::SXTX, 1);
+      }
+      // Materialize zero only after the last potentially faulting load.
+      if (SkipLow) {
+        Result.Low = LoadZeroVector(OpSize::i128Bit);
+      }
+      if (SkipHigh) {
+        Result.High = LoadZeroVector(OpSize::i128Bit);
       }
     }
     AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
@@ -4006,24 +4020,40 @@ void OpDispatchBuilder::AVX128_VPERMD(OpcodeArgs) {
   const bool LowConst = IdxLowK.Zero || IdxLowK.AllOnes;
   const bool HighConst = IdxHighK.Zero || IdxHighK.AllOnes;
 
+  // Per-instruction SRA flushes replace the low half with a fresh LoadRegister.
+  // Matching non-null definitions prove the two halves still have the same value.
+  auto HasRepeatedHalves = [this](const X86Tables::DecodedOperand& Operand) {
+    const int Low = VectorOperandIndex(Operand);
+    return Low >= 0 && RegCache.LastDef[Low] && RegCache.LastDef[Low] == RegCache.LastDef[VectorOperandIndex(Operand, true)];
+  };
+  const bool RepeatedTable = HasRepeatedHalves(Op->Src[1]);
+  const bool RepeatedIndices = !LowConst && !HighConst && HasRepeatedHalves(Op->Src[0]);
+
+  // Load the table before the indices so its upper half can be allocated
+  // next to a scratch register for TBL without copying both registers.
+  auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, !RepeatedTable);
+  if (RepeatedTable) {
+    Src.High = Src.Low;
+  }
   RefPair Indices {};
   if (Op->Src[0].IsGPR()) {
     const uint32_t IdxXMM = Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0;
     if (!LowConst) {
       Indices.Low = AVX128_LoadXMMRegister(IdxXMM, false);
     }
-    if (!HighConst) {
+    if (!HighConst && !RepeatedIndices) {
       Indices.High = AVX128_LoadXMMRegister(IdxXMM, true);
     }
   } else {
     Indices = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, true);
   }
-  auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[1], Op->Flags, true);
 
   // VPERMD/VPERMPS select 32-bit lanes k in [0..7] via bits [2:0] of each control element.
   // Since 4*k + 3 <= 31 < 256, k * 0x04040404 + 0x03020100 builds the four byte indices
   // [4k, 4k+1, 4k+2, 4k+3] per 32-bit lane without TRN/SHL chains or GPR constant setup.
-  Ref IndexMask = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, 0b111);
+  // A repeated table wraps at four elements. For a zero upper half,
+  // retain the full indices and let TBL zero out-of-range byte lookups.
+  Ref IndexMask = _VectorImm(OpSize::i128Bit, OpSize::i32Bit, RepeatedTable ? 0b11 : 0b111);
   Ref Mul4 = _VectorImm(OpSize::i128Bit, OpSize::i8Bit, 4);
   Ref Repeating3210 = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_PERM_U32_BYTE_OFFSETS);
 
@@ -4033,27 +4063,27 @@ void OpDispatchBuilder::AVX128_VPERMD(OpcodeArgs) {
   };
 
   // Compute needed index vectors before emitting VTBL2 lookups so dual lookups remain adjacent
-  // and reuse the staged {Src.Low, Src.High} pair in {VTMP1, VTMP2}. Emit Result.High first so
+  // and reuse the same staged table registers. Emit Result.High first so
   // Src.Low dies at Result.Low and Dst == Src coalesces directly without a trailing move.
   Ref FinalLow = LowConst ? nullptr : BuildIndices(Indices.Low);
-  Ref FinalHigh = HighConst ? nullptr : BuildIndices(Indices.High);
+  Ref FinalHigh = HighConst ? nullptr : (RepeatedIndices ? FinalLow : BuildIndices(Indices.High));
+
+  auto Lookup = [&](HalfKnown Known, Ref Final) -> Ref {
+    if (Known.Zero) {
+      return _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src.Low, 0);
+    }
+    if (Known.AllOnes) {
+      return _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src.High, 3);
+    }
+    if (RepeatedTable || SrcHighK.Zero) {
+      return _VTBL1(OpSize::i128Bit, Src.Low, Final);
+    }
+    return _VTBL2(OpSize::i128Bit, Src.Low, Src.High, Final);
+  };
 
   RefPair Result {};
-  if (IdxHighK.Zero) {
-    Result.High = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src.Low, 0);
-  } else if (IdxHighK.AllOnes) {
-    Result.High = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src.High, 3);
-  } else {
-    Result.High = _VTBL2(OpSize::i128Bit, Src.Low, Src.High, FinalHigh);
-  }
-
-  if (IdxLowK.Zero) {
-    Result.Low = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src.Low, 0);
-  } else if (IdxLowK.AllOnes) {
-    Result.Low = _VDupElement(OpSize::i128Bit, OpSize::i32Bit, Src.High, 3);
-  } else {
-    Result.Low = _VTBL2(OpSize::i128Bit, Src.Low, Src.High, FinalLow);
-  }
+  Result.High = Lookup(IdxHighK, FinalHigh);
+  Result.Low = RepeatedIndices ? Result.High : Lookup(IdxLowK, FinalLow);
 
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }

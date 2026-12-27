@@ -15,6 +15,8 @@ $end_info$
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/MathUtils.h>
 
+#include <utility>
+
 namespace FEXCore::CPU {
 
 namespace {
@@ -1430,6 +1432,16 @@ void Arm64JITCore::EmitVLoadVectorMaskedStub(const IR::IROp_Header* IROp, IR::Re
   }
 }
 
+namespace {
+  // In both paths defer architectural writes until the last access succeeds.
+  // LDP also needs distinct targets even if one of the two outputs is dead.
+  auto MaskedPairLoadTargets(const IR::IROp_VLoadVectorMaskedPair* Op, ARMEmitter::VRegister Dst1, ARMEmitter::VRegister Dst2) {
+    const bool Stage1 = Dst1 == Dst2 || IR::PhysicalRegister(Op->OutValue1).AsRegClass() == IR::RegClass::FPRFixed;
+    const bool Stage2 = Dst1 == Dst2 || IR::PhysicalRegister(Op->OutValue2).AsRegClass() == IR::RegClass::FPRFixed;
+    return std::pair {Stage1 ? VTMP1 : Dst1, Stage2 ? VTMP2 : Dst2};
+  }
+} // namespace
+
 void Arm64JITCore::EmitVLoadVectorMaskedPairStub(const IR::IROp_Header* IROp, IR::Ref Node) {
   const auto Op = IROp->C<IR::IROp_VLoadVectorMaskedPair>();
   const auto Dst1 = GetVReg(Op->OutValue1);
@@ -1438,12 +1450,23 @@ void Arm64JITCore::EmitVLoadVectorMaskedPairStub(const IR::IROp_Header* IROp, IR
   const auto Mask2 = GetVReg(Op->Mask2);
   const auto MemReg = GetReg(Op->Addr);
 
-  // Stage both 128-bit halves into VTMP1/VTMP2 so any fault in the upper half or Dst/Mask
-  // aliasing leaves architectural registers untouched.
-  EmitMaskedLoad128Cold(IROp->ElementSize, VTMP1, Mask1, MemReg, 0, /*MaskPrepackedInTMP3=*/false, /*CheckHalfAllOnes=*/true);
-  EmitMaskedLoad128Cold(IROp->ElementSize, VTMP2, Mask2, MemReg, 16, /*MaskPrepackedInTMP3=*/false, /*CheckHalfAllOnes=*/true);
-  mov(Dst1.Q(), VTMP1.Q());
-  mov(Dst2.Q(), VTMP2.Q());
+  // Capture both masks before either destination can overwrite them. The
+  // 64-bit fast path already packed VTMP2, which survives the low-half load.
+  if (IROp->ElementSize == IR::OpSize::i32Bit) {
+    uzp2(ARMEmitter::SubRegSize::i16Bit, VTMP2.Q(), Mask1.Q(), Mask2.Q());
+  }
+
+  const auto [LoadDst1, LoadDst2] = MaskedPairLoadTargets(Op, Dst1, Dst2);
+  fmov(ARMEmitter::Size::i64Bit, TMP3.R(), VTMP2.D());
+  EmitMaskedLoad128Cold(IROp->ElementSize, LoadDst1, Mask1, MemReg, 0, /*MaskPrepackedInTMP3=*/true, /*CheckHalfAllOnes=*/true);
+  fmov(ARMEmitter::Size::i64Bit, TMP3.R(), VTMP2, true);
+  EmitMaskedLoad128Cold(IROp->ElementSize, LoadDst2, Mask2, MemReg, 16, /*MaskPrepackedInTMP3=*/true, /*CheckHalfAllOnes=*/true);
+  if (LoadDst1 != Dst1) {
+    mov(Dst1.Q(), LoadDst1.Q());
+  }
+  if (LoadDst2 != Dst2) {
+    mov(Dst2.Q(), LoadDst2.Q());
+  }
 }
 
 void Arm64JITCore::EmitVStoreVectorMaskedStub(const IR::IROp_Header* IROp, IR::Ref Node) {
@@ -1631,27 +1654,19 @@ DEF_OP(VLoadVectorMaskedPair) {
     smax(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), Mask1.Q(), Mask2.Q());
     smaxv(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), VTMP1.Q());
   } else {
-    // Pack upper 32 bits of all 4 i64 mask lanes into VTMP1.4s and check signed max < 0.
-    uzp2(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), Mask1.Q(), Mask2.Q());
-    smaxv(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), VTMP1.Q());
+    // Keep the packed i64 mask in VTMP2 for the partial-load path.
+    uzp2(ARMEmitter::SubRegSize::i32Bit, VTMP2.Q(), Mask1.Q(), Mask2.Q());
+    smaxv(ARMEmitter::SubRegSize::i32Bit, VTMP1.Q(), VTMP2.Q());
   }
   fmov(ARMEmitter::Size::i32Bit, TMP1.R(), VTMP1.S());
   tbz_OrRestart(TMP1, 31, &Stub.ColdLabel);
 
-  // All-ones fast path: single 256-bit LoadVectorPair (ldp q, q). Stage any FPRFixed (or
-  // aliased Dst1 == Dst2) target through VTMP1/VTMP2 so a cross-page fault never leaves
-  // architectural XMM or pinned YMMH registers partially overwritten.
-  const bool Dst1IsFixed = IR::PhysicalRegister(Op->OutValue1).AsRegClass() == IR::RegClass::FPRFixed;
-  const bool Dst2IsFixed = IR::PhysicalRegister(Op->OutValue2).AsRegClass() == IR::RegClass::FPRFixed;
-  const bool Dst1NeedsTmp = Dst1IsFixed || Dst1 == Dst2;
-  const bool Dst2NeedsTmp = Dst2IsFixed || Dst1 == Dst2;
-  const auto LoadDst1 = Dst1NeedsTmp ? VTMP1 : Dst1;
-  const auto LoadDst2 = Dst2NeedsTmp ? VTMP2 : Dst2;
+  const auto [LoadDst1, LoadDst2] = MaskedPairLoadTargets(Op, Dst1, Dst2);
   LoadVectorPair(LoadDst1, LoadDst2, MemReg, 0);
-  if (Dst1NeedsTmp) {
+  if (LoadDst1 != Dst1) {
     mov(Dst1.Q(), LoadDst1.Q());
   }
-  if (Dst2NeedsTmp) {
+  if (LoadDst2 != Dst2) {
     mov(Dst2.Q(), LoadDst2.Q());
   }
   BindOrRestart(&Stub.ResumeLabel);

@@ -3449,15 +3449,14 @@
       ]
     },
     "shufps xmm0, [rax], 1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 5,
       "Comment": "0x0f 0xc6",
       "ExpectedArm64ASM": [
         "ldr q2, [x4]",
         "ldr x0, [x28, #2560]",
         "ldr q3, [x0, #16]",
-        "mov v0.16b, v16.16b",
-        "mov v1.16b, v2.16b",
-        "tbl v16.16b, {v0.16b, v1.16b}, v3.16b"
+        "mov v1.16b, v16.16b",
+        "tbl v16.16b, {v1.16b, v2.16b}, v3.16b"
       ]
     },
     "shufps xmm0, [rax], 0xFF": {
