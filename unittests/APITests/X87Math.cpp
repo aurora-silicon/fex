@@ -436,3 +436,62 @@ TEST_CASE("X80SoftFloat: 16-bit FIST/FISTTP invalid flag and indefinite value") 
     CHECK((State.exceptionFlags & softfloat_flag_invalid) == 0);
   }
 }
+
+TEST_CASE("X87Math: exact logarithms retain all product bits") {
+  for (const int Exponent : {-16445, -16382, -31, -1, 0, 1, 31, 16383}) {
+    const X80SoftFloat x = Exponent == -16445 ? X80SoftFloat(0, 0, 1) : X80SoftFloat(0, Exponent + 16383, 1ULL << 63);
+    for (const bool Negative : {false, true}) {
+      const X80SoftFloat y(Negative, 16383, ~0ULL);
+      X87Math::Operand Multiplier;
+      REQUIRE(X87Math::Decode(&Multiplier, y));
+      X87Math::Unrounded Value, Expected;
+      REQUIRE(X87Math::FYL2X(&Value, x, y));
+      REQUIRE(X87Math::MultiplyWithLog(&Expected, X87Math::Uint128 {1} << 127, Exponent, Multiplier));
+      CHECK(Value.Mantissa == Expected.Mantissa);
+      CHECK(Value.Exponent == Expected.Exponent);
+      CHECK(Value.Sign == Expected.Sign);
+      CHECK(Value.Error == 0);
+    }
+  }
+}
+
+TEST_CASE("X87Math: F2XM1 on each signed table point") {
+  for (int i = -63; i <= 63; ++i) {
+    if (i == 0) {
+      continue;
+    }
+    for (uint16_t Mode = 0; Mode < 4; ++Mode) {
+      const uint16_t FCW = 0x37F | (Mode << 10);
+      auto State = MakeState(FCW);
+      const X80SoftFloat x(&State, i / 64.0);
+      X87Math::Unrounded Value;
+      X80SoftFloat Result;
+      REQUIRE(X87Math::F2XM1(&Value, x));
+      REQUIRE(X87Math::Round(&Result, FCW, Value));
+      CHECK(Same(Result, X80SoftFloat::F2XM1(&State, x)));
+    }
+  }
+}
+
+TEST_CASE("X80SoftFloat: comparison flags match ordered SoftFloat comparisons") {
+  constexpr uint64_t Bit = 1ULL << 63;
+  const X80SoftFloat Values[] = {
+    {0, 0, 0},     {1, 0, 0},        {0, 0, 1},        {0, 0, Bit},    {0, 1, Bit},    {1, 16383, Bit},      {0, 16383, Bit},
+    {0, 16383, 1}, {0, 0x7FFF, Bit}, {1, 0x7FFF, Bit}, {0, 0x7FFF, 0}, {0, 0x7FFF, 1}, {0, 0x7FFF, Bit | 1}, {0, 0x7FFF, Bit | (Bit >> 1)},
+  };
+  for (const auto& x : Values) {
+    for (const auto& y : Values) {
+      auto State = MakeState(0x37F);
+      auto Reference = State;
+      const bool Equal = extF80_eq(&Reference, x, y);
+      const bool Less = extF80_lt(&Reference, x, y);
+      const bool Unordered = !Equal && !Less && !extF80_le(&Reference, y, x);
+      bool Eq, Lt, NaN;
+      X80SoftFloat::FCMP(&State, x, y, &Eq, &Lt, &NaN);
+      CHECK(Eq == Equal);
+      CHECK(Lt == Less);
+      CHECK(NaN == Unordered);
+      CHECK(State.exceptionFlags == Reference.exceptionFlags);
+    }
+  }
+}

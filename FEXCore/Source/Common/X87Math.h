@@ -267,6 +267,18 @@ inline bool FYL2X(Unrounded* Result, const X80SoftFloat& ST0, const X80SoftFloat
   if (!Decode(&x, ST0) || x.Sign || !Decode(&y, ST1)) [[unlikely]] {
     return false;
   }
+  if (x.Significand == 1ULL << 63) [[unlikely]] {
+    if (!x.Exponent) {
+      *Result = {.Mantissa = 0, .Exponent = -16383, .Sign = y.Sign, .Error = 0};
+      return true;
+    }
+    // log2 of a power of two is its exponent. The product fits in 79 bits.
+    const uint32_t Magnitude = x.Exponent < 0 ? -x.Exponent : x.Exponent;
+    const Uint128 Product = Uint128 {y.Significand} * Magnitude;
+    const int Shift = CountLeadingZeros(Product);
+    *Result = {.Mantissa = Product << Shift, .Exponent = y.Exponent + 64 - Shift, .Sign = y.Sign != (x.Exponent < 0), .Error = 0};
+    return true;
+  }
   return MultiplyWithLog(Result, Uint128 {x.Significand} << 64, x.Exponent, y);
 }
 
@@ -343,7 +355,8 @@ inline bool F2XM1(Unrounded* Result, const X80SoftFloat& ST0) {
   const bool Negative = NegativeH ^ x.Sign;
   const Uint128 Factor = ExpOf64th[x.Sign ? 64 - Index : Index];
   // The error is |h| * 2^-88.3, and |h| isn't larger than |x|. So the result has nearly the same relative error.
-  const Uint128 Change = MulHigh(Factor, MulHigh(W, ExpRatio(W, Negative))) >> 5; // Q131 to Q126
+  // Exact multiples of 1/64 need only the table value.
+  const Uint128 Change = h == 0 ? 0 : MulHigh(Factor, MulHigh(W, ExpRatio(W, Negative))) >> 5; // Q131 to Q126
   const Uint128 Power = Negative ? Factor - Change : Factor + Change;
   // The factor is twice the right one for a negative x.
   Result->Mantissa = x.Sign ? (Uint128 {1} << 127) - Power : Power - (Uint128 {1} << 126);
@@ -613,9 +626,10 @@ inline Normalized CosOfFraction(const SmallAngle& h) {
     const Uint128 Less = h.OneMinusCos >> 11;
     return {.Mantissa = -std::max<Uint128>(Less, 64), .Exponent = -1, .Error = Less < 64 ? 0U : 2U};
   }
-  Uint128 Value = SinOfSum(64 - h.Index, h, !h.Negative);
-  const int Shift = Normalize(&Value);
-  return {.Mantissa = Value, .Exponent = -Shift, .Error = SinError};
+  // Reduction leaves at most half a quarter turn. Its cosine is at least
+  // sqrt(1/2), and the near-one case above keeps this Q127 value below 1.
+  const Uint128 Value = SinOfSum(64 - h.Index, h, !h.Negative);
+  return {.Mantissa = Value << 1, .Exponent = -1, .Error = SinError};
 }
 
 // The result is x, and a bit less or more by a part that is smaller than 2^-65.

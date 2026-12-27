@@ -504,3 +504,47 @@ TEST_CASE("BlockLayout - SuspendAnalysis call-loop backedge detection remains so
   CHECK(Suspend.IsCallLoopBackEdgeTarget[2] == 1);
   CHECK(Suspend.IsCallReturnBlock[3] == 1);
 }
+
+TEST_CASE("BlockLayout - switch defaults and deferred arms preserve their tie breaks") {
+  BlockLayoutState State;
+  auto Layout = [&](std::initializer_list<uint32_t> Cases) {
+    BuiltIR Built;
+    auto& Emit = Built.Emit;
+    auto& Blocks = Built.Blocks;
+    Emit.ReownOrClaimBuffer();
+    auto Header = Emit._IRHeader(Emit.Invalid(), 0x10000, 0, 0, 0, 0);
+    for (uint32_t i = 0; i < 9; ++i) {
+      auto Block = Emit.CreateCodeNode(i == 0);
+      if (i) {
+        Emit.LinkCodeBlocks(Blocks.back(), Block);
+      }
+      Blocks.push_back(Block);
+    }
+    Header.first->Blocks = Emit.WrapNode(Blocks[0]);
+    Emit.SetCurrentCodeBlock(Blocks[0]);
+    fextl::vector<OrderedNodeWrapper> Targets;
+    for (const auto ID : Cases) {
+      Targets.push_back(Emit.WrapNode(Blocks[ID]));
+    }
+    Ref Index = Emit._LoadRegister(0, RegClass::GPR, OpSize::i32Bit);
+    const auto Offset = Emit.AllocateSwitchJumpTable(Targets);
+    Emit._SwitchJump(OpSize::i32Bit, Index, Blocks[6], Offset, Targets.size());
+    // Arm 1 continues to 7, which must precede all the deferred arms.
+    for (uint32_t i = 1; i <= 7; ++i) {
+      Emit.SetCurrentCodeBlock(Blocks[i]);
+      Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit);
+      Emit._Jump(Blocks[i == 1 ? 7 : 8]);
+    }
+    Emit.SetCurrentCodeBlock(Blocks[8]);
+    Emit._ExitFunction(OpSize::i64Bit, Emit._LoadRegister(0, RegClass::GPR, OpSize::i64Bit), BranchHint::Return, Emit.Invalid(), Emit.Invalid());
+    return VerifyAndExtractOrder(Built.View(), State);
+  };
+
+  // Five distinct guest targets require a jump table. The order of the
+  // deferred arms is their IR order even though the cases run backwards.
+  CHECK(Layout({5, 4, 3, 2, 1}) == fextl::vector<uint32_t> {0, 1, 7, 2, 3, 4, 5, 6, 8});
+  // Four targets still allow a guest default and three groups.
+  CHECK(Layout({4, 1, 4, 2, 4, 3, 4, 4})[1] == 4);
+  // The first guest wins a frequency tie even when the second reaches two first.
+  CHECK(Layout({3, 1, 1, 3})[1] == 3);
+}
