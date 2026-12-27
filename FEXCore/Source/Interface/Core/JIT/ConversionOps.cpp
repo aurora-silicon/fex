@@ -12,6 +12,21 @@ $end_info$
 
 namespace FEXCore::CPU {
 namespace {
+  // Forwarding a lane can leave a fixed-register write directly before
+  // its replacement. These broadcasts overwrite the entire register,
+  // read no vector inputs and cannot fault. Don't cross guest boundaries.
+  bool OverwrittenByBroadcast(const IR::IRListView* IR, IR::Ref Node) {
+    if (Node->Header.Next.IsInvalid()) {
+      return false;
+    }
+    const auto Next = IR->GetNode(Node->Header.Next);
+    if (Next->Reg != Node->Reg) {
+      return false;
+    }
+    const auto* Op = IR->GetOp<IR::IROp_Header>(Next);
+    return (Op->Op == IR::OP_VDUPFROMGPR || Op->Op == IR::OP_VECTORIMM) && (Op->Size == IR::OpSize::i128Bit || Op->Size == IR::OpSize::i256Bit);
+  }
+
   constexpr bool IsMovi64Imm(uint64_t Val) {
     for (unsigned i = 0; i < 8; ++i) {
       const uint8_t Byte = static_cast<uint8_t>(Val >> (i * 8));
@@ -482,6 +497,9 @@ void Arm64JITCore::EmitVInsGPR(const IR::IROp_Header* IROp, IR::Ref Node, ARMEmi
 }
 
 DEF_OP(VInsGPR) {
+  if (OverwrittenByBroadcast(IR, Node)) {
+    return;
+  }
   if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantConversionOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
     return;
   }
@@ -490,6 +508,9 @@ DEF_OP(VInsGPR) {
 }
 
 DEF_OP(VCastFromGPR) {
+  if (OverwrittenByBroadcast(IR, Node)) {
+    return;
+  }
   if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantConversionOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
     return;
   }
@@ -514,6 +535,9 @@ DEF_OP(VCastFromGPR) {
 }
 
 DEF_OP(VLoadTwoGPRs) {
+  if (OverwrittenByBroadcast(IR, Node)) {
+    return;
+  }
   if (!Node->Header.Previous.IsInvalid() && TryFuseDeadConstantConversionOp(IR->GetNode(Node->Header.Previous), Node, /*Emit=*/true)) {
     return;
   }

@@ -318,7 +318,11 @@ namespace {
         return false;
       }
       if (PrevOp->Op == IR::OP_CONSTANT && IR::PhysicalRegister(PrevNode) == TargetReg) {
-        *OutValue = PrevOp->C<IR::IROp_Constant>()->Constant;
+        const auto* Constant = PrevOp->C<IR::IROp_Constant>();
+        if (Constant->Pad != IR::ConstPad::NoPad) {
+          return false;
+        }
+        *OutValue = Constant->Constant;
         return true;
       }
       if (OpWritesPhysReg(PrevOp, PrevNode, TargetReg)) {
@@ -607,12 +611,13 @@ DEF_OP(AtomicFetchSub) {
   if (CTX->HostFeatures.SupportsAtomics) {
     const uint64_t WidthMask = IROp->Size == IR::OpSize::i64Bit ? ~0ULL : ((1ULL << IR::OpSizeAsBits(IROp->Size)) - 1ULL);
     uint64_t ConstVal {};
-    const bool IsZero =
-      Src == ARMEmitter::Reg::zr ||
-      (Op->Value.IsImmediate() && FindPrecedingConstValue(IR, Node, IR::PhysicalRegister(Op->Value), &ConstVal) && (ConstVal & WidthMask) == 0);
-    if (IsZero) {
-      // Preserve full Acquire-Release ordering via ldaddal into non-XZR Dst while dropping redundant neg.
+    const bool Known = Op->Value.IsImmediate() && FindPrecedingConstValue(IR, Node, IR::PhysicalRegister(Op->Value), &ConstVal);
+    // Zero and the sign bit are their own negation modulo the access width.
+    // Only change the addend: LDADDAL must retain a real result register for acquire.
+    if (Src == ARMEmitter::Reg::zr || (Known && (ConstVal & WidthMask) == 0)) {
       ldaddal(SubEmitSize, ARMEmitter::Reg::zr, Dst, MemSrc);
+    } else if (Known && (ConstVal & WidthMask) == (WidthMask >> 1) + 1) {
+      ldaddal(SubEmitSize, Src, Dst, MemSrc);
     } else {
       neg(EmitSize, TMP2, Src);
       ldaddal(SubEmitSize, TMP2, Dst, MemSrc);
