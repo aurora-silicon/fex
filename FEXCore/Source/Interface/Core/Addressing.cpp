@@ -11,14 +11,25 @@
 
 namespace FEXCore::IR {
 
+static bool FitsImmAddSub(int64_t Offset) {
+  if (Offset == 0 || Offset == std::numeric_limits<int64_t>::min()) {
+    return false;
+  }
+  const uint64_t Abs = Offset < 0 ? -static_cast<uint64_t>(Offset) : static_cast<uint64_t>(Offset);
+  return Abs <= 0xFFFULL || ((Abs & 0xFFFULL) == 0 && (Abs >> 12) <= 0xFFFULL);
+}
+
 Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, bool AddSegmentBase, bool AllowUpperGarbage,
                          const AddrCacheContext* CacheCtx) {
   if (!A.Base && A.BaseGPR == AddressMode::RIPAnchorGPR) {
-    // 4 KB page-aligned RIP-relative anchor lookup for LEA / fallback address calculation.
-    // On cache hit, reuse the page anchor with a 1-instruction ADD; on miss, emit the exact
-    // EntrypointOffset directly so single accesses never regress.
+    // RIP-relative anchor lookup for LEA / fallback address calculation.
+    // On cache hit within ADD/SUB immediate range (including exact match), reuse the
+    // cached anchor with 0 or 1 instruction instead of a 3-instruction EntrypointOffset;
+    // on miss, emit the exact EntrypointOffset directly and cache it as a target anchor
+    // so subsequent nearby LEAs and loads/stores reuse it with zero single-miss overhead.
     Ref Base = nullptr;
     int64_t Residual = A.Offset;
+    const int64_t TargetOffset = A.RIPAnchorOffset + A.Offset;
     if (CacheCtx && CacheCtx->Cache && A.Cacheable && GPRSize == OpSize::i64Bit) {
       const AddrBaseCache::AnchorKey Key {
         .BaseVer = 0,
@@ -26,17 +37,22 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
         .GPRSize = GPRSize,
         .AnchorOffset = A.RIPAnchorOffset,
       };
-      if (Ref Anchor = CacheCtx->Cache->LookupRIPAnchor(Key, CacheCtx->InstIndex)) {
+      int64_t HitResidual = 0;
+      auto FitsAddSubOrZero = [](int64_t Off) {
+        return Off == 0 || FitsImmAddSub(Off);
+      };
+      if (Ref Anchor = CacheCtx->Cache->LookupRIPAnchorInRange(Key, TargetOffset, CacheCtx->InstIndex, FitsAddSubOrZero, HitResidual)) {
         Base = Anchor;
+        Residual = HitResidual;
       } else {
-        Base = IREmit->_EntrypointOffset(GPRSize, A.RIPAnchorOffset + A.Offset);
-        if (A.Offset == 0) {
-          CacheCtx->Cache->InsertRIPAnchor(Key, Base, CacheCtx->InstIndex);
-        }
+        Base = IREmit->_EntrypointOffset(GPRSize, TargetOffset);
+        AddrBaseCache::AnchorKey TargetKey = Key;
+        TargetKey.AnchorOffset = TargetOffset;
+        CacheCtx->Cache->InsertRIPAnchor(TargetKey, Base, CacheCtx->InstIndex);
         Residual = 0;
       }
     } else {
-      Base = IREmit->_EntrypointOffset(GPRSize, A.RIPAnchorOffset + A.Offset);
+      Base = IREmit->_EntrypointOffset(GPRSize, TargetOffset);
       Residual = 0;
     }
 
@@ -89,39 +105,79 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
     Index = CacheCtx->LoadGPR(CacheCtx->Ctx, A.IndexGPR, GPRSize);
   }
 
+  // When a 64-bit guest uses a 32-bit address-size override (0x67), ARM64 32-bit ALU ops
+  // architecturally zero-extend bits [63:32], eliminating a trailing 32-bit BFE whenever
+  // at least one ALU op produces the effective address.
+  const bool Narrow32In64 = (A.AddrSize == OpSize::i32Bit && GPRSize == OpSize::i64Bit);
+  const OpSize CalcSize = Narrow32In64 ? OpSize::i32Bit : GPRSize;
+  bool Emitted32BitALU = false;
   Ref Tmp = Base;
 
-  if (A.Offset) {
-    Tmp = Tmp ? IREmit->Add(GPRSize, Tmp, A.Offset) : IREmit->Constant(A.Offset);
-  }
-
-  if (Index) {
-    if (A.IndexScale != 1) {
-      uint32_t Log2 = FEXCore::ilog2(A.IndexScale);
-
-      if (Tmp) {
-        Tmp = IREmit->_AddShift(GPRSize, Tmp, Index, ShiftType::LSL, Log2);
-      } else {
-        Tmp = IREmit->_Lshl(GPRSize, Index, IREmit->Constant(Log2));
+  if (!Base && !Index) {
+    if (A.Offset) {
+      uint64_t Off = static_cast<uint64_t>(A.Offset);
+      if ((A.AddrSize < GPRSize) && !AllowUpperGarbage) {
+        const uint32_t Bits = IR::OpSizeAsBits(A.AddrSize);
+        Off &= (1ULL << Bits) - 1ULL;
+      }
+      if (HasSeg) {
+        // Put the segment base in Src1 so IREmit->Add folds small/negative immediates into ADD/SUB #imm.
+        Ref Result = Off ? IREmit->Add(GPRSize, A.Segment, Off) : A.Segment;
+        if (NeedCacheInsert) {
+          CacheCtx->Cache->Insert(Key, Result, CacheCtx->InstIndex);
+        }
+        return Result;
+      }
+      Tmp = IREmit->Constant(Off);
+    }
+  } else {
+    if (!Tmp && Index && A.IndexScale == 1) {
+      // Put Index in Src1 before adding Offset so IREmit->Add folds immediates instead of Constant + Add.
+      Tmp = Index;
+      if (A.Offset) {
+        Tmp = IREmit->Add(CalcSize, Tmp, static_cast<uint64_t>(A.Offset));
+        Emitted32BitALU = Narrow32In64;
       }
     } else {
-      Tmp = Tmp ? IREmit->Add(GPRSize, Tmp, Index) : Index;
+      if (A.Offset) {
+        if (Tmp) {
+          Tmp = IREmit->Add(CalcSize, Tmp, static_cast<uint64_t>(A.Offset));
+          Emitted32BitALU = Narrow32In64;
+        } else {
+          const uint64_t Off = Narrow32In64 ? static_cast<uint32_t>(A.Offset) : static_cast<uint64_t>(A.Offset);
+          Tmp = IREmit->Constant(Off);
+        }
+      }
+
+      if (Index) {
+        if (A.IndexScale != 1) {
+          const uint32_t Log2 = FEXCore::ilog2(A.IndexScale);
+
+          if (Tmp) {
+            Tmp = IREmit->_AddShift(CalcSize, Tmp, Index, ShiftType::LSL, Log2);
+          } else {
+            Tmp = IREmit->_Lshl(CalcSize, Index, IREmit->_InlineConstant(Log2));
+          }
+          Emitted32BitALU = Narrow32In64;
+        } else {
+          if (Tmp) {
+            Tmp = IREmit->Add(CalcSize, Tmp, Index);
+            Emitted32BitALU = Narrow32In64;
+          } else {
+            Tmp = Index;
+          }
+        }
+      }
     }
-  }
 
-  // For 64-bit AddrSize can be 32-bit or 64-bit
-  // For 32-bit AddrSize can be 32-bit or 16-bit
-  //
-  // If the AddrSize is not the GPRSize then we need to clear the upper bits.
-  if ((A.AddrSize < GPRSize) && !AllowUpperGarbage && Tmp) {
-    uint32_t Bits = IR::OpSizeAsBits(A.AddrSize);
-
-    if (Base || Index) {
+    // For 64-bit AddrSize can be 32-bit or 64-bit
+    // For 32-bit AddrSize can be 32-bit or 16-bit
+    //
+    // If the AddrSize is not the GPRSize then we need to clear the upper bits
+    // unless a 32-bit ALU op already zero-extended bits [63:32].
+    if ((A.AddrSize < GPRSize) && !AllowUpperGarbage && Tmp && !Emitted32BitALU) {
+      const uint32_t Bits = IR::OpSizeAsBits(A.AddrSize);
       Tmp = IREmit->_Bfe(GPRSize, Bits, 0, Tmp);
-    } else if (A.Offset) {
-      uint64_t X = A.Offset;
-      X &= (1ull << Bits) - 1;
-      Tmp = IREmit->Constant(X);
     }
   }
 
@@ -328,8 +384,12 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
       };
     }
     if (Ref Anchor = CacheCtx->Cache->LookupRIPAnchor(Key, CacheCtx->InstIndex)) {
+      Ref Addr = IREmit->Add(GPRSize, Anchor, static_cast<uint64_t>(A.Offset));
+      AddrBaseCache::AnchorKey TargetKey = Key;
+      TargetKey.AnchorOffset = TargetOffset;
+      CacheCtx->Cache->InsertRIPAnchor(TargetKey, Addr, CacheCtx->InstIndex);
       return {
-        .Base = IREmit->Add(GPRSize, Anchor, static_cast<uint64_t>(A.Offset)),
+        .Base = Addr,
         .Index = IREmit->Invalid(),
       };
     }
@@ -343,8 +403,12 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
         .IndexScale = 1,
       };
     }
+    Ref Addr = IREmit->_EntrypointOffset(GPRSize, TargetOffset);
+    AddrBaseCache::AnchorKey TargetKey = Key;
+    TargetKey.AnchorOffset = TargetOffset;
+    CacheCtx->Cache->InsertRIPAnchor(TargetKey, Addr, CacheCtx->InstIndex);
     return {
-      .Base = IREmit->_EntrypointOffset(GPRSize, TargetOffset),
+      .Base = Addr,
       .Index = IREmit->Invalid(),
     };
   }
@@ -406,13 +470,6 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
       }
 
       constexpr int64_t MaxPageAnchorOffset = 0xFFF000LL;
-      auto FitsImmAddSub = [](int64_t Offset) {
-        if (Offset == 0 || Offset == std::numeric_limits<int64_t>::min()) {
-          return false;
-        }
-        const uint64_t Abs = Offset < 0 ? -static_cast<uint64_t>(Offset) : static_cast<uint64_t>(Offset);
-        return Abs <= 0xFFFULL || ((Abs & 0xFFFULL) == 0 && (Abs >> 12) <= 0xFFFULL);
-      };
 
       int64_t AnchorOffset = 0;
       int64_t Residual = 0;
@@ -450,6 +507,13 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
           AnchorOffset = BoundaryAnchor;
           Residual = A.Offset - AnchorOffset;
         }
+      } else if (GPRAtomicTSO && HostSupportsTSOImm9 && !A.HasIndex()) {
+        // Tier 4 (LRCPC2 GPR TSO fallback): for mid-page/large/negative offsets (e.g.
+        // struct fields at +0x1100 or Windows TEB TLS gs:[0x1480]), anchor at the exact
+        // offset (identical IR to LoadEffectiveAddress on a single miss) so subsequent
+        // TSO accesses within [-256, +255] fold into 1-instruction ldapur/stlur [anc, #imm].
+        AnchorOffset = A.Offset;
+        Residual = 0;
       }
 
       if (AnchorOffset != 0) {
@@ -503,6 +567,36 @@ AddressMode SelectAddressMode(IREmitter* IREmit, const AddressMode& A, IR::OpSiz
     }
 
     return B;
+  } else if (!Is32Bit && !A.HasBase() && A.HasIndex() && (A.IndexScale == 1 || A.IndexScale == AccessSizeAsImm)) {
+    if (A.Segment && !A.Offset) {
+      // Fold [seg + index*scale] directly into ARM64 [xSeg, xIdx, lsl #s].
+      Ref Index = A.Index;
+      if (!Index && A.IndexGPR != AddressMode::InvalidGPR) {
+        LOGMAN_THROW_A_FMT(CacheCtx && CacheCtx->LoadGPR, "Deferred IndexGPR requires CacheCtx");
+        Index = CacheCtx->LoadGPR(CacheCtx->Ctx, A.IndexGPR, GPRSize);
+      }
+      return {
+        .Base = A.Segment,
+        .Index = Index,
+        .IndexType = MemOffsetType::SXTX,
+        .IndexScale = A.IndexScale,
+      };
+    }
+    if (!A.Segment && A.Offset != 0) {
+      // Fold [index*scale + disp] directly into ARM64 [xConst, xIdx, lsl #s], eliminating
+      // AddShift and keeping Constant(Offset) LICM-hoistable in hot loops.
+      Ref Index = A.Index;
+      if (!Index && A.IndexGPR != AddressMode::InvalidGPR) {
+        LOGMAN_THROW_A_FMT(CacheCtx && CacheCtx->LoadGPR, "Deferred IndexGPR requires CacheCtx");
+        Index = CacheCtx->LoadGPR(CacheCtx->Ctx, A.IndexGPR, GPRSize);
+      }
+      return {
+        .Base = IREmit->Constant(static_cast<uint64_t>(A.Offset)),
+        .Index = Index,
+        .IndexType = MemOffsetType::SXTX,
+        .IndexScale = A.IndexScale,
+      };
+    }
   }
 
   if (Vector || !AtomicTSO) {
@@ -599,19 +693,20 @@ AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::O
     };
   }
 
-  if (!Is32Bit && A.AddrSize == GPRSize && A.Offset != 0 && (A.HasBase() || A.HasIndex()) && !A.Segment && CacheCtx && CacheCtx->Cache &&
-      A.Cacheable) {
+  if (!Is32Bit && A.AddrSize == GPRSize && A.Offset != 0 && (A.HasBase() || A.HasIndex() || A.Segment != nullptr) && CacheCtx &&
+      CacheCtx->Cache && A.Cacheable) {
     const bool HasValidBase = !A.HasBase() || A.BaseGPR < CacheCtx->Cache->GPRVersion.size();
     const bool HasValidIndex = !A.HasIndex() || A.IndexGPR < CacheCtx->Cache->GPRVersion.size();
-    if (HasValidBase && HasValidIndex) {
+    const bool HasValidSeg = !A.Segment || A.SegmentPrefix != 0;
+    if (HasValidBase && HasValidIndex && HasValidSeg) {
       const AddrBaseCache::AnchorKey BaseKey {
         .BaseVer = A.HasBase() ? CacheCtx->Cache->GPRVersion[A.BaseGPR] : 0U,
         .IndexVer = A.HasIndex() ? CacheCtx->Cache->GPRVersion[A.IndexGPR] : 0U,
-        .SegVer = 0U,
+        .SegVer = A.Segment ? CacheCtx->Cache->SegVersion : 0U,
         .BaseGPR = A.HasBase() ? A.BaseGPR : AddressMode::InvalidGPR,
         .IndexGPR = A.HasIndex() ? A.IndexGPR : AddressMode::InvalidGPR,
         .IndexScale = A.HasIndex() ? A.IndexScale : uint8_t {1},
-        .SegmentPrefix = 0U,
+        .SegmentPrefix = A.Segment ? A.SegmentPrefix : uint8_t {0},
         .GPRSize = GPRSize,
         .AnchorOffset = 0,
       };
@@ -623,14 +718,6 @@ AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::O
           .Offset = HitResidual,
         };
       }
-
-      auto FitsImmAddSub = [](int64_t Offset) {
-        if (Offset == 0 || Offset == std::numeric_limits<int64_t>::min()) {
-          return false;
-        }
-        const uint64_t Abs = Offset < 0 ? -static_cast<uint64_t>(Offset) : static_cast<uint64_t>(Offset);
-        return Abs <= 0xFFFULL || ((Abs & 0xFFFULL) == 0 && (Abs >> 12) <= 0xFFFULL);
-      };
 
       int64_t AnchorOffset = 0;
       int64_t Residual = 0;
@@ -644,12 +731,23 @@ AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::O
           Residual = 0;
         } else {
           const int64_t PageAnchor = A.Offset & ~0xFFFLL;
+          const int64_t NextPageAnchor = PageAnchor + 0x1000LL;
           if (FitsImmAddSub(PageAnchor) && FitsPairImm(A.Offset - PageAnchor)) {
             AnchorOffset = PageAnchor;
             Residual = A.Offset - AnchorOffset;
+          } else if (FitsImmAddSub(NextPageAnchor) && FitsPairImm(A.Offset - NextPageAnchor)) {
+            // Next 4 KiB page boundary with negative pair residual in [-64*SizeInt, -SizeInt]:
+            // cuts even a single access in [0x1C00..0x1FF0] from mov+add+ldp to add #imm<<12 + ldp.
+            AnchorOffset = NextPageAnchor;
+            Residual = A.Offset - AnchorOffset;
+          } else if (!A.HasIndex()) {
+            // Fallback exact-offset anchor: identical IR to LoadEffectiveAddress on a single miss,
+            // and 1-instruction ldp/stp hits for all subsequent accesses within [-64*SizeInt, +63*SizeInt].
+            AnchorOffset = A.Offset;
+            Residual = 0;
           }
         }
-      } else if (FitsImmAddSub(A.Offset)) {
+      } else if (FitsImmAddSub(A.Offset) || !A.HasIndex()) {
         // Anchor directly at the unaligned offset so subsequent pair accesses at the same
         // alignment residue within [-64*SizeInt, +63*SizeInt] reuse one shared base register.
         AnchorOffset = A.Offset;
@@ -661,7 +759,7 @@ AddressMode SelectPairAddressMode(IREmitter* IREmit, const AddressMode& A, IR::O
         Key.AnchorOffset = AnchorOffset;
 
         Ref BaseAddr = nullptr;
-        if (!A.HasIndex()) {
+        if (!A.HasIndex() && !A.Segment) {
           BaseAddr = A.Base;
           if (!BaseAddr) {
             LOGMAN_THROW_A_FMT(CacheCtx->LoadGPR, "Deferred BaseGPR requires CacheCtx->LoadGPR");
