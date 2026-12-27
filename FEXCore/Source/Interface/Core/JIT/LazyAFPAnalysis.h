@@ -126,6 +126,9 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   // Keep this in sync with ClobbersAFP in Op_Unhandled. Narrowing can still call out.
   case OP_F80CVTTO:
   case OP_F80CVTTOINT: return LazyAFPAnalysis::Effect::None;
+  // RNDR/RNDRRS leave FPCR alone. The integer software fallback also skips
+  // the FPCR spill and refill in Op_RDRAND, preserving AFPActive on both paths.
+  case OP_RDRAND: return LazyAFPAnalysis::Effect::None;
   case OP_BREAK:
   case OP_CALLBACKRETURN:
   case OP_CPUID:
@@ -171,7 +174,6 @@ constexpr LazyAFPAnalysis::Effect ClassifyLazyAFP(IR::IROps Op) {
   case OP_PRINT:
   case OP_PRINTMSG:
   case OP_PROCESSORID:
-  case OP_RDRAND:
   case OP_SYSCALL:
   case OP_THUNK:
   case OP_VPCMPESTRX:
