@@ -410,10 +410,92 @@ static bool GetFallbackVTMP1Input(FallbackABI ABI, Arm64JITCore::FallbackVTMP1Ki
   }
 }
 
+template<typename GetVRegIdxFn>
+static bool
+PreservesFallbackVTMP1Op(const IR::IROp_Header* IROp, IR::Ref Node, uint32_t TargetVRegIdx, bool IsDeferred, GetVRegIdxFn&& GetVRegIdx) {
+  auto AliasesFPR = [&](IR::PhysicalRegister Reg) {
+    const auto Cls = Reg.AsRegClass();
+    return (Cls == IR::RegClass::FPR || Cls == IR::RegClass::FPRFixed) && GetVRegIdx(Reg) == TargetVRegIdx;
+  };
+  auto ArgAliasesFPR = [&](IR::OrderedNodeWrapper Arg) {
+    return Arg.IsImmediate() && AliasesFPR(IR::PhysicalRegister(Arg));
+  };
+
+  switch (IROp->Op) {
+  case IR::OP_CONSTANT:
+  case IR::OP_COPY:
+  case IR::OP_ADD:
+  case IR::OP_SUB:
+  case IR::OP_AND:
+  case IR::OP_OR:
+  case IR::OP_XOR:
+  case IR::OP_LSHL:
+  case IR::OP_LSHR:
+  case IR::OP_ASHR:
+  case IR::OP_BFE:
+  case IR::OP_SBFE:
+  case IR::OP_BFI:
+  case IR::OP_LOADPF:
+  case IR::OP_STOREPF:
+  case IR::OP_LOADAF:
+  case IR::OP_STOREAF: return true;
+  case IR::OP_LOADNAMEDVECTORCONSTANT: return !AliasesFPR(IR::PhysicalRegister(Node));
+  case IR::OP_LOADCONTEXT: return IROp->C<IR::IROp_LoadContext>()->Class == IR::RegClass::GPR || !AliasesFPR(IR::PhysicalRegister(Node));
+  case IR::OP_STORECONTEXT: {
+    const auto* Op = IROp->C<IR::IROp_StoreContext>();
+    return Op->Class == IR::RegClass::GPR || !IsDeferred || !ArgAliasesFPR(Op->Value);
+  }
+  case IR::OP_LOADCONTEXTINDEXED:
+    return IROp->C<IR::IROp_LoadContextIndexed>()->Class == IR::RegClass::GPR || !AliasesFPR(IR::PhysicalRegister(Node));
+  case IR::OP_STORECONTEXTINDEXED: {
+    const auto* Op = IROp->C<IR::IROp_StoreContextIndexed>();
+    return Op->Class == IR::RegClass::GPR || !IsDeferred || !ArgAliasesFPR(Op->Value);
+  }
+  case IR::OP_LOADREGISTER: {
+    const auto* Op = IROp->C<IR::IROp_LoadRegister>();
+    if (Op->Class == IR::RegClass::GPR) {
+      return true;
+    }
+    if (AliasesFPR(IR::PhysicalRegister(Node))) {
+      return false;
+    }
+    return !IsDeferred || !AliasesFPR(IR::PhysicalRegister(IR::RegClass::FPRFixed, Op->Reg));
+  }
+  case IR::OP_STOREREGISTER: {
+    const auto DstReg = IR::PhysicalRegister(Node);
+    if (DstReg.AsRegClass() == IR::RegClass::GPRFixed) {
+      return true;
+    }
+    const auto* Op = IROp->C<IR::IROp_StoreRegister>();
+    if (AliasesFPR(DstReg)) {
+      return false;
+    }
+    return !IsDeferred || !ArgAliasesFPR(Op->Value);
+  }
+  case IR::OP_VMOV: {
+    const auto* Op = IROp->C<IR::IROp_VMov>();
+    if (AliasesFPR(IR::PhysicalRegister(Node))) {
+      return false;
+    }
+    return !IsDeferred || !ArgAliasesFPR(Op->Source);
+  }
+  case IR::OP_LOADMEM:
+    // Never defer across potentially-faulting guest memory ops; cached (!Deferred) VTMP1 reuse is safe.
+    return !IsDeferred && (IROp->C<IR::IROp_LoadMem>()->Class == IR::RegClass::GPR || !AliasesFPR(IR::PhysicalRegister(Node)));
+  case IR::OP_STOREMEM: return !IsDeferred;
+  default: return false;
+  }
+}
+
 bool Arm64JITCore::CanDeferFallbackVTMP1(IR::Ref Node, IR::PhysicalRegister DstReg, FallbackVTMP1Kind Kind) const {
   if (!IR->PostRA() || DstReg.AsRegClass() != IR::RegClass::FPR) {
     return false;
   }
+
+  const auto DstVRegIdx = GetVReg(DstReg).Idx();
+  const auto GetVRegIdx = [this](IR::PhysicalRegister Reg) {
+    return GetVReg(Reg).Idx();
+  };
 
   auto It = IR->at(IR->WrapNode(Node));
   const auto End = IR->end();
@@ -424,6 +506,9 @@ bool Arm64JITCore::CanDeferFallbackVTMP1(IR::Ref Node, IR::PhysicalRegister DstR
   for (; It != End; ++It) {
     auto [NextNode, NextOp] = It();
     if (IsZeroInsnMetadataOp(NextOp->Op)) {
+      continue;
+    }
+    if (PreservesFallbackVTMP1Op(NextOp, NextNode, DstVRegIdx, /*IsDeferred=*/true, GetVRegIdx)) {
       continue;
     }
     if (!IsUnhandledFallbackOp(NextOp->Op)) {
@@ -482,6 +567,7 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
       EmitVTMPMove(VTMP1, GetVReg(Arg), Kind);
     };
 
+    const bool IsCommutativeBinary = IROp->Op == IR::OP_F80ADD || IROp->Op == IR::OP_F80MUL;
     auto LoadBinaryVTMP12 = [&](IR::OrderedNodeWrapper Arg0, IR::OrderedNodeWrapper Arg1, FallbackVTMP1Kind Kind) {
       const bool Src1InVTMP1 = Arg0.IsImmediate() && IncomingVTMP1.Kind == Kind && IncomingVTMP1.Reg == IR::PhysicalRegister(Arg0);
       const bool Src2InVTMP1 = Arg1.IsImmediate() && IncomingVTMP1.Kind == Kind && IncomingVTMP1.Reg == IR::PhysicalRegister(Arg1);
@@ -489,6 +575,9 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
         EmitVTMPMove(VTMP2, VTMP1, Kind);
       } else if (Src1InVTMP1) {
         EmitVTMPMove(VTMP2, GetVReg(Arg1), Kind);
+      } else if (Src2InVTMP1 && IsCommutativeBinary) {
+        // Commutative F80ADD/F80MUL: keep Arg1 in VTMP1 and load Arg0 straight into VTMP2.
+        EmitVTMPMove(VTMP2, GetVReg(Arg0), Kind);
       } else if (Src2InVTMP1 && IncomingVTMP1.Deferred) {
         EmitVTMPMove(VTMP2, VTMP1, Kind);
         EmitVTMPMove(VTMP1, GetVReg(Arg0), Kind);
@@ -1952,28 +2041,22 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     const uint32_t BlockCount = IR->GetHeader()->BlockCount;
-    if (BlockCount == 1) {
-      BlockOrder.assign(1, 0);
-      IsBackEdgeTarget.assign(1, 0);
-    } else {
-      BlockOrder.assign(BlockCount, ~0U);
-      IsBackEdgeTarget.assign(BlockCount, 0);
-
-      uint32_t Order = 0;
-      for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
-        BlockOrder[LayoutEntry.BlockOp->ID] = Order++;
-      }
-
+    IsBackEdgeTarget.assign(BlockCount, 0);
+    // ComputeBlockLayoutOrder guarantees all edges in a fully reachable DAG go strictly forward
+    // in LayoutPos (Invariant 5), so skip the CFG terminator walk whenever no loops or unreachable
+    // blocks exist. Otherwise reuse BlockLayout.LayoutPos directly without copying BlockOrder.
+    const bool IsPureReachableDAG = BlockCount == 1 || (BlockLayout.UniqueHeaders.empty() && BlockLayout.PostOrder.size() == BlockCount);
+    if (!IsPureReachableDAG) {
       auto MarkIfBackEdge = [&](IR::OrderedNodeWrapper DstWrapper, uint32_t SrcOrder) {
         auto DstBlock = IR->GetOp<FEXCore::IR::IROp_CodeBlock>(DstWrapper);
-        if (BlockOrder[DstBlock->ID] <= SrcOrder) {
+        if (BlockLayout.LayoutPos[DstBlock->ID] <= SrcOrder) {
           IsBackEdgeTarget[DstBlock->ID] = 1;
         }
       };
 
       for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
         auto BlockIROp = LayoutEntry.BlockOp;
-        const uint32_t SrcOrder = BlockOrder[BlockIROp->ID];
+        const uint32_t SrcOrder = BlockLayout.LayoutPos[BlockIROp->ID];
         if (BlockIROp->Last == BlockIROp->Begin) {
           continue;
         }
@@ -2159,7 +2242,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
 
   for (const auto& LayoutEntry : BlockLayout.OrderedBlocks) {
-    const auto BlockNode = LayoutEntry.Node;
     auto* BlockIROp = LayoutEntry.BlockOp;
     CurrentEmittedBlockID = BlockIROp->ID;
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
@@ -2280,9 +2362,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       if (IROp->Op != FEXCore::IR::IROps::OP_VTBL2) {
         VTBL2TableCached = false;
       }
-      if (!IsZeroInsnMetadataOp(IROp->Op) && !IsUnhandledFallbackOp(IROp->Op)) {
-        LOGMAN_THROW_A_FMT(!FallbackVTMP1.Deferred, "Deferred FallbackVTMP1 was not consumed");
-        FallbackVTMP1 = {};
+      if (FallbackVTMP1.Kind != FallbackVTMP1Kind::None && !IsZeroInsnMetadataOp(IROp->Op) && !IsUnhandledFallbackOp(IROp->Op)) {
+        const auto TargetVRegIdx = GetVReg(FallbackVTMP1.Reg).Idx();
+        if (!PreservesFallbackVTMP1Op(IROp, CodeNode, TargetVRegIdx, FallbackVTMP1.Deferred,
+                                      [this](IR::PhysicalRegister Reg) { return GetVReg(Reg).Idx(); })) {
+          LOGMAN_THROW_A_FMT(!FallbackVTMP1.Deferred, "Deferred FallbackVTMP1 was not consumed");
+          FallbackVTMP1 = {};
+        }
       }
       switch (IROp->Op) {
 #define REGISTER_OP(op, x) \

@@ -17,11 +17,13 @@ namespace FEXCore::CPU {
 
 namespace {
 
-  // Scans the entire post-RA multiblock IR unit for unpinned dynamic FPRs that are never
-  // referenced anywhere in the unit. Those scratch registers carry no architectural or
-  // live SSA state and can be freely used inside self-contained vector scan stubs.
-  size_t FindFreeDynamicFPRs(const IR::IRListView* IR, std::span<const ARMEmitter::VRegister> GeneralFPRegisters,
-                             size_t NumStaticFPRegisters, ARMEmitter::VRegister* Out, size_t Wanted) {
+  // Discovers unpinned dynamic FPRs that are dead at Node so self-contained vector scan stubs
+  // can use them without spilling. A dynamic FPR is unusable only if it is reserved for pinned
+  // vector state, read before redefined after Node in Node's block, or (in multiblock units) has
+  // an upward-exposed use in any block (which soundly protects cross-block/LICM-hoisted FPRs).
+  size_t FindFreeDynamicFPRs(const IR::IRListView* IR, IR::Ref Node, bool HasMultipleBlocks, uint64_t CurrentPinnedSlots,
+                             std::span<const ARMEmitter::VRegister> GeneralFPRegisters, size_t NumStaticFPRegisters,
+                             ARMEmitter::VRegister* Out, size_t Wanted) {
     if (!IR->PostRA() || GeneralFPRegisters.empty() || Wanted == 0) {
       return 0;
     }
@@ -29,62 +31,188 @@ namespace {
     const size_t NumDyn = GeneralFPRegisters.size();
     LOGMAN_THROW_A_FMT(NumDyn <= 32, "Too many dynamic FPRs");
 
-    uint32_t UsedMask = 0;
-    uint32_t MaxPinned = 0;
-
-    auto MarkPhysReg = [&](IR::PhysicalRegister Phys) {
-      const auto Class = Phys.AsRegClass();
-      if (Class == IR::RegClass::FPR) {
-        if (Phys.Reg < NumDyn) {
-          UsedMask |= (1U << Phys.Reg);
-        }
-      } else if (Class == IR::RegClass::FPRFixed && Phys.Reg >= NumStaticFPRegisters) {
-        const size_t Pin = Phys.Reg - NumStaticFPRegisters;
-        if (Pin < NumDyn) {
-          UsedMask |= (1U << (NumDyn - 1 - Pin));
-        }
-      }
-    };
-
-    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
-      const auto* BlockOp = BlockHeader->C<IR::IROp_CodeBlock>();
-      MaxPinned = std::max<uint32_t>(MaxPinned, BlockOp->NumPinnedFPRs);
-      const uint64_t PinnedSlots = BlockOp->PinnedFPRSlots;
+    auto CountPinnedSlots = [](uint64_t PinnedSlots) -> uint32_t {
       uint32_t SlotCount = 0;
       while (SlotCount < IR::MaxPinnedFPRs && ((PinnedSlots >> (SlotCount * 8)) & 0xFFU) != 0) {
         ++SlotCount;
       }
-      MaxPinned = std::max<uint32_t>(MaxPinned, SlotCount);
+      return SlotCount;
+    };
 
-      for (auto [OpNode, OpHeader] : IR->GetCode(BlockNode)) {
-        if (OpHeader->Op == IR::OP_GUESTOPCODE || OpHeader->Op == IR::OP_INLINECONSTANT || OpHeader->Op == IR::OP_INLINEENTRYPOINTOFFSET) {
-          continue;
-        }
-        if (IR::GetHasDest(OpHeader->Op)) {
-          MarkPhysReg(IR::PhysicalRegister(OpNode));
-        }
-        const int NumArgs = IR::GetRAArgs(OpHeader->Op);
-        for (int s = 0; s < NumArgs; ++s) {
-          const auto Arg = OpHeader->Args[s];
-          if (Arg.IsImmediate()) {
-            MarkPhysReg(IR::PhysicalRegister(Arg));
-          }
-        }
-        if (OpHeader->Op == IR::OP_LOADREGISTER) {
-          const auto* LoadOp = OpHeader->C<IR::IROp_LoadRegister>();
-          if (LoadOp->Class == IR::RegClass::FPR) {
-            MarkPhysReg(IR::PhysicalRegister(IR::RegClass::FPRFixed, LoadOp->Reg));
-          }
-        } else if (OpHeader->Op == IR::OP_STOREREGISTER) {
-          MarkPhysReg(IR::PhysicalRegister(OpNode));
-        }
-      }
+    uint32_t MaxPinned = CountPinnedSlots(CurrentPinnedSlots);
+    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+      const auto* BlockOp = BlockHeader->C<IR::IROp_CodeBlock>();
+      MaxPinned = std::max<uint32_t>(MaxPinned, BlockOp->NumPinnedFPRs);
+      MaxPinned = std::max<uint32_t>(MaxPinned, CountPinnedSlots(BlockOp->PinnedFPRSlots));
     }
 
     const size_t UnpinnedLimit = MaxPinned < NumDyn ? (NumDyn - MaxPinned) : 0;
+    if (UnpinnedLimit == 0) {
+      return 0;
+    }
+
+    auto PhysToDynBit = [&](IR::PhysicalRegister Phys) -> uint32_t {
+      const auto Class = Phys.AsRegClass();
+      if (Class == IR::RegClass::FPR) {
+        if (Phys.Reg < NumDyn) {
+          return 1U << Phys.Reg;
+        }
+      } else if (Class == IR::RegClass::FPRFixed && Phys.Reg >= NumStaticFPRegisters) {
+        const size_t Pin = Phys.Reg - NumStaticFPRegisters;
+        if (Pin < NumDyn) {
+          return 1U << (NumDyn - 1 - Pin);
+        }
+      }
+      return 0;
+    };
+
+    uint32_t LiveMask = 0;
+    auto ScanRange = [&](IR::OrderedNodeWrapper CurWrap) {
+      uint32_t DefinedMask = 0;
+      auto MarkUsePhys = [&](IR::PhysicalRegister Phys) {
+        const uint32_t Bit = PhysToDynBit(Phys);
+        if (Bit != 0 && (DefinedMask & Bit) == 0) {
+          LiveMask |= Bit;
+        }
+      };
+      auto MarkUseArg = [&](IR::OrderedNodeWrapper Arg) {
+        if (Arg.IsImmediate()) {
+          MarkUsePhys(IR::PhysicalRegister(Arg));
+        }
+      };
+      auto MarkDefPhys = [&](IR::PhysicalRegister Phys) {
+        DefinedMask |= PhysToDynBit(Phys);
+      };
+      auto MarkDefArg = [&](IR::OrderedNodeWrapper Arg) {
+        if (Arg.IsImmediate()) {
+          MarkDefPhys(IR::PhysicalRegister(Arg));
+        }
+      };
+
+      for (; !CurWrap.IsInvalid();) {
+        IR::Ref CurNode = IR->GetNode(CurWrap);
+        CurWrap = CurNode->Header.Next;
+        const auto* CurOp = IR->GetOp<IR::IROp_Header>(CurNode);
+        const auto OpCode = CurOp->Op;
+        if (OpCode == IR::OP_ENDBLOCK) {
+          break;
+        }
+        if (OpCode == IR::OP_GUESTOPCODE || OpCode == IR::OP_INLINECONSTANT || OpCode == IR::OP_INLINEENTRYPOINTOFFSET ||
+            OpCode == IR::OP_INVALIDATEFLAGS) {
+          continue;
+        }
+
+        switch (OpCode) {
+        case IR::OP_LOADREGISTER: {
+          const auto* LoadOp = CurOp->C<IR::IROp_LoadRegister>();
+          if (LoadOp->Class == IR::RegClass::FPR) {
+            MarkUsePhys(IR::PhysicalRegister(IR::RegClass::FPRFixed, LoadOp->Reg));
+          }
+          MarkDefPhys(IR::PhysicalRegister(CurNode));
+          continue;
+        }
+        case IR::OP_STOREREGISTER: {
+          MarkUseArg(CurOp->Args[0]);
+          MarkDefPhys(IR::PhysicalRegister(CurNode));
+          continue;
+        }
+        case IR::OP_LOADCONTEXTPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_LoadContextPair>();
+          MarkDefArg(Op->OutValue1);
+          MarkDefArg(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_FILLREGISTERPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_FillRegisterPair>();
+          MarkDefArg(Op->OutValue1);
+          MarkDefArg(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_LOADMEMPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_LoadMemPair>();
+          MarkUseArg(Op->Addr);
+          MarkDefArg(Op->OutValue1);
+          MarkDefArg(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_VLOADVECTORMASKEDPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_VLoadVectorMaskedPair>();
+          MarkUseArg(Op->Mask1);
+          MarkUseArg(Op->Mask2);
+          MarkUseArg(Op->Addr);
+          MarkDefArg(Op->OutValue1);
+          MarkDefArg(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_VLOADVECTORGATHERMASKEDPAIR: {
+          const auto* Op = CurOp->C<IR::IROp_VLoadVectorGatherMaskedPair>();
+          MarkUseArg(Op->Incoming1);
+          MarkUseArg(Op->Incoming2);
+          MarkUseArg(Op->Mask1);
+          MarkUseArg(Op->Mask2);
+          MarkUseArg(Op->AddrBase);
+          MarkUseArg(Op->VectorIndexLow);
+          MarkUseArg(Op->VectorIndexHigh);
+          MarkDefArg(Op->OutValue1);
+          MarkDefArg(Op->OutValue2);
+          continue;
+        }
+        case IR::OP_VSTRINGEQUALANY: {
+          const auto* Op = CurOp->C<IR::IROp_VStringEqualAny>();
+          MarkUseArg(Op->Src1);
+          MarkUseArg(Op->Src2);
+          MarkUseArg(Op->Inv1);
+          MarkDefArg(Op->OutMatches);
+          MarkDefArg(Op->OutTemp);
+          continue;
+        }
+        case IR::OP_VSTRINGRANGES: {
+          const auto* Op = CurOp->C<IR::IROp_VStringRanges>();
+          MarkUseArg(Op->Src1);
+          MarkUseArg(Op->Src2);
+          MarkUseArg(Op->Inv1);
+          MarkDefArg(Op->OutMatches);
+          MarkDefArg(Op->OutTemp);
+          continue;
+        }
+        case IR::OP_F64SINCOS: {
+          const auto* Op = CurOp->C<IR::IROp_F64SINCOS>();
+          MarkUseArg(Op->Src);
+          MarkDefArg(Op->OutSin);
+          MarkDefArg(Op->OutCos);
+          continue;
+        }
+        case IR::OP_F80SINCOS: {
+          const auto* Op = CurOp->C<IR::IROp_F80SINCOS>();
+          MarkUseArg(Op->X80Src);
+          MarkDefArg(Op->OutSin);
+          MarkDefArg(Op->OutCos);
+          continue;
+        }
+        default: break;
+        }
+
+        const int NumArgs = IR::GetRAArgs(OpCode);
+        for (int s = 0; s < NumArgs; ++s) {
+          MarkUseArg(CurOp->Args[s]);
+        }
+        if (IR::GetHasDest(OpCode)) {
+          MarkDefPhys(IR::PhysicalRegister(CurNode));
+        }
+      }
+    };
+
+    ScanRange(Node->Header.Next);
+    if (HasMultipleBlocks) {
+      for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+        const auto* BlockOp = BlockHeader->C<IR::IROp_CodeBlock>();
+        ScanRange(BlockOp->Begin);
+      }
+    }
+
     size_t Found = 0;
     for (size_t i = 0; i < UnpinnedLimit && Found < Wanted; ++i) {
-      if ((UsedMask & (1U << i)) == 0) {
+      if ((LiveMask & (1U << i)) == 0) {
         const auto VReg = GeneralFPRegisters[i];
         LOGMAN_THROW_A_FMT(VReg != VTMP1 && VReg != VTMP2, "Dynamic FPR aliases vector temporaries");
         Out[Found++] = VReg;
@@ -286,11 +414,14 @@ DEF_OP(RepScas) {
     tbnz_OrRestart(DirectionReg, 63, &PendingOpStubs[BwdStubIdx].ColdLabel);
   }
 
-  // Unsigned Length >= Lanes check (safe for all uint64_t including UINT64_MAX) without clobbering NZCV.
-  lsr(ARMEmitter::Size::i64Bit, TMP1, Length, Log2Lanes);
+  // Unsigned Length >= VectorEntryThreshold check (safe for all uint64_t including UINT64_MAX)
+  // without clobbering NZCV. Byte and word scans enter the vector stub at >= 8 bytes so 8..15B
+  // buffers take the 8-byte fast path instead of an 8..15-iteration scalar loop.
+  const uint32_t DispatchShift = ElemBytes <= 2 ? (Log2Lanes - 1) : Log2Lanes;
+  lsr(ARMEmitter::Size::i64Bit, TMP1, Length, DispatchShift);
   cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &PendingOpStubs[VecStubIdx].ColdLabel);
 
-  // Short-buffer inline forward scalar path (1 <= Length < Lanes).
+  // Short-buffer inline forward scalar path.
   EmitScasScalarLoop(*this, ElemBytes, REPE, static_cast<int32_t>(ElemBytes), Value, Addr, Length, LastMem);
 
   (void)Bind(&PendingOpStubs[VecStubIdx].ResumeLabel);
@@ -325,12 +456,14 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   const auto Length = GetReg(Op->InoutLength);
   const auto LastMem = GetReg(Op->OutLastMem);
 
-  // Discover unused dynamic FPRs across the multiblock IR unit to unlock a 64B/iter
-  // unrolled vector loop (zero reloads and zero FoundRace on match) for all scan modes.
+  // Discover dead unpinned dynamic FPRs to unlock a 64B/iter unrolled vector loop
+  // (zero reloads and zero FoundRace on match) for all scan modes.
   std::array<ARMEmitter::VRegister, 5> FreeFPRs {VTMP1, VTMP1, VTMP1, VTMP1, VTMP1};
   const size_t NeededFor64B = ZeroVal ? 4 : 5;
-  const bool Use64B = FindFreeDynamicFPRs(IR, GeneralFPRegisters, StaticFPRegisters.size(), FreeFPRs.data(), NeededFor64B) == NeededFor64B;
+  const bool Use64B = FindFreeDynamicFPRs(IR, Node, HasMultipleBlocks, CurrentPinnedSlots, GeneralFPRegisters, StaticFPRegisters.size(),
+                                          FreeFPRs.data(), NeededFor64B) == NeededFor64B;
   const bool PairBytes = Use64B && REPE && ElemBytes > 1;
+  const bool SupportTry8 = ElemBytes <= 2;
   const auto VA = Use64B ? FreeFPRs[0] : VTMP1;
   const auto VB = Use64B ? FreeFPRs[1] : VTMP2;
   const auto VR0 = Use64B ? FreeFPRs[2] : VTMP1;
@@ -351,15 +484,25 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   ARMEmitter::ForwardLabel PageChunksDone {};
   ARMEmitter::ForwardLabel VecLoopReady {};
   ARMEmitter::ForwardLabel PageBridgeScalar {};
+  ARMEmitter::ForwardLabel Try8 {};
   ARMEmitter::ForwardLabel TailScalar {};
-  ARMEmitter::ForwardLabel VecExhausted {};
+  ARMEmitter::BiDirectionalLabel VecExhausted {};
   ARMEmitter::ForwardLabel Found64 {};
   ARMEmitter::ForwardLabel FoundChunk2 {};
   ARMEmitter::ForwardLabel Found32 {};
   ARMEmitter::ForwardLabel FoundRace {};
   ARMEmitter::ForwardLabel Found {};
   ARMEmitter::ForwardLabel FoundMaskReady {};
+  ARMEmitter::BiDirectionalLabel FoundCtz {};
+  ARMEmitter::BackwardLabel Found8 {};
   ARMEmitter::ForwardLabel Done {};
+
+  if (SupportTry8) {
+    // Entry TMP1 == Length >> (Log2Lanes - 1) >= 1; shift once more for 16B chunks.
+    // When 0, 8..15 bytes remain -> jump straight to the 8-byte fast path.
+    lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Try8);
+  }
 
   (void)Bind(&OuterLoop);
   // Entry invariant: TMP1 == (Length >> Log2Lanes) in [1 .. 2^63 - 1], NZCV untouched before chunk 0 load.
@@ -549,6 +692,9 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   (void)cbz(ARMEmitter::Size::i64Bit, Length, &VecExhausted);
   lsr(ARMEmitter::Size::i64Bit, TMP1, Length, Log2Lanes);
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &OuterLoop);
+  if (SupportTry8) {
+    (void)tbnz(Length, Log2Lanes - 1, &Try8);
+  }
   (void)b(&TailScalar);
 
   (void)Bind(&VecExhausted);
@@ -604,13 +750,21 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   // Commit the chunks before this mask. CTZ counts four bits per byte, or four per halfword when PairBytes is set.
   sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3);
   sub(ARMEmitter::Size::i64Bit, Length, Length, TMP4, ARMEmitter::ShiftType::LSL, Log2Lanes);
+  if (SupportTry8) {
+    movz(ARMEmitter::Size::i64Bit, TMP2, (PairBytes ? 1 : 2) + Log2Size);
+    (void)Bind(&FoundCtz);
+  }
   if (CTX->HostFeatures.SupportsCSSC) {
     ctz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   } else {
     rbit(ARMEmitter::Size::i64Bit, TMP1, TMP1);
     clz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   }
-  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, (PairBytes ? 1 : 2) + Log2Size);
+  if (SupportTry8) {
+    lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+  } else {
+    lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, (PairBytes ? 1 : 2) + Log2Size);
+  }
   if (!REPE) {
     // REPNZ matched Value: commit exact matched value and advance by (lane + 1) in one step.
     add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
@@ -643,6 +797,12 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   }
   (void)b(&Done);
 
+  if (SupportTry8) {
+    (void)Bind(&Found8);
+    movz(ARMEmitter::Size::i64Bit, TMP2, 3 + Log2Size);
+    (void)b(&FoundCtz);
+  }
+
   (void)Bind(&PageBridgeScalar);
   // SafeBytes (TMP2) is in [1 .. 15] and Length >= Lanes.
   // Run BridgeCount = ceil(SafeBytes / ElemBytes) in [1 .. Lanes] scalar iterations to safely cross the page boundary.
@@ -669,7 +829,39 @@ void Arm64JITCore::EmitRepScasVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   lsr(ARMEmitter::Size::i64Bit, TMP1, Length, Log2Lanes);
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &OuterLoop);
 
-  // Remaining tail (1 <= Length < Lanes).
+  if (SupportTry8) {
+    (void)tbz(Length, Log2Lanes - 1, &TailScalar);
+    (void)Bind(&Try8);
+    // 8-byte fast path for 8..15B buffers and post-vector-loop tails.
+    // [Addr, #0..7] stays inside the current 4 KiB page iff ((Addr & 0xFFF) + 7) < 4096 (bit 12 == 0).
+    and_(ARMEmitter::Size::i64Bit, TMP2, Addr, 0xFFF);
+    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 7);
+    (void)tbnz(TMP2, 12, &TailScalar);
+    if (REPE && ZeroVal) {
+      // Pure 64-bit GPR load+branch: zero FPR->GPR fmov latency.
+      ldr(TMP1, Addr, 0);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found8);
+    } else {
+      ldr(VTMP2.D(), Addr, 0);
+      if (!REPE) {
+        if (ZeroVal) {
+          cmeq(SubRegSize, VTMP2.D(), VTMP2.D());
+        } else {
+          cmeq(SubRegSize, VTMP2.D(), VTMP2.D(), VNeedle.D());
+        }
+      } else {
+        // REPE && !ZeroVal: bytewise XOR is non-zero in the first differing element.
+        eor(VTMP2.D(), VTMP2.D(), VNeedle.D());
+      }
+      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found8);
+    }
+    add(ARMEmitter::Size::i64Bit, Addr, Addr, 8);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, 8 >> Log2Size);
+    (void)cbz(ARMEmitter::Size::i64Bit, Length, &VecExhausted);
+  }
+
+  // Remaining tail (1 <= Length < 8 bytes for byte/word, or 1 <= Length < Lanes for dword/qword).
   (void)Bind(&TailScalar);
   EmitScasScalarLoop(*this, ElemBytes, REPE, static_cast<int32_t>(ElemBytes), Value, Addr, Length, LastMem);
 
@@ -719,11 +911,14 @@ DEF_OP(RepCmps) {
     tbnz_OrRestart(DirectionReg, 63, &PendingOpStubs[BwdStubIdx].ColdLabel);
   }
 
-  // Unsigned Length >= Lanes check (safe for all uint64_t including UINT64_MAX) without clobbering NZCV.
-  lsr(ARMEmitter::Size::i64Bit, TMP1, Length, Log2Lanes);
+  // Unsigned Length >= VectorEntryThreshold check (safe for all uint64_t including UINT64_MAX)
+  // without clobbering NZCV. Byte and word compares enter the vector stub at >= 8 bytes so 8..15B
+  // buffers take the 8-byte fast path instead of an 8..15-iteration scalar loop.
+  const uint32_t DispatchShift = ElemBytes <= 2 ? (Log2Lanes - 1) : Log2Lanes;
+  lsr(ARMEmitter::Size::i64Bit, TMP1, Length, DispatchShift);
   cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &PendingOpStubs[VecStubIdx].ColdLabel);
 
-  // Short-buffer inline forward scalar path (1 <= Length < Lanes).
+  // Short-buffer inline forward scalar path.
   EmitCmpsScalarLoop(*this, ElemBytes, REPE, false, DstAddr, SrcAddr, Length, LastSrc, LastDst);
 
   (void)Bind(&PendingOpStubs[VecStubIdx].ResumeLabel);
@@ -755,11 +950,13 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   const auto LastSrc = GetReg(Op->OutLastSrc);
   const auto LastDst = GetReg(Op->OutLastDst);
 
-  // Discover 4 unused dynamic FPRs across the multiblock IR unit to unlock a 64B/iter
-  // unrolled comparison loop (4x ldp + 4x eor/cmeq, zero reloads on match).
+  // Discover 4 dead unpinned dynamic FPRs to unlock a 64B/iter unrolled comparison loop
+  // (4x ldp + 4x eor/cmeq, zero reloads on match).
   std::array<ARMEmitter::VRegister, 4> FreeFPRs {VTMP1, VTMP1, VTMP1, VTMP1};
-  const bool Use64B = FindFreeDynamicFPRs(IR, GeneralFPRegisters, StaticFPRegisters.size(), FreeFPRs.data(), 4) == 4;
+  const bool Use64B =
+    FindFreeDynamicFPRs(IR, Node, HasMultipleBlocks, CurrentPinnedSlots, GeneralFPRegisters, StaticFPRegisters.size(), FreeFPRs.data(), 4) == 4;
   const bool PairBytes = Use64B && REPE && ElemBytes > 1;
+  const bool SupportTry8 = ElemBytes <= 2;
   const auto VA = Use64B ? FreeFPRs[0] : VTMP1;
   const auto VB = Use64B ? FreeFPRs[1] : VTMP2;
   const auto VR0 = Use64B ? FreeFPRs[2] : VTMP1;
@@ -773,12 +970,22 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   ARMEmitter::ForwardLabel MaxOffsetReady {};
   ARMEmitter::ForwardLabel VecLoopReady {};
   ARMEmitter::ForwardLabel PageBridgeScalar {};
+  ARMEmitter::ForwardLabel Try8 {};
   ARMEmitter::ForwardLabel TailScalar {};
-  ARMEmitter::ForwardLabel VecExhausted {};
+  ARMEmitter::BiDirectionalLabel VecExhausted {};
   ARMEmitter::ForwardLabel Found64 {};
   ARMEmitter::ForwardLabel FoundChunk2 {};
   ARMEmitter::ForwardLabel Found {};
+  ARMEmitter::BiDirectionalLabel FoundCtz {};
+  ARMEmitter::BackwardLabel Found8 {};
   ARMEmitter::ForwardLabel Done {};
+
+  if (SupportTry8) {
+    // Entry TMP1 == Length >> (Log2Lanes - 1) >= 1; shift once more for 16B chunks.
+    // When 0, 8..15 bytes remain -> jump straight to the 8-byte fast path.
+    lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Try8);
+  }
 
   (void)Bind(&OuterLoop);
   // Entry invariant: TMP1 == (Length >> Log2Lanes) in [1 .. 2^63 - 1], NZCV untouched before chunk 0 loads.
@@ -907,6 +1114,9 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   (void)cbz(ARMEmitter::Size::i64Bit, Length, &VecExhausted);
   lsr(ARMEmitter::Size::i64Bit, TMP1, Length, Log2Lanes);
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &OuterLoop);
+  if (SupportTry8) {
+    (void)tbnz(Length, Log2Lanes - 1, &Try8);
+  }
   (void)b(&TailScalar);
 
   (void)Bind(&VecExhausted);
@@ -930,13 +1140,21 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
     fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
     mvn(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   }
+  if (SupportTry8) {
+    movz(ARMEmitter::Size::i64Bit, TMP2, (PairBytes ? 1 : 2) + Log2Size);
+    (void)Bind(&FoundCtz);
+  }
   if (CTX->HostFeatures.SupportsCSSC) {
     ctz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   } else {
     rbit(ARMEmitter::Size::i64Bit, TMP1, TMP1);
     clz(ARMEmitter::Size::i64Bit, TMP1, TMP1);
   }
-  lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, (PairBytes ? 1 : 2) + Log2Size);
+  if (SupportTry8) {
+    lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+  } else {
+    lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, (PairBytes ? 1 : 2) + Log2Size);
+  }
   EmitLoadElemIndexed(*this, ElemBytes, LastDst, DstAddr, TMP1);
   EmitLoadElemIndexed(*this, ElemBytes, LastSrc, SrcAddr, TMP1);
   add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 1);
@@ -949,6 +1167,12 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   }
   sub(ARMEmitter::Size::i64Bit, Length, Length, TMP1);
   (void)b(&Done);
+
+  if (SupportTry8) {
+    (void)Bind(&Found8);
+    movz(ARMEmitter::Size::i64Bit, TMP2, 3 + Log2Size);
+    (void)b(&FoundCtz);
+  }
 
   (void)Bind(&PageBridgeScalar);
   // SafeBytes (TMP2) is in [1 .. 15] and Length >= Lanes.
@@ -976,7 +1200,37 @@ void Arm64JITCore::EmitRepCmpsVectorStub(const IR::IROp_Header* IROp, IR::Ref No
   lsr(ARMEmitter::Size::i64Bit, TMP1, Length, Log2Lanes);
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &OuterLoop);
 
-  // Remaining tail (1 <= Length < Lanes).
+  if (SupportTry8) {
+    (void)tbz(Length, Log2Lanes - 1, &TailScalar);
+    (void)Bind(&Try8);
+    // 8-byte fast path for 8..15B buffers and post-vector-loop tails.
+    // Both 8-byte loads stay within their current 4 KiB pages iff ((Addr & 0xFFF) + 7) < 4096.
+    and_(ARMEmitter::Size::i64Bit, TMP2, DstAddr, 0xFFF);
+    and_(ARMEmitter::Size::i64Bit, TMP3, SrcAddr, 0xFFF);
+    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 7);
+    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, 7);
+    orr(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3);
+    (void)tbnz(TMP2, 12, &TailScalar);
+    if (REPE) {
+      // Pure 64-bit GPR compare: zero FPR->GPR fmov latency, fault-atomic before pointer updates.
+      ldr(TMP1, DstAddr, 0);
+      ldr(TMP2, SrcAddr, 0);
+      eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found8);
+    } else {
+      ldr(VTMP1.D(), DstAddr, 0);
+      ldr(VTMP2.D(), SrcAddr, 0);
+      cmeq(SubRegSize, VTMP2.D(), VTMP1.D(), VTMP2.D());
+      fmov(ARMEmitter::Size::i64Bit, TMP1.R(), VTMP2.D());
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Found8);
+    }
+    add(ARMEmitter::Size::i64Bit, DstAddr, DstAddr, 8);
+    add(ARMEmitter::Size::i64Bit, SrcAddr, SrcAddr, 8);
+    sub(ARMEmitter::Size::i64Bit, Length, Length, 8 >> Log2Size);
+    (void)cbz(ARMEmitter::Size::i64Bit, Length, &VecExhausted);
+  }
+
+  // Remaining tail (1 <= Length < 8 bytes for byte/word, or 1 <= Length < Lanes for dword/qword).
   (void)Bind(&TailScalar);
   EmitCmpsScalarLoop(*this, ElemBytes, REPE, false, DstAddr, SrcAddr, Length, LastSrc, LastDst);
 

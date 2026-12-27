@@ -14,16 +14,9 @@
   },
   "Instructions": {
     "xgetbv": {
-      "ExpectedInstructionCount": 53,
+      "ExpectedInstructionCount": 39,
       "Comment": "0xF 0x01 /2 RM-0",
       "ExpectedArm64ASM": [
-        "sub sp, sp, #0xf0 (240)",
-        "mov x3, sp",
-        "st1 {v2.2d, v3.2d}, [x3], #32",
-        "st1 {v4.2d, v5.2d, v6.2d, v7.2d}, [x3], #64",
-        "st1 {v8.2d, v9.2d, v10.2d, v11.2d}, [x3], #64",
-        "st1 {v12.2d, v13.2d, v14.2d, v15.2d}, [x3], #64",
-        "stp x18, x30, [x3], #16",
         "mrs x3, nzcv",
         "str w3, [x28, #1032]",
         "stp x25, xzr, [x28, #176]",
@@ -34,8 +27,7 @@
         "stp x12, x13, [x28, #96]",
         "stp x14, x15, [x28, #112]",
         "stp x16, x17, [x28, #128]",
-        "stp x19, x29, [x28, #144]",
-        "stp w26, w27, [x28, #16]",
+        "str x29, [x28, #152]",
         "add x3, x28, #0x1c0 (448)",
         "st1 {v16.2d, v17.2d, v18.2d, v19.2d}, [x3], #64",
         "st1 {v20.2d, v21.2d, v22.2d, v23.2d}, [x3], #64",
@@ -61,13 +53,7 @@
         "ldp x12, x13, [x28, #96]",
         "ldp x14, x15, [x28, #112]",
         "ldp x16, x17, [x28, #128]",
-        "ldp x19, x29, [x28, #144]",
-        "ldp w26, w27, [x28, #16]",
-        "ldp q2, q3, [sp], #32",
-        "ld1 {v4.2d, v5.2d, v6.2d, v7.2d}, [sp], #64",
-        "ld1 {v8.2d, v9.2d, v10.2d, v11.2d}, [sp], #64",
-        "ld1 {v12.2d, v13.2d, v14.2d, v15.2d}, [sp], #64",
-        "ldp x18, x30, [sp], #16",
+        "ldr x29, [x28, #152]",
         "mov w4, w0",
         "lsr x5, x0, #32"
       ]
