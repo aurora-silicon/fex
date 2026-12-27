@@ -153,13 +153,17 @@ struct FEX_PACKED X80SoftFloat {
 
   FEXCORE_PRESERVE_ALL_ATTR static void
   FCMP(softfloat_state* state, const X80SoftFloat& lhs, const X80SoftFloat& rhs, bool* eq, bool* lt, bool* nan) {
-    *eq = extF80_eq(state, lhs, rhs);
+    // The ordered comparison already raises invalid for every NaN. Match
+    // SoftFloat's isNaNExtF80UI here, including the quiet bit and ignoring
+    // the explicit integer bit even for unsupported encodings.
     *lt = extF80_lt(state, lhs, rhs);
-
-    // Use IEEE 754 semantics: unordered if neither <, =, nor > is true
-    // This is more reliable than custom NaN detection
-    bool gt = !(*eq) && !(*lt) && extF80_le(state, rhs, lhs);
-    *nan = !(*eq) && !(*lt) && !gt;
+    const auto Unordered = [](const X80SoftFloat& Value) {
+      return Value.Top.Exponent == 0x7FFF && (Value.Significand & ~IntegerBit);
+    };
+    *nan = Unordered(lhs) || Unordered(rhs);
+    // Only signed zeros compare equal with different encodings.
+    const bool BothZero = !(lhs.Significand | rhs.Significand | lhs.Top.Exponent | rhs.Top.Exponent);
+    *eq = !*nan && (BothZero || (lhs.Top.Raw == rhs.Top.Raw && lhs.Significand == rhs.Significand));
   }
 
   FEXCORE_PRESERVE_ALL_ATTR static X80SoftFloat F2XM1(softfloat_state* state, const X80SoftFloat& lhs) {

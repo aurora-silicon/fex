@@ -99,7 +99,8 @@ ComputeSwitchJumpFallthrough(const IR::IRListView& IR, const IR::IROp_SwitchJump
   }
 
   if (EffectiveCount == 4 && Targets[0] != Op->FallbackBlock && Targets[0] == Targets[1] && Targets[2] == Targets[3]) {
-    return {IR.GetOp<IR::IROp_CodeBlock>(Targets[2])->ID, false};
+    const uint32_t TargetID = IR.GetOp<IR::IROp_CodeBlock>(Targets[2])->ID;
+    return {TargetID, false};
   }
 
   auto EvalDirectPlan = [&](IR::OrderedNodeWrapper DefaultTarget) -> std::pair<bool, uint32_t> {
@@ -131,22 +132,38 @@ ComputeSwitchJumpFallthrough(const IR::IRListView& IR, const IR::IROp_SwitchJump
   auto [BestValid, BestCost] = EvalDirectPlan(Op->FallbackBlock);
   IR::OrderedNodeWrapper BestDefault = Op->FallbackBlock;
 
-  IR::OrderedNodeWrapper BestGuestTarget {};
-  uint32_t BestGuestCount = 0;
+  // A direct plan has at most three groups besides its default. A fifth distinct
+  // guest target rules out both plans. Keep first-occurrence order for ties.
+  struct GuestTarget {
+    IR::OrderedNodeWrapper Target {};
+    uint32_t Count;
+  };
+  GuestTarget Guests[4] {};
+  uint32_t NumGuests = 0;
   for (uint32_t i = 0; i < EffectiveCount; ++i) {
     const auto Cand = Targets[i];
     if (Cand == Op->FallbackBlock) {
       continue;
     }
-    uint32_t Freq = 0;
-    for (uint32_t j = i; j < EffectiveCount; ++j) {
-      if (Targets[j] == Cand) {
-        ++Freq;
-      }
+    uint32_t j = 0;
+    while (j < NumGuests && Guests[j].Target != Cand) {
+      ++j;
     }
-    if (Freq > BestGuestCount) {
-      BestGuestCount = Freq;
-      BestGuestTarget = Cand;
+    if (j == NumGuests) {
+      if (NumGuests == std::size(Guests)) {
+        return {InvalidID, false};
+      }
+      Guests[NumGuests++].Target = Cand;
+    }
+    ++Guests[j].Count;
+  }
+
+  IR::OrderedNodeWrapper BestGuestTarget {};
+  uint32_t BestGuestCount = 0;
+  for (uint32_t i = 0; i < NumGuests; ++i) {
+    if (Guests[i].Count > BestGuestCount) {
+      BestGuestCount = Guests[i].Count;
+      BestGuestTarget = Guests[i].Target;
     }
   }
   if (BestGuestCount >= 2) {
@@ -158,7 +175,8 @@ ComputeSwitchJumpFallthrough(const IR::IRListView& IR, const IR::IROp_SwitchJump
   }
 
   if (BestValid) {
-    return {IR.GetOp<IR::IROp_CodeBlock>(BestDefault)->ID, BestDefault == Op->FallbackBlock};
+    const uint32_t TargetID = IR.GetOp<IR::IROp_CodeBlock>(BestDefault)->ID;
+    return {TargetID, BestDefault == Op->FallbackBlock};
   }
   return {InvalidID, false};
 }
@@ -168,7 +186,7 @@ struct BlockLayoutEntry {
   IR::IROp_CodeBlock* BlockOp {};
 };
 
-// Computes a hot/cold basic-block emission order for a multiblock IR unit in O(Blocks) time,
+// Computes a hot/cold basic-block emission order for a multiblock IR unit,
 // reusing persistent per-thread scratch storage so steady-state compiles avoid heap allocations.
 //
 // Invariants preserved:
@@ -495,7 +513,10 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
       const uint32_t EdgeIdx = Frame.ChildIdx++;
       const uint32_t V = GetSucc(UInfo, EdgeIdx);
       auto& VInfo = Blocks[V];
+      // Count tree and cross/forward edges for placement as DFS classifies
+      // them. Only edges back to active ancestors are excluded.
       if (VInfo.Tin == 0) {
+        ++VInfo.UnplacedPreds;
         const uint32_t VTin = NextTin++;
         VInfo.Tin = VTin;
         VInfo.Lowlink = VTin;
@@ -510,6 +531,8 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
           }
           Out.BackEdges.push_back({U, VInfo.HeaderBackEdgeHead});
           VInfo.HeaderBackEdgeHead = static_cast<uint32_t>(Out.BackEdges.size());
+        } else {
+          ++VInfo.UnplacedPreds;
         }
         if ((VInfo.Flags & BlockLayoutState::FLAG_ON_SCC_STACK) != 0) {
           if (VInfo.Tin < UInfo.Lowlink) {
@@ -637,22 +660,15 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
     }
   }
 
-  // Stage 3: Single reverse-topological pass (PostOrder) to propagate HardCold and ReachesLoop,
-  // and simultaneously accumulate non-backedge in-degrees (UnplacedPreds) for Stage 4.
+  // Stage 3: Propagate HardCold and ReachesLoop in reverse topological order.
   for (uint32_t U : Out.PostOrder) {
     auto& UInfo = Blocks[U];
-    const uint32_t NumSuccs = GetNumSuccs(UInfo);
-    for (uint32_t i = 0; i < NumSuccs; ++i) {
-      if (!IsBackEdge(UInfo, i)) {
-        ++Blocks[GetSucc(UInfo, i)].UnplacedPreds;
-      }
-    }
-
     if ((UInfo.Flags & BlockLayoutState::FLAG_IN_LOOP) != 0) {
       UInfo.Flags = static_cast<uint8_t>((UInfo.Flags | BlockLayoutState::FLAG_REACHES_LOOP) & ~BlockLayoutState::FLAG_HARD_COLD);
       continue;
     }
 
+    const uint32_t NumSuccs = GetNumSuccs(UInfo);
     if (NumSuccs > 0) {
       bool AllSuccsHardCold = true;
       bool AnySuccReachesLoop = false;
@@ -711,22 +727,34 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
     Out.OrderedBlocks.push_back({UInfo.Node, UInfo.BlockOp});
     Out.LayoutPos[U] = Pos;
 
+    uint32_t ForwardCount = 0;
+    uint32_t LastForward = BlockLayoutState::InvalidBlockID;
     const uint32_t NumSuccs = GetNumSuccs(UInfo);
     for (uint32_t i = 0; i < NumSuccs; ++i) {
       if (!IsBackEdge(UInfo, i)) {
+        // Every forward successor still has U among its unplaced predecessors.
         const uint32_t V = GetSucc(UInfo, i);
+        ++ForwardCount;
+        LastForward = V;
         if (--Blocks[V].UnplacedPreds == 0) {
           EnqueueReady(V);
         }
       }
     }
+    return ForwardCount == 1 ? LastForward : BlockLayoutState::InvalidBlockID;
   };
 
-  // Entry block is always placed first.
-  PlaceBlock(EntryID);
-
+  // A ready forward successor must have become ready during PlaceBlock(Prev):
+  // its in-degree included Prev until then. Backedges lead to already placed
+  // ancestors. Thus the new suffix of HotReady is exactly the direct candidates.
+  const bool IsDAG = Out.UniqueHeaders.empty();
+  auto Later = [Blocks](uint32_t A, uint32_t B) {
+    return Blocks[A].RawOrder > Blocks[B].RawOrder;
+  };
+  uint32_t Prev = EntryID;
   while (true) {
-    const uint32_t Prev = Out.OrderedBlocks.back().BlockOp->ID;
+    const size_t Deferred = Out.HotReady.size();
+    const uint32_t SoleForward = PlaceBlock(Prev);
     const auto& PrevInfo = Blocks[Prev];
     const uint32_t PrevNumSuccs = GetNumSuccs(PrevInfo);
     uint32_t Chosen = BlockLayoutState::InvalidBlockID;
@@ -735,36 +763,17 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
     //    0-byte forwarding jump block (or a ready normal exit when no loop-reaching hot block is
     //    waiting), place it immediately to eliminate unconditional branches and avoid stranding
     //    empty forwarding blocks before a merge target.
-    if (InLoopReadyCount == 0 && PrevNumSuccs > 0) {
-      uint32_t Candidate = BlockLayoutState::InvalidBlockID;
-      uint32_t UnplacedNonBackCount = 0;
-      for (uint32_t i = 0; i < PrevNumSuccs; ++i) {
-        if (IsBackEdge(PrevInfo, i)) {
-          continue;
+    if (InLoopReadyCount == 0 && SoleForward != BlockLayoutState::InvalidBlockID) {
+      const auto& CInfo = Blocks[SoleForward];
+      if (CInfo.PlaceState == 1 && (CInfo.Flags & BlockLayoutState::FLAG_TRIVIAL_JUMP) != 0 && CInfo.LoopDepth == 0) {
+        // The sole forward successor is the sole new ready block.
+        Out.HotReady.pop_back();
+        if ((CInfo.Flags & BlockLayoutState::FLAG_REACHES_LOOP) != 0) {
+          --HotLoopReadyCount;
         }
-        const uint32_t V = GetSucc(PrevInfo, i);
-        if (Blocks[V].PlaceState != 4) {
-          ++UnplacedNonBackCount;
-          Candidate = V;
-        }
-      }
-      if (UnplacedNonBackCount == 1 && Candidate != BlockLayoutState::InvalidBlockID) {
-        const auto& CInfo = Blocks[Candidate];
-        if (CInfo.PlaceState == 1 && (CInfo.Flags & BlockLayoutState::FLAG_TRIVIAL_JUMP) != 0 && CInfo.LoopDepth == 0) {
-          for (size_t i = 0; i < Out.HotReady.size(); ++i) {
-            if (Out.HotReady[i] == Candidate) {
-              Out.HotReady[i] = Out.HotReady.back();
-              Out.HotReady.pop_back();
-              if ((CInfo.Flags & BlockLayoutState::FLAG_REACHES_LOOP) != 0) {
-                --HotLoopReadyCount;
-              }
-              Chosen = Candidate;
-              break;
-            }
-          }
-        } else if (HotLoopReadyCount == 0 && CInfo.PlaceState == 2) {
-          Chosen = Candidate;
-        }
+        Chosen = SoleForward;
+      } else if (HotLoopReadyCount == 0 && CInfo.PlaceState == 2) {
+        Chosen = SoleForward;
       }
     }
 
@@ -772,6 +781,11 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
     if (Chosen == BlockLayoutState::InvalidBlockID && !Out.HotReady.empty()) {
       if (Out.HotReady.size() == 1) {
         Chosen = Out.HotReady[0];
+        Out.HotReady.pop_back();
+      } else if (IsDAG && Deferred == Out.HotReady.size()) {
+        // No direct candidate. In a DAG the remaining priority is just IR order.
+        std::pop_heap(Out.HotReady.begin(), Out.HotReady.end(), Later);
+        Chosen = Out.HotReady.back();
         Out.HotReady.pop_back();
       } else {
         uint32_t PreferredFallthrough = PrevNumSuccs > 0 ? PrevInfo.FallthroughSucc : BlockLayoutState::InvalidBlockID;
@@ -836,44 +850,37 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
         const uint32_t PrevWalkStamp = PrevInfo.WalkStamp;
         const uint32_t PrevScc = PrevInfo.BlockScc;
 
-        auto IsDirectSucc = [&](uint32_t Cand) -> bool {
-          if (!PrevInfo.HasSwitchSuccs) {
-            return (PrevNumSuccs > 0 && PrevInfo.Succs[0] == Cand) || (PrevNumSuccs > 1 && PrevInfo.Succs[1] == Cand);
-          }
-          for (uint32_t i = 0; i < PrevNumSuccs; ++i) {
-            if (Out.SwitchSuccs[PrevInfo.Succs[0] + i] == Cand) {
-              return true;
-            }
-          }
-          return false;
-        };
-
-        auto ScoreCandidate = [&](uint32_t Cand) -> uint64_t {
+        auto ScoreCandidate = [&](size_t Idx) -> uint64_t {
+          const uint32_t Cand = Out.HotReady[Idx];
           const auto& CInfo = Blocks[Cand];
           const uint64_t Depth = static_cast<uint64_t>(CInfo.LoopDepth) << 36;
           const uint64_t Reaches = static_cast<uint64_t>((CInfo.Flags & BlockLayoutState::FLAG_REACHES_LOOP) != 0) << 35;
           const bool SameLoop = PrevInLoop && (PrevWalkStamp != 0 ? (CInfo.WalkStamp == PrevWalkStamp) : (CInfo.BlockScc == PrevScc));
           const uint64_t SameLoopBit = static_cast<uint64_t>(SameLoop) << 34;
-          const uint64_t DirectBit = static_cast<uint64_t>(IsDirectSucc(Cand)) << 33;
+          const uint64_t DirectBit = static_cast<uint64_t>(Idx >= Deferred) << 33;
           const uint64_t FallBit = static_cast<uint64_t>(Cand == PreferredFallthrough) << 32;
           return Depth | Reaches | SameLoopBit | DirectBit | FallBit | static_cast<uint32_t>(~CInfo.RawOrder);
         };
 
-        size_t BestIdx = 0;
-        uint32_t BestID = Out.HotReady[0];
-        uint64_t BestScore = ScoreCandidate(BestID);
-        for (size_t i = 1; i < Out.HotReady.size(); ++i) {
-          const uint32_t Cand = Out.HotReady[i];
-          const uint64_t Score = ScoreCandidate(Cand);
+        // Only loop priorities can outrank a direct successor. For a DAG,
+        // leave the deferred prefix in its heap and score just the new suffix.
+        size_t BestIdx = IsDAG ? Deferred : 0;
+        uint64_t BestScore = ScoreCandidate(BestIdx);
+        for (size_t i = BestIdx + 1; i < Out.HotReady.size(); ++i) {
+          const uint64_t Score = ScoreCandidate(i);
           if (Score > BestScore) {
             BestScore = Score;
-            BestID = Cand;
             BestIdx = i;
           }
         }
-        Chosen = BestID;
+        Chosen = Out.HotReady[BestIdx];
         Out.HotReady[BestIdx] = Out.HotReady.back();
         Out.HotReady.pop_back();
+        if (IsDAG) {
+          for (size_t i = Deferred; i < Out.HotReady.size(); ++i) {
+            std::push_heap(Out.HotReady.begin(), Out.HotReady.begin() + i + 1, Later);
+          }
+        }
       }
       const auto& CInfo = Blocks[Chosen];
       if (CInfo.LoopDepth > 0) {
@@ -940,7 +947,7 @@ inline void ComputeBlockLayoutOrder(const IR::IRListView& IR, BlockLayoutState& 
       break;
     }
 
-    PlaceBlock(Chosen);
+    Prev = Chosen;
   }
 
   // Append any blocks unreachable from EntryID (e.g., secondary entrypoints or dead blocks) in original IR order.
