@@ -177,6 +177,7 @@ struct JITEnv {
     HostFeatures.SupportsRCPC = Cfg.SupportsLRCPC2;
     HostFeatures.ProcessFeatures.SupportsAVX = Cfg.SupportsAVX;
     if (Cfg.SupportsAVX) {
+      HostFeatures.SupportsSVEBitPerm = false;
       HostFeatures.ProcessFeatures.SupportsSVE128 = false;
       HostFeatures.ProcessFeatures.SupportsSVE256 = false;
     }
@@ -1322,6 +1323,119 @@ TEST_CASE("FlagsAddressingOpt - Addressing.cpp O0 vs Opt differential execution 
     FeatureConfig Cfg {true, true, false, CanRunLRCPC2, true, false, "AVX2-NonTSO"};
     RunAddrCheck(Cfg, "Avx2NextPageAnchor", kAvx2NextPageAnchor, true, true, false, true);
     RunAddrCheck(Cfg, "Avx2MidPageAnchor", kAvx2MidPageAnchor, true, true, false, true);
+  }
+}
+#endif
+
+#ifdef VIXL_DISASSEMBLER
+TEST_CASE("FlagsAddressingOpt - known CL and shared displaced SIB codegen") {
+  RequireDisassembly();
+  for (const auto& Cfg : kFlagDisasmConfigs) {
+    INFO(Cfg.Name);
+    JITEnv Env(Cfg, true);
+    // mov cl, 9; shld rax, rbx, cl
+    const auto Shift = Env.CompileBytes({0xB1, 9, 0x48, 0x0F, 0xA5, 0xD8, 0xC3});
+    CHECK(CountContaining(Shift, "extr ") == 1);
+
+    // lea r8, [rbx+rcx*4+8]; lea r9, [rbx+rcx*4-8]
+    const auto Lea = Env.CompileBytes({0x4C, 0x8D, 0x44, 0x8B, 8, 0x4C, 0x8D, 0x4C, 0x8B, 0xF8, 0xC3});
+    CHECK(CountContaining(Lea, "lsl #2") == 1);
+  }
+}
+#endif
+
+#if defined(ARCHITECTURE_arm64) || defined(VIXL_SIMULATOR)
+TEST_CASE("FlagsAddressingOpt - constant CL preserves shift flags and partial writes") {
+  for (const auto& Cfg : GetExecutableFlagConfigs()) {
+    INFO(Cfg.Name);
+    JITEnv Env(Cfg, false);
+    GuestInputs In {};
+    In.GPRs[FEXCore::X86State::REG_RAX] = 0x8000'0001'C000'0003ULL;
+    In.GPRs[FEXCore::X86State::REG_RBX] = 0xA55A'F00D'7654'3210ULL;
+    In.GPRs[FEXCore::X86State::REG_RCX] = 0xDEAD'BEEF'CAFE'BABEULL;
+
+    for (uint8_t Count : {0, 1, 9, 31, 32, 63, 64, 255}) {
+      INFO("count=" << unsigned(Count));
+      auto Dynamic = In;
+      Dynamic.GPRs[FEXCore::X86State::REG_RCX] = (Dynamic.GPRs[FEXCore::X86State::REG_RCX] & ~0xFFULL) | Count;
+      for (uint8_t ModRM : {0xE0, 0xE8, 0xF8, 0xC0, 0xC8}) {
+        INFO("modrm=" << unsigned(ModRM));
+        // cmp eax, eax; mov cl, count; shl/shr/sar/rol/ror eax, cl
+        Env.LoadCode({0x39, 0xC0, 0xB1, Count, 0xD3, ModRM, 0xC3});
+        const auto Shift = Env.RunLoaded(In);
+        // Supply the same CL at entry instead, so the shift has a runtime count.
+        Env.LoadCode({0x39, 0xC0, 0xD3, ModRM, 0xC3});
+        const auto Reference = Env.RunLoaded(Dynamic);
+        const bool Rotate = ModRM == 0xC0 || ModRM == 0xC8;
+        const unsigned N = Count & 31;
+        const uint64_t Defined = (N == 0 || Rotate ? FLAG_ALL6 : FLAG_NO_AF) & (N > 1 ? ~FLAG_OF : ~0ULL);
+        CheckSnapshotsEqual(Shift, Reference, Defined);
+      }
+      for (uint8_t Opcode : {0xA5, 0xAD}) {
+        // cmp eax, 1; mov cl, count; shld/shrd rax, rbx, cl
+        Env.LoadCode({0x83, 0xF8, 1, 0xB1, Count, 0x48, 0x0F, Opcode, 0xD8, 0xC3});
+        const auto Shift = Env.RunLoaded(In);
+        Env.LoadCode({0x83, 0xF8, 1, 0x48, 0x0F, Opcode, 0xD8, 0xC3});
+        const unsigned N = Count & 63;
+        const uint64_t Defined = (N == 0 ? FLAG_ALL6 : FLAG_NO_AF) & (N > 1 ? ~FLAG_OF : ~0ULL);
+        CheckSnapshotsEqual(Shift, Env.RunLoaded(Dynamic), Defined);
+      }
+    }
+  }
+}
+
+TEST_CASE("FlagsAddressingOpt - displaced SIB wrap, index invalidation and block splitting") {
+  JITEnv Env(GetExecutableFlagConfigs().front(), false);
+  GuestInputs In {};
+  In.GPRs[FEXCore::X86State::REG_RBX] = 0xFFFF'FFFF'FFFF'FFF0ULL;
+  In.GPRs[FEXCore::X86State::REG_RCX] = 0x0000'0001'0000'0002ULL;
+  Env.LoadCode({
+    0x4C, 0x8D, 0x44, 0x8B, 8,        // lea r8, [rbx+rcx*4+8]
+    0x4C, 0x8D, 0x4C, 0x8B, 0xF8,     // lea r9, [rbx+rcx*4-8]
+    0x67, 0x4C, 0x8D, 0x5C, 0x8B, 12, // lea r11, [ebx+ecx*4+12]
+    0x48, 0xFF, 0xC1,                 // inc rcx
+    0x4C, 0x8D, 0x64, 0x8B, 12,       // lea r12, [rbx+rcx*4+12]
+    0xC3,
+  });
+  const auto Out = Env.RunLoaded(In);
+  CHECK(Out.GPRs[FEXCore::X86State::REG_R8] == 0x4'0000'0000ULL);
+  CHECK(Out.GPRs[FEXCore::X86State::REG_R9] == 0x3'FFFF'FFF0ULL);
+  CHECK(Out.GPRs[FEXCore::X86State::REG_R11] == 4);
+  CHECK(Out.GPRs[FEXCore::X86State::REG_R12] == 0x4'0000'0008ULL);
+
+  // The back edge splits the last block after the initial xor. The fallthrough
+  // is beyond the final block entry.
+  Env.LoadCode({0x31, 0xC0, 0xFF, 0xC0, 0xFF, 0xC9, 0x75, 0xFA, 0xC3}); // xor eax,eax; .loop: inc eax; dec ecx; jnz .loop; ret
+  CHECK(Env.RunLoaded(In).GPRs[FEXCore::X86State::REG_RAX] == 2);
+}
+
+TEST_CASE("FlagsAddressingOpt - 32-bit Morton deposit and extract") {
+  auto Cfg = GetExecutableFlagConfigs().front();
+  Cfg.SupportsAVX = true; // Enable VEX decoding without SVE bit permutations.
+  JITEnv Env(Cfg, false);
+  uint64_t Seed = 0xF00D;
+  for (uint32_t Mask : {0x09249249U, 0x12492492U, 0x24924924U, 0x49249249U, 0x92492492U}) {
+    for (bool Deposit : {false, true}) {
+      INFO("mask=" << Mask << " deposit=" << Deposit);
+      // mov ecx, mask; pdep/pext eax, ebx, ecx; ret
+      Env.LoadCode({0xB9, uint8_t(Mask), uint8_t(Mask >> 8), uint8_t(Mask >> 16), uint8_t(Mask >> 24), 0xC4, 0xE2,
+                    uint8_t(Deposit ? 0x63 : 0x62), 0xF5, 0xC1, 0xC3});
+      for (unsigned I = 0; I < 32; ++I) {
+        GuestInputs In {};
+        const uint64_t Bits = I == 0 ? ~0ULL : SplitMix64(Seed);
+        In.GPRs[FEXCore::X86State::REG_RBX] = Bits;
+        uint32_t Expected = 0;
+        uint32_t Packed = 1;
+        for (uint32_t Remaining = Mask; Remaining; Remaining &= Remaining - 1) {
+          const uint32_t Bit = Remaining & -Remaining;
+          if (Bits & (Deposit ? Packed : Bit)) {
+            Expected |= Deposit ? Bit : Packed;
+          }
+          Packed <<= 1;
+        }
+        CHECK(Env.RunLoaded(In).GPRs[FEXCore::X86State::REG_RAX] == Expected);
+      }
+    }
   }
 }
 #endif

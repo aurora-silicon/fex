@@ -21,6 +21,10 @@ static bool FitsImmAddSub(int64_t Offset) {
 
 Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPRSize, bool AddSegmentBase, bool AllowUpperGarbage,
                          const AddrCacheContext* CacheCtx) {
+  auto FitsAddSubOrZero = [](int64_t Offset) {
+    return Offset == 0 || FitsImmAddSub(Offset);
+  };
+
   if (!A.Base && A.BaseGPR == AddressMode::RIPAnchorGPR) {
     // RIP-relative anchor lookup for LEA / fallback address calculation.
     // On cache hit within ADD/SUB immediate range (including exact match), reuse the
@@ -38,9 +42,6 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
         .AnchorOffset = A.RIPAnchorOffset,
       };
       int64_t HitResidual = 0;
-      auto FitsAddSubOrZero = [](int64_t Off) {
-        return Off == 0 || FitsImmAddSub(Off);
-      };
       if (Ref Anchor = CacheCtx->Cache->LookupRIPAnchorInRange(Key, TargetOffset, CacheCtx->InstIndex, FitsAddSubOrZero, HitResidual)) {
         Base = Anchor;
         Residual = HitResidual;
@@ -90,6 +91,28 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
       if (Ref Hit = CacheCtx->Cache->Lookup(Key, CacheCtx->InstIndex)) {
         return A.Offset == 0 ? Hit : IREmit->Add(GPRSize, Hit, A.Offset);
       }
+    }
+  }
+
+  // A displaced LEA already computes a useful anchor. Keep the first address
+  // unchanged and reuse it for nearby displacements that need only ADD/SUB.
+  // Do not reuse across address-size wrapping or segment addition.
+  const bool CacheSIB = UseCache && !HasSeg && A.AddrSize == OpSize::i64Bit && A.Offset != 0 &&
+                        A.BaseGPR < CacheCtx->Cache->GPRVersion.size() && A.IndexGPR < CacheCtx->Cache->GPRVersion.size();
+  AddrBaseCache::AnchorKey SIBKey {};
+  if (CacheSIB) {
+    SIBKey = {
+      .BaseVer = CacheCtx->Cache->GPRVersion[A.BaseGPR],
+      .IndexVer = CacheCtx->Cache->GPRVersion[A.IndexGPR],
+      .BaseGPR = A.BaseGPR,
+      .IndexGPR = A.IndexGPR,
+      .IndexScale = A.IndexScale,
+      .GPRSize = GPRSize,
+      .AnchorOffset = A.Offset,
+    };
+    int64_t Residual {};
+    if (Ref Hit = CacheCtx->Cache->LookupAnchorInRange(SIBKey, A.Offset, CacheCtx->InstIndex, FitsAddSubOrZero, Residual)) {
+      return Residual == 0 ? Hit : IREmit->Add(GPRSize, Hit, Residual);
     }
   }
 
@@ -188,6 +211,8 @@ Ref LoadEffectiveAddress(IREmitter* IREmit, const AddressMode& A, IR::OpSize GPR
   Ref Result = Tmp ?: IREmit->Constant(0);
   if (NeedCacheInsert) {
     CacheCtx->Cache->Insert(Key, Result, CacheCtx->InstIndex);
+  } else if (CacheSIB) {
+    CacheCtx->Cache->InsertAnchor(SIBKey, Result, CacheCtx->InstIndex);
   }
 
   return Result;
