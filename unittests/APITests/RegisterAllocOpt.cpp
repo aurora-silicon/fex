@@ -9,6 +9,7 @@
 #include "Interface/Core/LookupCache.h"
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IREmitter.h"
+#include "Interface/IR/PassManager.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
 #include "Interface/IR/RegisterAllocationData.h"
@@ -158,6 +159,8 @@ public:
 };
 
 struct Arm64MemSummary {
+  std::array<size_t, 2> StackStrNarrow {};
+  std::array<size_t, 2> StackLdrNarrow {};
   size_t StackStpQ {};
   size_t StackLdpQ {};
   size_t StackStrQ {};
@@ -299,7 +302,11 @@ struct ExecEnv {
     for (const uint32_t W : InstructionsUntilExit(Compiled.CompiledCode, RIP)) {
       const uint8_t Rn = static_cast<uint8_t>((W >> 5) & 0x1FU);
       if (Rn == 31) {
-        if ((W & 0xFFC00000U) == 0xAD000000U) {
+        if ((W & 0xBFC00000U) == 0x3D000000U) {
+          ++S.StackStrNarrow[W >> 30]; // str b/h
+        } else if ((W & 0xBFC00000U) == 0x3D400000U) {
+          ++S.StackLdrNarrow[W >> 30]; // ldr b/h
+        } else if ((W & 0xFFC00000U) == 0xAD000000U) {
           ++S.StackStpQ;
         } else if ((W & 0xFFC00000U) == 0xAD400000U) {
           ++S.StackLdpQ;
@@ -310,6 +317,8 @@ struct ExecEnv {
         }
       }
     }
+    // Execute the exact block inspected above, including any spills introduced by forwarding.
+    Thread->LookupCache->AddBlockMapping(Thread, RIP, {}, Compiled.CompiledCode.EntryPoints.at(RIP));
     return S;
   }
 
@@ -722,6 +731,62 @@ TEST_CASE("RegisterAllocOpt - End-to-end ARM64 codegen and execution verificatio
       std::memcpy(Actual.data() + 16, &State.avx_high[r][0], 16);
       CAPTURE(r);
       CHECK(Actual == Regs[r]);
+    }
+  }
+}
+
+TEST_CASE("RegisterAllocOpt - narrow PINSR memory values survive FPR spills") {
+  for (bool Word : {false, true}) {
+    CAPTURE(Word);
+    ExecEnv Env;
+    // Forward the same narrow load to both inserts. Limit the dynamic FPR pool so
+    // VPMADDWD needs all three registers for its high-half operands and temporaries.
+    Env.Thread->PassManager->GetPass<RegisterAllocationPass>("RA")->AddRegisters(RegClass::FPR, 3);
+    fextl::vector<uint8_t> Code;
+    auto Insert = [&](uint8_t ModRM, uint8_t Lane) {
+      Code.insert(Code.end(), {0x66, 0x0F});
+      if (Word) {
+        Code.push_back(0xC4); // pinsrw
+      } else {
+        Code.insert(Code.end(), {0x3A, 0x20}); // pinsrb
+      }
+      Code.insert(Code.end(), {ModRM, 2, Lane}); // [rax + 2]
+    };
+    Insert(0x40, 3); // xmm0
+    AppendVpmaddwdYmm(Code, 2, 3, 4);
+    Insert(0x48, 6); // xmm1
+    Code.push_back(0xC3);
+
+    uint64_t GuestRIP {};
+    const auto Summary = Env.CompileAndAnalyze(Code, &GuestRIP);
+    REQUIRE(Summary.StackStrNarrow[Word] > 0);
+    REQUIRE(Summary.StackLdrNarrow[Word] > 0);
+
+    Env.PrepareGuestState(GuestRIP);
+    auto& State = Env.Thread->CurrentFrame->State;
+    auto* Data = Env.Mem + 2 * Env.PageSize;
+    constexpr std::array<uint8_t, 2> Input {0xA7, 0xD3};
+    std::memcpy(Data + 2, Input.data(), Input.size());
+    std::memset(&State.xmm.sse.data[0], 0x5A, 16);
+    std::memset(&State.xmm.sse.data[1], 0x5A, 16);
+    State.gregs[FEXCore::X86State::REG_RAX] = reinterpret_cast<uint64_t>(Data);
+    for (unsigned Reg : {3U, 4U}) {
+      for (unsigned i = 0; i < 2; ++i) {
+        State.xmm.sse.data[Reg][i] = State.avx_high[Reg][i] = Reg * 0x0001'0001'0001'0001ULL;
+      }
+    }
+
+    Env.CTX->ExecuteThread(Env.Thread);
+    for (unsigned Reg : {0U, 1U}) {
+      std::array<uint8_t, 16> Expected {};
+      Expected.fill(0x5A);
+      const size_t Width = Word ? 2 : 1;
+      std::memcpy(&Expected[(Reg ? 6 : 3) * Width], Input.data(), Width);
+      CHECK(std::memcmp(&State.xmm.sse.data[Reg], Expected.data(), 16) == 0);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+      CHECK(State.xmm.sse.data[2][i] == 0x0000'0018'0000'0018ULL);
+      CHECK(State.avx_high[2][i] == 0x0000'0018'0000'0018ULL);
     }
   }
 }
