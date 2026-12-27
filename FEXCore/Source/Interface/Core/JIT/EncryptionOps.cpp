@@ -400,30 +400,18 @@ DEF_OP(VSha256U1) {
   const auto Dst = GetVReg(Node);
   const auto Src1 = GetVReg(Op->Src1);
   const auto Src2 = GetVReg(Op->Src2);
+  const auto SrcPrev = GetVReg(Op->SrcPrev);
 
-  if (!Op->SrcPrev.IsInvalid()) {
-    const auto SrcPrev = GetVReg(Op->SrcPrev);
-    if (Dst == Src1) {
-      sha256su1(Dst, SrcPrev, Src2);
-    } else if (Dst != SrcPrev && Dst != Src2) {
-      mov(Dst.Q(), Src1.Q());
-      sha256su1(Dst, SrcPrev, Src2);
-    } else {
-      mov(VTMP1.Q(), Src1.Q());
-      sha256su1(VTMP1, SrcPrev, Src2);
-      mov(Dst.Q(), VTMP1.Q());
-    }
-    return;
-  }
-
-  // SHA256SU1(Vd=Src1, Vn=0, Vm={0, 0, Src2[2], Src2[3]}) computes
-  // exact x86 SHA256MSG2(Src1, Src2) without pre-rotating Src1.
-  movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
-  zip2(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), VTMP1.Q(), Src2.Q());
-  if (Dst != Src1) {
+  if (Dst == Src1) {
+    sha256su1(Dst, SrcPrev, Src2);
+  } else if (Dst != SrcPrev && Dst != Src2) {
     mov(Dst.Q(), Src1.Q());
+    sha256su1(Dst, SrcPrev, Src2);
+  } else {
+    mov(VTMP1.Q(), Src1.Q());
+    sha256su1(VTMP1, SrcPrev, Src2);
+    mov(Dst.Q(), VTMP1.Q());
   }
-  sha256su1(Dst, VTMP1, VTMP2);
 }
 
 DEF_OP(PCLMUL) {

@@ -898,6 +898,29 @@ TEST_CASE("Crypto: AVX128 128-bit and 256-bit VAES round fusion disassembly", "[
     CHECK(CountContaining(LinesFF, "shl ") == 0);
   }
 
+  SECTION("Standalone SHA256MSG2 shares the zero and each unchanged source shuffle") {
+    fextl::vector<uint8_t> Code;
+    AppendSha256Msg2(Code, 0, 3);
+    AppendSha256Msg2(Code, 1, 3);
+    AppendSha256Msg2(Code, 3, 3);
+    AppendSha256Msg2(Code, 2, 3);
+    Code.push_back(0xC3);
+
+    const auto& Lines = Env.CompileDisasm(Code, 4);
+    CHECK(CountContaining(Lines, "sha256su1 ") == 4);
+    CHECK(CountContaining(Lines, "zip2 ") == 2);
+    CHECK(CountContaining(Lines, "movi ") == 1);
+  }
+
+  SECTION("SHA256MSG2 with a zero source needs no shuffle") {
+    fextl::vector<uint8_t> Code {0x66, 0x0F, 0xEF, 0xDB}; // pxor xmm3, xmm3
+    AppendSha256Msg2(Code, 1, 3);
+    Code.push_back(0xC3);
+    const auto& Lines = Env.CompileDisasm(Code, 2);
+    CHECK(CountContaining(Lines, "sha256su1 ") == 1);
+    CHECK(CountContaining(Lines, "zip2 ") == 0);
+  }
+
   SECTION("SHA256MSG2 fuses palignr+paddd+sha256msg2 into single sha256su1") {
     fextl::vector<uint8_t> Code;
     AppendMovdqa(Code, 4, 3);
@@ -1129,6 +1152,69 @@ TEST_CASE("Crypto: SHA-256 and SHA-1 fusion execution against FIPS 180-4 and ali
   TestEnv Env;
   if (!Env.Features.SupportsSHA) {
     SKIP("Host CPU lacks FEAT_SHA2");
+  }
+
+  SECTION("Standalone SHA256MSG2 uses the current high words after aliasing and zeroing") {
+    const std::array<uint32_t, 4> Acc {0xFFFFFFFFU, 0x80000000U, 0xFF00FF00U, 0x11223344U};
+    const std::array<uint32_t, 4> Msg {0xDEADBEEFU, 0xCAFEBABEU, 0x01234567U, 0x89ABCDEFU};
+    fextl::vector<uint8_t> Code;
+    AppendSha256Msg2(Code, 0, 3);
+    AppendSha256Msg2(Code, 1, 3);
+    AppendSha256Msg2(Code, 3, 3);
+    AppendSha256Msg2(Code, 2, 3);
+    Code.insert(Code.end(), {0x66, 0x0F, 0xEF, 0xDB}); // pxor xmm3, xmm3
+    AppendSha256Msg2(Code, 0, 3);
+    Code.push_back(0xC3);
+    Env.LoadCode(Code);
+    Env.SetXMM32(0, Acc);
+    Env.SetXMM32(1, Msg);
+    Env.SetXMM32(2, Acc);
+    Env.SetXMM32(3, Msg);
+    Env.Run();
+    CHECK(Env.GetXMM32(0) == RefSha256Msg2(RefSha256Msg2(Acc, Msg), {}));
+    CHECK(Env.GetXMM32(1) == RefSha256Msg2(Msg, Msg));
+    CHECK(Env.GetXMM32(2) == RefSha256Msg2(Acc, RefSha256Msg2(Msg, Msg)));
+  }
+
+  SECTION("SHA256MSG2 preserves all source registers under register pressure") {
+    std::array<std::array<uint32_t, 4>, 16> Words {};
+    for (uint32_t I = 0; I < Words.size(); ++I) {
+      Words[I] = {I, ~I, 0x9E3779B9U * I, 0x80000001U ^ I};
+      Env.SetXMM32(I, Words[I]);
+    }
+    fextl::vector<uint8_t> Code;
+    for (unsigned Pass = 0; Pass < 2; ++Pass) {
+      for (uint8_t Src = 1; Src < Words.size(); ++Src) {
+        AppendSha256Msg2(Code, 0, Src);
+        Words[0] = RefSha256Msg2(Words[0], Words[Src]);
+      }
+    }
+    Code.push_back(0xC3);
+    Env.LoadCode(Code);
+    Env.Run();
+    for (unsigned I = 0; I < Words.size(); ++I) {
+      CHECK(Env.GetXMM32(I) == Words[I]);
+    }
+  }
+
+  SECTION("SHA256MSG2 reloads memory operands after an intervening store") {
+    const std::array<uint32_t, 4> Acc {0xFFFF0000U, 0x01010101U, 0x23456789U, 0xABCD0123U};
+    const std::array<uint32_t, 4> Msg {0x01234567U, 0xAABBCCDDU, 0x76543210U, 0xFFEEDDCCU};
+    const fextl::vector<uint8_t> Code {
+      0x0F, 0x38, 0xCD, 0x07, // sha256msg2 xmm0, [rdi]
+      0xF3, 0x0F, 0x7F, 0x07, // movdqu [rdi], xmm0
+      0x0F, 0x38, 0xCD, 0x0F, // sha256msg2 xmm1, [rdi]
+      0xC3,
+    };
+    Env.LoadCode(Code);
+    Env.SetXMM32(0, Acc);
+    Env.SetXMM32(1, Msg);
+    std::memcpy(Env.BufA(), Msg.data(), 16);
+    Env.Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = reinterpret_cast<uint64_t>(Env.BufA());
+    Env.Run();
+    const auto First = RefSha256Msg2(Acc, Msg);
+    CHECK(Env.GetXMM32(0) == First);
+    CHECK(Env.GetXMM32(1) == RefSha256Msg2(Msg, First));
   }
 
   SECTION("SHA256MSG2 fused palignr+paddd+sha256msg2 matches oracle (including live tmp and Dest==Msg2)") {
