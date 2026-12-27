@@ -405,20 +405,18 @@
       ]
     },
     "or eax, -1": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": "0x0D",
       "ExpectedArm64ASM": [
-        "mov w20, #0xffffffff",
-        "orr w4, w4, w20",
+        "mov w4, #0xffffffff",
         "subs w26, w4, #0x0 (0)"
       ]
     },
     "or rax, -1": {
-      "ExpectedInstructionCount": 3,
+      "ExpectedInstructionCount": 2,
       "Comment": "0x0D",
       "ExpectedArm64ASM": [
-        "mov x20, #0xffffffffffffffff",
-        "orr x4, x4, x20",
+        "mov x4, #0xffffffffffffffff",
         "subs x26, x4, #0x0 (0)"
       ]
     },
@@ -1121,27 +1119,18 @@
       ]
     },
     "and eax, -1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 2,
       "Comment": "0x25",
       "ExpectedArm64ASM": [
-        "mov w20, #0xffffffff",
-        "ands w26, w4, w20",
-        "mrs x20, nzcv",
-        "eor w20, w20, #0x20000000",
-        "msr nzcv, x20",
+        "subs w26, w4, #0x0 (0)",
         "mov x4, x26"
       ]
     },
     "and rax, -1": {
-      "ExpectedInstructionCount": 6,
+      "ExpectedInstructionCount": 1,
       "Comment": "0x25",
       "ExpectedArm64ASM": [
-        "mov x20, #0xffffffffffffffff",
-        "ands x26, x4, x20",
-        "mrs x20, nzcv",
-        "eor w20, w20, #0x20000000",
-        "msr nzcv, x20",
-        "mov x4, x26"
+        "subs x26, x4, #0x0 (0)"
       ]
     },
     "sub bl, cl": {

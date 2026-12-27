@@ -266,11 +266,12 @@ TEST_CASE("BitOpsBTScanPopcntBMI - Disassembly checks across FlagM, non-FlagM, a
         CHECK(CountContaining(Body, "cfinv") == 0);
       }
 
-      // bzhi eax, ebx, ecx; cmovz esi, edi; xor r8d, r8d; ret -> bics + csel (1 from bzhi, 1 from cmovz; no cset)
+      // bzhi eax, ebx, ecx; cmovz esi, edi; xor r8d, r8d; ret -> csetm + bics + csel (1 from cmovz; no cset)
       {
         const auto Body = BodyBeforeRet(Env.CompileBytes({0xC4, 0xE2, 0x70, 0xF5, 0xC3, 0x0F, 0x44, 0xF7, 0x45, 0x31, 0xC0, 0xC3}));
         CHECK(CountContaining(Body, "bics ") == 1);
-        CHECK(CountContaining(Body, "csel ") == 2);
+        CHECK(CountContaining(Body, "csetm ") == 1);
+        CHECK(CountContaining(Body, "csel ") == 1);
         CHECK(CountContaining(Body, "cset ") == 0);
         CHECK(CountContaining(Body, "rmif ") == 0);
       }

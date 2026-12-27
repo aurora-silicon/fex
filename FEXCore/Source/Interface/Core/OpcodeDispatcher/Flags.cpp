@@ -1026,22 +1026,38 @@ void OpDispatchBuilder::CalculateFlags_ShiftRightImmediate(IR::OpSize SrcSize, R
     return;
   }
 
-  if (Shift == 1 && SrcSize == OpSize::i64Bit && CTX->HostFeatures.SupportsFlagM) {
-    // For 64-bit shr by 1, bit 0 is shifted into CF (inverted in CFSource = Src1 ^ 1)
-    // and bit 63 is shifted into OF (unchanged in CFSource). Rotating right by 63
-    // aligns bit 0 -> C (bit 1) and bit 63 -> V (bit 0), setting both in a single RMIF.
-    SetNZ_ZeroCV(SrcSize, Res);
-    Ref CFSource = InvertedCF ? InvertedCF : _Xor(OpSize::i64Bit, Src1, _InlineConstant(1));
-    if (NZCVDirty && CachedNZCV) {
-      _StoreNZCV(CachedNZCV);
+  if (Shift == 1 && SrcSize >= OpSize::i32Bit) {
+    if (SrcSize == OpSize::i64Bit && CTX->HostFeatures.SupportsFlagM) {
+      // For 64-bit shr by 1, bit 0 is shifted into CF (inverted in CFSource = Src1 ^ 1)
+      // and bit 63 is shifted into OF (unchanged in CFSource). Rotating right by 63
+      // aligns bit 0 -> C (bit 1) and bit 63 -> V (bit 0), setting both in a single RMIF.
+      SetNZ_ZeroCV(SrcSize, Res);
+      Ref CFSource = InvertedCF ? InvertedCF : _Xor(OpSize::i64Bit, Src1, _InlineConstant(1));
+      if (NZCVDirty && CachedNZCV) {
+        _StoreNZCV(CachedNZCV);
+      }
+      CachedNZCV = nullptr;
+      NZCVDirty = false;
+      _RmifNZCV(CFSource, 63, 0b0011 /* nzCV */);
+      CFInverted = true;
+      CalculatePFAFFromHost(Res);
+      InvalidateAF();
+      return;
     }
-    CachedNZCV = nullptr;
-    NZCVDirty = false;
-    _RmifNZCV(CFSource, 63, 0b0011 /* nzCV */);
-    CFInverted = true;
-    CalculatePFAFFromHost(Res);
-    InvalidateAF();
-    return;
+
+    if (!CTX->HostFeatures.SupportsFlagM) {
+      // On non-FlagM, rotate CFSource = Src1 ^ 1 right by (Bits - 1) so bit 0 (!NewCF)
+      // lands in bit 1 and bit (Bits - 1) (NewOF) lands in bit 0, then insert both with one 2-bit BFI.
+      const auto Bits = IR::OpSizeAsBits(SrcSize);
+      SetNZ_ZeroCV(SrcSize, Res);
+      Ref CFSource = InvertedCF ? InvertedCF : _Xor(SrcSize, Src1, _InlineConstant(1));
+      Ref CV2 = _Ror(SrcSize, CFSource, Constant(Bits - 1));
+      SetNZCV(_Bfi(OpSize::i32Bit, 2, 28, GetNZCV(), CV2));
+      CFInverted = true;
+      CalculatePFAFFromHost(Res);
+      InvalidateAF();
+      return;
+    }
   }
 
   CalculateFlags_ShiftRightImmediateCommon(SrcSize, Res, Src1, Shift, InvertedCF);
