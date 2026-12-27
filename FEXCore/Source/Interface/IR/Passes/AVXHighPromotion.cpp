@@ -1079,17 +1079,25 @@ SlotMask AVXHighPromotion::ComputeZeroAtRegionEntry(uint32_t Header, const fextl
 // overwrite of that slot. SSA values are local to a block and every vector
 // definition overwrites its scratch bit on each visit.
 SlotMask AVXHighPromotion::TraceZeroOut(const BlockInfo& Block, fextl::vector<uint8_t>& ZeroValues) {
-  ZeroValues.resize(IR->GetSSACount());
+  const size_t SSACount = IREmit->ViewIR().GetSSACount();
+  if (ZeroValues.size() < SSACount) {
+    ZeroValues.resize(SSACount, 0);
+  }
   SlotMask Zero = Block.ZeroIn;
   auto Recs = RecordsOf(Block);
   for (auto [Node, Op] : IR->GetCode(Block.Node)) {
+    while (!Recs.empty() && !Recs.front().Exists()) {
+      Recs = Recs.subspan(1);
+    }
     if (Recs.empty()) {
       break;
     }
     if (Node == Recs.front().Node) {
       const auto& Rec = Recs.front();
       const auto& Acc = Rec.Acc;
-      if (Acc.Read && Op->Size == OpSize::i128Bit) {
+      if (Acc.Barrier) {
+        Zero = 0;
+      } else if (Acc.Read && Op->Size == OpSize::i128Bit) {
         ZeroValues[IR->GetID(Node).Value] = (Zero & Acc.Read) != 0;
       } else if (Acc.Write) {
         Zero = (Zero & ~Acc.Write) | Acc.Zero;

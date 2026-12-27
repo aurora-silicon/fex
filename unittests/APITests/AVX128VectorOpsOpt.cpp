@@ -61,7 +61,7 @@ using Vec16 = std::array<uint8_t, 16>;
 using Vec32 = std::array<uint8_t, 32>;
 
 struct MachineState {
-  std::array<Vec32, 6> YMM {};
+  std::array<Vec32, 8> YMM {};
   uint64_t RAX {};
 };
 
@@ -1031,6 +1031,58 @@ TEST_CASE("ARM64 disassembly confirms AVX_128 and VectorOps codegen improvements
     CHECK(CountMnemonic(Lines, "bit ") >= 1);
     CHECK(CountMnemonic(Lines, "bsl ") == 0);
   }
+}
+
+TEST_CASE("AVXHighPromotion TraceZeroOut preserves non-zero high halves across multi-round loop rewrites", "[AVX128VectorOpsOpt]") {
+  OptEnv Env;
+
+  // Reproducer for stale TraceZeroOut records and undersized ZeroValues after round-0 edits:
+  //   vzeroupper
+  //   test %ecx, %ecx
+  // 1:
+  //   vpblendw   $16, %ymm4, %ymm7, %ymm4
+  //   vperm2i128 $0, %ymm5, %ymm4, %ymm7
+  //   vpshuflw   $21, %ymm2, %ymm6
+  //   jnz        1b            # not taken (ecx == 0)
+  //   vmovdqu    %ymm7, (%rax)
+  //   ret
+  const fextl::vector<uint8_t> Code = {
+    0xC5, 0xF8, 0x77,                   // vzeroupper
+    0x85, 0xC9,                         // test ecx, ecx
+    0xC4, 0xE3, 0x45, 0x0E, 0xE4, 0x10, // vpblendw ymm4, ymm7, ymm4, 0x10
+    0xC4, 0xE3, 0x5D, 0x46, 0xFD, 0x00, // vperm2i128 ymm7, ymm4, ymm5, 0x00
+    0xC5, 0xFF, 0x70, 0xF2, 0x15,       // vpshuflw ymm6, ymm2, 0x15
+    0x75, 0xED,                         // jnz 1b
+    0xC5, 0xFE, 0x7F, 0x38,             // vmovdqu [rax], ymm7
+    0xC3,                               // ret
+  };
+
+  const uint64_t OutAddr = Env.StackPtr() + 64;
+  std::memset(reinterpret_cast<void*>(OutAddr), 0xAA, 32);
+
+  MachineState In {};
+  In.RAX = OutAddr;
+  In.YMM[2] = PackU16({0x2200, 0x2201, 0x2202, 0x2203, 0x2204, 0x2205, 0x2206, 0x2207,
+                       0x2210, 0x2211, 0x2212, 0x2213, 0x2214, 0x2215, 0x2216, 0x2217});
+  In.YMM[4] = PackU16({0x4400, 0x4401, 0x4402, 0x4403, 0x4404, 0x4405, 0x4406, 0x4407,
+                       0x4410, 0x4411, 0x4412, 0x4413, 0x4414, 0x4415, 0x4416, 0x4417});
+  In.YMM[5] = PackU16({0x5500, 0x5501, 0x5502, 0x5503, 0x5504, 0x5505, 0x5506, 0x5507,
+                       0x5510, 0x5511, 0x5512, 0x5513, 0x5514, 0x5515, 0x5516, 0x5517});
+  In.YMM[7] = PackU16({0x1100, 0x1101, 0x1102, 0x1103, 0x1104, 0x1105, 0x1106, 0x1107,
+                       0x1110, 0x1111, 0x1112, 0x1113, 0x1114, 0x1115, 0x1116, 0x1117});
+
+  const MachineState Out = Env.ExecuteX86(Code, In);
+
+  // vpblendw imm8=0x10 picks word 4 from ymm4.lo and all other words from ymm7.lo.
+  // vperm2i128 imm8=0x00 copies the resulting ymm4.lo into BOTH lower and upper 128-bit lanes of ymm7.
+  const Vec32 ExpectedYmm7 = PackU16({0x1100, 0x1101, 0x1102, 0x1103, 0x4404, 0x1105, 0x1106, 0x1107,
+                                      0x1100, 0x1101, 0x1102, 0x1103, 0x4404, 0x1105, 0x1106, 0x1107});
+
+  Vec32 Stored {};
+  std::memcpy(Stored.data(), reinterpret_cast<const void*>(OutAddr), 32);
+
+  CHECK(Out.YMM[7] == ExpectedYmm7);
+  CHECK(Stored == ExpectedYmm7);
 }
 
 #endif
