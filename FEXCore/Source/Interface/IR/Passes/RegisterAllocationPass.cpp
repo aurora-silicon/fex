@@ -3109,6 +3109,7 @@ void ConstrainedRAPass::Run(IREmitter* IREmit_) {
     const LoopInvariantHoistConfig LICMConfig {
       .NumDynamicGPRs = NumDynamicGPRs,
       .NumDynamicFPRs = NumDynamicFPRs,
+      .NumStaticFPRs = NumStaticFPRs,
       .NumPairGPRs = PairRegs,
       .FirstFlagReg = FirstFlagReg,
       .AllRegisters = AllRegisters,
