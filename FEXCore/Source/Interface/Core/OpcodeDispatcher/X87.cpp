@@ -17,12 +17,1151 @@ $end_info$
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/FPState.h>
 
+#include <algorithm>
+#include <optional>
 #include <stddef.h>
 #include <stdint.h>
 
 namespace FEXCore::IR {
 class OrderedNode;
 #define OpcodeArgs [[maybe_unused]] FEXCore::X86Tables::DecodedOp Op
+
+namespace {
+
+  constexpr bool RangesOverlap(uint32_t OffA, uint32_t SizeA, uint32_t OffB, uint32_t SizeB) {
+    return SizeA != 0 && SizeB != 0 && OffA < (OffB + SizeB) && OffB < (OffA + SizeA);
+  }
+
+  bool TryGetConstValue(const IRListView& CurrentIR, OrderedNodeWrapper Wrap, uint64_t& OutVal) {
+    if (Wrap.IsInvalid() || Wrap.IsImmediate()) {
+      return false;
+    }
+    const auto* H = CurrentIR.GetOp<IROp_Header>(Wrap);
+    if (H->Op == OP_CONSTANT) {
+      OutVal = H->C<IROp_Constant>()->Constant;
+      return true;
+    }
+    if (H->Op == OP_INLINECONSTANT) {
+      OutVal = H->C<IROp_InlineConstant>()->Constant;
+      return true;
+    }
+    return false;
+  }
+
+  bool IsSRAGPRLoad(const IROp_Header* H, uint32_t& OutReg) {
+    if (H->Op != OP_LOADREGISTER) {
+      return false;
+    }
+    const auto* Op = H->C<IROp_LoadRegister>();
+    if ((Op->Class == RegClass::GPR || Op->Class == RegClass::GPRFixed) && Op->Reg < 16U) {
+      OutReg = Op->Reg;
+      return true;
+    }
+    return false;
+  }
+
+  bool IsSRAGPRStore(Ref Node, const IROp_Header* H, uint32_t& OutReg) {
+    if (H->Op != OP_STOREREGISTER) {
+      return false;
+    }
+    const auto Phys = PhysicalRegister(Node);
+    if ((Phys.AsRegClass() == RegClass::GPRFixed || Phys.AsRegClass() == RegClass::GPR) && Phys.Reg < 16U) {
+      OutReg = Phys.Reg;
+      return true;
+    }
+    return false;
+  }
+
+  Ref FindLastSRAGPRStoreBefore(const IRListView& CurrentIR, Ref LoadRegNode, uint32_t Reg) {
+    if (!LoadRegNode || LoadRegNode->Header.Previous.IsInvalid()) {
+      return nullptr;
+    }
+    uint32_t ScanCount = 0;
+    for (Ref Node = CurrentIR.GetNode(LoadRegNode->Header.Previous); Node != nullptr && ScanCount < 64; ++ScanCount) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op == OP_BEGINBLOCK || H->Op == OP_SYSCALL || H->Op == OP_THUNK || H->Op == OP_BREAK || H->Op == OP_CALLBACKRETURN) {
+        return nullptr;
+      }
+      uint32_t StoreReg = 0;
+      if (IsSRAGPRStore(Node, H, StoreReg) && StoreReg == Reg) {
+        const auto* StoreOp = H->C<IROp_StoreRegister>();
+        if (StoreOp->Value.IsInvalid() || StoreOp->Value.IsImmediate()) {
+          return nullptr;
+        }
+        return CurrentIR.GetNode(StoreOp->Value);
+      }
+      if (Node->Header.Previous.IsInvalid()) {
+        return nullptr;
+      }
+      Node = CurrentIR.GetNode(Node->Header.Previous);
+    }
+    return nullptr;
+  }
+
+  Ref ResolveSafeReusedGPRValue(OpDispatchBuilder& Emit, const IRListView& CurrentIR, Ref Val, uint32_t WrittenSRAGPRMask) {
+    if (!Val) {
+      return nullptr;
+    }
+    const auto* ValH = CurrentIR.GetOp<IROp_Header>(Val);
+    if (ValH->Op == OP_INLINECONSTANT) {
+      return Emit.Constant(ValH->C<IROp_InlineConstant>()->Constant);
+    }
+    if (ValH->Op == OP_LOADREGISTER) {
+      uint32_t ValReg = 0;
+      if (IsSRAGPRLoad(ValH, ValReg) && (WrittenSRAGPRMask & (1U << ValReg)) == 0) {
+        return Emit._LoadRegister(ValReg, RegClass::GPR, ValH->Size);
+      }
+      return nullptr;
+    }
+    if (ValH->Op == OP_LOADPF || ValH->Op == OP_LOADAF || ValH->Op == OP_LOADNZCV || ValH->Op == OP_LOADNZCVONLY ||
+        !PhysicalRegister(Val).IsInvalid()) {
+      return nullptr;
+    }
+    return Val;
+  }
+
+  void ComputeKnownBits32(const IRListView& CurrentIR, Ref Node, uint32_t& KnownZero, uint32_t& KnownOne, uint32_t Depth = 0) {
+    KnownZero = 0;
+    KnownOne = 0;
+    if (!Node || Depth > 16) {
+      return;
+    }
+    const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+    switch (H->Op) {
+    case OP_CONSTANT: {
+      const uint32_t V = static_cast<uint32_t>(H->C<IROp_Constant>()->Constant);
+      KnownOne = V;
+      KnownZero = ~V;
+      return;
+    }
+    case OP_INLINECONSTANT: {
+      const uint32_t V = static_cast<uint32_t>(H->C<IROp_InlineConstant>()->Constant);
+      KnownOne = V;
+      KnownZero = ~V;
+      return;
+    }
+    case OP_OR: {
+      uint32_t Z1, O1, Z2, O2;
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[0]), Z1, O1, Depth + 1);
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[1]), Z2, O2, Depth + 1);
+      KnownOne = O1 | O2;
+      KnownZero = Z1 & Z2;
+      return;
+    }
+    case OP_AND:
+    case OP_ANDWITHFLAGS: {
+      uint32_t Z1, O1, Z2, O2;
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[0]), Z1, O1, Depth + 1);
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[1]), Z2, O2, Depth + 1);
+      KnownZero = Z1 | Z2;
+      KnownOne = O1 & O2;
+      return;
+    }
+    case OP_ANDN:
+    case OP_ANDNWITHFLAGS: {
+      uint32_t Z1, O1, Z2, O2;
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[0]), Z1, O1, Depth + 1);
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[1]), Z2, O2, Depth + 1);
+      KnownZero = Z1 | O2;
+      KnownOne = O1 & Z2;
+      return;
+    }
+    case OP_XOR: {
+      uint32_t Z1, O1, Z2, O2;
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[0]), Z1, O1, Depth + 1);
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[1]), Z2, O2, Depth + 1);
+      KnownZero = (Z1 & Z2) | (O1 & O2);
+      KnownOne = (Z1 & O2) | (O1 & Z2);
+      return;
+    }
+    case OP_NOT: {
+      uint32_t Z1, O1;
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[0]), Z1, O1, Depth + 1);
+      KnownZero = O1;
+      KnownOne = Z1;
+      return;
+    }
+    case OP_BFE: {
+      const auto* Op = H->C<IROp_Bfe>();
+      if (Op->Width == 0) {
+        return;
+      }
+      if (Op->lsb < 32) {
+        uint32_t SZ, SO;
+        ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(Op->Src), SZ, SO, Depth + 1);
+        const uint32_t Avail = std::min<uint32_t>(Op->Width, 32U - Op->lsb);
+        const uint32_t SrcMask = Avail >= 32U ? ~0U : ((1U << Avail) - 1U);
+        KnownOne = (SO >> Op->lsb) & SrcMask;
+        KnownZero = (SZ >> Op->lsb) & SrcMask;
+      }
+      if (Op->Width < 32U) {
+        KnownZero |= ~((1U << Op->Width) - 1U);
+      }
+      return;
+    }
+    case OP_BFI: {
+      const auto* Op = H->C<IROp_Bfi>();
+      if (Op->Width == 0) {
+        return;
+      }
+      uint32_t DZ, DO;
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(Op->Dest), DZ, DO, Depth + 1);
+      if (Op->lsb >= 32) {
+        KnownZero = DZ;
+        KnownOne = DO;
+        return;
+      }
+      uint32_t SZ, SO;
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(Op->Src), SZ, SO, Depth + 1);
+      const uint32_t Avail = std::min<uint32_t>(Op->Width, 32U - Op->lsb);
+      const uint32_t FieldMask = (Avail >= 32U ? ~0U : ((1U << Avail) - 1U)) << Op->lsb;
+      KnownZero = (DZ & ~FieldMask) | ((SZ << Op->lsb) & FieldMask);
+      KnownOne = (DO & ~FieldMask) | ((SO << Op->lsb) & FieldMask);
+      return;
+    }
+    case OP_BFXIL: {
+      const auto* Op = H->C<IROp_Bfxil>();
+      if (Op->Width == 0) {
+        return;
+      }
+      uint32_t DZ, DO;
+      ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(Op->Dest), DZ, DO, Depth + 1);
+      const uint32_t LowMask = Op->Width >= 32U ? ~0U : ((1U << Op->Width) - 1U);
+      KnownZero = DZ & ~LowMask;
+      KnownOne = DO & ~LowMask;
+      if (Op->lsb < 32) {
+        uint32_t SZ, SO;
+        ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(Op->Src), SZ, SO, Depth + 1);
+        const uint32_t Avail = std::min<uint32_t>(Op->Width, 32U - Op->lsb);
+        const uint32_t SrcMask = Avail >= 32U ? ~0U : ((1U << Avail) - 1U);
+        KnownZero |= (SZ >> Op->lsb) & SrcMask;
+        KnownOne |= (SO >> Op->lsb) & SrcMask;
+      }
+      return;
+    }
+    case OP_LSHL: {
+      uint64_t ShiftVal {};
+      if (TryGetConstValue(CurrentIR, H->Args[1], ShiftVal) && ShiftVal < 32U) {
+        uint32_t SZ, SO;
+        ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[0]), SZ, SO, Depth + 1);
+        const uint32_t S = static_cast<uint32_t>(ShiftVal);
+        KnownOne = SO << S;
+        KnownZero = (SZ << S) | (S == 0 ? 0U : ((1U << S) - 1U));
+      }
+      return;
+    }
+    case OP_LSHR: {
+      uint64_t ShiftVal {};
+      if (TryGetConstValue(CurrentIR, H->Args[1], ShiftVal) && ShiftVal < 32U) {
+        uint32_t SZ, SO;
+        ComputeKnownBits32(CurrentIR, CurrentIR.GetNode(H->Args[0]), SZ, SO, Depth + 1);
+        const uint32_t S = static_cast<uint32_t>(ShiftVal);
+        const uint32_t LowMask = S == 0 ? ~0U : ((1U << (32U - S)) - 1U);
+        KnownOne = (SO >> S) & LowMask;
+        KnownZero = (SZ >> S) & LowMask;
+        if (H->Size == OpSize::i32Bit && S != 0) {
+          KnownZero |= ~LowMask;
+        }
+      }
+      return;
+    }
+    case OP_LOADREGISTER: {
+      uint32_t Reg = 0;
+      if (IsSRAGPRLoad(H, Reg)) {
+        if (Ref Stored = FindLastSRAGPRStoreBefore(CurrentIR, Node, Reg)) {
+          ComputeKnownBits32(CurrentIR, Stored, KnownZero, KnownOne, Depth + 1);
+        }
+      }
+      return;
+    }
+    case OP_LOADMEM:
+    case OP_LOADMEMTSO:
+    case OP_LOADCONTEXT: {
+      if (H->Size == OpSize::i8Bit) {
+        KnownZero = 0xFFFF'FF00U;
+      } else if (H->Size == OpSize::i16Bit) {
+        KnownZero = 0xFFFF'0000U;
+      }
+      return;
+    }
+    default: return;
+    }
+  }
+
+  std::optional<uint32_t> GetKnownFCWRoundingMode(const IRListView& CurrentIR, Ref FCW) {
+    uint32_t KnownZero = 0;
+    uint32_t KnownOne = 0;
+    ComputeKnownBits32(CurrentIR, FCW, KnownZero, KnownOne);
+    if (((KnownZero | KnownOne) & 0x0C00U) == 0x0C00U) {
+      return (KnownOne >> 10) & 3U;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<uint32_t> GetKnownRoundingModeArg(const IRListView& CurrentIR, Ref Mode) {
+    uint32_t KnownZero = 0;
+    uint32_t KnownOne = 0;
+    ComputeKnownBits32(CurrentIR, Mode, KnownZero, KnownOne);
+    if (((KnownZero | KnownOne) & 3U) == 3U) {
+      return KnownOne & 3U;
+    }
+    return std::nullopt;
+  }
+
+  constexpr RoundMode MapX86RoundMode(uint32_t RC) {
+    switch (RC & 3U) {
+    case 0: return RoundMode::Nearest;
+    case 1: return RoundMode::NegInfinity;
+    case 2: return RoundMode::PosInfinity;
+    default: return RoundMode::TowardsZero;
+    }
+  }
+
+  bool SameFCWRoundingMode(const IRListView& CurrentIR, Ref A, Ref B) {
+    if (A == B) {
+      return true;
+    }
+    const auto RCA = GetKnownFCWRoundingMode(CurrentIR, A);
+    const auto RCB = GetKnownFCWRoundingMode(CurrentIR, B);
+    return RCA.has_value() && RCB.has_value() && *RCA == *RCB;
+  }
+
+  bool IsHostRoundingF64(const IROp_Header* H) {
+    return H->Op == OP_VECTOR_FTOI && H->Size == OpSize::i64Bit && H->ElementSize == OpSize::i64Bit &&
+           H->C<IROp_Vector_FToI>()->Round == RoundMode::Host;
+  }
+
+  // Pre-stack-lowering equivalent of X87RoundingModeElimination::IgnoresRounding.
+  bool IgnoresRoundingPreStack(const IROp_Header* H) {
+    switch (H->Op) {
+    case OP_GUESTOPCODE:
+    case OP_INVALIDATEFLAGS:
+    case OP_INLINECONSTANT:
+    case OP_INLINEENTRYPOINTOFFSET:
+    case OP_LOADREGISTER:
+    case OP_STOREREGISTER:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_LOADCONTEXT:
+    case OP_LOADCONTEXTPAIR:
+    case OP_LOADCONTEXTINDEXED:
+    case OP_STORECONTEXT:
+    case OP_STORECONTEXTPAIR:
+    case OP_STORECONTEXTINDEXED:
+    case OP_LOADMEM:
+    case OP_LOADMEMSIGNED:
+    case OP_LOADMEMPAIR:
+    case OP_LOADMEMTSO:
+    case OP_STOREMEM:
+    case OP_STOREMEMPAIR:
+    case OP_STOREMEMTSO:
+    case OP_PUSH:
+    case OP_PUSHTWO:
+    case OP_POP:
+    case OP_POPTWO:
+    case OP_VMOV:
+    case OP_VECTOR_FTOZS:
+    case OP_FLOAT_TOGPR_ZS:
+    case OP_ADDNZCV:
+    case OP_ADDWITHFLAGS:
+    case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
+    case OP_SUBWITHFLAGS:
+    case OP_ANDWITHFLAGS:
+    case OP_ANDNWITHFLAGS:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_SETSMALLNZV:
+    case OP_CARRYINVERT:
+    case OP_AXFLAG:
+    case OP_RMIFNZCV:
+    case OP_STORENZCV:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE:
+    // Virtual x87 stack ops that do not perform host-rounded arithmetic/conversion.
+    case OP_READSTACKVALUE:
+    case OP_POPSTACKDESTROY:
+    case OP_PUSHSTACK:
+    case OP_COPYPUSHSTACK:
+    case OP_F80STACKXCHANGE:
+    case OP_STORESTACKTOSTACK:
+    case OP_INCSTACKTOP:
+    case OP_DECSTACKTOP:
+    case OP_INVALIDATESTACK:
+    case OP_READSTACKTOP:
+    case OP_STACKVALIDTAG:
+    case OP_SYNCSTACKTOSLOW:
+    case OP_F80STACKCHANGESIGN:
+    case OP_F80STACKABS:
+    case OP_F80CMPSTACK:
+    case OP_F80CMPVALUE:
+    case OP_F80STACKTEST:
+    case OP_F80VBSLSTACK: return true;
+    case OP_STORESTACKMEM: {
+      const auto* Store = H->C<IROp_StoreStackMem>();
+      return Store->StoreSize == Store->SourceSize;
+    }
+    case OP_VECTOR_FTOI: return H->C<IROp_Vector_FToI>()->Round != RoundMode::Host;
+    case OP_FLOAT_FTOF: return H->Size > H->C<IROp_Float_FToF>()->SrcElementSize;
+    // Explicitly reject GPR-returning ops that consult host rounding mode or softfloat.
+    case OP_F80CVTINT:
+    case OP_F80CMP: return false;
+    default: return !LoweredX87(H->Op) && H->Op < OP_F64ATAN && GetRegClass(H->Op) == RegClass::GPR && !HasSideEffects(H->Op);
+    }
+  }
+
+  bool TryExtractMemAddrConstOff(const IRListView& CurrentIR, OrderedNodeWrapper AddrWrap, OrderedNodeWrapper OffWrap,
+                                 MemOffsetType OffType, uint8_t OffScale, Ref& OutAddr, int64_t& OutOff) {
+    if (AddrWrap.IsInvalid() || AddrWrap.IsImmediate()) {
+      return false;
+    }
+    Ref Base = CurrentIR.GetNode(AddrWrap);
+    int64_t TotalOff = 0;
+    if (!OffWrap.IsInvalid()) {
+      if (OffType != MemOffsetType::SXTX) {
+        return false;
+      }
+      uint64_t RawOff = 0;
+      if (!TryGetConstValue(CurrentIR, OffWrap, RawOff)) {
+        return false;
+      }
+      int64_t Scaled = 0;
+      if (__builtin_mul_overflow(static_cast<int64_t>(RawOff), static_cast<int64_t>(OffScale), &Scaled)) {
+        return false;
+      }
+      TotalOff = Scaled;
+    }
+
+    // Peel one constant-offset Add/Sub on the base (e.g. large frame offsets or non-SIMM9 TSO accesses).
+    const auto* BaseH = CurrentIR.GetOp<IROp_Header>(Base);
+    if ((BaseH->Op == OP_ADD || BaseH->Op == OP_SUB) && (BaseH->Size == OpSize::i64Bit || BaseH->Size == OpSize::i32Bit)) {
+      uint64_t Imm = 0;
+      if (TryGetConstValue(CurrentIR, BaseH->Args[1], Imm) && !BaseH->Args[0].IsInvalid() && !BaseH->Args[0].IsImmediate()) {
+        int64_t SignedImm = (BaseH->Size == OpSize::i32Bit) ? static_cast<int64_t>(static_cast<int32_t>(Imm)) : static_cast<int64_t>(Imm);
+        if (BaseH->Op == OP_SUB) {
+          if (SignedImm == INT64_MIN) {
+            return false;
+          }
+          SignedImm = -SignedImm;
+        }
+        int64_t Sum = 0;
+        if (__builtin_add_overflow(TotalOff, SignedImm, &Sum)) {
+          return false;
+        }
+        Base = CurrentIR.GetNode(BaseH->Args[0]);
+        TotalOff = Sum;
+      }
+    }
+
+    // Keep offsets within +/-1 GiB so disjointness holds identically under both 32-bit and 64-bit addressing.
+    if (TotalOff < -0x4000'0000LL || TotalOff > 0x4000'0000LL) {
+      return false;
+    }
+    OutAddr = Base;
+    OutOff = TotalOff;
+    return true;
+  }
+
+  bool IsForwardingPreservingOp(const IROp_Header* H) {
+    if (!HasSideEffects(H->Op) && !CodeMayChange(H->Op)) {
+      return true;
+    }
+    if (LoweredX87(H->Op) && H->Op != OP_STORESTACKMEM && H->Op != OP_STACKFORCESLOW) {
+      return true;
+    }
+    switch (H->Op) {
+    case OP_GUESTOPCODE:
+    case OP_INVALIDATEFLAGS:
+    case OP_INLINECONSTANT:
+    case OP_INLINEENTRYPOINTOFFSET:
+    case OP_LOADREGISTER:
+    case OP_STOREREGISTER:
+    case OP_STOREPF:
+    case OP_STOREAF:
+    case OP_LOADCONTEXT:
+    case OP_LOADCONTEXTPAIR:
+    case OP_LOADCONTEXTINDEXED:
+    case OP_STORECONTEXT:
+    case OP_STORECONTEXTPAIR:
+    case OP_STORECONTEXTINDEXED:
+    case OP_CONTEXTCLEAR:
+    case OP_STORENZCV:
+    case OP_STOREAPFLG:
+    case OP_APFLGFROMCOMPARE:
+    case OP_SETROUNDINGMODE:
+    case OP_ADDNZCV:
+    case OP_ADDWITHFLAGS:
+    case OP_SUBNZCV:
+    case OP_SUBSHIFTNZCV:
+    case OP_SUBEXTNZCV:
+    case OP_SUBWITHFLAGS:
+    case OP_ANDWITHFLAGS:
+    case OP_ANDNWITHFLAGS:
+    case OP_TESTNZ:
+    case OP_TESTZ:
+    case OP_SETSMALLNZV:
+    case OP_CARRYINVERT:
+    case OP_AXFLAG:
+    case OP_RMIFNZCV:
+    case OP_CONDADDNZCV:
+    case OP_CONDSUBNZCV:
+    case OP_SHIFTFLAGS:
+    case OP_ROTATEFLAGS:
+    case OP_FCMP:
+    case OP_LOADMEM:
+    case OP_LOADMEMTSO:
+    case OP_LOADMEMSIGNED:
+    case OP_LOADMEMPAIR: return true;
+    default: return false;
+    }
+  }
+
+  // Forward a fresh 16-bit FLDCW load from a matching same-block store when all intervening
+  // guest memory stores are provably disjoint.
+  Ref TryForwardLoadedFCW(OpDispatchBuilder& Emit, Ref LoadNode) {
+    if (!LoadNode || LoadNode->GetUses() != 0) {
+      return nullptr;
+    }
+    const auto CurrentIR = Emit.ViewIR();
+    const auto* LoadH = CurrentIR.GetOp<IROp_Header>(LoadNode);
+    if ((LoadH->Op != OP_LOADMEM && LoadH->Op != OP_LOADMEMTSO) || LoadH->Size != OpSize::i16Bit) {
+      return nullptr;
+    }
+
+    RegClass LoadClass {};
+    OrderedNodeWrapper LoadAddrWrap {}, LoadOffWrap {};
+    MemOffsetType LoadOffType {};
+    uint8_t LoadOffScale = 1;
+    if (LoadH->Op == OP_LOADMEM) {
+      const auto* Op = LoadH->C<IROp_LoadMem>();
+      LoadClass = Op->Class;
+      LoadAddrWrap = Op->Addr;
+      LoadOffWrap = Op->Offset;
+      LoadOffType = Op->OffsetType;
+      LoadOffScale = Op->OffsetScale;
+    } else {
+      const auto* Op = LoadH->C<IROp_LoadMemTSO>();
+      LoadClass = Op->Class;
+      LoadAddrWrap = Op->Addr;
+      LoadOffWrap = Op->Offset;
+      LoadOffType = Op->OffsetType;
+      LoadOffScale = Op->OffsetScale;
+    }
+    if (LoadClass != RegClass::GPR) {
+      return nullptr;
+    }
+
+    Ref LoadAddr = nullptr;
+    int64_t LoadOff = 0;
+    if (!TryExtractMemAddrConstOff(CurrentIR, LoadAddrWrap, LoadOffWrap, LoadOffType, LoadOffScale, LoadAddr, LoadOff)) {
+      return nullptr;
+    }
+
+    const auto* LoadAddrH = CurrentIR.GetOp<IROp_Header>(LoadAddr);
+    uint32_t LoadBaseReg = 0;
+    const bool HasLoadBaseReg = IsSRAGPRLoad(LoadAddrH, LoadBaseReg);
+    const OpSize LoadBaseSize = LoadAddrH->Size;
+
+    if (LoadNode->Header.Previous.IsInvalid()) {
+      return nullptr;
+    }
+
+    uint32_t WrittenSRAGPRMask = 0;
+    auto IsSameBaseAddr = [&](Ref StoreAddr) -> bool {
+      if (StoreAddr == LoadAddr) {
+        return true;
+      }
+      if (!HasLoadBaseReg || (WrittenSRAGPRMask & (1U << LoadBaseReg)) != 0) {
+        return false;
+      }
+      const auto* StoreAddrH = CurrentIR.GetOp<IROp_Header>(StoreAddr);
+      uint32_t StoreBaseReg = 0;
+      return StoreAddrH->Size == LoadBaseSize && IsSRAGPRLoad(StoreAddrH, StoreBaseReg) && StoreBaseReg == LoadBaseReg;
+    };
+
+    uint32_t ScanCount = 0;
+    for (Ref Node = CurrentIR.GetNode(LoadNode->Header.Previous); Node != nullptr && ScanCount < 96; ++ScanCount) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op == OP_BEGINBLOCK) {
+        return nullptr;
+      }
+
+      uint32_t StoreReg = 0;
+      if (IsSRAGPRStore(Node, H, StoreReg)) {
+        WrittenSRAGPRMask |= (1U << StoreReg);
+      }
+
+      if (H->Op == OP_STOREMEM || H->Op == OP_STOREMEMTSO) {
+        bool ToContext = false;
+        RegClass StoreClass {};
+        OrderedNodeWrapper StoreValWrap {}, StoreAddrWrap {}, StoreOffWrap {};
+        MemOffsetType StoreOffType {};
+        uint8_t StoreOffScale = 1;
+        if (H->Op == OP_STOREMEM) {
+          const auto* Op = H->C<IROp_StoreMem>();
+          ToContext = Op->ToContext;
+          StoreClass = Op->Class;
+          StoreValWrap = Op->Value;
+          StoreAddrWrap = Op->Addr;
+          StoreOffWrap = Op->Offset;
+          StoreOffType = Op->OffsetType;
+          StoreOffScale = Op->OffsetScale;
+        } else {
+          const auto* Op = H->C<IROp_StoreMemTSO>();
+          StoreClass = Op->Class;
+          StoreValWrap = Op->Value;
+          StoreAddrWrap = Op->Addr;
+          StoreOffWrap = Op->Offset;
+          StoreOffType = Op->OffsetType;
+          StoreOffScale = Op->OffsetScale;
+        }
+
+        if (!ToContext) {
+          Ref StoreAddr = nullptr;
+          int64_t StoreOff = 0;
+          const uint32_t StoreBytes = OpSizeToSize(H->Size);
+          if (StoreBytes == 0 || StoreBytes > 32 ||
+              !TryExtractMemAddrConstOff(CurrentIR, StoreAddrWrap, StoreOffWrap, StoreOffType, StoreOffScale, StoreAddr, StoreOff) ||
+              !IsSameBaseAddr(StoreAddr)) {
+            return nullptr;
+          }
+          if (StoreOff == LoadOff && StoreBytes == 2 && StoreClass == RegClass::GPR) {
+            return ResolveSafeReusedGPRValue(Emit, CurrentIR, CurrentIR.GetNode(StoreValWrap), WrittenSRAGPRMask);
+          }
+          if (!(StoreOff + static_cast<int64_t>(StoreBytes) <= LoadOff || LoadOff + 2 <= StoreOff)) {
+            return nullptr;
+          }
+        }
+      } else if (H->Op == OP_STORESTACKMEM) {
+        const auto* Op = H->C<IROp_StoreStackMem>();
+        Ref StoreAddr = nullptr;
+        int64_t StoreOff = 0;
+        const uint32_t StoreBytes = OpSizeToSize(Op->StoreSize);
+        if (StoreBytes == 0 || StoreBytes > 32 ||
+            !TryExtractMemAddrConstOff(CurrentIR, Op->Addr, Op->Offset, Op->OffsetType, Op->OffsetScale, StoreAddr, StoreOff) ||
+            !IsSameBaseAddr(StoreAddr)) {
+          return nullptr;
+        }
+        if (!(StoreOff + static_cast<int64_t>(StoreBytes) <= LoadOff || LoadOff + 2 <= StoreOff)) {
+          return nullptr;
+        }
+      } else if (!IsForwardingPreservingOp(H)) {
+        return nullptr;
+      }
+
+      if (Node->Header.Previous.IsInvalid()) {
+        return nullptr;
+      }
+      Node = CurrentIR.GetNode(Node->Header.Previous);
+    }
+    return nullptr;
+  }
+
+  Ref GetCachedFCW(OpDispatchBuilder& Emit) {
+    Ref Cursor = Emit.GetWriteCursor();
+    if (!Emit.GetCurrentBlock() || !Cursor) {
+      return nullptr;
+    }
+    const auto CurrentIR = Emit.ViewIR();
+    constexpr uint32_t FCWOffset = offsetof(FEXCore::Core::CPUState, FCW);
+    constexpr uint32_t FCWSize = sizeof(FEXCore::Core::CPUState::FCW);
+
+    uint32_t WrittenSRAGPRMask = 0;
+    uint32_t ScanCount = 0;
+    for (Ref Node = Cursor; Node != nullptr && ScanCount < 128; ++ScanCount) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op == OP_BEGINBLOCK) {
+        return nullptr;
+      }
+      uint32_t StoreReg = 0;
+      if (IsSRAGPRStore(Node, H, StoreReg)) {
+        WrittenSRAGPRMask |= (1U << StoreReg);
+      }
+      if (H->Op == OP_STORECONTEXT) {
+        const auto* Op = H->C<IROp_StoreContext>();
+        if (Op->Offset == FCWOffset && H->Size == OpSize::i16Bit && Op->Class == RegClass::GPR) {
+          return ResolveSafeReusedGPRValue(Emit, CurrentIR, CurrentIR.GetNode(Op->Value), WrittenSRAGPRMask);
+        }
+        if (RangesOverlap(Op->Offset, OpSizeToSize(H->Size), FCWOffset, FCWSize)) {
+          return nullptr;
+        }
+      } else if (H->Op == OP_LOADCONTEXT) {
+        const auto* Op = H->C<IROp_LoadContext>();
+        if (Op->Offset == FCWOffset && H->Size == OpSize::i16Bit && Op->Class == RegClass::GPR) {
+          return Node;
+        }
+      } else if (H->Op == OP_STORECONTEXTPAIR) {
+        const auto* Op = H->C<IROp_StoreContextPair>();
+        if (RangesOverlap(Op->Offset, OpSizeToSize(H->Size) * 2U, FCWOffset, FCWSize)) {
+          return nullptr;
+        }
+      } else if (H->Op == OP_CONTEXTCLEAR) {
+        const auto* Op = H->C<IROp_ContextClear>();
+        if (RangesOverlap(Op->Offset, Op->Size, FCWOffset, FCWSize)) {
+          return nullptr;
+        }
+      } else if (H->Op == OP_STORECONTEXTINDEXED || H->Op == OP_SYSCALL || H->Op == OP_THUNK || H->Op == OP_BREAK || H->Op == OP_CALLBACKRETURN) {
+        return nullptr;
+      }
+
+      if (Node->Header.Previous.IsInvalid()) {
+        return nullptr;
+      }
+      Node = CurrentIR.GetNode(Node->Header.Previous);
+    }
+    return nullptr;
+  }
+
+  // Find the FCW value active immediately before StartNode (must not cross any rounding-mode change).
+  Ref FindActiveFCWBefore(const IRListView& CurrentIR, Ref StartNode) {
+    if (!StartNode || StartNode->Header.Previous.IsInvalid()) {
+      return nullptr;
+    }
+    constexpr uint32_t FCWOffset = offsetof(FEXCore::Core::CPUState, FCW);
+    constexpr uint32_t FCWSize = sizeof(FEXCore::Core::CPUState::FCW);
+
+    uint32_t ScanCount = 0;
+    for (Ref Node = CurrentIR.GetNode(StartNode->Header.Previous); Node != nullptr && ScanCount < 128; ++ScanCount) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op == OP_BEGINBLOCK || H->Op == OP_SETROUNDINGMODE || H->Op == OP_PUSHROUNDINGMODE || H->Op == OP_POPROUNDINGMODE ||
+          H->Op == OP_SYSCALL || H->Op == OP_THUNK || H->Op == OP_BREAK || H->Op == OP_CALLBACKRETURN || H->Op == OP_STORECONTEXTINDEXED) {
+        return nullptr;
+      }
+      if (H->Op == OP_GUESTOPCODE && H->C<IROp_GuestOpcode>()->RoundingInFCW) {
+        // An earlier rounding-mode bracket was already rewritten before StartNode, so a prior
+        // StoreContext(FCW) inside that bracket no longer reflects the active host FPCR mode.
+        return nullptr;
+      }
+      if (H->Op == OP_STORECONTEXT) {
+        const auto* Op = H->C<IROp_StoreContext>();
+        if (Op->Offset == FCWOffset && H->Size == OpSize::i16Bit && Op->Class == RegClass::GPR) {
+          return CurrentIR.GetNode(Op->Value);
+        }
+        if (RangesOverlap(Op->Offset, OpSizeToSize(H->Size), FCWOffset, FCWSize)) {
+          return nullptr;
+        }
+      } else if (H->Op == OP_LOADCONTEXT) {
+        const auto* Op = H->C<IROp_LoadContext>();
+        if (Op->Offset == FCWOffset && H->Size == OpSize::i16Bit && Op->Class == RegClass::GPR) {
+          return Node;
+        }
+      } else if (H->Op == OP_STORECONTEXTPAIR) {
+        const auto* Op = H->C<IROp_StoreContextPair>();
+        if (RangesOverlap(Op->Offset, OpSizeToSize(H->Size) * 2U, FCWOffset, FCWSize)) {
+          return nullptr;
+        }
+      } else if (H->Op == OP_CONTEXTCLEAR) {
+        const auto* Op = H->C<IROp_ContextClear>();
+        if (RangesOverlap(Op->Offset, Op->Size, FCWOffset, FCWSize)) {
+          return nullptr;
+        }
+      }
+
+      if (Node->Header.Previous.IsInvalid()) {
+        return nullptr;
+      }
+      Node = CurrentIR.GetNode(Node->Header.Previous);
+    }
+    return nullptr;
+  }
+
+  std::optional<uint32_t> FindActiveKnownRMBefore(const IRListView& CurrentIR, Ref StartNode, Ref PrevFCW) {
+    if (PrevFCW) {
+      if (const auto RC = GetKnownFCWRoundingMode(CurrentIR, PrevFCW)) {
+        return RC;
+      }
+    }
+    if (!StartNode || StartNode->Header.Previous.IsInvalid()) {
+      return std::nullopt;
+    }
+    uint32_t ScanCount = 0;
+    for (Ref Node = CurrentIR.GetNode(StartNode->Header.Previous); Node != nullptr && ScanCount < 128; ++ScanCount) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op == OP_BEGINBLOCK || H->Op == OP_PUSHROUNDINGMODE || H->Op == OP_POPROUNDINGMODE || H->Op == OP_SYSCALL ||
+          H->Op == OP_THUNK || H->Op == OP_BREAK || H->Op == OP_CALLBACKRETURN) {
+        return std::nullopt;
+      }
+      if (H->Op == OP_SETROUNDINGMODE) {
+        const auto* Op = H->C<IROp_SetRoundingMode>();
+        if (Op->SetDAZ) {
+          return std::nullopt;
+        }
+        return GetKnownRoundingModeArg(CurrentIR, CurrentIR.GetNode(Op->RoundMode));
+      }
+      if (Node->Header.Previous.IsInvalid()) {
+        return std::nullopt;
+      }
+      Node = CurrentIR.GetNode(Node->Header.Previous);
+    }
+    return std::nullopt;
+  }
+
+  void FindPendingRoundingChange(OpDispatchBuilder& Emit, Ref& OutChange1, bool& OutAllBetweenSafe) {
+    OutChange1 = nullptr;
+    OutAllBetweenSafe = true;
+    Ref Cursor = Emit.GetWriteCursor();
+    if (!Emit.GetCurrentBlock() || !Cursor) {
+      return;
+    }
+    const auto CurrentIR = Emit.ViewIR();
+    uint32_t ScanCount = 0;
+    for (Ref Node = Cursor; Node != nullptr && ScanCount < 128; ++ScanCount) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op == OP_BEGINBLOCK) {
+        return;
+      }
+      if (H->Op == OP_SETROUNDINGMODE) {
+        if (!H->C<IROp_SetRoundingMode>()->SetDAZ) {
+          OutChange1 = Node;
+        }
+        return;
+      }
+      if (H->Op == OP_PUSHROUNDINGMODE || H->Op == OP_POPROUNDINGMODE || H->Op == OP_SYSCALL || H->Op == OP_THUNK || H->Op == OP_BREAK ||
+          H->Op == OP_CALLBACKRETURN) {
+        return;
+      }
+      if (!IsHostRoundingF64(H) && !IgnoresRoundingPreStack(H)) {
+        OutAllBetweenSafe = false;
+      }
+      if (Node->Header.Previous.IsInvalid()) {
+        return;
+      }
+      Node = CurrentIR.GetNode(Node->Header.Previous);
+    }
+  }
+
+  bool IsOnlyUsedByTruncToInt(const IRListView& CurrentIR, Ref FToINode, Ref LastNode) {
+    const uint32_t ExpectedUses = FToINode->GetUses();
+    if (ExpectedUses == 0 || FToINode == LastNode) {
+      return false;
+    }
+    const uint32_t TargetOff = CurrentIR.WrapNode(FToINode).NodeOffset;
+    uint32_t FoundUses = 0;
+    auto It = CurrentIR.at(FToINode);
+    ++It;
+    while (true) {
+      auto [Node, Op] = It();
+      const uint8_t NumArgs = IR::GetArgs(Op->Op);
+      for (uint8_t i = 0; i < NumArgs; ++i) {
+        if (Op->Args[i].NodeOffset == TargetOff) {
+          if (Op->Op != OP_VECTOR_FTOZS && Op->Op != OP_FLOAT_TOGPR_ZS) {
+            return false;
+          }
+          ++FoundUses;
+        }
+      }
+      if (Node == LastNode) {
+        break;
+      }
+      ++It;
+    }
+    return FoundUses == ExpectedUses;
+  }
+
+  void RewriteBracketHostRoundings(OpDispatchBuilder& Emit, Ref Change1, Ref Change1Mode, std::optional<uint32_t> KnownRC, Ref& CursorToKeep) {
+    const auto CurrentIR = Emit.ViewIR();
+    auto It = CurrentIR.at(Change1);
+    while (true) {
+      auto [Node, Op] = It();
+      const bool IsLast = (Node == CursorToKeep);
+      auto NextIt = It;
+      if (!IsLast) {
+        ++NextIt;
+      }
+
+      if (Node != Change1) {
+        if (IsHostRoundingF64(Op)) {
+          Ref Vec = CurrentIR.GetNode(Op->C<IROp_Vector_FToI>()->Vector);
+          if (KnownRC.has_value()) {
+            if (*KnownRC == 3U && IsOnlyUsedByTruncToInt(CurrentIR, Node, CursorToKeep)) {
+              Emit.ReplaceUsesWithAfter(Node, Vec, Node);
+              if (Node == CursorToKeep) {
+                CursorToKeep = CurrentIR.GetNode(Node->Header.Previous);
+              }
+              Emit.Remove(Node);
+            } else {
+              Op->CW<IROp_Vector_FToI>()->Round = MapX86RoundMode(*KnownRC);
+            }
+          } else {
+            Emit.SetWriteCursorBefore(Node);
+            Ref Rounded = Emit._Float_F64ToIWithMode(Vec, Change1Mode);
+            Emit.ReplaceUsesWithAfter(Node, Rounded, Node);
+            if (Node == CursorToKeep) {
+              CursorToKeep = Rounded;
+            }
+            Emit.Remove(Node);
+          }
+        } else if (Op->Op == OP_GUESTOPCODE) {
+          Op->CW<IROp_GuestOpcode>()->RoundingInFCW = true;
+        }
+      }
+
+      if (IsLast) {
+        break;
+      }
+      It = NextIt;
+    }
+  }
+
+  // Returns the exact x87 stack TOP (0..7) if an earlier FNINIT (OP_INITSTACK) in the current
+  // block established TOP = 0 and all subsequent ops have statically known stack deltas.
+  std::optional<uint8_t> GetKnownX87TopInBlock(OpDispatchBuilder& Emit) {
+    Ref Cursor = Emit.GetWriteCursor();
+    if (!Emit.GetCurrentBlock() || !Cursor) {
+      return std::nullopt;
+    }
+    const auto CurrentIR = Emit.ViewIR();
+    constexpr uint32_t TopLoc = ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_TOP_LOC);
+
+    uint8_t Delta = 0;
+    uint32_t ScanCount = 0;
+    for (Ref Node = Cursor; Node != nullptr && ScanCount < 128; ++ScanCount) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      switch (H->Op) {
+      case OP_INITSTACK: return static_cast<uint8_t>(Delta & 7U);
+      case OP_BEGINBLOCK:
+      case OP_STACKFORCESLOW:
+      case OP_STORECONTEXTINDEXED:
+      case OP_SYSCALL:
+      case OP_THUNK:
+      case OP_BREAK:
+      case OP_CALLBACKRETURN: return std::nullopt;
+      case OP_PUSHSTACK:
+      case OP_COPYPUSHSTACK:
+      case OP_F80PTANSTACK:
+      case OP_F80SINCOSSTACK:
+      case OP_DECSTACKTOP: Delta = static_cast<uint8_t>((Delta - 1U) & 7U); break;
+      case OP_POPSTACKDESTROY:
+      case OP_INCSTACKTOP:
+      case OP_F80FYL2XSTACK:
+      case OP_F80FYL2XP1STACK:
+      case OP_F80ATANSTACK: Delta = static_cast<uint8_t>((Delta + 1U) & 7U); break;
+      case OP_STORECONTEXT: {
+        const auto* Op = H->C<IROp_StoreContext>();
+        if (RangesOverlap(Op->Offset, OpSizeToSize(H->Size), TopLoc, 1)) {
+          return std::nullopt;
+        }
+        break;
+      }
+      case OP_STORECONTEXTPAIR: {
+        const auto* Op = H->C<IROp_StoreContextPair>();
+        if (RangesOverlap(Op->Offset, OpSizeToSize(H->Size) * 2U, TopLoc, 1)) {
+          return std::nullopt;
+        }
+        break;
+      }
+      case OP_CONTEXTCLEAR: {
+        const auto* Op = H->C<IROp_ContextClear>();
+        if (RangesOverlap(Op->Offset, Op->Size, TopLoc, 1)) {
+          return std::nullopt;
+        }
+        break;
+      }
+      default: break;
+      }
+
+      if (Node->Header.Previous.IsInvalid()) {
+        return std::nullopt;
+      }
+      Node = CurrentIR.GetNode(Node->Header.Previous);
+    }
+    return std::nullopt;
+  }
+
+  // Returns true iff ST(0) is provably tagged VALID by an earlier stack push in the current block.
+  bool IsX87Slot0KnownValidInBlock(OpDispatchBuilder& Emit) {
+    Ref Cursor = Emit.GetWriteCursor();
+    if (!Emit.GetCurrentBlock() || !Cursor) {
+      return false;
+    }
+    const auto CurrentIR = Emit.ViewIR();
+    constexpr uint32_t TopLoc = ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_TOP_LOC);
+    constexpr uint32_t FTWLoc = offsetof(FEXCore::Core::CPUState, AbridgedFTW);
+
+    uint8_t Slot = 0;
+    uint32_t ScanCount = 0;
+    for (Ref Node = Cursor; Node != nullptr && ScanCount < 128; ++ScanCount) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      switch (H->Op) {
+      case OP_BEGINBLOCK:
+      case OP_INITSTACK:
+      case OP_STACKFORCESLOW:
+      case OP_SYNCSTACKTOSLOW:
+      case OP_STORECONTEXTINDEXED:
+      case OP_SYSCALL:
+      case OP_THUNK:
+      case OP_BREAK:
+      case OP_CALLBACKRETURN: return false;
+      case OP_PUSHSTACK:
+      case OP_COPYPUSHSTACK:
+      case OP_F80PTANSTACK:
+      case OP_F80SINCOSSTACK:
+        if (Slot == 0) {
+          return true;
+        }
+        Slot = static_cast<uint8_t>((Slot - 1U) & 7U);
+        break;
+      case OP_POPSTACKDESTROY:
+      case OP_F80FYL2XSTACK:
+      case OP_F80FYL2XP1STACK:
+      case OP_F80ATANSTACK:
+        Slot = static_cast<uint8_t>((Slot + 1U) & 7U);
+        if (Slot == 0) {
+          return false;
+        }
+        break;
+      case OP_INCSTACKTOP: Slot = static_cast<uint8_t>((Slot + 1U) & 7U); break;
+      case OP_DECSTACKTOP: Slot = static_cast<uint8_t>((Slot - 1U) & 7U); break;
+      case OP_F80STACKXCHANGE: {
+        const uint8_t Off = H->C<IROp_F80StackXchange>()->SrcStack & 7U;
+        if (Off != 0) {
+          if (Slot == 0) {
+            Slot = Off;
+          } else if (Slot == Off) {
+            Slot = 0;
+          }
+        }
+        break;
+      }
+      case OP_INVALIDATESTACK: {
+        const uint8_t Loc = H->C<IROp_ReadStackValue>()->StackLocation;
+        if (Loc == 0xFF || (Loc & 7U) == Slot) {
+          return false;
+        }
+        break;
+      }
+      case OP_STORECONTEXT: {
+        const auto* Op = H->C<IROp_StoreContext>();
+        const uint32_t Sz = OpSizeToSize(H->Size);
+        if (RangesOverlap(Op->Offset, Sz, TopLoc, 1) || RangesOverlap(Op->Offset, Sz, FTWLoc, 1)) {
+          return false;
+        }
+        break;
+      }
+      case OP_STORECONTEXTPAIR: {
+        const auto* Op = H->C<IROp_StoreContextPair>();
+        const uint32_t Sz = OpSizeToSize(H->Size) * 2U;
+        if (RangesOverlap(Op->Offset, Sz, TopLoc, 1) || RangesOverlap(Op->Offset, Sz, FTWLoc, 1)) {
+          return false;
+        }
+        break;
+      }
+      case OP_CONTEXTCLEAR: {
+        const auto* Op = H->C<IROp_ContextClear>();
+        if (RangesOverlap(Op->Offset, Op->Size, TopLoc, 1) || RangesOverlap(Op->Offset, Op->Size, FTWLoc, 1)) {
+          return false;
+        }
+        break;
+      }
+      default: break;
+      }
+
+      if (Node->Header.Previous.IsInvalid()) {
+        return false;
+      }
+      Node = CurrentIR.GetNode(Node->Header.Previous);
+    }
+    return false;
+  }
+
+  // Returns true iff an op may modify CPUState::flags[X87FLAG_IE_LOC] via softfloat fallback.
+  bool MayModifyX87IE(const IROp_Header* H, bool ReducedPrecisionMode) {
+    switch (H->Op) {
+    case OP_SYSCALL:
+    case OP_THUNK:
+    case OP_BREAK:
+    case OP_CALLBACKRETURN:
+    case OP_STORECONTEXTINDEXED:
+    case OP_STACKFORCESLOW: return true;
+    case OP_F80STACKXCHANGE:
+    case OP_F80STACKCHANGESIGN:
+    case OP_F80STACKABS:
+    case OP_F80VBSLSTACK:
+    case OP_F80CVTTOINT:
+    case OP_PUSHSTACK:
+    case OP_COPYPUSHSTACK:
+    case OP_POPSTACKDESTROY:
+    case OP_READSTACKVALUE:
+    case OP_STORESTACKTOSTACK:
+    case OP_INCSTACKTOP:
+    case OP_DECSTACKTOP:
+    case OP_INVALIDATESTACK:
+    case OP_INITSTACK:
+    case OP_READSTACKTOP:
+    case OP_STACKVALIDTAG:
+    case OP_SYNCSTACKTOSLOW: return false;
+    case OP_STORESTACKMEM: {
+      const auto* Op = H->C<IROp_StoreStackMem>();
+      return ReducedPrecisionMode ? (Op->StoreSize == OpSize::f80Bit) : (Op->StoreSize != OpSize::f80Bit);
+    }
+    case OP_F80ADDSTACK:
+    case OP_F80SUBSTACK:
+    case OP_F80MULSTACK:
+    case OP_F80DIVSTACK:
+    case OP_F80ADDVALUE:
+    case OP_F80SUBVALUE:
+    case OP_F80SUBRVALUE:
+    case OP_F80MULVALUE:
+    case OP_F80DIVVALUE:
+    case OP_F80DIVRVALUE:
+    case OP_F80SQRTSTACK:
+    case OP_F80ROUNDSTACK:
+    case OP_F80CMPSTACK:
+    case OP_F80CMPVALUE:
+    case OP_F80STACKTEST: return !ReducedPrecisionMode;
+    default: return LoweredX87(H->Op) || H->Op >= OP_F64ATAN;
+    }
+  }
+
+  // Returns true iff CPUState::flags[X87FLAG_IE_LOC] was cleared to 0 earlier in the current
+  // block (via FNINIT/FNCLEX) with no intervening op that could set it.
+  bool IsX87IEKnownZeroInBlock(OpDispatchBuilder& Emit, bool ReducedPrecisionMode) {
+    Ref Cursor = Emit.GetWriteCursor();
+    if (!Emit.GetCurrentBlock() || !Cursor) {
+      return false;
+    }
+    const auto CurrentIR = Emit.ViewIR();
+    constexpr uint32_t IEOffset = ARRAY_OFFSETOF(FEXCore::Core::CPUState, flags, FEXCore::X86State::X87FLAG_IE_LOC);
+
+    uint32_t ScanCount = 0;
+    for (Ref Node = Cursor; Node != nullptr && ScanCount < 128; ++ScanCount) {
+      const auto* H = CurrentIR.GetOp<IROp_Header>(Node);
+      if (H->Op == OP_BEGINBLOCK) {
+        return false;
+      }
+      if (H->Op == OP_STORECONTEXT) {
+        const auto* Op = H->C<IROp_StoreContext>();
+        if (Op->Offset == IEOffset && H->Size == OpSize::i8Bit && Op->Class == RegClass::GPR) {
+          uint64_t Val = 1;
+          return TryGetConstValue(CurrentIR, Op->Value, Val) && Val == 0;
+        }
+        if (RangesOverlap(Op->Offset, OpSizeToSize(H->Size), IEOffset, 1)) {
+          return false;
+        }
+      } else if (H->Op == OP_STORECONTEXTPAIR) {
+        const auto* Op = H->C<IROp_StoreContextPair>();
+        if (RangesOverlap(Op->Offset, OpSizeToSize(H->Size) * 2U, IEOffset, 1)) {
+          return false;
+        }
+      } else if (H->Op == OP_CONTEXTCLEAR) {
+        const auto* Op = H->C<IROp_ContextClear>();
+        if (RangesOverlap(Op->Offset, Op->Size, IEOffset, 1)) {
+          return false;
+        }
+      } else if (MayModifyX87IE(H, ReducedPrecisionMode)) {
+        return false;
+      }
+
+      if (Node->Header.Previous.IsInvalid()) {
+        return false;
+      }
+      Node = CurrentIR.GetNode(Node->Header.Previous);
+    }
+    return false;
+  }
+
+} // namespace
 
 Ref OpDispatchBuilder::GetX87Top() {
   // Yes, we are storing 3 bits in a single flag register.
@@ -450,9 +1589,59 @@ Ref OpDispatchBuilder::ReconstructX87StateFromFSW_Helper(Ref FSW) {
 
 void OpDispatchBuilder::SetX87ControlWord(Ref NewFCW) {
   if (ReducedPrecisionMode) {
+    const auto CurrentIR = ViewIR();
+    const auto NewKnownRC = GetKnownFCWRoundingMode(CurrentIR, NewFCW);
+
+    Ref Change1 = nullptr;
+    bool AllBetweenSafe = true;
+    FindPendingRoundingChange(*this, Change1, AllBetweenSafe);
+
+    if (Change1 != nullptr && AllBetweenSafe) {
+      const auto* Change1Op = CurrentIR.GetOp<IROp_SetRoundingMode>(Change1);
+      Ref Change1Mode = CurrentIR.GetNode(Change1Op->RoundMode);
+      const auto Change1KnownRC = GetKnownRoundingModeArg(CurrentIR, Change1Mode);
+
+      Ref PrevFCW = FindActiveFCWBefore(CurrentIR, Change1);
+      const auto PrevKnownRC = FindActiveKnownRMBefore(CurrentIR, Change1, PrevFCW);
+      const bool RestoresPrevRM = (PrevFCW != nullptr && SameFCWRoundingMode(CurrentIR, NewFCW, PrevFCW)) ||
+                                  (NewKnownRC.has_value() && PrevKnownRC.has_value() && *NewKnownRC == *PrevKnownRC);
+
+      // Rewrite a rounding-mode bracket when either NewFCW restores the pre-bracket mode (eliminating
+      // both SetRoundingMode ops) or Change1's rounding mode is statically known (replacing the 4-way
+      // Float_F64ToIWithMode branch with a direct frintn/m/p/z or 0 insns for RZ->fcvtzs).
+      if (RestoresPrevRM || Change1KnownRC.has_value()) {
+        Ref Cursor = GetWriteCursor();
+        RewriteBracketHostRoundings(*this, Change1, Change1Mode, Change1KnownRC, Cursor);
+        SetWriteCursor(Cursor);
+        if (GetWriteCursor() == Change1) {
+          SetWriteCursorBefore(Change1);
+        }
+        Remove(Change1);
+        if (!RestoresPrevRM) {
+          Ref RoundingMode = NewKnownRC.has_value() ? Constant(*NewKnownRC) : _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
+          _SetRoundingMode(RoundingMode, false, RoundingMode);
+        }
+        _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
+        return;
+      }
+    }
+
+    if (Change1 != nullptr) {
+      // Skip a redundant SetRoundingMode when an in-block SetRoundingMode already established the same RC.
+      const auto* Change1Op = CurrentIR.GetOp<IROp_SetRoundingMode>(Change1);
+      const auto Change1KnownRC = GetKnownRoundingModeArg(CurrentIR, CurrentIR.GetNode(Change1Op->RoundMode));
+      Ref CurFCW = GetCachedFCW(*this);
+      const bool MatchesActiveRM = (NewKnownRC.has_value() && Change1KnownRC.has_value() && *NewKnownRC == *Change1KnownRC) ||
+                                   (CurFCW != nullptr && SameFCWRoundingMode(CurrentIR, NewFCW, CurFCW));
+      if (MatchesActiveRM) {
+        _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
+        return;
+      }
+    }
+
     // ignore the rounding precision, we're always 64-bit in F64.
     // extract rounding mode (bits [11:10]; bit 12 is x87 Infinity Control, not FTZ).
-    Ref roundingMode = _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
+    Ref roundingMode = NewKnownRC.has_value() ? Constant(*NewKnownRC) : _Bfe(OpSize::i32Bit, 2, 10, NewFCW);
     _SetRoundingMode(roundingMode, false, roundingMode);
   }
   _StoreContextGPR(OpSize::i16Bit, NewFCW, offsetof(FEXCore::Core::CPUState, FCW));
@@ -616,7 +1805,10 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
 
 // Load / Store Control Word
 void OpDispatchBuilder::X87FSTCW(OpcodeArgs) {
-  auto FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+  Ref FCW = GetCachedFCW(*this);
+  if (!FCW) {
+    FCW = _LoadContextGPR(OpSize::i16Bit, offsetof(FEXCore::Core::CPUState, FCW));
+  }
   StoreResultGPR(Op, FCW);
 }
 
@@ -626,6 +1818,15 @@ void OpDispatchBuilder::X87FLDCW(OpcodeArgs) {
   // Values that were popped aren't written back, here as anywhere else. A CPU keeps them in the empty register, where MMX instructions
   // can read them. Getting that right would take a store for each pop.
   Ref NewFCW = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
+  if (!(Op->Flags & (X86Tables::DecodeFlags::FLAG_SEGMENTS | X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE))) {
+    if (Ref Forwarded = TryForwardLoadedFCW(*this, NewFCW)) {
+      if (GetWriteCursor() == NewFCW) {
+        SetWriteCursorBefore(NewFCW);
+      }
+      Remove(NewFCW);
+      NewFCW = Forwarded;
+    }
+  }
   SetX87ControlWord(NewFCW);
 }
 
@@ -653,8 +1854,10 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
   Ref b {};
 
   Ref Res {};
+  bool IEWasZero = false;
   if (Op->Src[0].IsNone()) {
     // Implicit arg
+    IEWasZero = IsX87IEKnownZeroInBlock(*this, ReducedPrecisionMode);
     uint8_t Offset = Op->OP & 7;
     Res = _F80CmpStack(Offset);
   } else {
@@ -670,6 +1873,7 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
     } else {
       FEX_UNREACHABLE;
     }
+    IEWasZero = IsX87IEKnownZeroInBlock(*this, ReducedPrecisionMode);
     Res = _F80CmpValue(b);
   }
 
@@ -710,8 +1914,18 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
   }
 
   // Set Invalid Operation flag when unordered (NaN comparison)
-  // The x87 exception flags are sticky. Preserve earlier result
-  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
+  // The x87 exception flags are sticky. Preserve earlier result unless IE is known 0.
+  if (IEWasZero) {
+    SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(HostFlag_Unordered);
+  } else {
+    SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
+  }
+
+  if (WhichFlags == FCOMIFlags::FLAGS_RFLAGS) {
+    // SetRFLAG(X87FLAG_IE_LOC) drops FloatCompareFlags even though NZCV/PF/AF hold the exact
+    // float-compare invariant (PF == (ZF && CF), SF=OF=AF=0, CFInverted=true).
+    FloatCompareFlags = true;
+  }
 
   if (PopTwice) {
     _PopStackDestroy();
@@ -723,6 +1937,7 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
 }
 
 void OpDispatchBuilder::FTST(OpcodeArgs) {
+  const bool IEWasZero = IsX87IEKnownZeroInBlock(*this, ReducedPrecisionMode);
   Ref Res = _F80StackTest(0);
 
   Ref HostFlag_CF = _Bfe(OpSize::i32Bit, 1, FCMP_FLAG_LT, Res);
@@ -735,12 +1950,40 @@ void OpDispatchBuilder::FTST(OpcodeArgs) {
   SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(HostFlag_ZF);
 
   // Set Invalid Operation flag when unordered (NaN comparison)
-  // The x87 exception flags are sticky. Preserve earlier result
-  SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
+  // The x87 exception flags are sticky. Preserve earlier result unless IE is known 0.
+  if (IEWasZero) {
+    SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(HostFlag_Unordered);
+  } else {
+    SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
+  }
   StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::X87OpHelper(OpcodeArgs, FEXCore::IR::IROps IROp, bool ZeroC2) {
+  if (ReducedPrecisionMode && IROp == OP_F80ROUNDSTACK && IsX87Slot0KnownValidInBlock(*this)) {
+    // Expose FRNDINT's host rounding op directly in IR when inside an open FLDCW bracket
+    // (either with a known rounding mode or a saved pre-bracket FCW) so the closing FLDCW
+    // can specialize it to a direct frintn/m/p/z and eliminate both FPCR updates.
+    Ref Change1 = nullptr;
+    bool AllBetweenSafe = true;
+    FindPendingRoundingChange(*this, Change1, AllBetweenSafe);
+    if (Change1 != nullptr && AllBetweenSafe) {
+      const auto CurrentIR = ViewIR();
+      const auto* Change1Op = CurrentIR.GetOp<IROp_SetRoundingMode>(Change1);
+      const bool HasKnownRC = GetKnownRoundingModeArg(CurrentIR, CurrentIR.GetNode(Change1Op->RoundMode)).has_value();
+      if (HasKnownRC || FindActiveFCWBefore(CurrentIR, Change1) != nullptr) {
+        Ref Val = _ReadStackValue(0);
+        Ref Rounded = _Vector_FToI(OpSize::i64Bit, OpSize::i64Bit, Val, RoundMode::Host);
+        _PopStackDestroy();
+        _PushStack(Rounded, Invalid(), OpSize::iInvalid);
+        if (ZeroC2) {
+          SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Constant(0));
+        }
+        StoreX87FIP(Op);
+        return;
+      }
+    }
+  }
   if (IROp == OP_F80FPREMSTACK || IROp == OP_F80FPREM1STACK) {
     // FPREM/FPREM1 helpers write C0/C1/C3 directly to CpuState::flags.
     FlushX87FlagCache(true);
@@ -781,17 +2024,29 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
   const bool HasC1 = !IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C1_LOC);
   const bool HasC2 = !IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C2_LOC);
   const bool HasC3 = !IsX87FlagKnownZero(FEXCore::X86State::X87FLAG_C3_LOC);
+  const bool HasIE = !IsX87IEKnownZeroInBlock(*this, ReducedPrecisionMode);
+
+  const auto CurrentIR = ViewIR();
+  uint64_t ConstTopVal {};
+  const bool HasConstTop = TryGetConstValue(CurrentIR, WrapNode(Top), ConstTopVal);
+  const uint64_t ShiftedConstTop = (ConstTopVal & 7ULL) << 11;
 
   // When all C0..C3 are known zero (e.g. after fninit), no subsequent OR chain exists,
-  // so fold IE | (Top << 11) directly into one shifted OR.
+  // so fold IE | (Top << 11) directly into one shifted OR (or just Top << 11 / constant).
   if (!HasC0 && !HasC1 && !HasC2 && !HasC3) {
+    if (!HasIE) {
+      return HasConstTop ? Constant(ShiftedConstTop) : _Lshl(OpSize::i64Bit, Top, Constant(11));
+    }
     auto IE = GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC);
+    if (HasConstTop) {
+      return ShiftedConstTop == 0 ? IE : _Or(OpSize::i64Bit, IE, Constant(ShiftedConstTop));
+    }
     return _Orlshl(OpSize::i64Bit, IE, Top, 11);
   }
 
   // Otherwise start from Top << 11 and merge IE at the end so the uncached IE load overlaps
   // with the C0..C3 shift-OR chain instead of serializing ahead of it.
-  Ref FSW = _Lshl(OpSize::i64Bit, Top, Constant(11));
+  Ref FSW = HasConstTop ? Constant(ShiftedConstTop) : _Lshl(OpSize::i64Bit, Top, Constant(11));
 
   // We must construct the FSW from our various bits (skipping C0..C3 known to be zero)
   if (HasC0) {
@@ -814,8 +2069,10 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
     FSW = _Orlshl(OpSize::i64Bit, FSW, C3, 14);
   }
 
-  auto IE = GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC);
-  FSW = _Or(OpSize::i64Bit, FSW, IE);
+  if (HasIE) {
+    auto IE = GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC);
+    FSW = _Or(OpSize::i64Bit, FSW, IE);
+  }
 
   return FSW;
 }
@@ -825,7 +2082,8 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
 // or fldenv.
 void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
   if (DestRAX) {
-    Ref TopValue = _ReadStackTop();
+    const auto KnownTop = GetKnownX87TopInBlock(*this);
+    Ref TopValue = KnownTop.has_value() ? Constant(*KnownTop) : _ReadStackTop();
     Ref StatusWord = ReconstructFSW_Helper(TopValue);
     StoreGPRRegister(X86State::REG_RAX, StatusWord, OpSize::i16Bit);
   } else {
@@ -833,13 +2091,17 @@ void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
     // LeaveBlock (especially when another store follows in the same block), so
     // materialize dirty x87 condition flags and the virtual stack before storing.
     FlushX87FlagCache(false);
+    const auto KnownTop = GetKnownX87TopInBlock(*this);
     Ref TopValue = _SyncStackToSlow();
-    Ref StatusWord = ReconstructFSW_Helper(TopValue);
+    Ref StatusWord = ReconstructFSW_Helper(KnownTop.has_value() ? Constant(*KnownTop) : TopValue);
     StoreResultGPR(Op, StatusWord);
   }
 }
 
 void OpDispatchBuilder::FNCLEX(OpcodeArgs) {
+  if (IsX87IEKnownZeroInBlock(*this, ReducedPrecisionMode)) {
+    return;
+  }
   // Clear the exception flag bit
   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Constant(0));
 }
@@ -934,8 +2196,47 @@ void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
   default: LOGMAN_MSG_A_FMT("Unhandled FCMOV op: 0x{:x}", Opcode); break;
   }
 
+  const bool IsParityCC = (CC == 0xA || CC == 0xB);
+  if (IsParityCC && FloatCompareFlags) {
+    // Float compares (FCOMI/FUCOMI/UCOMIS*/COMIS*) set PF == (ZF && CF), so JP/JNP can be
+    // evaluated directly from host Z/C without reading PF or materializing a parity tree.
+    CalculateDeferredFlags(true);
+    const CondClass CondCF = CFInverted ? CondClass::ULT : CondClass::UGE;
+    if (ReducedPrecisionMode && IsX87Slot0KnownValidInBlock(*this)) {
+      Ref SrcVal = _ReadStackValue(SrcOffset);
+      Ref St0Val = _ReadStackValue(0);
+      Ref Res {};
+      if (CC == 0xA) {
+        // JP (Unordered): (ZF && CF) ? SrcVal : St0Val
+        Ref Mid = _NZCVSelectV(OpSize::i64Bit, CondCF, SrcVal, St0Val);
+        Res = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, Mid, St0Val);
+      } else {
+        // JNP (Ordered): !(ZF && CF) ? SrcVal : St0Val
+        Ref Mid = _NZCVSelectV(OpSize::i64Bit, CondCF, St0Val, SrcVal);
+        Res = _NZCVSelectV(OpSize::i64Bit, CondClass::EQ, Mid, SrcVal);
+      }
+      _PopStackDestroy();
+      _PushStack(Res, Invalid(), OpSize::iInvalid);
+    } else {
+      Ref AllOnes = _InlineConstant(~0ULL);
+      Ref Zero = _InlineConstant(0);
+      Ref Mask {};
+      if (CC == 0xA) {
+        Ref CFMask = _NZCVSelect(OpSize::i64Bit, CondCF, AllOnes, Zero);
+        Mask = _NZCVSelect(OpSize::i64Bit, CondClass::EQ, CFMask, Zero);
+      } else {
+        Ref NCFMask = _NZCVSelect(OpSize::i64Bit, CondCF, Zero, AllOnes);
+        Mask = _NZCVSelect(OpSize::i64Bit, CondClass::EQ, NCFMask, AllOnes);
+      }
+      Ref VecCond = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, Mask);
+      _F80VBSLStack(OpSize::i128Bit, VecCond, SrcOffset, 0);
+    }
+    StoreX87FIP(Op);
+    return;
+  }
+
   // Only JP/JNP inspect PF; the other FCMOV conditions only read CF/ZF.
-  CalculateDeferredFlags(CC != 0xA && CC != 0xB);
+  CalculateDeferredFlags(!IsParityCC);
 
   Ref VecCond = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, SelectCC0All1(CC));
   _F80VBSLStack(OpSize::i128Bit, VecCond, SrcOffset, 0);
