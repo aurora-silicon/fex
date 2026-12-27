@@ -480,7 +480,10 @@ Ref OpDispatchBuilder::CalculateFlags_ADC(IR::OpSize SrcSize, Ref Src1, Ref Src2
     const bool IsConst = !SameSrc && IsValueConstant(WrapNode(Src2), &Const);
     const int64_t S2Const = IsConst ? (Bits == 8 ? static_cast<int8_t>(Const) : static_cast<int16_t>(Const)) : 0;
 
-    Ref S1 = _Sbfe(OpSize::i32Bit, Bits, 0, Src1);
+    // For 2*x + CF, bits [Bits:0] depend only on x[Bits-1:0], even
+    // with garbage above the operand. SETF and the carry extraction
+    // need no higher bits, so doubling needs no sign extension.
+    Ref S1 = SameSrc ? Src1 : _Sbfe(OpSize::i32Bit, Bits, 0, Src1).Node;
     Ref S2 = nullptr;
     Ref XorSrc = nullptr;
 

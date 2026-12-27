@@ -2222,6 +2222,86 @@ static std::optional<CondClass> InvertNZCVCondClass(CondClass Cond) {
   }
 }
 
+// MUL/IMUL finish with CCMP zero, zero, #nzcV, <fits>. The true arm
+// produces nZCv, so the last carry/overflow consumer can use <fits>
+// directly. This includes the VC predicate used by doubling and negation.
+static std::optional<CondClass> MultiplyCondition(const IROp_Header* H, CondClass Cond) {
+  if (H->Op != OP_CONDSUBNZCV) {
+    return std::nullopt;
+  }
+  const auto* Cmp = H->C<IROp_CondSubNZCV>();
+  if (Cmp->Src1 != Cmp->Src2 || Cmp->FalseNZCV != 1 || (Cmp->Cond != CondClass::EQ && Cmp->Cond != CondClass::VC)) {
+    return std::nullopt;
+  }
+  switch (Cond) {
+  case CondClass::UGE:
+  case CondClass::VC:
+  case CondClass::FNU: return Cmp->Cond;
+  case CondClass::ULT:
+  case CondClass::VS:
+  case CondClass::FU: return InvertNZCVCondClass(Cmp->Cond);
+  default: return std::nullopt;
+  }
+}
+
+static std::optional<uint64_t> FixedTestImmediate(const IRListView& IR, OrderedNodeWrapper Arg) {
+  const auto* H = IR.GetOp<IROp_Header>(Arg);
+  if (H->Op == OP_INLINECONSTANT) {
+    return H->C<IROp_InlineConstant>()->Constant;
+  }
+  if (H->Op == OP_CONSTANT && H->C<IROp_Constant>()->Pad == ConstPad::NoPad) {
+    return H->C<IROp_Constant>()->Constant;
+  }
+  return std::nullopt;
+}
+
+struct SignTest {
+  uint32_t Bit;
+  bool IfSet;
+};
+
+// Comparisons at the signed/unsigned boundary test a single bit. CMN x,
+// #1 and CMP x, #-1 have identical signed flags.
+static std::optional<SignTest> CompareSignBit(const IRListView& IR, const IROp_Header* H, CondClass Cond) {
+  if ((H->Op != OP_SUBNZCV && H->Op != OP_ADDNZCV) || H->Size < OpSize::i8Bit || H->Size > OpSize::i64Bit) {
+    return std::nullopt;
+  }
+  if (Cond == CondClass::EQ || Cond == CondClass::NEQ) {
+    return std::nullopt;
+  }
+  const auto Immediate = FixedTestImmediate(IR, H->Args[1]);
+  if (!Immediate) {
+    return std::nullopt;
+  }
+  const uint32_t Bits = OpSizeAsBits(H->Size);
+  const uint64_t Mask = ~0ULL >> (64 - Bits);
+  const uint64_t Imm = *Immediate & Mask;
+  if (Imm == (H->Op == OP_SUBNZCV ? Mask : 1) && (Cond == CondClass::SLE || Cond == CondClass::SGT)) {
+    return SignTest {Bits - 1, Cond == CondClass::SLE};
+  }
+  if (H->Op != OP_SUBNZCV) {
+    return std::nullopt;
+  }
+
+  // PromoteNarrowSubNZCV may have widened an unsigned compare to a
+  // zero-extract and a 32-bit CMP. Its threshold still uses the narrow width.
+  uint32_t Width = Bits;
+  const auto* LHS = IR.GetOp<IROp_Header>(H->Args[0]);
+  if (LHS->Op == OP_BFE) {
+    Width = std::min<uint32_t>(Bits, LHS->C<IROp_Bfe>()->Width);
+  }
+  if (Width) {
+    const uint64_t Sign = 1ULL << (Width - 1);
+    if (Imm == Sign && (Cond == CondClass::UGE || Cond == CondClass::ULT)) {
+      return SignTest {Width - 1, Cond == CondClass::UGE};
+    }
+    if (Imm == Sign - 1 && (Cond == CondClass::UGT || Cond == CondClass::ULE)) {
+      return SignTest {Width - 1, Cond == CondClass::UGT};
+    }
+  }
+  return std::nullopt;
+}
+
 void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
   // Skip past metadata and register/flag spills at the end -- they don't touch
   // NZCV or mutate SSA operands. Note: Jcc sets SideEffects=true so Core.cpp
@@ -3207,7 +3287,15 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
   }
 
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
-  if (Prev->Op == OP_AXFLAG) {
+  if (auto Cond = MultiplyCondition(Prev, JumpCond)) {
+    Op->Cond = *Cond;
+  } else if (auto Sign = CompareSignBit(CurrentIR, Prev, JumpCond);
+             Sign && IsGPRNode(Prev->Args[0]) && !WouldEvictLoadReg(CurrentIR.GetNode(Prev->Args[0]), CodeNode)) {
+    Ref Value = CurrentIR.GetNode(Prev->Args[0]);
+    PushDeadConst(CurrentIR.GetNode(Prev->Args[1]));
+    PeelBitTestSource(Value, Sign->Bit, &Sign->IfSet);
+    FoldToBitTest(Value, Sign->Bit, Sign->IfSet);
+  } else if (Prev->Op == OP_AXFLAG) {
     // Pattern match a branch fed by AXFLAG.
     CondClass ArmCond = X86ToArmFloatCond(JumpCond);
     if (ArmCond == CondClass::AL) {
@@ -3666,9 +3754,8 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     return;
   }
 
-  // The compare/test/axflag sets flags but does not write registers. Flags are
-  // dead after the jump. The jump does not read flags anymore.  There is no
-  // intervening instruction. Therefore the compare is dead.
+  // The branch now tests an operand or uses the flags from before this
+  // producer. Neither successor needs the flags it wrote.
   IREmit->Remove(CurrentIR.GetNode(PrevWrap));
   for (uint32_t i = 0; i < DeadNodeCount; ++i) {
     IREmit->Remove(DeadNodes[i]);
@@ -6836,9 +6923,8 @@ static void FoldSetccExtend(IREmitter* IREmit, IRListView& IR, Ref Select, Contr
   IREmit->Remove(FullStore);
 }
 
-// Only constants and register loads may separate the test and its last
-// consumer. In particular, don't change flags across a fault or side exit.
-static bool ReachesSelect(const IRListView& IR, Ref Test, Ref Select) {
+// Do not change flags across a fault, another flag consumer or a side exit.
+static bool ReachesSelect(const IRListView& IR, Ref Test, Ref Select, bool AllowRegisterStores) {
   auto Walk = Test->Header.Next;
   for (unsigned I = 0; I < 8 && !Walk.IsInvalid(); ++I) {
     Ref Node = IR.GetNode(Walk);
@@ -6846,7 +6932,9 @@ static bool ReachesSelect(const IRListView& IR, Ref Test, Ref Select) {
       return true;
     }
     const auto Op = IR.GetOp<IROp_Header>(Node)->Op;
-    if (Op != OP_INLINECONSTANT && Op != OP_CONSTANT && Op != OP_LOADREGISTER) {
+    // The multiply result can be written back before its overflow
+    // consumer. Forwarding only the condition keeps all GPR uses in place.
+    if (Op != OP_INLINECONSTANT && Op != OP_CONSTANT && Op != OP_LOADREGISTER && !(AllowRegisterStores && Op == OP_STOREREGISTER)) {
       break;
     }
     Walk = Node->Header.Next;
@@ -6894,24 +6982,27 @@ static std::optional<CondClass> MatchSetccByte(IRListView& IR, Ref Test, Ref Loa
 // The returned mask replaces the test's flag demand in the backward walk.
 std::optional<unsigned> DeadFlagCalculationEliminination::FoldTestSelect(IREmitter* IREmit, IRListView& IR, Ref Test, IROp_Header* H,
                                                                          Ref Select, uint64_t& Candidates) {
-  if (!ReachesSelect(IR, Test, Select) || H->Size < OpSize::i8Bit || H->Size > OpSize::i64Bit) {
+  if (!ReachesSelect(IR, Test, Select, H->Op == OP_CONDSUBNZCV) || H->Size < OpSize::i8Bit || H->Size > OpSize::i64Bit) {
     return std::nullopt;
   }
   auto* SelH = IR.GetOp<IROp_Header>(Select);
   auto* Sel = SelH->CW<IROp_NZCVSelect>();
+  if (H->Op == OP_CONDSUBNZCV) {
+    if (auto Cond = MultiplyCondition(H, Sel->Cond)) {
+      Sel->Cond = *Cond;
+      return FlagsForCondClassType(*Cond);
+    }
+    return std::nullopt;
+  }
   const bool IsSub = H->Op == OP_SUBNZCV;
-  const bool SelfTest = !IsSub && H->Args[0] == H->Args[1];
-  const auto* RHS = IR.GetOp<IROp_Header>(H->Args[1]);
-  uint64_t Imm = 0;
-  if (RHS->Op == OP_INLINECONSTANT) {
-    Imm = RHS->C<IROp_InlineConstant>()->Constant;
-  } else if (RHS->Op == OP_CONSTANT && RHS->C<IROp_Constant>()->Pad == ConstPad::NoPad) {
-    Imm = RHS->C<IROp_Constant>()->Constant;
-  } else if (IsSub) {
+  const bool IsAdd = H->Op == OP_ADDNZCV;
+  const bool SelfTest = !IsSub && !IsAdd && H->Args[0] == H->Args[1];
+  const auto Immediate = FixedTestImmediate(IR, H->Args[1]);
+  if ((IsSub || IsAdd) && !Immediate) {
     return std::nullopt;
   }
   const unsigned Bits = OpSizeAsBits(H->Size);
-  Imm &= ~0ULL >> (64 - Bits);
+  const uint64_t Imm = Immediate.value_or(0) & (~0ULL >> (64 - Bits));
   Ref Src = IR.GetNode(H->Args[0]);
   const auto* SrcH = IR.GetOp<IROp_Header>(Src);
   if (SrcH->Op == OP_INLINECONSTANT || SrcH->Op == OP_INLINEENTRYPOINTOFFSET) {
@@ -6982,7 +7073,11 @@ std::optional<unsigned> DeadFlagCalculationEliminination::FoldTestSelect(IREmitt
   }
   unsigned Bit;
   Ref Before = Test;
-  if (Sel->Cond == CondClass::NEQ && !SelfTest && !IsSub && std::has_single_bit(Imm)) {
+  if (auto Sign = CompareSignBit(IR, H, Sel->Cond); Sign && Sign->IfSet) {
+    Bit = Sign->Bit;
+  } else if (IsAdd) {
+    return std::nullopt;
+  } else if (Sel->Cond == CondClass::NEQ && !SelfTest && !IsSub && std::has_single_bit(Imm)) {
     // Keep the low-half test of a packed PTEST for SimplifySingleHalfVectorTests.
     // Extracting bit zero here would retain the dead carry reduction and CMTST.
     if (Imm == 1 && Bits == 32 && Src->GetUses() == 1 && SrcH->Op == OP_VEXTRACTTOGPR && SrcH->Size == OpSize::i64Bit) {
@@ -8024,7 +8119,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
 
         if constexpr (!kDryRun && !kSolve) {
           constexpr uint32_t HostFlags = FLAG_NZCV | (kAPFLG ? FLAG_P | FLAG_A : 0U);
-          if (!Eliminated && LastSelect && (IROp->Op == OP_TESTNZ || IROp->Op == OP_TESTZ || IROp->Op == OP_SUBNZCV)) {
+          if (!Eliminated && LastSelect &&
+              (IROp->Op == OP_TESTNZ || IROp->Op == OP_TESTZ || IROp->Op == OP_SUBNZCV || IROp->Op == OP_ADDNZCV || IROp->Op == OP_CONDSUBNZCV)) {
             if (auto NewReads = FoldTestSelect(IREmit, CurrentIR, CodeNode, IROp, LastSelect, Candidates)) {
               FlagsRead = (FlagsRead & ~HostFlags) | *NewReads;
               IREmit->Remove(CodeNode);
