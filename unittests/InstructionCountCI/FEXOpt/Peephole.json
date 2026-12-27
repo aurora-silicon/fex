@@ -121,9 +121,9 @@
     },
     "mov rcx, 0x5555555555555555 + pdep rax, rbx, rcx": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 4,
       "Comment": [
-        "64-bit Morton 2D constant-mask PDEP lowered to branchless compile-time parallel-prefix butterfly."
+        "Square the low 32 bits with PMULL to populate the even bits of a 2D Morton code."
       ],
       "x86Insts": [
         "mov rcx, 0x5555555555555555",
@@ -131,17 +131,9 @@
       ],
       "ExpectedArm64ASM": [
         "mov x7, #0x5555555555555555",
-        "and x4, x6, #0xffffffff",
-        "orr x4, x4, x4, lsl #16",
-        "and x4, x4, #0xffff0000ffff",
-        "orr x4, x4, x4, lsl #8",
-        "and x4, x4, #0xff00ff00ff00ff",
-        "orr x4, x4, x4, lsl #4",
-        "and x4, x4, #0xf0f0f0f0f0f0f0f",
-        "orr x4, x4, x4, lsl #2",
-        "and x4, x4, #0x3333333333333333",
-        "orr x4, x4, x4, lsl #1",
-        "and x4, x4, #0x5555555555555555"
+        "fmov s0, w6",
+        "pmull v0.1q, v0.1d, v0.1d",
+        "fmov x4, d0"
       ]
     },
     "mov rcx, 0x5555555555555555 + pext rax, rbx, rcx": {
@@ -236,9 +228,9 @@
     },
     "mov ecx, 0xff0000ff + pext eax, ebx, ecx": {
       "x86InstructionCount": 2,
-      "ExpectedInstructionCount": 4,
+      "ExpectedInstructionCount": 3,
       "Comment": [
-        "Two disjoint runs constant-mask PEXT lowers to 3 branchless bitfield instructions."
+        "Position the high byte with LSR, then insert the low byte with BFXIL."
       ],
       "x86Insts": [
         "mov ecx, 0xff0000ff",
@@ -246,9 +238,8 @@
       ],
       "ExpectedArm64ASM": [
         "mov w7, #0xff0000ff",
-        "uxtb w4, w6",
-        "lsr w0, w6, #24",
-        "bfi w4, w0, #8, #8"
+        "lsr w4, w6, #16",
+        "bfxil w4, w6, #0, #8"
       ]
     },
     "mov ecx, 0xff0000ff + pdep eax, ebx, ecx": {
